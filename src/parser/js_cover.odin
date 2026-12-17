@@ -3,20 +3,1338 @@
 package parser
 
 import "mimir:ast"
+import "mimir:diag"
+import "mimir:lexer"
+import sp "mimir:span"
 
-// Stubs for Track 2 (JS cover grammar conversions). Replaced in Track 2 implementation.
+// Parse CoverParenthesizedExpressionAndArrowParameterList starting at `(`.
+// Disambiguates single-pass into Arrow_Function_Expr (when followed by `=>` on same line)
+// or Paren_Expr / Sequence_Expr (unwrapping Paren_Expr when opts.omit_parens is true).
+@(require_results)
+parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	if !enter_depth(p) {
+		return make_invalid_expr(p, open_span, 0)
+	}
+	defer exit_depth(p)
 
+	bump_any(p) // consume `(`
+
+	// Fast path for `()`.
+	if at(p, .R_Paren) {
+		bump_any(p)
+		if at(p, .Arrow) {
+			params := alloc_node(
+				p,
+				ast.Formal_Parameters{
+					span = end_span(p, start),
+					kind = .Arrow_Formal,
+				},
+				.Formal_Parameters,
+			)
+			return parse_arrow_function_rest(p, start, params, false, pure)
+		}
+		err_span := end_span(p, start)
+		idx := error_at(
+			p,
+			diag.DIAG_P_EMPTY_PARENTHESIZED_EXPR,
+			err_span,
+			"empty_parenthesized_expr",
+			expected = "expression",
+		)
+		return make_invalid_expr(p, err_span, idx)
+	}
+
+	base := len(p.state.cover_elements)
+	p.state.cover_depth += 1
+
+	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	has_trailing_comma, trailing_comma_span, has_spread := _parse_cover_list(p)
+	ctx_restore(p, prev_ctx)
+
+	_ = expect_closing(p, .R_Paren, open_span)
+	paren_end := p.prev_token_end
+
+	// Arrow function iff followed by `=>` on the same line.
+	if at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
+		elems := p.state.cover_elements[base:]
+		params := _cover_elements_to_formal_params(
+			p,
+			start,
+			paren_end,
+			elems,
+			has_trailing_comma,
+			trailing_comma_span,
+			false,
+		)
+		resize(&p.state.cover_elements, base)
+		p.state.cover_depth -= 1
+		if p.state.cover_depth == 0 {
+			clear(&p.state.cover_parenthesized)
+		}
+		return parse_arrow_function_rest(p, start, params, false, pure)
+	}
+
+	// Parenthesized expression (not an arrow function).
+	elems := p.state.cover_elements[base:]
+	if has_spread {
+		for elem in elems {
+			if elem.kind == .Spread {
+				_ = error_at(
+					p,
+					diag.DIAG_P_UNEXPECTED_TOKEN,
+					elem.spread_span,
+					"spread_in_parenthesized_expr",
+					found = "...",
+				)
+			}
+		}
+	}
+	if has_trailing_comma {
+		_ = error_at(
+			p,
+			diag.DIAG_P_UNEXPECTED_TOKEN,
+			trailing_comma_span,
+			"trailing_comma_in_parenthesized_expr",
+			found = ",",
+			hint = "trailing_comma_only_in_params",
+		)
+	}
+
+	inner: ast.Expr
+	if len(elems) == 0 {
+		err_span := sp.from_bounds(start, max(start, paren_end))
+		idx := error_at(
+			p,
+			diag.DIAG_P_EMPTY_PARENTHESIZED_EXPR,
+			err_span,
+			"empty_parenthesized_expr",
+		)
+		inner = make_invalid_expr(p, err_span, idx)
+	} else if len(elems) == 1 {
+		inner = _cover_element_to_expr(p, elems[0])
+	} else {
+		expr_buf: Small_Buf(ast.Expr, 16)
+		for elem in elems {
+			small_buf_push(&expr_buf, _cover_element_to_expr(p, elem), p.alloc)
+		}
+		expr_slice := small_buf_finish(p, &expr_buf)
+		seq_span := span_enclosing(
+			ast.expr_span(expr_slice[0]),
+			ast.expr_span(expr_slice[len(expr_slice) - 1]),
+		)
+		inner = alloc_node(
+			p,
+			ast.Sequence_Expr{
+				span        = seq_span,
+				expressions = expr_slice,
+			},
+			.Sequence_Expr,
+		)
+	}
+
+	resize(&p.state.cover_elements, base)
+	p.state.cover_depth -= 1
+
+	inner_span := ast.expr_span(inner)
+	paren_span := span_enclosing(sp.from_bounds(start, max(start, paren_end)), inner_span)
+
+	if p.state.cover_depth > 0 {
+		state_add_cover_parenthesized(&p.state, inner_span.start)
+	} else {
+		clear(&p.state.cover_parenthesized)
+	}
+
+	if !p.opts.omit_parens {
+		return alloc_node(
+			p,
+			ast.Paren_Expr{
+				span       = paren_span,
+				expression = inner,
+			},
+			.Paren_Expr,
+		)
+	}
+
+	// When omit_parens is true, record parenthesized destructuring targets so
+	// `({}) = x`, `([]) = x`, and `[([])] = x` still emit DIAG_P_INVALID_ASSIGN_TARGET.
+	#partial switch _ in inner {
+	case ^ast.Array_Expr, ^ast.Object_Expr:
+		state_add_parenthesized_target(&p.state, inner_span.start, paren_span)
+	}
+	return inner
+}
+
+// Parse CoverCallExpressionAndAsyncArrowHead after `async` has been consumed and cur_tok is `(`.
+// Returns (expr, is_arrow=true) for `async (...) => ...`, or (Call_Expr, is_arrow=false) for `async(...)`.
+@(require_results)
+parse_cover_async_call_or_arrow :: proc(
+	p: ^Parser,
+	start: u32,
+	async_span: sp.Span,
+	call_pure := false,
+	arrow_pure := false,
+) -> (
+	ast.Expr,
+	bool,
+) {
+	open_span := lexer.token_span(p.cur_tok)
+	if !enter_depth(p) {
+		return make_invalid_expr(p, end_span(p, start), 0), false
+	}
+	defer exit_depth(p)
+
+	cp := checkpoint(p)
+	prev_mentions_await := p.state.mentions_await
+	p.state.mentions_await = false
+
+	lparen_start := cur_start(p)
+	bump_any(p) // consume `(`
+
+	// Fast path for `async()`.
+	if at(p, .R_Paren) {
+		bump_any(p)
+		p.state.mentions_await = prev_mentions_await
+		if at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
+			params := alloc_node(
+				p,
+				ast.Formal_Parameters{
+					span = sp.from_bounds(lparen_start, max(lparen_start, p.prev_token_end)),
+					kind = .Arrow_Formal,
+				},
+				.Formal_Parameters,
+			)
+			return parse_arrow_function_rest(p, start, params, true, arrow_pure), true
+		}
+		callee := alloc_node(p, ast.Ident_Ref{span = async_span, name = "async"}, .Ident_Ref)
+		return alloc_node(
+			p,
+			ast.Call_Expr{
+				span   = end_span(p, start),
+				pure   = call_pure,
+				callee = callee,
+			},
+			.Call_Expr,
+		), false
+	}
+
+	base := len(p.state.cover_elements)
+	p.state.cover_depth += 1
+
+	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	has_trailing_comma, trailing_comma_span, _ := _parse_cover_list(p)
+	ctx_restore(p, prev_ctx)
+
+	_ = expect_closing(p, .R_Paren, open_span)
+	paren_end := p.prev_token_end
+
+	// Async arrow function iff followed by `=>` on the same line.
+	if at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
+		saw_await := p.state.mentions_await
+		p.state.mentions_await = prev_mentions_await || saw_await
+
+		params: ^ast.Formal_Parameters
+		if !ctx_has_await(p.ctx) && saw_await {
+			// Rewind and reparse formal parameters under `+.Await` so `await` is rejected properly.
+			resize(&p.state.cover_elements, base)
+			p.state.cover_depth -= 1
+			if p.state.cover_depth == 0 {
+				clear(&p.state.cover_parenthesized)
+			}
+			rewind(p, cp)
+			await_ctx := ctx_with(p, {.Await, .In}, {.Yield, .Decorator})
+			params = parse_formal_parameters(p, .Arrow_Formal)
+			ctx_restore(p, await_ctx)
+		} else {
+			elems := p.state.cover_elements[base:]
+			params = _cover_elements_to_formal_params(
+				p,
+				lparen_start,
+				paren_end,
+				elems,
+				has_trailing_comma,
+				trailing_comma_span,
+				true,
+			)
+			resize(&p.state.cover_elements, base)
+			p.state.cover_depth -= 1
+			if p.state.cover_depth == 0 {
+				clear(&p.state.cover_parenthesized)
+			}
+		}
+
+		return parse_arrow_function_rest(p, start, params, true, arrow_pure), true
+	}
+
+	// Not followed by `=>`: resolve as Call_Expr `async(...)`.
+	p.state.mentions_await = prev_mentions_await || p.state.mentions_await
+
+	elems := p.state.cover_elements[base:]
+	arg_buf: Small_Buf(ast.Argument, 16)
+	for elem in elems {
+		if elem.kind == .Spread {
+			spread := alloc_node(
+				p,
+				ast.Spread_Element{
+					span     = elem.span,
+					argument = elem.expr,
+				},
+				.Spread_Element,
+			)
+			small_buf_push(&arg_buf, ast.Argument(spread), p.alloc)
+		} else {
+			small_buf_push(&arg_buf, ast.Argument(_cover_element_to_expr(p, elem)), p.alloc)
+		}
+	}
+	args := small_buf_finish(p, &arg_buf)
+
+	resize(&p.state.cover_elements, base)
+	p.state.cover_depth -= 1
+	if p.state.cover_depth == 0 {
+		clear(&p.state.cover_parenthesized)
+	}
+
+	callee := alloc_node(p, ast.Ident_Ref{span = async_span, name = "async"}, .Ident_Ref)
+	call_span := sp.from_bounds(start, max(start, paren_end))
+	return alloc_node(
+		p,
+		ast.Call_Expr{
+			span      = call_span,
+			pure      = call_pure,
+			callee    = callee,
+			arguments = args,
+		},
+		.Call_Expr,
+	), false
+}
+
+// Convert a parsed expression into an AssignmentTarget (destructuring Array/Object or Simple_Assign_Target).
 @(require_results)
 expr_to_assign_target :: proc(p: ^Parser, expr: ast.Expr) -> ast.Assign_Target {
-	return alloc_node(p, ast.Invalid_Expr{span = ast.expr_span(expr)}, .Invalid_Expr)
+	if !enter_depth(p) {
+		return alloc_node(p, ast.Invalid_Expr{span = ast.expr_span(expr)}, .Invalid_Expr)
+	}
+	defer exit_depth(p)
+
+	expr_sp := ast.expr_span(expr)
+	if err_span, was_paren_target := state_pop_parenthesized_target_error(&p.state, expr_sp.start); was_paren_target {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_ASSIGN_TARGET,
+			err_span,
+			"parenthesized_destructuring_target",
+		)
+	}
+
+	#partial switch e in expr {
+	case ^ast.Array_Expr:
+		if e != nil {
+			return _array_expr_to_assign_target(p, e)
+		}
+	case ^ast.Object_Expr:
+		if e != nil {
+			return _object_expr_to_assign_target(p, e)
+		}
+	}
+	return simple_assign_target_to_assign_target(expr_to_simple_assign_target(p, expr))
 }
 
+// Convert a parsed expression into a Simple_Assign_Target (identifier, member access, or TS cast),
+// unwrapping Paren_Expr while rejecting parenthesized destructuring or Chain_Expr.
 @(require_results)
 expr_to_simple_assign_target :: proc(p: ^Parser, expr: ast.Expr) -> ast.Simple_Assign_Target {
-	return alloc_node(p, ast.Invalid_Expr{span = ast.expr_span(expr)}, .Invalid_Expr)
+	outer_span := ast.expr_span(expr)
+	cur := expr
+	was_paren := false
+
+	for {
+		paren, is_paren := cur.(^ast.Paren_Expr)
+		if !is_paren || paren == nil {
+			break
+		}
+		was_paren = true
+		cur = paren.expression
+	}
+
+	#partial switch e in cur {
+	case ^ast.Invalid_Expr:
+		if e != nil {
+			return e
+		}
+	case ^ast.Ident_Ref:
+		if e != nil {
+			return e
+		}
+	case ^ast.Computed_Member_Expr:
+		if e != nil {
+			return e
+		}
+	case ^ast.Static_Member_Expr:
+		if e != nil {
+			return e
+		}
+	case ^ast.Private_Field_Expr:
+		if e != nil {
+			return e
+		}
+	case ^ast.Ts_As_Expr:
+		if e != nil {
+			return e
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if e != nil {
+			return e
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if e != nil {
+			return e
+		}
+	case ^ast.Ts_Type_Assertion:
+		if e != nil {
+			return e
+		}
+	}
+
+	err_span := outer_span if was_paren else ast.expr_span(cur)
+	idx := error_at(
+		p,
+		diag.DIAG_P_INVALID_ASSIGN_TARGET,
+		err_span,
+		"invalid_assign_target",
+	)
+	return alloc_node(p, ast.Invalid_Expr{span = err_span, diag_index = idx}, .Invalid_Expr)
 }
 
+// Convert a cover-grammar expression into a Binding_Pattern (used for arrow parameters).
 @(require_results)
 cover_expr_to_binding_pattern :: proc(p: ^Parser, expr: ast.Expr) -> ast.Binding_Pattern {
-	return make_invalid_binding(p, ast.expr_span(expr), 0)
+	if !enter_depth(p) {
+		return make_invalid_binding(p, ast.expr_span(expr), 0)
+	}
+	defer exit_depth(p)
+
+	expr_sp := ast.expr_span(expr)
+	if state_is_cover_parenthesized(&p.state, expr_sp.start) {
+		idx := error_at(
+			p,
+			diag.DIAG_P_INVALID_DESTRUCTURING,
+			expr_sp,
+			"parenthesized_binding_pattern",
+		)
+		return make_invalid_binding(p, expr_sp, idx)
+	}
+
+	#partial switch e in expr {
+	case ^ast.Ident_Ref:
+		if e != nil {
+			return alloc_node(p, ast.Binding_Ident{span = e.span, name = e.name}, .Binding_Ident)
+		}
+	case ^ast.Assignment_Expr:
+		if e != nil {
+			if e.op != .Assign {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_DESTRUCTURING,
+					e.span,
+					"compound_assign_in_binding",
+				)
+			}
+			left := cover_assign_target_to_binding_pattern(p, e.left)
+			return alloc_node(
+				p,
+				ast.Assignment_Pattern{
+					span  = e.span,
+					left  = left,
+					right = e.right,
+				},
+				.Assignment_Pattern,
+			)
+		}
+	case ^ast.Array_Expr:
+		if e != nil {
+			return _array_expr_to_binding_pattern(p, e)
+		}
+	case ^ast.Object_Expr:
+		if e != nil {
+			return _object_expr_to_binding_pattern(p, e)
+		}
+	case ^ast.Paren_Expr:
+		if e != nil {
+			idx := error_at(
+				p,
+				diag.DIAG_P_INVALID_DESTRUCTURING,
+				e.span,
+				"parenthesized_binding_pattern",
+			)
+			return make_invalid_binding(p, e.span, idx)
+		}
+	case ^ast.Invalid_Expr:
+		if e != nil {
+			return make_invalid_binding(p, e.span, e.diag_index)
+		}
+	}
+
+	idx := error_at(
+		p,
+		diag.DIAG_P_INVALID_DESTRUCTURING,
+		expr_sp,
+		"invalid_binding_pattern",
+	)
+	return make_invalid_binding(p, expr_sp, idx)
+}
+
+// Convert an already-converted Assign_Target (e.g. LHS of `[a] = 1` inside arrow params) into a Binding_Pattern.
+@(require_results)
+cover_assign_target_to_binding_pattern :: proc(
+	p: ^Parser,
+	target: ast.Assign_Target,
+) -> ast.Binding_Pattern {
+	if !enter_depth(p) {
+		return make_invalid_binding(p, ast.assign_target_span(target), 0)
+	}
+	defer exit_depth(p)
+
+	target_sp := ast.assign_target_span(target)
+	if state_is_cover_parenthesized(&p.state, target_sp.start) {
+		idx := error_at(
+			p,
+			diag.DIAG_P_INVALID_DESTRUCTURING,
+			target_sp,
+			"parenthesized_binding_pattern",
+		)
+		return make_invalid_binding(p, target_sp, idx)
+	}
+
+	#partial switch t in target {
+	case ^ast.Ident_Ref:
+		if t != nil {
+			return alloc_node(p, ast.Binding_Ident{span = t.span, name = t.name}, .Binding_Ident)
+		}
+	case ^ast.Array_Assign_Target:
+		if t != nil {
+			elems: Small_Buf(ast.Array_Pattern_Elem, 16)
+			for el in t.elements {
+				switch v in el {
+				case ^ast.Elision:
+					small_buf_push(&elems, ast.Array_Pattern_Elem(v), p.alloc)
+				case ^ast.Assign_Target_With_Default:
+					left := cover_assign_target_to_binding_pattern(p, v.binding)
+					ap := alloc_node(
+						p,
+						ast.Assignment_Pattern{
+							span  = v.span,
+							left  = left,
+							right = v.init,
+						},
+						.Assignment_Pattern,
+					)
+					small_buf_push(&elems, ast.Array_Pattern_Elem(ast.Binding_Pattern(ap)), p.alloc)
+				case ast.Assign_Target:
+					bp := cover_assign_target_to_binding_pattern(p, v)
+					small_buf_push(&elems, ast.Array_Pattern_Elem(bp), p.alloc)
+				}
+			}
+			rest: ^ast.Binding_Rest_Element = nil
+			if t.rest != nil {
+				arg := cover_assign_target_to_binding_pattern(p, t.rest.target)
+				rest = alloc_node(
+					p,
+					ast.Binding_Rest_Element{span = t.rest.span, argument = arg},
+					.Binding_Rest_Element,
+				)
+			}
+			return alloc_node(
+				p,
+				ast.Array_Pattern{
+					span     = t.span,
+					elements = small_buf_finish(p, &elems),
+					rest     = rest,
+				},
+				.Array_Pattern,
+			)
+		}
+	case ^ast.Object_Assign_Target:
+		if t != nil {
+			props: Small_Buf(^ast.Binding_Property, 16)
+			for prop in t.properties {
+				switch v in prop {
+				case ^ast.Assign_Target_Property_Ident:
+					key_name := alloc_node(
+						p,
+						ast.Ident_Name{span = v.binding.span, name = v.binding.name},
+						.Ident_Name,
+					)
+					bi := alloc_node(
+						p,
+						ast.Binding_Ident{span = v.binding.span, name = v.binding.name},
+						.Binding_Ident,
+					)
+					val: ast.Binding_Pattern = bi
+					if v.init != nil {
+						val = alloc_node(
+							p,
+							ast.Assignment_Pattern{
+								span  = v.span,
+								left  = bi,
+								right = v.init,
+							},
+							.Assignment_Pattern,
+						)
+					}
+					bp := alloc_node(
+						p,
+						ast.Binding_Property{
+							span      = v.span,
+							shorthand = true,
+							computed  = false,
+							key       = key_name,
+							value     = val,
+						},
+						.Binding_Property,
+					)
+					small_buf_push(&props, bp, p.alloc)
+				case ^ast.Assign_Target_Property_Property:
+					val: ast.Binding_Pattern
+					switch b in v.binding {
+					case ^ast.Assign_Target_With_Default:
+						left := cover_assign_target_to_binding_pattern(p, b.binding)
+						val = alloc_node(
+							p,
+							ast.Assignment_Pattern{
+								span  = b.span,
+								left  = left,
+								right = b.init,
+							},
+							.Assignment_Pattern,
+						)
+					case ast.Assign_Target:
+						val = cover_assign_target_to_binding_pattern(p, b)
+					}
+					bp := alloc_node(
+						p,
+						ast.Binding_Property{
+							span      = v.span,
+							shorthand = false,
+							computed  = v.computed,
+							key       = v.name,
+							value     = val,
+						},
+						.Binding_Property,
+					)
+					small_buf_push(&props, bp, p.alloc)
+				}
+			}
+			rest: ^ast.Binding_Rest_Element = nil
+			if t.rest != nil {
+				if _, is_ident := t.rest.target.(^ast.Ident_Ref); !is_ident {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_REST_TARGET,
+						t.rest.span,
+						"object_rest_must_be_identifier",
+						expected = "identifier",
+					)
+				}
+				arg := cover_assign_target_to_binding_pattern(p, t.rest.target)
+				rest = alloc_node(
+					p,
+					ast.Binding_Rest_Element{span = t.rest.span, argument = arg},
+					.Binding_Rest_Element,
+				)
+			}
+			return alloc_node(
+				p,
+				ast.Object_Pattern{
+					span       = t.span,
+					properties = small_buf_finish(p, &props),
+					rest       = rest,
+				},
+				.Object_Pattern,
+			)
+		}
+	case ^ast.Invalid_Expr:
+		if t != nil {
+			return make_invalid_binding(p, t.span, t.diag_index)
+		}
+	}
+
+	idx := error_at(
+		p,
+		diag.DIAG_P_INVALID_DESTRUCTURING,
+		target_sp,
+		"invalid_binding_pattern",
+	)
+	return make_invalid_binding(p, target_sp, idx)
+}
+
+// --- File-private helpers ---
+
+@(private = "file", require_results)
+_parse_cover_list :: proc(p: ^Parser) -> (has_trailing_comma: bool, trailing_comma_span: sp.Span, has_spread: bool) {
+	trailing_comma_span = sp.SPAN_NONE
+
+	for !at(p, .R_Paren) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		if at(p, .Dot3) {
+			has_spread = true
+			spread_start := cur_start(p)
+			spread_tok_span := lexer.token_span(p.cur_tok)
+			bump_any(p)
+			arg := parse_assignment_expression_or_higher(p)
+			_, _ = append(
+				&p.state.cover_elements,
+				Cover_Element{
+					kind        = .Spread,
+					span        = span_enclosing(end_span(p, spread_start), ast.expr_span(arg)),
+					expr        = arg,
+					spread_span = spread_tok_span,
+				},
+			)
+		} else {
+			elem := _parse_cover_element(p)
+			_, _ = append(&p.state.cover_elements, elem)
+		}
+
+		if at(p, .Comma) {
+			comma_span := lexer.token_span(p.cur_tok)
+			bump_any(p)
+			if at(p, .R_Paren) {
+				has_trailing_comma = true
+				trailing_comma_span = comma_span
+				break
+			}
+		} else {
+			break
+		}
+	}
+
+	return has_trailing_comma, trailing_comma_span, has_spread
+}
+
+@(private = "file", require_results)
+_parse_cover_element :: proc(p: ^Parser) -> Cover_Element {
+	// Zero-overhead fast path for bare identifiers `x` and defaulted identifiers `x = expr`.
+	tok := p.cur_tok
+	if is_identifier_reference(p, tok.kind) {
+		next := peek_token(p)
+		if next.kind == .Comma || next.kind == .R_Paren {
+			if tok.kind == .Await && !ctx_has_await(p.ctx) {
+				p.state.mentions_await = true
+			}
+			ident_span := lexer.token_span(tok)
+			name := cur_ident_str(p)
+			escaped := lexer.token_is_escaped(tok)
+			bump_any(p)
+			return Cover_Element{
+				kind          = .Ident,
+				span          = ident_span,
+				ident_span    = ident_span,
+				ident_name    = name,
+				ident_escaped = escaped,
+			}
+		}
+		if next.kind == .Eq {
+			if tok.kind == .Await && !ctx_has_await(p.ctx) {
+				p.state.mentions_await = true
+			}
+			elem_start := tok.start
+			ident_span := lexer.token_span(tok)
+			name := cur_ident_str(p)
+			escaped := lexer.token_is_escaped(tok)
+			bump_any(p) // consume ident
+			bump_any(p) // consume `=`
+			init := parse_assignment_expression_or_higher(p)
+			return Cover_Element{
+				kind          = .Ident_With_Init,
+				span          = span_enclosing(end_span(p, elem_start), ident_span, ast.expr_span(init)),
+				ident_span    = ident_span,
+				ident_name    = name,
+				ident_escaped = escaped,
+				init          = init,
+			}
+		}
+	}
+
+	expr := parse_assignment_expression_or_higher(p)
+	return Cover_Element{
+		kind = .Expr,
+		span = ast.expr_span(expr),
+		expr = expr,
+	}
+}
+
+@(private = "file", require_results)
+_cover_element_to_expr :: proc(p: ^Parser, elem: Cover_Element) -> ast.Expr {
+	switch elem.kind {
+	case .Ident:
+		return alloc_node(p, ast.Ident_Ref{span = elem.ident_span, name = elem.ident_name}, .Ident_Ref)
+	case .Ident_With_Init:
+		left := alloc_node(p, ast.Ident_Ref{span = elem.ident_span, name = elem.ident_name}, .Ident_Ref)
+		return alloc_node(
+			p,
+			ast.Assignment_Expr{
+				span  = elem.span,
+				op    = .Assign,
+				left  = left,
+				right = elem.init,
+			},
+			.Assignment_Expr,
+		)
+	case .Lit_With_Init, .Expr, .Spread:
+		return elem.expr
+	}
+	return make_invalid_expr(p, elem.span, 0)
+}
+
+@(private = "file", require_results)
+_cover_elements_to_formal_params :: proc(
+	p: ^Parser,
+	start: u32,
+	end: u32,
+	elems: []Cover_Element,
+	has_trailing_comma: bool,
+	trailing_comma_span: sp.Span,
+	is_async: bool,
+) -> ^ast.Formal_Parameters {
+	items: Small_Buf(^ast.Formal_Parameter, 16)
+	rest: ^ast.Formal_Parameter_Rest = nil
+
+	for elem, idx in elems {
+		switch elem.kind {
+		case .Ident:
+			if is_async && elem.ident_name == "await" {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_AWAIT,
+					elem.ident_span,
+					"await_as_arrow_param",
+					expected = "identifier",
+					found = "await",
+				)
+			}
+			bi := alloc_node(
+				p,
+				ast.Binding_Ident{span = elem.ident_span, name = elem.ident_name},
+				.Binding_Ident,
+			)
+			param := alloc_node(
+				p,
+				ast.Formal_Parameter{
+					span    = elem.span,
+					pattern = bi,
+				},
+				.Formal_Parameter,
+			)
+			small_buf_push(&items, param, p.alloc)
+
+		case .Ident_With_Init:
+			if is_async && elem.ident_name == "await" {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_AWAIT,
+					elem.ident_span,
+					"await_as_arrow_param",
+					expected = "identifier",
+					found = "await",
+				)
+			}
+			bi := alloc_node(
+				p,
+				ast.Binding_Ident{span = elem.ident_span, name = elem.ident_name},
+				.Binding_Ident,
+			)
+			param := alloc_node(
+				p,
+				ast.Formal_Parameter{
+					span        = elem.span,
+					pattern     = bi,
+					initializer = elem.init,
+				},
+				.Formal_Parameter,
+			)
+			small_buf_push(&items, param, p.alloc)
+
+		case .Lit_With_Init, .Expr:
+			// Top-level parameter default `pat = init` populates Formal_Parameter.initializer!
+			if asgn, is_asgn := elem.expr.(^ast.Assignment_Expr); is_asgn && asgn != nil &&
+				!state_is_cover_parenthesized(&p.state, asgn.span.start) {
+				if asgn.op != .Assign {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_DESTRUCTURING,
+						asgn.span,
+						"compound_assign_in_param",
+					)
+				}
+				pat := cover_assign_target_to_binding_pattern(p, asgn.left)
+				param := alloc_node(
+					p,
+					ast.Formal_Parameter{
+						span        = asgn.span,
+						pattern     = pat,
+						initializer = asgn.right,
+					},
+					.Formal_Parameter,
+				)
+				small_buf_push(&items, param, p.alloc)
+			} else {
+				pat := cover_expr_to_binding_pattern(p, elem.expr)
+				param := alloc_node(
+					p,
+					ast.Formal_Parameter{
+						span    = span_enclosing(elem.span, ast.pattern_span(pat)),
+						pattern = pat,
+					},
+					.Formal_Parameter,
+				)
+				small_buf_push(&items, param, p.alloc)
+			}
+
+		case .Spread:
+			if idx != len(elems) - 1 {
+				_ = error_at(
+					p,
+					diag.DIAG_P_SPREAD_LAST_ELEMENT,
+					elem.span,
+					"rest_must_be_last",
+				)
+			} else if has_trailing_comma {
+				_ = error_at(
+					p,
+					diag.DIAG_P_REST_TRAILING_COMMA,
+					trailing_comma_span,
+					"rest_trailing_comma",
+					hint = "remove_trailing_comma",
+				)
+			}
+			if _, is_asgn := elem.expr.(^ast.Assignment_Expr); is_asgn {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_REST_TARGET,
+					elem.span,
+					"rest_param_initializer",
+					hint = "remove_default_value",
+				)
+			}
+			arg := cover_expr_to_binding_pattern(p, elem.expr)
+			rest_span := span_enclosing(elem.span, ast.pattern_span(arg))
+			bre := alloc_node(
+				p,
+				ast.Binding_Rest_Element{span = rest_span, argument = arg},
+				.Binding_Rest_Element,
+			)
+			rest = alloc_node(
+				p,
+				ast.Formal_Parameter_Rest{span = rest_span, rest = bre},
+				.Formal_Parameter_Rest,
+			)
+		}
+	}
+
+	params_span := sp.from_bounds(start, max(start, end))
+	item_slice := small_buf_finish(p, &items)
+	if len(item_slice) > 0 {
+		params_span = span_enclosing(params_span, item_slice[len(item_slice) - 1].span)
+	}
+	if rest != nil {
+		params_span = span_enclosing(params_span, rest.span)
+	}
+	return alloc_node(
+		p,
+		ast.Formal_Parameters{
+			span  = params_span,
+			kind  = .Arrow_Formal,
+			items = item_slice,
+			rest  = rest,
+		},
+		.Formal_Parameters,
+	)
+}
+
+@(private = "file", require_results)
+_array_expr_to_assign_target :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.Array_Assign_Target {
+	if comma_span, has_tc := p.state.trailing_commas[arr.span.start]; has_tc {
+		delete_key(&p.state.trailing_commas, arr.span.start)
+		_ = error_at(
+			p,
+			diag.DIAG_P_REST_TRAILING_COMMA,
+			comma_span,
+			"rest_trailing_comma",
+			hint = "remove_trailing_comma",
+		)
+	}
+
+	elems: Small_Buf(ast.Array_Assign_Target_Elem, 16)
+	rest: ^ast.Assign_Target_Rest = nil
+
+	for el, idx in arr.elements {
+		switch v in el {
+		case ^ast.Elision:
+			small_buf_push(&elems, ast.Array_Assign_Target_Elem(v), p.alloc)
+		case ^ast.Spread_Element:
+			if idx != len(arr.elements) - 1 {
+				_ = error_at(
+					p,
+					diag.DIAG_P_SPREAD_LAST_ELEMENT,
+					v.span,
+					"rest_must_be_last",
+				)
+			}
+			if _, is_asgn := v.argument.(^ast.Assignment_Expr); is_asgn {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_REST_TARGET,
+					v.span,
+					"rest_element_initializer",
+					hint = "remove_default_value",
+				)
+			}
+			target := expr_to_assign_target(p, v.argument)
+			rest = alloc_node(
+				p,
+				ast.Assign_Target_Rest{
+					span   = span_enclosing(v.span, ast.assign_target_span(target)),
+					target = target,
+				},
+				.Assign_Target_Rest,
+			)
+		case ast.Expr:
+			small_buf_push(&elems, _expr_to_array_assign_target_elem(p, v), p.alloc)
+		}
+	}
+
+	return alloc_node(
+		p,
+		ast.Array_Assign_Target{
+			span     = arr.span,
+			elements = small_buf_finish(p, &elems),
+			rest     = rest,
+		},
+		.Array_Assign_Target,
+	)
+}
+
+@(private = "file", require_results)
+_expr_to_array_assign_target_elem :: proc(p: ^Parser, expr: ast.Expr) -> ast.Array_Assign_Target_Elem {
+	if asgn, is_asgn := expr.(^ast.Assignment_Expr); is_asgn && asgn != nil {
+		if asgn.op != .Assign {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_ASSIGN_TARGET,
+				asgn.span,
+				"invalid_destructuring_default",
+			)
+		}
+		return alloc_node(
+			p,
+			ast.Assign_Target_With_Default{
+				span    = asgn.span,
+				binding = asgn.left,
+				init    = asgn.right,
+			},
+			.Assign_Target_With_Default,
+		)
+	}
+	return expr_to_assign_target(p, expr)
+}
+
+@(private = "file", require_results)
+_expr_to_assign_target_maybe_default :: proc(p: ^Parser, expr: ast.Expr) -> ast.Assign_Target_Maybe_Default {
+	if asgn, is_asgn := expr.(^ast.Assignment_Expr); is_asgn && asgn != nil {
+		if asgn.op != .Assign {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_ASSIGN_TARGET,
+				asgn.span,
+				"invalid_destructuring_default",
+			)
+		}
+		return alloc_node(
+			p,
+			ast.Assign_Target_With_Default{
+				span    = asgn.span,
+				binding = asgn.left,
+				init    = asgn.right,
+			},
+			.Assign_Target_With_Default,
+		)
+	}
+	return expr_to_assign_target(p, expr)
+}
+
+@(private = "file", require_results)
+_object_expr_to_assign_target :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^ast.Object_Assign_Target {
+	if comma_span, has_tc := p.state.trailing_commas[obj.span.start]; has_tc {
+		delete_key(&p.state.trailing_commas, obj.span.start)
+		_ = error_at(
+			p,
+			diag.DIAG_P_REST_TRAILING_COMMA,
+			comma_span,
+			"rest_trailing_comma",
+			hint = "remove_trailing_comma",
+		)
+	}
+
+	props: Small_Buf(ast.Assign_Target_Property, 16)
+	rest: ^ast.Assign_Target_Rest = nil
+
+	for prop, idx in obj.properties {
+		switch v in prop {
+		case ^ast.Spread_Element:
+			if idx != len(obj.properties) - 1 {
+				_ = error_at(
+					p,
+					diag.DIAG_P_SPREAD_LAST_ELEMENT,
+					v.span,
+					"rest_must_be_last",
+				)
+			}
+			#partial switch _ in v.argument {
+			case ^ast.Array_Expr, ^ast.Object_Expr, ^ast.Assignment_Expr:
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_REST_TARGET,
+					v.span,
+					"invalid_object_rest_target",
+				)
+			}
+			target := simple_assign_target_to_assign_target(expr_to_simple_assign_target(p, v.argument))
+			rest = alloc_node(
+				p,
+				ast.Assign_Target_Rest{
+					span   = span_enclosing(v.span, ast.assign_target_span(target)),
+					target = target,
+				},
+				.Assign_Target_Rest,
+			)
+		case ^ast.Object_Method_Property:
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_ASSIGN_TARGET,
+				v.span,
+				"method_in_assign_target",
+			)
+		case ^ast.Object_Property:
+			if .Shorthand in v.flags {
+				ident_ref, _ := v.value.(^ast.Ident_Ref)
+				if ident_ref == nil {
+					ident_ref = alloc_node(p, ast.Ident_Ref{span = v.span}, .Ident_Ref)
+				}
+				init: ast.Expr = nil
+				if entry, has_init := p.state.cover_initialized_name[v.span.start]; has_init {
+					delete_key(&p.state.cover_initialized_name, v.span.start)
+					init = entry.initializer
+				}
+				node := alloc_node(
+					p,
+					ast.Assign_Target_Property_Ident{
+						span    = v.span,
+						binding = ident_ref,
+						init    = init,
+					},
+					.Assign_Target_Property_Ident,
+				)
+				small_buf_push(&props, ast.Assign_Target_Property(node), p.alloc)
+			} else {
+				binding := _expr_to_assign_target_maybe_default(p, v.value)
+				node := alloc_node(
+					p,
+					ast.Assign_Target_Property_Property{
+						span     = v.span,
+						computed = .Computed in v.flags,
+						name     = v.key,
+						binding  = binding,
+					},
+					.Assign_Target_Property_Property,
+				)
+				small_buf_push(&props, ast.Assign_Target_Property(node), p.alloc)
+			}
+		}
+	}
+
+	return alloc_node(
+		p,
+		ast.Object_Assign_Target{
+			span       = obj.span,
+			properties = small_buf_finish(p, &props),
+			rest       = rest,
+		},
+		.Object_Assign_Target,
+	)
+}
+
+@(private = "file", require_results)
+_array_expr_to_binding_pattern :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.Array_Pattern {
+	if comma_span, has_tc := p.state.trailing_commas[arr.span.start]; has_tc {
+		delete_key(&p.state.trailing_commas, arr.span.start)
+		_ = error_at(
+			p,
+			diag.DIAG_P_REST_TRAILING_COMMA,
+			comma_span,
+			"rest_trailing_comma",
+			hint = "remove_trailing_comma",
+		)
+	}
+
+	elems: Small_Buf(ast.Array_Pattern_Elem, 16)
+	rest: ^ast.Binding_Rest_Element = nil
+
+	for el, idx in arr.elements {
+		switch v in el {
+		case ^ast.Elision:
+			small_buf_push(&elems, ast.Array_Pattern_Elem(v), p.alloc)
+		case ^ast.Spread_Element:
+			if idx != len(arr.elements) - 1 {
+				_ = error_at(
+					p,
+					diag.DIAG_P_SPREAD_LAST_ELEMENT,
+					v.span,
+					"rest_must_be_last",
+				)
+			}
+			if _, is_asgn := v.argument.(^ast.Assignment_Expr); is_asgn {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_REST_TARGET,
+					v.span,
+					"rest_element_initializer",
+					hint = "remove_default_value",
+				)
+			}
+			arg := cover_expr_to_binding_pattern(p, v.argument)
+			rest = alloc_node(
+				p,
+				ast.Binding_Rest_Element{
+					span     = span_enclosing(v.span, ast.pattern_span(arg)),
+					argument = arg,
+				},
+				.Binding_Rest_Element,
+			)
+		case ast.Expr:
+			bp := cover_expr_to_binding_pattern(p, v)
+			small_buf_push(&elems, ast.Array_Pattern_Elem(bp), p.alloc)
+		}
+	}
+
+	return alloc_node(
+		p,
+		ast.Array_Pattern{
+			span     = arr.span,
+			elements = small_buf_finish(p, &elems),
+			rest     = rest,
+		},
+		.Array_Pattern,
+	)
+}
+
+@(private = "file", require_results)
+_object_expr_to_binding_pattern :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^ast.Object_Pattern {
+	if comma_span, has_tc := p.state.trailing_commas[obj.span.start]; has_tc {
+		delete_key(&p.state.trailing_commas, obj.span.start)
+		_ = error_at(
+			p,
+			diag.DIAG_P_REST_TRAILING_COMMA,
+			comma_span,
+			"rest_trailing_comma",
+			hint = "remove_trailing_comma",
+		)
+	}
+
+	props: Small_Buf(^ast.Binding_Property, 16)
+	rest: ^ast.Binding_Rest_Element = nil
+
+	for prop, idx in obj.properties {
+		switch v in prop {
+		case ^ast.Spread_Element:
+			if idx != len(obj.properties) - 1 {
+				_ = error_at(
+					p,
+					diag.DIAG_P_SPREAD_LAST_ELEMENT,
+					v.span,
+					"rest_must_be_last",
+				)
+			}
+			if _, is_ident := v.argument.(^ast.Ident_Ref); !is_ident {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_REST_TARGET,
+					v.span,
+					"object_rest_must_be_identifier",
+					expected = "identifier",
+				)
+			}
+			arg := cover_expr_to_binding_pattern(p, v.argument)
+			rest = alloc_node(
+				p,
+				ast.Binding_Rest_Element{
+					span     = span_enclosing(v.span, ast.pattern_span(arg)),
+					argument = arg,
+				},
+				.Binding_Rest_Element,
+			)
+		case ^ast.Object_Method_Property:
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DESTRUCTURING,
+				v.span,
+				"method_in_binding_pattern",
+			)
+		case ^ast.Object_Property:
+			if .Shorthand in v.flags {
+				ident_ref, _ := v.value.(^ast.Ident_Ref)
+				bi_span := ident_ref.span if ident_ref != nil else v.span
+				bi_name := ident_ref.name if ident_ref != nil else ""
+				bi := alloc_node(p, ast.Binding_Ident{span = bi_span, name = bi_name}, .Binding_Ident)
+				val: ast.Binding_Pattern = bi
+				if entry, has_init := p.state.cover_initialized_name[v.span.start]; has_init {
+					delete_key(&p.state.cover_initialized_name, v.span.start)
+					val = alloc_node(
+						p,
+						ast.Assignment_Pattern{
+							span  = v.span,
+							left  = bi,
+							right = entry.initializer,
+						},
+						.Assignment_Pattern,
+					)
+				}
+				bp := alloc_node(
+					p,
+					ast.Binding_Property{
+						span      = v.span,
+						shorthand = true,
+						computed  = false,
+						key       = v.key,
+						value     = val,
+					},
+					.Binding_Property,
+				)
+				small_buf_push(&props, bp, p.alloc)
+			} else {
+				val := cover_expr_to_binding_pattern(p, v.value)
+				bp := alloc_node(
+					p,
+					ast.Binding_Property{
+						span      = v.span,
+						shorthand = false,
+						computed  = .Computed in v.flags,
+						key       = v.key,
+						value     = val,
+					},
+					.Binding_Property,
+				)
+				small_buf_push(&props, bp, p.alloc)
+			}
+		}
+	}
+
+	return alloc_node(
+		p,
+		ast.Object_Pattern{
+			span       = obj.span,
+			properties = small_buf_finish(p, &props),
+			rest       = rest,
+		},
+		.Object_Pattern,
+	)
 }

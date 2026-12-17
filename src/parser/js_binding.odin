@@ -3,27 +3,535 @@
 package parser
 
 import "mimir:ast"
+import "mimir:diag"
 import "mimir:lexer"
+import sp "mimir:span"
 
-// Stubs for Track 2 (JS binding patterns & formal parameters). Replaced in Track 2 implementation.
-
+// Parse a BindingPattern: Object_Pattern, Array_Pattern, or Binding_Ident.
 @(require_results)
 parse_binding_pattern :: proc(p: ^Parser) -> ast.Binding_Pattern {
-	return make_invalid_binding(p, lexer.token_span(p.cur_tok), 0)
+	if !enter_depth(p) {
+		return make_invalid_binding(p, lexer.token_span(p.cur_tok), 0)
+	}
+	defer exit_depth(p)
+
+	#partial switch cur_kind(p) {
+	case .L_Curly:
+		return parse_object_pattern(p)
+	case .L_Brack:
+		return parse_array_pattern(p)
+	case:
+		if is_binding_identifier(p, cur_kind(p)) || lexer.kind_is_identifier_name(cur_kind(p)) {
+			return parse_binding_identifier(p)
+		}
+		tok_span := lexer.token_span(p.cur_tok)
+		idx := _fail_or_error(
+			p,
+			diag.Diagnostic{
+				span     = tok_span,
+				code     = diag.DIAG_P_EXPECTED_TOKEN,
+				severity = .Error,
+				tag      = "expected_binding_pattern",
+				expected = "binding_pattern",
+				found    = token_display_name(p, p.cur_tok),
+			},
+		)
+		return make_invalid_binding(p, tok_span, idx)
+	}
 }
 
+// Parse a BindingPattern with an optional `= AssignmentExpression` default initializer
+// (used inside Object_Pattern and Array_Pattern, producing Assignment_Pattern).
+@(require_results)
+parse_binding_pattern_with_default :: proc(p: ^Parser) -> ast.Binding_Pattern {
+	start := cur_start(p)
+	pat := parse_binding_pattern(p)
+	if has_fatal_error(p) {
+		return pat
+	}
+	if eat(p, .Eq) {
+		right := parse_assignment_expression_or_higher(p)
+		span := span_enclosing(end_span(p, start), ast.pattern_span(pat), ast.expr_span(right))
+		return alloc_node(
+			p,
+			ast.Assignment_Pattern{
+				span  = span,
+				left  = pat,
+				right = right,
+			},
+			.Assignment_Pattern,
+		)
+	}
+	return pat
+}
+
+// Parse a BindingIdentifier, validating contextual await/yield and escaped reserved keywords.
 @(require_results)
 parse_binding_identifier :: proc(p: ^Parser) -> ^ast.Binding_Ident {
-	span := lexer.token_span(p.cur_tok)
+	tok := p.cur_tok
+	tok_span := lexer.token_span(tok)
+
+	if !is_binding_identifier(p, tok.kind) {
+		if tok.kind == .Await && ctx_has_await(p.ctx) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_AWAIT,
+				tok_span,
+				"await_as_binding_identifier",
+				expected = "identifier",
+				found = "await",
+			)
+		} else if tok.kind == .Yield && ctx_has_yield(p.ctx) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_YIELD,
+				tok_span,
+				"yield_as_binding_identifier",
+				expected = "identifier",
+				found = "yield",
+			)
+		} else if lexer.token_is_escaped(tok) && lexer.kind_is_reserved_keyword(tok.kind) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_ESCAPED_KEYWORD,
+				tok_span,
+				"escaped_keyword_as_binding",
+				expected = "identifier",
+				found = token_display_name(p, tok),
+			)
+		} else if lexer.kind_is_identifier_name(tok.kind) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_UNEXPECTED_IDENTIFIER,
+				tok_span,
+				"reserved_keyword_as_binding",
+				expected = "identifier",
+				found = token_display_name(p, tok),
+			)
+		} else {
+			_ = _fail_or_error(
+				p,
+				diag.Diagnostic{
+					span     = tok_span,
+					code     = diag.DIAG_P_UNEXPECTED_IDENTIFIER,
+					severity = .Error,
+					tag      = "expected_binding_identifier",
+					expected = "identifier",
+					found    = token_display_name(p, tok),
+				},
+			)
+			return alloc_node(
+				p,
+				ast.Binding_Ident{span = sp.empty_at(tok.start), name = ""},
+				.Binding_Ident,
+			)
+		}
+	}
+
+	if tok.kind == .Await && !ctx_has_await(p.ctx) {
+		p.state.mentions_await = true
+	}
+
 	name := cur_ident_str(p)
 	bump_any(p)
-	return alloc_node(p, ast.Binding_Ident{span = span, name = name}, .Binding_Ident)
+	return alloc_node(p, ast.Binding_Ident{span = tok_span, name = name}, .Binding_Ident)
 }
 
+// Parse an ObjectBindingPattern `{ a, b = 1, c: d, [e]: f = 2, ...rest }`.
+@(require_results)
+parse_object_pattern :: proc(p: ^Parser) -> ^ast.Object_Pattern {
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Curly)
+
+	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	defer ctx_restore(p, prev_ctx)
+
+	props: Small_Buf(^ast.Binding_Property, 16)
+	rest: ^ast.Binding_Rest_Element = nil
+
+	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		if at(p, .Dot3) {
+			rest_start := cur_start(p)
+			bump_any(p)
+
+			arg: ast.Binding_Pattern
+			if at(p, .L_Curly) || at(p, .L_Brack) {
+				bad := parse_binding_pattern(p)
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_REST_TARGET,
+					ast.pattern_span(bad),
+					"object_rest_must_be_identifier",
+					expected = "identifier",
+				)
+				arg = bad
+			} else {
+				arg = parse_binding_pattern(p)
+			}
+
+			if at(p, .Eq) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_REST_TARGET,
+					lexer.token_span(p.cur_tok),
+					"rest_element_initializer",
+					hint = "remove_default_value",
+				)
+				bump_any(p)
+				_ = parse_assignment_expression_or_higher(p)
+			}
+
+			rest_span := span_enclosing(end_span(p, rest_start), ast.pattern_span(arg))
+			rest = alloc_node(
+				p,
+				ast.Binding_Rest_Element{span = rest_span, argument = arg},
+				.Binding_Rest_Element,
+			)
+
+			if at(p, .Comma) {
+				comma_span := lexer.token_span(p.cur_tok)
+				bump_any(p)
+				if at(p, .R_Curly) {
+					_ = error_at(
+						p,
+						diag.DIAG_P_REST_TRAILING_COMMA,
+						comma_span,
+						"rest_trailing_comma",
+						hint = "remove_trailing_comma",
+					)
+					break
+				}
+				_ = error_at(
+					p,
+					diag.DIAG_P_SPREAD_LAST_ELEMENT,
+					rest.span,
+					"rest_must_be_last",
+				)
+				continue
+			}
+			break
+		}
+
+		prop := _parse_binding_property(p)
+		small_buf_push(&props, prop, p.alloc)
+
+		if !eat(p, .Comma) {
+			break
+		}
+	}
+
+	_ = expect_closing(p, .R_Curly, open_span)
+	pat_span := end_span(p, start)
+	prop_slice := small_buf_finish(p, &props)
+	if len(prop_slice) > 0 {
+		pat_span = span_enclosing(pat_span, prop_slice[len(prop_slice) - 1].span)
+	}
+	if rest != nil {
+		pat_span = span_enclosing(pat_span, rest.span)
+	}
+	return alloc_node(
+		p,
+		ast.Object_Pattern{
+			span       = pat_span,
+			properties = prop_slice,
+			rest       = rest,
+		},
+		.Object_Pattern,
+	)
+}
+
+// Parse an ArrayBindingPattern `[a, , b = 1, ...rest]`.
+@(require_results)
+parse_array_pattern :: proc(p: ^Parser) -> ^ast.Array_Pattern {
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Brack)
+
+	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	defer ctx_restore(p, prev_ctx)
+
+	elems: Small_Buf(ast.Array_Pattern_Elem, 16)
+	rest: ^ast.Binding_Rest_Element = nil
+
+	for !at(p, .R_Brack) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		if at(p, .Comma) {
+			elision_span := sp.empty_at(cur_start(p))
+			bump_any(p)
+			el := alloc_node(p, ast.Elision{span = elision_span}, .Elision)
+			small_buf_push(&elems, ast.Array_Pattern_Elem(el), p.alloc)
+			continue
+		}
+
+		if at(p, .Dot3) {
+			rest_start := cur_start(p)
+			bump_any(p)
+			arg := parse_binding_pattern(p)
+
+			if at(p, .Eq) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_REST_TARGET,
+					lexer.token_span(p.cur_tok),
+					"rest_element_initializer",
+					hint = "remove_default_value",
+				)
+				bump_any(p)
+				_ = parse_assignment_expression_or_higher(p)
+			}
+
+			rest_span := span_enclosing(end_span(p, rest_start), ast.pattern_span(arg))
+			rest = alloc_node(
+				p,
+				ast.Binding_Rest_Element{span = rest_span, argument = arg},
+				.Binding_Rest_Element,
+			)
+
+			if at(p, .Comma) {
+				comma_span := lexer.token_span(p.cur_tok)
+				bump_any(p)
+				if at(p, .R_Brack) {
+					_ = error_at(
+						p,
+						diag.DIAG_P_REST_TRAILING_COMMA,
+						comma_span,
+						"rest_trailing_comma",
+						hint = "remove_trailing_comma",
+					)
+					break
+				}
+				_ = error_at(
+					p,
+					diag.DIAG_P_SPREAD_LAST_ELEMENT,
+					rest.span,
+					"rest_must_be_last",
+				)
+				continue
+			}
+			break
+		}
+
+		elem := parse_binding_pattern_with_default(p)
+		small_buf_push(&elems, ast.Array_Pattern_Elem(elem), p.alloc)
+
+		if !eat(p, .Comma) {
+			break
+		}
+	}
+
+	_ = expect_closing(p, .R_Brack, open_span)
+	pat_span := end_span(p, start)
+	elem_slice := small_buf_finish(p, &elems)
+	if len(elem_slice) > 0 {
+		pat_span = span_enclosing(pat_span, ast.array_pattern_elem_span(elem_slice[len(elem_slice) - 1]))
+	}
+	if rest != nil {
+		pat_span = span_enclosing(pat_span, rest.span)
+	}
+	return alloc_node(
+		p,
+		ast.Array_Pattern{
+			span     = pat_span,
+			elements = elem_slice,
+			rest     = rest,
+		},
+		.Array_Pattern,
+	)
+}
+
+// Parse a FormalParameters list `(a, b = 1, { c } = obj, ...rest)`.
+// Top-level parameter default initializers populate Formal_Parameter.initializer (not Assignment_Pattern).
 @(require_results)
 parse_formal_parameters :: proc(p: ^Parser, kind: ast.Formal_Param_Kind) -> ^ast.Formal_Parameters {
-	return alloc_node(p, ast.Formal_Parameters{
-		span = lexer.token_span(p.cur_tok),
-		kind = kind,
-	}, .Formal_Parameters)
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Paren)
+
+	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	defer ctx_restore(p, prev_ctx)
+
+	items: Small_Buf(^ast.Formal_Parameter, 16)
+	rest: ^ast.Formal_Parameter_Rest = nil
+
+	for !at(p, .R_Paren) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		if at(p, .Dot3) {
+			rest_start := cur_start(p)
+			bump_any(p)
+			arg := parse_binding_pattern(p)
+
+			if at(p, .Eq) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_REST_TARGET,
+					lexer.token_span(p.cur_tok),
+					"rest_param_initializer",
+					hint = "remove_default_value",
+				)
+				bump_any(p)
+				_ = parse_assignment_expression_or_higher(p)
+			}
+
+			rest_span := span_enclosing(end_span(p, rest_start), ast.pattern_span(arg))
+			bre := alloc_node(
+				p,
+				ast.Binding_Rest_Element{span = rest_span, argument = arg},
+				.Binding_Rest_Element,
+			)
+			rest = alloc_node(
+				p,
+				ast.Formal_Parameter_Rest{span = rest_span, rest = bre},
+				.Formal_Parameter_Rest,
+			)
+
+			if at(p, .Comma) {
+				comma_span := lexer.token_span(p.cur_tok)
+				bump_any(p)
+				if at(p, .R_Paren) {
+					_ = error_at(
+						p,
+						diag.DIAG_P_REST_TRAILING_COMMA,
+						comma_span,
+						"rest_trailing_comma",
+						hint = "remove_trailing_comma",
+					)
+					break
+				}
+				_ = error_at(
+					p,
+					diag.DIAG_P_SPREAD_LAST_ELEMENT,
+					rest.span,
+					"rest_must_be_last",
+				)
+				continue
+			}
+			break
+		}
+
+		param_start := cur_start(p)
+		pat := parse_binding_pattern(p)
+		init: ast.Expr = nil
+		if !has_fatal_error(p) && eat(p, .Eq) {
+			init = parse_assignment_expression_or_higher(p)
+		}
+
+		param_span := span_enclosing(end_span(p, param_start), ast.pattern_span(pat))
+		if init != nil {
+			param_span = span_enclosing(param_span, ast.expr_span(init))
+		}
+		param := alloc_node(
+			p,
+			ast.Formal_Parameter{
+				span        = param_span,
+				pattern     = pat,
+				initializer = init,
+			},
+			.Formal_Parameter,
+		)
+		small_buf_push(&items, param, p.alloc)
+
+		if !eat(p, .Comma) {
+			break
+		}
+	}
+
+	_ = expect_closing(p, .R_Paren, open_span)
+	params_span := end_span(p, start)
+	item_slice := small_buf_finish(p, &items)
+	if len(item_slice) > 0 {
+		params_span = span_enclosing(params_span, item_slice[len(item_slice) - 1].span)
+	}
+	if rest != nil {
+		params_span = span_enclosing(params_span, rest.span)
+	}
+	return alloc_node(
+		p,
+		ast.Formal_Parameters{
+			span  = params_span,
+			kind  = kind,
+			items = item_slice,
+			rest  = rest,
+		},
+		.Formal_Parameters,
+	)
+}
+
+// --- File-private helpers ---
+
+@(private = "file", require_results)
+_parse_binding_property :: proc(p: ^Parser) -> ^ast.Binding_Property {
+	prop_start := cur_start(p)
+	key_tok := p.cur_tok
+
+	// Check shorthand binding property: `{ a }`, `{ a = 1 }`.
+	if lexer.kind_is_identifier_name(key_tok.kind) {
+		next := peek_token(p)
+		if next.kind == .Comma || next.kind == .R_Curly || next.kind == .Eq {
+			ident_flags: ast.Ident_Flags
+			if lexer.token_is_escaped(key_tok) {
+				ident_flags += {.Has_Escapes}
+			}
+			binding := parse_binding_identifier(p)
+			key_node := alloc_node(
+				p,
+				ast.Ident_Name{
+					span  = binding.span,
+					flags = ident_flags,
+					name  = binding.name,
+				},
+				.Ident_Name,
+			)
+			val: ast.Binding_Pattern = binding
+			if !has_fatal_error(p) && eat(p, .Eq) {
+				right := parse_assignment_expression_or_higher(p)
+				asgn_span := span_enclosing(end_span(p, prop_start), binding.span, ast.expr_span(right))
+				val = alloc_node(
+					p,
+					ast.Assignment_Pattern{
+						span  = asgn_span,
+						left  = binding,
+						right = right,
+					},
+					.Assignment_Pattern,
+				)
+			}
+			prop_span := span_enclosing(end_span(p, prop_start), key_node.span, ast.pattern_span(val))
+			return alloc_node(
+				p,
+				ast.Binding_Property{
+					span      = prop_span,
+					shorthand = true,
+					computed  = false,
+					key       = key_node,
+					value     = val,
+				},
+				.Binding_Property,
+			)
+		}
+	}
+
+	key, computed := parse_property_key(p)
+	if !computed {
+		if priv, is_priv := key.(^ast.Private_Ident); is_priv && priv != nil {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_PRIVATE_IDENT,
+				priv.span,
+				"private_ident_in_object_pattern",
+			)
+		}
+	}
+	_ = expect(p, .Colon)
+	val := parse_binding_pattern_with_default(p)
+	prop_span := span_enclosing(end_span(p, prop_start), ast.property_key_span(key), ast.pattern_span(val))
+	return alloc_node(
+		p,
+		ast.Binding_Property{
+			span      = prop_span,
+			shorthand = false,
+			computed  = computed,
+			key       = key,
+			value     = val,
+		},
+		.Binding_Property,
+	)
 }
