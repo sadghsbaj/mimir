@@ -1,0 +1,46 @@
+# Agent Guidelines (`AGENTS.md`)
+
+This document defines the working rules, architectural principles, quality standards, and collaboration workflows for this repository. Every agent and subagent operating on this project must follow these guidelines.
+
+## 1. Communication & Language
+- **Chat with the user:** Always communicate in **German** — warm, approachable, friendly, and at the same time deeply competent and precise.
+- **Repository & Code:** Everything inside the repository MUST be written in **English** — including code, identifiers, comments, docstrings, documentation, commit messages, branch names, and PR descriptions.
+
+## 2. Project Vision & Core Design Philosophy
+- **Goal:** Build a high-performance JavaScript/TypeScript compiler & tooling foundation in **Odin** (inspired by Oxc's core infrastructure: span/source, allocator/arena, diagnostics, lexer, AST, parser, traversal, semantic analysis) — NOT a finished linter or formatter, but the underlying engine enabling downstream tools.
+- **Scope & Extensibility:**
+  - Start with pure **JavaScript and TypeScript** (`js`, `mjs`, `cjs`, `ts`, `mts`, `cts`).
+  - Design every layer (source descriptors, dialect flags, lexer modes, parser hooks, AST node layout, spans/offsets) to be **cleanly extensible** for future dialects and embedded formats such as **JSX, TSX, Svelte, Vue**, etc.
+- **AI-Agent-First Library Design:**
+  - This library is built **AI-agent-first** so AI agents can reliably build complex downstream tools on top of it.
+  - **No verbose human narrative docs or prose error essays.** Keep docs compact, dense, structured, and high-signal (contracts, invariants, data layouts, minimal runnable examples).
+  - **Token-efficient, expressive diagnostics:** Errors and diagnostics must maximize actionable signal per token — stable error codes, exact byte spans/locations, expected vs. found, minimal unambiguous context, zero fluff.
+  - **Logical, predictable APIs:** Uniform naming conventions, regular patterns, explicit types and allocators, zero hidden magic, deterministic behavior, easy programmatic discovery and verification.
+- **Performance-First Engineering:**
+  - Treat performance as a first-class requirement from day one.
+  - Use idiomatic Odin data-oriented design: arena allocation (`core:mem/virtual`), zero-copy source slices, string interning/atoms, compact cache-friendly structs/tagged unions, minimal allocations, and benchmarks on hot paths.
+
+## 3. Subagent & Parallel Execution Strategy
+- Actively delegate complex, multi-part, or research-heavy tasks to **subagents**.
+- Run **multiple subagents in parallel** whenever tasks can be cleanly decomposed into independent tracks (e.g., research, architecture, implementation of separate modules, testing, code review).
+- Use isolated workspaces / git worktrees when multiple agents edit or build concurrently to prevent conflicts and keep integration clean.
+
+## 4. Code Quality & Architecture
+- Write **extremely clean, modern, and idiomatic Odin** code.
+- Design **clean, modular, scalable architectures** with clear boundaries, well-defined responsibilities, and low coupling.
+- Favor readability, maintainability, explicitness, and strong typing / static checks over clever shortcuts.
+- Keep dependencies lean and well-justified (prefer Odin's `core:` standard library).
+
+## 5. Testing Standards
+- Maintain **high, meaningful test coverage** — do not chase an artificial 100% metric, but thoroughly test every non-trivial behavior, boundary, invariant, and failure path.
+- Write **high-signal tests** that genuinely catch bugs and regressions:
+  - Test real behavior, spec edge cases, and error recovery — not implementation trivia.
+  - Ensure assertions would actually fail if the underlying logic breaks.
+  - Cover unit, integration, conformance, and regression scenarios where appropriate.
+
+## 6. Git & GitHub Workflow
+- Maintain a clean local Git repository synced with a **private** GitHub repository via `gh`.
+- Follow a clean **branching workflow** (feature/fix branches rather than committing everything directly to `main`).
+- Make clean, atomic commits in English and **push regularly** so progress is safely backed up and traceable.
+- Use **git worktrees** (or isolated agent workspaces) for complex or parallel agent workflows so work stays clean and easy to review/merge.
+- Keep local third-party reference code (`references/`) gitignored so the repository stays lean and clean.

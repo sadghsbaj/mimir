@@ -1,0 +1,27 @@
+# Local third-party reference code
+references/
+
+# Build artifacts
+build/
+bin/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.out
+*.pdb
+*.dSYM/
+
+# Diagnostics, profiling & logs
+*.profraw
+*.profdata
+*.log
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
