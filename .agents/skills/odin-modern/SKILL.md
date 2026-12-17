@@ -4,7 +4,7 @@ description: >-
   Version-aware, compiler-verified Odin development guide pinned to this repository's
   installed toolchain (dev-2026-12, ARM64 Linux). Use whenever writing, reviewing,
   refactoring, benchmarking, or debugging Odin (.odin) code, compiler/vet flags,
-  core:/base: APIs, arenas, SIMD, SoA, or tests in fast-lint.
+  core:/base: APIs, arenas, SIMD, SoA, or tests in mimir.
 ---
 
 # Odin Modern Development & Verification Runbook
@@ -28,16 +28,16 @@ When unsure about a syntax detail, attribute, or stdlib signature:
 ## 2. Mandatory Project Quality Gates (`dev-2026-12`)
 
 ### Strict Static Check (Odin's Built-In Linter)
-Run on every modified package (and across packages via `-workspace`):
+Prefer the repository Makefile gates (`make check`, `make test`, `make asan`, `make verify`, optionally scoped with `PKG=<name>`). Under the hood, run on every modified package (and across packages via `-workspace`) with `-collection:mimir=src`:
 
 ```bash
 # Single library package (no main)
-odin check <pkg-dir> -no-entry-point \
+odin check <pkg-dir> -no-entry-point -collection:mimir=src \
   -vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access \
   -strict-style -disallow-do -warnings-as-errors
 
 # Multi-package workspace (+ unused procedure detection on named packages)
-odin check <dir1> <dir2> -workspace -no-entry-point \
+odin check <dir1> <dir2> -workspace -no-entry-point -collection:mimir=src \
   -vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access \
   -vet-unused-procedures -vet-packages:<pkg1>,<pkg2> \
   -strict-style -disallow-do -warnings-as-errors
@@ -49,13 +49,15 @@ odin check <dir1> <dir2> -workspace -no-entry-point \
 ### Test & Memory-Safety Gate
 ```bash
 # Standard test run (fails immediately on ANY leak or bad free)
-odin test <pkg-dir> \
+odin test <pkg-dir> -collection:mimir=src \
   -vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access \
   -strict-style -disallow-do -warnings-as-errors \
   -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_FANCY=false
 
 # AddressSanitizer lane (catches stack/global OOB + base:sanitizer arena poisoning)
-odin test <pkg-dir> -sanitize:address \
+odin test <pkg-dir> -collection:mimir=src -sanitize:address \
+  -vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access \
+  -strict-style -disallow-do -warnings-as-errors \
   -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_FANCY=false
 ```
 

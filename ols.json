@@ -1,0 +1,11 @@
+{
+	"$schema": "https://raw.githubusercontent.com/DanielGavin/ols/master/misc/ols.schema.json",
+	"collections": [
+		{
+			"name": "mimir",
+			"path": "src"
+		}
+	],
+	"enable_checker_on_change": true,
+	"enable_semantic_tokens": true
+}

@@ -1,0 +1,328 @@
+# `mimir` — Architecture & Contract Specification
+
+**Project:** `mimir` — High-performance, AI-agent-first JavaScript/TypeScript compiler & tooling foundation in **Odin** (`dev-2026-12`).  
+**Collection:** `-collection:mimir=src` (`import "mimir:span"`, `import "mimir:ast"`, `import "mimir:parser"`, `import "mimir:semantic"`, ...)  
+**Scope:** Pure JS/TS (`js`, `mjs`, `cjs`, `ts`, `mts`, `cts`) first; architected day-1 for **JSX, TSX, Svelte, Vue**, and downstream platform tools (linter, formatter, incremental TS typechecker, test runner/coverage, LSP).  
+**Quality Gate:** `Makefile` + `scripts/` enforcing strict `-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors`, `#+vet explicit-allocators`, `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`, and `-sanitize:address`.
+
+---
+
+## 1. Package Map & Acyclic DAG (13 Packages, L0 -> L5)
+
+```mermaid
+flowchart TD
+    subgraph L0["L0: Zero-Dep Primitives"]
+        arena["mimir:arena"]
+        span["mimir:span"]
+        str["mimir:str"]
+    end
+    subgraph L1["L1: Source & Diagnostics"]
+        source["mimir:source"]
+        diag["mimir:diag"]
+    end
+    subgraph L2["L2: Syntax Metadata"]
+        syntax["mimir:syntax"]
+    end
+    subgraph L3["L3: AST & Sub-Grammars"]
+        ast["mimir:ast"]
+        regex["mimir:regex"]
+        ecmascript["mimir:ecmascript"]
+    end
+    subgraph L4["L4: Frontends & CFG"]
+        lexer["mimir:lexer"]
+        parser["mimir:parser"]
+        cfg["mimir:cfg"]
+    end
+    subgraph L5["L5: Semantic Engine"]
+        semantic["mimir:semantic"]
+    end
+
+    span --> source
+    span --> diag
+    source --> diag
+    span --> syntax
+    str --> syntax
+
+    span --> ast
+    source --> ast
+    str --> ast
+    syntax --> ast
+    span --> regex
+    diag --> regex
+    ast --> ecmascript
+    syntax --> ecmascript
+
+    span --> lexer
+    source --> lexer
+    str --> lexer
+    diag --> lexer
+    syntax --> lexer
+
+    arena --> parser
+    lexer --> parser
+    ast --> parser
+    diag --> parser
+    ecmascript --> parser
+    regex --> parser
+
+    syntax --> cfg
+    span --> cfg
+
+    arena --> semantic
+    ast --> semantic
+    diag --> semantic
+    ecmascript --> semantic
+    cfg --> semantic
+```
+
+*No L6 facade in Phases 0-6:* Consumers compose `mimir:source`, `mimir:parser`, `mimir:semantic`, and `mimir:diag` directly for a single unambiguous API path. An optional thin `mimir:batch` worker-pool orchestrator may be added in Phase 7 without wrapping options.
+
+---
+
+## 2. Global AI-Agent-First API Grammar
+
+### 2.1 Naming & Lifecycle Conventions
+- **Anti-stutter:** Single-type packages use bare verbs (`arena.init/reset/destroy`, `cfg.init/destroy`, `parser.parse`, `semantic.analyze`); multi-type packages use `<type_short>_<verb>` (`diag.bag_init`, `source.line_index_build`, `str.interner_init`).
+- **Disjoint lifecycle verbs:**
+  - `init(&x, ...)` / `reset(&x)` / `destroy(&x)` — stateful address-stable owners (arenas, pools, bags, interners, source files, CFG, semantic).
+  - `from_*(...) -> T` — zero-alloc pure views (`source.from_string`, `source.descriptor_from_path`, `span.from_bounds`).
+  - `load_*(..., alloc) -> (T, Error)` — OS I/O + owning buffer (`source.load_file`).
+  - `alloc_*(..., alloc) -> ^T / []T` — arena-allocated IR/AST constructors.
+  - **`make_*` / `delete_*` banned** for custom procs (reserved for Odin built-ins).
+- **Unified Sentinel Rule (`<TYPE>_NONE` everywhere; `NO_*` banned):**
+  - `span.SPAN_NONE :: Span{max(u32), max(u32)}` (absent/synthesized) vs `span.SPAN_EMPTY :: Span{0, 0}` (zero-width at byte 0).
+  - All `distinct u32` IDs use `max(u32)` as `*_NONE`, keeping `0` as a valid dense `#soa` array index (`SOURCE_ID_NONE`, `ATOM_NONE`, `NODE_ID_NONE`, `SCOPE_ID_NONE`, `SYMBOL_ID_NONE`, `REFERENCE_ID_NONE`, `LABEL_ID_NONE`, `BLOCK_ID_NONE`, `EDGE_ID_NONE`, `CLASS_ID_NONE`, `ENUM_ID_NONE`).
+  - `diag.DIAG_NONE :: Diag_Code(0)`.
+
+### 2.2 Parameter Order, Return Values & File Tags
+1. **Parameter order:** `(target/mutated ^T or ^arena.Arena, required inputs, opts: *_Options = {}, allocator: mem.Allocator, loc := #caller_location)`.
+   - Zero value `{}` of every `*_Options` struct is ALWAYS the safe standard default.
+   - Where `opts = {}` precedes `allocator`, `allocator: mem.Allocator = context.allocator` is guarded by top-of-file **`#+vet explicit-allocators`** (mandatory on line 1 of EVERY non-test file in `src/*`).
+   - Internal implementation files carry `#+private` so `odin doc mimir:<pkg> -short` stays compact.
+2. **Return conventions:**
+   - Lookups/searches/iterators: `(val: T, ok: bool)` (zero/`*_NONE` on `!ok`).
+   - Fallible infrastructure (I/O, VM, OOM, edit conflict): `(val, err: Error)` using `union #shared_nil` (`size_of == 8`).
+   - Frontend passes (`parser.parse`, `semantic.analyze`, `regex.parse`): JS/TS user errors go into `bag: ^diag.Diag_Bag`, NEVER Odin `Error` returns.
+   - `@(require_results)` mandatory on all error/result/alloc/getter procs.
+
+---
+
+## 3. Memory Lifecycle, `dev-2026-12` Layouts & ASan Contract
+
+### 3.1 `mimir:arena` (`core:mem/virtual` + ASan Poisoning)
+```odin
+Arena :: struct {
+	raw:            virtual.Arena, // initialized with flags = {.Single_Thread}
+	trim_threshold: uint,          // default 16 MiB
+	trim_keep:      uint,          // default  4 MiB
+}
+```
+- **Default mode:** `.Static` (`64 MiB` virtual reserve, `1 MiB` commit, `{.Single_Thread}` disables atomic CAS on bump fast path).
+- **Live usage & in-place trim:** Always read `virtual.arena_total_used(&a.raw)` (never stale `a.raw.total_used`). On `arena.reset(&a)`, if usage exceeded `trim_threshold`, call `virtual.arena_trim(&a.raw, keep = a.trim_keep)` to decommit physical pages without releasing the 64 MiB VM reservation.
+- **ASan shadow poisoning (`ASAN_ENABLED :: .Address in ODIN_SANITIZER_FLAGS` — 0 cycles in non-ASan builds):**
+  - Unpoison blocks before `arena_free_all` / `arena_temp_end` / `arena_destroy` (prevents poisoned alignment-gap traps during `mem.zero` and stale shadow bytes across `linux.munmap`) and poison free tails after init/reset/temp_end.
+
+### 3.2 Ownership & 10,000-File Parallel Execution
+| Artifact | Owner | Lifetime Invariant |
+|---|---|---|
+| `Source_File.text` | `File_Arena` (`<= 4 MiB`), `virtual.map_file` (`> 4 MiB`), or caller heap | Must outlive both `Parse_Result` and `Semantic`. |
+| `File_Arena` | Per-file pipeline / `@(align=64)` worker slot / `Arena_Pool` | Owns Lexer buffers, AST nodes & `[]T` slices, `Comment`s, optional `[]Token`, `Module_Record`, `Line_Index`, parser `Diag_Bag`. |
+| `Semantic_Arena` | Aliased to `File_Arena` (Shared Mode, default) or separate `Arena` (Split Mode for transforms) | Owns `#soa` `Scoping`, `str.Interner`, opt-in `Ast_Nodes`, `CFG`, `Class_Table`, `Enum_Data`. `lifetime(File_Arena) >= lifetime(Semantic_Arena)`. |
+| Escaping Diagnostics | Persistent worker `out_buf` or `diag.bag_merge_cloned(&global, &local, heap)` | Deep-cloned or formatted **before** `arena.reset()` / `arena.pool_release()`. |
+
+- **10k-file batch runs:** `core:thread.Pool` with worker-local persistent `@(align=64)` arenas (initialized in `init_proc` for NUMA first-touch) -> zero mutex contention on arenas.
+- **Cross-thread ownership (LSP/bundler):** `arena.Arena_Pool` LIFO free-list resetting/trimming *outside* the mutex lock.
+
+### 3.3 Locked `string` / `JS_String` / `Atom` / `Ident` Boundary
+| Layer | Type | Size | Backing | Rationale |
+|---|---|---|---|---|
+| **Lexer `Token`** | `span.Span` only (`Token` = 12B) | 12B | N/A | Fits in 2 registers; 0 allocs on unescaped tokens. |
+| **AST Identifiers** (`Binding_Ident`, `Ident_Ref`, `Ident_Name`, `Label_Ident`, `Private_Ident`) | **`string`** (native UTF-8) | 16B (node = 32B, 0 pad) | Zero-copy `Source_File.text` (or `File_Arena` if escaped) | Direct `ident.name == "eval"`; avoids ~12-18% parser interning overhead. |
+| **AST String/Template Lit** | **`str.JS_String`** (`distinct string`, canonical WTF-8) | 16B | Zero-copy or `File_Arena` | `string(lit.value) == "foo"` works natively; 1-bit `has_lone_surrogate` in node flags. |
+| **Semantic `Scoping`** | **`str.Atom`** (`distinct u32`) via per-file `str.Interner` owned by `Scoping` | 4B | `Semantic_Arena` | Hashed once ONLY for bindings & refs; 8B `{Scope_Id, Atom}` map key; 4x denser `Symbol_Entry.name`; `semantic.find_binding_str(sem, scope, "foo")` for callers. |
+| **Non-Interned Tables** | **`str.Ident`** (`{ptr, len: u32, hash: u32}`, `XXH3_64`) | 16B | Non-owning view | Transient prehashed key for `Module_Record` / linter global sets (never stored in AST). |
+
+### 3.4 `dev-2026-12` Native Container & Optimizer Map
+- **Native 256-bit `Ast_Kind_Set`:** `Ast_Kind_Set :: bit_set[Ast_Kind; [4]u64]` (`size_of == 32`, `align_of == 8`). `Visitor.kind_filter == {}` means unfiltered; `kind_filter != {}` enables O(1) whole-file skip via `(prog.present_kinds & v.kind_filter) == {}`.
+- **Native `[dynamic; N]T` & `#soa[dynamic; N]T` + same-line `#soa_split`:**
+  - `ast.Walk_Ctx.inline_ancestors: [dynamic; 64]Ast_Node` (spills cleanly via `if append(&buf, v) == 0`).
+  - `parser` stack-local `[dynamic; 16]T` for `args`/`params`/`props`/`decls` -> 1 exact arena `alloc_slice` + `copy`.
+  - `lexer.Trivia_Builder.pending_comments: #soa[dynamic; 8]Comment_Entry` with `#soa_split span: span.Span,`.
+  - `semantic.Scoping`: `#soa[dynamic]Scope_Entry`, `#soa[dynamic]Symbol_Entry` (`#soa_split span: span.Span,`), `#soa[dynamic]Reference_Entry`, `#soa[dynamic]Ast_Node_Entry`, flat `map[{Scope_Id, Atom}]Symbol_Id`, CSR `resolved_refs: []Reference_Id`.
+  - `cfg.Graph`: `#soa[dynamic]Basic_Block`, `#soa[dynamic]Edge` (intrusive `first_out`/`first_in`), `#soa[dynamic]Instruction`.
+- **`#no_alias`:** Applied on provably disjoint lexer/parser/semantic hot parameters (`src: string` vs `scratch: ^[dynamic]u8`, `dst: []T` vs `src: []T`).
+
+---
+
+## 4. Source, Span & Text-Edit Layer (`mimir:span`, `mimir:source`)
+
+- **`Source_File` metadata:**
+  - Lazy `content_hash: u64` (`XXH3_64`, computed on first query, `0` = uncomputed / cached sentinel flag), `version: u32` (LSP/incremental revision), `has_bom: bool` (UTF-8 BOM detected at byte 0).
+- **Unified text edits (`source.Text_Edit`):**
+  - `Text_Edit :: struct { replacement: string, span: span.Span }` (`size_of == 24`, `align_of == 8`), directly aliased by `diag.Fix_Edit :: source.Text_Edit`.
+  - `source.apply_edits(text: string, edits: []Text_Edit, allocator: mem.Allocator) -> (string, Error)` validates non-overlapping spans, sorts/applies edits in a single pass, and powers autofix, TS erasure, codegen, and instrumentation.
+- **Line/column & layout helpers:**
+  - `source.line_col_to_offset(sf, line, col, encoding: Position_Encoding) -> (u32, bool)` supporting `.Utf8`, `.Utf16` (LSP), and `.Utf32` (inverse of `offset_to_line_col`).
+  - `source.has_blank_line_between(sf, a: span.Span, b: span.Span) -> bool` (O(1) via `Line_Index` or direct scan) for formatter blank-line preservation and comment grouping.
+
+---
+
+## 5. AST Layout, O(1) Header Access, Parser Options & `core:reflect` Invariants
+
+### 5.1 Concrete Header, Dense `Node_Id` & Lossless Metadata
+Every concrete AST struct begins with:
+- `+0..+7`: `span: span.Span` (8B)
+- `+8..+11`: `id: syntax.Node_Id` (4B) — **assigned densely by the parser** (`Program.id == 0`, strictly monotonic `0 ..< Program.node_count`), enabling O(1) external side tables (`[]Type_Id`, `[]Fmt_Note`, `[]Cov_Hit`) without running `semantic`.
+- `+12..+15`: 4B zero-padding slot packing `Symbol_Id` / `Reference_Id` / operator tags / **lossless literal flags** (e.g., numeric radix/separator/bigint/legacy-octal, string quote style/escapes/lone-surrogate, regex flags, template cooked-validity) for zero-overhead formatters & codemods.
+
+### 5.2 Program & Comment Flags
+- **`Program`:**
+  - `node_count: u32` (total parser-assigned `Node_Id` count).
+  - `hashbang: ^Hashbang` (`nil` if absent).
+  - `flags: Program_Flags` (`bit_set`): `.Is_Module`, `.Has_Top_Level_Await`, `.Has_Dynamic_Import`, `.Has_Jsdoc`, `.Has_Triple_Slash`, `.Has_Non_Erasable_Ts`, `.Has_Hashbang`.
+- **`Comment_Flags` (`bit_set`):** `.Is_Jsdoc`, `.Is_Triple_Slash`, `.Preceded_By_Newline`, `.Followed_By_Newline`.
+- **Formatter comment table:** Opt-in `Parse_Options.attach_comments: bool` populates `Program.comment_table` keyed by AST node `rawptr` (`ast.node_comments(&prog.comment_table, ptr, .Leading/.Trailing/.Dangling)`), usable without `semantic`.
+
+### 5.3 `Parse_Options` Defaults & Token Retention
+Zero value `Parse_Options{}` is the canonical default:
+- `omit_parens: bool = false` — **parenthesized expressions/types are preserved by default** (required by formatters, typecheckers, and precedence-sensitive lint rules; set `true` only when callers explicitly opt out).
+- `retain_tokens: bool = false` — when `true`, populates `Parse_Result.tokens: []lexer.Token` in `File_Arena` (0 overhead when `false`).
+- `attach_comments: bool = false` — opt-in formatter comment attachment.
+- `skip_module_record: bool = false` — `Module_Record` is built by default; set `true` to opt out on script-only micro-parses.
+
+### 5.4 Hybrid O(1) Header Extraction & LSP Offset Lookup
+- **16B primary all-pointer unions** (`Ast_Node`, `Expr`, `Stmt`, `Ts_Type`, `Binding_Pattern`, `Assign_Target`, `Class_Element`, `Object_Property_Kind`, `Module_Decl`, `Module_Export_Name`, `Ts_Signature`, `Member_Expr`):
+  - `if u == nil { return nil }; raw := transmute(Raw_Ptr_Union)u; return raw.ptr` (handles typed-nil safely; `#config(MIMIR_SAFE_AST_HEADER, false)` enables exhaustive-`switch` differential mode).
+  - Explicit getters: `node_span(n)` (`SPAN_NONE` on nil), `node_id(n)` (`NODE_ID_NONE` on nil), `node_rawptr(n)`, `set_node_id`, `expr_span`, `stmt_span`, etc.
+- **24B wrapper unions** (`Property_Key`, `Argument`, `Array_Elem`, `For_Init`, `For_Left`, `Export_Default_Decl_Kind`): small 2-5 arm `switch`.
+- **O(depth) span-pruned LSP lookup:** `ast.node_at_offset(prog: ^Program, offset: u32, match_mode: Offset_Match_Mode, out_ancestors: ^[dynamic]Ast_Node = nil) -> (Ast_Node, bool)` — prunes subtrees outside `span` in O(depth) time, guaranteed sound by the Parent-Encloses-Child Span Monotonicity invariant.
+
+### 5.5 Structural & Span Invariants (`src/ast/invariants_test.odin`)
+1. **Primary union layout (`core:reflect`):** Every primary union has `size == 16`, `!no_nil`, `!shared_nil`, `tag_offset == 8`, all variants `^Struct`, and is a subset of `Ast_Node`.
+2. **Concrete header layout (`core:reflect`):** Every `Ast_Node` struct has `span: span.Span` at offset `0`, `id: syntax.Node_Id` at offset `8`, non-packed, size `<= 160` (except `Program`).
+3. **Zero heap containers in AST (`core:reflect`):** No `[dynamic]T`, `map[K]V`, `[dynamic; N]T`, or `#soa[dynamic]` anywhere in the reachable AST type graph.
+4. **Bijection (`core:reflect`):** Exact 1-to-1 match between active `Ast_Kind` enum names (`1..=195`) and `Ast_Node` union variants (`196..=223` reserved JSX, `224..=255` reserved Host).
+5. **Parent-Encloses-Child Span Monotonicity:** For every non-`Invalid_*` parent `P` and child `C`, `P.span.start <= C.span.start && C.span.end <= P.span.end` (enables sound O(depth) `node_at_offset` pruning).
+6. **Erasable-TS Span Invariants:** Every erasable TypeScript construct (`Ts_Type_Annotation`, `Ts_Type_Param_Decl`, `Ts_Type_Param_Instantiation`, `Ts_As_Expr` type tail, `Ts_Satisfies_Expr` type tail, `Ts_Non_Null_Expr` `!`, `Ts_Interface_Decl`, `Ts_Type_Alias_Decl`, `import type` / `export type` specifiers, `declare` decls, modifiers) carries exact byte spans covering its full erasable source range (including leading `:` / `as` / `satisfies` where owned by the node) so zero-codegen TS stripping maps 1:1 to `[]source.Text_Edit`.
+
+---
+
+## 6. Module Record, Semantic Scoping & CFG Contracts
+
+### 6.1 Full `Module_Record` (Built by Default; Opt-Out `skip_module_record`)
+Populated during parse (unless `Parse_Options.skip_module_record == true`) to power bundlers, module graphs, typecheckers, and lint import rules without re-walking the AST:
+- `requested_modules`: specifier string + span + **import attributes** (`with { type: "json" }`) + `is_type: bool` (`import type` / `export type`).
+- `import_entries`, `local_export_entries`, `indirect_export_entries`, `star_export_entries` (each carrying `is_type: bool`).
+- `dynamic_imports`: slice of dynamic `import(...)` spans & static-string specifiers when literal.
+- `ts_import_equals`: `import X = require("...")` / `import X = NS.Y` entries.
+- `has_ts_export_assignment: bool`: `export = expr`.
+
+### 6.2 `mimir:semantic` (`Scoping`, Merging & Type/Value References)
+- **TS declaration merging & overloads:** `Symbol_Entry.redecl_head: u32` (`max(u32)` = none) indexes a flat arena-allocated `redeclarations` chain storing all merged declarations (interfaces, namespaces, function/method overloads, `var` redeclarations, value+type pairs) in O(1) extra space per symbol.
+- **Typed reference classification:** `Reference_Flags :: bit_set[Reference_Flag; u8]` includes `{.Read, .Write, .Type, .Value_As_Type}` (distinguishing value reads/writes, pure type-position refs, and `typeof x` value-as-type queries for unused-var linting, TS erasure, and typechecking).
+- **`Ast_Node_Entry.cfg_block_id: cfg.Block_Id`:** Direct O(1) mapping from every indexed AST node to its owning CFG basic block (`BLOCK_ID_NONE` if CFG disabled or non-executable).
+
+### 6.3 `mimir:cfg` (Control-Flow Narrowing & Coverage)
+- **`Basic_Block`:** Carries `ast_node_id: syntax.Node_Id` (originating statement/branch node) and `flags: Block_Flags` including `.Implicit_Else` (synthesized fallthrough branch for `if` without `else`, short-circuit RHS skip, defaultless `switch`, optional chaining) to enable exact branch coverage and TS narrowing.
+- **`Edge`:** Carries `branch_node_id: syntax.Node_Id` (condition/discriminant/guard AST node) and rich `Edge_Kind` (`.Normal`, `.Jump`, `.Error`, `.Finalize`, `.New_Function`, `.Unreachable`, `.True_Branch`, `.False_Branch`, `.Case_Match`, `.Case_Default`, `.Nullish_Short_Circuit`, `.Logical_Short_Circuit`).
+
+---
+
+## 7. AI-Agent-First Diagnostics (`mimir:diag`)
+
+### 7.1 Domain-Partitioned `Diag_Code` (`distinct u16`, prefix = `code / 1000`)
+| Range | Prefix | Owner |
+|---|---|---|
+| `0` | — | `DIAG_NONE` sentinel |
+| `1..=999` | `L` | Lexer (`L0001..L0999`) |
+| `1000..=1999` | `P` | Parser JS Core (`P1001..P1999`; `P1601..` JSX, `P1701..` SFC, `P1801..` fatal guards) |
+| `2000..=2999` | `S` | Semantic JS (`S2001..S2999`) |
+| `3000..=3999` | `T` | TypeScript Parser & Semantic (`T3001..T3999`, static LUT to `TSxxxx`) |
+| `4000..=4999` | `R` | RegExp (`R4001..R4999`) |
+| `5000..=8999` | — | Reserved future core (`H5xxx` Host/SFC, `F6xxx` Fmt, `M7xxx` Module Graph) |
+| `9000..=65535` | `X` | Downstream / custom lint rules (`X9000` generic custom + `tag` rule slug, or `X9001..`) |
+
+### 7.2 Flat 120-Byte `Diagnostic` & Hybrid 0-Alloc/Multi-Edit Fixes
+- `Diagnostic` (`size_of == 120`, `align_of == 8`, **0 padding**): 16B hot header (`span`, `source_id`, `code`, `severity`, `flags`) + `tag`, `expected`, `found`, `hint` (`string`s) + `labels: []Diag_Label` (32B each) + 24B `#raw_union` `Fix_Payload`:
+  - `Fix_Edit :: source.Text_Edit` (24B, `{replacement: string, span: span.Span}`).
+  - `.Fix_Inline`: single `Fix_Edit` stored inline (**0 allocations**).
+  - `.Fix_Multi`: `[]Fix_Edit` strictly ordered & non-overlapping (`edits[i].span.end <= edits[i+1].span.start`).
+  - Safety levels: `.Fix_Safe` (`fix=`), `.Fix_Suggestion` (`fix?=`), `.Fix_Dangerous` (`fix!=`).
+
+### 7.3 Token-Efficient Output Formats (~5x Fewer Tokens Than `miette`)
+- **Compact Single-Line (default):**
+  ```text
+  app.ts:14:9-14:14 E![P1002] expected_token exp=";" got="const" at=214..219 fix=214..214:";"
+  src/store.ts:19:7-19:12 E[S2001] redeclaration got="count" at=412..417 rel=prev_decl@5:7-5:12(88..93)
+  src/api.ts:28:12-28:23 W[X9012] prefer_grouped_nullish got="??_with_||" at=610..621 hint="parenthesize_lhs" fix=610..610:"(",616..616:")"
+  ```
+- **Compact JSONL (`format_jsonl`):** Strict RFC 8259, deterministic key order (`f`, `s`, `c`, `t`, `at`, `loc`, optional `fatal`, `exp`, `got`, `hint`, `rel`, `fix`), omits empty/false keys, replaces invalid UTF-8 with `\uFFFD`.
+
+---
+
+## 8. Error Recovery, Partial-AST Safety & Embedded Host Contract
+
+### 8.1 Explicit 16-Byte `Invalid_*` Nodes
+Four explicit error nodes (`Invalid_Expr`, `Invalid_Stmt`, `Invalid_Binding`, `Invalid_Ts_Type`, 16B each with `diag_index: u32`) replace empty-name dummy identifiers.
+- `.Fail_Fast` (default): recoverable errors produce full AST; fatal errors unwind via shared placeholder and return a non-nil empty `^Program` with `has_fatal_error = true`.
+- `.Sync_Statements` (LSP mode, 0 hot-path cost — checked only in `@(cold)` error paths): syncs at `;`, `}`, `EOF`, or newline-preceded statement keywords (cap `max_recoveries = 64`), emitting `Invalid_*` placeholders.
+
+### 8.2 Unconditional Partial-AST Safety Invariants
+Even on malformed or fatal input, `Parse_Result` guarantees:
+1. `res.program != nil` ALWAYS.
+2. Dense unique `Node_Id`s (`Program.id == 0`, `< Program.node_count`).
+3. Every required AST child is non-nil; every span satisfies `base_offset <= start <= end <= base_offset + len(source)`.
+4. Every slice/string lives in `source` or `arena`; `present_kinds` is a sound superset.
+5. `ast.walk_program`, `ast.traverse_program`, `ast.node_at_offset`, and `semantic.analyze` are **total** (never nil-deref or loop infinitely; `semantic` skips `Invalid_*` cleanly with balanced scopes).
+
+### 8.3 Embedded Host Contract (Svelte / Vue / JSX)
+1. **Single host `Source_File`:** `source.slice(sf, s)` universally subtracts `sf.descriptor.base_offset`.
+2. **`parser.parse_section(a, &host_sf, range, section_desc, bag)`:** Slices `host_sf.text[range.start:range.end]` internally and anchors all spans in host-file offsets (exact `.svelte`/`.vue` line:col in `Line_Index` & `mimir:diag`).
+3. **`parser.parse_expression_until(a, &host_sf, start_offset, stop_set, section_desc, bag)`:** Returns `Expr_Parse_Result{expr, end_offset, stop_token, has_errors, panicked}` so template scanners resume at the exact byte offset.
+4. **`semantic.Dialect_Hooks`:** Optional `{user_data, on_enter_root, on_exit_root}` + `declare_synthetic_symbol` (`$state`, `$derived`, `defineProps`), `push_scope`/`pop_scope`, and `visit_extra_expr` — zero cost when `dialect_hooks == nil`.
+
+---
+
+## 9. Day-1 Platform Extensibility Hooks & Downstream Plugin Boundary
+
+### 9.1 Eleven Zero-Overhead Platform Hooks (Built Into `mimir` L0-L5)
+| # | Layer | Contract | Downstream Consumers |
+|---|---|---|---|
+| 1 | `source`, `diag` | `source.Text_Edit` (`{replacement: string, span: span.Span}`, 24B, aliased by `diag.Fix_Edit`) + `source.apply_edits` | Linter autofix, TS erasure, formatter, test instrumentation |
+| 2 | `source` | `source.line_col_to_offset` (`.Utf8`/`.Utf16`/`.Utf32`) + `source.has_blank_line_between` | LSP position mapping, formatter blank lines |
+| 3 | `source` | `Source_File` lazy `content_hash: u64` (`XXH3_64`), `version: u32`, `has_bom: bool` | Incremental typechecker, LSP document sync, cache invalidation |
+| 4 | `syntax`, `ast` | `Comment_Flags` (`.Is_Jsdoc`, `.Is_Triple_Slash`, `.Preceded_By_Newline`, `.Followed_By_Newline`), `Program_Flags` (`.Is_Module`, `.Has_Top_Level_Await`, `.Has_Dynamic_Import`, `.Has_Jsdoc`, `.Has_Triple_Slash`, `.Has_Non_Erasable_Ts`, `.Has_Hashbang`), `Program.hashbang: ^Hashbang` | Typechecker, formatter, bundler, lint fast-paths, TS runner |
+| 5 | `parser` | `Parse_Options.omit_parens: bool` (default `false`, parens preserved) + `Parse_Options.retain_tokens: bool` (default `false` -> `Parse_Result.tokens: []lexer.Token`) | Formatter, typechecker, token-based lint rules, LSP semantic tokens |
+| 6 | `ast`, `parser` | Lossless literal flags packed into `+12..+15` header bytes + Erasable-TS span invariants + Parent-Encloses-Child Span Monotonicity | Formatter, zero-codegen TS runner, codemods, LSP lookup |
+| 7 | `ast`, `parser` | Parser-assigned dense `Node_Id` + `Program.node_count: u32` | Incremental TS typechecker (`[]Type_Id`), coverage/fmt O(1) side tables |
+| 8 | `ast` | `ast.node_at_offset(prog, offset, match_mode, out_ancestors)` (O(depth) span-pruned) | LSP hover, go-to-def, rename, completions, code actions |
+| 9 | `parser`, `ast` | Full `Module_Record` (`requested_modules` + import attributes, `is_type`, `dynamic_imports`, `ts_import_equals`, `has_ts_export_assignment`; opt-out `Parse_Options.skip_module_record`) | Bundler, TS module resolution, test runner, import lint rules |
+| 10 | `semantic` | `Symbol_Entry.redecl_head: u32` + flat `redeclarations` chain + `Reference_Flags` `{.Read, .Write, .Type, .Value_As_Type}` | TS declaration merging/overloads, unused-symbol linting, TS erasure |
+| 11 | `cfg`, `semantic` | `cfg.Edge.branch_node_id: Node_Id` + rich `Edge_Kind` + `Basic_Block.ast_node_id` / `Block_Flags.Implicit_Else` + `Ast_Node_Entry.cfg_block_id` | TS control-flow narrowing, branch coverage instrumentation |
+
+### 9.2 Downstream Platform & Two-Tier Plugin Boundary
+Plugin hosting, rule runners, formatters, typecheckers, test runners, and LSP servers **explicitly live downstream** outside `mimir` L0-L5. `mimir` exposes stable data layouts and dispatch primitives to support two downstream Odin plugin tiers without polluting core packages:
+
+- **Tier 1 — Compile-Time Odin Plugins (`-collection:`):**
+  - Downstream tools import rule packages via Odin `-collection:` flags.
+  - Rules register static `Rule_Descriptor` structs declaring their `Ast_Kind_Set` interest bitmask and callback hooks.
+  - Runner compiles active rules into a **CSR single-pass `Ast_Kind` dispatch table**, combining `Program.present_kinds` whole-file skipping with zero-indirect-allocation traversal.
+- **Tier 2 — Runtime Dynamic Plugins (`core:dynlib`):**
+  - Downstream hosts load shared libraries with `RTLD_LOCAL` (plugin libraries linked with `-Wl,-Bsymbolic` to isolate symbols).
+  - Handshake validates a fixed **64-byte `Plugin_Abi_Header`** containing ABI version, compiler/target tag, and a compile-time **`layout_hash`** covering shared AST/Semantic/Diag struct layouts (rejecting any ABI mismatch before execution).
+  - Host passes a versioned **`Plugin_Host_VTable`** (allocators, diagnostic emission, read-only AST/Semantic/Source queries) so plugins remain sandboxed from host allocator internals.
+
+---
+
+## 10. Build & Execution Roadmap
+
+| Phase | Branch & Packages | Parallel Subagent Tracks | Exit Gate |
+|---|---|---|---|
+| **Phase 0** | `feat/phase0-scaffolding`: Repo rename (`mimir`), `docs/ARCHITECTURE.md`, `Makefile`, `scripts/`, `ols.json`, `odinfmt.json` | Single track | `make check`, `make test`, `make asan`, `make bench`, `make verify` green. |
+| **Phase 1 (L0-L1)** | `mimir:arena`, `mimir:span`, `mimir:str`, `mimir:source`, `mimir:diag` | **3 parallel worktree tracks:** (A) `arena` + `span`, (B) `str`, (C) `source` + `diag` | `#assert` layouts, 0 leaks, ASan arena poisoning verified, UTF-16/WTF-8/JSONL/`apply_edits` golden tests pass. |
+| **Phase 2 (L2-L3)** | `mimir:syntax`, `mimir:ast` (JS+TS nodes, `Walk_Ctx`/`Visitor`/`Traverse_Visitor`, `node_at_offset`), `mimir:ecmascript` | **2 parallel tracks:** `syntax` -> `ast` + `ecmascript` | Full `core:reflect` invariant suite + `Symbol_Flags` merging matrix + exhaustive op/prec LUT tests. |
+| **Phase 3 (L4 Lexer)** | `mimir:lexer` (256-dispatch, `#simd[16]u8`, 512-slot PHF keywords, numbers, WTF-8 strings, templates, `Trivia_Builder`) | **2 parallel tracks:** core lexer + `Trivia_Builder`/Oxc test ports | `oxc_lexer` diagnostics/keywords/module_goal/whitespace/template CRLF suites + MB/s baseline. |
+| **Phase 4 (L4 JS Parser)** | `mimir:parser` (`js_*.odin`, cover grammar, arrows, classes, modules, `Module_Record_Builder`) | **2 parallel tracks:** expressions/cover/arrows + statements/classes/modules | `regex_div`, JS `misc/{pass,fail}`, `node_ids`, span monotonicity & partial-AST safety fuzz tests. |
+| **Phase 5 (L4 TS + Regex)** | `mimir:parser` (`ts_*.odin`, `ts_type_args.odin`, TLA `Unambiguous`, `Comment_Attacher`, `parse_section`), `mimir:regex` | **3 parallel tracks:** TS grammar + TLA/comments/section + `mimir:regex` | 24 `unambiguous-await-*`, `comment_attachment`, erasable-TS spans, TS `misc/{pass,fail}`, `oxc_regular_expression`, linear `<` bench. |
+| **Phase 6 (L4 CFG + L5 Semantic)** | `mimir:cfg`, `mimir:semantic` (`Scoping`, `Ast_Nodes`, `Class_Table`, `Enum_Data`, 29 JS + 14 TS early checkers) | **3 parallel tracks:** `cfg` (43 `.js` fixtures) + core `semantic` (302 JS/TS pairs) + early checkers/enums | All 302 JS/TS semantic fixtures + 43 CFG fixtures + reflexivity invariants + 0 leaks + ASan green. |
+| **Phase 7 (Hardening)** | Cross-layer benchmarks (`checker.ts`, `react-dom`, `three.js`), AI-agent consumer smoke tools, optional `mimir:batch` | **2 parallel tracks:** profiling/tuning + consumer ergonomics verification | Documented MB/s benchmarks, 10k-file zero-leak stress test. |
