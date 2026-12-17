@@ -2,70 +2,2083 @@
 #+private
 package parser
 
+import "core:mem"
 import "mimir:ast"
+import "mimir:diag"
 import "mimir:lexer"
+import sp "mimir:span"
+import "mimir:str"
+import "mimir:syntax"
 
-// Stubs for Track 2 (JS expressions). Replaced in Track 2 implementation.
+// Stack-backed list buffer for common short AST lists (<= N items: zero intermediate heap/arena growth,
+// finalized with one exact alloc_slice_from_buf; > N items spills into an arena-backed [dynamic]T).
+Small_Buf :: struct($T: typeid, $N: int = 16) {
+	inline:   [dynamic; N]T,
+	overflow: [dynamic]T,
+	spilled:  bool,
+}
 
+small_buf_push :: #force_inline proc(b: ^Small_Buf($T, $N), item: T, alloc: mem.Allocator) {
+	if !b.spilled {
+		if len(b.inline) < cap(b.inline) {
+			append(&b.inline, item)
+			return
+		}
+		b.overflow, _ = make([dynamic]T, 0, N * 2, alloc)
+		_, _ = append(&b.overflow, ..b.inline[:])
+		b.spilled = true
+	}
+	_, _ = append(&b.overflow, item)
+}
+
+@(require_results)
+small_buf_finish :: proc(p: ^Parser, b: ^Small_Buf($T, $N)) -> []T {
+	if b.spilled {
+		return b.overflow[:]
+	}
+	return alloc_slice_from_buf(p, b.inline[:])
+}
+
+// Compute a span enclosing `base` and all valid non-SPAN_NONE child spans (monotonicity guarantee).
+@(require_results)
+span_enclosing :: #force_inline proc "contextless" (base: sp.Span, children: ..sp.Span) -> sp.Span {
+	out := base
+	for c in children {
+		if sp.is_none(c) {
+			continue
+		}
+		if sp.is_none(out) {
+			out = c
+			continue
+		}
+		if c.start < out.start {
+			out.start = c.start
+		}
+		if c.end > out.end {
+			out.end = c.end
+		}
+	}
+	return out
+}
+
+// Push `d` as fatal in Fail_Fast mode or non-fatal in Sync_Statements mode, returning its diag index.
+_fail_or_error :: proc(p: ^Parser, d: diag.Diagnostic) -> u32 {
+	if p.opts.recovery_mode == .Fail_Fast {
+		set_fatal_error(p, d)
+		return u32(p.fatal_diag_pos)
+	}
+	return error_push(p, d)
+}
+
+// =============================================================================
+// Top-level Expression & Assignment Grammar
+// =============================================================================
+
+// Parse an ECMAScript Expression (AssignmentExpression or comma-separated Sequence_Expr).
+// Clears `.Decorator` context on entry.
 @(require_results)
 parse_expr :: proc(p: ^Parser) -> ast.Expr {
-	return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+	prev_ctx := ctx_with(p, {}, {.Decorator})
+	defer ctx_restore(p, prev_ctx)
+
+	start := cur_start(p)
+	first := parse_assignment_expression_or_higher(p)
+	if !at(p, .Comma) || has_fatal_error(p) {
+		return first
+	}
+
+	exprs: Small_Buf(ast.Expr, 16)
+	small_buf_push(&exprs, first, p.alloc)
+
+	for eat(p, .Comma) && !has_fatal_error(p) {
+		small_buf_push(&exprs, parse_assignment_expression_or_higher(p), p.alloc)
+	}
+
+	slice := small_buf_finish(p, &exprs)
+	last_span := ast.expr_span(slice[len(slice) - 1])
+	seq_span := span_enclosing(end_span(p, start), ast.expr_span(first), last_span)
+	return alloc_node(
+		p,
+		ast.Sequence_Expr{
+			span        = seq_span,
+			expressions = slice,
+		},
+		.Sequence_Expr,
+	)
+}
+
+// Parse AssignmentExpression (arrows, async arrows/calls, yield, conditional, binary, assignment).
+@(require_results)
+parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
+	if !enter_depth(p) {
+		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+	}
+	defer exit_depth(p)
+
+	start := cur_start(p)
+
+	// Fast path: single-identifier arrow `x => ...`.
+	if at(p, .Ident) {
+		next := peek_token(p)
+		if next.kind == .Arrow && !lexer.token_is_on_new_line(next) {
+			pure := take_no_side_effects_comment(p)
+			ident_span := lexer.token_span(p.cur_tok)
+			ident_name := cur_ident_str(p)
+			bump_any(p)
+			return parse_simple_arrow_function(p, start, ident_name, ident_span, false, pure)
+		}
+	}
+
+	// Async arrow or async(...) call disambiguation.
+	if at(p, .Async) && !lexer.token_is_escaped(p.cur_tok) {
+		next := peek_token(p)
+		if !lexer.token_is_on_new_line(next) {
+			if next.kind == .L_Paren {
+				call_pure := take_pure_comment(p)
+				arrow_pure := take_no_side_effects_comment(p)
+				async_span := lexer.token_span(p.cur_tok)
+				bump_any(p) // consume `async`
+				expr, is_arrow := parse_cover_async_call_or_arrow(p, start, async_span, call_pure, arrow_pure)
+				if is_arrow {
+					return expr
+				}
+				lhs := parse_lhs_expression_rest(p, expr, start, false, false)
+				lhs = parse_update_expression_postfix(p, lhs, start)
+				lhs = parse_binary_expression_rest(p, lhs, start, false, .Lowest)
+				return _parse_assignment_after_binary(p, lhs, start, false)
+			}
+
+			if lexer.kind_is_identifier(next.kind) || next.kind == .Await || next.kind == .Yield {
+				cp := checkpoint(p)
+				pure := take_no_side_effects_comment(p)
+				bump_any(p) // consume `async`
+				ident_tok := p.cur_tok
+				after_ident := peek_token(p)
+				if after_ident.kind == .Arrow && !lexer.token_is_on_new_line(after_ident) {
+					ident_span := lexer.token_span(ident_tok)
+					ident_name := cur_ident_str(p)
+					if ident_tok.kind == .Yield && ctx_has_yield(p.ctx) {
+						_ = error_at(
+							p,
+							diag.DIAG_P_INVALID_YIELD,
+							ident_span,
+							"yield_as_arrow_param",
+							found = "yield",
+						)
+					}
+					bump_any(p) // consume ident
+					return parse_simple_arrow_function(p, start, ident_name, ident_span, true, pure)
+				}
+				rewind(p, cp)
+			}
+		}
+	}
+
+	// Yield expression (in generator context or unambiguous yield outside generator).
+	if _is_yield_expression(p) {
+		return _parse_yield_expression(p)
+	}
+
+	lhs := parse_binary_expression_or_higher(p, .Lowest)
+	lhs_parenthesized := _is_expr_parenthesized(lhs, start)
+	return _parse_assignment_after_binary(p, lhs, start, lhs_parenthesized)
+}
+
+@(private = "file", require_results)
+_parse_assignment_after_binary :: proc(
+	p: ^Parser,
+	lhs: ast.Expr,
+	lhs_start: u32,
+	lhs_parenthesized: bool,
+) -> ast.Expr {
+	if has_fatal_error(p) {
+		return lhs
+	}
+
+	// Single contextual-identifier arrow (`of =>`, `let =>`, `get =>`, `async =>`, etc.).
+	if at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) && !lhs_parenthesized {
+		if ident, is_ident := lhs.(^ast.Ident_Ref); is_ident && ident != nil {
+			return parse_simple_arrow_function(p, lhs_start, ident.name, ident.span, false, false)
+		}
+	}
+
+	// Conditional expression (`test ? consequent : alternate`).
+	cond := parse_conditional_expression_rest(p, lhs, lhs_start)
+	if ast.expr_rawptr(cond) != ast.expr_rawptr(lhs) {
+		return cond
+	}
+
+	// Assignment operators (`=`, `+=`, `-=`, ..., `??=`).
+	if op, is_assign := token_to_assignment_op(cur_kind(p)); is_assign {
+		if op != .Assign {
+			#partial switch _ in lhs {
+			case ^ast.Array_Expr, ^ast.Object_Expr:
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_ASSIGN_TARGET,
+					ast.expr_span(lhs),
+					"compound_assign_destructuring",
+				)
+			}
+		}
+		left := expr_to_assign_target(p, lhs)
+		bump_any(p) // consume assignment operator
+		right := parse_assignment_expression_or_higher(p)
+		span := span_enclosing(
+			end_span(p, lhs_start),
+			ast.assign_target_span(left),
+			ast.expr_span(right),
+		)
+		return alloc_node(
+			p,
+			ast.Assignment_Expr{
+				span  = span,
+				op    = op,
+				left  = left,
+				right = right,
+			},
+			.Assignment_Expr,
+		)
+	}
+
+	return lhs
+}
+
+// Parse the `? consequent : alternate` tail of a ConditionalExpression if `?` is present.
+@(require_results)
+parse_conditional_expression_rest :: proc(p: ^Parser, lhs: ast.Expr, lhs_start: u32) -> ast.Expr {
+	if !eat(p, .Question) {
+		return lhs
+	}
+
+	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	consequent := parse_assignment_expression_or_higher(p)
+	ctx_restore(p, prev_ctx)
+
+	_ = expect(p, .Colon)
+	alternate := parse_assignment_expression_or_higher(p)
+	span := span_enclosing(
+		end_span(p, lhs_start),
+		ast.expr_span(lhs),
+		ast.expr_span(consequent),
+		ast.expr_span(alternate),
+	)
+	return alloc_node(
+		p,
+		ast.Conditional_Expr{
+			span       = span,
+			test       = lhs,
+			consequent = consequent,
+			alternate  = alternate,
+		},
+		.Conditional_Expr,
+	)
+}
+
+// =============================================================================
+// Pratt Binary & Logical Expressions
+// =============================================================================
+
+@(require_results)
+parse_binary_expression_or_higher :: proc(
+	p: ^Parser,
+	min_prec: syntax.Precedence,
+) -> ast.Expr {
+	start := cur_start(p)
+
+	// Private field brand check `#id in expr`.
+	if ctx_has_in(p.ctx) && at(p, .Private_Ident) {
+		if min_prec >= .Compare {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_PRIVATE_IDENT,
+				lexer.token_span(p.cur_tok),
+				"private_in_precedence",
+			)
+		}
+		left := parse_private_identifier(p)
+		_ = expect(p, .In)
+		right := parse_binary_expression_or_higher(p, .Compare)
+		priv_in := alloc_node(
+			p,
+			ast.Private_In_Expr{
+				span  = span_enclosing(end_span(p, start), left.span, ast.expr_span(right)),
+				left  = left,
+				right = right,
+			},
+			.Private_In_Expr,
+		)
+		return parse_binary_expression_rest(p, priv_in, start, false, min_prec)
+	}
+
+	lhs := parse_unary_expression_or_higher(p)
+	lhs_paren := _is_expr_parenthesized(lhs, start)
+	return parse_binary_expression_rest(p, lhs, start, lhs_paren, min_prec)
 }
 
 @(require_results)
-parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
-	return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+parse_binary_expression_rest :: proc(
+	p: ^Parser,
+	lhs_in: ast.Expr,
+	lhs_start: u32,
+	lhs_paren_in: bool,
+	min_prec: syntax.Precedence,
+) -> ast.Expr {
+	lhs := lhs_in
+	lhs_paren := lhs_paren_in
+
+	for !has_fatal_error(p) {
+		kind := cur_kind(p)
+		if kind == .R_Angle {
+			kind = re_lex_right_angle(p)
+		}
+
+		prec := token_precedence(kind)
+		if prec == .Lowest {
+			break
+		}
+		if kind == .In && !ctx_has_in(p.ctx) {
+			break
+		}
+		if (kind == .In || kind == .Instanceof) && lexer.token_is_escaped(p.cur_tok) {
+			if lexer.token_is_on_new_line(p.cur_tok) {
+				break
+			}
+			_ = error_at(
+				p,
+				diag.DIAG_P_ESCAPED_KEYWORD,
+				lexer.token_span(p.cur_tok),
+				"escaped_keyword_operator",
+				found = token_display_name(p, p.cur_tok),
+			)
+		}
+
+		// Right-associative `**` stops at prec < min_prec; left-associative ops stop at prec <= min_prec.
+		if kind == .Star2 {
+			if prec < min_prec {
+				break
+			}
+		} else {
+			if prec <= min_prec {
+				break
+			}
+		}
+
+		// Exponentiation unary LHS restriction (`-a ** b` and `await a ** b` require parens).
+		if kind == .Star2 && !lhs_paren {
+			#partial switch _ in lhs {
+			case ^ast.Unary_Expr, ^ast.Await_Expr:
+				_ = error_at(
+					p,
+					diag.DIAG_P_UNARY_EXPONENTIATION,
+					ast.expr_span(lhs),
+					"unary_exponentiation",
+					hint = "wrap_base_in_parentheses",
+				)
+			}
+		}
+
+		op_kind := kind
+		bump_any(p) // consume operator
+
+		rhs_start := cur_start(p)
+		rhs := parse_binary_expression_or_higher(p, prec)
+		rhs_paren := _is_expr_parenthesized(rhs, rhs_start)
+		node_span := span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), ast.expr_span(rhs))
+
+		if log_op, is_log := token_to_logical_op(op_kind); is_log {
+			if log_op == .Coalesce {
+				if !lhs_paren {
+					if l_log, ok := lhs.(^ast.Logical_Expr); ok && l_log != nil && (l_log.op == .Or || l_log.op == .And) {
+						_ = error_at(
+							p,
+							diag.DIAG_P_MIXED_COALESCE,
+							node_span,
+							"mixed_coalesce_logical",
+							hint = "add_parentheses",
+						)
+					}
+				}
+				if !rhs_paren {
+					if r_log, ok := rhs.(^ast.Logical_Expr); ok && r_log != nil && (r_log.op == .Or || r_log.op == .And) {
+						_ = error_at(
+							p,
+							diag.DIAG_P_MIXED_COALESCE,
+							node_span,
+							"mixed_coalesce_logical",
+							hint = "add_parentheses",
+						)
+					}
+				}
+			}
+			lhs = alloc_node(
+				p,
+				ast.Logical_Expr{
+					span  = node_span,
+					op    = log_op,
+					left  = lhs,
+					right = rhs,
+				},
+				.Logical_Expr,
+			)
+		} else if bin_op, is_bin := token_to_binary_op(op_kind); is_bin {
+			lhs = alloc_node(
+				p,
+				ast.Binary_Expr{
+					span  = node_span,
+					op    = bin_op,
+					left  = lhs,
+					right = rhs,
+				},
+				.Binary_Expr,
+			)
+		}
+
+		lhs_paren = false
+	}
+
+	return lhs
 }
+
+// =============================================================================
+// Unary, Await & Update Expressions
+// =============================================================================
+
+@(require_results)
+parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
+	if !enter_depth(p) {
+		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+	}
+	defer exit_depth(p)
+
+	start := cur_start(p)
+
+	if un_op, is_un := token_to_unary_op(cur_kind(p)); is_un {
+		if syntax.unary_op_is_keyword(un_op) && lexer.token_is_escaped(p.cur_tok) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_ESCAPED_KEYWORD,
+				lexer.token_span(p.cur_tok),
+				"escaped_keyword_operator",
+				found = token_display_name(p, p.cur_tok),
+			)
+		}
+		bump_any(p)
+		arg := parse_unary_expression_or_higher(p)
+		return alloc_node(
+			p,
+			ast.Unary_Expr{
+				span     = span_enclosing(end_span(p, start), ast.expr_span(arg)),
+				op       = un_op,
+				argument = arg,
+			},
+			.Unary_Expr,
+		)
+	}
+
+	if at(p, .Await) && !lexer.token_is_escaped(p.cur_tok) {
+		if ctx_has_await(p.ctx) {
+			// Inside cover_depth > 0, recover gracefully if `await` is followed by a delimiter
+			// (e.g. `async (await) => {}` or `({ await })`).
+			if p.state.cover_depth > 0 {
+				next := peek_token(p)
+				if _is_cover_await_ident_delimiter(next.kind) {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_AWAIT,
+						lexer.token_span(p.cur_tok),
+						"await_as_identifier",
+						found = "await",
+					)
+					return parse_identifier_reference(p)
+				}
+			}
+			bump_any(p)
+			arg := parse_unary_expression_or_higher(p)
+			return alloc_node(
+				p,
+				ast.Await_Expr{
+					span     = span_enclosing(end_span(p, start), ast.expr_span(arg)),
+					argument = arg,
+				},
+				.Await_Expr,
+			)
+		}
+
+		// Outside `.Await` context: check for unambiguous `await <expr>`.
+		next := peek_token(p)
+		is_unambiguous :=
+			!lexer.token_is_on_new_line(next) &&
+			next.kind != .Of &&
+			next.kind != .Using &&
+			(next.kind == .Tilde || next.kind == .Bang || is_after_await_or_yield(next.kind))
+		if is_unambiguous {
+			p.state.mentions_await = true
+			await_span := lexer.token_span(p.cur_tok)
+			if ctx_has_top_level(p.ctx) {
+				p.state.has_module_syntax = true
+				error_on_script(
+					p,
+					diag.Diagnostic{
+						span     = await_span,
+						code     = diag.DIAG_P_INVALID_AWAIT,
+						severity = .Error,
+						tag      = "top_level_await_in_script",
+						hint     = "use_module_goal",
+					},
+				)
+			} else {
+				_ = error_at(p, diag.DIAG_P_INVALID_AWAIT, await_span, "await_outside_async")
+			}
+			bump_any(p)
+			prev_ctx := ctx_with(p, {.Await})
+			arg := parse_unary_expression_or_higher(p)
+			ctx_restore(p, prev_ctx)
+			return alloc_node(
+				p,
+				ast.Await_Expr{
+					span     = span_enclosing(end_span(p, start), ast.expr_span(arg)),
+					argument = arg,
+				},
+				.Await_Expr,
+			)
+		}
+
+		p.state.mentions_await = true
+	}
+
+	if upd_op, is_upd := token_to_update_op(cur_kind(p)); is_upd {
+		bump_any(p)
+		arg_expr := parse_unary_expression_or_higher(p)
+		target := expr_to_simple_assign_target(p, arg_expr)
+		return alloc_node(
+			p,
+			ast.Update_Expr{
+				span     = span_enclosing(end_span(p, start), ast.simple_assign_target_span(target)),
+				op       = upd_op,
+				prefix   = true,
+				argument = target,
+			},
+			.Update_Expr,
+		)
+	}
+
+	return parse_update_expression(p)
+}
+
+@(require_results)
+parse_update_expression :: proc(p: ^Parser) -> ast.Expr {
+	start := cur_start(p)
+	lhs := parse_lhs_expression_or_higher(p)
+	return parse_update_expression_postfix(p, lhs, start)
+}
+
+@(require_results)
+parse_update_expression_postfix :: proc(p: ^Parser, lhs: ast.Expr, start: u32) -> ast.Expr {
+	if has_fatal_error(p) {
+		return lhs
+	}
+	if upd_op, is_upd := token_to_update_op(cur_kind(p)); is_upd && !lexer.token_is_on_new_line(p.cur_tok) {
+		bump_any(p)
+		target := expr_to_simple_assign_target(p, lhs)
+		return alloc_node(
+			p,
+			ast.Update_Expr{
+				span     = span_enclosing(end_span(p, start), ast.simple_assign_target_span(target)),
+				op       = upd_op,
+				prefix   = false,
+				argument = target,
+			},
+			.Update_Expr,
+		)
+	}
+	return lhs
+}
+
+// =============================================================================
+// Left-Hand-Side, New, Member, Call & Optional Chaining Expressions
+// =============================================================================
 
 @(require_results)
 parse_lhs_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
-	return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+	if !enter_depth(p) {
+		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+	}
+	defer exit_depth(p)
+
+	start := cur_start(p)
+	leading_pure := take_pure_comment(p)
+
+	if at(p, .New) && !lexer.token_is_escaped(p.cur_tok) {
+		lhs := _parse_new_or_new_target(p, start, leading_pure)
+		return parse_lhs_expression_rest(p, lhs, start, false, false)
+	}
+
+	lhs := parse_primary_expression(p)
+	return parse_lhs_expression_rest(p, lhs, start, false, leading_pure)
 }
 
 @(require_results)
+parse_lhs_expression_rest :: proc(
+	p: ^Parser,
+	lhs_in: ast.Expr,
+	lhs_start: u32,
+	in_optional_in: bool,
+	leading_pure_in: bool,
+) -> ast.Expr {
+	lhs := lhs_in
+	in_optional := in_optional_in
+	leading_pure := leading_pure_in
+
+	// Validate `super`: must immediately be followed by `.`, `[`, or `(`.
+	if _, is_super := lhs.(^ast.Super_Expr); is_super {
+		k := cur_kind(p)
+		if k != .Dot && k != .L_Brack && k != .L_Paren {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_SUPER,
+				ast.expr_span(lhs),
+				"invalid_super_usage",
+				expected = ". or [ or (",
+				found = token_display_name(p, p.cur_tok),
+			)
+		}
+	}
+
+	for !has_fatal_error(p) {
+		#partial switch cur_kind(p) {
+		case .Dot:
+			bump_any(p)
+			if at(p, .Private_Ident) {
+				if _, is_super := lhs.(^ast.Super_Expr); is_super {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_SUPER,
+						lexer.token_span(p.cur_tok),
+						"super_private_field",
+					)
+				}
+				field := parse_private_identifier(p)
+				lhs = alloc_node(
+					p,
+					ast.Private_Field_Expr{
+						span     = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), field.span),
+						optional = false,
+						object   = lhs,
+						field    = field,
+					},
+					.Private_Field_Expr,
+				)
+			} else if lexer.kind_is_identifier_name(cur_kind(p)) {
+				prop := parse_identifier_name(p)
+				lhs = alloc_node(
+					p,
+					ast.Static_Member_Expr{
+						span     = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), prop.span),
+						optional = false,
+						object   = lhs,
+						property = prop,
+					},
+					.Static_Member_Expr,
+				)
+			} else {
+				err_span := lexer.token_span(p.cur_tok)
+				_ = _fail_or_error(
+					p,
+					diag.Diagnostic{
+						span     = err_span,
+						code     = diag.DIAG_P_EXPECTED_TOKEN,
+						severity = .Error,
+						tag      = "expected_property_name",
+						expected = "identifier",
+						found    = token_display_name(p, p.cur_tok),
+					},
+				)
+				prop := alloc_node(p, ast.Ident_Name{span = sp.empty_at(err_span.start), name = ""}, .Ident_Name)
+				lhs = alloc_node(
+					p,
+					ast.Static_Member_Expr{
+						span     = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), prop.span),
+						optional = false,
+						object   = lhs,
+						property = prop,
+					},
+					.Static_Member_Expr,
+				)
+				return _finish_optional_chain(p, lhs, in_optional)
+			}
+
+		case .L_Brack:
+			if ctx_has_decorator(p.ctx) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_DECORATOR,
+					lexer.token_span(p.cur_tok),
+					"decorator_computed_member",
+				)
+			}
+			open_span := lexer.token_span(p.cur_tok)
+			bump_any(p)
+			prev_ctx := ctx_with(p, {.In}, {.Decorator})
+			expr := parse_expr(p)
+			ctx_restore(p, prev_ctx)
+			_ = expect_closing(p, .R_Brack, open_span)
+			lhs = alloc_node(
+				p,
+				ast.Computed_Member_Expr{
+					span       = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), ast.expr_span(expr)),
+					optional   = false,
+					object     = lhs,
+					expression = expr,
+				},
+				.Computed_Member_Expr,
+			)
+
+		case .L_Paren:
+			call_pure := leading_pure || take_pure_comment(p)
+			leading_pure = false
+			args := parse_call_arguments(p)
+			lhs = alloc_node(
+				p,
+				ast.Call_Expr{
+					span      = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs)),
+					optional  = false,
+					pure      = call_pure,
+					callee    = lhs,
+					arguments = args,
+				},
+				.Call_Expr,
+			)
+
+		case .Question_Dot:
+			if ctx_has_decorator(p.ctx) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_DECORATOR,
+					lexer.token_span(p.cur_tok),
+					"decorator_optional_chain",
+				)
+			}
+			if _, is_super := lhs.(^ast.Super_Expr); is_super {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_SUPER,
+					lexer.token_span(p.cur_tok),
+					"super_optional_chain",
+				)
+			}
+			in_optional = true
+			bump_any(p) // consume `?.`
+
+			if at(p, .L_Paren) {
+				call_pure := leading_pure || take_pure_comment(p)
+				leading_pure = false
+				args := parse_call_arguments(p)
+				lhs = alloc_node(
+					p,
+					ast.Call_Expr{
+						span      = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs)),
+						optional  = true,
+						pure      = call_pure,
+						callee    = lhs,
+						arguments = args,
+					},
+					.Call_Expr,
+				)
+			} else if at(p, .L_Brack) {
+				open_span := lexer.token_span(p.cur_tok)
+				bump_any(p)
+				prev_ctx := ctx_with(p, {.In}, {.Decorator})
+				expr := parse_expr(p)
+				ctx_restore(p, prev_ctx)
+				_ = expect_closing(p, .R_Brack, open_span)
+				lhs = alloc_node(
+					p,
+					ast.Computed_Member_Expr{
+						span       = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), ast.expr_span(expr)),
+						optional   = true,
+						object     = lhs,
+						expression = expr,
+					},
+					.Computed_Member_Expr,
+				)
+			} else if at(p, .Private_Ident) {
+				field := parse_private_identifier(p)
+				lhs = alloc_node(
+					p,
+					ast.Private_Field_Expr{
+						span     = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), field.span),
+						optional = true,
+						object   = lhs,
+						field    = field,
+					},
+					.Private_Field_Expr,
+				)
+			} else if lexer.kind_is_identifier_name(cur_kind(p)) {
+				prop := parse_identifier_name(p)
+				lhs = alloc_node(
+					p,
+					ast.Static_Member_Expr{
+						span     = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), prop.span),
+						optional = true,
+						object   = lhs,
+						property = prop,
+					},
+					.Static_Member_Expr,
+				)
+			} else {
+				err_span := lexer.token_span(p.cur_tok)
+				_ = _fail_or_error(
+					p,
+					diag.Diagnostic{
+						span     = err_span,
+						code     = diag.DIAG_P_EXPECTED_TOKEN,
+						severity = .Error,
+						tag      = "expected_optional_chain_member",
+						expected = "identifier",
+						found    = token_display_name(p, p.cur_tok),
+					},
+				)
+				return _finish_optional_chain(p, lhs, in_optional)
+			}
+
+		case .No_Sub_Template, .Template_Head:
+			if in_optional {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_OPTIONAL_CHAIN,
+					lexer.token_span(p.cur_tok),
+					"tagged_template_in_optional_chain",
+				)
+				lhs = _finish_optional_chain(p, lhs, true)
+				in_optional = false
+			}
+			quasi := parse_template_literal(p, true)
+			lhs = alloc_node(
+				p,
+				ast.Tagged_Template_Expr{
+					span  = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), quasi.span),
+					tag   = lhs,
+					quasi = quasi,
+				},
+				.Tagged_Template_Expr,
+			)
+
+		case:
+			return _finish_optional_chain(p, lhs, in_optional)
+		}
+	}
+
+	return _finish_optional_chain(p, lhs, in_optional)
+}
+
+@(require_results)
+parse_call_arguments :: proc(p: ^Parser) -> []ast.Argument {
+	open_span := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Paren)
+
+	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	defer ctx_restore(p, prev_ctx)
+
+	args: Small_Buf(ast.Argument, 16)
+
+	for !at(p, .R_Paren) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		if at(p, .Dot3) {
+			sp_start := cur_start(p)
+			bump_any(p)
+			arg := parse_assignment_expression_or_higher(p)
+			spread := alloc_node(
+				p,
+				ast.Spread_Element{
+					span     = span_enclosing(end_span(p, sp_start), ast.expr_span(arg)),
+					argument = arg,
+				},
+				.Spread_Element,
+			)
+			small_buf_push(&args, ast.Argument(spread), p.alloc)
+		} else {
+			arg := parse_assignment_expression_or_higher(p)
+			small_buf_push(&args, ast.Argument(arg), p.alloc)
+		}
+
+		if !eat(p, .Comma) {
+			break
+		}
+	}
+
+	_ = expect_closing(p, .R_Paren, open_span)
+	return small_buf_finish(p, &args)
+}
+
+// =============================================================================
+// Primary Expressions & Literals
+// =============================================================================
+
+@(require_results)
 parse_primary_expression :: proc(p: ^Parser) -> ast.Expr {
-	return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+	start := cur_start(p)
+	tok := p.cur_tok
+
+	#partial switch tok.kind {
+	case .Ident:
+		return parse_identifier_reference(p)
+
+	case .This:
+		_reject_escaped_keyword(p, tok)
+		bump_any(p)
+		return alloc_node(p, ast.This_Expr{span = lexer.token_span(tok)}, .This_Expr)
+
+	case .Super:
+		_reject_escaped_keyword(p, tok)
+		bump_any(p)
+		return alloc_node(p, ast.Super_Expr{span = lexer.token_span(tok)}, .Super_Expr)
+
+	case .True:
+		_reject_escaped_keyword(p, tok)
+		bump_any(p)
+		return alloc_node(p, ast.Boolean_Literal{span = lexer.token_span(tok), value = true}, .Boolean_Literal)
+
+	case .False:
+		_reject_escaped_keyword(p, tok)
+		bump_any(p)
+		return alloc_node(p, ast.Boolean_Literal{span = lexer.token_span(tok), value = false}, .Boolean_Literal)
+
+	case .Null:
+		_reject_escaped_keyword(p, tok)
+		bump_any(p)
+		return alloc_node(p, ast.Null_Literal{span = lexer.token_span(tok)}, .Null_Literal)
+
+	case .Decimal, .Float, .Binary, .Octal, .Hex, .Pos_Exp, .Neg_Exp:
+		return parse_numeric_literal(p)
+
+	case .Decimal_BigInt, .Binary_BigInt, .Octal_BigInt, .Hex_BigInt:
+		return parse_bigint_literal(p)
+
+	case .Str:
+		return parse_string_literal(p)
+
+	case .Slash, .Slash_Eq:
+		return parse_regexp_literal(p)
+
+	case .No_Sub_Template, .Template_Head:
+		return parse_template_literal(p, false)
+
+	case .L_Brack:
+		return parse_array_expression(p)
+
+	case .L_Curly:
+		return parse_object_expression(p)
+
+	case .L_Paren:
+		pure := take_no_side_effects_comment(p)
+		return parse_cover_paren_or_arrow(p, pure)
+
+	case .Function:
+		_reject_escaped_keyword(p, tok)
+		return parse_function(p, start, .Expression, false)
+
+	case .Async:
+		if !lexer.token_is_escaped(tok) {
+			next := peek_token(p)
+			if next.kind == .Function && !lexer.token_is_on_new_line(next) {
+				bump_any(p) // consume `async`
+				return parse_function(p, start, .Expression, true)
+			}
+		}
+		return parse_identifier_reference(p)
+
+	case .Class:
+		_reject_escaped_keyword(p, tok)
+		return parse_class_expression(p, start, nil)
+
+	case .At:
+		decs := parse_decorators(p)
+		return parse_class_expression(p, start, decs)
+
+	case .Import:
+		return _parse_import_meta_or_expr(p, start)
+
+	case .Percent:
+		if p.opts.allow_v8_intrinsics {
+			bump_any(p) // consume `%`
+			name := parse_identifier_name(p)
+			args := parse_call_arguments(p)
+			return alloc_node(
+				p,
+				ast.V8_Intrinsic_Expr{
+					span      = span_enclosing(end_span(p, start), name.span),
+					name      = name,
+					arguments = args,
+				},
+				.V8_Intrinsic_Expr,
+			)
+		}
+
+	case .Host_Stop:
+		// Preserve cur_tok at Host_Stop so embedded host scanners (Svelte/Vue/JSX) resume cleanly.
+		tok_span := lexer.token_span(tok)
+		idx := error_at(
+			p,
+			diag.DIAG_P_UNEXPECTED_TOKEN,
+			tok_span,
+			"unexpected_host_stop",
+			expected = "expression",
+			found = "host_stop",
+		)
+		return make_invalid_expr(p, tok_span, idx)
+	}
+
+	if is_identifier_reference(p, tok.kind) {
+		return parse_identifier_reference(p)
+	}
+
+	if lexer.token_is_escaped(tok) && lexer.kind_is_reserved_keyword(tok.kind) {
+		tok_span := lexer.token_span(tok)
+		idx := error_at(
+			p,
+			diag.DIAG_P_ESCAPED_KEYWORD,
+			tok_span,
+			"escaped_reserved_keyword",
+			found = token_display_name(p, tok),
+		)
+		bump_any(p)
+		return make_invalid_expr(p, tok_span, idx)
+	}
+
+	tok_span := lexer.token_span(tok)
+	unexpected(p)
+	diag_idx := u32(len(p.bag.items) - 1) if (p.bag != nil && len(p.bag.items) > 0) else 0
+	return make_invalid_expr(p, tok_span, diag_idx)
 }
 
 @(require_results)
 parse_identifier_name :: proc(p: ^Parser) -> ^ast.Ident_Name {
-	span := lexer.token_span(p.cur_tok)
+	tok := p.cur_tok
+	span := lexer.token_span(tok)
 	name := cur_ident_str(p)
+	flags: ast.Ident_Flags
+	if lexer.token_is_escaped(tok) {
+		flags += {.Has_Escapes}
+	}
 	bump_any(p)
-	return alloc_node(p, ast.Ident_Name{span = span, name = name}, .Ident_Name)
+	return alloc_node(p, ast.Ident_Name{span = span, flags = flags, name = name}, .Ident_Name)
 }
 
 @(require_results)
 parse_identifier_reference :: proc(p: ^Parser) -> ^ast.Ident_Ref {
-	span := lexer.token_span(p.cur_tok)
+	tok := p.cur_tok
+	span := lexer.token_span(tok)
 	name := cur_ident_str(p)
+	if tok.kind == .Await && !ctx_has_await(p.ctx) {
+		p.state.mentions_await = true
+	}
 	bump_any(p)
 	return alloc_node(p, ast.Ident_Ref{span = span, name = name}, .Ident_Ref)
 }
 
 @(require_results)
 parse_private_identifier :: proc(p: ^Parser) -> ^ast.Private_Ident {
-	span := lexer.token_span(p.cur_tok)
+	tok := p.cur_tok
+	span := lexer.token_span(tok)
 	name := cur_ident_str(p)
+	flags: ast.Ident_Flags
+	if lexer.token_is_escaped(tok) {
+		flags += {.Has_Escapes}
+	}
 	bump_any(p)
-	return alloc_node(p, ast.Private_Ident{span = span, name = name}, .Private_Ident)
+	return alloc_node(p, ast.Private_Ident{span = span, flags = flags, name = name}, .Private_Ident)
+}
+
+@(require_results)
+parse_numeric_literal :: proc(p: ^Parser) -> ^ast.Numeric_Literal {
+	tok := p.cur_tok
+	span := lexer.token_span(tok)
+	raw := cur_src(p)
+	has_sep := lexer.token_has_separator(tok)
+
+	flags: ast.Numeric_Lit_Flags
+	if has_sep {
+		flags += {.Has_Separator}
+	}
+
+	base: ast.Numeric_Base
+	val: f64
+
+	#partial switch tok.kind {
+	case .Binary:
+		base = .Binary
+		val, _ = lexer.parse_int(raw, .Binary, has_sep)
+	case .Octal:
+		if len(raw) >= 2 && (raw[1] == 'o' || raw[1] == 'O') {
+			base = .Octal
+		} else {
+			base = .Legacy_Octal
+			flags += {.Has_Leading_Zero}
+		}
+		val, _ = lexer.parse_int(raw, .Octal, has_sep)
+	case .Hex:
+		base = .Hex
+		val, _ = lexer.parse_int(raw, .Hex, has_sep)
+	case .Decimal:
+		base = .Decimal
+		if len(raw) > 1 && raw[0] == '0' {
+			flags += {.Has_Leading_Zero}
+		}
+		val, _ = lexer.parse_int(raw, .Decimal, has_sep)
+	case .Float:
+		base = .Decimal_Float
+		if len(raw) > 1 && raw[0] == '0' && raw[1] >= '0' && raw[1] <= '9' {
+			flags += {.Has_Leading_Zero}
+		}
+		for i in 0 ..< len(raw) {
+			if raw[i] == 'e' || raw[i] == 'E' {
+				flags += {.Has_Exponent}
+				break
+			}
+		}
+		val, _ = lexer.parse_float(raw, has_sep, p.alloc)
+	case .Pos_Exp, .Neg_Exp:
+		base = .Decimal_Float
+		flags += {.Has_Exponent}
+		if len(raw) > 1 && raw[0] == '0' && raw[1] >= '0' && raw[1] <= '9' {
+			flags += {.Has_Leading_Zero}
+		}
+		val, _ = lexer.parse_float(raw, has_sep, p.alloc)
+	}
+
+	bump_any(p)
+	return alloc_node(
+		p,
+		ast.Numeric_Literal{
+			span  = span,
+			base  = base,
+			flags = flags,
+			value = val,
+			raw   = raw,
+		},
+		.Numeric_Literal,
+	)
+}
+
+@(require_results)
+parse_bigint_literal :: proc(p: ^Parser) -> ^ast.BigInt_Literal {
+	tok := p.cur_tok
+	span := lexer.token_span(tok)
+	raw := cur_src(p)
+
+	flags: ast.BigInt_Lit_Flags
+	if lexer.token_has_separator(tok) {
+		flags += {.Has_Separator}
+	}
+
+	base := ast.Numeric_Base.Decimal
+	#partial switch tok.kind {
+	case .Binary_BigInt:
+		base = .Binary
+	case .Octal_BigInt:
+		base = .Octal
+	case .Hex_BigInt:
+		base = .Hex
+	}
+
+	val, _ := lexer.parse_bigint_canonical(raw, tok.kind, p.alloc)
+	bump_any(p)
+	return alloc_node(
+		p,
+		ast.BigInt_Literal{
+			span  = span,
+			base  = base,
+			flags = flags,
+			value = val,
+			raw   = raw,
+		},
+		.BigInt_Literal,
+	)
 }
 
 @(require_results)
 parse_string_literal :: proc(p: ^Parser) -> ^ast.String_Literal {
-	span := lexer.token_span(p.cur_tok)
+	tok := p.cur_tok
+	span := lexer.token_span(tok)
 	raw := cur_src(p)
 	val := cur_string_val(p)
+
+	flags: ast.String_Lit_Flags
+	if len(raw) > 0 && raw[0] == '\'' {
+		flags += {.Single_Quote}
+	}
+	if lexer.token_is_escaped(tok) {
+		flags += {.Has_Escapes}
+		if str.js_str_has_lone_surrogate(val) {
+			flags += {.Has_Lone_Surrogate}
+		}
+		if cur_string_has_legacy_octal_escape(raw) {
+			flags += {.Has_Legacy_Octal}
+		}
+	}
+
 	bump_any(p)
-	return alloc_node(p, ast.String_Literal{span = span, value = val, raw = raw}, .String_Literal)
+	return alloc_node(
+		p,
+		ast.String_Literal{
+			span  = span,
+			flags = flags,
+			value = val,
+			raw   = raw,
+		},
+		.String_Literal,
+	)
 }
 
+@(require_results)
+parse_regexp_literal :: proc(p: ^Parser) -> ^ast.RegExp_Literal {
+	diag_before := len(p.bag.items) if p.bag != nil else 0
+	pattern, flags := read_regex(p)
+
+	lit_flags: ast.RegExp_Lit_Flags
+	if p.bag != nil {
+		for i in diag_before ..< len(p.bag.items) {
+			c := p.bag.items[i].code
+			if c == diag.DIAG_R_INVALID_FLAGS {
+				lit_flags += {.Has_Invalid_Flags}
+			} else if c == diag.DIAG_L_UNTERMINATED_REGEX ||
+				c == diag.DIAG_R_INVALID_PATTERN ||
+				c == diag.DIAG_R_UNCLOSED_GROUP {
+				lit_flags += {.Has_Invalid_Pattern}
+			}
+		}
+	}
+
+	span := lexer.token_span(p.cur_tok)
+	if .Unicode in flags && .Unicode_Sets in flags {
+		lit_flags += {.Has_Invalid_Flags}
+		_ = error_at(
+			p,
+			diag.DIAG_R_INVALID_FLAGS,
+			span,
+			"incompatible_regex_flags",
+			found = "uv",
+		)
+	}
+
+	raw := cur_src(p)
+	bump_any(p)
+	return alloc_node(
+		p,
+		ast.RegExp_Literal{
+			span      = span,
+			flags     = flags,
+			lit_flags = lit_flags,
+			pattern   = pattern,
+			raw       = raw,
+		},
+		.RegExp_Literal,
+	)
+}
+
+@(require_results)
+parse_template_literal :: proc(p: ^Parser, tagged: bool) -> ^ast.Template_Literal {
+	start := cur_start(p)
+
+	if at(p, .No_Sub_Template) {
+		q := _make_template_element(p, p.cur_tok, true, tagged)
+		bump_any(p)
+		qs := [1]^ast.Template_Element{q}
+		return alloc_node(
+			p,
+			ast.Template_Literal{
+				span   = span_enclosing(end_span(p, start), q.span),
+				quasis = alloc_slice_from_buf(p, qs[:]),
+			},
+			.Template_Literal,
+		)
+	}
+
+	quasis: Small_Buf(^ast.Template_Element, 16)
+	exprs: Small_Buf(ast.Expr, 16)
+
+	head_q := _make_template_element(p, p.cur_tok, false, tagged)
+	small_buf_push(&quasis, head_q, p.alloc)
+	bump_any(p) // consume Template_Head
+
+	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	defer ctx_restore(p, prev_ctx)
+
+	for !has_fatal_error(p) {
+		expr := parse_expr(p)
+		small_buf_push(&exprs, expr, p.alloc)
+
+		if !at(p, .R_Curly) {
+			_ = expect(p, .R_Curly)
+			tail_q := alloc_node(
+				p,
+				ast.Template_Element{
+					span  = sp.empty_at(p.prev_token_end),
+					flags = {.Tail},
+				},
+				.Template_Element,
+			)
+			small_buf_push(&quasis, tail_q, p.alloc)
+			break
+		}
+
+		re_lex_template_substitution_tail(p)
+		if at(p, .Template_Tail) {
+			tail_q := _make_template_element(p, p.cur_tok, true, tagged)
+			small_buf_push(&quasis, tail_q, p.alloc)
+			bump_any(p)
+			break
+		}
+		if at(p, .Template_Middle) {
+			mid_q := _make_template_element(p, p.cur_tok, false, tagged)
+			small_buf_push(&quasis, mid_q, p.alloc)
+			bump_any(p)
+			continue
+		}
+
+		// Unterminated template literal (lexer already reported DIAG_L_UNTERMINATED_TEMPLATE).
+		tail_q := alloc_node(
+			p,
+			ast.Template_Element{
+				span  = sp.empty_at(p.prev_token_end),
+				flags = {.Tail},
+			},
+			.Template_Element,
+		)
+		small_buf_push(&quasis, tail_q, p.alloc)
+		break
+	}
+
+	q_slice := small_buf_finish(p, &quasis)
+	e_slice := small_buf_finish(p, &exprs)
+	tpl_span := end_span(p, start)
+	if len(q_slice) > 0 {
+		tpl_span = span_enclosing(tpl_span, q_slice[len(q_slice) - 1].span)
+	}
+	if len(e_slice) > 0 {
+		tpl_span = span_enclosing(tpl_span, ast.expr_span(e_slice[len(e_slice) - 1]))
+	}
+	return alloc_node(
+		p,
+		ast.Template_Literal{
+			span        = tpl_span,
+			quasis      = q_slice,
+			expressions = e_slice,
+		},
+		.Template_Literal,
+	)
+}
+
+@(require_results)
+parse_array_expression :: proc(p: ^Parser) -> ^ast.Array_Expr {
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	if !enter_depth(p) {
+		return alloc_node(p, ast.Array_Expr{span = open_span}, .Array_Expr)
+	}
+	defer exit_depth(p)
+
+	_ = expect(p, .L_Brack)
+
+	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	defer ctx_restore(p, prev_ctx)
+
+	elems: Small_Buf(ast.Array_Elem, 16)
+
+	for !at(p, .R_Brack) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		if at(p, .Comma) {
+			el_span := sp.empty_at(cur_start(p))
+			bump_any(p)
+			el := alloc_node(p, ast.Elision{span = el_span}, .Elision)
+			small_buf_push(&elems, ast.Array_Elem(el), p.alloc)
+			continue
+		}
+
+		if at(p, .Dot3) {
+			sp_start := cur_start(p)
+			bump_any(p)
+			arg := parse_assignment_expression_or_higher(p)
+			spread := alloc_node(
+				p,
+				ast.Spread_Element{
+					span     = span_enclosing(end_span(p, sp_start), ast.expr_span(arg)),
+					argument = arg,
+				},
+				.Spread_Element,
+			)
+			small_buf_push(&elems, ast.Array_Elem(spread), p.alloc)
+
+			if at(p, .Comma) {
+				comma_span := lexer.token_span(p.cur_tok)
+				bump_any(p)
+				if at(p, .R_Brack) {
+					p.state.trailing_commas[start] = comma_span
+					break
+				}
+				continue
+			}
+			break
+		}
+
+		el := parse_assignment_expression_or_higher(p)
+		small_buf_push(&elems, ast.Array_Elem(el), p.alloc)
+
+		if !eat(p, .Comma) {
+			break
+		}
+	}
+
+	_ = expect_closing(p, .R_Brack, open_span)
+	elem_slice := small_buf_finish(p, &elems)
+	arr_span := end_span(p, start)
+	if len(elem_slice) > 0 {
+		arr_span = span_enclosing(arr_span, ast.array_elem_span(elem_slice[len(elem_slice) - 1]))
+	}
+	return alloc_node(
+		p,
+		ast.Array_Expr{
+			span     = arr_span,
+			elements = elem_slice,
+		},
+		.Array_Expr,
+	)
+}
+
+// =============================================================================
+// Decorators & Dynamic Import
+// =============================================================================
+
+// Parse zero or more Stage 3 JS decorators (`@ident`, `@a.b`, `@a.b(args)`, `@(expr)`).
 @(require_results)
 parse_decorators :: proc(p: ^Parser) -> []^ast.Decorator {
-	return nil
+	if !at(p, .At) {
+		return nil
+	}
+
+	decs: Small_Buf(^ast.Decorator, 8)
+	for at(p, .At) && !has_fatal_error(p) {
+		dec_start := cur_start(p)
+		bump_any(p) // consume `@`
+
+		expr: ast.Expr
+		if at(p, .L_Paren) {
+			p_start := cur_start(p)
+			open_span := lexer.token_span(p.cur_tok)
+			bump_any(p)
+			inner_ctx := ctx_with(p, {.In}, {.Decorator})
+			inner := parse_expr(p)
+			ctx_restore(p, inner_ctx)
+			_ = expect_closing(p, .R_Paren, open_span)
+			if !p.opts.omit_parens {
+				expr = alloc_node(
+					p,
+					ast.Paren_Expr{
+						span       = span_enclosing(end_span(p, p_start), ast.expr_span(inner)),
+						expression = inner,
+					},
+					.Paren_Expr,
+				)
+			} else {
+				expr = inner
+			}
+			// Reject `@(a)()`, `@(a).b`, `@(a)[b]`, `@(a)?.b`.
+			if at(p, .Dot) ||
+				at(p, .Question_Dot) ||
+				(at(p, .L_Paren) && !lexer.token_is_on_new_line(p.cur_tok)) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_DECORATOR,
+					lexer.token_span(p.cur_tok),
+					"invalid_decorator_postfix",
+				)
+				dec_ctx := ctx_with(p, {.Decorator})
+				expr = parse_lhs_expression_rest(p, expr, p_start, false, false)
+				ctx_restore(p, dec_ctx)
+			}
+		} else {
+			dec_ctx := ctx_with(p, {.Decorator})
+			expr = parse_lhs_expression_or_higher(p)
+			ctx_restore(p, dec_ctx)
+			_validate_decorator_expr(p, expr)
+		}
+
+		dec := alloc_node(
+			p,
+			ast.Decorator{
+				span       = span_enclosing(end_span(p, dec_start), ast.expr_span(expr)),
+				expression = expr,
+			},
+			.Decorator,
+		)
+		small_buf_push(&decs, dec, p.alloc)
+	}
+
+	return small_buf_finish(p, &decs)
 }
 
+// Parse dynamic `import(specifier, options?)`, `import.source(...)`, or `import.defer(...)`.
 @(require_results)
 parse_import_expression :: proc(p: ^Parser, start: u32, phase: ast.Import_Phase) -> ast.Expr {
-	return make_invalid_expr(p, end_span(p, start), 0)
+	open_span := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Paren)
+
+	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	defer ctx_restore(p, prev_ctx)
+
+	src: ast.Expr = nil
+	opts_expr: ast.Expr = nil
+
+	if at(p, .R_Paren) {
+		idx := error_at(
+			p,
+			diag.DIAG_P_INVALID_DYNAMIC_IMPORT,
+			end_span(p, start),
+			"dynamic_import_missing_specifier",
+			expected = "module_specifier",
+		)
+		src = make_invalid_expr(p, sp.empty_at(cur_start(p)), idx)
+	} else {
+		if at(p, .Dot3) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DYNAMIC_IMPORT,
+				lexer.token_span(p.cur_tok),
+				"dynamic_import_spread_not_allowed",
+				found = "...",
+			)
+			bump_any(p)
+		}
+		src = parse_assignment_expression_or_higher(p)
+
+		if eat(p, .Comma) && !at(p, .R_Paren) && !has_fatal_error(p) {
+			if at(p, .Dot3) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_DYNAMIC_IMPORT,
+					lexer.token_span(p.cur_tok),
+					"dynamic_import_spread_not_allowed",
+					found = "...",
+				)
+				bump_any(p)
+			}
+			opts_expr = parse_assignment_expression_or_higher(p)
+
+			if eat(p, .Comma) && !at(p, .R_Paren) && !has_fatal_error(p) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_DYNAMIC_IMPORT,
+					lexer.token_span(p.cur_tok),
+					"dynamic_import_too_many_args",
+				)
+				for !at(p, .R_Paren) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+					_ = parse_assignment_expression_or_higher(p)
+					if !eat(p, .Comma) {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	_ = expect_closing(p, .R_Paren, open_span)
+
+	ie_span := span_enclosing(end_span(p, start), ast.expr_span(src))
+	if opts_expr != nil {
+		ie_span = span_enclosing(ie_span, ast.expr_span(opts_expr))
+	}
+	ie := alloc_node(
+		p,
+		ast.Import_Expr{
+			span    = ie_span,
+			phase   = phase,
+			source  = src,
+			options = opts_expr,
+		},
+		.Import_Expr,
+	)
+	visit_import_expression(&p.module_builder, p, ie)
+	return ie
+}
+
+// =============================================================================
+// File-Private Helpers
+// =============================================================================
+
+@(private = "file", require_results)
+_is_expr_parenthesized :: #force_inline proc "contextless" (expr: ast.Expr, expr_start: u32) -> bool {
+	if _, is_paren := expr.(^ast.Paren_Expr); is_paren {
+		return true
+	}
+	s := ast.expr_span(expr)
+	return !sp.is_none(s) && expr_start < s.start
+}
+
+@(private = "file", require_results)
+_is_cover_await_ident_delimiter :: #force_inline proc "contextless" (k: lexer.Token_Kind) -> bool {
+	#partial switch k {
+	case .R_Paren, .R_Brack, .R_Curly, .Comma, .Colon, .Eq:
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_yield_expression :: proc(p: ^Parser) -> bool {
+	if !at(p, .Yield) || lexer.token_is_escaped(p.cur_tok) {
+		return false
+	}
+	if ctx_has_yield(p.ctx) {
+		return true
+	}
+	next := peek_token(p)
+	if lexer.token_is_on_new_line(next) {
+		return false
+	}
+	return is_after_await_or_yield(next.kind) && (next.kind != .Of || ctx_has_in(p.ctx))
+}
+
+@(private = "file", require_results)
+_is_yield_terminator :: #force_inline proc "contextless" (p: ^Parser) -> bool {
+	#partial switch cur_kind(p) {
+	case .Semicolon, .R_Curly, .R_Paren, .R_Brack, .Colon, .Comma, .Eof, .Host_Stop:
+		return true
+	case .In:
+		return !ctx_has_in(p.ctx)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_parse_yield_expression :: proc(p: ^Parser) -> ^ast.Yield_Expr {
+	start := cur_start(p)
+	yield_span := lexer.token_span(p.cur_tok)
+	if !ctx_has_yield(p.ctx) {
+		_ = error_at(p, diag.DIAG_P_INVALID_YIELD, yield_span, "yield_outside_generator")
+	}
+	bump_any(p) // consume `yield`
+
+	delegate := false
+	argument: ast.Expr = nil
+	if !lexer.token_is_on_new_line(p.cur_tok) {
+		delegate = eat(p, .Star)
+		if delegate || !_is_yield_terminator(p) {
+			prev_ctx := ctx_with(p, {.Yield})
+			argument = parse_assignment_expression_or_higher(p)
+			ctx_restore(p, prev_ctx)
+		}
+	}
+
+	span := end_span(p, start)
+	if argument != nil {
+		span = span_enclosing(span, ast.expr_span(argument))
+	}
+	return alloc_node(
+		p,
+		ast.Yield_Expr{
+			span     = span,
+			delegate = delegate,
+			argument = argument,
+		},
+		.Yield_Expr,
+	)
+}
+
+@(private = "file", require_results)
+_parse_new_or_new_target :: proc(p: ^Parser, start: u32, pure: bool) -> ast.Expr {
+	bump_any(p) // consume `new`
+
+	if eat(p, .Dot) {
+		if at(p, .Target) && !lexer.token_is_escaped(p.cur_tok) {
+			bump_any(p)
+			nt_span := end_span(p, start)
+			if !ctx_has_new_target(p.ctx) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_NEW_TARGET,
+					nt_span,
+					"new_target_outside_function",
+				)
+			}
+			return alloc_node(p, ast.New_Target{span = nt_span}, .New_Target)
+		}
+
+		set_fatal_error(
+			p,
+			diag.Diagnostic{
+				span     = lexer.token_span(p.cur_tok),
+				code     = diag.DIAG_P_INVALID_NEW_TARGET,
+				severity = .Error,
+				tag      = "invalid_new_meta_property",
+				expected = "target",
+				found    = token_display_name(p, p.cur_tok),
+			},
+		)
+		return make_invalid_expr(p, end_span(p, start), u32(p.fatal_diag_pos))
+	}
+
+	callee, has_unparen_import := _parse_new_callee(p)
+	if has_unparen_import {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_DYNAMIC_IMPORT,
+			span_enclosing(end_span(p, start), ast.expr_span(callee)),
+			"new_dynamic_import",
+			hint = "wrap_import_in_parentheses",
+		)
+	}
+	if _, is_super := callee.(^ast.Super_Expr); is_super {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_SUPER,
+			ast.expr_span(callee),
+			"new_super",
+		)
+	}
+
+	args: []ast.Argument = nil
+	if !has_fatal_error(p) && at(p, .L_Paren) {
+		args = parse_call_arguments(p)
+	}
+
+	return alloc_node(
+		p,
+		ast.New_Expr{
+			span      = span_enclosing(end_span(p, start), ast.expr_span(callee)),
+			pure      = pure,
+			callee    = callee,
+			arguments = args,
+		},
+		.New_Expr,
+	)
+}
+
+// Parse the MemberExpression / NewExpression callee of `new` (stops before `(`, disallows `?.`).
+@(private = "file", require_results)
+_parse_new_callee :: proc(p: ^Parser) -> (callee: ast.Expr, has_unparen_import: bool) {
+	if !enter_depth(p) {
+		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0), false
+	}
+	defer exit_depth(p)
+
+	start := cur_start(p)
+	lhs: ast.Expr
+	if at(p, .New) && !lexer.token_is_escaped(p.cur_tok) {
+		pure := take_pure_comment(p)
+		lhs = _parse_new_or_new_target(p, start, pure)
+	} else {
+		lhs = parse_primary_expression(p)
+		if _, is_imp := lhs.(^ast.Import_Expr); is_imp && !_is_expr_parenthesized(lhs, start) {
+			has_unparen_import = true
+		}
+	}
+
+	for !has_fatal_error(p) {
+		#partial switch cur_kind(p) {
+		case .Dot:
+			bump_any(p)
+			if at(p, .Private_Ident) {
+				if _, is_super := lhs.(^ast.Super_Expr); is_super {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_SUPER,
+						lexer.token_span(p.cur_tok),
+						"super_private_field",
+					)
+				}
+				field := parse_private_identifier(p)
+				lhs = alloc_node(
+					p,
+					ast.Private_Field_Expr{
+						span   = span_enclosing(end_span(p, start), ast.expr_span(lhs), field.span),
+						object = lhs,
+						field  = field,
+					},
+					.Private_Field_Expr,
+				)
+			} else if lexer.kind_is_identifier_name(cur_kind(p)) {
+				prop := parse_identifier_name(p)
+				lhs = alloc_node(
+					p,
+					ast.Static_Member_Expr{
+						span     = span_enclosing(end_span(p, start), ast.expr_span(lhs), prop.span),
+						object   = lhs,
+						property = prop,
+					},
+					.Static_Member_Expr,
+				)
+			} else {
+				err_span := lexer.token_span(p.cur_tok)
+				_ = _fail_or_error(
+					p,
+					diag.Diagnostic{
+						span     = err_span,
+						code     = diag.DIAG_P_EXPECTED_TOKEN,
+						severity = .Error,
+						tag      = "expected_property_name",
+						expected = "identifier",
+						found    = token_display_name(p, p.cur_tok),
+					},
+				)
+				return lhs, has_unparen_import
+			}
+
+		case .L_Brack:
+			open_span := lexer.token_span(p.cur_tok)
+			bump_any(p)
+			prev_ctx := ctx_with(p, {.In}, {.Decorator})
+			expr := parse_expr(p)
+			ctx_restore(p, prev_ctx)
+			_ = expect_closing(p, .R_Brack, open_span)
+			lhs = alloc_node(
+				p,
+				ast.Computed_Member_Expr{
+					span       = span_enclosing(end_span(p, start), ast.expr_span(lhs), ast.expr_span(expr)),
+					object     = lhs,
+					expression = expr,
+				},
+				.Computed_Member_Expr,
+			)
+
+		case .No_Sub_Template, .Template_Head:
+			quasi := parse_template_literal(p, true)
+			lhs = alloc_node(
+				p,
+				ast.Tagged_Template_Expr{
+					span  = span_enclosing(end_span(p, start), ast.expr_span(lhs), quasi.span),
+					tag   = lhs,
+					quasi = quasi,
+				},
+				.Tagged_Template_Expr,
+			)
+
+		case .Question_Dot:
+			// Optional chaining is forbidden inside `new` callee.
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_OPTIONAL_CHAIN,
+				lexer.token_span(p.cur_tok),
+				"optional_chain_in_new",
+			)
+			lhs = parse_lhs_expression_rest(p, lhs, start, false, false)
+			return lhs, has_unparen_import
+
+		case:
+			return lhs, has_unparen_import
+		}
+	}
+
+	return lhs, has_unparen_import
+}
+
+@(private = "file", require_results)
+_finish_optional_chain :: proc(p: ^Parser, expr: ast.Expr, in_optional: bool) -> ast.Expr {
+	if !in_optional {
+		return expr
+	}
+	chain_elem: ast.Chain_Elem
+	#partial switch e in expr {
+	case ^ast.Call_Expr:
+		chain_elem = e
+	case ^ast.Computed_Member_Expr:
+		chain_elem = member_to_chain_elem(e)
+	case ^ast.Static_Member_Expr:
+		chain_elem = member_to_chain_elem(e)
+	case ^ast.Private_Field_Expr:
+		chain_elem = member_to_chain_elem(e)
+	case ^ast.Ts_Non_Null_Expr:
+		chain_elem = e
+	case:
+		return expr
+	}
+	return alloc_node(
+		p,
+		ast.Chain_Expr{
+			span       = ast.expr_span(expr),
+			expression = chain_elem,
+		},
+		.Chain_Expr,
+	)
+}
+
+@(private = "file", require_results)
+_parse_import_meta_or_expr :: proc(p: ^Parser, start: u32) -> ast.Expr {
+	_reject_escaped_keyword(p, p.cur_tok)
+	bump_any(p) // consume `import`
+
+	if eat(p, .Dot) {
+		if at(p, .Meta) && !lexer.token_is_escaped(p.cur_tok) {
+			bump_any(p)
+			im_span := end_span(p, start)
+			visit_import_meta(&p.module_builder, p, im_span)
+			error_on_script(
+				p,
+				diag.Diagnostic{
+					span     = im_span,
+					code     = diag.DIAG_P_INVALID_IMPORT_META,
+					severity = .Error,
+					tag      = "import_meta_in_script",
+					hint     = "use_module_goal",
+				},
+			)
+			return alloc_node(p, ast.Import_Meta{span = im_span}, .Import_Meta)
+		}
+		if at(p, .Source) && !lexer.token_is_escaped(p.cur_tok) {
+			bump_any(p)
+			return parse_import_expression(p, start, .Source)
+		}
+		if at(p, .Defer) && !lexer.token_is_escaped(p.cur_tok) {
+			bump_any(p)
+			return parse_import_expression(p, start, .Defer)
+		}
+
+		err_span := lexer.token_span(p.cur_tok)
+		idx := _fail_or_error(
+			p,
+			diag.Diagnostic{
+				span     = err_span,
+				code     = diag.DIAG_P_INVALID_IMPORT_META,
+				severity = .Error,
+				tag      = "invalid_import_meta_property",
+				expected = "meta",
+				found    = token_display_name(p, p.cur_tok),
+			},
+		)
+		return make_invalid_expr(p, end_span(p, start), idx)
+	}
+
+	if at(p, .L_Paren) {
+		return parse_import_expression(p, start, .None)
+	}
+
+	err_span := lexer.token_span(p.cur_tok)
+	idx := _fail_or_error(
+		p,
+		diag.Diagnostic{
+			span     = err_span,
+			code     = diag.DIAG_P_INVALID_DYNAMIC_IMPORT,
+			severity = .Error,
+			tag      = "expected_import_call_or_meta",
+			expected = "(",
+			found    = token_display_name(p, p.cur_tok),
+		},
+	)
+	return make_invalid_expr(p, end_span(p, start), idx)
+}
+
+@(private = "file", require_results)
+_make_template_element :: proc(
+	p: ^Parser,
+	tok: lexer.Token,
+	is_tail: bool,
+	tagged: bool,
+) -> ^ast.Template_Element {
+	q_start := tok.start + 1
+	end_trim: u32 = 1 if (tok.kind == .No_Sub_Template || tok.kind == .Template_Tail) else 2
+	q_end := tok.end - end_trim if tok.end >= tok.start + 1 + end_trim else q_start
+	if q_end < q_start {
+		q_end = q_start
+	}
+	q_span := sp.from_bounds(q_start, q_end)
+
+	raw_str, _, _ := lexer.token_template_raw(&p.lex, tok, p.alloc)
+	cooked := lexer.token_template_cooked(&p.lex, tok)
+
+	flags: ast.Template_Element_Flags
+	if is_tail {
+		flags += {.Tail}
+	}
+	if lexer.token_is_escaped(tok) {
+		flags += {.Has_Escapes}
+	}
+	if !cooked.valid {
+		flags += {.Cooked_Invalid}
+		if !tagged {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_TEMPLATE_ESCAPE,
+				lexer.token_span(tok),
+				"invalid_template_escape",
+			)
+		}
+	}
+	if cooked.has_lone_surrogate {
+		flags += {.Has_Lone_Surrogate}
+	}
+
+	return alloc_node(
+		p,
+		ast.Template_Element{
+			span   = q_span,
+			flags  = flags,
+			raw    = raw_str,
+			cooked = cooked.value if cooked.valid else str.JS_String(""),
+		},
+		.Template_Element,
+	)
+}
+
+@(private = "file")
+_reject_escaped_keyword :: proc(p: ^Parser, tok: lexer.Token) {
+	if lexer.token_is_escaped(tok) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_ESCAPED_KEYWORD,
+			lexer.token_span(tok),
+			"escaped_keyword",
+			found = token_display_name(p, tok),
+		)
+	}
+}
+
+@(private = "file")
+_validate_decorator_expr :: proc(p: ^Parser, expr: ast.Expr) {
+	#partial switch e in expr {
+	case ^ast.Ident_Ref:
+		return
+	case ^ast.Static_Member_Expr:
+		if e != nil && _is_valid_decorator_member_expr(e.object) {
+			return
+		}
+	case ^ast.Private_Field_Expr:
+		if e != nil && _is_valid_decorator_member_expr(e.object) {
+			return
+		}
+	case ^ast.Call_Expr:
+		if e != nil && _is_valid_decorator_member_expr(e.callee) {
+			return
+		}
+	case ^ast.Computed_Member_Expr, ^ast.Chain_Expr, ^ast.Invalid_Expr:
+		// Computed member and optional chain already emitted DIAG_P_INVALID_DECORATOR during LHS parsing.
+		return
+	}
+
+	_ = error_at(
+		p,
+		diag.DIAG_P_INVALID_DECORATOR,
+		ast.expr_span(expr),
+		"invalid_decorator_expression",
+	)
+}
+
+@(private = "file", require_results)
+_is_valid_decorator_member_expr :: proc "contextless" (expr: ast.Expr) -> bool {
+	cur := expr
+	for {
+		#partial switch e in cur {
+		case ^ast.Ident_Ref:
+			return e != nil
+		case ^ast.Static_Member_Expr:
+			if e == nil {
+				return false
+			}
+			cur = e.object
+		case ^ast.Private_Field_Expr:
+			if e == nil {
+				return false
+			}
+			cur = e.object
+		case:
+			return false
+		}
+	}
 }
