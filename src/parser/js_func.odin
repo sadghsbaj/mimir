@@ -3,10 +3,11 @@
 package parser
 
 import "mimir:ast"
+import "mimir:diag"
 import "mimir:lexer"
+import sp "mimir:span"
 
-// Stubs for Track 3 (JS functions & methods). Replaced in Track 3 implementation.
-
+// Parse a function declaration or expression starting at `start` (handles both consumed and unconsumed `async`).
 @(require_results)
 parse_function :: proc(
 	p: ^Parser,
@@ -14,22 +15,60 @@ parse_function :: proc(
 	kind: ast.Function_Kind,
 	is_async: bool,
 ) -> ^ast.Function_Node {
-	flags: ast.Function_Flags
-	if is_async {
-		flags += {.Async}
-	}
-	return alloc_node(p, ast.Function_Node{
-		span  = end_span(p, start),
-		kind  = kind,
-		flags = flags,
-	}, .Function_Node)
+	return parse_function_impl(p, start, kind, is_async, false)
 }
 
+// Parse a function declaration whose identifier is optional (used by `export default function() {}`).
+@(require_results)
+parse_function_opt_name :: proc(
+	p: ^Parser,
+	start: u32,
+	kind: ast.Function_Kind,
+	is_async: bool,
+) -> ^ast.Function_Node {
+	return parse_function_impl(p, start, kind, is_async, true)
+}
+
+// Parse a function body `{ directives... statements... }`, resetting cover_depth while inside.
 @(require_results)
 parse_function_body :: proc(p: ^Parser) -> ^ast.Function_Body {
-	return alloc_node(p, ast.Function_Body{span = lexer.token_span(p.cur_tok)}, .Function_Body)
+	if !enter_depth(p) {
+		return alloc_node(p, ast.Function_Body{span = sp.empty_at(p.prev_token_end)}, .Function_Body)
+	}
+	defer exit_depth(p)
+
+	saved_cover_depth := p.state.cover_depth
+	p.state.cover_depth = 0
+	defer p.state.cover_depth = saved_cover_depth
+
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	if !expect(p, .L_Curly) {
+		return alloc_node(p, ast.Function_Body{span = end_span(p, start)}, .Function_Body)
+	}
+
+	directives, statements := parse_directives_and_statements(p, false)
+	_ = expect_closing(p, .R_Curly, open_span)
+
+	span := end_span(p, start)
+	for d in directives {
+		if d != nil {
+			span = enclose_span(span, d.span)
+		}
+	}
+	for s in statements {
+		if s != nil {
+			span = enclose_span(span, ast.stmt_span(s))
+		}
+	}
+	return alloc_node(p, ast.Function_Body{
+		span       = span,
+		directives = directives,
+		statements = statements,
+	}, .Function_Body)
 }
 
+// Parse an object or class method/getter/setter `(params) { body }`, validating getter/setter arity.
 @(require_results)
 parse_method :: proc(
 	p: ^Parser,
@@ -38,6 +77,50 @@ parse_method :: proc(
 	is_getter: bool,
 	is_setter: bool,
 ) -> ^ast.Function_Node {
+	start := cur_start(p)
+	if !enter_depth(p) {
+		empty_sp := sp.empty_at(p.prev_token_end)
+		return alloc_node(p, ast.Function_Node{
+			span   = empty_sp,
+			params = alloc_node(p, ast.Formal_Parameters{span = empty_sp, kind = .Unique_Formal}, .Formal_Parameters),
+			body   = alloc_node(p, ast.Function_Body{span = empty_sp}, .Function_Body),
+			kind   = .Expression,
+		}, .Function_Node)
+	}
+	defer exit_depth(p)
+
+	param_add, param_rem := _func_context_delta(is_async, is_generator, false)
+	prev_param_ctx := ctx_with(p, param_add, param_rem)
+	params := parse_formal_parameters(p, .Unique_Formal)
+	ctx_restore(p, prev_param_ctx)
+
+	if is_getter {
+		if len(params.items) != 0 || params.rest != nil {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_GETTER_SETTER,
+				params.span,
+				"getter_must_have_zero_params",
+				expected = "0 parameters",
+			)
+		}
+	} else if is_setter {
+		if len(params.items) != 1 || params.rest != nil {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_GETTER_SETTER,
+				params.span,
+				"setter_must_have_one_param",
+				expected = "1 parameter",
+			)
+		}
+	}
+
+	body_add, body_rem := _func_context_delta(is_async, is_generator, true)
+	prev_body_ctx := ctx_with(p, body_add, body_rem)
+	body := parse_function_body(p)
+	ctx_restore(p, prev_body_ctx)
+
 	flags: ast.Function_Flags
 	if is_async {
 		flags += {.Async}
@@ -45,9 +128,172 @@ parse_method :: proc(
 	if is_generator {
 		flags += {.Generator}
 	}
+
+	span := enclose_span(enclose_span(end_span(p, start), params.span), body.span)
 	return alloc_node(p, ast.Function_Node{
-		span  = lexer.token_span(p.cur_tok),
-		kind  = .Expression,
-		flags = flags,
+		span   = span,
+		params = params,
+		body   = body,
+		kind   = .Expression,
+		flags  = flags,
 	}, .Function_Node)
+}
+
+// --- Internal helpers ---
+
+@(private = "file", require_results)
+parse_function_impl :: proc(
+	p: ^Parser,
+	start: u32,
+	kind: ast.Function_Kind,
+	is_async: bool,
+	allow_unnamed_decl: bool,
+) -> ^ast.Function_Node {
+	if !enter_depth(p) {
+		empty_sp := sp.empty_at(p.prev_token_end)
+		return alloc_node(p, ast.Function_Node{
+			span   = empty_sp,
+			params = alloc_node(p, ast.Formal_Parameters{span = empty_sp, kind = .Formal}, .Formal_Parameters),
+			body   = alloc_node(p, ast.Function_Body{span = empty_sp}, .Function_Body),
+			kind   = kind,
+		}, .Function_Node)
+	}
+	defer exit_depth(p)
+
+	is_pure := take_no_side_effects_comment(p)
+	if is_async && at(p, .Async) {
+		bump_any(p)
+	}
+	_ = expect(p, .Function)
+	is_generator := eat(p, .Star)
+
+	// Function name context:
+	// - FunctionExpression checks its own BindingIdentifier under its own Await/Yield flags.
+	// - FunctionDeclaration checks its BindingIdentifier under the enclosing context.
+	name: ^ast.Binding_Ident
+	if kind == .Expression {
+		id_add: Context
+		id_rem: Context
+		if is_async {
+			id_add += {.Await}
+		} else {
+			id_rem += {.Await}
+		}
+		if is_generator {
+			id_add += {.Yield}
+		} else {
+			id_rem += {.Yield}
+		}
+		prev_id_ctx := ctx_with(p, id_add, id_rem)
+		name = _parse_function_name(p, false)
+		ctx_restore(p, prev_id_ctx)
+	} else {
+		require_name := kind == .Declaration && !allow_unnamed_decl
+		name = _parse_function_name(p, require_name)
+	}
+
+	param_add, param_rem := _func_context_delta(is_async, is_generator, false)
+	prev_param_ctx := ctx_with(p, param_add, param_rem)
+	params := parse_formal_parameters(p, .Formal)
+	ctx_restore(p, prev_param_ctx)
+
+	body_add, body_rem := _func_context_delta(is_async, is_generator, true)
+	prev_body_ctx := ctx_with(p, body_add, body_rem)
+	body := parse_function_body(p)
+	ctx_restore(p, prev_body_ctx)
+
+	flags: ast.Function_Flags
+	if is_async {
+		flags += {.Async}
+	}
+	if is_generator {
+		flags += {.Generator}
+	}
+	if is_pure {
+		flags += {.Pure}
+	}
+
+	span := enclose_span(enclose_span(end_span(p, start), params.span), body.span)
+	if name != nil {
+		span = enclose_span(span, name.span)
+	}
+	return alloc_node(p, ast.Function_Node{
+		span   = span,
+		name   = name,
+		params = params,
+		body   = body,
+		kind   = kind,
+		flags  = flags,
+	}, .Function_Node)
+}
+
+@(private = "file", require_results)
+_parse_function_name :: proc(p: ^Parser, required: bool) -> ^ast.Binding_Ident {
+	if at(p, .L_Paren) {
+		if required {
+			_ = error_at(
+				p,
+				diag.DIAG_P_EXPECTED_TOKEN,
+				lexer.token_span(p.cur_tok),
+				"missing_function_name",
+				expected = "identifier",
+				found = token_display_name(p, p.cur_tok),
+			)
+		}
+		return nil
+	}
+	if is_binding_identifier(p, cur_kind(p)) {
+		return parse_binding_identifier(p)
+	}
+	if lexer.kind_is_identifier_name(cur_kind(p)) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_UNEXPECTED_IDENTIFIER,
+			lexer.token_span(p.cur_tok),
+			"invalid_function_name",
+			expected = "identifier",
+			found = token_display_name(p, p.cur_tok),
+		)
+		return parse_binding_identifier(p)
+	}
+	if required {
+		_ = error_at(
+			p,
+			diag.DIAG_P_EXPECTED_TOKEN,
+			lexer.token_span(p.cur_tok),
+			"missing_function_name",
+			expected = "identifier",
+			found = token_display_name(p, p.cur_tok),
+		)
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+_func_context_delta :: proc "contextless" (
+	is_async: bool,
+	is_generator: bool,
+	allow_return: bool,
+) -> (
+	add: Context,
+	rem: Context,
+) {
+	add = Context{.In, .New_Target}
+	rem = Context{.Top_Level, .Decorator}
+	if allow_return {
+		add += {.Return}
+	} else {
+		rem += {.Return}
+	}
+	if is_async {
+		add += {.Await}
+	} else {
+		rem += {.Await}
+	}
+	if is_generator {
+		add += {.Yield}
+	} else {
+		rem += {.Yield}
+	}
+	return add, rem
 }

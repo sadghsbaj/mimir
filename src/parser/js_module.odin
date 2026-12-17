@@ -3,18 +3,850 @@
 package parser
 
 import "mimir:ast"
+import "mimir:diag"
 import "mimir:lexer"
+import sp "mimir:span"
+import "mimir:str"
 
-// Stubs for Track 3 (JS ES modules). Replaced in Track 3 implementation.
-
+// Parse an ES module `import` declaration (side-effect, default, namespace, named, phase imports, and `with`/`assert` clause).
 @(require_results)
 parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
-	return alloc_node(p, ast.Import_Declaration{
-		span = lexer.token_span(p.cur_tok),
+	start := cur_start(p)
+	bump_any(p) // `.Import`
+	mark_top_level_module_syntax(p)
+
+	phase := ast.Import_Phase.None
+	specs: Spill_Buf(ast.Import_Decl_Spec, 16)
+
+	// Side-effect import: `import "mod" [with_clause];`
+	if at(p, .Str) {
+		src := parse_string_literal(p)
+		wc := parse_with_clause(p)
+		_ = asi(p)
+		span := enclose_span(end_span(p, start), src.span)
+		if wc != nil {
+			span = enclose_span(span, wc.span)
+		}
+		decl := alloc_node(p, ast.Import_Declaration{
+			span        = span,
+			phase       = .None,
+			source      = src,
+			with_clause = wc,
+		}, .Import_Declaration)
+		visit_import_declaration(&p.module_builder, p, decl)
+		return decl
+	}
+
+	// Phase imports: `import defer * as ns from "mod"` / `import source x from "mod"`.
+	// Carefully distinguish default imports literally named `defer` or `source` (`import defer from "mod"`).
+	if at(p, .Defer) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Star {
+		phase = .Defer
+		bump_any(p)
+		ns := _parse_import_namespace_specifier(p)
+		spill_buf_push(&specs, p.alloc, ns)
+	} else if _is_source_phase_import(p) {
+		phase = .Source
+		bump_any(p) // `.Source`
+		local := _parse_module_binding_ident(p)
+		def := alloc_node(p, ast.Import_Default_Specifier{
+			span  = local.span,
+			local = local,
+		}, .Import_Default_Specifier)
+		spill_buf_push(&specs, p.alloc, def)
+	} else {
+		// Standard import clause:
+		//   DefaultBinding [, (* as ns | { ... })]
+		//   * as ns
+		//   { ... }
+		if at(p, .Star) {
+			ns := _parse_import_namespace_specifier(p)
+			spill_buf_push(&specs, p.alloc, ns)
+		} else if at(p, .L_Curly) {
+			_parse_named_import_specifiers(p, &specs)
+		} else {
+			local := _parse_module_binding_ident(p)
+			def := alloc_node(p, ast.Import_Default_Specifier{
+				span  = local.span,
+				local = local,
+			}, .Import_Default_Specifier)
+			spill_buf_push(&specs, p.alloc, def)
+
+			if eat(p, .Comma) {
+				if at(p, .Star) {
+					ns := _parse_import_namespace_specifier(p)
+					spill_buf_push(&specs, p.alloc, ns)
+				} else if at(p, .L_Curly) {
+					_parse_named_import_specifiers(p, &specs)
+				} else {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_IMPORT_EXPORT,
+						lexer.token_span(p.cur_tok),
+						"expected_named_or_namespace_import",
+						expected = "* or {",
+						found = token_display_name(p, p.cur_tok),
+					)
+				}
+			}
+		}
+	}
+
+	_expect_contextual(p, .From)
+	src := _parse_module_specifier_string(p)
+	wc := parse_with_clause(p)
+	_ = asi(p)
+
+	spec_slice := spill_buf_finish(&specs, p)
+	span := enclose_span(end_span(p, start), src.span)
+	if wc != nil {
+		span = enclose_span(span, wc.span)
+	}
+	for s in spec_slice {
+		span = enclose_span(span, _import_spec_span(s))
+	}
+	decl := alloc_node(p, ast.Import_Declaration{
+		span        = span,
+		phase       = phase,
+		specifiers  = spec_slice,
+		source      = src,
+		with_clause = wc,
 	}, .Import_Declaration)
+	visit_import_declaration(&p.module_builder, p, decl)
+	return decl
 }
 
+// Parse an optional `with { ... }` or same-line `assert { ... }` import attributes clause.
+@(require_results)
+parse_with_clause :: proc(p: ^Parser) -> ^ast.With_Clause {
+	keyword: ast.With_Clause_Keyword
+	if at(p, .With) && !lexer.token_is_escaped(p.cur_tok) {
+		keyword = .With
+	} else if at(p, .Assert) && !lexer.token_is_escaped(p.cur_tok) && !lexer.token_is_on_new_line(p.cur_tok) {
+		keyword = .Assert
+	} else {
+		return nil
+	}
+
+	start := cur_start(p)
+	bump_any(p) // `.With` or `.Assert`
+
+	if keyword == .Assert && lexer.token_is_on_new_line(p.cur_tok) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_ILLEGAL_NEWLINE,
+			lexer.token_span(p.cur_tok),
+			"illegal_newline_after_assert",
+			hint = "remove_newline_before_brace",
+		)
+	}
+
+	open_span := lexer.token_span(p.cur_tok)
+	if !expect(p, .L_Curly) {
+		return alloc_node(p, ast.With_Clause{
+			span    = end_span(p, start),
+			keyword = keyword,
+		}, .With_Clause)
+	}
+
+	entries: Spill_Buf(^ast.Import_Attribute, 8)
+	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		entry_start := cur_start(p)
+
+		key: ast.Import_Attribute_Key
+		key_str: string
+		key_span: sp.Span
+		if at(p, .Str) {
+			sl := parse_string_literal(p)
+			key = sl
+			key_str = string(sl.value)
+			key_span = sl.span
+		} else if lexer.kind_is_identifier_name(cur_kind(p)) {
+			id := parse_identifier_name(p)
+			key = id
+			key_str = id.name
+			key_span = id.span
+		} else {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_IMPORT_EXPORT,
+				lexer.token_span(p.cur_tok),
+				"invalid_import_attribute_key",
+				expected = "identifier or string",
+				found = token_display_name(p, p.cur_tok),
+			)
+			break
+		}
+
+		// Reject duplicate import attribute keys.
+		for prev in spill_buf_slice(&entries) {
+			if prev != nil && _import_attr_key_str(prev.key) == key_str {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_IMPORT_EXPORT,
+					key_span,
+					"duplicate_import_attribute",
+					found = key_str,
+				)
+				break
+			}
+		}
+
+		_ = expect(p, .Colon)
+
+		val: ^ast.String_Literal
+		if at(p, .Str) {
+			val = parse_string_literal(p)
+		} else {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_IMPORT_EXPORT,
+				lexer.token_span(p.cur_tok),
+				"invalid_import_attribute_value",
+				expected = "string",
+				found = token_display_name(p, p.cur_tok),
+			)
+			val = alloc_node(p, ast.String_Literal{
+				span = sp.empty_at(p.prev_token_end),
+			}, .String_Literal)
+		}
+
+		entry_span := enclose_span(enclose_span(end_span(p, entry_start), key_span), val.span)
+		entry := alloc_node(p, ast.Import_Attribute{
+			span  = entry_span,
+			key   = key,
+			value = val,
+		}, .Import_Attribute)
+		spill_buf_push(&entries, p.alloc, entry)
+
+		if !eat(p, .Comma) {
+			break
+		}
+	}
+
+	_ = expect_closing(p, .R_Curly, open_span)
+	entry_slice := spill_buf_finish(&entries, p)
+	span := end_span(p, start)
+	for e in entry_slice {
+		if e != nil {
+			span = enclose_span(span, e.span)
+		}
+	}
+	return alloc_node(p, ast.With_Clause{
+		span         = span,
+		keyword      = keyword,
+		with_entries = entry_slice,
+	}, .With_Clause)
+}
+
+// Parse an ES module `export` declaration (`default`, `* [as] from`, `{ ... } [from]`, or `<declaration>`).
 @(require_results)
 parse_export_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> ast.Stmt {
-	return make_invalid_stmt(p, lexer.token_span(p.cur_tok), 0)
+	start := cur_start(p)
+	if len(decorators) > 0 && decorators[0] != nil && decorators[0].span.start < start {
+		start = decorators[0].span.start
+	}
+	bump_any(p) // `.Export`
+	mark_top_level_module_syntax(p)
+
+	// 1. `export default ...`
+	if at(p, .Default) {
+		return _parse_export_default_declaration(p, start, decorators)
+	}
+
+	// 2. `export * [as name] from "mod" [with_clause];`
+	if at(p, .Star) {
+		return _parse_export_all_declaration(p, start, decorators)
+	}
+
+	// 3. `export { ... } [from "mod" [with_clause]];`
+	if at(p, .L_Curly) {
+		return _parse_export_named_or_from_declaration(p, start, decorators)
+	}
+
+	// 4. `export <declaration>`
+	decl := parse_declaration(p, decorators)
+	span := enclose_span(end_span(p, start), ast.decl_span(decl))
+	node := alloc_node(p, ast.Export_Declaration{
+		span        = span,
+		declaration = decl,
+	}, .Export_Declaration)
+	visit_export_declaration(&p.module_builder, p, node)
+	return node
+}
+
+// Parse a ModuleExportName (IdentifierName or, when allow_string is true, StringLiteral without lone surrogates).
+@(require_results)
+parse_module_export_name :: proc(p: ^Parser, allow_string: bool) -> ast.Module_Export_Name {
+	if allow_string && at(p, .Str) {
+		lit := parse_string_literal(p)
+		if str.js_str_has_lone_surrogate(lit.value) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_IMPORT_EXPORT,
+				lit.span,
+				"module_export_name_lone_surrogate",
+				hint = "remove_lone_surrogate",
+			)
+		}
+		return lit
+	}
+	if lexer.kind_is_identifier_name(cur_kind(p)) {
+		return parse_identifier_name(p)
+	}
+	_ = error_at(
+		p,
+		diag.DIAG_P_INVALID_IMPORT_EXPORT,
+		lexer.token_span(p.cur_tok),
+		"invalid_module_export_name",
+		expected = "identifier or string" if allow_string else "identifier",
+		found = token_display_name(p, p.cur_tok),
+	)
+	return alloc_node(p, ast.Ident_Name{
+		span = sp.empty_at(p.prev_token_end),
+	}, .Ident_Name)
+}
+
+// --- Internal Module Helpers ---
+
+@(private = "file", require_results)
+_is_async_function_ahead :: proc(p: ^Parser) -> bool {
+	if !at(p, .Async) || lexer.token_is_escaped(p.cur_tok) {
+		return false
+	}
+	next := peek_token(p)
+	return next.kind == .Function && !lexer.token_is_on_new_line(next)
+}
+
+@(private = "file", require_results)
+_is_source_phase_import :: proc(p: ^Parser) -> bool {
+	if !at(p, .Source) || lexer.token_is_escaped(p.cur_tok) {
+		return false
+	}
+	cp := checkpoint(p)
+	bump_any(p) // consume `source`
+	ok := false
+	if at(p, .From) {
+		// `import source from from "mod"` -> phase import with binding `from`;
+		// `import source from "mod"` -> default import named `source`.
+		ok = peek_token(p).kind == .From
+	} else if !at(p, .Comma) && is_binding_identifier(p, cur_kind(p)) {
+		ok = true
+	}
+	rewind(p, cp)
+	return ok
+}
+
+@(private = "file", require_results)
+_parse_import_namespace_specifier :: proc(p: ^Parser) -> ^ast.Import_Namespace_Specifier {
+	ns_start := cur_start(p)
+	_ = expect(p, .Star)
+	_expect_contextual(p, .As)
+	local := _parse_module_binding_ident(p)
+	return alloc_node(p, ast.Import_Namespace_Specifier{
+		span  = enclose_span(end_span(p, ns_start), local.span),
+		local = local,
+	}, .Import_Namespace_Specifier)
+}
+
+@(private = "file")
+_parse_named_import_specifiers :: proc(
+	p: ^Parser,
+	specs: ^Spill_Buf(ast.Import_Decl_Spec, 16),
+) {
+	open_span := lexer.token_span(p.cur_tok)
+	bump_any(p) // `.L_Curly`
+
+	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		spec_start := cur_start(p)
+		if at(p, .Str) {
+			imported := parse_module_export_name(p, true)
+			_expect_contextual(p, .As)
+			local := _parse_module_binding_ident(p)
+			span := enclose_span(
+				enclose_span(end_span(p, spec_start), _module_export_name_span_local(imported)),
+				local.span,
+			)
+			spec := alloc_node(p, ast.Import_Specifier{
+				span     = span,
+				imported = imported,
+				local    = local,
+			}, .Import_Specifier)
+			spill_buf_push(specs, p.alloc, spec)
+		} else if lexer.kind_is_identifier_name(cur_kind(p)) {
+			tok := cur_token(p)
+			name_str := cur_ident_str(p)
+			name_span := lexer.token_span(tok)
+			ident_flags: ast.Ident_Flags
+			if lexer.token_is_escaped(tok) {
+				ident_flags += {.Has_Escapes}
+			}
+			bump_any(p)
+
+			if _eat_contextual(p, .As) {
+				imported := alloc_node(p, ast.Ident_Name{
+					span  = name_span,
+					flags = ident_flags,
+					name  = name_str,
+				}, .Ident_Name)
+				local := _parse_module_binding_ident(p)
+				span := enclose_span(enclose_span(end_span(p, spec_start), name_span), local.span)
+				spec := alloc_node(p, ast.Import_Specifier{
+					span     = span,
+					imported = imported,
+					local    = local,
+				}, .Import_Specifier)
+				spill_buf_push(specs, p.alloc, spec)
+			} else {
+				if !is_binding_identifier(p, tok.kind) {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_IMPORT_EXPORT,
+						name_span,
+						"invalid_import_binding",
+						expected = "as",
+						found = token_display_name(p, tok),
+					)
+				}
+				imported := alloc_node(p, ast.Ident_Name{
+					span  = name_span,
+					flags = ident_flags,
+					name  = name_str,
+				}, .Ident_Name)
+				local := alloc_node(p, ast.Binding_Ident{
+					span = name_span,
+					name = name_str,
+				}, .Binding_Ident)
+				spec := alloc_node(p, ast.Import_Specifier{
+					span     = name_span,
+					imported = imported,
+					local    = local,
+				}, .Import_Specifier)
+				spill_buf_push(specs, p.alloc, spec)
+			}
+		} else {
+			unexpected(p)
+			break
+		}
+
+		if !eat(p, .Comma) {
+			break
+		}
+	}
+
+	_ = expect_closing(p, .R_Curly, open_span)
+}
+
+@(private = "file", require_results)
+_parse_export_default_declaration :: proc(
+	p: ^Parser,
+	start: u32,
+	decorators: []^ast.Decorator,
+) -> ^ast.Export_Default_Declaration {
+	default_span := lexer.token_span(p.cur_tok)
+	bump_any(p) // `.Default`
+
+	decl_kind: ast.Export_Default_Decl_Kind
+	if _is_async_function_ahead(p) {
+		if len(decorators) > 0 {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DECORATOR,
+				decorators[0].span if decorators[0] != nil else default_span,
+				"decorator_only_on_class",
+				expected = "class",
+			)
+		}
+		decl_kind = parse_function_opt_name(p, cur_start(p), .Declaration, true)
+	} else if at(p, .Function) {
+		if len(decorators) > 0 {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DECORATOR,
+				decorators[0].span if decorators[0] != nil else default_span,
+				"decorator_only_on_class",
+				expected = "class",
+			)
+		}
+		decl_kind = parse_function_opt_name(p, cur_start(p), .Declaration, false)
+	} else if at(p, .At) || at(p, .Class) {
+		after_decs: []^ast.Decorator
+		if at(p, .At) {
+			after_decs = parse_decorators(p)
+			if len(decorators) > 0 {
+				err_span := after_decs[0].span if (len(after_decs) > 0 && after_decs[0] != nil) else lexer.token_span(p.cur_tok)
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_DECORATOR,
+					err_span,
+					"decorators_before_and_after_export",
+					hint = "place_decorators_either_before_or_after_export",
+				)
+			}
+		}
+		used_decs := decorators if len(decorators) > 0 else after_decs
+		if at(p, .Class) {
+			cls_start := cur_start(p)
+			if len(used_decs) > 0 && used_decs[0] != nil && used_decs[0].span.start < cls_start {
+				cls_start = used_decs[0].span.start
+			}
+			decl_kind = parse_class_declaration_opt_name(p, cls_start, used_decs)
+		} else {
+			diag_idx := error_at(
+				p,
+				diag.DIAG_P_INVALID_DECORATOR,
+				lexer.token_span(p.cur_tok),
+				"decorator_only_on_class",
+				expected = "class",
+				found = token_display_name(p, p.cur_tok),
+			)
+			decl_kind = make_invalid_expr(p, sp.empty_at(p.prev_token_end), diag_idx)
+		}
+	} else {
+		if len(decorators) > 0 {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DECORATOR,
+				decorators[0].span if decorators[0] != nil else default_span,
+				"decorator_only_on_class",
+				expected = "class",
+			)
+		}
+		prev := ctx_with(p, {.In})
+		expr := parse_assignment_expression_or_higher(p)
+		ctx_restore(p, prev)
+		_ = asi(p)
+		decl_kind = expr
+	}
+
+	span := enclose_span(end_span(p, start), ast.export_default_decl_kind_span(decl_kind))
+	node := alloc_node(p, ast.Export_Default_Declaration{
+		span        = span,
+		declaration = decl_kind,
+	}, .Export_Default_Declaration)
+	visit_export_default_declaration(&p.module_builder, p, node, default_span)
+	return node
+}
+
+@(private = "file", require_results)
+_parse_export_all_declaration :: proc(
+	p: ^Parser,
+	start: u32,
+	decorators: []^ast.Decorator,
+) -> ^ast.Export_All_Declaration {
+	if len(decorators) > 0 {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_DECORATOR,
+			decorators[0].span if decorators[0] != nil else lexer.token_span(p.cur_tok),
+			"decorator_only_on_class",
+			expected = "class",
+		)
+	}
+	bump_any(p) // `.Star`
+
+	exported: ast.Module_Export_Name
+	if _eat_contextual(p, .As) {
+		exported = parse_module_export_name(p, true)
+	}
+
+	_expect_contextual(p, .From)
+	src := _parse_module_specifier_string(p)
+	wc := parse_with_clause(p)
+	_ = asi(p)
+
+	span := enclose_span(end_span(p, start), src.span)
+	if exported != nil {
+		span = enclose_span(span, _module_export_name_span_local(exported))
+	}
+	if wc != nil {
+		span = enclose_span(span, wc.span)
+	}
+	node := alloc_node(p, ast.Export_All_Declaration{
+		span        = span,
+		exported    = exported,
+		source      = src,
+		with_clause = wc,
+	}, .Export_All_Declaration)
+	visit_export_all_declaration(&p.module_builder, p, node)
+	return node
+}
+
+@(private = "file", require_results)
+_parse_export_named_or_from_declaration :: proc(
+	p: ^Parser,
+	start: u32,
+	decorators: []^ast.Decorator,
+) -> ast.Stmt {
+	if len(decorators) > 0 {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_DECORATOR,
+			decorators[0].span if decorators[0] != nil else lexer.token_span(p.cur_tok),
+			"decorator_only_on_class",
+			expected = "class",
+		)
+	}
+
+	open_span := lexer.token_span(p.cur_tok)
+	bump_any(p) // `.L_Curly`
+
+	specs: Spill_Buf(^ast.Export_Specifier, 16)
+	local_tok_kinds: Spill_Buf(lexer.Token_Kind, 16)
+
+	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		spec_start := cur_start(p)
+		local_kind := cur_kind(p)
+		local := parse_module_export_name(p, true)
+
+		exported: ast.Module_Export_Name
+		if _eat_contextual(p, .As) {
+			exported = parse_module_export_name(p, true)
+		} else {
+			exported = _clone_module_export_name(p, local)
+		}
+
+		span := enclose_span(
+			enclose_span(end_span(p, spec_start), _module_export_name_span_local(local)),
+			_module_export_name_span_local(exported),
+		)
+		spec := alloc_node(p, ast.Export_Specifier{
+			span     = span,
+			local    = local,
+			exported = exported,
+		}, .Export_Specifier)
+		spill_buf_push(&specs, p.alloc, spec)
+		spill_buf_push(&local_tok_kinds, p.alloc, local_kind)
+
+		if !eat(p, .Comma) {
+			break
+		}
+	}
+
+	_ = expect_closing(p, .R_Curly, open_span)
+	spec_slice := spill_buf_finish(&specs, p)
+	tok_kinds := spill_buf_slice(&local_tok_kinds)
+
+	// Re-export: `export { ... } from "mod" [with_clause];`
+	if at(p, .From) {
+		if lexer.token_is_escaped(p.cur_tok) {
+			_ = error_at(p, diag.DIAG_P_ESCAPED_KEYWORD, lexer.token_span(p.cur_tok), "escaped_from_keyword")
+		}
+		bump_any(p) // `.From`
+		src := _parse_module_specifier_string(p)
+		wc := parse_with_clause(p)
+		_ = asi(p)
+
+		span := enclose_span(end_span(p, start), src.span)
+		if wc != nil {
+			span = enclose_span(span, wc.span)
+		}
+		for s in spec_slice {
+			if s != nil {
+				span = enclose_span(span, s.span)
+			}
+		}
+		node := alloc_node(p, ast.Export_From_Declaration{
+			span        = span,
+			specifiers  = spec_slice,
+			source      = src,
+			with_clause = wc,
+		}, .Export_From_Declaration)
+		visit_export_from_declaration(&p.module_builder, p, node)
+		return node
+	}
+
+	// Local export: `export { ... };`
+	// String local names and reserved keywords are forbidden without `from`;
+	// convert valid local Ident_Name nodes into Ident_Ref for downstream semantic resolution.
+	for spec, i in spec_slice {
+		if spec == nil {
+			continue
+		}
+		switch loc in spec.local {
+		case ^ast.String_Literal:
+			if loc != nil {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_IMPORT_EXPORT,
+					loc.span,
+					"string_local_export_requires_from",
+					expected = "from",
+				)
+			}
+		case ^ast.Ident_Name:
+			if loc != nil {
+				if i < len(tok_kinds) && !is_identifier_reference(p, tok_kinds[i]) {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_IMPORT_EXPORT,
+						loc.span,
+						"reserved_keyword_local_export",
+						found = loc.name,
+					)
+				}
+				spec.local = alloc_node(p, ast.Ident_Ref{
+					span = loc.span,
+					name = loc.name,
+				}, .Ident_Ref)
+			}
+		case ^ast.Ident_Ref:
+		}
+	}
+
+	_ = asi(p)
+	span := end_span(p, start)
+	for s in spec_slice {
+		if s != nil {
+			span = enclose_span(span, s.span)
+		}
+	}
+	node := alloc_node(p, ast.Export_Named_Declaration{
+		span       = span,
+		specifiers = spec_slice,
+	}, .Export_Named_Declaration)
+	visit_export_named_declaration(&p.module_builder, p, node)
+	return node
+}
+
+@(private = "file", require_results)
+_parse_module_binding_ident :: proc(p: ^Parser) -> ^ast.Binding_Ident {
+	if is_binding_identifier(p, cur_kind(p)) {
+		return parse_binding_identifier(p)
+	}
+	if lexer.kind_is_identifier_name(cur_kind(p)) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_IMPORT_EXPORT,
+			lexer.token_span(p.cur_tok),
+			"invalid_import_binding",
+			expected = "identifier",
+			found = token_display_name(p, p.cur_tok),
+		)
+		return parse_binding_identifier(p)
+	}
+	_ = error_at(
+		p,
+		diag.DIAG_P_EXPECTED_TOKEN,
+		lexer.token_span(p.cur_tok),
+		"expected_import_binding",
+		expected = "identifier",
+		found = token_display_name(p, p.cur_tok),
+	)
+	return alloc_node(p, ast.Binding_Ident{
+		span = sp.empty_at(p.prev_token_end),
+	}, .Binding_Ident)
+}
+
+@(private = "file", require_results)
+_parse_module_specifier_string :: proc(p: ^Parser) -> ^ast.String_Literal {
+	if at(p, .Str) {
+		return parse_string_literal(p)
+	}
+	_ = error_at(
+		p,
+		diag.DIAG_P_EXPECTED_TOKEN,
+		lexer.token_span(p.cur_tok),
+		"expected_module_specifier",
+		expected = "string",
+		found = token_display_name(p, p.cur_tok),
+	)
+	return alloc_node(p, ast.String_Literal{
+		span = sp.empty_at(p.prev_token_end),
+	}, .String_Literal)
+}
+
+@(private = "file", require_results)
+_eat_contextual :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+	if at(p, kind) && !lexer.token_is_escaped(p.cur_tok) {
+		bump_any(p)
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+_expect_contextual :: proc(p: ^Parser, kind: lexer.Token_Kind) {
+	if at(p, kind) {
+		if lexer.token_is_escaped(p.cur_tok) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_ESCAPED_KEYWORD,
+				lexer.token_span(p.cur_tok),
+				"escaped_contextual_keyword",
+				expected = token_kind_str(kind),
+			)
+		}
+		bump_any(p)
+		return
+	}
+	_ = expect(p, kind)
+}
+
+// Allocate a distinct AST node copy so shorthand `export { a }` never shares a Node_Id between `local` and `exported`.
+@(private = "file", require_results)
+_clone_module_export_name :: proc(p: ^Parser, n: ast.Module_Export_Name) -> ast.Module_Export_Name {
+	switch v in n {
+	case ^ast.Ident_Name:
+		if v != nil {
+			return alloc_node(p, ast.Ident_Name{
+				span  = v.span,
+				flags = v.flags,
+				name  = v.name,
+			}, .Ident_Name)
+		}
+	case ^ast.Ident_Ref:
+		if v != nil {
+			return alloc_node(p, ast.Ident_Name{
+				span = v.span,
+				name = v.name,
+			}, .Ident_Name)
+		}
+	case ^ast.String_Literal:
+		if v != nil {
+			return alloc_node(p, ast.String_Literal{
+				span  = v.span,
+				flags = v.flags,
+				value = v.value,
+				raw   = v.raw,
+			}, .String_Literal)
+		}
+	}
+	return alloc_node(p, ast.Ident_Name{span = sp.empty_at(p.prev_token_end)}, .Ident_Name)
+}
+
+@(private = "file", require_results)
+_module_export_name_span_local :: proc "contextless" (n: ast.Module_Export_Name) -> sp.Span {
+	switch v in n {
+	case ^ast.Ident_Name:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Ident_Ref:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.String_Literal:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
+}
+
+@(private = "file", require_results)
+_import_spec_span :: proc "contextless" (s: ast.Import_Decl_Spec) -> sp.Span {
+	switch v in s {
+	case ^ast.Import_Specifier:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Import_Default_Specifier:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Import_Namespace_Specifier:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
+}
+
+@(private = "file", require_results)
+_import_attr_key_str :: proc "contextless" (k: ast.Import_Attribute_Key) -> string {
+	switch v in k {
+	case ^ast.Ident_Name:
+		return v.name if v != nil else ""
+	case ^ast.String_Literal:
+		return string(v.value) if v != nil else ""
+	}
+	return ""
 }

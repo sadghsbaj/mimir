@@ -2,29 +2,87 @@
 #+private
 package parser
 
+import "core:mem"
 import "mimir:ast"
+import "mimir:diag"
 import "mimir:lexer"
+import sp "mimir:span"
 
-// Stubs for Track 3 (JS statements). Replaced in Track 3 implementation.
+// Stack-backed list with seamless arena spillover so small lists avoid arena fragmentation
+// and large lists (e.g. programs, classes, switches) never truncate.
+Spill_Buf :: struct($T: typeid, $N: int) {
+	inline_items: [dynamic; N]T,
+	overflow:     [dynamic]T,
+	spilled:      bool,
+}
+
+spill_buf_push :: proc(b: ^Spill_Buf($T, $N), alloc: mem.Allocator, item: T) {
+	if !b.spilled {
+		if len(b.inline_items) < N {
+			append(&b.inline_items, item)
+			return
+		}
+		b.overflow.allocator = alloc
+		_ = reserve(&b.overflow, N * 2)
+		_, _ = append(&b.overflow, ..b.inline_items[:])
+		b.spilled = true
+	}
+	_, _ = append(&b.overflow, item)
+}
+
+@(require_results)
+spill_buf_slice :: proc "contextless" (b: ^Spill_Buf($T, $N)) -> []T {
+	if b.spilled {
+		return b.overflow[:]
+	}
+	return b.inline_items[:]
+}
+
+@(require_results)
+spill_buf_finish :: proc(b: ^Spill_Buf($T, $N), p: ^Parser) -> []T {
+	if b.spilled {
+		if len(b.overflow) == 0 {
+			return nil
+		}
+		return b.overflow[:]
+	}
+	return alloc_slice_from_buf(p, b.inline_items[:])
+}
+
+// Expand parent span to enclose child span while ignoring SPAN_NONE sentinels.
+@(require_results)
+enclose_span :: #force_inline proc "contextless" (parent, child: sp.Span) -> sp.Span {
+	if sp.is_none(child) {
+		return parent
+	}
+	if sp.is_none(parent) {
+		return child
+	}
+	return sp.from_bounds(min(parent.start, child.start), max(parent.end, child.end))
+}
+
+// Return the index of the most recently emitted diagnostic in p.bag, or 0 if empty/absent.
+@(require_results)
+last_diag_idx :: #force_inline proc "contextless" (p: ^Parser) -> u32 {
+	if p.bag != nil && len(p.bag.items) > 0 {
+		return u32(len(p.bag.items) - 1)
+	}
+	return 0
+}
+
+// Upgrade an Unambiguous top-level parse to ES Module semantics (enabling top-level await).
+mark_top_level_module_syntax :: proc "contextless" (p: ^Parser) {
+	p.state.has_module_syntax = true
+	if ctx_has_top_level(p.ctx) && p.sf != nil && p.sf.desc.module_kind == .Unambiguous {
+		p.ctx += {.Await}
+	}
+}
+
+// --- Public (package-private) Track 3 Statement Entry Points ---
 
 @(require_results)
 parse_program_body :: proc(p: ^Parser) -> ([]^ast.Directive, []ast.Stmt) {
-	return nil, nil
-}
-
-@(require_results)
-parse_statement_list_item :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
-	return make_invalid_stmt(p, lexer.token_span(p.cur_tok), 0)
-}
-
-@(require_results)
-parse_statement :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
-	return make_invalid_stmt(p, lexer.token_span(p.cur_tok), 0)
-}
-
-@(require_results)
-parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
-	return alloc_node(p, ast.Block_Stmt{span = lexer.token_span(p.cur_tok)}, .Block_Stmt)
+	return parse_directives_and_statements(p, true)
 }
 
 @(require_results)
@@ -35,5 +93,1198 @@ parse_directives_and_statements :: proc(
 	[]^ast.Directive,
 	[]ast.Stmt,
 ) {
-	return nil, nil
+	dirs: Spill_Buf(^ast.Directive, 8)
+	stmts: Spill_Buf(ast.Stmt, 16)
+	stmt_ctx := Statement_Context.Program if is_top_level else Statement_Context.Statement_List
+	expecting_directives := true
+
+	for !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		if !is_top_level && at(p, .R_Curly) {
+			break
+		}
+
+		state_clear_parenthesized_targets_from(&p.state, 0)
+		before_start := cur_start(p)
+		before_kind := cur_kind(p)
+		before_diag_len := len(p.bag.items) if p.bag != nil else 0
+
+		if expecting_directives && at(p, .Str) {
+			start := cur_start(p)
+			prev_ctx := ctx_with(p, {.In})
+			expr := parse_expr(p)
+			ctx_restore(p, prev_ctx)
+			_ = asi(p)
+
+			span := enclose_span(end_span(p, start), ast.expr_span(expr))
+			if str_lit, is_str := expr.(^ast.String_Literal); is_str && str_lit != nil {
+				dir := alloc_node(p, ast.Directive{
+					span       = span,
+					expression = str_lit,
+					directive  = _directive_raw_text(str_lit.raw),
+				}, .Directive)
+				spill_buf_push(&dirs, p.alloc, dir)
+			} else {
+				expecting_directives = false
+				expr_stmt := alloc_node(p, ast.Expr_Stmt{
+					span       = span,
+					expression = expr,
+				}, .Expr_Stmt)
+				spill_buf_push(&stmts, p.alloc, expr_stmt)
+			}
+		} else {
+			expecting_directives = false
+			stmt := parse_statement_list_item(p, stmt_ctx)
+			spill_buf_push(&stmts, p.alloc, stmt)
+		}
+
+		if _check_no_progress(p, before_start, before_kind, before_diag_len, !is_top_level, &stmts) {
+			break
+		}
+	}
+
+	return spill_buf_finish(&dirs, p), spill_buf_finish(&stmts, p)
+}
+
+@(require_results)
+parse_statement_list_item :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
+	return parse_statement(p, stmt_ctx)
+}
+
+@(require_results)
+parse_statement :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
+	if !enter_depth(p) {
+		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
+	}
+	defer exit_depth(p)
+
+	#partial switch cur_kind(p) {
+	case .L_Curly:
+		return parse_block_statement(p)
+	case .Semicolon:
+		span := lexer.token_span(p.cur_tok)
+		bump_any(p)
+		return alloc_node(p, ast.Empty_Stmt{span = span}, .Empty_Stmt)
+	case .Var:
+		return parse_variable_statement(p, stmt_ctx)
+	case .Const:
+		return parse_variable_statement(p, stmt_ctx)
+	case .Let:
+		if is_let_declaration(p, stmt_ctx) {
+			return parse_variable_statement(p, stmt_ctx)
+		}
+		return _parse_expression_or_labeled_statement(p, stmt_ctx)
+	case .Using:
+		if is_using_declaration(p) {
+			return parse_variable_statement(p, stmt_ctx)
+		}
+		return _parse_expression_or_labeled_statement(p, stmt_ctx)
+	case .Await:
+		if is_await_using_declaration(p) {
+			return parse_variable_statement(p, stmt_ctx)
+		}
+		return _parse_expression_or_labeled_statement(p, stmt_ctx)
+	case .Function:
+		return _parse_function_declaration_stmt(p, stmt_ctx, false)
+	case .Async:
+		if !lexer.token_is_escaped(p.cur_tok) {
+			next := peek_token(p)
+			if next.kind == .Function && !lexer.token_is_on_new_line(next) {
+				return _parse_function_declaration_stmt(p, stmt_ctx, true)
+			}
+		}
+		return _parse_expression_or_labeled_statement(p, stmt_ctx)
+	case .Class:
+		start := cur_start(p)
+		if stmt_ctx_is_single_statement(stmt_ctx) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DECL_CONTEXT,
+				lexer.token_span(p.cur_tok),
+				"class_in_single_stmt",
+				hint = "wrap_in_block",
+			)
+		}
+		return parse_class_declaration(p, start, nil)
+	case .At:
+		start := cur_start(p)
+		decorators := parse_decorators(p)
+		if at(p, .Export) {
+			if stmt_ctx != .Program {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_DECL_CONTEXT,
+					lexer.token_span(p.cur_tok),
+					"export_outside_top_level",
+				)
+			}
+			return parse_export_declaration(p, decorators)
+		}
+		if at(p, .Class) {
+			if stmt_ctx_is_single_statement(stmt_ctx) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_DECL_CONTEXT,
+					lexer.token_span(p.cur_tok),
+					"class_in_single_stmt",
+					hint = "wrap_in_block",
+				)
+			}
+			return parse_class_declaration(p, start, decorators)
+		}
+		diag_idx := error_at(
+			p,
+			diag.DIAG_P_INVALID_DECORATOR,
+			lexer.token_span(p.cur_tok),
+			"invalid_decorator_target",
+			expected = "class or export",
+			found = token_display_name(p, p.cur_tok),
+		)
+		return make_invalid_stmt(p, end_span(p, start), diag_idx)
+	case .Import:
+		next := peek_token(p)
+		if next.kind == .Dot || next.kind == .L_Paren {
+			return _parse_expression_or_labeled_statement(p, stmt_ctx)
+		}
+		if stmt_ctx != .Program {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DECL_CONTEXT,
+				lexer.token_span(p.cur_tok),
+				"import_outside_top_level",
+			)
+		}
+		return parse_import_declaration(p)
+	case .Export:
+		if stmt_ctx != .Program {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DECL_CONTEXT,
+				lexer.token_span(p.cur_tok),
+				"export_outside_top_level",
+			)
+		}
+		return parse_export_declaration(p, nil)
+	case .If:
+		return _parse_if_statement(p)
+	case .Do:
+		return _parse_do_while_statement(p)
+	case .While:
+		return _parse_while_statement(p)
+	case .For:
+		return _parse_for_statement(p)
+	case .Continue:
+		return _parse_continue_statement(p)
+	case .Break:
+		return _parse_break_statement(p)
+	case .Return:
+		return _parse_return_statement(p)
+	case .Throw:
+		return _parse_throw_statement(p)
+	case .With:
+		return _parse_with_statement(p)
+	case .Switch:
+		return _parse_switch_statement(p)
+	case .Try:
+		return _parse_try_statement(p)
+	case .Debugger:
+		return _parse_debugger_statement(p)
+	case:
+		return _parse_expression_or_labeled_statement(p, stmt_ctx)
+	}
+}
+
+@(require_results)
+parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
+	if !enter_depth(p) {
+		return alloc_node(p, ast.Block_Stmt{span = sp.empty_at(p.prev_token_end)}, .Block_Stmt)
+	}
+	defer exit_depth(p)
+
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	if !expect(p, .L_Curly) {
+		return alloc_node(p, ast.Block_Stmt{span = end_span(p, start)}, .Block_Stmt)
+	}
+
+	prev_ctx := ctx_with(p, {}, {.Top_Level})
+	defer ctx_restore(p, prev_ctx)
+
+	stmts: Spill_Buf(ast.Stmt, 16)
+	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		state_clear_parenthesized_targets_from(&p.state, 0)
+		before_start := cur_start(p)
+		before_kind := cur_kind(p)
+		before_diag_len := len(p.bag.items) if p.bag != nil else 0
+
+		stmt := parse_statement_list_item(p, .Statement_List)
+		spill_buf_push(&stmts, p.alloc, stmt)
+
+		if _check_no_progress(p, before_start, before_kind, before_diag_len, true, &stmts) {
+			break
+		}
+	}
+
+	_ = expect_closing(p, .R_Curly, open_span)
+	body := spill_buf_finish(&stmts, p)
+	span := _enclose_stmt_slice(end_span(p, start), body)
+	return alloc_node(p, ast.Block_Stmt{
+		span = span,
+		body = body,
+	}, .Block_Stmt)
+}
+
+// --- Internal Statement Parsers ---
+
+@(private = "file", require_results)
+_parse_expression_or_labeled_statement :: proc(
+	p: ^Parser,
+	stmt_ctx: Statement_Context,
+) -> ast.Stmt {
+	_ = stmt_ctx
+	start := cur_start(p)
+	prev_ctx := ctx_with(p, {.In})
+	expr := parse_expr(p)
+	ctx_restore(p, prev_ctx)
+
+	// Zero-lookahead labeled statement: bare Ident_Ref starting at `start` followed by `:`.
+	// Comparing `ident.span.start == start` also rejects `(foo): bar` even when `omit_parens == true`.
+	if ident, ok := expr.(^ast.Ident_Ref); ok && ident != nil && ident.span.start == start && eat(p, .Colon) {
+		label := alloc_node(p, ast.Label_Ident{
+			span = ident.span,
+			name = ident.name,
+		}, .Label_Ident)
+		body := parse_statement(p, .Label)
+		span := enclose_span(enclose_span(end_span(p, start), label.span), ast.stmt_span(body))
+		return alloc_node(p, ast.Labeled_Stmt{
+			span  = span,
+			label = label,
+			body  = body,
+		}, .Labeled_Stmt)
+	}
+
+	_ = asi(p)
+	span := enclose_span(end_span(p, start), ast.expr_span(expr))
+	return alloc_node(p, ast.Expr_Stmt{
+		span       = span,
+		expression = expr,
+	}, .Expr_Stmt)
+}
+
+@(private = "file", require_results)
+_parse_function_declaration_stmt :: proc(
+	p: ^Parser,
+	stmt_ctx: Statement_Context,
+	is_async: bool,
+) -> ^ast.Function_Node {
+	start := cur_start(p)
+	if stmt_ctx_is_single_statement(stmt_ctx) {
+		if is_async {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DECL_CONTEXT,
+				lexer.token_span(p.cur_tok),
+				"async_function_in_single_stmt",
+				hint = "wrap_in_block",
+			)
+		} else if peek_token(p).kind == .Star {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DECL_CONTEXT,
+				lexer.token_span(p.cur_tok),
+				"generator_in_single_stmt",
+				hint = "wrap_in_block",
+			)
+		} else if stmt_ctx != .If && stmt_ctx != .Label {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DECL_CONTEXT,
+				lexer.token_span(p.cur_tok),
+				"function_in_single_stmt",
+				hint = "wrap_in_block",
+			)
+		}
+	}
+	return parse_function(p, start, .Declaration, is_async)
+}
+
+@(private = "file", require_results)
+_parse_if_statement :: proc(p: ^Parser) -> ^ast.If_Stmt {
+	start := cur_start(p)
+	bump_any(p) // `.If`
+	open_span := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Paren)
+
+	prev_ctx := ctx_with(p, {.In})
+	test := parse_expr(p)
+	ctx_restore(p, prev_ctx)
+
+	_ = expect_closing(p, .R_Paren, open_span)
+	consequent := parse_statement(p, .If)
+
+	alternate: ast.Stmt
+	if eat(p, .Else) {
+		alternate = parse_statement(p, .If)
+	}
+
+	span := enclose_span(enclose_span(end_span(p, start), ast.expr_span(test)), ast.stmt_span(consequent))
+	if alternate != nil {
+		span = enclose_span(span, ast.stmt_span(alternate))
+	}
+	return alloc_node(p, ast.If_Stmt{
+		span       = span,
+		test       = test,
+		consequent = consequent,
+		alternate  = alternate,
+	}, .If_Stmt)
+}
+
+@(private = "file", require_results)
+_parse_do_while_statement :: proc(p: ^Parser) -> ^ast.Do_While_Stmt {
+	start := cur_start(p)
+	bump_any(p) // `.Do`
+	body := parse_statement(p, .Do)
+	_ = expect(p, .While)
+
+	open_span := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Paren)
+
+	prev_ctx := ctx_with(p, {.In})
+	test := parse_expr(p)
+	ctx_restore(p, prev_ctx)
+
+	_ = expect_closing(p, .R_Paren, open_span)
+	// ES2015+ always allows ASI immediately after `do ... while (...)` even on the same line.
+	_ = eat(p, .Semicolon)
+
+	span := enclose_span(enclose_span(end_span(p, start), ast.stmt_span(body)), ast.expr_span(test))
+	return alloc_node(p, ast.Do_While_Stmt{
+		span = span,
+		body = body,
+		test = test,
+	}, .Do_While_Stmt)
+}
+
+@(private = "file", require_results)
+_parse_while_statement :: proc(p: ^Parser) -> ^ast.While_Stmt {
+	start := cur_start(p)
+	bump_any(p) // `.While`
+	open_span := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Paren)
+
+	prev_ctx := ctx_with(p, {.In})
+	test := parse_expr(p)
+	ctx_restore(p, prev_ctx)
+
+	_ = expect_closing(p, .R_Paren, open_span)
+	body := parse_statement(p, .While)
+
+	span := enclose_span(enclose_span(end_span(p, start), ast.expr_span(test)), ast.stmt_span(body))
+	return alloc_node(p, ast.While_Stmt{
+		span = span,
+		test = test,
+		body = body,
+	}, .While_Stmt)
+}
+
+@(private = "file", require_results)
+_parse_for_statement :: proc(p: ^Parser) -> ast.Stmt {
+	start := cur_start(p)
+	bump_any(p) // `.For`
+
+	is_await := false
+	await_span := sp.SPAN_NONE
+	if at(p, .Await) {
+		await_span = lexer.token_span(p.cur_tok)
+		if lexer.token_is_escaped(p.cur_tok) {
+			_ = error_at(p, diag.DIAG_P_ESCAPED_KEYWORD, await_span, "escaped_await_keyword")
+		}
+		if !ctx_has_await(p.ctx) {
+			if ctx_has_top_level(p.ctx) && p.sf != nil && p.sf.desc.module_kind == .Unambiguous {
+				mark_top_level_module_syntax(p)
+			} else {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_AWAIT,
+					await_span,
+					"for_await_outside_async",
+					hint = "mark_enclosing_function_async",
+				)
+			}
+		}
+		is_await = true
+		bump_any(p)
+	}
+
+	open_span := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Paren)
+
+	// Empty init: `for (; test; update) body`
+	if at(p, .Semicolon) {
+		if is_await {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_FOR_HEAD,
+				await_span,
+				"for_await_requires_of",
+				expected = "of",
+			)
+		}
+		return _finish_for_c_style(p, start, open_span, nil)
+	}
+
+	// Check whether the init clause begins a variable/lexical/using declaration.
+	decl_kind: ast.Variable_Decl_Kind
+	is_decl := false
+	#partial switch cur_kind(p) {
+	case .Var:
+		decl_kind = .Var
+		is_decl = true
+	case .Const:
+		decl_kind = .Const
+		is_decl = true
+	case .Let:
+		if !lexer.token_is_escaped(p.cur_tok) && is_after_let(peek_token(p).kind) {
+			decl_kind = .Let
+			is_decl = true
+		}
+	case .Using:
+		if _is_for_using_declaration(p) {
+			decl_kind = .Using
+			is_decl = true
+		}
+	case .Await:
+		if is_await_using_declaration(p) {
+			if !ctx_has_await(p.ctx) {
+				if ctx_has_top_level(p.ctx) && p.sf != nil && p.sf.desc.module_kind == .Unambiguous {
+					mark_top_level_module_syntax(p)
+				} else {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_AWAIT,
+						lexer.token_span(p.cur_tok),
+						"await_using_outside_async",
+					)
+				}
+			}
+			decl_kind = .Await_Using
+			is_decl = true
+		}
+	}
+
+	if is_decl {
+		prev_no_in := ctx_with(p, {}, {.In})
+		decl := parse_variable_declaration(p, decl_kind, true)
+		ctx_restore(p, prev_no_in)
+
+		if eat(p, .In) {
+			if is_await {
+				_ = error_at(p, diag.DIAG_P_INVALID_FOR_HEAD, await_span, "for_await_in")
+			}
+			if decl_kind == .Using || decl_kind == .Await_Using {
+				_ = error_at(p, diag.DIAG_P_INVALID_FOR_HEAD, decl.span, "using_in_for_in")
+			}
+			if len(decl.declarations) > 1 {
+				_ = error_at(p, diag.DIAG_P_INVALID_FOR_HEAD, decl.span, "for_in_multiple_declarators")
+			}
+			if len(decl.declarations) >= 1 && decl.declarations[0].init != nil {
+				_, is_ident := decl.declarations[0].binding.(^ast.Binding_Ident)
+				if decl_kind != .Var || !is_ident {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_FOR_HEAD,
+						ast.expr_span(decl.declarations[0].init),
+						"for_in_initializer",
+					)
+				}
+			}
+			prev_in := ctx_with(p, {.In})
+			right := parse_expr(p)
+			ctx_restore(p, prev_in)
+			_ = expect_closing(p, .R_Paren, open_span)
+			body := parse_statement(p, .For)
+			span := enclose_span(
+				enclose_span(enclose_span(end_span(p, start), decl.span), ast.expr_span(right)),
+				ast.stmt_span(body),
+			)
+			return alloc_node(p, ast.For_In_Stmt{
+				span  = span,
+				left  = decl,
+				right = right,
+				body  = body,
+			}, .For_In_Stmt)
+		}
+
+		if eat(p, .Of) {
+			if len(decl.declarations) > 1 {
+				_ = error_at(p, diag.DIAG_P_INVALID_FOR_HEAD, decl.span, "for_of_multiple_declarators")
+			}
+			for d in decl.declarations {
+				if d != nil && d.init != nil {
+					_ = error_at(p, diag.DIAG_P_INVALID_FOR_HEAD, ast.expr_span(d.init), "for_of_initializer")
+				}
+			}
+			prev_in := ctx_with(p, {.In})
+			right := parse_assignment_expression_or_higher(p)
+			ctx_restore(p, prev_in)
+			_ = expect_closing(p, .R_Paren, open_span)
+			body := parse_statement(p, .For)
+			span := enclose_span(
+				enclose_span(enclose_span(end_span(p, start), decl.span), ast.expr_span(right)),
+				ast.stmt_span(body),
+			)
+			return alloc_node(p, ast.For_Of_Stmt{
+				span  = span,
+				left  = decl,
+				right = right,
+				body  = body,
+				await = is_await,
+			}, .For_Of_Stmt)
+		}
+
+		if is_await {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_FOR_HEAD,
+				await_span,
+				"for_await_requires_of",
+				expected = "of",
+			)
+		}
+		_validate_for_c_style_decl(p, decl)
+		return _finish_for_c_style(p, start, open_span, decl)
+	}
+
+	// Expression init: track leading `let`, `async`, and `(` for `for..in`/`for..of` checks.
+	init_start := cur_start(p)
+	init_is_let := at(p, .Let)
+	init_is_async := at(p, .Async) && !lexer.token_is_escaped(p.cur_tok)
+	init_is_paren := at(p, .L_Paren)
+
+	prev_no_in := ctx_with(p, {}, {.In})
+	init_expr := parse_expr(p)
+	ctx_restore(p, prev_no_in)
+
+	if eat(p, .In) {
+		if is_await {
+			_ = error_at(p, diag.DIAG_P_INVALID_FOR_HEAD, await_span, "for_await_in")
+		}
+		target := _for_expr_to_assign_target(p, init_expr, init_is_paren)
+		prev_in := ctx_with(p, {.In})
+		right := parse_expr(p)
+		ctx_restore(p, prev_in)
+		_ = expect_closing(p, .R_Paren, open_span)
+		body := parse_statement(p, .For)
+		span := enclose_span(
+			enclose_span(enclose_span(end_span(p, start), ast.assign_target_span(target)), ast.expr_span(right)),
+			ast.stmt_span(body),
+		)
+		return alloc_node(p, ast.For_In_Stmt{
+			span  = span,
+			left  = target,
+			right = right,
+			body  = body,
+		}, .For_In_Stmt)
+	}
+
+	if eat(p, .Of) {
+		if init_is_let {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_FOR_HEAD,
+				ast.expr_span(init_expr),
+				"for_of_let_lhs",
+			)
+		} else if !is_await && init_is_async {
+			if ident, ok := init_expr.(^ast.Ident_Ref); ok && ident != nil && ident.span.start == init_start {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_FOR_HEAD,
+					ident.span,
+					"for_of_async_lhs",
+				)
+			}
+		}
+		target := _for_expr_to_assign_target(p, init_expr, init_is_paren)
+		prev_in := ctx_with(p, {.In})
+		right := parse_assignment_expression_or_higher(p)
+		ctx_restore(p, prev_in)
+		_ = expect_closing(p, .R_Paren, open_span)
+		body := parse_statement(p, .For)
+		span := enclose_span(
+			enclose_span(enclose_span(end_span(p, start), ast.assign_target_span(target)), ast.expr_span(right)),
+			ast.stmt_span(body),
+		)
+		return alloc_node(p, ast.For_Of_Stmt{
+			span  = span,
+			left  = target,
+			right = right,
+			body  = body,
+			await = is_await,
+		}, .For_Of_Stmt)
+	}
+
+	if is_await {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_FOR_HEAD,
+			await_span,
+			"for_await_requires_of",
+			expected = "of",
+		)
+	}
+	return _finish_for_c_style(p, start, open_span, init_expr)
+}
+
+@(private = "file", require_results)
+_finish_for_c_style :: proc(
+	p: ^Parser,
+	start: u32,
+	open_span: sp.Span,
+	init: ast.For_Init,
+) -> ^ast.For_Stmt {
+	_ = expect(p, .Semicolon)
+
+	test: ast.Expr
+	if !at(p, .Semicolon) && !at(p, .R_Paren) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		prev := ctx_with(p, {.In})
+		test = parse_expr(p)
+		ctx_restore(p, prev)
+	}
+	_ = expect(p, .Semicolon)
+
+	update: ast.Expr
+	if !at(p, .R_Paren) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		prev := ctx_with(p, {.In})
+		update = parse_expr(p)
+		ctx_restore(p, prev)
+	}
+	_ = expect_closing(p, .R_Paren, open_span)
+
+	body := parse_statement(p, .For)
+	span := enclose_span(end_span(p, start), ast.stmt_span(body))
+	if init != nil {
+		span = enclose_span(span, ast.for_init_span(init))
+	}
+	if test != nil {
+		span = enclose_span(span, ast.expr_span(test))
+	}
+	if update != nil {
+		span = enclose_span(span, ast.expr_span(update))
+	}
+	return alloc_node(p, ast.For_Stmt{
+		span   = span,
+		init   = init,
+		test   = test,
+		update = update,
+		body   = body,
+	}, .For_Stmt)
+}
+
+@(private = "file", require_results)
+_is_for_using_declaration :: proc(p: ^Parser) -> bool {
+	if !at(p, .Using) || lexer.token_is_escaped(p.cur_tok) {
+		return false
+	}
+	cp := checkpoint(p)
+	bump_any(p) // consume `using`
+	ok := false
+	if !lexer.token_is_on_new_line(p.cur_tok) &&
+		(is_binding_identifier(p, p.cur_tok.kind) || p.cur_tok.kind == .L_Curly) {
+		if p.cur_tok.kind == .Of {
+			next := peek_token(p)
+			// `for (using of of xs)` and `for (using of = 1;;)` are `using` decls;
+			// `for (using of xs)` is an identifier `using` in a `for..of` loop.
+			ok = next.kind == .Of || next.kind == .Eq
+		} else {
+			ok = true
+		}
+	}
+	rewind(p, cp)
+	return ok
+}
+
+@(private = "file")
+_validate_for_c_style_decl :: proc(p: ^Parser, decl: ^ast.Variable_Declaration) {
+	if decl == nil {
+		return
+	}
+	needs_by_kind := decl.kind == .Const || decl.kind == .Using || decl.kind == .Await_Using
+	for d in decl.declarations {
+		if d == nil || d.init != nil {
+			continue
+		}
+		is_destructuring := false
+		#partial switch _ in d.binding {
+		case ^ast.Object_Pattern, ^ast.Array_Pattern:
+			is_destructuring = true
+		}
+		if needs_by_kind || is_destructuring {
+			_ = error_at(
+				p,
+				diag.DIAG_P_MISSING_INITIALIZER,
+				ast.pattern_span(d.binding),
+				"missing_initializer",
+				expected = "=",
+			)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_is_parenthesized_destructuring_expr :: proc(
+	p: ^Parser,
+	expr: ast.Expr,
+	started_with_paren: bool,
+) -> bool {
+	if paren, ok := expr.(^ast.Paren_Expr); ok && paren != nil {
+		inner := paren.expression
+		for {
+			if next_p, is_p := inner.(^ast.Paren_Expr); is_p && next_p != nil {
+				inner = next_p.expression
+			} else {
+				break
+			}
+		}
+		#partial switch _ in inner {
+		case ^ast.Array_Expr, ^ast.Object_Expr:
+			return true
+		}
+		return false
+	}
+	if started_with_paren || state_is_cover_parenthesized(&p.state, ast.expr_span(expr).start) {
+		#partial switch _ in expr {
+		case ^ast.Array_Expr, ^ast.Object_Expr:
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_for_expr_to_assign_target :: proc(
+	p: ^Parser,
+	expr: ast.Expr,
+	started_with_paren: bool,
+) -> ast.Assign_Target {
+	if _is_parenthesized_destructuring_expr(p, expr, started_with_paren) {
+		expr_sp := ast.expr_span(expr)
+		_, _ = state_pop_parenthesized_target_error(&p.state, expr_sp.start)
+		diag_idx := error_at(
+			p,
+			diag.DIAG_P_INVALID_ASSIGN_TARGET,
+			expr_sp,
+			"invalid_for_lhs_parenthesized",
+		)
+		return alloc_node(p, ast.Invalid_Expr{
+			span       = expr_sp,
+			diag_index = diag_idx,
+		}, .Invalid_Expr)
+	}
+	return expr_to_assign_target(p, expr)
+}
+
+@(private = "file", require_results)
+_parse_continue_statement :: proc(p: ^Parser) -> ^ast.Continue_Stmt {
+	start := cur_start(p)
+	bump_any(p) // `.Continue`
+	label: ^ast.Label_Ident
+	if !can_insert_semicolon(p) {
+		label = _parse_label_identifier(p)
+	}
+	_ = asi(p)
+	span := end_span(p, start)
+	if label != nil {
+		span = enclose_span(span, label.span)
+	}
+	return alloc_node(p, ast.Continue_Stmt{
+		span  = span,
+		label = label,
+	}, .Continue_Stmt)
+}
+
+@(private = "file", require_results)
+_parse_break_statement :: proc(p: ^Parser) -> ^ast.Break_Stmt {
+	start := cur_start(p)
+	bump_any(p) // `.Break`
+	label: ^ast.Label_Ident
+	if !can_insert_semicolon(p) {
+		label = _parse_label_identifier(p)
+	}
+	_ = asi(p)
+	span := end_span(p, start)
+	if label != nil {
+		span = enclose_span(span, label.span)
+	}
+	return alloc_node(p, ast.Break_Stmt{
+		span  = span,
+		label = label,
+	}, .Break_Stmt)
+}
+
+@(private = "file", require_results)
+_parse_return_statement :: proc(p: ^Parser) -> ^ast.Return_Stmt {
+	start := cur_start(p)
+	kw_span := lexer.token_span(p.cur_tok)
+	bump_any(p) // `.Return`
+	if !ctx_has_return(p.ctx) {
+		_ = error_at(p, diag.DIAG_P_UNEXPECTED_RETURN, kw_span, "return_outside_function")
+	}
+
+	argument: ast.Expr
+	if !can_insert_semicolon(p) {
+		prev := ctx_with(p, {.In})
+		argument = parse_expr(p)
+		ctx_restore(p, prev)
+	}
+	_ = asi(p)
+
+	span := end_span(p, start)
+	if argument != nil {
+		span = enclose_span(span, ast.expr_span(argument))
+	}
+	return alloc_node(p, ast.Return_Stmt{
+		span     = span,
+		argument = argument,
+	}, .Return_Stmt)
+}
+
+@(private = "file", require_results)
+_parse_throw_statement :: proc(p: ^Parser) -> ^ast.Throw_Stmt {
+	start := cur_start(p)
+	bump_any(p) // `.Throw`
+	if lexer.token_is_on_new_line(p.cur_tok) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_ILLEGAL_NEWLINE,
+			lexer.token_span(p.cur_tok),
+			"illegal_newline_after_throw",
+			hint = "remove_newline_after_throw",
+		)
+	}
+
+	prev := ctx_with(p, {.In})
+	argument := parse_expr(p)
+	ctx_restore(p, prev)
+	_ = asi(p)
+
+	span := enclose_span(end_span(p, start), ast.expr_span(argument))
+	return alloc_node(p, ast.Throw_Stmt{
+		span     = span,
+		argument = argument,
+	}, .Throw_Stmt)
+}
+
+@(private = "file", require_results)
+_parse_with_statement :: proc(p: ^Parser) -> ^ast.With_Stmt {
+	start := cur_start(p)
+	bump_any(p) // `.With`
+	open_span := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Paren)
+
+	prev := ctx_with(p, {.In})
+	object := parse_expr(p)
+	ctx_restore(p, prev)
+
+	_ = expect_closing(p, .R_Paren, open_span)
+	body := parse_statement(p, .With)
+
+	span := enclose_span(enclose_span(end_span(p, start), ast.expr_span(object)), ast.stmt_span(body))
+	return alloc_node(p, ast.With_Stmt{
+		span   = span,
+		object = object,
+		body   = body,
+	}, .With_Stmt)
+}
+
+@(private = "file", require_results)
+_parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
+	start := cur_start(p)
+	bump_any(p) // `.Switch`
+	open_paren := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Paren)
+
+	prev_in := ctx_with(p, {.In})
+	discriminant := parse_expr(p)
+	ctx_restore(p, prev_in)
+
+	_ = expect_closing(p, .R_Paren, open_paren)
+
+	open_brace := lexer.token_span(p.cur_tok)
+	if !expect(p, .L_Curly) {
+		return alloc_node(p, ast.Switch_Stmt{
+			span         = enclose_span(end_span(p, start), ast.expr_span(discriminant)),
+			discriminant = discriminant,
+		}, .Switch_Stmt)
+	}
+
+	prev_tl := ctx_with(p, {}, {.Top_Level})
+	defer ctx_restore(p, prev_tl)
+
+	cases: Spill_Buf(^ast.Switch_Case, 16)
+	has_default := false
+
+	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		case_start := cur_start(p)
+		test: ast.Expr
+
+		if eat(p, .Case) {
+			prev := ctx_with(p, {.In})
+			test = parse_expr(p)
+			ctx_restore(p, prev)
+			_ = expect(p, .Colon)
+		} else if at(p, .Default) {
+			def_span := lexer.token_span(p.cur_tok)
+			bump_any(p)
+			if has_default {
+				_ = error_at(
+					p,
+					diag.DIAG_P_DUPLICATE_DEFAULT_CLAUSE,
+					def_span,
+					"duplicate_default_clause",
+				)
+			}
+			has_default = true
+			_ = expect(p, .Colon)
+		} else {
+			unexpected(p)
+			if has_fatal_error(p) {
+				break
+			}
+			if !sync_statement(p) {
+				break
+			}
+			if cur_start(p) == case_start && !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) {
+				bump_any(p)
+			}
+			continue
+		}
+
+		consequent: Spill_Buf(ast.Stmt, 16)
+		for !at(p, .Case) &&
+			!at(p, .Default) &&
+			!at(p, .R_Curly) &&
+			!at(p, .Eof) &&
+			!at(p, .Host_Stop) &&
+			!has_fatal_error(p) {
+			state_clear_parenthesized_targets_from(&p.state, 0)
+			before_start := cur_start(p)
+			before_kind := cur_kind(p)
+			before_diag_len := len(p.bag.items) if p.bag != nil else 0
+
+			if (at(p, .Using) && is_using_declaration(p)) ||
+				(at(p, .Await) && is_await_using_declaration(p)) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_DECL_CONTEXT,
+					lexer.token_span(p.cur_tok),
+					"using_in_switch_case",
+					hint = "wrap_case_in_block",
+				)
+			}
+
+			stmt := parse_statement_list_item(p, .Statement_List)
+			spill_buf_push(&consequent, p.alloc, stmt)
+
+			if _check_no_progress(p, before_start, before_kind, before_diag_len, true, &consequent) {
+				break
+			}
+		}
+
+		cons_slice := spill_buf_finish(&consequent, p)
+		case_span := _enclose_stmt_slice(end_span(p, case_start), cons_slice)
+		if test != nil {
+			case_span = enclose_span(case_span, ast.expr_span(test))
+		}
+		sc := alloc_node(p, ast.Switch_Case{
+			span       = case_span,
+			test       = test,
+			consequent = cons_slice,
+		}, .Switch_Case)
+		spill_buf_push(&cases, p.alloc, sc)
+	}
+
+	_ = expect_closing(p, .R_Curly, open_brace)
+	case_slice := spill_buf_finish(&cases, p)
+	span := enclose_span(end_span(p, start), ast.expr_span(discriminant))
+	for sc in case_slice {
+		if sc != nil {
+			span = enclose_span(span, sc.span)
+		}
+	}
+	return alloc_node(p, ast.Switch_Stmt{
+		span         = span,
+		discriminant = discriminant,
+		cases        = case_slice,
+	}, .Switch_Stmt)
+}
+
+@(private = "file", require_results)
+_parse_try_statement :: proc(p: ^Parser) -> ^ast.Try_Stmt {
+	start := cur_start(p)
+	bump_any(p) // `.Try`
+	block := parse_block_statement(p)
+
+	handler: ^ast.Catch_Clause
+	if at(p, .Catch) {
+		catch_start := cur_start(p)
+		bump_any(p) // `.Catch`
+
+		param: ^ast.Catch_Param
+		if at(p, .L_Paren) {
+			param_open := lexer.token_span(p.cur_tok)
+			bump_any(p)
+			pat := parse_binding_pattern(p)
+			_ = expect_closing(p, .R_Paren, param_open)
+			param = alloc_node(p, ast.Catch_Param{
+				span    = ast.pattern_span(pat),
+				pattern = pat,
+			}, .Catch_Param)
+		}
+
+		catch_body := parse_block_statement(p)
+		catch_span := enclose_span(end_span(p, catch_start), catch_body.span)
+		if param != nil {
+			catch_span = enclose_span(catch_span, param.span)
+		}
+		handler = alloc_node(p, ast.Catch_Clause{
+			span  = catch_span,
+			param = param,
+			body  = catch_body,
+		}, .Catch_Clause)
+	}
+
+	finalizer: ^ast.Block_Stmt
+	if eat(p, .Finally) {
+		finalizer = parse_block_statement(p)
+	}
+
+	if handler == nil && finalizer == nil {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_TRY_STMT,
+			end_span(p, start),
+			"try_without_catch_or_finally",
+			expected = "catch or finally",
+		)
+	}
+
+	span := enclose_span(end_span(p, start), block.span)
+	if handler != nil {
+		span = enclose_span(span, handler.span)
+	}
+	if finalizer != nil {
+		span = enclose_span(span, finalizer.span)
+	}
+	return alloc_node(p, ast.Try_Stmt{
+		span      = span,
+		block     = block,
+		handler   = handler,
+		finalizer = finalizer,
+	}, .Try_Stmt)
+}
+
+@(private = "file", require_results)
+_parse_debugger_statement :: proc(p: ^Parser) -> ^ast.Debugger_Stmt {
+	start := cur_start(p)
+	bump_any(p) // `.Debugger`
+	_ = asi(p)
+	return alloc_node(p, ast.Debugger_Stmt{
+		span = end_span(p, start),
+	}, .Debugger_Stmt)
+}
+
+@(private = "file", require_results)
+_parse_label_identifier :: proc(p: ^Parser) -> ^ast.Label_Ident {
+	if is_identifier_reference(p, cur_kind(p)) {
+		span := lexer.token_span(p.cur_tok)
+		name := cur_ident_str(p)
+		bump_any(p)
+		return alloc_node(p, ast.Label_Ident{
+			span = span,
+			name = name,
+		}, .Label_Ident)
+	}
+	_ = error_at(
+		p,
+		diag.DIAG_P_EXPECTED_TOKEN,
+		lexer.token_span(p.cur_tok),
+		"expected_label_identifier",
+		expected = "identifier",
+		found = token_display_name(p, p.cur_tok),
+	)
+	return nil
+}
+
+// Strip surrounding quotes from a raw string literal while preserving escape sequences verbatim.
+@(private = "file", require_results)
+_directive_raw_text :: proc "contextless" (raw: string) -> string {
+	n := len(raw)
+	if n >= 2 && (raw[0] == '"' || raw[0] == '\'') && raw[n - 1] == raw[0] {
+		return raw[1:n - 1]
+	}
+	if n >= 1 && (raw[0] == '"' || raw[0] == '\'') {
+		return raw[1:]
+	}
+	return raw
+}
+
+@(private = "file", require_results)
+_enclose_stmt_slice :: proc "contextless" (base: sp.Span, stmts: []ast.Stmt) -> sp.Span {
+	out := base
+	for s in stmts {
+		if s != nil {
+			out = enclose_span(out, ast.stmt_span(s))
+		}
+	}
+	return out
+}
+
+// Guarantee forward progress in statement loops (prevents infinite loops on malformed input).
+// Returns true iff the enclosing statement loop should terminate immediately.
+@(private = "file", require_results)
+_check_no_progress :: proc(
+	p: ^Parser,
+	before_start: u32,
+	before_kind: lexer.Token_Kind,
+	before_diag_len: int,
+	stop_at_r_curly: bool,
+	stmts: ^Spill_Buf(ast.Stmt, 16),
+) -> bool {
+	if cur_start(p) != before_start || cur_kind(p) != before_kind {
+		return false
+	}
+	if at(p, .Eof) || at(p, .Host_Stop) || has_fatal_error(p) {
+		return true
+	}
+	if stop_at_r_curly && at(p, .R_Curly) {
+		return true
+	}
+
+	cur_diag_len := len(p.bag.items) if p.bag != nil else 0
+	if cur_diag_len == before_diag_len {
+		unexpected(p)
+	}
+	if has_fatal_error(p) {
+		return true
+	}
+
+	if p.opts.recovery_mode == .Sync_Statements {
+		sync_start := cur_start(p)
+		synced := sync_statement(p)
+		if cur_start(p) == before_start && cur_kind(p) == before_kind {
+			if stop_at_r_curly && at(p, .R_Curly) {
+				return true
+			}
+			if at(p, .Eof) || at(p, .Host_Stop) {
+				return true
+			}
+			bump_any(p)
+		}
+		spill_buf_push(stmts, p.alloc, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)))
+		return !synced && has_fatal_error(p)
+	}
+
+	// Fail_Fast mode: ensure fatal error stops the loop cleanly.
+	unexpected(p)
+	return true
 }
