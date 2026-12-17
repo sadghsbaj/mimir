@@ -1,0 +1,171 @@
+#+vet explicit-allocators
+#+private
+package parser
+
+import "core:mem"
+import "mimir:ast"
+import "mimir:diag"
+import sp "mimir:span"
+
+// Discriminant for flat cover-grammar elements parsed inside `(...)` before `=>` disambiguation.
+Cover_Element_Kind :: enum u8 {
+	Ident           = 0,
+	Ident_With_Init = 1,
+	Lit_With_Init   = 2,
+	Expr            = 3,
+	Spread          = 4,
+}
+
+// Single item recorded during CoverParenthesizedExpressionAndArrowParameterList parsing.
+Cover_Element :: struct {
+	kind:          Cover_Element_Kind,
+	span:          sp.Span,
+	expr:          ast.Expr,
+	ident_span:    sp.Span,
+	ident_name:    string,
+	ident_escaped: bool,
+	init:          ast.Expr,
+	spread_span:   sp.Span,
+}
+
+// Deferred `{ a = expr }` cover initialized name awaiting object-destructuring consumption.
+Cover_Initialized_Name :: struct {
+	span:        sp.Span,
+	initializer: ast.Expr,
+}
+
+// Records a parenthesized assignment target error span keyed by the inner expression's start offset.
+Parenthesized_Target :: struct {
+	expr_start: u32,
+	error_span: sp.Span,
+}
+
+// Auxiliary parser state for cover grammar, trailing commas, deferred errors, and decorators.
+Parser_State :: struct {
+	cover_elements:          [dynamic]Cover_Element,
+	cover_depth:             u32,
+	mentions_await:          bool,
+	cover_parenthesized:     [dynamic]u32,
+	cover_initialized_name:  map[u32]Cover_Initialized_Name,
+	trailing_commas:         map[u32]sp.Span,
+	parenthesized_targets:   [dynamic]Parenthesized_Target,
+	not_parenthesized_arrow: map[u32]struct{},
+	deferred_script_errors:  [dynamic]diag.Diagnostic,
+	has_module_syntax:       bool,
+	pending_decorators:      [dynamic]^ast.Decorator,
+}
+
+// Configure allocators lazily on all containers in s with zero initial allocations.
+state_init :: proc "contextless" (s: ^Parser_State, alloc: mem.Allocator) {
+	s^ = {}
+	s.cover_elements.allocator = alloc
+	s.cover_parenthesized.allocator = alloc
+	s.cover_initialized_name.allocator = alloc
+	s.trailing_commas.allocator = alloc
+	s.parenthesized_targets.allocator = alloc
+	s.not_parenthesized_arrow.allocator = alloc
+	s.deferred_script_errors.allocator = alloc
+	s.pending_decorators.allocator = alloc
+}
+
+// Record that an expression starting at `start` was wrapped in parentheses (used when omit_parens is true).
+state_add_cover_parenthesized :: proc(s: ^Parser_State, start: u32) {
+	_, _ = append(&s.cover_parenthesized, start)
+}
+
+// Return true iff `start` was recorded as parenthesized.
+@(require_results)
+state_is_cover_parenthesized :: proc "contextless" (s: ^Parser_State, start: u32) -> bool {
+	for i := len(s.cover_parenthesized) - 1; i >= 0; i -= 1 {
+		if s.cover_parenthesized[i] == start {
+			return true
+		}
+	}
+	return false
+}
+
+// Record an invalid parenthesized assignment target span for an expression starting at `expr_start`.
+state_add_parenthesized_target :: proc(s: ^Parser_State, expr_start: u32, error_span: sp.Span) {
+	_, _ = append(&s.parenthesized_targets, Parenthesized_Target{
+		expr_start = expr_start,
+		error_span = error_span,
+	})
+}
+
+// Pop and return the most recent parenthesized-target error span matching `expr_start`, if any.
+@(require_results)
+state_pop_parenthesized_target_error :: proc(
+	s: ^Parser_State,
+	expr_start: u32,
+) -> (
+	sp.Span,
+	bool,
+) {
+	for i := len(s.parenthesized_targets) - 1; i >= 0; i -= 1 {
+		if s.parenthesized_targets[i].expr_start == expr_start {
+			err_span := s.parenthesized_targets[i].error_span
+			ordered_remove(&s.parenthesized_targets, i)
+			return err_span, true
+		}
+	}
+	return sp.SPAN_NONE, false
+}
+
+// Discard all parenthesized-target entries whose expr_start >= min_start.
+state_clear_parenthesized_targets_from :: proc(s: ^Parser_State, min_start: u32) {
+	w := 0
+	for i in 0 ..< len(s.parenthesized_targets) {
+		if s.parenthesized_targets[i].expr_start < min_start {
+			s.parenthesized_targets[w] = s.parenthesized_targets[i]
+			w += 1
+		}
+	}
+	resize(&s.parenthesized_targets, w)
+}
+
+// Remove any cover_initialized_name and trailing_commas entries with key >= min_start (used on rewind).
+state_trim_maps_from :: proc(s: ^Parser_State, min_start: u32) {
+	if len(s.cover_initialized_name) > 0 {
+		for {
+			batch: [16]u32
+			count := 0
+			for k in s.cover_initialized_name {
+				if k >= min_start {
+					batch[count] = k
+					count += 1
+					if count == len(batch) {
+						break
+					}
+				}
+			}
+			for i in 0 ..< count {
+				delete_key(&s.cover_initialized_name, batch[i])
+			}
+			if count < len(batch) {
+				break
+			}
+		}
+	}
+
+	if len(s.trailing_commas) > 0 {
+		for {
+			batch: [16]u32
+			count := 0
+			for k in s.trailing_commas {
+				if k >= min_start {
+					batch[count] = k
+					count += 1
+					if count == len(batch) {
+						break
+					}
+				}
+			}
+			for i in 0 ..< count {
+				delete_key(&s.trailing_commas, batch[i])
+			}
+			if count < len(batch) {
+				break
+			}
+		}
+	}
+}

@@ -280,6 +280,13 @@ resume :: proc(l: ^Lexer, cp: Lexer_Checkpoint) {
 	trivia_resume(&l.trivia, cp.trivia)
 }
 
+// Advance the lexer cursor directly to EOF (used by fail-fast fatal error unwinding).
+advance_to_end :: #force_inline proc "contextless" (l: ^Lexer) {
+	if l != nil {
+		l.pos = u32(len(l.bytes))
+	}
+}
+
 // --- Contextual re-lexing (JS & TypeScript) ---
 
 // Re-lex a single `>` (.R_Angle) into `>`, `>=`, `>>`, `>>=`, `>>>`, or `>>>=`.

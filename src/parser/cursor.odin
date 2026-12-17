@@ -1,0 +1,529 @@
+#+vet explicit-allocators
+#+private
+package parser
+
+import "mimir:arena"
+import "mimir:ast"
+import "mimir:diag"
+import "mimir:lexer"
+import sp "mimir:span"
+import "mimir:str"
+
+// Lightweight snapshot of parser, lexer, diagnostic, and cover state for speculative lookahead.
+Parser_Checkpoint :: struct {
+	lex_cp:                     lexer.Lexer_Checkpoint,
+	cur_tok:                    lexer.Token,
+	prev_token_end:             u32,
+	diag_len:                   int,
+	cover_parenthesized_len:    int,
+	parenthesized_targets_len:  int,
+	dynamic_imports_len:        int,
+	import_metas_len:           int,
+	deferred_script_errors_len: int,
+	has_module_syntax:          bool,
+	fatal_error_set:            bool,
+}
+
+// --- Current token accessors ---
+
+@(require_results)
+cur_token :: #force_inline proc "contextless" (p: ^Parser) -> lexer.Token {
+	return p.cur_tok
+}
+
+@(require_results)
+cur_kind :: #force_inline proc "contextless" (p: ^Parser) -> lexer.Token_Kind {
+	return p.cur_tok.kind
+}
+
+@(require_results)
+cur_start :: #force_inline proc "contextless" (p: ^Parser) -> u32 {
+	return p.cur_tok.start
+}
+
+@(require_results)
+cur_end :: #force_inline proc "contextless" (p: ^Parser) -> u32 {
+	return p.cur_tok.end
+}
+
+// Build a valid span [start, max(start, prev_token_end)] ending at the last consumed token.
+@(require_results)
+end_span :: #force_inline proc "contextless" (p: ^Parser, start: u32) -> sp.Span {
+	end := p.prev_token_end
+	if end < start {
+		end = start
+	}
+	return sp.from_bounds(start, end)
+}
+
+@(require_results)
+cur_src :: #force_inline proc "contextless" (p: ^Parser) -> string {
+	return lexer.token_raw(&p.lex, p.cur_tok)
+}
+
+@(require_results)
+cur_ident_str :: #force_inline proc(p: ^Parser) -> string {
+	return lexer.token_ident_str(&p.lex, p.cur_tok)
+}
+
+@(require_results)
+cur_string_val :: #force_inline proc(p: ^Parser) -> str.JS_String {
+	return lexer.token_string_value(&p.lex, p.cur_tok)
+}
+
+@(require_results)
+at :: #force_inline proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) -> bool {
+	return p.cur_tok.kind == kind
+}
+
+// --- Cursor movement & expectations ---
+
+// Advance the cursor by one token, updating prev_token_end.
+advance :: #force_inline proc(p: ^Parser) {
+	p.prev_token_end = p.cur_tok.end
+	p.cur_tok = lexer.next_token(&p.lex)
+}
+
+// Consume current token if it matches `kind`; return true iff consumed.
+@(require_results)
+eat :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+	if p.cur_tok.kind == kind {
+		advance(p)
+		return true
+	}
+	return false
+}
+
+// Consume current token if it matches `kind` (ignoring whether it matched).
+bump :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) {
+	if p.cur_tok.kind == kind {
+		advance(p)
+	}
+}
+
+// Unconditionally consume the current token.
+bump_any :: #force_inline proc(p: ^Parser) {
+	advance(p)
+}
+
+// Expect and consume `kind`, or emit DIAG_P_EXPECTED_TOKEN (fatal in Fail_Fast mode).
+expect :: proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+	if p.cur_tok.kind == kind {
+		advance(p)
+		return true
+	}
+	d := diag.Diagnostic{
+		span     = lexer.token_span(p.cur_tok),
+		code     = diag.DIAG_P_EXPECTED_TOKEN,
+		severity = .Error,
+		tag      = "expected_token",
+		expected = token_kind_str(kind),
+		found    = token_display_name(p, p.cur_tok),
+	}
+	if p.opts.recovery_mode == .Fail_Fast {
+		set_fatal_error(p, d)
+	} else {
+		_ = error_push(p, d)
+	}
+	return false
+}
+
+// Expect `kind` without advancing, or emit DIAG_P_EXPECTED_TOKEN (fatal in Fail_Fast mode).
+expect_without_advance :: proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+	if p.cur_tok.kind == kind {
+		return true
+	}
+	d := diag.Diagnostic{
+		span     = lexer.token_span(p.cur_tok),
+		code     = diag.DIAG_P_EXPECTED_TOKEN,
+		severity = .Error,
+		tag      = "expected_token",
+		expected = token_kind_str(kind),
+		found    = token_display_name(p, p.cur_tok),
+	}
+	if p.opts.recovery_mode == .Fail_Fast {
+		set_fatal_error(p, d)
+	} else {
+		_ = error_push(p, d)
+	}
+	return false
+}
+
+// Expect and consume closing delimiter `kind`, attaching an Opened_At label for `opening_span` on mismatch.
+expect_closing :: proc(p: ^Parser, kind: lexer.Token_Kind, opening_span: sp.Span) -> bool {
+	if p.cur_tok.kind == kind {
+		advance(p)
+		return true
+	}
+	labels, _ := arena.alloc_slice(p.a, diag.Diag_Label, 1)
+	if len(labels) == 1 {
+		labels[0] = diag.Diag_Label{
+			span      = opening_span,
+			source_id = p.sf.id if p.sf != nil else sp.SOURCE_ID_NONE,
+			kind      = .Opened_At,
+		}
+	}
+	d := diag.Diagnostic{
+		span     = lexer.token_span(p.cur_tok),
+		code     = diag.DIAG_P_UNCLOSED_DELIM,
+		severity = .Error,
+		tag      = "unclosed_delimiter",
+		expected = token_kind_str(kind),
+		found    = token_display_name(p, p.cur_tok),
+		labels   = labels,
+	}
+	if p.opts.recovery_mode == .Fail_Fast {
+		set_fatal_error(p, d)
+	} else {
+		_ = error_push(p, d)
+	}
+	return false
+}
+
+// Return true iff Automatic Semicolon Insertion (ECMAScript §12.10) permits a semicolon at the current token.
+@(require_results)
+can_insert_semicolon :: #force_inline proc "contextless" (p: ^Parser) -> bool {
+	k := p.cur_tok.kind
+	return(
+		k == .Semicolon ||
+		k == .R_Curly ||
+		k == .Eof ||
+		k == .Host_Stop ||
+		lexer.token_is_on_new_line(p.cur_tok) \
+	)
+}
+
+// Consume `;` or apply Automatic Semicolon Insertion; emits DIAG_P_AUTO_SEMICOLON on failure.
+asi :: proc(p: ^Parser) -> bool {
+	if p.cur_tok.kind == .Semicolon {
+		advance(p)
+		return true
+	}
+	if can_insert_semicolon(p) {
+		return true
+	}
+	d := diag.Diagnostic{
+		span     = lexer.token_span(p.cur_tok),
+		code     = diag.DIAG_P_AUTO_SEMICOLON,
+		severity = .Error,
+		tag      = "missing_semicolon",
+		expected = ";",
+		found    = token_display_name(p, p.cur_tok),
+	}
+	if p.opts.recovery_mode == .Fail_Fast {
+		set_fatal_error(p, d)
+	} else {
+		_ = error_push(p, d)
+	}
+	return false
+}
+
+// --- Contextual re-lexing ---
+
+// Re-lex current `/` or `/=` token as a RegExp literal in place, returning (pattern, flags).
+@(require_results)
+read_regex :: proc(p: ^Parser) -> (pattern: string, flags: ast.RegExp_Flags) {
+	p.cur_tok = lexer.next_regex(&p.lex, p.cur_tok.kind)
+	raw := lexer.token_raw(&p.lex, p.cur_tok)
+	if len(raw) >= 1 && p.lex.last_regex_pattern_end > p.cur_tok.start {
+		pat_end_rel := p.lex.last_regex_pattern_end - p.cur_tok.start
+		if pat_end_rel >= 1 && int(pat_end_rel) <= len(raw) {
+			pattern = raw[1:pat_end_rel]
+		}
+	}
+	flags = _lexer_to_ast_regex_flags(p.lex.last_regex_flags)
+	return pattern, flags
+}
+
+// Re-lex current `}` closing a template `${...}` substitution into Template_Middle or Template_Tail.
+re_lex_template_substitution_tail :: proc(p: ^Parser) {
+	p.cur_tok = lexer.next_template_substitution_tail(&p.lex)
+}
+
+// Re-lex a single `>` into `>`, `>=`, `>>`, `>>=`, `>>>`, or `>>>=` and return the new Token_Kind.
+@(require_results)
+re_lex_right_angle :: proc(p: ^Parser) -> lexer.Token_Kind {
+	p.cur_tok = lexer.re_lex_right_angle(&p.lex)
+	return p.cur_tok.kind
+}
+
+// --- Speculative lookahead & checkpoints ---
+
+// Capture a lightweight checkpoint of parser, lexer, diagnostics, and auxiliary state.
+@(require_results)
+checkpoint :: proc "contextless" (p: ^Parser) -> Parser_Checkpoint {
+	return Parser_Checkpoint{
+		lex_cp                     = lexer.checkpoint(&p.lex),
+		cur_tok                    = p.cur_tok,
+		prev_token_end             = p.prev_token_end,
+		diag_len                   = len(p.bag.items) if p.bag != nil else 0,
+		cover_parenthesized_len    = len(p.state.cover_parenthesized),
+		parenthesized_targets_len  = len(p.state.parenthesized_targets),
+		dynamic_imports_len        = len(p.module_builder.record.dynamic_imports),
+		import_metas_len           = len(p.module_builder.record.import_metas),
+		deferred_script_errors_len = len(p.state.deferred_script_errors),
+		has_module_syntax          = p.state.has_module_syntax,
+		fatal_error_set            = p.fatal_error_set,
+	}
+}
+
+// Roll back parser, lexer, diagnostics, cover state, and module expression records to cp.
+rewind :: proc(p: ^Parser, cp: Parser_Checkpoint) {
+	lexer.rewind(&p.lex, cp.lex_cp)
+	p.cur_tok = cp.cur_tok
+	p.prev_token_end = cp.prev_token_end
+	if p.bag != nil {
+		diag.bag_rewind(p.bag, cp.diag_len)
+	}
+	if len(p.state.cover_parenthesized) > cp.cover_parenthesized_len {
+		resize(&p.state.cover_parenthesized, cp.cover_parenthesized_len)
+	}
+	if len(p.state.parenthesized_targets) > cp.parenthesized_targets_len {
+		resize(&p.state.parenthesized_targets, cp.parenthesized_targets_len)
+	}
+	if len(p.module_builder.record.dynamic_imports) > cp.dynamic_imports_len {
+		resize(&p.module_builder.record.dynamic_imports, cp.dynamic_imports_len)
+	}
+	if len(p.module_builder.record.import_metas) > cp.import_metas_len {
+		resize(&p.module_builder.record.import_metas, cp.import_metas_len)
+	}
+	if len(p.state.deferred_script_errors) > cp.deferred_script_errors_len {
+		resize(&p.state.deferred_script_errors, cp.deferred_script_errors_len)
+	}
+	state_trim_maps_from(&p.state, cp.cur_tok.start)
+	p.state.has_module_syntax = cp.has_module_syntax
+	p.fatal_error_set = cp.fatal_error_set
+}
+
+// Resume lexing from cp while retaining trivia collected since cp.
+resume :: proc(p: ^Parser, cp: Parser_Checkpoint) {
+	lexer.resume(&p.lex, cp.lex_cp)
+	p.cur_tok = cp.cur_tok
+	p.prev_token_end = cp.prev_token_end
+}
+
+// Speculatively peek the next token after cur_tok without mutating parser/lexer state.
+@(require_results)
+peek_token :: proc(p: ^Parser) -> lexer.Token {
+	return lexer.peek_token(&p.lex)
+}
+
+// --- Recursion depth guard ---
+
+// Increment recursion depth; returns false and sets DIAG_P_DEPTH_LIMIT fatal error if max_depth is reached.
+@(require_results)
+enter_depth :: proc(p: ^Parser) -> bool {
+	if p.depth >= p.max_depth {
+		set_fatal_error(p, diag.Diagnostic{
+			span     = lexer.token_span(p.cur_tok),
+			code     = diag.DIAG_P_DEPTH_LIMIT,
+			severity = .Error,
+			tag      = "recursion_depth_limit",
+			hint     = "simplify_nesting",
+		})
+		return false
+	}
+	p.depth += 1
+	return true
+}
+
+// Decrement recursion depth on scope exit.
+exit_depth :: #force_inline proc "contextless" (p: ^Parser) {
+	if p.depth > 0 {
+		p.depth -= 1
+	}
+}
+
+// --- Token classification helpers (ECMAScript / Oxc parity) ---
+
+// Return true iff `kind` is valid as an ECMAScript IdentifierReference in the current parser Context.
+@(require_results)
+is_identifier_reference :: #force_inline proc "contextless" (
+	p: ^Parser,
+	kind: lexer.Token_Kind,
+) -> bool {
+	if lexer.kind_is_identifier(kind) {
+		return true
+	}
+	if kind == .Await {
+		return !ctx_has_await(p.ctx)
+	}
+	if kind == .Yield {
+		return !ctx_has_yield(p.ctx)
+	}
+	return false
+}
+
+// Return true iff `kind` is valid as an ECMAScript BindingIdentifier in the current parser Context.
+@(require_results)
+is_binding_identifier :: #force_inline proc "contextless" (
+	p: ^Parser,
+	kind: lexer.Token_Kind,
+) -> bool {
+	if lexer.kind_is_identifier(kind) {
+		return true
+	}
+	if kind == .Await {
+		return !ctx_has_await(p.ctx)
+	}
+	if kind == .Yield {
+		return !ctx_has_yield(p.ctx)
+	}
+	return false
+}
+
+// Return true iff `kind` following `let` initiates a lexical `let` declaration rather than an expression.
+@(require_results)
+is_after_let :: #force_inline proc "contextless" (kind: lexer.Token_Kind) -> bool {
+	return(
+		kind != .In &&
+		kind != .Instanceof &&
+		(kind == .L_Curly || kind == .L_Brack || kind == .Ident || lexer.kind_is_any_keyword(kind)) \
+	)
+}
+
+// Return true iff `kind` following `await` or `yield` indicates an operand rather than a binary operator.
+@(require_results)
+is_after_await_or_yield :: #force_inline proc "contextless" (kind: lexer.Token_Kind) -> bool {
+	return(
+		!lexer.kind_is_binary_op(kind) &&
+		(lexer.kind_is_literal(kind) || lexer.kind_is_identifier_name(kind)) \
+	)
+}
+
+// Scan a raw string literal (with or without surrounding quotes) for legacy octal (\1..\7, \00..\07)
+// or non-octal decimal (\8, \9, \08, \09) escape sequences.
+@(require_results)
+cur_string_has_legacy_octal_escape :: proc "contextless" (raw: string) -> bool {
+	bytes := transmute([]u8)raw
+	n := len(bytes)
+	i := 0
+	for i < n {
+		if bytes[i] == '\\' && i + 1 < n {
+			next := bytes[i + 1]
+			if next >= '1' && next <= '9' {
+				return true
+			}
+			if next == '0' && i + 2 < n && bytes[i + 2] >= '0' && bytes[i + 2] <= '9' {
+				return true
+			}
+			i += 2
+			continue
+		}
+		i += 1
+	}
+	return false
+}
+
+// Return canonical token spelling for diagnostic expected/found fields.
+@(require_results)
+token_kind_str :: proc "contextless" (kind: lexer.Token_Kind) -> string {
+	if lexer.kind_is_any_keyword(kind) {
+		return lexer.keyword_to_str(kind)
+	}
+	#partial switch kind {
+	case .Eof:             return "EOF"
+	case .Host_Stop:       return "host_stop"
+	case .Ident:           return "identifier"
+	case .Private_Ident:   return "private_identifier"
+	case .Hashbang:        return "#!"
+	case .L_Paren:         return "("
+	case .R_Paren:         return ")"
+	case .L_Brack:         return "["
+	case .R_Brack:         return "]"
+	case .L_Curly:         return "{"
+	case .R_Curly:         return "}"
+	case .Dot:             return "."
+	case .Dot3:            return "..."
+	case .Semicolon:       return ";"
+	case .Comma:           return ","
+	case .Colon:           return ":"
+	case .At:              return "@"
+	case .Tilde:           return "~"
+	case .Bang:            return "!"
+	case .Question:        return "?"
+	case .Question2:       return "??"
+	case .Question_Dot:    return "?."
+	case .Arrow:           return "=>"
+	case .Eq:              return "="
+	case .Eq2:             return "=="
+	case .Eq3:             return "==="
+	case .Neq:             return "!="
+	case .Neq2:            return "!=="
+	case .L_Angle:         return "<"
+	case .Lt_Eq:           return "<="
+	case .R_Angle:         return ">"
+	case .Gt_Eq:           return ">="
+	case .Shift_Left:      return "<<"
+	case .Shift_Right:     return ">>"
+	case .Shift_Right3:    return ">>>"
+	case .Plus:            return "+"
+	case .Plus2:           return "++"
+	case .Minus:           return "-"
+	case .Minus2:          return "--"
+	case .Star:            return "*"
+	case .Star2:           return "**"
+	case .Slash:           return "/"
+	case .Percent:         return "%"
+	case .Amp:             return "&"
+	case .Amp2:            return "&&"
+	case .Pipe:            return "|"
+	case .Pipe2:           return "||"
+	case .Caret:           return "^"
+	case .Plus_Eq:         return "+="
+	case .Minus_Eq:        return "-="
+	case .Star_Eq:         return "*="
+	case .Star2_Eq:        return "**="
+	case .Slash_Eq:        return "/="
+	case .Percent_Eq:      return "%="
+	case .Shift_Left_Eq:   return "<<="
+	case .Shift_Right_Eq:  return ">>="
+	case .Shift_Right3_Eq: return ">>>="
+	case .Amp_Eq:          return "&="
+	case .Amp2_Eq:         return "&&="
+	case .Pipe_Eq:         return "|="
+	case .Pipe2_Eq:        return "||="
+	case .Caret_Eq:        return "^="
+	case .Question2_Eq:    return "??="
+	case .Str:             return "string"
+	case .RegExp:          return "regexp"
+	case .No_Sub_Template, .Template_Head, .Template_Middle, .Template_Tail:
+		return "template"
+	}
+	if lexer.kind_is_number(kind) {
+		return "number"
+	}
+	return "token"
+}
+
+// Return concise token text for diagnostic `found` fields.
+@(require_results)
+token_display_name :: proc "contextless" (p: ^Parser, tok: lexer.Token) -> string {
+	if tok.kind == .Eof {
+		return "EOF"
+	}
+	if tok.kind == .Host_Stop {
+		return "host_stop"
+	}
+	raw := lexer.token_raw(&p.lex, tok)
+	if len(raw) > 0 && len(raw) <= 32 {
+		return raw
+	}
+	return token_kind_str(tok.kind)
+}
+
+@(private = "file", require_results)
+_lexer_to_ast_regex_flags :: #force_inline proc "contextless" (
+	lf: lexer.RegExp_Flags,
+) -> ast.RegExp_Flags {
+	out: ast.RegExp_Flags
+	if .G in lf { out += {.Global} }
+	if .I in lf { out += {.Ignore_Case} }
+	if .M in lf { out += {.Multiline} }
+	if .S in lf { out += {.Dot_All} }
+	if .U in lf { out += {.Unicode} }
+	if .Y in lf { out += {.Sticky} }
+	if .D in lf { out += {.Has_Indices} }
+	if .V in lf { out += {.Unicode_Sets} }
+	return out
+}
