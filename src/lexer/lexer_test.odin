@@ -1,0 +1,961 @@
+package lexer
+
+import "base:runtime"
+import "core:math"
+import "core:testing"
+import "mimir:diag"
+import "mimir:source"
+import "mimir:span"
+import "mimir:str"
+
+@(private = "file")
+_make_sf :: proc(
+	t: ^testing.T,
+	text: string,
+	desc := source.Source_Descriptor{
+		language    = .TypeScript,
+		module_kind = .Module,
+		features    = {.TypeScript},
+	},
+) -> source.Source_File {
+	sf, err := source.from_string(span.SOURCE_ID_FIRST, "test.ts", text, desc)
+	testing.expect(t, err == nil, "from_string should succeed")
+	return sf
+}
+
+@(test)
+test_layout_and_kind_ranges :: proc(t: ^testing.T) {
+	testing.expect_value(t, size_of(Token), 12)
+	testing.expect_value(t, align_of(Token), 4)
+	testing.expect_value(t, size_of(Token_Flags), 1)
+	testing.expect_value(t, size_of(Token_Kind), 1)
+	testing.expect_value(t, size_of(RegExp_Flags), 1)
+	testing.expect_value(t, size_of(Host_Stop_Set), 1)
+	testing.expect_value(t, size_of(Pending_Flags), 2)
+	testing.expect_value(t, size_of(Keyword_Entry), 16)
+	testing.expect_value(t, size_of(Trivia_Comment), 24)
+	testing.expect_value(t, align_of(Trivia_Comment), 8)
+
+	// Verify exact keyword category counts.
+	reserved_count := 0
+	strict_count := 0
+	future_count := 0
+	contextual_count := 0
+	any_kw_count := 0
+	ident_name_count := 0
+	num_count := 0
+	bigint_count := 0
+
+	for k in Token_Kind {
+		if kind_is_reserved_keyword(k) {
+			reserved_count += 1
+		}
+		if kind_is_strict_reserved_keyword(k) {
+			strict_count += 1
+		}
+		if kind_is_future_reserved_keyword(k) {
+			future_count += 1
+		}
+		if kind_is_contextual_keyword(k) {
+			contextual_count += 1
+		}
+		if kind_is_any_keyword(k) {
+			any_kw_count += 1
+		}
+		if kind_is_identifier_name(k) {
+			ident_name_count += 1
+		}
+		if kind_is_number(k) {
+			num_count += 1
+		}
+		if kind_is_bigint(k) {
+			bigint_count += 1
+		}
+	}
+
+	testing.expect_value(t, reserved_count, 38)
+	testing.expect_value(t, strict_count, 8)
+	testing.expect_value(t, future_count, 7)
+	testing.expect_value(t, contextual_count, 41)
+	testing.expect_value(t, any_kw_count, 87)
+	testing.expect_value(t, ident_name_count, 88)
+	testing.expect_value(t, num_count, 11)
+	testing.expect_value(t, bigint_count, 4)
+
+	// Spot-check predicates.
+	testing.expect(t, kind_is_identifier(.Ident))
+	testing.expect(t, kind_is_identifier(.Let))
+	testing.expect(t, kind_is_identifier(.Async))
+	testing.expect(t, kind_is_identifier(.Type))
+	testing.expect(t, !kind_is_identifier(.Const))
+	testing.expect(t, !kind_is_identifier(.True))
+	testing.expect(t, !kind_is_identifier(.Null))
+
+	testing.expect(t, kind_is_literal(.True))
+	testing.expect(t, kind_is_literal(.False))
+	testing.expect(t, kind_is_literal(.Null))
+	testing.expect(t, kind_is_literal(.Decimal))
+	testing.expect(t, kind_is_literal(.Hex_BigInt))
+	testing.expect(t, kind_is_literal(.Str))
+	testing.expect(t, kind_is_literal(.RegExp))
+	testing.expect(t, !kind_is_literal(.Ident))
+
+	testing.expect(t, kind_is_binary_op(.Plus))
+	testing.expect(t, kind_is_binary_op(.In))
+	testing.expect(t, kind_is_binary_op(.Instanceof))
+	testing.expect(t, kind_is_binary_op(.Star2))
+	testing.expect(t, !kind_is_binary_op(.Amp2))
+
+	testing.expect(t, kind_is_logical_op(.Amp2))
+	testing.expect(t, kind_is_logical_op(.Pipe2))
+	testing.expect(t, kind_is_logical_op(.Question2))
+	testing.expect(t, !kind_is_logical_op(.Plus))
+
+	testing.expect(t, kind_is_assignment_op(.Eq))
+	testing.expect(t, kind_is_assignment_op(.Plus_Eq))
+	testing.expect(t, kind_is_assignment_op(.Question2_Eq))
+	testing.expect(t, !kind_is_assignment_op(.Eq2))
+}
+
+@(test)
+test_keywords_perfect_hash_and_near_misses :: proc(t: ^testing.T) {
+	seen_slots: [512]bool
+	matched_count := 0
+
+	for k in Token_Kind {
+		if !kind_is_any_keyword(k) {
+			testing.expect_value(t, keyword_to_str(k), "")
+			continue
+		}
+		spelling := keyword_to_str(k)
+		testing.expect(t, len(spelling) >= 2 && len(spelling) <= 11)
+		got := match_keyword(transmute([]u8)spelling)
+		testing.expect_value(t, got, k)
+
+		// Verify slot uniqueness directly in KEYWORD_TABLE.
+		found_slot := -1
+		for entry, idx in KEYWORD_TABLE {
+			if entry.kind == k {
+				found_slot = idx
+				break
+			}
+		}
+		testing.expect(t, found_slot >= 0)
+		testing.expect(t, !seen_slots[found_slot])
+		seen_slots[found_slot] = true
+		matched_count += 1
+	}
+	testing.expect_value(t, matched_count, 87)
+
+	// Near-misses and length extremes must classify as .Ident.
+	near_misses := [?]string{
+		"",
+		"a",
+		"i",
+		"if_",
+		"iff",
+		"If",
+		"IF",
+		"Await",
+		"await1",
+		"awai",
+		"CLASS",
+		"const_",
+		"constructors",
+		"constructorx",
+		"instanceo",
+		"instanceoff",
+		"implement",
+		"implements_",
+		"undefineds",
+		"satisfie",
+		"namespaces",
+		"readonlys",
+		"async_",
+		"using_",
+		"foo",
+		"barBaz",
+		"hello_world_long_ident",
+	}
+	for s in near_misses {
+		testing.expect_value(t, match_keyword(transmute([]u8)s), Token_Kind.Ident)
+	}
+}
+
+@(test)
+test_punctuators_and_operators :: proc(t: ^testing.T) {
+	src := "( ) [ ] { } . ... ; , : @ ~ ! ? ?? ?. ?.1 => = == === != !== < <= > >= << >> >>> + ++ - -- * ** / % & && | || ^ += -= *= **= /= %= <<= >>= >>>= &= &&= |= ||= ^= ??="
+	sf := _make_sf(t, src, source.descriptor_ts(.Module))
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	l: Lexer
+	testing.expect_value(t, init(&l, &sf, &bag, {}, context.allocator), .None)
+	defer destroy(&l)
+
+	toks, err := tokenize_all(&l, context.allocator)
+	testing.expect_value(t, err, .None)
+	defer delete(toks, context.allocator)
+
+	// Note: `>` is always lexed as single `.R_Angle` until parser calls `re_lex_right_angle`.
+	expected := [?]Token_Kind{
+		.L_Paren, .R_Paren, .L_Brack, .R_Brack, .L_Curly, .R_Curly,
+		.Dot, .Dot3, .Semicolon, .Comma, .Colon, .At, .Tilde, .Bang,
+		.Question, .Question2, .Question_Dot,
+		.Question, .Float, // `?.1` -> `?` `.1`
+		.Arrow, .Eq, .Eq2, .Eq3, .Neq, .Neq2,
+		.L_Angle, .Lt_Eq,
+		.R_Angle,
+		.R_Angle, .Eq, // `>=` lazy until re_lex_right_angle
+		.Shift_Left,
+		.R_Angle, .R_Angle, // `>>`
+		.R_Angle, .R_Angle, .R_Angle, // `>>>`
+		.Plus, .Plus2, .Minus, .Minus2, .Star, .Star2, .Slash, .Percent,
+		.Amp, .Amp2, .Pipe, .Pipe2, .Caret,
+		.Plus_Eq, .Minus_Eq, .Star_Eq, .Star2_Eq, .Slash_Eq, .Percent_Eq,
+		.Shift_Left_Eq,
+		.R_Angle, .R_Angle, .Eq, // `>>=`
+		.R_Angle, .R_Angle, .R_Angle, .Eq, // `>>>=`
+		.Amp_Eq, .Amp2_Eq, .Pipe_Eq, .Pipe2_Eq, .Caret_Eq, .Question2_Eq,
+		.Eof,
+	}
+
+	testing.expect_value(t, len(toks), len(expected))
+	for want, i in expected {
+		if i < len(toks) {
+			testing.expect_value(t, toks[i].kind, want)
+		}
+	}
+	testing.expect_value(t, len(bag.items), 0)
+}
+
+@(test)
+test_numbers_lexing_and_edge_cases :: proc(t: ^testing.T) {
+	// Valid numbers including 010.5 split, 08.5, 08E1, BigInts, separators.
+	src := "0 42 1_000 3.14 .5 1e10 1e-5 0b10_10 0o7_7 0xDEAD_BEEF 010.5 08.5 08E1 0n 1_000n 0b11n 0o77n 0xffn"
+	sf := _make_sf(t, src, source.descriptor_js(.Script))
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	l: Lexer
+	testing.expect_value(t, init(&l, &sf, &bag, {}, context.allocator), .None)
+	defer destroy(&l)
+
+	toks, err := tokenize_all(&l, context.allocator)
+	testing.expect_value(t, err, .None)
+	defer delete(toks, context.allocator)
+
+	expected := [?]struct {
+		kind:    Token_Kind,
+		raw:     string,
+		has_sep: bool,
+	}{
+		{.Decimal, "0", false},
+		{.Decimal, "42", false},
+		{.Decimal, "1_000", true},
+		{.Float, "3.14", false},
+		{.Float, ".5", false},
+		{.Pos_Exp, "1e10", false},
+		{.Neg_Exp, "1e-5", false},
+		{.Binary, "0b10_10", true},
+		{.Octal, "0o7_7", true},
+		{.Hex, "0xDEAD_BEEF", true},
+		{.Octal, "010", false},
+		{.Float, ".5", false},
+		{.Float, "08.5", false},
+		{.Pos_Exp, "08E1", false},
+		{.Decimal_BigInt, "0n", false},
+		{.Decimal_BigInt, "1_000n", true},
+		{.Binary_BigInt, "0b11n", false},
+		{.Octal_BigInt, "0o77n", false},
+		{.Hex_BigInt, "0xffn", false},
+		{.Eof, "", false},
+	}
+
+	testing.expect_value(t, len(toks), len(expected))
+	for want, i in expected {
+		if i < len(toks) {
+			testing.expect_value(t, toks[i].kind, want.kind)
+			testing.expect_value(t, token_raw(&l, toks[i]), want.raw)
+			testing.expect_value(t, token_has_separator(toks[i]), want.has_sep)
+		}
+	}
+	testing.expect_value(t, len(bag.items), 0)
+
+	// Invalid number cases.
+	bad_cases := [?]struct {
+		src:  string,
+		code: diag.Diag_Code,
+	}{
+		{"010e5", diag.DIAG_L_INVALID_NUMBER},
+		{"00n", diag.DIAG_L_INVALID_NUMBER},
+		{"1.5n", diag.DIAG_L_INVALID_NUMBER},
+		{"1e3n", diag.DIAG_L_INVALID_NUMBER},
+		{"123abc", diag.DIAG_L_INVALID_NUMBER},
+		{"1π", diag.DIAG_L_INVALID_NUMBER},
+		{"0x", diag.DIAG_L_INVALID_NUMBER},
+		{"1e+", diag.DIAG_L_INVALID_NUMBER},
+		{"0_1", diag.DIAG_L_INVALID_NUMERIC_SEP},
+		{"1__2", diag.DIAG_L_INVALID_NUMERIC_SEP},
+		{"1_", diag.DIAG_L_INVALID_NUMERIC_SEP},
+		{"0x_1", diag.DIAG_L_INVALID_NUMERIC_SEP},
+		{"0x1_", diag.DIAG_L_INVALID_NUMERIC_SEP},
+		{"1._2", diag.DIAG_L_INVALID_NUMERIC_SEP},
+		{"1e_2", diag.DIAG_L_INVALID_NUMERIC_SEP},
+	}
+	for tc in bad_cases {
+		sf2 := _make_sf(t, tc.src, source.descriptor_js(.Script))
+		b2: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&b2, {}, context.allocator), .None)
+		l2: Lexer
+		testing.expect_value(t, init(&l2, &sf2, &b2, {}, context.allocator), .None)
+		_ = first_token(&l2)
+		testing.expect(t, len(b2.items) >= 1)
+		if len(b2.items) >= 1 {
+			testing.expect_value(t, b2.items[0].code, tc.code)
+		}
+		destroy(&l2)
+		diag.bag_destroy(&b2)
+	}
+}
+
+@(test)
+test_number_value_parsers :: proc(t: ^testing.T) {
+	// parse_int fast & slow paths.
+	v, ok := parse_int("9007199254740991", .Decimal, false)
+	testing.expect(t, ok && v == 9007199254740991.0)
+
+	v, ok = parse_int("18446744073709551616", .Decimal, false)
+	testing.expect(t, ok && v == 18446744073709551616.0)
+
+	v, ok = parse_int("0000000000000000000000000000001", .Decimal, false)
+	testing.expect(t, ok && v == 1.0)
+
+	// Single-rounding IEEE-754 sticky-bit test matching Oxc: 0x10000000000000801.
+	expected_sticky := f64(u128(0x10000000000000801))
+	v, ok = parse_int("0x10000000000000801", .Hex, false)
+	testing.expect(t, ok && v == expected_sticky)
+	v, ok = parse_int("0x1_0000_0000_0000_0801", .Hex, true)
+	testing.expect(t, ok && v == expected_sticky)
+	v, ok = parse_int("0o2000000000000000004001", .Octal, false)
+	testing.expect(t, ok && v == expected_sticky)
+	v, ok = parse_int("02000000000000000004001", .Octal, false)
+	testing.expect(t, ok && v == expected_sticky)
+	v, ok = parse_int(
+		"0b10000000000000000000000000000000000000000000000000000100000000001",
+		.Binary,
+		false,
+	)
+	testing.expect(t, ok && v == expected_sticky)
+
+	// Overflow to +Inf for huge hex integer.
+	huge_hex := "0x10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+	v, ok = parse_int(huge_hex, .Hex, false)
+	testing.expect(t, ok && math.is_inf(v, 1))
+
+	// parse_float stack buffer + heap fallback.
+	fv, fok := parse_float("1_000.25", true, context.allocator)
+	testing.expect(t, fok && fv == 1000.25)
+
+	long_float := "1.5_000000000000000000000000000000000000000000000000000000000000000000000000"
+	fv, fok = parse_float(long_float, true, context.allocator)
+	testing.expect(t, fok && fv == 1.5)
+
+	_, fok = parse_float("1_µ.5", true, context.allocator)
+	testing.expect(t, !fok)
+
+	fv, fok = parse_float("_1.5", true, context.allocator)
+	testing.expect(t, !fok && fv == 0)
+
+	// parse_bigint_canonical (decimal, binary, octal, hex, > u64::MAX).
+	bi_cases := [?]struct {
+		raw:  string,
+		kind: Token_Kind,
+		want: string,
+	}{
+		{"0n", .Decimal_BigInt, "0"},
+		{"000_000n", .Decimal_BigInt, "0"},
+		{"1_000_000n", .Decimal_BigInt, "1000000"},
+		{"0x0n", .Hex_BigInt, "0"},
+		{"0xFF_FFn", .Hex_BigInt, "65535"},
+		{"0o7_77n", .Octal_BigInt, "511"},
+		{"0b1010_0101n", .Binary_BigInt, "165"},
+		{"0x1_0000_0000_0000_0000n", .Hex_BigInt, "18446744073709551616"},
+		{"0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFn", .Hex_BigInt, "340282366920938463463374607431768211455"},
+		{"0b10000000000000000000000000000000000000000000000000000000000000000n", .Binary_BigInt, "18446744073709551616"},
+	}
+	for bc in bi_cases {
+		got, err := parse_bigint_canonical(bc.raw, bc.kind, context.allocator)
+		testing.expect_value(t, err, .None)
+		testing.expect_value(t, got, bc.want)
+		delete(got, context.allocator)
+	}
+}
+
+@(test)
+test_strings_and_wtf8_escapes :: proc(t: ^testing.T) {
+	src := `"hello world long plain simd string 0123456789" 'single' "\n" "\"" "\x41\xFF" "\u{1F600}" "\uD83D\uDE00" "\uD800" "a\
+b" "\07\377\8\9"`
+	sf := _make_sf(t, src, source.descriptor_js(.Script))
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	l: Lexer
+	testing.expect_value(t, init(&l, &sf, &bag, {}, context.allocator), .None)
+	defer destroy(&l)
+
+	t0 := first_token(&l)
+	testing.expect_value(t, t0.kind, Token_Kind.Str)
+	testing.expect(t, !token_is_escaped(t0))
+	testing.expect_value(t, string(token_string_value(&l, t0)), "hello world long plain simd string 0123456789")
+
+	t1 := next_token(&l)
+	testing.expect_value(t, string(token_string_value(&l, t1)), "single")
+	testing.expect(t, !token_is_escaped(t1))
+
+	t2 := next_token(&l)
+	testing.expect(t, token_is_escaped(t2))
+	testing.expect_value(t, string(token_string_value(&l, t2)), "\n")
+
+	t3 := next_token(&l)
+	testing.expect(t, token_is_escaped(t3))
+	testing.expect_value(t, string(token_string_value(&l, t3)), "\"")
+
+	t4 := next_token(&l)
+	testing.expect_value(t, string(token_string_value(&l, t4)), "A\u00FF")
+
+	t5 := next_token(&l)
+	testing.expect_value(t, string(token_string_value(&l, t5)), "\U0001F600")
+	testing.expect(t, !str.js_str_has_lone_surrogate(token_string_value(&l, t5)))
+
+	// Surrogate pair \uD83D\uDE00 canonicalizes to U+1F600.
+	t6 := next_token(&l)
+	testing.expect_value(t, string(token_string_value(&l, t6)), "\U0001F600")
+	testing.expect(t, !str.js_str_has_lone_surrogate(token_string_value(&l, t6)))
+
+	// Lone lead surrogate \uD800 encoded in canonical WTF-8.
+	t7 := next_token(&l)
+	v7 := token_string_value(&l, t7)
+	testing.expect(t, str.js_str_has_lone_surrogate(v7))
+	testing.expect_value(t, len(v7), 3)
+
+	// Line continuation collapses to "ab".
+	t8 := next_token(&l)
+	testing.expect_value(t, string(token_string_value(&l, t8)), "ab")
+
+	// Legacy octal + \8 \9.
+	t9 := next_token(&l)
+	testing.expect_value(t, string(token_string_value(&l, t9)), "\x07\u00FF89")
+
+	testing.expect_value(t, len(bag.items), 0)
+
+	// Invalid unicode escape overflow & unterminated string diagnostics.
+	sf_err := _make_sf(t, `"\u{100000000}" "unterminated` + "\n", source.descriptor_js(.Script))
+	b_err: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&b_err, {}, context.allocator), .None)
+	defer diag.bag_destroy(&b_err)
+	l_err: Lexer
+	testing.expect_value(t, init(&l_err, &sf_err, &b_err, {}, context.allocator), .None)
+	defer destroy(&l_err)
+
+	_ = first_token(&l_err)
+	tu := next_token(&l_err)
+	testing.expect_value(t, tu.kind, Token_Kind.Undetermined)
+	testing.expect_value(t, len(b_err.items), 2)
+	testing.expect_value(t, b_err.items[0].code, diag.DIAG_L_INVALID_ESCAPE)
+	testing.expect_value(t, b_err.items[1].code, diag.DIAG_L_UNTERMINATED_STRING)
+}
+
+@(test)
+test_templates_crlf_and_tagged_invalid_escapes :: proc(t: ^testing.T) {
+	// Substitution template with CRLF and lone CR.
+	src := "`a\r\nb\rc${x}d\r\n\\n${y}end`"
+	sf := _make_sf(t, src)
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	l: Lexer
+	testing.expect_value(t, init(&l, &sf, &bag, {}, context.allocator), .None)
+	defer destroy(&l)
+
+	head := first_token(&l)
+	testing.expect_value(t, head.kind, Token_Kind.Template_Head)
+	c_head := token_template_cooked(&l, head)
+	testing.expect(t, c_head.valid)
+	testing.expect_value(t, string(c_head.value), "a\nb\nc")
+
+	raw_head, owned_head, rerr := token_template_raw(&l, head, context.allocator)
+	testing.expect_value(t, rerr, .None)
+	testing.expect(t, owned_head)
+	testing.expect_value(t, raw_head, "a\nb\nc")
+	delete(raw_head, context.allocator)
+
+	tx := next_token(&l)
+	testing.expect_value(t, tx.kind, Token_Kind.Ident)
+	testing.expect_value(t, token_raw(&l, tx), "x")
+
+	rc := next_token(&l)
+	testing.expect_value(t, rc.kind, Token_Kind.R_Curly)
+
+	mid := next_template_substitution_tail(&l)
+	testing.expect_value(t, mid.kind, Token_Kind.Template_Middle)
+	c_mid := token_template_cooked(&l, mid)
+	testing.expect(t, c_mid.valid)
+	testing.expect_value(t, string(c_mid.value), "d\n\n")
+
+	raw_mid, owned_mid, merr := token_template_raw(&l, mid, context.allocator)
+	testing.expect_value(t, merr, .None)
+	testing.expect(t, owned_mid)
+	testing.expect_value(t, raw_mid, "d\n\\n")
+	delete(raw_mid, context.allocator)
+
+	ty := next_token(&l)
+	testing.expect_value(t, ty.kind, Token_Kind.Ident)
+	_ = next_token(&l) // '}'
+	tail := next_template_substitution_tail(&l)
+	testing.expect_value(t, tail.kind, Token_Kind.Template_Tail)
+	c_tail := token_template_cooked(&l, tail)
+	testing.expect(t, c_tail.valid)
+	testing.expect_value(t, string(c_tail.value), "end")
+
+	raw_tail, owned_tail, terr := token_template_raw(&l, tail, context.allocator)
+	testing.expect_value(t, terr, .None)
+	testing.expect(t, !owned_tail)
+	testing.expect_value(t, raw_tail, "end")
+
+	// Tagged template with invalid escape produces 0 lexer diagnostics and cooked.valid == false.
+	sf_inv := _make_sf(t, "`\\unicode\\07\\xZZ`")
+	l_inv: Lexer
+	testing.expect_value(t, init(&l_inv, &sf_inv, &bag, {}, context.allocator), .None)
+	defer destroy(&l_inv)
+
+	ti := first_token(&l_inv)
+	testing.expect_value(t, ti.kind, Token_Kind.No_Sub_Template)
+	ci := token_template_cooked(&l_inv, ti)
+	testing.expect(t, !ci.valid)
+	testing.expect_value(t, len(bag.items), 0)
+
+	ri, ri_owned, ri_err := token_template_raw(&l_inv, ti, context.allocator)
+	testing.expect_value(t, ri_err, .None)
+	testing.expect(t, !ri_owned)
+	testing.expect_value(t, ri, `\unicode\07\xZZ`)
+}
+
+@(test)
+test_comments_annotations_hashbang_and_html_comments :: proc(t: ^testing.T) {
+	// Hashbang at byte 0 + comment attachments + annotations.
+	src := "#!/usr/bin/env node\n" +
+		"/*! legal */\n" +
+		"/** jsdoc */\n" +
+		"/// <reference path=\"a.d.ts\" />\n" +
+		"/* @__PURE__ */ foo /* trailing */ + /* #__NO_SIDE_EFFECTS__ */ bar\n" +
+		"/* webpackChunkName: \"x\" */ /* turbopackChunkName: \"y\" */ /* @vite-ignore */ /* v8 ignore file */ /* @__KEY__ */ /*/ still comment */\n" +
+		"x /* multi\nline */ y"
+
+	sf := _make_sf(t, src, source.descriptor_ts(.Module))
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	l: Lexer
+	testing.expect_value(t, init(&l, &sf, &bag, {}, context.allocator), .None)
+	defer destroy(&l)
+
+	hb := first_token(&l)
+	testing.expect_value(t, hb.kind, Token_Kind.Hashbang)
+	testing.expect_value(t, token_raw(&l, hb), "#!/usr/bin/env node")
+
+	t_foo := next_token(&l)
+	testing.expect_value(t, token_raw(&l, t_foo), "foo")
+	testing.expect(t, token_follows_comment(t_foo))
+
+	p_start, p_end, has_pure := trivia_previous_token_pure_comments(&l.trivia)
+	testing.expect(t, has_pure)
+	trivia_mark_pure_comments_applied(&l.trivia, p_start, p_end)
+
+	_ = next_token(&l) // +
+	t_bar := next_token(&l)
+	testing.expect_value(t, token_raw(&l, t_bar), "bar")
+
+	t_x := next_token(&l)
+	testing.expect_value(t, token_raw(&l, t_x), "x")
+	t_y := next_token(&l)
+	testing.expect_value(t, token_raw(&l, t_y), "y")
+	testing.expect(t, token_is_on_new_line(t_y)) // multiline block comment sets On_New_Line!
+	_ = next_token(&l) // Eof
+
+	comments := lexer_comments(&l)
+	testing.expect_value(t, len(comments), 13)
+	testing.expect_value(t, comments[0].annotation, Comment_Annotation.Legal)
+	testing.expect_value(t, comments[1].annotation, Comment_Annotation.Jsdoc)
+	testing.expect(t, .Is_Jsdoc in comments[1].flags)
+	testing.expect(t, .Is_Triple_Slash in comments[2].flags)
+	testing.expect_value(t, comments[3].annotation, Comment_Annotation.Pure)
+	testing.expect_value(t, comments[3].position, Comment_Position.Leading)
+	testing.expect_value(t, comments[4].position, Comment_Position.Trailing)
+	testing.expect_value(t, comments[4].attached_to, t_foo.end)
+	testing.expect_value(t, comments[5].annotation, Comment_Annotation.No_Side_Effects_Not_Applied)
+	testing.expect_value(t, comments[6].annotation, Comment_Annotation.Webpack)
+	testing.expect_value(t, comments[7].annotation, Comment_Annotation.Turbopack)
+	testing.expect_value(t, comments[8].annotation, Comment_Annotation.Vite)
+	testing.expect_value(t, comments[9].annotation, Comment_Annotation.Coverage_Ignore_File)
+	testing.expect_value(t, comments[10].annotation, Comment_Annotation.Property_Key)
+	testing.expect_value(t, comments[11].kind, Comment_Kind.Single_Line_Block)
+	testing.expect_value(t, comments[12].kind, Comment_Kind.Multi_Line_Block)
+	testing.expect_value(t, len(bag.items), 0)
+
+	// HTML comments in Script vs Unambiguous vs Module.
+	html_src := "<!-- open\n--> close\nfoo"
+
+	sf_script := _make_sf(t, html_src, source.descriptor_js(.Script))
+	l_script: Lexer
+	testing.expect_value(t, init(&l_script, &sf_script, &bag, {}, context.allocator), .None)
+	defer destroy(&l_script)
+	testing.expect_value(t, token_raw(&l_script, first_token(&l_script)), "foo")
+	testing.expect_value(t, len(bag.items), 0)
+	testing.expect_value(t, len(lexer_deferred_module_errors(&l_script)), 0)
+	testing.expect_value(t, len(lexer_comments(&l_script)), 2)
+
+	sf_unamb := _make_sf(t, html_src, source.descriptor_js(.Unambiguous))
+	l_unamb: Lexer
+	testing.expect_value(t, init(&l_unamb, &sf_unamb, &bag, {}, context.allocator), .None)
+	defer destroy(&l_unamb)
+	testing.expect_value(t, token_raw(&l_unamb, first_token(&l_unamb)), "foo")
+	testing.expect_value(t, len(bag.items), 0)
+	testing.expect_value(t, len(lexer_deferred_module_errors(&l_unamb)), 2)
+
+	sf_mod := _make_sf(t, "<!-- open\nfoo", source.descriptor_js(.Module))
+	l_mod: Lexer
+	testing.expect_value(t, init(&l_mod, &sf_mod, &bag, {}, context.allocator), .None)
+	defer destroy(&l_mod)
+	testing.expect_value(t, token_raw(&l_mod, first_token(&l_mod)), "foo")
+	testing.expect_value(t, len(bag.items), 1)
+}
+
+@(test)
+test_regex_and_escaped_identifiers :: proc(t: ^testing.T) {
+	// RegExp with char class, escaped slash, flags, and `/=` re-lexing.
+	src := "/a\\/b[c/d]e/gim /=bar/dvy"
+	sf := _make_sf(t, src)
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	l: Lexer
+	testing.expect_value(t, init(&l, &sf, &bag, {collect_tokens = true}, context.allocator), .None)
+	defer destroy(&l)
+
+	t_slash := first_token(&l)
+	testing.expect_value(t, t_slash.kind, Token_Kind.Slash)
+	t_re1 := next_regex(&l, t_slash.kind)
+	testing.expect_value(t, t_re1.kind, Token_Kind.RegExp)
+	testing.expect_value(t, token_raw(&l, t_re1), `/a\/b[c/d]e/gim`)
+	testing.expect_value(t, l.last_regex_flags, RegExp_Flags{.G, .I, .M})
+	testing.expect(t, token_is_on_new_line(t_re1))
+
+	t_slasheq := next_token(&l)
+	testing.expect_value(t, t_slasheq.kind, Token_Kind.Slash_Eq)
+	t_re2 := next_regex(&l, t_slasheq.kind)
+	testing.expect_value(t, t_re2.kind, Token_Kind.RegExp)
+	testing.expect_value(t, token_raw(&l, t_re2), `/=bar/dvy`)
+	testing.expect_value(t, l.last_regex_flags, RegExp_Flags{.D, .V, .Y})
+	testing.expect_value(t, len(bag.items), 0)
+
+	// Invalid / duplicate regex flags and unterminated escaped newline.
+	sf_bad_re := _make_sf(t, "/a/ggz")
+	l_bad_re: Lexer
+	testing.expect_value(t, init(&l_bad_re, &sf_bad_re, &bag, {}, context.allocator), .None)
+	defer destroy(&l_bad_re)
+	_ = next_regex(&l_bad_re, first_token(&l_bad_re).kind)
+	testing.expect_value(t, len(bag.items), 2)
+	testing.expect_value(t, bag.items[0].code, diag.DIAG_R_INVALID_FLAGS)
+	testing.expect_value(t, bag.items[1].code, diag.DIAG_R_INVALID_FLAGS)
+
+	diag.bag_reset(&bag)
+	sf_unterm := _make_sf(t, "/abc\\\n/")
+	l_unterm: Lexer
+	testing.expect_value(t, init(&l_unterm, &sf_unterm, &bag, {}, context.allocator), .None)
+	defer destroy(&l_unterm)
+	_ = next_regex(&l_unterm, first_token(&l_unterm).kind)
+	testing.expect_value(t, len(bag.items), 1)
+	testing.expect_value(t, bag.items[0].code, diag.DIAG_L_UNTERMINATED_REGEX)
+
+	// Unicode & escaped identifiers + private identifiers + surrogate rejection.
+	diag.bag_reset(&bag)
+	sf_id := _make_sf(t, `π aw\u0061it \u{63}onst #priv #\u0061bc \uD800\uDC00`)
+	l_id: Lexer
+	testing.expect_value(t, init(&l_id, &sf_id, &bag, {}, context.allocator), .None)
+	defer destroy(&l_id)
+
+	i0 := first_token(&l_id)
+	testing.expect_value(t, i0.kind, Token_Kind.Ident)
+	testing.expect_value(t, token_ident_str(&l_id, i0), "π")
+
+	i1 := next_token(&l_id)
+	testing.expect_value(t, i1.kind, Token_Kind.Await)
+	testing.expect(t, token_is_escaped(i1))
+	testing.expect_value(t, token_ident_str(&l_id, i1), "await")
+
+	i2 := next_token(&l_id)
+	testing.expect_value(t, i2.kind, Token_Kind.Const)
+	testing.expect(t, token_is_escaped(i2))
+	testing.expect_value(t, token_ident_str(&l_id, i2), "const")
+
+	i3 := next_token(&l_id)
+	testing.expect_value(t, i3.kind, Token_Kind.Private_Ident)
+	testing.expect_value(t, token_ident_str(&l_id, i3), "priv")
+
+	i4 := next_token(&l_id)
+	testing.expect_value(t, i4.kind, Token_Kind.Private_Ident)
+	testing.expect(t, token_is_escaped(i4))
+	testing.expect_value(t, token_ident_str(&l_id, i4), "abc")
+
+	testing.expect_value(t, len(bag.items), 0)
+
+	// Surrogate pair in identifier must emit DIAG_L_INVALID_UNICODE_ESCAPE.
+	_ = next_token(&l_id)
+	testing.expect(t, len(bag.items) >= 1)
+	testing.expect_value(t, bag.items[0].code, diag.DIAG_L_INVALID_UNICODE_ESCAPE)
+}
+
+@(test)
+test_checkpoint_rewind_peek_and_relex :: proc(t: ^testing.T) {
+	src := "a /* c */ >= >> >>= >>> >>>= << >>"
+	sf := _make_sf(t, src)
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	l: Lexer
+	testing.expect_value(t, init(&l, &sf, &bag, {collect_tokens = true}, context.allocator), .None)
+	defer destroy(&l)
+
+	t_a := first_token(&l)
+	testing.expect_value(t, t_a.kind, Token_Kind.Ident)
+
+	// Peek must not mutate position, comments, or collected tokens.
+	cp := checkpoint(&l)
+	peeked := peek_token(&l)
+	testing.expect_value(t, peeked.kind, Token_Kind.R_Angle)
+	testing.expect_value(t, len(lexer_comments(&l)), 0)
+	testing.expect_value(t, len(lexer_tokens(&l)), 1)
+
+	// Consume `>=`, then rewind and consume again.
+	_ = next_token(&l)
+	testing.expect_value(t, len(lexer_comments(&l)), 1)
+	rewind(&l, cp)
+	testing.expect_value(t, len(lexer_comments(&l)), 0)
+	testing.expect_value(t, len(lexer_tokens(&l)), 1)
+
+	// Re-lex right angles: >=, >>, >>=, >>>, >>>=.
+	_ = next_token(&l) // '>'
+	testing.expect_value(t, re_lex_right_angle(&l).kind, Token_Kind.Gt_Eq)
+
+	_ = next_token(&l) // '>'
+	testing.expect_value(t, re_lex_right_angle(&l).kind, Token_Kind.Shift_Right)
+
+	_ = next_token(&l) // '>'
+	testing.expect_value(t, re_lex_right_angle(&l).kind, Token_Kind.Shift_Right_Eq)
+
+	_ = next_token(&l) // '>'
+	testing.expect_value(t, re_lex_right_angle(&l).kind, Token_Kind.Shift_Right3)
+
+	_ = next_token(&l) // '>'
+	testing.expect_value(t, re_lex_right_angle(&l).kind, Token_Kind.Shift_Right3_Eq)
+
+	// TypeScript `<<` split into `<` + `<`.
+	t_shl := next_token(&l)
+	testing.expect_value(t, t_shl.kind, Token_Kind.Shift_Left)
+	t_la1 := re_lex_as_typescript_l_angle(&l, 2)
+	testing.expect_value(t, t_la1.kind, Token_Kind.L_Angle)
+	testing.expect_value(t, token_raw(&l, t_la1), "<")
+	t_la2 := next_token(&l)
+	testing.expect_value(t, t_la2.kind, Token_Kind.L_Angle)
+	testing.expect_value(t, token_raw(&l, t_la2), "<")
+
+	// TypeScript `>>` split into `>` + `>`.
+	_ = next_token(&l) // '>'
+	t_shr := re_lex_right_angle(&l)
+	testing.expect_value(t, t_shr.kind, Token_Kind.Shift_Right)
+	t_ra1 := re_lex_as_typescript_r_angle(&l, 2)
+	testing.expect_value(t, t_ra1.kind, Token_Kind.R_Angle)
+	t_ra2 := next_token(&l)
+	testing.expect_value(t, t_ra2.kind, Token_Kind.R_Angle)
+}
+
+@(test)
+test_base_offset_and_host_stops :: proc(t: ^testing.T) {
+	// Embedded Svelte script with base_offset = 100.
+	desc := source.Source_Descriptor{
+		language    = .TypeScript,
+		module_kind = .Module,
+		host        = .Svelte,
+		extension   = .Svelte,
+		features    = {.TypeScript, .Embedded_Script, .Svelte_Runes},
+		base_offset = 100,
+	}
+	src := "/* c */\u00A0const x = 1;</script>tail"
+	sf := _make_sf(t, src, desc)
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	l: Lexer
+	opts := Lexer_Options{host_stops = {.Script_Close}}
+	testing.expect_value(t, init(&l, &sf, &bag, opts, context.allocator), .None)
+	defer destroy(&l)
+
+	toks, err := tokenize_all(&l, context.allocator)
+	testing.expect_value(t, err, .None)
+	defer delete(toks, context.allocator)
+
+	// const, x, =, 1, ;, Host_Stop
+	testing.expect_value(t, len(toks), 6)
+	testing.expect_value(t, toks[0].kind, Token_Kind.Const)
+	testing.expect_value(t, toks[0].start, u32(109))
+	testing.expect_value(t, toks[0].end, u32(114))
+	testing.expect_value(t, token_raw(&l, toks[0]), "const")
+
+	sliced, slice_ok := source.slice(&sf, token_span(toks[0]))
+	testing.expect(t, slice_ok && sliced == "const")
+
+	testing.expect_value(t, toks[5].kind, Token_Kind.Host_Stop)
+	testing.expect_value(t, toks[5].start, u32(121))
+	testing.expect_value(t, toks[5].end, u32(121))
+
+	// Comments and irregular whitespace spans must also carry base_offset.
+	comments := lexer_comments(&l)
+	testing.expect_value(t, len(comments), 1)
+	testing.expect_value(t, comments[0].span, span.from_bounds(100, 107))
+	testing.expect_value(t, comments[0].attached_to, u32(109))
+
+	irreg := lexer_irregular_whitespaces(&l)
+	testing.expect_value(t, len(irreg), 1)
+	testing.expect_value(t, irreg[0], span.from_bounds(107, 109))
+
+	// Svelte `{ expr }` with nested object literal `{ a: 1 }`: stops at outer `}` only.
+	sf_curly := _make_sf(t, "{ a: 1 } }", desc)
+	l_curly: Lexer
+	testing.expect_value(
+		t,
+		init(&l_curly, &sf_curly, &bag, Lexer_Options{host_stops = {.R_Curly}}, context.allocator),
+		.None,
+	)
+	defer destroy(&l_curly)
+	tc_toks, tc_err := tokenize_all(&l_curly, context.allocator)
+	testing.expect_value(t, tc_err, .None)
+	defer delete(tc_toks, context.allocator)
+	// { a : 1 } Host_Stop
+	testing.expect_value(t, len(tc_toks), 6)
+	testing.expect_value(t, tc_toks[4].kind, Token_Kind.R_Curly)
+	testing.expect_value(t, tc_toks[5].kind, Token_Kind.Host_Stop)
+	testing.expect_value(t, tc_toks[5].start, u32(109))
+
+	// Vue `{{ expr }}`: single `}` is R_Curly, `}}` triggers Host_Stop.
+	sf_vue := _make_sf(t, "{ a: 1 }}}", desc)
+	l_vue: Lexer
+	testing.expect_value(
+		t,
+		init(&l_vue, &sf_vue, &bag, Lexer_Options{host_stops = {.Mustache_Close}}, context.allocator),
+		.None,
+	)
+	defer destroy(&l_vue)
+	tv_toks, tv_err := tokenize_all(&l_vue, context.allocator)
+	testing.expect_value(t, tv_err, .None)
+	defer delete(tv_toks, context.allocator)
+	// { a : 1 } Host_Stop (at `}}` offset 8 -> 108)
+	// Note: `{ a: 1 }` ends with `}` at idx 7 followed by `}` at idx 8 (`}}` starts at idx 7!).
+	// With space before `}}`: "{ a: 1 } }}" -> R_Curly then Host_Stop.
+	testing.expect_value(t, tv_toks[len(tv_toks) - 1].kind, Token_Kind.Host_Stop)
+
+	// Svelte `{ ` + "`hello ${name}`" + ` }`: template `${` must increment host_brace_depth
+	// so the substitution's closing `}` lexes as R_Curly and only the outer `}` triggers Host_Stop.
+	sf_tpl := _make_sf(t, "`hello ${name}`}", desc)
+	l_tpl: Lexer
+	testing.expect_value(
+		t,
+		init(&l_tpl, &sf_tpl, &bag, Lexer_Options{host_stops = {.R_Curly}}, context.allocator),
+		.None,
+	)
+	defer destroy(&l_tpl)
+
+	t_head := first_token(&l_tpl)
+	testing.expect_value(t, t_head.kind, Token_Kind.Template_Head)
+	testing.expect_value(t, token_raw(&l_tpl, t_head), "`hello ${")
+
+	t_name := next_token(&l_tpl)
+	testing.expect_value(t, t_name.kind, Token_Kind.Ident)
+	testing.expect_value(t, token_raw(&l_tpl, t_name), "name")
+
+	t_rcurly := next_token(&l_tpl)
+	testing.expect_value(t, t_rcurly.kind, Token_Kind.R_Curly)
+
+	t_tail := next_template_substitution_tail(&l_tpl)
+	testing.expect_value(t, t_tail.kind, Token_Kind.Template_Tail)
+	testing.expect_value(t, token_raw(&l_tpl, t_tail), "}`")
+
+	t_stop := next_token(&l_tpl)
+	testing.expect_value(t, t_stop.kind, Token_Kind.Host_Stop)
+
+	// Multi-substitution + escaped template inside Svelte `{ ... }` (tests Template_Middle too).
+	sf_tpl2 := _make_sf(t, "`a\\n${x} ${y}`}", desc)
+	l_tpl2: Lexer
+	testing.expect_value(
+		t,
+		init(&l_tpl2, &sf_tpl2, &bag, Lexer_Options{host_stops = {.R_Curly}}, context.allocator),
+		.None,
+	)
+	defer destroy(&l_tpl2)
+
+	testing.expect_value(t, first_token(&l_tpl2).kind, Token_Kind.Template_Head)
+	t_x := next_token(&l_tpl2)
+	testing.expect_value(t, t_x.kind, Token_Kind.Ident)
+	testing.expect_value(t, token_raw(&l_tpl2, t_x), "x")
+	testing.expect_value(t, next_token(&l_tpl2).kind, Token_Kind.R_Curly)
+	testing.expect_value(t, next_template_substitution_tail(&l_tpl2).kind, Token_Kind.Template_Middle)
+	t_y := next_token(&l_tpl2)
+	testing.expect_value(t, t_y.kind, Token_Kind.Ident)
+	testing.expect_value(t, token_raw(&l_tpl2, t_y), "y")
+	testing.expect_value(t, next_token(&l_tpl2).kind, Token_Kind.R_Curly)
+	testing.expect_value(t, next_template_substitution_tail(&l_tpl2).kind, Token_Kind.Template_Tail)
+	testing.expect_value(t, next_token(&l_tpl2).kind, Token_Kind.Host_Stop)
+}
+
+@(test)
+test_zero_allocation_unescaped_stream :: proc(t: ^testing.T) {
+	// Prove that lexing an unescaped JS/TS token stream performs ZERO heap allocations.
+	src := `export function compute(alpha: number, beta: number): number {
+	const total = alpha * 42 + beta / 3.14;
+	const label = "plain ascii string literal with zero escapes";
+	const tpl = ` + "`plain template`" + `;
+	return total >= 100 && label !== "" ? total : 0;
+}`
+	sf := _make_sf(t, src, source.descriptor_ts(.Module))
+
+	saved_alloc := context.allocator
+	context.allocator = runtime.panic_allocator()
+	defer context.allocator = saved_alloc
+
+	l: Lexer
+	err := init(&l, &sf, nil, Lexer_Options{}, runtime.panic_allocator())
+	testing.expect_value(t, err, .None)
+	defer destroy(&l)
+
+	count := 0
+	tok := first_token(&l)
+	for tok.kind != .Eof {
+		count += 1
+		if tok.kind == .Str {
+			_ = token_string_value(&l, tok)
+		} else if tok.kind == .No_Sub_Template {
+			tc := token_template_cooked(&l, tok)
+			testing.expect(t, tc.valid)
+		}
+		tok = next_token(&l)
+	}
+	testing.expect(t, count > 30)
+}
