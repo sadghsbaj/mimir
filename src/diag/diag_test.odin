@@ -899,3 +899,327 @@ test_fix_apply_edits_and_bag_single_file_formatters :: proc(t: ^testing.T) {
 	testing.expect_value(t, ferr, io.Error.None)
 	testing.expect_value(t, strings.to_string(bjm), strings.to_string(bj))
 }
+
+@(test)
+test_format_overflow_buffer_multi_flush_compact_and_jsonl :: proc(t: ^testing.T) {
+	// Build a long source line (> 1100 bytes) to exercise multi-flush snippet & caret repeat.
+	src_sb: strings.Builder
+	strings.builder_init(&src_sb, context.allocator)
+	defer strings.builder_destroy(&src_sb)
+	strings.write_string(&src_sb, "    const ")
+	for _ in 0 ..< 1100 {
+		strings.write_byte(&src_sb, 'a')
+	}
+	strings.write_string(&src_sb, " = ")
+	target_start := u32(strings.builder_len(src_sb))
+	for _ in 0 ..< 60 {
+		strings.write_byte(&src_sb, 'z')
+	}
+	target_end := u32(strings.builder_len(src_sb))
+	strings.write_string(&src_sb, ";\n")
+
+	// Long path (> 300 bytes) that forces buffer flushes early.
+	path_sb: strings.Builder
+	strings.builder_init(&path_sb, context.allocator)
+	defer strings.builder_destroy(&path_sb)
+	for _ in 0 ..< 20 {
+		strings.write_string(&path_sb, "nested_segment/")
+	}
+	strings.write_string(&path_sb, "long_file.ts")
+	long_path := strings.to_string(path_sb)
+
+	sf := make_test_source(t, 0, long_path, strings.to_string(src_sb), source.descriptor_ts())
+	defer source.destroy(&sf)
+
+	// Long hint (> 1200 bytes) containing escapes crossing the 1024-byte stack buffer boundary.
+	hint_sb: strings.Builder
+	strings.builder_init(&hint_sb, context.allocator)
+	defer strings.builder_destroy(&hint_sb)
+	for i in 0 ..< 120 {
+		if i % 10 == 0 {
+			strings.write_string(&hint_sb, "hint\"\\chunk\n")
+		} else {
+			strings.write_string(&hint_sb, "abcdefghij")
+		}
+	}
+	long_hint := strings.to_string(hint_sb)
+
+	// Long replacement (> 1300 bytes) containing ASCII runs, escapes, valid UTF-8, and invalid UTF-8.
+	repl_sb: strings.Builder
+	strings.builder_init(&repl_sb, context.allocator)
+	defer strings.builder_destroy(&repl_sb)
+	for _ in 0 ..< 120 {
+		strings.write_string(&repl_sb, "0123456789")
+	}
+	strings.write_string(&repl_sb, "\"\\\t\n\x01")
+	strings.write_string(&repl_sb, "α😀")
+	strings.write_byte(&repl_sb, 0xFF)
+	strings.write_byte(&repl_sb, 0xED)
+	strings.write_byte(&repl_sb, 0xA0)
+	strings.write_byte(&repl_sb, 0x80)
+	strings.write_string(&repl_sb, "_TAIL_END")
+	long_repl := strings.to_string(repl_sb)
+
+	labels: [12]Diag_Label
+	for i in 0 ..< len(labels) {
+		labels[i] = Diag_Label{
+			text      = "related_label_entry",
+			span      = span.from_bounds(u32(10 + i * 20), u32(15 + i * 20)),
+			source_id = 0,
+			kind      = .Related,
+		}
+	}
+
+	edits := [2]Fix_Edit{
+		{replacement = "prefix_edit", span = span.empty_at(target_start)},
+		{replacement = long_repl, span = span.from_bounds(target_start, target_end)},
+	}
+
+	d := Diagnostic{
+		span     = span.from_bounds(target_start, target_end),
+		code     = DIAG_P_EXPECTED_TOKEN,
+		severity = .Error,
+		flags    = {.Fatal},
+		tag      = "buffer_overflow_boundary_test",
+		expected = "expected_clean_ascii_token",
+		found    = "found_token_with_\"quote\"_and_\\slash",
+		hint     = long_hint,
+		labels   = labels[:],
+	}
+	diag_set_fixes(&d, edits[:], .Safe)
+
+	// 1. Compact format with snippet (> 4 KiB total -> multiple 1024-byte flushes).
+	bc: strings.Builder
+	strings.builder_init(&bc, context.allocator)
+	defer strings.builder_destroy(&bc)
+	ferr := format_compact(strings.to_writer(&bc), &d, &sf, {include_snippet = true})
+	testing.expect_value(t, ferr, io.Error.None)
+	compact_out := strings.to_string(bc)
+	testing.expect(t, len(compact_out) > 4096, "compact output must exceed 4x buffer capacity")
+
+	compact_lines := strings.split_lines(strings.trim_right(compact_out, "\n"), context.allocator)
+	defer delete(compact_lines)
+	testing.expect_value(t, len(compact_lines), 3)
+	testing.expect(t, strings.has_prefix(compact_lines[0], long_path), "compact line must start with full long path")
+	testing.expect(t, strings.contains(compact_lines[0], `E![P1002] buffer_overflow_boundary_test`), "header must remain intact")
+	testing.expect(t, strings.contains(compact_lines[0], `hint="hint\"\\chunk\n`), "escaped hint must remain intact")
+	testing.expect(t, strings.contains(compact_lines[0], `rel=related_label_entry@`), "labels must remain intact")
+	testing.expect(t, strings.has_suffix(compact_lines[0], `_TAIL_END"`), "fix tail must not be truncated")
+	testing.expect(t, strings.has_prefix(compact_lines[1], "  const aaaa"), "snippet source line must be trimmed and intact")
+	testing.expect(t, strings.contains(compact_lines[2], "^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"), "snippet caret line must have exact 60-col underline")
+
+	// 2. JSONL format (> 3 KiB single line -> multiple 1024-byte flushes) + strict RFC 8259 round-trip.
+	bj: strings.Builder
+	strings.builder_init(&bj, context.allocator)
+	defer strings.builder_destroy(&bj)
+	ferr = format_jsonl(strings.to_writer(&bj), &d, &sf)
+	testing.expect_value(t, ferr, io.Error.None)
+	jsonl_out := strings.to_string(bj)
+	testing.expect(t, len(jsonl_out) > 3072, "JSONL output must exceed 3x buffer capacity")
+	testing.expect(t, strings.has_suffix(jsonl_out, "\n"), "JSONL must end with newline")
+
+	trimmed_json := strings.trim_right(jsonl_out, "\n")
+	testing.expect(t, !strings.contains_rune(trimmed_json, '\n'), "JSONL record must be a single line")
+
+	val, parse_err := json.parse_string(trimmed_json, spec = .JSON, parse_integers = true, allocator = context.allocator)
+	testing.expect_value(t, parse_err, json.Error.None)
+	defer json.destroy_value(val, context.allocator)
+
+	obj := val.(json.Object)
+	testing.expect_value(t, obj["f"].(json.String), long_path)
+	testing.expect_value(t, obj["c"].(json.String), "P1002")
+	testing.expect_value(t, obj["t"].(json.String), "buffer_overflow_boundary_test")
+	testing.expect_value(t, obj["exp"].(json.String), d.expected)
+	testing.expect_value(t, obj["got"].(json.String), d.found)
+	testing.expect_value(t, obj["hint"].(json.String), long_hint)
+	testing.expect_value(t, len(obj["rel"].(json.Array)), len(labels))
+
+	fix_obj := obj["fix"].(json.Object)
+	fix_edits := fix_obj["e"].(json.Array)
+	testing.expect_value(t, len(fix_edits), 2)
+	second_edit := fix_edits[1].(json.Array)
+	decoded_repl := second_edit[2].(json.String)
+	testing.expect(t, strings.has_prefix(decoded_repl, "0123456789"), "decoded long replacement prefix must match")
+	testing.expect(t, strings.contains(decoded_repl, "\"\\\t\n\x01α😀\uFFFD\uFFFD\uFFFD\uFFFD_TAIL_END"), "decoded long replacement escapes and U+FFFD must match")
+}
+
+@(test)
+test_format_bag_multi_flush_and_u32_edge_values :: proc(t: ^testing.T) {
+	sf := make_test_source(t, 0, "nums.ts", "const x = 1;\n", source.descriptor_ts())
+	defer source.destroy(&sf)
+
+	// Cover every decimal digit width (1..10 digits) including 0, 9, 10, 99, 100, and near max(u32).
+	edge_spans := [?]span.Span{
+		span.from_bounds(0, 0),
+		span.from_bounds(0, 9),
+		span.from_bounds(9, 10),
+		span.from_bounds(10, 99),
+		span.from_bounds(99, 100),
+		span.from_bounds(100, 999),
+		span.from_bounds(999, 1000),
+		span.from_bounds(1000, 9999),
+		span.from_bounds(10000, 65535),
+		span.from_bounds(100000, 999999),
+		span.from_bounds(1000000, 12345678),
+		span.from_bounds(123456789, 4294967294),
+	}
+
+	bag: Diag_Bag
+	err := bag_init(&bag, {}, context.allocator)
+	testing.expect_value(t, err, runtime.Allocator_Error.None)
+	defer bag_destroy(&bag)
+
+	// Push 36 items (~3.5 KiB total) to force multiple flushes of the shared bag _Fmt_Buf.
+	for rep in 0 ..< 3 {
+		for sp_val, idx in edge_spans {
+			d := Diagnostic{
+				span     = sp_val,
+				code     = Diag_Code(u16(9000 + rep * 100 + idx)) if idx % 2 == 0 else DIAG_P_EXPECTED_TOKEN,
+				severity = .Error,
+				tag      = "u32_boundary_format_check",
+				expected = "token_a",
+				found    = "token_b",
+			}
+			bag_push(&bag, d)
+		}
+	}
+
+	// Format entire bag in one shared buffer vs individually, and require byte-for-byte identity.
+	bag_compact: strings.Builder
+	strings.builder_init(&bag_compact, context.allocator)
+	defer strings.builder_destroy(&bag_compact)
+	testing.expect_value(t, format_bag_compact(strings.to_writer(&bag_compact), &bag, &sf), io.Error.None)
+	testing.expect(t, strings.builder_len(bag_compact) > 2500, "bag compact output must span multiple 1 KiB flushes")
+
+	ind_compact: strings.Builder
+	strings.builder_init(&ind_compact, context.allocator)
+	defer strings.builder_destroy(&ind_compact)
+	for &item in bag.items {
+		testing.expect_value(t, format_compact(strings.to_writer(&ind_compact), &item, &sf), io.Error.None)
+	}
+	testing.expect_value(t, strings.to_string(bag_compact), strings.to_string(ind_compact))
+	testing.expect(t, strings.contains(strings.to_string(bag_compact), "at=123456789..4294967294"), "10-digit u32 offsets must format accurately")
+
+	bag_jsonl: strings.Builder
+	strings.builder_init(&bag_jsonl, context.allocator)
+	defer strings.builder_destroy(&bag_jsonl)
+	testing.expect_value(t, format_bag_jsonl(strings.to_writer(&bag_jsonl), &bag, &sf), io.Error.None)
+	testing.expect(t, strings.builder_len(bag_jsonl) > 3500, "bag JSONL output must span multiple 1 KiB flushes")
+
+	ind_jsonl: strings.Builder
+	strings.builder_init(&ind_jsonl, context.allocator)
+	defer strings.builder_destroy(&ind_jsonl)
+	for &item in bag.items {
+		testing.expect_value(t, format_jsonl(strings.to_writer(&ind_jsonl), &item, &sf), io.Error.None)
+	}
+	testing.expect_value(t, strings.to_string(bag_jsonl), strings.to_string(ind_jsonl))
+
+	// Parse every JSONL line strictly.
+	lines := strings.split_lines(strings.trim_right(strings.to_string(bag_jsonl), "\n"), context.allocator)
+	defer delete(lines)
+	testing.expect_value(t, len(lines), len(bag.items))
+	for line in lines {
+		val, perr := json.parse_string(line, spec = .JSON, parse_integers = true, allocator = context.allocator)
+		testing.expect_value(t, perr, json.Error.None)
+		json.destroy_value(val, context.allocator)
+	}
+}
+
+@(test)
+test_format_writer_error_propagation_and_zero_alloc :: proc(t: ^testing.T) {
+	Fail_Writer :: struct {
+		limit:   int,
+		written: int,
+		calls:   int,
+	}
+
+	fail_stream_proc :: proc(
+		stream_data: rawptr,
+		mode: io.Stream_Mode,
+		p: []byte,
+		offset: i64,
+		whence: io.Seek_From,
+	) -> (n: i64, err: io.Error) {
+		_ = offset
+		_ = whence
+		if mode != .Write {
+			return 0, .Empty
+		}
+		fw := (^Fail_Writer)(stream_data)
+		fw.calls += 1
+		if fw.written + len(p) > fw.limit {
+			return 0, .Short_Write
+		}
+		fw.written += len(p)
+		return i64(len(p)), .None
+	}
+
+	sf := make_test_source(t, 0, "err.ts", "const x = 1;\n", source.descriptor_ts())
+	defer source.destroy(&sf)
+
+	big_hint_buf: [1500]u8
+	for i in 0 ..< len(big_hint_buf) {
+		big_hint_buf[i] = 'h'
+	}
+	d := Diagnostic{
+		span     = span.from_bounds(6, 7),
+		code     = DIAG_P_UNEXPECTED_TOKEN,
+		severity = .Error,
+		tag      = "err_test",
+		expected = ";",
+		found    = "x",
+		hint     = string(big_hint_buf[:]),
+	}
+	diag_set_fix(&d, Fix_Edit{replacement = ";", span = span.empty_at(6)}, .Safe)
+
+	// Fail on first flush during compact & JSONL formatting.
+	fw1 := Fail_Writer{limit = 16}
+	w1 := io.Writer{data = &fw1, procedure = fail_stream_proc}
+	testing.expect_value(t, format_compact(w1, &d, &sf), io.Error.Short_Write)
+	testing.expect_value(t, fw1.calls, 1)
+
+	fw2 := Fail_Writer{limit = 16}
+	w2 := io.Writer{data = &fw2, procedure = fail_stream_proc}
+	testing.expect_value(t, format_jsonl(w2, &d, &sf), io.Error.Short_Write)
+	testing.expect_value(t, fw2.calls, 1)
+
+	// Prove zero heap allocations inside format_compact and format_jsonl using panic_allocator.
+	Sink :: struct {
+		buf: [4096]u8,
+		n:   int,
+	}
+	sink_proc :: proc(
+		stream_data: rawptr,
+		mode: io.Stream_Mode,
+		p: []byte,
+		offset: i64,
+		whence: io.Seek_From,
+	) -> (n: i64, err: io.Error) {
+		_ = offset
+		_ = whence
+		if mode != .Write {
+			return 0, .Empty
+		}
+		s := (^Sink)(stream_data)
+		if s.n + len(p) > len(s.buf) {
+			return 0, .Short_Write
+		}
+		copy(s.buf[s.n:], p)
+		s.n += len(p)
+		return i64(len(p)), .None
+	}
+
+	sink: Sink
+	sw := io.Writer{data = &sink, procedure = sink_proc}
+
+	prev_alloc := context.allocator
+	context.allocator = runtime.panic_allocator()
+	defer context.allocator = prev_alloc
+
+	testing.expect_value(t, format_compact(sw, &d, &sf, {include_snippet = true}), io.Error.None)
+	testing.expect(t, sink.n > 1500, "compact zero-alloc write must produce full output")
+
+	sink.n = 0
+	testing.expect_value(t, format_jsonl(sw, &d, &sf), io.Error.None)
+	testing.expect(t, sink.n > 1500, "jsonl zero-alloc write must produce full output")
+}

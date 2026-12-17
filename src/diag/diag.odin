@@ -3,7 +3,6 @@ package diag
 
 import "core:io"
 import "core:mem"
-import "core:strconv"
 import "core:strings"
 import "mimir:source"
 import sp "mimir:span"
@@ -152,34 +151,21 @@ FIX_ALL_FLAGS :: Diag_Flags{
 	.Fix_Dangerous,
 }
 
+@(private = "file")
+@(rodata)
+CODE_PREFIXES := [9]u8{'L', 'P', 'S', 'T', 'R', 'H', 'F', 'M', 'C'}
+
 // Return ASCII domain prefix byte for code (0 for DIAG_NONE).
 @(require_results)
 code_prefix :: #force_inline proc "contextless" (code: Diag_Code) -> u8 {
 	if code == DIAG_NONE {
 		return 0
 	}
-	switch u16(code) / 1000 {
-	case 0:
-		return 'L'
-	case 1:
-		return 'P'
-	case 2:
-		return 'S'
-	case 3:
-		return 'T'
-	case 4:
-		return 'R'
-	case 5:
-		return 'H'
-	case 6:
-		return 'F'
-	case 7:
-		return 'M'
-	case 8:
-		return 'C'
-	case:
-		return 'X'
+	d := u16(code) / 1000
+	if d < 9 {
+		return CODE_PREFIXES[d]
 	}
+	return 'X'
 }
 
 // Write canonical code representation to w ("%c%04d" for < 9000, "X%d" for >= 9000; empty for DIAG_NONE).
@@ -202,12 +188,17 @@ code_write :: proc(w: io.Writer, code: Diag_Code) -> io.Error {
 		return err
 	}
 
-	if err := io.write_byte(w, prefix); err != .None {
-		return err
+	buf: [6]u8 = ---
+	pos := 6
+	v := raw
+	for v > 0 {
+		pos -= 1
+		buf[pos] = u8('0' + v % 10)
+		v /= 10
 	}
-	num_buf: [8]u8
-	num_str, _ := strconv.write_uint(num_buf[:], u64(raw), 10)
-	_, err := io.write_string(w, num_str)
+	pos -= 1
+	buf[pos] = prefix
+	_, err := io.write(w, buf[pos:])
 	return err
 }
 

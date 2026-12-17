@@ -4,6 +4,7 @@ package str
 import "base:intrinsics"
 import "core:io"
 import "core:mem"
+import "core:simd"
 import "core:unicode/utf8"
 
 // Canonical WTF-8 string representing ECMAScript UTF-16 code-unit sequences.
@@ -69,14 +70,8 @@ js_builder_push_str :: proc(b: ^JS_String_Builder, s: string) -> mem.Allocator_E
 	if err := _flush_pending_lead(b); err != nil {
 		return err
 	}
-	if !b.non_ascii {
-		raw := transmute([]u8)s
-		for c in raw {
-			if c >= 0x80 {
-				b.non_ascii = true
-				break
-			}
-		}
+	if !b.non_ascii && _bytes_has_non_ascii(transmute([]u8)s) {
+		b.non_ascii = true
 	}
 	_, err := append(&b.buf, s)
 	return err
@@ -188,13 +183,8 @@ js_builder_push_js_str :: proc(b: ^JS_String_Builder, s: JS_String) -> mem.Alloc
 		if err != nil {
 			return err
 		}
-		if !b.non_ascii {
-			for c in body {
-				if c >= 0x80 {
-					b.non_ascii = true
-					break
-				}
-			}
+		if !b.non_ascii && _bytes_has_non_ascii(body) {
+			b.non_ascii = true
 		}
 		if !b.has_lone_surrogate && _bytes_have_lone_surrogate(body) {
 			b.has_lone_surrogate = true
@@ -269,29 +259,38 @@ js_str_len_utf16 :: proc "contextless" (s: JS_String) -> u32 {
 	i := 0
 	units: u32 = 0
 
-	for i + 8 <= n {
-		w := intrinsics.unaligned_load((^u64)(&raw[i]))
-		if (w & 0x8080_8080_8080_8080) != 0 {
-			break
+	lead_thresh := simd.i8x16(-64)
+	four_byte_thresh := simd.u8x16(0xF0)
+	ones := simd.u8x16(1)
+
+	for i + 16 <= n {
+		chunk := intrinsics.unaligned_load((^simd.u8x16)(raw_data(raw[i:])))
+		if intrinsics.likely(simd.reduce_max(chunk) < 0x80) {
+			units += 16
+		} else {
+			is_lead := simd.lanes_ge(transmute(simd.i8x16)chunk, lead_thresh)
+			is_4b := simd.lanes_ge(chunk, four_byte_thresh)
+			counts := simd.add(simd.bit_and(is_lead, ones), simd.bit_and(is_4b, ones))
+			units += u32(simd.reduce_add_ordered(counts))
 		}
-		units += 8
-		i += 8
+		i += 16
 	}
 
-	for i < n {
+	if i + 8 <= n {
+		w := intrinsics.unaligned_load((^u64)(raw_data(raw[i:])))
+		if (w & 0x8080_8080_8080_8080) == 0 {
+			units += 8
+			i += 8
+		}
+	}
+
+	for ; i < n; i += 1 {
 		b := raw[i]
-		if b < 0x80 {
+		if i8(b) >= -64 {
 			units += 1
-			i += 1
-		} else if b < 0xE0 {
-			units += 1
-			i += 2
-		} else if b < 0xF0 {
-			units += 1
-			i += 3
-		} else {
-			units += 2
-			i += 4
+			if b >= 0xF0 {
+				units += 1
+			}
 		}
 	}
 
@@ -456,9 +455,55 @@ _combine_surrogates :: #force_inline proc "contextless" (lead, trail: u16) -> ru
 }
 
 @(private = "file", require_results)
+_bytes_has_non_ascii :: #force_inline proc "contextless" (raw: []u8) -> bool {
+	n := len(raw)
+	i := 0
+	for i + 16 <= n {
+		chunk := intrinsics.unaligned_load((^simd.u8x16)(raw_data(raw[i:])))
+		if simd.reduce_max(chunk) >= 0x80 {
+			return true
+		}
+		i += 16
+	}
+	if i + 8 <= n {
+		w := intrinsics.unaligned_load((^u64)(raw_data(raw[i:])))
+		if (w & 0x8080_8080_8080_8080) != 0 {
+			return true
+		}
+		i += 8
+	}
+	for ; i < n; i += 1 {
+		if raw[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _bytes_have_lone_surrogate :: proc "contextless" (raw: []u8) -> bool {
 	n := len(raw)
-	for i := 0; i + 2 < n; i += 1 {
+	i := 0
+	ed_vec := simd.u8x16(0xED)
+
+	for i + 16 <= n {
+		chunk := intrinsics.unaligned_load((^simd.u8x16)(raw_data(raw[i:])))
+		eq := simd.lanes_eq(chunk, ed_vec)
+		if intrinsics.unlikely(simd.reduce_or(eq) != 0) {
+			mask := transmute(u16)simd.extract_msbs(eq)
+			for mask != 0 {
+				bit := int(intrinsics.count_trailing_zeros(mask))
+				pos := i + bit
+				if pos + 2 < n && _is_surrogate_bytes(raw[pos], raw[pos + 1], raw[pos + 2]) {
+					return true
+				}
+				mask &= mask - 1
+			}
+		}
+		i += 16
+	}
+
+	for ; i + 2 < n; i += 1 {
 		if raw[i] == 0xED && _is_surrogate_bytes(raw[i], raw[i + 1], raw[i + 2]) {
 			return true
 		}

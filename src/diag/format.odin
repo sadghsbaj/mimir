@@ -1,8 +1,8 @@
 #+vet explicit-allocators
 package diag
 
+import "base:intrinsics"
 import "core:io"
-import "core:strconv"
 import "core:unicode/utf8"
 import "mimir:source"
 import "mimir:span"
@@ -24,7 +24,12 @@ format_compact :: proc(
 	if d == nil {
 		return .None
 	}
-	return format_compact_impl(w, d, sf, nil, opts)
+	fb: _Fmt_Buf = ---
+	fb.w = w
+	fb.n = 0
+	fb.err = .None
+	format_compact_impl(&fb, d, sf, nil, opts)
+	return _buf_flush(&fb)
 }
 
 // Format a single Diagnostic using a multi-file source table for primary and cross-file label resolution.
@@ -39,7 +44,12 @@ format_compact_multi :: proc(
 		return .None
 	}
 	primary_sf := lookup_source(sources, d.source_id)
-	return format_compact_impl(w, d, primary_sf, sources, opts)
+	fb: _Fmt_Buf = ---
+	fb.w = w
+	fb.n = 0
+	fb.err = .None
+	format_compact_impl(&fb, d, primary_sf, sources, opts)
+	return _buf_flush(&fb)
 }
 
 // Format all diagnostics in bag against a single optional Source_File.
@@ -50,15 +60,20 @@ format_bag_compact :: proc(
 	sf: ^source.Source_File = nil,
 	opts: Format_Options = {},
 ) -> io.Error {
-	if bag == nil {
+	if bag == nil || len(bag.items) == 0 {
 		return .None
 	}
+	fb: _Fmt_Buf = ---
+	fb.w = w
+	fb.n = 0
+	fb.err = .None
 	for &d in bag.items {
-		if err := format_compact_impl(w, &d, sf, nil, opts); err != .None {
-			return err
+		format_compact_impl(&fb, &d, sf, nil, opts)
+		if intrinsics.unlikely(fb.err != .None) {
+			return fb.err
 		}
 	}
-	return .None
+	return _buf_flush(&fb)
 }
 
 // Format all diagnostics in bag with multi-file Source_Id resolution.
@@ -69,16 +84,21 @@ format_bag_compact_multi :: proc(
 	sources: []source.Source_File,
 	opts: Format_Options = {},
 ) -> io.Error {
-	if bag == nil {
+	if bag == nil || len(bag.items) == 0 {
 		return .None
 	}
+	fb: _Fmt_Buf = ---
+	fb.w = w
+	fb.n = 0
+	fb.err = .None
 	for &d in bag.items {
 		primary_sf := lookup_source(sources, d.source_id)
-		if err := format_compact_impl(w, &d, primary_sf, sources, opts); err != .None {
-			return err
+		format_compact_impl(&fb, &d, primary_sf, sources, opts)
+		if intrinsics.unlikely(fb.err != .None) {
+			return fb.err
 		}
 	}
-	return .None
+	return _buf_flush(&fb)
 }
 
 // Format a single Diagnostic as a strict RFC 8259 minified JSONL record ('\n'-terminated).
@@ -92,7 +112,12 @@ format_jsonl :: proc(
 	if d == nil {
 		return .None
 	}
-	return format_jsonl_impl(w, d, sf, nil, opts)
+	fb: _Fmt_Buf = ---
+	fb.w = w
+	fb.n = 0
+	fb.err = .None
+	format_jsonl_impl(&fb, d, sf, nil, opts)
+	return _buf_flush(&fb)
 }
 
 // Format a single Diagnostic as strict RFC 8259 minified JSONL using a multi-file source table.
@@ -107,7 +132,12 @@ format_jsonl_multi :: proc(
 		return .None
 	}
 	primary_sf := lookup_source(sources, d.source_id)
-	return format_jsonl_impl(w, d, primary_sf, sources, opts)
+	fb: _Fmt_Buf = ---
+	fb.w = w
+	fb.n = 0
+	fb.err = .None
+	format_jsonl_impl(&fb, d, primary_sf, sources, opts)
+	return _buf_flush(&fb)
 }
 
 // Format all diagnostics in bag as strict RFC 8259 minified JSONL against a single optional Source_File.
@@ -118,15 +148,20 @@ format_bag_jsonl :: proc(
 	sf: ^source.Source_File = nil,
 	opts: Format_Options = {},
 ) -> io.Error {
-	if bag == nil {
+	if bag == nil || len(bag.items) == 0 {
 		return .None
 	}
+	fb: _Fmt_Buf = ---
+	fb.w = w
+	fb.n = 0
+	fb.err = .None
 	for &d in bag.items {
-		if err := format_jsonl_impl(w, &d, sf, nil, opts); err != .None {
-			return err
+		format_jsonl_impl(&fb, &d, sf, nil, opts)
+		if intrinsics.unlikely(fb.err != .None) {
+			return fb.err
 		}
 	}
-	return .None
+	return _buf_flush(&fb)
 }
 
 // Format all diagnostics in bag as strict RFC 8259 minified JSONL with multi-file Source_Id resolution.
@@ -137,16 +172,231 @@ format_bag_jsonl_multi :: proc(
 	sources: []source.Source_File,
 	opts: Format_Options = {},
 ) -> io.Error {
-	if bag == nil {
+	if bag == nil || len(bag.items) == 0 {
 		return .None
 	}
+	fb: _Fmt_Buf = ---
+	fb.w = w
+	fb.n = 0
+	fb.err = .None
 	for &d in bag.items {
 		primary_sf := lookup_source(sources, d.source_id)
-		if err := format_jsonl_impl(w, &d, primary_sf, sources, opts); err != .None {
+		format_jsonl_impl(&fb, &d, primary_sf, sources, opts)
+		if intrinsics.unlikely(fb.err != .None) {
+			return fb.err
+		}
+	}
+	return _buf_flush(&fb)
+}
+
+// --- Zero-allocation stack-buffered writer ---
+
+@(private = "file")
+_FMT_BUF_CAP :: 1024
+
+@(private = "file")
+_Fmt_Buf :: struct {
+	w:   io.Writer,
+	buf: [_FMT_BUF_CAP]u8,
+	n:   int,
+	err: io.Error,
+}
+
+@(private = "file")
+_buf_flush :: proc(fb: ^_Fmt_Buf) -> io.Error {
+	if intrinsics.unlikely(fb.err != .None) {
+		fb.n = 0
+		return fb.err
+	}
+	if fb.n > 0 {
+		_, err := io.write(fb.w, fb.buf[:fb.n])
+		fb.n = 0
+		if intrinsics.unlikely(err != .None) {
+			fb.err = err
 			return err
 		}
 	}
 	return .None
+}
+
+@(private = "file")
+_buf_reserve :: #force_inline proc(fb: ^_Fmt_Buf, need: int) -> bool {
+	if intrinsics.likely(fb.n + need <= _FMT_BUF_CAP) {
+		return true
+	}
+	return _buf_flush(fb) == .None
+}
+
+@(private = "file")
+_buf_byte :: #force_inline proc(fb: ^_Fmt_Buf, b: u8) {
+	if intrinsics.unlikely(fb.n >= _FMT_BUF_CAP) {
+		if _buf_flush(fb) != .None {
+			return
+		}
+	}
+	#no_bounds_check fb.buf[fb.n] = b
+	fb.n += 1
+}
+
+@(private = "file")
+_buf_bytes_slow :: proc(fb: ^_Fmt_Buf, p: []u8) {
+	if _buf_flush(fb) != .None {
+		return
+	}
+	if len(p) >= _FMT_BUF_CAP {
+		_, err := io.write(fb.w, p)
+		if err != .None {
+			fb.err = err
+		}
+		return
+	}
+	intrinsics.mem_copy_non_overlapping(&fb.buf[0], raw_data(p), len(p))
+	fb.n = len(p)
+}
+
+@(private = "file")
+_buf_bytes :: #force_inline proc(#no_alias fb: ^_Fmt_Buf, #no_alias p: []u8) {
+	plen := len(p)
+	if plen == 0 {
+		return
+	}
+	if intrinsics.likely(fb.n + plen <= _FMT_BUF_CAP) {
+		intrinsics.mem_copy_non_overlapping(&fb.buf[fb.n], raw_data(p), plen)
+		fb.n += plen
+		return
+	}
+	_buf_bytes_slow(fb, p)
+}
+
+@(private = "file")
+_buf_str :: #force_inline proc(#no_alias fb: ^_Fmt_Buf, s: string) {
+	_buf_bytes(fb, transmute([]u8)s)
+}
+
+@(private = "file")
+_buf_repeat :: proc(fb: ^_Fmt_Buf, ch: u8, count: int) {
+	rem := count
+	for rem > 0 {
+		avail := _FMT_BUF_CAP - fb.n
+		if avail == 0 {
+			if _buf_flush(fb) != .None {
+				return
+			}
+			avail = _FMT_BUF_CAP
+		}
+		chunk := min(rem, avail)
+		base := fb.n
+		for k in 0 ..< chunk {
+			fb.buf[base + k] = ch
+		}
+		fb.n = base + chunk
+		rem -= chunk
+	}
+}
+
+@(private = "file")
+@(rodata)
+_DIGIT_PAIRS := [200]u8{
+	'0', '0', '0', '1', '0', '2', '0', '3', '0', '4', '0', '5', '0', '6', '0', '7', '0', '8', '0', '9',
+	'1', '0', '1', '1', '1', '2', '1', '3', '1', '4', '1', '5', '1', '6', '1', '7', '1', '8', '1', '9',
+	'2', '0', '2', '1', '2', '2', '2', '3', '2', '4', '2', '5', '2', '6', '2', '7', '2', '8', '2', '9',
+	'3', '0', '3', '1', '3', '2', '3', '3', '3', '4', '3', '5', '3', '6', '3', '7', '3', '8', '3', '9',
+	'4', '0', '4', '1', '4', '2', '4', '3', '4', '4', '4', '5', '4', '6', '4', '7', '4', '8', '4', '9',
+	'5', '0', '5', '1', '5', '2', '5', '3', '5', '4', '5', '5', '5', '6', '5', '7', '5', '8', '5', '9',
+	'6', '0', '6', '1', '6', '2', '6', '3', '6', '4', '6', '5', '6', '6', '6', '7', '6', '8', '6', '9',
+	'7', '0', '7', '1', '7', '2', '7', '3', '7', '4', '7', '5', '7', '6', '7', '7', '7', '8', '7', '9',
+	'8', '0', '8', '1', '8', '2', '8', '3', '8', '4', '8', '5', '8', '6', '8', '7', '8', '8', '8', '9',
+	'9', '0', '9', '1', '9', '2', '9', '3', '9', '4', '9', '5', '9', '6', '9', '7', '9', '8', '9', '9',
+}
+
+@(private = "file")
+_put_u32_large :: proc "contextless" (dst: ^[_FMT_BUF_CAP]u8, n: int, val: u32) -> int {
+	tmp: [10]u8 = ---
+	pos := 10
+	v := val
+	for v >= 100 {
+		q := v / 100
+		rem := (v - q * 100) * 2
+		v = q
+		pos -= 2
+		tmp[pos] = _DIGIT_PAIRS[rem]
+		tmp[pos + 1] = _DIGIT_PAIRS[rem + 1]
+	}
+	if v >= 10 {
+		idx := v * 2
+		pos -= 2
+		tmp[pos] = _DIGIT_PAIRS[idx]
+		tmp[pos + 1] = _DIGIT_PAIRS[idx + 1]
+	} else {
+		pos -= 1
+		tmp[pos] = u8('0' + v)
+	}
+	count := 10 - pos
+	for k in 0 ..< count {
+		dst[n + k] = tmp[pos + k]
+	}
+	return n + count
+}
+
+// Caller must guarantee n >= 0 && n + 10 <= _FMT_BUF_CAP.
+@(private = "file")
+_put_u32_unchecked :: #force_inline proc "contextless" (dst: ^[_FMT_BUF_CAP]u8, n: int, val: u32) -> int {
+	#no_bounds_check {
+		if val < 10 {
+			dst[n] = u8('0' + val)
+			return n + 1
+		}
+		if val < 100 {
+			idx := val * 2
+			dst[n] = _DIGIT_PAIRS[idx]
+			dst[n + 1] = _DIGIT_PAIRS[idx + 1]
+			return n + 2
+		}
+	}
+	return _put_u32_large(dst, n, val)
+}
+
+@(private = "file")
+_buf_u32 :: #force_inline proc(fb: ^_Fmt_Buf, val: u32) {
+	if !_buf_reserve(fb, 10) {
+		return
+	}
+	fb.n = _put_u32_unchecked(&fb.buf, fb.n, val)
+}
+
+// Caller must guarantee n >= 0 && n + 6 <= _FMT_BUF_CAP.
+@(private = "file")
+_put_code_unchecked :: #force_inline proc "contextless" (dst: ^[_FMT_BUF_CAP]u8, n: int, code: Diag_Code) -> int {
+	if code == DIAG_NONE {
+		return n
+	}
+	prefix := code_prefix(code)
+	raw := u16(code)
+	if intrinsics.likely(raw < 9000) {
+		hi := raw / 100
+		lo := raw - hi * 100
+		#no_bounds_check {
+			dst[n] = prefix
+			dst[n + 1] = _DIGIT_PAIRS[hi * 2]
+			dst[n + 2] = _DIGIT_PAIRS[hi * 2 + 1]
+			dst[n + 3] = _DIGIT_PAIRS[lo * 2]
+			dst[n + 4] = _DIGIT_PAIRS[lo * 2 + 1]
+		}
+		return n + 5
+	}
+	#no_bounds_check dst[n] = prefix
+	return _put_u32_unchecked(dst, n + 1, u32(raw))
+}
+
+@(private = "file")
+_buf_code :: #force_inline proc(fb: ^_Fmt_Buf, code: Diag_Code) {
+	if code == DIAG_NONE {
+		return
+	}
+	if !_buf_reserve(fb, 11) {
+		return
+	}
+	fb.n = _put_code_unchecked(&fb.buf, fb.n, code)
 }
 
 // --- Internal formatting implementation ---
@@ -161,164 +411,116 @@ Span_Loc :: struct {
 
 @(private = "file")
 format_compact_impl :: proc(
-	w: io.Writer,
-	d: ^Diagnostic,
-	primary_sf: ^source.Source_File,
+	#no_alias fb: ^_Fmt_Buf,
+	#no_alias d: ^Diagnostic,
+	#no_alias primary_sf: ^source.Source_File,
 	sources: []source.Source_File,
 	opts: Format_Options,
-) -> io.Error {
+) {
 	// 1. path:line:col[-line:col]
 	if primary_sf != nil && len(primary_sf.path) > 0 {
-		if _, err := io.write_string(w, primary_sf.path); err != .None {
-			return err
-		}
-		if err := io.write_byte(w, ':'); err != .None {
-			return err
-		}
+		_buf_str(fb, primary_sf.path)
+		_buf_byte(fb, ':')
 	}
 
 	loc := resolve_span_loc(primary_sf, d.span, opts.col_encoding)
-	if err := write_compact_loc(w, loc); err != .None {
-		return err
-	}
+	write_compact_loc(fb, loc)
 
-	// 2. E[!][CODE]
-	if err := io.write_byte(w, ' '); err != .None {
-		return err
-	}
-	if err := io.write_byte(w, severity_char(d.severity)); err != .None {
-		return err
-	}
-	if .Fatal in d.flags {
-		if err := io.write_byte(w, '!'); err != .None {
-			return err
+	// 2. E[!][CODE] (max 11 bytes: " E![X65535]")
+	if _buf_reserve(fb, 12) {
+		n := fb.n
+		#no_bounds_check {
+			fb.buf[n] = ' '
+			fb.buf[n + 1] = severity_char(d.severity)
+			n += 2
+			if .Fatal in d.flags {
+				fb.buf[n] = '!'
+				n += 1
+			}
+			if d.code != DIAG_NONE {
+				fb.buf[n] = '['
+				n = _put_code_unchecked(&fb.buf, n + 1, d.code)
+				fb.buf[n] = ']'
+				n += 1
+			}
 		}
-	}
-	if d.code != DIAG_NONE {
-		if err := io.write_byte(w, '['); err != .None {
-			return err
-		}
-		if err := code_write(w, d.code); err != .None {
-			return err
-		}
-		if err := io.write_byte(w, ']'); err != .None {
-			return err
-		}
+		fb.n = n
 	}
 
 	// 3. tag
 	if len(d.tag) > 0 {
-		if err := io.write_byte(w, ' '); err != .None {
-			return err
-		}
-		if _, err := io.write_string(w, d.tag); err != .None {
-			return err
-		}
+		_buf_byte(fb, ' ')
+		_buf_str(fb, d.tag)
 	}
 
 	// 4. [exp="..."]
 	if len(d.expected) > 0 {
-		if _, err := io.write_string(w, ` exp="`); err != .None {
-			return err
-		}
-		if err := write_compact_escaped(w, d.expected); err != .None {
-			return err
-		}
-		if err := io.write_byte(w, '"'); err != .None {
-			return err
-		}
+		_buf_str(fb, ` exp="`)
+		write_compact_escaped(fb, d.expected)
+		_buf_byte(fb, '"')
 	}
 
 	// 5. [got="..."]
 	if len(d.found) > 0 {
-		if _, err := io.write_string(w, ` got="`); err != .None {
-			return err
-		}
-		if err := write_compact_escaped(w, d.found); err != .None {
-			return err
-		}
-		if err := io.write_byte(w, '"'); err != .None {
-			return err
-		}
+		_buf_str(fb, ` got="`)
+		write_compact_escaped(fb, d.found)
+		_buf_byte(fb, '"')
 	}
 
-	// 6. at=start..end
+	// 6. at=start..end (max 26 bytes: " at=4294967295..4294967295")
 	at_start, at_end := safe_span_bounds(d.span)
-	if _, err := io.write_string(w, " at="); err != .None {
-		return err
-	}
-	if err := write_u32(w, at_start); err != .None {
-		return err
-	}
-	if _, err := io.write_string(w, ".."); err != .None {
-		return err
-	}
-	if err := write_u32(w, at_end); err != .None {
-		return err
+	if _buf_reserve(fb, 26) {
+		n := fb.n
+		#no_bounds_check {
+			fb.buf[n] = ' '
+			fb.buf[n + 1] = 'a'
+			fb.buf[n + 2] = 't'
+			fb.buf[n + 3] = '='
+			n = _put_u32_unchecked(&fb.buf, n + 4, at_start)
+			fb.buf[n] = '.'
+			fb.buf[n + 1] = '.'
+			n = _put_u32_unchecked(&fb.buf, n + 2, at_end)
+		}
+		fb.n = n
 	}
 
 	// 7. [hint="..."]
 	if len(d.hint) > 0 {
-		if _, err := io.write_string(w, ` hint="`); err != .None {
-			return err
-		}
-		if err := write_compact_escaped(w, d.hint); err != .None {
-			return err
-		}
-		if err := io.write_byte(w, '"'); err != .None {
-			return err
-		}
+		_buf_str(fb, ` hint="`)
+		write_compact_escaped(fb, d.hint)
+		_buf_byte(fb, '"')
 	}
 
 	// 8. [rel=name@[path:]line:col[-line:col](s..e),...]
 	if len(d.labels) > 0 {
-		if _, err := io.write_string(w, " rel="); err != .None {
-			return err
-		}
+		_buf_str(fb, " rel=")
 		for lbl, i in d.labels {
 			if i > 0 {
-				if err := io.write_byte(w, ','); err != .None {
-					return err
-				}
+				_buf_byte(fb, ',')
 			}
 			name := lbl.text if len(lbl.text) > 0 else label_kind_name(lbl.kind)
-			if _, err := io.write_string(w, name); err != .None {
-				return err
-			}
-			if err := io.write_byte(w, '@'); err != .None {
-				return err
-			}
+			_buf_str(fb, name)
+			_buf_byte(fb, '@')
 
 			lbl_sf, cross_file := resolve_label_source(lbl, d.source_id, primary_sf, sources)
 			if cross_file && lbl_sf != nil && len(lbl_sf.path) > 0 {
-				if _, err := io.write_string(w, lbl_sf.path); err != .None {
-					return err
-				}
-				if err := io.write_byte(w, ':'); err != .None {
-					return err
-				}
+				_buf_str(fb, lbl_sf.path)
+				_buf_byte(fb, ':')
 			}
 
 			lbl_loc := resolve_span_loc(lbl_sf, lbl.span, opts.col_encoding)
-			if err := write_compact_loc(w, lbl_loc); err != .None {
-				return err
-			}
+			write_compact_loc(fb, lbl_loc)
 
 			lbl_start, lbl_end := safe_span_bounds(lbl.span)
-			if err := io.write_byte(w, '('); err != .None {
-				return err
-			}
-			if err := write_u32(w, lbl_start); err != .None {
-				return err
-			}
-			if _, err := io.write_string(w, ".."); err != .None {
-				return err
-			}
-			if err := write_u32(w, lbl_end); err != .None {
-				return err
-			}
-			if err := io.write_byte(w, ')'); err != .None {
-				return err
+			if _buf_reserve(fb, 24) {
+				n := fb.n
+				fb.buf[n] = '('
+				n = _put_u32_unchecked(&fb.buf, n + 1, lbl_start)
+				fb.buf[n] = '.'
+				fb.buf[n + 1] = '.'
+				n = _put_u32_unchecked(&fb.buf, n + 2, lbl_end)
+				fb.buf[n] = ')'
+				fb.n = n + 1
 			}
 		}
 	}
@@ -329,212 +531,150 @@ format_compact_impl :: proc(
 		safety, _ := diag_fix_safety(d)
 		switch safety {
 		case .Safe:
-			if _, err := io.write_string(w, " fix="); err != .None {
-				return err
-			}
+			_buf_str(fb, " fix=")
 		case .Suggestion:
-			if _, err := io.write_string(w, " fix?="); err != .None {
-				return err
-			}
+			_buf_str(fb, " fix?=")
 		case .Dangerous:
-			if _, err := io.write_string(w, " fix!="); err != .None {
-				return err
-			}
+			_buf_str(fb, " fix!=")
 		}
 		for ed, i in edits {
-			if i > 0 {
-				if err := io.write_byte(w, ','); err != .None {
-					return err
-				}
-			}
 			ed_start, ed_end := safe_span_bounds(ed.span)
-			if err := write_u32(w, ed_start); err != .None {
-				return err
+			if _buf_reserve(fb, 25) {
+				n := fb.n
+				#no_bounds_check {
+					if i > 0 {
+						fb.buf[n] = ','
+						n += 1
+					}
+					n = _put_u32_unchecked(&fb.buf, n, ed_start)
+					fb.buf[n] = '.'
+					fb.buf[n + 1] = '.'
+					n = _put_u32_unchecked(&fb.buf, n + 2, ed_end)
+					fb.buf[n] = ':'
+					fb.buf[n + 1] = '"'
+				}
+				fb.n = n + 2
 			}
-			if _, err := io.write_string(w, ".."); err != .None {
-				return err
-			}
-			if err := write_u32(w, ed_end); err != .None {
-				return err
-			}
-			if _, err := io.write_string(w, `:"`); err != .None {
-				return err
-			}
-			if err := write_compact_escaped(w, ed.replacement); err != .None {
-				return err
-			}
-			if err := io.write_byte(w, '"'); err != .None {
-				return err
-			}
+			write_compact_escaped(fb, ed.replacement)
+			_buf_byte(fb, '"')
 		}
 	}
 
-	if err := io.write_byte(w, '\n'); err != .None {
-		return err
-	}
+	_buf_byte(fb, '\n')
 
 	// 10. Optional 1 trimmed source line + ^~~~ caret line (zero ASCII boxes, zero ANSI colors).
 	if opts.include_snippet && primary_sf != nil && !span.is_none(d.span) {
-		if err := write_snippet(w, primary_sf, d.span); err != .None {
-			return err
-		}
+		write_snippet(fb, primary_sf, d.span)
 	}
-
-	return .None
 }
 
 @(private = "file")
 format_jsonl_impl :: proc(
-	w: io.Writer,
-	d: ^Diagnostic,
-	primary_sf: ^source.Source_File,
+	#no_alias fb: ^_Fmt_Buf,
+	#no_alias d: ^Diagnostic,
+	#no_alias primary_sf: ^source.Source_File,
 	sources: []source.Source_File,
 	opts: Format_Options,
-) -> io.Error {
+) {
 	path := primary_sf.path if primary_sf != nil else ""
 	at_start, at_end := safe_span_bounds(d.span)
 	loc := resolve_span_loc(primary_sf, d.span, opts.col_encoding)
 
 	// Required keys in strict order: "f", "s", "c", "t", "at", "loc".
-	if _, err := io.write_string(w, `{"f":`); err != .None {
-		return err
-	}
-	if err := write_json_string(w, path); err != .None {
-		return err
-	}
+	_buf_str(fb, `{"f":`)
+	write_json_string(fb, path)
 
-	if _, err := io.write_string(w, `,"s":"`); err != .None {
-		return err
-	}
-	if err := io.write_byte(w, severity_char(d.severity)); err != .None {
-		return err
-	}
-	if _, err := io.write_string(w, `","c":"`); err != .None {
-		return err
-	}
-	if err := code_write(w, d.code); err != .None {
-		return err
-	}
-	if _, err := io.write_string(w, `","t":`); err != .None {
-		return err
-	}
-	if err := write_json_string(w, d.tag); err != .None {
-		return err
-	}
+	_buf_str(fb, `,"s":"`)
+	_buf_byte(fb, severity_char(d.severity))
+	_buf_str(fb, `","c":"`)
+	_buf_code(fb, d.code)
+	_buf_str(fb, `","t":`)
+	write_json_string(fb, d.tag)
 
-	if _, err := io.write_string(w, `,"at":[`); err != .None {
-		return err
-	}
-	if err := write_u32(w, at_start); err != .None {
-		return err
-	}
-	if err := io.write_byte(w, ','); err != .None {
-		return err
-	}
-	if err := write_u32(w, at_end); err != .None {
-		return err
-	}
-	if _, err := io.write_string(w, `],"loc":[`); err != .None {
-		return err
-	}
-	if err := write_json_loc(w, loc); err != .None {
-		return err
-	}
-	if err := io.write_byte(w, ']'); err != .None {
-		return err
+	// Max 81 bytes: `,"at":[4294967295,4294967295],"loc":[4294967295,4294967295,4294967295,4294967295]`
+	if _buf_reserve(fb, 84) {
+		_buf_str(fb, `,"at":[`)
+		#no_bounds_check {
+			n := _put_u32_unchecked(&fb.buf, fb.n, at_start)
+			fb.buf[n] = ','
+			n = _put_u32_unchecked(&fb.buf, n + 1, at_end)
+			fb.n = n
+		}
+		_buf_str(fb, `],"loc":[`)
+		#no_bounds_check {
+			n := _put_u32_unchecked(&fb.buf, fb.n, loc.start_line)
+			fb.buf[n] = ','
+			n = _put_u32_unchecked(&fb.buf, n + 1, loc.start_col)
+			fb.buf[n] = ','
+			n = _put_u32_unchecked(&fb.buf, n + 1, loc.end_line)
+			fb.buf[n] = ','
+			n = _put_u32_unchecked(&fb.buf, n + 1, loc.end_col)
+			fb.buf[n] = ']'
+			fb.n = n + 1
+		}
 	}
 
 	// Optional keys omitted when empty/false/nil.
 	if .Fatal in d.flags {
-		if _, err := io.write_string(w, `,"fatal":true`); err != .None {
-			return err
-		}
+		_buf_str(fb, `,"fatal":true`)
 	}
 
 	if len(d.expected) > 0 {
-		if _, err := io.write_string(w, `,"exp":`); err != .None {
-			return err
-		}
-		if err := write_json_string(w, d.expected); err != .None {
-			return err
-		}
+		_buf_str(fb, `,"exp":`)
+		write_json_string(fb, d.expected)
 	}
 
 	if len(d.found) > 0 {
-		if _, err := io.write_string(w, `,"got":`); err != .None {
-			return err
-		}
-		if err := write_json_string(w, d.found); err != .None {
-			return err
-		}
+		_buf_str(fb, `,"got":`)
+		write_json_string(fb, d.found)
 	}
 
 	if len(d.hint) > 0 {
-		if _, err := io.write_string(w, `,"hint":`); err != .None {
-			return err
-		}
-		if err := write_json_string(w, d.hint); err != .None {
-			return err
-		}
+		_buf_str(fb, `,"hint":`)
+		write_json_string(fb, d.hint)
 	}
 
 	if len(d.labels) > 0 {
-		if _, err := io.write_string(w, `,"rel":[`); err != .None {
-			return err
-		}
+		_buf_str(fb, `,"rel":[`)
 		for lbl, i in d.labels {
 			if i > 0 {
-				if err := io.write_byte(w, ','); err != .None {
-					return err
-				}
+				_buf_byte(fb, ',')
 			}
 			lbl_sf, cross_file := resolve_label_source(lbl, d.source_id, primary_sf, sources)
 			lbl_loc := resolve_span_loc(lbl_sf, lbl.span, opts.col_encoding)
 			lbl_start, lbl_end := safe_span_bounds(lbl.span)
 			name := lbl.text if len(lbl.text) > 0 else label_kind_name(lbl.kind)
 
-			if _, err := io.write_string(w, `{"t":`); err != .None {
-				return err
-			}
-			if err := write_json_string(w, name); err != .None {
-				return err
-			}
-			if _, err := io.write_string(w, `,"at":[`); err != .None {
-				return err
-			}
-			if err := write_u32(w, lbl_start); err != .None {
-				return err
-			}
-			if err := io.write_byte(w, ','); err != .None {
-				return err
-			}
-			if err := write_u32(w, lbl_end); err != .None {
-				return err
-			}
-			if _, err := io.write_string(w, `],"loc":[`); err != .None {
-				return err
-			}
-			if err := write_json_loc(w, lbl_loc); err != .None {
-				return err
-			}
-			if err := io.write_byte(w, ']'); err != .None {
-				return err
+			_buf_str(fb, `{"t":`)
+			write_json_string(fb, name)
+			if _buf_reserve(fb, 84) {
+				_buf_str(fb, `,"at":[`)
+				#no_bounds_check {
+					n := _put_u32_unchecked(&fb.buf, fb.n, lbl_start)
+					fb.buf[n] = ','
+					n = _put_u32_unchecked(&fb.buf, n + 1, lbl_end)
+					fb.n = n
+				}
+				_buf_str(fb, `],"loc":[`)
+				#no_bounds_check {
+					n := _put_u32_unchecked(&fb.buf, fb.n, lbl_loc.start_line)
+					fb.buf[n] = ','
+					n = _put_u32_unchecked(&fb.buf, n + 1, lbl_loc.start_col)
+					fb.buf[n] = ','
+					n = _put_u32_unchecked(&fb.buf, n + 1, lbl_loc.end_line)
+					fb.buf[n] = ','
+					n = _put_u32_unchecked(&fb.buf, n + 1, lbl_loc.end_col)
+					fb.buf[n] = ']'
+					fb.n = n + 1
+				}
 			}
 			if cross_file && lbl_sf != nil && len(lbl_sf.path) > 0 {
-				if _, err := io.write_string(w, `,"f":`); err != .None {
-					return err
-				}
-				if err := write_json_string(w, lbl_sf.path); err != .None {
-					return err
-				}
+				_buf_str(fb, `,"f":`)
+				write_json_string(fb, lbl_sf.path)
 			}
-			if err := io.write_byte(w, '}'); err != .None {
-				return err
-			}
+			_buf_byte(fb, '}')
 		}
-		if err := io.write_byte(w, ']'); err != .None {
-			return err
-		}
+		_buf_byte(fb, ']')
 	}
 
 	edits := diag_fix_edits(d)
@@ -549,53 +689,31 @@ format_jsonl_impl :: proc(
 		case .Dangerous:
 			safety_str = "danger"
 		}
-		if _, err := io.write_string(w, `,"fix":{"k":"`); err != .None {
-			return err
-		}
-		if _, err := io.write_string(w, safety_str); err != .None {
-			return err
-		}
-		if _, err := io.write_string(w, `","e":[`); err != .None {
-			return err
-		}
+		_buf_str(fb, `,"fix":{"k":"`)
+		_buf_str(fb, safety_str)
+		_buf_str(fb, `","e":[`)
 		for ed, i in edits {
-			if i > 0 {
-				if err := io.write_byte(w, ','); err != .None {
-					return err
-				}
-			}
 			ed_start, ed_end := safe_span_bounds(ed.span)
-			if err := io.write_byte(w, '['); err != .None {
-				return err
+			if _buf_reserve(fb, 24) {
+				n := fb.n
+				if i > 0 {
+					fb.buf[n] = ','
+					n += 1
+				}
+				fb.buf[n] = '['
+				n = _put_u32_unchecked(&fb.buf, n + 1, ed_start)
+				fb.buf[n] = ','
+				n = _put_u32_unchecked(&fb.buf, n + 1, ed_end)
+				fb.buf[n] = ','
+				fb.n = n + 1
 			}
-			if err := write_u32(w, ed_start); err != .None {
-				return err
-			}
-			if err := io.write_byte(w, ','); err != .None {
-				return err
-			}
-			if err := write_u32(w, ed_end); err != .None {
-				return err
-			}
-			if err := io.write_byte(w, ','); err != .None {
-				return err
-			}
-			if err := write_json_string(w, ed.replacement); err != .None {
-				return err
-			}
-			if err := io.write_byte(w, ']'); err != .None {
-				return err
-			}
+			write_json_string(fb, ed.replacement)
+			_buf_byte(fb, ']')
 		}
-		if _, err := io.write_string(w, "]}"); err != .None {
-			return err
-		}
+		_buf_str(fb, "]}")
 	}
 
-	if _, err := io.write_string(w, "}\n"); err != .None {
-		return err
-	}
-	return .None
+	_buf_str(fb, "}\n")
 }
 
 @(private = "file")
@@ -649,7 +767,22 @@ safe_span_bounds :: #force_inline proc "contextless" (s: span.Span) -> (u32, u32
 }
 
 @(private = "file")
-resolve_span_loc :: proc "contextless" (
+line_of_starts :: #force_inline proc "contextless" (line_starts: []u32, offset: u32) -> u32 {
+	lo: u32 = 0
+	hi := u32(len(line_starts))
+	for lo + 1 < hi {
+		mid := lo + (hi - lo) / 2
+		if line_starts[mid] <= offset {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+@(private = "file")
+resolve_span_loc :: #force_inline proc "contextless" (
 	sf: ^source.Source_File,
 	s: span.Span,
 	enc: source.Position_Encoding,
@@ -657,6 +790,53 @@ resolve_span_loc :: proc "contextless" (
 	if sf == nil || span.is_none(s) {
 		return {}
 	}
+
+	// Fast path: built ASCII Line_Index avoids duplicate binary searches on single-line spans
+	// and computes UTF-8 / UTF-16 / UTF-32 columns identically in O(1).
+	if intrinsics.likely(sf.line_index.built && sf.line_index.is_ascii && len(sf.line_index.line_starts) > 0) {
+		text_len := u32(len(sf.text))
+		local_start := host_to_local_clamped(sf, s.start)
+		if local_start > 0 && local_start < text_len && sf.text[local_start] == '\n' && sf.text[local_start - 1] == '\r' {
+			local_start -= 1
+		}
+
+		line_starts := sf.line_index.line_starts
+		start_line := line_of_starts(line_starts, local_start)
+		start_line_off := line_starts[start_line]
+		sl := start_line + 1
+		sc := (local_start - start_line_off) + 1
+		if s.end == s.start {
+			return Span_Loc{start_line = sl, start_col = sc, end_line = sl, end_col = sc}
+		}
+
+		local_end := host_to_local_clamped(sf, s.end)
+		if local_end > 0 && local_end < text_len && sf.text[local_end] == '\n' && sf.text[local_end - 1] == '\r' {
+			local_end -= 1
+		}
+
+		next_idx := int(start_line) + 1
+		if intrinsics.likely(local_end >= start_line_off && (next_idx >= len(line_starts) || local_end < line_starts[next_idx])) {
+			return Span_Loc{start_line = sl, start_col = sc, end_line = sl, end_col = (local_end - start_line_off) + 1}
+		}
+
+		end_line := line_of_starts(line_starts, local_end)
+		return Span_Loc{
+			start_line = sl,
+			start_col  = sc,
+			end_line   = end_line + 1,
+			end_col    = (local_end - line_starts[end_line]) + 1,
+		}
+	}
+
+	return resolve_span_loc_slow(sf, s, enc)
+}
+
+@(private = "file")
+resolve_span_loc_slow :: proc "contextless" (
+	sf: ^source.Source_File,
+	s: span.Span,
+	enc: source.Position_Encoding,
+) -> Span_Loc {
 	sl, sc := offset_to_1based(sf, s.start, enc)
 	if s.end == s.start {
 		return Span_Loc{start_line = sl, start_col = sc, end_line = sl, end_col = sc}
@@ -704,176 +884,189 @@ host_to_local_clamped :: #force_inline proc "contextless" (sf: ^source.Source_Fi
 }
 
 @(private = "file")
-write_compact_loc :: proc(w: io.Writer, loc: Span_Loc) -> io.Error {
-	if err := write_u32(w, loc.start_line); err != .None {
-		return err
+write_compact_loc :: #force_inline proc(fb: ^_Fmt_Buf, loc: Span_Loc) {
+	// Max 43 bytes: "4294967295:4294967295-4294967295:4294967295"
+	if !_buf_reserve(fb, 44) {
+		return
 	}
-	if err := io.write_byte(w, ':'); err != .None {
-		return err
+	#no_bounds_check {
+		n := _put_u32_unchecked(&fb.buf, fb.n, loc.start_line)
+		fb.buf[n] = ':'
+		n = _put_u32_unchecked(&fb.buf, n + 1, loc.start_col)
+		if loc.start_line != loc.end_line || loc.start_col != loc.end_col {
+			fb.buf[n] = '-'
+			n = _put_u32_unchecked(&fb.buf, n + 1, loc.end_line)
+			fb.buf[n] = ':'
+			n = _put_u32_unchecked(&fb.buf, n + 1, loc.end_col)
+		}
+		fb.n = n
 	}
-	if err := write_u32(w, loc.start_col); err != .None {
-		return err
-	}
-	if loc.start_line != loc.end_line || loc.start_col != loc.end_col {
-		if err := io.write_byte(w, '-'); err != .None {
-			return err
-		}
-		if err := write_u32(w, loc.end_line); err != .None {
-			return err
-		}
-		if err := io.write_byte(w, ':'); err != .None {
-			return err
-		}
-		if err := write_u32(w, loc.end_col); err != .None {
-			return err
-		}
-	}
-	return .None
 }
 
 @(private = "file")
-write_json_loc :: proc(w: io.Writer, loc: Span_Loc) -> io.Error {
-	if err := write_u32(w, loc.start_line); err != .None {
-		return err
-	}
-	if err := io.write_byte(w, ','); err != .None {
-		return err
-	}
-	if err := write_u32(w, loc.start_col); err != .None {
-		return err
-	}
-	if err := io.write_byte(w, ','); err != .None {
-		return err
-	}
-	if err := write_u32(w, loc.end_line); err != .None {
-		return err
-	}
-	if err := io.write_byte(w, ','); err != .None {
-		return err
-	}
-	return write_u32(w, loc.end_col)
-}
-
-@(private = "file")
-write_u32 :: proc(w: io.Writer, v: u32) -> io.Error {
-	buf: [16]u8
-	s, _ := strconv.write_uint(buf[:], u64(v), 10)
-	_, err := io.write_string(w, s)
-	return err
-}
-
-@(private = "file")
+@(rodata)
 HEX_UPPER := [16]u8{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'}
+
+// 1 = needs escape in compact quoted strings (< 0x20, '"', '\\').
+@(private = "file")
+@(rodata)
+_COMPACT_ESCAPE_LUT := [256]u8{
+	0x00 ..= 0x1F = 1,
+	'"'           = 1,
+	'\\'          = 1,
+}
+
+// 0 = safe printable ASCII, 1 = JSON ASCII escape (< 0x20, '"', '\\'), 2 = non-ASCII UTF-8 validation.
+@(private = "file")
+@(rodata)
+_JSON_SPECIAL_LUT := [256]u8{
+	0x00 ..= 0x1F = 1,
+	'"'           = 1,
+	'\\'          = 1,
+	0x80 ..= 0xFF = 2,
+}
 
 // Escape quoted compact-format string: \", \\, \n, \r, \t, \xHH for < 0x20.
 @(private = "file")
-write_compact_escaped :: proc(w: io.Writer, s: string) -> io.Error {
+write_compact_escaped :: #force_inline proc(#no_alias fb: ^_Fmt_Buf, s: string) {
 	bytes := transmute([]u8)s
-	run_start := 0
-	for i := 0; i < len(bytes); i += 1 {
-		b := bytes[i]
-		if b != '"' && b != '\\' && b >= 0x20 {
-			continue
-		}
-		if i > run_start {
-			if _, err := io.write(w, bytes[run_start:i]); err != .None {
-				return err
+	slen := len(bytes)
+	if intrinsics.likely(fb.n + slen <= _FMT_BUF_CAP) {
+		dst := fb.n
+		#no_bounds_check for i := 0; i < slen; i += 1 {
+			b := bytes[i]
+			if intrinsics.unlikely(_COMPACT_ESCAPE_LUT[b] != 0) {
+				fb.n = dst + i
+				write_compact_escaped_tail(fb, bytes[i:])
+				return
 			}
+			fb.buf[dst + i] = b
 		}
+		fb.n = dst + slen
+		return
+	}
+	write_compact_escaped_tail(fb, bytes)
+}
+
+@(private = "file")
+write_compact_escaped_tail :: proc(fb: ^_Fmt_Buf, bytes: []u8) {
+	n := len(bytes)
+	run_start := 0
+	i := 0
+	for i < n {
+		for i + 4 <= n &&
+			(_COMPACT_ESCAPE_LUT[bytes[i]] |
+				_COMPACT_ESCAPE_LUT[bytes[i + 1]] |
+				_COMPACT_ESCAPE_LUT[bytes[i + 2]] |
+				_COMPACT_ESCAPE_LUT[bytes[i + 3]]) == 0 {
+			i += 4
+		}
+		for i < n && _COMPACT_ESCAPE_LUT[bytes[i]] == 0 {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+
+		if i > run_start {
+			_buf_bytes(fb, bytes[run_start:i])
+		}
+		b := bytes[i]
 		switch b {
 		case '"':
-			if _, err := io.write_string(w, `\"`); err != .None {
-				return err
-			}
+			_buf_str(fb, `\"`)
 		case '\\':
-			if _, err := io.write_string(w, `\\`); err != .None {
-				return err
-			}
+			_buf_str(fb, `\\`)
 		case '\n':
-			if _, err := io.write_string(w, `\n`); err != .None {
-				return err
-			}
+			_buf_str(fb, `\n`)
 		case '\r':
-			if _, err := io.write_string(w, `\r`); err != .None {
-				return err
-			}
+			_buf_str(fb, `\r`)
 		case '\t':
-			if _, err := io.write_string(w, `\t`); err != .None {
-				return err
-			}
+			_buf_str(fb, `\t`)
 		case:
 			esc: [4]u8 = {'\\', 'x', HEX_UPPER[b >> 4], HEX_UPPER[b & 0x0F]}
-			if _, err := io.write(w, esc[:]); err != .None {
-				return err
-			}
+			_buf_bytes(fb, esc[:])
 		}
-		run_start = i + 1
+		i += 1
+		run_start = i
 	}
-	if run_start < len(bytes) {
-		if _, err := io.write(w, bytes[run_start:]); err != .None {
-			return err
-		}
+	if run_start < n {
+		_buf_bytes(fb, bytes[run_start:n])
 	}
-	return .None
 }
 
 // Write a strict RFC 8259 JSON string literal, replacing invalid UTF-8 bytes with \uFFFD.
 @(private = "file")
-write_json_string :: proc(w: io.Writer, s: string) -> io.Error {
-	if err := io.write_byte(w, '"'); err != .None {
-		return err
+write_json_string :: #force_inline proc(#no_alias fb: ^_Fmt_Buf, s: string) {
+	bytes := transmute([]u8)s
+	slen := len(bytes)
+	if intrinsics.likely(fb.n + slen + 2 <= _FMT_BUF_CAP) {
+		dst := fb.n
+		#no_bounds_check {
+			fb.buf[dst] = '"'
+			dst += 1
+			for i := 0; i < slen; i += 1 {
+				b := bytes[i]
+				if intrinsics.unlikely(_JSON_SPECIAL_LUT[b] != 0) {
+					fb.n = dst + i
+					write_json_string_tail(fb, s[i:])
+					return
+				}
+				fb.buf[dst + i] = b
+			}
+			fb.buf[dst + slen] = '"'
+		}
+		fb.n = dst + slen + 1
+		return
 	}
+	_buf_byte(fb, '"')
+	write_json_string_tail(fb, s)
+}
 
+@(private = "file")
+write_json_string_tail :: proc(fb: ^_Fmt_Buf, s: string) {
 	bytes := transmute([]u8)s
 	n := len(bytes)
 	run_start := 0
 	i := 0
 	for i < n {
+		for i + 4 <= n &&
+			(_JSON_SPECIAL_LUT[bytes[i]] |
+				_JSON_SPECIAL_LUT[bytes[i + 1]] |
+				_JSON_SPECIAL_LUT[bytes[i + 2]] |
+				_JSON_SPECIAL_LUT[bytes[i + 3]]) == 0 {
+			i += 4
+		}
+		for i < n && _JSON_SPECIAL_LUT[bytes[i]] == 0 {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+
 		b := bytes[i]
-		if b < 0x80 {
-			if b != '"' && b != '\\' && b >= 0x20 {
-				i += 1
-				continue
-			}
+		if _JSON_SPECIAL_LUT[b] == 1 {
 			if i > run_start {
-				if _, err := io.write(w, bytes[run_start:i]); err != .None {
-					return err
-				}
+				_buf_bytes(fb, bytes[run_start:i])
 			}
 			switch b {
 			case '"':
-				if _, err := io.write_string(w, `\"`); err != .None {
-					return err
-				}
+				_buf_str(fb, `\"`)
 			case '\\':
-				if _, err := io.write_string(w, `\\`); err != .None {
-					return err
-				}
+				_buf_str(fb, `\\`)
 			case '\b':
-				if _, err := io.write_string(w, `\b`); err != .None {
-					return err
-				}
+				_buf_str(fb, `\b`)
 			case '\f':
-				if _, err := io.write_string(w, `\f`); err != .None {
-					return err
-				}
+				_buf_str(fb, `\f`)
 			case '\n':
-				if _, err := io.write_string(w, `\n`); err != .None {
-					return err
-				}
+				_buf_str(fb, `\n`)
 			case '\r':
-				if _, err := io.write_string(w, `\r`); err != .None {
-					return err
-				}
+				_buf_str(fb, `\r`)
 			case '\t':
-				if _, err := io.write_string(w, `\t`); err != .None {
-					return err
-				}
+				_buf_str(fb, `\t`)
 			case:
 				esc: [6]u8 = {'\\', 'u', '0', '0', HEX_UPPER[b >> 4], HEX_UPPER[b & 0x0F]}
-				if _, err := io.write(w, esc[:]); err != .None {
-					return err
-				}
+				_buf_bytes(fb, esc[:])
 			}
 			i += 1
 			run_start = i
@@ -884,13 +1077,9 @@ write_json_string :: proc(w: io.Writer, s: string) -> io.Error {
 		r, size := utf8.decode_rune_in_string(s[i:])
 		if r == utf8.RUNE_ERROR && size == 1 {
 			if i > run_start {
-				if _, err := io.write(w, bytes[run_start:i]); err != .None {
-					return err
-				}
+				_buf_bytes(fb, bytes[run_start:i])
 			}
-			if _, err := io.write_string(w, `\uFFFD`); err != .None {
-				return err
-			}
+			_buf_str(fb, `\uFFFD`)
 			i += 1
 			run_start = i
 		} else {
@@ -899,19 +1088,17 @@ write_json_string :: proc(w: io.Writer, s: string) -> io.Error {
 	}
 
 	if run_start < n {
-		if _, err := io.write(w, bytes[run_start:n]); err != .None {
-			return err
-		}
+		_buf_bytes(fb, bytes[run_start:n])
 	}
 
-	return io.write_byte(w, '"')
+	_buf_byte(fb, '"')
 }
 
 // Write 1 trimmed source line + 1 '^~~~' caret line without ASCII boxes or ANSI colors.
 @(private = "file")
-write_snippet :: proc(w: io.Writer, sf: ^source.Source_File, s: span.Span) -> io.Error {
+write_snippet :: proc(fb: ^_Fmt_Buf, sf: ^source.Source_File, s: span.Span) {
 	if len(sf.text) == 0 {
-		return .None
+		return
 	}
 
 	local_start := host_to_local_clamped(sf, s.start)
@@ -955,18 +1142,22 @@ write_snippet :: proc(w: io.Writer, sf: ^source.Source_File, s: span.Span) -> io
 	trimmed := raw_line[lead:trail]
 
 	// Line 1: 2-space indent + trimmed source line (tabs normalized to single space for exact caret alignment).
-	if _, err := io.write_string(w, "  "); err != .None {
-		return err
-	}
-	for ch in transmute([]u8)trimmed {
-		out_b := u8(' ') if ch == '\t' else ch
-		if err := io.write_byte(w, out_b); err != .None {
-			return err
+	_buf_str(fb, "  ")
+	trimmed_bytes := transmute([]u8)trimmed
+	t_start := 0
+	for ch, ti in trimmed_bytes {
+		if ch == '\t' {
+			if ti > t_start {
+				_buf_bytes(fb, trimmed_bytes[t_start:ti])
+			}
+			_buf_byte(fb, ' ')
+			t_start = ti + 1
 		}
 	}
-	if err := io.write_byte(w, '\n'); err != .None {
-		return err
+	if t_start < len(trimmed_bytes) {
+		_buf_bytes(fb, trimmed_bytes[t_start:])
 	}
+	_buf_byte(fb, '\n')
 
 	// Line 2: 2-space indent + spaces + ^~~~ caret underline.
 	indent_cols := count_display_cols(raw_line[lead:span_rel_start])
@@ -975,23 +1166,11 @@ write_snippet :: proc(w: io.Writer, sf: ^source.Source_File, s: span.Span) -> io
 		caret_cols = 1
 	}
 
-	if _, err := io.write_string(w, "  "); err != .None {
-		return err
-	}
-	for _ in 0 ..< indent_cols {
-		if err := io.write_byte(w, ' '); err != .None {
-			return err
-		}
-	}
-	if err := io.write_byte(w, '^'); err != .None {
-		return err
-	}
-	for _ in 1 ..< caret_cols {
-		if err := io.write_byte(w, '~'); err != .None {
-			return err
-		}
-	}
-	return io.write_byte(w, '\n')
+	_buf_str(fb, "  ")
+	_buf_repeat(fb, ' ', indent_cols)
+	_buf_byte(fb, '^')
+	_buf_repeat(fb, '~', caret_cols - 1)
+	_buf_byte(fb, '\n')
 }
 
 @(private = "file")

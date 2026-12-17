@@ -742,3 +742,319 @@ test_text_edits_and_apply_edits :: proc(t: ^testing.T) {
 	_, err_dup := apply_edits(src, bad_dup_zero[:], context.allocator)
 	testing.expect_value(t, err_dup, Edit_Error(Edit_Validation_Error.Unsorted_Or_Overlapping))
 }
+
+// Pure scalar reference implementation of line_index_build for parity testing against SIMD paths.
+@(private = "file")
+scalar_ref_line_starts :: proc(
+	text: string,
+	mode: Line_Break_Mode,
+	allocator := context.allocator,
+) -> (
+	starts: [dynamic]u32,
+	is_ascii: bool,
+) {
+	starts = make([dynamic]u32, 0, 16, allocator)
+	append(&starts, u32(0))
+	bytes := transmute([]u8)text
+	n := len(bytes)
+	or_bits: u8 = 0
+	i := 0
+	for i < n {
+		b := bytes[i]
+		or_bits |= b
+		if b == '\n' {
+			i += 1
+			append(&starts, u32(i))
+		} else if b == '\r' {
+			if i + 1 < n && bytes[i + 1] == '\n' {
+				i += 2
+			} else {
+				i += 1
+			}
+			append(&starts, u32(i))
+		} else if mode == .ECMAScript_All &&
+			b == 0xE2 &&
+			i + 2 < n &&
+			bytes[i + 1] == 0x80 &&
+			(bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+			or_bits |= bytes[i + 1] | bytes[i + 2]
+			i += 3
+			append(&starts, u32(i))
+		} else {
+			i += 1
+		}
+	}
+	return starts, (or_bits & 0x80) == 0
+}
+
+@(private = "file")
+scalar_ref_has_blank_line :: proc(text: string) -> bool {
+	bytes := transmute([]u8)text
+	n := len(bytes)
+	breaks: u32 = 0
+	i := 0
+	for i < n {
+		b := bytes[i]
+		if b == '\n' {
+			breaks += 1
+			if breaks >= 2 {
+				return true
+			}
+			i += 1
+		} else if b == '\r' {
+			breaks += 1
+			if breaks >= 2 {
+				return true
+			}
+			if i + 1 < n && bytes[i + 1] == '\n' {
+				i += 2
+			} else {
+				i += 1
+			}
+		} else if b == 0xE2 &&
+			i + 2 < n &&
+			bytes[i + 1] == 0x80 &&
+			(bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+			breaks += 1
+			if breaks >= 2 {
+				return true
+			}
+			i += 3
+		} else {
+			i += 1
+		}
+	}
+	return false
+}
+
+@(private = "file")
+expect_line_index_matches_scalar :: proc(
+	t: ^testing.T,
+	text: string,
+	mode: Line_Break_Mode,
+	label: string,
+) {
+	li: Line_Index
+	defer line_index_destroy(&li)
+	err := line_index_build(&li, text, mode, context.allocator)
+	testing.expect_value(t, err, nil)
+
+	ref_starts, ref_ascii := scalar_ref_line_starts(text, mode, context.allocator)
+	defer delete(ref_starts)
+
+	testing.expectf(
+		t,
+		li.is_ascii == ref_ascii,
+		"%s (mode=%v, len=%d): is_ascii=%v, expected %v",
+		label,
+		mode,
+		len(text),
+		li.is_ascii,
+		ref_ascii,
+	)
+	testing.expectf(
+		t,
+		len(li.line_starts) == len(ref_starts),
+		"%s (mode=%v, len=%d): line_count=%d, expected %d",
+		label,
+		mode,
+		len(text),
+		len(li.line_starts),
+		len(ref_starts),
+	)
+	if len(li.line_starts) == len(ref_starts) {
+		for exp, idx in ref_starts {
+			testing.expectf(
+				t,
+				li.line_starts[idx] == exp,
+				"%s (mode=%v, len=%d): line_starts[%d]=%d, expected %d",
+				label,
+				mode,
+				len(text),
+				idx,
+				li.line_starts[idx],
+				exp,
+			)
+		}
+	}
+}
+
+@(test)
+test_line_index_simd_chunk_boundaries :: proc(t: ^testing.T) {
+	modes := [?]Line_Break_Mode{.Standard_CRLF, .ECMAScript_All}
+
+	// 1. Cross-chunk CRLF: '\r' at 15 + '\n' at 16 (16B boundary) and 63 + 64 (64B boundary)
+	for boundary in ([?]int{15, 63}) {
+		buf := make([]u8, boundary + 20)
+		defer delete(buf)
+		for idx in 0 ..< len(buf) {
+			buf[idx] = 'x'
+		}
+		buf[boundary] = '\r'
+		buf[boundary + 1] = '\n'
+		text := string(buf)
+		for mode in modes {
+			expect_line_index_matches_scalar(t, text, mode, "cross_chunk_crlf")
+		}
+
+		// Exact-end cross-chunk CRLF (no trailing bytes after '\n')
+		exact_text := string(buf[:boundary + 2])
+		for mode in modes {
+			expect_line_index_matches_scalar(t, exact_text, mode, "cross_chunk_crlf_exact_end")
+		}
+
+		// Verify scan fallbacks + has_blank_line_between agree at every offset across CRLF boundary
+		sf_scan, _ := from_string(span.Source_Id(0), "b.ts", text, descriptor_ts())
+		defer destroy(&sf_scan)
+		sf_idx, _ := from_string(span.Source_Id(1), "b.ts", text, descriptor_ts())
+		defer destroy(&sf_idx)
+		testing.expect_value(t, line_index_ensure(&sf_idx, context.allocator), nil)
+
+		testing.expect_value(t, has_blank_line_between(&sf_scan, 0, u32(len(text))), false)
+		for off: u32 = 0; off <= u32(len(text)); off += 1 {
+			testing.expect_value(t, line_of(&sf_scan, off), line_of(&sf_idx, off))
+			testing.expect_value(
+				t,
+				offset_to_line_col(&sf_scan, off),
+				offset_to_line_col(&sf_idx, off),
+			)
+		}
+		for line: u32 = 0; line < 2; line += 1 {
+			o1, ok1 := line_col_to_offset(&sf_scan, line, 0, .Utf16)
+			o2, ok2 := line_col_to_offset(&sf_idx, line, 0, .Utf16)
+			testing.expect_value(t, ok1, ok2)
+			testing.expect_value(t, o1, o2)
+		}
+
+		// 2. Lone '\r' at chunk end (15 or 63) followed by 'a' at 16 or 64
+		buf[boundary + 1] = 'a'
+		lone_text := string(buf)
+		for mode in modes {
+			expect_line_index_matches_scalar(t, lone_text, mode, "lone_cr_at_chunk_end")
+		}
+	}
+
+	// 3. U+2028 (LS: E2 80 A8) and U+2029 (PS: E2 80 A9) starting at offsets 14, 15, 16, 62, 63, 64
+	sep_bytes := [?][3]u8{{0xE2, 0x80, 0xA8}, {0xE2, 0x80, 0xA9}}
+	for sep in sep_bytes {
+		for start_off in ([?]int{14, 15, 16, 62, 63, 64}) {
+			buf := make([]u8, start_off + 20)
+			defer delete(buf)
+			for idx in 0 ..< len(buf) {
+				buf[idx] = 'a'
+			}
+			buf[start_off] = sep[0]
+			buf[start_off + 1] = sep[1]
+			buf[start_off + 2] = sep[2]
+			text := string(buf)
+
+			for mode in modes {
+				expect_line_index_matches_scalar(t, text, mode, "cross_chunk_ls_ps")
+			}
+
+			// Also test exact-end right after the 3-byte separator
+			exact := string(buf[:start_off + 3])
+			for mode in modes {
+				expect_line_index_matches_scalar(t, exact, mode, "cross_chunk_ls_ps_exact_end")
+			}
+
+			// Verify has_blank_line_between: single LS/PS -> false; LS/PS + '\n' -> true
+			sf1, _ := from_string(span.Source_Id(0), "ls.js", text, descriptor_js())
+			testing.expect_value(t, has_blank_line_between(&sf1, 0, u32(len(text))), false)
+			destroy(&sf1)
+
+			buf[start_off + 3] = '\n'
+			sf2, _ := from_string(span.Source_Id(1), "ls2.js", string(buf), descriptor_js())
+			testing.expect_value(t, has_blank_line_between(&sf2, 0, u32(len(buf))), true)
+			destroy(&sf2)
+		}
+	}
+
+	// 4. Non-ASCII byte (0xC3) at offsets 0, 15, 16, 63, 64, and final tail byte (len - 1)
+	buf_len :: 75
+	buf := make([]u8, buf_len)
+	defer delete(buf)
+	for pos in ([?]int{0, 15, 16, 63, 64, buf_len - 1}) {
+		for idx in 0 ..< buf_len {
+			buf[idx] = 'z'
+		}
+		// Pure ASCII baseline first
+		for mode in modes {
+			li: Line_Index
+			testing.expect_value(t, line_index_build(&li, string(buf), mode, context.allocator), nil)
+			testing.expect_value(t, li.is_ascii, true)
+			line_index_destroy(&li)
+		}
+		// Insert single 0xC3 at target offset
+		buf[pos] = 0xC3
+		for mode in modes {
+			li: Line_Index
+			testing.expect_value(t, line_index_build(&li, string(buf), mode, context.allocator), nil)
+			testing.expectf(
+				t,
+				!li.is_ascii,
+				"0xC3 at offset %d (mode=%v): expected is_ascii=false",
+				pos,
+				mode,
+			)
+			line_index_destroy(&li)
+		}
+	}
+}
+
+@(test)
+test_line_index_simd_length_sweep_and_growth :: proc(t: ^testing.T) {
+	// Deterministic pattern mixing \n, \r\n, lone \r, U+2028, U+2029, non-ASCII UTF-8, and ASCII
+	pattern := "a\nb\r\nc\rd\u2028e\u2029f£🍄g\r\n\r\nh\r\ni\n"
+	full := make([dynamic]u8, 0, 160)
+	defer delete(full)
+	for len(full) < 140 {
+		append(&full, ..transmute([]u8)pattern)
+	}
+
+	modes := [?]Line_Break_Mode{.Standard_CRLF, .ECMAScript_All}
+
+	// Sweep every prefix length 0..=135 (covers scalar tail, 16B, and 64B SIMD boundaries)
+	for length in 0 ..= 135 {
+		sub := string(full[:length])
+		for mode in modes {
+			expect_line_index_matches_scalar(t, sub, mode, "length_sweep")
+		}
+
+		// Also verify has_blank_line_between against scalar reference for every prefix
+		sf, err := from_string(span.Source_Id(0), "sweep.ts", sub, descriptor_ts())
+		testing.expect_value(t, err, nil)
+		got_blank := has_blank_line_between(&sf, 0, u32(len(sub)))
+		exp_blank := scalar_ref_has_blank_line(sub)
+		testing.expectf(
+			t,
+			got_blank == exp_blank,
+			"sweep len=%d: has_blank_line_between=%v, expected %v",
+			length,
+			got_blank,
+			exp_blank,
+		)
+		destroy(&sf)
+	}
+
+	// Dense-newline growth stress test (exceeds initial_cap heuristic n/48 + 16 multiple times)
+	dense := make([]u8, 512)
+	defer delete(dense)
+	for idx in 0 ..< len(dense) {
+		switch idx % 5 {
+		case 0:
+			dense[idx] = '\n'
+		case 1:
+			dense[idx] = '\r'
+		case 2:
+			dense[idx] = '\n'
+		case 3:
+			dense[idx] = '\r'
+		case 4:
+			dense[idx] = 'x'
+		}
+	}
+	for mode in modes {
+		expect_line_index_matches_scalar(t, string(dense), mode, "dense_growth_stress")
+	}
+}

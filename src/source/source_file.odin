@@ -1,9 +1,11 @@
 #+vet explicit-allocators
 package source
 
+import "base:intrinsics"
 import "core:hash/xxhash"
 import "core:mem"
 import "core:os"
+import "core:simd"
 import "core:strings"
 import "mimir:span"
 
@@ -235,10 +237,58 @@ has_blank_line_between :: proc "contextless" (sf: ^Source_File, start, end: u32)
 
 	bytes := transmute([]u8)sf.text[local_start:local_end]
 	n := len(bytes)
+	raw_bytes := raw_data(bytes)
 	breaks: u32 = 0
 	i := 0
+
+	if n >= 16 {
+		v_lf := simd.u8x16('\n')
+		v_cr := simd.u8x16('\r')
+		v_e2 := simd.u8x16(0xE2)
+		for i + 16 <= n {
+			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw_bytes[i:]))
+			eq :=
+				simd.lanes_eq(chunk, v_lf) |
+				simd.lanes_eq(chunk, v_cr) |
+				simd.lanes_eq(chunk, v_e2)
+			mask := transmute(u16)simd.extract_msbs(eq)
+			for mask != 0 {
+				bit := intrinsics.count_trailing_zeros(mask)
+				mask &= mask - 1
+				pos := i + int(bit)
+				b := raw_bytes[pos]
+				if b == '\n' {
+					breaks += 1
+					if breaks >= 2 {
+						return true
+					}
+				} else if b == '\r' {
+					breaks += 1
+					if breaks >= 2 {
+						return true
+					}
+					if pos + 1 < n && raw_bytes[pos + 1] == '\n' {
+						if bit < 15 {
+							mask &= mask - 1
+						} else {
+							i += 1
+						}
+					}
+				} else if pos + 2 < n &&
+					raw_bytes[pos + 1] == 0x80 &&
+					(raw_bytes[pos + 2] == 0xA8 || raw_bytes[pos + 2] == 0xA9) {
+					breaks += 1
+					if breaks >= 2 {
+						return true
+					}
+				}
+			}
+			i += 16
+		}
+	}
+
 	for i < n {
-		b := bytes[i]
+		b := raw_bytes[i]
 		if b == '\n' {
 			breaks += 1
 			if breaks >= 2 {
@@ -250,15 +300,15 @@ has_blank_line_between :: proc "contextless" (sf: ^Source_File, start, end: u32)
 			if breaks >= 2 {
 				return true
 			}
-			if i + 1 < n && bytes[i + 1] == '\n' {
+			if i + 1 < n && raw_bytes[i + 1] == '\n' {
 				i += 2
 			} else {
 				i += 1
 			}
 		} else if b == 0xE2 &&
 			i + 2 < n &&
-			bytes[i + 1] == 0x80 &&
-			(bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+			raw_bytes[i + 1] == 0x80 &&
+			(raw_bytes[i + 2] == 0xA8 || raw_bytes[i + 2] == 0xA9) {
 			breaks += 1
 			if breaks >= 2 {
 				return true
@@ -290,16 +340,50 @@ host_to_local_offset :: #force_inline proc "contextless" (host_offset, base_offs
 scan_line_of :: proc "contextless" (text: string, offset: u32) -> u32 {
 	bytes := transmute([]u8)text
 	n := len(bytes)
+	raw_bytes := raw_data(bytes)
 	limit := int(min(offset, u32(n)))
 	line: u32 = 0
 	i := 0
+
+	if limit >= 16 {
+		v_lf := simd.u8x16('\n')
+		v_cr := simd.u8x16('\r')
+		for i + 16 <= limit {
+			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw_bytes[i:]))
+			eq := simd.lanes_eq(chunk, v_lf) | simd.lanes_eq(chunk, v_cr)
+			mask := transmute(u16)simd.extract_msbs(eq)
+			for mask != 0 {
+				bit := intrinsics.count_trailing_zeros(mask)
+				mask &= mask - 1
+				pos := i + int(bit)
+				if intrinsics.likely(raw_bytes[pos] == '\n') {
+					line += 1
+				} else if pos + 1 < n && raw_bytes[pos + 1] == '\n' {
+					if pos + 2 <= limit {
+						line += 1
+						if bit < 15 {
+							mask &= mask - 1
+						} else {
+							i += 1
+						}
+					} else {
+						return line
+					}
+				} else {
+					line += 1
+				}
+			}
+			i += 16
+		}
+	}
+
 	for i < limit {
-		b := bytes[i]
+		b := raw_bytes[i]
 		if b == '\n' {
 			i += 1
 			line += 1
 		} else if b == '\r' {
-			if i + 1 < n && bytes[i + 1] == '\n' {
+			if i + 1 < n && raw_bytes[i + 1] == '\n' {
 				if i + 2 <= limit {
 					i += 2
 					line += 1
@@ -322,18 +406,56 @@ scan_offset_to_line_col :: proc "contextless" (text: string, offset: u32) -> Lin
 	off := normalize_offset_for_crlf(text, offset)
 	bytes := transmute([]u8)text
 	n := len(bytes)
+	raw_bytes := raw_data(bytes)
 	limit := int(off)
 	line: u32 = 0
 	line_start: u32 = 0
 	i := 0
+
+	if limit >= 16 {
+		v_lf := simd.u8x16('\n')
+		v_cr := simd.u8x16('\r')
+		simd_loop: for i + 16 <= limit {
+			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw_bytes[i:]))
+			eq := simd.lanes_eq(chunk, v_lf) | simd.lanes_eq(chunk, v_cr)
+			mask := transmute(u16)simd.extract_msbs(eq)
+			for mask != 0 {
+				bit := intrinsics.count_trailing_zeros(mask)
+				mask &= mask - 1
+				pos := i + int(bit)
+				if intrinsics.likely(raw_bytes[pos] == '\n') {
+					line += 1
+					line_start = u32(pos + 1)
+				} else if pos + 1 < n && raw_bytes[pos + 1] == '\n' {
+					if pos + 2 <= limit {
+						line += 1
+						line_start = u32(pos + 2)
+						if bit < 15 {
+							mask &= mask - 1
+						} else {
+							i += 1
+						}
+					} else {
+						i = limit
+						break simd_loop
+					}
+				} else {
+					line += 1
+					line_start = u32(pos + 1)
+				}
+			}
+			i += 16
+		}
+	}
+
 	for i < limit {
-		b := bytes[i]
+		b := raw_bytes[i]
 		if b == '\n' {
 			i += 1
 			line += 1
 			line_start = u32(i)
 		} else if b == '\r' {
-			if i + 1 < n && bytes[i + 1] == '\n' {
+			if i + 1 < n && raw_bytes[i + 1] == '\n' {
 				if i + 2 <= limit {
 					i += 2
 					line += 1
@@ -364,18 +486,53 @@ scan_line_col_to_offset :: proc "contextless" (
 ) -> (u32, bool) {
 	bytes := transmute([]u8)text
 	n := len(bytes)
+	raw_bytes := raw_data(bytes)
 	cur_line: u32 = 0
 	line_start: u32 = 0
 	i := 0
 
+	if target_line > 0 && n >= 16 {
+		v_lf := simd.u8x16('\n')
+		v_cr := simd.u8x16('\r')
+		find_line: for cur_line < target_line && i + 16 <= n {
+			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw_bytes[i:]))
+			eq := simd.lanes_eq(chunk, v_lf) | simd.lanes_eq(chunk, v_cr)
+			mask := transmute(u16)simd.extract_msbs(eq)
+			for mask != 0 {
+				bit := intrinsics.count_trailing_zeros(mask)
+				mask &= mask - 1
+				pos := i + int(bit)
+				if intrinsics.likely(raw_bytes[pos] == '\n') {
+					cur_line += 1
+					line_start = u32(pos + 1)
+				} else if pos + 1 < n && raw_bytes[pos + 1] == '\n' {
+					cur_line += 1
+					line_start = u32(pos + 2)
+					if bit < 15 {
+						mask &= mask - 1
+					} else {
+						i += 1
+					}
+				} else {
+					cur_line += 1
+					line_start = u32(pos + 1)
+				}
+				if cur_line == target_line {
+					break find_line
+				}
+			}
+			i += 16
+		}
+	}
+
 	for cur_line < target_line && i < n {
-		b := bytes[i]
+		b := raw_bytes[i]
 		if b == '\n' {
 			i += 1
 			cur_line += 1
 			line_start = u32(i)
 		} else if b == '\r' {
-			if i + 1 < n && bytes[i + 1] == '\n' {
+			if i + 1 < n && raw_bytes[i + 1] == '\n' {
 				i += 2
 			} else {
 				i += 1
@@ -393,8 +550,23 @@ scan_line_col_to_offset :: proc "contextless" (
 
 	// Scan to the end of target_line (excluding its line terminator).
 	line_end := line_start
+	if int(line_end) + 16 <= n {
+		v_lf := simd.u8x16('\n')
+		v_cr := simd.u8x16('\r')
+		for int(line_end) + 16 <= n {
+			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw_bytes[line_end:]))
+			eq := simd.lanes_eq(chunk, v_lf) | simd.lanes_eq(chunk, v_cr)
+			mask := transmute(u16)simd.extract_msbs(eq)
+			if mask != 0 {
+				line_end += u32(intrinsics.count_trailing_zeros(mask))
+				return col_to_offset_in_range(text, line_start, line_end, col, enc, is_ascii = false)
+			}
+			line_end += 16
+		}
+	}
+
 	for int(line_end) < n {
-		b := bytes[line_end]
+		b := raw_bytes[line_end]
 		if b == '\n' || b == '\r' {
 			break
 		}

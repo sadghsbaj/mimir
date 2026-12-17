@@ -490,3 +490,180 @@ test_js_string_surrogate_adjacent_scalars_and_explicit_allocator :: proc(t: ^tes
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
+@(test)
+test_ident_hash_lengths_0_to_32_and_bit_sensitivity :: proc(t: ^testing.T) {
+	// Length 0 must return 0.
+	testing.expect_value(t, ident_hash(nil), u32(0))
+	testing.expect_value(t, ident_hash([]u8{}), u32(0))
+
+	base_buf: [32]u8
+	copy_buf: [32]u8
+	mut_buf: [32]u8
+	for i in 0 ..< 32 {
+		base_buf[i] = u8('a' + (i % 26))
+	}
+
+	// Exhaustively test every length 1..=32 across 1..3, 4..7, 8..16, and >16 hash/eq paths.
+	for n in 1 ..= 32 {
+		src := base_buf[:n]
+		copy(copy_buf[:n], src)
+		dst := copy_buf[:n]
+
+		h1 := ident_hash(src)
+		h2 := ident_hash(dst)
+		testing.expect(t, h1 != 0)
+		testing.expect_value(t, h1, h2)
+
+		id1 := ident_from_string(string(src))
+		id2 := ident_from_string(string(dst))
+		testing.expect_value(t, id1.len, u32(n))
+		testing.expect_value(t, id1.hash, h1)
+		testing.expect(t, ident_eq(id1, id2))
+
+		// Single-bit flip sensitivity at first, middle, and last byte positions.
+		positions := [3]int{0, n / 2, n - 1}
+		for pos in positions {
+			for bit in u8(0) ..< 8 {
+				copy(mut_buf[:n], src)
+				mut_buf[pos] ~= (u8(1) << bit)
+				mut_slice := mut_buf[:n]
+
+				hm := ident_hash(mut_slice)
+				testing.expect(t, hm != 0)
+				testing.expectf(
+					t,
+					hm != h1,
+					"ident_hash collision on single-bit flip: len=%d pos=%d bit=%d hash=0x%08x",
+					n,
+					pos,
+					bit,
+					h1,
+				)
+
+				// Forced-hash equality check must also reject the single-bit mismatch.
+				forced := Ident{
+					data = raw_data(mut_slice),
+					len  = u32(n),
+					hash = h1,
+				}
+				testing.expectf(
+					t,
+					!ident_eq(id1, forced),
+					"ident_eq missed byte difference: len=%d pos=%d bit=%d",
+					n,
+					pos,
+					bit,
+				)
+			}
+		}
+	}
+
+	// Repeated-character strings of lengths 1..=20 must hash distinctly despite overlapping head/tail loads.
+	same_buf: [20]u8
+	for i in 0 ..< len(same_buf) {
+		same_buf[i] = 'a'
+	}
+	seen_hashes: [20]u32
+	for n in 1 ..= 20 {
+		h := ident_hash(same_buf[:n])
+		testing.expect(t, h != 0)
+		for prev in 0 ..< (n - 1) {
+			testing.expectf(
+				t,
+				h != seen_hashes[prev],
+				"ident_hash collision between 'a'*%d and 'a'*%d (0x%08x)",
+				n,
+				prev + 1,
+				h,
+			)
+		}
+		seen_hashes[n - 1] = h
+	}
+}
+
+@(test)
+test_well_known_atom_precomputed_hashes_match :: proc(t: ^testing.T) {
+	#assert(len(WELL_KNOWN_ATOM_STRINGS) == len(WELL_KNOWN_ATOM_HASHES))
+
+	for i in 0 ..< len(WELL_KNOWN_ATOM_STRINGS) {
+		s := WELL_KNOWN_ATOM_STRINGS[i]
+		computed := ident_hash(transmute([]u8)s)
+		when ODIN_ENDIAN == .Little {
+			testing.expect_value(t, WELL_KNOWN_ATOM_HASHES[i], computed)
+		}
+		testing.expect(t, computed != 0)
+	}
+
+	// Verify interner_init with non-default initial_cap also seeds every well-known atom identically.
+	it: Interner
+	err := interner_init(&it, Interner_Options{initial_cap = 256}, context.allocator)
+	testing.expect_value(t, err, mem.Allocator_Error.None)
+	defer interner_destroy(&it)
+
+	for i in 0 ..< len(WELL_KNOWN_ATOM_STRINGS) {
+		s := WELL_KNOWN_ATOM_STRINGS[i]
+		atom, ok := interner_lookup(&it, s)
+		testing.expect(t, ok)
+		testing.expect_value(t, atom, Atom(i + 1))
+		testing.expect_value(t, interner_ident(&it, atom).hash, ident_hash(transmute([]u8)s))
+	}
+}
+
+@(test)
+test_js_string_simd_chunk_boundaries :: proc(t: ^testing.T) {
+	// Pure ASCII across 0..=40 bytes (exercising scalar, 8B SWAR, and 16B SIMD loops).
+	ascii_buf: [40]u8
+	for i in 0 ..< len(ascii_buf) {
+		ascii_buf[i] = u8('a' + (i % 26))
+	}
+	for n in 0 ..= 40 {
+		js := JS_String(string(ascii_buf[:n]))
+		testing.expect_value(t, js_str_len_utf16(js), u32(n))
+		testing.expect(t, !js_str_has_lone_surrogate(js))
+	}
+
+	b: JS_String_Builder
+	testing.expect_value(t, js_builder_init(&b, context.allocator, 64), mem.Allocator_Error.None)
+	defer js_builder_destroy(&b)
+
+	// Multi-byte UTF-8 sequences (2B, 3B, 4B emoji) straddling 16-byte SIMD chunk boundaries.
+	offsets := [?]int{0, 12, 13, 14, 15, 16, 17, 30, 31, 32}
+	for prefix_len in offsets {
+		// 4-byte emoji (2 UTF-16 units) + trailing ASCII after boundary.
+		js_builder_reset(&b)
+		testing.expect_value(t, js_builder_push_str(&b, string(ascii_buf[:prefix_len])), mem.Allocator_Error.None)
+		testing.expect_value(t, js_builder_push_rune(&b, '😀'), mem.Allocator_Error.None)
+		testing.expect_value(t, js_builder_push_str(&b, "é日!"), mem.Allocator_Error.None)
+		s, has_lone, ferr := js_builder_finish(&b)
+		testing.expect_value(t, ferr, mem.Allocator_Error.None)
+		testing.expect(t, !has_lone)
+		testing.expect(t, !js_str_has_lone_surrogate(s))
+		// prefix_len + 2 (emoji) + 1 ('é') + 1 ('日') + 1 ('!')
+		testing.expect_value(t, js_str_len_utf16(s), u32(prefix_len + 5))
+
+		// Valid U+D7FF (0xED 0x9F 0xBF) at boundary must NOT false-positive as lone surrogate.
+		js_builder_reset(&b)
+		testing.expect_value(t, js_builder_push_str(&b, string(ascii_buf[:prefix_len])), mem.Allocator_Error.None)
+		testing.expect_value(t, js_builder_push_code_unit(&b, 0xD7FF), mem.Allocator_Error.None)
+		testing.expect_value(t, js_builder_push_str(&b, "ok"), mem.Allocator_Error.None)
+		valid_ed, valid_lone, verr := js_builder_finish(&b)
+		testing.expect_value(t, verr, mem.Allocator_Error.None)
+		testing.expect(t, !valid_lone)
+		testing.expect(t, !js_str_has_lone_surrogate(valid_ed))
+		testing.expect_value(t, js_str_len_utf16(valid_ed), u32(prefix_len + 3))
+
+		// Lone lead (0xD800) and lone trail (0xDFFF) at every boundary offset must be detected.
+		for unit in ([2]u16{0xD800, 0xDFFF}) {
+			js_builder_reset(&b)
+			testing.expect_value(t, js_builder_push_str(&b, string(ascii_buf[:prefix_len])), mem.Allocator_Error.None)
+			testing.expect_value(t, js_builder_push_code_unit(&b, unit), mem.Allocator_Error.None)
+			testing.expect_value(t, js_builder_push_str(&b, "z"), mem.Allocator_Error.None)
+			lone_s, lone_flag, lerr := js_builder_finish(&b)
+			testing.expect_value(t, lerr, mem.Allocator_Error.None)
+			testing.expect(t, lone_flag)
+			testing.expect(t, js_str_has_lone_surrogate(lone_s))
+			testing.expect_value(t, js_str_len_utf16(lone_s), u32(prefix_len + 2))
+		}
+	}
+}
+

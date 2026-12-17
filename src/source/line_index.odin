@@ -1,7 +1,9 @@
 #+vet explicit-allocators
 package source
 
+import "base:intrinsics"
 import "core:mem"
+import "core:simd"
 
 // Line terminator recognition mode for Line_Index.
 Line_Break_Mode :: enum u8 {
@@ -50,57 +52,23 @@ line_index_build :: proc(
 	bytes := transmute([]u8)text
 	n := len(bytes)
 
-	initial_cap := 1
-	if n > 64 {
-		est := n / 32 + 1
-		initial_cap = min(est, 4096)
-	}
-
-	starts, alloc_err := make([dynamic]u32, 0, initial_cap, allocator)
-	if alloc_err != .None {
+	initial_cap := 1 if n == 0 else n / 48 + 16
+	starts: [dynamic]u32
+	starts.allocator = allocator
+	if alloc_err := non_zero_reserve(&starts, initial_cap); alloc_err != .None {
 		return alloc_err
 	}
 
-	if _, err := append(&starts, u32(0)); err != .None {
-		delete(starts)
-		return err
+	is_ascii: bool
+	scan_err: mem.Allocator_Error
+	if mode == .Standard_CRLF {
+		is_ascii, scan_err = scan_line_starts_crlf(bytes, &starts)
+	} else {
+		is_ascii, scan_err = scan_line_starts_ecmascript(bytes, &starts)
 	}
-
-	or_bits: u8 = 0
-	i := 0
-	for i < n {
-		b := bytes[i]
-		or_bits |= b
-		if b == '\n' {
-			i += 1
-			if _, err := append(&starts, u32(i)); err != .None {
-				delete(starts)
-				return err
-			}
-		} else if b == '\r' {
-			if i + 1 < n && bytes[i + 1] == '\n' {
-				i += 2
-			} else {
-				i += 1
-			}
-			if _, err := append(&starts, u32(i)); err != .None {
-				delete(starts)
-				return err
-			}
-		} else if mode == .ECMAScript_All &&
-			b == 0xE2 &&
-			i + 2 < n &&
-			bytes[i + 1] == 0x80 &&
-			(bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
-			or_bits |= bytes[i + 1] | bytes[i + 2]
-			i += 3
-			if _, err := append(&starts, u32(i)); err != .None {
-				delete(starts)
-				return err
-			}
-		} else {
-			i += 1
-		}
+	if scan_err != .None {
+		delete(starts)
+		return scan_err
 	}
 
 	shrink(&starts)
@@ -108,9 +76,305 @@ line_index_build :: proc(
 	li.line_starts = starts[:]
 	li.allocator = allocator
 	li.mode = mode
-	li.is_ascii = (or_bits & 0x80) == 0
+	li.is_ascii = is_ascii
 	li.built = true
 	return .None
+}
+
+@(private = "file")
+scan_line_starts_crlf :: proc(
+	#no_alias bytes: []u8,
+	#no_alias starts: ^[dynamic]u32,
+) -> (
+	is_ascii: bool,
+	err: mem.Allocator_Error,
+) {
+	n := len(bytes)
+	raw_bytes := raw_data(bytes)
+	raw_starts := raw_data(starts^)
+	cap_starts := cap(starts^)
+	raw_starts[0] = 0
+	count := 1
+
+	v_lf64 := simd.u8x64('\n')
+	v_cr64 := simd.u8x64('\r')
+	ascii_acc64 := simd.u8x64(0)
+
+	i := 0
+	for i + 64 <= n {
+		chunk := intrinsics.unaligned_load((^simd.u8x64)(raw_bytes[i:]))
+		ascii_acc64 |= chunk
+
+		eq := simd.lanes_eq(chunk, v_lf64) | simd.lanes_eq(chunk, v_cr64)
+		mask := transmute(u64)simd.extract_msbs(eq)
+		if mask != 0 {
+			if intrinsics.unlikely(count + 64 > cap_starts) {
+				_ = non_zero_resize(starts, count)
+				non_zero_reserve(starts, max(cap_starts * 2, count + 64)) or_return
+				raw_starts = raw_data(starts^)
+				cap_starts = cap(starts^)
+			}
+
+			for mask != 0 {
+				bit := intrinsics.count_trailing_zeros(mask)
+				mask &= mask - 1
+				pos := i + int(bit)
+				if intrinsics.likely(raw_bytes[pos] == '\n') {
+					raw_starts[count] = u32(pos + 1)
+					count += 1
+				} else if pos + 1 < n && raw_bytes[pos + 1] == '\n' {
+					raw_starts[count] = u32(pos + 2)
+					count += 1
+					if bit < 63 {
+						mask &= mask - 1
+					} else {
+						i += 1
+					}
+				} else {
+					raw_starts[count] = u32(pos + 1)
+					count += 1
+				}
+			}
+		}
+		i += 64
+	}
+
+	v_lf := simd.u8x16('\n')
+	v_cr := simd.u8x16('\r')
+	ascii_acc := simd.u8x16(simd.reduce_or(ascii_acc64))
+
+	for i + 16 <= n {
+		chunk := intrinsics.unaligned_load((^simd.u8x16)(raw_bytes[i:]))
+		ascii_acc |= chunk
+
+		eq := simd.lanes_eq(chunk, v_lf) | simd.lanes_eq(chunk, v_cr)
+		mask := transmute(u16)simd.extract_msbs(eq)
+		if mask != 0 {
+			if intrinsics.unlikely(count + 16 > cap_starts) {
+				_ = non_zero_resize(starts, count)
+				non_zero_reserve(starts, max(cap_starts * 2, count + 16)) or_return
+				raw_starts = raw_data(starts^)
+				cap_starts = cap(starts^)
+			}
+
+			for mask != 0 {
+				bit := intrinsics.count_trailing_zeros(mask)
+				mask &= mask - 1
+				pos := i + int(bit)
+				if intrinsics.likely(raw_bytes[pos] == '\n') {
+					raw_starts[count] = u32(pos + 1)
+					count += 1
+				} else if pos + 1 < n && raw_bytes[pos + 1] == '\n' {
+					raw_starts[count] = u32(pos + 2)
+					count += 1
+					if bit < 15 {
+						mask &= mask - 1
+					} else {
+						i += 1
+					}
+				} else {
+					raw_starts[count] = u32(pos + 1)
+					count += 1
+				}
+			}
+		}
+		i += 16
+	}
+
+	or_bits := simd.reduce_or(ascii_acc)
+
+	// Scalar tail for final < 16 bytes.
+	if intrinsics.unlikely(count + (n - i) > cap_starts) {
+		_ = non_zero_resize(starts, count)
+		non_zero_reserve(starts, count + (n - i)) or_return
+		raw_starts = raw_data(starts^)
+	}
+	for i < n {
+		b := bytes[i]
+		or_bits |= b
+		if b == '\n' {
+			i += 1
+			raw_starts[count] = u32(i)
+			count += 1
+		} else if b == '\r' {
+			if i + 1 < n && bytes[i + 1] == '\n' {
+				i += 2
+			} else {
+				i += 1
+			}
+			raw_starts[count] = u32(i)
+			count += 1
+		} else {
+			i += 1
+		}
+	}
+
+	_ = non_zero_resize(starts, count)
+	return (or_bits & 0x80) == 0, .None
+}
+
+@(private = "file")
+scan_line_starts_ecmascript :: proc(
+	#no_alias bytes: []u8,
+	#no_alias starts: ^[dynamic]u32,
+) -> (
+	is_ascii: bool,
+	err: mem.Allocator_Error,
+) {
+	n := len(bytes)
+	raw_bytes := raw_data(bytes)
+	raw_starts := raw_data(starts^)
+	cap_starts := cap(starts^)
+	raw_starts[0] = 0
+	count := 1
+
+	v_lf64 := simd.u8x64('\n')
+	v_cr64 := simd.u8x64('\r')
+	v_e2_64 := simd.u8x64(0xE2)
+	ascii_acc64 := simd.u8x64(0)
+
+	i := 0
+	for i + 64 <= n {
+		chunk := intrinsics.unaligned_load((^simd.u8x64)(raw_bytes[i:]))
+		ascii_acc64 |= chunk
+
+		eq :=
+			simd.lanes_eq(chunk, v_lf64) |
+			simd.lanes_eq(chunk, v_cr64) |
+			simd.lanes_eq(chunk, v_e2_64)
+		mask := transmute(u64)simd.extract_msbs(eq)
+		if mask != 0 {
+			if intrinsics.unlikely(count + 64 > cap_starts) {
+				_ = non_zero_resize(starts, count)
+				non_zero_reserve(starts, max(cap_starts * 2, count + 64)) or_return
+				raw_starts = raw_data(starts^)
+				cap_starts = cap(starts^)
+			}
+
+			for mask != 0 {
+				bit := intrinsics.count_trailing_zeros(mask)
+				mask &= mask - 1
+				pos := i + int(bit)
+				b := raw_bytes[pos]
+				if intrinsics.likely(b == '\n') {
+					raw_starts[count] = u32(pos + 1)
+					count += 1
+				} else if b == '\r' {
+					if pos + 1 < n && raw_bytes[pos + 1] == '\n' {
+						raw_starts[count] = u32(pos + 2)
+						count += 1
+						if bit < 63 {
+							mask &= mask - 1
+						} else {
+							i += 1
+						}
+					} else {
+						raw_starts[count] = u32(pos + 1)
+						count += 1
+					}
+				} else if pos + 2 < n &&
+					raw_bytes[pos + 1] == 0x80 &&
+					(raw_bytes[pos + 2] == 0xA8 || raw_bytes[pos + 2] == 0xA9) {
+					// b == 0xE2: U+2028 (LS) or U+2029 (PS).
+					// 0x80/0xA8/0xA9 are disjoint from {\n, \r, 0xE2}, so continuation bytes
+					// cannot spuriously re-match inside this chunk or the next chunk.
+					raw_starts[count] = u32(pos + 3)
+					count += 1
+				}
+			}
+		}
+		i += 64
+	}
+
+	v_lf := simd.u8x16('\n')
+	v_cr := simd.u8x16('\r')
+	v_e2 := simd.u8x16(0xE2)
+	ascii_acc := simd.u8x16(simd.reduce_or(ascii_acc64))
+
+	for i + 16 <= n {
+		chunk := intrinsics.unaligned_load((^simd.u8x16)(raw_bytes[i:]))
+		ascii_acc |= chunk
+
+		eq := simd.lanes_eq(chunk, v_lf) | simd.lanes_eq(chunk, v_cr) | simd.lanes_eq(chunk, v_e2)
+		mask := transmute(u16)simd.extract_msbs(eq)
+		if mask != 0 {
+			if intrinsics.unlikely(count + 16 > cap_starts) {
+				_ = non_zero_resize(starts, count)
+				non_zero_reserve(starts, max(cap_starts * 2, count + 16)) or_return
+				raw_starts = raw_data(starts^)
+				cap_starts = cap(starts^)
+			}
+
+			for mask != 0 {
+				bit := intrinsics.count_trailing_zeros(mask)
+				mask &= mask - 1
+				pos := i + int(bit)
+				b := raw_bytes[pos]
+				if intrinsics.likely(b == '\n') {
+					raw_starts[count] = u32(pos + 1)
+					count += 1
+				} else if b == '\r' {
+					if pos + 1 < n && raw_bytes[pos + 1] == '\n' {
+						raw_starts[count] = u32(pos + 2)
+						count += 1
+						if bit < 15 {
+							mask &= mask - 1
+						} else {
+							i += 1
+						}
+					} else {
+						raw_starts[count] = u32(pos + 1)
+						count += 1
+					}
+				} else if pos + 2 < n &&
+					raw_bytes[pos + 1] == 0x80 &&
+					(raw_bytes[pos + 2] == 0xA8 || raw_bytes[pos + 2] == 0xA9) {
+					raw_starts[count] = u32(pos + 3)
+					count += 1
+				}
+			}
+		}
+		i += 16
+	}
+
+	or_bits := simd.reduce_or(ascii_acc)
+
+	// Scalar tail for final < 16 bytes.
+	if intrinsics.unlikely(count + (n - i) > cap_starts) {
+		_ = non_zero_resize(starts, count)
+		non_zero_reserve(starts, count + (n - i)) or_return
+		raw_starts = raw_data(starts^)
+	}
+	for i < n {
+		b := raw_bytes[i]
+		or_bits |= b
+		if b == '\n' {
+			i += 1
+			raw_starts[count] = u32(i)
+			count += 1
+		} else if b == '\r' {
+			if i + 1 < n && raw_bytes[i + 1] == '\n' {
+				i += 2
+			} else {
+				i += 1
+			}
+			raw_starts[count] = u32(i)
+			count += 1
+		} else if b == 0xE2 &&
+			i + 2 < n &&
+			raw_bytes[i + 1] == 0x80 &&
+			(raw_bytes[i + 2] == 0xA8 || raw_bytes[i + 2] == 0xA9) {
+			or_bits |= raw_bytes[i + 1] | raw_bytes[i + 2]
+			i += 3
+			raw_starts[count] = u32(i)
+			count += 1
+		} else {
+			i += 1
+		}
+	}
+
+	_ = non_zero_resize(starts, count)
+	return (or_bits & 0x80) == 0, .None
 }
 
 // Release line_starts via li.allocator and zero li.
