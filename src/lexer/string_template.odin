@@ -32,7 +32,10 @@ next_template_substitution_tail :: proc(l: ^Lexer) -> Token {
 @(require_results)
 token_string_value :: proc(l: ^Lexer, tok: Token) -> str.JS_String {
 	if .Escaped in tok.flags {
-		if v, ok := l.escaped_strings[tok.start]; ok {
+		if l == nil {
+			return str.JS_String("")
+		}
+		if v, ok := _lookup_escaped_string(l.escaped_strings[:], tok.start); ok {
 			return v
 		}
 		return str.JS_String("")
@@ -52,7 +55,10 @@ token_string_value :: proc(l: ^Lexer, tok: Token) -> str.JS_String {
 @(require_results)
 token_template_cooked :: proc(l: ^Lexer, tok: Token) -> Template_Cooked {
 	if .Escaped in tok.flags {
-		if v, ok := l.escaped_templates[tok.start]; ok {
+		if l == nil {
+			return Template_Cooked{value = str.JS_String(""), valid = false}
+		}
+		if v, ok := _lookup_escaped_template(l.escaped_templates[:], tok.start); ok {
 			return v
 		}
 		return Template_Cooked{value = str.JS_String(""), valid = false}
@@ -170,6 +176,14 @@ STRING_STOP_SQUOTE_LUT := [256]bool{
 	'\n' = true,
 }
 
+@(private = "file", rodata, align = 64)
+TEMPLATE_STOP_LUT := [256]bool{
+	'$'  = true,
+	'`'  = true,
+	'\r' = true,
+	'\\' = true,
+}
+
 @(private = "file", require_results)
 _scan_string_plain :: #force_inline proc "contextless" (
 	bytes: []u8,
@@ -185,7 +199,7 @@ _scan_string_plain :: #force_inline proc "contextless" (
 	raw := raw_data(bytes)
 
 	if i + 16 <= n {
-		// Peel first 4 scalar bytes before NEON to avoid SIMD setup on short strings.
+		// Peel first 4 scalar bytes before NEON to avoid SIMD setup on tiny strings.
 		peel_end := i + 4
 		for i < peel_end {
 			b := raw[i]
@@ -204,11 +218,81 @@ _scan_string_plain :: #force_inline proc "contextless" (
 			}
 			i += 1
 		}
+
 		if i + 16 <= n {
 			v_quote := simd.u8x16(QUOTE)
 			v_bs := simd.u8x16('\\')
 			v_cr := simd.u8x16('\r')
 			v_lf := simd.u8x16('\n')
+
+			// Single 16B reduce_or probe for common 5..20B strings before entering 64B loop.
+			{
+				chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+				eq :=
+					simd.lanes_eq(chunk, v_quote) |
+					simd.lanes_eq(chunk, v_bs) |
+					simd.lanes_eq(chunk, v_cr) |
+					simd.lanes_eq(chunk, v_lf)
+				if simd.reduce_or(eq) != 0 {
+					mask := transmute(u16)simd.extract_msbs(eq)
+					p := i + int(intrinsics.count_trailing_zeros(mask))
+					return u32(p), raw[p], true
+				}
+				i += 16
+			}
+
+			// 64-byte unrolled NEON fast loop: one reduce_or per 64 bytes, zero extract_msbs when clean.
+			for i + 64 <= n {
+				c0 := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+				c1 := intrinsics.unaligned_load((^simd.u8x16)(raw[i + 16:]))
+				c2 := intrinsics.unaligned_load((^simd.u8x16)(raw[i + 32:]))
+				c3 := intrinsics.unaligned_load((^simd.u8x16)(raw[i + 48:]))
+
+				eq0 :=
+					simd.lanes_eq(c0, v_quote) |
+					simd.lanes_eq(c0, v_bs) |
+					simd.lanes_eq(c0, v_cr) |
+					simd.lanes_eq(c0, v_lf)
+				eq1 :=
+					simd.lanes_eq(c1, v_quote) |
+					simd.lanes_eq(c1, v_bs) |
+					simd.lanes_eq(c1, v_cr) |
+					simd.lanes_eq(c1, v_lf)
+				eq2 :=
+					simd.lanes_eq(c2, v_quote) |
+					simd.lanes_eq(c2, v_bs) |
+					simd.lanes_eq(c2, v_cr) |
+					simd.lanes_eq(c2, v_lf)
+				eq3 :=
+					simd.lanes_eq(c3, v_quote) |
+					simd.lanes_eq(c3, v_bs) |
+					simd.lanes_eq(c3, v_cr) |
+					simd.lanes_eq(c3, v_lf)
+
+				any_eq := (eq0 | eq1) | (eq2 | eq3)
+				if simd.reduce_or(any_eq) != 0 {
+					if simd.reduce_or(eq0) != 0 {
+						mask := transmute(u16)simd.extract_msbs(eq0)
+						p := i + int(intrinsics.count_trailing_zeros(mask))
+						return u32(p), raw[p], true
+					}
+					if simd.reduce_or(eq1) != 0 {
+						mask := transmute(u16)simd.extract_msbs(eq1)
+						p := i + 16 + int(intrinsics.count_trailing_zeros(mask))
+						return u32(p), raw[p], true
+					}
+					if simd.reduce_or(eq2) != 0 {
+						mask := transmute(u16)simd.extract_msbs(eq2)
+						p := i + 32 + int(intrinsics.count_trailing_zeros(mask))
+						return u32(p), raw[p], true
+					}
+					mask := transmute(u16)simd.extract_msbs(eq3)
+					p := i + 48 + int(intrinsics.count_trailing_zeros(mask))
+					return u32(p), raw[p], true
+				}
+				i += 64
+			}
+
 			for i + 16 <= n {
 				chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
 				eq :=
@@ -216,10 +300,9 @@ _scan_string_plain :: #force_inline proc "contextless" (
 					simd.lanes_eq(chunk, v_bs) |
 					simd.lanes_eq(chunk, v_cr) |
 					simd.lanes_eq(chunk, v_lf)
-				mask := transmute(u16)simd.extract_msbs(eq)
-				if mask != 0 {
-					bit := int(intrinsics.count_trailing_zeros(mask))
-					p := i + bit
+				if simd.reduce_or(eq) != 0 {
+					mask := transmute(u16)simd.extract_msbs(eq)
+					p := i + int(intrinsics.count_trailing_zeros(mask))
 					return u32(p), raw[p], true
 				}
 				i += 16
@@ -247,48 +330,358 @@ _scan_string_plain :: #force_inline proc "contextless" (
 	return u32(n), 0, false
 }
 
+@(private = "file")
+_copy_bytes :: #force_inline proc "contextless" (
+	dst: []u8,
+	src: []u8,
+	n: int,
+) #no_bounds_check {
+	d := raw_data(dst)
+	s := raw_data(src)
+	if n <= 32 {
+		if n >= 16 {
+			intrinsics.unaligned_store((^simd.u8x16)(d), intrinsics.unaligned_load((^simd.u8x16)(s)))
+			intrinsics.unaligned_store(
+				(^simd.u8x16)(d[n - 16:]),
+				intrinsics.unaligned_load((^simd.u8x16)(s[n - 16:])),
+			)
+			return
+		}
+		if n >= 8 {
+			intrinsics.unaligned_store((^u64)(d), intrinsics.unaligned_load((^u64)(s)))
+			intrinsics.unaligned_store((^u64)(d[n - 8:]), intrinsics.unaligned_load((^u64)(s[n - 8:])))
+			return
+		}
+		if n >= 4 {
+			intrinsics.unaligned_store((^u32)(d), intrinsics.unaligned_load((^u32)(s)))
+			intrinsics.unaligned_store((^u32)(d[n - 4:]), intrinsics.unaligned_load((^u32)(s[n - 4:])))
+			return
+		}
+		for i := 0; i < n; i += 1 {
+			d[i] = s[i]
+		}
+		return
+	}
+	copy(dst[:n], src[:n])
+}
+
+// Decode an escape sequence directly into dst[w..w+4) when it produces valid UTF-8
+// with no lone surrogates and no diagnostics (simple ASCII escapes, line continuations,
+// valid \xHH, and valid non-surrogate \uXXXX / \u{H...}).
+// Caller guarantees w + 4 <= len(dst) and l.pos points at `\`.
+// Returns (new_w, true) on success (advancing l.pos past the escape),
+// or (w, false) leaving l.pos unchanged at `\` so caller falls back to JS_String_Builder.
+@(private = "file", require_results)
+_try_decode_escape_to_slab :: #force_inline proc "contextless" (
+	l: ^Lexer,
+	dst: []u8,
+	w: int,
+	$IN_TEMPLATE: bool,
+) -> (
+	new_w: int,
+	ok: bool,
+) #no_bounds_check {
+	bytes := l.bytes
+	n := u32(len(bytes))
+	esc_idx := l.pos + 1
+	if intrinsics.unlikely(esc_idx >= n) {
+		return w, false
+	}
+
+	b := bytes[esc_idx]
+	if intrinsics.unlikely(b >= 0x80) {
+		return w, false
+	}
+
+	switch b {
+	case '\n':
+		l.pos = esc_idx + 1
+		return w, true
+	case '\r':
+		next := esc_idx + 1
+		if next < n && bytes[next] == '\n' {
+			next += 1
+		}
+		l.pos = next
+		return w, true
+	case '\'', '"', '\\':
+		l.pos = esc_idx + 1
+		dst[w] = b
+		return w + 1, true
+	case 'b':
+		l.pos = esc_idx + 1
+		dst[w] = '\b'
+		return w + 1, true
+	case 'f':
+		l.pos = esc_idx + 1
+		dst[w] = '\f'
+		return w + 1, true
+	case 'n':
+		l.pos = esc_idx + 1
+		dst[w] = '\n'
+		return w + 1, true
+	case 'r':
+		l.pos = esc_idx + 1
+		dst[w] = '\r'
+		return w + 1, true
+	case 't':
+		l.pos = esc_idx + 1
+		dst[w] = '\t'
+		return w + 1, true
+	case 'v':
+		l.pos = esc_idx + 1
+		dst[w] = '\v'
+		return w + 1, true
+	case '0':
+		next := esc_idx + 1
+		if next < n && bytes[next] >= '0' && bytes[next] <= '9' {
+			return w, false
+		}
+		l.pos = next
+		dst[w] = 0
+		return w + 1, true
+	case '1' ..= '7':
+		return w, false
+	case '8', '9':
+		when IN_TEMPLATE {
+			return w, false
+		} else {
+			l.pos = esc_idx + 1
+			dst[w] = b
+			return w + 1, true
+		}
+	case 'x':
+		if esc_idx + 2 >= n {
+			return w, false
+		}
+		d1, ok1 := _decode_hex_digit(bytes[esc_idx + 1])
+		d2, ok2 := _decode_hex_digit(bytes[esc_idx + 2])
+		if !(ok1 && ok2) {
+			return w, false
+		}
+		val := (d1 << 4) | d2
+		l.pos = esc_idx + 3
+		if val < 0x80 {
+			dst[w] = u8(val)
+			return w + 1, true
+		}
+		dst[w] = 0xC0 | u8(val >> 6)
+		dst[w + 1] = 0x80 | u8(val & 0x3F)
+		return w + 2, true
+	case 'u':
+		p := esc_idx + 1
+		if p >= n {
+			return w, false
+		}
+		cp: u32
+		if bytes[p] == '{' {
+			p += 1
+			if p >= n {
+				return w, false
+			}
+			d0, ok0 := _decode_hex_digit(bytes[p])
+			if !ok0 {
+				return w, false
+			}
+			cp = d0
+			p += 1
+			for p < n {
+				d, okd := _decode_hex_digit(bytes[p])
+				if !okd {
+					break
+				}
+				cp = (cp << 4) | d
+				if cp > 0x0010_FFFF {
+					return w, false
+				}
+				p += 1
+			}
+			if p >= n || bytes[p] != '}' {
+				return w, false
+			}
+			p += 1
+		} else {
+			if p + 3 >= n {
+				return w, false
+			}
+			d0, ok0 := _decode_hex_digit(bytes[p])
+			d1, ok1 := _decode_hex_digit(bytes[p + 1])
+			d2, ok2 := _decode_hex_digit(bytes[p + 2])
+			d3, ok3 := _decode_hex_digit(bytes[p + 3])
+			if !(ok0 && ok1 && ok2 && ok3) {
+				return w, false
+			}
+			cp = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+			p += 4
+		}
+		// Defer surrogates (0xD800..0xDFFF) to JS_String_Builder for canonical WTF-8 pairing.
+		if cp >= 0xD800 && cp <= 0xDFFF {
+			return w, false
+		}
+		l.pos = p
+		if cp < 0x80 {
+			dst[w] = u8(cp)
+			return w + 1, true
+		}
+		if cp < 0x800 {
+			dst[w] = 0xC0 | u8(cp >> 6)
+			dst[w + 1] = 0x80 | u8(cp & 0x3F)
+			return w + 2, true
+		}
+		if cp < 0x10000 {
+			dst[w] = 0xE0 | u8(cp >> 12)
+			dst[w + 1] = 0x80 | u8((cp >> 6) & 0x3F)
+			dst[w + 2] = 0x80 | u8(cp & 0x3F)
+			return w + 3, true
+		}
+		dst[w] = 0xF0 | u8(cp >> 18)
+		dst[w + 1] = 0x80 | u8((cp >> 12) & 0x3F)
+		dst[w + 2] = 0x80 | u8((cp >> 6) & 0x3F)
+		dst[w + 3] = 0x80 | u8(cp & 0x3F)
+		return w + 4, true
+	case:
+		l.pos = esc_idx + 1
+		dst[w] = b
+		return w + 1, true
+	}
+}
+
 @(private = "file", require_results)
 _read_string_escaped :: #force_no_inline proc(l: ^Lexer, content_start: u32, $QUOTE: u8) -> Token_Kind {
+	bytes := l.bytes
+	n := u32(len(bytes))
+
 	// Single-escape fast path for literals like `"\""`, `"\'"`, `"\\"`, `"\n"`, `"\t"`, `"\0"`.
-	if l.pos == content_start && l.pos + 2 < u32(len(l.bytes)) && l.bytes[l.pos + 2] == QUOTE {
-		esc := l.bytes[l.pos + 1]
+	if l.pos == content_start && l.pos + 2 < n && bytes[l.pos + 2] == QUOTE {
+		esc := bytes[l.pos + 1]
 		switch esc {
 		case '\'', '"', '\\':
-			s := string(l.bytes[l.pos + 1:l.pos + 2])
+			s := string(bytes[l.pos + 1:l.pos + 2])
 			l.pos += 3
-			_save_escaped_js_string(l, str.JS_String(s), false)
+			_save_escaped_js_string(l, str.JS_String(s))
 			return .Str
 		case 'b':
 			l.pos += 3
-			_save_escaped_js_string(l, str.JS_String("\b"), false)
+			_save_escaped_js_string(l, str.JS_String("\b"))
 			return .Str
 		case 'f':
 			l.pos += 3
-			_save_escaped_js_string(l, str.JS_String("\f"), false)
+			_save_escaped_js_string(l, str.JS_String("\f"))
 			return .Str
 		case 'n':
 			l.pos += 3
-			_save_escaped_js_string(l, str.JS_String("\n"), false)
+			_save_escaped_js_string(l, str.JS_String("\n"))
 			return .Str
 		case 'r':
 			l.pos += 3
-			_save_escaped_js_string(l, str.JS_String("\r"), false)
+			_save_escaped_js_string(l, str.JS_String("\r"))
 			return .Str
 		case 't':
 			l.pos += 3
-			_save_escaped_js_string(l, str.JS_String("\t"), false)
+			_save_escaped_js_string(l, str.JS_String("\t"))
 			return .Str
 		case 'v':
 			l.pos += 3
-			_save_escaped_js_string(l, str.JS_String("\v"), false)
+			_save_escaped_js_string(l, str.JS_String("\v"))
 			return .Str
 		case '0':
 			l.pos += 3
-			_save_escaped_js_string(l, str.JS_String("\x00"), false)
+			_save_escaped_js_string(l, str.JS_String("\x00"))
 			return .Str
 		}
 	}
 
+	// Fast direct-to-slab path for ASCII escapes, line continuations, \xHH, and non-surrogate \u.
+	// Falls back to JS_String_Builder on surrogates, legacy octal, invalid escapes, non-ASCII after \, or slab overflow.
+	prefix_len := int(l.pos - content_start)
+	if !_slab_ensure_cur(l, prefix_len + 4) {
+		return _read_string_escaped_slow(l, bytes[content_start:l.pos], nil, QUOTE)
+	}
+
+	slab := l.slab_cur
+	slab_start := l.slab_pos
+	slab_cap := len(slab)
+	w := slab_start
+	if prefix_len > 0 {
+		_copy_bytes(slab[w:], bytes[content_start:], prefix_len)
+		w += prefix_len
+	}
+
+	for {
+		next_w, ok := _try_decode_escape_to_slab(l, slab, w, false)
+		if intrinsics.unlikely(!ok) {
+			return _read_string_escaped_slow(l, slab[slab_start:w], nil, QUOTE)
+		}
+		w = next_w
+
+		chunk_start := l.pos
+		hit_pos, hit_byte, found := _scan_string_plain(bytes, l.pos, QUOTE)
+		if !found {
+			l.pos = n
+			_emit_error(l, diag.DIAG_L_UNTERMINATED_STRING, "unterminated_string", l.token_start, l.pos)
+			return .Undetermined
+		}
+
+		chunk_len := int(hit_pos - chunk_start)
+		need := chunk_len + (4 if hit_byte == '\\' else 0)
+		if intrinsics.unlikely(w + need > slab_cap) {
+			if hit_byte == QUOTE {
+				l.pos = hit_pos + 1
+				prefix_written := w - slab_start
+				total := prefix_written + chunk_len
+				dst, alloc_err := _slab_alloc(l, total)
+				if alloc_err == .None {
+					if prefix_written > 0 {
+						copy(dst[:prefix_written], slab[slab_start:w])
+					}
+					if chunk_len > 0 {
+						copy(dst[prefix_written:], bytes[chunk_start:hit_pos])
+					}
+					_save_escaped_js_string(l, str.JS_String(string(dst)))
+				}
+				return .Str
+			}
+			if hit_byte == '\\' {
+				l.pos = hit_pos
+				return _read_string_escaped_slow(l, slab[slab_start:w], bytes[chunk_start:hit_pos], QUOTE)
+			}
+			l.pos = hit_pos + 1
+			_emit_error(l, diag.DIAG_L_UNTERMINATED_STRING, "unterminated_string", l.token_start, l.pos)
+			return .Undetermined
+		}
+
+		if chunk_len > 0 {
+			_copy_bytes(slab[w:], bytes[chunk_start:], chunk_len)
+			w += chunk_len
+		}
+
+		if hit_byte == QUOTE {
+			l.pos = hit_pos + 1
+			l.slab_pos = w
+			decoded := str.JS_String(string(slab[slab_start:w])) if w > slab_start else str.JS_String("")
+			_save_escaped_js_string(l, decoded)
+			return .Str
+		}
+
+		if hit_byte == '\\' {
+			l.pos = hit_pos
+			continue
+		}
+
+		// Line break inside string literal.
+		l.pos = hit_pos + 1
+		_emit_error(l, diag.DIAG_L_UNTERMINATED_STRING, "unterminated_string", l.token_start, l.pos)
+		return .Undetermined
+	}
+}
+
+@(private = "file", require_results)
+_read_string_escaped_slow :: #force_no_inline proc(
+	l: ^Lexer,
+	prefix1: []u8,
+	prefix2: []u8,
+	$QUOTE: u8,
+) -> Token_Kind {
 	sb, sb_err := _ensure_str_builder(l)
 	if sb_err != .None {
 		l.pos = u32(len(l.bytes))
@@ -296,8 +689,11 @@ _read_string_escaped :: #force_no_inline proc(l: ^Lexer, content_start: u32, $QU
 	}
 	str.js_builder_reset(sb)
 
-	if l.pos > content_start {
-		_ = str.js_builder_push_str(sb, string(l.bytes[content_start:l.pos]))
+	if len(prefix1) > 0 {
+		_ = str.js_builder_push_str(sb, string(prefix1))
+	}
+	if len(prefix2) > 0 {
+		_ = str.js_builder_push_str(sb, string(prefix2))
 	}
 
 	for {
@@ -329,9 +725,12 @@ _read_string_escaped :: #force_no_inline proc(l: ^Lexer, content_start: u32, $QU
 
 		if hit_byte == QUOTE {
 			l.pos = hit_pos + 1
-			decoded, _, clone_err := str.js_builder_finish_clone(sb, l.allocator)
-			if clone_err == .None {
-				_save_escaped_js_string(l, decoded, len(decoded) > 0)
+			decoded, _, fin_err := str.js_builder_finish(sb)
+			if fin_err == .None {
+				cloned, clone_err := _slab_clone_bytes(l, transmute([]u8)decoded)
+				if clone_err == .None {
+					_save_escaped_js_string(l, cloned)
+				}
 			}
 			return .Str
 		}
@@ -394,30 +793,110 @@ _scan_template_special :: #force_inline proc "contextless" (
 	raw := raw_data(bytes)
 
 	if i + 16 <= n {
-		v_dollar := simd.u8x16('$')
-		v_tick := simd.u8x16('`')
-		v_cr := simd.u8x16('\r')
-		v_bs := simd.u8x16('\\')
-		for i + 16 <= n {
-			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
-			eq :=
-				simd.lanes_eq(chunk, v_dollar) |
-				simd.lanes_eq(chunk, v_tick) |
-				simd.lanes_eq(chunk, v_cr) |
-				simd.lanes_eq(chunk, v_bs)
-			mask := transmute(u16)simd.extract_msbs(eq)
-			if mask != 0 {
-				bit := int(intrinsics.count_trailing_zeros(mask))
-				p := i + bit
-				return u32(p), raw[p], true
+		// Peel first 4 scalar bytes before NEON for short template segments between ${...}.
+		peel_end := i + 4
+		for i < peel_end {
+			b := raw[i]
+			if TEMPLATE_STOP_LUT[b] {
+				return u32(i), b, true
 			}
-			i += 16
+			i += 1
+		}
+
+		if i + 16 <= n {
+			v_dollar := simd.u8x16('$')
+			v_tick := simd.u8x16('`')
+			v_cr := simd.u8x16('\r')
+			v_bs := simd.u8x16('\\')
+
+			// Single 16B reduce_or probe before entering 64B loop.
+			{
+				chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+				eq :=
+					simd.lanes_eq(chunk, v_dollar) |
+					simd.lanes_eq(chunk, v_tick) |
+					simd.lanes_eq(chunk, v_cr) |
+					simd.lanes_eq(chunk, v_bs)
+				if simd.reduce_or(eq) != 0 {
+					mask := transmute(u16)simd.extract_msbs(eq)
+					p := i + int(intrinsics.count_trailing_zeros(mask))
+					return u32(p), raw[p], true
+				}
+				i += 16
+			}
+
+			// 64-byte unrolled NEON fast loop: one reduce_or per 64 bytes.
+			for i + 64 <= n {
+				c0 := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+				c1 := intrinsics.unaligned_load((^simd.u8x16)(raw[i + 16:]))
+				c2 := intrinsics.unaligned_load((^simd.u8x16)(raw[i + 32:]))
+				c3 := intrinsics.unaligned_load((^simd.u8x16)(raw[i + 48:]))
+
+				eq0 :=
+					simd.lanes_eq(c0, v_dollar) |
+					simd.lanes_eq(c0, v_tick) |
+					simd.lanes_eq(c0, v_cr) |
+					simd.lanes_eq(c0, v_bs)
+				eq1 :=
+					simd.lanes_eq(c1, v_dollar) |
+					simd.lanes_eq(c1, v_tick) |
+					simd.lanes_eq(c1, v_cr) |
+					simd.lanes_eq(c1, v_bs)
+				eq2 :=
+					simd.lanes_eq(c2, v_dollar) |
+					simd.lanes_eq(c2, v_tick) |
+					simd.lanes_eq(c2, v_cr) |
+					simd.lanes_eq(c2, v_bs)
+				eq3 :=
+					simd.lanes_eq(c3, v_dollar) |
+					simd.lanes_eq(c3, v_tick) |
+					simd.lanes_eq(c3, v_cr) |
+					simd.lanes_eq(c3, v_bs)
+
+				any_eq := (eq0 | eq1) | (eq2 | eq3)
+				if simd.reduce_or(any_eq) != 0 {
+					if simd.reduce_or(eq0) != 0 {
+						mask := transmute(u16)simd.extract_msbs(eq0)
+						p := i + int(intrinsics.count_trailing_zeros(mask))
+						return u32(p), raw[p], true
+					}
+					if simd.reduce_or(eq1) != 0 {
+						mask := transmute(u16)simd.extract_msbs(eq1)
+						p := i + 16 + int(intrinsics.count_trailing_zeros(mask))
+						return u32(p), raw[p], true
+					}
+					if simd.reduce_or(eq2) != 0 {
+						mask := transmute(u16)simd.extract_msbs(eq2)
+						p := i + 32 + int(intrinsics.count_trailing_zeros(mask))
+						return u32(p), raw[p], true
+					}
+					mask := transmute(u16)simd.extract_msbs(eq3)
+					p := i + 48 + int(intrinsics.count_trailing_zeros(mask))
+					return u32(p), raw[p], true
+				}
+				i += 64
+			}
+
+			for i + 16 <= n {
+				chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+				eq :=
+					simd.lanes_eq(chunk, v_dollar) |
+					simd.lanes_eq(chunk, v_tick) |
+					simd.lanes_eq(chunk, v_cr) |
+					simd.lanes_eq(chunk, v_bs)
+				if simd.reduce_or(eq) != 0 {
+					mask := transmute(u16)simd.extract_msbs(eq)
+					p := i + int(intrinsics.count_trailing_zeros(mask))
+					return u32(p), raw[p], true
+				}
+				i += 16
+			}
 		}
 	}
 
 	for i < n {
 		b := raw[i]
-		if b == '$' || b == '`' || b == '\r' || b == '\\' {
+		if TEMPLATE_STOP_LUT[b] {
 			return u32(i), b, true
 		}
 		i += 1
@@ -426,9 +905,127 @@ _scan_template_special :: #force_inline proc "contextless" (
 }
 
 @(private = "file", require_results)
-_read_template_escaped :: proc(
+_read_template_escaped :: #force_no_inline proc(
 	l: ^Lexer,
 	content_start: u32,
+	first_hit_pos: u32,
+	first_hit_byte: u8,
+	substitute, tail: Token_Kind,
+) -> Token_Kind {
+	bytes := l.bytes
+	n := u32(len(bytes))
+	prefix_len := int(first_hit_pos - content_start)
+
+	if !_slab_ensure_cur(l, prefix_len + 4) {
+		return _read_template_escaped_slow(
+			l,
+			bytes[content_start:first_hit_pos],
+			nil,
+			first_hit_pos,
+			first_hit_byte,
+			substitute,
+			tail,
+		)
+	}
+
+	slab := l.slab_cur
+	slab_start := l.slab_pos
+	slab_cap := len(slab)
+	w := slab_start
+	if prefix_len > 0 {
+		_copy_bytes(slab[w:], bytes[content_start:], prefix_len)
+		w += prefix_len
+	}
+
+	hit_pos := first_hit_pos
+	hit_byte := first_hit_byte
+
+	for {
+		switch hit_byte {
+		case '\r':
+			l.pos = hit_pos + 1
+			if l.pos < n && bytes[l.pos] == '\n' {
+				l.pos += 1
+			}
+			slab[w] = '\n'
+			w += 1
+		case '\\':
+			l.pos = hit_pos
+			next_w, ok := _try_decode_escape_to_slab(l, slab, w, true)
+			if intrinsics.unlikely(!ok) {
+				return _read_template_escaped_slow(
+					l,
+					slab[slab_start:w],
+					nil,
+					hit_pos,
+					hit_byte,
+					substitute,
+					tail,
+				)
+			}
+			w = next_w
+		case '`':
+			l.pos = hit_pos + 1
+			l.slab_pos = w
+			decoded := str.JS_String(string(slab[slab_start:w])) if w > slab_start else str.JS_String("")
+			_save_escaped_template(
+				l,
+				Template_Cooked{value = decoded, valid = true, has_lone_surrogate = false},
+			)
+			return tail
+		case '$':
+			if hit_pos + 1 < n && bytes[hit_pos + 1] == '{' {
+				l.pos = hit_pos + 2
+				if intrinsics.unlikely(.R_Curly in l.opts.host_stops) {
+					l.host_brace_depth += 1
+				}
+				l.slab_pos = w
+				decoded := str.JS_String(string(slab[slab_start:w])) if w > slab_start else str.JS_String("")
+				_save_escaped_template(
+					l,
+					Template_Cooked{value = decoded, valid = true, has_lone_surrogate = false},
+				)
+				return substitute
+			}
+			slab[w] = '$'
+			w += 1
+			l.pos = hit_pos + 1
+		}
+
+		chunk_start := l.pos
+		next_pos, next_byte, found := _scan_template_special(bytes, l.pos)
+		if !found {
+			l.pos = n
+			_emit_error(l, diag.DIAG_L_UNTERMINATED_TEMPLATE, "unterminated_template", l.token_start, l.pos)
+			return .Undetermined
+		}
+		chunk_len := int(next_pos - chunk_start)
+		need := chunk_len + (0 if next_byte == '`' else 4)
+		if intrinsics.unlikely(w + need > slab_cap) {
+			return _read_template_escaped_slow(
+				l,
+				slab[slab_start:w],
+				bytes[chunk_start:next_pos],
+				next_pos,
+				next_byte,
+				substitute,
+				tail,
+			)
+		}
+		if chunk_len > 0 {
+			_copy_bytes(slab[w:], bytes[chunk_start:], chunk_len)
+			w += chunk_len
+		}
+		hit_pos = next_pos
+		hit_byte = next_byte
+	}
+}
+
+@(private = "file", require_results)
+_read_template_escaped_slow :: #force_no_inline proc(
+	l: ^Lexer,
+	prefix1: []u8,
+	prefix2: []u8,
 	first_hit_pos: u32,
 	first_hit_byte: u8,
 	substitute, tail: Token_Kind,
@@ -440,8 +1037,11 @@ _read_template_escaped :: proc(
 	}
 	str.js_builder_reset(sb)
 
-	if first_hit_pos > content_start {
-		_ = str.js_builder_push_str(sb, string(l.bytes[content_start:first_hit_pos]))
+	if len(prefix1) > 0 {
+		_ = str.js_builder_push_str(sb, string(prefix1))
+	}
+	if len(prefix2) > 0 {
+		_ = str.js_builder_push_str(sb, string(prefix2))
 	}
 
 	valid := true
@@ -502,20 +1102,22 @@ _finish_escaped_template :: proc(
 	kind: Token_Kind,
 ) -> Token_Kind {
 	if !valid {
-		_save_escaped_template(l, Template_Cooked{value = str.JS_String(""), valid = false}, false)
+		_save_escaped_template(l, Template_Cooked{value = str.JS_String(""), valid = false})
 		return kind
 	}
-	decoded, has_lone, clone_err := str.js_builder_finish_clone(sb, l.allocator)
-	if clone_err == .None {
-		_save_escaped_template(
-			l,
-			Template_Cooked{
-				value              = decoded,
-				valid              = true,
-				has_lone_surrogate = has_lone,
-			},
-			len(decoded) > 0,
-		)
+	decoded, has_lone, fin_err := str.js_builder_finish(sb)
+	if fin_err == .None {
+		cloned, clone_err := _slab_clone_bytes(l, transmute([]u8)decoded)
+		if clone_err == .None {
+			_save_escaped_template(
+				l,
+				Template_Cooked{
+					value              = cloned,
+					valid              = true,
+					has_lone_surrogate = has_lone,
+				},
+			)
+		}
 	}
 	return kind
 }
@@ -757,8 +1359,8 @@ _find_byte_simd :: proc "contextless" (bytes: []u8, target: u8) -> int #no_bound
 		for i + 16 <= n {
 			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
 			eq := simd.lanes_eq(chunk, v_target)
-			mask := transmute(u16)simd.extract_msbs(eq)
-			if mask != 0 {
+			if simd.reduce_or(eq) != 0 {
+				mask := transmute(u16)simd.extract_msbs(eq)
 				return i + int(intrinsics.count_trailing_zeros(mask))
 			}
 			i += 16

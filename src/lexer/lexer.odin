@@ -17,12 +17,32 @@ Lexer_Options :: struct {
 	host_stops:     Host_Stop_Set,
 }
 
+// Monotonic entry for a decoded escaped string or identifier token, ordered by host start offset.
+Escaped_String_Entry :: struct {
+	start: u32,
+	value: str.JS_String,
+}
+
+// Monotonic entry for a decoded escaped template token, ordered by host start offset.
+Escaped_Template_Entry :: struct {
+	start: u32,
+	value: Template_Cooked,
+}
+
+@(private = "file")
+ESCAPED_SLAB_DEFAULT_SIZE :: 8 * 1024
+
+@(private = "file")
+ESCAPED_SLAB_MAX_IN_SLAB :: 4 * 1024
+
 // POD checkpoint saved and restored across speculative parser lookahead.
 Lexer_Checkpoint :: struct {
 	pos:                        u32,
 	diag_len:                   int,
 	deferred_module_errors_len: int,
 	tokens_len:                 int,
+	escaped_strings_len:        u32,
+	escaped_templates_len:      u32,
 	host_brace_depth:           u32,
 	pending:                    Pending_Flags,
 	trivia:                     Trivia_Checkpoint,
@@ -44,9 +64,11 @@ Lexer :: struct {
 	trivia:                 Trivia_Builder,
 	tokens:                 [dynamic]Token,
 	deferred_module_errors: [dynamic]diag.Diagnostic,
-	escaped_strings:        map[u32]str.JS_String,
-	escaped_templates:      map[u32]Template_Cooked,
-	owned_buffers:          [dynamic]string,
+	escaped_strings:        [dynamic]Escaped_String_Entry,
+	escaped_templates:      [dynamic]Escaped_Template_Entry,
+	escaped_slabs:          [dynamic][]u8,
+	slab_cur:               []u8,
+	slab_pos:               int,
 	str_builder:            str.JS_String_Builder,
 	str_builder_init:       bool,
 	last_regex_flags:       RegExp_Flags,
@@ -82,10 +104,10 @@ init :: proc(
 	l.deferred_module_errors.allocator = allocator
 	l.escaped_strings.allocator = allocator
 	l.escaped_templates.allocator = allocator
-	l.owned_buffers.allocator = allocator
+	l.escaped_slabs.allocator = allocator
 
 	if opts.collect_tokens {
-		init_cap := max(len(l.bytes) / 3 + 8, 16)
+		init_cap := min(len(l.bytes) / 8 + 32, 32768)
 		if err := non_zero_reserve(&l.tokens, init_cap); err != .None {
 			return err
 		}
@@ -94,7 +116,7 @@ init :: proc(
 	return .None
 }
 
-// Release all dynamic buffers, maps, and decoded strings owned by l and zero it.
+// Release all dynamic buffers, slabs, and decoded strings owned by l and zero it.
 destroy :: proc(l: ^Lexer) {
 	if l == nil {
 		return
@@ -105,11 +127,11 @@ destroy :: proc(l: ^Lexer) {
 	delete(l.escaped_strings)
 	delete(l.escaped_templates)
 	if l.allocator.procedure != nil {
-		for s in l.owned_buffers {
-			delete(s, l.allocator)
+		for slab in l.escaped_slabs {
+			delete(slab, l.allocator)
 		}
 	}
-	delete(l.owned_buffers)
+	delete(l.escaped_slabs)
 	if l.str_builder_init {
 		str.js_builder_destroy(&l.str_builder)
 	}
@@ -213,6 +235,8 @@ checkpoint :: proc "contextless" (l: ^Lexer) -> Lexer_Checkpoint {
 		diag_len                   = diag_len,
 		deferred_module_errors_len = len(l.deferred_module_errors),
 		tokens_len                 = len(l.tokens),
+		escaped_strings_len        = u32(len(l.escaped_strings)),
+		escaped_templates_len      = u32(len(l.escaped_templates)),
 		host_brace_depth           = l.host_brace_depth,
 		pending                    = l.pending,
 		trivia                     = trivia_checkpoint(&l.trivia),
@@ -233,6 +257,12 @@ rewind :: proc(l: ^Lexer, cp: Lexer_Checkpoint) {
 	if len(l.tokens) > cp.tokens_len {
 		resize(&l.tokens, cp.tokens_len)
 	}
+	if len(l.escaped_strings) > int(cp.escaped_strings_len) {
+		resize(&l.escaped_strings, int(cp.escaped_strings_len))
+	}
+	if len(l.escaped_templates) > int(cp.escaped_templates_len) {
+		resize(&l.escaped_templates, int(cp.escaped_templates_len))
+	}
 	trivia_rewind(&l.trivia, cp.trivia)
 }
 
@@ -241,6 +271,12 @@ resume :: proc(l: ^Lexer, cp: Lexer_Checkpoint) {
 	l.pos = cp.pos
 	l.host_brace_depth = cp.host_brace_depth
 	l.pending = {}
+	if len(l.escaped_strings) > int(cp.escaped_strings_len) {
+		resize(&l.escaped_strings, int(cp.escaped_strings_len))
+	}
+	if len(l.escaped_templates) > int(cp.escaped_templates_len) {
+		resize(&l.escaped_templates, int(cp.escaped_templates_len))
+	}
 	trivia_resume(&l.trivia, cp.trivia)
 }
 
@@ -314,7 +350,10 @@ token_raw :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) -> string 
 @(require_results)
 token_ident_str :: proc(l: ^Lexer, tok: Token) -> string {
 	if .Escaped in tok.flags {
-		if v, ok := l.escaped_strings[tok.start]; ok {
+		if l == nil {
+			return ""
+		}
+		if v, ok := _lookup_escaped_string(l.escaped_strings[:], tok.start); ok {
 			return string(v)
 		}
 		return ""
@@ -463,23 +502,195 @@ _ensure_str_builder :: proc(l: ^Lexer) -> (^str.JS_String_Builder, mem.Allocator
 	return &l.str_builder, .None
 }
 
-@(private)
-_save_escaped_js_string :: proc(l: ^Lexer, js: str.JS_String, owned: bool) {
-	if owned {
-		_, _ = append(&l.owned_buffers, string(js))
+@(private, require_results)
+_slab_alloc :: #force_inline proc(l: ^Lexer, size: int) -> ([]u8, mem.Allocator_Error) {
+	if size <= 0 {
+		return nil, .None
 	}
-	host_start := l.token_start + l.base_offset
-	l.escaped_strings[host_start] = js
-	l.pending += {.Escaped}
+	if intrinsics.likely(size <= len(l.slab_cur) - l.slab_pos) {
+		start := l.slab_pos
+		l.slab_pos = start + size
+		return l.slab_cur[start:start + size], .None
+	}
+	return _slab_alloc_slow(l, size)
+}
+
+@(private = "file", require_results)
+_slab_alloc_slow :: #force_no_inline proc(l: ^Lexer, size: int) -> ([]u8, mem.Allocator_Error) {
+	if size > ESCAPED_SLAB_MAX_IN_SLAB {
+		big, err := non_zero_make([]u8, size, l.allocator)
+		if err != .None {
+			return nil, err
+		}
+		if _, app_err := non_zero_append(&l.escaped_slabs, big); app_err != .None {
+			delete(big, l.allocator)
+			return nil, app_err
+		}
+		return big, .None
+	}
+
+	slab, err := non_zero_make([]u8, ESCAPED_SLAB_DEFAULT_SIZE, l.allocator)
+	if err != .None {
+		return nil, err
+	}
+	if _, app_err := non_zero_append(&l.escaped_slabs, slab); app_err != .None {
+		delete(slab, l.allocator)
+		return nil, app_err
+	}
+	l.slab_cur = slab
+	l.slab_pos = size
+	return slab[:size], .None
+}
+
+@(private, require_results)
+_slab_ensure_cur :: proc(l: ^Lexer, min_free: int) -> bool {
+	if len(l.slab_cur) - l.slab_pos >= min_free {
+		return true
+	}
+	if min_free > ESCAPED_SLAB_MAX_IN_SLAB {
+		return false
+	}
+	slab, err := non_zero_make([]u8, ESCAPED_SLAB_DEFAULT_SIZE, l.allocator)
+	if err != .None {
+		return false
+	}
+	if _, app_err := non_zero_append(&l.escaped_slabs, slab); app_err != .None {
+		delete(slab, l.allocator)
+		return false
+	}
+	l.slab_cur = slab
+	l.slab_pos = 0
+	return true
+}
+
+@(private, require_results)
+_slab_clone_bytes :: #force_inline proc(l: ^Lexer, data: []u8) -> (str.JS_String, mem.Allocator_Error) {
+	if len(data) == 0 {
+		return str.JS_String(""), .None
+	}
+	dst, err := _slab_alloc(l, len(data))
+	if err != .None {
+		return str.JS_String(""), err
+	}
+	copy(dst, data)
+	return str.JS_String(string(dst)), .None
+}
+
+@(private, require_results)
+_lookup_escaped_string :: #force_inline proc "contextless" (
+	entries: []Escaped_String_Entry,
+	start: u32,
+) -> (
+	str.JS_String,
+	bool,
+) #no_bounds_check {
+	n := len(entries)
+	if n == 0 {
+		return str.JS_String(""), false
+	}
+	if intrinsics.likely(entries[n - 1].start == start) {
+		return entries[n - 1].value, true
+	}
+	lo := 0
+	hi := n - 1
+	for lo < hi {
+		mid := lo + ((hi - lo) >> 1)
+		mid_start := entries[mid].start
+		if mid_start < start {
+			lo = mid + 1
+		} else if mid_start > start {
+			hi = mid
+		} else {
+			return entries[mid].value, true
+		}
+	}
+	return str.JS_String(""), false
+}
+
+@(private, require_results)
+_lookup_escaped_template :: #force_inline proc "contextless" (
+	entries: []Escaped_Template_Entry,
+	start: u32,
+) -> (
+	Template_Cooked,
+	bool,
+) #no_bounds_check {
+	n := len(entries)
+	if n == 0 {
+		return Template_Cooked{}, false
+	}
+	if intrinsics.likely(entries[n - 1].start == start) {
+		return entries[n - 1].value, true
+	}
+	lo := 0
+	hi := n - 1
+	for lo < hi {
+		mid := lo + ((hi - lo) >> 1)
+		mid_start := entries[mid].start
+		if mid_start < start {
+			lo = mid + 1
+		} else if mid_start > start {
+			hi = mid
+		} else {
+			return entries[mid].value, true
+		}
+	}
+	return Template_Cooked{}, false
+}
+
+@(private = "file")
+_save_escaped_js_string_grow :: #force_no_inline proc(l: ^Lexer, entry: Escaped_String_Entry) {
+	_, _ = non_zero_append(&l.escaped_strings, entry)
 }
 
 @(private)
-_save_escaped_template :: proc(l: ^Lexer, tc: Template_Cooked, owned: bool) {
-	if owned {
-		_, _ = append(&l.owned_buffers, string(tc.value))
-	}
+_save_escaped_js_string :: #force_inline proc(l: ^Lexer, js: str.JS_String) #no_bounds_check {
 	host_start := l.token_start + l.base_offset
-	l.escaped_templates[host_start] = tc
+	raw := (^runtime.Raw_Dynamic_Array)(&l.escaped_strings)
+	cur_len := raw.len
+	if cur_len > 0 {
+		ptr := ([^]Escaped_String_Entry)(raw.data)
+		if intrinsics.unlikely(ptr[cur_len - 1].start == host_start) {
+			ptr[cur_len - 1].value = js
+			l.pending += {.Escaped}
+			return
+		}
+	}
+	entry := Escaped_String_Entry{start = host_start, value = js}
+	if intrinsics.likely(cur_len < raw.cap) {
+		([^]Escaped_String_Entry)(raw.data)[cur_len] = entry
+		raw.len = cur_len + 1
+	} else {
+		_save_escaped_js_string_grow(l, entry)
+	}
+	l.pending += {.Escaped}
+}
+
+@(private = "file")
+_save_escaped_template_grow :: #force_no_inline proc(l: ^Lexer, entry: Escaped_Template_Entry) {
+	_, _ = non_zero_append(&l.escaped_templates, entry)
+}
+
+@(private)
+_save_escaped_template :: #force_inline proc(l: ^Lexer, tc: Template_Cooked) #no_bounds_check {
+	host_start := l.token_start + l.base_offset
+	raw := (^runtime.Raw_Dynamic_Array)(&l.escaped_templates)
+	cur_len := raw.len
+	if cur_len > 0 {
+		ptr := ([^]Escaped_Template_Entry)(raw.data)
+		if intrinsics.unlikely(ptr[cur_len - 1].start == host_start) {
+			ptr[cur_len - 1].value = tc
+			l.pending += {.Escaped}
+			return
+		}
+	}
+	entry := Escaped_Template_Entry{start = host_start, value = tc}
+	if intrinsics.likely(cur_len < raw.cap) {
+		([^]Escaped_Template_Entry)(raw.data)[cur_len] = entry
+		raw.len = cur_len + 1
+	} else {
+		_save_escaped_template_grow(l, entry)
+	}
 	l.pending += {.Escaped}
 }
 
@@ -543,7 +754,7 @@ _push_collected_token :: #force_inline proc(l: ^Lexer, tok: Token) #no_bounds_ch
 
 @(private = "file")
 _push_collected_token_grow :: #force_no_inline proc(l: ^Lexer, tok: Token) {
-	_, _ = append(&l.tokens, tok)
+	_, _ = non_zero_append(&l.tokens, tok)
 }
 
 @(private = "file", require_results)
@@ -556,6 +767,28 @@ _finish_fresh_token :: #force_inline proc(
 		start = local_start + l.base_offset,
 		end   = local_end + l.base_offset,
 		kind  = kind,
+	}
+	if intrinsics.unlikely(l.opts.collect_tokens) {
+		_push_collected_token(l, tok)
+	}
+	if !l.trivia.skip_trivia {
+		trivia_set_previous_token(&l.trivia, tok)
+	}
+	return tok
+}
+
+@(private = "file", require_results)
+_finish_fresh_token_flags :: #force_inline proc(
+	l: ^Lexer,
+	kind: Token_Kind,
+	local_start, local_end: u32,
+	flags: Token_Flags,
+) -> Token {
+	tok := Token{
+		start = local_start + l.base_offset,
+		end   = local_end + l.base_offset,
+		kind  = kind,
+		flags = flags,
 	}
 	if intrinsics.unlikely(l.opts.collect_tokens) {
 		_push_collected_token(l, tok)
@@ -1028,8 +1261,13 @@ _th_tpl :: proc(l: ^Lexer, pos: u32) -> Token {
 	l.token_start = pos
 	l.pos = pos + 1
 	kind := _read_template_literal(l, .Template_Head, .No_Sub_Template)
-	if intrinsics.likely(l.pending == {}) {
+	pending := l.pending
+	if intrinsics.likely(pending == {}) {
 		return _finish_fresh_token(l, kind, pos, l.pos)
+	}
+	if intrinsics.likely(pending == {.Escaped}) {
+		l.pending = {}
+		return _finish_fresh_token_flags(l, kind, pos, l.pos, {.Escaped})
 	}
 	return _finish_next_inner(l, kind, .Push)
 }
@@ -1243,8 +1481,13 @@ _th_min :: proc(l: ^Lexer, pos: u32) -> Token #no_bounds_check {
 _th_qod :: proc(l: ^Lexer, pos: u32) -> Token #no_bounds_check {
 	l.token_start = pos
 	kind := _read_string_literal(l, '"')
-	if intrinsics.likely(kind == .Str && l.pending == {}) {
+	pending := l.pending
+	if intrinsics.likely(kind == .Str && pending == {}) {
 		return _finish_fresh_token(l, .Str, pos, l.pos)
+	}
+	if intrinsics.likely(kind == .Str && pending == {.Escaped}) {
+		l.pending = {}
+		return _finish_fresh_token_flags(l, .Str, pos, l.pos, {.Escaped})
 	}
 	return _finish_next_inner(l, kind, .Push)
 }
@@ -1253,8 +1496,13 @@ _th_qod :: proc(l: ^Lexer, pos: u32) -> Token #no_bounds_check {
 _th_qos :: proc(l: ^Lexer, pos: u32) -> Token #no_bounds_check {
 	l.token_start = pos
 	kind := _read_string_literal(l, '\'')
-	if intrinsics.likely(kind == .Str && l.pending == {}) {
+	pending := l.pending
+	if intrinsics.likely(kind == .Str && pending == {}) {
 		return _finish_fresh_token(l, .Str, pos, l.pos)
+	}
+	if intrinsics.likely(kind == .Str && pending == {.Escaped}) {
+		l.pending = {}
+		return _finish_fresh_token_flags(l, .Str, pos, l.pos, {.Escaped})
 	}
 	return _finish_next_inner(l, kind, .Push)
 }

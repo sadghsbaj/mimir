@@ -2,6 +2,7 @@ package lexer
 
 import "base:runtime"
 import "core:math"
+import "core:strings"
 import "core:testing"
 import "mimir:diag"
 import "mimir:source"
@@ -958,4 +959,144 @@ test_zero_allocation_unescaped_stream :: proc(t: ^testing.T) {
 		tok = next_token(&l)
 	}
 	testing.expect(t, count > 30)
+}
+
+@(test)
+test_escaped_slab_monotonic_rewind_and_simd_boundaries :: proc(t: ^testing.T) {
+	// 1. Long plain strings & templates exercising 64B/16B NEON boundaries (eq0..eq3 + tail).
+	sb_long := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb_long)
+	for length in ([?]int{0, 1, 3, 4, 5, 15, 16, 19, 20, 21, 35, 36, 51, 52, 67, 68, 83, 84, 85, 148, 160}) {
+		strings.write_byte(&sb_long, '"')
+		for i in 0 ..< length {
+			strings.write_byte(&sb_long, u8('a' + (i % 26)))
+		}
+		strings.write_string(&sb_long, "\" ")
+
+		strings.write_byte(&sb_long, '`')
+		for i in 0 ..< length {
+			strings.write_byte(&sb_long, u8('A' + (i % 26)))
+		}
+		strings.write_string(&sb_long, "` ")
+	}
+	sf_long := _make_sf(t, strings.to_string(sb_long))
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	l_long: Lexer
+	testing.expect_value(t, init(&l_long, &sf_long, &bag, {}, context.allocator), .None)
+	defer destroy(&l_long)
+
+	tok := first_token(&l_long)
+	for length in ([?]int{0, 1, 3, 4, 5, 15, 16, 19, 20, 21, 35, 36, 51, 52, 67, 68, 83, 84, 85, 148, 160}) {
+		testing.expect_value(t, tok.kind, Token_Kind.Str)
+		testing.expect_value(t, len(token_string_value(&l_long, tok)), length)
+		tok = next_token(&l_long)
+
+		testing.expect_value(t, tok.kind, Token_Kind.No_Sub_Template)
+		tc := token_template_cooked(&l_long, tok)
+		testing.expect(t, tc.valid)
+		testing.expect_value(t, len(tc.value), length)
+		tok = next_token(&l_long)
+	}
+	testing.expect_value(t, tok.kind, Token_Kind.Eof)
+	testing.expect_value(t, len(bag.items), 0)
+
+	// 2. Fast-to-slow handoff (ASCII escapes -> surrogate pair / lone surrogate / octal / invalid template),
+	//    empty line-continuation strings, and checkpoint/rewind truncation.
+	handoff_src := `"a\n\t\u00e9\u{1F600}\x41\xFF" "pre\n\"ok\"\uD83D\uDE00\uD800\07" "\` + "\n" + `" ` +
+		"`t1\\r\\n\\t\\u00e9\\uD83D\\uDE00\\uD800` `ok\\n\\8bad` `\\\n`"
+	sf_ho := _make_sf(t, handoff_src, source.descriptor_js(.Script))
+	l_ho: Lexer
+	testing.expect_value(t, init(&l_ho, &sf_ho, &bag, {}, context.allocator), .None)
+	defer destroy(&l_ho)
+
+	s0 := first_token(&l_ho)
+	testing.expect_value(t, string(token_string_value(&l_ho, s0)), "a\n\t\u00e9\U0001F600A\u00FF")
+
+	// Checkpoint before s1, lex s1 + s2 + t0 + t1, then rewind and verify re-lex + earlier lookup!
+	cp := checkpoint(&l_ho)
+	s1 := next_token(&l_ho)
+	s2 := next_token(&l_ho)
+	t0 := next_token(&l_ho)
+	t1 := next_token(&l_ho)
+	t2 := next_token(&l_ho)
+	testing.expect(t, str.js_str_has_lone_surrogate(token_string_value(&l_ho, s1)))
+	testing.expect_value(t, string(token_string_value(&l_ho, s2)), "")
+
+	c0 := token_template_cooked(&l_ho, t0)
+	testing.expect(t, c0.valid)
+	testing.expect(t, c0.has_lone_surrogate)
+	testing.expect(t, str.js_str_has_lone_surrogate(c0.value))
+
+	c1 := token_template_cooked(&l_ho, t1)
+	testing.expect(t, !c1.valid)
+
+	c2 := token_template_cooked(&l_ho, t2)
+	testing.expect(t, c2.valid)
+	testing.expect_value(t, string(c2.value), "")
+
+	// Rewind to cp and verify monotonic escaped arrays were truncated cleanly and binary search still finds s0.
+	rewind(&l_ho, cp)
+	testing.expect_value(t, len(l_ho.escaped_strings), 1)
+	testing.expect_value(t, len(l_ho.escaped_templates), 0)
+	testing.expect_value(t, string(token_string_value(&l_ho, s0)), "a\n\t\u00e9\U0001F600A\u00FF")
+
+	// Re-lex after rewind and verify binary search finds all earlier entries in reverse order.
+	s1_again := next_token(&l_ho)
+	s2_again := next_token(&l_ho)
+	testing.expect_value(t, string(token_string_value(&l_ho, s0)), "a\n\t\u00e9\U0001F600A\u00FF")
+	testing.expect(t, str.js_str_has_lone_surrogate(token_string_value(&l_ho, s1_again)))
+	testing.expect_value(t, string(token_string_value(&l_ho, s2_again)), "")
+
+	// 3. Multi-slab growth (> 20 KiB across multiple 8 KiB slabs) + oversized > 4 KiB escaped string
+	//    verifying pointer stability for ALL earlier decoded slices and 0 memory leaks.
+	sb_slab := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb_slab)
+	N_STRS :: 260
+	for i in 0 ..< N_STRS {
+		strings.write_string(&sb_slab, `"chunk-prefix-0123456789\nline2\t\"quoted\"-`)
+		for j in 0 ..< 48 {
+			strings.write_byte(&sb_slab, u8('a' + ((i + j) % 26)))
+		}
+		strings.write_string(&sb_slab, `" `)
+	}
+	// Append an oversized > 5 KiB escaped string (bypasses 4 KiB slab cap -> dedicated slab).
+	strings.write_byte(&sb_slab, '"')
+	for _ in 0 ..< 5120 {
+		strings.write_byte(&sb_slab, 'x')
+	}
+	strings.write_string(&sb_slab, `\nend"`)
+
+	sf_slab := _make_sf(t, strings.to_string(sb_slab))
+	l_slab: Lexer
+	testing.expect_value(t, init(&l_slab, &sf_slab, &bag, {collect_tokens = true}, context.allocator), .None)
+	defer destroy(&l_slab)
+
+	saved_vals := make([dynamic]str.JS_String, 0, N_STRS + 1, context.allocator)
+	defer delete(saved_vals)
+	saved_toks := make([dynamic]Token, 0, N_STRS + 1, context.allocator)
+	defer delete(saved_toks)
+
+	st := first_token(&l_slab)
+	for st.kind != .Eof {
+		testing.expect_value(t, st.kind, Token_Kind.Str)
+		testing.expect(t, token_is_escaped(st))
+		_, _ = append(&saved_toks, st)
+		_, _ = append(&saved_vals, token_string_value(&l_slab, st))
+		st = next_token(&l_slab)
+	}
+	testing.expect_value(t, len(saved_toks), N_STRS + 1)
+	testing.expect(t, len(l_slab.escaped_slabs) >= 3)
+
+	// Re-lookup EVERY earlier token via binary search and verify exact content & pointer stability.
+	for i in 0 ..< len(saved_toks) {
+		got := token_string_value(&l_slab, saved_toks[i])
+		testing.expect_value(t, string(got), string(saved_vals[i]))
+	}
+	big_val := string(saved_vals[N_STRS])
+	testing.expect_value(t, len(big_val), 5120 + 4) // 5120 'x' + '\n' + "end"
+	testing.expect_value(t, big_val[5120:], "\nend")
+	testing.expect_value(t, len(bag.items), 0)
 }

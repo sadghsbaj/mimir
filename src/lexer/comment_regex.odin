@@ -858,16 +858,20 @@ _read_ident_escape_tail :: proc(
 		break
 	}
 
-	decoded, _, clone_err := str.js_builder_finish_clone(sb, l.allocator)
+	decoded, _, fin_err := str.js_builder_finish(sb)
+	if fin_err != .None {
+		return .Private_Ident if is_private else .Ident
+	}
+	cloned, clone_err := _slab_clone_bytes(l, transmute([]u8)decoded)
 	if clone_err != .None {
 		return .Private_Ident if is_private else .Ident
 	}
-	_save_escaped_js_string(l, decoded, len(decoded) > 0)
+	_save_escaped_js_string(l, cloned)
 
 	if is_private {
 		return .Private_Ident
 	}
-	return match_keyword(transmute([]u8)string(decoded))
+	return match_keyword(transmute([]u8)string(cloned))
 }
 
 // Decode `\uXXXX` or `\u{H...}` inside an identifier (rejecting ALL surrogates 0xD800..=0xDFFF).
