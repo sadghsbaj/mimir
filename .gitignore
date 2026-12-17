@@ -1,5 +1,6 @@
 # Local third-party reference code (root only)
 /references/
+/.worktrees/
 
 # Build artifacts
 build/
