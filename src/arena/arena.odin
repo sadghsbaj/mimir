@@ -177,14 +177,14 @@ temp_end :: proc(t: Temp) {
 
 // Allocates a zero-initialized `^T` directly from `a` (bypasses `mem.Allocator` vtable when `!ASAN_ENABLED`).
 @(require_results)
-alloc :: proc(a: ^Arena, $T: typeid, loc := #caller_location) -> (ptr: ^T, err: virtual.Allocator_Error) {
+alloc :: #force_inline proc(a: ^Arena, $T: typeid, loc := #caller_location) -> (ptr: ^T, err: virtual.Allocator_Error) {
 	buf := _alloc_bytes(a, size_of(T), align_of(T), loc) or_return
 	return (^T)(raw_data(buf)), nil
 }
 
 // Allocates a `^T` initialized with `val` directly from `a`.
 @(require_results)
-alloc_clone :: proc(a: ^Arena, val: $T, loc := #caller_location) -> (ptr: ^T, err: virtual.Allocator_Error) {
+alloc_clone :: #force_inline proc(a: ^Arena, val: $T, loc := #caller_location) -> (ptr: ^T, err: virtual.Allocator_Error) {
 	ptr = alloc(a, T, loc) or_return
 	if ptr != nil {
 		ptr^ = val
@@ -194,7 +194,7 @@ alloc_clone :: proc(a: ^Arena, val: $T, loc := #caller_location) -> (ptr: ^T, er
 
 // Allocates a zero-initialized `[]T` of length `count` directly from `a`.
 @(require_results)
-alloc_slice :: proc(
+alloc_slice :: #force_inline proc(
 	a: ^Arena,
 	$T: typeid,
 	#any_int count: int,
@@ -217,7 +217,7 @@ alloc_slice :: proc(
 
 // Allocates a `[]T` copy of `src` in `a` (returns `nil, nil` for empty `src`).
 @(require_results)
-alloc_slice_clone :: proc(a: ^Arena, src: []$T, loc := #caller_location) -> (dst: []T, err: virtual.Allocator_Error) {
+alloc_slice_clone :: #force_inline proc(a: ^Arena, src: []$T, loc := #caller_location) -> (dst: []T, err: virtual.Allocator_Error) {
 	if len(src) == 0 {
 		return nil, nil
 	}

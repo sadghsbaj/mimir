@@ -2,42 +2,13 @@
 #+private
 package parser
 
-import "core:mem"
+import "base:intrinsics"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
 import sp "mimir:span"
 import "mimir:str"
 import "mimir:syntax"
-
-// Stack-backed list buffer for common short AST lists (<= N items: zero intermediate heap/arena growth,
-// finalized with one exact alloc_slice_from_buf; > N items spills into an arena-backed [dynamic]T).
-Small_Buf :: struct($T: typeid, $N: int = 16) {
-	inline:   [dynamic; N]T,
-	overflow: [dynamic]T,
-	spilled:  bool,
-}
-
-small_buf_push :: #force_inline proc(b: ^Small_Buf($T, $N), item: T, alloc: mem.Allocator) {
-	if !b.spilled {
-		if len(b.inline) < cap(b.inline) {
-			append(&b.inline, item)
-			return
-		}
-		b.overflow, _ = make([dynamic]T, 0, N * 2, alloc)
-		_, _ = append(&b.overflow, ..b.inline[:])
-		b.spilled = true
-	}
-	_, _ = append(&b.overflow, item)
-}
-
-@(require_results)
-small_buf_finish :: proc(p: ^Parser, b: ^Small_Buf($T, $N)) -> []T {
-	if b.spilled {
-		return b.overflow[:]
-	}
-	return alloc_slice_from_buf(p, b.inline[:])
-}
 
 // Compute a span enclosing `base` and all valid non-SPAN_NONE child spans (monotonicity guarantee).
 @(require_results)
@@ -87,7 +58,8 @@ parse_expr :: proc(p: ^Parser) -> ast.Expr {
 		return first
 	}
 
-	exprs: Small_Buf(ast.Expr, 16)
+	exprs: Small_Buf(ast.Expr, 4) = ---
+	small_buf_init(&exprs)
 	small_buf_push(&exprs, first, p.alloc)
 
 	for eat(p, .Comma) && !has_fatal_error(p) {
@@ -117,20 +89,8 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 
 	start := cur_start(p)
 
-	// Fast path: single-identifier arrow `x => ...`.
-	if at(p, .Ident) {
-		next := peek_token(p)
-		if next.kind == .Arrow && !lexer.token_is_on_new_line(next) {
-			pure := take_no_side_effects_comment(p)
-			ident_span := lexer.token_span(p.cur_tok)
-			ident_name := cur_ident_str(p)
-			bump_any(p)
-			return parse_simple_arrow_function(p, start, ident_name, ident_span, false, pure)
-		}
-	}
-
 	// Async arrow or async(...) call disambiguation.
-	if at(p, .Async) && !lexer.token_is_escaped(p.cur_tok) {
+	if intrinsics.unlikely(at(p, .Async)) && !lexer.token_is_escaped(p.cur_tok) {
 		next := peek_token(p)
 		if !lexer.token_is_on_new_line(next) {
 			if next.kind == .L_Paren {
@@ -145,7 +105,7 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 				lhs := parse_lhs_expression_rest(p, expr, start, false, false)
 				lhs = parse_update_expression_postfix(p, lhs, start)
 				lhs = parse_binary_expression_rest(p, lhs, start, false, .Lowest)
-				return _parse_assignment_after_binary(p, lhs, start, false)
+				return parse_assignment_after_binary(p, lhs, start, false)
 			}
 
 			if lexer.kind_is_identifier(next.kind) || next.kind == .Await || next.kind == .Yield {
@@ -175,37 +135,47 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 	}
 
 	// Yield expression (in generator context or unambiguous yield outside generator).
-	if _is_yield_expression(p) {
+	if intrinsics.unlikely(at(p, .Yield)) && _is_yield_expression(p) {
 		return _parse_yield_expression(p)
 	}
 
+	nse_start, nse_end, has_nse := peek_no_side_effects_comment(p)
 	lhs := parse_binary_expression_or_higher(p, .Lowest)
+	k := cur_kind(p)
+	if k != .Arrow && k != .Question && !lexer.kind_is_assignment_op(k) {
+		return lhs
+	}
 	lhs_parenthesized := _is_expr_parenthesized(lhs, start)
-	return _parse_assignment_after_binary(p, lhs, start, lhs_parenthesized)
+	return parse_assignment_after_binary(p, lhs, start, lhs_parenthesized, has_nse, nse_start, nse_end)
 }
 
-@(private = "file", require_results)
-_parse_assignment_after_binary :: proc(
+@(require_results)
+parse_assignment_after_binary :: proc(
 	p: ^Parser,
 	lhs: ast.Expr,
 	lhs_start: u32,
 	lhs_parenthesized: bool,
+	has_nse := false,
+	nse_start: u32 = 0,
+	nse_end: u32 = 0,
 ) -> ast.Expr {
 	if has_fatal_error(p) {
 		return lhs
 	}
 
-	// Single contextual-identifier arrow (`of =>`, `let =>`, `get =>`, `async =>`, etc.).
+	// Single-identifier arrow (`x =>`, `of =>`, `let =>`, `get =>`, `async =>`, etc.).
 	if at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) && !lhs_parenthesized {
 		if ident, is_ident := lhs.(^ast.Ident_Ref); is_ident && ident != nil {
-			return parse_simple_arrow_function(p, lhs_start, ident.name, ident.span, false, false)
+			if intrinsics.unlikely(has_nse) {
+				lexer.trivia_mark_no_side_effects_comments_applied(&p.lex.trivia, nse_start, nse_end)
+			}
+			return parse_simple_arrow_function(p, lhs_start, ident.name, ident.span, false, has_nse)
 		}
 	}
 
 	// Conditional expression (`test ? consequent : alternate`).
-	cond := parse_conditional_expression_rest(p, lhs, lhs_start)
-	if ast.expr_rawptr(cond) != ast.expr_rawptr(lhs) {
-		return cond
+	if at(p, .Question) {
+		return parse_conditional_expression_rest(p, lhs, lhs_start)
 	}
 
 	// Assignment operators (`=`, `+=`, `-=`, ..., `??=`).
@@ -287,7 +257,7 @@ parse_binary_expression_or_higher :: proc(
 	start := cur_start(p)
 
 	// Private field brand check `#id in expr`.
-	if ctx_has_in(p.ctx) && at(p, .Private_Ident) {
+	if intrinsics.unlikely(at(p, .Private_Ident)) && ctx_has_in(p.ctx) {
 		if min_prec >= .Compare {
 			_ = error_at(
 				p,
@@ -312,6 +282,11 @@ parse_binary_expression_or_higher :: proc(
 	}
 
 	lhs := parse_unary_expression_or_higher(p)
+	k := cur_kind(p)
+	prec := token_precedence(k)
+	if (prec == .Lowest || (prec <= min_prec && k != .Star2)) && k != .R_Angle {
+		return lhs
+	}
 	lhs_paren := _is_expr_parenthesized(lhs, start)
 	return parse_binary_expression_rest(p, lhs, start, lhs_paren, min_prec)
 }
@@ -446,14 +421,15 @@ parse_binary_expression_rest :: proc(
 
 @(require_results)
 parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
-	if !enter_depth(p) {
-		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
-	}
-	defer exit_depth(p)
-
 	start := cur_start(p)
+	k := cur_kind(p)
 
-	if un_op, is_un := token_to_unary_op(cur_kind(p)); is_un {
+	if un_op, is_un := token_to_unary_op(k); is_un {
+		if !enter_depth(p) {
+			return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+		}
+		defer exit_depth(p)
+
 		if syntax.unary_op_is_keyword(un_op) && lexer.token_is_escaped(p.cur_tok) {
 			_ = error_at(
 				p,
@@ -476,7 +452,12 @@ parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 		)
 	}
 
-	if at(p, .Await) && !lexer.token_is_escaped(p.cur_tok) {
+	if intrinsics.unlikely(k == .Await) && !lexer.token_is_escaped(p.cur_tok) {
+		if !enter_depth(p) {
+			return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+		}
+		defer exit_depth(p)
+
 		if ctx_has_await(p.ctx) {
 			// Inside cover_depth > 0, recover gracefully if `await` is followed by a delimiter
 			// (e.g. `async (await) => {}` or `({ await })`).
@@ -492,6 +473,16 @@ parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 					)
 					return parse_identifier_reference(p)
 				}
+			}
+			p.state.mentions_await = true
+			if ctx_has_disallow_await_expr(p.ctx) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_AWAIT,
+					lexer.token_span(p.cur_tok),
+					"await_in_disallowed_context",
+					found = "await",
+				)
 			}
 			bump_any(p)
 			arg := parse_unary_expression_or_higher(p)
@@ -547,7 +538,12 @@ parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 		p.state.mentions_await = true
 	}
 
-	if upd_op, is_upd := token_to_update_op(cur_kind(p)); is_upd {
+	if upd_op, is_upd := token_to_update_op(k); is_upd {
+		if !enter_depth(p) {
+			return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+		}
+		defer exit_depth(p)
+
 		bump_any(p)
 		arg_expr := parse_unary_expression_or_higher(p)
 		target := expr_to_simple_assign_target(p, arg_expr)
@@ -567,14 +563,23 @@ parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 }
 
 @(require_results)
-parse_update_expression :: proc(p: ^Parser) -> ast.Expr {
+parse_update_expression :: #force_inline proc(p: ^Parser) -> ast.Expr {
 	start := cur_start(p)
 	lhs := parse_lhs_expression_or_higher(p)
 	return parse_update_expression_postfix(p, lhs, start)
 }
 
 @(require_results)
-parse_update_expression_postfix :: proc(p: ^Parser, lhs: ast.Expr, start: u32) -> ast.Expr {
+parse_update_expression_postfix :: #force_inline proc(p: ^Parser, lhs: ast.Expr, start: u32) -> ast.Expr {
+	k := cur_kind(p)
+	if intrinsics.unlikely(k == .Plus2 || k == .Minus2) {
+		return _parse_update_expression_postfix_slow(p, lhs, start)
+	}
+	return lhs
+}
+
+@(private = "file", require_results)
+_parse_update_expression_postfix_slow :: proc(p: ^Parser, lhs: ast.Expr, start: u32) -> ast.Expr {
 	if has_fatal_error(p) {
 		return lhs
 	}
@@ -601,20 +606,21 @@ parse_update_expression_postfix :: proc(p: ^Parser, lhs: ast.Expr, start: u32) -
 
 @(require_results)
 parse_lhs_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
-	if !enter_depth(p) {
-		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
-	}
-	defer exit_depth(p)
-
 	start := cur_start(p)
 	leading_pure := take_pure_comment(p)
 
-	if at(p, .New) && !lexer.token_is_escaped(p.cur_tok) {
+	if intrinsics.unlikely(at(p, .New)) && !lexer.token_is_escaped(p.cur_tok) {
 		lhs := _parse_new_or_new_target(p, start, leading_pure)
 		return parse_lhs_expression_rest(p, lhs, start, false, false)
 	}
 
 	lhs := parse_primary_expression(p)
+	k := cur_kind(p)
+	if k != .Dot && k != .L_Brack && k != .L_Paren && k != .Question_Dot && k != .No_Sub_Template && k != .Template_Head {
+		if _, is_super := lhs.(^ast.Super_Expr); !is_super {
+			return lhs
+		}
+	}
 	return parse_lhs_expression_rest(p, lhs, start, false, leading_pure)
 }
 
@@ -630,10 +636,11 @@ parse_lhs_expression_rest :: proc(
 	in_optional := in_optional_in
 	leading_pure := leading_pure_in
 
-	// Validate `super`: must immediately be followed by `.`, `[`, or `(`.
+	// Validate `super`: must immediately be followed by `.`, `[`, or `(`
+	// (`?.` is diagnosed specifically in the `case .Question_Dot:` branch below).
 	if _, is_super := lhs.(^ast.Super_Expr); is_super {
 		k := cur_kind(p)
-		if k != .Dot && k != .L_Brack && k != .L_Paren {
+		if k != .Dot && k != .L_Brack && k != .L_Paren && k != .Question_Dot {
 			_ = error_at(
 				p,
 				diag.DIAG_P_INVALID_SUPER,
@@ -710,12 +717,9 @@ parse_lhs_expression_rest :: proc(
 
 		case .L_Brack:
 			if ctx_has_decorator(p.ctx) {
-				_ = error_at(
-					p,
-					diag.DIAG_P_INVALID_DECORATOR,
-					lexer.token_span(p.cur_tok),
-					"decorator_computed_member",
-				)
+				// Stage 3 decorators do not permit computed member access; `[` begins
+				// a computed class element name (e.g. `@dec [key]() {}`).
+				return _finish_optional_chain(p, lhs, in_optional)
 			}
 			open_span := lexer.token_span(p.cur_tok)
 			bump_any(p)
@@ -880,7 +884,8 @@ parse_call_arguments :: proc(p: ^Parser) -> []ast.Argument {
 	prev_ctx := ctx_with(p, {.In}, {.Decorator})
 	defer ctx_restore(p, prev_ctx)
 
-	args: Small_Buf(ast.Argument, 16)
+	args: Small_Buf(ast.Argument, 4) = ---
+	small_buf_init(&args)
 
 	for !at(p, .R_Paren) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		if at(p, .Dot3) {
@@ -924,27 +929,27 @@ parse_primary_expression :: proc(p: ^Parser) -> ast.Expr {
 		return parse_identifier_reference(p)
 
 	case .This:
-		_reject_escaped_keyword(p, tok)
+		reject_escaped_keyword(p, tok)
 		bump_any(p)
 		return alloc_node(p, ast.This_Expr{span = lexer.token_span(tok)}, .This_Expr)
 
 	case .Super:
-		_reject_escaped_keyword(p, tok)
+		reject_escaped_keyword(p, tok)
 		bump_any(p)
 		return alloc_node(p, ast.Super_Expr{span = lexer.token_span(tok)}, .Super_Expr)
 
 	case .True:
-		_reject_escaped_keyword(p, tok)
+		reject_escaped_keyword(p, tok)
 		bump_any(p)
 		return alloc_node(p, ast.Boolean_Literal{span = lexer.token_span(tok), value = true}, .Boolean_Literal)
 
 	case .False:
-		_reject_escaped_keyword(p, tok)
+		reject_escaped_keyword(p, tok)
 		bump_any(p)
 		return alloc_node(p, ast.Boolean_Literal{span = lexer.token_span(tok), value = false}, .Boolean_Literal)
 
 	case .Null:
-		_reject_escaped_keyword(p, tok)
+		reject_escaped_keyword(p, tok)
 		bump_any(p)
 		return alloc_node(p, ast.Null_Literal{span = lexer.token_span(tok)}, .Null_Literal)
 
@@ -974,7 +979,6 @@ parse_primary_expression :: proc(p: ^Parser) -> ast.Expr {
 		return parse_cover_paren_or_arrow(p, pure)
 
 	case .Function:
-		_reject_escaped_keyword(p, tok)
 		return parse_function(p, start, .Expression, false)
 
 	case .Async:
@@ -988,7 +992,6 @@ parse_primary_expression :: proc(p: ^Parser) -> ast.Expr {
 		return parse_identifier_reference(p)
 
 	case .Class:
-		_reject_escaped_keyword(p, tok)
 		return parse_class_expression(p, start, nil)
 
 	case .At:
@@ -1052,12 +1055,12 @@ parse_primary_expression :: proc(p: ^Parser) -> ast.Expr {
 }
 
 @(require_results)
-parse_identifier_name :: proc(p: ^Parser) -> ^ast.Ident_Name {
+parse_identifier_name :: #force_inline proc(p: ^Parser) -> ^ast.Ident_Name {
 	tok := p.cur_tok
 	span := lexer.token_span(tok)
 	name := cur_ident_str(p)
 	flags: ast.Ident_Flags
-	if lexer.token_is_escaped(tok) {
+	if intrinsics.unlikely(lexer.token_is_escaped(tok)) {
 		flags += {.Has_Escapes}
 	}
 	bump_any(p)
@@ -1065,11 +1068,11 @@ parse_identifier_name :: proc(p: ^Parser) -> ^ast.Ident_Name {
 }
 
 @(require_results)
-parse_identifier_reference :: proc(p: ^Parser) -> ^ast.Ident_Ref {
+parse_identifier_reference :: #force_inline proc(p: ^Parser) -> ^ast.Ident_Ref {
 	tok := p.cur_tok
 	span := lexer.token_span(tok)
 	name := cur_ident_str(p)
-	if tok.kind == .Await && !ctx_has_await(p.ctx) {
+	if intrinsics.unlikely(tok.kind == .Await) && !ctx_has_await(p.ctx) {
 		p.state.mentions_await = true
 	}
 	bump_any(p)
@@ -1214,6 +1217,12 @@ parse_string_literal :: proc(p: ^Parser) -> ^ast.String_Literal {
 		}
 		if cur_string_has_legacy_octal_escape(raw) {
 			flags += {.Has_Legacy_Octal}
+			error_on_module(p, diag.Diagnostic{
+				span     = span,
+				code     = diag.DIAG_L_LEGACY_OCTAL,
+				severity = .Error,
+				tag      = "legacy_octal_escape_in_module",
+			})
 		}
 	}
 
@@ -1294,8 +1303,10 @@ parse_template_literal :: proc(p: ^Parser, tagged: bool) -> ^ast.Template_Litera
 		)
 	}
 
-	quasis: Small_Buf(^ast.Template_Element, 16)
-	exprs: Small_Buf(ast.Expr, 16)
+	quasis: Small_Buf(^ast.Template_Element, 4) = ---
+	small_buf_init(&quasis)
+	exprs: Small_Buf(ast.Expr, 4) = ---
+	small_buf_init(&exprs)
 
 	head_q := _make_template_element(p, p.cur_tok, false, tagged)
 	small_buf_push(&quasis, head_q, p.alloc)
@@ -1383,7 +1394,8 @@ parse_array_expression :: proc(p: ^Parser) -> ^ast.Array_Expr {
 	prev_ctx := ctx_with(p, {.In}, {.Decorator})
 	defer ctx_restore(p, prev_ctx)
 
-	elems: Small_Buf(ast.Array_Elem, 16)
+	elems: Small_Buf(ast.Array_Elem, 4) = ---
+	small_buf_init(&elems)
 
 	for !at(p, .R_Brack) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		if at(p, .Comma) {
@@ -1455,7 +1467,8 @@ parse_decorators :: proc(p: ^Parser) -> []^ast.Decorator {
 		return nil
 	}
 
-	decs: Small_Buf(^ast.Decorator, 8)
+	decs: Small_Buf(^ast.Decorator, 4) = ---
+	small_buf_init(&decs)
 	for at(p, .At) && !has_fatal_error(p) {
 		dec_start := cur_start(p)
 		bump_any(p) // consume `@`
@@ -1654,6 +1667,8 @@ _parse_yield_expression :: proc(p: ^Parser) -> ^ast.Yield_Expr {
 	yield_span := lexer.token_span(p.cur_tok)
 	if !ctx_has_yield(p.ctx) {
 		_ = error_at(p, diag.DIAG_P_INVALID_YIELD, yield_span, "yield_outside_generator")
+	} else if ctx_has_disallow_yield_expr(p.ctx) {
+		_ = error_at(p, diag.DIAG_P_INVALID_YIELD, yield_span, "yield_in_formal_params")
 	}
 	bump_any(p) // consume `yield`
 
@@ -1702,7 +1717,7 @@ _parse_new_or_new_target :: proc(p: ^Parser, start: u32, pure: bool) -> ast.Expr
 			return alloc_node(p, ast.New_Target{span = nt_span}, .New_Target)
 		}
 
-		set_fatal_error(
+		idx := _fail_or_error(
 			p,
 			diag.Diagnostic{
 				span     = lexer.token_span(p.cur_tok),
@@ -1713,7 +1728,10 @@ _parse_new_or_new_target :: proc(p: ^Parser, start: u32, pure: bool) -> ast.Expr
 				found    = token_display_name(p, p.cur_tok),
 			},
 		)
-		return make_invalid_expr(p, end_span(p, start), u32(p.fatal_diag_pos))
+		if !has_fatal_error(p) && lexer.kind_is_identifier_name(cur_kind(p)) {
+			bump_any(p)
+		}
+		return make_invalid_expr(p, end_span(p, start), idx)
 	}
 
 	callee, has_unparen_import := _parse_new_callee(p)
@@ -1902,7 +1920,7 @@ _finish_optional_chain :: proc(p: ^Parser, expr: ast.Expr, in_optional: bool) ->
 
 @(private = "file", require_results)
 _parse_import_meta_or_expr :: proc(p: ^Parser, start: u32) -> ast.Expr {
-	_reject_escaped_keyword(p, p.cur_tok)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // consume `import`
 
 	if eat(p, .Dot) {
@@ -2015,19 +2033,6 @@ _make_template_element :: proc(
 		},
 		.Template_Element,
 	)
-}
-
-@(private = "file")
-_reject_escaped_keyword :: proc(p: ^Parser, tok: lexer.Token) {
-	if lexer.token_is_escaped(tok) {
-		_ = error_at(
-			p,
-			diag.DIAG_P_ESCAPED_KEYWORD,
-			lexer.token_span(tok),
-			"escaped_keyword",
-			found = token_display_name(p, tok),
-		)
-	}
 }
 
 @(private = "file")

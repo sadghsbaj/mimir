@@ -12,11 +12,23 @@ import "mimir:str"
 @(require_results)
 parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 	start := cur_start(p)
+	kw_span := lexer.token_span(p.cur_tok)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Import`
+	if p.sf != nil && (p.sf.desc.module_kind == .Script || p.sf.desc.module_kind == .CommonJS) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_IMPORT_EXPORT,
+			kw_span,
+			"import_not_allowed_in_script",
+			hint = "use_module_goal",
+		)
+	}
 	mark_top_level_module_syntax(p)
 
 	phase := ast.Import_Phase.None
-	specs: Spill_Buf(ast.Import_Decl_Spec, 16)
+	specs: Small_Buf(ast.Import_Decl_Spec, 4) = ---
+	small_buf_init(&specs)
 
 	// Side-effect import: `import "mod" [with_clause];`
 	if at(p, .Str) {
@@ -43,7 +55,7 @@ parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 		phase = .Defer
 		bump_any(p)
 		ns := _parse_import_namespace_specifier(p)
-		spill_buf_push(&specs, p.alloc, ns)
+		small_buf_push(&specs, ast.Import_Decl_Spec(ns), p.alloc)
 	} else if _is_source_phase_import(p) {
 		phase = .Source
 		bump_any(p) // `.Source`
@@ -52,7 +64,7 @@ parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 			span  = local.span,
 			local = local,
 		}, .Import_Default_Specifier)
-		spill_buf_push(&specs, p.alloc, def)
+		small_buf_push(&specs, ast.Import_Decl_Spec(def), p.alloc)
 	} else {
 		// Standard import clause:
 		//   DefaultBinding [, (* as ns | { ... })]
@@ -60,7 +72,7 @@ parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 		//   { ... }
 		if at(p, .Star) {
 			ns := _parse_import_namespace_specifier(p)
-			spill_buf_push(&specs, p.alloc, ns)
+			small_buf_push(&specs, ast.Import_Decl_Spec(ns), p.alloc)
 		} else if at(p, .L_Curly) {
 			_parse_named_import_specifiers(p, &specs)
 		} else {
@@ -69,12 +81,12 @@ parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 				span  = local.span,
 				local = local,
 			}, .Import_Default_Specifier)
-			spill_buf_push(&specs, p.alloc, def)
+			small_buf_push(&specs, ast.Import_Decl_Spec(def), p.alloc)
 
 			if eat(p, .Comma) {
 				if at(p, .Star) {
 					ns := _parse_import_namespace_specifier(p)
-					spill_buf_push(&specs, p.alloc, ns)
+					small_buf_push(&specs, ast.Import_Decl_Spec(ns), p.alloc)
 				} else if at(p, .L_Curly) {
 					_parse_named_import_specifiers(p, &specs)
 				} else {
@@ -96,7 +108,7 @@ parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 	wc := parse_with_clause(p)
 	_ = asi(p)
 
-	spec_slice := spill_buf_finish(&specs, p)
+	spec_slice := small_buf_finish(p, &specs)
 	span := enclose_span(end_span(p, start), src.span)
 	if wc != nil {
 		span = enclose_span(span, wc.span)
@@ -148,7 +160,8 @@ parse_with_clause :: proc(p: ^Parser) -> ^ast.With_Clause {
 		}, .With_Clause)
 	}
 
-	entries: Spill_Buf(^ast.Import_Attribute, 8)
+	entries: Small_Buf(^ast.Import_Attribute, 4) = ---
+	small_buf_init(&entries)
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		entry_start := cur_start(p)
 
@@ -178,7 +191,7 @@ parse_with_clause :: proc(p: ^Parser) -> ^ast.With_Clause {
 		}
 
 		// Reject duplicate import attribute keys.
-		for prev in spill_buf_slice(&entries) {
+		for prev in small_buf_slice(&entries) {
 			if prev != nil && _import_attr_key_str(prev.key) == key_str {
 				_ = error_at(
 					p,
@@ -216,7 +229,7 @@ parse_with_clause :: proc(p: ^Parser) -> ^ast.With_Clause {
 			key   = key,
 			value = val,
 		}, .Import_Attribute)
-		spill_buf_push(&entries, p.alloc, entry)
+		small_buf_push(&entries, entry, p.alloc)
 
 		if !eat(p, .Comma) {
 			break
@@ -224,7 +237,7 @@ parse_with_clause :: proc(p: ^Parser) -> ^ast.With_Clause {
 	}
 
 	_ = expect_closing(p, .R_Curly, open_span)
-	entry_slice := spill_buf_finish(&entries, p)
+	entry_slice := small_buf_finish(p, &entries)
 	span := end_span(p, start)
 	for e in entry_slice {
 		if e != nil {
@@ -245,7 +258,18 @@ parse_export_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> as
 	if len(decorators) > 0 && decorators[0] != nil && decorators[0].span.start < start {
 		start = decorators[0].span.start
 	}
+	kw_span := lexer.token_span(p.cur_tok)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Export`
+	if p.sf != nil && (p.sf.desc.module_kind == .Script || p.sf.desc.module_kind == .CommonJS) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_IMPORT_EXPORT,
+			kw_span,
+			"export_not_allowed_in_script",
+			hint = "use_module_goal",
+		)
+	}
 	mark_top_level_module_syntax(p)
 
 	// 1. `export default ...`
@@ -351,7 +375,7 @@ _parse_import_namespace_specifier :: proc(p: ^Parser) -> ^ast.Import_Namespace_S
 @(private = "file")
 _parse_named_import_specifiers :: proc(
 	p: ^Parser,
-	specs: ^Spill_Buf(ast.Import_Decl_Spec, 16),
+	specs: ^Small_Buf(ast.Import_Decl_Spec, $N),
 ) {
 	open_span := lexer.token_span(p.cur_tok)
 	bump_any(p) // `.L_Curly`
@@ -371,7 +395,7 @@ _parse_named_import_specifiers :: proc(
 				imported = imported,
 				local    = local,
 			}, .Import_Specifier)
-			spill_buf_push(specs, p.alloc, spec)
+			small_buf_push(specs, ast.Import_Decl_Spec(spec), p.alloc)
 		} else if lexer.kind_is_identifier_name(cur_kind(p)) {
 			tok := cur_token(p)
 			name_str := cur_ident_str(p)
@@ -395,7 +419,7 @@ _parse_named_import_specifiers :: proc(
 					imported = imported,
 					local    = local,
 				}, .Import_Specifier)
-				spill_buf_push(specs, p.alloc, spec)
+				small_buf_push(specs, ast.Import_Decl_Spec(spec), p.alloc)
 			} else {
 				if !is_binding_identifier(p, tok.kind) {
 					_ = error_at(
@@ -421,7 +445,7 @@ _parse_named_import_specifiers :: proc(
 					imported = imported,
 					local    = local,
 				}, .Import_Specifier)
-				spill_buf_push(specs, p.alloc, spec)
+				small_buf_push(specs, ast.Import_Decl_Spec(spec), p.alloc)
 			}
 		} else {
 			unexpected(p)
@@ -443,6 +467,7 @@ _parse_export_default_declaration :: proc(
 	decorators: []^ast.Decorator,
 ) -> ^ast.Export_Default_Declaration {
 	default_span := lexer.token_span(p.cur_tok)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Default`
 
 	decl_kind: ast.Export_Default_Decl_Kind
@@ -590,8 +615,10 @@ _parse_export_named_or_from_declaration :: proc(
 	open_span := lexer.token_span(p.cur_tok)
 	bump_any(p) // `.L_Curly`
 
-	specs: Spill_Buf(^ast.Export_Specifier, 16)
-	local_tok_kinds: Spill_Buf(lexer.Token_Kind, 16)
+	specs: Small_Buf(^ast.Export_Specifier, 4) = ---
+	small_buf_init(&specs)
+	local_tok_kinds: Small_Buf(lexer.Token_Kind, 4) = ---
+	small_buf_init(&local_tok_kinds)
 
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		spec_start := cur_start(p)
@@ -614,8 +641,8 @@ _parse_export_named_or_from_declaration :: proc(
 			local    = local,
 			exported = exported,
 		}, .Export_Specifier)
-		spill_buf_push(&specs, p.alloc, spec)
-		spill_buf_push(&local_tok_kinds, p.alloc, local_kind)
+		small_buf_push(&specs, spec, p.alloc)
+		small_buf_push(&local_tok_kinds, local_kind, p.alloc)
 
 		if !eat(p, .Comma) {
 			break
@@ -623,8 +650,8 @@ _parse_export_named_or_from_declaration :: proc(
 	}
 
 	_ = expect_closing(p, .R_Curly, open_span)
-	spec_slice := spill_buf_finish(&specs, p)
-	tok_kinds := spill_buf_slice(&local_tok_kinds)
+	spec_slice := small_buf_finish(p, &specs)
+	tok_kinds := small_buf_slice(&local_tok_kinds)
 
 	// Re-export: `export { ... } from "mod" [with_clause];`
 	if at(p, .From) {
@@ -710,18 +737,7 @@ _parse_export_named_or_from_declaration :: proc(
 
 @(private = "file", require_results)
 _parse_module_binding_ident :: proc(p: ^Parser) -> ^ast.Binding_Ident {
-	if is_binding_identifier(p, cur_kind(p)) {
-		return parse_binding_identifier(p)
-	}
-	if lexer.kind_is_identifier_name(cur_kind(p)) {
-		_ = error_at(
-			p,
-			diag.DIAG_P_INVALID_IMPORT_EXPORT,
-			lexer.token_span(p.cur_tok),
-			"invalid_import_binding",
-			expected = "identifier",
-			found = token_display_name(p, p.cur_tok),
-		)
+	if is_binding_identifier(p, cur_kind(p)) || lexer.kind_is_identifier_name(cur_kind(p)) {
 		return parse_binding_identifier(p)
 	}
 	_ = error_at(

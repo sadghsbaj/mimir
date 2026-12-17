@@ -2,52 +2,10 @@
 #+private
 package parser
 
-import "core:mem"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
 import sp "mimir:span"
-
-// Stack-backed list with seamless arena spillover so small lists avoid arena fragmentation
-// and large lists (e.g. programs, classes, switches) never truncate.
-Spill_Buf :: struct($T: typeid, $N: int) {
-	inline_items: [dynamic; N]T,
-	overflow:     [dynamic]T,
-	spilled:      bool,
-}
-
-spill_buf_push :: proc(b: ^Spill_Buf($T, $N), alloc: mem.Allocator, item: T) {
-	if !b.spilled {
-		if len(b.inline_items) < N {
-			append(&b.inline_items, item)
-			return
-		}
-		b.overflow.allocator = alloc
-		_ = reserve(&b.overflow, N * 2)
-		_, _ = append(&b.overflow, ..b.inline_items[:])
-		b.spilled = true
-	}
-	_, _ = append(&b.overflow, item)
-}
-
-@(require_results)
-spill_buf_slice :: proc "contextless" (b: ^Spill_Buf($T, $N)) -> []T {
-	if b.spilled {
-		return b.overflow[:]
-	}
-	return b.inline_items[:]
-}
-
-@(require_results)
-spill_buf_finish :: proc(b: ^Spill_Buf($T, $N), p: ^Parser) -> []T {
-	if b.spilled {
-		if len(b.overflow) == 0 {
-			return nil
-		}
-		return b.overflow[:]
-	}
-	return alloc_slice_from_buf(p, b.inline_items[:])
-}
 
 // Expand parent span to enclose child span while ignoring SPAN_NONE sentinels.
 @(require_results)
@@ -72,6 +30,9 @@ last_diag_idx :: #force_inline proc "contextless" (p: ^Parser) -> u32 {
 
 // Upgrade an Unambiguous top-level parse to ES Module semantics (enabling top-level await).
 mark_top_level_module_syntax :: proc "contextless" (p: ^Parser) {
+	if p.sf != nil && (p.sf.desc.module_kind == .Script || p.sf.desc.module_kind == .CommonJS) {
+		return
+	}
 	p.state.has_module_syntax = true
 	if ctx_has_top_level(p.ctx) && p.sf != nil && p.sf.desc.module_kind == .Unambiguous {
 		p.ctx += {.Await}
@@ -93,8 +54,10 @@ parse_directives_and_statements :: proc(
 	[]^ast.Directive,
 	[]ast.Stmt,
 ) {
-	dirs: Spill_Buf(^ast.Directive, 8)
-	stmts: Spill_Buf(ast.Stmt, 16)
+	dirs: Small_Buf(^ast.Directive, 2) = ---
+	small_buf_init(&dirs)
+	stmts: Small_Buf(ast.Stmt, 8) = ---
+	small_buf_init(&stmts)
 	stmt_ctx := Statement_Context.Program if is_top_level else Statement_Context.Statement_List
 	expecting_directives := true
 
@@ -122,19 +85,19 @@ parse_directives_and_statements :: proc(
 					expression = str_lit,
 					directive  = _directive_raw_text(str_lit.raw),
 				}, .Directive)
-				spill_buf_push(&dirs, p.alloc, dir)
+				small_buf_push(&dirs, dir, p.alloc)
 			} else {
 				expecting_directives = false
 				expr_stmt := alloc_node(p, ast.Expr_Stmt{
 					span       = span,
 					expression = expr,
 				}, .Expr_Stmt)
-				spill_buf_push(&stmts, p.alloc, expr_stmt)
+				small_buf_push(&stmts, ast.Stmt(expr_stmt), p.alloc)
 			}
 		} else {
 			expecting_directives = false
 			stmt := parse_statement_list_item(p, stmt_ctx)
-			spill_buf_push(&stmts, p.alloc, stmt)
+			small_buf_push(&stmts, stmt, p.alloc)
 		}
 
 		if _check_no_progress(p, before_start, before_kind, before_diag_len, !is_top_level, &stmts) {
@@ -142,7 +105,7 @@ parse_directives_and_statements :: proc(
 		}
 	}
 
-	return spill_buf_finish(&dirs, p), spill_buf_finish(&stmts, p)
+	return small_buf_finish(p, &dirs), small_buf_finish(p, &stmts)
 }
 
 @(require_results)
@@ -309,7 +272,8 @@ parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
 	prev_ctx := ctx_with(p, {}, {.Top_Level})
 	defer ctx_restore(p, prev_ctx)
 
-	stmts: Spill_Buf(ast.Stmt, 16)
+	stmts: Small_Buf(ast.Stmt, 8) = ---
+	small_buf_init(&stmts)
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		state_clear_parenthesized_targets_from(&p.state, 0)
 		before_start := cur_start(p)
@@ -317,7 +281,7 @@ parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
 		before_diag_len := len(p.bag.items) if p.bag != nil else 0
 
 		stmt := parse_statement_list_item(p, .Statement_List)
-		spill_buf_push(&stmts, p.alloc, stmt)
+		small_buf_push(&stmts, stmt, p.alloc)
 
 		if _check_no_progress(p, before_start, before_kind, before_diag_len, true, &stmts) {
 			break
@@ -325,7 +289,7 @@ parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
 	}
 
 	_ = expect_closing(p, .R_Curly, open_span)
-	body := spill_buf_finish(&stmts, p)
+	body := small_buf_finish(p, &stmts)
 	span := _enclose_stmt_slice(end_span(p, start), body)
 	return alloc_node(p, ast.Block_Stmt{
 		span = span,
@@ -410,6 +374,7 @@ _parse_function_declaration_stmt :: proc(
 @(private = "file", require_results)
 _parse_if_statement :: proc(p: ^Parser) -> ^ast.If_Stmt {
 	start := cur_start(p)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.If`
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Paren)
@@ -441,6 +406,7 @@ _parse_if_statement :: proc(p: ^Parser) -> ^ast.If_Stmt {
 @(private = "file", require_results)
 _parse_do_while_statement :: proc(p: ^Parser) -> ^ast.Do_While_Stmt {
 	start := cur_start(p)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Do`
 	body := parse_statement(p, .Do)
 	_ = expect(p, .While)
@@ -467,6 +433,7 @@ _parse_do_while_statement :: proc(p: ^Parser) -> ^ast.Do_While_Stmt {
 @(private = "file", require_results)
 _parse_while_statement :: proc(p: ^Parser) -> ^ast.While_Stmt {
 	start := cur_start(p)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.While`
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Paren)
@@ -489,6 +456,7 @@ _parse_while_statement :: proc(p: ^Parser) -> ^ast.While_Stmt {
 @(private = "file", require_results)
 _parse_for_statement :: proc(p: ^Parser) -> ast.Stmt {
 	start := cur_start(p)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.For`
 
 	is_await := false
@@ -510,6 +478,13 @@ _parse_for_statement :: proc(p: ^Parser) -> ast.Stmt {
 					hint = "mark_enclosing_function_async",
 				)
 			}
+		} else if ctx_has_disallow_await_expr(p.ctx) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_AWAIT,
+				await_span,
+				"for_await_in_static_block",
+			)
 		}
 		is_await = true
 		bump_any(p)
@@ -565,6 +540,13 @@ _parse_for_statement :: proc(p: ^Parser) -> ast.Stmt {
 						"await_using_outside_async",
 					)
 				}
+			} else if ctx_has_disallow_await_expr(p.ctx) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_AWAIT,
+					lexer.token_span(p.cur_tok),
+					"await_using_in_static_block",
+				)
 			}
 			decl_kind = .Await_Using
 			is_decl = true
@@ -656,7 +638,7 @@ _parse_for_statement :: proc(p: ^Parser) -> ast.Stmt {
 
 	// Expression init: track leading `let`, `async`, and `(` for `for..in`/`for..of` checks.
 	init_start := cur_start(p)
-	init_is_let := at(p, .Let)
+	init_is_let := at(p, .Let) && !lexer.token_is_escaped(p.cur_tok)
 	init_is_async := at(p, .Async) && !lexer.token_is_escaped(p.cur_tok)
 	init_is_paren := at(p, .L_Paren)
 
@@ -886,6 +868,7 @@ _for_expr_to_assign_target :: proc(
 @(private = "file", require_results)
 _parse_continue_statement :: proc(p: ^Parser) -> ^ast.Continue_Stmt {
 	start := cur_start(p)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Continue`
 	label: ^ast.Label_Ident
 	if !can_insert_semicolon(p) {
@@ -905,6 +888,7 @@ _parse_continue_statement :: proc(p: ^Parser) -> ^ast.Continue_Stmt {
 @(private = "file", require_results)
 _parse_break_statement :: proc(p: ^Parser) -> ^ast.Break_Stmt {
 	start := cur_start(p)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Break`
 	label: ^ast.Label_Ident
 	if !can_insert_semicolon(p) {
@@ -925,6 +909,7 @@ _parse_break_statement :: proc(p: ^Parser) -> ^ast.Break_Stmt {
 _parse_return_statement :: proc(p: ^Parser) -> ^ast.Return_Stmt {
 	start := cur_start(p)
 	kw_span := lexer.token_span(p.cur_tok)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Return`
 	if !ctx_has_return(p.ctx) {
 		_ = error_at(p, diag.DIAG_P_UNEXPECTED_RETURN, kw_span, "return_outside_function")
@@ -951,6 +936,7 @@ _parse_return_statement :: proc(p: ^Parser) -> ^ast.Return_Stmt {
 @(private = "file", require_results)
 _parse_throw_statement :: proc(p: ^Parser) -> ^ast.Throw_Stmt {
 	start := cur_start(p)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Throw`
 	if lexer.token_is_on_new_line(p.cur_tok) {
 		_ = error_at(
@@ -977,6 +963,7 @@ _parse_throw_statement :: proc(p: ^Parser) -> ^ast.Throw_Stmt {
 @(private = "file", require_results)
 _parse_with_statement :: proc(p: ^Parser) -> ^ast.With_Stmt {
 	start := cur_start(p)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.With`
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Paren)
@@ -999,6 +986,7 @@ _parse_with_statement :: proc(p: ^Parser) -> ^ast.With_Stmt {
 @(private = "file", require_results)
 _parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
 	start := cur_start(p)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Switch`
 	open_paren := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Paren)
@@ -1020,7 +1008,8 @@ _parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
 	prev_tl := ctx_with(p, {}, {.Top_Level})
 	defer ctx_restore(p, prev_tl)
 
-	cases: Spill_Buf(^ast.Switch_Case, 16)
+	cases: Small_Buf(^ast.Switch_Case, 4) = ---
+	small_buf_init(&cases)
 	has_default := false
 
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
@@ -1034,6 +1023,7 @@ _parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
 			_ = expect(p, .Colon)
 		} else if at(p, .Default) {
 			def_span := lexer.token_span(p.cur_tok)
+			reject_escaped_keyword(p, p.cur_tok)
 			bump_any(p)
 			if has_default {
 				_ = error_at(
@@ -1059,7 +1049,8 @@ _parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
 			continue
 		}
 
-		consequent: Spill_Buf(ast.Stmt, 16)
+		consequent: Small_Buf(ast.Stmt, 4) = ---
+		small_buf_init(&consequent)
 		for !at(p, .Case) &&
 			!at(p, .Default) &&
 			!at(p, .R_Curly) &&
@@ -1083,14 +1074,14 @@ _parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
 			}
 
 			stmt := parse_statement_list_item(p, .Statement_List)
-			spill_buf_push(&consequent, p.alloc, stmt)
+			small_buf_push(&consequent, stmt, p.alloc)
 
 			if _check_no_progress(p, before_start, before_kind, before_diag_len, true, &consequent) {
 				break
 			}
 		}
 
-		cons_slice := spill_buf_finish(&consequent, p)
+		cons_slice := small_buf_finish(p, &consequent)
 		case_span := _enclose_stmt_slice(end_span(p, case_start), cons_slice)
 		if test != nil {
 			case_span = enclose_span(case_span, ast.expr_span(test))
@@ -1100,11 +1091,11 @@ _parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
 			test       = test,
 			consequent = cons_slice,
 		}, .Switch_Case)
-		spill_buf_push(&cases, p.alloc, sc)
+		small_buf_push(&cases, sc, p.alloc)
 	}
 
 	_ = expect_closing(p, .R_Curly, open_brace)
-	case_slice := spill_buf_finish(&cases, p)
+	case_slice := small_buf_finish(p, &cases)
 	span := enclose_span(end_span(p, start), ast.expr_span(discriminant))
 	for sc in case_slice {
 		if sc != nil {
@@ -1121,12 +1112,14 @@ _parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
 @(private = "file", require_results)
 _parse_try_statement :: proc(p: ^Parser) -> ^ast.Try_Stmt {
 	start := cur_start(p)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Try`
 	block := parse_block_statement(p)
 
 	handler: ^ast.Catch_Clause
 	if at(p, .Catch) {
 		catch_start := cur_start(p)
+		reject_escaped_keyword(p, p.cur_tok)
 		bump_any(p) // `.Catch`
 
 		param: ^ast.Catch_Param
@@ -1186,6 +1179,7 @@ _parse_try_statement :: proc(p: ^Parser) -> ^ast.Try_Stmt {
 @(private = "file", require_results)
 _parse_debugger_statement :: proc(p: ^Parser) -> ^ast.Debugger_Stmt {
 	start := cur_start(p)
+	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Debugger`
 	_ = asi(p)
 	return alloc_node(p, ast.Debugger_Stmt{
@@ -1248,7 +1242,7 @@ _check_no_progress :: proc(
 	before_kind: lexer.Token_Kind,
 	before_diag_len: int,
 	stop_at_r_curly: bool,
-	stmts: ^Spill_Buf(ast.Stmt, 16),
+	stmts: ^Small_Buf(ast.Stmt, $N),
 ) -> bool {
 	if cur_start(p) != before_start || cur_kind(p) != before_kind {
 		return false
@@ -1280,7 +1274,7 @@ _check_no_progress :: proc(
 			}
 			bump_any(p)
 		}
-		spill_buf_push(stmts, p.alloc, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)))
+		small_buf_push(stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p.alloc)
 		return !synced && has_fatal_error(p)
 	}
 

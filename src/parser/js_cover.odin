@@ -2,6 +2,7 @@
 #+private
 package parser
 
+import "base:intrinsics"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
@@ -115,7 +116,8 @@ parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
 	} else if len(elems) == 1 {
 		inner = _cover_element_to_expr(p, elems[0])
 	} else {
-		expr_buf: Small_Buf(ast.Expr, 16)
+		expr_buf: Small_Buf(ast.Expr, 4) = ---
+		small_buf_init(&expr_buf)
 		for elem in elems {
 			small_buf_push(&expr_buf, _cover_element_to_expr(p, elem), p.alloc)
 		}
@@ -235,15 +237,16 @@ parse_cover_async_call_or_arrow :: proc(
 		p.state.mentions_await = prev_mentions_await || saw_await
 
 		params: ^ast.Formal_Parameters
-		if !ctx_has_await(p.ctx) && saw_await {
-			// Rewind and reparse formal parameters under `+.Await` so `await` is rejected properly.
+		if saw_await {
+			// Rewind and reparse formal parameters under `+.Await, +.Disallow_Await_Expr` so `await`
+			// is rejected both as an identifier and as an AwaitExpression in async arrow params.
 			resize(&p.state.cover_elements, base)
 			p.state.cover_depth -= 1
 			if p.state.cover_depth == 0 {
 				clear(&p.state.cover_parenthesized)
 			}
 			rewind(p, cp)
-			await_ctx := ctx_with(p, {.Await, .In}, {.Yield, .Decorator})
+			await_ctx := ctx_with(p, {.Await, .In, .Disallow_Await_Expr}, {.Yield, .Decorator, .Disallow_Yield_Expr})
 			params = parse_formal_parameters(p, .Arrow_Formal)
 			ctx_restore(p, await_ctx)
 		} else {
@@ -271,7 +274,8 @@ parse_cover_async_call_or_arrow :: proc(
 	p.state.mentions_await = prev_mentions_await || p.state.mentions_await
 
 	elems := p.state.cover_elements[base:]
-	arg_buf: Small_Buf(ast.Argument, 16)
+	arg_buf: Small_Buf(ast.Argument, 4) = ---
+	small_buf_init(&arg_buf)
 	for elem in elems {
 		if elem.kind == .Spread {
 			spread := alloc_node(
@@ -513,7 +517,8 @@ cover_assign_target_to_binding_pattern :: proc(
 		}
 	case ^ast.Array_Assign_Target:
 		if t != nil {
-			elems: Small_Buf(ast.Array_Pattern_Elem, 16)
+			elems: Small_Buf(ast.Array_Pattern_Elem, 4) = ---
+	small_buf_init(&elems)
 			for el in t.elements {
 				switch v in el {
 				case ^ast.Elision:
@@ -556,7 +561,8 @@ cover_assign_target_to_binding_pattern :: proc(
 		}
 	case ^ast.Object_Assign_Target:
 		if t != nil {
-			props: Small_Buf(^ast.Binding_Property, 16)
+			props: Small_Buf(^ast.Binding_Property, 4) = ---
+	small_buf_init(&props)
 			for prop in t.properties {
 				switch v in prop {
 				case ^ast.Assign_Target_Property_Ident:
@@ -713,18 +719,20 @@ _parse_cover_list :: proc(p: ^Parser) -> (has_trailing_comma: bool, trailing_com
 
 @(private = "file", require_results)
 _parse_cover_element :: proc(p: ^Parser) -> Cover_Element {
-	// Zero-overhead fast path for bare identifiers `x` and defaulted identifiers `x = expr`.
+	// Zero-lookahead fast path for identifiers: consume once and dispatch on the actual next token.
 	tok := p.cur_tok
-	if is_identifier_reference(p, tok.kind) {
-		next := peek_token(p)
-		if next.kind == .Comma || next.kind == .R_Paren {
-			if tok.kind == .Await && !ctx_has_await(p.ctx) {
-				p.state.mentions_await = true
-			}
-			ident_span := lexer.token_span(tok)
-			name := cur_ident_str(p)
-			escaped := lexer.token_is_escaped(tok)
-			bump_any(p)
+	if tok.kind == .Ident ||
+		(is_identifier_reference(p, tok.kind) && tok.kind != .Async && tok.kind != .Yield && tok.kind != .Await) {
+		pure_start, pure_end, has_pure := peek_pure_comment(p)
+		nse_start, nse_end, has_nse := peek_no_side_effects_comment(p)
+		elem_start := tok.start
+		ident_span := lexer.token_span(tok)
+		name := cur_ident_str(p)
+		escaped := lexer.token_is_escaped(tok)
+		bump_any(p)
+
+		#partial switch cur_kind(p) {
+		case .Comma, .R_Paren:
 			return Cover_Element{
 				kind          = .Ident,
 				span          = ident_span,
@@ -732,16 +740,7 @@ _parse_cover_element :: proc(p: ^Parser) -> Cover_Element {
 				ident_name    = name,
 				ident_escaped = escaped,
 			}
-		}
-		if next.kind == .Eq {
-			if tok.kind == .Await && !ctx_has_await(p.ctx) {
-				p.state.mentions_await = true
-			}
-			elem_start := tok.start
-			ident_span := lexer.token_span(tok)
-			name := cur_ident_str(p)
-			escaped := lexer.token_is_escaped(tok)
-			bump_any(p) // consume ident
+		case .Eq:
 			bump_any(p) // consume `=`
 			init := parse_assignment_expression_or_higher(p)
 			return Cover_Element{
@@ -752,6 +751,20 @@ _parse_cover_element :: proc(p: ^Parser) -> Cover_Element {
 				ident_escaped = escaped,
 				init          = init,
 			}
+		}
+
+		if intrinsics.unlikely(has_pure) {
+			lexer.trivia_mark_pure_comments_applied(&p.lex.trivia, pure_start, pure_end)
+		}
+		ident := alloc_node(p, ast.Ident_Ref{span = ident_span, name = name}, .Ident_Ref)
+		lhs := parse_lhs_expression_rest(p, ident, elem_start, false, has_pure)
+		lhs = parse_update_expression_postfix(p, lhs, elem_start)
+		lhs = parse_binary_expression_rest(p, lhs, elem_start, false, .Lowest)
+		expr := parse_assignment_after_binary(p, lhs, elem_start, false, has_nse, nse_start, nse_end)
+		return Cover_Element{
+			kind = .Expr,
+			span = ast.expr_span(expr),
+			expr = expr,
 		}
 	}
 
@@ -796,7 +809,8 @@ _cover_elements_to_formal_params :: proc(
 	trailing_comma_span: sp.Span,
 	is_async: bool,
 ) -> ^ast.Formal_Parameters {
-	items: Small_Buf(^ast.Formal_Parameter, 16)
+	items: Small_Buf(^ast.Formal_Parameter, 4) = ---
+	small_buf_init(&items)
 	rest: ^ast.Formal_Parameter_Rest = nil
 
 	for elem, idx in elems {
@@ -964,7 +978,8 @@ _array_expr_to_assign_target :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.A
 		)
 	}
 
-	elems: Small_Buf(ast.Array_Assign_Target_Elem, 16)
+	elems: Small_Buf(ast.Array_Assign_Target_Elem, 4) = ---
+	small_buf_init(&elems)
 	rest: ^ast.Assign_Target_Rest = nil
 
 	for el, idx in arr.elements {
@@ -1075,7 +1090,8 @@ _object_expr_to_assign_target :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^ast
 		)
 	}
 
-	props: Small_Buf(ast.Assign_Target_Property, 16)
+	props: Small_Buf(ast.Assign_Target_Property, 4) = ---
+	small_buf_init(&props)
 	rest: ^ast.Assign_Target_Rest = nil
 
 	for prop, idx in obj.properties {
@@ -1176,7 +1192,8 @@ _array_expr_to_binding_pattern :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast
 		)
 	}
 
-	elems: Small_Buf(ast.Array_Pattern_Elem, 16)
+	elems: Small_Buf(ast.Array_Pattern_Elem, 4) = ---
+	small_buf_init(&elems)
 	rest: ^ast.Binding_Rest_Element = nil
 
 	for el, idx in arr.elements {
@@ -1240,7 +1257,8 @@ _object_expr_to_binding_pattern :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^a
 		)
 	}
 
-	props: Small_Buf(^ast.Binding_Property, 16)
+	props: Small_Buf(^ast.Binding_Property, 4) = ---
+	small_buf_init(&props)
 	rest: ^ast.Binding_Rest_Element = nil
 
 	for prop, idx in obj.properties {

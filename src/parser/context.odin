@@ -15,6 +15,8 @@ Context_Flag :: enum u16 {
 	Ambient                    = 6,
 	Top_Level                  = 7,
 	New_Target                 = 8,
+	Disallow_Await_Expr        = 9,
+	Disallow_Yield_Expr        = 10,
 }
 
 Context :: bit_set[Context_Flag; u16]
@@ -102,6 +104,16 @@ ctx_has_top_level :: #force_inline proc "contextless" (ctx: Context) -> bool {
 @(require_results)
 ctx_has_new_target :: #force_inline proc "contextless" (ctx: Context) -> bool {
 	return .New_Target in ctx
+}
+
+@(require_results)
+ctx_has_disallow_await_expr :: #force_inline proc "contextless" (ctx: Context) -> bool {
+	return .Disallow_Await_Expr in ctx
+}
+
+@(require_results)
+ctx_has_disallow_yield_expr :: #force_inline proc "contextless" (ctx: Context) -> bool {
+	return .Disallow_Yield_Expr in ctx
 }
 
 // Update p.ctx by adding `add` and removing `remove`, returning the previous Context for restoration.

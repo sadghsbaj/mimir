@@ -43,7 +43,7 @@ token_precedence :: #force_inline proc "contextless" (kind: lexer.Token_Kind) ->
 
 // Convert a lexer binary operator token kind to syntax.Binary_Op.
 @(require_results)
-token_to_binary_op :: proc "contextless" (kind: lexer.Token_Kind) -> (syntax.Binary_Op, bool) {
+token_to_binary_op :: #force_inline proc "contextless" (kind: lexer.Token_Kind) -> (syntax.Binary_Op, bool) {
 	#partial switch kind {
 	case .Eq2:          return .Equality, true
 	case .Neq:          return .Inequality, true
@@ -73,7 +73,7 @@ token_to_binary_op :: proc "contextless" (kind: lexer.Token_Kind) -> (syntax.Bin
 
 // Convert a lexer logical operator token kind (`||`, `&&`, `??`) to syntax.Logical_Op.
 @(require_results)
-token_to_logical_op :: proc "contextless" (kind: lexer.Token_Kind) -> (syntax.Logical_Op, bool) {
+token_to_logical_op :: #force_inline proc "contextless" (kind: lexer.Token_Kind) -> (syntax.Logical_Op, bool) {
 	#partial switch kind {
 	case .Pipe2:     return .Or, true
 	case .Amp2:      return .And, true
@@ -84,7 +84,7 @@ token_to_logical_op :: proc "contextless" (kind: lexer.Token_Kind) -> (syntax.Lo
 
 // Convert a lexer prefix unary operator token kind to syntax.Unary_Op.
 @(require_results)
-token_to_unary_op :: proc "contextless" (kind: lexer.Token_Kind) -> (syntax.Unary_Op, bool) {
+token_to_unary_op :: #force_inline proc "contextless" (kind: lexer.Token_Kind) -> (syntax.Unary_Op, bool) {
 	#partial switch kind {
 	case .Plus:   return .Unary_Plus, true
 	case .Minus:  return .Unary_Negation, true
@@ -99,7 +99,7 @@ token_to_unary_op :: proc "contextless" (kind: lexer.Token_Kind) -> (syntax.Unar
 
 // Convert a lexer update operator token kind (`++`, `--`) to syntax.Update_Op.
 @(require_results)
-token_to_update_op :: proc "contextless" (kind: lexer.Token_Kind) -> (syntax.Update_Op, bool) {
+token_to_update_op :: #force_inline proc "contextless" (kind: lexer.Token_Kind) -> (syntax.Update_Op, bool) {
 	#partial switch kind {
 	case .Plus2:  return .Increment, true
 	case .Minus2: return .Decrement, true
@@ -109,7 +109,7 @@ token_to_update_op :: proc "contextless" (kind: lexer.Token_Kind) -> (syntax.Upd
 
 // Convert a lexer assignment operator token kind (`=` or compound) to syntax.Assignment_Op.
 @(require_results)
-token_to_assignment_op :: proc "contextless" (
+token_to_assignment_op :: #force_inline proc "contextless" (
 	kind: lexer.Token_Kind,
 ) -> (
 	syntax.Assignment_Op,

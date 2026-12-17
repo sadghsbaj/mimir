@@ -2,6 +2,7 @@
 #+private
 package parser
 
+import "base:intrinsics"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
@@ -20,6 +21,7 @@ Parser_Checkpoint :: struct {
 	dynamic_imports_len:        int,
 	import_metas_len:           int,
 	deferred_script_errors_len: int,
+	deferred_module_errors_len: int,
 	has_module_syntax:          bool,
 	fatal_error_set:            bool,
 }
@@ -78,6 +80,24 @@ at :: #force_inline proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) -> b
 
 // --- Cursor movement & expectations ---
 
+// Emit DIAG_P_ESCAPED_KEYWORD if tok contains Unicode escape sequences in a keyword position.
+reject_escaped_keyword :: #force_inline proc(p: ^Parser, tok: lexer.Token) {
+	if intrinsics.unlikely(lexer.token_is_escaped(tok)) {
+		_reject_escaped_keyword_cold(p, tok)
+	}
+}
+
+@(private = "file", cold)
+_reject_escaped_keyword_cold :: proc(p: ^Parser, tok: lexer.Token) {
+	_ = error_at(
+		p,
+		diag.DIAG_P_ESCAPED_KEYWORD,
+		lexer.token_span(tok),
+		"escaped_keyword",
+		found = token_display_name(p, tok),
+	)
+}
+
 // Advance the cursor by one token, updating prev_token_end.
 advance :: #force_inline proc(p: ^Parser) {
 	p.prev_token_end = p.cur_tok.end
@@ -85,9 +105,13 @@ advance :: #force_inline proc(p: ^Parser) {
 }
 
 // Consume current token if it matches `kind`; return true iff consumed.
+// Rejects Unicode-escaped tokens when `kind` is a keyword.
 @(require_results)
 eat :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
 	if p.cur_tok.kind == kind {
+		if intrinsics.unlikely(lexer.kind_is_any_keyword(kind) && lexer.token_is_escaped(p.cur_tok)) {
+			_reject_escaped_keyword_cold(p, p.cur_tok)
+		}
 		advance(p)
 		return true
 	}
@@ -95,8 +119,12 @@ eat :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
 }
 
 // Consume current token if it matches `kind` (ignoring whether it matched).
+// Rejects Unicode-escaped tokens when `kind` is a keyword.
 bump :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) {
 	if p.cur_tok.kind == kind {
+		if intrinsics.unlikely(lexer.kind_is_any_keyword(kind) && lexer.token_is_escaped(p.cur_tok)) {
+			_reject_escaped_keyword_cold(p, p.cur_tok)
+		}
 		advance(p)
 	}
 }
@@ -107,11 +135,20 @@ bump_any :: #force_inline proc(p: ^Parser) {
 }
 
 // Expect and consume `kind`, or emit DIAG_P_EXPECTED_TOKEN (fatal in Fail_Fast mode).
-expect :: proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
-	if p.cur_tok.kind == kind {
+// Rejects Unicode-escaped tokens when `kind` is a keyword.
+expect :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+	if intrinsics.likely(p.cur_tok.kind == kind) {
+		if intrinsics.unlikely(lexer.kind_is_any_keyword(kind) && lexer.token_is_escaped(p.cur_tok)) {
+			_reject_escaped_keyword_cold(p, p.cur_tok)
+		}
 		advance(p)
 		return true
 	}
+	return _expect_error(p, kind)
+}
+
+@(private = "file", cold)
+_expect_error :: proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
 	d := diag.Diagnostic{
 		span     = lexer.token_span(p.cur_tok),
 		code     = diag.DIAG_P_EXPECTED_TOKEN,
@@ -133,28 +170,20 @@ expect_without_advance :: proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
 	if p.cur_tok.kind == kind {
 		return true
 	}
-	d := diag.Diagnostic{
-		span     = lexer.token_span(p.cur_tok),
-		code     = diag.DIAG_P_EXPECTED_TOKEN,
-		severity = .Error,
-		tag      = "expected_token",
-		expected = token_kind_str(kind),
-		found    = token_display_name(p, p.cur_tok),
-	}
-	if p.opts.recovery_mode == .Fail_Fast {
-		set_fatal_error(p, d)
-	} else {
-		_ = error_push(p, d)
-	}
-	return false
+	return _expect_error(p, kind)
 }
 
 // Expect and consume closing delimiter `kind`, attaching an Opened_At label for `opening_span` on mismatch.
-expect_closing :: proc(p: ^Parser, kind: lexer.Token_Kind, opening_span: sp.Span) -> bool {
-	if p.cur_tok.kind == kind {
+expect_closing :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind, opening_span: sp.Span) -> bool {
+	if intrinsics.likely(p.cur_tok.kind == kind) {
 		advance(p)
 		return true
 	}
+	return _expect_closing_error(p, kind, opening_span)
+}
+
+@(private = "file", cold)
+_expect_closing_error :: proc(p: ^Parser, kind: lexer.Token_Kind, opening_span: sp.Span) -> bool {
 	labels, _ := arena.alloc_slice(p.a, diag.Diag_Label, 1)
 	if len(labels) == 1 {
 		labels[0] = diag.Diag_Label{
@@ -194,14 +223,19 @@ can_insert_semicolon :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 }
 
 // Consume `;` or apply Automatic Semicolon Insertion; emits DIAG_P_AUTO_SEMICOLON on failure.
-asi :: proc(p: ^Parser) -> bool {
-	if p.cur_tok.kind == .Semicolon {
+asi :: #force_inline proc(p: ^Parser) -> bool {
+	if intrinsics.likely(p.cur_tok.kind == .Semicolon) {
 		advance(p)
 		return true
 	}
-	if can_insert_semicolon(p) {
+	if intrinsics.likely(can_insert_semicolon(p)) {
 		return true
 	}
+	return _asi_error(p)
+}
+
+@(private = "file", cold)
+_asi_error :: proc(p: ^Parser) -> bool {
 	d := diag.Diagnostic{
 		span     = lexer.token_span(p.cur_tok),
 		code     = diag.DIAG_P_AUTO_SEMICOLON,
@@ -262,6 +296,7 @@ checkpoint :: proc "contextless" (p: ^Parser) -> Parser_Checkpoint {
 		dynamic_imports_len        = len(p.module_builder.record.dynamic_imports),
 		import_metas_len           = len(p.module_builder.record.import_metas),
 		deferred_script_errors_len = len(p.state.deferred_script_errors),
+		deferred_module_errors_len = len(p.state.deferred_module_errors),
 		has_module_syntax          = p.state.has_module_syntax,
 		fatal_error_set            = p.fatal_error_set,
 	}
@@ -290,6 +325,9 @@ rewind :: proc(p: ^Parser, cp: Parser_Checkpoint) {
 	if len(p.state.deferred_script_errors) > cp.deferred_script_errors_len {
 		resize(&p.state.deferred_script_errors, cp.deferred_script_errors_len)
 	}
+	if len(p.state.deferred_module_errors) > cp.deferred_module_errors_len {
+		resize(&p.state.deferred_module_errors, cp.deferred_module_errors_len)
+	}
 	state_trim_maps_from(&p.state, cp.cur_tok.start)
 	p.state.has_module_syntax = cp.has_module_syntax
 	p.fatal_error_set = cp.fatal_error_set
@@ -312,19 +350,24 @@ peek_token :: proc(p: ^Parser) -> lexer.Token {
 
 // Increment recursion depth; returns false and sets DIAG_P_DEPTH_LIMIT fatal error if max_depth is reached.
 @(require_results)
-enter_depth :: proc(p: ^Parser) -> bool {
-	if p.depth >= p.max_depth {
-		set_fatal_error(p, diag.Diagnostic{
-			span     = lexer.token_span(p.cur_tok),
-			code     = diag.DIAG_P_DEPTH_LIMIT,
-			severity = .Error,
-			tag      = "recursion_depth_limit",
-			hint     = "simplify_nesting",
-		})
+enter_depth :: #force_inline proc(p: ^Parser) -> bool {
+	if intrinsics.unlikely(p.depth >= p.max_depth) {
+		_depth_limit_error(p)
 		return false
 	}
 	p.depth += 1
 	return true
+}
+
+@(private = "file", cold)
+_depth_limit_error :: proc(p: ^Parser) {
+	set_fatal_error(p, diag.Diagnostic{
+		span     = lexer.token_span(p.cur_tok),
+		code     = diag.DIAG_P_DEPTH_LIMIT,
+		severity = .Error,
+		tag      = "recursion_depth_limit",
+		hint     = "simplify_nesting",
+	})
 }
 
 // Decrement recursion depth on scope exit.

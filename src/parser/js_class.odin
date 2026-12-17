@@ -69,17 +69,7 @@ _parse_class :: proc(
 	// Optional or required class identifier.
 	name: ^ast.Binding_Ident
 	if !at(p, .Extends) && !at(p, .L_Curly) {
-		if is_binding_identifier(p, cur_kind(p)) {
-			name = parse_binding_identifier(p)
-		} else if lexer.kind_is_identifier_name(cur_kind(p)) {
-			_ = error_at(
-				p,
-				diag.DIAG_P_UNEXPECTED_IDENTIFIER,
-				lexer.token_span(p.cur_tok),
-				"invalid_class_name",
-				expected = "identifier",
-				found = token_display_name(p, p.cur_tok),
-			)
+		if is_binding_identifier(p, cur_kind(p)) || lexer.kind_is_identifier_name(cur_kind(p)) {
 			name = parse_binding_identifier(p)
 		} else if !allow_unnamed {
 			_ = error_at(
@@ -155,7 +145,8 @@ _parse_class_body :: proc(p: ^Parser) -> ^ast.Class_Body {
 	prev_ctx := ctx_with(p, {}, {.Decorator, .Top_Level})
 	defer ctx_restore(p, prev_ctx)
 
-	elements: Spill_Buf(ast.Class_Element, 16)
+	elements: Small_Buf(ast.Class_Element, 8) = ---
+	small_buf_init(&elements)
 	has_constructor := false
 
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
@@ -169,7 +160,7 @@ _parse_class_body :: proc(p: ^Parser) -> ^ast.Class_Body {
 
 		elem, ok := _parse_class_element(p, &has_constructor)
 		if ok {
-			spill_buf_push(&elements, p.alloc, elem)
+			small_buf_push(&elements, elem, p.alloc)
 		}
 
 		// Forward-progress guard inside class body.
@@ -189,7 +180,7 @@ _parse_class_body :: proc(p: ^Parser) -> ^ast.Class_Body {
 	}
 
 	_ = expect_closing(p, .R_Curly, open_span)
-	elem_slice := spill_buf_finish(&elements, p)
+	elem_slice := small_buf_finish(p, &elements)
 	span := end_span(p, body_start)
 	for el in elem_slice {
 		if el != nil {
@@ -465,11 +456,17 @@ _parse_static_block :: proc(p: ^Parser, start: u32) -> ^ast.Static_Block {
 		return alloc_node(p, ast.Static_Block{span = end_span(p, start)}, .Static_Block)
 	}
 
-	// Static block context: `In | Await | New_Target`, disallowing `Yield | Return | Top_Level | Decorator`.
-	prev_ctx := ctx_with(p, {.In, .Await, .New_Target}, {.Yield, .Return, .Top_Level, .Decorator})
+	// Static block context: `In | Await | New_Target | Disallow_Await_Expr`,
+	// disallowing `Yield | Return | Top_Level | Decorator | Disallow_Yield_Expr`.
+	prev_ctx := ctx_with(
+		p,
+		{.In, .Await, .New_Target, .Disallow_Await_Expr},
+		{.Yield, .Return, .Top_Level, .Decorator, .Disallow_Yield_Expr},
+	)
 	defer ctx_restore(p, prev_ctx)
 
-	stmts: Spill_Buf(ast.Stmt, 16)
+	stmts: Small_Buf(ast.Stmt, 4) = ---
+	small_buf_init(&stmts)
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		state_clear_parenthesized_targets_from(&p.state, 0)
 		before_start := cur_start(p)
@@ -477,7 +474,7 @@ _parse_static_block :: proc(p: ^Parser, start: u32) -> ^ast.Static_Block {
 		before_diag_len := len(p.bag.items) if p.bag != nil else 0
 
 		stmt := parse_statement_list_item(p, .Statement_List)
-		spill_buf_push(&stmts, p.alloc, stmt)
+		small_buf_push(&stmts, stmt, p.alloc)
 
 		if cur_start(p) == before_start && cur_kind(p) == before_kind {
 			if has_fatal_error(p) || at(p, .R_Curly) || at(p, .Eof) || at(p, .Host_Stop) {
@@ -499,7 +496,7 @@ _parse_static_block :: proc(p: ^Parser, start: u32) -> ^ast.Static_Block {
 					}
 					bump_any(p)
 				}
-				spill_buf_push(&stmts, p.alloc, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)))
+				small_buf_push(&stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p.alloc)
 			} else {
 				unexpected(p)
 				break
@@ -508,7 +505,7 @@ _parse_static_block :: proc(p: ^Parser, start: u32) -> ^ast.Static_Block {
 	}
 
 	_ = expect_closing(p, .R_Curly, open_span)
-	body := spill_buf_finish(&stmts, p)
+	body := small_buf_finish(p, &stmts)
 	span := end_span(p, start)
 	for s in body {
 		if s != nil {
@@ -526,7 +523,11 @@ _parse_class_field_initializer :: proc(p: ^Parser) -> ast.Expr {
 	if !eat(p, .Eq) {
 		return nil
 	}
-	prev_ctx := ctx_with(p, {.In, .New_Target}, {.Yield, .Await, .Top_Level, .Decorator})
+	prev_ctx := ctx_with(
+		p,
+		{.In, .New_Target},
+		{.Yield, .Await, .Top_Level, .Decorator, .Disallow_Await_Expr, .Disallow_Yield_Expr},
+	)
 	init := parse_assignment_expression_or_higher(p)
 	ctx_restore(p, prev_ctx)
 	return init

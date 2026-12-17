@@ -72,54 +72,7 @@ parse_binding_identifier :: proc(p: ^Parser) -> ^ast.Binding_Ident {
 	tok_span := lexer.token_span(tok)
 
 	if !is_binding_identifier(p, tok.kind) {
-		if tok.kind == .Await && ctx_has_await(p.ctx) {
-			_ = error_at(
-				p,
-				diag.DIAG_P_INVALID_AWAIT,
-				tok_span,
-				"await_as_binding_identifier",
-				expected = "identifier",
-				found = "await",
-			)
-		} else if tok.kind == .Yield && ctx_has_yield(p.ctx) {
-			_ = error_at(
-				p,
-				diag.DIAG_P_INVALID_YIELD,
-				tok_span,
-				"yield_as_binding_identifier",
-				expected = "identifier",
-				found = "yield",
-			)
-		} else if lexer.token_is_escaped(tok) && lexer.kind_is_reserved_keyword(tok.kind) {
-			_ = error_at(
-				p,
-				diag.DIAG_P_ESCAPED_KEYWORD,
-				tok_span,
-				"escaped_keyword_as_binding",
-				expected = "identifier",
-				found = token_display_name(p, tok),
-			)
-		} else if lexer.kind_is_identifier_name(tok.kind) {
-			_ = error_at(
-				p,
-				diag.DIAG_P_UNEXPECTED_IDENTIFIER,
-				tok_span,
-				"reserved_keyword_as_binding",
-				expected = "identifier",
-				found = token_display_name(p, tok),
-			)
-		} else {
-			_ = _fail_or_error(
-				p,
-				diag.Diagnostic{
-					span     = tok_span,
-					code     = diag.DIAG_P_UNEXPECTED_IDENTIFIER,
-					severity = .Error,
-					tag      = "expected_binding_identifier",
-					expected = "identifier",
-					found    = token_display_name(p, tok),
-				},
-			)
+		if !_validate_invalid_binding_identifier_token(p, tok, tok_span) {
 			return alloc_node(
 				p,
 				ast.Binding_Ident{span = sp.empty_at(tok.start), name = ""},
@@ -137,6 +90,70 @@ parse_binding_identifier :: proc(p: ^Parser) -> ^ast.Binding_Ident {
 	return alloc_node(p, ast.Binding_Ident{span = tok_span, name = name}, .Binding_Ident)
 }
 
+@(private = "file", require_results)
+_validate_invalid_binding_identifier_token :: proc(
+	p: ^Parser,
+	tok: lexer.Token,
+	tok_span: sp.Span,
+) -> bool {
+	if tok.kind == .Await && ctx_has_await(p.ctx) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_AWAIT,
+			tok_span,
+			"await_as_binding_identifier",
+			expected = "identifier",
+			found = "await",
+		)
+		return true
+	}
+	if tok.kind == .Yield && ctx_has_yield(p.ctx) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_YIELD,
+			tok_span,
+			"yield_as_binding_identifier",
+			expected = "identifier",
+			found = "yield",
+		)
+		return true
+	}
+	if lexer.token_is_escaped(tok) && lexer.kind_is_reserved_keyword(tok.kind) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_ESCAPED_KEYWORD,
+			tok_span,
+			"escaped_keyword_as_binding",
+			expected = "identifier",
+			found = token_display_name(p, tok),
+		)
+		return true
+	}
+	if lexer.kind_is_identifier_name(tok.kind) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_UNEXPECTED_IDENTIFIER,
+			tok_span,
+			"reserved_keyword_as_binding",
+			expected = "identifier",
+			found = token_display_name(p, tok),
+		)
+		return true
+	}
+	_ = _fail_or_error(
+		p,
+		diag.Diagnostic{
+			span     = tok_span,
+			code     = diag.DIAG_P_UNEXPECTED_IDENTIFIER,
+			severity = .Error,
+			tag      = "expected_binding_identifier",
+			expected = "identifier",
+			found    = token_display_name(p, tok),
+		},
+	)
+	return false
+}
+
 // Parse an ObjectBindingPattern `{ a, b = 1, c: d, [e]: f = 2, ...rest }`.
 @(require_results)
 parse_object_pattern :: proc(p: ^Parser) -> ^ast.Object_Pattern {
@@ -147,7 +164,8 @@ parse_object_pattern :: proc(p: ^Parser) -> ^ast.Object_Pattern {
 	prev_ctx := ctx_with(p, {.In}, {.Decorator})
 	defer ctx_restore(p, prev_ctx)
 
-	props: Small_Buf(^ast.Binding_Property, 16)
+	props: Small_Buf(^ast.Binding_Property, 4) = ---
+	small_buf_init(&props)
 	rest: ^ast.Binding_Rest_Element = nil
 
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
@@ -251,7 +269,8 @@ parse_array_pattern :: proc(p: ^Parser) -> ^ast.Array_Pattern {
 	prev_ctx := ctx_with(p, {.In}, {.Decorator})
 	defer ctx_restore(p, prev_ctx)
 
-	elems: Small_Buf(ast.Array_Pattern_Elem, 16)
+	elems: Small_Buf(ast.Array_Pattern_Elem, 4) = ---
+	small_buf_init(&elems)
 	rest: ^ast.Binding_Rest_Element = nil
 
 	for !at(p, .R_Brack) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
@@ -350,7 +369,8 @@ parse_formal_parameters :: proc(p: ^Parser, kind: ast.Formal_Param_Kind) -> ^ast
 	prev_ctx := ctx_with(p, {.In}, {.Decorator})
 	defer ctx_restore(p, prev_ctx)
 
-	items: Small_Buf(^ast.Formal_Parameter, 16)
+	items: Small_Buf(^ast.Formal_Parameter, 4) = ---
+	small_buf_init(&items)
 	rest: ^ast.Formal_Parameter_Rest = nil
 
 	for !at(p, .R_Paren) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
@@ -462,24 +482,50 @@ _parse_binding_property :: proc(p: ^Parser) -> ^ast.Binding_Property {
 	prop_start := cur_start(p)
 	key_tok := p.cur_tok
 
-	// Check shorthand binding property: `{ a }`, `{ a = 1 }`.
+	// Zero-lookahead fast path for identifier keys: consume once and inspect `:` vs `,`/`}`/`=`.
 	if lexer.kind_is_identifier_name(key_tok.kind) {
-		next := peek_token(p)
-		if next.kind == .Comma || next.kind == .R_Curly || next.kind == .Eq {
-			ident_flags: ast.Ident_Flags
-			if lexer.token_is_escaped(key_tok) {
-				ident_flags += {.Has_Escapes}
-			}
-			binding := parse_binding_identifier(p)
-			key_node := alloc_node(
+		ident_flags: ast.Ident_Flags
+		if lexer.token_is_escaped(key_tok) {
+			ident_flags += {.Has_Escapes}
+		}
+		key_span := lexer.token_span(key_tok)
+		key_name := cur_ident_str(p)
+		bump_any(p)
+
+		key_node := alloc_node(
+			p,
+			ast.Ident_Name{
+				span  = key_span,
+				flags = ident_flags,
+				name  = key_name,
+			},
+			.Ident_Name,
+		)
+
+		if eat(p, .Colon) {
+			val := parse_binding_pattern_with_default(p)
+			prop_span := span_enclosing(end_span(p, prop_start), key_node.span, ast.pattern_span(val))
+			return alloc_node(
 				p,
-				ast.Ident_Name{
-					span  = binding.span,
-					flags = ident_flags,
-					name  = binding.name,
+				ast.Binding_Property{
+					span      = prop_span,
+					shorthand = false,
+					computed  = false,
+					key       = key_node,
+					value     = val,
 				},
-				.Ident_Name,
+				.Binding_Property,
 			)
+		}
+
+		if at(p, .Comma) || at(p, .R_Curly) || at(p, .Eq) {
+			if !is_binding_identifier(p, key_tok.kind) {
+				_ = _validate_invalid_binding_identifier_token(p, key_tok, key_span)
+			}
+			if key_tok.kind == .Await && !ctx_has_await(p.ctx) {
+				p.state.mentions_await = true
+			}
+			binding := alloc_node(p, ast.Binding_Ident{span = key_span, name = key_name}, .Binding_Ident)
 			val: ast.Binding_Pattern = binding
 			if !has_fatal_error(p) && eat(p, .Eq) {
 				right := parse_assignment_expression_or_higher(p)
@@ -507,6 +553,21 @@ _parse_binding_property :: proc(p: ^Parser) -> ^ast.Binding_Property {
 				.Binding_Property,
 			)
 		}
+
+		_ = expect(p, .Colon)
+		val := parse_binding_pattern_with_default(p)
+		prop_span := span_enclosing(end_span(p, prop_start), key_node.span, ast.pattern_span(val))
+		return alloc_node(
+			p,
+			ast.Binding_Property{
+				span      = prop_span,
+				shorthand = false,
+				computed  = false,
+				key       = key_node,
+				value     = val,
+			},
+			.Binding_Property,
+		)
 	}
 
 	key, computed := parse_property_key(p)

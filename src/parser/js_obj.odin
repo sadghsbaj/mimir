@@ -24,7 +24,8 @@ parse_object_expression :: proc(p: ^Parser) -> ^ast.Object_Expr {
 	prev_ctx := ctx_with(p, {.In}, {.Decorator})
 	defer ctx_restore(p, prev_ctx)
 
-	props: Small_Buf(ast.Object_Property_Kind, 16)
+	props: Small_Buf(ast.Object_Property_Kind, 4) = ---
+	small_buf_init(&props)
 
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		if at(p, .Dot3) {

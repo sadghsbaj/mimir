@@ -67,6 +67,31 @@ error_on_script :: proc(p: ^Parser, d: diag.Diagnostic) {
 	}
 }
 
+// Emit d immediately in Module mode (or when module syntax was seen), defer under Unambiguous mode,
+// or ignore in Script/CommonJS mode.
+error_on_module :: proc(p: ^Parser, d: diag.Diagnostic) {
+	if p.sf == nil {
+		return
+	}
+	switch p.sf.desc.module_kind {
+	case .Module:
+		_ = error_push(p, d)
+	case .Unambiguous:
+		if p.state.has_module_syntax {
+			_ = error_push(p, d)
+		} else {
+			deferred := d
+			deferred.source_id = p.sf.id
+			if p.base_offset != 0 {
+				deferred.flags += {.Host_Span_Adjusted}
+			}
+			_, _ = append(&p.state.deferred_module_errors, deferred)
+		}
+	case .Script, .CommonJS:
+		// Allowed in sloppy script/CommonJS goals.
+	}
+}
+
 // Record a fatal error (idempotent). In Fail_Fast mode, advances lexer to EOF for clean unwinding.
 set_fatal_error :: proc(p: ^Parser, d: diag.Diagnostic) {
 	if p.fatal_error_set {
@@ -245,6 +270,9 @@ check_unfinished_errors :: proc(p: ^Parser) {
 			_ = error_push(p, d)
 		}
 	} else if p.bag != nil {
+		for d in p.state.deferred_module_errors {
+			_ = error_push(p, d)
+		}
 		for d in lexer.lexer_deferred_module_errors(&p.lex) {
 			diag.bag_push(p.bag, d)
 		}

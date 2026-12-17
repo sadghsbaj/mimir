@@ -15,21 +15,17 @@ import "mimir:syntax"
 // Accumulates ES module requests, import/export entries, dynamic imports, and import.meta
 // during parsing, then resolves local vs. indirect exports per ECMA-262 ParseModule step 10.
 Module_Record_Builder :: struct {
-	record:                             syntax.Module_Record,
-	export_entries:                     [dynamic]syntax.Export_Entry,
-	exported_bindings_duplicated:       [dynamic]syntax.Name_Span,
-	exported_bindings_from_star_export: map[string][dynamic]string,
-	skipped_default_exports:            [dynamic]sp.Span,
-	default_export_span:                sp.Span,
-	has_default_export:                 bool,
-	alloc:                              mem.Allocator,
+	record:                       syntax.Module_Record,
+	export_entries:               [dynamic]syntax.Export_Entry,
+	exported_bindings_duplicated: [dynamic]syntax.Name_Span,
+	skipped_default_exports:      [dynamic]sp.Span,
+	alloc:                        mem.Allocator,
 }
 
 // Initialize b lazily on alloc with zero eager allocations.
 module_builder_init :: proc "contextless" (b: ^Module_Record_Builder, alloc: mem.Allocator) {
 	b^ = {}
 	b.alloc = alloc
-	b.default_export_span = sp.SPAN_NONE
 
 	b.record.allocator = alloc
 	b.record.requested_modules.allocator = alloc
@@ -44,7 +40,6 @@ module_builder_init :: proc "contextless" (b: ^Module_Record_Builder, alloc: mem
 
 	b.export_entries.allocator = alloc
 	b.exported_bindings_duplicated.allocator = alloc
-	b.exported_bindings_from_star_export.allocator = alloc
 	b.skipped_default_exports.allocator = alloc
 }
 
@@ -201,11 +196,6 @@ visit_export_default_declaration :: proc(
 	p.state.has_module_syntax = true
 	if p.opts.skip_module_record || decl == nil {
 		return
-	}
-
-	if !b.has_default_export {
-		b.has_default_export = true
-		b.default_export_span = default_keyword_span
 	}
 
 	local_kind := syntax.Export_Local_Name_Kind.Null
@@ -469,11 +459,12 @@ _export_decl_bound_name_cb :: proc(ident: ^ast.Binding_Ident, user_data: rawptr)
 @(private = "file")
 _add_export_binding :: proc(b: ^Module_Record_Builder, name: str.JS_String, span: sp.Span) {
 	key := string(name)
-	if old_span, exists := b.record.exported_bindings[key]; exists {
+	if _, exists := b.record.exported_bindings[key]; exists {
 		_, _ = append(&b.exported_bindings_duplicated, syntax.Name_Span{
 			name = name,
-			span = old_span,
+			span = span,
 		})
+		return
 	}
 	b.record.exported_bindings[key] = span
 }
@@ -481,10 +472,37 @@ _add_export_binding :: proc(b: ^Module_Record_Builder, name: str.JS_String, span
 // ECMA-262 ParseModule Step 10: classify export_entries into local, indirect, and star exports.
 @(private = "file")
 _resolve_export_entries :: proc(b: ^Module_Record_Builder) {
+	if len(b.export_entries) == 0 {
+		return
+	}
+
+	imports := b.record.import_entries[:]
+	import_index: map[string]int
+	use_map := len(imports) > 8
+	if use_map {
+		import_index = make(map[string]int, len(imports) * 2, b.alloc)
+		for ie, i in imports {
+			key := string(ie.local_name.name)
+			if key not_in import_index {
+				import_index[key] = i
+			}
+		}
+	}
+
 	for &entry in b.export_entries {
 		if !entry.has_module_req {
 			if entry.local_kind == .Name {
-				if ie, found := _find_import_entry(b.record.import_entries[:], entry.local_name.name); found {
+				ie: syntax.Import_Entry
+				found := false
+				if use_map {
+					if idx, ok := import_index[string(entry.local_name.name)]; ok {
+						ie = imports[idx]
+						found = true
+					}
+				} else {
+					ie, found = _find_import_entry(imports, entry.local_name.name)
+				}
+				if found {
 					entry.statement_span = ie.statement_span
 					entry.module_request = ie.module_request
 					entry.has_module_req = true
@@ -553,17 +571,17 @@ _emit_module_record_errors :: proc(b: ^Module_Record_Builder, p: ^Parser) {
 		if name_str == "default" {
 			continue
 		}
-		latest_span := b.record.exported_bindings[name_str]
+		first_span := b.record.exported_bindings[name_str]
 		labels, _ := arena.alloc_slice(p.a, diag.Diag_Label, 1)
 		if len(labels) == 1 {
 			labels[0] = diag.Diag_Label{
-				span      = dup.span,
+				span      = first_span,
 				source_id = p.sf.id if p.sf != nil else sp.SOURCE_ID_NONE,
 				kind      = .Prev_Decl,
 			}
 		}
 		_ = error_push(p, diag.Diagnostic{
-			span     = latest_span,
+			span     = dup.span,
 			code     = diag.DIAG_P_DUPLICATE_EXPORT,
 			severity = .Error,
 			tag      = "duplicate_export",

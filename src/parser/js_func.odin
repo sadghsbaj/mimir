@@ -242,18 +242,7 @@ _parse_function_name :: proc(p: ^Parser, required: bool) -> ^ast.Binding_Ident {
 		}
 		return nil
 	}
-	if is_binding_identifier(p, cur_kind(p)) {
-		return parse_binding_identifier(p)
-	}
-	if lexer.kind_is_identifier_name(cur_kind(p)) {
-		_ = error_at(
-			p,
-			diag.DIAG_P_UNEXPECTED_IDENTIFIER,
-			lexer.token_span(p.cur_tok),
-			"invalid_function_name",
-			expected = "identifier",
-			found = token_display_name(p, p.cur_tok),
-		)
+	if is_binding_identifier(p, cur_kind(p)) || lexer.kind_is_identifier_name(cur_kind(p)) {
 		return parse_binding_identifier(p)
 	}
 	if required {
@@ -282,8 +271,19 @@ _func_context_delta :: proc "contextless" (
 	rem = Context{.Top_Level, .Decorator}
 	if allow_return {
 		add += {.Return}
+		rem += {.Disallow_Await_Expr, .Disallow_Yield_Expr}
 	} else {
 		rem += {.Return}
+		if is_async {
+			add += {.Disallow_Await_Expr}
+		} else {
+			rem += {.Disallow_Await_Expr}
+		}
+		if is_generator {
+			add += {.Disallow_Yield_Expr}
+		} else {
+			rem += {.Disallow_Yield_Expr}
+		}
 	}
 	if is_async {
 		add += {.Await}

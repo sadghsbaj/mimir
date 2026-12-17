@@ -209,6 +209,9 @@ parse_expression :: proc(
 			diag.bag_push(p.bag, p.fatal_diag)
 		}
 		diag_idx := u32(len(p.bag.items) - 1) if (p.bag != nil && len(p.bag.items) > 0) else 0
+		if p.shared_invalid_expr != nil {
+			p.shared_invalid_expr.diag_index = diag_idx
+		}
 		return Expr_Parse_Result{
 			expr            = make_invalid_expr(&p, sp.empty_at(p.base_offset), diag_idx),
 			end_offset      = p.prev_token_end,
@@ -319,6 +322,9 @@ parse_expression_until :: proc(
 			diag.bag_push(p.bag, p.fatal_diag)
 		}
 		diag_idx := u32(len(p.bag.items) - 1) if (p.bag != nil && len(p.bag.items) > 0) else 0
+		if p.shared_invalid_expr != nil {
+			p.shared_invalid_expr.diag_index = diag_idx
+		}
 		return Expr_Parse_Result{
 			expr            = make_invalid_expr(&p, sp.empty_at(p.base_offset), diag_idx),
 			end_offset      = end_off,

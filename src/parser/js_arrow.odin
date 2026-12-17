@@ -115,7 +115,7 @@ parse_arrow_function_body :: proc(p: ^Parser, is_async: bool) -> (ast.Arrow_Func
 
 	if at(p, .L_Curly) {
 		add := Context{.In, .Return}
-		rem := Context{.Yield, .Top_Level, .Decorator}
+		rem := Context{.Yield, .Top_Level, .Decorator, .Disallow_Await_Expr, .Disallow_Yield_Expr}
 		if is_async {
 			add += {.Await}
 		} else {
@@ -129,7 +129,7 @@ parse_arrow_function_body :: proc(p: ^Parser, is_async: bool) -> (ast.Arrow_Func
 	}
 
 	add: Context
-	rem := Context{.Yield, .Top_Level, .Decorator}
+	rem := Context{.Yield, .Top_Level, .Decorator, .Disallow_Await_Expr, .Disallow_Yield_Expr}
 	if is_async {
 		add += {.Await}
 	} else {

@@ -2,6 +2,7 @@
 #+private
 package parser
 
+import "base:intrinsics"
 import "core:mem"
 import "mimir:ast"
 import "mimir:diag"
@@ -40,19 +41,18 @@ Parenthesized_Target :: struct {
 	error_span: sp.Span,
 }
 
-// Auxiliary parser state for cover grammar, trailing commas, deferred errors, and decorators.
+// Auxiliary parser state for cover grammar, trailing commas, and deferred errors.
 Parser_State :: struct {
-	cover_elements:          [dynamic]Cover_Element,
-	cover_depth:             u32,
-	mentions_await:          bool,
-	cover_parenthesized:     [dynamic]u32,
-	cover_initialized_name:  map[u32]Cover_Initialized_Name,
-	trailing_commas:         map[u32]sp.Span,
-	parenthesized_targets:   [dynamic]Parenthesized_Target,
-	not_parenthesized_arrow: map[u32]struct{},
-	deferred_script_errors:  [dynamic]diag.Diagnostic,
-	has_module_syntax:       bool,
-	pending_decorators:      [dynamic]^ast.Decorator,
+	cover_elements:         [dynamic]Cover_Element,
+	cover_depth:            u32,
+	mentions_await:         bool,
+	cover_parenthesized:    [dynamic]u32,
+	cover_initialized_name: map[u32]Cover_Initialized_Name,
+	trailing_commas:        map[u32]sp.Span,
+	parenthesized_targets:  [dynamic]Parenthesized_Target,
+	deferred_script_errors: [dynamic]diag.Diagnostic,
+	deferred_module_errors: [dynamic]diag.Diagnostic,
+	has_module_syntax:      bool,
 }
 
 // Configure allocators lazily on all containers in s with zero initial allocations.
@@ -63,9 +63,8 @@ state_init :: proc "contextless" (s: ^Parser_State, alloc: mem.Allocator) {
 	s.cover_initialized_name.allocator = alloc
 	s.trailing_commas.allocator = alloc
 	s.parenthesized_targets.allocator = alloc
-	s.not_parenthesized_arrow.allocator = alloc
 	s.deferred_script_errors.allocator = alloc
-	s.pending_decorators.allocator = alloc
+	s.deferred_module_errors.allocator = alloc
 }
 
 // Record that an expression starting at `start` was wrapped in parentheses (used when omit_parens is true).
@@ -75,7 +74,15 @@ state_add_cover_parenthesized :: proc(s: ^Parser_State, start: u32) {
 
 // Return true iff `start` was recorded as parenthesized.
 @(require_results)
-state_is_cover_parenthesized :: proc "contextless" (s: ^Parser_State, start: u32) -> bool {
+state_is_cover_parenthesized :: #force_inline proc "contextless" (s: ^Parser_State, start: u32) -> bool {
+	if intrinsics.unlikely(len(s.cover_parenthesized) > 0) {
+		return _state_is_cover_parenthesized_slow(s, start)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_state_is_cover_parenthesized_slow :: proc "contextless" (s: ^Parser_State, start: u32) -> bool {
 	for i := len(s.cover_parenthesized) - 1; i >= 0; i -= 1 {
 		if s.cover_parenthesized[i] == start {
 			return true
@@ -94,7 +101,21 @@ state_add_parenthesized_target :: proc(s: ^Parser_State, expr_start: u32, error_
 
 // Pop and return the most recent parenthesized-target error span matching `expr_start`, if any.
 @(require_results)
-state_pop_parenthesized_target_error :: proc(
+state_pop_parenthesized_target_error :: #force_inline proc(
+	s: ^Parser_State,
+	expr_start: u32,
+) -> (
+	sp.Span,
+	bool,
+) {
+	if intrinsics.unlikely(len(s.parenthesized_targets) > 0) {
+		return _state_pop_parenthesized_target_error_slow(s, expr_start)
+	}
+	return sp.SPAN_NONE, false
+}
+
+@(private = "file", cold, require_results)
+_state_pop_parenthesized_target_error_slow :: proc(
 	s: ^Parser_State,
 	expr_start: u32,
 ) -> (
@@ -112,7 +133,18 @@ state_pop_parenthesized_target_error :: proc(
 }
 
 // Discard all parenthesized-target entries whose expr_start >= min_start.
-state_clear_parenthesized_targets_from :: proc(s: ^Parser_State, min_start: u32) {
+state_clear_parenthesized_targets_from :: #force_inline proc(s: ^Parser_State, min_start: u32) {
+	if intrinsics.unlikely(len(s.parenthesized_targets) > 0) {
+		_state_clear_parenthesized_targets_from_slow(s, min_start)
+	}
+}
+
+@(private = "file", cold)
+_state_clear_parenthesized_targets_from_slow :: proc(s: ^Parser_State, min_start: u32) {
+	if min_start == 0 {
+		clear(&s.parenthesized_targets)
+		return
+	}
 	w := 0
 	for i in 0 ..< len(s.parenthesized_targets) {
 		if s.parenthesized_targets[i].expr_start < min_start {

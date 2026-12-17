@@ -2,10 +2,70 @@
 #+private
 package parser
 
+import "base:intrinsics"
+import "core:mem"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:lexer"
 import "mimir:syntax"
+
+// Stack-backed list buffer for common short AST lists (<= N items: zero intermediate arena growth
+// and zero stack zeroing of unused inline slots via `= ---` + `small_buf_init`; > N items spills
+// seamlessly into an arena-backed `[dynamic]T`).
+Small_Buf :: struct($T: typeid, $N: int = 4) {
+	len:      int,
+	spilled:  bool,
+	overflow: [dynamic]T,
+	inline:   [N]T,
+}
+
+small_buf_init :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) {
+	b.len = 0
+	b.spilled = false
+}
+
+small_buf_push :: #force_inline proc(b: ^Small_Buf($T, $N), item: T, alloc: mem.Allocator) {
+	if intrinsics.likely(!b.spilled) {
+		if intrinsics.likely(b.len < N) {
+			b.inline[b.len] = item
+			b.len += 1
+			return
+		}
+		_small_buf_spill(b, item, alloc)
+		return
+	}
+	_, _ = append(&b.overflow, item)
+}
+
+@(private = "file", cold)
+_small_buf_spill :: proc(b: ^Small_Buf($T, $N), item: T, alloc: mem.Allocator) {
+	b.overflow, _ = make([dynamic]T, 0, max(N * 2, 8), alloc)
+	_, _ = append(&b.overflow, ..b.inline[:b.len])
+	_, _ = append(&b.overflow, item)
+	b.spilled = true
+}
+
+@(require_results)
+small_buf_slice :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) -> []T {
+	if intrinsics.unlikely(b.spilled) {
+		return b.overflow[:]
+	}
+	return b.inline[:b.len]
+}
+
+@(require_results)
+small_buf_finish :: #force_inline proc(p: ^Parser, b: ^Small_Buf($T, $N)) -> []T {
+	if intrinsics.unlikely(b.spilled) {
+		if len(b.overflow) == 0 {
+			return nil
+		}
+		return b.overflow[:]
+	}
+	if b.len == 0 {
+		return nil
+	}
+	return alloc_slice_from_buf(p, b.inline[:b.len])
+}
 
 // Allocate the next dense parser Node_Id (Program is 0; all subsequent nodes are 1..node_count-1).
 @(require_results)
@@ -18,39 +78,42 @@ next_id :: #force_inline proc "contextless" (p: ^Parser) -> syntax.Node_Id {
 // Allocate an AST node in p.a, assign a dense Node_Id, record kind in present_kinds,
 // and initialize all semantic ID fields (scope_id/symbol_id/reference_id/label_id/class_id) to *_ID_NONE.
 @(require_results)
-alloc_node :: proc(p: ^Parser, val: $T, kind: ast.Ast_Kind) -> ^T {
-	node, _ := arena.alloc_clone(p.a, val)
-	node.id = next_id(p)
-	p.present_kinds += {kind}
-	when T == ast.Program {
-		node.scope_id = syntax.SCOPE_ID_NONE
-	} else when T == ast.Ident_Ref {
-		node.reference_id = syntax.REFERENCE_ID_NONE
-	} else when T == ast.Binding_Ident {
-		node.symbol_id = syntax.SYMBOL_ID_NONE
-	} else when T == ast.Label_Ident {
-		node.label_id = syntax.LABEL_ID_NONE
-	} else when T == ast.Arrow_Function_Expr ||
-		T == ast.Block_Stmt ||
-		T == ast.For_Stmt ||
-		T == ast.For_In_Stmt ||
-		T == ast.For_Of_Stmt ||
-		T == ast.With_Stmt ||
-		T == ast.Switch_Stmt ||
-		T == ast.Catch_Clause ||
-		T == ast.Function_Node ||
-		T == ast.Static_Block {
-		node.scope_id = syntax.SCOPE_ID_NONE
-	} else when T == ast.Class_Node {
-		node.scope_id = syntax.SCOPE_ID_NONE
-		node.class_id = syntax.CLASS_ID_NONE
+alloc_node :: #force_inline proc(p: ^Parser, val: $T, kind: ast.Ast_Kind) -> ^T {
+	node, _ := arena.alloc(p.a, T)
+	if intrinsics.likely(node != nil) {
+		node^ = val
+		node.id = next_id(p)
+		p.present_kinds += {kind}
+		when T == ast.Program {
+			node.scope_id = syntax.SCOPE_ID_NONE
+		} else when T == ast.Ident_Ref {
+			node.reference_id = syntax.REFERENCE_ID_NONE
+		} else when T == ast.Binding_Ident {
+			node.symbol_id = syntax.SYMBOL_ID_NONE
+		} else when T == ast.Label_Ident {
+			node.label_id = syntax.LABEL_ID_NONE
+		} else when T == ast.Arrow_Function_Expr ||
+			T == ast.Block_Stmt ||
+			T == ast.For_Stmt ||
+			T == ast.For_In_Stmt ||
+			T == ast.For_Of_Stmt ||
+			T == ast.With_Stmt ||
+			T == ast.Switch_Stmt ||
+			T == ast.Catch_Clause ||
+			T == ast.Function_Node ||
+			T == ast.Static_Block {
+			node.scope_id = syntax.SCOPE_ID_NONE
+		} else when T == ast.Class_Node {
+			node.scope_id = syntax.SCOPE_ID_NONE
+			node.class_id = syntax.CLASS_ID_NONE
+		}
 	}
 	return node
 }
 
 // Clone a temporary slice/buffer into a single exact-sized slice in p.a (returns nil if empty).
 @(require_results)
-alloc_slice_from_buf :: proc(p: ^Parser, items: []$T) -> []T {
+alloc_slice_from_buf :: #force_inline proc(p: ^Parser, items: []$T) -> []T {
 	if len(items) == 0 {
 		return nil
 	}
@@ -95,24 +158,60 @@ to_ast_comments :: proc(p: ^Parser) -> []ast.Comment {
 	return out
 }
 
+// Peek any leading /*@__PURE__*/ comments attached to the current token without marking applied.
+@(require_results)
+peek_pure_comment :: #force_inline proc "contextless" (p: ^Parser) -> (start, end: u32, ok: bool) {
+	if intrinsics.unlikely(p.lex.trivia.annotation_comments.ends[0] != 0) {
+		return p.lex.trivia.annotation_comments.starts[0], p.lex.trivia.annotation_comments.ends[0], true
+	}
+	return 0, 0, false
+}
+
+// Peek any leading /*@__NO_SIDE_EFFECTS__*/ comments attached to the current token without marking applied.
+@(require_results)
+peek_no_side_effects_comment :: #force_inline proc "contextless" (p: ^Parser) -> (start, end: u32, ok: bool) {
+	if intrinsics.unlikely(p.lex.trivia.annotation_comments.ends[1] != 0) {
+		return p.lex.trivia.annotation_comments.starts[1], p.lex.trivia.annotation_comments.ends[1], true
+	}
+	return 0, 0, false
+}
+
 // Consume and mark any leading /*@__PURE__*/ comments attached to the current call/new expression.
 @(require_results)
-take_pure_comment :: proc "contextless" (p: ^Parser) -> bool {
-	if start, end, ok := lexer.trivia_previous_token_pure_comments(&p.lex.trivia); ok {
-		lexer.trivia_mark_pure_comments_applied(&p.lex.trivia, start, end)
-		return true
+take_pure_comment :: #force_inline proc "contextless" (p: ^Parser) -> bool {
+	if intrinsics.unlikely(p.lex.trivia.annotation_comments.ends[0] != 0) {
+		return _take_pure_comment_cold(p)
 	}
 	return false
 }
 
+@(private = "file", cold)
+_take_pure_comment_cold :: proc "contextless" (p: ^Parser) -> bool {
+	lexer.trivia_mark_pure_comments_applied(
+		&p.lex.trivia,
+		p.lex.trivia.annotation_comments.starts[0],
+		p.lex.trivia.annotation_comments.ends[0],
+	)
+	return true
+}
+
 // Consume and mark any leading /*@__NO_SIDE_EFFECTS__*/ comments attached to a function/arrow declaration.
 @(require_results)
-take_no_side_effects_comment :: proc "contextless" (p: ^Parser) -> bool {
-	if start, end, ok := lexer.trivia_previous_token_no_side_effects_comments(&p.lex.trivia); ok {
-		lexer.trivia_mark_no_side_effects_comments_applied(&p.lex.trivia, start, end)
-		return true
+take_no_side_effects_comment :: #force_inline proc "contextless" (p: ^Parser) -> bool {
+	if intrinsics.unlikely(p.lex.trivia.annotation_comments.ends[1] != 0) {
+		return _take_no_side_effects_comment_cold(p)
 	}
 	return false
+}
+
+@(private = "file", cold)
+_take_no_side_effects_comment_cold :: proc "contextless" (p: ^Parser) -> bool {
+	lexer.trivia_mark_no_side_effects_comments_applied(
+		&p.lex.trivia,
+		p.lex.trivia.annotation_comments.starts[1],
+		p.lex.trivia.annotation_comments.ends[1],
+	)
+	return true
 }
 
 // --- AST union conversion helpers ---

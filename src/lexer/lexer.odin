@@ -355,21 +355,26 @@ token_raw :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) -> string 
 
 // Return the decoded identifier string (zero-copy unless escaped; strips leading '#' for Private_Ident).
 @(require_results)
-token_ident_str :: proc(l: ^Lexer, tok: Token) -> string {
-	if .Escaped in tok.flags {
-		if l == nil {
-			return ""
-		}
-		if v, ok := _lookup_escaped_string(l.escaped_strings[:], tok.start); ok {
-			return string(v)
-		}
-		return ""
+token_ident_str :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) -> string {
+	if intrinsics.unlikely(.Escaped in tok.flags) {
+		return _token_ident_str_escaped(l, tok)
 	}
 	raw := token_raw(l, tok)
-	if tok.kind == .Private_Ident && len(raw) > 0 && raw[0] == '#' {
+	if intrinsics.unlikely(tok.kind == .Private_Ident) && len(raw) > 0 && raw[0] == '#' {
 		return raw[1:]
 	}
 	return raw
+}
+
+@(private = "file", cold, require_results)
+_token_ident_str_escaped :: proc "contextless" (l: ^Lexer, tok: Token) -> string {
+	if l == nil {
+		return ""
+	}
+	if v, ok := _lookup_escaped_string(l.escaped_strings[:], tok.start); ok {
+		return string(v)
+	}
+	return ""
 }
 
 // Lex the entire remaining input into a slice allocated on allocator (terminates on Eof or Host_Stop).

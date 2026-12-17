@@ -94,17 +94,48 @@ parse_variable_statement :: proc(
 		)
 	}
 
-	if kind == .Await_Using && !ctx_has_await(p.ctx) {
-		if ctx_has_top_level(p.ctx) && p.sf != nil && p.sf.desc.module_kind == .Unambiguous {
-			mark_top_level_module_syntax(p)
-		} else {
+	if kind == .Await_Using {
+		if !ctx_has_await(p.ctx) {
+			if ctx_has_top_level(p.ctx) && p.sf != nil && p.sf.desc.module_kind == .Unambiguous {
+				mark_top_level_module_syntax(p)
+			} else {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_AWAIT,
+					lexer.token_span(p.cur_tok),
+					"await_using_outside_async",
+					hint = "mark_enclosing_function_async",
+				)
+			}
+		} else if ctx_has_disallow_await_expr(p.ctx) {
 			_ = error_at(
 				p,
 				diag.DIAG_P_INVALID_AWAIT,
 				lexer.token_span(p.cur_tok),
-				"await_using_outside_async",
-				hint = "mark_enclosing_function_async",
+				"await_using_in_static_block",
 			)
+		}
+	}
+
+	// Per Explicit Resource Management spec, `using` is disallowed at Script top level
+	// (allowed in ES Modules, CommonJS function wrapper, and any block/function scope).
+	if kind == .Using && stmt_ctx == .Program && ctx_has_top_level(p.ctx) && p.sf != nil {
+		if p.sf.desc.module_kind == .Script {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_USING_DECL,
+				lexer.token_span(p.cur_tok),
+				"using_top_level_in_script",
+				hint = "wrap_in_block_or_use_module",
+			)
+		} else if p.sf.desc.module_kind == .Unambiguous && !p.state.has_module_syntax {
+			error_on_script(p, diag.Diagnostic{
+				span     = lexer.token_span(p.cur_tok),
+				code     = diag.DIAG_P_INVALID_USING_DECL,
+				severity = .Error,
+				tag      = "using_top_level_in_script",
+				hint     = "wrap_in_block_or_use_module",
+			})
 		}
 	}
 
@@ -122,6 +153,7 @@ parse_variable_declaration :: proc(
 	is_for: bool,
 ) -> ^ast.Variable_Declaration {
 	start := cur_start(p)
+	reject_escaped_keyword(p, p.cur_tok)
 	if kind == .Await_Using {
 		bump_any(p) // `.Await`
 		_ = expect(p, .Using)
@@ -129,7 +161,8 @@ parse_variable_declaration :: proc(
 		bump_any(p) // `.Var` / `.Let` / `.Const` / `.Using`
 	}
 
-	decls: Spill_Buf(^ast.Variable_Declarator, 16)
+	decls: Small_Buf(^ast.Variable_Declarator, 4) = ---
+	small_buf_init(&decls)
 	needs_init_by_kind := kind == .Const || kind == .Using || kind == .Await_Using
 
 	for !has_fatal_error(p) {
@@ -178,14 +211,14 @@ parse_variable_declaration :: proc(
 			binding = binding,
 			init    = init,
 		}, .Variable_Declarator)
-		spill_buf_push(&decls, p.alloc, declarator)
+		small_buf_push(&decls, declarator, p.alloc)
 
 		if !eat(p, .Comma) {
 			break
 		}
 	}
 
-	decl_slice := spill_buf_finish(&decls, p)
+	decl_slice := small_buf_finish(p, &decls)
 	span := end_span(p, start)
 	for d in decl_slice {
 		if d != nil {
