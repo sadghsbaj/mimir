@@ -30,6 +30,7 @@ This document defines the working rules, architectural principles, quality stand
 - Design **clean, modular, scalable architectures** with clear boundaries, well-defined responsibilities, and low coupling.
 - Favor readability, maintainability, explicitness, and strong typing / static checks over clever shortcuts.
 - Keep dependencies lean and well-justified (prefer Odin's `core:` standard library).
+- Always follow the compiler-verified Odin `dev-2026-12` standards, strict `-vet` gate, and modern stdlib contracts documented in [.agents/skills/odin-modern/SKILL.md](.agents/skills/odin-modern/SKILL.md).
 
 ## 5. Testing Standards
 - Maintain **high, meaningful test coverage** — do not chase an artificial 100% metric, but thoroughly test every non-trivial behavior, boundary, invariant, and failure path.

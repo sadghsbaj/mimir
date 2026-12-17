@@ -1,5 +1,5 @@
-# Local third-party reference code
-references/
+# Local third-party reference code (root only)
+/references/
 
 # Build artifacts
 build/
