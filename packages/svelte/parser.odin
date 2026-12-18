@@ -1732,6 +1732,7 @@ parse_tag_attrs :: proc(p: ^Parser, is_static_only: bool) -> (attrs: []Attr_Item
 	seen_attrs.allocator = p.alloc
 
 	for !sc_at_eof(&p.sc) && !p.oom_hit {
+		loop_start := p.sc.pos
 		unterm, c_start := sc_skip_tag_ws_and_comments(&p.sc)
 		if unterm {
 			emit_error(p, DIAG_H_SVELTE_UNTERMINATED_TAG_COMMENT, sc_span(&p.sc, c_start, p.sc.pos), "svelte.unterminated_tag_comment", "unterminated /* */ comment inside opening tag")
@@ -1811,8 +1812,8 @@ parse_tag_attrs :: proc(p: ^Parser, is_static_only: bool) -> (attrs: []Attr_Item
 			continue
 		}
 
-		// Unexpected lone `/` or stray punctuation inside opening tag.
-		if b == '/' || b == '=' || b == '"' || b == '\'' || b == '}' {
+		// Unexpected lone `/`, stray punctuation, or NUL byte inside opening tag.
+		if b == '/' || b == '=' || b == '"' || b == '\'' || b == '}' || b == 0 {
 			emit_error(p, DIAG_H_SVELTE_INVALID_ATTR_NAME, sc_span(&p.sc, p.sc.pos, p.sc.pos + 1), "svelte.invalid_attr_name", "unexpected character in attribute list")
 			p.sc.pos += 1
 			continue
@@ -1824,6 +1825,11 @@ parse_tag_attrs :: proc(p: ^Parser, is_static_only: bool) -> (attrs: []Attr_Item
 				emit_oom(p)
 				break
 			}
+		}
+
+		// Forward-progress guarantee.
+		if p.sc.pos <= loop_start && !sc_at_eof(&p.sc) {
+			p.sc.pos += 1
 		}
 	}
 
