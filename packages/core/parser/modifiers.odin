@@ -473,13 +473,15 @@ _eat_if_next_can_follow_modifier :: proc(p: ^Parser) -> bool {
 	return true
 }
 
+// Match TypeScript's `canFollowModifier` / Oxc's `can_follow_modifier`:
+// `[`, `{`, `*`, `...`, PrivateIdentifier, or any LiteralPropertyName (IdentifierName, Str, Number/BigInt).
 @(private = "file", require_results)
 _can_follow_modifier :: #force_inline proc "contextless" (k: lexer.Token_Kind) -> bool {
 	#partial switch k {
-	case .Private_Ident, .L_Brack, .L_Curly, .Star, .Dot3:
+	case .Private_Ident, .L_Brack, .L_Curly, .Star, .Dot3, .Str:
 		return true
 	}
-	return lexer.kind_is_identifier_name(k)
+	return lexer.kind_is_identifier_name(k) || lexer.kind_is_number(k)
 }
 
 @(private = "file", require_results)

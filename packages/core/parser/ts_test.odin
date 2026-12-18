@@ -426,3 +426,146 @@ test_ts_linear_angle_bracket_lookahead_500_deep :: proc(t: ^testing.T) {
 	testing.expectf(t, elapsed < 500 * time.Millisecond, "500-deep angle chain must be O(N), took %v", elapsed)
 	verify_ast_invariants(t, res.program, &sf, "angle_chain.ts", arena.allocator(&a))
 }
+
+@(test)
+test_ts_modifiers_before_literal_property_names :: proc(t: ^testing.T) {
+	valid_cases := [?]struct {
+		name: string,
+		src:  string,
+	}{
+		{
+			"interface_readonly_string_key",
+			`export interface ConcretePragmaSpecs {
+				readonly "reference": {
+					readonly args: { readonly path: { readonly optional: true } };
+				};
+				readonly "amd-module"?: string;
+			}`,
+		},
+		{
+			"type_literal_readonly_literal_keys",
+			`type T = {
+				readonly "str": string;
+				readonly 0: number;
+				readonly 0x10: number;
+				readonly 1n: boolean;
+			};`,
+		},
+		{
+			"class_modifiers_before_literal_keys",
+			`abstract class Base {
+				abstract readonly "tag": string;
+				abstract "run"(): void;
+			}
+			class Derived extends Base {
+				public "foo": string = "x";
+				private readonly "bar": number = 1;
+				protected 0 = 1;
+				protected 1n = 2n;
+				static "baz"() { return 1; }
+				static 42() { return 42; }
+				declare readonly "env": string;
+				accessor "val" = 1;
+				async "fetch"() {}
+				static async "load"() {}
+				override readonly "tag": string = "d";
+				override "run"(): void {}
+			}`,
+		},
+		{
+			"newline_breaks_non_static_modifier_before_literal",
+			`interface I {
+				readonly: string;
+				readonly(): void;
+				readonly
+				"after_newline": number;
+			}
+			class C {
+				public
+				"field_after_newline" = 1;
+			}`,
+		},
+	}
+
+	for tc in valid_cases {
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+		defer arena.destroy(&a)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), runtime.Allocator_Error.None)
+
+		res, sf := _parse_ts(t, &a, &bag, tc.src, source.descriptor_ts(.Module), tc.name)
+		testing.expectf(t, !res.has_errors, "[%s] expected 0 errors, got %d", tc.name, len(bag.items))
+		verify_ast_invariants(t, res.program, &sf, tc.name, arena.allocator(&a))
+	}
+
+	// Verify AST structure directly: `readonly "reference": number` is one readonly Property_Signature
+	// with a String_Literal key, whereas `readonly\n"after": number` is two separate signatures.
+	{
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+		defer arena.destroy(&a)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), runtime.Allocator_Error.None)
+
+		src := `interface I { readonly "reference": number; readonly 0: string; readonly 1n: boolean; readonly` + "\n" + `"after": number; }`
+		res, _ := _parse_ts(t, &a, &bag, src, source.descriptor_ts(.Module), "ast_check.ts")
+		testing.expect_value(t, res.has_errors, false)
+		testing.expect_value(t, len(res.program.body), 1)
+
+		iface, ok := res.program.body[0].(^ast.Ts_Interface_Declaration)
+		testing.expect(t, ok, "expected Ts_Interface_Declaration")
+		if ok {
+			testing.expect_value(t, len(iface.body.body), 5)
+
+			sig0, s0_ok := iface.body.body[0].(^ast.Ts_Property_Signature)
+			testing.expect(t, s0_ok, "member 0 must be Ts_Property_Signature")
+			if s0_ok {
+				testing.expect(t, sig0.readonly, "member 0 must be readonly")
+				key_expr, ke_ok := sig0.key.(ast.Expr)
+				testing.expect(t, ke_ok, "member 0 key must be Expr")
+				if ke_ok {
+					_, is_str := key_expr.(^ast.String_Literal)
+					testing.expect(t, is_str, "member 0 key must be String_Literal")
+				}
+			}
+
+			sig1, s1_ok := iface.body.body[1].(^ast.Ts_Property_Signature)
+			testing.expect(t, s1_ok && sig1.readonly, "member 1 (`readonly 0`) must be readonly")
+			sig2, s2_ok := iface.body.body[2].(^ast.Ts_Property_Signature)
+			testing.expect(t, s2_ok && sig2.readonly, "member 2 (`readonly 1n`) must be readonly")
+
+			sig3, s3_ok := iface.body.body[3].(^ast.Ts_Property_Signature)
+			sig4, s4_ok := iface.body.body[4].(^ast.Ts_Property_Signature)
+			testing.expect(t, s3_ok && !sig3.readonly, "member 3 (`readonly` before newline) must NOT be readonly modifier")
+			testing.expect(t, s4_ok && !sig4.readonly, "member 4 (`\"after\"` after newline) must NOT be readonly")
+		}
+	}
+
+	// Invalid modifier combinations before literal property names must still diagnose cleanly.
+	invalid_cases := [?]struct {
+		name: string,
+		src:  string,
+		code: diag.Diag_Code,
+	}{
+		{"readonly_string_method_sig", `interface I { readonly "m"(): void; }`, diag.DIAG_T_INVALID_MODIFIER},
+		{"misordered_class_literal_mods", `class C { static public "x": number; }`, diag.DIAG_T_INVALID_MODIFIER_ORDER},
+	}
+
+	for tc in invalid_cases {
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+		defer arena.destroy(&a)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), runtime.Allocator_Error.None)
+
+		res, _ := _parse_ts(t, &a, &bag, tc.src, source.descriptor_ts(.Module), tc.name)
+		testing.expectf(t, res.has_errors, "[%s] expected error", tc.name)
+		if len(bag.items) > 0 {
+			testing.expect_value(t, bag.items[0].code, tc.code)
+		}
+	}
+}
