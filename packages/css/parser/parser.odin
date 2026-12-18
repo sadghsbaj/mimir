@@ -66,13 +66,14 @@ Parser :: struct {
 	max_depth:        u32,
 	base_offset:      u32,
 	source_opts:      css_syntax.Css_Source_Options,
-	speculative:      bool,
+	lookahead_len:    u8,
 	in_function_rule: bool,
 	fatal_error_set:  bool,
 	oom_hit:          bool,
 
-	// Cache line 1+: warm metadata, diagnostic sink, options, and token retention
+	// Cache line 1+: warm metadata, diagnostic sink, options, lookahead cache, and token retention
 	present_kinds:    css_ast.Css_Node_Kind_Set,
+	speculative:      bool,
 	bag:              ^diag.Diag_Bag,
 	sf:               ^source.Source_File,
 	initial_diag_len: int,
@@ -80,6 +81,8 @@ Parser :: struct {
 	recovery_count:   u32,
 	max_recoveries:   u32,
 	opts:             Css_Parse_Options,
+	lookahead:        [2]css_syntax.Token,
+	lookahead_cp:     [2]css_lexer.Lexer_Checkpoint,
 	tokens:           [dynamic]css_syntax.Token,
 
 	// Embedded CSS lexer & auxiliary parser state
@@ -100,7 +103,7 @@ parse :: proc(
 	p: Parser = ---
 	_parser_init(&p, a, sf, bag, opts)
 
-	text_len := u32(len(sf.text)) if sf != nil else 0
+	text_len := u32(len(p.lex.bytes))
 	sheet_span := sp.from_bounds(p.base_offset, p.base_offset + text_len)
 
 	sheet: ^css_ast.Stylesheet
@@ -172,15 +175,20 @@ parse :: proc(
 	sheet.items = items
 
 	if !opts.skip_comments {
+		flush_lookahead(&p)
 		trivia := css_lexer.lexer_comments(&p.lex)
 		if opts.attach_comments {
-			attach_comments(a, sf, sheet, trivia)
+			if !attach_comments(a, sf, sheet, trivia) {
+				handle_oom(&p)
+				sheet.flags = p.sheet_flags
+			}
 		} else if len(trivia) > 0 {
 			converted, ok := to_ast_comments(a, sf, trivia)
 			if ok {
 				sheet.comments = converted
 			} else {
 				handle_oom(&p)
+				sheet.flags = p.sheet_flags
 			}
 		}
 	}
@@ -205,7 +213,8 @@ parse_section :: proc(
 ) -> Parse_Result {
 	host_base := host_sf.desc.base_offset if host_sf != nil else 0
 	host_text := host_sf.text if host_sf != nil else ""
-	text_len := u32(len(host_text))
+	max_host_len := uint(max(u32) - 1 - host_base) if host_base < max(u32) - 1 else 0
+	text_len := u32(min(uint(len(host_text)), max_host_len))
 
 	local_start: u32 = 0
 	if range.start > host_base {
@@ -356,6 +365,7 @@ _parser_init :: proc(
 	p.max_depth = opts.max_recursion_depth if opts.max_recursion_depth > 0 else DEFAULT_MAX_RECURSION_DEPTH
 	p.base_offset = base
 	p.source_opts = opts.source_opts
+	p.lookahead_len = 0
 	p.speculative = false
 	p.in_function_rule = false
 	p.fatal_error_set = false

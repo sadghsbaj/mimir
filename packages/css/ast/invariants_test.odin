@@ -1184,3 +1184,100 @@ test_comment_table_lookup :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(trailing_comments(&tbl, nil)), 0)
 	testing.expect_value(t, len(inner_comments(nil, rawptr(&nodes[0]))), 0)
 }
+
+// =============================================================================
+// 9. Red-Team Iterative Binary Spine Walk & Depth Guard
+// =============================================================================
+
+@(test)
+test_redteam_iterative_binary_spine_and_depth_guard :: proc(t: ^testing.T) {
+	TERMS :: 5000
+
+	// Build a 5,000-term left-leaning Supports_Binary chain.
+	s_leaves := make([]Supports_Feature_Test, TERMS, context.allocator)
+	defer delete(s_leaves, context.allocator)
+	s_bins := make([]Supports_Binary, TERMS - 1, context.allocator)
+	defer delete(s_bins, context.allocator)
+
+	for i in 0 ..< TERMS {
+		off := u32(i * 10)
+		s_leaves[i] = Supports_Feature_Test{
+			span = sp.from_bounds(off, off + 5),
+			id   = css_syntax.Node_Id(i + 2),
+			kind = .General_Enclosed,
+		}
+	}
+	s_cond: Supports_Condition = &s_leaves[0]
+	for i in 1 ..< TERMS {
+		s_bins[i - 1] = Supports_Binary{
+			span  = sp.from_bounds(0, s_leaves[i].span.end),
+			id    = css_syntax.Node_Id(TERMS + i + 2),
+			op    = .And,
+			left  = s_cond,
+			right = &s_leaves[i],
+		}
+		s_cond = &s_bins[i - 1]
+	}
+
+	s_rule := Supports_Rule{
+		span      = sp.from_bounds(0, s_leaves[TERMS - 1].span.end),
+		id        = css_syntax.Node_Id(1),
+		condition = s_cond,
+	}
+	items := [?]Block_Item{&s_rule}
+	sheet := Stylesheet{
+		span          = s_rule.span,
+		id            = css_syntax.NODE_ID_ROOT,
+		present_kinds = {.Stylesheet, .Supports_Rule, .Supports_Binary, .Supports_Feature_Test},
+		items         = items[:],
+	}
+
+	Walk_Count :: struct {
+		enters: int,
+		leaves: int,
+		tests:  int,
+		bins:   int,
+	}
+	wc: Walk_Count
+	ctx: Walk_Ctx
+	walk_ctx_init(&ctx, context.allocator, &wc)
+	defer walk_ctx_destroy(&ctx)
+
+	v := Visitor{
+		enter_node = proc(c: ^Walk_Ctx, node: Css_Node) -> Walk_Control {
+			st := (^Walk_Count)(c.user_data)
+			st.enters += 1
+			#partial switch _ in node {
+			case ^Supports_Feature_Test:
+				st.tests += 1
+			case ^Supports_Binary:
+				st.bins += 1
+			}
+			return .Continue
+		},
+		leave_node = proc(c: ^Walk_Ctx, node: Css_Node) {
+			st := (^Walk_Count)(c.user_data)
+			st.leaves += 1
+		},
+	}
+
+	walk_stylesheet(&sheet, &v, &ctx)
+	testing.expect_value(t, wc.enters, wc.leaves)
+	testing.expect_value(t, wc.tests, TERMS)
+	testing.expect_value(t, wc.bins, TERMS - 1)
+	testing.expect_value(t, walk_ctx_depth(&ctx), 0)
+
+	// Offset lookup at leftmost leaf (depth ~5,000) and rightmost leaf without stack overflow.
+	anc := make([dynamic]Css_Node, 0, 0, context.allocator)
+	defer delete(anc)
+
+	left_node, left_ok := node_at_offset(&sheet, 2, .Inclusive_End, &anc)
+	testing.expect(t, left_ok)
+	testing.expect_value(t, node_rawptr(left_node), rawptr(&s_leaves[0]))
+	testing.expect_value(t, len(anc), TERMS + 1)
+
+	right_off := s_leaves[TERMS - 1].span.start + 2
+	right_node, right_ok := node_at_offset(&sheet, right_off, .Inclusive_End)
+	testing.expect(t, right_ok)
+	testing.expect_value(t, node_rawptr(right_node), rawptr(&s_leaves[TERMS - 1]))
+}

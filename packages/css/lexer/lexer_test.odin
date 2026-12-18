@@ -1194,3 +1194,76 @@ test_strings_comments_and_dialect_gates :: proc(t: ^testing.T) {
 		testing.expect(t, css_syntax.token_is_delim(bsl, '\\'), "invalid escape yields '\\' delim")
 	}
 }
+
+@(test)
+test_redteam_dimension_overflow_bounds_and_relex :: proc(t: ^testing.T) {
+	// 1. 70 KiB numeric prefix dimension ("0"*70000 + "px") triggers aux == max(u16) rescan path.
+	{
+		sb := strings.builder_make(0, 70016, context.allocator)
+		defer strings.builder_destroy(&sb)
+		for _ in 0 ..< 70000 {
+			strings.write_byte(&sb, '0')
+		}
+		strings.write_string(&sb, "px")
+		src := strings.to_string(sb)
+
+		l: Lexer
+		init_string(&l, src)
+		defer destroy(&l)
+
+		tok := next_token(&l)
+		testing.expect_value(t, tok.kind, css_syntax.Token_Kind.Dimension)
+		testing.expect_value(t, tok.aux, max(u16))
+		testing.expect_value(t, dimension_unit_slice(src, tok), "px")
+		testing.expect_value(t, len(numeric_value_slice(src, tok)), 70000)
+	}
+
+	// 2. Checked u32 span bounds near max(u32) never wrap around or collide with SPAN_NONE.
+	{
+		l: Lexer
+		base := u32(max(u32) - 5)
+		init_string(&l, "color: red; margin: 0;", nil, {}, base)
+		defer destroy(&l)
+
+		testing.expect(t, len(l.bytes) == 4, "bytes must clamp to prevent u32 wraparound")
+		for {
+			tok := next_token(&l)
+			testing.expect(t, tok.start >= base && tok.end >= tok.start && tok.end < max(u32))
+			if tok.kind == .Eof {
+				break
+			}
+		}
+	}
+
+	// 3. Re-lexing a token whose initial lex emitted a diagnostic does not duplicate diagnostics.
+	{
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		l: Lexer
+		init_string(&l, "U\\", &bag)
+		defer destroy(&l)
+
+		t0 := next_token(&l)
+		testing.expect_value(t, len(bag.items), 1)
+		_ = relex_unicode_range(&l, t0)
+		testing.expect_value(t, len(bag.items), 1)
+	}
+
+	// 4. parse_css_number ASCII integer fast path & fallback edge cases.
+	{
+		v0, ok0 := parse_css_number("0")
+		testing.expect(t, ok0 && v0 == 0)
+		v1, ok1 := parse_css_number("-42")
+		testing.expect(t, ok1 && v1 == -42)
+		v2, ok2 := parse_css_number("+999999999999999")
+		testing.expect(t, ok2 && v2 == 999999999999999)
+		v3, ok3 := parse_css_number("1234567890123456") // 16 digits -> strconv fallback
+		testing.expect(t, ok3 && v3 == 1234567890123456)
+		v4, ok4 := parse_css_number("-3.5e2")
+		testing.expect(t, ok4 && v4 == -350)
+		_, ok_bad := parse_css_number("12.")
+		testing.expect(t, !ok_bad)
+	}
+}

@@ -20,6 +20,7 @@ emit_error :: proc(
 	if p.speculative || p.oom_hit {
 		return 0
 	}
+	flush_lookahead(p)
 	p.sheet_flags += {.Has_Errors}
 	if p.bag == nil {
 		return 0
@@ -60,6 +61,7 @@ check_recovery_budget :: proc(p: ^Parser) -> bool {
 			hint = "fix_earlier_syntax_errors",
 		)
 		p.fatal_error_set = true
+		flush_lookahead(p)
 		eof_off := p.base_offset + u32(len(p.lex.bytes))
 		p.cur_tok = css_syntax.Token{
 			start = eof_off,

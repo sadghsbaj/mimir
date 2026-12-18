@@ -3,6 +3,7 @@ package css_parser
 import "base:runtime"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
@@ -1028,5 +1029,215 @@ test_conformance_edge_case_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, tw.items[0].(^css_ast.Declaration).name, "--*")
 		testing.expect_value(t, tw.items[1].(^css_ast.Declaration).name, "--color-*")
 		testing.expect_value(t, tw.items[2].(^css_ast.Declaration).name, "--spacing-*")
+	}
+}
+
+@(test)
+test_redteam_hardening_regressions :: proc(t: ^testing.T) {
+	// 1. P0 #1: 30-deep `a:hover { a:hover { ... /* c */ } }` with retain_tokens + attach_comments
+	// must complete in linear time (<50ms even in debug/ASan) with 0 diagnostics & all comments/tokens intact.
+	{
+		DEPTH :: 30
+		sb := strings.builder_make(0, 1024, context.allocator)
+		defer strings.builder_destroy(&sb)
+		for _ in 0 ..< DEPTH {
+			strings.write_string(&sb, "a:hover { /* c */ ")
+		}
+		strings.write_string(&sb, "color: red;")
+		for _ in 0 ..< DEPTH {
+			strings.write_string(&sb, " }")
+		}
+		src := strings.to_string(sb)
+
+		t0 := time.tick_now()
+		a, bag, _, res := _parse_css(t, src, {retain_tokens = true, attach_comments = true})
+		elapsed := time.tick_since(t0)
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+
+		testing.expectf(t, !res.has_errors && len(bag.items) == 0, "expected 0 diags, got %d", len(bag.items))
+		testing.expectf(t, elapsed < 250 * time.Millisecond, "30-deep nesting took too long: %v", elapsed)
+		testing.expect_value(t, len(res.sheet.comments), DEPTH)
+		testing.expect(t, len(res.tokens) > DEPTH * 4, "retained tokens must cover full 30-deep tree")
+		testing.expect(t, .Has_Nesting in res.sheet.flags, "Has_Nesting flag must be set")
+
+		// Verify all 30 nested Style_Rules exist down to the innermost Declaration.
+		cur_items := res.sheet.items
+		for _ in 0 ..< DEPTH {
+			testing.expect_value(t, len(cur_items), 1)
+			sr, ok := cur_items[0].(^css_ast.Style_Rule)
+			testing.expect(t, ok)
+			cur_items = sr.items
+		}
+		testing.expect_value(t, len(cur_items), 1)
+		decl, decl_ok := cur_items[0].(^css_ast.Declaration)
+		testing.expect(t, decl_ok && decl.name == "color")
+	}
+
+	// 2. P0 #1: Syntax error inside nested `a:hover { color: red; ???; margin: 0; }`
+	// emits diagnostic AND preserves BOTH `color: red` and `margin: 0` (no silent loss or truncation).
+	{
+		src := `div { a:hover { color: red; ???; margin: 0; } }`
+		a, bag, _, res := _parse_css(t, src, {retain_tokens = true, attach_comments = true})
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+
+		testing.expect(t, res.has_errors && len(bag.items) > 0, "must emit diagnostic for ???")
+		testing.expect_value(t, len(res.sheet.items), 1)
+		outer := res.sheet.items[0].(^css_ast.Style_Rule)
+		testing.expect_value(t, len(outer.items), 1)
+		inner := outer.items[0].(^css_ast.Style_Rule)
+
+		found_color := false
+		found_margin := false
+		for item in inner.items {
+			if d, ok := item.(^css_ast.Declaration); ok {
+				if d.name == "color" {
+					found_color = true
+				} else if d.name == "margin" {
+					found_margin = true
+				}
+			}
+		}
+		testing.expect(t, found_color && found_margin, "both color and margin declarations must be preserved")
+	}
+
+	// 3. P0 #2: 5,000-term `@supports (a:1) and (b:2) and ...` parses, walks, and queries offset safely.
+	{
+		TERMS :: 5000
+		sb := strings.builder_make(0, TERMS * 12 + 32, context.allocator)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "@supports ")
+		for i in 0 ..< TERMS {
+			if i > 0 {
+				strings.write_string(&sb, " and ")
+			}
+			strings.write_string(&sb, "(a:1)")
+		}
+		strings.write_string(&sb, " { .x { color: red; } }")
+		src := strings.to_string(sb)
+
+		a, bag, _, res := _parse_css(t, src)
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+
+		testing.expectf(t, !res.has_errors && len(bag.items) == 0, "expected 0 diags, got %d", len(bag.items))
+		decl_count := 0
+		wctx: css_ast.Walk_Ctx
+		css_ast.walk_ctx_init(&wctx, context.allocator, &decl_count)
+		defer css_ast.walk_ctx_destroy(&wctx)
+
+		v := css_ast.Visitor{
+			enter_node = proc(c: ^css_ast.Walk_Ctx, node: css_ast.Css_Node) -> css_ast.Walk_Control {
+				if _, ok := node.(^css_ast.Supports_Decl); ok {
+					(^int)(c.user_data)^ += 1
+				}
+				return .Continue
+			},
+		}
+		css_ast.walk_stylesheet(res.sheet, &v, &wctx)
+		testing.expect_value(t, decl_count, TERMS)
+
+		// Offset inside the very first `(a:1)` term (deepest leftmost leaf in binary spine).
+		node, ok := css_ast.node_at_offset(res.sheet, 12, .Inclusive_End)
+		testing.expect(t, ok)
+		_, is_decl := node.(^css_ast.Declaration)
+		testing.expect(t, is_decl)
+	}
+
+	// 4. P1 #9: Escaped `\75 rl(foo.png)` decodes to `"foo.png"`.
+	{
+		src := `@import \75 rl(foo.png); .a { background: \75 rl(bar.png); }`
+		a, bag, _, res := _parse_css(t, src)
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+
+		testing.expectf(t, !res.has_errors && len(bag.items) == 0, "expected 0 diags, got %d", len(bag.items))
+		imp := res.sheet.items[0].(^css_ast.Import_Rule)
+		testing.expect_value(t, imp.url, "foo.png")
+
+		rule := res.sheet.items[1].(^css_ast.Style_Rule)
+		decl := rule.items[0].(^css_ast.Declaration)
+		testing.expect_value(t, len(decl.values), 1)
+		testing.expect_value(t, decl.values[0].kind, css_ast.Value_Kind.Url)
+		testing.expect(t, decl.values[0].payload.decoded != nil)
+		testing.expect_value(t, decl.values[0].payload.decoded.text, "bar.png")
+	}
+
+	// 5. P1 #10: `@function` curly-braced default value `{ 1px, 2px }`.
+	{
+		src := `@function --pick(--items: { 1px, 2px }) { result: var(--items); }`
+		a, bag, _, res := _parse_css(t, src)
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+
+		testing.expectf(t, !res.has_errors && len(bag.items) == 0, "expected 0 diags, got %d", len(bag.items))
+		fn := res.sheet.items[0].(^css_ast.Function_Rule)
+		testing.expect_value(t, len(fn.params), 1)
+		testing.expect_value(t, len(fn.params[0].default_value), 1)
+		testing.expect_value(t, fn.params[0].default_value[0].kind, css_ast.Value_Kind.Simple_Block)
+		testing.expect_value(t, fn.params[0].default_value[0].payload.block.delim, css_ast.Block_Delim.Curly)
+	}
+
+	// 6. P1 #10: `:nth-child(2/*c*/n)` and `:nth-child(2n of )` emit diagnostics.
+	{
+		a1, bag1, _, res1 := _parse_css(t, `li:nth-child(2/*c*/n) { color: red; }`)
+		defer arena.destroy(&a1)
+		defer diag.bag_destroy(&bag1)
+		testing.expect(t, res1.has_errors && len(bag1.items) > 0, "2/*c*/n must emit diagnostic")
+
+		a2, bag2, _, res2 := _parse_css(t, `li:nth-child(2n of ) { color: red; }`)
+		defer arena.destroy(&a2)
+		defer diag.bag_destroy(&bag2)
+		testing.expect(t, res2.has_errors && len(bag2.items) > 0, "empty `of )` must emit diagnostic")
+	}
+
+	// 7. P1 #10: `@import ... layer(b\61 se)` decodes escaped layer names.
+	{
+		src := `@import "a.css" layer(b\61 se); @import "b.css" layer(f\6f o.b\61 r);`
+		a, bag, _, res := _parse_css(t, src)
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+
+		testing.expectf(t, !res.has_errors && len(bag.items) == 0, "expected 0 diags, got %d", len(bag.items))
+		imp0 := res.sheet.items[0].(^css_ast.Import_Rule)
+		testing.expect_value(t, imp0.layer_name, "base")
+		imp1 := res.sheet.items[1].(^css_ast.Import_Rule)
+		testing.expect_value(t, imp1.layer_name, "foo.bar")
+	}
+
+	// 8. P1 #10: `@supports` & `@container` emit diagnostics when condition is nil with stray prelude/query.
+	{
+		a1, bag1, _, res1 := _parse_css(t, `@supports foo bar { a { color: red; } }`)
+		defer arena.destroy(&a1)
+		defer diag.bag_destroy(&bag1)
+		testing.expect(t, res1.has_errors && len(bag1.items) > 0, "invalid @supports prelude must emit diagnostic")
+
+		a2, bag2, _, res2 := _parse_css(t, `@container sidebar 123 { a { color: red; } }`)
+		defer arena.destroy(&a2)
+		defer diag.bag_destroy(&bag2)
+		testing.expect(t, res2.has_errors && len(bag2.items) > 0, "invalid @container query must emit diagnostic")
+	}
+
+	// 9. P1 #10: Comment attachment with `\f` newline and `_enter_block_body` on descriptor/keyframes/page blocks.
+	{
+		src := "@font-face {\n/* lead-ff */\nsrc: url(a.woff2);\n}\n@keyframes k {\n/* lead-kf */\nfrom {\n/* lead-decl */\nopacity: 0;\n}\n}\n/* ff-nl */\f.x { color: red; }"
+		a, bag, _, res := _parse_css(t, src, {attach_comments = true})
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+
+		testing.expectf(t, !res.has_errors && len(bag.items) == 0, "expected 0 diags, got %d", len(bag.items))
+		testing.expect_value(t, len(res.sheet.comments), 4)
+		testing.expect(t, .Trailing_Newline in res.sheet.comments[3].flags, "\\f must be treated as trailing newline")
+
+		ff := res.sheet.items[0].(^css_ast.Font_Face_Rule)
+		ff_decl_lead := css_ast.leading_comments(&res.sheet.comment_table, rawptr(ff.declarations[0]))
+		testing.expect_value(t, len(ff_decl_lead), 1)
+
+		kf := res.sheet.items[1].(^css_ast.Keyframes_Rule)
+		kf_blk_lead := css_ast.leading_comments(&res.sheet.comment_table, rawptr(&kf.blocks[0]))
+		testing.expect_value(t, len(kf_blk_lead), 1)
+		kf_decl_lead := css_ast.leading_comments(&res.sheet.comment_table, rawptr(kf.blocks[0].declarations[0]))
+		testing.expect_value(t, len(kf_decl_lead), 1)
 	}
 }

@@ -90,6 +90,10 @@ init_string :: proc(
 		return
 	}
 	bytes := transmute([]u8)text
+	max_len := uint(max(u32) - 1 - base_offset) if base_offset < max(u32) - 1 else 0
+	if uint(len(bytes)) > max_len {
+		bytes = bytes[:max_len]
+	}
 	start_pos: u32 = 0
 	// Strip UTF-8 BOM at local offset 0 (CSS Syntax L3 §3.2) without setting .Preceding_Whitespace.
 	if len(bytes) >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
@@ -268,6 +272,15 @@ _relex_in :: proc(l: ^Lexer, prev_tok: css_syntax.Token, ctx: Lex_Context) -> cs
 	l.pos = local_start
 	l.prev_end = local_start
 	l.pending_flags = prev_tok.flags & {.Preceding_Whitespace, .Preceding_Newline, .Follows_Comment}
+	if l.bag != nil {
+		keep := len(l.bag.items)
+		for keep > 0 && l.bag.items[keep - 1].span.start >= prev_tok.start {
+			keep -= 1
+		}
+		if keep < len(l.bag.items) {
+			diag.bag_rewind(l.bag, keep)
+		}
+	}
 	return next_token_in(l, ctx)
 }
 

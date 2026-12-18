@@ -68,21 +68,32 @@ parse_supports_rule :: proc(
 	advance(p) // consume @supports
 
 	prelude_start := p.cur_tok.start
+	diag_before := len(p.bag.items) if p.bag != nil else 0
 	cond := parse_supports_condition(p, stop_at_r_paren = false)
 
 	// Consume any stray trailing tokens before `{` so block recovery still succeeds cleanly.
 	prelude: []css_ast.Component_Value
 	if !at(p, .L_Curly) && !at(p, .Semicolon) && !at(p, .R_Curly) && !at_eof(p) {
+		err_found := css_syntax.token_kind_name(p.cur_tok.kind)
 		if cond != nil {
 			_ = emit_error(
 				p,
 				css_syntax.DIAG_C_INVALID_SUPPORTS_CONDITION,
 				cur_span(p),
 				"unexpected_tokens_in_supports_condition",
-				found = css_syntax.token_kind_name(p.cur_tok.kind),
+				found = err_found,
 			)
 		}
 		prelude = parse_component_value_list(p, {.Semicolon, .R_Curly}, stop_at_curly = true)
+		if cond == nil && len(prelude) > 0 && (p.bag == nil || len(p.bag.items) == diag_before) {
+			_ = emit_error(
+				p,
+				css_syntax.DIAG_C_INVALID_SUPPORTS_CONDITION,
+				component_values_span(prelude),
+				"invalid_supports_condition",
+				found = err_found,
+			)
+		}
 	}
 
 	prelude_span := sp.SPAN_NONE
@@ -404,18 +415,29 @@ parse_container_rule :: proc(
 
 	// 2026 name-only `@container sidebar {}` has no query before `{`.
 	if !at(p, .L_Curly) && !at(p, .Semicolon) && !at(p, .R_Curly) && !at_eof(p) {
+		diag_before := len(p.bag.items) if p.bag != nil else 0
 		cond = _parse_container_condition(p, stop_at_r_paren = false)
 		if !at(p, .L_Curly) && !at(p, .Semicolon) && !at(p, .R_Curly) && !at_eof(p) {
+			err_found := css_syntax.token_kind_name(p.cur_tok.kind)
 			if cond != nil {
 				_ = emit_error(
 					p,
 					css_syntax.DIAG_C_INVALID_CONTAINER_QUERY,
 					cur_span(p),
 					"unexpected_tokens_in_container_query",
-					found = css_syntax.token_kind_name(p.cur_tok.kind),
+					found = err_found,
 				)
 			}
 			query = parse_component_value_list(p, {.Semicolon, .R_Curly}, stop_at_curly = true)
+			if cond == nil && len(query) > 0 && (p.bag == nil || len(p.bag.items) == diag_before) {
+				_ = emit_error(
+					p,
+					css_syntax.DIAG_C_INVALID_CONTAINER_QUERY,
+					component_values_span(query),
+					"invalid_container_query",
+					found = err_found,
+				)
+			}
 		}
 	} else if len(container_name) == 0 {
 		_ = emit_error(

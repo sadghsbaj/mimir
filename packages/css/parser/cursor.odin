@@ -89,6 +89,7 @@ Parser_Checkpoint :: struct {
 // Every checkpoint MUST be paired with either rewind(p, cp) or commit_checkpoint(p, cp).
 @(private, require_results)
 checkpoint :: proc(p: ^Parser) -> Parser_Checkpoint {
+	flush_lookahead(p)
 	tmp: arena.Temp
 	if p.a != nil && !p.oom_hit {
 		tmp = arena.temp_begin(p.a)
@@ -129,6 +130,7 @@ rewind :: proc(p: ^Parser, cp: Parser_Checkpoint) {
 	if cp.arena_tmp.arena != nil {
 		arena.temp_end(cp.arena_tmp)
 	}
+	p.lookahead_len = 0
 	css_lexer.rewind(&p.lex, cp.lex_cp)
 	p.cur_tok = cp.cur_tok
 	p.prev_token_end = cp.prev_token_end
@@ -195,9 +197,18 @@ has_dialect :: #force_inline proc "contextless" (p: ^Parser, flag: css_syntax.Cs
 	return css_syntax.css_options_has_dialect(p.source_opts, flag)
 }
 
-// --- Cursor movement & contextual re-lexing ---
+// --- Cursor movement, 2-slot cached lookahead & contextual re-lexing ---
 
-// Advance to the next token in .Regular lexer context.
+// Discard any buffered lookahead tokens and rewind the lexer cleanly back to right after p.cur_tok.
+@(private)
+flush_lookahead :: #force_inline proc(p: ^Parser) {
+	if intrinsics.unlikely(p.lookahead_len > 0) {
+		css_lexer.rewind(&p.lex, p.lookahead_cp[0])
+		p.lookahead_len = 0
+	}
+}
+
+// Advance to the next token in .Regular lexer context (draining cached lookahead without double-lexing).
 @(private)
 advance :: #force_inline proc(p: ^Parser) {
 	if intrinsics.unlikely(p.oom_hit) {
@@ -207,7 +218,16 @@ advance :: #force_inline proc(p: ^Parser) {
 		_record_token(p, p.cur_tok)
 	}
 	p.prev_token_end = p.cur_tok.end
-	p.cur_tok = css_lexer.next_token(&p.lex)
+	if p.lookahead_len > 0 {
+		p.cur_tok = p.lookahead[0]
+		p.lookahead_len -= 1
+		if p.lookahead_len == 1 {
+			p.lookahead[0] = p.lookahead[1]
+			p.lookahead_cp[0] = p.lookahead_cp[1]
+		}
+	} else {
+		p.cur_tok = css_lexer.next_token(&p.lex)
+	}
 	if intrinsics.unlikely(p.speculative && (.Follows_Comment in p.cur_tok.flags)) {
 		p.state.speculative_saw_comment = true
 	}
@@ -219,6 +239,7 @@ advance_in :: proc(p: ^Parser, ctx: css_lexer.Lex_Context) {
 	if intrinsics.unlikely(p.oom_hit) {
 		return
 	}
+	flush_lookahead(p)
 	if intrinsics.unlikely(p.opts.retain_tokens && !p.speculative) {
 		_record_token(p, p.cur_tok)
 	}
@@ -239,15 +260,47 @@ _record_token :: proc(p: ^Parser, tok: css_syntax.Token) {
 	}
 }
 
-// Peek the next token in .Regular context without advancing.
+// Peek the next token (1st lookahead) in .Regular context, caching it to eliminate double-lexing.
 @(private, require_results)
 peek :: #force_inline proc(p: ^Parser) -> css_syntax.Token {
-	return css_lexer.peek_token(&p.lex)
+	if p.lookahead_len == 0 {
+		if intrinsics.unlikely(at_eof(p)) {
+			return p.cur_tok
+		}
+		p.lookahead_cp[0] = css_lexer.checkpoint(&p.lex)
+		p.lookahead[0] = css_lexer.next_token(&p.lex)
+		p.lookahead_len = 1
+	}
+	return p.lookahead[0]
+}
+
+// Peek the 2nd lookahead token in .Regular context, caching both slots to eliminate double-lexing.
+@(private, require_results)
+peek2 :: #force_inline proc(p: ^Parser) -> css_syntax.Token {
+	if p.lookahead_len < 2 {
+		if p.lookahead_len == 0 {
+			if intrinsics.unlikely(at_eof(p)) {
+				return p.cur_tok
+			}
+			p.lookahead_cp[0] = css_lexer.checkpoint(&p.lex)
+			p.lookahead[0] = css_lexer.next_token(&p.lex)
+			p.lookahead_len = 1
+		}
+		t0 := p.lookahead[0]
+		if intrinsics.unlikely(t0.kind == .Eof || t0.kind == .Host_Stop) {
+			return t0
+		}
+		p.lookahead_cp[1] = css_lexer.checkpoint(&p.lex)
+		p.lookahead[1] = css_lexer.next_token(&p.lex)
+		p.lookahead_len = 2
+	}
+	return p.lookahead[1]
 }
 
 // Peek the next token in contextual lexer mode ctx without advancing.
 @(private, require_results)
 peek_in :: #force_inline proc(p: ^Parser, ctx: css_lexer.Lex_Context) -> css_syntax.Token {
+	flush_lookahead(p)
 	return css_lexer.peek_token_in(&p.lex, ctx)
 }
 
@@ -285,6 +338,7 @@ relex_nth :: proc(p: ^Parser) {
 	if at_eof(p) {
 		return
 	}
+	flush_lookahead(p)
 	p.cur_tok = css_lexer.relex_nth(&p.lex, p.cur_tok)
 }
 
@@ -294,6 +348,7 @@ relex_unicode_range :: proc(p: ^Parser) {
 	if at_eof(p) {
 		return
 	}
+	flush_lookahead(p)
 	p.cur_tok = css_lexer.relex_unicode_range(&p.lex, p.cur_tok)
 }
 

@@ -68,7 +68,7 @@ parse_component_value :: proc(
 	case .Number:
 		advance(p)
 		num_slice := css_lexer.numeric_value_slice(string(p.lex.bytes), tok, p.base_offset)
-		val, _ := css_lexer.parse_css_number(num_slice)
+		val := _parse_token_number(num_slice, tok.flags)
 		return css_ast.Component_Value{
 			span    = span,
 			kind    = .Number,
@@ -79,7 +79,7 @@ parse_component_value :: proc(
 	case .Percentage:
 		advance(p)
 		num_slice := css_lexer.numeric_value_slice(string(p.lex.bytes), tok, p.base_offset)
-		val, _ := css_lexer.parse_css_number(num_slice)
+		val := _parse_token_number(num_slice, tok.flags)
 		return css_ast.Component_Value{
 			span    = span,
 			kind    = .Percentage,
@@ -91,7 +91,7 @@ parse_component_value :: proc(
 		advance(p)
 		text := string(p.lex.bytes)
 		num_slice := css_lexer.numeric_value_slice(text, tok, p.base_offset)
-		val, _ := css_lexer.parse_css_number(num_slice)
+		val := _parse_token_number(num_slice, tok.flags)
 		unit_raw := css_lexer.dimension_unit_slice(text, tok, p.base_offset)
 		unit_str := decode_ident_slice(p, unit_raw, .Escaped in tok.flags)
 		unit_kind := css_syntax.lookup_unit(unit_str)
@@ -100,7 +100,7 @@ parse_component_value :: proc(
 			kind    = .Dimension,
 			flags   = base_flags,
 			unit    = unit_kind,
-			aux     = u32(tok.aux),
+			aux     = u32(len(num_slice)),
 			payload = {num = val},
 		}
 
@@ -688,35 +688,69 @@ _parse_attr_function :: proc(
 	}
 }
 
+// Inline ASCII integer fast path for pre-validated lexer numeric tokens (<= 15 digits: exact in f64).
+@(private = "file", require_results)
+_parse_token_number :: #force_inline proc(num_slice: string, flags: css_syntax.Token_Flags) -> f64 {
+	n := len(num_slice)
+	if intrinsics.likely(!(.Number_Is_Float in flags) && n > 0 && n <= 16) {
+		i := 0
+		neg := false
+		if .Number_Has_Sign in flags {
+			neg = num_slice[0] == '-'
+			i = 1
+		}
+		if n - i <= 15 {
+			acc: u64 = 0
+			#no_bounds_check for j in i ..< n {
+				acc = acc * 10 + u64(num_slice[j] - '0')
+			}
+			v := f64(acc)
+			return -v if neg else v
+		}
+	}
+	val, _ := css_lexer.parse_css_number(num_slice)
+	return val
+}
+
 @(private = "file", require_results)
 _is_math_function_name :: proc "contextless" (name: string) -> bool {
 	if len(name) < 3 || len(name) > 9 {
 		return false
 	}
-	if css_syntax.ascii_ieq(name, "calc") ||
-		css_syntax.ascii_ieq(name, "min") ||
-		css_syntax.ascii_ieq(name, "max") ||
-		css_syntax.ascii_ieq(name, "clamp") ||
-		css_syntax.ascii_ieq(name, "round") ||
-		css_syntax.ascii_ieq(name, "mod") ||
-		css_syntax.ascii_ieq(name, "rem") ||
-		css_syntax.ascii_ieq(name, "sin") ||
-		css_syntax.ascii_ieq(name, "cos") ||
-		css_syntax.ascii_ieq(name, "tan") ||
-		css_syntax.ascii_ieq(name, "asin") ||
-		css_syntax.ascii_ieq(name, "acos") ||
-		css_syntax.ascii_ieq(name, "atan") ||
-		css_syntax.ascii_ieq(name, "atan2") ||
-		css_syntax.ascii_ieq(name, "pow") ||
-		css_syntax.ascii_ieq(name, "sqrt") ||
-		css_syntax.ascii_ieq(name, "hypot") ||
-		css_syntax.ascii_ieq(name, "log") ||
-		css_syntax.ascii_ieq(name, "exp") ||
-		css_syntax.ascii_ieq(name, "abs") ||
-		css_syntax.ascii_ieq(name, "sign") ||
-		css_syntax.ascii_ieq(name, "calc-size") ||
-		css_syntax.ascii_ieq(name, "progress") {
-		return true
+	switch name[0] | 0x20 {
+	case 'a':
+		return css_syntax.ascii_ieq(name, "abs") ||
+			css_syntax.ascii_ieq(name, "acos") ||
+			css_syntax.ascii_ieq(name, "asin") ||
+			css_syntax.ascii_ieq(name, "atan") ||
+			css_syntax.ascii_ieq(name, "atan2")
+	case 'c':
+		return css_syntax.ascii_ieq(name, "calc") ||
+			css_syntax.ascii_ieq(name, "clamp") ||
+			css_syntax.ascii_ieq(name, "cos") ||
+			css_syntax.ascii_ieq(name, "calc-size")
+	case 'e':
+		return css_syntax.ascii_ieq(name, "exp")
+	case 'h':
+		return css_syntax.ascii_ieq(name, "hypot")
+	case 'l':
+		return css_syntax.ascii_ieq(name, "log")
+	case 'm':
+		return css_syntax.ascii_ieq(name, "min") ||
+			css_syntax.ascii_ieq(name, "max") ||
+			css_syntax.ascii_ieq(name, "mod")
+	case 'p':
+		return css_syntax.ascii_ieq(name, "pow") ||
+			css_syntax.ascii_ieq(name, "progress")
+	case 'r':
+		return css_syntax.ascii_ieq(name, "round") ||
+			css_syntax.ascii_ieq(name, "rem")
+	case 's':
+		return css_syntax.ascii_ieq(name, "sin") ||
+			css_syntax.ascii_ieq(name, "sqrt") ||
+			css_syntax.ascii_ieq(name, "sign")
+	case 't':
+		return css_syntax.ascii_ieq(name, "tan")
 	}
 	return false
 }

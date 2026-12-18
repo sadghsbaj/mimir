@@ -17,6 +17,11 @@ Span_Match_Mode :: enum u8 {
 	Exclusive_End = 1, // start <= offset && offset < end
 }
 
+// Maximum call-stack recursion depth during AST traversal and offset lookups.
+// Prevents stack overflow on deeply nested synthetic/malicious ASTs while left-leaning
+// Supports_Binary / Container_Binary spines are walked iteratively with O(1) stack frames.
+MAX_WALK_DEPTH :: 512
+
 // Traversal state with zero-allocation 64-deep inline ancestor stack and dynamic overflow.
 Walk_Ctx :: struct {
 	user_data:          rawptr,
@@ -24,6 +29,7 @@ Walk_Ctx :: struct {
 	inline_ancestors:   [dynamic; 64]Css_Node,
 	overflow_ancestors: [dynamic]Css_Node,
 	depth:              int,
+	stack_depth:        int,
 	stopped:            bool,
 }
 
@@ -34,6 +40,7 @@ walk_ctx_init :: proc(ctx: ^Walk_Ctx, allocator: mem.Allocator, user_data: rawpt
 	clear(&ctx.inline_ancestors)
 	ctx.overflow_ancestors = make([dynamic]Css_Node, 0, 0, allocator)
 	ctx.depth = 0
+	ctx.stack_depth = 0
 	ctx.stopped = false
 }
 
@@ -96,6 +103,7 @@ walk_stylesheet :: proc(sheet: ^Stylesheet, v: ^Visitor, ctx: ^Walk_Ctx) {
 	if v.kind_filter != {} && v.visit_component_value == nil && (sheet.present_kinds & v.kind_filter) == {} {
 		return
 	}
+	ctx.stack_depth = 0
 	ctx.stopped = false
 	_visit_node(sheet, v, ctx)
 }
@@ -104,6 +112,7 @@ walk_node :: proc(node: Css_Node, v: ^Visitor, ctx: ^Walk_Ctx) {
 	if v == nil || ctx == nil || node_rawptr(node) == nil {
 		return
 	}
+	ctx.stack_depth = 0
 	ctx.stopped = false
 	_visit_node(node, v, ctx)
 }
@@ -116,6 +125,7 @@ walk_block_item :: proc(item: Block_Item, v: ^Visitor, ctx: ^Walk_Ctx) {
 	if node == nil {
 		return
 	}
+	ctx.stack_depth = 0
 	ctx.stopped = false
 	_visit_node(node, v, ctx)
 }
@@ -124,6 +134,7 @@ walk_selector :: proc(sel: ^Complex_Selector, v: ^Visitor, ctx: ^Walk_Ctx) {
 	if sel == nil || v == nil || ctx == nil {
 		return
 	}
+	ctx.stack_depth = 0
 	ctx.stopped = false
 	_visit_node(sel, v, ctx)
 }
@@ -136,6 +147,7 @@ walk_sub_selector :: proc(sub: Sub_Selector, v: ^Visitor, ctx: ^Walk_Ctx) {
 	if node == nil {
 		return
 	}
+	ctx.stack_depth = 0
 	ctx.stopped = false
 	_visit_node(node, v, ctx)
 }
@@ -144,6 +156,7 @@ walk_component_value :: proc(cv: ^Component_Value, v: ^Visitor, ctx: ^Walk_Ctx) 
 	if cv == nil || v == nil || ctx == nil {
 		return
 	}
+	ctx.stack_depth = 0
 	ctx.stopped = false
 	_visit_component_value(cv, v, ctx)
 }
@@ -152,6 +165,7 @@ walk_component_values :: proc(values: []Component_Value, v: ^Visitor, ctx: ^Walk
 	if v == nil || ctx == nil {
 		return
 	}
+	ctx.stack_depth = 0
 	ctx.stopped = false
 	_visit_component_values(values, v, ctx)
 }
@@ -167,6 +181,7 @@ _Offset_Ctx :: struct {
 	best:          Css_Node,
 	best_depth:    int,
 	depth:         int,
+	stack_depth:   int,
 	stopped:       bool,
 	out_ancestors: ^[dynamic]Css_Node,
 	walk_ctx:      ^Walk_Ctx,
@@ -202,6 +217,10 @@ _enter_matched_offset_node :: proc(node: Css_Node, ctx: ^_Offset_Ctx) {
 			_record_offset_ancestors(ctx.out_ancestors, ctx.walk_ctx)
 		}
 	}
+	if ctx.stack_depth >= MAX_WALK_DEPTH {
+		return
+	}
+	ctx.stack_depth += 1
 	if ctx.walk_ctx != nil {
 		_push_ancestor(ctx.walk_ctx, node)
 	}
@@ -211,6 +230,7 @@ _enter_matched_offset_node :: proc(node: Css_Node, ctx: ^_Offset_Ctx) {
 	if ctx.walk_ctx != nil {
 		_pop_ancestor(ctx.walk_ctx)
 	}
+	ctx.stack_depth -= 1
 }
 
 @(private = "file")
@@ -304,6 +324,7 @@ _node_at_offset_with_ancestors :: proc(
 		wctx.overflow_ancestors.allocator = out_ancestors.allocator
 	}
 	wctx.depth = 0
+	wctx.stack_depth = 0
 	wctx.stopped = false
 	defer if has_alloc {
 		delete(wctx.overflow_ancestors)
@@ -410,10 +431,12 @@ _visit_node :: proc(node: Css_Node, v: ^Visitor, ctx: ^$C) {
 				return
 			}
 		}
-		if ctrl == .Continue {
+		if ctrl == .Continue && ctx.stack_depth < MAX_WALK_DEPTH {
+			ctx.stack_depth += 1
 			_push_ancestor(ctx, node)
 			_walk_children(node, v, ctx)
 			_pop_ancestor(ctx)
+			ctx.stack_depth -= 1
 		}
 		if !ctx.stopped && matches && v.leave_node != nil {
 			v.leave_node(ctx, node)
@@ -773,8 +796,7 @@ _walk_children :: proc(node: Css_Node, v: ^Visitor, ctx: ^$C) {
 		_visit_node(supports_condition_to_node(n.inner), v, ctx)
 
 	case ^Supports_Binary:
-		_visit_node(supports_condition_to_node(n.left), v, ctx)
-		_visit_node(supports_condition_to_node(n.right), v, ctx)
+		_walk_supports_binary_spine(n, v, ctx)
 
 	case ^Supports_Decl:
 		if n.decl != nil {
@@ -791,8 +813,7 @@ _walk_children :: proc(node: Css_Node, v: ^Visitor, ctx: ^$C) {
 		_visit_node(container_condition_to_node(n.inner), v, ctx)
 
 	case ^Container_Binary:
-		_visit_node(container_condition_to_node(n.left), v, ctx)
-		_visit_node(container_condition_to_node(n.right), v, ctx)
+		_walk_container_binary_spine(n, v, ctx)
 
 	case ^Container_Size_Query:
 		_visit_component_values(n.values, v, ctx)
@@ -808,5 +829,267 @@ _walk_children :: proc(node: Css_Node, v: ^Visitor, ctx: ^$C) {
 
 	case ^Container_Anchored_Query:
 		_visit_component_values(n.values, v, ctx)
+	}
+}
+
+// =============================================================================
+// Iterative Left-Spine Traversal for Flat Supports_Binary / Container_Binary Chains
+// =============================================================================
+
+@(private = "file")
+_walk_supports_binary_spine :: proc(n: ^Supports_Binary, v: ^Visitor, ctx: ^$C) {
+	when C == _Offset_Ctx {
+		cur := n
+		pushed := 0
+		for {
+			left_node := supports_condition_to_node(cur.left)
+			right_node := supports_condition_to_node(cur.right)
+			if left_bin, is_bin := left_node.(^Supports_Binary); is_bin && left_bin != nil {
+				if _span_matches_offset(left_bin.span, ctx.offset, ctx.match_mode) {
+					if ctx.depth > ctx.best_depth {
+						ctx.best = left_bin
+						ctx.best_depth = ctx.depth
+						if ctx.out_ancestors != nil {
+							_record_offset_ancestors(ctx.out_ancestors, ctx.walk_ctx)
+						}
+					}
+					if ctx.walk_ctx != nil {
+						_push_ancestor(ctx.walk_ctx, left_bin)
+					}
+					ctx.depth += 1
+					pushed += 1
+					cur = left_bin
+					continue
+				}
+				_visit_node(right_node, v, ctx)
+				break
+			}
+			_visit_node(left_node, v, ctx)
+			_visit_node(right_node, v, ctx)
+			break
+		}
+		for _ in 0 ..< pushed {
+			ctx.depth -= 1
+			if ctx.walk_ctx != nil {
+				_pop_ancestor(ctx.walk_ctx)
+			}
+		}
+	} else {
+		Spine_Entry :: struct {
+			node:    ^Supports_Binary,
+			matched: bool,
+		}
+		inline_spine: [64]Spine_Entry = ---
+		inline_len := 0
+		overflow_spine: [dynamic]Spine_Entry
+		if ctx.allocator.procedure != nil {
+			overflow_spine.allocator = ctx.allocator
+		}
+		defer delete(overflow_spine)
+
+		cur_left := n.left
+		visit_leaf := true
+		for !ctx.stopped {
+			left_bin, is_bin := cur_left.(^Supports_Binary)
+			if !is_bin || left_bin == nil {
+				break
+			}
+			matches := v.kind_filter == {} || (.Supports_Binary in v.kind_filter)
+			ctrl := Walk_Control.Continue
+			if matches && v.enter_node != nil {
+				ctrl = v.enter_node(ctx, left_bin)
+				if ctrl == .Stop {
+					ctx.stopped = true
+					visit_leaf = false
+					break
+				}
+			}
+			if ctrl == .Skip_Children {
+				if !ctx.stopped && matches && v.leave_node != nil {
+					v.leave_node(ctx, left_bin)
+				}
+				visit_leaf = false
+				break
+			}
+			entry := Spine_Entry{node = left_bin, matched = matches}
+			if len(overflow_spine) == 0 && inline_len < len(inline_spine) {
+				inline_spine[inline_len] = entry
+				inline_len += 1
+			} else if ctx.allocator.procedure != nil {
+				if _, err := append(&overflow_spine, entry); err != .None {
+					if !ctx.stopped && matches && v.leave_node != nil {
+						v.leave_node(ctx, left_bin)
+					}
+					visit_leaf = false
+					break
+				}
+			} else {
+				if !ctx.stopped && matches && v.leave_node != nil {
+					v.leave_node(ctx, left_bin)
+				}
+				visit_leaf = false
+				break
+			}
+			_push_ancestor(ctx, left_bin)
+			cur_left = left_bin.left
+		}
+
+		if !ctx.stopped && visit_leaf {
+			_visit_node(supports_condition_to_node(cur_left), v, ctx)
+		}
+
+		for i := len(overflow_spine) - 1; i >= 0; i -= 1 {
+			entry := overflow_spine[i]
+			if !ctx.stopped {
+				_visit_node(supports_condition_to_node(entry.node.right), v, ctx)
+			}
+			_pop_ancestor(ctx)
+			if !ctx.stopped && entry.matched && v.leave_node != nil {
+				v.leave_node(ctx, entry.node)
+			}
+		}
+		for i := inline_len - 1; i >= 0; i -= 1 {
+			entry := inline_spine[i]
+			if !ctx.stopped {
+				_visit_node(supports_condition_to_node(entry.node.right), v, ctx)
+			}
+			_pop_ancestor(ctx)
+			if !ctx.stopped && entry.matched && v.leave_node != nil {
+				v.leave_node(ctx, entry.node)
+			}
+		}
+
+		if !ctx.stopped {
+			_visit_node(supports_condition_to_node(n.right), v, ctx)
+		}
+	}
+}
+
+@(private = "file")
+_walk_container_binary_spine :: proc(n: ^Container_Binary, v: ^Visitor, ctx: ^$C) {
+	when C == _Offset_Ctx {
+		cur := n
+		pushed := 0
+		for {
+			left_node := container_condition_to_node(cur.left)
+			right_node := container_condition_to_node(cur.right)
+			if left_bin, is_bin := left_node.(^Container_Binary); is_bin && left_bin != nil {
+				if _span_matches_offset(left_bin.span, ctx.offset, ctx.match_mode) {
+					if ctx.depth > ctx.best_depth {
+						ctx.best = left_bin
+						ctx.best_depth = ctx.depth
+						if ctx.out_ancestors != nil {
+							_record_offset_ancestors(ctx.out_ancestors, ctx.walk_ctx)
+						}
+					}
+					if ctx.walk_ctx != nil {
+						_push_ancestor(ctx.walk_ctx, left_bin)
+					}
+					ctx.depth += 1
+					pushed += 1
+					cur = left_bin
+					continue
+				}
+				_visit_node(right_node, v, ctx)
+				break
+			}
+			_visit_node(left_node, v, ctx)
+			_visit_node(right_node, v, ctx)
+			break
+		}
+		for _ in 0 ..< pushed {
+			ctx.depth -= 1
+			if ctx.walk_ctx != nil {
+				_pop_ancestor(ctx.walk_ctx)
+			}
+		}
+	} else {
+		Spine_Entry :: struct {
+			node:    ^Container_Binary,
+			matched: bool,
+		}
+		inline_spine: [64]Spine_Entry = ---
+		inline_len := 0
+		overflow_spine: [dynamic]Spine_Entry
+		if ctx.allocator.procedure != nil {
+			overflow_spine.allocator = ctx.allocator
+		}
+		defer delete(overflow_spine)
+
+		cur_left := n.left
+		visit_leaf := true
+		for !ctx.stopped {
+			left_bin, is_bin := cur_left.(^Container_Binary)
+			if !is_bin || left_bin == nil {
+				break
+			}
+			matches := v.kind_filter == {} || (.Container_Binary in v.kind_filter)
+			ctrl := Walk_Control.Continue
+			if matches && v.enter_node != nil {
+				ctrl = v.enter_node(ctx, left_bin)
+				if ctrl == .Stop {
+					ctx.stopped = true
+					visit_leaf = false
+					break
+				}
+			}
+			if ctrl == .Skip_Children {
+				if !ctx.stopped && matches && v.leave_node != nil {
+					v.leave_node(ctx, left_bin)
+				}
+				visit_leaf = false
+				break
+			}
+			entry := Spine_Entry{node = left_bin, matched = matches}
+			if len(overflow_spine) == 0 && inline_len < len(inline_spine) {
+				inline_spine[inline_len] = entry
+				inline_len += 1
+			} else if ctx.allocator.procedure != nil {
+				if _, err := append(&overflow_spine, entry); err != .None {
+					if !ctx.stopped && matches && v.leave_node != nil {
+						v.leave_node(ctx, left_bin)
+					}
+					visit_leaf = false
+					break
+				}
+			} else {
+				if !ctx.stopped && matches && v.leave_node != nil {
+					v.leave_node(ctx, left_bin)
+				}
+				visit_leaf = false
+				break
+			}
+			_push_ancestor(ctx, left_bin)
+			cur_left = left_bin.left
+		}
+
+		if !ctx.stopped && visit_leaf {
+			_visit_node(container_condition_to_node(cur_left), v, ctx)
+		}
+
+		for i := len(overflow_spine) - 1; i >= 0; i -= 1 {
+			entry := overflow_spine[i]
+			if !ctx.stopped {
+				_visit_node(container_condition_to_node(entry.node.right), v, ctx)
+			}
+			_pop_ancestor(ctx)
+			if !ctx.stopped && entry.matched && v.leave_node != nil {
+				v.leave_node(ctx, entry.node)
+			}
+		}
+		for i := inline_len - 1; i >= 0; i -= 1 {
+			entry := inline_spine[i]
+			if !ctx.stopped {
+				_visit_node(container_condition_to_node(entry.node.right), v, ctx)
+			}
+			_pop_ancestor(ctx)
+			if !ctx.stopped && entry.matched && v.leave_node != nil {
+				v.leave_node(ctx, entry.node)
+			}
+		}
+
+		if !ctx.stopped {
+			_visit_node(container_condition_to_node(n.right), v, ctx)
+		}
 	}
 }

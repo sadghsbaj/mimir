@@ -122,8 +122,16 @@ dimension_unit_slice :: #force_inline proc "contextless" (
 	}
 	local_start := tok.start - base_offset
 	local_end := tok.end - base_offset
-	unit_start := local_start + u32(tok.aux)
-	if unit_start > local_end || uint(local_end) > uint(len(text)) {
+	if uint(local_end) > uint(len(text)) {
+		return ""
+	}
+	unit_start: u32
+	if tok.aux == max(u16) {
+		unit_start = _scan_number_prefix_end(transmute([]u8)text, local_start, local_end)
+	} else {
+		unit_start = local_start + u32(tok.aux)
+	}
+	if unit_start > local_end {
 		return ""
 	}
 	return text[unit_start:local_end]
@@ -153,7 +161,12 @@ numeric_value_slice :: #force_inline proc "contextless" (
 		}
 		return text[local_start:local_end - 1]
 	case .Dimension:
-		num_end := local_start + u32(tok.aux)
+		num_end: u32
+		if tok.aux == max(u16) {
+			num_end = _scan_number_prefix_end(transmute([]u8)text, local_start, local_end)
+		} else {
+			num_end = local_start + u32(tok.aux)
+		}
 		if num_end > local_end {
 			return ""
 		}
@@ -165,6 +178,38 @@ numeric_value_slice :: #force_inline proc "contextless" (
 // Parse a CSS Syntax L3 number string `[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?` into f64.
 @(require_results)
 parse_css_number :: proc(raw: string) -> (f64, bool) {
+	n := len(raw)
+	if n == 0 {
+		return 0, false
+	}
+	// Fast path: ASCII integer with <= 15 digits (exact in IEEE-754 f64, >90% of CSS numbers).
+	if n <= 16 {
+		i := 0
+		neg := false
+		if raw[0] == '-' {
+			neg = true
+			i = 1
+		} else if raw[0] == '+' {
+			i = 1
+		}
+		digits := n - i
+		if digits > 0 && digits <= 15 {
+			acc: u64 = 0
+			all_digits := true
+			for j in i ..< n {
+				d := raw[j] - '0'
+				if d > 9 {
+					all_digits = false
+					break
+				}
+				acc = acc * 10 + u64(d)
+			}
+			if all_digits {
+				v := f64(acc)
+				return -v if neg else v, true
+			}
+		}
+	}
 	if !_is_valid_css_number_syntax(raw) {
 		return 0, false
 	}
@@ -173,6 +218,40 @@ parse_css_number :: proc(raw: string) -> (f64, bool) {
 		s = s[1:]
 	}
 	return strconv.parse_f64(s)
+}
+
+// Rescan the CSS Syntax L3 §4.3.3 numeric prefix of a .Dimension token when tok.aux == max(u16).
+@(private = "file", require_results)
+_scan_number_prefix_end :: proc "contextless" (bytes: []u8, start, limit: u32) -> u32 {
+	pos := start
+	if pos < limit && (bytes[pos] == '+' || bytes[pos] == '-') {
+		pos += 1
+	}
+	for pos < limit && _is_ascii_digit(bytes[pos]) {
+		pos += 1
+	}
+	if pos + 1 < limit && bytes[pos] == '.' && _is_ascii_digit(bytes[pos + 1]) {
+		pos += 2
+		for pos < limit && _is_ascii_digit(bytes[pos]) {
+			pos += 1
+		}
+	}
+	if pos < limit && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+		if pos + 1 < limit && _is_ascii_digit(bytes[pos + 1]) {
+			pos += 2
+			for pos < limit && _is_ascii_digit(bytes[pos]) {
+				pos += 1
+			}
+		} else if pos + 2 < limit &&
+			(bytes[pos + 1] == '+' || bytes[pos + 1] == '-') &&
+			_is_ascii_digit(bytes[pos + 2]) {
+			pos += 3
+			for pos < limit && _is_ascii_digit(bytes[pos]) {
+				pos += 1
+			}
+		}
+	}
+	return pos
 }
 
 @(private = "file", require_results)

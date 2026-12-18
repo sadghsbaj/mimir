@@ -122,6 +122,7 @@ handle_oom :: #force_no_inline proc(p: ^Parser) {
 	p.oom_hit = true
 	p.fatal_error_set = true
 	p.sheet_flags += {.Has_Errors}
+	flush_lookahead(p)
 
 	if p.bag != nil {
 		d := diag.Diagnostic{
@@ -286,14 +287,27 @@ _decode_string_slow :: proc(p: ^Parser, inner: string) -> string {
 @(private, require_results)
 decode_url :: proc(p: ^Parser, tok: css_syntax.Token) -> string {
 	raw := token_raw(p, tok)
-	if len(raw) < 5 {
+	// Locate the opening '(' dynamically to support escaped url prefixes such as `\75 rl(foo.png)`.
+	open_idx := -1
+	for i in 0 ..< len(raw) {
+		if raw[i] == '(' {
+			open_idx = i
+			break
+		}
+	}
+	if open_idx < 0 {
 		return raw
 	}
-	// Strip leading `url(` and optional trailing `)` plus inner CSS whitespace.
-	start := 4
+	start := open_idx + 1
 	end := len(raw)
 	if end > start && raw[end - 1] == ')' {
-		end -= 1
+		bsl_count := 0
+		for j := end - 2; j >= start && raw[j] == '\\'; j -= 1 {
+			bsl_count += 1
+		}
+		if (bsl_count & 1) == 0 {
+			end -= 1
+		}
 	}
 	for start < end && _is_css_ws(raw[start]) {
 		start += 1

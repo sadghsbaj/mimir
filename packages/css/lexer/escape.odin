@@ -327,17 +327,6 @@ _decode_css_escapes :: proc(
 		return "", .None
 	}
 
-	if len(buf) != cap(buf) {
-		exact, exact_err := non_zero_make([]u8, len(buf), allocator)
-		if exact_err != .None {
-			delete(buf)
-			return "", exact_err
-		}
-		copy(exact, buf[:])
-		delete(buf)
-		return string(exact), .None
-	}
-
 	return string(buf[:]), .None
 }
 

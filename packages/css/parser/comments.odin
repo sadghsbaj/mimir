@@ -78,7 +78,7 @@ to_ast_comments :: proc(
 				flags += {.Is_Important}
 			}
 			for b in content {
-				if b == '\n' || b == '\r' {
+				if b == '\n' || b == '\r' || b == '\f' {
 					flags += {.Has_Newline}
 					break
 				}
@@ -91,7 +91,7 @@ to_ast_comments :: proc(
 			for pos < len(bytes) && (bytes[pos] == ' ' || bytes[pos] == '\t') {
 				pos += 1
 			}
-			if pos >= len(bytes) || bytes[pos] == '\n' || bytes[pos] == '\r' {
+			if pos >= len(bytes) || bytes[pos] == '\n' || bytes[pos] == '\r' || bytes[pos] == '\f' {
 				flags += {.Trailing_Newline}
 			}
 		}
@@ -109,21 +109,22 @@ to_ast_comments :: proc(
 }
 
 // O(N + C) comment attachment pass building sheet.comments and sorted arena-backed sheet.comment_table.
+// Returns false if an arena allocation failed (OOM).
 attach_comments :: proc(
 	a: ^arena.Arena,
 	sf: ^source.Source_File,
 	sheet: ^css_ast.Stylesheet,
 	trivia: []css_lexer.Css_Trivia_Comment,
-) {
+) -> bool {
 	if a == nil || sheet == nil {
-		return
+		return true
 	}
 
 	if len(sheet.comments) == 0 && len(trivia) > 0 {
 		converted, ok := to_ast_comments(a, sf, trivia)
 		if !ok {
 			sheet.comment_table = {}
-			return
+			return false
 		}
 		sheet.comments = converted
 	}
@@ -131,7 +132,7 @@ attach_comments :: proc(
 	n := len(sheet.comments)
 	if n == 0 {
 		sheet.comment_table = {}
-		return
+		return true
 	}
 
 	// Fast path: empty stylesheet -> all comments are Inner on Stylesheet.
@@ -140,7 +141,7 @@ attach_comments :: proc(
 		indices, i_err := arena.alloc_slice(a, u32, n)
 		if e_err != nil || i_err != nil {
 			sheet.comment_table = {}
-			return
+			return false
 		}
 		for i in 0 ..< n {
 			indices[i] = u32(i)
@@ -154,7 +155,7 @@ attach_comments :: proc(
 			entries = entries,
 			indices = indices,
 		}
-		return
+		return true
 	}
 
 	inline_records: [_INLINE_RECORDS]_Comment_Record = ---
@@ -165,7 +166,7 @@ attach_comments :: proc(
 		var_records, r_err := arena.alloc_slice(a, _Comment_Record, n)
 		if r_err != nil {
 			sheet.comment_table = {}
-			return
+			return false
 		}
 		records = var_records
 	}
@@ -193,7 +194,7 @@ attach_comments :: proc(
 		_assign_gap(&w, root_frame.cursor, root_frame.end, &root_frame, nil, max(u32))
 	}
 
-	_build_comment_table(a, sheet, w.records[:w.record_len])
+	return _build_comment_table(a, sheet, w.records[:w.record_len])
 }
 
 // =============================================================================
@@ -213,11 +214,11 @@ _record_less :: proc(a, b: _Comment_Record) -> bool {
 	return a.comment_idx < b.comment_idx
 }
 
-@(private = "file")
-_build_comment_table :: proc(a: ^arena.Arena, sheet: ^css_ast.Stylesheet, records: []_Comment_Record) {
+@(private = "file", require_results)
+_build_comment_table :: proc(a: ^arena.Arena, sheet: ^css_ast.Stylesheet, records: []_Comment_Record) -> bool {
 	if len(records) == 0 {
 		sheet.comment_table = {}
-		return
+		return true
 	}
 
 	slice.sort_by(records, _record_less)
@@ -235,7 +236,7 @@ _build_comment_table :: proc(a: ^arena.Arena, sheet: ^css_ast.Stylesheet, record
 	indices, i_err := arena.alloc_slice(a, u32, len(records))
 	if e_err != nil || i_err != nil {
 		sheet.comment_table = {}
-		return
+		return false
 	}
 
 	entry_idx := -1
@@ -273,6 +274,7 @@ _build_comment_table :: proc(a: ^arena.Arena, sheet: ^css_ast.Stylesheet, record
 		entries = entries,
 		indices = indices,
 	}
+	return true
 }
 
 // =============================================================================
@@ -424,6 +426,7 @@ _enter_block_body :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, bl
 	}
 	// Comments strictly before `{` attach to the preceding prelude/selector node.
 	_advance_gap_before(w, frame, block_span.start, nil, max(u32))
+	frame.next_start = _next_comment_start(w.comments, frame.cursor, frame.end)
 	// Inside `{ ... }`, comments do not trail the outer prelude; reset preceding state.
 	frame.preceding_ptr = nil
 	frame.preceding_id = max(u32)
@@ -706,6 +709,7 @@ _walk_css_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: css_a
 		_visit_component_values(w, frame, n.query)
 
 	case ^css_ast.Keyframes_Rule:
+		_enter_block_body(w, frame, n.block_span)
 		for i in 0 ..< len(n.blocks) {
 			if frame.cursor == frame.end {
 				return
@@ -714,38 +718,49 @@ _walk_css_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: css_a
 		}
 
 	case ^css_ast.Keyframe_Block:
+		_enter_block_body(w, frame, n.block_span)
 		_visit_declarations(w, frame, n.declarations)
 
 	case ^css_ast.Property_Rule:
+		_enter_block_body(w, frame, n.block_span)
 		_visit_declarations(w, frame, n.declarations)
 
 	case ^css_ast.Position_Try_Rule:
+		_enter_block_body(w, frame, n.block_span)
 		_visit_declarations(w, frame, n.declarations)
 
 	case ^css_ast.View_Transition_Rule:
+		_enter_block_body(w, frame, n.block_span)
 		_visit_declarations(w, frame, n.declarations)
 
 	case ^css_ast.Font_Face_Rule:
+		_enter_block_body(w, frame, n.block_span)
 		_visit_declarations(w, frame, n.declarations)
 
 	case ^css_ast.Counter_Style_Rule:
+		_enter_block_body(w, frame, n.block_span)
 		_visit_declarations(w, frame, n.declarations)
 
 	case ^css_ast.Color_Profile_Rule:
+		_enter_block_body(w, frame, n.block_span)
 		_visit_declarations(w, frame, n.declarations)
 
 	case ^css_ast.Font_Palette_Values_Rule:
+		_enter_block_body(w, frame, n.block_span)
 		_visit_declarations(w, frame, n.declarations)
 
 	case ^css_ast.Font_Feature_Values_Rule:
 		_visit_component_values(w, frame, n.families)
+		_enter_block_body(w, frame, n.block_span)
 		_visit_block_items(w, frame, n.items)
 
 	case ^css_ast.Font_Feature_Block_Rule:
+		_enter_block_body(w, frame, n.block_span)
 		_visit_declarations(w, frame, n.declarations)
 
 	case ^css_ast.Page_Rule:
 		_visit_component_values(w, frame, n.prelude)
+		_enter_block_body(w, frame, n.block_span)
 		_visit_block_items(w, frame, n.items)
 
 	case ^css_ast.Page_Margin_Rule:
@@ -753,6 +768,7 @@ _walk_css_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: css_a
 		_visit_block_items(w, frame, n.items)
 
 	case ^css_ast.Viewport_Rule:
+		_enter_block_body(w, frame, n.block_span)
 		_visit_declarations(w, frame, n.declarations)
 
 	case ^css_ast.Function_Rule:

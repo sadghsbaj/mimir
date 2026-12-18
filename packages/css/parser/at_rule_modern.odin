@@ -82,7 +82,7 @@ parse_function_rule :: proc(
 			default_value = parse_component_value_list(
 				p,
 				{.Comma, .R_Paren, .Semicolon, .R_Curly},
-				stop_at_curly = true,
+				stop_at_curly = false,
 			)
 		}
 
@@ -687,11 +687,25 @@ parse_import_rule :: proc(
 			advance(p) // consume `layer(`
 			ln, ln_ok := parse_layer_name(p)
 			if ln_ok {
-				local, ok_u := sp.unshift(ln.span, p.base_offset)
-				if ok_u {
-					raw_ln, ok_s := sp.slice(local, string(p.lex.bytes))
-					if ok_s {
-						layer_name = raw_ln
+				if len(ln.parts) == 1 {
+					layer_name = ln.parts[0]
+				} else if len(ln.parts) > 1 {
+					total_len := len(ln.parts) - 1
+					for part in ln.parts {
+						total_len += len(part)
+					}
+					buf := alloc_slice(p, u8, total_len)
+					if len(buf) == total_len {
+						off := 0
+						for part, idx in ln.parts {
+							if idx > 0 {
+								buf[off] = '.'
+								off += 1
+							}
+							copy(buf[off:], part)
+							off += len(part)
+						}
+						layer_name = string(buf)
 					}
 				}
 			} else {

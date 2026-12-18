@@ -1066,7 +1066,7 @@ _parse_nth_selector :: proc(p: ^Parser, allow_of: bool) -> ^css_ast.Nth_Selector
 			advance_in(p, .Nth)
 		}
 
-		if at(p, .Nth_N) && (!has_sign || !(.Preceding_Whitespace in p.cur_tok.flags)) {
+		if at(p, .Nth_N) && (!has_sign || p.cur_tok.start == p.prev_token_end) {
 			// `n`, `+n`, `-n`, optionally followed by `[+-] B`.
 			a = sign_a
 			advance_in(p, .Nth)
@@ -1076,14 +1076,14 @@ _parse_nth_selector :: proc(p: ^Parser, allow_of: bool) -> ^css_ast.Nth_Selector
 			} else {
 				valid = false
 			}
-		} else if at(p, .Number) && (!has_sign || !(.Preceding_Whitespace in p.cur_tok.flags)) {
+		} else if at(p, .Number) && (!has_sign || p.cur_tok.start == p.prev_token_end) {
 			num_val, num_ok := _parse_nth_integer(p, p.cur_tok)
 			if !num_ok {
 				valid = false
 			}
 			advance_in(p, .Nth)
 
-			if at(p, .Nth_N) && !(.Preceding_Whitespace in p.cur_tok.flags) {
+			if at(p, .Nth_N) && p.cur_tok.start == p.prev_token_end {
 				// `An`, `An+B`, `An-B`.
 				a = sign_a * num_val
 				advance_in(p, .Nth)
@@ -1108,6 +1108,9 @@ _parse_nth_selector :: proc(p: ^Parser, allow_of: bool) -> ^css_ast.Nth_Selector
 		flags += {.Has_Of}
 		advance(p) // switch cleanly back to .Regular context for selector list
 		of_selectors = parse_selector_list(p, allow_relative = false, forgiving = false, stop_at_r_paren = true)
+		if len(of_selectors) == 0 {
+			valid = false
+		}
 	}
 
 	if !valid || (!at(p, .R_Paren) && !at_eof(p)) {

@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package css_parser
 
+import "core:mem"
 import sp "mimir:span"
 import css_ast "mimir_css:ast"
 import css_lexer "mimir_css:lexer"
@@ -403,17 +404,10 @@ _parse_mixed_block_items :: proc(
 			continue
 		}
 
-		// 5. `.Ident`: fast-path classify via 2-token lexer lookahead, falling back to bounded speculation ONLY
-		// for ambiguous `ident:ident` / `ident:func(` or spaced `ident :pseudo`.
+		// 5. `.Ident`: fast-path classify via 2-slot cached lookahead, falling back to zero-allocation
+		// token lookahead classification ONLY for ambiguous `ident:ident` / `ident:func(` or spaced `ident :pseudo`.
 		if k == .Ident {
-			lex_cp := css_lexer.checkpoint(&p.lex)
-			t1 := css_lexer.next_token(&p.lex)
-			t2: css_syntax.Token
-			if t1.kind == .Colon {
-				t2 = css_lexer.next_token(&p.lex)
-			}
-			css_lexer.rewind(&p.lex, lex_cp)
-
+			t1 := peek(p)
 			if t1.kind != .Colon {
 				// Cannot be a declaration (`div { }`, `div > span { }`, `svg|a { }`, `div.card { }`).
 				_flush_nested_decls(p, &items, &pending_nested_decls)
@@ -435,6 +429,8 @@ _parse_mixed_block_items :: proc(
 				}
 				continue
 			}
+
+			t2 := peek2(p)
 
 			// `ident:` followed by whitespace OR followed by a token that cannot start a pseudo-class
 			// (numbers, dimensions, hashes, strings, urls, dashed-idents, delimiters, etc.): 0-backtrack Declaration!
@@ -459,9 +455,10 @@ _parse_mixed_block_items :: proc(
 				continue
 			}
 
-			// Bounded speculative disambiguation for tight `ident:ident` / `ident:func(` or `ident :pseudo`.
+			// Zero-allocation token lookahead disambiguation for tight `ident:ident` / `ident:func(` or `ident :pseudo`.
 			_parse_ambiguous_ident_colon(
 				p,
+				t2,
 				&items,
 				&pending_nested_decls,
 				&seen_nested_rule,
@@ -501,8 +498,115 @@ _parse_mixed_block_items :: proc(
 }
 
 @(private = "file")
+_Ident_Colon_Kind :: enum u8 {
+	Declaration = 0,
+	Style_Rule  = 1,
+}
+
+@(private = "file")
+_MAX_CLASSIFY_TOKENS :: 65536
+
+// Zero-allocation token lookahead classifier for ambiguous `ident:ident` / `ident:func(` / `ident :pseudo`.
+// Never parses a rule body speculatively, never allocates in the parse arena, never mutates diagnostics/comments,
+// and guarantees O(N) parsing even under deep CSS nesting with comments and retain_tokens enabled.
+@(private = "file", require_results)
+_classify_ident_colon_item :: proc(p: ^Parser, t2: css_syntax.Token) -> _Ident_Colon_Kind {
+	tk2 := t2.kind
+	if tk2 == .Eof || tk2 == .Host_Stop || tk2 == .Semicolon || tk2 == .R_Curly {
+		return .Declaration
+	}
+	if tk2 == .L_Curly {
+		return .Style_Rule
+	}
+	if tk2 == .Function && _is_if_function_tok(p, t2) {
+		return .Declaration
+	}
+
+	paren_depth := 0
+	brack_depth := 0
+	if tk2 == .L_Paren || tk2 == .Function {
+		paren_depth = 1
+	} else if tk2 == .L_Brack {
+		brack_depth = 1
+	}
+
+	lex_cp := css_lexer.checkpoint(&p.lex)
+	saved_skip_comments := p.lex.opts.skip_comments
+	saved_bag := p.lex.bag
+	p.lex.opts.skip_comments = true
+	p.lex.bag = nil
+
+	result := _Ident_Colon_Kind.Declaration
+	for _ in 0 ..< _MAX_CLASSIFY_TOKENS {
+		tok := css_lexer.next_token(&p.lex)
+		tk := tok.kind
+		if tk == .Eof || tk == .Host_Stop {
+			result = .Declaration
+			break
+		}
+		if paren_depth == 0 && brack_depth == 0 {
+			if tk == .Semicolon || tk == .R_Curly {
+				result = .Declaration
+				break
+			}
+			if tk == .L_Curly {
+				result = .Style_Rule
+				break
+			}
+			if tk == .Function && _is_if_function_tok(p, tok) {
+				result = .Declaration
+				break
+			}
+		}
+		#partial switch tk {
+		case .L_Paren, .Function:
+			paren_depth += 1
+		case .R_Paren:
+			if paren_depth > 0 {
+				paren_depth -= 1
+			}
+		case .L_Brack:
+			brack_depth += 1
+		case .R_Brack:
+			if brack_depth > 0 {
+				brack_depth -= 1
+			}
+		}
+	}
+
+	p.lex.opts.skip_comments = saved_skip_comments
+	p.lex.bag = saved_bag
+	css_lexer.rewind(&p.lex, lex_cp)
+	return result
+}
+
+@(private = "file", require_results)
+_is_if_function_tok :: proc(p: ^Parser, tok: css_syntax.Token) -> bool {
+	if tok.kind != .Function || css_lexer.token_is_dashed_function(tok) {
+		return false
+	}
+	raw := token_raw(p, tok)
+	if !(.Escaped in tok.flags) {
+		return len(raw) == 3 && (raw[0] | 0x20) == 'i' && (raw[1] | 0x20) == 'f' && raw[2] == '('
+	}
+	raw_name := raw[:len(raw) - 1] if len(raw) > 0 && raw[len(raw) - 1] == '(' else raw
+	if len(raw_name) > 32 {
+		return false
+	}
+	stack_buf: [64]u8 = ---
+	stack_arena: mem.Arena
+	mem.arena_init(&stack_arena, stack_buf[:])
+	decoded, err := css_lexer.decode_css_ident(raw_name, mem.arena_allocator(&stack_arena))
+	if err != .None {
+		return false
+	}
+	return css_syntax.ascii_ieq(decoded, "if")
+}
+
+@(private = "file")
 _parse_ambiguous_ident_colon :: proc(
 	p: ^Parser,
+	t2: css_syntax.Token,
 	items: ^Small_Buf(css_ast.Block_Item, 8),
 	pending_nested_decls: ^Small_Buf(^css_ast.Declaration, 4),
 	seen_nested_rule: ^bool,
@@ -510,57 +614,9 @@ _parse_ambiguous_ident_colon :: proc(
 	stop_at_r_curly: bool,
 ) {
 	start_off := p.cur_tok.start
+	kind := _classify_ident_colon_item(p, t2)
 
-	// Memoized if() declaration check (prevents exponential backtracking on nested if()).
-	if memo_lookup(p, start_off) == .Is_Decl {
-		_parse_decl_with_recovery(p, items, pending_nested_decls, in_style_rule && seen_nested_rule^, start_off)
-		return
-	}
-
-	// Trial 1: Speculatively parse as Declaration (stopping at `{`).
-	cp := begin_speculative(p)
-	spec_decl, spec_ok := parse_declaration(p, allow_curly_stop = true)
-
-	if p.state.encountered_if_function {
-		// Guaranteed Declaration containing `if(...)`; memoize and parse non-speculatively once.
-		memo_store(p, start_off, .Is_Decl)
-		rewind(p, cp)
-		_parse_decl_with_recovery(p, items, pending_nested_decls, in_style_rule && seen_nested_rule^, start_off)
-		return
-	}
-
-	decl_terminated := spec_ok && spec_decl != nil && (
-		(.Has_Semicolon in spec_decl.flags) ||
-		at(p, .R_Curly) ||
-		at_eof(p)
-	)
-	if decl_terminated {
-		if !p.opts.retain_tokens && !p.state.speculative_saw_comment {
-			commit_checkpoint(p, cp)
-			_emit_block_decl(p, items, pending_nested_decls, spec_decl, in_style_rule && seen_nested_rule^)
-			return
-		}
-		rewind(p, cp)
-		_parse_decl_with_recovery(p, items, pending_nested_decls, in_style_rule && seen_nested_rule^, start_off)
-		return
-	}
-
-	// Not a cleanly terminated declaration: rewind & reclaim speculative arena bytes.
-	rewind(p, cp)
-
-	// Trial 2: Speculatively parse as nested Style_Rule (e.g., `a:hover { ... }`, `div:is(.x) { ... }`).
-	cp2 := begin_speculative(p)
-	spec_rule := parse_style_rule(p, allow_relative = true)
-	if spec_rule != nil {
-		if !p.opts.retain_tokens && !p.state.speculative_saw_comment {
-			commit_checkpoint(p, cp2)
-			_flush_nested_decls(p, items, pending_nested_decls)
-			seen_nested_rule^ = true
-			p.sheet_flags += {.Has_Nesting}
-			small_buf_push(p, items, spec_rule)
-			return
-		}
-		rewind(p, cp2)
+	if kind == .Style_Rule {
 		_flush_nested_decls(p, items, pending_nested_decls)
 		rule := parse_style_rule(p, allow_relative = true)
 		if rule != nil {
@@ -569,12 +625,18 @@ _parse_ambiguous_ident_colon :: proc(
 			small_buf_push(p, items, rule)
 			return
 		}
-	} else {
-		rewind(p, cp2)
+		if !p.oom_hit && !p.fatal_error_set {
+			if !check_recovery_budget(p) {
+				return
+			}
+			diag_idx := u32(len(p.bag.items) - 1) if (p.bag != nil && len(p.bag.items) > 0) else 0
+			rec_span := recover_rule(p, stop_at_r_curly = stop_at_r_curly)
+			bad_span := sp.from_bounds(start_off, max(start_off, rec_span.end))
+			small_buf_push(p, items, make_bogus_rule(p, bad_span, diag_idx))
+		}
+		return
 	}
 
-	// Neither succeeded cleanly: parse as Declaration with full diagnostics & recovery.
-	_ = stop_at_r_curly
 	_parse_decl_with_recovery(p, items, pending_nested_decls, in_style_rule && seen_nested_rule^, start_off)
 }
 
