@@ -1,14 +1,20 @@
 # `mimir` — Architecture & Contract Specification
 
-**Project:** `mimir` — High-performance, AI-agent-first JavaScript, TypeScript, Modern CSS & TOML compiler & tooling foundation in **Odin** (`dev-2026-12`).  
-**Collections:**
+**Project:** `mimir` — High-performance, AI-agent-first **JavaScript, TypeScript, Modern CSS, HTML5, Markdown, XML, JSON/JSONC, YAML & TOML** compiler & tooling foundation in **Odin** (`dev-2026-12`) — **27 workspace packages**.  
+**Collections & Standalone Packages:**
 - `-collection:mimir=packages/core` — 14 JS/TS core packages, L0–L6 (`import "mimir:span"`, `import "mimir:ast"`, `import "mimir:parser"`, `import "mimir:semantic"`, ...)
-- `-collection:mimir_css=packages/css` — 7 modern CSS packages (`import "mimir_css:syntax"`, `import "mimir_css:lexer"`, `import "mimir_css:ast"`, `import "mimir_css:parser"`, `import "mimir_css:values"`, `import "mimir_css:semantic"`, `import "mimir_css:batch"`)
-- `packages/toml/` (`package mimir_toml`) — standalone, config-agnostic TOML v1.0.0 arena parser & zero-alloc query API
+- `-collection:mimir_css=packages/css` — 7 Modern CSS 2023–2026 packages (`import "mimir_css:syntax"`, `import "mimir_css:lexer"`, `import "mimir_css:ast"`, `import "mimir_css:parser"`, `import "mimir_css:values"`, `import "mimir_css:semantic"`, `import "mimir_css:batch"`)
+- Standalone data & markup packages (6 packages, strictly downward on `mimir:{arena,span,source,diag}`):
+  - `packages/toml/` (`package mimir_toml`) — TOML v1.0.0 (`M7001..M7299`)
+  - `packages/json/` (`package mimir_json`) — RFC 8259 JSON + JSONC (`M7300..M7499`)
+  - `packages/md/` (`package mimir_md`) — CommonMark 0.31.2 + GFM + Frontmatter (`M7500..M7649`)
+  - `packages/xml/` (`package mimir_xml`) — XML 1.0 Fifth Ed + Namespaces 1.0 (`M7650..M7699`)
+  - `packages/html/` (`package mimir_html`) — WHATWG HTML5 tokenizer + lossless tooling parser (`M7700..M7849`)
+  - `packages/yaml/` (`package mimir_yaml`) — YAML 1.2.2 Core Schema + pointer-graph aliases (`M7850..M7999`)
 
-**Monorepo Layout:** `packages/core/` (JS/TS L0–L6), `packages/css/` (modern CSS foundation), and `packages/toml/` (standalone TOML v1.0.0) form isolated downward-only DAGs; future higher-level tools (`packages/lint/`, `packages/fmt/`, `packages/check/`, `packages/cli/`, etc.) live as sibling directories under `packages/` and depend strictly downward.  
-**Scope:** Pure JS/TS (`js`, `mjs`, `cjs`, `ts`, `mts`, `cts`), Modern CSS (Syntax L3, Selectors L4/L5, Nesting L1, 2023–2026 specs + embedded SFCs/dialects), and TOML v1.0.0; architected day-1 for **JSX, TSX, Svelte, Vue**, and downstream platform tools (linter, formatter, minifier, incremental TS typechecker, test runner/coverage, LSP).  
-**Quality Gate:** `Makefile` + `scripts/` enforcing strict `-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors`, `#+vet explicit-allocators`, `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`, and `-sanitize:address` (`make verify`, `make verify PKG=css`, `make verify PKG=toml`, `make verify PKG=examples`, `make bench PKG=css`).
+**Monorepo Layout:** `packages/core/` (14 JS/TS packages, L0–L6), `packages/css/` (7 Modern CSS packages), and 6 standalone engines (`packages/{toml,json,md,xml,html,yaml}/`) form isolated downward-only DAGs (**27 total workspace packages**); future higher-level tools (`packages/lint/`, `packages/fmt/`, `packages/check/`, `packages/cli/`, etc.) live as sibling directories under `packages/` and depend strictly downward.  
+**Scope:** Pure JS/TS (`js`, `mjs`, `cjs`, `ts`, `mts`, `cts`), Modern CSS (Syntax L3, Selectors L4/L5, Nesting L1, 2023–2026 specs + embedded SFCs/dialects), HTML5 (WHATWG + SVG/MathML + template `{expr}` hooks), Markdown (CommonMark 0.31.2 + GFM + Frontmatter), XML 1.0 + Namespaces 1.0 (`allow_fragment`), JSON/JSONC, YAML 1.2.2, and TOML v1.0.0; architected day-1 for **JSX, TSX, Svelte, Vue**, and downstream platform tools (linter, formatter, minifier, incremental TS typechecker, test runner/coverage, LSP).  
+**Quality Gate:** `Makefile` + `scripts/` enforcing strict `-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors`, `#+vet explicit-allocators`, `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`, and `-sanitize:address` (`make verify`, `make verify PKG={core,css,toml,json,md,xml,html,yaml,examples}`, `make bench PKG={css,json,md,xml,html,yaml}`).
 
 ---
 
@@ -110,8 +116,8 @@ flowchart TD
     css_semantic --> css_batch
 ```
 
-### 1.3 Standalone TOML (`packages/toml/`, `package mimir_toml`)
-Depends strictly on `mimir:{arena, span, source, diag}` with zero coupling to JS/TS or CSS packages.
+### 1.3 Standalone Data & Markup Packages (6 Packages: `packages/{toml,json,md,xml,html,yaml}/`)
+Each standalone package (`mimir_toml`, `mimir_json`, `mimir_md`, `mimir_xml`, `mimir_html`, `mimir_yaml`) depends **strictly downward** on `mimir:{arena, span, source, diag}` with **zero coupling** to JS/TS (`mimir:lexer`/`parser`/`semantic`), CSS (`mimir_css:*`), or sibling standalone packages. Polyglot composition (HTML `<script>`/`<style>`/`style=""`, Markdown fenced code blocks, YAML/TOML/JSON frontmatter, XML AI-prompt fragments) happens zero-copy in callers over shared `source.Source_File` byte spans + `base_offset`.
 
 ---
 
@@ -284,7 +290,12 @@ Populated during parse (unless `Parse_Options.skip_module_record == true`) to po
 | `3000..=3999` | `T` | TypeScript Parser & Semantic (`T3001..T3999`, static LUT to `TSxxxx`) |
 | `4000..=4999` | `R` | RegExp (`R4001..R4999`) |
 | `5000..=6999` | `H` / `F` | Reserved future core (`H5xxx` Host/SFC, `F6xxx` Fmt) |
-| `7000..=7999` | `M` | TOML v1.0.0 (`M7001..M7099` Lexer, `M7200..M7299` Parser/Semantic; `packages/toml`) |
+| `7001..=7299` | `M` | TOML v1.0.0 (`M7001..M7099` Lexer, `M7200..M7299` Parser/Semantic; `packages/toml`) |
+| `7300..=7499` | `M` | JSON / JSONC (`M7300..M7309` Lexer/Literals, `M7400..M7407` Parser/Structure; `packages/json`) |
+| `7500..=7649` | `M` | Markdown CommonMark + GFM (`M7500..M7649`; `packages/md`) |
+| `7650..=7699` | `M` | XML 1.0 + Namespaces 1.0 (`M7650..M7699`; `packages/xml`) |
+| `7700..=7849` | `M` | HTML5 (`M7700..M7749` Tokenizer, `M7750..M7849` Tree Builder/Structure; `packages/html`) |
+| `7850..=7999` | `M` | YAML 1.2.2 (`M7850..M7899` Scanner, `M7900..M7949` Parser/Semantic; `packages/yaml`) |
 | `8000..=8999` | `C` | Modern CSS (`C8001..C8199` Lexer, `C8200..C8599` Parser, `C8600..C8799` Values, `C8800..C8999` Semantic; `mimir_css:syntax`) |
 | `9000..=65535` | `X` | Downstream / custom lint rules (`X9000` generic custom + `tag` rule slug, or `X9001..`) |
 
@@ -327,6 +338,10 @@ Even on malformed or fatal input, `Parse_Result` guarantees:
 3. **`parser.parse_expression_until(a, &host_sf, start_offset, stop_set, section_desc, bag)`:** Returns `Expr_Parse_Result{expr, end_offset, stop_token, has_errors, panicked}` so template scanners resume at the exact byte offset.
 4. **`css_parser.parse_section(a, &host_sf, range, bag, opts)`:** Anchors embedded `<style>` (`.Embedded_Style` + `.Svelte_Compat`/`.Vue_Scoped`, optional `host_stop_tag`) and inline `style=""` (`.Inline_Declarations` + `.Html_Quote_Entities`) directly in the same host `Source_File` byte coordinates (demonstrated full-stack in `examples/svelte_adapter.odin`).
 5. **`semantic.Dialect_Hooks`:** Optional `{user_data, on_enter_root, on_exit_root}` + `declare_synthetic_symbol` (`$state`, `$derived`, `defineProps`), `push_scope`/`pop_scope`, and `visit_extra_expr` — zero cost when `dialect_hooks == nil`.
+6. **Zero-copy polyglot handoff across standalone markup/data engines:**
+   - **HTML5 (`mimir_html`):** `find_embedded_sections` / `script_kind` extract exact host spans for `<script>` (`mimir:parser.parse_section`), `<style>` (`mimir_css:parser.parse_section` `.Embedded_Style`), and inline `style=""` (`.Inline_Declarations` + `.Html_Quote_Entities`), plus `{expr}`/`{{expr}}` `Interpolation` nodes (`Html_Dialect_Flags`).
+   - **Markdown (`mimir_md`):** `document_frontmatter` hands off `---` / `+++` / `{...}` spans directly to `mimir_yaml.parse_embedded`, `mimir_toml`, or `mimir_json`; `find_code_blocks_by_lang` hands off fenced code blocks to `mimir:parser`, `mimir_css:parser`, `mimir_json`, `mimir_html`, or `mimir_xml`.
+   - **XML (`mimir_xml`):** `parse_section` with `XML_OPTIONS_FRAGMENT` (`allow_fragment = true`) parses multi-root/mixed-text AI-prompt XML tags embedded inside Markdown documents in host byte coordinates.
 
 ---
 
@@ -361,7 +376,7 @@ Plugin hosting, rule runners, formatters, typecheckers, test runners, and LSP se
 
 ---
 
-## 10. Modern CSS Engine (`packages/css/`) & Standalone TOML (`packages/toml/`)
+## 10. Modern CSS Engine (`packages/css/`) & Standalone Data/Markup Engines (`packages/{toml,json,md,xml,html,yaml}/`)
 
 ### 10.1 Modern CSS Architecture (`-collection:mimir_css=packages/css`, 7 Packages)
 
@@ -382,10 +397,35 @@ Plugin hosting, rule runners, formatters, typecheckers, test runners, and LSP se
   - Conformance: Biome `ok/` **181/181** pure CSS (100%), Biome `error/` **150/150** safe recovery, Biome `analyze/` **215/215**, **1,200-case** deterministic fuzzer, **4–32 KiB `.Static_VM`** OOM suite.
   - Benchmarks (`make bench PKG=css`): **21 : 0** sweep vs Rust `cssparser v0.37.0` (**1.48×–1.92×** lexer) and `lightningcss v1.0.0-alpha.72` (**2.02×–4.38×** parser, **1.58×–3.55×** full Parse+Semantic E2E vs `lightningcss` parse alone).
 
-### 10.2 Standalone TOML v1.0.0 (`packages/toml/`, `package mimir_toml`)
-- **Contract:** Config-agnostic TOML v1.0.0 arena parser (`parse`, `parse_string`) with zero heap containers in the document graph, UTF-8 BOM stripping, host `base_offset` spans, `DEFAULT_MAX_DEPTH = 128`, `DEFAULT_MAX_ERRORS = 64`, `M7001..M7999` diagnostics, and graceful OOM reporting (`oom_hit`).
+### 10.2 Standalone TOML v1.0.0 (`packages/toml/`, `package mimir_toml`, `M7001..M7299`)
+- **Contract:** Config-agnostic TOML v1.0.0 arena parser (`parse`, `parse_string`) with zero heap containers in the document graph, UTF-8 BOM stripping, host `base_offset` spans, `DEFAULT_MAX_DEPTH = 128`, `DEFAULT_MAX_ERRORS = 64`, `M7001..M7299` diagnostics, and graceful OOM reporting (`oom_hit`).
 - **Compact data layout:** 32B `Value` (16B `#raw_union` `Value_Payload` + 8B `Span` + `Value_Kind` + `is_array_of_tables`), 16B `Date_Time` (all 4 RFC 3339 / TOML v1.0.0 temporal forms), ordered `Table` with automatic arena-allocated open-addressing hash index above 16 keys (`Table_Kind` enforces strict redefinition & inline-table/static-array immutability rules).
 - **Zero-alloc query API:** `table_get`, `table_has_key`, `table_get_path(root, "a", "b", ...)`, and typed accessors `table_get_{string,int,float,bool,table,array,datetime}`.
+
+### 10.3 Standalone JSON / JSONC (`packages/json/`, `package mimir_json`, `M7300..M7499`)
+- **Contract:** Strict RFC 8259 JSON (`JSON_OPTIONS_STRICT = Parse_Options{}`) + JSONC (`JSON_OPTIONS_JSONC`: `//` & `/* */` comments, trailing commas, opt-in `retain_comments` / `reject_duplicate_keys` / `allow_lone_surrogates`), `parse` / `parse_string`, `DEFAULT_MAX_DEPTH = 128` (`MAX_ALLOWED_DEPTH = 1024`), `DEFAULT_MAX_ERRORS = 64`, graceful `oom_hit`.
+- **Compact layout & hot path:** 24B `Value` (8B `#raw_union` payload + 8B `Span` + `_len: u32` + `kind` + `flags`), 56B `Member`, 24B `Comment`, ordered `Object` with FNV-1a open-addressing index (`>=16` members, last-write-wins); NEON SIMD chunk-0 peel string/whitespace scanning, Clinger float fast path, and staging stack. Zero-alloc query API: `object_get`, `object_has_key`, `object_get_path`, `object_get_{string,int,float,number,bool,object,array}`, `array_get`, `value_*`.
+- **Verified conformance & ARM64 Pi 5 benchmarks (`make bench PKG=json`):** `JSONTestSuite` **95/95 `y_*`**, **188/188 `n_*`**, **35/35 `i_*`** (318/318); up to **561 MB/s** — beats `serde_json` **2.2×–4.1×**, `simd-json` borrowed **1.8×–2.3×**, and `jsonc-parser` **3.6×–6.1×**.
+
+### 10.4 Standalone Markdown (`packages/md/`, `package mimir_md`, `M7500..M7649`)
+- **Contract:** CommonMark 0.31.2 (`MD_OPTIONS_COMMONMARK`) + GFM (`MD_OPTIONS_GFM`: `.Tables`, `.Task_Lists`, `.Strikethrough`, `.Autolinks`, `.Footnotes`, `.Blockquote_Alerts`) + Frontmatter (`MD_OPTIONS_DOCS`: YAML/TOML/JSON frontmatter) via `parse`, `parse_string`, `parse_section`; NEON SIMD scanning, `DEFAULT_MAX_DEPTH = 128` (`MAX_HARD_DEPTH = 512`), `DEFAULT_MAX_LINK_PAREN_DEPTH = 32`, `DEFAULT_MAX_REF_EXPANSION_BYTES = 16 MiB` DoS guard.
+- **AST & cross-engine bridges:** 16B `Node_Header{span, id, kind, flags, meta}` + 16B all-pointer `Block_Node`/`Inline_Node` unions, O(1) header getters, `walk_document`, `render_html`, `extract_plain_text`, `find_headings`/`find_links`/`find_autolinks`, `document_frontmatter`, and `find_code_blocks` / `find_code_blocks_by_lang` for zero-copy code-block handoff to `mimir:parser`, `mimir_css:parser`, `mimir_json`, `mimir_html`, `mimir_xml`, `mimir_yaml`, `mimir_toml`.
+- **Verified conformance & ARM64 Pi 5 benchmarks (`make bench PKG=md`):** **655/655** CommonMark 0.31.2 spec tests, GFM + Frontmatter + fuzzer + DoS/OOM hardening; **96–159 MB/s**.
+
+### 10.5 Standalone XML 1.0 + Namespaces 1.0 (`packages/xml/`, `package mimir_xml`, `M7650..M7699`)
+- **Contract:** XML 1.0 (Fifth Edition) + XML Namespaces 1.0 (`XML_OPTIONS_DEFAULT`, `XML_OPTIONS_COMPACT`, `XML_OPTIONS_FRAGMENT` with `allow_fragment = true` for AI-prompt Markdown handoff) via `parse`, `parse_string`, `parse_section`; NEON SIMD scanning; XXE/billion-laughs safe by default (`allow_dtd_entities = false`, `DEFAULT_MAX_ENTITY_EXPANSIONS = 10_000`, entity cycle detection, `DEFAULT_MAX_DEPTH = 256`, `MAX_HARD_DEPTH = 1024`).
+- **AST & query API:** 16B `Node_Header{span, id, kind, flags, meta}` + 16B all-pointer `Node` union (`Document`, `Element`, `Text`, `Cdata`, `Comment`, `Processing_Instruction`, `Doctype`, `Xml_Decl`), `walk_document`, `doc_root_element`, `element_attr*`, namespace-aware `element_attr*_ns` / `element_first_child*_ns`, `element_text` / `extract_element_text`.
+- **Verified conformance & ARM64 Pi 5 benchmarks (`make bench PKG=xml`):** **153–476 MB/s**, **5 : 0 sweep** vs Rust `roxmltree 0.21.1` fat-LTO by **1.30×–2.64×**.
+
+### 10.6 Standalone HTML5 (`packages/html/`, `package mimir_html`, `M7700..M7849`)
+- **Contract:** WHATWG HTML5 state-machine tokenizer (`tokenizer_init`, `tokenizer_next`, `tokenizer_next_into`, full HTML5 named entity table) + lossless tooling parser (`parse`, `parse_string`, `parse_section`; `HTML_OPTIONS_DEFAULT`, `HTML_OPTIONS_STRICT`, `HTML_OPTIONS_TEMPLATE`), SVG & MathML foreign-content namespaces, `Known_Tag` bitsets, NEON SIMD scanning, `DEFAULT_MAX_DEPTH = 256` (`MAX_HARD_DEPTH = 1024`), `DEFAULT_MAX_RECOVERIES = 64`.
+- **AST, template hooks & polyglot handoff:** 16B `Node_Header{span, id, kind, flags, meta}` + 16B all-pointer `Node` union (`Document`, `Doctype`, `Element`, `Text`, `Comment`, `Cdata`, `Processing_Instruction`, `Bogus`, `Interpolation`, `Directive_Block`), `{expr}`/`.Template_Expressions` & `{{expr}}`/`.Double_Mustache` hooks, `walk_document`, `attr_get`/`attr_value`, `query_elements_by_tag`, `script_kind`, and `find_embedded_sections` for zero-copy `<script>`/`<style>`/`style=""` handoff.
+- **Verified conformance & ARM64 Pi 5 benchmarks (`make bench PKG=html`):** **6,820/6,820** `html5lib-tests`, **86/86** Biome HTML `ok/`; **76–344 MB/s** HTML parse, **186–456 MB/s** tokenize, **77 MB/s** polyglot E2E (HTML + JS/TS + CSS).
+
+### 10.7 Standalone YAML 1.2.2 (`packages/yaml/`, `package mimir_yaml`, `M7850..M7999`)
+- **Contract:** YAML 1.2.2 Core Schema multi-document stream & single-document parser (`parse`, `parse_string`, `parse_document`, `parse_embedded` for Markdown `---`-Frontmatter bridge), 32B token stream + NEON SIMD scanning, `DEFAULT_MAX_DEPTH = 128` (`MAX_ALLOWED_DEPTH = 1024`), `DEFAULT_MAX_ERRORS = 64`, `DEFAULT_MAX_ALIAS_EXPANSIONS = 10_000`.
+- **Compact layout & zero-copy pointer-graph aliases:** 32B `Value` (8B `#raw_union` payload + optional `^Node_Props` anchor/tag/raw metadata + 8B `Span` + `_len: u32` + `kind`/`style`/`flags`), 72B `Mapping_Entry`, 16B `Comment`, seeded open-addressing hash index (`>=16` string keys); `*alias` resolves to zero-copy `Alias_Ref{target: ^Value, is_cycle}` with cycle detection and billion-laughs expansion budgets (`resolve_alias`, `map_get*`, `map_get_path`, `seq_get`, `value_*`).
+- **Verified conformance & ARM64 Pi 5 benchmarks (`make bench PKG=yaml`):** **402/402** `yaml-test-suite`, **126/126** Biome YAML; **59–217 MB/s** — **15×–41×** vs C `libyaml`.
 
 ---
 
@@ -402,3 +442,8 @@ Plugin hosting, rule runners, formatters, typecheckers, test runners, and LSP se
 | **Phase 6 (L4 CFG + L5 Semantic)** | **Done** | `mimir:cfg`, `mimir:semantic` (`Scoping`, `Ast_Nodes`, `Class_Table`, `Enum_Data`, 29 JS + 14 TS early checkers, `Dialect_Hooks`) | **43/43** CFG, **302/302** semantic + **197/197** pass, **6:0** vs Oxc `0.139.0` (142 MB/s, 1.46×), 0 leaks + ASan green. |
 | **Phase 7 (Hardening & Smoke Tools)** | **Done** | `mimir:batch`, cross-layer benchmarks, JS/TS smoke tools (`examples/{mini_linter,ts_stripper,mini_formatter,svelte_adapter}.odin`), compact `README.md` | Smoke tools pass `panic_allocator` + ASan + strict `-vet*`; documented ARM64 benchmarks vs Oxc `0.139.0`. |
 | **Phase 8 (TOML & Modern CSS Foundation)** | **Done** | `feat/css-foundation`: `packages/toml/` (`package mimir_toml`), `packages/css/` (`mimir_css:{syntax,lexer,ast,parser,values,semantic,batch}`), `examples/{css_linter,css_minifier}.odin`, full-stack `examples/svelte_adapter.odin`, `docs/CSS_MODERN_FEATURES.md` | Biome `ok/` **181/181**, `error/` **150/150**, `analyze/` **215/215**, 1,200-case fuzzer, 4–32 KiB `.Static_VM` OOM suite, **21:0** ARM64 Pi 5 sweep vs `cssparser v0.37.0` & `lightningcss v1.0.0-alpha.72`, `make verify` green across `core`/`css`/`toml`/`examples`. |
+| **Phase 9 (JSON / JSONC)** | **Done** | `packages/json/` (`package mimir_json`, `M7300..M7499`), `bench/json/` | `JSONTestSuite` **95/95 `y_*`**, **188/188 `n_*`**, **35/35 `i_*`**, up to **561 MB/s** (**2.2×–4.1×** vs `serde_json`, **1.8×–2.3×** vs `simd-json` borrowed, **3.6×–6.1×** vs `jsonc-parser`), 0 leaks + ASan green. |
+| **Phase 10 (Markdown CommonMark + GFM)** | **Done** | `packages/md/` (`package mimir_md`, `M7500..M7649`), `bench/md/` | **655/655** CommonMark 0.31.2 spec tests, GFM + Frontmatter + cross-engine code-block handoff + DoS/fuzzer hardening, **96–159 MB/s**, 0 leaks + ASan green. |
+| **Phase 11 (WHATWG HTML5)** | **Done** | `packages/html/` (`package mimir_html`, `M7700..M7849`), `bench/html/` | **6,820/6,820** `html5lib-tests`, **86/86** Biome HTML `ok/`, SVG/MathML, `{expr}` template hooks, zero-copy `<script>`/`<style>`/`style=""` handoff, **76–344 MB/s** parse / **186–456 MB/s** tokenize / **77 MB/s** polyglot E2E, ASan green. |
+| **Phase 12 (YAML 1.2.2 Core Schema)** | **Done** | `packages/yaml/` (`package mimir_yaml`, `M7850..M7999`), `bench/yaml/` | **402/402** `yaml-test-suite`, **126/126** Biome YAML, Markdown `---`-Frontmatter bridge, zero-copy pointer-graph aliases + billion-laughs/cycle guards, **59–217 MB/s** (**15×–41×** vs C `libyaml`), ASan green. |
+| **Phase 13 (XML 1.0 + Namespaces 1.0)** | **Done** | `packages/xml/` (`package mimir_xml`, `M7650..M7699`), `bench/xml/` | XML 1.0 Fifth Ed + Namespaces 1.0 + `allow_fragment` AI-prompt MD handoff, **153–476 MB/s**, **5:0 sweep** vs Rust `roxmltree 0.21.1` fat-LTO (**1.30×–2.64×**), `make verify` green across all **27 packages**. |
