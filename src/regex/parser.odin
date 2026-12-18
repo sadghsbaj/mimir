@@ -38,10 +38,110 @@ parse_pattern :: proc(
 	unicode_mode := (.Unicode in flags) || unicode_sets_mode
 
 	effective_pattern := "(?:)" if len(pattern) == 0 else pattern
-	reader: Reader
+	reader: Reader = ---
 	reader_init_literal(&reader, effective_pattern, unicode_mode, a)
 
 	return parse_with_reader(a, &reader, flags, unicode_mode, unicode_sets_mode, opts, bag)
+}
+
+// Fast-path validation for regular expression `pattern` with pre-validated `flags`.
+// Returns the exact same `ok` result and pushes identical diagnostics to `bag` as `parse_pattern`,
+// skipping AST construction and arena allocation for common valid ASCII patterns.
+@(require_results)
+validate_pattern :: proc(
+	a: ^arena.Arena,
+	pattern: string,
+	flags: Flags,
+	opts: Parse_Options = {},
+	bag: ^diag.Diag_Bag = nil,
+) -> (ok: bool) {
+	if opts.max_depth == 0 || opts.max_depth >= 2 {
+		if len(pattern) == 0 {
+			return true
+		}
+		if !(.Unicode_Sets in flags) && _validate_ascii_fast(pattern, .Unicode in flags) {
+			return true
+		}
+	}
+	res := parse_pattern(a, pattern, flags, opts, bag)
+	return !res.has_errors
+}
+
+@(private = "file", require_results)
+_validate_ascii_fast :: proc "contextless" (pattern: string, unicode_mode: bool) -> bool #no_bounds_check {
+	n := len(pattern)
+	i := 0
+	prev_quantifiable := false
+
+	for i < n {
+		b := pattern[i]
+		if b >= 0x80 {
+			return false
+		}
+		switch b {
+		case '\\', '(', ')', '{', '}', '\r', '\n':
+			return false
+		case '^', '$', '|':
+			prev_quantifiable = false
+			i += 1
+		case '*', '+', '?':
+			if !prev_quantifiable {
+				return false
+			}
+			i += 1
+			if i < n && pattern[i] == '?' {
+				i += 1
+			}
+			prev_quantifiable = false
+		case '[':
+			i += 1
+			if i < n && pattern[i] == '^' {
+				i += 1
+			}
+			closed := false
+			for i < n {
+				c := pattern[i]
+				if c == ']' {
+					i += 1
+					closed = true
+					break
+				}
+				if c >= 0x80 || c == '\\' || c == '\r' || c == '\n' {
+					return false
+				}
+				lo := c
+				i += 1
+				if i < n && pattern[i] == '-' {
+					if i + 1 >= n {
+						return false
+					}
+					hi := pattern[i + 1]
+					if hi == ']' {
+						i += 1
+					} else {
+						if hi >= 0x80 || hi == '\\' || hi == '\r' || hi == '\n' || lo > hi {
+							return false
+						}
+						i += 2
+					}
+				}
+			}
+			if !closed {
+				return false
+			}
+			prev_quantifiable = true
+		case ']':
+			if unicode_mode {
+				return false
+			}
+			prev_quantifiable = true
+			i += 1
+		case:
+			prev_quantifiable = true
+			i += 1
+		}
+	}
+	return true
 }
 
 // Parse a `/pattern/flags` literal: validates `flags_text` first, then parses `pattern`.
@@ -74,7 +174,7 @@ parse_constructor :: proc(
 ) -> Parse_Result {
 	flags: Flags
 	if has_flags {
-		flags_reader: Reader
+		flags_reader: Reader = ---
 		if !reader_init_constructor(&flags_reader, flags_lit, true, a) {
 			if bag != nil {
 				diag.bag_push(bag, diag.Diagnostic{
@@ -101,7 +201,7 @@ parse_constructor :: proc(
 	unicode_sets_mode := .Unicode_Sets in flags
 	unicode_mode := (.Unicode in flags) || unicode_sets_mode
 
-	reader: Reader
+	reader: Reader = ---
 	if !reader_init_constructor(&reader, pattern_lit, unicode_mode, a) {
 		if bag != nil {
 			diag.bag_push(bag, diag.Diagnostic{
@@ -199,13 +299,15 @@ parse_with_reader :: proc(
 	opts: Parse_Options,
 	bag: ^diag.Diag_Bag,
 ) -> Parse_Result {
-	p := Pattern_Parser{
-		a         = a,
-		r         = r,
-		opts      = opts,
-		bag       = bag,
-		max_depth = opts.max_depth if opts.max_depth > 0 else DEFAULT_MAX_DEPTH,
-	}
+	p: Pattern_Parser = ---
+	p.a = a
+	p.r = r
+	p.opts = opts
+	p.bag = bag
+	p.max_depth = opts.max_depth if opts.max_depth > 0 else DEFAULT_MAX_DEPTH
+	p.depth = 0
+	p.has_errors = false
+	p.general_category_string = ""
 
 	if !prepass_run(&p.state, r, unicode_mode, unicode_sets_mode, opts, a, bag) {
 		return Parse_Result{

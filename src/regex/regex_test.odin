@@ -977,3 +977,287 @@ test_surrogates_offsets_display_walk_and_depth :: proc(t: ^testing.T) {
 		arena.reset(&ar)
 	}
 }
+
+// =============================================================================
+// 8. Differential Tests: `validate_pattern` vs `parse_pattern`
+// =============================================================================
+
+@(test)
+test_validate_pattern_differential :: proc(t: ^testing.T) {
+	ar_parse: arena.Arena
+	ar_val: arena.Arena
+	testing.expect_value(t, arena.init(&ar_parse), nil)
+	testing.expect_value(t, arena.init(&ar_val), nil)
+	defer arena.destroy(&ar_parse)
+	defer arena.destroy(&ar_val)
+
+	// 120+ valid and invalid patterns exercising every fast-path branch, boundary, and fallback.
+	patterns := [?]string{
+		// Empty & simple literals
+		"",
+		"a",
+		"abc123",
+		"hello world!",
+		"/api/v1/users/profile",
+		"foo_bar-baz~qux@example.com",
+		"...",
+		".*?",
+		".+?",
+		".??",
+		// Anchors & disjunctions
+		"^$",
+		"^abc$",
+		"^a|b|c$",
+		"foo|bar|baz|qux",
+		"|",
+		"||",
+		"a|",
+		"|a",
+		"^|$",
+		"^a+$|^b*$",
+		// Quantifiers (valid)
+		"a*",
+		"a+",
+		"a?",
+		"a*?",
+		"a+?",
+		"a??",
+		"a*b+c?d*?e+?f??",
+		"[a-z]+",
+		"[a-z]*?",
+		"[0-9]??",
+		// Quantifiers (invalid / lone / stacked)
+		"*",
+		"+",
+		"?",
+		"*?",
+		"+?",
+		"??",
+		"^*",
+		"$+",
+		"|?",
+		"a|+",
+		"a|*",
+		"a|?",
+		"a**",
+		"a++",
+		"a*+",
+		"a+*",
+		"a?*",
+		"a?+",
+		"a???",
+		"a*?+",
+		"a+*?",
+		"a??*",
+		"[a-z]++",
+		"[a-z]*+",
+		"^+$",
+		// Flat ASCII character classes (valid)
+		"[]",
+		"[^]",
+		"[-]",
+		"[^-]",
+		"[a]",
+		"[^a]",
+		"[a-z]",
+		"[A-Za-z0-9_]",
+		"^[a-zA-Z0-9_]+$",
+		"[a-a]",
+		"[a-]",
+		"[-a]",
+		"[--]",
+		"[---]",
+		"[--a]",
+		"[!--b]",
+		"[a-b-c]",
+		"[a-z0-9_-]+",
+		"[^a-zA-Z0-9]+",
+		"[a[b]",
+		"[a^b]",
+		"[^^]",
+		"[a*+?^$.|]",
+		"[a-z][0-9]*[A-Z]?",
+		// Character classes (invalid / tricky)
+		"[",
+		"[^",
+		"[a",
+		"[a-",
+		"[z-a]",
+		"[9-0]",
+		"[Z-A]",
+		"[a--b]",
+		"[a-z][z-a]",
+		"[a-z][a",
+		// Lone `]` (valid in Annex B, invalid in u/v)
+		"]",
+		"a]",
+		"a]*",
+		"[a-z]]",
+		"]]+",
+		// Braces & braced quantifiers (Annex B vs u/v)
+		"{",
+		"}",
+		"a}",
+		"a{1}",
+		"a{1,2}",
+		"a{2,1}",
+		"a{1,",
+		"a{1",
+		"{1,2}",
+		"a{0,3}?",
+		// Groups & lookarounds
+		"()",
+		"(a)",
+		"(?:a|b)+",
+		"(?=a){1}",
+		"(?!a){1}",
+		"(?<foo>a)\\k<foo>",
+		"(?<x>a)|(?<x>b)",
+		"(?<x>a)(?<x>b)",
+		"(",
+		")",
+		"a)",
+		"(?i:abc)",
+		"(?-:abc)",
+		// Escapes & unicode properties
+		`a\`,
+		`\d+`,
+		`\s*`,
+		`\w+`,
+		`\bword\b`,
+		`\Afoo\z`,
+		`\A*`,
+		`[\d-z]`,
+		`[a-\d]`,
+		`[\c0]`,
+		`\c0`,
+		`\1`,
+		`()\1`,
+		`\p{ASCII}+`,
+		`\p{Basic_Emoji}`,
+		`\P{Basic_Emoji}`,
+		`\u{1f600}`,
+		`\u{110000}`,
+		// v-mode sets & double punctuators
+		`[a&&b]`,
+		`[a--b]`,
+		`[!!]`,
+		`[~~]`,
+		`[\q{ab|c}]`,
+		`[^\q{ab}]`,
+		`[[a-z]--[aeiou]]+`,
+		// Non-ASCII UTF-8 & control characters (CR/LF)
+		"café+",
+		"日本語*",
+		"😀+",
+		"[a-é]",
+		"[😀-😎]",
+		"a\nb",
+		"a\rb",
+		"[a\nb]",
+		"[a\rb]",
+	}
+
+	flag_sets := [?]Flags{
+		{},
+		{.Global, .Ignore_Case},
+		{.Unicode},
+		{.Unicode, .Global},
+		{.Unicode_Sets},
+	}
+
+	opts := Parse_Options{pattern_base_offset = 17, source_id = sp.SOURCE_ID_FIRST}
+
+	for pat in patterns {
+		for fl in flag_sets {
+			bag_p: diag.Diag_Bag
+			bag_v: diag.Diag_Bag
+			_ = diag.bag_init(&bag_p, {}, arena.allocator(&ar_parse))
+			_ = diag.bag_init(&bag_v, {}, arena.allocator(&ar_val))
+
+			res_p := parse_pattern(&ar_parse, pat, fl, opts, &bag_p)
+			ok_v := validate_pattern(&ar_val, pat, fl, opts, &bag_v)
+
+			testing.expectf(
+				t,
+				ok_v == !res_p.has_errors,
+				"parity mismatch on /%q/ flags=%v: validate=%v, parse_ok=%v",
+				pat,
+				fl,
+				ok_v,
+				!res_p.has_errors,
+			)
+			testing.expectf(
+				t,
+				len(bag_v.items) == len(bag_p.items),
+				"diag count mismatch on /%q/ flags=%v: validate=%d, parse=%d",
+				pat,
+				fl,
+				len(bag_v.items),
+				len(bag_p.items),
+			)
+			if len(bag_v.items) == len(bag_p.items) {
+				for i in 0 ..< len(bag_p.items) {
+					dp := bag_p.items[i]
+					dv := bag_v.items[i]
+					testing.expectf(t, dv.code == dp.code, "diag[%d].code mismatch on /%q/", i, pat)
+					testing.expectf(t, dv.span == dp.span, "diag[%d].span mismatch on /%q/", i, pat)
+					testing.expectf(t, dv.tag == dp.tag, "diag[%d].tag mismatch on /%q/", i, pat)
+					testing.expectf(t, dv.expected == dp.expected, "diag[%d].expected mismatch on /%q/", i, pat)
+					testing.expectf(t, dv.found == dp.found, "diag[%d].found mismatch on /%q/", i, pat)
+					testing.expectf(t, dv.hint == dp.hint, "diag[%d].hint mismatch on /%q/", i, pat)
+					testing.expectf(t, len(dv.labels) == len(dp.labels), "diag[%d].labels mismatch on /%q/", i, pat)
+				}
+			}
+
+			arena.reset(&ar_parse)
+			arena.reset(&ar_val)
+		}
+	}
+
+	// Verify max_depth == 1 edge cases match parse_pattern identically.
+	for pat in ([?]string{"", "abc", "[a-z]"}) {
+		for fl in ([?]Flags{{}, {.Unicode}, {.Unicode_Sets}}) {
+			bag_p: diag.Diag_Bag
+			bag_v: diag.Diag_Bag
+			_ = diag.bag_init(&bag_p, {}, arena.allocator(&ar_parse))
+			_ = diag.bag_init(&bag_v, {}, arena.allocator(&ar_val))
+
+			dopts := Parse_Options{max_depth = 1}
+			res_p := parse_pattern(&ar_parse, pat, fl, dopts, &bag_p)
+			ok_v := validate_pattern(&ar_val, pat, fl, dopts, &bag_v)
+			testing.expect_value(t, ok_v, !res_p.has_errors)
+			testing.expect_value(t, len(bag_v.items), len(bag_p.items))
+			arena.reset(&ar_parse)
+			arena.reset(&ar_val)
+		}
+	}
+
+	// Verify fast-path allocates ZERO arena bytes on valid ASCII patterns.
+	fast_cases := [?]struct {
+		pat: string,
+		fl:  Flags,
+	}{
+		{"", {}},
+		{"", {.Unicode_Sets}},
+		{"^[a-zA-Z0-9_]+$", {}},
+		{"^[a-zA-Z0-9_]+$", {.Unicode}},
+		{"foo|bar|baz|qux", {.Ignore_Case}},
+		{"[A-Z][a-z]+", {}},
+		{"a]*", {}},
+		{"^[^a-z0-9_-]*?$", {.Unicode}},
+	}
+	for tc in fast_cases {
+		arena.reset(&ar_val)
+		ok := validate_pattern(&ar_val, tc.pat, tc.fl)
+		testing.expectf(t, ok, "fast case /%q/ flags=%v should validate", tc.pat, tc.fl)
+		testing.expectf(
+			t,
+			arena.total_used(&ar_val) == 0,
+			"fast case /%q/ flags=%v should allocate 0 bytes, used %d",
+			tc.pat,
+			tc.fl,
+			arena.total_used(&ar_val),
+		)
+	}
+}
