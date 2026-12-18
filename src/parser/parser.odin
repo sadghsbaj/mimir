@@ -91,7 +91,7 @@ Parser :: struct {
 	lex:                    lexer.Lexer,
 	state:                  Parser_State,
 
-	// Cold fields (module builder, fatal diagnostic, shared invalid sentinels)
+	// Cold fields (module builder, fatal diagnostic, shared invalid sentinels, OOM flag)
 	module_builder:         Module_Record_Builder,
 	fatal_diag:             diag.Diagnostic,
 	fatal_diag_pos:         int,
@@ -99,6 +99,7 @@ Parser :: struct {
 	shared_invalid_stmt:    ^ast.Invalid_Stmt,
 	shared_invalid_binding: ^ast.Invalid_Binding,
 	shared_invalid_ts_type: ^ast.Invalid_Ts_Type,
+	oom_hit:                bool,
 }
 
 #assert(offset_of(Parser, present_kinds) == 64)
@@ -127,6 +128,23 @@ parse :: proc(
 
 	p.cur_tok = lexer.first_token(&p.lex)
 
+	if prog == nil {
+		handle_oom(&p)
+		if p.bag != nil && opts.recovery_mode == .Fail_Fast {
+			diag.bag_rewind(p.bag, p.fatal_diag_pos)
+			p.fatal_diag.flags += {.Fatal}
+			diag.bag_push(p.bag, p.fatal_diag)
+		}
+		return Parse_Result{
+			program               = nil,
+			has_module_record     = false,
+			tokens                = nil,
+			irregular_whitespaces = nil,
+			has_errors            = true,
+			has_fatal_error       = true,
+		}
+	}
+
 	hashbang: ^ast.Hashbang
 	if p.cur_tok.kind == .Hashbang {
 		hb_span := lexer.token_span(p.cur_tok)
@@ -144,6 +162,27 @@ parse :: proc(
 	directives, body := parse_program_body(&p)
 	check_unfinished_errors(&p)
 
+	if p.oom_hit {
+		if p.bag != nil && opts.recovery_mode == .Fail_Fast {
+			diag.bag_rewind(p.bag, p.fatal_diag_pos)
+			p.fatal_diag.flags += {.Fatal}
+			diag.bag_push(p.bag, p.fatal_diag)
+		}
+		empty_prog := _alloc_empty_program(a, sf, p.base_offset)
+		if empty_prog != nil && opts.attach_comments {
+			empty_prog.comments = to_ast_comments(&p)
+			attach_program_comments(a, sf, empty_prog)
+		}
+		return Parse_Result{
+			program               = empty_prog,
+			has_module_record     = false,
+			tokens                = nil,
+			irregular_whitespaces = nil,
+			has_errors            = true,
+			has_fatal_error       = true,
+		}
+	}
+
 	if p.fatal_error_set && opts.recovery_mode == .Fail_Fast {
 		if p.bag != nil {
 			diag.bag_rewind(p.bag, p.fatal_diag_pos)
@@ -151,7 +190,7 @@ parse :: proc(
 			diag.bag_push(p.bag, p.fatal_diag)
 		}
 		empty_prog := _alloc_empty_program(a, sf, p.base_offset)
-		if opts.attach_comments {
+		if empty_prog != nil && opts.attach_comments {
 			empty_prog.comments = to_ast_comments(&p)
 			attach_program_comments(a, sf, empty_prog)
 		}
@@ -222,6 +261,21 @@ parse_expression :: proc(
 
 	if p.cur_tok.kind != .Eof && !p.fatal_error_set {
 		unexpected(&p)
+	}
+
+	if p.oom_hit {
+		if p.bag != nil && opts.recovery_mode == .Fail_Fast {
+			diag.bag_rewind(p.bag, p.fatal_diag_pos)
+			p.fatal_diag.flags += {.Fatal}
+			diag.bag_push(p.bag, p.fatal_diag)
+		}
+		return Expr_Parse_Result{
+			expr            = nil,
+			end_offset      = p.prev_token_end,
+			stop_token      = p.cur_tok.kind,
+			has_errors      = true,
+			has_fatal_error = true,
+		}
 	}
 
 	if p.fatal_error_set && opts.recovery_mode == .Fail_Fast {
@@ -337,6 +391,21 @@ parse_expression_until :: proc(
 		end_off = p.prev_token_end
 	}
 
+	if p.oom_hit {
+		if p.bag != nil && opts.recovery_mode == .Fail_Fast {
+			diag.bag_rewind(p.bag, p.fatal_diag_pos)
+			p.fatal_diag.flags += {.Fatal}
+			diag.bag_push(p.bag, p.fatal_diag)
+		}
+		return Expr_Parse_Result{
+			expr            = nil,
+			end_offset      = end_off,
+			stop_token      = p.cur_tok.kind,
+			has_errors      = true,
+			has_fatal_error = true,
+		}
+	}
+
 	if p.fatal_error_set && opts.recovery_mode == .Fail_Fast {
 		if p.bag != nil {
 			diag.bag_rewind(p.bag, p.fatal_diag_pos)
@@ -415,6 +484,7 @@ _parser_init :: proc(
 	p.shared_invalid_stmt = nil
 	p.shared_invalid_binding = nil
 	p.shared_invalid_ts_type = nil
+	p.oom_hit = false
 
 	lex_opts := lexer.Lexer_Options{
 		collect_tokens = opts.retain_tokens,

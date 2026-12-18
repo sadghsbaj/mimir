@@ -143,7 +143,9 @@ parse_variable_statement :: proc(
 
 	decl := parse_variable_declaration(p, kind, false)
 	_ = asi(p)
-	decl.span = enclose_span(end_span(p, decl.span.start), decl.span)
+	if !p.oom_hit {
+		decl.span = enclose_span(end_span(p, decl.span.start), decl.span)
+	}
 	return decl
 }
 
@@ -464,7 +466,9 @@ parse_declaration_with_modifiers :: proc(
 		}
 		decl := parse_variable_declaration_after_keyword(p, .Const, false, modifiers_contains(mods, .Declare), start)
 		_ = asi(p)
-		decl.span = enclose_span(end_span(p, start), decl.span)
+		if !p.oom_hit {
+			decl.span = enclose_span(end_span(p, start), decl.span)
+		}
 		return decl
 
 	case .Var, .Let:
@@ -474,7 +478,9 @@ parse_declaration_with_modifiers :: proc(
 		var_kind := ast.Variable_Decl_Kind.Let if k == .Let else ast.Variable_Decl_Kind.Var
 		decl := parse_variable_declaration(p, var_kind, false, modifiers_contains(mods, .Declare), start, true)
 		_ = asi(p)
-		decl.span = enclose_span(end_span(p, start), decl.span)
+		if !p.oom_hit {
+			decl.span = enclose_span(end_span(p, start), decl.span)
+		}
 		return decl
 
 	case .Using:

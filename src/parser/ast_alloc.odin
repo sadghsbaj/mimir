@@ -6,6 +6,7 @@ import "base:intrinsics"
 import "core:mem"
 import "mimir:arena"
 import "mimir:ast"
+import "mimir:diag"
 import "mimir:lexer"
 import sp "mimir:span"
 import "mimir:syntax"
@@ -102,10 +103,33 @@ next_id :: #force_inline proc "contextless" (p: ^Parser) -> syntax.Node_Id {
 	return id
 }
 
+// Immutable 256-byte zeroed sink returned by alloc_node ONLY after p.oom_hit is set so in-flight
+// recursive frames can safely unwind without nil dereferences; never written to and never escapes parse.
+@(private = "file", rodata)
+_OOM_ZERO_SINK := [32]u64{}
+
+// Record arena exhaustion (idempotent): marks p.oom_hit and emits fatal DIAG_X_ENGINE_OOM.
+@(cold)
+handle_oom :: #force_no_inline proc(p: ^Parser) {
+	if !p.oom_hit {
+		p.oom_hit = true
+		set_fatal_error(p, diag.Diagnostic{
+			span     = lexer.token_span(p.cur_tok),
+			code     = diag.DIAG_X_ENGINE_OOM,
+			severity = .Error,
+			flags    = {.Fatal},
+			tag      = "engine_oom",
+		})
+	}
+}
+
 // Allocate an AST node in p.a, assign a dense Node_Id, record kind in present_kinds,
 // and initialize all semantic ID fields (scope_id/symbol_id/reference_id/label_id/class_id) to *_ID_NONE.
+// On arena exhaustion, triggers handle_oom(p) and returns the read-only zeroed unwind sink (which never escapes parse).
 @(require_results)
 alloc_node :: #force_inline proc(p: ^Parser, val: $T, $KIND: ast.Ast_Kind) -> ^T {
+	#assert(size_of(T) <= size_of(_OOM_ZERO_SINK))
+	#assert(align_of(T) <= align_of(type_of(_OOM_ZERO_SINK)))
 	node, _ := arena.alloc_uninit(p.a, T)
 	if intrinsics.likely(node != nil) {
 		node^ = val
@@ -146,17 +170,23 @@ alloc_node :: #force_inline proc(p: ^Parser, val: $T, $KIND: ast.Ast_Kind) -> ^T
 			node.scope_id = syntax.SCOPE_ID_NONE
 			node.class_id = syntax.CLASS_ID_NONE
 		}
+		return node
 	}
-	return node
+	handle_oom(p)
+	return (^T)(&_OOM_ZERO_SINK[0])
 }
 
-// Clone a temporary slice/buffer into a single exact-sized slice in p.a (returns nil if empty).
+// Clone a temporary slice/buffer into a single exact-sized slice in p.a (returns nil if empty or OOM).
 @(require_results)
 alloc_slice_from_buf :: #force_inline proc(p: ^Parser, items: []$T) -> []T {
 	if len(items) == 0 {
 		return nil
 	}
-	out, _ := arena.alloc_slice_clone_fast(p.a, items)
+	out, err := arena.alloc_slice_clone_fast(p.a, items)
+	if intrinsics.unlikely(err != nil) {
+		handle_oom(p)
+		return nil
+	}
 	return out
 }
 

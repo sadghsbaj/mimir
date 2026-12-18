@@ -894,10 +894,12 @@ _parse_export_named_or_from_declaration :: proc(
 						found = loc.name,
 					)
 				}
-				spec.local = alloc_node(p, ast.Ident_Ref{
-					span = loc.span,
-					name = loc.name,
-				}, .Ident_Ref)
+				if !p.oom_hit {
+					spec.local = alloc_node(p, ast.Ident_Ref{
+						span = loc.span,
+						name = loc.name,
+					}, .Ident_Ref)
+				}
 			}
 		case ^ast.Ident_Ref:
 		}

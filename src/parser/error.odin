@@ -122,7 +122,8 @@ set_fatal_error :: proc(p: ^Parser, d: diag.Diagnostic) {
 		_ = error_push(p, fatal)
 		if fatal.code == diag.DIAG_P_DEPTH_LIMIT ||
 			fatal.code == diag.DIAG_P_RECOVERY_LIMIT ||
-			fatal.code == diag.DIAG_P_MERGE_CONFLICT {
+			fatal.code == diag.DIAG_P_MERGE_CONFLICT ||
+			fatal.code == diag.DIAG_X_ENGINE_OOM {
 			lexer.advance_to_end(&p.lex)
 			eof_off := p.base_offset + u32(len(p.lex.bytes))
 			p.cur_tok = lexer.Token{

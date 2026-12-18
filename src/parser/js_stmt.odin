@@ -198,7 +198,9 @@ parse_statement :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 		}
 		decl := parse_variable_declaration_after_keyword(p, .Const, false, false, start)
 		_ = asi(p)
-		decl.span = enclose_span(end_span(p, decl.span.start), decl.span)
+		if !p.oom_hit {
+			decl.span = enclose_span(end_span(p, decl.span.start), decl.span)
+		}
 		return decl
 	case .Let:
 		if is_let_declaration(p, stmt_ctx) {

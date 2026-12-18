@@ -1,6 +1,7 @@
 package parser
 
 import "base:runtime"
+import "core:strings"
 import "core:testing"
 import "mimir:arena"
 import "mimir:ast"
@@ -1167,5 +1168,170 @@ test_audit_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(res.module_record.import_entries), 10)
 		testing.expect_value(t, len(res.module_record.indirect_export_entries), 2)
 		testing.expect_value(t, len(res.module_record.local_export_entries), 1)
+	}
+}
+
+@(test)
+test_parser_oom_guard_tiny_static_arena :: proc(t: ^testing.T) {
+	// Build a ~200 KiB realistic JS payload that easily exhausts a 16 KiB Static_VM arena.
+	sb := strings.builder_make(0, 210 * 1024, context.allocator)
+	defer strings.builder_destroy(&sb)
+	chunk := `export class Worker { #n = 0; constructor(a, b = 1) { this.x = a + b; } run(items) { let s = 0; for (const it of items) { s += it?.val ?? 0; } return s; } }
+export const calc = (x, y) => ({ sum: x + y, prod: x * y, list: [x, y, x - y] });
+`
+	for strings.builder_len(sb) < 200 * 1024 {
+		strings.write_string(&sb, chunk)
+	}
+	js_src := strings.to_string(sb)
+
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "oom_200k.js", js_src, source.descriptor_js(.Module))
+	testing.expect(t, sf_err == nil, "from_string must succeed")
+	defer source.destroy(&sf)
+
+	// 1. Default Fail_Fast mode: graceful OOM exit with DIAG_X_ENGINE_OOM.
+	{
+		a: arena.Arena
+		init_err := arena.init(&a, arena.Arena_Options{
+			mode         = .Static_VM,
+			reserve_size = 16 * 1024,
+			commit_size  = 16 * 1024,
+		})
+		testing.expect_value(t, init_err, runtime.Allocator_Error.None)
+		defer arena.destroy(&a)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), runtime.Allocator_Error.None)
+		defer diag.bag_destroy(&bag)
+
+		res := parse(&a, &sf, &bag, {})
+		testing.expect(t, res.has_errors, "OOM parse must set has_errors")
+		testing.expect(t, res.has_fatal_error, "OOM parse must set has_fatal_error")
+
+		found_oom := false
+		for d in bag.items {
+			if d.code == diag.DIAG_X_ENGINE_OOM && .Fatal in d.flags && d.tag == "engine_oom" {
+				found_oom = true
+				break
+			}
+		}
+		testing.expect(t, found_oom, "OOM parse must emit fatal DIAG_X_ENGINE_OOM diagnostic")
+	}
+
+	// 2. Sync_Statements recovery mode: must also unwind immediately on OOM without spinning or crashing.
+	{
+		a: arena.Arena
+		init_err := arena.init(&a, arena.Arena_Options{
+			mode         = .Static_VM,
+			reserve_size = 16 * 1024,
+			commit_size  = 16 * 1024,
+		})
+		testing.expect_value(t, init_err, runtime.Allocator_Error.None)
+		defer arena.destroy(&a)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), runtime.Allocator_Error.None)
+		defer diag.bag_destroy(&bag)
+
+		res := parse(&a, &sf, &bag, Parse_Options{recovery_mode = .Sync_Statements})
+		testing.expect(t, res.has_errors, "Sync_Statements OOM parse must set has_errors")
+		testing.expect(t, res.has_fatal_error, "Sync_Statements OOM parse must set has_fatal_error")
+
+		found_oom := false
+		for d in bag.items {
+			if d.code == diag.DIAG_X_ENGINE_OOM && .Fatal in d.flags {
+				found_oom = true
+				break
+			}
+		}
+		testing.expect(t, found_oom, "Sync_Statements OOM parse must emit fatal DIAG_X_ENGINE_OOM")
+	}
+
+	// 3. TypeScript 200 KiB payload in 16 KiB Static_VM arena (exercises TS types & generics under OOM).
+	{
+		ts_sb := strings.builder_make(0, 210 * 1024, context.allocator)
+		defer strings.builder_destroy(&ts_sb)
+		ts_chunk := `export interface Box<T extends Record<string, unknown>> { readonly value: T; map<U>(fn: (x: T) => U): Box<Record<string, U>>; }
+export type Pair<A, B> = readonly [A, B] & { tag: string };
+export function wrap<T>(v: T): { value: T } { return { value: v } as { value: T }; }
+`
+		for strings.builder_len(ts_sb) < 200 * 1024 {
+			strings.write_string(&ts_sb, ts_chunk)
+		}
+		ts_sf, ts_err := source.from_string(
+			sp.SOURCE_ID_FIRST,
+			"oom_200k.ts",
+			strings.to_string(ts_sb),
+			source.descriptor_ts(.Module),
+		)
+		testing.expect(t, ts_err == nil, "from_string ts must succeed")
+		defer source.destroy(&ts_sf)
+
+		a: arena.Arena
+		testing.expect_value(
+			t,
+			arena.init(&a, arena.Arena_Options{mode = .Static_VM, reserve_size = 16 * 1024, commit_size = 16 * 1024}),
+			runtime.Allocator_Error.None,
+		)
+		defer arena.destroy(&a)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), runtime.Allocator_Error.None)
+		defer diag.bag_destroy(&bag)
+
+		res := parse(&a, &ts_sf, &bag, {})
+		testing.expect(t, res.has_errors && res.has_fatal_error, "TS OOM parse must report fatal error")
+		found_oom := false
+		for d in bag.items {
+			if d.code == diag.DIAG_X_ENGINE_OOM {
+				found_oom = true
+				break
+			}
+		}
+		testing.expect(t, found_oom, "TS OOM parse must emit DIAG_X_ENGINE_OOM")
+	}
+
+	// 4. Standalone parse_expression OOM guard.
+	{
+		expr_sb := strings.builder_make(0, 64 * 1024, context.allocator)
+		defer strings.builder_destroy(&expr_sb)
+		strings.write_string(&expr_sb, "[")
+		for i in 0 ..< 4000 {
+			if i > 0 {
+				strings.write_string(&expr_sb, ",")
+			}
+			strings.write_string(&expr_sb, "{a:1,b:2}")
+		}
+		strings.write_string(&expr_sb, "]")
+		esf, eerr := source.from_string(
+			sp.SOURCE_ID_FIRST,
+			"oom_expr.js",
+			strings.to_string(expr_sb),
+			source.descriptor_js(.Script),
+		)
+		testing.expect(t, eerr == nil, "from_string expr must succeed")
+		defer source.destroy(&esf)
+
+		a: arena.Arena
+		testing.expect_value(
+			t,
+			arena.init(&a, arena.Arena_Options{mode = .Static_VM, reserve_size = 16 * 1024, commit_size = 16 * 1024}),
+			runtime.Allocator_Error.None,
+		)
+		defer arena.destroy(&a)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), runtime.Allocator_Error.None)
+		defer diag.bag_destroy(&bag)
+
+		eres := parse_expression(&a, &esf, &bag, {})
+		testing.expect(t, eres.has_errors && eres.has_fatal_error, "parse_expression OOM must report fatal error")
+		found_oom := false
+		for d in bag.items {
+			if d.code == diag.DIAG_X_ENGINE_OOM {
+				found_oom = true
+				break
+			}
+		}
+		testing.expect(t, found_oom, "parse_expression OOM must emit DIAG_X_ENGINE_OOM")
 	}
 }

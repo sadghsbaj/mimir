@@ -44,6 +44,10 @@ _ensure_type_arg_lookahead :: proc(p: ^Parser) -> ^Type_Argument_Lookahead {
 		return p.state.type_argument_lookahead
 	}
 	la, _ := arena.alloc(p.a, Type_Argument_Lookahead)
+	if la == nil {
+		handle_oom(p)
+		return nil
+	}
 	la^ = {}
 	la.unclosed.allocator = p.alloc
 	la.failed.allocator = p.alloc
@@ -93,6 +97,9 @@ record_type_argument_failure :: proc(
 			return
 		}
 		la = _ensure_type_arg_lookahead(p)
+		if la == nil {
+			return
+		}
 	}
 	key := Type_Arg_Failure_Key{offset = start, ctx = ctx}
 	if rule == .Type {
@@ -133,6 +140,9 @@ speculative_type_arguments_can_close :: proc(p: ^Parser) -> bool {
 
 	jsx := is_jsx(p)
 	la := _ensure_type_arg_lookahead(p)
+	if la == nil {
+		return false
+	}
 	scanned_until := start
 	can_close := true
 
