@@ -472,39 +472,15 @@ _biome_parse_options_for_fixture :: proc(
 	return opts
 }
 
-// Known Biome `ok/` fixtures that currently emit diagnostics on Track 2A or rely on
-// Biome-specific host preprocessing outside pure CSS. Grouped by exact root cause so
-// entries can be pruned immediately as Track 2B and Track 2A follow-up fixes land.
+// Known Biome `ok/` fixtures that rely on Biome-specific host preprocessing outside pure CSS.
+// All 181/181 pure CSS Biome `ok/` fixtures must parse cleanly with 0 diagnostics.
 @(private = "file")
 _is_known_biome_ok_difference :: proc(relpath: string) -> bool {
 	known := [?]string{
-		// (1) Biome host-preprocessed JS `${...}` template interpolations (not pure CSS).
+		// Biome host-preprocessed JS `${...}` template interpolations (not pure CSS).
 		"styled/glued.styled.css",
 		"styled/interpolation.styled.css",
 		"styled/standalone_metavariable.styled.css",
-
-		// (2) Track 2A pre-merge: `@keyframes` uses generic Unknown_At_Rule block parsing,
-		//     which rejects percentage / timeline-range keyframe selectors (`50%`, `entry 0%`).
-		//     Resolved automatically once Track 2B's structured `@keyframes` parser merges.
-		"at_rule/at_rule_keyframe.css",
-		"at_rule/at_rule_keyframe_range.css",
-		"at_rule/parity-keyframe-at-root.css",
-		"at_rule/parity-percentage-native-control.css",
-		"selector/parity-compound-placeholders.css",
-
-		// (3) Track 2B / Tailwind v4 `@theme` wildcard custom properties (`--*: initial`, `--color-*: initial`).
-		"tailwind/theme/custom-theme.css",
-		"tailwind/theme/theme-with-star-vars.css",
-
-		// (4) Track 2A / Phase 1 lexer+parser gaps discovered by this suite (reported to parent):
-		//     - `&__bar` / `&_title` compound nesting selector with glued ident after `&`.
-		"nesting/nesting.css",
-		"scss-exclusive-entrypoints.css",
-		//     - BMP emoji in custom properties (`--☂-color`, `--✨-color`): lexer `is_css_non_ascii_ident_rune`
-		//       excludes U+2602 / U+2728 (browsers & Biome accept all code points >= U+0080).
-		"property/property-with-emoji.css",
-		//     - Leading-zero hex HTML quote entity `&#X0022;`: lexer `match_html_quote_entity` only matches 2-digit `&#x22;`.
-		"style_attribute/character_references.style-attribute.css",
 	}
 	for k in known {
 		if relpath == k {
@@ -693,8 +669,8 @@ test_conformance_biome_error_recovery :: proc(t: ^testing.T) {
 	)
 	testing.expectf(
 		t,
-		with_diag_count >= 50,
-		"expected at least 50 Biome error/ fixtures to emit diagnostics, got %d",
+		with_diag_count >= 100,
+		"expected at least 100 Biome error/ fixtures to emit diagnostics, got %d",
 		with_diag_count,
 	)
 }
@@ -948,20 +924,32 @@ test_conformance_modern_css_2023_2026 :: proc(t: ^testing.T) {
 	verify_css_ast_invariants(t, res.sheet, 0, u32(len(src)), "modern-2023-2026.css", context.allocator, require_no_bogus = true)
 	_verify_css_tokens_and_comments(t, res, 0, u32(len(src)), "modern-2023-2026.css")
 
-	// Verify key modern AST node kinds are present regardless of Track 2A vs Track 2B @-rule dispatch.
+	// Verify all modern 2023-2026 AST node kinds (Track 2A + Track 2B) are present.
 	testing.expect(t, .If_Function_Value in res.sheet.present_kinds, "expected If_Function_Value in present_kinds")
 	testing.expect(t, .Attr_Function_Value in res.sheet.present_kinds, "expected Attr_Function_Value in present_kinds")
 	testing.expect(t, .Nested_Declarations in res.sheet.present_kinds, "expected Nested_Declarations in present_kinds")
 	testing.expect(t, .Nth_Selector in res.sheet.present_kinds, "expected Nth_Selector in present_kinds")
 	testing.expect(t, .Pseudo_Element_Selector in res.sheet.present_kinds, "expected Pseudo_Element_Selector in present_kinds")
 	testing.expect(t, .Pseudo_Class_Selector in res.sheet.present_kinds, "expected Pseudo_Class_Selector in present_kinds")
+	testing.expect(t, .Layer_Statement_Rule in res.sheet.present_kinds, "expected Layer_Statement_Rule in present_kinds")
+	testing.expect(t, .Property_Rule in res.sheet.present_kinds, "expected Property_Rule in present_kinds")
+	testing.expect(t, .View_Transition_Rule in res.sheet.present_kinds, "expected View_Transition_Rule in present_kinds")
+	testing.expect(t, .Position_Try_Rule in res.sheet.present_kinds, "expected Position_Try_Rule in present_kinds")
+	testing.expect(t, .Function_Rule in res.sheet.present_kinds, "expected Function_Rule in present_kinds")
+	testing.expect(t, .Starting_Style_Rule in res.sheet.present_kinds, "expected Starting_Style_Rule in present_kinds")
+	testing.expect(t, .Scope_Rule in res.sheet.present_kinds, "expected Scope_Rule in present_kinds")
+	testing.expect(t, .Supports_Rule in res.sheet.present_kinds, "expected Supports_Rule in present_kinds")
+	testing.expect(t, .Supports_Feature_Test in res.sheet.present_kinds, "expected Supports_Feature_Test in present_kinds")
+	testing.expect(t, .Container_Rule in res.sheet.present_kinds, "expected Container_Rule in present_kinds")
+	testing.expect(t, .Container_Scroll_State_Query in res.sheet.present_kinds, "expected Container_Scroll_State_Query in present_kinds")
+	testing.expect(t, .Container_Anchored_Query in res.sheet.present_kinds, "expected Container_Anchored_Query in present_kinds")
+	testing.expect(t, .Container_Style_Query in res.sheet.present_kinds, "expected Container_Style_Query in present_kinds")
+	testing.expect(t, .Layer_Block_Rule in res.sheet.present_kinds, "expected Layer_Block_Rule in present_kinds")
 	testing.expect(t, .Has_Nesting in res.sheet.flags)
 	testing.expect(t, .Has_Custom_Props in res.sheet.flags)
 	testing.expect(t, len(res.sheet.items) >= 12)
 
 	// Verify 2025/2026 `@keyframes` timeline ranges including Chrome 147 `scroll 50%`.
-	// Auto-tightens from partial-AST safety (Track 2A Unknown_At_Rule) to strict 0-diag
-	// structured Keyframes_Rule validation immediately once Track 2B merges.
 	kf_src := `
 @keyframes scroll-reveal {
 	entry 0% {
@@ -985,19 +973,18 @@ test_conformance_modern_css_2023_2026 :: proc(t: ^testing.T) {
 	context.allocator = prev_alloc
 
 	testing.expect(t, !kf_res.oom_hit)
+	testing.expectf(t, !kf_res.has_errors && len(bag.items) == 0, "@keyframes scroll 50%% failed with %d diags", len(bag.items))
 	testing.expect(t, kf_res.sheet != nil && len(kf_res.sheet.items) == 1)
 	if kf_res.sheet != nil && len(kf_res.sheet.items) == 1 {
-		if kf, is_kf := kf_res.sheet.items[0].(^css_ast.Keyframes_Rule); is_kf {
-			testing.expectf(t, !kf_res.has_errors && len(bag.items) == 0, "@keyframes scroll 50%% failed with %d diags", len(bag.items))
+		kf, is_kf := kf_res.sheet.items[0].(^css_ast.Keyframes_Rule)
+		testing.expect(t, is_kf, "expected structured Keyframes_Rule for @keyframes scroll-reveal")
+		if is_kf {
 			verify_css_ast_invariants(t, kf_res.sheet, 0, u32(len(kf_src)), "keyframes-scroll-range.css", context.allocator, require_no_bogus = true)
 			testing.expect_value(t, kf.name, "scroll-reveal")
 			testing.expect_value(t, len(kf.blocks), 3)
 			if len(kf.blocks) == 3 && len(kf.blocks[1].selectors) == 1 {
 				testing.expect_value(t, kf.blocks[1].selectors[0].range_name, css_ast.Keyframe_Range_Name.Scroll)
 			}
-		} else {
-			// Track 2A pre-merge fallback (`Unknown_At_Rule`): verify safe recovery & span bounds.
-			verify_css_partial_ast_safety(t, kf_res.sheet, 0, u32(len(kf_src)), "keyframes-scroll-range.css", context.allocator)
 		}
 	}
 }

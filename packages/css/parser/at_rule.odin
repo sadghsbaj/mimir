@@ -44,7 +44,7 @@ parse_at_rule :: proc(p: ^Parser) -> css_ast.Block_Item {
 		return parse_position_try_rule(p, tok, name)
 	case .View_Transition:
 		return parse_view_transition_rule(p, tok, name)
-	case .Keyframes, .Webkit_Keyframes, .Moz_Keyframes, .O_Keyframes:
+	case .Keyframes, .Webkit_Keyframes, .Moz_Keyframes, .Ms_Keyframes, .O_Keyframes:
 		return parse_keyframes_rule(p, tok, name, at_kind)
 	case .Import:
 		return parse_import_rule(p, tok, name)

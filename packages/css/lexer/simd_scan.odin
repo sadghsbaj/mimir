@@ -435,25 +435,33 @@ match_html_quote_entity :: proc "contextless" (
 
 	b1 := bytes[pos + 1]
 	if b1 == '#' {
-		// Numeric entities: &#34; &#39; &#x22; &#x27; (ASCII case-insensitive x).
-		b2 := bytes[pos + 2]
+		// Numeric entities: &#34; &#39; &#x22; &#x27; (ASCII case-insensitive x, optional leading zeros).
+		i := pos + 2
+		b2 := bytes[i]
 		if b2 == 'x' || b2 == 'X' {
-			if rem >= 6 && bytes[pos + 5] == ';' {
-				if bytes[pos + 3] == '2' && bytes[pos + 4] == '2' {
-					return '"', 6, true
+			i += 1
+			for i < n && bytes[i] == '0' {
+				i += 1
+			}
+			if i + 2 < n && bytes[i + 2] == ';' {
+				if bytes[i] == '2' && bytes[i + 1] == '2' {
+					return '"', (i + 3) - pos, true
 				}
-				if bytes[pos + 3] == '2' && bytes[pos + 4] == '7' {
-					return '\'', 6, true
+				if bytes[i] == '2' && bytes[i + 1] == '7' {
+					return '\'', (i + 3) - pos, true
 				}
 			}
 			return 0, 0, false
 		}
-		if bytes[pos + 4] == ';' {
-			if b2 == '3' && bytes[pos + 3] == '4' {
-				return '"', 5, true
+		for i < n && bytes[i] == '0' {
+			i += 1
+		}
+		if i + 2 < n && bytes[i + 2] == ';' {
+			if bytes[i] == '3' && bytes[i + 1] == '4' {
+				return '"', (i + 3) - pos, true
 			}
-			if b2 == '3' && bytes[pos + 3] == '9' {
-				return '\'', 5, true
+			if bytes[i] == '3' && bytes[i + 1] == '9' {
+				return '\'', (i + 3) - pos, true
 			}
 		}
 		return 0, 0, false

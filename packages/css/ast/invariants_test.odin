@@ -437,8 +437,8 @@ test_raw_ptr_union_matches_safe_switch_all_variants :: proc(t: ^testing.T) {
 		testing.expect_value(t, block_item_id(item), hdr_safe.id)
 	}
 
-	// Verify all 7 Sub_Selector variants match sub_selector_to_node safe extraction.
-	sub_sels := [?]Sub_Selector{&n18, &n19, &n21, &n23, &n24, &n20, &n09}
+	// Verify all 8 Sub_Selector variants match sub_selector_to_node safe extraction.
+	sub_sels := [?]Sub_Selector{&n17, &n18, &n19, &n21, &n23, &n24, &n20, &n09}
 	ss_u := runtime.type_info_base(type_info_of(Sub_Selector)).variant.(^runtime.Type_Info_Union)
 	testing.expect_value(t, len(sub_sels), len(ss_u.variants))
 	for sub in sub_sels {

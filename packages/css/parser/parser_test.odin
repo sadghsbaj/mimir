@@ -476,11 +476,10 @@ test_all_embedding_modes_and_parse_section :: proc(t: ^testing.T) {
 		defer diag.bag_destroy(&bag)
 		testing.expect(t, !res.has_errors)
 		testing.expect_value(t, len(res.sheet.items), 1)
-		at_r, is_at := res.sheet.items[0].(^css_ast.Unknown_At_Rule)
-		testing.expect(t, is_at)
-		testing.expect_value(t, at_r.name, "media")
-		testing.expect(t, at_r.has_block)
-		testing.expect_value(t, len(at_r.items), 1)
+		media_r, is_media := res.sheet.items[0].(^css_ast.Media_Rule)
+		testing.expect(t, is_media)
+		testing.expect(t, .Has_Block in media_r.flags)
+		testing.expect_value(t, len(media_r.items), 1)
 		testing.expect(t, len(res.tokens) > 0)
 	}
 
@@ -938,4 +937,96 @@ test_empty_stylesheet_inner_comments :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(res.sheet.comments), 2)
 	inner := css_ast.inner_comments(&res.sheet.comment_table, rawptr(res.sheet))
 	testing.expect_value(t, len(inner), 2)
+}
+
+@(test)
+test_conformance_edge_case_regressions :: proc(t: ^testing.T) {
+	// 1. Compound nesting glued idents (&__bar, &_title, &--mod) + BMP emoji custom props + @-ms-keyframes + @page margin nested @container + unicode-range
+	{
+		src := `
+.card {
+	--☂-color: red;
+	--✨-color: blue;
+	&__bar { color: var(--☂-color); }
+	&_title { color: var(--✨-color); }
+	&--active { opacity: 1; }
+}
+@-ms-keyframes slide {
+	0% { top: 0; }
+	100% { top: 100%; }
+}
+@page :first {
+	@top-left-corner {
+		content: "hdr";
+		@container (500px <= width <= 800px) {}
+	}
+}
+@font-face {
+	unicode-range: U+12e112, U+1e1ee1-FFFFFF, U+1e1ee?;
+}
+`
+		a, bag, _, res := _parse_css(t, src, {attach_comments = true, retain_tokens = true})
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+		testing.expectf(t, !res.has_errors && len(bag.items) == 0, "expected 0 diags, got %d", len(bag.items))
+		testing.expect_value(t, len(res.sheet.items), 4)
+
+		card := res.sheet.items[0].(^css_ast.Style_Rule)
+		testing.expect_value(t, card.items[0].(^css_ast.Declaration).name, "--☂-color")
+		testing.expect_value(t, card.items[1].(^css_ast.Declaration).name, "--✨-color")
+		bar_rule := card.items[2].(^css_ast.Style_Rule)
+		bar_subs := bar_rule.selectors[0].compounds[0].sub_selectors
+		testing.expect_value(t, len(bar_subs), 2)
+		_, is_nest := bar_subs[0].(^css_ast.Nesting_Selector)
+		bar_type, is_type := bar_subs[1].(^css_ast.Type_Selector)
+		testing.expect(t, is_nest && is_type)
+		testing.expect_value(t, bar_type.name, "__bar")
+
+		mod_rule := card.items[4].(^css_ast.Style_Rule)
+		mod_type, is_mod := mod_rule.selectors[0].compounds[0].sub_selectors[1].(^css_ast.Type_Selector)
+		testing.expect(t, is_mod)
+		testing.expect_value(t, mod_type.name, "--active")
+
+		kf, is_kf := res.sheet.items[1].(^css_ast.Keyframes_Rule)
+		testing.expect(t, is_kf)
+		testing.expect_value(t, kf.at_kind, css_syntax.At_Rule_Kind.Ms_Keyframes)
+		testing.expect_value(t, len(kf.blocks), 2)
+
+		pg := res.sheet.items[2].(^css_ast.Page_Rule)
+		pm := pg.items[0].(^css_ast.Page_Margin_Rule)
+		testing.expect_value(t, len(pm.items), 2)
+		_, is_cont := pm.items[1].(^css_ast.Container_Rule)
+		testing.expect(t, is_cont)
+	}
+
+	// 2. Leading-zero hex & decimal HTML quote entities in Inline_Declarations
+	{
+		opts := Css_Parse_Options{
+			source_opts = {
+				embedding = .Inline_Declarations,
+				dialects  = {.Html_Quote_Entities},
+			},
+		}
+		a, bag, _, res := _parse_css(t, `font-family: &QUOT;Rotis&#X0022;, &#0034;Sans&#34;, &#x0027;Mono&#0039;`, opts)
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+		testing.expectf(t, !res.has_errors && len(bag.items) == 0, "expected 0 diags, got %d", len(bag.items))
+		testing.expect_value(t, len(res.sheet.items), 1)
+	}
+
+	// 3. Tailwind v4 `@theme` wildcard custom properties (`--*`, `--color-*`)
+	{
+		opts := Css_Parse_Options{
+			source_opts = {dialects = {.Tailwind_V4}},
+		}
+		a, bag, _, res := _parse_css(t, `@theme { --*: initial; --color-*: initial; --spacing-*: initial; }`, opts)
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+		testing.expectf(t, !res.has_errors && len(bag.items) == 0, "expected 0 diags, got %d", len(bag.items))
+		tw := res.sheet.items[0].(^css_ast.Tailwind_At_Rule)
+		testing.expect_value(t, len(tw.items), 3)
+		testing.expect_value(t, tw.items[0].(^css_ast.Declaration).name, "--*")
+		testing.expect_value(t, tw.items[1].(^css_ast.Declaration).name, "--color-*")
+		testing.expect_value(t, tw.items[2].(^css_ast.Declaration).name, "--spacing-*")
+	}
 }

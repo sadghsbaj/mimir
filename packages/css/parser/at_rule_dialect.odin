@@ -137,6 +137,11 @@ parse_tailwind_at_rule :: proc(
 			stop_at_curly = true,
 			decl_hints = nil,
 		)
+		if at_kind == .Source {
+			_validate_tailwind_source_prelude(p, prelude)
+		} else if at_kind == .Theme {
+			_validate_tailwind_theme_prelude(p, prelude)
+		}
 	}
 
 	has_block := false
@@ -146,8 +151,12 @@ parse_tailwind_at_rule :: proc(
 	if at(p, .L_Curly) {
 		has_block = true
 		flags += {.Has_Block}
-		in_style := at_kind == .Utility || at_kind == .Variant || at_kind == .Custom_Variant || p.depth > 0
-		items, block_span = parse_declaration_or_rule_block(p, in_style_rule = in_style)
+		if at_kind == .Plugin {
+			items, block_span = _parse_plugin_options_block(p)
+		} else {
+			in_style := at_kind == .Utility || at_kind == .Variant || at_kind == .Custom_Variant || p.depth > 0
+			items, block_span = parse_declaration_or_rule_block(p, in_style_rule = in_style)
+		}
 	} else if eat(p, .Semicolon) {
 		flags += {.Has_Semicolon}
 	} else if !at(p, .R_Curly) && !at_eof(p) {
@@ -249,4 +258,115 @@ _tailwind_token_to_cv :: proc(p: ^Parser, tok: css_syntax.Token) -> css_ast.Comp
 		cv.payload.decoded = alloc_decoded_string(p, span, token_raw(p, tok))
 	}
 	return cv
+}
+
+@(private = "file")
+_validate_tailwind_source_prelude :: proc(p: ^Parser, prelude: []css_ast.Component_Value) {
+	if len(prelude) == 0 {
+		_ = emit_error(
+			p,
+			css_syntax.DIAG_C_INVALID_AT_RULE,
+			cur_span(p),
+			"expected_tailwind_source_target",
+		)
+		return
+	}
+	if len(prelude) == 1 && prelude[0].kind == .Ident && css_syntax.ascii_ieq(component_value_ident_text(p, prelude[0]), "not") {
+		_ = emit_error(
+			p,
+			css_syntax.DIAG_C_INVALID_AT_RULE,
+			prelude[0].span,
+			"expected_tailwind_source_target_after_not",
+		)
+	}
+}
+
+@(private = "file")
+_validate_tailwind_theme_prelude :: proc(p: ^Parser, prelude: []css_ast.Component_Value) {
+	for cv in prelude {
+		#partial switch cv.kind {
+		case .Ident:
+			continue
+		case .Function:
+			fn := cv.payload.func
+			if fn != nil && fn.name == "prefix" && len(fn.args) > 0 {
+				continue
+			}
+			_ = emit_error(
+				p,
+				css_syntax.DIAG_C_INVALID_AT_RULE,
+				cv.span,
+				"invalid_tailwind_theme_option",
+			)
+		case:
+			_ = emit_error(
+				p,
+				css_syntax.DIAG_C_INVALID_AT_RULE,
+				cv.span,
+				"invalid_tailwind_theme_option",
+			)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_parse_plugin_options_block :: proc(p: ^Parser) -> ([]css_ast.Block_Item, sp.Span) {
+	block_start := p.cur_tok.start
+	advance(p) // consume '{'
+
+	if !enter_depth(p) {
+		_ = recover_until_block_end(p)
+		_ = eat(p, .R_Curly)
+		return nil, end_span(p, block_start)
+	}
+	defer leave_depth(p)
+
+	items: Small_Buf(css_ast.Block_Item, 8) = ---
+	small_buf_init(&items)
+
+	for !at_eof(p) && !at(p, .R_Curly) && !p.fatal_error_set {
+		loop_start := p.cur_tok.start
+		if at(p, .Semicolon) {
+			stmt := alloc_node(p, css_ast.Empty_Stmt{span = cur_span(p)}, .Empty_Stmt)
+			advance(p)
+			small_buf_push(p, &items, stmt)
+			continue
+		}
+
+		decl, ok := parse_declaration(p, allow_curly_stop = true)
+		if ok && decl != nil {
+			small_buf_push(p, &items, decl)
+		} else if !p.oom_hit && !p.fatal_error_set {
+			if !check_recovery_budget(p) {
+				break
+			}
+			diag_idx := emit_error(
+				p,
+				css_syntax.DIAG_C_INVALID_DECLARATION,
+				cur_span(p),
+				"invalid_plugin_option_declaration",
+				found = css_syntax.token_kind_name(p.cur_tok.kind),
+			)
+			rec_span := recover_until_semicolon_or_block_end(p)
+			bad_span := sp.from_bounds(loop_start, max(loop_start, rec_span.end))
+			small_buf_push(p, &items, make_bogus_decl(p, bad_span, diag_idx))
+		}
+
+		if !at_eof(p) && !at(p, .R_Curly) && !p.fatal_error_set && p.cur_tok.start <= loop_start {
+			advance(p)
+		}
+	}
+
+	if !eat(p, .R_Curly) && !p.oom_hit && !p.fatal_error_set {
+		_ = emit_error(
+			p,
+			css_syntax.DIAG_C_UNCLOSED_BLOCK,
+			cur_span(p),
+			"unclosed_plugin_block",
+			expected = "}",
+			found = css_syntax.token_kind_name(p.cur_tok.kind),
+		)
+	}
+
+	return small_buf_finish(p, &items), end_span(p, block_start)
 }

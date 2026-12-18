@@ -283,16 +283,29 @@ _parse_compound_selector :: proc(
 
 	subs: Small_Buf(css_ast.Sub_Selector, 4) = ---
 	small_buf_init(&subs)
+	prev_was_nesting := false
 
 	for !at_eof(p) {
 		if (type_sel != nil || small_buf_len(&subs) > 0) && (.Preceding_Whitespace in p.cur_tok.flags) {
 			break
 		}
 
+		// CSS Nesting L1 + BEM compound nesting selectors: `&__bar`, `&_title`, `&--mod`, `&div`, `&*`, `&ns|el`.
+		if prev_was_nesting && (at(p, .Ident) || at(p, .Dashed_Ident) || at(p, .Star) || at(p, .Pipe)) {
+			glued_type := _parse_glued_nesting_type_selector(p)
+			if glued_type != nil {
+				small_buf_push(p, &subs, glued_type)
+				prev_was_nesting = false
+				continue
+			}
+		}
+
 		sub, ok := _parse_sub_selector(p, &comp_flags)
 		if !ok {
 			break
 		}
+		_, is_nest := sub.(^css_ast.Nesting_Selector)
+		prev_was_nesting = is_nest
 		small_buf_push(p, &subs, sub)
 	}
 
@@ -373,6 +386,30 @@ _parse_optional_type_selector :: proc(p: ^Parser) -> ^css_ast.Type_Selector {
 	}
 
 	return nil
+}
+
+// Parse a glued type/ident/dashed-ident selector immediately following `&` (`&__bar`, `&_title`, `&--mod`, `&div`, `&*`, `&ns|el`).
+@(private = "file", require_results)
+_parse_glued_nesting_type_selector :: proc(p: ^Parser) -> ^css_ast.Type_Selector {
+	if at(p, .Dashed_Ident) {
+		tok := p.cur_tok
+		name_span := css_syntax.token_span(tok)
+		flags: css_ast.Selector_Flags
+		if .Escaped in tok.flags {
+			flags += {.Escaped}
+		}
+		name_str := decode_ident(p, tok)
+		advance(p)
+		return alloc_node(p, css_ast.Type_Selector{
+			span      = name_span,
+			flags     = flags,
+			ns_span   = sp.SPAN_NONE,
+			name_span = name_span,
+			ns        = "",
+			name      = name_str,
+		}, .Type_Selector)
+	}
+	return _parse_optional_type_selector(p)
 }
 
 @(private = "file", require_results)

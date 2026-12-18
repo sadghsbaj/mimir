@@ -103,11 +103,26 @@ test_delim_hash_non_ascii_and_bom :: proc(t: ^testing.T) {
 	testing.expect_value(t, token_raw(&l, t2), "café")
 	testing.expect(t, css_syntax.token_has_non_ascii(t2), "expected .Has_Non_Ascii on café")
 
-	// U+00D7 (×) is NOT a CSS non-ASCII ident code point -> Delim with .Has_Non_Ascii.
+	// U+00D7 (×) and BMP emoji (☂, ✨) are valid CSS Syntax L3 CR non-ASCII ident code points (r >= 0x80).
 	t3 := next_token(&l)
-	testing.expect_value(t, t3.kind, css_syntax.Token_Kind.Delim)
+	testing.expect_value(t, t3.kind, css_syntax.Token_Kind.Ident)
 	testing.expect_value(t, token_raw(&l, t3), "×")
 	testing.expect(t, css_syntax.token_has_non_ascii(t3), "expected .Has_Non_Ascii on ×")
+
+	// BMP emoji in custom properties (`--☂-color`, `--✨-color`).
+	l_emoji: Lexer
+	init_string(&l_emoji, "--☂-color --✨-color --🥔-color")
+	defer destroy(&l_emoji)
+	e0 := next_token(&l_emoji)
+	testing.expect_value(t, e0.kind, css_syntax.Token_Kind.Dashed_Ident)
+	testing.expect_value(t, token_raw(&l_emoji, e0), "--☂-color")
+	testing.expect(t, css_syntax.token_has_non_ascii(e0))
+	e1 := next_token(&l_emoji)
+	testing.expect_value(t, e1.kind, css_syntax.Token_Kind.Dashed_Ident)
+	testing.expect_value(t, token_raw(&l_emoji, e1), "--✨-color")
+	e2 := next_token(&l_emoji)
+	testing.expect_value(t, e2.kind, css_syntax.Token_Kind.Dashed_Ident)
+	testing.expect_value(t, token_raw(&l_emoji, e2), "--🥔-color")
 }
 
 @(test)
@@ -475,7 +490,7 @@ test_unicode_range_context_and_relex :: proc(t: ^testing.T) {
 	_ = diag.bag_init(&bag)
 	defer diag.bag_destroy(&bag)
 
-	src := "U+0025-00FF, U+4??, u+10FFFF, U+1234567, U+00FF-0025, U+11????"
+	src := "U+0025-00FF, U+4??, u+10FFFF, U+1e1ee1-FFFFFF, U+1234567, U+00FF-0025, U+11???-2222, U+11-"
 	l: Lexer
 	init_string(&l, src, &bag)
 	defer destroy(&l)
@@ -506,6 +521,14 @@ test_unicode_range_context_and_relex :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, next_token_in(&l, .Unicode_Range).kind, css_syntax.Token_Kind.Comma)
 
+	// Syntactically valid 6-hex-digit range containing 'e' (`U+1e1ee1-FFFFFF`).
+	r2b := next_token_in(&l, .Unicode_Range)
+	testing.expect_value(t, r2b.kind, css_syntax.Token_Kind.Unicode_Range)
+	testing.expect_value(t, token_raw(&l, r2b), "U+1e1ee1-FFFFFF")
+	testing.expect_value(t, len(bag.items), 0)
+
+	testing.expect_value(t, next_token_in(&l, .Unicode_Range).kind, css_syntax.Token_Kind.Comma)
+
 	// Invalid: >6 hex digits.
 	r3 := next_token_in(&l, .Unicode_Range)
 	testing.expect_value(t, r3.kind, css_syntax.Token_Kind.Unicode_Range)
@@ -522,11 +545,19 @@ test_unicode_range_context_and_relex :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, next_token_in(&l, .Unicode_Range).kind, css_syntax.Token_Kind.Comma)
 
-	// Invalid: wildcard min > 0x10FFFF.
+	// Invalid: wildcard followed by range interval.
 	r5 := next_token_in(&l, .Unicode_Range)
 	testing.expect_value(t, r5.kind, css_syntax.Token_Kind.Unicode_Range)
 	testing.expect_value(t, len(bag.items), 3)
 	testing.expect_value(t, bag.items[2].code, css_syntax.DIAG_C_INVALID_UNICODE_RANGE)
+
+	testing.expect_value(t, next_token_in(&l, .Unicode_Range).kind, css_syntax.Token_Kind.Comma)
+
+	// Invalid: dangling '-' without end codepoint.
+	r6 := next_token_in(&l, .Unicode_Range)
+	testing.expect_value(t, r6.kind, css_syntax.Token_Kind.Unicode_Range)
+	testing.expect_value(t, len(bag.items), 4)
+	testing.expect_value(t, bag.items[3].code, css_syntax.DIAG_C_INVALID_UNICODE_RANGE)
 }
 
 @(test)
@@ -1087,7 +1118,7 @@ test_strings_comments_and_dialect_gates :: proc(t: ^testing.T) {
 		_ = diag.bag_init(&bag)
 		defer diag.bag_destroy(&bag)
 
-		src := "\"a\\\nb\" \"x\\\"y\" &QUOT;Tom & Jerry&quot; &#x27;ok&#x27; &#34;hi&#34; \"eof\\"
+		src := "\"a\\\nb\" \"x\\\"y\" &QUOT;Tom & Jerry&quot; &#x0027;ok&#0039; &#0034;hi&#X0022; \"eof\\"
 		opts := Lexer_Options{
 			source_opts = css_syntax.Css_Source_Options{dialects = {.Html_Quote_Entities}},
 		}

@@ -62,6 +62,7 @@ At_Rule_Kind :: enum u8 {
 	Keyframes,
 	Webkit_Keyframes,
 	Moz_Keyframes,
+	Ms_Keyframes,
 	O_Keyframes,
 	Counter_Style,
 	Font_Feature_Values,
@@ -139,6 +140,7 @@ At_Rule_Entry :: struct {
 AT_RULE_TABLE := [?]At_Rule_Entry{
 	{"-moz-document", .Moz_Document},
 	{"-moz-keyframes", .Moz_Keyframes},
+	{"-ms-keyframes", .Ms_Keyframes},
 	{"-ms-viewport", .Ms_Viewport},
 	{"-o-keyframes", .O_Keyframes},
 	{"-webkit-keyframes", .Webkit_Keyframes},

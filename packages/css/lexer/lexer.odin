@@ -710,30 +710,20 @@ _lex_unicode_range_token :: proc(
 		}
 
 		if q_count > 0 {
-			// Compute wildcard min/max range: hex_digits followed by q_count 0s..Fs.
-			if total_first <= 6 {
-				shift := u32(q_count * 4)
-				min_cp := start_val << shift
-				if min_cp > 0x10FFFF {
-					valid = false
-				}
-			}
-			// A wildcard unicode-range cannot be followed by '-<hex>'.
-			if pos + 1 < n && bytes[pos] == '-' {
-				if _, is_hex := _hex_digit_value(bytes[pos + 1]); is_hex || bytes[pos + 1] == '?' {
-					valid = false
-					pos += 1
-					for pos < n {
-						if _, is_h := _hex_digit_value(bytes[pos]); is_h || bytes[pos] == '?' {
-							pos += 1
-						} else {
-							break
-						}
+			// A wildcard unicode-range cannot be followed by '-' (`U+????-2222`, `U+????-`).
+			if pos < n && bytes[pos] == '-' {
+				valid = false
+				pos += 1
+				for pos < n {
+					if _, is_h := _hex_digit_value(bytes[pos]); is_h || bytes[pos] == '?' {
+						pos += 1
+					} else {
+						break
 					}
 				}
 			}
 		} else if pos < n && bytes[pos] == '-' {
-			// Explicit range form: U+start-end.
+			// Explicit range form: U+start-end (1..6 hex digits, no wildcards, start <= end).
 			if pos + 1 < n {
 				if _, next_hex := _hex_digit_value(bytes[pos + 1]); next_hex {
 					pos += 1
@@ -749,7 +739,17 @@ _lex_unicode_range_token :: proc(
 						end_hex_count += 1
 						pos += 1
 					}
-					if end_hex_count == 0 || end_hex_count > 6 || start_val > 0x10FFFF || end_val > 0x10FFFF || start_val > end_val {
+					if pos < n && bytes[pos] == '?' {
+						valid = false
+						for pos < n {
+							if _, is_h := _hex_digit_value(bytes[pos]); is_h || bytes[pos] == '?' {
+								pos += 1
+							} else {
+								break
+							}
+						}
+					}
+					if end_hex_count == 0 || end_hex_count > 6 || start_val > end_val {
 						valid = false
 					}
 				} else if bytes[pos + 1] == '?' {
@@ -758,11 +758,15 @@ _lex_unicode_range_token :: proc(
 					for pos < n && bytes[pos] == '?' {
 						pos += 1
 					}
+				} else {
+					// Dangling '-' immediately after hex codepoint (`U+11-;`).
+					valid = false
+					pos += 1
 				}
-			}
-		} else {
-			if start_val > 0x10FFFF {
+			} else {
+				// Dangling '-' at EOF (`U+11-`).
 				valid = false
+				pos += 1
 			}
 		}
 

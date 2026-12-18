@@ -353,7 +353,9 @@ test_at_rule_lookups_and_predicates :: proc(t: ^testing.T) {
 	testing.expect(t, at_rule_is_keyframes(.Keyframes))
 	testing.expect(t, at_rule_is_keyframes(.Webkit_Keyframes))
 	testing.expect(t, at_rule_is_keyframes(.Moz_Keyframes))
+	testing.expect(t, at_rule_is_keyframes(.Ms_Keyframes))
 	testing.expect(t, at_rule_is_keyframes(.O_Keyframes))
+	testing.expect_value(t, lookup_at_rule("-ms-keyframes"), At_Rule_Kind.Ms_Keyframes)
 	testing.expect(t, !at_rule_is_keyframes(.Media))
 
 	testing.expect(t, at_rule_is_page_margin(.Top_Left_Corner))

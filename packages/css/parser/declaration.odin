@@ -47,6 +47,29 @@ parse_declaration :: proc(
 
 	advance(p) // consume property name
 
+	// Tailwind v4 wildcard custom properties (`--*: initial;`, `--color-*: initial;`).
+	if is_custom && has_dialect(p, .Tailwind_V4) && at(p, .Star) && !(.Preceding_Whitespace in p.cur_tok.flags) {
+		star_tok := p.cur_tok
+		advance(p)
+		name_span = sp.merge(name_span, css_syntax.token_span(star_tok))
+		if .Name_Escaped in flags {
+			buf := make([]u8, len(name) + 1, p.alloc)
+			if len(buf) == len(name) + 1 {
+				copy(buf, name)
+				buf[len(name)] = '*'
+				name = string(buf)
+			} else {
+				handle_oom(p)
+			}
+		} else if p.sf != nil {
+			raw_start := name_span.start - p.base_offset
+			raw_end := name_span.end - p.base_offset
+			if raw_end <= u32(len(p.sf.text)) {
+				name = p.sf.text[raw_start:raw_end]
+			}
+		}
+	}
+
 	if !eat(p, .Colon) {
 		_ = emit_error(
 			p,

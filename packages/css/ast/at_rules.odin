@@ -366,15 +366,15 @@ Page_Rule :: struct {
 
 // One of the 16 `@page` margin box at-rules (`@top-left-corner` .. `@right-bottom`).
 Page_Margin_Rule :: struct {
-	span:         sp.Span,
-	id:           css_syntax.Node_Id,
-	margin_kind:  css_syntax.At_Rule_Kind,
-	flags:        At_Rule_Flags,
-	_pad:         u16,
-	name_span:    sp.Span,
-	block_span:   sp.Span,
-	name:         string,
-	declarations: []^Declaration,
+	span:        sp.Span,
+	id:          css_syntax.Node_Id,
+	margin_kind: css_syntax.At_Rule_Kind,
+	flags:       At_Rule_Flags,
+	_pad:        u16,
+	name_span:   sp.Span,
+	block_span:  sp.Span,
+	name:        string,
+	items:       []Block_Item,
 }
 
 Viewport_Rule :: struct {

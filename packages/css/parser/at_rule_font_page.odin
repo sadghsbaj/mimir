@@ -659,17 +659,87 @@ _parse_page_margin_rule :: proc(
 	}
 
 	flags += {.Has_Block}
-	decls, block_span := parse_declaration_only_block(p)
+	items, block_span := _parse_page_margin_block(p)
 
 	return alloc_node(p, css_ast.Page_Margin_Rule{
-		span         = end_span(p, start),
-		margin_kind  = margin_kind,
-		flags        = flags,
-		name_span    = name_span,
-		block_span   = block_span,
-		name         = name,
-		declarations = decls,
+		span        = end_span(p, start),
+		margin_kind = margin_kind,
+		flags       = flags,
+		name_span   = name_span,
+		block_span  = block_span,
+		name        = name,
+		items       = items,
 	}, .Page_Margin_Rule)
+}
+
+@(private = "file", require_results)
+_parse_page_margin_block :: proc(p: ^Parser) -> ([]css_ast.Block_Item, sp.Span) {
+	block_start := p.cur_tok.start
+	advance(p) // consume '{'
+
+	if !enter_depth(p) {
+		_ = recover_until_block_end(p)
+		_ = eat(p, .R_Curly)
+		return nil, end_span(p, block_start)
+	}
+	defer leave_depth(p)
+
+	items: Small_Buf(css_ast.Block_Item, 8) = ---
+	small_buf_init(&items)
+
+	for !at_eof(p) && !at(p, .R_Curly) && !p.fatal_error_set {
+		loop_start := p.cur_tok.start
+		if at(p, .Semicolon) {
+			stmt := alloc_node(p, css_ast.Empty_Stmt{span = cur_span(p)}, .Empty_Stmt)
+			advance(p)
+			small_buf_push(p, &items, stmt)
+			continue
+		}
+
+		if at(p, .At_Keyword) {
+			at_item := parse_at_rule(p)
+			if at_item != nil {
+				small_buf_push(p, &items, at_item)
+			}
+			continue
+		}
+
+		decl, ok := parse_declaration(p, allow_curly_stop = false)
+		if ok && decl != nil {
+			small_buf_push(p, &items, decl)
+		} else if !p.oom_hit && !p.fatal_error_set {
+			if !check_recovery_budget(p) {
+				break
+			}
+			diag_idx := emit_error(
+				p,
+				css_syntax.DIAG_C_INVALID_DECLARATION,
+				cur_span(p),
+				"invalid_page_margin_declaration",
+				found = css_syntax.token_kind_name(p.cur_tok.kind),
+			)
+			rec_span := recover_until_semicolon_or_block_end(p)
+			bad_span := sp.from_bounds(loop_start, max(loop_start, rec_span.end))
+			small_buf_push(p, &items, make_bogus_decl(p, bad_span, diag_idx))
+		}
+
+		if !at_eof(p) && !at(p, .R_Curly) && !p.fatal_error_set && p.cur_tok.start <= loop_start {
+			advance(p)
+		}
+	}
+
+	if !eat(p, .R_Curly) && !p.oom_hit && !p.fatal_error_set {
+		_ = emit_error(
+			p,
+			css_syntax.DIAG_C_UNCLOSED_BLOCK,
+			cur_span(p),
+			"unclosed_page_margin_block",
+			expected = "}",
+			found = css_syntax.token_kind_name(p.cur_tok.kind),
+		)
+	}
+
+	return small_buf_finish(p, &items), end_span(p, block_start)
 }
 
 // Parse `@viewport` / `@-ms-viewport { <declarations> }`.

@@ -654,7 +654,7 @@ test_at_rule_font_counter_color_page_and_viewport :: proc(t: ^testing.T) {
 	testing.expect(t, ok_pm1)
 	testing.expect(t, ok_pm2)
 	testing.expect_value(t, pm1.margin_kind, css_syntax.At_Rule_Kind.Top_Center)
-	testing.expect_value(t, len(pm1.declarations), 1)
+	testing.expect_value(t, len(pm1.items), 1)
 	testing.expect_value(t, pm2.margin_kind, css_syntax.At_Rule_Kind.Bottom_Right_Corner)
 
 	// 7: @-ms-viewport
@@ -875,7 +875,7 @@ test_at_rule_exhaustive_margins_ranges_and_tight_syntax :: proc(t: ^testing.T) {
 			pm, ok := item.(^css_ast.Page_Margin_Rule)
 			testing.expect(t, ok)
 			testing.expect(t, css_syntax.at_rule_is_page_margin(pm.margin_kind))
-			testing.expect_value(t, len(pm.declarations), 1)
+			testing.expect_value(t, len(pm.items), 1)
 		}
 	}
 

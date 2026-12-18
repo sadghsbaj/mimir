@@ -13,37 +13,10 @@ token_is_dashed_function :: #force_inline proc "contextless" (tok: css_syntax.To
 	return tok.kind == .Function && tok.aux == FUNC_AUX_DASHED
 }
 
-// Return true iff r is a CSS Syntax L3 non-ASCII ident code point.
+// Return true iff r is a CSS Syntax L3 CR non-ASCII ident code point (any code point >= U+0080).
 @(require_results)
-is_css_non_ascii_ident_rune :: proc "contextless" (r: rune) -> bool {
-	if r < 0x80 {
-		return false
-	}
-	if r >= 0x10000 {
-		return true
-	}
-	if r >= 0x3001 && r <= 0xD7FF {
-		return true
-	}
-	if r >= 0xC0 && r <= 0x1FFF {
-		return r != 0xD7 && r != 0xF7 && r != 0x37E
-	}
-	if r == 0xB7 || r == 0x200C || r == 0x200D || r == 0x203F || r == 0x2040 {
-		return true
-	}
-	if r >= 0x2070 && r <= 0x218F {
-		return true
-	}
-	if r >= 0x2C00 && r <= 0x2FEF {
-		return true
-	}
-	if r >= 0xF900 && r <= 0xFDCF {
-		return true
-	}
-	if r >= 0xFDF0 && r <= 0xFFFD {
-		return true
-	}
-	return false
+is_css_non_ascii_ident_rune :: #force_inline proc "contextless" (r: rune) -> bool {
+	return r >= 0x80
 }
 
 // Return true iff bytes[pos:] starts a valid CSS escape (CSS Syntax L3 §4.3.8: '\' not followed by newline).

@@ -734,7 +734,7 @@ _walk_children :: proc(node: Css_Node, v: ^Visitor, ctx: ^$C) {
 		_visit_block_items(n.items, v, ctx)
 
 	case ^Page_Margin_Rule:
-		_visit_declarations(n.declarations, v, ctx)
+		_visit_block_items(n.items, v, ctx)
 
 	case ^Viewport_Rule:
 		_visit_declarations(n.declarations, v, ctx)

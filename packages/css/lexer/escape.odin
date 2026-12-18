@@ -93,15 +93,27 @@ _trim_trailing_html_quote :: proc "contextless" (
 	start, end: int,
 	quote: u8,
 ) -> int {
-	// Match 5-byte (&#34;, &#39;) or 6-byte (&quot;, &apos;, &#x22;, &#x27;) closing entity.
-	if end - start >= 6 {
-		if q, elen, ok := match_html_quote_entity(bytes, u32(end - 6)); ok && elen == 6 && q == quote {
-			return end - 6
-		}
+	if end - start < 5 || bytes[end - 1] != ';' {
+		return end
 	}
-	if end - start >= 5 {
-		if q, elen, ok := match_html_quote_entity(bytes, u32(end - 5)); ok && elen == 5 && q == quote {
-			return end - 5
+	// Scan backward from ';' to locate '&' (handles &quot;, &apos;, &#34;, &#0034;, &#X0022;, etc.).
+	amp := end - 2
+	for amp >= start && bytes[amp] != '&' {
+		b := bytes[amp]
+		if b == ';' || b == '"' || b == '\'' || b == '\\' {
+			return end
+		}
+		amp -= 1
+	}
+	if amp >= start && bytes[amp] == '&' {
+		if q, elen, ok := match_html_quote_entity(bytes, u32(amp)); ok && amp + int(elen) == end && q == quote {
+			bsl_count := 0
+			for j := amp - 1; j >= start && bytes[j] == '\\'; j -= 1 {
+				bsl_count += 1
+			}
+			if (bsl_count & 1) == 0 {
+				return amp
+			}
 		}
 	}
 	return end

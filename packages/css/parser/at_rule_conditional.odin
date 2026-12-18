@@ -589,6 +589,19 @@ _parse_container_query_in_parens :: proc(p: ^Parser) -> css_ast.Container_Condit
 	vals := parse_component_value_list(p, {.R_Paren, .Semicolon, .R_Curly}, stop_at_curly = true)
 	_ = expect(p, .R_Paren)
 
+	if len(vals) > 0 {
+		last_v := vals[len(vals) - 1]
+		first_v := vals[0]
+		if _cv_is_query_operator(last_v) || _cv_is_query_operator(first_v) {
+			_ = emit_error(
+				p,
+				css_syntax.DIAG_C_INVALID_CONTAINER_QUERY,
+				last_v.span if _cv_is_query_operator(last_v) else first_v.span,
+				"missing_container_query_value",
+			)
+		}
+	}
+
 	feat, feat_span := _extract_size_feature(p, vals)
 	return alloc_node(p, css_ast.Container_Size_Query{
 		span         = end_span(p, l_start),
@@ -659,6 +672,21 @@ _parse_container_query_fn :: proc(p: ^Parser) -> css_ast.Container_Condition {
 		advance(p) // consume `scroll-state(`
 		vals := parse_component_value_list(p, {.R_Paren, .Semicolon, .R_Curly}, stop_at_curly = true)
 		_ = expect(p, .R_Paren)
+		if len(vals) > 0 {
+			last_v := vals[len(vals) - 1]
+			if _cv_is_query_operator(last_v) ||
+				(last_v.kind == .Ident &&
+					(css_syntax.ascii_ieq(component_value_ident_text(p, last_v), "and") ||
+						css_syntax.ascii_ieq(component_value_ident_text(p, last_v), "or") ||
+						css_syntax.ascii_ieq(component_value_ident_text(p, last_v), "not"))) {
+				_ = emit_error(
+					p,
+					css_syntax.DIAG_C_INVALID_CONTAINER_QUERY,
+					last_v.span,
+					"missing_scroll_state_operand",
+				)
+			}
+		}
 		feat, feat_span := _extract_leading_feature(p, vals)
 		return alloc_node(p, css_ast.Container_Scroll_State_Query{
 			span         = end_span(p, start),
@@ -1012,6 +1040,8 @@ parse_document_rule :: proc(
 			"expected_document_matcher",
 			found = css_syntax.token_kind_name(p.cur_tok.kind),
 		)
+	} else {
+		_validate_document_prelude(p, prelude)
 	}
 
 	if !at(p, .L_Curly) {
@@ -1038,4 +1068,63 @@ parse_document_rule :: proc(
 		prelude      = prelude,
 		items        = items,
 	}, .Document_Rule)
+}
+
+@(private = "file", require_results)
+_cv_is_query_operator :: #force_inline proc "contextless" (cv: css_ast.Component_Value) -> bool {
+	if cv.kind != .Delim {
+		return false
+	}
+	tk := css_syntax.Token_Kind(cv.aux)
+	return tk == .Colon || css_syntax.kind_is_comparison_op(tk)
+}
+
+@(private = "file")
+_validate_document_prelude :: proc(p: ^Parser, prelude: []css_ast.Component_Value) {
+	expect_matcher := true
+	for cv in prelude {
+		if expect_matcher {
+			valid := false
+			if cv.kind == .Url {
+				valid = true
+			} else if cv.kind == .Function && cv.payload.func != nil {
+				fn_name := cv.payload.func.name
+				valid =
+					css_syntax.ascii_ieq(fn_name, "url") ||
+					css_syntax.ascii_ieq(fn_name, "url-prefix") ||
+					css_syntax.ascii_ieq(fn_name, "domain") ||
+					css_syntax.ascii_ieq(fn_name, "media-document") ||
+					css_syntax.ascii_ieq(fn_name, "regexp")
+			}
+			if !valid {
+				_ = emit_error(
+					p,
+					css_syntax.DIAG_C_INVALID_AT_RULE,
+					cv.span,
+					"invalid_document_matcher",
+				)
+				return
+			}
+			expect_matcher = false
+		} else {
+			if cv.kind != .Delim || css_syntax.Token_Kind(cv.aux) != .Comma {
+				_ = emit_error(
+					p,
+					css_syntax.DIAG_C_INVALID_AT_RULE,
+					cv.span,
+					"expected_document_matcher_comma",
+				)
+				return
+			}
+			expect_matcher = true
+		}
+	}
+	if expect_matcher {
+		_ = emit_error(
+			p,
+			css_syntax.DIAG_C_INVALID_AT_RULE,
+			prelude[len(prelude) - 1].span,
+			"trailing_comma_in_document_rule",
+		)
+	}
 }

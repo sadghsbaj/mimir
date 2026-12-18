@@ -238,6 +238,7 @@ Block_Item :: union {
 
 // Simple selector attached inside Compound_Selector.sub_selectors.
 Sub_Selector :: union {
+	^Type_Selector,
 	^Id_Selector,
 	^Class_Selector,
 	^Attr_Selector,

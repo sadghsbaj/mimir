@@ -310,6 +310,8 @@ block_item_to_node :: proc "contextless" (item: Block_Item) -> Css_Node {
 @(require_results)
 sub_selector_to_node :: proc "contextless" (sub: Sub_Selector) -> Css_Node {
 	switch v in sub {
+	case ^Type_Selector:
+		return v if v != nil else nil
 	case ^Id_Selector:
 		return v if v != nil else nil
 	case ^Class_Selector:

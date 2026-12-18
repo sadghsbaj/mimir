@@ -749,7 +749,8 @@ _walk_css_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: css_a
 		_visit_block_items(w, frame, n.items)
 
 	case ^css_ast.Page_Margin_Rule:
-		_visit_declarations(w, frame, n.declarations)
+		_enter_block_body(w, frame, n.block_span)
+		_visit_block_items(w, frame, n.items)
 
 	case ^css_ast.Viewport_Rule:
 		_visit_declarations(w, frame, n.declarations)
