@@ -484,3 +484,333 @@ test_strict_diagnostics :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, mem.Allocator_Error.None)
 	testing.expect(t, strings.contains(html, "unclosed := true"))
 }
+
+// =============================================================================
+// 5. Red-Team Audit Hardening Regression Tests
+// =============================================================================
+
+@(test)
+test_redteam_dangling_openers_bottom_dos :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	buf_a := make_test_arena(t)
+	defer arena.destroy(&buf_a)
+	ba := arena.allocator(&buf_a)
+
+	// M unmatched `*a ` followed by M `*a b_ a* `:
+	// Previously triggered O(M^2) DoS when `openers_bottom` held a raw pointer to an unlinked entry.
+	M :: 1000
+	sb, _ := strings.builder_make_len_cap(0, M * 16, ba)
+	for _ in 0 ..< M {
+		strings.write_string(&sb, "*a ")
+	}
+	for _ in 0 ..< M {
+		strings.write_string(&sb, "*a b_ a* ")
+	}
+	input := strings.to_string(sb)
+
+	start := time.tick_now()
+	res := parse_string(&a, input)
+	elapsed := time.tick_since(start)
+
+	testing.expect(t, res.doc != nil && !res.oom_hit)
+	limit := 50 * time.Millisecond when (.Address in ODIN_SANITIZER_FLAGS) else 5 * time.Millisecond
+	testing.expectf(t, elapsed < limit, "dangling openers_bottom regression: took %v (limit %v)", elapsed, limit)
+
+	// Verify all M matched emphasis spans actually parsed as Emphasis nodes.
+	em_count := 0
+	pnode, p_ok := res.doc.blocks[0].(^Paragraph)
+	testing.expect_value(t, p_ok, true)
+	for inl in pnode.inlines {
+		if _, is_em := inl.(^Emphasis); is_em {
+			em_count += 1
+		}
+	}
+	testing.expect_value(t, em_count, M)
+}
+
+@(test)
+test_redteam_bracket_deactivation_dos :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	buf_a := make_test_arena(t)
+	defer arena.destroy(&buf_a)
+	ba := arena.allocator(&buf_a)
+
+	M :: 2000
+	limit := 50 * time.Millisecond when (.Address in ODIN_SANITIZER_FLAGS) else 5 * time.Millisecond
+
+	// Case 1: M unmatched `[` + M `[a](u)` (link deactivation stops at first already-inactive bracket).
+	{
+		sb, _ := strings.builder_make_len_cap(0, M * 8, ba)
+		for _ in 0 ..< M {
+			strings.write_byte(&sb, '[')
+		}
+		for _ in 0 ..< M {
+			strings.write_string(&sb, "[a](u)")
+		}
+		input := strings.to_string(sb)
+
+		arena.reset(&a)
+		start := time.tick_now()
+		res := parse_string(&a, input)
+		elapsed := time.tick_since(start)
+
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		testing.expectf(t, elapsed < limit, "bracket deactivation DoS regression: took %v (limit %v)", elapsed, limit)
+
+		links, lerr := find_links(res.doc, arena.allocator(&a))
+		testing.expect_value(t, lerr, mem.Allocator_Error.None)
+		testing.expect_value(t, len(links), M)
+	}
+
+	// Case 2: M unmatched `![` + M `[a](u)` (zero active link brackets skips scanning image brackets).
+	{
+		sb, _ := strings.builder_make_len_cap(0, M * 9, ba)
+		for _ in 0 ..< M {
+			strings.write_string(&sb, "![")
+		}
+		for _ in 0 ..< M {
+			strings.write_string(&sb, "[a](u)")
+		}
+		input := strings.to_string(sb)
+
+		arena.reset(&a)
+		start := time.tick_now()
+		res := parse_string(&a, input)
+		elapsed := time.tick_since(start)
+
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		testing.expectf(t, elapsed < limit, "image-bracket scan DoS regression: took %v (limit %v)", elapsed, limit)
+
+		links, lerr := find_links(res.doc, arena.allocator(&a))
+		testing.expect_value(t, lerr, mem.Allocator_Error.None)
+		testing.expect_value(t, len(links), M)
+	}
+}
+
+@(test)
+test_redteam_deep_nesting_and_max_depth_clamp :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	buf_a := make_test_arena(t)
+	defer arena.destroy(&buf_a)
+	ba := arena.allocator(&buf_a)
+
+	// 1. 2,000 levels of nested emphasis `*a *a ... a* a*` -> parse + render_html + walk cleanly (zero SIGSEGV).
+	{
+		DEPTH :: 2000
+		sb, _ := strings.builder_make_len_cap(0, DEPTH * 8, ba)
+		for _ in 0 ..< DEPTH {
+			strings.write_string(&sb, "*a ")
+		}
+		strings.write_byte(&sb, 'x')
+		for _ in 0 ..< DEPTH {
+			strings.write_string(&sb, " a*")
+		}
+
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+		res := parse_string(&a, strings.to_string(sb), &bag, MD_OPTIONS_GFM)
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+
+		html, herr := render_html(res.doc, arena.allocator(&a))
+		testing.expect_value(t, herr, mem.Allocator_Error.None)
+		testing.expect(t, strings.contains(html, "<em>"))
+
+		plain, perr := extract_plain_text(res.doc, arena.allocator(&a))
+		testing.expect_value(t, perr, mem.Allocator_Error.None)
+		testing.expect(t, len(plain) > 0)
+	}
+
+	// 2. 2,000 levels of nested images `![![...](x)](x)` -> parse + render_html (render_alt_text) cleanly.
+	{
+		DEPTH :: 2000
+		sb, _ := strings.builder_make_len_cap(0, DEPTH * 7, ba)
+		for _ in 0 ..< DEPTH {
+			strings.write_string(&sb, "![")
+		}
+		strings.write_string(&sb, "alt")
+		for _ in 0 ..< DEPTH {
+			strings.write_string(&sb, "](x)")
+		}
+
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+		res := parse_string(&a, strings.to_string(sb), &bag, MD_OPTIONS_GFM)
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+
+		html, herr := render_html(res.doc, arena.allocator(&a))
+		testing.expect_value(t, herr, mem.Allocator_Error.None)
+		testing.expect(t, strings.contains(html, "<img src=\"x\""))
+	}
+
+	// 3. Caller passes opts.max_depth = 100_000 -> clamped safely to MAX_HARD_DEPTH without stack overflow.
+	{
+		DEPTH :: 2000
+		sb, _ := strings.builder_make_len_cap(0, DEPTH * 2 + 8, ba)
+		for _ in 0 ..< DEPTH {
+			strings.write_string(&sb, "> ")
+		}
+		strings.write_string(&sb, "deep\n")
+
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+		res := parse_string(&a, strings.to_string(sb), &bag, Parse_Options{max_depth = 100_000})
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+
+		has_depth_diag := false
+		for d in bag.items {
+			if d.code == DIAG_M_MD_DEPTH_LIMIT {
+				has_depth_diag = true
+				break
+			}
+		}
+		testing.expect_value(t, has_depth_diag, true)
+
+		html, herr := render_html(res.doc, arena.allocator(&a))
+		testing.expect_value(t, herr, mem.Allocator_Error.None)
+		testing.expect(t, strings.contains(html, "<blockquote>"))
+
+		v := Visitor{max_depth = 100_000}
+		walk_document(res.doc, &v)
+	}
+}
+
+@(test)
+test_redteam_html_guard_and_lazy_containers :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	// 1. Unclosed quoted attribute in `<a b="<c>` MUST NOT suppress valid inline HTML `<c>`.
+	{
+		res := parse_string(&a, "<a b=\"<c>\n")
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		html, err := render_html(res.doc, arena.allocator(&a))
+		testing.expect_value(t, err, mem.Allocator_Error.None)
+		testing.expect_value(t, html, "<p>&lt;a b=&quot;<c></p>\n")
+	}
+
+	// Single-quote variant `<a b='<c>` and mixed `<a b="<c d='x'>`.
+	{
+		res1 := parse_string(&a, "<a b='<c>\n")
+		html1, err1 := render_html(res1.doc, arena.allocator(&a))
+		testing.expect_value(t, err1, mem.Allocator_Error.None)
+		testing.expect_value(t, html1, "<p>&lt;a b='<c></p>\n")
+
+		res2 := parse_string(&a, "<a b=\"<c d='x'>\n")
+		html2, err2 := render_html(res2.doc, arena.allocator(&a))
+		testing.expect_value(t, err2, mem.Allocator_Error.None)
+		testing.expect_value(t, html2, "<p>&lt;a b=&quot;<c d='x'></p>\n")
+	}
+
+	// 2. Stale `maybe_lazy` cleared on container opening: `foo\n>     code` -> indented code inside blockquote.
+	{
+		res := parse_string(&a, "foo\n>     code\n")
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		html, err := render_html(res.doc, arena.allocator(&a))
+		testing.expect_value(t, err, mem.Allocator_Error.None)
+		testing.expect_value(t, html, "<p>foo</p>\n<blockquote>\n<pre><code>code\n</code></pre>\n</blockquote>\n")
+	}
+
+	// Type-7 HTML block inside container interrupting paragraph: `foo\n> <span>`.
+	{
+		res := parse_string(&a, "foo\n> <span>\n")
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		html, err := render_html(res.doc, arena.allocator(&a))
+		testing.expect_value(t, err, mem.Allocator_Error.None)
+		testing.expect_value(t, html, "<p>foo</p>\n<blockquote>\n<span>\n</blockquote>\n")
+	}
+
+	// List item container interrupting paragraph: `foo\n-     code` and `foo\n1.     code`.
+	{
+		res_ul := parse_string(&a, "foo\n-     code\n")
+		html_ul, err_ul := render_html(res_ul.doc, arena.allocator(&a))
+		testing.expect_value(t, err_ul, mem.Allocator_Error.None)
+		testing.expect_value(t, html_ul, "<p>foo</p>\n<ul>\n<li>\n<pre><code>code\n</code></pre>\n</li>\n</ul>\n")
+
+		res_ol := parse_string(&a, "foo\n1.     code\n")
+		html_ol, err_ol := render_html(res_ol.doc, arena.allocator(&a))
+		testing.expect_value(t, err_ol, mem.Allocator_Error.None)
+		testing.expect_value(t, html_ol, "<p>foo</p>\n<ol>\n<li>\n<pre><code>code\n</code></pre>\n</li>\n</ol>\n")
+	}
+}
+
+@(test)
+test_redteam_contiguous_code_bounds_and_entities :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	// 1. Fenced code block immediately following a paragraph MUST retain body_contiguous == true.
+	{
+		src := "paragraph line\n```odin\nx := 1\n```\n"
+		res := parse_string(&a, src)
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		testing.expect_value(t, len(res.doc.blocks), 2)
+		cb, ok := res.doc.blocks[1].(^Code_Block)
+		testing.expect_value(t, ok, true)
+		testing.expect_value(t, cb.body_contiguous, true)
+		testing.expect_value(t, cb.body, "x := 1\n")
+		testing.expect_value(t, src[cb.body_span.start:cb.body_span.end], "x := 1\n")
+	}
+
+	// 2. Checked u32 span bounds at parse() entry: base_offset + len(src) > max(u32) - 1 rejected cleanly.
+	{
+		bag := make_test_bag(t, &a)
+		bad_sf := source.Source_File{
+			text = "hello world",
+			path = "overflow.md",
+			desc = source.Source_Descriptor{base_offset = max(u32) - 5},
+			id   = sp.SOURCE_ID_FIRST,
+		}
+		res := parse(&a, &bad_sf, &bag)
+		testing.expect_value(t, res.doc, (^Document)(nil))
+		testing.expect_value(t, res.has_errors, true)
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expect(t, len(bag.items) > 0)
+		testing.expect_value(t, bag.items[0].code, DIAG_M_MD_FILE_TOO_LARGE)
+	}
+
+	// 3. Negative rune does not wrap around in is_unicode_whitespace.
+	testing.expect_value(t, is_unicode_whitespace(rune(-1)), false)
+	testing.expect_value(t, is_unicode_whitespace(rune(-224)), false) // -224 & 0xFF == 0x20 (' ')
+
+	// 4. Expanding HTML5 entities (`&nGt;` 5 -> 6 UTF-8 bytes) in unescape_and_resolve_entities.
+	{
+		unesc, oom := unescape_and_resolve_entities(&a, "&nGt;&nGt;&nGt;&nGt;")
+		testing.expect_value(t, oom, false)
+		testing.expect_value(t, unesc, "\u226B\u20D2\u226B\u20D2\u226B\u20D2\u226B\u20D2")
+	}
+
+	// 5. decode_entity_at propagates OOM explicitly on exhausted arena instead of silently returning !ok.
+	{
+		tiny: arena.Arena
+		init_err := arena.init(&tiny, arena.Arena_Options{
+			mode         = .Static_VM,
+			reserve_size = 4096,
+			commit_size  = 4096,
+		})
+		testing.expect_value(t, init_err, nil)
+		defer arena.destroy(&tiny)
+
+		// Exhaust the static page completely so even a 1-byte allocation fails.
+		for {
+			_, aerr := arena.alloc_slice(&tiny, u8, 64)
+			if aerr != nil {
+				break
+			}
+		}
+		for {
+			_, aerr := arena.alloc_slice(&tiny, u8, 1)
+			if aerr != nil {
+				break
+			}
+		}
+		_, _, ok, oom := decode_entity_at(&tiny, "&#65;", 0)
+		testing.expect_value(t, ok, false)
+		testing.expect_value(t, oom, true)
+	}
+}

@@ -11,10 +11,11 @@ import sp "mimir:span"
 
 @(private = "file")
 Inline_Item :: struct {
-	prev:          ^Inline_Item,
-	next:          ^Inline_Item,
-	node:          Inline_Node,
-	is_raw_text:   bool, // true only for literal unescaped text (used for hard-break trailing spaces)
+	prev:        ^Inline_Item,
+	next:        ^Inline_Item,
+	node:        Inline_Node,
+	depth:       u16,
+	is_raw_text: bool, // true only for literal unescaped text (used for hard-break trailing spaces)
 }
 
 @(private = "file")
@@ -23,7 +24,8 @@ Delim_Entry :: struct {
 	next:       ^Delim_Entry,
 	item:       ^Inline_Item,
 	text_node:  ^Text,
-	delim_char: u8, // '*' or '_'
+	seq:        u32,
+	delim_char: u8, // '*', '_', or '~'
 	count:      u32,
 	orig_count: u32,
 	can_open:   bool,
@@ -45,12 +47,13 @@ Bracket_Entry :: struct {
 // High-water failure guard preventing O(N^2) rescanning on unclosed inline HTML constructs.
 @(private = "file")
 Html_Scan_Guard :: struct {
-	comment:     int,
-	cdata:       int,
-	declaration: int,
-	processing:  int,
-	open_tag:    int,
-	close_tag:   int,
+	comment:       int,
+	cdata:         int,
+	declaration:   int,
+	processing:    int,
+	failed_dquote: int,
+	failed_squote: int,
+	close_tag:     int,
 }
 
 @(private = "file")
@@ -67,6 +70,8 @@ Inline_Parser :: struct {
 	tail:                  ^Inline_Item,
 	delim_top:             ^Delim_Entry,
 	bracket_top:           ^Bracket_Entry,
+	next_delim_seq:        u32,
+	active_link_brackets:  u32,
 
 	html_guard:            Html_Scan_Guard,
 	// failed_backtick[k] == true means no closing run of exact length k exists after its last check.
@@ -544,20 +549,22 @@ normalize_code_span :: proc(a: ^arena.Arena, raw: string) -> (res: string, oom: 
 		return "", false
 	}
 
-	// Check whether raw contains '\n', '\r', or '\x00'.
-	has_nl_or_nul := false
+	// Check whether raw contains '\n', '\r', or '\x00' and count NUL bytes for exact sizing.
+	has_nl := false
+	nul_count := 0
 	for i in 0 ..< len(raw) {
 		b := raw[i]
-		if b == '\n' || b == '\r' || b == 0 {
-			has_nl_or_nul = true
-			break
+		if b == '\n' || b == '\r' {
+			has_nl = true
+		} else if b == 0 {
+			nul_count += 1
 		}
 	}
 
 	s := raw
-	if has_nl_or_nul {
-		// Worst case: NUL -> 3 bytes U+FFFD.
-		buf, err := arena.alloc_slice(a, u8, len(raw) * 3)
+	if has_nl || nul_count > 0 {
+		// Exact upper bound: each NUL expands 1 -> 3 bytes U+FFFD (+2 bytes); CR/LF -> 1 byte space.
+		buf, err := arena.alloc_slice(a, u8, len(raw) + nul_count * 2)
 		if err != nil {
 			return "", true
 		}
@@ -687,10 +694,12 @@ parse_delim_run :: proc(ip: ^Inline_Parser, delim: u8) {
 	}
 
 	if can_open || can_close {
+		ip.next_delim_seq += 1
 		entry, derr := arena.alloc_clone(ip.p.a, Delim_Entry{
 			prev       = ip.delim_top,
 			item       = item,
 			text_node  = text_node,
+			seq        = ip.next_delim_seq,
 			delim_char = delim,
 			count      = u32(count),
 			orig_count = u32(count),
@@ -756,15 +765,18 @@ process_emphasis :: proc(ip: ^Inline_Parser, stack_bottom: ^Delim_Entry) {
 		closer = closer.prev
 	}
 
-	// O(N) bottom pointers indexed by [delim_idx (*=0, _=1, ~=2, ~~=3)][closer.orig_count % 3][closer.can_open ? 1 : 0].
-	openers_bottom: [4][3][2]^Delim_Entry
+	// O(N) bottom sequence numbers indexed by [delim_idx (*=0, _=1, ~=2, ~~=3)][closer.orig_count % 3][closer.can_open ? 1 : 0].
+	// Storing monotonic seq numbers instead of raw ^Delim_Entry pointers remains valid even when entries are unlinked!
+	stack_bottom_seq := stack_bottom.seq if stack_bottom != nil else u32(0)
+	openers_bottom: [4][3][2]u32
 	for c in 0 ..< 4 {
 		for m in 0 ..< 3 {
 			for o in 0 ..< 2 {
-				openers_bottom[c][m][o] = stack_bottom
+				openers_bottom[c][m][o] = stack_bottom_seq
 			}
 		}
 	}
+	max_inline_depth := u16(min(ip.p.max_depth, MAX_HARD_DEPTH))
 
 	for closer != nil && !ip.p.oom_hit {
 		if !closer.can_close {
@@ -789,7 +801,7 @@ process_emphasis :: proc(ip: ^Inline_Parser, stack_bottom: ^Delim_Entry) {
 		// Search backwards for matching opener.
 		opener := closer.prev
 		opener_found := false
-		for opener != nil && opener != stack_bottom && opener != bottom {
+		for opener != nil && opener != stack_bottom && opener.seq > bottom {
 			if opener.can_open && opener.delim_char == closer.delim_char {
 				if closer.delim_char == '~' {
 					// GFM §6.5: strikethrough requires exact matching tilde run length (1 or 2).
@@ -814,7 +826,10 @@ process_emphasis :: proc(ip: ^Inline_Parser, stack_bottom: ^Delim_Entry) {
 
 		if !opener_found {
 			// Record lower bound so future closers of the same class skip scanning past here (O(N) guarantee!).
-			openers_bottom[c_idx][m_idx][o_idx] = closer.prev
+			prev_seq := closer.prev.seq if closer.prev != nil else stack_bottom_seq
+			if prev_seq > openers_bottom[c_idx][m_idx][o_idx] {
+				openers_bottom[c_idx][m_idx][o_idx] = prev_seq
+			}
 			if !closer.can_open {
 				next_c := closer.next
 				remove_delim(ip, closer)
@@ -822,6 +837,32 @@ process_emphasis :: proc(ip: ^Inline_Parser, stack_bottom: ^Delim_Entry) {
 			} else {
 				closer = closer.next
 			}
+			continue
+		}
+
+		// Guard inline AST nesting depth so pathological nested emphasis cannot overflow stacks downstream.
+		inner_max_depth: u16 = 0
+		for it := opener.item.next; it != nil && it != closer.item; it = it.next {
+			if it.depth > inner_max_depth {
+				inner_max_depth = it.depth
+				if inner_max_depth >= max_inline_depth {
+					break
+				}
+			}
+		}
+		if inner_max_depth >= max_inline_depth {
+			emit_depth_limit(ip.p, ip.base_local + u32(ip.pos))
+			opener.item.depth = max_inline_depth
+			closer.item.depth = max_inline_depth
+			for d := opener.next; d != nil && d != closer; {
+				dn := d.next
+				remove_delim(ip, d)
+				d = dn
+			}
+			next_c := closer.next
+			remove_delim(ip, opener)
+			remove_delim(ip, closer)
+			closer = next_c
 			continue
 		}
 
@@ -909,9 +950,10 @@ process_emphasis :: proc(ip: ^Inline_Parser, stack_bottom: ^Delim_Entry) {
 
 		// Replace range (opener.item.next ..< closer.item) with a single Inline_Item holding emph_node!
 		emph_item, ierr := arena.alloc_clone(ip.p.a, Inline_Item{
-			prev = opener.item,
-			next = closer.item,
-			node = emph_node,
+			prev  = opener.item,
+			next  = closer.item,
+			node  = emph_node,
+			depth = inner_max_depth + 1,
 		})
 		if ierr != nil {
 			parser_emit_oom(ip.p)
@@ -1042,6 +1084,9 @@ parse_open_bracket :: proc(ip: ^Inline_Parser, is_image: bool) {
 		return
 	}
 	ip.bracket_top = br
+	if !is_image {
+		ip.active_link_brackets += 1
+	}
 	ip.pos = end
 }
 
@@ -1229,6 +1274,9 @@ parse_close_bracket :: proc(ip: ^Inline_Parser) {
 
 	// Pop opener from bracket stack.
 	ip.bracket_top = opener.prev
+	if !opener.is_image && ip.active_link_brackets > 0 {
+		ip.active_link_brackets -= 1
+	}
 
 	if !matched {
 		emit_text(ip, "]", close_pos, close_pos + 1, is_raw = false)
@@ -1240,6 +1288,25 @@ parse_close_bracket :: proc(ip: ^Inline_Parser) {
 	// Process emphasis strictly inside this link/image.
 	process_emphasis(ip, opener.prev_delim)
 	if ip.p.oom_hit {
+		return
+	}
+
+	// Guard combined inline AST nesting depth (e.g., nested emphasis + images).
+	max_inline_depth := u16(min(ip.p.max_depth, MAX_HARD_DEPTH))
+	inner_max_depth: u16 = 0
+	for it := opener.item.next; it != nil; it = it.next {
+		if it.depth > inner_max_depth {
+			inner_max_depth = it.depth
+			if inner_max_depth >= max_inline_depth {
+				break
+			}
+		}
+	}
+	if inner_max_depth >= max_inline_depth {
+		emit_depth_limit(ip.p, ip.base_local + u32(opener.src_start))
+		opener.item.depth = max_inline_depth
+		emit_text(ip, "]", close_pos, close_pos + 1, is_raw = false)
+		ip.pos += 1
 		return
 	}
 
@@ -1292,15 +1359,23 @@ parse_close_bracket :: proc(ip: ^Inline_Parser) {
 		node = lnk
 
 		// CommonMark §6.3: Links may NOT contain other links! Deactivate all earlier non-image brackets.
-		for br := ip.bracket_top; br != nil; br = br.prev {
-			if !br.is_image {
-				br.active = false
+		// Stop on the first already-inactive non-image bracket (or when none remain active) for strict O(N).
+		if ip.active_link_brackets > 0 {
+			for br := ip.bracket_top; br != nil && ip.active_link_brackets > 0; br = br.prev {
+				if !br.is_image {
+					if !br.active {
+						break
+					}
+					br.active = false
+					ip.active_link_brackets -= 1
+				}
 			}
 		}
 	}
 
 	// Replace opener.item with the new Link/Image node and truncate tail to opener.item.
 	opener.item.node = node
+	opener.item.depth = inner_max_depth + 1
 	opener.item.is_raw_text = false
 	opener.item.next = nil
 	ip.tail = opener.item
@@ -1683,9 +1758,6 @@ scan_inline_html :: proc "contextless" (
 
 	// 4. Open Tag: `<tagname (ws attr)* ws? /?>`
 	if is_ascii_alpha(b1) {
-		if start + 1 < guard.open_tag {
-			return 0, false
-		}
 		i := start + 2
 		for i < n && (is_ascii_alnum(s[i]) || s[i] == '-') {
 			i += 1
@@ -1694,7 +1766,6 @@ scan_inline_html :: proc "contextless" (
 			ws_start := i
 			i, _ = skip_optional_ws_one_eol(s, i)
 			if i >= n {
-				guard.open_tag = n
 				return 0, false
 			}
 			if s[i] == '>' {
@@ -1725,15 +1796,27 @@ scan_inline_html :: proc "contextless" (
 				i += 1
 				i, _ = skip_optional_ws_one_eol(s, i)
 				if i >= n {
-					guard.open_tag = n
 					return 0, false
 				}
 				q := s[i]
 				if q == '\'' || q == '"' {
 					i += 1
+					if q == '"' {
+						if i < guard.failed_dquote {
+							return 0, false
+						}
+					} else {
+						if i < guard.failed_squote {
+							return 0, false
+						}
+					}
 					close_q := simd_find_byte(s, i, n, q)
 					if close_q >= n {
-						guard.open_tag = n
+						if q == '"' {
+							guard.failed_dquote = n
+						} else {
+							guard.failed_squote = n
+						}
 						return 0, false
 					}
 					i = close_q + 1
@@ -1755,7 +1838,6 @@ scan_inline_html :: proc "contextless" (
 				i = save
 			}
 		}
-		guard.open_tag = n
 		return 0, false
 	}
 
@@ -1769,11 +1851,12 @@ scan_inline_html :: proc "contextless" (
 @(private = "file")
 parse_entity :: proc(ip: ^Inline_Parser) {
 	start := ip.pos
-	decoded, consumed, ok := decode_entity_at(ip.p.a, ip.src, start)
+	decoded, consumed, ok, oom := decode_entity_at(ip.p.a, ip.src, start)
+	if oom {
+		parser_emit_oom(ip.p)
+		return
+	}
 	if !ok {
-		if ip.p.oom_hit {
-			return
-		}
 		emit_text(ip, "&", start, start + 1, is_raw = true)
 		ip.pos += 1
 		return
@@ -1783,8 +1866,7 @@ parse_entity :: proc(ip: ^Inline_Parser) {
 }
 
 // Decode a character reference starting at `s[start] == '&'`.
-// Returns (decoded_utf8_string, bytes_consumed, ok).
-// If `a` is needed to allocate numeric UTF-8 bytes and OOMs, sets nothing and returns ("", 0, false).
+// Returns (decoded_utf8_string, bytes_consumed, ok, oom).
 @(private, require_results)
 decode_entity_at :: proc(
 	a: ^arena.Arena,
@@ -1794,17 +1876,18 @@ decode_entity_at :: proc(
 	decoded: string,
 	consumed: int,
 	ok: bool,
+	oom: bool,
 ) {
 	n := len(s)
 	if start + 2 >= n || s[start] != '&' {
-		return "", 0, false
+		return "", 0, false, false
 	}
 
 	// Numeric character reference: `&#...;` or `&#x...;` / `&#X...;`
 	if s[start + 1] == '#' {
 		i := start + 2
 		if i >= n {
-			return "", 0, false
+			return "", 0, false, false
 		}
 		val: u32 = 0
 		if s[i] == 'x' || s[i] == 'X' {
@@ -1824,7 +1907,7 @@ decode_entity_at :: proc(
 				i += 1
 			}
 			if i == dstart || i >= n || s[i] != ';' {
-				return "", 0, false
+				return "", 0, false, false
 			}
 		} else {
 			dstart := i
@@ -1833,7 +1916,7 @@ decode_entity_at :: proc(
 				i += 1
 			}
 			if i == dstart || i >= n || s[i] != ';' {
-				return "", 0, false
+				return "", 0, false, false
 			}
 		}
 
@@ -1847,16 +1930,16 @@ decode_entity_at :: proc(
 		enc, enc_len := utf8.encode_rune(r)
 		buf, err := arena.alloc_slice(a, u8, enc_len)
 		if err != nil {
-			return "", 0, false
+			return "", 0, false, true
 		}
 		copy(buf, enc[:enc_len])
-		return string(buf), (i + 1) - start, true
+		return string(buf), (i + 1) - start, true, false
 	}
 
 	// Named HTML5 entity: `&[A-Za-z][A-Za-z0-9]{1,30};`
 	i := start + 1
 	if !is_ascii_alpha(s[i]) {
-		return "", 0, false
+		return "", 0, false, false
 	}
 	name_start := i
 	i += 1
@@ -1864,13 +1947,13 @@ decode_entity_at :: proc(
 		i += 1
 	}
 	if i >= n || s[i] != ';' {
-		return "", 0, false
+		return "", 0, false, false
 	}
 	name := s[name_start:i]
 	if val, found := lookup_html_entity(name); found {
-		return val, (i + 1) - start, true
+		return val, (i + 1) - start, true, false
 	}
-	return "", 0, false
+	return "", 0, false, false
 }
 
 // =============================================================================
@@ -1885,21 +1968,27 @@ unescape_and_resolve_entities :: proc(a: ^arena.Arena, s: string) -> (res: strin
 		return "", false
 	}
 
-	// Fast scan: check if any '\', '&', or '\x00' is present.
-	needs_work := false
+	// Fast scan: check if any '\', '&', or '\x00' is present and compute exact safe upper bound.
+	// - '\x00' expands 1 -> 3 bytes U+FFFD (+2)
+	// - '&' expands at most +1 byte (HTML5 `&nGt;` / `&nLt;`: 5 -> 6 UTF-8 bytes)
+	has_bs := false
+	amp_count := 0
+	nul_count := 0
 	for i in 0 ..< len(s) {
 		b := s[i]
-		if b == '\\' || b == '&' || b == 0 {
-			needs_work = true
-			break
+		if b == '\\' {
+			has_bs = true
+		} else if b == '&' {
+			amp_count += 1
+		} else if b == 0 {
+			nul_count += 1
 		}
 	}
-	if !needs_work {
+	if !has_bs && amp_count == 0 && nul_count == 0 {
 		return s, false
 	}
 
-	// Worst case: NUL -> 3 bytes U+FFFD.
-	buf, err := arena.alloc_slice(a, u8, len(s) * 3 + 8)
+	buf, err := arena.alloc_slice(a, u8, len(s) + nul_count * 2 + amp_count)
 	if err != nil {
 		return "", true
 	}

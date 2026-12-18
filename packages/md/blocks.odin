@@ -434,13 +434,19 @@ block_add_line :: proc(
 		return false
 	}
 
+	add_bytes := u64(len(text)) + (u64(1) if include_newline else u64(0))
+	if u64(b.lines_total_bytes) + add_bytes > u64(max(u32)) {
+		parser_emit_oom(p)
+		return false
+	}
+
 	if b.lines_tail != nil {
 		b.lines_tail.next = chunk
 	} else {
 		b.lines_head = chunk
 	}
 	b.lines_tail = chunk
-	b.lines_total_bytes += u32(len(text)) + (1 if include_newline else 0)
+	b.lines_total_bytes += u32(add_bytes)
 	b.line_count += 1
 	b.end_offset = u32(cur.next_line_start)
 
@@ -699,7 +705,7 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 	// Helper closure-equivalent: close unmatched blocks above `last_matched_container`.
 	close_unmatched :: proc(p: ^Parser, old_tip, last_matched: ^Block_Builder, end_off: u32) {
 		cur_b := old_tip
-		for cur_b != nil && cur_b != last_matched {
+		for cur_b != nil && cur_b != last_matched && !p.oom_hit {
 			parent := cur_b.parent
 			finalize_block(p, cur_b, end_off)
 			cur_b = parent
@@ -722,6 +728,9 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 			if b == '>' {
 				if !unmatched_closed {
 					close_unmatched(p, old_tip, last_matched_container, u32(cur.line_start))
+					if p.oom_hit {
+						return
+					}
 					unmatched_closed = true
 				}
 				if block_depth(tip) >= p.max_depth {
@@ -741,6 +750,7 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 					return
 				}
 				tip = bq
+				maybe_lazy = false
 				continue
 			}
 
@@ -749,6 +759,9 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 				if level, content_start, content_end, ok := match_atx_heading(cur); ok {
 					if !unmatched_closed {
 						close_unmatched(p, old_tip, last_matched_container, u32(cur.line_start))
+						if p.oom_hit {
+							return
+						}
 						unmatched_closed = true
 					}
 					h := add_child_block(p, tip, .Heading, u32(cur.first_nonspace))
@@ -771,6 +784,10 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 							}
 							text = rep
 						}
+						if u64(len(text)) > u64(max(u32)) {
+							parser_emit_oom(p)
+							return
+						}
 						ch, ch_err := arena.alloc_clone(p.a, Text_Chunk{
 							text      = text,
 							src_start = u32(content_start),
@@ -786,6 +803,9 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 						h.line_count = 1
 					}
 					finalize_block(p, h, u32(cur.next_line_start))
+					if p.oom_hit {
+						return
+					}
 					p.current = h.parent
 					set_last_line_blank_chain(h.parent, false)
 					return
@@ -797,6 +817,9 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 				if fence_char, fence_len, info_start, info_end, ok := match_code_fence_open(cur); ok {
 					if !unmatched_closed {
 						close_unmatched(p, old_tip, last_matched_container, u32(cur.line_start))
+						if p.oom_hit {
+							return
+						}
 						unmatched_closed = true
 					}
 					cb := add_child_block(p, tip, .Code_Block, u32(cur.first_nonspace))
@@ -811,7 +834,7 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 					cb.info_start = u32(info_start)
 					cb.info_end = u32(info_end)
 					cb.info_raw = cur.src[info_start:info_end]
-					cb.body_contiguous = (cur.indent == 0 && tip == p.root)
+					cb.body_contiguous = (cur.indent == 0 && cb.parent == p.root)
 					cb.body_start = u32(cur.next_line_start)
 					cb.body_end = u32(cur.next_line_start)
 					cb.end_offset = u32(cur.next_line_start)
@@ -829,6 +852,9 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 					if html_kind < 7 || (!maybe_lazy && tip.kind != .Paragraph && tip.kind != .Table) {
 						if !unmatched_closed {
 							close_unmatched(p, old_tip, last_matched_container, u32(cur.line_start))
+							if p.oom_hit {
+								return
+							}
 							unmatched_closed = true
 						}
 						hb := add_child_block(p, tip, .Html_Block, u32(cur.offset))
@@ -858,6 +884,9 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 						tip.content_end = tip.lines_tail.src_end
 						tip.end_offset = u32(cur.next_line_start)
 						finalize_block(p, tip, u32(cur.next_line_start))
+						if p.oom_hit {
+							return
+						}
 						p.current = tip.parent
 						set_last_line_blank_chain(tip.parent, false)
 						return
@@ -945,6 +974,9 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 				if marker, ok := match_thematic_break(cur); ok {
 					if !unmatched_closed {
 						close_unmatched(p, old_tip, last_matched_container, u32(cur.line_start))
+						if p.oom_hit {
+							return
+						}
 						unmatched_closed = true
 					}
 					tb := add_child_block(p, tip, .Thematic_Break, u32(cur.first_nonspace))
@@ -954,6 +986,9 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 					tb.tb_marker = marker
 					tb.end_offset = u32(cur.next_line_start)
 					finalize_block(p, tb, u32(cur.next_line_start))
+					if p.oom_hit {
+						return
+					}
 					p.current = tb.parent
 					set_last_line_blank_chain(tb.parent, false)
 					return
@@ -965,6 +1000,9 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 			if lm, ok := match_list_marker(cur, in_para); ok {
 				if !unmatched_closed {
 					close_unmatched(p, old_tip, last_matched_container, u32(cur.line_start))
+					if p.oom_hit {
+						return
+					}
 					unmatched_closed = true
 				}
 				if block_depth(tip) >= p.max_depth {
@@ -982,6 +1020,9 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 				if tip.kind != .List || tip.list_ordered != lm.ordered || tip.list_marker != lm.marker {
 					if tip.kind == .List {
 						finalize_block(p, tip, u32(cur.line_start))
+						if p.oom_hit {
+							return
+						}
 						tip = tip.parent
 						p.current = tip
 					}
@@ -1003,6 +1044,7 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 				item.item_marker_offset = lm.marker_offset
 				item.item_padding = lm.padding
 				tip = item
+				maybe_lazy = false
 				continue
 			}
 
@@ -1011,11 +1053,17 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 				if lstart, lend, after_colon, fn_ok := match_footnote_def_open(cur); fn_ok {
 					if !unmatched_closed {
 						close_unmatched(p, old_tip, last_matched_container, u32(cur.line_start))
+						if p.oom_hit {
+							return
+						}
 						unmatched_closed = true
 					}
 					// Footnote definitions cannot nest directly inside another Footnote_Def.
 					if tip.kind == .Footnote_Def {
 						finalize_block(p, tip, u32(cur.line_start))
+						if p.oom_hit {
+							return
+						}
 						tip = tip.parent
 						p.current = tip
 					}
@@ -1052,15 +1100,19 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 					fn.fn_label_start = u32(lstart)
 					fn.fn_label_end = u32(lend)
 					tip = fn
+					maybe_lazy = false
 					continue
 				}
 			}
 		}
 
 		// 2h. Indented Code Block (4+ spaces when NOT interrupting a paragraph/table and not blank)
-		if indented && !cur.blank && tip.kind != .Paragraph && tip.kind != .Table && !maybe_lazy && old_tip.kind != .Table {
+		if indented && !cur.blank && tip.kind != .Paragraph && tip.kind != .Table && !maybe_lazy && (unmatched_closed || old_tip.kind != .Table) {
 			if !unmatched_closed {
 				close_unmatched(p, old_tip, last_matched_container, u32(cur.line_start))
+				if p.oom_hit {
+					return
+				}
 				unmatched_closed = true
 			}
 			line_cursor_advance_offset(cur, 4, true)
@@ -1085,7 +1137,9 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 	// and old_tip is a Paragraph, append lazily to old_tip!
 	if !unmatched_closed && !cur.blank && old_tip.kind == .Paragraph {
 		line_cursor_advance_next_nonspace(cur)
-		_ = block_add_line(p, old_tip, cur, include_newline = true)
+		if !block_add_line(p, old_tip, cur, include_newline = true) {
+			return
+		}
 		set_last_line_blank_chain(old_tip, false)
 		return
 	}
@@ -1093,13 +1147,18 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 	// Close any unmatched blocks now.
 	if !unmatched_closed {
 		close_unmatched(p, old_tip, last_matched_container, u32(cur.line_start))
+		if p.oom_hit {
+			return
+		}
 	}
 
 	// Handle blank line!
 	if cur.blank {
 		if tip.kind == .Code_Block {
 			// Inside fenced or indented code block: add blank line to code content!
-			_ = block_add_line(p, tip, cur, include_newline = true)
+			if !block_add_line(p, tip, cur, include_newline = true) {
+				return
+			}
 			if !tip.code_fenced {
 				// Indented code block tracks last_line_blank for loose-list detection.
 				set_last_line_blank_chain(tip, true)
@@ -1110,9 +1169,14 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 		}
 		if tip.kind == .Html_Block {
 			// HTML blocks 1-5 preserve blank lines and check end condition.
-			_ = block_add_line(p, tip, cur, include_newline = true)
+			if !block_add_line(p, tip, cur, include_newline = true) {
+				return
+			}
 			if match_html_block_end(cur, tip.html_kind) {
 				finalize_block(p, tip, u32(cur.next_line_start))
+				if p.oom_hit {
+					return
+				}
 				p.current = tip.parent
 			}
 			set_last_line_blank_chain(tip, false)
@@ -1128,25 +1192,36 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 	// Non-blank line!
 	switch tip.kind {
 	case .Code_Block:
-		_ = block_add_line(p, tip, cur, include_newline = true)
+		if !block_add_line(p, tip, cur, include_newline = true) {
+			return
+		}
 		set_last_line_blank_chain(tip, false)
 
 	case .Html_Block:
-		_ = block_add_line(p, tip, cur, include_newline = true)
+		if !block_add_line(p, tip, cur, include_newline = true) {
+			return
+		}
 		set_last_line_blank_chain(tip, false)
 		if tip.html_kind <= 5 && match_html_block_end(cur, tip.html_kind) {
 			finalize_block(p, tip, u32(cur.next_line_start))
+			if p.oom_hit {
+				return
+			}
 			p.current = tip.parent
 		}
 
 	case .Paragraph:
 		line_cursor_advance_next_nonspace(cur)
-		_ = block_add_line(p, tip, cur, include_newline = true)
+		if !block_add_line(p, tip, cur, include_newline = true) {
+			return
+		}
 		set_last_line_blank_chain(tip, false)
 
 	case .Table:
 		line_cursor_advance_next_nonspace(cur)
-		_ = block_add_line(p, tip, cur, include_newline = false)
+		if !block_add_line(p, tip, cur, include_newline = false) {
+			return
+		}
 		set_last_line_blank_chain(tip, false)
 
 	case .Document, .Block_Quote, .List, .List_Item, .Footnote_Def:
@@ -1156,7 +1231,9 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 		if para == nil {
 			return
 		}
-		_ = block_add_line(p, para, cur, include_newline = true)
+		if !block_add_line(p, para, cur, include_newline = true) {
+			return
+		}
 		p.current = para
 		set_last_line_blank_chain(para, false)
 
@@ -1185,6 +1262,9 @@ add_child_block :: proc(
 	target := parent
 	for target != nil && !can_contain(target.kind, kind) {
 		finalize_block(p, target, start_offset)
+		if p.oom_hit {
+			return nil
+		}
 		target = target.parent
 	}
 	if target == nil {
@@ -1252,16 +1332,17 @@ set_last_line_blank_chain :: proc "contextless" (b: ^Block_Builder, is_blank: bo
 	}
 }
 
-@(private = "file")
+@(private)
 emit_depth_limit :: proc(p: ^Parser, local_off: u32) {
 	if p.depth_limit_emitted {
 		return
 	}
 	p.depth_limit_emitted = true
+	clamped := min(local_off, u32(len(p.src)))
 	parser_emit_diag(
 		p,
 		DIAG_M_MD_DEPTH_LIMIT,
-		sp.empty_at(p.base_offset + local_off),
+		sp.empty_at(p.base_offset + clamped),
 		.Warning,
 		"md.depth_limit",
 		"maximum container nesting depth reached",
@@ -1274,7 +1355,7 @@ emit_depth_limit :: proc(p: ^Parser, local_off: u32) {
 
 @(private = "file")
 finalize_block :: proc(p: ^Parser, b: ^Block_Builder, end_offset: u32) {
-	if b == nil || !b.open {
+	if p.oom_hit || b == nil || !b.open {
 		return
 	}
 	b.open = false
@@ -2356,13 +2437,19 @@ scan_html_closing_tag_single_line :: proc "contextless" (s: string) -> (end_pos:
 // AST Materialization (Phase 1 Builders -> Final Arena-Only AST + Phase 2 Inlines)
 // =============================================================================
 
+@(private = "file")
+MAX_MATERIALIZE_DEPTH :: MAX_HARD_DEPTH + 8
+
 @(private, require_results)
 materialize_document :: proc(p: ^Parser) -> ^Document {
 	if p.root == nil {
 		return nil
 	}
 	doc_span := parser_span(p, p.root.start_offset, p.root.end_offset)
-	blocks := materialize_children(p, p.root)
+	blocks := materialize_children(p, p.root, 0)
+	if p.oom_hit {
+		return nil
+	}
 	doc, err := arena.alloc_clone(p.a, Document{
 		header = Node_Header{
 			span = doc_span,
@@ -2384,8 +2471,8 @@ materialize_document :: proc(p: ^Parser) -> ^Document {
 }
 
 @(private = "file", require_results)
-materialize_children :: proc(p: ^Parser, parent: ^Block_Builder) -> []Block_Node {
-	if p.oom_hit || parent == nil || parent.child_count == 0 {
+materialize_children :: proc(p: ^Parser, parent: ^Block_Builder, depth: u32) -> []Block_Node {
+	if p.oom_hit || parent == nil || parent.child_count == 0 || depth >= MAX_MATERIALIZE_DEPTH {
 		return nil
 	}
 	nodes, err := arena.alloc_slice(p.a, Block_Node, int(parent.child_count))
@@ -2395,7 +2482,10 @@ materialize_children :: proc(p: ^Parser, parent: ^Block_Builder) -> []Block_Node
 	}
 	idx := 0
 	for ch := parent.first_child; ch != nil && !p.oom_hit; ch = ch.next_sibling {
-		bn := materialize_block(p, ch)
+		bn := materialize_block(p, ch, depth + 1)
+		if p.oom_hit {
+			return nil
+		}
 		if bn != nil {
 			nodes[idx] = bn
 			idx += 1
@@ -2405,15 +2495,18 @@ materialize_children :: proc(p: ^Parser, parent: ^Block_Builder) -> []Block_Node
 }
 
 @(private = "file", require_results)
-materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
-	if p.oom_hit || b == nil {
+materialize_block :: proc(p: ^Parser, b: ^Block_Builder, depth: u32) -> Block_Node {
+	if p.oom_hit || b == nil || depth >= MAX_MATERIALIZE_DEPTH {
 		return nil
 	}
 	span := parser_span(p, b.start_offset, b.end_offset)
 
 	switch b.kind {
 	case .Block_Quote:
-		children := materialize_children(p, b)
+		children := materialize_children(p, b, depth)
+		if p.oom_hit {
+			return nil
+		}
 		node, err := arena.alloc_clone(p.a, Block_Quote{
 			header = Node_Header{
 				span = span,
@@ -2441,7 +2534,10 @@ materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
 			if ch.kind != .List_Item {
 				continue
 			}
-			item_blocks, task_state := materialize_list_item_children(p, ch)
+			item_blocks, task_state := materialize_list_item_children(p, ch, depth + 1)
+			if p.oom_hit {
+				return nil
+			}
 			item_node, err := arena.alloc_clone(p.a, List_Item{
 				header = Node_Header{
 					span = parser_span(p, ch.start_offset, ch.end_offset),
@@ -2458,6 +2554,9 @@ materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
 			}
 			items[idx] = item_node
 			idx += 1
+		}
+		if p.oom_hit {
+			return nil
 		}
 		flags := Node_Flags{}
 		if b.list_tight {
@@ -2487,10 +2586,16 @@ materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
 
 	case .Paragraph:
 		raw := join_paragraph_lines_raw(p, b)
+		if p.oom_hit {
+			return nil
+		}
 		// Strip trailing spaces/tabs from final line of paragraph per CommonMark §4.8.
 		trimmed := trim_trailing_spaces_tabs(raw)
 		content_local_start := b.lines_head.src_start if b.lines_head != nil else b.start_offset
 		inlines := parse_inlines(p, trimmed, content_local_start)
+		if p.oom_hit {
+			return nil
+		}
 		node, err := arena.alloc_clone(p.a, Paragraph{
 			header = Node_Header{
 				span = span,
@@ -2507,8 +2612,14 @@ materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
 
 	case .Heading:
 		raw := join_paragraph_lines_raw(p, b)
+		if p.oom_hit {
+			return nil
+		}
 		trimmed := trim_leading_trailing_spaces_tabs(raw)
 		inlines := parse_inlines(p, trimmed, b.content_start)
+		if p.oom_hit {
+			return nil
+		}
 		node, err := arena.alloc_clone(p.a, Heading{
 			header = Node_Header{
 				span = span,
@@ -2541,12 +2652,18 @@ materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
 				// Ensure trailing newline if last line hit EOF without newline.
 				if len(body) > 0 && body[len(body) - 1] != '\n' {
 					body = chunks_to_string(p, b.lines_head, b.lines_total_bytes)
+					if p.oom_hit {
+						return nil
+					}
 					contiguous = false
 				} else {
 					contiguous = true
 				}
 			} else {
 				body = chunks_to_string(p, b.lines_head, b.lines_total_bytes)
+				if p.oom_hit {
+					return nil
+				}
 				contiguous = false
 			}
 		} else {
@@ -2554,6 +2671,9 @@ materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
 				body_span = parser_span(p, b.lines_head.src_start, b.body_end)
 			}
 			body = chunks_to_string(p, b.lines_head, b.lines_total_bytes)
+			if p.oom_hit {
+				return nil
+			}
 			contiguous = false
 		}
 
@@ -2637,6 +2757,9 @@ materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
 
 	case .Html_Block:
 		raw := chunks_to_string(p, b.lines_head, b.lines_total_bytes)
+		if p.oom_hit {
+			return nil
+		}
 		node, err := arena.alloc_clone(p.a, Html_Block{
 			header = Node_Header{
 				span = span,
@@ -2678,7 +2801,10 @@ materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
 		return materialize_table(p, b)
 
 	case .Footnote_Def:
-		children := materialize_children(p, b)
+		children := materialize_children(p, b, depth)
+		if p.oom_hit {
+			return nil
+		}
 		node, err := arena.alloc_clone(p.a, Footnote_Def{
 			header = Node_Header{
 				span = span,
@@ -2713,15 +2839,16 @@ materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
 materialize_list_item_children :: proc(
 	p: ^Parser,
 	item: ^Block_Builder,
+	depth: u32,
 ) -> (
 	blocks: []Block_Node,
 	task_state: Task_State,
 ) {
-	if p.oom_hit || item == nil || item.child_count == 0 {
+	if p.oom_hit || item == nil || item.child_count == 0 || depth >= MAX_MATERIALIZE_DEPTH {
 		return nil, .None
 	}
 	if !(.Task_Lists in p.opts.dialects) {
-		return materialize_children(p, item), .None
+		return materialize_children(p, item, depth), .None
 	}
 
 	nodes, err := arena.alloc_slice(p.a, Block_Node, int(item.child_count))
@@ -2749,7 +2876,10 @@ materialize_list_item_children :: proc(
 				}
 			}
 		}
-		bn := materialize_block(p, ch)
+		bn := materialize_block(p, ch, depth + 1)
+		if p.oom_hit {
+			return nil, .None
+		}
 		if bn != nil {
 			nodes[idx] = bn
 			idx += 1
@@ -2776,6 +2906,9 @@ materialize_task_paragraph :: proc(
 	ts, marker_end, rest_start, ok := extract_task_list_prefix(trimmed)
 	if !ok {
 		inlines := parse_inlines(p, trimmed, content_local_start)
+		if p.oom_hit {
+			return nil, .None
+		}
 		pnode, perr := arena.alloc_clone(p.a, Paragraph{
 			header = Node_Header{
 				span = parser_span(p, b.start_offset, b.end_offset),

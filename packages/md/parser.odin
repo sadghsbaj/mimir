@@ -20,6 +20,11 @@ parse :: proc(
 	source_id := sf.id if sf != nil else sp.SOURCE_ID_NONE
 	base_offset := sf.desc.base_offset if sf != nil else 0
 
+	eff_max_depth := opts.max_depth if opts.max_depth > 0 else DEFAULT_MAX_DEPTH
+	if eff_max_depth > MAX_HARD_DEPTH {
+		eff_max_depth = MAX_HARD_DEPTH
+	}
+
 	p := Parser{
 		a                       = a,
 		src                     = src,
@@ -27,7 +32,7 @@ parse :: proc(
 		base_offset             = base_offset,
 		bag                     = bag,
 		opts                    = opts,
-		max_depth               = opts.max_depth if opts.max_depth > 0 else DEFAULT_MAX_DEPTH,
+		max_depth               = eff_max_depth,
 		max_link_paren_depth    = opts.max_link_paren_depth if opts.max_link_paren_depth > 0 else DEFAULT_MAX_LINK_PAREN_DEPTH,
 		max_ref_expansion_bytes = opts.max_ref_expansion_bytes if opts.max_ref_expansion_bytes > 0 else DEFAULT_MAX_REF_EXPANSION_BYTES,
 	}
@@ -38,6 +43,26 @@ parse :: proc(
 			doc        = nil,
 			has_errors = true,
 			oom_hit    = true,
+		}
+	}
+
+	if uint(len(src)) > uint(sp.MAX_SOURCE_LEN) ||
+		u64(base_offset) + u64(len(src)) > u64(max(u32) - 1) {
+		if bag != nil {
+			diag.bag_push(bag, diag.Diagnostic{
+				span      = sp.SPAN_EMPTY,
+				source_id = source_id,
+				code      = DIAG_M_MD_FILE_TOO_LARGE,
+				severity  = .Error,
+				flags     = {.Fatal},
+				tag       = "md.file_too_large",
+				hint      = "input exceeds maximum supported source length",
+			})
+		}
+		return Parse_Result{
+			doc        = nil,
+			has_errors = true,
+			oom_hit    = false,
 		}
 	}
 

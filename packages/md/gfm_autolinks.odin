@@ -8,8 +8,8 @@ import sp "mimir:span"
 // Descends into Emphasis, Strong, Strikethrough, and Image, but NEVER into Link,
 // Code_Span, Autolink, or Html_Inline.
 @(private, require_results)
-apply_gfm_autolinks :: proc(p: ^Parser, nodes: []Inline_Node) -> []Inline_Node {
-	if p == nil || p.oom_hit || len(nodes) == 0 {
+apply_gfm_autolinks :: proc(p: ^Parser, nodes: []Inline_Node, depth: u32 = 0) -> []Inline_Node {
+	if p == nil || p.oom_hit || len(nodes) == 0 || depth >= MAX_HARD_DEPTH {
 		return nodes
 	}
 
@@ -26,13 +26,13 @@ apply_gfm_autolinks :: proc(p: ^Parser, nodes: []Inline_Node) -> []Inline_Node {
 				needs_rebuild = true
 			}
 		case ^Emphasis:
-			n.children = apply_gfm_autolinks(p, n.children)
+			n.children = apply_gfm_autolinks(p, n.children, depth + 1)
 		case ^Strong:
-			n.children = apply_gfm_autolinks(p, n.children)
+			n.children = apply_gfm_autolinks(p, n.children, depth + 1)
 		case ^Strikethrough:
-			n.children = apply_gfm_autolinks(p, n.children)
+			n.children = apply_gfm_autolinks(p, n.children, depth + 1)
 		case ^Image:
-			n.children = apply_gfm_autolinks(p, n.children)
+			n.children = apply_gfm_autolinks(p, n.children, depth + 1)
 		case ^Link, ^Code_Span, ^Autolink, ^Html_Inline, ^Soft_Break, ^Hard_Break, ^Footnote_Ref, ^Task_Marker:
 			// Never autolink inside existing links, code spans, autolinks, or raw HTML.
 		}

@@ -5,6 +5,9 @@ import "core:mem"
 import "core:strconv"
 import "core:strings"
 
+// Hard recursion depth ceiling for HTML rendering to guarantee stack safety.
+MAX_RENDER_DEPTH :: u32(512)
+
 // Render a parsed Markdown Document into CommonMark 0.31.2 spec-compliant HTML using `allocator`.
 @(require_results)
 render_html :: proc(doc: ^Document, allocator: mem.Allocator) -> (string, mem.Allocator_Error) {
@@ -20,7 +23,7 @@ render_html :: proc(doc: ^Document, allocator: mem.Allocator) -> (string, mem.Al
 		allocator = allocator,
 	}
 	defer delete(w.fn_labels)
-	render_blocks(&w, doc.blocks, tight = false)
+	render_blocks(&w, doc.blocks, tight = false, depth = 0)
 	if w.err != .None {
 		strings.builder_destroy(&w.sb)
 		return "", w.err
@@ -178,35 +181,41 @@ is_visible_block :: #force_inline proc "contextless" (bn: Block_Node) -> bool {
 }
 
 @(private = "file")
-render_blocks :: proc(w: ^Html_Writer, blocks: []Block_Node, tight: bool) {
+render_blocks :: proc(w: ^Html_Writer, blocks: []Block_Node, tight: bool, depth: u32) {
+	if w.err != .None || depth >= MAX_RENDER_DEPTH {
+		return
+	}
 	for bn in blocks {
 		if w.err != .None {
 			return
 		}
-		render_block(w, bn, tight)
+		render_block(w, bn, tight, depth)
 	}
 }
 
 @(private = "file")
-render_block :: proc(w: ^Html_Writer, bn: Block_Node, tight: bool) {
+render_block :: proc(w: ^Html_Writer, bn: Block_Node, tight: bool, depth: u32) {
+	if w.err != .None || depth >= MAX_RENDER_DEPTH {
+		return
+	}
 	switch n in bn {
 	case ^Document:
-		render_blocks(w, n.blocks, tight = false)
+		render_blocks(w, n.blocks, tight = false, depth = depth + 1)
 
 	case ^Heading:
 		lvl := clamp(n.level, 1, 6)
 		open_tag: [4]u8 = {'<', 'h', '0' + lvl, '>'}
 		close_tag: [6]u8 = {'<', '/', 'h', '0' + lvl, '>', '\n'}
 		hw_write_str(w, string(open_tag[:]))
-		render_inlines(w, n.inlines)
+		render_inlines(w, n.inlines, depth + 1)
 		hw_write_str(w, string(close_tag[:]))
 
 	case ^Paragraph:
 		if tight {
-			render_inlines(w, n.inlines)
+			render_inlines(w, n.inlines, depth + 1)
 		} else {
 			hw_write_str(w, "<p>")
-			render_inlines(w, n.inlines)
+			render_inlines(w, n.inlines, depth + 1)
 			hw_write_str(w, "</p>\n")
 		}
 
@@ -225,7 +234,7 @@ render_block :: proc(w: ^Html_Writer, bn: Block_Node, tight: bool) {
 		case .Caution:
 			hw_write_str(w, "<blockquote class=\"markdown-alert-caution\">\n")
 		}
-		render_blocks(w, n.blocks, tight = false)
+		render_blocks(w, n.blocks, tight = false, depth = depth + 1)
 		hw_write_str(w, "</blockquote>\n")
 
 	case ^List:
@@ -243,7 +252,7 @@ render_block :: proc(w: ^Html_Writer, bn: Block_Node, tight: bool) {
 		}
 
 		for item in n.items {
-			render_list_item(w, item, n.tight)
+			render_list_item(w, item, n.tight, depth + 1)
 		}
 
 		if n.ordered {
@@ -253,7 +262,7 @@ render_block :: proc(w: ^Html_Writer, bn: Block_Node, tight: bool) {
 		}
 
 	case ^List_Item:
-		render_list_item(w, n, tight)
+		render_list_item(w, n, tight, depth)
 
 	case ^Code_Block:
 		if len(n.lang) > 0 {
@@ -279,13 +288,13 @@ render_block :: proc(w: ^Html_Writer, bn: Block_Node, tight: bool) {
 		hw_write_str(w, "<table>\n")
 		if len(n.rows) > 0 {
 			hw_write_str(w, "<thead>\n")
-			render_table_row(w, n.rows[0])
+			render_table_row(w, n.rows[0], depth + 1)
 			hw_write_str(w, "</thead>\n")
 		}
 		if len(n.rows) > 1 {
 			hw_write_str(w, "<tbody>\n")
 			for row in n.rows[1:] {
-				render_table_row(w, row)
+				render_table_row(w, row, depth + 1)
 			}
 			hw_write_str(w, "</tbody>\n")
 		} else {
@@ -294,10 +303,10 @@ render_block :: proc(w: ^Html_Writer, bn: Block_Node, tight: bool) {
 		hw_write_str(w, "</table>\n")
 
 	case ^Table_Row:
-		render_table_row(w, n)
+		render_table_row(w, n, depth)
 
 	case ^Table_Cell:
-		render_table_cell(w, n)
+		render_table_cell(w, n, depth)
 
 	case ^Footnote_Def:
 		num := hw_footnote_number(w, n.normalized_label)
@@ -312,27 +321,27 @@ render_block :: proc(w: ^Html_Writer, bn: Block_Node, tight: bool) {
 			hw_write_str(w, "</div>\n")
 		} else {
 			hw_write_byte(w, '\n')
-			render_blocks(w, n.blocks, tight = false)
+			render_blocks(w, n.blocks, tight = false, depth = depth + 1)
 			hw_write_str(w, "</div>\n")
 		}
 	}
 }
 
 @(private = "file")
-render_table_row :: proc(w: ^Html_Writer, row: ^Table_Row) {
-	if row == nil || w.err != .None {
+render_table_row :: proc(w: ^Html_Writer, row: ^Table_Row, depth: u32) {
+	if row == nil || w.err != .None || depth >= MAX_RENDER_DEPTH {
 		return
 	}
 	hw_write_str(w, "<tr>\n")
 	for cell in row.cells {
-		render_table_cell(w, cell)
+		render_table_cell(w, cell, depth + 1)
 	}
 	hw_write_str(w, "</tr>\n")
 }
 
 @(private = "file")
-render_table_cell :: proc(w: ^Html_Writer, cell: ^Table_Cell) {
-	if cell == nil || w.err != .None {
+render_table_cell :: proc(w: ^Html_Writer, cell: ^Table_Cell, depth: u32) {
+	if cell == nil || w.err != .None || depth >= MAX_RENDER_DEPTH {
 		return
 	}
 	tag := "th" if cell.is_header else "td"
@@ -348,15 +357,15 @@ render_table_cell :: proc(w: ^Html_Writer, cell: ^Table_Cell) {
 		hw_write_str(w, " style=\"text-align: right\"")
 	}
 	hw_write_byte(w, '>')
-	render_inlines(w, cell.inlines)
+	render_inlines(w, cell.inlines, depth + 1)
 	hw_write_str(w, "</")
 	hw_write_str(w, tag)
 	hw_write_str(w, ">\n")
 }
 
 @(private = "file")
-render_list_item :: proc(w: ^Html_Writer, item: ^List_Item, tight: bool) {
-	if item == nil {
+render_list_item :: proc(w: ^Html_Writer, item: ^List_Item, tight: bool, depth: u32) {
+	if item == nil || w.err != .None || depth >= MAX_RENDER_DEPTH {
 		return
 	}
 
@@ -379,7 +388,7 @@ render_list_item :: proc(w: ^Html_Writer, item: ^List_Item, tight: bool) {
 
 	if !tight {
 		hw_write_str(w, "<li>\n")
-		render_blocks(w, item.blocks, tight = false)
+		render_blocks(w, item.blocks, tight = false, depth = depth + 1)
 		hw_write_str(w, "</li>\n")
 		return
 	}
@@ -399,12 +408,12 @@ render_list_item :: proc(w: ^Html_Writer, item: ^List_Item, tight: bool) {
 			continue
 		}
 		if pnode, is_p := bn.(^Paragraph); is_p {
-			render_inlines(w, pnode.inlines)
+			render_inlines(w, pnode.inlines, depth + 1)
 			if i != last_idx {
 				hw_write_byte(w, '\n')
 			}
 		} else {
-			render_block(w, bn, tight = false)
+			render_block(w, bn, tight = false, depth = depth + 1)
 		}
 	}
 
@@ -416,12 +425,15 @@ render_list_item :: proc(w: ^Html_Writer, item: ^List_Item, tight: bool) {
 // =============================================================================
 
 @(private = "file")
-render_inlines :: proc(w: ^Html_Writer, inlines: []Inline_Node) {
+render_inlines :: proc(w: ^Html_Writer, inlines: []Inline_Node, depth: u32) {
+	if w.err != .None || depth >= MAX_RENDER_DEPTH {
+		return
+	}
 	for node, i in inlines {
 		if w.err != .None {
 			return
 		}
-		render_inline(w, node)
+		render_inline(w, node, depth)
 		if _, is_tm := node.(^Task_Marker); is_tm && i + 1 < len(inlines) {
 			next_n := inlines[i + 1]
 			_, is_sb := next_n.(^Soft_Break)
@@ -434,7 +446,10 @@ render_inlines :: proc(w: ^Html_Writer, inlines: []Inline_Node) {
 }
 
 @(private = "file")
-render_inline :: proc(w: ^Html_Writer, node: Inline_Node) {
+render_inline :: proc(w: ^Html_Writer, node: Inline_Node, depth: u32) {
+	if w.err != .None || depth >= MAX_RENDER_DEPTH {
+		return
+	}
 	switch n in node {
 	case ^Text:
 		hw_write_escaped(w, n.text)
@@ -452,12 +467,12 @@ render_inline :: proc(w: ^Html_Writer, node: Inline_Node) {
 
 	case ^Emphasis:
 		hw_write_str(w, "<em>")
-		render_inlines(w, n.children)
+		render_inlines(w, n.children, depth + 1)
 		hw_write_str(w, "</em>")
 
 	case ^Strong:
 		hw_write_str(w, "<strong>")
-		render_inlines(w, n.children)
+		render_inlines(w, n.children, depth + 1)
 		hw_write_str(w, "</strong>")
 
 	case ^Link:
@@ -470,14 +485,14 @@ render_inline :: proc(w: ^Html_Writer, node: Inline_Node) {
 			hw_write_byte(w, '"')
 		}
 		hw_write_byte(w, '>')
-		render_inlines(w, n.children)
+		render_inlines(w, n.children, depth + 1)
 		hw_write_str(w, "</a>")
 
 	case ^Image:
 		hw_write_str(w, "<img src=\"")
 		hw_write_href(w, n.dest)
 		hw_write_str(w, "\" alt=\"")
-		render_alt_text(w, n.children)
+		render_alt_text(w, n.children, depth + 1)
 		hw_write_byte(w, '"')
 		if len(n.title) > 0 {
 			hw_write_str(w, " title=\"")
@@ -498,7 +513,7 @@ render_inline :: proc(w: ^Html_Writer, node: Inline_Node) {
 
 	case ^Strikethrough:
 		hw_write_str(w, "<del>")
-		render_inlines(w, n.children)
+		render_inlines(w, n.children, depth + 1)
 		hw_write_str(w, "</del>")
 
 	case ^Footnote_Ref:
@@ -522,7 +537,10 @@ render_inline :: proc(w: ^Html_Writer, node: Inline_Node) {
 
 // Render plain text inside an `<img alt="...">` attribute per CommonMark §6.4.
 @(private = "file")
-render_alt_text :: proc(w: ^Html_Writer, inlines: []Inline_Node) {
+render_alt_text :: proc(w: ^Html_Writer, inlines: []Inline_Node, depth: u32) {
+	if w.err != .None || depth >= MAX_RENDER_DEPTH {
+		return
+	}
 	for node in inlines {
 		if w.err != .None {
 			return
@@ -535,19 +553,19 @@ render_alt_text :: proc(w: ^Html_Writer, inlines: []Inline_Node) {
 		case ^Code_Span:
 			hw_write_escaped(w, n.code)
 		case ^Emphasis:
-			render_alt_text(w, n.children)
+			render_alt_text(w, n.children, depth + 1)
 		case ^Strong:
-			render_alt_text(w, n.children)
+			render_alt_text(w, n.children, depth + 1)
 		case ^Link:
-			render_alt_text(w, n.children)
+			render_alt_text(w, n.children, depth + 1)
 		case ^Image:
-			render_alt_text(w, n.children)
+			render_alt_text(w, n.children, depth + 1)
 		case ^Autolink:
 			hw_write_escaped(w, n.label)
 		case ^Html_Inline:
 			// Raw HTML is omitted from image alt text per CommonMark §6.4.
 		case ^Strikethrough:
-			render_alt_text(w, n.children)
+			render_alt_text(w, n.children, depth + 1)
 		case ^Footnote_Ref:
 			num := hw_footnote_number(w, n.normalized_label)
 			num_buf: [16]u8

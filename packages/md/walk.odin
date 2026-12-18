@@ -34,6 +34,9 @@ walk_document :: proc(doc: ^Document, v: ^Visitor) {
 	v.stopped = false
 	v.depth_hit = false
 	limit := v.max_depth if v.max_depth > 0 else MAX_WALK_DEPTH
+	if limit > MAX_HARD_DEPTH {
+		limit = MAX_HARD_DEPTH
+	}
 	walk_block_depth(doc, v, 0, limit)
 }
 
@@ -45,6 +48,9 @@ walk_block :: proc(node: Block_Node, v: ^Visitor) {
 	v.stopped = false
 	v.depth_hit = false
 	limit := v.max_depth if v.max_depth > 0 else MAX_WALK_DEPTH
+	if limit > MAX_HARD_DEPTH {
+		limit = MAX_HARD_DEPTH
+	}
 	walk_block_depth(node, v, 0, limit)
 }
 
@@ -56,6 +62,9 @@ walk_inline :: proc(node: Inline_Node, v: ^Visitor) {
 	v.stopped = false
 	v.depth_hit = false
 	limit := v.max_depth if v.max_depth > 0 else MAX_WALK_DEPTH
+	if limit > MAX_HARD_DEPTH {
+		limit = MAX_HARD_DEPTH
+	}
 	walk_inline_depth(node, v, 0, limit)
 }
 

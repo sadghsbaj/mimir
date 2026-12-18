@@ -31,6 +31,7 @@ is_md_diag_code :: #force_inline proc "contextless" (code: diag.Diag_Code) -> bo
 
 // Default limits when corresponding Parse_Options fields are 0.
 DEFAULT_MAX_DEPTH               :: u32(128)
+MAX_HARD_DEPTH                  :: u32(512)
 DEFAULT_MAX_LINK_PAREN_DEPTH    :: u32(32)
 DEFAULT_MAX_REF_EXPANSION_BYTES :: u32(16 * 1024 * 1024)
 

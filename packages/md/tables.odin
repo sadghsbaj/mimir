@@ -78,7 +78,7 @@ ascii_to_lower :: #force_inline proc "contextless" (b: u8) -> u8 {
 // or U+0009 (TAB), U+000A (LF), U+000C (FF), or U+000D (CR).
 @(require_results)
 is_unicode_whitespace :: #force_inline proc "contextless" (r: rune) -> bool {
-	if r < 128 {
+	if u32(r) < 128 {
 		return (ASCII_CLASS_LUT[u8(r)] & ASCII_FLAG_WHITESPACE) != 0
 	}
 	return r == 0x00A0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200A) || r == 0x202F || r == 0x205F || r == 0x3000
