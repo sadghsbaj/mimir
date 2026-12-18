@@ -362,6 +362,19 @@ ts_tuple_elem_span :: proc "contextless" (e: Ts_Tuple_Elem) -> sp.Span {
 	return sp.SPAN_NONE
 }
 
+// Unwrap any nested Paren_Expr wrappers around e, returning the innermost expression.
+@(require_results)
+expr_without_parens :: proc "contextless" (e: Expr) -> Expr {
+	cur := e
+	for {
+		p, ok := cur.(^Paren_Expr)
+		if !ok || p == nil {
+			return cur
+		}
+		cur = p.expression
+	}
+}
+
 // =============================================================================
 // Typed Upcast Helpers (nil & typed-nil safe)
 // =============================================================================

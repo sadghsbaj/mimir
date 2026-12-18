@@ -65,10 +65,10 @@ scope_flags_is_var :: #force_inline proc "contextless" (f: Scope_Flags) -> bool 
 	return (f & SCOPE_FLAGS_VAR) != {}
 }
 
-// Return true iff scope is a plain block scope (no non-strict-mode qualifiers).
+// Return true iff scope is a plain block scope (ignoring Strict_Mode and Direct_Eval qualifiers).
 @(require_results)
 scope_flags_is_block :: #force_inline proc "contextless" (f: Scope_Flags) -> bool {
-	return f == {} || f == {.Strict_Mode}
+	return (f - {.Strict_Mode, .Direct_Eval}) == {}
 }
 
 // Return true iff scope is in strict mode.
