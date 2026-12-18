@@ -33,13 +33,15 @@ Trial_Stats :: struct {
 }
 
 Workload_Summary :: struct {
-	name:            string,
-	bytes:           int,
-	nodes:           u32,
-	tpl_arena_x:     f64,
-	full_arena_x:    f64,
-	template_only:   Trial_Stats,
-	full_polyglot:   Trial_Stats,
+	name:              string,
+	bytes:             int,
+	nodes:             u32,
+	tpl_arena_x:       f64,
+	full_arena_x:      f64,
+	e2e_arena_x:       f64,
+	template_only:     Trial_Stats,
+	full_polyglot:     Trial_Stats,
+	full_e2e_semantic: Trial_Stats,
 }
 
 @(require_results)
@@ -453,6 +455,40 @@ run_workload :: proc(w: Workload) -> Workload_Summary {
 	}
 	summary.full_polyglot = compute_trial_stats(full_trials, len(w.text), w.iters)
 
+	// 3. svelte:full_e2e_semantic (parse + semantic.analyze: runes + CSS semantic + scoped CSS matching)
+	e2e_arena_bytes: uint
+	for round in 0 ..< WARMUP_ROUNDS {
+		res := svelte.parse(&ar, &sf, nil, full_opts)
+		if res.oom_hit || res.doc == nil {
+			fmt.eprintf("ERROR: workload %s failed full_e2e_semantic parse (oom=%v)\n", w.name, res.oom_hit)
+			os.exit(1)
+		}
+		sem := svelte.analyze(&ar, res.doc, &sf, nil, svelte.SVELTE_SEMANTIC_OPTIONS_DEFAULT)
+		if sem.oom_hit || sem.model == nil {
+			fmt.eprintf("ERROR: workload %s failed full_e2e_semantic analyze (oom=%v)\n", w.name, sem.oom_hit)
+			os.exit(1)
+		}
+		if round == 0 {
+			e2e_arena_bytes = arena.total_used(&ar)
+		}
+		checksum ~= u64(res.doc.node_count) ~ u64(len(sem.model.runes))
+		arena.reset(&ar)
+	}
+	summary.e2e_arena_x = f64(e2e_arena_bytes) / f64(len(w.text))
+
+	e2e_trials: [TRIALS]f64
+	for t in 0 ..< TRIALS {
+		t0 := time.tick_now()
+		for _ in 0 ..< w.iters {
+			res := svelte.parse(&ar, &sf, nil, full_opts)
+			sem := svelte.analyze(&ar, res.doc, &sf, nil, svelte.SVELTE_SEMANTIC_OPTIONS_DEFAULT)
+			checksum ~= u64(res.doc.node_count) ~ u64(len(sem.model.runes) if sem.model != nil else 0)
+			arena.reset(&ar)
+		}
+		e2e_trials[t] = time.duration_seconds(time.tick_since(t0))
+	}
+	summary.full_e2e_semantic = compute_trial_stats(e2e_trials, len(w.text), w.iters)
+
 	if checksum == 0xFFFFFFFFFFFFFFFF {
 		fmt.eprintln("unreachable", checksum)
 	}
@@ -501,11 +537,11 @@ main :: proc() {
 		},
 	}
 
-	fmt.println("==========================================================================================================================================")
+	fmt.println("=========================================================================================================================================================================")
 	fmt.println(" mimir_svelte Benchmark Suite (-o:speed, 5 trials, Median & Best-of-5 MB/s, ArenaX)")
-	fmt.println("==========================================================================================================================================")
+	fmt.println("=========================================================================================================================================================================")
 	fmt.printf(
-		"%-30s %7s %7s | %10s %10s %7s | %10s %10s %7s\n",
+		"%-30s %7s %7s | %10s %10s %7s | %10s %10s %7s | %10s %10s %7s\n",
 		"Workload",
 		"Size",
 		"Nodes",
@@ -515,13 +551,16 @@ main :: proc() {
 		"Full Med",
 		"Full Best",
 		"FullX",
+		"E2E Med",
+		"E2E Best",
+		"E2EX",
 	)
-	fmt.println("------------------------------------------------------------------------------------------------------------------------------------------")
+	fmt.println("-------------------------------------------------------------------------------------------------------------------------------------------------------------------------")
 
 	for w in workloads {
 		s := run_workload(w)
 		fmt.printf(
-			"%-30s %5.1fKB %7d | %7.1fMB/s %7.1fMB/s %6.2fx | %7.1fMB/s %7.1fMB/s %6.2fx\n",
+			"%-30s %5.1fKB %7d | %7.1fMB/s %7.1fMB/s %6.2fx | %7.1fMB/s %7.1fMB/s %6.2fx | %7.1fMB/s %7.1fMB/s %6.2fx\n",
 			s.name,
 			f64(s.bytes) / 1024.0,
 			s.nodes,
@@ -531,7 +570,10 @@ main :: proc() {
 			s.full_polyglot.median_mb_s,
 			s.full_polyglot.best_mb_s,
 			s.full_arena_x,
+			s.full_e2e_semantic.median_mb_s,
+			s.full_e2e_semantic.best_mb_s,
+			s.e2e_arena_x,
 		)
 	}
-	fmt.println("==========================================================================================================================================")
+	fmt.println("=========================================================================================================================================================================")
 }

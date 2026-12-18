@@ -7,6 +7,7 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "mimir:arena"
 import js_ast "mimir:ast"
 import "mimir:diag"
@@ -829,4 +830,264 @@ test_biome_svelte_error_conformance :: proc(t: ^testing.T) {
 		failed,
 	)
 	testing.expect_value(t, failed, 0)
+}
+
+// =============================================================================
+// 7. Red-Team Parser/Scanner Hardening Regression Suite
+// =============================================================================
+
+@(test)
+test_svelte_red_team_parser_scanner_regressions :: proc(t: ^testing.T) {
+	ar: arena.Arena
+	testing.expect_value(t, arena.init(&ar, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 32 * mem.Megabyte,
+		commit_size  = 1 * mem.Megabyte,
+	}), nil)
+	defer arena.destroy(&ar)
+
+	src_ar: arena.Arena
+	testing.expect_value(t, arena.init(&src_ar, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 8 * mem.Megabyte,
+		commit_size  = 512 * mem.Kilobyte,
+	}), nil)
+	defer arena.destroy(&src_ar)
+	sa := arena.allocator(&src_ar)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, sa), mem.Allocator_Error.None)
+
+	// 7.1 P0 #1: 5,000 chained `{:else if a}` must parse iteratively with zero stack overflow.
+	{
+		arena.reset(&ar)
+		diag.bag_reset(&bag)
+
+		sb, _ := strings.builder_make_len_cap(0, 128 * 1024, sa)
+		strings.write_string(&sb, "{#if a}0")
+		for _ in 0 ..< 5000 {
+			strings.write_string(&sb, "{:else if a}1")
+		}
+		strings.write_string(&sb, "{:else}2{/if}")
+		src := strings.to_string(sb)
+
+		res := parse_string(&ar, src, &bag)
+		testing.expect(t, res.doc != nil && !res.oom_hit && !res.has_errors && len(bag.items) == 0)
+		testing.expect_value(t, len(res.doc.children), 1)
+		root_if, ok_if := res.doc.children[0].(^If_Block)
+		testing.expect(t, ok_if && root_if != nil && !root_if.is_else_if)
+
+		// Walk chain iteratively to verify all 5,001 If_Block nodes and terminal {:else}.
+		chain_len := 0
+		cur := root_if
+		for cur != nil {
+			chain_len += 1
+			if len(cur.alternate) == 1 {
+				if next_if, is_next := cur.alternate[0].(^If_Block); is_next && next_if != nil && next_if.is_else_if {
+					cur = next_if
+					continue
+				}
+			}
+			testing.expect(t, cur.has_else && len(cur.alternate) == 1)
+			break
+		}
+		testing.expect_value(t, chain_len, 5001)
+		testing.expect(t, verify_svelte_ast_invariants(t, res.doc, len(src), "chained_else_if_5000"))
+	}
+
+	// 7.2 P0 #2: 5,000 nested `` {`${`${...`` template literals must NOT stack-overflow (strict + loose).
+	{
+		sb, _ := strings.builder_make_len_cap(0, 32 * 1024, sa)
+		strings.write_string(&sb, "{")
+		for _ in 0 ..< 5000 {
+			strings.write_string(&sb, "`${")
+		}
+		src := strings.to_string(sb)
+
+		for loose in ([2]bool{false, true}) {
+			arena.reset(&ar)
+			diag.bag_reset(&bag)
+			res := parse_string(&ar, src, &bag, default_options(loose = loose))
+			testing.expect(t, res.doc != nil && !res.oom_hit)
+			testing.expect(t, verify_svelte_ast_invariants(t, res.doc, len(src), "nested_template_5000"))
+		}
+	}
+
+	// 7.3 P0 #5: 2,000 malformed `"<div a=\"{@\"\n"` must recover in O(N) time (strict + loose).
+	{
+		sb, _ := strings.builder_make_len_cap(0, 32 * 1024, sa)
+		for _ in 0 ..< 2000 {
+			strings.write_string(&sb, "<div a=\"{@\"\n")
+		}
+		src := strings.to_string(sb)
+
+		for loose in ([2]bool{false, true}) {
+			arena.reset(&ar)
+			diag.bag_reset(&bag)
+			t0 := time.tick_now()
+			res := parse_string(&ar, src, &bag, default_options(loose = loose))
+			elapsed_ms := time.duration_milliseconds(time.tick_since(t0))
+			testing.expect(t, res.doc != nil && !res.oom_hit)
+			testing.expectf(t, elapsed_ms < 500.0, "stop_quote recovery (loose=%v) took %.1fms (expected linear O(N))", loose, elapsed_ms)
+			testing.expect(t, verify_svelte_ast_invariants(t, res.doc, len(src), "stop_quote_2000"))
+		}
+	}
+
+	// 7.4 P1 #6: TS `{#each items as Item[] as { id = 1 }}` & multiline `{#each}` header.
+	{
+		arena.reset(&ar)
+		diag.bag_reset(&bag)
+
+		src := `<script lang="ts">type Item = { id?: number }; const items: unknown = [];</script>` +
+			`{#each items as Item[] as { id = 1 }}<span>{id}</span>{/each}` +
+			"{#each items as\n  Item[]\n  as { id = 2 }, idx (id)\n}<span>{id}:{idx}</span>{/each}" +
+			"{#each items\n  as item\n}<span>{item}</span>{/each}"
+		res := parse_string(&ar, src, &bag)
+		testing.expectf(t, res.doc != nil && !res.has_errors && len(bag.items) == 0,
+			"TS each destructuring/multiline failed: has_errors=%v diags=%d", res.has_errors, len(bag.items))
+		testing.expect(t, verify_svelte_ast_invariants(t, res.doc, len(src), "ts_each_destructure_multiline"))
+
+		each_count := 0
+		as_count := 0
+		for ch in res.doc.children {
+			if eb, ok := ch.(^Each_Block); ok && eb != nil {
+				each_count += 1
+				if _, is_as := eb.expr.(^js_ast.Ts_As_Expr); is_as {
+					as_count += 1
+				}
+				testing.expect(t, eb.has_binding && eb.binding != nil)
+			}
+		}
+		testing.expect_value(t, each_count, 3)
+		testing.expect_value(t, as_count, 2)
+	}
+
+	// 7.5 P1 #8: Block & special tag keyword boundaries (`{#if_x}`, `{#each_xs}`, `{@html_foo}`, `{@render_fn()}`).
+	{
+		bad_cases := [?]string{
+			"{#if_x}a{/if}",
+			"{#each_xs}a{/each}",
+			"{@html_foo}",
+			"{@render_fn()}",
+		}
+		for src in bad_cases {
+			arena.reset(&ar)
+			diag.bag_reset(&bag)
+			res := parse_string(&ar, src, &bag)
+			testing.expectf(t, res.doc != nil && !res.oom_hit && res.has_errors && len(bag.items) >= 1,
+				"expected invalid tag/block error for %q", src)
+			testing.expect(t, verify_svelte_ast_invariants(t, res.doc, len(src), src))
+		}
+	}
+
+	// 7.6 P1 #9: Unterminated `/*` block comment in `{/*}` must NOT falsely match trailing `}`.
+	{
+		arena.reset(&ar)
+		diag.bag_reset(&bag)
+		src := "{/*}"
+		close_pos, found := find_matching_rbrace(src, 1, len(src))
+		testing.expect(t, !found)
+		testing.expect_value(t, close_pos, len(src))
+
+		stop_pos, found_rec := recover_to_rbrace_or_stop(src, 1, len(src), in_tag = false)
+		testing.expect(t, !found_rec)
+		testing.expect_value(t, stop_pos, len(src))
+
+		res := parse_string(&ar, src, &bag)
+		testing.expect(t, res.doc != nil && !res.oom_hit && res.has_errors)
+		testing.expect(t, verify_svelte_ast_invariants(t, res.doc, len(src), "unterminated_block_comment_brace"))
+	}
+
+	// 7.7 P1 #10: Unterminated `"<?x"` PI & `"<div <!--ab"` tag HTML comment span invariants.
+	{
+		arena.reset(&ar)
+		diag.bag_reset(&bag)
+		src := "<?x"
+		res := parse_string(&ar, src, &bag)
+		testing.expect(t, res.doc != nil && !res.oom_hit && len(res.doc.children) == 1)
+		cm, ok_cm := res.doc.children[0].(^Comment)
+		testing.expect(t, ok_cm && cm != nil)
+		testing.expect(t, cm.data_span.end <= cm.header.span.end)
+		testing.expect_value(t, cm.header.span.end, u32(len(src)))
+		testing.expect(t, verify_svelte_ast_invariants(t, res.doc, len(src), "unterminated_pi"))
+
+		arena.reset(&ar)
+		diag.bag_reset(&bag)
+		src2 := "<div <!--ab"
+		res2 := parse_string(&ar, src2, &bag)
+		testing.expect(t, res2.doc != nil && !res2.oom_hit && res2.has_errors)
+		el2, ok_el2 := res2.doc.children[0].(^Element)
+		testing.expect(t, ok_el2 && el2 != nil && len(el2.attrs) == 0)
+		testing.expect(t, verify_svelte_ast_invariants(t, res2.doc, len(src2), "unterminated_tag_html_comment"))
+	}
+
+	// 7.8 P1 #14: Opening-tag JS comments around `=`, `<script>` TS prescan comments, and `{let /* c */ x = 1}`.
+	{
+		arena.reset(&ar)
+		diag.bag_reset(&bag)
+		src := "<script /* > */ lang /* c */ = // c\n \"ts\">let y: number = 1;</script>" +
+			"<div class /* c */ = /* c */ \"foo\" on:click /* c */ = /* c */ {() => y++}>{let /* c */ x = 1}{x}</div>"
+		res := parse_string(&ar, src, &bag)
+		testing.expectf(t, res.doc != nil && !res.oom_hit && !res.has_errors && len(bag.items) == 0,
+			"tag comments / let comment failed: has_errors=%v diags=%d", res.has_errors, len(bag.items))
+		testing.expect(t, res.doc.is_ts)
+		testing.expect(t, verify_svelte_ast_invariants(t, res.doc, len(src), "tag_eq_and_let_comments"))
+
+		div_el, ok_div := res.doc.children[0].(^Element)
+		testing.expect(t, ok_div && div_el != nil && len(div_el.attrs) == 2)
+		cls_attr, ok_cls := div_el.attrs[0].(^Attribute)
+		testing.expect(t, ok_cls && cls_attr != nil && cls_attr.has_value && len(cls_attr.parts) == 1)
+		testing.expect_value(t, cls_attr.parts[0].(^Text).value, "foo")
+		_, ok_let := div_el.children[0].(^Let_Tag)
+		testing.expect(t, ok_let)
+	}
+
+	// 7.9 P2 #16 & #18: `<$StoreComp />` as `Component` (`is_store == true`) & `class={{ a: true } as const}` (`needs_clsx == true`).
+	{
+		arena.reset(&ar)
+		diag.bag_reset(&bag)
+		src := `<script lang="ts">let a = true;</script><$StoreComp /><div class={{ a: true } as const} /><span class={{ a } satisfies Record<string, boolean>} />`
+		res := parse_string(&ar, src, &bag)
+		testing.expectf(t, res.doc != nil && !res.oom_hit && !res.has_errors && len(bag.items) == 0,
+			"store comp / clsx ts_as failed: has_errors=%v diags=%d", res.has_errors, len(bag.items))
+		testing.expect(t, verify_svelte_ast_invariants(t, res.doc, len(src), "store_comp_and_clsx"))
+
+		comp, ok_comp := res.doc.children[0].(^Component)
+		testing.expect(t, ok_comp && comp != nil && comp.is_store && !comp.is_member_expr && comp.name == "$StoreComp")
+
+		div_el := res.doc.children[1].(^Element)
+		div_cls := div_el.attrs[0].(^Attribute)
+		testing.expect(t, div_cls.needs_clsx)
+
+		span_el := res.doc.children[2].(^Element)
+		span_cls := span_el.attrs[0].(^Attribute)
+		testing.expect(t, span_cls.needs_clsx)
+	}
+
+	// 7.10 P1 #11: 5,000-attribute opening tag must check duplicates in O(A) time via hash set promotion.
+	{
+		arena.reset(&ar)
+		diag.bag_reset(&bag)
+		sb, _ := strings.builder_make_len_cap(0, 96 * 1024, sa)
+		strings.write_string(&sb, "<div")
+		for i in 0 ..< 5000 {
+			strings.write_string(&sb, " a")
+			strings.write_int(&sb, i)
+			strings.write_string(&sb, "=\"1\"")
+		}
+		strings.write_string(&sb, " a42=\"dup\"></div>")
+		src := strings.to_string(sb)
+
+		t0 := time.tick_now()
+		res := parse_string(&ar, src, &bag)
+		elapsed_ms := time.duration_milliseconds(time.tick_since(t0))
+		testing.expect(t, res.doc != nil && !res.oom_hit && res.has_errors)
+		testing.expectf(t, elapsed_ms < 500.0, "5,000-attr tag took %.1fms (expected O(A))", elapsed_ms)
+		el := res.doc.children[0].(^Element)
+		testing.expect_value(t, len(el.attrs), 5001)
+		testing.expect(t, el.attrs[5000].(^Attribute).is_duplicate)
+		testing.expect_value(t, len(bag.items), 1)
+		testing.expect_value(t, bag.items[0].code, DIAG_H_SVELTE_DUPLICATE_ATTR)
+		testing.expect(t, verify_svelte_ast_invariants(t, res.doc, len(src), "attrs_5000_linear"))
+	}
 }

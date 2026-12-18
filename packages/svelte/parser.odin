@@ -2,12 +2,14 @@
 package mimir_svelte
 
 import "core:mem"
+import "core:unicode/utf8"
 import "mimir:arena"
 import js_ast "mimir:ast"
 import "mimir:diag"
 import js_parser "mimir:parser"
 import "mimir:source"
 import sp "mimir:span"
+import "mimir:syntax"
 import css_parser "mimir_css:parser"
 import css_syntax "mimir_css:syntax"
 import html "../html"
@@ -36,6 +38,17 @@ Open_Entry :: struct {
 }
 
 @(private = "file")
+SEEN_ATTRS_INLINE_CAP :: 16
+
+@(private = "file")
+Seen_Attrs :: struct {
+	inline_buf: [SEEN_ATTRS_INLINE_CAP]string,
+	inline_len: int,
+	use_set:    bool,
+	set:        map[string]struct{},
+}
+
+@(private = "file")
 Parser :: struct {
 	a:                      ^arena.Arena,
 	alloc:                  mem.Allocator,
@@ -56,7 +69,11 @@ Parser :: struct {
 	oom_hit:                bool,
 	recovery_limit_emitted: bool,
 	depth_limit_emitted:    bool,
+	open_block_counts:      [5]u32,
 	open_stack:             [dynamic]Open_Entry,
+	node_scratch:           [dynamic]Node,
+	attr_scratch:           [dynamic]Attr_Item,
+	part_scratch:           [dynamic]Attribute_Part,
 	doc:                    ^Document,
 	extra_scripts:          [dynamic]^Script_Block,
 	extra_styles:           [dynamic]^Style_Block,
@@ -194,6 +211,9 @@ parse :: proc(
 		doc            = doc,
 	}
 	p.open_stack.allocator = alloc
+	p.node_scratch.allocator = alloc
+	p.attr_scratch.allocator = alloc
+	p.part_scratch.allocator = alloc
 	p.extra_scripts.allocator = alloc
 	p.extra_styles.allocator = alloc
 
@@ -385,6 +405,32 @@ js_parse_opts :: proc "contextless" (p: ^Parser) -> js_parser.Parse_Options {
 	}
 }
 
+@(private = "file")
+check_js_oom :: proc(p: ^Parser, has_fatal: bool, bag_before: int, nil_result: bool) {
+	if !has_fatal || p.oom_hit {
+		return
+	}
+	if !p.opts.loose && p.bag != nil {
+		for i := bag_before; i < len(p.bag.items); i += 1 {
+			if p.bag.items[i].code == diag.DIAG_X_ENGINE_OOM {
+				emit_oom(p)
+				return
+			}
+		}
+		if nil_result && p.a != nil && p.a.mode == .Static_VM && p.a.curr_block != nil && p.a.curr_block.committed >= p.a.curr_block.reserved {
+			emit_oom(p)
+		}
+		return
+	}
+	if nil_result {
+		emit_oom(p)
+		return
+	}
+	if p.a != nil && p.a.mode == .Static_VM && p.a.curr_block != nil && p.a.curr_block.committed >= p.a.curr_block.reserved {
+		emit_oom(p)
+	}
+}
+
 @(private = "file", require_results)
 active_bag :: proc "contextless" (p: ^Parser) -> ^diag.Diag_Bag {
 	return nil if p.opts.loose else p.bag
@@ -395,10 +441,25 @@ active_bag :: proc "contextless" (p: ^Parser) -> ^diag.Diag_Bag {
 // =============================================================================
 
 @(private = "file", require_results)
+_open_kind_block_idx :: #force_inline proc "contextless" (k: Open_Kind) -> (idx: int, is_block: bool) {
+	#partial switch k {
+	case .If_Block:      return 0, true
+	case .Each_Block:    return 1, true
+	case .Await_Block:   return 2, true
+	case .Key_Block:     return 3, true
+	case .Snippet_Block: return 4, true
+	}
+	return 0, false
+}
+
+@(private = "file", require_results)
 push_open :: proc(p: ^Parser, entry: Open_Entry) -> bool {
 	if _, err := append(&p.open_stack, entry); err != nil {
 		emit_oom(p)
 		return false
+	}
+	if idx, ok := _open_kind_block_idx(entry.kind); ok {
+		p.open_block_counts[idx] += 1
 	}
 	return true
 }
@@ -406,7 +467,10 @@ push_open :: proc(p: ^Parser, entry: Open_Entry) -> bool {
 @(private = "file")
 pop_open :: proc(p: ^Parser) {
 	if len(p.open_stack) > 0 {
-		_ = pop(&p.open_stack)
+		entry := pop(&p.open_stack)
+		if idx, ok := _open_kind_block_idx(entry.kind); ok {
+			p.open_block_counts[idx] -= 1
+		}
 	}
 }
 
@@ -494,6 +558,9 @@ peek_block_clause :: proc(s: ^Scanner) -> (kw: string, ok: bool) #no_bounds_chec
 	for i < s.end && html.is_ascii_alpha(s.src[i]) {
 		i += 1
 	}
+	if i < s.end && is_js_ident_continue_at(s.src, i) {
+		return "", false
+	}
 	return s.src[start:i], true
 }
 
@@ -530,40 +597,27 @@ peek_block_close :: proc(s: ^Scanner) -> (kw: string, ok: bool) #no_bounds_check
 	return word, true
 }
 
+// Check if `kw` closes an active enclosing block on `p.open_stack` in O(1).
 @(private = "file", require_results)
-block_kind_name :: proc "contextless" (k: Open_Kind) -> string {
-	#partial switch k {
-	case .If_Block:      return "if"
-	case .Each_Block:    return "each"
-	case .Await_Block:   return "await"
-	case .Key_Block:     return "key"
-	case .Snippet_Block: return "snippet"
-	}
-	return ""
-}
-
-// Check if `kw` closes an active enclosing block on `p.open_stack`.
-@(private = "file", require_results)
-has_enclosing_block :: proc "contextless" (p: ^Parser, kw: string) -> bool {
-	for i := len(p.open_stack) - 1; i >= 0; i -= 1 {
-		if block_kind_name(p.open_stack[i].kind) == kw {
-			return true
-		}
+has_enclosing_block :: #force_inline proc "contextless" (p: ^Parser, kw: string) -> bool {
+	switch kw {
+	case "if":      return p.open_block_counts[0] > 0
+	case "each":    return p.open_block_counts[1] > 0
+	case "await":   return p.open_block_counts[2] > 0
+	case "key":     return p.open_block_counts[3] > 0
+	case "snippet": return p.open_block_counts[4] > 0
 	}
 	return false
 }
 
-// Check if `{:kw` belongs to an active enclosing block on `p.open_stack`.
+// Check if `{:kw` belongs to an active enclosing block on `p.open_stack` in O(1).
 @(private = "file", require_results)
-has_enclosing_clause_owner :: proc "contextless" (p: ^Parser, kw: string) -> bool {
-	for i := len(p.open_stack) - 1; i >= 0; i -= 1 {
-		k := p.open_stack[i].kind
-		if (kw == "else" || kw == "elseif") && (k == .If_Block || k == .Each_Block) {
-			return true
-		}
-		if (kw == "then" || kw == "catch") && k == .Await_Block {
-			return true
-		}
+has_enclosing_clause_owner :: #force_inline proc "contextless" (p: ^Parser, kw: string) -> bool {
+	if kw == "else" || kw == "elseif" {
+		return p.open_block_counts[0] > 0 || p.open_block_counts[1] > 0
+	}
+	if kw == "then" || kw == "catch" {
+		return p.open_block_counts[2] > 0
 	}
 	return false
 }
@@ -585,8 +639,10 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 		return nil
 	}
 
-	nodes: [dynamic]Node
-	nodes.allocator = p.alloc
+	mark := len(p.node_scratch)
+	defer if len(p.node_scratch) > mark {
+		resize(&p.node_scratch, mark)
+	}
 
 	for !sc_at_eof(&p.sc) && !p.oom_hit {
 		loop_start := p.sc.pos
@@ -596,7 +652,7 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 			// Comment `<!-- ... -->`
 			if sc_starts_with(&p.sc, "<!--") {
 				cm := parse_html_comment(p)
-				if !append_node(p, &nodes, cm) {
+				if !append_node(p, &p.node_scratch, cm) {
 					break
 				}
 				continue
@@ -646,7 +702,7 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 							found = close_raw,
 						)
 					}
-					if !append_node(p, &nodes, make_bogus(p, end_start, p.sc.pos, DIAG_H_SVELTE_STRAY_END_TAG)) {
+					if !append_node(p, &p.node_scratch, make_bogus(p, end_start, p.sc.pos, DIAG_H_SVELTE_STRAY_END_TAG)) {
 						break
 					}
 					continue
@@ -655,7 +711,7 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 				end_start := p.sc.pos
 				consume_closing_tag(p)
 				emit_error(p, DIAG_H_SVELTE_STRAY_END_TAG, sc_span(&p.sc, end_start, p.sc.pos), "svelte.stray_end_tag", "malformed closing tag")
-				if !append_node(p, &nodes, make_bogus(p, end_start, p.sc.pos, DIAG_H_SVELTE_STRAY_END_TAG)) {
+				if !append_node(p, &p.node_scratch, make_bogus(p, end_start, p.sc.pos, DIAG_H_SVELTE_STRAY_END_TAG)) {
 					break
 				}
 				continue
@@ -664,7 +720,7 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 			// DOCTYPE `<!DOCTYPE ...>`
 			if sc_starts_with_ci(&p.sc, "<!doctype") {
 				dt := parse_doctype_element(p)
-				if !append_node(p, &nodes, dt) {
+				if !append_node(p, &p.node_scratch, dt) {
 					break
 				}
 				continue
@@ -673,7 +729,7 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 			// XML Processing Instruction `<? ... ?>`
 			if sc_starts_with(&p.sc, "<?") {
 				pi := parse_processing_instruction(p)
-				if !append_node(p, &nodes, pi) {
+				if !append_node(p, &p.node_scratch, pi) {
 					break
 				}
 				continue
@@ -682,7 +738,7 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 			// CDATA `<![CDATA[ ... ]]>`
 			if sc_starts_with(&p.sc, "<![CDATA[") {
 				cd := parse_cdata_text(p)
-				if !append_node(p, &nodes, cd) {
+				if !append_node(p, &p.node_scratch, cd) {
 					break
 				}
 				continue
@@ -712,7 +768,7 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 
 				n := parse_element_or_special(p, depth, ns)
 				if n != nil {
-					if !append_node(p, &nodes, n) {
+					if !append_node(p, &p.node_scratch, n) {
 						break
 					}
 				}
@@ -721,7 +777,7 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 
 			// Lone `<` in text (e.g. `a < b`).
 			txt := parse_text(p, consume_leading_lt = true)
-			if !append_node(p, &nodes, txt) {
+			if !append_node(p, &p.node_scratch, txt) {
 				break
 			}
 			continue
@@ -742,7 +798,7 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 			}
 
 			n := parse_mustache(p, depth, ns)
-			if !append_node(p, &nodes, n) {
+			if !append_node(p, &p.node_scratch, n) {
 				break
 			}
 			continue
@@ -750,7 +806,7 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 
 		// Regular text run.
 		txt := parse_text(p, consume_leading_lt = false)
-		if !append_node(p, &nodes, txt) {
+		if !append_node(p, &p.node_scratch, txt) {
 			break
 		}
 
@@ -760,10 +816,15 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 		}
 	}
 
-	if len(nodes) == 0 {
+	if len(p.node_scratch) == mark {
 		return nil
 	}
-	return nodes[:]
+	out, serr := arena.alloc_slice_clone_fast(p.a, p.node_scratch[mark:])
+	if serr != nil {
+		emit_oom(p)
+		return nil
+	}
+	return out
 }
 
 @(private = "file", require_results)
@@ -907,16 +968,23 @@ parse_processing_instruction :: proc(p: ^Parser) -> Node {
 	p.sc.pos += 2 // skip `<?`
 	data_start := p.sc.pos
 	data_end := p.sc.end
+	closed := false
 	for p.sc.pos + 1 < p.sc.end {
 		if p.sc.src[p.sc.pos] == '?' && p.sc.src[p.sc.pos + 1] == '>' {
 			data_end = p.sc.pos
 			p.sc.pos += 2
+			closed = true
 			break
 		}
 		p.sc.pos += 1
 	}
+	flags: Node_Flags
+	if !closed {
+		p.sc.pos = p.sc.end
+		flags += {.Unclosed}
+	}
 	return alloc_node(p, Comment{
-		header    = Node_Header{span = sc_span(&p.sc, start, p.sc.pos)},
+		header    = Node_Header{span = sc_span(&p.sc, start, p.sc.pos), flags = flags},
 		data_span = sc_span(&p.sc, data_start, data_end),
 		data      = p.sc.src[data_start:data_end],
 	}, .Comment)
@@ -1352,9 +1420,11 @@ can_implicitly_close_element :: proc(p: ^Parser, open_known: html.Known_Tag) -> 
 	if sc_starts_with(&p.sc, "</") {
 		if close_raw, ok := peek_close_tag_name(&p.sc); ok {
 			close_lower, oom := ascii_lower_in_arena(p.a, close_raw)
-			if !oom {
-				return html.can_implicitly_close_on_end_known(open_known, html.classify_known_tag(close_lower))
+			if oom {
+				emit_oom(p)
+				return false
 			}
+			return html.can_implicitly_close_on_end_known(open_known, html.classify_known_tag(close_lower))
 		}
 		return false
 	}
@@ -1362,9 +1432,11 @@ can_implicitly_close_element :: proc(p: ^Parser, open_known: html.Known_Tag) -> 
 		next_tag := peek_open_tag_name(&p.sc)
 		if len(next_tag) > 0 {
 			next_lower, oom := ascii_lower_in_arena(p.a, next_tag)
-			if !oom {
-				return html.should_implicitly_close_on_start_known(open_known, html.classify_known_tag(next_lower))
+			if oom {
+				emit_oom(p)
+				return false
 			}
+			return html.should_implicitly_close_on_start_known(open_known, html.classify_known_tag(next_lower))
 		}
 	}
 	return false
@@ -1416,8 +1488,10 @@ consume_closing_tag :: proc(p: ^Parser) {
 
 @(private = "file", require_results)
 parse_interpolated_rawtext :: proc(p: ^Parser, lower_tag: string) -> []Node {
-	nodes: [dynamic]Node
-	nodes.allocator = p.alloc
+	mark := len(p.node_scratch)
+	defer if len(p.node_scratch) > mark {
+		resize(&p.node_scratch, mark)
+	}
 	tlen := len(lower_tag)
 
 	for !sc_at_eof(&p.sc) && !p.oom_hit {
@@ -1439,13 +1513,13 @@ parse_interpolated_rawtext :: proc(p: ^Parser, lower_tag: string) -> []Node {
 				rbrace, found := find_matching_rbrace(p.sc.src, p.sc.pos + 1, p.sc.end)
 				p.sc.pos = rbrace + 1 if found else p.sc.end
 				emit_error(p, DIAG_H_SVELTE_BLOCK_IN_RAWTEXT, sc_span(&p.sc, bstart, p.sc.pos), "svelte.block_in_rawtext", "blocks and special tags are not allowed inside rawtext elements")
-				if !append_node(p, &nodes, make_bogus(p, bstart, p.sc.pos, DIAG_H_SVELTE_BLOCK_IN_RAWTEXT)) {
+				if !append_node(p, &p.node_scratch, make_bogus(p, bstart, p.sc.pos, DIAG_H_SVELTE_BLOCK_IN_RAWTEXT)) {
 					break
 				}
 				continue
 			}
 			expr_node := parse_expression_tag(p, p.sc.pos)
-			if !append_node(p, &nodes, expr_node) {
+			if !append_node(p, &p.node_scratch, expr_node) {
 				break
 			}
 			continue
@@ -1483,15 +1557,20 @@ parse_interpolated_rawtext :: proc(p: ^Parser, lower_tag: string) -> []Node {
 			raw    = raw,
 			value  = decoded,
 		}, .Text)
-		if !append_node(p, &nodes, tn) {
+		if !append_node(p, &p.node_scratch, tn) {
 			break
 		}
 	}
 
-	if len(nodes) == 0 {
+	if len(p.node_scratch) == mark {
 		return nil
 	}
-	return nodes[:]
+	out, serr := arena.alloc_slice_clone_fast(p.a, p.node_scratch[mark:])
+	if serr != nil {
+		emit_oom(p)
+		return nil
+	}
+	return out
 }
 
 // =============================================================================
@@ -1572,7 +1651,9 @@ parse_top_level_script :: proc(p: ^Parser, open_start: int, open_name_span: sp.S
 	// Parse `generics="..."` type parameter list via Phase 0 hook.
 	generics_decl: ^js_ast.Ts_Type_Parameter_Declaration
 	if generics_span != sp.SPAN_NONE && !sp.is_empty(generics_span) && !p.oom_hit {
+		g_bag_before := len(p.bag.items) if p.bag != nil else 0
 		gres := js_parser.parse_ts_type_params_section(p.a, p.host_sf, generics_span, active_bag(p), js_parse_opts(p))
+		check_js_oom(p, gres.has_fatal_error, g_bag_before, gres.type_params == nil)
 		generics_decl = gres.type_params
 		if gres.has_errors && !p.opts.loose {
 			p.has_errors = true
@@ -1583,6 +1664,7 @@ parse_top_level_script :: proc(p: ^Parser, open_start: int, open_name_span: sp.S
 	parse_res: js_parser.Parse_Result
 	parsed := false
 	if p.opts.parse_scripts && !p.oom_hit {
+		s_bag_before := len(p.bag.items) if p.bag != nil else 0
 		sec_desc := source.descriptor_ts(.Module) if is_ts else source.descriptor_js(.Module)
 		sec_desc.host = .Svelte
 		sec_desc.extension = .Svelte
@@ -1590,6 +1672,7 @@ parse_top_level_script :: proc(p: ^Parser, open_start: int, open_name_span: sp.S
 		parse_res = js_parser.parse_section(p.a, p.host_sf, body_span, sec_desc, active_bag(p), js_parser.Parse_Options{
 			recovery_mode = .Sync_Statements if p.opts.loose else .Fail_Fast,
 		})
+		check_js_oom(p, parse_res.has_fatal_error, s_bag_before, parse_res.program == nil)
 		parsed = true
 		if parse_res.has_errors && !p.opts.loose {
 			p.has_errors = true
@@ -1725,11 +1808,12 @@ parse_top_level_style :: proc(p: ^Parser, open_start: int, open_name_span: sp.Sp
 
 @(private = "file", require_results)
 parse_tag_attrs :: proc(p: ^Parser, is_static_only: bool) -> (attrs: []Attr_Item, self_closing: bool, unclosed: bool) {
-	items: [dynamic]Attr_Item
-	items.allocator = p.alloc
+	mark := len(p.attr_scratch)
+	defer if len(p.attr_scratch) > mark {
+		resize(&p.attr_scratch, mark)
+	}
 
-	seen_attrs: [dynamic]string
-	seen_attrs.allocator = p.alloc
+	seen_attrs: Seen_Attrs
 
 	for !sc_at_eof(&p.sc) && !p.oom_hit {
 		loop_start := p.sc.pos
@@ -1760,12 +1844,17 @@ parse_tag_attrs :: proc(p: ^Parser, is_static_only: bool) -> (attrs: []Attr_Item
 		if sc_starts_with(&p.sc, "<!--") {
 			cstart := p.sc.pos
 			p.sc.pos += 4
+			closed := false
 			for p.sc.pos + 2 < p.sc.end {
 				if p.sc.src[p.sc.pos] == '-' && p.sc.src[p.sc.pos + 1] == '-' && p.sc.src[p.sc.pos + 2] == '>' {
 					p.sc.pos += 3
+					closed = true
 					break
 				}
 				p.sc.pos += 1
+			}
+			if !closed {
+				p.sc.pos = p.sc.end
 			}
 			emit_error(p, DIAG_H_SVELTE_HTML_COMMENT_IN_TAG, sc_span(&p.sc, cstart, p.sc.pos), "svelte.html_comment_in_tag", "HTML comments are not allowed inside opening tags; use // or /* */ instead")
 			continue
@@ -1804,7 +1893,7 @@ parse_tag_attrs :: proc(p: ^Parser, is_static_only: bool) -> (attrs: []Attr_Item
 
 			item := parse_curly_attr_item(p, &seen_attrs)
 			if item != nil {
-				if _, aerr := append(&items, item); aerr != nil {
+				if _, aerr := append(&p.attr_scratch, item); aerr != nil {
 					emit_oom(p)
 					break
 				}
@@ -1821,7 +1910,7 @@ parse_tag_attrs :: proc(p: ^Parser, is_static_only: bool) -> (attrs: []Attr_Item
 
 		item := parse_named_attr_or_directive(p, is_static_only, &seen_attrs)
 		if item != nil {
-			if _, aerr := append(&items, item); aerr != nil {
+			if _, aerr := append(&p.attr_scratch, item); aerr != nil {
 				emit_oom(p)
 				break
 			}
@@ -1833,15 +1922,20 @@ parse_tag_attrs :: proc(p: ^Parser, is_static_only: bool) -> (attrs: []Attr_Item
 		}
 	}
 
-	if len(items) == 0 {
+	if len(p.attr_scratch) == mark {
 		return nil, self_closing, unclosed
 	}
-	return items[:], self_closing, unclosed
+	out, serr := arena.alloc_slice_clone_fast(p.a, p.attr_scratch[mark:])
+	if serr != nil {
+		emit_oom(p)
+		return nil, self_closing, unclosed
+	}
+	return out, self_closing, unclosed
 }
 
 // Parse `{...spread}`, `{@attach expr}`, or `{prop}` shorthand inside an opening tag.
 @(private = "file", require_results)
-parse_curly_attr_item :: proc(p: ^Parser, seen_attrs: ^[dynamic]string) -> Attr_Item {
+parse_curly_attr_item :: proc(p: ^Parser, seen_attrs: ^Seen_Attrs) -> Attr_Item {
 	start := p.sc.pos
 	p.sc.pos += 1 // skip `{`
 	sc_skip_ws(&p.sc)
@@ -1975,7 +2069,7 @@ parse_curly_attr_item :: proc(p: ^Parser, seen_attrs: ^[dynamic]string) -> Attr_
 parse_named_attr_or_directive :: proc(
 	p: ^Parser,
 	is_static_only: bool,
-	seen_attrs: ^[dynamic]string,
+	seen_attrs: ^Seen_Attrs,
 ) -> Attr_Item {
 	start := p.sc.pos
 	for p.sc.pos < p.sc.end && !is_attr_name_stop(p.sc.src[p.sc.pos]) {
@@ -2008,7 +2102,19 @@ parse_named_attr_or_directive :: proc(
 		emit_error(p, DIAG_H_SVELTE_DUPLICATE_ATTR, name_span, "svelte.duplicate_attr", "duplicate attribute", found = raw_name)
 	}
 
-	sc_skip_ws(&p.sc)
+	if unterm_pre, c_pre := sc_skip_tag_ws_and_comments(&p.sc); unterm_pre {
+		emit_error(p, DIAG_H_SVELTE_UNTERMINATED_TAG_COMMENT, sc_span(&p.sc, c_pre, p.sc.pos), "svelte.unterminated_tag_comment", "unterminated /* */ comment inside opening tag")
+		return alloc_struct(p, Attribute{
+			span         = sc_span(&p.sc, start, name_end),
+			name_span    = name_span,
+			value_span   = sp.SPAN_NONE,
+			name         = raw_name,
+			lower_name   = lower_name,
+			quote        = .None,
+			has_value    = false,
+			is_duplicate = is_dup,
+		})
+	}
 	if sc_at_eof(&p.sc) || sc_peek(&p.sc) != '=' {
 		return alloc_struct(p, Attribute{
 			span         = sc_span(&p.sc, start, name_end),
@@ -2024,7 +2130,19 @@ parse_named_attr_or_directive :: proc(
 
 	// Consume `=` and value.
 	p.sc.pos += 1
-	sc_skip_ws(&p.sc)
+	if unterm_post, c_post := sc_skip_tag_ws_and_comments(&p.sc); unterm_post {
+		emit_error(p, DIAG_H_SVELTE_UNTERMINATED_TAG_COMMENT, sc_span(&p.sc, c_post, p.sc.pos), "svelte.unterminated_tag_comment", "unterminated /* */ comment inside opening tag")
+		return alloc_struct(p, Attribute{
+			span         = sc_span(&p.sc, start, p.sc.pos),
+			name_span    = name_span,
+			value_span   = sp.SPAN_NONE,
+			name         = raw_name,
+			lower_name   = lower_name,
+			quote        = .None,
+			has_value    = false,
+			is_duplicate = is_dup,
+		})
+	}
 
 	if sc_at_eof(&p.sc) || sc_peek(&p.sc) == '>' {
 		emit_error(p, DIAG_H_SVELTE_MISSING_ATTR_VALUE, sc_span(&p.sc, start, p.sc.pos), "svelte.missing_attr_value", "expected attribute value after '='")
@@ -2052,6 +2170,7 @@ parse_named_attr_or_directive :: proc(
 					embedding = .Inline_Declarations,
 					dialects  = {.Html_Quote_Entities},
 				},
+				skip_comments = true,
 			}
 			inline_css = css_parser.parse_section(p.a, p.host_sf, txt.span, active_bag(p), inline_opts)
 			has_inline_css = true
@@ -2087,7 +2206,7 @@ parse_directive :: proc(
 	raw_name: string,
 	colon_idx: int,
 	kind: Directive_Kind,
-	seen_attrs: ^[dynamic]string,
+	seen_attrs: ^Seen_Attrs,
 ) -> ^Directive {
 	rest := raw_name[colon_idx + 1:]
 	rest_start := start + colon_idx + 1
@@ -2142,7 +2261,19 @@ parse_directive :: proc(
 		}
 	}
 
-	sc_skip_ws(&p.sc)
+	if unterm_pre, c_pre := sc_skip_tag_ws_and_comments(&p.sc); unterm_pre {
+		emit_error(p, DIAG_H_SVELTE_UNTERMINATED_TAG_COMMENT, sc_span(&p.sc, c_pre, p.sc.pos), "svelte.unterminated_tag_comment", "unterminated /* */ comment inside opening tag")
+		return alloc_struct(p, Directive{
+			span         = sc_span(&p.sc, start, start + len(raw_name)),
+			name_span    = dir_name_span,
+			expr_span    = sp.SPAN_NONE,
+			kind         = kind,
+			name         = dir_name,
+			modifiers    = mods[:] if len(mods) > 0 else nil,
+			has_value    = false,
+			is_shorthand = true,
+		})
+	}
 	if sc_at_eof(&p.sc) || sc_peek(&p.sc) != '=' {
 		return alloc_struct(p, Directive{
 			span         = sc_span(&p.sc, start, start + len(raw_name)),
@@ -2158,7 +2289,19 @@ parse_directive :: proc(
 
 	// Consume `=` and directive value.
 	p.sc.pos += 1
-	sc_skip_ws(&p.sc)
+	if unterm_post, c_post := sc_skip_tag_ws_and_comments(&p.sc); unterm_post {
+		emit_error(p, DIAG_H_SVELTE_UNTERMINATED_TAG_COMMENT, sc_span(&p.sc, c_post, p.sc.pos), "svelte.unterminated_tag_comment", "unterminated /* */ comment inside opening tag")
+		return alloc_struct(p, Directive{
+			span         = sc_span(&p.sc, start, p.sc.pos),
+			name_span    = dir_name_span,
+			expr_span    = sp.SPAN_NONE,
+			kind         = kind,
+			name         = dir_name,
+			modifiers    = mods[:] if len(mods) > 0 else nil,
+			has_value    = true,
+			is_shorthand = false,
+		})
+	}
 
 	expr: js_ast.Expr
 	expr_span := sp.SPAN_NONE
@@ -2285,8 +2428,10 @@ parse_attr_value :: proc(
 		p.sc.pos += 1
 		content_start := p.sc.pos
 
-		part_list: [dynamic]Attribute_Part
-		part_list.allocator = p.alloc
+		mark := len(p.part_scratch)
+		defer if len(p.part_scratch) > mark {
+			resize(&p.part_scratch, mark)
+		}
 
 		closed := false
 		for !sc_at_eof(&p.sc) && !p.oom_hit {
@@ -2310,7 +2455,7 @@ parse_attr_value :: proc(
 						expr_span = sp.SPAN_NONE,
 					}, .Expression_Tag)
 					if et != nil {
-						if _, aerr := append(&part_list, et); aerr != nil {
+						if _, aerr := append(&p.part_scratch, et); aerr != nil {
 							emit_oom(p)
 							break
 						}
@@ -2327,7 +2472,7 @@ parse_attr_value :: proc(
 					expr      = expr,
 				}, .Expression_Tag)
 				if et != nil {
-					if _, aerr := append(&part_list, et); aerr != nil {
+					if _, aerr := append(&p.part_scratch, et); aerr != nil {
 						emit_oom(p)
 						break
 					}
@@ -2363,7 +2508,7 @@ parse_attr_value :: proc(
 				value  = decoded,
 			}, .Text)
 			if tn != nil {
-				if _, aerr := append(&part_list, tn); aerr != nil {
+				if _, aerr := append(&p.part_scratch, tn); aerr != nil {
 					emit_oom(p)
 					break
 				}
@@ -2374,25 +2519,35 @@ parse_attr_value :: proc(
 			emit_error(p, DIAG_H_SVELTE_UNTERMINATED_ATTR, sc_span(&p.sc, vstart, p.sc.pos), "svelte.unterminated_attr", "unterminated quoted attribute value")
 		}
 		// Empty quoted string `""` produces a single empty Text part matching Svelte AST.
-		if len(part_list) == 0 && !p.oom_hit {
+		if len(p.part_scratch) == mark && !p.oom_hit {
 			tn := alloc_node(p, Text{
 				header = Node_Header{span = sc_span(&p.sc, content_start, content_start)},
 				raw    = "",
 				value  = "",
 			}, .Text)
 			if tn != nil {
-				if _, aerr := append(&part_list, tn); aerr != nil {
+				if _, aerr := append(&p.part_scratch, tn); aerr != nil {
 					emit_oom(p)
 				}
 			}
 		}
-		return part_list[:] if len(part_list) > 0 else nil, quote, sc_span(&p.sc, vstart, p.sc.pos), has_entities, false
+		if len(p.part_scratch) > mark {
+			sl, serr := arena.alloc_slice_clone_fast(p.a, p.part_scratch[mark:])
+			if serr == nil {
+				parts = sl
+			} else {
+				emit_oom(p)
+			}
+		}
+		return parts, quote, sc_span(&p.sc, vstart, p.sc.pos), has_entities, false
 	}
 
 	// 3. Unquoted attribute value (`a=foo`, `a=x{y}z`, `<div a=/>`).
 	vstart := p.sc.pos
-	part_list: [dynamic]Attribute_Part
-	part_list.allocator = p.alloc
+	mark := len(p.part_scratch)
+	defer if len(p.part_scratch) > mark {
+		resize(&p.part_scratch, mark)
+	}
 
 	for !sc_at_eof(&p.sc) && !p.oom_hit {
 		c := sc_peek(&p.sc)
@@ -2418,7 +2573,7 @@ parse_attr_value :: proc(
 				expr      = expr,
 			}, .Expression_Tag)
 			if et != nil {
-				if _, aerr := append(&part_list, et); aerr != nil {
+				if _, aerr := append(&p.part_scratch, et); aerr != nil {
 					emit_oom(p)
 					break
 				}
@@ -2459,14 +2614,22 @@ parse_attr_value :: proc(
 			value  = decoded,
 		}, .Text)
 		if tn != nil {
-			if _, aerr := append(&part_list, tn); aerr != nil {
+			if _, aerr := append(&p.part_scratch, tn); aerr != nil {
 				emit_oom(p)
 				break
 			}
 		}
 	}
 
-	return part_list[:] if len(part_list) > 0 else nil, .Unquoted, sc_span(&p.sc, vstart, p.sc.pos), has_entities, false
+	if len(p.part_scratch) > mark {
+		sl, serr := arena.alloc_slice_clone_fast(p.a, p.part_scratch[mark:])
+		if serr == nil {
+			parts = sl
+		} else {
+			emit_oom(p)
+		}
+	}
+	return parts, .Unquoted, sc_span(&p.sc, vstart, p.sc.pos), has_entities, false
 }
 
 // =============================================================================
@@ -2535,12 +2698,12 @@ parse_mustache :: proc(p: ^Parser, depth: u32, ns: Namespace) -> Node {
 
 @(private = "file", require_results)
 is_let_declaration_tag :: proc(p: ^Parser) -> bool #no_bounds_check {
-	after_let := html.simd_skip_html_ws(p.sc.src, p.sc.pos + 3, p.sc.end)
+	after_let := skip_ws_and_comments_from(p.sc.src, p.sc.pos + 3, p.sc.end)
 	if after_let >= p.sc.end {
 		return true
 	}
 	nb := p.sc.src[after_let]
-	// `{let x = 1}`, `{let { a } = obj}`, `{let [a] = arr}`, or loose `{let }`!
+	// `{let x = 1}`, `{let /* c */ x = 1}`, `{let { a } = obj}`, `{let [a] = arr}`, or loose `{let }`!
 	if nb == '{' || nb == '[' || nb == '}' {
 		return true
 	}
@@ -2594,6 +2757,7 @@ parse_inline_decl_tag :: proc(p: ^Parser, start: int, is_const: bool) -> Node {
 		allow_await = p.opts.allow_async,
 		has_keyword = true,
 	)
+	check_js_oom(p, res.has_fatal_error, saved_bag_len, res.decl == nil)
 
 	decl_end_local := clamp_local_pos(p, res.end_offset)
 	p.sc.pos = max(decl_end_local, decl_start)
@@ -2601,7 +2765,7 @@ parse_inline_decl_tag :: proc(p: ^Parser, start: int, is_const: bool) -> Node {
 
 	if res.has_errors || sc_peek(&p.sc) != '}' {
 		if p.opts.loose {
-			if p.bag != nil {
+			if p.bag != nil && !p.oom_hit {
 				diag.bag_rewind(p.bag, saved_bag_len)
 			}
 			rbrace, found := find_matching_rbrace(p.sc.src, decl_start, p.sc.end)
@@ -2643,11 +2807,28 @@ parse_inline_decl_tag :: proc(p: ^Parser, start: int, is_const: bool) -> Node {
 // =============================================================================
 
 @(private = "file", require_results)
+_ident_char_len :: #force_inline proc "contextless" (src: string, pos: int) -> int #no_bounds_check {
+	if pos >= len(src) {
+		return 0
+	}
+	if src[pos] < 0x80 {
+		return 1
+	}
+	_, sz := utf8.decode_rune_in_string(src[pos:])
+	return sz if sz > 0 else 1
+}
+
+@(private = "file", require_results)
 parse_special_tag :: proc(p: ^Parser, start: int) -> Node {
 	p.sc.pos += 1 // skip `@`
 	kw_start := p.sc.pos
 	for p.sc.pos < p.sc.end && html.is_ascii_alpha(p.sc.src[p.sc.pos]) {
 		p.sc.pos += 1
+	}
+	if p.sc.pos < p.sc.end && is_js_ident_continue_at(p.sc.src, p.sc.pos) {
+		for p.sc.pos < p.sc.end && is_js_ident_continue_at(p.sc.src, p.sc.pos) {
+			p.sc.pos += _ident_char_len(p.sc.src, p.sc.pos)
+		}
 	}
 	kw := p.sc.src[kw_start:p.sc.pos]
 
@@ -2681,6 +2862,7 @@ parse_special_tag :: proc(p: ^Parser, start: int) -> Node {
 			return make_bogus(p, start, p.sc.pos, DIAG_H_SVELTE_INVALID_CONST_TAG)
 		}
 		decl_start := p.sc.pos
+		c_bag_before := len(p.bag.items) if p.bag != nil else 0
 		res := js_parser.parse_var_decl_until(
 			p.a,
 			p.host_sf,
@@ -2693,6 +2875,7 @@ parse_special_tag :: proc(p: ^Parser, start: int) -> Node {
 			has_keyword = false,
 			kind = .Const,
 		)
+		check_js_oom(p, res.has_fatal_error, c_bag_before, res.decl == nil)
 		decl_end := clamp_local_pos(p, res.end_offset)
 		p.sc.pos = max(decl_end, decl_start)
 		_ = skip_js_ws_and_comments(p)
@@ -2818,11 +3001,16 @@ parse_block_open :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> N
 	for p.sc.pos < p.sc.end && html.is_ascii_alpha(p.sc.src[p.sc.pos]) {
 		p.sc.pos += 1
 	}
+	if p.sc.pos < p.sc.end && is_js_ident_continue_at(p.sc.src, p.sc.pos) {
+		for p.sc.pos < p.sc.end && is_js_ident_continue_at(p.sc.src, p.sc.pos) {
+			p.sc.pos += _ident_char_len(p.sc.src, p.sc.pos)
+		}
+	}
 	kw := p.sc.src[kw_start:p.sc.pos]
 
 	switch kw {
 	case "if":
-		return parse_if_block(p, start, depth, ns, is_else_if = false)
+		return parse_if_block(p, start, depth, ns)
 	case "each":
 		return parse_each_block(p, start, depth, ns)
 	case "await":
@@ -2839,7 +3027,18 @@ parse_block_open :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> N
 }
 
 @(private = "file", require_results)
-parse_if_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace, is_else_if: bool) -> Node {
+parse_if_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> Node {
+	if p.oom_hit {
+		return nil
+	}
+	if depth > p.max_depth {
+		if !p.depth_limit_emitted {
+			p.depth_limit_emitted = true
+			emit_error(p, DIAG_H_SVELTE_DEPTH_LIMIT, sc_span(&p.sc, start, start), "svelte.depth_limit", "maximum template nesting depth exceeded")
+		}
+		return nil
+	}
+
 	sc_skip_ws(&p.sc)
 	test: js_ast.Expr
 	test_span := sp.SPAN_NONE
@@ -2858,18 +3057,28 @@ parse_if_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace, is_els
 		}
 	}
 
-	if !is_else_if {
-		if !push_open(p, Open_Entry{kind = .If_Block}) {
-			return nil
-		}
+	if !push_open(p, Open_Entry{kind = .If_Block}) {
+		return nil
 	}
 
 	consequent := parse_fragment(p, depth + 1, ns)
-	alternate: []Node
-	has_else := false
-	close_span := sp.SPAN_NONE
-	flags: Node_Flags
+	root := alloc_node(p, If_Block{
+		header     = Node_Header{span = sc_span(&p.sc, start, p.sc.pos)},
+		test_span  = test_span,
+		test       = test,
+		consequent = consequent,
+		close_span = sp.SPAN_NONE,
+		is_else_if = false,
+		has_else   = false,
+	}, .If_Block)
+	if root == nil {
+		pop_open(p)
+		return nil
+	}
 
+	cur := root
+
+	// Parse `{:else if ...}` / `{:elseif ...}` / `{:else}` chains iteratively (O(1) C stack).
 	for !sc_at_eof(&p.sc) && !p.oom_hit {
 		clause_kw, is_clause := peek_block_clause(&p.sc)
 		if !is_clause || (clause_kw != "else" && clause_kw != "elseif") {
@@ -2881,44 +3090,65 @@ parse_if_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace, is_els
 		p.sc.pos += 1 // `:`
 		sc_skip_ws(&p.sc)
 
+		is_chained_if := false
 		if clause_kw == "elseif" {
 			p.sc.pos += len("elseif")
 			emit_error(p, DIAG_H_SVELTE_INVALID_ELSEIF, sc_span(&p.sc, c_start, p.sc.pos), "svelte.invalid_elseif", "use '{:else if ...}' instead of '{:elseif ...}'")
-			if has_else {
-				emit_error(p, DIAG_H_SVELTE_DUPLICATE_ELSE, sc_span(&p.sc, c_start, p.sc.pos), "svelte.duplicate_else", "duplicate {:else} clause in {#if} block")
+			is_chained_if = true
+		} else {
+			// `else`
+			p.sc.pos += len("else")
+			sc_skip_ws(&p.sc)
+			if match_keyword_boundary(p.sc.src, p.sc.pos, "if") {
+				p.sc.pos += len("if")
+				is_chained_if = true
 			}
-			has_else = true
-			nested := parse_if_block(p, c_start, depth + 1, ns, is_else_if = true)
-			if nested != nil {
-				sl, serr := arena.alloc_slice_clone(p.a, []Node{nested})
-				if serr == nil {
-					alternate = sl
-				} else {
-					emit_oom(p)
-				}
-			}
-			break
 		}
 
-		// `else`
-		p.sc.pos += len("else")
-		sc_skip_ws(&p.sc)
-		if match_keyword_boundary(p.sc.src, p.sc.pos, "if") {
-			p.sc.pos += len("if")
-			if has_else {
+		if is_chained_if {
+			if cur.has_else {
 				emit_error(p, DIAG_H_SVELTE_DUPLICATE_ELSE, sc_span(&p.sc, c_start, p.sc.pos), "svelte.duplicate_else", "duplicate {:else} clause in {#if} block")
 			}
-			has_else = true
-			nested := parse_if_block(p, c_start, depth + 1, ns, is_else_if = true)
-			if nested != nil {
-				sl, serr := arena.alloc_slice_clone(p.a, []Node{nested})
-				if serr == nil {
-					alternate = sl
-				} else {
-					emit_oom(p)
+			cur.has_else = true
+
+			sc_skip_ws(&p.sc)
+			cond: js_ast.Expr
+			cond_span := sp.SPAN_NONE
+			if sc_at_eof(&p.sc) || sc_peek(&p.sc) == '}' {
+				if sc_peek(&p.sc) == '}' {
+					p.sc.pos += 1
+				}
+				emit_error(p, DIAG_H_SVELTE_INVALID_IF_BLOCK, sc_span(&p.sc, c_start, p.sc.pos), "svelte.missing_if_expr", "expected condition expression in {#if ...}")
+			} else {
+				e, es, ok := parse_embedded_expr(p, allow_sequence = true, in_tag = false)
+				cond = e
+				cond_span = es
+				if !ok {
+					emit_error(p, DIAG_H_SVELTE_INVALID_IF_BLOCK, sc_span(&p.sc, c_start, p.sc.pos), "svelte.invalid_if_expr", "malformed or unclosed {#if ...} condition")
 				}
 			}
-			break
+
+			branch_cons := parse_fragment(p, depth + 1, ns)
+			next_if := alloc_node(p, If_Block{
+				header     = Node_Header{span = sc_span(&p.sc, c_start, p.sc.pos)},
+				test_span  = cond_span,
+				test       = cond,
+				consequent = branch_cons,
+				close_span = sp.SPAN_NONE,
+				is_else_if = true,
+				has_else   = false,
+			}, .If_Block)
+			if next_if == nil {
+				break
+			}
+			sl, serr := arena.alloc_slice_clone_fast(p.a, []Node{next_if})
+			if serr != nil {
+				emit_oom(p)
+				break
+			}
+			cur.alternate = sl
+			cur = next_if
+			continue
 		}
 
 		// Plain `{:else}`
@@ -2928,34 +3158,40 @@ parse_if_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace, is_els
 			emit_error(p, DIAG_H_SVELTE_MISSING_CLOSING_BRACE, sc_span(&p.sc, c_start, p.sc.pos), "svelte.missing_rbrace", "expected '}' after ':else'")
 			recover_mustache_close(p)
 		}
-		if has_else {
+		if cur.has_else {
 			emit_error(p, DIAG_H_SVELTE_DUPLICATE_ELSE, sc_span(&p.sc, c_start, p.sc.pos), "svelte.duplicate_else", "duplicate {:else} clause in {#if} block")
 		}
-		has_else = true
-		alternate = parse_fragment(p, depth + 1, ns)
+		cur.has_else = true
+		cur.alternate = parse_fragment(p, depth + 1, ns)
 	}
 
-	if !is_else_if {
-		pop_open(p)
-		ok_close, cspan := try_consume_block_close(p, "if")
-		if ok_close {
-			close_span = cspan
-		} else {
-			flags += {.Unclosed}
-			emit_error(p, DIAG_H_SVELTE_UNCLOSED_BLOCK, sc_span(&p.sc, start, p.sc.pos), "svelte.unclosed_if", "unclosed {#if} block", expected = "{/if}")
+	// Finalize end spans of all chained `{:else if}` nodes iteratively before consuming `{/if}`.
+	end_before_close := sc_host_offset(&p.sc, p.sc.pos)
+	chain := root
+	for len(chain.alternate) == 1 {
+		next_if, ok_if := chain.alternate[0].(^If_Block)
+		if !ok_if || next_if == nil || !next_if.is_else_if {
+			break
 		}
+		next_if.header.span.end = end_before_close
+		chain = next_if
 	}
 
-	return alloc_node(p, If_Block{
-		header     = Node_Header{span = sc_span(&p.sc, start, p.sc.pos), flags = flags},
-		test_span  = test_span,
-		test       = test,
-		consequent = consequent,
-		alternate  = alternate,
-		close_span = close_span,
-		is_else_if = is_else_if,
-		has_else   = has_else,
-	}, .If_Block)
+	pop_open(p)
+	close_span := sp.SPAN_NONE
+	flags: Node_Flags
+	ok_close, cspan := try_consume_block_close(p, "if")
+	if ok_close {
+		close_span = cspan
+	} else {
+		flags += {.Unclosed}
+		emit_error(p, DIAG_H_SVELTE_UNCLOSED_BLOCK, sc_span(&p.sc, start, p.sc.pos), "svelte.unclosed_if", "unclosed {#if} block", expected = "{/if}")
+	}
+
+	root.header.span = sc_span(&p.sc, start, p.sc.pos)
+	root.header.flags = flags
+	root.close_span = close_span
+	return root
 }
 
 @(private = "file", require_results)
@@ -3006,61 +3242,64 @@ parse_each_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> N
 			allow_await = p.opts.allow_async,
 			disallow_ts_as = true,
 		)
+		check_js_oom(p, eres.has_fatal_error, saved_bag_len, eres.expr == nil)
 		expr = eres.expr
 		expr_end := clamp_local_pos(p, eres.end_offset)
 		p.sc.pos = max(expr_end, expr_start)
 		_ = skip_js_ws_and_comments(p)
 
-		// Step 2: Check for TS `as` type assertion before Svelte's `as` clause (e.g. `items as const as item` or `items as Foo[] as item`).
-		if !eres.has_errors && match_keyword_boundary(p.sc.src, p.sc.pos, "as") {
+		// Step 2: Check for TS `as` type assertion before Svelte's `as` clause (e.g. `items as const as item` or `items as Item[] as { id = 1 }`).
+		if !p.oom_hit && !eres.has_errors && match_keyword_boundary(p.sc.src, p.sc.pos, "as") {
 			after_first_as := p.sc.pos + 2
 			after_first_as = skip_ws_and_comments_from(p.sc.src, after_first_as, p.sc.end)
-			needs_ts_as_retry := false
-			if match_keyword_boundary(p.sc.src, after_first_as, "const") {
-				after_const := skip_ws_and_comments_from(p.sc.src, after_first_as + 5, p.sc.end)
-				if match_keyword_boundary(p.sc.src, after_const, "as") {
-					needs_ts_as_retry = true
-				}
-			} else if p.is_ts {
-				// Probe whether a second top-level `as` exists before `}` / `,` / `(`.
-				if has_second_as_in_each_header(p.sc.src, after_first_as, p.sc.end) {
-					needs_ts_as_retry = true
-				}
+			last_as_pos := 0
+			has_second_as := false
+			if p.is_ts || match_keyword_boundary(p.sc.src, after_first_as, "const") {
+				last_as_pos, has_second_as = find_last_as_in_each_header(p.sc.src, after_first_as, p.sc.end)
 			}
 
-			if needs_ts_as_retry {
+			if has_second_as && last_as_pos > expr_start {
 				if p.bag != nil {
 					diag.bag_rewind(p.bag, saved_bag_len)
 				}
+				// Parse strictly over the bounded slice `[expr_start, last_as_pos)` with exact host offsets
+				// so Svelte's destructuring binding pattern (e.g. `{ id = 1 }`) is NEVER fed to TS type parsing!
+				bounded_desc := js_section_desc(p, force_ts = true)
+				bounded_desc.base_offset = sc_host_offset(&p.sc, expr_start)
+				bounded_sf := source.Source_File{
+					text = p.sc.src[expr_start:last_as_pos],
+					path = p.host_sf.path if p.host_sf != nil else "",
+					desc = bounded_desc,
+					id   = p.source_id,
+				}
 				ts_res := js_parser.parse_expression_prefix(
 					p.a,
-					p.host_sf,
-					sc_host_offset(&p.sc, expr_start),
+					&bounded_sf,
+					bounded_desc.base_offset,
 					{.R_Curly},
-					js_section_desc(p, force_ts = true),
+					bounded_desc,
 					active_bag(p),
 					js_parse_opts(p),
 					allow_sequence = false,
 					allow_await = p.opts.allow_async,
 					disallow_ts_as = false,
 				)
+				check_js_oom(p, ts_res.has_fatal_error, saved_bag_len, ts_res.expr == nil)
 				if !ts_res.has_errors && ts_res.expr != nil {
 					cand_pos := clamp_local_pos(p, ts_res.end_offset)
 					cand_pos = skip_ws_and_comments_from(p.sc.src, cand_pos, p.sc.end)
-					if match_keyword_boundary(p.sc.src, cand_pos, "as") {
+					if cand_pos == last_as_pos {
+						expr = ts_res.expr
+						p.sc.pos = last_as_pos
+					} else if match_keyword_boundary(p.sc.src, cand_pos, "as") {
 						expr = ts_res.expr
 						p.sc.pos = cand_pos
-					} else if outer_as, is_as := ts_res.expr.(^js_ast.Ts_As_Expr); is_as && outer_as != nil {
-						// Outer `Ts_As_Expr` consumed Svelte's `as <pat>`; peel it back!
-						expr = outer_as.expression
-						inner_end := js_ast.expr_span(outer_as.expression).end
-						p.sc.pos = clamp_local_pos(p, inner_end)
-						_ = skip_js_ws_and_comments(p)
 					} else {
-						expr = ts_res.expr
-						p.sc.pos = cand_pos
+						if p.bag != nil && !p.oom_hit {
+							diag.bag_rewind(p.bag, saved_bag_len)
+						}
 					}
-				} else {
+				} else if !p.oom_hit {
 					// Fallback: keep original `eres` position.
 					if p.bag != nil {
 						diag.bag_rewind(p.bag, saved_bag_len)
@@ -3073,7 +3312,7 @@ parse_each_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> N
 
 		if eres.has_errors {
 			if p.opts.loose {
-				if p.bag != nil {
+				if p.bag != nil && !p.oom_hit {
 					diag.bag_rewind(p.bag, saved_bag_len)
 				}
 				// In loose mode, scan forward to top-level `as`, `,`, `(`, or `}` for `{#each obj. as item}`.
@@ -3091,6 +3330,7 @@ parse_each_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> N
 				emit_error(p, DIAG_H_SVELTE_INVALID_EACH_CLAUSE, sc_span(&p.sc, p.sc.pos, p.sc.pos), "svelte.missing_each_binding", "expected binding pattern after 'as' in {#each ...}")
 			} else {
 				pat_start := p.sc.pos
+				b_bag_before := len(p.bag.items) if p.bag != nil else 0
 				bres := js_parser.parse_binding_pattern_prefix(
 					p.a,
 					p.host_sf,
@@ -3100,6 +3340,7 @@ parse_each_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> N
 					active_bag(p),
 					js_parse_opts(p),
 				)
+				check_js_oom(p, bres.has_fatal_error, b_bag_before, bres.pattern == nil)
 				ctx_pat = bres.pattern
 				ctx_type = bres.type_ann
 				has_ctx = true
@@ -3149,6 +3390,7 @@ parse_each_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> N
 				allow_sequence = true,
 				allow_await = p.opts.allow_async,
 			)
+			check_js_oom(p, kres.has_fatal_error, k_saved, kres.expr == nil)
 			key_expr = kres.expr
 			has_key = true
 			k_end := clamp_local_pos(p, kres.end_offset)
@@ -3156,7 +3398,7 @@ parse_each_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> N
 			_ = skip_js_ws_and_comments(p)
 			if kres.has_errors {
 				if p.opts.loose {
-					if p.bag != nil {
+					if p.bag != nil && !p.oom_hit {
 						diag.bag_rewind(p.bag, k_saved)
 					}
 					for p.sc.pos < p.sc.end && p.sc.src[p.sc.pos] != ')' && p.sc.src[p.sc.pos] != '}' {
@@ -3286,6 +3528,7 @@ parse_await_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> 
 			allow_sequence = true,
 			allow_await = p.opts.allow_async,
 		)
+		check_js_oom(p, eres.has_fatal_error, saved_bag_len, eres.expr == nil)
 		expr = eres.expr
 		expr_end := clamp_local_pos(p, eres.end_offset)
 		p.sc.pos = max(expr_end, expr_start)
@@ -3294,7 +3537,7 @@ parse_await_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> 
 
 		if eres.has_errors {
 			if p.opts.loose {
-				if p.bag != nil {
+				if p.bag != nil && !p.oom_hit {
 					diag.bag_rewind(p.bag, saved_bag_len)
 				}
 				advance_loose_to_await_delim(p)
@@ -3311,7 +3554,9 @@ parse_await_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> 
 			_ = skip_js_ws_and_comments(p)
 			if !sc_at_eof(&p.sc) && sc_peek(&p.sc) != '}' && sc_peek(&p.sc) != '<' {
 				pat_start := p.sc.pos
+				t_bag_before := len(p.bag.items) if p.bag != nil else 0
 				bres := js_parser.parse_binding_pattern_prefix(p.a, p.host_sf, sc_host_offset(&p.sc, pat_start), {.R_Curly}, js_section_desc(p), active_bag(p), js_parse_opts(p))
+				check_js_oom(p, bres.has_fatal_error, t_bag_before, bres.pattern == nil)
 				value_pat = bres.pattern
 				value_type = bres.type_ann
 				p.sc.pos = max(clamp_local_pos(p, bres.end_offset), pat_start)
@@ -3328,7 +3573,9 @@ parse_await_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> 
 			_ = skip_js_ws_and_comments(p)
 			if !sc_at_eof(&p.sc) && sc_peek(&p.sc) != '}' && sc_peek(&p.sc) != '<' {
 				pat_start := p.sc.pos
+				c_bag_before := len(p.bag.items) if p.bag != nil else 0
 				bres := js_parser.parse_binding_pattern_prefix(p.a, p.host_sf, sc_host_offset(&p.sc, pat_start), {.R_Curly}, js_section_desc(p), active_bag(p), js_parse_opts(p))
+				check_js_oom(p, bres.has_fatal_error, c_bag_before, bres.pattern == nil)
 				error_pat = bres.pattern
 				error_type = bres.type_ann
 				p.sc.pos = max(clamp_local_pos(p, bres.end_offset), pat_start)
@@ -3392,7 +3639,9 @@ parse_await_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> 
 			}
 			if !sc_at_eof(&p.sc) && sc_peek(&p.sc) != '}' && sc_peek(&p.sc) != '<' {
 				pat_start := p.sc.pos
+				t_bag_before := len(p.bag.items) if p.bag != nil else 0
 				bres := js_parser.parse_binding_pattern_prefix(p.a, p.host_sf, sc_host_offset(&p.sc, pat_start), {.R_Curly}, js_section_desc(p), active_bag(p), js_parse_opts(p))
+				check_js_oom(p, bres.has_fatal_error, t_bag_before, bres.pattern == nil)
 				value_pat = bres.pattern
 				value_type = bres.type_ann
 				p.sc.pos = max(clamp_local_pos(p, bres.end_offset), pat_start)
@@ -3422,7 +3671,9 @@ parse_await_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> 
 			}
 			if !sc_at_eof(&p.sc) && sc_peek(&p.sc) != '}' && sc_peek(&p.sc) != '<' {
 				pat_start := p.sc.pos
+				c_bag_before := len(p.bag.items) if p.bag != nil else 0
 				bres := js_parser.parse_binding_pattern_prefix(p.a, p.host_sf, sc_host_offset(&p.sc, pat_start), {.R_Curly}, js_section_desc(p), active_bag(p), js_parse_opts(p))
+				check_js_oom(p, bres.has_fatal_error, c_bag_before, bres.pattern == nil)
 				error_pat = bres.pattern
 				error_type = bres.type_ann
 				p.sc.pos = max(clamp_local_pos(p, bres.end_offset), pat_start)
@@ -3544,6 +3795,7 @@ parse_snippet_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -
 			active_bag(p),
 			js_parse_opts(p),
 		)
+		check_js_oom(p, sres.has_fatal_error, saved_bag_len, sres.params == nil && len(sres.name) == 0)
 		name = sres.name
 		name_span = sres.name_span
 		type_params = sres.type_params
@@ -3553,7 +3805,7 @@ parse_snippet_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -
 
 		if sres.has_errors || sc_peek(&p.sc) != '}' {
 			if p.opts.loose {
-				if p.bag != nil {
+				if p.bag != nil && !p.oom_hit {
 					diag.bag_rewind(p.bag, saved_bag_len)
 				}
 				rbrace, found := find_matching_rbrace(p.sc.src, hdr_start, p.sc.end)
@@ -3626,6 +3878,28 @@ try_consume_block_close :: proc(p: ^Parser, expected_kw: string) -> (matched: bo
 // Embedded Expression Driver & Recovery Helpers
 // =============================================================================
 
+// Return true iff `name` is a JS literal, reserved keyword, or contextual keyword that MUST NOT
+// be fast-pathed as a bare `js_ast.Ident_Ref`.
+@(private = "file", require_results)
+_is_js_non_ident_expr_keyword :: proc "contextless" (name: string) -> bool {
+	if len(name) < 2 || len(name) > 10 {
+		return false
+	}
+	switch name {
+	case "do", "if", "in", "of",
+	     "for", "let", "new", "try", "var",
+	     "case", "else", "enum", "null", "this", "true", "void", "with",
+	     "await", "break", "catch", "class", "const", "false", "super", "throw", "while", "yield",
+	     "delete", "export", "import", "public", "return", "static", "switch", "typeof",
+	     "default", "extends", "finally", "package", "private",
+	     "continue", "debugger", "function",
+	     "interface", "protected",
+	     "implements", "instanceof":
+		return true
+	}
+	return false
+}
+
 // Parse an embedded JS/TS expression starting at `p.sc.pos` until `}`, consuming `}` on success.
 @(private = "file", require_results)
 parse_embedded_expr :: proc(
@@ -3635,6 +3909,49 @@ parse_embedded_expr :: proc(
 	stop_quote: u8 = 0,
 ) -> (expr: js_ast.Expr, expr_span: sp.Span, ok: bool) {
 	expr_start := p.sc.pos
+	if p.oom_hit {
+		return nil, sc_span(&p.sc, expr_start, expr_start), false
+	}
+
+	// Fast path: bare ASCII identifier `[a-zA-Z_$][a-zA-Z0-9_$]*` followed by optional ASCII ws + `}`.
+	// Avoids initializing a >1 KB `js_parser.Parser` for ~40% of Svelte template expressions.
+	if expr_start < p.sc.end {
+		b0 := p.sc.src[expr_start]
+		if html.is_ascii_alpha(b0) || b0 == '_' || b0 == '$' {
+			id_end := expr_start + 1
+			for id_end < p.sc.end {
+				ch := p.sc.src[id_end]
+				if html.is_ascii_alnum(ch) || ch == '_' || ch == '$' {
+					id_end += 1
+				} else {
+					break
+				}
+			}
+			// Reject non-ASCII UTF-8 continuation or Unicode escape `\uXXXX` to full JS parser.
+			if id_end < p.sc.end && p.sc.src[id_end] < 0x80 && p.sc.src[id_end] != '\\' {
+				after_ws := html.simd_skip_html_ws(p.sc.src, id_end, p.sc.end)
+				if after_ws < p.sc.end && p.sc.src[after_ws] == '}' {
+					name := p.sc.src[expr_start:id_end]
+					if !_is_js_non_ident_expr_keyword(name) {
+						ident_span := sc_span(&p.sc, expr_start, id_end)
+						ident_ptr, aerr := arena.alloc_clone(p.a, js_ast.Ident_Ref{
+							span         = ident_span,
+							id           = syntax.Node_Id(1),
+							reference_id = syntax.REFERENCE_ID_NONE,
+							name         = name,
+						})
+						p.sc.pos = after_ws + 1
+						if aerr != nil {
+							emit_oom(p)
+							return nil, ident_span, false
+						}
+						return ident_ptr, ident_span, true
+					}
+				}
+			}
+		}
+	}
+
 	saved_bag_len := len(p.bag.items) if p.bag != nil else 0
 
 	res := js_parser.parse_expression_prefix(
@@ -3648,6 +3965,7 @@ parse_embedded_expr :: proc(
 		allow_sequence = allow_sequence,
 		allow_await = p.opts.allow_async,
 	)
+	check_js_oom(p, res.has_fatal_error, saved_bag_len, res.expr == nil)
 
 	end_local := clamp_local_pos(p, res.end_offset)
 	p.sc.pos = max(end_local, expr_start)
@@ -3661,10 +3979,10 @@ parse_embedded_expr :: proc(
 
 	// Error / loose recovery path.
 	if p.opts.loose {
-		if p.bag != nil {
+		if p.bag != nil && !p.oom_hit {
 			diag.bag_rewind(p.bag, saved_bag_len)
 		}
-		stop_pos, found := recover_to_rbrace_or_stop(p.sc.src, expr_start, p.sc.end, in_tag = in_tag)
+		stop_pos, found := recover_to_rbrace_or_stop(p.sc.src, expr_start, p.sc.end, in_tag = in_tag, stop_quote = stop_quote)
 		p.sc.pos = stop_pos + 1 if found else stop_pos
 		return res.expr, sc_span(&p.sc, expr_start, stop_pos), true
 	}
@@ -3680,16 +3998,7 @@ parse_embedded_expr :: proc(
 
 	// Recover to `}` without swallowing enclosing tag `>` or quoted attribute terminator.
 	_ = check_recovery(p, sc_span(&p.sc, expr_start, p.sc.pos))
-	stop_pos, found := recover_to_rbrace_or_stop(p.sc.src, p.sc.pos, p.sc.end, in_tag = in_tag)
-	if stop_quote != 0 {
-		// Don't cross the closing quote of `"a {b"`!
-		for i := p.sc.pos; i < stop_pos; i += 1 {
-			if p.sc.src[i] == stop_quote {
-				p.sc.pos = i
-				return res.expr, sc_span(&p.sc, expr_start, i), false
-			}
-		}
-	}
+	stop_pos, found := recover_to_rbrace_or_stop(p.sc.src, p.sc.pos, p.sc.end, in_tag = in_tag, stop_quote = stop_quote)
 	if found {
 		p.sc.pos = stop_pos + 1
 	} else {
@@ -3778,20 +4087,37 @@ advance_loose_to_await_delim :: proc(p: ^Parser) #no_bounds_check {
 	}
 }
 
-// Check if another top-level `as` keyword appears before `}` / `,` / `(` inside an `{#each}` header.
+// Bounded probe (max 4096 bytes) for the last top-level `as` keyword before `}` / `,` / `{#`
+// inside a multiline-capable `{#each}` header, allowing TS `as` assertions before Svelte's `as <pat>`.
 @(private = "file", require_results)
-has_second_as_in_each_header :: proc(src: string, start, end: int) -> bool #no_bounds_check {
+find_last_as_in_each_header :: proc(src: string, start, end: int) -> (last_as_pos: int, found: bool) #no_bounds_check {
+	MAX_PROBE_WINDOW :: 4096
+	limit := min(end, start + MAX_PROBE_WINDOW)
 	depth := 0
 	i := start
-	for i < end {
+	for i < limit {
 		b := src[i]
 		if depth == 0 {
-			if b == '}' || b == ',' || b == '(' || b == '\n' {
-				return false
+			if b == '}' || b == ',' {
+				break
 			}
-			if match_keyword_boundary(src, i, "as") {
-				return true
+			if b == '{' {
+				after_lbrace := html.simd_skip_html_ws(src, i + 1, limit)
+				if after_lbrace < limit && src[after_lbrace] == '#' {
+					break
+				}
 			}
+			if b == 'a' && match_keyword_boundary(src, i, "as") {
+				last_as_pos = i
+				found = true
+				i += 2
+				continue
+			}
+		}
+		// Do not let arrow `=>` decrement `<...>` generic depth.
+		if b == '=' && i + 1 < limit && src[i + 1] == '>' {
+			i += 2
+			continue
 		}
 		switch b {
 		case '{', '(', '[', '<':
@@ -3805,8 +4131,8 @@ has_second_as_in_each_header :: proc(src: string, start, end: int) -> bool #no_b
 		case '\'', '"':
 			q := b
 			i += 1
-			for i < end {
-				if src[i] == '\\' && i + 1 < end {
+			for i < limit {
+				if src[i] == '\\' && i + 1 < limit {
 					i += 2
 					continue
 				}
@@ -3816,11 +4142,47 @@ has_second_as_in_each_header :: proc(src: string, start, end: int) -> bool #no_b
 				}
 				i += 1
 			}
+		case '`':
+			i += 1
+			for i < limit {
+				if src[i] == '\\' && i + 1 < limit {
+					i += 2
+					continue
+				}
+				if src[i] == '`' {
+					i += 1
+					break
+				}
+				i += 1
+			}
+		case '/':
+			if i + 1 < limit && src[i + 1] == '/' {
+				i += 2
+				for i < limit && src[i] != '\n' && src[i] != '\r' {
+					i += 1
+				}
+			} else if i + 1 < limit && src[i + 1] == '*' {
+				i += 2
+				closed := false
+				for i + 1 < limit {
+					if src[i] == '*' && src[i + 1] == '/' {
+						i += 2
+						closed = true
+						break
+					}
+					i += 1
+				}
+				if !closed {
+					break
+				}
+			} else {
+				i += 1
+			}
 		case:
 			i += 1
 		}
 	}
-	return false
+	return last_as_pos, found
 }
 
 // =============================================================================
@@ -3853,9 +4215,22 @@ skip_ws_and_comments_from :: proc "contextless" (src: string, start, end: int) -
 expr_needs_clsx :: proc "contextless" (expr: js_ast.Expr) -> bool {
 	cur := expr
 	for {
-		if parens, ok := cur.(^js_ast.Paren_Expr); ok && parens != nil {
-			cur = parens.expression
-			continue
+		#partial switch e in cur {
+		case ^js_ast.Paren_Expr:
+			if e != nil {
+				cur = e.expression
+				continue
+			}
+		case ^js_ast.Ts_As_Expr:
+			if e != nil {
+				cur = e.expression
+				continue
+			}
+		case ^js_ast.Ts_Satisfies_Expr:
+			if e != nil {
+				cur = e.expression
+				continue
+			}
 		}
 		break
 	}
@@ -3900,19 +4275,42 @@ attrs_have_html_encoding :: proc "contextless" (attrs: []Attr_Item) -> bool {
 }
 
 @(private = "file", require_results)
-mark_attr_seen :: proc(p: ^Parser, seen: ^[dynamic]string, lower_name: string) -> bool {
+mark_attr_seen :: proc(p: ^Parser, seen: ^Seen_Attrs, lower_name: string) -> bool #no_bounds_check {
 	if len(lower_name) == 0 {
 		return false
 	}
-	for existing in seen {
-		if existing == lower_name {
-			return true
+	if !seen.use_set {
+		for i in 0 ..< seen.inline_len {
+			if seen.inline_buf[i] == lower_name {
+				return true
+			}
 		}
+		if seen.inline_len < SEEN_ATTRS_INLINE_CAP {
+			seen.inline_buf[seen.inline_len] = lower_name
+			seen.inline_len += 1
+			return false
+		}
+		m, merr := make(map[string]struct{}, SEEN_ATTRS_INLINE_CAP * 2, p.alloc)
+		if merr != .None {
+			emit_oom(p)
+			return false
+		}
+		seen.set = m
+		for i in 0 ..< seen.inline_len {
+			_, _, _, ierr := map_entry(&seen.set, seen.inline_buf[i])
+			if ierr != .None {
+				emit_oom(p)
+				return false
+			}
+		}
+		seen.use_set = true
 	}
-	if _, err := append(seen, lower_name); err != nil {
+	_, _, just_inserted, aerr := map_entry(&seen.set, lower_name)
+	if aerr != .None {
 		emit_oom(p)
+		return false
 	}
-	return false
+	return !just_inserted
 }
 
 @(private = "file", require_results)
@@ -3943,19 +4341,27 @@ validate_directive_name :: proc "contextless" (name: string) -> bool #no_bounds_
 
 @(private = "file", require_results)
 split_member_parts :: proc(p: ^Parser, name: string) -> []string #no_bounds_check {
-	parts: [dynamic]string
-	parts.allocator = p.alloc
+	count := 1
+	for i in 0 ..< len(name) {
+		if name[i] == '.' {
+			count += 1
+		}
+	}
+	parts, err := arena.alloc_slice(p.a, string, count)
+	if err != nil {
+		emit_oom(p)
+		return nil
+	}
+	idx := 0
 	seg_start := 0
 	for i := 0; i <= len(name); i += 1 {
 		if i == len(name) || name[i] == '.' {
-			if _, err := append(&parts, name[seg_start:i]); err != nil {
-				emit_oom(p)
-				return nil
-			}
+			parts[idx] = name[seg_start:i]
+			idx += 1
 			seg_start = i + 1
 		}
 	}
-	return parts[:] if len(parts) > 0 else nil
+	return parts
 }
 
 @(private = "file", require_results)

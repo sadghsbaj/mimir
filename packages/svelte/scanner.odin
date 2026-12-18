@@ -222,7 +222,7 @@ classify_component_name :: proc(name: string) -> (is_comp: bool, is_member: bool
 		r, _ := utf8.decode_rune_in_string(name)
 		starts_upper = r != utf8.RUNE_ERROR && unicode.is_upper(r)
 	}
-	if starts_upper || has_dot {
+	if starts_upper || has_dot || store {
 		return true, has_dot, store
 	}
 	return false, false, false
@@ -343,6 +343,13 @@ prescan_has_typescript :: proc "contextless" (src: string) -> bool #no_bounds_ch
 }
 
 @(private = "file", require_results)
+_skip_ws_and_js_comments :: proc "contextless" (src: string, start, end: int) -> int #no_bounds_check {
+	tmp := Scanner{src = src, pos = start, end = end}
+	_, _ = sc_skip_tag_ws_and_comments(&tmp)
+	return tmp.pos
+}
+
+@(private = "file", require_results)
 _find_tag_gt :: proc "contextless" (src: string, start, end: int) -> int #no_bounds_check {
 	i := start
 	for i < end {
@@ -361,6 +368,31 @@ _find_tag_gt :: proc "contextless" (src: string, start, end: int) -> int #no_bou
 			}
 			continue
 		}
+		if b == '/' && i + 1 < end {
+			if src[i + 1] == '/' {
+				i += 2
+				for i < end && src[i] != '\n' && src[i] != '\r' {
+					i += 1
+				}
+				continue
+			}
+			if src[i + 1] == '*' {
+				i += 2
+				closed := false
+				for i + 1 < end {
+					if src[i] == '*' && src[i + 1] == '/' {
+						i += 2
+						closed = true
+						break
+					}
+					i += 1
+				}
+				if !closed {
+					return end
+				}
+				continue
+			}
+		}
 		i += 1
 	}
 	return end
@@ -371,7 +403,7 @@ _script_open_tag_has_ts :: proc "contextless" (attrs_slice: string) -> bool #no_
 	n := len(attrs_slice)
 	i := 0
 	for i < n {
-		i = html.simd_skip_html_ws(attrs_slice, i, n)
+		i = _skip_ws_and_js_comments(attrs_slice, i, n)
 		if i >= n {
 			break
 		}
@@ -384,11 +416,11 @@ _script_open_tag_has_ts :: proc "contextless" (attrs_slice: string) -> bool #no_
 			i += 1
 		}
 		name := attrs_slice[name_start:i]
-		i = html.simd_skip_html_ws(attrs_slice, i, n)
+		i = _skip_ws_and_js_comments(attrs_slice, i, n)
 		val := ""
 		if i < n && attrs_slice[i] == '=' {
 			i += 1
-			i = html.simd_skip_html_ws(attrs_slice, i, n)
+			i = _skip_ws_and_js_comments(attrs_slice, i, n)
 			if i < n && (attrs_slice[i] == '"' || attrs_slice[i] == '\'') {
 				q := attrs_slice[i]
 				i += 1
@@ -466,11 +498,17 @@ scan_rawtext_close_tag :: proc "contextless" (
 // Balanced Brace Recovery Scanner (Strings, Templates, Comments, Regex-Safe)
 // =============================================================================
 
+// Maximum mutual-recursion depth for `find_matching_rbrace` <-> `_skip_template_literal`.
+MAX_SCANNER_RECURSION_DEPTH :: 256
+
 // Scan forward from `start` (inside an already-opened `{`) to find the matching `}` at depth 0.
 // Respects JS string literals, template literals (including `${...}`), `//` and `/* */` comments.
-// Returns `(pos_of_r_brace, true)` if found, or `(end, false)` on EOF.
+// Returns `(pos_of_r_brace, true)` if found, or `(end, false)` on EOF or recursion depth cap.
 @(require_results)
-find_matching_rbrace :: proc "contextless" (src: string, start, end: int) -> (close_pos: int, found: bool) #no_bounds_check {
+find_matching_rbrace :: proc "contextless" (src: string, start, end: int, rec_depth: int = 0) -> (close_pos: int, found: bool) #no_bounds_check {
+	if rec_depth >= MAX_SCANNER_RECURSION_DEPTH {
+		return end, false
+	}
 	depth := 1
 	i := start
 	for i < end {
@@ -504,7 +542,7 @@ find_matching_rbrace :: proc "contextless" (src: string, start, end: int) -> (cl
 				i += 1
 			}
 		case '`':
-			i = _skip_template_literal(src, i, end)
+			i = _skip_template_literal(src, i, end, rec_depth + 1)
 		case '/':
 			if i + 1 < end && src[i + 1] == '/' {
 				i += 2
@@ -513,12 +551,17 @@ find_matching_rbrace :: proc "contextless" (src: string, start, end: int) -> (cl
 				}
 			} else if i + 1 < end && src[i + 1] == '*' {
 				i += 2
+				closed := false
 				for i + 1 < end {
 					if src[i] == '*' && src[i + 1] == '/' {
 						i += 2
+						closed = true
 						break
 					}
 					i += 1
+				}
+				if !closed {
+					i = end
 				}
 			} else {
 				i += 1
@@ -531,7 +574,10 @@ find_matching_rbrace :: proc "contextless" (src: string, start, end: int) -> (cl
 }
 
 @(private = "file", require_results)
-_skip_template_literal :: proc "contextless" (src: string, start, end: int) -> int #no_bounds_check {
+_skip_template_literal :: proc "contextless" (src: string, start, end: int, rec_depth: int = 0) -> int #no_bounds_check {
+	if rec_depth >= MAX_SCANNER_RECURSION_DEPTH {
+		return end
+	}
 	i := start + 1 // skip opening '`'
 	for i < end {
 		c := src[i]
@@ -543,7 +589,7 @@ _skip_template_literal :: proc "contextless" (src: string, start, end: int) -> i
 			return i + 1
 		}
 		if c == '$' && i + 1 < end && src[i + 1] == '{' {
-			close_pos, ok := find_matching_rbrace(src, i + 2, end)
+			close_pos, ok := find_matching_rbrace(src, i + 2, end, rec_depth + 1)
 			if !ok {
 				return end
 			}
@@ -555,16 +601,30 @@ _skip_template_literal :: proc "contextless" (src: string, start, end: int) -> i
 	return end
 }
 
-// Find a matching `}` for loose/error recovery while stopping early at `<` / `>` / block delimiters
+// Find a matching `}` for loose/error recovery while stopping early at `stop_quote` / `>` / `/>`
 // if the brace is never closed on the same construct.
 @(require_results)
-recover_to_rbrace_or_stop :: proc "contextless" (src: string, start, end: int, in_tag: bool) -> (stop_pos: int, found_rbrace: bool) #no_bounds_check {
+recover_to_rbrace_or_stop :: proc "contextless" (
+	src: string,
+	start, end: int,
+	in_tag: bool,
+	stop_quote: u8 = 0,
+	rec_depth: int = 0,
+) -> (stop_pos: int, found_rbrace: bool) #no_bounds_check {
+	if rec_depth >= MAX_SCANNER_RECURSION_DEPTH {
+		return end, false
+	}
 	depth := 1
 	i := start
 	for i < end {
 		b := src[i]
-		if depth == 1 && in_tag && (b == '>' || (b == '/' && i + 1 < end && src[i + 1] == '>')) {
-			return i, false
+		if depth == 1 {
+			if stop_quote != 0 && b == stop_quote {
+				return i, false
+			}
+			if in_tag && (b == '>' || (b == '/' && i + 1 < end && src[i + 1] == '>')) {
+				return i, false
+			}
 		}
 		switch b {
 		case '{':
@@ -595,7 +655,7 @@ recover_to_rbrace_or_stop :: proc "contextless" (src: string, start, end: int, i
 				i += 1
 			}
 		case '`':
-			i = _skip_template_literal(src, i, end)
+			i = _skip_template_literal(src, i, end, rec_depth + 1)
 		case '/':
 			if i + 1 < end && src[i + 1] == '/' {
 				i += 2
@@ -604,12 +664,17 @@ recover_to_rbrace_or_stop :: proc "contextless" (src: string, start, end: int, i
 				}
 			} else if i + 1 < end && src[i + 1] == '*' {
 				i += 2
+				closed := false
 				for i + 1 < end {
 					if src[i] == '*' && src[i + 1] == '/' {
 						i += 2
+						closed = true
 						break
 					}
 					i += 1
+				}
+				if !closed {
+					i = end
 				}
 			} else {
 				i += 1
