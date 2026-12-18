@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package semantic
 
+import "base:intrinsics"
 import "core:mem"
 import "mimir:ast"
 import "mimir:cfg"
@@ -8,6 +9,7 @@ import "mimir:syntax"
 
 // Sentinel index stored in Ast_Nodes.id_to_index for unindexed Node_Ids.
 AST_NODE_INDEX_NONE :: max(u32)
+#assert(AST_NODE_INDEX_NONE == 0xFFFF_FFFF)
 
 // Compact 32-byte SoA record linking a visited AST node to its parent, scope, and CFG basic block.
 Ast_Node_Entry :: struct {
@@ -73,9 +75,7 @@ ast_nodes_init :: proc(
 			n^ = {}
 			return map_err
 		}
-		for i in 0 ..< cap_hint {
-			id_map[i] = AST_NODE_INDEX_NONE
-		}
+		mem.set(raw_data(id_map), 0xFF, cap_hint * size_of(u32))
 		n.id_to_index = id_map
 	}
 
@@ -94,9 +94,23 @@ ast_nodes_destroy :: proc(n: ^Ast_Nodes) {
 }
 
 @(private)
-ast_nodes_push :: proc(
+ast_nodes_push :: #force_inline proc(
 	n: ^Ast_Nodes,
 	node: ast.Ast_Node,
+	node_id: syntax.Node_Id,
+	parent_id: syntax.Node_Id,
+	scope_id: syntax.Scope_Id,
+	cfg_block_id: cfg.Block_Id,
+	flags: syntax.Node_Flags,
+) {
+	ast_nodes_push_kind(n, node, ast.node_kind(node), node_id, parent_id, scope_id, cfg_block_id, flags)
+}
+
+@(private)
+ast_nodes_push_kind :: #force_inline proc(
+	n: ^Ast_Nodes,
+	node: ast.Ast_Node,
+	kind: ast.Ast_Kind,
 	node_id: syntax.Node_Id,
 	parent_id: syntax.Node_Id,
 	scope_id: syntax.Scope_Id,
@@ -121,7 +135,6 @@ ast_nodes_push :: proc(
 	if !syntax.node_id_is_none(node_id) && int(node_id) < len(n.id_to_index) {
 		n.id_to_index[node_id] = idx
 	}
-	kind := ast.node_kind(node)
 	if kind != .Invalid {
 		n.present_kinds += {kind}
 	}
@@ -244,8 +257,8 @@ ancestry_destroy :: proc(s: ^Ancestry_Stack) {
 
 @(private)
 ancestry_push :: #force_inline proc(s: ^Ancestry_Stack, frame: Ancestor_Frame) {
-	if len(s.spill_frames) == 0 {
-		if append(&s.inline_frames, frame) > 0 {
+	if intrinsics.likely(len(s.spill_frames) == 0) {
+		if intrinsics.likely(append(&s.inline_frames, frame) > 0) {
 			return
 		}
 		if s.spill_frames.allocator.procedure == nil {
@@ -257,9 +270,9 @@ ancestry_push :: #force_inline proc(s: ^Ancestry_Stack, frame: Ancestor_Frame) {
 
 @(private)
 ancestry_pop :: #force_inline proc(s: ^Ancestry_Stack) {
-	if len(s.spill_frames) > 0 {
+	if intrinsics.unlikely(len(s.spill_frames) > 0) {
 		_ = pop(&s.spill_frames)
-	} else if len(s.inline_frames) > 0 {
+	} else if intrinsics.likely(len(s.inline_frames) > 0) {
 		_ = pop(&s.inline_frames)
 	}
 }

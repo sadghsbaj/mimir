@@ -593,6 +593,16 @@ test_is_infinite_loop_start :: proc(t: ^testing.T) {
 	// 6. Non-loop block -> not infinite.
 	_, inf_none := is_infinite_loop_start(&g, for_after, eval_fn, nil)
 	testing.expect(t, !inf_none)
+
+	// 7. Block with >1 incoming Backedge returns (BLOCK_ID_NONE, false) without panicking.
+	multi_hdr := add_block(&g)
+	multi_b1 := add_block(&g)
+	multi_b2 := add_block(&g)
+	_ = add_edge(&g, multi_b1, multi_hdr, .Backedge)
+	_ = add_edge(&g, multi_b2, multi_hdr, .Backedge)
+	multi_end, multi_inf := is_infinite_loop_start(&g, multi_hdr, eval_fn, nil)
+	testing.expect(t, !multi_inf)
+	testing.expect_value(t, multi_end, BLOCK_ID_NONE)
 }
 
 @(test)

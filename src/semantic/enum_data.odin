@@ -282,7 +282,7 @@ evaluate_enum_expr :: proc(
 	Enum_Member_Value,
 	bool,
 ) {
-	val, owned, ok := _eval_enum_expr(ed, scoping, enum_sym, expr, allocator)
+	val, owned, ok := _eval_enum_expr(ed, scoping, enum_sym, expr, allocator, 0)
 	if !ok {
 		return {}, false
 	}
@@ -332,6 +332,10 @@ _static_template_utf8 :: proc "contextless" (lit: ^ast.Template_Literal) -> (str
 	return str.js_str_as_utf8(q.cooked)
 }
 
+// Maximum recursion depth when constant-folding nested enum expressions.
+@(private = "file")
+MAX_ENUM_EVAL_DEPTH :: 128
+
 @(private = "file", require_results)
 _eval_enum_expr :: proc(
 	ed: ^Enum_Data,
@@ -339,11 +343,15 @@ _eval_enum_expr :: proc(
 	enum_sym: syntax.Symbol_Id,
 	expr: ast.Expr,
 	allocator: mem.Allocator,
+	depth: int,
 ) -> (
 	val: Enum_Member_Value,
 	owned: bool,
 	ok: bool,
 ) {
+	if depth >= MAX_ENUM_EVAL_DEPTH {
+		return {}, false, false
+	}
 	unwrapped := ast.expr_without_parens(expr)
 	if unwrapped == nil {
 		return {}, false, false
@@ -367,13 +375,13 @@ _eval_enum_expr :: proc(
 		return Enum_Member_Value{kind = .String, str_val = s}, false, true
 
 	case ^ast.Template_Literal:
-		return _eval_template_literal(ed, scoping, enum_sym, e, allocator)
+		return _eval_template_literal(ed, scoping, enum_sym, e, allocator, depth + 1)
 
 	case ^ast.Unary_Expr:
-		return _eval_unary_expr(ed, scoping, enum_sym, e, allocator)
+		return _eval_unary_expr(ed, scoping, enum_sym, e, allocator, depth + 1)
 
 	case ^ast.Binary_Expr:
-		return _eval_binary_expr(ed, scoping, enum_sym, e, allocator)
+		return _eval_binary_expr(ed, scoping, enum_sym, e, allocator, depth + 1)
 
 	case ^ast.Ident_Ref:
 		v, found := _eval_ident_ref(ed, scoping, enum_sym, e)
@@ -398,12 +406,13 @@ _eval_template_literal :: proc(
 	enum_sym: syntax.Symbol_Id,
 	lit: ^ast.Template_Literal,
 	allocator: mem.Allocator,
+	depth: int,
 ) -> (
 	val: Enum_Member_Value,
 	owned: bool,
 	ok: bool,
 ) {
-	if lit == nil {
+	if lit == nil || depth >= MAX_ENUM_EVAL_DEPTH {
 		return {}, false, false
 	}
 	if len(lit.expressions) == 0 {
@@ -439,6 +448,7 @@ _eval_template_literal :: proc(
 				enum_sym,
 				lit.expressions[i],
 				allocator,
+				depth + 1,
 			)
 			if !sub_ok {
 				strings.builder_destroy(&b)
@@ -473,15 +483,16 @@ _eval_unary_expr :: proc(
 	enum_sym: syntax.Symbol_Id,
 	e: ^ast.Unary_Expr,
 	allocator: mem.Allocator,
+	depth: int,
 ) -> (
 	val: Enum_Member_Value,
 	owned: bool,
 	ok: bool,
 ) {
-	if e == nil {
+	if e == nil || depth >= MAX_ENUM_EVAL_DEPTH {
 		return {}, false, false
 	}
-	arg, arg_owned, arg_ok := _eval_enum_expr(ed, scoping, enum_sym, e.argument, allocator)
+	arg, arg_owned, arg_ok := _eval_enum_expr(ed, scoping, enum_sym, e.argument, allocator, depth + 1)
 	if !arg_ok {
 		return {}, false, false
 	}
@@ -510,19 +521,20 @@ _eval_binary_expr :: proc(
 	enum_sym: syntax.Symbol_Id,
 	e: ^ast.Binary_Expr,
 	allocator: mem.Allocator,
+	depth: int,
 ) -> (
 	val: Enum_Member_Value,
 	owned: bool,
 	ok: bool,
 ) {
-	if e == nil {
+	if e == nil || depth >= MAX_ENUM_EVAL_DEPTH {
 		return {}, false, false
 	}
-	left, left_owned, left_ok := _eval_enum_expr(ed, scoping, enum_sym, e.left, allocator)
+	left, left_owned, left_ok := _eval_enum_expr(ed, scoping, enum_sym, e.left, allocator, depth + 1)
 	if !left_ok {
 		return {}, false, false
 	}
-	right, right_owned, right_ok := _eval_enum_expr(ed, scoping, enum_sym, e.right, allocator)
+	right, right_owned, right_ok := _eval_enum_expr(ed, scoping, enum_sym, e.right, allocator, depth + 1)
 	if !right_ok {
 		if left_owned {
 			delete(left.str_val, allocator)

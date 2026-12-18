@@ -105,6 +105,7 @@ _is_in_formal_parameters :: proc "contextless" (b: ^Semantic_Builder) -> bool {
 _Class_Elem_Key :: struct {
 	name:       str.Atom,
 	is_private: bool,
+	is_static:  bool,
 }
 
 _check_duplicate_class_elements :: proc(b: ^Semantic_Builder) {
@@ -121,37 +122,35 @@ _check_duplicate_class_elements :: proc(b: ^Semantic_Builder) {
 			continue
 		}
 
-		seen: map[_Class_Elem_Key][2]u32
-		has_seen := false
-		defer if has_seen {
-			delete(seen)
+		if b.has_seen_class_elems {
+			clear(&b.seen_class_elems)
 		}
 
 		for elem, idx in elems {
 			if !elem.is_private && !is_ts {
 				continue
 			}
-			if !has_seen {
-				seen = make(map[_Class_Elem_Key][2]u32, len(elems), b.allocator)
-				has_seen = true
+			if !b.has_seen_class_elems {
+				b.seen_class_elems = make(map[_Class_Elem_Key][2]u32, max(len(elems), 16), b.allocator)
+				b.has_seen_class_elems = true
 			}
 
-			key := _Class_Elem_Key{name = elem.name, is_private = elem.is_private}
-			slots, exists := seen[key]
+			// Private names share a single namespace across static and instance members;
+			// public TS elements partition static vs instance cleanly.
+			key := _Class_Elem_Key{
+				name       = elem.name,
+				is_private = elem.is_private,
+				is_static  = false if elem.is_private else elem.is_static,
+			}
+			slots, exists := b.seen_class_elems[key]
 			if !exists {
 				slots = {max(u32), max(u32)}
 			}
 
-			prev_idx := max(u32)
-			if elem.is_private {
-				slot_idx := 1 if (.Setter in elem.flags) else 0
-				prev_idx = slots[slot_idx] if slots[slot_idx] != max(u32) else slots[1 - slot_idx]
-				slots[slot_idx] = u32(idx)
-			} else {
-				prev_idx = slots[0]
-				slots[0] = u32(idx)
-			}
-			seen[key] = slots
+			slot_idx := 1 if (.Setter in elem.flags) else 0
+			prev_idx := slots[slot_idx] if slots[slot_idx] != max(u32) else slots[1 - slot_idx]
+			slots[slot_idx] = u32(idx)
+			b.seen_class_elems[key] = slots
 
 			if prev_idx == max(u32) {
 				continue
@@ -268,6 +267,45 @@ _check_import_value_redeclarations :: proc(b: ^Semantic_Builder) {
 // 4. Identifier Reserved Words
 // =============================================================================
 
+_check_identifier_atom :: proc(b: ^Semantic_Builder, atom: str.Atom, name: string, span: sp.Span) {
+	if atom == str.ATOM_AWAIT {
+		if _in_ambient(b) {
+			return
+		}
+		if b.sem.is_module {
+			_emit_error(
+				b,
+				diag.DIAG_S_RESERVED_KEYWORD,
+				span,
+				"reserved_keyword",
+				found = name,
+				hint = "module_await",
+			)
+		} else if .Class_Static_Block in _current_scope_flags(b) {
+			_emit_error(
+				b,
+				diag.DIAG_S_RESERVED_KEYWORD,
+				span,
+				"class_static_block_await",
+				found = name,
+			)
+		}
+		return
+	}
+	if u32(atom) <= u32(b.max_special_atom) && (b.strict_reserved_mask & (u32(1) << u32(atom))) != 0 {
+		if !_strict_mode(b) || _in_ambient(b) {
+			return
+		}
+		_emit_error(
+			b,
+			diag.DIAG_S_RESERVED_KEYWORD,
+			span,
+			"strict_reserved_keyword",
+			found = name,
+		)
+	}
+}
+
 _check_identifier :: proc(b: ^Semantic_Builder, name: string, span: sp.Span) {
 	switch name {
 	case "await":
@@ -382,6 +420,48 @@ _check_binding_identifier :: proc(b: ^Semantic_Builder, ident: ^ast.Binding_Iden
 // 6. Identifier Reference (strict write to `eval`/`arguments`, `arguments` in class field/static block)
 // =============================================================================
 
+_check_ident_ref_fast :: #force_inline proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref, atom: str.Atom) {
+	if u32(atom) > u32(b.max_special_atom) {
+		return
+	}
+	if (b.checked_ident_mask & (u32(1) << u32(atom))) == 0 {
+		return
+	}
+	_check_ident_ref_special(b, ident, atom)
+}
+
+@(cold)
+_check_ident_ref_special :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref, atom: str.Atom) {
+	_check_identifier_atom(b, atom, ident.name, ident.span)
+	if atom == str.ATOM_EVAL || atom == str.ATOM_ARGUMENTS {
+		_check_identifier_reference(b, ident)
+	}
+}
+
+_check_binding_ident_fast :: #force_inline proc(b: ^Semantic_Builder, ident: ^ast.Binding_Ident) {
+	if !syntax.symbol_id_is_none(ident.symbol_id) && int(ident.symbol_id) < len(b.sem.scoping.symbols) {
+		atom := b.sem.scoping.symbols.name[ident.symbol_id]
+		if u32(atom) > u32(b.max_special_atom) {
+			return
+		}
+		if (b.checked_ident_mask & (u32(1) << u32(atom))) == 0 {
+			return
+		}
+		_check_binding_ident_special(b, ident, atom)
+		return
+	}
+	_check_identifier(b, ident.name, ident.span)
+	_check_binding_identifier(b, ident)
+}
+
+@(cold)
+_check_binding_ident_special :: proc(b: ^Semantic_Builder, ident: ^ast.Binding_Ident, atom: str.Atom) {
+	_check_identifier_atom(b, atom, ident.name, ident.span)
+	if atom == str.ATOM_EVAL || atom == str.ATOM_ARGUMENTS || atom == str.ATOM_LET {
+		_check_binding_identifier(b, ident)
+	}
+}
+
 _check_identifier_reference :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref) {
 	if ident == nil || b.sem.is_dts {
 		return
@@ -403,6 +483,10 @@ _check_identifier_reference :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref)
 	if ident.name == "arguments" &&
 	   b.build_class_table &&
 	   !syntax.class_id_is_none(class_table_current_class(&b.sem.class_table)) {
+		ref_flags := scoping_reference_flags(&b.sem.scoping, ident.reference_id)
+		if syntax.reference_flags_is_type(ref_flags) && !syntax.reference_flags_is_value(ref_flags) {
+			return
+		}
 		prev_ptr := rawptr(ident)
 		n := ancestry_len(&b.ancestry)
 		for i := n - 2; i >= 0; i -= 1 {
@@ -805,7 +889,7 @@ _check_for_statement_left :: proc(b: ^Semantic_Builder, left: ast.For_Left, is_f
 			continue
 		}
 		_, is_ident := declarator.binding.(^ast.Binding_Ident)
-		if (strict && decl.kind == .Var) || !is_for_in || !is_ident {
+		if strict || decl.kind != .Var || !is_for_in || !is_ident {
 			_emit_error(
 				b,
 				diag.DIAG_S_INVALID_FOR_INIT,
@@ -840,7 +924,9 @@ _check_class :: proc(b: ^Semantic_Builder, cls: ^ast.Class_Node) {
 	if cls == nil {
 		return
 	}
-	_check_private_identifier(b)
+	if cls.body != nil {
+		_check_private_identifier(b)
+	}
 
 	if cls.kind == .Declaration && cls.name == nil {
 		parent_is_export_default := false

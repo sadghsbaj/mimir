@@ -15,12 +15,23 @@ Graph :: struct {
 
 // Initialize g on allocator with empty block, edge, and instruction tables.
 init :: proc(g: ^Graph, allocator: mem.Allocator = context.allocator) {
+	init_with_capacity(g, 0, 0, 0, allocator)
+}
+
+// Initialize g on allocator with pre-reserved block, edge, and instruction capacities.
+init_with_capacity :: proc(
+	g: ^Graph,
+	block_cap: int,
+	edge_cap: int,
+	instr_cap: int,
+	allocator: mem.Allocator = context.allocator,
+) {
 	if g == nil {
 		return
 	}
-	g.blocks = make_soa(#soa[dynamic]Basic_Block, 0, 0, allocator)
-	g.edges = make_soa(#soa[dynamic]Edge, 0, 0, allocator)
-	g.instructions = make_soa(#soa[dynamic]Instruction, 0, 0, allocator)
+	g.blocks = make_soa(#soa[dynamic]Basic_Block, 0, max(block_cap, 0), allocator)
+	g.edges = make_soa(#soa[dynamic]Edge, 0, max(edge_cap, 0), allocator)
+	g.instructions = make_soa(#soa[dynamic]Instruction, 0, max(instr_cap, 0), allocator)
 	g.entry_block = BLOCK_ID_NONE
 	g.allocator = allocator
 }

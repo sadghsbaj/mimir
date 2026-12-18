@@ -117,6 +117,84 @@ _class_elem_is_abstract :: proc "contextless" (elem: ast.Class_Element) -> (is_a
 	return false, false, sp.SPAN_NONE
 }
 
+@(private = "file", require_results)
+_method_static_name :: proc "contextless" (key: ast.Property_Key, computed: bool) -> (str.JS_String, bool) {
+	if !computed {
+		switch k in key {
+		case ^ast.Ident_Name:
+			if k == nil {
+				return "", false
+			}
+			return str.JS_String(k.name), true
+		case ^ast.Private_Ident:
+			return "", false
+		case ast.Expr:
+			#partial switch e in k {
+			case ^ast.String_Literal:
+				if e == nil {
+					return "", false
+				}
+				return e.value, true
+			case ^ast.Numeric_Literal:
+				if e == nil || len(e.raw) == 0 {
+					return "", false
+				}
+				return str.JS_String(e.raw), true
+			case ^ast.BigInt_Literal:
+				if e == nil {
+					return "", false
+				}
+				if len(e.value) > 0 {
+					return str.JS_String(e.value), true
+				}
+				if len(e.raw) > 0 {
+					return str.JS_String(e.raw), true
+				}
+			}
+		}
+		return "", false
+	}
+
+	expr, is_expr := key.(ast.Expr)
+	if !is_expr {
+		return "", false
+	}
+	#partial switch e in expr {
+	case ^ast.String_Literal:
+		if e == nil {
+			return "", false
+		}
+		return e.value, true
+	case ^ast.Template_Literal:
+		if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 && e.quasis[0] != nil {
+			q := e.quasis[0]
+			if !(.Cooked_Invalid in q.flags) {
+				return q.cooked, true
+			}
+		}
+	case ^ast.Numeric_Literal:
+		if e == nil || len(e.raw) == 0 {
+			return "", false
+		}
+		return str.JS_String(e.raw), true
+	case ^ast.BigInt_Literal:
+		if e == nil {
+			return "", false
+		}
+		if len(e.value) > 0 {
+			return str.JS_String(e.value), true
+		}
+		if len(e.raw) > 0 {
+			return str.JS_String(e.raw), true
+		}
+	case ^ast.Null_Literal:
+		if e != nil {
+			return str.JS_String("null"), true
+		}
+	}
+	return "", false
+}
+
 _check_ts_class :: proc(b: ^Semantic_Builder, cls: ^ast.Class_Node) {
 	if cls == nil || cls.body == nil {
 		return
@@ -147,11 +225,15 @@ _check_ts_class :: proc(b: ^Semantic_Builder, cls: ^ast.Class_Node) {
 			   !(.Optional in m.flags) &&
 			   m.value != nil &&
 			   m.value.kind == .TS_Empty_Body_Function {
-				a_name, a_has_name := ecmascript.prop_name(m.key, .Computed in m.flags)
+				a_name, a_has_name := _method_static_name(m.key, .Computed in m.flags)
 				next_is_same := false
 				if i + 1 < len(elems) {
-					if next_m, ok := elems[i + 1].(^ast.Method_Definition); ok && next_m != nil {
-						b_name, b_has_name := ecmascript.prop_name(next_m.key, .Computed in next_m.flags)
+					if next_m, ok := elems[i + 1].(^ast.Method_Definition); ok &&
+					   next_m != nil &&
+					   (.Static in m.flags) == (.Static in next_m.flags) &&
+					   m.kind == next_m.kind &&
+					   !(.Abstract in next_m.flags) {
+						b_name, b_has_name := _method_static_name(next_m.key, .Computed in next_m.flags)
 						if a_has_name == b_has_name && (!a_has_name || a_name == b_name) {
 							next_is_same = true
 						}
@@ -217,9 +299,16 @@ _check_ts_method_definition :: proc(b: ^Semantic_Builder, m: ^ast.Method_Definit
 // 5. TS Signature Formal Parameters: Duplicate Bound Names
 // =============================================================================
 
+_Sig_Param_Dup_Entry :: struct {
+	name: string,
+	span: sp.Span,
+}
+
 _Sig_Param_Dup_Ctx :: struct {
-	b:    ^Semantic_Builder,
-	seen: map[string]sp.Span,
+	b:           ^Semantic_Builder,
+	inline_seen: [dynamic; 8]_Sig_Param_Dup_Entry,
+	spill_seen:  map[string]sp.Span,
+	use_map:     bool,
 }
 
 _sig_param_dup_cb :: proc(ident: ^ast.Binding_Ident, user_data: rawptr) {
@@ -227,7 +316,30 @@ _sig_param_dup_cb :: proc(ident: ^ast.Binding_Ident, user_data: rawptr) {
 	if ident == nil || len(ident.name) == 0 {
 		return
 	}
-	if prev_span, exists := ctx.seen[ident.name]; exists {
+	if !ctx.use_map {
+		for entry in ctx.inline_seen {
+			if entry.name == ident.name {
+				_emit_error(
+					ctx.b,
+					diag.DIAG_S_REDECLARATION,
+					ident.span,
+					"redeclaration",
+					found = ident.name,
+					prev_span = entry.span,
+				)
+				return
+			}
+		}
+		if append(&ctx.inline_seen, _Sig_Param_Dup_Entry{name = ident.name, span = ident.span}) > 0 {
+			return
+		}
+		ctx.spill_seen = make(map[string]sp.Span, 16, ctx.b.allocator)
+		ctx.use_map = true
+		for entry in ctx.inline_seen {
+			ctx.spill_seen[entry.name] = entry.span
+		}
+	}
+	if prev_span, exists := ctx.spill_seen[ident.name]; exists {
 		_emit_error(
 			ctx.b,
 			diag.DIAG_S_REDECLARATION,
@@ -237,7 +349,7 @@ _sig_param_dup_cb :: proc(ident: ^ast.Binding_Ident, user_data: rawptr) {
 			prev_span = prev_span,
 		)
 	} else {
-		ctx.seen[ident.name] = ident.span
+		ctx.spill_seen[ident.name] = ident.span
 	}
 }
 
@@ -250,10 +362,11 @@ _check_ts_formal_parameters :: proc(b: ^Semantic_Builder, params: ^ast.Formal_Pa
 		return
 	}
 	ctx := _Sig_Param_Dup_Ctx{
-		b    = b,
-		seen = make(map[string]sp.Span, total, b.allocator),
+		b = b,
 	}
-	defer delete(ctx.seen)
+	defer if ctx.use_map {
+		delete(ctx.spill_seen)
+	}
 	ecmascript.bound_names_of_formal_params(params, _sig_param_dup_cb, &ctx)
 }
 

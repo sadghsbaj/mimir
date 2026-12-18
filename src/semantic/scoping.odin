@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package semantic
 
+import "base:intrinsics"
 import "core:mem"
 import sp "mimir:span"
 import "mimir:str"
@@ -8,10 +9,10 @@ import "mimir:syntax"
 
 // Compact 12-byte SoA record representing a lexical scope in the scope tree.
 Scope_Entry :: struct {
-	parent_id: syntax.Scope_Id,
-	node_id:   syntax.Node_Id,
-	flags:     syntax.Scope_Flags,
-	_pad:      u16,
+	parent_id:     syntax.Scope_Id,
+	node_id:       syntax.Node_Id,
+	flags:         syntax.Scope_Flags,
+	binding_count: u16,
 }
 
 #assert(size_of(Scope_Entry) == 12 && align_of(Scope_Entry) == 4)
@@ -66,6 +67,295 @@ Unresolved_Ref_Entry :: struct {
 
 #assert(size_of(Unresolved_Ref_Entry) == 8 && align_of(Unresolved_Ref_Entry) == 4)
 
+// Sentinel key for empty slots in Scope_Binding_Map (neither SCOPE_ID_NONE nor ATOM_NONE is ever inserted).
+SCOPE_BINDING_EMPTY_KEY :: max(u64)
+#assert(SCOPE_BINDING_EMPTY_KEY == 0xFFFF_FFFF_FFFF_FFFF)
+
+@(private = "file")
+SCOPE_BINDING_FIB_MUL :: u64(11400714819323198485)
+
+@(private = "file")
+SCOPE_BINDING_MIN_BITS :: u32(4) // 16 slots
+
+@(private = "file")
+SCOPE_BINDING_MAX_BITS :: u32(28)
+
+// Flat, zero-Type_Info open-addressed hash table mapping packed `(scope_id << 32 | atom)` -> `Symbol_Id`.
+// Uses Fibonacci multiplicative hashing, power-of-2 capacity, linear probing, and Knuth backward-shift deletion.
+Scope_Binding_Map :: struct {
+	keys:      []u64,
+	vals:      []syntax.Symbol_Id,
+	count:     u32,
+	mask:      u32,
+	shift:     u32,
+	allocator: mem.Allocator,
+}
+
+@(private, require_results)
+_pack_scope_atom :: #force_inline proc "contextless" (
+	scope_id: syntax.Scope_Id,
+	name: str.Atom,
+) -> u64 {
+	return (u64(scope_id) << 32) | u64(name)
+}
+
+@(private = "file", require_results)
+_scope_binding_hash :: #force_inline proc "contextless" (key: u64, shift: u32) -> u32 {
+	return u32((key * SCOPE_BINDING_FIB_MUL) >> shift)
+}
+
+@(private, require_results)
+scope_binding_map_init :: proc(
+	m: ^Scope_Binding_Map,
+	expected_entries: int,
+	allocator: mem.Allocator,
+) -> mem.Allocator_Error {
+	m^ = Scope_Binding_Map{
+		allocator = allocator,
+	}
+	if expected_entries <= 0 {
+		return nil
+	}
+	bits := SCOPE_BINDING_MIN_BITS
+	cap_val := u64(1) << bits
+	needed := u64(expected_entries) * 10
+	for cap_val * 7 < needed {
+		if bits >= SCOPE_BINDING_MAX_BITS {
+			return .Out_Of_Memory
+		}
+		bits += 1
+		cap_val <<= 1
+	}
+	return _scope_binding_map_alloc_table(m, bits)
+}
+
+@(private)
+scope_binding_map_destroy :: proc(m: ^Scope_Binding_Map) {
+	if m == nil {
+		return
+	}
+	if m.allocator.procedure != nil {
+		if len(m.keys) > 0 {
+			delete(m.keys, m.allocator)
+		}
+		if len(m.vals) > 0 {
+			delete(m.vals, m.allocator)
+		}
+	}
+	m^ = {}
+}
+
+@(private = "file", require_results)
+_scope_binding_map_alloc_table :: proc(
+	m: ^Scope_Binding_Map,
+	bits: u32,
+) -> mem.Allocator_Error {
+	cap_val := int(u32(1) << bits)
+	keys, k_err := non_zero_make([]u64, cap_val, m.allocator)
+	if k_err != nil {
+		return k_err
+	}
+	vals, v_err := non_zero_make([]syntax.Symbol_Id, cap_val, m.allocator)
+	if v_err != nil {
+		delete(keys, m.allocator)
+		return v_err
+	}
+	mem.set(raw_data(keys), 0xFF, cap_val * size_of(u64))
+	m.keys = keys
+	m.vals = vals
+	m.mask = u32(cap_val - 1)
+	m.shift = 64 - bits
+	return nil
+}
+
+@(private = "file", require_results)
+_scope_binding_map_grow :: #force_no_inline proc(m: ^Scope_Binding_Map) -> mem.Allocator_Error {
+	if len(m.keys) == 0 {
+		return _scope_binding_map_alloc_table(m, SCOPE_BINDING_MIN_BITS)
+	}
+	old_bits := 64 - m.shift
+	if old_bits >= SCOPE_BINDING_MAX_BITS {
+		return .Out_Of_Memory
+	}
+	new_bits := old_bits + 1
+	new_cap := int(u32(1) << new_bits)
+
+	new_keys, k_err := non_zero_make([]u64, new_cap, m.allocator)
+	if k_err != nil {
+		return k_err
+	}
+	new_vals, v_err := non_zero_make([]syntax.Symbol_Id, new_cap, m.allocator)
+	if v_err != nil {
+		delete(new_keys, m.allocator)
+		return v_err
+	}
+	mem.set(raw_data(new_keys), 0xFF, new_cap * size_of(u64))
+
+	new_mask := u32(new_cap - 1)
+	new_shift := 64 - new_bits
+	nk_ptr := raw_data(new_keys)
+	nv_ptr := raw_data(new_vals)
+	ok_ptr := raw_data(m.keys)
+	ov_ptr := raw_data(m.vals)
+	old_len := len(m.keys)
+	for i in 0 ..< old_len {
+		k := ok_ptr[i]
+		if k == SCOPE_BINDING_EMPTY_KEY {
+			continue
+		}
+		slot := _scope_binding_hash(k, new_shift)
+		for nk_ptr[slot] != SCOPE_BINDING_EMPTY_KEY {
+			slot = (slot + 1) & new_mask
+		}
+		nk_ptr[slot] = k
+		nv_ptr[slot] = ov_ptr[i]
+	}
+
+	delete(m.keys, m.allocator)
+	delete(m.vals, m.allocator)
+	m.keys = new_keys
+	m.vals = new_vals
+	m.mask = new_mask
+	m.shift = new_shift
+	return nil
+}
+
+@(private, require_results)
+scope_binding_map_get :: #force_inline proc "contextless" (
+	m: ^Scope_Binding_Map,
+	key: u64,
+) -> (
+	syntax.Symbol_Id,
+	bool,
+) {
+	if intrinsics.unlikely(len(m.keys) == 0) {
+		return syntax.SYMBOL_ID_NONE, false
+	}
+	mask := m.mask
+	keys := raw_data(m.keys)
+	slot := _scope_binding_hash(key, m.shift)
+	for {
+		k := keys[slot]
+		if k == key {
+			return raw_data(m.vals)[slot], true
+		}
+		if k == SCOPE_BINDING_EMPTY_KEY {
+			return syntax.SYMBOL_ID_NONE, false
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private)
+scope_binding_map_put :: #force_inline proc(
+	m: ^Scope_Binding_Map,
+	key: u64,
+	val: syntax.Symbol_Id,
+) -> (
+	inserted: bool,
+	err: mem.Allocator_Error,
+) {
+	if intrinsics.unlikely(len(m.keys) == 0 || (u64(m.count) + 1) * 10 > u64(len(m.keys)) * 7) {
+		if grow_err := _scope_binding_map_grow(m); grow_err != nil {
+			return false, grow_err
+		}
+	}
+	mask := m.mask
+	keys := raw_data(m.keys)
+	vals := raw_data(m.vals)
+	slot := _scope_binding_hash(key, m.shift)
+	for {
+		k := keys[slot]
+		if k == SCOPE_BINDING_EMPTY_KEY {
+			keys[slot] = key
+			vals[slot] = val
+			m.count += 1
+			return true, nil
+		}
+		if k == key {
+			vals[slot] = val
+			return false, nil
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private)
+scope_binding_map_put_if_absent :: #force_inline proc(
+	m: ^Scope_Binding_Map,
+	key: u64,
+	val: syntax.Symbol_Id,
+) -> (
+	inserted: bool,
+	err: mem.Allocator_Error,
+) {
+	if intrinsics.unlikely(len(m.keys) == 0 || (u64(m.count) + 1) * 10 > u64(len(m.keys)) * 7) {
+		if grow_err := _scope_binding_map_grow(m); grow_err != nil {
+			return false, grow_err
+		}
+	}
+	mask := m.mask
+	keys := raw_data(m.keys)
+	vals := raw_data(m.vals)
+	slot := _scope_binding_hash(key, m.shift)
+	for {
+		k := keys[slot]
+		if k == SCOPE_BINDING_EMPTY_KEY {
+			keys[slot] = key
+			vals[slot] = val
+			m.count += 1
+			return true, nil
+		}
+		if k == key {
+			return false, nil
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+// Delete key from open-addressed table using Knuth backward-shift deletion (zero tombstones).
+@(private)
+scope_binding_map_delete :: proc "contextless" (m: ^Scope_Binding_Map, key: u64) -> bool {
+	if len(m.keys) == 0 {
+		return false
+	}
+	mask := m.mask
+	shift := m.shift
+	keys := raw_data(m.keys)
+	vals := raw_data(m.vals)
+	slot := _scope_binding_hash(key, shift)
+	for {
+		k := keys[slot]
+		if k == SCOPE_BINDING_EMPTY_KEY {
+			return false
+		}
+		if k == key {
+			break
+		}
+		slot = (slot + 1) & mask
+	}
+
+	m.count -= 1
+	hole := slot
+	cur := (hole + 1) & mask
+	for {
+		k := keys[cur]
+		if k == SCOPE_BINDING_EMPTY_KEY {
+			keys[hole] = SCOPE_BINDING_EMPTY_KEY
+			return true
+		}
+		home := _scope_binding_hash(k, shift)
+		dist_cur := (cur - home) & mask
+		dist_hole := (hole - home) & mask
+		if dist_hole < dist_cur {
+			keys[hole] = k
+			vals[hole] = vals[cur]
+			hole = cur
+		}
+		cur = (cur + 1) & mask
+	}
+}
+
 // Data-oriented scope tree, symbol table, redeclaration chains, and CSR reference table.
 Scoping :: struct {
 	interner:                str.Interner,
@@ -73,7 +363,7 @@ Scoping :: struct {
 	symbols:                 #soa[dynamic]Symbol_Entry,
 	redeclarations:          [dynamic]Redeclaration_Entry,
 	references:              #soa[dynamic]Reference_Entry,
-	bindings:                map[Scope_Atom_Key]syntax.Symbol_Id,
+	bindings:                Scope_Binding_Map,
 	resolved_refs:           []syntax.Reference_Id,
 	root_unresolved_refs:    map[str.Atom][dynamic]syntax.Reference_Id,
 	no_side_effects_symbols: map[syntax.Symbol_Id]struct{},
@@ -90,22 +380,34 @@ scoping_init :: proc(
 	s: ^Scoping,
 	allocator: mem.Allocator = context.allocator,
 ) -> mem.Allocator_Error {
+	return scoping_init_with_capacity(s, 0, 0, 0, 0, allocator)
+}
+
+@(require_results)
+scoping_init_with_capacity :: proc(
+	s: ^Scoping,
+	scope_cap: int,
+	sym_cap: int,
+	ref_cap: int,
+	interner_buckets: u32,
+	allocator: mem.Allocator = context.allocator,
+) -> mem.Allocator_Error {
 	s^ = {}
 	s.allocator = allocator
 
-	if err := str.interner_init(&s.interner, {}, allocator); err != nil {
+	if err := str.interner_init(&s.interner, {initial_cap = interner_buckets}, allocator); err != nil {
 		s^ = {}
 		return err
 	}
 
-	scopes, scopes_err := make(#soa[dynamic]Scope_Entry, 0, 0, allocator)
+	scopes, scopes_err := make(#soa[dynamic]Scope_Entry, 0, max(scope_cap, 0), allocator)
 	if scopes_err != nil {
 		scoping_destroy(s)
 		return scopes_err
 	}
 	s.scopes = scopes
 
-	symbols, symbols_err := make(#soa[dynamic]Symbol_Entry, 0, 0, allocator)
+	symbols, symbols_err := make(#soa[dynamic]Symbol_Entry, 0, max(sym_cap, 0), allocator)
 	if symbols_err != nil {
 		scoping_destroy(s)
 		return symbols_err
@@ -119,19 +421,17 @@ scoping_init :: proc(
 	}
 	s.redeclarations = redeclarations
 
-	references, refs_err := make(#soa[dynamic]Reference_Entry, 0, 0, allocator)
+	references, refs_err := make(#soa[dynamic]Reference_Entry, 0, max(ref_cap, 0), allocator)
 	if refs_err != nil {
 		scoping_destroy(s)
 		return refs_err
 	}
 	s.references = references
 
-	bindings, bindings_err := make(map[Scope_Atom_Key]syntax.Symbol_Id, 0, allocator)
-	if bindings_err != nil {
+	if bindings_err := scope_binding_map_init(&s.bindings, sym_cap, allocator); bindings_err != nil {
 		scoping_destroy(s)
 		return bindings_err
 	}
-	s.bindings = bindings
 
 	unresolved, unresolved_err := make(map[str.Atom][dynamic]syntax.Reference_Id, 0, allocator)
 	if unresolved_err != nil {
@@ -166,7 +466,7 @@ scoping_destroy :: proc(s: ^Scoping) {
 	delete_soa(s.symbols)
 	delete(s.redeclarations)
 	delete_soa(s.references)
-	delete(s.bindings)
+	scope_binding_map_destroy(&s.bindings)
 	if len(s.resolved_refs) > 0 && s.allocator.procedure != nil {
 		delete(s.resolved_refs, s.allocator)
 	}
@@ -222,6 +522,26 @@ scoping_add_scope :: proc(
 	return id
 }
 
+@(private)
+_scoping_inc_binding_count :: #force_inline proc "contextless" (s: ^Scoping, scope_id: syntax.Scope_Id) {
+	if !syntax.scope_id_is_none(scope_id) && int(scope_id) < len(s.scopes) {
+		cnt := s.scopes.binding_count[scope_id]
+		if cnt < max(u16) {
+			s.scopes.binding_count[scope_id] = cnt + 1
+		}
+	}
+}
+
+@(private)
+_scoping_dec_binding_count :: #force_inline proc "contextless" (s: ^Scoping, scope_id: syntax.Scope_Id) {
+	if !syntax.scope_id_is_none(scope_id) && int(scope_id) < len(s.scopes) {
+		cnt := s.scopes.binding_count[scope_id]
+		if cnt > 0 && cnt < max(u16) {
+			s.scopes.binding_count[scope_id] = cnt - 1
+		}
+	}
+}
+
 // Create a symbol in `scope_id` and bind `bindings[{scope_id, name}] = sym_id`.
 @(require_results)
 scoping_add_binding :: proc(
@@ -246,7 +566,9 @@ scoping_add_binding :: proc(
 			ref_len             = 0,
 		},
 	)
-	s.bindings[Scope_Atom_Key{scope_id = scope_id, name = name}] = sym_id
+	if inserted, err := scope_binding_map_put(&s.bindings, _pack_scope_atom(scope_id, name), sym_id); err == nil && inserted {
+		_scoping_inc_binding_count(s, scope_id)
+	}
 	return sym_id
 }
 
@@ -275,9 +597,8 @@ scoping_add_shadow_symbol :: proc(
 			ref_len             = 0,
 		},
 	)
-	key := Scope_Atom_Key{scope_id = scope_id, name = name}
-	if _, exists := s.bindings[key]; !exists {
-		s.bindings[key] = sym_id
+	if inserted, err := scope_binding_map_put_if_absent(&s.bindings, _pack_scope_atom(scope_id, name), sym_id); err == nil && inserted {
+		_scoping_inc_binding_count(s, scope_id)
 	}
 	return sym_id
 }
@@ -389,10 +710,8 @@ scoping_finalize_resolved_refs :: proc(s: ^Scoping) {
 		return
 	}
 
-	for i in 0 ..< sym_count {
-		s.symbols.ref_start[i] = 0
-		s.symbols.ref_len[i] = 0
-	}
+	mem.zero_slice(s.symbols.ref_start[:sym_count])
+	mem.zero_slice(s.symbols.ref_len[:sym_count])
 
 	total_resolved: u32 = 0
 	for i in 0 ..< ref_count {
@@ -505,7 +824,7 @@ scoping_scope_is_strict :: #force_inline proc "contextless" (
 }
 
 @(require_results)
-scoping_find_binding :: #force_inline proc(
+scoping_find_binding :: #force_inline proc "contextless" (
 	s: ^Scoping,
 	scope_id: syntax.Scope_Id,
 	name: str.Atom,
@@ -516,11 +835,10 @@ scoping_find_binding :: #force_inline proc(
 	if syntax.scope_id_is_none(scope_id) || name == str.ATOM_NONE {
 		return syntax.SYMBOL_ID_NONE, false
 	}
-	sym_id, ok := s.bindings[Scope_Atom_Key{scope_id = scope_id, name = name}]
-	if !ok {
+	if int(scope_id) < len(s.scopes) && s.scopes.binding_count[scope_id] == 0 {
 		return syntax.SYMBOL_ID_NONE, false
 	}
-	return sym_id, true
+	return scope_binding_map_get(&s.bindings, _pack_scope_atom(scope_id, name))
 }
 
 // Zero-allocation string-keyed binding lookup using read-only interner probe.

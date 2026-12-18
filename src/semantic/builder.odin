@@ -36,6 +36,7 @@ Semantic_Builder :: struct {
 	check_syntax:              bool,
 	build_nodes:               bool,
 	build_cfg:                 bool,
+	track_leaves:              bool,
 	build_class_table:         bool,
 	eval_enums:                bool,
 	had_errors:                bool,
@@ -47,12 +48,17 @@ Semantic_Builder :: struct {
 	ambient_depth:             u32,
 	catch_body_scope_id:       syntax.Scope_Id,
 	atom_arguments:            str.Atom,
+	max_special_atom:          str.Atom,
+	strict_reserved_mask:      u32,
+	checked_ident_mask:        u32,
 
 	// Scratch structures (freed/reclaimed at end of analyze)
 	ancestry:                  Ancestry_Stack,
 	unresolved_refs:           [dynamic]Pending_Unresolved,
-	hoisting_vars:             map[Scope_Atom_Key]syntax.Symbol_Id,
+	hoisting_vars:             map[u64]syntax.Symbol_Id,
 	module_instance_cache:     map[rawptr]Module_Instance_State,
+	seen_class_elems:          map[_Class_Elem_Key][2]u32,
+	has_seen_class_elems:      bool,
 	labels:                    Label_Builder,
 	cfg_builder:               cfg.Builder,
 }
@@ -80,6 +86,7 @@ _builder_init :: proc(
 	b.check_syntax = !opts.skip_syntax_checks
 	b.build_nodes = opts.build_nodes
 	b.build_cfg = opts.build_cfg
+	b.track_leaves = opts.build_nodes || opts.build_cfg
 	b.build_class_table = !opts.skip_class_table || b.check_syntax
 	b.eval_enums = opts.eval_enums
 
@@ -92,15 +99,51 @@ _builder_init :: proc(
 		allocator   = allocator,
 	}
 
-	_ = scoping_init(&b.sem.scoping, allocator)
-	b.atom_arguments, _ = scoping_intern(&b.sem.scoping, "arguments")
+	nc := int(prog.node_count)
+	scope_cap := max(nc / 16, 16)
+	sym_cap := max(nc / 10, 16)
+	ref_cap := max(nc / 5, 32)
+	interner_buckets := u32(max(nc / 8, 64))
+
+	_ = scoping_init_with_capacity(&b.sem.scoping, scope_cap, sym_cap, ref_cap, interner_buckets, allocator)
+	b.atom_arguments = str.ATOM_ARGUMENTS
+
+	// Seed strict-mode reserved words right after well-known atoms (Atom 1..21) so all
+	// checked identifier words fit in Atom(1..27) and can be tested in a single integer compare + bitmask.
+	strict_mask :=
+		(u32(1) << u32(str.ATOM_YIELD)) |
+		(u32(1) << u32(str.ATOM_STATIC)) |
+		(u32(1) << u32(str.ATOM_LET))
+	extra_strict := [6]string{"implements", "interface", "package", "private", "protected", "public"}
+	max_atom := str.ATOM_LET
+	for kw in extra_strict {
+		if a, err := scoping_intern(&b.sem.scoping, kw); err == nil && u32(a) < 32 {
+			strict_mask |= u32(1) << u32(a)
+			if a > max_atom {
+				max_atom = a
+			}
+		}
+	}
+	b.max_special_atom = max_atom
+	b.strict_reserved_mask = strict_mask
+	b.checked_ident_mask =
+		strict_mask |
+		(u32(1) << u32(str.ATOM_EVAL)) |
+		(u32(1) << u32(str.ATOM_ARGUMENTS)) |
+		(u32(1) << u32(str.ATOM_AWAIT))
 
 	if b.build_nodes {
 		_ = ast_nodes_init(&b.sem.nodes, prog.node_count, allocator)
 		b.sem.has_nodes = true
 	}
 	if b.build_cfg {
-		cfg.init(&b.sem.cfg_graph, allocator)
+		cfg.init_with_capacity(
+			&b.sem.cfg_graph,
+			max(nc / 12, 16),
+			max(nc / 6, 32),
+			max(nc / 8, 16),
+			allocator,
+		)
 		cfg.builder_init(&b.cfg_builder, &b.sem.cfg_graph, allocator)
 		b.sem.has_cfg = true
 	}
@@ -114,8 +157,8 @@ _builder_init :: proc(
 	}
 
 	ancestry_init(&b.ancestry, allocator)
-	b.unresolved_refs = make([dynamic]Pending_Unresolved, 0, 64, allocator)
-	b.hoisting_vars = make(map[Scope_Atom_Key]syntax.Symbol_Id, 0, allocator)
+	b.unresolved_refs = make([dynamic]Pending_Unresolved, 0, ref_cap, allocator)
+	b.hoisting_vars = make(map[u64]syntax.Symbol_Id, 0, allocator)
 	b.module_instance_cache = make(map[rawptr]Module_Instance_State, 0, allocator)
 	_ = label_builder_init(&b.labels, allocator)
 }
@@ -125,6 +168,9 @@ _builder_cleanup_scratch :: proc(b: ^Semantic_Builder) {
 	delete(b.unresolved_refs)
 	delete(b.hoisting_vars)
 	delete(b.module_instance_cache)
+	if b.has_seen_class_elems {
+		delete(b.seen_class_elems)
+	}
 	label_builder_destroy(&b.labels)
 	if b.build_cfg {
 		cfg.builder_destroy(&b.cfg_builder)
@@ -220,7 +266,11 @@ _has_use_strict_directive :: proc "contextless" (directives: []^ast.Directive) -
 // =============================================================================
 
 _enter_node :: #force_inline proc(b: ^Semantic_Builder, node: ast.Ast_Node, node_id: syntax.Node_Id) {
-	parent_id := ancestry_current_node_id(&b.ancestry)
+	if b.build_nodes {
+		parent_id := ancestry_current_node_id(&b.ancestry)
+		cfg_block := b.cfg_builder.current_block if b.build_cfg else cfg.BLOCK_ID_NONE
+		ast_nodes_push(&b.sem.nodes, node, node_id, parent_id, b.current_scope_id, cfg_block, {})
+	}
 	ancestry_push(
 		&b.ancestry,
 		Ancestor_Frame{
@@ -229,10 +279,6 @@ _enter_node :: #force_inline proc(b: ^Semantic_Builder, node: ast.Ast_Node, node
 			scope_id = b.current_scope_id,
 		},
 	)
-	if b.build_nodes {
-		cfg_block := b.cfg_builder.current_block if b.build_cfg else cfg.BLOCK_ID_NONE
-		ast_nodes_push(&b.sem.nodes, node, node_id, parent_id, b.current_scope_id, cfg_block, {})
-	}
 	if b.build_cfg {
 		cfg.record_ast_node(&b.cfg_builder, node_id)
 	}
@@ -243,6 +289,17 @@ _leave_node :: #force_inline proc(b: ^Semantic_Builder, node: ast.Ast_Node) {
 		_check_node(b, node)
 	}
 	ancestry_pop(&b.ancestry)
+}
+
+_leave_node_no_check :: #force_inline proc(b: ^Semantic_Builder) {
+	ancestry_pop(&b.ancestry)
+}
+
+_visit_leaf_node :: #force_inline proc(b: ^Semantic_Builder, node: ast.Ast_Node, node_id: syntax.Node_Id) {
+	if b.track_leaves {
+		_enter_node(b, node, node_id)
+		ancestry_pop(&b.ancestry)
+	}
 }
 
 @(require_results)
@@ -312,7 +369,17 @@ _declare_symbol_on_scope :: proc(
 	had_err_before := b.had_errors
 	bag_len_before := len(b.bag.items) if b.bag != nil else 0
 
-	redeclared_sym, has_redecl := _check_redeclaration(b, scope_id, span, atom, name, excludes)
+	existing_sym, scope_has_binding := scoping_find_binding(&b.sem.scoping, scope_id, atom)
+	redeclared_sym, has_redecl := _check_redeclaration_with_binding(
+		b,
+		scope_id,
+		existing_sym,
+		scope_has_binding,
+		span,
+		atom,
+		name,
+		excludes,
+	)
 
 	no_new_err := (len(b.bag.items) == bag_len_before) if b.bag != nil else (b.had_errors == had_err_before)
 	if is_catch_body && no_new_err {
@@ -320,7 +387,6 @@ _declare_symbol_on_scope :: proc(
 	}
 
 	decl_node_id := ancestry_current_node_id(&b.ancestry)
-	_, scope_has_binding := scoping_find_binding(&b.sem.scoping, scope_id, atom)
 	if has_redecl && (syntax.symbol_flags_is_value(includes) || scope_has_binding) {
 		scoping_add_redeclaration(&b.sem.scoping, redeclared_sym, span, decl_node_id, includes)
 		return redeclared_sym
@@ -338,22 +404,6 @@ _declare_symbol :: #force_inline proc(
 	excludes: syntax.Symbol_Flags,
 ) -> syntax.Symbol_Id {
 	return _declare_symbol_on_scope(b, span, name, b.current_scope_id, includes, excludes)
-}
-
-@(require_results)
-_check_redeclaration :: proc(
-	b: ^Semantic_Builder,
-	scope_id: syntax.Scope_Id,
-	span: sp.Span,
-	atom: str.Atom,
-	name: string,
-	excludes: syntax.Symbol_Flags,
-) -> (
-	syntax.Symbol_Id,
-	bool,
-) {
-	sym_id, has_binding := scoping_find_binding(&b.sem.scoping, scope_id, atom)
-	return _check_redeclaration_with_binding(b, scope_id, sym_id, has_binding, span, atom, name, excludes)
 }
 
 @(require_results)
@@ -383,16 +433,18 @@ _check_redeclaration_with_binding :: proc(
 		}
 	}
 
-	if hoisted_id, has_hoisted := b.hoisting_vars[Scope_Atom_Key{scope_id = scope_id, name = atom}]; has_hoisted {
-		h_flags := scoping_symbol_flags(&b.sem.scoping, hoisted_id)
-		if (h_flags & (excludes & syntax.SYMBOL_FLAGS_VALUE)) != {} {
-			prev_span := scoping_symbol_span(&b.sem.scoping, hoisted_id)
-			_emit_error(b, diag.DIAG_S_REDECLARATION, span, "redeclaration", found = name, prev_span = prev_span)
+	if len(b.hoisting_vars) > 0 {
+		if hoisted_id, has_hoisted := b.hoisting_vars[_pack_scope_atom(scope_id, atom)]; has_hoisted {
+			h_flags := scoping_symbol_flags(&b.sem.scoping, hoisted_id)
+			if (h_flags & (excludes & syntax.SYMBOL_FLAGS_VALUE)) != {} {
+				prev_span := scoping_symbol_span(&b.sem.scoping, hoisted_id)
+				_emit_error(b, diag.DIAG_S_REDECLARATION, span, "redeclaration", found = name, prev_span = prev_span)
+			}
+			if has_binding {
+				return binding_id, true
+			}
+			return hoisted_id, true
 		}
-		if has_binding {
-			return binding_id, true
-		}
-		return hoisted_id, true
 	}
 
 	if has_binding {
@@ -439,8 +491,12 @@ _scoping_move_binding :: proc(
 	atom: str.Atom,
 	sym_id: syntax.Symbol_Id,
 ) {
-	delete_key(&s.bindings, Scope_Atom_Key{scope_id = from_scope, name = atom})
-	s.bindings[Scope_Atom_Key{scope_id = to_scope, name = atom}] = sym_id
+	if scope_binding_map_delete(&s.bindings, _pack_scope_atom(from_scope, atom)) {
+		_scoping_dec_binding_count(s, from_scope)
+	}
+	if inserted, err := scope_binding_map_put(&s.bindings, _pack_scope_atom(to_scope, atom), sym_id); err == nil && inserted {
+		_scoping_inc_binding_count(s, to_scope)
+	}
 	if !syntax.symbol_id_is_none(sym_id) && int(sym_id) < len(s.symbols) {
 		s.symbols.scope_id[sym_id] = to_scope
 	}
@@ -456,9 +512,10 @@ _take_reference_flags :: #force_inline proc "contextless" (b: ^Semantic_Builder)
 	return flags
 }
 
-_reference_identifier :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref) {
+@(require_results)
+_reference_identifier :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref) -> str.Atom {
 	if ident == nil {
-		return
+		return str.ATOM_NONE
 	}
 	flags := _take_reference_flags(b)
 	ref_id := scoping_add_reference(&b.sem.scoping, ident.id, b.current_scope_id, flags)
@@ -466,7 +523,7 @@ _reference_identifier :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref) {
 
 	atom, err := scoping_intern(&b.sem.scoping, ident.name)
 	if err != nil {
-		return
+		return str.ATOM_NONE
 	}
 	_, _ = append(
 		&b.unresolved_refs,
@@ -476,6 +533,7 @@ _reference_identifier :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref) {
 			lookup_scope_id = b.current_scope_id,
 		},
 	)
+	return atom
 }
 
 @(require_results)
@@ -522,19 +580,24 @@ _walk_up_resolve_reference :: proc(
 	entry: Pending_Unresolved,
 	last_scope_id: syntax.Scope_Id,
 ) -> bool {
+	s := &b.sem.scoping
 	cur := entry.lookup_scope_id
 	steps := 0
-	max_steps := int(scoping_scope_count(&b.sem.scoping))
+	max_steps := len(s.scopes)
+	parents := s.scopes.parent_id
+	counts := s.scopes.binding_count
 	for !syntax.scope_id_is_none(cur) && steps < max_steps {
-		if sym_id, ok := scoping_find_binding(&b.sem.scoping, cur, entry.name); ok {
-			if _try_resolve_reference(b, entry.ref_id, sym_id) {
-				return true
+		if counts[cur] > 0 {
+			if sym_id, ok := scope_binding_map_get(&s.bindings, _pack_scope_atom(cur, entry.name)); ok {
+				if _try_resolve_reference(b, entry.ref_id, sym_id) {
+					return true
+				}
 			}
 		}
 		if cur == last_scope_id {
 			return false
 		}
-		cur = scoping_scope_parent(&b.sem.scoping, cur)
+		cur = parents[cur]
 		steps += 1
 	}
 	return false
@@ -546,31 +609,36 @@ _resolve_arguments_reference :: proc(
 	entry: Pending_Unresolved,
 	last_scope_id: syntax.Scope_Id,
 ) -> bool {
-	flags := scoping_reference_flags(&b.sem.scoping, entry.ref_id)
+	s := &b.sem.scoping
+	flags := scoping_reference_flags(s, entry.ref_id)
 	if (flags & (syntax.REFERENCE_FLAGS_VALUE | {.Value_As_Type})) == {} {
 		return _walk_up_resolve_reference(b, entry, last_scope_id)
 	}
 
 	cur := entry.lookup_scope_id
 	steps := 0
-	max_steps := int(scoping_scope_count(&b.sem.scoping))
+	max_steps := len(s.scopes)
+	parents := s.scopes.parent_id
+	counts := s.scopes.binding_count
 	for !syntax.scope_id_is_none(cur) && steps < max_steps {
-		if sym_id, ok := scoping_find_binding(&b.sem.scoping, cur, entry.name); ok {
-			if !(.Function_Expression in scoping_symbol_flags(&b.sem.scoping, sym_id)) {
-				if _try_resolve_reference(b, entry.ref_id, sym_id) {
-					return true
+		if counts[cur] > 0 {
+			if sym_id, ok := scope_binding_map_get(&s.bindings, _pack_scope_atom(cur, entry.name)); ok {
+				if !(.Function_Expression in scoping_symbol_flags(s, sym_id)) {
+					if _try_resolve_reference(b, entry.ref_id, sym_id) {
+						return true
+					}
 				}
 			}
 		}
-		sflags := scoping_scope_flags(&b.sem.scoping, cur)
+		sflags := s.scopes.flags[cur]
 		if .Function in sflags && !(.Arrow in sflags) {
-			scoping_add_root_unresolved(&b.sem.scoping, entry.name, entry.ref_id)
+			scoping_add_root_unresolved(s, entry.name, entry.ref_id)
 			return true
 		}
 		if cur == last_scope_id {
 			return false
 		}
-		cur = scoping_scope_parent(&b.sem.scoping, cur)
+		cur = parents[cur]
 		steps += 1
 	}
 	return false
@@ -711,7 +779,7 @@ _bind_hoisted_var_cb :: proc(ident: ^ast.Binding_Ident, user_data: rawptr) {
 	}
 
 	for scope_id in ctx.var_scopes {
-		b.hoisting_vars[Scope_Atom_Key{scope_id = scope_id, name = atom}] = sym_id
+		b.hoisting_vars[_pack_scope_atom(scope_id, atom)] = sym_id
 	}
 }
 
@@ -838,31 +906,41 @@ _bind_function :: proc(b: ^Semantic_Builder, fn: ^ast.Function_Node) {
 		fn.name.symbol_id = sym_id
 
 		sflags := _current_scope_flags(b)
-		// Annex B.3.2.1: Sloppy-mode plain function declaration inside block scope hoists to var scope.
+		// Annex B.3.2.1: Sloppy-mode plain function declaration inside block scope hoists to var scope,
+		// unless block_scope itself or any intermediate scope between block_scope and var_scope binds `atom` lexically.
 		if is_decl &&
 		   !(.Async in fn.flags) &&
 		   !(.Generator in fn.flags) &&
 		   !b.sem.is_ts &&
 		   !syntax.scope_flags_is_var(sflags) &&
 		   !syntax.scope_flags_is_strict_mode(sflags) {
-			block_scope := b.current_scope_id
-			var_scope := syntax.SCOPE_ID_NONE
-			cur := scoping_scope_parent(&b.sem.scoping, block_scope)
-			steps := 0
-			max_steps := int(scoping_scope_count(&b.sem.scoping))
-			for !syntax.scope_id_is_none(cur) && steps < max_steps {
-				if syntax.scope_flags_is_var(scoping_scope_flags(&b.sem.scoping, cur)) {
-					var_scope = cur
-					break
+			if atom, ok := str.interner_lookup(&b.sem.scoping.interner, fn.name.name); ok {
+				block_scope := b.current_scope_id
+				blocked := (scoping_symbol_flags(&b.sem.scoping, sym_id) & syntax.SYMBOL_FLAGS_BLOCK_SCOPED) != {}
+				var_scope := syntax.SCOPE_ID_NONE
+				cur := scoping_scope_parent(&b.sem.scoping, block_scope)
+				steps := 0
+				max_steps := int(scoping_scope_count(&b.sem.scoping))
+				for !blocked && !syntax.scope_id_is_none(cur) && steps < max_steps {
+					if syntax.scope_flags_is_var(scoping_scope_flags(&b.sem.scoping, cur)) {
+						var_scope = cur
+						break
+					}
+					if mid_sym, has_mid := scoping_find_binding(&b.sem.scoping, cur, atom); has_mid {
+						mid_flags := scoping_symbol_flags(&b.sem.scoping, mid_sym)
+						if (mid_flags & (syntax.SYMBOL_FLAGS_BLOCK_SCOPED | {.Function})) != {} ||
+						   !(.Function_Scoped_Variable in mid_flags) {
+							blocked = true
+							break
+						}
+					}
+					cur = scoping_scope_parent(&b.sem.scoping, cur)
+					steps += 1
 				}
-				cur = scoping_scope_parent(&b.sem.scoping, cur)
-				steps += 1
-			}
-			if !syntax.scope_id_is_none(var_scope) {
-				if atom, ok := str.interner_lookup(&b.sem.scoping.interner, fn.name.name); ok {
+				if !blocked && !syntax.scope_id_is_none(var_scope) {
 					if _, exists := scoping_find_binding(&b.sem.scoping, var_scope, atom); !exists {
 						_scoping_move_binding(&b.sem.scoping, block_scope, var_scope, atom, sym_id)
-						b.hoisting_vars[Scope_Atom_Key{scope_id = block_scope, name = atom}] = sym_id
+						b.hoisting_vars[_pack_scope_atom(block_scope, atom)] = sym_id
 					}
 				}
 			}
@@ -1365,7 +1443,7 @@ _visit_program :: proc(b: ^Semantic_Builder, prog: ^ast.Program) {
 	)
 	if b.build_nodes {
 		cfg_block := b.cfg_builder.current_block if b.build_cfg else cfg.BLOCK_ID_NONE
-		ast_nodes_push(&b.sem.nodes, prog, prog.id, prog.id, root_scope, cfg_block, {})
+		ast_nodes_push_kind(&b.sem.nodes, prog, .Program, prog.id, prog.id, root_scope, cfg_block, {})
 	}
 
 	_enter_ambient(b, b.sem.is_dts)
@@ -1429,18 +1507,19 @@ _visit_stmt :: proc(b: ^Semantic_Builder, stmt: ast.Stmt) {
 	switch s in stmt {
 	case ^ast.Invalid_Stmt:
 		if s != nil {
-			_enter_node(b, s, s.id)
-			_leave_node(b, s)
+			_visit_leaf_node(b, s, s.id)
 		}
 	case ^ast.Block_Stmt:
 		_visit_block_stmt(b, s)
 	case ^ast.Empty_Stmt:
 		if s != nil {
-			_enter_node(b, s, s.id)
-			if b.build_cfg {
-				cfg.push_statement(&b.cfg_builder, s.id)
+			if b.track_leaves {
+				_enter_node(b, s, s.id)
+				if b.build_cfg {
+					cfg.push_statement(&b.cfg_builder, s.id)
+				}
+				_leave_node_no_check(b)
 			}
-			_leave_node(b, s)
 		}
 	case ^ast.Expr_Stmt:
 		if s != nil {
@@ -1449,7 +1528,7 @@ _visit_stmt :: proc(b: ^Semantic_Builder, stmt: ast.Stmt) {
 				cfg.push_statement(&b.cfg_builder, s.id)
 			}
 			_visit_expr(b, s.expression)
-			_leave_node(b, s)
+			_leave_node_no_check(b)
 		}
 	case ^ast.If_Stmt:
 		_visit_if_stmt(b, s)
@@ -1547,7 +1626,7 @@ _visit_block_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.Block_Stmt) {
 
 	b.catch_body_scope_id = prev_catch_body
 	_leave_scope(b)
-	_leave_node(b, stmt)
+	_leave_node_no_check(b)
 }
 
 _visit_if_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.If_Stmt) {
@@ -1782,7 +1861,11 @@ _visit_for_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.For_Stmt) {
 		_ = cfg.add_edge(&b.sem.cfg_graph, after_test, body_bb, .Jump, test_node_id)
 		_ = cfg.add_edge(&b.sem.cfg_graph, after_body, update_bb, .Backedge)
 		_ = cfg.add_edge(&b.sem.cfg_graph, after_update, test_bb, .Backedge)
-		_ = cfg.add_edge(&b.sem.cfg_graph, after_test, after_for, .Normal, test_node_id)
+		if stmt.test != nil {
+			_ = cfg.add_edge(&b.sem.cfg_graph, after_test, after_for, .Normal, test_node_id)
+		} else {
+			cfg.block_mark_unreachable(&b.sem.cfg_graph, after_for)
+		}
 
 		cfg.ctx_set_break_jmp(&b.cfg_builder, after_for)
 		cfg.ctx_set_continue_jmp(&b.cfg_builder, update_bb)
@@ -1973,7 +2056,7 @@ _visit_return_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.Return_Stmt) {
 		cfg.append_unreachable(&b.cfg_builder)
 	}
 
-	_leave_node(b, stmt)
+	_leave_node_no_check(b)
 }
 
 _visit_throw_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.Throw_Stmt) {
@@ -1985,7 +2068,7 @@ _visit_throw_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.Throw_Stmt) {
 	if b.build_cfg {
 		cfg.append_throw(&b.cfg_builder, stmt.id)
 	}
-	_leave_node(b, stmt)
+	_leave_node_no_check(b)
 }
 
 _visit_with_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.With_Stmt) {
@@ -2007,19 +2090,21 @@ _visit_with_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.With_Stmt) {
 	_visit_expr(b, stmt.object)
 	stmt.scope_id = _enter_scope(b, stmt.id, {.With})
 
+	after_cond := cfg.BLOCK_ID_NONE
 	body_bb := cfg.BLOCK_ID_NONE
 	if b.build_cfg {
+		after_cond = b.cfg_builder.current_block
 		body_bb = cfg.new_basic_block_normal(&b.cfg_builder, ast.stmt_id(stmt.body))
 	}
 
 	_visit_stmt(b, stmt.body)
 
 	if b.build_cfg {
+		end_body := b.cfg_builder.current_block
 		after_body := cfg.new_basic_block_normal(&b.cfg_builder)
 		_ = cfg.add_edge(&b.sem.cfg_graph, before_with, cond_bb, .Normal)
-		_ = cfg.add_edge(&b.sem.cfg_graph, cond_bb, body_bb, .Normal)
-		_ = cfg.add_edge(&b.sem.cfg_graph, body_bb, after_body, .Normal)
-		_ = cfg.add_edge(&b.sem.cfg_graph, cond_bb, after_body, .Normal)
+		_ = cfg.add_edge(&b.sem.cfg_graph, after_cond, body_bb, .Normal)
+		_ = cfg.add_edge(&b.sem.cfg_graph, end_body, after_body, .Normal)
 	}
 
 	_leave_scope(b)
@@ -2028,6 +2113,7 @@ _visit_with_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.With_Stmt) {
 
 _Switch_Case_Span :: struct {
 	start:      cfg.Block_Id,
+	body_start: cfg.Block_Id,
 	end:        cfg.Block_Id,
 	is_default: bool,
 }
@@ -2065,7 +2151,7 @@ _visit_switch_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.Switch_Stmt) {
 		if b.build_cfg {
 			before_case = cfg.new_basic_block_normal(&b.cfg_builder, c.id)
 		}
-		_visit_switch_case(b, c)
+		body_start := _visit_switch_case(b, c)
 		if b.build_cfg {
 			is_def := c.test == nil
 			if is_def {
@@ -2075,6 +2161,7 @@ _visit_switch_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.Switch_Stmt) {
 				&case_spans,
 				_Switch_Case_Span{
 					start      = before_case,
+					body_start = body_start,
 					end        = b.cfg_builder.current_block,
 					is_default = is_def,
 				},
@@ -2085,11 +2172,11 @@ _visit_switch_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.Switch_Stmt) {
 	if b.build_cfg {
 		for i in 0 ..< len(case_spans) {
 			span := case_spans[i]
-			for j in i + 1 ..< len(case_spans) {
-				_ = cfg.add_edge(&b.sem.cfg_graph, span.start, case_spans[j].start, .Normal)
-			}
 			if i + 1 < len(case_spans) {
-				_ = cfg.add_edge(&b.sem.cfg_graph, span.end, case_spans[i + 1].start, .Normal)
+				// Linear test-fail chain (O(N) edges instead of O(N^2)).
+				_ = cfg.add_edge(&b.sem.cfg_graph, span.start, case_spans[i + 1].start, .Normal)
+				// Fallthrough jumps directly to the next case's body, skipping its test expression.
+				_ = cfg.add_edge(&b.sem.cfg_graph, span.end, case_spans[i + 1].body_start, .Normal)
 			}
 			edge_kind: cfg.Edge_Kind = .Case_Default if span.is_default else .Case_Match
 			_ = cfg.add_edge(&b.sem.cfg_graph, disc_bb, span.start, edge_kind, stmt.id)
@@ -2108,10 +2195,11 @@ _visit_switch_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.Switch_Stmt) {
 	}
 
 	_leave_scope(b)
-	_leave_node(b, stmt)
+	_leave_node_no_check(b)
 }
 
-_visit_switch_case :: proc(b: ^Semantic_Builder, c: ^ast.Switch_Case) {
+@(require_results)
+_visit_switch_case :: proc(b: ^Semantic_Builder, c: ^ast.Switch_Case) -> cfg.Block_Id {
 	_enter_node(b, c, c.id)
 
 	test_node_id := syntax.NODE_ID_NONE
@@ -2128,15 +2216,17 @@ _visit_switch_case :: proc(b: ^Semantic_Builder, c: ^ast.Switch_Case) {
 		}
 	}
 
+	body_bb := cfg.BLOCK_ID_NONE
 	if b.build_cfg {
 		after_test := b.cfg_builder.current_block
-		body_bb := cfg.new_basic_block_normal(&b.cfg_builder, c.id)
+		body_bb = cfg.new_basic_block_normal(&b.cfg_builder, c.id)
 		edge_kind: cfg.Edge_Kind = .Case_Match if c.test != nil else .Case_Default
 		_ = cfg.add_edge(&b.sem.cfg_graph, after_test, body_bb, edge_kind, test_node_id)
 	}
 
 	_visit_stmts(b, c.consequent)
-	_leave_node(b, c)
+	_leave_node_no_check(b)
+	return body_bb
 }
 
 @(require_results)
@@ -2286,7 +2376,11 @@ _visit_try_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.Try_Stmt) {
 		if has_fin {
 			after_stmt := cfg.new_basic_block_normal(&b.cfg_builder)
 			if has_catch {
-				_ = cfg.add_edge(&b.sem.cfg_graph, fin_end, after_stmt, .Normal)
+				both_unreach :=
+					cfg.block_is_unreachable(&b.sem.cfg_graph, after_try) &&
+					cfg.block_is_unreachable(&b.sem.cfg_graph, catch_end)
+				edge_kind: cfg.Edge_Kind = .Unreachable if both_unreach else .Normal
+				_ = cfg.add_edge(&b.sem.cfg_graph, fin_end, after_stmt, edge_kind)
 			} else {
 				edge_kind: cfg.Edge_Kind = .Unreachable if cfg.block_is_unreachable(&b.sem.cfg_graph, after_try) else .Join
 				_ = cfg.add_edge(&b.sem.cfg_graph, fin_end, after_stmt, edge_kind)
@@ -2294,7 +2388,7 @@ _visit_try_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.Try_Stmt) {
 		}
 	}
 
-	_leave_node(b, stmt)
+	_leave_node_no_check(b)
 }
 
 _visit_catch_clause :: proc(b: ^Semantic_Builder, clause: ^ast.Catch_Clause) {
@@ -2697,11 +2791,17 @@ _visit_static_block :: proc(b: ^Semantic_Builder, blk: ^ast.Static_Block) {
 		return
 	}
 	label_push_boundary(&b.labels)
+	if b.build_cfg {
+		cfg.ctx_new(&b.cfg_builder, {.Function})
+	}
 	_enter_node(b, blk, blk.id)
 	blk.scope_id = _enter_scope(b, blk.id, {.Class_Static_Block, .Strict_Mode})
 	_visit_stmts(b, blk.body)
 	_leave_scope(b)
-	_leave_node(b, blk)
+	_leave_node_no_check(b)
+	if b.build_cfg {
+		cfg.ctx_resolve_expect(&b.cfg_builder, {.Function})
+	}
 	label_pop_boundary(&b.labels)
 }
 
@@ -2994,50 +3094,61 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 	switch e in expr {
 	case ^ast.Invalid_Expr:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_leave_node(b, e)
+			_visit_leaf_node(b, e, e.id)
 		}
 	case ^ast.Boolean_Literal:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_leave_node(b, e)
+			_visit_leaf_node(b, e, e.id)
 		}
 	case ^ast.Null_Literal:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_leave_node(b, e)
+			_visit_leaf_node(b, e, e.id)
 		}
 	case ^ast.Numeric_Literal:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_leave_node(b, e)
+			if b.track_leaves {
+				_enter_node(b, e, e.id)
+				if b.check_syntax {
+					_check_number_literal(b, e)
+				}
+				_leave_node_no_check(b)
+			} else if b.check_syntax {
+				_check_number_literal(b, e)
+			}
 		}
 	case ^ast.BigInt_Literal:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_leave_node(b, e)
+			_visit_leaf_node(b, e, e.id)
 		}
 	case ^ast.String_Literal:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_leave_node(b, e)
+			if b.track_leaves {
+				_enter_node(b, e, e.id)
+				if b.check_syntax {
+					_check_string_literal(b, e)
+				}
+				_leave_node_no_check(b)
+			} else if b.check_syntax {
+				_check_string_literal(b, e)
+			}
 		}
 	case ^ast.RegExp_Literal:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_leave_node(b, e)
+			_visit_leaf_node(b, e, e.id)
 		}
 	case ^ast.Ident_Ref:
 		_visit_ident_ref(b, e)
 	case ^ast.This_Expr:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_leave_node(b, e)
+			_visit_leaf_node(b, e, e.id)
 		}
 	case ^ast.Super_Expr:
 		if e != nil {
 			_enter_node(b, e, e.id)
-			_leave_node(b, e)
+			if b.check_syntax {
+				_check_super(b, e)
+			}
+			_leave_node_no_check(b)
 		}
 	case ^ast.Array_Expr:
 		if e != nil {
@@ -3048,14 +3159,13 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 					_visit_spread_element(b, el)
 				case ^ast.Elision:
 					if el != nil {
-						_enter_node(b, el, el.id)
-						_leave_node(b, el)
+						_visit_leaf_node(b, el, el.id)
 					}
 				case ast.Expr:
 					_visit_expr(b, el)
 				}
 			}
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Object_Expr:
 		_visit_object_expr(b, e)
@@ -3075,7 +3185,7 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 				_visit_ts_type_param_inst(b, e.type_arguments)
 			}
 			_visit_template_literal(b, e.quasi)
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Computed_Member_Expr:
 		_visit_member_expr(b, e)
@@ -3093,17 +3203,15 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 				_visit_ts_type_param_inst(b, e.type_arguments)
 			}
 			_visit_arguments(b, e.arguments)
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Import_Meta:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_leave_node(b, e)
+			_visit_leaf_node(b, e, e.id)
 		}
 	case ^ast.New_Target:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_leave_node(b, e)
+			_visit_leaf_node(b, e, e.id)
 		}
 	case ^ast.Update_Expr:
 		if e != nil {
@@ -3111,7 +3219,7 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 			b.current_reference_flags = {.Read, .Write}
 			_visit_simple_assign_target(b, e.argument)
 			b.current_reference_flags = {}
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Unary_Expr:
 		if e != nil {
@@ -3121,21 +3229,28 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 			}
 			_visit_expr(b, e.argument)
 			b.current_reference_flags = {}
-			_leave_node(b, e)
+			if b.check_syntax {
+				_check_unary_expression(b, e)
+			}
+			_leave_node_no_check(b)
 		}
 	case ^ast.Binary_Expr:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_visit_expr(b, e.left)
-			_visit_expr(b, e.right)
-			_leave_node(b, e)
+			if _, left_is_bin := e.left.(^ast.Binary_Expr); left_is_bin {
+				_visit_binary_expr_iter(b, e)
+			} else {
+				_enter_node(b, e, e.id)
+				_visit_expr(b, e.left)
+				_visit_expr(b, e.right)
+				_leave_node_no_check(b)
+			}
 		}
 	case ^ast.Private_In_Expr:
 		if e != nil {
 			_enter_node(b, e, e.id)
 			_visit_private_ident(b, e.left)
 			_visit_expr(b, e.right)
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Logical_Expr:
 		_visit_logical_expr(b, e)
@@ -3149,13 +3264,16 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 			for sub in e.expressions {
 				_visit_expr(b, sub)
 			}
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Await_Expr:
 		if e != nil {
 			_enter_node(b, e, e.id)
 			_visit_expr(b, e.argument)
-			_leave_node(b, e)
+			if b.check_syntax {
+				_check_await_expression(b, e)
+			}
+			_leave_node_no_check(b)
 		}
 	case ^ast.Chain_Expr:
 		if e != nil {
@@ -3167,7 +3285,7 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 				if ce != nil {
 					_enter_node(b, ce, ce.id)
 					_visit_expr(b, ce.expression)
-					_leave_node(b, ce)
+					_leave_node_no_check(b)
 				}
 			case ^ast.Computed_Member_Expr:
 				_visit_member_expr(b, ce)
@@ -3176,13 +3294,17 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 			case ^ast.Private_Field_Expr:
 				_visit_member_expr(b, ce)
 			}
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Paren_Expr:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_visit_expr(b, e.expression)
-			_leave_node(b, e)
+			if _, inner_is_paren := e.expression.(^ast.Paren_Expr); inner_is_paren {
+				_visit_paren_expr_iter(b, e)
+			} else {
+				_enter_node(b, e, e.id)
+				_visit_expr(b, e.expression)
+				_leave_node_no_check(b)
+			}
 		}
 	case ^ast.Yield_Expr:
 		if e != nil {
@@ -3190,7 +3312,10 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 			if e.argument != nil {
 				_visit_expr(b, e.argument)
 			}
-			_leave_node(b, e)
+			if b.check_syntax {
+				_check_yield_expression(b, e)
+			}
+			_leave_node_no_check(b)
 		}
 	case ^ast.Import_Expr:
 		if e != nil {
@@ -3199,28 +3324,28 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 			if e.options != nil {
 				_visit_expr(b, e.options)
 			}
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.V8_Intrinsic_Expr:
 		if e != nil {
 			_enter_node(b, e, e.id)
 			_visit_ident_name(b, e.name)
 			_visit_arguments(b, e.arguments)
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_As_Expr:
 		if e != nil {
 			_enter_node(b, e, e.id)
 			_visit_expr(b, e.expression)
 			_visit_ts_type(b, e.type_annotation)
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Satisfies_Expr:
 		if e != nil {
 			_enter_node(b, e, e.id)
 			_visit_expr(b, e.expression)
 			_visit_ts_type(b, e.type_annotation)
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Type_Assertion:
 		if e != nil {
@@ -3230,13 +3355,13 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 			_visit_ts_type(b, e.type_annotation)
 			b.current_reference_flags = saved
 			_visit_expr(b, e.expression)
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Non_Null_Expr:
 		if e != nil {
 			_enter_node(b, e, e.id)
 			_visit_expr(b, e.expression)
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Instantiation_Expr:
 		if e != nil {
@@ -3245,8 +3370,64 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 			if e.type_arguments != nil {
 				_visit_ts_type_param_inst(b, e.type_arguments)
 			}
-			_leave_node(b, e)
+			_leave_node_no_check(b)
 		}
+	}
+}
+
+// Iterative left-spine traversal for deep `a + b + c...` Binary_Expr chains (prevents stack overflow).
+_visit_binary_expr_iter :: proc(b: ^Semantic_Builder, root: ^ast.Binary_Expr) {
+	inline_chain: [dynamic; 16]^ast.Binary_Expr
+	spill_chain: [dynamic]^ast.Binary_Expr
+	defer delete(spill_chain)
+
+	cur: ast.Expr = root
+	for {
+		bin, is_bin := cur.(^ast.Binary_Expr)
+		if !is_bin || bin == nil {
+			break
+		}
+		_enter_node(b, bin, bin.id)
+		if len(spill_chain) == 0 {
+			if append(&inline_chain, bin) == 0 {
+				spill_chain = make([dynamic]^ast.Binary_Expr, 0, 64, b.allocator)
+				_, _ = append(&spill_chain, ..inline_chain[:])
+				_, _ = append(&spill_chain, bin)
+			}
+		} else {
+			_, _ = append(&spill_chain, bin)
+		}
+		cur = bin.left
+	}
+
+	_visit_expr(b, cur)
+
+	chain := spill_chain[:] if len(spill_chain) > 0 else inline_chain[:]
+	for i := len(chain) - 1; i >= 0; i -= 1 {
+		bin := chain[i]
+		_visit_expr(b, bin.right)
+		_leave_node_no_check(b)
+	}
+}
+
+// Iterative unwrap for deeply nested `((((x))))` Paren_Expr chains.
+_visit_paren_expr_iter :: proc(b: ^Semantic_Builder, root: ^ast.Paren_Expr) {
+	depth := 0
+	cur: ast.Expr = root
+	for {
+		p, is_p := cur.(^ast.Paren_Expr)
+		if !is_p || p == nil {
+			break
+		}
+		_enter_node(b, p, p.id)
+		depth += 1
+		cur = p.expression
+	}
+
+	_visit_expr(b, cur)
+
+	for _ in 0 ..< depth {
+		_leave_node_no_check(b)
 	}
 }
 
@@ -3319,7 +3500,7 @@ _visit_call_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Call_Expr) {
 		_visit_ts_type_param_inst(b, expr.type_arguments)
 	}
 	_visit_arguments(b, expr.arguments)
-	_leave_node(b, expr)
+	_leave_node_no_check(b)
 }
 
 _visit_arguments :: proc(b: ^Semantic_Builder, args: []ast.Argument) {
@@ -3339,7 +3520,7 @@ _visit_spread_element :: proc(b: ^Semantic_Builder, sp_el: ^ast.Spread_Element) 
 	}
 	_enter_node(b, sp_el, sp_el.id)
 	_visit_expr(b, sp_el.argument)
-	_leave_node(b, sp_el)
+	_leave_node_no_check(b)
 }
 
 _visit_template_literal :: proc(b: ^Semantic_Builder, lit: ^ast.Template_Literal) {
@@ -3347,16 +3528,18 @@ _visit_template_literal :: proc(b: ^Semantic_Builder, lit: ^ast.Template_Literal
 		return
 	}
 	_enter_node(b, lit, lit.id)
-	for q in lit.quasis {
-		if q != nil {
-			_enter_node(b, q, q.id)
-			_leave_node(b, q)
+	if b.track_leaves {
+		for q in lit.quasis {
+			if q != nil {
+				_enter_node(b, q, q.id)
+				_leave_node_no_check(b)
+			}
 		}
 	}
 	for e in lit.expressions {
 		_visit_expr(b, e)
 	}
-	_leave_node(b, lit)
+	_leave_node_no_check(b)
 }
 
 _visit_object_expr :: proc(b: ^Semantic_Builder, obj: ^ast.Object_Expr) {
@@ -3371,20 +3554,23 @@ _visit_object_expr :: proc(b: ^Semantic_Builder, obj: ^ast.Object_Expr) {
 				_enter_node(b, p, p.id)
 				_visit_property_key(b, p.key)
 				_visit_expr(b, p.value)
-				_leave_node(b, p)
+				_leave_node_no_check(b)
 			}
 		case ^ast.Object_Method_Property:
 			if p != nil {
 				_enter_node(b, p, p.id)
 				_visit_property_key(b, p.key)
 				_visit_function(b, p.value, {.Function})
-				_leave_node(b, p)
+				_leave_node_no_check(b)
 			}
 		case ^ast.Spread_Element:
 			_visit_spread_element(b, p)
 		}
 	}
-	_leave_node(b, obj)
+	if b.check_syntax {
+		_check_object_expression(b, obj)
+	}
+	_leave_node_no_check(b)
 }
 
 _visit_property_key :: proc(b: ^Semantic_Builder, key: ast.Property_Key) {
@@ -3401,6 +3587,25 @@ _visit_property_key :: proc(b: ^Semantic_Builder, key: ast.Property_Key) {
 	}
 }
 
+@(private = "file", require_results)
+_expr_as_member_expr :: #force_inline proc "contextless" (e: ast.Expr) -> (ast.Member_Expr, bool) {
+	#partial switch m in e {
+	case ^ast.Static_Member_Expr:
+		if m != nil {
+			return m, true
+		}
+	case ^ast.Computed_Member_Expr:
+		if m != nil {
+			return m, true
+		}
+	case ^ast.Private_Field_Expr:
+		if m != nil {
+			return m, true
+		}
+	}
+	return nil, false
+}
+
 _visit_member_expr :: proc(b: ^Semantic_Builder, mem_expr: ast.Member_Expr) {
 	if mem_expr == nil {
 		return
@@ -3414,35 +3619,108 @@ _visit_member_expr :: proc(b: ^Semantic_Builder, mem_expr: ast.Member_Expr) {
 	switch m in mem_expr {
 	case ^ast.Computed_Member_Expr:
 		if m != nil {
+			if _, obj_is_mem := _expr_as_member_expr(m.object); obj_is_mem {
+				_visit_member_expr_iter(b, mem_expr)
+				return
+			}
 			_enter_node(b, m, m.id)
 			_visit_expr(b, m.object)
 			b.current_reference_flags -= {.Member_Write_Target}
 			_visit_expr(b, m.expression)
-			_leave_node(b, m)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Static_Member_Expr:
 		if m != nil {
+			if _, obj_is_mem := _expr_as_member_expr(m.object); obj_is_mem {
+				_visit_member_expr_iter(b, mem_expr)
+				return
+			}
 			_enter_node(b, m, m.id)
 			_visit_expr(b, m.object)
 			_visit_ident_name(b, m.property)
-			_leave_node(b, m)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Private_Field_Expr:
 		if m != nil {
+			if _, obj_is_mem := _expr_as_member_expr(m.object); obj_is_mem {
+				_visit_member_expr_iter(b, mem_expr)
+				return
+			}
 			_enter_node(b, m, m.id)
 			_visit_expr(b, m.object)
 			_visit_private_ident(b, m.field)
-			_leave_node(b, m)
+			_leave_node_no_check(b)
 		}
 	}
 
 	b.current_reference_flags = {}
 }
 
+// Iterative left-spine traversal for deep `a.b.c[d]...` member expression chains.
+_visit_member_expr_iter :: proc(b: ^Semantic_Builder, root: ast.Member_Expr) {
+	inline_chain: [dynamic; 16]ast.Member_Expr
+	spill_chain: [dynamic]ast.Member_Expr
+	defer delete(spill_chain)
+
+	cur_mem := root
+	base_expr: ast.Expr
+	for {
+		switch m in cur_mem {
+		case ^ast.Computed_Member_Expr:
+			_enter_node(b, m, m.id)
+			base_expr = m.object
+		case ^ast.Static_Member_Expr:
+			_enter_node(b, m, m.id)
+			base_expr = m.object
+		case ^ast.Private_Field_Expr:
+			_enter_node(b, m, m.id)
+			base_expr = m.object
+		}
+		if len(spill_chain) == 0 {
+			if append(&inline_chain, cur_mem) == 0 {
+				spill_chain = make([dynamic]ast.Member_Expr, 0, 64, b.allocator)
+				_, _ = append(&spill_chain, ..inline_chain[:])
+				_, _ = append(&spill_chain, cur_mem)
+			}
+		} else {
+			_, _ = append(&spill_chain, cur_mem)
+		}
+		next_mem, ok := _expr_as_member_expr(base_expr)
+		if !ok {
+			break
+		}
+		cur_mem = next_mem
+	}
+
+	_visit_expr(b, base_expr)
+
+	chain := spill_chain[:] if len(spill_chain) > 0 else inline_chain[:]
+	for i := len(chain) - 1; i >= 0; i -= 1 {
+		switch m in chain[i] {
+		case ^ast.Computed_Member_Expr:
+			b.current_reference_flags -= {.Member_Write_Target}
+			_visit_expr(b, m.expression)
+			_leave_node_no_check(b)
+		case ^ast.Static_Member_Expr:
+			_visit_ident_name(b, m.property)
+			_leave_node_no_check(b)
+		case ^ast.Private_Field_Expr:
+			_visit_private_ident(b, m.field)
+			_leave_node_no_check(b)
+		}
+		b.current_reference_flags = {}
+	}
+}
+
 _visit_logical_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Logical_Expr) {
 	if expr == nil {
 		return
 	}
+	if _, left_is_log := expr.left.(^ast.Logical_Expr); left_is_log {
+		_visit_logical_expr_iter(b, expr)
+		return
+	}
+
 	_enter_node(b, expr, expr.id)
 
 	before_log := cfg.BLOCK_ID_NONE
@@ -3453,6 +3731,10 @@ _visit_logical_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Logical_Expr) {
 		cfg.record_ast_nodes(&b.cfg_builder)
 	}
 
+	saved_flags := b.current_reference_flags
+	if expr.op == .And {
+		b.current_reference_flags -= {.Member_Write_Target}
+	}
 	_visit_expr(b, expr.left)
 
 	left_node_id := syntax.NODE_ID_NONE
@@ -3465,7 +3747,9 @@ _visit_logical_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Logical_Expr) {
 		right_start = cfg.new_basic_block_normal(&b.cfg_builder, ast.expr_id(expr.right))
 	}
 
+	b.current_reference_flags = saved_flags
 	_visit_expr(b, expr.right)
+	b.current_reference_flags = {}
 
 	if b.build_cfg {
 		right_end := b.cfg_builder.current_block
@@ -3478,7 +3762,92 @@ _visit_logical_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Logical_Expr) {
 		_ = cfg.add_edge(&b.sem.cfg_graph, right_end, after_log, .Normal)
 	}
 
-	_leave_node(b, expr)
+	_leave_node_no_check(b)
+}
+
+// Iterative left-spine traversal for deep `a && b && c...` / `a || b || c...` chains (works in all modes).
+_visit_logical_expr_iter :: proc(b: ^Semantic_Builder, root: ^ast.Logical_Expr) {
+	Logical_Frame :: struct {
+		expr:        ^ast.Logical_Expr,
+		saved_flags: syntax.Reference_Flags,
+		before_log:  cfg.Block_Id,
+		cond_bb:     cfg.Block_Id,
+	}
+	inline_chain: [dynamic; 16]Logical_Frame
+	spill_chain: [dynamic]Logical_Frame
+	defer delete(spill_chain)
+
+	cur: ast.Expr = root
+	for {
+		log_e, is_log := cur.(^ast.Logical_Expr)
+		if !is_log || log_e == nil {
+			break
+		}
+		_enter_node(b, log_e, log_e.id)
+
+		before_log := cfg.BLOCK_ID_NONE
+		cond_bb := cfg.BLOCK_ID_NONE
+		if b.build_cfg {
+			before_log = b.cfg_builder.current_block
+			cond_bb = cfg.new_basic_block_normal(&b.cfg_builder, log_e.id)
+			cfg.record_ast_nodes(&b.cfg_builder)
+		}
+
+		saved_flags := b.current_reference_flags
+		if log_e.op == .And {
+			b.current_reference_flags -= {.Member_Write_Target}
+		}
+
+		frame := Logical_Frame{
+			expr        = log_e,
+			saved_flags = saved_flags,
+			before_log  = before_log,
+			cond_bb     = cond_bb,
+		}
+		if len(spill_chain) == 0 {
+			if append(&inline_chain, frame) == 0 {
+				spill_chain = make([dynamic]Logical_Frame, 0, 64, b.allocator)
+				_, _ = append(&spill_chain, ..inline_chain[:])
+				_, _ = append(&spill_chain, frame)
+			}
+		} else {
+			_, _ = append(&spill_chain, frame)
+		}
+		cur = log_e.left
+	}
+
+	_visit_expr(b, cur)
+
+	chain := spill_chain[:] if len(spill_chain) > 0 else inline_chain[:]
+	for i := len(chain) - 1; i >= 0; i -= 1 {
+		f := chain[i]
+		left_node_id := syntax.NODE_ID_NONE
+		left_end := cfg.BLOCK_ID_NONE
+		right_start := cfg.BLOCK_ID_NONE
+		if b.build_cfg {
+			left_node_id = cfg.retrieve_recorded_ast_node(&b.cfg_builder)
+			cfg.append_condition_to(&b.cfg_builder, f.cond_bb, left_node_id)
+			left_end = b.cfg_builder.current_block
+			right_start = cfg.new_basic_block_normal(&b.cfg_builder, ast.expr_id(f.expr.right))
+		}
+
+		b.current_reference_flags = f.saved_flags
+		_visit_expr(b, f.expr.right)
+		b.current_reference_flags = {}
+
+		if b.build_cfg {
+			right_end := b.cfg_builder.current_block
+			after_log := cfg.new_basic_block_normal(&b.cfg_builder)
+			sc_kind: cfg.Edge_Kind = .Nullish_Short_Circuit if f.expr.op == .Coalesce else .Logical_Short_Circuit
+
+			_ = cfg.add_edge(&b.sem.cfg_graph, f.before_log, f.cond_bb, .Normal)
+			_ = cfg.add_edge(&b.sem.cfg_graph, left_end, right_start, .Normal, left_node_id)
+			_ = cfg.add_edge(&b.sem.cfg_graph, left_end, after_log, sc_kind, left_node_id)
+			_ = cfg.add_edge(&b.sem.cfg_graph, right_end, after_log, .Normal)
+		}
+
+		_leave_node_no_check(b)
+	}
 }
 
 _visit_conditional_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Conditional_Expr) {
@@ -3519,7 +3888,9 @@ _visit_conditional_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Conditional_Exp
 		alt_start = cfg.new_basic_block_normal(&b.cfg_builder, ast.expr_id(expr.alternate))
 	}
 
+	b.current_reference_flags = saved_flags
 	_visit_expr(b, expr.alternate)
+	b.current_reference_flags = {}
 
 	if b.build_cfg {
 		after_alt := b.cfg_builder.current_block
@@ -3532,7 +3903,7 @@ _visit_conditional_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Conditional_Exp
 		_ = cfg.add_edge(&b.sem.cfg_graph, after_alt, after_expr, .Normal)
 	}
 
-	_leave_node(b, expr)
+	_leave_node_no_check(b)
 }
 
 _visit_assignment_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Assignment_Expr) {
@@ -3580,7 +3951,7 @@ _visit_assignment_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Assignment_Expr)
 		_ = cfg.add_edge(&b.sem.cfg_graph, rhs_end, after_assign, .Normal)
 	}
 
-	_leave_node(b, expr)
+	_leave_node_no_check(b)
 }
 
 _visit_assign_target :: proc(b: ^Semantic_Builder, target: ast.Assign_Target) {
@@ -3827,7 +4198,10 @@ _visit_binding_ident :: proc(b: ^Semantic_Builder, ident: ^ast.Binding_Ident) {
 		return
 	}
 	_enter_node(b, ident, ident.id)
-	_leave_node(b, ident)
+	if b.check_syntax {
+		_check_binding_ident_fast(b, ident)
+	}
+	_leave_node_no_check(b)
 }
 
 _visit_ident_ref :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref) {
@@ -3835,16 +4209,18 @@ _visit_ident_ref :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref) {
 		return
 	}
 	_enter_node(b, ident, ident.id)
-	_reference_identifier(b, ident)
-	_leave_node(b, ident)
+	atom := _reference_identifier(b, ident)
+	if b.check_syntax {
+		_check_ident_ref_fast(b, ident, atom)
+	}
+	_leave_node_no_check(b)
 }
 
-_visit_ident_name :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Name) {
-	if ident == nil {
-		return
+_visit_ident_name :: #force_inline proc(b: ^Semantic_Builder, ident: ^ast.Ident_Name) {
+	if ident != nil && b.track_leaves {
+		_enter_node(b, ident, ident.id)
+		_leave_node_no_check(b)
 	}
-	_enter_node(b, ident, ident.id)
-	_leave_node(b, ident)
 }
 
 _visit_label_ident :: proc(b: ^Semantic_Builder, ident: ^ast.Label_Ident) {
@@ -4313,7 +4689,7 @@ _visit_ts_type_annotation :: proc(b: ^Semantic_Builder, ann: ^ast.Ts_Type_Annota
 	}
 	_enter_node(b, ann, ann.id)
 	_visit_ts_type(b, ann.type_annotation)
-	_leave_node(b, ann)
+	_leave_node_no_check(b)
 }
 
 _visit_ts_type_param_decl :: proc(b: ^Semantic_Builder, decl: ^ast.Ts_Type_Parameter_Declaration) {
@@ -4324,7 +4700,7 @@ _visit_ts_type_param_decl :: proc(b: ^Semantic_Builder, decl: ^ast.Ts_Type_Param
 	for p in decl.params {
 		_visit_ts_type_param(b, p)
 	}
-	_leave_node(b, decl)
+	_leave_node_no_check(b)
 }
 
 _visit_ts_type_param :: proc(b: ^Semantic_Builder, param: ^ast.Ts_Type_Parameter) {
@@ -4340,7 +4716,7 @@ _visit_ts_type_param :: proc(b: ^Semantic_Builder, param: ^ast.Ts_Type_Parameter
 	if param.default_type != nil {
 		_visit_ts_type(b, param.default_type)
 	}
-	_leave_node(b, param)
+	_leave_node_no_check(b)
 }
 
 _visit_ts_type_param_inst :: proc(b: ^Semantic_Builder, inst: ^ast.Ts_Type_Parameter_Instantiation) {
@@ -4351,7 +4727,7 @@ _visit_ts_type_param_inst :: proc(b: ^Semantic_Builder, inst: ^ast.Ts_Type_Param
 	for t in inst.params {
 		_visit_ts_type(b, t)
 	}
-	_leave_node(b, inst)
+	_leave_node_no_check(b)
 }
 
 _visit_ts_type_name :: proc(b: ^Semantic_Builder, name: ast.Ts_Type_Name) {
@@ -4365,8 +4741,7 @@ _visit_ts_type_name :: proc(b: ^Semantic_Builder, name: ast.Ts_Type_Name) {
 		_visit_ts_qualified_name(b, n)
 	case ^ast.This_Expr:
 		if n != nil {
-			_enter_node(b, n, n.id)
-			_leave_node(b, n)
+			_visit_leaf_node(b, n, n.id)
 		}
 	}
 }
@@ -4384,7 +4759,7 @@ _visit_ts_qualified_name :: proc(b: ^Semantic_Builder, qn: ^ast.Ts_Qualified_Nam
 	_visit_ts_type_name(b, qn.left)
 	b.current_reference_flags = {}
 	_visit_ident_name(b, qn.right)
-	_leave_node(b, qn)
+	_leave_node_no_check(b)
 }
 
 _visit_ts_import_type :: proc(b: ^Semantic_Builder, it: ^ast.Ts_Import_Type) {
@@ -4430,84 +4805,69 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 	switch t in ty {
 	case ^ast.Invalid_Ts_Type:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_Any_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_BigInt_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_Boolean_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_Intrinsic_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_Never_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_Null_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_Number_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_Object_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_String_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_Symbol_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_This_Type:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_Undefined_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_Unknown_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_Void_Keyword:
 		if t != nil {
-			_enter_node(b, t, t.id)
-			_leave_node(b, t)
+			_visit_leaf_node(b, t, t.id)
 		}
 	case ^ast.Ts_Array_Type:
 		if t != nil {
 			_enter_node(b, t, t.id)
 			_visit_ts_type(b, t.element_type)
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Conditional_Type:
 		if t != nil {
@@ -4724,7 +5084,7 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 			if t.type_arguments != nil {
 				_visit_ts_type_param_inst(b, t.type_arguments)
 			}
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Union_Type:
 		if t != nil {
@@ -4732,7 +5092,7 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 			for sub in t.types {
 				_visit_ts_type(b, sub)
 			}
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Jsdoc_Nullable_Type:
 		if t != nil {

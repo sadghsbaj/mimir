@@ -1,6 +1,8 @@
 package semantic
 
 import "base:runtime"
+import "core:fmt"
+import "core:strings"
 import "core:testing"
 import "mimir:arena"
 import "mimir:ast"
@@ -9,6 +11,7 @@ import "mimir:diag"
 import "mimir:parser"
 import "mimir:source"
 import sp "mimir:span"
+import "mimir:str"
 import "mimir:syntax"
 
 // =============================================================================
@@ -875,5 +878,312 @@ export class Engine {
 
 		destroy(&sem_res.semantic)
 		arena.reset(&a)
+	}
+}
+
+// =============================================================================
+// 8. Phase 6 Audit Regression Tests (CFG, Stack Safety, Scoping, JS/TS Checks)
+// =============================================================================
+
+@(test)
+test_audit_switch_cfg_linear_and_fallthrough :: proc(t: ^testing.T) {
+	// 1. 200-case switch must produce O(N) edges (not O(N^2) ~20,000+ edges).
+	sb: strings.Builder
+	strings.builder_init(&sb, context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "function dispatch(x) { switch (x) {\n")
+	for i in 0 ..< 200 {
+		fmt.sbprintf(&sb, "case %d: return %d;\n", i, i)
+	}
+	strings.write_string(&sb, "default: return -1;\n} }\n")
+
+	run: _Test_Run
+	_run_analyze(
+		t,
+		&run,
+		strings.to_string(sb),
+		source.descriptor_js(.Script),
+		Semantic_Options{build_cfg = true, build_nodes = true},
+	)
+	defer _run_destroy(&run)
+
+	testing.expect_value(t, run.parser_errs, 0)
+	testing.expect_value(t, run.sem.has_errors, false)
+	g := &run.sem.semantic.cfg_graph
+	// Linear switch CFG: ~10 edges per case (~2,000 total); O(N^2) would exceed 20,000.
+	testing.expectf(t, cfg.edge_count(g) < 3500, "expected linear switch CFG edges < 3500, got %d", cfg.edge_count(g))
+
+	// 2. Fallthrough must wire case[0].end -> case[1].body_start (NOT case[1].start test).
+	run2: _Test_Run
+	_run_analyze(
+		t,
+		&run2,
+		`function f(x) { switch (x) { case 1: a(); case 2: b(); break; } }`,
+		source.descriptor_js(.Script),
+		Semantic_Options{build_cfg = true, build_nodes = true},
+	)
+	defer _run_destroy(&run2)
+	testing.expect_value(t, run2.parser_errs, 0)
+
+	g2 := &run2.sem.semantic.cfg_graph
+	nodes := &run2.sem.semantic.nodes
+	call_a_bb := cfg.BLOCK_ID_NONE
+	call_b_bb := cfg.BLOCK_ID_NONE
+	for idx in 0 ..< int(ast_nodes_len(nodes)) {
+		if call, is_call := nodes.entries.node[idx].(^ast.Call_Expr); is_call && call != nil {
+			if id, is_id := call.callee.(^ast.Ident_Ref); is_id && id != nil {
+				if id.name == "a" {
+					call_a_bb = nodes.entries.cfg_block_id[idx]
+				} else if id.name == "b" {
+					call_b_bb = nodes.entries.cfg_block_id[idx]
+				}
+			}
+		}
+	}
+	testing.expect(t, !cfg.block_id_is_none(call_a_bb) && !cfg.block_id_is_none(call_b_bb))
+	testing.expect(t, cfg.has_edge(g2, call_a_bb, call_b_bb, .Normal))
+}
+
+@(test)
+test_audit_deep_chain_stack_safety :: proc(t: ^testing.T) {
+	// 1. 5,000-deep `a + a + a + ...` binary expression chain (with nodes + CFG enabled).
+	sb: strings.Builder
+	strings.builder_init(&sb, context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "let a = 1; let total = a")
+	for _ in 0 ..< 5000 {
+		strings.write_string(&sb, " + a")
+	}
+	strings.write_string(&sb, ";\n")
+
+	run: _Test_Run
+	_run_analyze(
+		t,
+		&run,
+		strings.to_string(sb),
+		source.descriptor_js(.Module),
+		Semantic_Options{build_nodes = true, build_cfg = true},
+	)
+	defer _run_destroy(&run)
+	testing.expect_value(t, run.parser_errs, 0)
+	testing.expect_value(t, run.sem.has_errors, false)
+	a_sym, a_ok := find_binding_str(&run.sem.semantic.scoping, syntax.SCOPE_ID_ROOT, "a")
+	testing.expect(t, a_ok)
+	testing.expect_value(t, len(scoping_symbol_resolved_references(&run.sem.semantic.scoping, a_sym)), 5001)
+
+	// 2. 1,500-deep logical expression chain in CFG mode.
+	strings.builder_reset(&sb)
+	strings.write_string(&sb, "let flag = true; let r = flag")
+	for _ in 0 ..< 1500 {
+		strings.write_string(&sb, " && flag")
+	}
+	strings.write_string(&sb, ";\n")
+
+	run_log: _Test_Run
+	_run_analyze(
+		t,
+		&run_log,
+		strings.to_string(sb),
+		source.descriptor_js(.Module),
+		Semantic_Options{build_cfg = true},
+	)
+	defer _run_destroy(&run_log)
+	testing.expect_value(t, run_log.parser_errs, 0)
+	testing.expect_value(t, run_log.sem.has_errors, false)
+
+	// 3. 200-deep TS enum expression hits MAX_ENUM_EVAL_DEPTH cleanly without stack overflow.
+	strings.builder_reset(&sb)
+	strings.write_string(&sb, "enum Deep { A = 1")
+	for _ in 0 ..< 200 {
+		strings.write_string(&sb, " + 1")
+	}
+	strings.write_string(&sb, " }\n")
+
+	run_enum: _Test_Run
+	_run_analyze(
+		t,
+		&run_enum,
+		strings.to_string(sb),
+		source.descriptor_ts(.Module),
+		Semantic_Options{eval_enums = true},
+	)
+	defer _run_destroy(&run_enum)
+	testing.expect_value(t, run_enum.parser_errs, 0)
+	testing.expect_value(t, run_enum.sem.has_errors, false)
+	enum_sym, e_ok := find_binding_str(&run_enum.sem.semantic.scoping, syntax.SCOPE_ID_ROOT, "Deep")
+	testing.expect(t, e_ok)
+	body_scopes := enum_data_body_scopes(&run_enum.sem.semantic.enum_data, enum_sym)
+	testing.expect_value(t, len(body_scopes), 1)
+	if len(body_scopes) == 1 {
+		mem_sym, m_ok := find_binding_str(&run_enum.sem.semantic.scoping, body_scopes[0], "A")
+		testing.expect(t, m_ok)
+		_, has_val := enum_data_get_value(&run_enum.sem.semantic.enum_data, mem_sym)
+		testing.expect(t, !has_val)
+	}
+}
+
+@(test)
+test_audit_for_in_init_and_annex_b_hoisting :: proc(t: ^testing.T) {
+	// #3: `for-in` initializer boolean check.
+	_expect_ok(t, `for (var x = 1 in obj) {}`, source.descriptor_js(.Script))
+	_expect_diag(t, `for (let x = 1 in obj) {}`, source.descriptor_js(.Script), diag.DIAG_S_INVALID_FOR_INIT)
+	_expect_diag(t, `for (const x = 1 in obj) {}`, source.descriptor_js(.Script), diag.DIAG_S_INVALID_FOR_INIT)
+	_expect_diag(t, `"use strict"; for (var x = 1 in obj) {}`, source.descriptor_js(.Script), diag.DIAG_S_INVALID_FOR_INIT)
+	_expect_diag(t, `for (var { x } = 1 in obj) {}`, source.descriptor_js(.Script), diag.DIAG_S_INVALID_FOR_INIT)
+	_expect_diag(t, `for (var x = 1 of arr) {}`, source.descriptor_js(.Script), diag.DIAG_S_INVALID_FOR_INIT)
+
+	// #4: Annex B block-function hoisting must NOT hoist past an intermediate lexical binding.
+	run_blocked: _Test_Run
+	_run_analyze(
+		t,
+		&run_blocked,
+		`{ let f = 1; { function f() {} } } f;`,
+		source.descriptor_js(.Script),
+	)
+	defer _run_destroy(&run_blocked)
+	testing.expect_value(t, run_blocked.sem.has_errors, false)
+	_, hoisted_in_root := find_binding_str(&run_blocked.sem.semantic.scoping, syntax.SCOPE_ID_ROOT, "f")
+	testing.expect(t, !hoisted_in_root)
+
+	run_allowed: _Test_Run
+	_run_analyze(
+		t,
+		&run_allowed,
+		`{ { function g() {} } } g;`,
+		source.descriptor_js(.Script),
+	)
+	defer _run_destroy(&run_allowed)
+	testing.expect_value(t, run_allowed.sem.has_errors, false)
+	_, g_in_root := find_binding_str(&run_allowed.sem.semantic.scoping, syntax.SCOPE_ID_ROOT, "g")
+	testing.expect(t, g_in_root)
+}
+
+@(test)
+test_audit_cfg_with_try_for_static_block :: proc(t: ^testing.T) {
+	find_call_bb :: proc(sem: ^Semantic, callee_name: string) -> cfg.Block_Id {
+		nodes := &sem.nodes
+		for idx in 0 ..< int(ast_nodes_len(nodes)) {
+			if call, ok := nodes.entries.node[idx].(^ast.Call_Expr); ok && call != nil {
+				if id, is_id := call.callee.(^ast.Ident_Ref); is_id && id != nil && id.name == callee_name {
+					return nodes.entries.cfg_block_id[idx]
+				}
+			}
+		}
+		return cfg.BLOCK_ID_NONE
+	}
+
+	// #5: `with (o) { return 1; } dead();` -> `dead()` is unreachable.
+	run_with: _Test_Run
+	_run_analyze(
+		t,
+		&run_with,
+		`function f(o) { with (o) { return 1; } dead(); }`,
+		source.descriptor_js(.Script),
+		Semantic_Options{build_cfg = true, build_nodes = true},
+	)
+	defer _run_destroy(&run_with)
+	dead_with_bb := find_call_bb(&run_with.sem.semantic, "dead")
+	testing.expect(t, !cfg.block_id_is_none(dead_with_bb))
+	testing.expect(t, cfg.block_is_unreachable(&run_with.sem.semantic.cfg_graph, dead_with_bb))
+
+	// #6a: `try { return 1; } catch { return 2; } finally { cleanup(); } dead();` -> `dead()` is unreachable.
+	run_try: _Test_Run
+	_run_analyze(
+		t,
+		&run_try,
+		`function f() { try { return 1; } catch (e) { return 2; } finally { cleanup(); } dead(); }`,
+		source.descriptor_js(.Module),
+		Semantic_Options{build_cfg = true, build_nodes = true},
+	)
+	defer _run_destroy(&run_try)
+	dead_try_bb := find_call_bb(&run_try.sem.semantic, "dead")
+	testing.expect(t, !cfg.block_id_is_none(dead_try_bb))
+	testing.expect(t, cfg.block_is_unreachable(&run_try.sem.semantic.cfg_graph, dead_try_bb))
+
+	// #6b: `for (;;) { step(); } dead();` -> `dead()` is unreachable; with `break` -> `live()` is reachable.
+	run_for_inf: _Test_Run
+	_run_analyze(
+		t,
+		&run_for_inf,
+		`function f() { for (;;) { step(); } dead(); }`,
+		source.descriptor_js(.Module),
+		Semantic_Options{build_cfg = true, build_nodes = true},
+	)
+	defer _run_destroy(&run_for_inf)
+	dead_for_bb := find_call_bb(&run_for_inf.sem.semantic, "dead")
+	testing.expect(t, !cfg.block_id_is_none(dead_for_bb))
+	testing.expect(t, cfg.block_is_unreachable(&run_for_inf.sem.semantic.cfg_graph, dead_for_bb))
+
+	run_for_brk: _Test_Run
+	_run_analyze(
+		t,
+		&run_for_brk,
+		`function f(c) { for (;;) { if (c) break; } live(); }`,
+		source.descriptor_js(.Module),
+		Semantic_Options{build_cfg = true, build_nodes = true},
+	)
+	defer _run_destroy(&run_for_brk)
+	live_for_bb := find_call_bb(&run_for_brk.sem.semantic, "live")
+	testing.expect(t, !cfg.block_id_is_none(live_for_bb))
+	testing.expect(t, !cfg.block_is_unreachable(&run_for_brk.sem.semantic.cfg_graph, live_for_bb))
+
+	// #6c: `Static_Block` CFG barrier prevents `break` inside static block from jumping to outer loop.
+	run_sb: _Test_Run
+	_run_analyze(
+		t,
+		&run_sb,
+		`function f() { for (;;) { class C { static { break; } } } afterLoop(); }`,
+		source.descriptor_js(.Module),
+		Semantic_Options{build_cfg = true, build_nodes = true},
+	)
+	defer _run_destroy(&run_sb)
+	after_sb_bb := find_call_bb(&run_sb.sem.semantic, "afterLoop")
+	testing.expect(t, !cfg.block_id_is_none(after_sb_bb))
+	testing.expect(t, cfg.block_is_unreachable(&run_sb.sem.semantic.cfg_graph, after_sb_bb))
+}
+
+@(test)
+test_audit_class_elements_arguments_and_overloads :: proc(t: ^testing.T) {
+	// #7a: Public static vs instance duplicate detection & 2-slot getter/setter tracking in TS.
+	_expect_diag(t, `class C { static x = 1; x = 2; static x = 3; }`, source.descriptor_ts(.Module), diag.DIAG_S_REDECLARATION)
+	_expect_diag(t, `class C { get x() { return 1; } set x(v: number) {} get x() { return 2; } }`, source.descriptor_ts(.Module), diag.DIAG_S_REDECLARATION)
+	_expect_ok(t, `class C { static get x() { return 1; } static set x(v: number) {} get x() { return 2; } set x(v: number) {} }`, source.descriptor_ts(.Module))
+	_expect_diag(t, `class C { static #p = 1; #p = 2; }`, source.descriptor_ts(.Module), diag.DIAG_T_STATIC_INSTANCE_PRIVATE)
+
+	// #7b: Type-only `arguments` in Static_Block is legal; value `arguments` is an error.
+	_expect_ok(t, `declare type arguments = number; class C { static { const x: arguments = 1; } }`, source.descriptor_ts(.Module))
+	_expect_diag(t, `class C { static { console.log(arguments); } }`, source.descriptor_ts(.Module), diag.DIAG_S_UNEXPECTED_ARGUMENTS)
+
+	// #7c: TS overload matching must verify matching `static`, matching `kind`, and `!Abstract`.
+	_expect_diag(t, `class C { static foo(): void; foo() {} }`, source.descriptor_ts(.Module), diag.DIAG_T_MISSING_IMPLEMENTATION)
+	_expect_diag(t, `abstract class C { foo(): void; abstract foo(): void; }`, source.descriptor_ts(.Module), diag.DIAG_T_MISSING_IMPLEMENTATION)
+	_expect_ok(t, `class C { static foo(x: number): void; static foo(x: string): void; static foo(x: number | string) {} }`, source.descriptor_ts(.Module))
+
+	// Scope_Binding_Map Knuth backward-shift delete stress test.
+	m: Scope_Binding_Map
+	testing.expect_value(t, scope_binding_map_init(&m, 16, context.allocator), nil)
+	defer scope_binding_map_destroy(&m)
+	for i in u32(0) ..< 200 {
+		key := _pack_scope_atom(syntax.Scope_Id(i % 7), str.Atom(i + 1))
+		ins, err := scope_binding_map_put(&m, key, syntax.Symbol_Id(i))
+		testing.expect_value(t, err, nil)
+		testing.expect(t, ins)
+	}
+	for i in u32(0) ..< 200 {
+		if i % 2 == 0 {
+			key := _pack_scope_atom(syntax.Scope_Id(i % 7), str.Atom(i + 1))
+			testing.expect(t, scope_binding_map_delete(&m, key))
+		}
+	}
+	testing.expect_value(t, m.count, u32(100))
+	for i in u32(0) ..< 200 {
+		key := _pack_scope_atom(syntax.Scope_Id(i % 7), str.Atom(i + 1))
+		val, ok := scope_binding_map_get(&m, key)
+		if i % 2 == 0 {
+			testing.expect(t, !ok)
+		} else {
+			testing.expect(t, ok)
+			testing.expect_value(t, val, syntax.Symbol_Id(i))
+		}
 	}
 }

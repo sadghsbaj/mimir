@@ -113,10 +113,9 @@ is_infinite_loop_start :: proc(
 	backedge_source := BLOCK_ID_NONE
 	for e := g.blocks.first_in[header]; !edge_id_is_none(e); e = g.edges.next_in[e] {
 		if g.edges.kind[e] == .Backedge {
-			assert(
-				block_id_is_none(backedge_source),
-				"cfg.is_infinite_loop_start: at most one incoming backedge per basic block",
-			)
+			if !block_id_is_none(backedge_source) {
+				return BLOCK_ID_NONE, false
+			}
 			backedge_source = g.edges.from[e]
 		}
 	}
