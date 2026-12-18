@@ -327,7 +327,9 @@ re_lex_as_typescript_l_angle :: proc(l: ^Lexer, offset: u32) -> Token {
 re_lex_as_typescript_r_angle :: proc(l: ^Lexer, offset: u32) -> Token {
 	l.token_start = l.pos - offset
 	l.pos = l.token_start + 1
-	return _finish_re_lex(l, .R_Angle)
+	tok := _finish_re_lex(l, .R_Angle)
+	rewrite_last_collected_token(l, tok)
+	return tok
 }
 
 // Overwrite the last collected token (used when rewinding after re_lex_as_typescript_l_angle).
