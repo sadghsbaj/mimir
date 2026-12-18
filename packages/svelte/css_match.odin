@@ -1,0 +1,2287 @@
+#+vet explicit-allocators
+package mimir_svelte
+
+import "core:mem"
+import "mimir:arena"
+import "mimir:diag"
+import sp "mimir:span"
+import css_ast "mimir_css:ast"
+import css_semantic "mimir_css:semantic"
+import css_syntax "mimir_css:syntax"
+import html "../html"
+
+// =============================================================================
+// Public API — Svelte Scoped CSS Unused Selector Matcher
+// =============================================================================
+
+// Alias for H5250 so callers referencing either spelling resolve identically.
+DIAG_H_SVELTE_UNUSED_CSS_SELECTOR :: DIAG_H_SVELTE_CSS_UNUSED_SELECTOR
+
+// Single scoped CSS selector that matched zero elements in the Svelte template.
+Unused_Css_Selector :: struct {
+	rule_id:      css_syntax.Rule_Id,
+	selector_idx: u32,
+	span:         sp.Span,
+	canonical:    string,
+}
+
+// Configuration for `match_scoped_css`.
+Css_Match_Options :: struct {
+	emit_diagnostics: bool,
+}
+
+CSS_MATCH_OPTIONS_DEFAULT :: Css_Match_Options{
+	emit_diagnostics = true,
+}
+
+// Result of matching a Svelte component's scoped `<style>` rules against its template.
+Css_Match_Result :: struct {
+	unused:        []Unused_Css_Selector,
+	matched_count: u32,
+	total_checked: u32,
+	oom_hit:       bool,
+}
+
+// Match every scoped CSS style rule in `doc.style` / `css_sem` against the Svelte template in `doc`.
+// All intermediate and returned buffers are allocated exclusively in `a`.
+// When `opts.emit_diagnostics` is true and `bag != nil`, pushes `DIAG_H_SVELTE_CSS_UNUSED_SELECTOR`
+// (`.Warning`) with the exact host `.svelte` byte span for each unused selector.
+@(require_results)
+match_scoped_css :: proc(
+	a: ^arena.Arena,
+	doc: ^Document,
+	css_sem: ^css_semantic.Semantic_Model,
+	bag: ^diag.Diag_Bag = nil,
+	opts: Css_Match_Options = CSS_MATCH_OPTIONS_DEFAULT,
+) -> Css_Match_Result {
+	if doc == nil || css_sem == nil || doc.style == nil || !doc.style.parsed || doc.style.parse.sheet == nil {
+		return {}
+	}
+	if a == nil {
+		return Css_Match_Result{oom_hit = true}
+	}
+
+	sheet := doc.style.parse.sheet
+	if len(css_sem.rules) == 0 || sheet.node_count == 0 {
+		return {}
+	}
+
+	alloc := arena.allocator(a)
+
+	// 1. Single pre-pass: flatten template elements into compact arena-backed Match_Node index.
+	tidx: _Template_Index
+	if !_template_index_build(&tidx, a, doc, alloc) {
+		return Css_Match_Result{oom_hit = true}
+	}
+
+	// 2. Index CSS AST Style_Rule pointers by dense Node_Id for O(1) rule lookup.
+	style_rules, sr_err := make([]^css_ast.Style_Rule, int(sheet.node_count), alloc)
+	if sr_err != nil {
+		return Css_Match_Result{oom_hit = true}
+	}
+	_index_css_style_rules(sheet.items, style_rules, 0)
+
+	// Precomputed nesting-expanded Complex_Selectors per Rule_Id (parents always precede children).
+	expanded_by_rule, exp_err := make([][]css_ast.Complex_Selector, len(css_sem.rules), alloc)
+	if exp_err != nil {
+		return Css_Match_Result{oom_hit = true}
+	}
+
+	unused_list, ul_err := make([dynamic]Unused_Css_Selector, 0, 8, alloc)
+	if ul_err != nil {
+		return Css_Match_Result{oom_hit = true}
+	}
+
+	mctx := _Match_Ctx{
+		nodes            = tidx.nodes[:],
+		render_parents   = tidx.render_parents[:],
+		render_prev_sibs = tidx.render_prev_sibs[:],
+		alloc            = alloc,
+	}
+
+	matched_count: u32 = 0
+	total_checked: u32 = 0
+	oom_hit := false
+
+	for r_i in 0 ..< len(css_sem.rules) {
+		rule_id := css_syntax.Rule_Id(r_i)
+		if css_sem.rules.kind[rule_id] != .Style {
+			continue
+		}
+
+		ast_rule := _lookup_style_rule(style_rules, css_sem.rules.node_id[rule_id])
+		if ast_rule == nil {
+			continue
+		}
+
+		// Svelte 5 `:global { ... }` blocks and all rules nested inside them are never unused.
+		if _rule_or_ancestor_is_global_block(css_sem, style_rules, rule_id) {
+			continue
+		}
+
+		parent_style_id := _find_enclosing_style_rule(css_sem, rule_id)
+		parent_expanded: []css_ast.Complex_Selector
+		if !css_syntax.rule_id_is_none(parent_style_id) && int(parent_style_id) < len(expanded_by_rule) {
+			parent_expanded = expanded_by_rule[parent_style_id]
+		}
+
+		resolved_sels := css_semantic.rule_selectors(css_sem, rule_id)
+
+		rule_expanded, re_err := make([dynamic]css_ast.Complex_Selector, 0, len(ast_rule.selectors), alloc)
+		if re_err != nil {
+			oom_hit = true
+			break
+		}
+
+		for sel, sel_idx in ast_rule.selectors {
+			if .Has_Bogus in sel.flags || len(sel.compounds) == 0 {
+				continue
+			}
+
+			variants, v_ok := _expand_selector_variants(alloc, sel, parent_expanded)
+			if !v_ok {
+				oom_hit = true
+				break
+			}
+
+			// Record expanded variants for nested descendant rules (bounded to prevent DoS).
+			for v in variants {
+				if len(rule_expanded) >= MAX_EXPANDED_MATCH_SELECTORS {
+					break
+				}
+				if _, aerr := append(&rule_expanded, v); aerr != nil {
+					oom_hit = true
+					break
+				}
+			}
+			if oom_hit {
+				break
+			}
+
+			// Skip selectors that are entirely global, `::view-transition*`, or `:host*`.
+			all_skipped := true
+			for v in variants {
+				if !_selector_should_skip(v) {
+					all_skipped = false
+					break
+				}
+			}
+			if all_skipped {
+				continue
+			}
+
+			total_checked += 1
+
+			is_matched := false
+			for v in variants {
+				if _selector_should_skip(v) {
+					is_matched = true
+					break
+				}
+				if _match_selector_in_template(&mctx, v, parent_expanded) {
+					is_matched = true
+					break
+				}
+				if mctx.oom_hit {
+					oom_hit = true
+					break
+				}
+			}
+			if oom_hit {
+				break
+			}
+
+			if is_matched {
+				matched_count += 1
+				continue
+			}
+
+			canonical := _lookup_canonical_selector(resolved_sels, sel.span, sel_idx)
+			entry := Unused_Css_Selector{
+				rule_id      = rule_id,
+				selector_idx = u32(sel_idx),
+				span         = sel.span,
+				canonical    = canonical,
+			}
+			if _, aerr := append(&unused_list, entry); aerr != nil {
+				oom_hit = true
+				break
+			}
+
+			if opts.emit_diagnostics && bag != nil {
+				diag.bag_push(
+					bag,
+					diag.Diagnostic{
+						span      = sel.span,
+						source_id = doc.source_id,
+						code      = DIAG_H_SVELTE_CSS_UNUSED_SELECTOR,
+						severity  = .Warning,
+						tag       = "svelte.css_unused_selector",
+						found     = canonical,
+						hint      = "selector does not match any element in template",
+					},
+				)
+			}
+		}
+
+		if oom_hit {
+			break
+		}
+		expanded_by_rule[rule_id] = rule_expanded[:]
+	}
+
+	return Css_Match_Result{
+		unused        = unused_list[:] if len(unused_list) > 0 else nil,
+		matched_count = matched_count,
+		total_checked = total_checked,
+		oom_hit       = oom_hit || mctx.oom_hit,
+	}
+}
+
+// =============================================================================
+// Internal Limits & Template Element Index Structures
+// =============================================================================
+
+@(private = "file")
+MAX_TEMPLATE_INDEX_DEPTH :: 512
+
+@(private = "file")
+MAX_CSS_RULE_INDEX_DEPTH :: 512
+
+@(private = "file")
+MAX_MATCH_DEPTH :: 64
+
+@(private = "file")
+MAX_EXPANDED_MATCH_SELECTORS :: 64
+
+@(private = "file")
+Match_Attr :: struct {
+	name_lower: string,
+	value:      string,
+	is_dynamic: bool,
+}
+
+@(private = "file")
+Match_Node :: struct {
+	node_id:           Node_Id,
+	parent_idx:        i32,
+	snippet_host_idx:  i32,
+	branch_group_id:   u32,
+	prev_siblings:     []i32,
+	tag_lower:         string,
+	static_classes:    []string,
+	directive_classes: []string,
+	static_id:         string,
+	attrs:             []Match_Attr,
+	is_dynamic_tag:    bool,
+	has_dynamic_class: bool,
+	has_static_id:     bool,
+	has_dynamic_id:    bool,
+	has_spread:        bool,
+	in_each:           bool,
+	in_snippet:        bool,
+}
+
+@(private = "file")
+_Template_Index :: struct {
+	a:                 ^arena.Arena,
+	alloc:             mem.Allocator,
+	nodes:             [dynamic]Match_Node,
+	render_parents:    [dynamic]i32,
+	render_prev_sibs:  [dynamic]i32,
+	next_branch_group: u32,
+	each_depth:        i32,
+	oom_hit:           bool,
+}
+
+// =============================================================================
+// Template Pre-Pass Indexer
+// =============================================================================
+
+@(private = "file", require_results)
+_template_index_build :: proc(
+	idx: ^_Template_Index,
+	a: ^arena.Arena,
+	doc: ^Document,
+	alloc: mem.Allocator,
+) -> bool {
+	init_cap := max(int(doc.node_count) / 2, 8)
+	nodes, n_err := make([dynamic]Match_Node, 0, init_cap, alloc)
+	if n_err != nil {
+		return false
+	}
+	r_parents, rp_err := make([dynamic]i32, 0, 4, alloc)
+	if rp_err != nil {
+		return false
+	}
+	r_prevs, rpr_err := make([dynamic]i32, 0, 4, alloc)
+	if rpr_err != nil {
+		return false
+	}
+
+	idx^ = _Template_Index{
+		a                = a,
+		alloc            = alloc,
+		nodes            = nodes,
+		render_parents   = r_parents,
+		render_prev_sibs = r_prevs,
+	}
+
+	_ = _index_node_list(idx, doc.children, -1, -1, false, false, 0, nil, 0)
+	return !idx.oom_hit
+}
+
+@(private = "file", require_results)
+_index_node_list :: proc(
+	idx: ^_Template_Index,
+	nodes: []Node,
+	parent_idx: i32,
+	snippet_host_idx: i32,
+	in_each: bool,
+	in_snippet: bool,
+	branch_group: u32,
+	in_frontier: []i32,
+	depth: int,
+) -> [dynamic]i32 {
+	cur := _clone_frontier_dyn(idx, in_frontier)
+	if idx.oom_hit || depth >= MAX_TEMPLATE_INDEX_DEPTH {
+		return cur
+	}
+
+	for node in nodes {
+		if idx.oom_hit || node == nil {
+			break
+		}
+
+		#partial switch n in node {
+		case ^Element:
+			if n == nil {
+				continue
+			}
+			my_idx := _append_match_node(
+				idx,
+				n.id,
+				parent_idx,
+				snippet_host_idx,
+				branch_group,
+				cur[:],
+				n.lower_tag_name,
+				false,
+				in_each,
+				in_snippet,
+				n.attrs,
+			)
+			if idx.oom_hit {
+				return cur
+			}
+			_ = _index_node_list(idx, n.children, my_idx, snippet_host_idx, in_each, in_snippet, branch_group, nil, depth + 1)
+			clear(&cur)
+			if _, err := append(&cur, my_idx); err != nil {
+				idx.oom_hit = true
+				return cur
+			}
+
+		case ^Svelte_Element:
+			if n == nil {
+				continue
+			}
+			if n.element_kind == .Element {
+				my_idx := _append_match_node(
+					idx,
+					n.id,
+					parent_idx,
+					snippet_host_idx,
+					branch_group,
+					cur[:],
+					"",
+					true,
+					in_each,
+					in_snippet,
+					n.attrs,
+				)
+				if idx.oom_hit {
+					return cur
+				}
+				_ = _index_node_list(idx, n.children, my_idx, snippet_host_idx, in_each, in_snippet, branch_group, nil, depth + 1)
+				clear(&cur)
+				if _, err := append(&cur, my_idx); err != nil {
+					idx.oom_hit = true
+					return cur
+				}
+			} else if n.element_kind == .Fragment || n.element_kind == .Boundary {
+				cur = _index_node_list(idx, n.children, parent_idx, snippet_host_idx, in_each, in_snippet, branch_group, cur[:], depth + 1)
+			} else if n.element_kind == .Head {
+				_ = _index_node_list(idx, n.children, -1, -1, false, false, 0, nil, depth + 1)
+			} else if len(n.children) > 0 {
+				child_parent := parent_idx if (n.element_kind == .Component || n.element_kind == .Self) else i32(-1)
+				_ = _index_node_list(idx, n.children, child_parent, snippet_host_idx, in_each, in_snippet, branch_group, nil, depth + 1)
+			}
+
+		case ^Component:
+			// Opaque boundary: component itself never matches local scoped selectors.
+			// Children passed to the component still belong to this template and are indexed.
+			if n != nil && len(n.children) > 0 {
+				_ = _index_node_list(idx, n.children, parent_idx, snippet_host_idx, in_each, in_snippet, branch_group, nil, depth + 1)
+			}
+
+		case ^Slot_Element:
+			// Opaque boundary: `<slot>` itself never matches; fallback children are indexed.
+			if n != nil && len(n.children) > 0 {
+				_ = _index_node_list(idx, n.children, parent_idx, snippet_host_idx, in_each, in_snippet, branch_group, nil, depth + 1)
+			}
+
+		case ^Render_Tag:
+			// Opaque boundary: record enclosing host and preceding siblings for `{#snippet}` matching.
+			if parent_idx >= 0 {
+				_append_unique_i32(idx, &idx.render_parents, parent_idx)
+			}
+			for prev in cur {
+				if prev >= 0 {
+					_append_unique_i32(idx, &idx.render_prev_sibs, prev)
+				}
+			}
+
+		case ^If_Block:
+			if n == nil {
+				continue
+			}
+			idx.next_branch_group += 1
+			cons_group := idx.next_branch_group
+			out_cons := _index_node_list(idx, n.consequent, parent_idx, snippet_host_idx, in_each, in_snippet, cons_group, cur[:], depth + 1)
+			if n.has_else {
+				idx.next_branch_group += 1
+				alt_group := idx.next_branch_group
+				out_alt := _index_node_list(idx, n.alternate, parent_idx, snippet_host_idx, in_each, in_snippet, alt_group, cur[:], depth + 1)
+				cur = _union_frontiers(idx, out_cons[:], out_alt[:])
+			} else {
+				cur = _union_frontiers(idx, out_cons[:], cur[:])
+			}
+
+		case ^Each_Block:
+			if n == nil {
+				continue
+			}
+			idx.each_depth += 1
+			sentinel := -1 - idx.each_depth
+			body_start := len(idx.nodes)
+			entry := _clone_frontier_dyn(idx, cur[:])
+			_append_unique_i32(idx, &entry, sentinel)
+
+			idx.next_branch_group += 1
+			body_group := idx.next_branch_group
+			out_body := _index_node_list(idx, n.body, parent_idx, snippet_host_idx, true, in_snippet, body_group, entry[:], depth + 1)
+			idx.each_depth -= 1
+
+			// Patch self-sibling wrap-around edges from the end of one iteration to the start of the next.
+			loop_tails, lt_err := make([dynamic]i32, 0, len(out_body), idx.alloc)
+			if lt_err != nil {
+				idx.oom_hit = true
+				return cur
+			}
+			for elem in out_body {
+				if elem >= i32(body_start) {
+					_append_unique_i32(idx, &loop_tails, elem)
+				}
+			}
+			if !idx.oom_hit {
+				_patch_each_sentinel(idx, body_start, sentinel, loop_tails[:])
+			}
+
+			out_clean, oc_err := make([dynamic]i32, 0, len(out_body), idx.alloc)
+			if oc_err != nil {
+				idx.oom_hit = true
+				return cur
+			}
+			for elem in out_body {
+				if elem != sentinel {
+					_append_unique_i32(idx, &out_clean, elem)
+				}
+			}
+
+			if n.has_fallback {
+				idx.next_branch_group += 1
+				fb_group := idx.next_branch_group
+				out_fb := _index_node_list(idx, n.fallback, parent_idx, snippet_host_idx, in_each, in_snippet, fb_group, cur[:], depth + 1)
+				cur = _union_frontiers(idx, out_clean[:], out_fb[:])
+			} else {
+				cur = _union_frontiers(idx, out_clean[:], cur[:])
+			}
+
+		case ^Await_Block:
+			if n == nil {
+				continue
+			}
+			merged, m_err := make([dynamic]i32, 0, len(cur) + 2, idx.alloc)
+			if m_err != nil {
+				idx.oom_hit = true
+				return cur
+			}
+			if n.has_pending {
+				idx.next_branch_group += 1
+				out_p := _index_node_list(idx, n.pending, parent_idx, snippet_host_idx, in_each, in_snippet, idx.next_branch_group, cur[:], depth + 1)
+				merged = _union_frontiers(idx, merged[:], out_p[:])
+			}
+			if n.has_then {
+				idx.next_branch_group += 1
+				out_t := _index_node_list(idx, n.then_body, parent_idx, snippet_host_idx, in_each, in_snippet, idx.next_branch_group, cur[:], depth + 1)
+				merged = _union_frontiers(idx, merged[:], out_t[:])
+			}
+			if n.has_catch {
+				idx.next_branch_group += 1
+				out_c := _index_node_list(idx, n.catch_body, parent_idx, snippet_host_idx, in_each, in_snippet, idx.next_branch_group, cur[:], depth + 1)
+				merged = _union_frontiers(idx, merged[:], out_c[:])
+			}
+			if !(n.has_pending && n.has_then && n.has_catch) {
+				merged = _union_frontiers(idx, merged[:], cur[:])
+			}
+			cur = merged
+
+		case ^Key_Block:
+			if n == nil {
+				continue
+			}
+			cur = _index_node_list(idx, n.body, parent_idx, snippet_host_idx, in_each, in_snippet, branch_group, cur[:], depth + 1)
+
+		case ^Snippet_Block:
+			// Snippets render at `{@render}` call sites, not at their definition site.
+			if n == nil {
+				continue
+			}
+			host := parent_idx if parent_idx >= 0 else snippet_host_idx
+			_ = _index_node_list(idx, n.body, -1, host, false, true, 0, nil, depth + 1)
+		}
+	}
+
+	return cur
+}
+
+@(private = "file", require_results)
+_append_match_node :: proc(
+	idx: ^_Template_Index,
+	id: Node_Id,
+	parent_idx: i32,
+	snippet_host_idx: i32,
+	branch_group: u32,
+	prev_frontier: []i32,
+	tag_lower: string,
+	is_dynamic_tag: bool,
+	in_each: bool,
+	in_snippet: bool,
+	attrs: []Attr_Item,
+) -> i32 {
+	prev_slice: []i32
+	if len(prev_frontier) > 0 {
+		sl, err := arena.alloc_slice_clone(idx.a, prev_frontier)
+		if err != nil {
+			idx.oom_hit = true
+			return -1
+		}
+		prev_slice = sl
+	}
+
+	mnode := Match_Node{
+		node_id          = id,
+		parent_idx       = parent_idx,
+		snippet_host_idx = snippet_host_idx,
+		branch_group_id  = branch_group,
+		prev_siblings    = prev_slice,
+		tag_lower        = tag_lower,
+		is_dynamic_tag   = is_dynamic_tag,
+		in_each          = in_each,
+		in_snippet       = in_snippet,
+	}
+
+	_populate_match_node_attrs(idx, &mnode, attrs)
+	if idx.oom_hit {
+		return -1
+	}
+
+	my_idx := i32(len(idx.nodes))
+	if _, err := append(&idx.nodes, mnode); err != nil {
+		idx.oom_hit = true
+		return -1
+	}
+	return my_idx
+}
+
+@(private = "file")
+_populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, items: []Attr_Item) {
+	if len(items) == 0 {
+		return
+	}
+
+	static_classes: [dynamic]string
+	static_classes.allocator = idx.alloc
+	directive_classes: [dynamic]string
+	directive_classes.allocator = idx.alloc
+	attrs_out: [dynamic]Match_Attr
+	attrs_out.allocator = idx.alloc
+
+	for item in items {
+		if idx.oom_hit {
+			return
+		}
+		switch it in item {
+		case ^Spread_Attr:
+			if it != nil {
+				mnode.has_spread = true
+			}
+
+		case ^Directive:
+			if it == nil {
+				continue
+			}
+			if it.kind == .Class && len(it.name) > 0 {
+				if _, err := append(&directive_classes, it.name); err != nil {
+					idx.oom_hit = true
+					return
+				}
+			} else if it.kind == .Style {
+				if _, err := append(&attrs_out, Match_Attr{
+					name_lower = "style",
+					is_dynamic = true,
+				}); err != nil {
+					idx.oom_hit = true
+					return
+				}
+			} else if it.kind == .Bind && len(it.name) > 0 && it.name != "this" {
+				if _, err := append(&attrs_out, Match_Attr{
+					name_lower = it.name,
+					is_dynamic = true,
+				}); err != nil {
+					idx.oom_hit = true
+					return
+				}
+			}
+
+		case ^Attribute:
+			if it == nil || len(it.lower_name) == 0 {
+				continue
+			}
+			val, is_dyn := _extract_attr_value(idx, it)
+			if idx.oom_hit {
+				return
+			}
+			if it.needs_clsx || it.is_shorthand {
+				is_dyn = true
+			}
+
+			if _, err := append(&attrs_out, Match_Attr{
+				name_lower = it.lower_name,
+				value      = val,
+				is_dynamic = is_dyn,
+			}); err != nil {
+				idx.oom_hit = true
+				return
+			}
+
+			if it.lower_name == "class" {
+				if is_dyn {
+					mnode.has_dynamic_class = true
+				} else {
+					_split_ascii_ws_classes(idx, val, &static_classes)
+				}
+			} else if it.lower_name == "id" {
+				if is_dyn {
+					mnode.has_dynamic_id = true
+				} else {
+					mnode.static_id = val
+					mnode.has_static_id = true
+				}
+			}
+
+		case ^Attach_Tag:
+		}
+	}
+
+	if len(static_classes) > 0 {
+		mnode.static_classes = static_classes[:]
+	}
+	if len(directive_classes) > 0 {
+		mnode.directive_classes = directive_classes[:]
+	}
+	if len(attrs_out) > 0 {
+		mnode.attrs = attrs_out[:]
+	}
+}
+
+@(private = "file", require_results)
+_extract_attr_value :: proc(idx: ^_Template_Index, a: ^Attribute) -> (val: string, is_dynamic: bool) {
+	if !a.has_value {
+		return "", false
+	}
+	if len(a.parts) == 0 {
+		return "", a.is_shorthand || a.needs_clsx
+	}
+
+	text_count := 0
+	total_bytes := 0
+	single_text := ""
+	for part in a.parts {
+		switch p in part {
+		case ^Text:
+			if p != nil {
+				text_count += 1
+				total_bytes += len(p.value)
+				single_text = p.value
+			}
+		case ^Expression_Tag:
+			return "", true
+		}
+	}
+
+	if text_count == 0 {
+		return "", false
+	}
+	if text_count == 1 {
+		return single_text, false
+	}
+
+	buf, err := make([]u8, total_bytes, idx.alloc)
+	if err != nil {
+		idx.oom_hit = true
+		return "", false
+	}
+	pos := 0
+	for part in a.parts {
+		if p, ok := part.(^Text); ok && p != nil && len(p.value) > 0 {
+			copy(buf[pos:], p.value)
+			pos += len(p.value)
+		}
+	}
+	return string(buf), false
+}
+
+@(private = "file")
+_split_ascii_ws_classes :: proc(idx: ^_Template_Index, s: string, out: ^[dynamic]string) {
+	i := 0
+	n := len(s)
+	for i < n {
+		for i < n && html.is_html_whitespace(s[i]) {
+			i += 1
+		}
+		start := i
+		for i < n && !html.is_html_whitespace(s[i]) {
+			i += 1
+		}
+		if i > start {
+			if _, err := append(out, s[start:i]); err != nil {
+				idx.oom_hit = true
+				return
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_clone_frontier_dyn :: proc(idx: ^_Template_Index, src: []i32) -> [dynamic]i32 {
+	out, err := make([dynamic]i32, 0, max(len(src), 2), idx.alloc)
+	if err != nil {
+		idx.oom_hit = true
+		return out
+	}
+	for v in src {
+		_append_unique_i32(idx, &out, v)
+	}
+	return out
+}
+
+@(private = "file")
+_append_unique_i32 :: proc(idx: ^_Template_Index, dst: ^[dynamic]i32, val: i32) {
+	for existing in dst {
+		if existing == val {
+			return
+		}
+	}
+	if _, err := append(dst, val); err != nil {
+		idx.oom_hit = true
+	}
+}
+
+@(private = "file", require_results)
+_union_frontiers :: proc(idx: ^_Template_Index, a: []i32, b: []i32) -> [dynamic]i32 {
+	out, err := make([dynamic]i32, 0, len(a) + len(b), idx.alloc)
+	if err != nil {
+		idx.oom_hit = true
+		return out
+	}
+	for v in a {
+		_append_unique_i32(idx, &out, v)
+	}
+	for v in b {
+		_append_unique_i32(idx, &out, v)
+	}
+	return out
+}
+
+@(private = "file")
+_patch_each_sentinel :: proc(idx: ^_Template_Index, body_start: int, sentinel: i32, loop_tails: []i32) {
+	for i in body_start ..< len(idx.nodes) {
+		prevs := idx.nodes[i].prev_siblings
+		has_sentinel := false
+		for p in prevs {
+			if p == sentinel {
+				has_sentinel = true
+				break
+			}
+		}
+		if !has_sentinel {
+			continue
+		}
+
+		patched, err := make([dynamic]i32, 0, len(prevs) + len(loop_tails), idx.alloc)
+		if err != nil {
+			idx.oom_hit = true
+			return
+		}
+		for p in prevs {
+			if p != sentinel {
+				_append_unique_i32(idx, &patched, p)
+			}
+		}
+		for t in loop_tails {
+			_append_unique_i32(idx, &patched, t)
+		}
+		idx.nodes[i].prev_siblings = patched[:] if len(patched) > 0 else nil
+	}
+}
+
+// =============================================================================
+// CSS AST Rule Index & Nesting / Global Helpers
+// =============================================================================
+
+@(private = "file")
+_index_css_style_rules :: proc(items: []css_ast.Block_Item, out: []^css_ast.Style_Rule, depth: int) {
+	if depth >= MAX_CSS_RULE_INDEX_DEPTH {
+		return
+	}
+	for item in items {
+		#partial switch n in item {
+		case ^css_ast.Style_Rule:
+			if n != nil {
+				if int(n.id) < len(out) {
+					out[n.id] = n
+				}
+				_index_css_style_rules(n.items, out, depth + 1)
+			}
+		case ^css_ast.Media_Rule:
+			if n != nil {
+				_index_css_style_rules(n.items, out, depth + 1)
+			}
+		case ^css_ast.Supports_Rule:
+			if n != nil {
+				_index_css_style_rules(n.items, out, depth + 1)
+			}
+		case ^css_ast.Container_Rule:
+			if n != nil {
+				_index_css_style_rules(n.items, out, depth + 1)
+			}
+		case ^css_ast.Scope_Rule:
+			if n != nil {
+				_index_css_style_rules(n.items, out, depth + 1)
+			}
+		case ^css_ast.Starting_Style_Rule:
+			if n != nil {
+				_index_css_style_rules(n.items, out, depth + 1)
+			}
+		case ^css_ast.Layer_Block_Rule:
+			if n != nil {
+				_index_css_style_rules(n.items, out, depth + 1)
+			}
+		case ^css_ast.Document_Rule:
+			if n != nil {
+				_index_css_style_rules(n.items, out, depth + 1)
+			}
+		case ^css_ast.Function_Rule:
+			if n != nil {
+				_index_css_style_rules(n.items, out, depth + 1)
+			}
+		case ^css_ast.Tailwind_At_Rule:
+			if n != nil && n.has_block {
+				_index_css_style_rules(n.items, out, depth + 1)
+			}
+		case ^css_ast.Unknown_At_Rule:
+			if n != nil && len(n.items) > 0 {
+				_index_css_style_rules(n.items, out, depth + 1)
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_lookup_style_rule :: #force_inline proc "contextless" (
+	style_rules: []^css_ast.Style_Rule,
+	nid: css_syntax.Node_Id,
+) -> ^css_ast.Style_Rule {
+	if css_syntax.node_id_is_none(nid) || int(nid) >= len(style_rules) {
+		return nil
+	}
+	return style_rules[nid]
+}
+
+// Walk `css_sem.rules.parent_id` skipping transparent grouping at-rules
+// (`@media`, `@container`, `@supports`, `@layer`, `@scope`, `@starting-style`, `@document`).
+@(private = "file", require_results)
+_find_enclosing_style_rule :: proc "contextless" (
+	css_sem: ^css_semantic.Semantic_Model,
+	rule_id: css_syntax.Rule_Id,
+) -> css_syntax.Rule_Id {
+	if css_syntax.rule_id_is_none(rule_id) || int(rule_id) >= len(css_sem.rules) {
+		return css_syntax.RULE_ID_NONE
+	}
+	cur := css_sem.rules.parent_id[rule_id]
+	max_steps := len(css_sem.rules)
+	for steps := 0; !css_syntax.rule_id_is_none(cur) && int(cur) < len(css_sem.rules) && steps <= max_steps; steps += 1 {
+		if css_sem.rules.kind[cur] == .Style {
+			return cur
+		}
+		cur = css_sem.rules.parent_id[cur]
+	}
+	return css_syntax.RULE_ID_NONE
+}
+
+// Return true iff `rule_id` itself is a bare `:global { ... }` block, or any strict ancestor
+// `.Style` rule is a Svelte 5 `:global` block (including `.card :global { ... }`).
+@(private = "file", require_results)
+_rule_or_ancestor_is_global_block :: proc "contextless" (
+	css_sem: ^css_semantic.Semantic_Model,
+	style_rules: []^css_ast.Style_Rule,
+	rule_id: css_syntax.Rule_Id,
+) -> bool {
+	cur := rule_id
+	max_steps := len(css_sem.rules)
+	for steps := 0; !css_syntax.rule_id_is_none(cur) && int(cur) < len(css_sem.rules) && steps <= max_steps; steps += 1 {
+		if css_sem.rules.kind[cur] == .Style {
+			r := _lookup_style_rule(style_rules, css_sem.rules.node_id[cur])
+			if r != nil {
+				if steps == 0 {
+					if _style_rule_is_bare_global_block(r) {
+						return true
+					}
+				} else if _style_rule_ends_with_bare_global(r) {
+					return true
+				}
+			}
+		}
+		cur = css_sem.rules.parent_id[cur]
+	}
+	return false
+}
+
+// Return true iff every selector in `rule` is a bare `:global` block wrapper (e.g., `:global { ... }`).
+@(private = "file", require_results)
+_style_rule_is_bare_global_block :: proc "contextless" (rule: ^css_ast.Style_Rule) -> bool {
+	if len(rule.selectors) == 0 {
+		return false
+	}
+	for sel in rule.selectors {
+		if !_complex_is_bare_global(sel) {
+			return false
+		}
+	}
+	return true
+}
+
+// Return true iff every selector in `rule` ends with a bare `:global` compound (e.g., `:global` or `.card :global`).
+@(private = "file", require_results)
+_style_rule_ends_with_bare_global :: proc "contextless" (rule: ^css_ast.Style_Rule) -> bool {
+	if len(rule.selectors) == 0 {
+		return false
+	}
+	for sel in rule.selectors {
+		if len(sel.compounds) == 0 {
+			return false
+		}
+		if !_compound_is_bare_global(sel.compounds[len(sel.compounds) - 1]) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_complex_is_bare_global :: proc "contextless" (sel: css_ast.Complex_Selector) -> bool {
+	if len(sel.compounds) != 1 {
+		return false
+	}
+	return _compound_is_bare_global(sel.compounds[0])
+}
+
+@(private = "file", require_results)
+_compound_is_bare_global :: proc "contextless" (comp: css_ast.Compound_Selector) -> bool {
+	if comp.type_sel != nil {
+		return false
+	}
+	has_bare_global := false
+	for sub in comp.sub_selectors {
+		#partial switch s in sub {
+		case ^css_ast.Pseudo_Class_Selector:
+			if s != nil && css_syntax.ascii_ieq(s.name, "global") && !(.Functional in s.flags) {
+				has_bare_global = true
+			} else {
+				return false
+			}
+		case ^css_ast.Nesting_Selector:
+			// Allow `&` combined with bare `:global` only if bare `:global` is present.
+		case:
+			return false
+		}
+	}
+	return has_bare_global
+}
+
+// Return true iff `comp` is purely a `:global(...)` / `:global` compound with no local constraints.
+@(private = "file", require_results)
+_compound_is_purely_global :: proc "contextless" (comp: css_ast.Compound_Selector) -> bool {
+	if comp.type_sel != nil || len(comp.sub_selectors) == 0 {
+		return false
+	}
+	has_global := false
+	for sub in comp.sub_selectors {
+		switch s in sub {
+		case ^css_ast.Pseudo_Class_Selector:
+			if s == nil {
+				continue
+			}
+			if css_syntax.ascii_ieq(s.name, "global") {
+				has_global = true
+			} else if _pseudo_class_has_local_constraint(s) {
+				return false
+			}
+		case ^css_ast.Pseudo_Element_Selector:
+			// Pseudo-element attached to `:global(...)` (e.g. `:global(.x)::before`) stays global.
+		case ^css_ast.Type_Selector,
+		     ^css_ast.Id_Selector,
+		     ^css_ast.Class_Selector,
+		     ^css_ast.Attr_Selector,
+		     ^css_ast.Nesting_Selector,
+		     ^css_ast.Bogus_Sub_Selector:
+			return false
+		}
+	}
+	return has_global
+}
+
+@(private = "file", require_results)
+_pseudo_class_has_local_constraint :: proc "contextless" (pc: ^css_ast.Pseudo_Class_Selector) -> bool {
+	if css_syntax.ascii_ieq(pc.name, "is") ||
+	   css_syntax.ascii_ieq(pc.name, "where") ||
+	   css_syntax.ascii_ieq(pc.name, "not") ||
+	   css_syntax.ascii_ieq(pc.name, "has") ||
+	   css_syntax.ascii_ieq(pc.name, "matches") ||
+	   css_syntax.ascii_ieq(pc.name, "-webkit-any") ||
+	   css_syntax.ascii_ieq(pc.name, "-moz-any") {
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_selector_should_skip :: proc "contextless" (sel: css_ast.Complex_Selector) -> bool {
+	if len(sel.compounds) == 0 || (.Has_Bogus in sel.flags) {
+		return true
+	}
+	all_global := true
+	for comp in sel.compounds {
+		if !_compound_is_purely_global(comp) {
+			all_global = false
+		}
+		for sub in comp.sub_selectors {
+			#partial switch s in sub {
+			case ^css_ast.Pseudo_Element_Selector:
+				if s != nil && _ascii_has_prefix_ignore_case(s.name, "view-transition") {
+					return true
+				}
+			case ^css_ast.Pseudo_Class_Selector:
+				if s != nil && (css_syntax.ascii_ieq(s.name, "host") || css_syntax.ascii_ieq(s.name, "host-context")) {
+					return true
+				}
+			}
+		}
+	}
+	return all_global
+}
+
+@(private = "file", require_results)
+_expand_selector_variants :: proc(
+	alloc: mem.Allocator,
+	sel: css_ast.Complex_Selector,
+	parent_expanded: []css_ast.Complex_Selector,
+) -> (
+	[]css_ast.Complex_Selector,
+	bool,
+) {
+	if len(parent_expanded) == 0 {
+		out, err := make([]css_ast.Complex_Selector, 1, alloc)
+		if err != nil {
+			return nil, false
+		}
+		out[0] = sel
+		return out, true
+	}
+
+	has_any_amp := css_semantic.selector_has_nesting(sel)
+	has_direct_amp := _complex_has_direct_amp(sel)
+
+	// If `&` only appears inside functional pseudo-classes (`:has(&)`, `:is(&)`), keep `sel` once;
+	// `_match_compound` resolves `&` against `parent_expanded`.
+	if has_any_amp && !has_direct_amp {
+		out, err := make([]css_ast.Complex_Selector, 1, alloc)
+		if err != nil {
+			return nil, false
+		}
+		out[0] = sel
+		return out, true
+	}
+
+	cap_count := min(len(parent_expanded), MAX_EXPANDED_MATCH_SELECTORS)
+	out, err := make([dynamic]css_ast.Complex_Selector, 0, cap_count, alloc)
+	if err != nil {
+		return nil, false
+	}
+
+	for i in 0 ..< cap_count {
+		expanded, ok := _substitute_nesting_selector(alloc, sel, parent_expanded[i], has_direct_amp)
+		if !ok {
+			return nil, false
+		}
+		if _, aerr := append(&out, expanded); aerr != nil {
+			return nil, false
+		}
+	}
+	return out[:], true
+}
+
+@(private = "file", require_results)
+_complex_has_direct_amp :: proc "contextless" (sel: css_ast.Complex_Selector) -> bool {
+	for comp in sel.compounds {
+		for sub in comp.sub_selectors {
+			if n, ok := sub.(^css_ast.Nesting_Selector); ok && n != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_compound_has_direct_amp :: proc "contextless" (comp: css_ast.Compound_Selector) -> bool {
+	for sub in comp.sub_selectors {
+		if n, ok := sub.(^css_ast.Nesting_Selector); ok && n != nil {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_substitute_nesting_selector :: proc(
+	alloc: mem.Allocator,
+	child: css_ast.Complex_Selector,
+	parent: css_ast.Complex_Selector,
+	has_direct_amp: bool,
+) -> (
+	css_ast.Complex_Selector,
+	bool,
+) {
+	if len(parent.compounds) == 0 {
+		return child, true
+	}
+
+	// Implicit nesting: prepend `parent.compounds` before `child.compounds`.
+	if !has_direct_amp {
+		total := len(parent.compounds) + len(child.compounds)
+		comps, err := make([]css_ast.Compound_Selector, total, alloc)
+		if err != nil {
+			return {}, false
+		}
+		copy(comps[0:len(parent.compounds)], parent.compounds)
+		copy(comps[len(parent.compounds):], child.compounds)
+		if len(child.compounds) > 0 && comps[len(parent.compounds)].combinator_before == .None {
+			comps[len(parent.compounds)].combinator_before = .Descendant
+		}
+		return css_ast.Complex_Selector{
+			span      = child.span,
+			id        = child.id,
+			flags     = child.flags - {.Is_Relative, .Has_Nesting},
+			compounds = comps,
+		}, true
+	}
+
+	// Explicit `&` substitution across child compounds.
+	out, err := make([dynamic]css_ast.Compound_Selector, 0, len(child.compounds) + len(parent.compounds), alloc)
+	if err != nil {
+		return {}, false
+	}
+
+	for comp in child.compounds {
+		if !_compound_has_direct_amp(comp) {
+			if _, aerr := append(&out, comp); aerr != nil {
+				return {}, false
+			}
+			continue
+		}
+
+		// Emit parent prefix compounds (0 ..< len-1).
+		p_len := len(parent.compounds)
+		for pi in 0 ..< p_len - 1 {
+			p_copy := parent.compounds[pi]
+			if pi == 0 {
+				p_copy.combinator_before = comp.combinator_before
+			}
+			if _, aerr := append(&out, p_copy); aerr != nil {
+				return {}, false
+			}
+		}
+
+		// Merge last parent compound with `comp` (excluding `^Nesting_Selector`).
+		p_last := parent.compounds[p_len - 1]
+		merged_comb := comp.combinator_before if p_len == 1 else p_last.combinator_before
+		merged_type := p_last.type_sel
+
+		subs, s_err := make([dynamic]css_ast.Sub_Selector, 0, len(p_last.sub_selectors) + len(comp.sub_selectors), alloc)
+		if s_err != nil {
+			return {}, false
+		}
+		for ps in p_last.sub_selectors {
+			if _, aerr := append(&subs, ps); aerr != nil {
+				return {}, false
+			}
+		}
+		if comp.type_sel != nil {
+			if merged_type == nil {
+				merged_type = comp.type_sel
+			} else if _, aerr := append(&subs, comp.type_sel); aerr != nil {
+				return {}, false
+			}
+		}
+		for cs in comp.sub_selectors {
+			if _, is_amp := cs.(^css_ast.Nesting_Selector); is_amp {
+				continue
+			}
+			if _, aerr := append(&subs, cs); aerr != nil {
+				return {}, false
+			}
+		}
+
+		merged := css_ast.Compound_Selector{
+			span              = comp.span,
+			id                = comp.id,
+			combinator_before = merged_comb,
+			flags             = (p_last.flags | comp.flags) - {.Has_Nesting},
+			type_sel          = merged_type,
+			sub_selectors     = subs[:] if len(subs) > 0 else nil,
+		}
+		if _, aerr := append(&out, merged); aerr != nil {
+			return {}, false
+		}
+	}
+
+	return css_ast.Complex_Selector{
+		span      = child.span,
+		id        = child.id,
+		flags     = child.flags - {.Is_Relative, .Has_Nesting},
+		compounds = out[:],
+	}, true
+}
+
+@(private = "file", require_results)
+_lookup_canonical_selector :: proc "contextless" (
+	resolved: []css_semantic.Resolved_Selector,
+	span: sp.Span,
+	sel_idx: int,
+) -> string {
+	for rs in resolved {
+		if rs.span == span {
+			return rs.canonical
+		}
+	}
+	if sel_idx >= 0 && sel_idx < len(resolved) {
+		return resolved[sel_idx].canonical
+	}
+	return ""
+}
+
+// =============================================================================
+// Right-to-Left Selector Matcher
+// =============================================================================
+
+@(private = "file")
+_Match_Ctx :: struct {
+	nodes:            []Match_Node,
+	render_parents:   []i32,
+	render_prev_sibs: []i32,
+	alloc:            mem.Allocator,
+	oom_hit:          bool,
+}
+
+@(private = "file")
+_Has_Anchor :: struct {
+	active:   bool,
+	node_idx: i32,
+	comb:     css_ast.Combinator,
+}
+
+@(private = "file", require_results)
+_match_selector_in_template :: proc(
+	ctx: ^_Match_Ctx,
+	sel: css_ast.Complex_Selector,
+	parent_sels: []css_ast.Complex_Selector,
+) -> bool {
+	if len(ctx.nodes) == 0 || len(sel.compounds) == 0 {
+		return false
+	}
+
+	// Trim trailing purely-global compounds (e.g. `.card :global(p)` -> match `.card`).
+	right := len(sel.compounds)
+	for right > 0 && _compound_is_purely_global(sel.compounds[right - 1]) {
+		right -= 1
+	}
+	if right == 0 {
+		return true
+	}
+
+	// Trim leading purely-global compounds (e.g. `:global(.dark) .card` -> match `.card`).
+	left := 0
+	for left < right && _compound_is_purely_global(sel.compounds[left]) {
+		left += 1
+	}
+	if left >= right {
+		return true
+	}
+
+	effective := sel.compounds[left:right]
+	last_idx := len(effective) - 1
+
+	for i in 0 ..< len(ctx.nodes) {
+		if _match_complex_at(ctx, i32(i), effective, last_idx, parent_sels, {}, 0) {
+			return true
+		}
+		if ctx.oom_hit {
+			return false
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_match_complex_at :: proc(
+	ctx: ^_Match_Ctx,
+	node_idx: i32,
+	compounds: []css_ast.Compound_Selector,
+	comp_idx: int,
+	parent_sels: []css_ast.Complex_Selector,
+	anchor: _Has_Anchor,
+	depth: int,
+) -> bool {
+	if depth >= MAX_MATCH_DEPTH || node_idx < 0 || int(node_idx) >= len(ctx.nodes) || comp_idx < 0 {
+		return false
+	}
+
+	comp := compounds[comp_idx]
+
+	// Interior purely-global compound (e.g. `.outer :global(.mid) .inner`):
+	// global segment may match 0 local nodes (e.g., inside a child component wrapper) or ancestors/siblings.
+	if _compound_is_purely_global(comp) {
+		if comp_idx == 0 {
+			if anchor.active {
+				return _check_has_anchor_or_self(ctx, anchor, node_idx)
+			}
+			return true
+		}
+		comb := comp.combinator_before
+		// Try 0-hop (global matched an opaque wrapper) first.
+		if _match_complex_at(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1) {
+			return true
+		}
+		if comb == .Next_Sibling || comb == .Subsequent_Sibling {
+			return _match_subsequent_siblings(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1)
+		}
+		return _match_descendant_ancestors(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1)
+	}
+
+	if !_match_compound(ctx, node_idx, comp, parent_sels, depth) {
+		return false
+	}
+
+	if comp_idx == 0 {
+		if anchor.active {
+			return _check_has_anchor(ctx, anchor, node_idx)
+		}
+		return true
+	}
+
+	comb := comp.combinator_before
+	switch comb {
+	case .Descendant:
+		return _match_descendant_ancestors(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1)
+
+	case .Child:
+		node := ctx.nodes[node_idx]
+		if node.parent_idx >= 0 {
+			return _match_complex_at(ctx, node.parent_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1)
+		}
+		if node.in_snippet {
+			return _match_snippet_root_parent(ctx, node, compounds, comp_idx - 1, parent_sels, anchor, depth + 1)
+		}
+		return false
+
+	case .Next_Sibling:
+		node := ctx.nodes[node_idx]
+		for prev in node.prev_siblings {
+			if prev >= 0 && _match_complex_at(ctx, prev, compounds, comp_idx - 1, parent_sels, anchor, depth + 1) {
+				return true
+			}
+		}
+		if node.in_snippet && node.parent_idx == -1 && len(node.prev_siblings) == 0 {
+			for prev in ctx.render_prev_sibs {
+				if _match_complex_at(ctx, prev, compounds, comp_idx - 1, parent_sels, anchor, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+
+	case .Subsequent_Sibling:
+		return _match_subsequent_siblings(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1)
+
+	case .None, .Column, .Deep_Vue:
+		return true
+	}
+
+	return false
+}
+
+@(private = "file", require_results)
+_match_descendant_ancestors :: proc(
+	ctx: ^_Match_Ctx,
+	node_idx: i32,
+	compounds: []css_ast.Compound_Selector,
+	next_comp_idx: int,
+	parent_sels: []css_ast.Complex_Selector,
+	anchor: _Has_Anchor,
+	depth: int,
+) -> bool {
+	cur := node_idx
+	reached_snippet_root := false
+	max_hops := len(ctx.nodes) + 1
+
+	for hops := 0; hops < max_hops && cur >= 0 && int(cur) < len(ctx.nodes); hops += 1 {
+		node := ctx.nodes[cur]
+		if node.parent_idx < 0 {
+			if node.in_snippet {
+				reached_snippet_root = true
+			}
+			break
+		}
+		anc := node.parent_idx
+		if _match_complex_at(ctx, anc, compounds, next_comp_idx, parent_sels, anchor, depth) {
+			return true
+		}
+		cur = anc
+	}
+
+	if reached_snippet_root {
+		// Elements inside `{#snippet}` can be rendered inside any ancestor element in the template.
+		for k in 0 ..< len(ctx.nodes) {
+			if _match_complex_at(ctx, i32(k), compounds, next_comp_idx, parent_sels, anchor, depth) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+@(private = "file", require_results)
+_match_snippet_root_parent :: proc(
+	ctx: ^_Match_Ctx,
+	node: Match_Node,
+	compounds: []css_ast.Compound_Selector,
+	next_comp_idx: int,
+	parent_sels: []css_ast.Complex_Selector,
+	anchor: _Has_Anchor,
+	depth: int,
+) -> bool {
+	tried_specific := false
+	if len(ctx.render_parents) > 0 {
+		tried_specific = true
+		for rp in ctx.render_parents {
+			if _match_complex_at(ctx, rp, compounds, next_comp_idx, parent_sels, anchor, depth) {
+				return true
+			}
+		}
+	}
+	if node.snippet_host_idx >= 0 {
+		tried_specific = true
+		if _match_complex_at(ctx, node.snippet_host_idx, compounds, next_comp_idx, parent_sels, anchor, depth) {
+			return true
+		}
+	}
+	if !tried_specific {
+		for k in 0 ..< len(ctx.nodes) {
+			if _match_complex_at(ctx, i32(k), compounds, next_comp_idx, parent_sels, anchor, depth) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_match_subsequent_siblings :: proc(
+	ctx: ^_Match_Ctx,
+	start_idx: i32,
+	compounds: []css_ast.Compound_Selector,
+	next_comp_idx: int,
+	parent_sels: []css_ast.Complex_Selector,
+	anchor: _Has_Anchor,
+	depth: int,
+) -> bool {
+	n := len(ctx.nodes)
+	if n == 0 || start_idx < 0 || int(start_idx) >= n {
+		return false
+	}
+
+	// Zero-allocation stack path for templates with <= 256 elements (covers 99.9% of components).
+	if n <= 256 {
+		visited: [4]u64
+		queue: [256]i32 = ---
+		head := 0
+		tail := 0
+
+		_enqueue_prev_sibs_stack(ctx, start_idx, &visited, &queue, &tail)
+
+		for head < tail {
+			sib := queue[head]
+			head += 1
+			if _match_complex_at(ctx, sib, compounds, next_comp_idx, parent_sels, anchor, depth) {
+				return true
+			}
+			_enqueue_prev_sibs_stack(ctx, sib, &visited, &queue, &tail)
+		}
+		return false
+	}
+
+	// Arena-backed fallback for very large templates (> 256 elements).
+	word_count := (n + 63) / 64
+	visited, v_err := make([]u64, word_count, ctx.alloc)
+	if v_err != nil {
+		ctx.oom_hit = true
+		return false
+	}
+	queue, q_err := make([dynamic]i32, 0, 32, ctx.alloc)
+	if q_err != nil {
+		ctx.oom_hit = true
+		return false
+	}
+
+	_enqueue_prev_sibs_dyn(ctx, start_idx, visited, &queue)
+	if ctx.oom_hit {
+		return false
+	}
+
+	head := 0
+	for head < len(queue) {
+		sib := queue[head]
+		head += 1
+		if _match_complex_at(ctx, sib, compounds, next_comp_idx, parent_sels, anchor, depth) {
+			return true
+		}
+		_enqueue_prev_sibs_dyn(ctx, sib, visited, &queue)
+		if ctx.oom_hit {
+			return false
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_enqueue_prev_sibs_stack :: proc "contextless" (
+	ctx: ^_Match_Ctx,
+	cur_idx: i32,
+	visited: ^[4]u64,
+	queue: ^[256]i32,
+	tail: ^int,
+) {
+	node := ctx.nodes[cur_idx]
+	for p in node.prev_siblings {
+		if p < 0 || int(p) >= len(ctx.nodes) || tail^ >= 256 {
+			continue
+		}
+		word := uint(p) >> 6
+		bit := u64(1) << (uint(p) & 63)
+		if (visited[word] & bit) == 0 {
+			visited[word] |= bit
+			queue[tail^] = p
+			tail^ += 1
+		}
+	}
+	if node.in_snippet && node.parent_idx == -1 && len(node.prev_siblings) == 0 {
+		for p in ctx.render_prev_sibs {
+			if p < 0 || int(p) >= len(ctx.nodes) || tail^ >= 256 {
+				continue
+			}
+			word := uint(p) >> 6
+			bit := u64(1) << (uint(p) & 63)
+			if (visited[word] & bit) == 0 {
+				visited[word] |= bit
+				queue[tail^] = p
+				tail^ += 1
+			}
+		}
+	}
+}
+
+@(private = "file")
+_enqueue_prev_sibs_dyn :: proc(
+	ctx: ^_Match_Ctx,
+	cur_idx: i32,
+	visited: []u64,
+	queue: ^[dynamic]i32,
+) {
+	node := ctx.nodes[cur_idx]
+	for p in node.prev_siblings {
+		if p < 0 || int(p) >= len(ctx.nodes) {
+			continue
+		}
+		word := uint(p) >> 6
+		bit := u64(1) << (uint(p) & 63)
+		if (visited[word] & bit) == 0 {
+			visited[word] |= bit
+			if _, err := append(queue, p); err != nil {
+				ctx.oom_hit = true
+				return
+			}
+		}
+	}
+	if node.in_snippet && node.parent_idx == -1 && len(node.prev_siblings) == 0 {
+		for p in ctx.render_prev_sibs {
+			if p < 0 || int(p) >= len(ctx.nodes) {
+				continue
+			}
+			word := uint(p) >> 6
+			bit := u64(1) << (uint(p) & 63)
+			if (visited[word] & bit) == 0 {
+				visited[word] |= bit
+				if _, err := append(queue, p); err != nil {
+					ctx.oom_hit = true
+					return
+				}
+			}
+		}
+	}
+}
+
+// =============================================================================
+// Compound, Sub-Selector, Attribute & Pseudo-Class Matching
+// =============================================================================
+
+@(private = "file", require_results)
+_match_compound :: proc(
+	ctx: ^_Match_Ctx,
+	node_idx: i32,
+	comp: css_ast.Compound_Selector,
+	parent_sels: []css_ast.Complex_Selector,
+	depth: int,
+) -> bool {
+	node := ctx.nodes[node_idx]
+
+	if comp.type_sel != nil {
+		if !_match_type_selector(node, comp.type_sel) {
+			return false
+		}
+	}
+
+	for sub in comp.sub_selectors {
+		switch s in sub {
+		case ^css_ast.Type_Selector:
+			if s != nil && !_match_type_selector(node, s) {
+				return false
+			}
+
+		case ^css_ast.Class_Selector:
+			if s != nil && !_match_class_selector(node, s.name) {
+				return false
+			}
+
+		case ^css_ast.Id_Selector:
+			if s != nil && !_match_id_selector(node, s.name) {
+				return false
+			}
+
+		case ^css_ast.Attr_Selector:
+			if s != nil && !_match_attr_selector(node, s) {
+				return false
+			}
+
+		case ^css_ast.Pseudo_Class_Selector:
+			if s != nil && !_match_pseudo_class(ctx, node_idx, s, parent_sels, depth) {
+				return false
+			}
+
+		case ^css_ast.Pseudo_Element_Selector:
+			// Pseudo-elements (`::before`, `::after`, `::placeholder`, ...) match the host element.
+
+		case ^css_ast.Nesting_Selector:
+			// Reached only when `&` appears inside `:is(&)`/`:not(&)`/`:has(&)`.
+			if len(parent_sels) > 0 {
+				any_parent := false
+				for ps in parent_sels {
+					if _match_complex_at(ctx, node_idx, ps.compounds, len(ps.compounds) - 1, nil, {}, depth + 1) {
+						any_parent = true
+						break
+					}
+				}
+				if !any_parent {
+					return false
+				}
+			}
+
+		case ^css_ast.Bogus_Sub_Selector:
+			// Conservatively allow malformed sub-selectors to avoid cascading false positives.
+		}
+	}
+
+	return true
+}
+
+@(private = "file", require_results)
+_match_type_selector :: #force_inline proc "contextless" (node: Match_Node, ts: ^css_ast.Type_Selector) -> bool {
+	if (.Universal in ts.flags) || ts.name == "*" || len(ts.name) == 0 {
+		return true
+	}
+	if node.is_dynamic_tag {
+		return true
+	}
+	return css_syntax.ascii_ieq(node.tag_lower, ts.name)
+}
+
+@(private = "file", require_results)
+_match_class_selector :: proc "contextless" (node: Match_Node, class_name: string) -> bool {
+	if node.has_spread || node.has_dynamic_class {
+		return true
+	}
+	for c in node.static_classes {
+		if c == class_name {
+			return true
+		}
+	}
+	for c in node.directive_classes {
+		if c == class_name {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_match_id_selector :: #force_inline proc "contextless" (node: Match_Node, id_name: string) -> bool {
+	if node.has_spread || node.has_dynamic_id {
+		return true
+	}
+	return node.has_static_id && node.static_id == id_name
+}
+
+@(private = "file", require_results)
+_match_attr_selector :: proc "contextless" (node: Match_Node, sel: ^css_ast.Attr_Selector) -> bool {
+	if node.has_spread {
+		return true
+	}
+
+	found_attr := false
+	for attr in node.attrs {
+		if !css_syntax.ascii_ieq(attr.name_lower, sel.name) {
+			continue
+		}
+		found_attr = true
+		if sel.matcher == .None || attr.is_dynamic {
+			return true
+		}
+		if _match_attr_value(attr.value, sel.value, sel.matcher, sel.modifier, attr.name_lower) {
+			return true
+		}
+	}
+
+	if !found_attr {
+		if css_syntax.ascii_ieq(sel.name, "class") && (node.has_dynamic_class || len(node.directive_classes) > 0) {
+			return true
+		}
+		if css_syntax.ascii_ieq(sel.name, "id") && node.has_dynamic_id {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_match_attr_value :: proc "contextless" (
+	actual: string,
+	expected: string,
+	matcher: css_ast.Attr_Matcher,
+	modifier: css_ast.Attr_Modifier,
+	attr_name_lower: string,
+) -> bool {
+	ci := false
+	switch modifier {
+	case .I:
+		ci = true
+	case .S:
+		ci = false
+	case .None:
+		ci = _is_html_case_insensitive_attr(attr_name_lower)
+	}
+
+	switch matcher {
+	case .None:
+		return true
+
+	case .Exact:
+		return css_syntax.ascii_ieq(actual, expected) if ci else (actual == expected)
+
+	case .Includes:
+		if len(expected) == 0 {
+			return false
+		}
+		for b in transmute([]u8)expected {
+			if html.is_html_whitespace(b) {
+				return false
+			}
+		}
+		i := 0
+		n := len(actual)
+		for i < n {
+			for i < n && html.is_html_whitespace(actual[i]) {
+				i += 1
+			}
+			start := i
+			for i < n && !html.is_html_whitespace(actual[i]) {
+				i += 1
+			}
+			if i > start {
+				tok := actual[start:i]
+				if ci ? css_syntax.ascii_ieq(tok, expected) : (tok == expected) {
+					return true
+				}
+			}
+		}
+		return false
+
+	case .Dash_Match:
+		if len(actual) < len(expected) {
+			return false
+		}
+		prefix := actual[:len(expected)]
+		if !(ci ? css_syntax.ascii_ieq(prefix, expected) : (prefix == expected)) {
+			return false
+		}
+		return len(actual) == len(expected) || actual[len(expected)] == '-'
+
+	case .Prefix:
+		if len(expected) == 0 || len(actual) < len(expected) {
+			return false
+		}
+		prefix := actual[:len(expected)]
+		return css_syntax.ascii_ieq(prefix, expected) if ci else (prefix == expected)
+
+	case .Suffix:
+		if len(expected) == 0 || len(actual) < len(expected) {
+			return false
+		}
+		suffix := actual[len(actual) - len(expected):]
+		return css_syntax.ascii_ieq(suffix, expected) if ci else (suffix == expected)
+
+	case .Substring:
+		if len(expected) == 0 || len(actual) < len(expected) {
+			return false
+		}
+		limit := len(actual) - len(expected)
+		if !ci {
+			for i in 0 ..= limit {
+				if actual[i : i + len(expected)] == expected {
+					return true
+				}
+			}
+			return false
+		}
+		for i in 0 ..= limit {
+			if css_syntax.ascii_ieq(actual[i : i + len(expected)], expected) {
+				return true
+			}
+		}
+		return false
+	}
+
+	return false
+}
+
+@(private = "file", require_results)
+_is_html_case_insensitive_attr :: proc "contextless" (name_lower: string) -> bool {
+	switch name_lower {
+	case "accept", "accept-charset", "align", "alink", "autocomplete", "axis", "bgcolor",
+	     "charset", "checked", "clear", "codetype", "color", "compact", "crossorigin",
+	     "declare", "decoding", "defer", "dir", "direction", "disabled", "enctype",
+	     "face", "fetchpriority", "frame", "hreflang", "http-equiv", "inputmode", "ismap",
+	     "lang", "language", "link", "loading", "media", "method", "multiple", "nohref",
+	     "noresize", "noshade", "nowrap", "preload", "readonly", "referrerpolicy", "rel",
+	     "rev", "rules", "scope", "scrolling", "selected", "shape", "target", "text",
+	     "type", "valign", "valuetype", "vlink", "wrap":
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_match_pseudo_class :: proc(
+	ctx: ^_Match_Ctx,
+	node_idx: i32,
+	pc: ^css_ast.Pseudo_Class_Selector,
+	parent_sels: []css_ast.Complex_Selector,
+	depth: int,
+) -> bool {
+	if depth >= MAX_MATCH_DEPTH {
+		return true
+	}
+
+	// `:global(...)` / `:global` always matches inside a compound.
+	if css_syntax.ascii_ieq(pc.name, "global") {
+		return true
+	}
+
+	// `:is(...)`, `:where(...)`, `:-webkit-any(...)`, `:-moz-any(...)`, `:matches(...)`.
+	if css_syntax.ascii_ieq(pc.name, "is") ||
+	   css_syntax.ascii_ieq(pc.name, "where") ||
+	   css_syntax.ascii_ieq(pc.name, "matches") ||
+	   css_syntax.ascii_ieq(pc.name, "-webkit-any") ||
+	   css_syntax.ascii_ieq(pc.name, "-moz-any") {
+		if pc.arg.form != .Selector_List || len(pc.arg.data.selectors) == 0 {
+			return true
+		}
+		for inner in pc.arg.data.selectors {
+			if _selector_should_skip(inner) {
+				return true
+			}
+			// Trim trailing/leading purely-global compounds inside `:is(...)`/`:where(...)`.
+			right := len(inner.compounds)
+			for right > 0 && _compound_is_purely_global(inner.compounds[right - 1]) {
+				right -= 1
+			}
+			if right == 0 {
+				return true
+			}
+			left := 0
+			for left < right && _compound_is_purely_global(inner.compounds[left]) {
+				left += 1
+			}
+			if left >= right {
+				return true
+			}
+			eff := inner.compounds[left:right]
+			if _match_complex_at(ctx, node_idx, eff, len(eff) - 1, parent_sels, {}, depth + 1) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// `:not(...)`: conservative — fails only when an inner argument provably ALWAYS matches statically.
+	if css_syntax.ascii_ieq(pc.name, "not") {
+		if pc.arg.form != .Selector_List || len(pc.arg.data.selectors) == 0 {
+			return true
+		}
+		node := ctx.nodes[node_idx]
+		for inner in pc.arg.data.selectors {
+			if _definitely_matches_static(node, inner) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// `:has(...)`: match relative selector list anchored at `node_idx`.
+	if css_syntax.ascii_ieq(pc.name, "has") {
+		if pc.arg.form != .Selector_List || len(pc.arg.data.selectors) == 0 {
+			return true
+		}
+		for rel in pc.arg.data.selectors {
+			if _match_has_relative(ctx, node_idx, rel, parent_sels, depth + 1) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// `:nth-child(... of S)` / `:nth-last-child(... of S)`: verify `of` selector list if present.
+	if css_syntax.ascii_ieq(pc.name, "nth-child") || css_syntax.ascii_ieq(pc.name, "nth-last-child") {
+		if pc.arg.form == .Nth && pc.arg.data.nth != nil && len(pc.arg.data.nth.of_selectors) > 0 {
+			for of_sel in pc.arg.data.nth.of_selectors {
+				if _selector_should_skip(of_sel) {
+					return true
+				}
+				if _match_complex_at(ctx, node_idx, of_sel.compounds, len(of_sel.compounds) - 1, parent_sels, {}, depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
+		return true
+	}
+
+	// Bare `:root` only matches `<html>` (never a typical Svelte component element unless explicit `<html>`).
+	if css_syntax.ascii_ieq(pc.name, "root") {
+		node := ctx.nodes[node_idx]
+		return node.is_dynamic_tag || node.tag_lower == "html"
+	}
+
+	// Interactive, structural, and dynamic pseudo-classes (`:hover`, `:focus`, `:first-child`, etc.) always match.
+	return true
+}
+
+// Conservative static certainty check used exclusively for `:not(...)`.
+// Returns true ONLY when `sel` is guaranteed to match `node` unconditionally at runtime.
+@(private = "file", require_results)
+_definitely_matches_static :: proc "contextless" (node: Match_Node, sel: css_ast.Complex_Selector) -> bool {
+	if len(sel.compounds) != 1 || (.Has_Bogus in sel.flags) {
+		return false
+	}
+	comp := sel.compounds[0]
+	if comp.combinator_before != .None {
+		return false
+	}
+
+	if comp.type_sel != nil {
+		ts := comp.type_sel
+		is_univ := (.Universal in ts.flags) || ts.name == "*" || len(ts.name) == 0
+		if !is_univ {
+			if node.is_dynamic_tag || !css_syntax.ascii_ieq(node.tag_lower, ts.name) {
+				return false
+			}
+		}
+	}
+
+	for sub in comp.sub_selectors {
+		switch s in sub {
+		case ^css_ast.Type_Selector:
+			if s == nil {
+				continue
+			}
+			is_univ := (.Universal in s.flags) || s.name == "*" || len(s.name) == 0
+			if !is_univ && (node.is_dynamic_tag || !css_syntax.ascii_ieq(node.tag_lower, s.name)) {
+				return false
+			}
+		case ^css_ast.Class_Selector:
+			if s == nil {
+				continue
+			}
+			// Only unconditionally present static classes count (never conditional `class:foo` or dynamic class).
+			in_static := false
+			for c in node.static_classes {
+				if c == s.name {
+					in_static = true
+					break
+				}
+			}
+			if !in_static {
+				return false
+			}
+		case ^css_ast.Id_Selector:
+			if s == nil {
+				continue
+			}
+			if !node.has_static_id || node.static_id != s.name {
+				return false
+			}
+		case ^css_ast.Attr_Selector:
+			if s == nil {
+				continue
+			}
+			matched_static := false
+			for attr in node.attrs {
+				if !attr.is_dynamic && css_syntax.ascii_ieq(attr.name_lower, s.name) {
+					if s.matcher == .None || _match_attr_value(attr.value, s.value, s.matcher, s.modifier, attr.name_lower) {
+						matched_static = true
+						break
+					}
+				}
+			}
+			if !matched_static {
+				return false
+			}
+		case ^css_ast.Pseudo_Class_Selector,
+		     ^css_ast.Pseudo_Element_Selector,
+		     ^css_ast.Nesting_Selector,
+		     ^css_ast.Bogus_Sub_Selector:
+			// Dynamic/functional/unknown sub-selectors cannot be proven unconditionally true.
+			return false
+		}
+	}
+
+	return true
+}
+
+@(private = "file", require_results)
+_match_has_relative :: proc(
+	ctx: ^_Match_Ctx,
+	anchor_idx: i32,
+	rel: css_ast.Complex_Selector,
+	parent_sels: []css_ast.Complex_Selector,
+	depth: int,
+) -> bool {
+	if depth >= MAX_MATCH_DEPTH || len(rel.compounds) == 0 || (.Has_Bogus in rel.flags) {
+		return true
+	}
+	if _selector_should_skip(rel) {
+		return true
+	}
+
+	// If `:has(...)` contains any `:global(...)` segment, conservatively allow it.
+	for comp in rel.compounds {
+		if _compound_is_purely_global(comp) {
+			return true
+		}
+	}
+
+	lead_comb := rel.compounds[0].combinator_before
+	if lead_comb == .None {
+		lead_comb = .Descendant
+	}
+
+	anchor := _Has_Anchor{
+		active   = true,
+		node_idx = anchor_idx,
+		comb     = lead_comb,
+	}
+
+	last_idx := len(rel.compounds) - 1
+	for i in 0 ..< len(ctx.nodes) {
+		if _match_complex_at(ctx, i32(i), rel.compounds, last_idx, parent_sels, anchor, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_check_has_anchor_or_self :: proc(ctx: ^_Match_Ctx, anchor: _Has_Anchor, target_idx: i32) -> bool {
+	if target_idx == anchor.node_idx {
+		return true
+	}
+	return _check_has_anchor(ctx, anchor, target_idx)
+}
+
+@(private = "file", require_results)
+_check_has_anchor :: proc(ctx: ^_Match_Ctx, anchor: _Has_Anchor, target_idx: i32) -> bool {
+	if target_idx < 0 || int(target_idx) >= len(ctx.nodes) {
+		return false
+	}
+	target := ctx.nodes[target_idx]
+
+	switch anchor.comb {
+	case .Descendant, .None:
+		cur := target_idx
+		max_hops := len(ctx.nodes) + 1
+		for hops := 0; hops < max_hops && cur >= 0 && int(cur) < len(ctx.nodes); hops += 1 {
+			node := ctx.nodes[cur]
+			if node.parent_idx == anchor.node_idx {
+				return true
+			}
+			if node.parent_idx < 0 {
+				if node.in_snippet {
+					return true
+				}
+				break
+			}
+			cur = node.parent_idx
+		}
+		return false
+
+	case .Child:
+		if target.parent_idx == anchor.node_idx {
+			return true
+		}
+		if target.parent_idx < 0 && target.in_snippet {
+			for rp in ctx.render_parents {
+				if rp == anchor.node_idx {
+					return true
+				}
+			}
+			if target.snippet_host_idx == anchor.node_idx {
+				return true
+			}
+			return len(ctx.render_parents) == 0 && target.snippet_host_idx < 0
+		}
+		return false
+
+	case .Next_Sibling:
+		for prev in target.prev_siblings {
+			if prev == anchor.node_idx {
+				return true
+			}
+		}
+		return false
+
+	case .Subsequent_Sibling:
+		return _is_transitive_prev_sibling(ctx, target_idx, anchor.node_idx)
+
+	case .Column, .Deep_Vue:
+		return true
+	}
+
+	return false
+}
+
+@(private = "file", require_results)
+_is_transitive_prev_sibling :: proc(ctx: ^_Match_Ctx, start_idx: i32, wanted_idx: i32) -> bool {
+	n := len(ctx.nodes)
+	if n == 0 || start_idx < 0 || int(start_idx) >= n {
+		return false
+	}
+
+	if n <= 256 {
+		visited: [4]u64
+		queue: [256]i32 = ---
+		head := 0
+		tail := 0
+		_enqueue_prev_sibs_stack(ctx, start_idx, &visited, &queue, &tail)
+		for head < tail {
+			sib := queue[head]
+			head += 1
+			if sib == wanted_idx {
+				return true
+			}
+			_enqueue_prev_sibs_stack(ctx, sib, &visited, &queue, &tail)
+		}
+		return false
+	}
+
+	word_count := (n + 63) / 64
+	visited, v_err := make([]u64, word_count, ctx.alloc)
+	if v_err != nil {
+		ctx.oom_hit = true
+		return false
+	}
+	queue, q_err := make([dynamic]i32, 0, 16, ctx.alloc)
+	if q_err != nil {
+		ctx.oom_hit = true
+		return false
+	}
+	_enqueue_prev_sibs_dyn(ctx, start_idx, visited, &queue)
+	head := 0
+	for head < len(queue) {
+		sib := queue[head]
+		head += 1
+		if sib == wanted_idx {
+			return true
+		}
+		_enqueue_prev_sibs_dyn(ctx, sib, visited, &queue)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ascii_has_prefix_ignore_case :: #force_inline proc "contextless" (s: string, prefix: string) -> bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	return css_syntax.ascii_ieq(s[:len(prefix)], prefix)
+}
