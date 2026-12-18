@@ -21,8 +21,9 @@ export ODIN
 
 export MIMIR_CORE_DIR="packages/core"
 export MIMIR_CSS_DIR="packages/css"
+export MIMIR_CHECK_DIR="packages/check"
 export MIMIR_COLLECTION="-collection:mimir=packages/core"
-export MIMIR_COLLECTIONS="-collection:mimir=packages/core -collection:mimir_css=packages/css"
+export MIMIR_COLLECTIONS="-collection:mimir=packages/core -collection:mimir_css=packages/css -collection:mimir_check=packages/check"
 export STRICT_VET_FLAGS="-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors"
 
 read -r -a MIMIR_COLLECTIONS_ARRAY <<< "$MIMIR_COLLECTIONS"
