@@ -6,6 +6,7 @@ import "base:intrinsics"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
+import "mimir:regex"
 import sp "mimir:span"
 import "mimir:str"
 import "mimir:syntax"
@@ -582,12 +583,14 @@ parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 			!lexer.token_is_on_new_line(next) &&
 			next.kind != .Of &&
 			next.kind != .Using &&
-			(next.kind == .Tilde || next.kind == .Bang || is_after_await_or_yield(next.kind))
+			(next.kind == .Tilde || (next.kind == .Bang && !is_ts(p)) || is_after_await_or_yield(next.kind))
 		if is_unambiguous {
 			p.state.mentions_await = true
 			await_span := lexer.token_span(p.cur_tok)
 			if ctx_has_top_level(p.ctx) {
-				p.state.has_module_syntax = true
+				if p.sf == nil || p.sf.desc.module_kind == .Unambiguous {
+					p.state.has_module_syntax = true
+				}
 				error_on_script(
 					p,
 					diag.Diagnostic{
@@ -1280,6 +1283,7 @@ parse_identifier_reference :: #force_inline proc(p: ^Parser) -> ^ast.Ident_Ref {
 	name := cur_ident_str(p)
 	if intrinsics.unlikely(tok.kind == .Await) && !ctx_has_await(p.ctx) {
 		p.state.mentions_await = true
+		p.state.encountered_await_identifier = true
 	}
 	bump_any(p)
 	return alloc_node(p, ast.Ident_Ref{span = span, name = name}, .Ident_Ref)
@@ -1456,9 +1460,7 @@ parse_regexp_literal :: proc(p: ^Parser) -> ^ast.RegExp_Literal {
 			c := p.bag.items[i].code
 			if c == diag.DIAG_R_INVALID_FLAGS {
 				lit_flags += {.Has_Invalid_Flags}
-			} else if c == diag.DIAG_L_UNTERMINATED_REGEX ||
-				c == diag.DIAG_R_INVALID_PATTERN ||
-				c == diag.DIAG_R_UNCLOSED_GROUP {
+			} else if c == diag.DIAG_L_UNTERMINATED_REGEX || (u16(c) >= 4002 && u16(c) <= 4999) {
 				lit_flags += {.Has_Invalid_Pattern}
 			}
 		}
@@ -1474,6 +1476,25 @@ parse_regexp_literal :: proc(p: ^Parser) -> ^ast.RegExp_Literal {
 			"incompatible_regex_flags",
 			found = "uv",
 		)
+	}
+
+	if !p.opts.skip_regex_validation &&
+		!(.Has_Invalid_Flags in lit_flags) &&
+		!(.Has_Invalid_Pattern in lit_flags) {
+		#assert(size_of(ast.RegExp_Flags) == size_of(regex.Flags))
+		rx_res := regex.parse_pattern(
+			p.a,
+			pattern,
+			transmute(regex.Flags)flags,
+			regex.Parse_Options{
+				pattern_base_offset = span.start + 1,
+				source_id           = p.sf.id if p.sf != nil else sp.SOURCE_ID_NONE,
+			},
+			p.bag,
+		)
+		if rx_res.has_errors {
+			lit_flags += {.Has_Invalid_Pattern}
+		}
 	}
 
 	raw := cur_src(p)

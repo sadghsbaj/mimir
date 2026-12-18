@@ -9,6 +9,7 @@ import "core:testing"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
+import "mimir:lexer"
 import "mimir:source"
 import sp "mimir:span"
 import "mimir:syntax"
@@ -288,26 +289,6 @@ _is_pure_js_filename :: proc(name: string) -> bool {
 	return strings.has_suffix(name, ".js") || strings.has_suffix(name, ".mjs") || strings.has_suffix(name, ".cjs")
 }
 
-// Phase-5 deferred Unambiguous top-level-await re-parse fixtures in misc/pass/.
-@(private = "file")
-_is_phase5_unambiguous_tla_pass :: proc(name: string) -> bool {
-	if strings.has_prefix(name, "unambiguous-") {
-		return true
-	}
-	switch name {
-	case "await-using-unambiguous.js",
-	     "babel-16776-m.js",
-	     "for-await-unambiguous.js",
-	     "for-await-using-expression-before-export.js",
-	     "for-await-using-expression-top-level.js",
-	     "oxc-26742-1.js",
-	     "oxc-26742-2.js",
-	     "oxc-26742-3.js":
-		return true
-	}
-	return false
-}
-
 // =============================================================================
 // 1. Oxc `misc/pass` Pure JS Conformance Test
 // =============================================================================
@@ -338,15 +319,10 @@ test_oxc_misc_pass_pure_js :: proc(t: ^testing.T) {
 	defer arena.destroy(&a)
 
 	tested_count := 0
-	skipped_tla := 0
 	failed_count := 0
 
 	for fi in entries {
 		if fi.type != .Regular || !_is_pure_js_filename(fi.name) {
-			continue
-		}
-		if _is_phase5_unambiguous_tla_pass(fi.name) {
-			skipped_tla += 1
 			continue
 		}
 
@@ -417,15 +393,36 @@ test_oxc_misc_pass_pure_js :: proc(t: ^testing.T) {
 			} else {
 				verify_ast_invariants(t, res_omit.program, &sf, fi.name, context.allocator)
 			}
+
+			// Also verify retain_tokens=true + attach_comments=true together (critical after TLA reparse).
+			arena.reset(&a)
+			_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+			context.allocator = runtime.panic_allocator()
+			res_full := parse(&a, &sf, &bag, Parse_Options{retain_tokens = true, attach_comments = true})
+			context.allocator = prev_alloc
+			if res_full.has_errors || res_full.has_fatal_error || len(bag.items) > 0 {
+				failed_count += 1
+				testing.expectf(
+					t,
+					false,
+					"Oxc pass fixture %s (retain_tokens+attach_comments) failed: errors=%v fatal=%v diags=%d",
+					fi.name,
+					res_full.has_errors,
+					res_full.has_fatal_error,
+					len(bag.items),
+				)
+			} else {
+				_verify_tokens_monotonic(t, res_full.tokens, &sf, fi.name)
+				testing.expect_value(t, len(res_full.program.comment_table.indices), len(res_full.program.comments))
+			}
 		}
 	}
 
 	testing.expectf(
 		t,
-		tested_count >= 75,
-		"expected at least 75 Oxc misc/pass pure JS fixtures tested, got %d (skipped_tla=%d, failed=%d)",
+		tested_count == 110,
+		"expected all 110 Oxc misc/pass pure JS fixtures tested, got %d (failed=%d)",
 		tested_count,
-		skipped_tla,
 		failed_count,
 	)
 }
@@ -442,8 +439,7 @@ test_oxc_misc_fail_pure_js_parser_errors :: proc(t: ^testing.T) {
 		return
 	}
 
-	// Curated parser-level pure JS error fixtures (excluding semantic-only, regex-pattern-only,
-	// and Phase-5 unambiguous-TLA reparse fixtures).
+	// Curated parser-level pure JS error fixtures (including regex pattern and unambiguous-TLA fixtures).
 	curated_fail_files := [?]string{
 		// Cover grammar, arrows & In context
 		"arrow-block-body-in-context.js",
@@ -577,6 +573,29 @@ test_oxc_misc_fail_pure_js_parser_errors :: proc(t: ^testing.T) {
 		"semantic-for-await-in-block-in-static-block.mjs",
 		"switch-invalid-clause.js",
 		"yield-of-outside-generator.cjs",
+		// RegExp pattern validation (mimir:regex)
+		"regexp-duplicate-name-in-own-disjunction.js",
+		"regexp-duplicate-names-nested-class-strings.js",
+		"regexp-duplicate-names-separate-disjunctions.js",
+		"regexp-modifier-group-capture-count.js",
+		"regexp-unicode-class-control-digit.js",
+		"regexp-unicode-leading-zero-reference.js",
+		// Unambiguous top-level-await reparsing & retry
+		"await-arrow-parameter-before-export.js",
+		"unambiguous-await-fatal-module.js",
+		"unambiguous-await-fatal-script.js",
+		"unambiguous-await-reparse-binding.js",
+		"unambiguous-await-reparse-break-label.js",
+		"unambiguous-await-reparse-fatal.js",
+		"unambiguous-await-reparse-import-default.js",
+		"unambiguous-await-reparse-import-namespace.js",
+		"unambiguous-await-reparse-kept-errors.js",
+		"unambiguous-await-reparse-regex-export.js",
+		"unambiguous-await-retry-cover-initialized-name.js",
+		"unambiguous-await-retry-html-comment-before.js",
+		"unambiguous-await-retry-html-comment.js",
+		"unambiguous-await-retry-lexer-error.js",
+		"unambiguous-await-retry-pure.js",
 	}
 
 	a: arena.Arena
@@ -629,7 +648,224 @@ test_oxc_misc_fail_pure_js_parser_errors :: proc(t: ^testing.T) {
 		}
 	}
 
-	testing.expectf(t, tested_count >= 100, "expected >= 100 curated Oxc fail fixtures tested, got %d", tested_count)
+	testing.expectf(t, tested_count >= 145, "expected >= 145 curated Oxc fail fixtures tested, got %d", tested_count)
+}
+
+@(private = "file")
+_verify_tokens_monotonic :: proc(
+	t: ^testing.T,
+	tokens: []lexer.Token,
+	sf: ^source.Source_File,
+	label: string,
+	loc := #caller_location,
+) {
+	testing.expectf(t, len(tokens) >= 1, "[%s] retain_tokens must yield at least EOF token", label, loc = loc)
+	if len(tokens) == 0 {
+		return
+	}
+	min_off := sf.desc.base_offset
+	max_off := min_off + u32(len(sf.text))
+	prev_end := min_off
+	for tok, i in tokens {
+		testing.expectf(
+			t,
+			tok.start >= prev_end && tok.end >= tok.start && tok.end <= max_off,
+			"[%s] token[%d] (%v) span [%d,%d) not monotonic after %d (max %d)",
+			label,
+			i,
+			tok.kind,
+			tok.start,
+			tok.end,
+			prev_end,
+			max_off,
+			loc = loc,
+		)
+		prev_end = tok.end
+	}
+	testing.expectf(
+		t,
+		tokens[len(tokens) - 1].kind == .Eof,
+		"[%s] last retained token must be .Eof, got %v",
+		label,
+		tokens[len(tokens) - 1].kind,
+		loc = loc,
+	)
+}
+
+@(test)
+test_phase5_tla_regex_comments_integration :: proc(t: ^testing.T) {
+	a: arena.Arena
+	arena_err := arena.init(&a)
+	testing.expect_value(t, arena_err, runtime.Allocator_Error.None)
+	defer arena.destroy(&a)
+
+	// 1. TLA Path A: `/* @__PURE__ */ await(x);\nexport {};`
+	// Reparse under `+.Await` must turn `await(x)` into `Await_Expr`, un-apply `@__PURE__`,
+	// keep monotonic retained tokens, and attach comments cleanly.
+	{
+		arena.reset(&a)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+		src := "/* @__PURE__ */ await(x);\nexport {};"
+		sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "tla_pure.js", src, source.descriptor_js(.Unambiguous))
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		res := parse(&a, &sf, &bag, Parse_Options{retain_tokens = true, attach_comments = true})
+		context.allocator = prev_alloc
+
+		testing.expect(t, !res.has_errors, "tla_pure should parse without errors")
+		testing.expect(t, .Is_Module in res.program.flags, "tla_pure must be a Module")
+		testing.expect_value(t, len(res.program.body), 2)
+		es, is_es := res.program.body[0].(^ast.Expr_Stmt)
+		testing.expect(t, is_es && es != nil, "stmt 0 must be Expr_Stmt")
+		if is_es && es != nil {
+			_, is_await := es.expression.(^ast.Await_Expr)
+			testing.expect(t, is_await, "stmt 0 expr must be Await_Expr after TLA reparse")
+		}
+		testing.expect_value(t, len(res.program.comments), 1)
+		testing.expect_value(t, res.program.comments[0].annotation, ast.Comment_Annotation.None)
+		testing.expect_value(t, len(res.program.comment_table.indices), 1)
+		_verify_tokens_monotonic(t, res.tokens, &sf, "tla_pure")
+	}
+
+	// 2. TLA Path A with regex swallowing export: `await /x; export {}; y/u;`
+	// Must remain a Module and report a `mimir:regex` pattern error with Has_Invalid_Pattern.
+	{
+		arena.reset(&a)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+		src := "await /x; export {}; y/u;"
+		sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "tla_rx_exp.js", src, source.descriptor_js(.Unambiguous))
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		res := parse(&a, &sf, &bag, Parse_Options{retain_tokens = true, attach_comments = true})
+		context.allocator = prev_alloc
+
+		testing.expect(t, res.has_errors && !res.has_fatal_error, "tla_rx_exp must report non-fatal regex error")
+		testing.expect(t, .Is_Module in res.program.flags, "tla_rx_exp must remain Module")
+		testing.expect_value(t, len(res.program.body), 1)
+		if es, ok := res.program.body[0].(^ast.Expr_Stmt); ok && es != nil {
+			if aw, ok2 := es.expression.(^ast.Await_Expr); ok2 && aw != nil {
+				rx, is_rx := aw.argument.(^ast.RegExp_Literal)
+				testing.expect(t, is_rx && rx != nil, "await operand must be RegExp_Literal")
+				if is_rx && rx != nil {
+					testing.expect(t, .Has_Invalid_Pattern in rx.lit_flags, "regex must be marked Has_Invalid_Pattern")
+				}
+			}
+		}
+		_verify_tokens_monotonic(t, res.tokens, &sf, "tla_rx_exp")
+	}
+
+	// 3. TLA Path B (commit as Module): preserves pre-checkpoint dynamic imports, comments, and tokens.
+	{
+		arena.reset(&a)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+		src := "import('a');\nawait /x/; // c\nimport('b');\nexport {};"
+		sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "tla_pathb_mod.js", src, source.descriptor_js(.Unambiguous))
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		res := parse(&a, &sf, &bag, Parse_Options{retain_tokens = true, attach_comments = true})
+		context.allocator = prev_alloc
+
+		testing.expect(t, !res.has_errors, "tla_pathb_mod must succeed")
+		testing.expect(t, .Is_Module in res.program.flags, "tla_pathb_mod must commit as Module")
+		testing.expect_value(t, len(res.program.body), 4)
+		testing.expect_value(t, len(res.module_record.dynamic_imports), 2)
+		testing.expect_value(t, string(res.module_record.dynamic_imports[0].specifier), "a")
+		testing.expect_value(t, string(res.module_record.dynamic_imports[1].specifier), "b")
+		testing.expect_value(t, len(res.program.comments), 1)
+		trail := ast.node_comments(&res.program.comment_table, ast.node_rawptr(ast.stmt_to_node(res.program.body[1])), .Trailing)
+		testing.expect_value(t, len(trail), 1)
+		_verify_tokens_monotonic(t, res.tokens, &sf, "tla_pathb_mod")
+	}
+
+	// 4. TLA Path B (restore as Script): `/*#__PURE__*/ await(f());\nlet let = 1;`
+	// Retry as Module also fails, so exact Script parse (incl. applied @__PURE__ & tokens) must be restored!
+	{
+		arena.reset(&a)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+		src := "/*#__PURE__*/ await(f());\nlet let = 1;"
+		sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "tla_pathb_script.js", src, source.descriptor_js(.Unambiguous))
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		res := parse(&a, &sf, &bag, Parse_Options{retain_tokens = true, attach_comments = true})
+		context.allocator = prev_alloc
+
+		testing.expect(t, res.has_errors, "tla_pathb_script must report error on `let let = 1`")
+		testing.expect(t, !(.Is_Module in res.program.flags), "tla_pathb_script must restore Script goal")
+		testing.expect_value(t, len(res.program.body), 2)
+		if es, ok := res.program.body[0].(^ast.Expr_Stmt); ok && es != nil {
+			call, is_call := es.expression.(^ast.Call_Expr)
+			testing.expect(t, is_call && call != nil, "stmt 0 must be restored as Call_Expr")
+			if is_call && call != nil {
+				testing.expect(t, call.pure, "restored Call_Expr must retain pure=true")
+				lead := ast.node_comments(&res.program.comment_table, rawptr(call), .Leading)
+				testing.expect_value(t, len(lead), 1)
+			}
+		}
+		testing.expect_value(t, len(res.program.comments), 1)
+		testing.expect_value(t, res.program.comments[0].annotation, ast.Comment_Annotation.Pure)
+		_verify_tokens_monotonic(t, res.tokens, &sf, "tla_pathb_script")
+	}
+
+	// 5. HTML comments disqualify Path B Module commit (both before and after `await /x/;`).
+	for src in ([2]string{"<!-- c\nawait /x/;", "await /x/;\n--> c"}) {
+		arena.reset(&a)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+		sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "html_tla.js", src, source.descriptor_js(.Unambiguous))
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		res := parse(&a, &sf, &bag, Parse_Options{recovery_mode = .Sync_Statements})
+		context.allocator = prev_alloc
+
+		testing.expect(t, res.has_errors, "HTML comment + invalid script await must error")
+		testing.expect(t, !(.Is_Module in res.program.flags), "HTML comment must prevent Module commit")
+	}
+
+	// 6. RegExp validation default vs opt-out (`skip_regex_validation`).
+	{
+		src := "/(?<x>a|(?<x>b))/u;"
+		sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "rx_opt.js", src, source.descriptor_js(.Module))
+
+		// Default: validated via mimir:regex -> error + Has_Invalid_Pattern.
+		arena.reset(&a)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		res_def := parse(&a, &sf, &bag)
+		context.allocator = prev_alloc
+
+		testing.expect(t, res_def.has_errors, "default parse must reject duplicate group name in same disjunction")
+		testing.expect(t, len(bag.items) > 0 && bag.items[0].code == diag.DIAG_R_DUPLICATE_GROUP_NAME, "expected DIAG_R_DUPLICATE_GROUP_NAME")
+		if es, ok := res_def.program.body[0].(^ast.Expr_Stmt); ok && es != nil {
+			if rx, ok2 := es.expression.(^ast.RegExp_Literal); ok2 && rx != nil {
+				testing.expect(t, .Has_Invalid_Pattern in rx.lit_flags, "lit_flags must contain Has_Invalid_Pattern")
+			}
+		}
+
+		// Opt-out: skip_regex_validation = true -> 0 errors, Has_Invalid_Pattern not set.
+		arena.reset(&a)
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+		context.allocator = runtime.panic_allocator()
+		res_skip := parse(&a, &sf, &bag, Parse_Options{skip_regex_validation = true})
+		context.allocator = prev_alloc
+
+		testing.expect(t, !res_skip.has_errors, "skip_regex_validation=true must bypass mimir:regex")
+		if es, ok := res_skip.program.body[0].(^ast.Expr_Stmt); ok && es != nil {
+			if rx, ok2 := es.expression.(^ast.RegExp_Literal); ok2 && rx != nil {
+				testing.expect(t, !(.Has_Invalid_Pattern in rx.lit_flags), "Has_Invalid_Pattern must not be set when skipped")
+			}
+		}
+	}
 }
 
 // =============================================================================

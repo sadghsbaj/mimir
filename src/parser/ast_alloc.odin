@@ -47,6 +47,32 @@ _small_buf_spill :: proc(b: ^Small_Buf($T, $N), item: T, alloc: mem.Allocator) {
 }
 
 @(require_results)
+small_buf_len :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) -> int {
+	if intrinsics.unlikely(b.spilled) {
+		return len(b.overflow)
+	}
+	return b.len
+}
+
+small_buf_truncate :: proc(b: ^Small_Buf($T, $N), new_len: int) {
+	if b.spilled {
+		if len(b.overflow) > new_len {
+			resize(&b.overflow, new_len)
+		}
+		return
+	}
+	if b.len > new_len {
+		b.len = new_len
+	}
+}
+
+small_buf_append_slice :: proc(b: ^Small_Buf($T, $N), items: []T, alloc: mem.Allocator) {
+	for item in items {
+		small_buf_push(b, item, alloc)
+	}
+}
+
+@(require_results)
 small_buf_slice :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) -> []T {
 	if intrinsics.unlikely(b.spilled) {
 		return b.overflow[:]

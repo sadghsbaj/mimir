@@ -4,6 +4,7 @@ package parser
 
 import "mimir:ast"
 import "mimir:diag"
+import "mimir:ecmascript"
 import "mimir:lexer"
 import sp "mimir:span"
 
@@ -182,6 +183,10 @@ parse_variable_declaration :: proc(
 	for !has_fatal_error(p) {
 		d_start := cur_start(p)
 		binding := parse_binding_pattern(p)
+
+		if kind != .Var {
+			ecmascript.bound_names_of_pattern(binding, _check_lexical_let_binding, p)
+		}
 
 		if kind == .Using || kind == .Await_Using {
 			if _, is_ident := binding.(^ast.Binding_Ident); !is_ident {
@@ -495,4 +500,19 @@ parse_declaration_with_modifiers :: proc(
 	return alloc_node(p, ast.Variable_Declaration{
 		span = sp.empty_at(p.prev_token_end),
 	}, .Variable_Declaration)
+}
+
+@(private = "file")
+_check_lexical_let_binding :: proc(ident: ^ast.Binding_Ident, user_data: rawptr) {
+	if ident == nil || ident.name != "let" {
+		return
+	}
+	p := (^Parser)(user_data)
+	_ = error_at(
+		p,
+		diag.DIAG_P_UNEXPECTED_IDENTIFIER,
+		ident.span,
+		"let_in_lexical_declaration",
+		found = "let",
+	)
 }

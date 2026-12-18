@@ -993,3 +993,74 @@ test_comments_synthetic_ts_this_param_and_oxc_export_decorators :: proc(t: ^test
 	testing.expect_value(t, len(exp_lead), 1)
 	testing.expect_value(t, exp_lead[0], u32(0))
 }
+
+@(test)
+test_comments_parse_option_attach_comments :: proc(t: ^testing.T) {
+	a: arena.Arena
+	arena_err := arena.init(&a)
+	testing.expect_value(t, arena_err, runtime.Allocator_Error.None)
+	defer arena.destroy(&a)
+
+	src := "// lead\nfoo(); // trail\n/* before bar */ bar();"
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "auto.mjs", src, source.descriptor_js(.Module))
+	testing.expect(t, sf_err == nil, "from_string ok")
+
+	// 1. attach_comments = false (default) leaves prog.comment_table empty while preserving prog.comments.
+	{
+		arena.reset(&a)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		res := parse(&a, &sf, &bag, Parse_Options{attach_comments = false})
+		context.allocator = prev_alloc
+
+		testing.expect(t, !res.has_errors, "parse without attach_comments should succeed")
+		testing.expect_value(t, len(res.program.comments), 3)
+		testing.expect_value(t, len(res.program.comment_table.entries), 0)
+		testing.expect_value(t, len(res.program.comment_table.indices), 0)
+	}
+
+	// 2. attach_comments = true populates prog.comment_table automatically inside parse().
+	{
+		arena.reset(&a)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		res := parse(&a, &sf, &bag, Parse_Options{attach_comments = true})
+		context.allocator = prev_alloc
+
+		testing.expect(t, !res.has_errors, "parse with attach_comments should succeed")
+		expected := []_Expected_Attachment{
+			{"// lead", .Leading, .Expr_Stmt, "foo();"},
+			{"// trail", .Trailing, .Expr_Stmt, "foo();"},
+			{"/* before bar */", .Leading, .Expr_Stmt, "bar();"},
+		}
+		_verify_table_invariants(t, &a, &sf, res.program, expected)
+	}
+
+	// 3. Fail_Fast fatal error with attach_comments = true attaches collected comments as Dangling on empty Program.
+	{
+		arena.reset(&a)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+
+		bad_src := "/* kept */ function ("
+		bad_sf, bad_err := source.from_string(sp.SOURCE_ID_FIRST, "bad.mjs", bad_src, source.descriptor_js(.Module))
+		testing.expect(t, bad_err == nil, "from_string ok")
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		res := parse(&a, &bad_sf, &bag, Parse_Options{attach_comments = true, recovery_mode = .Fail_Fast})
+		context.allocator = prev_alloc
+
+		testing.expect(t, res.has_fatal_error, "expected fatal error")
+		testing.expect_value(t, len(res.program.comments), 1)
+		dangling := ast.node_comments(&res.program.comment_table, rawptr(res.program), .Dangling)
+		testing.expect_value(t, len(dangling), 1)
+		testing.expect_value(t, dangling[0], u32(0))
+	}
+}

@@ -23,12 +23,13 @@ Recovery_Mode :: enum u8 {
 }
 
 // Parser configuration; zero value {} is the canonical default (parens preserved,
-// module record built, fail-fast recovery, token retention and comment attachment off).
+// module record built, regex literals validated, fail-fast recovery, token retention and comment attachment off).
 Parse_Options :: struct {
 	omit_parens:                   bool,
 	retain_tokens:                 bool,
 	attach_comments:               bool,
 	skip_module_record:            bool,
+	skip_regex_validation:         bool,
 	allow_return_outside_function: bool,
 	allow_v8_intrinsics:           bool,
 	recovery_mode:                 Recovery_Mode,
@@ -140,6 +141,10 @@ parse :: proc(
 			diag.bag_push(p.bag, p.fatal_diag)
 		}
 		empty_prog := _alloc_empty_program(a, sf, p.base_offset)
+		if opts.attach_comments {
+			empty_prog.comments = to_ast_comments(&p)
+			attach_program_comments(a, sf, empty_prog)
+		}
 		return Parse_Result{
 			program               = empty_prog,
 			has_module_record     = false,
@@ -175,6 +180,9 @@ parse :: proc(
 	prog.directives = directives
 	prog.body = body
 	prog.comments = comments
+	if opts.attach_comments {
+		attach_program_comments(a, sf, prog)
+	}
 
 	return Parse_Result{
 		program               = prog,

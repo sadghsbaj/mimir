@@ -544,6 +544,8 @@ _parse_named_import_specifiers :: proc(
 						expected = "as",
 						found = token_display_name(p, tok),
 					)
+				} else if tok.kind == .Await && !ctx_has_await(p.ctx) {
+					p.state.encountered_await_identifier = true
 				}
 				imported := alloc_node(p, ast.Ident_Name{
 					span  = name_span,

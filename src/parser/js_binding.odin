@@ -83,6 +83,7 @@ parse_binding_identifier :: proc(p: ^Parser) -> ^ast.Binding_Ident {
 
 	if tok.kind == .Await && !ctx_has_await(p.ctx) {
 		p.state.mentions_await = true
+		p.state.encountered_await_identifier = true
 	}
 
 	name := cur_ident_str(p)
@@ -653,6 +654,7 @@ _parse_binding_property :: proc(p: ^Parser) -> ^ast.Binding_Property {
 			}
 			if key_tok.kind == .Await && !ctx_has_await(p.ctx) {
 				p.state.mentions_await = true
+				p.state.encountered_await_identifier = true
 			}
 			binding := alloc_node(p, ast.Binding_Ident{span = key_span, name = key_name}, .Binding_Ident)
 			val: ast.Binding_Pattern = binding

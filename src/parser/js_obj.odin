@@ -297,6 +297,7 @@ _parse_object_property :: proc(p: ^Parser) -> ast.Object_Property_Kind {
 			}
 			if key_tok.kind == .Await && !ctx_has_await(p.ctx) {
 				p.state.mentions_await = true
+				p.state.encountered_await_identifier = true
 			}
 
 			val_ref := alloc_node(

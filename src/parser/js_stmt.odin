@@ -29,13 +29,13 @@ last_diag_idx :: #force_inline proc "contextless" (p: ^Parser) -> u32 {
 }
 
 // Upgrade an Unambiguous top-level parse to ES Module semantics (enabling top-level await).
-mark_top_level_module_syntax :: proc "contextless" (p: ^Parser) {
+mark_top_level_module_syntax :: proc(p: ^Parser) {
 	if p.sf != nil && (p.sf.desc.module_kind == .Script || p.sf.desc.module_kind == .CommonJS) {
 		return
 	}
 	p.state.has_module_syntax = true
 	if ctx_has_top_level(p.ctx) && p.sf != nil && p.sf.desc.module_kind == .Unambiguous {
-		p.ctx += {.Await}
+		set_await_context(p, true)
 	}
 }
 
@@ -58,12 +58,29 @@ parse_directives_and_statements :: proc(
 	small_buf_init(&dirs)
 	stmts: Small_Buf(ast.Stmt, 8) = ---
 	small_buf_init(&stmts)
+	track_await_reparse := is_top_level && p.sf != nil && p.sf.desc.module_kind == .Unambiguous
 	stmt_ctx := Statement_Context.Program if is_top_level else Statement_Context.Statement_List
 	expecting_directives := true
 
 	for !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		if !is_top_level && at(p, .R_Curly) {
 			break
+		}
+
+		have_cp := false
+		stmt_cp: Statement_Checkpoint
+		if track_await_reparse {
+			if p.state.has_module_syntax {
+				track_await_reparse = false
+				set_await_context(p, true)
+				if len(p.state.statement_checkpoints) > 0 {
+					break
+				}
+			} else {
+				p.state.encountered_await_identifier = false
+				stmt_cp = statement_checkpoint(p, small_buf_len(&stmts))
+				have_cp = true
+			}
 		}
 
 		state_clear_parenthesized_targets_from(&p.state, 0)
@@ -92,25 +109,43 @@ parse_directives_and_statements :: proc(
 					span       = span,
 					expression = expr,
 				}, .Expr_Stmt)
+				if have_cp {
+					stmt_cp.has_await_identifier = p.state.encountered_await_identifier
+					if stmt_cp.has_await_identifier || len(p.state.statement_checkpoints) > 0 {
+						_, _ = append(&p.state.statement_checkpoints, stmt_cp)
+					}
+				}
 				small_buf_push(&stmts, ast.Stmt(expr_stmt), p.alloc)
 			}
 		} else {
 			expecting_directives = false
 			stmt := parse_statement_list_item(p, stmt_ctx)
+			defer_ambient := false
+			if have_cp {
+				stmt_cp.has_await_identifier = p.state.encountered_await_identifier
+				if stmt_cp.has_await_identifier || len(p.state.statement_checkpoints) > 0 {
+					_, _ = append(&p.state.statement_checkpoints, stmt_cp)
+					defer_ambient = true
+				}
+			}
 			if is_ts(p) {
 				if p.state.in_ts_namespace_body {
 					check_namespace_body_statement(p, stmt)
 				}
-				if ctx_has_ambient(p.ctx) {
+				if ctx_has_ambient(p.ctx) && !defer_ambient {
 					check_ambient_statement(p, stmt)
 				}
 			}
 			small_buf_push(&stmts, stmt, p.alloc)
 		}
 
-		if _check_no_progress(p, before_start, before_kind, before_diag_len, !is_top_level, &stmts) {
+		if check_no_progress(p, before_start, before_kind, before_diag_len, !is_top_level, &stmts) {
 			break
 		}
+	}
+
+	if is_top_level && len(p.state.statement_checkpoints) > 0 {
+		finish_top_level_statements(p, &stmts)
 	}
 
 	return small_buf_finish(p, &dirs), small_buf_finish(p, &stmts)
@@ -368,7 +403,7 @@ parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
 		stmt := parse_statement_list_item(p, .Statement_List)
 		small_buf_push(&stmts, stmt, p.alloc)
 
-		if _check_no_progress(p, before_start, before_kind, before_diag_len, true, &stmts) {
+		if check_no_progress(p, before_start, before_kind, before_diag_len, true, &stmts) {
 			break
 		}
 	}
@@ -1161,7 +1196,7 @@ _parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
 			stmt := parse_statement_list_item(p, .Statement_List)
 			small_buf_push(&consequent, stmt, p.alloc)
 
-			if _check_no_progress(p, before_start, before_kind, before_diag_len, true, &consequent) {
+			if check_no_progress(p, before_start, before_kind, before_diag_len, true, &consequent) {
 				break
 			}
 		}
@@ -1284,6 +1319,9 @@ _parse_debugger_statement :: proc(p: ^Parser) -> ^ast.Debugger_Stmt {
 @(private = "file", require_results)
 _parse_label_identifier :: proc(p: ^Parser) -> ^ast.Label_Ident {
 	if is_identifier_reference(p, cur_kind(p)) {
+		if cur_kind(p) == .Await && !ctx_has_await(p.ctx) {
+			p.state.encountered_await_identifier = true
+		}
 		span := lexer.token_span(p.cur_tok)
 		name := cur_ident_str(p)
 		bump_any(p)
@@ -1329,8 +1367,8 @@ _enclose_stmt_slice :: proc "contextless" (base: sp.Span, stmts: []ast.Stmt) -> 
 
 // Guarantee forward progress in statement loops (prevents infinite loops on malformed input).
 // Returns true iff the enclosing statement loop should terminate immediately.
-@(private = "file", require_results)
-_check_no_progress :: proc(
+@(require_results)
+check_no_progress :: proc(
 	p: ^Parser,
 	before_start: u32,
 	before_kind: lexer.Token_Kind,

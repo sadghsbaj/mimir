@@ -52,8 +52,10 @@ Parser_State :: struct {
 	parenthesized_targets:      [dynamic]Parenthesized_Target,
 	deferred_script_errors:     [dynamic]diag.Diagnostic,
 	deferred_module_errors:     [dynamic]diag.Diagnostic,
-	has_module_syntax:          bool,
-	not_parenthesized_arrow:    map[u32]struct{},
+	has_module_syntax:            bool,
+	encountered_await_identifier: bool,
+	statement_checkpoints:        [dynamic]Statement_Checkpoint,
+	not_parenthesized_arrow:      map[u32]struct{},
 	type_argument_depth:        u32,
 	type_argument_lookahead:    ^Type_Argument_Lookahead,
 	in_ts_namespace_body:       bool,
@@ -70,6 +72,7 @@ state_init :: proc "contextless" (s: ^Parser_State, alloc: mem.Allocator) {
 	s.parenthesized_targets.allocator = alloc
 	s.deferred_script_errors.allocator = alloc
 	s.deferred_module_errors.allocator = alloc
+	s.statement_checkpoints.allocator = alloc
 	s.not_parenthesized_arrow.allocator = alloc
 }
 
