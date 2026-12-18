@@ -1,0 +1,1011 @@
+package binder
+
+import "core:log"
+import "core:mem"
+import "core:os"
+import "core:testing"
+import "mimir:arena"
+import "mimir:ast"
+import "mimir:diag"
+import "mimir:parser"
+import "mimir:source"
+import sp "mimir:span"
+import "mimir:str"
+import "mimir:syntax"
+
+// =============================================================================
+// Test Helpers
+// =============================================================================
+
+@(private = "file")
+Test_File :: struct {
+	sf:   ^source.Source_File,
+	prog: ^ast.Program,
+	id:   File_Id,
+}
+
+@(private = "file")
+parse_and_add :: proc(
+	t: ^testing.T,
+	pb: ^Program_Binder,
+	parse_arena: ^arena.Arena,
+	src_id: sp.Source_Id,
+	path: string,
+	code: string,
+	desc: source.Source_Descriptor,
+) -> Test_File {
+	sf_val, s_err := source.from_string(src_id, path, code, desc)
+	testing.expect(t, s_err == nil, "source.from_string failed")
+	sf, a_err := arena.alloc_clone(parse_arena, sf_val)
+	testing.expect(t, a_err == nil && sf != nil, "alloc_clone Source_File failed")
+
+	pbag: diag.Diag_Bag
+	b_err := diag.bag_init(&pbag, {}, context.allocator)
+	testing.expect(t, b_err == nil, "bag_init failed")
+	defer diag.bag_destroy(&pbag)
+
+	pr := parser.parse(parse_arena, sf, &pbag)
+	testing.expect(t, pr.program != nil, "parser returned nil program")
+	testing.expect(t, !pr.has_fatal_error, "parser hit fatal error")
+
+	fid, f_err := program_binder_add_file(pb, sf, pr.program)
+	testing.expect(t, f_err == nil, "program_binder_add_file failed")
+	return Test_File{sf = sf, prog = pr.program, id = fid}
+}
+
+@(private = "file")
+find_ident_ref_nodes :: proc(f: ^File_Bind_Result, name: string, out: ^[dynamic]syntax.Node_Id) {
+	for n, idx in f.nodes {
+		if ir, ok := n.(^ast.Ident_Ref); ok && ir != nil && ir.name == name {
+			append(out, syntax.Node_Id(idx))
+		}
+	}
+}
+
+@(private = "file")
+has_diag_code :: proc(bag: ^diag.Diag_Bag, code: diag.Diag_Code) -> bool {
+	for d in bag.items {
+		if d.code == code {
+			return true
+		}
+	}
+	return false
+}
+
+// =============================================================================
+// 1. Data Layout & Symbol Table Tests
+// =============================================================================
+
+@(test)
+test_layout_and_sentinels :: proc(t: ^testing.T) {
+	testing.expect_value(t, size_of(Flow_Node), 16)
+	testing.expect_value(t, size_of(Node_Ref), 8)
+	testing.expect_value(t, size_of(Check_Symbol_Flags), 4)
+	testing.expect_value(t, size_of(Flow_Flags), 2)
+	testing.expect_value(t, u32(SYMBOL_ID_NONE), u32(0))
+	testing.expect_value(t, u32(FLOW_ID_NONE), u32(0))
+	testing.expect_value(t, u32(SCOPE_ID_NONE), u32(0))
+	testing.expect_value(t, u32(SYMBOL_TABLE_ID_NONE), u32(0))
+	testing.expect_value(t, u32(FILE_ID_NONE), max(u32))
+
+	packed := flow_pack_switch_clause_range(2, 5)
+	fn := Flow_Node{flags = {.Switch_Clause}, edge_count = packed}
+	s, e := flow_switch_clause_range(fn)
+	testing.expect_value(t, s, u16(2))
+	testing.expect_value(t, e, u16(5))
+}
+
+@(test)
+test_symbol_table_small_and_hashed :: proc(t: ^testing.T) {
+	pool: Symbol_Table_Pool
+	err := symbol_table_pool_init(&pool, context.allocator, 4)
+	testing.expect(t, err == nil, "pool init")
+	defer symbol_table_pool_destroy(&pool)
+
+	tid, a_err := symbol_table_pool_alloc(&pool)
+	testing.expect(t, a_err == nil && tid != SYMBOL_TABLE_ID_NONE, "alloc table")
+
+	// Insert 200 entries to exercise small-table linear mode -> Fibonacci hash promotion -> rehash.
+	for i in 1 ..= 200 {
+		set_err := symbol_table_pool_set(&pool, tid, str.Atom(i), Symbol_Id(i * 10))
+		testing.expect(t, set_err == nil, "set entry")
+	}
+
+	// Overwrite a few keys and verify deterministic insertion order is preserved.
+	testing.expect(t, symbol_table_pool_set(&pool, tid, str.Atom(5), Symbol_Id(999)) == nil, "overwrite 5")
+	testing.expect(t, symbol_table_pool_set(&pool, tid, str.Atom(150), Symbol_Id(888)) == nil, "overwrite 150")
+
+	sym5, ok5 := symbol_table_pool_get(&pool, tid, str.Atom(5))
+	testing.expect(t, ok5, "found 5")
+	testing.expect_value(t, sym5, Symbol_Id(999))
+
+	sym150, ok150 := symbol_table_pool_get(&pool, tid, str.Atom(150))
+	testing.expect(t, ok150, "found 150")
+	testing.expect_value(t, sym150, Symbol_Id(888))
+
+	_, ok_miss := symbol_table_pool_get(&pool, tid, str.Atom(9999))
+	testing.expect(t, !ok_miss, "miss returns false")
+
+	entries := symbol_table_pool_entries(&pool, tid)
+	testing.expect_value(t, len(entries), 200)
+	for i in 0 ..< 200 {
+		testing.expect_value(t, entries[i].key, str.Atom(i + 1))
+	}
+}
+
+// =============================================================================
+// 2. Parent Links, Node Tables, Destructuring, Param Props & `as const`
+// =============================================================================
+
+@(test)
+test_parents_destructuring_param_props_and_as_const :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	code := `
+		interface Base { id: number; }
+		interface Derived extends Base { tag: string; }
+		class Impl implements Derived {
+			static count: number = 0;
+			#secret: string = "hidden";
+			secret: number = 42;
+			constructor(public id: number, private readonly tag: string) {}
+			get label(): string { return this.tag; }
+			set label(v: string) {}
+		}
+		const obj = { a: 1, b: [2, 3, 4] } as const;
+		const lit = <const>[1, 2];
+		const { a, b: [c = 10, ...d] } = obj;
+	`
+
+	tf := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "sample.ts", code, source.descriptor_ts(.Script))
+	testing.expect(t, program_binder_link(&pb) == nil, "link")
+	testing.expect_value(t, bag.error_count, u32(0))
+
+	f := get_file(&pb, tf.id)
+	testing.expect(t, f != nil, "file present")
+	testing.expect_value(t, f.parents[tf.prog.id], syntax.NODE_ID_NONE)
+
+	// Verify parent chain integrity for every populated node.
+	bound_count := 0
+	for n, idx in f.nodes {
+		if n == nil {
+			continue
+		}
+		bound_count += 1
+		if syntax.Node_Id(idx) == tf.prog.id {
+			continue
+		}
+		cur := syntax.Node_Id(idx)
+		steps := 0
+		for cur != tf.prog.id && steps < 128 {
+			cur = f.parents[cur]
+			testing.expect(t, cur != syntax.NODE_ID_NONE, "non-root node must reach Program")
+			steps += 1
+		}
+		testing.expect_value(t, cur, tf.prog.id)
+	}
+	testing.expect(t, bound_count > 30, "expected substantial AST nodes bound")
+
+	// Verify destructured bindings point to their exact Binding_Ident nodes.
+	for name in ([?]string{"a", "c", "d"}) {
+		atom, ok := str.interner_lookup(&pb.interner, name)
+		testing.expect(t, ok, "destructured name interned")
+		sym_id := resolve_name(&pb, tf.id, tf.prog.id, atom, SYMBOL_VALUE_MASK)
+		testing.expect(t, sym_id != SYMBOL_ID_NONE, "destructured symbol resolved")
+		sym := get_symbol(&pb, sym_id)
+		testing.expect(t, sym != nil && sym.value_declaration.node != syntax.NODE_ID_NONE, "value_declaration set")
+		_, is_bi := f.nodes[sym.value_declaration.node].(^ast.Binding_Ident)
+		testing.expect(t, is_bi, "destructuring binding must point to exact Binding_Ident node")
+	}
+
+	// Verify class Impl members vs static exports vs private field #secret.
+	impl_atom, _ := str.interner_lookup(&pb.interner, "Impl")
+	impl_id := resolve_name(&pb, tf.id, tf.prog.id, impl_atom, SYMBOL_VALUE_MASK)
+	impl_sym := get_symbol(&pb, impl_id)
+	testing.expect(t, impl_sym != nil && .Class in impl_sym.flags, "Impl class symbol")
+
+	// Parameter properties `id` (public) and `tag` (private readonly) on instance members.
+	id_atom, _ := str.interner_lookup(&pb.interner, "id")
+	id_mem, ok_id := symbol_table_pool_get(&pb.tables, impl_sym.members, id_atom)
+	testing.expect(t, ok_id, "constructor public param property id")
+	testing.expect(t, {.Property, .Public} <= get_symbol(&pb, id_mem).flags, "id flags")
+
+	tag_atom, _ := str.interner_lookup(&pb.interner, "tag")
+	tag_mem, ok_tag := symbol_table_pool_get(&pb.tables, impl_sym.members, tag_atom)
+	testing.expect(t, ok_tag, "constructor private readonly param property tag")
+	testing.expect(t, {.Property, .Private, .Readonly} <= get_symbol(&pb, tag_mem).flags, "tag flags")
+
+	// Getter + setter merged on `label`.
+	lbl_atom, _ := str.interner_lookup(&pb.interner, "label")
+	lbl_mem, ok_lbl := symbol_table_pool_get(&pb.tables, impl_sym.members, lbl_atom)
+	testing.expect(t, ok_lbl, "label accessor present")
+	testing.expect(t, {.Get_Accessor, .Set_Accessor} <= get_symbol(&pb, lbl_mem).flags, "get+set merged")
+
+	// Private `#secret` and public `secret` do not collide.
+	priv_atom, _ := str.interner_lookup(&pb.interner, "#secret")
+	pub_atom, _ := str.interner_lookup(&pb.interner, "secret")
+	priv_id, ok_priv := symbol_table_pool_get(&pb.tables, impl_sym.members, priv_atom)
+	pub_id, ok_pub := symbol_table_pool_get(&pb.tables, impl_sym.members, pub_atom)
+	testing.expect(t, ok_priv && ok_pub && priv_id != pub_id, "#secret and secret are distinct members")
+
+	// Static `count` lives in `exports`, not `members`.
+	cnt_atom, _ := str.interner_lookup(&pb.interner, "count")
+	_, in_exp := symbol_table_pool_get(&pb.tables, impl_sym.exports, cnt_atom)
+	_, in_mem := symbol_table_pool_get(&pb.tables, impl_sym.members, cnt_atom)
+	testing.expect(t, in_exp && !in_mem, "static member is in exports only")
+}
+
+// =============================================================================
+// 3. Control Flow Graph Topology Tests
+// =============================================================================
+
+@(test)
+test_flow_if_else_unreachable_and_narrowing :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, nil, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	code := `
+		function bothReturn(x: string | number) {
+			if (typeof x === "string") {
+				return x;
+			} else {
+				return x;
+			}
+			const dead = x;
+		}
+		function oneReturns(y: string | null) {
+			if (!y) {
+				throw new Error("bad");
+			}
+			return y;
+		}
+	`
+	tf := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "flow_if.ts", code, source.descriptor_ts(.Script))
+	f := get_file(&pb, tf.id)
+
+	x_refs := make([dynamic]syntax.Node_Id, 0, 4, context.allocator)
+	defer delete(x_refs)
+	find_ident_ref_nodes(f, "x", &x_refs)
+	// x appears in: typeof x, return x (then), return x (else), const dead = x.
+	testing.expect_value(t, len(x_refs), 4)
+
+	then_flow := f.flow_nodes[f.node_flow[x_refs[1]]]
+	else_flow := f.flow_nodes[f.node_flow[x_refs[2]]]
+	dead_flow := f.flow_nodes[f.node_flow[x_refs[3]]]
+	testing.expect(t, .True_Condition in then_flow.flags, "then branch has True_Condition")
+	testing.expect(t, .False_Condition in else_flow.flags, "else branch has False_Condition")
+	testing.expect(t, .Unreachable in dead_flow.flags, "post if/else where both return is Unreachable")
+
+	y_refs := make([dynamic]syntax.Node_Id, 0, 4, context.allocator)
+	defer delete(y_refs)
+	find_ident_ref_nodes(f, "y", &y_refs)
+	// y appears in: !y, return y.
+	testing.expect_value(t, len(y_refs), 2)
+	// `!y` swaps polarity: throwing branch is False_Condition(y), surviving branch is True_Condition(y)!
+	after_guard := f.flow_nodes[f.node_flow[y_refs[1]]]
+	testing.expect(t, .True_Condition in after_guard.flags, "after `if (!y) throw`, y has True_Condition")
+}
+
+@(test)
+test_flow_switch_loops_logical_conditional_try_assignments_calls :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, nil, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	code := `
+		function testSwitch(k: "a" | "b" | "c") {
+			switch (k) {
+				case "a":
+				case "b":
+					use(k);
+					break;
+				default:
+					use(k);
+			}
+			use(k);
+		}
+		function testLoops(n: number) {
+			while (n > 0) {
+				n--;
+			}
+			for (let i = 0; i < n; i++) {
+				if (i === 2) continue;
+				if (i === 5) break;
+			}
+		}
+		function testLogical(a: string | null, b: string | null, c: string | null) {
+			const r1 = a && b;
+			const r2 = a || b;
+			const r3 = a ?? c;
+			const r4 = a ? b : c;
+		}
+		function testTry(v: number) {
+			try {
+				v = 1;
+			} catch (e) {
+				use(v);
+			} finally {
+				use(v);
+			}
+			use(v);
+		}
+		function testSeqAssignAndCall(x: string | number, arr: number[]) {
+			x = 1;
+			f(x);
+			x = "a";
+			g(x);
+			assertFn(x);
+			h(x);
+			arr.push(1);
+			arr[0] = 2;
+			use(arr);
+		}
+	`
+	tf := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "flow_all.ts", code, source.descriptor_ts(.Script))
+	f := get_file(&pb, tf.id)
+
+	// 1. Switch clauses: case "a": case "b": grouped range [0, 2)
+	found_grouped_switch := false
+	for fn in f.flow_nodes {
+		if .Switch_Clause in fn.flags {
+			cs, ce := flow_switch_clause_range(fn)
+			if cs == 0 && ce == 2 {
+				found_grouped_switch = true
+			}
+		}
+	}
+	testing.expect(t, found_grouped_switch, "empty fallthrough cases 'a'+'b' grouped into [0, 2) Switch_Clause")
+
+	// 2. Loops: verify Loop_Label nodes exist with >= 2 edges (entry + backedge) in CSR flow_edges.
+	loop_labels_with_backedge := 0
+	for fn in f.flow_nodes {
+		if .Loop_Label in fn.flags {
+			edges := flow_node_edges(fn, f.flow_edges)
+			if len(edges) >= 2 {
+				loop_labels_with_backedge += 1
+			}
+		}
+	}
+	testing.expect(t, loop_labels_with_backedge >= 2, "while and for Loop_Labels have entry + backedge")
+
+	// 3. Logical && / || / ?? and Conditional ? : short-circuit polarity.
+	b_refs := make([dynamic]syntax.Node_Id, 0, 8, context.allocator)
+	defer delete(b_refs)
+	find_ident_ref_nodes(f, "b", &b_refs)
+	// b appears in: `a && b`, `a || b`, `a ? b : c`
+	testing.expect_value(t, len(b_refs), 3)
+	testing.expect(t, .True_Condition in f.flow_nodes[f.node_flow[b_refs[0]]].flags, "RHS of && has True_Condition")
+	testing.expect(t, .False_Condition in f.flow_nodes[f.node_flow[b_refs[1]]].flags, "RHS of || has False_Condition")
+	testing.expect(t, .True_Condition in f.flow_nodes[f.node_flow[b_refs[2]]].flags, "consequent of ?: has True_Condition")
+
+	c_refs := make([dynamic]syntax.Node_Id, 0, 8, context.allocator)
+	defer delete(c_refs)
+	find_ident_ref_nodes(f, "c", &c_refs)
+	// c appears in: `a ?? c`, `a ? b : c`
+	testing.expect_value(t, len(c_refs), 2)
+	testing.expect(t, .False_Condition in f.flow_nodes[f.node_flow[c_refs[0]]].flags, "RHS of ?? has False_Condition")
+	testing.expect(t, .False_Condition in f.flow_nodes[f.node_flow[c_refs[1]]].flags, "alternate of ?: has False_Condition")
+
+	// 4. Try / catch / finally: post-finally flow is Reduce_Label.
+	v_refs := make([dynamic]syntax.Node_Id, 0, 8, context.allocator)
+	defer delete(v_refs)
+	find_ident_ref_nodes(f, "v", &v_refs)
+	// v appears in: `v = 1`, `catch { use(v) }`, `finally { use(v) }`, post-try `use(v)`.
+	testing.expect_value(t, len(v_refs), 4)
+	testing.expect(t, .Branch_Label in f.flow_nodes[f.node_flow[v_refs[1]]].flags, "catch joins pre-try + mutation")
+	testing.expect(t, .Reduce_Label in f.flow_nodes[f.node_flow[v_refs[3]]].flags, "post-finally uses Reduce_Label")
+
+	// 5. Sequential assignments & assertion Call flow node.
+	x_refs := make([dynamic]syntax.Node_Id, 0, 8, context.allocator)
+	defer delete(x_refs)
+	find_ident_ref_nodes(f, "x", &x_refs)
+	// x appears in: `x = 1`, `f(x)`, `x = "a"`, `g(x)`, `assertFn(x)`, `h(x)`
+	testing.expect_value(t, len(x_refs), 6)
+	fx_flow := f.node_flow[x_refs[1]]
+	gx_flow := f.node_flow[x_refs[3]]
+	hx_flow := f.node_flow[x_refs[5]]
+	testing.expect(t, fx_flow != gx_flow, "f(x) and g(x) have distinct Flow_Ids after reassignment")
+	testing.expect(t, .Assignment in f.flow_nodes[fx_flow].flags, "f(x) follows Assignment")
+	testing.expect(t, .Assignment in f.flow_nodes[gx_flow].flags, "g(x) follows Assignment")
+	testing.expect(t, .Call in f.flow_nodes[hx_flow].flags, "h(x) follows Call flow node from assertFn(x)")
+
+	// 6. Array_Mutation flow nodes for arr.push(1) and arr[0] = 2.
+	arr_mut_count := 0
+	for fn in f.flow_nodes {
+		if .Array_Mutation in fn.flags {
+			arr_mut_count += 1
+		}
+	}
+	testing.expect_value(t, arr_mut_count, 2)
+}
+
+// =============================================================================
+// 4. Value vs Type vs Namespace Meaning & Declaration Merging
+// =============================================================================
+
+@(test)
+test_meaning_resolution_and_merging :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	code := `
+		const T = 1;
+		type T = string;
+		function shadowTest() {
+			type T = number;
+			const v = T;
+			let ty: T;
+		}
+
+		interface MergedIface { a: number; }
+		interface MergedIface { b: string; }
+
+		class ClsWithIface { x: number; }
+		interface ClsWithIface { y: string; }
+
+		function fnWithNs() {}
+		namespace fnWithNs { export const tag = "ok"; }
+
+		namespace NsMerge { export const a = 1; }
+		namespace NsMerge { export const b = 2; }
+
+		enum Color { Red = 0 }
+		enum Color { Blue = 1 }
+
+		function overloaded(x: number): number;
+		function overloaded(x: string): string;
+		function overloaded(x: any): any { return x; }
+
+		type Unwrap<U> = U extends Array<infer Item> ? Item : U;
+		type Mapped<Obj> = { [K in keyof Obj]: Obj[K] };
+	`
+
+	tf := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "merge.ts", code, source.descriptor_ts(.Script))
+	testing.expect(t, program_binder_link(&pb) == nil, "link")
+	testing.expect_value(t, bag.error_count, u32(0))
+
+	f := get_file(&pb, tf.id)
+
+	// Same-scope const T + type T merged into one symbol with both Value and Type flags.
+	t_atom, _ := str.interner_lookup(&pb.interner, "T")
+	top_t := resolve_name(&pb, tf.id, tf.prog.id, t_atom, SYMBOL_ALL_MASK)
+	testing.expect(t, top_t != SYMBOL_ID_NONE, "top T found")
+	testing.expect(t, {.Block_Scoped_Variable, .Type_Alias} <= get_symbol(&pb, top_t).flags, "top T has value + type")
+
+	// Inside shadowTest(), inner `type T = number` shadows type meaning ONLY; value meaning still sees outer `const T = 1`!
+	t_refs := make([dynamic]syntax.Node_Id, 0, 4, context.allocator)
+	defer delete(t_refs)
+	find_ident_ref_nodes(f, "T", &t_refs)
+	testing.expect_value(t, len(t_refs), 2)
+	val_sym := resolve_name(&pb, tf.id, t_refs[0], t_atom, SYMBOL_VALUE_MASK)
+	typ_sym := resolve_name(&pb, tf.id, t_refs[1], t_atom, SYMBOL_TYPE_MASK)
+	testing.expect_value(t, val_sym, top_t)
+	testing.expect(t, typ_sym != SYMBOL_ID_NONE && typ_sym != top_t, "type position resolves to inner type T")
+
+	// Merged interface has both members `a` and `b` and 2 declarations.
+	mi_atom, _ := str.interner_lookup(&pb.interner, "MergedIface")
+	mi_sym := get_symbol(&pb, resolve_name(&pb, tf.id, tf.prog.id, mi_atom, SYMBOL_TYPE_MASK))
+	testing.expect(t, mi_sym != nil, "MergedIface")
+	testing.expect_value(t, len(mi_sym.declarations), 2)
+	testing.expect_value(t, len(symbol_table_pool_entries(&pb.tables, mi_sym.members)), 2)
+
+	// Class + Interface merged.
+	ci_atom, _ := str.interner_lookup(&pb.interner, "ClsWithIface")
+	ci_sym := get_symbol(&pb, resolve_name(&pb, tf.id, tf.prog.id, ci_atom, SYMBOL_ALL_MASK))
+	testing.expect(t, ci_sym != nil && {.Class, .Interface} <= ci_sym.flags, "class + interface")
+	testing.expect_value(t, len(symbol_table_pool_entries(&pb.tables, ci_sym.members)), 2)
+
+	// Function + Namespace merged.
+	fn_atom, _ := str.interner_lookup(&pb.interner, "fnWithNs")
+	fn_sym := get_symbol(&pb, resolve_name(&pb, tf.id, tf.prog.id, fn_atom, SYMBOL_ALL_MASK))
+	testing.expect(t, fn_sym != nil && {.Function, .Value_Module} <= fn_sym.flags, "function + namespace")
+
+	// Namespace + Namespace exports merged.
+	ns_atom, _ := str.interner_lookup(&pb.interner, "NsMerge")
+	ns_sym := get_symbol(&pb, resolve_name(&pb, tf.id, tf.prog.id, ns_atom, SYMBOL_NAMESPACE_MASK))
+	testing.expect(t, ns_sym != nil, "NsMerge")
+	testing.expect_value(t, len(symbol_table_pool_entries(&pb.tables, ns_sym.exports)), 2)
+
+	// Enum + Enum exports merged.
+	en_atom, _ := str.interner_lookup(&pb.interner, "Color")
+	en_sym := get_symbol(&pb, resolve_name(&pb, tf.id, tf.prog.id, en_atom, SYMBOL_VALUE_MASK))
+	testing.expect(t, en_sym != nil, "Color enum")
+	testing.expect_value(t, len(symbol_table_pool_entries(&pb.tables, en_sym.exports)), 2)
+
+	// Function overloads merged (3 declarations, value_declaration points to implementation).
+	ov_atom, _ := str.interner_lookup(&pb.interner, "overloaded")
+	ov_sym := get_symbol(&pb, resolve_name(&pb, tf.id, tf.prog.id, ov_atom, SYMBOL_VALUE_MASK))
+	testing.expect(t, ov_sym != nil, "overloaded")
+	testing.expect_value(t, len(ov_sym.declarations), 3)
+	impl_fn, is_fn := f.nodes[ov_sym.value_declaration.node].(^ast.Function_Node)
+	testing.expect(t, is_fn && impl_fn != nil && impl_fn.body != nil, "value_declaration prefers implementation")
+
+	// `infer Item` resolves inside conditional type true branch; `K` resolves inside mapped type.
+	item_refs := make([dynamic]syntax.Node_Id, 0, 2, context.allocator)
+	defer delete(item_refs)
+	find_ident_ref_nodes(f, "Item", &item_refs)
+	testing.expect_value(t, len(item_refs), 1)
+	item_atom, _ := str.interner_lookup(&pb.interner, "Item")
+	testing.expect(t, resolve_name(&pb, tf.id, item_refs[0], item_atom, SYMBOL_TYPE_MASK) != SYMBOL_ID_NONE, "infer Item resolved")
+
+	k_refs := make([dynamic]syntax.Node_Id, 0, 2, context.allocator)
+	defer delete(k_refs)
+	find_ident_ref_nodes(f, "K", &k_refs)
+	testing.expect_value(t, len(k_refs), 1)
+	k_atom, _ := str.interner_lookup(&pb.interner, "K")
+	testing.expect(t, resolve_name(&pb, tf.id, k_refs[0], k_atom, SYMBOL_TYPE_MASK) != SYMBOL_ID_NONE, "mapped K resolved")
+}
+
+@(test)
+test_duplicate_identifier_diagnostics :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	code := `
+		let x = 1;
+		let x = 2;
+		type A = 1;
+		type A = 2;
+		const Foo = 1;
+		class Foo {}
+	`
+	_ = parse_and_add(t, &pb, &pa, sp.Source_Id(1), "dups.ts", code, source.descriptor_ts(.Script))
+	testing.expect(t, program_binder_link(&pb) == nil, "link")
+
+	testing.expect_value(t, bag.error_count, u32(3))
+	for d in bag.items {
+		testing.expect_value(t, d.code, diag.DIAG_T_DUPLICATE_IDENTIFIER)
+		testing.expect(t, len(d.labels) == 1 && d.labels[0].kind == .Prev_Decl, "duplicate diag has Prev_Decl label")
+	}
+}
+
+// =============================================================================
+// 5. Cross-File Merging, Import/Export Linking, Augmentations & Cycles
+// =============================================================================
+
+@(test)
+test_multi_file_linking_aliases_augmentations_and_cycles :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	// Cross-file script merging (`Box` across 2 scripts).
+	f_g1 := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "g1.d.ts", `interface Box { a: number; }`, source.descriptor_dts(.Script))
+	f_g2 := parse_and_add(t, &pb, &pa, sp.Source_Id(2), "g2.d.ts", `interface Box { b: string; }`, source.descriptor_dts(.Script))
+	_ = f_g1
+	_ = f_g2
+
+	// Physical modules: base -> mid -> consumer, plus augmentation, global augmentation, CJS export=, and ambient module.
+	f_base := parse_and_add(t, &pb, &pa, sp.Source_Id(3), "base.ts", `
+		export const alpha = 1;
+		const hidden = 2;
+		export { hidden as beta };
+		export default function mainFn() {}
+		export interface TargetMod { x: number; }
+	`, source.descriptor_ts(.Module))
+
+	f_mid := parse_and_add(t, &pb, &pa, sp.Source_Id(4), "mid.ts", `
+		export * from "./base";
+		export * as baseNs from "./base";
+	`, source.descriptor_ts(.Module))
+
+	f_cjs := parse_and_add(t, &pb, &pa, sp.Source_Id(5), "cjs.ts", `
+		function cjsTool() {}
+		export = cjsTool;
+	`, source.descriptor_ts(.Module))
+
+	f_aug := parse_and_add(t, &pb, &pa, sp.Source_Id(6), "aug.ts", `
+		import "./base";
+		declare module "./base" {
+			export function augmented(): void;
+		}
+		declare global {
+			interface Box { c: boolean; }
+		}
+	`, source.descriptor_ts(.Module))
+
+	f_amb := parse_and_add(t, &pb, &pa, sp.Source_Id(7), "ambient.d.ts", `
+		declare module "virtual-pkg" {
+			export const version: string;
+		}
+	`, source.descriptor_dts(.Script))
+	_ = f_amb
+
+	f_consumer := parse_and_add(t, &pb, &pa, sp.Source_Id(8), "consumer.ts", `
+		import defFn, { alpha as a1, beta, augmented } from "./mid";
+		import { baseNs } from "./mid";
+		import * as wholeBase from "./base";
+		import cjs = require("./cjs");
+		import { version } from "virtual-pkg";
+		namespace Outer { export namespace Inner { export const val = 42; } }
+		import ValAlias = Outer.Inner.val;
+	`, source.descriptor_ts(.Module))
+
+	// Circular re-export cycle safety.
+	f_cyc1 := parse_and_add(t, &pb, &pa, sp.Source_Id(9), "cyc1.ts", `export { loop } from "./cyc2";`, source.descriptor_ts(.Module))
+	f_cyc2 := parse_and_add(t, &pb, &pa, sp.Source_Id(10), "cyc2.ts", `export { loop } from "./cyc1";`, source.descriptor_ts(.Module))
+
+	// Ambiguous export * vs diamond export *.
+	f_amb_a := parse_and_add(t, &pb, &pa, sp.Source_Id(11), "amb_a.ts", `export const dup = 1; export * from "./base";`, source.descriptor_ts(.Module))
+	f_amb_b := parse_and_add(t, &pb, &pa, sp.Source_Id(12), "amb_b.ts", `export const dup = 2; export * from "./base";`, source.descriptor_ts(.Module))
+	f_amb_c := parse_and_add(t, &pb, &pa, sp.Source_Id(13), "amb_c.ts", `export * from "./amb_a"; export * from "./amb_b";`, source.descriptor_ts(.Module))
+
+	testing.expect(t, program_binder_set_module_edge(&pb, f_mid.id, "./base", f_base.id) == nil, "edge mid->base")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_aug.id, "./base", f_base.id) == nil, "edge aug->base")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_consumer.id, "./mid", f_mid.id) == nil, "edge consumer->mid")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_consumer.id, "./base", f_base.id) == nil, "edge consumer->base")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_consumer.id, "./cjs", f_cjs.id) == nil, "edge consumer->cjs")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_cyc1.id, "./cyc2", f_cyc2.id) == nil, "edge cyc1->cyc2")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_cyc2.id, "./cyc1", f_cyc1.id) == nil, "edge cyc2->cyc1")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_amb_a.id, "./base", f_base.id) == nil, "edge amb_a->base")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_amb_b.id, "./base", f_base.id) == nil, "edge amb_b->base")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_amb_c.id, "./amb_a", f_amb_a.id) == nil, "edge amb_c->amb_a")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_amb_c.id, "./amb_b", f_amb_b.id) == nil, "edge amb_c->amb_b")
+
+	testing.expect(t, program_binder_link(&pb) == nil, "link")
+	testing.expect_value(t, bag.error_count, u32(0))
+
+	// 1. Cross-file `Box` merged across g1.d.ts + g2.d.ts + `declare global` in aug.ts -> 3 members (a, b, c)!
+	box_atom, _ := str.interner_lookup(&pb.interner, "Box")
+	box_id := resolve_name(&pb, f_consumer.id, f_consumer.prog.id, box_atom, SYMBOL_TYPE_MASK)
+	box_sym := get_symbol(&pb, box_id)
+	testing.expect(t, box_sym != nil, "Box global merged")
+	testing.expect_value(t, len(box_sym.declarations), 3)
+	testing.expect_value(t, len(symbol_table_pool_entries(&pb.tables, box_sym.members)), 3)
+
+	// 2. Named import through `export *` chain (`a1` -> `base.alpha`).
+	a1_atom, _ := str.interner_lookup(&pb.interner, "a1")
+	a1_alias := resolve_name(&pb, f_consumer.id, f_consumer.prog.id, a1_atom, SYMBOL_VALUE_MASK)
+	a1_target, a1_ok := resolve_alias(&pb, a1_alias)
+	testing.expect(t, a1_ok && a1_target != SYMBOL_ID_NONE, "a1 resolved")
+	testing.expect_value(t, str.interner_str(&pb.interner, get_symbol(&pb, a1_target).name), "alpha")
+
+	// 3. Local re-export (`beta` -> `base.hidden`).
+	beta_atom, _ := str.interner_lookup(&pb.interner, "beta")
+	beta_alias := resolve_name(&pb, f_consumer.id, f_consumer.prog.id, beta_atom, SYMBOL_VALUE_MASK)
+	beta_target, beta_ok := resolve_alias(&pb, beta_alias)
+	testing.expect(t, beta_ok && beta_target != SYMBOL_ID_NONE, "beta resolved")
+	testing.expect_value(t, str.interner_str(&pb.interner, get_symbol(&pb, beta_target).name), "hidden")
+
+	// 4. Default import does NOT flow through `export *` (per ES spec), so `defFn` from `./mid` fails cleanly.
+	def_atom, _ := str.interner_lookup(&pb.interner, "defFn")
+	def_alias := resolve_name(&pb, f_consumer.id, f_consumer.prog.id, def_atom, SYMBOL_VALUE_MASK)
+	_, def_ok := resolve_alias(&pb, def_alias)
+	testing.expect(t, !def_ok, "export * must not re-export default")
+
+	// 5. Augmented export `augmented` merged into `./base` and visible through `./mid`'s `export *`!
+	aug_atom, _ := str.interner_lookup(&pb.interner, "augmented")
+	aug_alias := resolve_name(&pb, f_consumer.id, f_consumer.prog.id, aug_atom, SYMBOL_VALUE_MASK)
+	aug_target, aug_ok := resolve_alias(&pb, aug_alias)
+	testing.expect(t, aug_ok && aug_target != SYMBOL_ID_NONE, "module augmentation resolved")
+	testing.expect(t, .Function in get_symbol(&pb, aug_target).flags, "augmented is Function")
+
+	// 6. Namespace import & `export * as baseNs` resolve to `base.module_symbol`.
+	wb_atom, _ := str.interner_lookup(&pb.interner, "wholeBase")
+	wb_target, wb_ok := resolve_alias(&pb, resolve_name(&pb, f_consumer.id, f_consumer.prog.id, wb_atom, SYMBOL_ALL_MASK))
+	testing.expect(t, wb_ok && wb_target == get_file(&pb, f_base.id).module_symbol, "import * as wholeBase")
+
+	bns_atom, _ := str.interner_lookup(&pb.interner, "baseNs")
+	bns_target, bns_ok := resolve_alias(&pb, resolve_name(&pb, f_consumer.id, f_consumer.prog.id, bns_atom, SYMBOL_ALL_MASK))
+	testing.expect(t, bns_ok && bns_target == get_file(&pb, f_base.id).module_symbol, "export * as baseNs")
+
+	// 7. `import cjs = require("./cjs")` resolves through `export = cjsTool` to `cjsTool`!
+	cjs_atom, _ := str.interner_lookup(&pb.interner, "cjs")
+	cjs_target, cjs_ok := resolve_alias(&pb, resolve_name(&pb, f_consumer.id, f_consumer.prog.id, cjs_atom, SYMBOL_ALL_MASK))
+	testing.expect(t, cjs_ok && cjs_target != SYMBOL_ID_NONE, "require + export= resolved")
+	testing.expect_value(t, str.interner_str(&pb.interner, get_symbol(&pb, cjs_target).name), "cjsTool")
+
+	// 8. Ambient module `import { version } from "virtual-pkg"`.
+	ver_atom, _ := str.interner_lookup(&pb.interner, "version")
+	ver_target, ver_ok := resolve_alias(&pb, resolve_name(&pb, f_consumer.id, f_consumer.prog.id, ver_atom, SYMBOL_VALUE_MASK))
+	testing.expect(t, ver_ok && ver_target != SYMBOL_ID_NONE, "ambient module export resolved")
+	testing.expect_value(t, str.interner_str(&pb.interner, get_symbol(&pb, ver_target).name), "version")
+
+	// 9. Entity import-equals `import ValAlias = Outer.Inner.val`.
+	va_atom, _ := str.interner_lookup(&pb.interner, "ValAlias")
+	va_target, va_ok := resolve_alias(&pb, resolve_name(&pb, f_consumer.id, f_consumer.prog.id, va_atom, SYMBOL_VALUE_MASK))
+	testing.expect(t, va_ok && va_target != SYMBOL_ID_NONE, "entity import equals resolved")
+	testing.expect_value(t, str.interner_str(&pb.interner, get_symbol(&pb, va_target).name), "val")
+
+	// 10. Circular re-export terminates safely without crashing.
+	loop_atom, _ := str.interner_lookup(&pb.interner, "loop")
+	cyc_sym, cyc_amb := resolve_module_export(&pb, f_cyc1.id, loop_atom)
+	testing.expect(t, !cyc_amb && cyc_sym != SYMBOL_ID_NONE, "cyc1 has direct alias 'loop'")
+	_, cyc_ok := resolve_alias(&pb, cyc_sym)
+	testing.expect(t, !cyc_ok, "circular re-export returns false cleanly")
+
+	// 11. Diamond `export *` (`alpha` from base via both amb_a and amb_b) is NOT ambiguous.
+	alpha_atom, _ := str.interner_lookup(&pb.interner, "alpha")
+	diam_sym, diam_amb := resolve_module_export(&pb, f_amb_c.id, alpha_atom)
+	testing.expect(t, !diam_amb && diam_sym != SYMBOL_ID_NONE, "diamond export * is unambiguous")
+
+	// 12. Conflicting `export *` (`dup` from amb_a vs amb_b) IS ambiguous and emits DIAG_T_AMBIGUOUS_EXPORT_STAR!
+	dup_atom, _ := str.interner_lookup(&pb.interner, "dup")
+	dup_sym, dup_amb := resolve_module_export(&pb, f_amb_c.id, dup_atom)
+	testing.expect(t, dup_amb && dup_sym == SYMBOL_ID_NONE, "conflicting export * is ambiguous")
+	testing.expect(t, has_diag_code(&bag, diag.DIAG_T_AMBIGUOUS_EXPORT_STAR), "emitted DIAG_T_AMBIGUOUS_EXPORT_STAR")
+}
+
+// =============================================================================
+// 6. Real-World TypeScript Lib & Compiler Stress Test
+// =============================================================================
+
+@(private = "file")
+find_ts_ref_root :: proc() -> (string, bool) {
+	candidates := [?]string{
+		"references/typescript/src",
+		"/home/Schaefer/lab/fast-lint/references/typescript/src",
+	}
+	for c in candidates {
+		if os.exists(c) {
+			return c, true
+		}
+	}
+	return "", false
+}
+
+@(test)
+test_real_world_typescript_libs_and_types :: proc(t: ^testing.T) {
+	ref_root, found := find_ts_ref_root()
+	if !found {
+		log.info("references/typescript/src not found on disk; skipping real-world stress test")
+		return
+	}
+
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa, arena.Arena_Options{mode = .Growing_VM, reserve_size = 4 * mem.Megabyte}) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	rel_files := [?]string{
+		"lib/es5.d.ts",
+		"lib/es2015.core.d.ts",
+		"lib/es2015.promise.d.ts",
+		"lib/es2015.iterable.d.ts",
+		"lib/es2016.array.include.d.ts",
+		"compiler/types.ts",
+	}
+
+	loaded_sfs := make([dynamic]source.Source_File, 0, len(rel_files), context.allocator)
+	defer {
+		for &sf in loaded_sfs {
+			source.destroy(&sf)
+		}
+		delete(loaded_sfs)
+	}
+
+	pbag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&pbag, {}, context.allocator) == nil, "pbag")
+	defer diag.bag_destroy(&pbag)
+
+	for rel, idx in rel_files {
+		full_path := _join_path(ref_root, rel, context.allocator)
+		defer delete(full_path, context.allocator)
+		if !os.exists(full_path) {
+			continue
+		}
+		sf, load_err := source.load_file(sp.Source_Id(idx + 1), full_path, context.allocator)
+		testing.expect(t, load_err == nil, "load real TS file")
+		append(&loaded_sfs, sf)
+	}
+
+	for &sf in loaded_sfs {
+		diag.bag_reset(&pbag)
+		pr := parser.parse(&pa, &sf, &pbag)
+		testing.expect(t, pr.program != nil && !pr.has_fatal_error, "parse real TS file")
+		_, add_err := program_binder_add_file(&pb, &sf, pr.program)
+		testing.expect(t, add_err == nil, "bind real TS file")
+	}
+
+	testing.expect(t, program_binder_link(&pb) == nil, "link real TS libs")
+	if bag.error_count > 0 {
+		for d in bag.items {
+			log.errorf("unexpected real-world diag: code=%v tag=%s found=%s", d.code, d.tag, d.found)
+		}
+	}
+	testing.expect_value(t, bag.error_count, u32(0))
+
+	// Verify core global symbols merged cleanly across lib.*.d.ts files!
+	for name in ([?]string{"Array", "Object", "Promise", "String", "Number", "Iterable"}) {
+		atom, ok := str.interner_lookup(&pb.interner, name)
+		testing.expect(t, ok, "core global interned")
+		sym_id, g_ok := symbol_table_pool_get(&pb.tables, pb.globals, atom)
+		testing.expect(t, g_ok && sym_id != SYMBOL_ID_NONE, "core global present in pb.globals")
+		canon := get_canonical_symbol(&pb, sym_id)
+		sym := get_symbol(&pb, canon)
+		testing.expect(t, sym != nil && .Interface in sym.flags, "core global has Interface flag")
+	}
+
+	// Verify `Array` merged declarations from es5.d.ts + es2015.core.d.ts + es2015.iterable.d.ts + es2016.array.include.d.ts!
+	arr_atom, _ := str.interner_lookup(&pb.interner, "Array")
+	arr_id, _ := symbol_table_pool_get(&pb.tables, pb.globals, arr_atom)
+	arr_sym := get_symbol(&pb, get_canonical_symbol(&pb, arr_id))
+	testing.expect(t, len(arr_sym.declarations) >= 4, "Array merged across >= 4 lib files")
+
+	// Check members from distinct lib files live in the same merged Array.members table:
+	// `push` (es5), `find` (es2015.core), `includes` (es2016.array.include).
+	for member_name in ([?]string{"push", "find", "includes"}) {
+		m_atom, m_ok := str.interner_lookup(&pb.interner, member_name)
+		testing.expect(t, m_ok, "Array member interned")
+		_, has_m := symbol_table_pool_get(&pb.tables, arr_sym.members, m_atom)
+		testing.expect(t, has_m, "Array merged member present")
+	}
+}
+
+@(test)
+test_edge_cases_hoisting_labels_type_only_and_shorthand_ambient :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	f_mod := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "mod.ts", `
+		export interface MyType { k: number; }
+		const defVal = 123;
+		export default defVal;
+	`, source.descriptor_ts(.Module))
+
+	f_shorthand := parse_and_add(t, &pb, &pa, sp.Source_Id(2), "assets.d.ts", `
+		declare module "*.svg";
+	`, source.descriptor_dts(.Script))
+	_ = f_shorthand
+
+	f_main := parse_and_add(t, &pb, &pa, sp.Source_Id(3), "main.ts", `
+		import type { MyType } from "./mod";
+		import defImport from "./mod";
+		import svg from "logo.svg";
+
+		function hoistAndLoops(items: string[], cond: boolean) {
+			if (cond) {
+				var hoisted = 1;
+			}
+			const r = hoisted;
+
+			outer: for (const it of items) {
+				do {
+					if (it === "skip") continue outer;
+					if (it === "stop") break outer;
+				} while (cond);
+			}
+
+			let m: string | null = null;
+			m ??= "fallback";
+			const afterNullish = m;
+
+			try {
+				return r;
+			} finally {
+				use(afterNullish);
+			}
+			const deadAfterTry = r;
+		}
+
+		type InlineObj = { readonly a: number; b?: string; (x: number): boolean };
+	`, source.descriptor_ts(.Module))
+
+	testing.expect(t, program_binder_set_module_edge(&pb, f_main.id, "./mod", f_mod.id) == nil, "edge main->mod")
+	testing.expect(t, program_binder_link(&pb) == nil, "link")
+	testing.expect_value(t, bag.error_count, u32(0))
+
+	fm := get_file(&pb, f_main.id)
+
+	// 1. `import type { MyType }` matches SYMBOL_TYPE_MASK and NOT SYMBOL_VALUE_MASK.
+	mt_atom, _ := str.interner_lookup(&pb.interner, "MyType")
+	mt_type := resolve_name(&pb, f_main.id, f_main.prog.id, mt_atom, SYMBOL_TYPE_MASK)
+	mt_val := resolve_name(&pb, f_main.id, f_main.prog.id, mt_atom, SYMBOL_VALUE_MASK)
+	testing.expect(t, mt_type != SYMBOL_ID_NONE, "type-only import resolves in type meaning")
+	testing.expect_value(t, mt_val, SYMBOL_ID_NONE)
+	testing.expect(t, get_symbol(&pb, mt_type).is_type_only_alias, "is_type_only_alias set")
+	mt_target, mt_ok := resolve_alias(&pb, mt_type)
+	testing.expect(t, mt_ok && .Interface in get_symbol(&pb, mt_target).flags, "type-only import resolves to interface")
+
+	// 2. `export default defVal` (ident expr) resolves to `defVal`.
+	di_atom, _ := str.interner_lookup(&pb.interner, "defImport")
+	di_target, di_ok := resolve_alias(&pb, resolve_name(&pb, f_main.id, f_main.prog.id, di_atom, SYMBOL_VALUE_MASK))
+	testing.expect(t, di_ok && di_target != SYMBOL_ID_NONE, "default ident export resolved")
+	testing.expect_value(t, str.interner_str(&pb.interner, get_symbol(&pb, di_target).name), "defVal")
+
+	// 3. Shorthand ambient module `declare module "*.svg";` registered cleanly.
+	testing.expect(t, get_ambient_module(&pb, "*.svg") != SYMBOL_ID_NONE, "shorthand ambient module registered")
+
+	// 4. `var hoisted` hoisted out of `if` block into enclosing function scope.
+	h_refs := make([dynamic]syntax.Node_Id, 0, 2, context.allocator)
+	defer delete(h_refs)
+	find_ident_ref_nodes(fm, "hoisted", &h_refs)
+	testing.expect_value(t, len(h_refs), 1)
+	h_atom, _ := str.interner_lookup(&pb.interner, "hoisted")
+	h_sym := resolve_name(&pb, f_main.id, h_refs[0], h_atom, SYMBOL_VALUE_MASK)
+	testing.expect(t, h_sym != SYMBOL_ID_NONE && .Function_Scoped_Variable in get_symbol(&pb, h_sym).flags, "var hoisted to function scope")
+
+	// 5. Code after `try { return r; } finally { ... }` is Unreachable.
+	r_refs := make([dynamic]syntax.Node_Id, 0, 4, context.allocator)
+	defer delete(r_refs)
+	find_ident_ref_nodes(fm, "r", &r_refs)
+	testing.expect_value(t, len(r_refs), 2)
+	testing.expect(t, .Unreachable in fm.flow_nodes[fm.node_flow[r_refs[1]]].flags, "post try-return-finally is Unreachable")
+
+	// 6. `Ts_Type_Literal` members bound (`a` readonly, `b` optional).
+	found_type_lit := false
+	for n, idx in fm.nodes {
+		if tl, ok := n.(^ast.Ts_Type_Literal); ok && tl != nil {
+			tl_sym := get_symbol(&pb, fm.node_symbol[idx])
+			testing.expect(t, tl_sym != nil && .Type_Literal in tl_sym.flags, "Ts_Type_Literal symbol")
+			a_atom, _ := str.interner_lookup(&pb.interner, "a")
+			b_atom, _ := str.interner_lookup(&pb.interner, "b")
+			a_id, ok_a := symbol_table_pool_get(&pb.tables, tl_sym.members, a_atom)
+			b_id, ok_b := symbol_table_pool_get(&pb.tables, tl_sym.members, b_atom)
+			testing.expect(t, ok_a && .Readonly in get_symbol(&pb, a_id).flags, "type literal readonly prop a")
+			testing.expect(t, ok_b && .Optional in get_symbol(&pb, b_id).flags, "type literal optional prop b")
+			found_type_lit = true
+		}
+	}
+	testing.expect(t, found_type_lit, "found Ts_Type_Literal")
+}
+
+@(private = "file")
+_join_path :: proc(a, b: string, allocator: mem.Allocator) -> string {
+	buf, _ := make([]u8, len(a) + 1 + len(b), allocator)
+	copy(buf, a)
+	buf[len(a)] = '/'
+	copy(buf[len(a) + 1:], b)
+	return string(buf)
+}

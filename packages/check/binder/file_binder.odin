@@ -1,0 +1,4014 @@
+#+vet explicit-allocators
+package binder
+
+import "core:mem"
+import "core:strings"
+import "mimir:arena"
+import "mimir:ast"
+import "mimir:diag"
+import "mimir:source"
+import sp "mimir:span"
+import "mimir:str"
+import "mimir:syntax"
+
+// Ambient module declaration or module augmentation (`declare module "spec" { ... }`).
+Ambient_Module_Entry :: struct {
+	specifier:       string,
+	symbol_id:       Symbol_Id,
+	node_id:         syntax.Node_Id,
+	is_augmentation: bool,
+}
+
+// Re-export star entry (`export * from "spec"`).
+Star_Export_Entry :: struct {
+	specifier:    string,
+	span:         sp.Span,
+	node_id:      syntax.Node_Id,
+	is_type_only: bool,
+}
+
+// Complete single-file binder output indexed directly by parser-assigned syntax.Node_Id.
+File_Bind_Result :: struct {
+	file_id:              File_Id,
+	sf:                   ^source.Source_File,
+	program:              ^ast.Program,
+	is_external_module:   bool,
+	is_declaration_file:  bool,
+
+	// Flat Node_Id-indexed arrays (length = program.node_count + 1, O(1) lookup).
+	nodes:                []ast.Ast_Node,
+	parents:              []syntax.Node_Id,
+	node_symbol:          []Symbol_Id,
+	node_flow:            []Flow_Id,
+	node_locals:          []Symbol_Table_Id,
+
+	// Immutable finalized Control Flow Graph.
+	flow_nodes:           []Flow_Node,
+	flow_edges:           []Flow_Id,
+	reduce_labels:        []Flow_Reduce_Data,
+
+	// Module / Ambient / Global metadata.
+	module_symbol:        Symbol_Id,
+	ambient_modules:      []Ambient_Module_Entry,
+	global_augmentations: []Symbol_Id,
+	star_exports:         []Star_Export_Entry,
+	export_assignment:    Symbol_Id,
+}
+
+@(private = "file")
+File_Binder :: struct {
+	pb:                 ^Program_Binder,
+	alloc:              mem.Allocator, // pb.arena allocator
+	file_id:            File_Id,
+	sf:                 ^source.Source_File,
+	program:            ^ast.Program,
+	is_external_module: bool,
+	is_declaration_file: bool,
+
+	// Flat node tables (length = node_count + 1).
+	nodes:              []ast.Ast_Node,
+	parents:            []syntax.Node_Id,
+	node_symbol:        []Symbol_Id,
+	node_flow:          []Flow_Id,
+	node_locals:        []Symbol_Table_Id,
+
+	// Active scope & container state.
+	var_container:      syntax.Node_Id,
+	block_container:    syntax.Node_Id,
+	container_sym:      Symbol_Id,
+	class_sym:          Symbol_Id,
+	in_constructor:     bool,
+	in_ambient:         bool,
+	in_export_context:  bool,
+	in_type_query:      bool,
+	in_for_in_or_of:    bool,
+	in_assign_pattern:  bool,
+	export_next_decl:   bool,
+	export_next_type:   bool,
+	conditional_node:   syntax.Node_Id,
+
+	// Collected file-level module metadata.
+	module_symbol:        Symbol_Id,
+	ambient_modules:      [dynamic]Ambient_Module_Entry,
+	global_augmentations: [dynamic]Symbol_Id,
+	star_exports:         [dynamic]Star_Export_Entry,
+	export_assignment:    Symbol_Id,
+
+	// Embedded Control Flow Graph builder.
+	fb:                 Flow_Builder,
+	oom:                bool,
+}
+
+// Single-pass bind of a parsed ast.Program within pb, producing File_Bind_Result.
+@(private = "package", require_results)
+bind_file :: proc(
+	pb: ^Program_Binder,
+	file_id: File_Id,
+	sf: ^source.Source_File,
+	program: ^ast.Program,
+) -> (File_Bind_Result, mem.Allocator_Error) {
+	if program == nil {
+		return File_Bind_Result{
+			file_id = file_id,
+			sf      = sf,
+			program = nil,
+		}, nil
+	}
+
+	out_alloc := arena.allocator(&pb.arena)
+	scratch_alloc := pb.heap_alloc
+
+	table_len := int(program.node_count) + 1
+	if table_len < 1 {
+		table_len = 1
+	}
+
+	nodes, n_err := make([]ast.Ast_Node, table_len, out_alloc)
+	if n_err != nil {
+		return {}, n_err
+	}
+	parents, p_err := make([]syntax.Node_Id, table_len, out_alloc)
+	if p_err != nil {
+		return {}, p_err
+	}
+	for i in 0 ..< table_len {
+		parents[i] = syntax.NODE_ID_NONE
+	}
+	node_symbol, ns_err := make([]Symbol_Id, table_len, out_alloc)
+	if ns_err != nil {
+		return {}, ns_err
+	}
+	node_flow, nf_err := make([]Flow_Id, table_len, out_alloc)
+	if nf_err != nil {
+		return {}, nf_err
+	}
+	node_locals, nl_err := make([]Symbol_Table_Id, table_len, out_alloc)
+	if nl_err != nil {
+		return {}, nl_err
+	}
+
+	desc := sf.desc if sf != nil else program.source_desc
+	is_dts := source.descriptor_is_dts(desc)
+	is_ext := _detect_external_module(program, desc)
+
+	b := File_Binder{
+		pb                  = pb,
+		alloc               = out_alloc,
+		file_id             = file_id,
+		sf                  = sf,
+		program             = program,
+		is_external_module  = is_ext,
+		is_declaration_file = is_dts,
+		nodes               = nodes,
+		parents             = parents,
+		node_symbol         = node_symbol,
+		node_flow           = node_flow,
+		node_locals         = node_locals,
+		var_container       = program.id,
+		block_container     = program.id,
+		in_ambient          = is_dts,
+		conditional_node    = syntax.NODE_ID_NONE,
+	}
+
+	if fb_err := flow_builder_init(&b.fb, scratch_alloc, max(int(program.node_count) / 4, 32)); fb_err != nil {
+		return {}, fb_err
+	}
+	defer flow_builder_destroy(&b.fb)
+
+	am_list, am_err := make([dynamic]Ambient_Module_Entry, 0, 2, out_alloc)
+	if am_err != nil {
+		return {}, am_err
+	}
+	ga_list, ga_err := make([dynamic]Symbol_Id, 0, 2, out_alloc)
+	if ga_err != nil {
+		return {}, ga_err
+	}
+	se_list, se_err := make([dynamic]Star_Export_Entry, 0, 2, out_alloc)
+	if se_err != nil {
+		return {}, se_err
+	}
+	b.ambient_modules = am_list
+	b.global_augmentations = ga_list
+	b.star_exports = se_list
+
+	// Register Program root node.
+	_record_node(&b, program.id, program, syntax.NODE_ID_NONE)
+	_ensure_locals(&b, program.id)
+
+	if is_ext {
+		mod_name_str := sf.path if (sf != nil && len(sf.path) > 0) else ""
+		mod_atom := _intern_copy(&b, mod_name_str)
+		mod_flags := Check_Symbol_Flags{.Value_Module}
+		if is_dts {
+			mod_flags += {.Ambient}
+		}
+		mod_sym := _new_symbol(&b, mod_atom, mod_flags, SYMBOL_ID_NONE, Node_Ref{file = file_id, node = program.id})
+		_ = _ensure_exports(&b, mod_sym)
+		b.module_symbol = mod_sym
+		b.container_sym = mod_sym
+		_set_node_symbol(&b, program.id, mod_sym)
+		b.in_export_context = is_dts && !_stmts_have_export_decls(program.body)
+	}
+
+	// Start top-level program CFG.
+	b.fb.current_flow = flow_create_start(&b.fb, program.id)
+
+	if program.hashbang != nil {
+		_record_node(&b, program.hashbang.id, program.hashbang, program.id)
+	}
+	for d in program.directives {
+		_bind_directive(&b, d, program.id)
+	}
+
+	_bind_stmt_list(&b, program.body, program.id)
+
+	flow_nodes, flow_edges, reduce_labels, fin_err := flow_builder_finish(&b.fb, out_alloc)
+	if fin_err != nil {
+		return {}, fin_err
+	}
+	if b.oom {
+		return {}, .Out_Of_Memory
+	}
+
+	return File_Bind_Result{
+		file_id              = file_id,
+		sf                   = sf,
+		program              = program,
+		is_external_module   = is_ext,
+		is_declaration_file  = is_dts,
+		nodes                = b.nodes,
+		parents              = b.parents,
+		node_symbol          = b.node_symbol,
+		node_flow            = b.node_flow,
+		node_locals          = b.node_locals,
+		flow_nodes           = flow_nodes,
+		flow_edges           = flow_edges,
+		reduce_labels        = reduce_labels,
+		module_symbol        = b.module_symbol,
+		ambient_modules      = b.ambient_modules[:],
+		global_augmentations = b.global_augmentations[:],
+		star_exports         = b.star_exports[:],
+		export_assignment    = b.export_assignment,
+	}, nil
+}
+
+// =============================================================================
+// Core Node / Scope / Symbol Helpers
+// =============================================================================
+
+@(private = "file")
+_record_node :: #force_inline proc "contextless" (
+	b: ^File_Binder,
+	id: syntax.Node_Id,
+	node: ast.Ast_Node,
+	parent_id: syntax.Node_Id,
+) {
+	if id == syntax.NODE_ID_NONE || int(id) >= len(b.nodes) {
+		return
+	}
+	b.nodes[id] = node
+	b.parents[id] = parent_id
+}
+
+@(private = "file")
+_set_node_symbol :: #force_inline proc "contextless" (b: ^File_Binder, id: syntax.Node_Id, sym: Symbol_Id) {
+	if id == syntax.NODE_ID_NONE || int(id) >= len(b.node_symbol) {
+		return
+	}
+	b.node_symbol[id] = sym
+}
+
+@(private = "file")
+_set_node_flow :: #force_inline proc "contextless" (b: ^File_Binder, id: syntax.Node_Id, flow: Flow_Id) {
+	if id == syntax.NODE_ID_NONE || int(id) >= len(b.node_flow) {
+		return
+	}
+	b.node_flow[id] = flow
+}
+
+@(private = "file")
+_intern_copy :: proc(b: ^File_Binder, s: string) -> str.Atom {
+	atom, err := str.interner_intern_copy(&b.pb.interner, s)
+	if err != nil {
+		b.oom = true
+		return str.ATOM_EMPTY
+	}
+	return atom
+}
+
+@(private = "file")
+_intern_private :: proc(b: ^File_Binder, name: string) -> str.Atom {
+	buf: [256]u8 = ---
+	if len(name) + 1 <= len(buf) {
+		buf[0] = '#'
+		copy(buf[1:], name)
+		return _intern_copy(b, string(buf[:len(name) + 1]))
+	}
+	joined, err := strings.concatenate({"#", name}, b.alloc)
+	if err != nil {
+		b.oom = true
+		return str.ATOM_EMPTY
+	}
+	return _intern_copy(b, joined)
+}
+
+@(private = "file")
+_ensure_locals :: proc(b: ^File_Binder, node_id: syntax.Node_Id) -> Symbol_Table_Id {
+	if node_id == syntax.NODE_ID_NONE || int(node_id) >= len(b.node_locals) {
+		return SYMBOL_TABLE_ID_NONE
+	}
+	if b.node_locals[node_id] != SYMBOL_TABLE_ID_NONE {
+		return b.node_locals[node_id]
+	}
+	tid, err := symbol_table_pool_alloc(&b.pb.tables)
+	if err != nil {
+		b.oom = true
+		return SYMBOL_TABLE_ID_NONE
+	}
+	b.node_locals[node_id] = tid
+	return tid
+}
+
+@(private = "file")
+_ensure_members :: proc(b: ^File_Binder, sym_id: Symbol_Id) -> Symbol_Table_Id {
+	sym := get_symbol(b.pb, sym_id)
+	if sym == nil {
+		return SYMBOL_TABLE_ID_NONE
+	}
+	if sym.members != SYMBOL_TABLE_ID_NONE {
+		return sym.members
+	}
+	tid, err := symbol_table_pool_alloc(&b.pb.tables)
+	if err != nil {
+		b.oom = true
+		return SYMBOL_TABLE_ID_NONE
+	}
+	sym.members = tid
+	return tid
+}
+
+@(private = "file")
+_ensure_exports :: proc(b: ^File_Binder, sym_id: Symbol_Id) -> Symbol_Table_Id {
+	sym := get_symbol(b.pb, sym_id)
+	if sym == nil {
+		return SYMBOL_TABLE_ID_NONE
+	}
+	if sym.exports != SYMBOL_TABLE_ID_NONE {
+		return sym.exports
+	}
+	tid, err := symbol_table_pool_alloc(&b.pb.tables)
+	if err != nil {
+		b.oom = true
+		return SYMBOL_TABLE_ID_NONE
+	}
+	sym.exports = tid
+	return tid
+}
+
+@(private = "file", require_results)
+_new_symbol :: proc(
+	b: ^File_Binder,
+	name: str.Atom,
+	flags: Check_Symbol_Flags,
+	parent: Symbol_Id,
+	decl: Node_Ref,
+) -> Symbol_Id {
+	sym_id, err := _pb_alloc_symbol(b.pb, name, flags, parent, decl)
+	if err != nil {
+		b.oom = true
+		return SYMBOL_ID_NONE
+	}
+	return sym_id
+}
+
+// Declare or merge a symbol into `table_id` using TypeScript's includes/excludes rules.
+// Emits DIAG_T_DUPLICATE_IDENTIFIER on incompatible redeclarations.
+@(private = "file")
+_declare_in_table :: proc(
+	b: ^File_Binder,
+	table_id: Symbol_Table_Id,
+	parent: Symbol_Id,
+	name: str.Atom,
+	flags: Check_Symbol_Flags,
+	excludes: Check_Symbol_Flags,
+	decl_node_id: syntax.Node_Id,
+	is_value_decl: bool = true,
+	prefer_overwrite_value_decl: bool = false,
+) -> Symbol_Id {
+	if table_id == SYMBOL_TABLE_ID_NONE || name == str.ATOM_EMPTY {
+		return SYMBOL_ID_NONE
+	}
+	decl_ref := Node_Ref{file = b.file_id, node = decl_node_id}
+
+	existing_id, found := symbol_table_pool_get(&b.pb.tables, table_id, name)
+	if !found {
+		sym_id := _new_symbol(b, name, flags, parent, decl_ref)
+		if sym_id != SYMBOL_ID_NONE {
+			if !is_value_decl {
+				if s := get_symbol(b.pb, sym_id); s != nil {
+					s.value_declaration = NODE_REF_NONE
+				}
+			}
+			if set_err := symbol_table_pool_set(&b.pb.tables, table_id, name, sym_id); set_err != nil {
+				b.oom = true
+			}
+		}
+		return sym_id
+	}
+
+	existing := get_symbol(b.pb, existing_id)
+	if existing == nil {
+		return existing_id
+	}
+
+	// Check mutual compatibility.
+	existing_excludes := check_symbol_flags_excludes(existing.flags)
+	if (existing.flags & excludes) != {} || (flags & existing_excludes) != {} {
+		_emit_duplicate_ident(b, name, decl_node_id, existing)
+		return existing_id
+	}
+
+	// Legal declaration merge!
+	existing.flags |= flags
+	if decl_node_id != syntax.NODE_ID_NONE {
+		_, app_err := append(&existing.declarations, decl_ref)
+		if app_err != nil {
+			b.oom = true
+		}
+		if is_value_decl && (existing.value_declaration == NODE_REF_NONE || prefer_overwrite_value_decl) {
+			existing.value_declaration = decl_ref
+		}
+	}
+	return existing_id
+}
+
+// Declare a binding in the active scope container (and export table if exported).
+@(private = "file")
+_declare_in_scope :: proc(
+	b: ^File_Binder,
+	container_node_id: syntax.Node_Id,
+	name: str.Atom,
+	flags: Check_Symbol_Flags,
+	excludes: Check_Symbol_Flags,
+	decl_node_id: syntax.Node_Id,
+	is_exported: bool,
+	is_value_decl: bool = true,
+	prefer_overwrite_value_decl: bool = false,
+) -> Symbol_Id {
+	if is_exported && b.container_sym != SYMBOL_ID_NONE {
+		// Check for conflict with non-exported local of same name in same container.
+		local_tbl := _ensure_locals(b, container_node_id)
+		if local_id, has_local := symbol_table_pool_get(&b.pb.tables, local_tbl, name); has_local {
+			if local_sym := get_symbol(b.pb, local_id); local_sym != nil {
+				if (local_sym.flags & excludes) != {} || (flags & check_symbol_flags_excludes(local_sym.flags)) != {} {
+					_emit_duplicate_ident(b, name, decl_node_id, local_sym)
+				}
+			}
+		}
+		exp_tbl := _ensure_exports(b, b.container_sym)
+		return _declare_in_table(
+			b,
+			exp_tbl,
+			b.container_sym,
+			name,
+			flags,
+			excludes,
+			decl_node_id,
+			is_value_decl,
+			prefer_overwrite_value_decl,
+		)
+	}
+
+	// Non-exported local: check conflict with exported symbol in same module/namespace container.
+	if b.container_sym != SYMBOL_ID_NONE && container_node_id == b.var_container {
+		if cont := get_symbol(b.pb, b.container_sym); cont != nil && cont.exports != SYMBOL_TABLE_ID_NONE {
+			if exp_id, has_exp := symbol_table_pool_get(&b.pb.tables, cont.exports, name); has_exp {
+				if exp_sym := get_symbol(b.pb, exp_id); exp_sym != nil {
+					if (exp_sym.flags & excludes) != {} || (flags & check_symbol_flags_excludes(exp_sym.flags)) != {} {
+						_emit_duplicate_ident(b, name, decl_node_id, exp_sym)
+					}
+				}
+			}
+		}
+	}
+
+	local_tbl := _ensure_locals(b, container_node_id)
+	return _declare_in_table(
+		b,
+		local_tbl,
+		SYMBOL_ID_NONE,
+		name,
+		flags,
+		excludes,
+		decl_node_id,
+		is_value_decl,
+		prefer_overwrite_value_decl,
+	)
+}
+
+@(private = "file")
+_emit_duplicate_ident :: proc(
+	b: ^File_Binder,
+	name: str.Atom,
+	decl_node_id: syntax.Node_Id,
+	existing: ^Check_Symbol,
+) {
+	if b.pb.diags == nil {
+		return
+	}
+	err_span := sp.SPAN_NONE
+	if decl_node_id != syntax.NODE_ID_NONE && int(decl_node_id) < len(b.nodes) {
+		err_span = ast.node_span(b.nodes[decl_node_id])
+	}
+	src_id := b.sf.id if b.sf != nil else sp.SOURCE_ID_NONE
+
+	labels: []diag.Diag_Label
+	if len(existing.declarations) > 0 {
+		prev_ref := existing.declarations[0]
+		prev_span := sp.SPAN_NONE
+		prev_src := src_id
+		if prev_ref.file == b.file_id && prev_ref.node != syntax.NODE_ID_NONE && int(prev_ref.node) < len(b.nodes) {
+			prev_span = ast.node_span(b.nodes[prev_ref.node])
+		} else if int(prev_ref.file) < len(b.pb.files) {
+			pf := &b.pb.files[prev_ref.file]
+			if pf.sf != nil {
+				prev_src = pf.sf.id
+			}
+			if prev_ref.node != syntax.NODE_ID_NONE && int(prev_ref.node) < len(pf.nodes) {
+				prev_span = ast.node_span(pf.nodes[prev_ref.node])
+			}
+		}
+		if prev_span != sp.SPAN_NONE {
+			lbls, l_err := make([]diag.Diag_Label, 1, b.alloc)
+			if l_err == nil {
+				lbls[0] = diag.Diag_Label{
+					span      = prev_span,
+					source_id = prev_src,
+					kind      = .Prev_Decl,
+				}
+				labels = lbls
+			}
+		}
+	}
+
+	diag.bag_push(b.pb.diags, diag.Diagnostic{
+		span      = err_span,
+		source_id = src_id,
+		code      = diag.DIAG_T_DUPLICATE_IDENTIFIER,
+		severity  = .Error,
+		tag       = "duplicate_identifier",
+		found     = str.interner_str(&b.pb.interner, name),
+		labels    = labels,
+	})
+}
+
+@(private = "file")
+_detect_external_module :: proc(prog: ^ast.Program, desc: source.Source_Descriptor) -> bool {
+	if desc.module_kind == .Module {
+		return true
+	}
+	if .Is_Module in prog.flags {
+		return true
+	}
+	for stmt in prog.body {
+		#partial switch s in stmt {
+		case ^ast.Import_Declaration,
+		     ^ast.Export_Declaration,
+		     ^ast.Export_Named_Declaration,
+		     ^ast.Export_From_Declaration,
+		     ^ast.Export_Default_Declaration,
+		     ^ast.Export_All_Declaration,
+		     ^ast.Ts_Export_Assignment:
+			if s != nil {
+				return true
+			}
+		case ^ast.Ts_Import_Equals_Declaration:
+			if s != nil {
+				if _, is_ext := s.module_reference.(^ast.Ts_External_Module_Reference); is_ext {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_stmts_have_export_decls :: proc(stmts: []ast.Stmt) -> bool {
+	for stmt in stmts {
+		#partial switch s in stmt {
+		case ^ast.Export_Named_Declaration,
+		     ^ast.Export_From_Declaration,
+		     ^ast.Export_All_Declaration,
+		     ^ast.Ts_Export_Assignment:
+			if s != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_should_export_current :: #force_inline proc "contextless" (b: ^File_Binder) -> bool {
+	return b.export_next_decl || (b.in_export_context && b.block_container == b.var_container)
+}
+
+// =============================================================================
+// Directives & Statements
+// =============================================================================
+
+@(private = "file")
+_bind_directive :: proc(b: ^File_Binder, d: ^ast.Directive, parent_id: syntax.Node_Id) {
+	if d == nil {
+		return
+	}
+	_record_node(b, d.id, d, parent_id)
+	if d.expression != nil {
+		_record_node(b, d.expression.id, d.expression, d.id)
+	}
+}
+
+@(private = "file")
+_bind_stmt_list :: proc(b: ^File_Binder, stmts: []ast.Stmt, parent_id: syntax.Node_Id) {
+	for stmt in stmts {
+		_bind_stmt(b, stmt, parent_id)
+	}
+}
+
+@(private = "file")
+_bind_stmt :: proc(b: ^File_Binder, stmt: ast.Stmt, parent_id: syntax.Node_Id) {
+	if stmt == nil {
+		return
+	}
+	switch s in stmt {
+	case ^ast.Invalid_Stmt:
+		if s != nil {
+			_record_node(b, s.id, s, parent_id)
+		}
+	case ^ast.Block_Stmt:
+		_bind_block_stmt(b, s, parent_id, true)
+	case ^ast.Empty_Stmt:
+		if s != nil {
+			_record_node(b, s.id, s, parent_id)
+		}
+	case ^ast.Expr_Stmt:
+		_bind_expr_stmt(b, s, parent_id)
+	case ^ast.If_Stmt:
+		_bind_if_stmt(b, s, parent_id)
+	case ^ast.Do_While_Stmt:
+		_bind_do_while_stmt(b, s, parent_id)
+	case ^ast.While_Stmt:
+		_bind_while_stmt(b, s, parent_id)
+	case ^ast.For_Stmt:
+		_bind_for_stmt(b, s, parent_id)
+	case ^ast.For_In_Stmt:
+		_bind_for_in_stmt(b, s, parent_id)
+	case ^ast.For_Of_Stmt:
+		_bind_for_of_stmt(b, s, parent_id)
+	case ^ast.Continue_Stmt:
+		_bind_continue_stmt(b, s, parent_id)
+	case ^ast.Break_Stmt:
+		_bind_break_stmt(b, s, parent_id)
+	case ^ast.Return_Stmt:
+		_bind_return_stmt(b, s, parent_id)
+	case ^ast.With_Stmt:
+		_bind_with_stmt(b, s, parent_id)
+	case ^ast.Switch_Stmt:
+		_bind_switch_stmt(b, s, parent_id)
+	case ^ast.Labeled_Stmt:
+		_bind_labeled_stmt(b, s, parent_id)
+	case ^ast.Throw_Stmt:
+		_bind_throw_stmt(b, s, parent_id)
+	case ^ast.Try_Stmt:
+		_bind_try_stmt(b, s, parent_id)
+	case ^ast.Debugger_Stmt:
+		if s != nil {
+			_record_node(b, s.id, s, parent_id)
+		}
+	case ^ast.Variable_Declaration:
+		_bind_var_decl(b, s, parent_id)
+	case ^ast.Function_Node:
+		_bind_function_decl(b, s, parent_id)
+	case ^ast.Class_Node:
+		_bind_class(b, s, parent_id, true)
+	case ^ast.Ts_Enum_Declaration:
+		_bind_enum_decl(b, s, parent_id)
+	case ^ast.Ts_Type_Alias_Declaration:
+		_bind_type_alias_decl(b, s, parent_id)
+	case ^ast.Ts_Interface_Declaration:
+		_bind_interface_decl(b, s, parent_id)
+	case ^ast.Ts_Module_Declaration:
+		_bind_module_decl(b, s, parent_id)
+	case ^ast.Ts_Import_Equals_Declaration:
+		_bind_import_equals_decl(b, s, parent_id)
+	case ^ast.Import_Declaration:
+		_bind_import_decl(b, s, parent_id)
+	case ^ast.Export_Declaration:
+		_bind_export_decl(b, s, parent_id)
+	case ^ast.Export_Named_Declaration:
+		_bind_export_named_decl(b, s, parent_id)
+	case ^ast.Export_From_Declaration:
+		_bind_export_from_decl(b, s, parent_id)
+	case ^ast.Export_Default_Declaration:
+		_bind_export_default_decl(b, s, parent_id)
+	case ^ast.Export_All_Declaration:
+		_bind_export_all_decl(b, s, parent_id)
+	case ^ast.Ts_Export_Assignment:
+		_bind_export_assignment(b, s, parent_id)
+	case ^ast.Ts_Namespace_Export_Declaration:
+		_bind_namespace_export_decl(b, s, parent_id)
+	}
+}
+
+@(private = "file")
+_bind_block_stmt :: proc(b: ^File_Binder, s: ^ast.Block_Stmt, parent_id: syntax.Node_Id, new_scope: bool) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	if !new_scope {
+		_bind_stmt_list(b, s.body, s.id)
+		return
+	}
+	save_block := b.block_container
+	save_exp_ctx := b.in_export_context
+	b.block_container = s.id
+	b.in_export_context = false
+	_bind_stmt_list(b, s.body, s.id)
+	b.block_container = save_block
+	b.in_export_context = save_exp_ctx
+}
+
+@(private = "file")
+_bind_expr_stmt :: proc(b: ^File_Binder, s: ^ast.Expr_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	_bind_expr(b, s.expression, s.id)
+	_maybe_bind_call_flow(b, s.expression)
+}
+
+@(private = "file")
+_maybe_bind_call_flow :: proc(b: ^File_Binder, expr: ast.Expr) {
+	if call, ok := expr.(^ast.Call_Expr); ok && call != nil {
+		if _, is_super := call.callee.(^ast.Super_Expr); !is_super && is_dotted_callee(call.callee) {
+			b.fb.current_flow = flow_create_call(&b.fb, b.fb.current_flow, call.id)
+		}
+	}
+}
+
+@(private = "file")
+_bind_if_stmt :: proc(b: ^File_Binder, s: ^ast.If_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	then_label := flow_create_branch_label(&b.fb)
+	else_label := flow_create_branch_label(&b.fb)
+	post_if_label := flow_create_branch_label(&b.fb)
+
+	_bind_condition(b, s.test, s.id, then_label, else_label)
+
+	b.fb.current_flow = flow_finish_label(&b.fb, then_label)
+	_bind_stmt(b, s.consequent, s.id)
+	flow_add_antecedent(&b.fb, post_if_label, b.fb.current_flow)
+
+	b.fb.current_flow = flow_finish_label(&b.fb, else_label)
+	_bind_stmt(b, s.alternate, s.id)
+	flow_add_antecedent(&b.fb, post_if_label, b.fb.current_flow)
+
+	b.fb.current_flow = flow_finish_label(&b.fb, post_if_label)
+}
+
+@(private = "file")
+_bind_while_stmt :: proc(b: ^File_Binder, s: ^ast.While_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	pre_while := flow_create_loop_label(&b.fb)
+	flow_set_labeled_continue_target(&b.fb, s.id, b.parents, b.nodes, pre_while)
+	pre_body := flow_create_branch_label(&b.fb)
+	post_while := flow_create_branch_label(&b.fb)
+
+	flow_add_antecedent(&b.fb, pre_while, b.fb.current_flow)
+	b.fb.current_flow = pre_while
+	_bind_condition(b, s.test, s.id, pre_body, post_while)
+
+	b.fb.current_flow = flow_finish_label(&b.fb, pre_body)
+	save_break := b.fb.break_target
+	save_cont := b.fb.continue_target
+	b.fb.break_target = post_while
+	b.fb.continue_target = pre_while
+	_bind_stmt(b, s.body, s.id)
+	b.fb.break_target = save_break
+	b.fb.continue_target = save_cont
+
+	flow_add_antecedent(&b.fb, pre_while, b.fb.current_flow)
+	b.fb.current_flow = flow_finish_label(&b.fb, post_while)
+}
+
+@(private = "file")
+_bind_do_while_stmt :: proc(b: ^File_Binder, s: ^ast.Do_While_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	pre_do := flow_create_loop_label(&b.fb)
+	pre_cond := flow_create_branch_label(&b.fb)
+	flow_set_labeled_continue_target(&b.fb, s.id, b.parents, b.nodes, pre_cond)
+	post_do := flow_create_branch_label(&b.fb)
+
+	flow_add_antecedent(&b.fb, pre_do, b.fb.current_flow)
+	b.fb.current_flow = pre_do
+
+	save_break := b.fb.break_target
+	save_cont := b.fb.continue_target
+	b.fb.break_target = post_do
+	b.fb.continue_target = pre_cond
+	_bind_stmt(b, s.body, s.id)
+	b.fb.break_target = save_break
+	b.fb.continue_target = save_cont
+
+	flow_add_antecedent(&b.fb, pre_cond, b.fb.current_flow)
+	b.fb.current_flow = flow_finish_label(&b.fb, pre_cond)
+	_bind_condition(b, s.test, s.id, pre_do, post_do)
+	b.fb.current_flow = flow_finish_label(&b.fb, post_do)
+}
+
+@(private = "file")
+_bind_for_stmt :: proc(b: ^File_Binder, s: ^ast.For_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	save_block := b.block_container
+	save_exp_ctx := b.in_export_context
+	b.block_container = s.id
+	b.in_export_context = false
+	defer {
+		b.block_container = save_block
+		b.in_export_context = save_exp_ctx
+	}
+
+	switch init in s.init {
+	case ^ast.Variable_Declaration:
+		_bind_var_decl(b, init, s.id)
+	case ast.Expr:
+		_bind_expr(b, init, s.id)
+	}
+
+	if flow_is_unreachable(&b.fb, b.fb.current_flow) {
+		_bind_expr(b, s.test, s.id)
+		_bind_stmt(b, s.body, s.id)
+		_bind_expr(b, s.update, s.id)
+		return
+	}
+
+	pre_loop := flow_create_loop_label(&b.fb)
+	flow_set_labeled_continue_target(&b.fb, s.id, b.parents, b.nodes, pre_loop)
+	pre_body := flow_create_branch_label(&b.fb)
+	pre_update := flow_create_branch_label(&b.fb)
+	post_loop := flow_create_branch_label(&b.fb)
+
+	flow_add_antecedent(&b.fb, pre_loop, b.fb.current_flow)
+	b.fb.current_flow = pre_loop
+	_bind_condition(b, s.test, s.id, pre_body, post_loop)
+
+	b.fb.current_flow = flow_finish_label(&b.fb, pre_body)
+	save_break := b.fb.break_target
+	save_cont := b.fb.continue_target
+	b.fb.break_target = post_loop
+	b.fb.continue_target = pre_update
+	_bind_stmt(b, s.body, s.id)
+	b.fb.break_target = save_break
+	b.fb.continue_target = save_cont
+
+	flow_add_antecedent(&b.fb, pre_update, b.fb.current_flow)
+	b.fb.current_flow = flow_finish_label(&b.fb, pre_update)
+	_bind_expr(b, s.update, s.id)
+	flow_add_antecedent(&b.fb, pre_loop, b.fb.current_flow)
+	b.fb.current_flow = flow_finish_label(&b.fb, post_loop)
+}
+
+@(private = "file")
+_bind_for_in_stmt :: proc(b: ^File_Binder, s: ^ast.For_In_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	_bind_for_in_or_of_common(b, s.id, s.left, s.right, s.body)
+}
+
+@(private = "file")
+_bind_for_of_stmt :: proc(b: ^File_Binder, s: ^ast.For_Of_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	_bind_for_in_or_of_common(b, s.id, s.left, s.right, s.body)
+}
+
+@(private = "file")
+_bind_for_in_or_of_common :: proc(
+	b: ^File_Binder,
+	stmt_id: syntax.Node_Id,
+	left: ast.For_Left,
+	right: ast.Expr,
+	body: ast.Stmt,
+) {
+	save_block := b.block_container
+	save_exp_ctx := b.in_export_context
+	b.block_container = stmt_id
+	b.in_export_context = false
+	defer {
+		b.block_container = save_block
+		b.in_export_context = save_exp_ctx
+	}
+
+	pre_loop := flow_create_loop_label(&b.fb)
+	flow_set_labeled_continue_target(&b.fb, stmt_id, b.parents, b.nodes, pre_loop)
+	post_loop := flow_create_branch_label(&b.fb)
+
+	_bind_expr(b, right, stmt_id)
+	flow_add_antecedent(&b.fb, pre_loop, b.fb.current_flow)
+	b.fb.current_flow = pre_loop
+	flow_add_antecedent(&b.fb, post_loop, b.fb.current_flow)
+
+	switch l in left {
+	case ^ast.Variable_Declaration:
+		save_for := b.in_for_in_or_of
+		b.in_for_in_or_of = true
+		_bind_var_decl(b, l, stmt_id)
+		b.in_for_in_or_of = save_for
+	case ast.Assign_Target:
+		_bind_assign_target(b, l, stmt_id)
+		_bind_assign_target_flow(b, l)
+	}
+
+	save_break := b.fb.break_target
+	save_cont := b.fb.continue_target
+	b.fb.break_target = post_loop
+	b.fb.continue_target = pre_loop
+	_bind_stmt(b, body, stmt_id)
+	b.fb.break_target = save_break
+	b.fb.continue_target = save_cont
+
+	flow_add_antecedent(&b.fb, pre_loop, b.fb.current_flow)
+	b.fb.current_flow = flow_finish_label(&b.fb, post_loop)
+}
+
+@(private = "file")
+_bind_return_stmt :: proc(b: ^File_Binder, s: ^ast.Return_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	_bind_expr(b, s.argument, s.id)
+	_set_node_flow(b, s.id, b.fb.current_flow)
+	if b.fb.return_target != FLOW_ID_NONE {
+		flow_add_antecedent(&b.fb, b.fb.return_target, b.fb.current_flow)
+	}
+	b.fb.current_flow = b.fb.unreachable_flow
+	b.fb.has_flow_effects = true
+}
+
+@(private = "file")
+_bind_throw_stmt :: proc(b: ^File_Binder, s: ^ast.Throw_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	_bind_expr(b, s.argument, s.id)
+	_set_node_flow(b, s.id, b.fb.current_flow)
+	b.fb.current_flow = b.fb.unreachable_flow
+	b.fb.has_flow_effects = true
+}
+
+@(private = "file")
+_bind_break_stmt :: proc(b: ^File_Binder, s: ^ast.Break_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	_set_node_flow(b, s.id, b.fb.current_flow)
+	target := b.fb.break_target
+	if s.label != nil {
+		_record_node(b, s.label.id, s.label, s.id)
+		if active := flow_find_active_label(&b.fb, s.label.name); active != nil {
+			active.referenced = true
+			target = active.break_target
+		} else {
+			target = FLOW_ID_NONE
+		}
+	}
+	if target != FLOW_ID_NONE {
+		flow_add_antecedent(&b.fb, target, b.fb.current_flow)
+		b.fb.current_flow = b.fb.unreachable_flow
+		b.fb.has_flow_effects = true
+	}
+}
+
+@(private = "file")
+_bind_continue_stmt :: proc(b: ^File_Binder, s: ^ast.Continue_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	_set_node_flow(b, s.id, b.fb.current_flow)
+	target := b.fb.continue_target
+	if s.label != nil {
+		_record_node(b, s.label.id, s.label, s.id)
+		if active := flow_find_active_label(&b.fb, s.label.name); active != nil {
+			active.referenced = true
+			target = active.continue_target
+		} else {
+			target = FLOW_ID_NONE
+		}
+	}
+	if target != FLOW_ID_NONE {
+		flow_add_antecedent(&b.fb, target, b.fb.current_flow)
+		b.fb.current_flow = b.fb.unreachable_flow
+		b.fb.has_flow_effects = true
+	}
+}
+
+@(private = "file")
+_bind_with_stmt :: proc(b: ^File_Binder, s: ^ast.With_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	_bind_expr(b, s.object, s.id)
+	save_block := b.block_container
+	b.block_container = s.id
+	_bind_stmt(b, s.body, s.id)
+	b.block_container = save_block
+}
+
+@(private = "file")
+_bind_labeled_stmt :: proc(b: ^File_Binder, s: ^ast.Labeled_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	post_label := flow_create_branch_label(&b.fb)
+	label_name := ""
+	if s.label != nil {
+		_record_node(b, s.label.id, s.label, s.id)
+		label_name = s.label.name
+	}
+	flow_push_active_label(&b.fb, label_name, post_label)
+	_bind_stmt(b, s.body, s.id)
+	flow_pop_active_label(&b.fb)
+	flow_add_antecedent(&b.fb, post_label, b.fb.current_flow)
+	b.fb.current_flow = flow_finish_label(&b.fb, post_label)
+}
+
+@(private = "file")
+_bind_switch_stmt :: proc(b: ^File_Binder, s: ^ast.Switch_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	save_block := b.block_container
+	save_exp_ctx := b.in_export_context
+	b.block_container = s.id
+	b.in_export_context = false
+	defer {
+		b.block_container = save_block
+		b.in_export_context = save_exp_ctx
+	}
+
+	post_switch := flow_create_branch_label(&b.fb)
+	_bind_expr(b, s.discriminant, s.id)
+
+	save_break := b.fb.break_target
+	save_pre_switch := b.fb.pre_switch_case_flow
+	b.fb.break_target = post_switch
+	b.fb.pre_switch_case_flow = b.fb.current_flow
+
+	is_narrowing_switch := false
+	if bl, is_b := ast.expr_without_parens(s.discriminant).(^ast.Boolean_Literal); is_b && bl != nil && bl.value {
+		is_narrowing_switch = true
+	} else if is_narrowing_expression(s.discriminant) {
+		is_narrowing_switch = true
+	}
+
+	fallthrough_flow := b.fb.unreachable_flow
+	has_default := false
+	cases := s.cases
+	for i := 0; i < len(cases); i += 1 {
+		clause_start := i
+		for i + 1 < len(cases) && cases[i] != nil && len(cases[i].consequent) == 0 {
+			c := cases[i]
+			if c.test == nil {
+				has_default = true
+			}
+			_record_node(b, c.id, c, s.id)
+			if c.test != nil {
+				save_cur := b.fb.current_flow
+				b.fb.current_flow = b.fb.pre_switch_case_flow
+				_bind_expr(b, c.test, c.id)
+				b.fb.current_flow = save_cur
+			}
+			i += 1
+		}
+
+		c := cases[i]
+		if c == nil {
+			continue
+		}
+		if c.test == nil {
+			has_default = true
+		}
+
+		pre_case_label := flow_create_branch_label(&b.fb)
+		pre_case_flow := b.fb.pre_switch_case_flow
+		if is_narrowing_switch {
+			pre_case_flow = flow_create_switch_clause(&b.fb, b.fb.pre_switch_case_flow, s.id, clause_start, i + 1)
+		}
+		flow_add_antecedent(&b.fb, pre_case_label, pre_case_flow)
+		flow_add_antecedent(&b.fb, pre_case_label, fallthrough_flow)
+		b.fb.current_flow = flow_finish_label(&b.fb, pre_case_label)
+
+		_record_node(b, c.id, c, s.id)
+		if c.test != nil {
+			save_cur := b.fb.current_flow
+			b.fb.current_flow = b.fb.pre_switch_case_flow
+			_bind_expr(b, c.test, c.id)
+			b.fb.current_flow = save_cur
+		}
+		_bind_stmt_list(b, c.consequent, c.id)
+		fallthrough_flow = b.fb.current_flow
+	}
+
+	flow_add_antecedent(&b.fb, post_switch, b.fb.current_flow)
+	if !has_default {
+		empty_clause := flow_create_switch_clause(&b.fb, b.fb.pre_switch_case_flow, s.id, 0, 0)
+		flow_add_antecedent(&b.fb, post_switch, empty_clause)
+	}
+
+	b.fb.break_target = save_break
+	b.fb.pre_switch_case_flow = save_pre_switch
+	b.fb.current_flow = flow_finish_label(&b.fb, post_switch)
+}
+
+@(private = "file")
+_bind_try_stmt :: proc(b: ^File_Binder, s: ^ast.Try_Stmt, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+
+	save_ret := b.fb.return_target
+	save_exc := b.fb.exception_target
+	normal_exit := flow_create_branch_label(&b.fb)
+	return_label := flow_create_branch_label(&b.fb)
+	exception_label := flow_create_branch_label(&b.fb)
+
+	if s.finalizer != nil {
+		b.fb.return_target = return_label
+	}
+	flow_add_antecedent(&b.fb, exception_label, b.fb.current_flow)
+	b.fb.exception_target = exception_label
+
+	_bind_block_stmt(b, s.block, s.id, true)
+	flow_add_antecedent(&b.fb, normal_exit, b.fb.current_flow)
+
+	if s.handler != nil {
+		b.fb.current_flow = flow_finish_label(&b.fb, exception_label)
+		exception_label = flow_create_branch_label(&b.fb)
+		flow_add_antecedent(&b.fb, exception_label, b.fb.current_flow)
+		b.fb.exception_target = exception_label
+		_bind_catch_clause(b, s.handler, s.id)
+		flow_add_antecedent(&b.fb, normal_exit, b.fb.current_flow)
+	}
+
+	b.fb.return_target = save_ret
+	b.fb.exception_target = save_exc
+
+	if s.finalizer != nil {
+		finally_label := flow_create_branch_label(&b.fb)
+		flow_copy_antecedents(&b.fb, finally_label, normal_exit)
+		flow_copy_antecedents(&b.fb, finally_label, exception_label)
+		flow_copy_antecedents(&b.fb, finally_label, return_label)
+		b.fb.current_flow = finally_label
+
+		_bind_block_stmt(b, s.finalizer, s.id, true)
+
+		if flow_is_unreachable(&b.fb, b.fb.current_flow) {
+			b.fb.current_flow = b.fb.unreachable_flow
+		} else {
+			if b.fb.return_target != FLOW_ID_NONE && b.fb.nodes[return_label].edge_count > 0 {
+				red := flow_create_reduce_label(&b.fb, finally_label, return_label, b.fb.current_flow)
+				flow_add_antecedent(&b.fb, b.fb.return_target, red)
+			}
+			if b.fb.exception_target != FLOW_ID_NONE && b.fb.nodes[exception_label].edge_count > 0 {
+				red := flow_create_reduce_label(&b.fb, finally_label, exception_label, b.fb.current_flow)
+				flow_add_antecedent(&b.fb, b.fb.exception_target, red)
+			}
+			if b.fb.nodes[normal_exit].edge_count > 0 {
+				b.fb.current_flow = flow_create_reduce_label(&b.fb, finally_label, normal_exit, b.fb.current_flow)
+			} else {
+				b.fb.current_flow = b.fb.unreachable_flow
+			}
+		}
+	} else {
+		b.fb.current_flow = flow_finish_label(&b.fb, normal_exit)
+	}
+}
+
+@(private = "file")
+_bind_catch_clause :: proc(b: ^File_Binder, c: ^ast.Catch_Clause, parent_id: syntax.Node_Id) {
+	if c == nil {
+		return
+	}
+	_record_node(b, c.id, c, parent_id)
+	save_block := b.block_container
+	save_exp_ctx := b.in_export_context
+	b.block_container = c.id
+	b.in_export_context = false
+	defer {
+		b.block_container = save_block
+		b.in_export_context = save_exp_ctx
+	}
+
+	if c.param != nil {
+		_record_node(b, c.param.id, c.param, c.id)
+		_bind_binding_pattern(
+			b,
+			c.param.pattern,
+			c.param.id,
+			c.id,
+			{.Block_Scoped_Variable},
+			SYMBOL_EXCLUDES_BLOCK_SCOPED_VAR,
+			false,
+			false,
+		)
+		_bind_type_annotation(b, c.param.type_annotation, c.param.id)
+	}
+	_bind_block_stmt(b, c.body, c.id, true)
+}
+
+// =============================================================================
+// Declarations & Bindings
+// =============================================================================
+
+@(private = "file")
+_bind_var_decl :: proc(b: ^File_Binder, d: ^ast.Variable_Declaration, parent_id: syntax.Node_Id) {
+	if d == nil {
+		return
+	}
+	_record_node(b, d.id, d, parent_id)
+	is_exported := _should_export_current(b)
+	b.export_next_decl = false
+	b.export_next_type = false
+
+	is_var := d.kind == .Var
+	flags: Check_Symbol_Flags
+	excludes: Check_Symbol_Flags
+	container := b.block_container
+	if is_var {
+		flags = {.Function_Scoped_Variable}
+		excludes = SYMBOL_EXCLUDES_FUNCTION_SCOPED_VAR
+		container = b.var_container
+	} else {
+		flags = {.Block_Scoped_Variable}
+		if d.kind == .Const || d.kind == .Using || d.kind == .Await_Using {
+			flags += {.Const_Variable}
+		}
+		excludes = SYMBOL_EXCLUDES_BLOCK_SCOPED_VAR
+	}
+	if d.declare || b.in_ambient {
+		flags += {.Ambient}
+	}
+
+	for decl in d.declarations {
+		if decl == nil {
+			continue
+		}
+		_record_node(b, decl.id, decl, d.id)
+		_set_node_flow(b, decl.id, b.fb.current_flow)
+
+		if bi, is_ident := decl.binding.(^ast.Binding_Ident); is_ident && bi != nil {
+			_record_node(b, bi.id, bi, decl.id)
+			atom := _intern_copy(b, bi.name)
+			sym_id := _declare_in_scope(b, container, atom, flags, excludes, decl.id, is_exported)
+			_set_node_symbol(b, decl.id, sym_id)
+			_set_node_symbol(b, bi.id, sym_id)
+		} else {
+			_bind_binding_pattern(b, decl.binding, decl.id, container, flags, excludes, is_exported, false)
+		}
+
+		_bind_type_annotation(b, decl.type_annotation, decl.id)
+		if decl.init != nil {
+			_bind_expr(b, decl.init, decl.id)
+		}
+
+		// Record assignment flow for initialized variables or for-in / for-of targets.
+		if decl.init != nil || b.in_for_in_or_of {
+			_bind_initialized_var_flow(b, decl)
+		}
+	}
+}
+
+@(private = "file")
+_bind_initialized_var_flow :: proc(b: ^File_Binder, decl: ^ast.Variable_Declarator) {
+	if _, is_ident := decl.binding.(^ast.Binding_Ident); is_ident {
+		b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, decl.id)
+		return
+	}
+	_bind_pattern_assignment_flow(b, decl.binding)
+}
+
+@(private = "file")
+_bind_pattern_assignment_flow :: proc(b: ^File_Binder, pat: ast.Binding_Pattern) {
+	if pat == nil {
+		return
+	}
+	switch p in pat {
+	case ^ast.Invalid_Binding:
+	case ^ast.Binding_Ident:
+		if p != nil {
+			b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, p.id)
+		}
+	case ^ast.Assignment_Pattern:
+		if p != nil {
+			_bind_pattern_assignment_flow(b, p.left)
+		}
+	case ^ast.Object_Pattern:
+		if p != nil {
+			for prop in p.properties {
+				if prop != nil {
+					_bind_pattern_assignment_flow(b, prop.value)
+				}
+			}
+			if p.rest != nil {
+				_bind_pattern_assignment_flow(b, p.rest.argument)
+			}
+		}
+	case ^ast.Array_Pattern:
+		if p != nil {
+			for elem in p.elements {
+				switch e in elem {
+				case ^ast.Elision:
+				case ast.Binding_Pattern:
+					_bind_pattern_assignment_flow(b, e)
+				}
+			}
+			if p.rest != nil {
+				_bind_pattern_assignment_flow(b, p.rest.argument)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_bind_binding_pattern :: proc(
+	b: ^File_Binder,
+	pat: ast.Binding_Pattern,
+	parent_id: syntax.Node_Id,
+	scope_container: syntax.Node_Id,
+	flags: Check_Symbol_Flags,
+	excludes: Check_Symbol_Flags,
+	is_exported: bool,
+	is_param: bool,
+) {
+	if pat == nil {
+		return
+	}
+	switch p in pat {
+	case ^ast.Invalid_Binding:
+		if p != nil {
+			_record_node(b, p.id, p, parent_id)
+		}
+	case ^ast.Binding_Ident:
+		if p != nil {
+			_record_node(b, p.id, p, parent_id)
+			atom := _intern_copy(b, p.name)
+			sym_id: Symbol_Id
+			if is_param {
+				tbl := _ensure_locals(b, scope_container)
+				sym_id = _declare_in_table(b, tbl, SYMBOL_ID_NONE, atom, flags, excludes, p.id)
+			} else {
+				sym_id = _declare_in_scope(b, scope_container, atom, flags, excludes, p.id, is_exported)
+			}
+			_set_node_symbol(b, p.id, sym_id)
+		}
+	case ^ast.Assignment_Pattern:
+		if p != nil {
+			_record_node(b, p.id, p, parent_id)
+			_bind_binding_pattern(b, p.left, p.id, scope_container, flags, excludes, is_exported, is_param)
+			_bind_expr(b, p.right, p.id)
+		}
+	case ^ast.Object_Pattern:
+		if p != nil {
+			_record_node(b, p.id, p, parent_id)
+			for prop in p.properties {
+				if prop == nil {
+					continue
+				}
+				_record_node(b, prop.id, prop, p.id)
+				_bind_property_key(b, prop.key, prop.id, prop.computed)
+				_bind_binding_pattern(b, prop.value, prop.id, scope_container, flags, excludes, is_exported, is_param)
+			}
+			if p.rest != nil {
+				_record_node(b, p.rest.id, p.rest, p.id)
+				_bind_binding_pattern(b, p.rest.argument, p.rest.id, scope_container, flags, excludes, is_exported, is_param)
+			}
+		}
+	case ^ast.Array_Pattern:
+		if p != nil {
+			_record_node(b, p.id, p, parent_id)
+			for elem in p.elements {
+				switch e in elem {
+				case ^ast.Elision:
+					if e != nil {
+						_record_node(b, e.id, e, p.id)
+					}
+				case ast.Binding_Pattern:
+					_bind_binding_pattern(b, e, p.id, scope_container, flags, excludes, is_exported, is_param)
+				}
+			}
+			if p.rest != nil {
+				_record_node(b, p.rest.id, p.rest, p.id)
+				_bind_binding_pattern(b, p.rest.argument, p.rest.id, scope_container, flags, excludes, is_exported, is_param)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_bind_function_decl :: proc(b: ^File_Binder, fn: ^ast.Function_Node, parent_id: syntax.Node_Id) {
+	if fn == nil {
+		return
+	}
+	_record_node(b, fn.id, fn, parent_id)
+	is_exported := _should_export_current(b)
+	b.export_next_decl = false
+	b.export_next_type = false
+
+	flags := Check_Symbol_Flags{.Function}
+	if .Declare in fn.flags || b.in_ambient {
+		flags += {.Ambient}
+	}
+	has_impl := fn.body != nil
+
+	if fn.name != nil {
+		_record_node(b, fn.name.id, fn.name, fn.id)
+		atom := _intern_copy(b, fn.name.name)
+		sym_id := _declare_in_scope(
+			b,
+			b.block_container,
+			atom,
+			flags,
+			SYMBOL_EXCLUDES_FUNCTION,
+			fn.id,
+			is_exported,
+			true,
+			has_impl,
+		)
+		_set_node_symbol(b, fn.id, sym_id)
+		_set_node_symbol(b, fn.name.id, sym_id)
+	}
+
+	_bind_function_inner(b, fn, false)
+}
+
+@(private = "file")
+_bind_function_expr :: proc(b: ^File_Binder, fn: ^ast.Function_Node, parent_id: syntax.Node_Id) {
+	if fn == nil {
+		return
+	}
+	_record_node(b, fn.id, fn, parent_id)
+	if fn.name != nil {
+		_record_node(b, fn.name.id, fn.name, fn.id)
+		tbl := _ensure_locals(b, fn.id)
+		atom := _intern_copy(b, fn.name.name)
+		sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, atom, {.Function}, SYMBOL_EXCLUDES_FUNCTION, fn.id)
+		_set_node_symbol(b, fn.id, sym_id)
+		_set_node_symbol(b, fn.name.id, sym_id)
+	}
+	_bind_function_inner(b, fn, true)
+}
+
+@(private = "file")
+_bind_function_inner :: proc(b: ^File_Binder, fn: ^ast.Function_Node, is_closure: bool) {
+	save_var := b.var_container
+	save_block := b.block_container
+	save_cont_sym := b.container_sym
+	save_exp_ctx := b.in_export_context
+	save_ambient := b.in_ambient
+	save_flow := b.fb.current_flow
+	save_break := b.fb.break_target
+	save_cont := b.fb.continue_target
+	save_ret := b.fb.return_target
+	save_exc := b.fb.exception_target
+	save_labels_len := len(b.fb.active_labels)
+
+	b.var_container = fn.id
+	b.block_container = fn.id
+	b.container_sym = SYMBOL_ID_NONE
+	b.in_export_context = false
+	if .Declare in fn.flags {
+		b.in_ambient = true
+	}
+
+	enclosing := save_flow if is_closure else FLOW_ID_NONE
+	b.fb.current_flow = flow_create_start(&b.fb, fn.id, enclosing)
+	b.fb.break_target = FLOW_ID_NONE
+	b.fb.continue_target = FLOW_ID_NONE
+	b.fb.return_target = FLOW_ID_NONE
+	b.fb.exception_target = FLOW_ID_NONE
+
+	_bind_type_param_decl(b, fn.type_parameters, fn.id, fn.id)
+	_bind_this_param(b, fn.this_param, fn.id)
+	_bind_formal_params(b, fn.params, fn.id, fn.id, b.in_constructor)
+	_bind_type_annotation(b, fn.return_type, fn.id)
+
+	if fn.body != nil {
+		_record_node(b, fn.body.id, fn.body, fn.id)
+		for d in fn.body.directives {
+			_bind_directive(b, d, fn.body.id)
+		}
+		_bind_stmt_list(b, fn.body.statements, fn.body.id)
+	}
+
+	resize(&b.fb.active_labels, save_labels_len)
+	b.fb.current_flow = save_flow
+	b.fb.break_target = save_break
+	b.fb.continue_target = save_cont
+	b.fb.return_target = save_ret
+	b.fb.exception_target = save_exc
+	b.var_container = save_var
+	b.block_container = save_block
+	b.container_sym = save_cont_sym
+	b.in_export_context = save_exp_ctx
+	b.in_ambient = save_ambient
+}
+
+@(private = "file")
+_bind_arrow_function :: proc(b: ^File_Binder, fn: ^ast.Arrow_Function_Expr, parent_id: syntax.Node_Id) {
+	if fn == nil {
+		return
+	}
+	_record_node(b, fn.id, fn, parent_id)
+
+	save_var := b.var_container
+	save_block := b.block_container
+	save_cont_sym := b.container_sym
+	save_exp_ctx := b.in_export_context
+	save_flow := b.fb.current_flow
+	save_break := b.fb.break_target
+	save_cont := b.fb.continue_target
+	save_ret := b.fb.return_target
+	save_exc := b.fb.exception_target
+	save_labels_len := len(b.fb.active_labels)
+
+	b.var_container = fn.id
+	b.block_container = fn.id
+	b.container_sym = SYMBOL_ID_NONE
+	b.in_export_context = false
+
+	b.fb.current_flow = flow_create_start(&b.fb, fn.id, save_flow)
+	b.fb.break_target = FLOW_ID_NONE
+	b.fb.continue_target = FLOW_ID_NONE
+	b.fb.return_target = FLOW_ID_NONE
+	b.fb.exception_target = FLOW_ID_NONE
+
+	_bind_type_param_decl(b, fn.type_parameters, fn.id, fn.id)
+	_bind_formal_params(b, fn.params, fn.id, fn.id, false)
+	_bind_type_annotation(b, fn.return_type, fn.id)
+
+	switch body in fn.body {
+	case ^ast.Function_Body:
+		if body != nil {
+			_record_node(b, body.id, body, fn.id)
+			for d in body.directives {
+				_bind_directive(b, d, body.id)
+			}
+			_bind_stmt_list(b, body.statements, body.id)
+		}
+	case ast.Expr:
+		_bind_expr(b, body, fn.id)
+	}
+
+	resize(&b.fb.active_labels, save_labels_len)
+	b.fb.current_flow = save_flow
+	b.fb.break_target = save_break
+	b.fb.continue_target = save_cont
+	b.fb.return_target = save_ret
+	b.fb.exception_target = save_exc
+	b.var_container = save_var
+	b.block_container = save_block
+	b.container_sym = save_cont_sym
+	b.in_export_context = save_exp_ctx
+}
+
+@(private = "file")
+_bind_this_param :: proc(b: ^File_Binder, tp: ^ast.Ts_This_Parameter, parent_id: syntax.Node_Id) {
+	if tp == nil {
+		return
+	}
+	_record_node(b, tp.id, tp, parent_id)
+	_bind_type_annotation(b, tp.type_annotation, tp.id)
+}
+
+@(private = "file")
+_bind_formal_params :: proc(
+	b: ^File_Binder,
+	params: ^ast.Formal_Parameters,
+	parent_id: syntax.Node_Id,
+	scope_container: syntax.Node_Id,
+	allow_param_props: bool,
+) {
+	if params == nil {
+		return
+	}
+	_record_node(b, params.id, params, parent_id)
+	for p in params.items {
+		if p == nil {
+			continue
+		}
+		_record_node(b, p.id, p, params.id)
+		for dec in p.decorators {
+			_bind_decorator(b, dec, p.id)
+		}
+		param_flags := Check_Symbol_Flags{.Function_Scoped_Variable}
+		if .Optional in p.flags {
+			param_flags += {.Optional}
+		}
+		if bi, is_ident := p.pattern.(^ast.Binding_Ident); is_ident && bi != nil {
+			_record_node(b, bi.id, bi, p.id)
+			atom := _intern_copy(b, bi.name)
+			tbl := _ensure_locals(b, scope_container)
+			sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, atom, param_flags, SYMBOL_EXCLUDES_PARAMETER, p.id)
+			_set_node_symbol(b, p.id, sym_id)
+			_set_node_symbol(b, bi.id, sym_id)
+
+			// Constructor parameter property: `constructor(public x: number)`
+			is_param_prop := allow_param_props &&
+				(p.accessibility != .None || .Readonly in p.flags || .Override in p.flags)
+			if is_param_prop && b.class_sym != SYMBOL_ID_NONE {
+				prop_flags := Check_Symbol_Flags{.Property}
+				prop_flags |= _accessibility_to_flag(p.accessibility)
+				if .Readonly in p.flags {
+					prop_flags += {.Readonly}
+				}
+				if .Optional in p.flags {
+					prop_flags += {.Optional}
+				}
+				mem_tbl := _ensure_members(b, b.class_sym)
+				_ = _declare_in_table(b, mem_tbl, b.class_sym, atom, prop_flags, SYMBOL_EXCLUDES_PROPERTY, p.id)
+			}
+		} else {
+			_bind_binding_pattern(b, p.pattern, p.id, scope_container, param_flags, SYMBOL_EXCLUDES_PARAMETER, false, true)
+		}
+		_bind_type_annotation(b, p.type_annotation, p.id)
+		if p.initializer != nil {
+			_bind_expr(b, p.initializer, p.id)
+		}
+	}
+	if params.rest != nil {
+		r := params.rest
+		_record_node(b, r.id, r, params.id)
+		for dec in r.decorators {
+			_bind_decorator(b, dec, r.id)
+		}
+		if r.rest != nil {
+			_record_node(b, r.rest.id, r.rest, r.id)
+			_bind_binding_pattern(
+				b,
+				r.rest.argument,
+				r.rest.id,
+				scope_container,
+				{.Function_Scoped_Variable},
+				SYMBOL_EXCLUDES_PARAMETER,
+				false,
+				true,
+			)
+		}
+		_bind_type_annotation(b, r.type_annotation, r.id)
+	}
+}
+
+@(private = "file")
+_bind_class :: proc(b: ^File_Binder, cls: ^ast.Class_Node, parent_id: syntax.Node_Id, is_decl: bool) {
+	if cls == nil {
+		return
+	}
+	_record_node(b, cls.id, cls, parent_id)
+	is_exported := is_decl && _should_export_current(b)
+	if is_decl {
+		b.export_next_decl = false
+		b.export_next_type = false
+	}
+
+	for dec in cls.decorators {
+		_bind_decorator(b, dec, cls.id)
+	}
+
+	flags := Check_Symbol_Flags{.Class}
+	if .Abstract in cls.flags {
+		flags += {.Abstract}
+	}
+	if .Declare in cls.flags || b.in_ambient {
+		flags += {.Ambient}
+	}
+
+	cls_sym: Symbol_Id
+	if cls.name != nil {
+		_record_node(b, cls.name.id, cls.name, cls.id)
+		atom := _intern_copy(b, cls.name.name)
+		if is_decl {
+			cls_sym = _declare_in_scope(b, b.block_container, atom, flags, SYMBOL_EXCLUDES_CLASS, cls.id, is_exported)
+		} else {
+			tbl := _ensure_locals(b, cls.id)
+			cls_sym = _declare_in_table(b, tbl, SYMBOL_ID_NONE, atom, flags, SYMBOL_EXCLUDES_CLASS, cls.id)
+		}
+		_set_node_symbol(b, cls.id, cls_sym)
+		_set_node_symbol(b, cls.name.id, cls_sym)
+	} else {
+		cls_sym = _new_symbol(b, str.ATOM_EMPTY, flags, SYMBOL_ID_NONE, Node_Ref{file = b.file_id, node = cls.id})
+		_set_node_symbol(b, cls.id, cls_sym)
+	}
+
+	save_class := b.class_sym
+	save_ambient := b.in_ambient
+	save_exp_ctx := b.in_export_context
+	b.class_sym = cls_sym
+	if .Declare in cls.flags {
+		b.in_ambient = true
+	}
+	b.in_export_context = false
+
+	_bind_type_param_decl(b, cls.type_parameters, cls.id, cls.id)
+	if cls.super_class != nil {
+		_bind_expr(b, cls.super_class, cls.id)
+	}
+	_bind_type_arg_instantiation(b, cls.super_type_arguments, cls.id)
+	for impl in cls.implements {
+		if impl == nil {
+			continue
+		}
+		_record_node(b, impl.id, impl, cls.id)
+		_bind_ts_type_name(b, impl.expression, impl.id)
+		_bind_type_arg_instantiation(b, impl.type_arguments, impl.id)
+	}
+
+	if cls.body != nil {
+		_record_node(b, cls.body.id, cls.body, cls.id)
+		for elem in cls.body.body {
+			_bind_class_element(b, elem, cls.body.id, cls_sym)
+		}
+	}
+
+	b.class_sym = save_class
+	b.in_ambient = save_ambient
+	b.in_export_context = save_exp_ctx
+}
+
+@(private = "file")
+_bind_class_element :: proc(b: ^File_Binder, elem: ast.Class_Element, parent_id: syntax.Node_Id, cls_sym: Symbol_Id) {
+	if elem == nil {
+		return
+	}
+	switch el in elem {
+	case ^ast.Static_Block:
+		if el == nil {
+			return
+		}
+		_record_node(b, el.id, el, parent_id)
+		save_var := b.var_container
+		save_block := b.block_container
+		save_cont_sym := b.container_sym
+		save_flow := b.fb.current_flow
+		save_break := b.fb.break_target
+		save_cont := b.fb.continue_target
+		save_ret := b.fb.return_target
+		save_exc := b.fb.exception_target
+
+		b.var_container = el.id
+		b.block_container = el.id
+		b.container_sym = SYMBOL_ID_NONE
+		b.fb.current_flow = flow_create_start(&b.fb, el.id)
+		b.fb.break_target = FLOW_ID_NONE
+		b.fb.continue_target = FLOW_ID_NONE
+		b.fb.return_target = FLOW_ID_NONE
+		b.fb.exception_target = FLOW_ID_NONE
+
+		_bind_stmt_list(b, el.body, el.id)
+
+		b.fb.current_flow = save_flow
+		b.fb.break_target = save_break
+		b.fb.continue_target = save_cont
+		b.fb.return_target = save_ret
+		b.fb.exception_target = save_exc
+		b.var_container = save_var
+		b.block_container = save_block
+		b.container_sym = save_cont_sym
+
+	case ^ast.Method_Definition:
+		if el == nil {
+			return
+		}
+		_record_node(b, el.id, el, parent_id)
+		for dec in el.decorators {
+			_bind_decorator(b, dec, el.id)
+		}
+		_bind_property_key(b, el.key, el.id, .Computed in el.flags)
+
+		if el.kind != .Constructor && cls_sym != SYMBOL_ID_NONE {
+			if name_atom, has_name := _property_key_atom(b, el.key, .Computed in el.flags); has_name {
+				m_flags: Check_Symbol_Flags
+				m_excludes: Check_Symbol_Flags
+				#partial switch el.kind {
+				case .Get:
+					m_flags = {.Get_Accessor}
+					m_excludes = SYMBOL_EXCLUDES_GET_ACCESSOR
+				case .Set:
+					m_flags = {.Set_Accessor}
+					m_excludes = SYMBOL_EXCLUDES_SET_ACCESSOR
+				case:
+					m_flags = {.Method}
+					m_excludes = SYMBOL_EXCLUDES_METHOD
+				}
+				m_flags |= _class_member_flags(el.flags, el.accessibility)
+				if b.in_ambient {
+					m_flags += {.Ambient}
+				}
+				tbl := _ensure_exports(b, cls_sym) if (.Static in el.flags) else _ensure_members(b, cls_sym)
+				has_impl := el.value != nil && el.value.body != nil
+				sym_id := _declare_in_table(b, tbl, cls_sym, name_atom, m_flags, m_excludes, el.id, true, has_impl)
+				_set_node_symbol(b, el.id, sym_id)
+			}
+		}
+
+		if el.value != nil {
+			_record_node(b, el.value.id, el.value, el.id)
+			save_ctor := b.in_constructor
+			b.in_constructor = el.kind == .Constructor
+			_bind_function_inner(b, el.value, false)
+			b.in_constructor = save_ctor
+		}
+
+	case ^ast.Property_Definition:
+		if el == nil {
+			return
+		}
+		_record_node(b, el.id, el, parent_id)
+		for dec in el.decorators {
+			_bind_decorator(b, dec, el.id)
+		}
+		_bind_property_key(b, el.key, el.id, .Computed in el.flags)
+		if cls_sym != SYMBOL_ID_NONE {
+			if name_atom, has_name := _property_key_atom(b, el.key, .Computed in el.flags); has_name {
+				p_flags := Check_Symbol_Flags{.Property} | _class_member_flags(el.flags, el.accessibility)
+				if b.in_ambient {
+					p_flags += {.Ambient}
+				}
+				tbl := _ensure_exports(b, cls_sym) if (.Static in el.flags) else _ensure_members(b, cls_sym)
+				sym_id := _declare_in_table(b, tbl, cls_sym, name_atom, p_flags, SYMBOL_EXCLUDES_PROPERTY, el.id)
+				_set_node_symbol(b, el.id, sym_id)
+			}
+		}
+		_bind_type_annotation(b, el.type_annotation, el.id)
+		if el.value != nil {
+			_bind_expr(b, el.value, el.id)
+		}
+
+	case ^ast.Accessor_Property:
+		if el == nil {
+			return
+		}
+		_record_node(b, el.id, el, parent_id)
+		for dec in el.decorators {
+			_bind_decorator(b, dec, el.id)
+		}
+		_bind_property_key(b, el.key, el.id, .Computed in el.flags)
+		if cls_sym != SYMBOL_ID_NONE {
+			if name_atom, has_name := _property_key_atom(b, el.key, .Computed in el.flags); has_name {
+				p_flags := Check_Symbol_Flags{.Property, .Get_Accessor, .Set_Accessor} |
+					_class_member_flags(el.flags, el.accessibility)
+				if b.in_ambient {
+					p_flags += {.Ambient}
+				}
+				tbl := _ensure_exports(b, cls_sym) if (.Static in el.flags) else _ensure_members(b, cls_sym)
+				sym_id := _declare_in_table(b, tbl, cls_sym, name_atom, p_flags, SYMBOL_EXCLUDES_PROPERTY, el.id)
+				_set_node_symbol(b, el.id, sym_id)
+			}
+		}
+		_bind_type_annotation(b, el.type_annotation, el.id)
+		if el.value != nil {
+			_bind_expr(b, el.value, el.id)
+		}
+
+	case ^ast.Ts_Index_Signature:
+		_bind_ts_index_signature(b, el, parent_id)
+	}
+}
+
+@(private = "file")
+_bind_decorator :: proc(b: ^File_Binder, dec: ^ast.Decorator, parent_id: syntax.Node_Id) {
+	if dec == nil {
+		return
+	}
+	_record_node(b, dec.id, dec, parent_id)
+	_bind_expr(b, dec.expression, dec.id)
+}
+
+@(private = "file")
+_bind_enum_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Enum_Declaration, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	is_exported := _should_export_current(b)
+	b.export_next_decl = false
+	b.export_next_type = false
+
+	flags := Check_Symbol_Flags{.Const_Enum} if decl.is_const else Check_Symbol_Flags{.Regular_Enum}
+	excludes := SYMBOL_EXCLUDES_CONST_ENUM if decl.is_const else SYMBOL_EXCLUDES_REGULAR_ENUM
+	if decl.declare || b.in_ambient {
+		flags += {.Ambient}
+	}
+
+	enum_sym: Symbol_Id
+	if decl.name != nil {
+		_record_node(b, decl.name.id, decl.name, decl.id)
+		atom := _intern_copy(b, decl.name.name)
+		enum_sym = _declare_in_scope(b, b.block_container, atom, flags, excludes, decl.id, is_exported)
+		_set_node_symbol(b, decl.id, enum_sym)
+		_set_node_symbol(b, decl.name.id, enum_sym)
+	}
+
+	if decl.body != nil {
+		_record_node(b, decl.body.id, decl.body, decl.id)
+		exp_tbl := _ensure_exports(b, enum_sym) if enum_sym != SYMBOL_ID_NONE else SYMBOL_TABLE_ID_NONE
+		for m in decl.body.members {
+			if m == nil {
+				continue
+			}
+			_record_node(b, m.id, m, decl.body.id)
+			name_atom, has_name := _bind_enum_member_name(b, m.name, m.id)
+			if has_name && exp_tbl != SYMBOL_TABLE_ID_NONE {
+				sym_id := _declare_in_table(b, exp_tbl, enum_sym, name_atom, {.Enum_Member}, SYMBOL_EXCLUDES_ENUM_MEMBER, m.id)
+				_set_node_symbol(b, m.id, sym_id)
+			}
+			if m.initializer != nil {
+				_bind_expr(b, m.initializer, m.id)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_bind_enum_member_name :: proc(b: ^File_Binder, name: ast.Ts_Enum_Member_Name, parent_id: syntax.Node_Id) -> (str.Atom, bool) {
+	switch n in name {
+	case ^ast.Ident_Name:
+		if n != nil {
+			_record_node(b, n.id, n, parent_id)
+			return _intern_copy(b, n.name), true
+		}
+	case ^ast.String_Literal:
+		if n != nil {
+			_record_node(b, n.id, n, parent_id)
+			return _intern_copy(b, string(n.value)), true
+		}
+	case ^ast.Template_Literal:
+		if n != nil {
+			_bind_template_literal(b, n, parent_id)
+			if len(n.expressions) == 0 && len(n.quasis) == 1 && n.quasis[0] != nil {
+				return _intern_copy(b, string(n.quasis[0].cooked)), true
+			}
+		}
+	}
+	return str.ATOM_EMPTY, false
+}
+
+@(private = "file")
+_bind_type_alias_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Type_Alias_Declaration, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	is_exported := _should_export_current(b)
+	b.export_next_decl = false
+	b.export_next_type = false
+
+	flags := Check_Symbol_Flags{.Type_Alias}
+	if decl.declare || b.in_ambient {
+		flags += {.Ambient}
+	}
+	if decl.name != nil {
+		_record_node(b, decl.name.id, decl.name, decl.id)
+		atom := _intern_copy(b, decl.name.name)
+		sym_id := _declare_in_scope(b, b.block_container, atom, flags, SYMBOL_EXCLUDES_TYPE_ALIAS, decl.id, is_exported, false)
+		_set_node_symbol(b, decl.id, sym_id)
+		_set_node_symbol(b, decl.name.id, sym_id)
+	}
+	_bind_type_param_decl(b, decl.type_parameters, decl.id, decl.id)
+	_bind_ts_type(b, decl.type_annotation, decl.id)
+}
+
+@(private = "file")
+_bind_interface_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Interface_Declaration, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	is_exported := _should_export_current(b)
+	b.export_next_decl = false
+	b.export_next_type = false
+
+	flags := Check_Symbol_Flags{.Interface}
+	if decl.declare || b.in_ambient {
+		flags += {.Ambient}
+	}
+
+	iface_sym: Symbol_Id
+	if decl.name != nil {
+		_record_node(b, decl.name.id, decl.name, decl.id)
+		atom := _intern_copy(b, decl.name.name)
+		iface_sym = _declare_in_scope(b, b.block_container, atom, flags, SYMBOL_EXCLUDES_INTERFACE, decl.id, is_exported, false)
+		_set_node_symbol(b, decl.id, iface_sym)
+		_set_node_symbol(b, decl.name.id, iface_sym)
+	}
+
+	_bind_type_param_decl(b, decl.type_parameters, decl.id, decl.id)
+	for ext in decl.extends {
+		if ext == nil {
+			continue
+		}
+		_record_node(b, ext.id, ext, decl.id)
+		_bind_expr(b, ext.expression, ext.id)
+		_bind_type_arg_instantiation(b, ext.type_arguments, ext.id)
+	}
+
+	if decl.body != nil {
+		_record_node(b, decl.body.id, decl.body, decl.id)
+		for sig in decl.body.body {
+			_bind_ts_signature(b, sig, decl.body.id, iface_sym)
+		}
+	}
+}
+
+@(private = "file")
+_bind_module_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Module_Declaration, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	is_exported := _should_export_current(b)
+	b.export_next_decl = false
+	b.export_next_type = false
+
+	// 1. `declare global { ... }`
+	if decl.kind == .Global {
+		if n, ok := decl.name.(^ast.Ident_Name); ok && n != nil {
+			_record_node(b, n.id, n, decl.id)
+		}
+		global_sym := _new_symbol(
+			b,
+			_intern_copy(b, "global"),
+			{.Namespace_Module, .Ambient},
+			SYMBOL_ID_NONE,
+			Node_Ref{file = b.file_id, node = decl.id},
+		)
+		exp_tbl := _ensure_exports(b, global_sym)
+		_set_node_symbol(b, decl.id, global_sym)
+		if int(decl.id) < len(b.node_locals) {
+			b.node_locals[decl.id] = exp_tbl
+		}
+		_, err := append(&b.global_augmentations, global_sym)
+		if err != nil {
+			b.oom = true
+		}
+
+		save_var := b.var_container
+		save_block := b.block_container
+		save_cont := b.container_sym
+		save_amb := b.in_ambient
+		save_exp_ctx := b.in_export_context
+		b.var_container = decl.id
+		b.block_container = decl.id
+		b.container_sym = global_sym
+		b.in_ambient = true
+		b.in_export_context = true
+
+		_bind_module_decl_body(b, decl.body, decl.id)
+
+		b.var_container = save_var
+		b.block_container = save_block
+		b.container_sym = save_cont
+		b.in_ambient = save_amb
+		b.in_export_context = save_exp_ctx
+		return
+	}
+
+	// 2. Ambient external module / module augmentation: `declare module "spec" { ... }`
+	if lit, is_str := decl.name.(^ast.String_Literal); is_str && lit != nil {
+		_record_node(b, lit.id, lit, decl.id)
+		if decl.attributes != nil {
+			_bind_with_clause(b, decl.attributes, decl.id)
+		}
+		spec := string(lit.value)
+		spec_atom := _intern_copy(b, spec)
+		mod_sym := _new_symbol(
+			b,
+			spec_atom,
+			{.Value_Module, .Ambient},
+			SYMBOL_ID_NONE,
+			Node_Ref{file = b.file_id, node = decl.id},
+		)
+		_ = _ensure_exports(b, mod_sym)
+		_set_node_symbol(b, decl.id, mod_sym)
+		_, app_err := append(&b.ambient_modules, Ambient_Module_Entry{
+			specifier       = spec,
+			symbol_id       = mod_sym,
+			node_id         = decl.id,
+			is_augmentation = b.is_external_module,
+		})
+		if app_err != nil {
+			b.oom = true
+		}
+
+		if decl.body != nil {
+			save_var := b.var_container
+			save_block := b.block_container
+			save_cont := b.container_sym
+			save_amb := b.in_ambient
+			save_exp_ctx := b.in_export_context
+			b.var_container = decl.id
+			b.block_container = decl.id
+			b.container_sym = mod_sym
+			b.in_ambient = true
+			has_exp_decl := false
+			if mb, is_mb := decl.body.(^ast.Ts_Module_Block); is_mb && mb != nil {
+				has_exp_decl = _stmts_have_export_decls(mb.body)
+			}
+			b.in_export_context = !has_exp_decl
+
+			_bind_module_decl_body(b, decl.body, decl.id)
+
+			b.var_container = save_var
+			b.block_container = save_block
+			b.container_sym = save_cont
+			b.in_ambient = save_amb
+			b.in_export_context = save_exp_ctx
+		}
+		return
+	}
+
+	// 3. Internal namespace: `namespace A { ... }` / `namespace A.B { ... }`
+	instantiated := _is_namespace_instantiated(decl)
+	flags := Check_Symbol_Flags{.Value_Module} if instantiated else Check_Symbol_Flags{.Namespace_Module}
+	excludes := SYMBOL_EXCLUDES_VALUE_MODULE if instantiated else SYMBOL_EXCLUDES_NAMESPACE_MODULE
+	if decl.declare || b.in_ambient {
+		flags += {.Ambient}
+	}
+
+	ns_sym: Symbol_Id
+	switch nm in decl.name {
+	case ^ast.Binding_Ident:
+		if nm != nil {
+			_record_node(b, nm.id, nm, decl.id)
+			atom := _intern_copy(b, nm.name)
+			ns_sym = _declare_in_scope(b, b.block_container, atom, flags, excludes, decl.id, is_exported, instantiated)
+			_set_node_symbol(b, decl.id, ns_sym)
+			_set_node_symbol(b, nm.id, ns_sym)
+		}
+	case ^ast.Ident_Name:
+		if nm != nil {
+			_record_node(b, nm.id, nm, decl.id)
+			atom := _intern_copy(b, nm.name)
+			ns_sym = _declare_in_scope(b, b.block_container, atom, flags, excludes, decl.id, is_exported, instantiated)
+			_set_node_symbol(b, decl.id, ns_sym)
+			_set_node_symbol(b, nm.id, ns_sym)
+		}
+	case ^ast.String_Literal:
+	}
+
+	if ns_sym != SYMBOL_ID_NONE {
+		_ = _ensure_exports(b, ns_sym)
+	}
+
+	save_var := b.var_container
+	save_block := b.block_container
+	save_cont := b.container_sym
+	save_amb := b.in_ambient
+	save_exp_ctx := b.in_export_context
+
+	b.var_container = decl.id
+	b.block_container = decl.id
+	b.container_sym = ns_sym
+	if decl.declare {
+		b.in_ambient = true
+	}
+
+	if nested, is_nested := decl.body.(^ast.Ts_Module_Declaration); is_nested && nested != nil {
+		// In `namespace A.B {}`, `B` is implicitly exported from `A`.
+		b.in_export_context = true
+		_bind_module_decl(b, nested, decl.id)
+	} else {
+		has_exp_decl := false
+		if mb, is_mb := decl.body.(^ast.Ts_Module_Block); is_mb && mb != nil {
+			has_exp_decl = _stmts_have_export_decls(mb.body)
+		}
+		b.in_export_context = b.in_ambient && !has_exp_decl
+		_bind_module_decl_body(b, decl.body, decl.id)
+	}
+
+	b.var_container = save_var
+	b.block_container = save_block
+	b.container_sym = save_cont
+	b.in_ambient = save_amb
+	b.in_export_context = save_exp_ctx
+}
+
+@(private = "file")
+_bind_module_decl_body :: proc(b: ^File_Binder, body: ast.Ts_Module_Decl_Body, parent_id: syntax.Node_Id) {
+	switch bd in body {
+	case ^ast.Ts_Module_Declaration:
+		_bind_module_decl(b, bd, parent_id)
+	case ^ast.Ts_Module_Block:
+		if bd != nil {
+			_record_node(b, bd.id, bd, parent_id)
+			for d in bd.directives {
+				_bind_directive(b, d, bd.id)
+			}
+			_bind_stmt_list(b, bd.body, bd.id)
+		}
+	}
+}
+
+@(private = "file")
+_is_namespace_instantiated :: proc(decl: ^ast.Ts_Module_Declaration) -> bool {
+	if decl == nil || decl.body == nil {
+		return false
+	}
+	switch bd in decl.body {
+	case ^ast.Ts_Module_Declaration:
+		return _is_namespace_instantiated(bd)
+	case ^ast.Ts_Module_Block:
+		if bd == nil {
+			return false
+		}
+		for stmt in bd.body {
+			if _stmt_instantiates_namespace(stmt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_stmt_instantiates_namespace :: proc(stmt: ast.Stmt) -> bool {
+	if stmt == nil {
+		return false
+	}
+	#partial switch s in stmt {
+	case ^ast.Ts_Interface_Declaration, ^ast.Ts_Type_Alias_Declaration, ^ast.Empty_Stmt:
+		return false
+	case ^ast.Ts_Enum_Declaration:
+		return s != nil && !s.is_const
+	case ^ast.Ts_Module_Declaration:
+		return _is_namespace_instantiated(s)
+	case ^ast.Export_Declaration:
+		if s == nil || s.export_kind == .Type {
+			return false
+		}
+		return _stmt_instantiates_namespace(ast.decl_to_stmt(s.declaration))
+	case ^ast.Ts_Import_Equals_Declaration:
+		return s != nil && s.import_kind != .Type
+	}
+	return true
+}
+
+// =============================================================================
+// ES Modules & TypeScript Import / Export Declarations
+// =============================================================================
+
+@(private = "file")
+_bind_import_decl :: proc(b: ^File_Binder, decl: ^ast.Import_Declaration, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	spec := ""
+	if decl.source != nil {
+		_record_node(b, decl.source.id, decl.source, decl.id)
+		spec = string(decl.source.value)
+	}
+	if decl.with_clause != nil {
+		_bind_with_clause(b, decl.with_clause, decl.id)
+	}
+
+	decl_type_only := decl.import_kind == .Type
+	tbl := _ensure_locals(b, b.var_container)
+
+	for sp_item in decl.specifiers {
+		switch s in sp_item {
+		case ^ast.Import_Specifier:
+			if s == nil {
+				continue
+			}
+			_record_node(b, s.id, s, decl.id)
+			imp_atom := _bind_module_export_name(b, s.imported, s.id)
+			if s.local != nil {
+				_record_node(b, s.local.id, s.local, s.id)
+				local_atom := _intern_copy(b, s.local.name)
+				sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, local_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, s.id)
+				if sym := get_symbol(b.pb, sym_id); sym != nil {
+					sym.alias_file = b.file_id
+					sym.alias_specifier = spec
+					sym.alias_export_name = imp_atom
+					sym.alias_kind = .Named_Import
+					sym.is_type_only_alias = decl_type_only || s.import_kind == .Type
+				}
+				_set_node_symbol(b, s.id, sym_id)
+				_set_node_symbol(b, s.local.id, sym_id)
+			}
+
+		case ^ast.Import_Default_Specifier:
+			if s == nil {
+				continue
+			}
+			_record_node(b, s.id, s, decl.id)
+			if s.local != nil {
+				_record_node(b, s.local.id, s.local, s.id)
+				local_atom := _intern_copy(b, s.local.name)
+				sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, local_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, s.id)
+				if sym := get_symbol(b.pb, sym_id); sym != nil {
+					sym.alias_file = b.file_id
+					sym.alias_specifier = spec
+					sym.alias_export_name = str.ATOM_DEFAULT
+					sym.alias_kind = .Default_Import
+					sym.is_type_only_alias = decl_type_only
+				}
+				_set_node_symbol(b, s.id, sym_id)
+				_set_node_symbol(b, s.local.id, sym_id)
+			}
+
+		case ^ast.Import_Namespace_Specifier:
+			if s == nil {
+				continue
+			}
+			_record_node(b, s.id, s, decl.id)
+			if s.local != nil {
+				_record_node(b, s.local.id, s.local, s.id)
+				local_atom := _intern_copy(b, s.local.name)
+				sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, local_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, s.id)
+				if sym := get_symbol(b.pb, sym_id); sym != nil {
+					sym.alias_file = b.file_id
+					sym.alias_specifier = spec
+					sym.alias_export_name = str.ATOM_NONE
+					sym.alias_kind = .Namespace_Import
+					sym.is_type_only_alias = decl_type_only
+				}
+				_set_node_symbol(b, s.id, sym_id)
+				_set_node_symbol(b, s.local.id, sym_id)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_bind_import_equals_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Import_Equals_Declaration, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	is_exported := _should_export_current(b)
+	b.export_next_decl = false
+	b.export_next_type = false
+
+	alias_kind := Alias_Kind.Entity_Import_Equals
+	spec := ""
+	switch mr in decl.module_reference {
+	case ^ast.Ident_Ref:
+		if mr != nil {
+			_record_node(b, mr.id, mr, decl.id)
+		}
+	case ^ast.Ts_Qualified_Name:
+		_bind_ts_qualified_name(b, mr, decl.id)
+	case ^ast.Ts_External_Module_Reference:
+		if mr != nil {
+			_record_node(b, mr.id, mr, decl.id)
+			alias_kind = .Require_Import
+			if mr.expression != nil {
+				_record_node(b, mr.expression.id, mr.expression, mr.id)
+				spec = string(mr.expression.value)
+			}
+		}
+	}
+
+	if decl.name != nil {
+		_record_node(b, decl.name.id, decl.name, decl.id)
+		atom := _intern_copy(b, decl.name.name)
+		sym_id := _declare_in_scope(b, b.var_container, atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, decl.id, is_exported)
+		if sym := get_symbol(b.pb, sym_id); sym != nil {
+			sym.alias_file = b.file_id
+			sym.alias_specifier = spec
+			sym.alias_export_name = str.ATOM_NONE
+			sym.alias_kind = alias_kind
+			sym.is_type_only_alias = decl.import_kind == .Type
+		}
+		_set_node_symbol(b, decl.id, sym_id)
+		_set_node_symbol(b, decl.name.id, sym_id)
+	}
+}
+
+@(private = "file")
+_bind_export_decl :: proc(b: ^File_Binder, decl: ^ast.Export_Declaration, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	b.export_next_decl = true
+	b.export_next_type = decl.export_kind == .Type
+	_bind_stmt(b, ast.decl_to_stmt(decl.declaration), decl.id)
+	b.export_next_decl = false
+	b.export_next_type = false
+}
+
+@(private = "file")
+_bind_export_named_decl :: proc(b: ^File_Binder, decl: ^ast.Export_Named_Declaration, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	decl_type_only := decl.export_kind == .Type
+	exp_tbl := _ensure_exports(b, b.container_sym) if b.container_sym != SYMBOL_ID_NONE else SYMBOL_TABLE_ID_NONE
+
+	for sp_item in decl.specifiers {
+		if sp_item == nil {
+			continue
+		}
+		_record_node(b, sp_item.id, sp_item, decl.id)
+		local_atom := _bind_module_export_name(b, sp_item.local, sp_item.id)
+		exp_atom := _bind_module_export_name(b, sp_item.exported, sp_item.id)
+		if exp_atom == str.ATOM_EMPTY {
+			exp_atom = local_atom
+		}
+		if exp_tbl != SYMBOL_TABLE_ID_NONE && exp_atom != str.ATOM_EMPTY {
+			sym_id := _declare_in_table(b, exp_tbl, b.container_sym, exp_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, sp_item.id)
+			if sym := get_symbol(b.pb, sym_id); sym != nil {
+				sym.alias_file = b.file_id
+				sym.alias_specifier = ""
+				sym.alias_export_name = local_atom
+				sym.alias_kind = .Local_Export
+				sym.is_type_only_alias = decl_type_only || sp_item.export_kind == .Type
+			}
+			_set_node_symbol(b, sp_item.id, sym_id)
+		}
+	}
+}
+
+@(private = "file")
+_bind_export_from_decl :: proc(b: ^File_Binder, decl: ^ast.Export_From_Declaration, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	spec := ""
+	if decl.source != nil {
+		_record_node(b, decl.source.id, decl.source, decl.id)
+		spec = string(decl.source.value)
+	}
+	if decl.with_clause != nil {
+		_bind_with_clause(b, decl.with_clause, decl.id)
+	}
+	decl_type_only := decl.export_kind == .Type
+	exp_tbl := _ensure_exports(b, b.container_sym) if b.container_sym != SYMBOL_ID_NONE else SYMBOL_TABLE_ID_NONE
+
+	for sp_item in decl.specifiers {
+		if sp_item == nil {
+			continue
+		}
+		_record_node(b, sp_item.id, sp_item, decl.id)
+		imp_atom := _bind_module_export_name(b, sp_item.local, sp_item.id)
+		exp_atom := _bind_module_export_name(b, sp_item.exported, sp_item.id)
+		if exp_atom == str.ATOM_EMPTY {
+			exp_atom = imp_atom
+		}
+		if exp_tbl != SYMBOL_TABLE_ID_NONE && exp_atom != str.ATOM_EMPTY {
+			sym_id := _declare_in_table(b, exp_tbl, b.container_sym, exp_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, sp_item.id)
+			if sym := get_symbol(b.pb, sym_id); sym != nil {
+				sym.alias_file = b.file_id
+				sym.alias_specifier = spec
+				sym.alias_export_name = imp_atom
+				sym.alias_kind = .Re_Export
+				sym.is_type_only_alias = decl_type_only || sp_item.export_kind == .Type
+			}
+			_set_node_symbol(b, sp_item.id, sym_id)
+		}
+	}
+}
+
+@(private = "file")
+_bind_export_default_decl :: proc(b: ^File_Binder, decl: ^ast.Export_Default_Declaration, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	exp_tbl := _ensure_exports(b, b.container_sym) if b.container_sym != SYMBOL_ID_NONE else SYMBOL_TABLE_ID_NONE
+
+	switch d in decl.declaration {
+	case ^ast.Function_Node:
+		if d == nil {
+			return
+		}
+		if d.name != nil {
+			b.export_next_decl = false
+			_bind_function_decl(b, d, decl.id)
+			local_sym := b.node_symbol[d.id] if int(d.id) < len(b.node_symbol) else SYMBOL_ID_NONE
+			if exp_tbl != SYMBOL_TABLE_ID_NONE && local_sym != SYMBOL_ID_NONE {
+				_ = symbol_table_pool_set(&b.pb.tables, exp_tbl, str.ATOM_DEFAULT, local_sym)
+			}
+		} else {
+			_record_node(b, d.id, d, decl.id)
+			if exp_tbl != SYMBOL_TABLE_ID_NONE {
+				sym_id := _declare_in_table(b, exp_tbl, b.container_sym, str.ATOM_DEFAULT, {.Function}, SYMBOL_EXCLUDES_FUNCTION, d.id)
+				_set_node_symbol(b, d.id, sym_id)
+				_set_node_symbol(b, decl.id, sym_id)
+			}
+			_bind_function_inner(b, d, false)
+		}
+
+	case ^ast.Class_Node:
+		if d == nil {
+			return
+		}
+		if d.name != nil {
+			b.export_next_decl = false
+			_bind_class(b, d, decl.id, true)
+			local_sym := b.node_symbol[d.id] if int(d.id) < len(b.node_symbol) else SYMBOL_ID_NONE
+			if exp_tbl != SYMBOL_TABLE_ID_NONE && local_sym != SYMBOL_ID_NONE {
+				_ = symbol_table_pool_set(&b.pb.tables, exp_tbl, str.ATOM_DEFAULT, local_sym)
+			}
+		} else {
+			_bind_class(b, d, decl.id, false)
+			cls_sym := b.node_symbol[d.id] if int(d.id) < len(b.node_symbol) else SYMBOL_ID_NONE
+			if exp_tbl != SYMBOL_TABLE_ID_NONE && cls_sym != SYMBOL_ID_NONE {
+				_ = symbol_table_pool_set(&b.pb.tables, exp_tbl, str.ATOM_DEFAULT, cls_sym)
+			}
+		}
+
+	case ^ast.Ts_Interface_Declaration:
+		if d == nil {
+			return
+		}
+		b.export_next_decl = false
+		_bind_interface_decl(b, d, decl.id)
+		local_sym := b.node_symbol[d.id] if int(d.id) < len(b.node_symbol) else SYMBOL_ID_NONE
+		if exp_tbl != SYMBOL_TABLE_ID_NONE && local_sym != SYMBOL_ID_NONE {
+			_ = symbol_table_pool_set(&b.pb.tables, exp_tbl, str.ATOM_DEFAULT, local_sym)
+		}
+
+	case ast.Expr:
+		_bind_expr(b, d, decl.id)
+		if exp_tbl != SYMBOL_TABLE_ID_NONE {
+			unwrapped := ast.expr_without_parens(d)
+			if ir, is_ident := unwrapped.(^ast.Ident_Ref); is_ident && ir != nil {
+				sym_id := _declare_in_table(b, exp_tbl, b.container_sym, str.ATOM_DEFAULT, {.Alias}, SYMBOL_EXCLUDES_ALIAS, decl.id)
+				if sym := get_symbol(b.pb, sym_id); sym != nil {
+					sym.alias_file = b.file_id
+					sym.alias_specifier = ""
+					sym.alias_export_name = _intern_copy(b, ir.name)
+					sym.alias_kind = .Default_Export_Ident
+				}
+				_set_node_symbol(b, decl.id, sym_id)
+			} else {
+				sym_id := _declare_in_table(b, exp_tbl, b.container_sym, str.ATOM_DEFAULT, {.Export_Value}, {.Export_Value}, decl.id)
+				_set_node_symbol(b, decl.id, sym_id)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_bind_export_all_decl :: proc(b: ^File_Binder, decl: ^ast.Export_All_Declaration, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	spec := ""
+	if decl.source != nil {
+		_record_node(b, decl.source.id, decl.source, decl.id)
+		spec = string(decl.source.value)
+	}
+	if decl.with_clause != nil {
+		_bind_with_clause(b, decl.with_clause, decl.id)
+	}
+
+	if decl.exported != nil {
+		// `export * as ns from "spec"`
+		exp_atom := _bind_module_export_name(b, decl.exported, decl.id)
+		exp_tbl := _ensure_exports(b, b.container_sym) if b.container_sym != SYMBOL_ID_NONE else SYMBOL_TABLE_ID_NONE
+		if exp_tbl != SYMBOL_TABLE_ID_NONE && exp_atom != str.ATOM_EMPTY {
+			sym_id := _declare_in_table(b, exp_tbl, b.container_sym, exp_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, decl.id)
+			if sym := get_symbol(b.pb, sym_id); sym != nil {
+				sym.alias_file = b.file_id
+				sym.alias_specifier = spec
+				sym.alias_export_name = str.ATOM_NONE
+				sym.alias_kind = .Namespace_Export
+				sym.is_type_only_alias = decl.export_kind == .Type
+			}
+			_set_node_symbol(b, decl.id, sym_id)
+		}
+	} else {
+		// `export * from "spec"`
+		_, err := append(&b.star_exports, Star_Export_Entry{
+			specifier    = spec,
+			span         = decl.span,
+			node_id      = decl.id,
+			is_type_only = decl.export_kind == .Type,
+		})
+		if err != nil {
+			b.oom = true
+		}
+	}
+}
+
+@(private = "file")
+_bind_export_assignment :: proc(b: ^File_Binder, decl: ^ast.Ts_Export_Assignment, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	_bind_expr(b, decl.expression, decl.id)
+
+	exp_eq_atom := _intern_copy(b, "export=")
+	exp_tbl := _ensure_exports(b, b.container_sym) if b.container_sym != SYMBOL_ID_NONE else SYMBOL_TABLE_ID_NONE
+	unwrapped := ast.expr_without_parens(decl.expression)
+	sym_id: Symbol_Id
+	if ir, is_ident := unwrapped.(^ast.Ident_Ref); is_ident && ir != nil {
+		if exp_tbl != SYMBOL_TABLE_ID_NONE {
+			sym_id = _declare_in_table(b, exp_tbl, b.container_sym, exp_eq_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, decl.id)
+		} else {
+			sym_id = _new_symbol(b, exp_eq_atom, {.Alias}, b.container_sym, Node_Ref{file = b.file_id, node = decl.id})
+		}
+		if sym := get_symbol(b.pb, sym_id); sym != nil {
+			sym.alias_file = b.file_id
+			sym.alias_specifier = ""
+			sym.alias_export_name = _intern_copy(b, ir.name)
+			sym.alias_kind = .Export_Assignment
+		}
+	} else {
+		if exp_tbl != SYMBOL_TABLE_ID_NONE {
+			sym_id = _declare_in_table(b, exp_tbl, b.container_sym, exp_eq_atom, {.Export_Value}, {.Export_Value}, decl.id)
+		} else {
+			sym_id = _new_symbol(b, exp_eq_atom, {.Export_Value}, b.container_sym, Node_Ref{file = b.file_id, node = decl.id})
+		}
+	}
+	b.export_assignment = sym_id
+	_set_node_symbol(b, decl.id, sym_id)
+}
+
+@(private = "file")
+_bind_namespace_export_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Namespace_Export_Declaration, parent_id: syntax.Node_Id) {
+	if decl == nil {
+		return
+	}
+	_record_node(b, decl.id, decl, parent_id)
+	if decl.name != nil {
+		_record_node(b, decl.name.id, decl.name, decl.id)
+	}
+}
+
+@(private = "file")
+_bind_with_clause :: proc(b: ^File_Binder, wc: ^ast.With_Clause, parent_id: syntax.Node_Id) {
+	if wc == nil {
+		return
+	}
+	_record_node(b, wc.id, wc, parent_id)
+	for entry in wc.with_entries {
+		if entry == nil {
+			continue
+		}
+		_record_node(b, entry.id, entry, wc.id)
+		switch k in entry.key {
+		case ^ast.Ident_Name:
+			if k != nil {
+				_record_node(b, k.id, k, entry.id)
+			}
+		case ^ast.String_Literal:
+			if k != nil {
+				_record_node(b, k.id, k, entry.id)
+			}
+		}
+		if entry.value != nil {
+			_record_node(b, entry.value.id, entry.value, entry.id)
+		}
+	}
+}
+
+@(private = "file")
+_bind_module_export_name :: proc(b: ^File_Binder, name: ast.Module_Export_Name, parent_id: syntax.Node_Id) -> str.Atom {
+	switch n in name {
+	case ^ast.Ident_Name:
+		if n != nil {
+			_record_node(b, n.id, n, parent_id)
+			return _intern_copy(b, n.name)
+		}
+	case ^ast.Ident_Ref:
+		if n != nil {
+			_record_node(b, n.id, n, parent_id)
+			return _intern_copy(b, n.name)
+		}
+	case ^ast.String_Literal:
+		if n != nil {
+			_record_node(b, n.id, n, parent_id)
+			return _intern_copy(b, string(n.value))
+		}
+	}
+	return str.ATOM_EMPTY
+}
+
+// =============================================================================
+// Expressions & Conditional Control Flow
+// =============================================================================
+
+@(private = "file")
+_bind_condition :: proc(
+	b: ^File_Binder,
+	expr: ast.Expr,
+	parent_id: syntax.Node_Id,
+	true_target: Flow_Id,
+	false_target: Flow_Id,
+	in_nullish_lhs: bool = false,
+) {
+	if expr == nil {
+		flow_add_antecedent(&b.fb, true_target, flow_create_condition(&b.fb, {.True_Condition}, b.fb.current_flow, nil))
+		flow_add_antecedent(&b.fb, false_target, flow_create_condition(&b.fb, {.False_Condition}, b.fb.current_flow, nil))
+		return
+	}
+
+	// Handle logical / `!` / parenthesized conditions directly for exact short-circuit polarity.
+	#partial switch e in expr {
+	case ^ast.Paren_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_condition(b, e.expression, e.id, true_target, false_target, in_nullish_lhs)
+			return
+		}
+	case ^ast.Unary_Expr:
+		if e != nil && e.op == .Logical_Not {
+			_record_node(b, e.id, e, parent_id)
+			_bind_condition(b, e.argument, e.id, false_target, true_target, false)
+			return
+		}
+	case ^ast.Logical_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_logical_expr_branches(b, e, true_target, false_target)
+			return
+		}
+	case ^ast.Assignment_Expr:
+		if e != nil && syntax.assignment_op_is_logical(e.op) {
+			_record_node(b, e.id, e, parent_id)
+			_bind_logical_assign_branches(b, e, true_target, false_target)
+			return
+		}
+	}
+
+	save_true := b.fb.true_target
+	save_false := b.fb.false_target
+	b.fb.true_target = true_target
+	b.fb.false_target = false_target
+	_bind_expr(b, expr, parent_id)
+	b.fb.true_target = save_true
+	b.fb.false_target = save_false
+
+	flow_add_antecedent(&b.fb, true_target, flow_create_condition(&b.fb, {.True_Condition}, b.fb.current_flow, expr, in_nullish_lhs))
+	flow_add_antecedent(&b.fb, false_target, flow_create_condition(&b.fb, {.False_Condition}, b.fb.current_flow, expr, in_nullish_lhs))
+}
+
+@(private = "file")
+_bind_logical_expr_branches :: proc(
+	b: ^File_Binder,
+	e: ^ast.Logical_Expr,
+	true_target: Flow_Id,
+	false_target: Flow_Id,
+) {
+	pre_right := flow_create_branch_label(&b.fb)
+	switch e.op {
+	case .And:
+		_bind_condition(b, e.left, e.id, pre_right, false_target)
+	case .Or:
+		_bind_condition(b, e.left, e.id, true_target, pre_right)
+	case .Coalesce:
+		_bind_condition(b, e.left, e.id, true_target, pre_right, true)
+	}
+	b.fb.current_flow = flow_finish_label(&b.fb, pre_right)
+	_bind_condition(b, e.right, e.id, true_target, false_target)
+}
+
+@(private = "file")
+_bind_logical_assign_branches :: proc(
+	b: ^File_Binder,
+	e: ^ast.Assignment_Expr,
+	true_target: Flow_Id,
+	false_target: Flow_Id,
+) {
+	_set_node_flow(b, e.id, b.fb.current_flow)
+	pre_right := flow_create_branch_label(&b.fb)
+	left_expr := _assign_target_as_expr(e.left)
+	if e.op == .Logical_And {
+		_bind_assign_target(b, e.left, e.id)
+		flow_add_antecedent(&b.fb, pre_right, flow_create_condition(&b.fb, {.True_Condition}, b.fb.current_flow, left_expr))
+		flow_add_antecedent(&b.fb, false_target, flow_create_condition(&b.fb, {.False_Condition}, b.fb.current_flow, left_expr))
+	} else {
+		is_nullish := e.op == .Logical_Nullish
+		_bind_assign_target(b, e.left, e.id)
+		flow_add_antecedent(&b.fb, true_target, flow_create_condition(&b.fb, {.True_Condition}, b.fb.current_flow, left_expr, is_nullish))
+		flow_add_antecedent(&b.fb, pre_right, flow_create_condition(&b.fb, {.False_Condition}, b.fb.current_flow, left_expr, is_nullish))
+	}
+	b.fb.current_flow = flow_finish_label(&b.fb, pre_right)
+	_bind_expr(b, e.right, e.id)
+	_bind_assign_target_flow(b, e.left)
+	flow_add_antecedent(&b.fb, true_target, flow_create_condition(&b.fb, {.True_Condition}, b.fb.current_flow, e))
+	flow_add_antecedent(&b.fb, false_target, flow_create_condition(&b.fb, {.False_Condition}, b.fb.current_flow, e))
+}
+
+@(private = "file")
+_bind_expr :: proc(b: ^File_Binder, expr: ast.Expr, parent_id: syntax.Node_Id) {
+	if expr == nil {
+		return
+	}
+	switch e in expr {
+	case ^ast.Invalid_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+		}
+	case ^ast.Boolean_Literal:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+		}
+	case ^ast.Null_Literal:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+		}
+	case ^ast.Numeric_Literal:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+		}
+	case ^ast.BigInt_Literal:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+		}
+	case ^ast.String_Literal:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+		}
+	case ^ast.RegExp_Literal:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+		}
+	case ^ast.Ident_Ref:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_set_node_flow(b, e.id, b.fb.current_flow)
+		}
+	case ^ast.This_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_set_node_flow(b, e.id, b.fb.current_flow)
+		}
+	case ^ast.Super_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_set_node_flow(b, e.id, b.fb.current_flow)
+		}
+	case ^ast.Import_Meta:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_set_node_flow(b, e.id, b.fb.current_flow)
+		}
+	case ^ast.New_Target:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_set_node_flow(b, e.id, b.fb.current_flow)
+		}
+	case ^ast.Array_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			for elem in e.elements {
+				switch el in elem {
+				case ^ast.Spread_Element:
+					if el != nil {
+						_record_node(b, el.id, el, e.id)
+						_bind_expr(b, el.argument, el.id)
+					}
+				case ^ast.Elision:
+					if el != nil {
+						_record_node(b, el.id, el, e.id)
+					}
+				case ast.Expr:
+					_bind_expr(b, el, e.id)
+				}
+			}
+		}
+	case ^ast.Object_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			for prop in e.properties {
+				switch pr in prop {
+				case ^ast.Object_Property:
+					if pr != nil {
+						_record_node(b, pr.id, pr, e.id)
+						_bind_property_key(b, pr.key, pr.id, .Computed in pr.flags)
+						_bind_expr(b, pr.value, pr.id)
+					}
+				case ^ast.Object_Method_Property:
+					if pr != nil {
+						_record_node(b, pr.id, pr, e.id)
+						_bind_property_key(b, pr.key, pr.id, .Computed in pr.flags)
+						_bind_function_expr(b, pr.value, pr.id)
+					}
+				case ^ast.Spread_Element:
+					if pr != nil {
+						_record_node(b, pr.id, pr, e.id)
+						_bind_expr(b, pr.argument, pr.id)
+					}
+				}
+			}
+		}
+	case ^ast.Function_Node:
+		_bind_function_expr(b, e, parent_id)
+	case ^ast.Arrow_Function_Expr:
+		_bind_arrow_function(b, e, parent_id)
+	case ^ast.Class_Node:
+		_bind_class(b, e, parent_id, false)
+	case ^ast.Template_Literal:
+		_bind_template_literal(b, e, parent_id)
+	case ^ast.Tagged_Template_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.tag, e.id)
+			_bind_type_arg_instantiation(b, e.type_arguments, e.id)
+			_bind_template_literal(b, e.quasi, e.id)
+		}
+	case ^ast.Computed_Member_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.object, e.id)
+			_bind_expr(b, e.expression, e.id)
+			_set_node_flow(b, e.id, b.fb.current_flow)
+		}
+	case ^ast.Static_Member_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.object, e.id)
+			if e.property != nil {
+				_record_node(b, e.property.id, e.property, e.id)
+			}
+			_set_node_flow(b, e.id, b.fb.current_flow)
+		}
+	case ^ast.Private_Field_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.object, e.id)
+			if e.field != nil {
+				_record_node(b, e.field.id, e.field, e.id)
+			}
+			_set_node_flow(b, e.id, b.fb.current_flow)
+		}
+	case ^ast.Call_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.callee, e.id)
+			_bind_type_arg_instantiation(b, e.type_arguments, e.id)
+			_bind_arguments(b, e.arguments, e.id)
+			_set_node_flow(b, e.id, b.fb.current_flow)
+			if is_array_mutation_call(e) {
+				b.fb.current_flow = flow_create_mutation(&b.fb, {.Array_Mutation}, b.fb.current_flow, e.id)
+			}
+		}
+	case ^ast.New_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.callee, e.id)
+			_bind_type_arg_instantiation(b, e.type_arguments, e.id)
+			_bind_arguments(b, e.arguments, e.id)
+			_set_node_flow(b, e.id, b.fb.current_flow)
+		}
+	case ^ast.Update_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_simple_assign_target(b, e.argument, e.id)
+			_set_node_flow(b, e.id, b.fb.current_flow)
+			if is_narrowable_simple_target(e.argument) {
+				b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, e.id)
+			}
+		}
+	case ^ast.Unary_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.argument, e.id)
+			if e.op == .Delete {
+				if sm, is_sm := e.argument.(^ast.Static_Member_Expr); is_sm && sm != nil && is_narrowable_reference(sm) {
+					b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, sm.id)
+				} else if cm, is_cm := e.argument.(^ast.Computed_Member_Expr); is_cm && cm != nil && is_narrowable_reference(cm) {
+					b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, cm.id)
+				}
+			}
+		}
+	case ^ast.Binary_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.left, e.id)
+			_bind_expr(b, e.right, e.id)
+		}
+	case ^ast.Private_In_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			if e.left != nil {
+				_record_node(b, e.left.id, e.left, e.id)
+			}
+			_bind_expr(b, e.right, e.id)
+		}
+	case ^ast.Logical_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			post_label := flow_create_branch_label(&b.fb)
+			save_flow := b.fb.current_flow
+			save_effects := b.fb.has_flow_effects
+			b.fb.has_flow_effects = false
+			_bind_logical_expr_branches(b, e, post_label, post_label)
+			if b.fb.has_flow_effects {
+				b.fb.current_flow = flow_finish_label(&b.fb, post_label)
+			} else {
+				b.fb.current_flow = save_flow
+			}
+			b.fb.has_flow_effects = b.fb.has_flow_effects || save_effects
+		}
+	case ^ast.Conditional_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			true_label := flow_create_branch_label(&b.fb)
+			false_label := flow_create_branch_label(&b.fb)
+			post_label := flow_create_branch_label(&b.fb)
+			save_flow := b.fb.current_flow
+			save_effects := b.fb.has_flow_effects
+			b.fb.has_flow_effects = false
+
+			_bind_condition(b, e.test, e.id, true_label, false_label)
+			b.fb.current_flow = flow_finish_label(&b.fb, true_label)
+			_bind_expr(b, e.consequent, e.id)
+			flow_add_antecedent(&b.fb, post_label, b.fb.current_flow)
+
+			b.fb.current_flow = flow_finish_label(&b.fb, false_label)
+			_bind_expr(b, e.alternate, e.id)
+			flow_add_antecedent(&b.fb, post_label, b.fb.current_flow)
+
+			if b.fb.has_flow_effects {
+				b.fb.current_flow = flow_finish_label(&b.fb, post_label)
+			} else {
+				b.fb.current_flow = save_flow
+			}
+			b.fb.has_flow_effects = b.fb.has_flow_effects || save_effects
+		}
+	case ^ast.Assignment_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			if syntax.assignment_op_is_logical(e.op) {
+				post_label := flow_create_branch_label(&b.fb)
+				save_flow := b.fb.current_flow
+				save_effects := b.fb.has_flow_effects
+				b.fb.has_flow_effects = false
+				_bind_logical_assign_branches(b, e, post_label, post_label)
+				if b.fb.has_flow_effects {
+					b.fb.current_flow = flow_finish_label(&b.fb, post_label)
+				} else {
+					b.fb.current_flow = save_flow
+				}
+				b.fb.has_flow_effects = b.fb.has_flow_effects || save_effects
+			} else {
+				_set_node_flow(b, e.id, b.fb.current_flow)
+				_bind_assign_target(b, e.left, e.id)
+				_bind_expr(b, e.right, e.id)
+				_bind_assign_target_flow(b, e.left)
+				if is_array_mutation_assign(e) {
+					b.fb.current_flow = flow_create_mutation(&b.fb, {.Array_Mutation}, b.fb.current_flow, e.id)
+				}
+			}
+		}
+	case ^ast.Sequence_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			for sub in e.expressions {
+				_bind_expr(b, sub, e.id)
+				_maybe_bind_call_flow(b, sub)
+			}
+		}
+	case ^ast.Await_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.argument, e.id)
+			_set_node_flow(b, e.id, b.fb.current_flow)
+		}
+	case ^ast.Chain_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_chain_elem(b, e.expression, e.id)
+		}
+	case ^ast.Paren_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.expression, e.id)
+		}
+	case ^ast.Yield_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.argument, e.id)
+			_set_node_flow(b, e.id, b.fb.current_flow)
+		}
+	case ^ast.Import_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.source, e.id)
+			_bind_expr(b, e.options, e.id)
+		}
+	case ^ast.V8_Intrinsic_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			if e.name != nil {
+				_record_node(b, e.name.id, e.name, e.id)
+			}
+			_bind_arguments(b, e.arguments, e.id)
+		}
+	case ^ast.Ts_As_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.expression, e.id)
+			// Handles `expr as const` cleanly without emitting bogus errors.
+			_bind_ts_type(b, e.type_annotation, e.id)
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.expression, e.id)
+			_bind_ts_type(b, e.type_annotation, e.id)
+		}
+	case ^ast.Ts_Type_Assertion:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			// Handles `<const>expr` cleanly without emitting bogus errors.
+			_bind_ts_type(b, e.type_annotation, e.id)
+			_bind_expr(b, e.expression, e.id)
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.expression, e.id)
+		}
+	case ^ast.Ts_Instantiation_Expr:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_expr(b, e.expression, e.id)
+			_bind_type_arg_instantiation(b, e.type_arguments, e.id)
+		}
+	}
+}
+
+@(private = "file")
+_bind_template_literal :: proc(b: ^File_Binder, tl: ^ast.Template_Literal, parent_id: syntax.Node_Id) {
+	if tl == nil {
+		return
+	}
+	_record_node(b, tl.id, tl, parent_id)
+	for q in tl.quasis {
+		if q != nil {
+			_record_node(b, q.id, q, tl.id)
+		}
+	}
+	for ex in tl.expressions {
+		_bind_expr(b, ex, tl.id)
+	}
+}
+
+@(private = "file")
+_bind_arguments :: proc(b: ^File_Binder, args: []ast.Argument, parent_id: syntax.Node_Id) {
+	for arg in args {
+		switch a in arg {
+		case ^ast.Spread_Element:
+			if a != nil {
+				_record_node(b, a.id, a, parent_id)
+				_bind_expr(b, a.argument, a.id)
+			}
+		case ast.Expr:
+			_bind_expr(b, a, parent_id)
+		}
+	}
+}
+
+@(private = "file")
+_bind_chain_elem :: proc(b: ^File_Binder, elem: ast.Chain_Elem, parent_id: syntax.Node_Id) {
+	switch c in elem {
+	case ^ast.Call_Expr:
+		_bind_expr(b, c, parent_id)
+	case ^ast.Ts_Non_Null_Expr:
+		_bind_expr(b, c, parent_id)
+	case ^ast.Computed_Member_Expr:
+		_bind_expr(b, c, parent_id)
+	case ^ast.Static_Member_Expr:
+		_bind_expr(b, c, parent_id)
+	case ^ast.Private_Field_Expr:
+		_bind_expr(b, c, parent_id)
+	}
+}
+
+@(private = "file")
+_bind_assign_target :: proc(b: ^File_Binder, target: ast.Assign_Target, parent_id: syntax.Node_Id) {
+	if target == nil {
+		return
+	}
+	switch t in target {
+	case ^ast.Invalid_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Ident_Ref:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Computed_Member_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Static_Member_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Private_Field_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Ts_As_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Ts_Satisfies_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Ts_Non_Null_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Ts_Type_Assertion:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Array_Assign_Target:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			for elem in t.elements {
+				switch el in elem {
+				case ^ast.Elision:
+					if el != nil {
+						_record_node(b, el.id, el, t.id)
+					}
+				case ^ast.Assign_Target_With_Default:
+					if el != nil {
+						_record_node(b, el.id, el, t.id)
+						_bind_assign_target(b, el.binding, el.id)
+						_bind_expr(b, el.init, el.id)
+					}
+				case ast.Assign_Target:
+					_bind_assign_target(b, el, t.id)
+				}
+			}
+			if t.rest != nil {
+				_record_node(b, t.rest.id, t.rest, t.id)
+				_bind_assign_target(b, t.rest.target, t.rest.id)
+			}
+		}
+	case ^ast.Object_Assign_Target:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			for prop in t.properties {
+				switch pr in prop {
+				case ^ast.Assign_Target_Property_Ident:
+					if pr != nil {
+						_record_node(b, pr.id, pr, t.id)
+						_bind_expr(b, pr.binding, pr.id)
+						_bind_expr(b, pr.init, pr.id)
+					}
+				case ^ast.Assign_Target_Property_Property:
+					if pr != nil {
+						_record_node(b, pr.id, pr, t.id)
+						_bind_property_key(b, pr.name, pr.id, pr.computed)
+						switch mb in pr.binding {
+						case ^ast.Assign_Target_With_Default:
+							if mb != nil {
+								_record_node(b, mb.id, mb, pr.id)
+								_bind_assign_target(b, mb.binding, mb.id)
+								_bind_expr(b, mb.init, mb.id)
+							}
+						case ast.Assign_Target:
+							_bind_assign_target(b, mb, pr.id)
+						}
+					}
+				}
+			}
+			if t.rest != nil {
+				_record_node(b, t.rest.id, t.rest, t.id)
+				_bind_assign_target(b, t.rest.target, t.rest.id)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_bind_simple_assign_target :: proc(b: ^File_Binder, target: ast.Simple_Assign_Target, parent_id: syntax.Node_Id) {
+	if target == nil {
+		return
+	}
+	switch t in target {
+	case ^ast.Invalid_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Ident_Ref:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Computed_Member_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Static_Member_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Private_Field_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Ts_As_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Ts_Satisfies_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Ts_Non_Null_Expr:
+		_bind_expr(b, t, parent_id)
+	case ^ast.Ts_Type_Assertion:
+		_bind_expr(b, t, parent_id)
+	}
+}
+
+@(private = "file")
+_bind_assign_target_flow :: proc(b: ^File_Binder, target: ast.Assign_Target) {
+	if target == nil {
+		return
+	}
+	switch t in target {
+	case ^ast.Invalid_Expr, ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion:
+	case ^ast.Ident_Ref:
+		if t != nil {
+			b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, t.id)
+		}
+	case ^ast.Static_Member_Expr:
+		if t != nil && is_narrowable_reference(t) {
+			b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, t.id)
+		}
+	case ^ast.Computed_Member_Expr:
+		if t != nil && is_narrowable_reference(t) {
+			b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, t.id)
+		}
+	case ^ast.Private_Field_Expr:
+		if t != nil && is_narrowable_reference(t) {
+			b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, t.id)
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if t != nil && is_narrowable_reference(t) {
+			b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, t.id)
+		}
+	case ^ast.Array_Assign_Target:
+		if t != nil {
+			for elem in t.elements {
+				switch el in elem {
+				case ^ast.Elision:
+				case ^ast.Assign_Target_With_Default:
+					if el != nil {
+						_bind_assign_target_flow(b, el.binding)
+					}
+				case ast.Assign_Target:
+					_bind_assign_target_flow(b, el)
+				}
+			}
+			if t.rest != nil {
+				_bind_assign_target_flow(b, t.rest.target)
+			}
+		}
+	case ^ast.Object_Assign_Target:
+		if t != nil {
+			for prop in t.properties {
+				switch pr in prop {
+				case ^ast.Assign_Target_Property_Ident:
+					if pr != nil && pr.binding != nil {
+						b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, pr.binding.id)
+					}
+				case ^ast.Assign_Target_Property_Property:
+					if pr != nil {
+						switch mb in pr.binding {
+						case ^ast.Assign_Target_With_Default:
+							if mb != nil {
+								_bind_assign_target_flow(b, mb.binding)
+							}
+						case ast.Assign_Target:
+							_bind_assign_target_flow(b, mb)
+						}
+					}
+				}
+			}
+			if t.rest != nil {
+				_bind_assign_target_flow(b, t.rest.target)
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_assign_target_as_expr :: proc "contextless" (target: ast.Assign_Target) -> ast.Expr {
+	#partial switch t in target {
+	case ^ast.Ident_Ref:
+		return t
+	case ^ast.Computed_Member_Expr:
+		return t
+	case ^ast.Static_Member_Expr:
+		return t
+	case ^ast.Private_Field_Expr:
+		return t
+	case ^ast.Ts_As_Expr:
+		return t
+	case ^ast.Ts_Satisfies_Expr:
+		return t
+	case ^ast.Ts_Non_Null_Expr:
+		return t
+	case ^ast.Ts_Type_Assertion:
+		return t
+	}
+	return nil
+}
+
+// =============================================================================
+// TypeScript Types & Signatures
+// =============================================================================
+
+@(private = "file")
+_bind_type_annotation :: proc(b: ^File_Binder, ta: ^ast.Ts_Type_Annotation, parent_id: syntax.Node_Id) {
+	if ta == nil {
+		return
+	}
+	_record_node(b, ta.id, ta, parent_id)
+	_bind_ts_type(b, ta.type_annotation, ta.id)
+}
+
+@(private = "file")
+_bind_type_param_decl :: proc(
+	b: ^File_Binder,
+	tpd: ^ast.Ts_Type_Parameter_Declaration,
+	parent_id: syntax.Node_Id,
+	scope_container: syntax.Node_Id,
+) {
+	if tpd == nil {
+		return
+	}
+	_record_node(b, tpd.id, tpd, parent_id)
+	tbl := _ensure_locals(b, scope_container)
+	for tp in tpd.params {
+		if tp == nil {
+			continue
+		}
+		_record_node(b, tp.id, tp, tpd.id)
+		if tp.name != nil {
+			_record_node(b, tp.name.id, tp.name, tp.id)
+			atom := _intern_copy(b, tp.name.name)
+			sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, atom, {.Type_Parameter}, SYMBOL_EXCLUDES_TYPE_PARAMETER, tp.id, false)
+			_set_node_symbol(b, tp.id, sym_id)
+			_set_node_symbol(b, tp.name.id, sym_id)
+		}
+		_bind_ts_type(b, tp.constraint, tp.id)
+		_bind_ts_type(b, tp.default_type, tp.id)
+	}
+}
+
+@(private = "file")
+_bind_type_arg_instantiation :: proc(b: ^File_Binder, inst: ^ast.Ts_Type_Parameter_Instantiation, parent_id: syntax.Node_Id) {
+	if inst == nil {
+		return
+	}
+	_record_node(b, inst.id, inst, parent_id)
+	for t in inst.params {
+		_bind_ts_type(b, t, inst.id)
+	}
+}
+
+@(private = "file")
+_bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: syntax.Node_Id, owner_sym: Symbol_Id) {
+	if sig == nil {
+		return
+	}
+	switch s in sig {
+	case ^ast.Ts_Property_Signature:
+		if s == nil {
+			return
+		}
+		_record_node(b, s.id, s, parent_id)
+		_bind_property_key(b, s.key, s.id, s.computed)
+		if owner_sym != SYMBOL_ID_NONE {
+			if name_atom, has_name := _property_key_atom(b, s.key, s.computed); has_name {
+				flags := Check_Symbol_Flags{.Property}
+				if s.optional {
+					flags += {.Optional}
+				}
+				if s.readonly {
+					flags += {.Readonly}
+				}
+				mem_tbl := _ensure_members(b, owner_sym)
+				sym_id := _declare_in_table(b, mem_tbl, owner_sym, name_atom, flags, SYMBOL_EXCLUDES_PROPERTY, s.id)
+				_set_node_symbol(b, s.id, sym_id)
+			}
+		}
+		_bind_type_annotation(b, s.type_annotation, s.id)
+
+	case ^ast.Ts_Method_Signature:
+		if s == nil {
+			return
+		}
+		_record_node(b, s.id, s, parent_id)
+		_bind_property_key(b, s.key, s.id, s.computed)
+		if owner_sym != SYMBOL_ID_NONE {
+			if name_atom, has_name := _property_key_atom(b, s.key, s.computed); has_name {
+				flags: Check_Symbol_Flags
+				excludes: Check_Symbol_Flags
+				switch s.kind {
+				case .Method:
+					flags = {.Method}
+					excludes = SYMBOL_EXCLUDES_METHOD
+				case .Get:
+					flags = {.Get_Accessor}
+					excludes = SYMBOL_EXCLUDES_GET_ACCESSOR
+				case .Set:
+					flags = {.Set_Accessor}
+					excludes = SYMBOL_EXCLUDES_SET_ACCESSOR
+				}
+				if s.optional {
+					flags += {.Optional}
+				}
+				mem_tbl := _ensure_members(b, owner_sym)
+				sym_id := _declare_in_table(b, mem_tbl, owner_sym, name_atom, flags, excludes, s.id)
+				_set_node_symbol(b, s.id, sym_id)
+			}
+		}
+		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
+		_bind_this_param(b, s.this_param, s.id)
+		_bind_formal_params(b, s.params, s.id, s.id, false)
+		_bind_type_annotation(b, s.return_type, s.id)
+
+	case ^ast.Ts_Call_Signature_Declaration:
+		if s == nil {
+			return
+		}
+		_record_node(b, s.id, s, parent_id)
+		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
+		_bind_this_param(b, s.this_param, s.id)
+		_bind_formal_params(b, s.params, s.id, s.id, false)
+		_bind_type_annotation(b, s.return_type, s.id)
+
+	case ^ast.Ts_Construct_Signature_Declaration:
+		if s == nil {
+			return
+		}
+		_record_node(b, s.id, s, parent_id)
+		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
+		_bind_formal_params(b, s.params, s.id, s.id, false)
+		_bind_type_annotation(b, s.return_type, s.id)
+
+	case ^ast.Ts_Index_Signature:
+		_bind_ts_index_signature(b, s, parent_id)
+	}
+}
+
+@(private = "file")
+_bind_ts_index_signature :: proc(b: ^File_Binder, s: ^ast.Ts_Index_Signature, parent_id: syntax.Node_Id) {
+	if s == nil {
+		return
+	}
+	_record_node(b, s.id, s, parent_id)
+	for p in s.parameters {
+		if p == nil {
+			continue
+		}
+		_record_node(b, p.id, p, s.id)
+		_bind_type_annotation(b, p.type_annotation, p.id)
+	}
+	_bind_type_annotation(b, s.type_annotation, s.id)
+}
+
+@(private = "file")
+_bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_Id) {
+	if ty == nil {
+		return
+	}
+	switch t in ty {
+	case ^ast.Invalid_Ts_Type:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_Any_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_BigInt_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_Boolean_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_Intrinsic_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_Never_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_Null_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_Number_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_Object_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_String_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_Symbol_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_This_Type:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_Undefined_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_Unknown_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Ts_Void_Keyword:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+	case ^ast.Jsdoc_Unknown_Type:
+		if t != nil { _record_node(b, t.id, t, parent_id) }
+
+	case ^ast.Ts_Array_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			_bind_ts_type(b, t.element_type, t.id)
+		}
+	case ^ast.Ts_Conditional_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			_bind_ts_type(b, t.check_type, t.id)
+			save_cond := b.conditional_node
+			b.conditional_node = t.id
+			_bind_ts_type(b, t.extends_type, t.id)
+			b.conditional_node = save_cond
+			_bind_ts_type(b, t.true_type, t.id)
+			_bind_ts_type(b, t.false_type, t.id)
+		}
+	case ^ast.Ts_Constructor_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			_bind_type_param_decl(b, t.type_parameters, t.id, t.id)
+			_bind_formal_params(b, t.params, t.id, t.id, false)
+			_bind_type_annotation(b, t.return_type, t.id)
+		}
+	case ^ast.Ts_Function_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			_bind_type_param_decl(b, t.type_parameters, t.id, t.id)
+			_bind_this_param(b, t.this_param, t.id)
+			_bind_formal_params(b, t.params, t.id, t.id, false)
+			_bind_type_annotation(b, t.return_type, t.id)
+		}
+	case ^ast.Ts_Import_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			if t.source != nil {
+				_record_node(b, t.source.id, t.source, t.id)
+			}
+			if t.options != nil {
+				_bind_expr(b, t.options, t.id)
+			}
+			_bind_import_type_qualifier(b, t.qualifier, t.id)
+			_bind_type_arg_instantiation(b, t.type_arguments, t.id)
+		}
+	case ^ast.Ts_Indexed_Access_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			_bind_ts_type(b, t.object_type, t.id)
+			_bind_ts_type(b, t.index_type, t.id)
+		}
+	case ^ast.Ts_Infer_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			if t.type_parameter != nil {
+				tp := t.type_parameter
+				_record_node(b, tp.id, tp, t.id)
+				if tp.name != nil {
+					_record_node(b, tp.name.id, tp.name, tp.id)
+					if b.conditional_node != syntax.NODE_ID_NONE {
+						tbl := _ensure_locals(b, b.conditional_node)
+						atom := _intern_copy(b, tp.name.name)
+						sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, atom, {.Type_Parameter}, SYMBOL_EXCLUDES_TYPE_PARAMETER, tp.id, false)
+						_set_node_symbol(b, tp.id, sym_id)
+						_set_node_symbol(b, tp.name.id, sym_id)
+					}
+				}
+				_bind_ts_type(b, tp.constraint, tp.id)
+				_bind_ts_type(b, tp.default_type, tp.id)
+			}
+		}
+	case ^ast.Ts_Intersection_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			for sub in t.types {
+				_bind_ts_type(b, sub, t.id)
+			}
+		}
+	case ^ast.Ts_Literal_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			switch lit in t.literal {
+			case ^ast.Boolean_Literal:
+				_bind_expr(b, lit, t.id)
+			case ^ast.Numeric_Literal:
+				_bind_expr(b, lit, t.id)
+			case ^ast.BigInt_Literal:
+				_bind_expr(b, lit, t.id)
+			case ^ast.String_Literal:
+				_bind_expr(b, lit, t.id)
+			case ^ast.Template_Literal:
+				_bind_template_literal(b, lit, t.id)
+			case ^ast.Unary_Expr:
+				_bind_expr(b, lit, t.id)
+			}
+		}
+	case ^ast.Ts_Mapped_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			if t.type_parameter != nil {
+				tp := t.type_parameter
+				_record_node(b, tp.id, tp, t.id)
+				if tp.name != nil {
+					_record_node(b, tp.name.id, tp.name, tp.id)
+					tbl := _ensure_locals(b, t.id)
+					atom := _intern_copy(b, tp.name.name)
+					sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, atom, {.Type_Parameter}, SYMBOL_EXCLUDES_TYPE_PARAMETER, tp.id, false)
+					_set_node_symbol(b, tp.id, sym_id)
+					_set_node_symbol(b, tp.name.id, sym_id)
+				}
+				_bind_ts_type(b, tp.constraint, tp.id)
+				_bind_ts_type(b, tp.default_type, tp.id)
+			}
+			_bind_ts_type(b, t.name_type, t.id)
+			_bind_ts_type(b, t.type_annotation, t.id)
+		}
+	case ^ast.Ts_Named_Tuple_Member:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			if t.label != nil {
+				_record_node(b, t.label.id, t.label, t.id)
+			}
+			_bind_ts_tuple_elem(b, t.element_type, t.id)
+		}
+	case ^ast.Ts_Parenthesized_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			_bind_ts_type(b, t.type_annotation, t.id)
+		}
+	case ^ast.Ts_Template_Literal_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			for q in t.quasis {
+				if q != nil {
+					_record_node(b, q.id, q, t.id)
+				}
+			}
+			for sub in t.types {
+				_bind_ts_type(b, sub, t.id)
+			}
+		}
+	case ^ast.Ts_Tuple_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			for elem in t.element_types {
+				_bind_ts_tuple_elem(b, elem, t.id)
+			}
+		}
+	case ^ast.Ts_Type_Literal:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			tl_sym := _new_symbol(b, str.ATOM_EMPTY, {.Type_Literal}, SYMBOL_ID_NONE, Node_Ref{file = b.file_id, node = t.id})
+			if sym := get_symbol(b.pb, tl_sym); sym != nil {
+				sym.value_declaration = NODE_REF_NONE
+			}
+			_set_node_symbol(b, t.id, tl_sym)
+			for m in t.members {
+				_bind_ts_signature(b, m, t.id, tl_sym)
+			}
+		}
+	case ^ast.Ts_Type_Operator:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			_bind_ts_type(b, t.type_annotation, t.id)
+		}
+	case ^ast.Ts_Type_Predicate:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			switch pn in t.parameter_name {
+			case ^ast.Ident_Name:
+				if pn != nil {
+					_record_node(b, pn.id, pn, t.id)
+				}
+			case ^ast.Ts_This_Type:
+				if pn != nil {
+					_record_node(b, pn.id, pn, t.id)
+				}
+			}
+			_bind_type_annotation(b, t.type_annotation, t.id)
+		}
+	case ^ast.Ts_Type_Query:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			save_tq := b.in_type_query
+			b.in_type_query = true
+			switch en in t.expr_name {
+			case ^ast.Ident_Ref:
+				if en != nil {
+					_record_node(b, en.id, en, t.id)
+					_set_node_flow(b, en.id, b.fb.current_flow)
+				}
+			case ^ast.Ts_Qualified_Name:
+				_bind_ts_qualified_name(b, en, t.id)
+			case ^ast.This_Expr:
+				if en != nil {
+					_record_node(b, en.id, en, t.id)
+					_set_node_flow(b, en.id, b.fb.current_flow)
+				}
+			case ^ast.Ts_Import_Type:
+				_bind_ts_type(b, en, t.id)
+			}
+			b.in_type_query = save_tq
+			_bind_type_arg_instantiation(b, t.type_arguments, t.id)
+		}
+	case ^ast.Ts_Type_Reference:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			_bind_ts_type_name(b, t.type_name, t.id)
+			_bind_type_arg_instantiation(b, t.type_arguments, t.id)
+		}
+	case ^ast.Ts_Union_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			for sub in t.types {
+				_bind_ts_type(b, sub, t.id)
+			}
+		}
+	case ^ast.Jsdoc_Nullable_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			_bind_ts_type(b, t.type_annotation, t.id)
+		}
+	case ^ast.Jsdoc_Non_Nullable_Type:
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			_bind_ts_type(b, t.type_annotation, t.id)
+		}
+	}
+}
+
+@(private = "file")
+_bind_ts_tuple_elem :: proc(b: ^File_Binder, elem: ast.Ts_Tuple_Elem, parent_id: syntax.Node_Id) {
+	switch e in elem {
+	case ^ast.Ts_Optional_Type:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_ts_type(b, e.type_annotation, e.id)
+		}
+	case ^ast.Ts_Rest_Type:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+			_bind_ts_type(b, e.type_annotation, e.id)
+		}
+	case ast.Ts_Type:
+		_bind_ts_type(b, e, parent_id)
+	}
+}
+
+@(private = "file")
+_bind_ts_type_name :: proc(b: ^File_Binder, tn: ast.Ts_Type_Name, parent_id: syntax.Node_Id) {
+	switch n in tn {
+	case ^ast.Ident_Ref:
+		if n != nil {
+			_record_node(b, n.id, n, parent_id)
+			if b.in_type_query {
+				_set_node_flow(b, n.id, b.fb.current_flow)
+			}
+		}
+	case ^ast.Ts_Qualified_Name:
+		_bind_ts_qualified_name(b, n, parent_id)
+	case ^ast.This_Expr:
+		if n != nil {
+			_record_node(b, n.id, n, parent_id)
+			if b.in_type_query {
+				_set_node_flow(b, n.id, b.fb.current_flow)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_bind_ts_qualified_name :: proc(b: ^File_Binder, qn: ^ast.Ts_Qualified_Name, parent_id: syntax.Node_Id) {
+	if qn == nil {
+		return
+	}
+	_record_node(b, qn.id, qn, parent_id)
+	if b.in_type_query {
+		_set_node_flow(b, qn.id, b.fb.current_flow)
+	}
+	_bind_ts_type_name(b, qn.left, qn.id)
+	if qn.right != nil {
+		_record_node(b, qn.right.id, qn.right, qn.id)
+	}
+}
+
+@(private = "file")
+_bind_import_type_qualifier :: proc(b: ^File_Binder, q: ast.Ts_Import_Type_Qualifier, parent_id: syntax.Node_Id) {
+	switch v in q {
+	case ^ast.Ident_Name:
+		if v != nil {
+			_record_node(b, v.id, v, parent_id)
+		}
+	case ^ast.Ts_Import_Type_Qualified_Name:
+		if v != nil {
+			_record_node(b, v.id, v, parent_id)
+			_bind_import_type_qualifier(b, v.left, v.id)
+			if v.right != nil {
+				_record_node(b, v.right.id, v.right, v.id)
+			}
+		}
+	}
+}
+
+// =============================================================================
+// Property Keys & Class Modifier Helpers
+// =============================================================================
+
+@(private = "file")
+_bind_property_key :: proc(b: ^File_Binder, key: ast.Property_Key, parent_id: syntax.Node_Id, computed: bool) {
+	_ = computed
+	switch k in key {
+	case ^ast.Ident_Name:
+		if k != nil {
+			_record_node(b, k.id, k, parent_id)
+		}
+	case ^ast.Private_Ident:
+		if k != nil {
+			_record_node(b, k.id, k, parent_id)
+		}
+	case ast.Expr:
+		_bind_expr(b, k, parent_id)
+	}
+}
+
+@(private = "file", require_results)
+_property_key_atom :: proc(b: ^File_Binder, key: ast.Property_Key, computed: bool) -> (str.Atom, bool) {
+	switch k in key {
+	case ^ast.Ident_Name:
+		if k != nil && !computed {
+			return _intern_copy(b, k.name), true
+		}
+	case ^ast.Private_Ident:
+		if k != nil && !computed {
+			return _intern_private(b, k.name), true
+		}
+	case ast.Expr:
+		unwrapped := ast.expr_without_parens(k)
+		#partial switch e in unwrapped {
+		case ^ast.String_Literal:
+			if e != nil {
+				return _intern_copy(b, string(e.value)), true
+			}
+		case ^ast.Numeric_Literal:
+			if e != nil {
+				return _intern_copy(b, e.raw), true
+			}
+		case ^ast.Template_Literal:
+			if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 && e.quasis[0] != nil {
+				return _intern_copy(b, string(e.quasis[0].cooked)), true
+			}
+		}
+	}
+	return str.ATOM_EMPTY, false
+}
+
+@(private = "file", require_results)
+_accessibility_to_flag :: proc "contextless" (acc: ast.Ts_Accessibility) -> Check_Symbol_Flags {
+	switch acc {
+	case .None:
+		return {}
+	case .Public:
+		return {.Public}
+	case .Protected:
+		return {.Protected}
+	case .Private:
+		return {.Private}
+	}
+	return {}
+}
+
+@(private = "file", require_results)
+_class_member_flags :: proc "contextless" (cmf: ast.Class_Member_Flags, acc: ast.Ts_Accessibility) -> Check_Symbol_Flags {
+	f := _accessibility_to_flag(acc)
+	if .Static in cmf {
+		f += {.Static}
+	}
+	if .Optional in cmf {
+		f += {.Optional}
+	}
+	if .Readonly in cmf {
+		f += {.Readonly}
+	}
+	if .Abstract in cmf {
+		f += {.Abstract}
+	}
+	if .Declare in cmf {
+		f += {.Ambient}
+	}
+	return f
+}

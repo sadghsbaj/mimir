@@ -1,0 +1,415 @@
+package libs
+
+import "core:log"
+import "core:mem"
+import "core:os"
+import "core:testing"
+import "mimir:diag"
+import tsconfig "mimir_check:tsconfig"
+
+@(private = "file")
+Vfs_Entry :: struct {
+	path: string,
+	body: string,
+}
+
+@(private = "file")
+Vfs :: struct {
+	entries:    []Vfs_Entry,
+	read_count: int,
+}
+
+@(private = "file")
+vfs_reader :: proc(path: string, alloc: mem.Allocator, user_data: rawptr) -> (string, bool) {
+	_ = alloc
+	vfs := (^Vfs)(user_data)
+	if vfs == nil {
+		return "", false
+	}
+	for e in vfs.entries {
+		if e.path == path {
+			vfs.read_count += 1
+			return e.body, true
+		}
+	}
+	return "", false
+}
+
+@(private = "file")
+index_of_unit :: proc(set: ^Lib_Set, canonical: string) -> int {
+	for u, i in set.units {
+		if u.canonical_name == canonical {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private = "file")
+find_ts_lib_dir :: proc() -> (dir: string, owned: bool, ok: bool) {
+	candidates := [?]string{
+		"references/typescript/src/lib",
+		"../../../references/typescript/src/lib",
+	}
+	for c in candidates {
+		if os.is_dir(c) {
+			return c, false, true
+		}
+	}
+	env_dir, env_found := os.lookup_env("MIMIR_TS_LIB_DIR", context.allocator)
+	if env_found {
+		if len(env_dir) > 0 && os.is_dir(env_dir) {
+			return env_dir, true, true
+		}
+		delete(env_dir, context.allocator)
+	}
+	return "", false, false
+}
+
+@(test)
+test_builtin_prelude_parses_zero_errors_and_caches :: proc(t: ^testing.T) {
+	cache: Lib_Cache
+	testing.expect_value(t, cache_init(&cache, {}, context.allocator), nil)
+	defer cache_destroy(&cache)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	u1, ok1 := cache_load_prelude(&cache, &bag)
+	testing.expect(t, ok1)
+	testing.expect(t, u1 != nil)
+	testing.expect(t, !u1.has_errors)
+	testing.expect_value(t, len(bag.items), 0)
+	testing.expect(t, u1.program != nil)
+	testing.expect(t, len(u1.program.body) > 50)
+	testing.expect_value(t, u1.canonical_name, BUILTIN_CORE_PRELUDE_NAME)
+	testing.expect_value(t, cache_count(&cache), 1)
+
+	// Second load reuses exact cached unit without re-parsing.
+	u2, ok2 := cache_load_prelude(&cache, &bag)
+	testing.expect(t, ok2)
+	testing.expect_value(t, u2, u1)
+	testing.expect_value(t, cache_count(&cache), 1)
+
+	// Default options with no lib_dir/reader loads the built-in prelude.
+	opts := tsconfig.default_compiler_options()
+	set := cache_load_for_options(&cache, &opts, context.allocator, &bag)
+	defer lib_set_destroy(&set, context.allocator)
+	testing.expect(t, !set.has_errors)
+	testing.expect_value(t, len(set.units), 1)
+	testing.expect_value(t, set.units[0], u1)
+}
+
+@(test)
+test_canonical_lib_mapping_and_target_defaults :: proc(t: ^testing.T) {
+	// Target defaults for ES2015..ESNext.
+	testing.expect_value(t, target_default_lib(.ES2015), "lib.es6.d.ts")
+	testing.expect_value(t, target_default_lib(.ES2016), "lib.es2016.full.d.ts")
+	testing.expect_value(t, target_default_lib(.ES2017), "lib.es2017.full.d.ts")
+	testing.expect_value(t, target_default_lib(.ES2018), "lib.es2018.full.d.ts")
+	testing.expect_value(t, target_default_lib(.ES2019), "lib.es2019.full.d.ts")
+	testing.expect_value(t, target_default_lib(.ES2020), "lib.es2020.full.d.ts")
+	testing.expect_value(t, target_default_lib(.ES2021), "lib.es2021.full.d.ts")
+	testing.expect_value(t, target_default_lib(.ES2022), "lib.es2022.full.d.ts")
+	testing.expect_value(t, target_default_lib(.ES2023), "lib.es2023.full.d.ts")
+	testing.expect_value(t, target_default_lib(.ES2024), "lib.es2024.full.d.ts")
+	testing.expect_value(t, target_default_lib(.ESNext), "lib.esnext.full.d.ts")
+
+	// Case-insensitive lib name mapping.
+	f, ok := canonical_lib_filename("ES2022")
+	testing.expect(t, ok)
+	testing.expect_value(t, f, "lib.es2022.d.ts")
+
+	f, ok = canonical_lib_filename("DOM")
+	testing.expect(t, ok)
+	testing.expect_value(t, f, "lib.dom.d.ts")
+
+	f, ok = canonical_lib_filename("es5")
+	testing.expect(t, ok)
+	testing.expect_value(t, f, "lib.es5.d.ts")
+
+	f, ok = canonical_lib_filename("ES6")
+	testing.expect(t, ok)
+	testing.expect_value(t, f, "lib.es2015.d.ts")
+
+	f, ok = canonical_lib_filename("es7")
+	testing.expect(t, ok)
+	testing.expect_value(t, f, "lib.es2016.d.ts")
+
+	f, ok = canonical_lib_filename("ESNext.BigInt")
+	testing.expect(t, ok)
+	testing.expect_value(t, f, "lib.es2020.bigint.d.ts")
+
+	f, ok = canonical_lib_filename("lib.es2024.promise.d.ts")
+	testing.expect(t, ok)
+	testing.expect_value(t, f, "lib.es2024.promise.d.ts")
+
+	_, ok = canonical_lib_filename("nonexistent.lib")
+	testing.expect(t, !ok)
+
+	// TS source-tree filename fallbacks.
+	testing.expect_value(t, source_tree_lib_filename("lib.es5.d.ts"), "es5.d.ts")
+	testing.expect_value(t, source_tree_lib_filename("lib.dom.d.ts"), "dom.generated.d.ts")
+	testing.expect_value(t, source_tree_lib_filename("lib.dom.iterable.d.ts"), "dom.iterable.generated.d.ts")
+	testing.expect_value(t, source_tree_lib_filename("lib.dom.asynciterable.d.ts"), "dom.asynciterable.generated.d.ts")
+	testing.expect_value(t, source_tree_lib_filename("lib.webworker.d.ts"), "webworker.generated.d.ts")
+	testing.expect_value(t, source_tree_lib_filename("lib.es6.d.ts"), "es2015.full.d.ts")
+	testing.expect_value(t, source_tree_lib_filename("lib.d.ts"), "es5.full.d.ts")
+
+	// Triple-slash parser edge cases.
+	lib_name, parsed := parse_triple_slash_lib(` <reference lib="es2015" />`)
+	testing.expect(t, parsed)
+	testing.expect_value(t, lib_name, "es2015")
+
+	lib_name, parsed = parse_triple_slash_lib(` <reference  lib = 'dom.iterable' />`)
+	testing.expect(t, parsed)
+	testing.expect_value(t, lib_name, "dom.iterable")
+
+	_, parsed = parse_triple_slash_lib(` <reference no-default-lib="true"/>`)
+	testing.expect(t, !parsed)
+
+	_, parsed = parse_triple_slash_lib(` ECMAScript APIs`)
+	testing.expect(t, !parsed)
+}
+
+@(test)
+test_vfs_transitive_dag_ordering_and_caching :: proc(t: ^testing.T) {
+	vfs := Vfs{
+		entries = []Vfs_Entry{
+			{
+				path = "/libs/lib.es5.d.ts",
+				body = `
+					/// <reference no-default-lib="true"/>
+					interface Object { toString(): string; }
+				`,
+			},
+			{
+				path = "/libs/lib.es2015.core.d.ts",
+				body = `
+					/// <reference lib="es5" />
+					interface String { includes(s: string): boolean; }
+				`,
+			},
+			{
+				path = "/libs/lib.es2015.d.ts",
+				body = `
+					/// <reference lib="es5" />
+					/// <reference lib="es2015.core" />
+				`,
+			},
+			{
+				path = "/libs/lib.es2022.array.d.ts",
+				body = `
+					/// <reference lib="es2015" />
+					interface Array<T> { at(index: number): T | undefined; }
+				`,
+			},
+			{
+				path = "/libs/lib.es2022.d.ts",
+				body = `
+					/// <reference lib="es2015" />
+					/// <reference lib="es2022.array" />
+				`,
+			},
+		},
+	}
+
+	cache: Lib_Cache
+	testing.expect_value(t, cache_init(&cache, Lib_Cache_Options{
+		lib_dir   = "/libs",
+		reader    = vfs_reader,
+		user_data = &vfs,
+	}, context.allocator), nil)
+	defer cache_destroy(&cache)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	roots := [1]string{"ES2022"}
+	set1 := cache_load_libs(&cache, roots[:], context.allocator, &bag)
+	defer lib_set_destroy(&set1, context.allocator)
+
+	testing.expect(t, !set1.has_errors)
+	testing.expect_value(t, len(bag.items), 0)
+	testing.expect_value(t, len(set1.units), 5)
+	testing.expect_value(t, vfs.read_count, 5)
+
+	// Deterministic topological order: base libs before dependents, zero duplicates.
+	idx_es5 := index_of_unit(&set1, "lib.es5.d.ts")
+	idx_core := index_of_unit(&set1, "lib.es2015.core.d.ts")
+	idx_es2015 := index_of_unit(&set1, "lib.es2015.d.ts")
+	idx_arr := index_of_unit(&set1, "lib.es2022.array.d.ts")
+	idx_es2022 := index_of_unit(&set1, "lib.es2022.d.ts")
+
+	testing.expect(t, idx_es5 >= 0 && idx_es5 < idx_core)
+	testing.expect(t, idx_core < idx_es2015)
+	testing.expect(t, idx_es2015 < idx_arr)
+	testing.expect(t, idx_arr < idx_es2022)
+
+	// Second load hits cache with zero VFS reads and identical AST pointers.
+	set2 := cache_load_libs(&cache, roots[:], context.allocator, &bag)
+	defer lib_set_destroy(&set2, context.allocator)
+	testing.expect_value(t, vfs.read_count, 5)
+	testing.expect_value(t, len(set2.units), len(set1.units))
+	for i in 0 ..< len(set1.units) {
+		testing.expect_value(t, set2.units[i], set1.units[i])
+	}
+}
+
+@(test)
+test_vfs_dag_cycle_safety_and_options :: proc(t: ^testing.T) {
+	vfs := Vfs{
+		entries = []Vfs_Entry{
+			{
+				path = "/cyc/es5.d.ts",
+				body = `
+					/// <reference lib="es2015" />
+					interface A {}
+				`,
+			},
+			{
+				path = "/cyc/es2015.d.ts",
+				body = `
+					/// <reference lib="es5" />
+					interface B {}
+				`,
+			},
+		},
+	}
+
+	cache: Lib_Cache
+	testing.expect_value(t, cache_init(&cache, Lib_Cache_Options{
+		lib_dir   = "/cyc",
+		reader    = vfs_reader,
+		user_data = &vfs,
+	}, context.allocator), nil)
+	defer cache_destroy(&cache)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	// Cycle terminates cleanly and loads both files via TS source-tree fallback names.
+	roots := [1]string{"es2015"}
+	set := cache_load_libs(&cache, roots[:], context.allocator, &bag)
+	defer lib_set_destroy(&set, context.allocator)
+	testing.expect(t, !set.has_errors)
+	testing.expect_value(t, len(set.units), 2)
+
+	// noLib = true returns empty set.
+	opts_nolib := tsconfig.default_compiler_options()
+	opts_nolib.no_lib = true
+	set_nolib := cache_load_for_options(&cache, &opts_nolib, context.allocator, &bag)
+	defer lib_set_destroy(&set_nolib, context.allocator)
+	testing.expect(t, !set_nolib.has_errors)
+	testing.expect_value(t, len(set_nolib.units), 0)
+
+	// Explicit lib: [] returns empty set.
+	opts_empty_lib := tsconfig.default_compiler_options()
+	opts_empty_lib.present += {.Lib}
+	set_empty := cache_load_for_options(&cache, &opts_empty_lib, context.allocator, &bag)
+	defer lib_set_destroy(&set_empty, context.allocator)
+	testing.expect(t, !set_empty.has_errors)
+	testing.expect_value(t, len(set_empty.units), 0)
+
+	// Missing lib emits DIAG_T_CANNOT_FIND_LIB.
+	missing_roots := [1]string{"dom"}
+	set_miss := cache_load_libs(&cache, missing_roots[:], context.allocator, &bag)
+	defer lib_set_destroy(&set_miss, context.allocator)
+	testing.expect(t, set_miss.has_errors)
+	found_diag := false
+	for d in bag.items {
+		if d.code == diag.DIAG_T_CANNOT_FIND_LIB {
+			found_diag = true
+			break
+		}
+	}
+	testing.expect(t, found_diag)
+}
+
+@(test)
+test_official_typescript_libs_real_world :: proc(t: ^testing.T) {
+	lib_dir, owned, found := find_ts_lib_dir()
+	if !found {
+		log.info("Skipping test_official_typescript_libs_real_world: references/typescript/src/lib not present")
+		return
+	}
+	defer if owned {
+		delete(lib_dir, context.allocator)
+	}
+
+	cache: Lib_Cache
+	testing.expect_value(t, cache_init(&cache, Lib_Cache_Options{
+		lib_dir = lib_dir,
+	}, context.allocator), nil)
+	defer cache_destroy(&cache)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	// 1. es5.d.ts (transitive: decorators + decorators.legacy + es5).
+	{
+		roots := [1]string{"es5"}
+		set := cache_load_libs(&cache, roots[:], context.allocator, &bag)
+		defer lib_set_destroy(&set, context.allocator)
+		testing.expect(t, !set.has_errors)
+		testing.expect_value(t, len(bag.items), 0)
+		testing.expect(t, len(set.units) >= 1)
+		idx_es5 := index_of_unit(&set, "lib.es5.d.ts")
+		testing.expect(t, idx_es5 >= 0)
+		idx_dec := index_of_unit(&set, "lib.decorators.d.ts")
+		if idx_dec >= 0 {
+			testing.expect(t, idx_dec < idx_es5)
+		}
+	}
+
+	// 2. es2015.d.ts (transitive!).
+	{
+		roots := [1]string{"es2015"}
+		set := cache_load_libs(&cache, roots[:], context.allocator, &bag)
+		defer lib_set_destroy(&set, context.allocator)
+		testing.expect(t, !set.has_errors)
+		testing.expect_value(t, len(bag.items), 0)
+		idx_es5 := index_of_unit(&set, "lib.es5.d.ts")
+		idx_es2015 := index_of_unit(&set, "lib.es2015.d.ts")
+		testing.expect(t, idx_es5 >= 0 && idx_es2015 > idx_es5)
+		testing.expect(t, len(set.units) >= 10)
+	}
+
+	// 3. es2022.d.ts (transitive!) + dom.generated.d.ts.
+	{
+		roots := [2]string{"es2022", "dom"}
+		set := cache_load_libs(&cache, roots[:], context.allocator, &bag)
+		defer lib_set_destroy(&set, context.allocator)
+		testing.expect(t, !set.has_errors)
+		testing.expect_value(t, len(bag.items), 0)
+
+		idx_es5 := index_of_unit(&set, "lib.es5.d.ts")
+		idx_es2015 := index_of_unit(&set, "lib.es2015.d.ts")
+		idx_es2022 := index_of_unit(&set, "lib.es2022.d.ts")
+		idx_dom := index_of_unit(&set, "lib.dom.d.ts")
+
+		testing.expect(t, idx_es5 >= 0)
+		testing.expect(t, idx_es2015 > idx_es5)
+		testing.expect(t, idx_es2022 > idx_es2015)
+		testing.expect(t, idx_dom >= 0)
+
+		for u in set.units {
+			testing.expect(t, !u.has_errors)
+			testing.expect(t, u.program != nil)
+		}
+
+		// Verify cache reuse on repeat load.
+		cached_before := cache_count(&cache)
+		set_repeat := cache_load_libs(&cache, roots[:], context.allocator, &bag)
+		defer lib_set_destroy(&set_repeat, context.allocator)
+		testing.expect_value(t, cache_count(&cache), cached_before)
+		testing.expect_value(t, len(set_repeat.units), len(set.units))
+		for i in 0 ..< len(set.units) {
+			testing.expect_value(t, set_repeat.units[i], set.units[i])
+		}
+	}
+}

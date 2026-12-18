@@ -1,0 +1,296 @@
+#+vet explicit-allocators
+package binder
+
+import "base:intrinsics"
+import "core:mem"
+import "mimir:str"
+
+@(private = "file")
+SYMBOL_TABLE_SMALL_CAP :: 8
+
+@(private = "file")
+SYMBOL_TABLE_INIT_BUCKETS :: u32(32)
+
+@(private = "file")
+SYMBOL_TABLE_MAX_BUCKETS :: u32(1) << 28
+
+@(private = "file")
+FIB_HASH_32 :: u32(2654435769)
+
+// Key-value pair stored in insertion order for deterministic symbol iteration.
+Symbol_Table_Entry :: struct {
+	key: str.Atom,
+	sym: Symbol_Id,
+}
+#assert(size_of(Symbol_Table_Entry) == 8 && align_of(Symbol_Table_Entry) == 4)
+
+// Flat open-addressed symbol table (`str.Atom -> Symbol_Id`) with deterministic iteration order.
+// Small tables (<= 8 entries) scan a single cache line with zero bucket allocations;
+// larger tables promote to a power-of-2 Fibonacci-hashed index table.
+Symbol_Table :: struct {
+	entries: [dynamic]Symbol_Table_Entry,
+	buckets: []u32, // 0 = empty, otherwise (entry_index + 1)
+	mask:    u32,
+	shift:   u8,
+}
+
+// Arena- or allocator-backed pool of Symbol_Tables indexed by 1-based Symbol_Table_Id.
+// Index 0 is reserved as SYMBOL_TABLE_ID_NONE (always empty).
+Symbol_Table_Pool :: struct {
+	tables:    [dynamic]Symbol_Table,
+	allocator: mem.Allocator,
+}
+
+@(require_results)
+symbol_table_pool_init :: proc(
+	pool: ^Symbol_Table_Pool,
+	allocator: mem.Allocator,
+	initial_cap: int = 64,
+) -> mem.Allocator_Error {
+	pool^ = {}
+	cap_n := max(initial_cap, 2)
+	tables, err := make([dynamic]Symbol_Table, 1, cap_n, allocator)
+	if err != nil {
+		return err
+	}
+	pool.tables = tables
+	pool.allocator = allocator
+	return nil
+}
+
+symbol_table_pool_destroy :: proc(pool: ^Symbol_Table_Pool) {
+	if pool == nil {
+		return
+	}
+	if pool.allocator.procedure != nil {
+		for &tbl in pool.tables {
+			if tbl.buckets != nil {
+				delete(tbl.buckets, pool.allocator)
+			}
+			delete(tbl.entries)
+		}
+		delete(pool.tables)
+	}
+	pool^ = {}
+}
+
+// Allocate a new empty Symbol_Table in pool and return its 1-based Symbol_Table_Id.
+@(require_results)
+symbol_table_pool_alloc :: proc(pool: ^Symbol_Table_Pool) -> (Symbol_Table_Id, mem.Allocator_Error) {
+	id := Symbol_Table_Id(len(pool.tables))
+	_, err := append(&pool.tables, Symbol_Table{})
+	if err != nil {
+		return SYMBOL_TABLE_ID_NONE, err
+	}
+	return id, nil
+}
+
+// Return pointer to Symbol_Table for id, or nil for SYMBOL_TABLE_ID_NONE / out-of-bounds.
+@(require_results)
+symbol_table_pool_table :: #force_inline proc "contextless" (
+	pool: ^Symbol_Table_Pool,
+	id: Symbol_Table_Id,
+) -> ^Symbol_Table {
+	if pool == nil || id == SYMBOL_TABLE_ID_NONE || int(id) >= len(pool.tables) {
+		return nil
+	}
+	return &pool.tables[id]
+}
+
+// Look up key in table id; returns (SYMBOL_ID_NONE, false) if absent or id is NONE.
+@(require_results)
+symbol_table_pool_get :: #force_inline proc "contextless" (
+	pool: ^Symbol_Table_Pool,
+	id: Symbol_Table_Id,
+	key: str.Atom,
+) -> (Symbol_Id, bool) {
+	tbl := symbol_table_pool_table(pool, id)
+	if tbl == nil {
+		return SYMBOL_ID_NONE, false
+	}
+	return symbol_table_get(tbl, key)
+}
+
+// Insert or update key -> sym in table id.
+@(require_results)
+symbol_table_pool_set :: proc(
+	pool: ^Symbol_Table_Pool,
+	id: Symbol_Table_Id,
+	key: str.Atom,
+	sym: Symbol_Id,
+) -> mem.Allocator_Error {
+	tbl := symbol_table_pool_table(pool, id)
+	if tbl == nil {
+		return .Invalid_Argument
+	}
+	return symbol_table_set(tbl, key, sym, pool.allocator)
+}
+
+// Return deterministic insertion-ordered slice of entries in table id.
+@(require_results)
+symbol_table_pool_entries :: #force_inline proc "contextless" (
+	pool: ^Symbol_Table_Pool,
+	id: Symbol_Table_Id,
+) -> []Symbol_Table_Entry {
+	tbl := symbol_table_pool_table(pool, id)
+	if tbl == nil {
+		return nil
+	}
+	return tbl.entries[:]
+}
+
+// Look up key in tbl in O(1) expected time.
+@(require_results)
+symbol_table_get :: proc "contextless" (tbl: ^Symbol_Table, key: str.Atom) -> (Symbol_Id, bool) {
+	if tbl == nil || len(tbl.entries) == 0 {
+		return SYMBOL_ID_NONE, false
+	}
+	if len(tbl.buckets) == 0 {
+		for e in tbl.entries {
+			if e.key == key {
+				return e.sym, true
+			}
+		}
+		return SYMBOL_ID_NONE, false
+	}
+
+	buckets := raw_data(tbl.buckets)
+	entries := raw_data(tbl.entries)
+	mask := tbl.mask
+	slot := _fib_slot(key, tbl.shift, mask)
+	for {
+		idx_plus_one := buckets[slot]
+		if idx_plus_one == 0 {
+			return SYMBOL_ID_NONE, false
+		}
+		entry := entries[idx_plus_one - 1]
+		if entry.key == key {
+			return entry.sym, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+// Insert or overwrite key -> sym in tbl using allocator.
+@(require_results)
+symbol_table_set :: proc(
+	tbl: ^Symbol_Table,
+	key: str.Atom,
+	sym: Symbol_Id,
+	allocator: mem.Allocator,
+) -> mem.Allocator_Error {
+	if len(tbl.buckets) == 0 {
+		for &e in tbl.entries {
+			if e.key == key {
+				e.sym = sym
+				return nil
+			}
+		}
+		if len(tbl.entries) == 0 {
+			entries, err := make([dynamic]Symbol_Table_Entry, 0, 4, allocator)
+			if err != nil {
+				return err
+			}
+			tbl.entries = entries
+		}
+		_, err := append(&tbl.entries, Symbol_Table_Entry{key = key, sym = sym})
+		if err != nil {
+			return err
+		}
+		if len(tbl.entries) > SYMBOL_TABLE_SMALL_CAP {
+			if grow_err := _symbol_table_rehash(tbl, SYMBOL_TABLE_INIT_BUCKETS, allocator); grow_err != nil {
+				return grow_err
+			}
+		}
+		return nil
+	}
+
+	// Probe existing key first.
+	buckets := raw_data(tbl.buckets)
+	entries := raw_data(tbl.entries)
+	mask := tbl.mask
+	slot := _fib_slot(key, tbl.shift, mask)
+	for {
+		idx_plus_one := buckets[slot]
+		if idx_plus_one == 0 {
+			break
+		}
+		if entries[idx_plus_one - 1].key == key {
+			entries[idx_plus_one - 1].sym = sym
+			return nil
+		}
+		slot = (slot + 1) & mask
+	}
+
+	// Grow buckets if load factor would exceed 0.7.
+	next_len := u64(len(tbl.entries)) + 1
+	if next_len * 10 > u64(len(tbl.buckets)) * 7 {
+		new_cap := u32(len(tbl.buckets)) << 1
+		if new_cap == 0 || new_cap > SYMBOL_TABLE_MAX_BUCKETS {
+			return .Out_Of_Memory
+		}
+		if err := _symbol_table_rehash(tbl, new_cap, allocator); err != nil {
+			return err
+		}
+		// Recompute slot in new bucket array.
+		buckets = raw_data(tbl.buckets)
+		mask = tbl.mask
+		slot = _fib_slot(key, tbl.shift, mask)
+		for buckets[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+	}
+
+	entry_idx := u32(len(tbl.entries))
+	_, err := append(&tbl.entries, Symbol_Table_Entry{key = key, sym = sym})
+	if err != nil {
+		return err
+	}
+	buckets[slot] = entry_idx + 1
+	return nil
+}
+
+@(require_results)
+symbol_table_len :: #force_inline proc "contextless" (tbl: ^Symbol_Table) -> int {
+	if tbl == nil {
+		return 0
+	}
+	return len(tbl.entries)
+}
+
+@(private = "file", require_results)
+_fib_slot :: #force_inline proc "contextless" (key: str.Atom, shift: u8, mask: u32) -> u32 {
+	return ((u32(key) * FIB_HASH_32) >> shift) & mask
+}
+
+@(private = "file", require_results)
+_symbol_table_rehash :: proc(
+	tbl: ^Symbol_Table,
+	new_cap: u32,
+	allocator: mem.Allocator,
+) -> mem.Allocator_Error {
+	new_buckets, err := make([]u32, int(new_cap), allocator)
+	if err != nil {
+		return err
+	}
+	log2_cap := u8(intrinsics.count_trailing_zeros(new_cap))
+	new_shift := u8(32) - log2_cap
+	new_mask := new_cap - 1
+
+	nb_ptr := raw_data(new_buckets)
+	for entry, idx in tbl.entries {
+		slot := _fib_slot(entry.key, new_shift, new_mask)
+		for nb_ptr[slot] != 0 {
+			slot = (slot + 1) & new_mask
+		}
+		nb_ptr[slot] = u32(idx) + 1
+	}
+
+	if tbl.buckets != nil {
+		delete(tbl.buckets, allocator)
+	}
+	tbl.buckets = new_buckets
+	tbl.mask = new_mask
+	tbl.shift = new_shift
+	return nil
+}

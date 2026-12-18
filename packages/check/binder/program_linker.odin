@@ -1,0 +1,1037 @@
+#+vet explicit-allocators
+package binder
+
+import "base:intrinsics"
+import "core:mem"
+import "mimir:arena"
+import "mimir:ast"
+import "mimir:diag"
+import "mimir:source"
+import sp "mimir:span"
+import "mimir:str"
+import "mimir:syntax"
+
+// =============================================================================
+// Flat Open-Addressed Module Edge Map: (File_Id, specifier str.Atom) -> File_Id
+// =============================================================================
+
+@(private = "file")
+MODULE_EDGE_EMPTY_KEY :: max(u64)
+
+@(private = "file")
+FIB_HASH_64 :: u64(11400714819323198485)
+
+@(private = "package")
+Module_Edge_Slot :: struct {
+	key: u64, // (u64(from_file) << 32) | u64(spec_atom); MODULE_EDGE_EMPTY_KEY = empty
+	val: File_Id,
+	_pad: u32,
+}
+#assert(size_of(Module_Edge_Slot) == 16 && align_of(Module_Edge_Slot) == 8)
+
+Module_Edge_Map :: struct {
+	slots:     []Module_Edge_Slot,
+	count:     u32,
+	mask:      u32,
+	shift:     u8,
+	allocator: mem.Allocator,
+}
+
+@(private = "file", require_results)
+_edge_key :: #force_inline proc "contextless" (from_file: File_Id, spec: str.Atom) -> u64 {
+	return (u64(from_file) << 32) | u64(spec)
+}
+
+@(private = "file", require_results)
+_edge_slot :: #force_inline proc "contextless" (key: u64, shift: u8, mask: u32) -> u32 {
+	return u32((key * FIB_HASH_64) >> shift) & mask
+}
+
+@(private = "file")
+_edge_map_init :: proc(m: ^Module_Edge_Map, allocator: mem.Allocator) {
+	m^ = Module_Edge_Map{allocator = allocator}
+}
+
+@(private = "file", require_results)
+_edge_map_grow :: proc(m: ^Module_Edge_Map, new_cap: u32) -> mem.Allocator_Error {
+	new_slots, err := make([]Module_Edge_Slot, int(new_cap), m.allocator)
+	if err != nil {
+		return err
+	}
+	for i in 0 ..< int(new_cap) {
+		new_slots[i].key = MODULE_EDGE_EMPTY_KEY
+		new_slots[i].val = FILE_ID_NONE
+	}
+	log2_cap := u8(intrinsics.count_trailing_zeros(new_cap))
+	new_shift := u8(64) - log2_cap
+	new_mask := new_cap - 1
+
+	for s in m.slots {
+		if s.key == MODULE_EDGE_EMPTY_KEY {
+			continue
+		}
+		idx := _edge_slot(s.key, new_shift, new_mask)
+		for new_slots[idx].key != MODULE_EDGE_EMPTY_KEY {
+			idx = (idx + 1) & new_mask
+		}
+		new_slots[idx] = s
+	}
+
+	if m.slots != nil {
+		delete(m.slots, m.allocator)
+	}
+	m.slots = new_slots
+	m.mask = new_mask
+	m.shift = new_shift
+	return nil
+}
+
+@(private = "file", require_results)
+_edge_map_set :: proc(m: ^Module_Edge_Map, from_file: File_Id, spec: str.Atom, to_file: File_Id) -> mem.Allocator_Error {
+	if len(m.slots) == 0 {
+		if err := _edge_map_grow(m, 32); err != nil {
+			return err
+		}
+	} else if (u64(m.count) + 1) * 10 > u64(len(m.slots)) * 7 {
+		new_cap := u32(len(m.slots)) << 1
+		if new_cap == 0 {
+			return .Out_Of_Memory
+		}
+		if err := _edge_map_grow(m, new_cap); err != nil {
+			return err
+		}
+	}
+
+	k := _edge_key(from_file, spec)
+	idx := _edge_slot(k, m.shift, m.mask)
+	for {
+		if m.slots[idx].key == MODULE_EDGE_EMPTY_KEY {
+			m.slots[idx].key = k
+			m.slots[idx].val = to_file
+			m.count += 1
+			return nil
+		}
+		if m.slots[idx].key == k {
+			m.slots[idx].val = to_file
+			return nil
+		}
+		idx = (idx + 1) & m.mask
+	}
+}
+
+@(private = "file", require_results)
+_edge_map_get :: proc "contextless" (m: ^Module_Edge_Map, from_file: File_Id, spec: str.Atom) -> (File_Id, bool) {
+	if len(m.slots) == 0 {
+		return FILE_ID_NONE, false
+	}
+	k := _edge_key(from_file, spec)
+	idx := _edge_slot(k, m.shift, m.mask)
+	for {
+		sk := m.slots[idx].key
+		if sk == MODULE_EDGE_EMPTY_KEY {
+			return FILE_ID_NONE, false
+		}
+		if sk == k {
+			return m.slots[idx].val, true
+		}
+		idx = (idx + 1) & m.mask
+	}
+}
+
+// =============================================================================
+// Program_Binder: Multi-File Symbol Store, Cross-File Merging & Alias Linker
+// =============================================================================
+
+Program_Binder :: struct {
+	arena:           arena.Arena,
+	heap_alloc:      mem.Allocator,
+	interner:        str.Interner,
+	tables:          Symbol_Table_Pool,
+	symbols:         [dynamic]Check_Symbol, // index 0 = SYMBOL_ID_NONE sentinel
+	files:           [dynamic]File_Bind_Result,
+	globals:         Symbol_Table_Id,
+	ambient_modules: Symbol_Table_Id, // interned specifier str.Atom -> Symbol_Id
+	module_edges:    Module_Edge_Map,
+	diags:           ^diag.Diag_Bag,
+	linked:          bool,
+}
+
+@(require_results)
+program_binder_init :: proc(
+	pb: ^Program_Binder,
+	diags: ^diag.Diag_Bag = nil,
+	allocator: mem.Allocator = context.allocator,
+) -> mem.Allocator_Error {
+	pb^ = {}
+	pb.heap_alloc = allocator
+	pb.diags = diags
+
+	if a_err := arena.init(&pb.arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 1 * mem.Megabyte,
+	}); a_err != nil {
+		return .Out_Of_Memory
+	}
+
+	if i_err := str.interner_init(&pb.interner, {}, allocator); i_err != nil {
+		arena.destroy(&pb.arena)
+		pb^ = {}
+		return i_err
+	}
+
+	a_alloc := arena.allocator(&pb.arena)
+	if t_err := symbol_table_pool_init(&pb.tables, a_alloc, 128); t_err != nil {
+		str.interner_destroy(&pb.interner)
+		arena.destroy(&pb.arena)
+		pb^ = {}
+		return t_err
+	}
+
+	syms, s_err := make([dynamic]Check_Symbol, 1, 256, a_alloc)
+	if s_err != nil {
+		str.interner_destroy(&pb.interner)
+		arena.destroy(&pb.arena)
+		pb^ = {}
+		return s_err
+	}
+	syms[0] = Check_Symbol{
+		id                = SYMBOL_ID_NONE,
+		name              = str.ATOM_EMPTY,
+		value_declaration = NODE_REF_NONE,
+		alias_file        = FILE_ID_NONE,
+		alias_export_name = str.ATOM_NONE,
+	}
+	pb.symbols = syms
+
+	files, f_err := make([dynamic]File_Bind_Result, 0, 16, a_alloc)
+	if f_err != nil {
+		str.interner_destroy(&pb.interner)
+		arena.destroy(&pb.arena)
+		pb^ = {}
+		return f_err
+	}
+	pb.files = files
+
+	g_tbl, g_err := symbol_table_pool_alloc(&pb.tables)
+	if g_err != nil {
+		str.interner_destroy(&pb.interner)
+		arena.destroy(&pb.arena)
+		pb^ = {}
+		return g_err
+	}
+	pb.globals = g_tbl
+
+	am_tbl, am_err := symbol_table_pool_alloc(&pb.tables)
+	if am_err != nil {
+		str.interner_destroy(&pb.interner)
+		arena.destroy(&pb.arena)
+		pb^ = {}
+		return am_err
+	}
+	pb.ambient_modules = am_tbl
+
+	_edge_map_init(&pb.module_edges, a_alloc)
+	return nil
+}
+
+program_binder_destroy :: proc(pb: ^Program_Binder) {
+	if pb == nil {
+		return
+	}
+	str.interner_destroy(&pb.interner)
+	arena.destroy(&pb.arena)
+	pb^ = {}
+}
+
+// Allocate a new Check_Symbol in pb.symbols (1-based).
+@(private = "package", require_results)
+_pb_alloc_symbol :: proc(
+	pb: ^Program_Binder,
+	name: str.Atom,
+	flags: Check_Symbol_Flags,
+	parent: Symbol_Id,
+	decl: Node_Ref,
+) -> (Symbol_Id, mem.Allocator_Error) {
+	a_alloc := arena.allocator(&pb.arena)
+	decls, d_err := make([dynamic]Node_Ref, 0, 1, a_alloc)
+	if d_err != nil {
+		return SYMBOL_ID_NONE, d_err
+	}
+	if decl != NODE_REF_NONE {
+		_, app_err := append(&decls, decl)
+		if app_err != nil {
+			return SYMBOL_ID_NONE, app_err
+		}
+	}
+
+	id := Symbol_Id(len(pb.symbols))
+	_, err := append(&pb.symbols, Check_Symbol{
+		id                = id,
+		name              = name,
+		flags             = flags,
+		parent            = parent,
+		value_declaration = decl,
+		declarations      = decls,
+		alias_file        = FILE_ID_NONE,
+		alias_export_name = str.ATOM_NONE,
+	})
+	if err != nil {
+		return SYMBOL_ID_NONE, err
+	}
+	return id, nil
+}
+
+// Parse output binding: runs single-pass file binder and registers File_Bind_Result in pb.
+@(require_results)
+program_binder_add_file :: proc(
+	pb: ^Program_Binder,
+	sf: ^source.Source_File,
+	program: ^ast.Program,
+) -> (File_Id, mem.Allocator_Error) {
+	file_id := File_Id(len(pb.files))
+	res, err := bind_file(pb, file_id, sf, program)
+	if err != nil {
+		return FILE_ID_NONE, err
+	}
+	_, app_err := append(&pb.files, res)
+	if app_err != nil {
+		return FILE_ID_NONE, app_err
+	}
+	pb.linked = false
+	return file_id, nil
+}
+
+// Record a resolved module specifier edge (from_file, specifier) -> to_file.
+@(require_results)
+program_binder_set_module_edge :: proc(
+	pb: ^Program_Binder,
+	from_file: File_Id,
+	specifier: string,
+	to_file: File_Id,
+) -> mem.Allocator_Error {
+	spec_atom, i_err := str.interner_intern_copy(&pb.interner, specifier)
+	if i_err != nil {
+		return i_err
+	}
+	return _edge_map_set(&pb.module_edges, from_file, spec_atom, to_file)
+}
+
+// Look up a previously recorded module specifier edge.
+@(require_results)
+program_binder_get_module_edge :: proc(
+	pb: ^Program_Binder,
+	from_file: File_Id,
+	specifier: string,
+) -> (File_Id, bool) {
+	spec_atom, ok := str.interner_lookup(&pb.interner, specifier)
+	if !ok {
+		return FILE_ID_NONE, false
+	}
+	return _edge_map_get(&pb.module_edges, from_file, spec_atom)
+}
+
+// Link all added files:
+// 1. Merge global script files (incl. lib.*.d.ts) into pb.globals.
+// 2. Merge all `declare global { ... }` augmentations into pb.globals.
+// 3. Register ambient `declare module "spec" { ... }` declarations.
+// 4. Merge module augmentations into target physical/ambient module exports.
+@(require_results)
+program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
+	// Pass 1: Script files -> globals.
+	for i in 0 ..< len(pb.files) {
+		f := &pb.files[i]
+		if f.is_external_module || f.program == nil {
+			continue
+		}
+		prog_locals := f.node_locals[f.program.id] if int(f.program.id) < len(f.node_locals) else SYMBOL_TABLE_ID_NONE
+		if prog_locals != SYMBOL_TABLE_ID_NONE {
+			if err := _merge_symbol_tables(pb, pb.globals, prog_locals, SYMBOL_ID_NONE); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Pass 2: `declare global { ... }` blocks -> globals.
+	for i in 0 ..< len(pb.files) {
+		f := &pb.files[i]
+		for ga_sym_id in f.global_augmentations {
+			ga_sym := get_symbol(pb, ga_sym_id)
+			if ga_sym == nil || ga_sym.exports == SYMBOL_TABLE_ID_NONE {
+				continue
+			}
+			if err := _merge_symbol_tables(pb, pb.globals, ga_sym.exports, SYMBOL_ID_NONE); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Pass 3: Non-augmentation ambient module declarations (`declare module "spec" {}` in scripts/.d.ts).
+	for i in 0 ..< len(pb.files) {
+		f := &pb.files[i]
+		for entry in f.ambient_modules {
+			if entry.is_augmentation {
+				continue
+			}
+			if err := _register_ambient_module(pb, entry.specifier, entry.symbol_id); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Pass 4: Module augmentations (`declare module "spec" {}` inside external modules).
+	for i in 0 ..< len(pb.files) {
+		f := &pb.files[i]
+		for entry in f.ambient_modules {
+			if !entry.is_augmentation {
+				continue
+			}
+			// Prefer resolved physical target file module symbol.
+			if target_file_id, has_edge := program_binder_get_module_edge(pb, f.file_id, entry.specifier); has_edge {
+				target_file := get_file(pb, target_file_id)
+				if target_file != nil && target_file.module_symbol != SYMBOL_ID_NONE {
+					if err := _merge_symbols(pb, target_file.module_symbol, entry.symbol_id); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			// Fallback: merge into existing or new ambient module entry.
+			if err := _register_ambient_module(pb, entry.specifier, entry.symbol_id); err != nil {
+				return err
+			}
+		}
+	}
+
+	pb.linked = true
+	return nil
+}
+
+@(private = "file", require_results)
+_register_ambient_module :: proc(pb: ^Program_Binder, specifier: string, sym_id: Symbol_Id) -> mem.Allocator_Error {
+	spec_atom, i_err := str.interner_intern_copy(&pb.interner, specifier)
+	if i_err != nil {
+		return i_err
+	}
+	if existing_id, found := symbol_table_pool_get(&pb.tables, pb.ambient_modules, spec_atom); found {
+		return _merge_symbols(pb, existing_id, sym_id)
+	}
+	return symbol_table_pool_set(&pb.tables, pb.ambient_modules, spec_atom, sym_id)
+}
+
+@(private = "file", require_results)
+_merge_symbol_tables :: proc(
+	pb: ^Program_Binder,
+	dst_table: Symbol_Table_Id,
+	src_table: Symbol_Table_Id,
+	new_parent: Symbol_Id,
+) -> mem.Allocator_Error {
+	if dst_table == SYMBOL_TABLE_ID_NONE || src_table == SYMBOL_TABLE_ID_NONE || dst_table == src_table {
+		return nil
+	}
+	// Snapshot count first because dst_table is distinct from src_table.
+	src_entries := symbol_table_pool_entries(&pb.tables, src_table)
+	for idx in 0 ..< len(src_entries) {
+		// Re-fetch slice in case pool.tables grew during recursive merge.
+		entry := symbol_table_pool_entries(&pb.tables, src_table)[idx]
+		src_sym_id := get_canonical_symbol(pb, entry.sym)
+		if src_sym_id == SYMBOL_ID_NONE {
+			continue
+		}
+		if dst_existing, found := symbol_table_pool_get(&pb.tables, dst_table, entry.key); found {
+			if err := _merge_symbols(pb, dst_existing, src_sym_id); err != nil {
+				return err
+			}
+		} else {
+			if err := symbol_table_pool_set(&pb.tables, dst_table, entry.key, src_sym_id); err != nil {
+				return err
+			}
+			if new_parent != SYMBOL_ID_NONE {
+				if sym := get_symbol(pb, src_sym_id); sym != nil && sym.parent == SYMBOL_ID_NONE {
+					sym.parent = new_parent
+				}
+			}
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+_merge_symbols :: proc(pb: ^Program_Binder, target_id_in, source_id_in: Symbol_Id) -> mem.Allocator_Error {
+	target_id := get_canonical_symbol(pb, target_id_in)
+	source_id := get_canonical_symbol(pb, source_id_in)
+	if target_id == SYMBOL_ID_NONE || source_id == SYMBOL_ID_NONE || target_id == source_id {
+		return nil
+	}
+
+	target := get_symbol(pb, target_id)
+	source := get_symbol(pb, source_id)
+	if target == nil || source == nil {
+		return nil
+	}
+
+	if !check_symbol_flags_can_merge(target.flags, source.flags) {
+		_emit_cross_file_duplicate(pb, target, source)
+		return nil
+	}
+
+	target.flags |= source.flags
+	if target.value_declaration == NODE_REF_NONE && source.value_declaration != NODE_REF_NONE {
+		target.value_declaration = source.value_declaration
+	}
+	for decl_ref in source.declarations {
+		if _, err := append(&target.declarations, decl_ref); err != nil {
+			return err
+		}
+	}
+
+	src_members := source.members
+	tgt_members := target.members
+	src_exports := source.exports
+	tgt_exports := target.exports
+
+	// Point source to canonical target before merging children to guard against cycles.
+	source.merged_into = target_id
+
+	if src_members != SYMBOL_TABLE_ID_NONE {
+		if tgt_members == SYMBOL_TABLE_ID_NONE {
+			pb.symbols[target_id].members = src_members
+		} else if err := _merge_symbol_tables(pb, tgt_members, src_members, target_id); err != nil {
+			return err
+		}
+	}
+
+	if src_exports != SYMBOL_TABLE_ID_NONE {
+		if tgt_exports == SYMBOL_TABLE_ID_NONE {
+			pb.symbols[target_id].exports = src_exports
+		} else if err := _merge_symbol_tables(pb, tgt_exports, src_exports, target_id); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+@(private = "file")
+_emit_cross_file_duplicate :: proc(pb: ^Program_Binder, target, source: ^Check_Symbol) {
+	if pb.diags == nil {
+		return
+	}
+	err_span := sp.SPAN_NONE
+	err_src := sp.SOURCE_ID_NONE
+	if len(source.declarations) > 0 {
+		ref := source.declarations[0]
+		err_span, err_src = _node_ref_span_and_source(pb, ref)
+	}
+
+	labels: []diag.Diag_Label
+	if len(target.declarations) > 0 {
+		prev_span, prev_src := _node_ref_span_and_source(pb, target.declarations[0])
+		if prev_span != sp.SPAN_NONE {
+			lbls, l_err := make([]diag.Diag_Label, 1, arena.allocator(&pb.arena))
+			if l_err == nil {
+				lbls[0] = diag.Diag_Label{
+					span      = prev_span,
+					source_id = prev_src,
+					kind      = .Prev_Decl,
+				}
+				labels = lbls
+			}
+		}
+	}
+
+	diag.bag_push(pb.diags, diag.Diagnostic{
+		span      = err_span,
+		source_id = err_src,
+		code      = diag.DIAG_T_DUPLICATE_IDENTIFIER,
+		severity  = .Error,
+		tag       = "duplicate_identifier",
+		found     = str.interner_str(&pb.interner, source.name),
+		labels    = labels,
+	})
+}
+
+@(private = "file", require_results)
+_node_ref_span_and_source :: proc(pb: ^Program_Binder, ref: Node_Ref) -> (sp.Span, sp.Source_Id) {
+	f := get_file(pb, ref.file)
+	if f == nil {
+		return sp.SPAN_NONE, sp.SOURCE_ID_NONE
+	}
+	src_id := f.sf.id if f.sf != nil else sp.SOURCE_ID_NONE
+	if ref.node == syntax.NODE_ID_NONE || int(ref.node) >= len(f.nodes) {
+		return sp.SPAN_NONE, src_id
+	}
+	return ast.node_span(f.nodes[ref.node]), src_id
+}
+
+// =============================================================================
+// Public Query & Resolution APIs
+// =============================================================================
+
+// Return canonical Symbol_Id after following any cross-file `merged_into` chain.
+@(require_results)
+get_canonical_symbol :: proc "contextless" (pb: ^Program_Binder, sym_id: Symbol_Id) -> Symbol_Id {
+	if pb == nil || sym_id == SYMBOL_ID_NONE || int(sym_id) >= len(pb.symbols) {
+		return SYMBOL_ID_NONE
+	}
+	cur := sym_id
+	for _ in 0 ..< 64 {
+		next := pb.symbols[cur].merged_into
+		if next == SYMBOL_ID_NONE || next == cur || int(next) >= len(pb.symbols) {
+			return cur
+		}
+		cur = next
+	}
+	return cur
+}
+
+// Return pointer to Check_Symbol for sym_id (without canonicalizing), or nil if NONE/OOB.
+@(require_results)
+get_symbol :: #force_inline proc "contextless" (pb: ^Program_Binder, sym_id: Symbol_Id) -> ^Check_Symbol {
+	if pb == nil || sym_id == SYMBOL_ID_NONE || int(sym_id) >= len(pb.symbols) {
+		return nil
+	}
+	return &pb.symbols[sym_id]
+}
+
+// Return pointer to File_Bind_Result for file_id, or nil if NONE/OOB.
+@(require_results)
+get_file :: #force_inline proc "contextless" (pb: ^Program_Binder, file_id: File_Id) -> ^File_Bind_Result {
+	if pb == nil || file_id == FILE_ID_NONE || int(file_id) >= len(pb.files) {
+		return nil
+	}
+	return &pb.files[file_id]
+}
+
+// Look up an ambient module symbol by specifier string (e.g. "lodash").
+@(require_results)
+get_ambient_module :: proc(pb: ^Program_Binder, specifier: string) -> Symbol_Id {
+	if pb == nil {
+		return SYMBOL_ID_NONE
+	}
+	atom, ok := str.interner_lookup(&pb.interner, specifier)
+	if !ok {
+		return SYMBOL_ID_NONE
+	}
+	sym_id, found := symbol_table_pool_get(&pb.tables, pb.ambient_modules, atom)
+	if !found {
+		return SYMBOL_ID_NONE
+	}
+	return get_canonical_symbol(pb, sym_id)
+}
+
+// Lexical name resolution walking `parents[]` -> `node_locals[]` / container `exports` -> `globals`
+// filtered by TypeScript Value / Type / Namespace meaning flags.
+@(require_results)
+resolve_name :: proc(
+	pb: ^Program_Binder,
+	file_id: File_Id,
+	node_id: syntax.Node_Id,
+	name: str.Atom,
+	meaning: Check_Symbol_Flags = SYMBOL_ALL_MASK,
+) -> Symbol_Id {
+	if pb == nil || name == str.ATOM_EMPTY || name == str.ATOM_NONE {
+		return SYMBOL_ID_NONE
+	}
+	f := get_file(pb, file_id)
+	if f != nil && node_id != syntax.NODE_ID_NONE && int(node_id) < len(f.parents) {
+		cur := node_id
+		for cur != syntax.NODE_ID_NONE && int(cur) < len(f.parents) {
+			// 1. Check lexical locals of this container node.
+			if locals_id := f.node_locals[cur]; locals_id != SYMBOL_TABLE_ID_NONE {
+				if sym_id, ok := symbol_table_pool_get(&pb.tables, locals_id, name); ok {
+					canon := get_canonical_symbol(pb, sym_id)
+					if sym := get_symbol(pb, canon); sym != nil && _symbol_matches_meaning(sym, meaning) {
+						return canon
+					}
+				}
+			}
+
+			// 2. Check container exports on modules & namespaces (including merged namespace exports).
+			if cur_sym_id := f.node_symbol[cur]; cur_sym_id != SYMBOL_ID_NONE {
+				#partial switch _ in f.nodes[cur] {
+				case ^ast.Program, ^ast.Ts_Module_Declaration:
+					canon_cont := get_canonical_symbol(pb, cur_sym_id)
+					if cont := get_symbol(pb, canon_cont); cont != nil && cont.exports != SYMBOL_TABLE_ID_NONE {
+						if sym_id, ok := symbol_table_pool_get(&pb.tables, cont.exports, name); ok {
+							canon := get_canonical_symbol(pb, sym_id)
+							if sym := get_symbol(pb, canon); sym != nil && _symbol_matches_meaning(sym, meaning) {
+								return canon
+							}
+						}
+					}
+				}
+			}
+
+			cur = f.parents[cur]
+		}
+	}
+
+	// 3. Fallback to merged program globals.
+	if sym_id, ok := symbol_table_pool_get(&pb.tables, pb.globals, name); ok {
+		canon := get_canonical_symbol(pb, sym_id)
+		if sym := get_symbol(pb, canon); sym != nil && _symbol_matches_meaning(sym, meaning) {
+			return canon
+		}
+	}
+	return SYMBOL_ID_NONE
+}
+
+// Resolve an exported symbol from `module_file_id` by name, including recursive `export *`
+// with cycle protection and ambiguity detection (emitting DIAG_T_AMBIGUOUS_EXPORT_STAR).
+@(require_results)
+resolve_module_export :: proc(
+	pb: ^Program_Binder,
+	module_file_id: File_Id,
+	export_name: str.Atom,
+) -> (sym_id: Symbol_Id, ambiguous: bool) {
+	visited: [dynamic; 64]File_Id
+	return _resolve_module_export_rec(pb, module_file_id, export_name, &visited, true)
+}
+
+@(private = "file", require_results)
+_resolve_module_export_rec :: proc(
+	pb: ^Program_Binder,
+	module_file_id: File_Id,
+	export_name: str.Atom,
+	visited: ^[dynamic; 64]File_Id,
+	emit_ambiguity_diag: bool,
+) -> (sym_id: Symbol_Id, ambiguous: bool) {
+	f := get_file(pb, module_file_id)
+	if f == nil || f.module_symbol == SYMBOL_ID_NONE {
+		return SYMBOL_ID_NONE, false
+	}
+
+	for v in visited {
+		if v == module_file_id {
+			return SYMBOL_ID_NONE, false
+		}
+	}
+	if len(visited) >= cap(visited) {
+		return SYMBOL_ID_NONE, false
+	}
+	append(visited, module_file_id)
+
+	// 1. Direct export on this module symbol.
+	mod_sym := get_symbol(pb, get_canonical_symbol(pb, f.module_symbol))
+	if mod_sym != nil && mod_sym.exports != SYMBOL_TABLE_ID_NONE {
+		if direct, ok := symbol_table_pool_get(&pb.tables, mod_sym.exports, export_name); ok {
+			return get_canonical_symbol(pb, direct), false
+		}
+	}
+
+	// 2. ES modules spec: `export *` never re-exports `default`.
+	if export_name == str.ATOM_DEFAULT {
+		return SYMBOL_ID_NONE, false
+	}
+
+	// 3. Search `export * from "..."` edges.
+	found_raw := SYMBOL_ID_NONE
+	found_resolved := SYMBOL_ID_NONE
+	for se in f.star_exports {
+		candidate := SYMBOL_ID_NONE
+		if target_file_id, has_edge := program_binder_get_module_edge(pb, module_file_id, se.specifier); has_edge {
+			sub_sym, sub_amb := _resolve_module_export_rec(pb, target_file_id, export_name, visited, false)
+			if sub_amb {
+				if emit_ambiguity_diag {
+					_emit_ambiguous_export_star(pb, f, se.span, export_name)
+				}
+				return SYMBOL_ID_NONE, true
+			}
+			candidate = sub_sym
+		} else if amb_mod := get_ambient_module(pb, se.specifier); amb_mod != SYMBOL_ID_NONE {
+			if amb_sym := get_symbol(pb, amb_mod); amb_sym != nil && amb_sym.exports != SYMBOL_TABLE_ID_NONE {
+				if exp_id, ok := symbol_table_pool_get(&pb.tables, amb_sym.exports, export_name); ok {
+					candidate = get_canonical_symbol(pb, exp_id)
+				}
+			}
+		}
+
+		if candidate == SYMBOL_ID_NONE {
+			continue
+		}
+
+		// Compare resolved targets so diamond `export *` pointing to the same original binding is NOT ambiguous.
+		resolved_cand, res_ok := resolve_alias(pb, candidate)
+		effective_cand := resolved_cand if res_ok else candidate
+		if found_raw == SYMBOL_ID_NONE {
+			found_raw = candidate
+			found_resolved = effective_cand
+		} else if effective_cand != found_resolved {
+			if emit_ambiguity_diag {
+				_emit_ambiguous_export_star(pb, f, se.span, export_name)
+			}
+			return SYMBOL_ID_NONE, true
+		}
+	}
+
+	return found_raw, false
+}
+
+@(private = "file")
+_emit_ambiguous_export_star :: proc(pb: ^Program_Binder, f: ^File_Bind_Result, span: sp.Span, export_name: str.Atom) {
+	if pb.diags == nil {
+		return
+	}
+	src_id := f.sf.id if f.sf != nil else sp.SOURCE_ID_NONE
+	diag.bag_push(pb.diags, diag.Diagnostic{
+		span      = span,
+		source_id = src_id,
+		code      = diag.DIAG_T_AMBIGUOUS_EXPORT_STAR,
+		severity  = .Error,
+		tag       = "ambiguous_export_star",
+		found     = str.interner_str(&pb.interner, export_name),
+	})
+}
+
+// Resolve an import / re-export / `export =` / `import x = ...` alias chain to its
+// canonical non-alias target symbol with full cycle detection.
+@(require_results)
+resolve_alias :: proc(pb: ^Program_Binder, sym_id: Symbol_Id) -> (Symbol_Id, bool) {
+	if pb == nil || sym_id == SYMBOL_ID_NONE {
+		return SYMBOL_ID_NONE, false
+	}
+
+	cur := get_canonical_symbol(pb, sym_id)
+	visited: [dynamic; 64]Symbol_Id
+
+	for _ in 0 ..< 64 {
+		sym := get_symbol(pb, cur)
+		if sym == nil {
+			return SYMBOL_ID_NONE, false
+		}
+		if .Alias not_in sym.flags || sym.alias_kind == .None {
+			return cur, true
+		}
+
+		for v in visited {
+			if v == cur {
+				return SYMBOL_ID_NONE, false
+			}
+		}
+		if len(visited) >= cap(visited) {
+			return SYMBOL_ID_NONE, false
+		}
+		append(&visited, cur)
+
+		next := _resolve_alias_step(pb, sym)
+		if next == SYMBOL_ID_NONE {
+			return SYMBOL_ID_NONE, false
+		}
+		cur = get_canonical_symbol(pb, next)
+	}
+	return SYMBOL_ID_NONE, false
+}
+
+@(private = "file", require_results)
+_resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol) -> Symbol_Id {
+	switch sym.alias_kind {
+	case .None:
+		return sym.id
+
+	case .Named_Import, .Default_Import, .Re_Export:
+		return _lookup_external_export(pb, sym.alias_file, sym.alias_specifier, sym.alias_export_name)
+
+	case .Namespace_Import, .Namespace_Export:
+		return _lookup_external_module_symbol(pb, sym.alias_file, sym.alias_specifier, false)
+
+	case .Require_Import:
+		return _lookup_external_module_symbol(pb, sym.alias_file, sym.alias_specifier, true)
+
+	case .Local_Export, .Default_Export_Ident, .Export_Assignment:
+		f := get_file(pb, sym.alias_file)
+		if f == nil || f.program == nil {
+			return SYMBOL_ID_NONE
+		}
+		// Check top-level file locals first (avoids self-looping on the export alias itself).
+		if locals := f.node_locals[f.program.id]; locals != SYMBOL_TABLE_ID_NONE {
+			if found, ok := symbol_table_pool_get(&pb.tables, locals, sym.alias_export_name); ok {
+				canon := get_canonical_symbol(pb, found)
+				if canon != sym.id {
+					return canon
+				}
+			}
+		}
+		// Fallback to module exports (only if different symbol) and globals.
+		if f.module_symbol != SYMBOL_ID_NONE {
+			if mod := get_symbol(pb, get_canonical_symbol(pb, f.module_symbol)); mod != nil && mod.exports != SYMBOL_TABLE_ID_NONE {
+				if found, ok := symbol_table_pool_get(&pb.tables, mod.exports, sym.alias_export_name); ok {
+					canon := get_canonical_symbol(pb, found)
+					if canon != sym.id {
+						return canon
+					}
+				}
+			}
+		}
+		if found, ok := symbol_table_pool_get(&pb.tables, pb.globals, sym.alias_export_name); ok {
+			canon := get_canonical_symbol(pb, found)
+			if canon != sym.id {
+				return canon
+			}
+		}
+		return SYMBOL_ID_NONE
+
+	case .Entity_Import_Equals:
+		return _resolve_entity_import_equals(pb, sym)
+	}
+	return SYMBOL_ID_NONE
+}
+
+@(private = "file", require_results)
+_lookup_external_export :: proc(
+	pb: ^Program_Binder,
+	from_file: File_Id,
+	specifier: string,
+	export_name: str.Atom,
+) -> Symbol_Id {
+	if target_file_id, has_edge := program_binder_get_module_edge(pb, from_file, specifier); has_edge {
+		sym_id, amb := resolve_module_export(pb, target_file_id, export_name)
+		if amb {
+			return SYMBOL_ID_NONE
+		}
+		return sym_id
+	}
+	if amb_mod := get_ambient_module(pb, specifier); amb_mod != SYMBOL_ID_NONE {
+		if mod := get_symbol(pb, amb_mod); mod != nil && mod.exports != SYMBOL_TABLE_ID_NONE {
+			if exp_id, ok := symbol_table_pool_get(&pb.tables, mod.exports, export_name); ok {
+				return get_canonical_symbol(pb, exp_id)
+			}
+		}
+	}
+	return SYMBOL_ID_NONE
+}
+
+@(private = "file", require_results)
+_lookup_external_module_symbol :: proc(
+	pb: ^Program_Binder,
+	from_file: File_Id,
+	specifier: string,
+	prefer_export_assignment: bool,
+) -> Symbol_Id {
+	if target_file_id, has_edge := program_binder_get_module_edge(pb, from_file, specifier); has_edge {
+		tf := get_file(pb, target_file_id)
+		if tf == nil {
+			return SYMBOL_ID_NONE
+		}
+		if prefer_export_assignment && tf.export_assignment != SYMBOL_ID_NONE {
+			return get_canonical_symbol(pb, tf.export_assignment)
+		}
+		return get_canonical_symbol(pb, tf.module_symbol)
+	}
+	if amb_mod := get_ambient_module(pb, specifier); amb_mod != SYMBOL_ID_NONE {
+		if prefer_export_assignment {
+			if eq_atom, ok := str.interner_lookup(&pb.interner, "export="); ok {
+				if mod := get_symbol(pb, amb_mod); mod != nil && mod.exports != SYMBOL_TABLE_ID_NONE {
+					if eq_sym, found := symbol_table_pool_get(&pb.tables, mod.exports, eq_atom); found {
+						return get_canonical_symbol(pb, eq_sym)
+					}
+				}
+			}
+		}
+		return amb_mod
+	}
+	return SYMBOL_ID_NONE
+}
+
+@(private = "file", require_results)
+_resolve_entity_import_equals :: proc(pb: ^Program_Binder, sym: ^Check_Symbol) -> Symbol_Id {
+	if len(sym.declarations) == 0 {
+		return SYMBOL_ID_NONE
+	}
+	decl_ref := sym.declarations[0]
+	f := get_file(pb, decl_ref.file)
+	if f == nil || decl_ref.node == syntax.NODE_ID_NONE || int(decl_ref.node) >= len(f.nodes) {
+		return SYMBOL_ID_NONE
+	}
+	ie, ok := f.nodes[decl_ref.node].(^ast.Ts_Import_Equals_Declaration)
+	if !ok || ie == nil {
+		return SYMBOL_ID_NONE
+	}
+	switch mr in ie.module_reference {
+	case ^ast.Ident_Ref:
+		if mr == nil {
+			return SYMBOL_ID_NONE
+		}
+		atom, found := str.interner_lookup(&pb.interner, mr.name)
+		if !found {
+			return SYMBOL_ID_NONE
+		}
+		return resolve_name(pb, decl_ref.file, ie.id, atom, SYMBOL_ALL_MASK)
+	case ^ast.Ts_Qualified_Name:
+		return _resolve_qualified_entity(pb, decl_ref.file, ie.id, mr)
+	case ^ast.Ts_External_Module_Reference:
+		return SYMBOL_ID_NONE
+	}
+	return SYMBOL_ID_NONE
+}
+
+@(private = "file", require_results)
+_resolve_qualified_entity :: proc(
+	pb: ^Program_Binder,
+	file_id: File_Id,
+	context_node: syntax.Node_Id,
+	qn: ^ast.Ts_Qualified_Name,
+) -> Symbol_Id {
+	if qn == nil || qn.right == nil {
+		return SYMBOL_ID_NONE
+	}
+	left_sym := SYMBOL_ID_NONE
+	switch l in qn.left {
+	case ^ast.Ident_Ref:
+		if l != nil {
+			if atom, ok := str.interner_lookup(&pb.interner, l.name); ok {
+				left_sym = resolve_name(pb, file_id, context_node, atom, SYMBOL_NAMESPACE_MASK | SYMBOL_VALUE_MASK | {.Alias})
+			}
+		}
+	case ^ast.Ts_Qualified_Name:
+		left_sym = _resolve_qualified_entity(pb, file_id, context_node, l)
+	case ^ast.This_Expr:
+		return SYMBOL_ID_NONE
+	}
+	if left_sym == SYMBOL_ID_NONE {
+		return SYMBOL_ID_NONE
+	}
+	if resolved, ok := resolve_alias(pb, left_sym); ok {
+		left_sym = resolved
+	}
+	left_sym = get_canonical_symbol(pb, left_sym)
+	ls := get_symbol(pb, left_sym)
+	if ls == nil || ls.exports == SYMBOL_TABLE_ID_NONE {
+		return SYMBOL_ID_NONE
+	}
+	right_atom, ok := str.interner_lookup(&pb.interner, qn.right.name)
+	if !ok {
+		return SYMBOL_ID_NONE
+	}
+	member_id, found := symbol_table_pool_get(&pb.tables, ls.exports, right_atom)
+	if !found {
+		return SYMBOL_ID_NONE
+	}
+	return get_canonical_symbol(pb, member_id)
+}
+
+@(private = "file")
+SYMBOL_PURE_TYPE_OR_NS_OR_ALIAS :: Check_Symbol_Flags{
+	.Interface,
+	.Type_Alias,
+	.Type_Parameter,
+	.Type_Literal,
+	.Namespace_Module,
+	.Alias,
+}
+
+@(private = "file", require_results)
+_symbol_matches_meaning :: #force_inline proc "contextless" (
+	sym: ^Check_Symbol,
+	meaning: Check_Symbol_Flags,
+) -> bool {
+	if (sym.flags & meaning) != {} {
+		return true
+	}
+	if .Alias in sym.flags {
+		if sym.is_type_only_alias {
+			return (meaning & SYMBOL_PURE_TYPE_OR_NS_OR_ALIAS) != {}
+		}
+		return (meaning & (SYMBOL_VALUE_MASK | SYMBOL_TYPE_MASK | SYMBOL_NAMESPACE_MASK | {.Alias})) != {}
+	}
+	return false
+}

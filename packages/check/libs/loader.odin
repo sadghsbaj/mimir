@@ -1,0 +1,445 @@
+#+vet explicit-allocators
+package libs
+
+import "core:mem"
+import "core:mem/virtual"
+import "mimir:arena"
+import "mimir:ast"
+import "mimir:diag"
+import "mimir:parser"
+import "mimir:source"
+import sp "mimir:span"
+import tsconfig "mimir_check:tsconfig"
+
+// High-bit Source_Id namespace for standard library files so they never collide with user Source_Ids.
+LIB_SOURCE_ID_BASE :: u32(0x8000_0000)
+
+// Virtual filesystem reader callback shared with `mimir_check:tsconfig`.
+Lib_Reader :: tsconfig.File_Reader
+
+// Configuration for a Lib_Cache instance.
+// When both `lib_dir` is empty and `reader` is nil, `cache_load_for_options` uses the fast built-in prelude.
+Lib_Cache_Options :: struct {
+	lib_dir:      string,
+	reader:       Lib_Reader,
+	user_data:    rawptr,
+	reserve_size: uint, // Initial growing arena reserve size (defaults to 16 MiB).
+}
+
+// Single parsed standard library `.d.ts` unit owned by a Lib_Cache.
+Lib_Unit :: struct {
+	canonical_name:  string,
+	sf:              source.Source_File,
+	program:         ^ast.Program,
+	referenced_libs: []string,
+	has_errors:      bool,
+}
+
+// Deterministic, deduplicated, topologically ordered set of parsed standard library units
+// (base dependencies appear before dependents, e.g. es5 before es2015 before es2022).
+// Unit pointers are borrowed from the owning Lib_Cache.
+Lib_Set :: struct {
+	units:      []^Lib_Unit,
+	has_errors: bool,
+}
+
+// Reusable parsed-AST cache for TypeScript standard library files (`lib.*.d.ts` and built-in prelude).
+// Owns a growing VM arena holding all lib source buffers, AST nodes, and metadata so multiple
+// typecheck runs share parsed stdlib ASTs with zero re-parsing.
+Lib_Cache :: struct {
+	arena:          arena.Arena,
+	allocator:      mem.Allocator,
+	units:          map[string]^Lib_Unit,
+	lib_dir:        string,
+	reader:         Lib_Reader,
+	user_data:      rawptr,
+	next_source_id: u32,
+	initialized:    bool,
+}
+
+// Initialize `c` with an owned growing VM arena and map allocator.
+@(require_results)
+cache_init :: proc(
+	c: ^Lib_Cache,
+	opts: Lib_Cache_Options = {},
+	allocator: mem.Allocator = context.allocator,
+) -> virtual.Allocator_Error {
+	if c == nil {
+		return .Invalid_Argument
+	}
+	if c.initialized {
+		cache_destroy(c)
+	}
+
+	reserve := opts.reserve_size if opts.reserve_size > 0 else 16 * mem.Megabyte
+	arena_err := arena.init(&c.arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = reserve,
+	})
+	if arena_err != nil {
+		return arena_err
+	}
+
+	units_map, map_err := make(map[string]^Lib_Unit, 32, allocator)
+	if map_err != .None {
+		arena.destroy(&c.arena)
+		return .Out_Of_Memory
+	}
+
+	cloned_dir := ""
+	if len(opts.lib_dir) > 0 {
+		dir_copy, dir_err := arena.alloc_string(&c.arena, strip_trailing_seps(opts.lib_dir))
+		if dir_err != nil {
+			delete(units_map)
+			arena.destroy(&c.arena)
+			return dir_err
+		}
+		cloned_dir = dir_copy
+	}
+
+	c.allocator = allocator
+	c.units = units_map
+	c.lib_dir = cloned_dir
+	c.reader = opts.reader
+	c.user_data = opts.user_data
+	c.next_source_id = LIB_SOURCE_ID_BASE
+	c.initialized = true
+	return nil
+}
+
+// Release all virtual memory and map bookkeeping owned by `c` and zero `c^`.
+cache_destroy :: proc(c: ^Lib_Cache) {
+	if c == nil || !c.initialized {
+		return
+	}
+	delete(c.units)
+	arena.destroy(&c.arena)
+	c^ = {}
+}
+
+// Return the number of distinct parsed library units currently cached in `c`.
+@(require_results)
+cache_count :: #force_inline proc "contextless" (c: ^Lib_Cache) -> int {
+	if c == nil || !c.initialized {
+		return 0
+	}
+	return len(c.units)
+}
+
+// Release the unit-pointer slice owned by `set` (cached Lib_Units stay owned by Lib_Cache).
+lib_set_destroy :: proc(set: ^Lib_Set, alloc: mem.Allocator) {
+	if set == nil {
+		return
+	}
+	if set.units != nil && alloc.procedure != nil {
+		delete(set.units, alloc)
+	}
+	set^ = {}
+}
+
+// Load and parse Mimir's built-in Core ES + DOM prelude into `c` (cached after first call).
+@(require_results)
+cache_load_prelude :: proc(
+	c: ^Lib_Cache,
+	bag: ^diag.Diag_Bag = nil,
+) -> (
+	^Lib_Unit,
+	bool,
+) {
+	if c == nil || !c.initialized {
+		return nil, false
+	}
+	if existing, ok := c.units[BUILTIN_CORE_PRELUDE_NAME]; ok {
+		return existing, !existing.has_errors
+	}
+
+	unit, ok := parse_and_cache_unit(c, BUILTIN_CORE_PRELUDE_NAME, BUILTIN_CORE_PRELUDE_PATH, BUILTIN_CORE_PRELUDE_DTS, bag)
+	return unit, ok
+}
+
+// Load and parse a single library by name (e.g. "es2022", "dom", "lib.es5.d.ts") into `c`,
+// returning the cached `^Lib_Unit` on repeat calls without re-parsing.
+@(require_results)
+cache_load_lib :: proc(
+	c: ^Lib_Cache,
+	name: string,
+	bag: ^diag.Diag_Bag = nil,
+) -> (
+	^Lib_Unit,
+	bool,
+) {
+	if c == nil || !c.initialized || len(name) == 0 {
+		return nil, false
+	}
+
+	// Normalize canonical lib filename when recognized; allow custom names for VFS tests.
+	canon, is_known := canonical_lib_filename(name)
+	key := canon if is_known else name
+
+	if existing, hit := c.units[key]; hit {
+		return existing, !existing.has_errors
+	}
+
+	// Attempt to read from configured lib_dir / reader (canonical filename first, then TS src/lib fallback).
+	path, text, read_ok := read_lib_file(c, key)
+	if !read_ok {
+		if bag != nil {
+			diag.bag_push(bag, diag.Diagnostic{
+				span      = sp.SPAN_EMPTY,
+				source_id = sp.SOURCE_ID_NONE,
+				code      = diag.DIAG_T_CANNOT_FIND_LIB,
+				severity  = .Error,
+				tag       = "libs.not_found",
+				expected  = "lib.*.d.ts",
+				found     = key,
+				hint      = "cannot find standard library declaration file",
+			})
+		}
+		return nil, false
+	}
+
+	key_owned := key
+	if !is_known {
+		cloned, _ := arena.alloc_string(&c.arena, key)
+		key_owned = cloned
+	}
+
+	return parse_and_cache_unit(c, key_owned, path, text, bag)
+}
+
+// Load a list of root library names with full transitive `/// <reference lib="..." />` DAG expansion,
+// returning a deduplicated, topologically ordered `Lib_Set` (base libs before dependents).
+@(require_results)
+cache_load_libs :: proc(
+	c: ^Lib_Cache,
+	names: []string,
+	result_alloc: mem.Allocator,
+	bag: ^diag.Diag_Bag = nil,
+) -> Lib_Set {
+	if c == nil || !c.initialized || len(names) == 0 {
+		return Lib_Set{}
+	}
+
+	out, out_err := make([dynamic]^Lib_Unit, 0, len(names) * 2, result_alloc)
+	if out_err != .None {
+		return Lib_Set{has_errors = true}
+	}
+
+	visited, vis_err := make(map[string]u8, 64, c.allocator)
+	if vis_err != .None {
+		delete(out)
+		return Lib_Set{has_errors = true}
+	}
+	defer delete(visited)
+
+	has_errors := false
+	for name in names {
+		if !visit_lib_dag(c, name, &visited, &out, bag) {
+			has_errors = true
+		}
+	}
+
+	if len(out) == 0 {
+		delete(out)
+		return Lib_Set{has_errors = has_errors}
+	}
+
+	// Shrink/hand off exact slice allocated on result_alloc.
+	slice_out, slice_err := make([]^Lib_Unit, len(out), result_alloc)
+	if slice_err != .None {
+		delete(out)
+		return Lib_Set{has_errors = true}
+	}
+	copy(slice_out, out[:])
+	delete(out)
+
+	return Lib_Set{
+		units      = slice_out,
+		has_errors = has_errors,
+	}
+}
+
+// Load the appropriate standard library set for `opts`:
+// - If `opts.no_lib` is true: returns an empty `Lib_Set{}`.
+// - If `c` has neither `lib_dir` nor a custom `reader`: loads the fast built-in Core ES + DOM prelude.
+// - Otherwise: resolves `opts.lib` (when explicitly specified) or `target_default_lib(opts.target)`,
+//   expanding all transitive `/// <reference lib="..." />` directives in topological order.
+@(require_results)
+cache_load_for_options :: proc(
+	c: ^Lib_Cache,
+	opts: ^tsconfig.Compiler_Options,
+	result_alloc: mem.Allocator,
+	bag: ^diag.Diag_Bag = nil,
+) -> Lib_Set {
+	if c == nil || !c.initialized {
+		return Lib_Set{has_errors = true}
+	}
+	if opts != nil && opts.no_lib {
+		return Lib_Set{}
+	}
+
+	// Fast built-in prelude mode when no external lib directory or custom VFS reader is configured.
+	if len(c.lib_dir) == 0 && c.reader == nil {
+		unit, ok := cache_load_prelude(c, bag)
+		if unit == nil {
+			return Lib_Set{has_errors = true}
+		}
+		slice_out, err := make([]^Lib_Unit, 1, result_alloc)
+		if err != .None {
+			return Lib_Set{has_errors = true}
+		}
+		slice_out[0] = unit
+		return Lib_Set{
+			units      = slice_out,
+			has_errors = !ok,
+		}
+	}
+
+	// Explicit `compilerOptions.lib` overrides target default (including explicit `[]`).
+	if opts != nil && tsconfig.has_explicit_lib(opts) {
+		return cache_load_libs(c, opts.lib, result_alloc, bag)
+	}
+
+	target := opts.target if opts != nil else tsconfig.Target.ES2022
+	default_root := [1]string{target_default_lib(target)}
+	return cache_load_libs(c, default_root[:], result_alloc, bag)
+}
+
+// --- Internal DAG Traversal & Parsing Helpers ---
+
+@(private = "file")
+VISIT_IN_PROGRESS :: u8(1)
+@(private = "file")
+VISIT_DONE :: u8(2)
+
+@(private = "file", require_results)
+visit_lib_dag :: proc(
+	c: ^Lib_Cache,
+	name: string,
+	visited: ^map[string]u8,
+	out: ^[dynamic]^Lib_Unit,
+	bag: ^diag.Diag_Bag,
+) -> bool {
+	canon, is_known := canonical_lib_filename(name)
+	key := canon if is_known else name
+
+	if state, seen := visited[key]; seen {
+		// Cycle (VISIT_IN_PROGRESS) or already emitted (VISIT_DONE): skip cleanly without infinite recursion.
+		_ = state
+		return true
+	}
+
+	visited[key] = VISIT_IN_PROGRESS
+
+	unit, ok := cache_load_lib(c, key, bag)
+	if unit == nil {
+		visited[key] = VISIT_DONE
+		return false
+	}
+
+	all_ok := ok
+	for dep in unit.referenced_libs {
+		if !visit_lib_dag(c, dep, visited, out, bag) {
+			all_ok = false
+		}
+	}
+
+	visited[key] = VISIT_DONE
+	_, app_err := append(out, unit)
+	if app_err != .None {
+		return false
+	}
+	return all_ok
+}
+
+@(private = "file", require_results)
+parse_and_cache_unit :: proc(
+	c: ^Lib_Cache,
+	canonical_key: string,
+	path: string,
+	text: string,
+	bag: ^diag.Diag_Bag,
+) -> (
+	^Lib_Unit,
+	bool,
+) {
+	sid := sp.Source_Id(c.next_source_id)
+	c.next_source_id += 1
+
+	sf, sf_err := source.from_string(sid, path, text, source.descriptor_dts(.Script))
+	if sf_err != nil {
+		return nil, false
+	}
+
+	parse_res := parser.parse(&c.arena, &sf, bag, parser.Parse_Options{
+		skip_module_record = true,
+	})
+
+	refs := extract_reference_libs(&sf, parse_res.program, &c.arena)
+
+	unit, alloc_err := arena.alloc_clone(&c.arena, Lib_Unit{
+		canonical_name  = canonical_key,
+		sf              = sf,
+		program         = parse_res.program,
+		referenced_libs = refs,
+		has_errors      = parse_res.has_errors,
+	})
+	if alloc_err != nil || unit == nil {
+		return nil, false
+	}
+
+	c.units[canonical_key] = unit
+	return unit, !parse_res.has_errors
+}
+
+@(private = "file", require_results)
+read_lib_file :: proc(
+	c: ^Lib_Cache,
+	canonical_filename: string,
+) -> (
+	path: string,
+	text: string,
+	ok: bool,
+) {
+	reader := c.reader
+	if reader == nil {
+		reader = tsconfig.default_os_file_reader
+	}
+	alloc := arena.allocator(&c.arena)
+
+	// 1. Try `<lib_dir>/<canonical_filename>` (or bare `<canonical_filename>` if lib_dir is empty).
+	cand1 := join_dir_file(&c.arena, c.lib_dir, canonical_filename)
+	if data, hit := reader(cand1, alloc, c.user_data); hit {
+		return cand1, data, true
+	}
+
+	// 2. Try TypeScript source-tree fallback filename (e.g. `es5.d.ts`, `dom.generated.d.ts`).
+	fallback := source_tree_lib_filename(canonical_filename)
+	if fallback != canonical_filename {
+		cand2 := join_dir_file(&c.arena, c.lib_dir, fallback)
+		if data, hit := reader(cand2, alloc, c.user_data); hit {
+			return cand2, data, true
+		}
+	}
+
+	return "", "", false
+}
+
+@(private = "file", require_results)
+join_dir_file :: proc(a: ^arena.Arena, dir, file: string) -> string {
+	if len(dir) == 0 {
+		out, _ := arena.alloc_string(a, file)
+		return out
+	}
+	out, _ := arena.alloc_concat(a, dir, "/", file)
+	return out
+}
+
+@(private = "file", require_results)
+strip_trailing_seps :: proc "contextless" (p: string) -> string {
+	end := len(p)
+	for end > 1 && (p[end - 1] == '/' || p[end - 1] == '\\') {
+		end -= 1
+	}
+	return p[:end]
+}

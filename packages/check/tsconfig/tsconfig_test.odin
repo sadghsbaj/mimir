@@ -1,0 +1,650 @@
+package tsconfig
+
+import "base:runtime"
+import "core:mem"
+import "core:testing"
+import "mimir:arena"
+import "mimir:diag"
+
+@(private = "file")
+Vfs_Entry :: struct {
+	path: string,
+	body: string,
+}
+
+@(private = "file")
+Vfs :: struct {
+	entries: []Vfs_Entry,
+}
+
+@(private = "file")
+vfs_reader :: proc(path: string, alloc: mem.Allocator, user_data: rawptr) -> (string, bool) {
+	_ = alloc
+	vfs := (^Vfs)(user_data)
+	if vfs == nil {
+		return "", false
+	}
+	for e in vfs.entries {
+		if e.path == path {
+			return e.body, true
+		}
+	}
+	return "", false
+}
+
+@(private = "file")
+has_diag_code :: proc(bag: ^diag.Diag_Bag, code: diag.Diag_Code, tag := "") -> bool {
+	if bag == nil {
+		return false
+	}
+	for d in bag.items {
+		if d.code == code && (len(tag) == 0 || d.tag == tag) {
+			return true
+		}
+	}
+	return false
+}
+
+@(test)
+test_defaults_and_empty_tsconfig :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	res := parse_tsconfig_source(&a, "/proj/tsconfig.json", "{}", &bag)
+	testing.expect(t, !res.has_errors)
+	testing.expect_value(t, len(bag.items), 0)
+	testing.expect_value(t, res.config.config_path, "/proj/tsconfig.json")
+	testing.expect_value(t, res.config.config_dir, "/proj")
+
+	o := &res.config.options
+	// Mimir strict-first defaults.
+	testing.expect(t, o.strict)
+	testing.expect(t, o.strict_null_checks)
+	testing.expect(t, o.no_implicit_any)
+	testing.expect(t, o.strict_function_types)
+	testing.expect(t, o.strict_bind_call_apply)
+	testing.expect(t, o.strict_property_initialization)
+	testing.expect(t, o.no_implicit_this)
+	testing.expect(t, o.use_unknown_in_catch_variables)
+	testing.expect(t, o.always_strict)
+
+	// Modern defaults.
+	testing.expect_value(t, o.target, Target.ES2022)
+	testing.expect_value(t, o.module, Module_Kind.ESNext)
+	testing.expect_value(t, o.module_resolution, Module_Resolution.Bundler)
+	testing.expect_value(t, o.jsx, Jsx_Mode.None)
+	testing.expect_value(t, o.module_detection, Module_Detection.Auto)
+	testing.expect(t, o.allow_synthetic_default_imports)
+	testing.expect(t, !has_explicit_types(o))
+	testing.expect(t, !has_explicit_lib(o))
+}
+
+@(test)
+test_jsonc_comments_trailing_commas_and_all_options :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	src := `{
+		// Line comment
+		/* Block comment */
+		"compilerOptions": {
+			"target": "ES2024",
+			"module": "NodeNext",
+			"moduleResolution": "NodeNext",
+			"jsx": "react-jsx",
+			"jsxImportSource": "preact",
+			"moduleDetection": "force",
+			"strict": true,
+			"exactOptionalPropertyTypes": true,
+			"noUncheckedIndexedAccess": true,
+			"noImplicitOverride": true,
+			"noImplicitReturns": true,
+			"noFallthroughCasesInSwitch": true,
+			"noPropertyAccessFromIndexSignature": true,
+			"verbatimModuleSyntax": true,
+			"erasableSyntaxOnly": true,
+			"forceConsistentCasingInFileNames": true,
+			"skipLibCheck": true,
+			"noLib": false,
+			"noEmit": true,
+			"resolveJsonModule": true,
+			"allowImportingTsExtensions": true,
+			"lib": ["ES2024", "DOM",],
+			"types": ["node",],
+			"typeRoots": ["./typings",],
+			"baseUrl": ".",
+			"paths": {
+				"@/*": ["./src/*",],
+				"@shared/*": ["./packages/shared/src/*", "./fallback/*",],
+			},
+			"rootDirs": ["./src", "./generated",],
+			"customConditions": ["my-cond", "development",],
+			"unknownFutureFlag": 12345, // ignored cleanly
+		},
+		"files": ["./src/entry.ts",],
+		"include": ["src/**/*",],
+		"exclude": ["dist", "**/*.spec.ts",],
+		"references": [
+			{ "path": "./packages/core", },
+		],
+	}`
+
+	res := parse_tsconfig_source(&a, "/workspace/tsconfig.json", src, &bag)
+	testing.expect(t, !res.has_errors)
+	testing.expect_value(t, len(bag.items), 0)
+
+	o := &res.config.options
+	testing.expect_value(t, o.target, Target.ES2024)
+	testing.expect_value(t, o.module, Module_Kind.NodeNext)
+	testing.expect_value(t, o.module_resolution, Module_Resolution.NodeNext)
+	testing.expect_value(t, o.jsx, Jsx_Mode.React_JSX)
+	testing.expect_value(t, o.jsx_import_source, "preact")
+	testing.expect_value(t, o.module_detection, Module_Detection.Force)
+	testing.expect(t, o.exact_optional_property_types)
+	testing.expect(t, o.no_unchecked_indexed_access)
+	testing.expect(t, o.no_implicit_override)
+	testing.expect(t, o.no_implicit_returns)
+	testing.expect(t, o.no_fallthrough_cases_in_switch)
+	testing.expect(t, o.no_property_access_from_index_signature)
+	testing.expect(t, o.verbatim_module_syntax)
+	// Derived from verbatimModuleSyntax when not explicitly set:
+	testing.expect(t, o.isolated_modules)
+	testing.expect(t, o.erasable_syntax_only)
+	// Derived from module=NodeNext:
+	testing.expect(t, o.es_module_interop)
+	testing.expect(t, o.allow_synthetic_default_imports)
+	testing.expect(t, o.force_consistent_casing_in_file_names)
+	testing.expect(t, o.skip_lib_check)
+	testing.expect(t, !o.no_lib)
+	testing.expect(t, o.no_emit)
+	testing.expect(t, o.resolve_json_module)
+	testing.expect(t, o.allow_importing_ts_extensions)
+
+	testing.expect(t, has_explicit_lib(o))
+	testing.expect_value(t, len(o.lib), 2)
+	testing.expect_value(t, o.lib[0], "ES2024")
+	testing.expect_value(t, o.lib[1], "DOM")
+
+	testing.expect(t, has_explicit_types(o))
+	testing.expect_value(t, len(o.types), 1)
+	testing.expect_value(t, o.types[0], "node")
+
+	testing.expect_value(t, len(o.type_roots), 1)
+	testing.expect_value(t, o.type_roots[0], "typings")
+	testing.expect_value(t, o.base_url, ".")
+
+	testing.expect_value(t, len(o.paths), 2)
+	testing.expect_value(t, o.paths[0].pattern, "@/*")
+	testing.expect_value(t, len(o.paths[0].targets), 1)
+	testing.expect_value(t, o.paths[0].targets[0], "src/*")
+	testing.expect_value(t, o.paths[1].pattern, "@shared/*")
+	testing.expect_value(t, len(o.paths[1].targets), 2)
+	testing.expect_value(t, o.paths[1].targets[0], "packages/shared/src/*")
+	testing.expect_value(t, o.paths[1].targets[1], "fallback/*")
+
+	testing.expect_value(t, len(o.root_dirs), 2)
+	testing.expect_value(t, o.root_dirs[0], "src")
+	testing.expect_value(t, o.root_dirs[1], "generated")
+
+	testing.expect_value(t, len(o.custom_conditions), 2)
+	testing.expect_value(t, o.custom_conditions[0], "my-cond")
+	testing.expect_value(t, o.custom_conditions[1], "development")
+
+	testing.expect(t, res.config.has_files)
+	testing.expect_value(t, len(res.config.files), 1)
+	testing.expect_value(t, res.config.files[0], "src/entry.ts")
+	testing.expect(t, res.config.has_include)
+	testing.expect_value(t, res.config.include[0], "src/**/*")
+	testing.expect(t, res.config.has_exclude)
+	testing.expect_value(t, len(res.config.exclude), 2)
+	testing.expect_value(t, len(res.config.references), 1)
+	testing.expect_value(t, res.config.references[0], "packages/core")
+}
+
+@(test)
+test_strict_inheritance_and_child_overrides :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// 1. Single config: strict=false with explicit strictNullChecks=true.
+	{
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+			"compilerOptions": {
+				"strict": false,
+				"strictNullChecks": true
+			}
+		}`)
+		testing.expect(t, !res.has_errors)
+		o := &res.config.options
+		testing.expect(t, !o.strict)
+		testing.expect(t, o.strict_null_checks)
+		testing.expect(t, !o.no_implicit_any)
+		testing.expect(t, !o.strict_function_types)
+		testing.expect(t, !o.strict_bind_call_apply)
+		testing.expect(t, !o.strict_property_initialization)
+		testing.expect(t, !o.no_implicit_this)
+		testing.expect(t, !o.use_unknown_in_catch_variables)
+		testing.expect(t, !o.always_strict)
+	}
+
+	// 2. Parent sets strict=true + noImplicitAny=false; child overrides strictNullChecks=false.
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/repo/tsconfig.base.json",
+					body = `{
+						"compilerOptions": {
+							"strict": true,
+							"noImplicitAny": false,
+							"target": "ES2020"
+						}
+					}`,
+				},
+				{
+					path = "/repo/app/tsconfig.json",
+					body = `{
+						"extends": "../tsconfig.base",
+						"compilerOptions": {
+							"strictNullChecks": false,
+							"noUncheckedIndexedAccess": true
+						}
+					}`,
+				},
+			},
+		}
+
+		res := load_tsconfig(&a, "/repo/app/tsconfig.json", nil, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, !res.has_errors)
+		o := &res.config.options
+		testing.expect(t, o.strict)
+		testing.expect(t, !o.no_implicit_any)
+		testing.expect(t, !o.strict_null_checks)
+		testing.expect(t, o.strict_function_types)
+		testing.expect(t, o.strict_bind_call_apply)
+		testing.expect(t, o.strict_property_initialization)
+		testing.expect(t, o.no_implicit_this)
+		testing.expect(t, o.use_unknown_in_catch_variables)
+		testing.expect(t, o.always_strict)
+		testing.expect(t, o.no_unchecked_indexed_access)
+		testing.expect_value(t, o.target, Target.ES2020)
+	}
+
+	// 3. Parent sets strict=true; child overrides strict=false (all non-explicit sub-flags flip false).
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/repo/base.json",
+					body = `{ "compilerOptions": { "strict": true } }`,
+				},
+				{
+					path = "/repo/child.json",
+					body = `{ "extends": "./base.json", "compilerOptions": { "strict": false } }`,
+				},
+			},
+		}
+		res := load_tsconfig(&a, "/repo/child.json", nil, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, !res.has_errors)
+		o := &res.config.options
+		testing.expect(t, !o.strict)
+		testing.expect(t, !o.strict_null_checks)
+		testing.expect(t, !o.no_implicit_any)
+	}
+}
+
+@(test)
+test_array_extends_precedence_and_node_modules :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	vfs := Vfs{
+		entries = []Vfs_Entry{
+			{
+				path = "/mono/node_modules/@tsconfig/base/tsconfig.json",
+				body = `{
+					"compilerOptions": {
+						"target": "ES2019",
+						"module": "CommonJS",
+						"noImplicitReturns": true,
+						"skipLibCheck": true
+					}
+				}`,
+			},
+			{
+				path = "/mono/configs/strict.json",
+				body = `{
+					"compilerOptions": {
+						"target": "ES2022",
+						"noImplicitReturns": false,
+						"exactOptionalPropertyTypes": true
+					}
+				}`,
+			},
+			{
+				path = "/mono/packages/web/tsconfig.json",
+				body = `{
+					"extends": ["@tsconfig/base", "../../configs/strict"],
+					"compilerOptions": {
+						"module": "ESNext"
+					}
+				}`,
+			},
+		},
+	}
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	res := load_tsconfig(&a, "/mono/packages/web/tsconfig.json", &bag, Load_Options{
+		reader    = vfs_reader,
+		user_data = &vfs,
+	})
+	testing.expect(t, !res.has_errors)
+	testing.expect_value(t, len(bag.items), 0)
+
+	o := &res.config.options
+	// From strict.json overriding @tsconfig/base:
+	testing.expect_value(t, o.target, Target.ES2022)
+	testing.expect(t, !o.no_implicit_returns)
+	testing.expect(t, o.exact_optional_property_types)
+	// From @tsconfig/base (not overridden):
+	testing.expect(t, o.skip_lib_check)
+	// From child overriding @tsconfig/base:
+	testing.expect_value(t, o.module, Module_Kind.ESNext)
+}
+
+@(test)
+test_config_dir_substitution_and_parent_rebasing :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	vfs := Vfs{
+		entries = []Vfs_Entry{
+			{
+				path = "/repo/configs/base.json",
+				body = `{
+					"compilerOptions": {
+						"paths": {
+							"@app/*": ["${configDir}/src/*"],
+							"@shared/*": ["./shared-types/*"]
+						},
+						"rootDirs": ["${configDir}/src", "./gen"]
+					},
+					"include": ["${configDir}/src/**/*"],
+					"exclude": ["${configDir}/dist"]
+				}`,
+			},
+			{
+				path = "/repo/apps/web/tsconfig.json",
+				body = `{
+					"extends": "../../configs/base.json"
+				}`,
+			},
+		},
+	}
+
+	res := load_tsconfig(&a, "/repo/apps/web/tsconfig.json", nil, Load_Options{
+		reader    = vfs_reader,
+		user_data = &vfs,
+	})
+	testing.expect(t, !res.has_errors)
+
+	// ${configDir} resolves to the extending child's directory (/repo/apps/web).
+	testing.expect_value(t, len(res.config.include), 1)
+	testing.expect_value(t, res.config.include[0], "/repo/apps/web/src/**/*")
+	testing.expect_value(t, len(res.config.exclude), 1)
+	testing.expect_value(t, res.config.exclude[0], "/repo/apps/web/dist")
+
+	// paths: ${configDir} resolves to child; plain relative rebases to parent dir (/repo/configs).
+	testing.expect_value(t, len(res.config.options.paths), 2)
+	testing.expect_value(t, res.config.options.paths[0].targets[0], "/repo/apps/web/src/*")
+	testing.expect_value(t, res.config.options.paths[1].targets[0], "/repo/configs/shared-types/*")
+
+	// rootDirs: mixed ${configDir} and parent-relative.
+	testing.expect_value(t, len(res.config.options.root_dirs), 2)
+	testing.expect_value(t, res.config.options.root_dirs[0], "/repo/apps/web/src")
+	testing.expect_value(t, res.config.options.root_dirs[1], "/repo/configs/gen")
+}
+
+@(test)
+test_types_empty_vs_omitted :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	r_omitted := parse_tsconfig_source(&a, "/p/tsconfig.json", `{ "compilerOptions": {} }`)
+	testing.expect(t, !r_omitted.has_errors)
+	testing.expect(t, !has_explicit_types(&r_omitted.config.options))
+	testing.expect_value(t, len(r_omitted.config.options.types), 0)
+	testing.expect(t, !has_explicit_lib(&r_omitted.config.options))
+
+	r_empty := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+		"compilerOptions": {
+			"types": [],
+			"lib": []
+		}
+	}`)
+	testing.expect(t, !r_empty.has_errors)
+	testing.expect(t, has_explicit_types(&r_empty.config.options))
+	testing.expect_value(t, len(r_empty.config.options.types), 0)
+	testing.expect(t, has_explicit_lib(&r_empty.config.options))
+	testing.expect_value(t, len(r_empty.config.options.lib), 0)
+}
+
+@(test)
+test_extends_cycle_detection :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	vfs := Vfs{
+		entries = []Vfs_Entry{
+			{path = "/p/a.json", body = `{ "extends": "./b.json" }`},
+			{path = "/p/b.json", body = `{ "extends": "./c.json" }`},
+			{path = "/p/c.json", body = `{ "extends": "./a.json" }`},
+		},
+	}
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	res := load_tsconfig(&a, "/p/a.json", &bag, Load_Options{
+		reader    = vfs_reader,
+		user_data = &vfs,
+	})
+	testing.expect(t, res.has_errors)
+	testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.extends_cycle"))
+}
+
+@(test)
+test_error_diagnostics_malformed_and_invalid_enums :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// 1. Malformed JSON.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{ "compilerOptions": { "strict": `, &bag)
+		testing.expect(t, res.has_errors)
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_json"))
+	}
+
+	// 2. Root not an object.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `[1, 2, 3]`, &bag)
+		testing.expect(t, res.has_errors)
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.root_not_object"))
+	}
+
+	// 3. Invalid enum values and wrong option types.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+			"compilerOptions": {
+				"target": "ES1999",
+				"module": "AMD",
+				"moduleResolution": "classic",
+				"jsx": "svelte",
+				"moduleDetection": "magic",
+				"strict": "yes",
+				"lib": "ES2022"
+			}
+		}`, &bag)
+		testing.expect(t, res.has_errors)
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_target"))
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_module"))
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_module_resolution"))
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_jsx"))
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_module_detection"))
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_option_type"))
+	}
+
+	// 4. Missing file via load_tsconfig.
+	{
+		vfs := Vfs{}
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		res := load_tsconfig(&a, "/missing/tsconfig.json", &bag, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, res.has_errors)
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.file_not_found"))
+	}
+}
+
+@(test)
+test_glob_matching_and_ts_extensions :: proc(t: ^testing.T) {
+	// TS file extensions.
+	testing.expect(t, is_ts_file("src/index.ts"))
+	testing.expect(t, is_ts_file("src/App.tsx"))
+	testing.expect(t, is_ts_file("src/mod.mts"))
+	testing.expect(t, is_ts_file("src/mod.cts"))
+	testing.expect(t, is_ts_file("types/global.d.ts"))
+	testing.expect(t, is_ts_file("types/mod.d.mts"))
+	testing.expect(t, is_ts_file("types/cjs.d.cts"))
+	testing.expect(t, !is_ts_file("src/index.js"))
+	testing.expect(t, !is_ts_file("src/data.json"))
+	testing.expect(t, !is_ts_file(".ts"))
+	testing.expect(t, is_dts_file("foo.d.ts"))
+	testing.expect(t, is_dts_file("foo.d.mts"))
+	testing.expect(t, is_dts_file("foo.d.cts"))
+	testing.expect(t, !is_dts_file("foo.ts"))
+
+	// Default excludes.
+	testing.expect(t, is_default_excluded("node_modules/pkg/index.d.ts"))
+	testing.expect(t, is_default_excluded("packages/a/node_modules/x.ts"))
+	testing.expect(t, is_default_excluded("bower_components/x.ts"))
+	testing.expect(t, is_default_excluded("jspm_packages/x.ts"))
+	testing.expect(t, !is_default_excluded("src/my_node_modules/x.ts"))
+
+	// Glob patterns.
+	testing.expect(t, glob_match("src", "src/index.ts"))
+	testing.expect(t, glob_match("src", "src/a/b/c.ts"))
+	testing.expect(t, !glob_match("src", "src2/index.ts"))
+	testing.expect(t, glob_match("src/", "src/nested/foo.ts"))
+	testing.expect(t, glob_match("src/*", "src/a.ts"))
+	testing.expect(t, !glob_match("src/*", "src/sub/a.ts"))
+	testing.expect(t, glob_match("src/**/*", "src/a.ts"))
+	testing.expect(t, glob_match("src/**/*", "src/sub/deep/a.ts"))
+	testing.expect(t, glob_match("**/*.test.ts", "foo.test.ts"))
+	testing.expect(t, glob_match("**/*.test.ts", "src/a/b/foo.test.ts"))
+	testing.expect(t, !glob_match("**/*.test.ts", "src/foo.ts"))
+	testing.expect(t, glob_match("src/**/index.ts", "src/index.ts"))
+	testing.expect(t, glob_match("src/**/index.ts", "src/a/b/index.ts"))
+	testing.expect(t, glob_match("src/a?.ts", "src/a1.ts"))
+	testing.expect(t, !glob_match("src/a?.ts", "src/a12.ts"))
+	testing.expect(t, glob_match("src/index.ts", "src/index.ts"))
+	testing.expect(t, !glob_match("src/index.ts", "src/index.ts/other.ts"))
+	testing.expect(t, glob_match("./src/**/*.ts", "src\\sub\\file.ts"))
+
+	// Full tsconfig_matches_file semantics.
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+		"files": ["vendor/kept.ts"],
+		"include": ["src"],
+		"exclude": ["**/*.test.ts", "vendor"]
+	}`)
+	testing.expect(t, !res.has_errors)
+	// Explicit `files` bypasses `exclude`.
+	testing.expect(t, tsconfig_matches_file(&res.config, "vendor/kept.ts"))
+	testing.expect(t, !tsconfig_matches_file(&res.config, "vendor/other.ts"))
+	// `include` matches TS files under src, excluding tests and non-TS.
+	testing.expect(t, tsconfig_matches_file(&res.config, "src/app.ts"))
+	testing.expect(t, tsconfig_matches_file(&res.config, "src/nested/Button.tsx"))
+	testing.expect(t, !tsconfig_matches_file(&res.config, "src/app.test.ts"))
+	testing.expect(t, !tsconfig_matches_file(&res.config, "src/readme.md"))
+	testing.expect(t, !tsconfig_matches_file(&res.config, "other/file.ts"))
+
+	// Default include + default exclude when neither is specified.
+	res_def := parse_tsconfig_source(&a, "/p/tsconfig.json", `{}`)
+	testing.expect(t, tsconfig_matches_file(&res_def.config, "src/main.ts"))
+	testing.expect(t, !tsconfig_matches_file(&res_def.config, "node_modules/pkg/index.d.ts"))
+}
+
+@(test)
+test_zero_implicit_allocator_usage :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	// Prove parse_tsconfig_source and glob_match never touch context.allocator.
+	saved_alloc := context.allocator
+	context.allocator = runtime.panic_allocator()
+	defer context.allocator = saved_alloc
+
+	res := parse_tsconfig_source(&a, "/app/tsconfig.json", `{
+		"compilerOptions": {
+			"target": "ES2023",
+			"paths": { "@/*": ["${configDir}/src/*"] }
+		},
+		"include": ["src/**/*"]
+	}`, &bag)
+
+	testing.expect(t, !res.has_errors)
+	testing.expect_value(t, res.config.options.target, Target.ES2023)
+	testing.expect_value(t, res.config.options.paths[0].targets[0], "/app/src/*")
+	testing.expect(t, tsconfig_matches_file(&res.config, "src/index.ts"))
+}
