@@ -1,0 +1,2433 @@
+#+vet explicit-allocators
+package checker
+
+import "core:math"
+import "core:strconv"
+import "mimir:ast"
+import "mimir:diag"
+import sp "mimir:span"
+import "mimir:str"
+import "mimir:syntax"
+import binder "mimir_check:binder"
+import ct "mimir_check:types"
+
+// =============================================================================
+// Value-Side & Type-Side Symbol Resolution
+// =============================================================================
+
+// Compute (and cache) the value-side type of `sym_id` (variables, functions,
+// class constructors, enum objects, namespaces, modules, aliases).
+@(require_results)
+get_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_Id {
+	if c == nil || c.pb == nil || sym_id_in == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_ERROR
+	}
+	sym_id := binder.get_canonical_symbol(c.pb, sym_id_in)
+	if int(sym_id) >= len(c.symbol_types) {
+		return ct.TYPE_ERROR
+	}
+
+	if cached := c.symbol_types[sym_id]; cached != ct.TYPE_NONE {
+		return cached
+	}
+
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym == nil {
+		return ct.TYPE_ERROR
+	}
+
+	// Follow import / export / `import x = ...` aliases transparently.
+	if .Alias in sym.flags && sym.alias_kind != .None {
+		if target_sym, ok := binder.resolve_alias(c.pb, sym_id); ok && target_sym != sym_id {
+			t := get_type_of_symbol(c, target_sym)
+			c.symbol_types[sym_id] = t
+			return t
+		}
+		return ct.TYPE_ERROR
+	}
+
+	// Cycle guard.
+	if c.resolving_value[sym_id] {
+		_emit_circular_symbol_diag(c, sym)
+		return ct.TYPE_ERROR
+	}
+	c.resolving_value[sym_id] = true
+	_, _ = append(&c.resolution_stack, Resolution_Entry{sym = sym_id, kind = .Symbol_Value})
+	defer {
+		c.resolving_value[sym_id] = false
+		_ = pop(&c.resolution_stack)
+	}
+
+	_register_symbol_display_name(c, sym_id)
+
+	result := _compute_value_type_of_symbol(c, sym)
+	if result == ct.TYPE_NONE {
+		result = ct.TYPE_ANY
+	}
+	c.symbol_types[sym_id] = result
+	return result
+}
+
+// Compute (and cache) the type-side declared type of `sym_id` (interfaces,
+// class instance types, type aliases, type parameters, enum unions).
+@(require_results)
+get_declared_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_Id {
+	if c == nil || c.pb == nil || sym_id_in == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_ERROR
+	}
+	sym_id := binder.get_canonical_symbol(c.pb, sym_id_in)
+	if int(sym_id) >= len(c.declared_types) {
+		return ct.TYPE_ERROR
+	}
+
+	if cached := c.declared_types[sym_id]; cached != ct.TYPE_NONE {
+		return cached
+	}
+
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym == nil {
+		return ct.TYPE_ERROR
+	}
+
+	if .Alias in sym.flags && sym.alias_kind != .None {
+		if target_sym, ok := binder.resolve_alias(c.pb, sym_id); ok && target_sym != sym_id {
+			t := get_declared_type_of_symbol(c, target_sym)
+			c.declared_types[sym_id] = t
+			return t
+		}
+		return ct.TYPE_ERROR
+	}
+
+	_register_symbol_display_name(c, sym_id)
+
+	// Interface and Class create a shell Object immediately (and cache it in `declared_types`)
+	// BEFORE resolving heritage/members, enabling recursive self-referencing interfaces/classes cleanly!
+	if .Class in sym.flags {
+		return _create_class_instance_shell(c, sym)
+	}
+	if .Interface in sym.flags {
+		return _create_interface_shell(c, sym)
+	}
+
+	// Cycle guard for type aliases / enums / type params.
+	if c.resolving_declared[sym_id] {
+		_emit_circular_symbol_diag(c, sym)
+		return ct.TYPE_ERROR
+	}
+	c.resolving_declared[sym_id] = true
+	_, _ = append(&c.resolution_stack, Resolution_Entry{sym = sym_id, kind = .Symbol_Declared})
+	defer {
+		c.resolving_declared[sym_id] = false
+		_ = pop(&c.resolution_stack)
+	}
+
+	result := _compute_declared_type_of_symbol(c, sym)
+	if result == ct.TYPE_NONE {
+		result = ct.TYPE_ERROR
+	}
+	c.declared_types[sym_id] = result
+	return result
+}
+
+@(private = "file")
+_emit_circular_symbol_diag :: proc(c: ^Checker, sym: ^binder.Check_Symbol) {
+	if sym == nil || len(sym.declarations) == 0 {
+		return
+	}
+	ref := sym.declarations[0]
+	f := binder.get_file(c.pb, ref.file)
+	if f == nil || int(ref.node) >= len(f.nodes) {
+		return
+	}
+	span := ast.node_span(f.nodes[ref.node])
+	emit_diag(c, ref.file, span, diag.DIAG_T_CIRCULAR_TYPE, "circular_type", "", atom_str(c, sym.name))
+}
+
+// =============================================================================
+// Value-Side Type Computation
+// =============================================================================
+
+@(private = "file", require_results)
+_compute_value_type_of_symbol :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	flags := sym.flags
+
+	if .Class in flags {
+		return _build_class_constructor_type(c, sym)
+	}
+	if (flags & binder.SYMBOL_ENUM_MASK) != {} {
+		return _build_enum_value_type(c, sym)
+	}
+	if .Enum_Member in flags {
+		return _resolve_enum_member_type(c, sym)
+	}
+	if .Function in flags {
+		return _build_function_symbol_type(c, sym)
+	}
+	if (flags & binder.SYMBOL_VARIABLE_MASK) != {} {
+		return _resolve_variable_symbol_type(c, sym)
+	}
+	if (flags & binder.SYMBOL_MODULE_MASK) != {} {
+		return _build_namespace_value_type(c, sym)
+	}
+	if .Property in flags || .Method in flags || (flags & binder.SYMBOL_ACCESSOR_MASK) != {} {
+		if sym.parent != binder.SYMBOL_ID_NONE {
+			parent_t := get_declared_type_of_symbol(c, sym.parent)
+			if prop, ok := get_property_of_type(c, parent_t, sym.name); ok {
+				return prop.type_id
+			}
+		}
+	}
+	return ct.TYPE_ANY
+}
+
+@(private = "file", require_results)
+_compute_declared_type_of_symbol :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	flags := sym.flags
+
+	if .Type_Alias in flags {
+		return _resolve_type_alias_body(c, sym)
+	}
+	if .Type_Parameter in flags {
+		return _resolve_type_param_symbol(c, sym)
+	}
+	if (flags & binder.SYMBOL_ENUM_MASK) != {} {
+		return _build_enum_declared_type(c, sym)
+	}
+	if .Enum_Member in flags {
+		return _resolve_enum_member_type(c, sym)
+	}
+	return ct.TYPE_ERROR
+}
+
+// =============================================================================
+// Variable, Parameter & Destructuring Symbol Type Resolution
+// =============================================================================
+
+@(private = "file", require_results)
+_resolve_variable_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	decl_ref := sym.value_declaration
+	if decl_ref == binder.NODE_REF_NONE && len(sym.declarations) > 0 {
+		decl_ref = sym.declarations[0]
+	}
+	if decl_ref == binder.NODE_REF_NONE {
+		return ct.TYPE_ANY
+	}
+	f := binder.get_file(c.pb, decl_ref.file)
+	if f == nil || int(decl_ref.node) >= len(f.nodes) {
+		return ct.TYPE_ANY
+	}
+
+	node := f.nodes[decl_ref.node]
+	#partial switch d in node {
+	case ^ast.Variable_Declarator:
+		if d == nil {
+			return ct.TYPE_ANY
+		}
+		if d.type_annotation != nil {
+			return get_type_from_type_annotation(c, decl_ref.file, d.type_annotation)
+		}
+		if d.init != nil {
+			is_const := d.kind == .Const || d.kind == .Using || d.kind == .Await_Using
+			init_t := check_expr(c, decl_ref.file, d.init)
+			if is_const {
+				return ct.get_regular_type(&c.store, init_t)
+			}
+			return widen_fresh_type(c, init_t)
+		}
+		// Check if inside for-in / for-of!
+		if parent_id := f.parents[d.id]; parent_id != syntax.NODE_ID_NONE && int(parent_id) < len(f.nodes) {
+			if vd, is_vd := f.nodes[parent_id].(^ast.Variable_Declaration); is_vd && vd != nil {
+				if gp_id := f.parents[vd.id]; gp_id != syntax.NODE_ID_NONE && int(gp_id) < len(f.nodes) {
+					#partial switch gp in f.nodes[gp_id] {
+					case ^ast.For_In_Stmt:
+						return ct.TYPE_STRING
+					case ^ast.For_Of_Stmt:
+						if gp != nil {
+							return get_for_of_element_type(c, decl_ref.file, gp)
+						}
+					}
+				}
+			}
+		}
+		return ct.TYPE_ANY
+
+	case ^ast.Formal_Parameter:
+		if d == nil {
+			return ct.TYPE_ANY
+		}
+		pt := get_type_from_type_annotation(c, decl_ref.file, d.type_annotation)
+		if pt == ct.TYPE_NONE {
+			if d.initializer != nil {
+				pt = widen_fresh_type(c, check_expr(c, decl_ref.file, d.initializer))
+			} else {
+				pt = ct.TYPE_ANY
+			}
+		}
+		if (.Optional in d.flags) && d.initializer == nil && c.opts.strict_null_checks {
+			pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+		}
+		return pt
+
+	case ^ast.Formal_Parameter_Rest:
+		if d == nil {
+			return make_array_type(c, ct.TYPE_ANY, false)
+		}
+		if d.type_annotation != nil {
+			return get_type_from_type_annotation(c, decl_ref.file, d.type_annotation)
+		}
+		return make_array_type(c, ct.TYPE_ANY, false)
+
+	case ^ast.Binding_Ident:
+		if d == nil {
+			return ct.TYPE_ANY
+		}
+		return _resolve_destructured_binding_type(c, decl_ref.file, d.id)
+	}
+	return ct.TYPE_ANY
+}
+
+@(private = "file", require_results)
+_resolve_destructured_binding_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	ident_node_id: syntax.Node_Id,
+) -> ct.Type_Id {
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(ident_node_id) >= len(f.parents) {
+		return ct.TYPE_ANY
+	}
+	// Walk up to the enclosing Variable_Declarator, Catch_Param, Formal_Parameter, or For_In/For_Of.
+	cur := f.parents[ident_node_id]
+	for _ in 0 ..< 32 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			break
+		}
+		#partial switch n in f.nodes[cur] {
+		case ^ast.Catch_Param:
+			if n != nil {
+				if n.type_annotation != nil {
+					return get_type_from_type_annotation(c, file_id, n.type_annotation)
+				}
+				return ct.TYPE_UNKNOWN if c.opts.use_unknown_in_catch_variables else ct.TYPE_ANY
+			}
+		case ^ast.Variable_Declarator:
+			if n != nil {
+				root_t := ct.TYPE_ANY
+				if n.type_annotation != nil {
+					root_t = get_type_from_type_annotation(c, file_id, n.type_annotation)
+				} else if n.init != nil {
+					root_t = check_expr(c, file_id, n.init)
+				}
+				// Populate all bindings in the pattern (including this ident_node_id!).
+				is_const := n.kind == .Const || n.kind == .Using || n.kind == .Await_Using
+				_bind_pattern_types(c, file_id, n.binding, root_t, is_const, false)
+				if sym_id := _node_symbol(c, file_id, ident_node_id); sym_id != binder.SYMBOL_ID_NONE {
+					if t := c.symbol_types[sym_id]; t != ct.TYPE_NONE {
+						return t
+					}
+				}
+				return ct.TYPE_ANY
+			}
+		case ^ast.Formal_Parameter:
+			if n != nil {
+				root_t := get_type_from_type_annotation(c, file_id, n.type_annotation)
+				if root_t == ct.TYPE_NONE {
+					root_t = ct.TYPE_ANY
+				}
+				_bind_pattern_types(c, file_id, n.pattern, root_t, false, false)
+				if sym_id := _node_symbol(c, file_id, ident_node_id); sym_id != binder.SYMBOL_ID_NONE {
+					if t := c.symbol_types[sym_id]; t != ct.TYPE_NONE {
+						return t
+					}
+				}
+				return ct.TYPE_ANY
+			}
+		}
+		cur = f.parents[cur]
+	}
+	return ct.TYPE_ANY
+}
+
+// =============================================================================
+// Function Symbol Type (Overloads + Return Type Inference)
+// =============================================================================
+
+@(private = "file", require_results)
+_build_function_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved}, sym.id, sym.name)
+	if err != nil {
+		return ct.TYPE_ERROR
+	}
+	sigs, _ := make([dynamic]ct.Sig_Id, 0, len(sym.declarations), c.store.alloc)
+
+	has_overloads := false
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		if fn, ok := f.nodes[ref.node].(^ast.Function_Node); ok && fn != nil && fn.body == nil {
+			has_overloads = true
+			break
+		}
+	}
+
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		fn, ok := f.nodes[ref.node].(^ast.Function_Node)
+		if !ok || fn == nil {
+			continue
+		}
+		// In TypeScript, if overload signatures exist, the implementation signature is NOT externally callable!
+		if has_overloads && fn.body != nil {
+			continue
+		}
+		sig_id := _build_function_node_signature(c, ref.file, fn, false)
+		_, _ = append(&sigs, sig_id)
+	}
+
+	obj := ct.store_object(&c.store, obj_id)
+	obj.call_sigs = sigs
+
+	// If function is also merged with a namespace, include its exports as static properties!
+	if sym.exports != binder.SYMBOL_TABLE_ID_NONE {
+		_populate_exports_into_object(c, obj_id, sym.exports)
+	}
+	return obj_id
+}
+
+@(private = "package", require_results)
+_build_function_node_signature :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	fn: ^ast.Function_Node,
+	is_method: bool,
+) -> ct.Sig_Id {
+	sig_id := _build_signature_from_parts(
+		c,
+		file_id,
+		fn.id,
+		fn.type_parameters,
+		fn.this_param,
+		fn.params,
+		fn.return_type,
+		is_method,
+		false,
+	)
+
+	// If return type annotation is omitted on a function with a body, infer return type!
+	if fn.return_type == nil && fn.body != nil {
+		inferred := _infer_function_body_return_type(c, file_id, fn.body, .Async in fn.flags, .Generator in fn.flags)
+		if sig := ct.store_signature(&c.store, sig_id); sig != nil {
+			sig.return_type = inferred
+		}
+	}
+	return sig_id
+}
+
+@(private = "package", require_results)
+_infer_function_body_return_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	body: ^ast.Function_Body,
+	is_async: bool,
+	is_gen: bool,
+) -> ct.Type_Id {
+	if body == nil {
+		return make_promise_type(c, ct.TYPE_VOID) if is_async else ct.TYPE_VOID
+	}
+
+	returns, _ := make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
+	defer delete(returns)
+
+	save_inf := c.cur_inferred_returns
+	save_ret := c.cur_return_type
+	save_async := c.in_async
+	save_gen := c.in_generator
+	c.cur_inferred_returns = &returns
+	c.cur_return_type = ct.TYPE_NONE
+	c.in_async = is_async
+	c.in_generator = is_gen
+	defer {
+		c.cur_inferred_returns = save_inf
+		c.cur_return_type = save_ret
+		c.in_async = save_async
+		c.in_generator = save_gen
+	}
+
+	for stmt in body.statements {
+		_collect_inferred_returns_in_stmt(c, file_id, stmt, &returns)
+	}
+
+	raw_ret := ct.TYPE_VOID
+	if len(returns) > 0 {
+		u, _ := ct.make_union(&c.store, returns[:])
+		raw_ret = widen_fresh_type(c, u)
+	}
+	if is_async {
+		return make_promise_type(c, unwrap_awaited_type(c, raw_ret))
+	}
+	return raw_ret
+}
+
+@(private = "file")
+_collect_inferred_returns_in_stmt :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	stmt: ast.Stmt,
+	returns: ^[dynamic]ct.Type_Id,
+) {
+	if stmt == nil {
+		return
+	}
+	#partial switch s in stmt {
+	case ^ast.Return_Stmt:
+		if s == nil {
+			return
+		}
+		if s.argument != nil {
+			t := check_expr(c, file_id, s.argument)
+			_, _ = append(returns, t)
+		} else {
+			_, _ = append(returns, ct.TYPE_UNDEFINED)
+		}
+	case ^ast.Block_Stmt:
+		if s != nil {
+			for sub in s.body {
+				_collect_inferred_returns_in_stmt(c, file_id, sub, returns)
+			}
+		}
+	case ^ast.If_Stmt:
+		if s != nil {
+			_collect_inferred_returns_in_stmt(c, file_id, s.consequent, returns)
+			_collect_inferred_returns_in_stmt(c, file_id, s.alternate, returns)
+		}
+	case ^ast.While_Stmt:
+		if s != nil {
+			_collect_inferred_returns_in_stmt(c, file_id, s.body, returns)
+		}
+	case ^ast.Do_While_Stmt:
+		if s != nil {
+			_collect_inferred_returns_in_stmt(c, file_id, s.body, returns)
+		}
+	case ^ast.For_Stmt:
+		if s != nil {
+			_collect_inferred_returns_in_stmt(c, file_id, s.body, returns)
+		}
+	case ^ast.For_In_Stmt:
+		if s != nil {
+			_collect_inferred_returns_in_stmt(c, file_id, s.body, returns)
+		}
+	case ^ast.For_Of_Stmt:
+		if s != nil {
+			_collect_inferred_returns_in_stmt(c, file_id, s.body, returns)
+		}
+	case ^ast.Switch_Stmt:
+		if s != nil {
+			for cs in s.cases {
+				if cs == nil {
+					continue
+				}
+				for sub in cs.consequent {
+					_collect_inferred_returns_in_stmt(c, file_id, sub, returns)
+				}
+			}
+		}
+	case ^ast.Try_Stmt:
+		if s != nil {
+			if s.block != nil {
+				for sub in s.block.body {
+					_collect_inferred_returns_in_stmt(c, file_id, sub, returns)
+				}
+			}
+			if s.handler != nil && s.handler.body != nil {
+				for sub in s.handler.body.body {
+					_collect_inferred_returns_in_stmt(c, file_id, sub, returns)
+				}
+			}
+			if s.finalizer != nil {
+				for sub in s.finalizer.body {
+					_collect_inferred_returns_in_stmt(c, file_id, sub, returns)
+				}
+			}
+		}
+	case ^ast.Labeled_Stmt:
+		if s != nil {
+			_collect_inferred_returns_in_stmt(c, file_id, s.body, returns)
+		}
+	}
+}
+
+// =============================================================================
+// Interface, Class & Generic Reference Lazy Member Resolution
+// =============================================================================
+
+@(private = "file", require_results)
+_create_interface_shell :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	obj_id, err := ct.make_object_type(&c.store, {.Interface}, sym.id, sym.name)
+	if err != nil {
+		return ct.TYPE_ERROR
+	}
+	// Cache immediately so recursive references (`interface Node { next?: Node }`) hit cache!
+	c.declared_types[sym.id] = obj_id
+
+	// Resolve type parameters from first declaration that has them.
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		if iface, ok := f.nodes[ref.node].(^ast.Ts_Interface_Declaration); ok && iface != nil {
+			if iface.type_parameters != nil && len(iface.type_parameters.params) > 0 {
+				tparams := _resolve_type_param_list(c, ref.file, iface.type_parameters)
+				defer delete(tparams, c.heap_alloc)
+				if len(tparams) > 0 {
+					tp_copy, _ := make([]ct.Type_Id, len(tparams), c.store.alloc)
+					copy(tp_copy, tparams)
+					ct.store_object(&c.store, obj_id).type_params = tp_copy
+					ct.store_header(&c.store, obj_id).object_flags += {.Is_Generic_Object_Type}
+				}
+				break
+			}
+		}
+	}
+	return obj_id
+}
+
+@(private = "file", require_results)
+_create_class_instance_shell :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	obj_id, err := ct.make_object_type(&c.store, {.Class, .Is_Class_Instance}, sym.id, sym.name)
+	if err != nil {
+		return ct.TYPE_ERROR
+	}
+	c.declared_types[sym.id] = obj_id
+
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		if cls, ok := f.nodes[ref.node].(^ast.Class_Node); ok && cls != nil {
+			if cls.type_parameters != nil && len(cls.type_parameters.params) > 0 {
+				tparams := _resolve_type_param_list(c, ref.file, cls.type_parameters)
+				defer delete(tparams, c.heap_alloc)
+				if len(tparams) > 0 {
+					tp_copy, _ := make([]ct.Type_Id, len(tparams), c.store.alloc)
+					copy(tp_copy, tparams)
+					ct.store_object(&c.store, obj_id).type_params = tp_copy
+					ct.store_header(&c.store, obj_id).object_flags += {.Is_Generic_Object_Type}
+				}
+			}
+			break
+		}
+	}
+	return obj_id
+}
+
+// Lazily populate properties, signatures, indexers, and inherited heritage members of any Object type.
+ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
+	if c == nil || type_id == ct.TYPE_NONE {
+		return
+	}
+	h := ct.store_header(&c.store, type_id)
+	if h == nil || h.kind != .Object {
+		return
+	}
+	if .Members_Resolved in h.object_flags {
+		return
+	}
+	// Mark resolved up-front to break recursive cycles (e.g. `interface A extends B`, `interface Node { next: Node }`).
+	h.object_flags += {.Members_Resolved}
+
+	obj := ct.store_object(&c.store, type_id)
+	if obj == nil {
+		return
+	}
+
+	// Case 1: Generic Type_Reference (`Box<number>`, `Array<string>`, `Promise<User>`).
+	if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE {
+		target := obj.target
+		args_copy, _ := make([]ct.Type_Id, len(obj.type_args), c.heap_alloc)
+		defer delete(args_copy, c.heap_alloc)
+		copy(args_copy, obj.type_args)
+
+		ensure_object_members_resolved(c, target)
+		tobj := ct.store_object(&c.store, target)
+		if tobj == nil {
+			return
+		}
+
+		mapper := ct.MAPPER_ID_NONE
+		if len(tobj.type_params) > 0 && len(args_copy) > 0 {
+			tp_copy, _ := make([]ct.Type_Id, len(tobj.type_params), c.heap_alloc)
+			defer delete(tp_copy, c.heap_alloc)
+			copy(tp_copy, tobj.type_params)
+			mapper, _ = ct.make_array_mapper(&c.store, tp_copy, args_copy)
+		}
+
+		// Snapshot target's members before instantiating (store arrays may grow!).
+		tobj = ct.store_object(&c.store, target)
+		props_snap, _ := make([]ct.Prop_Info, len(tobj.props), c.heap_alloc)
+		defer delete(props_snap, c.heap_alloc)
+		copy(props_snap, tobj.props[:])
+
+		calls_snap, _ := make([]ct.Sig_Id, len(tobj.call_sigs), c.heap_alloc)
+		defer delete(calls_snap, c.heap_alloc)
+		copy(calls_snap, tobj.call_sigs[:])
+
+		ctors_snap, _ := make([]ct.Sig_Id, len(tobj.construct_sigs), c.heap_alloc)
+		defer delete(ctors_snap, c.heap_alloc)
+		copy(ctors_snap, tobj.construct_sigs[:])
+
+		idx_snap, _ := make([]ct.Index_Info, len(tobj.index_infos), c.heap_alloc)
+		defer delete(idx_snap, c.heap_alloc)
+		copy(idx_snap, tobj.index_infos[:])
+
+		for p in props_snap {
+			np := p
+			if mapper != ct.MAPPER_ID_NONE {
+				np.type_id = instantiate_type(c, p.type_id, mapper)
+				if p.write_type_id != ct.TYPE_NONE {
+					np.write_type_id = instantiate_type(c, p.write_type_id, mapper)
+				}
+			}
+			_ = ct.object_add_prop(ct.store_object(&c.store, type_id), np, c.store.alloc)
+		}
+		for sid in calls_snap {
+			ns := instantiate_signature(c, sid, mapper) if mapper != ct.MAPPER_ID_NONE else sid
+			o := ct.store_object(&c.store, type_id)
+			if cap(o.call_sigs) == 0 {
+				o.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
+			}
+			_, _ = append(&o.call_sigs, ns)
+		}
+		for sid in ctors_snap {
+			ns := instantiate_signature(c, sid, mapper) if mapper != ct.MAPPER_ID_NONE else sid
+			o := ct.store_object(&c.store, type_id)
+			if cap(o.construct_sigs) == 0 {
+				o.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
+			}
+			_, _ = append(&o.construct_sigs, ns)
+		}
+		for ii in idx_snap {
+			nii := ii
+			if mapper != ct.MAPPER_ID_NONE {
+				nii.key_type = instantiate_type(c, ii.key_type, mapper)
+				nii.value_type = instantiate_type(c, ii.value_type, mapper)
+			}
+			o := ct.store_object(&c.store, type_id)
+			if cap(o.index_infos) == 0 {
+				o.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
+			}
+			_, _ = append(&o.index_infos, nii)
+		}
+		return
+	}
+
+	// Case 2: Interface or Class instance object backed by `h.symbol`.
+	sym_id := h.symbol
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return
+	}
+	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym_id))
+	if sym == nil {
+		return
+	}
+
+	save_this := c.cur_this_type
+	c.cur_this_type = type_id
+	defer c.cur_this_type = save_this
+
+	// Populate own members from all declarations (supports interface merging & class+interface merging!).
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		#partial switch d in f.nodes[ref.node] {
+		case ^ast.Ts_Interface_Declaration:
+			if d != nil && d.body != nil {
+				_populate_ts_signatures(c, ref.file, type_id, d.body.body)
+			}
+		case ^ast.Class_Node:
+			if d != nil {
+				_populate_class_instance_members(c, ref.file, type_id, d, sym.id)
+			}
+		}
+	}
+
+	// Resolve heritage (`extends`) with circular-base guard.
+	_resolve_heritage_for_symbol(c, type_id, sym)
+}
+
+@(private = "file")
+_resolve_heritage_for_symbol :: proc(c: ^Checker, obj_id: ct.Type_Id, sym: ^binder.Check_Symbol) {
+	// Check if sym is already in Heritage resolution stack -> circular base!
+	for entry in c.resolution_stack {
+		if entry.sym == sym.id && entry.kind == .Heritage {
+			return
+		}
+	}
+	_, _ = append(&c.resolution_stack, Resolution_Entry{sym = sym.id, kind = .Heritage})
+	defer _ = pop(&c.resolution_stack)
+
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		#partial switch d in f.nodes[ref.node] {
+		case ^ast.Ts_Interface_Declaration:
+			if d == nil {
+				continue
+			}
+			for ext in d.extends {
+				if ext == nil {
+					continue
+				}
+				base_t := _resolve_heritage_expr_as_type(c, ref.file, ext.id, ext.expression, ext.type_arguments, sym.id, ext.span)
+				if base_t != ct.TYPE_NONE && base_t != ct.TYPE_ERROR {
+					_merge_base_type_into_object(c, obj_id, base_t)
+				}
+			}
+		case ^ast.Class_Node:
+			if d == nil || d.super_class == nil {
+				continue
+			}
+			base_t := _resolve_heritage_expr_as_type(c, ref.file, d.id, d.super_class, d.super_type_arguments, sym.id, ast.expr_span(d.super_class))
+			if base_t != ct.TYPE_NONE && base_t != ct.TYPE_ERROR {
+				_merge_base_type_into_object(c, obj_id, base_t)
+			}
+		}
+	}
+}
+
+@(private = "package", require_results)
+_resolve_heritage_expr_as_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	context_node: syntax.Node_Id,
+	expr: ast.Expr,
+	type_args: ^ast.Ts_Type_Parameter_Instantiation,
+	derived_sym: binder.Symbol_Id,
+	span: sp.Span,
+) -> ct.Type_Id {
+	// Fast path: identifier or member chain referencing a named interface/class symbol.
+	if base_sym := _resolve_heritage_symbol(c, file_id, context_node, expr); base_sym != binder.SYMBOL_ID_NONE {
+		if resolved, ok := binder.resolve_alias(c.pb, base_sym); ok {
+			base_sym = resolved
+		}
+		base_sym = binder.get_canonical_symbol(c.pb, base_sym)
+		// Direct or indirect circular base check!
+		if base_sym == derived_sym || _is_in_heritage_stack(c, base_sym) {
+			emit_diag(c, file_id, span, diag.DIAG_T_CIRCULAR_BASE, "circular_base", "", atom_str(c, binder.get_symbol(c.pb, derived_sym).name))
+			return ct.TYPE_ERROR
+		}
+		base_decl := get_declared_type_of_symbol(c, base_sym)
+		if base_decl == ct.TYPE_NONE || base_decl == ct.TYPE_ERROR {
+			return ct.TYPE_ERROR
+		}
+		base_obj := ct.store_object(&c.store, base_decl)
+		if base_obj != nil && len(base_obj.type_params) > 0 {
+			tp_copy, _ := make([]ct.Type_Id, len(base_obj.type_params), c.heap_alloc)
+			defer delete(tp_copy, c.heap_alloc)
+			copy(tp_copy, base_obj.type_params)
+			args, ok := _resolve_and_check_type_args(c, file_id, span, tp_copy, type_args)
+			defer delete(args, c.heap_alloc)
+			if !ok {
+				return ct.TYPE_ERROR
+			}
+			inst, _ := ct.make_type_reference(&c.store, base_decl, args)
+			return inst
+		}
+		return base_decl
+	}
+
+	// Fallback: evaluate `extends expr` as a value expression and extract construct signature return type.
+	ctor_t := check_expr(c, file_id, expr)
+	if ct.store_kind(&c.store, ctor_t) == .Object {
+		ensure_object_members_resolved(c, ctor_t)
+		obj := ct.store_object(&c.store, ctor_t)
+		if obj != nil && len(obj.construct_sigs) > 0 {
+			if sig := ct.store_signature(&c.store, obj.construct_sigs[0]); sig != nil {
+				return sig.return_type
+			}
+		}
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_resolve_heritage_symbol :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	context_node: syntax.Node_Id,
+	expr: ast.Expr,
+) -> binder.Symbol_Id {
+	#partial switch e in expr {
+	case ^ast.Ident_Ref:
+		if e == nil {
+			return binder.SYMBOL_ID_NONE
+		}
+		atom, ok := lookup_pb_atom(c, e.name)
+		if !ok {
+			return binder.SYMBOL_ID_NONE
+		}
+		return binder.resolve_name(
+			c.pb,
+			file_id,
+			context_node,
+			atom,
+			binder.SYMBOL_TYPE_MASK | binder.SYMBOL_VALUE_MASK | {.Alias},
+		)
+	case ^ast.Static_Member_Expr:
+		if e == nil || e.property == nil {
+			return binder.SYMBOL_ID_NONE
+		}
+		left_sym := _resolve_heritage_symbol(c, file_id, context_node, e.object)
+		if left_sym == binder.SYMBOL_ID_NONE {
+			return binder.SYMBOL_ID_NONE
+		}
+		if resolved, ok := binder.resolve_alias(c.pb, left_sym); ok {
+			left_sym = resolved
+		}
+		ls := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, left_sym))
+		if ls == nil || ls.exports == binder.SYMBOL_TABLE_ID_NONE {
+			return binder.SYMBOL_ID_NONE
+		}
+		ratom, ok := lookup_pb_atom(c, e.property.name)
+		if !ok {
+			return binder.SYMBOL_ID_NONE
+		}
+		if mem, found := binder.symbol_table_pool_get(&c.pb.tables, ls.exports, ratom); found {
+			return binder.get_canonical_symbol(c.pb, mem)
+		}
+	}
+	return binder.SYMBOL_ID_NONE
+}
+
+@(private = "file", require_results)
+_is_in_heritage_stack :: proc "contextless" (c: ^Checker, sym: binder.Symbol_Id) -> bool {
+	for e in c.resolution_stack {
+		if e.sym == sym && e.kind == .Heritage {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id) {
+	if dst_id == base_id || base_id == ct.TYPE_NONE || base_id == ct.TYPE_ERROR {
+		return
+	}
+	if ct.store_kind(&c.store, base_id) != .Object {
+		return
+	}
+	ensure_object_members_resolved(c, base_id)
+
+	dst := ct.store_object(&c.store, dst_id)
+	if cap(dst.base_types) == 0 {
+		dst.base_types = make([dynamic]ct.Type_Id, 0, 2, c.store.alloc)
+	}
+	_, _ = append(&dst.base_types, base_id)
+
+	base := ct.store_object(&c.store, base_id)
+	if base == nil {
+		return
+	}
+
+	// Snapshot base members (store could grow during add_prop rehash, though objects slice doesn't move here).
+	props_snap, _ := make([]ct.Prop_Info, len(base.props), c.heap_alloc)
+	defer delete(props_snap, c.heap_alloc)
+	copy(props_snap, base.props[:])
+
+	calls_snap, _ := make([]ct.Sig_Id, len(base.call_sigs), c.heap_alloc)
+	defer delete(calls_snap, c.heap_alloc)
+	copy(calls_snap, base.call_sigs[:])
+
+	ctors_snap, _ := make([]ct.Sig_Id, len(base.construct_sigs), c.heap_alloc)
+	defer delete(ctors_snap, c.heap_alloc)
+	copy(ctors_snap, base.construct_sigs[:])
+
+	idx_snap, _ := make([]ct.Index_Info, len(base.index_infos), c.heap_alloc)
+	defer delete(idx_snap, c.heap_alloc)
+	copy(idx_snap, base.index_infos[:])
+
+	for p in props_snap {
+		dst = ct.store_object(&c.store, dst_id)
+		if _, exists := ct.object_find_prop(dst, p.name); !exists {
+			inherited := p
+			inherited.flags += {.Inherited}
+			_ = ct.object_add_prop(dst, inherited, c.store.alloc)
+		}
+	}
+	for sid in calls_snap {
+		dst = ct.store_object(&c.store, dst_id)
+		if cap(dst.call_sigs) == 0 {
+			dst.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
+		}
+		_, _ = append(&dst.call_sigs, sid)
+	}
+	for sid in ctors_snap {
+		dst = ct.store_object(&c.store, dst_id)
+		if cap(dst.construct_sigs) == 0 {
+			dst.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
+		}
+		_, _ = append(&dst.construct_sigs, sid)
+	}
+	for ii in idx_snap {
+		dst = ct.store_object(&c.store, dst_id)
+		if _, has_same := _find_index_value_type(dst, ii.key_type); !has_same {
+			if cap(dst.index_infos) == 0 {
+				dst.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
+			}
+			_, _ = append(&dst.index_infos, ii)
+		}
+	}
+}
+
+// =============================================================================
+// Class Instance Members & Constructor Type
+// =============================================================================
+
+@(private = "file")
+_populate_class_instance_members :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	inst_id: ct.Type_Id,
+	cls: ^ast.Class_Node,
+	cls_sym: binder.Symbol_Id,
+) {
+	if cls == nil || cls.body == nil {
+		return
+	}
+	store_alloc := c.store.alloc
+
+	for elem in cls.body.body {
+		switch el in elem {
+		case ^ast.Static_Block:
+			continue
+
+		case ^ast.Ts_Index_Signature:
+			if el == nil || el.static || len(el.parameters) == 0 || el.parameters[0] == nil {
+				continue
+			}
+			kt := get_type_from_type_annotation(c, file_id, el.parameters[0].type_annotation)
+			if kt == ct.TYPE_NONE {
+				kt = ct.TYPE_STRING
+			}
+			vt := get_type_from_type_annotation(c, file_id, el.type_annotation)
+			if vt == ct.TYPE_NONE {
+				vt = ct.TYPE_ANY
+			}
+			obj := ct.store_object(&c.store, inst_id)
+			if cap(obj.index_infos) == 0 {
+				obj.index_infos = make([dynamic]ct.Index_Info, 0, 2, store_alloc)
+			}
+			_, _ = append(&obj.index_infos, ct.Index_Info{
+				key_type    = kt,
+				value_type  = vt,
+				decl        = binder.Node_Ref{file = file_id, node = el.id},
+				is_readonly = el.readonly,
+			})
+
+		case ^ast.Property_Definition:
+			if el == nil || (.Static in el.flags) {
+				continue
+			}
+			key_atom, key_ok := _property_key_atom(c, file_id, el.key, .Computed in el.flags)
+			if !key_ok {
+				continue
+			}
+			pt := get_type_from_type_annotation(c, file_id, el.type_annotation)
+			if pt == ct.TYPE_NONE {
+				if el.value != nil {
+					init_t := check_expr(c, file_id, el.value)
+					pt = ct.get_regular_type(&c.store, init_t) if (.Readonly in el.flags) else widen_fresh_type(c, init_t)
+				} else {
+					pt = ct.TYPE_ANY
+				}
+			}
+			pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
+			_ = ct.object_add_prop(ct.store_object(&c.store, inst_id), ct.Prop_Info{
+				name    = key_atom,
+				type_id = pt,
+				symbol  = _node_symbol(c, file_id, el.id),
+				decl    = binder.Node_Ref{file = file_id, node = el.id},
+				flags   = pflags,
+			}, store_alloc)
+
+		case ^ast.Accessor_Property:
+			if el == nil || (.Static in el.flags) {
+				continue
+			}
+			key_atom, key_ok := _property_key_atom(c, file_id, el.key, .Computed in el.flags)
+			if !key_ok {
+				continue
+			}
+			pt := get_type_from_type_annotation(c, file_id, el.type_annotation)
+			if pt == ct.TYPE_NONE {
+				if el.value != nil {
+					pt = widen_fresh_type(c, check_expr(c, file_id, el.value))
+				} else {
+					pt = ct.TYPE_ANY
+				}
+			}
+			pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
+			_ = ct.object_add_prop(ct.store_object(&c.store, inst_id), ct.Prop_Info{
+				name    = key_atom,
+				type_id = pt,
+				symbol  = _node_symbol(c, file_id, el.id),
+				decl    = binder.Node_Ref{file = file_id, node = el.id},
+				flags   = pflags,
+			}, store_alloc)
+
+		case ^ast.Method_Definition:
+			if el == nil || (.Static in el.flags) {
+				continue
+			}
+			if el.kind == .Constructor {
+				// Constructor parameter properties (`constructor(public x: number, private readonly y: string)`).
+				if el.value != nil && el.value.params != nil {
+					for p in el.value.params.items {
+						if p == nil {
+							continue
+						}
+						is_param_prop := p.accessibility != .None || (.Readonly in p.flags) || (.Override in p.flags)
+						if !is_param_prop {
+							continue
+						}
+						bi, is_bi := p.pattern.(^ast.Binding_Ident)
+						if !is_bi || bi == nil {
+							continue
+						}
+						pt := get_type_from_type_annotation(c, file_id, p.type_annotation)
+						if pt == ct.TYPE_NONE {
+							if p.initializer != nil {
+								pt = widen_fresh_type(c, check_expr(c, file_id, p.initializer))
+							} else {
+								pt = ct.TYPE_ANY
+							}
+						}
+						pflags: ct.Prop_Flags
+						switch p.accessibility {
+						case .Private:
+							pflags += {.Private}
+						case .Protected:
+							pflags += {.Protected}
+						case .Public, .None:
+							pflags += {.Public}
+						}
+						if .Readonly in p.flags {
+							pflags += {.Readonly}
+						}
+						if .Optional in p.flags {
+							pflags += {.Optional}
+						}
+						if .Override in p.flags {
+							pflags += {.Override}
+						}
+						key_atom := intern_str(c, bi.name)
+						// Find member symbol in class members table if bound.
+						mem_sym := binder.SYMBOL_ID_NONE
+						if csym := binder.get_symbol(c.pb, cls_sym); csym != nil && csym.members != binder.SYMBOL_TABLE_ID_NONE {
+							if ms, found := binder.symbol_table_pool_get(&c.pb.tables, csym.members, key_atom); found {
+								mem_sym = binder.get_canonical_symbol(c.pb, ms)
+							}
+						}
+						_ = ct.object_add_prop(ct.store_object(&c.store, inst_id), ct.Prop_Info{
+							name    = key_atom,
+							type_id = pt,
+							symbol  = mem_sym,
+							decl    = binder.Node_Ref{file = file_id, node = p.id},
+							flags   = pflags,
+						}, store_alloc)
+					}
+				}
+				continue
+			}
+
+			key_atom, key_ok := _property_key_atom(c, file_id, el.key, .Computed in el.flags)
+			if !key_ok || el.value == nil {
+				continue
+			}
+			pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
+
+			if el.kind == .Get {
+				ret_t := get_type_from_type_annotation(c, file_id, el.value.return_type)
+				if ret_t == ct.TYPE_NONE {
+					ret_t = _infer_function_body_return_type(c, file_id, el.value.body, false, false)
+				}
+				obj := ct.store_object(&c.store, inst_id)
+				if existing, ok := ct.object_find_prop(obj, key_atom); ok {
+					existing.type_id = ret_t
+					existing.flags += {.Get_Accessor}
+					if .Set_Accessor in existing.flags {
+						existing.flags -= {.Readonly}
+					}
+				} else {
+					_ = ct.object_add_prop(obj, ct.Prop_Info{
+						name    = key_atom,
+						type_id = ret_t,
+						symbol  = _node_symbol(c, file_id, el.id),
+						decl    = binder.Node_Ref{file = file_id, node = el.id},
+						flags   = pflags | {.Get_Accessor, .Readonly},
+					}, store_alloc)
+				}
+				continue
+			}
+
+			if el.kind == .Set {
+				write_t := ct.TYPE_ANY
+				if el.value.params != nil && len(el.value.params.items) > 0 && el.value.params.items[0] != nil {
+					if pt := get_type_from_type_annotation(c, file_id, el.value.params.items[0].type_annotation); pt != ct.TYPE_NONE {
+						write_t = pt
+					}
+				}
+				obj := ct.store_object(&c.store, inst_id)
+				if existing, ok := ct.object_find_prop(obj, key_atom); ok {
+					existing.write_type_id = write_t
+					existing.flags += {.Set_Accessor}
+					existing.flags -= {.Readonly}
+				} else {
+					_ = ct.object_add_prop(obj, ct.Prop_Info{
+						name          = key_atom,
+						type_id       = write_t,
+						write_type_id = write_t,
+						symbol        = _node_symbol(c, file_id, el.id),
+						decl          = binder.Node_Ref{file = file_id, node = el.id},
+						flags         = pflags | {.Set_Accessor},
+					}, store_alloc)
+				}
+				continue
+			}
+
+			// Regular / overloaded class method.
+			sig_id := _build_function_node_signature(c, file_id, el.value, true)
+			obj := ct.store_object(&c.store, inst_id)
+			if existing, ok := ct.object_find_prop(obj, key_atom); ok && (.Method in existing.flags) {
+				if el.value.body == nil {
+					if m_obj := ct.store_object(&c.store, existing.type_id); m_obj != nil {
+						_, _ = append(&m_obj.call_sigs, sig_id)
+					}
+				}
+				continue
+			}
+			fn_obj, f_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+			if f_err != nil {
+				continue
+			}
+			fn_data := ct.store_object(&c.store, fn_obj)
+			fn_data.call_sigs = make([dynamic]ct.Sig_Id, 0, 1, store_alloc)
+			_, _ = append(&fn_data.call_sigs, sig_id)
+			_ = ct.object_add_prop(ct.store_object(&c.store, inst_id), ct.Prop_Info{
+				name    = key_atom,
+				type_id = fn_obj,
+				symbol  = _node_symbol(c, file_id, el.id),
+				decl    = binder.Node_Ref{file = file_id, node = el.id},
+				flags   = pflags | {.Method},
+			}, store_alloc)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	inst_type := get_declared_type_of_symbol(c, sym.id)
+	ctor_obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Is_Constructor_Type, .Members_Resolved, .Base_Types_Resolved}, sym.id, sym.name)
+	if err != nil {
+		return ct.TYPE_ERROR
+	}
+	store_alloc := c.store.alloc
+
+	// Find primary Class_Node declaration.
+	cls: ^ast.Class_Node
+	cls_file := binder.FILE_ID_NONE
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		if cn, ok := f.nodes[ref.node].(^ast.Class_Node); ok && cn != nil {
+			cls = cn
+			cls_file = ref.file
+			break
+		}
+	}
+	if cls == nil {
+		return ctor_obj_id
+	}
+
+	is_abstract := .Abstract in cls.flags
+	inst_obj := ct.store_object(&c.store, inst_type)
+	cls_tparams: []ct.Type_Id
+	if inst_obj != nil && len(inst_obj.type_params) > 0 {
+		cls_tparams, _ = make([]ct.Type_Id, len(inst_obj.type_params), c.heap_alloc)
+		copy(cls_tparams, inst_obj.type_params)
+	}
+	defer delete(cls_tparams, c.heap_alloc)
+
+	has_explicit_ctor := false
+	ctor_sigs, _ := make([dynamic]ct.Sig_Id, 0, 2, store_alloc)
+
+	if cls.body != nil {
+		for elem in cls.body.body {
+			switch el in elem {
+			case ^ast.Static_Block, ^ast.Ts_Index_Signature:
+				continue
+
+			case ^ast.Property_Definition:
+				if el == nil || (.Static not_in el.flags) {
+					continue
+				}
+				key_atom, key_ok := _property_key_atom(c, cls_file, el.key, .Computed in el.flags)
+				if !key_ok {
+					continue
+				}
+				pt := get_type_from_type_annotation(c, cls_file, el.type_annotation)
+				if pt == ct.TYPE_NONE {
+					if el.value != nil {
+						init_t := check_expr(c, cls_file, el.value)
+						pt = ct.get_regular_type(&c.store, init_t) if (.Readonly in el.flags) else widen_fresh_type(c, init_t)
+					} else {
+						pt = ct.TYPE_ANY
+					}
+				}
+				pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
+				_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), ct.Prop_Info{
+					name    = key_atom,
+					type_id = pt,
+					symbol  = _node_symbol(c, cls_file, el.id),
+					decl    = binder.Node_Ref{file = cls_file, node = el.id},
+					flags   = pflags,
+				}, store_alloc)
+
+			case ^ast.Accessor_Property:
+				if el == nil || (.Static not_in el.flags) {
+					continue
+				}
+				key_atom, key_ok := _property_key_atom(c, cls_file, el.key, .Computed in el.flags)
+				if !key_ok {
+					continue
+				}
+				pt := get_type_from_type_annotation(c, cls_file, el.type_annotation)
+				if pt == ct.TYPE_NONE {
+					pt = ct.TYPE_ANY
+				}
+				pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
+				_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), ct.Prop_Info{
+					name    = key_atom,
+					type_id = pt,
+					symbol  = _node_symbol(c, cls_file, el.id),
+					decl    = binder.Node_Ref{file = cls_file, node = el.id},
+					flags   = pflags,
+				}, store_alloc)
+
+			case ^ast.Method_Definition:
+				if el == nil || el.value == nil {
+					continue
+				}
+				if el.kind == .Constructor {
+					has_explicit_ctor = true
+					sig_id := _build_signature_from_parts(
+						c,
+						cls_file,
+						el.id,
+						nil,
+						nil,
+						el.value.params,
+						nil,
+						false,
+						is_abstract,
+					)
+					if sig := ct.store_signature(&c.store, sig_id); sig != nil {
+						sig.return_type = inst_type
+						if len(cls_tparams) > 0 {
+							tp_c, _ := make([]ct.Type_Id, len(cls_tparams), store_alloc)
+							copy(tp_c, cls_tparams)
+							sig.type_params = tp_c
+						}
+					}
+					_, _ = append(&ctor_sigs, sig_id)
+					continue
+				}
+				if .Static not_in el.flags {
+					continue
+				}
+				key_atom, key_ok := _property_key_atom(c, cls_file, el.key, .Computed in el.flags)
+				if !key_ok {
+					continue
+				}
+				pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
+				if el.kind == .Get {
+					ret_t := get_type_from_type_annotation(c, cls_file, el.value.return_type)
+					if ret_t == ct.TYPE_NONE {
+						ret_t = _infer_function_body_return_type(c, cls_file, el.value.body, false, false)
+					}
+					_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), ct.Prop_Info{
+						name    = key_atom,
+						type_id = ret_t,
+						symbol  = _node_symbol(c, cls_file, el.id),
+						decl    = binder.Node_Ref{file = cls_file, node = el.id},
+						flags   = pflags | {.Get_Accessor, .Readonly},
+					}, store_alloc)
+					continue
+				}
+				sig_id := _build_function_node_signature(c, cls_file, el.value, true)
+				fn_obj, f_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+				if f_err == nil {
+					fn_data := ct.store_object(&c.store, fn_obj)
+					fn_data.call_sigs = make([dynamic]ct.Sig_Id, 0, 1, store_alloc)
+					_, _ = append(&fn_data.call_sigs, sig_id)
+					_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), ct.Prop_Info{
+						name    = key_atom,
+						type_id = fn_obj,
+						symbol  = _node_symbol(c, cls_file, el.id),
+						decl    = binder.Node_Ref{file = cls_file, node = el.id},
+						flags   = pflags | {.Method},
+					}, store_alloc)
+				}
+			}
+		}
+	}
+
+	// Default constructor (inherited from base class or empty `new () => Instance`).
+	if !has_explicit_ctor {
+		inherited_ctor := false
+		if cls.super_class != nil {
+			base_ctor_t := check_expr(c, cls_file, cls.super_class)
+			if ct.store_kind(&c.store, base_ctor_t) == .Object {
+				ensure_object_members_resolved(c, base_ctor_t)
+				bobj := ct.store_object(&c.store, base_ctor_t)
+				if bobj != nil {
+					// Inherit static props from base constructor.
+					for p in bobj.props {
+						if _, exists := ct.object_find_prop(ct.store_object(&c.store, ctor_obj_id), p.name); !exists {
+							_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), p, store_alloc)
+						}
+					}
+					for bsig_id in bobj.construct_sigs {
+						if bsig := ct.store_signature(&c.store, bsig_id); bsig != nil {
+							derived_sig := bsig^
+							derived_sig.return_type = inst_type
+							derived_sig.is_abstract = is_abstract
+							if len(cls_tparams) > 0 {
+								derived_sig.type_params = cls_tparams
+							}
+							new_sid, _ := ct.store_add_signature(&c.store, derived_sig)
+							_, _ = append(&ctor_sigs, new_sid)
+							inherited_ctor = true
+						}
+					}
+				}
+			}
+		}
+		if !inherited_ctor {
+			def_sig, _ := ct.store_add_signature(&c.store, ct.Signature{
+				type_params = cls_tparams,
+				return_type = inst_type,
+				is_abstract = is_abstract,
+			})
+			_, _ = append(&ctor_sigs, def_sig)
+		}
+	} else if cls.super_class != nil {
+		// Also inherit static properties from base class constructor.
+		base_ctor_t := check_expr(c, cls_file, cls.super_class)
+		if ct.store_kind(&c.store, base_ctor_t) == .Object {
+			ensure_object_members_resolved(c, base_ctor_t)
+			bobj := ct.store_object(&c.store, base_ctor_t)
+			if bobj != nil {
+				for p in bobj.props {
+					if _, exists := ct.object_find_prop(ct.store_object(&c.store, ctor_obj_id), p.name); !exists {
+						_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), p, store_alloc)
+					}
+				}
+			}
+		}
+	}
+
+	ct.store_object(&c.store, ctor_obj_id).construct_sigs = ctor_sigs
+	return ctor_obj_id
+}
+
+@(private = "file", require_results)
+_class_member_prop_flags :: proc "contextless" (
+	acc: ast.Ts_Accessibility,
+	mflags: ast.Class_Member_Flags,
+	key: ast.Property_Key,
+) -> ct.Prop_Flags {
+	pf: ct.Prop_Flags
+	switch acc {
+	case .Private:
+		pf += {.Private}
+	case .Protected:
+		pf += {.Protected}
+	case .Public:
+		pf += {.Public}
+	case .None:
+		if _, is_priv := key.(^ast.Private_Ident); is_priv {
+			pf += {.Private}
+		} else {
+			pf += {.Public}
+		}
+	}
+	if .Optional in mflags {
+		pf += {.Optional}
+	}
+	if .Readonly in mflags {
+		pf += {.Readonly}
+	}
+	if .Static in mflags {
+		pf += {.Static}
+	}
+	if .Abstract in mflags {
+		pf += {.Abstract}
+	}
+	if .Override in mflags {
+		pf += {.Override}
+	}
+	return pf
+}
+
+// =============================================================================
+// Type Alias & Type Parameter Symbol Resolution
+// =============================================================================
+
+@(private = "package", require_results)
+_find_type_alias_decl :: proc(
+	c: ^Checker,
+	sym: ^binder.Check_Symbol,
+) -> (^ast.Ts_Type_Alias_Declaration, binder.File_Id) {
+	if sym == nil {
+		return nil, binder.FILE_ID_NONE
+	}
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		if ta, ok := f.nodes[ref.node].(^ast.Ts_Type_Alias_Declaration); ok && ta != nil {
+			return ta, ref.file
+		}
+	}
+	return nil, binder.FILE_ID_NONE
+}
+
+@(private = "file", require_results)
+_resolve_type_alias_body :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	decl, file_id := _find_type_alias_decl(c, sym)
+	if decl == nil {
+		return ct.TYPE_ERROR
+	}
+	// Ensure type parameters are registered before resolving alias RHS.
+	if decl.type_parameters != nil {
+		tps := _resolve_type_param_list(c, file_id, decl.type_parameters)
+		delete(tps, c.heap_alloc)
+	}
+	t := get_type_from_type_node(c, file_id, decl.type_annotation)
+	return t
+}
+
+@(private = "file", require_results)
+_resolve_type_param_symbol :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	if len(sym.declarations) == 0 {
+		id, _ := ct.make_type_param(&c.store, sym.id, sym.name)
+		return id
+	}
+	ref := sym.declarations[0]
+	f := binder.get_file(c.pb, ref.file)
+	if f == nil || int(ref.node) >= len(f.nodes) {
+		id, _ := ct.make_type_param(&c.store, sym.id, sym.name)
+		return id
+	}
+	if tp, ok := f.nodes[ref.node].(^ast.Ts_Type_Parameter); ok && tp != nil {
+		id, _ := ct.make_type_param(&c.store, sym.id, sym.name, ct.TYPE_NONE, ct.TYPE_NONE, false, .Const in tp.flags)
+		c.declared_types[sym.id] = id
+		if tp.constraint != nil {
+			con := get_type_from_type_node(c, ref.file, tp.constraint)
+			if d := ct.store_type_param(&c.store, id); d != nil {
+				d.constraint = con
+			}
+		}
+		if tp.default_type != nil {
+			def := get_type_from_type_node(c, ref.file, tp.default_type)
+			if d := ct.store_type_param(&c.store, id); d != nil {
+				d.default_type = def
+			}
+		}
+		return id
+	}
+	id, _ := ct.make_type_param(&c.store, sym.id, sym.name)
+	return id
+}
+
+// =============================================================================
+// Enum Value & Declared Type Resolution (with Constant Folding)
+// =============================================================================
+
+@(private = "file", require_results)
+_build_enum_value_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved}, sym.id, sym.name)
+	if err != nil {
+		return ct.TYPE_ERROR
+	}
+	_populate_enum_members(c, sym, obj_id)
+	return obj_id
+}
+
+@(private = "file", require_results)
+_build_enum_declared_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	// Ensure value side (and member literal types) are computed first!
+	val_obj := get_type_of_symbol(c, sym.id)
+	obj := ct.store_object(&c.store, val_obj)
+	if obj == nil || len(obj.props) == 0 {
+		return ct.TYPE_NUMBER
+	}
+	members, _ := make([]ct.Type_Id, len(obj.props), c.heap_alloc)
+	defer delete(members, c.heap_alloc)
+	for p, i in obj.props {
+		members[i] = p.type_id
+	}
+	u, _ := ct.make_union(&c.store, members)
+	return u
+}
+
+@(private = "file", require_results)
+_resolve_enum_member_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	if sym.parent != binder.SYMBOL_ID_NONE {
+		_ = get_type_of_symbol(c, sym.parent)
+		if cached := c.symbol_types[sym.id]; cached != ct.TYPE_NONE {
+			return cached
+		}
+	}
+	return ct.TYPE_NUMBER
+}
+
+@(private = "file")
+_populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: ct.Type_Id) {
+	next_num: f64 = 0
+	has_next_num := true
+	eval_nums, _ := make(map[str.Atom]f64, 8, c.heap_alloc)
+	defer delete(eval_nums)
+
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		ed, ok := f.nodes[ref.node].(^ast.Ts_Enum_Declaration)
+		if !ok || ed == nil || ed.body == nil {
+			continue
+		}
+		for m in ed.body.members {
+			if m == nil {
+				continue
+			}
+			m_atom := _enum_member_name_atom(c, m.name)
+			if m_atom == str.ATOM_NONE {
+				continue
+			}
+			m_sym := _node_symbol(c, ref.file, m.id)
+
+			member_t: ct.Type_Id
+			if m.initializer == nil {
+				if has_next_num {
+					base_lit, _ := ct.make_number_literal(&c.store, next_num)
+					member_t, _ = ct.make_enum_literal(&c.store, m_sym, base_lit)
+					eval_nums[m_atom] = next_num
+					next_num += 1
+				} else {
+					emit_diag(c, ref.file, m.span, diag.DIAG_T_ENUM_MEMBER_INITIALIZER, "enum_member_needs_initializer")
+					member_t = ct.TYPE_NUMBER
+				}
+			} else {
+				if num_v, is_num := _eval_const_enum_num(c, m.initializer, &eval_nums); is_num {
+					base_lit, _ := ct.make_number_literal(&c.store, num_v)
+					member_t, _ = ct.make_enum_literal(&c.store, m_sym, base_lit)
+					eval_nums[m_atom] = num_v
+					next_num = num_v + 1
+					has_next_num = true
+				} else if str_v, is_str := _eval_const_enum_str(m.initializer); is_str {
+					s_atom := intern_str(c, str_v)
+					base_lit, _ := ct.make_string_literal(&c.store, s_atom, str_v)
+					member_t, _ = ct.make_enum_literal(&c.store, m_sym, base_lit)
+					has_next_num = false
+				} else {
+					// Computed enum initializer: check expression.
+					expr_t := check_expr(c, ref.file, m.initializer)
+					member_t = widen_fresh_type(c, expr_t)
+					has_next_num = false
+				}
+			}
+
+			if m_sym != binder.SYMBOL_ID_NONE && int(m_sym) < len(c.symbol_types) {
+				c.symbol_types[m_sym] = member_t
+				c.declared_types[m_sym] = member_t
+			}
+			_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), ct.Prop_Info{
+				name    = m_atom,
+				type_id = member_t,
+				symbol  = m_sym,
+				decl    = binder.Node_Ref{file = ref.file, node = m.id},
+				flags   = {.Readonly},
+			}, c.store.alloc)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_enum_member_name_atom :: proc(c: ^Checker, name: ast.Ts_Enum_Member_Name) -> str.Atom {
+	switch n in name {
+	case ^ast.Ident_Name:
+		if n != nil {
+			return intern_str(c, n.name)
+		}
+	case ^ast.String_Literal:
+		if n != nil {
+			return intern_str(c, string(n.value))
+		}
+	case ^ast.Template_Literal:
+		if n != nil && len(n.quasis) > 0 && n.quasis[0] != nil {
+			return intern_str(c, string(n.quasis[0].cooked))
+		}
+	}
+	return str.ATOM_NONE
+}
+
+@(private = "file", require_results)
+_eval_const_enum_str :: proc "contextless" (expr: ast.Expr) -> (string, bool) {
+	inner := ast.expr_without_parens(expr)
+	#partial switch e in inner {
+	case ^ast.String_Literal:
+		if e != nil {
+			return string(e.value), true
+		}
+	case ^ast.Template_Literal:
+		if e != nil && len(e.expressions) == 0 && len(e.quasis) > 0 && e.quasis[0] != nil {
+			return string(e.quasis[0].cooked), true
+		}
+	}
+	return "", false
+}
+
+@(private = "file", require_results)
+_eval_const_enum_num :: proc(c: ^Checker, expr: ast.Expr, env: ^map[str.Atom]f64) -> (f64, bool) {
+	inner := ast.expr_without_parens(expr)
+	#partial switch e in inner {
+	case ^ast.Numeric_Literal:
+		if e != nil {
+			return e.value, true
+		}
+	case ^ast.Ident_Ref:
+		if e != nil {
+			atom := intern_str(c, e.name)
+			if v, ok := env^[atom]; ok {
+				return v, true
+			}
+		}
+	case ^ast.Unary_Expr:
+		if e != nil {
+			v, ok := _eval_const_enum_num(c, e.argument, env)
+			if !ok {
+				return 0, false
+			}
+			#partial switch e.op {
+			case .Unary_Plus:
+				return v, true
+			case .Unary_Negation:
+				return -v, true
+			case .Bitwise_Not:
+				return f64(~i32(v)), true
+			}
+		}
+	case ^ast.Binary_Expr:
+		if e != nil {
+			lv, lok := _eval_const_enum_num(c, e.left, env)
+			rv, rok := _eval_const_enum_num(c, e.right, env)
+			if !lok || !rok {
+				return 0, false
+			}
+			#partial switch e.op {
+			case .Addition:
+				return lv + rv, true
+			case .Subtraction:
+				return lv - rv, true
+			case .Multiplication:
+				return lv * rv, true
+			case .Division:
+				return lv / rv, true
+			case .Remainder:
+				return math.mod(lv, rv), true
+			case .Exponential:
+				return math.pow(lv, rv), true
+			case .Shift_Left:
+				return f64(i32(lv) << u32(i32(rv) & 0x1F)), true
+			case .Shift_Right:
+				return f64(i32(lv) >> u32(i32(rv) & 0x1F)), true
+			case .Shift_Right_Zero_Fill:
+				return f64(u32(i32(lv)) >> u32(i32(rv) & 0x1F)), true
+			case .Bitwise_Or:
+				return f64(i32(lv) | i32(rv)), true
+			case .Bitwise_Xor:
+				return f64(i32(lv) ~ i32(rv)), true
+			case .Bitwise_And:
+				return f64(i32(lv) & i32(rv)), true
+			}
+		}
+	}
+	return 0, false
+}
+
+// =============================================================================
+// Namespace / External Module Value Object
+// =============================================================================
+
+@(private = "file", require_results)
+_build_namespace_value_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
+	obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved}, sym.id, sym.name)
+	if err != nil {
+		return ct.TYPE_ERROR
+	}
+	// Cache early to avoid cycles on circular module imports!
+	c.symbol_types[sym.id] = obj_id
+
+	if sym.exports != binder.SYMBOL_TABLE_ID_NONE {
+		_populate_exports_into_object(c, obj_id, sym.exports)
+	}
+
+	// Include `export * from "..."` exports for external file module symbols.
+	if len(sym.declarations) > 0 {
+		ref := sym.declarations[0]
+		if f := binder.get_file(c.pb, ref.file); f != nil && f.module_symbol == sym.id {
+			visited_files: [dynamic; 32]binder.File_Id
+			_populate_star_exports_into_object(c, obj_id, ref.file, &visited_files)
+		}
+	}
+	return obj_id
+}
+
+@(private = "file")
+_populate_exports_into_object :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: binder.Symbol_Table_Id) {
+	entries := binder.symbol_table_pool_entries(&c.pb.tables, tbl_id)
+	for e in entries {
+		esym_id := binder.get_canonical_symbol(c.pb, e.sym)
+		if resolved, ok := binder.resolve_alias(c.pb, esym_id); ok {
+			esym_id = resolved
+		}
+		esym := binder.get_symbol(c.pb, esym_id)
+		if esym == nil {
+			continue
+		}
+		if (esym.flags & binder.SYMBOL_VALUE_MASK) == {} {
+			continue
+		}
+		et := get_type_of_symbol(c, esym_id)
+		_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), ct.Prop_Info{
+			name    = e.key,
+			type_id = et,
+			symbol  = esym_id,
+			flags   = {.Readonly},
+		}, c.store.alloc)
+	}
+}
+
+@(private = "file")
+_populate_star_exports_into_object :: proc(
+	c: ^Checker,
+	obj_id: ct.Type_Id,
+	file_id: binder.File_Id,
+	visited: ^[dynamic; 32]binder.File_Id,
+) {
+	for v in visited {
+		if v == file_id {
+			return
+		}
+	}
+	if len(visited) >= cap(visited) {
+		return
+	}
+	append(visited, file_id)
+
+	f := binder.get_file(c.pb, file_id)
+	if f == nil {
+		return
+	}
+	for se in f.star_exports {
+		if se.is_type_only {
+			continue
+		}
+		target_fid, ok := binder.program_binder_get_module_edge(c.pb, file_id, se.specifier)
+		if !ok {
+			continue
+		}
+		tf := binder.get_file(c.pb, target_fid)
+		if tf == nil || tf.module_symbol == binder.SYMBOL_ID_NONE {
+			continue
+		}
+		msym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, tf.module_symbol))
+		if msym != nil && msym.exports != binder.SYMBOL_TABLE_ID_NONE {
+			entries := binder.symbol_table_pool_entries(&c.pb.tables, msym.exports)
+			for e in entries {
+				if e.key == str.ATOM_DEFAULT {
+					continue
+				}
+				if _, exists := ct.object_find_prop(ct.store_object(&c.store, obj_id), e.key); exists {
+					continue
+				}
+				esym_id := binder.get_canonical_symbol(c.pb, e.sym)
+				if resolved, rok := binder.resolve_alias(c.pb, esym_id); rok {
+					esym_id = resolved
+				}
+				esym := binder.get_symbol(c.pb, esym_id)
+				if esym == nil || (esym.flags & binder.SYMBOL_VALUE_MASK) == {} {
+					continue
+				}
+				et := get_type_of_symbol(c, esym_id)
+				_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), ct.Prop_Info{
+					name    = e.key,
+					type_id = et,
+					symbol  = esym_id,
+					flags   = {.Readonly},
+				}, c.store.alloc)
+			}
+		}
+		_populate_star_exports_into_object(c, obj_id, target_fid, visited)
+	}
+}
+
+// =============================================================================
+// Well-Known Types (Array, Promise, Apparent Types, Property Lookup)
+// =============================================================================
+
+@(require_results)
+make_array_type :: proc(c: ^Checker, elem: ct.Type_Id, is_readonly: bool) -> ct.Type_Id {
+	_ensure_globals_cached(c)
+	target_sym := c.global_readonly_array_sym if is_readonly else c.global_array_sym
+	target_type := ct.TYPE_NONE
+	if target_sym != binder.SYMBOL_ID_NONE {
+		target_type = get_declared_type_of_symbol(c, target_sym)
+	} else {
+		// Synthetic fallback for `noLib` mode so `T[]` / `readonly T[]` still work cleanly!
+		target_type = _get_or_create_fallback_array_target(c, is_readonly)
+	}
+	args := [1]ct.Type_Id{elem}
+	ref, _ := ct.make_type_reference(&c.store, target_type, args[:])
+	return ref
+}
+
+@(private = "file", require_results)
+_get_or_create_fallback_array_target :: proc(c: ^Checker, is_readonly: bool) -> ct.Type_Id {
+	if is_readonly && c.fallback_readonly_array_target != ct.TYPE_NONE {
+		return c.fallback_readonly_array_target
+	}
+	if !is_readonly && c.fallback_array_target != ct.TYPE_NONE {
+		return c.fallback_array_target
+	}
+	name := c.atom_readonly_array if is_readonly else c.atom_array
+	tp, _ := ct.make_type_param(&c.store, binder.SYMBOL_ID_NONE, intern_str(c, "T"))
+	obj_id, _ := ct.make_object_type(&c.store, {.Interface, .Is_Generic_Object_Type, .Members_Resolved, .Base_Types_Resolved}, binder.SYMBOL_ID_NONE, name)
+	tps, _ := make([]ct.Type_Id, 1, c.store.alloc)
+	tps[0] = tp
+	obj := ct.store_object(&c.store, obj_id)
+	obj.type_params = tps
+	_ = ct.object_add_prop(obj, ct.Prop_Info{
+		name    = c.atom_length,
+		type_id = ct.TYPE_NUMBER,
+		flags   = {.Readonly} if is_readonly else {},
+	}, c.store.alloc)
+	obj.index_infos = make([dynamic]ct.Index_Info, 0, 1, c.store.alloc)
+	_, _ = append(&obj.index_infos, ct.Index_Info{
+		key_type    = ct.TYPE_NUMBER,
+		value_type  = tp,
+		is_readonly = is_readonly,
+	})
+	if is_readonly {
+		c.fallback_readonly_array_target = obj_id
+	} else {
+		c.fallback_array_target = obj_id
+	}
+	return obj_id
+}
+
+@(require_results)
+get_array_element_type :: proc(c: ^Checker, type_id: ct.Type_Id) -> (elem: ct.Type_Id, is_readonly: bool, ok: bool) {
+	h := ct.store_header(&c.store, type_id)
+	if h == nil || h.kind != .Object || (.Reference not_in h.object_flags) {
+		return ct.TYPE_NONE, false, false
+	}
+	obj := ct.store_object(&c.store, type_id)
+	if obj == nil || len(obj.type_args) != 1 {
+		return ct.TYPE_NONE, false, false
+	}
+	_ensure_globals_cached(c)
+	if (c.global_array_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_array_sym) ||
+		(c.fallback_array_target != ct.TYPE_NONE && obj.target == c.fallback_array_target) {
+		return obj.type_args[0], false, true
+	}
+	if (c.global_readonly_array_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_readonly_array_sym) ||
+		(c.fallback_readonly_array_target != ct.TYPE_NONE && obj.target == c.fallback_readonly_array_target) {
+		return obj.type_args[0], true, true
+	}
+	return ct.TYPE_NONE, false, false
+}
+
+@(require_results)
+make_promise_type :: proc(c: ^Checker, inner: ct.Type_Id) -> ct.Type_Id {
+	_ensure_globals_cached(c)
+	if c.global_promise_sym == binder.SYMBOL_ID_NONE {
+		return inner
+	}
+	target := get_declared_type_of_symbol(c, c.global_promise_sym)
+	args := [1]ct.Type_Id{inner}
+	ref, _ := ct.make_type_reference(&c.store, target, args[:])
+	return ref
+}
+
+// Unwrap `Promise<T>` / `PromiseLike<T>` recursively (for `await` and `async` return checks).
+@(require_results)
+unwrap_awaited_type :: proc(c: ^Checker, type_id: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+	if type_id == ct.TYPE_NONE || type_id == ct.TYPE_ANY || type_id == ct.TYPE_ERROR || depth >= 16 {
+		return type_id
+	}
+	h := ct.store_header(&c.store, type_id)
+	if h == nil {
+		return type_id
+	}
+	if h.kind == .Union {
+		u := ct.store_union(&c.store, type_id)
+		if u == nil || len(u.types) == 0 {
+			return type_id
+		}
+		parts, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		defer delete(parts, c.heap_alloc)
+		for m, i in u.types {
+			parts[i] = unwrap_awaited_type(c, m, depth + 1)
+		}
+		res, _ := ct.make_union(&c.store, parts)
+		return res
+	}
+	if h.kind == .Object {
+		_ensure_globals_cached(c)
+		obj := ct.store_object(&c.store, type_id)
+		if obj != nil && (.Reference in h.object_flags) && len(obj.type_args) == 1 {
+			if (c.global_promise_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_promise_sym) ||
+				(c.global_promise_like_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_promise_like_sym) {
+				return unwrap_awaited_type(c, obj.type_args[0], depth + 1)
+			}
+		}
+		// Structural thenable fallback: `{ then(onfulfilled: (value: V) => any): any }`.
+		if prop, ok := get_property_of_type(c, type_id, c.atom_then); ok {
+			if then_obj := ct.store_object(&c.store, prop.type_id); then_obj != nil && len(then_obj.call_sigs) > 0 {
+				if sig := ct.store_signature(&c.store, then_obj.call_sigs[0]); sig != nil && len(sig.params) > 0 {
+					cb_t, _ := ct.get_non_nullable_type(&c.store, sig.params[0].type_id)
+					if cb_obj := ct.store_object(&c.store, cb_t); cb_obj != nil && len(cb_obj.call_sigs) > 0 {
+						if cb_sig := ct.store_signature(&c.store, cb_obj.call_sigs[0]); cb_sig != nil && len(cb_sig.params) > 0 {
+							return unwrap_awaited_type(c, cb_sig.params[0].type_id, depth + 1)
+						}
+					}
+				}
+			}
+		}
+	}
+	return type_id
+}
+
+// Map primitive / type-parameter / tuple types to their apparent Object types for property lookup.
+@(require_results)
+get_apparent_type :: proc(c: ^Checker, type_id: ct.Type_Id) -> ct.Type_Id {
+	h := ct.store_header(&c.store, type_id)
+	if h == nil {
+		return type_id
+	}
+	_ensure_globals_cached(c)
+
+	if h.kind == .Type_Parameter {
+		if con := get_type_param_constraint(c, type_id); con != ct.TYPE_NONE {
+			return get_apparent_type(c, con)
+		}
+		return ct.TYPE_EMPTY_OBJECT
+	}
+	if h.kind == .Mapped {
+		return resolve_mapped_type(c, type_id)
+	}
+	if h.kind == .Substitution {
+		if sub := ct.store_substitution(&c.store, type_id); sub != nil {
+			return get_apparent_type(c, sub.base_type)
+		}
+	}
+
+	f := h.flags
+	if (f & ct.TYPE_FLAGS_STRING_LIKE) != {} && c.global_string_sym != binder.SYMBOL_ID_NONE {
+		return get_declared_type_of_symbol(c, c.global_string_sym)
+	}
+	if (f & ct.TYPE_FLAGS_NUMBER_LIKE) != {} && c.global_number_sym != binder.SYMBOL_ID_NONE {
+		return get_declared_type_of_symbol(c, c.global_number_sym)
+	}
+	if (f & ct.TYPE_FLAGS_BOOLEAN_LIKE) != {} && c.global_boolean_sym != binder.SYMBOL_ID_NONE {
+		return get_declared_type_of_symbol(c, c.global_boolean_sym)
+	}
+	if (f & ct.TYPE_FLAGS_ES_SYMBOL_LIKE) != {} && c.global_symbol_sym != binder.SYMBOL_ID_NONE {
+		return get_declared_type_of_symbol(c, c.global_symbol_sym)
+	}
+	if (f & ct.TYPE_FLAGS_BIGINT_LIKE) != {} && c.global_bigint_sym != binder.SYMBOL_ID_NONE {
+		return get_declared_type_of_symbol(c, c.global_bigint_sym)
+	}
+	return type_id
+}
+
+// Look up property `prop_name` on any type (Object, Union, Intersection, Tuple, Primitive apparent type).
+@(require_results)
+get_property_of_type :: proc(
+	c: ^Checker,
+	type_id: ct.Type_Id,
+	prop_name: str.Atom,
+) -> (ct.Prop_Info, bool) {
+	if type_id == ct.TYPE_NONE || prop_name == str.ATOM_NONE {
+		return {}, false
+	}
+	h := ct.store_header(&c.store, type_id)
+	if h == nil {
+		return {}, false
+	}
+	kind := h.kind
+	sym := h.symbol
+
+	switch kind {
+	case .Object:
+		ensure_object_members_resolved(c, type_id)
+		obj := ct.store_object(&c.store, type_id)
+		if obj != nil {
+			if p, ok := ct.object_find_prop(obj, prop_name); ok {
+				return p^, true
+			}
+			has_sigs := len(obj.call_sigs) > 0 || len(obj.construct_sigs) > 0
+			// Fallback to global `Function` properties (call/apply/bind) for callables.
+			if has_sigs {
+				_ensure_globals_cached(c)
+				if c.global_function_sym != binder.SYMBOL_ID_NONE && sym != c.global_function_sym {
+					fn_t := get_declared_type_of_symbol(c, c.global_function_sym)
+					if fn_t != type_id {
+						if p, ok := get_property_of_type(c, fn_t, prop_name); ok {
+							return p, true
+						}
+					}
+				}
+			}
+			// Fallback to global `Object` prototype methods (toString/valueOf/hasOwnProperty).
+			_ensure_globals_cached(c)
+			if c.global_object_sym != binder.SYMBOL_ID_NONE && sym != c.global_object_sym {
+				obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
+				if obj_t != type_id {
+					ensure_object_members_resolved(c, obj_t)
+					if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+						if p, ok := ct.object_find_prop(base_o, prop_name); ok {
+							return p^, true
+						}
+					}
+				}
+			}
+		}
+		return {}, false
+
+	case .Tuple:
+		tup := ct.store_tuple(&c.store, type_id)
+		if tup == nil {
+			return {}, false
+		}
+		is_ro := tup.is_readonly
+		if prop_name == c.atom_length {
+			len_t := ct.TYPE_NUMBER
+			if (.Rest not_in tup.combined_flags) && (.Variadic not_in tup.combined_flags) &&
+				tup.min_length == u32(len(tup.elem_types)) {
+				len_t, _ = ct.make_number_literal(&c.store, f64(len(tup.elem_types)))
+			}
+			return ct.Prop_Info{
+				name    = c.atom_length,
+				type_id = len_t,
+				flags   = {.Readonly} if is_ro else {},
+			}, true
+		}
+		if idx, ok := strconv.parse_int(atom_str(c, prop_name)); ok && idx >= 0 {
+			if el, is_opt, el_ok := _tuple_elem_type_at_index(c, tup, idx); el_ok {
+				pf: ct.Prop_Flags
+				if is_ro {
+					pf += {.Readonly}
+				}
+				if is_opt {
+					pf += {.Optional}
+				}
+				return ct.Prop_Info{name = prop_name, type_id = el, flags = pf}, true
+			}
+		}
+		// Fallback to apparent Array<ElemUnion> / ReadonlyArray<ElemUnion> methods!
+		arr_t := make_array_type(c, _tuple_element_union(c, type_id), is_ro)
+		return get_property_of_type(c, arr_t, prop_name)
+
+	case .Union:
+		u := ct.store_union(&c.store, type_id)
+		if u == nil || len(u.types) == 0 {
+			return {}, false
+		}
+		members_copy, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		defer delete(members_copy, c.heap_alloc)
+		copy(members_copy, u.types)
+
+		prop_types, _ := make([]ct.Type_Id, len(members_copy), c.heap_alloc)
+		defer delete(prop_types, c.heap_alloc)
+		any_opt := false
+		any_ro := false
+		for m, i in members_copy {
+			p, ok := get_property_of_type(c, m, prop_name)
+			if !ok {
+				return {}, false
+			}
+			pt := p.type_id
+			if .Optional in p.flags {
+				any_opt = true
+				if c.opts.strict_null_checks {
+					pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+				}
+			}
+			if .Readonly in p.flags {
+				any_ro = true
+			}
+			prop_types[i] = pt
+		}
+		res_t, _ := ct.make_union(&c.store, prop_types)
+		pf: ct.Prop_Flags
+		if any_opt {
+			pf += {.Optional}
+		}
+		if any_ro {
+			pf += {.Readonly}
+		}
+		return ct.Prop_Info{name = prop_name, type_id = res_t, flags = pf}, true
+
+	case .Intersection:
+		inter := ct.store_intersection(&c.store, type_id)
+		if inter == nil || len(inter.types) == 0 {
+			return {}, false
+		}
+		members_copy, _ := make([]ct.Type_Id, len(inter.types), c.heap_alloc)
+		defer delete(members_copy, c.heap_alloc)
+		copy(members_copy, inter.types)
+
+		found_types, _ := make([dynamic]ct.Type_Id, 0, len(members_copy), c.heap_alloc)
+		defer delete(found_types)
+		first_prop: ct.Prop_Info
+		all_opt := true
+		all_ro := true
+		for m in members_copy {
+			if p, ok := get_property_of_type(c, m, prop_name); ok {
+				if len(found_types) == 0 {
+					first_prop = p
+				}
+				if .Optional not_in p.flags {
+					all_opt = false
+				}
+				if .Readonly not_in p.flags {
+					all_ro = false
+				}
+				_, _ = append(&found_types, p.type_id)
+			}
+		}
+		if len(found_types) == 0 {
+			return {}, false
+		}
+		res_t, _ := ct.make_intersection(&c.store, found_types[:])
+		pf := first_prop.flags - {.Optional, .Readonly}
+		if all_opt {
+			pf += {.Optional}
+		}
+		if all_ro {
+			pf += {.Readonly}
+		}
+		return ct.Prop_Info{
+			name    = prop_name,
+			type_id = res_t,
+			symbol  = first_prop.symbol,
+			decl    = first_prop.decl,
+			flags   = pf,
+		}, true
+
+	case .Mapped:
+		resolved := resolve_mapped_type(c, type_id)
+		if resolved != type_id {
+			return get_property_of_type(c, resolved, prop_name)
+		}
+		return {}, false
+
+	case .Type_Parameter, .Intrinsic, .Literal, .Unique_Symbol, .Template_Literal, .String_Mapping, .Substitution:
+		apparent := get_apparent_type(c, type_id)
+		if apparent != type_id && apparent != ct.TYPE_NONE {
+			return get_property_of_type(c, apparent, prop_name)
+		}
+		return {}, false
+
+	case .Index, .Indexed_Access, .Conditional:
+		return {}, false
+	}
+	return {}, false
+}
+
+// Look up an index signature value type matching `key_type` on `obj_t`.
+@(require_results)
+get_index_value_of_type :: proc(
+	c: ^Checker,
+	obj_t, key_type: ct.Type_Id,
+) -> (ct.Type_Id, bool) {
+	if obj_t == ct.TYPE_NONE || key_type == ct.TYPE_NONE {
+		return ct.TYPE_NONE, false
+	}
+	h := ct.store_header(&c.store, obj_t)
+	if h == nil {
+		return ct.TYPE_NONE, false
+	}
+
+	if h.kind == .Mapped {
+		res := resolve_mapped_type(c, obj_t)
+		if res != obj_t {
+			return get_index_value_of_type(c, res, key_type)
+		}
+		return ct.TYPE_NONE, false
+	}
+	if h.kind == .Intersection {
+		inter := ct.store_intersection(&c.store, obj_t)
+		if inter == nil {
+			return ct.TYPE_NONE, false
+		}
+		for m in inter.types {
+			if vt, ok := get_index_value_of_type(c, m, key_type); ok {
+				return vt, true
+			}
+		}
+		return ct.TYPE_NONE, false
+	}
+	if h.kind != .Object {
+		apparent := get_apparent_type(c, obj_t)
+		if apparent != obj_t && apparent != ct.TYPE_NONE {
+			return get_index_value_of_type(c, apparent, key_type)
+		}
+		return ct.TYPE_NONE, false
+	}
+
+	ensure_object_members_resolved(c, obj_t)
+	obj := ct.store_object(&c.store, obj_t)
+	if obj == nil || len(obj.index_infos) == 0 {
+		return ct.TYPE_NONE, false
+	}
+
+	kf := ct.store_flags(&c.store, key_type)
+	want_num := (kf & ct.TYPE_FLAGS_NUMBER_LIKE) != {}
+	want_str := (kf & ct.TYPE_FLAGS_STRING_LIKE) != {}
+	want_sym := (kf & ct.TYPE_FLAGS_ES_SYMBOL_LIKE) != {}
+
+	if want_num {
+		if vt, ok := _find_index_value_type(obj, ct.TYPE_NUMBER); ok {
+			return vt, true
+		}
+		if vt, ok := _find_index_value_type(obj, ct.TYPE_STRING); ok {
+			return vt, true
+		}
+	}
+	if want_str {
+		if vt, ok := _find_index_value_type(obj, ct.TYPE_STRING); ok {
+			return vt, true
+		}
+	}
+	if want_sym {
+		if vt, ok := _find_index_value_type(obj, ct.TYPE_ES_SYMBOL); ok {
+			return vt, true
+		}
+	}
+	// Exact / assignable index key fallback (e.g. template literal index sig).
+	idx_count := len(obj.index_infos)
+	for i in 0 ..< idx_count {
+		idx := ct.store_object(&c.store, obj_t).index_infos[i]
+		if is_type_assignable_to(c, key_type, idx.key_type) {
+			return idx.value_type, true
+		}
+	}
+	return ct.TYPE_NONE, false
+}
+
+// Widen fresh literals (and unions of fresh literals) to their base primitives.
+@(require_results)
+widen_fresh_type :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return id
+	}
+	if h.kind == .Literal {
+		return ct.widen_fresh_literal_type(&c.store, id)
+	}
+	if h.kind == .Object && (.Fresh_Literal in h.object_flags) {
+		return ct.get_regular_type(&c.store, id)
+	}
+	if h.kind == .Union {
+		u := ct.store_union(&c.store, id)
+		if u == nil || len(u.types) == 0 {
+			return id
+		}
+		changed := false
+		parts, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		defer delete(parts, c.heap_alloc)
+		for m, i in u.types {
+			wm := widen_fresh_type(c, m)
+			if wm != m {
+				changed = true
+			}
+			parts[i] = wm
+		}
+		if !changed {
+			return id
+		}
+		res, _ := ct.make_union(&c.store, parts)
+		return res
+	}
+	return id
+}
+
+// Return true iff class `derived_sym` is the same as or inherits from `base_sym`.
+@(private = "package", require_results)
+_is_class_derived_from :: proc(c: ^Checker, derived_sym, base_sym: binder.Symbol_Id) -> bool {
+	if derived_sym == binder.SYMBOL_ID_NONE || base_sym == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	d := binder.get_canonical_symbol(c.pb, derived_sym)
+	b := binder.get_canonical_symbol(c.pb, base_sym)
+	if d == b {
+		return true
+	}
+	cur := d
+	for _ in 0 ..< 32 {
+		inst := get_declared_type_of_symbol(c, cur)
+		ensure_object_members_resolved(c, inst)
+		obj := ct.store_object(&c.store, inst)
+		if obj == nil || len(obj.base_types) == 0 {
+			return false
+		}
+		next_sym := binder.SYMBOL_ID_NONE
+		for bt in obj.base_types {
+			bh := ct.store_header(&c.store, bt)
+			if bh != nil && bh.symbol != binder.SYMBOL_ID_NONE {
+				bc := binder.get_canonical_symbol(c.pb, bh.symbol)
+				if bc == b {
+					return true
+				}
+				if next_sym == binder.SYMBOL_ID_NONE {
+					next_sym = bc
+				}
+			}
+		}
+		if next_sym == binder.SYMBOL_ID_NONE || next_sym == cur {
+			return false
+		}
+		cur = next_sym
+	}
+	return false
+}

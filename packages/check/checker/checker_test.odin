@@ -1,0 +1,856 @@
+package checker
+
+import "core:log"
+import "core:testing"
+import "mimir:diag"
+import binder "mimir_check:binder"
+import program "mimir_check:program"
+import ct "mimir_check:types"
+
+// =============================================================================
+// Test Helpers
+// =============================================================================
+
+@(private = "file")
+_check_single :: proc(
+	src: string,
+	cfg: program.Load_Config = program.DEFAULT_LOAD_CONFIG,
+) -> Check_Memory_Result {
+	files := [1]program.Memory_File{{path = "/app/main.ts", content = src}}
+	roots := [1]string{"/app/main.ts"}
+	return check_memory_files(files[:], roots[:], cfg)
+}
+
+@(private = "file")
+_has_code :: proc(res: ^Check_Memory_Result, code: diag.Diag_Code) -> bool {
+	for d in res.diags.items {
+		if d.code == code {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_count_code :: proc(res: ^Check_Memory_Result, code: diag.Diag_Code) -> int {
+	n := 0
+	for d in res.diags.items {
+		if d.code == code {
+			n += 1
+		}
+	}
+	return n
+}
+
+@(private = "file")
+_log_diags :: proc(res: ^Check_Memory_Result) {
+	for d in res.diags.items {
+		log.errorf("diag code=%v tag=%s expected=%q found=%q hint=%q", d.code, d.tag, d.expected, d.found, d.hint)
+	}
+}
+
+@(private = "file")
+_expect_no_errors :: proc(t: ^testing.T, res: ^Check_Memory_Result) {
+	if res.has_errors {
+		_log_diags(res)
+	}
+	testing.expect(t, res.ok, "expected 0 typechecker errors")
+}
+
+@(private = "file")
+_expect_code :: proc(t: ^testing.T, res: ^Check_Memory_Result, code: diag.Diag_Code) {
+	if !_has_code(res, code) {
+		log.errorf("expected diag code %v, got %d diagnostics:", code, len(res.diags.items))
+		_log_diags(res)
+	}
+	testing.expect(t, _has_code(res, code), "expected specific diagnostic code")
+}
+
+// =============================================================================
+// 1. Primitives, Literals, Widening & Const Reassignment
+// =============================================================================
+
+@(test)
+test_primitives_literals_and_widening :: proc(t: ^testing.T) {
+	{
+		res := _check_single(`
+			let n = 1;
+			n = 42;
+			let s = "hello";
+			s = "world";
+			let b = true;
+			b = false;
+			const lit = "ok";
+			const u: "ok" | "err" = lit;
+			const anyVal: any = 123;
+			const numFromAny: number = anyVal;
+			const unk: unknown = "anything";
+			const obj1: object = { a: 1 };
+			const empty1: {} = 42;
+			const empty2: {} = "str";
+			const v: void = undefined;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Widened `let` rejects mismatched primitive assignment.
+	{
+		res := _check_single(`
+			let x = 1;
+			x = "nope";
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// `const` preserves narrow literal type and rejects reassignment.
+	{
+		res := _check_single(`
+			const c = 1;
+			const wrong: 2 = c;
+			c = 2;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+		_expect_code(t, &res, diag.DIAG_T_READONLY_ASSIGN)
+	}
+
+	// `unknown` is NOT assignable to `string`, `null` is NOT assignable to `number` under strictNullChecks,
+	// `object` rejects primitives, `any` is NOT assignable to `never`.
+	{
+		res := _check_single(`
+			declare const u: unknown;
+			const s: string = u;
+			const n: number = null;
+			const o: object = 42;
+			declare const a: any;
+			const nv: never = a;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 4)
+	}
+}
+
+// =============================================================================
+// 2. Unions & Intersections
+// =============================================================================
+
+@(test)
+test_unions_and_intersections :: proc(t: ^testing.T) {
+	{
+		res := _check_single(`
+			type Id = string | number;
+			const a: Id = "abc";
+			const b: Id = 123;
+			type AB = { a: number } & { b: string };
+			const ab: AB = { a: 1, b: "x" };
+			const justA: { a: number } = ab;
+			const merged: { a: number; b: string } = ab;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	{
+		res := _check_single(`
+			type Id = string | number;
+			const bad: Id = true;
+			const u: string | number = 1;
+			const onlyStr: string = u;
+			type AB = { a: number } & { b: string };
+			const missingB: AB = { a: 1 };
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 3)
+	}
+}
+
+// =============================================================================
+// 3. Objects, Excess Properties, Weak Types & Readonly
+// =============================================================================
+
+@(test)
+test_objects_excess_props_and_weak_types :: proc(t: ^testing.T) {
+	// Fresh literal excess property vs non-fresh variable with extra prop.
+	{
+		res := _check_single(`
+			interface Point { x: number; y: number }
+			const extra = { x: 1, y: 2, z: 3 };
+			const okFromVar: Point = extra;
+			const dict: { [k: string]: number } = { a: 1, b: 2 };
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	{
+		res := _check_single(`
+			interface Point { x: number; y: number }
+			const bad: Point = { x: 1, y: 2, z: 3 };
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_EXCESS_PROPERTY)
+	}
+
+	// Weak-type detection: all-optional target rejects object with 0 common properties.
+	{
+		res := _check_single(`
+			interface Options { timeout?: number; retries?: number }
+			const unrelated = { debug: true };
+			const bad: Options = unrelated;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_WEAK_TYPE)
+	}
+
+	// Readonly property cannot be written.
+	{
+		res := _check_single(`
+			interface Config { readonly host: string; port: number }
+			const cfg: Config = { host: "localhost", port: 8080 };
+			cfg.port = 9090;
+			cfg.host = "other";
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_READONLY_ASSIGN), 1)
+		testing.expect_value(t, len(res.diags.items), 1)
+	}
+}
+
+// =============================================================================
+// 4. Coinductive Recursive Interfaces
+// =============================================================================
+
+@(test)
+test_recursive_coinductive_interfaces :: proc(t: ^testing.T) {
+	{
+		res := _check_single(`
+			interface ListA { value: number; next?: ListA }
+			interface ListB { value: number; next?: ListB }
+			declare const a: ListA;
+			const b: ListB = a;
+			const a2: ListA = b;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	{
+		res := _check_single(`
+			interface ListNum { value: number; next?: ListNum }
+			interface ListStr { value: string; next?: ListStr }
+			declare const a: ListNum;
+			const b: ListStr = a;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}
+
+// =============================================================================
+// 5. Interface Merging & Heritage (+ Circular Base Guard)
+// =============================================================================
+
+@(test)
+test_interface_merging_and_heritage :: proc(t: ^testing.T) {
+	{
+		res := _check_single(`
+			interface Box { a: number }
+			interface Box { b: string }
+			interface NamedBox extends Box { name: string }
+			const nb: NamedBox = { a: 1, b: "x", name: "n" };
+			const x: number = nb.a;
+			const y: string = nb.b;
+			const z: string = nb.name;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Circular interface inheritance must emit DIAG_T_CIRCULAR_BASE and terminate cleanly.
+	{
+		res := _check_single(`
+			interface A extends B { a: number }
+			interface B extends A { b: string }
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_CIRCULAR_BASE)
+	}
+}
+
+// =============================================================================
+// 6. Functions, Contravariance, Contextual Typing, Overloads & Missing Return
+// =============================================================================
+
+@(test)
+test_functions_contravariance_and_overloads :: proc(t: ^testing.T) {
+	// Valid: fewer params, void return target, contextual arrow param, method bivariance, overloads.
+	{
+		res := _check_single(`
+			const fewer: (x: string, y: number) => number = () => 42;
+			const voidTarget: () => void = () => 123;
+			const ctxArrow: (x: number) => number = x => x + 1;
+
+			interface Animal { name: string }
+			interface Dog extends Animal { bark(): void }
+			const wideFn: (a: Animal) => void = (a) => {};
+			const narrowTarget: (d: Dog) => void = wideFn;
+
+			interface MethodBox<T> { handle(x: T): void }
+			declare const dogBox: MethodBox<Dog>;
+			const animalBox: MethodBox<Animal> = dogBox;
+
+			function parse(x: string): number;
+			function parse(x: number): string;
+			function parse(x: string | number): string | number {
+				return x;
+			}
+			const r1: number = parse("123");
+			const r2: string = parse(123);
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Strict function parameter contravariance rejects Dog-only handler assigned to Animal handler.
+	{
+		res := _check_single(`
+			interface Animal { name: string }
+			interface Dog extends Animal { bark(): void }
+			const dogFn: (d: Dog) => void = (d) => {};
+			const bad: (a: Animal) => void = dogFn;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// Overload failure, arg count, arg type, not callable, implicit any, missing return.
+	{
+		res := _check_single(`
+			function parse(x: string): number;
+			function parse(x: number): string;
+			function parse(x: string | number): string | number { return x; }
+			parse(true);
+
+			function add(a: number, b: number): number { return a + b; }
+			add(1);
+			add(1, "two");
+
+			const notFn = 42;
+			notFn();
+
+			function implicitAny(x) { return x; }
+
+			function missingReturn(flag: boolean): number {
+				if (flag) {
+					return 1;
+				}
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_NO_OVERLOAD_MATCHES)
+		_expect_code(t, &res, diag.DIAG_T_ARG_COUNT_MISMATCH)
+		_expect_code(t, &res, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+		_expect_code(t, &res, diag.DIAG_T_NOT_CALLABLE)
+		_expect_code(t, &res, diag.DIAG_T_IMPLICIT_ANY)
+		_expect_code(t, &res, diag.DIAG_T_RETURN_MISSING)
+	}
+}
+
+// =============================================================================
+// 7. Classes, Inheritance, Accessibility, Implements, Abstract & Override
+// =============================================================================
+
+@(test)
+test_classes_inheritance_accessibility_abstract_override :: proc(t: ^testing.T) {
+	// Valid class hierarchy with constructor param properties, protected access, implements, abstract, static.
+	{
+		res := _check_single(`
+			interface Greeter { greet(): string }
+			abstract class Base {
+				protected tag: string = "base";
+				abstract id(): number;
+				static kind = "Base";
+			}
+			class Derived extends Base implements Greeter {
+				constructor(public name: string, private secret: number) {
+					super();
+				}
+				override id(): number {
+					return this.secret + this.tag.length;
+				}
+				greet(): string {
+					return this.name;
+				}
+			}
+			const d = new Derived("Mimir", 7);
+			const s: string = d.greet();
+			const n: number = d.id();
+			const k: string = Derived.kind;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Errors: private/protected access outside class, nominal private mismatch, implements fail,
+	// new Abstract, missing abstract member, invalid override.
+	{
+		res := _check_single(`
+			interface NeedFoo { foo: number }
+			class BadImpl implements NeedFoo { bar = 1; }
+
+			abstract class Abs {
+				abstract run(): void;
+			}
+			const a = new Abs();
+			class Incomplete extends Abs {}
+
+			class Base {
+				private p: number = 1;
+				protected q: number = 2;
+				ok(): void {}
+			}
+			class Other {
+				private p: number = 1;
+				protected q: number = 2;
+				ok(): void {}
+			}
+			const b = new Base();
+			const x = b.p;
+			const y = b.q;
+			const wrongNominal: Base = new Other();
+
+			class BadOverride extends Base {
+				override nope(): void {}
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_CLASS_IMPLEMENTS)
+		_expect_code(t, &res, diag.DIAG_T_ABSTRACT_CLASS_NEW)
+		_expect_code(t, &res, diag.DIAG_T_ACCESSIBILITY)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+		_expect_code(t, &res, diag.DIAG_T_OVERRIDE_ERROR)
+	}
+}
+
+// =============================================================================
+// 8. Arrays, Tuples & `as const`
+// =============================================================================
+
+@(test)
+test_arrays_tuples_and_as_const :: proc(t: ^testing.T) {
+	{
+		res := _check_single(`
+			const nums: number[] = [1, 2, 3];
+			const roNums: readonly number[] = nums;
+			const pair: [string, number] = ["age", 30];
+			const first: string = pair[0];
+			const second: number = pair[1];
+			const roPair: readonly [string, number] = pair;
+			const optTup: [number, string?] = [1];
+
+			const cfg = { mode: "prod", ports: [80, 443] } as const;
+			const m: "prod" = cfg.mode;
+			const p0: 80 = cfg.ports[0];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// ReadonlyArray not assignable to mutable Array; readonly tuple not assignable to mutable tuple;
+	// writing to `as const` property rejected.
+	{
+		res := _check_single(`
+			declare const ro: readonly number[];
+			const mut: number[] = ro;
+
+			const cfg = { mode: "prod", ports: [80, 443] } as const;
+			const mutPorts: [number, number] = cfg.ports;
+			cfg.mode = "prod";
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 2)
+		_expect_code(t, &res, diag.DIAG_T_READONLY_ASSIGN)
+	}
+}
+
+// =============================================================================
+// 9. Enums & Constant Folding
+// =============================================================================
+
+@(test)
+test_enums_constant_folding :: proc(t: ^testing.T) {
+	{
+		res := _check_single(`
+			enum Flags {
+				None = 0,
+				Read = 1 << 0,
+				Write = 1 << 1,
+				ReadWrite = Read | Write,
+			}
+			enum Color {
+				Red = "RED",
+				Blue = "BLUE",
+			}
+			const f: Flags = Flags.ReadWrite;
+			const n: number = Flags.Write;
+			const c: Color = Color.Red;
+			const s: string = Color.Blue;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	{
+		res := _check_single(`
+			enum Color {
+				Red = "RED",
+				Blue = "BLUE",
+			}
+			const bad: Color = "GREEN";
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}
+
+// =============================================================================
+// 10. Operators, Nullish Checks, Optional Chaining, `as`, `satisfies`
+// =============================================================================
+
+@(test)
+test_expressions_operators_and_assertions :: proc(t: ^testing.T) {
+	{
+		res := _check_single(`
+			declare const maybe: { name: string } | null | undefined;
+			const optName: string | undefined = maybe?.name;
+			const forcedName: string = maybe!.name;
+			const fallback: { name: string } = maybe ?? { name: "anon" };
+
+			const palette = { red: [255, 0, 0], green: "#00ff00" } satisfies Record<string, string | number[]>;
+			const g: string = palette.green.toUpperCase();
+
+			const okCast: number = ("42" as unknown) as number;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	{
+		res := _check_single(`
+			declare const maybe: { name: string } | null;
+			const boom = maybe.name;
+
+			const arithBad = "hello" - 1;
+			declare const n: number;
+			declare const s: string;
+			const cmpBad = n === s;
+
+			const badCast = "hi" as number;
+			const missingProp = maybe!.nope;
+			const missingName = doesNotExist;
+
+			interface OnlyType { a: number }
+			const typeAsVal = OnlyType;
+			const val = 123;
+			type ValAsType = val;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_POSSIBLY_NULLISH)
+		_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
+		_expect_code(t, &res, diag.DIAG_T_INVALID_ASSERTION)
+		_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
+		_expect_code(t, &res, diag.DIAG_T_CANNOT_FIND_NAME)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_ONLY_VALUE)
+		_expect_code(t, &res, diag.DIAG_T_VALUE_ONLY_TYPE)
+	}
+}
+
+// =============================================================================
+// 11. Destructuring, `for..of`, and `try / catch (e)`
+// =============================================================================
+
+@(test)
+test_destructuring_and_control_flow :: proc(t: ^testing.T) {
+	{
+		res := _check_single(`
+			const obj = { a: 1, b: "hi", c: true };
+			const { a, b, ...rest } = obj;
+			const n: number = a;
+			const s: string = b;
+			const flag: boolean = rest.c;
+
+			const pair: [string, number] = ["k", 9];
+			const [k, v] = pair;
+			const ks: string = k;
+			const vn: number = v;
+
+			for (const item of [1, 2, 3]) {
+				const doubled: number = item * 2;
+			}
+			for (const ch of "abc") {
+				const up: string = ch.toUpperCase();
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Non-iterable `for..of` and `catch (e)` unknown error access.
+	{
+		res := _check_single(`
+			for (const x of 42) {}
+			try {
+				throw new Error("boom");
+			} catch (e) {
+				const m = e.message;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_NOT_ITERABLE)
+		_expect_code(t, &res, diag.DIAG_T_POSSIBLY_NULLISH)
+	}
+}
+
+// =============================================================================
+// 12. Generics, Type-Level Operators & Built-in Utility Types
+// =============================================================================
+
+@(test)
+test_generics_and_utility_types :: proc(t: ^testing.T) {
+	{
+		res := _check_single(`
+			interface Box<T> { value: T }
+			const numBox: Box<number> = { value: 10 };
+			const extracted: number = numBox.value;
+
+			function identity<T>(x: T): T { return x; }
+			const s: string = identity("hello");
+			const n: number = identity<number>(42);
+
+			interface User { id: number; name: string; active: boolean }
+			type UserKeys = keyof User;
+			const k: UserKeys = "name";
+			type UserName = User["name"];
+			const uname: UserName = "Alice";
+
+			const partial: Partial<User> = { name: "Bob" };
+			const picked: Pick<User, "id" | "name"> = { id: 1, name: "Bob" };
+			const rec: Record<"a" | "b", number> = { a: 1, b: 2 };
+			const excl: Exclude<"a" | "b" | "c", "a"> = "b";
+			const up: Uppercase<"hello"> = "HELLO";
+
+			const sample = { x: 1, y: "ok" };
+			type SampleType = typeof sample;
+			const copySample: SampleType = { x: 2, y: "yes" };
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Generic constraint violation & type argument count mismatch.
+	{
+		res := _check_single(`
+			interface HasLen<T extends { length: number }> { item: T }
+			type BadConstraint = HasLen<number>;
+			type BadCount = HasLen<string, number>;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_ARG_CONSTRAINT)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_ARG_COUNT)
+	}
+}
+
+// =============================================================================
+// 13. Async / Await & Built-in Prelude Globals + Apparent Types
+// =============================================================================
+
+@(test)
+test_async_await_and_builtin_prelude :: proc(t: ^testing.T) {
+	{
+		res := _check_single(`
+			async function fetchNumber(): Promise<number> {
+				return 42;
+			}
+			async function run(): Promise<string> {
+				const n: number = await fetchNumber();
+				const len: number = "hello".length;
+				const fixed: string = n.toFixed(2);
+				const mapped: number[] = [1, 2, 3].map(x => x * 2);
+				const mx: number = Math.max(len, mapped.length);
+				const m = new Map<string, number>();
+				m.set("k", mx);
+				console.log(fixed);
+				return fixed;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	{
+		res := _check_single(`
+			async function badAsync(): Promise<number> {
+				return "not a number";
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}
+
+// =============================================================================
+// 14. Multi-File Imports, Exports, Re-Exports & `check_program`
+// =============================================================================
+
+@(test)
+test_multifile_imports_exports :: proc(t: ^testing.T) {
+	// Valid multi-file program with named, default, namespace, type-only imports, and `export *`.
+	{
+		files := []program.Memory_File{
+			{
+				path = "/app/types.ts",
+				content = `
+					export interface User { id: number; name: string }
+					export function formatUser(u: User): string { return u.name; }
+				`,
+			},
+			{
+				path = "/app/barrel.ts",
+				content = `
+					export * from "./types";
+					export default function version(): number { return 1; }
+				`,
+			},
+			{
+				path = "/app/main.ts",
+				content = `
+					import version, { formatUser, type User } from "./barrel";
+					import * as ns from "./types";
+					const u: User = { id: version(), name: "Ada" };
+					const s1: string = formatUser(u);
+					const s2: string = ns.formatUser(u);
+				`,
+			},
+		}
+		roots := []string{"/app/main.ts"}
+		res := check_memory_files(files, roots)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+
+		// Also verify `check_program` standalone API and `get_type_at_node`.
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag)
+		defer diag.bag_destroy(&bag)
+		ok := check_program(res.prog, &bag)
+		testing.expect(t, ok, "check_program should succeed with 0 errors")
+		testing.expect_value(t, len(bag.items), 0)
+
+		main_meta, found := program.program_file_by_path(res.prog, "/app/main.ts")
+		testing.expect(t, found)
+		if found {
+			f := binder.get_file(&res.prog.pb, main_meta.file_id)
+			testing.expect(t, f != nil && len(f.program.body) > 0)
+			// Verify we can query a cached node type cleanly.
+			s1_atom, a_ok := lookup_pb_atom(res.checker, "s1")
+			testing.expect(t, a_ok)
+			s1_sym := binder.resolve_name(&res.prog.pb, main_meta.file_id, f.program.id, s1_atom)
+			testing.expect(t, s1_sym != binder.SYMBOL_ID_NONE)
+			testing.expect_value(t, get_type_of_symbol(res.checker, s1_sym), ct.TYPE_STRING)
+		}
+	}
+
+	// Missing export & type-only import used as value.
+	{
+		files := []program.Memory_File{
+			{
+				path = "/app/mod.ts",
+				content = `
+					export const exists = 1;
+					export interface Foo { x: number }
+				`,
+			},
+			{
+				path = "/app/main.ts",
+				content = `
+					import { exists, missingName } from "./mod";
+					import type { Foo } from "./mod";
+					export { alsoMissing } from "./mod";
+					const a = exists;
+					const b = Foo;
+				`,
+			},
+		}
+		roots := []string{"/app/main.ts"}
+		res := check_memory_files(files, roots)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_MODULE_NO_EXPORT), 2)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_ONLY_VALUE)
+	}
+}
+
+// =============================================================================
+// 15. Circular Type Alias Safety
+// =============================================================================
+
+@(test)
+test_circular_type_alias_safety :: proc(t: ^testing.T) {
+	// Direct circular alias emits DIAG_T_CIRCULAR_TYPE and does not crash.
+	{
+		res := _check_single(`
+			type Loop = Loop;
+			const x: Loop = 1;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_CIRCULAR_TYPE)
+	}
+
+	// Valid recursive object/interface alias compiles cleanly.
+	{
+		res := _check_single(`
+			interface Tree {
+				val: number;
+				children: Tree[];
+			}
+			const root: Tree = { val: 1, children: [{ val: 2, children: [] }] };
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+}
+
+// =============================================================================
+// 16. Strictness Flags (`noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`)
+// =============================================================================
+
+@(test)
+test_strictness_compiler_options :: proc(t: ^testing.T) {
+	// `noUncheckedIndexedAccess` adds `| undefined` to array & dictionary indexing.
+	{
+		cfg := program.default_load_config()
+		cfg.options.no_unchecked_indexed_access = true
+		cfg.options.present += {.No_Unchecked_Indexed_Access}
+		res := _check_single(`
+			const arr: number[] = [1, 2, 3];
+			const ok: number | undefined = arr[0];
+			const bad: number = arr[0];
+		`, cfg)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+	}
+
+	// `exactOptionalPropertyTypes` rejects explicit `undefined` on optional property.
+	{
+		cfg := program.default_load_config()
+		cfg.options.exact_optional_property_types = true
+		cfg.options.present += {.Exact_Optional_Property_Types}
+		res := _check_single(`
+			interface Settings { theme?: string }
+			const ok: Settings = {};
+			const bad: Settings = { theme: undefined };
+		`, cfg)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+	}
+}

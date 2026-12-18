@@ -1,0 +1,805 @@
+#+vet explicit-allocators
+package checker
+
+import "core:mem"
+import "core:strings"
+import "mimir:arena"
+import "mimir:ast"
+import "mimir:diag"
+import sp "mimir:span"
+import "mimir:str"
+import "mimir:syntax"
+import binder "mimir_check:binder"
+import program "mimir_check:program"
+import tsconfig "mimir_check:tsconfig"
+import ct "mimir_check:types"
+
+MAX_INSTANTIATION_DEPTH :: 50
+MAX_EVAL_DEPTH :: 64
+
+Resolution_Kind :: enum u8 {
+	Symbol_Value        = 0,
+	Symbol_Declared     = 1,
+	Type_Alias          = 2,
+	Heritage            = 3,
+	Type_Param_Constraint = 4,
+}
+
+Resolution_Entry :: struct {
+	sym:  binder.Symbol_Id,
+	kind: Resolution_Kind,
+}
+
+// Per-program / per-worker TypeScript type checker owning its private arena,
+// canonical Type_Store, relation caches, and flat Node_Id / Symbol_Id type caches.
+// Treats `prog` and `pb` as strictly read-only.
+Checker :: struct {
+	arena:      arena.Arena,
+	heap_alloc: mem.Allocator,
+
+	// Checker-local interner seeded identically to `pb.interner` (0..pb_atom_count-1)
+	// so every binder Atom matches 1:1 without mutating the shared Program_Binder.
+	interner:      str.Interner,
+	pb_atom_count: u32,
+
+	store:     ct.Type_Store,
+	relations: ct.Relation_Caches,
+	relater:   Relater_State,
+
+	prog:  ^program.Program,
+	pb:    ^binder.Program_Binder,
+	opts:  tsconfig.Compiler_Options,
+	diags: ^diag.Diag_Bag,
+
+	// Flat direct-indexed caches (allocated in c.arena).
+	node_types:         [][]ct.Type_Id, // [file_id][node_id] (lazily allocated per file)
+	symbol_types:       []ct.Type_Id,   // value-side type per Symbol_Id
+	declared_types:     []ct.Type_Id,   // type-side declared type per Symbol_Id
+	resolving_value:    []bool,
+	resolving_declared: []bool,
+	resolution_stack:   [dynamic]Resolution_Entry,
+
+	// Lazily resolved well-known global symbols (from pb.globals).
+	globals_cached:            bool,
+	global_array_sym:          binder.Symbol_Id,
+	global_readonly_array_sym: binder.Symbol_Id,
+	global_promise_sym:        binder.Symbol_Id,
+	global_promise_like_sym:   binder.Symbol_Id,
+	global_iterable_sym:       binder.Symbol_Id,
+	global_async_iterable_sym: binder.Symbol_Id,
+	global_object_sym:         binder.Symbol_Id,
+	global_function_sym:       binder.Symbol_Id,
+	global_string_sym:         binder.Symbol_Id,
+	global_number_sym:         binder.Symbol_Id,
+	global_boolean_sym:        binder.Symbol_Id,
+	global_regexp_sym:         binder.Symbol_Id,
+	global_symbol_sym:         binder.Symbol_Id,
+	global_bigint_sym:         binder.Symbol_Id,
+
+	// Synthetic fallback array/readonly-array target types used when `noLib` is enabled.
+	fallback_array_target:          ct.Type_Id,
+	fallback_readonly_array_target: ct.Type_Id,
+
+	// Pre-interned well-known atoms on `c.interner`.
+	atom_length:         str.Atom,
+	atom_then:           str.Atom,
+	atom_const:          str.Atom,
+	atom_globalthis:     str.Atom,
+	atom_nan:            str.Atom,
+	atom_infinity:       str.Atom,
+	atom_array:          str.Atom,
+	atom_readonly_array: str.Atom,
+	atom_promise:        str.Atom,
+	atom_promise_like:   str.Atom,
+	atom_iterable:       str.Atom,
+	atom_async_iterable: str.Atom,
+	atom_object:         str.Atom,
+	atom_function:       str.Atom,
+	atom_string:         str.Atom,
+	atom_number:         str.Atom,
+	atom_boolean:        str.Atom,
+	atom_regexp:         str.Atom,
+	atom_symbol:         str.Atom,
+	atom_bigint:         str.Atom,
+	atom_uppercase:      str.Atom,
+	atom_lowercase:      str.Atom,
+	atom_capitalize:     str.Atom,
+	atom_uncapitalize:   str.Atom,
+	atom_noinfer:        str.Atom,
+	atom_default_export: str.Atom,
+
+	// Active checking context.
+	cur_file:             binder.File_Id,
+	cur_return_type:      ct.Type_Id,
+	cur_inferred_returns: ^[dynamic]ct.Type_Id,
+	cur_class_sym:        binder.Symbol_Id,
+	cur_this_type:        ct.Type_Id,
+	in_async:             bool,
+	in_generator:         bool,
+	in_const_context:     bool,
+	contextual_type:      ct.Type_Id,
+	instantiation_depth:  int,
+	eval_depth:           int,
+	oom:                  bool,
+}
+
+// Result returned by `check_memory_files`. Caller MUST call `check_memory_result_destroy`.
+Check_Memory_Result :: struct {
+	prog:       ^program.Program,
+	checker:    ^Checker,
+	diags:      diag.Diag_Bag,
+	allocator:  mem.Allocator,
+	has_errors: bool,
+	ok:         bool,
+}
+
+// =============================================================================
+// Public Lifecycle & Entry Points
+// =============================================================================
+
+@(require_results)
+checker_init :: proc(
+	c: ^Checker,
+	prog: ^program.Program,
+	diags: ^diag.Diag_Bag,
+	allocator: mem.Allocator = context.allocator,
+) -> mem.Allocator_Error {
+	if c == nil || prog == nil {
+		return .Invalid_Argument
+	}
+	c^ = {}
+	c.heap_alloc = allocator
+	c.prog = prog
+	c.pb = &prog.pb
+	c.opts = prog.options
+	c.diags = diags
+	c.cur_file = binder.FILE_ID_NONE
+
+	if a_err := arena.init(&c.arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 4 * mem.Megabyte,
+	}); a_err != nil {
+		return .Out_Of_Memory
+	}
+
+	a_alloc := arena.allocator(&c.arena)
+
+	// Initialize checker-local interner with exact 1:1 atom numbering from pb.interner.
+	pb_count := u32(len(c.pb.interner.entries))
+	if i_err := str.interner_init(&c.interner, str.Interner_Options{
+		initial_cap = max(u32(256), pb_count * 2),
+	}, allocator); i_err != nil {
+		arena.destroy(&c.arena)
+		c^ = {}
+		return i_err
+	}
+	// Seed atoms 22..pb_count-1 in exact index order (atoms 0..21 are seeded identically by interner_init).
+	seed_start := len(c.interner.entries)
+	for idx in seed_start ..< int(pb_count) {
+		s := str.interner_str(&c.pb.interner, str.Atom(idx))
+		_, err := str.interner_intern_slice(&c.interner, s)
+		if err != nil {
+			str.interner_destroy(&c.interner)
+			arena.destroy(&c.arena)
+			c^ = {}
+			return err
+		}
+	}
+	c.pb_atom_count = pb_count
+
+	if s_err := ct.store_init(&c.store, a_alloc); s_err != nil {
+		str.interner_destroy(&c.interner)
+		arena.destroy(&c.arena)
+		c^ = {}
+		return s_err
+	}
+	ct.relation_caches_init(&c.relations, a_alloc)
+	_relater_state_init(&c.relater, allocator)
+
+	// Allocate flat direct-indexed caches.
+	file_count := len(c.pb.files)
+	if file_count > 0 {
+		nt, nt_err := make([][]ct.Type_Id, file_count, a_alloc)
+		if nt_err != nil {
+			checker_destroy(c)
+			return nt_err
+		}
+		c.node_types = nt
+	}
+
+	sym_count := max(len(c.pb.symbols), 1)
+	st, st_err := make([]ct.Type_Id, sym_count, a_alloc)
+	if st_err != nil {
+		checker_destroy(c)
+		return st_err
+	}
+	c.symbol_types = st
+
+	dt, dt_err := make([]ct.Type_Id, sym_count, a_alloc)
+	if dt_err != nil {
+		checker_destroy(c)
+		return dt_err
+	}
+	c.declared_types = dt
+
+	rv, rv_err := make([]bool, sym_count, a_alloc)
+	if rv_err != nil {
+		checker_destroy(c)
+		return rv_err
+	}
+	c.resolving_value = rv
+
+	rd, rd_err := make([]bool, sym_count, a_alloc)
+	if rd_err != nil {
+		checker_destroy(c)
+		return rd_err
+	}
+	c.resolving_declared = rd
+
+	res_stack, rs_err := make([dynamic]Resolution_Entry, 0, 32, allocator)
+	if rs_err != nil {
+		checker_destroy(c)
+		return rs_err
+	}
+	c.resolution_stack = res_stack
+
+	// Pre-intern well-known atoms on checker interner.
+	c.atom_length = intern_str(c, "length")
+	c.atom_then = intern_str(c, "then")
+	c.atom_const = intern_str(c, "const")
+	c.atom_globalthis = intern_str(c, "globalThis")
+	c.atom_nan = intern_str(c, "NaN")
+	c.atom_infinity = intern_str(c, "Infinity")
+	c.atom_array = intern_str(c, "Array")
+	c.atom_readonly_array = intern_str(c, "ReadonlyArray")
+	c.atom_promise = intern_str(c, "Promise")
+	c.atom_promise_like = intern_str(c, "PromiseLike")
+	c.atom_iterable = intern_str(c, "Iterable")
+	c.atom_async_iterable = intern_str(c, "AsyncIterable")
+	c.atom_object = intern_str(c, "Object")
+	c.atom_function = intern_str(c, "Function")
+	c.atom_string = intern_str(c, "String")
+	c.atom_number = intern_str(c, "Number")
+	c.atom_boolean = intern_str(c, "Boolean")
+	c.atom_regexp = intern_str(c, "RegExp")
+	c.atom_symbol = intern_str(c, "Symbol")
+	c.atom_bigint = intern_str(c, "BigInt")
+	c.atom_uppercase = intern_str(c, "Uppercase")
+	c.atom_lowercase = intern_str(c, "Lowercase")
+	c.atom_capitalize = intern_str(c, "Capitalize")
+	c.atom_uncapitalize = intern_str(c, "Uncapitalize")
+	c.atom_noinfer = intern_str(c, "NoInfer")
+	c.atom_default_export = str.ATOM_DEFAULT
+
+	return nil
+}
+
+checker_destroy :: proc(c: ^Checker) {
+	if c == nil {
+		return
+	}
+	_relater_state_destroy(&c.relater)
+	delete(c.resolution_stack)
+	str.interner_destroy(&c.interner)
+	arena.destroy(&c.arena)
+	c^ = {}
+}
+
+// Type-check all top-level statements in a single file of `c.prog`.
+check_file :: proc(c: ^Checker, file_id: binder.File_Id) {
+	if c == nil || c.pb == nil || file_id == binder.FILE_ID_NONE {
+		return
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || f.program == nil {
+		return
+	}
+
+	_ensure_file_node_cache(c, file_id)
+
+	save_file := c.cur_file
+	save_ret := c.cur_return_type
+	save_inf := c.cur_inferred_returns
+	save_cls := c.cur_class_sym
+	save_this := c.cur_this_type
+	save_async := c.in_async
+	save_gen := c.in_generator
+	save_const := c.in_const_context
+	save_ctx := c.contextual_type
+
+	c.cur_file = file_id
+	c.cur_return_type = ct.TYPE_NONE
+	c.cur_inferred_returns = nil
+	c.cur_class_sym = binder.SYMBOL_ID_NONE
+	c.cur_this_type = ct.TYPE_NONE
+	c.in_async = false
+	c.in_generator = false
+	c.in_const_context = false
+	c.contextual_type = ct.TYPE_NONE
+
+	defer {
+		c.cur_file = save_file
+		c.cur_return_type = save_ret
+		c.cur_inferred_returns = save_inf
+		c.cur_class_sym = save_cls
+		c.cur_this_type = save_this
+		c.in_async = save_async
+		c.in_generator = save_gen
+		c.in_const_context = save_const
+		c.contextual_type = save_ctx
+	}
+
+	for stmt in f.program.body {
+		check_stmt(c, file_id, stmt)
+	}
+}
+
+// Type-check all eligible user files in `prog` (skipping lib files and, when `skipLibCheck`
+// is enabled, declaration files). Merges both program-load diagnostics and typechecker
+// diagnostics cleanly into `diags` with owned string clones. Returns true iff zero errors.
+@(require_results)
+check_program :: proc(
+	prog: ^program.Program,
+	diags: ^diag.Diag_Bag,
+	allocator: mem.Allocator = context.allocator,
+) -> bool {
+	if prog == nil {
+		return false
+	}
+
+	local_bag: diag.Diag_Bag
+	if err := diag.bag_init(&local_bag, {}, allocator); err != .None {
+		return false
+	}
+	defer diag.bag_destroy(&local_bag)
+
+	c: Checker
+	if err := checker_init(&c, prog, &local_bag, allocator); err != nil {
+		return false
+	}
+	defer checker_destroy(&c)
+
+	for meta in prog.files {
+		if meta.kind == .Lib {
+			continue
+		}
+		if prog.options.skip_lib_check && (meta.is_declaration_file || meta.is_external_lib) {
+			continue
+		}
+		if meta.prog == nil {
+			continue
+		}
+		check_file(&c, meta.file_id)
+	}
+
+	if diags != nil {
+		_ = diag.bag_merge_cloned(diags, &prog.diags)
+		_ = diag.bag_merge_cloned(diags, &local_bag)
+		diag.bag_sort_and_dedup(diags)
+		return !diag.bag_has_errors(diags)
+	}
+	return !diag.bag_has_errors(&prog.diags) && !diag.bag_has_errors(&local_bag)
+}
+
+// Ergonomic single-call helper: loads in-memory files into a Program, initializes a Checker,
+// checks all non-lib user files, and returns combined diagnostics plus the live Checker
+// (enabling `get_type_at_node` queries in tests & tools).
+@(require_results)
+check_memory_files :: proc(
+	files: []program.Memory_File,
+	root_paths: []string,
+	cfg: program.Load_Config = program.DEFAULT_LOAD_CONFIG,
+	allocator: mem.Allocator = context.allocator,
+) -> Check_Memory_Result {
+	res := Check_Memory_Result{allocator = allocator}
+	if d_err := diag.bag_init(&res.diags, {}, allocator); d_err != .None {
+		return res
+	}
+
+	prog, _ := program.program_load_memory(files, root_paths, cfg, allocator)
+	if prog == nil {
+		return res
+	}
+	res.prog = prog
+
+	chk, chk_err := new(Checker, allocator)
+	if chk_err != .None || chk == nil {
+		return res
+	}
+	res.checker = chk
+
+	local_bag: diag.Diag_Bag
+	if d_err := diag.bag_init(&local_bag, {}, allocator); d_err != .None {
+		return res
+	}
+	defer diag.bag_destroy(&local_bag)
+
+	if c_err := checker_init(chk, prog, &local_bag, allocator); c_err != nil {
+		chk.diags = nil
+		return res
+	}
+
+	for meta in prog.files {
+		if meta.kind == .Lib {
+			continue
+		}
+		if prog.options.skip_lib_check && (meta.is_declaration_file || meta.is_external_lib) {
+			continue
+		}
+		if meta.prog == nil {
+			continue
+		}
+		check_file(chk, meta.file_id)
+	}
+
+	// Clear borrowed pointer to stack-local `local_bag` before returning.
+	chk.diags = nil
+	_ = diag.bag_merge_cloned(&res.diags, &prog.diags)
+	_ = diag.bag_merge_cloned(&res.diags, &local_bag)
+	diag.bag_sort_and_dedup(&res.diags)
+
+	res.has_errors = diag.bag_has_errors(&res.diags)
+	res.ok = !res.has_errors
+	return res
+}
+
+check_memory_result_destroy :: proc(res: ^Check_Memory_Result) {
+	if res == nil {
+		return
+	}
+	if res.checker != nil {
+		checker_destroy(res.checker)
+		if res.allocator.procedure != nil {
+			free(res.checker, res.allocator)
+		}
+	}
+	diag.bag_destroy(&res.diags)
+	program.program_destroy(res.prog)
+	res^ = {}
+}
+
+// Query the cached or computed type of AST node `node_id` in `file_id`.
+@(require_results)
+get_type_at_node :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	node_id: syntax.Node_Id,
+) -> ct.Type_Id {
+	if c == nil || c.pb == nil || file_id == binder.FILE_ID_NONE || node_id == syntax.NODE_ID_NONE {
+		return ct.TYPE_NONE
+	}
+	if int(file_id) < len(c.node_types) {
+		nt := c.node_types[file_id]
+		if int(node_id) < len(nt) && nt[node_id] != ct.TYPE_NONE {
+			return nt[node_id]
+		}
+	}
+
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(node_id) >= len(f.nodes) {
+		return ct.TYPE_NONE
+	}
+
+	// Check if node has a direct bound symbol.
+	if int(node_id) < len(f.node_symbol) {
+		sym_id := f.node_symbol[node_id]
+		if sym_id != binder.SYMBOL_ID_NONE {
+			sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym_id))
+			if sym != nil {
+				if (sym.flags & binder.SYMBOL_VALUE_MASK) != {} || .Alias in sym.flags {
+					return get_type_of_symbol(c, sym_id)
+				}
+				return get_declared_type_of_symbol(c, sym_id)
+			}
+		}
+	}
+
+	// If it is a Ts_Type node, evaluate directly.
+	node := f.nodes[node_id]
+	if expr, is_expr := _ast_node_as_expr(node); is_expr {
+		return check_expr(c, file_id, expr)
+	}
+	return ct.TYPE_NONE
+}
+
+// Format a Type_Id into a compact string allocated on `c.arena`.
+@(require_results)
+type_string :: proc(c: ^Checker, id: ct.Type_Id, max_depth: int = 8) -> string {
+	if c == nil {
+		return ""
+	}
+	return ct.type_to_string(&c.store, &c.interner, id, arena.allocator(&c.arena), max_depth)
+}
+
+// =============================================================================
+// Internal Cache, Interner & Diagnostic Helpers
+// =============================================================================
+
+@(private = "package")
+_ensure_file_node_cache :: proc(c: ^Checker, file_id: binder.File_Id) {
+	if int(file_id) >= len(c.node_types) || c.node_types[file_id] != nil {
+		return
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil {
+		return
+	}
+	n := len(f.nodes)
+	if n == 0 {
+		return
+	}
+	sl, err := make([]ct.Type_Id, n, arena.allocator(&c.arena))
+	if err != nil {
+		c.oom = true
+		return
+	}
+	c.node_types[file_id] = sl
+}
+
+@(private = "package")
+_cache_node_type :: #force_inline proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	node_id: syntax.Node_Id,
+	tid: ct.Type_Id,
+) {
+	if file_id == binder.FILE_ID_NONE || node_id == syntax.NODE_ID_NONE || int(file_id) >= len(c.node_types) {
+		return
+	}
+	if c.node_types[file_id] == nil {
+		_ensure_file_node_cache(c, file_id)
+	}
+	nt := c.node_types[file_id]
+	if int(node_id) < len(nt) {
+		nt[node_id] = tid
+	}
+}
+
+@(private = "package", require_results)
+_get_cached_node_type :: #force_inline proc "contextless" (
+	c: ^Checker,
+	file_id: binder.File_Id,
+	node_id: syntax.Node_Id,
+) -> ct.Type_Id {
+	if file_id == binder.FILE_ID_NONE || node_id == syntax.NODE_ID_NONE || int(file_id) >= len(c.node_types) {
+		return ct.TYPE_NONE
+	}
+	nt := c.node_types[file_id]
+	if int(node_id) < len(nt) {
+		return nt[node_id]
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "package", require_results)
+intern_str :: proc(c: ^Checker, s: string) -> str.Atom {
+	atom, err := str.interner_intern_copy(&c.interner, s)
+	if err != nil {
+		c.oom = true
+		return str.ATOM_NONE
+	}
+	return atom
+}
+
+@(private = "package", require_results)
+atom_str :: #force_inline proc "contextless" (c: ^Checker, atom: str.Atom) -> string {
+	return str.interner_str(&c.interner, atom)
+}
+
+@(private = "package", require_results)
+lookup_pb_atom :: #force_inline proc(c: ^Checker, s: string) -> (str.Atom, bool) {
+	return str.interner_lookup(&c.pb.interner, s)
+}
+
+@(private = "package", require_results)
+source_id_for_file :: #force_inline proc "contextless" (c: ^Checker, file_id: binder.File_Id) -> sp.Source_Id {
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || f.sf == nil {
+		return sp.SOURCE_ID_NONE
+	}
+	return f.sf.id
+}
+
+@(private = "package")
+emit_diag :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	span: sp.Span,
+	code: diag.Diag_Code,
+	tag: string,
+	expected: string = "",
+	found: string = "",
+	hint: string = "",
+	severity: diag.Severity = .Error,
+) {
+	if c == nil || c.diags == nil {
+		return
+	}
+	diag.bag_push(c.diags, diag.Diagnostic{
+		span      = span,
+		source_id = source_id_for_file(c, file_id),
+		code      = code,
+		severity  = severity,
+		tag       = tag,
+		expected  = expected,
+		found     = found,
+		hint      = hint,
+	})
+}
+
+@(private = "package")
+emit_assign_error :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	span: sp.Span,
+	code: diag.Diag_Code,
+	source: ct.Type_Id,
+	target: ct.Type_Id,
+	tag: string = "type_not_assignable",
+	hint: string = "",
+) {
+	if c == nil || c.diags == nil {
+		return
+	}
+	exp_str := type_string(c, target)
+	fnd_str := type_string(c, source)
+	emit_diag(c, file_id, span, code, tag, exp_str, fnd_str, hint)
+}
+
+@(private = "package", require_results)
+_clone_arena_str :: proc(c: ^Checker, s: string) -> string {
+	if len(s) == 0 {
+		return ""
+	}
+	cloned, err := strings.clone(s, arena.allocator(&c.arena))
+	if err != nil {
+		c.oom = true
+		return ""
+	}
+	return cloned
+}
+
+@(private = "package")
+_register_symbol_display_name :: proc(c: ^Checker, sym_id: binder.Symbol_Id) {
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return
+	}
+	canon := binder.get_canonical_symbol(c.pb, sym_id)
+	sym := binder.get_symbol(c.pb, canon)
+	if sym == nil || sym.name == str.ATOM_NONE || sym.name == str.ATOM_EMPTY {
+		return
+	}
+	_ = ct.store_register_symbol_name(&c.store, canon, sym.name)
+}
+
+// =============================================================================
+// Well-Known Global Resolution
+// =============================================================================
+
+@(private = "package")
+_ensure_globals_cached :: proc(c: ^Checker) {
+	if c.globals_cached {
+		return
+	}
+	c.globals_cached = true
+	c.global_array_sym = _lookup_global_symbol(c, "Array")
+	c.global_readonly_array_sym = _lookup_global_symbol(c, "ReadonlyArray")
+	c.global_promise_sym = _lookup_global_symbol(c, "Promise")
+	c.global_promise_like_sym = _lookup_global_symbol(c, "PromiseLike")
+	c.global_iterable_sym = _lookup_global_symbol(c, "Iterable")
+	c.global_async_iterable_sym = _lookup_global_symbol(c, "AsyncIterable")
+	c.global_object_sym = _lookup_global_symbol(c, "Object")
+	c.global_function_sym = _lookup_global_symbol(c, "Function")
+	c.global_string_sym = _lookup_global_symbol(c, "String")
+	c.global_number_sym = _lookup_global_symbol(c, "Number")
+	c.global_boolean_sym = _lookup_global_symbol(c, "Boolean")
+	c.global_regexp_sym = _lookup_global_symbol(c, "RegExp")
+	c.global_symbol_sym = _lookup_global_symbol(c, "Symbol")
+	c.global_bigint_sym = _lookup_global_symbol(c, "BigInt")
+}
+
+@(private = "package", require_results)
+_lookup_global_symbol :: proc(c: ^Checker, name: string) -> binder.Symbol_Id {
+	atom, ok := lookup_pb_atom(c, name)
+	if !ok {
+		return binder.SYMBOL_ID_NONE
+	}
+	sym_id, found := binder.symbol_table_pool_get(&c.pb.tables, c.pb.globals, atom)
+	if !found {
+		return binder.SYMBOL_ID_NONE
+	}
+	return binder.get_canonical_symbol(c.pb, sym_id)
+}
+
+@(private = "file", require_results)
+_ast_node_as_expr :: proc "contextless" (n: ast.Ast_Node) -> (ast.Expr, bool) {
+	#partial switch v in n {
+	case ^ast.Invalid_Expr:
+		return v, true
+	case ^ast.Boolean_Literal:
+		return v, true
+	case ^ast.Null_Literal:
+		return v, true
+	case ^ast.Numeric_Literal:
+		return v, true
+	case ^ast.BigInt_Literal:
+		return v, true
+	case ^ast.String_Literal:
+		return v, true
+	case ^ast.RegExp_Literal:
+		return v, true
+	case ^ast.Ident_Ref:
+		return v, true
+	case ^ast.This_Expr:
+		return v, true
+	case ^ast.Super_Expr:
+		return v, true
+	case ^ast.Array_Expr:
+		return v, true
+	case ^ast.Object_Expr:
+		return v, true
+	case ^ast.Function_Node:
+		return v, true
+	case ^ast.Arrow_Function_Expr:
+		return v, true
+	case ^ast.Class_Node:
+		return v, true
+	case ^ast.Template_Literal:
+		return v, true
+	case ^ast.Tagged_Template_Expr:
+		return v, true
+	case ^ast.Computed_Member_Expr:
+		return v, true
+	case ^ast.Static_Member_Expr:
+		return v, true
+	case ^ast.Private_Field_Expr:
+		return v, true
+	case ^ast.Call_Expr:
+		return v, true
+	case ^ast.New_Expr:
+		return v, true
+	case ^ast.Import_Meta:
+		return v, true
+	case ^ast.New_Target:
+		return v, true
+	case ^ast.Update_Expr:
+		return v, true
+	case ^ast.Unary_Expr:
+		return v, true
+	case ^ast.Binary_Expr:
+		return v, true
+	case ^ast.Private_In_Expr:
+		return v, true
+	case ^ast.Logical_Expr:
+		return v, true
+	case ^ast.Conditional_Expr:
+		return v, true
+	case ^ast.Assignment_Expr:
+		return v, true
+	case ^ast.Sequence_Expr:
+		return v, true
+	case ^ast.Await_Expr:
+		return v, true
+	case ^ast.Chain_Expr:
+		return v, true
+	case ^ast.Paren_Expr:
+		return v, true
+	case ^ast.Yield_Expr:
+		return v, true
+	case ^ast.Import_Expr:
+		return v, true
+	case ^ast.V8_Intrinsic_Expr:
+		return v, true
+	case ^ast.Ts_As_Expr:
+		return v, true
+	case ^ast.Ts_Satisfies_Expr:
+		return v, true
+	case ^ast.Ts_Type_Assertion:
+		return v, true
+	case ^ast.Ts_Non_Null_Expr:
+		return v, true
+	case ^ast.Ts_Instantiation_Expr:
+		return v, true
+	}
+	return nil, false
+}
