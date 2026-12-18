@@ -59,39 +59,49 @@ Expr_Parse_Result :: struct {
 }
 
 // Internal recursive-descent parser state allocated on stack; all AST/scratch allocations live in `a`.
+// Cache line 0 (bytes 0..63) packs the hottest cursor, arena, depth, and dialect fields.
 @(private)
 Parser :: struct {
-	a:                      ^arena.Arena,
-	alloc:                  mem.Allocator,
-	sf:                     ^source.Source_File,
-	bag:                    ^diag.Diag_Bag,
-	lex:                    lexer.Lexer,
+	// Cache line 0 (bytes 0..63)
 	cur_tok:                lexer.Token,
 	prev_token_end:         u32,
-	base_offset:            u32,
-	ctx:                    Context,
-	state:                  Parser_State,
-	module_builder:         Module_Record_Builder,
-	opts:                   Parse_Options,
+	a:                      ^arena.Arena,
 	next_node_id:           u32,
-	present_kinds:          ast.Ast_Kind_Set,
-	program_flags:          syntax.Program_Flags,
 	depth:                  u32,
 	max_depth:              u32,
+	base_offset:            u32,
+	ctx:                    Context,
+	is_ts_flag:             bool,
+	is_dts_flag:            bool,
+	is_jsx_flag:            bool,
+	fatal_error_set:        bool,
+	alloc:                  mem.Allocator,
+
+	// Cache line 1+: warm metadata, diagnostic bag, and options
+	present_kinds:          ast.Ast_Kind_Set,
+	bag:                    ^diag.Diag_Bag,
+	sf:                     ^source.Source_File,
+	initial_diag_len:       int,
+	program_flags:          syntax.Program_Flags,
 	recovery_count:         u32,
 	max_recoveries:         u32,
-	fatal_error_set:        bool,
+	opts:                   Parse_Options,
+
+	// Embedded lexer & auxiliary parser state
+	lex:                    lexer.Lexer,
+	state:                  Parser_State,
+
+	// Cold fields (module builder, fatal diagnostic, shared invalid sentinels)
+	module_builder:         Module_Record_Builder,
 	fatal_diag:             diag.Diagnostic,
 	fatal_diag_pos:         int,
-	initial_diag_len:       int,
 	shared_invalid_expr:    ^ast.Invalid_Expr,
 	shared_invalid_stmt:    ^ast.Invalid_Stmt,
 	shared_invalid_binding: ^ast.Invalid_Binding,
 	shared_invalid_ts_type: ^ast.Invalid_Ts_Type,
-	is_ts_flag:             bool,
-	is_dts_flag:            bool,
-	is_jsx_flag:            bool,
 }
+
+#assert(offset_of(Parser, present_kinds) == 64)
 
 // Parse sf as a full ECMAScript/TypeScript Program into arena a, pushing diagnostics to bag.
 @(require_results)
@@ -101,7 +111,7 @@ parse :: proc(
 	bag: ^diag.Diag_Bag,
 	opts: Parse_Options = {},
 ) -> Parse_Result {
-	p: Parser
+	p: Parser = ---
 	_parser_init(&p, a, sf, bag, opts, {})
 
 	text_len := u32(len(sf.text)) if sf != nil else 0
@@ -203,7 +213,7 @@ parse_expression :: proc(
 	bag: ^diag.Diag_Bag,
 	opts: Parse_Options = {},
 ) -> Expr_Parse_Result {
-	p: Parser
+	p: Parser = ---
 	_parser_init(&p, a, sf, bag, opts, {})
 
 	p.cur_tok = lexer.first_token_without_hashbang(&p.lex)
@@ -311,7 +321,7 @@ parse_expression_until :: proc(
 		id   = host_sf.id if host_sf != nil else sp.SOURCE_ID_NONE,
 	}
 
-	p: Parser
+	p: Parser = ---
 	_parser_init(&p, a, &sec_sf, bag, opts, stop_set)
 
 	p.cur_tok = lexer.first_token_without_hashbang(&p.lex)
@@ -370,28 +380,41 @@ _parser_init :: proc(
 	base := sf.desc.base_offset if sf != nil else 0
 	desc := sf.desc if sf != nil else {}
 
-	p^ = Parser{
-		a                = a,
-		alloc            = alloc,
-		sf               = sf,
-		bag              = bag,
-		prev_token_end   = base,
-		base_offset      = base,
-		ctx              = default_context(desc, opts),
-		opts             = opts,
-		next_node_id     = 1,
-		max_depth        = opts.max_recursion_depth if opts.max_recursion_depth > 0 else DEFAULT_MAX_RECURSION_DEPTH,
-		max_recoveries   = opts.max_recoveries if opts.max_recoveries > 0 else DEFAULT_MAX_RECOVERIES,
-		initial_diag_len = len(bag.items) if bag != nil else 0,
-		is_ts_flag       = source.descriptor_is_ts(desc),
-		is_dts_flag      = source.descriptor_is_dts(desc),
-		is_jsx_flag      = source.descriptor_is_jsx(desc),
-	}
+	p.cur_tok = {}
+	p.prev_token_end = base
+	p.a = a
+	p.next_node_id = 1
+	p.depth = 0
+	p.max_depth = opts.max_recursion_depth if opts.max_recursion_depth > 0 else DEFAULT_MAX_RECURSION_DEPTH
+	p.base_offset = base
+	p.ctx = default_context(desc, opts)
+	p.is_ts_flag = source.descriptor_is_ts(desc)
+	p.is_dts_flag = source.descriptor_is_dts(desc)
+	p.is_jsx_flag = source.descriptor_is_jsx(desc)
+	p.fatal_error_set = false
+	p.alloc = alloc
+
+	p.present_kinds = {}
+	p.bag = bag
+	p.sf = sf
+	p.initial_diag_len = len(bag.items) if bag != nil else 0
+	p.program_flags = {}
+	p.recovery_count = 0
+	p.max_recoveries = opts.max_recoveries if opts.max_recoveries > 0 else DEFAULT_MAX_RECOVERIES
+	p.opts = opts
 
 	state_init(&p.state, alloc)
 	if !opts.skip_module_record {
 		module_builder_init(&p.module_builder, alloc)
+	} else {
+		p.module_builder = {}
 	}
+	p.fatal_diag = {}
+	p.fatal_diag_pos = 0
+	p.shared_invalid_expr = nil
+	p.shared_invalid_stmt = nil
+	p.shared_invalid_binding = nil
+	p.shared_invalid_ts_type = nil
 
 	lex_opts := lexer.Lexer_Options{
 		collect_tokens = opts.retain_tokens,

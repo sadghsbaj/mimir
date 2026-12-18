@@ -11,7 +11,7 @@ import "mimir:str"
 // Parse an ES module `import` declaration (side-effect, default, namespace, named, phase imports,
 // `import type`, `import [type] X = ...`, and `with`/`assert` clause).
 @(require_results)
-parse_import_declaration :: proc(p: ^Parser) -> ast.Stmt {
+parse_import_declaration :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 	start := cur_start(p)
 	kw_span := lexer.token_span(p.cur_tok)
 	reject_escaped_keyword(p, p.cur_tok)
@@ -55,33 +55,35 @@ parse_import_declaration :: proc(p: ^Parser) -> ast.Stmt {
 
 	// TypeScript `import type ...` disambiguation.
 	if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-		next := peek_token(p)
+		lex_cp := lexer.checkpoint(&p.lex)
+		next := lexer.next_token(&p.lex)
 		if next.kind == .L_Curly || next.kind == .Star {
 			import_kind = .Type
-			bump_any(p) // consume `type`
+			advance_to(p, next)
 		} else if next.kind != .From && next.kind != .Comma && next.kind != .Eq && is_binding_identifier(p, next.kind) {
 			import_kind = .Type
-			bump_any(p) // consume `type`
+			advance_to(p, next)
 		} else if next.kind == .From {
 			// `import type from from "mod"` -> type-only default import named `from`;
 			// `import type from "mod"` -> value default import named `type`.
-			cp := checkpoint(p)
-			bump_any(p) // consume `type`
-			bump_any(p) // consume first `from`
-			is_type_from := at(p, .From)
-			rewind(p, cp)
+			lex_cp2 := lexer.checkpoint(&p.lex)
+			is_type_from := lexer.next_token(&p.lex).kind == .From
 			if is_type_from {
+				lexer.rewind(&p.lex, lex_cp2)
 				import_kind = .Type
-				bump_any(p)
+				advance_to(p, next)
+			} else {
+				lexer.rewind(&p.lex, lex_cp)
 			}
+		} else {
+			lexer.rewind(&p.lex, lex_cp)
 		}
 	}
 
 	// Phase imports: `import defer * as ns from "mod"` / `import source x from "mod"`.
 	// Carefully distinguish default imports literally named `defer` or `source` (`import defer from "mod"`).
-	if import_kind == .Value && at(p, .Defer) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Star {
+	if import_kind == .Value && at(p, .Defer) && !lexer.token_is_escaped(p.cur_tok) && eat_if_next(p, .Star) {
 		phase = .Defer
-		bump_any(p)
 		ns := _parse_import_namespace_specifier(p)
 		small_buf_push(&specs, ast.Import_Decl_Spec(ns), p.alloc)
 	} else if import_kind == .Value && _is_source_phase_import(p) {
@@ -296,7 +298,7 @@ parse_with_clause :: proc(p: ^Parser) -> ^ast.With_Clause {
 // Parse an ES module `export` declaration (`default`, `* [as] from`, `{ ... } [from]`,
 // TS `export =`, `export as namespace`, `export type`, or `<declaration>`).
 @(require_results)
-parse_export_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> ast.Stmt {
+parse_export_declaration :: #force_no_inline proc(p: ^Parser, decorators: []^ast.Decorator) -> ast.Stmt {
 	start := cur_start(p)
 	if len(decorators) > 0 && decorators[0] != nil && decorators[0].span.start < start {
 		start = decorators[0].span.start
@@ -336,15 +338,17 @@ parse_export_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> as
 
 	// TypeScript `export type { ... }` and `export type * [as ns] from "..."`.
 	if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-		next := peek_token(p)
+		lex_cp := lexer.checkpoint(&p.lex)
+		next := lexer.next_token(&p.lex)
 		if next.kind == .L_Curly {
-			bump_any(p) // consume `type`
+			advance_to(p, next)
 			return _parse_export_named_or_from_declaration(p, start, decorators, .Type)
 		}
 		if next.kind == .Star {
-			bump_any(p) // consume `type`
+			advance_to(p, next)
 			return _parse_export_all_declaration(p, start, decorators, .Type)
 		}
+		lexer.rewind(&p.lex, lex_cp)
 	}
 
 	// 1. `export default ...`
@@ -421,17 +425,17 @@ _is_source_phase_import :: proc(p: ^Parser) -> bool {
 	if !at(p, .Source) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
-	cp := checkpoint(p)
-	bump_any(p) // consume `source`
+	lex_cp := lexer.checkpoint(&p.lex)
+	t1 := lexer.next_token(&p.lex)
 	ok := false
-	if at(p, .From) {
+	if t1.kind == .From {
 		// `import source from from "mod"` -> phase import with binding `from`;
 		// `import source from "mod"` -> default import named `source`.
-		ok = peek_token(p).kind == .From
-	} else if !at(p, .Comma) && is_binding_identifier(p, cur_kind(p)) {
+		ok = lexer.next_token(&p.lex).kind == .From
+	} else if t1.kind != .Comma && is_binding_identifier(p, t1.kind) {
 		ok = true
 	}
-	rewind(p, cp)
+	lexer.rewind(&p.lex, lex_cp)
 	return ok
 }
 
@@ -467,16 +471,16 @@ _parse_named_import_specifiers :: proc(
 		//   3. `{ type X }` / `{ type X as Y }` / `{ type "str" as Y }` -> type-only specifier
 		//   4. `{ type as as X }` -> type-only specifier `as` aliased as `X`
 		if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-			next := peek_token(p)
+			lex_cp := lexer.checkpoint(&p.lex)
+			next := lexer.next_token(&p.lex)
 			is_type_mod := false
 			if next.kind == .As && !lexer.token_is_escaped(next) {
-				cp := checkpoint(p)
-				bump_any(p) // consume `type`
-				bump_any(p) // consume first `as`
-				if at(p, .As) && !lexer.token_is_escaped(p.cur_tok) {
+				lex_cp2 := lexer.checkpoint(&p.lex)
+				t2 := lexer.next_token(&p.lex)
+				if t2.kind == .As && !lexer.token_is_escaped(t2) {
 					is_type_mod = true
 				}
-				rewind(p, cp)
+				lexer.rewind(&p.lex, lex_cp2)
 			} else if next.kind == .Str || lexer.kind_is_identifier_name(next.kind) {
 				is_type_mod = true
 			}
@@ -490,7 +494,9 @@ _parse_named_import_specifiers :: proc(
 					)
 				}
 				spec_import_kind = .Type
-				bump_any(p) // consume `type`
+				advance_to(p, next)
+			} else {
+				lexer.rewind(&p.lex, lex_cp)
 			}
 		}
 
@@ -628,9 +634,11 @@ _parse_export_default_declaration :: proc(
 		used_decs := decorators if len(decorators) > 0 else after_decs
 		mods := modifiers_empty()
 		cls_start := cur_start(p)
-		if is_ts(p) && at(p, .Abstract) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Class {
-			modifiers_add(&mods, .Abstract, cur_start(p))
-			bump_any(p)
+		if is_ts(p) && at(p, .Abstract) && !lexer.token_is_escaped(p.cur_tok) {
+			abs_start := cur_start(p)
+			if eat_if_next(p, .Class) {
+				modifiers_add(&mods, .Abstract, abs_start)
+			}
 		}
 		if at(p, .Class) {
 			if len(used_decs) > 0 && used_decs[0] != nil && used_decs[0].span.start < cls_start {
@@ -766,16 +774,16 @@ _parse_export_named_or_from_declaration :: proc(
 		//   3. `{ type X }` / `{ type X as Y }` / `{ type "str" as Y }` -> type-only specifier
 		//   4. `{ type as as X }` -> type-only specifier `as` aliased as `X`
 		if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-			next := peek_token(p)
+			lex_cp := lexer.checkpoint(&p.lex)
+			next := lexer.next_token(&p.lex)
 			is_type_mod := false
 			if next.kind == .As && !lexer.token_is_escaped(next) {
-				cp := checkpoint(p)
-				bump_any(p) // consume `type`
-				bump_any(p) // consume first `as`
-				if at(p, .As) && !lexer.token_is_escaped(p.cur_tok) {
+				lex_cp2 := lexer.checkpoint(&p.lex)
+				t2 := lexer.next_token(&p.lex)
+				if t2.kind == .As && !lexer.token_is_escaped(t2) {
 					is_type_mod = true
 				}
-				rewind(p, cp)
+				lexer.rewind(&p.lex, lex_cp2)
 			} else if next.kind == .Str || lexer.kind_is_identifier_name(next.kind) {
 				is_type_mod = true
 			}
@@ -789,7 +797,9 @@ _parse_export_named_or_from_declaration :: proc(
 					)
 				}
 				spec_export_kind = .Type
-				bump_any(p) // consume `type`
+				advance_to(p, next)
+			} else {
+				lexer.rewind(&p.lex, lex_cp)
 			}
 		}
 

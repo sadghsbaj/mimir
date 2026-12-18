@@ -2,6 +2,7 @@
 #+private
 package parser
 
+import "base:intrinsics"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
@@ -66,14 +67,16 @@ parse_function_body :: proc(p: ^Parser) -> ^ast.Function_Body {
 	_ = expect_closing(p, .R_Curly, open_span)
 
 	span := end_span(p, start)
-	for d in directives {
-		if d != nil {
-			span = enclose_span(span, d.span)
+	if intrinsics.unlikely(has_any_error(p)) {
+		for d in directives {
+			if d != nil {
+				span = enclose_span(span, d.span)
+			}
 		}
-	}
-	for s in statements {
-		if s != nil {
-			span = enclose_span(span, ast.stmt_span(s))
+		for s in statements {
+			if s != nil {
+				span = enclose_span(span, ast.stmt_span(s))
+			}
 		}
 	}
 	return alloc_node(p, ast.Function_Body{

@@ -2,6 +2,7 @@
 #+private
 package parser
 
+import "base:intrinsics"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
@@ -9,7 +10,7 @@ import sp "mimir:span"
 
 // Parse a class declaration (name required).
 @(require_results)
-parse_class_declaration :: proc(
+parse_class_declaration :: #force_no_inline proc(
 	p: ^Parser,
 	start: u32,
 	decorators: []^ast.Decorator,
@@ -55,7 +56,7 @@ parse_class_expression :: proc(
 // --- Internal Class Implementation ---
 
 @(private = "file", require_results)
-_parse_class :: proc(
+_parse_class :: #force_no_inline proc(
 	p: ^Parser,
 	start: u32,
 	kind: ast.Class_Kind,
@@ -294,9 +295,11 @@ _parse_class_body :: proc(p: ^Parser, class_is_abstract: bool) -> ^ast.Class_Bod
 	_ = expect_closing(p, .R_Curly, open_span)
 	elem_slice := small_buf_finish(p, &elements)
 	span := end_span(p, body_start)
-	for el in elem_slice {
-		if el != nil {
-			span = enclose_span(span, ast.class_element_span(el))
+	if intrinsics.unlikely(has_any_error(p)) {
+		for el in elem_slice {
+			if el != nil {
+				span = enclose_span(span, ast.class_element_span(el))
+			}
 		}
 	}
 	return alloc_node(p, ast.Class_Body{
@@ -357,8 +360,10 @@ _parse_class_element :: proc(
 	// `static` modifier or `static { ... }` static initialization block.
 	is_static := false
 	if at(p, .Static) && !lexer.token_is_escaped(p.cur_tok) {
-		next := peek_token(p)
+		lex_cp := lexer.checkpoint(&p.lex)
+		next := lexer.next_token(&p.lex)
 		if next.kind == .L_Curly {
+			lexer.rewind(&p.lex, lex_cp)
 			if len(decorators) > 0 {
 				_ = error_at(
 					p,
@@ -371,17 +376,22 @@ _parse_class_element :: proc(
 		}
 		if !_is_class_modifier_terminator(next.kind) {
 			is_static = true
-			bump_any(p)
+			advance_to(p, next)
+		} else {
+			lexer.rewind(&p.lex, lex_cp)
 		}
 	}
 
 	// `accessor` modifier (subject to `[no LineTerminator here]` ASI rule).
 	is_accessor := false
 	if at(p, .Accessor) && !lexer.token_is_escaped(p.cur_tok) {
-		next := peek_token(p)
+		lex_cp := lexer.checkpoint(&p.lex)
+		next := lexer.next_token(&p.lex)
 		if !lexer.token_is_on_new_line(next) && !_is_class_modifier_terminator(next.kind) {
 			is_accessor = true
-			bump_any(p)
+			advance_to(p, next)
+		} else {
+			lexer.rewind(&p.lex, lex_cp)
 		}
 	}
 
@@ -392,10 +402,13 @@ _parse_class_element :: proc(
 
 	if !is_accessor {
 		if at(p, .Async) && !lexer.token_is_escaped(p.cur_tok) {
-			next := peek_token(p)
+			lex_cp := lexer.checkpoint(&p.lex)
+			next := lexer.next_token(&p.lex)
 			if !lexer.token_is_on_new_line(next) && !_is_class_modifier_terminator(next.kind) {
 				is_async = true
-				bump_any(p)
+				advance_to(p, next)
+			} else {
+				lexer.rewind(&p.lex, lex_cp)
 			}
 		}
 
@@ -404,10 +417,13 @@ _parse_class_element :: proc(
 		}
 
 		if !is_async && !is_generator && (at(p, .Get) || at(p, .Set)) && !lexer.token_is_escaped(p.cur_tok) {
-			next := peek_token(p)
+			lex_cp := lexer.checkpoint(&p.lex)
+			next := lexer.next_token(&p.lex)
 			if !_is_class_modifier_terminator(next.kind) {
 				method_kind = .Get if at(p, .Get) else .Set
-				bump_any(p)
+				advance_to(p, next)
+			} else {
+				lexer.rewind(&p.lex, lex_cp)
 			}
 		}
 	}
@@ -626,10 +642,13 @@ _parse_ts_class_element :: proc(
 		}
 	}
 	if !is_async && !is_generator && (at(p, .Get) || at(p, .Set)) && !lexer.token_is_escaped(p.cur_tok) {
-		next := peek_token(p)
+		lex_cp := lexer.checkpoint(&p.lex)
+		next := lexer.next_token(&p.lex)
 		if !_is_ts_class_modifier_terminator(next.kind) {
 			method_kind = .Get if at(p, .Get) else .Set
-			bump_any(p)
+			advance_to(p, next)
+		} else {
+			lexer.rewind(&p.lex, lex_cp)
 		}
 	}
 

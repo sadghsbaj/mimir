@@ -2,6 +2,7 @@
 #+private
 package parser
 
+import "base:intrinsics"
 import "core:strconv"
 import "mimir:ast"
 import "mimir:diag"
@@ -380,7 +381,7 @@ _parse_ts_interface_body :: proc(p: ^Parser) -> ^ast.Ts_Interface_Body {
 		return alloc_node(p, ast.Ts_Interface_Body{span = end_span(p, start)}, .Ts_Interface_Body)
 	}
 
-	members: Small_Buf(ast.Ts_Signature, 4) = ---
+	members: Small_Buf(ast.Ts_Signature, 8) = ---
 	small_buf_init(&members)
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		before_start := cur_start(p)
@@ -398,9 +399,11 @@ _parse_ts_interface_body :: proc(p: ^Parser) -> ^ast.Ts_Interface_Body {
 	_ = expect_closing(p, .R_Curly, open_span)
 	body_slice := small_buf_finish(p, &members)
 	span := end_span(p, start)
-	for m in body_slice {
-		if m != nil {
-			span = enclose_span(span, ast.ts_signature_span(m))
+	if intrinsics.unlikely(has_any_error(p)) {
+		for m in body_slice {
+			if m != nil {
+				span = enclose_span(span, ast.ts_signature_span(m))
+			}
 		}
 	}
 	return alloc_node(p, ast.Ts_Interface_Body{
@@ -466,9 +469,11 @@ _parse_ts_enum_body :: proc(p: ^Parser) -> ^ast.Ts_Enum_Body {
 	_ = expect_closing(p, .R_Curly, open_span)
 	member_slice := small_buf_finish(p, &members)
 	span := end_span(p, start)
-	for m in member_slice {
-		if m != nil {
-			span = enclose_span(span, m.span)
+	if intrinsics.unlikely(has_any_error(p)) {
+		for m in member_slice {
+			if m != nil {
+				span = enclose_span(span, m.span)
+			}
 		}
 	}
 	return alloc_node(p, ast.Ts_Enum_Body{
@@ -888,14 +893,16 @@ _parse_ts_module_block :: proc(p: ^Parser, in_ns_body: bool) -> ^ast.Ts_Module_B
 	_ = expect_closing(p, .R_Curly, open_span)
 
 	span := end_span(p, start)
-	for d in dirs {
-		if d != nil {
-			span = enclose_span(span, d.span)
+	if intrinsics.unlikely(has_any_error(p)) {
+		for d in dirs {
+			if d != nil {
+				span = enclose_span(span, d.span)
+			}
 		}
-	}
-	for s in stmts {
-		if s != nil {
-			span = enclose_span(span, ast.stmt_span(s))
+		for s in stmts {
+			if s != nil {
+				span = enclose_span(span, ast.stmt_span(s))
+			}
 		}
 	}
 	return alloc_node(p, ast.Ts_Module_Block{

@@ -143,7 +143,7 @@ finish_arrow_function_expr :: proc(
 // Speculatively parse a TypeScript generic arrow function `<T>(...)[: R] => body` (or `async <T>(...)[: R] => body`).
 // Returns (expr, true) on match, or rewinds cleanly and returns (nil, false).
 @(require_results)
-try_parse_generic_arrow_function :: proc(
+try_parse_generic_arrow_function :: #force_no_inline proc(
 	p: ^Parser,
 	start: u32,
 	is_async: bool,
@@ -221,7 +221,7 @@ try_parse_generic_arrow_function :: proc(
 // Speculatively parse a parenthesized TypeScript typed arrow function `(a: T, b?: U)[: R] => body`
 // or `async (a: T)[: R] => body`, memoizing failures in `not_parenthesized_arrow`.
 @(require_results)
-try_parse_ts_typed_arrow_function :: proc(
+try_parse_ts_typed_arrow_function :: #force_no_inline proc(
 	p: ^Parser,
 	start: u32,
 	is_async: bool,
@@ -238,6 +238,51 @@ try_parse_ts_typed_arrow_function :: proc(
 	}
 
 	cp := checkpoint(p)
+	open_span := lexer.token_span(p.cur_tok)
+	bump_any(p) // consume `(`
+	if expr, ok := _try_parse_ts_typed_arrow_after_lparen_impl(p, start, open_span, is_async, pure); ok {
+		return expr, true
+	}
+	p.state.not_parenthesized_arrow[start] = {}
+	rewind(p, cp)
+	return nil, false
+}
+
+// Same as `try_parse_ts_typed_arrow_function` when `(` has already been consumed.
+@(require_results)
+try_parse_ts_typed_arrow_function_after_lparen :: #force_no_inline proc(
+	p: ^Parser,
+	start: u32,
+	open_span: sp.Span,
+	is_async: bool,
+	pure := false,
+) -> (
+	ast.Expr,
+	bool,
+) {
+	if _, not_arrow := p.state.not_parenthesized_arrow[start]; not_arrow {
+		return nil, false
+	}
+	cp := checkpoint(p)
+	if expr, ok := _try_parse_ts_typed_arrow_after_lparen_impl(p, start, open_span, is_async, pure); ok {
+		return expr, true
+	}
+	p.state.not_parenthesized_arrow[start] = {}
+	rewind(p, cp)
+	return nil, false
+}
+
+@(private = "file", require_results)
+_try_parse_ts_typed_arrow_after_lparen_impl :: proc(
+	p: ^Parser,
+	start: u32,
+	open_span: sp.Span,
+	is_async: bool,
+	pure: bool,
+) -> (
+	ast.Expr,
+	bool,
+) {
 	param_add := Context{.In}
 	param_rem := Context{.Yield, .Decorator, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type}
 	if is_async {
@@ -246,12 +291,10 @@ try_parse_ts_typed_arrow_function :: proc(
 		param_rem += {.Await, .Disallow_Await_Expr}
 	}
 	prev_ctx := ctx_with(p, param_add, param_rem)
-	this_param, params := parse_formal_parameters_with_this(p, .Arrow_Formal, false)
+	this_param, params := parse_formal_parameters_with_this_after_lparen(p, open_span.start, open_span, .Arrow_Formal, false)
 	ctx_restore(p, prev_ctx)
 
 	if has_fatal_error(p) {
-		p.state.not_parenthesized_arrow[start] = {}
-		rewind(p, cp)
 		return nil, false
 	}
 
@@ -261,8 +304,6 @@ try_parse_ts_typed_arrow_function :: proc(
 	}
 
 	if has_fatal_error(p) || !at(p, .Arrow) || lexer.token_is_on_new_line(p.cur_tok) {
-		p.state.not_parenthesized_arrow[start] = {}
-		rewind(p, cp)
 		return nil, false
 	}
 

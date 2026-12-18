@@ -203,11 +203,12 @@ _rewind_to_statement :: proc(
 	b := &p.module_builder
 	b.record.has_module_syntax = false
 	b.record.has_ts_export_assignment = false
+	b.has_module_req_export = false
 	clear(&b.record.requested_modules)
 	clear(&b.record.import_entries)
 	clear(&b.record.exported_bindings)
 	clear(&b.export_entries)
-	clear(&b.exported_bindings_duplicated)
+	clear(&b.skipped_exported_bindings)
 	clear(&b.skipped_default_exports)
 	if len(b.record.ts_import_equals) > cp.ts_import_equals_len {
 		resize(&b.record.ts_import_equals, cp.ts_import_equals_len)

@@ -121,6 +121,26 @@ advance :: #force_inline proc(p: ^Parser) {
 	p.cur_tok = lexer.next_token(&p.lex)
 }
 
+// Commit a speculatively lexed next token as the current token without re-lexing.
+advance_to :: #force_inline proc "contextless" (p: ^Parser, next_tok: lexer.Token) {
+	p.prev_token_end = p.cur_tok.end
+	p.cur_tok = next_tok
+}
+
+// Speculatively lex the next token; if its kind matches `expected_next`, commit it and return true.
+// Otherwise rewind the lexer cleanly and return false.
+@(require_results)
+eat_if_next :: #force_inline proc(p: ^Parser, expected_next: lexer.Token_Kind) -> bool {
+	lex_cp := lexer.checkpoint(&p.lex)
+	next := lexer.next_token(&p.lex)
+	if next.kind == expected_next {
+		advance_to(p, next)
+		return true
+	}
+	lexer.rewind(&p.lex, lex_cp)
+	return false
+}
+
 // Consume current token if it matches `kind`; return true iff consumed.
 // Rejects Unicode-escaped tokens when `kind` is a keyword.
 @(require_results)

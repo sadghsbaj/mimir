@@ -105,12 +105,12 @@ next_id :: #force_inline proc "contextless" (p: ^Parser) -> syntax.Node_Id {
 // Allocate an AST node in p.a, assign a dense Node_Id, record kind in present_kinds,
 // and initialize all semantic ID fields (scope_id/symbol_id/reference_id/label_id/class_id) to *_ID_NONE.
 @(require_results)
-alloc_node :: #force_inline proc(p: ^Parser, val: $T, kind: ast.Ast_Kind) -> ^T {
-	node, _ := arena.alloc(p.a, T)
+alloc_node :: #force_inline proc(p: ^Parser, val: $T, $KIND: ast.Ast_Kind) -> ^T {
+	node, _ := arena.alloc_uninit(p.a, T)
 	if intrinsics.likely(node != nil) {
 		node^ = val
 		node.id = next_id(p)
-		p.present_kinds += {kind}
+		p.present_kinds += {KIND}
 		when T == ast.Program {
 			node.scope_id = syntax.SCOPE_ID_NONE
 		} else when T == ast.Ident_Ref {
@@ -156,8 +156,43 @@ alloc_slice_from_buf :: #force_inline proc(p: ^Parser, items: []$T) -> []T {
 	if len(items) == 0 {
 		return nil
 	}
-	out, _ := arena.alloc_slice_clone(p.a, items)
+	out, _ := arena.alloc_slice_clone_fast(p.a, items)
 	return out
+}
+
+// Fast check for whether any parse diagnostic has been recorded (or bag is absent) —
+// used to skip O(N) post-parse slice span re-enclosing loops on error-free parses.
+@(require_results)
+has_any_error :: #force_inline proc "contextless" (p: ^Parser) -> bool {
+	return p.fatal_error_set || p.bag == nil || len(p.bag.items) != p.initial_diag_len
+}
+
+// Fixed-arity inline span enclosing helpers (zero variadic stack array or loop overhead).
+@(require_results)
+span_enclosing_1 :: #force_inline proc "contextless" (base, a: sp.Span) -> sp.Span {
+	return enclose_span(base, a)
+}
+
+@(require_results)
+span_enclosing_2 :: #force_inline proc "contextless" (base, a, b: sp.Span) -> sp.Span {
+	return enclose_span(enclose_span(base, a), b)
+}
+
+@(require_results)
+span_enclosing_3 :: #force_inline proc "contextless" (base, a, b, c: sp.Span) -> sp.Span {
+	return enclose_span(enclose_span(enclose_span(base, a), b), c)
+}
+
+@(require_results)
+span_enclosing_4 :: #force_inline proc "contextless" (base, a, b, c, d: sp.Span) -> sp.Span {
+	return enclose_span(enclose_span(enclose_span(enclose_span(base, a), b), c), d)
+}
+
+span_enclosing :: proc {
+	span_enclosing_1,
+	span_enclosing_2,
+	span_enclosing_3,
+	span_enclosing_4,
 }
 
 // Convert collected lexer Trivia_Comments into arena-allocated []ast.Comment and update Program_Flags.

@@ -11,7 +11,7 @@ import sp "mimir:span"
 // Records CoverInitializedName (`{ c = 2 }`) and trailing comma after spread (`{ ...s, }`) in p.state
 // for deferred destructuring / cover-grammar validation.
 @(require_results)
-parse_object_expression :: proc(p: ^Parser) -> ^ast.Object_Expr {
+parse_object_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Object_Expr {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if !enter_depth(p) {
@@ -160,9 +160,10 @@ _parse_object_property :: proc(p: ^Parser) -> ast.Object_Property_Kind {
 
 	// Async method / async generator method: `async foo() {}` or `async *foo() {}`
 	if at(p, .Async) && !lexer.token_is_escaped(p.cur_tok) {
-		next := peek_token(p)
+		lex_cp := lexer.checkpoint(&p.lex)
+		next := lexer.next_token(&p.lex)
 		if !lexer.token_is_on_new_line(next) && (next.kind == .Star || _is_property_key_start(next.kind)) {
-			bump_any(p) // consume `async`
+			advance_to(p, next)
 			is_gen := eat(p, .Star)
 			key, computed := parse_property_key(p)
 			_reject_private_key_in_object(p, key, computed)
@@ -183,14 +184,16 @@ _parse_object_property :: proc(p: ^Parser) -> ast.Object_Property_Kind {
 				.Object_Method_Property,
 			)
 		}
+		lexer.rewind(&p.lex, lex_cp)
 	}
 
 	// Getter / Setter method: `get foo() {}`, `set foo(v) {}` (line terminator allowed after get/set).
 	if (at(p, .Get) || at(p, .Set)) && !lexer.token_is_escaped(p.cur_tok) {
-		next := peek_token(p)
+		lex_cp := lexer.checkpoint(&p.lex)
+		next := lexer.next_token(&p.lex)
 		if _is_property_key_start(next.kind) {
 			is_get := at(p, .Get)
-			bump_any(p) // consume `get`/`set`
+			advance_to(p, next)
 			key, computed := parse_property_key(p)
 			_reject_private_key_in_object(p, key, computed)
 			fn := parse_method(p, false, false, is_get, !is_get)
@@ -210,6 +213,7 @@ _parse_object_property :: proc(p: ^Parser) -> ast.Object_Property_Kind {
 				.Object_Method_Property,
 			)
 		}
+		lexer.rewind(&p.lex, lex_cp)
 	}
 
 	key_tok := p.cur_tok

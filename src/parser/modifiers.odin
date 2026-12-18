@@ -187,12 +187,14 @@ modifier_span :: #force_inline proc "contextless" (m: Modifier) -> sp.Span {
 
 @(require_results)
 modifiers_empty :: #force_inline proc "contextless" () -> Modifiers {
-	return {}
+	m: Modifiers = ---
+	m.kinds = {}
+	return m
 }
 
 @(require_results)
 modifiers_single :: #force_inline proc "contextless" (kind: Modifier_Kind, start: u32) -> Modifiers {
-	m: Modifiers
+	m: Modifiers = ---
 	m.kinds = {kind}
 	m.offsets[kind] = start
 	return m
@@ -283,12 +285,17 @@ is_modifier_token_kind :: #force_inline proc "contextless" (k: lexer.Token_Kind)
 
 // Parse modifiers preceding a declaration statement (`declare`, `abstract`, `async`, etc.; never consumes `const`).
 @(require_results)
-eat_modifiers_before_declaration :: proc(p: ^Parser) -> Modifiers {
+eat_modifiers_before_declaration :: #force_inline proc(p: ^Parser) -> Modifiers {
 	k := cur_kind(p)
 	if !is_modifier_token_kind(k) || k == .Const {
-		return {}
+		return modifiers_empty()
 	}
-	mods: Modifiers
+	return _eat_modifiers_before_declaration_slow(p)
+}
+
+@(private = "file", require_results)
+_eat_modifiers_before_declaration_slow :: #force_no_inline proc(p: ^Parser) -> Modifiers {
+	mods := modifiers_empty()
 	for {
 		mod, ok := _eat_modifier_before_declaration(p)
 		if !ok {
@@ -302,15 +309,24 @@ eat_modifiers_before_declaration :: proc(p: ^Parser) -> Modifiers {
 
 // Parse modifiers preceding a class member, parameter, or type parameter.
 @(require_results)
-parse_modifiers :: proc(
+parse_modifiers :: #force_inline proc(
 	p: ^Parser,
 	permit_const_as_modifier: bool,
 	stop_on_start_of_class_static_block: bool,
 ) -> Modifiers {
 	if !is_modifier_token_kind(cur_kind(p)) {
-		return {}
+		return modifiers_empty()
 	}
-	mods: Modifiers
+	return _parse_modifiers_slow(p, permit_const_as_modifier, stop_on_start_of_class_static_block)
+}
+
+@(private = "file", require_results)
+_parse_modifiers_slow :: #force_no_inline proc(
+	p: ^Parser,
+	permit_const_as_modifier: bool,
+	stop_on_start_of_class_static_block: bool,
+) -> Modifiers {
+	mods := modifiers_empty()
 	for {
 		mod, ok := _try_parse_modifier(
 			p,
@@ -329,7 +345,7 @@ parse_modifiers :: proc(
 
 // Consume a single contextual modifier keyword (e.g. `get`, `set`, `readonly`) if followed by a valid target.
 @(require_results)
-parse_contextual_modifier :: proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+parse_contextual_modifier :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
 	if !at(p, kind) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
@@ -364,15 +380,17 @@ _eat_modifier_before_declaration :: proc(p: ^Parser) -> (Modifier, bool) {
 		return {}, false
 	}
 	start := cur_start(p)
-	next := peek_token(p)
+	lex_cp := lexer.checkpoint(&p.lex)
+	next := lexer.next_token(&p.lex)
 	can_follow := _can_follow_modifier(next.kind)
 	if k != .Accessor && k != .Static {
 		can_follow = can_follow && !lexer.token_is_on_new_line(next)
 	}
 	if !can_follow {
+		lexer.rewind(&p.lex, lex_cp)
 		return {}, false
 	}
-	bump_any(p)
+	advance_to(p, next)
 	return Modifier{start = start, kind = mk}, true
 }
 
@@ -400,11 +418,13 @@ _try_parse_modifier :: proc(
 		if !permit_const_as_modifier {
 			return {}, false
 		}
-		next := peek_token(p)
+		lex_cp := lexer.checkpoint(&p.lex)
+		next := lexer.next_token(&p.lex)
 		if lexer.token_is_on_new_line(next) || !_can_follow_modifier(next.kind) {
+			lexer.rewind(&p.lex, lex_cp)
 			return {}, false
 		}
-		bump_any(p)
+		advance_to(p, next)
 		return Modifier{start = start, kind = mk}, true
 
 	case .Static:
@@ -412,13 +432,15 @@ _try_parse_modifier :: proc(
 			return {}, false
 		}
 		after_js_accessor := !is_ts(p) && (.Accessor in seen)
-		next := peek_token(p)
+		lex_cp := lexer.checkpoint(&p.lex)
+		next := lexer.next_token(&p.lex)
 		if (stop_on_start_of_class_static_block && next.kind == .L_Curly) ||
 			(after_js_accessor && lexer.token_is_on_new_line(next)) ||
 			!_can_follow_modifier(next.kind) {
+			lexer.rewind(&p.lex, lex_cp)
 			return {}, false
 		}
-		bump_any(p)
+		advance_to(p, next)
 		return Modifier{start = start, kind = mk}, true
 
 	case .Declare, .Private, .Protected, .Public, .Readonly, .Abstract, .Override, .Async, .In, .Out, .Default, .Accessor, .Export:
@@ -433,18 +455,21 @@ _try_parse_modifier :: proc(
 @(private = "file", require_results)
 _eat_if_next_can_follow_modifier :: proc(p: ^Parser) -> bool {
 	k := cur_kind(p)
-	next := peek_token(p)
+	lex_cp := lexer.checkpoint(&p.lex)
+	next := lexer.next_token(&p.lex)
 	if k == .Get || k == .Set {
 		if !_can_follow_get_or_set_keyword(next.kind) {
+			lexer.rewind(&p.lex, lex_cp)
 			return false
 		}
-		bump_any(p)
+		advance_to(p, next)
 		return true
 	}
 	if lexer.token_is_on_new_line(next) || !_can_follow_modifier(next.kind) {
+		lexer.rewind(&p.lex, lex_cp)
 		return false
 	}
-	bump_any(p)
+	advance_to(p, next)
 	return true
 }
 

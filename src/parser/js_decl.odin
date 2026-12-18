@@ -2,6 +2,7 @@
 #+private
 package parser
 
+import "base:intrinsics"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:ecmascript"
@@ -45,23 +46,23 @@ is_using_declaration :: proc(p: ^Parser) -> bool {
 	return is_binding_identifier(p, next.kind) || next.kind == .L_Curly
 }
 
-// Return true iff current `.Await` token initiates an `await using` declaration (2-token lookahead under one checkpoint).
+// Return true iff current `.Await` token initiates an `await using` declaration (2-token lexer-only lookahead).
 @(require_results)
 is_await_using_declaration :: proc(p: ^Parser) -> bool {
 	if !at(p, .Await) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
-	cp := checkpoint(p)
-	bump_any(p) // consume `await`
+	lex_cp := lexer.checkpoint(&p.lex)
+	t1 := lexer.next_token(&p.lex)
 	ok := false
-	if at(p, .Using) && !lexer.token_is_escaped(p.cur_tok) && !lexer.token_is_on_new_line(p.cur_tok) {
-		next := peek_token(p)
-		if !lexer.token_is_on_new_line(next) &&
-			(is_binding_identifier(p, next.kind) || next.kind == .L_Curly) {
+	if t1.kind == .Using && !lexer.token_is_escaped(t1) && !lexer.token_is_on_new_line(t1) {
+		t2 := lexer.next_token(&p.lex)
+		if !lexer.token_is_on_new_line(t2) &&
+			(is_binding_identifier(p, t2.kind) || t2.kind == .L_Curly) {
 			ok = true
 		}
 	}
-	rewind(p, cp)
+	lexer.rewind(&p.lex, lex_cp)
 	return ok
 }
 
@@ -164,7 +165,18 @@ parse_variable_declaration :: proc(
 	} else {
 		bump_any(p) // `.Var` / `.Let` / `.Const` / `.Using`
 	}
+	return parse_variable_declaration_after_keyword(p, kind, is_for, is_declare, start)
+}
 
+// Same as `parse_variable_declaration` after the leading keyword (`var`/`let`/`const`/`using`/`await using`) has been consumed.
+@(require_results)
+parse_variable_declaration_after_keyword :: proc(
+	p: ^Parser,
+	kind: ast.Variable_Decl_Kind,
+	is_for: bool,
+	is_declare: bool,
+	start: u32,
+) -> ^ast.Variable_Declaration {
 	ts := is_ts(p)
 	ambient := is_declare || ctx_has_ambient(p.ctx)
 	if ts && ambient && (kind == .Using || kind == .Await_Using) {
@@ -176,104 +188,24 @@ parse_variable_declaration :: proc(
 		)
 	}
 
-	decls: Small_Buf(^ast.Variable_Declarator, 4) = ---
-	small_buf_init(&decls)
 	needs_init_by_kind := kind == .Const || kind == .Using || kind == .Await_Using
-
-	for !has_fatal_error(p) {
-		d_start := cur_start(p)
-		binding := parse_binding_pattern(p)
-
-		if kind != .Var {
-			ecmascript.bound_names_of_pattern(binding, _check_lexical_let_binding, p)
-		}
-
-		if kind == .Using || kind == .Await_Using {
-			if _, is_ident := binding.(^ast.Binding_Ident); !is_ident {
-				_ = error_at(
-					p,
-					diag.DIAG_P_INVALID_USING_DECL,
-					ast.pattern_span(binding),
-					"using_destructuring_forbidden",
-					expected = "identifier",
-				)
-			}
-		}
-
-		definite := false
-		type_ann: ^ast.Ts_Type_Annotation
-		if ts {
-			if !is_for && at(p, .Bang) {
-				bang_span := lexer.token_span(p.cur_tok)
-				bump_any(p)
-				definite = true
-				if ambient {
-					_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, bang_span, "definite_in_ambient_context")
-				} else if _, is_ident := binding.(^ast.Binding_Ident); !is_ident {
-					_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, bang_span, "definite_on_destructuring")
-				}
-			}
-			type_ann = parse_ts_type_annotation(p)
-			if definite && type_ann == nil {
-				_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, ast.pattern_span(binding), "definite_requires_type_annotation")
-			}
-		}
-
-		init: ast.Expr
-		if eat(p, .Eq) {
-			init = parse_assignment_expression_or_higher(p)
-			if ts {
-				if definite {
-					_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, ast.expr_span(init), "definite_with_initializer")
-				}
-				if ambient && (kind != .Const || type_ann != nil) {
-					_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, ast.expr_span(init), "initializer_in_ambient_context")
-				}
-			}
-		} else if !is_for && !(ts && ambient) {
-			is_destructuring := false
-			#partial switch _ in binding {
-			case ^ast.Object_Pattern, ^ast.Array_Pattern:
-				is_destructuring = true
-			}
-			if needs_init_by_kind || is_destructuring {
-				_ = error_at(
-					p,
-					diag.DIAG_P_MISSING_INITIALIZER,
-					ast.pattern_span(binding),
-					"missing_initializer",
-					expected = "=",
-				)
-			}
-		}
-
-		d_span := enclose_span(end_span(p, d_start), ast.pattern_span(binding))
-		if type_ann != nil {
-			d_span = enclose_span(d_span, type_ann.span)
-		}
-		if init != nil {
-			d_span = enclose_span(d_span, ast.expr_span(init))
-		}
-		declarator := alloc_node(p, ast.Variable_Declarator{
-			span            = d_span,
-			kind            = kind,
-			definite        = definite,
-			binding         = binding,
-			type_annotation = type_ann,
-			init            = init,
-		}, .Variable_Declarator)
-		small_buf_push(&decls, declarator, p.alloc)
-
-		if !eat(p, .Comma) {
-			break
+	decl_slice: []^ast.Variable_Declarator
+	if intrinsics.likely(!has_fatal_error(p)) {
+		first := _parse_variable_declarator(p, kind, is_for, ts, ambient, needs_init_by_kind)
+		if !has_fatal_error(p) && eat(p, .Comma) {
+			decl_slice = _parse_remaining_variable_declarators(p, first, kind, is_for, ts, ambient, needs_init_by_kind)
+		} else {
+			single := [1]^ast.Variable_Declarator{first}
+			decl_slice = alloc_slice_from_buf(p, single[:])
 		}
 	}
 
-	decl_slice := small_buf_finish(p, &decls)
 	span := end_span(p, start)
-	for d in decl_slice {
-		if d != nil {
-			span = enclose_span(span, d.span)
+	if intrinsics.unlikely(has_any_error(p)) {
+		for d in decl_slice {
+			if d != nil {
+				span = enclose_span(span, d.span)
+			}
 		}
 	}
 	return alloc_node(p, ast.Variable_Declaration{
@@ -282,6 +214,128 @@ parse_variable_declaration :: proc(
 		declare      = is_declare,
 		declarations = decl_slice,
 	}, .Variable_Declaration)
+}
+
+@(private = "file", require_results)
+_parse_variable_declarator :: proc(
+	p: ^Parser,
+	kind: ast.Variable_Decl_Kind,
+	is_for: bool,
+	ts: bool,
+	ambient: bool,
+	needs_init_by_kind: bool,
+) -> ^ast.Variable_Declarator {
+	d_start := cur_start(p)
+	binding := parse_binding_pattern(p)
+
+	if kind != .Var {
+		if bi, ok := binding.(^ast.Binding_Ident); ok {
+			if intrinsics.unlikely(bi != nil && bi.name == "let") {
+				_check_lexical_let_binding(bi, p)
+			}
+		} else {
+			ecmascript.bound_names_of_pattern(binding, _check_lexical_let_binding, p)
+		}
+	}
+
+	if kind == .Using || kind == .Await_Using {
+		if _, is_ident := binding.(^ast.Binding_Ident); !is_ident {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_USING_DECL,
+				ast.pattern_span(binding),
+				"using_destructuring_forbidden",
+				expected = "identifier",
+			)
+		}
+	}
+
+	definite := false
+	type_ann: ^ast.Ts_Type_Annotation
+	if ts {
+		if !is_for && at(p, .Bang) {
+			bang_span := lexer.token_span(p.cur_tok)
+			bump_any(p)
+			definite = true
+			if ambient {
+				_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, bang_span, "definite_in_ambient_context")
+			} else if _, is_ident := binding.(^ast.Binding_Ident); !is_ident {
+				_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, bang_span, "definite_on_destructuring")
+			}
+		}
+		type_ann = parse_ts_type_annotation(p)
+		if definite && type_ann == nil {
+			_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, ast.pattern_span(binding), "definite_requires_type_annotation")
+		}
+	}
+
+	init: ast.Expr
+	if eat(p, .Eq) {
+		init = parse_assignment_expression_or_higher(p)
+		if ts {
+			if definite {
+				_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, ast.expr_span(init), "definite_with_initializer")
+			}
+			if ambient && (kind != .Const || type_ann != nil) {
+				_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, ast.expr_span(init), "initializer_in_ambient_context")
+			}
+		}
+	} else if !is_for && !(ts && ambient) {
+		is_destructuring := false
+		#partial switch _ in binding {
+		case ^ast.Object_Pattern, ^ast.Array_Pattern:
+			is_destructuring = true
+		}
+		if needs_init_by_kind || is_destructuring {
+			_ = error_at(
+				p,
+				diag.DIAG_P_MISSING_INITIALIZER,
+				ast.pattern_span(binding),
+				"missing_initializer",
+				expected = "=",
+			)
+		}
+	}
+
+	d_span := enclose_span(end_span(p, d_start), ast.pattern_span(binding))
+	if type_ann != nil {
+		d_span = enclose_span(d_span, type_ann.span)
+	}
+	if init != nil {
+		d_span = enclose_span(d_span, ast.expr_span(init))
+	}
+	return alloc_node(p, ast.Variable_Declarator{
+		span            = d_span,
+		kind            = kind,
+		definite        = definite,
+		binding         = binding,
+		type_annotation = type_ann,
+		init            = init,
+	}, .Variable_Declarator)
+}
+
+@(private = "file", require_results)
+_parse_remaining_variable_declarators :: #force_no_inline proc(
+	p: ^Parser,
+	first: ^ast.Variable_Declarator,
+	kind: ast.Variable_Decl_Kind,
+	is_for: bool,
+	ts: bool,
+	ambient: bool,
+	needs_init_by_kind: bool,
+) -> []^ast.Variable_Declarator {
+	decls: Small_Buf(^ast.Variable_Declarator, 4) = ---
+	small_buf_init(&decls)
+	small_buf_push(&decls, first, p.alloc)
+
+	for !has_fatal_error(p) {
+		declarator := _parse_variable_declarator(p, kind, is_for, ts, ambient, needs_init_by_kind)
+		small_buf_push(&decls, declarator, p.alloc)
+		if !eat(p, .Comma) {
+			break
+		}
+	}
+	return small_buf_finish(p, &decls)
 }
 
 // Parse a declaration following `export` (`var`/`let`/`const`/`function`/`async function`/`class` and TS decls).
@@ -397,20 +451,27 @@ parse_declaration_with_modifiers :: proc(
 	}
 
 	#partial switch k {
-	case .Var, .Let, .Const:
-		if k == .Const && ts && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Enum {
-			bump_any(p) // consume `const`
+	case .Const:
+		kw_tok := p.cur_tok
+		escaped := lexer.token_is_escaped(kw_tok)
+		reject_escaped_keyword(p, kw_tok)
+		bump_any(p) // consume `const`
+		if ts && !escaped && at(p, .Enum) && !lexer.token_is_escaped(p.cur_tok) {
 			return parse_ts_enum_declaration(p, start, mods, true)
 		}
 		if ts {
 			verify_modifiers(p, mods, {.Declare}, "invalid_variable_modifier")
 		}
-		var_kind := ast.Variable_Decl_Kind.Var
-		if k == .Let {
-			var_kind = .Let
-		} else if k == .Const {
-			var_kind = .Const
+		decl := parse_variable_declaration_after_keyword(p, .Const, false, modifiers_contains(mods, .Declare), start)
+		_ = asi(p)
+		decl.span = enclose_span(end_span(p, start), decl.span)
+		return decl
+
+	case .Var, .Let:
+		if ts {
+			verify_modifiers(p, mods, {.Declare}, "invalid_variable_modifier")
 		}
+		var_kind := ast.Variable_Decl_Kind.Let if k == .Let else ast.Variable_Decl_Kind.Var
 		decl := parse_variable_declaration(p, var_kind, false, modifiers_contains(mods, .Declare), start, true)
 		_ = asi(p)
 		decl.span = enclose_span(end_span(p, start), decl.span)

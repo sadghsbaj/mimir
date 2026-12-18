@@ -8,11 +8,23 @@ import "mimir:diag"
 import "mimir:lexer"
 import sp "mimir:span"
 
+@(private = "file", require_results)
+_can_start_ts_arrow_param :: #force_inline proc "contextless" (k: lexer.Token_Kind) -> bool {
+	if lexer.kind_is_identifier(k) {
+		return true
+	}
+	#partial switch k {
+	case .L_Curly, .L_Brack, .Dot3, .This, .At, .Await, .Yield, .Const, .In, .Default, .Export:
+		return true
+	}
+	return false
+}
+
 // Parse CoverParenthesizedExpressionAndArrowParameterList starting at `(`.
 // Disambiguates single-pass into Arrow_Function_Expr (when followed by `=>` on same line)
 // or Paren_Expr / Sequence_Expr (unwrapping Paren_Expr when opts.omit_parens is true).
 @(require_results)
-parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
+parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -> ast.Expr {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if !enter_depth(p) {
@@ -21,11 +33,6 @@ parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
 	defer exit_depth(p)
 
 	ts := is_ts(p)
-	ts_cp: Parser_Checkpoint
-	if ts {
-		ts_cp = checkpoint(p)
-	}
-
 	bump_any(p) // consume `(`
 
 	// Fast path for `()`.
@@ -69,6 +76,13 @@ parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
 		return make_invalid_expr(p, err_span, idx)
 	}
 
+	have_ts_cp := false
+	ts_cp: Parser_Checkpoint = ---
+	if ts && _can_start_ts_arrow_param(cur_kind(p)) {
+		ts_cp = checkpoint(p)
+		have_ts_cp = true
+	}
+
 	base := len(p.state.cover_elements)
 	p.state.cover_depth += 1
 
@@ -78,7 +92,7 @@ parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
 
 	// In TypeScript, if cover parsing hit a parameter-only construct (`(a: T)`, `(a?: T)`, `(...a: T[])`, `({x}: T)`, `(this: T)`),
 	// rewind and try parsing as a typed arrow function.
-	if ts && (!at(p, .R_Paren) || has_fatal_error(p)) {
+	if have_ts_cp && (!at(p, .R_Paren) || has_fatal_error(p)) {
 		if _, not_arrow := p.state.not_parenthesized_arrow[start]; !not_arrow {
 			resize(&p.state.cover_elements, base)
 			p.state.cover_depth -= 1
@@ -86,11 +100,10 @@ parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
 				clear(&p.state.cover_parenthesized)
 			}
 			rewind(p, ts_cp)
-			if arrow, ok := try_parse_ts_typed_arrow_function(p, start, false, pure); ok {
+			if arrow, ok := try_parse_ts_typed_arrow_function_after_lparen(p, start, open_span, false, pure); ok {
 				return arrow
 			}
 			// Not a typed arrow; fall through and re-parse once as normal parenthesized expression for real error reporting.
-			bump_any(p) // consume `(`
 			base = len(p.state.cover_elements)
 			p.state.cover_depth += 1
 			prev_ctx = ctx_with(p, {.In}, {.Decorator})
@@ -267,7 +280,7 @@ parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
 // Parse CoverCallExpressionAndAsyncArrowHead after `async` has been consumed and cur_tok is `(`.
 // Returns (expr, is_arrow=true) for `async (...) => ...`, or (Call_Expr, is_arrow=false) for `async(...)`.
 @(require_results)
-parse_cover_async_call_or_arrow :: proc(
+parse_cover_async_call_or_arrow :: #force_no_inline proc(
 	p: ^Parser,
 	start: u32,
 	async_span: sp.Span,

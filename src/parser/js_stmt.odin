@@ -2,6 +2,7 @@
 #+private
 package parser
 
+import "base:intrinsics"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
@@ -173,9 +174,12 @@ parse_statement :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 	case .Var:
 		return parse_variable_statement(p, stmt_ctx)
 	case .Const:
-		if is_ts(p) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Enum {
-			start := cur_start(p)
-			bump_any(p) // consume `const`
+		start := cur_start(p)
+		kw_tok := p.cur_tok
+		escaped := lexer.token_is_escaped(kw_tok)
+		reject_escaped_keyword(p, kw_tok)
+		bump_any(p) // consume `const`
+		if is_ts(p) && !escaped && at(p, .Enum) && !lexer.token_is_escaped(p.cur_tok) {
 			empty := modifiers_empty()
 			decl := parse_ts_enum_declaration(p, start, &empty, true)
 			if stmt_ctx_is_single_statement(stmt_ctx) {
@@ -183,7 +187,19 @@ parse_statement :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 			}
 			return decl
 		}
-		return parse_variable_statement(p, stmt_ctx)
+		if stmt_ctx_is_single_statement(stmt_ctx) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DECL_CONTEXT,
+				lexer.token_span(kw_tok),
+				"lexical_decl_in_single_stmt",
+				hint = "wrap_in_block",
+			)
+		}
+		decl := parse_variable_declaration_after_keyword(p, .Const, false, false, start)
+		_ = asi(p)
+		decl.span = enclose_span(end_span(p, decl.span.start), decl.span)
+		return decl
 	case .Let:
 		if is_let_declaration(p, stmt_ctx) {
 			return parse_variable_statement(p, stmt_ctx)
@@ -410,7 +426,10 @@ parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
 
 	_ = expect_closing(p, .R_Curly, open_span)
 	body := small_buf_finish(p, &stmts)
-	span := _enclose_stmt_slice(end_span(p, start), body)
+	span := end_span(p, start)
+	if intrinsics.unlikely(has_any_error(p)) {
+		span = _enclose_stmt_slice(span, body)
+	}
 	return alloc_node(p, ast.Block_Stmt{
 		span = span,
 		body = body,
@@ -492,7 +511,7 @@ _parse_function_declaration_stmt :: proc(
 }
 
 @(private = "file", require_results)
-_parse_if_statement :: proc(p: ^Parser) -> ^ast.If_Stmt {
+_parse_if_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.If_Stmt {
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.If`
@@ -524,7 +543,7 @@ _parse_if_statement :: proc(p: ^Parser) -> ^ast.If_Stmt {
 }
 
 @(private = "file", require_results)
-_parse_do_while_statement :: proc(p: ^Parser) -> ^ast.Do_While_Stmt {
+_parse_do_while_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Do_While_Stmt {
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Do`
@@ -551,7 +570,7 @@ _parse_do_while_statement :: proc(p: ^Parser) -> ^ast.Do_While_Stmt {
 }
 
 @(private = "file", require_results)
-_parse_while_statement :: proc(p: ^Parser) -> ^ast.While_Stmt {
+_parse_while_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.While_Stmt {
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.While`
@@ -574,7 +593,7 @@ _parse_while_statement :: proc(p: ^Parser) -> ^ast.While_Stmt {
 }
 
 @(private = "file", require_results)
-_parse_for_statement :: proc(p: ^Parser) -> ast.Stmt {
+_parse_for_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.For`
@@ -887,21 +906,21 @@ _is_for_using_declaration :: proc(p: ^Parser) -> bool {
 	if !at(p, .Using) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
-	cp := checkpoint(p)
-	bump_any(p) // consume `using`
+	lex_cp := lexer.checkpoint(&p.lex)
+	t1 := lexer.next_token(&p.lex)
 	ok := false
-	if !lexer.token_is_on_new_line(p.cur_tok) &&
-		(is_binding_identifier(p, p.cur_tok.kind) || p.cur_tok.kind == .L_Curly) {
-		if p.cur_tok.kind == .Of {
-			next := peek_token(p)
+	if !lexer.token_is_on_new_line(t1) &&
+		(is_binding_identifier(p, t1.kind) || t1.kind == .L_Curly) {
+		if t1.kind == .Of {
+			t2 := lexer.next_token(&p.lex)
 			// `for (using of of xs)` and `for (using of = 1;;)` are `using` decls;
 			// `for (using of xs)` is an identifier `using` in a `for..of` loop.
-			ok = next.kind == .Of || next.kind == .Eq
+			ok = t2.kind == .Of || t2.kind == .Eq
 		} else {
 			ok = true
 		}
 	}
-	rewind(p, cp)
+	lexer.rewind(&p.lex, lex_cp)
 	return ok
 }
 
@@ -1081,7 +1100,7 @@ _parse_throw_statement :: proc(p: ^Parser) -> ^ast.Throw_Stmt {
 }
 
 @(private = "file", require_results)
-_parse_with_statement :: proc(p: ^Parser) -> ^ast.With_Stmt {
+_parse_with_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.With_Stmt {
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.With`
@@ -1104,7 +1123,7 @@ _parse_with_statement :: proc(p: ^Parser) -> ^ast.With_Stmt {
 }
 
 @(private = "file", require_results)
-_parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
+_parse_switch_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Switch_Stmt {
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Switch`
@@ -1202,7 +1221,10 @@ _parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
 		}
 
 		cons_slice := small_buf_finish(p, &consequent)
-		case_span := _enclose_stmt_slice(end_span(p, case_start), cons_slice)
+		case_span := end_span(p, case_start)
+		if intrinsics.unlikely(has_any_error(p)) {
+			case_span = _enclose_stmt_slice(case_span, cons_slice)
+		}
 		if test != nil {
 			case_span = enclose_span(case_span, ast.expr_span(test))
 		}
@@ -1217,9 +1239,11 @@ _parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
 	_ = expect_closing(p, .R_Curly, open_brace)
 	case_slice := small_buf_finish(p, &cases)
 	span := enclose_span(end_span(p, start), ast.expr_span(discriminant))
-	for sc in case_slice {
-		if sc != nil {
-			span = enclose_span(span, sc.span)
+	if intrinsics.unlikely(has_any_error(p)) {
+		for sc in case_slice {
+			if sc != nil {
+				span = enclose_span(span, sc.span)
+			}
 		}
 	}
 	return alloc_node(p, ast.Switch_Stmt{
@@ -1230,7 +1254,7 @@ _parse_switch_statement :: proc(p: ^Parser) -> ^ast.Switch_Stmt {
 }
 
 @(private = "file", require_results)
-_parse_try_statement :: proc(p: ^Parser) -> ^ast.Try_Stmt {
+_parse_try_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Try_Stmt {
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Try`
@@ -1368,7 +1392,7 @@ _enclose_stmt_slice :: proc "contextless" (base: sp.Span, stmts: []ast.Stmt) -> 
 // Guarantee forward progress in statement loops (prevents infinite loops on malformed input).
 // Returns true iff the enclosing statement loop should terminate immediately.
 @(require_results)
-check_no_progress :: proc(
+check_no_progress :: #force_inline proc(
 	p: ^Parser,
 	before_start: u32,
 	before_kind: lexer.Token_Kind,
@@ -1376,9 +1400,21 @@ check_no_progress :: proc(
 	stop_at_r_curly: bool,
 	stmts: ^Small_Buf(ast.Stmt, $N),
 ) -> bool {
-	if cur_start(p) != before_start || cur_kind(p) != before_kind {
+	if intrinsics.likely(cur_start(p) != before_start || cur_kind(p) != before_kind) {
 		return false
 	}
+	return _check_no_progress_slow(p, before_start, before_kind, before_diag_len, stop_at_r_curly, stmts)
+}
+
+@(private = "file", require_results)
+_check_no_progress_slow :: #force_no_inline proc(
+	p: ^Parser,
+	before_start: u32,
+	before_kind: lexer.Token_Kind,
+	before_diag_len: int,
+	stop_at_r_curly: bool,
+	stmts: ^Small_Buf(ast.Stmt, $N),
+) -> bool {
 	if at(p, .Eof) || at(p, .Host_Stop) || has_fatal_error(p) {
 		return true
 	}

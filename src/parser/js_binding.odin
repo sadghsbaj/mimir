@@ -382,6 +382,22 @@ parse_formal_parameters_with_this :: proc(
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Paren)
+	return parse_formal_parameters_with_this_after_lparen(p, start, open_span, kind, allow_param_props, allow_param_decs)
+}
+
+// Same as `parse_formal_parameters_with_this` when `(` has already been consumed.
+@(require_results)
+parse_formal_parameters_with_this_after_lparen :: proc(
+	p: ^Parser,
+	start: u32,
+	open_span: sp.Span,
+	kind: ast.Formal_Param_Kind,
+	allow_param_props: bool,
+	allow_param_decs := false,
+) -> (
+	this_param: ^ast.Ts_This_Parameter,
+	params: ^ast.Formal_Parameters,
+) {
 
 	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
 	defer ctx_restore(p, prev_ctx)

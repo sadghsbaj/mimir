@@ -2,6 +2,7 @@
 #+private
 package parser
 
+import "base:intrinsics"
 import "core:mem"
 import "mimir:arena"
 import "mimir:ast"
@@ -14,11 +15,12 @@ import "mimir:syntax"
 // Accumulates ES module requests, import/export entries, dynamic imports, and import.meta
 // during parsing, then resolves local vs. indirect exports per ECMA-262 ParseModule step 10.
 Module_Record_Builder :: struct {
-	record:                       syntax.Module_Record,
-	export_entries:               [dynamic]syntax.Export_Entry,
-	exported_bindings_duplicated: [dynamic]syntax.Name_Span,
-	skipped_default_exports:      [dynamic]sp.Span,
-	alloc:                        mem.Allocator,
+	record:                    syntax.Module_Record,
+	export_entries:            [dynamic]syntax.Export_Entry,
+	skipped_exported_bindings: [dynamic]syntax.Name_Span,
+	skipped_default_exports:   [dynamic]sp.Span,
+	alloc:                     mem.Allocator,
+	has_module_req_export:     bool,
 }
 
 // Initialize b lazily on alloc with zero eager allocations.
@@ -38,7 +40,7 @@ module_builder_init :: proc "contextless" (b: ^Module_Record_Builder, alloc: mem
 	b.record.import_metas.allocator = alloc
 
 	b.export_entries.allocator = alloc
-	b.exported_bindings_duplicated.allocator = alloc
+	b.skipped_exported_bindings.allocator = alloc
 	b.skipped_default_exports.allocator = alloc
 }
 
@@ -147,12 +149,14 @@ visit_export_all_declaration :: proc(
 	exp_ns: syntax.Name_Span
 	if has_exported {
 		exp_ns = _module_export_name_span(decl.exported)
-		_add_export_binding(b, exp_ns.name, exp_ns.span)
 	}
 
 	if str.js_str_has_lone_surrogate(decl.source.value) {
-		if has_exported && string(exp_ns.name) == "default" {
-			_, _ = append(&b.skipped_default_exports, exp_ns.span)
+		if has_exported {
+			_, _ = append(&b.skipped_exported_bindings, exp_ns)
+			if string(exp_ns.name) == "default" {
+				_, _ = append(&b.skipped_default_exports, exp_ns.span)
+			}
 		}
 		return
 	}
@@ -162,6 +166,8 @@ visit_export_all_declaration :: proc(
 		span = decl.source.span,
 	}
 
+	_ensure_export_entries_cap(b, p)
+	b.has_module_req_export = true
 	_, _ = append(&b.export_entries, syntax.Export_Entry{
 		statement_span = decl.span,
 		span           = decl.span,
@@ -240,6 +246,7 @@ visit_export_default_declaration :: proc(
 		}
 	}
 
+	_ensure_export_entries_cap(b, p)
 	_, _ = append(&b.export_entries, syntax.Export_Entry{
 		statement_span = decl.span,
 		span           = ast.export_default_decl_kind_span(decl.declaration),
@@ -256,7 +263,7 @@ visit_export_default_declaration :: proc(
 	})
 }
 
-// Record an Export_Declaration (`export const/let/var/function/class ...`) using ecmascript.bound_names_of_decl.
+// Record an Export_Declaration (`export const/let/var/function/class ...`) with single-ident fast path.
 visit_export_declaration :: proc(
 	b: ^Module_Record_Builder,
 	p: ^Parser,
@@ -266,6 +273,62 @@ visit_export_declaration :: proc(
 	p.state.has_module_syntax = true
 	if p.opts.skip_module_record || decl == nil {
 		return
+	}
+
+	_ensure_export_entries_cap(b, p)
+
+	#partial switch d in decl.declaration {
+	case ^ast.Variable_Declaration:
+		if d != nil && len(d.declarations) == 1 && d.declarations[0] != nil {
+			if bi, ok := d.declarations[0].binding.(^ast.Binding_Ident); ok && bi != nil {
+				_push_local_export_entry(b, decl.span, d.span, bi, decl.export_kind == .Type || d.declare)
+				return
+			}
+		}
+	case ^ast.Function_Node:
+		if d != nil {
+			if d.name != nil {
+				is_t := decl.export_kind == .Type || .Declare in d.flags || d.kind == .TS_Declare_Function
+				_push_local_export_entry(b, decl.span, d.span, d.name, is_t)
+			}
+			return
+		}
+	case ^ast.Class_Node:
+		if d != nil {
+			if d.name != nil {
+				is_t := decl.export_kind == .Type || .Declare in d.flags
+				_push_local_export_entry(b, decl.span, d.span, d.name, is_t)
+			}
+			return
+		}
+	case ^ast.Ts_Type_Alias_Declaration:
+		if d != nil {
+			if d.name != nil {
+				_push_local_export_entry(b, decl.span, d.span, d.name, true)
+			}
+			return
+		}
+	case ^ast.Ts_Interface_Declaration:
+		if d != nil {
+			if d.name != nil {
+				_push_local_export_entry(b, decl.span, d.span, d.name, true)
+			}
+			return
+		}
+	case ^ast.Ts_Enum_Declaration:
+		if d != nil {
+			if d.name != nil {
+				_push_local_export_entry(b, decl.span, d.span, d.name, decl.export_kind == .Type || d.declare)
+			}
+			return
+		}
+	case ^ast.Ts_Module_Declaration:
+		if d != nil {
+			if bi, ok := d.name.(^ast.Binding_Ident); ok && bi != nil {
+				_push_local_export_entry(b, decl.span, d.span, bi, decl.export_kind == .Type || d.declare)
+				return
+			}
+		}
 	}
 
 	cb_ctx := _Export_Decl_Cb_Ctx{
@@ -289,6 +352,9 @@ visit_export_named_declaration :: proc(
 		return
 	}
 
+	if len(decl.specifiers) > 0 {
+		_ensure_export_entries_cap(b, p)
+	}
 	for spec in decl.specifiers {
 		if spec == nil {
 			continue
@@ -306,7 +372,6 @@ visit_export_named_declaration :: proc(
 			has_module_req = false,
 			is_type        = decl.export_kind == .Type || spec.export_kind == .Type,
 		})
-		_add_export_binding(b, exp_ns.name, exp_ns.span)
 	}
 }
 
@@ -322,20 +387,13 @@ visit_export_from_declaration :: proc(
 		return
 	}
 
-	for spec in decl.specifiers {
-		if spec == nil {
-			continue
-		}
-		exp_ns := _module_export_name_span(spec.exported)
-		_add_export_binding(b, exp_ns.name, exp_ns.span)
-	}
-
 	if decl.source == nil || str.js_str_has_lone_surrogate(decl.source.value) {
 		for spec in decl.specifiers {
 			if spec == nil {
 				continue
 			}
 			exp_ns := _module_export_name_span(spec.exported)
+			_, _ = append(&b.skipped_exported_bindings, exp_ns)
 			if string(exp_ns.name) == "default" {
 				_, _ = append(&b.skipped_default_exports, exp_ns.span)
 			}
@@ -357,6 +415,10 @@ visit_export_from_declaration :: proc(
 		is_import      = false,
 	})
 
+	if len(decl.specifiers) > 0 {
+		_ensure_export_entries_cap(b, p)
+		b.has_module_req_export = true
+	}
 	for spec in decl.specifiers {
 		if spec == nil {
 			continue
@@ -500,12 +562,45 @@ module_builder_build :: proc(
 	b: ^Module_Record_Builder,
 	p: ^Parser,
 ) -> syntax.Module_Record {
+	_populate_exported_bindings(b, p)
 	_resolve_export_entries(b)
-	_emit_module_record_errors(b, p)
+	_emit_default_export_errors(b, p)
 	return b.record
 }
 
 // --- Internal helpers ---
+
+@(private = "file")
+_ensure_export_entries_cap :: #force_inline proc(b: ^Module_Record_Builder, p: ^Parser) {
+	if intrinsics.unlikely(cap(b.export_entries) == 0) {
+		_ = non_zero_reserve(&b.export_entries, clamp(len(p.lex.bytes) / 512, 8, 512))
+	}
+}
+
+@(private = "file")
+_push_local_export_entry :: #force_inline proc(
+	b: ^Module_Record_Builder,
+	statement_span: sp.Span,
+	decl_span: sp.Span,
+	ident: ^ast.Binding_Ident,
+	is_type: bool,
+) {
+	ns := syntax.Name_Span{
+		name = str.JS_String(ident.name),
+		span = ident.span,
+	}
+	_, _ = append(&b.export_entries, syntax.Export_Entry{
+		statement_span = statement_span,
+		span           = decl_span,
+		import_kind    = .Null,
+		export_kind    = .Name,
+		export_name    = ns,
+		local_kind     = .Name,
+		local_name     = ns,
+		has_module_req = false,
+		is_type        = is_type,
+	})
+}
 
 @(private = "file")
 _Export_Decl_Cb_Ctx :: struct {
@@ -518,42 +613,96 @@ _Export_Decl_Cb_Ctx :: struct {
 @(private = "file")
 _export_decl_bound_name_cb :: proc(ident: ^ast.Binding_Ident, user_data: rawptr) {
 	ctx := (^_Export_Decl_Cb_Ctx)(user_data)
-	b := ctx.builder
-	ns := syntax.Name_Span{
-		name = str.JS_String(ident.name),
-		span = ident.span,
-	}
-	_, _ = append(&b.export_entries, syntax.Export_Entry{
-		statement_span = ctx.statement_span,
-		span           = ctx.decl_span,
-		import_kind    = .Null,
-		export_kind    = .Name,
-		export_name    = ns,
-		local_kind     = .Name,
-		local_name     = ns,
-		has_module_req = false,
-		is_type        = ctx.is_type,
-	})
-	_add_export_binding(b, ns.name, ns.span)
+	_push_local_export_entry(ctx.builder, ctx.statement_span, ctx.decl_span, ident, ctx.is_type)
 }
 
 @(private = "file")
-_add_export_binding :: proc(b: ^Module_Record_Builder, name: str.JS_String, span: sp.Span) {
-	key := string(name)
-	if _, exists := b.record.exported_bindings[key]; exists {
-		_, _ = append(&b.exported_bindings_duplicated, syntax.Name_Span{
-			name = name,
-			span = span,
-		})
+_emit_duplicate_named_export :: proc(
+	p: ^Parser,
+	name_str: string,
+	first_span: sp.Span,
+	dup_span: sp.Span,
+) {
+	labels, _ := arena.alloc_slice(p.a, diag.Diag_Label, 1)
+	if len(labels) == 1 {
+		labels[0] = diag.Diag_Label{
+			span      = first_span,
+			source_id = p.sf.id if p.sf != nil else sp.SOURCE_ID_NONE,
+			kind      = .Prev_Decl,
+		}
+	}
+	_ = error_push(p, diag.Diagnostic{
+		span     = dup_span,
+		code     = diag.DIAG_P_DUPLICATE_EXPORT,
+		severity = .Error,
+		tag      = "duplicate_export",
+		found    = name_str,
+		labels   = labels,
+	})
+}
+
+// Populate b.record.exported_bindings in one pre-sized pass (zero rehashes) and emit duplicate named export errors in JS.
+@(private = "file")
+_populate_exported_bindings :: proc(b: ^Module_Record_Builder, p: ^Parser) {
+	total := len(b.export_entries) + len(b.skipped_exported_bindings)
+	if total == 0 {
 		return
 	}
-	b.record.exported_bindings[key] = span
+
+	_ = reserve(&b.record.exported_bindings, total)
+	// TypeScript allows declaration merging of exported symbols (validated in semantic pass).
+	check_dups := !is_ts(p)
+
+	for &ee in b.export_entries {
+		if ee.export_kind != .Name {
+			continue
+		}
+		key := string(ee.export_name.name)
+		_, val_ptr, just_inserted, _ := map_entry(&b.record.exported_bindings, key)
+		if val_ptr == nil {
+			continue
+		}
+		if just_inserted {
+			val_ptr^ = ee.export_name.span
+		} else if check_dups && key != "default" {
+			_emit_duplicate_named_export(p, key, val_ptr^, ee.export_name.span)
+		}
+	}
+
+	if intrinsics.unlikely(len(b.skipped_exported_bindings) > 0) {
+		for sb in b.skipped_exported_bindings {
+			key := string(sb.name)
+			_, val_ptr, just_inserted, _ := map_entry(&b.record.exported_bindings, key)
+			if val_ptr == nil {
+				continue
+			}
+			if just_inserted {
+				val_ptr^ = sb.span
+			} else if check_dups && key != "default" {
+				first_sp := val_ptr^
+				dup_sp := sb.span
+				if dup_sp.start < first_sp.start {
+					val_ptr^ = dup_sp
+					first_sp, dup_sp = dup_sp, first_sp
+				}
+				_emit_duplicate_named_export(p, key, first_sp, dup_sp)
+			}
+		}
+	}
 }
 
 // ECMA-262 ParseModule Step 10: classify export_entries into local, indirect, and star exports.
 @(private = "file")
 _resolve_export_entries :: proc(b: ^Module_Record_Builder) {
-	if len(b.export_entries) == 0 {
+	n := len(b.export_entries)
+	if n == 0 {
+		return
+	}
+
+	// Fast path: no imports and no `export ... from` -> all entries are local exports; steal slice O(1)!
+	if len(b.record.import_entries) == 0 && !b.has_module_req_export {
+		b.record.local_export_entries = b.export_entries
+		b.export_entries = {}
 		return
 	}
 
@@ -570,9 +719,12 @@ _resolve_export_entries :: proc(b: ^Module_Record_Builder) {
 		}
 	}
 
-	for &entry in b.export_entries {
+	// In-place compaction: local exports remain at b.export_entries[0..w], then stolen into local_export_entries.
+	w := 0
+	for i in 0 ..< n {
+		entry := b.export_entries[i]
 		if !entry.has_module_req {
-			if entry.local_kind == .Name {
+			if entry.local_kind == .Name && len(imports) > 0 {
 				ie: syntax.Import_Entry
 				found := false
 				if use_map {
@@ -611,7 +763,10 @@ _resolve_export_entries :: proc(b: ^Module_Record_Builder) {
 					continue
 				}
 			}
-			_, _ = append(&b.record.local_export_entries, entry)
+			if w != i {
+				b.export_entries[w] = entry
+			}
+			w += 1
 			continue
 		}
 
@@ -620,6 +775,12 @@ _resolve_export_entries :: proc(b: ^Module_Record_Builder) {
 		} else {
 			_, _ = append(&b.record.indirect_export_entries, entry)
 		}
+	}
+
+	resize(&b.export_entries, w)
+	if w > 0 {
+		b.record.local_export_entries = b.export_entries
+		b.export_entries = {}
 	}
 }
 
@@ -640,35 +801,10 @@ _find_import_entry :: proc "contextless" (
 }
 
 @(private = "file")
-_emit_module_record_errors :: proc(b: ^Module_Record_Builder, p: ^Parser) {
+_emit_default_export_errors :: proc(b: ^Module_Record_Builder, p: ^Parser) {
 	// TypeScript allows declaration merging of exported symbols (validated in semantic pass).
 	if is_ts(p) {
 		return
-	}
-
-	// Duplicate named exports (excluding "default", checked uniformly below).
-	for dup in b.exported_bindings_duplicated {
-		name_str := string(dup.name)
-		if name_str == "default" {
-			continue
-		}
-		first_span := b.record.exported_bindings[name_str]
-		labels, _ := arena.alloc_slice(p.a, diag.Diag_Label, 1)
-		if len(labels) == 1 {
-			labels[0] = diag.Diag_Label{
-				span      = first_span,
-				source_id = p.sf.id if p.sf != nil else sp.SOURCE_ID_NONE,
-				kind      = .Prev_Decl,
-			}
-		}
-		_ = error_push(p, diag.Diagnostic{
-			span     = dup.span,
-			code     = diag.DIAG_P_DUPLICATE_EXPORT,
-			severity = .Error,
-			tag      = "duplicate_export",
-			found    = name_str,
-			labels   = labels,
-		})
 	}
 
 	// Duplicate default exports across `export default`, `export { x as default }`, and `export * as default`.
