@@ -107,12 +107,13 @@ Value_Flags :: bit_set[Value_Flag; u8]
 // Optional node properties (anchor, tag, or raw scalar text for tagged non-string values).
 // Nil for ~99% of YAML nodes to keep the hot Value layout compact at 32 bytes.
 Node_Props :: struct {
-	anchor:      string,
-	anchor_span: sp.Span,
-	tag:         string, // Resolved tag URI/local tag (e.g. "tag:yaml.org,2002:str", "!local", "!").
-	tag_raw:     string, // Raw tag token as written in source (e.g. "!!str").
-	tag_span:    sp.Span,
-	raw_text:    string, // Decoded scalar text when a non-String value was quoted or had escapes.
+	anchor:       string,
+	anchor_span:  sp.Span,
+	tag:          string, // Resolved tag URI/local tag (e.g. "tag:yaml.org,2002:str", "!local", "!").
+	tag_raw:      string, // Raw tag token as written in source (e.g. "!!str").
+	tag_span:     sp.Span,
+	raw_text:     string, // Decoded scalar text when a non-String value was quoted or had escapes.
+	has_raw_text: bool,   // True iff raw_text was explicitly captured (including empty block scalars).
 }
 
 // Zero-copy pointer graph entry for an `*alias` node.
@@ -159,12 +160,13 @@ Mapping_Entry :: struct {
 
 #assert(size_of(Mapping_Entry) == 72 && align_of(Mapping_Entry) == 8)
 
-// Ordered YAML mapping preserving source-order entries plus an optional open-addressing FNV-1a
+// Ordered YAML mapping preserving source-order entries plus an optional seeded open-addressing
 // lookup index built when the mapping contains >= 16 string keys (last-write-wins).
 Mapping :: struct {
-	entries: []Mapping_Entry,
-	_index:  []u32,
-	span:    sp.Span,
+	entries:    []Mapping_Entry,
+	_index:     []u32,
+	_hash_seed: u64,
+	span:       sp.Span,
 }
 
 // Retained YAML line comment (`# ...`) with full span and content span (excluding `#`).

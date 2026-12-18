@@ -17,11 +17,23 @@ TAG_YAML_STR    :: "tag:yaml.org,2002:str"
 TAG_YAML_SEQ    :: "tag:yaml.org,2002:seq"
 TAG_YAML_MAP    :: "tag:yaml.org,2002:map"
 
+// Threshold at or above which document %TAG handles use an O(1) open-addressing hash index.
+@(private)
+TAG_HANDLE_INDEX_THRESHOLD :: 16
+
 // Document-scoped %TAG handle mapping.
 @(private)
 Tag_Handle_Entry :: struct {
 	handle: string,
 	prefix: string,
+}
+
+// Document-scoped %TAG handle lookup table (optional seeded hash index for large directive sets).
+@(private)
+Tag_Handle_Table :: struct {
+	entries: []Tag_Handle_Entry,
+	index:   []u32,
+	seed:    u64,
 }
 
 // Growable arena-backed byte buffer for scalar decoding (zero context.allocator usage).
@@ -223,14 +235,14 @@ decode_tag_percent :: proc(a: ^arena.Arena, s: string) -> (res: string, valid: b
 }
 
 // Resolve a YAML 1.2.2 tag token using the current document's %TAG handle table.
-// Returns (resolved_tag, found_handle, invalid_percent, oom).
+// Returns (resolved_tag, ok, oom).
 @(private, require_results)
 resolve_tag_uri :: proc(
 	a: ^arena.Arena,
 	handle: string,
 	suffix: string,
 	is_verbatim: bool,
-	handles: []Tag_Handle_Entry,
+	handles: Tag_Handle_Table,
 ) -> (
 	resolved: string,
 	ok: bool,
@@ -246,14 +258,32 @@ resolve_tag_uri :: proc(
 		return "!", true, false
 	}
 
-	// Look up handle in document %TAG directives (latest wins).
+	// Look up handle in document %TAG directives (O(1) hash index when large, else linear scan).
 	prefix := ""
 	found := false
-	for i := len(handles) - 1; i >= 0; i -= 1 {
-		if handles[i].handle == handle {
-			prefix = handles[i].prefix
-			found = true
-			break
+	if len(handles.index) > 0 {
+		mask := u32(len(handles.index) - 1)
+		slot := u32(hash_string_seeded(handle, handles.seed)) & mask
+		for {
+			v := handles.index[slot]
+			if v == 0 {
+				break
+			}
+			entry := handles.entries[v - 1]
+			if entry.handle == handle {
+				prefix = entry.prefix
+				found = true
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	} else {
+		for i := len(handles.entries) - 1; i >= 0; i -= 1 {
+			if handles.entries[i].handle == handle {
+				prefix = handles.entries[i].prefix
+				found = true
+				break
+			}
 		}
 	}
 	if !found {
@@ -523,10 +553,45 @@ parse_core_float :: proc(s: string) -> (val: f64, neg_zero: bool, ok: bool) #no_
 	}
 
 	parsed, parse_ok := strconv.parse_f64(s)
-	if !parse_ok {
+	if !parse_ok && !math.is_inf(parsed, 0) {
 		return 0, false, false
 	}
 	is_nz := neg && parsed == 0.0
+	return parsed, is_nz, true
+}
+
+// Strict base-10 integer fallback for explicit `!!float` tags (`[-+]?[0-9]+`).
+// Rejects `0x`/`0o` prefixes and preserves `-0.0` + `.Negative_Zero` on `!!float -0`.
+@(private, require_results)
+parse_core_float_dec_int :: proc(s: string) -> (val: f64, neg_zero: bool, ok: bool) #no_bounds_check {
+	n := len(s)
+	if n == 0 {
+		return 0, false, false
+	}
+	i := 0
+	neg := false
+	if s[0] == '-' {
+		neg = true
+		i = 1
+	} else if s[0] == '+' {
+		i = 1
+	}
+	if i >= n {
+		return 0, false, false
+	}
+	for j in i ..< n {
+		if s[j] < '0' || s[j] > '9' {
+			return 0, false, false
+		}
+	}
+	parsed, parse_ok := strconv.parse_f64(s)
+	if !parse_ok && !math.is_inf(parsed, 0) {
+		return 0, false, false
+	}
+	is_nz := neg && parsed == 0.0
+	if is_nz {
+		parsed = math.copy_sign(f64(0.0), -1.0)
+	}
 	return parsed, is_nz, true
 }
 
@@ -569,6 +634,7 @@ make_scalar_value :: proc(
 	if tag == TAG_YAML_NULL {
 		if props != nil && (style != .Plain || escaped) {
 			props.raw_text = text
+			props.has_raw_text = true
 		}
 		return Value{
 			props = props,
@@ -582,6 +648,7 @@ make_scalar_value :: proc(
 		if bval, bok := parse_core_bool(text); bok {
 			if props != nil && (style != .Plain || escaped) {
 				props.raw_text = text
+				props.has_raw_text = true
 			}
 			v := Value{
 				props = props,
@@ -598,6 +665,7 @@ make_scalar_value :: proc(
 		if ival, matched, fit := parse_core_int(text); matched && fit {
 			if props != nil && (style != .Plain || escaped) {
 				props.raw_text = text
+				props.has_raw_text = true
 			}
 			v := Value{
 				props = props,
@@ -614,6 +682,7 @@ make_scalar_value :: proc(
 		if fval, is_nz, fok := parse_core_float(text); fok {
 			if props != nil && (style != .Plain || escaped) {
 				props.raw_text = text
+				props.has_raw_text = true
 			}
 			f := base_flags
 			if is_nz {
@@ -629,25 +698,32 @@ make_scalar_value :: proc(
 			v.payload.float_val = fval
 			return v
 		}
-		// !!float "42" is also a valid float representation.
-		if ival, matched, fit := parse_core_int(text); matched && fit {
+		// !!float "42" / !!float -0 (strict base-10 integer representation only; rejects 0x/0o).
+		if fval, is_nz, fok := parse_core_float_dec_int(text); fok {
 			if props != nil && (style != .Plain || escaped) {
 				props.raw_text = text
+				props.has_raw_text = true
+			}
+			f := base_flags
+			if is_nz {
+				f += {.Negative_Zero}
 			}
 			v := Value{
 				props = props,
 				span  = span,
 				kind  = .Float,
 				style = style,
-				flags = base_flags,
+				flags = f,
 			}
-			v.payload.float_val = f64(ival)
+			v.payload.float_val = fval
 			return v
 		}
 	}
 
-	// 3. Non-plain scalar without an explicit Core Schema tag (or with custom tag) is ALWAYS .String.
-	if style != .Plain || (len(tag) > 0 && tag != TAG_YAML_NULL && tag != TAG_YAML_BOOL && tag != TAG_YAML_INT && tag != TAG_YAML_FLOAT) {
+	// 3. Any non-plain scalar or any scalar with an explicit tag (including mismatched Core Schema
+	//    tags like `!!int true` or overflowing `!!int 99999999999999999999`) stays `.String` and
+	//    NEVER falls through into untagged Core Schema resolution.
+	if style != .Plain || len(tag) > 0 {
 		v := Value{
 			props = props,
 			span  = span,
@@ -660,8 +736,8 @@ make_scalar_value :: proc(
 		return v
 	}
 
-	// 4. Untagged plain scalar: apply strict YAML 1.2.2 Core Schema.
-	if is_core_null(text) {
+	// 4. Untagged plain scalar: strict YAML 1.2.2 Core Schema with O(1) first-byte dispatch.
+	if len(text) == 0 {
 		return Value{
 			props = props,
 			span  = span,
@@ -670,56 +746,90 @@ make_scalar_value :: proc(
 			flags = base_flags,
 		}
 	}
-	if bval, bok := parse_core_bool(text); bok {
-		v := Value{
-			props = props,
-			span  = span,
-			kind  = .Bool,
-			style = .Plain,
-			flags = base_flags,
-		}
-		v.payload.bool_val = bval
-		return v
-	}
-	if ival, matched, fit := parse_core_int(text); matched {
-		if fit {
-			v := Value{
+
+	switch text[0] {
+	case '~', 'n', 'N':
+		if is_core_null(text) {
+			return Value{
 				props = props,
 				span  = span,
-				kind  = .Int,
+				kind  = .Null,
 				style = .Plain,
 				flags = base_flags,
 			}
-			v.payload.int_val = ival
+		}
+	case 't', 'T', 'f', 'F':
+		if bval, bok := parse_core_bool(text); bok {
+			v := Value{
+				props = props,
+				span  = span,
+				kind  = .Bool,
+				style = .Plain,
+				flags = base_flags,
+			}
+			v.payload.bool_val = bval
 			return v
 		}
-		// Integer syntax larger than i64: fall back to f64 if parseable, else keep string.
-		if fval, fok := strconv.parse_f64(text); fok {
+	case '0' ..= '9', '+', '-':
+		if ival, matched, fit := parse_core_int(text); matched {
+			if fit {
+				v := Value{
+					props = props,
+					span  = span,
+					kind  = .Int,
+					style = .Plain,
+					flags = base_flags,
+				}
+				v.payload.int_val = ival
+				return v
+			}
+			// Base-10 integer syntax larger than i64: fall back to f64 (including ±Inf overflow).
+			is_radix := len(text) >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'o')
+			if !is_radix {
+				if fval, fok := strconv.parse_f64(text); fok || math.is_inf(fval, 0) {
+					v := Value{
+						props = props,
+						span  = span,
+						kind  = .Float,
+						style = .Plain,
+						flags = base_flags,
+					}
+					v.payload.float_val = fval
+					return v
+				}
+			}
+		}
+		if fval, is_nz, fok := parse_core_float(text); fok {
+			f := base_flags
+			if is_nz {
+				f += {.Negative_Zero}
+			}
 			v := Value{
 				props = props,
 				span  = span,
 				kind  = .Float,
 				style = .Plain,
-				flags = base_flags,
+				flags = f,
 			}
 			v.payload.float_val = fval
 			return v
 		}
-	}
-	if fval, is_nz, fok := parse_core_float(text); fok {
-		f := base_flags
-		if is_nz {
-			f += {.Negative_Zero}
+	case '.':
+		if fval, is_nz, fok := parse_core_float(text); fok {
+			f := base_flags
+			if is_nz {
+				f += {.Negative_Zero}
+			}
+			v := Value{
+				props = props,
+				span  = span,
+				kind  = .Float,
+				style = .Plain,
+				flags = f,
+			}
+			v.payload.float_val = fval
+			return v
 		}
-		v := Value{
-			props = props,
-			span  = span,
-			kind  = .Float,
-			style = .Plain,
-			flags = f,
-		}
-		v.payload.float_val = fval
-		return v
 	}
 
 	v := Value{

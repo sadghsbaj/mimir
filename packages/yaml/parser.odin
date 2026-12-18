@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package mimir_yaml
 
+import "core:math"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
@@ -105,15 +106,17 @@ parse_document :: proc(
 // =============================================================================
 
 @(private = "file")
-ELEM_STAGE_CAP :: 256
+ELEM_STAGE_CAP :: 64
 @(private = "file")
-ENTRY_STAGE_CAP :: 128
+ENTRY_STAGE_CAP :: 32
 @(private = "file")
-ANCHOR_STACK_CAP :: 64
+ANCHOR_STACK_CAP :: 16
 @(private = "file")
-TAG_HANDLE_STACK_CAP :: 16
+ANCHOR_INDEX_THRESHOLD :: 16
 @(private = "file")
-DOC_STACK_CAP :: 16
+TAG_HANDLE_STACK_CAP :: 8
+@(private = "file")
+DOC_STACK_CAP :: 4
 
 @(private = "file")
 Anchor_Entry :: struct {
@@ -131,18 +134,21 @@ Parser :: struct {
 	max_depth:                u32,
 	max_alias_expansions:     u64,
 	doc_alias_expansions:     u64,
+	stream_alias_expansions:  u64,
 	expansion_limit_emitted:  bool,
 	single_doc_mode:          bool,
 
-	// Document-scoped anchor table (stack-backed, spills to arena).
+	// Document-scoped anchor table (stack-backed, spills to arena; O(1) hash index at >= 16).
 	anchors:                  []Anchor_Entry,
 	anchors_len:              u32,
-	anchors_stack_ptr:        [^]Anchor_Entry,
+	anchor_index:             []u32,
+	anchor_hash_seed:         u64,
 
-	// Document-scoped %TAG handle table (stack-backed, spills to arena).
+	// Document-scoped %TAG handle table (stack-backed, spills to arena; O(1) hash index at >= 16).
 	tag_handles:              []Tag_Handle_Entry,
 	tag_handles_len:          u32,
-	tag_handles_stack_ptr:    [^]Tag_Handle_Entry,
+	tag_handle_index:         []u32,
+	tag_hash_seed:            u64,
 
 	// Reusable stack staging slices for sequence elements and mapping entries.
 	elem_stage:               []Value,
@@ -191,9 +197,9 @@ parse_internal :: proc(
 	p.single_doc_mode = single_doc_mode
 
 	p.anchors = anchor_buf[:]
-	p.anchors_stack_ptr = raw_data(anchor_buf[:])
+	p.anchor_hash_seed = make_hash_seed(uintptr(&p), len(src))
 	p.tag_handles = tag_handle_buf[:]
-	p.tag_handles_stack_ptr = raw_data(tag_handle_buf[:])
+	p.tag_hash_seed = mix_u64(p.anchor_hash_seed ~ 0x9e3779b97f4a7c15)
 	p.elem_stage = elem_stage[:]
 	p.entry_stage = entry_stage[:]
 
@@ -334,29 +340,84 @@ parse_internal :: proc(
 @(private = "file")
 parser_reset_doc_state :: proc(p: ^Parser) {
 	p.anchors_len = 0
+	p.anchor_index = nil
 	p.tag_handles_len = 0
+	p.tag_handle_index = nil
 	p.doc_alias_expansions = 0
-	p.expansion_limit_emitted = false
+}
+
+@(private = "file", require_results)
+parser_rebuild_tag_handle_index :: proc(p: ^Parser, min_entries: int) -> bool {
+	if p.s.oom_hit || p.s.a == nil {
+		scanner_emit_oom(&p.s)
+		return false
+	}
+	cap := 32
+	for cap < min_entries * 2 {
+		cap <<= 1
+	}
+	idx_mem, err := arena.alloc_slice(p.s.a, u32, cap)
+	if err != nil {
+		scanner_emit_oom(&p.s)
+		return false
+	}
+	mask := u32(cap - 1)
+	for i in u32(0) ..< p.tag_handles_len {
+		slot := u32(hash_string_seeded(p.tag_handles[i].handle, p.tag_hash_seed)) & mask
+		for idx_mem[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+		idx_mem[slot] = i + 1
+	}
+	p.tag_handle_index = idx_mem
+	return true
 }
 
 @(private = "file")
 parser_register_tag_handle :: proc(p: ^Parser, handle: string, prefix: string, span: sp.Span) {
 	// Duplicate %TAG for same handle in same document is an error per YAML 1.2.2 §6.8.2.
-	for i in u32(0) ..< p.tag_handles_len {
-		if p.tag_handles[i].handle == handle {
-			scanner_emit_error(
-				&p.s,
-				DIAG_M_YAML_INVALID_DIRECTIVE,
-				span,
-				"yaml.duplicate_tag_directive",
-				"unique %TAG handle",
-				handle,
-				"duplicate %TAG directive for the same handle in a single document",
-			)
-			p.tag_handles[i].prefix = prefix
-			return
+	if len(p.tag_handle_index) > 0 {
+		mask := u32(len(p.tag_handle_index) - 1)
+		slot := u32(hash_string_seeded(handle, p.tag_hash_seed)) & mask
+		for {
+			v := p.tag_handle_index[slot]
+			if v == 0 {
+				break
+			}
+			idx := v - 1
+			if p.tag_handles[idx].handle == handle {
+				scanner_emit_error(
+					&p.s,
+					DIAG_M_YAML_INVALID_DIRECTIVE,
+					span,
+					"yaml.duplicate_tag_directive",
+					"unique %TAG handle",
+					handle,
+					"duplicate %TAG directive for the same handle in a single document",
+				)
+				p.tag_handles[idx].prefix = prefix
+				return
+			}
+			slot = (slot + 1) & mask
+		}
+	} else {
+		for i in u32(0) ..< p.tag_handles_len {
+			if p.tag_handles[i].handle == handle {
+				scanner_emit_error(
+					&p.s,
+					DIAG_M_YAML_INVALID_DIRECTIVE,
+					span,
+					"yaml.duplicate_tag_directive",
+					"unique %TAG handle",
+					handle,
+					"duplicate %TAG directive for the same handle in a single document",
+				)
+				p.tag_handles[i].prefix = prefix
+				return
+			}
 		}
 	}
+
 	if int(p.tag_handles_len) >= len(p.tag_handles) {
 		new_cap := max(len(p.tag_handles) * 2, 16)
 		dst, err := arena.alloc_slice(p.s.a, Tag_Handle_Entry, new_cap)
@@ -367,8 +428,51 @@ parser_register_tag_handle :: proc(p: ^Parser, handle: string, prefix: string, s
 		copy(dst[:p.tag_handles_len], p.tag_handles[:p.tag_handles_len])
 		p.tag_handles = dst
 	}
-	p.tag_handles[p.tag_handles_len] = Tag_Handle_Entry{handle = handle, prefix = prefix}
+	entry_idx := p.tag_handles_len
+	p.tag_handles[entry_idx] = Tag_Handle_Entry{handle = handle, prefix = prefix}
 	p.tag_handles_len += 1
+
+	if len(p.tag_handle_index) > 0 {
+		if int(p.tag_handles_len) * 2 > len(p.tag_handle_index) {
+			_ = parser_rebuild_tag_handle_index(p, int(p.tag_handles_len))
+		} else {
+			mask := u32(len(p.tag_handle_index) - 1)
+			slot := u32(hash_string_seeded(handle, p.tag_hash_seed)) & mask
+			for p.tag_handle_index[slot] != 0 {
+				slot = (slot + 1) & mask
+			}
+			p.tag_handle_index[slot] = entry_idx + 1
+		}
+	} else if p.tag_handles_len >= TAG_HANDLE_INDEX_THRESHOLD {
+		_ = parser_rebuild_tag_handle_index(p, int(p.tag_handles_len))
+	}
+}
+
+@(private = "file", require_results)
+parser_rebuild_anchor_index :: proc(p: ^Parser, min_entries: int) -> bool {
+	if p.s.oom_hit || p.s.a == nil {
+		scanner_emit_oom(&p.s)
+		return false
+	}
+	cap := 32
+	for cap < min_entries * 2 {
+		cap <<= 1
+	}
+	idx_mem, err := arena.alloc_slice(p.s.a, u32, cap)
+	if err != nil {
+		scanner_emit_oom(&p.s)
+		return false
+	}
+	mask := u32(cap - 1)
+	for i in u32(0) ..< p.anchors_len {
+		slot := u32(hash_string_seeded(p.anchors[i].name, p.anchor_hash_seed)) & mask
+		for idx_mem[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+		idx_mem[slot] = i + 1
+	}
+	p.anchor_index = idx_mem
+	return true
 }
 
 @(private = "file", require_results)
@@ -384,19 +488,42 @@ parser_begin_anchor :: proc(p: ^Parser, name: string) -> (slot: ^Value, idx: int
 	}
 	// If the anchor name was already defined earlier in this document, update its slot so
 	// future aliases point to the latest definition while older aliases retain their old slot!
-	for i in u32(0) ..< p.anchors_len {
-		if p.anchors[i].name == name {
-			p.anchors[i] = Anchor_Entry{
-				name        = name,
-				slot        = s,
-				weight      = 1,
-				in_progress = true,
+	if len(p.anchor_index) > 0 {
+		mask := u32(len(p.anchor_index) - 1)
+		hslot := u32(hash_string_seeded(name, p.anchor_hash_seed)) & mask
+		for {
+			v := p.anchor_index[hslot]
+			if v == 0 {
+				break
 			}
-			return s, int(i), true
+			i := v - 1
+			if p.anchors[i].name == name {
+				p.anchors[i] = Anchor_Entry{
+					name        = name,
+					slot        = s,
+					weight      = 1,
+					in_progress = true,
+				}
+				return s, int(i), true
+			}
+			hslot = (hslot + 1) & mask
+		}
+	} else {
+		for i in u32(0) ..< p.anchors_len {
+			if p.anchors[i].name == name {
+				p.anchors[i] = Anchor_Entry{
+					name        = name,
+					slot        = s,
+					weight      = 1,
+					in_progress = true,
+				}
+				return s, int(i), true
+			}
 		}
 	}
+
 	if int(p.anchors_len) >= len(p.anchors) {
-		new_cap := max(len(p.anchors) * 2, 64)
+		new_cap := max(len(p.anchors) * 2, 32)
 		dst, derr := arena.alloc_slice(p.s.a, Anchor_Entry, new_cap)
 		if derr != nil {
 			scanner_emit_oom(&p.s)
@@ -413,11 +540,46 @@ parser_begin_anchor :: proc(p: ^Parser, name: string) -> (slot: ^Value, idx: int
 		in_progress = true,
 	}
 	p.anchors_len += 1
+
+	if len(p.anchor_index) > 0 {
+		if int(p.anchors_len) * 2 > len(p.anchor_index) {
+			if !parser_rebuild_anchor_index(p, int(p.anchors_len)) {
+				return nil, -1, false
+			}
+		} else {
+			mask := u32(len(p.anchor_index) - 1)
+			hslot := u32(hash_string_seeded(name, p.anchor_hash_seed)) & mask
+			for p.anchor_index[hslot] != 0 {
+				hslot = (hslot + 1) & mask
+			}
+			p.anchor_index[hslot] = u32(entry_idx + 1)
+		}
+	} else if p.anchors_len >= ANCHOR_INDEX_THRESHOLD {
+		if !parser_rebuild_anchor_index(p, int(p.anchors_len)) {
+			return nil, -1, false
+		}
+	}
+
 	return s, entry_idx, true
 }
 
 @(private = "file", require_results)
 parser_find_anchor :: proc(p: ^Parser, name: string) -> (^Anchor_Entry, bool) {
+	if len(p.anchor_index) > 0 {
+		mask := u32(len(p.anchor_index) - 1)
+		slot := u32(hash_string_seeded(name, p.anchor_hash_seed)) & mask
+		for {
+			v := p.anchor_index[slot]
+			if v == 0 {
+				return nil, false
+			}
+			idx := v - 1
+			if p.anchors[idx].name == name {
+				return &p.anchors[idx], true
+			}
+			slot = (slot + 1) & mask
+		}
+	}
 	for i in u32(0) ..< p.anchors_len {
 		if p.anchors[i].name == name {
 			return &p.anchors[i], true
@@ -497,12 +659,18 @@ parse_one_document :: proc(p: ^Parser, prev_explicit_end: bool, is_first: bool) 
 				span   = t.span,
 			}
 		case .Tag_Directive:
-			parser_register_tag_handle(p, t.text, t.extra, t.span)
+			raw_dir := token_source_slice(&p.s, t.span)
+			p_start := len(raw_dir)
+			for p_start > 0 && !is_blank_byte(raw_dir[p_start - 1]) {
+				p_start -= 1
+			}
+			tag_prefix := raw_dir[p_start:]
+			parser_register_tag_handle(p, t.text, tag_prefix, t.span)
 			d = Directive{
 				kind   = .TAG,
 				name   = "TAG",
 				handle = t.text,
-				prefix = t.extra,
+				prefix = tag_prefix,
 				span   = t.span,
 			}
 		case .Reserved_Directive:
@@ -732,6 +900,13 @@ parse_node :: proc(p: ^Parser, block: bool, indentless_seq: bool) -> (val: Value
 		return build_alias_value(p, at)
 	}
 
+	// Fast path: untagged, unanchored scalar (~90% of all YAML nodes) — skips properties loop
+	// and two redundant scanner_peek calls!
+	if tok.kind == .Scalar {
+		st := scanner_pop(&p.s)
+		return make_scalar_value(st.text, st.style, st.span, nil, .Escaped in st.flags, false), 1
+	}
+
 	// Parse optional node properties (`&anchor` and `!tag` in either order).
 	has_anchor := false
 	has_tag := false
@@ -743,84 +918,98 @@ parse_node :: proc(p: ^Parser, block: bool, indentless_seq: bool) -> (val: Value
 	prop_start_span := sp.SPAN_EMPTY
 	prop_end_line: u32 = 0
 
-	for !p.s.stopped && !p.s.oom_hit {
-		pt, pok := scanner_peek(&p.s)
-		if !pok {
-			break
-		}
-		if pt.kind == .Anchor {
-			t := scanner_pop(&p.s)
-			if !has_anchor && !has_tag {
-				prop_start_span = t.span
+	ct := tok
+	cok := true
+	if tok.kind == .Anchor || tok.kind == .Tag {
+		for !p.s.stopped && !p.s.oom_hit {
+			pt, pok := scanner_peek(&p.s)
+			if !pok {
+				break
 			}
-			prop_end_line = t.end_line
-			if has_anchor {
-				scanner_emit_error(
-					&p.s,
-					DIAG_M_YAML_DUPLICATE_ANCHOR_PROP,
-					t.span,
-					"yaml.duplicate_anchor",
-					"single anchor per node",
-					t.text,
-					"node cannot have more than one anchor property",
-				)
-			} else {
-				has_anchor = true
-				anchor_name = t.text
-				anchor_span = t.span
-			}
-			continue
-		}
-		if pt.kind == .Tag {
-			t := scanner_pop(&p.s)
-			if !has_anchor && !has_tag {
-				prop_start_span = t.span
-			}
-			prop_end_line = t.end_line
-			if has_tag {
-				scanner_emit_error(
-					&p.s,
-					DIAG_M_YAML_DUPLICATE_TAG_PROP,
-					t.span,
-					"yaml.duplicate_tag",
-					"single tag per node",
-					t.extra2,
-					"node cannot have more than one tag property",
-				)
-			} else {
-				has_tag = true
-				tag_raw = t.extra2
-				tag_span = t.span
-				is_verb := .Verbatim_Tag in t.flags
-				resolved, res_ok, res_oom := resolve_tag_uri(
-					p.s.a,
-					t.extra,
-					t.text,
-					is_verb,
-					p.tag_handles[:p.tag_handles_len],
-				)
-				if res_oom {
-					scanner_emit_oom(&p.s)
-					return {}, 1
+			if pt.kind == .Anchor {
+				t := scanner_pop(&p.s)
+				if !has_anchor && !has_tag {
+					prop_start_span = t.span
 				}
-				if !res_ok {
+				prop_end_line = t.line
+				if has_anchor {
 					scanner_emit_error(
 						&p.s,
-						DIAG_M_YAML_UNDEFINED_TAG_HANDLE,
+						DIAG_M_YAML_DUPLICATE_ANCHOR_PROP,
 						t.span,
-						"yaml.undefined_tag_handle",
-						"declared %TAG handle",
-						t.extra,
-						"tag uses an undeclared %TAG handle",
+						"yaml.duplicate_anchor",
+						"single anchor per node",
+						t.text,
+						"node cannot have more than one anchor property",
 					)
-					tag_resolved = t.extra2
 				} else {
-					tag_resolved = resolved
+					has_anchor = true
+					anchor_name = t.text
+					anchor_span = t.span
 				}
+				continue
 			}
-			continue
+			if pt.kind == .Tag {
+				t := scanner_pop(&p.s)
+				if !has_anchor && !has_tag {
+					prop_start_span = t.span
+				}
+				prop_end_line = t.line
+				raw_tag := token_source_slice(&p.s, t.span)
+				if has_tag {
+					scanner_emit_error(
+						&p.s,
+						DIAG_M_YAML_DUPLICATE_TAG_PROP,
+						t.span,
+						"yaml.duplicate_tag",
+						"single tag per node",
+						raw_tag,
+						"node cannot have more than one tag property",
+					)
+				} else {
+					has_tag = true
+					tag_raw = raw_tag
+					tag_span = t.span
+					is_verb := .Verbatim_Tag in t.flags
+					handle := ""
+					if !is_verb && len(raw_tag) >= len(t.text) {
+						handle = raw_tag[:len(raw_tag) - len(t.text)]
+					}
+					resolved, res_ok, res_oom := resolve_tag_uri(
+						p.s.a,
+						handle,
+						t.text,
+						is_verb,
+						Tag_Handle_Table{
+							entries = p.tag_handles[:p.tag_handles_len],
+							index   = p.tag_handle_index,
+							seed    = p.tag_hash_seed,
+						},
+					)
+					if res_oom {
+						scanner_emit_oom(&p.s)
+						return {}, 1
+					}
+					if !res_ok {
+						scanner_emit_error(
+							&p.s,
+							DIAG_M_YAML_UNDEFINED_TAG_HANDLE,
+							t.span,
+							"yaml.undefined_tag_handle",
+							"declared %TAG handle",
+							handle,
+							"tag uses an undeclared %TAG handle",
+						)
+						tag_resolved = raw_tag
+					} else {
+						tag_resolved = resolved
+					}
+				}
+				continue
+			}
+			break
 		}
-		break
+		ct, cok = scanner_peek(&p.s)
 	}
 
 	has_props := has_anchor || has_tag
@@ -840,16 +1029,28 @@ parse_node :: proc(p: ^Parser, block: bool, indentless_seq: bool) -> (val: Value
 		props = np
 	}
 
-	// Peek the actual content token after properties.
-	ct, cok := scanner_peek(&p.s)
 	if !cok {
 		// Empty node at EOF with optional properties.
 		v := make_scalar_value("", .Plain, prop_start_span if has_props else scanner_span(&p.s, p.s.pos, p.s.pos), props, false, true)
+		if has_tag && v.kind == .String &&
+		   (tag_resolved == TAG_YAML_BOOL || tag_resolved == TAG_YAML_INT || tag_resolved == TAG_YAML_FLOAT) {
+			scanner_emit_error(
+				&p.s,
+				DIAG_M_YAML_INVALID_TAG,
+				v.span,
+				"yaml.invalid_core_tag_value",
+				tag_resolved,
+				"",
+				"scalar value does not match explicit YAML Core Schema tag",
+			)
+		}
 		if has_anchor {
 			if slot, idx, aok := parser_begin_anchor(p, anchor_name); aok {
 				slot^ = v
-				p.anchors[idx].in_progress = false
-				p.anchors[idx].weight = 1
+				if idx >= 0 && idx < int(p.anchors_len) && p.anchors[idx].slot == slot {
+					p.anchors[idx].in_progress = false
+					p.anchors[idx].weight = 1
+				}
 			}
 		}
 		return v, 1
@@ -900,7 +1101,7 @@ parse_node :: proc(p: ^Parser, block: bool, indentless_seq: bool) -> (val: Value
 
 	case .Block_Seq_Start:
 		if block {
-			if has_props && prop_end_line == ct.start_line {
+			if has_props && prop_end_line == ct.line {
 				scanner_emit_error(
 					&p.s,
 					DIAG_M_YAML_UNEXPECTED_TOKEN,
@@ -918,7 +1119,7 @@ parse_node :: proc(p: ^Parser, block: bool, indentless_seq: bool) -> (val: Value
 
 	case .Block_Entry:
 		if indentless_seq {
-			if has_props && prop_end_line == ct.start_line {
+			if has_props && prop_end_line == ct.line {
 				scanner_emit_error(
 					&p.s,
 					DIAG_M_YAML_UNEXPECTED_TOKEN,
@@ -937,7 +1138,7 @@ parse_node :: proc(p: ^Parser, block: bool, indentless_seq: bool) -> (val: Value
 
 	case .Block_Map_Start:
 		if block {
-			if has_props && prop_end_line == ct.start_line {
+			if has_props && prop_end_line == ct.line {
 				scanner_emit_error(
 					&p.s,
 					DIAG_M_YAML_UNEXPECTED_TOKEN,
@@ -960,9 +1161,23 @@ parse_node :: proc(p: ^Parser, block: bool, indentless_seq: bool) -> (val: Value
 		node_weight = 1
 	}
 
+	if has_tag && node_val.kind == .String &&
+	   (tag_resolved == TAG_YAML_BOOL || tag_resolved == TAG_YAML_INT || tag_resolved == TAG_YAML_FLOAT) {
+		found_text, _ := value_string(&node_val)
+		scanner_emit_error(
+			&p.s,
+			DIAG_M_YAML_INVALID_TAG,
+			node_val.span,
+			"yaml.invalid_core_tag_value",
+			tag_resolved,
+			found_text,
+			"scalar value does not match explicit YAML Core Schema tag",
+		)
+	}
+
 	if anchor_slot != nil {
 		anchor_slot^ = node_val
-		if anchor_idx >= 0 && anchor_idx < int(p.anchors_len) {
+		if anchor_idx >= 0 && anchor_idx < int(p.anchors_len) && p.anchors[anchor_idx].slot == anchor_slot {
 			p.anchors[anchor_idx].in_progress = false
 			p.anchors[anchor_idx].weight = saturating_cap(node_weight, p.max_alias_expansions + 1)
 		}
@@ -1007,18 +1222,23 @@ build_alias_value :: proc(p: ^Parser, at: Token) -> (Value, u64) {
 			}
 		} else {
 			weight = entry.weight
-			p.doc_alias_expansions = saturating_add_cap(p.doc_alias_expansions, weight, p.max_alias_expansions + 1)
-			if p.doc_alias_expansions > p.max_alias_expansions && !p.expansion_limit_emitted {
-				p.expansion_limit_emitted = true
-				scanner_emit_error(
-					&p.s,
-					DIAG_M_YAML_ALIAS_EXPANSION_LIMIT,
-					at.span,
-					"yaml.alias_expansion_limit",
-					"",
-					at.text,
-					"alias expansion budget exceeded (potential billion-laughs YAML DoS)",
-				)
+			cap_val := p.max_alias_expansions + 1
+			p.doc_alias_expansions = saturating_add_cap(p.doc_alias_expansions, weight, cap_val)
+			p.stream_alias_expansions = saturating_add_cap(p.stream_alias_expansions, weight, cap_val)
+			if p.doc_alias_expansions > p.max_alias_expansions || p.stream_alias_expansions > p.max_alias_expansions {
+				target = nil
+				if !p.expansion_limit_emitted {
+					p.expansion_limit_emitted = true
+					scanner_emit_error(
+						&p.s,
+						DIAG_M_YAML_ALIAS_EXPANSION_LIMIT,
+						at.span,
+						"yaml.alias_expansion_limit",
+						"",
+						at.text,
+						"alias expansion budget exceeded (potential billion-laughs YAML DoS)",
+					)
+				}
 			}
 		}
 	} else {
@@ -1646,8 +1866,151 @@ parse_flow_mapping :: proc(p: ^Parser, props: ^Node_Props) -> (Value, u64) {
 }
 
 // =============================================================================
-// Mapping Finalization (Open-Addressing FNV-1a Index + Optional Duplicate Guard)
+// Mapping Finalization (Seeded Open-Addressing Index + Scalar Duplicate Guard)
 // =============================================================================
+
+@(private = "file", require_results)
+scalar_key_hash :: proc "contextless" (v: ^Value, seed: u64) -> (u64, bool) {
+	r, ok := resolve_alias(v)
+	if !ok {
+		return 0, false
+	}
+	#partial switch r.kind {
+	case .Null:
+		return mix_u64(0x100000001 ~ seed), true
+	case .Bool:
+		b: u64 = 0x200000003 if r.payload.bool_val else 0x200000002
+		return mix_u64(b ~ seed), true
+	case .Int:
+		return mix_u64(u64(r.payload.int_val) ~ (seed ~ 0x300000005)), true
+	case .Float:
+		f := r.payload.float_val
+		bits: u64
+		if math.is_nan(f) {
+			bits = 0x7ff8000000000001
+		} else if f == 0.0 {
+			bits = 0
+		} else {
+			bits = transmute(u64)f
+		}
+		return mix_u64(bits ~ (seed ~ 0x400000007)), true
+	case .String:
+		s := string(r.payload.str_ptr[:r._len]) if (r._len > 0 && r.payload.str_ptr != nil) else ""
+		return hash_string_seeded(s, seed ~ 0x500000009), true
+	}
+	return 0, false
+}
+
+@(private = "file", require_results)
+scalar_keys_equal :: proc "contextless" (a: ^Value, b: ^Value) -> bool {
+	ra, oka := resolve_alias(a)
+	rb, okb := resolve_alias(b)
+	if !oka || !okb || ra.kind != rb.kind {
+		return false
+	}
+	#partial switch ra.kind {
+	case .Null:
+		return true
+	case .Bool:
+		return ra.payload.bool_val == rb.payload.bool_val
+	case .Int:
+		return ra.payload.int_val == rb.payload.int_val
+	case .Float:
+		fa := ra.payload.float_val
+		fb := rb.payload.float_val
+		if math.is_nan(fa) && math.is_nan(fb) {
+			return true
+		}
+		return fa == fb
+	case .String:
+		sa := string(ra.payload.str_ptr[:ra._len]) if (ra._len > 0 && ra.payload.str_ptr != nil) else ""
+		sb := string(rb.payload.str_ptr[:rb._len]) if (rb._len > 0 && rb.payload.str_ptr != nil) else ""
+		return sa == sb
+	}
+	return false
+}
+
+@(private = "file")
+check_duplicate_scalar_keys :: proc(p: ^Parser, entries: []Mapping_Entry, skip_strings: bool, seed: u64) {
+	n := len(entries)
+	if n <= 1 {
+		return
+	}
+	if n < 32 {
+		for i in 1 ..< n {
+			ri, oki := resolve_alias(&entries[i].key)
+			if !oki || ri.kind == .Sequence || ri.kind == .Mapping || (skip_strings && ri.kind == .String) {
+				continue
+			}
+			for j in 0 ..< i {
+				if scalar_keys_equal(&entries[i].key, &entries[j].key) {
+					found_str := ""
+					if ri.kind == .String && ri._len > 0 && ri.payload.str_ptr != nil {
+						found_str = string(ri.payload.str_ptr[:ri._len])
+					}
+					scanner_emit_error(
+						&p.s,
+						DIAG_M_YAML_DUPLICATE_KEY,
+						entries[i].key.span,
+						"yaml.duplicate_key",
+						"unique mapping key",
+						found_str,
+						"duplicate key in YAML mapping",
+					)
+					break
+				}
+			}
+		}
+		return
+	}
+
+	// O(N) open-addressing hash check for large mappings under reject_duplicate_keys.
+	cap := 64
+	for cap < n * 2 {
+		cap <<= 1
+	}
+	seen, err := arena.alloc_slice(p.s.a, u32, cap)
+	if err != nil {
+		scanner_emit_oom(&p.s)
+		return
+	}
+	mask := u32(cap - 1)
+	for i in 0 ..< n {
+		ri, oki := resolve_alias(&entries[i].key)
+		if !oki || ri.kind == .Sequence || ri.kind == .Mapping || (skip_strings && ri.kind == .String) {
+			continue
+		}
+		h, hok := scalar_key_hash(&entries[i].key, seed)
+		if !hok {
+			continue
+		}
+		slot := u32(h) & mask
+		for {
+			existing := seen[slot]
+			if existing == 0 {
+				seen[slot] = u32(i + 1)
+				break
+			}
+			if scalar_keys_equal(&entries[i].key, &entries[existing - 1].key) {
+				found_str := ""
+				if ri.kind == .String && ri._len > 0 && ri.payload.str_ptr != nil {
+					found_str = string(ri.payload.str_ptr[:ri._len])
+				}
+				scanner_emit_error(
+					&p.s,
+					DIAG_M_YAML_DUPLICATE_KEY,
+					entries[i].key.span,
+					"yaml.duplicate_key",
+					"unique mapping key",
+					found_str,
+					"duplicate key in YAML mapping",
+				)
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+}
 
 @(private = "file", require_results)
 finalize_mapping :: proc(p: ^Parser, entries: []Mapping_Entry, span: sp.Span) -> ^Mapping {
@@ -1655,17 +2018,40 @@ finalize_mapping :: proc(p: ^Parser, entries: []Mapping_Entry, span: sp.Span) ->
 		return nil
 	}
 
-	index_slice: []u32 = nil
-	n := len(entries)
+	m, err := arena.alloc_clone(p.s.a, Mapping{
+		entries = entries,
+		span    = span,
+	})
+	if err != nil {
+		scanner_emit_oom(&p.s)
+		return nil
+	}
 
-	// Count string keys (including aliased string keys) to decide whether to build the hash index.
+	n := len(entries)
+	// Hot fast path: skip scanning keys completely for small mappings without duplicate checking!
+	if n < MAPPING_INDEX_THRESHOLD && !p.opts.reject_duplicate_keys {
+		return m
+	}
+
+	seed := make_hash_seed(uintptr(m), len(p.s.src))
+	m._hash_seed = seed
+
+	// Count string keys (and non-string scalar keys when duplicate checking is enabled).
 	str_keys := 0
+	non_str_scalars := 0
 	for i in 0 ..< n {
-		if _, ok := value_string(&entries[i].key); ok {
+		r, ok := resolve_alias(&entries[i].key)
+		if !ok {
+			continue
+		}
+		if r.kind == .String {
 			str_keys += 1
+		} else if r.kind != .Sequence && r.kind != .Mapping {
+			non_str_scalars += 1
 		}
 	}
 
+	built_str_index := false
 	if str_keys >= MAPPING_INDEX_THRESHOLD {
 		cap := 32
 		for cap < str_keys * 2 {
@@ -1682,7 +2068,7 @@ finalize_mapping :: proc(p: ^Parser, entries: []Mapping_Entry, span: sp.Span) ->
 			if !ok {
 				continue
 			}
-			slot := u32(fnv1a_64(ks)) & mask
+			slot := u32(hash_string_seeded(ks, seed)) & mask
 			for {
 				existing := idx_mem[slot]
 				if existing == 0 {
@@ -1709,40 +2095,20 @@ finalize_mapping :: proc(p: ^Parser, entries: []Mapping_Entry, span: sp.Span) ->
 				slot = (slot + 1) & mask
 			}
 		}
-		index_slice = idx_mem
-	} else if p.opts.reject_duplicate_keys && str_keys > 1 {
-		for i in 1 ..< n {
-			ki, oki := value_string(&entries[i].key)
-			if !oki {
-				continue
+		m._index = idx_mem
+		built_str_index = true
+	}
+
+	if p.opts.reject_duplicate_keys && n > 1 {
+		if built_str_index {
+			if non_str_scalars > 1 {
+				check_duplicate_scalar_keys(p, entries, true, seed)
 			}
-			for j in 0 ..< i {
-				kj, okj := value_string(&entries[j].key)
-				if okj && ki == kj {
-					scanner_emit_error(
-						&p.s,
-						DIAG_M_YAML_DUPLICATE_KEY,
-						entries[i].key.span,
-						"yaml.duplicate_key",
-						"unique mapping key",
-						ki,
-						"duplicate key in YAML mapping",
-					)
-					break
-				}
-			}
+		} else if str_keys + non_str_scalars > 1 {
+			check_duplicate_scalar_keys(p, entries, false, seed)
 		}
 	}
 
-	m, err := arena.alloc_clone(p.s.a, Mapping{
-		entries = entries,
-		_index  = index_slice,
-		span    = span,
-	})
-	if err != nil {
-		scanner_emit_oom(&p.s)
-		return nil
-	}
 	return m
 }
 

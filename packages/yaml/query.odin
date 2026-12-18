@@ -10,14 +10,31 @@ MAPPING_INDEX_THRESHOLD :: 16
 // Maximum alias dereferencing hops permitted by zero-alloc query helpers.
 MAX_ALIAS_HOPS :: 64
 
+// Splitmix64 finalizer for strong avalanche and collision-resistant seeded hashing.
 @(private, require_results)
-fnv1a_64 :: proc "contextless" (s: string) -> u64 {
-	h: u64 = 0xcbf29ce484222325
+mix_u64 :: #force_inline proc "contextless" (x: u64) -> u64 {
+	z := x
+	z ~= z >> 30
+	z *= 0xbf58476d1ce4e5b9
+	z ~= z >> 27
+	z *= 0x94d049bb133111eb
+	z ~= z >> 31
+	return z
+}
+
+@(private, require_results)
+make_hash_seed :: #force_inline proc "contextless" (ptr_addr: uintptr, src_len: int) -> u64 {
+	return mix_u64((u64(ptr_addr) ~ (u64(src_len) << 32)) | 1)
+}
+
+@(private, require_results)
+hash_string_seeded :: proc "contextless" (s: string, seed: u64) -> u64 #no_bounds_check {
+	h: u64 = 0xcbf29ce484222325 ~ seed
 	for i in 0 ..< len(s) {
 		h ~= u64(s[i])
 		h *= 0x100000001b3
 	}
-	return h
+	return mix_u64(h)
 }
 
 // Transparently dereference `.Alias` chains up to MAX_ALIAS_HOPS, stopping cleanly on nil,
@@ -176,7 +193,7 @@ map_find_index :: proc "contextless" (m: ^Mapping, key: string) -> (int, bool) {
 	}
 	if len(m._index) > 0 {
 		mask := u32(len(m._index) - 1)
-		slot := u32(fnv1a_64(key)) & mask
+		slot := u32(hash_string_seeded(key, m._hash_seed)) & mask
 		for {
 			v := m._index[slot]
 			if v == 0 {

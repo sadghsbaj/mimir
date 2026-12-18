@@ -5,6 +5,7 @@ import "core:math"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
@@ -629,4 +630,232 @@ test_yaml_deterministic_prng_fuzz_500 :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+@(test)
+test_yaml_redteam_single_quoted_doc_marker_halts_at_max_errors :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "'a\n")
+	for _ in 0 ..< 500 {
+		strings.write_string(&sb, "---\n")
+	}
+	src := strings.to_string(sb)
+
+	bag := make_test_bag(t)
+	defer diag.bag_destroy(&bag)
+
+	res := parse_string(&a, src, &bag, Parse_Options{max_errors = 8})
+	testing.expect(t, res.has_errors, "unterminated single-quoted scalar with doc markers must error")
+	// At most max_errors (8) + 1 fatal error-limit diagnostic.
+	testing.expect(t, len(bag.items) <= 9, "diagnostics must stay bounded by max_errors")
+}
+
+@(test)
+test_yaml_redteam_many_anchors_and_tags_linear_time :: proc(t: ^testing.T) {
+	a: arena.Arena
+	err := arena.init(&a, {
+		mode         = .Static_VM,
+		reserve_size = 32 * mem.Megabyte,
+		commit_size  = 2 * mem.Megabyte,
+	})
+	testing.expect(t, err == nil)
+	defer arena.destroy(&a)
+
+	// 10,000 distinct anchors + trailing alias lookup: must be O(N), not O(N^2).
+	sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb)
+	for i in 0 ..< 10_000 {
+		strings.write_string(&sb, "- &a")
+		strings.write_int(&sb, i)
+		strings.write_string(&sb, " 1\n")
+	}
+	strings.write_string(&sb, "- *a9999\n")
+	src := strings.to_string(sb)
+
+	t0 := time.tick_now()
+	res := parse_string(&a, src)
+	elapsed_ms := time.duration_milliseconds(time.tick_since(t0))
+
+	testing.expect(t, !res.has_errors && !res.oom_hit, "10,000 anchors must parse cleanly")
+	seq, sok := value_seq(&res.doc.root)
+	testing.expect(t, sok && len(seq) == 10_001)
+	iv, iok := value_int(&seq[10_000])
+	testing.expect(t, iok && iv == 1, "alias to last anchor must resolve")
+	// Even under unoptimized debug + ASan, O(N) takes well under 250ms (O(N^2) takes multi-seconds).
+	testing.expect(t, elapsed_ms < 250.0, "10,000 anchors must run in O(N) time")
+
+	// Also verify large %TAG directive table (1,000 handles) stays O(N) and resolves accurately.
+	arena.reset(&a)
+	sb_tag := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb_tag)
+	for i in 0 ..< 1_000 {
+		strings.write_string(&sb_tag, "%TAG !h")
+		strings.write_int(&sb_tag, i)
+		strings.write_string(&sb_tag, "! tag:example.com,2026:ns")
+		strings.write_int(&sb_tag, i)
+		strings.write_string(&sb_tag, "/\n")
+	}
+	strings.write_string(&sb_tag, "---\n!h999!item ok\n")
+	tag_res := parse_string(&a, strings.to_string(sb_tag))
+	testing.expect(t, !tag_res.has_errors && !tag_res.oom_hit)
+	resolved_tag, rtok := value_tag(&tag_res.doc.root)
+	testing.expect(t, rtok)
+	testing.expect_value(t, resolved_tag, "tag:example.com,2026:ns999/item")
+}
+
+@(test)
+test_yaml_redteam_explicit_core_tags_and_float_edge_cases :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	// 1. Mismatched explicit Core Schema tags MUST stay .String with explicit tag + emit error!
+	bad_cases := [?][3]string{
+		{"!!int true", "true", TAG_YAML_INT},
+		{"!!bool 42", "42", TAG_YAML_BOOL},
+		{"!!float ~", "~", TAG_YAML_FLOAT},
+		{"!!float 0x10", "0x10", TAG_YAML_FLOAT},
+		{"!!float 0o10", "0o10", TAG_YAML_FLOAT},
+		{"!!int 99999999999999999999", "99999999999999999999", TAG_YAML_INT},
+	}
+	for c in bad_cases {
+		arena.reset(&a)
+		bag := make_test_bag(t)
+		res := parse_string(&a, c[0], &bag)
+		testing.expect(t, res.has_errors, "invalid explicit core tag value must error")
+		testing.expect(t, len(bag.items) > 0 && bag.items[0].code == DIAG_M_YAML_INVALID_TAG)
+		testing.expect_value(t, res.doc.root.kind, Value_Kind.String)
+		sv, sok := value_string(&res.doc.root)
+		testing.expect(t, sok)
+		testing.expect_value(t, sv, c[1])
+		tv, tok := value_tag(&res.doc.root)
+		testing.expect(t, tok)
+		testing.expect_value(t, tv, c[2])
+		diag.bag_destroy(&bag)
+	}
+
+	// 2. Valid float edge cases: !!float -0, 1e400, -1e400, !!float 42.
+	arena.reset(&a)
+	good_src := `
+f_neg_zero: !!float -0
+f_int: !!float 42
+f_pos_ovf: 1e400
+f_neg_ovf: -1e400
+`
+	bag_ok := make_test_bag(t)
+	defer diag.bag_destroy(&bag_ok)
+	res := parse_string(&a, good_src, &bag_ok)
+	testing.expect(t, !res.has_errors, "valid float edge cases must parse without errors")
+	m, mok := value_map(&res.doc.root)
+	testing.expect(t, mok)
+
+	nz_e, nz_ok := map_get(m, "f_neg_zero")
+	testing.expect(t, nz_ok)
+	testing.expect_value(t, nz_e.value.kind, Value_Kind.Float)
+	testing.expect(t, .Negative_Zero in nz_e.value.flags, "!!float -0 must set .Negative_Zero")
+	testing.expect(t, math.sign_bit(nz_e.value.payload.float_val), "!!float -0 must preserve IEEE -0.0 sign bit")
+
+	fi, fiok := map_get_float(m, "f_int")
+	testing.expect(t, fiok && fi == 42.0)
+
+	po, pook := map_get_float(m, "f_pos_ovf")
+	testing.expect(t, pook && math.is_inf(po, 1), "1e400 must overflow cleanly to +Inf")
+
+	no, nook := map_get_float(m, "f_neg_ovf")
+	testing.expect(t, nook && math.is_inf(no, -1), "-1e400 must overflow cleanly to -Inf")
+}
+
+@(test)
+test_yaml_redteam_duplicate_non_string_scalar_keys :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	dup_cases := [?]string{
+		"1: a\n1: b\n",
+		"true: a\ntrue: b\n",
+		"~: a\nnull: b\n",
+		"-0.0: a\n0.0: b\n",
+		".nan: a\n.NaN: b\n",
+	}
+	for src in dup_cases {
+		arena.reset(&a)
+		bag := make_test_bag(t)
+		res := parse_string(&a, src, &bag, Parse_Options{reject_duplicate_keys = true})
+		testing.expect(t, res.has_errors, "duplicate non-string scalar key must error")
+		found := false
+		for d in bag.items {
+			if d.code == DIAG_M_YAML_DUPLICATE_KEY {
+				found = true
+			}
+		}
+		testing.expect(t, found, "expected DIAG_M_YAML_DUPLICATE_KEY")
+		diag.bag_destroy(&bag)
+	}
+
+	// Distinct types with similar lexical forms must NOT collide (int 1 vs string "1", null vs "null").
+	arena.reset(&a)
+	distinct_src := "1: a\n\"1\": b\ntrue: c\n\"true\": d\nnull: e\n\"null\": f\n"
+	res_ok := parse_string(&a, distinct_src, nil, Parse_Options{reject_duplicate_keys = true})
+	testing.expect(t, !res_ok.has_errors, "distinct scalar types must not be flagged as duplicate keys")
+}
+
+@(test)
+test_yaml_redteam_nested_anchor_tagged_empty_block_and_stream_billion_laughs :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	// 1. Nested same-name anchor redefinition `&a { x: &a 1, y: *a }`.
+	nested_src := "&a { x: &a 1, y: *a }\n"
+	bag1 := make_test_bag(t)
+	defer diag.bag_destroy(&bag1)
+	res1 := parse_string(&a, nested_src, &bag1)
+	testing.expect(t, !res1.has_errors, "nested same-name anchor redefinition must parse cleanly")
+	m1, m1ok := value_map(&res1.doc.root)
+	testing.expect(t, m1ok)
+	yv, yok := map_get_int(m1, "y")
+	testing.expect(t, yok && yv == 1, "*a must resolve to inner &a = 1")
+
+	// 2. Tagged empty block scalar `!!null |-\n` must emit empty scalar text in test.event, not "|-"!
+	arena.reset(&a)
+	empty_blk_src := "!!null |-\n"
+	res2 := parse_string(&a, empty_blk_src)
+	testing.expect(t, !res2.has_errors)
+	testing.expect_value(t, res2.doc.root.kind, Value_Kind.Null)
+	sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb)
+	write_stream_events(&sb, res2.stream, empty_blk_src)
+	testing.expect_value(t, strings.to_string(sb), "+STR\n+DOC\n=VAL <tag:yaml.org,2002:null> |\n-DOC\n-STR\n")
+
+	// 3. Multi-document stream-wide billion-laughs cap + Alias_Ref.target == nil after cap!
+	arena.reset(&a)
+	sb_md := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb_md)
+	// Each doc stays under budget (50 each), but 5 docs exceed stream budget of 100!
+	for _ in 0 ..< 5 {
+		strings.write_string(&sb_md, "---\na: &a [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\nb: [*a, *a, *a, *a, *a]\n")
+	}
+	bag3 := make_test_bag(t)
+	defer diag.bag_destroy(&bag3)
+	res3 := parse_string(&a, strings.to_string(sb_md), &bag3, Parse_Options{max_alias_expansions = 100})
+	testing.expect(t, res3.has_errors, "stream-wide alias budget must trigger across documents")
+	found_limit := false
+	for d in bag3.items {
+		if d.code == DIAG_M_YAML_ALIAS_EXPANSION_LIMIT {
+			found_limit = true
+		}
+	}
+	testing.expect(t, found_limit, "expected DIAG_M_YAML_ALIAS_EXPANSION_LIMIT across docs")
+
+	// Verify last document's aliases have target == nil once budget is exceeded!
+	last_doc := &res3.stream.documents[len(res3.stream.documents) - 1]
+	last_m, lmok := value_map(&last_doc.root)
+	testing.expect(t, lmok)
+	b_seq, bsok := map_get_seq(last_m, "b")
+	testing.expect(t, bsok && len(b_seq) == 5)
+	testing.expect_value(t, b_seq[4].kind, Value_Kind.Alias)
+	testing.expect(t, b_seq[4].payload.alias_ptr != nil && b_seq[4].payload.alias_ptr.target == nil,
+		"Alias_Ref.target must be nil once expansion budget is exceeded")
 }

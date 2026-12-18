@@ -89,7 +89,7 @@ extract_scalar_event_text :: proc "contextless" (
 	if .Implicit_Null in v.flags {
 		return ""
 	}
-	if v.props != nil && len(v.props.raw_text) > 0 {
+	if v.props != nil && (v.props.has_raw_text || len(v.props.raw_text) > 0) {
 		return v.props.raw_text
 	}
 	// Plain Core Schema scalar (.Null, .Bool, .Int, .Float): recover exact source text via span!
@@ -114,9 +114,13 @@ write_value_events :: proc(
 	v: ^Value,
 	src: string,
 	base_offset: u32,
+	depth: u32 = 0,
 ) {
 	if v == nil {
 		strings.write_string(sb, "=VAL :\n")
+		return
+	}
+	if depth >= MAX_ALLOWED_DEPTH {
 		return
 	}
 
@@ -138,7 +142,7 @@ write_value_events :: proc(
 		if v._len > 0 && v.payload.seq_ptr != nil {
 			elems := v.payload.seq_ptr[:v._len]
 			for i in 0 ..< len(elems) {
-				write_value_events(sb, &elems[i], src, base_offset)
+				write_value_events(sb, &elems[i], src, base_offset, depth + 1)
 			}
 		}
 		strings.write_string(sb, "-SEQ\n")
@@ -153,8 +157,8 @@ write_value_events :: proc(
 		if v.payload.map_ptr != nil {
 			entries := v.payload.map_ptr.entries
 			for i in 0 ..< len(entries) {
-				write_value_events(sb, &entries[i].key, src, base_offset)
-				write_value_events(sb, &entries[i].value, src, base_offset)
+				write_value_events(sb, &entries[i].key, src, base_offset, depth + 1)
+				write_value_events(sb, &entries[i].value, src, base_offset, depth + 1)
 			}
 		}
 		strings.write_string(sb, "-MAP\n")

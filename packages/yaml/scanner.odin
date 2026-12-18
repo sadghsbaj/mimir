@@ -7,10 +7,10 @@ import "mimir:diag"
 import sp "mimir:span"
 
 @(private)
-TOKEN_QUEUE_STACK_CAP :: 512
+TOKEN_QUEUE_STACK_CAP :: 64
 
 @(private)
-INDENT_STACK_CAP :: int(MAX_ALLOWED_DEPTH) + 32
+INDENT_STACK_CAP :: 64
 
 @(private)
 Token_Kind :: enum u8 {
@@ -52,17 +52,15 @@ Token_Flags :: bit_set[Token_Flag; u8]
 
 @(private)
 Token :: struct {
-	span:       sp.Span,
-	text:       string, // Scalar text, anchor/alias name, tag suffix (or full verbatim URI), directive name/version.
-	extra:      string, // Tag handle (e.g. "!", "!!", "!e!"), raw tag source, or %TAG prefix.
-	extra2:     string, // Raw tag token for Node_Props.tag_raw.
-	start_line: u32,
-	end_line:   u32,
-	start_col:  i32,
-	kind:       Token_Kind,
-	style:      Scalar_Style,
-	flags:      Token_Flags,
+	text:  string, // Scalar text, anchor/alias name, tag suffix (or full verbatim URI), directive name/version/handle.
+	span:  sp.Span,
+	line:  u32,
+	kind:  Token_Kind,
+	style: Scalar_Style,
+	flags: Token_Flags,
 }
+
+#assert(size_of(Token) == 32 && align_of(Token) == 8)
 
 @(private)
 Simple_Key :: struct {
@@ -98,12 +96,13 @@ Scanner :: struct {
 	indents:                  []i32,
 	indent_len:               u32,
 
-	// Flow & simple-key state (stack-backed).
+	// Flow & simple-key state (stack-backed, spills to arena when exceeded).
 	flow_level:                i32,
 	flow_min_indent:           i32,
 	flow_is_map:               []bool,
 	simple_keys:               []Simple_Key,
 	simple_keys_len:           u32,
+	active_simple_keys:        u32,
 	simple_key_allowed:        bool,
 	adjacent_value_allowed_at: u32,
 	has_adjacent_value_at:     bool,
@@ -175,6 +174,18 @@ scanner_init :: proc(
 @(private, require_results)
 scanner_span :: #force_inline proc "contextless" (s: ^Scanner, start: u32, end: u32) -> sp.Span {
 	return sp.from_bounds(s.base_offset + start, s.base_offset + end)
+}
+
+@(private, require_results)
+token_source_slice :: #force_inline proc "contextless" (s: ^Scanner, span: sp.Span) -> string {
+	if span.start >= s.base_offset && span.end >= span.start {
+		rel_start := int(span.start - s.base_offset)
+		rel_end := int(span.end - s.base_offset)
+		if rel_end <= len(s.src) {
+			return s.src[rel_start:rel_end]
+		}
+	}
+	return ""
 }
 
 @(private)
@@ -456,15 +467,21 @@ queue_ensure_cap :: proc(s: ^Scanner, needed: u32) -> bool {
 		scanner_emit_oom(s)
 		return false
 	}
-	new_cap := max(len(s.tokens) * 2, int(needed))
+	new_cap := len(s.tokens)
+	if new_cap < 64 {
+		new_cap = 64
+	}
+	for new_cap < int(needed) {
+		new_cap <<= 1
+	}
 	dst, err := arena.alloc_slice(s.a, Token, new_cap)
 	if err != nil {
 		scanner_emit_oom(s)
 		return false
 	}
-	old_cap := u32(len(s.tokens))
+	old_mask := u32(len(s.tokens) - 1)
 	for i in u32(0) ..< s.queue_len {
-		dst[i] = s.tokens[(s.queue_head + i) % old_cap]
+		dst[i] = s.tokens[(s.queue_head + i) & old_mask]
 	}
 	s.tokens = dst
 	s.queue_head = 0
@@ -472,21 +489,25 @@ queue_ensure_cap :: proc(s: ^Scanner, needed: u32) -> bool {
 }
 
 @(private)
-queue_push_back :: proc(s: ^Scanner, tok: Token) {
-	if !queue_ensure_cap(s, s.queue_len + 1) {
-		return
+queue_push_back :: #force_inline proc(s: ^Scanner, tok: Token) #no_bounds_check {
+	if int(s.queue_len) >= len(s.tokens) {
+		if !queue_ensure_cap(s, s.queue_len + 1) {
+			return
+		}
 	}
-	cap := u32(len(s.tokens))
-	idx := (s.queue_head + s.queue_len) % cap
+	mask := u32(len(s.tokens) - 1)
+	idx := (s.queue_head + s.queue_len) & mask
 	s.tokens[idx] = tok
 	s.queue_len += 1
 }
 
 // Insert tok at global token index `target_number` (must be >= s.tokens_parsed).
 @(private)
-queue_insert_at :: proc(s: ^Scanner, target_number: u32, tok: Token) {
-	if !queue_ensure_cap(s, s.queue_len + 1) {
-		return
+queue_insert_at :: proc(s: ^Scanner, target_number: u32, tok: Token) #no_bounds_check {
+	if int(s.queue_len) >= len(s.tokens) {
+		if !queue_ensure_cap(s, s.queue_len + 1) {
+			return
+		}
 	}
 	rel: u32 = 0
 	if target_number > s.tokens_parsed {
@@ -495,18 +516,25 @@ queue_insert_at :: proc(s: ^Scanner, target_number: u32, tok: Token) {
 	if rel > s.queue_len {
 		rel = s.queue_len
 	}
-	cap := u32(len(s.tokens))
+	mask := u32(len(s.tokens) - 1)
+	// O(1) front-insert fast path (~99% of simple `key: val` splices!).
+	if rel == 0 {
+		s.queue_head = (s.queue_head - 1) & mask
+		s.tokens[s.queue_head] = tok
+		s.queue_len += 1
+		return
+	}
 	for i := s.queue_len; i > rel; i -= 1 {
-		dst_idx := (s.queue_head + i) % cap
-		src_idx := (s.queue_head + i - 1) % cap
+		dst_idx := (s.queue_head + i) & mask
+		src_idx := (s.queue_head + i - 1) & mask
 		s.tokens[dst_idx] = s.tokens[src_idx]
 	}
-	s.tokens[(s.queue_head + rel) % cap] = tok
+	s.tokens[(s.queue_head + rel) & mask] = tok
 	s.queue_len += 1
 }
 
 @(private, require_results)
-scanner_peek :: proc(s: ^Scanner) -> (^Token, bool) {
+scanner_peek :: proc(s: ^Scanner) -> (^Token, bool) #no_bounds_check {
 	for need_more_tokens(s) {
 		if s.stopped || s.oom_hit {
 			if s.queue_len > 0 {
@@ -523,26 +551,36 @@ scanner_peek :: proc(s: ^Scanner) -> (^Token, bool) {
 }
 
 @(private)
-scanner_pop :: proc(s: ^Scanner) -> Token {
+scanner_pop :: #force_inline proc(s: ^Scanner) -> Token #no_bounds_check {
 	if s.queue_len == 0 {
-		return Token{kind = .Stream_End}
+		return Token{
+			span = scanner_span(s, s.pos, s.pos),
+			line = s.line,
+			kind = .Stream_End,
+		}
 	}
 	tok := s.tokens[s.queue_head]
-	s.queue_head = (s.queue_head + 1) % u32(len(s.tokens))
+	s.queue_head = (s.queue_head + 1) & u32(len(s.tokens) - 1)
 	s.queue_len -= 1
 	s.tokens_parsed += 1
 	return tok
 }
 
 @(private, require_results)
-need_more_tokens :: proc(s: ^Scanner) -> bool {
+need_more_tokens :: #force_inline proc(s: ^Scanner) -> bool #no_bounds_check {
 	if s.stream_end_produced {
 		return false
 	}
 	if s.queue_len == 0 {
 		return true
 	}
+	if s.active_simple_keys == 0 {
+		return false
+	}
 	stale_simple_keys(s)
+	if s.active_simple_keys == 0 {
+		return false
+	}
 	for i in u32(0) ..< s.simple_keys_len {
 		sk := s.simple_keys[i]
 		if sk.possible && sk.token_number == s.tokens_parsed {
@@ -557,7 +595,10 @@ need_more_tokens :: proc(s: ^Scanner) -> bool {
 // =============================================================================
 
 @(private)
-stale_simple_keys :: proc(s: ^Scanner) {
+stale_simple_keys :: proc(s: ^Scanner) #no_bounds_check {
+	if s.active_simple_keys == 0 {
+		return
+	}
 	for i in u32(0) ..< s.simple_keys_len {
 		sk := &s.simple_keys[i]
 		if sk.possible && (sk.line < s.line || s.pos - sk.offset > 1024) {
@@ -573,12 +614,13 @@ stale_simple_keys :: proc(s: ^Scanner) {
 				)
 			}
 			sk.possible = false
+			s.active_simple_keys -= 1
 		}
 	}
 }
 
 @(private)
-save_simple_key :: proc(s: ^Scanner) {
+save_simple_key :: proc(s: ^Scanner) #no_bounds_check {
 	required := s.flow_level == 0 && s.indent == s.col
 	if !s.simple_key_allowed {
 		return
@@ -594,31 +636,35 @@ save_simple_key :: proc(s: ^Scanner) {
 		line         = s.line,
 		col          = s.col,
 	}
+	s.active_simple_keys += 1
 }
 
 @(private)
-remove_simple_key :: proc(s: ^Scanner) {
+remove_simple_key :: proc(s: ^Scanner) #no_bounds_check {
 	if s.simple_keys_len == 0 {
 		return
 	}
 	sk := &s.simple_keys[s.simple_keys_len - 1]
-	if sk.possible && sk.required {
-		scanner_emit_error(
-			s,
-			DIAG_M_YAML_EXPECTED_TOKEN,
-			scanner_span(s, sk.offset, min(s.pos, u32(len(s.bytes)))),
-			"yaml.expected_colon",
-			"':'",
-			"",
-			"could not find expected ':' after block mapping key",
-		)
+	if sk.possible {
+		if sk.required {
+			scanner_emit_error(
+				s,
+				DIAG_M_YAML_EXPECTED_TOKEN,
+				scanner_span(s, sk.offset, min(s.pos, u32(len(s.bytes)))),
+				"yaml.expected_colon",
+				"':'",
+				"",
+				"could not find expected ':' after block mapping key",
+			)
+		}
+		sk.possible = false
+		s.active_simple_keys -= 1
 	}
-	sk.possible = false
 }
 
 @(private)
 increase_flow_level :: proc(s: ^Scanner, is_map: bool) -> bool {
-	if u32(s.flow_level + 1) > s.max_depth || int(s.simple_keys_len) >= len(s.simple_keys) {
+	if u32(s.flow_level + 1) > s.max_depth {
 		scanner_emit_error(
 			s,
 			DIAG_M_YAML_DEPTH_LIMIT,
@@ -630,6 +676,34 @@ increase_flow_level :: proc(s: ^Scanner, is_map: bool) -> bool {
 		)
 		s.stopped = true
 		return false
+	}
+	if int(s.simple_keys_len) >= len(s.simple_keys) {
+		if s.a == nil {
+			scanner_emit_oom(s)
+			return false
+		}
+		new_cap := max(len(s.simple_keys) * 2, 128)
+		dst, err := arena.alloc_slice(s.a, Simple_Key, new_cap)
+		if err != nil {
+			scanner_emit_oom(s)
+			return false
+		}
+		copy(dst[:s.simple_keys_len], s.simple_keys[:s.simple_keys_len])
+		s.simple_keys = dst
+	}
+	if int(s.flow_level + 1) >= len(s.flow_is_map) {
+		if s.a == nil {
+			scanner_emit_oom(s)
+			return false
+		}
+		new_cap := max(len(s.flow_is_map) * 2, 128)
+		dst, err := arena.alloc_slice(s.a, bool, new_cap)
+		if err != nil {
+			scanner_emit_oom(s)
+			return false
+		}
+		copy(dst[:s.flow_level + 1], s.flow_is_map[:s.flow_level + 1])
+		s.flow_is_map = dst
 	}
 	if s.flow_level == 0 {
 		s.flow_min_indent = s.indent + 1
@@ -646,6 +720,10 @@ decrease_flow_level :: proc(s: ^Scanner) {
 	if s.flow_level > 0 {
 		s.flow_level -= 1
 		if s.simple_keys_len > 1 {
+			if s.simple_keys[s.simple_keys_len - 1].possible {
+				s.simple_keys[s.simple_keys_len - 1].possible = false
+				s.active_simple_keys -= 1
+			}
 			s.simple_keys_len -= 1
 		}
 	}
@@ -666,7 +744,7 @@ roll_indent :: proc(
 		return true
 	}
 	if s.indent < column {
-		if u32(s.indent_len) >= s.max_depth || int(s.indent_len) >= len(s.indents) {
+		if u32(s.indent_len) >= s.max_depth {
 			scanner_emit_error(
 				s,
 				DIAG_M_YAML_DEPTH_LIMIT,
@@ -679,16 +757,28 @@ roll_indent :: proc(
 			s.stopped = true
 			return false
 		}
+		if int(s.indent_len) >= len(s.indents) {
+			if s.a == nil {
+				scanner_emit_oom(s)
+				return false
+			}
+			new_cap := max(len(s.indents) * 2, 128)
+			dst, err := arena.alloc_slice(s.a, i32, new_cap)
+			if err != nil {
+				scanner_emit_oom(s)
+				return false
+			}
+			copy(dst[:s.indent_len], s.indents[:s.indent_len])
+			s.indents = dst
+		}
 		s.indents[s.indent_len] = s.indent
 		s.indent_len += 1
 		s.indent = column
 
 		tok := Token{
-			span       = scanner_span(s, offset, offset),
-			start_line = line,
-			end_line   = line,
-			start_col  = column,
-			kind       = kind,
+			span = scanner_span(s, offset, offset),
+			line = line,
+			kind = kind,
 		}
 		if insert_number < 0 {
 			queue_push_back(s, tok)
@@ -712,11 +802,9 @@ unroll_indent :: proc(s: ^Scanner, column: i32) {
 		s.indent_len -= 1
 		s.indent = s.indents[s.indent_len]
 		queue_push_back(s, Token{
-			span       = scanner_span(s, s.pos, s.pos),
-			start_line = s.line,
-			end_line   = s.line,
-			start_col  = s.col,
-			kind       = .Block_End,
+			span = scanner_span(s, s.pos, s.pos),
+			line = s.line,
+			kind = .Block_End,
 		})
 	}
 }
@@ -880,7 +968,7 @@ scan_to_next_token :: proc(s: ^Scanner) #no_bounds_check {
 			c_start := s.pos
 			c_end := scan_line_end_simd(s.bytes, s.pos)
 			scanner_record_comment(s, c_start, c_end)
-			advance_to_same_line(s, c_end)
+			s.pos = c_end
 			s.saw_ws_before_token = true
 			continue
 		}
@@ -929,21 +1017,23 @@ fetch_next_token :: proc(s: ^Scanner) #no_bounds_check {
 	if !s.stream_start_produced {
 		s.stream_start_produced = true
 		queue_push_back(s, Token{
-			span       = scanner_span(s, s.pos, s.pos),
-			start_line = s.line,
-			end_line   = s.line,
-			start_col  = s.col,
-			kind       = .Stream_Start,
+			span = scanner_span(s, s.pos, s.pos),
+			line = s.line,
+			kind = .Stream_Start,
 		})
 		return
 	}
 
+	prev_pos := s.pos
+	prev_line := s.line
 	scan_to_next_token(s)
 	if s.stopped || s.oom_hit {
 		return
 	}
 
-	stale_simple_keys(s)
+	if s.active_simple_keys > 0 && (s.line != prev_line || s.pos != prev_pos) {
+		stale_simple_keys(s)
+	}
 	unroll_indent(s, s.col)
 
 	if at_eof(s) {
@@ -1044,7 +1134,7 @@ fetch_next_token :: proc(s: ^Scanner) #no_bounds_check {
 			"#",
 			"comments must be separated from preceding tokens by whitespace",
 		)
-		advance_to_same_line(s, c_end)
+		s.pos = c_end
 		return
 	}
 
@@ -1076,11 +1166,9 @@ fetch_stream_end :: proc(s: ^Scanner) {
 	s.simple_key_allowed = false
 	s.stream_end_produced = true
 	queue_push_back(s, Token{
-		span       = scanner_span(s, s.pos, s.pos),
-		start_line = s.line,
-		end_line   = s.line,
-		start_col  = s.col,
-		kind       = .Stream_End,
+		span = scanner_span(s, s.pos, s.pos),
+		line = s.line,
+		kind = .Stream_End,
 	})
 }
 
@@ -1092,7 +1180,6 @@ fetch_document_indicator :: proc(s: ^Scanner, kind: Token_Kind) #no_bounds_check
 
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	s.pos += 3
 	s.col += 3
 
@@ -1111,7 +1198,7 @@ fetch_document_indicator :: proc(s: ^Scanner, kind: Token_Kind) #no_bounds_check
 				c_start := s.pos
 				c_end := scan_line_end_simd(s.bytes, s.pos)
 				scanner_record_comment(s, c_start, c_end)
-				advance_to_same_line(s, c_end)
+				s.pos = c_end
 			} else {
 				err_start := s.pos
 				line_end := scan_line_end_simd(s.bytes, s.pos)
@@ -1124,17 +1211,15 @@ fetch_document_indicator :: proc(s: ^Scanner, kind: Token_Kind) #no_bounds_check
 					s.src[err_start:line_end],
 					"unexpected content after '...' document end marker",
 				)
-				advance_to_same_line(s, line_end)
+				s.pos = line_end
 			}
 		}
 	}
 
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, start + 3),
-		start_line = start_line,
-		end_line   = start_line,
-		start_col  = start_col,
-		kind       = kind,
+		span = scanner_span(s, start, start + 3),
+		line = start_line,
+		kind = kind,
 	})
 }
 
@@ -1225,12 +1310,10 @@ fetch_directive :: proc(s: ^Scanner) #no_bounds_check {
 		// Must be followed by whitespace/EOL/EOF, then only optional comment.
 		scan_directive_trailing(s, start, ver_end)
 		queue_push_back(s, Token{
-			span       = scanner_span(s, start, ver_end),
-			text       = s.src[ver_start:ver_end],
-			start_line = start_line,
-			end_line   = start_line,
-			start_col  = 0,
-			kind       = .Version_Directive,
+			text = s.src[ver_start:ver_end],
+			span = scanner_span(s, start, ver_end),
+			line = start_line,
+			kind = .Version_Directive,
 		})
 		return
 	}
@@ -1337,27 +1420,22 @@ fetch_directive :: proc(s: ^Scanner) #no_bounds_check {
 		tok_end := s.pos
 		scan_directive_trailing(s, start, tok_end)
 		queue_push_back(s, Token{
-			span       = scanner_span(s, start, tok_end),
-			text       = handle,
-			extra      = prefix,
-			start_line = start_line,
-			end_line   = start_line,
-			start_col  = 0,
-			kind       = .Tag_Directive,
+			text = handle,
+			span = scanner_span(s, start, tok_end),
+			line = start_line,
+			kind = .Tag_Directive,
 		})
 		return
 	}
 
 	// Reserved directive (%FOO ...): YAML 1.2.2 §6.8.1 allows unknown directives (ignored).
 	line_end := scan_line_end_simd(s.bytes, s.pos)
-	advance_to_same_line(s, line_end)
+	s.pos = line_end
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, line_end),
-		text       = name,
-		start_line = start_line,
-		end_line   = start_line,
-		start_col  = 0,
-		kind       = .Reserved_Directive,
+		text = name,
+		span = scanner_span(s, start, line_end),
+		line = start_line,
+		kind = .Reserved_Directive,
 	})
 }
 
@@ -1422,17 +1500,14 @@ fetch_flow_collection_start :: proc(s: ^Scanner, kind: Token_Kind) {
 
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	s.pos += 1
 	s.col += 1
 
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, s.pos),
-		start_line = start_line,
-		end_line   = start_line,
-		start_col  = start_col,
-		kind       = kind,
-		flags      = {.Flow_Context},
+		span  = scanner_span(s, start, s.pos),
+		line  = start_line,
+		kind  = kind,
+		flags = {.Flow_Context},
 	})
 }
 
@@ -1444,7 +1519,6 @@ fetch_flow_collection_end :: proc(s: ^Scanner, kind: Token_Kind) {
 
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	s.pos += 1
 	s.col += 1
 	if s.flow_level > 0 {
@@ -1457,12 +1531,10 @@ fetch_flow_collection_end :: proc(s: ^Scanner, kind: Token_Kind) {
 	}
 
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, s.pos),
-		start_line = start_line,
-		end_line   = start_line,
-		start_col  = start_col,
-		kind       = kind,
-		flags      = {.Flow_Context},
+		span  = scanner_span(s, start, s.pos),
+		line  = start_line,
+		kind  = kind,
+		flags = {.Flow_Context},
 	})
 }
 
@@ -1475,17 +1547,14 @@ fetch_flow_entry :: proc(s: ^Scanner) {
 
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	s.pos += 1
 	s.col += 1
 
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, s.pos),
-		start_line = start_line,
-		end_line   = start_line,
-		start_col  = start_col,
-		kind       = .Flow_Entry,
-		flags      = {.Flow_Context},
+		span  = scanner_span(s, start, s.pos),
+		line  = start_line,
+		kind  = .Flow_Entry,
+		flags = {.Flow_Context},
 	})
 }
 
@@ -1537,16 +1606,13 @@ fetch_block_entry :: proc(s: ^Scanner) {
 
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	s.pos += 1
 	s.col += 1
 
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, s.pos),
-		start_line = start_line,
-		end_line   = start_line,
-		start_col  = start_col,
-		kind       = .Block_Entry,
+		span = scanner_span(s, start, s.pos),
+		line = start_line,
+		kind = .Block_Entry,
 	})
 }
 
@@ -1590,7 +1656,6 @@ fetch_key :: proc(s: ^Scanner) {
 
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	s.pos += 1
 	s.col += 1
 
@@ -1599,12 +1664,10 @@ fetch_key :: proc(s: ^Scanner) {
 		flags += {.Flow_Context}
 	}
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, s.pos),
-		start_line = start_line,
-		end_line   = start_line,
-		start_col  = start_col,
-		kind       = .Key,
-		flags      = flags,
+		span  = scanner_span(s, start, s.pos),
+		line  = start_line,
+		kind  = .Key,
+		flags = flags,
 	})
 }
 
@@ -1616,12 +1679,16 @@ fetch_value :: proc(s: ^Scanner) {
 	s.in_document = true
 
 	if sk.possible {
+		sk_copy := sk^
+		sk.possible = false
+		s.active_simple_keys -= 1
+
 		// Check tab-after-indicator before compact block mapping (`-\ta: 1`, `?\ta: 1`, `:\ta: 1`).
-		if s.flow_level == 0 && s.seen_tab_after_indicator && sk.line == s.tab_after_indicator_line {
+		if s.flow_level == 0 && s.seen_tab_after_indicator && sk_copy.line == s.tab_after_indicator_line {
 			scanner_emit_error(
 				s,
 				DIAG_M_YAML_TAB_INDENT,
-				scanner_span(s, sk.offset, s.pos + 1),
+				scanner_span(s, sk_copy.offset, s.pos + 1),
 				"yaml.tab_before_block_map",
 				"spaces",
 				"tab",
@@ -1631,25 +1698,22 @@ fetch_value :: proc(s: ^Scanner) {
 
 		// Splice synthetic Key token before the simple key's first token.
 		key_tok := Token{
-			span       = scanner_span(s, sk.offset, sk.offset),
-			start_line = sk.line,
-			end_line   = sk.line,
-			start_col  = sk.col,
-			kind       = .Key,
+			span = scanner_span(s, sk_copy.offset, sk_copy.offset),
+			line = sk_copy.line,
+			kind = .Key,
 		}
 		if s.flow_level > 0 {
 			key_tok.flags += {.Flow_Context}
 		}
-		queue_insert_at(s, sk.token_number, key_tok)
+		queue_insert_at(s, sk_copy.token_number, key_tok)
 
 		// If in block context and simple key starts a deeper mapping, splice Block_Map_Start right before Key.
 		if s.flow_level == 0 {
-			if !roll_indent(s, sk.col, i64(sk.token_number), .Block_Map_Start, sk.offset, sk.line) {
+			if !roll_indent(s, sk_copy.col, i64(sk_copy.token_number), .Block_Map_Start, sk_copy.offset, sk_copy.line) {
 				return
 			}
 		}
 
-		sk.possible = false
 		s.simple_key_allowed = false
 	} else {
 		// Complex/explicit mapping value or empty key (`: value`).
@@ -1690,7 +1754,6 @@ fetch_value :: proc(s: ^Scanner) {
 
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	s.pos += 1
 	s.col += 1
 
@@ -1699,12 +1762,10 @@ fetch_value :: proc(s: ^Scanner) {
 		flags += {.Flow_Context}
 	}
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, s.pos),
-		start_line = start_line,
-		end_line   = start_line,
-		start_col  = start_col,
-		kind       = .Value,
-		flags      = flags,
+		span  = scanner_span(s, start, s.pos),
+		line  = start_line,
+		kind  = .Value,
+		flags = flags,
 	})
 }
 
@@ -1732,7 +1793,6 @@ fetch_alias :: proc(s: ^Scanner) {
 scan_anchor_or_alias :: proc(s: ^Scanner, kind: Token_Kind) #no_bounds_check {
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	n := len(s.bytes)
 
 	s.pos += 1 // skip '&' or '*'
@@ -1777,13 +1837,11 @@ scan_anchor_or_alias :: proc(s: ^Scanner, kind: Token_Kind) #no_bounds_check {
 		flags += {.Flow_Context}
 	}
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, s.pos),
-		text       = name,
-		start_line = start_line,
-		end_line   = start_line,
-		start_col  = start_col,
-		kind       = kind,
-		flags      = flags,
+		text  = name,
+		span  = scanner_span(s, start, s.pos),
+		line  = start_line,
+		kind  = kind,
+		flags = flags,
 	})
 }
 
@@ -1795,7 +1853,6 @@ fetch_tag :: proc(s: ^Scanner) #no_bounds_check {
 
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	n := len(s.bytes)
 
 	s.pos += 1 // skip '!'
@@ -1848,15 +1905,11 @@ fetch_tag :: proc(s: ^Scanner) #no_bounds_check {
 		}
 		flags += {.Verbatim_Tag}
 		queue_push_back(s, Token{
-			span       = scanner_span(s, start, s.pos),
-			text       = uri,
-			extra      = "",
-			extra2     = s.src[start:s.pos],
-			start_line = start_line,
-			end_line   = start_line,
-			start_col  = start_col,
-			kind       = .Tag,
-			flags      = flags,
+			text  = uri,
+			span  = scanner_span(s, start, s.pos),
+			line  = start_line,
+			kind  = .Tag,
+			flags = flags,
 		})
 		return
 	}
@@ -1864,28 +1917,22 @@ fetch_tag :: proc(s: ^Scanner) #no_bounds_check {
 	// Non-specific tag `!` followed by blank/EOL/EOF/flow-indicator
 	if int(s.pos) >= n || is_blank_or_eol(s.bytes[s.pos]) || is_flow_indicator(s.bytes[s.pos]) {
 		queue_push_back(s, Token{
-			span       = scanner_span(s, start, s.pos),
-			text       = "",
-			extra      = "!",
-			extra2     = "!",
-			start_line = start_line,
-			end_line   = start_line,
-			start_col  = start_col,
-			kind       = .Tag,
-			flags      = flags,
+			text  = "",
+			span  = scanner_span(s, start, s.pos),
+			line  = start_line,
+			kind  = .Tag,
+			flags = flags,
 		})
 		return
 	}
 
 	// Shorthand tag: `!!suffix`, `!handle!suffix`, or `!local`
-	handle := "!"
 	suffix_start := s.pos
 
 	if s.bytes[s.pos] == '!' {
 		// Secondary tag handle `!!`
 		s.pos += 1
 		s.col += 1
-		handle = "!!"
 		suffix_start = s.pos
 	} else {
 		// Probe for named handle `!word!`
@@ -1894,7 +1941,6 @@ fetch_tag :: proc(s: ^Scanner) #no_bounds_check {
 			probe += 1
 		}
 		if int(probe) < n && s.bytes[probe] == '!' {
-			handle = s.src[start:probe + 1]
 			s.col += i32(probe + 1 - s.pos)
 			s.pos = probe + 1
 			suffix_start = s.pos
@@ -1930,15 +1976,11 @@ fetch_tag :: proc(s: ^Scanner) #no_bounds_check {
 	}
 
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, s.pos),
-		text       = suffix,
-		extra      = handle,
-		extra2     = s.src[start:s.pos],
-		start_line = start_line,
-		end_line   = start_line,
-		start_col  = start_col,
-		kind       = .Tag,
-		flags      = flags,
+		text  = suffix,
+		span  = scanner_span(s, start, s.pos),
+		line  = start_line,
+		kind  = .Tag,
+		flags = flags,
 	})
 }
 
@@ -1961,7 +2003,6 @@ fetch_block_scalar :: proc(s: ^Scanner, style: Scalar_Style) #no_bounds_check {
 
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	n := len(s.bytes)
 
 	s.pos += 1 // skip '|' or '>'
@@ -2039,7 +2080,7 @@ fetch_block_scalar :: proc(s: ^Scanner, style: Scalar_Style) #no_bounds_check {
 			c_start := s.pos
 			c_end := scan_line_end_simd(s.bytes, s.pos)
 			scanner_record_comment(s, c_start, c_end)
-			advance_to_same_line(s, c_end)
+			s.pos = c_end
 		} else {
 			err_start := s.pos
 			line_end := scan_line_end_simd(s.bytes, s.pos)
@@ -2053,7 +2094,7 @@ fetch_block_scalar :: proc(s: ^Scanner, style: Scalar_Style) #no_bounds_check {
 				s.src[err_start:line_end],
 				"unexpected characters in block scalar header",
 			)
-			advance_to_same_line(s, line_end)
+			s.pos = line_end
 		}
 	}
 
@@ -2061,13 +2102,11 @@ fetch_block_scalar :: proc(s: ^Scanner, style: Scalar_Style) #no_bounds_check {
 	if !advance_line_break(s) {
 		// EOF right after header -> empty string.
 		queue_push_back(s, Token{
-			span       = scanner_span(s, start, s.pos),
-			text       = "",
-			start_line = start_line,
-			end_line   = s.line,
-			start_col  = start_col,
-			kind       = .Scalar,
-			style      = style,
+			text  = "",
+			span  = scanner_span(s, start, s.pos),
+			line  = start_line,
+			kind  = .Scalar,
+			style = style,
 		})
 		return
 	}
@@ -2093,13 +2132,12 @@ fetch_block_scalar :: proc(s: ^Scanner, style: Scalar_Style) #no_bounds_check {
 	has_content := false
 	prev_line_more_indented := false
 	last_end_pos := s.pos
-	last_end_line := s.line
 
 	// Also track per-empty-line extra spaces when content_indent is known (e.g. space-only lines
 	// with MORE spaces than content_indent carry those extra spaces as content!).
 	// We handle that directly once content_indent is known; before content_indent is known,
 	// any empty line with spaces > content_indent is illegal per §8.1.1.1!
-	for int(s.pos) < n && !s.stopped {
+	for int(s.pos) < n && !s.stopped && !buf.oom_hit {
 		line_start := s.pos
 
 		// Document markers `---` or `...` at column 0 always terminate block scalars!
@@ -2128,7 +2166,6 @@ fetch_block_scalar :: proc(s: ^Scanner, style: Scalar_Style) #no_bounds_check {
 				s.pos = sp_end
 				s.col = spaces
 				last_end_pos = s.pos
-				last_end_line = s.line
 				if !advance_line_break(s) {
 					break
 				}
@@ -2142,7 +2179,6 @@ fetch_block_scalar :: proc(s: ^Scanner, style: Scalar_Style) #no_bounds_check {
 				s.pos = sp_end
 				s.col = spaces
 				last_end_pos = s.pos
-				last_end_line = s.line
 				if !advance_line_break(s) {
 					break
 				}
@@ -2284,9 +2320,8 @@ fetch_block_scalar :: proc(s: ^Scanner, style: Scalar_Style) #no_bounds_check {
 		buf_push_bytes(&buf, s.bytes[content_start:line_end])
 		prev_line_more_indented = curr_more_indented
 
-		advance_to_same_line(s, line_end)
+		s.pos = line_end
 		last_end_pos = s.pos
-		last_end_line = s.line
 		if !advance_line_break(s) {
 			break
 		}
@@ -2316,14 +2351,12 @@ fetch_block_scalar :: proc(s: ^Scanner, style: Scalar_Style) #no_bounds_check {
 	}
 
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, last_end_pos),
-		text       = text,
-		start_line = start_line,
-		end_line   = last_end_line,
-		start_col  = start_col,
-		kind       = .Scalar,
-		style      = style,
-		flags      = {.Escaped},
+		text  = text,
+		span  = scanner_span(s, start, last_end_pos),
+		line  = start_line,
+		kind  = .Scalar,
+		style = style,
+		flags = {.Escaped},
 	})
 }
 
@@ -2339,7 +2372,6 @@ fetch_single_quoted_scalar :: proc(s: ^Scanner) #no_bounds_check {
 
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	n := len(s.bytes)
 
 	s.pos += 1 // skip opening '\''
@@ -2364,14 +2396,12 @@ fetch_single_quoted_scalar :: proc(s: ^Scanner) #no_bounds_check {
 				flags += {.Flow_Context}
 			}
 			queue_push_back(s, Token{
-				span       = scanner_span(s, start, s.pos),
-				text       = text,
-				start_line = start_line,
-				end_line   = s.line,
-				start_col  = start_col,
-				kind       = .Scalar,
-				style      = .Single_Quoted,
-				flags      = flags,
+				text  = text,
+				span  = scanner_span(s, start, s.pos),
+				line  = start_line,
+				kind  = .Scalar,
+				style = .Single_Quoted,
+				flags = flags,
 			})
 			return
 		}
@@ -2385,7 +2415,7 @@ fetch_single_quoted_scalar :: proc(s: ^Scanner) #no_bounds_check {
 	min_cont_indent := s.flow_min_indent if s.flow_level > 0 else (s.indent + 1)
 	closed := false
 
-	for int(s.pos) < n && !s.stopped {
+	for int(s.pos) < n && !s.stopped && !buf.oom_hit {
 		chunk_start := s.pos
 		next_stop := scan_single_quoted_simd(s.bytes, s.pos)
 		if next_stop > chunk_start {
@@ -2413,6 +2443,7 @@ fetch_single_quoted_scalar :: proc(s: ^Scanner) #no_bounds_check {
 			buf_trim_trailing_blanks(&buf, 0)
 			// Fold line breaks and skip leading indentation on continuation lines.
 			breaks: u32 = 0
+			hit_doc_marker := false
 			for int(s.pos) < n {
 				if !advance_line_break(s) {
 					break
@@ -2429,7 +2460,7 @@ fetch_single_quoted_scalar :: proc(s: ^Scanner) #no_bounds_check {
 						"document marker",
 						"document marker encountered inside single-quoted scalar",
 					)
-					s.stopped = false // Allow recovery at doc marker
+					hit_doc_marker = true
 					break
 				}
 				// Skip leading spaces, validate continuation indentation.
@@ -2459,6 +2490,9 @@ fetch_single_quoted_scalar :: proc(s: ^Scanner) #no_bounds_check {
 				// Skip remaining leading inline whitespace (tabs/spaces) after indentation.
 				s.col += i32(ws_end - s.pos)
 				s.pos = ws_end
+				break
+			}
+			if hit_doc_marker {
 				break
 			}
 			if breaks == 1 {
@@ -2500,14 +2534,12 @@ fetch_single_quoted_scalar :: proc(s: ^Scanner) #no_bounds_check {
 		flags += {.Flow_Context}
 	}
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, s.pos),
-		text       = text,
-		start_line = start_line,
-		end_line   = s.line,
-		start_col  = start_col,
-		kind       = .Scalar,
-		style      = .Single_Quoted,
-		flags      = flags,
+		text  = text,
+		span  = scanner_span(s, start, s.pos),
+		line  = start_line,
+		kind  = .Scalar,
+		style = .Single_Quoted,
+		flags = flags,
 	})
 }
 
@@ -2523,7 +2555,6 @@ fetch_double_quoted_scalar :: proc(s: ^Scanner) #no_bounds_check {
 
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	n := len(s.bytes)
 
 	s.pos += 1 // skip opening '"'
@@ -2547,14 +2578,12 @@ fetch_double_quoted_scalar :: proc(s: ^Scanner) #no_bounds_check {
 			flags += {.Flow_Context}
 		}
 		queue_push_back(s, Token{
-			span       = scanner_span(s, start, s.pos),
-			text       = text,
-			start_line = start_line,
-			end_line   = s.line,
-			start_col  = start_col,
-			kind       = .Scalar,
-			style      = .Double_Quoted,
-			flags      = flags,
+			text  = text,
+			span  = scanner_span(s, start, s.pos),
+			line  = start_line,
+			kind  = .Scalar,
+			style = .Double_Quoted,
+			flags = flags,
 		})
 		return
 	}
@@ -2569,7 +2598,7 @@ fetch_double_quoted_scalar :: proc(s: ^Scanner) #no_bounds_check {
 	// Track byte length in buf up to which whitespace was produced by escapes (must NOT be trimmed at line fold!).
 	escaped_ws_floor: u32 = 0
 
-	for int(s.pos) < n && !s.stopped {
+	for int(s.pos) < n && !s.stopped && !buf.oom_hit {
 		chunk_start := s.pos
 		next_stop := scan_double_quoted_simd(s.bytes, s.pos)
 		if next_stop > chunk_start {
@@ -2880,14 +2909,12 @@ fetch_double_quoted_scalar :: proc(s: ^Scanner) #no_bounds_check {
 		flags += {.Flow_Context}
 	}
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, s.pos),
-		text       = text,
-		start_line = start_line,
-		end_line   = s.line,
-		start_col  = start_col,
-		kind       = .Scalar,
-		style      = .Double_Quoted,
-		flags      = flags,
+		text  = text,
+		span  = scanner_span(s, start, s.pos),
+		line  = start_line,
+		kind  = .Scalar,
+		style = .Double_Quoted,
+		flags = flags,
 	})
 }
 
@@ -2904,21 +2931,18 @@ fetch_plain_scalar :: proc(s: ^Scanner) #no_bounds_check {
 
 	start := s.pos
 	start_line := s.line
-	start_col := s.col
 	n := len(s.bytes)
 	in_flow := s.flow_level > 0
 	min_indent := s.flow_min_indent if in_flow else (s.indent + 1)
 
 	inline_buf: [256]u8 = ---
 	buf: Arena_Byte_Buf
-	buf_init(&buf, s.a, inline_buf[:])
 	multiline := false
 
 	end_pos := start
-	end_line := start_line
 	first_line_end := start
 
-	for int(s.pos) < n && !s.stopped {
+	for int(s.pos) < n && !s.stopped && !buf.oom_hit {
 		// Scan non-blank plain content on current line until terminator or EOL.
 		line_seg_start := s.pos
 		ws_start := s.pos
@@ -2960,7 +2984,6 @@ fetch_plain_scalar :: proc(s: ^Scanner) #no_bounds_check {
 					s.pos = stop
 				}
 				end_pos = s.pos
-				end_line = s.line
 			}
 
 			if int(s.pos) >= n {
@@ -2991,7 +3014,6 @@ fetch_plain_scalar :: proc(s: ^Scanner) #no_bounds_check {
 				s.pos += 1
 				s.col += 1
 				end_pos = s.pos
-				end_line = s.line
 				continue
 			}
 
@@ -3006,7 +3028,6 @@ fetch_plain_scalar :: proc(s: ^Scanner) #no_bounds_check {
 				s.pos += 1
 				s.col += 1
 				end_pos = s.pos
-				end_line = s.line
 				continue
 			}
 
@@ -3114,9 +3135,10 @@ fetch_plain_scalar :: proc(s: ^Scanner) #no_bounds_check {
 			break
 		}
 
-		// Plain scalar continues on the next line! Switch to arena buffer if this is line 2.
+		// Plain scalar continues on the next line! Initialize arena buffer lazily on line 2.
 		if !multiline {
 			multiline = true
+			buf_init(&buf, s.a, inline_buf[:])
 			buf_push_bytes(&buf, s.bytes[start:first_line_end])
 		}
 		if breaks == 1 {
@@ -3160,13 +3182,11 @@ fetch_plain_scalar :: proc(s: ^Scanner) #no_bounds_check {
 	}
 
 	queue_push_back(s, Token{
-		span       = scanner_span(s, start, end_pos),
-		text       = text,
-		start_line = start_line,
-		end_line   = end_line,
-		start_col  = start_col,
-		kind       = .Scalar,
-		style      = .Plain,
-		flags      = flags,
+		text  = text,
+		span  = scanner_span(s, start, end_pos),
+		line  = start_line,
+		kind  = .Scalar,
+		style = .Plain,
+		flags = flags,
 	})
 }
