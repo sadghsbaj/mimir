@@ -162,7 +162,7 @@ parse_object_pattern :: proc(p: ^Parser) -> ^ast.Object_Pattern {
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Curly)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
 	defer ctx_restore(p, prev_ctx)
 
 	props: Small_Buf(^ast.Binding_Property, 4) = ---
@@ -267,7 +267,7 @@ parse_array_pattern :: proc(p: ^Parser) -> ^ast.Array_Pattern {
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Brack)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
 	defer ctx_restore(p, prev_ctx)
 
 	elems: Small_Buf(ast.Array_Pattern_Elem, 4) = ---
@@ -374,6 +374,7 @@ parse_formal_parameters_with_this :: proc(
 	p: ^Parser,
 	kind: ast.Formal_Param_Kind,
 	allow_param_props: bool,
+	allow_param_decs := false,
 ) -> (
 	this_param: ^ast.Ts_This_Parameter,
 	params: ^ast.Formal_Parameters,
@@ -382,7 +383,7 @@ parse_formal_parameters_with_this :: proc(
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Paren)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
 	defer ctx_restore(p, prev_ctx)
 
 	items: Small_Buf(^ast.Formal_Parameter, 4) = ---
@@ -407,6 +408,21 @@ parse_formal_parameters_with_this :: proc(
 	}
 
 	for !at(p, .R_Paren) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		param_start := cur_start(p)
+		param_decs: []^ast.Decorator
+		if ts && at(p, .At) {
+			dec_ctx := ctx_with(p, {}, {.Disallow_Await_Expr, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type})
+			param_decs = parse_decorators(p)
+			ctx_restore(p, dec_ctx)
+			if !allow_param_decs {
+				for dec in param_decs {
+					if dec != nil {
+						_ = error_at(p, diag.DIAG_T_INVALID_DECORATOR_TARGET, dec.span, "decorator_only_on_class_method_param")
+					}
+				}
+			}
+		}
+
 		if at(p, .Dot3) {
 			rest_start := cur_start(p)
 			bump_any(p)
@@ -449,7 +465,12 @@ parse_formal_parameters_with_this :: proc(
 				ast.Binding_Rest_Element{span = bre_span, argument = arg},
 				.Binding_Rest_Element,
 			)
-			rest_span := span_enclosing(end_span(p, rest_start), bre.span)
+			rest_span := span_enclosing(end_span(p, param_start), bre.span)
+			for dec in param_decs {
+				if dec != nil {
+					rest_span = span_enclosing(rest_span, dec.span)
+				}
+			}
 			if rest_type_ann != nil {
 				rest_span = span_enclosing(rest_span, rest_type_ann.span)
 			}
@@ -457,6 +478,7 @@ parse_formal_parameters_with_this :: proc(
 				p,
 				ast.Formal_Parameter_Rest{
 					span            = rest_span,
+					decorators      = param_decs,
 					rest            = bre,
 					type_annotation = rest_type_ann,
 				},
@@ -490,17 +512,14 @@ parse_formal_parameters_with_this :: proc(
 			break
 		}
 
-		param_start := cur_start(p)
-		param_decs: []^ast.Decorator
 		accessibility := ast.Ts_Accessibility.None
 		param_flags: ast.Param_Flags
+		has_param_prop_mods := false
 
 		if ts {
-			if at(p, .At) {
-				param_decs = parse_decorators(p)
-			}
 			mods := parse_modifiers(p, false, false)
 			if mods.kinds != {} {
+				has_param_prop_mods = true
 				allowed_param_mods := Modifier_Kinds{.Public, .Private, .Protected, .Readonly, .Override}
 				if !allow_param_props {
 					for mk in Modifier_Kind {
@@ -531,6 +550,23 @@ parse_formal_parameters_with_this :: proc(
 		}
 
 		pat := parse_binding_pattern(p)
+		if ts && allow_param_props && has_param_prop_mods {
+			if bi, is_bi := pat.(^ast.Binding_Ident); !is_bi || bi == nil {
+				_ = error_at(
+					p,
+					diag.DIAG_T_INVALID_PARAM_PROPERTY,
+					ast.pattern_span(pat),
+					"param_property_cannot_be_binding_pattern",
+				)
+			} else if bi.name == "constructor" {
+				_ = error_at(
+					p,
+					diag.DIAG_T_INVALID_PARAM_PROPERTY,
+					bi.span,
+					"constructor_cannot_be_param_property_name",
+				)
+			}
+		}
 		type_ann: ^ast.Ts_Type_Annotation
 		if ts {
 			if eat(p, .Question) {

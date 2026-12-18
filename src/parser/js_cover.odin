@@ -72,7 +72,7 @@ parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
 	base := len(p.state.cover_elements)
 	p.state.cover_depth += 1
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
 	has_trailing_comma, trailing_comma_span, has_spread := _parse_cover_list(p)
 	ctx_restore(p, prev_ctx)
 
@@ -122,28 +122,55 @@ parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
 		return parse_arrow_function_rest(p, start, params, false, pure)
 	}
 
-	if ts && at(p, .Colon) && !has_fatal_error(p) {
+	if ts && at(p, .Colon) && !has_fatal_error(p) && _is_cover_param_list(p, p.state.cover_elements[base:]) {
 		ret_cp := checkpoint(p)
+		cover_end := len(p.state.cover_elements)
 		ret_type := parse_ts_return_type_annotation(p)
 		if !has_fatal_error(p) && at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
-			elems := p.state.cover_elements[base:]
-			params := _cover_elements_to_formal_params(
-				p,
-				start,
-				paren_end,
-				elems,
-				has_trailing_comma,
-				trailing_comma_span,
-				false,
-			)
-			resize(&p.state.cover_elements, base)
-			p.state.cover_depth -= 1
-			if p.state.cover_depth == 0 {
-				clear(&p.state.cover_parenthesized)
+			if ctx_has_disallow_arrow_return_type(p.ctx) {
+				_ = expect_arrow(p)
+				body, is_expr := parse_arrow_function_body(p, false)
+				if !has_fatal_error(p) && at(p, .Colon) {
+					elems := p.state.cover_elements[base:cover_end]
+					params := _cover_elements_to_formal_params(
+						p,
+						start,
+						paren_end,
+						elems,
+						has_trailing_comma,
+						trailing_comma_span,
+						false,
+					)
+					resize(&p.state.cover_elements, base)
+					p.state.cover_depth -= 1
+					if p.state.cover_depth == 0 {
+						clear(&p.state.cover_parenthesized)
+					}
+					return finish_arrow_function_expr(p, start, nil, params, ret_type, body, is_expr, false, pure)
+				}
+				resize(&p.state.cover_elements, cover_end)
+				rewind(p, ret_cp)
+			} else {
+				elems := p.state.cover_elements[base:]
+				params := _cover_elements_to_formal_params(
+					p,
+					start,
+					paren_end,
+					elems,
+					has_trailing_comma,
+					trailing_comma_span,
+					false,
+				)
+				resize(&p.state.cover_elements, base)
+				p.state.cover_depth -= 1
+				if p.state.cover_depth == 0 {
+					clear(&p.state.cover_parenthesized)
+				}
+				return parse_arrow_function_rest_ts(p, start, nil, params, ret_type, false, pure)
 			}
-			return parse_arrow_function_rest_ts(p, start, nil, params, ret_type, false, pure)
+		} else {
+			rewind(p, ret_cp)
 		}
-		rewind(p, ret_cp)
 	}
 
 	// Parenthesized expression (not an arrow function).
@@ -283,17 +310,35 @@ parse_cover_async_call_or_arrow :: proc(
 			ret_cp := checkpoint(p)
 			ret_type := parse_ts_return_type_annotation(p)
 			if !has_fatal_error(p) && at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
-				params := alloc_node(
-					p,
-					ast.Formal_Parameters{
-						span = sp.from_bounds(lparen_start, max(lparen_start, ret_cp.prev_token_end)),
-						kind = .Arrow_Formal,
-					},
-					.Formal_Parameters,
-				)
-				return parse_arrow_function_rest_ts(p, start, nil, params, ret_type, true, arrow_pure), true
+				if ctx_has_disallow_arrow_return_type(p.ctx) {
+					_ = expect_arrow(p)
+					body, is_expr := parse_arrow_function_body(p, true)
+					if !has_fatal_error(p) && at(p, .Colon) {
+						params := alloc_node(
+							p,
+							ast.Formal_Parameters{
+								span = sp.from_bounds(lparen_start, max(lparen_start, ret_cp.prev_token_end)),
+								kind = .Arrow_Formal,
+							},
+							.Formal_Parameters,
+						)
+						return finish_arrow_function_expr(p, start, nil, params, ret_type, body, is_expr, true, arrow_pure), true
+					}
+					rewind(p, ret_cp)
+				} else {
+					params := alloc_node(
+						p,
+						ast.Formal_Parameters{
+							span = sp.from_bounds(lparen_start, max(lparen_start, ret_cp.prev_token_end)),
+							kind = .Arrow_Formal,
+						},
+						.Formal_Parameters,
+					)
+					return parse_arrow_function_rest_ts(p, start, nil, params, ret_type, true, arrow_pure), true
+				}
+			} else {
+				rewind(p, ret_cp)
 			}
-			rewind(p, ret_cp)
 		}
 		callee := alloc_node(p, ast.Ident_Ref{span = async_span, name = "async"}, .Ident_Ref)
 		return alloc_node(
@@ -310,7 +355,7 @@ parse_cover_async_call_or_arrow :: proc(
 	base := len(p.state.cover_elements)
 	p.state.cover_depth += 1
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
 	has_trailing_comma, trailing_comma_span, _ := _parse_cover_list(p)
 	ctx_restore(p, prev_ctx)
 
@@ -341,12 +386,40 @@ parse_cover_async_call_or_arrow :: proc(
 	// Async arrow function iff followed by `=>` on the same line (or TS `: ReturnType =>`).
 	ts_ret_type: ^ast.Ts_Type_Annotation
 	is_async_arrow := at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok)
-	if !is_async_arrow && ts && at(p, .Colon) && !has_fatal_error(p) {
+	if !is_async_arrow && ts && at(p, .Colon) && !has_fatal_error(p) && _is_cover_param_list(p, p.state.cover_elements[base:]) {
 		ret_cp := checkpoint(p)
+		cover_end := len(p.state.cover_elements)
 		rt := parse_ts_return_type_annotation(p)
 		if !has_fatal_error(p) && at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
-			ts_ret_type = rt
-			is_async_arrow = true
+			if ctx_has_disallow_arrow_return_type(p.ctx) {
+				_ = expect_arrow(p)
+				body, is_expr := parse_arrow_function_body(p, true)
+				if !has_fatal_error(p) && at(p, .Colon) {
+					saw_await := p.state.mentions_await
+					p.state.mentions_await = prev_mentions_await || saw_await
+					elems := p.state.cover_elements[base:cover_end]
+					params := _cover_elements_to_formal_params(
+						p,
+						lparen_start,
+						paren_end,
+						elems,
+						has_trailing_comma,
+						trailing_comma_span,
+						true,
+					)
+					resize(&p.state.cover_elements, base)
+					p.state.cover_depth -= 1
+					if p.state.cover_depth == 0 {
+						clear(&p.state.cover_parenthesized)
+					}
+					return finish_arrow_function_expr(p, start, nil, params, rt, body, is_expr, true, arrow_pure), true
+				}
+				resize(&p.state.cover_elements, cover_end)
+				rewind(p, ret_cp)
+			} else {
+				ts_ret_type = rt
+				is_async_arrow = true
+			}
 		} else {
 			rewind(p, ret_cp)
 		}
@@ -826,6 +899,49 @@ cover_assign_target_to_binding_pattern :: proc(
 }
 
 // --- File-private helpers ---
+
+@(private = "file", require_results)
+_is_cover_param_list :: proc(p: ^Parser, elems: []Cover_Element) -> bool {
+	for elem, i in elems {
+		switch elem.kind {
+		case .Ident, .Ident_With_Init:
+			// valid param or default param
+		case .Lit_With_Init:
+			return false
+		case .Spread:
+			if i != len(elems) - 1 {
+				return false
+			}
+			#partial switch _ in elem.expr {
+			case ^ast.Ident_Ref, ^ast.Array_Expr, ^ast.Object_Expr:
+				// valid rest target
+			case:
+				return false
+			}
+		case .Expr:
+			if state_is_cover_parenthesized(&p.state, elem.span.start) {
+				return false
+			}
+			#partial switch e in elem.expr {
+			case ^ast.Ident_Ref, ^ast.Array_Expr, ^ast.Object_Expr:
+				// valid param pattern
+			case ^ast.Assignment_Expr:
+				if e == nil || e.op != .Assign {
+					return false
+				}
+				#partial switch _ in e.left {
+				case ^ast.Ident_Ref, ^ast.Array_Assign_Target, ^ast.Object_Assign_Target:
+					// valid default param
+				case:
+					return false
+				}
+			case:
+				return false
+			}
+		}
+	}
+	return true
+}
 
 @(private = "file", require_results)
 _parse_cover_list :: proc(p: ^Parser) -> (has_trailing_comma: bool, trailing_comma_span: sp.Span, has_spread: bool) {

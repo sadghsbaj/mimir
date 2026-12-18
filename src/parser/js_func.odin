@@ -123,7 +123,7 @@ parse_method :: proc(
 
 	param_add, param_rem := _func_context_delta(is_async, is_generator, false)
 	prev_param_ctx := ctx_with(p, param_add, param_rem)
-	this_param, params := parse_formal_parameters_with_this(p, .Unique_Formal, is_constructor)
+	this_param, params := parse_formal_parameters_with_this(p, .Unique_Formal, is_constructor, is_overload_allowed)
 	ctx_restore(p, prev_param_ctx)
 
 	if this_param != nil && (is_constructor || is_getter || is_setter) {
@@ -157,6 +157,9 @@ parse_method :: proc(
 		ret_type = parse_ts_return_type_annotation(p)
 		if is_setter && ret_type != nil {
 			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, ret_type.span, "setter_return_type_forbidden")
+		}
+		if is_constructor && ret_type != nil {
+			_ = error_at(p, diag.DIAG_T_INVALID_TYPE_ANNOTATION, ret_type.span, "constructor_return_type_forbidden")
 		}
 	}
 
@@ -396,7 +399,7 @@ _func_context_delta :: proc "contextless" (
 	rem: Context,
 ) {
 	add = Context{.In, .New_Target}
-	rem = Context{.Top_Level, .Decorator}
+	rem = Context{.Top_Level, .Decorator, .Disallow_Arrow_Return_Type}
 	if allow_return {
 		add += {.Return}
 		rem += {.Disallow_Await_Expr, .Disallow_Yield_Expr}

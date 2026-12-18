@@ -966,4 +966,14 @@ test_surrogates_offsets_display_walk_and_depth :: proc(t: ^testing.T) {
 		_ = must_fail_literal(t, &ar, deep_classes, "v", diag.DIAG_R_DEPTH_LIMIT, {max_depth = 16})
 		arena.reset(&ar)
 	}
+
+	// Unterminated v-mode character class ending right after a single char (2-token lookahead at EOF).
+	{
+		diags := must_fail_literal(t, &ar, "[a", "v", diag.DIAG_R_INVALID_CHAR_CLASS)
+		testing.expect_value(t, len(diags), 1)
+		if len(diags) > 0 {
+			testing.expect_value(t, diags[0].tag, "unterminated_character_class")
+		}
+		arena.reset(&ar)
+	}
 }

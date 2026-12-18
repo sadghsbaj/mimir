@@ -794,6 +794,11 @@ _parse_type_operator_or_higher :: proc(p: ^Parser) -> ast.Ts_Type {
 
 @(private = "file", require_results)
 _parse_type_operator :: proc(p: ^Parser, op_span: sp.Span, op: ast.Ts_Type_Operator_Op) -> ast.Ts_Type {
+	if !enter_depth(p) {
+		return make_invalid_ts_type(p, op_span, last_diag_idx(p))
+	}
+	defer exit_depth(p)
+
 	ty := _parse_type_operator_or_higher(p)
 	if op == .Readonly {
 		_, is_arr := ty.(^ast.Ts_Array_Type)
@@ -1055,6 +1060,9 @@ _parse_keyword_type_after_token :: proc(p: ^Parser, tok: lexer.Token, name: stri
 		ident := alloc_node(p, ast.Ident_Ref{span = span, name = name}, .Ident_Ref)
 		qname := parse_ts_qualified_type_name(p, span.start, ident)
 		return _parse_type_reference_with_name(p, span.start, qname)
+	}
+	if lexer.token_is_escaped(tok) {
+		_ = error_at(p, diag.DIAG_P_ESCAPED_KEYWORD, span, "escaped_keyword_type")
 	}
 	#partial switch tok.kind {
 	case .Any:       return alloc_node(p, ast.Ts_Any_Keyword{span = span}, .Ts_Any_Keyword)
@@ -2102,6 +2110,11 @@ _parse_jsdoc_unknown_or_nullable_type :: proc(p: ^Parser) -> ast.Ts_Type {
 
 @(private = "file", require_results)
 _parse_jsdoc_non_nullable_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	if !enter_depth(p) {
+		return make_invalid_ts_type(p, lexer.token_span(p.cur_tok), last_diag_idx(p))
+	}
+	defer exit_depth(p)
+
 	start := cur_start(p)
 	bump_any(p) // consume `!`
 	inner := _parse_non_array_type(p)
@@ -2348,8 +2361,7 @@ _parse_ts_class_implement_item :: proc(p: ^Parser) -> ^ast.Ts_Class_Implements {
 }
 
 @(private = "file", require_results)
-_is_start_of_type :: proc(p: ^Parser) -> bool {
-	k := cur_kind(p)
+_is_start_of_type_token :: proc "contextless" (k: lexer.Token_Kind) -> bool {
 	if lexer.kind_is_number(k) {
 		return true
 	}
@@ -2392,24 +2404,37 @@ _is_start_of_type :: proc(p: ^Parser) -> bool {
 	     .Yield,
 	     .Function:
 		return true
+	}
+	return lexer.kind_is_identifier(k)
+}
+
+@(private = "file", require_results)
+_is_start_of_type :: proc(p: ^Parser) -> bool {
+	k := cur_kind(p)
+	#partial switch k {
 	case .Minus, .Plus:
 		return lexer.kind_is_number(peek_token(p).kind)
 	case .L_Paren:
-		cp := checkpoint(p)
-		bump_any(p) // consume `(`
-		inner_k := cur_kind(p)
-		ok :=
+		lex_cp := lexer.checkpoint(&p.lex)
+		defer lexer.rewind(&p.lex, lex_cp)
+		inner_k := lexer.next_token(&p.lex).kind
+		for inner_k == .L_Paren {
+			inner_k = lexer.next_token(&p.lex).kind
+		}
+		if inner_k == .Minus || inner_k == .Plus {
+			return lexer.kind_is_number(lexer.next_token(&p.lex).kind)
+		}
+		return(
 			inner_k == .R_Paren ||
 			inner_k == .At ||
 			inner_k == .L_Brack ||
 			inner_k == .L_Curly ||
 			is_binding_identifier(p, inner_k) ||
 			is_modifier_token_kind(inner_k) ||
-			_is_start_of_type(p)
-		rewind(p, cp)
-		return ok
+			_is_start_of_type_token(inner_k) \
+		)
 	}
-	return lexer.kind_is_identifier(k)
+	return _is_start_of_type_token(k)
 }
 
 @(private = "file", require_results)

@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package parser
 
+import "core:mem"
 import "core:slice"
 import "core:unicode/utf8"
 import "mimir:arena"
@@ -12,6 +13,11 @@ import "mimir:syntax"
 // Inline stack buffer capacity for comment records before spilling into the parse arena.
 @(private = "file")
 _INLINE_RECORDS :: 64
+
+// Maximum AST recursion depth during comment attachment; comments below this depth fall back to .Dangling on the node.
+// Kept at 256 so even AddressSanitizer stack instrumentation on large switch frames stays well within an 8 MiB stack.
+@(private = "file")
+_MAX_WALK_DEPTH :: u32(256)
 
 @(private = "file")
 _Comment_Record :: struct {
@@ -38,6 +44,8 @@ _Comment_Walker :: struct {
 	base_offset: u32,
 	records:     []_Comment_Record,
 	record_len:  int,
+	depth:       u32,
+	alloc:       mem.Allocator,
 }
 
 @(private = "file")
@@ -101,6 +109,7 @@ attach_program_comments :: proc(a: ^arena.Arena, sf: ^source.Source_File, prog: 
 		base_offset = sf.desc.base_offset if sf != nil else 0,
 		records     = records,
 		record_len  = 0,
+		alloc       = arena.allocator(a),
 	}
 
 	root_frame := _Frame{
@@ -436,17 +445,21 @@ _visit_formal_parameters :: proc(
 		preceding_ptr = nil,
 		preceding_end = params.span.start,
 	}
-	_visit_child(w, &child_frame, this_param)
-	for p in params.items {
-		if child_frame.cursor == child_frame.end {
-			break
+	if w.depth < _MAX_WALK_DEPTH {
+		w.depth += 1
+		defer w.depth -= 1
+		_visit_child(w, &child_frame, this_param)
+		for p in params.items {
+			if child_frame.cursor == child_frame.end {
+				break
+			}
+			if p != nil {
+				_visit_child(w, &child_frame, p)
+			}
 		}
-		if p != nil {
-			_visit_child(w, &child_frame, p)
+		if params.rest != nil && child_frame.cursor < child_frame.end {
+			_visit_child(w, &child_frame, params.rest)
 		}
-	}
-	if params.rest != nil && child_frame.cursor < child_frame.end {
-		_visit_child(w, &child_frame, params.rest)
 	}
 	if child_frame.cursor < child_frame.end {
 		_assign_gap(w, child_frame.cursor, child_frame.end, &child_frame, nil, nil, 0)
@@ -1542,11 +1555,171 @@ _visit_ts_module_ref :: proc(w: ^_Comment_Walker, frame: ^_Frame, r: ast.Ts_Modu
 }
 
 // =============================================================================
+// Iterative Left-Spine Unwinding (O(1) Call Stack on Deep Pratt Chains)
+// =============================================================================
+
+@(private = "file", require_results)
+_left_spine_first_child :: #force_inline proc "contextless" (node: ast.Ast_Node) -> (ast.Ast_Node, bool) {
+	#partial switch n in node {
+	case ^ast.Binary_Expr:
+		return ast.expr_to_node(n.left), true
+	case ^ast.Logical_Expr:
+		return ast.expr_to_node(n.left), true
+	case ^ast.Static_Member_Expr:
+		return ast.expr_to_node(n.object), true
+	case ^ast.Computed_Member_Expr:
+		return ast.expr_to_node(n.object), true
+	case ^ast.Call_Expr:
+		return ast.expr_to_node(n.callee), true
+	}
+	return nil, false
+}
+
+@(private = "file")
+_walk_left_spine_rest :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_Node) {
+	if frame.cursor == frame.end {
+		return
+	}
+	#partial switch n in node {
+	case ^ast.Binary_Expr:
+		_visit_expr(w, frame, n.right)
+	case ^ast.Logical_Expr:
+		_visit_expr(w, frame, n.right)
+	case ^ast.Static_Member_Expr:
+		if n.property != nil {
+			_visit_child(w, frame, n.property)
+		}
+	case ^ast.Computed_Member_Expr:
+		_visit_expr(w, frame, n.expression)
+	case ^ast.Call_Expr:
+		if n.type_arguments != nil {
+			_visit_child(w, frame, n.type_arguments)
+		}
+		for arg in n.arguments {
+			if frame.cursor == frame.end {
+				return
+			}
+			_visit_argument(w, frame, arg)
+		}
+	}
+}
+
+@(private = "file")
+_walk_left_spine :: proc(w: ^_Comment_Walker, root_frame: ^_Frame, root_node: ast.Ast_Node) {
+	pending: Small_Buf(_Frame, 8) = ---
+	small_buf_init(&pending)
+
+	cur_frame := root_frame^
+	cur_node := root_node
+	is_root := true
+	root_needs_rest := false
+
+	for {
+		left_child, is_spine := _left_spine_first_child(cur_node)
+		if !is_spine {
+			_walk_node_children(w, &cur_frame, cur_node)
+			if cur_frame.cursor < cur_frame.end {
+				_assign_gap(w, cur_frame.cursor, cur_frame.end, &cur_frame, nil, nil, 0)
+			}
+			break
+		}
+
+		if cur_frame.cursor == cur_frame.end {
+			if is_root {
+				root_frame^ = cur_frame
+			}
+			break
+		}
+
+		left_ptr := ast.node_rawptr(left_child)
+		left_span := ast.node_span(left_child) if left_ptr != nil else sp.SPAN_NONE
+
+		if left_ptr == nil || !sp.is_valid(left_span) || left_span.start < cur_frame.preceding_end {
+			_walk_left_spine_rest(w, &cur_frame, cur_node)
+			if is_root {
+				root_frame^ = cur_frame
+			} else if cur_frame.cursor < cur_frame.end {
+				_assign_gap(w, cur_frame.cursor, cur_frame.end, &cur_frame, nil, nil, 0)
+			}
+			break
+		}
+
+		if left_span.end <= cur_frame.next_start {
+			cur_frame.preceding_ptr = left_ptr
+			cur_frame.preceding_end = left_span.end
+			_walk_left_spine_rest(w, &cur_frame, cur_node)
+			if is_root {
+				root_frame^ = cur_frame
+			} else if cur_frame.cursor < cur_frame.end {
+				_assign_gap(w, cur_frame.cursor, cur_frame.end, &cur_frame, nil, nil, 0)
+			}
+			break
+		}
+
+		_advance_gap_before(w, &cur_frame, left_span.start, left_ptr, left_child)
+		start := cur_frame.cursor
+		end := _find_span_end(w.comments, start, cur_frame.end, left_span.end)
+		cur_frame.cursor = end
+		cur_frame.next_start = _next_comment_start(w.comments, end, cur_frame.end)
+		cur_frame.preceding_ptr = left_ptr
+		cur_frame.preceding_end = left_span.end
+
+		if start == end {
+			_walk_left_spine_rest(w, &cur_frame, cur_node)
+			if is_root {
+				root_frame^ = cur_frame
+			} else if cur_frame.cursor < cur_frame.end {
+				_assign_gap(w, cur_frame.cursor, cur_frame.end, &cur_frame, nil, nil, 0)
+			}
+			break
+		}
+
+		if is_root {
+			root_frame^ = cur_frame
+			root_needs_rest = cur_frame.cursor < cur_frame.end
+			is_root = false
+		} else if cur_frame.cursor < cur_frame.end {
+			small_buf_push(&pending, cur_frame, w.alloc)
+		}
+
+		cur_frame = _Frame{
+			node_ptr      = left_ptr,
+			node          = left_child,
+			cursor        = start,
+			end           = end,
+			next_start    = w.comments[start].span.start,
+			preceding_ptr = nil,
+			preceding_end = left_span.start,
+		}
+		cur_node = left_child
+	}
+
+	pending_n := small_buf_len(&pending)
+	for i := pending_n - 1; i >= 0; i -= 1 {
+		pf := pending.overflow[i] if pending.spilled else pending.inline[i]
+		_walk_left_spine_rest(w, &pf, pf.node)
+		if pf.cursor < pf.end {
+			_assign_gap(w, pf.cursor, pf.end, &pf, nil, nil, 0)
+		}
+	}
+
+	if root_needs_rest {
+		_walk_left_spine_rest(w, root_frame, root_node)
+	}
+}
+
+// =============================================================================
 // Exhaustive Source-Order Child Traversal (All 180 Ast_Kind Variants)
 // =============================================================================
 
 @(private = "file")
 _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_Node) {
+	if w.depth >= _MAX_WALK_DEPTH {
+		return
+	}
+	w.depth += 1
+	defer w.depth -= 1
+
 	switch n in node {
 	// --- 1..=7: Root, Meta & Error Recovery ---
 	case ^ast.Program:
@@ -1626,29 +1799,16 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 			_visit_child(w, frame, n.quasi)
 		}
 	case ^ast.Computed_Member_Expr:
-		_visit_expr(w, frame, n.object)
-		_visit_expr(w, frame, n.expression)
+		_walk_left_spine(w, frame, node)
 	case ^ast.Static_Member_Expr:
-		_visit_expr(w, frame, n.object)
-		if n.property != nil {
-			_visit_child(w, frame, n.property)
-		}
+		_walk_left_spine(w, frame, node)
 	case ^ast.Private_Field_Expr:
 		_visit_expr(w, frame, n.object)
 		if n.field != nil {
 			_visit_child(w, frame, n.field)
 		}
 	case ^ast.Call_Expr:
-		_visit_expr(w, frame, n.callee)
-		if n.type_arguments != nil {
-			_visit_child(w, frame, n.type_arguments)
-		}
-		for arg in n.arguments {
-			if frame.cursor == frame.end {
-				return
-			}
-			_visit_argument(w, frame, arg)
-		}
+		_walk_left_spine(w, frame, node)
 	case ^ast.New_Expr:
 		_visit_expr(w, frame, n.callee)
 		if n.type_arguments != nil {
@@ -1669,16 +1829,14 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 	case ^ast.Unary_Expr:
 		_visit_expr(w, frame, n.argument)
 	case ^ast.Binary_Expr:
-		_visit_expr(w, frame, n.left)
-		_visit_expr(w, frame, n.right)
+		_walk_left_spine(w, frame, node)
 	case ^ast.Private_In_Expr:
 		if n.left != nil {
 			_visit_child(w, frame, n.left)
 		}
 		_visit_expr(w, frame, n.right)
 	case ^ast.Logical_Expr:
-		_visit_expr(w, frame, n.left)
-		_visit_expr(w, frame, n.right)
+		_walk_left_spine(w, frame, node)
 	case ^ast.Conditional_Expr:
 		_visit_expr(w, frame, n.test)
 		_visit_expr(w, frame, n.consequent)
@@ -1939,6 +2097,14 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 		}
 		_visit_expr(w, frame, n.initializer)
 	case ^ast.Formal_Parameter_Rest:
+		for d in n.decorators {
+			if frame.cursor == frame.end {
+				return
+			}
+			if d != nil {
+				_visit_child(w, frame, d)
+			}
+		}
 		if n.rest != nil {
 			_visit_child(w, frame, n.rest)
 		}

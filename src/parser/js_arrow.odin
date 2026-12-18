@@ -93,7 +93,21 @@ parse_arrow_function_rest_ts :: proc(
 ) -> ^ast.Arrow_Function_Expr {
 	_ = expect_arrow(p)
 	body, is_expr := parse_arrow_function_body(p, is_async)
+	return finish_arrow_function_expr(p, start, type_params, params, return_type, body, is_expr, is_async, pure)
+}
 
+@(require_results)
+finish_arrow_function_expr :: proc(
+	p: ^Parser,
+	start: u32,
+	type_params: ^ast.Ts_Type_Parameter_Declaration,
+	params: ^ast.Formal_Parameters,
+	return_type: ^ast.Ts_Type_Annotation,
+	body: ast.Arrow_Function_Body,
+	is_expr: bool,
+	is_async: bool,
+	pure := false,
+) -> ^ast.Arrow_Function_Expr {
 	flags: ast.Arrow_Flags
 	if is_expr {
 		flags += {.Expression}
@@ -159,7 +173,7 @@ try_parse_generic_arrow_function :: proc(
 	}
 
 	param_add := Context{.In}
-	param_rem := Context{.Yield, .Decorator, .Disallow_Yield_Expr}
+	param_rem := Context{.Yield, .Decorator, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type}
 	if is_async {
 		param_add += {.Await, .Disallow_Await_Expr}
 	} else {
@@ -182,6 +196,19 @@ try_parse_generic_arrow_function :: proc(
 	if has_fatal_error(p) || !at(p, .Arrow) || lexer.token_is_on_new_line(p.cur_tok) {
 		rewind(p, cp)
 		return nil, false
+	}
+
+	if return_type != nil && ctx_has_disallow_arrow_return_type(p.ctx) {
+		_ = expect_arrow(p)
+		body, is_expr := parse_arrow_function_body(p, is_async)
+		if has_fatal_error(p) || !at(p, .Colon) {
+			rewind(p, cp)
+			return nil, false
+		}
+		if this_param != nil {
+			_ = error_at(p, diag.DIAG_T_INVALID_THIS_PARAM, this_param.span, "arrow_function_this_param")
+		}
+		return finish_arrow_function_expr(p, start, type_params, params, return_type, body, is_expr, is_async, pure), true
 	}
 
 	if this_param != nil {
@@ -212,7 +239,7 @@ try_parse_ts_typed_arrow_function :: proc(
 
 	cp := checkpoint(p)
 	param_add := Context{.In}
-	param_rem := Context{.Yield, .Decorator, .Disallow_Yield_Expr}
+	param_rem := Context{.Yield, .Decorator, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type}
 	if is_async {
 		param_add += {.Await, .Disallow_Await_Expr}
 	} else {
@@ -257,7 +284,7 @@ parse_arrow_function_body :: proc(p: ^Parser, is_async: bool) -> (ast.Arrow_Func
 
 	if at(p, .L_Curly) {
 		add := Context{.In, .Return}
-		rem := Context{.Yield, .Top_Level, .Decorator, .Disallow_Await_Expr, .Disallow_Yield_Expr}
+		rem := Context{.Yield, .Top_Level, .Decorator, .Disallow_Await_Expr, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type}
 		if is_async {
 			add += {.Await}
 		} else {

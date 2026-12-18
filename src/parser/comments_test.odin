@@ -1064,3 +1064,54 @@ test_comments_parse_option_attach_comments :: proc(t: ^testing.T) {
 		testing.expect_value(t, dangling[0], u32(0))
 	}
 }
+
+@(test)
+test_comments_deep_binary_chain_no_stack_overflow :: proc(t: ^testing.T) {
+	// 5,000-term left-associative binary chain parsed iteratively by Pratt must never
+	// stack-overflow attach_program_comments and must produce a valid Comment_Table.
+	a: arena.Arena
+	arena_err := arena.init(&a)
+	testing.expect_value(t, arena_err, runtime.Allocator_Error.None)
+	defer arena.destroy(&a)
+
+	alloc := arena.allocator(&a)
+	sb := strings.builder_make(0, 24 * 1024, alloc)
+	strings.write_string(&sb, "a + /* c */ b")
+	for _ in 0 ..< 4998 {
+		strings.write_string(&sb, " + b")
+	}
+	strings.write_byte(&sb, ';')
+	src := strings.to_string(sb)
+
+	bag: diag.Diag_Bag
+	bag_err := diag.bag_init(&bag, {}, alloc)
+	testing.expect_value(t, bag_err, runtime.Allocator_Error.None)
+
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "deep_chain.mjs", src, source.descriptor_js(.Module))
+	testing.expect(t, sf_err == nil, "from_string ok")
+
+	res: Parse_Result
+	{
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		defer context.allocator = prev_alloc
+
+		res = parse(&a, &sf, &bag, Parse_Options{attach_comments = true})
+	}
+	testing.expect(t, !res.has_errors, "deep binary chain should parse without errors")
+	testing.expect(t, res.program != nil, "program must be non-nil")
+	testing.expect_value(t, len(res.program.comments), 1)
+
+	tbl := &res.program.comment_table
+	testing.expect_value(t, len(tbl.entries), 1)
+	testing.expect_value(t, len(tbl.indices), 1)
+	testing.expect_value(t, tbl.indices[0], u32(0))
+	testing.expect(t, tbl.entries[0].node_ptr != nil, "attached node_ptr must be non-nil")
+	// Left-spine unwinding reaches the bottom `a + /* c */ b` iteratively and attaches
+	// `/* c */` accurately as .Leading on the first `b` with O(1) call stack!
+	leading := ast.node_comments(tbl, tbl.entries[0].node_ptr, .Leading)
+	testing.expect_value(t, len(leading), 1)
+	if len(leading) == 1 {
+		testing.expect_value(t, leading[0], u32(0))
+	}
+}

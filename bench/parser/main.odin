@@ -251,6 +251,149 @@ make_expr_arrow_corpus :: proc(allocator: mem.Allocator) -> string {
 	return strings.to_string(sb)
 }
 
+make_realistic_ts_corpus :: proc(allocator: mem.Allocator) -> string {
+	chunk_service := `/**
+ * Typed pipeline service #__ID__ with generics, decorators, and type-level transforms.
+ * @template TPayload Incoming payload record shape.
+ */
+export interface PipelineConfig___ID__<TPayload extends Record<string, unknown> = Record<string, unknown>> {
+	readonly id: string;
+	readonly timeoutMs?: number;
+	readonly retries: 0 | 1 | 2 | 3;
+	readonly tags: readonly [string, number, ...boolean[]];
+	readonly transform: (input: TPayload) => Promise<TPayload>;
+	[metaKey: string]: unknown;
+}
+
+export type UnwrapPromise___ID__<T> = T extends Promise<infer U> ? U : T;
+export type DeepReadonly___ID__<T> = { readonly [K in keyof T]: T[K] extends object ? DeepReadonly___ID__<T[K]> : T[K] };
+export type EventName___ID__<K extends string> = ` + "`" + `pipeline:${K}` + "`" + `;
+export type ResultEnvelope___ID__<T> = ({ ok: true; value: T } | { ok: false; error: string }) & { readonly traceId: string };
+
+export enum PipelineState___ID__ {
+	Idle = 0,
+	Running = 1,
+	Draining = 2,
+	Stopped = 3,
+}
+
+export namespace PipelineHelpers___ID__ {
+	export type KeyTuple = [group: string, key: string];
+	export const DEFAULT_LIMIT: number = 128;
+
+	export function formatKey(tuple: KeyTuple): string {
+		return ` + "`" + `${tuple[0]}:${tuple[1]}` + "`" + `;
+	}
+}
+
+@sealed
+export class TypedExecutor___ID__<TPayload extends Record<string, unknown>> {
+	#cache: Map<string, TPayload> = new Map<string, TPayload>();
+	private state: PipelineState___ID__ = PipelineState___ID__.Idle;
+	public readonly label: EventName___ID__<"exec">;
+
+	public constructor(
+		private readonly config: PipelineConfig___ID__<TPayload>,
+		protected logger: LoggerLike | null = null,
+	) {
+		this.label = "pipeline:exec" as EventName___ID__<"exec">;
+	}
+
+	@trace("execute")
+	public async execute<TKey extends string>(
+		key: TKey,
+		payload: TPayload,
+	): Promise<ResultEnvelope___ID__<UnwrapPromise___ID__<Promise<TPayload>>>> {
+		const existing = this.#cache.get(key);
+		if (existing !== undefined && !/^skip:[a-z0-9_-]+$/i.test(key)) {
+			// Fast path: return cached entry with trace envelope.
+			return { ok: true, value: existing, traceId: this.config.id };
+		}
+		this.state = PipelineState___ID__.Running;
+		try {
+			const result = await this.config.transform(payload);
+			this.#cache.set(key, result);
+			const snapshot = {
+				id: this.config.id,
+				state: this.state,
+				tags: this.config.tags,
+			} satisfies { id: string; state: PipelineState___ID__; tags: readonly [string, number, ...boolean[]] };
+			this.logger?.info?.(PipelineHelpers___ID__.formatKey([snapshot.id, key]));
+			return { ok: true, value: this.#cache.get(key)!, traceId: snapshot.id };
+		} catch (err: unknown) {
+			const msg = err instanceof Error ? err.message : String(err);
+			return { ok: false, error: msg, traceId: this.config.id };
+		} finally {
+			this.state = PipelineState___ID__.Idle;
+		}
+	}
+}
+
+export const mergeMetrics___ID__ = <T extends Record<string, number>, K extends keyof T>(
+	records: readonly DeepReadonly___ID__<T>[],
+	key: K,
+): number => {
+	/* Sum numeric metric entries while clamping negatives to zero. */
+	let acc = 0;
+	for (let i = 0; i < records.length; i += 1) {
+		const raw = records[i]![key] as number;
+		acc += raw > 0 ? raw : 0;
+	}
+	return acc;
+};
+
+`
+
+	sb := strings.builder_make(0, TARGET_CORPUS_BYTES + 8192, allocator)
+	strings.write_string(&sb, "// Synthetic modern TypeScript module benchmark corpus\n")
+	strings.write_string(&sb, "import type { LoggerLike, MetricPoint } from \"./types.ts\";\n")
+	strings.write_string(&sb, "import { sealed, trace } from \"./decorators.ts\";\n\n")
+
+	id_buf: [32]u8
+	idx := 0
+	for strings.builder_len(sb) < TARGET_CORPUS_BYTES {
+		id_str := fmt.bprintf(id_buf[:], "%d", idx)
+		write_template_with_id(&sb, chunk_service, id_str)
+		idx += 1
+	}
+
+	strings.write_string(&sb, "export type CorpusSummary = { readonly points: readonly MetricPoint[] };\n")
+	return strings.to_string(sb)
+}
+
+make_linear_angle_chain :: proc(chain_len: int, allocator: mem.Allocator) -> string {
+	// Single statement: `a0 < a1 < a2 < ... < aN;` (chain_len `<` tokens in .ts mode).
+	sb := strings.builder_make(0, chain_len * 8 + 32, allocator)
+	names := [?]string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	strings.write_string(&sb, "const r = a")
+	for i in 0 ..< chain_len {
+		strings.write_string(&sb, " < ")
+		strings.write_string(&sb, names[(i + 1) % len(names)])
+	}
+	strings.write_string(&sb, ";\n")
+	return strings.to_string(sb)
+}
+
+make_linear_angle_nested_100k :: proc(chain_len: int, target_bytes: int, allocator: mem.Allocator) -> string {
+	// Repeats `chain_len`-deep `<` relational chains (triggering depth >= 128 delimiter scanner per statement).
+	stmt_sb := strings.builder_make(0, chain_len * 5 + 32, allocator)
+	defer strings.builder_destroy(&stmt_sb)
+	names := [?]string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	strings.write_string(&stmt_sb, "void (a")
+	for i in 0 ..< chain_len {
+		strings.write_string(&stmt_sb, " < ")
+		strings.write_string(&stmt_sb, names[(i + 1) % len(names)])
+	}
+	strings.write_string(&stmt_sb, ");\n")
+	stmt := strings.to_string(stmt_sb)
+
+	sb := strings.builder_make(0, target_bytes + len(stmt) + 64, allocator)
+	for strings.builder_len(sb) < target_bytes {
+		strings.write_string(&sb, stmt)
+	}
+	return strings.to_string(sb)
+}
+
 parse_pass :: proc(
 	ar: ^arena.Arena,
 	sf: ^source.Source_File,
@@ -279,7 +422,8 @@ Bench_State :: struct {
 }
 
 run_parser_bench :: proc(spec: Corpus_Spec) {
-	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "bench.js", spec.text, spec.desc)
+	filename := "bench.ts" if spec.desc.language != .JavaScript else "bench.js"
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, filename, spec.text, spec.desc)
 	assert(sf_err == nil)
 	defer source.destroy(&sf)
 
@@ -320,6 +464,10 @@ run_parser_bench :: proc(spec: Corpus_Spec) {
 		}
 		if spec.opts.retain_tokens && len(res.tokens) == 0 {
 			fmt.eprintf("ERROR: corpus %s expected retained tokens but got 0!\n", spec.name)
+			os.exit(1)
+		}
+		if spec.opts.attach_comments && len(res.program.comments) == 0 {
+			fmt.eprintf("ERROR: corpus %s expected attached comments but got 0!\n", spec.name)
 			os.exit(1)
 		}
 		if !spec.opts.skip_module_record && !res.has_module_record {
@@ -373,6 +521,7 @@ run_parser_bench :: proc(spec: Corpus_Spec) {
 	}
 
 	secs := time.duration_seconds(opts.duration)
+	ms_per_round := (secs * 1000.0) / f64(opts.rounds)
 	total_bytes := f64(opts.processed)
 	mb_per_sec := (total_bytes / 1e6) / secs
 	mib_per_sec := (total_bytes / (1024.0 * 1024.0)) / secs
@@ -380,13 +529,14 @@ run_parser_bench :: proc(spec: Corpus_Spec) {
 	arena_ratio := f64(warm_arena_bytes) / f64(len(spec.text))
 
 	fmt.printf(
-		"%-32s | %7d B | %7d nodes | %6.2f MB/s | %6.2f MiB/s | %5.2f M nodes/s | %5.2fx arena (%v / %d rounds)\n",
+		"%-35s | %7d B | %7d nodes | %6.2f MB/s | %6.2f MiB/s | %5.2f M nodes/s | %6.3f ms/op | %5.2fx arena (%v / %d rounds)\n",
 		spec.name,
 		len(spec.text),
 		warm_nodes,
 		mb_per_sec,
 		mib_per_sec,
 		m_nodes_per_sec,
+		ms_per_round,
 		arena_ratio,
 		opts.duration,
 		opts.rounds,
@@ -394,7 +544,7 @@ run_parser_bench :: proc(spec: Corpus_Spec) {
 }
 
 main :: proc() {
-	fmt.println("=== mimir Phase 4 (JS parser) ARM64 Benchmarks ===")
+	fmt.println("=== mimir Phase 5 (JS/TS parser) ARM64 Benchmarks ===")
 
 	realistic_js := make_realistic_js_corpus(context.allocator)
 	defer delete(realistic_js)
@@ -402,6 +552,14 @@ main :: proc() {
 	defer delete(minified_js)
 	expr_arrow_js := make_expr_arrow_corpus(context.allocator)
 	defer delete(expr_arrow_js)
+	realistic_ts := make_realistic_ts_corpus(context.allocator)
+	defer delete(realistic_ts)
+	linear_angle_200d_100k := make_linear_angle_nested_100k(200, 100 * 1024, context.allocator)
+	defer delete(linear_angle_200d_100k)
+	linear_angle_1k := make_linear_angle_chain(1000, context.allocator)
+	defer delete(linear_angle_1k)
+	linear_angle_10k := make_linear_angle_chain(10000, context.allocator)
+	defer delete(linear_angle_10k)
 
 	specs := [?]Corpus_Spec{
 		// Core workloads (default Parse_Options)
@@ -424,6 +582,42 @@ main :: proc() {
 			text   = expr_arrow_js,
 			desc   = source.descriptor_js(.Script),
 			opts   = {},
+			rounds = BENCH_ROUNDS,
+		},
+		// Phase 5 TypeScript + Comment Attachment + Anti-Quadratic Angle-Bracket workloads
+		{
+			name   = "realistic_ts_500k",
+			text   = realistic_ts,
+			desc   = source.descriptor_ts(.Module),
+			opts   = {},
+			rounds = BENCH_ROUNDS,
+		},
+		{
+			name   = "realistic_ts_500k_attach_comments",
+			text   = realistic_ts,
+			desc   = source.descriptor_ts(.Module),
+			opts   = {attach_comments = true},
+			rounds = BENCH_ROUNDS,
+		},
+		{
+			name   = "linear_angle_200d_100k",
+			text   = linear_angle_200d_100k,
+			desc   = source.descriptor_ts(.Script),
+			opts   = {},
+			rounds = BENCH_ROUNDS,
+		},
+		{
+			name   = "linear_angle_1k",
+			text   = linear_angle_1k,
+			desc   = source.descriptor_ts(.Script),
+			opts   = {max_recursion_depth = 16384},
+			rounds = BENCH_ROUNDS,
+		},
+		{
+			name   = "linear_angle_10k",
+			text   = linear_angle_10k,
+			desc   = source.descriptor_ts(.Script),
+			opts   = {max_recursion_depth = 16384},
 			rounds = BENCH_ROUNDS,
 		},
 		// Options overhead matrix on realistic_js_500k

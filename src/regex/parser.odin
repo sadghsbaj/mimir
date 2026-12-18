@@ -1845,8 +1845,7 @@ parse_class_set_character :: proc(p: ^Pattern_Parser) -> (Character, bool, bool)
 
 	cp1, has1 := reader_peek(p.r)
 	cp2, has2 := reader_peek2(p.r)
-	if has1 && has2 &&
-	   !is_class_set_reserved_double_punctuator(cp1, cp2) &&
+	if has1 && (!has2 || !is_class_set_reserved_double_punctuator(cp1, cp2)) &&
 	   !is_class_set_syntax_character(cp1) {
 		kind := escape_kind_to_char_kind(reader_peek_escape_kind(p.r))
 		reader_advance(p.r)

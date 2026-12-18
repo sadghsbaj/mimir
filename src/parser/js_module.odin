@@ -469,11 +469,11 @@ _parse_named_import_specifiers :: proc(
 		if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
 			next := peek_token(p)
 			is_type_mod := false
-			if next.kind == .As {
+			if next.kind == .As && !lexer.token_is_escaped(next) {
 				cp := checkpoint(p)
 				bump_any(p) // consume `type`
 				bump_any(p) // consume first `as`
-				if at(p, .As) {
+				if at(p, .As) && !lexer.token_is_escaped(p.cur_tok) {
 					is_type_mod = true
 				}
 				rewind(p, cp)
@@ -652,8 +652,7 @@ _parse_export_default_declaration :: proc(
 			)
 			decl_kind = make_invalid_expr(p, sp.empty_at(p.prev_token_end), diag_idx)
 		}
-	} else if is_ts(p) && at(p, .Interface) && !lexer.token_is_escaped(p.cur_tok) &&
-		!lexer.token_is_on_new_line(peek_token(p)) && is_binding_identifier(p, peek_token(p).kind) {
+	} else if is_ts(p) && at(p, .Interface) && !lexer.token_is_escaped(p.cur_tok) {
 		if len(decorators) > 0 {
 			_ = error_at(p, diag.DIAG_P_INVALID_DECORATOR, decorators[0].span if decorators[0] != nil else default_span, "decorator_only_on_class", expected = "class")
 		}
@@ -769,11 +768,11 @@ _parse_export_named_or_from_declaration :: proc(
 		if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
 			next := peek_token(p)
 			is_type_mod := false
-			if next.kind == .As {
+			if next.kind == .As && !lexer.token_is_escaped(next) {
 				cp := checkpoint(p)
 				bump_any(p) // consume `type`
 				bump_any(p) // consume first `as`
-				if at(p, .As) {
+				if at(p, .As) && !lexer.token_is_escaped(p.cur_tok) {
 					is_type_mod = true
 				}
 				rewind(p, cp)

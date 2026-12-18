@@ -17,6 +17,7 @@ Context_Flag :: enum u16 {
 	New_Target                 = 8,
 	Disallow_Await_Expr        = 9,
 	Disallow_Yield_Expr        = 10,
+	Disallow_Arrow_Return_Type = 11,
 }
 
 Context :: bit_set[Context_Flag; u16]
@@ -114,6 +115,11 @@ ctx_has_disallow_await_expr :: #force_inline proc "contextless" (ctx: Context) -
 @(require_results)
 ctx_has_disallow_yield_expr :: #force_inline proc "contextless" (ctx: Context) -> bool {
 	return .Disallow_Yield_Expr in ctx
+}
+
+@(require_results)
+ctx_has_disallow_arrow_return_type :: #force_inline proc "contextless" (ctx: Context) -> bool {
+	return .Disallow_Arrow_Return_Type in ctx
 }
 
 // Update p.ctx by adding `add` and removing `remove`, returning the previous Context for restoration.

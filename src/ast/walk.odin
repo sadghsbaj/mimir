@@ -1688,6 +1688,14 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 		}
 		_visit_expr(&n.initializer, v, tv, ctx)
 	case ^Formal_Parameter_Rest:
+		for d in n.decorators {
+			if ctx.stopped {
+				return
+			}
+			if d != nil {
+				_visit_node(d, v, tv, ctx)
+			}
+		}
 		if n.rest != nil {
 			_visit_node(n.rest, v, tv, ctx)
 		}

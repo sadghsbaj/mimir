@@ -7,7 +7,7 @@ import "mimir:ast"
 import "mimir:lexer"
 
 // Depth threshold before triggering the O(N) single-pass delimiter lookahead scanner.
-TYPE_ARGUMENT_LOOKAHEAD_DEPTH :: u32(128)
+TYPE_ARGUMENT_LOOKAHEAD_DEPTH :: u32(16)
 
 // Depth threshold before lazily allocating the failure cache in the parse arena.
 TYPE_ARG_FAILURE_CACHE_DEPTH :: u32(4)
@@ -450,6 +450,9 @@ _is_binary_operator :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 	k := cur_kind(p)
 	if k == .In && !ctx_has_in(p.ctx) {
 		return false
+	}
+	if is_ts(p) && (k == .As || k == .Satisfies) && !lexer.token_is_escaped(p.cur_tok) {
+		return true
 	}
 	return token_precedence(k) != .Lowest
 }

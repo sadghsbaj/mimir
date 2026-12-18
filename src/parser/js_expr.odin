@@ -50,7 +50,7 @@ _fail_or_error :: proc(p: ^Parser, d: diag.Diagnostic) -> u32 {
 // Clears `.Decorator` context on entry.
 @(require_results)
 parse_expr :: proc(p: ^Parser) -> ast.Expr {
-	prev_ctx := ctx_with(p, {}, {.Decorator})
+	prev_ctx := ctx_with(p, {}, {.Decorator, .Disallow_Arrow_Return_Type})
 	defer ctx_restore(p, prev_ctx)
 
 	start := cur_start(p)
@@ -254,7 +254,7 @@ parse_conditional_expression_rest :: proc(p: ^Parser, lhs: ast.Expr, lhs_start: 
 		return lhs
 	}
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	prev_ctx := ctx_with(p, {.In, .Disallow_Arrow_Return_Type}, {.Decorator})
 	consequent := parse_assignment_expression_or_higher(p)
 	ctx_restore(p, prev_ctx)
 
@@ -335,6 +335,7 @@ parse_binary_expression_rest :: proc(
 ) -> ast.Expr {
 	lhs := lhs_in
 	lhs_paren := lhs_paren_in
+	last_operand_prec := syntax.Precedence.Lowest
 
 	for !has_fatal_error(p) {
 		kind := cur_kind(p)
@@ -367,7 +368,19 @@ parse_binary_expression_rest :: proc(
 					type_annotation = ty,
 				}, .Ts_Satisfies_Expr)
 			}
-			lhs_paren = false
+			// Erasable assertions must not alter surrounding operator binding.
+			if last_operand_prec != .Lowest {
+				next_kind := cur_kind(p)
+				if next_kind == .R_Angle {
+					next_kind = re_lex_right_angle(p)
+				}
+				next_prec := token_precedence(next_kind)
+				if next_prec != .Lowest &&
+					(next_prec > last_operand_prec ||
+						(next_kind == .Star2 && next_prec == last_operand_prec)) {
+					break
+				}
+			}
 			continue
 		}
 
@@ -483,6 +496,7 @@ parse_binary_expression_rest :: proc(
 		}
 
 		lhs_paren = false
+		last_operand_prec = prec
 	}
 
 	return lhs
@@ -839,7 +853,7 @@ parse_lhs_expression_rest :: proc(
 			)
 
 		case .Question_Dot:
-			if ctx_has_decorator(p.ctx) {
+			if ctx_has_decorator(p.ctx) && !is_ts(p) {
 				_ = error_at(
 					p,
 					diag.DIAG_P_INVALID_DECORATOR,
@@ -1090,7 +1104,7 @@ parse_call_arguments :: proc(p: ^Parser) -> []ast.Argument {
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Paren)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
 	defer ctx_restore(p, prev_ctx)
 
 	args: Small_Buf(ast.Argument, 4) = ---
@@ -1618,7 +1632,7 @@ parse_array_expression :: proc(p: ^Parser) -> ^ast.Array_Expr {
 
 	_ = expect(p, .L_Brack)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
 	defer ctx_restore(p, prev_ctx)
 
 	elems: Small_Buf(ast.Array_Elem, 4) = ---
@@ -1701,11 +1715,16 @@ parse_decorators :: proc(p: ^Parser) -> []^ast.Decorator {
 		bump_any(p) // consume `@`
 
 		expr: ast.Expr
-		if at(p, .L_Paren) {
+		if is_ts(p) {
+			// TypeScript accepts any LeftHandSideExpression (excluding `[` computed member via `.Decorator`).
+			dec_ctx := ctx_with(p, {.Decorator}, {.Disallow_Arrow_Return_Type})
+			expr = parse_lhs_expression_or_higher(p)
+			ctx_restore(p, dec_ctx)
+		} else if at(p, .L_Paren) {
 			p_start := cur_start(p)
 			open_span := lexer.token_span(p.cur_tok)
 			bump_any(p)
-			inner_ctx := ctx_with(p, {.In}, {.Decorator})
+			inner_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
 			inner := parse_expr(p)
 			ctx_restore(p, inner_ctx)
 			_ = expect_closing(p, .R_Paren, open_span)
@@ -1762,7 +1781,7 @@ parse_import_expression :: proc(p: ^Parser, start: u32, phase: ast.Import_Phase)
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Paren)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
 	defer ctx_restore(p, prev_ctx)
 
 	src: ast.Expr = nil

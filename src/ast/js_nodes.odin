@@ -952,6 +952,7 @@ Formal_Parameter_Rest :: struct {
 	span:            sp.Span,
 	id:              syntax.Node_Id,
 	_pad:            u32,
+	decorators:      []^Decorator,
 	rest:            ^Binding_Rest_Element,
 	type_annotation: ^Ts_Type_Annotation,
 }

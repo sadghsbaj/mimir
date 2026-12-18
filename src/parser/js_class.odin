@@ -254,7 +254,7 @@ _parse_class_body :: proc(p: ^Parser, class_is_abstract: bool) -> ^ast.Class_Bod
 		return alloc_node(p, ast.Class_Body{span = end_span(p, body_start)}, .Class_Body)
 	}
 
-	prev_ctx := ctx_with(p, {}, {.Decorator, .Top_Level})
+	prev_ctx := ctx_with(p, {}, {.Decorator, .Top_Level, .Disallow_Arrow_Return_Type})
 	defer ctx_restore(p, prev_ctx)
 
 	elements: Small_Buf(ast.Class_Element, 8) = ---
@@ -624,12 +624,12 @@ _parse_ts_class_element :: proc(
 		if eat(p, .Star) {
 			is_generator = true
 		}
-		if !is_async && !is_generator && (at(p, .Get) || at(p, .Set)) && !lexer.token_is_escaped(p.cur_tok) {
-			next := peek_token(p)
-			if !_is_ts_class_modifier_terminator(next.kind) {
-				method_kind = .Get if at(p, .Get) else .Set
-				bump_any(p)
-			}
+	}
+	if !is_async && !is_generator && (at(p, .Get) || at(p, .Set)) && !lexer.token_is_escaped(p.cur_tok) {
+		next := peek_token(p)
+		if !_is_ts_class_modifier_terminator(next.kind) {
+			method_kind = .Get if at(p, .Get) else .Set
+			bump_any(p)
 		}
 	}
 
@@ -666,9 +666,12 @@ _parse_ts_class_element :: proc(
 	if is_readonly { flags += {.Readonly} }
 	if is_definite { flags += {.Definite} }
 
-	// 1. Auto-accessor property.
-	if is_accessor {
+	// 1. Auto-accessor property (unless `get`/`set` modifier was seen, which routes to method diagnostics).
+	if is_accessor && method_kind != .Get && method_kind != .Set {
 		verify_modifiers(p, &mods, {.Public, .Private, .Protected, .Static, .Override, .Abstract, .Declare, .Accessor}, "invalid_accessor_modifier")
+		if is_optional {
+			_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, key_span, "optional_accessor_property")
+		}
 		if has_static_name && key_name == "constructor" {
 			_ = error_at(p, diag.DIAG_P_INVALID_CLASS_ELEMENT, key_span, "accessor_named_constructor_forbidden")
 		}
@@ -679,6 +682,9 @@ _parse_ts_class_element :: proc(
 		init := _parse_class_field_initializer(p)
 		if init != nil && (is_abstract || is_declare || ctx_has_ambient(p.ctx)) {
 			_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, ast.expr_span(init), "initializer_in_abstract_or_ambient")
+		}
+		if is_definite && (init != nil || type_ann == nil || ctx_has_ambient(p.ctx) || is_static || is_abstract || is_declare) {
+			_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, key_span, "definite_on_accessor_property")
 		}
 		_ = asi(p)
 		span := enclose_span(end_span(p, elem_start), key_span)

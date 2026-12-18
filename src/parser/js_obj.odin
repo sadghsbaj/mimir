@@ -21,7 +21,7 @@ parse_object_expression :: proc(p: ^Parser) -> ^ast.Object_Expr {
 
 	_ = expect(p, .L_Curly)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
 	defer ctx_restore(p, prev_ctx)
 
 	props: Small_Buf(ast.Object_Property_Kind, 4) = ---
@@ -86,7 +86,7 @@ parse_property_key :: proc(p: ^Parser) -> (key: ast.Property_Key, computed: bool
 	case .L_Brack:
 		open_span := lexer.token_span(p.cur_tok)
 		bump_any(p)
-		prev_ctx := ctx_with(p, {.In}, {.Decorator})
+		prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
 		expr := parse_assignment_expression_or_higher(p)
 		ctx_restore(p, prev_ctx)
 		_ = expect_closing(p, .R_Brack, open_span)

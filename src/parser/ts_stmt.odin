@@ -793,6 +793,18 @@ _parse_ts_namespace_chain :: proc(
 	mods: ^Modifiers,
 	id: ^ast.Binding_Ident,
 ) -> ^ast.Ts_Module_Declaration {
+	if !enter_depth(p) {
+		body := alloc_node(p, ast.Ts_Module_Block{span = sp.empty_at(p.prev_token_end)}, .Ts_Module_Block)
+		return alloc_node(p, ast.Ts_Module_Declaration{
+			span    = span_enclosing(end_span(p, start), id.span, body.span),
+			name    = id,
+			body    = body,
+			kind    = kind,
+			declare = modifiers_contains(mods, .Declare),
+		}, .Ts_Module_Declaration)
+	}
+	defer exit_depth(p)
+
 	body: ast.Ts_Module_Decl_Body
 	if eat(p, .Dot) {
 		nested_start := cur_start(p)
@@ -1160,7 +1172,7 @@ parse_ts_namespace_export_declaration :: proc(p: ^Parser, start: u32) -> ^ast.Ts
 	_ = expect(p, .As)
 	_ = expect(p, .Namespace)
 	name: ^ast.Ident_Name
-	if lexer.kind_is_identifier_name(cur_kind(p)) {
+	if is_binding_identifier(p, cur_kind(p)) {
 		name = parse_identifier_name(p)
 	} else {
 		tok_span := lexer.token_span(p.cur_tok)
