@@ -16,12 +16,13 @@ test_init_static_and_growing_defaults :: proc(t: ^testing.T) {
 	err := init(&a_static)
 	testing.expect_value(t, err, nil)
 	testing.expect_value(t, a_static.mode, Arena_Mode.Static_VM)
-	testing.expect(t, .Single_Thread in a_static.raw.flags, "expected .Single_Thread flag")
 	testing.expect_value(t, a_static.trim_threshold, uint(DEFAULT_TRIM_THRESHOLD))
 	testing.expect_value(t, a_static.trim_keep, uint(DEFAULT_TRIM_KEEP))
 	testing.expect_value(t, total_used(&a_static), uint(0))
-	testing.expect(t, a_static.raw.curr_block != nil, "expected initial static block")
-	testing.expect(t, a_static.raw.curr_block.committed >= DEFAULT_STATIC_COMMIT, "expected >= 1 MiB committed")
+	testing.expect(t, a_static.curr_block != nil, "expected initial static block")
+	testing.expect_value(t, a_static.cur, uintptr(a_static.curr_block.base))
+	testing.expect_value(t, a_static.end, uintptr(a_static.curr_block.base) + uintptr(a_static.curr_block.committed))
+	testing.expect(t, a_static.curr_block.committed >= DEFAULT_STATIC_COMMIT, "expected >= 1 MiB committed")
 
 	p, alloc_err := alloc_clone(&a_static, u64(0xCAFE_BABE_1234_5678))
 	testing.expect_value(t, alloc_err, nil)
@@ -29,7 +30,9 @@ test_init_static_and_growing_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, p^, u64(0xCAFE_BABE_1234_5678))
 
 	destroy(&a_static)
-	testing.expect_value(t, a_static.raw.curr_block, nil)
+	testing.expect_value(t, a_static.curr_block, nil)
+	testing.expect_value(t, a_static.cur, uintptr(0))
+	testing.expect_value(t, a_static.end, uintptr(0))
 	testing.expect_value(t, a_static.trim_threshold, uint(0))
 	testing.expect_value(t, a_static.trim_keep, uint(0))
 
@@ -43,7 +46,7 @@ test_init_static_and_growing_defaults :: proc(t: ^testing.T) {
 	defer destroy(&a_grow)
 
 	testing.expect_value(t, a_grow.mode, Arena_Mode.Growing_VM)
-	testing.expect(t, .Single_Thread in a_grow.raw.flags, "expected .Single_Thread flag")
+	testing.expect(t, a_grow.curr_block != nil, "expected initial growing block")
 	testing.expect_value(t, total_used(&a_grow), uint(0))
 
 	// Allocate across multiple growing blocks.
@@ -56,7 +59,7 @@ test_init_static_and_growing_defaults :: proc(t: ^testing.T) {
 	chunk2[0] = 0xBB
 	chunk2[len(chunk2) - 1] = 0x66
 
-	testing.expect(t, a_grow.raw.curr_block != nil && a_grow.raw.curr_block.prev != nil, "expected chained growing blocks")
+	testing.expect(t, a_grow.curr_block != nil && a_grow.curr_block.prev != nil, "expected chained growing blocks")
 	testing.expect_value(t, chunk1[0], u8(0xAA))
 	testing.expect_value(t, chunk1[len(chunk1) - 1], u8(0x55))
 	testing.expect_value(t, chunk2[0], u8(0xBB))
@@ -188,13 +191,13 @@ test_nested_temp_rollback_static_and_growing :: proc(t: ^testing.T) {
 		big3[0] = 3
 		testing.expect(t, total_used(&a) >= outer_used + 300 * mem.Kilobyte, "expected inner growth")
 		if mode == .Growing_VM {
-			testing.expect(t, a.raw.curr_block != nil && a.raw.curr_block.prev != nil, "expected multi-block chain in inner temp")
+			testing.expect(t, a.curr_block != nil && a.curr_block.prev != nil, "expected multi-block chain in inner temp")
 		}
 
 		temp_end(inner)
 		testing.expect_value(t, total_used(&a), outer_used)
 		if mode == .Growing_VM {
-			testing.expect(t, a.raw.curr_block != nil && a.raw.curr_block.prev == nil, "expected inner growing blocks freed on temp_end")
+			testing.expect(t, a.curr_block != nil && a.curr_block.prev == nil, "expected inner growing blocks freed on temp_end")
 		}
 		// Earlier outer and base data must remain completely intact.
 		testing.expect_value(t, base_val^, u64(0x1111_2222_3333_4444))
@@ -235,13 +238,13 @@ test_reset_high_water_mark_trim :: proc(t: ^testing.T) {
 	huge[0] = 0xDE
 	huge[len(huge) - 1] = 0xAD
 	testing.expect(t, total_used(&a) >= 3 * mem.Megabyte, "expected >= 3 MiB used")
-	committed_peak := a.raw.curr_block.committed
+	committed_peak := a.curr_block.committed
 	testing.expect(t, committed_peak >= 3 * mem.Megabyte, "expected >= 3 MiB committed at peak")
 
 	reset(&a)
 	testing.expect_value(t, total_used(&a), uint(0))
-	testing.expect(t, a.raw.curr_block.committed < committed_peak, "expected reset to trim committed pages")
-	testing.expect(t, a.raw.curr_block.committed <= 1 * mem.Megabyte + uint(mem.PAGE_SIZE), "expected committed near trim_keep")
+	testing.expect(t, a.curr_block.committed < committed_peak, "expected reset to trim committed pages")
+	testing.expect(t, a.curr_block.committed <= 1 * mem.Megabyte + uint(mem.PAGE_SIZE), "expected committed near trim_keep")
 
 	// Reuse across multiple cycles (including re-committing past 1 MiB) and verify zeroed memory.
 	for cycle in 0 ..< 3 {
@@ -286,6 +289,14 @@ test_typed_alloc_helpers_and_edge_cases :: proc(t: ^testing.T) {
 	testing.expect_value(t, p0.x, i32(0))
 	testing.expect_value(t, p0.y, i64(0))
 
+	// alloc_uninit
+	pu, eu := alloc_uninit(&a, Pair)
+	testing.expect_value(t, eu, nil)
+	testing.expect(t, pu != nil, "expected non-nil Pair from alloc_uninit")
+	pu^ = Pair{x = 7, y = 77}
+	testing.expect_value(t, pu.x, i32(7))
+	testing.expect_value(t, pu.y, i64(77))
+
 	// alloc_clone
 	p1, e1 := alloc_clone(&a, Pair{x = -42, y = 9001})
 	testing.expect_value(t, e1, nil)
@@ -317,6 +328,16 @@ test_typed_alloc_helpers_and_edge_cases :: proc(t: ^testing.T) {
 	cloned_empty, e_ce := alloc_slice_clone(&a, empty_src)
 	testing.expect_value(t, e_ce, nil)
 	testing.expect_value(t, len(cloned_empty), 0)
+
+	// alloc_slice_clone_fast
+	fast_src := [?]u64{100, 200, 300}
+	fast_dst, e_fast := alloc_slice_clone_fast(&a, fast_src[:])
+	testing.expect_value(t, e_fast, nil)
+	testing.expect_value(t, len(fast_dst), 3)
+	fast_src[1] = 999
+	testing.expect_value(t, fast_dst[0], u64(100))
+	testing.expect_value(t, fast_dst[1], u64(200))
+	testing.expect_value(t, fast_dst[2], u64(300))
 
 	// alloc_string (normal + empty + independent backing)
 	empty_str, e_es := alloc_string(&a, "")
@@ -541,7 +562,7 @@ when ASAN_ENABLED {
 		defer destroy(&a)
 
 		// Initially committed memory must be poisoned.
-		testing.expect(t, sanitizer.address_is_poisoned(a.raw.curr_block.base), "initial uncommitted/free base must be poisoned")
+		testing.expect(t, sanitizer.address_is_poisoned(a.curr_block.base), "initial uncommitted/free base must be poisoned")
 
 		// Live allocation must be unpoisoned; free tail beyond it must be poisoned.
 		p1, e1 := alloc_clone(&a, u64(0x1234))

@@ -88,7 +88,7 @@ prepass_run :: proc(
 	saved := reader_checkpoint(r)
 	defer reader_rewind(r, saved)
 
-	tracker: Alternative_Tracker
+	tracker: Alternative_Tracker = ---
 	tracker_init(&tracker)
 
 	in_escape := false
