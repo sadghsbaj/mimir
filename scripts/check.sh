@@ -9,13 +9,13 @@ PKG="${PKG:-${1:-}}"
 raw_dirs="$(discover_pkg_dirs "$PKG")"
 
 if [[ -z "$raw_dirs" ]]; then
-	echo "[check] no .odin packages found under src/ (skipping)"
+	echo "[check] no .odin packages found under packages/ (skipping)"
 	exit 0
 fi
 
 mapfile -t dirs <<< "$raw_dirs"
 
-if [[ -n "$PKG" || "${#dirs[@]}" -eq 1 ]]; then
+if [[ "${#dirs[@]}" -eq 1 ]]; then
 	echo "[check] ${dirs[0]}"
 	"$ODIN" check "${dirs[0]}" \
 		-no-entry-point \

@@ -1,7 +1,18 @@
 # `mimir`
 
 High-performance, AI-agent-first JavaScript & TypeScript compiler and tooling foundation in **Odin** (`dev-2026-12`).  
-Import collection: `-collection:mimir=src` (e.g. `import "mimir:parser"`, `import "mimir:semantic"`).
+Import collection: `-collection:mimir=packages/core` (e.g. `import "mimir:parser"`, `import "mimir:semantic"`).
+
+## Monorepo Layout
+
+```text
+packages/
+  core/        # L0–L6 compiler & tooling foundation (-collection:mimir=packages/core)
+  # Future sibling packages (e.g. lint/, fmt/, check/, html/, css/, cli/) depend strictly downward on packages/core.
+examples/      # Runnable AI-agent downstream smoke templates
+bench/         # -o:speed benchmark suites
+docs/          # Architecture & contracts
+```
 
 ## Package DAG (14 Packages, L0–L6)
 
@@ -25,20 +36,18 @@ Import collection: `-collection:mimir=src` (e.g. `import "mimir:parser"`, `impor
 ## Build, Verification & Benchmarks
 
 ```bash
-make check               # Strict odin check across src/* (-vet*, -strict-style, -disallow-do, -warnings-as-errors)
+make check               # Strict odin check across packages/* (-vet*, -strict-style, -disallow-do, -warnings-as-errors)
 make test                # All package tests with ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 make asan                # All package tests under -sanitize:address
 make verify              # Full gate: check + test + asan
 make bench               # Run -o:speed benchmarks under bench/
 
-# Scope to a single package under src/<pkg>:
+# Scope to a single package, group, or examples:
 make check PKG=parser
 make test  PKG=semantic
 make asan  PKG=arena
-
-# Verify downstream smoke examples:
-odin check examples -no-entry-point -collection:mimir=src -vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors
-odin test examples -collection:mimir=src -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -sanitize:address
+make verify PKG=core
+make verify PKG=examples
 ```
 
 ## Verified ARM64 Performance vs Oxc `0.139.0` (fat-LTO, Raspberry Pi 5)

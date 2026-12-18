@@ -3,7 +3,7 @@
 	"collections": [
 		{
 			"name": "mimir",
-			"path": "src"
+			"path": "packages/core"
 		}
 	],
 	"enable_checker_on_change": true,

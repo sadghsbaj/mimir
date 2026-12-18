@@ -12,7 +12,7 @@ if [[ -z "$raw_dirs" ]]; then
 	if [[ -n "$PKG" ]]; then
 		echo "[test] no *_test.odin files found for PKG=$PKG (skipping)"
 	else
-		echo "[test] no *_test.odin packages found under src/ (skipping)"
+		echo "[test] no *_test.odin packages found under packages/ (skipping)"
 	fi
 	exit 0
 fi

@@ -3,7 +3,7 @@
 
 PKG ?=
 
-check: ## Strict odin check across src/* (or PKG=<name>)
+check: ## Strict odin check across packages/* (or PKG=<name>)
 	@PKG="$(PKG)" ./scripts/check.sh
 
 test: ## Run package tests with bad-memory fail gate (or PKG=<name>)

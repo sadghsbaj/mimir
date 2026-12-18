@@ -19,7 +19,8 @@ else
 fi
 export ODIN
 
-export MIMIR_COLLECTION="-collection:mimir=src"
+export MIMIR_CORE_DIR="packages/core"
+export MIMIR_COLLECTION="-collection:mimir=packages/core"
 export STRICT_VET_FLAGS="-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors"
 
 read -r -a STRICT_VET_FLAGS_ARRAY <<< "$STRICT_VET_FLAGS"
@@ -32,48 +33,59 @@ _normalize_pkg_dir() {
 	printf '%s/%s\n' "$root" "$pkg"
 }
 
+_resolve_pkg_target() {
+	local pkg="${1%/}"
+	if [[ -d "${MIMIR_CORE_DIR}/${pkg}" ]]; then
+		printf '%s/%s\n' "$MIMIR_CORE_DIR" "$pkg"
+	elif [[ -d "packages/${pkg}" ]]; then
+		printf 'packages/%s\n' "$pkg"
+	elif [[ -d "$pkg" ]]; then
+		printf '%s\n' "$pkg"
+	else
+		echo "error: package directory '$pkg' not found under '${MIMIR_CORE_DIR}/', 'packages/', or repo root" >&2
+		return 1
+	fi
+}
+
 discover_pkg_dirs() {
 	local pkg="${1:-}"
 	if [[ -n "$pkg" ]]; then
 		local target
-		target="$(_normalize_pkg_dir "src" "$pkg")"
-		if [[ ! -d "$target" ]]; then
-			echo "error: package directory '$target' does not exist" >&2
-			return 1
-		fi
+		target="$(_resolve_pkg_target "$pkg")" || return 1
 		if [[ -z "$(find "$target" -maxdepth 1 -type f -name '*.odin' -print -quit)" ]]; then
-			echo "error: package directory '$target' contains no .odin files" >&2
-			return 1
+			# Allow targeting a monorepo group like PKG=core or PKG=packages/core
+			local subdirs
+			subdirs="$(find "$target" -type f -name '*.odin' -exec dirname {} + | LC_ALL=C sort -u)"
+			if [[ -z "$subdirs" ]]; then
+				echo "error: package directory '$target' contains no .odin files" >&2
+				return 1
+			fi
+			printf '%s\n' "$subdirs"
+			return 0
 		fi
 		printf '%s\n' "$target"
 		return 0
 	fi
 
-	if [[ ! -d "src" ]]; then
+	if [[ ! -d "packages" ]]; then
 		return 0
 	fi
-	find src -type f -name '*.odin' -exec dirname {} + | LC_ALL=C sort -u
+	find packages -type f -name '*.odin' -exec dirname {} + | LC_ALL=C sort -u
 }
 
 discover_test_dirs() {
 	local pkg="${1:-}"
 	if [[ -n "$pkg" ]]; then
 		local target
-		target="$(_normalize_pkg_dir "src" "$pkg")"
-		if [[ ! -d "$target" ]]; then
-			echo "error: package directory '$target' does not exist" >&2
-			return 1
-		fi
-		if [[ -n "$(find "$target" -maxdepth 1 -type f -name '*_test.odin' -print -quit)" ]]; then
-			printf '%s\n' "$target"
-		fi
+		target="$(_resolve_pkg_target "$pkg")" || return 1
+		find "$target" -type f -name '*_test.odin' -exec dirname {} + | LC_ALL=C sort -u
 		return 0
 	fi
 
-	if [[ ! -d "src" ]]; then
+	if [[ ! -d "packages" ]]; then
 		return 0
 	fi
-	find src -type f -name '*_test.odin' -exec dirname {} + | LC_ALL=C sort -u
+	find packages -type f -name '*_test.odin' -exec dirname {} + | LC_ALL=C sort -u
 }
 
 discover_bench_dirs() {

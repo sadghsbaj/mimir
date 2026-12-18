@@ -1,7 +1,8 @@
 # `mimir` — Architecture & Contract Specification
 
 **Project:** `mimir` — High-performance, AI-agent-first JavaScript/TypeScript compiler & tooling foundation in **Odin** (`dev-2026-12`).  
-**Collection:** `-collection:mimir=src` (`import "mimir:span"`, `import "mimir:ast"`, `import "mimir:parser"`, `import "mimir:semantic"`, ...)  
+**Collection:** `-collection:mimir=packages/core` (`import "mimir:span"`, `import "mimir:ast"`, `import "mimir:parser"`, `import "mimir:semantic"`, ...)  
+**Monorepo Layout:** Core library packages live under `packages/core/` (isolated downward-only DAG); future higher-level tools (`packages/lint/`, `packages/fmt/`, `packages/check/`, `packages/cli/`, etc.) live as sibling directories under `packages/` and depend strictly downward on `packages/core/`.  
 **Scope:** Pure JS/TS (`js`, `mjs`, `cjs`, `ts`, `mts`, `cts`) first; architected day-1 for **JSX, TSX, Svelte, Vue**, and downstream platform tools (linter, formatter, incremental TS typechecker, test runner/coverage, LSP).  
 **Quality Gate:** `Makefile` + `scripts/` enforcing strict `-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors`, `#+vet explicit-allocators`, `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`, and `-sanitize:address`.
 
@@ -97,7 +98,7 @@ flowchart TD
 ### 2.2 Parameter Order, Return Values & File Tags
 1. **Parameter order:** `(target/mutated ^T or ^arena.Arena, required inputs, opts: *_Options = {}, allocator: mem.Allocator, loc := #caller_location)`.
    - Zero value `{}` of every `*_Options` struct is ALWAYS the safe standard default.
-   - Where `opts = {}` precedes `allocator`, `allocator: mem.Allocator = context.allocator` is guarded by top-of-file **`#+vet explicit-allocators`** (mandatory on line 1 of EVERY non-test file in `src/*`).
+   - Where `opts = {}` precedes `allocator`, `allocator: mem.Allocator = context.allocator` is guarded by top-of-file **`#+vet explicit-allocators`** (mandatory on line 1 of EVERY non-test file in `packages/*`).
    - Internal implementation files carry `#+private` so `odin doc mimir:<pkg> -short` stays compact.
 2. **Return conventions:**
    - Lookups/searches/iterators: `(val: T, ok: bool)` (zero/`*_NONE` on `!ok`).
@@ -205,7 +206,7 @@ Zero value `Parse_Options{}` is the canonical default:
 - **24B wrapper unions** (`Property_Key`, `Argument`, `Array_Elem`, `For_Init`, `For_Left`, `Export_Default_Decl_Kind`): small 2-5 arm `switch`.
 - **O(depth) span-pruned LSP lookup:** `ast.node_at_offset(prog: ^Program, offset: u32, match_mode: Offset_Match_Mode, out_ancestors: ^[dynamic]Ast_Node = nil) -> (Ast_Node, bool)` — prunes subtrees outside `span` in O(depth) time, guaranteed sound by the Parent-Encloses-Child Span Monotonicity invariant.
 
-### 5.5 Structural & Span Invariants (`src/ast/invariants_test.odin`)
+### 5.5 Structural & Span Invariants (`packages/core/ast/invariants_test.odin`)
 1. **Primary union layout (`core:reflect`):** Every primary union has `size == 16`, `!no_nil`, `!shared_nil`, `tag_offset == 8`, all variants `^Struct`, and is a subset of `Ast_Node`.
 2. **Concrete header layout (`core:reflect`):** Every `Ast_Node` struct has `span: span.Span` at offset `0`, `id: syntax.Node_Id` at offset `8`, non-packed, size `<= 160` (except `Program`).
 3. **Zero heap containers in AST (`core:reflect`):** No `[dynamic]T`, `map[K]V`, `[dynamic; N]T`, or `#soa[dynamic]` anywhere in the reachable AST type graph.

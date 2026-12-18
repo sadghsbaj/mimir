@@ -28,16 +28,16 @@ When unsure about a syntax detail, attribute, or stdlib signature:
 ## 2. Mandatory Project Quality Gates (`dev-2026-12`)
 
 ### Strict Static Check (Odin's Built-In Linter)
-Prefer the repository Makefile gates (`make check`, `make test`, `make asan`, `make verify`, optionally scoped with `PKG=<name>`). Under the hood, run on every modified package (and across packages via `-workspace`) with `-collection:mimir=src`:
+Prefer the repository Makefile gates (`make check`, `make test`, `make asan`, `make verify`, optionally scoped with `PKG=<name>`). Under the hood, run on every modified package (and across packages via `-workspace`) with `-collection:mimir=packages/core`:
 
 ```bash
 # Single library package (no main)
-odin check <pkg-dir> -no-entry-point -collection:mimir=src \
+odin check <pkg-dir> -no-entry-point -collection:mimir=packages/core \
   -vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access \
   -strict-style -disallow-do -warnings-as-errors
 
 # Multi-package workspace (+ unused procedure detection on named packages)
-odin check <dir1> <dir2> -workspace -no-entry-point -collection:mimir=src \
+odin check <dir1> <dir2> -workspace -no-entry-point -collection:mimir=packages/core \
   -vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access \
   -vet-unused-procedures -vet-packages:<pkg1>,<pkg2> \
   -strict-style -disallow-do -warnings-as-errors
@@ -49,13 +49,13 @@ odin check <dir1> <dir2> -workspace -no-entry-point -collection:mimir=src \
 ### Test & Memory-Safety Gate
 ```bash
 # Standard test run (fails immediately on ANY leak or bad free)
-odin test <pkg-dir> -collection:mimir=src \
+odin test <pkg-dir> -collection:mimir=packages/core \
   -vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access \
   -strict-style -disallow-do -warnings-as-errors \
   -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_FANCY=false
 
 # AddressSanitizer lane (catches stack/global OOB + base:sanitizer arena poisoning)
-odin test <pkg-dir> -collection:mimir=src -sanitize:address \
+odin test <pkg-dir> -collection:mimir=packages/core -sanitize:address \
   -vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access \
   -strict-style -disallow-do -warnings-as-errors \
   -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_FANCY=false
