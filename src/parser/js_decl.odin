@@ -151,14 +151,28 @@ parse_variable_declaration :: proc(
 	p: ^Parser,
 	kind: ast.Variable_Decl_Kind,
 	is_for: bool,
+	is_declare := false,
+	start_override: u32 = 0,
+	has_start_override := false,
 ) -> ^ast.Variable_Declaration {
-	start := cur_start(p)
+	start := start_override if has_start_override else cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	if kind == .Await_Using {
 		bump_any(p) // `.Await`
 		_ = expect(p, .Using)
 	} else {
 		bump_any(p) // `.Var` / `.Let` / `.Const` / `.Using`
+	}
+
+	ts := is_ts(p)
+	ambient := is_declare || ctx_has_ambient(p.ctx)
+	if ts && ambient && (kind == .Using || kind == .Await_Using) {
+		_ = error_at(
+			p,
+			diag.DIAG_T_INVALID_AMBIENT_CONTEXT,
+			end_span(p, start),
+			"using_in_ambient_context",
+		)
 	}
 
 	decls: Small_Buf(^ast.Variable_Declarator, 4) = ---
@@ -181,10 +195,37 @@ parse_variable_declaration :: proc(
 			}
 		}
 
+		definite := false
+		type_ann: ^ast.Ts_Type_Annotation
+		if ts {
+			if !is_for && at(p, .Bang) {
+				bang_span := lexer.token_span(p.cur_tok)
+				bump_any(p)
+				definite = true
+				if ambient {
+					_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, bang_span, "definite_in_ambient_context")
+				} else if _, is_ident := binding.(^ast.Binding_Ident); !is_ident {
+					_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, bang_span, "definite_on_destructuring")
+				}
+			}
+			type_ann = parse_ts_type_annotation(p)
+			if definite && type_ann == nil {
+				_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, ast.pattern_span(binding), "definite_requires_type_annotation")
+			}
+		}
+
 		init: ast.Expr
 		if eat(p, .Eq) {
 			init = parse_assignment_expression_or_higher(p)
-		} else if !is_for {
+			if ts {
+				if definite {
+					_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, ast.expr_span(init), "definite_with_initializer")
+				}
+				if ambient && (kind != .Const || type_ann != nil) {
+					_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, ast.expr_span(init), "initializer_in_ambient_context")
+				}
+			}
+		} else if !is_for && !(ts && ambient) {
 			is_destructuring := false
 			#partial switch _ in binding {
 			case ^ast.Object_Pattern, ^ast.Array_Pattern:
@@ -202,14 +243,19 @@ parse_variable_declaration :: proc(
 		}
 
 		d_span := enclose_span(end_span(p, d_start), ast.pattern_span(binding))
+		if type_ann != nil {
+			d_span = enclose_span(d_span, type_ann.span)
+		}
 		if init != nil {
 			d_span = enclose_span(d_span, ast.expr_span(init))
 		}
 		declarator := alloc_node(p, ast.Variable_Declarator{
-			span    = d_span,
-			kind    = kind,
-			binding = binding,
-			init    = init,
+			span            = d_span,
+			kind            = kind,
+			definite        = definite,
+			binding         = binding,
+			type_annotation = type_ann,
+			init            = init,
 		}, .Variable_Declarator)
 		small_buf_push(&decls, declarator, p.alloc)
 
@@ -228,80 +274,78 @@ parse_variable_declaration :: proc(
 	return alloc_node(p, ast.Variable_Declaration{
 		span         = span,
 		kind         = kind,
+		declare      = is_declare,
 		declarations = decl_slice,
 	}, .Variable_Declaration)
 }
 
-// Parse a declaration following `export` (`var`/`let`/`const`/`function`/`async function`/`class`).
+// Parse a declaration following `export` (`var`/`let`/`const`/`function`/`async function`/`class` and TS decls).
 // Rejects `export using` / `export await using` and duplicate decorators before & after `export`.
 @(require_results)
 parse_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> ast.Decl {
-	#partial switch cur_kind(p) {
-	case .Var, .Let, .Const:
-		if len(decorators) > 0 {
-			_ = error_at(
-				p,
-				diag.DIAG_P_INVALID_DECORATOR,
-				decorators[0].span if decorators[0] != nil else lexer.token_span(p.cur_tok),
-				"decorator_only_on_class",
-				expected = "class",
-			)
-		}
-		return parse_variable_statement(p, .Program)
-	case .Using:
-		if is_using_declaration(p) {
-			_ = error_at(
-				p,
-				diag.DIAG_P_INVALID_USING_DECL,
-				lexer.token_span(p.cur_tok),
-				"export_using_forbidden",
-			)
-			return parse_variable_statement(p, .Program)
-		}
-	case .Await:
-		if is_await_using_declaration(p) {
-			_ = error_at(
-				p,
-				diag.DIAG_P_INVALID_USING_DECL,
-				lexer.token_span(p.cur_tok),
-				"export_await_using_forbidden",
-			)
-			return parse_variable_statement(p, .Program)
-		}
-	case .Function:
-		if len(decorators) > 0 {
-			_ = error_at(
-				p,
-				diag.DIAG_P_INVALID_DECORATOR,
-				decorators[0].span if decorators[0] != nil else lexer.token_span(p.cur_tok),
-				"decorator_only_on_class",
-				expected = "class",
-			)
-		}
-		return parse_function(p, cur_start(p), .Declaration, false)
-	case .Async:
-		if !lexer.token_is_escaped(p.cur_tok) {
-			next := peek_token(p)
-			if next.kind == .Function && !lexer.token_is_on_new_line(next) {
-				if len(decorators) > 0 {
-					_ = error_at(
-						p,
-						diag.DIAG_P_INVALID_DECORATOR,
-						decorators[0].span if decorators[0] != nil else lexer.token_span(p.cur_tok),
-						"decorator_only_on_class",
-						expected = "class",
-					)
+	start := cur_start(p)
+	if len(decorators) > 0 && decorators[0] != nil && decorators[0].span.start < start {
+		start = decorators[0].span.start
+	}
+	if is_ts(p) {
+		used_decs := decorators
+		if at(p, .At) {
+			after_decs := parse_decorators(p)
+			if len(decorators) > 0 {
+				err_span := after_decs[0].span if (len(after_decs) > 0 && after_decs[0] != nil) else lexer.token_span(p.cur_tok)
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_DECORATOR,
+					err_span,
+					"decorators_before_and_after_export",
+					hint = "place_decorators_either_before_or_after_export",
+				)
+			} else {
+				used_decs = after_decs
+				if len(used_decs) > 0 && used_decs[0] != nil && used_decs[0].span.start < start {
+					start = used_decs[0].span.start
 				}
-				return parse_function(p, cur_start(p), .Declaration, true)
 			}
 		}
-	case .Class:
-		start := cur_start(p)
-		if len(decorators) > 0 && decorators[0] != nil && decorators[0].span.start < start {
-			start = decorators[0].span.start
+		prev_ctx := p.ctx
+		mods := eat_modifiers_before_declaration(p)
+		if modifiers_contains(&mods, .Declare) {
+			p.ctx += {.Ambient}
 		}
-		return parse_class_declaration(p, start, decorators)
-	case .At:
+		if modifiers_contains(&mods, .Async) {
+			p.ctx += {.Await}
+		}
+		decl := parse_declaration_with_modifiers(p, start, &mods, used_decs)
+		p.ctx = prev_ctx
+		return decl
+	}
+	empty := modifiers_empty()
+	return parse_declaration_with_modifiers(p, start, &empty, decorators)
+}
+
+// Parse any JS/TS declaration given pre-parsed modifiers and decorators.
+@(require_results)
+parse_declaration_with_modifiers :: proc(
+	p: ^Parser,
+	start: u32,
+	mods: ^Modifiers,
+	decorators: []^ast.Decorator,
+) -> ast.Decl {
+	ts := is_ts(p)
+	k := cur_kind(p)
+
+	if k == .Class {
+		cls_start := start
+		if len(decorators) > 0 && decorators[0] != nil && decorators[0].span.start < cls_start {
+			cls_start = decorators[0].span.start
+		}
+		if ts {
+			return parse_class_declaration_with_modifiers(p, cls_start, mods, decorators, false)
+		}
+		return parse_class_declaration(p, cls_start, decorators)
+	}
+
+	if k == .At {
 		after_decs := parse_decorators(p)
 		if len(decorators) > 0 {
 			err_span := after_decs[0].span if (len(after_decs) > 0 && after_decs[0] != nil) else lexer.token_span(p.cur_tok)
@@ -315,11 +359,14 @@ parse_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> ast.Decl 
 		}
 		used_decs := decorators if len(decorators) > 0 else after_decs
 		if at(p, .Class) {
-			start := cur_start(p)
-			if len(used_decs) > 0 && used_decs[0] != nil && used_decs[0].span.start < start {
-				start = used_decs[0].span.start
+			cls_start := cur_start(p)
+			if len(used_decs) > 0 && used_decs[0] != nil && used_decs[0].span.start < cls_start {
+				cls_start = used_decs[0].span.start
 			}
-			return parse_class_declaration(p, start, used_decs)
+			if ts {
+				return parse_class_declaration_with_modifiers(p, cls_start, mods, used_decs, false)
+			}
+			return parse_class_declaration(p, cls_start, used_decs)
 		}
 		_ = error_at(
 			p,
@@ -332,6 +379,116 @@ parse_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> ast.Decl 
 		return alloc_node(p, ast.Variable_Declaration{
 			span = sp.empty_at(p.prev_token_end),
 		}, .Variable_Declaration)
+	}
+
+	if len(decorators) > 0 {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_DECORATOR,
+			decorators[0].span if decorators[0] != nil else lexer.token_span(p.cur_tok),
+			"decorator_only_on_class",
+			expected = "class",
+		)
+	}
+
+	#partial switch k {
+	case .Var, .Let, .Const:
+		if k == .Const && ts && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Enum {
+			bump_any(p) // consume `const`
+			return parse_ts_enum_declaration(p, start, mods, true)
+		}
+		if ts {
+			verify_modifiers(p, mods, {.Declare}, "invalid_variable_modifier")
+		}
+		var_kind := ast.Variable_Decl_Kind.Var
+		if k == .Let {
+			var_kind = .Let
+		} else if k == .Const {
+			var_kind = .Const
+		}
+		decl := parse_variable_declaration(p, var_kind, false, modifiers_contains(mods, .Declare), start, true)
+		_ = asi(p)
+		decl.span = enclose_span(end_span(p, start), decl.span)
+		return decl
+
+	case .Using:
+		if is_using_declaration(p) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_USING_DECL,
+				lexer.token_span(p.cur_tok),
+				"export_using_forbidden",
+			)
+			return parse_variable_statement(p, .Program)
+		}
+
+	case .Await:
+		if is_await_using_declaration(p) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_USING_DECL,
+				lexer.token_span(p.cur_tok),
+				"export_await_using_forbidden",
+			)
+			return parse_variable_statement(p, .Program)
+		}
+
+	case .Function:
+		if ts {
+			verify_modifiers(p, mods, {.Declare, .Async}, "invalid_function_modifier")
+			fn_kind := ast.Function_Kind.TS_Declare_Function if modifiers_contains(mods, .Declare) else ast.Function_Kind.Declaration
+			return parse_function_with_modifiers(p, start, fn_kind, false, mods)
+		}
+		return parse_function(p, cur_start(p), .Declaration, false)
+
+	case .Async:
+		if !lexer.token_is_escaped(p.cur_tok) {
+			next := peek_token(p)
+			if next.kind == .Function && !lexer.token_is_on_new_line(next) {
+				if ts {
+					modifiers_add(mods, .Async, cur_start(p))
+					bump_any(p) // consume `async`
+					verify_modifiers(p, mods, {.Declare, .Async}, "invalid_function_modifier")
+					fn_kind := ast.Function_Kind.TS_Declare_Function if modifiers_contains(mods, .Declare) else ast.Function_Kind.Declaration
+					return parse_function_with_modifiers(p, start, fn_kind, false, mods)
+				}
+				return parse_function(p, cur_start(p), .Declaration, true)
+			}
+		}
+
+	case .Import:
+		if ts {
+			verify_modifiers(p, mods, {.Export}, "invalid_import_modifier")
+			bump_any(p) // consume `import`
+			tok := p.cur_tok
+			import_kind := ast.Import_Or_Export_Kind.Value
+			id := parse_binding_identifier(p)
+			if tok.kind == .Type && !lexer.token_is_escaped(tok) && is_binding_identifier(p, cur_kind(p)) {
+				id = parse_binding_identifier(p)
+				import_kind = .Type
+			}
+			return parse_ts_import_equals_declaration(p, import_kind, id, start)
+		}
+
+	case .Module, .Namespace, .Global:
+		if ts {
+			return parse_ts_module_declaration(p, start, mods)
+		}
+
+	case .Type:
+		if ts {
+			return parse_ts_type_alias_declaration(p, start, mods)
+		}
+
+	case .Enum:
+		if ts {
+			return parse_ts_enum_declaration(p, start, mods, false)
+		}
+
+	case .Interface:
+		if ts {
+			return parse_ts_interface_declaration(p, start, mods)
+		}
 	}
 
 	unexpected(p)

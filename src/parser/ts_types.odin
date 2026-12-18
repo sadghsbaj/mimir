@@ -1,0 +1,2435 @@
+#+vet explicit-allocators
+#+private
+package parser
+
+import "base:intrinsics"
+import "mimir:ast"
+import "mimir:diag"
+import "mimir:lexer"
+import sp "mimir:span"
+import "mimir:str"
+
+// --- Public (package-private) TypeScript Type Entry Points ---
+
+// Parse an optional `: Type` annotation (span starts at `:`). Returns nil in JS mode or if not at `:`.
+@(require_results)
+parse_ts_type_annotation :: proc(p: ^Parser) -> ^ast.Ts_Type_Annotation {
+	if !is_ts(p) || !at(p, .Colon) {
+		return nil
+	}
+	start := cur_start(p)
+	bump_any(p) // consume `:`
+	ty := parse_ts_type(p)
+	span := enclose_span(end_span(p, start), ast.ts_type_span(ty))
+	return alloc_node(p, ast.Ts_Type_Annotation{
+		span            = span,
+		type_annotation = ty,
+	}, .Ts_Type_Annotation)
+}
+
+// Parse an optional `: ReturnType` annotation (supporting type predicates `x is T`, `this is T`, `asserts x [is T]`).
+@(require_results)
+parse_ts_return_type_annotation :: proc(p: ^Parser) -> ^ast.Ts_Type_Annotation {
+	if !is_ts(p) || !at(p, .Colon) {
+		return nil
+	}
+	start := cur_start(p)
+	ty := _parse_return_type(p, .Colon)
+	span := enclose_span(end_span(p, start), ast.ts_type_span(ty))
+	return alloc_node(p, ast.Ts_Type_Annotation{
+		span            = span,
+		type_annotation = ty,
+	}, .Ts_Type_Annotation)
+}
+
+// Parse any TypeScript type expression (function/constructor type, conditional, union, intersection, operator, postfix, primary).
+@(require_results)
+parse_ts_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	if !enter_depth(p) {
+		return make_invalid_ts_type(p, lexer.token_span(p.cur_tok), last_diag_idx(p))
+	}
+	defer exit_depth(p)
+
+	prev_ctx := ctx_with(p, {}, {.Await, .Yield})
+	defer ctx_restore(p, prev_ctx)
+
+	if _is_start_of_function_or_constructor_type(p) {
+		return _parse_function_or_constructor_type(p)
+	}
+	start := cur_start(p)
+	ty := _parse_union_type_or_higher(p)
+	return _parse_conditional_type(p, start, ty)
+}
+
+// Parse an optional `<T extends U = V, ...>` type parameter declaration (span covers `<...>`).
+@(require_results)
+parse_ts_type_parameters :: proc(
+	p: ^Parser,
+	allow_variance: bool,
+	allow_const: bool,
+) -> ^ast.Ts_Type_Parameter_Declaration {
+	decl, _ := parse_ts_type_parameters_with_trailing_comma(p, allow_variance, allow_const)
+	return decl
+}
+
+// Parse an optional `<T, ...>` type parameter declaration and report whether a trailing comma was present.
+@(require_results)
+parse_ts_type_parameters_with_trailing_comma :: proc(
+	p: ^Parser,
+	allow_variance: bool,
+	allow_const: bool,
+) -> (
+	^ast.Ts_Type_Parameter_Declaration,
+	bool,
+) {
+	if !is_ts(p) || !at(p, .L_Angle) {
+		return nil, false
+	}
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	bump_any(p) // consume `<`
+
+	params: Small_Buf(^ast.Ts_Type_Parameter, 4) = ---
+	small_buf_init(&params)
+	has_trailing_comma := false
+
+	for !at(p, .R_Angle) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		param := _parse_ts_type_parameter(p, allow_variance, allow_const)
+		small_buf_push(&params, param, p.alloc)
+		if eat(p, .Comma) {
+			if at(p, .R_Angle) {
+				has_trailing_comma = true
+				break
+			}
+		} else {
+			break
+		}
+	}
+
+	_ = re_lex_ts_r_angle(p)
+	_ = expect_closing(p, .R_Angle, open_span)
+
+	param_slice := small_buf_finish(p, &params)
+	span := end_span(p, start)
+	for pr in param_slice {
+		if pr != nil {
+			span = enclose_span(span, pr.span)
+		}
+	}
+	if len(param_slice) == 0 {
+		_ = error_at(
+			p,
+			diag.DIAG_T_INVALID_TYPE_PARAM,
+			span,
+			"empty_type_parameter_list",
+			expected = "type_parameter",
+		)
+	}
+	return alloc_node(p, ast.Ts_Type_Parameter_Declaration{
+		span   = span,
+		params = param_slice,
+	}, .Ts_Type_Parameter_Declaration), has_trailing_comma
+}
+
+// Parse an optional `<T, U>` type argument instantiation (used in heritage clauses, `typeof`, `import(...)`, etc.).
+@(require_results)
+parse_ts_type_arguments :: proc(p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
+	k := cur_kind(p)
+	if k != .L_Angle && k != .Shift_Left && k != .Shift_Left_Eq {
+		return nil
+	}
+	args := _parse_type_arguments_worker(p)
+	if args != nil && !is_ts(p) {
+		_ = error_at(p, diag.DIAG_T_UNEXPECTED_TS_SYNTAX, args.span, "type_arguments_in_js")
+	}
+	return args
+}
+
+// Parse `TypeName`: `Ident_Ref`, `This_Expr`, or dotted `Ts_Qualified_Name`.
+@(require_results)
+parse_ts_type_name :: proc(p: ^Parser) -> ast.Ts_Type_Name {
+	start := cur_start(p)
+	left: ast.Ts_Type_Name
+	if at(p, .This) {
+		tok_span := lexer.token_span(p.cur_tok)
+		bump_any(p)
+		left = alloc_node(p, ast.This_Expr{span = tok_span}, .This_Expr)
+	} else if lexer.kind_is_identifier_name(cur_kind(p)) {
+		tok_span := lexer.token_span(p.cur_tok)
+		name := cur_ident_str(p)
+		bump_any(p)
+		left = alloc_node(p, ast.Ident_Ref{span = tok_span, name = name}, .Ident_Ref)
+	} else {
+		tok_span := lexer.token_span(p.cur_tok)
+		unexpected(p)
+		return alloc_node(p, ast.Ident_Ref{span = sp.empty_at(tok_span.start), name = ""}, .Ident_Ref)
+	}
+	if at(p, .Dot) {
+		return parse_ts_qualified_type_name(p, start, left)
+	}
+	return left
+}
+
+@(require_results)
+parse_ts_qualified_type_name :: proc(
+	p: ^Parser,
+	start: u32,
+	left_in: ast.Ts_Type_Name,
+) -> ast.Ts_Type_Name {
+	left := left_in
+	for eat(p, .Dot) && !has_fatal_error(p) {
+		right: ^ast.Ident_Name
+		if lexer.kind_is_identifier_name(cur_kind(p)) {
+			right = parse_identifier_name(p)
+		} else {
+			tok_span := lexer.token_span(p.cur_tok)
+			_ = _fail_or_error(p, diag.Diagnostic{
+				span     = tok_span,
+				code     = diag.DIAG_P_EXPECTED_TOKEN,
+				severity = .Error,
+				tag      = "expected_qualified_type_name",
+				expected = "identifier",
+				found    = token_display_name(p, p.cur_tok),
+			})
+			right = alloc_node(p, ast.Ident_Name{span = sp.empty_at(tok_span.start)}, .Ident_Name)
+		}
+		q_span := span_enclosing(end_span(p, start), ts_type_name_span(left), right.span)
+		left = alloc_node(p, ast.Ts_Qualified_Name{
+			span  = q_span,
+			left  = left,
+			right = right,
+		}, .Ts_Qualified_Name)
+	}
+	return left
+}
+
+// Parse a comma-separated list of type arguments after `<` has been consumed.
+@(require_results)
+parse_ts_type_argument_list :: proc(
+	p: ^Parser,
+	open_span: sp.Span,
+) -> (
+	params: []ast.Ts_Type,
+	trailing_comma_pos: u32,
+	has_trailing_comma: bool,
+) {
+	_ = open_span
+	buf: Small_Buf(ast.Ts_Type, 4) = ---
+	small_buf_init(&buf)
+
+	for !at(p, .R_Angle) &&
+		!at(p, .Shift_Right) &&
+		!at(p, .Shift_Right3) &&
+		!at(p, .Shift_Right_Eq) &&
+		!at(p, .Shift_Right3_Eq) &&
+		!at(p, .Eof) &&
+		!at(p, .Host_Stop) &&
+		!has_fatal_error(p) {
+		ty := _parse_type_argument(p)
+		small_buf_push(&buf, ty, p.alloc)
+
+		if at(p, .Comma) {
+			comma_pos := cur_start(p)
+			bump_any(p)
+			k := cur_kind(p)
+			if k == .R_Angle || k == .Shift_Right || k == .Shift_Right3 || k == .Shift_Right_Eq || k == .Shift_Right3_Eq {
+				trailing_comma_pos = comma_pos
+				has_trailing_comma = true
+				break
+			}
+		} else {
+			break
+		}
+	}
+
+	return small_buf_finish(p, &buf), trailing_comma_pos, has_trailing_comma
+}
+
+@(require_results)
+finish_ts_type_arguments :: proc(
+	p: ^Parser,
+	start: u32,
+	params: []ast.Ts_Type,
+	trailing_comma_pos: u32,
+	has_trailing_comma: bool,
+) -> ^ast.Ts_Type_Parameter_Instantiation {
+	span := end_span(p, start)
+	for pr in params {
+		if pr != nil {
+			span = enclose_span(span, ast.ts_type_span(pr))
+		}
+	}
+	if len(params) == 0 {
+		_ = error_at(
+			p,
+			diag.DIAG_T_INVALID_TYPE_PARAM,
+			span,
+			"empty_type_argument_list",
+			expected = "type",
+		)
+	} else if has_trailing_comma {
+		_ = error_at(
+			p,
+			diag.DIAG_T_INVALID_TYPE_PARAM,
+			sp.from_bounds(trailing_comma_pos, trailing_comma_pos + 1),
+			"trailing_comma_in_type_arguments",
+		)
+	}
+	return alloc_node(p, ast.Ts_Type_Parameter_Instantiation{
+		span   = span,
+		params = params,
+	}, .Ts_Type_Parameter_Instantiation)
+}
+
+// Return true iff `kind` is a reserved keyword that cannot begin a type argument.
+@(require_results)
+is_reserved_type_argument_start :: proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) -> bool {
+	if _is_reserved_non_type_start(kind) {
+		return true
+	}
+	if kind == .Await && ctx_has_await(p.ctx) {
+		return true
+	}
+	if kind == .Yield && ctx_has_yield(p.ctx) {
+		return true
+	}
+	return false
+}
+
+// Parse a single interface / type-literal member (call sig, construct sig, index sig, getter/setter/method sig, property sig).
+@(require_results)
+parse_ts_type_member :: proc(p: ^Parser) -> ast.Ts_Signature {
+	start := cur_start(p)
+	k := cur_kind(p)
+
+	if k == .L_Paren || k == .L_Angle {
+		return _parse_signature_member(p, start, false)
+	}
+
+	if k == .New && !lexer.token_is_escaped(p.cur_tok) {
+		next := peek_token(p)
+		if next.kind == .L_Paren || next.kind == .L_Angle {
+			bump_any(p) // consume `new`
+			return _parse_signature_member(p, start, true)
+		}
+	}
+
+	mods := parse_modifiers(p, true, false)
+
+	if is_ts_index_signature(p) {
+		verify_modifiers(p, &mods, {.Readonly}, "invalid_index_signature_modifier")
+		return parse_ts_index_signature(p, start, &mods)
+	}
+
+	if parse_contextual_modifier(p, .Get) {
+		return _parse_getter_setter_signature_member(p, start, .Get, &mods)
+	}
+	if parse_contextual_modifier(p, .Set) {
+		return _parse_getter_setter_signature_member(p, start, .Set, &mods)
+	}
+
+	verify_modifiers(p, &mods, {.Readonly}, "invalid_type_member_modifier")
+	return _parse_property_or_method_signature(p, start, &mods)
+}
+
+// Look ahead without consuming to determine whether `[` starts an index signature `[k: string]: T`.
+@(require_results)
+is_ts_index_signature :: proc(p: ^Parser) -> bool {
+	if !at(p, .L_Brack) {
+		return false
+	}
+	lex_cp := lexer.checkpoint(&p.lex)
+	is_idx := _is_unambiguously_index_signature(p)
+	lexer.rewind(&p.lex, lex_cp)
+	return is_idx
+}
+
+// Parse an index signature `[key: string]: Value;` (used in both interfaces/type literals and classes).
+@(require_results)
+parse_ts_index_signature :: proc(
+	p: ^Parser,
+	start: u32,
+	mods: ^Modifiers,
+) -> ^ast.Ts_Index_Signature {
+	open_span := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Brack)
+
+	params: Small_Buf(^ast.Ts_Index_Signature_Name, 2) = ---
+	small_buf_init(&params)
+	has_trailing_comma := false
+	comma_span := sp.SPAN_NONE
+
+	if !at(p, .R_Brack) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		first := _parse_ts_index_signature_name(p)
+		small_buf_push(&params, first, p.alloc)
+
+		for !at(p, .R_Brack) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+			if !at(p, .Comma) {
+				_ = expect_closing(p, .R_Brack, open_span)
+				break
+			}
+			comma_span = lexer.token_span(p.cur_tok)
+			bump_any(p) // consume `,`
+			if at(p, .R_Brack) {
+				has_trailing_comma = true
+				break
+			}
+			extra := _parse_ts_index_signature_name(p)
+			small_buf_push(&params, extra, p.alloc)
+		}
+	}
+
+	if has_trailing_comma {
+		_ = error_at(p, diag.DIAG_T_INVALID_TYPE_ANNOTATION, comma_span, "index_signature_trailing_comma")
+	}
+
+	_ = expect_closing(p, .R_Brack, open_span)
+	param_slice := small_buf_finish(p, &params)
+
+	if len(param_slice) != 1 {
+		_ = error_at(p, diag.DIAG_T_INVALID_TYPE_ANNOTATION, end_span(p, start), "index_signature_one_parameter")
+	} else if param_slice[0] != nil && param_slice[0].type_annotation != nil {
+		#partial switch t in param_slice[0].type_annotation.type_annotation {
+		case ^ast.Ts_Literal_Type:
+			if t != nil {
+				_ = error_at(p, diag.DIAG_T_INVALID_TYPE_ANNOTATION, t.span, "index_signature_literal_type")
+			}
+		case ^ast.Ts_BigInt_Keyword,
+		     ^ast.Ts_Boolean_Keyword,
+		     ^ast.Ts_Never_Keyword,
+		     ^ast.Ts_Null_Keyword,
+		     ^ast.Ts_Object_Keyword,
+		     ^ast.Ts_Undefined_Keyword,
+		     ^ast.Ts_Unknown_Keyword,
+		     ^ast.Ts_Void_Keyword:
+			_ = error_at(p, diag.DIAG_T_INVALID_TYPE_ANNOTATION, param_slice[0].span, "index_signature_invalid_param_type")
+		}
+	}
+
+	type_ann := parse_ts_type_annotation(p)
+	if type_ann == nil {
+		err_span := end_span(p, start)
+		diag_idx := error_at(
+			p,
+			diag.DIAG_T_INVALID_TYPE_ANNOTATION,
+			err_span,
+			"index_signature_missing_type_annotation",
+			expected = ":",
+		)
+		inv_ty := make_invalid_ts_type(p, sp.empty_at(cur_start(p)), diag_idx)
+		type_ann = alloc_node(p, ast.Ts_Type_Annotation{
+			span            = ast.ts_type_span(inv_ty),
+			type_annotation = inv_ty,
+		}, .Ts_Type_Annotation)
+	}
+
+	parse_type_member_semicolon(p)
+
+	span := enclose_span(end_span(p, start), type_ann.span)
+	for pr in param_slice {
+		if pr != nil {
+			span = enclose_span(span, pr.span)
+		}
+	}
+	return alloc_node(p, ast.Ts_Index_Signature{
+		span            = span,
+		readonly        = modifiers_contains(mods, .Readonly),
+		static          = modifiers_contains(mods, .Static),
+		parameters      = param_slice,
+		type_annotation = type_ann,
+	}, .Ts_Index_Signature)
+}
+
+// Consume `,` or `;` or ASI terminating a type member inside interfaces and type literals.
+parse_type_member_semicolon :: proc(p: ^Parser) {
+	if eat(p, .Comma) {
+		return
+	}
+	_ = asi(p)
+}
+
+// Parse a class `implements A, B<T>` heritage clause.
+@(require_results)
+parse_ts_implements_clause :: proc(p: ^Parser) -> []^ast.Ts_Class_Implements {
+	_ = expect(p, .Implements)
+	items: Small_Buf(^ast.Ts_Class_Implements, 4) = ---
+	small_buf_init(&items)
+
+	if at(p, .L_Curly) {
+		_ = error_at(p, diag.DIAG_T_INVALID_INTERFACE, lexer.token_span(p.cur_tok), "empty_implements_clause")
+		return nil
+	}
+
+	for !has_fatal_error(p) {
+		item := _parse_ts_class_implement_item(p)
+		small_buf_push(&items, item, p.alloc)
+		if !eat(p, .Comma) {
+			break
+		}
+		if at(p, .L_Curly) {
+			_ = error_at(p, diag.DIAG_T_INVALID_INTERFACE, sp.from_bounds(p.prev_token_end - 1, p.prev_token_end), "trailing_comma_in_implements")
+			break
+		}
+	}
+	return small_buf_finish(p, &items)
+}
+
+// --- Internal Type Grammar Implementation ---
+
+@(private = "file", require_results)
+_parse_conditional_type :: proc(p: ^Parser, start: u32, check_ty: ast.Ts_Type) -> ast.Ts_Type {
+	if ctx_has_disallow_conditional_types(p.ctx) ||
+		lexer.token_is_on_new_line(p.cur_tok) ||
+		!eat(p, .Extends) {
+		return check_ty
+	}
+
+	prev_dis := ctx_with(p, {.Disallow_Conditional_Types})
+	extends_ty := parse_ts_type(p)
+	ctx_restore(p, prev_dis)
+
+	_ = expect(p, .Question)
+
+	prev_allow := ctx_with(p, {}, {.Disallow_Conditional_Types})
+	true_ty := parse_ts_type(p)
+	_ = expect(p, .Colon)
+	false_ty := parse_ts_type(p)
+	ctx_restore(p, prev_allow)
+
+	span := span_enclosing(
+		end_span(p, start),
+		ast.ts_type_span(check_ty),
+		ast.ts_type_span(extends_ty),
+		ast.ts_type_span(true_ty),
+		ast.ts_type_span(false_ty),
+	)
+	return alloc_node(p, ast.Ts_Conditional_Type{
+		span         = span,
+		check_type   = check_ty,
+		extends_type = extends_ty,
+		true_type    = true_ty,
+		false_type   = false_ty,
+	}, .Ts_Conditional_Type)
+}
+
+@(private = "file", require_results)
+_parse_function_or_constructor_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	is_abstract := eat(p, .Abstract)
+	is_ctor := eat(p, .New)
+	type_params := parse_ts_type_parameters(p, false, true)
+
+	prev_ctx := ctx_with(p, {}, {.Disallow_Conditional_Types})
+	this_param, params := parse_formal_parameters_with_this(p, .Signature, false)
+	ctx_restore(p, prev_ctx)
+
+	ret_start := cur_start(p)
+	ret_ty := _parse_return_type(p, .Arrow)
+	ret_ann := alloc_node(p, ast.Ts_Type_Annotation{
+		span            = enclose_span(end_span(p, ret_start), ast.ts_type_span(ret_ty)),
+		type_annotation = ret_ty,
+	}, .Ts_Type_Annotation)
+
+	span := span_enclosing(end_span(p, start), params.span, ret_ann.span)
+	if type_params != nil {
+		span = enclose_span(span, type_params.span)
+	}
+
+	if is_ctor {
+		if this_param != nil {
+			_ = error_at(p, diag.DIAG_T_INVALID_THIS_PARAM, this_param.span, "constructor_type_this_param")
+		}
+		return alloc_node(p, ast.Ts_Constructor_Type{
+			span            = span,
+			type_parameters = type_params,
+			params          = params,
+			return_type     = ret_ann,
+			is_abstract     = is_abstract,
+		}, .Ts_Constructor_Type)
+	}
+
+	if this_param != nil {
+		span = enclose_span(span, this_param.span)
+	}
+	return alloc_node(p, ast.Ts_Function_Type{
+		span            = span,
+		this_param      = this_param,
+		type_parameters = type_params,
+		params          = params,
+		return_type     = ret_ann,
+	}, .Ts_Function_Type)
+}
+
+@(private = "file", require_results)
+_is_start_of_function_or_constructor_type :: proc(p: ^Parser) -> bool {
+	#partial switch cur_kind(p) {
+	case .L_Angle, .New:
+		return true
+	case .Abstract:
+		return !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .New
+	case .L_Paren:
+		// Fast lexer-only lookahead for common cases: `()`, `(...`, `(x: ...)`, `(x, ...)`, `(x?)`, `(x) =>`.
+		lex_cp := lexer.checkpoint(&p.lex)
+		second := lexer.next_token(&p.lex).kind
+		decided := false
+		result := false
+		if second == .R_Paren || second == .Dot3 {
+			decided = true
+			result = true
+		} else if (is_binding_identifier(p, second) && !is_modifier_token_kind(second)) || second == .This {
+			third := lexer.next_token(&p.lex).kind
+			if third == .Colon || third == .Comma || third == .Question || third == .Eq {
+				decided = true
+				result = true
+			} else if third == .R_Paren {
+				fourth := lexer.next_token(&p.lex).kind
+				decided = true
+				result = fourth == .Arrow
+			} else {
+				decided = true
+				result = false
+			}
+		}
+		lexer.rewind(&p.lex, lex_cp)
+		if decided {
+			return result
+		}
+
+		// Fallback full checkpoint lookahead for destructuring/modifier parameter starts.
+		cp := checkpoint(p)
+		bump_any(p) // consume `(`
+		is_fn := false
+		if _skip_parameter_start(p) {
+			k := cur_kind(p)
+			if k == .Colon || k == .Comma || k == .Question || k == .Eq {
+				is_fn = true
+			} else if eat(p, .R_Paren) && at(p, .Arrow) {
+				is_fn = true
+			}
+		}
+		rewind(p, cp)
+		return is_fn
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_skip_parameter_start :: proc(p: ^Parser) -> bool {
+	if is_modifier_token_kind(cur_kind(p)) {
+		_ = parse_modifiers(p, false, false)
+	}
+	k := cur_kind(p)
+	if is_binding_identifier(p, k) || k == .This {
+		bump_any(p)
+		return true
+	}
+	if k == .L_Brack || k == .L_Curly {
+		before_diags := len(p.bag.items) if p.bag != nil else 0
+		_ = parse_binding_pattern(p)
+		after_diags := len(p.bag.items) if p.bag != nil else 0
+		return !has_fatal_error(p) && after_diags == before_diags
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_parse_ts_type_parameter :: proc(
+	p: ^Parser,
+	allow_variance: bool,
+	allow_const: bool,
+) -> ^ast.Ts_Type_Parameter {
+	start := cur_start(p)
+	mods := parse_modifiers(p, true, false)
+
+	allowed: Modifier_Kinds
+	if allow_variance {
+		allowed += {.In, .Out}
+	}
+	if allow_const {
+		allowed += {.Const}
+	}
+	verify_modifiers(p, &mods, allowed, "invalid_type_parameter_modifier")
+
+	name := parse_ts_type_binding_identifier(p, "type_parameter")
+
+	constraint: ast.Ts_Type
+	if eat(p, .Extends) {
+		constraint = parse_ts_type(p)
+	}
+
+	default_ty: ast.Ts_Type
+	if eat(p, .Eq) {
+		default_ty = parse_ts_type(p)
+	}
+
+	flags: ast.Ts_Type_Param_Flags
+	if modifiers_contains(&mods, .In) {
+		flags += {.In}
+	}
+	if modifiers_contains(&mods, .Out) {
+		flags += {.Out}
+	}
+	if modifiers_contains(&mods, .Const) {
+		flags += {.Const}
+	}
+
+	span := enclose_span(end_span(p, start), name.span)
+	if constraint != nil {
+		span = enclose_span(span, ast.ts_type_span(constraint))
+	}
+	if default_ty != nil {
+		span = enclose_span(span, ast.ts_type_span(default_ty))
+	}
+	return alloc_node(p, ast.Ts_Type_Parameter{
+		span         = span,
+		flags        = flags,
+		name         = name,
+		constraint   = constraint,
+		default_type = default_ty,
+	}, .Ts_Type_Parameter)
+}
+
+@(private = "file", require_results)
+_parse_union_type_or_higher :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	has_leading := eat(p, .Pipe)
+	first := _parse_intersection_type_or_higher(p)
+	if !at(p, .Pipe) && !has_leading {
+		return first
+	}
+	return _parse_union_type_rest(p, start, first)
+}
+
+@(private = "file", require_results)
+_parse_union_type_rest :: proc(p: ^Parser, start: u32, first: ast.Ts_Type) -> ast.Ts_Type {
+	buf: Small_Buf(ast.Ts_Type, 4) = ---
+	small_buf_init(&buf)
+	small_buf_push(&buf, first, p.alloc)
+	for eat(p, .Pipe) && !has_fatal_error(p) {
+		small_buf_push(&buf, _parse_intersection_type_or_higher(p), p.alloc)
+	}
+	slice := small_buf_finish(p, &buf)
+	span := end_span(p, start)
+	for ty in slice {
+		if ty != nil {
+			span = enclose_span(span, ast.ts_type_span(ty))
+		}
+	}
+	return alloc_node(p, ast.Ts_Union_Type{
+		span  = span,
+		types = slice,
+	}, .Ts_Union_Type)
+}
+
+@(private = "file", require_results)
+_parse_intersection_type_or_higher :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	has_leading := eat(p, .Amp)
+	first := _parse_type_operator_or_higher(p)
+	if !at(p, .Amp) && !has_leading {
+		return first
+	}
+	return _parse_intersection_type_rest(p, start, first)
+}
+
+@(private = "file", require_results)
+_parse_intersection_type_rest :: proc(p: ^Parser, start: u32, first: ast.Ts_Type) -> ast.Ts_Type {
+	buf: Small_Buf(ast.Ts_Type, 4) = ---
+	small_buf_init(&buf)
+	small_buf_push(&buf, first, p.alloc)
+	for eat(p, .Amp) && !has_fatal_error(p) {
+		small_buf_push(&buf, _parse_type_operator_or_higher(p), p.alloc)
+	}
+	slice := small_buf_finish(p, &buf)
+	span := end_span(p, start)
+	for ty in slice {
+		if ty != nil {
+			span = enclose_span(span, ast.ts_type_span(ty))
+		}
+	}
+	return alloc_node(p, ast.Ts_Intersection_Type{
+		span  = span,
+		types = slice,
+	}, .Ts_Intersection_Type)
+}
+
+@(private = "file", require_results)
+_parse_type_operator_or_higher :: proc(p: ^Parser) -> ast.Ts_Type {
+	tok := p.cur_tok
+	is_op_kw := tok.kind == .Keyof || tok.kind == .Unique || tok.kind == .Readonly || tok.kind == .Infer
+	if !is_op_kw || (lexer.token_is_escaped(tok) && peek_token(p).kind == .Dot) {
+		prev := ctx_with(p, {}, {.Disallow_Conditional_Types})
+		ty := _parse_postfix_type_or_higher(p)
+		ctx_restore(p, prev)
+		return ty
+	}
+
+	op_span := lexer.token_span(tok)
+	op_name := cur_ident_str(p)
+	bump_any(p)
+
+	// Qualified type reference starting with `keyof.X`, `unique.X`, `readonly.X`, or `infer.X`.
+	if at(p, .Dot) {
+		prev := ctx_with(p, {}, {.Disallow_Conditional_Types})
+		ident := alloc_node(p, ast.Ident_Ref{span = op_span, name = op_name}, .Ident_Ref)
+		qname := parse_ts_qualified_type_name(p, op_span.start, ident)
+		ty := _parse_type_reference_with_name(p, op_span.start, qname)
+		ty = _parse_postfix_type_rest(p, op_span.start, ty)
+		ctx_restore(p, prev)
+		return ty
+	}
+
+	#partial switch tok.kind {
+	case .Keyof:
+		return _parse_type_operator(p, op_span, .Keyof)
+	case .Unique:
+		return _parse_type_operator(p, op_span, .Unique)
+	case .Readonly:
+		return _parse_type_operator(p, op_span, .Readonly)
+	case .Infer:
+		return _parse_infer_type(p, op_span.start)
+	}
+	return make_invalid_ts_type(p, op_span, last_diag_idx(p))
+}
+
+@(private = "file", require_results)
+_parse_type_operator :: proc(p: ^Parser, op_span: sp.Span, op: ast.Ts_Type_Operator_Op) -> ast.Ts_Type {
+	ty := _parse_type_operator_or_higher(p)
+	if op == .Readonly {
+		_, is_arr := ty.(^ast.Ts_Array_Type)
+		_, is_tup := ty.(^ast.Ts_Tuple_Type)
+		if !is_arr && !is_tup {
+			_ = error_at(
+				p,
+				diag.DIAG_T_INVALID_TYPE_ANNOTATION,
+				op_span,
+				"readonly_only_on_array_or_tuple",
+				expected = "array or tuple type",
+			)
+		}
+	}
+	span := enclose_span(end_span(p, op_span.start), ast.ts_type_span(ty))
+	return alloc_node(p, ast.Ts_Type_Operator{
+		span            = span,
+		op              = op,
+		type_annotation = ty,
+	}, .Ts_Type_Operator)
+}
+
+@(private = "file", require_results)
+_parse_infer_type :: proc(p: ^Parser, start: u32) -> ast.Ts_Type {
+	param_start := cur_start(p)
+	name := parse_ts_type_binding_identifier(p, "type_parameter")
+	constraint := _parse_constraint_of_infer_type(p)
+
+	param_span := enclose_span(end_span(p, param_start), name.span)
+	if constraint != nil {
+		param_span = enclose_span(param_span, ast.ts_type_span(constraint))
+	}
+	tp := alloc_node(p, ast.Ts_Type_Parameter{
+		span       = param_span,
+		name       = name,
+		constraint = constraint,
+	}, .Ts_Type_Parameter)
+
+	span := enclose_span(end_span(p, start), tp.span)
+	return alloc_node(p, ast.Ts_Infer_Type{
+		span           = span,
+		type_parameter = tp,
+	}, .Ts_Infer_Type)
+}
+
+@(private = "file", require_results)
+_parse_constraint_of_infer_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	if !at(p, .Extends) {
+		return nil
+	}
+	if ctx_has_disallow_conditional_types(p.ctx) {
+		bump_any(p) // consume `extends`
+		return parse_ts_type(p)
+	}
+	cp := checkpoint(p)
+	bump_any(p) // consume `extends`
+	prev := ctx_with(p, {.Disallow_Conditional_Types})
+	constraint := parse_ts_type(p)
+	ctx_restore(p, prev)
+	if at(p, .Question) {
+		rewind(p, cp)
+		return nil
+	}
+	return constraint
+}
+
+@(private = "file", require_results)
+_parse_postfix_type_or_higher :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	ty := _parse_non_array_type(p)
+	return _parse_postfix_type_rest(p, start, ty)
+}
+
+@(private = "file", require_results)
+_parse_postfix_type_rest :: proc(p: ^Parser, start: u32, ty_in: ast.Ts_Type) -> ast.Ts_Type {
+	ty := ty_in
+	for !lexer.token_is_on_new_line(p.cur_tok) && !has_fatal_error(p) {
+		#partial switch cur_kind(p) {
+		case .Bang:
+			bump_any(p)
+			span := enclose_span(end_span(p, start), ast.ts_type_span(ty))
+			ty = alloc_node(p, ast.Jsdoc_Non_Nullable_Type{
+				span            = span,
+				postfix         = true,
+				type_annotation = ty,
+			}, .Jsdoc_Non_Nullable_Type)
+
+		case .Question:
+			cp := checkpoint(p)
+			bump_any(p)
+			starts_ty := _is_start_of_type(p)
+			rewind(p, cp)
+			if starts_ty {
+				return ty
+			}
+			bump_any(p)
+			span := enclose_span(end_span(p, start), ast.ts_type_span(ty))
+			ty = alloc_node(p, ast.Jsdoc_Nullable_Type{
+				span            = span,
+				postfix         = true,
+				type_annotation = ty,
+			}, .Jsdoc_Nullable_Type)
+
+		case .L_Brack:
+			open_span := lexer.token_span(p.cur_tok)
+			bump_any(p) // consume `[`
+			if eat(p, .R_Brack) {
+				span := enclose_span(end_span(p, start), ast.ts_type_span(ty))
+				ty = alloc_node(p, ast.Ts_Array_Type{
+					span         = span,
+					element_type = ty,
+				}, .Ts_Array_Type)
+			} else if _is_start_of_type(p) {
+				idx_ty := parse_ts_type(p)
+				_ = expect_closing(p, .R_Brack, open_span)
+				span := span_enclosing(end_span(p, start), ast.ts_type_span(ty), ast.ts_type_span(idx_ty))
+				ty = alloc_node(p, ast.Ts_Indexed_Access_Type{
+					span        = span,
+					object_type = ty,
+					index_type  = idx_ty,
+				}, .Ts_Indexed_Access_Type)
+			} else {
+				_ = expect_closing(p, .R_Brack, open_span)
+				span := enclose_span(end_span(p, start), ast.ts_type_span(ty))
+				ty = alloc_node(p, ast.Ts_Array_Type{
+					span         = span,
+					element_type = ty,
+				}, .Ts_Array_Type)
+			}
+
+		case:
+			return ty
+		}
+	}
+	return ty
+}
+
+@(private = "file", require_results)
+_parse_non_array_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	k := cur_kind(p)
+	#partial switch k {
+	case .Any,
+	     .Unknown,
+	     .String,
+	     .Number,
+	     .Bigint,
+	     .Symbol,
+	     .Boolean,
+	     .Undefined,
+	     .Never,
+	     .Object:
+		return _parse_keyword_type(p)
+
+	case .Null:
+		span := lexer.token_span(p.cur_tok)
+		bump_any(p)
+		return alloc_node(p, ast.Ts_Null_Keyword{span = span}, .Ts_Null_Keyword)
+
+	case .Void:
+		span := lexer.token_span(p.cur_tok)
+		bump_any(p)
+		return alloc_node(p, ast.Ts_Void_Keyword{span = span}, .Ts_Void_Keyword)
+
+	case .Star:
+		span := lexer.token_span(p.cur_tok)
+		bump_any(p)
+		return alloc_node(p, ast.Jsdoc_Unknown_Type{span = span}, .Jsdoc_Unknown_Type)
+
+	case .Question:
+		return _parse_jsdoc_unknown_or_nullable_type(p)
+
+	case .Bang:
+		return _parse_jsdoc_non_nullable_type(p)
+
+	case .Str, .True, .False:
+		return _parse_literal_type(p)
+
+	case .No_Sub_Template:
+		start := cur_start(p)
+		tpl := parse_template_literal(p, false)
+		return alloc_node(p, ast.Ts_Literal_Type{
+			span    = enclose_span(end_span(p, start), tpl.span),
+			literal = tpl,
+		}, .Ts_Literal_Type)
+
+	case .Template_Head:
+		return _parse_template_literal_type(p)
+
+	case .Minus, .Plus:
+		next := peek_token(p)
+		if lexer.kind_is_number(next.kind) {
+			return _parse_signed_literal_type(p)
+		}
+		return _parse_type_reference(p)
+
+	case .This:
+		start := cur_start(p)
+		tok_span := lexer.token_span(p.cur_tok)
+		bump_any(p)
+		this_ty := alloc_node(p, ast.Ts_This_Type{span = tok_span}, .Ts_This_Type)
+		if at(p, .Is) && !lexer.token_is_on_new_line(p.cur_tok) && !lexer.token_is_escaped(p.cur_tok) {
+			return _parse_this_type_predicate(p, start, this_ty)
+		}
+		return this_ty
+
+	case .Typeof:
+		return _parse_type_query(p)
+
+	case .L_Curly:
+		open_span := lexer.token_span(p.cur_tok)
+		bump_any(p) // consume `{`
+		if _is_start_of_mapped_type(p) {
+			return _parse_mapped_type(p, open_span)
+		}
+		return _parse_type_literal(p, open_span)
+
+	case .L_Brack:
+		return _parse_tuple_type(p)
+
+	case .L_Paren:
+		return _parse_parenthesized_type(p)
+
+	case .Import:
+		return _parse_ts_import_type(p)
+
+	case .Asserts:
+		asserts_start := cur_start(p)
+		if !lexer.token_is_escaped(p.cur_tok) {
+			next := peek_token(p)
+			if !lexer.token_is_on_new_line(next) && lexer.kind_is_identifier_name(next.kind) {
+				bump_any(p) // consume `asserts`
+				return _parse_asserts_type_predicate(p, asserts_start)
+			}
+		}
+		return _parse_type_reference(p)
+	}
+
+	if lexer.kind_is_number(k) {
+		return _parse_literal_type(p)
+	}
+	return _parse_type_reference(p)
+}
+
+@(private = "file", require_results)
+_parse_keyword_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	tok := p.cur_tok
+	if lexer.token_is_escaped(tok) && peek_token(p).kind == .Dot {
+		return _parse_type_reference(p)
+	}
+	name := cur_ident_str(p)
+	bump_any(p)
+	return _parse_keyword_type_after_token(p, tok, name)
+}
+
+@(private = "file", require_results)
+_parse_keyword_type_after_token :: proc(p: ^Parser, tok: lexer.Token, name: string) -> ast.Ts_Type {
+	span := lexer.token_span(tok)
+	if at(p, .Dot) {
+		ident := alloc_node(p, ast.Ident_Ref{span = span, name = name}, .Ident_Ref)
+		qname := parse_ts_qualified_type_name(p, span.start, ident)
+		return _parse_type_reference_with_name(p, span.start, qname)
+	}
+	#partial switch tok.kind {
+	case .Any:       return alloc_node(p, ast.Ts_Any_Keyword{span = span}, .Ts_Any_Keyword)
+	case .Bigint:    return alloc_node(p, ast.Ts_BigInt_Keyword{span = span}, .Ts_BigInt_Keyword)
+	case .Boolean:   return alloc_node(p, ast.Ts_Boolean_Keyword{span = span}, .Ts_Boolean_Keyword)
+	case .Never:     return alloc_node(p, ast.Ts_Never_Keyword{span = span}, .Ts_Never_Keyword)
+	case .Number:    return alloc_node(p, ast.Ts_Number_Keyword{span = span}, .Ts_Number_Keyword)
+	case .Object:    return alloc_node(p, ast.Ts_Object_Keyword{span = span}, .Ts_Object_Keyword)
+	case .String:    return alloc_node(p, ast.Ts_String_Keyword{span = span}, .Ts_String_Keyword)
+	case .Symbol:    return alloc_node(p, ast.Ts_Symbol_Keyword{span = span}, .Ts_Symbol_Keyword)
+	case .Undefined: return alloc_node(p, ast.Ts_Undefined_Keyword{span = span}, .Ts_Undefined_Keyword)
+	case .Unknown:   return alloc_node(p, ast.Ts_Unknown_Keyword{span = span}, .Ts_Unknown_Keyword)
+	}
+	return make_invalid_ts_type(p, span, last_diag_idx(p))
+}
+
+@(private = "file", require_results)
+_parse_literal_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	k := cur_kind(p)
+	lit: ast.Ts_Literal
+	#partial switch k {
+	case .True:
+		span := lexer.token_span(p.cur_tok)
+		bump_any(p)
+		lit = alloc_node(p, ast.Boolean_Literal{span = span, value = true}, .Boolean_Literal)
+	case .False:
+		span := lexer.token_span(p.cur_tok)
+		bump_any(p)
+		lit = alloc_node(p, ast.Boolean_Literal{span = span, value = false}, .Boolean_Literal)
+	case .Str:
+		lit = parse_string_literal(p)
+	case .Decimal, .Float, .Binary, .Octal, .Hex, .Pos_Exp, .Neg_Exp:
+		lit = parse_numeric_literal(p)
+	case .Decimal_BigInt, .Binary_BigInt, .Octal_BigInt, .Hex_BigInt:
+		lit = parse_bigint_literal(p)
+	case:
+		unexpected(p)
+		return make_invalid_ts_type(p, lexer.token_span(p.cur_tok), last_diag_idx(p))
+	}
+	span := enclose_span(end_span(p, start), ts_literal_span(lit))
+	return alloc_node(p, ast.Ts_Literal_Type{
+		span    = span,
+		literal = lit,
+	}, .Ts_Literal_Type)
+}
+
+@(private = "file", require_results)
+_parse_signed_literal_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	is_minus := at(p, .Minus)
+	bump_any(p) // consume `-` or `+`
+
+	arg: ast.Expr
+	if lexer.kind_is_bigint(cur_kind(p)) {
+		arg = parse_bigint_literal(p)
+	} else {
+		arg = parse_numeric_literal(p)
+	}
+	span := enclose_span(end_span(p, start), ast.expr_span(arg))
+	un := alloc_node(p, ast.Unary_Expr{
+		span     = span,
+		op       = .Unary_Negation if is_minus else .Unary_Plus,
+		argument = arg,
+	}, .Unary_Expr)
+	return alloc_node(p, ast.Ts_Literal_Type{
+		span    = span,
+		literal = un,
+	}, .Ts_Literal_Type)
+}
+
+@(private = "file", require_results)
+_parse_template_literal_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	quasis: Small_Buf(^ast.Template_Element, 4) = ---
+	small_buf_init(&quasis)
+	types: Small_Buf(ast.Ts_Type, 4) = ---
+	small_buf_init(&types)
+
+	head_q := _make_ts_template_element(p, p.cur_tok, false)
+	small_buf_push(&quasis, head_q, p.alloc)
+	bump_any(p) // consume Template_Head
+
+	for !has_fatal_error(p) {
+		ty := parse_ts_type(p)
+		small_buf_push(&types, ty, p.alloc)
+
+		if !at(p, .R_Curly) {
+			_ = expect(p, .R_Curly)
+			tail_q := alloc_node(p, ast.Template_Element{
+				span  = sp.empty_at(p.prev_token_end),
+				flags = {.Tail},
+			}, .Template_Element)
+			small_buf_push(&quasis, tail_q, p.alloc)
+			break
+		}
+
+		re_lex_template_substitution_tail(p)
+		if at(p, .Template_Tail) {
+			tail_q := _make_ts_template_element(p, p.cur_tok, true)
+			small_buf_push(&quasis, tail_q, p.alloc)
+			bump_any(p)
+			break
+		}
+		if at(p, .Template_Middle) {
+			mid_q := _make_ts_template_element(p, p.cur_tok, false)
+			small_buf_push(&quasis, mid_q, p.alloc)
+			bump_any(p)
+			continue
+		}
+
+		tail_q := alloc_node(p, ast.Template_Element{
+			span  = sp.empty_at(p.prev_token_end),
+			flags = {.Tail},
+		}, .Template_Element)
+		small_buf_push(&quasis, tail_q, p.alloc)
+		break
+	}
+
+	q_slice := small_buf_finish(p, &quasis)
+	t_slice := small_buf_finish(p, &types)
+	span := end_span(p, start)
+	for q in q_slice {
+		if q != nil {
+			span = enclose_span(span, q.span)
+		}
+	}
+	for t in t_slice {
+		if t != nil {
+			span = enclose_span(span, ast.ts_type_span(t))
+		}
+	}
+	return alloc_node(p, ast.Ts_Template_Literal_Type{
+		span   = span,
+		quasis = q_slice,
+		types  = t_slice,
+	}, .Ts_Template_Literal_Type)
+}
+
+@(private = "file", require_results)
+_make_ts_template_element :: proc(
+	p: ^Parser,
+	tok: lexer.Token,
+	is_tail: bool,
+) -> ^ast.Template_Element {
+	q_start := tok.start + 1
+	end_trim: u32 = 1 if (tok.kind == .No_Sub_Template || tok.kind == .Template_Tail) else 2
+	q_end := tok.end - end_trim if tok.end >= tok.start + 1 + end_trim else q_start
+	if q_end < q_start {
+		q_end = q_start
+	}
+	q_span := sp.from_bounds(q_start, q_end)
+
+	raw_str, _, _ := lexer.token_template_raw(&p.lex, tok, p.alloc)
+	cooked := lexer.token_template_cooked(&p.lex, tok)
+
+	flags: ast.Template_Element_Flags
+	if is_tail {
+		flags += {.Tail}
+	}
+	if lexer.token_is_escaped(tok) {
+		flags += {.Has_Escapes}
+	}
+	if !cooked.valid {
+		flags += {.Cooked_Invalid}
+	}
+	if cooked.has_lone_surrogate {
+		flags += {.Has_Lone_Surrogate}
+	}
+	return alloc_node(p, ast.Template_Element{
+		span   = q_span,
+		flags  = flags,
+		raw    = raw_str,
+		cooked = cooked.value if cooked.valid else str.JS_String(""),
+	}, .Template_Element)
+}
+
+@(private = "file", require_results)
+_parse_type_query :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	bump_any(p) // consume `typeof`
+
+	expr_name: ast.Ts_Type_Query_Expr_Name
+	type_args: ^ast.Ts_Type_Parameter_Instantiation
+	if at(p, .Import) {
+		expr_name = _parse_ts_import_type(p)
+	} else {
+		tn := parse_ts_type_name(p)
+		switch v in tn {
+		case ^ast.Ident_Ref:
+			expr_name = v
+		case ^ast.Ts_Qualified_Name:
+			expr_name = v
+		case ^ast.This_Expr:
+			expr_name = v
+		}
+		if !lexer.token_is_on_new_line(p.cur_tok) {
+			type_args = parse_ts_type_arguments(p)
+		}
+	}
+
+	span := enclose_span(end_span(p, start), ts_type_query_expr_name_span(expr_name))
+	if type_args != nil {
+		span = enclose_span(span, type_args.span)
+	}
+	return alloc_node(p, ast.Ts_Type_Query{
+		span           = span,
+		expr_name      = expr_name,
+		type_arguments = type_args,
+	}, .Ts_Type_Query)
+}
+
+@(private = "file", require_results)
+_parse_ts_import_type :: proc(p: ^Parser) -> ^ast.Ts_Import_Type {
+	start := cur_start(p)
+	_ = expect(p, .Import)
+	open_span := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Paren)
+
+	src: ^ast.String_Literal
+	if at(p, .Str) {
+		src = parse_string_literal(p)
+	} else {
+		bad_ty := parse_ts_type(p)
+		bad_span := ast.ts_type_span(bad_ty)
+		if sp.is_none(bad_span) || bad_span.end <= bad_span.start {
+			bad_span = lexer.token_span(p.cur_tok)
+		}
+		_ = error_at(p, diag.DIAG_T_INVALID_TYPE_ANNOTATION, bad_span, "import_type_string_expected", expected = "string")
+		src = alloc_node(p, ast.String_Literal{span = bad_span}, .String_Literal)
+	}
+
+	options: ^ast.Object_Expr
+	if eat(p, .Comma) {
+		options = _parse_ts_import_type_options(p)
+	}
+
+	_ = expect_closing(p, .R_Paren, open_span)
+
+	qualifier: ast.Ts_Import_Type_Qualifier
+	if eat(p, .Dot) {
+		qualifier = _parse_ts_import_type_qualifier(p)
+	}
+
+	type_args := _parse_type_arguments_of_type_reference(p)
+
+	span := enclose_span(end_span(p, start), src.span)
+	if options != nil {
+		span = enclose_span(span, options.span)
+	}
+	if qualifier != nil {
+		span = enclose_span(span, ts_import_type_qualifier_span(qualifier))
+	}
+	if type_args != nil {
+		span = enclose_span(span, type_args.span)
+	}
+	return alloc_node(p, ast.Ts_Import_Type{
+		span           = span,
+		source         = src,
+		options        = options,
+		qualifier      = qualifier,
+		type_arguments = type_args,
+	}, .Ts_Import_Type)
+}
+
+@(private = "file", require_results)
+_parse_ts_import_type_qualifier :: proc(p: ^Parser) -> ast.Ts_Import_Type_Qualifier {
+	start := cur_start(p)
+	first: ^ast.Ident_Name
+	if lexer.kind_is_identifier_name(cur_kind(p)) {
+		first = parse_identifier_name(p)
+	} else {
+		tok_span := lexer.token_span(p.cur_tok)
+		unexpected(p)
+		first = alloc_node(p, ast.Ident_Name{span = sp.empty_at(tok_span.start)}, .Ident_Name)
+	}
+	left: ast.Ts_Import_Type_Qualifier = first
+	for eat(p, .Dot) && !has_fatal_error(p) {
+		right: ^ast.Ident_Name
+		if lexer.kind_is_identifier_name(cur_kind(p)) {
+			right = parse_identifier_name(p)
+		} else {
+			tok_span := lexer.token_span(p.cur_tok)
+			unexpected(p)
+			right = alloc_node(p, ast.Ident_Name{span = sp.empty_at(tok_span.start)}, .Ident_Name)
+		}
+		q_span := span_enclosing(end_span(p, start), ts_import_type_qualifier_span(left), right.span)
+		left = alloc_node(p, ast.Ts_Import_Type_Qualified_Name{
+			span  = q_span,
+			left  = left,
+			right = right,
+		}, .Ts_Import_Type_Qualified_Name)
+	}
+	return left
+}
+
+@(private = "file", require_results)
+_parse_ts_import_type_options :: proc(p: ^Parser) -> ^ast.Object_Expr {
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	if !expect(p, .L_Curly) {
+		return alloc_node(p, ast.Object_Expr{span = end_span(p, start)}, .Object_Expr)
+	}
+
+	key_tok := p.cur_tok
+	key_span := lexer.token_span(key_tok)
+	is_with := key_tok.kind == .With
+	is_assert := key_tok.kind == .Assert
+	if (!is_with && !is_assert) || lexer.token_is_escaped(key_tok) {
+		_ = error_at(
+			p,
+			diag.DIAG_T_INVALID_TYPE_ANNOTATION,
+			key_span,
+			"import_type_options_expected_with",
+			expected = "with",
+			found = token_display_name(p, key_tok),
+		)
+	}
+	key_name := cur_ident_str(p)
+	key_start := cur_start(p)
+	bump_any(p)
+	with_key := alloc_node(p, ast.Ident_Name{span = key_span, name = key_name}, .Ident_Name)
+
+	_ = expect(p, .Colon)
+	val: ast.Expr
+	if at(p, .L_Curly) {
+		val = _parse_ts_import_type_attributes(p)
+	} else {
+		val = parse_assignment_expression_or_higher(p)
+	}
+
+	prop_span := span_enclosing(end_span(p, key_start), with_key.span, ast.expr_span(val))
+	prop := alloc_node(p, ast.Object_Property{
+		span  = prop_span,
+		kind  = .Init,
+		key   = with_key,
+		value = val,
+	}, .Object_Property)
+
+	_ = eat(p, .Comma)
+	_ = expect_closing(p, .R_Curly, open_span)
+
+	props := [1]ast.Object_Property_Kind{prop}
+	return alloc_node(p, ast.Object_Expr{
+		span       = enclose_span(end_span(p, start), prop.span),
+		properties = alloc_slice_from_buf(p, props[:]),
+	}, .Object_Expr)
+}
+
+@(private = "file", require_results)
+_parse_ts_import_type_attributes :: proc(p: ^Parser) -> ^ast.Object_Expr {
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	bump_any(p) // consume `{`
+
+	props: Small_Buf(ast.Object_Property_Kind, 4) = ---
+	small_buf_init(&props)
+
+	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		if at(p, .Dot3) {
+			_ = error_at(p, diag.DIAG_T_INVALID_TYPE_ANNOTATION, lexer.token_span(p.cur_tok), "import_type_options_no_spread")
+			bump_any(p)
+			_ = parse_assignment_expression_or_higher(p)
+			if !eat(p, .Comma) {
+				break
+			}
+			continue
+		}
+
+		prop_start := cur_start(p)
+		key: ast.Property_Key
+		if at(p, .L_Brack) {
+			br_span := lexer.token_span(p.cur_tok)
+			_ = error_at(p, diag.DIAG_T_INVALID_TYPE_ANNOTATION, br_span, "import_type_options_computed_key")
+			bump_any(p)
+			_ = parse_assignment_expression_or_higher(p)
+			_ = expect(p, .R_Brack)
+			key = ast.Expr(alloc_node(p, ast.String_Literal{span = br_span}, .String_Literal))
+		} else if at(p, .Str) {
+			key = ast.Expr(parse_string_literal(p))
+		} else if lexer.kind_is_identifier_name(cur_kind(p)) {
+			key = parse_identifier_name(p)
+		} else {
+			unexpected(p)
+			break
+		}
+
+		_ = expect(p, .Colon)
+		val := parse_assignment_expression_or_higher(p)
+		prop := alloc_node(p, ast.Object_Property{
+			span  = span_enclosing(end_span(p, prop_start), ast.property_key_span(key), ast.expr_span(val)),
+			kind  = .Init,
+			key   = key,
+			value = val,
+		}, .Object_Property)
+		small_buf_push(&props, ast.Object_Property_Kind(prop), p.alloc)
+
+		if !eat(p, .Comma) {
+			break
+		}
+	}
+
+	_ = expect_closing(p, .R_Curly, open_span)
+	prop_slice := small_buf_finish(p, &props)
+	span := end_span(p, start)
+	for pr in prop_slice {
+		if pr != nil {
+			span = enclose_span(span, ast.object_property_kind_span(pr))
+		}
+	}
+	return alloc_node(p, ast.Object_Expr{
+		span       = span,
+		properties = prop_slice,
+	}, .Object_Expr)
+}
+
+@(private = "file", require_results)
+_is_start_of_mapped_type :: proc(p: ^Parser) -> bool {
+	#partial switch cur_kind(p) {
+	case .Plus, .Minus:
+		return peek_token(p).kind == .Readonly
+	case .Readonly:
+		lex_cp := lexer.checkpoint(&p.lex)
+		ok :=
+			lexer.next_token(&p.lex).kind == .L_Brack &&
+			is_binding_identifier(p, lexer.next_token(&p.lex).kind) &&
+			lexer.next_token(&p.lex).kind == .In
+		lexer.rewind(&p.lex, lex_cp)
+		return ok
+	case .L_Brack:
+		lex_cp := lexer.checkpoint(&p.lex)
+		ok :=
+			is_binding_identifier(p, lexer.next_token(&p.lex).kind) &&
+			lexer.next_token(&p.lex).kind == .In
+		lexer.rewind(&p.lex, lex_cp)
+		return ok
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_parse_mapped_type :: proc(p: ^Parser, open_span: sp.Span) -> ast.Ts_Type {
+	start := open_span.start
+	readonly_mod := ast.Ts_Mapped_Type_Modifier.None
+	if eat(p, .Readonly) {
+		readonly_mod = .True
+	} else if eat(p, .Plus) {
+		_ = expect(p, .Readonly)
+		readonly_mod = .Plus
+	} else if eat(p, .Minus) {
+		_ = expect(p, .Readonly)
+		readonly_mod = .Minus
+	}
+
+	brack_open := lexer.token_span(p.cur_tok)
+	_ = expect(p, .L_Brack)
+
+	param_start := cur_start(p)
+	key: ^ast.Binding_Ident
+	if lexer.kind_is_identifier_name(cur_kind(p)) {
+		key = parse_binding_identifier(p)
+	} else {
+		tok_span := lexer.token_span(p.cur_tok)
+		unexpected(p)
+		key = alloc_node(p, ast.Binding_Ident{span = sp.empty_at(tok_span.start)}, .Binding_Ident)
+	}
+
+	_ = expect(p, .In)
+	constraint := parse_ts_type(p)
+
+	tp_span := span_enclosing(end_span(p, param_start), key.span, ast.ts_type_span(constraint))
+	type_param := alloc_node(p, ast.Ts_Type_Parameter{
+		span       = tp_span,
+		name       = key,
+		constraint = constraint,
+	}, .Ts_Type_Parameter)
+
+	name_type: ast.Ts_Type
+	if eat(p, .As) {
+		name_type = parse_ts_type(p)
+	}
+	_ = expect_closing(p, .R_Brack, brack_open)
+
+	opt_mod := ast.Ts_Mapped_Type_Modifier.None
+	#partial switch cur_kind(p) {
+	case .Question:
+		bump_any(p)
+		opt_mod = .True
+	case .Minus:
+		bump_any(p)
+		_ = expect(p, .Question)
+		opt_mod = .Minus
+	case .Plus:
+		bump_any(p)
+		_ = expect(p, .Question)
+		opt_mod = .Plus
+	}
+
+	type_ann: ast.Ts_Type
+	if eat(p, .Colon) {
+		type_ann = parse_ts_type(p)
+	}
+	_ = eat(p, .Semicolon)
+	_ = expect_closing(p, .R_Curly, open_span)
+
+	span := enclose_span(end_span(p, start), type_param.span)
+	if name_type != nil {
+		span = enclose_span(span, ast.ts_type_span(name_type))
+	}
+	if type_ann != nil {
+		span = enclose_span(span, ast.ts_type_span(type_ann))
+	}
+	return alloc_node(p, ast.Ts_Mapped_Type{
+		span            = span,
+		type_parameter  = type_param,
+		name_type       = name_type,
+		type_annotation = type_ann,
+		optional        = opt_mod,
+		readonly        = readonly_mod,
+	}, .Ts_Mapped_Type)
+}
+
+@(private = "file", require_results)
+_parse_type_literal :: proc(p: ^Parser, open_span: sp.Span) -> ast.Ts_Type {
+	members: Small_Buf(ast.Ts_Signature, 4) = ---
+	small_buf_init(&members)
+
+	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		before_start := cur_start(p)
+		before_kind := cur_kind(p)
+		sig := parse_ts_type_member(p)
+		small_buf_push(&members, sig, p.alloc)
+		if cur_start(p) == before_start && cur_kind(p) == before_kind {
+			if has_fatal_error(p) || at(p, .R_Curly) || at(p, .Eof) || at(p, .Host_Stop) {
+				break
+			}
+			bump_any(p)
+		}
+	}
+
+	_ = expect_closing(p, .R_Curly, open_span)
+	member_slice := small_buf_finish(p, &members)
+	span := end_span(p, open_span.start)
+	for m in member_slice {
+		if m != nil {
+			span = enclose_span(span, ast.ts_signature_span(m))
+		}
+	}
+	return alloc_node(p, ast.Ts_Type_Literal{
+		span    = span,
+		members = member_slice,
+	}, .Ts_Type_Literal)
+}
+
+@(private = "file", require_results)
+_parse_tuple_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	bump_any(p) // consume `[`
+
+	elems: Small_Buf(ast.Ts_Tuple_Elem, 4) = ---
+	small_buf_init(&elems)
+	has_seen_optional := false
+
+	for !at(p, .R_Brack) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		elem := _parse_tuple_element(p)
+		is_opt_or_rest := false
+		is_opt := false
+		switch v in elem {
+		case ^ast.Ts_Optional_Type:
+			is_opt_or_rest = true
+			is_opt = true
+		case ^ast.Ts_Rest_Type:
+			is_opt_or_rest = true
+		case ast.Ts_Type:
+			if named, ok := v.(^ast.Ts_Named_Tuple_Member); ok && named != nil && named.optional {
+				is_opt_or_rest = true
+				is_opt = true
+			}
+		}
+		if !is_opt_or_rest && has_seen_optional {
+			_ = error_at(p, diag.DIAG_T_INVALID_TUPLE_ELEMENT, ast.ts_tuple_elem_span(elem), "required_after_optional_tuple_element")
+		}
+		if is_opt {
+			has_seen_optional = true
+		}
+		small_buf_push(&elems, elem, p.alloc)
+
+		if !eat(p, .Comma) {
+			break
+		}
+	}
+
+	_ = expect_closing(p, .R_Brack, open_span)
+	elem_slice := small_buf_finish(p, &elems)
+	span := end_span(p, start)
+	for e in elem_slice {
+		span = enclose_span(span, ast.ts_tuple_elem_span(e))
+	}
+	return alloc_node(p, ast.Ts_Tuple_Type{
+		span          = span,
+		element_types = elem_slice,
+	}, .Ts_Tuple_Type)
+}
+
+@(private = "file", require_results)
+_parse_tuple_element :: proc(p: ^Parser) -> ast.Ts_Tuple_Elem {
+	start := cur_start(p)
+	is_rest := eat(p, .Dot3)
+
+	label: ^ast.Ident_Name
+	label_optional := false
+
+	if at(p, .Ident) {
+		tok := p.cur_tok
+		ident_span := lexer.token_span(tok)
+		ident_name := cur_ident_str(p)
+		ident_flags: ast.Ident_Flags
+		if lexer.token_is_escaped(tok) {
+			ident_flags += {.Has_Escapes}
+		}
+		bump_any(p)
+		if at(p, .Colon) {
+			label = alloc_node(p, ast.Ident_Name{span = ident_span, flags = ident_flags, name = ident_name}, .Ident_Name)
+		} else if at(p, .Question) && peek_token(p).kind == .Colon {
+			bump_any(p) // consume `?`
+			label = alloc_node(p, ast.Ident_Name{span = ident_span, flags = ident_flags, name = ident_name}, .Ident_Name)
+			label_optional = true
+		} else {
+			ty := _parse_ts_type_from_identifier(p, ident_span, ident_name)
+			if is_rest {
+				return alloc_node(p, ast.Ts_Rest_Type{
+					span            = enclose_span(end_span(p, start), ast.ts_type_span(ty)),
+					type_annotation = ty,
+				}, .Ts_Rest_Type)
+			}
+			return _convert_type_to_tuple_element(p, ty)
+		}
+	} else if lexer.kind_is_identifier_name(cur_kind(p)) && _is_next_colon_or_question_colon(p) {
+		label = parse_identifier_name(p)
+		label_optional = eat(p, .Question)
+	}
+
+	if label != nil {
+		member_start := label.span.start
+		_ = expect(p, .Colon)
+		type_start := cur_start(p)
+		rest_after_label := eat(p, .Dot3)
+		ty := parse_ts_type(p)
+		_, is_jsdoc_null := ty.(^ast.Jsdoc_Nullable_Type)
+		elem := _convert_type_to_tuple_element(p, ty)
+
+		if rest_after_label {
+			_ = error_at(p, diag.DIAG_T_INVALID_TUPLE_ELEMENT, end_span(p, type_start), "rest_after_tuple_member_name")
+		}
+		if is_jsdoc_null {
+			_ = error_at(p, diag.DIAG_T_INVALID_TUPLE_ELEMENT, end_span(p, type_start), "optional_after_tuple_member_name")
+		}
+
+		member_span := span_enclosing(end_span(p, member_start), label.span, ast.ts_tuple_elem_span(elem))
+		named := alloc_node(p, ast.Ts_Named_Tuple_Member{
+			span         = member_span,
+			optional     = label_optional,
+			label        = label,
+			element_type = elem,
+		}, .Ts_Named_Tuple_Member)
+
+		if is_rest {
+			rest_span := enclose_span(end_span(p, start), named.span)
+			if label_optional {
+				_ = error_at(p, diag.DIAG_T_INVALID_TUPLE_ELEMENT, rest_span, "optional_and_rest_tuple_member")
+			}
+			return alloc_node(p, ast.Ts_Rest_Type{
+				span            = rest_span,
+				type_annotation = named,
+			}, .Ts_Rest_Type)
+		}
+		return ast.Ts_Type(named)
+	}
+
+	ty := parse_ts_type(p)
+	if is_rest {
+		return alloc_node(p, ast.Ts_Rest_Type{
+			span            = enclose_span(end_span(p, start), ast.ts_type_span(ty)),
+			type_annotation = ty,
+		}, .Ts_Rest_Type)
+	}
+	return _convert_type_to_tuple_element(p, ty)
+}
+
+@(private = "file", require_results)
+_convert_type_to_tuple_element :: proc(p: ^Parser, ty: ast.Ts_Type) -> ast.Ts_Tuple_Elem {
+	if jn, ok := ty.(^ast.Jsdoc_Nullable_Type); ok && jn != nil && jn.postfix {
+		return alloc_node(p, ast.Ts_Optional_Type{
+			span            = jn.span,
+			type_annotation = jn.type_annotation,
+		}, .Ts_Optional_Type)
+	}
+	return ty
+}
+
+@(private = "file", require_results)
+_is_next_colon_or_question_colon :: proc(p: ^Parser) -> bool {
+	lex_cp := lexer.checkpoint(&p.lex)
+	next := lexer.next_token(&p.lex).kind
+	ok := next == .Colon || (next == .Question && lexer.next_token(&p.lex).kind == .Colon)
+	lexer.rewind(&p.lex, lex_cp)
+	return ok
+}
+
+@(private = "file", require_results)
+_parse_ts_type_from_identifier :: proc(p: ^Parser, ident_span: sp.Span, name: string) -> ast.Ts_Type {
+	start := ident_span.start
+	prev := ctx_with(p, {}, {.Disallow_Conditional_Types})
+	ref: ast.Ts_Type_Name = alloc_node(p, ast.Ident_Ref{span = ident_span, name = name}, .Ident_Ref)
+	if at(p, .Dot) {
+		ref = parse_ts_qualified_type_name(p, start, ref)
+	}
+	ty := _parse_type_reference_with_name(p, start, ref)
+	ty = _parse_postfix_type_rest(p, start, ty)
+	ctx_restore(p, prev)
+	return _parse_ts_type_after_postfix(p, start, ty)
+}
+
+@(private = "file", require_results)
+_parse_ts_type_after_postfix :: proc(p: ^Parser, start: u32, ty_in: ast.Ts_Type) -> ast.Ts_Type {
+	ty := ty_in
+	if at(p, .Amp) {
+		ty = _parse_intersection_type_rest(p, start, ty)
+	}
+	if at(p, .Pipe) {
+		ty = _parse_union_type_rest(p, start, ty)
+	}
+	return _parse_conditional_type(p, start, ty)
+}
+
+@(private = "file", require_results)
+_parse_parenthesized_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	bump_any(p) // consume `(`
+	inner := parse_ts_type(p)
+	_ = expect_closing(p, .R_Paren, open_span)
+	if !p.opts.omit_parens {
+		return alloc_node(p, ast.Ts_Parenthesized_Type{
+			span            = enclose_span(end_span(p, start), ast.ts_type_span(inner)),
+			type_annotation = inner,
+		}, .Ts_Parenthesized_Type)
+	}
+	return inner
+}
+
+@(private = "file", require_results)
+_parse_type_reference :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	if !at(p, .This) && !lexer.kind_is_identifier_name(cur_kind(p)) {
+		tok_span := lexer.token_span(p.cur_tok)
+		unexpected(p)
+		return make_invalid_ts_type(p, tok_span, last_diag_idx(p))
+	}
+	tn := parse_ts_type_name(p)
+	return _parse_type_reference_with_name(p, start, tn)
+}
+
+@(private = "file", require_results)
+_parse_type_reference_with_name :: proc(
+	p: ^Parser,
+	start: u32,
+	tn: ast.Ts_Type_Name,
+) -> ast.Ts_Type {
+	type_args := _parse_type_arguments_of_type_reference(p)
+	span := enclose_span(end_span(p, start), ts_type_name_span(tn))
+	if type_args != nil {
+		span = enclose_span(span, type_args.span)
+	}
+	return alloc_node(p, ast.Ts_Type_Reference{
+		span           = span,
+		type_name      = tn,
+		type_arguments = type_args,
+	}, .Ts_Type_Reference)
+}
+
+@(private = "file", require_results)
+_parse_type_arguments_of_type_reference :: proc(p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
+	if lexer.token_is_on_new_line(p.cur_tok) {
+		return nil
+	}
+	k := cur_kind(p)
+	if k != .L_Angle && k != .Shift_Left && k != .Shift_Left_Eq {
+		return nil
+	}
+	depth := p.state.type_argument_depth
+	if depth == 0 || has_fatal_error(p) {
+		return _parse_type_arguments_worker(p)
+	}
+	start := cur_start(p)
+	ctx := p.ctx
+	if lookahead_has_failed(p.state.type_argument_lookahead, start, ctx, .Type) ||
+		(depth >= TYPE_ARGUMENT_LOOKAHEAD_DEPTH && !speculative_type_arguments_can_close(p)) {
+		_ = expect(p, .R_Angle)
+		return nil
+	}
+
+	p.state.type_argument_depth = depth + 1
+	before_diags := len(p.bag.items) if p.bag != nil else 0
+	res := _parse_type_arguments_worker(p)
+	p.state.type_argument_depth = depth
+
+	failed := has_fatal_error(p) || (p.opts.recovery_mode == .Sync_Statements && p.bag != nil && len(p.bag.items) > before_diags)
+	if failed {
+		record_type_argument_failure(p, start, ctx, .Type, depth)
+	}
+	return res
+}
+
+@(private = "file", require_results)
+_parse_type_arguments_worker :: proc(p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
+	if !re_lex_ts_l_angle(p) {
+		return nil
+	}
+	start := cur_start(p)
+	open_span := lexer.token_span(p.cur_tok)
+	bump_any(p) // consume `.L_Angle`
+
+	params, trailing_comma_pos, has_trailing_comma := parse_ts_type_argument_list(p, open_span)
+	_ = re_lex_ts_r_angle(p)
+	_ = expect_closing(p, .R_Angle, open_span)
+	return finish_ts_type_arguments(p, start, params, trailing_comma_pos, has_trailing_comma)
+}
+
+@(private = "file", require_results)
+_parse_type_argument :: proc(p: ^Parser) -> ast.Ts_Type {
+	if is_reserved_type_argument_start(p, cur_kind(p)) {
+		tok_span := lexer.token_span(p.cur_tok)
+		unexpected(p)
+		return make_invalid_ts_type(p, tok_span, last_diag_idx(p))
+	}
+	return parse_ts_type(p)
+}
+
+@(private = "file", require_results)
+_parse_return_type :: proc(p: ^Parser, sep: lexer.Token_Kind) -> ast.Ts_Type {
+	_ = expect(p, sep)
+	prev := ctx_with(p, {}, {.Disallow_Conditional_Types, .Await, .Yield})
+	defer ctx_restore(p, prev)
+	return _parse_type_or_type_predicate(p)
+}
+
+@(private = "file", require_results)
+_parse_type_or_type_predicate :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	tok := p.cur_tok
+	pred_name: ast.Ts_Type_Predicate_Name
+
+	#partial switch tok.kind {
+	case .Ident:
+		span := lexer.token_span(tok)
+		name := cur_ident_str(p)
+		flags: ast.Ident_Flags
+		if lexer.token_is_escaped(tok) {
+			flags += {.Has_Escapes}
+		}
+		bump_any(p)
+		if !at(p, .Is) || lexer.token_is_on_new_line(p.cur_tok) || lexer.token_is_escaped(p.cur_tok) {
+			return _parse_ts_type_from_identifier(p, span, name)
+		}
+		pred_name = alloc_node(p, ast.Ident_Name{span = span, flags = flags, name = name}, .Ident_Name)
+		bump_any(p) // consume `is`
+
+	case .Void,
+	     .String,
+	     .Number,
+	     .Boolean,
+	     .Any,
+	     .Unknown,
+	     .Never,
+	     .Undefined,
+	     .Null,
+	     .Object,
+	     .Symbol,
+	     .Bigint,
+	     .This,
+	     .True,
+	     .False:
+		if !lexer.token_is_escaped(tok) {
+			span := lexer.token_span(tok)
+			name := cur_ident_str(p)
+			bump_any(p)
+			if at(p, .Is) && !lexer.token_is_on_new_line(p.cur_tok) && !lexer.token_is_escaped(p.cur_tok) {
+				if tok.kind == .This {
+					pred_name = alloc_node(p, ast.Ts_This_Type{span = span}, .Ts_This_Type)
+				} else {
+					ident := alloc_node(p, ast.Ident_Name{span = span, name = name}, .Ident_Name)
+					pred_name = _check_type_predicate_ident(p, tok.kind, ident)
+				}
+				bump_any(p) // consume `is`
+			} else {
+				ty: ast.Ts_Type
+				#partial switch tok.kind {
+				case .Void:
+					ty = alloc_node(p, ast.Ts_Void_Keyword{span = span}, .Ts_Void_Keyword)
+				case .Null:
+					ty = alloc_node(p, ast.Ts_Null_Keyword{span = span}, .Ts_Null_Keyword)
+				case .This:
+					ty = alloc_node(p, ast.Ts_This_Type{span = span}, .Ts_This_Type)
+				case .True, .False:
+					bl := alloc_node(p, ast.Boolean_Literal{span = span, value = tok.kind == .True}, .Boolean_Literal)
+					ty = alloc_node(p, ast.Ts_Literal_Type{span = span, literal = bl}, .Ts_Literal_Type)
+				case:
+					ty = _parse_keyword_type_after_token(p, tok, name)
+				}
+				ty = _parse_postfix_type_rest(p, start, ty)
+				return _parse_ts_type_after_postfix(p, start, ty)
+			}
+		} else {
+			pred_name = _try_parse_type_predicate_prefix(p)
+		}
+
+	case .Typeof:
+		// Never a type predicate variable name.
+
+	case:
+		pred_name = _try_parse_type_predicate_prefix(p)
+	}
+
+	ty := parse_ts_type(p)
+	if pred_name != nil {
+		ty_span := ast.ts_type_span(ty)
+		ann := alloc_node(p, ast.Ts_Type_Annotation{
+			span            = ty_span,
+			type_annotation = ty,
+		}, .Ts_Type_Annotation)
+		span := span_enclosing(end_span(p, start), ts_type_predicate_name_span(pred_name), ann.span)
+		return alloc_node(p, ast.Ts_Type_Predicate{
+			span            = span,
+			asserts         = false,
+			parameter_name  = pred_name,
+			type_annotation = ann,
+		}, .Ts_Type_Predicate)
+	}
+	return ty
+}
+
+@(private = "file", require_results)
+_try_parse_type_predicate_prefix :: proc(p: ^Parser) -> ast.Ts_Type_Predicate_Name {
+	if !lexer.kind_is_identifier_name(cur_kind(p)) {
+		return nil
+	}
+	next := peek_token(p)
+	if next.kind != .Is || lexer.token_is_on_new_line(next) || lexer.token_is_escaped(next) {
+		return nil
+	}
+	param_name := _parse_type_predicate_name(p)
+	bump_any(p) // consume `is`
+	return param_name
+}
+
+@(private = "file", require_results)
+_parse_type_predicate_name :: proc(p: ^Parser) -> ast.Ts_Type_Predicate_Name {
+	k := cur_kind(p)
+	if k == .This {
+		span := lexer.token_span(p.cur_tok)
+		bump_any(p)
+		return alloc_node(p, ast.Ts_This_Type{span = span}, .Ts_This_Type)
+	}
+	ident := parse_identifier_name(p)
+	return _check_type_predicate_ident(p, k, ident)
+}
+
+@(private = "file", require_results)
+_check_type_predicate_ident :: proc(
+	p: ^Parser,
+	kind: lexer.Token_Kind,
+	ident: ^ast.Ident_Name,
+) -> ast.Ts_Type_Predicate_Name {
+	if !is_binding_identifier(p, kind) {
+		_ = error_at(
+			p,
+			diag.DIAG_T_INVALID_TYPE_PREDICATE,
+			ident.span,
+			"reserved_word_in_type_predicate",
+			found = ident.name,
+		)
+	}
+	return ident
+}
+
+@(private = "file", require_results)
+_parse_this_type_predicate :: proc(p: ^Parser, start: u32, this_ty: ^ast.Ts_This_Type) -> ast.Ts_Type {
+	bump_any(p) // consume `is`
+	ty := parse_ts_type(p)
+	ann := alloc_node(p, ast.Ts_Type_Annotation{
+		span            = ast.ts_type_span(ty),
+		type_annotation = ty,
+	}, .Ts_Type_Annotation)
+	span := span_enclosing(end_span(p, start), this_ty.span, ann.span)
+	return alloc_node(p, ast.Ts_Type_Predicate{
+		span            = span,
+		asserts         = false,
+		parameter_name  = this_ty,
+		type_annotation = ann,
+	}, .Ts_Type_Predicate)
+}
+
+@(private = "file", require_results)
+_parse_asserts_type_predicate :: proc(p: ^Parser, asserts_start: u32) -> ast.Ts_Type {
+	param_name := _parse_type_predicate_name(p)
+	ann: ^ast.Ts_Type_Annotation
+	if at(p, .Is) && !lexer.token_is_on_new_line(p.cur_tok) && !lexer.token_is_escaped(p.cur_tok) {
+		bump_any(p) // consume `is`
+		ty_start := cur_start(p)
+		ty := parse_ts_type(p)
+		ann = alloc_node(p, ast.Ts_Type_Annotation{
+			span            = enclose_span(end_span(p, ty_start), ast.ts_type_span(ty)),
+			type_annotation = ty,
+		}, .Ts_Type_Annotation)
+	}
+	span := enclose_span(end_span(p, asserts_start), ts_type_predicate_name_span(param_name))
+	if ann != nil {
+		span = enclose_span(span, ann.span)
+	}
+	return alloc_node(p, ast.Ts_Type_Predicate{
+		span            = span,
+		asserts         = true,
+		parameter_name  = param_name,
+		type_annotation = ann,
+	}, .Ts_Type_Predicate)
+}
+
+@(private = "file", require_results)
+_parse_jsdoc_unknown_or_nullable_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	bump_any(p) // consume `?`
+	#partial switch cur_kind(p) {
+	case .Comma, .R_Curly, .R_Paren, .R_Angle, .Eq, .Pipe:
+		return alloc_node(p, ast.Jsdoc_Unknown_Type{span = end_span(p, start)}, .Jsdoc_Unknown_Type)
+	}
+	inner := parse_ts_type(p)
+	return alloc_node(p, ast.Jsdoc_Nullable_Type{
+		span            = enclose_span(end_span(p, start), ast.ts_type_span(inner)),
+		postfix         = false,
+		type_annotation = inner,
+	}, .Jsdoc_Nullable_Type)
+}
+
+@(private = "file", require_results)
+_parse_jsdoc_non_nullable_type :: proc(p: ^Parser) -> ast.Ts_Type {
+	start := cur_start(p)
+	bump_any(p) // consume `!`
+	inner := _parse_non_array_type(p)
+	return alloc_node(p, ast.Jsdoc_Non_Nullable_Type{
+		span            = enclose_span(end_span(p, start), ast.ts_type_span(inner)),
+		postfix         = false,
+		type_annotation = inner,
+	}, .Jsdoc_Non_Nullable_Type)
+}
+
+// --- Type Member Signature Helpers ---
+
+@(private = "file", require_results)
+_parse_signature_member :: proc(p: ^Parser, start: u32, is_ctor: bool) -> ast.Ts_Signature {
+	type_params := parse_ts_type_parameters(p, false, true)
+	this_param, params := parse_formal_parameters_with_this(p, .Signature, false)
+	if is_ctor && this_param != nil {
+		_ = error_at(p, diag.DIAG_T_INVALID_THIS_PARAM, this_param.span, "construct_signature_this_param")
+	}
+	ret_type := parse_ts_return_type_annotation(p)
+	parse_type_member_semicolon(p)
+
+	span := enclose_span(end_span(p, start), params.span)
+	if type_params != nil {
+		span = enclose_span(span, type_params.span)
+	}
+	if ret_type != nil {
+		span = enclose_span(span, ret_type.span)
+	}
+	if is_ctor {
+		return alloc_node(p, ast.Ts_Construct_Signature_Declaration{
+			span            = span,
+			type_parameters = type_params,
+			params          = params,
+			return_type     = ret_type,
+		}, .Ts_Construct_Signature_Declaration)
+	}
+	if this_param != nil {
+		span = enclose_span(span, this_param.span)
+	}
+	return alloc_node(p, ast.Ts_Call_Signature_Declaration{
+		span            = span,
+		this_param      = this_param,
+		type_parameters = type_params,
+		params          = params,
+		return_type     = ret_type,
+	}, .Ts_Call_Signature_Declaration)
+}
+
+@(private = "file", require_results)
+_parse_getter_setter_signature_member :: proc(
+	p: ^Parser,
+	start: u32,
+	kind: ast.Ts_Method_Signature_Kind,
+	mods: ^Modifiers,
+) -> ast.Ts_Signature {
+	if mods.kinds != {} {
+		first_start := modifiers_first_start(mods, start)
+		_ = error_at(p, diag.DIAG_T_INVALID_MODIFIER, sp.from_bounds(first_start, first_start + 1), "modifier_on_accessor_signature")
+	}
+	key, computed := parse_property_key(p)
+	this_param, params := parse_formal_parameters_with_this(p, .Signature, false)
+	ret_type := parse_ts_return_type_annotation(p)
+	parse_type_member_semicolon(p)
+
+	if this_param != nil {
+		_ = error_at(p, diag.DIAG_T_INVALID_THIS_PARAM, this_param.span, "accessor_this_param")
+	}
+	if kind == .Get {
+		if len(params.items) != 0 || params.rest != nil {
+			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, params.span, "getter_must_have_zero_params")
+		}
+	} else if kind == .Set {
+		if ret_type != nil {
+			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, ret_type.span, "setter_return_type_forbidden")
+		}
+		if params.rest != nil {
+			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, params.rest.span, "setter_rest_param_forbidden")
+		}
+		if len(params.items) != 1 {
+			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, params.span, "setter_must_have_one_param")
+		} else if params.items[0] != nil && (.Optional in params.items[0].flags) {
+			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, params.items[0].span, "setter_optional_param_forbidden")
+		}
+	}
+
+	span := span_enclosing(end_span(p, start), ast.property_key_span(key), params.span)
+	if this_param != nil {
+		span = enclose_span(span, this_param.span)
+	}
+	if ret_type != nil {
+		span = enclose_span(span, ret_type.span)
+	}
+	return alloc_node(p, ast.Ts_Method_Signature{
+		span        = span,
+		key         = key,
+		this_param  = this_param,
+		params      = params,
+		return_type = ret_type,
+		kind        = kind,
+		computed    = computed,
+		optional    = false,
+	}, .Ts_Method_Signature)
+}
+
+@(private = "file", require_results)
+_parse_property_or_method_signature :: proc(
+	p: ^Parser,
+	start: u32,
+	mods: ^Modifiers,
+) -> ast.Ts_Signature {
+	key, computed := parse_property_key(p)
+	optional := eat(p, .Question)
+
+	if at(p, .L_Paren) || at(p, .L_Angle) {
+		if modifiers_contains(mods, .Readonly) {
+			if m, ok := modifiers_get(mods, .Readonly); ok {
+				_ = error_at(p, diag.DIAG_T_INVALID_MODIFIER, modifier_span(m), "readonly_on_method_signature", found = "readonly")
+			}
+		}
+		type_params := parse_ts_type_parameters(p, false, true)
+		this_param, params := parse_formal_parameters_with_this(p, .Signature, false)
+		ret_type := parse_ts_return_type_annotation(p)
+		parse_type_member_semicolon(p)
+
+		span := span_enclosing(end_span(p, start), ast.property_key_span(key), params.span)
+		if type_params != nil {
+			span = enclose_span(span, type_params.span)
+		}
+		if this_param != nil {
+			span = enclose_span(span, this_param.span)
+		}
+		if ret_type != nil {
+			span = enclose_span(span, ret_type.span)
+		}
+		return alloc_node(p, ast.Ts_Method_Signature{
+			span            = span,
+			key             = key,
+			this_param      = this_param,
+			type_parameters = type_params,
+			params          = params,
+			return_type     = ret_type,
+			kind            = .Method,
+			computed        = computed,
+			optional        = optional,
+		}, .Ts_Method_Signature)
+	}
+
+	type_ann := parse_ts_type_annotation(p)
+	parse_type_member_semicolon(p)
+
+	span := enclose_span(end_span(p, start), ast.property_key_span(key))
+	if type_ann != nil {
+		span = enclose_span(span, type_ann.span)
+	}
+	return alloc_node(p, ast.Ts_Property_Signature{
+		span            = span,
+		computed        = computed,
+		optional        = optional,
+		readonly        = modifiers_contains(mods, .Readonly),
+		key             = key,
+		type_annotation = type_ann,
+	}, .Ts_Property_Signature)
+}
+
+@(private = "file", require_results)
+_is_unambiguously_index_signature :: proc(p: ^Parser) -> bool {
+	k := lexer.next_token(&p.lex).kind
+	if k == .Dot3 {
+		return true
+	}
+	if is_modifier_token_kind(k) {
+		k = lexer.next_token(&p.lex).kind
+		if is_binding_identifier(p, k) {
+			return true
+		}
+	} else if !is_binding_identifier(p, k) {
+		return false
+	} else {
+		k = lexer.next_token(&p.lex).kind
+	}
+	if k == .Colon || k == .Comma {
+		return true
+	}
+	if k != .Question {
+		return false
+	}
+	after_q := lexer.next_token(&p.lex).kind
+	return after_q == .Colon || after_q == .Comma || after_q == .R_Brack
+}
+
+@(private = "file", require_results)
+_parse_ts_index_signature_name :: proc(p: ^Parser) -> ^ast.Ts_Index_Signature_Name {
+	start := cur_start(p)
+	ident := parse_binding_identifier(p)
+	if at(p, .Question) {
+		_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, lexer.token_span(p.cur_tok), "index_signature_optional_param")
+		bump_any(p)
+	}
+	ann := parse_ts_type_annotation(p)
+	if ann == nil {
+		tok_span := lexer.token_span(p.cur_tok)
+		unexpected(p)
+		inv := make_invalid_ts_type(p, sp.empty_at(tok_span.start), last_diag_idx(p))
+		ann = alloc_node(p, ast.Ts_Type_Annotation{
+			span            = ast.ts_type_span(inv),
+			type_annotation = inv,
+		}, .Ts_Type_Annotation)
+	}
+	return alloc_node(p, ast.Ts_Index_Signature_Name{
+		span            = span_enclosing(end_span(p, start), ident.span, ann.span),
+		name            = ident.name,
+		type_annotation = ann,
+	}, .Ts_Index_Signature_Name)
+}
+
+@(private = "file", require_results)
+_parse_ts_class_implement_item :: proc(p: ^Parser) -> ^ast.Ts_Class_Implements {
+	start := cur_start(p)
+	k := cur_kind(p)
+	if !is_identifier_reference(p, k) {
+		if k == .This || k == .True || k == .False || k == .Null {
+			_ = error_at(p, diag.DIAG_T_INVALID_INTERFACE, lexer.token_span(p.cur_tok), "invalid_class_implements_name")
+		} else {
+			tok_span := lexer.token_span(p.cur_tok)
+			unexpected(p)
+			return alloc_node(p, ast.Ts_Class_Implements{
+				span       = sp.empty_at(tok_span.start),
+				expression = alloc_node(p, ast.Ident_Ref{span = sp.empty_at(tok_span.start)}, .Ident_Ref),
+			}, .Ts_Class_Implements)
+		}
+	}
+	tn := parse_ts_type_name(p)
+	type_args := parse_ts_type_arguments(p)
+	span := enclose_span(end_span(p, start), ts_type_name_span(tn))
+	if type_args != nil {
+		span = enclose_span(span, type_args.span)
+	}
+	return alloc_node(p, ast.Ts_Class_Implements{
+		span           = span,
+		expression     = tn,
+		type_arguments = type_args,
+	}, .Ts_Class_Implements)
+}
+
+@(private = "file", require_results)
+_is_start_of_type :: proc(p: ^Parser) -> bool {
+	k := cur_kind(p)
+	if lexer.kind_is_number(k) {
+		return true
+	}
+	#partial switch k {
+	case .Any,
+	     .Unknown,
+	     .String,
+	     .Number,
+	     .Bigint,
+	     .Boolean,
+	     .Readonly,
+	     .Symbol,
+	     .Unique,
+	     .Void,
+	     .Undefined,
+	     .Null,
+	     .This,
+	     .Typeof,
+	     .Never,
+	     .L_Curly,
+	     .L_Brack,
+	     .L_Angle,
+	     .Pipe,
+	     .Amp,
+	     .New,
+	     .Str,
+	     .True,
+	     .False,
+	     .Object,
+	     .Star,
+	     .Question,
+	     .Bang,
+	     .Dot3,
+	     .Infer,
+	     .Import,
+	     .Asserts,
+	     .No_Sub_Template,
+	     .Template_Head,
+	     .Await,
+	     .Yield,
+	     .Function:
+		return true
+	case .Minus, .Plus:
+		return lexer.kind_is_number(peek_token(p).kind)
+	case .L_Paren:
+		cp := checkpoint(p)
+		bump_any(p) // consume `(`
+		inner_k := cur_kind(p)
+		ok :=
+			inner_k == .R_Paren ||
+			inner_k == .At ||
+			inner_k == .L_Brack ||
+			inner_k == .L_Curly ||
+			is_binding_identifier(p, inner_k) ||
+			is_modifier_token_kind(inner_k) ||
+			_is_start_of_type(p)
+		rewind(p, cp)
+		return ok
+	}
+	return lexer.kind_is_identifier(k)
+}
+
+@(private = "file", require_results)
+_is_reserved_non_type_start :: #force_inline proc "contextless" (k: lexer.Token_Kind) -> bool {
+	if !lexer.kind_is_reserved_keyword(k) {
+		return false
+	}
+	#partial switch k {
+	case .Await,
+	     .False,
+	     .Function,
+	     .Import,
+	     .New,
+	     .Null,
+	     .This,
+	     .True,
+	     .Typeof,
+	     .Void,
+	     .Yield:
+		return false
+	}
+	return true
+}

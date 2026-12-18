@@ -97,6 +97,14 @@ parse_directives_and_statements :: proc(
 		} else {
 			expecting_directives = false
 			stmt := parse_statement_list_item(p, stmt_ctx)
+			if is_ts(p) {
+				if p.state.in_ts_namespace_body {
+					check_namespace_body_statement(p, stmt)
+				}
+				if ctx_has_ambient(p.ctx) {
+					check_ambient_statement(p, stmt)
+				}
+			}
 			small_buf_push(&stmts, stmt, p.alloc)
 		}
 
@@ -130,6 +138,16 @@ parse_statement :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 	case .Var:
 		return parse_variable_statement(p, stmt_ctx)
 	case .Const:
+		if is_ts(p) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Enum {
+			start := cur_start(p)
+			bump_any(p) // consume `const`
+			empty := modifiers_empty()
+			decl := parse_ts_enum_declaration(p, start, &empty, true)
+			if stmt_ctx_is_single_statement(stmt_ctx) {
+				_ = error_at(p, diag.DIAG_P_INVALID_DECL_CONTEXT, decl.span, "ts_declaration_in_single_stmt", hint = "wrap_in_block")
+			}
+			return decl
+		}
 		return parse_variable_statement(p, stmt_ctx)
 	case .Let:
 		if is_let_declaration(p, stmt_ctx) {
@@ -194,6 +212,9 @@ parse_statement :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 			}
 			return parse_class_declaration(p, start, decorators)
 		}
+		if is_ts(p) && (at(p, .Abstract) || at(p, .Declare)) && at_start_of_ts_declaration(p) {
+			return parse_ts_declaration_statement(p, start, stmt_ctx, decorators)
+		}
 		diag_idx := error_at(
 			p,
 			diag.DIAG_P_INVALID_DECORATOR,
@@ -208,7 +229,7 @@ parse_statement :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 		if next.kind == .Dot || next.kind == .L_Paren {
 			return _parse_expression_or_labeled_statement(p, stmt_ctx)
 		}
-		if stmt_ctx != .Program {
+		if stmt_ctx != .Program && !(is_ts(p) && (ctx_has_ambient(p.ctx) || p.state.in_ts_namespace_body)) {
 			_ = error_at(
 				p,
 				diag.DIAG_P_INVALID_DECL_CONTEXT,
@@ -218,7 +239,7 @@ parse_statement :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 		}
 		return parse_import_declaration(p)
 	case .Export:
-		if stmt_ctx != .Program {
+		if stmt_ctx != .Program && !(is_ts(p) && (ctx_has_ambient(p.ctx) || p.state.in_ts_namespace_body)) {
 			_ = error_at(
 				p,
 				diag.DIAG_P_INVALID_DECL_CONTEXT,
@@ -227,6 +248,70 @@ parse_statement :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 			)
 		}
 		return parse_export_declaration(p, nil)
+	case .Interface:
+		if is_ts(p) && !lexer.token_is_escaped(p.cur_tok) {
+			next := peek_token(p)
+			if !lexer.token_is_on_new_line(next) && is_binding_identifier(p, next.kind) {
+				empty := modifiers_empty()
+				decl := parse_ts_interface_declaration(p, cur_start(p), &empty)
+				if stmt_ctx_is_single_statement(stmt_ctx) {
+					_ = error_at(p, diag.DIAG_P_INVALID_DECL_CONTEXT, decl.span, "ts_declaration_in_single_stmt", hint = "wrap_in_block")
+				}
+				return decl
+			}
+		}
+		return _parse_expression_or_labeled_statement(p, stmt_ctx)
+	case .Type:
+		if is_ts(p) && !lexer.token_is_escaped(p.cur_tok) {
+			next := peek_token(p)
+			if !lexer.token_is_on_new_line(next) && is_binding_identifier(p, next.kind) {
+				empty := modifiers_empty()
+				decl := parse_ts_type_alias_declaration(p, cur_start(p), &empty)
+				if stmt_ctx_is_single_statement(stmt_ctx) {
+					_ = error_at(p, diag.DIAG_P_INVALID_DECL_CONTEXT, decl.span, "ts_declaration_in_single_stmt", hint = "wrap_in_block")
+				}
+				return decl
+			}
+		}
+		return _parse_expression_or_labeled_statement(p, stmt_ctx)
+	case .Enum:
+		if is_ts(p) && !lexer.token_is_escaped(p.cur_tok) {
+			empty := modifiers_empty()
+			decl := parse_ts_enum_declaration(p, cur_start(p), &empty, false)
+			if stmt_ctx_is_single_statement(stmt_ctx) {
+				_ = error_at(p, diag.DIAG_P_INVALID_DECL_CONTEXT, decl.span, "ts_declaration_in_single_stmt", hint = "wrap_in_block")
+			}
+			return decl
+		}
+		return _parse_expression_or_labeled_statement(p, stmt_ctx)
+	case .Namespace, .Module:
+		if is_ts(p) && !lexer.token_is_escaped(p.cur_tok) {
+			next := peek_token(p)
+			if !lexer.token_is_on_new_line(next) && (is_binding_identifier(p, next.kind) || (cur_kind(p) == .Module && next.kind == .Str)) {
+				empty := modifiers_empty()
+				decl := parse_ts_module_declaration(p, cur_start(p), &empty)
+				if stmt_ctx_is_single_statement(stmt_ctx) {
+					_ = error_at(p, diag.DIAG_P_INVALID_DECL_CONTEXT, decl.span, "ts_declaration_in_single_stmt", hint = "wrap_in_block")
+				}
+				return decl
+			}
+		}
+		return _parse_expression_or_labeled_statement(p, stmt_ctx)
+	case .Global:
+		if is_ts(p) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .L_Curly {
+			empty := modifiers_empty()
+			decl := parse_ts_module_declaration(p, cur_start(p), &empty)
+			if stmt_ctx_is_single_statement(stmt_ctx) {
+				_ = error_at(p, diag.DIAG_P_INVALID_DECL_CONTEXT, decl.span, "ts_declaration_in_single_stmt", hint = "wrap_in_block")
+			}
+			return decl
+		}
+		return _parse_expression_or_labeled_statement(p, stmt_ctx)
+	case .Declare, .Abstract:
+		if is_ts(p) && at_start_of_ts_declaration(p) {
+			return parse_ts_declaration_statement(p, cur_start(p), stmt_ctx, nil)
+		}
+		return _parse_expression_or_labeled_statement(p, stmt_ctx)
 	case .If:
 		return _parse_if_statement(p)
 	case .Do:
@@ -1127,10 +1212,19 @@ _parse_try_statement :: proc(p: ^Parser) -> ^ast.Try_Stmt {
 			param_open := lexer.token_span(p.cur_tok)
 			bump_any(p)
 			pat := parse_binding_pattern(p)
+			type_ann: ^ast.Ts_Type_Annotation
+			if is_ts(p) {
+				type_ann = parse_ts_type_annotation(p)
+			}
 			_ = expect_closing(p, .R_Paren, param_open)
+			param_span := ast.pattern_span(pat)
+			if type_ann != nil {
+				param_span = enclose_span(param_span, type_ann.span)
+			}
 			param = alloc_node(p, ast.Catch_Param{
-				span    = ast.pattern_span(pat),
-				pattern = pat,
+				span            = param_span,
+				pattern         = pat,
+				type_annotation = type_ann,
 			}, .Catch_Param)
 		}
 

@@ -20,6 +20,12 @@ parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
 	}
 	defer exit_depth(p)
 
+	ts := is_ts(p)
+	ts_cp: Parser_Checkpoint
+	if ts {
+		ts_cp = checkpoint(p)
+	}
+
 	bump_any(p) // consume `(`
 
 	// Fast path for `()`.
@@ -35,6 +41,22 @@ parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
 				.Formal_Parameters,
 			)
 			return parse_arrow_function_rest(p, start, params, false, pure)
+		}
+		if ts && at(p, .Colon) {
+			ret_cp := checkpoint(p)
+			ret_type := parse_ts_return_type_annotation(p)
+			if !has_fatal_error(p) && at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
+				params := alloc_node(
+					p,
+					ast.Formal_Parameters{
+						span = sp.from_bounds(start, ret_cp.prev_token_end),
+						kind = .Arrow_Formal,
+					},
+					.Formal_Parameters,
+				)
+				return parse_arrow_function_rest_ts(p, start, nil, params, ret_type, false, pure)
+			}
+			rewind(p, ret_cp)
 		}
 		err_span := end_span(p, start)
 		idx := error_at(
@@ -54,10 +76,33 @@ parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
 	has_trailing_comma, trailing_comma_span, has_spread := _parse_cover_list(p)
 	ctx_restore(p, prev_ctx)
 
+	// In TypeScript, if cover parsing hit a parameter-only construct (`(a: T)`, `(a?: T)`, `(...a: T[])`, `({x}: T)`, `(this: T)`),
+	// rewind and try parsing as a typed arrow function.
+	if ts && (!at(p, .R_Paren) || has_fatal_error(p)) {
+		if _, not_arrow := p.state.not_parenthesized_arrow[start]; !not_arrow {
+			resize(&p.state.cover_elements, base)
+			p.state.cover_depth -= 1
+			if p.state.cover_depth == 0 {
+				clear(&p.state.cover_parenthesized)
+			}
+			rewind(p, ts_cp)
+			if arrow, ok := try_parse_ts_typed_arrow_function(p, start, false, pure); ok {
+				return arrow
+			}
+			// Not a typed arrow; fall through and re-parse once as normal parenthesized expression for real error reporting.
+			bump_any(p) // consume `(`
+			base = len(p.state.cover_elements)
+			p.state.cover_depth += 1
+			prev_ctx = ctx_with(p, {.In}, {.Decorator})
+			has_trailing_comma, trailing_comma_span, has_spread = _parse_cover_list(p)
+			ctx_restore(p, prev_ctx)
+		}
+	}
+
 	_ = expect_closing(p, .R_Paren, open_span)
 	paren_end := p.prev_token_end
 
-	// Arrow function iff followed by `=>` on the same line.
+	// Arrow function iff followed by `=>` on the same line (or TS `: ReturnType =>` on the same line).
 	if at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
 		elems := p.state.cover_elements[base:]
 		params := _cover_elements_to_formal_params(
@@ -75,6 +120,30 @@ parse_cover_paren_or_arrow :: proc(p: ^Parser, pure := false) -> ast.Expr {
 			clear(&p.state.cover_parenthesized)
 		}
 		return parse_arrow_function_rest(p, start, params, false, pure)
+	}
+
+	if ts && at(p, .Colon) && !has_fatal_error(p) {
+		ret_cp := checkpoint(p)
+		ret_type := parse_ts_return_type_annotation(p)
+		if !has_fatal_error(p) && at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
+			elems := p.state.cover_elements[base:]
+			params := _cover_elements_to_formal_params(
+				p,
+				start,
+				paren_end,
+				elems,
+				has_trailing_comma,
+				trailing_comma_span,
+				false,
+			)
+			resize(&p.state.cover_elements, base)
+			p.state.cover_depth -= 1
+			if p.state.cover_depth == 0 {
+				clear(&p.state.cover_parenthesized)
+			}
+			return parse_arrow_function_rest_ts(p, start, nil, params, ret_type, false, pure)
+		}
+		rewind(p, ret_cp)
 	}
 
 	// Parenthesized expression (not an arrow function).
@@ -187,6 +256,7 @@ parse_cover_async_call_or_arrow :: proc(
 	}
 	defer exit_depth(p)
 
+	ts := is_ts(p)
 	cp := checkpoint(p)
 	prev_mentions_await := p.state.mentions_await
 	p.state.mentions_await = false
@@ -209,6 +279,22 @@ parse_cover_async_call_or_arrow :: proc(
 			)
 			return parse_arrow_function_rest(p, start, params, true, arrow_pure), true
 		}
+		if ts && at(p, .Colon) {
+			ret_cp := checkpoint(p)
+			ret_type := parse_ts_return_type_annotation(p)
+			if !has_fatal_error(p) && at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
+				params := alloc_node(
+					p,
+					ast.Formal_Parameters{
+						span = sp.from_bounds(lparen_start, max(lparen_start, ret_cp.prev_token_end)),
+						kind = .Arrow_Formal,
+					},
+					.Formal_Parameters,
+				)
+				return parse_arrow_function_rest_ts(p, start, nil, params, ret_type, true, arrow_pure), true
+			}
+			rewind(p, ret_cp)
+		}
 		callee := alloc_node(p, ast.Ident_Ref{span = async_span, name = "async"}, .Ident_Ref)
 		return alloc_node(
 			p,
@@ -228,11 +314,45 @@ parse_cover_async_call_or_arrow :: proc(
 	has_trailing_comma, trailing_comma_span, _ := _parse_cover_list(p)
 	ctx_restore(p, prev_ctx)
 
+	if ts && (!at(p, .R_Paren) || has_fatal_error(p)) {
+		if _, not_arrow := p.state.not_parenthesized_arrow[start]; !not_arrow {
+			resize(&p.state.cover_elements, base)
+			p.state.cover_depth -= 1
+			if p.state.cover_depth == 0 {
+				clear(&p.state.cover_parenthesized)
+			}
+			p.state.mentions_await = prev_mentions_await
+			rewind(p, cp)
+			if arrow, ok := try_parse_ts_typed_arrow_function(p, start, true, arrow_pure); ok {
+				return arrow, true
+			}
+			bump_any(p) // consume `(`
+			base = len(p.state.cover_elements)
+			p.state.cover_depth += 1
+			prev_ctx = ctx_with(p, {.In}, {.Decorator})
+			has_trailing_comma, trailing_comma_span, _ = _parse_cover_list(p)
+			ctx_restore(p, prev_ctx)
+		}
+	}
+
 	_ = expect_closing(p, .R_Paren, open_span)
 	paren_end := p.prev_token_end
 
-	// Async arrow function iff followed by `=>` on the same line.
-	if at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
+	// Async arrow function iff followed by `=>` on the same line (or TS `: ReturnType =>`).
+	ts_ret_type: ^ast.Ts_Type_Annotation
+	is_async_arrow := at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok)
+	if !is_async_arrow && ts && at(p, .Colon) && !has_fatal_error(p) {
+		ret_cp := checkpoint(p)
+		rt := parse_ts_return_type_annotation(p)
+		if !has_fatal_error(p) && at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
+			ts_ret_type = rt
+			is_async_arrow = true
+		} else {
+			rewind(p, ret_cp)
+		}
+	}
+
+	if is_async_arrow {
 		saw_await := p.state.mentions_await
 		p.state.mentions_await = prev_mentions_await || saw_await
 
@@ -249,6 +369,9 @@ parse_cover_async_call_or_arrow :: proc(
 			await_ctx := ctx_with(p, {.Await, .In, .Disallow_Await_Expr}, {.Yield, .Decorator, .Disallow_Yield_Expr})
 			params = parse_formal_parameters(p, .Arrow_Formal)
 			ctx_restore(p, await_ctx)
+			if ts && at(p, .Colon) {
+				ts_ret_type = parse_ts_return_type_annotation(p)
+			}
 		} else {
 			elems := p.state.cover_elements[base:]
 			params = _cover_elements_to_formal_params(
@@ -267,7 +390,7 @@ parse_cover_async_call_or_arrow :: proc(
 			}
 		}
 
-		return parse_arrow_function_rest(p, start, params, true, arrow_pure), true
+		return parse_arrow_function_rest_ts(p, start, nil, params, ts_ret_type, true, arrow_pure), true
 	}
 
 	// Not followed by `=>`: resolve as Call_Expr `async(...)`.
@@ -383,19 +506,19 @@ expr_to_simple_assign_target :: proc(p: ^Parser, expr: ast.Expr) -> ast.Simple_A
 			return e
 		}
 	case ^ast.Ts_As_Expr:
-		if e != nil {
+		if e != nil && _is_valid_ts_assign_inner(e.expression) {
 			return e
 		}
 	case ^ast.Ts_Satisfies_Expr:
-		if e != nil {
+		if e != nil && _is_valid_ts_assign_inner(e.expression) {
 			return e
 		}
 	case ^ast.Ts_Non_Null_Expr:
-		if e != nil {
+		if e != nil && _is_valid_ts_assign_inner(e.expression) {
 			return e
 		}
 	case ^ast.Ts_Type_Assertion:
-		if e != nil {
+		if e != nil && _is_valid_ts_assign_inner(e.expression) {
 			return e
 		}
 	}
@@ -408,6 +531,34 @@ expr_to_simple_assign_target :: proc(p: ^Parser, expr: ast.Expr) -> ast.Simple_A
 		"invalid_assign_target",
 	)
 	return alloc_node(p, ast.Invalid_Expr{span = err_span, diag_index = idx}, .Invalid_Expr)
+}
+
+@(private = "file", require_results)
+_is_valid_ts_assign_inner :: proc "contextless" (expr: ast.Expr) -> bool {
+	cur := expr
+	for {
+		#partial switch e in cur {
+		case ^ast.Paren_Expr:
+			if e == nil { return false }
+			cur = e.expression
+		case ^ast.Ts_As_Expr:
+			if e == nil { return false }
+			cur = e.expression
+		case ^ast.Ts_Satisfies_Expr:
+			if e == nil { return false }
+			cur = e.expression
+		case ^ast.Ts_Non_Null_Expr:
+			if e == nil { return false }
+			cur = e.expression
+		case ^ast.Ts_Type_Assertion:
+			if e == nil { return false }
+			cur = e.expression
+		case ^ast.Ident_Ref, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
+			return true
+		case:
+			return false
+		}
+	}
 }
 
 // Convert a cover-grammar expression into a Binding_Pattern (used for arrow parameters).

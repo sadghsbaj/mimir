@@ -77,6 +77,20 @@ parse_arrow_function_rest :: proc(
 	is_async: bool,
 	pure := false,
 ) -> ^ast.Arrow_Function_Expr {
+	return parse_arrow_function_rest_ts(p, start, nil, params, nil, is_async, pure)
+}
+
+// Parse `=> body` for an arrow function with optional TS type parameters and return type annotation.
+@(require_results)
+parse_arrow_function_rest_ts :: proc(
+	p: ^Parser,
+	start: u32,
+	type_params: ^ast.Ts_Type_Parameter_Declaration,
+	params: ^ast.Formal_Parameters,
+	return_type: ^ast.Ts_Type_Annotation,
+	is_async: bool,
+	pure := false,
+) -> ^ast.Arrow_Function_Expr {
 	_ = expect_arrow(p)
 	body, is_expr := parse_arrow_function_body(p, is_async)
 
@@ -92,16 +106,144 @@ parse_arrow_function_rest :: proc(
 	}
 
 	span := span_enclosing(end_span(p, start), params.span, ast.arrow_body_span(body))
+	if type_params != nil {
+		span = enclose_span(span, type_params.span)
+	}
+	if return_type != nil {
+		span = enclose_span(span, return_type.span)
+	}
 	return alloc_node(
 		p,
 		ast.Arrow_Function_Expr{
-			span   = span,
-			params = params,
-			body   = body,
-			flags  = flags,
+			span            = span,
+			type_parameters = type_params,
+			params          = params,
+			return_type     = return_type,
+			body            = body,
+			flags           = flags,
 		},
 		.Arrow_Function_Expr,
 	)
+}
+
+// Speculatively parse a TypeScript generic arrow function `<T>(...)[: R] => body` (or `async <T>(...)[: R] => body`).
+// Returns (expr, true) on match, or rewinds cleanly and returns (nil, false).
+@(require_results)
+try_parse_generic_arrow_function :: proc(
+	p: ^Parser,
+	start: u32,
+	is_async: bool,
+	pure := false,
+) -> (
+	ast.Expr,
+	bool,
+) {
+	if !at(p, .L_Angle) {
+		return nil, false
+	}
+
+	cp := checkpoint(p)
+	type_params, has_trailing_comma := parse_ts_type_parameters_with_trailing_comma(p, false, true)
+	if type_params == nil || has_fatal_error(p) || !at(p, .L_Paren) {
+		rewind(p, cp)
+		return nil, false
+	}
+
+	// In JSX/TSX, `<T>(x) => x` without trailing comma or constraint/default is a JSX tag, not a generic arrow.
+	if is_jsx(p) && !has_trailing_comma && len(type_params.params) == 1 {
+		tp0 := type_params.params[0]
+		if tp0 != nil && tp0.constraint == nil && tp0.default_type == nil {
+			rewind(p, cp)
+			return nil, false
+		}
+	}
+
+	param_add := Context{.In}
+	param_rem := Context{.Yield, .Decorator, .Disallow_Yield_Expr}
+	if is_async {
+		param_add += {.Await, .Disallow_Await_Expr}
+	} else {
+		param_rem += {.Await, .Disallow_Await_Expr}
+	}
+	prev_ctx := ctx_with(p, param_add, param_rem)
+	this_param, params := parse_formal_parameters_with_this(p, .Arrow_Formal, false)
+	ctx_restore(p, prev_ctx)
+
+	if has_fatal_error(p) {
+		rewind(p, cp)
+		return nil, false
+	}
+
+	return_type: ^ast.Ts_Type_Annotation
+	if at(p, .Colon) {
+		return_type = parse_ts_return_type_annotation(p)
+	}
+
+	if has_fatal_error(p) || !at(p, .Arrow) || lexer.token_is_on_new_line(p.cur_tok) {
+		rewind(p, cp)
+		return nil, false
+	}
+
+	if this_param != nil {
+		_ = error_at(p, diag.DIAG_T_INVALID_THIS_PARAM, this_param.span, "arrow_function_this_param")
+	}
+
+	return parse_arrow_function_rest_ts(p, start, type_params, params, return_type, is_async, pure), true
+}
+
+// Speculatively parse a parenthesized TypeScript typed arrow function `(a: T, b?: U)[: R] => body`
+// or `async (a: T)[: R] => body`, memoizing failures in `not_parenthesized_arrow`.
+@(require_results)
+try_parse_ts_typed_arrow_function :: proc(
+	p: ^Parser,
+	start: u32,
+	is_async: bool,
+	pure := false,
+) -> (
+	ast.Expr,
+	bool,
+) {
+	if _, not_arrow := p.state.not_parenthesized_arrow[start]; not_arrow {
+		return nil, false
+	}
+	if !at(p, .L_Paren) {
+		return nil, false
+	}
+
+	cp := checkpoint(p)
+	param_add := Context{.In}
+	param_rem := Context{.Yield, .Decorator, .Disallow_Yield_Expr}
+	if is_async {
+		param_add += {.Await, .Disallow_Await_Expr}
+	} else {
+		param_rem += {.Await, .Disallow_Await_Expr}
+	}
+	prev_ctx := ctx_with(p, param_add, param_rem)
+	this_param, params := parse_formal_parameters_with_this(p, .Arrow_Formal, false)
+	ctx_restore(p, prev_ctx)
+
+	if has_fatal_error(p) {
+		p.state.not_parenthesized_arrow[start] = {}
+		rewind(p, cp)
+		return nil, false
+	}
+
+	return_type: ^ast.Ts_Type_Annotation
+	if at(p, .Colon) {
+		return_type = parse_ts_return_type_annotation(p)
+	}
+
+	if has_fatal_error(p) || !at(p, .Arrow) || lexer.token_is_on_new_line(p.cur_tok) {
+		p.state.not_parenthesized_arrow[start] = {}
+		rewind(p, cp)
+		return nil, false
+	}
+
+	if this_param != nil {
+		_ = error_at(p, diag.DIAG_T_INVALID_THIS_PARAM, this_param.span, "arrow_function_this_param")
+	}
+
+	return parse_arrow_function_rest_ts(p, start, nil, params, return_type, is_async, pure), true
 }
 
 // Parse the concise body of an arrow function: either a block Function_Body (`expression = false`)

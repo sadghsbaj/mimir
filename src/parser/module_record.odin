@@ -7,7 +7,6 @@ import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:ecmascript"
-import "mimir:source"
 import sp "mimir:span"
 import "mimir:str"
 import "mimir:syntax"
@@ -413,6 +412,88 @@ visit_import_meta :: proc(b: ^Module_Record_Builder, p: ^Parser, span: sp.Span) 
 	_, _ = append(&b.record.import_metas, span)
 }
 
+// Record a TypeScript `import [type] X = require("...")` or `import X = A.B` declaration.
+visit_ts_import_equals_declaration :: proc(
+	b: ^Module_Record_Builder,
+	p: ^Parser,
+	decl: ^ast.Ts_Import_Equals_Declaration,
+) {
+	if decl == nil {
+		return
+	}
+	is_external := false
+	mod_req := str.JS_String("")
+	mod_req_span := sp.SPAN_NONE
+	if ext, ok := decl.module_reference.(^ast.Ts_External_Module_Reference); ok && ext != nil {
+		is_external = true
+		if ctx_has_top_level(p.ctx) {
+			b.record.has_module_syntax = true
+			p.state.has_module_syntax = true
+		}
+		if ext.expression != nil {
+			mod_req = ext.expression.value
+			mod_req_span = ext.expression.span
+		}
+	}
+	if p.opts.skip_module_record {
+		return
+	}
+	local_ns := syntax.Name_Span{}
+	if decl.name != nil {
+		local_ns = syntax.Name_Span{
+			name = str.JS_String(decl.name.name),
+			span = decl.name.span,
+		}
+	}
+	_, _ = append(&b.record.ts_import_equals, syntax.Ts_Import_Equals_Entry{
+		statement_span      = decl.span,
+		module_request_span = mod_req_span,
+		local_name          = local_ns,
+		module_request      = mod_req,
+		is_type             = decl.import_kind == .Type,
+		is_external_module  = is_external,
+	})
+	if is_external && len(mod_req) > 0 && !str.js_str_has_lone_surrogate(mod_req) {
+		_ = syntax.module_record_add_requested_module(&b.record, mod_req, syntax.Requested_Module{
+			statement_span = decl.span,
+			span           = mod_req_span,
+			is_type        = decl.import_kind == .Type,
+			is_import      = true,
+		})
+	}
+}
+
+// Record a TypeScript `export = expr;` assignment (marks file as module syntax).
+visit_ts_export_assignment :: proc(
+	b: ^Module_Record_Builder,
+	p: ^Parser,
+	decl: ^ast.Ts_Export_Assignment,
+) {
+	if decl == nil {
+		return
+	}
+	if ctx_has_top_level(p.ctx) {
+		b.record.has_module_syntax = true
+		p.state.has_module_syntax = true
+	}
+	b.record.has_ts_export_assignment = true
+}
+
+// Record a TypeScript `export as namespace Id;` UMD global export declaration.
+visit_ts_namespace_export_declaration :: proc(
+	b: ^Module_Record_Builder,
+	p: ^Parser,
+	decl: ^ast.Ts_Namespace_Export_Declaration,
+) {
+	if decl == nil {
+		return
+	}
+	if ctx_has_top_level(p.ctx) {
+		b.record.has_module_syntax = true
+		p.state.has_module_syntax = true
+	}
+}
+
 // Finalize Module_Record per ECMA-262 ParseModule step 10 and emit duplicate export diagnostics.
 @(require_results)
 module_builder_build :: proc(
@@ -561,7 +642,7 @@ _find_import_entry :: proc "contextless" (
 @(private = "file")
 _emit_module_record_errors :: proc(b: ^Module_Record_Builder, p: ^Parser) {
 	// TypeScript allows declaration merging of exported symbols (validated in semantic pass).
-	if p.sf != nil && source.descriptor_is_ts(p.sf.desc) {
+	if is_ts(p) {
 		return
 	}
 
@@ -710,9 +791,21 @@ _convert_with_clause :: proc(p: ^Parser, wc: ^ast.With_Clause) -> []syntax.Impor
 
 @(private = "file", require_results)
 _decl_is_type_only :: proc "contextless" (d: ast.Decl) -> bool {
-	#partial switch v in d {
+	switch v in d {
 	case ^ast.Ts_Type_Alias_Declaration, ^ast.Ts_Interface_Declaration:
 		return true
+	case ^ast.Variable_Declaration:
+		return v != nil && v.declare
+	case ^ast.Function_Node:
+		return v != nil && (.Declare in v.flags || v.kind == .TS_Declare_Function)
+	case ^ast.Class_Node:
+		return v != nil && (.Declare in v.flags)
+	case ^ast.Ts_Enum_Declaration:
+		return v != nil && v.declare
+	case ^ast.Ts_Module_Declaration:
+		return v != nil && v.declare
+	case ^ast.Ts_Import_Equals_Declaration:
+		return v != nil && v.import_kind == .Type
 	}
 	return false
 }

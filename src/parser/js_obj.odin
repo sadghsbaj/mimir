@@ -216,8 +216,8 @@ _parse_object_property :: proc(p: ^Parser) -> ast.Object_Property_Kind {
 	key, computed := parse_property_key(p)
 	_reject_private_key_in_object(p, key, computed)
 
-	// Method shorthand: `foo() {}`, `"a"() {}`, `[x]() {}`.
-	if at(p, .L_Paren) {
+	// Method shorthand: `foo() {}`, `foo<T>() {}`, `"a"() {}`, `[x]() {}`.
+	if at(p, .L_Paren) || (is_ts(p) && at(p, .L_Angle)) {
 		fn := parse_method(p, false, false, false, false)
 		flags := ast.Object_Property_Flags{.Method}
 		if computed {

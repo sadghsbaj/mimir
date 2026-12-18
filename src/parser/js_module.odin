@@ -8,14 +8,16 @@ import "mimir:lexer"
 import sp "mimir:span"
 import "mimir:str"
 
-// Parse an ES module `import` declaration (side-effect, default, namespace, named, phase imports, and `with`/`assert` clause).
+// Parse an ES module `import` declaration (side-effect, default, namespace, named, phase imports,
+// `import type`, `import [type] X = ...`, and `with`/`assert` clause).
 @(require_results)
-parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
+parse_import_declaration :: proc(p: ^Parser) -> ast.Stmt {
 	start := cur_start(p)
 	kw_span := lexer.token_span(p.cur_tok)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Import`
-	if p.sf != nil && (p.sf.desc.module_kind == .Script || p.sf.desc.module_kind == .CommonJS) {
+	ts := is_ts(p)
+	if !ts && p.sf != nil && (p.sf.desc.module_kind == .Script || p.sf.desc.module_kind == .CommonJS) {
 		_ = error_at(
 			p,
 			diag.DIAG_P_INVALID_IMPORT_EXPORT,
@@ -24,14 +26,15 @@ parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 			hint = "use_module_goal",
 		)
 	}
-	mark_top_level_module_syntax(p)
 
 	phase := ast.Import_Phase.None
+	import_kind := ast.Import_Or_Export_Kind.Value
 	specs: Small_Buf(ast.Import_Decl_Spec, 4) = ---
 	small_buf_init(&specs)
 
 	// Side-effect import: `import "mod" [with_clause];`
 	if at(p, .Str) {
+		mark_top_level_module_syntax(p)
 		src := parse_string_literal(p)
 		wc := parse_with_clause(p)
 		_ = asi(p)
@@ -41,6 +44,7 @@ parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 		}
 		decl := alloc_node(p, ast.Import_Declaration{
 			span        = span,
+			import_kind = .Value,
 			phase       = .None,
 			source      = src,
 			with_clause = wc,
@@ -49,14 +53,38 @@ parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 		return decl
 	}
 
+	// TypeScript `import type ...` disambiguation.
+	if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
+		next := peek_token(p)
+		if next.kind == .L_Curly || next.kind == .Star {
+			import_kind = .Type
+			bump_any(p) // consume `type`
+		} else if next.kind != .From && next.kind != .Comma && next.kind != .Eq && is_binding_identifier(p, next.kind) {
+			import_kind = .Type
+			bump_any(p) // consume `type`
+		} else if next.kind == .From {
+			// `import type from from "mod"` -> type-only default import named `from`;
+			// `import type from "mod"` -> value default import named `type`.
+			cp := checkpoint(p)
+			bump_any(p) // consume `type`
+			bump_any(p) // consume first `from`
+			is_type_from := at(p, .From)
+			rewind(p, cp)
+			if is_type_from {
+				import_kind = .Type
+				bump_any(p)
+			}
+		}
+	}
+
 	// Phase imports: `import defer * as ns from "mod"` / `import source x from "mod"`.
 	// Carefully distinguish default imports literally named `defer` or `source` (`import defer from "mod"`).
-	if at(p, .Defer) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Star {
+	if import_kind == .Value && at(p, .Defer) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Star {
 		phase = .Defer
 		bump_any(p)
 		ns := _parse_import_namespace_specifier(p)
 		small_buf_push(&specs, ast.Import_Decl_Spec(ns), p.alloc)
-	} else if _is_source_phase_import(p) {
+	} else if import_kind == .Value && _is_source_phase_import(p) {
 		phase = .Source
 		bump_any(p) // `.Source`
 		local := _parse_module_binding_ident(p)
@@ -68,15 +96,19 @@ parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 	} else {
 		// Standard import clause:
 		//   DefaultBinding [, (* as ns | { ... })]
+		//   DefaultBinding = require("...") | A.B   (TypeScript import-equals!)
 		//   * as ns
 		//   { ... }
 		if at(p, .Star) {
 			ns := _parse_import_namespace_specifier(p)
 			small_buf_push(&specs, ast.Import_Decl_Spec(ns), p.alloc)
 		} else if at(p, .L_Curly) {
-			_parse_named_import_specifiers(p, &specs)
+			_parse_named_import_specifiers(p, &specs, import_kind)
 		} else {
 			local := _parse_module_binding_ident(p)
+			if ts && at(p, .Eq) {
+				return parse_ts_import_equals_declaration(p, import_kind, local, start)
+			}
 			def := alloc_node(p, ast.Import_Default_Specifier{
 				span  = local.span,
 				local = local,
@@ -84,11 +116,19 @@ parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 			small_buf_push(&specs, ast.Import_Decl_Spec(def), p.alloc)
 
 			if eat(p, .Comma) {
+				if import_kind == .Type {
+					_ = error_at(
+						p,
+						diag.DIAG_T_INVALID_IMPORT_EXPORT,
+						lexer.token_span(p.cur_tok),
+						"type_only_import_default_and_named",
+					)
+				}
 				if at(p, .Star) {
 					ns := _parse_import_namespace_specifier(p)
 					small_buf_push(&specs, ast.Import_Decl_Spec(ns), p.alloc)
 				} else if at(p, .L_Curly) {
-					_parse_named_import_specifiers(p, &specs)
+					_parse_named_import_specifiers(p, &specs, import_kind)
 				} else {
 					_ = error_at(
 						p,
@@ -103,6 +143,7 @@ parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 		}
 	}
 
+	mark_top_level_module_syntax(p)
 	_expect_contextual(p, .From)
 	src := _parse_module_specifier_string(p)
 	wc := parse_with_clause(p)
@@ -118,6 +159,7 @@ parse_import_declaration :: proc(p: ^Parser) -> ^ast.Import_Declaration {
 	}
 	decl := alloc_node(p, ast.Import_Declaration{
 		span        = span,
+		import_kind = import_kind,
 		phase       = phase,
 		specifiers  = spec_slice,
 		source      = src,
@@ -251,7 +293,8 @@ parse_with_clause :: proc(p: ^Parser) -> ^ast.With_Clause {
 	}, .With_Clause)
 }
 
-// Parse an ES module `export` declaration (`default`, `* [as] from`, `{ ... } [from]`, or `<declaration>`).
+// Parse an ES module `export` declaration (`default`, `* [as] from`, `{ ... } [from]`,
+// TS `export =`, `export as namespace`, `export type`, or `<declaration>`).
 @(require_results)
 parse_export_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> ast.Stmt {
 	start := cur_start(p)
@@ -261,7 +304,8 @@ parse_export_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> as
 	kw_span := lexer.token_span(p.cur_tok)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Export`
-	if p.sf != nil && (p.sf.desc.module_kind == .Script || p.sf.desc.module_kind == .CommonJS) {
+	ts := is_ts(p)
+	if !ts && p.sf != nil && (p.sf.desc.module_kind == .Script || p.sf.desc.module_kind == .CommonJS) {
 		_ = error_at(
 			p,
 			diag.DIAG_P_INVALID_IMPORT_EXPORT,
@@ -270,7 +314,38 @@ parse_export_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> as
 			hint = "use_module_goal",
 		)
 	}
-	mark_top_level_module_syntax(p)
+	if ctx_has_top_level(p.ctx) {
+		mark_top_level_module_syntax(p)
+	}
+
+	// TypeScript `export = expr;` and `export as namespace Id;`.
+	if ts {
+		if at(p, .Eq) {
+			if len(decorators) > 0 {
+				_ = error_at(p, diag.DIAG_P_INVALID_DECORATOR, decorators[0].span, "decorator_only_on_class", expected = "class")
+			}
+			return parse_ts_export_assignment(p, start)
+		}
+		if at(p, .As) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Namespace {
+			if len(decorators) > 0 {
+				_ = error_at(p, diag.DIAG_P_INVALID_DECORATOR, decorators[0].span, "decorator_only_on_class", expected = "class")
+			}
+			return parse_ts_namespace_export_declaration(p, start)
+		}
+	}
+
+	// TypeScript `export type { ... }` and `export type * [as ns] from "..."`.
+	if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
+		next := peek_token(p)
+		if next.kind == .L_Curly {
+			bump_any(p) // consume `type`
+			return _parse_export_named_or_from_declaration(p, start, decorators, .Type)
+		}
+		if next.kind == .Star {
+			bump_any(p) // consume `type`
+			return _parse_export_all_declaration(p, start, decorators, .Type)
+		}
+	}
 
 	// 1. `export default ...`
 	if at(p, .Default) {
@@ -279,12 +354,12 @@ parse_export_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> as
 
 	// 2. `export * [as name] from "mod" [with_clause];`
 	if at(p, .Star) {
-		return _parse_export_all_declaration(p, start, decorators)
+		return _parse_export_all_declaration(p, start, decorators, .Value)
 	}
 
 	// 3. `export { ... } [from "mod" [with_clause]];`
 	if at(p, .L_Curly) {
-		return _parse_export_named_or_from_declaration(p, start, decorators)
+		return _parse_export_named_or_from_declaration(p, start, decorators, .Value)
 	}
 
 	// 4. `export <declaration>`
@@ -376,12 +451,49 @@ _parse_import_namespace_specifier :: proc(p: ^Parser) -> ^ast.Import_Namespace_S
 _parse_named_import_specifiers :: proc(
 	p: ^Parser,
 	specs: ^Small_Buf(ast.Import_Decl_Spec, $N),
+	decl_import_kind: ast.Import_Or_Export_Kind,
 ) {
 	open_span := lexer.token_span(p.cur_tok)
 	bump_any(p) // `.L_Curly`
+	ts := is_ts(p)
 
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		spec_start := cur_start(p)
+		spec_import_kind := ast.Import_Or_Export_Kind.Value
+
+		// 4-way TypeScript per-specifier `type` disambiguation:
+		//   1. `{ type }`         -> value specifier named `type`
+		//   2. `{ type as X }`    -> value specifier `type` aliased as `X`
+		//   3. `{ type X }` / `{ type X as Y }` / `{ type "str" as Y }` -> type-only specifier
+		//   4. `{ type as as X }` -> type-only specifier `as` aliased as `X`
+		if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
+			next := peek_token(p)
+			is_type_mod := false
+			if next.kind == .As {
+				cp := checkpoint(p)
+				bump_any(p) // consume `type`
+				bump_any(p) // consume first `as`
+				if at(p, .As) {
+					is_type_mod = true
+				}
+				rewind(p, cp)
+			} else if next.kind == .Str || lexer.kind_is_identifier_name(next.kind) {
+				is_type_mod = true
+			}
+			if is_type_mod {
+				if decl_import_kind == .Type {
+					_ = error_at(
+						p,
+						diag.DIAG_T_INVALID_IMPORT_EXPORT,
+						lexer.token_span(p.cur_tok),
+						"duplicate_type_modifier_in_import",
+					)
+				}
+				spec_import_kind = .Type
+				bump_any(p) // consume `type`
+			}
+		}
+
 		if at(p, .Str) {
 			imported := parse_module_export_name(p, true)
 			_expect_contextual(p, .As)
@@ -391,9 +503,10 @@ _parse_named_import_specifiers :: proc(
 				local.span,
 			)
 			spec := alloc_node(p, ast.Import_Specifier{
-				span     = span,
-				imported = imported,
-				local    = local,
+				span        = span,
+				import_kind = spec_import_kind,
+				imported    = imported,
+				local       = local,
 			}, .Import_Specifier)
 			small_buf_push(specs, ast.Import_Decl_Spec(spec), p.alloc)
 		} else if lexer.kind_is_identifier_name(cur_kind(p)) {
@@ -415,9 +528,10 @@ _parse_named_import_specifiers :: proc(
 				local := _parse_module_binding_ident(p)
 				span := enclose_span(enclose_span(end_span(p, spec_start), name_span), local.span)
 				spec := alloc_node(p, ast.Import_Specifier{
-					span     = span,
-					imported = imported,
-					local    = local,
+					span        = span,
+					import_kind = spec_import_kind,
+					imported    = imported,
+					local       = local,
 				}, .Import_Specifier)
 				small_buf_push(specs, ast.Import_Decl_Spec(spec), p.alloc)
 			} else {
@@ -441,9 +555,10 @@ _parse_named_import_specifiers :: proc(
 					name = name_str,
 				}, .Binding_Ident)
 				spec := alloc_node(p, ast.Import_Specifier{
-					span     = name_span,
-					imported = imported,
-					local    = local,
+					span        = enclose_span(end_span(p, spec_start), name_span),
+					import_kind = spec_import_kind,
+					imported    = imported,
+					local       = local,
 				}, .Import_Specifier)
 				small_buf_push(specs, ast.Import_Decl_Spec(spec), p.alloc)
 			}
@@ -493,7 +608,7 @@ _parse_export_default_declaration :: proc(
 			)
 		}
 		decl_kind = parse_function_opt_name(p, cur_start(p), .Declaration, false)
-	} else if at(p, .At) || at(p, .Class) {
+	} else if at(p, .At) || at(p, .Class) || (is_ts(p) && at(p, .Abstract) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Class) {
 		after_decs: []^ast.Decorator
 		if at(p, .At) {
 			after_decs = parse_decorators(p)
@@ -509,12 +624,21 @@ _parse_export_default_declaration :: proc(
 			}
 		}
 		used_decs := decorators if len(decorators) > 0 else after_decs
+		mods := modifiers_empty()
+		cls_start := cur_start(p)
+		if is_ts(p) && at(p, .Abstract) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Class {
+			modifiers_add(&mods, .Abstract, cur_start(p))
+			bump_any(p)
+		}
 		if at(p, .Class) {
-			cls_start := cur_start(p)
 			if len(used_decs) > 0 && used_decs[0] != nil && used_decs[0].span.start < cls_start {
 				cls_start = used_decs[0].span.start
 			}
-			decl_kind = parse_class_declaration_opt_name(p, cls_start, used_decs)
+			if is_ts(p) {
+				decl_kind = parse_class_declaration_with_modifiers(p, cls_start, &mods, used_decs, true)
+			} else {
+				decl_kind = parse_class_declaration_opt_name(p, cls_start, used_decs)
+			}
 		} else {
 			diag_idx := error_at(
 				p,
@@ -526,6 +650,13 @@ _parse_export_default_declaration :: proc(
 			)
 			decl_kind = make_invalid_expr(p, sp.empty_at(p.prev_token_end), diag_idx)
 		}
+	} else if is_ts(p) && at(p, .Interface) && !lexer.token_is_escaped(p.cur_tok) &&
+		!lexer.token_is_on_new_line(peek_token(p)) && is_binding_identifier(p, peek_token(p).kind) {
+		if len(decorators) > 0 {
+			_ = error_at(p, diag.DIAG_P_INVALID_DECORATOR, decorators[0].span if decorators[0] != nil else default_span, "decorator_only_on_class", expected = "class")
+		}
+		empty := modifiers_empty()
+		decl_kind = parse_ts_interface_declaration(p, cur_start(p), &empty)
 	} else {
 		if len(decorators) > 0 {
 			_ = error_at(
@@ -557,6 +688,7 @@ _parse_export_all_declaration :: proc(
 	p: ^Parser,
 	start: u32,
 	decorators: []^ast.Decorator,
+	export_kind: ast.Import_Or_Export_Kind,
 ) -> ^ast.Export_All_Declaration {
 	if len(decorators) > 0 {
 		_ = error_at(
@@ -588,6 +720,7 @@ _parse_export_all_declaration :: proc(
 	}
 	node := alloc_node(p, ast.Export_All_Declaration{
 		span        = span,
+		export_kind = export_kind,
 		exported    = exported,
 		source      = src,
 		with_clause = wc,
@@ -601,6 +734,7 @@ _parse_export_named_or_from_declaration :: proc(
 	p: ^Parser,
 	start: u32,
 	decorators: []^ast.Decorator,
+	decl_export_kind: ast.Import_Or_Export_Kind,
 ) -> ast.Stmt {
 	if len(decorators) > 0 {
 		_ = error_at(
@@ -619,9 +753,45 @@ _parse_export_named_or_from_declaration :: proc(
 	small_buf_init(&specs)
 	local_tok_kinds: Small_Buf(lexer.Token_Kind, 4) = ---
 	small_buf_init(&local_tok_kinds)
+	ts := is_ts(p)
 
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		spec_start := cur_start(p)
+		spec_export_kind := ast.Import_Or_Export_Kind.Value
+
+		// 4-way TypeScript per-specifier `type` disambiguation in `export { ... }`:
+		//   1. `{ type }`         -> value specifier `type`
+		//   2. `{ type as X }`    -> value specifier `type` aliased as `X`
+		//   3. `{ type X }` / `{ type X as Y }` / `{ type "str" as Y }` -> type-only specifier
+		//   4. `{ type as as X }` -> type-only specifier `as` aliased as `X`
+		if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
+			next := peek_token(p)
+			is_type_mod := false
+			if next.kind == .As {
+				cp := checkpoint(p)
+				bump_any(p) // consume `type`
+				bump_any(p) // consume first `as`
+				if at(p, .As) {
+					is_type_mod = true
+				}
+				rewind(p, cp)
+			} else if next.kind == .Str || lexer.kind_is_identifier_name(next.kind) {
+				is_type_mod = true
+			}
+			if is_type_mod {
+				if decl_export_kind == .Type {
+					_ = error_at(
+						p,
+						diag.DIAG_T_INVALID_IMPORT_EXPORT,
+						lexer.token_span(p.cur_tok),
+						"duplicate_type_modifier_in_export",
+					)
+				}
+				spec_export_kind = .Type
+				bump_any(p) // consume `type`
+			}
+		}
+
 		local_kind := cur_kind(p)
 		local := parse_module_export_name(p, true)
 
@@ -637,9 +807,10 @@ _parse_export_named_or_from_declaration :: proc(
 			_module_export_name_span_local(exported),
 		)
 		spec := alloc_node(p, ast.Export_Specifier{
-			span     = span,
-			local    = local,
-			exported = exported,
+			span        = span,
+			export_kind = spec_export_kind,
+			local       = local,
+			exported    = exported,
 		}, .Export_Specifier)
 		small_buf_push(&specs, spec, p.alloc)
 		small_buf_push(&local_tok_kinds, local_kind, p.alloc)
@@ -653,7 +824,7 @@ _parse_export_named_or_from_declaration :: proc(
 	spec_slice := small_buf_finish(p, &specs)
 	tok_kinds := small_buf_slice(&local_tok_kinds)
 
-	// Re-export: `export { ... } from "mod" [with_clause];`
+	// Re-export: `export [type] { ... } from "mod" [with_clause];`
 	if at(p, .From) {
 		if lexer.token_is_escaped(p.cur_tok) {
 			_ = error_at(p, diag.DIAG_P_ESCAPED_KEYWORD, lexer.token_span(p.cur_tok), "escaped_from_keyword")
@@ -674,6 +845,7 @@ _parse_export_named_or_from_declaration :: proc(
 		}
 		node := alloc_node(p, ast.Export_From_Declaration{
 			span        = span,
+			export_kind = decl_export_kind,
 			specifiers  = spec_slice,
 			source      = src,
 			with_clause = wc,
@@ -682,7 +854,7 @@ _parse_export_named_or_from_declaration :: proc(
 		return node
 	}
 
-	// Local export: `export { ... };`
+	// Local export: `export [type] { ... };`
 	// String local names and reserved keywords are forbidden without `from`;
 	// convert valid local Ident_Name nodes into Ident_Ref for downstream semantic resolution.
 	for spec, i in spec_slice {
@@ -728,8 +900,9 @@ _parse_export_named_or_from_declaration :: proc(
 		}
 	}
 	node := alloc_node(p, ast.Export_Named_Declaration{
-		span       = span,
-		specifiers = spec_slice,
+		span        = span,
+		export_kind = decl_export_kind,
+		specifiers  = spec_slice,
 	}, .Export_Named_Declaration)
 	visit_export_named_declaration(&p.module_builder, p, node)
 	return node

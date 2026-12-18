@@ -186,7 +186,7 @@ sync_statement :: proc(p: ^Parser) -> bool {
 			return true
 		}
 		advance(p)
-		if lexer.token_is_on_new_line(p.cur_tok) && _is_statement_sync_keyword(p.cur_tok.kind) {
+		if lexer.token_is_on_new_line(p.cur_tok) && _is_statement_sync_keyword(p.cur_tok.kind, is_ts(p)) {
 			return true
 		}
 	}
@@ -245,6 +245,24 @@ make_invalid_binding :: proc(p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Bi
 		span       = _clamp_span(p, span),
 		diag_index = diag_idx,
 	}, .Invalid_Binding)
+}
+
+// Allocate an Invalid_Ts_Type recovery placeholder (or reuse shared sentinel during Fail_Fast unwind).
+@(require_results)
+make_invalid_ts_type :: proc(p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Ts_Type {
+	if p.fatal_error_set && p.opts.recovery_mode == .Fail_Fast {
+		if p.shared_invalid_ts_type == nil {
+			p.shared_invalid_ts_type = alloc_node(p, ast.Invalid_Ts_Type{
+				span       = _clamp_span(p, span),
+				diag_index = diag_idx,
+			}, .Invalid_Ts_Type)
+		}
+		return p.shared_invalid_ts_type
+	}
+	return alloc_node(p, ast.Invalid_Ts_Type{
+		span       = _clamp_span(p, span),
+		diag_index = diag_idx,
+	}, .Invalid_Ts_Type)
 }
 
 // Flush unconsumed cover initialized names and goal-dependent deferred diagnostics at end of parse.
@@ -329,7 +347,7 @@ _check_merge_conflict_marker :: proc(p: ^Parser) -> bool {
 }
 
 @(private = "file", require_results)
-_is_statement_sync_keyword :: proc "contextless" (k: lexer.Token_Kind) -> bool {
+_is_statement_sync_keyword :: proc "contextless" (k: lexer.Token_Kind, ts: bool) -> bool {
 	#partial switch k {
 	case .Break,
 	     .Class,
@@ -351,6 +369,14 @@ _is_statement_sync_keyword :: proc "contextless" (k: lexer.Token_Kind) -> bool {
 	     .While,
 	     .With:
 		return true
+	case .Declare,
+	     .Interface,
+	     .Type,
+	     .Enum,
+	     .Namespace,
+	     .Module,
+	     .Abstract:
+		return ts
 	}
 	return false
 }

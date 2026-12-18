@@ -108,6 +108,16 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 				return parse_assignment_after_binary(p, lhs, start, false)
 			}
 
+			if next.kind == .L_Angle && is_ts(p) {
+				cp := checkpoint(p)
+				arrow_pure := take_no_side_effects_comment(p)
+				bump_any(p) // consume `async`
+				if arrow, ok := try_parse_generic_arrow_function(p, start, true, arrow_pure); ok {
+					return arrow
+				}
+				rewind(p, cp)
+			}
+
 			if lexer.kind_is_identifier(next.kind) || next.kind == .Await || next.kind == .Yield {
 				cp := checkpoint(p)
 				pure := take_no_side_effects_comment(p)
@@ -131,6 +141,17 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 				}
 				rewind(p, cp)
 			}
+		}
+	}
+
+	// TypeScript generic arrow function `<T>(...) => ...` (takes precedence over `<T>expr` type assertion).
+	if intrinsics.unlikely(at(p, .L_Angle)) && is_ts(p) {
+		nse_start, nse_end, has_nse := peek_no_side_effects_comment(p)
+		if arrow, ok := try_parse_generic_arrow_function(p, start, false, has_nse); ok {
+			if intrinsics.unlikely(has_nse) {
+				lexer.trivia_mark_no_side_effects_comments_applied(&p.lex.trivia, nse_start, nse_end)
+			}
+			return arrow
 		}
 	}
 
@@ -180,6 +201,17 @@ parse_assignment_after_binary :: proc(
 
 	// Assignment operators (`=`, `+=`, `-=`, ..., `??=`).
 	if op, is_assign := token_to_assignment_op(cur_kind(p)); is_assign {
+		if !lhs_parenthesized {
+			#partial switch _ in lhs {
+			case ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion:
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_ASSIGN_TARGET,
+					ast.expr_span(lhs),
+					"invalid_assign_target",
+				)
+			}
+		}
 		if op != .Assign {
 			#partial switch _ in lhs {
 			case ^ast.Array_Expr, ^ast.Object_Expr:
@@ -284,7 +316,8 @@ parse_binary_expression_or_higher :: proc(
 	lhs := parse_unary_expression_or_higher(p)
 	k := cur_kind(p)
 	prec := token_precedence(k)
-	if (prec == .Lowest || (prec <= min_prec && k != .Star2)) && k != .R_Angle {
+	if (prec == .Lowest || (prec <= min_prec && k != .Star2)) && k != .R_Angle &&
+		!(is_ts(p) && (k == .As || k == .Satisfies)) {
 		return lhs
 	}
 	lhs_paren := _is_expr_parenthesized(lhs, start)
@@ -306,6 +339,35 @@ parse_binary_expression_rest :: proc(
 		kind := cur_kind(p)
 		if kind == .R_Angle {
 			kind = re_lex_right_angle(p)
+		}
+
+		// TypeScript `expr as Type` and `expr satisfies Type` at Precedence.Compare (same line).
+		if is_ts(p) && (kind == .As || kind == .Satisfies) {
+			if lexer.token_is_on_new_line(p.cur_tok) || lexer.token_is_escaped(p.cur_tok) {
+				break
+			}
+			if syntax.Precedence.Compare <= min_prec {
+				break
+			}
+			is_as := kind == .As
+			bump_any(p) // consume `as` or `satisfies`
+			ty := parse_ts_type(p)
+			node_span := span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), ast.ts_type_span(ty))
+			if is_as {
+				lhs = alloc_node(p, ast.Ts_As_Expr{
+					span            = node_span,
+					expression      = lhs,
+					type_annotation = ty,
+				}, .Ts_As_Expr)
+			} else {
+				lhs = alloc_node(p, ast.Ts_Satisfies_Expr{
+					span            = node_span,
+					expression      = lhs,
+					type_annotation = ty,
+				}, .Ts_Satisfies_Expr)
+			}
+			lhs_paren = false
+			continue
 		}
 
 		prec := token_precedence(kind)
@@ -339,14 +401,24 @@ parse_binary_expression_rest :: proc(
 			}
 		}
 
-		// Exponentiation unary LHS restriction (`-a ** b` and `await a ** b` require parens).
+		// Exponentiation unary LHS restriction (`-a ** b`, `await a ** b`, `<T>a ** b`, `-a as T ** b` require parens).
 		if kind == .Star2 && !lhs_paren {
-			#partial switch _ in lhs {
-			case ^ast.Unary_Expr, ^ast.Await_Expr:
+			operand := lhs
+			for {
+				#partial switch e in operand {
+				case ^ast.Ts_As_Expr:
+					if e != nil { operand = e.expression; continue }
+				case ^ast.Ts_Satisfies_Expr:
+					if e != nil { operand = e.expression; continue }
+				}
+				break
+			}
+			#partial switch _ in operand {
+			case ^ast.Unary_Expr, ^ast.Await_Expr, ^ast.Ts_Type_Assertion:
 				_ = error_at(
 					p,
 					diag.DIAG_P_UNARY_EXPONENTIATION,
-					ast.expr_span(lhs),
+					ast.expr_span(operand),
 					"unary_exponentiation",
 					hint = "wrap_base_in_parentheses",
 				)
@@ -423,6 +495,14 @@ parse_binary_expression_rest :: proc(
 parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 	start := cur_start(p)
 	k := cur_kind(p)
+
+	if intrinsics.unlikely(k == .L_Angle) && is_ts(p) && !is_jsx(p) {
+		if !enter_depth(p) {
+			return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+		}
+		defer exit_depth(p)
+		return parse_ts_type_assertion(p)
+	}
 
 	if un_op, is_un := token_to_unary_op(k); is_un {
 		if !enter_depth(p) {
@@ -616,7 +696,8 @@ parse_lhs_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 
 	lhs := parse_primary_expression(p)
 	k := cur_kind(p)
-	if k != .Dot && k != .L_Brack && k != .L_Paren && k != .Question_Dot && k != .No_Sub_Template && k != .Template_Head {
+	if k != .Dot && k != .L_Brack && k != .L_Paren && k != .Question_Dot && k != .No_Sub_Template && k != .Template_Head &&
+		!(is_ts(p) && (k == .Bang || k == .L_Angle || k == .Shift_Left)) {
 		if _, is_super := lhs.(^ast.Super_Expr); !is_super {
 			return lhs
 		}
@@ -830,6 +911,59 @@ parse_lhs_expression_rest :: proc(
 					},
 					.Static_Member_Expr,
 				)
+			} else if is_ts(p) && (at(p, .L_Angle) || at(p, .Shift_Left)) {
+				type_args := try_parse_type_arguments_in_expression(p)
+				if type_args != nil && at(p, .L_Paren) {
+					call_pure := leading_pure || take_pure_comment(p)
+					leading_pure = false
+					args := parse_call_arguments(p)
+					lhs = alloc_node(
+						p,
+						ast.Call_Expr{
+							span           = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), type_args.span),
+							optional       = true,
+							pure           = call_pure,
+							callee         = lhs,
+							type_arguments = type_args,
+							arguments      = args,
+						},
+						.Call_Expr,
+					)
+				} else if type_args != nil && (at(p, .No_Sub_Template) || at(p, .Template_Head)) {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_OPTIONAL_CHAIN,
+						lexer.token_span(p.cur_tok),
+						"tagged_template_in_optional_chain",
+					)
+					lhs = _finish_optional_chain(p, lhs, true)
+					in_optional = false
+					quasi := parse_template_literal(p, true)
+					lhs = alloc_node(
+						p,
+						ast.Tagged_Template_Expr{
+							span           = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), type_args.span, quasi.span),
+							tag            = lhs,
+							type_arguments = type_args,
+							quasi          = quasi,
+						},
+						.Tagged_Template_Expr,
+					)
+				} else {
+					err_span := lexer.token_span(p.cur_tok)
+					_ = _fail_or_error(
+						p,
+						diag.Diagnostic{
+							span     = err_span,
+							code     = diag.DIAG_P_EXPECTED_TOKEN,
+							severity = .Error,
+							tag      = "expected_optional_chain_member",
+							expected = "identifier or (",
+							found    = token_display_name(p, p.cur_tok),
+						},
+					)
+					return _finish_optional_chain(p, lhs, in_optional)
+				}
 			} else {
 				err_span := lexer.token_span(p.cur_tok)
 				_ = _fail_or_error(
@@ -867,6 +1001,78 @@ parse_lhs_expression_rest :: proc(
 				},
 				.Tagged_Template_Expr,
 			)
+
+		case .Bang:
+			if !is_ts(p) || lexer.token_is_on_new_line(p.cur_tok) {
+				return _finish_optional_chain(p, lhs, in_optional)
+			}
+			bump_any(p) // consume `!`
+			lhs = alloc_node(
+				p,
+				ast.Ts_Non_Null_Expr{
+					span       = enclose_span(end_span(p, lhs_start), ast.expr_span(lhs)),
+					expression = lhs,
+				},
+				.Ts_Non_Null_Expr,
+			)
+
+		case .L_Angle, .Shift_Left:
+			if !is_ts(p) {
+				return _finish_optional_chain(p, lhs, in_optional)
+			}
+			type_args := try_parse_type_arguments_in_expression(p)
+			if type_args == nil {
+				return _finish_optional_chain(p, lhs, in_optional)
+			}
+			if at(p, .L_Paren) {
+				call_pure := leading_pure || take_pure_comment(p)
+				leading_pure = false
+				args := parse_call_arguments(p)
+				lhs = alloc_node(
+					p,
+					ast.Call_Expr{
+						span           = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), type_args.span),
+						optional       = false,
+						pure           = call_pure,
+						callee         = lhs,
+						type_arguments = type_args,
+						arguments      = args,
+					},
+					.Call_Expr,
+				)
+			} else if at(p, .No_Sub_Template) || at(p, .Template_Head) {
+				if in_optional {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_OPTIONAL_CHAIN,
+						lexer.token_span(p.cur_tok),
+						"tagged_template_in_optional_chain",
+					)
+					lhs = _finish_optional_chain(p, lhs, true)
+					in_optional = false
+				}
+				quasi := parse_template_literal(p, true)
+				lhs = alloc_node(
+					p,
+					ast.Tagged_Template_Expr{
+						span           = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), type_args.span, quasi.span),
+						tag            = lhs,
+						type_arguments = type_args,
+						quasi          = quasi,
+					},
+					.Tagged_Template_Expr,
+				)
+			} else {
+				lhs = alloc_node(
+					p,
+					ast.Ts_Instantiation_Expr{
+						span           = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), type_args.span),
+						expression     = lhs,
+						type_arguments = type_args,
+					},
+					.Ts_Instantiation_Expr,
+				)
+			}
 
 		case:
 			return _finish_optional_chain(p, lhs, in_optional)
@@ -1734,6 +1940,7 @@ _parse_new_or_new_target :: proc(p: ^Parser, start: u32, pure: bool) -> ast.Expr
 		return make_invalid_expr(p, end_span(p, start), idx)
 	}
 
+	callee_start := cur_start(p)
 	callee, has_unparen_import := _parse_new_callee(p)
 	if has_unparen_import {
 		_ = error_at(
@@ -1753,18 +1960,28 @@ _parse_new_or_new_target :: proc(p: ^Parser, start: u32, pure: bool) -> ast.Expr
 		)
 	}
 
+	type_args: ^ast.Ts_Type_Parameter_Instantiation
+	if is_ts(p) {
+		callee, type_args = split_unparenthesized_instantiation(callee, callee_start)
+	}
+
 	args: []ast.Argument = nil
 	if !has_fatal_error(p) && at(p, .L_Paren) {
 		args = parse_call_arguments(p)
 	}
 
+	new_span := span_enclosing(end_span(p, start), ast.expr_span(callee))
+	if type_args != nil {
+		new_span = enclose_span(new_span, type_args.span)
+	}
 	return alloc_node(
 		p,
 		ast.New_Expr{
-			span      = span_enclosing(end_span(p, start), ast.expr_span(callee)),
-			pure      = pure,
-			callee    = callee,
-			arguments = args,
+			span           = new_span,
+			pure           = pure,
+			callee         = callee,
+			type_arguments = type_args,
+			arguments      = args,
 		},
 		.New_Expr,
 	)
@@ -1879,6 +2096,52 @@ _parse_new_callee :: proc(p: ^Parser) -> (callee: ast.Expr, has_unparen_import: 
 			)
 			lhs = parse_lhs_expression_rest(p, lhs, start, false, false)
 			return lhs, has_unparen_import
+
+		case .Bang:
+			if !is_ts(p) || lexer.token_is_on_new_line(p.cur_tok) {
+				return lhs, has_unparen_import
+			}
+			bump_any(p)
+			lhs = alloc_node(
+				p,
+				ast.Ts_Non_Null_Expr{
+					span       = enclose_span(end_span(p, start), ast.expr_span(lhs)),
+					expression = lhs,
+				},
+				.Ts_Non_Null_Expr,
+			)
+
+		case .L_Angle, .Shift_Left:
+			if !is_ts(p) {
+				return lhs, has_unparen_import
+			}
+			type_args := try_parse_type_arguments_in_expression(p)
+			if type_args == nil {
+				return lhs, has_unparen_import
+			}
+			if at(p, .No_Sub_Template) || at(p, .Template_Head) {
+				quasi := parse_template_literal(p, true)
+				lhs = alloc_node(
+					p,
+					ast.Tagged_Template_Expr{
+						span           = span_enclosing(end_span(p, start), ast.expr_span(lhs), type_args.span, quasi.span),
+						tag            = lhs,
+						type_arguments = type_args,
+						quasi          = quasi,
+					},
+					.Tagged_Template_Expr,
+				)
+			} else {
+				lhs = alloc_node(
+					p,
+					ast.Ts_Instantiation_Expr{
+						span           = span_enclosing(end_span(p, start), ast.expr_span(lhs), type_args.span),
+						expression     = lhs,
+						type_arguments = type_args,
+					},
+					.Ts_Instantiation_Expr,
+				)
+			}
 
 		case:
 			return lhs, has_unparen_import

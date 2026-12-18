@@ -7,6 +7,7 @@ import "core:mem"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:lexer"
+import sp "mimir:span"
 import "mimir:syntax"
 
 // Stack-backed list buffer for common short AST lists (<= N items: zero intermediate arena growth
@@ -101,7 +102,19 @@ alloc_node :: #force_inline proc(p: ^Parser, val: $T, kind: ast.Ast_Kind) -> ^T 
 			T == ast.Switch_Stmt ||
 			T == ast.Catch_Clause ||
 			T == ast.Function_Node ||
-			T == ast.Static_Block {
+			T == ast.Static_Block ||
+			T == ast.Ts_Enum_Declaration ||
+			T == ast.Ts_Enum_Body ||
+			T == ast.Ts_Type_Alias_Declaration ||
+			T == ast.Ts_Interface_Declaration ||
+			T == ast.Ts_Module_Declaration ||
+			T == ast.Ts_Call_Signature_Declaration ||
+			T == ast.Ts_Method_Signature ||
+			T == ast.Ts_Construct_Signature_Declaration ||
+			T == ast.Ts_Conditional_Type ||
+			T == ast.Ts_Constructor_Type ||
+			T == ast.Ts_Function_Type ||
+			T == ast.Ts_Mapped_Type {
 			node.scope_id = syntax.SCOPE_ID_NONE
 		} else when T == ast.Class_Node {
 			node.scope_id = syntax.SCOPE_ID_NONE
@@ -287,4 +300,123 @@ member_to_chain_elem :: proc "contextless" (m: ast.Member_Expr) -> ast.Chain_Ele
 @(require_results)
 decl_to_stmt :: #force_inline proc "contextless" (d: ast.Decl) -> ast.Stmt {
 	return ast.decl_to_stmt(d)
+}
+
+@(require_results)
+ts_type_name_span :: proc "contextless" (n: ast.Ts_Type_Name) -> sp.Span {
+	switch v in n {
+	case ^ast.Ident_Ref:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Ts_Qualified_Name:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.This_Expr:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
+}
+
+@(require_results)
+ts_type_query_expr_name_span :: proc "contextless" (n: ast.Ts_Type_Query_Expr_Name) -> sp.Span {
+	switch v in n {
+	case ^ast.Ident_Ref:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Ts_Qualified_Name:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.This_Expr:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Ts_Import_Type:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
+}
+
+@(require_results)
+ts_import_type_qualifier_span :: proc "contextless" (q: ast.Ts_Import_Type_Qualifier) -> sp.Span {
+	switch v in q {
+	case ^ast.Ident_Name:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Ts_Import_Type_Qualified_Name:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
+}
+
+@(require_results)
+ts_type_predicate_name_span :: proc "contextless" (n: ast.Ts_Type_Predicate_Name) -> sp.Span {
+	switch v in n {
+	case ^ast.Ident_Name:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Ts_This_Type:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
+}
+
+@(require_results)
+ts_literal_span :: proc "contextless" (l: ast.Ts_Literal) -> sp.Span {
+	switch v in l {
+	case ^ast.Boolean_Literal:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Numeric_Literal:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.BigInt_Literal:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.String_Literal:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Template_Literal:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Unary_Expr:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
+}
+
+@(require_results)
+ts_enum_member_name_span :: proc "contextless" (n: ast.Ts_Enum_Member_Name) -> sp.Span {
+	switch v in n {
+	case ^ast.Ident_Name:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.String_Literal:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Template_Literal:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
+}
+
+@(require_results)
+ts_module_decl_name_span :: proc "contextless" (n: ast.Ts_Module_Decl_Name) -> sp.Span {
+	switch v in n {
+	case ^ast.Binding_Ident:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.String_Literal:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Ident_Name:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
+}
+
+@(require_results)
+ts_module_decl_body_span :: proc "contextless" (b: ast.Ts_Module_Decl_Body) -> sp.Span {
+	switch v in b {
+	case ^ast.Ts_Module_Declaration:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Ts_Module_Block:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
+}
+
+@(require_results)
+ts_module_ref_span :: proc "contextless" (r: ast.Ts_Module_Ref) -> sp.Span {
+	switch v in r {
+	case ^ast.Ident_Ref:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Ts_Qualified_Name:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^ast.Ts_External_Module_Reference:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
 }

@@ -14,7 +14,8 @@ parse_class_declaration :: proc(
 	start: u32,
 	decorators: []^ast.Decorator,
 ) -> ^ast.Class_Node {
-	return _parse_class(p, start, .Declaration, decorators, false)
+	empty := modifiers_empty()
+	return _parse_class(p, start, .Declaration, &empty, decorators, false)
 }
 
 // Parse a class declaration whose name is optional (used by `export default class {}`).
@@ -24,7 +25,20 @@ parse_class_declaration_opt_name :: proc(
 	start: u32,
 	decorators: []^ast.Decorator,
 ) -> ^ast.Class_Node {
-	return _parse_class(p, start, .Declaration, decorators, true)
+	empty := modifiers_empty()
+	return _parse_class(p, start, .Declaration, &empty, decorators, true)
+}
+
+// Parse a TypeScript class declaration with parsed modifiers (`abstract`, `declare`).
+@(require_results)
+parse_class_declaration_with_modifiers :: proc(
+	p: ^Parser,
+	start: u32,
+	mods: ^Modifiers,
+	decorators: []^ast.Decorator,
+	allow_unnamed: bool,
+) -> ^ast.Class_Node {
+	return _parse_class(p, start, .Declaration, mods, decorators, allow_unnamed)
 }
 
 // Parse a class expression (name optional).
@@ -34,7 +48,8 @@ parse_class_expression :: proc(
 	start: u32,
 	decorators: []^ast.Decorator,
 ) -> ^ast.Class_Node {
-	return _parse_class(p, start, .Expression, decorators, true)
+	empty := modifiers_empty()
+	return _parse_class(p, start, .Expression, &empty, decorators, true)
 }
 
 // --- Internal Class Implementation ---
@@ -44,6 +59,7 @@ _parse_class :: proc(
 	p: ^Parser,
 	start: u32,
 	kind: ast.Class_Kind,
+	mods: ^Modifiers,
 	decorators: []^ast.Decorator,
 	allow_unnamed: bool,
 ) -> ^ast.Class_Node {
@@ -64,11 +80,17 @@ _parse_class :: proc(
 	}
 	defer exit_depth(p)
 
+	ts := is_ts(p)
+	if ts {
+		verify_modifiers(p, mods, {.Declare, .Abstract}, "invalid_class_modifier")
+	}
+
 	_ = expect(p, .Class)
 
 	// Optional or required class identifier.
 	name: ^ast.Binding_Ident
-	if !at(p, .Extends) && !at(p, .L_Curly) {
+	at_class_clause := at(p, .Extends) || at(p, .L_Curly) || (ts && (at(p, .Implements) || at(p, .L_Angle)))
+	if !at_class_clause {
 		if is_binding_identifier(p, cur_kind(p)) || lexer.kind_is_identifier_name(cur_kind(p)) {
 			name = parse_binding_identifier(p)
 		} else if !allow_unnamed {
@@ -92,25 +114,85 @@ _parse_class :: proc(
 		)
 	}
 
-	// Optional `extends` heritage clause (single LeftHandSideExpression).
+	type_params: ^ast.Ts_Type_Parameter_Declaration
+	if ts {
+		type_params = parse_ts_type_parameters(p, true, true)
+	}
+
+	// Optional `extends` and TS `implements` heritage clauses.
 	super_class: ast.Expr
-	if eat(p, .Extends) {
-		super_class = parse_lhs_expression_or_higher(p)
-		if at(p, .Comma) {
-			_ = error_at(
-				p,
-				diag.DIAG_P_INVALID_CLASS_ELEMENT,
-				lexer.token_span(p.cur_tok),
-				"multiple_class_extends",
-				hint = "class_can_only_extend_one_base",
-			)
-			for eat(p, .Comma) && !has_fatal_error(p) {
-				_ = parse_lhs_expression_or_higher(p)
+	super_type_args: ^ast.Ts_Type_Parameter_Instantiation
+	implements: []^ast.Ts_Class_Implements
+
+	if !ts {
+		if eat(p, .Extends) {
+			super_class = parse_lhs_expression_or_higher(p)
+			if at(p, .Comma) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_INVALID_CLASS_ELEMENT,
+					lexer.token_span(p.cur_tok),
+					"multiple_class_extends",
+					hint = "class_can_only_extend_one_base",
+				)
+				for eat(p, .Comma) && !has_fatal_error(p) {
+					_ = parse_lhs_expression_or_higher(p)
+				}
+			}
+		}
+	} else {
+		has_extends := false
+		has_implements := false
+		for !has_fatal_error(p) {
+			if eat(p, .Extends) {
+				if has_extends {
+					_ = error_at(p, diag.DIAG_P_INVALID_CLASS_ELEMENT, sp.from_bounds(p.prev_token_end - 7, p.prev_token_end), "duplicate_extends_clause")
+				}
+				if has_implements {
+					_ = error_at(p, diag.DIAG_T_INVALID_INTERFACE, sp.from_bounds(p.prev_token_end - 7, p.prev_token_end), "extends_must_precede_implements")
+				}
+				has_extends = true
+				super_start := cur_start(p)
+				sc := parse_lhs_expression_or_higher(p)
+				super_class, super_type_args = split_unparenthesized_instantiation(sc, super_start)
+				if super_type_args == nil && !has_fatal_error(p) {
+					super_type_args = parse_ts_type_arguments(p)
+				}
+				if at(p, .Comma) {
+					_ = error_at(
+						p,
+						diag.DIAG_P_INVALID_CLASS_ELEMENT,
+						lexer.token_span(p.cur_tok),
+						"multiple_class_extends",
+						hint = "class_can_only_extend_one_base",
+					)
+					for eat(p, .Comma) && !has_fatal_error(p) {
+						_ = parse_lhs_expression_or_higher(p)
+					}
+				}
+			} else if at(p, .Implements) {
+				if has_implements {
+					_ = error_at(p, diag.DIAG_T_INVALID_INTERFACE, lexer.token_span(p.cur_tok), "duplicate_implements_clause")
+				}
+				has_implements = true
+				implements = parse_ts_implements_clause(p)
+			} else {
+				break
 			}
 		}
 	}
 
-	body := _parse_class_body(p)
+	is_abstract := modifiers_contains(mods, .Abstract)
+	is_declare := modifiers_contains(mods, .Declare)
+	body := _parse_class_body(p, is_abstract)
+
+	class_flags: ast.Class_Flags
+	if is_abstract {
+		class_flags += {.Abstract}
+	}
+	if is_declare {
+		class_flags += {.Declare}
+	}
 
 	span := enclose_span(end_span(p, class_start), body.span)
 	for dec in decorators {
@@ -121,21 +203,51 @@ _parse_class :: proc(
 	if name != nil {
 		span = enclose_span(span, name.span)
 	}
+	if type_params != nil {
+		span = enclose_span(span, type_params.span)
+	}
 	if super_class != nil {
 		span = enclose_span(span, ast.expr_span(super_class))
 	}
+	if super_type_args != nil {
+		span = enclose_span(span, super_type_args.span)
+	}
+	for impl in implements {
+		if impl != nil {
+			span = enclose_span(span, impl.span)
+		}
+	}
 	return alloc_node(p, ast.Class_Node{
-		span        = span,
-		kind        = kind,
-		decorators  = decorators,
-		name        = name,
-		super_class = super_class,
-		body        = body,
+		span                 = span,
+		kind                 = kind,
+		flags                = class_flags,
+		decorators           = decorators,
+		name                 = name,
+		type_parameters      = type_params,
+		super_class          = super_class,
+		super_type_arguments = super_type_args,
+		implements           = implements,
+		body                 = body,
 	}, .Class_Node)
 }
 
+// Split an unparenthesized `Base<T>` instantiation expression into `(Base, <T>)` for `extends` and `new`.
+@(require_results)
+split_unparenthesized_instantiation :: proc "contextless" (
+	expr: ast.Expr,
+	expr_start: u32,
+) -> (
+	base: ast.Expr,
+	type_args: ^ast.Ts_Type_Parameter_Instantiation,
+) {
+	if inst, ok := expr.(^ast.Ts_Instantiation_Expr); ok && inst != nil && inst.span.start == expr_start {
+		return inst.expression, inst.type_arguments
+	}
+	return expr, nil
+}
+
 @(private = "file", require_results)
-_parse_class_body :: proc(p: ^Parser) -> ^ast.Class_Body {
+_parse_class_body :: proc(p: ^Parser, class_is_abstract: bool) -> ^ast.Class_Body {
 	body_start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if !expect(p, .L_Curly) {
@@ -158,7 +270,7 @@ _parse_class_body :: proc(p: ^Parser) -> ^ast.Class_Body {
 		before_kind := cur_kind(p)
 		before_diag_len := len(p.bag.items) if p.bag != nil else 0
 
-		elem, ok := _parse_class_element(p, &has_constructor)
+		elem, ok := _parse_class_element(p, class_is_abstract, &has_constructor)
 		if ok {
 			small_buf_push(&elements, elem, p.alloc)
 		}
@@ -196,6 +308,7 @@ _parse_class_body :: proc(p: ^Parser) -> ^ast.Class_Body {
 @(private = "file", require_results)
 _parse_class_element :: proc(
 	p: ^Parser,
+	class_is_abstract: bool,
 	has_constructor: ^bool,
 ) -> (
 	ast.Class_Element,
@@ -235,6 +348,10 @@ _parse_class_element :: proc(
 		}
 		bump_any(p)
 		return nil, false
+	}
+
+	if is_ts(p) {
+		return _parse_ts_class_element(p, elem_start, decorators, class_is_abstract, has_constructor)
 	}
 
 	// `static` modifier or `static { ... }` static initialization block.
@@ -446,6 +563,226 @@ _parse_class_element :: proc(
 		key        = key,
 		value      = init,
 	}, .Property_Definition), true
+}
+
+@(private = "file", require_results)
+_parse_ts_class_element :: proc(
+	p: ^Parser,
+	elem_start: u32,
+	decorators: []^ast.Decorator,
+	class_is_abstract: bool,
+	has_constructor: ^bool,
+) -> (
+	ast.Class_Element,
+	bool,
+) {
+	mods := parse_modifiers(p, false, true)
+
+	// `static { ... }` static initialization block.
+	if at(p, .Static) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .L_Curly {
+		if len(decorators) > 0 {
+			_ = error_at(
+				p,
+				diag.DIAG_P_INVALID_DECORATOR,
+				decorators[0].span if decorators[0] != nil else lexer.token_span(p.cur_tok),
+				"decorator_on_static_block",
+			)
+		}
+		if mods.kinds != {} {
+			verify_modifiers(p, &mods, {}, "modifier_on_static_block")
+		}
+		return _parse_static_block(p, elem_start), true
+	}
+
+	// Class index signature: `[static] [readonly] [key: string]: Value;`
+	if is_ts_index_signature(p) {
+		verify_modifiers(p, &mods, {.Static, .Readonly}, "invalid_index_signature_modifier")
+		if len(decorators) > 0 {
+			_ = error_at(p, diag.DIAG_P_INVALID_DECORATOR, decorators[0].span, "decorator_on_index_signature")
+		}
+		return parse_ts_index_signature(p, elem_start, &mods), true
+	}
+
+	is_static := modifiers_contains(&mods, .Static)
+	is_accessor := modifiers_contains(&mods, .Accessor)
+	is_async := modifiers_contains(&mods, .Async)
+	is_abstract := modifiers_contains(&mods, .Abstract)
+	is_declare := modifiers_contains(&mods, .Declare)
+	is_override := modifiers_contains(&mods, .Override)
+	is_readonly := modifiers_contains(&mods, .Readonly)
+	accessibility := modifiers_accessibility(&mods)
+
+	if is_abstract && !class_is_abstract {
+		if m, ok := modifiers_get(&mods, .Abstract); ok {
+			_ = error_at(p, diag.DIAG_T_ABSTRACT_IN_CONCRETE, modifier_span(m), "abstract_member_in_concrete_class")
+		}
+	}
+
+	is_generator := false
+	method_kind := ast.Method_Definition_Kind.Method
+	if !is_accessor {
+		if eat(p, .Star) {
+			is_generator = true
+		}
+		if !is_async && !is_generator && (at(p, .Get) || at(p, .Set)) && !lexer.token_is_escaped(p.cur_tok) {
+			next := peek_token(p)
+			if !_is_ts_class_modifier_terminator(next.kind) {
+				method_kind = .Get if at(p, .Get) else .Set
+				bump_any(p)
+			}
+		}
+	}
+
+	if !_can_start_class_key(cur_kind(p)) {
+		unexpected(p)
+		return nil, false
+	}
+
+	key: ast.Property_Key
+	computed := false
+	if at(p, .Private_Ident) {
+		key = parse_private_identifier(p)
+	} else {
+		key, computed = parse_property_key(p)
+	}
+
+	key_name, is_private, has_static_name := _class_key_static_name(key, computed)
+	key_span := ast.property_key_span(key)
+
+	is_optional := eat(p, .Question)
+	is_definite := false
+	if !is_optional && at(p, .Bang) && !lexer.token_is_on_new_line(p.cur_tok) {
+		is_definite = true
+		bump_any(p)
+	}
+
+	flags: ast.Class_Member_Flags
+	if is_static { flags += {.Static} }
+	if computed { flags += {.Computed} }
+	if is_optional { flags += {.Optional} }
+	if is_override { flags += {.Override} }
+	if is_abstract { flags += {.Abstract} }
+	if is_declare { flags += {.Declare} }
+	if is_readonly { flags += {.Readonly} }
+	if is_definite { flags += {.Definite} }
+
+	// 1. Auto-accessor property.
+	if is_accessor {
+		verify_modifiers(p, &mods, {.Public, .Private, .Protected, .Static, .Override, .Abstract, .Declare, .Accessor}, "invalid_accessor_modifier")
+		if has_static_name && key_name == "constructor" {
+			_ = error_at(p, diag.DIAG_P_INVALID_CLASS_ELEMENT, key_span, "accessor_named_constructor_forbidden")
+		}
+		if is_static && !is_private && has_static_name && key_name == "prototype" {
+			_ = error_at(p, diag.DIAG_P_INVALID_CLASS_ELEMENT, key_span, "static_prototype_forbidden")
+		}
+		type_ann := parse_ts_type_annotation(p)
+		init := _parse_class_field_initializer(p)
+		if init != nil && (is_abstract || is_declare || ctx_has_ambient(p.ctx)) {
+			_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, ast.expr_span(init), "initializer_in_abstract_or_ambient")
+		}
+		_ = asi(p)
+		span := enclose_span(end_span(p, elem_start), key_span)
+		span = _enclose_decorators(span, decorators)
+		if type_ann != nil { span = enclose_span(span, type_ann.span) }
+		if init != nil { span = enclose_span(span, ast.expr_span(init)) }
+		return alloc_node(p, ast.Accessor_Property{
+			span            = span,
+			flags           = flags,
+			accessibility   = accessibility,
+			decorators      = decorators,
+			key             = key,
+			type_annotation = type_ann,
+			value           = init,
+		}, .Accessor_Property), true
+	}
+
+	// 2. Method / Getter / Setter / Constructor.
+	if at(p, .L_Paren) || at(p, .L_Angle) || is_async || is_generator || method_kind == .Get || method_kind == .Set {
+		verify_modifiers(p, &mods, {.Public, .Private, .Protected, .Static, .Override, .Abstract, .Async}, "invalid_method_modifier")
+		if is_definite {
+			_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, key_span, "definite_on_method")
+		}
+		if is_private && has_static_name && key_name == "constructor" {
+			_ = error_at(p, diag.DIAG_P_INVALID_CLASS_ELEMENT, key_span, "private_constructor_forbidden")
+		}
+		if is_static && !is_private && has_static_name && key_name == "prototype" {
+			_ = error_at(p, diag.DIAG_P_INVALID_CLASS_ELEMENT, key_span, "static_prototype_forbidden")
+		}
+		is_ctor := !is_static && !computed && !is_private && has_static_name && key_name == "constructor"
+		if is_ctor {
+			if is_async || is_generator || method_kind == .Get || method_kind == .Set {
+				_ = error_at(p, diag.DIAG_P_INVALID_CLASS_ELEMENT, key_span, "invalid_constructor_modifier")
+			}
+			if len(decorators) > 0 {
+				_ = error_at(p, diag.DIAG_P_INVALID_DECORATOR, decorators[0].span if decorators[0] != nil else key_span, "decorator_on_constructor")
+			}
+			method_kind = .Constructor
+		}
+
+		fn := parse_method(p, is_async, is_generator, method_kind == .Get, method_kind == .Set, is_ctor, is_abstract, true)
+		if is_ctor && fn.body != nil {
+			if has_constructor^ {
+				_ = error_at(p, diag.DIAG_P_INVALID_CLASS_ELEMENT, key_span, "duplicate_constructor")
+			}
+			has_constructor^ = true
+		}
+
+		span := enclose_span(enclose_span(end_span(p, elem_start), key_span), fn.span)
+		span = _enclose_decorators(span, decorators)
+		return alloc_node(p, ast.Method_Definition{
+			span          = span,
+			kind          = method_kind,
+			accessibility = accessibility,
+			flags         = flags,
+			decorators    = decorators,
+			key           = key,
+			value         = fn,
+		}, .Method_Definition), true
+	}
+
+	// 3. Class field (Property_Definition).
+	verify_modifiers(p, &mods, {.Public, .Private, .Protected, .Static, .Readonly, .Override, .Abstract, .Declare}, "invalid_property_modifier")
+	if has_static_name && key_name == "constructor" {
+		_ = error_at(p, diag.DIAG_P_INVALID_CLASS_ELEMENT, key_span, "field_named_constructor_forbidden")
+	}
+	if is_static && !is_private && has_static_name && key_name == "prototype" {
+		_ = error_at(p, diag.DIAG_P_INVALID_CLASS_ELEMENT, key_span, "static_prototype_forbidden")
+	}
+	type_ann := parse_ts_type_annotation(p)
+	init := _parse_class_field_initializer(p)
+	if init != nil && (is_abstract || is_declare || ctx_has_ambient(p.ctx)) {
+		_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, ast.expr_span(init), "initializer_in_abstract_or_ambient")
+	}
+	_ = asi(p)
+	span := enclose_span(end_span(p, elem_start), key_span)
+	span = _enclose_decorators(span, decorators)
+	if type_ann != nil { span = enclose_span(span, type_ann.span) }
+	if init != nil { span = enclose_span(span, ast.expr_span(init)) }
+	return alloc_node(p, ast.Property_Definition{
+		span            = span,
+		flags           = flags,
+		accessibility   = accessibility,
+		decorators      = decorators,
+		key             = key,
+		type_annotation = type_ann,
+		value           = init,
+	}, .Property_Definition), true
+}
+
+@(private = "file", require_results)
+_is_ts_class_modifier_terminator :: #force_inline proc "contextless" (k: lexer.Token_Kind) -> bool {
+	return(
+		k == .L_Paren ||
+		k == .L_Angle ||
+		k == .Colon ||
+		k == .Question ||
+		k == .Bang ||
+		k == .Eq ||
+		k == .Semicolon ||
+		k == .R_Curly ||
+		k == .Eof ||
+		k == .Host_Stop \
+	)
 }
 
 @(private = "file", require_results)

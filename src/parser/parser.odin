@@ -86,6 +86,10 @@ Parser :: struct {
 	shared_invalid_expr:    ^ast.Invalid_Expr,
 	shared_invalid_stmt:    ^ast.Invalid_Stmt,
 	shared_invalid_binding: ^ast.Invalid_Binding,
+	shared_invalid_ts_type: ^ast.Invalid_Ts_Type,
+	is_ts_flag:             bool,
+	is_dts_flag:            bool,
+	is_jsx_flag:            bool,
 }
 
 // Parse sf as a full ECMAScript/TypeScript Program into arena a, pushing diagnostics to bag.
@@ -371,6 +375,9 @@ _parser_init :: proc(
 		max_depth        = opts.max_recursion_depth if opts.max_recursion_depth > 0 else DEFAULT_MAX_RECURSION_DEPTH,
 		max_recoveries   = opts.max_recoveries if opts.max_recoveries > 0 else DEFAULT_MAX_RECOVERIES,
 		initial_diag_len = len(bag.items) if bag != nil else 0,
+		is_ts_flag       = source.descriptor_is_ts(desc),
+		is_dts_flag      = source.descriptor_is_dts(desc),
+		is_jsx_flag      = source.descriptor_is_jsx(desc),
 	}
 
 	state_init(&p.state, alloc)

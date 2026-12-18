@@ -26,6 +26,23 @@ Parser_Checkpoint :: struct {
 	fatal_error_set:            bool,
 }
 
+// --- Dialect predicates ---
+
+@(require_results)
+is_ts :: #force_inline proc "contextless" (p: ^Parser) -> bool {
+	return p.is_ts_flag
+}
+
+@(require_results)
+is_dts :: #force_inline proc "contextless" (p: ^Parser) -> bool {
+	return p.is_dts_flag
+}
+
+@(require_results)
+is_jsx :: #force_inline proc "contextless" (p: ^Parser) -> bool {
+	return p.is_jsx_flag
+}
+
 // --- Current token accessors ---
 
 @(require_results)
@@ -281,6 +298,43 @@ re_lex_right_angle :: proc(p: ^Parser) -> lexer.Token_Kind {
 	return p.cur_tok.kind
 }
 
+// Split `<`, `<<` (offset=2), or `<<=` (offset=3) into a single `.L_Angle` for TS generics.
+// Returns true iff p.cur_tok is now `.L_Angle`.
+@(require_results)
+re_lex_ts_l_angle :: proc(p: ^Parser) -> bool {
+	#partial switch p.cur_tok.kind {
+	case .L_Angle:
+		return true
+	case .Shift_Left:
+		p.cur_tok = lexer.re_lex_as_typescript_l_angle(&p.lex, 2)
+		return true
+	case .Shift_Left_Eq:
+		p.cur_tok = lexer.re_lex_as_typescript_l_angle(&p.lex, 3)
+		return true
+	}
+	return false
+}
+
+// Split `>`, `>>` (offset=2), `>>>`/`>>=` (offset=3), or `>>>=` (offset=4) into a single `.R_Angle`.
+// Returns true iff p.cur_tok is now `.R_Angle`.
+@(require_results)
+re_lex_ts_r_angle :: proc(p: ^Parser) -> bool {
+	#partial switch p.cur_tok.kind {
+	case .R_Angle:
+		return true
+	case .Shift_Right:
+		p.cur_tok = lexer.re_lex_as_typescript_r_angle(&p.lex, 2)
+		return true
+	case .Shift_Right3, .Shift_Right_Eq:
+		p.cur_tok = lexer.re_lex_as_typescript_r_angle(&p.lex, 3)
+		return true
+	case .Shift_Right3_Eq:
+		p.cur_tok = lexer.re_lex_as_typescript_r_angle(&p.lex, 4)
+		return true
+	}
+	return false
+}
+
 // --- Speculative lookahead & checkpoints ---
 
 // Capture a lightweight checkpoint of parser, lexer, diagnostics, and auxiliary state.
@@ -306,6 +360,7 @@ checkpoint :: proc "contextless" (p: ^Parser) -> Parser_Checkpoint {
 rewind :: proc(p: ^Parser, cp: Parser_Checkpoint) {
 	lexer.rewind(&p.lex, cp.lex_cp)
 	p.cur_tok = cp.cur_tok
+	lexer.rewrite_last_collected_token(&p.lex, p.cur_tok)
 	p.prev_token_end = cp.prev_token_end
 	if p.bag != nil {
 		diag.bag_rewind(p.bag, cp.diag_len)
