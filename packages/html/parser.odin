@@ -12,25 +12,68 @@ Open_Frame :: struct {
 	elem:       ^Element,
 	child_base: int,
 	child_ns:   Namespace,
+	known_tag:  Known_Tag,
+	bucket:     u8,
 }
 
 @(private = "file")
 Parser :: struct {
-	a:              ^arena.Arena,
-	alloc:          mem.Allocator,
-	src:            string,
-	source_id:      sp.Source_Id,
-	base_offset:    u32,
-	bag:            ^diag.Diag_Bag,
-	opts:           Parse_Options,
-	max_depth:      u32,
-	max_recoveries: u32,
-	recoveries:     u32,
-	next_id:        u32,
-	tok:            Tokenizer,
-	has_errors:     bool,
-	oom_hit:        bool,
-	seen_element:   bool,
+	a:                      ^arena.Arena,
+	alloc:                  mem.Allocator,
+	src:                    string,
+	source_id:              sp.Source_Id,
+	base_offset:            u32,
+	bag:                    ^diag.Diag_Bag,
+	opts:                   Parse_Options,
+	max_depth:              u32,
+	max_recoveries:         u32,
+	recoveries:             u32,
+	next_id:                u32,
+	tok:                    Tokenizer,
+	open_tag_buckets:       [128]u16,
+	has_errors:             bool,
+	oom_hit:                bool,
+	seen_element:           bool,
+	recovery_limit_emitted: bool,
+}
+
+@(private = "file", require_results)
+tag_hash_bucket :: #force_inline proc "contextless" (lower_tag: string) -> u8 #no_bounds_check {
+	h := u32(2166136261)
+	for i in 0 ..< len(lower_tag) {
+		h = (h ~ u32(lower_tag[i])) * 16777619
+	}
+	return u8(h & 127)
+}
+
+@(private = "file", require_results)
+push_open_frame :: #force_inline proc(
+	p: ^Parser,
+	stack: ^[dynamic]Open_Frame,
+	elem: ^Element,
+	child_base: int,
+	child_ns: Namespace,
+	known_tag: Known_Tag,
+) -> bool {
+	bucket := tag_hash_bucket(elem.lower_tag_name)
+	if _, perr := append(stack, Open_Frame{
+		elem       = elem,
+		child_base = child_base,
+		child_ns   = child_ns,
+		known_tag  = known_tag,
+		bucket     = bucket,
+	}); perr != .None {
+		parser_emit_oom(p)
+		return false
+	}
+	p.open_tag_buckets[bucket] += 1
+	return true
+}
+
+@(private = "file")
+pop_open_frame :: #force_inline proc(p: ^Parser, stack: ^[dynamic]Open_Frame) {
+	top := pop(stack)
+	p.open_tag_buckets[top.bucket] -= 1
 }
 
 @(private = "file", require_results)
@@ -89,6 +132,8 @@ parser_emit_error :: proc(
 		})
 		if err == nil {
 			labels = lbl
+		} else {
+			parser_emit_oom(p)
 		}
 	}
 
@@ -107,20 +152,21 @@ parser_emit_error :: proc(
 
 @(private = "file")
 parser_check_recovery :: proc(p: ^Parser, span: sp.Span) -> bool {
-	p.recoveries += 1
-	if p.recoveries > p.max_recoveries {
-		if p.recoveries == p.max_recoveries + 1 {
-			parser_emit_error(
-				p,
-				DIAG_M_HTML_RECOVERY_LIMIT,
-				span,
-				"html.recovery_limit",
-				"maximum HTML error recovery limit reached",
-			)
-		}
-		return false
+	if p.recoveries < p.max_recoveries {
+		p.recoveries += 1
+		return true
 	}
-	return true
+	if !p.recovery_limit_emitted {
+		p.recovery_limit_emitted = true
+		parser_emit_error(
+			p,
+			DIAG_M_HTML_RECOVERY_LIMIT,
+			span,
+			"html.recovery_limit",
+			"maximum HTML error recovery limit reached",
+		)
+	}
+	return false
 }
 
 @(private = "file")
@@ -143,7 +189,7 @@ finalize_frame_children :: proc(p: ^Parser, frame: ^Open_Frame, child_stage: ^[d
 		frame.elem.children = nil
 		return
 	}
-	cloned, err := arena.alloc_slice_clone(p.a, child_stage^[base:total])
+	cloned, err := arena.alloc_slice_clone_fast(p.a, child_stage^[base:total])
 	if err != nil {
 		parser_emit_oom(p)
 		frame.elem.children = nil
@@ -167,8 +213,9 @@ sync_tokenizer_cdata :: #force_inline proc "contextless" (p: ^Parser, stack: ^[d
 }
 
 // Parse an HTML Source_File into arena `a`, pushing diagnostics to `bag`.
-// Preserves exact host-coordinate byte spans via `sf.desc.base_offset`, skips UTF-8 BOM at offset 0,
-// enforces hard nesting ceiling (`MAX_HARD_DEPTH = 1024`), and never allocates from `context.allocator`.
+// Preserves exact host-coordinate byte spans via `sf.desc.base_offset`, skips UTF-8 BOM at offset 0
+// (when `base_offset == 0`), enforces hard nesting ceiling (`MAX_HARD_DEPTH = 1024`),
+// and never allocates from `context.allocator`.
 @(require_results)
 parse :: proc(
 	a: ^arena.Arena,
@@ -228,9 +275,9 @@ parse :: proc(
 		}
 	}
 
-	// Skip UTF-8 BOM at byte offset 0 while preserving exact host-coordinate offsets.
+	// Skip UTF-8 BOM at byte offset 0 only for whole-file parses (`base_offset == 0`).
 	start_pos := 0
-	if len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+	if base_offset == 0 && len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
 		start_pos = 3
 	}
 
@@ -264,7 +311,12 @@ parse :: proc(
 		strict_diagnostics = .Strict_Diagnostics in opts.dialects,
 	})
 
-	child_stage, cs_err := make([dynamic]Node, 0, 64, p.alloc)
+	init_child_cap := clamp(len(src) / 64, 64, 4096)
+	child_stage, cs_err := make([dynamic]Node, 0, init_child_cap, p.alloc)
+	if cs_err != .None && init_child_cap > 16 {
+		// Graceful fallback on tiny fixed-size arenas (e.g., 4 KiB OOM guard tests).
+		child_stage, cs_err = make([dynamic]Node, 0, 16, p.alloc)
+	}
 	if cs_err != .None {
 		parser_emit_oom(&p)
 		return Parse_Result{doc = nil, has_errors = true, oom_hit = true}
@@ -276,8 +328,9 @@ parse :: proc(
 		return Parse_Result{doc = nil, has_errors = true, oom_hit = true}
 	}
 
+	tok: Token
 	for {
-		tok := tokenizer_next(&p.tok)
+		tokenizer_next_into(&p.tok, &tok)
 		if p.tok.oom_hit {
 			p.oom_hit = true
 			p.has_errors = true
@@ -316,9 +369,8 @@ parse :: proc(
 					kind  = .Text,
 					flags = t_flags,
 				},
-				raw          = tok.raw,
-				value        = tok.data,
-				has_entities = tok.has_entities,
+				raw   = tok.raw,
+				value = tok.data,
 			})
 			if terr != nil {
 				parser_emit_oom(&p)
@@ -378,11 +430,16 @@ parse :: proc(
 			_ = append_child(&p, &child_stage, pnode)
 
 		case .Interpolation:
+			i_flags: Node_Flags
+			if tok.is_unclosed {
+				i_flags += {.Unclosed}
+			}
 			inode, ierr := arena.alloc_clone(a, Interpolation{
 				header = Node_Header{
-					span = tok.span,
-					id   = parser_next_id(&p),
-					kind = .Interpolation,
+					span  = tok.span,
+					id    = parser_next_id(&p),
+					kind  = .Interpolation,
+					flags = i_flags,
 				},
 				expr_span = tok.data_span,
 				expr      = tok.data,
@@ -438,6 +495,37 @@ parse :: proc(
 
 		case .Start_Tag:
 			p.seen_element = true
+			tok_tag := classify_known_tag(tok.lower_name)
+
+			// WHATWG §13.2.6.5: HTML breakout start tags inside foreign content (SVG/MathML)
+			// pop foreign elements back to an HTML/MathML integration point or HTML namespace.
+			if len(stack) > 0 && current_namespace(&stack) != .Html && is_foreign_breakout_start_tag(tok_tag, tok.attrs) {
+				for len(stack) > 0 && current_namespace(&stack) != .Html {
+					top := &stack[len(stack) - 1]
+					close_frame_unclosed(&p, top, &child_stage, tok.span.start)
+					if parser_check_recovery(&p, tok.span) {
+						parser_emit_error(
+							&p,
+							DIAG_M_HTML_UNCLOSED_ELEMENT,
+							tok.span,
+							"html.foreign_breakout",
+							"HTML breakout start tag implicitly closed foreign element",
+							expected = top.elem.tag_name,
+							found = tok.name,
+							opened_at = top.elem.open_span,
+							opened_text = "foreign element opened here",
+						)
+					}
+					pop_open_frame(&p, &stack)
+					sync_tokenizer_cdata(&p, &stack)
+					if p.oom_hit {
+						break
+					}
+				}
+				if p.oom_hit {
+					break
+				}
+			}
 
 			// Implicitly close HTML elements when opening a sibling/block tag per WHATWG optional end tags.
 			for len(stack) > 0 && current_namespace(&stack) == .Html {
@@ -445,11 +533,11 @@ parse :: proc(
 				if top.elem.namespace != .Html {
 					break
 				}
-				if !should_implicitly_close_on_start(top.elem.lower_tag_name, tok.lower_name) {
+				if !should_implicitly_close_on_start_known(top.known_tag, tok_tag) {
 					break
 				}
 				close_frame_implicitly(&p, top, &child_stage, tok.span.start)
-				pop(&stack)
+				pop_open_frame(&p, &stack)
 				sync_tokenizer_cdata(&p, &stack)
 				if p.oom_hit {
 					break
@@ -465,28 +553,43 @@ parse :: proc(
 			child_ns := parent_ns
 			eflags: Node_Flags
 
-			if parent_ns == .Html {
-				if tok.lower_name == "svg" {
+			// Per WHATWG §13.2.6.5, `<mglyph>` and `<malignmark>` inside a MathML text
+			// integration point stay in MathML namespace rather than entering HTML.
+			in_mathml_text_ip := len(stack) > 0 &&
+				stack[len(stack) - 1].elem.namespace == .MathML &&
+				is_mathml_text_integration_known(stack[len(stack) - 1].known_tag)
+			stay_mathml_child := in_mathml_text_ip && (tok_tag == .Mglyph || tok_tag == .Malignmark)
+
+			if parent_ns == .Html && !stay_mathml_child {
+				if tok_tag == .Svg {
 					elem_ns = .Svg
 					cm = .Foreign
 					child_ns = .Svg
 					eflags += {.Foreign}
-				} else if tok.lower_name == "math" {
+				} else if tok_tag == .Math {
 					elem_ns = .MathML
 					cm = .Foreign
 					child_ns = .MathML
 					eflags += {.Foreign}
 				} else {
-					cm = html_content_model(tok.lower_name)
+					cm = html_content_model_known(tok_tag)
 					child_ns = .Html
 				}
 			} else {
+				if stay_mathml_child {
+					elem_ns = .MathML
+					child_ns = .MathML
+				}
 				cm = .Foreign
 				eflags += {.Foreign}
-				if parent_ns == .Svg && is_svg_html_integration_point(tok.lower_name) {
+				if elem_ns == .Svg && is_svg_html_integration_known(tok_tag) {
 					child_ns = .Html
-				} else if parent_ns == .MathML && is_mathml_integration_point(tok.lower_name) {
-					child_ns = .Html
+				} else if elem_ns == .MathML {
+					if is_mathml_text_integration_known(tok_tag) {
+						child_ns = .Html
+					} else if tok_tag == .Annotation_Xml && is_mathml_annotation_xml_html_integration(tok.attrs) {
+						child_ns = .Html
+					}
 				}
 			}
 
@@ -552,12 +655,7 @@ parse :: proc(
 						)
 					}
 				} else {
-					if _, perr := append(&stack, Open_Frame{
-						elem       = elem,
-						child_base = len(child_stage),
-						child_ns   = child_ns,
-					}); perr != .None {
-						parser_emit_oom(&p)
+					if !push_open_frame(&p, &stack, elem, len(child_stage), child_ns, tok_tag) {
 						break
 					}
 					sync_tokenizer_cdata(&p, &stack)
@@ -579,17 +677,21 @@ parse :: proc(
 			}
 
 		case .End_Tag:
-			// Check for closing tag of a void HTML element when not open on the stack.
+			// O(1) bucket filter rejects stray closing tags without scanning the open stack.
+			end_bucket := tag_hash_bucket(tok.lower_name)
 			match_idx := -1
-			for i := len(stack) - 1; i >= 0; i -= 1 {
-				if stack[i].elem.lower_tag_name == tok.lower_name {
-					match_idx = i
-					break
+			if p.open_tag_buckets[end_bucket] > 0 {
+				for i := len(stack) - 1; i >= 0; i -= 1 {
+					if stack[i].elem.lower_tag_name == tok.lower_name {
+						match_idx = i
+						break
+					}
 				}
 			}
 
 			if match_idx < 0 {
-				if current_namespace(&stack) == .Html && is_void_element(tok.lower_name) {
+				end_tag := classify_known_tag(tok.lower_name)
+				if current_namespace(&stack) == .Html && is_void_known(end_tag) {
 					if parser_check_recovery(&p, tok.span) {
 						parser_emit_error(
 							&p,
@@ -599,102 +701,101 @@ parse :: proc(
 							"void element cannot have a closing tag",
 							found = tok.name,
 						)
+						bnode, berr := arena.alloc_clone(a, Bogus{
+							header = Node_Header{
+								span = tok.span,
+								id   = parser_next_id(&p),
+								kind = .Bogus,
+							},
+							raw       = tok.raw,
+							diag_code = DIAG_M_HTML_VOID_ELEMENT_END_TAG,
+						})
+						if berr != nil {
+							parser_emit_oom(&p)
+							break
+						}
+						_ = append_child(&p, &child_stage, bnode)
 					}
-					bnode, berr := arena.alloc_clone(a, Bogus{
-						header = Node_Header{
-							span = tok.span,
-							id   = parser_next_id(&p),
-							kind = .Bogus,
-						},
-						raw       = tok.raw,
-						diag_code = DIAG_M_HTML_VOID_ELEMENT_END_TAG,
-					})
-					if berr != nil {
-						parser_emit_oom(&p)
-						break
-					}
-					_ = append_child(&p, &child_stage, bnode)
-					continue
-				}
-
-				// Stray or mismatched closing tag with no matching ancestor: preserve as ^Bogus without unwinding!
-				opened_span := sp.SPAN_NONE
-				opened_name := ""
-				if len(stack) > 0 {
-					top_elem := stack[len(stack) - 1].elem
-					opened_span = top_elem.open_span
-					opened_name = top_elem.tag_name
-				}
-				if parser_check_recovery(&p, tok.span) {
-					parser_emit_error(
-						&p,
-						DIAG_M_HTML_STRAY_END_TAG,
-						tok.span,
-						"html.stray_end_tag",
-						"closing tag has no matching open element",
-						expected = opened_name,
-						found = tok.name,
-						opened_at = opened_span,
-						opened_text = "open element",
-					)
-				}
-				bnode, berr := arena.alloc_clone(a, Bogus{
-					header = Node_Header{
-						span = tok.span,
-						id   = parser_next_id(&p),
-						kind = .Bogus,
-					},
-					raw       = tok.raw,
-					diag_code = DIAG_M_HTML_STRAY_END_TAG,
-				})
-				if berr != nil {
-					parser_emit_oom(&p)
-					break
-				}
-				_ = append_child(&p, &child_stage, bnode)
-				continue
-			}
-
-			// Unwind any intermediate open frames between top of stack and `match_idx`.
-			match_lower := stack[match_idx].elem.lower_tag_name
-			for len(stack) - 1 > match_idx {
-				top := &stack[len(stack) - 1]
-				if top.elem.namespace == .Html && can_implicitly_close_on_end(top.elem.lower_tag_name, match_lower) {
-					close_frame_implicitly(&p, top, &child_stage, tok.span.start)
 				} else {
-					close_frame_unclosed(&p, top, &child_stage, tok.span.start)
+					// Stray or mismatched closing tag with no matching ancestor: preserve as ^Bogus
+					// up to `max_recoveries`, then drop safely without unwinding or growing arena.
 					if parser_check_recovery(&p, tok.span) {
+						opened_span := sp.SPAN_NONE
+						opened_name := ""
+						if len(stack) > 0 {
+							top_elem := stack[len(stack) - 1].elem
+							opened_span = top_elem.open_span
+							opened_name = top_elem.tag_name
+						}
 						parser_emit_error(
 							&p,
-							DIAG_M_HTML_MISMATCHED_END_TAG,
+							DIAG_M_HTML_STRAY_END_TAG,
 							tok.span,
-							"html.mismatched_end_tag",
-							"element was not closed before ancestor closing tag",
-							expected = top.elem.tag_name,
+							"html.stray_end_tag",
+							"closing tag has no matching open element",
+							expected = opened_name,
 							found = tok.name,
-							opened_at = top.elem.open_span,
-							opened_text = "element opened here",
+							opened_at = opened_span,
+							opened_text = "open element",
 						)
+						bnode, berr := arena.alloc_clone(a, Bogus{
+							header = Node_Header{
+								span = tok.span,
+								id   = parser_next_id(&p),
+								kind = .Bogus,
+							},
+							raw       = tok.raw,
+							diag_code = DIAG_M_HTML_STRAY_END_TAG,
+						})
+						if berr != nil {
+							parser_emit_oom(&p)
+							break
+						}
+						_ = append_child(&p, &child_stage, bnode)
 					}
 				}
-				pop(&stack)
+			} else {
+				// Unwind any intermediate open frames between top of stack and `match_idx`.
+				match_known := stack[match_idx].known_tag
+				for len(stack) - 1 > match_idx {
+					top := &stack[len(stack) - 1]
+					if top.elem.namespace == .Html && can_implicitly_close_on_end_known(top.known_tag, match_known) {
+						close_frame_implicitly(&p, top, &child_stage, tok.span.start)
+					} else {
+						close_frame_unclosed(&p, top, &child_stage, tok.span.start)
+						if parser_check_recovery(&p, tok.span) {
+							parser_emit_error(
+								&p,
+								DIAG_M_HTML_MISMATCHED_END_TAG,
+								tok.span,
+								"html.mismatched_end_tag",
+								"element was not closed before ancestor closing tag",
+								expected = top.elem.tag_name,
+								found = tok.name,
+								opened_at = top.elem.open_span,
+								opened_text = "element opened here",
+							)
+						}
+					}
+					pop_open_frame(&p, &stack)
+					if p.oom_hit {
+						break
+					}
+				}
 				if p.oom_hit {
 					break
 				}
-			}
-			if p.oom_hit {
-				break
-			}
 
-			// Close the matching frame cleanly.
-			matched := &stack[match_idx]
-			matched.elem.close_span = tok.span
-			matched.elem.close_name_span = tok.name_span
-			matched.elem.body_span = sp.from_bounds(matched.elem.open_span.end, tok.span.start)
-			matched.elem.header.span = sp.from_bounds(matched.elem.open_span.start, tok.span.end)
-			finalize_frame_children(&p, matched, &child_stage)
-			pop(&stack)
-			sync_tokenizer_cdata(&p, &stack)
+				// Close the matching frame cleanly.
+				matched := &stack[match_idx]
+				matched.elem.close_span = tok.span
+				matched.elem.close_name_span = tok.name_span
+				matched.elem.body_span = sp.from_bounds(matched.elem.open_span.end, tok.span.start)
+				matched.elem.header.span = sp.from_bounds(matched.elem.open_span.start, tok.span.end)
+				finalize_frame_children(&p, matched, &child_stage)
+				pop_open_frame(&p, &stack)
+				sync_tokenizer_cdata(&p, &stack)
+			}
 		}
 
 		if p.oom_hit {
@@ -735,7 +836,7 @@ parse :: proc(
 	for len(stack) > 0 && !p.oom_hit {
 		top := &stack[len(stack) - 1]
 		if top.elem.namespace == .Html &&
-		   (can_implicitly_close_at_eof(top.elem.lower_tag_name) || top.elem.content_model == .Plaintext) {
+		   (can_implicitly_close_at_eof_known(top.known_tag) || top.elem.content_model == .Plaintext) {
 			close_frame_implicitly(&p, top, &child_stage, eof_offset)
 		} else {
 			close_frame_unclosed(&p, top, &child_stage, eof_offset)
@@ -753,7 +854,7 @@ parse :: proc(
 				)
 			}
 		}
-		pop(&stack)
+		pop_open_frame(&p, &stack)
 	}
 
 	if p.oom_hit {

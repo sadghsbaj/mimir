@@ -270,6 +270,10 @@ decode_html_entities :: proc(
 	if sb_err != .None {
 		return raw, false, sb_err
 	}
+	ok := false
+	defer if !ok {
+		strings.builder_destroy(&sb)
+	}
 
 	if first > 0 {
 		_, werr := strings.write_string(&sb, raw[:first])
@@ -324,5 +328,6 @@ decode_html_entities :: proc(
 		}
 	}
 
+	ok = true
 	return strings.to_string(sb), had_entities, .None
 }

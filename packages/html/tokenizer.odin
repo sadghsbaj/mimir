@@ -56,6 +56,7 @@ Token :: struct {
 	force_quirks:    bool,
 	is_double_brace: bool,
 	is_invalid_pi:   bool,
+	is_unclosed:     bool,
 }
 
 // Configuration flags for the standalone HTML5 tokenizer.
@@ -97,7 +98,41 @@ Tokenizer :: struct {
 	oom_hit:            bool,
 }
 
+// Fallback allocator used when `tokenizer_init` is called with `a == nil`:
+// rejects every allocation cleanly with `.Out_Of_Memory` instead of nil-dereferencing.
+@(private = "file")
+oom_allocator_proc :: proc(
+	allocator_data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	_ = allocator_data
+	_ = size
+	_ = alignment
+	_ = old_memory
+	_ = old_size
+	_ = loc
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		return nil, .Out_Of_Memory
+	}
+	return nil, .None
+}
+
+@(private = "file", require_results)
+oom_allocator :: proc "contextless" () -> mem.Allocator {
+	return mem.Allocator{
+		procedure = oom_allocator_proc,
+		data      = nil,
+	}
+}
+
 // Initialize a Tokenizer over `src[start_pos:len(src)]` with host `base_offset`.
+// Clamps `base_offset` / `end` so `tok_span` never overflows 32-bit span bounds,
+// guards `a == nil` safely with an OOM allocator, and normalizes `opts.last_start_tag` to lowercase.
 tokenizer_init :: proc(
 	t: ^Tokenizer,
 	a: ^arena.Arena,
@@ -108,16 +143,24 @@ tokenizer_init :: proc(
 	bag: ^diag.Diag_Bag = nil,
 	opts: Tokenizer_Options = {decode_text = true},
 ) {
+	eff_base := min(base_offset, max(u32) - 1)
+	max_len := u64(max(u32) - 1) - u64(eff_base)
+	bounds_overflow := u64(base_offset) + u64(len(src)) > u64(max(u32) - 1)
+	eff_end := len(src)
+	if u64(eff_end) > max_len {
+		eff_end = int(max_len)
+	}
+	eff_pos := min(max(start_pos, 0), eff_end)
+
 	t^ = Tokenizer{
 		a                  = a,
-		alloc              = arena.allocator(a) if a != nil else {},
+		alloc              = arena.allocator(a) if a != nil else oom_allocator(),
 		src                = src,
-		pos                = min(max(start_pos, 0), len(src)),
-		end                = len(src),
-		base_offset        = base_offset,
+		pos                = eff_pos,
+		end                = eff_end,
+		base_offset        = eff_base,
 		source_id          = source_id,
 		state              = opts.initial_state,
-		last_start_tag     = opts.last_start_tag,
 		bag                = bag,
 		allow_cdata        = opts.allow_cdata,
 		emit_cdata_tokens  = opts.emit_cdata_tokens,
@@ -126,6 +169,25 @@ tokenizer_init :: proc(
 		double_mustache    = opts.double_mustache,
 		decode_text        = opts.decode_text,
 		strict_diagnostics = opts.strict_diagnostics,
+	}
+
+	if bounds_overflow {
+		t.has_errors = true
+		if bag != nil {
+			diag.bag_push(bag, diag.Diagnostic{
+				span      = sp.empty_at(eff_base),
+				source_id = source_id,
+				code      = DIAG_M_HTML_FILE_TOO_LARGE,
+				severity  = .Error,
+				flags     = {.Fatal},
+				tag       = "html.file_too_large",
+				hint      = "input length or base_offset exceeds 32-bit span bounds",
+			})
+		}
+	}
+
+	if len(opts.last_start_tag) > 0 {
+		t.last_start_tag = tok_lowercase_ascii(t, opts.last_start_tag)
 	}
 }
 
@@ -190,10 +252,14 @@ tok_lowercase_ascii :: proc(t: ^Tokenizer, s: string) -> string #no_bounds_check
 	if first_up == len(s) {
 		return s
 	}
+	if t.a == nil {
+		tok_emit_oom(t)
+		return ""
+	}
 	buf, err := arena.alloc_slice(t.a, u8, len(s))
 	if err != nil {
 		tok_emit_oom(t)
-		return s
+		return ""
 	}
 	if first_up > 0 {
 		copy(buf[:first_up], s[:first_up])
@@ -370,47 +436,52 @@ matches_tag_delim_ci :: proc "contextless" (src: string, pos, end: int, lit: str
 	return is_html_whitespace(nb) || nb == '/' || nb == '>'
 }
 
-// Advance the tokenizer and return the next Token. Returns `.Eof` when input is exhausted or OOM occurred.
-@(require_results)
-tokenizer_next :: proc(t: ^Tokenizer) -> Token {
+// Advance the tokenizer and populate `out` in-place (avoids copying the 176B Token by value).
+// Sets `out.kind = .Eof` when input is exhausted or OOM occurred.
+tokenizer_next_into :: proc(t: ^Tokenizer, out: ^Token) {
 	for {
 		if t.oom_hit || t.pos >= t.end {
-			return Token{
+			out^ = Token{
 				kind = .Eof,
 				span = tok_span(t, t.pos, t.pos),
 			}
+			return
 		}
 
 		switch t.state {
 		case .Data:
-			tok, emitted := scan_data_state(t)
-			if emitted {
-				return tok
+			if scan_data_state(t, out) {
+				return
 			}
 		case .Rcdata:
-			tok, emitted := scan_rcdata_state(t)
-			if emitted {
-				return tok
+			if scan_rcdata_state(t, out) {
+				return
 			}
 		case .Rawtext:
-			tok, emitted := scan_rawtext_state(t)
-			if emitted {
-				return tok
+			if scan_rawtext_state(t, out) {
+				return
 			}
 		case .Script_Data, .Script_Data_Escaped, .Script_Data_Double_Escaped:
-			tok, emitted := scan_script_data_state(t)
-			if emitted {
-				return tok
+			if scan_script_data_state(t, out) {
+				return
 			}
 		case .Plaintext:
-			return scan_plaintext_state(t)
+			scan_plaintext_state(t, out)
+			return
 		case .Cdata_Section:
-			tok, emitted := scan_cdata_section_state(t)
-			if emitted {
-				return tok
+			if scan_cdata_section_state(t, out) {
+				return
 			}
 		}
 	}
+}
+
+// Advance the tokenizer and return the next Token. Returns `.Eof` when input is exhausted or OOM occurred.
+@(require_results)
+tokenizer_next :: proc(t: ^Tokenizer) -> Token {
+	tok: Token
+	tokenizer_next_into(t, &tok)
+	return tok
 }
 
 // =============================================================================
@@ -418,7 +489,7 @@ tokenizer_next :: proc(t: ^Tokenizer) -> Token {
 // =============================================================================
 
 @(private = "file", require_results)
-scan_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
+scan_data_state :: proc(t: ^Tokenizer, out: ^Token) -> bool #no_bounds_check {
 	src := t.src
 	end := t.end
 	start := t.pos
@@ -427,10 +498,12 @@ scan_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 	// Check template interpolation at start of token if enabled.
 	if b == '{' && (t.template_exprs || t.double_mustache) {
 		if t.double_mustache && start + 1 < end && src[start + 1] == '{' {
-			return scan_interpolation(t, true), true
+			scan_interpolation(t, true, out)
+			return true
 		}
 		if t.template_exprs {
-			return scan_interpolation(t, false), true
+			scan_interpolation(t, false, out)
+			return true
 		}
 	}
 
@@ -439,57 +512,60 @@ scan_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 		if start + 1 >= end {
 			tok_emit_diag(t, DIAG_M_HTML_UNEXPECTED_EOF, tok_span(t, start, end), "html.eof_before_tag_name", "unexpected EOF after `<`", strict_only = true)
 			t.pos = end
-			return Token{
+			out^ = Token{
 				kind = .Text,
 				span = tok_span(t, start, end),
 				raw  = src[start:end],
 				data = src[start:end],
-			}, true
+			}
+			return true
 		}
 
 		nb := src[start + 1]
 		if is_ascii_alpha(nb) {
-			return scan_tag(t, false)
+			return scan_tag(t, false, out)
 		}
 		if nb == '/' {
 			if start + 2 >= end {
 				tok_emit_diag(t, DIAG_M_HTML_UNEXPECTED_EOF, tok_span(t, start, end), "html.eof_before_tag_name", "unexpected EOF after `</`", strict_only = true)
 				t.pos = end
-				return Token{
+				out^ = Token{
 					kind = .Text,
 					span = tok_span(t, start, end),
 					raw  = src[start:end],
 					data = src[start:end],
-				}, true
+				}
+				return true
 			}
 			nb2 := src[start + 2]
 			if is_ascii_alpha(nb2) {
-				return scan_tag(t, true)
+				return scan_tag(t, true, out)
 			}
 			if nb2 == '>' {
 				// `</>` -> missing-end-tag-name; emits no token in WHATWG.
 				tok_emit_diag(t, DIAG_M_HTML_INVALID_TAG_NAME, tok_span(t, start, start + 3), "html.missing_end_tag_name", "empty closing tag `</>`", strict_only = true)
 				t.pos = start + 3
-				return {}, false
+				return false
 			}
 			tok_emit_diag(t, DIAG_M_HTML_BOGUS_COMMENT, tok_span(t, start, start + 2), "html.invalid_first_char_of_tag_name", "invalid character after `</`", strict_only = true)
 			t.pos = start + 2
-			return scan_bogus_comment(t, start), true
+			scan_bogus_comment(t, start, out)
+			return true
 		}
 		if nb == '!' {
-			return scan_markup_declaration(t, start)
+			return scan_markup_declaration(t, start, out)
 		}
 		if nb == '?' {
 			if t.preserve_pi {
-				return scan_processing_instruction(t, start)
+				return scan_processing_instruction(t, start, out)
 			}
 			tok_emit_diag(t, DIAG_M_HTML_BOGUS_COMMENT, tok_span(t, start, start + 2), "html.unexpected_question_mark", "unexpected `<?` in HTML", strict_only = true)
 			// Reconsume '?' in bogus comment state.
 			t.pos = start + 1
-			return scan_bogus_comment(t, start), true
+			scan_bogus_comment(t, start, out)
+			return true
 		}
-		// Any other char after '<': emit '<' as text, reconsume next byte!
-		// Wait: let's coalesce '<' with following plain text in the loop below instead of emitting 1-byte text tokens!
+		// Any other char after '<': coalesce '<' with following plain text below.
 	}
 
 	// Scan a coalesced Data text run.
@@ -503,7 +579,7 @@ scan_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 		next_stop := simd_find_text_stop_template(src, pos, end) if has_template else simd_find_text_stop(src, pos, end)
 		if use_sb && next_stop > pos {
 			if !sb_write_str(t, &sb, src[pos:next_stop]) {
-				return {}, false
+				return false
 			}
 		}
 		pos = next_stop
@@ -523,7 +599,7 @@ scan_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 				tok_emit_diag(t, DIAG_M_HTML_INVALID_TAG_NAME, tok_span(t, pos, pos + 1), "html.invalid_first_char_of_tag_name", "invalid character after `<`", strict_only = true)
 				if use_sb {
 					if !sb_write_byte(t, &sb, '<') {
-						return {}, false
+						return false
 					}
 				}
 				pos += 1
@@ -533,7 +609,7 @@ scan_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 			tok_emit_diag(t, DIAG_M_HTML_UNEXPECTED_EOF, tok_span(t, pos, end), "html.eof_before_tag_name", "unexpected EOF after `<`", strict_only = true)
 			if use_sb {
 				if !sb_write_byte(t, &sb, '<') {
-					return {}, false
+					return false
 				}
 			}
 			pos = end
@@ -546,7 +622,7 @@ scan_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 			}
 			if use_sb {
 				if !sb_write_byte(t, &sb, '{') {
-					return {}, false
+					return false
 				}
 			}
 			pos += 1
@@ -559,15 +635,15 @@ scan_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 				sb, sb_err = strings.builder_make_len_cap(0, (pos - start) + 32, t.alloc)
 				if sb_err != .None {
 					tok_emit_oom(t)
-					return {}, false
+					return false
 				}
 				use_sb = true
 				if pos > start && !sb_write_str(t, &sb, src[start:pos]) {
-					return {}, false
+					return false
 				}
 			}
 			if !sb_write_byte(t, &sb, '\n') {
-				return {}, false
+				return false
 			}
 			pos = skip_cr_or_crlf(src, pos, end)
 			continue
@@ -578,7 +654,7 @@ scan_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 			tok_emit_diag(t, DIAG_M_HTML_UNEXPECTED_NULL, tok_span(t, pos, pos + 1), "html.unexpected_null", "unexpected NUL character in text", strict_only = true)
 			if use_sb {
 				if !sb_write_byte(t, &sb, 0) {
-					return {}, false
+					return false
 				}
 			}
 			pos += 1
@@ -589,7 +665,7 @@ scan_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 		if !t.decode_text {
 			if use_sb {
 				if !sb_write_byte(t, &sb, '&') {
-					return {}, false
+					return false
 				}
 			}
 			pos += 1
@@ -607,22 +683,22 @@ scan_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 				sb, sb_err = strings.builder_make_len_cap(0, (pos - start) + 32, t.alloc)
 				if sb_err != .None {
 					tok_emit_oom(t)
-					return {}, false
+					return false
 				}
 				use_sb = true
 				if pos > start && !sb_write_str(t, &sb, src[start:pos]) {
-					return {}, false
+					return false
 				}
 			}
 			if !sb_write_str(t, &sb, entity_result_string(&ref)) {
-				return {}, false
+				return false
 			}
 			pos += 1 + ref.consumed
 		} else {
 			lit_end := pos + 1 + ref.consumed
 			if use_sb {
 				if !sb_write_str(t, &sb, src[pos:lit_end]) {
-					return {}, false
+					return false
 				}
 			}
 			pos = lit_end
@@ -632,21 +708,22 @@ scan_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 	t.pos = pos
 	raw := src[start:pos]
 	data := strings.to_string(sb) if use_sb else raw
-	return Token{
+	out^ = Token{
 		kind         = .Text,
 		span         = tok_span(t, start, pos),
 		raw          = raw,
 		data         = data,
 		has_entities = has_entities,
-	}, true
+	}
+	return true
 }
 
 // =============================================================================
 // Template Interpolation Scanner (`{expr}` and `{{expr}}`)
 // =============================================================================
 
-@(private = "file", require_results)
-scan_interpolation :: proc(t: ^Tokenizer, is_double: bool) -> Token #no_bounds_check {
+@(private = "file")
+scan_interpolation :: proc(t: ^Tokenizer, is_double: bool, out: ^Token) #no_bounds_check {
 	src := t.src
 	end := t.end
 	start := t.pos
@@ -656,6 +733,8 @@ scan_interpolation :: proc(t: ^Tokenizer, is_double: bool) -> Token #no_bounds_c
 
 	brace_depth := 0
 	in_quote: u8 = 0
+	tpl_brace_stack: [64]int = ---
+	tpl_depth := 0
 	closed := false
 
 	for pos < end {
@@ -665,12 +744,53 @@ scan_interpolation :: proc(t: ^Tokenizer, is_double: bool) -> Token #no_bounds_c
 				pos += 2
 				continue
 			}
+			if in_quote == '`' {
+				if c == '$' && pos + 1 < end && src[pos + 1] == '{' {
+					if tpl_depth < len(tpl_brace_stack) {
+						tpl_brace_stack[tpl_depth] = brace_depth
+						tpl_depth += 1
+					}
+					in_quote = 0
+					pos += 2
+					continue
+				}
+				if c == '`' {
+					in_quote = 0
+				}
+				pos += 1
+				continue
+			}
 			if c == in_quote {
 				in_quote = 0
 			}
 			pos += 1
 			continue
 		}
+
+		// Skip JS line comments `//...\n` and block comments `/*...*/` inside expressions.
+		if c == '/' && pos + 1 < end {
+			nc := src[pos + 1]
+			if nc == '/' {
+				pos += 2
+				for pos < end && src[pos] != '\n' && src[pos] != '\r' {
+					pos += 1
+				}
+				continue
+			}
+			if nc == '*' {
+				pos += 2
+				for pos + 1 < end && !(src[pos] == '*' && src[pos + 1] == '/') {
+					pos += 1
+				}
+				if pos + 1 < end {
+					pos += 2
+				} else {
+					pos = end
+				}
+				continue
+			}
+		}
+
 		if c == '"' || c == '\'' || c == '`' {
 			in_quote = c
 			pos += 1
@@ -682,6 +802,12 @@ scan_interpolation :: proc(t: ^Tokenizer, is_double: bool) -> Token #no_bounds_c
 			continue
 		}
 		if c == '}' {
+			if tpl_depth > 0 && brace_depth == tpl_brace_stack[tpl_depth - 1] {
+				tpl_depth -= 1
+				in_quote = '`'
+				pos += 1
+				continue
+			}
 			if brace_depth > 0 {
 				brace_depth -= 1
 				pos += 1
@@ -692,7 +818,7 @@ scan_interpolation :: proc(t: ^Tokenizer, is_double: bool) -> Token #no_bounds_c
 					expr_end := pos
 					t.pos = pos + 2
 					closed = true
-					return Token{
+					out^ = Token{
 						kind            = .Interpolation,
 						span            = tok_span(t, start, t.pos),
 						data_span       = tok_span(t, expr_start, expr_end),
@@ -700,6 +826,7 @@ scan_interpolation :: proc(t: ^Tokenizer, is_double: bool) -> Token #no_bounds_c
 						data            = src[expr_start:expr_end],
 						is_double_brace = true,
 					}
+					return
 				}
 				pos += 1
 				continue
@@ -707,7 +834,7 @@ scan_interpolation :: proc(t: ^Tokenizer, is_double: bool) -> Token #no_bounds_c
 			expr_end := pos
 			t.pos = pos + 1
 			closed = true
-			return Token{
+			out^ = Token{
 				kind            = .Interpolation,
 				span            = tok_span(t, start, t.pos),
 				data_span       = tok_span(t, expr_start, expr_end),
@@ -715,6 +842,7 @@ scan_interpolation :: proc(t: ^Tokenizer, is_double: bool) -> Token #no_bounds_c
 				data            = src[expr_start:expr_end],
 				is_double_brace = false,
 			}
+			return
 		}
 		pos += 1
 	}
@@ -723,13 +851,14 @@ scan_interpolation :: proc(t: ^Tokenizer, is_double: bool) -> Token #no_bounds_c
 		tok_emit_diag(t, DIAG_M_HTML_UNCLOSED_INTERPOLATION, tok_span(t, start, end), "html.unclosed_interpolation", "unclosed template interpolation")
 	}
 	t.pos = end
-	return Token{
+	out^ = Token{
 		kind            = .Interpolation,
 		span            = tok_span(t, start, end),
 		data_span       = tok_span(t, expr_start, end),
 		raw             = src[start:end],
 		data            = src[expr_start:end],
 		is_double_brace = is_double,
+		is_unclosed     = !closed,
 	}
 }
 
@@ -738,18 +867,66 @@ scan_interpolation :: proc(t: ^Tokenizer, is_double: bool) -> Token #no_bounds_c
 // =============================================================================
 
 @(private = "file", require_results)
-scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check {
+attr_hash_fnv1a :: #force_inline proc "contextless" (s: string) -> u32 #no_bounds_check {
+	h := u32(2166136261)
+	for i in 0 ..< len(s) {
+		h = (h ~ u32(s[i])) * 16777619
+	}
+	return h
+}
+
+@(private = "file")
+Attr_Dedup_Table :: struct {
+	slots:        []u32, // 0 = empty, idx + 1 = index into attr_dyn
+	mask:         u32,
+	unique_count: int,
+}
+
+@(private = "file", require_results)
+attr_dedup_grow :: proc(t: ^Tokenizer, tbl: ^Attr_Dedup_Table, dyn: []Attribute, new_cap: int) -> bool #no_bounds_check {
+	if t.a == nil {
+		tok_emit_oom(t)
+		return false
+	}
+	slots, err := arena.alloc_slice(t.a, u32, new_cap)
+	if err != nil {
+		tok_emit_oom(t)
+		return false
+	}
+	mask := u32(new_cap - 1)
+	unique := 0
+	for i in 0 ..< len(dyn) {
+		if dyn[i].is_duplicate {
+			continue
+		}
+		idx := attr_hash_fnv1a(dyn[i].lower_name) & mask
+		for slots[idx] != 0 {
+			idx = (idx + 1) & mask
+		}
+		slots[idx] = u32(i + 1)
+		unique += 1
+	}
+	tbl.slots = slots
+	tbl.mask = mask
+	tbl.unique_count = unique
+	return true
+}
+
+@(private = "file", require_results)
+scan_tag :: proc(t: ^Tokenizer, is_end: bool, out: ^Token) -> bool #no_bounds_check {
 	src := t.src
 	end := t.end
 	start := t.pos
 	pos := start + (2 if is_end else 1)
 
-	// Tag name state (§13.2.5.8).
+	// Tag name state (§13.2.5.8) with branchless uppercase detection.
 	name_start := pos
 	name_has_nul := false
+	name_flags: u8 = 0
 	for pos < end {
 		c := src[pos]
-		if (ASCII_CLASS_LUT[c] & ASCII_FLAG_TAG_NAME_STOP) != 0 {
+		f := ASCII_CLASS_LUT[c]
+		if (f & ASCII_FLAG_TAG_NAME_STOP) != 0 {
 			if c == 0 {
 				name_has_nul = true
 				tok_emit_diag(t, DIAG_M_HTML_UNEXPECTED_NULL, tok_span(t, pos, pos + 1), "html.unexpected_null", "unexpected NUL in tag name", strict_only = true)
@@ -758,6 +935,7 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 			}
 			break
 		}
+		name_flags |= f
 		pos += 1
 	}
 	name_end := pos
@@ -767,38 +945,56 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 		t.eof_in_tag = true
 		t.eof_tag_start = start
 		t.pos = end
-		return {}, false
+		return false
 	}
 
 	raw_name := src[name_start:name_end]
 	tag_name := tok_normalize_nul_cr(t, raw_name, replace_nul = true) if name_has_nul else raw_name
-	lower_name := tok_lowercase_ascii(t, tag_name)
+	lower_name := tok_lowercase_ascii(t, tag_name) if (name_flags & ASCII_FLAG_UPPER) != 0 else tag_name
 	if t.oom_hit {
-		return {}, false
+		return false
 	}
 
-	// Fast path: `<tag>` with no attributes or trailing solidus.
+	// Fast path: `<tag>` or `</tag>` with no attributes or trailing solidus (avoids 832B attr_stack frame).
 	if src[pos] == '>' {
 		pos += 1
 		t.pos = pos
 		if !is_end {
 			t.last_start_tag = lower_name
 		}
-		return Token{
+		out^ = Token{
 			kind       = .End_Tag if is_end else .Start_Tag,
 			span       = tok_span(t, start, pos),
 			name_span  = tok_span(t, name_start, name_end),
 			raw        = src[start:pos],
 			name       = tag_name,
 			lower_name = lower_name,
-		}, true
+		}
+		return true
 	}
 
-	// Parse attributes & self-closing flag using stack-backed buffer for common tags (<= 8 attrs).
+	return scan_tag_with_attrs(t, is_end, start, name_start, name_end, pos, tag_name, lower_name, out)
+}
+
+@(private = "file", require_results)
+scan_tag_with_attrs :: proc(
+	t: ^Tokenizer,
+	is_end: bool,
+	start, name_start, name_end, start_pos: int,
+	tag_name, lower_name: string,
+	out: ^Token,
+) -> bool #no_bounds_check {
+	src := t.src
+	end := t.end
+	pos := start_pos
+
+	// Parse attributes & self-closing flag using stack-backed buffer for common tags (<= 8 attrs),
+	// spilling to dynamic array and switching duplicate detection to an O(1) hash table at >= 16 attrs.
 	attr_stack: [8]Attribute = ---
 	attr_count := 0
 	attr_dyn: [dynamic]Attribute
 	using_dyn := false
+	dedup: Attr_Dedup_Table
 
 	push_attr :: proc(
 		t: ^Tokenizer,
@@ -806,9 +1002,9 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 		count: ^int,
 		dyn: ^[dynamic]Attribute,
 		using_dyn: ^bool,
+		dedup: ^Attr_Dedup_Table,
 		attr: Attribute,
-	) -> bool {
-		// Mark duplicate attribute by comparing lower_name against existing attributes.
+	) -> bool #no_bounds_check {
 		a := attr
 		if !using_dyn^ {
 			for i in 0 ..< count^ {
@@ -836,7 +1032,7 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 			}
 			dyn^ = d
 			using_dyn^ = true
-		} else {
+		} else if len(dyn^) < 16 {
 			for i in 0 ..< len(dyn^) {
 				if dyn^[i].lower_name == a.lower_name {
 					a.is_duplicate = true
@@ -845,6 +1041,31 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 			}
 			if a.is_duplicate {
 				tok_emit_diag(t, DIAG_M_HTML_DUPLICATE_ATTR, a.name_span, "html.duplicate_attr", "duplicate attribute name", strict_only = true)
+			}
+		} else {
+			if len(dedup.slots) == 0 {
+				if !attr_dedup_grow(t, dedup, dyn^[:], 64) {
+					return false
+				}
+			} else if (dedup.unique_count + 1) * 2 > len(dedup.slots) {
+				if !attr_dedup_grow(t, dedup, dyn^[:], len(dedup.slots) * 2) {
+					return false
+				}
+			}
+			idx := attr_hash_fnv1a(a.lower_name) & dedup.mask
+			for {
+				slot := dedup.slots[idx]
+				if slot == 0 {
+					dedup.slots[idx] = u32(len(dyn^) + 1)
+					dedup.unique_count += 1
+					break
+				}
+				if dyn^[slot - 1].lower_name == a.lower_name {
+					a.is_duplicate = true
+					tok_emit_diag(t, DIAG_M_HTML_DUPLICATE_ATTR, a.name_span, "html.duplicate_attr", "duplicate attribute name", strict_only = true)
+					break
+				}
+				idx = (idx + 1) & dedup.mask
 			}
 		}
 		if _, aerr := append(dyn, a); aerr != .None {
@@ -889,13 +1110,15 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 		// Start a new attribute (§13.2.5.33).
 		attr_start := pos
 		attr_name_has_nul := false
+		attr_flags: u8 = 0
 		if c == '=' {
 			tok_emit_diag(t, DIAG_M_HTML_INVALID_ATTR_NAME, tok_span(t, pos, pos + 1), "html.unexpected_equals_before_attr", "unexpected `=` before attribute name", strict_only = true)
 			pos += 1
 		}
 		for pos < end {
 			ac := src[pos]
-			if (ASCII_CLASS_LUT[ac] & ASCII_FLAG_ATTR_NAME_STOP) != 0 {
+			af := ASCII_CLASS_LUT[ac]
+			if (af & ASCII_FLAG_ATTR_NAME_STOP) != 0 {
 				if ac == 0 {
 					attr_name_has_nul = true
 					tok_emit_diag(t, DIAG_M_HTML_UNEXPECTED_NULL, tok_span(t, pos, pos + 1), "html.unexpected_null", "unexpected NUL in attribute name", strict_only = true)
@@ -904,6 +1127,7 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 				}
 				break
 			}
+			attr_flags |= af
 			if ac == '"' || ac == '\'' || ac == '<' {
 				tok_emit_diag(t, DIAG_M_HTML_INVALID_ATTR_NAME, tok_span(t, pos, pos + 1), "html.unexpected_char_in_attr_name", "unexpected quote or `<` in attribute name", strict_only = true)
 			}
@@ -912,9 +1136,9 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 		attr_name_end := pos
 		raw_aname := src[attr_start:attr_name_end]
 		aname := tok_normalize_nul_cr(t, raw_aname, replace_nul = true) if attr_name_has_nul else raw_aname
-		alower := tok_lowercase_ascii(t, aname)
+		alower := tok_lowercase_ascii(t, aname) if (attr_flags & ASCII_FLAG_UPPER) != 0 else aname
 		if t.oom_hit {
-			return {}, false
+			return false
 		}
 
 		// After attribute name state (§13.2.5.34).
@@ -935,8 +1159,8 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 		}
 
 		if src[pos] != '=' {
-			if !push_attr(t, &attr_stack, &attr_count, &attr_dyn, &using_dyn, attr) {
-				return {}, false
+			if !push_attr(t, &attr_stack, &attr_count, &attr_dyn, &using_dyn, &dedup, attr) {
+				return false
 			}
 			continue
 		}
@@ -951,8 +1175,8 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 		vc := src[pos]
 		if vc == '>' {
 			tok_emit_diag(t, DIAG_M_HTML_MISSING_ATTR_VALUE, tok_span(t, attr_start, pos), "html.missing_attr_value", "missing attribute value after `=`")
-			if !push_attr(t, &attr_stack, &attr_count, &attr_dyn, &using_dyn, attr) {
-				return {}, false
+			if !push_attr(t, &attr_stack, &attr_count, &attr_dyn, &using_dyn, &dedup, attr) {
+				return false
 			}
 			pos += 1
 			tag_closed = true
@@ -974,7 +1198,7 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 				stop := simd_find_attr_double_stop(src, pos, end) if quote_char == '"' else simd_find_attr_single_stop(src, pos, end)
 				if val_use_sb && stop > pos {
 					if !sb_write_str(t, &val_sb, src[pos:stop]) {
-						return {}, false
+						return false
 					}
 				}
 				pos = stop
@@ -992,15 +1216,15 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 						val_sb, sb_err = strings.builder_make_len_cap(0, (pos - val_start) + 16, t.alloc)
 						if sb_err != .None {
 							tok_emit_oom(t)
-							return {}, false
+							return false
 						}
 						val_use_sb = true
 						if pos > val_start && !sb_write_str(t, &val_sb, src[val_start:pos]) {
-							return {}, false
+							return false
 						}
 					}
 					if !sb_write_byte(t, &val_sb, '\n') {
-						return {}, false
+						return false
 					}
 					pos = skip_cr_or_crlf(src, pos, end)
 					continue
@@ -1012,15 +1236,15 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 						val_sb, sb_err = strings.builder_make_len_cap(0, (pos - val_start) + 16, t.alloc)
 						if sb_err != .None {
 							tok_emit_oom(t)
-							return {}, false
+							return false
 						}
 						val_use_sb = true
 						if pos > val_start && !sb_write_str(t, &val_sb, src[val_start:pos]) {
-							return {}, false
+							return false
 						}
 					}
 					if !sb_write_str(t, &val_sb, "\uFFFD") {
-						return {}, false
+						return false
 					}
 					pos += 1
 					continue
@@ -1028,7 +1252,7 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 				// sc == '&'
 				if !t.decode_text {
 					if val_use_sb && !sb_write_byte(t, &val_sb, '&') {
-						return {}, false
+						return false
 					}
 					pos += 1
 					continue
@@ -1044,21 +1268,21 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 						val_sb, sb_err = strings.builder_make_len_cap(0, (pos - val_start) + 16, t.alloc)
 						if sb_err != .None {
 							tok_emit_oom(t)
-							return {}, false
+							return false
 						}
 						val_use_sb = true
 						if pos > val_start && !sb_write_str(t, &val_sb, src[val_start:pos]) {
-							return {}, false
+							return false
 						}
 					}
 					if !sb_write_str(t, &val_sb, entity_result_string(&ref)) {
-						return {}, false
+						return false
 					}
 					pos += 1 + ref.consumed
 				} else {
 					lit_end := pos + 1 + ref.consumed
 					if val_use_sb && !sb_write_str(t, &val_sb, src[pos:lit_end]) {
-						return {}, false
+						return false
 					}
 					pos = lit_end
 				}
@@ -1082,8 +1306,8 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 			attr.raw_value = src[val_start:val_end]
 			attr.value = strings.to_string(val_sb) if val_use_sb else attr.raw_value
 
-			if !push_attr(t, &attr_stack, &attr_count, &attr_dyn, &using_dyn, attr) {
-				return {}, false
+			if !push_attr(t, &attr_stack, &attr_count, &attr_dyn, &using_dyn, &dedup, attr) {
+				return false
 			}
 
 			// After attribute value (quoted) state (§13.2.5.39).
@@ -1124,15 +1348,15 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 					val_sb, sb_err = strings.builder_make_len_cap(0, (pos - val_start) + 16, t.alloc)
 					if sb_err != .None {
 						tok_emit_oom(t)
-						return {}, false
+						return false
 					}
 					val_use_sb = true
 					if pos > val_start && !sb_write_str(t, &val_sb, src[val_start:pos]) {
-						return {}, false
+						return false
 					}
 				}
 				if !sb_write_str(t, &val_sb, "\uFFFD") {
-					return {}, false
+					return false
 				}
 				pos += 1
 				continue
@@ -1140,7 +1364,7 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 			if sc == '&' {
 				if !t.decode_text {
 					if val_use_sb && !sb_write_byte(t, &val_sb, '&') {
-						return {}, false
+						return false
 					}
 					pos += 1
 					continue
@@ -1156,21 +1380,21 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 						val_sb, sb_err = strings.builder_make_len_cap(0, (pos - val_start) + 16, t.alloc)
 						if sb_err != .None {
 							tok_emit_oom(t)
-							return {}, false
+							return false
 						}
 						val_use_sb = true
 						if pos > val_start && !sb_write_str(t, &val_sb, src[val_start:pos]) {
-							return {}, false
+							return false
 						}
 					}
 					if !sb_write_str(t, &val_sb, entity_result_string(&ref)) {
-						return {}, false
+						return false
 					}
 					pos += 1 + ref.consumed
 				} else {
 					lit_end := pos + 1 + ref.consumed
 					if val_use_sb && !sb_write_str(t, &val_sb, src[pos:lit_end]) {
-						return {}, false
+						return false
 					}
 					pos = lit_end
 				}
@@ -1181,7 +1405,7 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 			}
 			if val_use_sb {
 				if !sb_write_byte(t, &val_sb, sc) {
-					return {}, false
+					return false
 				}
 			}
 			pos += 1
@@ -1201,8 +1425,8 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 		attr.raw_value = src[val_start:val_end]
 		attr.value = strings.to_string(val_sb) if val_use_sb else attr.raw_value
 
-		if !push_attr(t, &attr_stack, &attr_count, &attr_dyn, &using_dyn, attr) {
-			return {}, false
+		if !push_attr(t, &attr_stack, &attr_count, &attr_dyn, &using_dyn, &dedup, attr) {
+			return false
 		}
 
 		if hit_gt {
@@ -1217,7 +1441,7 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 		t.eof_in_tag = true
 		t.eof_tag_start = start
 		t.pos = end
-		return {}, false
+		return false
 	}
 
 	t.pos = pos
@@ -1227,10 +1451,14 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 	if using_dyn {
 		attrs = attr_dyn[:]
 	} else if attr_count > 0 {
-		s_attrs, aerr := arena.alloc_slice_clone(t.a, attr_stack[:attr_count])
+		if t.a == nil {
+			tok_emit_oom(t)
+			return false
+		}
+		s_attrs, aerr := arena.alloc_slice_clone_fast(t.a, attr_stack[:attr_count])
 		if aerr != nil {
 			tok_emit_oom(t)
-			return {}, false
+			return false
 		}
 		attrs = s_attrs
 	}
@@ -1246,7 +1474,7 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 		t.last_start_tag = lower_name
 	}
 
-	return Token{
+	out^ = Token{
 		kind         = .End_Tag if is_end else .Start_Tag,
 		span         = tok_span(t, start, pos),
 		name_span    = tok_span(t, name_start, name_end),
@@ -1255,7 +1483,8 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 		lower_name   = lower_name,
 		attrs        = attrs,
 		self_closing = self_closing,
-	}, true
+	}
+	return true
 }
 
 // =============================================================================
@@ -1263,45 +1492,51 @@ scan_tag :: proc(t: ^Tokenizer, is_end: bool) -> (Token, bool) #no_bounds_check 
 // =============================================================================
 
 @(private = "file", require_results)
-scan_markup_declaration :: proc(t: ^Tokenizer, start: int) -> (Token, bool) #no_bounds_check {
+scan_markup_declaration :: proc(t: ^Tokenizer, start: int, out: ^Token) -> bool #no_bounds_check {
 	src := t.src
 	end := t.end
 	after_bang := start + 2
 
 	if has_exact_prefix(src, after_bang, end, "--") {
 		t.pos = after_bang + 2
-		return scan_comment(t, start), true
+		scan_comment(t, start, out)
+		return true
 	}
 	if has_ascii_prefix_ci(src, after_bang, end, "doctype") {
 		t.pos = after_bang + 7
-		return scan_doctype(t, start), true
+		scan_doctype(t, start, out)
+		return true
 	}
 	if has_exact_prefix(src, after_bang, end, "[CDATA[") {
 		if t.allow_cdata {
 			t.pos = after_bang + 7
 			if t.emit_cdata_tokens {
-				return scan_cdata_token(t, start), true
+				scan_cdata_token(t, start, out)
+				return true
 			}
 			t.state = .Cdata_Section
-			return {}, false
+			return false
 		}
 		tok_emit_diag(t, DIAG_M_HTML_CDATA_IN_HTML, tok_span(t, start, after_bang + 7), "html.cdata_in_html_content", "CDATA section in HTML content", strict_only = true)
 		if t.emit_cdata_tokens {
 			t.pos = after_bang + 7
-			return scan_cdata_token(t, start), true
+			scan_cdata_token(t, start, out)
+			return true
 		}
 		t.pos = after_bang
-		return scan_bogus_comment(t, start), true
+		scan_bogus_comment(t, start, out)
+		return true
 	}
 
 	tok_emit_diag(t, DIAG_M_HTML_BOGUS_COMMENT, tok_span(t, start, after_bang), "html.incorrectly_opened_comment", "incorrectly opened comment", strict_only = true)
 	t.pos = after_bang
-	return scan_bogus_comment(t, start), true
+	scan_bogus_comment(t, start, out)
+	return true
 }
 
 // Exact WHATWG §13.2.5.42-51 comment state machine with SIMD fast-skip inside Comment state.
-@(private = "file", require_results)
-scan_comment :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check {
+@(private = "file")
+scan_comment :: proc(t: ^Tokenizer, start: int, out: ^Token) #no_bounds_check {
 	Comment_Sub :: enum u8 {
 		Start,
 		Start_Dash,
@@ -1333,13 +1568,14 @@ scan_comment :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check {
 			sc := src[stop]
 			if sc == '-' && stop + 2 < end && src[stop + 1] == '-' && src[stop + 2] == '>' {
 				t.pos = stop + 3
-				return Token{
+				out^ = Token{
 					kind      = .Comment,
 					span      = tok_span(t, start, t.pos),
 					data_span = tok_span(t, data_start, stop),
 					raw       = src[start:t.pos],
 					data      = src[data_start:stop],
 				}
+				return
 			}
 			fast_ok = false
 			break
@@ -1351,7 +1587,8 @@ scan_comment :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check {
 	if sb_err != .None {
 		tok_emit_oom(t)
 		t.pos = end
-		return Token{kind = .Comment, span = tok_span(t, start, end)}
+		out^ = Token{kind = .Comment, span = tok_span(t, start, end)}
+		return
 	}
 
 	sub := Comment_Sub.Start
@@ -1522,7 +1759,7 @@ scan_comment :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check {
 	}
 
 	t.pos = pos
-	return Token{
+	out^ = Token{
 		kind      = .Comment,
 		span      = tok_span(t, start, pos),
 		data_span = tok_span(t, data_start, max(data_start, data_end)),
@@ -1532,8 +1769,8 @@ scan_comment :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check {
 }
 
 // Bogus comment state (§13.2.5.41): consumes until `>` or EOF; replaces NUL with U+FFFD and CR with LF.
-@(private = "file", require_results)
-scan_bogus_comment :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check {
+@(private = "file")
+scan_bogus_comment :: proc(t: ^Tokenizer, start: int, out: ^Token) #no_bounds_check {
 	src := t.src
 	end := t.end
 	data_start := t.pos
@@ -1557,7 +1794,7 @@ scan_bogus_comment :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check 
 
 	raw_data := src[data_start:data_end]
 	data := tok_normalize_nul_cr(t, raw_data, replace_nul = true) if has_nul_or_cr else raw_data
-	return Token{
+	out^ = Token{
 		kind      = .Comment,
 		span      = tok_span(t, start, pos),
 		data_span = tok_span(t, data_start, data_end),
@@ -1571,7 +1808,7 @@ scan_bogus_comment :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check 
 // Matches 2026 html5lib-tests PI rules: ASCII-alpha target emits Processing_Instruction (EOF discards
 // with `eof-in-processing-instruction`), while non-alpha after `<?` falls back to bogus comment.
 @(private = "file", require_results)
-scan_processing_instruction :: proc(t: ^Tokenizer, start: int) -> (Token, bool) #no_bounds_check {
+scan_processing_instruction :: proc(t: ^Tokenizer, start: int, out: ^Token) -> bool #no_bounds_check {
 	src := t.src
 	end := t.end
 	pos := start + 2
@@ -1579,13 +1816,14 @@ scan_processing_instruction :: proc(t: ^Tokenizer, start: int) -> (Token, bool) 
 	if pos >= end {
 		tok_emit_diag(t, DIAG_M_HTML_UNCLOSED_PI, tok_span(t, start, end), "html.eof_in_pi", "unexpected EOF in processing instruction")
 		t.pos = end
-		return {}, false
+		return false
 	}
 
 	if !is_ascii_alpha(src[pos]) {
 		tok_emit_diag(t, DIAG_M_HTML_INVALID_PI, tok_span(t, start, min(pos + 1, end)), "html.invalid_pi", "processing instruction must start with an ASCII letter immediately after `<?`")
 		t.pos = start + 1
-		return scan_bogus_comment(t, start), true
+		scan_bogus_comment(t, start, out)
+		return true
 	}
 
 	target_start := pos
@@ -1597,13 +1835,13 @@ scan_processing_instruction :: proc(t: ^Tokenizer, start: int) -> (Token, bool) 
 	if pos >= end {
 		tok_emit_diag(t, DIAG_M_HTML_UNCLOSED_PI, tok_span(t, start, end), "html.eof_in_pi", "unclosed processing instruction")
 		t.pos = end
-		return {}, false
+		return false
 	}
 
 	if src[pos] == '>' {
 		pos += 1
 		t.pos = pos
-		return Token{
+		out^ = Token{
 			kind      = .Processing_Instruction,
 			span      = tok_span(t, start, pos),
 			name_span = tok_span(t, target_start, target_end),
@@ -1611,13 +1849,14 @@ scan_processing_instruction :: proc(t: ^Tokenizer, start: int) -> (Token, bool) 
 			raw       = src[start:pos],
 			name      = src[target_start:target_end],
 			data      = "",
-		}, true
+		}
+		return true
 	}
 
 	if src[pos] == '?' && pos + 1 < end && src[pos + 1] == '>' {
 		pos += 2
 		t.pos = pos
-		return Token{
+		out^ = Token{
 			kind      = .Processing_Instruction,
 			span      = tok_span(t, start, pos),
 			name_span = tok_span(t, target_start, target_end),
@@ -1625,7 +1864,8 @@ scan_processing_instruction :: proc(t: ^Tokenizer, start: int) -> (Token, bool) 
 			raw       = src[start:pos],
 			name      = src[target_start:target_end],
 			data      = "",
-		}, true
+		}
+		return true
 	}
 
 	data_start := simd_skip_html_ws(src, pos, end)
@@ -1649,13 +1889,13 @@ scan_processing_instruction :: proc(t: ^Tokenizer, start: int) -> (Token, bool) 
 	if !closed {
 		tok_emit_diag(t, DIAG_M_HTML_UNCLOSED_PI, tok_span(t, start, end), "html.eof_in_pi", "unclosed processing instruction")
 		t.pos = end
-		return {}, false
+		return false
 	}
 
 	t.pos = pos
 	raw_data := src[data_start:max(data_start, data_end)]
 	data := tok_normalize_nul_cr(t, raw_data, replace_nul = true)
-	return Token{
+	out^ = Token{
 		kind      = .Processing_Instruction,
 		span      = tok_span(t, start, pos),
 		name_span = tok_span(t, target_start, target_end),
@@ -1663,12 +1903,13 @@ scan_processing_instruction :: proc(t: ^Tokenizer, start: int) -> (Token, bool) 
 		raw       = src[start:pos],
 		name      = src[target_start:target_end],
 		data      = data,
-	}, true
+	}
+	return true
 }
 
 // Standalone CDATA token scanner (`<![CDATA[...]]>`) when `emit_cdata_tokens` is true.
-@(private = "file", require_results)
-scan_cdata_token :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check {
+@(private = "file")
+scan_cdata_token :: proc(t: ^Tokenizer, start: int, out: ^Token) #no_bounds_check {
 	src := t.src
 	end := t.end
 	data_start := t.pos
@@ -1700,7 +1941,7 @@ scan_cdata_token :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check {
 	t.pos = pos
 	raw_data := src[data_start:data_end]
 	data := tok_normalize_nul_cr(t, raw_data, replace_nul = false)
-	return Token{
+	out^ = Token{
 		kind      = .Cdata,
 		span      = tok_span(t, start, pos),
 		data_span = tok_span(t, data_start, data_end),
@@ -1710,8 +1951,13 @@ scan_cdata_token :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check {
 }
 
 // Exact WHATWG §13.2.5.53-67 DOCTYPE state machine.
+@(private = "file")
+scan_doctype :: proc(t: ^Tokenizer, start: int, out: ^Token) #no_bounds_check {
+	out^ = scan_doctype_val(t, start)
+}
+
 @(private = "file", require_results)
-scan_doctype :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check {
+scan_doctype_val :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check {
 	src := t.src
 	end := t.end
 	pos := t.pos
@@ -2124,14 +2370,14 @@ scan_doctype :: proc(t: ^Tokenizer, start: int) -> Token #no_bounds_check {
 // =============================================================================
 
 @(private = "file", require_results)
-scan_rcdata_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
+scan_rcdata_state :: proc(t: ^Tokenizer, out: ^Token) -> bool #no_bounds_check {
 	src := t.src
 	end := t.end
 	start := t.pos
 
 	if is_appropriate_end_tag_at(t, start) {
 		t.state = .Data
-		return scan_tag(t, true)
+		return scan_tag(t, true, out)
 	}
 
 	use_sb := false
@@ -2143,7 +2389,7 @@ scan_rcdata_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 		stop := simd_find_text_stop(src, pos, end)
 		if use_sb && stop > pos {
 			if !sb_write_str(t, &sb, src[pos:stop]) {
-				return {}, false
+				return false
 			}
 		}
 		pos = stop
@@ -2156,7 +2402,7 @@ scan_rcdata_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 				break
 			}
 			if use_sb && !sb_write_byte(t, &sb, '<') {
-				return {}, false
+				return false
 			}
 			pos += 1
 			continue
@@ -2167,15 +2413,15 @@ scan_rcdata_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 				sb, sb_err = strings.builder_make_len_cap(0, (pos - start) + 32, t.alloc)
 				if sb_err != .None {
 					tok_emit_oom(t)
-					return {}, false
+					return false
 				}
 				use_sb = true
 				if pos > start && !sb_write_str(t, &sb, src[start:pos]) {
-					return {}, false
+					return false
 				}
 			}
 			if !sb_write_byte(t, &sb, '\n') {
-				return {}, false
+				return false
 			}
 			pos = skip_cr_or_crlf(src, pos, end)
 			continue
@@ -2187,15 +2433,15 @@ scan_rcdata_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 				sb, sb_err = strings.builder_make_len_cap(0, (pos - start) + 32, t.alloc)
 				if sb_err != .None {
 					tok_emit_oom(t)
-					return {}, false
+					return false
 				}
 				use_sb = true
 				if pos > start && !sb_write_str(t, &sb, src[start:pos]) {
-					return {}, false
+					return false
 				}
 			}
 			if !sb_write_str(t, &sb, "\uFFFD") {
-				return {}, false
+				return false
 			}
 			pos += 1
 			continue
@@ -2203,7 +2449,7 @@ scan_rcdata_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 		// c == '&'
 		if !t.decode_text {
 			if use_sb && !sb_write_byte(t, &sb, '&') {
-				return {}, false
+				return false
 			}
 			pos += 1
 			continue
@@ -2219,21 +2465,21 @@ scan_rcdata_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 				sb, sb_err = strings.builder_make_len_cap(0, (pos - start) + 32, t.alloc)
 				if sb_err != .None {
 					tok_emit_oom(t)
-					return {}, false
+					return false
 				}
 				use_sb = true
 				if pos > start && !sb_write_str(t, &sb, src[start:pos]) {
-					return {}, false
+					return false
 				}
 			}
 			if !sb_write_str(t, &sb, entity_result_string(&ref)) {
-				return {}, false
+				return false
 			}
 			pos += 1 + ref.consumed
 		} else {
 			lit_end := pos + 1 + ref.consumed
 			if use_sb && !sb_write_str(t, &sb, src[pos:lit_end]) {
-				return {}, false
+				return false
 			}
 			pos = lit_end
 		}
@@ -2242,24 +2488,25 @@ scan_rcdata_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 	t.pos = pos
 	raw := src[start:pos]
 	data := strings.to_string(sb) if use_sb else raw
-	return Token{
+	out^ = Token{
 		kind         = .Text,
 		span         = tok_span(t, start, pos),
 		raw          = raw,
 		data         = data,
 		has_entities = has_entities,
-	}, true
+	}
+	return true
 }
 
 @(private = "file", require_results)
-scan_rawtext_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
+scan_rawtext_state :: proc(t: ^Tokenizer, out: ^Token) -> bool #no_bounds_check {
 	src := t.src
 	end := t.end
 	start := t.pos
 
 	if is_appropriate_end_tag_at(t, start) {
 		t.state = .Data
-		return scan_tag(t, true)
+		return scan_tag(t, true, out)
 	}
 
 	use_sb := false
@@ -2270,7 +2517,7 @@ scan_rawtext_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 		stop := simd_find_rawtext_lt(src, pos, end)
 		if use_sb && stop > pos {
 			if !sb_write_str(t, &sb, src[pos:stop]) {
-				return {}, false
+				return false
 			}
 		}
 		pos = stop
@@ -2283,7 +2530,7 @@ scan_rawtext_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 				break
 			}
 			if use_sb && !sb_write_byte(t, &sb, '<') {
-				return {}, false
+				return false
 			}
 			pos += 1
 			continue
@@ -2294,15 +2541,15 @@ scan_rawtext_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 				sb, sb_err = strings.builder_make_len_cap(0, (pos - start) + 32, t.alloc)
 				if sb_err != .None {
 					tok_emit_oom(t)
-					return {}, false
+					return false
 				}
 				use_sb = true
 				if pos > start && !sb_write_str(t, &sb, src[start:pos]) {
-					return {}, false
+					return false
 				}
 			}
 			if !sb_write_byte(t, &sb, '\n') {
-				return {}, false
+				return false
 			}
 			pos = skip_cr_or_crlf(src, pos, end)
 			continue
@@ -2314,15 +2561,15 @@ scan_rawtext_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 			sb, sb_err = strings.builder_make_len_cap(0, (pos - start) + 32, t.alloc)
 			if sb_err != .None {
 				tok_emit_oom(t)
-				return {}, false
+				return false
 			}
 			use_sb = true
 			if pos > start && !sb_write_str(t, &sb, src[start:pos]) {
-				return {}, false
+				return false
 			}
 		}
 		if !sb_write_str(t, &sb, "\uFFFD") {
-			return {}, false
+			return false
 		}
 		pos += 1
 	}
@@ -2330,24 +2577,25 @@ scan_rawtext_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
 	t.pos = pos
 	raw := src[start:pos]
 	data := strings.to_string(sb) if use_sb else raw
-	return Token{
+	out^ = Token{
 		kind = .Text,
 		span = tok_span(t, start, pos),
 		raw  = raw,
 		data = data,
-	}, true
+	}
+	return true
 }
 
 // Script data, Script data escaped, and Script data double-escaped states (§13.2.5.4, 15-31).
 @(private = "file", require_results)
-scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
+scan_script_data_state :: proc(t: ^Tokenizer, out: ^Token) -> bool #no_bounds_check {
 	src := t.src
 	end := t.end
 	start := t.pos
 
 	if (t.state == .Script_Data || t.state == .Script_Data_Escaped) && is_appropriate_end_tag_at(t, start) {
 		t.state = .Data
-		return scan_tag(t, true)
+		return scan_tag(t, true, out)
 	}
 
 	use_sb := false
@@ -2361,7 +2609,7 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 			stop := simd_find_rawtext_lt(src, pos, end)
 			if use_sb && stop > pos {
 				if !sb_write_str(t, &sb, src[pos:stop]) {
-					return {}, false
+					return false
 				}
 			}
 			pos = stop
@@ -2375,15 +2623,17 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 				}
 				if has_exact_prefix(src, pos, end, "<!--") {
 					if use_sb && !sb_write_str(t, &sb, "<!--") {
-						return {}, false
+						return false
 					}
 					pos += 4
 					state = .Script_Data_Escaped
-					dash_count = 0
+					// WHATWG §13.2.5.19 -> §13.2.5.22: enter Script data escaped dash dash state
+					// so `<!-->` and `<!--->` immediately return to `.Script_Data`.
+					dash_count = 2
 					continue
 				}
 				if use_sb && !sb_write_byte(t, &sb, '<') {
-					return {}, false
+					return false
 				}
 				pos += 1
 				continue
@@ -2394,15 +2644,15 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 					sb, sb_err = strings.builder_make_len_cap(0, (pos - start) + 32, t.alloc)
 					if sb_err != .None {
 						tok_emit_oom(t)
-						return {}, false
+						return false
 					}
 					use_sb = true
 					if pos > start && !sb_write_str(t, &sb, src[start:pos]) {
-						return {}, false
+						return false
 					}
 				}
 				if !sb_write_byte(t, &sb, '\n') {
-					return {}, false
+					return false
 				}
 				pos = skip_cr_or_crlf(src, pos, end)
 				continue
@@ -2414,15 +2664,15 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 				sb, sb_err = strings.builder_make_len_cap(0, (pos - start) + 32, t.alloc)
 				if sb_err != .None {
 					tok_emit_oom(t)
-					return {}, false
+					return false
 				}
 				use_sb = true
 				if pos > start && !sb_write_str(t, &sb, src[start:pos]) {
-					return {}, false
+					return false
 				}
 			}
 			if !sb_write_str(t, &sb, "\uFFFD") {
-				return {}, false
+				return false
 			}
 			pos += 1
 			continue
@@ -2433,7 +2683,7 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 			stop := simd_find_script_escaped_stop(src, pos, end)
 			if use_sb && stop > pos {
 				if !sb_write_str(t, &sb, src[pos:stop]) {
-					return {}, false
+					return false
 				}
 			}
 			pos = stop
@@ -2445,7 +2695,7 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 		c := src[pos]
 		if c == '-' {
 			if use_sb && !sb_write_byte(t, &sb, '-') {
-				return {}, false
+				return false
 			}
 			if dash_count < 2 {
 				dash_count += 1
@@ -2455,7 +2705,7 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 		}
 		if c == '>' && dash_count == 2 {
 			if use_sb && !sb_write_byte(t, &sb, '>') {
-				return {}, false
+				return false
 			}
 			dash_count = 0
 			state = .Script_Data
@@ -2472,7 +2722,7 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 				if matches_tag_delim_ci(src, pos + 1, end, "script") {
 					// Enter Script_Data_Double_Escaped (consume "<script" + delimiter).
 					if use_sb && !sb_write_str(t, &sb, src[pos:pos + 7]) {
-						return {}, false
+						return false
 					}
 					pos += 7
 					state = .Script_Data_Double_Escaped
@@ -2482,7 +2732,7 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 				// Script_Data_Double_Escaped: `</script[ws|/|> ]` returns to Script_Data_Escaped.
 				if pos + 2 < end && src[pos + 1] == '/' && matches_tag_delim_ci(src, pos + 2, end, "script") {
 					if use_sb && !sb_write_str(t, &sb, src[pos:pos + 8]) {
-						return {}, false
+						return false
 					}
 					pos += 8
 					state = .Script_Data_Escaped
@@ -2490,7 +2740,7 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 				}
 			}
 			if use_sb && !sb_write_byte(t, &sb, '<') {
-				return {}, false
+				return false
 			}
 			pos += 1
 			continue
@@ -2502,15 +2752,15 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 				sb, sb_err = strings.builder_make_len_cap(0, (pos - start) + 32, t.alloc)
 				if sb_err != .None {
 					tok_emit_oom(t)
-					return {}, false
+					return false
 				}
 				use_sb = true
 				if pos > start && !sb_write_str(t, &sb, src[start:pos]) {
-					return {}, false
+					return false
 				}
 			}
 			if !sb_write_byte(t, &sb, '\n') {
-				return {}, false
+				return false
 			}
 			pos = skip_cr_or_crlf(src, pos, end)
 			continue
@@ -2523,22 +2773,22 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 				sb, sb_err = strings.builder_make_len_cap(0, (pos - start) + 32, t.alloc)
 				if sb_err != .None {
 					tok_emit_oom(t)
-					return {}, false
+					return false
 				}
 				use_sb = true
 				if pos > start && !sb_write_str(t, &sb, src[start:pos]) {
-					return {}, false
+					return false
 				}
 			}
 			if !sb_write_str(t, &sb, "\uFFFD") {
-				return {}, false
+				return false
 			}
 			pos += 1
 			continue
 		}
 
 		if use_sb && !sb_write_byte(t, &sb, c) {
-			return {}, false
+			return false
 		}
 		pos += 1
 	}
@@ -2547,17 +2797,18 @@ scan_script_data_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check 
 	t.state = state
 	raw := src[start:pos]
 	data := strings.to_string(sb) if use_sb else raw
-	return Token{
+	out^ = Token{
 		kind = .Text,
 		span = tok_span(t, start, pos),
 		raw  = raw,
 		data = data,
-	}, true
+	}
+	return true
 }
 
 // PLAINTEXT state (§13.2.5.5): consumes all remaining bytes as text; replaces NUL with U+FFFD and CR with LF.
-@(private = "file", require_results)
-scan_plaintext_state :: proc(t: ^Tokenizer) -> Token #no_bounds_check {
+@(private = "file")
+scan_plaintext_state :: proc(t: ^Tokenizer, out: ^Token) #no_bounds_check {
 	src := t.src
 	start := t.pos
 	end := t.end
@@ -2565,7 +2816,7 @@ scan_plaintext_state :: proc(t: ^Tokenizer) -> Token #no_bounds_check {
 
 	raw := src[start:end]
 	data := tok_normalize_nul_cr(t, raw, replace_nul = true)
-	return Token{
+	out^ = Token{
 		kind = .Text,
 		span = tok_span(t, start, end),
 		raw  = raw,
@@ -2575,7 +2826,7 @@ scan_plaintext_state :: proc(t: ^Tokenizer) -> Token #no_bounds_check {
 
 // CDATA section state (§13.2.5.68-70): emits text until `]]>`, then switches back to Data state.
 @(private = "file", require_results)
-scan_cdata_section_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_check {
+scan_cdata_section_state :: proc(t: ^Tokenizer, out: ^Token) -> bool #no_bounds_check {
 	src := t.src
 	end := t.end
 	start := t.pos
@@ -2583,7 +2834,7 @@ scan_cdata_section_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_chec
 	if has_exact_prefix(src, start, end, "]]>") {
 		t.pos = start + 3
 		t.state = .Data
-		return {}, false
+		return false
 	}
 
 	pos := start
@@ -2620,13 +2871,14 @@ scan_cdata_section_state :: proc(t: ^Tokenizer) -> (Token, bool) #no_bounds_chec
 
 	raw := src[start:data_end]
 	if len(raw) == 0 {
-		return {}, false
+		return false
 	}
 	data := tok_normalize_nul_cr(t, raw, replace_nul = false) if has_cr else raw
-	return Token{
+	out^ = Token{
 		kind = .Text,
 		span = tok_span(t, start, data_end),
 		raw  = raw,
 		data = data,
-	}, true
+	}
+	return true
 }

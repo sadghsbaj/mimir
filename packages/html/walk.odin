@@ -29,10 +29,10 @@ walk_document :: proc(doc: ^Document, v: ^Visitor) {
 
 // Walk a single HTML AST node and its descendants. Returns `false` if traversal was stopped early.
 walk_node :: proc(node: Node, v: ^Visitor, depth: u32 = 0) -> bool {
-	if node == nil || v == nil {
+	if node == nil || v == nil || node_header(node) == nil {
 		return true
 	}
-	limit := v.max_depth if v.max_depth > 0 else MAX_HARD_DEPTH
+	limit := min(v.max_depth, MAX_HARD_DEPTH) if v.max_depth > 0 else MAX_HARD_DEPTH
 	if depth > limit {
 		return true
 	}
@@ -244,7 +244,12 @@ query_elements_by_tag :: proc(
 
 	walk_document(doc, &v)
 	if ctx.error != .None {
+		delete(ctx.out)
 		return nil, ctx.error
+	}
+	if len(ctx.out) == 0 {
+		delete(ctx.out)
+		return nil, .None
 	}
 	return ctx.out[:], .None
 }
@@ -311,8 +316,8 @@ find_embedded_sections :: proc(
 				}
 			}
 
-			// `<script>` body section.
-			if e.namespace == .Html && e.lower_tag_name == "script" && !sp.is_empty(e.body_span) {
+			// `<script>` body section (HTML and SVG).
+			if (e.namespace == .Html || e.namespace == .Svg) && e.lower_tag_name == "script" && sp.is_valid(e.body_span) && !sp.is_empty(e.body_span) {
 				if _, aerr := append(&c.out, Embedded_Section{
 					kind        = .Script,
 					script_kind = script_kind(e),
@@ -324,8 +329,8 @@ find_embedded_sections :: proc(
 				}
 			}
 
-			// `<style>` body section.
-			if e.namespace == .Html && e.lower_tag_name == "style" && !sp.is_empty(e.body_span) {
+			// `<style>` body section (HTML and SVG).
+			if (e.namespace == .Html || e.namespace == .Svg) && e.lower_tag_name == "style" && sp.is_valid(e.body_span) && !sp.is_empty(e.body_span) {
 				if _, aerr := append(&c.out, Embedded_Section{
 					kind    = .Style,
 					span    = e.body_span,
@@ -342,7 +347,12 @@ find_embedded_sections :: proc(
 
 	walk_document(doc, &v)
 	if ctx.error != .None {
+		delete(ctx.out)
 		return nil, ctx.error
+	}
+	if len(ctx.out) == 0 {
+		delete(ctx.out)
+		return nil, .None
 	}
 	return ctx.out[:], .None
 }

@@ -86,144 +86,602 @@ ascii_eq_ignore_case :: proc "contextless" (a, b: string) -> bool #no_bounds_che
 }
 
 // =============================================================================
-// HTML5 Element Classification & Implicit-Closing Tables
+// O(1) Known_Tag Classification, Content Models & Bitset Tables
+// =============================================================================
+
+// Compact enum of all HTML5/SVG/MathML tags participating in content-model,
+// implicit-closing, or foreign-namespace rules (116 entries <= 128 -> 16B bit_set).
+Known_Tag :: enum u8 {
+	Unknown = 0,
+
+	// Void elements (14)
+	Area,
+	Base,
+	Br,
+	Col,
+	Embed,
+	Hr,
+	Img,
+	Input,
+	Link,
+	Meta,
+	Param,
+	Source,
+	Track,
+	Wbr,
+
+	// RCDATA (2)
+	Title,
+	Textarea,
+
+	// RAWTEXT (5)
+	Style,
+	Xmp,
+	Iframe,
+	Noembed,
+	Noframes,
+
+	// Script / Plaintext (2)
+	Script,
+	Plaintext,
+
+	// Foreign roots & integration / MathML special (12)
+	Svg,
+	Math,
+	Foreignobject,
+	Desc,
+	Mi,
+	Mo,
+	Mn,
+	Ms,
+	Mtext,
+	Annotation_Xml,
+	Mglyph,
+	Malignmark,
+
+	// Document & structure / implicit closing (29)
+	Html,
+	Head,
+	Body,
+	Frameset,
+	P,
+	Li,
+	Dt,
+	Dd,
+	Option,
+	Optgroup,
+	Rt,
+	Rp,
+	Td,
+	Th,
+	Tr,
+	Thead,
+	Tbody,
+	Tfoot,
+	Colgroup,
+	Caption,
+	Table,
+	Template,
+	Ul,
+	Ol,
+	Menu,
+	Dl,
+	Select,
+	Datalist,
+	Ruby,
+
+	// `</p>` non-omissible parent exceptions (7)
+	A,
+	Audio,
+	Del,
+	Ins,
+	Map,
+	Noscript,
+	Video,
+
+	// Block tags that implicitly close `<p>` (25)
+	Address,
+	Article,
+	Aside,
+	Blockquote,
+	Details,
+	Dialog,
+	Div,
+	Fieldset,
+	Figcaption,
+	Figure,
+	Footer,
+	Form,
+	H1,
+	H2,
+	H3,
+	H4,
+	H5,
+	H6,
+	Header,
+	Hgroup,
+	Main,
+	Nav,
+	Pre,
+	Search,
+	Section,
+
+	// Additional WHATWG §13.2.6.5 foreign HTML breakout tags (19)
+	B,
+	Big,
+	Center,
+	Code,
+	Em,
+	Font,
+	I,
+	Listing,
+	Nobr,
+	S,
+	Small,
+	Span,
+	Strong,
+	Strike,
+	Sub,
+	Sup,
+	Tt,
+	U,
+	Var,
+}
+
+Known_Tag_Set :: bit_set[Known_Tag; u128]
+
+#assert(size_of(Known_Tag_Set) == 16 && align_of(Known_Tag_Set) == 16)
+
+// Classify a lowercase tag name into `Known_Tag` via length + first-byte dispatch.
+@(require_results)
+classify_known_tag :: proc "contextless" (lower_tag: string) -> Known_Tag #no_bounds_check {
+	switch len(lower_tag) {
+	case 1:
+		switch lower_tag[0] {
+		case 'p': return .P
+		case 'a': return .A
+		case 'b': return .B
+		case 'i': return .I
+		case 's': return .S
+		case 'u': return .U
+		}
+	case 2:
+		switch lower_tag[0] {
+		case 't':
+			switch lower_tag[1] {
+			case 'd': return .Td
+			case 'r': return .Tr
+			case 'h': return .Th
+			case 't': return .Tt
+			}
+		case 'l':
+			if lower_tag[1] == 'i' { return .Li }
+		case 'b':
+			if lower_tag[1] == 'r' { return .Br }
+		case 'h':
+			switch lower_tag[1] {
+			case '1': return .H1
+			case '2': return .H2
+			case '3': return .H3
+			case '4': return .H4
+			case '5': return .H5
+			case '6': return .H6
+			case 'r': return .Hr
+			}
+		case 'd':
+			switch lower_tag[1] {
+			case 'd': return .Dd
+			case 'l': return .Dl
+			case 't': return .Dt
+			}
+		case 'u':
+			if lower_tag[1] == 'l' { return .Ul }
+		case 'o':
+			if lower_tag[1] == 'l' { return .Ol }
+		case 'e':
+			if lower_tag[1] == 'm' { return .Em }
+		case 'm':
+			switch lower_tag[1] {
+			case 'i': return .Mi
+			case 'o': return .Mo
+			case 'n': return .Mn
+			case 's': return .Ms
+			}
+		case 'r':
+			switch lower_tag[1] {
+			case 't': return .Rt
+			case 'p': return .Rp
+			}
+		}
+	case 3:
+		switch lower_tag[0] {
+		case 'd':
+			if lower_tag == "div" { return .Div }
+			if lower_tag == "del" { return .Del }
+		case 'i':
+			if lower_tag == "img" { return .Img }
+			if lower_tag == "ins" { return .Ins }
+		case 's':
+			if lower_tag == "svg" { return .Svg }
+			if lower_tag == "sub" { return .Sub }
+			if lower_tag == "sup" { return .Sup }
+		case 'n':
+			if lower_tag == "nav" { return .Nav }
+		case 'p':
+			if lower_tag == "pre" { return .Pre }
+		case 'c':
+			if lower_tag == "col" { return .Col }
+		case 'b':
+			if lower_tag == "big" { return .Big }
+		case 'm':
+			if lower_tag == "map" { return .Map }
+		case 'v':
+			if lower_tag == "var" { return .Var }
+		case 'w':
+			if lower_tag == "wbr" { return .Wbr }
+		case 'x':
+			if lower_tag == "xmp" { return .Xmp }
+		}
+	case 4:
+		switch lower_tag[0] {
+		case 's':
+			if lower_tag == "span" { return .Span }
+		case 'm':
+			if lower_tag == "meta" { return .Meta }
+			if lower_tag == "main" { return .Main }
+			if lower_tag == "math" { return .Math }
+			if lower_tag == "menu" { return .Menu }
+		case 'h':
+			if lower_tag == "html" { return .Html }
+			if lower_tag == "head" { return .Head }
+		case 'b':
+			if lower_tag == "body" { return .Body }
+			if lower_tag == "base" { return .Base }
+		case 'l':
+			if lower_tag == "link" { return .Link }
+		case 'c':
+			if lower_tag == "code" { return .Code }
+		case 'f':
+			if lower_tag == "form" { return .Form }
+			if lower_tag == "font" { return .Font }
+		case 'a':
+			if lower_tag == "area" { return .Area }
+		case 'd':
+			if lower_tag == "desc" { return .Desc }
+		case 'n':
+			if lower_tag == "nobr" { return .Nobr }
+		case 'r':
+			if lower_tag == "ruby" { return .Ruby }
+		}
+	case 5:
+		switch lower_tag[0] {
+		case 't':
+			if lower_tag == "table" { return .Table }
+			if lower_tag == "tbody" { return .Tbody }
+			if lower_tag == "thead" { return .Thead }
+			if lower_tag == "tfoot" { return .Tfoot }
+			if lower_tag == "title" { return .Title }
+			if lower_tag == "track" { return .Track }
+		case 's':
+			if lower_tag == "style" { return .Style }
+			if lower_tag == "small" { return .Small }
+		case 'i':
+			if lower_tag == "input" { return .Input }
+		case 'a':
+			if lower_tag == "aside" { return .Aside }
+			if lower_tag == "audio" { return .Audio }
+		case 'e':
+			if lower_tag == "embed" { return .Embed }
+		case 'm':
+			if lower_tag == "mtext" { return .Mtext }
+		case 'p':
+			if lower_tag == "param" { return .Param }
+		case 'v':
+			if lower_tag == "video" { return .Video }
+		}
+	case 6:
+		switch lower_tag[0] {
+		case 's':
+			if lower_tag == "script" { return .Script }
+			if lower_tag == "strong" { return .Strong }
+			if lower_tag == "select" { return .Select }
+			if lower_tag == "source" { return .Source }
+			if lower_tag == "search" { return .Search }
+			if lower_tag == "strike" { return .Strike }
+		case 'h':
+			if lower_tag == "header" { return .Header }
+			if lower_tag == "hgroup" { return .Hgroup }
+		case 'f':
+			if lower_tag == "footer" { return .Footer }
+			if lower_tag == "figure" { return .Figure }
+		case 'o':
+			if lower_tag == "option" { return .Option }
+		case 'i':
+			if lower_tag == "iframe" { return .Iframe }
+		case 'd':
+			if lower_tag == "dialog" { return .Dialog }
+		case 'c':
+			if lower_tag == "center" { return .Center }
+		case 'm':
+			if lower_tag == "mglyph" { return .Mglyph }
+		}
+	case 7:
+		switch lower_tag[0] {
+		case 's':
+			if lower_tag == "section" { return .Section }
+		case 'a':
+			if lower_tag == "article" { return .Article }
+			if lower_tag == "address" { return .Address }
+		case 'c':
+			if lower_tag == "caption" { return .Caption }
+		case 'd':
+			if lower_tag == "details" { return .Details }
+		case 'l':
+			if lower_tag == "listing" { return .Listing }
+		case 'n':
+			if lower_tag == "noembed" { return .Noembed }
+		}
+	case 8:
+		switch lower_tag[0] {
+		case 't':
+			if lower_tag == "textarea" { return .Textarea }
+			if lower_tag == "template" { return .Template }
+		case 'c':
+			if lower_tag == "colgroup" { return .Colgroup }
+		case 'f':
+			if lower_tag == "fieldset" { return .Fieldset }
+			if lower_tag == "frameset" { return .Frameset }
+		case 'o':
+			if lower_tag == "optgroup" { return .Optgroup }
+		case 'n':
+			if lower_tag == "noscript" { return .Noscript }
+			if lower_tag == "noframes" { return .Noframes }
+		case 'd':
+			if lower_tag == "datalist" { return .Datalist }
+		}
+	case 9:
+		if lower_tag == "plaintext" { return .Plaintext }
+	case 10:
+		switch lower_tag[0] {
+		case 'b':
+			if lower_tag == "blockquote" { return .Blockquote }
+		case 'f':
+			if lower_tag == "figcaption" { return .Figcaption }
+		case 'm':
+			if lower_tag == "malignmark" { return .Malignmark }
+		}
+	case 13:
+		if lower_tag == "foreignobject" { return .Foreignobject }
+	case 14:
+		if lower_tag == "annotation-xml" { return .Annotation_Xml }
+	}
+	return .Unknown
+}
+
+@(rodata)
+KNOWN_CONTENT_MODEL := #partial [Known_Tag]Content_Model{
+	.Area      = .Void,
+	.Base      = .Void,
+	.Br        = .Void,
+	.Col       = .Void,
+	.Embed     = .Void,
+	.Hr        = .Void,
+	.Img       = .Void,
+	.Input     = .Void,
+	.Link      = .Void,
+	.Meta      = .Void,
+	.Param     = .Void,
+	.Source    = .Void,
+	.Track     = .Void,
+	.Wbr       = .Void,
+	.Title     = .Rcdata,
+	.Textarea  = .Rcdata,
+	.Style     = .Raw_Text,
+	.Xmp       = .Raw_Text,
+	.Iframe    = .Raw_Text,
+	.Noembed   = .Raw_Text,
+	.Noframes  = .Raw_Text,
+	.Script    = .Script_Data,
+	.Plaintext = .Plaintext,
+}
+
+@(rodata)
+IMPLICIT_CLOSE_ON_START := #partial [Known_Tag]Known_Tag_Set{
+	.P = {
+		.Address, .Article, .Aside, .Blockquote, .Caption, .Col, .Colgroup,
+		.Dd, .Details, .Dialog, .Div, .Dl, .Dt, .Fieldset, .Figcaption,
+		.Figure, .Footer, .Form, .H1, .H2, .H3, .H4, .H5, .H6, .Header,
+		.Hgroup, .Hr, .Li, .Main, .Menu, .Nav, .Ol, .P, .Pre, .Search,
+		.Section, .Table, .Tbody, .Td, .Tfoot, .Th, .Thead, .Tr, .Ul,
+	},
+	.Li       = {.Li},
+	.Dt       = {.Dt, .Dd},
+	.Dd       = {.Dt, .Dd},
+	.Option   = {.Option, .Optgroup},
+	.Optgroup = {.Optgroup},
+	.Rt       = {.Rt, .Rp},
+	.Rp       = {.Rt, .Rp},
+	.Caption  = {.Caption, .Col, .Colgroup, .Tbody, .Td, .Tfoot, .Th, .Thead, .Tr},
+	.Td       = {.Caption, .Col, .Colgroup, .Tbody, .Td, .Tfoot, .Th, .Thead, .Tr},
+	.Th       = {.Caption, .Col, .Colgroup, .Tbody, .Td, .Tfoot, .Th, .Thead, .Tr},
+	.Tr       = {.Caption, .Col, .Colgroup, .Tbody, .Tfoot, .Thead, .Tr},
+	.Thead    = {.Caption, .Col, .Colgroup, .Tbody, .Tfoot, .Thead},
+	.Tbody    = {.Caption, .Col, .Colgroup, .Tbody, .Tfoot, .Thead},
+	.Tfoot    = {.Caption, .Col, .Colgroup, .Tbody, .Tfoot, .Thead},
+	.Head     = {.Body, .Frameset},
+}
+
+P_NO_IMPLICIT_CLOSE_PARENTS :: Known_Tag_Set{
+	.A, .Audio, .Del, .Ins, .Map, .Noscript, .Video,
+}
+
+@(rodata)
+IMPLICIT_CLOSE_ON_END := #partial [Known_Tag]Known_Tag_Set{
+	.Li       = {.Ul, .Ol, .Menu},
+	.Dt       = {.Dl},
+	.Dd       = {.Dl},
+	.Option   = {.Select, .Optgroup, .Datalist},
+	.Optgroup = {.Select},
+	.Rt       = {.Ruby},
+	.Rp       = {.Ruby},
+	.Caption  = {.Table},
+	.Td       = {.Tr, .Thead, .Tbody, .Tfoot, .Table},
+	.Th       = {.Tr, .Thead, .Tbody, .Tfoot, .Table},
+	.Tr       = {.Thead, .Tbody, .Tfoot, .Table},
+	.Thead    = {.Table},
+	.Tbody    = {.Table},
+	.Tfoot    = {.Table},
+	.Colgroup = {.Table},
+	.Head     = {.Html},
+	.Body     = {.Html},
+}
+
+IMPLICIT_CLOSE_AT_EOF :: Known_Tag_Set{
+	.Html, .Head, .Body, .P, .Li, .Dt, .Dd, .Option, .Optgroup,
+	.Thead, .Tbody, .Tfoot, .Tr, .Td, .Th, .Colgroup, .Caption, .Rt, .Rp,
+}
+
+SVG_HTML_INTEGRATION_TAGS :: Known_Tag_Set{
+	.Foreignobject, .Desc, .Title,
+}
+
+MATHML_TEXT_INTEGRATION_TAGS :: Known_Tag_Set{
+	.Mi, .Mo, .Mn, .Ms, .Mtext,
+}
+
+// WHATWG §13.2.6.5 start tags that break out of foreign content (excluding conditional `<font>`).
+FOREIGN_BREAKOUT_TAGS :: Known_Tag_Set{
+	.B, .Big, .Blockquote, .Body, .Br, .Center, .Code, .Dd, .Div, .Dl, .Dt,
+	.Em, .Embed, .H1, .H2, .H3, .H4, .H5, .H6, .Head, .Hr, .I, .Img, .Li,
+	.Listing, .Menu, .Meta, .Nobr, .Ol, .P, .Pre, .Ruby, .S, .Small, .Span,
+	.Strong, .Strike, .Sub, .Sup, .Table, .Tt, .U, .Ul, .Var,
+}
+
+@(require_results)
+html_content_model_known :: #force_inline proc "contextless" (tag: Known_Tag) -> Content_Model {
+	return KNOWN_CONTENT_MODEL[tag]
+}
+
+@(require_results)
+is_void_known :: #force_inline proc "contextless" (tag: Known_Tag) -> bool {
+	return KNOWN_CONTENT_MODEL[tag] == .Void
+}
+
+@(require_results)
+should_implicitly_close_on_start_known :: #force_inline proc "contextless" (open_tag, next_tag: Known_Tag) -> bool {
+	if open_tag == .Colgroup {
+		return next_tag != .Col && next_tag != .Template
+	}
+	return next_tag in IMPLICIT_CLOSE_ON_START[open_tag]
+}
+
+@(require_results)
+can_implicitly_close_on_end_known :: #force_inline proc "contextless" (open_tag, parent_tag: Known_Tag) -> bool {
+	if open_tag == .P {
+		return parent_tag not_in P_NO_IMPLICIT_CLOSE_PARENTS
+	}
+	return parent_tag in IMPLICIT_CLOSE_ON_END[open_tag]
+}
+
+@(require_results)
+can_implicitly_close_at_eof_known :: #force_inline proc "contextless" (open_tag: Known_Tag) -> bool {
+	return open_tag in IMPLICIT_CLOSE_AT_EOF
+}
+
+@(require_results)
+is_svg_html_integration_known :: #force_inline proc "contextless" (tag: Known_Tag) -> bool {
+	return tag in SVG_HTML_INTEGRATION_TAGS
+}
+
+@(require_results)
+is_mathml_text_integration_known :: #force_inline proc "contextless" (tag: Known_Tag) -> bool {
+	return tag in MATHML_TEXT_INTEGRATION_TAGS
+}
+
+// Return true iff a MathML `<annotation-xml>` start tag has `encoding="text/html"` or
+// `encoding="application/xhtml+xml"` (ASCII case-insensitive) per WHATWG §13.2.6.5.
+@(require_results)
+is_mathml_annotation_xml_html_integration :: proc "contextless" (attrs: []Attribute) -> bool {
+	for i in 0 ..< len(attrs) {
+		a := &attrs[i]
+		if a.is_duplicate {
+			continue
+		}
+		if a.lower_name == "encoding" {
+			if !a.has_value {
+				return false
+			}
+			return ascii_eq_ignore_case(a.value, "text/html") ||
+			       ascii_eq_ignore_case(a.value, "application/xhtml+xml")
+		}
+	}
+	return false
+}
+
+// Return true iff a start tag breaks out of foreign content (SVG/MathML) per WHATWG §13.2.6.5.
+@(require_results)
+is_foreign_breakout_start_tag :: proc "contextless" (tag: Known_Tag, attrs: []Attribute) -> bool {
+	if tag in FOREIGN_BREAKOUT_TAGS {
+		return true
+	}
+	if tag == .Font {
+		for i in 0 ..< len(attrs) {
+			a := &attrs[i]
+			if a.is_duplicate {
+				continue
+			}
+			if a.lower_name == "color" || a.lower_name == "face" || a.lower_name == "size" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// =============================================================================
+// HTML5 Element Classification & Implicit-Closing Public Wrappers
 // =============================================================================
 
 // Return true iff lower_tag is one of the 14 HTML5 void elements.
 @(require_results)
 is_void_element :: proc "contextless" (lower_tag: string) -> bool {
-	switch lower_tag {
-	case "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr":
-		return true
-	}
-	return false
+	return is_void_known(classify_known_tag(lower_tag))
 }
 
 // Classify the HTML5 content model of an HTML-namespace element (expects lowercase tag).
 @(require_results)
 html_content_model :: proc "contextless" (lower_tag: string) -> Content_Model {
-	switch lower_tag {
-	case "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr":
-		return .Void
-	case "title", "textarea":
-		return .Rcdata
-	case "style", "xmp", "iframe", "noembed", "noframes":
-		return .Raw_Text
-	case "script":
-		return .Script_Data
-	case "plaintext":
-		return .Plaintext
-	}
-	return .Normal
+	return html_content_model_known(classify_known_tag(lower_tag))
 }
 
 // Return true iff opening `next_lower` implicitly closes `open_lower` per WHATWG HTML5 optional end tags.
 @(require_results)
 should_implicitly_close_on_start :: proc "contextless" (open_lower, next_lower: string) -> bool {
-	switch open_lower {
-	case "p":
-		switch next_lower {
-		case "address", "article", "aside", "blockquote", "details", "dialog", "div",
-		     "dl", "fieldset", "figcaption", "figure", "footer", "form",
-		     "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr",
-		     "main", "menu", "nav", "ol", "p", "pre", "search", "section", "table", "ul":
-			return true
-		}
-	case "li":
-		return next_lower == "li"
-	case "dt", "dd":
-		return next_lower == "dt" || next_lower == "dd"
-	case "option":
-		return next_lower == "option" || next_lower == "optgroup"
-	case "optgroup":
-		return next_lower == "optgroup"
-	case "rt", "rp":
-		return next_lower == "rt" || next_lower == "rp"
-	case "td", "th":
-		switch next_lower {
-		case "td", "th", "tr", "thead", "tbody", "tfoot":
-			return true
-		}
-	case "tr":
-		switch next_lower {
-		case "tr", "thead", "tbody", "tfoot":
-			return true
-		}
-	case "thead", "tbody", "tfoot":
-		switch next_lower {
-		case "thead", "tbody", "tfoot":
-			return true
-		}
-	case "colgroup":
-		return next_lower != "col" && next_lower != "template"
-	case "head":
-		return next_lower == "body" || next_lower == "frameset"
-	}
-	return false
+	return should_implicitly_close_on_start_known(classify_known_tag(open_lower), classify_known_tag(next_lower))
 }
 
 // Return true iff closing `parent_lower` legally implicitly closes `open_lower` without diagnostic.
 @(require_results)
 can_implicitly_close_on_end :: proc "contextless" (open_lower, parent_lower: string) -> bool {
-	switch open_lower {
-	case "p":
-		// WHATWG: </p> may be omitted if parent is not a/audio/del/ins/map/noscript/video.
-		switch parent_lower {
-		case "a", "audio", "del", "ins", "map", "noscript", "video":
-			return false
-		}
-		return true
-	case "li":
-		return parent_lower == "ul" || parent_lower == "ol" || parent_lower == "menu"
-	case "dt", "dd":
-		return parent_lower == "dl"
-	case "option":
-		return parent_lower == "select" || parent_lower == "optgroup" || parent_lower == "datalist"
-	case "optgroup":
-		return parent_lower == "select"
-	case "rt", "rp":
-		return parent_lower == "ruby"
-	case "td", "th":
-		return parent_lower == "tr" || parent_lower == "thead" || parent_lower == "tbody" || parent_lower == "tfoot" || parent_lower == "table"
-	case "tr":
-		return parent_lower == "thead" || parent_lower == "tbody" || parent_lower == "tfoot" || parent_lower == "table"
-	case "thead", "tbody", "tfoot", "colgroup":
-		return parent_lower == "table"
-	case "head", "body":
-		return parent_lower == "html"
-	}
-	return false
+	return can_implicitly_close_on_end_known(classify_known_tag(open_lower), classify_known_tag(parent_lower))
 }
 
 // Return true iff an open element may omit its closing tag at EOF per WHATWG optional end tags.
 @(require_results)
 can_implicitly_close_at_eof :: proc "contextless" (open_lower: string) -> bool {
-	switch open_lower {
-	case "html", "head", "body", "p", "li", "dt", "dd", "option", "optgroup",
-	     "thead", "tbody", "tfoot", "tr", "td", "th", "colgroup", "rt", "rp":
-		return true
-	}
-	return false
+	return can_implicitly_close_at_eof_known(classify_known_tag(open_lower))
 }
 
 // Return true iff an SVG element switches its children back to the HTML namespace.
 @(require_results)
 is_svg_html_integration_point :: proc "contextless" (lower_tag: string) -> bool {
-	switch lower_tag {
-	case "foreignobject", "desc", "title":
-		return true
-	}
-	return false
+	return is_svg_html_integration_known(classify_known_tag(lower_tag))
 }
 
-// Return true iff a MathML element acts as a text or HTML integration point.
+// Return true iff a MathML element acts as a MathML text integration point.
 @(require_results)
 is_mathml_integration_point :: proc "contextless" (lower_tag: string) -> bool {
-	switch lower_tag {
-	case "mi", "mo", "mn", "ms", "mtext", "annotation-xml":
-		return true
-	}
-	return false
+	return is_mathml_text_integration_known(classify_known_tag(lower_tag))
 }
 
 // =============================================================================

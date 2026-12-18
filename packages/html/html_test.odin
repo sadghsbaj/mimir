@@ -188,7 +188,7 @@ test_tree_builder_void_rawtext_implicit_and_foreign :: proc(t: ^testing.T) {
   <ul><li>One<li>Two</ul>
   <table><thead><tr><th>K<tbody><tr><td>V1<td>V2</table>
   <svg viewBox="0 0 100 100"><linearGradient id="g" /><foreignObject><div class="in-fo"><br>ok</div></foreignObject><![CDATA[1 < 2]]></svg>
-  <math><mi>x</mi><annotation-xml><p>desc</p></annotation-xml></math>
+  <math><mi>x</mi><annotation-xml encoding="text/html"><p>desc</p></annotation-xml></math>
   <textarea><b>&lt;raw&gt;</b></textarea>
   <style>.a > .b { color: red; }</style>
   <script>if (a < b && c > d) { console.log("<!-- <script></script> -->"); }</script>
@@ -611,5 +611,315 @@ test_deterministic_prng_fuzzer_500_cases :: proc(t: ^testing.T) {
 		}
 		walk_document(res.doc, &v)
 		testing.expectf(t, !fctx.bad, "fuzz case %d violated AST invariants (src=%q)", case_idx, src)
+	}
+}
+
+@(test)
+test_redteam_p0_dos_and_safety_guards :: proc(t: ^testing.T) {
+	ar: arena.Arena
+	testing.expect_value(t, arena.init(&ar, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 16 * mem.Megabyte,
+		commit_size  = 1 * mem.Megabyte,
+	}), nil)
+	defer arena.destroy(&ar)
+
+	input_ar: arena.Arena
+	testing.expect_value(t, arena.init(&input_ar, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 8 * mem.Megabyte,
+		commit_size  = 512 * mem.Kilobyte,
+	}), nil)
+	defer arena.destroy(&input_ar)
+	ia := arena.allocator(&input_ar)
+
+	// 1. P0 #1: 10,000-attribute tag O(A) duplicate detection (must finish in milliseconds, not O(A^2)).
+	{
+		sb, _ := strings.builder_make_len_cap(0, 200 * 1024, ia)
+		strings.write_string(&sb, "<div")
+		for i in 0 ..< 10000 {
+			strings.write_string(&sb, " a")
+			buf: [16]u8
+			n := i
+			pos := len(buf)
+			if n == 0 {
+				pos -= 1
+				buf[pos] = '0'
+			} else {
+				for n > 0 {
+					pos -= 1
+					buf[pos] = u8('0' + (n % 10))
+					n /= 10
+				}
+			}
+			strings.write_bytes(&sb, buf[pos:])
+			strings.write_string(&sb, "=1")
+		}
+		// Add a duplicate of the first and last attribute.
+		strings.write_string(&sb, " a0=dup A9999=dup>ok</div>")
+		src := strings.to_string(sb)
+
+		arena.reset(&ar)
+		res := parse_string(&ar, src)
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		el := res.doc.children[0].(^Element)
+		testing.expect_value(t, len(el.attrs), 10002)
+		testing.expect(t, !el.attrs[0].is_duplicate)
+		testing.expect(t, !el.attrs[9999].is_duplicate)
+		testing.expect(t, el.attrs[10000].is_duplicate)
+		testing.expect(t, el.attrs[10001].is_duplicate)
+	}
+
+	// 2. P0 #2: 1024-deep <div> + 20,000 stray </x> O(N) rejection & bounded Bogus allocation.
+	{
+		sb, _ := strings.builder_make_len_cap(0, 128 * 1024, ia)
+		for _ in 0 ..< 1024 {
+			strings.write_string(&sb, "<div>")
+		}
+		for _ in 0 ..< 20000 {
+			strings.write_string(&sb, "</x>")
+		}
+		for _ in 0 ..< 1024 {
+			strings.write_string(&sb, "</div>")
+		}
+		src := strings.to_string(sb)
+
+		arena.reset(&ar)
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&ar)), mem.Allocator_Error.None)
+		res := parse_string(&ar, src, &bag, Parse_Options{
+			max_depth      = MAX_HARD_DEPTH,
+			max_recoveries = 32,
+			decode_text    = true,
+		})
+		testing.expect(t, res.doc != nil && !res.oom_hit && res.has_errors)
+		// Recovery cap (32) must prevent allocating 20,000 Bogus nodes!
+		testing.expect(t, res.doc.node_count < 1100)
+	}
+
+	// 3. P0 #3: walk_node clamps max_depth = max(u32) & guards typed-nil Node((^Element)(nil)).
+	{
+		Visits :: struct {
+			count: int,
+		}
+		vc: Visits
+		v := Visitor{
+			user_data = &vc,
+			max_depth = max(u32),
+			enter = proc(v: ^Visitor, node: Node, depth: u32) -> Walk_Action {
+				_ = node
+				_ = depth
+				(^Visits)(v.user_data).count += 1
+				return .Continue
+			},
+		}
+		// Typed-nil must NOT invoke visitor callbacks or crash.
+		testing.expect(t, walk_node(Node((^Element)(nil)), &v, 0))
+		testing.expect_value(t, vc.count, 0)
+		// Depth > MAX_HARD_DEPTH must safely return without u32 overflow.
+		arena.reset(&ar)
+		res := parse_string(&ar, "<div><p>hi</p></div>")
+		testing.expect(t, res.doc != nil)
+		testing.expect(t, walk_node(res.doc, &v, max(u32)))
+		testing.expect_value(t, vc.count, 0)
+		walk_document(res.doc, &v)
+		testing.expect(t, vc.count == 4)
+	}
+
+	// 4. P0 #4 & P2: Public tokenizer_init nil-arena safety, span-bounds clamping, and uppercase last_start_tag.
+	{
+		// Nil arena with uppercase tag/attrs must trigger OOM cleanly without nil-deref crash.
+		tok_nil: Tokenizer
+		tokenizer_init(&tok_nil, nil, `<DIV CLASS="x">hi</DIV>`)
+		tk := tokenizer_next(&tok_nil)
+		testing.expect_value(t, tk.kind, Token_Kind.Eof)
+		testing.expect(t, tok_nil.oom_hit)
+
+		// Span overflow clamping: base_offset near max(u32) must not wrap u32.
+		arena.reset(&ar)
+		tok_ovf: Tokenizer
+		tokenizer_init(&tok_ovf, &ar, "abcdef", 0, max(u32) - 4)
+		testing.expect(t, tok_ovf.has_errors)
+		testing.expect_value(t, tok_ovf.end, 3)
+		tk_ovf := tokenizer_next(&tok_ovf)
+		testing.expect_value(t, tk_ovf.kind, Token_Kind.Text)
+		testing.expect_value(t, tk_ovf.span, sp.from_bounds(max(u32) - 4, max(u32) - 1))
+
+		// Uppercase opts.last_start_tag must match lowercase </script>.
+		arena.reset(&ar)
+		tok_lst: Tokenizer
+		tokenizer_init(&tok_lst, &ar, "var x = 1;</script>", 0, 0, 0, nil, Tokenizer_Options{
+			initial_state  = .Script_Data,
+			last_start_tag = "SCRIPT",
+			decode_text    = true,
+		})
+		t1 := tokenizer_next(&tok_lst)
+		t2 := tokenizer_next(&tok_lst)
+		testing.expect_value(t, t1.kind, Token_Kind.Text)
+		testing.expect_value(t, t1.data, "var x = 1;")
+		testing.expect_value(t, t2.kind, Token_Kind.End_Tag)
+		testing.expect_value(t, t2.lower_name, "script")
+	}
+}
+
+@(test)
+test_redteam_p1_spec_edge_cases :: proc(t: ^testing.T) {
+	ar: arena.Arena
+	testing.expect_value(t, arena.init(&ar, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 4 * mem.Megabyte,
+		commit_size  = 256 * mem.Kilobyte,
+	}), nil)
+	defer arena.destroy(&ar)
+
+	// 1. P1 #5: WHATWG §13.2.5.18-22 Script Data Escaped `<!-->` and `<!--->` close at FIRST `</script>`.
+	{
+		for src in ([2]string{
+			`<script><!--><script></script>alert(1)</script>`,
+			`<script><!---><script></script>alert(1)</script>`,
+		}) {
+			arena.reset(&ar)
+			res := parse_string(&ar, src)
+			testing.expect(t, res.doc != nil && !res.oom_hit)
+			sc := res.doc.children[0].(^Element)
+			testing.expect_value(t, sc.lower_tag_name, "script")
+			body := src[sc.body_span.start:sc.body_span.end]
+			testing.expect(t, !strings.contains(body, "alert(1)"))
+			testing.expect(t, strings.has_suffix(body, "<script>"))
+			// `alert(1)` must appear AFTER the closed <script> element as sibling text!
+			testing.expect(t, len(res.doc.children) >= 2)
+			after_txt := res.doc.children[1].(^Text)
+			testing.expect_value(t, after_txt.value, "alert(1)")
+		}
+	}
+
+	// 2. P1 #6: Valid HTML5 implicit closing of <p> before <li>/<td> and <caption> before <tr>.
+	{
+		arena.reset(&ar)
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&ar)), mem.Allocator_Error.None)
+
+		list_src := `<ul><li><p>A<li><p>B</ul>`
+		lres := parse_string(&ar, list_src, &bag)
+		testing.expect(t, lres.doc != nil && !lres.has_errors && len(bag.items) == 0)
+		ul := lres.doc.children[0].(^Element)
+		testing.expect_value(t, len(ul.children), 2)
+		li0 := ul.children[0].(^Element)
+		li1 := ul.children[1].(^Element)
+		testing.expect_value(t, li0.lower_tag_name, "li")
+		testing.expect_value(t, li1.lower_tag_name, "li")
+		testing.expect_value(t, li0.children[0].(^Element).lower_tag_name, "p")
+		testing.expect_value(t, li1.children[0].(^Element).lower_tag_name, "p")
+
+		diag.bag_reset(&bag)
+		tbl_src := `<table><caption>Title<tr><td><p>1<td><p>2</table>`
+		tres := parse_string(&ar, tbl_src, &bag)
+		testing.expect(t, tres.doc != nil && !tres.has_errors && len(bag.items) == 0)
+		tbl := tres.doc.children[0].(^Element)
+		testing.expect_value(t, len(tbl.children), 2)
+		cap_el := tbl.children[0].(^Element)
+		tr_el := tbl.children[1].(^Element)
+		testing.expect_value(t, cap_el.lower_tag_name, "caption")
+		testing.expect_value(t, cap_el.tag_kind, Tag_Kind.Implicitly_Closed)
+		testing.expect_value(t, tr_el.lower_tag_name, "tr")
+		testing.expect_value(t, len(tr_el.children), 2)
+		testing.expect_value(t, tr_el.children[0].(^Element).lower_tag_name, "td")
+		testing.expect_value(t, tr_el.children[1].(^Element).lower_tag_name, "td")
+	}
+
+	// 3. P1 #7: MathML <annotation-xml> encoding check, SVG <style>/<script> discovery, foreign breakout.
+	{
+		arena.reset(&ar)
+		alloc := arena.allocator(&ar)
+		// With encoding="text/html": HTML integration point (no breakout, <p> is HTML child of annotation-xml).
+		m_ok := `<math><annotation-xml encoding="text/html"><p>ok</p></annotation-xml></math>`
+		r_ok := parse_string(&ar, m_ok)
+		testing.expect(t, r_ok.doc != nil && !r_ok.has_errors)
+		math_ok := r_ok.doc.children[0].(^Element)
+		ann_ok := math_ok.children[0].(^Element)
+		testing.expect_value(t, ann_ok.lower_tag_name, "annotation-xml")
+		testing.expect_value(t, len(ann_ok.children), 1)
+		p_in_ann := ann_ok.children[0].(^Element)
+		testing.expect_value(t, p_in_ann.namespace, Namespace.Html)
+
+		// Without encoding="text/html": stays MathML; non-breakout <mrow/> stays MathML, breakout <p> exits math!
+		m_math := `<math><annotation-xml><mrow /></annotation-xml></math>`
+		r_math := parse_string(&ar, m_math)
+		testing.expect(t, r_math.doc != nil && !r_math.has_errors)
+		mrow := r_math.doc.children[0].(^Element).children[0].(^Element).children[0].(^Element)
+		testing.expect_value(t, mrow.namespace, Namespace.MathML)
+		testing.expect_value(t, mrow.tag_kind, Tag_Kind.Self_Closing)
+
+		m_brk := `<math><annotation-xml><p>escaped</p></annotation-xml></math>`
+		r_brk := parse_string(&ar, m_brk)
+		testing.expect(t, r_brk.doc != nil && r_brk.has_errors)
+		// <p> must have broken out of <math> as a sibling of <math> at document root!
+		testing.expect(t, len(r_brk.doc.children) >= 2)
+		testing.expect_value(t, r_brk.doc.children[0].(^Element).lower_tag_name, "math")
+		testing.expect_value(t, r_brk.doc.children[1].(^Element).lower_tag_name, "p")
+		testing.expect_value(t, r_brk.doc.children[1].(^Element).namespace, Namespace.Html)
+
+		// SVG <style> and <script> discovered by find_embedded_sections.
+		svg_emb := `<svg><style>.a { fill: red; }</style><script>const s = 1;</script></svg>`
+		r_svg := parse_string(&ar, svg_emb)
+		testing.expect(t, r_svg.doc != nil && !r_svg.has_errors)
+		secs, serr := find_embedded_sections(r_svg.doc, alloc)
+		testing.expect_value(t, serr, mem.Allocator_Error.None)
+		testing.expect_value(t, len(secs), 2)
+		testing.expect_value(t, secs[0].kind, Embedded_Section_Kind.Style)
+		testing.expect_value(t, secs[1].kind, Embedded_Section_Kind.Script)
+		testing.expect_value(t, svg_emb[secs[0].span.start:secs[0].span.end], ".a { fill: red; }")
+		testing.expect_value(t, svg_emb[secs[1].span.start:secs[1].span.end], "const s = 1;")
+	}
+
+	// 4. P1 #8 & P2: Template {expr} nested backticks, JS comments, and unclosed Interpolation flag.
+	{
+		arena.reset(&ar)
+		tpl1 := "<p>{`a ${`b`} c`}</p>"
+		r1 := parse_string(&ar, tpl1, nil, default_options({.Template_Expressions}))
+		testing.expect(t, r1.doc != nil && !r1.has_errors)
+		ip1 := r1.doc.children[0].(^Element).children[0].(^Interpolation)
+		testing.expect_value(t, ip1.expr, "`a ${`b`} c`")
+		testing.expect(t, .Unclosed not_in ip1.flags)
+
+		tpl2 := "<p>{a /* don't } */ + b}</p>"
+		r2 := parse_string(&ar, tpl2, nil, default_options({.Template_Expressions}))
+		testing.expect(t, r2.doc != nil && !r2.has_errors)
+		ip2 := r2.doc.children[0].(^Element).children[0].(^Interpolation)
+		testing.expect_value(t, ip2.expr, "a /* don't } */ + b")
+
+		tpl3 := "<p>{a // don't }\n + b}</p>"
+		r3 := parse_string(&ar, tpl3, nil, default_options({.Template_Expressions}))
+		testing.expect(t, r3.doc != nil && !r3.has_errors)
+		ip3 := r3.doc.children[0].(^Element).children[0].(^Interpolation)
+		testing.expect_value(t, ip3.expr, "a // don't }\n + b")
+
+		tpl_unc := "<p>{unclosed_expr"
+		r_unc := parse_string(&ar, tpl_unc, nil, default_options({.Template_Expressions}))
+		testing.expect(t, r_unc.doc != nil && r_unc.has_errors)
+		ip_unc := r_unc.doc.children[0].(^Element).children[0].(^Interpolation)
+		testing.expect(t, .Unclosed in ip_unc.flags)
+	}
+
+	// 5. P1 #9 & P2: Mid-file parse_section preserves U+FEFF & non-arena 0-match queries do not leak.
+	{
+		arena.reset(&ar)
+		host_src := "PREFIX\xEF\xBB\xBF<b>x</b>"
+		host_sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "sec.txt", host_src, {})
+		testing.expect_value(t, sf_err, nil)
+		sres := parse_section(&ar, &host_sf, sp.from_bounds(6, u32(len(host_src))))
+		testing.expect(t, sres.doc != nil && !sres.has_errors)
+		// First child must be the U+FEFF text node (NOT stripped because base_offset == 6 > 0).
+		first_txt := sres.doc.children[0].(^Text)
+		testing.expect_value(t, first_txt.raw, "\xEF\xBB\xBF")
+
+		// 0-match query with context.allocator (tracking allocator in odin test) must return nil & zero leaks!
+		no_match, qerr := query_elements_by_tag(sres.doc, "nonexistent", context.allocator)
+		testing.expect_value(t, qerr, mem.Allocator_Error.None)
+		testing.expect(t, no_match == nil)
+
+		no_secs, serr := find_embedded_sections(sres.doc, context.allocator)
+		testing.expect_value(t, serr, mem.Allocator_Error.None)
+		testing.expect(t, no_secs == nil)
 	}
 }

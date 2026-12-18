@@ -294,8 +294,9 @@ Text :: struct {
 	using header: Node_Header,
 	raw:          string,
 	value:        string,
-	has_entities: bool,
 }
+
+#assert(size_of(Text) == 48 && align_of(Text) == 8)
 
 Comment :: struct {
 	using header: Node_Header,
