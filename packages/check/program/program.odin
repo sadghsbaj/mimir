@@ -1,0 +1,1894 @@
+#+vet explicit-allocators
+package program
+
+import "core:mem"
+import "core:os"
+import "core:slice"
+import "core:strings"
+import "mimir:arena"
+import "mimir:ast"
+import "mimir:diag"
+import "mimir:parser"
+import "mimir:source"
+import sp "mimir:span"
+import "mimir:str"
+import binder "mimir_check:binder"
+import libs "mimir_check:libs"
+import resolver "mimir_check:resolver"
+import tsconfig "mimir_check:tsconfig"
+
+// Role of a loaded file within a frozen Program graph.
+Program_File_Kind :: enum u8 {
+	Root     = 0,
+	Imported = 1,
+	Lib      = 2,
+	Type_Def = 3,
+}
+
+// Per-file metadata indexed directly by `binder.File_Id` in `Program.files`.
+Program_File_Meta :: struct {
+	file_id:             binder.File_Id,
+	path:                string,
+	kind:                Program_File_Kind,
+	is_external_lib:     bool,
+	is_declaration_file: bool,
+	sf:                  ^source.Source_File,
+	prog:                ^ast.Program,
+}
+
+// Single in-memory file entry for `program_load_memory`.
+Memory_File :: struct {
+	path:    string,
+	content: string,
+}
+
+// Configuration for constructing a multi-file Program.
+// Use `DEFAULT_LOAD_CONFIG` or `default_load_config()` for canonical defaults.
+Load_Config :: struct {
+	options:                      tsconfig.Compiler_Options,
+	base_dir:                     string,
+	fs:                           resolver.FS_Hooks, // defaults to OS hooks if nil
+	lib_cache:                    ^libs.Lib_Cache,   // optional borrowed cache; if nil, owns internal cache
+	use_builtin_prelude:          bool,              // default true when lib_dir == "" and !options.no_lib
+	lib_dir:                      string,            // optional disk/VFS directory for real lib.*.d.ts files
+	emit_unresolved_module_diags: bool,              // default true
+}
+
+// Canonical compile-time default Load_Config.
+DEFAULT_LOAD_CONFIG :: Load_Config{
+	use_builtin_prelude          = true,
+	emit_unresolved_module_diags = true,
+}
+
+// Return canonical Load_Config populated with strict-mode-first Compiler_Options.
+@(require_results)
+default_load_config :: proc "contextless" () -> Load_Config {
+	return Load_Config{
+		options                      = tsconfig.default_compiler_options(),
+		use_builtin_prelude          = true,
+		emit_unresolved_module_diags = true,
+	}
+}
+
+// Frozen, immutable multi-file TypeScript compilation unit wiring tsconfig, libs, resolver,
+// parser, and Program_Binder together as read-only input for single- or multi-threaded checking.
+Program :: struct {
+	arena:               arena.Arena,
+	owned_lib_cache:     libs.Lib_Cache,
+	has_owned_lib_cache: bool,
+	options:             tsconfig.Compiler_Options,
+	pb:                  binder.Program_Binder,
+	files:               [dynamic]Program_File_Meta, // indexed by binder.File_Id
+	path_to_file:        map[string]binder.File_Id,  // normalized path -> File_Id
+	root_file_ids:       []binder.File_Id,
+	ambient_modules:     []string,
+	diags:               diag.Diag_Bag,
+	allocator:           mem.Allocator,
+}
+
+// =============================================================================
+// Public Bridge: tsconfig.Compiler_Options -> resolver.Resolve_Options
+// =============================================================================
+
+// Convert `tsconfig.Compiler_Options` into `resolver.Resolve_Options` allocated on `alloc`.
+// Relative `base_url`, `root_dirs`, and `type_roots` are rebased against `base_dir`.
+@(require_results)
+resolve_options_from_tsconfig :: proc(
+	opts: ^tsconfig.Compiler_Options,
+	base_dir: string,
+	ambient_modules: []string,
+	alloc: mem.Allocator,
+) -> resolver.Resolve_Options {
+	mode := resolver.Resolution_Mode.Bundler
+	if opts != nil {
+		switch opts.module_resolution {
+		case .Bundler:
+			mode = .Bundler
+		case .Node16:
+			mode = .Node16
+		case .NodeNext:
+			mode = .NodeNext
+		case .Node10:
+			mode = .Node10
+		}
+	}
+
+	paths_base := base_dir
+	if opts != nil && len(opts.base_url) > 0 {
+		paths_base = _rebase_path_alloc(base_dir, opts.base_url, alloc)
+	}
+
+	path_rules: []resolver.Path_Rule
+	if opts != nil && len(opts.paths) > 0 {
+		rules, err := make([]resolver.Path_Rule, len(opts.paths), alloc)
+		if err == .None {
+			for pe, i in opts.paths {
+				rules[i] = resolver.Path_Rule{
+					pattern = pe.pattern,
+					targets = pe.targets,
+				}
+			}
+			path_rules = rules
+		}
+	}
+
+	root_dirs: []string
+	if opts != nil && len(opts.root_dirs) > 0 {
+		dirs, err := make([]string, len(opts.root_dirs), alloc)
+		if err == .None {
+			for d, i in opts.root_dirs {
+				dirs[i] = _rebase_path_alloc(base_dir, d, alloc)
+			}
+			root_dirs = dirs
+		}
+	}
+
+	type_roots: []string
+	if opts != nil && len(opts.type_roots) > 0 {
+		roots, err := make([]string, len(opts.type_roots), alloc)
+		if err == .None {
+			for tr, i in opts.type_roots {
+				roots[i] = _rebase_path_alloc(base_dir, tr, alloc)
+			}
+			type_roots = roots
+		}
+	}
+
+	custom_conds: []string
+	resolve_json := false
+	allow_ts_ext := false
+	if opts != nil {
+		custom_conds = opts.custom_conditions
+		resolve_json = opts.resolve_json_module
+		allow_ts_ext = opts.allow_importing_ts_extensions
+	}
+
+	return resolver.Resolve_Options{
+		mode                          = mode,
+		base_dir                      = base_dir,
+		paths_base_dir                = paths_base,
+		paths                         = path_rules,
+		root_dirs                     = root_dirs,
+		type_roots                    = type_roots,
+		custom_conditions             = custom_conds,
+		ambient_modules               = ambient_modules,
+		resolve_json_module           = resolve_json,
+		allow_importing_ts_extensions = allow_ts_ext,
+	}
+}
+
+// =============================================================================
+// Public Program Loaders & Lifecycle
+// =============================================================================
+
+// Load, parse, resolve, bind, and link a multi-file Program starting from `root_paths`.
+//
+// Contract:
+// - Returns `(prog, ok)` where `prog != nil` whenever allocation succeeded (caller MUST call
+//   `program_destroy(prog)`), and `ok == true` iff `prog != nil && !diag.bag_has_errors(&prog.diags)`.
+// - Lib files are always bound before user files in topological DAG order; user files follow
+//   in deterministic BFS order with module edges wired before `program_binder_link`.
+@(require_results)
+program_load_files :: proc(
+	root_paths: []string,
+	cfg: Load_Config = DEFAULT_LOAD_CONFIG,
+	allocator: mem.Allocator = context.allocator,
+) -> (
+	^Program,
+	bool,
+) {
+	return _load_files_internal(root_paths, cfg, nil, nil, allocator)
+}
+
+// Zero-disk helper constructing a Program entirely from an in-memory file table.
+// All file contents are copied into `Program.arena` so callers may freely release `files` afterward.
+@(require_results)
+program_load_memory :: proc(
+	files: []Memory_File,
+	root_paths: []string,
+	cfg: Load_Config = DEFAULT_LOAD_CONFIG,
+	allocator: mem.Allocator = context.allocator,
+) -> (
+	^Program,
+	bool,
+) {
+	vfs: _Mem_Vfs
+	if err := _mem_vfs_init(&vfs, files, allocator); err != nil {
+		return nil, false
+	}
+	defer _mem_vfs_destroy(&vfs)
+
+	mem_cfg := cfg
+	mem_cfg.fs = _mem_vfs_fs_hooks(&vfs)
+
+	// If cfg.lib_dir exists inside the in-memory VFS, read libs from VFS too;
+	// otherwise allow cfg.lib_dir to point at real disk stdlib files.
+	vfs_lib_reader: libs.Lib_Reader
+	vfs_lib_ud: rawptr
+	if mem_cfg.lib_cache == nil && len(mem_cfg.lib_dir) > 0 {
+		norm_lib_dir := resolver.normalize_path(&vfs.arena, mem_cfg.lib_dir)
+		if _, in_vfs := vfs.dirs[norm_lib_dir]; in_vfs {
+			vfs_lib_reader = _mem_vfs_lib_reader
+			vfs_lib_ud = &vfs
+		}
+	}
+
+	return _load_files_internal(root_paths, mem_cfg, vfs_lib_reader, vfs_lib_ud, allocator)
+}
+
+// Load a `tsconfig.json` (resolving `extends` chains and `${configDir}`), discover all matching
+// project files via `files` / `include` / `exclude`, and construct the linked Program.
+@(require_results)
+program_load_from_tsconfig :: proc(
+	tsconfig_path: string,
+	cfg_override: Load_Config = DEFAULT_LOAD_CONFIG,
+	allocator: mem.Allocator = context.allocator,
+) -> (
+	^Program,
+	bool,
+) {
+	if len(tsconfig_path) == 0 {
+		return nil, false
+	}
+
+	ts_arena: arena.Arena
+	if a_err := arena.init(&ts_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 256 * mem.Kilobyte,
+	}); a_err != nil {
+		return nil, false
+	}
+	defer arena.destroy(&ts_arena)
+
+	ts_bag: diag.Diag_Bag
+	if b_err := diag.bag_init(&ts_bag, {}, allocator); b_err != .None {
+		return nil, false
+	}
+	defer diag.bag_destroy(&ts_bag)
+
+	ts_load_opts: tsconfig.Load_Options
+	fs_adapter := _Fs_Reader_Adapter{
+		fs = cfg_override.fs,
+		a  = &ts_arena,
+	}
+	if cfg_override.fs.read_file != nil {
+		ts_load_opts.reader = _fs_hooks_as_file_reader
+		ts_load_opts.user_data = &fs_adapter
+	}
+
+	ts_res := tsconfig.load_tsconfig(&ts_arena, tsconfig_path, &ts_bag, ts_load_opts)
+
+	// Build effective Load_Config from tsconfig + overrides.
+	eff_cfg := cfg_override
+	eff_cfg.options = ts_res.config.options
+	if cfg_override.options.present != {} {
+		override_opts := cfg_override.options
+		tsconfig.merge_compiler_options(&eff_cfg.options, &override_opts)
+		tsconfig.finalize_compiler_options(&eff_cfg.options)
+	}
+	if len(eff_cfg.base_dir) == 0 {
+		if len(ts_res.config.config_dir) > 0 {
+			eff_cfg.base_dir = ts_res.config.config_dir
+		} else {
+			eff_cfg.base_dir = resolver.dirname(resolver.normalize_path(&ts_arena, tsconfig_path))
+		}
+	}
+
+	// Discover matching root files.
+	discovered, d_err := make([dynamic]string, 0, 16, allocator)
+	if d_err != .None {
+		return nil, false
+	}
+	defer delete(discovered)
+
+	seen_roots, s_err := make(map[string]struct{}, 32, allocator)
+	if s_err != .None {
+		return nil, false
+	}
+	defer delete(seen_roots)
+
+	config_dir := ts_res.config.config_dir
+
+	// 1. Explicit `files` entries always come first in declared order.
+	if ts_res.config.has_files {
+		for f in ts_res.config.files {
+			full := _join_norm_arena(&ts_arena, config_dir, f)
+			if _, dup := seen_roots[full]; !dup {
+				seen_roots[full] = {}
+				_, _ = append(&discovered, full)
+			}
+		}
+	}
+
+	// 2. Wildcard/directory discovery when `include` is specified or `files` is omitted.
+	if !ts_res.has_errors && (!ts_res.config.has_files || ts_res.config.has_include) {
+		using_os_fs := cfg_override.fs.file_exists == nil && cfg_override.fs.read_file == nil
+		if using_os_fs && len(config_dir) > 0 {
+			walk_hits, w_err := make([dynamic]string, 0, 32, allocator)
+			if w_err == .None {
+				defer delete(walk_hits)
+				_walk_tsconfig_dir(&ts_arena, &ts_res.config, config_dir, "", &walk_hits, allocator)
+				slice.sort(walk_hits[:])
+				for full in walk_hits {
+					if _, dup := seen_roots[full]; !dup {
+						seen_roots[full] = {}
+						_, _ = append(&discovered, full)
+					}
+				}
+			}
+		}
+	}
+
+	prog, _ := _load_files_internal(discovered[:], eff_cfg, nil, nil, allocator)
+	if prog == nil {
+		return nil, false
+	}
+
+	// Copy tsconfig diagnostics into prog.diags (cloning strings into prog.arena so zero dangling ptrs).
+	if len(ts_bag.items) > 0 {
+		for d in ts_bag.items {
+			cloned := _clone_diag_into_arena(&prog.arena, d)
+			diag.bag_push(&prog.diags, cloned)
+		}
+		diag.bag_sort_and_dedup(&prog.diags)
+	}
+
+	return prog, !diag.bag_has_errors(&prog.diags)
+}
+
+// Release all arenas, binder tables, diagnostics, owned lib cache, and heap structures of `p`.
+// Safe no-op on `nil`.
+program_destroy :: proc(p: ^Program) {
+	if p == nil {
+		return
+	}
+	alloc := p.allocator
+	binder.program_binder_destroy(&p.pb)
+	delete(p.path_to_file)
+	delete(p.files)
+	diag.bag_destroy(&p.diags)
+	if p.has_owned_lib_cache {
+		libs.cache_destroy(&p.owned_lib_cache)
+	}
+	arena.destroy(&p.arena)
+	p^ = {}
+	if alloc.procedure != nil {
+		free(p, alloc)
+	}
+}
+
+// =============================================================================
+// Public Query Helpers
+// =============================================================================
+
+// Look up a loaded file's metadata by path (accepts normalized or unnormalized POSIX paths).
+// Performs zero heap allocations.
+@(require_results)
+program_file_by_path :: proc "contextless" (p: ^Program, path: string) -> (^Program_File_Meta, bool) {
+	if p == nil || len(path) == 0 {
+		return nil, false
+	}
+	if fid, ok := p.path_to_file[path]; ok {
+		return program_file_by_id(p, fid)
+	}
+	buf: [1024]u8 = ---
+	norm, norm_ok := _normalize_path_stack(buf[:], path)
+	if norm_ok && norm != path {
+		if fid, ok := p.path_to_file[norm]; ok {
+			return program_file_by_id(p, fid)
+		}
+	}
+	return nil, false
+}
+
+// Look up a loaded file's metadata by `binder.File_Id` in O(1).
+@(require_results)
+program_file_by_id :: #force_inline proc "contextless" (
+	p: ^Program,
+	file_id: binder.File_Id,
+) -> (
+	^Program_File_Meta,
+	bool,
+) {
+	if p == nil || file_id == binder.FILE_ID_NONE || int(file_id) >= len(p.files) {
+		return nil, false
+	}
+	return &p.files[file_id], true
+}
+
+// Return the slice of root `binder.File_Id`s in deterministic load order.
+@(require_results)
+program_root_files :: #force_inline proc "contextless" (p: ^Program) -> []binder.File_Id {
+	if p == nil {
+		return nil
+	}
+	return p.root_file_ids
+}
+
+// Return the total number of files loaded in `p` (lib + root + imported + type defs).
+@(require_results)
+program_file_count :: #force_inline proc "contextless" (p: ^Program) -> int {
+	if p == nil {
+		return 0
+	}
+	return len(p.files)
+}
+
+// Match `specifier` against all ambient module declarations discovered in `p` (exact match first,
+// then most-specific single-`*` wildcard), returning the matched pattern and its binder Symbol_Id.
+@(require_results)
+program_match_ambient_module :: proc(
+	p: ^Program,
+	specifier: string,
+) -> (
+	pattern: string,
+	sym_id: binder.Symbol_Id,
+	ok: bool,
+) {
+	if p == nil || len(specifier) == 0 {
+		return "", binder.SYMBOL_ID_NONE, false
+	}
+	if exact := binder.get_ambient_module(&p.pb, specifier); exact != binder.SYMBOL_ID_NONE {
+		return specifier, exact, true
+	}
+	if pat, matched := resolver.match_ambient_module_patterns(p.ambient_modules, specifier); matched {
+		return pat, binder.get_ambient_module(&p.pb, pat), true
+	}
+	return "", binder.SYMBOL_ID_NONE, false
+}
+
+// =============================================================================
+// Internal Core Pipeline
+// =============================================================================
+
+@(private = "file")
+_Pending_Edge :: struct {
+	specifier:       string,
+	target_user_idx: int,
+}
+
+@(private = "file")
+_Pending_Unresolved :: struct {
+	specifier: string,
+	span:      sp.Span,
+	source_id: sp.Source_Id,
+	kind:      resolver.Import_Kind,
+}
+
+@(private = "file")
+_Pending_User_File :: struct {
+	path:                string,
+	kind:                Program_File_Kind,
+	is_external_lib:     bool,
+	is_declaration_file: bool,
+	read_ok:             bool,
+	sf:                  ^source.Source_File,
+	prog:                ^ast.Program,
+	edges:               [dynamic]_Pending_Edge,
+	unresolved:          [dynamic]_Pending_Unresolved,
+}
+
+@(private = "file")
+_File_Mod_Req :: struct {
+	specifier:   string,
+	span:        sp.Span,
+	import_kind: resolver.Import_Kind,
+}
+
+@(private = "file")
+_Extra_Lib_Ref :: struct {
+	name:      string,
+	canonical: string,
+	is_known:  bool,
+	span:      sp.Span,
+	source_id: sp.Source_Id,
+}
+
+@(private = "file", require_results)
+_load_files_internal :: proc(
+	root_paths: []string,
+	cfg: Load_Config,
+	vfs_lib_reader: libs.Lib_Reader,
+	vfs_lib_ud: rawptr,
+	allocator: mem.Allocator,
+) -> (
+	^Program,
+	bool,
+) {
+	p, p_err := new(Program, allocator)
+	if p_err != .None || p == nil {
+		return nil, false
+	}
+	p.allocator = allocator
+
+	if a_err := arena.init(&p.arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 4 * mem.Megabyte,
+	}); a_err != nil {
+		free(p, allocator)
+		return nil, false
+	}
+
+	if d_err := diag.bag_init(&p.diags, {}, allocator); d_err != .None {
+		arena.destroy(&p.arena)
+		free(p, allocator)
+		return nil, false
+	}
+
+	if b_err := binder.program_binder_init(&p.pb, &p.diags, allocator); b_err != nil {
+		diag.bag_destroy(&p.diags)
+		arena.destroy(&p.arena)
+		free(p, allocator)
+		return nil, false
+	}
+
+	files_arr, f_err := make([dynamic]Program_File_Meta, 0, max(16, len(root_paths) * 2), allocator)
+	if f_err != .None {
+		program_destroy(p)
+		return nil, false
+	}
+	p.files = files_arr
+
+	path_map, m_err := make(map[string]binder.File_Id, max(32, len(root_paths) * 2), allocator)
+	if m_err != .None {
+		program_destroy(p)
+		return nil, false
+	}
+	p.path_to_file = path_map
+
+	// Copy/default compiler options into p.arena so Program is self-contained.
+	cfg_opts := cfg.options
+	if _options_is_zero(&cfg_opts) {
+		p.options = tsconfig.default_compiler_options()
+	} else {
+		p.options = _clone_compiler_options(&p.arena, &cfg_opts)
+	}
+
+	// Resolve filesystem hooks (default to OS disk hooks).
+	fs := cfg.fs
+	if fs.file_exists == nil && fs.read_file == nil {
+		fs = resolver.os_fs_hooks()
+	}
+
+	// Determine canonical base directory.
+	base_dir := ""
+	if len(cfg.base_dir) > 0 {
+		base_dir = _norm_owned(&p.arena, cfg.base_dir)
+	} else if len(root_paths) > 0 {
+		first_norm := _norm_owned(&p.arena, root_paths[0])
+		base_dir = resolver.dirname(first_norm)
+	}
+	if len(base_dir) == 0 {
+		base_dir = "."
+	}
+
+	resolve_opts := resolve_options_from_tsconfig(&p.options, base_dir, nil, arena.allocator(&p.arena))
+	res: resolver.Resolver
+	resolver.resolver_init(&res, &p.arena, fs, resolve_opts)
+	defer resolver.resolver_destroy(&res)
+
+	// --- Phase A: Discover & Parse User / Imported / Type_Def Files (Deterministic BFS) ---
+
+	pending_files, pf_err := make([dynamic]_Pending_User_File, 0, max(16, len(root_paths) * 2), allocator)
+	if pf_err != .None {
+		program_destroy(p)
+		return nil, false
+	}
+	defer {
+		for &pf in pending_files {
+			delete(pf.edges)
+			delete(pf.unresolved)
+		}
+		delete(pending_files)
+	}
+
+	user_path_to_idx, up_err := make(map[string]int, max(32, len(root_paths) * 2), allocator)
+	if up_err != .None {
+		program_destroy(p)
+		return nil, false
+	}
+	defer delete(user_path_to_idx)
+
+	root_user_indices, ri_err := make([dynamic]int, 0, len(root_paths), allocator)
+	if ri_err != .None {
+		program_destroy(p)
+		return nil, false
+	}
+	defer delete(root_user_indices)
+
+	extra_ref_libs, el_err := make([dynamic]_Extra_Lib_Ref, 0, 8, allocator)
+	if el_err != .None {
+		program_destroy(p)
+		return nil, false
+	}
+	defer delete(extra_ref_libs)
+
+	// Enqueue root paths in caller order.
+	for rp in root_paths {
+		if len(rp) == 0 {
+			continue
+		}
+		norm_rp := _resolve_root_path(&p.arena, base_dir, rp)
+		idx, is_new := _enqueue_user_file(&pending_files, &user_path_to_idx, norm_rp, .Root, _is_in_node_modules(norm_rp), allocator)
+		if idx >= 0 {
+			if is_new {
+				_, _ = append(&root_user_indices, idx)
+			} else {
+				// Promote to Root if seen earlier, avoiding duplicate root_file_ids.
+				pending_files[idx].kind = .Root
+			}
+		}
+	}
+
+	// Enqueue explicit `compilerOptions.types` entries.
+	if tsconfig.has_explicit_types(&p.options) && len(p.options.types) > 0 {
+		types_anchor := _join_norm_arena(&p.arena, base_dir, "__tsconfig_types__.ts")
+		for tname in p.options.types {
+			if len(tname) == 0 {
+				continue
+			}
+			rm := resolver.resolve_type_reference_directive(&res, tname, types_anchor)
+			if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
+				target_path := _norm_owned(&p.arena, rm.resolved_path)
+				_, _ = _enqueue_user_file(
+					&pending_files,
+					&user_path_to_idx,
+					target_path,
+					.Type_Def,
+					rm.is_external_library || _is_in_node_modules(target_path),
+					allocator,
+				)
+			} else if cfg.emit_unresolved_module_diags {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = sp.SPAN_EMPTY,
+					source_id = sp.SOURCE_ID_NONE,
+					code      = diag.DIAG_T_CANNOT_FIND_TYPE_DEF,
+					severity  = .Error,
+					tag       = "program.cannot_find_type_def",
+					expected  = "type definition",
+					found     = tname,
+					hint      = "cannot find type definition file for compilerOptions.types entry",
+				})
+			}
+		}
+	}
+
+	next_source_id := u32(sp.SOURCE_ID_FIRST)
+	saw_no_default_lib := false
+
+	// Scratch slice for sorting per-file module requests deterministically.
+	file_reqs, fr_err := make([dynamic]_File_Mod_Req, 0, 16, allocator)
+	if fr_err != .None {
+		program_destroy(p)
+		return nil, false
+	}
+	defer delete(file_reqs)
+
+	for idx := 0; idx < len(pending_files); idx += 1 {
+		cur_path := pending_files[idx].path
+		cur_kind := pending_files[idx].kind
+
+		text, read_ok := _fs_read_file(fs, cur_path, &p.arena)
+		if !read_ok {
+			pending_files[idx].read_ok = false
+			if cur_kind == .Root {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = sp.SPAN_EMPTY,
+					source_id = sp.SOURCE_ID_NONE,
+					code      = diag.DIAG_T_CANNOT_FIND_MODULE,
+					severity  = .Error,
+					tag       = "program.file_not_found",
+					expected  = "readable source file",
+					found     = cur_path,
+					hint      = "cannot read root source file",
+				})
+			}
+			continue
+		}
+
+		sid := sp.Source_Id(next_source_id)
+		next_source_id += 1
+
+		is_json := _ends_with_ascii_ci(cur_path, ".json")
+		desc, desc_ok := source.descriptor_from_path(cur_path)
+		if !desc_ok {
+			desc = source.descriptor_ts(.Unambiguous)
+		}
+
+		sf_val, sf_err := source.from_string(sid, cur_path, text, desc)
+		if sf_err != nil {
+			pending_files[idx].read_ok = false
+			diag.bag_push(&p.diags, diag.Diagnostic{
+				span      = sp.SPAN_EMPTY,
+				source_id = sid,
+				code      = diag.DIAG_T_CANNOT_FIND_MODULE,
+				severity  = .Error,
+				tag       = "program.file_too_large",
+				expected  = "source file within size limit",
+				found     = cur_path,
+			})
+			continue
+		}
+
+		sf_ptr, sf_alloc_err := arena.alloc_clone(&p.arena, sf_val)
+		if sf_alloc_err != nil || sf_ptr == nil {
+			program_destroy(p)
+			return nil, false
+		}
+
+		pending_files[idx].read_ok = true
+		pending_files[idx].sf = sf_ptr
+		pending_files[idx].is_declaration_file = source.descriptor_is_dts(desc)
+
+		// JSON modules are tracked in the file table without JS/TS parsing.
+		if is_json {
+			continue
+		}
+
+		parse_res := parser.parse(&p.arena, sf_ptr, &p.diags, parser.Parse_Options{
+			recovery_mode = .Sync_Statements,
+		})
+		pending_files[idx].prog = parse_res.program
+		if parse_res.program == nil {
+			continue
+		}
+
+		// 1. Scan leading triple-slash directives (`path`, `types`, `lib`, `no-default-lib`).
+		ts_scan := resolver.scan_triple_slash_directives(&p.arena, parse_res.program, sf_ptr.text)
+		if ts_scan.no_default_lib {
+			saw_no_default_lib = true
+		}
+
+		for dir in ts_scan.directives {
+			switch dir.kind {
+			case .No_Default_Lib:
+				saw_no_default_lib = true
+
+			case .Lib:
+				if len(dir.value) > 0 {
+					canon, is_known := libs.canonical_lib_filename(dir.value)
+					key := canon if is_known else dir.value
+					dup := false
+					for existing in extra_ref_libs {
+						if existing.canonical == key {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						_, _ = append(&extra_ref_libs, _Extra_Lib_Ref{
+							name      = dir.value,
+							canonical = key,
+							is_known  = is_known,
+							span      = dir.value_span,
+							source_id = sid,
+						})
+					}
+				}
+
+			case .Path:
+				if len(dir.value) == 0 {
+					continue
+				}
+				path_spec := dir.value
+				if !resolver.is_relative_specifier(path_spec) {
+					prefixed, p_cat_err := arena.alloc_concat(&p.arena, "./", path_spec)
+					if p_cat_err == nil {
+						path_spec = prefixed
+					}
+				}
+				rm := resolver.resolve_module(&res, cur_path, path_spec, .Triple_Slash_Path)
+				if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
+					target_path := _norm_owned(&p.arena, rm.resolved_path)
+					_, _ = _enqueue_user_file(
+						&pending_files,
+						&user_path_to_idx,
+						target_path,
+						.Imported,
+						rm.is_external_library || _is_in_node_modules(target_path),
+						allocator,
+					)
+				} else {
+					_, _ = append(&pending_files[idx].unresolved, _Pending_Unresolved{
+						specifier = dir.value,
+						span      = dir.value_span,
+						source_id = sid,
+						kind      = .Triple_Slash_Path,
+					})
+				}
+
+			case .Types:
+				if len(dir.value) == 0 {
+					continue
+				}
+				rm := resolver.resolve_type_reference_directive(&res, dir.value, cur_path)
+				if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
+					target_path := _norm_owned(&p.arena, rm.resolved_path)
+					_, _ = _enqueue_user_file(
+						&pending_files,
+						&user_path_to_idx,
+						target_path,
+						.Type_Def,
+						rm.is_external_library || _is_in_node_modules(target_path),
+						allocator,
+					)
+				} else {
+					_, _ = append(&pending_files[idx].unresolved, _Pending_Unresolved{
+						specifier = dir.value,
+						span      = dir.value_span,
+						source_id = sid,
+						kind      = .Triple_Slash_Types,
+					})
+				}
+			}
+		}
+
+		// 2. Collect static imports/re-exports, `import x = require(...)`, and static dynamic `import("...")`.
+		clear(&file_reqs)
+		if parse_res.has_module_record {
+			mr := &parse_res.module_record
+
+			for ie in mr.ts_import_equals {
+				if ie.is_external_module && len(ie.module_request) > 0 {
+					ik := resolver.Import_Kind.Type_Import if ie.is_type else .CJS_Require
+					_, _ = append(&file_reqs, _File_Mod_Req{
+						specifier   = string(ie.module_request),
+						span        = ie.module_request_span,
+						import_kind = ik,
+					})
+				}
+			}
+
+			for spec, list in mr.requested_modules {
+				if len(spec) == 0 {
+					continue
+				}
+				for req in list {
+					// Skip duplicates already added from `ts_import_equals`.
+					already := false
+					for ie in mr.ts_import_equals {
+						if ie.is_external_module && string(ie.module_request) == spec && ie.module_request_span == req.span {
+							already = true
+							break
+						}
+					}
+					if already {
+						continue
+					}
+					ik := resolver.Import_Kind.Type_Import if req.is_type else .ESM_Import
+					_, _ = append(&file_reqs, _File_Mod_Req{
+						specifier   = spec,
+						span        = req.span,
+						import_kind = ik,
+					})
+				}
+			}
+
+			for di in mr.dynamic_imports {
+				if di.is_static_specifier && len(di.specifier) > 0 {
+					dspan := di.expr_span if sp.is_valid(di.expr_span) else di.span
+					_, _ = append(&file_reqs, _File_Mod_Req{
+						specifier   = string(di.specifier),
+						span        = dspan,
+						import_kind = .Dynamic_Import,
+					})
+				}
+			}
+		}
+
+		// Sort module requests deterministically by source span before resolving & enqueuing.
+		if len(file_reqs) > 1 {
+			slice.sort_by(file_reqs[:], _mod_req_less)
+		}
+
+		for req in file_reqs {
+			rm := resolver.resolve_module(&res, cur_path, req.specifier, req.import_kind)
+			if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
+				target_path := _norm_owned(&p.arena, rm.resolved_path)
+				target_idx, _ := _enqueue_user_file(
+					&pending_files,
+					&user_path_to_idx,
+					target_path,
+					.Imported,
+					rm.is_external_library || _is_in_node_modules(target_path),
+					allocator,
+				)
+				if target_idx >= 0 {
+					_, _ = append(&pending_files[idx].edges, _Pending_Edge{
+						specifier       = req.specifier,
+						target_user_idx = target_idx,
+					})
+				}
+			} else if rm.kind != .Ambient_Module {
+				// Defer unresolved diagnostic until all files (and their ambient modules) are loaded.
+				_, _ = append(&pending_files[idx].unresolved, _Pending_Unresolved{
+					specifier = req.specifier,
+					span      = req.span,
+					source_id = sid,
+					kind      = req.import_kind,
+				})
+			}
+		}
+
+		// 3. Wire physical module augmentations (`declare module "./target" { ... }` inside external modules).
+		if parse_res.has_module_record && parse_res.module_record.has_module_syntax {
+			for stmt in parse_res.program.body {
+				md, is_md := stmt.(^ast.Ts_Module_Declaration)
+				if !is_md || md == nil {
+					continue
+				}
+				str_lit, is_str := md.name.(^ast.String_Literal)
+				if !is_str || str_lit == nil || len(str_lit.value) == 0 {
+					continue
+				}
+				aug_spec := string(str_lit.value)
+				rm := resolver.resolve_module(&res, cur_path, aug_spec, .Type_Import)
+				if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
+					target_path := _norm_owned(&p.arena, rm.resolved_path)
+					target_idx, _ := _enqueue_user_file(
+						&pending_files,
+						&user_path_to_idx,
+						target_path,
+						.Imported,
+						rm.is_external_library || _is_in_node_modules(target_path),
+						allocator,
+					)
+					if target_idx >= 0 {
+						_, _ = append(&pending_files[idx].edges, _Pending_Edge{
+							specifier       = aug_spec,
+							target_user_idx = target_idx,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	// --- Phase B: Load Standard Libraries (Topological Order, ALWAYS Bound Before User Files) ---
+
+	active_cache: ^libs.Lib_Cache
+	if cfg.lib_cache != nil {
+		active_cache = cfg.lib_cache
+	} else {
+		cache_opts := libs.Lib_Cache_Options{
+			lib_dir   = cfg.lib_dir,
+			reader    = vfs_lib_reader,
+			user_data = vfs_lib_ud,
+		}
+		if c_err := libs.cache_init(&p.owned_lib_cache, cache_opts, allocator); c_err != nil {
+			program_destroy(p)
+			return nil, false
+		}
+		p.has_owned_lib_cache = true
+		active_cache = &p.owned_lib_cache
+	}
+
+	lib_set := _load_program_libs(
+		active_cache,
+		&p.options,
+		cfg.use_builtin_prelude,
+		saw_no_default_lib,
+		extra_ref_libs[:],
+		&p.diags,
+		allocator,
+	)
+	defer libs.lib_set_destroy(&lib_set, allocator)
+
+	// --- Phase C: Bind Libs First, Then User Files, Wire Edges, and Link ---
+
+	// 1. Bind lib files in deterministic topological order.
+	for unit in lib_set.units {
+		if unit == nil {
+			continue
+		}
+		fid, add_err := binder.program_binder_add_file(&p.pb, &unit.sf, unit.program)
+		if add_err != nil {
+			program_destroy(p)
+			return nil, false
+		}
+		norm_lib_path := _norm_owned(&p.arena, unit.sf.path)
+		_, _ = append(&p.files, Program_File_Meta{
+			file_id             = fid,
+			path                = norm_lib_path,
+			kind                = .Lib,
+			is_external_lib     = true,
+			is_declaration_file = true,
+			sf                  = &unit.sf,
+			prog                = unit.program,
+		})
+		p.path_to_file[norm_lib_path] = fid
+	}
+
+	// 2. Bind discovered user / imported / type-def files in deterministic BFS order.
+	user_idx_to_file_id, uid_err := make([]binder.File_Id, len(pending_files), allocator)
+	if uid_err != .None {
+		program_destroy(p)
+		return nil, false
+	}
+	defer delete(user_idx_to_file_id, allocator)
+
+	for i in 0 ..< len(user_idx_to_file_id) {
+		user_idx_to_file_id[i] = binder.FILE_ID_NONE
+	}
+
+	for &pf, i in pending_files {
+		if !pf.read_ok {
+			continue
+		}
+		fid, add_err := binder.program_binder_add_file(&p.pb, pf.sf, pf.prog)
+		if add_err != nil {
+			program_destroy(p)
+			return nil, false
+		}
+		user_idx_to_file_id[i] = fid
+		_, _ = append(&p.files, Program_File_Meta{
+			file_id             = fid,
+			path                = pf.path,
+			kind                = pf.kind,
+			is_external_lib     = pf.is_external_lib,
+			is_declaration_file = pf.is_declaration_file,
+			sf                  = pf.sf,
+			prog                = pf.prog,
+		})
+		p.path_to_file[pf.path] = fid
+	}
+
+	// Build frozen `root_file_ids` slice in `p.arena`.
+	if len(root_user_indices) > 0 {
+		valid_roots := 0
+		for ridx in root_user_indices {
+			if user_idx_to_file_id[ridx] != binder.FILE_ID_NONE {
+				valid_roots += 1
+			}
+		}
+		if valid_roots > 0 {
+			roots_slice, rs_err := arena.alloc_slice(&p.arena, binder.File_Id, valid_roots)
+			if rs_err == nil {
+				w := 0
+				for ridx in root_user_indices {
+					fid := user_idx_to_file_id[ridx]
+					if fid != binder.FILE_ID_NONE {
+						roots_slice[w] = fid
+						w += 1
+					}
+				}
+				p.root_file_ids = roots_slice[:w]
+			}
+		}
+	}
+
+	// 3. Wire every directed module edge into Program_Binder.
+	for &pf, i in pending_files {
+		from_fid := user_idx_to_file_id[i]
+		if from_fid == binder.FILE_ID_NONE {
+			continue
+		}
+		for edge in pf.edges {
+			to_fid := user_idx_to_file_id[edge.target_user_idx]
+			if to_fid != binder.FILE_ID_NONE {
+				if edge_err := binder.program_binder_set_module_edge(&p.pb, from_fid, edge.specifier, to_fid); edge_err != nil {
+					program_destroy(p)
+					return nil, false
+				}
+			}
+		}
+	}
+
+	// 4. Link globals, `declare global`, ambient modules, and module augmentations.
+	if link_err := binder.program_binder_link(&p.pb); link_err != nil {
+		program_destroy(p)
+		return nil, false
+	}
+
+	// --- Phase D: Collect Ambient Modules & Emit Final Unresolved Diagnostics ---
+
+	amb_entries := binder.symbol_table_pool_entries(&p.pb.tables, p.pb.ambient_modules)
+	if len(amb_entries) > 0 {
+		amb_slice, as_err := arena.alloc_slice(&p.arena, string, len(amb_entries))
+		if as_err == nil {
+			w := 0
+			for entry in amb_entries {
+				spec_str := str.interner_str(&p.pb.interner, entry.key)
+				if len(spec_str) == 0 {
+					continue
+				}
+				cloned_spec, c_err := arena.alloc_string(&p.arena, spec_str)
+				if c_err == nil {
+					amb_slice[w] = cloned_spec
+					w += 1
+				}
+			}
+			p.ambient_modules = amb_slice[:w]
+		}
+	}
+
+	if cfg.emit_unresolved_module_diags {
+		for &pf in pending_files {
+			for u in pf.unresolved {
+				if u.kind == .Triple_Slash_Types {
+					diag.bag_push(&p.diags, diag.Diagnostic{
+						span      = u.span,
+						source_id = u.source_id,
+						code      = diag.DIAG_T_CANNOT_FIND_TYPE_DEF,
+						severity  = .Error,
+						tag       = "program.cannot_find_type_def",
+						expected  = "type definition",
+						found     = u.specifier,
+						hint      = "cannot find type definition file",
+					})
+					continue
+				}
+
+				if _, matched := resolver.match_ambient_module_patterns(p.ambient_modules, u.specifier); matched {
+					continue
+				}
+
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = u.span,
+					source_id = u.source_id,
+					code      = diag.DIAG_T_CANNOT_FIND_MODULE,
+					severity  = .Error,
+					tag       = "program.cannot_find_module",
+					expected  = "resolvable module",
+					found     = u.specifier,
+					hint      = "cannot find module or its corresponding type declarations",
+				})
+			}
+		}
+	}
+
+	diag.bag_sort_and_dedup(&p.diags)
+	return p, !diag.bag_has_errors(&p.diags)
+}
+
+// =============================================================================
+// Internal Standard Library Loading
+// =============================================================================
+
+@(private = "file", require_results)
+_load_program_libs :: proc(
+	cache: ^libs.Lib_Cache,
+	opts: ^tsconfig.Compiler_Options,
+	use_builtin_prelude: bool,
+	saw_no_default_lib: bool,
+	extra_ref_libs: []_Extra_Lib_Ref,
+	bag: ^diag.Diag_Bag,
+	allocator: mem.Allocator,
+) -> libs.Lib_Set {
+	if cache == nil || opts.no_lib {
+		return libs.Lib_Set{}
+	}
+
+	has_external_source := len(cache.lib_dir) > 0 || cache.reader != nil
+
+	if has_external_source {
+		roots, r_err := make([dynamic]string, 0, 8 + len(extra_ref_libs), allocator)
+		if r_err != .None {
+			return libs.Lib_Set{has_errors = true}
+		}
+		defer delete(roots)
+
+		if !saw_no_default_lib {
+			if tsconfig.has_explicit_lib(opts) {
+				for l in opts.lib {
+					_, _ = append(&roots, l)
+				}
+			} else {
+				_, _ = append(&roots, libs.target_default_lib(opts.target))
+			}
+		}
+
+		for ref in extra_ref_libs {
+			_, _ = append(&roots, ref.name)
+		}
+
+		if len(roots) == 0 {
+			return libs.Lib_Set{}
+		}
+		return libs.cache_load_libs(cache, roots[:], allocator, bag)
+	}
+
+	// Built-in prelude mode (no external lib_dir / reader configured).
+	if saw_no_default_lib {
+		// With `/// <reference no-default-lib="true" />` and no disk lib_dir, skip prelude;
+		// emit diagnostics for any explicit `/// <reference lib="..." />` that cannot be resolved.
+		for ref in extra_ref_libs {
+			diag.bag_push(bag, diag.Diagnostic{
+				span      = ref.span,
+				source_id = ref.source_id,
+				code      = diag.DIAG_T_CANNOT_FIND_LIB,
+				severity  = .Error,
+				tag       = "program.cannot_find_lib",
+				expected  = "lib.*.d.ts",
+				found     = ref.name,
+				hint      = "cannot find standard library declaration file",
+			})
+		}
+		return libs.Lib_Set{}
+	}
+
+	if tsconfig.has_explicit_lib(opts) && len(opts.lib) == 0 {
+		return libs.Lib_Set{}
+	}
+
+	if !use_builtin_prelude {
+		for ref in extra_ref_libs {
+			diag.bag_push(bag, diag.Diagnostic{
+				span      = ref.span,
+				source_id = ref.source_id,
+				code      = diag.DIAG_T_CANNOT_FIND_LIB,
+				severity  = .Error,
+				tag       = "program.cannot_find_lib",
+				expected  = "lib.*.d.ts",
+				found     = ref.name,
+				hint      = "cannot find standard library declaration file",
+			})
+		}
+		return libs.Lib_Set{}
+	}
+
+	// Validate any `/// <reference lib="..." />` names in prelude mode (unknown libs still report error).
+	for ref in extra_ref_libs {
+		if !ref.is_known {
+			diag.bag_push(bag, diag.Diagnostic{
+				span      = ref.span,
+				source_id = ref.source_id,
+				code      = diag.DIAG_T_CANNOT_FIND_LIB,
+				severity  = .Error,
+				tag       = "program.cannot_find_lib",
+				expected  = "lib.*.d.ts",
+				found     = ref.name,
+				hint      = "unknown standard library name in triple-slash reference",
+			})
+		}
+	}
+
+	unit, ok := libs.cache_load_prelude(cache, bag)
+	if unit == nil {
+		return libs.Lib_Set{has_errors = true}
+	}
+	slice_out, s_err := make([]^libs.Lib_Unit, 1, allocator)
+	if s_err != .None {
+		return libs.Lib_Set{has_errors = true}
+	}
+	slice_out[0] = unit
+	return libs.Lib_Set{
+		units      = slice_out,
+		has_errors = !ok,
+	}
+}
+
+// =============================================================================
+// Internal In-Memory VFS for `program_load_memory`
+// =============================================================================
+
+@(private = "file")
+_Mem_Vfs :: struct {
+	arena: arena.Arena,
+	files: map[string]string,
+	dirs:  map[string]struct{},
+}
+
+@(private = "file", require_results)
+_mem_vfs_init :: proc(vfs: ^_Mem_Vfs, entries: []Memory_File, allocator: mem.Allocator) -> mem.Allocator_Error {
+	vfs^ = {}
+	if a_err := arena.init(&vfs.arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 256 * mem.Kilobyte,
+	}); a_err != nil {
+		return .Out_Of_Memory
+	}
+
+	fmap, f_err := make(map[string]string, max(16, len(entries) * 2), allocator)
+	if f_err != .None {
+		arena.destroy(&vfs.arena)
+		return f_err
+	}
+	dmap, d_err := make(map[string]struct{}, max(16, len(entries) * 2), allocator)
+	if d_err != .None {
+		delete(fmap)
+		arena.destroy(&vfs.arena)
+		return d_err
+	}
+
+	vfs.files = fmap
+	vfs.dirs = dmap
+	vfs.dirs["/"] = {}
+
+	for e in entries {
+		norm := _norm_owned(&vfs.arena, e.path)
+		vfs.files[norm] = e.content
+		dir := resolver.dirname(norm)
+		for len(dir) > 0 {
+			vfs.dirs[dir] = {}
+			parent := resolver.dirname(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+_mem_vfs_destroy :: proc(vfs: ^_Mem_Vfs) {
+	delete(vfs.files)
+	delete(vfs.dirs)
+	arena.destroy(&vfs.arena)
+	vfs^ = {}
+}
+
+@(private = "file", require_results)
+_mem_vfs_fs_hooks :: proc "contextless" (vfs: ^_Mem_Vfs) -> resolver.FS_Hooks {
+	return resolver.FS_Hooks{
+		user_data   = vfs,
+		file_exists = _mem_vfs_file_exists,
+		dir_exists  = _mem_vfs_dir_exists,
+		read_file   = _mem_vfs_read_file,
+		realpath    = nil,
+	}
+}
+
+@(private = "file")
+_mem_vfs_file_exists :: proc(ud: rawptr, path: string) -> bool {
+	vfs := (^_Mem_Vfs)(ud)
+	if vfs == nil {
+		return false
+	}
+	if _, ok := vfs.files[path]; ok {
+		return true
+	}
+	buf: [1024]u8 = ---
+	if norm, ok := _normalize_path_stack(buf[:], path); ok && norm != path {
+		_, found := vfs.files[norm]
+		return found
+	}
+	return false
+}
+
+@(private = "file")
+_mem_vfs_dir_exists :: proc(ud: rawptr, path: string) -> bool {
+	vfs := (^_Mem_Vfs)(ud)
+	if vfs == nil {
+		return false
+	}
+	if _, ok := vfs.dirs[path]; ok {
+		return true
+	}
+	buf: [1024]u8 = ---
+	if norm, ok := _normalize_path_stack(buf[:], path); ok && norm != path {
+		_, found := vfs.dirs[norm]
+		return found
+	}
+	return false
+}
+
+@(private = "file")
+_mem_vfs_read_file :: proc(ud: rawptr, path: string, a: ^arena.Arena) -> (string, bool) {
+	vfs := (^_Mem_Vfs)(ud)
+	if vfs == nil || a == nil {
+		return "", false
+	}
+	content, ok := vfs.files[path]
+	if !ok {
+		buf: [1024]u8 = ---
+		if norm, norm_ok := _normalize_path_stack(buf[:], path); norm_ok && norm != path {
+			content, ok = vfs.files[norm]
+		}
+	}
+	if !ok {
+		return "", false
+	}
+	cloned, err := arena.alloc_string(a, content)
+	if err != nil {
+		return "", false
+	}
+	return cloned, true
+}
+
+@(private = "file")
+_mem_vfs_lib_reader :: proc(path: string, alloc: mem.Allocator, ud: rawptr) -> (string, bool) {
+	vfs := (^_Mem_Vfs)(ud)
+	if vfs == nil {
+		return "", false
+	}
+	content, ok := vfs.files[path]
+	if !ok {
+		buf: [1024]u8 = ---
+		if norm, norm_ok := _normalize_path_stack(buf[:], path); norm_ok && norm != path {
+			content, ok = vfs.files[norm]
+		}
+	}
+	if !ok {
+		return "", false
+	}
+	cloned, err := strings.clone(content, alloc)
+	if err != .None {
+		return "", false
+	}
+	return cloned, true
+}
+
+// =============================================================================
+// Internal tsconfig Bridge & Disk Directory Discovery
+// =============================================================================
+
+@(private = "file")
+_Fs_Reader_Adapter :: struct {
+	fs: resolver.FS_Hooks,
+	a:  ^arena.Arena,
+}
+
+@(private = "file")
+_fs_hooks_as_file_reader :: proc(path: string, alloc: mem.Allocator, ud: rawptr) -> (string, bool) {
+	_ = alloc
+	ad := (^_Fs_Reader_Adapter)(ud)
+	if ad == nil || ad.fs.read_file == nil || ad.a == nil {
+		return "", false
+	}
+	return ad.fs.read_file(ad.fs.user_data, path, ad.a)
+}
+
+@(private = "file")
+_walk_tsconfig_dir :: proc(
+	a: ^arena.Arena,
+	cfg: ^tsconfig.Tsconfig,
+	abs_dir: string,
+	rel_dir: string,
+	out: ^[dynamic]string,
+	scratch_alloc: mem.Allocator,
+) {
+	entries, err := os.read_all_directory_by_path(abs_dir, scratch_alloc)
+	if err != nil {
+		return
+	}
+	defer os.file_info_slice_delete(entries, scratch_alloc)
+
+	if len(entries) > 1 {
+		slice.sort_by(entries, proc(x, y: os.File_Info) -> bool {
+			return x.name < y.name
+		})
+	}
+
+	for fi in entries {
+		name := fi.name
+		if len(name) == 0 || name == "." || name == ".." {
+			continue
+		}
+
+		child_rel: string
+		if len(rel_dir) == 0 {
+			child_rel, _ = arena.alloc_string(a, name)
+		} else {
+			child_rel, _ = arena.alloc_concat(a, rel_dir, "/", name)
+		}
+		child_abs := _join_norm_arena(a, abs_dir, name)
+
+		if fi.type == .Directory {
+			if name == ".git" {
+				continue
+			}
+			if !cfg.has_exclude && tsconfig.is_default_excluded(name) {
+				continue
+			}
+			_walk_tsconfig_dir(a, cfg, child_abs, child_rel, out, scratch_alloc)
+		} else if fi.type == .Regular || fi.type == .Symlink {
+			if tsconfig.tsconfig_matches_file(cfg, child_rel) {
+				_, _ = append(out, child_abs)
+			}
+		}
+	}
+}
+
+// =============================================================================
+// Internal Utility Helpers
+// =============================================================================
+
+@(private = "file", require_results)
+_enqueue_user_file :: proc(
+	pending: ^[dynamic]_Pending_User_File,
+	path_to_idx: ^map[string]int,
+	norm_path: string,
+	kind: Program_File_Kind,
+	is_external_lib: bool,
+	allocator: mem.Allocator,
+) -> (
+	idx: int,
+	is_new: bool,
+) {
+	if existing, ok := path_to_idx[norm_path]; ok {
+		return existing, false
+	}
+
+	edges, e_err := make([dynamic]_Pending_Edge, 0, 4, allocator)
+	if e_err != .None {
+		return -1, false
+	}
+	unres, u_err := make([dynamic]_Pending_Unresolved, 0, 2, allocator)
+	if u_err != .None {
+		delete(edges)
+		return -1, false
+	}
+
+	new_idx := len(pending)
+	_, app_err := append(pending, _Pending_User_File{
+		path            = norm_path,
+		kind            = kind,
+		is_external_lib = is_external_lib,
+		edges           = edges,
+		unresolved      = unres,
+	})
+	if app_err != .None {
+		delete(edges)
+		delete(unres)
+		return -1, false
+	}
+	path_to_idx[norm_path] = new_idx
+	return new_idx, true
+}
+
+@(private = "file", require_results)
+_fs_read_file :: proc(fs: resolver.FS_Hooks, path: string, a: ^arena.Arena) -> (string, bool) {
+	if fs.read_file == nil {
+		return "", false
+	}
+	return fs.read_file(fs.user_data, path, a)
+}
+
+@(private = "file", require_results)
+_mod_req_less :: proc(a, b: _File_Mod_Req) -> bool {
+	if a.span.start != b.span.start {
+		return a.span.start < b.span.start
+	}
+	if a.span.end != b.span.end {
+		return a.span.end < b.span.end
+	}
+	if a.specifier != b.specifier {
+		return a.specifier < b.specifier
+	}
+	return a.import_kind < b.import_kind
+}
+
+@(private = "file", require_results)
+_norm_owned :: proc(a: ^arena.Arena, path: string) -> string {
+	norm := resolver.normalize_path(a, path)
+	// Always clone into `a` because `normalize_path` returns the input slice zero-copy when clean.
+	cloned, err := arena.alloc_string(a, norm)
+	if err != nil {
+		return norm
+	}
+	return cloned
+}
+
+@(private = "file", require_results)
+_join_norm_arena :: proc(a: ^arena.Arena, base, rel: string) -> string {
+	joined := resolver.join_path(a, base, rel)
+	cloned, err := arena.alloc_string(a, joined)
+	if err != nil {
+		return joined
+	}
+	return cloned
+}
+
+@(private = "file", require_results)
+_resolve_root_path :: proc(a: ^arena.Arena, base_dir, raw: string) -> string {
+	if len(raw) > 0 && (raw[0] == '/' || raw[0] == '\\') {
+		return _norm_owned(a, raw)
+	}
+	if len(base_dir) == 0 || base_dir == "." {
+		return _norm_owned(a, raw)
+	}
+	return _join_norm_arena(a, base_dir, raw)
+}
+
+@(private = "file", require_results)
+_rebase_path_alloc :: proc(base_dir, raw: string, alloc: mem.Allocator) -> string {
+	if len(raw) == 0 {
+		return base_dir
+	}
+	if raw[0] == '/' || raw[0] == '\\' || len(base_dir) == 0 || base_dir == "." {
+		buf: [1024]u8 = ---
+		if norm, ok := _normalize_path_stack(buf[:], raw); ok {
+			if cloned, err := strings.clone(norm, alloc); err == .None {
+				return cloned
+			}
+		}
+		if cloned, err := strings.clone(raw, alloc); err == .None {
+			return cloned
+		}
+		return raw
+	}
+
+	joined, j_err := strings.concatenate([]string{base_dir, "/", raw}, alloc)
+	if j_err != .None {
+		return raw
+	}
+	buf: [1024]u8 = ---
+	if norm, ok := _normalize_path_stack(buf[:], joined); ok {
+		if norm == joined {
+			return joined
+		}
+		if cloned, err := strings.clone(norm, alloc); err == .None {
+			delete(joined, alloc)
+			return cloned
+		}
+	}
+	return joined
+}
+
+// Zero-allocation POSIX path normalizer into a caller-supplied buffer.
+@(private = "file", require_results)
+_normalize_path_stack :: proc "contextless" (buf: []u8, path: string) -> (string, bool) {
+	if len(path) == 0 {
+		return "", true
+	}
+
+	is_abs := path[0] == '/' || path[0] == '\\'
+	MAX_SEGS :: 128
+	segs: [MAX_SEGS]string = ---
+	seg_count := 0
+
+	i := 0
+	n := len(path)
+	for i < n {
+		for i < n && (path[i] == '/' || path[i] == '\\') {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && path[i] != '/' && path[i] != '\\' {
+			i += 1
+		}
+		seg := path[start:i]
+		if seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if seg_count > 0 && segs[seg_count - 1] != ".." {
+				seg_count -= 1
+			} else if !is_abs {
+				if seg_count >= MAX_SEGS {
+					return "", false
+				}
+				segs[seg_count] = ".."
+				seg_count += 1
+			}
+			continue
+		}
+		if seg_count >= MAX_SEGS {
+			return "", false
+		}
+		segs[seg_count] = seg
+		seg_count += 1
+	}
+
+	if seg_count == 0 {
+		if is_abs {
+			return "/", true
+		}
+		return ".", true
+	}
+
+	needed := 0
+	if is_abs {
+		needed += 1
+	}
+	for s, idx in segs[:seg_count] {
+		if idx > 0 {
+			needed += 1
+		}
+		needed += len(s)
+	}
+	if needed > len(buf) {
+		return "", false
+	}
+
+	w := 0
+	if is_abs {
+		buf[w] = '/'
+		w += 1
+	}
+	for s, idx in segs[:seg_count] {
+		if idx > 0 {
+			buf[w] = '/'
+			w += 1
+		}
+		copy(buf[w:w + len(s)], s)
+		w += len(s)
+	}
+	return string(buf[:w]), true
+}
+
+@(private = "file", require_results)
+_is_in_node_modules :: proc "contextless" (path: string) -> bool {
+	i := 0
+	n := len(path)
+	for i < n {
+		for i < n && (path[i] == '/' || path[i] == '\\') {
+			i += 1
+		}
+		start := i
+		for i < n && path[i] != '/' && path[i] != '\\' {
+			i += 1
+		}
+		if path[start:i] == "node_modules" {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ends_with_ascii_ci :: proc "contextless" (s, suffix: string) -> bool {
+	if len(s) < len(suffix) {
+		return false
+	}
+	tail := s[len(s) - len(suffix):]
+	for i in 0 ..< len(suffix) {
+		ca := tail[i]
+		cb := suffix[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 32
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 32
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_options_is_zero :: proc "contextless" (opts: ^tsconfig.Compiler_Options) -> bool {
+	if opts == nil {
+		return true
+	}
+	return opts.present == {} &&
+		!opts.strict &&
+		!opts.strict_null_checks &&
+		!opts.no_implicit_any &&
+		!opts.strict_function_types &&
+		!opts.strict_bind_call_apply &&
+		!opts.strict_property_initialization &&
+		!opts.no_implicit_this &&
+		!opts.use_unknown_in_catch_variables &&
+		!opts.always_strict &&
+		!opts.exact_optional_property_types &&
+		!opts.no_unchecked_indexed_access &&
+		!opts.no_implicit_override &&
+		!opts.no_implicit_returns &&
+		!opts.no_fallthrough_cases_in_switch &&
+		!opts.no_property_access_from_index_signature &&
+		!opts.verbatim_module_syntax &&
+		!opts.isolated_modules &&
+		!opts.erasable_syntax_only &&
+		!opts.es_module_interop &&
+		!opts.allow_synthetic_default_imports &&
+		!opts.force_consistent_casing_in_file_names &&
+		!opts.skip_lib_check &&
+		!opts.no_lib &&
+		!opts.no_emit &&
+		!opts.resolve_json_module &&
+		!opts.allow_importing_ts_extensions &&
+		opts.module_detection == .Auto &&
+		opts.target == .ES2015 &&
+		opts.module == .ESNext &&
+		opts.module_resolution == .Bundler &&
+		opts.jsx == .None &&
+		len(opts.jsx_import_source) == 0 &&
+		len(opts.lib) == 0 &&
+		len(opts.types) == 0 &&
+		len(opts.type_roots) == 0 &&
+		len(opts.base_url) == 0 &&
+		len(opts.paths) == 0 &&
+		len(opts.root_dirs) == 0 &&
+		len(opts.custom_conditions) == 0
+}
+
+@(private = "file", require_results)
+_clone_string_slice :: proc(a: ^arena.Arena, src: []string) -> []string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst, err := arena.alloc_slice(a, string, len(src))
+	if err != nil {
+		return nil
+	}
+	for s, i in src {
+		c, _ := arena.alloc_string(a, s)
+		dst[i] = c
+	}
+	return dst
+}
+
+@(private = "file", require_results)
+_clone_compiler_options :: proc(a: ^arena.Arena, src: ^tsconfig.Compiler_Options) -> tsconfig.Compiler_Options {
+	dst := src^
+	if len(src.jsx_import_source) > 0 {
+		dst.jsx_import_source, _ = arena.alloc_string(a, src.jsx_import_source)
+	}
+	if len(src.base_url) > 0 {
+		dst.base_url, _ = arena.alloc_string(a, src.base_url)
+	}
+	dst.lib = _clone_string_slice(a, src.lib)
+	dst.types = _clone_string_slice(a, src.types)
+	dst.type_roots = _clone_string_slice(a, src.type_roots)
+	dst.root_dirs = _clone_string_slice(a, src.root_dirs)
+	dst.custom_conditions = _clone_string_slice(a, src.custom_conditions)
+
+	if len(src.paths) > 0 {
+		paths_dst, p_err := arena.alloc_slice(a, tsconfig.Path_Entry, len(src.paths))
+		if p_err == nil {
+			for pe, i in src.paths {
+				pat, _ := arena.alloc_string(a, pe.pattern)
+				paths_dst[i] = tsconfig.Path_Entry{
+					pattern = pat,
+					targets = _clone_string_slice(a, pe.targets),
+				}
+			}
+			dst.paths = paths_dst
+		}
+	} else {
+		dst.paths = nil
+	}
+
+	return dst
+}
+
+@(private = "file", require_results)
+_clone_diag_into_arena :: proc(a: ^arena.Arena, d: diag.Diagnostic) -> diag.Diagnostic {
+	out := d
+	if len(d.tag) > 0 {
+		out.tag, _ = arena.alloc_string(a, d.tag)
+	}
+	if len(d.expected) > 0 {
+		out.expected, _ = arena.alloc_string(a, d.expected)
+	}
+	if len(d.found) > 0 {
+		out.found, _ = arena.alloc_string(a, d.found)
+	}
+	if len(d.hint) > 0 {
+		out.hint, _ = arena.alloc_string(a, d.hint)
+	}
+	if len(d.labels) > 0 {
+		lbls, err := arena.alloc_slice(a, diag.Diag_Label, len(d.labels))
+		if err == nil {
+			for l, i in d.labels {
+				cloned_l := l
+				if len(l.text) > 0 {
+					cloned_l.text, _ = arena.alloc_string(a, l.text)
+				}
+				lbls[i] = cloned_l
+			}
+			out.labels = lbls
+		} else {
+			out.labels = nil
+		}
+	}
+	return out
+}

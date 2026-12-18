@@ -1,0 +1,3150 @@
+#+vet explicit-allocators
+package check_types
+
+import "base:intrinsics"
+import "core:hash"
+import "core:math"
+import "core:mem"
+import "core:strconv"
+import "mimir:str"
+import binder "mimir_check:binder"
+
+@(private = "file")
+INTERN_INIT_CAP :: u32(32)
+
+@(private = "file")
+INTERN_MAX_CAP :: u32(1) << 28
+
+@(private = "file")
+UNION2_INIT_CAP :: u32(64)
+
+@(private = "file")
+PROP_SMALL_CAP :: 8
+
+@(private = "file")
+PROP_INIT_BUCKETS :: u32(32)
+
+@(private = "file")
+FIB_HASH_32 :: u32(2654435769)
+
+@(private = "file")
+CANONICAL_NAN_BITS :: u64(0x7FF8_0000_0000_0000)
+
+@(private = "file")
+MAX_INTERSECTION_DISTRIBUTION :: 1024
+
+// Flat 8-byte open-addressed interning bucket (zero Type_Info).
+// id == TYPE_NONE (0) indicates an empty slot.
+Intern_Bucket :: struct {
+	hash: u32,
+	id:   Type_Id,
+}
+#assert(size_of(Intern_Bucket) == 8 && align_of(Intern_Bucket) == 4)
+
+Intern_Table :: struct {
+	buckets: []Intern_Bucket,
+	count:   u32,
+	mask:    u32,
+}
+
+// Fast 2-element union cache entry (ordered a <= b) for hot `T | undefined` / `T | null` paths.
+Union2_Entry :: struct {
+	a:      Type_Id,
+	b:      Type_Id,
+	result: Type_Id,
+}
+#assert(size_of(Union2_Entry) == 12 && align_of(Union2_Entry) == 4)
+
+Union2_Cache :: struct {
+	entries: []Union2_Entry,
+	count:   u32,
+	mask:    u32,
+}
+
+// Optional sparse Symbol_Id -> str.Atom table so printer & diagnostics can display
+// interface/class/type-alias/type-param names without requiring a binder reference.
+Symbol_Name_Entry :: struct {
+	sym:  binder.Symbol_Id,
+	name: str.Atom,
+}
+#assert(size_of(Symbol_Name_Entry) == 8 && align_of(Symbol_Name_Entry) == 4)
+
+Symbol_Name_Table :: struct {
+	entries: []Symbol_Name_Entry,
+	count:   u32,
+	mask:    u32,
+}
+
+// Data-oriented, arena-backed Type Store owning all canonicalized types, payloads,
+// signatures, composable mappers, interning tables, and 8-byte bit-packed relation caches.
+Type_Store :: struct {
+	alloc: mem.Allocator,
+
+	// Hot 24-byte headers indexed directly by Type_Id.
+	headers: [dynamic]Type_Header,
+
+	// Dense per-kind payload pools indexed by Type_Header.payload_idx.
+	literals:          [dynamic]Literal_Data,
+	unique_symbols:    [dynamic]Unique_Symbol_Data,
+	objects:           [dynamic]Object_Type_Data,
+	tuples:            [dynamic]Tuple_Data,
+	unions:            [dynamic]Union_Data,
+	intersections:     [dynamic]Intersection_Data,
+	type_params:       [dynamic]Type_Param_Data,
+	index_types:       [dynamic]Index_Type_Data,
+	indexed_accesses:  [dynamic]Indexed_Access_Data,
+	conditionals:      [dynamic]Conditional_Data,
+	mapped_types:      [dynamic]Mapped_Data,
+	template_literals: [dynamic]Template_Literal_Data,
+	string_mappings:   [dynamic]String_Mapping_Data,
+	substitutions:     [dynamic]Substitution_Data,
+
+	// Call/construct signatures (index 0 reserved as SIG_ID_NONE).
+	signatures: [dynamic]Signature,
+
+	// Composable substitution mappers (index 0 reserved as MAPPER_ID_NONE).
+	mappers: [dynamic]Type_Mapper,
+
+	// Zero-Type_Info flat open-addressed interning tables.
+	str_lit_intern:        Intern_Table,
+	num_lit_intern:        Intern_Table,
+	bigint_lit_intern:     Intern_Table,
+	union_intern:          Intern_Table,
+	union2_cache:          Union2_Cache,
+	intersection_intern:   Intern_Table,
+	tuple_intern:          Intern_Table,
+	instantiation_intern:  Intern_Table,
+	index_intern:          Intern_Table,
+	indexed_access_intern: Intern_Table,
+	template_lit_intern:   Intern_Table,
+	string_mapping_intern: Intern_Table,
+	substitution_intern:   Intern_Table,
+
+	// All 5 relation caches.
+	relations: Relation_Caches,
+
+	// Optional Symbol_Id -> display name atom lookup for printing.
+	symbol_names: Symbol_Name_Table,
+
+	// Owned string allocations (e.g., cloned literal/template texts) for clean teardown.
+	owned_strings: [dynamic]string,
+}
+
+// Initialize a Type_Store with all 24 reserved intrinsic singleton slots populated.
+@(require_results)
+store_init :: proc(s: ^Type_Store, alloc: mem.Allocator) -> mem.Allocator_Error {
+	s^ = {}
+	s.alloc = alloc
+
+	headers, h_err := make([dynamic]Type_Header, int(TYPE_FIRST_DYNAMIC), 128, alloc)
+	if h_err != nil {
+		return h_err
+	}
+	s.headers = headers
+
+	literals, l_err := make([dynamic]Literal_Data, 2, 32, alloc)
+	if l_err != nil {
+		store_destroy(s)
+		return l_err
+	}
+	s.literals = literals
+
+	objects, o_err := make([dynamic]Object_Type_Data, 1, 64, alloc)
+	if o_err != nil {
+		store_destroy(s)
+		return o_err
+	}
+	s.objects = objects
+
+	sigs, sig_err := make([dynamic]Signature, 1, 32, alloc)
+	if sig_err != nil {
+		store_destroy(s)
+		return sig_err
+	}
+	s.signatures = sigs
+
+	mappers, m_err := make([dynamic]Type_Mapper, 1, 32, alloc)
+	if m_err != nil {
+		store_destroy(s)
+		return m_err
+	}
+	s.mappers = mappers
+
+	// Initialize remaining dynamic arrays with explicit allocator.
+	s.unique_symbols = make([dynamic]Unique_Symbol_Data, 0, 0, alloc)
+	s.tuples = make([dynamic]Tuple_Data, 0, 0, alloc)
+	s.unions = make([dynamic]Union_Data, 0, 0, alloc)
+	s.intersections = make([dynamic]Intersection_Data, 0, 0, alloc)
+	s.type_params = make([dynamic]Type_Param_Data, 0, 0, alloc)
+	s.index_types = make([dynamic]Index_Type_Data, 0, 0, alloc)
+	s.indexed_accesses = make([dynamic]Indexed_Access_Data, 0, 0, alloc)
+	s.conditionals = make([dynamic]Conditional_Data, 0, 0, alloc)
+	s.mapped_types = make([dynamic]Mapped_Data, 0, 0, alloc)
+	s.template_literals = make([dynamic]Template_Literal_Data, 0, 0, alloc)
+	s.string_mappings = make([dynamic]String_Mapping_Data, 0, 0, alloc)
+	s.substitutions = make([dynamic]Substitution_Data, 0, 0, alloc)
+	s.owned_strings = make([dynamic]string, 0, 0, alloc)
+
+	// Pre-populate boolean literal payloads at indices 0 (true) and 1 (false).
+	s.literals[0] = Literal_Data{
+		raw_text     = "true",
+		regular_type = TYPE_TRUE,
+		kind         = .Boolean,
+		bool_val     = true,
+	}
+	s.literals[1] = Literal_Data{
+		raw_text     = "false",
+		regular_type = TYPE_FALSE,
+		kind         = .Boolean,
+		bool_val     = false,
+	}
+
+	// Pre-populate empty object payload at index 0.
+	s.objects[0] = Object_Type_Data{
+		name = str.ATOM_NONE,
+	}
+
+	// Seed reserved intrinsic singleton headers (0..=23).
+	s.headers[TYPE_NONE] = Type_Header{kind = .Intrinsic, flags = {}}
+	s.headers[TYPE_ERROR] = Type_Header{kind = .Intrinsic, flags = {.Any, .Error_Flag}}
+	s.headers[TYPE_ANY] = Type_Header{kind = .Intrinsic, flags = {.Any}}
+	s.headers[TYPE_UNKNOWN] = Type_Header{kind = .Intrinsic, flags = {.Unknown}}
+	s.headers[TYPE_NEVER] = Type_Header{kind = .Intrinsic, flags = {.Never}}
+	s.headers[TYPE_VOID] = Type_Header{kind = .Intrinsic, flags = {.Void}}
+	s.headers[TYPE_UNDEFINED] = Type_Header{kind = .Intrinsic, flags = {.Undefined}}
+	s.headers[TYPE_NULL] = Type_Header{kind = .Intrinsic, flags = {.Null}}
+	s.headers[TYPE_STRING] = Type_Header{kind = .Intrinsic, flags = {.String}}
+	s.headers[TYPE_NUMBER] = Type_Header{kind = .Intrinsic, flags = {.Number}}
+	s.headers[TYPE_BIGINT] = Type_Header{kind = .Intrinsic, flags = {.BigInt}}
+	s.headers[TYPE_BOOLEAN] = Type_Header{kind = .Intrinsic, flags = {.Boolean}}
+	s.headers[TYPE_TRUE] = Type_Header{kind = .Literal, flags = {.Boolean_Literal}, payload_idx = 0}
+	s.headers[TYPE_FALSE] = Type_Header{kind = .Literal, flags = {.Boolean_Literal}, payload_idx = 1}
+	s.headers[TYPE_ES_SYMBOL] = Type_Header{kind = .Intrinsic, flags = {.ES_Symbol}}
+	s.headers[TYPE_NON_PRIMITIVE_OBJECT] = Type_Header{kind = .Intrinsic, flags = {.Non_Primitive}}
+	s.headers[TYPE_EMPTY_OBJECT] = Type_Header{
+		kind         = .Object,
+		flags        = {.Object},
+		object_flags = {.Anonymous, .Members_Resolved, .Base_Types_Resolved},
+		payload_idx  = 0,
+	}
+	s.headers[TYPE_SILENT_NEVER] = Type_Header{kind = .Intrinsic, flags = {.Never}}
+	s.headers[TYPE_AUTO] = Type_Header{kind = .Intrinsic, flags = {.Any}}
+	s.headers[TYPE_WILDCARD] = Type_Header{kind = .Intrinsic, flags = {.Any}}
+	s.headers[TYPE_MARKER_SUPER] = Type_Header{kind = .Intrinsic, flags = {}}
+	s.headers[TYPE_MARKER_SUB] = Type_Header{kind = .Intrinsic, flags = {}}
+	s.headers[TYPE_MARKER_OTHER] = Type_Header{kind = .Intrinsic, flags = {}}
+	s.headers[23] = Type_Header{kind = .Intrinsic, flags = {}}
+
+	relation_caches_init(&s.relations, alloc)
+	return nil
+}
+
+// Release all memory allocated by Type_Store (safe with both tracking allocators and arenas).
+store_destroy :: proc(s: ^Type_Store) {
+	if s == nil {
+		return
+	}
+	if s.alloc.procedure != nil {
+		for &obj in s.objects {
+			if obj.prop_buckets != nil {
+				delete(obj.prop_buckets, s.alloc)
+			}
+			delete(obj.props)
+			delete(obj.call_sigs)
+			delete(obj.construct_sigs)
+			delete(obj.index_infos)
+			delete(obj.base_types)
+			if obj.type_params != nil {
+				delete(obj.type_params, s.alloc)
+			}
+			if obj.type_args != nil {
+				delete(obj.type_args, s.alloc)
+			}
+			if obj.alias_type_args != nil {
+				delete(obj.alias_type_args, s.alloc)
+			}
+		}
+		for &tup in s.tuples {
+			if tup.elem_types != nil {
+				delete(tup.elem_types, s.alloc)
+			}
+			if tup.elem_flags != nil {
+				delete(tup.elem_flags, s.alloc)
+			}
+			if tup.elem_names != nil {
+				delete(tup.elem_names, s.alloc)
+			}
+		}
+		for &u in s.unions {
+			if u.types != nil {
+				delete(u.types, s.alloc)
+			}
+		}
+		for &inter in s.intersections {
+			if inter.types != nil {
+				delete(inter.types, s.alloc)
+			}
+		}
+		for &cond in s.conditionals {
+			if cond.infer_params != nil {
+				delete(cond.infer_params, s.alloc)
+			}
+		}
+		for &tpl in s.template_literals {
+			if tpl.texts != nil {
+				delete(tpl.texts, s.alloc)
+			}
+			if tpl.types != nil {
+				delete(tpl.types, s.alloc)
+			}
+		}
+		for &sig in s.signatures {
+			if sig.type_params != nil {
+				delete(sig.type_params, s.alloc)
+			}
+			if sig.params != nil {
+				delete(sig.params, s.alloc)
+			}
+		}
+		for &m in s.mappers {
+			if arr, ok := m.(Mapper_Array); ok {
+				if arr.sources != nil {
+					delete(arr.sources, s.alloc)
+				}
+				if arr.targets != nil {
+					delete(arr.targets, s.alloc)
+				}
+			}
+		}
+		for owned in s.owned_strings {
+			delete(owned, s.alloc)
+		}
+
+		delete(s.owned_strings)
+		delete(s.headers)
+		delete(s.literals)
+		delete(s.unique_symbols)
+		delete(s.objects)
+		delete(s.tuples)
+		delete(s.unions)
+		delete(s.intersections)
+		delete(s.type_params)
+		delete(s.index_types)
+		delete(s.indexed_accesses)
+		delete(s.conditionals)
+		delete(s.mapped_types)
+		delete(s.template_literals)
+		delete(s.string_mappings)
+		delete(s.substitutions)
+		delete(s.signatures)
+		delete(s.mappers)
+
+		_intern_destroy(&s.str_lit_intern, s.alloc)
+		_intern_destroy(&s.num_lit_intern, s.alloc)
+		_intern_destroy(&s.bigint_lit_intern, s.alloc)
+		_intern_destroy(&s.union_intern, s.alloc)
+		if s.union2_cache.entries != nil {
+			delete(s.union2_cache.entries, s.alloc)
+		}
+		_intern_destroy(&s.intersection_intern, s.alloc)
+		_intern_destroy(&s.tuple_intern, s.alloc)
+		_intern_destroy(&s.instantiation_intern, s.alloc)
+		_intern_destroy(&s.index_intern, s.alloc)
+		_intern_destroy(&s.indexed_access_intern, s.alloc)
+		_intern_destroy(&s.template_lit_intern, s.alloc)
+		_intern_destroy(&s.string_mapping_intern, s.alloc)
+		_intern_destroy(&s.substitution_intern, s.alloc)
+
+		if s.symbol_names.entries != nil {
+			delete(s.symbol_names.entries, s.alloc)
+		}
+		relation_caches_destroy(&s.relations)
+	}
+	s^ = {}
+}
+
+// ============================================================================
+// Header & Payload Accessors
+// ============================================================================
+
+@(require_results)
+store_header :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Type_Header {
+	if s == nil || int(id) >= len(s.headers) {
+		return nil
+	}
+	return &s.headers[id]
+}
+
+@(require_results)
+store_flags :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> Type_Flags {
+	if s == nil || int(id) >= len(s.headers) {
+		return {}
+	}
+	return s.headers[id].flags
+}
+
+@(require_results)
+store_object_flags :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> Object_Flags {
+	if s == nil || int(id) >= len(s.headers) {
+		return {}
+	}
+	return s.headers[id].object_flags
+}
+
+@(require_results)
+store_kind :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> Type_Kind {
+	if s == nil || int(id) >= len(s.headers) {
+		return .Intrinsic
+	}
+	return s.headers[id].kind
+}
+
+@(require_results)
+store_literal :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Literal_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Literal || int(h.payload_idx) >= len(s.literals) {
+		return nil
+	}
+	return &s.literals[h.payload_idx]
+}
+
+@(require_results)
+store_unique_symbol :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Unique_Symbol_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Unique_Symbol || int(h.payload_idx) >= len(s.unique_symbols) {
+		return nil
+	}
+	return &s.unique_symbols[h.payload_idx]
+}
+
+@(require_results)
+store_object :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Object_Type_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Object || int(h.payload_idx) >= len(s.objects) {
+		return nil
+	}
+	return &s.objects[h.payload_idx]
+}
+
+@(require_results)
+store_tuple :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Tuple_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Tuple || int(h.payload_idx) >= len(s.tuples) {
+		return nil
+	}
+	return &s.tuples[h.payload_idx]
+}
+
+@(require_results)
+store_union :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Union_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Union || int(h.payload_idx) >= len(s.unions) {
+		return nil
+	}
+	return &s.unions[h.payload_idx]
+}
+
+@(require_results)
+store_intersection :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Intersection_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Intersection || int(h.payload_idx) >= len(s.intersections) {
+		return nil
+	}
+	return &s.intersections[h.payload_idx]
+}
+
+@(require_results)
+store_type_param :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Type_Param_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Type_Parameter || int(h.payload_idx) >= len(s.type_params) {
+		return nil
+	}
+	return &s.type_params[h.payload_idx]
+}
+
+@(require_results)
+store_index_type :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Index_Type_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Index || int(h.payload_idx) >= len(s.index_types) {
+		return nil
+	}
+	return &s.index_types[h.payload_idx]
+}
+
+@(require_results)
+store_indexed_access :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Indexed_Access_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Indexed_Access || int(h.payload_idx) >= len(s.indexed_accesses) {
+		return nil
+	}
+	return &s.indexed_accesses[h.payload_idx]
+}
+
+@(require_results)
+store_conditional :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Conditional_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Conditional || int(h.payload_idx) >= len(s.conditionals) {
+		return nil
+	}
+	return &s.conditionals[h.payload_idx]
+}
+
+@(require_results)
+store_mapped :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Mapped_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Mapped || int(h.payload_idx) >= len(s.mapped_types) {
+		return nil
+	}
+	return &s.mapped_types[h.payload_idx]
+}
+
+@(require_results)
+store_template_literal :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Template_Literal_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Template_Literal || int(h.payload_idx) >= len(s.template_literals) {
+		return nil
+	}
+	return &s.template_literals[h.payload_idx]
+}
+
+@(require_results)
+store_string_mapping :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^String_Mapping_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .String_Mapping || int(h.payload_idx) >= len(s.string_mappings) {
+		return nil
+	}
+	return &s.string_mappings[h.payload_idx]
+}
+
+@(require_results)
+store_substitution :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Substitution_Data {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Substitution || int(h.payload_idx) >= len(s.substitutions) {
+		return nil
+	}
+	return &s.substitutions[h.payload_idx]
+}
+
+@(require_results)
+store_signature :: #force_inline proc "contextless" (s: ^Type_Store, id: Sig_Id) -> ^Signature {
+	if s == nil || id == SIG_ID_NONE || int(id) >= len(s.signatures) {
+		return nil
+	}
+	return &s.signatures[id]
+}
+
+// Append a Signature to the store (cloning its slices into s.alloc) and return its 1-based Sig_Id.
+@(require_results)
+store_add_signature :: proc(s: ^Type_Store, sig: Signature) -> (Sig_Id, mem.Allocator_Error) {
+	copy_sig := sig
+	if len(sig.type_params) > 0 {
+		tp, err := _clone_type_slice(s.alloc, sig.type_params)
+		if err != nil {
+			return SIG_ID_NONE, err
+		}
+		copy_sig.type_params = tp
+	} else {
+		copy_sig.type_params = nil
+	}
+	if len(sig.params) > 0 {
+		ps, err := make([]Param_Info, len(sig.params), s.alloc)
+		if err != nil {
+			if copy_sig.type_params != nil {
+				delete(copy_sig.type_params, s.alloc)
+			}
+			return SIG_ID_NONE, err
+		}
+		copy(ps, sig.params)
+		copy_sig.params = ps
+	} else {
+		copy_sig.params = nil
+	}
+
+	id := Sig_Id(len(s.signatures))
+	copy_sig.id = id
+	_, err := append(&s.signatures, copy_sig)
+	if err != nil {
+		if copy_sig.type_params != nil {
+			delete(copy_sig.type_params, s.alloc)
+		}
+		if copy_sig.params != nil {
+			delete(copy_sig.params, s.alloc)
+		}
+		return SIG_ID_NONE, err
+	}
+	return id, nil
+}
+
+// Register a display name atom for a binder.Symbol_Id (used by type_to_string).
+@(require_results)
+store_register_symbol_name :: proc(
+	s: ^Type_Store,
+	sym: binder.Symbol_Id,
+	name: str.Atom,
+) -> mem.Allocator_Error {
+	if sym == binder.SYMBOL_ID_NONE {
+		return nil
+	}
+	tbl := &s.symbol_names
+	if len(tbl.entries) == 0 {
+		if err := _symbol_name_grow(tbl, 32, s.alloc); err != nil {
+			return err
+		}
+	} else if (u64(tbl.count) + 1) * 10 > u64(len(tbl.entries)) * 7 {
+		new_cap := u32(len(tbl.entries)) << 1
+		if new_cap == 0 || new_cap > INTERN_MAX_CAP {
+			return .Out_Of_Memory
+		}
+		if err := _symbol_name_grow(tbl, new_cap, s.alloc); err != nil {
+			return err
+		}
+	}
+
+	entries := raw_data(tbl.entries)
+	mask := tbl.mask
+	slot := _hash_u32(u32(sym)) & mask
+	for {
+		e := &entries[slot]
+		if e.sym == binder.SYMBOL_ID_NONE {
+			e^ = Symbol_Name_Entry{sym = sym, name = name}
+			tbl.count += 1
+			return nil
+		}
+		if e.sym == sym {
+			e.name = name
+			return nil
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(require_results)
+store_symbol_name :: proc "contextless" (s: ^Type_Store, sym: binder.Symbol_Id) -> (str.Atom, bool) {
+	if s == nil || sym == binder.SYMBOL_ID_NONE || len(s.symbol_names.entries) == 0 {
+		return str.ATOM_NONE, false
+	}
+	entries := raw_data(s.symbol_names.entries)
+	mask := s.symbol_names.mask
+	slot := _hash_u32(u32(sym)) & mask
+	for {
+		e := entries[slot]
+		if e.sym == binder.SYMBOL_ID_NONE {
+			return str.ATOM_NONE, false
+		}
+		if e.sym == sym {
+			return e.name, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+// ============================================================================
+// Object Property Helpers (Linear <= 8, Promoted Open-Addressed Hash > 8)
+// ============================================================================
+
+@(require_results)
+object_find_prop :: proc "contextless" (obj: ^Object_Type_Data, name: str.Atom) -> (^Prop_Info, bool) {
+	if obj == nil || len(obj.props) == 0 {
+		return nil, false
+	}
+	if len(obj.prop_buckets) == 0 {
+		for &p in obj.props {
+			if p.name == name {
+				return &p, true
+			}
+		}
+		return nil, false
+	}
+
+	buckets := raw_data(obj.prop_buckets)
+	props := raw_data(obj.props)
+	mask := obj.prop_mask
+	slot := ((u32(name) * FIB_HASH_32) >> obj.prop_shift) & mask
+	for {
+		idx_plus_one := buckets[slot]
+		if idx_plus_one == 0 {
+			return nil, false
+		}
+		if props[idx_plus_one - 1].name == name {
+			return &props[idx_plus_one - 1], true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(require_results)
+object_add_prop :: proc(
+	obj: ^Object_Type_Data,
+	prop: Prop_Info,
+	alloc: mem.Allocator,
+) -> mem.Allocator_Error {
+	if obj == nil {
+		return .Invalid_Argument
+	}
+	if len(obj.prop_buckets) == 0 {
+		for &p in obj.props {
+			if p.name == prop.name {
+				p = prop
+				return nil
+			}
+		}
+		if len(obj.props) == 0 && cap(obj.props) == 0 {
+			ps, err := make([dynamic]Prop_Info, 0, 4, alloc)
+			if err != nil {
+				return err
+			}
+			obj.props = ps
+		}
+		_, err := append(&obj.props, prop)
+		if err != nil {
+			return err
+		}
+		if len(obj.props) > PROP_SMALL_CAP {
+			return _object_rehash_props(obj, PROP_INIT_BUCKETS, alloc)
+		}
+		return nil
+	}
+
+	buckets := raw_data(obj.prop_buckets)
+	props := raw_data(obj.props)
+	mask := obj.prop_mask
+	slot := ((u32(prop.name) * FIB_HASH_32) >> obj.prop_shift) & mask
+	for {
+		idx_plus_one := buckets[slot]
+		if idx_plus_one == 0 {
+			break
+		}
+		if props[idx_plus_one - 1].name == prop.name {
+			props[idx_plus_one - 1] = prop
+			return nil
+		}
+		slot = (slot + 1) & mask
+	}
+
+	if (u64(len(obj.props)) + 1) * 10 > u64(len(obj.prop_buckets)) * 7 {
+		new_cap := u32(len(obj.prop_buckets)) << 1
+		if new_cap == 0 || new_cap > INTERN_MAX_CAP {
+			return .Out_Of_Memory
+		}
+		if err := _object_rehash_props(obj, new_cap, alloc); err != nil {
+			return err
+		}
+		buckets = raw_data(obj.prop_buckets)
+		mask = obj.prop_mask
+		slot = ((u32(prop.name) * FIB_HASH_32) >> obj.prop_shift) & mask
+		for buckets[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+	}
+
+	idx := u32(len(obj.props))
+	_, err := append(&obj.props, prop)
+	if err != nil {
+		return err
+	}
+	buckets[slot] = idx + 1
+	return nil
+}
+
+@(private = "file", require_results)
+_object_rehash_props :: proc(
+	obj: ^Object_Type_Data,
+	new_cap: u32,
+	alloc: mem.Allocator,
+) -> mem.Allocator_Error {
+	new_buckets, err := make([]u32, int(new_cap), alloc)
+	if err != nil {
+		return err
+	}
+	log2_cap := u8(intrinsics.count_trailing_zeros(new_cap))
+	new_shift := u8(32) - log2_cap
+	new_mask := new_cap - 1
+
+	nb := raw_data(new_buckets)
+	for p, idx in obj.props {
+		slot := ((u32(p.name) * FIB_HASH_32) >> new_shift) & new_mask
+		for nb[slot] != 0 {
+			slot = (slot + 1) & new_mask
+		}
+		nb[slot] = u32(idx) + 1
+	}
+
+	if obj.prop_buckets != nil {
+		delete(obj.prop_buckets, alloc)
+	}
+	obj.prop_buckets = new_buckets
+	obj.prop_mask = new_mask
+	obj.prop_shift = new_shift
+	return nil
+}
+
+// ============================================================================
+// Literal, Unique Symbol & Freshness Constructors
+// ============================================================================
+
+@(require_results)
+make_string_literal :: proc(
+	s: ^Type_Store,
+	atom: str.Atom,
+	raw_text: string,
+) -> (Type_Id, mem.Allocator_Error) {
+	return _make_string_literal_internal(s, atom, raw_text, binder.SYMBOL_ID_NONE, {.String_Literal})
+}
+
+@(require_results)
+make_number_literal :: proc(s: ^Type_Store, val: f64) -> (Type_Id, mem.Allocator_Error) {
+	return _make_number_literal_internal(s, val, binder.SYMBOL_ID_NONE, {.Number_Literal})
+}
+
+@(require_results)
+make_bigint_literal :: proc(
+	s: ^Type_Store,
+	atom: str.Atom,
+	raw_text: string,
+) -> (Type_Id, mem.Allocator_Error) {
+	h := _hash_u32(u32(atom))
+	if len(s.bigint_lit_intern.buckets) > 0 {
+		buckets := raw_data(s.bigint_lit_intern.buckets)
+		mask := s.bigint_lit_intern.mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_NONE {
+				break
+			}
+			if b.hash == h {
+				lit := &s.literals[s.headers[b.id].payload_idx]
+				if lit.str_atom == atom && lit.enum_symbol == binder.SYMBOL_ID_NONE {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	owned_text, text_err := _clone_string(s, raw_text)
+	if text_err != nil {
+		return TYPE_NONE, text_err
+	}
+	payload_idx := u32(len(s.literals))
+	id := Type_Id(len(s.headers))
+	_, l_err := append(&s.literals, Literal_Data{
+		raw_text     = owned_text,
+		str_atom     = atom,
+		regular_type = id,
+		kind         = .BigInt,
+	})
+	if l_err != nil {
+		return TYPE_NONE, l_err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = {.BigInt_Literal},
+		payload_idx = payload_idx,
+		kind        = .Literal,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	if i_err := _intern_put(&s.bigint_lit_intern, h, id, s.alloc); i_err != nil {
+		return TYPE_NONE, i_err
+	}
+	return id, nil
+}
+
+// Create an interned enum member literal backed by a string or number literal base type.
+@(require_results)
+make_enum_literal :: proc(
+	s: ^Type_Store,
+	enum_symbol: binder.Symbol_Id,
+	base_lit: Type_Id,
+) -> (Type_Id, mem.Allocator_Error) {
+	lit := store_literal(s, base_lit)
+	if lit == nil {
+		return TYPE_ERROR, nil
+	}
+	#partial switch lit.kind {
+	case .String:
+		return _make_string_literal_internal(
+			s,
+			lit.str_atom,
+			lit.raw_text,
+			enum_symbol,
+			{.String_Literal, .Enum_Literal},
+		)
+	case .Number:
+		return _make_number_literal_internal(
+			s,
+			lit.num_val,
+			enum_symbol,
+			{.Number_Literal, .Enum_Literal},
+		)
+	case:
+		return TYPE_ERROR, nil
+	}
+}
+
+@(require_results)
+make_unique_symbol :: proc(
+	s: ^Type_Store,
+	name: str.Atom,
+	symbol: binder.Symbol_Id,
+) -> (Type_Id, mem.Allocator_Error) {
+	payload_idx := u32(len(s.unique_symbols))
+	id := Type_Id(len(s.headers))
+	_, err := append(&s.unique_symbols, Unique_Symbol_Data{name = name, symbol = symbol})
+	if err != nil {
+		return TYPE_NONE, err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = {.Unique_ES_Symbol},
+		payload_idx = payload_idx,
+		symbol      = symbol,
+		kind        = .Unique_Symbol,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	return id, nil
+}
+
+// Return the fresh (widening) counterpart of a literal type, caching it on the regular literal.
+@(require_results)
+make_fresh_literal :: proc(s: ^Type_Store, id: Type_Id) -> (Type_Id, mem.Allocator_Error) {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Literal {
+		return id, nil
+	}
+	if .Fresh_Literal in h.object_flags {
+		return id, nil
+	}
+	reg_idx := h.payload_idx
+	if s.literals[reg_idx].fresh_type != TYPE_NONE {
+		return s.literals[reg_idx].fresh_type, nil
+	}
+
+	reg_lit := s.literals[reg_idx]
+	reg_header := h^
+	fresh_payload_idx := u32(len(s.literals))
+	fresh_id := Type_Id(len(s.headers))
+
+	fresh_lit := reg_lit
+	fresh_lit.fresh_type = fresh_id
+	fresh_lit.regular_type = id
+
+	_, l_err := append(&s.literals, fresh_lit)
+	if l_err != nil {
+		return TYPE_NONE, l_err
+	}
+	fresh_header := reg_header
+	fresh_header.object_flags |= {.Fresh_Literal}
+	fresh_header.payload_idx = fresh_payload_idx
+	_, h_err := append(&s.headers, fresh_header)
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	s.literals[reg_idx].fresh_type = fresh_id
+	return fresh_id, nil
+}
+
+// Strip `.Fresh_Literal` freshness from a literal, fresh object literal, or union.
+@(require_results)
+get_regular_type :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> Type_Id {
+	h := store_header(s, id)
+	if h == nil {
+		return id
+	}
+	#partial switch h.kind {
+	case .Literal:
+		if .Fresh_Literal in h.object_flags {
+			reg := s.literals[h.payload_idx].regular_type
+			if reg != TYPE_NONE {
+				return reg
+			}
+		}
+	case .Object:
+		if .Fresh_Literal in h.object_flags {
+			reg := s.objects[h.payload_idx].regular_type
+			if reg != TYPE_NONE {
+				return reg
+			}
+		}
+	case .Union:
+		reg := s.unions[h.payload_idx].regular_type
+		if reg != TYPE_NONE {
+			return reg
+		}
+	}
+	return id
+}
+
+// ============================================================================
+// Structured & Type-Level Constructors
+// ============================================================================
+
+@(require_results)
+make_object_type :: proc(
+	s: ^Type_Store,
+	obj_flags: Object_Flags,
+	symbol: binder.Symbol_Id = binder.SYMBOL_ID_NONE,
+	name: str.Atom = str.ATOM_NONE,
+) -> (Type_Id, mem.Allocator_Error) {
+	payload_idx := u32(len(s.objects))
+	id := Type_Id(len(s.headers))
+	_, o_err := append(&s.objects, Object_Type_Data{name = name})
+	if o_err != nil {
+		return TYPE_NONE, o_err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags        = {.Object},
+		object_flags = obj_flags,
+		payload_idx  = payload_idx,
+		symbol       = symbol,
+		kind         = .Object,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	return id, nil
+}
+
+// Create or reuse an interned generic type instantiation / reference `Target<Arg0, Arg1, ...>`.
+@(require_results)
+make_type_reference :: proc(
+	s: ^Type_Store,
+	target: Type_Id,
+	type_args: []Type_Id = nil,
+) -> (Type_Id, mem.Allocator_Error) {
+	h := _hash_instantiation(target, type_args)
+	if len(s.instantiation_intern.buckets) > 0 {
+		buckets := raw_data(s.instantiation_intern.buckets)
+		mask := s.instantiation_intern.mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_NONE {
+				break
+			}
+			if b.hash == h {
+				obj := &s.objects[s.headers[b.id].payload_idx]
+				if obj.target == target && _type_slices_eq(obj.type_args, type_args) {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	args_copy: []Type_Id
+	if len(type_args) > 0 {
+		var_args, err := _clone_type_slice(s.alloc, type_args)
+		if err != nil {
+			return TYPE_NONE, err
+		}
+		args_copy = var_args
+	}
+
+	target_sym := binder.SYMBOL_ID_NONE
+	target_name := str.ATOM_NONE
+	if th := store_header(s, target); th != nil {
+		target_sym = th.symbol
+		if th.kind == .Object {
+			target_name = s.objects[th.payload_idx].name
+		}
+	}
+
+	obj_flags := Object_Flags{.Reference}
+	if len(args_copy) > 0 {
+		obj_flags |= {.Instantiated}
+	}
+
+	payload_idx := u32(len(s.objects))
+	id := Type_Id(len(s.headers))
+	_, o_err := append(&s.objects, Object_Type_Data{
+		name      = target_name,
+		target    = target,
+		type_args = args_copy,
+	})
+	if o_err != nil {
+		if args_copy != nil {
+			delete(args_copy, s.alloc)
+		}
+		return TYPE_NONE, o_err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags        = {.Object},
+		object_flags = obj_flags,
+		payload_idx  = payload_idx,
+		symbol       = target_sym,
+		kind         = .Object,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	if i_err := _intern_put(&s.instantiation_intern, h, id, s.alloc); i_err != nil {
+		return TYPE_NONE, i_err
+	}
+	return id, nil
+}
+
+@(require_results)
+make_tuple_type :: proc(
+	s: ^Type_Store,
+	elem_types: []Type_Id,
+	elem_flags: []Tuple_Elem_Flags = nil,
+	elem_names: []str.Atom = nil,
+	is_readonly: bool = false,
+) -> (Type_Id, mem.Allocator_Error) {
+	n := len(elem_types)
+	h := _hash_tuple(elem_types, elem_flags, elem_names, is_readonly)
+	if len(s.tuple_intern.buckets) > 0 {
+		buckets := raw_data(s.tuple_intern.buckets)
+		mask := s.tuple_intern.mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_NONE {
+				break
+			}
+			if b.hash == h {
+				tup := &s.tuples[s.headers[b.id].payload_idx]
+				if _tuple_matches(tup, elem_types, elem_flags, elem_names, is_readonly) {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	types_copy: []Type_Id
+	flags_copy: []Tuple_Elem_Flags
+	names_copy: []str.Atom
+
+	if n > 0 {
+		tc, t_err := _clone_type_slice(s.alloc, elem_types)
+		if t_err != nil {
+			return TYPE_NONE, t_err
+		}
+		types_copy = tc
+
+		fc, f_err := make([]Tuple_Elem_Flags, n, s.alloc)
+		if f_err != nil {
+			delete(types_copy, s.alloc)
+			return TYPE_NONE, f_err
+		}
+		for i in 0 ..< n {
+			if i < len(elem_flags) && elem_flags[i] != {} {
+				fc[i] = elem_flags[i]
+			} else {
+				fc[i] = {.Required}
+			}
+		}
+		flags_copy = fc
+
+		if len(elem_names) > 0 {
+			nc, n_err := make([]str.Atom, n, s.alloc)
+			if n_err != nil {
+				delete(types_copy, s.alloc)
+				delete(flags_copy, s.alloc)
+				return TYPE_NONE, n_err
+			}
+			for i in 0 ..< n {
+				nc[i] = elem_names[i] if i < len(elem_names) else str.ATOM_NONE
+			}
+			names_copy = nc
+		}
+	}
+
+	min_len: u32 = 0
+	fixed_len: u32 = 0
+	seen_variadic_or_rest := false
+	combined: Tuple_Elem_Flags
+	for f in flags_copy {
+		combined |= f
+		if .Required in f {
+			min_len += 1
+		}
+		if (.Rest in f) || (.Variadic in f) {
+			seen_variadic_or_rest = true
+		} else if !seen_variadic_or_rest {
+			fixed_len += 1
+		}
+	}
+
+	obj_flags := Object_Flags{.Reference, .Tuple}
+	if is_readonly {
+		obj_flags |= {.Readonly_Tuple}
+	}
+
+	payload_idx := u32(len(s.tuples))
+	id := Type_Id(len(s.headers))
+	_, tup_err := append(&s.tuples, Tuple_Data{
+		elem_types     = types_copy,
+		elem_flags     = flags_copy,
+		elem_names     = names_copy,
+		min_length     = min_len,
+		fixed_length   = fixed_len,
+		is_readonly    = is_readonly,
+		combined_flags = combined,
+	})
+	if tup_err != nil {
+		if types_copy != nil {
+			delete(types_copy, s.alloc)
+		}
+		if flags_copy != nil {
+			delete(flags_copy, s.alloc)
+		}
+		if names_copy != nil {
+			delete(names_copy, s.alloc)
+		}
+		return TYPE_NONE, tup_err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags        = {.Object},
+		object_flags = obj_flags,
+		payload_idx  = payload_idx,
+		kind         = .Tuple,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	if i_err := _intern_put(&s.tuple_intern, h, id, s.alloc); i_err != nil {
+		return TYPE_NONE, i_err
+	}
+	return id, nil
+}
+
+@(require_results)
+make_type_param :: proc(
+	s: ^Type_Store,
+	symbol: binder.Symbol_Id = binder.SYMBOL_ID_NONE,
+	name: str.Atom = str.ATOM_NONE,
+	constraint: Type_Id = TYPE_NONE,
+	default_type: Type_Id = TYPE_NONE,
+	is_this_type: bool = false,
+	is_const: bool = false,
+) -> (Type_Id, mem.Allocator_Error) {
+	payload_idx := u32(len(s.type_params))
+	id := Type_Id(len(s.headers))
+	_, err := append(&s.type_params, Type_Param_Data{
+		name         = name,
+		symbol       = symbol,
+		constraint   = constraint,
+		default_type = default_type,
+		is_this_type = is_this_type,
+		is_const     = is_const,
+	})
+	if err != nil {
+		return TYPE_NONE, err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = {.Type_Parameter},
+		payload_idx = payload_idx,
+		symbol      = symbol,
+		kind        = .Type_Parameter,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	return id, nil
+}
+
+@(require_results)
+make_index_type :: proc(
+	s: ^Type_Store,
+	target: Type_Id,
+	strings_only: bool = false,
+) -> (Type_Id, mem.Allocator_Error) {
+	h := _hash_u32_pair(u32(target), u32(1 if strings_only else 0))
+	if len(s.index_intern.buckets) > 0 {
+		buckets := raw_data(s.index_intern.buckets)
+		mask := s.index_intern.mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_NONE {
+				break
+			}
+			if b.hash == h {
+				idx_t := &s.index_types[s.headers[b.id].payload_idx]
+				if idx_t.target == target && idx_t.strings_only == strings_only {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	payload_idx := u32(len(s.index_types))
+	id := Type_Id(len(s.headers))
+	_, err := append(&s.index_types, Index_Type_Data{target = target, strings_only = strings_only})
+	if err != nil {
+		return TYPE_NONE, err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = {.Index},
+		payload_idx = payload_idx,
+		kind        = .Index,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	if i_err := _intern_put(&s.index_intern, h, id, s.alloc); i_err != nil {
+		return TYPE_NONE, i_err
+	}
+	return id, nil
+}
+
+@(require_results)
+make_indexed_access_type :: proc(
+	s: ^Type_Store,
+	object_type, index_type: Type_Id,
+) -> (Type_Id, mem.Allocator_Error) {
+	h := _hash_u32_pair(u32(object_type), u32(index_type))
+	if len(s.indexed_access_intern.buckets) > 0 {
+		buckets := raw_data(s.indexed_access_intern.buckets)
+		mask := s.indexed_access_intern.mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_NONE {
+				break
+			}
+			if b.hash == h {
+				ia := &s.indexed_accesses[s.headers[b.id].payload_idx]
+				if ia.object_type == object_type && ia.index_type == index_type {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	payload_idx := u32(len(s.indexed_accesses))
+	id := Type_Id(len(s.headers))
+	_, err := append(&s.indexed_accesses, Indexed_Access_Data{
+		object_type = object_type,
+		index_type  = index_type,
+	})
+	if err != nil {
+		return TYPE_NONE, err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = {.Indexed_Access},
+		payload_idx = payload_idx,
+		kind        = .Indexed_Access,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	if i_err := _intern_put(&s.indexed_access_intern, h, id, s.alloc); i_err != nil {
+		return TYPE_NONE, i_err
+	}
+	return id, nil
+}
+
+@(require_results)
+make_conditional_type :: proc(
+	s: ^Type_Store,
+	data: Conditional_Data,
+) -> (Type_Id, mem.Allocator_Error) {
+	copy_data := data
+	if len(data.infer_params) > 0 {
+		ip, err := _clone_type_slice(s.alloc, data.infer_params)
+		if err != nil {
+			return TYPE_NONE, err
+		}
+		copy_data.infer_params = ip
+	} else {
+		copy_data.infer_params = nil
+	}
+
+	payload_idx := u32(len(s.conditionals))
+	id := Type_Id(len(s.headers))
+	_, err := append(&s.conditionals, copy_data)
+	if err != nil {
+		if copy_data.infer_params != nil {
+			delete(copy_data.infer_params, s.alloc)
+		}
+		return TYPE_NONE, err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = {.Conditional},
+		payload_idx = payload_idx,
+		kind        = .Conditional,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	return id, nil
+}
+
+@(require_results)
+make_mapped_type :: proc(s: ^Type_Store, data: Mapped_Data) -> (Type_Id, mem.Allocator_Error) {
+	payload_idx := u32(len(s.mapped_types))
+	id := Type_Id(len(s.headers))
+	_, err := append(&s.mapped_types, data)
+	if err != nil {
+		return TYPE_NONE, err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags        = {.Object},
+		object_flags = {.Mapped},
+		payload_idx  = payload_idx,
+		kind         = .Mapped,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	return id, nil
+}
+
+@(require_results)
+make_template_literal_type :: proc(
+	s: ^Type_Store,
+	texts: []string,
+	types: []Type_Id,
+) -> (Type_Id, mem.Allocator_Error) {
+	h := _hash_template_literal(texts, types)
+	if len(s.template_lit_intern.buckets) > 0 {
+		buckets := raw_data(s.template_lit_intern.buckets)
+		mask := s.template_lit_intern.mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_NONE {
+				break
+			}
+			if b.hash == h {
+				tpl := &s.template_literals[s.headers[b.id].payload_idx]
+				if _string_slices_eq(tpl.texts, texts) && _type_slices_eq(tpl.types, types) {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	texts_copy: []string
+	if len(texts) > 0 {
+		tc, err := make([]string, len(texts), s.alloc)
+		if err != nil {
+			return TYPE_NONE, err
+		}
+		for t, i in texts {
+			owned, s_err := _clone_string(s, t)
+			if s_err != nil {
+				delete(tc, s.alloc)
+				return TYPE_NONE, s_err
+			}
+			tc[i] = owned
+		}
+		texts_copy = tc
+	}
+	types_copy: []Type_Id
+	if len(types) > 0 {
+		tyc, err := _clone_type_slice(s.alloc, types)
+		if err != nil {
+			if texts_copy != nil {
+				delete(texts_copy, s.alloc)
+			}
+			return TYPE_NONE, err
+		}
+		types_copy = tyc
+	}
+
+	payload_idx := u32(len(s.template_literals))
+	id := Type_Id(len(s.headers))
+	_, err := append(&s.template_literals, Template_Literal_Data{
+		texts = texts_copy,
+		types = types_copy,
+	})
+	if err != nil {
+		if texts_copy != nil {
+			delete(texts_copy, s.alloc)
+		}
+		if types_copy != nil {
+			delete(types_copy, s.alloc)
+		}
+		return TYPE_NONE, err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = {.Template_Literal},
+		payload_idx = payload_idx,
+		kind        = .Template_Literal,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	if i_err := _intern_put(&s.template_lit_intern, h, id, s.alloc); i_err != nil {
+		return TYPE_NONE, i_err
+	}
+	return id, nil
+}
+
+@(require_results)
+make_string_mapping_type :: proc(
+	s: ^Type_Store,
+	kind: String_Mapping_Kind,
+	target: Type_Id,
+) -> (Type_Id, mem.Allocator_Error) {
+	h := _hash_u32_pair(u32(kind), u32(target))
+	if len(s.string_mapping_intern.buckets) > 0 {
+		buckets := raw_data(s.string_mapping_intern.buckets)
+		mask := s.string_mapping_intern.mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_NONE {
+				break
+			}
+			if b.hash == h {
+				sm := &s.string_mappings[s.headers[b.id].payload_idx]
+				if sm.kind == kind && sm.target == target {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	payload_idx := u32(len(s.string_mappings))
+	id := Type_Id(len(s.headers))
+	_, err := append(&s.string_mappings, String_Mapping_Data{target = target, kind = kind})
+	if err != nil {
+		return TYPE_NONE, err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = {.String_Mapping},
+		payload_idx = payload_idx,
+		kind        = .String_Mapping,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	if i_err := _intern_put(&s.string_mapping_intern, h, id, s.alloc); i_err != nil {
+		return TYPE_NONE, i_err
+	}
+	return id, nil
+}
+
+@(require_results)
+make_substitution_type :: proc(
+	s: ^Type_Store,
+	base_type, constraint: Type_Id,
+	is_no_infer: bool = false,
+) -> (Type_Id, mem.Allocator_Error) {
+	h := _hash_u32_triple(u32(base_type), u32(constraint), u32(1 if is_no_infer else 0))
+	if len(s.substitution_intern.buckets) > 0 {
+		buckets := raw_data(s.substitution_intern.buckets)
+		mask := s.substitution_intern.mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_NONE {
+				break
+			}
+			if b.hash == h {
+				sub := &s.substitutions[s.headers[b.id].payload_idx]
+				if sub.base_type == base_type && sub.constraint == constraint && sub.is_no_infer == is_no_infer {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	payload_idx := u32(len(s.substitutions))
+	id := Type_Id(len(s.headers))
+	_, err := append(&s.substitutions, Substitution_Data{
+		base_type   = base_type,
+		constraint  = constraint,
+		is_no_infer = is_no_infer,
+	})
+	if err != nil {
+		return TYPE_NONE, err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = {.Substitution},
+		payload_idx = payload_idx,
+		kind        = .Substitution,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	if i_err := _intern_put(&s.substitution_intern, h, id, s.alloc); i_err != nil {
+		return TYPE_NONE, i_err
+	}
+	return id, nil
+}
+
+// ============================================================================
+// Canonical Union & Intersection Construction
+// ============================================================================
+
+@(require_results)
+make_union2 :: proc(s: ^Type_Store, a, b: Type_Id) -> (Type_Id, mem.Allocator_Error) {
+	pair := [2]Type_Id{a, b}
+	return make_union(s, pair[:])
+}
+
+// Build a canonical, flattened, deduplicated, complexity-sorted, interned union type.
+@(require_results)
+make_union :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.Allocator_Error) {
+	if len(types) == 0 {
+		return TYPE_NEVER, nil
+	}
+	if len(types) == 1 {
+		return types[0], nil
+	}
+
+	// Fast 2-element cache path (hits `T | undefined`, `T | null`, etc. in O(1)).
+	is_pair := len(types) == 2
+	pair_a, pair_b: Type_Id
+	if is_pair {
+		pair_a, pair_b = types[0], types[1]
+		if pair_a == pair_b {
+			return pair_a, nil
+		}
+		if pair_a > pair_b {
+			pair_a, pair_b = pair_b, pair_a
+		}
+		if cached, ok := _union2_get(&s.union2_cache, pair_a, pair_b); ok {
+			return cached, nil
+		}
+	}
+
+	stack_buf: [dynamic; 32]Type_Id
+	heap_buf: [dynamic]Type_Id
+	use_heap := false
+	defer if use_heap {
+		delete(heap_buf)
+	}
+
+	has_error := false
+	has_any := false
+	any_id := TYPE_ANY
+	has_unknown := false
+	has_string := false
+	has_number := false
+	has_bigint := false
+	has_boolean := false
+	has_es_symbol := false
+	has_true := false
+	has_false := false
+
+	// Flatten input (including nested unions) and record absorbing base types.
+	for input_t in types {
+		if err := _union_collect(
+			s,
+			input_t,
+			&stack_buf,
+			&heap_buf,
+			&use_heap,
+			&has_error,
+			&has_any,
+			&any_id,
+			&has_unknown,
+			&has_string,
+			&has_number,
+			&has_bigint,
+			&has_boolean,
+			&has_es_symbol,
+			&has_true,
+			&has_false,
+		); err != nil {
+			return TYPE_NONE, err
+		}
+	}
+
+	result: Type_Id
+	if has_error {
+		result = TYPE_ERROR
+	} else if has_any {
+		result = any_id
+	} else if has_unknown {
+		result = TYPE_UNKNOWN
+	} else {
+		if has_true && has_false {
+			has_boolean = true
+		}
+
+		if has_boolean {
+			// Ensure TYPE_BOOLEAN is present if synthesized from true | false.
+			if err := _buf_push(s.alloc, &stack_buf, &heap_buf, &use_heap, TYPE_BOOLEAN); err != nil {
+				return TYPE_NONE, err
+			}
+		}
+
+		items := heap_buf[:] if use_heap else stack_buf[:]
+
+		// Filter literals/subtypes absorbed by present base primitives.
+		write_idx := 0
+		for t in items {
+			f := s.headers[t].flags
+			if has_string && (f & Type_Flags{.String_Literal, .Template_Literal, .String_Mapping}) != {} {
+				continue
+			}
+			if has_number && (.Number_Literal in f) {
+				continue
+			}
+			if has_bigint && (.BigInt_Literal in f) {
+				continue
+			}
+			if has_boolean && (.Boolean_Literal in f) {
+				continue
+			}
+			if has_es_symbol && (.Unique_ES_Symbol in f) {
+				continue
+			}
+			items[write_idx] = t
+			write_idx += 1
+		}
+		items = items[:write_idx]
+
+		if len(items) == 0 {
+			result = TYPE_NEVER
+		} else {
+			_sort_types(s, items)
+
+			// Deduplicate identical Type_Ids and collapse fresh + regular of the same literal.
+			dedup_idx := 0
+			for t in items {
+				if dedup_idx > 0 {
+					prev := items[dedup_idx - 1]
+					if prev == t {
+						continue
+					}
+					// If both regular and fresh of same literal exist, keep the regular one.
+					if get_regular_type(s, prev) == get_regular_type(s, t) &&
+						s.headers[prev].kind == .Literal &&
+						s.headers[t].kind == .Literal {
+						if .Fresh_Literal in s.headers[prev].object_flags {
+							items[dedup_idx - 1] = t
+						}
+						continue
+					}
+				}
+				items[dedup_idx] = t
+				dedup_idx += 1
+			}
+			items = items[:dedup_idx]
+
+			if len(items) == 1 {
+				result = items[0]
+			} else {
+				interned, err := _intern_union_slice(s, items)
+				if err != nil {
+					return TYPE_NONE, err
+				}
+				result = interned
+			}
+		}
+	}
+
+	if is_pair {
+		if err := _union2_put(&s.union2_cache, pair_a, pair_b, result, s.alloc); err != nil {
+			return TYPE_NONE, err
+		}
+	}
+	return result, nil
+}
+
+@(require_results)
+make_intersection2 :: proc(s: ^Type_Store, a, b: Type_Id) -> (Type_Id, mem.Allocator_Error) {
+	pair := [2]Type_Id{a, b}
+	return make_intersection(s, pair[:])
+}
+
+// Build a canonical, order-preserving, flattened, reduced, interned intersection type.
+@(require_results)
+make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.Allocator_Error) {
+	if len(types) == 0 {
+		return TYPE_UNKNOWN, nil
+	}
+	if len(types) == 1 {
+		return types[0], nil
+	}
+
+	stack_buf: [dynamic; 32]Type_Id
+	heap_buf: [dynamic]Type_Id
+	use_heap := false
+	defer if use_heap {
+		delete(heap_buf)
+	}
+
+	has_never := false
+	has_error := false
+	has_any := false
+	any_id := TYPE_ANY
+	has_union := false
+
+	for input_t in types {
+		if err := _intersection_collect(
+			s,
+			input_t,
+			&stack_buf,
+			&heap_buf,
+			&use_heap,
+			&has_never,
+			&has_error,
+			&has_any,
+			&any_id,
+			&has_union,
+		); err != nil {
+			return TYPE_NONE, err
+		}
+		if has_never {
+			return TYPE_NEVER, nil
+		}
+	}
+
+	if has_error {
+		return TYPE_ERROR, nil
+	}
+	if has_any {
+		return any_id, nil
+	}
+
+	items := heap_buf[:] if use_heap else stack_buf[:]
+	if len(items) == 0 {
+		return TYPE_UNKNOWN, nil
+	}
+
+	// Preserve left-to-right order while deduplicating exact repeats.
+	unique_len := 0
+	for i in 0 ..< len(items) {
+		t := items[i]
+		dup := false
+		for j in 0 ..< unique_len {
+			if items[j] == t {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			items[unique_len] = t
+			unique_len += 1
+		}
+	}
+	items = items[:unique_len]
+
+	if len(items) == 1 {
+		return items[0], nil
+	}
+
+	// Distribute bounded intersections over union constituents: (A | B) & C => (A & C) | (B & C).
+	if has_union {
+		product := 1
+		can_distribute := true
+		for t in items {
+			if s.headers[t].kind == .Union {
+				u_len := len(s.unions[s.headers[t].payload_idx].types)
+				if u_len > 0 {
+					if product > MAX_INTERSECTION_DISTRIBUTION / u_len {
+						can_distribute = false
+						break
+					}
+					product *= u_len
+				}
+			}
+		}
+		if can_distribute && product <= MAX_INTERSECTION_DISTRIBUTION {
+			return _distribute_intersection_over_unions(s, items)
+		}
+	}
+
+	// Check disjoint primitive/null/void/unit domains -> collapse to `never`.
+	if _intersection_is_disjoint(s, items) {
+		return TYPE_NEVER, nil
+	}
+
+	// Eliminate redundant supertypes (e.g., `string & "a" -> "a"`, `void & undefined -> undefined`).
+	has_string_sub := false
+	has_number_sub := false
+	has_bigint_sub := false
+	has_bool_sub := false
+	has_sym_sub := false
+	has_undefined := false
+	for t in items {
+		f := s.headers[t].flags
+		if (f & Type_Flags{.String_Literal, .Template_Literal, .String_Mapping}) != {} {
+			has_string_sub = true
+		}
+		if .Number_Literal in f {
+			has_number_sub = true
+		}
+		if .BigInt_Literal in f {
+			has_bigint_sub = true
+		}
+		if .Boolean_Literal in f {
+			has_bool_sub = true
+		}
+		if .Unique_ES_Symbol in f {
+			has_sym_sub = true
+		}
+		if .Undefined in f {
+			has_undefined = true
+		}
+	}
+
+	write_idx := 0
+	for t in items {
+		f := s.headers[t].flags
+		if has_string_sub && (.String in f) {
+			continue
+		}
+		if has_number_sub && (.Number in f) {
+			continue
+		}
+		if has_bigint_sub && (.BigInt in f) {
+			continue
+		}
+		if has_bool_sub && (.Boolean in f) {
+			continue
+		}
+		if has_sym_sub && (.ES_Symbol in f) {
+			continue
+		}
+		if has_undefined && (.Void in f) {
+			continue
+		}
+		// Collapse fresh literal if its regular counterpart is also present.
+		if s.headers[t].kind == .Literal && (.Fresh_Literal in s.headers[t].object_flags) {
+			reg := get_regular_type(s, t)
+			has_reg := false
+			for other in items {
+				if other == reg {
+					has_reg = true
+					break
+				}
+			}
+			if has_reg {
+				continue
+			}
+		}
+		items[write_idx] = t
+		write_idx += 1
+	}
+	items = items[:write_idx]
+
+	if len(items) == 0 {
+		return TYPE_UNKNOWN, nil
+	}
+	if len(items) == 1 {
+		return items[0], nil
+	}
+
+	return _intern_intersection_slice(s, items)
+}
+
+// ============================================================================
+// Ordering & Type Query Helpers
+// ============================================================================
+
+// Deterministic total order on Type_Ids ordered by complexity-ascending Type_Flags,
+// then Type_Kind, then literal payload, then Type_Id tie-breaker.
+@(require_results)
+compare_types :: proc "contextless" (s: ^Type_Store, a, b: Type_Id) -> int {
+	if a == b {
+		return 0
+	}
+	ha := s.headers[a]
+	hb := s.headers[b]
+
+	fa := transmute(u32)ha.flags
+	fb := transmute(u32)hb.flags
+	if fa != fb {
+		return -1 if fa < fb else 1
+	}
+
+	if ha.kind != hb.kind {
+		return -1 if ha.kind < hb.kind else 1
+	}
+
+	if ha.kind == .Literal {
+		la := s.literals[ha.payload_idx]
+		lb := s.literals[hb.payload_idx]
+		if la.kind != lb.kind {
+			return -1 if la.kind < lb.kind else 1
+		}
+		switch la.kind {
+		case .String, .BigInt:
+			if la.raw_text != lb.raw_text {
+				return -1 if la.raw_text < lb.raw_text else 1
+			}
+		case .Number:
+			a_nan := math.is_nan(la.num_val)
+			b_nan := math.is_nan(lb.num_val)
+			if a_nan != b_nan {
+				return 1 if a_nan else -1
+			}
+			if !a_nan && la.num_val != lb.num_val {
+				return -1 if la.num_val < lb.num_val else 1
+			}
+		case .Boolean:
+			if la.bool_val != lb.bool_val {
+				return -1 if !la.bool_val else 1
+			}
+		}
+		if la.enum_symbol != lb.enum_symbol {
+			return -1 if la.enum_symbol < lb.enum_symbol else 1
+		}
+		a_fresh := .Fresh_Literal in ha.object_flags
+		b_fresh := .Fresh_Literal in hb.object_flags
+		if a_fresh != b_fresh {
+			return 1 if a_fresh else -1
+		}
+	}
+
+	return -1 if a < b else 1
+}
+
+@(require_results)
+is_unit_type :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
+	return (store_flags(s, id) & TYPE_FLAGS_UNIT) != {}
+}
+
+@(require_results)
+is_falsy_type :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
+	h := store_header(s, id)
+	if h == nil {
+		return false
+	}
+	if (h.flags & Type_Flags{.Undefined, .Null, .Void, .Never}) != {} {
+		return true
+	}
+	if h.kind == .Literal {
+		lit := s.literals[h.payload_idx]
+		switch lit.kind {
+		case .Boolean:
+			return !lit.bool_val
+		case .String:
+			return len(lit.raw_text) == 0
+		case .Number:
+			return lit.num_val == 0 || math.is_nan(lit.num_val)
+		case .BigInt:
+			return lit.raw_text == "0" || lit.raw_text == "-0"
+		}
+	}
+	if h.kind == .Union {
+		u := s.unions[h.payload_idx]
+		if len(u.types) == 0 {
+			return true
+		}
+		for member in u.types {
+			if !is_falsy_type(s, member) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+@(require_results)
+is_nullable_type :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
+	h := store_header(s, id)
+	if h == nil {
+		return false
+	}
+	if (h.flags & TYPE_FLAGS_NULLABLE) != {} {
+		return true
+	}
+	if h.kind == .Union {
+		for member in s.unions[h.payload_idx].types {
+			if (s.headers[member].flags & TYPE_FLAGS_NULLABLE) != {} {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Strip `null` and `undefined` from a type (matching TypeScript `NonNullable<T>`).
+@(require_results)
+get_non_nullable_type :: proc(s: ^Type_Store, id: Type_Id) -> (Type_Id, mem.Allocator_Error) {
+	h := store_header(s, id)
+	if h == nil {
+		return id, nil
+	}
+	if (h.flags & TYPE_FLAGS_NULLABLE) != {} {
+		return TYPE_NEVER, nil
+	}
+	if id == TYPE_UNKNOWN {
+		return TYPE_EMPTY_OBJECT, nil
+	}
+	if h.kind == .Union {
+		members := s.unions[h.payload_idx].types
+		has_null := false
+		for m in members {
+			if (s.headers[m].flags & TYPE_FLAGS_NULLABLE) != {} {
+				has_null = true
+				break
+			}
+		}
+		if !has_null {
+			return id, nil
+		}
+
+		stack_buf: [dynamic; 32]Type_Id
+		heap_buf: [dynamic]Type_Id
+		use_heap := false
+		defer if use_heap {
+			delete(heap_buf)
+		}
+		for m in members {
+			if (s.headers[m].flags & TYPE_FLAGS_NULLABLE) != {} {
+				continue
+			}
+			if err := _buf_push(s.alloc, &stack_buf, &heap_buf, &use_heap, m); err != nil {
+				return TYPE_NONE, err
+			}
+		}
+		filtered := heap_buf[:] if use_heap else stack_buf[:]
+		return make_union(s, filtered)
+	}
+	return id, nil
+}
+
+// Widen any literal type to its base primitive (`"a" -> string`, `42 -> number`, `true -> boolean`, `1n -> bigint`).
+@(require_results)
+widen_literal_type :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> Type_Id {
+	f := store_flags(s, id)
+	if .String_Literal in f {
+		return TYPE_STRING
+	}
+	if .Number_Literal in f {
+		return TYPE_NUMBER
+	}
+	if .BigInt_Literal in f {
+		return TYPE_BIGINT
+	}
+	if .Boolean_Literal in f {
+		return TYPE_BOOLEAN
+	}
+	return id
+}
+
+// Widen only `.Fresh_Literal` types to their base primitives; non-fresh literals remain unchanged.
+@(require_results)
+widen_fresh_literal_type :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> Type_Id {
+	if .Fresh_Literal in store_object_flags(s, id) {
+		return widen_literal_type(s, id)
+	}
+	return id
+}
+
+// Return true iff `id` (or any constituent of a union/intersection) matches any flag in `mask`.
+@(require_results)
+type_contains_flag :: proc "contextless" (s: ^Type_Store, id: Type_Id, mask: Type_Flags) -> bool {
+	h := store_header(s, id)
+	if h == nil {
+		return false
+	}
+	if (h.flags & mask) != {} {
+		return true
+	}
+	#partial switch h.kind {
+	case .Union:
+		for m in s.unions[h.payload_idx].types {
+			if type_contains_flag(s, m, mask) {
+				return true
+			}
+		}
+	case .Intersection:
+		for m in s.intersections[h.payload_idx].types {
+			if type_contains_flag(s, m, mask) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ============================================================================
+// Private Helpers
+// ============================================================================
+
+@(private = "package", require_results)
+_clone_type_slice :: proc(alloc: mem.Allocator, src: []Type_Id) -> ([]Type_Id, mem.Allocator_Error) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	dst, err := make([]Type_Id, len(src), alloc)
+	if err != nil {
+		return nil, err
+	}
+	copy(dst, src)
+	return dst, nil
+}
+
+@(private = "file", require_results)
+_clone_string :: proc(s: ^Type_Store, src: string) -> (string, mem.Allocator_Error) {
+	if len(src) == 0 {
+		return "", nil
+	}
+	raw, err := make([]u8, len(src), s.alloc)
+	if err != nil {
+		return "", err
+	}
+	copy(raw, src)
+	owned := string(raw)
+	_, a_err := append(&s.owned_strings, owned)
+	if a_err != nil {
+		delete(raw, s.alloc)
+		return "", a_err
+	}
+	return owned, nil
+}
+
+@(private = "file", require_results)
+_make_string_literal_internal :: proc(
+	s: ^Type_Store,
+	atom: str.Atom,
+	raw_text: string,
+	enum_symbol: binder.Symbol_Id,
+	flags: Type_Flags,
+) -> (Type_Id, mem.Allocator_Error) {
+	h := _hash_u32_pair(u32(atom), u32(enum_symbol))
+	if len(s.str_lit_intern.buckets) > 0 {
+		buckets := raw_data(s.str_lit_intern.buckets)
+		mask := s.str_lit_intern.mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_NONE {
+				break
+			}
+			if b.hash == h {
+				lit := &s.literals[s.headers[b.id].payload_idx]
+				if lit.str_atom == atom && lit.enum_symbol == enum_symbol {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	owned_text, text_err := _clone_string(s, raw_text)
+	if text_err != nil {
+		return TYPE_NONE, text_err
+	}
+	payload_idx := u32(len(s.literals))
+	id := Type_Id(len(s.headers))
+	_, l_err := append(&s.literals, Literal_Data{
+		raw_text     = owned_text,
+		str_atom     = atom,
+		regular_type = id,
+		enum_symbol  = enum_symbol,
+		kind         = .String,
+	})
+	if l_err != nil {
+		return TYPE_NONE, l_err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = flags,
+		payload_idx = payload_idx,
+		symbol      = enum_symbol,
+		kind        = .Literal,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	if i_err := _intern_put(&s.str_lit_intern, h, id, s.alloc); i_err != nil {
+		return TYPE_NONE, i_err
+	}
+	return id, nil
+}
+
+@(private = "file", require_results)
+_canonical_f64 :: #force_inline proc "contextless" (val: f64) -> (norm_val: f64, bits: u64) {
+	if math.is_nan(val) {
+		return transmute(f64)CANONICAL_NAN_BITS, CANONICAL_NAN_BITS
+	}
+	if val == 0 {
+		// Normalize -0.0 to +0.0 per JS/TS number literal semantics.
+		return 0.0, 0
+	}
+	return val, transmute(u64)val
+}
+
+@(private = "file", require_results)
+_format_js_number :: proc(s: ^Type_Store, val: f64) -> (string, mem.Allocator_Error) {
+	if math.is_nan(val) {
+		return "NaN", nil
+	}
+	if math.is_inf(val, 1) {
+		return "Infinity", nil
+	}
+	if math.is_inf(val, -1) {
+		return "-Infinity", nil
+	}
+	if val == 0 {
+		return "0", nil
+	}
+	buf: [64]u8
+	formatted, _ := strconv.write_float(buf[:], val, 'g', -1, 64, {})
+	return _clone_string(s, formatted)
+}
+
+@(private = "file", require_results)
+_make_number_literal_internal :: proc(
+	s: ^Type_Store,
+	val: f64,
+	enum_symbol: binder.Symbol_Id,
+	flags: Type_Flags,
+) -> (Type_Id, mem.Allocator_Error) {
+	norm_val, bits := _canonical_f64(val)
+	h := _hash_u32_triple(u32(bits), u32(bits >> 32), u32(enum_symbol))
+	if len(s.num_lit_intern.buckets) > 0 {
+		buckets := raw_data(s.num_lit_intern.buckets)
+		mask := s.num_lit_intern.mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_NONE {
+				break
+			}
+			if b.hash == h {
+				lit := &s.literals[s.headers[b.id].payload_idx]
+				_, existing_bits := _canonical_f64(lit.num_val)
+				if existing_bits == bits && lit.enum_symbol == enum_symbol {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	raw_text, text_err := _format_js_number(s, norm_val)
+	if text_err != nil {
+		return TYPE_NONE, text_err
+	}
+	payload_idx := u32(len(s.literals))
+	id := Type_Id(len(s.headers))
+	_, l_err := append(&s.literals, Literal_Data{
+		raw_text     = raw_text,
+		num_val      = norm_val,
+		regular_type = id,
+		enum_symbol  = enum_symbol,
+		kind         = .Number,
+	})
+	if l_err != nil {
+		return TYPE_NONE, l_err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = flags,
+		payload_idx = payload_idx,
+		symbol      = enum_symbol,
+		kind        = .Literal,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	if i_err := _intern_put(&s.num_lit_intern, h, id, s.alloc); i_err != nil {
+		return TYPE_NONE, i_err
+	}
+	return id, nil
+}
+
+@(private = "file", require_results)
+_buf_push :: proc(
+	alloc: mem.Allocator,
+	stack_buf: ^[dynamic; 32]Type_Id,
+	heap_buf: ^[dynamic]Type_Id,
+	use_heap: ^bool,
+	t: Type_Id,
+) -> mem.Allocator_Error {
+	if !use_heap^ {
+		if len(stack_buf^) < cap(stack_buf^) {
+			append(stack_buf, t)
+			return nil
+		}
+		hb, err := make([dynamic]Type_Id, len(stack_buf^), 64, alloc)
+		if err != nil {
+			return err
+		}
+		copy(hb[:], stack_buf[:])
+		heap_buf^ = hb
+		use_heap^ = true
+	}
+	_, err := append(heap_buf, t)
+	return err
+}
+
+@(private = "file", require_results)
+_union_collect :: proc(
+	s: ^Type_Store,
+	t: Type_Id,
+	stack_buf: ^[dynamic; 32]Type_Id,
+	heap_buf: ^[dynamic]Type_Id,
+	use_heap: ^bool,
+	has_error: ^bool,
+	has_any: ^bool,
+	any_id: ^Type_Id,
+	has_unknown: ^bool,
+	has_string: ^bool,
+	has_number: ^bool,
+	has_bigint: ^bool,
+	has_boolean: ^bool,
+	has_es_symbol: ^bool,
+	has_true: ^bool,
+	has_false: ^bool,
+) -> mem.Allocator_Error {
+	if t == TYPE_NONE || int(t) >= len(s.headers) {
+		return nil
+	}
+	h := s.headers[t]
+	if h.kind == .Union {
+		for m in s.unions[h.payload_idx].types {
+			if err := _union_collect(
+				s,
+				m,
+				stack_buf,
+				heap_buf,
+				use_heap,
+				has_error,
+				has_any,
+				any_id,
+				has_unknown,
+				has_string,
+				has_number,
+				has_bigint,
+				has_boolean,
+				has_es_symbol,
+				has_true,
+				has_false,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if .Never in h.flags {
+		return nil
+	}
+	if .Error_Flag in h.flags {
+		has_error^ = true
+		return nil
+	}
+	if .Any in h.flags {
+		if !has_any^ || t == TYPE_ANY {
+			any_id^ = t
+		}
+		has_any^ = true
+		return nil
+	}
+	if .Unknown in h.flags {
+		has_unknown^ = true
+		return nil
+	}
+	if .String in h.flags {
+		has_string^ = true
+	} else if .Number in h.flags {
+		has_number^ = true
+	} else if .BigInt in h.flags {
+		has_bigint^ = true
+	} else if .Boolean in h.flags {
+		has_boolean^ = true
+	} else if .ES_Symbol in h.flags {
+		has_es_symbol^ = true
+	} else if .Boolean_Literal in h.flags && h.kind == .Literal {
+		if s.literals[h.payload_idx].bool_val {
+			has_true^ = true
+		} else {
+			has_false^ = true
+		}
+	}
+	return _buf_push(s.alloc, stack_buf, heap_buf, use_heap, t)
+}
+
+@(private = "file", require_results)
+_intern_union_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id, mem.Allocator_Error) {
+	h := _hash_type_slice(items)
+	if len(s.union_intern.buckets) > 0 {
+		buckets := raw_data(s.union_intern.buckets)
+		mask := s.union_intern.mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_NONE {
+				break
+			}
+			if b.hash == h {
+				u := &s.unions[s.headers[b.id].payload_idx]
+				if _type_slices_eq(u.types, items) {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	types_copy, c_err := _clone_type_slice(s.alloc, items)
+	if c_err != nil {
+		return TYPE_NONE, c_err
+	}
+	payload_idx := u32(len(s.unions))
+	id := Type_Id(len(s.headers))
+	_, u_err := append(&s.unions, Union_Data{
+		types    = types_copy,
+		key_prop = str.ATOM_NONE,
+	})
+	if u_err != nil {
+		delete(types_copy, s.alloc)
+		return TYPE_NONE, u_err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = {.Union},
+		payload_idx = payload_idx,
+		kind        = .Union,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	if i_err := _intern_put(&s.union_intern, h, id, s.alloc); i_err != nil {
+		return TYPE_NONE, i_err
+	}
+	return id, nil
+}
+
+@(private = "file", require_results)
+_intersection_collect :: proc(
+	s: ^Type_Store,
+	t: Type_Id,
+	stack_buf: ^[dynamic; 32]Type_Id,
+	heap_buf: ^[dynamic]Type_Id,
+	use_heap: ^bool,
+	has_never: ^bool,
+	has_error: ^bool,
+	has_any: ^bool,
+	any_id: ^Type_Id,
+	has_union: ^bool,
+) -> mem.Allocator_Error {
+	if t == TYPE_NONE || int(t) >= len(s.headers) {
+		return nil
+	}
+	h := s.headers[t]
+	if h.kind == .Intersection {
+		for m in s.intersections[h.payload_idx].types {
+			if err := _intersection_collect(
+				s,
+				m,
+				stack_buf,
+				heap_buf,
+				use_heap,
+				has_never,
+				has_error,
+				has_any,
+				any_id,
+				has_union,
+			); err != nil {
+				return err
+			}
+			if has_never^ {
+				return nil
+			}
+		}
+		return nil
+	}
+	if .Never in h.flags {
+		has_never^ = true
+		return nil
+	}
+	if .Unknown in h.flags {
+		return nil
+	}
+	if .Error_Flag in h.flags {
+		has_error^ = true
+		return nil
+	}
+	if .Any in h.flags {
+		if !has_any^ || t == TYPE_ANY {
+			any_id^ = t
+		}
+		has_any^ = true
+		return nil
+	}
+	if h.kind == .Union {
+		has_union^ = true
+	}
+	return _buf_push(s.alloc, stack_buf, heap_buf, use_heap, t)
+}
+
+@(private = "file", require_results)
+_distribute_intersection_over_unions :: proc(
+	s: ^Type_Store,
+	items: []Type_Id,
+) -> (Type_Id, mem.Allocator_Error) {
+	// Find first union constituent and expand recursively (bounded by caller).
+	union_pos := -1
+	for t, i in items {
+		if s.headers[t].kind == .Union {
+			union_pos = i
+			break
+		}
+	}
+	if union_pos < 0 {
+		return make_intersection(s, items)
+	}
+
+	u_members := s.unions[s.headers[items[union_pos]].payload_idx].types
+	results, r_err := make([dynamic]Type_Id, 0, len(u_members), s.alloc)
+	if r_err != nil {
+		return TYPE_NONE, r_err
+	}
+	defer delete(results)
+
+	work, w_err := make([]Type_Id, len(items), s.alloc)
+	if w_err != nil {
+		return TYPE_NONE, w_err
+	}
+	defer delete(work, s.alloc)
+	copy(work, items)
+
+	for m in u_members {
+		work[union_pos] = m
+		sub, err := make_intersection(s, work)
+		if err != nil {
+			return TYPE_NONE, err
+		}
+		if sub != TYPE_NEVER {
+			_, a_err := append(&results, sub)
+			if a_err != nil {
+				return TYPE_NONE, a_err
+			}
+		}
+	}
+	return make_union(s, results[:])
+}
+
+@(private = "file")
+_Prim_Domain :: enum u8 {
+	None,
+	String,
+	Number,
+	BigInt,
+	Boolean,
+	Symbol,
+	Null,
+	Undefined,
+	Non_Primitive,
+}
+
+@(private = "file", require_results)
+_prim_domain_of :: proc "contextless" (f: Type_Flags) -> _Prim_Domain {
+	if (f & TYPE_FLAGS_STRING_LIKE) != {} {
+		return .String
+	}
+	if (f & TYPE_FLAGS_NUMBER_LIKE) != {} {
+		return .Number
+	}
+	if (f & TYPE_FLAGS_BIGINT_LIKE) != {} {
+		return .BigInt
+	}
+	if (f & TYPE_FLAGS_BOOLEAN_LIKE) != {} {
+		return .Boolean
+	}
+	if (f & TYPE_FLAGS_ES_SYMBOL_LIKE) != {} {
+		return .Symbol
+	}
+	if .Null in f {
+		return .Null
+	}
+	if .Undefined in f {
+		return .Undefined
+	}
+	if .Non_Primitive in f {
+		return .Non_Primitive
+	}
+	return .None
+}
+
+@(private = "file", require_results)
+_intersection_is_disjoint :: proc "contextless" (s: ^Type_Store, items: []Type_Id) -> bool {
+	seen_domain := _Prim_Domain.None
+	has_void := false
+	has_object := false
+	seen_unit := TYPE_NONE
+
+	for t in items {
+		f := s.headers[t].flags
+		if .Object in f {
+			has_object = true
+		}
+		if .Void in f {
+			has_void = true
+		}
+		dom := _prim_domain_of(f)
+		if dom != .None {
+			if seen_domain != .None && seen_domain != dom {
+				return true
+			}
+			seen_domain = dom
+		}
+		if (f & TYPE_FLAGS_UNIT) != {} {
+			reg := get_regular_type(s, t)
+			if seen_unit != TYPE_NONE && seen_unit != reg {
+				return true
+			}
+			seen_unit = reg
+		}
+	}
+
+	// `null` / `undefined` / `void` cannot intersect with any object or `object`.
+	if (has_object || seen_domain == .Non_Primitive) &&
+		(seen_domain == .Null || seen_domain == .Undefined || has_void) {
+		return true
+	}
+
+	// `void` only intersects with `undefined` (among concrete primitive domains).
+	if has_void && seen_domain != .None && seen_domain != .Undefined {
+		return true
+	}
+
+	return false
+}
+
+@(private = "file", require_results)
+_intern_intersection_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id, mem.Allocator_Error) {
+	h := _hash_type_slice(items)
+	if len(s.intersection_intern.buckets) > 0 {
+		buckets := raw_data(s.intersection_intern.buckets)
+		mask := s.intersection_intern.mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_NONE {
+				break
+			}
+			if b.hash == h {
+				inter := &s.intersections[s.headers[b.id].payload_idx]
+				if _type_slices_eq(inter.types, items) {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	types_copy, c_err := _clone_type_slice(s.alloc, items)
+	if c_err != nil {
+		return TYPE_NONE, c_err
+	}
+	payload_idx := u32(len(s.intersections))
+	id := Type_Id(len(s.headers))
+	_, i_err := append(&s.intersections, Intersection_Data{types = types_copy})
+	if i_err != nil {
+		delete(types_copy, s.alloc)
+		return TYPE_NONE, i_err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags       = {.Intersection},
+		payload_idx = payload_idx,
+		kind        = .Intersection,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	if put_err := _intern_put(&s.intersection_intern, h, id, s.alloc); put_err != nil {
+		return TYPE_NONE, put_err
+	}
+	return id, nil
+}
+
+// In-place zero-allocation deterministic sort using compare_types.
+@(private = "file")
+_sort_types :: proc "contextless" (s: ^Type_Store, items: []Type_Id) {
+	n := len(items)
+	if n <= 1 {
+		return
+	}
+	if n <= 24 {
+		_insertion_sort_types(s, items)
+		return
+	}
+	_quicksort_types(s, items)
+}
+
+@(private = "file")
+_insertion_sort_types :: proc "contextless" (s: ^Type_Store, items: []Type_Id) {
+	for i in 1 ..< len(items) {
+		key := items[i]
+		j := i - 1
+		for j >= 0 && compare_types(s, items[j], key) > 0 {
+			items[j + 1] = items[j]
+			j -= 1
+		}
+		items[j + 1] = key
+	}
+}
+
+@(private = "file")
+_quicksort_types :: proc "contextless" (s: ^Type_Store, items: []Type_Id) {
+	n := len(items)
+	if n <= 24 {
+		_insertion_sort_types(s, items)
+		return
+	}
+	// Median-of-three pivot selection.
+	mid := n / 2
+	if compare_types(s, items[mid], items[0]) < 0 {
+		items[0], items[mid] = items[mid], items[0]
+	}
+	if compare_types(s, items[n - 1], items[0]) < 0 {
+		items[0], items[n - 1] = items[n - 1], items[0]
+	}
+	if compare_types(s, items[n - 1], items[mid]) < 0 {
+		items[mid], items[n - 1] = items[n - 1], items[mid]
+	}
+	pivot := items[mid]
+	i, j := 0, n - 1
+	for {
+		for compare_types(s, items[i], pivot) < 0 {
+			i += 1
+		}
+		for compare_types(s, items[j], pivot) > 0 {
+			j -= 1
+		}
+		if i >= j {
+			break
+		}
+		items[i], items[j] = items[j], items[i]
+		i += 1
+		j -= 1
+	}
+	_quicksort_types(s, items[:j + 1])
+	_quicksort_types(s, items[j + 1:])
+}
+
+// ============================================================================
+// Intern Table & Hash Primitives (Zero Type_Info)
+// ============================================================================
+
+@(private = "file")
+_intern_destroy :: proc(tbl: ^Intern_Table, alloc: mem.Allocator) {
+	if tbl.buckets != nil {
+		delete(tbl.buckets, alloc)
+	}
+	tbl^ = {}
+}
+
+@(private = "file", require_results)
+_intern_put :: proc(
+	tbl: ^Intern_Table,
+	h: u32,
+	id: Type_Id,
+	alloc: mem.Allocator,
+) -> mem.Allocator_Error {
+	if len(tbl.buckets) == 0 {
+		if err := _intern_grow(tbl, INTERN_INIT_CAP, alloc); err != nil {
+			return err
+		}
+	} else if (u64(tbl.count) + 1) * 10 > u64(len(tbl.buckets)) * 7 {
+		new_cap := u32(len(tbl.buckets)) << 1
+		if new_cap == 0 || new_cap > INTERN_MAX_CAP {
+			return .Out_Of_Memory
+		}
+		if err := _intern_grow(tbl, new_cap, alloc); err != nil {
+			return err
+		}
+	}
+
+	buckets := raw_data(tbl.buckets)
+	mask := tbl.mask
+	slot := h & mask
+	for buckets[slot].id != TYPE_NONE {
+		slot = (slot + 1) & mask
+	}
+	buckets[slot] = Intern_Bucket{hash = h, id = id}
+	tbl.count += 1
+	return nil
+}
+
+@(private = "file", require_results)
+_intern_grow :: proc(
+	tbl: ^Intern_Table,
+	new_cap: u32,
+	alloc: mem.Allocator,
+) -> mem.Allocator_Error {
+	new_buckets, err := make([]Intern_Bucket, int(new_cap), alloc)
+	if err != nil {
+		return err
+	}
+	new_mask := new_cap - 1
+	nb := raw_data(new_buckets)
+	for b in tbl.buckets {
+		if b.id == TYPE_NONE {
+			continue
+		}
+		slot := b.hash & new_mask
+		for nb[slot].id != TYPE_NONE {
+			slot = (slot + 1) & new_mask
+		}
+		nb[slot] = b
+	}
+	if tbl.buckets != nil {
+		delete(tbl.buckets, alloc)
+	}
+	tbl.buckets = new_buckets
+	tbl.mask = new_mask
+	return nil
+}
+
+@(private = "file", require_results)
+_union2_get :: proc "contextless" (c: ^Union2_Cache, a, b: Type_Id) -> (Type_Id, bool) {
+	if len(c.entries) == 0 {
+		return TYPE_NONE, false
+	}
+	entries := raw_data(c.entries)
+	mask := c.mask
+	slot := _hash_u32_pair(u32(a), u32(b)) & mask
+	for {
+		e := entries[slot]
+		if e.result == TYPE_NONE {
+			return TYPE_NONE, false
+		}
+		if e.a == a && e.b == b {
+			return e.result, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file", require_results)
+_union2_put :: proc(
+	c: ^Union2_Cache,
+	a, b, result: Type_Id,
+	alloc: mem.Allocator,
+) -> mem.Allocator_Error {
+	if result == TYPE_NONE {
+		return nil
+	}
+	if len(c.entries) == 0 {
+		if err := _union2_grow(c, UNION2_INIT_CAP, alloc); err != nil {
+			return err
+		}
+	} else if (u64(c.count) + 1) * 10 > u64(len(c.entries)) * 7 {
+		new_cap := u32(len(c.entries)) << 1
+		if new_cap == 0 || new_cap > INTERN_MAX_CAP {
+			return .Out_Of_Memory
+		}
+		if err := _union2_grow(c, new_cap, alloc); err != nil {
+			return err
+		}
+	}
+
+	entries := raw_data(c.entries)
+	mask := c.mask
+	slot := _hash_u32_pair(u32(a), u32(b)) & mask
+	for {
+		e := &entries[slot]
+		if e.result == TYPE_NONE {
+			e^ = Union2_Entry{a = a, b = b, result = result}
+			c.count += 1
+			return nil
+		}
+		if e.a == a && e.b == b {
+			e.result = result
+			return nil
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file", require_results)
+_union2_grow :: proc(
+	c: ^Union2_Cache,
+	new_cap: u32,
+	alloc: mem.Allocator,
+) -> mem.Allocator_Error {
+	new_entries, err := make([]Union2_Entry, int(new_cap), alloc)
+	if err != nil {
+		return err
+	}
+	new_mask := new_cap - 1
+	ne := raw_data(new_entries)
+	for e in c.entries {
+		if e.result == TYPE_NONE {
+			continue
+		}
+		slot := _hash_u32_pair(u32(e.a), u32(e.b)) & new_mask
+		for ne[slot].result != TYPE_NONE {
+			slot = (slot + 1) & new_mask
+		}
+		ne[slot] = e
+	}
+	if c.entries != nil {
+		delete(c.entries, alloc)
+	}
+	c.entries = new_entries
+	c.mask = new_mask
+	return nil
+}
+
+@(private = "file", require_results)
+_symbol_name_grow :: proc(
+	tbl: ^Symbol_Name_Table,
+	new_cap: u32,
+	alloc: mem.Allocator,
+) -> mem.Allocator_Error {
+	new_entries, err := make([]Symbol_Name_Entry, int(new_cap), alloc)
+	if err != nil {
+		return err
+	}
+	new_mask := new_cap - 1
+	ne := raw_data(new_entries)
+	for e in tbl.entries {
+		if e.sym == binder.SYMBOL_ID_NONE {
+			continue
+		}
+		slot := _hash_u32(u32(e.sym)) & new_mask
+		for ne[slot].sym != binder.SYMBOL_ID_NONE {
+			slot = (slot + 1) & new_mask
+		}
+		ne[slot] = e
+	}
+	if tbl.entries != nil {
+		delete(tbl.entries, alloc)
+	}
+	tbl.entries = new_entries
+	tbl.mask = new_mask
+	return nil
+}
+
+@(private = "file", require_results)
+_hash_u32 :: #force_inline proc "contextless" (x: u32) -> u32 {
+	h := x
+	h ~= h >> 16
+	h *= 0x7FEB352D
+	h ~= h >> 15
+	h *= 0x846CA68B
+	h ~= h >> 16
+	return h
+}
+
+@(private = "file", require_results)
+_hash_u32_pair :: #force_inline proc "contextless" (a, b: u32) -> u32 {
+	h := _hash_u32(a)
+	h = _hash_u32(h ~ (b * FIB_HASH_32))
+	return h
+}
+
+@(private = "file", require_results)
+_hash_u32_triple :: #force_inline proc "contextless" (a, b, c: u32) -> u32 {
+	h := _hash_u32_pair(a, b)
+	return _hash_u32(h ~ (c * FIB_HASH_32))
+}
+
+@(private = "file", require_results)
+_hash_type_slice :: proc "contextless" (ts: []Type_Id) -> u32 {
+	h := u32(2166136261)
+	for t in ts {
+		h ~= u32(t)
+		h *= 16777619
+	}
+	return _hash_u32(h)
+}
+
+@(private = "file", require_results)
+_hash_instantiation :: proc "contextless" (target: Type_Id, args: []Type_Id) -> u32 {
+	h := u32(2166136261) ~ u32(target)
+	h *= 16777619
+	for a in args {
+		h ~= u32(a)
+		h *= 16777619
+	}
+	return _hash_u32(h)
+}
+
+@(private = "file", require_results)
+_hash_tuple :: proc "contextless" (
+	elem_types: []Type_Id,
+	elem_flags: []Tuple_Elem_Flags,
+	elem_names: []str.Atom,
+	is_readonly: bool,
+) -> u32 {
+	h := u32(2166136261) ~ u32(1 if is_readonly else 0)
+	h *= 16777619
+	for t, i in elem_types {
+		h ~= u32(t)
+		h *= 16777619
+		f := elem_flags[i] if (i < len(elem_flags) && elem_flags[i] != {}) else Tuple_Elem_Flags{.Required}
+		h ~= u32(transmute(u8)f)
+		h *= 16777619
+		name := elem_names[i] if i < len(elem_names) else str.ATOM_NONE
+		if name != str.ATOM_NONE {
+			h ~= u32(name)
+			h *= 16777619
+		}
+	}
+	return _hash_u32(h)
+}
+
+@(private = "file", require_results)
+_hash_template_literal :: proc "contextless" (texts: []string, types: []Type_Id) -> u32 {
+	h := u32(2166136261)
+	for txt in texts {
+		h ~= hash.fnv32a(transmute([]u8)txt)
+		h *= 16777619
+	}
+	for t in types {
+		h ~= u32(t)
+		h *= 16777619
+	}
+	return _hash_u32(h)
+}
+
+@(private = "file", require_results)
+_type_slices_eq :: proc "contextless" (a, b: []Type_Id) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_string_slices_eq :: proc "contextless" (a, b: []string) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_tuple_matches :: proc "contextless" (
+	tup: ^Tuple_Data,
+	elem_types: []Type_Id,
+	elem_flags: []Tuple_Elem_Flags,
+	elem_names: []str.Atom,
+	is_readonly: bool,
+) -> bool {
+	if tup.is_readonly != is_readonly || len(tup.elem_types) != len(elem_types) {
+		return false
+	}
+	for i in 0 ..< len(elem_types) {
+		if tup.elem_types[i] != elem_types[i] {
+			return false
+		}
+		f := elem_flags[i] if (i < len(elem_flags) && elem_flags[i] != {}) else Tuple_Elem_Flags{.Required}
+		if tup.elem_flags[i] != f {
+			return false
+		}
+		existing_name := tup.elem_names[i] if i < len(tup.elem_names) else str.ATOM_NONE
+		query_name := elem_names[i] if i < len(elem_names) else str.ATOM_NONE
+		if existing_name != query_name {
+			return false
+		}
+	}
+	return true
+}

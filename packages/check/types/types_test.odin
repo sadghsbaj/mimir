@@ -1,0 +1,780 @@
+package check_types
+
+import "base:runtime"
+import "core:math"
+import "core:strings"
+import "core:testing"
+import "mimir:arena"
+import "mimir:str"
+import binder "mimir_check:binder"
+
+@(test)
+test_layout_intrinsics_and_ternary :: proc(t: ^testing.T) {
+	// Pin hot struct sizes.
+	testing.expect_value(t, size_of(Type_Header), 24)
+	testing.expect_value(t, size_of(Type_Id), 4)
+	testing.expect_value(t, size_of(Sig_Id), 4)
+	testing.expect_value(t, size_of(Mapper_Id), 4)
+	testing.expect_value(t, size_of(Type_Flags), 4)
+	testing.expect_value(t, size_of(Object_Flags), 4)
+	testing.expect_value(t, size_of(Variance_Flags), 1)
+	testing.expect_value(t, size_of(Ternary), 1)
+	testing.expect_value(t, size_of(Intern_Bucket), 8)
+
+	// Verify Ternary bitwise AND / OR truth table.
+	testing.expect_value(t, ternary_and(.True, .True), Ternary.True)
+	testing.expect_value(t, ternary_and(.True, .Maybe), Ternary.Maybe)
+	testing.expect_value(t, ternary_and(.True, .Unknown), Ternary.Unknown)
+	testing.expect_value(t, ternary_and(.True, .False), Ternary.False)
+	testing.expect_value(t, ternary_and(.Maybe, .Unknown), Ternary.Unknown)
+	testing.expect_value(t, ternary_and(.False, .Maybe), Ternary.False)
+
+	testing.expect_value(t, ternary_or(.False, .False), Ternary.False)
+	testing.expect_value(t, ternary_or(.False, .Maybe), Ternary.Maybe)
+	testing.expect_value(t, ternary_or(.Unknown, .Maybe), Ternary.Maybe)
+	testing.expect_value(t, ternary_or(.True, .False), Ternary.True)
+	testing.expect_value(t, ternary_or(.True, .Unknown), Ternary.True)
+
+	// Verify reserved intrinsic singleton headers.
+	s: Type_Store
+	err := store_init(&s, context.allocator)
+	testing.expect_value(t, err, nil)
+	defer store_destroy(&s)
+
+	testing.expect_value(t, len(s.headers), int(TYPE_FIRST_DYNAMIC))
+	testing.expect_value(t, store_flags(&s, TYPE_ANY), Type_Flags{.Any})
+	testing.expect_value(t, store_flags(&s, TYPE_ERROR), Type_Flags{.Any, .Error_Flag})
+	testing.expect_value(t, store_flags(&s, TYPE_UNKNOWN), Type_Flags{.Unknown})
+	testing.expect_value(t, store_flags(&s, TYPE_NEVER), Type_Flags{.Never})
+	testing.expect_value(t, store_flags(&s, TYPE_VOID), Type_Flags{.Void})
+	testing.expect_value(t, store_flags(&s, TYPE_UNDEFINED), Type_Flags{.Undefined})
+	testing.expect_value(t, store_flags(&s, TYPE_NULL), Type_Flags{.Null})
+	testing.expect_value(t, store_flags(&s, TYPE_STRING), Type_Flags{.String})
+	testing.expect_value(t, store_flags(&s, TYPE_NUMBER), Type_Flags{.Number})
+	testing.expect_value(t, store_flags(&s, TYPE_BIGINT), Type_Flags{.BigInt})
+	testing.expect_value(t, store_flags(&s, TYPE_BOOLEAN), Type_Flags{.Boolean})
+	testing.expect_value(t, store_flags(&s, TYPE_TRUE), Type_Flags{.Boolean_Literal})
+	testing.expect_value(t, store_flags(&s, TYPE_FALSE), Type_Flags{.Boolean_Literal})
+	testing.expect_value(t, store_flags(&s, TYPE_ES_SYMBOL), Type_Flags{.ES_Symbol})
+	testing.expect_value(t, store_flags(&s, TYPE_NON_PRIMITIVE_OBJECT), Type_Flags{.Non_Primitive})
+	testing.expect_value(t, store_flags(&s, TYPE_EMPTY_OBJECT), Type_Flags{.Object})
+	testing.expect(t, store_object(&s, TYPE_EMPTY_OBJECT) != nil, "empty object should have valid payload")
+	testing.expect(t, store_literal(&s, TYPE_TRUE).bool_val == true, "TYPE_TRUE payload should be true")
+	testing.expect(t, store_literal(&s, TYPE_FALSE).bool_val == false, "TYPE_FALSE payload should be false")
+}
+
+@(test)
+test_literal_interning_and_widening :: proc(t: ^testing.T) {
+	it: str.Interner
+	testing.expect_value(t, str.interner_init(&it, {}, context.allocator), nil)
+	defer str.interner_destroy(&it)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, context.allocator), nil)
+	defer store_destroy(&s)
+
+	atom_a, _ := str.interner_intern_slice(&it, "a")
+	atom_b, _ := str.interner_intern_slice(&it, "b")
+	atom_empty, _ := str.interner_intern_slice(&it, "")
+	atom_big0, _ := str.interner_intern_slice(&it, "0")
+	atom_big42, _ := str.interner_intern_slice(&it, "42")
+
+	// String literal interning.
+	lit_a1, err1 := make_string_literal(&s, atom_a, "a")
+	testing.expect_value(t, err1, nil)
+	lit_a2, err2 := make_string_literal(&s, atom_a, "a")
+	testing.expect_value(t, err2, nil)
+	lit_b, err3 := make_string_literal(&s, atom_b, "b")
+	testing.expect_value(t, err3, nil)
+	lit_empty, _ := make_string_literal(&s, atom_empty, "")
+
+	testing.expect_value(t, lit_a1, lit_a2)
+	testing.expect(t, lit_a1 != lit_b, "distinct string literals must have distinct IDs")
+	testing.expect(t, is_unit_type(&s, lit_a1), "string literal is a unit type")
+	testing.expect(t, !is_falsy_type(&s, lit_a1), "\"a\" is truthy")
+	testing.expect(t, is_falsy_type(&s, lit_empty), "\"\" is falsy")
+
+	// Fresh vs regular literal & widening.
+	fresh_a1, err_f1 := make_fresh_literal(&s, lit_a1)
+	testing.expect_value(t, err_f1, nil)
+	fresh_a2, err_f2 := make_fresh_literal(&s, lit_a1)
+	testing.expect_value(t, err_f2, nil)
+	testing.expect_value(t, fresh_a1, fresh_a2)
+	testing.expect(t, fresh_a1 != lit_a1, "fresh literal must differ from regular literal")
+	testing.expect(t, .Fresh_Literal in store_object_flags(&s, fresh_a1), "fresh literal must have Fresh_Literal flag")
+	testing.expect(t, !(.Fresh_Literal in store_object_flags(&s, lit_a1)), "regular literal must not be fresh")
+	testing.expect_value(t, get_regular_type(&s, fresh_a1), lit_a1)
+	testing.expect_value(t, get_regular_type(&s, lit_a1), lit_a1)
+
+	testing.expect_value(t, widen_literal_type(&s, lit_a1), TYPE_STRING)
+	testing.expect_value(t, widen_literal_type(&s, fresh_a1), TYPE_STRING)
+	testing.expect_value(t, widen_fresh_literal_type(&s, lit_a1), lit_a1)
+	testing.expect_value(t, widen_fresh_literal_type(&s, fresh_a1), TYPE_STRING)
+	testing.expect_value(t, widen_literal_type(&s, TYPE_TRUE), TYPE_BOOLEAN)
+	testing.expect_value(t, widen_literal_type(&s, TYPE_NULL), TYPE_NULL)
+	testing.expect_value(t, widen_literal_type(&s, TYPE_UNDEFINED), TYPE_UNDEFINED)
+
+	// Number literals: -0.0 == +0.0, NaN canonicalization.
+	neg_zero := -0.0
+	pos_zero := +0.0
+	lit_nz, _ := make_number_literal(&s, neg_zero)
+	lit_pz, _ := make_number_literal(&s, pos_zero)
+	testing.expect_value(t, lit_nz, lit_pz)
+	testing.expect_value(t, store_literal(&s, lit_nz).raw_text, "0")
+	testing.expect(t, is_falsy_type(&s, lit_nz), "0 is falsy")
+
+	nan1 := math.nan_f64()
+	nan2 := transmute(f64)(u64(0x7FF8_0000_0000_0001)) // distinct NaN payload
+	lit_nan1, _ := make_number_literal(&s, nan1)
+	lit_nan2, _ := make_number_literal(&s, nan2)
+	testing.expect_value(t, lit_nan1, lit_nan2)
+	testing.expect_value(t, store_literal(&s, lit_nan1).raw_text, "NaN")
+	testing.expect(t, is_falsy_type(&s, lit_nan1), "NaN is falsy")
+
+	lit_42, _ := make_number_literal(&s, 42.0)
+	testing.expect(t, !is_falsy_type(&s, lit_42), "42 is truthy")
+	testing.expect_value(t, widen_literal_type(&s, lit_42), TYPE_NUMBER)
+
+	// BigInt literals.
+	big0, _ := make_bigint_literal(&s, atom_big0, "0")
+	big42a, _ := make_bigint_literal(&s, atom_big42, "42")
+	big42b, _ := make_bigint_literal(&s, atom_big42, "42")
+	testing.expect_value(t, big42a, big42b)
+	testing.expect(t, is_falsy_type(&s, big0), "0n is falsy")
+	testing.expect(t, !is_falsy_type(&s, big42a), "42n is truthy")
+	testing.expect_value(t, widen_literal_type(&s, big42a), TYPE_BIGINT)
+
+	// Enum literals stay distinct from plain literals and across distinct enum symbols.
+	enum_a1, _ := make_enum_literal(&s, binder.Symbol_Id(10), lit_a1)
+	enum_a2, _ := make_enum_literal(&s, binder.Symbol_Id(10), lit_a1)
+	enum_a_other, _ := make_enum_literal(&s, binder.Symbol_Id(11), lit_a1)
+	testing.expect_value(t, enum_a1, enum_a2)
+	testing.expect(t, enum_a1 != lit_a1, "enum literal must not collide with plain literal")
+	testing.expect(t, enum_a1 != enum_a_other, "distinct enum symbols must not collide")
+	testing.expect(t, .Enum_Literal in store_flags(&s, enum_a1), "enum literal must carry Enum_Literal flag")
+}
+
+@(test)
+test_union_canonicalization :: proc(t: ^testing.T) {
+	it: str.Interner
+	testing.expect_value(t, str.interner_init(&it, {}, context.allocator), nil)
+	defer str.interner_destroy(&it)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, context.allocator), nil)
+	defer store_destroy(&s)
+
+	atom_a, _ := str.interner_intern_slice(&it, "a")
+	atom_b, _ := str.interner_intern_slice(&it, "b")
+	lit_a, _ := make_string_literal(&s, atom_a, "a")
+	lit_b, _ := make_string_literal(&s, atom_b, "b")
+	fresh_a, _ := make_fresh_literal(&s, lit_a)
+	lit_42, _ := make_number_literal(&s, 42)
+	atom_sym, _ := str.interner_intern_slice(&it, "S")
+	uniq_sym, _ := make_unique_symbol(&s, atom_sym, binder.Symbol_Id(1))
+
+	// Empty & singleton & never stripping.
+	u_empty, _ := make_union(&s, nil)
+	testing.expect_value(t, u_empty, TYPE_NEVER)
+
+	u_never, _ := make_union2(&s, TYPE_STRING, TYPE_NEVER)
+	testing.expect_value(t, u_never, TYPE_STRING)
+
+	u_silent_never, _ := make_union2(&s, TYPE_SILENT_NEVER, TYPE_NUMBER)
+	testing.expect_value(t, u_silent_never, TYPE_NUMBER)
+
+	// Absorption: error > any > unknown.
+	u_any, _ := make_union2(&s, TYPE_STRING, TYPE_ANY)
+	testing.expect_value(t, u_any, TYPE_ANY)
+
+	u_err, _ := make_union2(&s, TYPE_ANY, TYPE_ERROR)
+	testing.expect_value(t, u_err, TYPE_ERROR)
+
+	u_unk, _ := make_union2(&s, TYPE_STRING, TYPE_UNKNOWN)
+	testing.expect_value(t, u_unk, TYPE_UNKNOWN)
+
+	u_any_unk, _ := make_union2(&s, TYPE_UNKNOWN, TYPE_ANY)
+	testing.expect_value(t, u_any_unk, TYPE_ANY)
+
+	// true | false == boolean (including fresh variants).
+	u_bool1, _ := make_union2(&s, TYPE_TRUE, TYPE_FALSE)
+	testing.expect_value(t, u_bool1, TYPE_BOOLEAN)
+	fresh_true, _ := make_fresh_literal(&s, TYPE_TRUE)
+	u_bool2, _ := make_union2(&s, fresh_true, TYPE_FALSE)
+	testing.expect_value(t, u_bool2, TYPE_BOOLEAN)
+
+	// Literals absorbed by base primitives.
+	u_str, _ := make_union2(&s, lit_a, TYPE_STRING)
+	testing.expect_value(t, u_str, TYPE_STRING)
+	u_num, _ := make_union2(&s, lit_42, TYPE_NUMBER)
+	testing.expect_value(t, u_num, TYPE_NUMBER)
+	u_sym, _ := make_union2(&s, uniq_sym, TYPE_ES_SYMBOL)
+	testing.expect_value(t, u_sym, TYPE_ES_SYMBOL)
+
+	// Fresh + regular of same literal collapses to regular.
+	u_fresh_reg, _ := make_union2(&s, fresh_a, lit_a)
+	testing.expect_value(t, u_fresh_reg, lit_a)
+
+	// Order-independent deduplication, flattening, and interning.
+	u1, _ := make_union(&s, []Type_Id{TYPE_NUMBER, TYPE_STRING, TYPE_NUMBER})
+	u2, _ := make_union(&s, []Type_Id{TYPE_STRING, TYPE_NUMBER})
+	testing.expect_value(t, u1, u2)
+	u1_data := store_union(&s, u1)
+	testing.expect_value(t, len(u1_data.types), 2)
+	testing.expect_value(t, u1_data.types[0], TYPE_STRING)
+	testing.expect_value(t, u1_data.types[1], TYPE_NUMBER)
+
+	// Nested flattening.
+	u3, _ := make_union(&s, []Type_Id{u1, lit_b, lit_a, TYPE_UNDEFINED})
+	u4, _ := make_union(&s, []Type_Id{lit_a, TYPE_UNDEFINED, TYPE_NUMBER, lit_b, TYPE_STRING})
+	testing.expect_value(t, u3, u4)
+	// Because TYPE_STRING is present, lit_a and lit_b are absorbed -> undefined | string | number.
+	u3_data := store_union(&s, u3)
+	testing.expect_value(t, len(u3_data.types), 3)
+	testing.expect_value(t, u3_data.types[0], TYPE_UNDEFINED)
+	testing.expect_value(t, u3_data.types[1], TYPE_STRING)
+	testing.expect_value(t, u3_data.types[2], TYPE_NUMBER)
+
+	// Nullable & NonNullable helpers.
+	testing.expect(t, is_nullable_type(&s, u3), "union with undefined is nullable")
+	non_null, _ := get_non_nullable_type(&s, u3)
+	testing.expect_value(t, non_null, u1)
+	testing.expect(t, !is_nullable_type(&s, non_null), "string | number is not nullable")
+
+	// Complexity ordering: primitive < object < conditional.
+	obj, _ := make_object_type(&s, {.Anonymous})
+	cond, _ := make_conditional_type(&s, Conditional_Data{
+		check_type   = TYPE_STRING,
+		extends_type = TYPE_NUMBER,
+		true_type    = TYPE_TRUE,
+		false_type   = TYPE_FALSE,
+	})
+	u_complex, _ := make_union(&s, []Type_Id{cond, obj, TYPE_STRING})
+	uc := store_union(&s, u_complex)
+	testing.expect_value(t, len(uc.types), 3)
+	testing.expect_value(t, uc.types[0], TYPE_STRING)
+	testing.expect_value(t, uc.types[1], obj)
+	testing.expect_value(t, uc.types[2], cond)
+
+	// Fast 2-element cache hit check (`T | undefined`).
+	before_count := s.union2_cache.count
+	u_opt1, _ := make_union2(&s, obj, TYPE_UNDEFINED)
+	testing.expect(t, s.union2_cache.count == before_count + 1, "first pair union should populate union2_cache")
+	u_opt2, _ := make_union2(&s, TYPE_UNDEFINED, obj)
+	testing.expect_value(t, u_opt1, u_opt2)
+	testing.expect_value(t, s.union2_cache.count, before_count + 1)
+
+	// Large union (> 32 elements) exercising heap spill + quicksort + deduplication + interning.
+	fwd: [50]Type_Id
+	rev: [50]Type_Id
+	for i in 0 ..< 50 {
+		lit_i, _ := make_number_literal(&s, f64(i))
+		fwd[i] = lit_i
+		rev[49 - i] = lit_i
+	}
+	u_big1, err_big1 := make_union(&s, fwd[:])
+	u_big2, err_big2 := make_union(&s, rev[:])
+	testing.expect_value(t, err_big1, nil)
+	testing.expect_value(t, err_big2, nil)
+	testing.expect_value(t, u_big1, u_big2)
+	testing.expect_value(t, len(store_union(&s, u_big1).types), 50)
+	// Verify ascending sorted order of number literals.
+	for i in 0 ..< 50 {
+		testing.expect_value(t, store_literal(&s, store_union(&s, u_big1).types[i]).num_val, f64(i))
+	}
+}
+
+@(test)
+test_intersection_canonicalization :: proc(t: ^testing.T) {
+	it: str.Interner
+	testing.expect_value(t, str.interner_init(&it, {}, context.allocator), nil)
+	defer str.interner_destroy(&it)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, context.allocator), nil)
+	defer store_destroy(&s)
+
+	atom_a, _ := str.interner_intern_slice(&it, "a")
+	atom_b, _ := str.interner_intern_slice(&it, "b")
+	lit_a, _ := make_string_literal(&s, atom_a, "a")
+	lit_b, _ := make_string_literal(&s, atom_b, "b")
+	obj_a, _ := make_object_type(&s, {.Anonymous})
+	obj_b, _ := make_object_type(&s, {.Anonymous})
+	obj_c, _ := make_object_type(&s, {.Anonymous})
+
+	// Disjoint primitives, null & {}, conflicting literals -> never.
+	i_sn, _ := make_intersection2(&s, TYPE_STRING, TYPE_NUMBER)
+	testing.expect_value(t, i_sn, TYPE_NEVER)
+
+	i_ab, _ := make_intersection2(&s, lit_a, lit_b)
+	testing.expect_value(t, i_ab, TYPE_NEVER)
+
+	i_null_obj, _ := make_intersection2(&s, TYPE_NULL, TYPE_EMPTY_OBJECT)
+	testing.expect_value(t, i_null_obj, TYPE_NEVER)
+
+	i_undef_obj, _ := make_intersection2(&s, TYPE_UNDEFINED, obj_a)
+	testing.expect_value(t, i_undef_obj, TYPE_NEVER)
+
+	i_str_nonprim, _ := make_intersection2(&s, TYPE_STRING, TYPE_NON_PRIMITIVE_OBJECT)
+	testing.expect_value(t, i_str_nonprim, TYPE_NEVER)
+
+	// Branded primitive (`string & { __brand: ... }`) must NOT collapse to never!
+	i_branded, _ := make_intersection2(&s, TYPE_STRING, obj_a)
+	testing.expect(t, i_branded != TYPE_NEVER, "branded primitive must be preserved")
+	testing.expect_value(t, store_kind(&s, i_branded), Type_Kind.Intersection)
+
+	// Redundant supertype elimination.
+	i_str_a, _ := make_intersection2(&s, TYPE_STRING, lit_a)
+	testing.expect_value(t, i_str_a, lit_a)
+	i_a_str, _ := make_intersection2(&s, lit_a, TYPE_STRING)
+	testing.expect_value(t, i_a_str, lit_a)
+	i_void_undef, _ := make_intersection2(&s, TYPE_VOID, TYPE_UNDEFINED)
+	testing.expect_value(t, i_void_undef, TYPE_UNDEFINED)
+
+	// Unknown stripped, never/any/error absorption.
+	i_unk, _ := make_intersection2(&s, obj_a, TYPE_UNKNOWN)
+	testing.expect_value(t, i_unk, obj_a)
+	i_any, _ := make_intersection2(&s, obj_a, TYPE_ANY)
+	testing.expect_value(t, i_any, TYPE_ANY)
+	i_never, _ := make_intersection2(&s, TYPE_ANY, TYPE_NEVER)
+	testing.expect_value(t, i_never, TYPE_NEVER)
+
+	// Order preservation & interning on object intersections.
+	i_ab1, _ := make_intersection2(&s, obj_a, obj_b)
+	i_ab2, _ := make_intersection2(&s, obj_a, obj_b)
+	i_ba, _ := make_intersection2(&s, obj_b, obj_a)
+	testing.expect_value(t, i_ab1, i_ab2)
+	testing.expect(t, i_ab1 != i_ba, "object intersection must preserve operand order")
+
+	// Nested flattening.
+	i_abc1, _ := make_intersection2(&s, i_ab1, obj_c)
+	i_abc2, _ := make_intersection(&s, []Type_Id{obj_a, obj_b, obj_c})
+	testing.expect_value(t, i_abc1, i_abc2)
+
+	// Bounded distribution over unions: (string | number) & string == string.
+	u_sn, _ := make_union2(&s, TYPE_STRING, TYPE_NUMBER)
+	i_dist, _ := make_intersection2(&s, u_sn, TYPE_STRING)
+	testing.expect_value(t, i_dist, TYPE_STRING)
+}
+
+@(test)
+test_object_props_and_compound_interning :: proc(t: ^testing.T) {
+	it: str.Interner
+	testing.expect_value(t, str.interner_init(&it, {}, context.allocator), nil)
+	defer str.interner_destroy(&it)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, context.allocator), nil)
+	defer store_destroy(&s)
+
+	// Test object property storage across linear (<= 8) and promoted hash (> 8) regimes.
+	obj_id, _ := make_object_type(&s, {.Object_Literal})
+	obj := store_object(&s, obj_id)
+
+	atoms: [50]str.Atom
+	for i in 0 ..< 50 {
+		b, _ := strings.builder_make(0, 16, context.allocator)
+		strings.write_string(&b, "p")
+		strings.write_int(&b, i)
+		prop_str := strings.to_string(b)
+		atom, _ := str.interner_intern_copy(&it, prop_str)
+		strings.builder_destroy(&b)
+		atoms[i] = atom
+
+		add_err := object_add_prop(obj, Prop_Info{
+			name    = atom,
+			type_id = TYPE_NUMBER if i % 2 == 0 else TYPE_STRING,
+		}, s.alloc)
+		testing.expect_value(t, add_err, nil)
+
+		if i == 7 {
+			testing.expect_value(t, len(obj.prop_buckets), 0)
+		}
+		if i == 8 {
+			testing.expect(t, len(obj.prop_buckets) > 0, "prop table should promote after > 8 properties")
+		}
+	}
+
+	for i in 0 ..< 50 {
+		p, ok := object_find_prop(obj, atoms[i])
+		testing.expect(t, ok, "property must be found after hash promotion")
+		expected := TYPE_NUMBER if i % 2 == 0 else TYPE_STRING
+		testing.expect_value(t, p.type_id, expected)
+	}
+
+	// Overwrite an existing property.
+	testing.expect_value(t, object_add_prop(obj, Prop_Info{name = atoms[3], type_id = TYPE_BOOLEAN}, s.alloc), nil)
+	p3, ok3 := object_find_prop(obj, atoms[3])
+	testing.expect(t, ok3, "overwritten property must be found")
+	testing.expect_value(t, p3.type_id, TYPE_BOOLEAN)
+	testing.expect_value(t, len(obj.props), 50)
+
+	// Tuple metadata & interning.
+	tup1, _ := make_tuple_type(
+		&s,
+		[]Type_Id{TYPE_STRING, TYPE_NUMBER, TYPE_BOOLEAN},
+		[]Tuple_Elem_Flags{{.Required}, {.Optional}, {.Rest}},
+		nil,
+		true,
+	)
+	tup2, _ := make_tuple_type(
+		&s,
+		[]Type_Id{TYPE_STRING, TYPE_NUMBER, TYPE_BOOLEAN},
+		[]Tuple_Elem_Flags{{.Required}, {.Optional}, {.Rest}},
+		nil,
+		true,
+	)
+	testing.expect_value(t, tup1, tup2)
+	td := store_tuple(&s, tup1)
+	testing.expect_value(t, td.min_length, u32(1))
+	testing.expect_value(t, td.fixed_length, u32(2))
+	testing.expect(t, td.is_readonly, "tuple must be readonly")
+	testing.expect(t, .Readonly_Tuple in store_object_flags(&s, tup1), "header must set Readonly_Tuple")
+
+	// Type references, index, indexed-access, template-literal, string-mapping, substitution interning.
+	ref1, _ := make_type_reference(&s, obj_id, []Type_Id{TYPE_STRING})
+	ref2, _ := make_type_reference(&s, obj_id, []Type_Id{TYPE_STRING})
+	testing.expect_value(t, ref1, ref2)
+
+	idx1, _ := make_index_type(&s, obj_id, false)
+	idx2, _ := make_index_type(&s, obj_id, false)
+	testing.expect_value(t, idx1, idx2)
+
+	ia1, _ := make_indexed_access_type(&s, obj_id, TYPE_STRING)
+	ia2, _ := make_indexed_access_type(&s, obj_id, TYPE_STRING)
+	testing.expect_value(t, ia1, ia2)
+
+	tpl1, _ := make_template_literal_type(&s, []string{"on_", "_end"}, []Type_Id{TYPE_STRING})
+	tpl2, _ := make_template_literal_type(&s, []string{"on_", "_end"}, []Type_Id{TYPE_STRING})
+	testing.expect_value(t, tpl1, tpl2)
+
+	sm1, _ := make_string_mapping_type(&s, .Uppercase, TYPE_STRING)
+	sm2, _ := make_string_mapping_type(&s, .Uppercase, TYPE_STRING)
+	testing.expect_value(t, sm1, sm2)
+
+	tp_t, _ := make_type_param(&s, binder.Symbol_Id(50))
+	sub1, _ := make_substitution_type(&s, tp_t, TYPE_STRING, true)
+	sub2, _ := make_substitution_type(&s, tp_t, TYPE_STRING, true)
+	testing.expect_value(t, sub1, sub2)
+
+	u_with_tp, _ := make_union2(&s, TYPE_NUMBER, tp_t)
+	testing.expect(t, type_contains_flag(&s, u_with_tp, {.Type_Parameter}), "union should contain Type_Parameter")
+	testing.expect(t, !type_contains_flag(&s, u_with_tp, {.Conditional}), "union should not contain Conditional")
+}
+
+@(test)
+test_type_mappers :: proc(t: ^testing.T) {
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, context.allocator), nil)
+	defer store_destroy(&s)
+
+	tp_t, _ := make_type_param(&s, binder.Symbol_Id(1))
+	tp_u, _ := make_type_param(&s, binder.Symbol_Id(2))
+	tp_v, _ := make_type_param(&s, binder.Symbol_Id(3))
+
+	// Identity mapper.
+	_, ok_none := mapper_lookup(&s, MAPPER_ID_NONE, tp_t)
+	testing.expect(t, !ok_none, "MAPPER_ID_NONE must not map anything")
+
+	// Simple mapper: T -> string.
+	m_simple, _ := make_simple_mapper(&s, tp_t, TYPE_STRING)
+	res, ok := mapper_lookup(&s, m_simple, tp_t)
+	testing.expect(t, ok, "Simple mapper must find T")
+	testing.expect_value(t, res, TYPE_STRING)
+	_, ok_u := mapper_lookup(&s, m_simple, tp_u)
+	testing.expect(t, !ok_u, "Simple mapper must not find U")
+
+	// Array mapper: [T, U] -> [number, boolean].
+	m_arr, _ := make_array_mapper(&s, []Type_Id{tp_t, tp_u}, []Type_Id{TYPE_NUMBER, TYPE_BOOLEAN})
+	r1, ok1 := mapper_lookup(&s, m_arr, tp_t)
+	r2, ok2 := mapper_lookup(&s, m_arr, tp_u)
+	_, ok3 := mapper_lookup(&s, m_arr, tp_v)
+	testing.expect(t, ok1 && ok2 && !ok3, "Array mapper must map T and U only")
+	testing.expect_value(t, r1, TYPE_NUMBER)
+	testing.expect_value(t, r2, TYPE_BOOLEAN)
+
+	// Merged mapper: m_simple (T -> string) shadows m_arr (T -> number, U -> boolean).
+	m_merged, _ := merge_mappers(&s, m_simple, m_arr)
+	rm_t, okm_t := mapper_lookup(&s, m_merged, tp_t)
+	rm_u, okm_u := mapper_lookup(&s, m_merged, tp_u)
+	testing.expect(t, okm_t && okm_u, "Merged mapper must find T and U")
+	testing.expect_value(t, rm_t, TYPE_STRING)
+	testing.expect_value(t, rm_u, TYPE_BOOLEAN)
+
+	// Composite mapper: (T -> U) composed with (U -> number) => T -> number.
+	m_t_to_u, _ := make_simple_mapper(&s, tp_t, tp_u)
+	m_u_to_num, _ := make_simple_mapper(&s, tp_u, TYPE_NUMBER)
+	m_comp, _ := combine_mappers(&s, m_t_to_u, m_u_to_num)
+	rc_t, okc_t := mapper_lookup(&s, m_comp, tp_t)
+	rc_u, okc_u := mapper_lookup(&s, m_comp, tp_u)
+	testing.expect(t, okc_t && okc_u, "Composite mapper must map both T and U")
+	testing.expect_value(t, rc_t, TYPE_NUMBER)
+	testing.expect_value(t, rc_u, TYPE_NUMBER)
+}
+
+@(test)
+test_relation_cache_bitpacking_and_scale :: proc(t: ^testing.T) {
+	rc: Relation_Caches
+	relation_caches_init(&rc, context.allocator)
+	defer relation_caches_destroy(&rc)
+
+	// All 5 independent caches.
+	testing.expect_value(t, relation_cache_put(&rc.identity, TYPE_STRING, TYPE_STRING, u8(Relation_Result.Succeeded)), nil)
+	testing.expect_value(t, relation_cache_put(&rc.subtype, TYPE_TRUE, TYPE_BOOLEAN, u8(Relation_Result.Succeeded)), nil)
+	testing.expect_value(t, relation_cache_put(&rc.strict_subtype, TYPE_NUMBER, TYPE_STRING, u8(Relation_Result.Failed)), nil)
+	testing.expect_value(
+		t,
+		relation_cache_put(
+			&rc.assignable,
+			TYPE_ANY,
+			TYPE_NUMBER,
+			u8(Relation_Result.Succeeded) | u8(Relation_Result.Reports_Unreliable),
+			state = 3,
+		),
+		nil,
+	)
+	testing.expect_value(t, relation_cache_put(&rc.comparable, TYPE_NULL, TYPE_UNDEFINED, u8(Relation_Result.Failed)), nil)
+
+	testing.expect_value(t, relation_cache_get(&rc.identity, TYPE_STRING, TYPE_STRING), u8(Relation_Result.Succeeded))
+	testing.expect_value(t, relation_cache_get(&rc.identity, TYPE_TRUE, TYPE_BOOLEAN), u8(0))
+	testing.expect_value(t, relation_cache_get(&rc.subtype, TYPE_TRUE, TYPE_BOOLEAN), u8(Relation_Result.Succeeded))
+	testing.expect_value(t, relation_cache_get(&rc.strict_subtype, TYPE_NUMBER, TYPE_STRING), u8(Relation_Result.Failed))
+	testing.expect_value(
+		t,
+		relation_cache_get(&rc.assignable, TYPE_ANY, TYPE_NUMBER, state = 3),
+		u8(Relation_Result.Succeeded) | u8(Relation_Result.Reports_Unreliable),
+	)
+	testing.expect_value(t, relation_cache_get(&rc.assignable, TYPE_ANY, TYPE_NUMBER, state = 0), u8(0))
+	testing.expect_value(t, relation_cache_get(&rc.comparable, TYPE_NULL, TYPE_UNDEFINED), u8(Relation_Result.Failed))
+
+	// Boundary test: max fast-path ID (2^28 - 1) vs overflow ID (2^28) + 128-bit alpha-renamed key.
+	max_fast := Type_Id(RELATION_ID_LIMIT - 1)
+	overflow_id := Type_Id(RELATION_ID_LIMIT)
+	testing.expect_value(t, relation_cache_put(&rc.subtype, max_fast, max_fast, u8(Relation_Result.Succeeded), state = 2), nil)
+	testing.expect_value(t, relation_cache_get(&rc.subtype, max_fast, max_fast, state = 2), u8(Relation_Result.Succeeded))
+	testing.expect_value(t, rc.subtype.overflow_count, u32(0))
+
+	testing.expect_value(t, relation_cache_put(&rc.subtype, overflow_id, TYPE_STRING, u8(Relation_Result.Failed)), nil)
+	testing.expect_value(t, relation_cache_get(&rc.subtype, overflow_id, TYPE_STRING), u8(Relation_Result.Failed))
+	testing.expect_value(t, rc.subtype.overflow_count, u32(1))
+
+	testing.expect_value(t, relation_cache_put_128(&rc.subtype, 0xDEAD_BEEF_1234_5678, 0xCAFE_BABE_8765_4321, u8(Relation_Result.Complexity_Overflow)), nil)
+	testing.expect_value(t, relation_cache_get_128(&rc.subtype, 0xDEAD_BEEF_1234_5678, 0xCAFE_BABE_8765_4321), u8(Relation_Result.Complexity_Overflow))
+
+	// Scale test: 10,000 inserts across multiple resizes.
+	c: Relation_Cache
+	relation_cache_init(&c, context.allocator)
+	defer relation_cache_destroy(&c)
+
+	for i in u32(1) ..= u32(10_000) {
+		res := u8(Relation_Result.Succeeded) if (i & 1) == 0 else u8(Relation_Result.Failed)
+		state := u8(i & 3)
+		err := relation_cache_put(&c, Type_Id(i), Type_Id(i * 3 + 7), res, state)
+		testing.expect_value(t, err, nil)
+	}
+	testing.expect_value(t, c.count, u32(10_000))
+	for i in u32(1) ..= u32(10_000) {
+		expected := u8(Relation_Result.Succeeded) if (i & 1) == 0 else u8(Relation_Result.Failed)
+		state := u8(i & 3)
+		actual := relation_cache_get(&c, Type_Id(i), Type_Id(i * 3 + 7), state)
+		testing.expect_value(t, actual, expected)
+	}
+
+	relation_cache_clear(&c)
+	testing.expect_value(t, c.count, u32(0))
+	testing.expect_value(t, relation_cache_get(&c, Type_Id(1), Type_Id(10), 1), u8(0))
+}
+
+@(test)
+test_printer_all_kinds_and_cycles :: proc(t: ^testing.T) {
+	it: str.Interner
+	testing.expect_value(t, str.interner_init(&it, {}, context.allocator), nil)
+	defer str.interner_destroy(&it)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, context.allocator), nil)
+	defer store_destroy(&s)
+
+	check_str :: proc(t: ^testing.T, s: ^Type_Store, it: ^str.Interner, id: Type_Id, expected: string, max_depth: int = 8) {
+		got := type_to_string(s, it, id, context.allocator, max_depth)
+		defer delete(got, context.allocator)
+		testing.expect_value(t, got, expected)
+	}
+
+	// Intrinsics & literals.
+	check_str(t, &s, &it, TYPE_STRING, "string")
+	check_str(t, &s, &it, TYPE_NEVER, "never")
+	check_str(t, &s, &it, TYPE_UNKNOWN, "unknown")
+	check_str(t, &s, &it, TYPE_EMPTY_OBJECT, "{}")
+	check_str(t, &s, &it, TYPE_NON_PRIMITIVE_OBJECT, "object")
+	check_str(t, &s, &it, TYPE_TRUE, "true")
+	check_str(t, &s, &it, TYPE_FALSE, "false")
+
+	atom_hi, _ := str.interner_intern_slice(&it, "hi\n\"x\"")
+	lit_hi, _ := make_string_literal(&s, atom_hi, "hi\n\"x\"")
+	check_str(t, &s, &it, lit_hi, "\"hi\\n\\\"x\\\"\"")
+
+	lit_42, _ := make_number_literal(&s, 42)
+	check_str(t, &s, &it, lit_42, "42")
+	lit_neg, _ := make_number_literal(&s, -3.5)
+	check_str(t, &s, &it, lit_neg, "-3.5")
+
+	atom_big, _ := str.interner_intern_slice(&it, "99")
+	lit_big, _ := make_bigint_literal(&s, atom_big, "99")
+	check_str(t, &s, &it, lit_big, "99n")
+
+	uniq_sym, _ := make_unique_symbol(&s, atom_hi, binder.Symbol_Id(5))
+	check_str(t, &s, &it, uniq_sym, "unique symbol")
+
+	// Function object & parenthesization inside Array<T> and Intersection.
+	atom_x, _ := str.interner_intern_slice(&it, "x")
+	fn_obj, _ := make_object_type(&s, {.Anonymous})
+	fn_sig_id, _ := store_add_signature(&s, Signature{
+		params      = []Param_Info{{name = atom_x, type_id = TYPE_NUMBER}},
+		return_type = TYPE_VOID,
+	})
+	_, _ = append(&store_object(&s, fn_obj).call_sigs, fn_sig_id)
+	check_str(t, &s, &it, fn_obj, "(x: number) => void")
+
+	atom_array, _ := str.interner_intern_slice(&it, "Array")
+	arr_target, _ := make_object_type(&s, {.Interface}, binder.Symbol_Id(100), atom_array)
+	u_sn, _ := make_union2(&s, TYPE_STRING, TYPE_NUMBER)
+	arr_union, _ := make_type_reference(&s, arr_target, []Type_Id{u_sn})
+	arr_fn, _ := make_type_reference(&s, arr_target, []Type_Id{fn_obj})
+	check_str(t, &s, &it, arr_union, "(string | number)[]")
+	check_str(t, &s, &it, arr_fn, "((x: number) => void)[]")
+
+	// Anonymous object with props & intersection parenthesizing union.
+	atom_id, _ := str.interner_intern_slice(&it, "id")
+	atom_opt, _ := str.interner_intern_slice(&it, "tag")
+	obj_lit, _ := make_object_type(&s, {.Object_Literal})
+	_ = object_add_prop(store_object(&s, obj_lit), Prop_Info{name = atom_id, type_id = TYPE_NUMBER, flags = {.Readonly}}, s.alloc)
+	_ = object_add_prop(store_object(&s, obj_lit), Prop_Info{name = atom_opt, type_id = TYPE_STRING, flags = {.Optional}}, s.alloc)
+	check_str(t, &s, &it, obj_lit, "{ readonly id: number; tag?: string }")
+
+	inter_fn_obj, _ := make_intersection2(&s, fn_obj, obj_lit)
+	check_str(t, &s, &it, inter_fn_obj, "((x: number) => void) & { readonly id: number; tag?: string }")
+
+	// Tuple with labels, optional, rest, readonly.
+	atom_first, _ := str.interner_intern_slice(&it, "first")
+	atom_rest, _ := str.interner_intern_slice(&it, "rest")
+	tup, _ := make_tuple_type(
+		&s,
+		[]Type_Id{TYPE_STRING, TYPE_NUMBER},
+		[]Tuple_Elem_Flags{{.Required}, {.Rest}},
+		[]str.Atom{atom_first, atom_rest},
+		true,
+	)
+	check_str(t, &s, &it, tup, "readonly [first: string, ...rest: number]")
+
+	// Type_Parameter, Index, Indexed_Access, Conditional, Mapped, Template_Literal, String_Mapping, Substitution.
+	atom_T, _ := str.interner_intern_slice(&it, "T")
+	atom_K, _ := str.interner_intern_slice(&it, "K")
+	tp_t, _ := make_type_param(&s, binder.Symbol_Id(200), atom_T)
+	tp_k, _ := make_type_param(&s, binder.Symbol_Id(201), atom_K)
+	check_str(t, &s, &it, tp_t, "T")
+
+	keyof_t, _ := make_index_type(&s, tp_t)
+	check_str(t, &s, &it, keyof_t, "keyof T")
+
+	ia_tk, _ := make_indexed_access_type(&s, tp_t, tp_k)
+	check_str(t, &s, &it, ia_tk, "T[K]")
+
+	cond_t, _ := make_conditional_type(&s, Conditional_Data{
+		check_type   = tp_t,
+		extends_type = TYPE_STRING,
+		true_type    = TYPE_TRUE,
+		false_type   = TYPE_FALSE,
+	})
+	check_str(t, &s, &it, cond_t, "T extends string ? true : false")
+
+	mapped_t, _ := make_mapped_type(&s, Mapped_Data{
+		type_param      = tp_k,
+		constraint_type = keyof_t,
+		template_type   = ia_tk,
+		readonly_mod    = .Add,
+		optional_mod    = .Add,
+	})
+	check_str(t, &s, &it, mapped_t, "{ readonly [K in keyof T]?: T[K] }")
+
+	tpl_t, _ := make_template_literal_type(&s, []string{"get_", ""}, []Type_Id{tp_t})
+	check_str(t, &s, &it, tpl_t, "`get_${T}`")
+
+	sm_t, _ := make_string_mapping_type(&s, .Capitalize, tp_t)
+	check_str(t, &s, &it, sm_t, "Capitalize<T>")
+
+	sub_t, _ := make_substitution_type(&s, tp_t, TYPE_STRING, true)
+	check_str(t, &s, &it, sub_t, "NoInfer<T>")
+
+	// Type alias preservation via registered symbol name.
+	atom_my_alias, _ := str.interner_intern_slice(&it, "MyAlias")
+	_ = store_register_symbol_name(&s, binder.Symbol_Id(300), atom_my_alias)
+	aliased_union, _ := make_union2(&s, TYPE_STRING, TYPE_BOOLEAN)
+	store_header(&s, aliased_union).alias_symbol = binder.Symbol_Id(300)
+	check_str(t, &s, &it, aliased_union, "MyAlias")
+
+	// Self-referential recursive anonymous object: MUST terminate cleanly with `...`!
+	atom_next, _ := str.interner_intern_slice(&it, "next")
+	rec_obj, _ := make_object_type(&s, {.Anonymous})
+	_ = object_add_prop(store_object(&s, rec_obj), Prop_Info{name = atom_next, type_id = rec_obj}, s.alloc)
+	check_str(t, &s, &it, rec_obj, "{ next: ... }")
+
+	// Self-referential named interface: prints interface name cleanly!
+	atom_node, _ := str.interner_intern_slice(&it, "Node")
+	_ = store_register_symbol_name(&s, binder.Symbol_Id(301), atom_node)
+	rec_iface, _ := make_object_type(&s, {.Interface}, binder.Symbol_Id(301), atom_node)
+	_ = object_add_prop(store_object(&s, rec_iface), Prop_Info{name = atom_next, type_id = rec_iface}, s.alloc)
+	check_str(t, &s, &it, rec_iface, "Node")
+
+	// Huge union truncation (> 24 members).
+	huge_members: [30]Type_Id
+	for i in 0 ..< 30 {
+		huge_members[i], _ = make_number_literal(&s, f64(i))
+	}
+	huge_u, _ := make_union(&s, huge_members[:])
+	huge_str := type_to_string(&s, &it, huge_u, context.allocator)
+	defer delete(huge_str, context.allocator)
+	testing.expect(t, strings.contains(huge_str, "+6 more"), "huge union should truncate with +6 more")
+}
+
+@(test)
+test_zero_implicit_context_allocator :: proc(t: ^testing.T) {
+	// Prove that every public API uses its explicit allocator and NEVER touches context.allocator.
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+	arena_alloc := arena.allocator(&a)
+
+	prev_alloc := context.allocator
+	context.allocator = runtime.panic_allocator()
+	defer context.allocator = prev_alloc
+
+	it: str.Interner
+	testing.expect_value(t, str.interner_init(&it, {}, arena_alloc), nil)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, arena_alloc), nil)
+
+	atom_foo, _ := str.interner_intern_slice(&it, "foo")
+	lit_foo, _ := make_string_literal(&s, atom_foo, "foo")
+	fresh_foo, _ := make_fresh_literal(&s, lit_foo)
+	lit_num, _ := make_number_literal(&s, 3.14)
+	u, _ := make_union(&s, []Type_Id{fresh_foo, lit_num, TYPE_UNDEFINED})
+	non_null, _ := get_non_nullable_type(&s, u)
+
+	obj, _ := make_object_type(&s, {.Object_Literal})
+	for i in 0 ..< 12 {
+		_ = object_add_prop(store_object(&s, obj), Prop_Info{name = str.Atom(100 + i), type_id = non_null}, s.alloc)
+	}
+	inter, _ := make_intersection2(&s, TYPE_STRING, obj)
+	tp, _ := make_type_param(&s, binder.Symbol_Id(1), atom_foo)
+	m1, _ := make_simple_mapper(&s, tp, inter)
+	m2, _ := make_array_mapper(&s, []Type_Id{tp, TYPE_STRING}, []Type_Id{lit_num, TYPE_BOOLEAN})
+	_, _ = merge_mappers(&s, m1, m2)
+	_, _ = combine_mappers(&s, m1, m2)
+	_ = relation_cache_put(&s.relations.assignable, inter, TYPE_ANY, u8(Relation_Result.Succeeded))
+	_ = relation_cache_get(&s.relations.assignable, inter, TYPE_ANY)
+
+	printed := type_to_string(&s, &it, inter, arena_alloc)
+	testing.expect(t, len(printed) > 0, "printer must succeed under panic context.allocator")
+}

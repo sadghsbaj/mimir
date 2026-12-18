@@ -1,0 +1,936 @@
+package program
+
+import "core:log"
+import "core:os"
+import "core:testing"
+import "mimir:diag"
+import "mimir:source"
+import "mimir:str"
+import binder "mimir_check:binder"
+import libs "mimir_check:libs"
+import resolver "mimir_check:resolver"
+import tsconfig "mimir_check:tsconfig"
+
+// =============================================================================
+// Test Helpers
+// =============================================================================
+
+@(private = "file")
+lookup_global :: proc(p: ^Program, name: string) -> (binder.Symbol_Id, bool) {
+	atom, ok := str.interner_lookup(&p.pb.interner, name)
+	if !ok {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	sym_id, found := binder.symbol_table_pool_get(&p.pb.tables, p.pb.globals, atom)
+	if !found {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	return binder.get_canonical_symbol(&p.pb, sym_id), true
+}
+
+@(private = "file")
+lookup_file_local :: proc(p: ^Program, fid: binder.File_Id, name: string) -> (binder.Symbol_Id, bool) {
+	f := binder.get_file(&p.pb, fid)
+	if f == nil || f.program == nil {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	atom, ok := str.interner_lookup(&p.pb.interner, name)
+	if !ok {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	locals := f.node_locals[f.program.id]
+	if locals == binder.SYMBOL_TABLE_ID_NONE {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	sym_id, found := binder.symbol_table_pool_get(&p.pb.tables, locals, atom)
+	if !found {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	return binder.get_canonical_symbol(&p.pb, sym_id), true
+}
+
+@(private = "file")
+lookup_module_export :: proc(p: ^Program, fid: binder.File_Id, name: string) -> (binder.Symbol_Id, bool) {
+	atom, ok := str.interner_lookup(&p.pb.interner, name)
+	if !ok {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	sym_id, amb := binder.resolve_module_export(&p.pb, fid, atom)
+	if amb || sym_id == binder.SYMBOL_ID_NONE {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	return binder.get_canonical_symbol(&p.pb, sym_id), true
+}
+
+@(private = "file")
+lookup_member :: proc(p: ^Program, sym_id: binder.Symbol_Id, member_name: string) -> (binder.Symbol_Id, bool) {
+	sym := binder.get_symbol(&p.pb, binder.get_canonical_symbol(&p.pb, sym_id))
+	if sym == nil || sym.members == binder.SYMBOL_TABLE_ID_NONE {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	atom, ok := str.interner_lookup(&p.pb.interner, member_name)
+	if !ok {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	mid, found := binder.symbol_table_pool_get(&p.pb.tables, sym.members, atom)
+	if !found {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	return binder.get_canonical_symbol(&p.pb, mid), true
+}
+
+@(private = "file")
+find_ts_lib_dir :: proc() -> (dir: string, owned: bool, ok: bool) {
+	candidates := [?]string{
+		"references/typescript/src/lib",
+		"../../../references/typescript/src/lib",
+	}
+	for c in candidates {
+		if os.is_dir(c) {
+			return c, false, true
+		}
+	}
+	env_dir, env_found := os.lookup_env("MIMIR_TS_LIB_DIR", context.allocator)
+	if env_found {
+		if len(env_dir) > 0 && os.is_dir(env_dir) {
+			return env_dir, true, true
+		}
+		delete(env_dir, context.allocator)
+	}
+	return "", false, false
+}
+
+// =============================================================================
+// 1. Multi-File Transitive Loading, Alias Linking & Built-In Prelude Globals
+// =============================================================================
+
+@(test)
+test_transitive_imports_linking_and_prelude_globals :: proc(t: ^testing.T) {
+	files := [?]Memory_File{
+		{
+			path = "/proj/src/a.ts",
+			content = `
+import { compute } from "./b";
+import lazyMod = require("./c");
+const dyn = import("./d");
+export const result = compute(1) + lazyMod.BASE + (dyn ? 1 : 0);
+`,
+		},
+		{
+			path = "/proj/src/b.ts",
+			content = `
+export { compute } from "./c";
+`,
+		},
+		{
+			path = "/proj/src/c.ts",
+			content = `
+export const BASE = 42;
+export function compute(x: number): number {
+	return x + BASE;
+}
+`,
+		},
+		{
+			path = "/proj/src/d.ts",
+			content = `
+export const dynamicVal = true;
+`,
+		},
+	}
+
+	roots := [1]string{"/proj/src/a.ts"}
+	cfg := default_load_config()
+	cfg.base_dir = "/proj"
+
+	p, ok := program_load_memory(files[:], roots[:], cfg, context.allocator)
+	defer program_destroy(p)
+
+	testing.expect(t, p != nil)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(p.diags.items), 0)
+
+	// 1 prelude lib + 4 user files (a, b, c, d).
+	testing.expect_value(t, program_file_count(p), 5)
+
+	// Deterministic ordering: lib file ALWAYS comes first at index 0.
+	lib_meta, lib_ok := program_file_by_id(p, binder.File_Id(0))
+	testing.expect(t, lib_ok && lib_meta != nil)
+	testing.expect_value(t, lib_meta.kind, Program_File_Kind.Lib)
+	testing.expect(t, lib_meta.is_external_lib)
+	testing.expect(t, lib_meta.is_declaration_file)
+
+	// Root file queries (normalized & unnormalized path lookup).
+	a_meta, a_ok := program_file_by_path(p, "/proj/src/a.ts")
+	testing.expect(t, a_ok && a_meta != nil)
+	testing.expect_value(t, a_meta.kind, Program_File_Kind.Root)
+	testing.expect(t, !a_meta.is_external_lib)
+
+	a_unnorm, a_unnorm_ok := program_file_by_path(p, "/proj/src/../src/./a.ts")
+	testing.expect(t, a_unnorm_ok && a_unnorm == a_meta)
+
+	root_ids := program_root_files(p)
+	testing.expect_value(t, len(root_ids), 1)
+	testing.expect_value(t, root_ids[0], a_meta.file_id)
+
+	b_meta, b_ok := program_file_by_path(p, "/proj/src/b.ts")
+	c_meta, c_ok := program_file_by_path(p, "/proj/src/c.ts")
+	d_meta, d_ok := program_file_by_path(p, "/proj/src/d.ts")
+	testing.expect(t, b_ok && c_ok && d_ok)
+	testing.expect_value(t, b_meta.kind, Program_File_Kind.Imported)
+	testing.expect_value(t, c_meta.kind, Program_File_Kind.Imported)
+	testing.expect_value(t, d_meta.kind, Program_File_Kind.Imported)
+
+	// Deterministic BFS order: lib (0) < a (1) < b (2) < c (3) < d (4).
+	testing.expect(t, lib_meta.file_id < a_meta.file_id)
+	testing.expect(t, a_meta.file_id < b_meta.file_id)
+	testing.expect(t, b_meta.file_id < c_meta.file_id)
+	testing.expect(t, c_meta.file_id < d_meta.file_id)
+
+	// Transitive alias resolution: `compute` imported in a.ts -> re-exported in b.ts -> declared in c.ts.
+	a_compute, a_has_compute := lookup_file_local(p, a_meta.file_id, "compute")
+	testing.expect(t, a_has_compute)
+	resolved_compute, res_ok := binder.resolve_alias(&p.pb, a_compute)
+	testing.expect(t, res_ok)
+
+	c_compute, c_has_compute := lookup_module_export(p, c_meta.file_id, "compute")
+	testing.expect(t, c_has_compute)
+	testing.expect_value(t, resolved_compute, c_compute)
+
+	// Built-in prelude globals must be linked into pb.globals.
+	arr_sym, has_arr := lookup_global(p, "Array")
+	prom_sym, has_prom := lookup_global(p, "Promise")
+	map_sym, has_map := lookup_global(p, "Map")
+	testing.expect(t, has_arr && arr_sym != binder.SYMBOL_ID_NONE)
+	testing.expect(t, has_prom && prom_sym != binder.SYMBOL_ID_NONE)
+	testing.expect(t, has_map && map_sym != binder.SYMBOL_ID_NONE)
+}
+
+// =============================================================================
+// 2. Circular Imports (`a.ts` <-> `b.ts`)
+// =============================================================================
+
+@(test)
+test_circular_imports_terminate_with_both_edges :: proc(t: ^testing.T) {
+	files := [?]Memory_File{
+		{
+			path = "/cycle/a.ts",
+			content = `
+import { fromB } from "./b";
+export const fromA = 1;
+export const useB = fromB;
+`,
+		},
+		{
+			path = "/cycle/b.ts",
+			content = `
+import { fromA } from "./a";
+export const fromB = 2;
+export const useA = fromA;
+`,
+		},
+	}
+
+	roots := [1]string{"/cycle/a.ts"}
+	cfg := default_load_config()
+	cfg.options.no_lib = true
+
+	p, ok := program_load_memory(files[:], roots[:], cfg, context.allocator)
+	defer program_destroy(p)
+
+	testing.expect(t, p != nil)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(p.diags.items), 0)
+	testing.expect_value(t, program_file_count(p), 2)
+
+	a_meta, a_ok := program_file_by_path(p, "/cycle/a.ts")
+	b_meta, b_ok := program_file_by_path(p, "/cycle/b.ts")
+	testing.expect(t, a_ok && b_ok)
+
+	// Both directed edges must be wired into Program_Binder.
+	edge_ab, has_ab := binder.program_binder_get_module_edge(&p.pb, a_meta.file_id, "./b")
+	edge_ba, has_ba := binder.program_binder_get_module_edge(&p.pb, b_meta.file_id, "./a")
+	testing.expect(t, has_ab && edge_ab == b_meta.file_id)
+	testing.expect(t, has_ba && edge_ba == a_meta.file_id)
+
+	// Alias resolution across both directions of the cycle.
+	a_fromB, _ := lookup_file_local(p, a_meta.file_id, "fromB")
+	b_fromB, _ := lookup_module_export(p, b_meta.file_id, "fromB")
+	res_b, ok_b := binder.resolve_alias(&p.pb, a_fromB)
+	testing.expect(t, ok_b && res_b == b_fromB)
+
+	b_fromA, _ := lookup_file_local(p, b_meta.file_id, "fromA")
+	a_fromA, _ := lookup_module_export(p, a_meta.file_id, "fromA")
+	res_a, ok_a := binder.resolve_alias(&p.pb, b_fromA)
+	testing.expect(t, ok_a && res_a == a_fromA)
+}
+
+// =============================================================================
+// 3. tsconfig `paths` + `package.json` `exports` Integration
+// =============================================================================
+
+@(test)
+test_tsconfig_paths_and_package_exports :: proc(t: ^testing.T) {
+	files := [?]Memory_File{
+		{
+			path = "/app/src/index.ts",
+			content = `
+import { add } from "@/utils/math";
+import { formatDate } from "acme/date";
+export const x = add(1, 2) + formatDate(0).length;
+`,
+		},
+		{
+			path = "/app/src/utils/math.ts",
+			content = `
+export function add(a: number, b: number): number {
+	return a + b;
+}
+`,
+		},
+		{
+			path = "/app/node_modules/acme/package.json",
+			content = `{
+	"name": "acme",
+	"exports": {
+		"./date": {
+			"types": "./dist/date.d.ts",
+			"import": "./dist/date.js"
+		}
+	}
+}`,
+		},
+		{
+			path = "/app/node_modules/acme/dist/date.d.ts",
+			content = `
+export declare function formatDate(ms: number): string;
+`,
+		},
+	}
+
+	path_targets := [1]string{"./src/*"}
+	path_entries := [1]tsconfig.Path_Entry{
+		{pattern = "@/*", targets = path_targets[:]},
+	}
+
+	cfg := default_load_config()
+	cfg.base_dir = "/app"
+	cfg.options.paths = path_entries[:]
+	cfg.options.present += {.Paths}
+	cfg.options.module_resolution = .Bundler
+
+	roots := [1]string{"/app/src/index.ts"}
+	p, ok := program_load_memory(files[:], roots[:], cfg, context.allocator)
+	defer program_destroy(p)
+
+	testing.expect(t, p != nil)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(p.diags.items), 0)
+
+	entry_meta, entry_ok := program_file_by_path(p, "/app/src/index.ts")
+	math_meta, math_ok := program_file_by_path(p, "/app/src/utils/math.ts")
+	acme_meta, acme_ok := program_file_by_path(p, "/app/node_modules/acme/dist/date.d.ts")
+	testing.expect(t, entry_ok && math_ok && acme_ok)
+	testing.expect(t, !math_meta.is_external_lib)
+	testing.expect(t, acme_meta.is_external_lib)
+	testing.expect(t, acme_meta.is_declaration_file)
+
+	// Verify edges & alias resolution for both `@/utils/math` and `acme/date`.
+	add_imp, _ := lookup_file_local(p, entry_meta.file_id, "add")
+	add_decl, _ := lookup_module_export(p, math_meta.file_id, "add")
+	res_add, ok_add := binder.resolve_alias(&p.pb, add_imp)
+	testing.expect(t, ok_add && res_add == add_decl)
+
+	fmt_imp, _ := lookup_file_local(p, entry_meta.file_id, "formatDate")
+	fmt_decl, _ := lookup_module_export(p, acme_meta.file_id, "formatDate")
+	res_fmt, ok_fmt := binder.resolve_alias(&p.pb, fmt_imp)
+	testing.expect(t, ok_fmt && res_fmt == fmt_decl)
+}
+
+// =============================================================================
+// 4. Ambient Modules & Exact Unresolved Module Diagnostics
+// =============================================================================
+
+@(test)
+test_ambient_modules_and_missing_module_diag :: proc(t: ^testing.T) {
+	files := [?]Memory_File{
+		{
+			path = "/web/src/app.ts",
+			content = `
+import styles from "./app.css";
+import { apiUrl } from "virtual:config";
+import { broken } from "./missing-mod";
+export const out = [styles, apiUrl, broken];
+`,
+		},
+		{
+			path = "/web/src/env.d.ts",
+			content = `
+declare module "*.css" {
+	const classes: { [k: string]: string };
+	export default classes;
+}
+
+declare module "virtual:config" {
+	export const apiUrl: string;
+}
+`,
+		},
+	}
+
+	roots := [2]string{"/web/src/app.ts", "/web/src/env.d.ts"}
+	cfg := default_load_config()
+	cfg.base_dir = "/web"
+
+	p, ok := program_load_memory(files[:], roots[:], cfg, context.allocator)
+	defer program_destroy(p)
+
+	testing.expect(t, p != nil)
+	testing.expect(t, !ok)
+
+	// Exactly 1 diagnostic: `./missing-mod` (NO bogus errors for `./app.css` or `virtual:config`).
+	testing.expect_value(t, len(p.diags.items), 1)
+	d := p.diags.items[0]
+	testing.expect_value(t, d.code, diag.DIAG_T_CANNOT_FIND_MODULE)
+	testing.expect_value(t, d.found, "./missing-mod")
+
+	app_meta, app_ok := program_file_by_path(p, "/web/src/app.ts")
+	testing.expect(t, app_ok && app_meta != nil)
+	testing.expect_value(t, d.source_id, app_meta.sf.id)
+
+	// Verify exact specifier span slices directly to `"./missing-mod"`.
+	span_text, span_ok := source.slice(app_meta.sf, d.span)
+	testing.expect(t, span_ok)
+	testing.expect_value(t, span_text, `"./missing-mod"`)
+
+	// Wildcard ambient module lookup helper works for `./app.css` -> `*.css`.
+	matched_pat, css_sym, css_ok := program_match_ambient_module(p, "./app.css")
+	testing.expect(t, css_ok)
+	testing.expect_value(t, matched_pat, "*.css")
+	testing.expect(t, css_sym != binder.SYMBOL_ID_NONE)
+
+	// Exact ambient module alias resolution (`apiUrl` in `app.ts` -> `virtual:config`).
+	api_imp, has_api := lookup_file_local(p, app_meta.file_id, "apiUrl")
+	testing.expect(t, has_api)
+	api_resolved, api_res_ok := binder.resolve_alias(&p.pb, api_imp)
+	testing.expect(t, api_res_ok && api_resolved != binder.SYMBOL_ID_NONE)
+}
+
+// =============================================================================
+// 5. Triple-Slash Directives (`path`, `types`, `lib`, `no-default-lib`)
+// =============================================================================
+
+@(test)
+test_triple_slash_directives :: proc(t: ^testing.T) {
+	// Subtest A: `/// <reference path="..." />` and `/// <reference types="..." />`.
+	{
+		files := [?]Memory_File{
+			{
+				path = "/tsref/src/main.ts",
+				content = `/// <reference path="./extra.d.ts" />
+/// <reference types="my-pkg" />
+export const v: ExtraGlobal = MY_PKG_CONST;
+`,
+			},
+			{
+				path = "/tsref/src/extra.d.ts",
+				content = `
+interface ExtraGlobal {
+	tag: string;
+}
+`,
+			},
+			{
+				path = "/tsref/node_modules/@types/my-pkg/index.d.ts",
+				content = `
+declare const MY_PKG_CONST: ExtraGlobal;
+`,
+			},
+		}
+
+		roots := [1]string{"/tsref/src/main.ts"}
+		cfg := default_load_config()
+		cfg.base_dir = "/tsref"
+
+		p, ok := program_load_memory(files[:], roots[:], cfg, context.allocator)
+		defer program_destroy(p)
+
+		testing.expect(t, p != nil)
+		testing.expect(t, ok)
+		testing.expect_value(t, len(p.diags.items), 0)
+
+		extra_meta, extra_ok := program_file_by_path(p, "/tsref/src/extra.d.ts")
+		types_meta, types_ok := program_file_by_path(p, "/tsref/node_modules/@types/my-pkg/index.d.ts")
+		testing.expect(t, extra_ok && extra_meta.kind == .Imported)
+		testing.expect(t, types_ok && types_meta.kind == .Type_Def && types_meta.is_external_lib)
+
+		extra_sym, has_extra := lookup_global(p, "ExtraGlobal")
+		pkg_sym, has_pkg := lookup_global(p, "MY_PKG_CONST")
+		testing.expect(t, has_extra && extra_sym != binder.SYMBOL_ID_NONE)
+		testing.expect(t, has_pkg && pkg_sym != binder.SYMBOL_ID_NONE)
+	}
+
+	// Subtest B: `/// <reference no-default-lib="true" />` + `/// <reference lib="es2015.promise" />` with VFS lib_dir.
+	{
+		files := [?]Memory_File{
+			{
+				path = "/libtest/app.ts",
+				content = `/// <reference no-default-lib="true" />
+/// <reference lib="es2015.promise" />
+export type P = CustomPromise<number>;
+`,
+			},
+			{
+				path = "/libs/lib.es5.d.ts",
+				content = `
+interface CustomBaseObject {
+	toString(): string;
+}
+`,
+			},
+			{
+				path = "/libs/lib.es2015.promise.d.ts",
+				content = `/// <reference lib="es5" />
+interface CustomPromise<T> {
+	then(cb: (v: T) => void): void;
+}
+`,
+			},
+			{
+				path = "/libs/lib.es2022.full.d.ts",
+				content = `
+interface ShouldNotBeLoaded {
+	nope: boolean;
+}
+`,
+			},
+		}
+
+		roots := [1]string{"/libtest/app.ts"}
+		cfg := default_load_config()
+		cfg.base_dir = "/libtest"
+		cfg.lib_dir = "/libs"
+
+		p, ok := program_load_memory(files[:], roots[:], cfg, context.allocator)
+		defer program_destroy(p)
+
+		testing.expect(t, p != nil)
+		testing.expect(t, ok)
+		testing.expect_value(t, len(p.diags.items), 0)
+
+		// Topological lib order: es5 (0) -> es2015.promise (1) -> app.ts (2).
+		testing.expect_value(t, program_file_count(p), 3)
+		m0, _ := program_file_by_id(p, binder.File_Id(0))
+		m1, _ := program_file_by_id(p, binder.File_Id(1))
+		m2, _ := program_file_by_id(p, binder.File_Id(2))
+		testing.expect_value(t, m0.path, "/libs/lib.es5.d.ts")
+		testing.expect_value(t, m1.path, "/libs/lib.es2015.promise.d.ts")
+		testing.expect_value(t, m2.path, "/libtest/app.ts")
+
+		_, has_base := lookup_global(p, "CustomBaseObject")
+		_, has_prom := lookup_global(p, "CustomPromise")
+		_, has_default := lookup_global(p, "ShouldNotBeLoaded")
+		testing.expect(t, has_base)
+		testing.expect(t, has_prom)
+		testing.expect(t, !has_default)
+	}
+}
+
+// =============================================================================
+// 6. `declare global` & Cross-File Interface Merging (Lib + User `.d.ts` + Module)
+// =============================================================================
+
+@(test)
+test_declare_global_and_interface_merging :: proc(t: ^testing.T) {
+	files := [?]Memory_File{
+		{
+			path = "/merge/global.d.ts",
+			content = `
+interface Array<T> {
+	firstOrUndefined(): T | undefined;
+}
+`,
+		},
+		{
+			path = "/merge/mod.ts",
+			content = `
+export const version = 1;
+
+declare global {
+	interface Array<T> {
+		lastOrUndefined(): T | undefined;
+	}
+	var APP_BUILD_ID: string;
+}
+`,
+		},
+	}
+
+	roots := [2]string{"/merge/global.d.ts", "/merge/mod.ts"}
+	cfg := default_load_config()
+	cfg.base_dir = "/merge"
+
+	p, ok := program_load_memory(files[:], roots[:], cfg, context.allocator)
+	defer program_destroy(p)
+
+	testing.expect(t, p != nil)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(p.diags.items), 0)
+
+	arr_sym_id, has_arr := lookup_global(p, "Array")
+	testing.expect(t, has_arr)
+	arr_sym := binder.get_symbol(&p.pb, arr_sym_id)
+	testing.expect(t, arr_sym != nil)
+	// Merged from prelude lib + global.d.ts + mod.ts `declare global`.
+	testing.expect(t, len(arr_sym.declarations) >= 3)
+
+	_, has_first := lookup_member(p, arr_sym_id, "firstOrUndefined")
+	_, has_last := lookup_member(p, arr_sym_id, "lastOrUndefined")
+	testing.expect(t, has_first)
+	testing.expect(t, has_last)
+
+	build_sym, has_build := lookup_global(p, "APP_BUILD_ID")
+	testing.expect(t, has_build && build_sym != binder.SYMBOL_ID_NONE)
+}
+
+// =============================================================================
+// 7. `program_load_from_tsconfig` & Borrowed `Lib_Cache` Reuse
+// =============================================================================
+
+@(test)
+test_program_load_from_tsconfig_and_borrowed_lib_cache :: proc(t: ^testing.T) {
+	// Test `program_load_from_tsconfig` over a real temporary project directory on disk
+	// with `include`/`exclude` globs, `paths`, and borrowed `Lib_Cache`.
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-prog-test-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, context.allocator)
+	}
+
+	src_dir, _ := os.join_path([]string{tmp_dir, "src"}, context.allocator)
+	defer delete(src_dir, context.allocator)
+	testing.expect_value(t, os.make_directory(src_dir), nil)
+
+	cfg_path, _ := os.join_path([]string{tmp_dir, "tsconfig.json"}, context.allocator)
+	defer delete(cfg_path, context.allocator)
+	main_path, _ := os.join_path([]string{src_dir, "main.ts"}, context.allocator)
+	defer delete(main_path, context.allocator)
+	helper_path, _ := os.join_path([]string{src_dir, "helper.ts"}, context.allocator)
+	defer delete(helper_path, context.allocator)
+	ignored_path, _ := os.join_path([]string{src_dir, "ignored.spec.ts"}, context.allocator)
+	defer delete(ignored_path, context.allocator)
+
+	testing.expect_value(t, os.write_entire_file(cfg_path, `{
+	"compilerOptions": {
+		"strict": true,
+		"target": "ES2022",
+		"moduleResolution": "Bundler",
+		"paths": {
+			"@/*": ["./src/*"]
+		}
+	},
+	"include": ["src/**/*"],
+	"exclude": ["**/*.spec.ts"]
+}`), nil)
+
+	testing.expect_value(t, os.write_entire_file(main_path, `
+import { greet } from "@/helper";
+export const msg = greet("mimir");
+`), nil)
+
+	testing.expect_value(t, os.write_entire_file(helper_path, `
+export function greet(name: string): string {
+	return name;
+}
+`), nil)
+
+	testing.expect_value(t, os.write_entire_file(ignored_path, `
+export const shouldNotBeIncluded = 1;
+`), nil)
+
+	shared_cache: libs.Lib_Cache
+	testing.expect_value(t, libs.cache_init(&shared_cache, {}, context.allocator), nil)
+	defer libs.cache_destroy(&shared_cache)
+
+	cfg := default_load_config()
+	cfg.lib_cache = &shared_cache
+
+	p1, ok1 := program_load_from_tsconfig(cfg_path, cfg, context.allocator)
+	defer program_destroy(p1)
+
+	testing.expect(t, p1 != nil)
+	testing.expect(t, ok1)
+	testing.expect_value(t, len(p1.diags.items), 0)
+	testing.expect(t, !p1.has_owned_lib_cache)
+	testing.expect_value(t, libs.cache_count(&shared_cache), 1)
+
+	// Prelude + src/helper.ts + src/main.ts (ignored.spec.ts must be excluded!).
+	testing.expect_value(t, program_file_count(p1), 3)
+	_, has_main := program_file_by_path(p1, main_path)
+	_, has_helper := program_file_by_path(p1, helper_path)
+	_, has_ignored := program_file_by_path(p1, ignored_path)
+	testing.expect(t, has_main)
+	testing.expect(t, has_helper)
+	testing.expect(t, !has_ignored)
+
+	// Second Program reuses the exact same borrowed Lib_Cache without re-parsing prelude.
+	p2, ok2 := program_load_from_tsconfig(cfg_path, cfg, context.allocator)
+	defer program_destroy(p2)
+	testing.expect(t, p2 != nil && ok2)
+	testing.expect_value(t, libs.cache_count(&shared_cache), 1)
+}
+
+// =============================================================================
+// 8. Real-World Disk Test: Official TypeScript `es5.d.ts` + `es2015.d.ts`
+// =============================================================================
+
+@(test)
+test_real_world_official_typescript_libs :: proc(t: ^testing.T) {
+	lib_dir, owned, found := find_ts_lib_dir()
+	if !found {
+		log.info("Skipping test_real_world_official_typescript_libs: references/typescript/src/lib not present")
+		return
+	}
+	defer if owned {
+		delete(lib_dir, context.allocator)
+	}
+
+	// Create a real user `.ts` file on disk and load it alongside official TS es5+es2015 libs.
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-tslib-test-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, context.allocator)
+	}
+
+	user_path, _ := os.join_path([]string{tmp_dir, "user.ts"}, context.allocator)
+	defer delete(user_path, context.allocator)
+	testing.expect_value(t, os.write_entire_file(user_path, `
+export async function doubleAll(xs: Array<number>): Promise<Array<number>> {
+	const m = new Map<number, number>();
+	for (const x of xs) {
+		m.set(x, x * 2);
+	}
+	return xs;
+}
+`), nil)
+
+	lib_names := [1]string{"es2015"}
+	cfg := default_load_config()
+	cfg.base_dir = tmp_dir
+	cfg.lib_dir = lib_dir
+	cfg.use_builtin_prelude = false
+	cfg.options.lib = lib_names[:]
+	cfg.options.present += {.Lib}
+
+	roots := [1]string{user_path}
+	p, ok := program_load_files(roots[:], cfg, context.allocator)
+	defer program_destroy(p)
+
+	testing.expect(t, p != nil)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(p.diags.items), 0)
+
+	// Official es2015 expands to >= 10 lib files, all bound BEFORE user.ts!
+	user_meta, user_ok := program_file_by_path(p, user_path)
+	testing.expect(t, user_ok && user_meta != nil)
+	testing.expect_value(t, user_meta.kind, Program_File_Kind.Root)
+	testing.expect(t, int(user_meta.file_id) >= 10)
+
+	// Verify all lib files precede user_meta.file_id in deterministic topological order.
+	for i in 0 ..< int(user_meta.file_id) {
+		meta, meta_ok := program_file_by_id(p, binder.File_Id(i))
+		testing.expect(t, meta_ok && meta.kind == .Lib)
+	}
+
+	// Verify core ES5 & ES2015 globals are linked into Program_Binder.
+	arr_sym, has_arr := lookup_global(p, "Array")
+	prom_sym, has_prom := lookup_global(p, "Promise")
+	map_sym, has_map := lookup_global(p, "Map")
+	testing.expect(t, has_arr && arr_sym != binder.SYMBOL_ID_NONE)
+	testing.expect(t, has_prom && prom_sym != binder.SYMBOL_ID_NONE)
+	testing.expect(t, has_map && map_sym != binder.SYMBOL_ID_NONE)
+}
+
+// =============================================================================
+// 9. `resolve_options_from_tsconfig` Bridge Helper
+// =============================================================================
+
+@(test)
+test_resolve_options_from_tsconfig_bridge :: proc(t: ^testing.T) {
+	targets := [1]string{"./src/*"}
+	paths := [1]tsconfig.Path_Entry{{pattern = "@/*", targets = targets[:]}}
+	root_dirs := [2]string{"src", "generated"}
+	type_roots := [1]string{"./custom-types"}
+	conds := [1]string{"my-custom-cond"}
+	ambient := [1]string{"*.svg"}
+
+	opts := tsconfig.default_compiler_options()
+	opts.module_resolution = .NodeNext
+	opts.base_url = "./src"
+	opts.paths = paths[:]
+	opts.root_dirs = root_dirs[:]
+	opts.type_roots = type_roots[:]
+	opts.custom_conditions = conds[:]
+	opts.resolve_json_module = true
+	opts.allow_importing_ts_extensions = true
+
+	ro := resolve_options_from_tsconfig(&opts, "/workspace", ambient[:], context.allocator)
+	defer {
+		delete(ro.paths_base_dir, context.allocator)
+		delete(ro.paths, context.allocator)
+		for d in ro.root_dirs {
+			delete(d, context.allocator)
+		}
+		delete(ro.root_dirs, context.allocator)
+		for tr in ro.type_roots {
+			delete(tr, context.allocator)
+		}
+		delete(ro.type_roots, context.allocator)
+	}
+
+	testing.expect_value(t, ro.mode, resolver.Resolution_Mode.NodeNext)
+	testing.expect_value(t, ro.base_dir, "/workspace")
+	testing.expect_value(t, ro.paths_base_dir, "/workspace/src")
+	testing.expect_value(t, len(ro.paths), 1)
+	testing.expect_value(t, ro.paths[0].pattern, "@/*")
+	testing.expect_value(t, len(ro.root_dirs), 2)
+	testing.expect_value(t, ro.root_dirs[0], "/workspace/src")
+	testing.expect_value(t, ro.root_dirs[1], "/workspace/generated")
+	testing.expect_value(t, len(ro.type_roots), 1)
+	testing.expect_value(t, ro.type_roots[0], "/workspace/custom-types")
+	testing.expect_value(t, len(ro.custom_conditions), 1)
+	testing.expect_value(t, len(ro.ambient_modules), 1)
+	testing.expect(t, ro.resolve_json_module)
+	testing.expect(t, ro.allow_importing_ts_extensions)
+}
+
+// =============================================================================
+// 10. Source Descriptors, Module Augmentation & Error/Suppression Paths
+// =============================================================================
+
+@(test)
+test_source_descriptors_module_augmentation_and_error_paths :: proc(t: ^testing.T) {
+	// A. Source_Descriptor accuracy across .ts, .mts, .cts, .d.ts, .js, .mjs, .cjs.
+	{
+		files := [?]Memory_File{
+			{path = "/exts/a.ts", content = "export const a = 1;"},
+			{path = "/exts/b.mts", content = "export const b = 2;"},
+			{path = "/exts/c.cts", content = "export const c = 3;"},
+			{path = "/exts/d.d.ts", content = "export declare const d: number;"},
+			{path = "/exts/e.js", content = "export const e = 5;"},
+			{path = "/exts/f.mjs", content = "export const f = 6;"},
+			{path = "/exts/g.cjs", content = "module.exports = { g: 7 };"},
+		}
+		roots := [?]string{
+			"/exts/a.ts",
+			"/exts/b.mts",
+			"/exts/c.cts",
+			"/exts/d.d.ts",
+			"/exts/e.js",
+			"/exts/f.mjs",
+			"/exts/g.cjs",
+		}
+		cfg := default_load_config()
+		cfg.options.no_lib = true
+
+		p, ok := program_load_memory(files[:], roots[:], cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok)
+
+		m_ts, _ := program_file_by_path(p, "/exts/a.ts")
+		m_mts, _ := program_file_by_path(p, "/exts/b.mts")
+		m_cts, _ := program_file_by_path(p, "/exts/c.cts")
+		m_dts, _ := program_file_by_path(p, "/exts/d.d.ts")
+		m_js, _ := program_file_by_path(p, "/exts/e.js")
+		m_mjs, _ := program_file_by_path(p, "/exts/f.mjs")
+		m_cjs, _ := program_file_by_path(p, "/exts/g.cjs")
+
+		testing.expect_value(t, m_ts.sf.desc.language, source.Language.TypeScript)
+		testing.expect_value(t, m_mts.sf.desc.module_kind, source.Module_Kind.Module)
+		testing.expect_value(t, m_cts.sf.desc.module_kind, source.Module_Kind.CommonJS)
+		testing.expect(t, m_dts.is_declaration_file)
+		testing.expect_value(t, m_dts.sf.desc.language, source.Language.TypeScript_Definition)
+		testing.expect_value(t, m_js.sf.desc.language, source.Language.JavaScript)
+		testing.expect_value(t, m_mjs.sf.desc.module_kind, source.Module_Kind.Module)
+		testing.expect_value(t, m_cjs.sf.desc.module_kind, source.Module_Kind.CommonJS)
+	}
+
+	// B. Physical module augmentation merges into target module interface.
+	{
+		files := [?]Memory_File{
+			{
+				path = "/aug/target.ts",
+				content = `
+export interface Widget {
+	id: number;
+}
+`,
+			},
+			{
+				path = "/aug/plugin.ts",
+				content = `
+export {};
+declare module "./target" {
+	interface Widget {
+		pluginLabel: string;
+	}
+}
+`,
+			},
+		}
+		roots := [1]string{"/aug/plugin.ts"}
+		cfg := default_load_config()
+		cfg.options.no_lib = true
+
+		p, ok := program_load_memory(files[:], roots[:], cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok)
+		testing.expect_value(t, program_file_count(p), 2)
+
+		target_meta, target_ok := program_file_by_path(p, "/aug/target.ts")
+		testing.expect(t, target_ok && target_meta != nil)
+
+		widget_sym, has_widget := lookup_module_export(p, target_meta.file_id, "Widget")
+		testing.expect(t, has_widget)
+		_, has_id := lookup_member(p, widget_sym, "id")
+		_, has_label := lookup_member(p, widget_sym, "pluginLabel")
+		testing.expect(t, has_id)
+		testing.expect(t, has_label)
+	}
+
+	// C. Missing `/// <reference types="..." />` emits DIAG_T_CANNOT_FIND_TYPE_DEF,
+	//    and `emit_unresolved_module_diags = false` suppresses unresolved diagnostics.
+	{
+		files := [?]Memory_File{
+			{
+				path = "/err/a.ts",
+				content = `/// <reference types="ghost-types" />
+import { x } from "./ghost";
+export const y = x;
+`,
+			},
+		}
+		roots := [1]string{"/err/a.ts"}
+
+		cfg_emit := default_load_config()
+		cfg_emit.options.no_lib = true
+		p1, ok1 := program_load_memory(files[:], roots[:], cfg_emit, context.allocator)
+		defer program_destroy(p1)
+		testing.expect(t, p1 != nil && !ok1)
+		testing.expect_value(t, len(p1.diags.items), 2)
+		testing.expect_value(t, p1.diags.items[0].code, diag.DIAG_T_CANNOT_FIND_TYPE_DEF)
+		testing.expect_value(t, p1.diags.items[0].found, "ghost-types")
+		testing.expect_value(t, p1.diags.items[1].code, diag.DIAG_T_CANNOT_FIND_MODULE)
+		testing.expect_value(t, p1.diags.items[1].found, "./ghost")
+
+		cfg_quiet := default_load_config()
+		cfg_quiet.options.no_lib = true
+		cfg_quiet.emit_unresolved_module_diags = false
+		p2, ok2 := program_load_memory(files[:], roots[:], cfg_quiet, context.allocator)
+		defer program_destroy(p2)
+		testing.expect(t, p2 != nil && ok2)
+		testing.expect_value(t, len(p2.diags.items), 0)
+	}
+}

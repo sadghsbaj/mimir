@@ -1,0 +1,777 @@
+#+vet explicit-allocators
+package check_types
+
+import "core:mem"
+import "core:strings"
+import "mimir:str"
+import binder "mimir_check:binder"
+
+@(private = "file")
+MAX_UNION_PRINT_MEMBERS :: 24
+
+@(private = "file")
+MAX_INTERSECTION_PRINT_MEMBERS :: 16
+
+@(private = "file")
+MAX_OBJECT_PRINT_PROPS :: 16
+
+@(private = "file")
+MAX_TUPLE_PRINT_ELEMS :: 16
+
+@(private = "file")
+_Printer :: struct {
+	store:     ^Type_Store,
+	interner:  ^str.Interner,
+	b:         strings.Builder,
+	max_depth: int,
+	visited:   [dynamic; 32]Type_Id,
+}
+
+// Format a Type_Id into a compact, deterministic, cycle-safe TypeScript type string.
+// Caller owns the returned string allocated from `alloc`.
+@(require_results)
+type_to_string :: proc(
+	store: ^Type_Store,
+	interner: ^str.Interner,
+	type_id: Type_Id,
+	alloc: mem.Allocator,
+	max_depth: int = 8,
+) -> string {
+	b, err := strings.builder_make(0, 64, alloc)
+	if err != nil {
+		return ""
+	}
+	p := _Printer{
+		store     = store,
+		interner  = interner,
+		b         = b,
+		max_depth = max(max_depth, 1),
+	}
+	_print_type(&p, type_id, 0)
+	return strings.to_string(p.b)
+}
+
+@(private = "file")
+_print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
+	if p.store == nil || id == TYPE_NONE || int(id) >= len(p.store.headers) {
+		strings.write_string(&p.b, "<none>")
+		return
+	}
+
+	h := &p.store.headers[id]
+
+	// Preserve type alias name when registered.
+	if h.alias_symbol != binder.SYMBOL_ID_NONE {
+		if name, ok := _resolve_symbol_str(p, h.alias_symbol); ok {
+			strings.write_string(&p.b, name)
+			if h.kind == .Object {
+				obj := &p.store.objects[h.payload_idx]
+				if len(obj.alias_type_args) > 0 && depth < p.max_depth && !_is_visited(p, id) {
+					pushed := _push_visited(p, id)
+					_print_type_args(p, obj.alias_type_args, depth + 1)
+					if pushed {
+						_pop_visited(p)
+					}
+				}
+			}
+			return
+		}
+	}
+
+	switch h.kind {
+	case .Intrinsic:
+		_print_intrinsic(p, id)
+		return
+
+	case .Literal:
+		_print_literal(p, &p.store.literals[h.payload_idx])
+		return
+
+	case .Unique_Symbol:
+		strings.write_string(&p.b, "unique symbol")
+		return
+
+	case .Type_Parameter:
+		_print_type_param(p, id)
+		return
+
+	case .Object, .Tuple, .Union, .Intersection, .Index, .Indexed_Access,
+	     .Conditional, .Mapped, .Template_Literal, .String_Mapping, .Substitution:
+		// Guard against cycles and excessive nesting depth.
+		if _is_visited(p, id) || depth >= p.max_depth {
+			if name, ok := _resolve_type_display_name(p, id); ok {
+				strings.write_string(&p.b, name)
+			} else {
+				strings.write_string(&p.b, "...")
+			}
+			return
+		}
+	}
+
+	pushed := _push_visited(p, id)
+	defer if pushed {
+		_pop_visited(p)
+	}
+
+	#partial switch h.kind {
+	case .Object:
+		_print_object(p, id, depth)
+	case .Tuple:
+		_print_tuple(p, &p.store.tuples[h.payload_idx], depth)
+	case .Union:
+		_print_union(p, &p.store.unions[h.payload_idx], depth)
+	case .Intersection:
+		_print_intersection(p, &p.store.intersections[h.payload_idx], depth)
+	case .Index:
+		idx_t := &p.store.index_types[h.payload_idx]
+		strings.write_string(&p.b, "keyof ")
+		_print_maybe_paren(p, idx_t.target, depth + 1, _needs_parens_in_prefix_or_access(p.store, idx_t.target))
+	case .Indexed_Access:
+		ia := &p.store.indexed_accesses[h.payload_idx]
+		_print_maybe_paren(p, ia.object_type, depth + 1, _needs_parens_in_prefix_or_access(p.store, ia.object_type))
+		strings.write_byte(&p.b, '[')
+		_print_type(p, ia.index_type, depth + 1)
+		strings.write_byte(&p.b, ']')
+	case .Conditional:
+		cond := &p.store.conditionals[h.payload_idx]
+		_print_type(p, cond.check_type, depth + 1)
+		strings.write_string(&p.b, " extends ")
+		_print_type(p, cond.extends_type, depth + 1)
+		strings.write_string(&p.b, " ? ")
+		_print_type(p, cond.true_type, depth + 1)
+		strings.write_string(&p.b, " : ")
+		_print_type(p, cond.false_type, depth + 1)
+	case .Mapped:
+		_print_mapped(p, &p.store.mapped_types[h.payload_idx], depth)
+	case .Template_Literal:
+		_print_template_literal(p, &p.store.template_literals[h.payload_idx], depth)
+	case .String_Mapping:
+		sm := &p.store.string_mappings[h.payload_idx]
+		switch sm.kind {
+		case .Uppercase:
+			strings.write_string(&p.b, "Uppercase<")
+		case .Lowercase:
+			strings.write_string(&p.b, "Lowercase<")
+		case .Capitalize:
+			strings.write_string(&p.b, "Capitalize<")
+		case .Uncapitalize:
+			strings.write_string(&p.b, "Uncapitalize<")
+		}
+		_print_type(p, sm.target, depth + 1)
+		strings.write_byte(&p.b, '>')
+	case .Substitution:
+		sub := &p.store.substitutions[h.payload_idx]
+		if sub.is_no_infer {
+			strings.write_string(&p.b, "NoInfer<")
+			_print_type(p, sub.base_type, depth + 1)
+			strings.write_byte(&p.b, '>')
+		} else {
+			_print_type(p, sub.base_type, depth + 1)
+		}
+	}
+}
+
+@(private = "file")
+_print_intrinsic :: proc(p: ^_Printer, id: Type_Id) {
+	switch id {
+	case TYPE_NONE:
+		strings.write_string(&p.b, "<none>")
+	case TYPE_ERROR:
+		strings.write_string(&p.b, "error")
+	case TYPE_ANY, TYPE_AUTO:
+		strings.write_string(&p.b, "any")
+	case TYPE_UNKNOWN:
+		strings.write_string(&p.b, "unknown")
+	case TYPE_NEVER, TYPE_SILENT_NEVER:
+		strings.write_string(&p.b, "never")
+	case TYPE_VOID:
+		strings.write_string(&p.b, "void")
+	case TYPE_UNDEFINED:
+		strings.write_string(&p.b, "undefined")
+	case TYPE_NULL:
+		strings.write_string(&p.b, "null")
+	case TYPE_STRING:
+		strings.write_string(&p.b, "string")
+	case TYPE_NUMBER:
+		strings.write_string(&p.b, "number")
+	case TYPE_BIGINT:
+		strings.write_string(&p.b, "bigint")
+	case TYPE_BOOLEAN:
+		strings.write_string(&p.b, "boolean")
+	case TYPE_ES_SYMBOL:
+		strings.write_string(&p.b, "symbol")
+	case TYPE_NON_PRIMITIVE_OBJECT:
+		strings.write_string(&p.b, "object")
+	case TYPE_WILDCARD:
+		strings.write_string(&p.b, "*")
+	case TYPE_MARKER_SUPER:
+		strings.write_string(&p.b, "<marker:super>")
+	case TYPE_MARKER_SUB:
+		strings.write_string(&p.b, "<marker:sub>")
+	case TYPE_MARKER_OTHER:
+		strings.write_string(&p.b, "<marker:other>")
+	case:
+		strings.write_string(&p.b, "unknown")
+	}
+}
+
+@(private = "file")
+_print_literal :: proc(p: ^_Printer, lit: ^Literal_Data) {
+	switch lit.kind {
+	case .String:
+		strings.write_byte(&p.b, '"')
+		for i in 0 ..< len(lit.raw_text) {
+			ch := lit.raw_text[i]
+			switch ch {
+			case '"':
+				strings.write_string(&p.b, "\\\"")
+			case '\\':
+				strings.write_string(&p.b, "\\\\")
+			case '\n':
+				strings.write_string(&p.b, "\\n")
+			case '\r':
+				strings.write_string(&p.b, "\\r")
+			case '\t':
+				strings.write_string(&p.b, "\\t")
+			case:
+				strings.write_byte(&p.b, ch)
+			}
+		}
+		strings.write_byte(&p.b, '"')
+	case .Number:
+		strings.write_string(&p.b, lit.raw_text)
+	case .BigInt:
+		strings.write_string(&p.b, lit.raw_text)
+		if len(lit.raw_text) == 0 || lit.raw_text[len(lit.raw_text) - 1] != 'n' {
+			strings.write_byte(&p.b, 'n')
+		}
+	case .Boolean:
+		strings.write_string(&p.b, "true" if lit.bool_val else "false")
+	}
+}
+
+@(private = "file")
+_print_type_param :: proc(p: ^_Printer, id: Type_Id) {
+	h := &p.store.headers[id]
+	tp := &p.store.type_params[h.payload_idx]
+	if tp.is_this_type {
+		strings.write_string(&p.b, "this")
+		return
+	}
+	if name, ok := _resolve_symbol_str(p, h.symbol); ok {
+		strings.write_string(&p.b, name)
+		return
+	}
+	if name, ok := _resolve_atom_str(p, tp.name); ok {
+		strings.write_string(&p.b, name)
+		return
+	}
+	strings.write_byte(&p.b, 'T')
+}
+
+@(private = "file")
+_print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
+	h := &p.store.headers[id]
+	obj := &p.store.objects[h.payload_idx]
+
+	// Named reference / class / interface.
+	if (h.object_flags & Object_Flags{.Reference, .Class, .Interface}) != {} {
+		if name, ok := _resolve_object_name(p, id); ok {
+			// Compact array syntax: `T[]` / `readonly T[]` with clean parenthesization.
+			if (.Reference in h.object_flags) && len(obj.type_args) == 1 {
+				if name == "Array" {
+					elem := obj.type_args[0]
+					_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p.store, elem))
+					strings.write_string(&p.b, "[]")
+					return
+				}
+				if name == "ReadonlyArray" {
+					elem := obj.type_args[0]
+					strings.write_string(&p.b, "readonly ")
+					_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p.store, elem))
+					strings.write_string(&p.b, "[]")
+					return
+				}
+			}
+			strings.write_string(&p.b, name)
+			if len(obj.type_args) > 0 {
+				_print_type_args(p, obj.type_args, depth + 1)
+			}
+			return
+		}
+	}
+
+	// Single-signature function or constructor shorthand.
+	if len(obj.props) == 0 && len(obj.index_infos) == 0 {
+		if len(obj.call_sigs) == 1 && len(obj.construct_sigs) == 0 {
+			if sig := store_signature(p.store, obj.call_sigs[0]); sig != nil {
+				_print_signature(p, sig, depth + 1, false, true)
+				return
+			}
+		}
+		if len(obj.construct_sigs) == 1 && len(obj.call_sigs) == 0 {
+			if sig := store_signature(p.store, obj.construct_sigs[0]); sig != nil {
+				_print_signature(p, sig, depth + 1, true, true)
+				return
+			}
+		}
+		if len(obj.call_sigs) == 0 && len(obj.construct_sigs) == 0 {
+			strings.write_string(&p.b, "{}")
+			return
+		}
+	}
+
+	// Anonymous object / overloaded callable literal.
+	strings.write_string(&p.b, "{ ")
+	need_sep := false
+
+	for idx_info in obj.index_infos {
+		if need_sep {
+			strings.write_string(&p.b, "; ")
+		}
+		need_sep = true
+		if idx_info.is_readonly {
+			strings.write_string(&p.b, "readonly ")
+		}
+		strings.write_string(&p.b, "[key: ")
+		_print_type(p, idx_info.key_type, depth + 1)
+		strings.write_string(&p.b, "]: ")
+		_print_type(p, idx_info.value_type, depth + 1)
+	}
+
+	for sig_id in obj.call_sigs {
+		if sig := store_signature(p.store, sig_id); sig != nil {
+			if need_sep {
+				strings.write_string(&p.b, "; ")
+			}
+			need_sep = true
+			_print_signature(p, sig, depth + 1, false, false)
+		}
+	}
+
+	for sig_id in obj.construct_sigs {
+		if sig := store_signature(p.store, sig_id); sig != nil {
+			if need_sep {
+				strings.write_string(&p.b, "; ")
+			}
+			need_sep = true
+			_print_signature(p, sig, depth + 1, true, false)
+		}
+	}
+
+	limit := min(len(obj.props), MAX_OBJECT_PRINT_PROPS)
+	for i in 0 ..< limit {
+		prop := obj.props[i]
+		if need_sep {
+			strings.write_string(&p.b, "; ")
+		}
+		need_sep = true
+		if .Readonly in prop.flags {
+			strings.write_string(&p.b, "readonly ")
+		}
+		if name, ok := _resolve_atom_str(p, prop.name); ok {
+			strings.write_string(&p.b, name)
+		} else {
+			strings.write_string(&p.b, "<prop>")
+		}
+		if .Optional in prop.flags {
+			strings.write_byte(&p.b, '?')
+		}
+		strings.write_string(&p.b, ": ")
+		_print_type(p, prop.type_id, depth + 1)
+	}
+	if len(obj.props) > MAX_OBJECT_PRINT_PROPS {
+		if need_sep {
+			strings.write_string(&p.b, "; ")
+		}
+		strings.write_string(&p.b, "... (+")
+		strings.write_int(&p.b, len(obj.props) - MAX_OBJECT_PRINT_PROPS)
+		strings.write_string(&p.b, " more)")
+	}
+
+	strings.write_string(&p.b, " }")
+}
+
+@(private = "file")
+_print_signature :: proc(
+	p: ^_Printer,
+	sig: ^Signature,
+	depth: int,
+	is_construct: bool,
+	arrow: bool,
+) {
+	if is_construct {
+		strings.write_string(&p.b, "new ")
+	}
+	if len(sig.type_params) > 0 {
+		_print_type_args(p, sig.type_params, depth)
+	}
+	strings.write_byte(&p.b, '(')
+	need_comma := false
+	if sig.this_param != TYPE_NONE {
+		strings.write_string(&p.b, "this: ")
+		_print_type(p, sig.this_param, depth)
+		need_comma = true
+	}
+	for param, i in sig.params {
+		if need_comma {
+			strings.write_string(&p.b, ", ")
+		}
+		need_comma = true
+		if param.is_rest {
+			strings.write_string(&p.b, "...")
+		}
+		if name, ok := _resolve_atom_str(p, param.name); ok {
+			strings.write_string(&p.b, name)
+		} else {
+			strings.write_byte(&p.b, 'p')
+			strings.write_int(&p.b, i)
+		}
+		if param.is_optional && !param.is_rest {
+			strings.write_byte(&p.b, '?')
+		}
+		strings.write_string(&p.b, ": ")
+		_print_type(p, param.type_id, depth)
+	}
+	strings.write_byte(&p.b, ')')
+	strings.write_string(&p.b, " => " if arrow else ": ")
+
+	switch sig.predicate.kind {
+	case .None:
+		_print_type(p, sig.return_type, depth)
+	case .Identifier:
+		if name, ok := _resolve_atom_str(p, sig.predicate.param_name); ok {
+			strings.write_string(&p.b, name)
+		} else {
+			strings.write_byte(&p.b, 'p')
+		}
+		strings.write_string(&p.b, " is ")
+		_print_type(p, sig.predicate.type_id, depth)
+	case .This:
+		strings.write_string(&p.b, "this is ")
+		_print_type(p, sig.predicate.type_id, depth)
+	case .Asserts_Identifier:
+		strings.write_string(&p.b, "asserts ")
+		if name, ok := _resolve_atom_str(p, sig.predicate.param_name); ok {
+			strings.write_string(&p.b, name)
+		} else {
+			strings.write_byte(&p.b, 'p')
+		}
+		if sig.predicate.type_id != TYPE_NONE {
+			strings.write_string(&p.b, " is ")
+			_print_type(p, sig.predicate.type_id, depth)
+		}
+	case .Asserts_This:
+		strings.write_string(&p.b, "asserts this")
+		if sig.predicate.type_id != TYPE_NONE {
+			strings.write_string(&p.b, " is ")
+			_print_type(p, sig.predicate.type_id, depth)
+		}
+	}
+}
+
+@(private = "file")
+_print_tuple :: proc(p: ^_Printer, tup: ^Tuple_Data, depth: int) {
+	if tup.is_readonly {
+		strings.write_string(&p.b, "readonly ")
+	}
+	strings.write_byte(&p.b, '[')
+	limit := min(len(tup.elem_types), MAX_TUPLE_PRINT_ELEMS)
+	for i in 0 ..< limit {
+		if i > 0 {
+			strings.write_string(&p.b, ", ")
+		}
+		flags := tup.elem_flags[i] if i < len(tup.elem_flags) else Tuple_Elem_Flags{.Required}
+		is_rest := (.Rest in flags) || (.Variadic in flags)
+		is_opt := .Optional in flags
+
+		has_label := false
+		if i < len(tup.elem_names) {
+			if label, ok := _resolve_atom_str(p, tup.elem_names[i]); ok {
+				has_label = true
+				if is_rest {
+					strings.write_string(&p.b, "...")
+				}
+				strings.write_string(&p.b, label)
+				if is_opt && !is_rest {
+					strings.write_byte(&p.b, '?')
+				}
+				strings.write_string(&p.b, ": ")
+			}
+		}
+
+		if !has_label && is_rest {
+			strings.write_string(&p.b, "...")
+		}
+		elem := tup.elem_types[i]
+		if !has_label && is_opt {
+			_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p.store, elem))
+			strings.write_byte(&p.b, '?')
+		} else {
+			_print_type(p, elem, depth + 1)
+		}
+	}
+	if len(tup.elem_types) > MAX_TUPLE_PRINT_ELEMS {
+		strings.write_string(&p.b, ", ... (+")
+		strings.write_int(&p.b, len(tup.elem_types) - MAX_TUPLE_PRINT_ELEMS)
+		strings.write_string(&p.b, " more)")
+	}
+	strings.write_byte(&p.b, ']')
+}
+
+@(private = "file")
+_print_union :: proc(p: ^_Printer, u: ^Union_Data, depth: int) {
+	limit := min(len(u.types), MAX_UNION_PRINT_MEMBERS)
+	for i in 0 ..< limit {
+		if i > 0 {
+			strings.write_string(&p.b, " | ")
+		}
+		m := u.types[i]
+		_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p.store, m))
+	}
+	if len(u.types) > MAX_UNION_PRINT_MEMBERS {
+		strings.write_string(&p.b, " | ... (+")
+		strings.write_int(&p.b, len(u.types) - MAX_UNION_PRINT_MEMBERS)
+		strings.write_string(&p.b, " more)")
+	}
+}
+
+@(private = "file")
+_print_intersection :: proc(p: ^_Printer, inter: ^Intersection_Data, depth: int) {
+	limit := min(len(inter.types), MAX_INTERSECTION_PRINT_MEMBERS)
+	for i in 0 ..< limit {
+		if i > 0 {
+			strings.write_string(&p.b, " & ")
+		}
+		m := inter.types[i]
+		_print_maybe_paren(p, m, depth + 1, _needs_parens_in_intersection(p.store, m))
+	}
+	if len(inter.types) > MAX_INTERSECTION_PRINT_MEMBERS {
+		strings.write_string(&p.b, " & ... (+")
+		strings.write_int(&p.b, len(inter.types) - MAX_INTERSECTION_PRINT_MEMBERS)
+		strings.write_string(&p.b, " more)")
+	}
+}
+
+@(private = "file")
+_print_mapped :: proc(p: ^_Printer, m: ^Mapped_Data, depth: int) {
+	strings.write_string(&p.b, "{ ")
+	switch m.readonly_mod {
+	case .None:
+	case .Add:
+		strings.write_string(&p.b, "readonly ")
+	case .Remove:
+		strings.write_string(&p.b, "-readonly ")
+	}
+	strings.write_byte(&p.b, '[')
+	_print_type(p, m.type_param, depth + 1)
+	strings.write_string(&p.b, " in ")
+	_print_type(p, m.constraint_type, depth + 1)
+	if m.name_type != TYPE_NONE {
+		strings.write_string(&p.b, " as ")
+		_print_type(p, m.name_type, depth + 1)
+	}
+	strings.write_byte(&p.b, ']')
+	switch m.optional_mod {
+	case .None:
+	case .Add:
+		strings.write_byte(&p.b, '?')
+	case .Remove:
+		strings.write_string(&p.b, "-?")
+	}
+	strings.write_string(&p.b, ": ")
+	_print_type(p, m.template_type, depth + 1)
+	strings.write_string(&p.b, " }")
+}
+
+@(private = "file")
+_print_template_literal :: proc(p: ^_Printer, tpl: ^Template_Literal_Data, depth: int) {
+	strings.write_byte(&p.b, '`')
+	for i in 0 ..< len(tpl.texts) {
+		strings.write_string(&p.b, tpl.texts[i])
+		if i < len(tpl.types) {
+			strings.write_string(&p.b, "${")
+			_print_type(p, tpl.types[i], depth + 1)
+			strings.write_byte(&p.b, '}')
+		}
+	}
+	strings.write_byte(&p.b, '`')
+}
+
+@(private = "file")
+_print_type_args :: proc(p: ^_Printer, args: []Type_Id, depth: int) {
+	strings.write_byte(&p.b, '<')
+	for arg, i in args {
+		if i > 0 {
+			strings.write_string(&p.b, ", ")
+		}
+		_print_type(p, arg, depth)
+	}
+	strings.write_byte(&p.b, '>')
+}
+
+@(private = "file")
+_print_maybe_paren :: proc(p: ^_Printer, id: Type_Id, depth: int, need_parens: bool) {
+	if need_parens {
+		strings.write_byte(&p.b, '(')
+		_print_type(p, id, depth)
+		strings.write_byte(&p.b, ')')
+	} else {
+		_print_type(p, id, depth)
+	}
+}
+
+@(private = "file", require_results)
+_is_function_like_object :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
+	h := store_header(s, id)
+	if h == nil || h.kind != .Object {
+		return false
+	}
+	if h.alias_symbol != binder.SYMBOL_ID_NONE {
+		return false
+	}
+	if (h.object_flags & Object_Flags{.Reference, .Class, .Interface}) != {} {
+		return false
+	}
+	obj := &s.objects[h.payload_idx]
+	if len(obj.props) != 0 || len(obj.index_infos) != 0 {
+		return false
+	}
+	return (len(obj.call_sigs) == 1 && len(obj.construct_sigs) == 0) ||
+		(len(obj.construct_sigs) == 1 && len(obj.call_sigs) == 0)
+}
+
+@(private = "file", require_results)
+_needs_parens_in_array :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
+	h := store_header(s, id)
+	if h == nil || h.alias_symbol != binder.SYMBOL_ID_NONE {
+		return false
+	}
+	#partial switch h.kind {
+	case .Union, .Intersection, .Conditional, .Index:
+		return true
+	case .Object:
+		return _is_function_like_object(s, id)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_needs_parens_in_union :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
+	h := store_header(s, id)
+	if h == nil || h.alias_symbol != binder.SYMBOL_ID_NONE {
+		return false
+	}
+	#partial switch h.kind {
+	case .Conditional:
+		return true
+	case .Object:
+		return _is_function_like_object(s, id)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_needs_parens_in_intersection :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
+	h := store_header(s, id)
+	if h == nil || h.alias_symbol != binder.SYMBOL_ID_NONE {
+		return false
+	}
+	#partial switch h.kind {
+	case .Union, .Conditional:
+		return true
+	case .Object:
+		return _is_function_like_object(s, id)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_needs_parens_in_prefix_or_access :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
+	return _needs_parens_in_array(s, id)
+}
+
+@(private = "file", require_results)
+_resolve_atom_str :: proc "contextless" (p: ^_Printer, atom: str.Atom) -> (string, bool) {
+	if p.interner == nil || atom == str.ATOM_NONE {
+		return "", false
+	}
+	s := str.interner_str(p.interner, atom)
+	if len(s) == 0 {
+		return "", false
+	}
+	return s, true
+}
+
+@(private = "file", require_results)
+_resolve_symbol_str :: proc "contextless" (p: ^_Printer, sym: binder.Symbol_Id) -> (string, bool) {
+	if sym == binder.SYMBOL_ID_NONE {
+		return "", false
+	}
+	atom, ok := store_symbol_name(p.store, sym)
+	if !ok {
+		return "", false
+	}
+	return _resolve_atom_str(p, atom)
+}
+
+@(private = "file", require_results)
+_resolve_object_name :: proc "contextless" (p: ^_Printer, id: Type_Id) -> (string, bool) {
+	h := &p.store.headers[id]
+	if name, ok := _resolve_symbol_str(p, h.symbol); ok {
+		return name, true
+	}
+	obj := &p.store.objects[h.payload_idx]
+	if name, ok := _resolve_atom_str(p, obj.name); ok {
+		return name, true
+	}
+	if obj.target != TYPE_NONE && obj.target != id {
+		if th := store_header(p.store, obj.target); th != nil {
+			if name, ok := _resolve_symbol_str(p, th.symbol); ok {
+				return name, true
+			}
+			if th.kind == .Object {
+				if name, ok := _resolve_atom_str(p, p.store.objects[th.payload_idx].name); ok {
+					return name, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+@(private = "file", require_results)
+_resolve_type_display_name :: proc "contextless" (p: ^_Printer, id: Type_Id) -> (string, bool) {
+	h := &p.store.headers[id]
+	if name, ok := _resolve_symbol_str(p, h.alias_symbol); ok {
+		return name, true
+	}
+	if h.kind == .Object && (h.object_flags & Object_Flags{.Reference, .Class, .Interface}) != {} {
+		return _resolve_object_name(p, id)
+	}
+	return "", false
+}
+
+@(private = "file", require_results)
+_is_visited :: proc "contextless" (p: ^_Printer, id: Type_Id) -> bool {
+	for v in p.visited {
+		if v == id {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_push_visited :: proc "contextless" (p: ^_Printer, id: Type_Id) -> bool {
+	if len(p.visited) < cap(p.visited) {
+		append(&p.visited, id)
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+_pop_visited :: proc "contextless" (p: ^_Printer) {
+	_, _ = pop_safe(&p.visited)
+}
