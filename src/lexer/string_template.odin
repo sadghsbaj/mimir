@@ -30,25 +30,33 @@ next_template_substitution_tail :: proc(l: ^Lexer) -> Token {
 // Return the decoded canonical WTF-8 value of a string literal token.
 // Zero-copy when unescaped; looks up decoded value when .Escaped is set.
 @(require_results)
-token_string_value :: proc(l: ^Lexer, tok: Token) -> str.JS_String {
-	if .Escaped in tok.flags {
-		if l == nil {
-			return str.JS_String("")
-		}
-		if v, ok := _lookup_escaped_string(l.escaped_strings[:], tok.start); ok {
-			return v
-		}
-		return str.JS_String("")
+token_string_value :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) -> str.JS_String {
+	if intrinsics.unlikely(.Escaped in tok.flags) {
+		return _token_string_value_escaped(l, tok)
 	}
-	if l == nil || tok.start < l.base_offset || tok.end < tok.start {
+	if l == nil {
 		return str.JS_String("")
 	}
 	local_start := tok.start - l.base_offset
 	local_end := tok.end - l.base_offset
-	if local_end < local_start + 2 || uint(local_end) > uint(len(l.bytes)) {
+	if tok.start < l.base_offset ||
+		tok.end < tok.start ||
+		local_end - local_start < 2 ||
+		uint(local_end) > uint(len(l.bytes)) {
 		return str.JS_String("")
 	}
-	return str.JS_String(string(l.bytes[local_start + 1:local_end - 1]))
+	#no_bounds_check return str.JS_String(string(l.bytes[local_start + 1:local_end - 1]))
+}
+
+@(private = "file", cold, require_results)
+_token_string_value_escaped :: proc "contextless" (l: ^Lexer, tok: Token) -> str.JS_String {
+	if l == nil {
+		return str.JS_String("")
+	}
+	if v, ok := _lookup_escaped_string(l.escaped_strings[:], tok.start); ok {
+		return v
+	}
+	return str.JS_String("")
 }
 
 // Return the decoded cooked value of a template token (No_Sub_Template, Template_Head, Middle, Tail).
@@ -446,6 +454,7 @@ _try_decode_escape_to_slab :: #force_inline proc "contextless" (
 		when IN_TEMPLATE {
 			return w, false
 		} else {
+			l.pending += {.Has_Legacy_Octal}
 			l.pos = esc_idx + 1
 			dst[w] = b
 			return w + 1, true
@@ -725,11 +734,14 @@ _read_string_escaped_slow :: #force_no_inline proc(
 
 		if hit_byte == QUOTE {
 			l.pos = hit_pos + 1
-			decoded, _, fin_err := str.js_builder_finish(sb)
+			decoded, has_lone, fin_err := str.js_builder_finish(sb)
 			if fin_err == .None {
 				cloned, clone_err := _slab_clone_bytes(l, transmute([]u8)decoded)
 				if clone_err == .None {
 					_save_escaped_js_string(l, cloned)
+				}
+				if has_lone {
+					l.pending += {.Has_Lone_Surrogate}
 				}
 			}
 			return .Str
@@ -1118,6 +1130,9 @@ _finish_escaped_template :: proc(
 				},
 			)
 		}
+		if has_lone {
+			l.pending += {.Has_Lone_Surrogate}
+		}
 	}
 	return kind
 }
@@ -1188,7 +1203,8 @@ _decode_string_escape :: proc(
 				valid^ = false
 				return
 			}
-			// Legacy octal escape starting with 0 followed by decimal digit.
+			// Legacy octal / non-octal decimal escape starting with 0 followed by decimal digit.
+			l.pending += {.Has_Legacy_Octal}
 			val: u16 = 0
 			if next >= '0' && next <= '7' {
 				l.pos += 1
@@ -1204,6 +1220,7 @@ _decode_string_escape :: proc(
 				valid^ = false
 				return
 			}
+			l.pending += {.Has_Legacy_Octal}
 			first_digit := b - '0'
 			val := u16(first_digit)
 			if n1, ok1 := _peek_byte(l); ok1 && n1 >= '0' && n1 <= '7' {
@@ -1222,6 +1239,7 @@ _decode_string_escape :: proc(
 				valid^ = false
 				return
 			}
+			l.pending += {.Has_Legacy_Octal}
 			_ = str.js_builder_push_byte(sb, b)
 		case:
 			_ = str.js_builder_push_byte(sb, b)
@@ -1325,15 +1343,12 @@ _read_braced_code_point :: proc "contextless" (l: ^Lexer) -> (u32, bool) {
 }
 
 @(private = "file", require_results)
-_template_inner_raw :: proc "contextless" (l: ^Lexer, tok: Token) -> string {
-	if l == nil || tok.start < l.base_offset || tok.end < tok.start {
+_template_inner_raw :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) -> string {
+	if l == nil {
 		return ""
 	}
 	local_start := tok.start - l.base_offset
 	local_end := tok.end - l.base_offset
-	if uint(local_end) > uint(len(l.bytes)) {
-		return ""
-	}
 	lead: u32 = 1
 	trail: u32 = 1
 	#partial switch tok.kind {
@@ -1342,10 +1357,13 @@ _template_inner_raw :: proc "contextless" (l: ^Lexer, tok: Token) -> string {
 	case .No_Sub_Template, .Template_Tail:
 		trail = 1
 	}
-	if local_end < local_start + lead + trail {
+	if tok.start < l.base_offset ||
+		tok.end < tok.start ||
+		local_end - local_start < lead + trail ||
+		uint(local_end) > uint(len(l.bytes)) {
 		return ""
 	}
-	return string(l.bytes[local_start + lead:local_end - trail])
+	#no_bounds_check return string(l.bytes[local_start + lead:local_end - trail])
 }
 
 @(private = "file", require_results)

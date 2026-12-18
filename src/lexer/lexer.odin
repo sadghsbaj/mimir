@@ -344,15 +344,15 @@ rewrite_last_collected_token :: proc "contextless" (l: ^Lexer, tok: Token) {
 // Return the exact raw source slice covered by tok (zero-copy).
 @(require_results)
 token_raw :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) -> string {
-	if l == nil || tok.start < l.base_offset || tok.end < tok.start {
+	if l == nil {
 		return ""
 	}
 	local_start := tok.start - l.base_offset
 	local_end := tok.end - l.base_offset
-	if uint(local_end) > uint(len(l.bytes)) {
+	if tok.start < l.base_offset || tok.end < tok.start || uint(local_end) > uint(len(l.bytes)) {
 		return ""
 	}
-	return string(l.bytes[local_start:local_end])
+	#no_bounds_check return string(l.bytes[local_start:local_end])
 }
 
 // Return the decoded identifier string (zero-copy unless escaped; strips leading '#' for Private_Ident).
@@ -362,8 +362,10 @@ token_ident_str :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) -> s
 		return _token_ident_str_escaped(l, tok)
 	}
 	raw := token_raw(l, tok)
-	if intrinsics.unlikely(tok.kind == .Private_Ident) && len(raw) > 0 && raw[0] == '#' {
-		return raw[1:]
+	if intrinsics.unlikely(tok.kind == .Private_Ident) && len(raw) > 0 {
+		#no_bounds_check if raw[0] == '#' {
+			return raw[1:]
+		}
 	}
 	return raw
 }
@@ -1276,14 +1278,10 @@ _th_tpl :: proc(l: ^Lexer, pos: u32) -> Token {
 	l.pos = pos + 1
 	kind := _read_template_literal(l, .Template_Head, .No_Sub_Template)
 	pending := l.pending
-	if intrinsics.likely(pending == {}) {
-		return _finish_fresh_token(l, kind, pos, l.pos)
-	}
-	if intrinsics.likely(pending == {.Escaped}) {
+	if intrinsics.unlikely(pending != {}) {
 		l.pending = {}
-		return _finish_fresh_token_flags(l, kind, pos, l.pos, {.Escaped})
 	}
-	return _finish_next_inner(l, kind, .Push)
+	return _finish_fresh_token_flags(l, kind, pos, l.pos, pending_to_token_flags(pending))
 }
 
 @(private = "file")
@@ -1378,10 +1376,11 @@ _th_zer :: proc(l: ^Lexer, pos: u32) -> Token #no_bounds_check {
 	l.token_start = pos
 	l.pos = after
 	kind := _read_zero(l)
-	if intrinsics.likely(l.pending == {}) {
-		return _finish_fresh_token(l, kind, pos, l.pos)
+	pending := l.pending
+	if intrinsics.unlikely(pending != {}) {
+		l.pending = {}
 	}
-	return _finish_next_inner(l, kind, .Push)
+	return _finish_fresh_token_flags(l, kind, pos, l.pos, pending_to_token_flags(pending))
 }
 
 @(private = "file")
@@ -1403,10 +1402,11 @@ _th_dig :: proc(l: ^Lexer, pos: u32) -> Token #no_bounds_check {
 		return _finish_fresh_token(l, .Decimal, pos, end)
 	}
 	kind := _read_decimal_from(l, pos, end)
-	if intrinsics.likely(l.pending == {}) {
-		return _finish_fresh_token(l, kind, pos, l.pos)
+	pending := l.pending
+	if intrinsics.unlikely(pending != {}) {
+		l.pending = {}
 	}
-	return _finish_next_inner(l, kind, .Push)
+	return _finish_fresh_token_flags(l, kind, pos, l.pos, pending_to_token_flags(pending))
 }
 
 @(private = "file")
@@ -1496,14 +1496,10 @@ _th_qod :: proc(l: ^Lexer, pos: u32) -> Token #no_bounds_check {
 	l.token_start = pos
 	kind := _read_string_literal(l, '"')
 	pending := l.pending
-	if intrinsics.likely(kind == .Str && pending == {}) {
-		return _finish_fresh_token(l, .Str, pos, l.pos)
-	}
-	if intrinsics.likely(kind == .Str && pending == {.Escaped}) {
+	if intrinsics.unlikely(pending != {}) {
 		l.pending = {}
-		return _finish_fresh_token_flags(l, .Str, pos, l.pos, {.Escaped})
 	}
-	return _finish_next_inner(l, kind, .Push)
+	return _finish_fresh_token_flags(l, kind, pos, l.pos, pending_to_token_flags(pending))
 }
 
 @(private = "file")
@@ -1511,14 +1507,10 @@ _th_qos :: proc(l: ^Lexer, pos: u32) -> Token #no_bounds_check {
 	l.token_start = pos
 	kind := _read_string_literal(l, '\'')
 	pending := l.pending
-	if intrinsics.likely(kind == .Str && pending == {}) {
-		return _finish_fresh_token(l, .Str, pos, l.pos)
-	}
-	if intrinsics.likely(kind == .Str && pending == {.Escaped}) {
+	if intrinsics.unlikely(pending != {}) {
 		l.pending = {}
-		return _finish_fresh_token_flags(l, .Str, pos, l.pos, {.Escaped})
 	}
-	return _finish_next_inner(l, kind, .Push)
+	return _finish_fresh_token_flags(l, kind, pos, l.pos, pending_to_token_flags(pending))
 }
 
 @(private = "file")

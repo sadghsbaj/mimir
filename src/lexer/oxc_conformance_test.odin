@@ -743,6 +743,15 @@ test_oxc_ieee754_rounding_and_bigint_canonical :: proc(t: ^testing.T) {
 			}
 		}
 		for s in got {
+			if s == "0" {
+				continue
+			}
+			src_lo := uintptr(raw_data(tc.code))
+			src_hi := src_lo + uintptr(len(tc.code))
+			ptr := uintptr(raw_data(s))
+			if ptr >= src_lo && ptr < src_hi {
+				continue
+			}
 			delete(s, context.allocator)
 		}
 		delete(got)

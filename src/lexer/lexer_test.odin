@@ -370,6 +370,67 @@ test_number_value_parsers :: proc(t: ^testing.T) {
 	fv, fok = parse_float("_1.5", true, context.allocator)
 	testing.expect(t, !fok && fv == 0)
 
+	// parse_float with `_` separators directly via strconv.parse_f64 (zero allocations verified via panic_allocator).
+	for fc in ([?]struct {
+		raw:  string,
+		want: f64,
+	}{
+		{"1_000.5_2e1_0", 1000.52e10},
+		{"1_0.5_0", 10.5},
+		{"1e+1_0", 1e10},
+		{"1e-1_0", 1e-10},
+		{"0.5_5", 0.55},
+		{".5_5", 0.55},
+		{"1_0.", 10.0},
+		{"1_000e1_000", math.inf_f64(1)},
+	}) {
+		pf_val, pf_ok := parse_float(fc.raw, true, runtime.panic_allocator())
+		testing.expect(t, pf_ok)
+		testing.expect_value(t, pf_val, fc.want)
+	}
+
+	// parse_int fast path with `_` separators (<= 19 bytes and radix ints).
+	for ic in ([?]struct {
+		raw:  string,
+		kind: Token_Kind,
+		sep:  bool,
+		want: f64,
+	}{
+		{"1_000", .Decimal, true, 1000},
+		{"1_000_000", .Decimal, true, 1_000_000},
+		{"9_999_999_999_999", .Decimal, true, 9_999_999_999_999},
+		{"0xFF_FF", .Hex, true, 65535},
+		{"0xdeadbeef", .Hex, false, 0xdeadbeef},
+		{"0b1010_0101", .Binary, true, 165},
+		{"0o7_77", .Octal, true, 511},
+	}) {
+		pi_val, pi_ok := parse_int(ic.raw, ic.kind, ic.sep)
+		testing.expect(t, pi_ok)
+		testing.expect_value(t, pi_val, ic.want)
+	}
+	iv_bad, iok_bad := parse_int("___", .Decimal, true)
+	testing.expect(t, !iok_bad && iv_bad == 0)
+
+	// parse_bigint_canonical zero-copy paths (zero allocations verified via panic_allocator).
+	for zc in ([?]struct {
+		raw:  string,
+		kind: Token_Kind,
+		want: string,
+	}{
+		{"0n", .Decimal_BigInt, "0"},
+		{"000n", .Decimal_BigInt, "0"},
+		{"000_000n", .Decimal_BigInt, "0"},
+		{"123456n", .Decimal_BigInt, "123456"},
+		{"00123n", .Decimal_BigInt, "123"},
+		{"0x0n", .Hex_BigInt, "0"},
+		{"0b0_0n", .Binary_BigInt, "0"},
+		{"0o0n", .Octal_BigInt, "0"},
+	}) {
+		got, err := parse_bigint_canonical(zc.raw, zc.kind, runtime.panic_allocator())
+		testing.expect_value(t, err, .None)
+		testing.expect_value(t, got, zc.want)
+	}
+
 	// parse_bigint_canonical (decimal, binary, octal, hex, > u64::MAX).
 	bi_cases := [?]struct {
 		raw:  string,
@@ -391,7 +452,12 @@ test_number_value_parsers :: proc(t: ^testing.T) {
 		got, err := parse_bigint_canonical(bc.raw, bc.kind, context.allocator)
 		testing.expect_value(t, err, .None)
 		testing.expect_value(t, got, bc.want)
-		delete(got, context.allocator)
+		src_lo := uintptr(raw_data(bc.raw))
+		src_hi := src_lo + uintptr(len(bc.raw))
+		ptr := uintptr(raw_data(got))
+		if got != "0" && !(ptr >= src_lo && ptr < src_hi) {
+			delete(got, context.allocator)
+		}
 	}
 }
 
@@ -1098,5 +1164,135 @@ test_escaped_slab_monotonic_rewind_and_simd_boundaries :: proc(t: ^testing.T) {
 	big_val := string(saved_vals[N_STRS])
 	testing.expect_value(t, len(big_val), 5120 + 4) // 5120 'x' + '\n' + "end"
 	testing.expect_value(t, big_val[5120:], "\nend")
+	testing.expect_value(t, len(bag.items), 0)
+}
+
+@(test)
+test_token_flags_surrogate_octal_exponent :: proc(t: ^testing.T) {
+	// 1. Has_Lone_Surrogate on strings and templates (and cleared on following token).
+	surr_src := `"\uD800" "clean1" "\uDC00" "\u{D800}" "\uD83D\uDE00" "hello\n" "plain" ` + "`\\uD800` `\\uD83D\\uDE00`"
+	sf_surr := _make_sf(t, surr_src, source.descriptor_js(.Script))
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	l_surr: Lexer
+	testing.expect_value(t, init(&l_surr, &sf_surr, &bag, {}, context.allocator), .None)
+	defer destroy(&l_surr)
+
+	want_surr := [?]bool{true, false, true, true, false, false, false, true, false}
+	tok := first_token(&l_surr)
+	for want, idx in want_surr {
+		testing.expectf(
+			t,
+			token_has_lone_surrogate(tok) == want,
+			"surrogate case %d (%s): got %v, want %v",
+			idx,
+			token_raw(&l_surr, tok),
+			token_has_lone_surrogate(tok),
+			want,
+		)
+		tok = next_token(&l_surr)
+	}
+	testing.expect_value(t, tok.kind, Token_Kind.Eof)
+	testing.expect_value(t, len(bag.items), 0)
+
+	// 2. Has_Legacy_Octal on strings (including \8/\9 on slab fast path, \00..\09, \1..\7, combined with lone surrogate).
+	oct_src := `"\00" "clean2" "\07" "\08" "\09" "\1" "\7" "\8" "\9" "pre\8post" '\8' '\1' "\0" "\0a" "\x00" "\n" "plain" "\8\uD800" "after"`
+	sf_oct := _make_sf(t, oct_src, source.descriptor_js(.Script))
+	l_oct: Lexer
+	testing.expect_value(t, init(&l_oct, &sf_oct, &bag, {}, context.allocator), .None)
+	defer destroy(&l_oct)
+
+	want_oct := [?]struct {
+		oct:  bool,
+		surr: bool,
+	}{
+		{true, false},  // "\00"
+		{false, false}, // "clean2"
+		{true, false},  // "\07"
+		{true, false},  // "\08"
+		{true, false},  // "\09"
+		{true, false},  // "\1"
+		{true, false},  // "\7"
+		{true, false},  // "\8"
+		{true, false},  // "\9"
+		{true, false},  // "pre\8post"
+		{true, false},  // '\8'
+		{true, false},  // '\1'
+		{false, false}, // "\0"
+		{false, false}, // "\0a"
+		{false, false}, // "\x00"
+		{false, false}, // "\n"
+		{false, false}, // "plain"
+		{true, true},   // "\8\uD800"
+		{false, false}, // "after"
+	}
+	tok = first_token(&l_oct)
+	for w, idx in want_oct {
+		testing.expect_value(t, tok.kind, Token_Kind.Str)
+		testing.expectf(
+			t,
+			token_has_legacy_octal(tok) == w.oct,
+			"octal case %d (%s): got %v, want %v",
+			idx,
+			token_raw(&l_oct, tok),
+			token_has_legacy_octal(tok),
+			w.oct,
+		)
+		testing.expectf(
+			t,
+			token_has_lone_surrogate(tok) == w.surr,
+			"octal+surr case %d (%s): got %v, want %v",
+			idx,
+			token_raw(&l_oct, tok),
+			token_has_lone_surrogate(tok),
+			w.surr,
+		)
+		tok = next_token(&l_oct)
+	}
+	testing.expect_value(t, tok.kind, Token_Kind.Eof)
+	testing.expect_value(t, len(bag.items), 0)
+
+	// 3. Has_Exponent on numeric literals (and cleared on following token; hex 0x1e is false).
+	exp_src := `1.5e2 42 1e5 1E-3 0e0 .5e2 1_0e+1_0 08e1 1.e2 1.5 0 0x1e 0x1E 0b101 0o77 1_000 123n`
+	sf_exp := _make_sf(t, exp_src, source.descriptor_js(.Script))
+	l_exp: Lexer
+	testing.expect_value(t, init(&l_exp, &sf_exp, &bag, {}, context.allocator), .None)
+	defer destroy(&l_exp)
+
+	want_exp := [?]bool{
+		true,  // 1.5e2
+		false, // 42
+		true,  // 1e5
+		true,  // 1E-3
+		true,  // 0e0
+		true,  // .5e2
+		true,  // 1_0e+1_0
+		true,  // 08e1
+		true,  // 1.e2
+		false, // 1.5
+		false, // 0
+		false, // 0x1e
+		false, // 0x1E
+		false, // 0b101
+		false, // 0o77
+		false, // 1_000
+		false, // 123n
+	}
+	tok = first_token(&l_exp)
+	for want, idx in want_exp {
+		testing.expectf(
+			t,
+			token_has_exponent(tok) == want,
+			"exponent case %d (%s): got %v, want %v",
+			idx,
+			token_raw(&l_exp, tok),
+			token_has_exponent(tok),
+			want,
+		)
+		tok = next_token(&l_exp)
+	}
+	testing.expect_value(t, tok.kind, Token_Kind.Eof)
 	testing.expect_value(t, len(bag.items), 0)
 }

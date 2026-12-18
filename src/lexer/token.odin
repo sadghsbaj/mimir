@@ -5,11 +5,14 @@ import "mimir:span"
 
 // Per-token metadata flags packed into 1 byte on Token.
 Token_Flag :: enum u8 {
-	On_New_Line     = 0,
-	Escaped         = 1,
-	Has_Separator   = 2,
-	Follows_Comment = 3,
-	Has_Non_Ascii   = 4,
+	On_New_Line        = 0,
+	Escaped            = 1,
+	Has_Separator      = 2,
+	Follows_Comment    = 3,
+	Has_Non_Ascii      = 4,
+	Has_Lone_Surrogate = 5,
+	Has_Legacy_Octal   = 6,
+	Has_Exponent       = 7,
 }
 
 Token_Flags :: bit_set[Token_Flag; u8]
@@ -258,28 +261,40 @@ Host_Stop_Set :: bit_set[Host_Stop; u8]
 #assert(size_of(Host_Stop_Set) == 1 && align_of(Host_Stop_Set) == 1)
 
 // Internal pending token and trivia state accumulated between tokens.
+// Bits 0..=7 match Token_Flag 1-to-1 for zero-mask low-byte transfer in pending_to_token_flags.
 Pending_Flag :: enum u8 {
 	On_New_Line             = 0,
 	Escaped                 = 1,
 	Has_Separator           = 2,
 	Follows_Comment         = 3,
 	Has_Non_Ascii           = 4,
-	Saw_Newline             = 5,
-	Saw_Newline_For_Comment = 6,
-	Has_Pending_Comments    = 7,
+	Has_Lone_Surrogate      = 5,
+	Has_Legacy_Octal        = 6,
+	Has_Exponent            = 7,
+	Saw_Newline             = 8,
+	Saw_Newline_For_Comment = 9,
+	Has_Pending_Comments    = 10,
 }
 
 Pending_Flags :: bit_set[Pending_Flag; u16]
 #assert(size_of(Pending_Flags) == 2 && align_of(Pending_Flags) == 2)
+#assert(u8(Pending_Flag.On_New_Line) == u8(Token_Flag.On_New_Line))
+#assert(u8(Pending_Flag.Escaped) == u8(Token_Flag.Escaped))
+#assert(u8(Pending_Flag.Has_Separator) == u8(Token_Flag.Has_Separator))
+#assert(u8(Pending_Flag.Follows_Comment) == u8(Token_Flag.Follows_Comment))
+#assert(u8(Pending_Flag.Has_Non_Ascii) == u8(Token_Flag.Has_Non_Ascii))
+#assert(u8(Pending_Flag.Has_Lone_Surrogate) == u8(Token_Flag.Has_Lone_Surrogate))
+#assert(u8(Pending_Flag.Has_Legacy_Octal) == u8(Token_Flag.Has_Legacy_Octal))
+#assert(u8(Pending_Flag.Has_Exponent) == u8(Token_Flag.Has_Exponent))
 
 PENDING_START_OF_FILE :: Pending_Flags{.On_New_Line, .Saw_Newline, .Saw_Newline_For_Comment}
 PENDING_AFTER_LINE_BREAK :: Pending_Flags{.On_New_Line, .Saw_Newline, .Saw_Newline_For_Comment}
 
-// Extract the 5 token flag bits from Pending_Flags.
+// Extract all 8 token flag bits (low byte) from Pending_Flags.
 @(private, require_results)
 pending_to_token_flags :: #force_inline proc "contextless" (p: Pending_Flags) -> Token_Flags {
 	raw := transmute(u16)p
-	return transmute(Token_Flags)(u8(raw & 0x1F))
+	return transmute(Token_Flags)(u8(raw))
 }
 
 // --- Token_Kind range predicates ---
@@ -417,4 +432,22 @@ token_has_separator :: #force_inline proc "contextless" (tok: Token) -> bool {
 @(require_results)
 token_follows_comment :: #force_inline proc "contextless" (tok: Token) -> bool {
 	return .Follows_Comment in tok.flags
+}
+
+// Return true iff a string or template token contains a lone UTF-16 surrogate escape.
+@(require_results)
+token_has_lone_surrogate :: #force_inline proc "contextless" (tok: Token) -> bool {
+	return .Has_Lone_Surrogate in tok.flags
+}
+
+// Return true iff a string token contains a legacy octal or non-octal decimal escape (\1..\7, \00..\09, \8, \9).
+@(require_results)
+token_has_legacy_octal :: #force_inline proc "contextless" (tok: Token) -> bool {
+	return .Has_Legacy_Octal in tok.flags
+}
+
+// Return true iff a numeric token contains an exponent part ('e' or 'E').
+@(require_results)
+token_has_exponent :: #force_inline proc "contextless" (tok: Token) -> bool {
+	return .Has_Exponent in tok.flags
 }

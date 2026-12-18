@@ -265,6 +265,7 @@ _read_legacy_octal :: proc(l: ^Lexer) -> Token_Kind #no_bounds_check {
 
 @(private = "file", require_results)
 _read_decimal_exponent :: proc(l: ^Lexer) -> Token_Kind {
+	l.pending += {.Has_Exponent}
 	kind := Token_Kind.Pos_Exp
 	if b, ok := _peek_byte(l); ok {
 		if b == '-' {
@@ -473,9 +474,11 @@ parse_int :: proc(raw: string, kind: Token_Kind, has_separator: bool) -> (f64, b
 }
 
 // Parse a floating-point / exponential token raw text into f64.
-// Uses a 64-byte stack buffer for `_` stripping with allocator fallback for longer literals.
+// Odin's core:strconv.parse_f64 handles `_` numeric separators natively with zero allocations.
 @(require_results)
 parse_float :: proc(raw: string, has_separator: bool, allocator: mem.Allocator) -> (f64, bool) {
+	_ = has_separator
+	_ = allocator
 	if len(raw) == 0 {
 		return 0, false
 	}
@@ -483,50 +486,13 @@ parse_float :: proc(raw: string, has_separator: bool, allocator: mem.Allocator) 
 	if !(first >= '0' && first <= '9') && first != '.' {
 		return 0, false
 	}
-
-	if !has_separator {
-		return _parse_f64_ecma(raw)
-	}
-
-	STACK_CAP :: 64
-	if len(raw) <= STACK_CAP {
-		buf: [STACK_CAP]u8 = ---
-		n := 0
-		for i in 0 ..< len(raw) {
-			b := raw[i]
-			if b != '_' {
-				buf[n] = b
-				n += 1
-			}
-		}
-		if n == 0 {
-			return 0, false
-		}
-		return _parse_f64_ecma(string(buf[:n]))
-	}
-
-	buf, err := non_zero_make([]u8, len(raw), allocator)
-	if err != .None {
-		return 0, false
-	}
-	defer delete(buf, allocator)
-
-	n := 0
-	for i in 0 ..< len(raw) {
-		b := raw[i]
-		if b != '_' {
-			buf[n] = b
-			n += 1
-		}
-	}
-	if n == 0 {
-		return 0, false
-	}
-	return _parse_f64_ecma(string(buf[:n]))
+	return _parse_f64_ecma(raw)
 }
 
 // Convert a decimal/binary/octal/hex BigInt raw literal (with optional trailing 'n' and `_`)
-// into its canonical base-10 string representation allocated on allocator.
+// into its canonical base-10 string representation.
+// Zero-copy fast path: returns `"0"` or a slice into `raw` without allocating when possible
+// (decimal BigInts without `_`, and all zero-valued BigInts); otherwise allocates on allocator.
 @(require_results)
 parse_bigint_canonical :: proc(
 	raw: string,
@@ -542,31 +508,29 @@ parse_bigint_canonical :: proc(
 	}
 
 	if kind == .Decimal_BigInt {
-		// Strip underscores and leading zeros, preserving a single "0" for zero.
+		// Strip leading zeros and separators, preserving a single "0" for zero.
 		start := 0
 		for start < len(s) && (s[start] == '0' || s[start] == '_') {
 			start += 1
 		}
 		if start == len(s) {
-			out, err := non_zero_make([]u8, 1, allocator)
-			if err != .None {
-				return "", err
-			}
-			out[0] = '0'
-			return string(out), .None
+			return "0", .None
 		}
 		digit_count := 0
-		for i in start ..< len(s) {
+		#no_bounds_check for i in start ..< len(s) {
 			if s[i] != '_' {
 				digit_count += 1
 			}
+		}
+		if digit_count == len(s) - start {
+			return s[start:], .None
 		}
 		out, err := non_zero_make([]u8, digit_count, allocator)
 		if err != .None {
 			return "", err
 		}
 		w := 0
-		for i in start ..< len(s) {
+		#no_bounds_check for i in start ..< len(s) {
 			if s[i] != '_' {
 				out[w] = s[i]
 				w += 1
@@ -597,12 +561,7 @@ parse_bigint_canonical :: proc(
 		start += 1
 	}
 	if start == len(s) {
-		out, err := non_zero_make([]u8, 1, allocator)
-		if err != .None {
-			return "", err
-		}
-		out[0] = '0'
-		return string(out), .None
+		return "0", .None
 	}
 	s = s[start:]
 
@@ -739,20 +698,46 @@ _radix_digit_value :: #force_inline proc "contextless" (b: u8) -> u8 {
 }
 
 @(private = "file", require_results)
-_parse_decimal_int :: proc(raw: string, has_separator: bool) -> (f64, bool) {
+_parse_decimal_int :: #force_inline proc(raw: string, has_separator: bool) -> (f64, bool) #no_bounds_check {
 	MAX_FAST_DEC_LEN :: 19
 
-	if !has_separator && len(raw) <= MAX_FAST_DEC_LEN {
+	if len(raw) <= MAX_FAST_DEC_LEN {
 		result: u64 = 0
+		if !has_separator {
+			for i in 0 ..< len(raw) {
+				d := raw[i] - '0'
+				if d > 9 {
+					return 0, false
+				}
+				result = result * 10 + u64(d)
+			}
+			return f64(result), true
+		}
+		saw_digit := false
 		for i in 0 ..< len(raw) {
 			b := raw[i]
-			if b < '0' || b > '9' {
+			if b == '_' {
+				continue
+			}
+			d := b - '0'
+			if d > 9 {
 				return 0, false
 			}
-			result = result * 10 + u64(b & 15)
+			saw_digit = true
+			result = result * 10 + u64(d)
+		}
+		if !saw_digit {
+			return 0, false
 		}
 		return f64(result), true
 	}
+
+	return _parse_decimal_int_slow(raw, has_separator)
+}
+
+@(private = "file", cold, require_results)
+_parse_decimal_int_slow :: #force_no_inline proc(raw: string, has_separator: bool) -> (f64, bool) #no_bounds_check {
+	MAX_FAST_DEC_LEN :: 19
 
 	// Strip leading zeros and separators into a 320-byte stack buffer (any > 309-digit decimal overflows f64).
 	buf: [320]u8 = ---
@@ -792,7 +777,7 @@ _parse_decimal_int :: proc(raw: string, has_separator: bool) -> (f64, bool) {
 	if n <= MAX_FAST_DEC_LEN {
 		result: u64 = 0
 		for i in 0 ..< n {
-			result = result * 10 + u64(buf[i] & 15)
+			result = result * 10 + u64(buf[i] - '0')
 		}
 		return f64(result), true
 	}
@@ -815,22 +800,33 @@ _parse_f64_ecma :: #force_inline proc(s: string) -> (f64, bool) {
 }
 
 @(private = "file", require_results)
-_parse_binary_int :: proc(digits: string, has_separator: bool) -> (f64, bool) {
+_parse_binary_int :: #force_inline proc "contextless" (digits: string, has_separator: bool) -> (f64, bool) #no_bounds_check {
 	if len(digits) > 64 {
 		return _parse_nondecimal_slow(1, digits, has_separator)
 	}
 	result: u64 = 0
+	if !has_separator {
+		for i in 0 ..< len(digits) {
+			d := digits[i] - '0'
+			if d > 1 {
+				return 0, false
+			}
+			result = (result << 1) | u64(d)
+		}
+		return f64(result), true
+	}
 	saw_digit := false
 	for i in 0 ..< len(digits) {
 		b := digits[i]
-		if has_separator && b == '_' {
+		if b == '_' {
 			continue
 		}
-		if b != '0' && b != '1' {
+		d := b - '0'
+		if d > 1 {
 			return 0, false
 		}
 		saw_digit = true
-		result = (result << 1) | u64(b & 1)
+		result = (result << 1) | u64(d)
 	}
 	if !saw_digit {
 		return 0, false
@@ -839,22 +835,33 @@ _parse_binary_int :: proc(digits: string, has_separator: bool) -> (f64, bool) {
 }
 
 @(private = "file", require_results)
-_parse_octal_int :: proc(digits: string, has_separator: bool) -> (f64, bool) {
+_parse_octal_int :: #force_inline proc "contextless" (digits: string, has_separator: bool) -> (f64, bool) #no_bounds_check {
 	if len(digits) > 21 {
 		return _parse_nondecimal_slow(3, digits, has_separator)
 	}
 	result: u64 = 0
+	if !has_separator {
+		for i in 0 ..< len(digits) {
+			d := digits[i] - '0'
+			if d > 7 {
+				return 0, false
+			}
+			result = (result << 3) | u64(d)
+		}
+		return f64(result), true
+	}
 	saw_digit := false
 	for i in 0 ..< len(digits) {
 		b := digits[i]
-		if has_separator && b == '_' {
+		if b == '_' {
 			continue
 		}
-		if b < '0' || b > '7' {
+		d := b - '0'
+		if d > 7 {
 			return 0, false
 		}
 		saw_digit = true
-		result = (result << 3) | u64(b & 7)
+		result = (result << 3) | u64(d)
 	}
 	if !saw_digit {
 		return 0, false
@@ -863,15 +870,25 @@ _parse_octal_int :: proc(digits: string, has_separator: bool) -> (f64, bool) {
 }
 
 @(private = "file", require_results)
-_parse_hex_int :: proc(digits: string, has_separator: bool) -> (f64, bool) {
+_parse_hex_int :: #force_inline proc "contextless" (digits: string, has_separator: bool) -> (f64, bool) #no_bounds_check {
 	if len(digits) > 16 {
 		return _parse_nondecimal_slow(4, digits, has_separator)
 	}
 	result: u64 = 0
+	if !has_separator {
+		for i in 0 ..< len(digits) {
+			d, ok := _hex_value(digits[i])
+			if !ok {
+				return 0, false
+			}
+			result = (result << 4) | u64(d)
+		}
+		return f64(result), true
+	}
 	saw_digit := false
 	for i in 0 ..< len(digits) {
 		b := digits[i]
-		if has_separator && b == '_' {
+		if b == '_' {
 			continue
 		}
 		d, ok := _hex_value(b)
@@ -889,20 +906,19 @@ _parse_hex_int :: proc(digits: string, has_separator: bool) -> (f64, bool) {
 
 @(private = "file", require_results)
 _hex_value :: #force_inline proc "contextless" (b: u8) -> (u8, bool) {
-	if b >= '0' && b <= '9' {
-		return b & 15, true
+	if d := b - '0'; d <= 9 {
+		return d, true
 	}
-	lo := b | 32
-	if lo >= 'a' && lo <= 'f' {
-		return lo - 'a' + 10, true
+	if d := (b | 32) - 'a'; d <= 5 {
+		return d + 10, true
 	}
 	return 0, false
 }
 
 // Single-rounding IEEE-754 converter for arbitrarily long binary/octal/hex integers.
 // Retains at least 55 significant bits (53 significand + rounding + sticky) before scaling.
-@(private = "file", require_results)
-_parse_nondecimal_slow :: proc "contextless" (
+@(private = "file", cold, require_results)
+_parse_nondecimal_slow :: #force_no_inline proc "contextless" (
 	$BITS: u32,
 	digits: string,
 	has_separator: bool,
