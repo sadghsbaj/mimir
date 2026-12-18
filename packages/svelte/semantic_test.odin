@@ -280,13 +280,16 @@ test_module_and_instance_script_scope_isolation :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(js_sem.scoping_symbol_resolved_references(sc, inst_sym)), 1)
 	testing.expect_value(t, is_script_symbol_used_in_template(res.model, inst_sym), false)
 
-	// `<script lang="ts" generics="T extends Base">` resolves both `Base` and `T` across script + generic snippet!
+	// `<script lang="ts" generics="T extends Base">` resolves `Base` from module_scope and declares `T` in instance_scope (not module_scope)!
 	base_sym, ok_base := js_sem.find_binding_str(sc, res.model.module_scope, "Base")
 	testing.expect(t, ok_base)
 	testing.expect_value(t, len(js_sem.scoping_symbol_resolved_references(sc, base_sym)), 1)
 
-	t_sym, ok_t := js_sem.find_binding_str(sc, res.model.module_scope, "T")
-	testing.expect(t, ok_t)
+	_, t_in_mod := js_sem.find_binding_str(sc, res.model.module_scope, "T")
+	testing.expect(t, !t_in_mod, "instance <script generics='T'> must not leak into module_scope")
+
+	t_sym, ok_t := js_sem.find_binding_str(sc, res.model.instance_scope, "T")
+	testing.expect(t, ok_t, "instance <script generics='T'> declared in instance_scope")
 	// Referenced in `let current: T` and `{#snippet row<U extends T>}`.
 	testing.expect_value(t, len(js_sem.scoping_symbol_resolved_references(sc, t_sym)), 2)
 }
@@ -556,12 +559,19 @@ test_runes_mode_auto_detection_and_options_override :: proc(t: ^testing.T) {
 	testing.expect_value(t, r3.has_errors, true)
 	testing.expect(t, _has_diag_code(&b3, DIAG_H_SVELTE_RUNE_INVALID_USAGE), "runes rejected when runes={false}")
 
-	// 4. Modern-only template syntax (`{#snippet}`) auto-enables runes mode.
-	snip_src := `{#snippet greet()}<p>hi</p>{/snippet}{@render greet()}`
-	r4, b4, _ := _parse_and_analyze_sfc(t, &a, snip_src)
+	// 4. Modern-only template syntax (`{let}` / `{@attach}`) auto-enables runes mode.
+	mod_tpl_src := `{let x = 1}<p>{x}</p>`
+	r4, b4, _ := _parse_and_analyze_sfc(t, &a, mod_tpl_src)
 	testing.expect_value(t, r4.has_errors, false)
 	testing.expect_value(t, len(b4.items), 0)
 	testing.expect_value(t, r4.model.is_runes_mode, true)
+
+	// 5. `{#snippet}` + `{@render}` does NOT force runes mode (valid in legacy mode).
+	snip_src := `{#snippet greet()}<p>hi</p>{/snippet}{@render greet()}`
+	r5, b5, _ := _parse_and_analyze_sfc(t, &a, snip_src)
+	testing.expect_value(t, r5.has_errors, false)
+	testing.expect_value(t, len(b5.items), 0)
+	testing.expect_value(t, r5.model.is_runes_mode, false)
 }
 
 @(test)
@@ -790,8 +800,12 @@ test_semantic_nil_safety_and_template_only_document :: proc(t: ^testing.T) {
 	testing.expect(t, find_runes_by_kind(nil, .State, nil) == nil)
 	r_nil := analyze(nil, nil, nil)
 	testing.expect(t, r_nil.model == nil)
+	testing.expect_value(t, r_nil.has_errors, true)
+	testing.expect_value(t, r_nil.oom_hit, true)
 	m_nil := analyze_svelte_module(nil, nil)
 	testing.expect(t, m_nil.js == nil)
+	testing.expect_value(t, m_nil.has_errors, true)
+	testing.expect_value(t, m_nil.oom_hit, true)
 
 	// Template-only `.svelte` with NO `<script>` blocks at all.
 	src := `{let n = $state(1)}{const d = $derived(n * 2)}<p>{n} -> {d}</p>`
@@ -920,4 +934,203 @@ test_extra_rune_context_edge_cases_and_svelte_js_module :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(bag.items), 0)
 		testing.expect_value(t, len(mres.runes), 2)
 	}
+}
+
+@(test)
+test_legacy_export_let_with_snippet_no_false_runes_error :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+	defer arena.destroy(&a)
+
+	prev_alloc := context.allocator
+	context.allocator = runtime.panic_allocator()
+	defer context.allocator = prev_alloc
+
+	src := `<script>
+	export let name = 'world';
+	$: greeting = 'Hello ' + name;
+</script>
+
+{#snippet row(x)}
+	<p>{x}</p>
+{/snippet}
+
+{@render row(greeting)}
+`
+
+	res, bag, _ := _parse_and_analyze_sfc(t, &a, src, "LegacySnippet.svelte")
+	testing.expect_value(t, res.oom_hit, false)
+	testing.expect_value(t, res.has_errors, false)
+	testing.expect_value(t, len(bag.items), 0)
+	testing.expect_value(t, res.model.is_runes_mode, false)
+}
+
+@(test)
+test_store_shadowing_template_locals_module_script_and_scopes :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+	defer arena.destroy(&a)
+
+	prev_alloc := context.allocator
+	context.allocator = runtime.panic_allocator()
+	defer context.allocator = prev_alloc
+
+	src := `<script module lang="ts">
+	import { writable } from 'svelte/store';
+	const modStore = writable(1);
+	// $store auto-subscriptions are disallowed in <script module> and must NOT be recorded.
+	const modVal = $modStore;
+	export { modVal };
+</script>
+
+<script lang="ts">
+	import ListComp from './ListComp.svelte';
+	const x = writable(10);
+	const y = writable(20);
+	const z = writable(30);
+	const slotVal = writable(40);
+	const realCount = writable(50);
+	const loopVar = writable(60);
+	const fnStore = writable(70);
+	const clsStore = writable(80);
+	const items = [1, 2];
+
+	function testScopes() {
+		for (let $loopVar = 0; $loopVar < 1; $loopVar++) {
+			console.log($loopVar);
+		}
+		for (const $x of items) {
+			console.log($x);
+		}
+		// After the for-loop exits, $loopVar is no longer shadowed -> real store sub!
+		console.log($loopVar);
+		function $fnStore() {
+			return $fnStore;
+		}
+		class $clsStore {
+			self() { return $clsStore; }
+		}
+		console.log($fnStore, $clsStore);
+	}
+	console.log(testScopes);
+</script>
+
+{#each items as $x}
+	<span>{$x}</span>
+{/each}
+
+{let $y = 1}
+<p>{$y}</p>
+
+{#snippet f($z, { a = $realCount })}
+	<em>{$z} {a}</em>
+{/snippet}
+{@render f(1, {})}
+
+<ListComp let:$slotVal>
+	<b>{$slotVal}</b>
+</ListComp>
+`
+
+	res, bag, _ := _parse_and_analyze_sfc(t, &a, src, "StoreShadow.svelte")
+	testing.expect_value(t, res.oom_hit, false)
+	testing.expect_value(t, res.has_errors, false)
+	testing.expect_value(t, len(bag.items), 0)
+
+	// ONLY `$loopVar` (after the for-loop) and `$realCount` (snippet destructuring default) should be recorded!
+	testing.expect_value(t, len(res.model.store_subscriptions), 2)
+
+	sc := &res.model.js.scoping
+	inst := res.model.instance_scope
+
+	// Shadowed stores must have 0 references!
+	for unused_store in ([?]string{"x", "y", "z", "slotVal", "fnStore", "clsStore"}) {
+		sym, ok := js_sem.find_binding_str(sc, inst, unused_store)
+		testing.expectf(t, ok, "expected binding '%s'", unused_store)
+		testing.expectf(
+			t,
+			len(js_sem.scoping_symbol_resolved_references(sc, sym)) == 0,
+			"store '%s' was shadowed and must have 0 store subscription refs",
+			unused_store,
+		)
+	}
+
+	// `modStore` in `<script module>` must have 0 refs (module `$modStore` is not a store sub).
+	mod_sym, ok_mod := js_sem.find_binding_str(sc, res.model.module_scope, "modStore")
+	testing.expect(t, ok_mod)
+	testing.expect_value(t, len(js_sem.scoping_symbol_resolved_references(sc, mod_sym)), 0)
+
+	// `realCount` (from `{#snippet f($z, { a = $realCount })}`) and `loopVar` (after for-loop) MUST resolve!
+	rc_sym, ok_rc := js_sem.find_binding_str(sc, inst, "realCount")
+	testing.expect(t, ok_rc)
+	testing.expect_value(t, len(js_sem.scoping_symbol_resolved_references(sc, rc_sym)), 1)
+	testing.expect_value(t, is_script_symbol_used_in_template(res.model, rc_sym), true)
+
+	lv_sym, ok_lv := js_sem.find_binding_str(sc, inst, "loopVar")
+	testing.expect(t, ok_lv)
+	testing.expect_value(t, len(js_sem.scoping_symbol_resolved_references(sc, lv_sym)), 1)
+}
+
+@(test)
+test_destructured_reactive_bindings_and_template_default_runes :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+	defer arena.destroy(&a)
+
+	prev_alloc := context.allocator
+	context.allocator = runtime.panic_allocator()
+	defer context.allocator = prev_alloc
+
+	src := `<script lang="ts">
+	let { a, b = 1, nested: { c }, ...rest } = $props();
+	let { x, y } = $derived({ x: a, y: b });
+	const items = [{ k: 1 }];
+	const p = Promise.resolve({ d: 2 });
+</script>
+
+{#snippet row(v = $state.snapshot(a))}
+	<span>{v} {c} {x} {y} {rest}</span>
+{/snippet}
+
+{#each items as { k = $state.eager(a) }}
+	<p>{k}</p>
+{/each}
+
+{#await p then { d = $effect.tracking() }}
+	<em>{d}</em>
+{/await}
+
+{@render row()}
+`
+
+	res, bag, _ := _parse_and_analyze_sfc(t, &a, src, "DestructuredReactive.svelte")
+	testing.expect_value(t, res.oom_hit, false)
+	testing.expect_value(t, res.has_errors, false)
+	testing.expect_value(t, len(bag.items), 0)
+	testing.expect_value(t, res.model.is_runes_mode, true)
+
+	sc := &res.model.js.scoping
+	inst := res.model.instance_scope
+
+	// Every destructured binding from `$props()` and `$derived(...)` must carry `.Reactive_Binding`!
+	for name in ([?]string{"a", "b", "c", "rest", "x", "y"}) {
+		sym, ok := js_sem.find_binding_str(sc, inst, name)
+		testing.expectf(t, ok, "expected binding '%s'", name)
+		flags := js_sem.scoping_symbol_flags(sc, sym)
+		testing.expectf(t, .Reactive_Binding in flags, "expected '%s' to have .Reactive_Binding flag", name)
+	}
+
+	// Template default-initializer runes (`$state.snapshot`, `$state.eager`, `$effect.tracking`) must all be collected!
+	buf := make([dynamic]Rune_Call, 0, 4, arena.allocator(&a))
+	snaps := find_runes_by_kind(res.model, .State_Snapshot, &buf)
+	testing.expect_value(t, len(snaps), 1)
+	testing.expect_value(t, snaps[0].in_template, true)
+
+	eagers := find_runes_by_kind(res.model, .State_Eager, &buf)
+	testing.expect_value(t, len(eagers), 1)
+	testing.expect_value(t, eagers[0].in_template, true)
+
+	tracks := find_runes_by_kind(res.model, .Effect_Tracking, &buf)
+	testing.expect_value(t, len(tracks), 1)
+	testing.expect_value(t, tracks[0].in_template, true)
 }

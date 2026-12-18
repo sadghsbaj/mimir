@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
@@ -643,4 +644,214 @@ test_css_match_advanced_nesting_and_edge_cases :: proc(t: ^testing.T) {
 	testing.expect_value(t, _slice_span(src, res.unused[4].span), "div.no-container-match")
 	testing.expect_value(t, _slice_span(src, res.unused[5].span), "div.ghost-start")
 	testing.expect_value(t, _slice_span(src, res.unused[6].span), "li:nth-child(2n+1 of .missing-row)")
+}
+
+@(test)
+test_css_match_attr_class_with_directive_and_non_leading_amp :: proc(t: ^testing.T) {
+	// 1. `[class~="foo"]` on `<div class="bar" class:foo={cond}>` + dynamic class alongside static class.
+	{
+		src := `<div class="bar" class:foo={cond}></div>
+<span class="base" class={dyn}></span>
+<style>
+	[class~="foo"] { color: red; }
+	[class~="bar"] { color: blue; }
+	[class~="nope"] { color: gray; }
+	span[class~="anything"] { font-weight: bold; }
+	div[class~="nope"] { opacity: 0; }
+</style>`
+
+		a: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &a, &bag, src)
+		defer arena.destroy(&a)
+
+		// Note: `[class~="nope"]` matches `<span class="base" class={dyn}>` (dynamic class),
+		// whereas `div[class~="nope"]` only targets `<div>` (static `bar` + directive `foo`) -> unused!
+		testing.expect_value(t, len(res.unused), 1)
+		testing.expect_value(t, _slice_span(src, res.unused[0].span), `div[class~="nope"]`)
+	}
+
+	// 2. Non-leading `&` with multi-compound parent: `.a .b { .x > & {} }` means `.x > :is(.a .b)`.
+	{
+		src := `<div class="a">
+	<div class="x">
+		<div class="b"></div>
+	</div>
+</div>
+<style>
+	.a .b {
+		.x > & { color: red; }
+		.y > & { color: blue; }
+	}
+</style>`
+
+		a: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &a, &bag, src)
+		defer arena.destroy(&a)
+
+		testing.expect_value(t, len(res.unused), 1)
+		testing.expect_value(t, _slice_span(src, res.unused[0].span), ".y > &")
+	}
+
+	// 3. Non-leading `&` with multi-compound parent MUST still require `.a` ancestor.
+	{
+		src := `<div class="x"><div class="b"></div></div>
+<style>
+	.a .b {
+		.x > & { color: green; }
+	}
+</style>`
+
+		a: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &a, &bag, src)
+		defer arena.destroy(&a)
+
+		testing.expect_value(t, len(res.unused), 2)
+		testing.expect_value(t, _slice_span(src, res.unused[0].span), ".a .b")
+		testing.expect_value(t, _slice_span(src, res.unused[1].span), ".x > &")
+	}
+}
+
+@(test)
+test_css_match_adversarial_dos_bounds_and_frontier_cap :: proc(t: ^testing.T) {
+	// Strict < 10 ms budget in normal test mode; allow ASan instrumentation overhead under -sanitize:address.
+	max_ms := 150.0 if (.Address in ODIN_SANITIZER_FLAGS) else 10.0
+
+	// Helper to run parse + css_semantic + timed match_scoped_css with panic_allocator on match.
+	run_timed_match :: proc(t: ^testing.T, src: string, label: string) -> (Css_Match_Result, time.Duration) {
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a), mem.Allocator_Error.None)
+		defer arena.destroy(&a)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), mem.Allocator_Error.None)
+
+		sf := source.Source_File{
+			id   = sp.Source_Id(1),
+			text = src,
+		}
+		pres := parse(&a, &sf, &bag, SVELTE_OPTIONS_DEFAULT)
+		testing.expectf(t, !pres.oom_hit && pres.doc != nil && pres.doc.style != nil && pres.doc.style.parsed, "%s: parsed cleanly", label)
+		sres := css_semantic.analyze(&a, pres.doc.style.parse.sheet, &sf, &bag)
+		testing.expectf(t, !sres.oom_hit && sres.sem != nil, "%s: css analyzed", label)
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		start := time.tick_now()
+		mres := match_scoped_css(&a, pres.doc, sres.sem, &bag)
+		elapsed := time.tick_since(start)
+		context.allocator = prev_alloc
+
+		testing.expectf(t, !mres.oom_hit, "%s: match must not OOM", label)
+		// Copy summary values before arena destroy (unused slice not dereferenced after return).
+		return Css_Match_Result{
+			matched_count = mres.matched_count,
+			total_checked = mres.total_checked,
+			oom_hit       = mres.oom_hit,
+		}, elapsed
+	}
+
+	// 1. 100 nested `<div>` + 20-`div` descendant selector (both matching and worst-case non-matching prefix).
+	{
+		sb: strings.Builder
+		strings.builder_init(&sb, context.allocator)
+		defer strings.builder_destroy(&sb)
+
+		for _ in 0 ..< 100 {
+			strings.write_string(&sb, "<div>")
+		}
+		for _ in 0 ..< 100 {
+			strings.write_string(&sb, "</div>")
+		}
+		strings.write_string(&sb, "\n<style>\n")
+		// 20-div chain (matches) + non-matching prefix + 20-div chain (exponential backtracking without budget!).
+		strings.write_string(&sb, "div")
+		for _ in 0 ..< 19 {
+			strings.write_string(&sb, " div")
+		}
+		strings.write_string(&sb, " { color: red; }\nspan")
+		for _ in 0 ..< 20 {
+			strings.write_string(&sb, " div")
+		}
+		strings.write_string(&sb, " { color: blue; }\n</style>")
+
+		res, elapsed := run_timed_match(t, strings.to_string(sb), "100-nested-div-20-sel")
+		ms := time.duration_milliseconds(elapsed)
+		testing.expectf(t, ms < max_ms, "100-nested-div took %.2f ms (must be < %.0f ms)", ms, max_ms)
+		testing.expect_value(t, res.total_checked, u32(2))
+		// Conservative budget return ensures 0 false positives (both treated as matched when budget hits 0).
+		testing.expect_value(t, res.matched_count, u32(2))
+	}
+
+	// 2. 300 sibling `<div>` + 12-`~` selector (exercises hoisted BFS buffers + step budget).
+	{
+		sb: strings.Builder
+		strings.builder_init(&sb, context.allocator)
+		defer strings.builder_destroy(&sb)
+
+		strings.write_string(&sb, "<section>")
+		for _ in 0 ..< 300 {
+			strings.write_string(&sb, "<div></div>")
+		}
+		strings.write_string(&sb, "</section>\n<style>\n")
+		strings.write_string(&sb, "div")
+		for _ in 0 ..< 12 {
+			strings.write_string(&sb, " ~ div")
+		}
+		strings.write_string(&sb, " { color: red; }\nspan")
+		for _ in 0 ..< 12 {
+			strings.write_string(&sb, " ~ div")
+		}
+		strings.write_string(&sb, " { color: blue; }\n</style>")
+
+		res, elapsed := run_timed_match(t, strings.to_string(sb), "300-siblings-12-tilde")
+		ms := time.duration_milliseconds(elapsed)
+		testing.expectf(t, ms < max_ms, "300-siblings took %.2f ms (must be < %.0f ms)", ms, max_ms)
+		testing.expect_value(t, res.total_checked, u32(2))
+		testing.expect_value(t, res.matched_count, u32(2))
+	}
+
+	// 3. Nested `:has(:has(:has(:has(span))))` over 60 elements (quartic without step budget!).
+	{
+		sb: strings.Builder
+		strings.builder_init(&sb, context.allocator)
+		defer strings.builder_destroy(&sb)
+
+		for _ in 0 ..< 60 {
+			strings.write_string(&sb, "<div>")
+		}
+		for _ in 0 ..< 60 {
+			strings.write_string(&sb, "</div>")
+		}
+		strings.write_string(&sb, "\n<style>\n")
+		strings.write_string(&sb, "div:has(div:has(div:has(div:has(span)))) { color: red; }\n</style>")
+
+		res, elapsed := run_timed_match(t, strings.to_string(sb), "nested-has")
+		ms := time.duration_milliseconds(elapsed)
+		testing.expectf(t, ms < max_ms, "nested :has took %.2f ms (must be < %.0f ms)", ms, max_ms)
+		testing.expect_value(t, res.total_checked, u32(1))
+		testing.expect_value(t, res.matched_count, u32(1))
+	}
+
+	// 4. 1,500 sequential `{#if a}<div class="a"/>{/if}` -> frontier capped at 64, O(N) indexing!
+	{
+		sb: strings.Builder
+		strings.builder_init(&sb, context.allocator)
+		defer strings.builder_destroy(&sb)
+
+		for _ in 0 ..< 1500 {
+			strings.write_string(&sb, `{#if a}<div class="a"></div>{/if}`)
+		}
+		strings.write_string(&sb, "\n<style>\n")
+		strings.write_string(&sb, ".a + .a { color: red; }\n.a ~ .a { color: green; }\n.missing { color: blue; }\n</style>")
+
+		res, elapsed := run_timed_match(t, strings.to_string(sb), "1500-sequential-if")
+		ms := time.duration_milliseconds(elapsed)
+		testing.expectf(t, ms < max_ms, "1500 sequential {#if} took %.2f ms (must be < %.0f ms)", ms, max_ms)
+		testing.expect_value(t, res.total_checked, u32(3))
+		// `.a + .a` and `.a ~ .a` match; `.missing` is accurately flagged as unused!
+		testing.expect_value(t, res.matched_count, u32(2))
+	}
 }

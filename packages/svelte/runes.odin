@@ -223,7 +223,7 @@ _Svelte_Options_Meta :: struct {
 @(private = "package")
 _Mode_Signals :: struct {
 	options:               _Svelte_Options_Meta,
-	has_modern_template:   bool, // `{const}`, `{let}`, `{@attach}`, `{#snippet}`
+	has_modern_template:   bool, // `{const}`, `{let}`, `{@attach}`
 	has_legacy_script:     bool, // `export let`, `$:`
 	has_legacy_dollar_ref: bool, // `$$props`, `$$restProps`, `$$slots`
 }
@@ -262,7 +262,7 @@ _scan_doc_mode_signals :: proc(doc: ^Document) -> _Mode_Signals {
 				if n != nil && !n.is_legacy_at_const {
 					s.has_modern_template = true
 				}
-			case ^Let_Tag, ^Attach_Tag, ^Snippet_Block:
+			case ^Let_Tag, ^Attach_Tag:
 				s.has_modern_template = true
 			}
 			return .Continue
@@ -487,11 +487,11 @@ _is_inner_inspect_of_with :: proc "contextless" (wctx: ^js_ast.Walk_Ctx, call: ^
 _is_valid_state_or_derived_context :: proc "contextless" (
 	wctx: ^js_ast.Walk_Ctx,
 	call: ^js_ast.Call_Expr,
-) -> (valid: bool, bound_sym: syntax.Symbol_Id) {
+) -> (valid: bool, bound_sym: syntax.Symbol_Id, bound_pat: js_ast.Binding_Pattern) {
 	bound_sym = syntax.SYMBOL_ID_NONE
 	parent, lvl, ok := _effective_ancestor(wctx, 0)
 	if !ok {
-		return false, syntax.SYMBOL_ID_NONE
+		return false, syntax.SYMBOL_ID_NONE, nil
 	}
 
 	#partial switch p in parent {
@@ -500,19 +500,19 @@ _is_valid_state_or_derived_context :: proc "contextless" (
 			if bi, is_bi := p.binding.(^js_ast.Binding_Ident); is_bi && bi != nil {
 				bound_sym = bi.symbol_id
 			}
-			return true, bound_sym
+			return true, bound_sym, p.binding
 		}
-		return false, syntax.SYMBOL_ID_NONE
+		return false, syntax.SYMBOL_ID_NONE, nil
 
 	case ^js_ast.Property_Definition:
 		if p != nil && _unwrap_transparent_expr(p.value) == call {
-			return true, syntax.SYMBOL_ID_NONE
+			return true, syntax.SYMBOL_ID_NONE, nil
 		}
-		return false, syntax.SYMBOL_ID_NONE
+		return false, syntax.SYMBOL_ID_NONE, nil
 
 	case ^js_ast.Assignment_Expr:
 		if p == nil || p.op != .Assign || _unwrap_transparent_expr(p.right) != call {
-			return false, syntax.SYMBOL_ID_NONE
+			return false, syntax.SYMBOL_ID_NONE, nil
 		}
 		// Must assign to `this.prop` or `this.#prop`.
 		is_this_field := false
@@ -529,15 +529,15 @@ _is_valid_state_or_derived_context :: proc "contextless" (
 			}
 		}
 		if !is_this_field {
-			return false, syntax.SYMBOL_ID_NONE
+			return false, syntax.SYMBOL_ID_NONE, nil
 		}
 		// Assignment must be direct child of Expr_Stmt inside a class constructor (not nested in a sub-function).
 		gp, gp_lvl, gp_ok := _effective_ancestor(wctx, lvl + 1)
 		if !gp_ok {
-			return false, syntax.SYMBOL_ID_NONE
+			return false, syntax.SYMBOL_ID_NONE, nil
 		}
 		if _, is_es := gp.(^js_ast.Expr_Stmt); !is_es {
-			return false, syntax.SYMBOL_ID_NONE
+			return false, syntax.SYMBOL_ID_NONE, nil
 		}
 		for cur_lvl := gp_lvl + 1; ; cur_lvl += 1 {
 			anc, aok := js_ast.walk_ctx_ancestor(wctx, cur_lvl)
@@ -546,23 +546,23 @@ _is_valid_state_or_derived_context :: proc "contextless" (
 			}
 			#partial switch a in anc {
 			case ^js_ast.Method_Definition:
-				return a != nil && a.kind == .Constructor, syntax.SYMBOL_ID_NONE
+				return a != nil && a.kind == .Constructor, syntax.SYMBOL_ID_NONE, nil
 			case ^js_ast.Arrow_Function_Expr:
-				return false, syntax.SYMBOL_ID_NONE
+				return false, syntax.SYMBOL_ID_NONE, nil
 			case ^js_ast.Function_Node:
 				// Only allow the constructor's own Function_Node (direct parent is Method_Definition).
 				next_anc, nok := js_ast.walk_ctx_ancestor(wctx, cur_lvl + 1)
 				if nok {
 					if md, is_md := next_anc.(^js_ast.Method_Definition); is_md && md != nil && md.kind == .Constructor {
-						return true, syntax.SYMBOL_ID_NONE
+						return true, syntax.SYMBOL_ID_NONE, nil
 					}
 				}
-				return false, syntax.SYMBOL_ID_NONE
+				return false, syntax.SYMBOL_ID_NONE, nil
 			}
 		}
 	}
 
-	return false, syntax.SYMBOL_ID_NONE
+	return false, syntax.SYMBOL_ID_NONE, nil
 }
 
 // Return true iff `wctx` ancestors above `start_level` contain only top-level script nodes
@@ -594,16 +594,17 @@ _is_top_level_script_declarator :: proc "contextless" (
 _is_valid_bindable_context :: proc "contextless" (
 	wctx: ^js_ast.Walk_Ctx,
 	call: ^js_ast.Call_Expr,
-) -> (valid: bool, bound_sym: syntax.Symbol_Id) {
+) -> (valid: bool, bound_sym: syntax.Symbol_Id, bound_pat: js_ast.Binding_Pattern) {
 	bound_sym = syntax.SYMBOL_ID_NONE
 	a0, l0, ok0 := _effective_ancestor(wctx, 0)
 	if !ok0 {
-		return false, syntax.SYMBOL_ID_NONE
+		return false, syntax.SYMBOL_ID_NONE, nil
 	}
 	ap, is_ap := a0.(^js_ast.Assignment_Pattern)
 	if !is_ap || ap == nil || _unwrap_transparent_expr(ap.right) != call {
-		return false, syntax.SYMBOL_ID_NONE
+		return false, syntax.SYMBOL_ID_NONE, nil
 	}
+	bound_pat = ap.left
 	if bi, is_bi := ap.left.(^js_ast.Binding_Ident); is_bi && bi != nil {
 		bound_sym = bi.symbol_id
 	}
@@ -611,36 +612,80 @@ _is_valid_bindable_context :: proc "contextless" (
 	// Must be direct property value of Object_Pattern -> Variable_Declarator with init `$props()`.
 	a1, ok1 := js_ast.walk_ctx_ancestor(wctx, l0 + 1)
 	if !ok1 {
-		return false, bound_sym
+		return false, bound_sym, bound_pat
 	}
 	bp, is_bp := a1.(^js_ast.Binding_Property)
 	if !is_bp || bp == nil {
-		return false, bound_sym
+		return false, bound_sym, bound_pat
 	}
 
 	a2, ok2 := js_ast.walk_ctx_ancestor(wctx, l0 + 2)
 	if !ok2 {
-		return false, bound_sym
+		return false, bound_sym, bound_pat
 	}
 	if _, is_op := a2.(^js_ast.Object_Pattern); !is_op {
-		return false, bound_sym
+		return false, bound_sym, bound_pat
 	}
 
 	a3, ok3 := js_ast.walk_ctx_ancestor(wctx, l0 + 3)
 	if !ok3 {
-		return false, bound_sym
+		return false, bound_sym, bound_pat
 	}
 	vd, is_vd := a3.(^js_ast.Variable_Declarator)
 	if !is_vd || vd == nil {
-		return false, bound_sym
+		return false, bound_sym, bound_pat
 	}
 	init_expr := _unwrap_transparent_expr(vd.init)
 	init_call, is_call := init_expr.(^js_ast.Call_Expr)
 	if !is_call || classify_rune_call(init_call) != .Props {
-		return false, bound_sym
+		return false, bound_sym, bound_pat
 	}
 
-	return _is_top_level_script_declarator(wctx, l0 + 3), bound_sym
+	return _is_top_level_script_declarator(wctx, l0 + 3), bound_sym, bound_pat
+}
+
+// Mark every Binding_Ident inside a binding pattern (including nested destructuring/rest) with `.Reactive_Binding`.
+@(private = "file")
+_mark_pattern_reactive_bindings :: proc "contextless" (
+	sc: ^js_sem.Scoping,
+	pat: js_ast.Binding_Pattern,
+	depth: u32 = 0,
+) {
+	if sc == nil || pat == nil || depth > MAX_HARD_DEPTH {
+		return
+	}
+	#partial switch p in pat {
+	case ^js_ast.Binding_Ident:
+		if p != nil && !syntax.symbol_id_is_none(p.symbol_id) && int(p.symbol_id) < len(sc.symbols) {
+			sc.symbols.flags[p.symbol_id] |= {.Reactive_Binding}
+		}
+	case ^js_ast.Assignment_Pattern:
+		if p != nil {
+			_mark_pattern_reactive_bindings(sc, p.left, depth + 1)
+		}
+	case ^js_ast.Object_Pattern:
+		if p != nil {
+			for prop in p.properties {
+				if prop != nil {
+					_mark_pattern_reactive_bindings(sc, prop.value, depth + 1)
+				}
+			}
+			if p.rest != nil {
+				_mark_pattern_reactive_bindings(sc, p.rest.argument, depth + 1)
+			}
+		}
+	case ^js_ast.Array_Pattern:
+		if p != nil {
+			for elem in p.elements {
+				if bp, ok := elem.(js_ast.Binding_Pattern); ok {
+					_mark_pattern_reactive_bindings(sc, bp, depth + 1)
+				}
+			}
+			if p.rest != nil {
+				_mark_pattern_reactive_bindings(sc, p.rest.argument, depth + 1)
+			}
+		}
+	}
 }
 
 // Check if `$effect()` / `$effect.pre()` is directly an expression statement.
@@ -711,6 +756,7 @@ _rune_walk_enter :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_as
 	}
 
 	bound_sym := syntax.SYMBOL_ID_NONE
+	bound_pat: js_ast.Binding_Pattern
 	rname := rune_kind_name(kind)
 
 	// Extract bound symbol & validate rune context when enabled.
@@ -723,6 +769,7 @@ _rune_walk_enter :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_as
 		if has_p {
 			if vd, is_vd := parent.(^js_ast.Variable_Declarator); is_vd && vd != nil && _unwrap_transparent_expr(vd.init) == call {
 				is_decl_init = true
+				bound_pat = vd.binding
 				if bi, is_bi := vd.binding.(^js_ast.Binding_Ident); is_bi && bi != nil {
 					bound_sym = bi.symbol_id
 				}
@@ -774,6 +821,7 @@ _rune_walk_enter :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_as
 		if has_p {
 			if vd, is_vd := parent.(^js_ast.Variable_Declarator); is_vd && vd != nil && _unwrap_transparent_expr(vd.init) == call {
 				is_decl_init = true
+				bound_pat = vd.binding
 				if bi, is_bi := vd.binding.(^js_ast.Binding_Ident); is_bi && bi != nil {
 					bound_sym = bi.symbol_id
 				}
@@ -795,8 +843,9 @@ _rune_walk_enter :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_as
 		}
 
 	case .Bindable:
-		valid_bindable, bsym := _is_valid_bindable_context(wctx, call)
+		valid_bindable, bsym, bpat := _is_valid_bindable_context(wctx, call)
 		bound_sym = bsym
+		bound_pat = bpat
 		if c.check_runes {
 			if c.is_svelte_module_file || c.in_module || c.in_template || !valid_bindable {
 				_emit_rune_diag(
@@ -812,8 +861,9 @@ _rune_walk_enter :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_as
 		}
 
 	case .State, .State_Raw:
-		valid_state, ssym := _is_valid_state_or_derived_context(wctx, call)
+		valid_state, ssym, spat := _is_valid_state_or_derived_context(wctx, call)
 		bound_sym = ssym
+		bound_pat = spat
 		if c.check_runes && !valid_state {
 			_emit_rune_diag(
 				c,
@@ -827,8 +877,9 @@ _rune_walk_enter :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_as
 		}
 
 	case .Derived, .Derived_By:
-		valid_derived, dsym := _is_valid_state_or_derived_context(wctx, call)
+		valid_derived, dsym, dpat := _is_valid_state_or_derived_context(wctx, call)
 		bound_sym = dsym
+		bound_pat = dpat
 		if c.check_runes && !valid_derived {
 			_emit_rune_diag(
 				c,
@@ -909,9 +960,13 @@ _rune_walk_enter :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_as
 		)
 	}
 
-	// Annotate reactive variable symbol with `.Reactive_Binding` in the JS scoping table.
-	if c.sc != nil && !syntax.symbol_id_is_none(bound_sym) && int(bound_sym) < len(c.sc.symbols) {
-		c.sc.symbols.flags[bound_sym] |= {.Reactive_Binding}
+	// Annotate reactive variable symbol(s) (including destructured bindings) with `.Reactive_Binding`.
+	if c.sc != nil {
+		if bound_pat != nil {
+			_mark_pattern_reactive_bindings(c.sc, bound_pat)
+		} else if !syntax.symbol_id_is_none(bound_sym) && int(bound_sym) < len(c.sc.symbols) {
+			c.sc.symbols.flags[bound_sym] |= {.Reactive_Binding}
+		}
 	}
 
 	if _, aerr := append(c.runes, Rune_Call{
@@ -988,6 +1043,25 @@ _collect_runes_in_var_decl :: proc(
 		enter_node = _rune_walk_enter,
 	}
 	js_ast.walk_stmt(decl, &v, &wctx)
+}
+
+@(private = "file")
+_collect_runes_in_binding_pattern :: proc(
+	pat: js_ast.Binding_Pattern,
+	alloc: mem.Allocator,
+	c: ^_Rune_Collect_Ctx,
+) {
+	if pat == nil || c == nil || c.oom_hit {
+		return
+	}
+	wctx: js_ast.Walk_Ctx
+	js_ast.walk_ctx_init(&wctx, alloc, c)
+	defer js_ast.walk_ctx_destroy(&wctx)
+
+	v := js_ast.Visitor{
+		enter_node = _rune_walk_enter,
+	}
+	js_ast.walk_binding_pattern(pat, &v, &wctx)
 }
 
 @(private = "file")
@@ -1144,6 +1218,9 @@ _analyze_document_runes :: proc(
 			case ^Each_Block:
 				if n != nil {
 					_collect_runes_in_expr(n.expr, tc.alloc, tc.c)
+					if n.has_binding && n.binding != nil {
+						_collect_runes_in_binding_pattern(n.binding, tc.alloc, tc.c)
+					}
 					if n.has_key {
 						_collect_runes_in_expr(n.key_expr, tc.alloc, tc.c)
 					}
@@ -1151,10 +1228,32 @@ _analyze_document_runes :: proc(
 			case ^Await_Block:
 				if n != nil {
 					_collect_runes_in_expr(n.expr, tc.alloc, tc.c)
+					if n.value_pattern != nil {
+						_collect_runes_in_binding_pattern(n.value_pattern, tc.alloc, tc.c)
+					}
+					if n.error_pattern != nil {
+						_collect_runes_in_binding_pattern(n.error_pattern, tc.alloc, tc.c)
+					}
 				}
 			case ^Key_Block:
 				if n != nil {
 					_collect_runes_in_expr(n.expr, tc.alloc, tc.c)
+				}
+			case ^Snippet_Block:
+				if n != nil && n.params != nil {
+					for param in n.params.items {
+						if param != nil {
+							if param.pattern != nil {
+								_collect_runes_in_binding_pattern(param.pattern, tc.alloc, tc.c)
+							}
+							if param.initializer != nil {
+								_collect_runes_in_expr(param.initializer, tc.alloc, tc.c)
+							}
+						}
+					}
+					if n.params.rest != nil && n.params.rest.rest != nil {
+						_collect_runes_in_binding_pattern(n.params.rest.rest.argument, tc.alloc, tc.c)
+					}
 				}
 			}
 			return .Continue
@@ -1164,8 +1263,8 @@ _analyze_document_runes :: proc(
 
 	// 4. Determine effective runes mode:
 	//    - Explicit `<svelte:options runes={true|false} />` always wins.
-	//    - Otherwise `true` iff any rune call or modern-only template syntax (`{const}`, `{let}`, `{@attach}`, `{#snippet}`) is present.
-	//    - Otherwise `false` (legacy mode when `export let` / `$:` / `$$props` or no runes).
+	//    - Otherwise `true` iff any rune call or modern-only template syntax (`{const}`, `{let}`, `{@attach}`) is present.
+	//    - Otherwise `false` (legacy mode when `export let` / `$:` / `$$props` or no runes; `{#snippet}` is valid in legacy mode).
 	if sig.options.has_runes_override {
 		is_runes_mode = sig.options.runes_override
 	} else {

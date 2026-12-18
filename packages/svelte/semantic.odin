@@ -88,7 +88,10 @@ analyze :: proc(
 	bag: ^diag.Diag_Bag = nil,
 	opts: Semantic_Options = SVELTE_SEMANTIC_OPTIONS_DEFAULT,
 ) -> Semantic_Result {
-	if a == nil || doc == nil {
+	if a == nil {
+		return Semantic_Result{has_errors = true, oom_hit = true}
+	}
+	if doc == nil {
 		return {}
 	}
 
@@ -151,6 +154,7 @@ analyze :: proc(
 		template_scope = syntax.SCOPE_ID_NONE,
 		store_subs     = &store_subs,
 	}
+	hook_state.tpl_dollar_shadows.allocator = alloc
 
 	hooks := js_sem.Dialect_Hooks{
 		user_data     = &hook_state,
@@ -255,7 +259,10 @@ analyze_svelte_module :: proc(
 	bag: ^diag.Diag_Bag = nil,
 	opts: Semantic_Options = SVELTE_SEMANTIC_OPTIONS_DEFAULT,
 ) -> Module_Semantic_Result {
-	if a == nil || sf == nil {
+	if a == nil {
+		return Module_Semantic_Result{has_errors = true, oom_hit = true}
+	}
+	if sf == nil {
 		return {}
 	}
 
@@ -397,17 +404,18 @@ _SVELTE_LEGACY_GLOBALS :: [3]string{
 
 @(private = "file")
 _Svelte_Hook_State :: struct {
-	doc:            ^Document,
-	bag:            ^diag.Diag_Bag,
-	alloc:          mem.Allocator,
-	source_id:      sp.Source_Id,
-	prog_id:        syntax.Node_Id,
-	module_scope:   syntax.Scope_Id,
-	instance_scope: syntax.Scope_Id,
-	template_scope: syntax.Scope_Id,
-	store_subs:     ^[dynamic]Store_Sub,
-	has_errors:     bool,
-	oom_hit:        bool,
+	doc:                ^Document,
+	bag:                ^diag.Diag_Bag,
+	alloc:              mem.Allocator,
+	source_id:          sp.Source_Id,
+	prog_id:            syntax.Node_Id,
+	module_scope:       syntax.Scope_Id,
+	instance_scope:     syntax.Scope_Id,
+	template_scope:     syntax.Scope_Id,
+	store_subs:         ^[dynamic]Store_Sub,
+	tpl_dollar_shadows: [dynamic]string,
+	has_errors:         bool,
+	oom_hit:            bool,
 }
 
 @(private = "file")
@@ -431,14 +439,12 @@ _svelte_on_enter_root :: proc(ctx: ^js_sem.Dialect_Ctx, prog: ^js_ast.Program) {
 		_ = js_sem.dialect_declare_synthetic_symbol(ctx, name, span, {.Block_Scoped_Variable, .Const_Variable, .Host_Global})
 	}
 
-	// 2. Inject `<script generics="...">` type parameters into Root Scope so both scripts and
-	//    template snippets/annotations resolve them cleanly.
+	// 2. Inject `<script module generics="...">` (if any) into module Root Scope.
+	//    Instance `<script generics="...">` type parameters are injected into `instance_scope`
+	//    inside `_svelte_on_exit_root` so they never leak into `<script module>`.
 	if st != nil && st.doc != nil {
 		if st.doc.module_script != nil && st.doc.module_script.generics != nil {
 			js_sem.dialect_visit_extra_params(ctx, nil, st.doc.module_script.generics)
-		}
-		if st.doc.instance_script != nil && st.doc.instance_script.generics != nil {
-			js_sem.dialect_visit_extra_params(ctx, nil, st.doc.instance_script.generics)
 		}
 	}
 }
@@ -450,24 +456,27 @@ _svelte_on_exit_root :: proc(ctx: ^js_sem.Dialect_Ctx, prog: ^js_ast.Program) {
 		return
 	}
 
-	// Scan `<script module>` statements for `$store` auto-subscriptions (rare, still valid if referenced).
-	if st.doc.module_script != nil && st.doc.module_script.parsed && st.doc.module_script.parse.program != nil {
-		_scan_store_subs_in_stmts(st, ctx, st.doc.module_script.parse.program.body, in_template = false)
-	}
+	// Note: `$store` auto-subscriptions are disallowed in `<script module>` in Svelte 5,
+	// so module statements are intentionally NOT scanned for `$store` subscriptions.
 
 	// Push Instance Scope (child of Root Scope) so module bindings flow into instance `<script>`
-	// while instance bindings never leak back into `<script module>`.
+	// while instance bindings and `<script generics="...">` never leak back into `<script module>`.
 	st.instance_scope = js_sem.dialect_push_scope(ctx, prog.id, {.Script_Setup, .Strict_Mode})
 
-	if st.doc.instance_script != nil && st.doc.instance_script.parsed && st.doc.instance_script.parse.program != nil {
-		inst_stmts := st.doc.instance_script.parse.program.body
-		js_sem.dialect_visit_extra_stmts(ctx, inst_stmts)
-		_scan_store_subs_in_stmts(st, ctx, inst_stmts, in_template = false)
+	if st.doc.instance_script != nil {
+		if st.doc.instance_script.generics != nil {
+			js_sem.dialect_visit_extra_params(ctx, nil, st.doc.instance_script.generics)
+		}
+		if st.doc.instance_script.parsed && st.doc.instance_script.parse.program != nil {
+			inst_stmts := st.doc.instance_script.parse.program.body
+			js_sem.dialect_visit_extra_stmts(ctx, inst_stmts)
+			_scan_store_subs_in_stmts(st, ctx, inst_stmts, in_template = false)
+		}
 	}
 
 	// Push Template Root Scope (child of Instance Scope).
 	st.template_scope = js_sem.dialect_push_scope(ctx, prog.id, {.Template_Scope, .Strict_Mode})
-	_walk_template_fragment(st, ctx, st.doc.children, parent_allows_at_const = false)
+	_walk_template_fragment(st, ctx, st.doc.children, parent_allows_at_const = false, depth = 0)
 	js_sem.dialect_pop_scope(ctx)
 
 	js_sem.dialect_pop_scope(ctx)
@@ -505,18 +514,30 @@ _walk_template_fragment :: proc(
 	ctx: ^js_sem.Dialect_Ctx,
 	nodes: []Node,
 	parent_allows_at_const: bool,
+	depth: u32,
 ) {
-	if len(nodes) == 0 || st.oom_hit {
+	if len(nodes) == 0 || st.oom_hit || depth > MAX_HARD_DEPTH {
 		return
+	}
+
+	frag_shadow_mark := len(st.tpl_dollar_shadows)
+	defer {
+		if !st.oom_hit && frag_shadow_mark <= len(st.tpl_dollar_shadows) {
+			resize(&st.tpl_dollar_shadows, frag_shadow_mark)
+		}
 	}
 
 	// Pass 1: Hoist `{#snippet name(...)}` names in the enclosing fragment scope
 	// and validate legacy `{@const}` direct-parent placement.
 	for node in nodes {
+		if st.oom_hit {
+			return
+		}
 		#partial switch n in node {
 		case ^Snippet_Block:
 			if n != nil && len(n.name) > 0 {
 				_ = js_sem.dialect_declare_synthetic_symbol(ctx, n.name, n.name_span, {.Function})
+				_push_tpl_dollar_shadow(st, n.name)
 			}
 		case ^Const_Tag:
 			if n != nil && n.is_legacy_at_const && !parent_allows_at_const {
@@ -536,7 +557,7 @@ _walk_template_fragment :: proc(
 		if st.oom_hit {
 			return
 		}
-		_walk_template_node(st, ctx, node)
+		_walk_template_node(st, ctx, node, depth)
 	}
 }
 
@@ -545,8 +566,9 @@ _walk_template_node :: proc(
 	st: ^_Svelte_Hook_State,
 	ctx: ^js_sem.Dialect_Ctx,
 	node: Node,
+	depth: u32,
 ) {
-	if node == nil || st.oom_hit {
+	if node == nil || st.oom_hit || depth > MAX_HARD_DEPTH {
 		return
 	}
 
@@ -559,20 +581,28 @@ _walk_template_node :: proc(
 		if len(n.tag_name) >= 2 && n.tag_name[0] == '$' && n.tag_name[1] != '$' {
 			root_name := _member_root_ident(n.tag_name)
 			if len(root_name) >= 2 && !is_rune_root_ident(root_name) {
-				_record_store_sub_ref(st, ctx, root_name[1:], n.open_name_span, st.prog_id, {.Read}, in_template = true)
+				if _is_tpl_dollar_shadowed(st, root_name) {
+					_ = js_sem.dialect_record_extra_ident_ref(ctx, root_name, st.prog_id, {.Read})
+				} else {
+					_record_store_sub_ref(st, ctx, root_name[1:], n.open_name_span, st.prog_id, {.Read}, in_template = true)
+				}
 			}
 		}
 		_visit_template_attrs(st, ctx, n.attrs)
 		has_let := _attrs_have_let_directive(n.attrs)
 		if has_let || _fragment_has_local_decls(n.children) {
+			let_mark := len(st.tpl_dollar_shadows)
 			_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope, .Strict_Mode})
 			if has_let {
-				_declare_let_directives(ctx, n.attrs)
+				_declare_let_directives(st, ctx, n.attrs)
 			}
-			_walk_template_fragment(st, ctx, n.children, parent_allows_at_const = false)
+			_walk_template_fragment(st, ctx, n.children, parent_allows_at_const = false, depth = depth + 1)
 			js_sem.dialect_pop_scope(ctx)
+			if !st.oom_hit && let_mark <= len(st.tpl_dollar_shadows) {
+				resize(&st.tpl_dollar_shadows, let_mark)
+			}
 		} else {
-			_walk_template_fragment(st, ctx, n.children, parent_allows_at_const = false)
+			_walk_template_fragment(st, ctx, n.children, parent_allows_at_const = false, depth = depth + 1)
 		}
 
 	case ^Component:
@@ -582,7 +612,8 @@ _walk_template_node :: proc(
 		// Record reference to component root identifier (`<MyComp />`, `<UI.Card />`, `<$StoreComp />`).
 		root_name := n.name_parts[0] if len(n.name_parts) > 0 else n.name
 		if len(root_name) > 0 {
-			if n.is_store || (len(root_name) >= 2 && root_name[0] == '$' && root_name[1] != '$') {
+			if (n.is_store || (len(root_name) >= 2 && root_name[0] == '$' && root_name[1] != '$')) &&
+			   !_is_tpl_dollar_shadowed(st, root_name) {
 				_record_store_sub_ref(st, ctx, root_name[1:], n.open_name_span, st.prog_id, {.Read}, in_template = true)
 			} else {
 				_ = js_sem.dialect_record_extra_ident_ref(ctx, root_name, st.prog_id, {.Read})
@@ -591,12 +622,16 @@ _walk_template_node :: proc(
 		_visit_template_attrs(st, ctx, n.attrs)
 		has_let := _attrs_have_let_directive(n.attrs)
 		if len(n.children) > 0 || has_let {
+			let_mark := len(st.tpl_dollar_shadows)
 			_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope, .Strict_Mode})
 			if has_let {
-				_declare_let_directives(ctx, n.attrs)
+				_declare_let_directives(st, ctx, n.attrs)
 			}
-			_walk_template_fragment(st, ctx, n.children, parent_allows_at_const = true)
+			_walk_template_fragment(st, ctx, n.children, parent_allows_at_const = true, depth = depth + 1)
 			js_sem.dialect_pop_scope(ctx)
+			if !st.oom_hit && let_mark <= len(st.tpl_dollar_shadows) {
+				resize(&st.tpl_dollar_shadows, let_mark)
+			}
 		}
 
 	case ^Svelte_Element:
@@ -610,12 +645,16 @@ _walk_template_node :: proc(
 		allows_at_const := n.element_kind == .Boundary || n.element_kind == .Fragment ||
 		                   n.element_kind == .Component || n.element_kind == .Element
 		if len(n.children) > 0 || has_let {
+			let_mark := len(st.tpl_dollar_shadows)
 			_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope, .Strict_Mode})
 			if has_let {
-				_declare_let_directives(ctx, n.attrs)
+				_declare_let_directives(st, ctx, n.attrs)
 			}
-			_walk_template_fragment(st, ctx, n.children, parent_allows_at_const = allows_at_const)
+			_walk_template_fragment(st, ctx, n.children, parent_allows_at_const = allows_at_const, depth = depth + 1)
 			js_sem.dialect_pop_scope(ctx)
+			if !st.oom_hit && let_mark <= len(st.tpl_dollar_shadows) {
+				resize(&st.tpl_dollar_shadows, let_mark)
+			}
 		}
 
 	case ^Slot_Element:
@@ -625,12 +664,16 @@ _walk_template_node :: proc(
 		_visit_template_attrs(st, ctx, n.attrs)
 		has_let := _attrs_have_let_directive(n.attrs)
 		if len(n.children) > 0 || has_let {
+			let_mark := len(st.tpl_dollar_shadows)
 			_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope, .Strict_Mode})
 			if has_let {
-				_declare_let_directives(ctx, n.attrs)
+				_declare_let_directives(st, ctx, n.attrs)
 			}
-			_walk_template_fragment(st, ctx, n.children, parent_allows_at_const = false)
+			_walk_template_fragment(st, ctx, n.children, parent_allows_at_const = false, depth = depth + 1)
 			js_sem.dialect_pop_scope(ctx)
+			if !st.oom_hit && let_mark <= len(st.tpl_dollar_shadows) {
+				resize(&st.tpl_dollar_shadows, let_mark)
+			}
 		}
 
 	case ^Expression_Tag:
@@ -656,7 +699,8 @@ _walk_template_node :: proc(
 	case ^Debug_Tag:
 		if n != nil {
 			for id in n.identifiers {
-				if len(id.name) >= 2 && id.name[0] == '$' && id.name[1] != '$' && !is_rune_root_ident(id.name) {
+				if len(id.name) >= 2 && id.name[0] == '$' && id.name[1] != '$' &&
+				   !is_rune_root_ident(id.name) && !_is_tpl_dollar_shadowed(st, id.name) {
 					_record_store_sub_ref(st, ctx, id.name[1:], id.span, st.prog_id, {.Read}, in_template = true)
 				} else if len(id.name) > 0 {
 					_ = js_sem.dialect_record_extra_ident_ref(ctx, id.name, st.prog_id, {.Read})
@@ -669,6 +713,11 @@ _walk_template_node :: proc(
 			stmts := [1]js_ast.Stmt{n.decl}
 			js_sem.dialect_visit_extra_stmts(ctx, stmts[:])
 			_scan_store_subs_in_stmts(st, ctx, stmts[:], in_template = true)
+			for d in n.decl.declarations {
+				if d != nil {
+					_push_tpl_dollar_shadow_from_pattern(st, d.binding)
+				}
+			}
 		}
 
 	case ^Let_Tag:
@@ -676,6 +725,11 @@ _walk_template_node :: proc(
 			stmts := [1]js_ast.Stmt{n.decl}
 			js_sem.dialect_visit_extra_stmts(ctx, stmts[:])
 			_scan_store_subs_in_stmts(st, ctx, stmts[:], in_template = true)
+			for d in n.decl.declarations {
+				if d != nil {
+					_push_tpl_dollar_shadow_from_pattern(st, d.binding)
+				}
+			}
 		}
 
 	case ^If_Block:
@@ -686,12 +740,12 @@ _walk_template_node :: proc(
 			_visit_template_expr(st, ctx, n.test)
 		}
 		_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope, .Strict_Mode})
-		_walk_template_fragment(st, ctx, n.consequent, parent_allows_at_const = true)
+		_walk_template_fragment(st, ctx, n.consequent, parent_allows_at_const = true, depth = depth + 1)
 		js_sem.dialect_pop_scope(ctx)
 
 		if len(n.alternate) > 0 {
 			_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope, .Strict_Mode})
-			_walk_template_fragment(st, ctx, n.alternate, parent_allows_at_const = true)
+			_walk_template_fragment(st, ctx, n.alternate, parent_allows_at_const = true, depth = depth + 1)
 			js_sem.dialect_pop_scope(ctx)
 		}
 
@@ -704,24 +758,30 @@ _walk_template_node :: proc(
 			_visit_template_expr(st, ctx, n.expr)
 		}
 		// Loop body scope holds item binding, optional index, and key expression.
+		each_mark := len(st.tpl_dollar_shadows)
 		_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope, .Strict_Mode})
 		if n.has_binding && n.binding != nil {
 			js_sem.dialect_visit_extra_binding_pattern(ctx, n.binding, {.Block_Scoped_Variable}, n.binding_type)
 			_scan_store_subs_in_binding_pattern(st, ctx, n.binding, in_template = true)
+			_push_tpl_dollar_shadow_from_pattern(st, n.binding)
 		}
 		if n.has_index && len(n.index_name) > 0 {
 			_ = js_sem.dialect_declare_synthetic_symbol(ctx, n.index_name, n.index_span, {.Block_Scoped_Variable})
+			_push_tpl_dollar_shadow(st, n.index_name)
 		}
 		if n.has_key && n.key_expr != nil {
 			_visit_template_expr(st, ctx, n.key_expr)
 		}
-		_walk_template_fragment(st, ctx, n.body, parent_allows_at_const = true)
+		_walk_template_fragment(st, ctx, n.body, parent_allows_at_const = true, depth = depth + 1)
 		js_sem.dialect_pop_scope(ctx)
+		if !st.oom_hit && each_mark <= len(st.tpl_dollar_shadows) {
+			resize(&st.tpl_dollar_shadows, each_mark)
+		}
 
 		// Fallback (`{:else}`) has its own isolated scope without loop bindings.
 		if len(n.fallback) > 0 {
 			_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope, .Strict_Mode})
-			_walk_template_fragment(st, ctx, n.fallback, parent_allows_at_const = true)
+			_walk_template_fragment(st, ctx, n.fallback, parent_allows_at_const = true, depth = depth + 1)
 			js_sem.dialect_pop_scope(ctx)
 		}
 
@@ -734,26 +794,36 @@ _walk_template_node :: proc(
 		}
 		if len(n.pending) > 0 {
 			_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope, .Strict_Mode})
-			_walk_template_fragment(st, ctx, n.pending, parent_allows_at_const = true)
+			_walk_template_fragment(st, ctx, n.pending, parent_allows_at_const = true, depth = depth + 1)
 			js_sem.dialect_pop_scope(ctx)
 		}
 		if n.has_then || len(n.then_body) > 0 || n.value_pattern != nil {
+			then_mark := len(st.tpl_dollar_shadows)
 			_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope, .Strict_Mode})
 			if n.value_pattern != nil {
 				js_sem.dialect_visit_extra_binding_pattern(ctx, n.value_pattern, {.Block_Scoped_Variable}, n.value_type)
 				_scan_store_subs_in_binding_pattern(st, ctx, n.value_pattern, in_template = true)
+				_push_tpl_dollar_shadow_from_pattern(st, n.value_pattern)
 			}
-			_walk_template_fragment(st, ctx, n.then_body, parent_allows_at_const = true)
+			_walk_template_fragment(st, ctx, n.then_body, parent_allows_at_const = true, depth = depth + 1)
 			js_sem.dialect_pop_scope(ctx)
+			if !st.oom_hit && then_mark <= len(st.tpl_dollar_shadows) {
+				resize(&st.tpl_dollar_shadows, then_mark)
+			}
 		}
 		if n.has_catch || len(n.catch_body) > 0 || n.error_pattern != nil {
+			catch_mark := len(st.tpl_dollar_shadows)
 			_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope, .Strict_Mode})
 			if n.error_pattern != nil {
 				js_sem.dialect_visit_extra_binding_pattern(ctx, n.error_pattern, {.Block_Scoped_Variable}, n.error_type)
 				_scan_store_subs_in_binding_pattern(st, ctx, n.error_pattern, in_template = true)
+				_push_tpl_dollar_shadow_from_pattern(st, n.error_pattern)
 			}
-			_walk_template_fragment(st, ctx, n.catch_body, parent_allows_at_const = true)
+			_walk_template_fragment(st, ctx, n.catch_body, parent_allows_at_const = true, depth = depth + 1)
 			js_sem.dialect_pop_scope(ctx)
+			if !st.oom_hit && catch_mark <= len(st.tpl_dollar_shadows) {
+				resize(&st.tpl_dollar_shadows, catch_mark)
+			}
 		}
 
 	case ^Key_Block:
@@ -764,7 +834,7 @@ _walk_template_node :: proc(
 			_visit_template_expr(st, ctx, n.expr)
 		}
 		_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope, .Strict_Mode})
-		_walk_template_fragment(st, ctx, n.body, parent_allows_at_const = true)
+		_walk_template_fragment(st, ctx, n.body, parent_allows_at_const = true, depth = depth + 1)
 		js_sem.dialect_pop_scope(ctx)
 
 	case ^Snippet_Block:
@@ -772,17 +842,33 @@ _walk_template_node :: proc(
 			return
 		}
 		// Snippet name was hoisted in Pass 1; params & type_params live in the snippet body scope.
+		snip_mark := len(st.tpl_dollar_shadows)
 		_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Function, .Template_Scope, .Strict_Mode})
 		js_sem.dialect_visit_extra_params(ctx, n.params, n.type_params)
 		if n.params != nil {
 			for param in n.params.items {
-				if param != nil && param.initializer != nil {
-					_scan_store_subs_in_expr(st, ctx, param.initializer, in_template = true)
+				if param != nil {
+					if param.pattern != nil {
+						_scan_store_subs_in_binding_pattern(st, ctx, param.pattern, in_template = true)
+					}
+					if param.initializer != nil {
+						_scan_store_subs_in_expr(st, ctx, param.initializer, in_template = true)
+					}
+					if param.pattern != nil {
+						_push_tpl_dollar_shadow_from_pattern(st, param.pattern)
+					}
 				}
 			}
+			if n.params.rest != nil && n.params.rest.rest != nil {
+				_scan_store_subs_in_binding_pattern(st, ctx, n.params.rest.rest.argument, in_template = true)
+				_push_tpl_dollar_shadow_from_pattern(st, n.params.rest.rest.argument)
+			}
 		}
-		_walk_template_fragment(st, ctx, n.body, parent_allows_at_const = true)
+		_walk_template_fragment(st, ctx, n.body, parent_allows_at_const = true, depth = depth + 1)
 		js_sem.dialect_pop_scope(ctx)
+		if !st.oom_hit && snip_mark <= len(st.tpl_dollar_shadows) {
+			resize(&st.tpl_dollar_shadows, snip_mark)
+		}
 	}
 }
 
@@ -866,7 +952,8 @@ _visit_template_directive :: proc(
 		} else if d.expr != nil {
 			// Direct identifier `bind:value={x}` or `bind:value={$store}` is a read+write binding.
 			if ident, is_id := d.expr.(^js_ast.Ident_Ref); is_id && ident != nil {
-				if len(ident.name) >= 2 && ident.name[0] == '$' && ident.name[1] != '$' && !is_rune_root_ident(ident.name) {
+				if len(ident.name) >= 2 && ident.name[0] == '$' && ident.name[1] != '$' &&
+				   !is_rune_root_ident(ident.name) && !_is_tpl_dollar_shadowed(st, ident.name) {
 					_record_store_sub_ref(st, ctx, ident.name[1:], ident.span, ident.id, {.Read, .Write}, in_template = true)
 				} else {
 					ident.reference_id = js_sem.dialect_record_extra_ident_ref(ctx, ident.name, ident.id, {.Read, .Write})
@@ -936,7 +1023,8 @@ _record_directive_ident :: proc(
 	span: sp.Span,
 	flags: syntax.Reference_Flags,
 ) {
-	if len(name) >= 2 && name[0] == '$' && name[1] != '$' && !is_rune_root_ident(name) {
+	if len(name) >= 2 && name[0] == '$' && name[1] != '$' &&
+	   !is_rune_root_ident(name) && !_is_tpl_dollar_shadowed(st, name) {
 		_record_store_sub_ref(st, ctx, name[1:], span, st.prog_id, flags, in_template = true)
 	} else if len(name) > 0 {
 		_ = js_sem.dialect_record_extra_ident_ref(ctx, name, st.prog_id, flags)
@@ -969,8 +1057,11 @@ _fragment_has_local_decls :: proc "contextless" (nodes: []Node) -> bool {
 }
 
 @(private = "file")
-_declare_let_directives :: proc(ctx: ^js_sem.Dialect_Ctx, attrs: []Attr_Item) {
+_declare_let_directives :: proc(st: ^_Svelte_Hook_State, ctx: ^js_sem.Dialect_Ctx, attrs: []Attr_Item) {
 	for item in attrs {
+		if st.oom_hit {
+			return
+		}
 		d, ok := item.(^Directive)
 		if !ok || d == nil || d.kind != .Let {
 			continue
@@ -978,9 +1069,10 @@ _declare_let_directives :: proc(ctx: ^js_sem.Dialect_Ctx, attrs: []Attr_Item) {
 		if d.is_shorthand || d.expr == nil {
 			if len(d.name) > 0 {
 				_ = js_sem.dialect_declare_synthetic_symbol(ctx, d.name, d.name_span, {.Block_Scoped_Variable})
+				_push_tpl_dollar_shadow(st, d.name)
 			}
 		} else {
-			_declare_let_expr_bindings(ctx, d.expr)
+			_declare_let_expr_bindings(st, ctx, d.expr, depth = 0)
 		}
 	}
 }
@@ -988,23 +1080,30 @@ _declare_let_directives :: proc(ctx: ^js_sem.Dialect_Ctx, attrs: []Attr_Item) {
 // Extract binding identifiers from a `let:prop={...}` expression (parsed as JS Expr:
 // `Ident_Ref`, `Object_Expr`, `Array_Expr`, `Assignment_Expr`, `Spread_Element`).
 @(private = "file")
-_declare_let_expr_bindings :: proc(ctx: ^js_sem.Dialect_Ctx, expr: js_ast.Expr) {
-	if expr == nil {
+_declare_let_expr_bindings :: proc(
+	st: ^_Svelte_Hook_State,
+	ctx: ^js_sem.Dialect_Ctx,
+	expr: js_ast.Expr,
+	depth: u32 = 0,
+) {
+	if expr == nil || st.oom_hit || depth > MAX_HARD_DEPTH {
 		return
 	}
 	#partial switch e in expr {
 	case ^js_ast.Ident_Ref:
 		if e != nil && len(e.name) > 0 {
 			_ = js_sem.dialect_declare_synthetic_symbol(ctx, e.name, e.span, {.Block_Scoped_Variable})
+			_push_tpl_dollar_shadow(st, e.name)
 		}
 	case ^js_ast.Paren_Expr:
 		if e != nil {
-			_declare_let_expr_bindings(ctx, e.expression)
+			_declare_let_expr_bindings(st, ctx, e.expression, depth + 1)
 		}
 	case ^js_ast.Assignment_Expr:
 		if e != nil {
 			if id, is_id := e.left.(^js_ast.Ident_Ref); is_id && id != nil && len(id.name) > 0 {
 				_ = js_sem.dialect_declare_synthetic_symbol(ctx, id.name, id.span, {.Block_Scoped_Variable})
+				_push_tpl_dollar_shadow(st, id.name)
 			}
 		}
 	case ^js_ast.Object_Expr:
@@ -1013,11 +1112,11 @@ _declare_let_expr_bindings :: proc(ctx: ^js_sem.Dialect_Ctx, expr: js_ast.Expr) 
 				#partial switch p in prop {
 				case ^js_ast.Object_Property:
 					if p != nil {
-						_declare_let_expr_bindings(ctx, p.value)
+						_declare_let_expr_bindings(st, ctx, p.value, depth + 1)
 					}
 				case ^js_ast.Spread_Element:
 					if p != nil {
-						_declare_let_expr_bindings(ctx, p.argument)
+						_declare_let_expr_bindings(st, ctx, p.argument, depth + 1)
 					}
 				}
 			}
@@ -1027,10 +1126,10 @@ _declare_let_expr_bindings :: proc(ctx: ^js_sem.Dialect_Ctx, expr: js_ast.Expr) 
 			for elem in e.elements {
 				#partial switch el in elem {
 				case js_ast.Expr:
-					_declare_let_expr_bindings(ctx, el)
+					_declare_let_expr_bindings(st, ctx, el, depth + 1)
 				case ^js_ast.Spread_Element:
 					if el != nil {
-						_declare_let_expr_bindings(ctx, el.argument)
+						_declare_let_expr_bindings(st, ctx, el.argument, depth + 1)
 					}
 				}
 			}
@@ -1078,39 +1177,131 @@ _record_store_sub_ref :: proc(
 }
 
 @(private = "file")
-_push_dollar_shadow_from_pattern :: proc(sc: ^_Store_Scan_Ctx, pat: js_ast.Binding_Pattern) {
-	if pat == nil {
+_push_tpl_dollar_shadow :: proc(st: ^_Svelte_Hook_State, name: string) {
+	if st.oom_hit || len(name) < 2 || name[0] != '$' || name[1] == '$' {
+		return
+	}
+	if _, err := append(&st.tpl_dollar_shadows, name); err != .None {
+		st.oom_hit = true
+		st.has_errors = true
+	}
+}
+
+@(private = "file")
+_push_tpl_dollar_shadow_from_pattern :: proc(
+	st: ^_Svelte_Hook_State,
+	pat: js_ast.Binding_Pattern,
+	depth: u32 = 0,
+) {
+	if pat == nil || st.oom_hit || depth > MAX_HARD_DEPTH {
 		return
 	}
 	#partial switch p in pat {
 	case ^js_ast.Binding_Ident:
-		if p != nil && len(p.name) >= 2 && p.name[0] == '$' && p.name[1] != '$' {
-			_, _ = append(&sc.shadow_names, p.name)
+		if p != nil {
+			_push_tpl_dollar_shadow(st, p.name)
 		}
 	case ^js_ast.Assignment_Pattern:
 		if p != nil {
-			_push_dollar_shadow_from_pattern(sc, p.left)
+			_push_tpl_dollar_shadow_from_pattern(st, p.left, depth + 1)
 		}
 	case ^js_ast.Object_Pattern:
 		if p != nil {
 			for prop in p.properties {
 				if prop != nil {
-					_push_dollar_shadow_from_pattern(sc, prop.value)
+					_push_tpl_dollar_shadow_from_pattern(st, prop.value, depth + 1)
 				}
 			}
 			if p.rest != nil {
-				_push_dollar_shadow_from_pattern(sc, p.rest.argument)
+				_push_tpl_dollar_shadow_from_pattern(st, p.rest.argument, depth + 1)
 			}
 		}
 	case ^js_ast.Array_Pattern:
 		if p != nil {
 			for elem in p.elements {
 				if bp, ok := elem.(js_ast.Binding_Pattern); ok {
-					_push_dollar_shadow_from_pattern(sc, bp)
+					_push_tpl_dollar_shadow_from_pattern(st, bp, depth + 1)
 				}
 			}
 			if p.rest != nil {
-				_push_dollar_shadow_from_pattern(sc, p.rest.argument)
+				_push_tpl_dollar_shadow_from_pattern(st, p.rest.argument, depth + 1)
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_is_tpl_dollar_shadowed :: proc "contextless" (st: ^_Svelte_Hook_State, name: string) -> bool {
+	for s in st.tpl_dollar_shadows {
+		if s == name {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_store_shadow_push_name :: proc(sc: ^_Store_Scan_Ctx, name: string) {
+	if sc.st.oom_hit || len(name) < 2 || name[0] != '$' || name[1] == '$' {
+		return
+	}
+	if _, err := append(&sc.shadow_names, name); err != .None {
+		sc.st.oom_hit = true
+		sc.st.has_errors = true
+	}
+}
+
+@(private = "file", require_results)
+_store_shadow_push_mark :: proc(sc: ^_Store_Scan_Ctx) -> bool {
+	if sc.st.oom_hit {
+		return false
+	}
+	if _, err := append(&sc.shadow_marks, len(sc.shadow_names)); err != .None {
+		sc.st.oom_hit = true
+		sc.st.has_errors = true
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+_push_dollar_shadow_from_pattern :: proc(
+	sc: ^_Store_Scan_Ctx,
+	pat: js_ast.Binding_Pattern,
+	depth: u32 = 0,
+) {
+	if pat == nil || sc.st.oom_hit || depth > MAX_HARD_DEPTH {
+		return
+	}
+	#partial switch p in pat {
+	case ^js_ast.Binding_Ident:
+		if p != nil {
+			_store_shadow_push_name(sc, p.name)
+		}
+	case ^js_ast.Assignment_Pattern:
+		if p != nil {
+			_push_dollar_shadow_from_pattern(sc, p.left, depth + 1)
+		}
+	case ^js_ast.Object_Pattern:
+		if p != nil {
+			for prop in p.properties {
+				if prop != nil {
+					_push_dollar_shadow_from_pattern(sc, prop.value, depth + 1)
+				}
+			}
+			if p.rest != nil {
+				_push_dollar_shadow_from_pattern(sc, p.rest.argument, depth + 1)
+			}
+		}
+	case ^js_ast.Array_Pattern:
+		if p != nil {
+			for elem in p.elements {
+				if bp, ok := elem.(js_ast.Binding_Pattern); ok {
+					_push_dollar_shadow_from_pattern(sc, bp, depth + 1)
+				}
+			}
+			if p.rest != nil {
+				_push_dollar_shadow_from_pattern(sc, p.rest.argument, depth + 1)
 			}
 		}
 	}
@@ -1118,7 +1309,7 @@ _push_dollar_shadow_from_pattern :: proc(sc: ^_Store_Scan_Ctx, pat: js_ast.Bindi
 
 @(private = "file")
 _push_dollar_shadow_from_params :: proc(sc: ^_Store_Scan_Ctx, params: ^js_ast.Formal_Parameters) {
-	if params == nil {
+	if params == nil || sc.st.oom_hit {
 		return
 	}
 	for item in params.items {
@@ -1138,6 +1329,9 @@ _is_dollar_shadowed :: proc "contextless" (sc: ^_Store_Scan_Ctx, name: string) -
 			return true
 		}
 	}
+	if sc.in_template && sc.st != nil {
+		return _is_tpl_dollar_shadowed(sc.st, name)
+	}
 	return false
 }
 
@@ -1151,17 +1345,59 @@ _store_scan_enter :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_a
 	#partial switch n in node {
 	case ^js_ast.Function_Node:
 		if n != nil {
-			_, _ = append(&sc.shadow_marks, len(sc.shadow_names))
+			if n.kind == .Declaration && n.name != nil {
+				_store_shadow_push_name(sc, n.name.name)
+			}
+			if !_store_shadow_push_mark(sc) {
+				return .Stop
+			}
+			if n.kind != .Declaration && n.name != nil {
+				_store_shadow_push_name(sc, n.name.name)
+			}
 			_push_dollar_shadow_from_params(sc, n.params)
+		}
+	case ^js_ast.Class_Node:
+		if n != nil {
+			if n.kind == .Declaration && n.name != nil {
+				_store_shadow_push_name(sc, n.name.name)
+			}
+			if !_store_shadow_push_mark(sc) {
+				return .Stop
+			}
+			if n.kind != .Declaration && n.name != nil {
+				_store_shadow_push_name(sc, n.name.name)
+			}
 		}
 	case ^js_ast.Arrow_Function_Expr:
 		if n != nil {
-			_, _ = append(&sc.shadow_marks, len(sc.shadow_names))
+			if !_store_shadow_push_mark(sc) {
+				return .Stop
+			}
 			_push_dollar_shadow_from_params(sc, n.params)
 		}
 	case ^js_ast.Block_Stmt:
 		if n != nil {
-			_, _ = append(&sc.shadow_marks, len(sc.shadow_names))
+			if !_store_shadow_push_mark(sc) {
+				return .Stop
+			}
+		}
+	case ^js_ast.For_Stmt:
+		if n != nil {
+			if !_store_shadow_push_mark(sc) {
+				return .Stop
+			}
+		}
+	case ^js_ast.For_In_Stmt:
+		if n != nil {
+			if !_store_shadow_push_mark(sc) {
+				return .Stop
+			}
+		}
+	case ^js_ast.For_Of_Stmt:
+		if n != nil {
+			if !_store_shadow_push_mark(sc) {
+				return .Stop
+			}
 		}
 	case ^js_ast.Variable_Declarator:
 		if n != nil {
@@ -1169,7 +1405,9 @@ _store_scan_enter :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_a
 		}
 	case ^js_ast.Catch_Clause:
 		if n != nil {
-			_, _ = append(&sc.shadow_marks, len(sc.shadow_names))
+			if !_store_shadow_push_mark(sc) {
+				return .Stop
+			}
 			if n.param != nil {
 				_push_dollar_shadow_from_pattern(sc, n.param.pattern)
 			}
@@ -1203,17 +1441,27 @@ _store_scan_enter :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_a
 
 		_record_store_sub_ref(sc.st, sc.ctx, n.name[1:], n.span, n.id, flags, sc.in_template)
 	}
+	if sc.st.oom_hit {
+		return .Stop
+	}
 	return .Continue
 }
 
 @(private = "file")
 _store_scan_leave :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) {
 	sc := (^_Store_Scan_Ctx)(wctx.user_data)
-	if sc == nil {
+	if sc == nil || sc.st.oom_hit {
 		return
 	}
 	#partial switch _ in node {
-	case ^js_ast.Function_Node, ^js_ast.Arrow_Function_Expr, ^js_ast.Catch_Clause, ^js_ast.Block_Stmt:
+	case ^js_ast.Function_Node,
+	     ^js_ast.Class_Node,
+	     ^js_ast.Arrow_Function_Expr,
+	     ^js_ast.Catch_Clause,
+	     ^js_ast.Block_Stmt,
+	     ^js_ast.For_Stmt,
+	     ^js_ast.For_In_Stmt,
+	     ^js_ast.For_Of_Stmt:
 		if len(sc.shadow_marks) > 0 {
 			mark := pop(&sc.shadow_marks)
 			if mark <= len(sc.shadow_names) {

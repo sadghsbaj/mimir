@@ -93,10 +93,11 @@ match_scoped_css :: proc(
 	}
 
 	mctx := _Match_Ctx{
-		nodes            = tidx.nodes[:],
-		render_parents   = tidx.render_parents[:],
-		render_prev_sibs = tidx.render_prev_sibs[:],
-		alloc            = alloc,
+		nodes               = tidx.nodes[:],
+		render_parents      = tidx.render_parents[:],
+		render_prev_sibs    = tidx.render_prev_sibs[:],
+		render_any_prev_sib = tidx.render_any_prev_sib,
+		alloc               = alloc,
 	}
 
 	matched_count: u32 = 0
@@ -243,7 +244,7 @@ match_scoped_css :: proc(
 // =============================================================================
 
 @(private = "file")
-MAX_TEMPLATE_INDEX_DEPTH :: 512
+MAX_TEMPLATE_INDEX_DEPTH :: int(MAX_HARD_DEPTH)
 
 @(private = "file")
 MAX_CSS_RULE_INDEX_DEPTH :: 512
@@ -253,6 +254,12 @@ MAX_MATCH_DEPTH :: 64
 
 @(private = "file")
 MAX_EXPANDED_MATCH_SELECTORS :: 64
+
+@(private = "file")
+MAX_FRONTIER_SIZE :: 64
+
+@(private = "file")
+MAX_SELECTOR_MATCH_STEPS :: 16384
 
 @(private = "file")
 Match_Attr :: struct {
@@ -280,18 +287,26 @@ Match_Node :: struct {
 	has_spread:        bool,
 	in_each:           bool,
 	in_snippet:        bool,
+	any_prev_sibling:  bool,
+}
+
+@(private = "file")
+_Frontier :: struct {
+	items:      [dynamic]i32,
+	overflowed: bool,
 }
 
 @(private = "file")
 _Template_Index :: struct {
-	a:                 ^arena.Arena,
-	alloc:             mem.Allocator,
-	nodes:             [dynamic]Match_Node,
-	render_parents:    [dynamic]i32,
-	render_prev_sibs:  [dynamic]i32,
-	next_branch_group: u32,
-	each_depth:        i32,
-	oom_hit:           bool,
+	a:                   ^arena.Arena,
+	alloc:               mem.Allocator,
+	nodes:               [dynamic]Match_Node,
+	render_parents:      [dynamic]i32,
+	render_prev_sibs:    [dynamic]i32,
+	next_branch_group:   u32,
+	each_depth:          i32,
+	render_any_prev_sib: bool,
+	oom_hit:             bool,
 }
 
 // =============================================================================
@@ -327,7 +342,7 @@ _template_index_build :: proc(
 		render_prev_sibs = r_prevs,
 	}
 
-	_ = _index_node_list(idx, doc.children, -1, -1, false, false, 0, nil, 0)
+	_ = _index_node_list(idx, doc.children, -1, -1, false, false, 0, nil, false, 0)
 	return !idx.oom_hit
 }
 
@@ -341,9 +356,10 @@ _index_node_list :: proc(
 	in_snippet: bool,
 	branch_group: u32,
 	in_frontier: []i32,
+	in_overflowed: bool,
 	depth: int,
-) -> [dynamic]i32 {
-	cur := _clone_frontier_dyn(idx, in_frontier)
+) -> _Frontier {
+	cur := _clone_frontier(idx, in_frontier, in_overflowed)
 	if idx.oom_hit || depth >= MAX_TEMPLATE_INDEX_DEPTH {
 		return cur
 	}
@@ -364,7 +380,8 @@ _index_node_list :: proc(
 				parent_idx,
 				snippet_host_idx,
 				branch_group,
-				cur[:],
+				cur.items[:],
+				cur.overflowed,
 				n.lower_tag_name,
 				false,
 				in_each,
@@ -374,10 +391,9 @@ _index_node_list :: proc(
 			if idx.oom_hit {
 				return cur
 			}
-			_ = _index_node_list(idx, n.children, my_idx, snippet_host_idx, in_each, in_snippet, branch_group, nil, depth + 1)
-			clear(&cur)
-			if _, err := append(&cur, my_idx); err != nil {
-				idx.oom_hit = true
+			_ = _index_node_list(idx, n.children, my_idx, snippet_host_idx, in_each, in_snippet, branch_group, nil, false, depth + 1)
+			_reset_frontier_single(idx, &cur, my_idx)
+			if idx.oom_hit {
 				return cur
 			}
 
@@ -392,7 +408,8 @@ _index_node_list :: proc(
 					parent_idx,
 					snippet_host_idx,
 					branch_group,
-					cur[:],
+					cur.items[:],
+					cur.overflowed,
 					"",
 					true,
 					in_each,
@@ -402,32 +419,31 @@ _index_node_list :: proc(
 				if idx.oom_hit {
 					return cur
 				}
-				_ = _index_node_list(idx, n.children, my_idx, snippet_host_idx, in_each, in_snippet, branch_group, nil, depth + 1)
-				clear(&cur)
-				if _, err := append(&cur, my_idx); err != nil {
-					idx.oom_hit = true
+				_ = _index_node_list(idx, n.children, my_idx, snippet_host_idx, in_each, in_snippet, branch_group, nil, false, depth + 1)
+				_reset_frontier_single(idx, &cur, my_idx)
+				if idx.oom_hit {
 					return cur
 				}
 			} else if n.element_kind == .Fragment || n.element_kind == .Boundary {
-				cur = _index_node_list(idx, n.children, parent_idx, snippet_host_idx, in_each, in_snippet, branch_group, cur[:], depth + 1)
+				cur = _index_node_list(idx, n.children, parent_idx, snippet_host_idx, in_each, in_snippet, branch_group, cur.items[:], cur.overflowed, depth + 1)
 			} else if n.element_kind == .Head {
-				_ = _index_node_list(idx, n.children, -1, -1, false, false, 0, nil, depth + 1)
+				_ = _index_node_list(idx, n.children, -1, -1, false, false, 0, nil, false, depth + 1)
 			} else if len(n.children) > 0 {
 				child_parent := parent_idx if (n.element_kind == .Component || n.element_kind == .Self) else i32(-1)
-				_ = _index_node_list(idx, n.children, child_parent, snippet_host_idx, in_each, in_snippet, branch_group, nil, depth + 1)
+				_ = _index_node_list(idx, n.children, child_parent, snippet_host_idx, in_each, in_snippet, branch_group, nil, false, depth + 1)
 			}
 
 		case ^Component:
 			// Opaque boundary: component itself never matches local scoped selectors.
 			// Children passed to the component still belong to this template and are indexed.
 			if n != nil && len(n.children) > 0 {
-				_ = _index_node_list(idx, n.children, parent_idx, snippet_host_idx, in_each, in_snippet, branch_group, nil, depth + 1)
+				_ = _index_node_list(idx, n.children, parent_idx, snippet_host_idx, in_each, in_snippet, branch_group, nil, false, depth + 1)
 			}
 
 		case ^Slot_Element:
 			// Opaque boundary: `<slot>` itself never matches; fallback children are indexed.
 			if n != nil && len(n.children) > 0 {
-				_ = _index_node_list(idx, n.children, parent_idx, snippet_host_idx, in_each, in_snippet, branch_group, nil, depth + 1)
+				_ = _index_node_list(idx, n.children, parent_idx, snippet_host_idx, in_each, in_snippet, branch_group, nil, false, depth + 1)
 			}
 
 		case ^Render_Tag:
@@ -435,9 +451,13 @@ _index_node_list :: proc(
 			if parent_idx >= 0 {
 				_append_unique_i32(idx, &idx.render_parents, parent_idx)
 			}
-			for prev in cur {
-				if prev >= 0 {
-					_append_unique_i32(idx, &idx.render_prev_sibs, prev)
+			if cur.overflowed {
+				idx.render_any_prev_sib = true
+			} else {
+				for prev in cur.items {
+					if prev >= 0 {
+						_append_unique_i32(idx, &idx.render_prev_sibs, prev)
+					}
 				}
 			}
 
@@ -447,14 +467,14 @@ _index_node_list :: proc(
 			}
 			idx.next_branch_group += 1
 			cons_group := idx.next_branch_group
-			out_cons := _index_node_list(idx, n.consequent, parent_idx, snippet_host_idx, in_each, in_snippet, cons_group, cur[:], depth + 1)
+			out_cons := _index_node_list(idx, n.consequent, parent_idx, snippet_host_idx, in_each, in_snippet, cons_group, cur.items[:], cur.overflowed, depth + 1)
 			if n.has_else {
 				idx.next_branch_group += 1
 				alt_group := idx.next_branch_group
-				out_alt := _index_node_list(idx, n.alternate, parent_idx, snippet_host_idx, in_each, in_snippet, alt_group, cur[:], depth + 1)
-				cur = _union_frontiers(idx, out_cons[:], out_alt[:])
+				out_alt := _index_node_list(idx, n.alternate, parent_idx, snippet_host_idx, in_each, in_snippet, alt_group, cur.items[:], cur.overflowed, depth + 1)
+				cur = _union_frontiers(idx, out_cons, out_alt)
 			} else {
-				cur = _union_frontiers(idx, out_cons[:], cur[:])
+				cur = _union_frontiers(idx, out_cons, cur)
 			}
 
 		case ^Each_Block:
@@ -464,75 +484,89 @@ _index_node_list :: proc(
 			idx.each_depth += 1
 			sentinel := -1 - idx.each_depth
 			body_start := len(idx.nodes)
-			entry := _clone_frontier_dyn(idx, cur[:])
-			_append_unique_i32(idx, &entry, sentinel)
+			entry := _clone_frontier(idx, cur.items[:], cur.overflowed)
+			if !entry.overflowed {
+				_append_frontier_unique(idx, &entry, sentinel)
+			}
 
 			idx.next_branch_group += 1
 			body_group := idx.next_branch_group
-			out_body := _index_node_list(idx, n.body, parent_idx, snippet_host_idx, true, in_snippet, body_group, entry[:], depth + 1)
+			out_body := _index_node_list(idx, n.body, parent_idx, snippet_host_idx, true, in_snippet, body_group, entry.items[:], entry.overflowed, depth + 1)
 			idx.each_depth -= 1
 
 			// Patch self-sibling wrap-around edges from the end of one iteration to the start of the next.
-			loop_tails, lt_err := make([dynamic]i32, 0, len(out_body), idx.alloc)
-			if lt_err != nil {
-				idx.oom_hit = true
-				return cur
-			}
-			for elem in out_body {
-				if elem >= i32(body_start) {
-					_append_unique_i32(idx, &loop_tails, elem)
+			if out_body.overflowed {
+				_patch_each_sentinel(idx, body_start, sentinel, nil, true)
+			} else {
+				loop_tails, lt_err := make([dynamic]i32, 0, len(out_body.items), idx.alloc)
+				if lt_err != nil {
+					idx.oom_hit = true
+					return cur
+				}
+				for elem in out_body.items {
+					if elem >= i32(body_start) {
+						_append_unique_i32(idx, &loop_tails, elem)
+					}
+				}
+				if !idx.oom_hit {
+					_patch_each_sentinel(idx, body_start, sentinel, loop_tails[:], false)
 				}
 			}
-			if !idx.oom_hit {
-				_patch_each_sentinel(idx, body_start, sentinel, loop_tails[:])
-			}
 
-			out_clean, oc_err := make([dynamic]i32, 0, len(out_body), idx.alloc)
-			if oc_err != nil {
-				idx.oom_hit = true
-				return cur
-			}
-			for elem in out_body {
-				if elem != sentinel {
-					_append_unique_i32(idx, &out_clean, elem)
+			out_clean: _Frontier
+			if out_body.overflowed {
+				out_clean.overflowed = true
+			} else {
+				oc, oc_err := make([dynamic]i32, 0, len(out_body.items), idx.alloc)
+				if oc_err != nil {
+					idx.oom_hit = true
+					return cur
+				}
+				out_clean.items = oc
+				for elem in out_body.items {
+					if elem != sentinel {
+						_append_frontier_unique(idx, &out_clean, elem)
+					}
 				}
 			}
 
 			if n.has_fallback {
 				idx.next_branch_group += 1
 				fb_group := idx.next_branch_group
-				out_fb := _index_node_list(idx, n.fallback, parent_idx, snippet_host_idx, in_each, in_snippet, fb_group, cur[:], depth + 1)
-				cur = _union_frontiers(idx, out_clean[:], out_fb[:])
+				out_fb := _index_node_list(idx, n.fallback, parent_idx, snippet_host_idx, in_each, in_snippet, fb_group, cur.items[:], cur.overflowed, depth + 1)
+				cur = _union_frontiers(idx, out_clean, out_fb)
 			} else {
-				cur = _union_frontiers(idx, out_clean[:], cur[:])
+				cur = _union_frontiers(idx, out_clean, cur)
 			}
 
 		case ^Await_Block:
 			if n == nil {
 				continue
 			}
-			merged, m_err := make([dynamic]i32, 0, len(cur) + 2, idx.alloc)
+			merged: _Frontier
+			m_items, m_err := make([dynamic]i32, 0, min(len(cur.items) + 2, MAX_FRONTIER_SIZE), idx.alloc)
 			if m_err != nil {
 				idx.oom_hit = true
 				return cur
 			}
+			merged.items = m_items
 			if n.has_pending {
 				idx.next_branch_group += 1
-				out_p := _index_node_list(idx, n.pending, parent_idx, snippet_host_idx, in_each, in_snippet, idx.next_branch_group, cur[:], depth + 1)
-				merged = _union_frontiers(idx, merged[:], out_p[:])
+				out_p := _index_node_list(idx, n.pending, parent_idx, snippet_host_idx, in_each, in_snippet, idx.next_branch_group, cur.items[:], cur.overflowed, depth + 1)
+				merged = _union_frontiers(idx, merged, out_p)
 			}
 			if n.has_then {
 				idx.next_branch_group += 1
-				out_t := _index_node_list(idx, n.then_body, parent_idx, snippet_host_idx, in_each, in_snippet, idx.next_branch_group, cur[:], depth + 1)
-				merged = _union_frontiers(idx, merged[:], out_t[:])
+				out_t := _index_node_list(idx, n.then_body, parent_idx, snippet_host_idx, in_each, in_snippet, idx.next_branch_group, cur.items[:], cur.overflowed, depth + 1)
+				merged = _union_frontiers(idx, merged, out_t)
 			}
 			if n.has_catch {
 				idx.next_branch_group += 1
-				out_c := _index_node_list(idx, n.catch_body, parent_idx, snippet_host_idx, in_each, in_snippet, idx.next_branch_group, cur[:], depth + 1)
-				merged = _union_frontiers(idx, merged[:], out_c[:])
+				out_c := _index_node_list(idx, n.catch_body, parent_idx, snippet_host_idx, in_each, in_snippet, idx.next_branch_group, cur.items[:], cur.overflowed, depth + 1)
+				merged = _union_frontiers(idx, merged, out_c)
 			}
 			if !(n.has_pending && n.has_then && n.has_catch) {
-				merged = _union_frontiers(idx, merged[:], cur[:])
+				merged = _union_frontiers(idx, merged, cur)
 			}
 			cur = merged
 
@@ -540,7 +574,7 @@ _index_node_list :: proc(
 			if n == nil {
 				continue
 			}
-			cur = _index_node_list(idx, n.body, parent_idx, snippet_host_idx, in_each, in_snippet, branch_group, cur[:], depth + 1)
+			cur = _index_node_list(idx, n.body, parent_idx, snippet_host_idx, in_each, in_snippet, branch_group, cur.items[:], cur.overflowed, depth + 1)
 
 		case ^Snippet_Block:
 			// Snippets render at `{@render}` call sites, not at their definition site.
@@ -548,7 +582,7 @@ _index_node_list :: proc(
 				continue
 			}
 			host := parent_idx if parent_idx >= 0 else snippet_host_idx
-			_ = _index_node_list(idx, n.body, -1, host, false, true, 0, nil, depth + 1)
+			_ = _index_node_list(idx, n.body, -1, host, false, true, 0, nil, false, depth + 1)
 		}
 	}
 
@@ -563,6 +597,7 @@ _append_match_node :: proc(
 	snippet_host_idx: i32,
 	branch_group: u32,
 	prev_frontier: []i32,
+	any_prev_sibling: bool,
 	tag_lower: string,
 	is_dynamic_tag: bool,
 	in_each: bool,
@@ -570,7 +605,7 @@ _append_match_node :: proc(
 	attrs: []Attr_Item,
 ) -> i32 {
 	prev_slice: []i32
-	if len(prev_frontier) > 0 {
+	if !any_prev_sibling && len(prev_frontier) > 0 {
 		sl, err := arena.alloc_slice_clone(idx.a, prev_frontier)
 		if err != nil {
 			idx.oom_hit = true
@@ -589,6 +624,7 @@ _append_match_node :: proc(
 		is_dynamic_tag   = is_dynamic_tag,
 		in_each          = in_each,
 		in_snippet       = in_snippet,
+		any_prev_sibling = any_prev_sibling,
 	}
 
 	_populate_match_node_attrs(idx, &mnode, attrs)
@@ -773,17 +809,57 @@ _split_ascii_ws_classes :: proc(idx: ^_Template_Index, s: string, out: ^[dynamic
 	}
 }
 
+// Clone an already-unique sibling frontier slice in O(min(len(src), MAX_FRONTIER_SIZE)) without dedup scanning.
 @(private = "file", require_results)
-_clone_frontier_dyn :: proc(idx: ^_Template_Index, src: []i32) -> [dynamic]i32 {
-	out, err := make([dynamic]i32, 0, max(len(src), 2), idx.alloc)
+_clone_frontier :: proc(idx: ^_Template_Index, src: []i32, overflowed: bool) -> _Frontier {
+	if overflowed || len(src) > MAX_FRONTIER_SIZE {
+		return _Frontier{overflowed = true}
+	}
+	n := len(src)
+	out, err := make([dynamic]i32, n, max(n, 2), idx.alloc)
 	if err != nil {
 		idx.oom_hit = true
-		return out
+		return {}
 	}
-	for v in src {
-		_append_unique_i32(idx, &out, v)
+	if n > 0 {
+		copy(out[:], src)
 	}
-	return out
+	return _Frontier{items = out}
+}
+
+@(private = "file")
+_reset_frontier_single :: proc(idx: ^_Template_Index, dst: ^_Frontier, val: i32) {
+	dst.overflowed = false
+	if dst.items.allocator.procedure == nil {
+		dst.items.allocator = idx.alloc
+	}
+	clear(&dst.items)
+	if _, err := append(&dst.items, val); err != nil {
+		idx.oom_hit = true
+	}
+}
+
+@(private = "file")
+_append_frontier_unique :: proc(idx: ^_Template_Index, dst: ^_Frontier, val: i32) {
+	if dst.overflowed || idx.oom_hit {
+		return
+	}
+	for existing in dst.items {
+		if existing == val {
+			return
+		}
+	}
+	if len(dst.items) >= MAX_FRONTIER_SIZE {
+		dst.overflowed = true
+		clear(&dst.items)
+		return
+	}
+	if dst.items.allocator.procedure == nil {
+		dst.items.allocator = idx.alloc
+	}
+	if _, err := append(&dst.items, val); err != nil {
+		idx.oom_hit = true
+	}
 }
 
 @(private = "file")
@@ -799,24 +875,35 @@ _append_unique_i32 :: proc(idx: ^_Template_Index, dst: ^[dynamic]i32, val: i32) 
 }
 
 @(private = "file", require_results)
-_union_frontiers :: proc(idx: ^_Template_Index, a: []i32, b: []i32) -> [dynamic]i32 {
-	out, err := make([dynamic]i32, 0, len(a) + len(b), idx.alloc)
-	if err != nil {
-		idx.oom_hit = true
+_union_frontiers :: proc(idx: ^_Template_Index, a: _Frontier, b: _Frontier) -> _Frontier {
+	if a.overflowed || b.overflowed {
+		return _Frontier{overflowed = true}
+	}
+	out := _clone_frontier(idx, a.items[:], false)
+	if idx.oom_hit || out.overflowed {
 		return out
 	}
-	for v in a {
-		_append_unique_i32(idx, &out, v)
-	}
-	for v in b {
-		_append_unique_i32(idx, &out, v)
+	for v in b.items {
+		_append_frontier_unique(idx, &out, v)
+		if out.overflowed || idx.oom_hit {
+			break
+		}
 	}
 	return out
 }
 
 @(private = "file")
-_patch_each_sentinel :: proc(idx: ^_Template_Index, body_start: int, sentinel: i32, loop_tails: []i32) {
+_patch_each_sentinel :: proc(
+	idx: ^_Template_Index,
+	body_start: int,
+	sentinel: i32,
+	loop_tails: []i32,
+	tails_overflowed: bool,
+) {
 	for i in body_start ..< len(idx.nodes) {
+		if idx.nodes[i].any_prev_sibling {
+			continue
+		}
 		prevs := idx.nodes[i].prev_siblings
 		has_sentinel := false
 		for p in prevs {
@@ -829,20 +916,36 @@ _patch_each_sentinel :: proc(idx: ^_Template_Index, body_start: int, sentinel: i
 			continue
 		}
 
-		patched, err := make([dynamic]i32, 0, len(prevs) + len(loop_tails), idx.alloc)
+		if tails_overflowed {
+			idx.nodes[i].any_prev_sibling = true
+			idx.nodes[i].prev_siblings = nil
+			continue
+		}
+
+		patched: _Frontier
+		p_items, err := make([dynamic]i32, 0, min(len(prevs) + len(loop_tails), MAX_FRONTIER_SIZE), idx.alloc)
 		if err != nil {
 			idx.oom_hit = true
 			return
 		}
+		patched.items = p_items
 		for p in prevs {
 			if p != sentinel {
-				_append_unique_i32(idx, &patched, p)
+				_append_frontier_unique(idx, &patched, p)
 			}
 		}
 		for t in loop_tails {
-			_append_unique_i32(idx, &patched, t)
+			_append_frontier_unique(idx, &patched, t)
 		}
-		idx.nodes[i].prev_siblings = patched[:] if len(patched) > 0 else nil
+		if idx.oom_hit {
+			return
+		}
+		if patched.overflowed {
+			idx.nodes[i].any_prev_sibling = true
+			idx.nodes[i].prev_siblings = nil
+		} else {
+			idx.nodes[i].prev_siblings = patched.items[:] if len(patched.items) > 0 else nil
+		}
 	}
 }
 
@@ -1214,7 +1317,7 @@ _substitute_nesting_selector :: proc(
 		return {}, false
 	}
 
-	for comp in child.compounds {
+	for comp, comp_idx in child.compounds {
 		if !_compound_has_direct_amp(comp) {
 			if _, aerr := append(&out, comp); aerr != nil {
 				return {}, false
@@ -1222,8 +1325,63 @@ _substitute_nesting_selector :: proc(
 			continue
 		}
 
-		// Emit parent prefix compounds (0 ..< len-1).
 		p_len := len(parent.compounds)
+		// Non-leading `&` with multi-compound parent (e.g., `.a .b { .x > & {} }`):
+		// Per CSS Nesting Level 1, `&` behaves as `:is(<parent>)`, so `.x > &` becomes
+		// `.x > :is(.a .b)` rather than `.x > .a .b`.
+		if p_len > 1 && comp_idx > 0 {
+			parent_list, pl_err := make([]css_ast.Complex_Selector, 1, alloc)
+			if pl_err != nil {
+				return {}, false
+			}
+			parent_list[0] = parent
+
+			is_pc, pc_err := css_ast.alloc_node(css_ast.Pseudo_Class_Selector{
+				span  = comp.span,
+				id    = comp.id,
+				flags = {.Functional},
+				name  = "is",
+				arg   = css_ast.Pseudo_Arg{
+					span = parent.span,
+					form = .Selector_List,
+					data = css_ast.Pseudo_Arg_Payload{selectors = parent_list},
+				},
+			}, alloc)
+			if pc_err != nil {
+				return {}, false
+			}
+
+			subs, s_err := make([dynamic]css_ast.Sub_Selector, 0, len(comp.sub_selectors), alloc)
+			if s_err != nil {
+				return {}, false
+			}
+			for cs in comp.sub_selectors {
+				if _, is_amp := cs.(^css_ast.Nesting_Selector); is_amp {
+					if _, aerr := append(&subs, is_pc); aerr != nil {
+						return {}, false
+					}
+				} else {
+					if _, aerr := append(&subs, cs); aerr != nil {
+						return {}, false
+					}
+				}
+			}
+
+			wrapped := css_ast.Compound_Selector{
+				span              = comp.span,
+				id                = comp.id,
+				combinator_before = comp.combinator_before,
+				flags             = comp.flags - {.Has_Nesting},
+				type_sel          = comp.type_sel,
+				sub_selectors     = subs[:] if len(subs) > 0 else nil,
+			}
+			if _, aerr := append(&out, wrapped); aerr != nil {
+				return {}, false
+			}
+			continue
+		}
+
+		// Emit parent prefix compounds (0 ..< len-1).
 		for pi in 0 ..< p_len - 1 {
 			p_copy := parent.compounds[pi]
 			if pi == 0 {
@@ -1308,11 +1466,49 @@ _lookup_canonical_selector :: proc "contextless" (
 
 @(private = "file")
 _Match_Ctx :: struct {
-	nodes:            []Match_Node,
-	render_parents:   []i32,
-	render_prev_sibs: []i32,
-	alloc:            mem.Allocator,
-	oom_hit:          bool,
+	nodes:               []Match_Node,
+	render_parents:      []i32,
+	render_prev_sibs:    []i32,
+	render_any_prev_sib: bool,
+	alloc:               mem.Allocator,
+	bfs_visited:         []u32,
+	bfs_gen:             u32,
+	bfs_queue:           []i32,
+	bfs_queue_top:       int,
+	oom_hit:             bool,
+}
+
+@(private = "file", require_results)
+_ensure_bfs_buffers :: proc(ctx: ^_Match_Ctx) -> bool {
+	if len(ctx.bfs_visited) > 0 {
+		return true
+	}
+	n := len(ctx.nodes)
+	bv, bv_err := make([]u32, n, ctx.alloc)
+	if bv_err != nil {
+		ctx.oom_hit = true
+		return false
+	}
+	bq, bq_err := make([]i32, MAX_SELECTOR_MATCH_STEPS, ctx.alloc)
+	if bq_err != nil {
+		ctx.oom_hit = true
+		return false
+	}
+	ctx.bfs_visited = bv
+	ctx.bfs_queue = bq
+	ctx.bfs_gen = 0
+	ctx.bfs_queue_top = 0
+	return true
+}
+
+@(private = "file", require_results)
+_next_bfs_gen :: proc "contextless" (ctx: ^_Match_Ctx) -> u32 {
+	ctx.bfs_gen += 1
+	if ctx.bfs_gen == 0 {
+		mem.zero_slice(ctx.bfs_visited)
+		ctx.bfs_gen = 1
+	}
+	return ctx.bfs_gen
 }
 
 @(private = "file")
@@ -1352,9 +1548,13 @@ _match_selector_in_template :: proc(
 
 	effective := sel.compounds[left:right]
 	last_idx := len(effective) - 1
+	steps_remaining := MAX_SELECTOR_MATCH_STEPS
 
 	for i in 0 ..< len(ctx.nodes) {
-		if _match_complex_at(ctx, i32(i), effective, last_idx, parent_sels, {}, 0) {
+		if steps_remaining <= 0 {
+			return true
+		}
+		if _match_complex_at(ctx, i32(i), effective, last_idx, parent_sels, {}, 0, &steps_remaining) {
 			return true
 		}
 		if ctx.oom_hit {
@@ -1373,7 +1573,17 @@ _match_complex_at :: proc(
 	parent_sels: []css_ast.Complex_Selector,
 	anchor: _Has_Anchor,
 	depth: int,
+	steps_remaining: ^int,
 ) -> bool {
+	if ctx.oom_hit {
+		return false
+	}
+	if steps_remaining != nil {
+		if steps_remaining^ <= 0 {
+			return true
+		}
+		steps_remaining^ -= 1
+	}
 	if depth >= MAX_MATCH_DEPTH || node_idx < 0 || int(node_idx) >= len(ctx.nodes) || comp_idx < 0 {
 		return false
 	}
@@ -1385,28 +1595,37 @@ _match_complex_at :: proc(
 	if _compound_is_purely_global(comp) {
 		if comp_idx == 0 {
 			if anchor.active {
-				return _check_has_anchor_or_self(ctx, anchor, node_idx)
+				return _check_has_anchor_or_self(ctx, anchor, node_idx, steps_remaining)
 			}
 			return true
 		}
 		comb := comp.combinator_before
 		// Try 0-hop (global matched an opaque wrapper) first.
-		if _match_complex_at(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1) {
+		if _match_complex_at(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1, steps_remaining) {
 			return true
 		}
-		if comb == .Next_Sibling || comb == .Subsequent_Sibling {
-			return _match_subsequent_siblings(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1)
+		if ctx.oom_hit {
+			return false
 		}
-		return _match_descendant_ancestors(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1)
+		if comb == .Next_Sibling || comb == .Subsequent_Sibling {
+			return _match_subsequent_siblings(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1, steps_remaining)
+		}
+		return _match_descendant_ancestors(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1, steps_remaining)
 	}
 
-	if !_match_compound(ctx, node_idx, comp, parent_sels, depth) {
+	if !_match_compound(ctx, node_idx, comp, parent_sels, depth, steps_remaining) {
+		if ctx.oom_hit {
+			return false
+		}
+		if steps_remaining != nil && steps_remaining^ <= 0 {
+			return true
+		}
 		return false
 	}
 
 	if comp_idx == 0 {
 		if anchor.active {
-			return _check_has_anchor(ctx, anchor, node_idx)
+			return _check_has_anchor(ctx, anchor, node_idx, steps_remaining)
 		}
 		return true
 	}
@@ -1414,41 +1633,95 @@ _match_complex_at :: proc(
 	comb := comp.combinator_before
 	switch comb {
 	case .Descendant:
-		return _match_descendant_ancestors(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1)
+		return _match_descendant_ancestors(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1, steps_remaining)
 
 	case .Child:
-		node := ctx.nodes[node_idx]
+		node := &ctx.nodes[node_idx]
 		if node.parent_idx >= 0 {
-			return _match_complex_at(ctx, node.parent_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1)
+			return _match_complex_at(ctx, node.parent_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1, steps_remaining)
 		}
 		if node.in_snippet {
-			return _match_snippet_root_parent(ctx, node, compounds, comp_idx - 1, parent_sels, anchor, depth + 1)
+			return _match_snippet_root_parent(ctx, node, compounds, comp_idx - 1, parent_sels, anchor, depth + 1, steps_remaining)
 		}
 		return false
 
 	case .Next_Sibling:
-		node := ctx.nodes[node_idx]
+		node := &ctx.nodes[node_idx]
+		if node.any_prev_sibling {
+			return _match_any_prev_sibling(ctx, node_idx, node.parent_idx, node.in_each, compounds, comp_idx - 1, parent_sels, anchor, depth + 1, steps_remaining)
+		}
 		for prev in node.prev_siblings {
-			if prev >= 0 && _match_complex_at(ctx, prev, compounds, comp_idx - 1, parent_sels, anchor, depth + 1) {
+			if steps_remaining != nil && steps_remaining^ <= 0 {
 				return true
+			}
+			if prev >= 0 && _match_complex_at(ctx, prev, compounds, comp_idx - 1, parent_sels, anchor, depth + 1, steps_remaining) {
+				return true
+			}
+			if ctx.oom_hit {
+				return false
 			}
 		}
 		if node.in_snippet && node.parent_idx == -1 && len(node.prev_siblings) == 0 {
+			if ctx.render_any_prev_sib {
+				return true
+			}
 			for prev in ctx.render_prev_sibs {
-				if _match_complex_at(ctx, prev, compounds, comp_idx - 1, parent_sels, anchor, depth + 1) {
+				if steps_remaining != nil && steps_remaining^ <= 0 {
 					return true
+				}
+				if _match_complex_at(ctx, prev, compounds, comp_idx - 1, parent_sels, anchor, depth + 1, steps_remaining) {
+					return true
+				}
+				if ctx.oom_hit {
+					return false
 				}
 			}
 		}
 		return false
 
 	case .Subsequent_Sibling:
-		return _match_subsequent_siblings(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1)
+		return _match_subsequent_siblings(ctx, node_idx, compounds, comp_idx - 1, parent_sels, anchor, depth + 1, steps_remaining)
 
 	case .None, .Column, .Deep_Vue:
 		return true
 	}
 
+	return false
+}
+
+@(private = "file", require_results)
+_match_any_prev_sibling :: proc(
+	ctx: ^_Match_Ctx,
+	node_idx: i32,
+	parent_idx: i32,
+	in_each: bool,
+	compounds: []css_ast.Compound_Selector,
+	next_comp_idx: int,
+	parent_sels: []css_ast.Complex_Selector,
+	anchor: _Has_Anchor,
+	depth: int,
+	steps_remaining: ^int,
+) -> bool {
+	limit := len(ctx.nodes) if in_each else int(node_idx)
+	for k := limit - 1; k >= 0; k -= 1 {
+		if steps_remaining != nil {
+			if steps_remaining^ <= 0 {
+				return true
+			}
+			steps_remaining^ -= 1
+		}
+		if !in_each && i32(k) == node_idx {
+			continue
+		}
+		if ctx.nodes[k].parent_idx == parent_idx {
+			if _match_complex_at(ctx, i32(k), compounds, next_comp_idx, parent_sels, anchor, depth, steps_remaining) {
+				return true
+			}
+			if ctx.oom_hit {
+				return false
+			}
+		}
+	}
 	return false
 }
 
@@ -1461,13 +1734,17 @@ _match_descendant_ancestors :: proc(
 	parent_sels: []css_ast.Complex_Selector,
 	anchor: _Has_Anchor,
 	depth: int,
+	steps_remaining: ^int,
 ) -> bool {
 	cur := node_idx
 	reached_snippet_root := false
 	max_hops := len(ctx.nodes) + 1
 
 	for hops := 0; hops < max_hops && cur >= 0 && int(cur) < len(ctx.nodes); hops += 1 {
-		node := ctx.nodes[cur]
+		if steps_remaining != nil && steps_remaining^ <= 0 {
+			return true
+		}
+		node := &ctx.nodes[cur]
 		if node.parent_idx < 0 {
 			if node.in_snippet {
 				reached_snippet_root = true
@@ -1475,8 +1752,11 @@ _match_descendant_ancestors :: proc(
 			break
 		}
 		anc := node.parent_idx
-		if _match_complex_at(ctx, anc, compounds, next_comp_idx, parent_sels, anchor, depth) {
+		if _match_complex_at(ctx, anc, compounds, next_comp_idx, parent_sels, anchor, depth, steps_remaining) {
 			return true
+		}
+		if ctx.oom_hit {
+			return false
 		}
 		cur = anc
 	}
@@ -1484,8 +1764,14 @@ _match_descendant_ancestors :: proc(
 	if reached_snippet_root {
 		// Elements inside `{#snippet}` can be rendered inside any ancestor element in the template.
 		for k in 0 ..< len(ctx.nodes) {
-			if _match_complex_at(ctx, i32(k), compounds, next_comp_idx, parent_sels, anchor, depth) {
+			if steps_remaining != nil && steps_remaining^ <= 0 {
 				return true
+			}
+			if _match_complex_at(ctx, i32(k), compounds, next_comp_idx, parent_sels, anchor, depth, steps_remaining) {
+				return true
+			}
+			if ctx.oom_hit {
+				return false
 			}
 		}
 	}
@@ -1496,32 +1782,48 @@ _match_descendant_ancestors :: proc(
 @(private = "file", require_results)
 _match_snippet_root_parent :: proc(
 	ctx: ^_Match_Ctx,
-	node: Match_Node,
+	node: ^Match_Node,
 	compounds: []css_ast.Compound_Selector,
 	next_comp_idx: int,
 	parent_sels: []css_ast.Complex_Selector,
 	anchor: _Has_Anchor,
 	depth: int,
+	steps_remaining: ^int,
 ) -> bool {
 	tried_specific := false
 	if len(ctx.render_parents) > 0 {
 		tried_specific = true
 		for rp in ctx.render_parents {
-			if _match_complex_at(ctx, rp, compounds, next_comp_idx, parent_sels, anchor, depth) {
+			if steps_remaining != nil && steps_remaining^ <= 0 {
 				return true
+			}
+			if _match_complex_at(ctx, rp, compounds, next_comp_idx, parent_sels, anchor, depth, steps_remaining) {
+				return true
+			}
+			if ctx.oom_hit {
+				return false
 			}
 		}
 	}
 	if node.snippet_host_idx >= 0 {
 		tried_specific = true
-		if _match_complex_at(ctx, node.snippet_host_idx, compounds, next_comp_idx, parent_sels, anchor, depth) {
+		if _match_complex_at(ctx, node.snippet_host_idx, compounds, next_comp_idx, parent_sels, anchor, depth, steps_remaining) {
 			return true
+		}
+		if ctx.oom_hit {
+			return false
 		}
 	}
 	if !tried_specific {
 		for k in 0 ..< len(ctx.nodes) {
-			if _match_complex_at(ctx, i32(k), compounds, next_comp_idx, parent_sels, anchor, depth) {
+			if steps_remaining != nil && steps_remaining^ <= 0 {
 				return true
+			}
+			if _match_complex_at(ctx, i32(k), compounds, next_comp_idx, parent_sels, anchor, depth, steps_remaining) {
+				return true
+			}
+			if ctx.oom_hit {
+				return false
 			}
 		}
 	}
@@ -1537,10 +1839,22 @@ _match_subsequent_siblings :: proc(
 	parent_sels: []css_ast.Complex_Selector,
 	anchor: _Has_Anchor,
 	depth: int,
+	steps_remaining: ^int,
 ) -> bool {
+	if steps_remaining != nil && steps_remaining^ <= 0 {
+		return true
+	}
 	n := len(ctx.nodes)
 	if n == 0 || start_idx < 0 || int(start_idx) >= n {
 		return false
+	}
+
+	start_node := &ctx.nodes[start_idx]
+	if start_node.any_prev_sibling {
+		return _match_any_prev_sibling(ctx, start_idx, start_node.parent_idx, start_node.in_each, compounds, next_comp_idx, parent_sels, anchor, depth, steps_remaining)
+	}
+	if start_node.in_snippet && start_node.parent_idx == -1 && len(start_node.prev_siblings) == 0 && ctx.render_any_prev_sib {
+		return true
 	}
 
 	// Zero-allocation stack path for templates with <= 256 elements (covers 99.9% of components).
@@ -1553,9 +1867,31 @@ _match_subsequent_siblings :: proc(
 		_enqueue_prev_sibs_stack(ctx, start_idx, &visited, &queue, &tail)
 
 		for head < tail {
+			if steps_remaining != nil {
+				if steps_remaining^ <= 0 {
+					return true
+				}
+				steps_remaining^ -= 1
+			}
 			sib := queue[head]
 			head += 1
-			if _match_complex_at(ctx, sib, compounds, next_comp_idx, parent_sels, anchor, depth) {
+			if _match_complex_at(ctx, sib, compounds, next_comp_idx, parent_sels, anchor, depth, steps_remaining) {
+				return true
+			}
+			if ctx.oom_hit {
+				return false
+			}
+			sib_node := &ctx.nodes[sib]
+			if sib_node.any_prev_sibling {
+				if _match_any_prev_sibling(ctx, sib, sib_node.parent_idx, sib_node.in_each, compounds, next_comp_idx, parent_sels, anchor, depth, steps_remaining) {
+					return true
+				}
+				if ctx.oom_hit {
+					return false
+				}
+				continue
+			}
+			if sib_node.in_snippet && sib_node.parent_idx == -1 && len(sib_node.prev_siblings) == 0 && ctx.render_any_prev_sib {
 				return true
 			}
 			_enqueue_prev_sibs_stack(ctx, sib, &visited, &queue, &tail)
@@ -1563,36 +1899,66 @@ _match_subsequent_siblings :: proc(
 		return false
 	}
 
-	// Arena-backed fallback for very large templates (> 256 elements).
-	word_count := (n + 63) / 64
-	visited, v_err := make([]u64, word_count, ctx.alloc)
-	if v_err != nil {
-		ctx.oom_hit = true
-		return false
-	}
-	queue, q_err := make([dynamic]i32, 0, 32, ctx.alloc)
-	if q_err != nil {
-		ctx.oom_hit = true
+	// Hoisted generation-stamped BFS buffer path for large templates (> 256 elements):
+	// allocated at most once on `_Match_Ctx`, zero allocations inside the backtracking loop.
+	if !_ensure_bfs_buffers(ctx) {
 		return false
 	}
 
-	_enqueue_prev_sibs_dyn(ctx, start_idx, visited, &queue)
-	if ctx.oom_hit {
-		return false
+	base := ctx.bfs_queue_top
+	defer ctx.bfs_queue_top = base
+
+	gen := _next_bfs_gen(ctx)
+	tail := base
+	saw_any_prev: i32 = -1
+
+	// Phase 1: Pure non-recursive BFS discovery into `ctx.bfs_queue[base:tail]`.
+	// Because no recursive calls occur during discovery, `ctx.bfs_visited` is never clobbered.
+	if _enqueue_prev_sibs_hoisted(ctx, start_idx, gen, &tail, steps_remaining) {
+		return true
 	}
 
-	head := 0
-	for head < len(queue) {
-		sib := queue[head]
+	head := base
+	for head < tail {
+		sib := ctx.bfs_queue[head]
 		head += 1
-		if _match_complex_at(ctx, sib, compounds, next_comp_idx, parent_sels, anchor, depth) {
+		sib_node := &ctx.nodes[sib]
+		if sib_node.any_prev_sibling {
+			if saw_any_prev < 0 {
+				saw_any_prev = sib
+			}
+			continue
+		}
+		if sib_node.in_snippet && sib_node.parent_idx == -1 && len(sib_node.prev_siblings) == 0 && ctx.render_any_prev_sib {
 			return true
 		}
-		_enqueue_prev_sibs_dyn(ctx, sib, visited, &queue)
+		if _enqueue_prev_sibs_hoisted(ctx, sib, gen, &tail, steps_remaining) {
+			return true
+		}
+	}
+
+	// Reserve `ctx.bfs_queue[base:tail]` so recursive `~` calls write strictly at `>= tail`.
+	ctx.bfs_queue_top = tail
+
+	// Phase 2: Match discovered siblings recursively.
+	for i := base; i < tail; i += 1 {
+		if steps_remaining != nil && steps_remaining^ <= 0 {
+			return true
+		}
+		sib := ctx.bfs_queue[i]
+		if _match_complex_at(ctx, sib, compounds, next_comp_idx, parent_sels, anchor, depth, steps_remaining) {
+			return true
+		}
 		if ctx.oom_hit {
 			return false
 		}
 	}
+
+	if saw_any_prev >= 0 {
+		any_node := &ctx.nodes[saw_any_prev]
+		return _match_any_prev_sibling(ctx, saw_any_prev, any_node.parent_idx, any_node.in_each, compounds, next_comp_idx, parent_sels, anchor, depth, steps_remaining)
+	}
+
 	return false
 }
 
@@ -1604,7 +1970,7 @@ _enqueue_prev_sibs_stack :: proc "contextless" (
 	queue: ^[256]i32,
 	tail: ^int,
 ) {
-	node := ctx.nodes[cur_idx]
+	node := &ctx.nodes[cur_idx]
 	for p in node.prev_siblings {
 		if p < 0 || int(p) >= len(ctx.nodes) || tail^ >= 256 {
 			continue
@@ -1633,26 +1999,34 @@ _enqueue_prev_sibs_stack :: proc "contextless" (
 	}
 }
 
-@(private = "file")
-_enqueue_prev_sibs_dyn :: proc(
+// Enqueue unvisited preceding siblings into the hoisted `ctx.bfs_queue`.
+// Returns true iff the step budget or queue capacity was exhausted (caller should return conservative true).
+@(private = "file", require_results)
+_enqueue_prev_sibs_hoisted :: proc "contextless" (
 	ctx: ^_Match_Ctx,
 	cur_idx: i32,
-	visited: []u64,
-	queue: ^[dynamic]i32,
-) {
-	node := ctx.nodes[cur_idx]
+	gen: u32,
+	tail: ^int,
+	steps_remaining: ^int,
+) -> bool {
+	node := &ctx.nodes[cur_idx]
 	for p in node.prev_siblings {
 		if p < 0 || int(p) >= len(ctx.nodes) {
 			continue
 		}
-		word := uint(p) >> 6
-		bit := u64(1) << (uint(p) & 63)
-		if (visited[word] & bit) == 0 {
-			visited[word] |= bit
-			if _, err := append(queue, p); err != nil {
-				ctx.oom_hit = true
-				return
+		if ctx.bfs_visited[p] != gen {
+			if steps_remaining != nil {
+				if steps_remaining^ <= 0 {
+					return true
+				}
+				steps_remaining^ -= 1
 			}
+			if tail^ >= len(ctx.bfs_queue) {
+				return true
+			}
+			ctx.bfs_visited[p] = gen
+			ctx.bfs_queue[tail^] = p
+			tail^ += 1
 		}
 	}
 	if node.in_snippet && node.parent_idx == -1 && len(node.prev_siblings) == 0 {
@@ -1660,17 +2034,23 @@ _enqueue_prev_sibs_dyn :: proc(
 			if p < 0 || int(p) >= len(ctx.nodes) {
 				continue
 			}
-			word := uint(p) >> 6
-			bit := u64(1) << (uint(p) & 63)
-			if (visited[word] & bit) == 0 {
-				visited[word] |= bit
-				if _, err := append(queue, p); err != nil {
-					ctx.oom_hit = true
-					return
+			if ctx.bfs_visited[p] != gen {
+				if steps_remaining != nil {
+					if steps_remaining^ <= 0 {
+						return true
+					}
+					steps_remaining^ -= 1
 				}
+				if tail^ >= len(ctx.bfs_queue) {
+					return true
+				}
+				ctx.bfs_visited[p] = gen
+				ctx.bfs_queue[tail^] = p
+				tail^ += 1
 			}
 		}
 	}
+	return false
 }
 
 // =============================================================================
@@ -1684,8 +2064,9 @@ _match_compound :: proc(
 	comp: css_ast.Compound_Selector,
 	parent_sels: []css_ast.Complex_Selector,
 	depth: int,
+	steps_remaining: ^int,
 ) -> bool {
-	node := ctx.nodes[node_idx]
+	node := &ctx.nodes[node_idx]
 
 	if comp.type_sel != nil {
 		if !_match_type_selector(node, comp.type_sel) {
@@ -1716,7 +2097,7 @@ _match_compound :: proc(
 			}
 
 		case ^css_ast.Pseudo_Class_Selector:
-			if s != nil && !_match_pseudo_class(ctx, node_idx, s, parent_sels, depth) {
+			if s != nil && !_match_pseudo_class(ctx, node_idx, s, parent_sels, depth, steps_remaining) {
 				return false
 			}
 
@@ -1728,9 +2109,12 @@ _match_compound :: proc(
 			if len(parent_sels) > 0 {
 				any_parent := false
 				for ps in parent_sels {
-					if _match_complex_at(ctx, node_idx, ps.compounds, len(ps.compounds) - 1, nil, {}, depth + 1) {
+					if _match_complex_at(ctx, node_idx, ps.compounds, len(ps.compounds) - 1, nil, {}, depth + 1, steps_remaining) {
 						any_parent = true
 						break
+					}
+					if ctx.oom_hit {
+						return false
 					}
 				}
 				if !any_parent {
@@ -1747,7 +2131,7 @@ _match_compound :: proc(
 }
 
 @(private = "file", require_results)
-_match_type_selector :: #force_inline proc "contextless" (node: Match_Node, ts: ^css_ast.Type_Selector) -> bool {
+_match_type_selector :: #force_inline proc "contextless" (node: ^Match_Node, ts: ^css_ast.Type_Selector) -> bool {
 	if (.Universal in ts.flags) || ts.name == "*" || len(ts.name) == 0 {
 		return true
 	}
@@ -1758,7 +2142,7 @@ _match_type_selector :: #force_inline proc "contextless" (node: Match_Node, ts: 
 }
 
 @(private = "file", require_results)
-_match_class_selector :: proc "contextless" (node: Match_Node, class_name: string) -> bool {
+_match_class_selector :: proc "contextless" (node: ^Match_Node, class_name: string) -> bool {
 	if node.has_spread || node.has_dynamic_class {
 		return true
 	}
@@ -1776,7 +2160,7 @@ _match_class_selector :: proc "contextless" (node: Match_Node, class_name: strin
 }
 
 @(private = "file", require_results)
-_match_id_selector :: #force_inline proc "contextless" (node: Match_Node, id_name: string) -> bool {
+_match_id_selector :: #force_inline proc "contextless" (node: ^Match_Node, id_name: string) -> bool {
 	if node.has_spread || node.has_dynamic_id {
 		return true
 	}
@@ -1784,17 +2168,15 @@ _match_id_selector :: #force_inline proc "contextless" (node: Match_Node, id_nam
 }
 
 @(private = "file", require_results)
-_match_attr_selector :: proc "contextless" (node: Match_Node, sel: ^css_ast.Attr_Selector) -> bool {
+_match_attr_selector :: proc "contextless" (node: ^Match_Node, sel: ^css_ast.Attr_Selector) -> bool {
 	if node.has_spread {
 		return true
 	}
 
-	found_attr := false
 	for attr in node.attrs {
 		if !css_syntax.ascii_ieq(attr.name_lower, sel.name) {
 			continue
 		}
-		found_attr = true
 		if sel.matcher == .None || attr.is_dynamic {
 			return true
 		}
@@ -1803,13 +2185,29 @@ _match_attr_selector :: proc "contextless" (node: Match_Node, sel: ^css_ast.Attr
 		}
 	}
 
-	if !found_attr {
-		if css_syntax.ascii_ieq(sel.name, "class") && (node.has_dynamic_class || len(node.directive_classes) > 0) {
+	// Check dynamic class/id and `class:foo={cond}` directives even when a static `class`/`id` attribute is also present.
+	if css_syntax.ascii_ieq(sel.name, "class") {
+		if node.has_dynamic_class {
 			return true
 		}
-		if css_syntax.ascii_ieq(sel.name, "id") && node.has_dynamic_id {
+		if len(node.directive_classes) > 0 {
+			if sel.matcher == .None {
+				return true
+			}
+			if sel.matcher == .Includes {
+				for dc in node.directive_classes {
+					if _match_attr_value(dc, sel.value, .Includes, sel.modifier, "class") {
+						return true
+					}
+				}
+				return false
+			}
+			// For `=`, `^=`, `$=`, `*=`, `|=`, static + directive classes may concatenate at runtime.
 			return true
 		}
+	}
+	if css_syntax.ascii_ieq(sel.name, "id") && node.has_dynamic_id {
+		return true
 	}
 	return false
 }
@@ -1938,7 +2336,11 @@ _match_pseudo_class :: proc(
 	pc: ^css_ast.Pseudo_Class_Selector,
 	parent_sels: []css_ast.Complex_Selector,
 	depth: int,
+	steps_remaining: ^int,
 ) -> bool {
+	if steps_remaining != nil && steps_remaining^ <= 0 {
+		return true
+	}
 	if depth >= MAX_MATCH_DEPTH {
 		return true
 	}
@@ -1977,8 +2379,11 @@ _match_pseudo_class :: proc(
 				return true
 			}
 			eff := inner.compounds[left:right]
-			if _match_complex_at(ctx, node_idx, eff, len(eff) - 1, parent_sels, {}, depth + 1) {
+			if _match_complex_at(ctx, node_idx, eff, len(eff) - 1, parent_sels, {}, depth + 1, steps_remaining) {
 				return true
+			}
+			if ctx.oom_hit {
+				return false
 			}
 		}
 		return false
@@ -1989,7 +2394,7 @@ _match_pseudo_class :: proc(
 		if pc.arg.form != .Selector_List || len(pc.arg.data.selectors) == 0 {
 			return true
 		}
-		node := ctx.nodes[node_idx]
+		node := &ctx.nodes[node_idx]
 		for inner in pc.arg.data.selectors {
 			if _definitely_matches_static(node, inner) {
 				return false
@@ -2004,8 +2409,11 @@ _match_pseudo_class :: proc(
 			return true
 		}
 		for rel in pc.arg.data.selectors {
-			if _match_has_relative(ctx, node_idx, rel, parent_sels, depth + 1) {
+			if _match_has_relative(ctx, node_idx, rel, parent_sels, depth + 1, steps_remaining) {
 				return true
+			}
+			if ctx.oom_hit {
+				return false
 			}
 		}
 		return false
@@ -2018,8 +2426,11 @@ _match_pseudo_class :: proc(
 				if _selector_should_skip(of_sel) {
 					return true
 				}
-				if _match_complex_at(ctx, node_idx, of_sel.compounds, len(of_sel.compounds) - 1, parent_sels, {}, depth + 1) {
+				if _match_complex_at(ctx, node_idx, of_sel.compounds, len(of_sel.compounds) - 1, parent_sels, {}, depth + 1, steps_remaining) {
 					return true
+				}
+				if ctx.oom_hit {
+					return false
 				}
 			}
 			return false
@@ -2029,7 +2440,7 @@ _match_pseudo_class :: proc(
 
 	// Bare `:root` only matches `<html>` (never a typical Svelte component element unless explicit `<html>`).
 	if css_syntax.ascii_ieq(pc.name, "root") {
-		node := ctx.nodes[node_idx]
+		node := &ctx.nodes[node_idx]
 		return node.is_dynamic_tag || node.tag_lower == "html"
 	}
 
@@ -2040,7 +2451,7 @@ _match_pseudo_class :: proc(
 // Conservative static certainty check used exclusively for `:not(...)`.
 // Returns true ONLY when `sel` is guaranteed to match `node` unconditionally at runtime.
 @(private = "file", require_results)
-_definitely_matches_static :: proc "contextless" (node: Match_Node, sel: css_ast.Complex_Selector) -> bool {
+_definitely_matches_static :: proc "contextless" (node: ^Match_Node, sel: css_ast.Complex_Selector) -> bool {
 	if len(sel.compounds) != 1 || (.Has_Bogus in sel.flags) {
 		return false
 	}
@@ -2126,7 +2537,11 @@ _match_has_relative :: proc(
 	rel: css_ast.Complex_Selector,
 	parent_sels: []css_ast.Complex_Selector,
 	depth: int,
+	steps_remaining: ^int,
 ) -> bool {
+	if steps_remaining != nil && steps_remaining^ <= 0 {
+		return true
+	}
 	if depth >= MAX_MATCH_DEPTH || len(rel.compounds) == 0 || (.Has_Bogus in rel.flags) {
 		return true
 	}
@@ -2154,34 +2569,50 @@ _match_has_relative :: proc(
 
 	last_idx := len(rel.compounds) - 1
 	for i in 0 ..< len(ctx.nodes) {
-		if _match_complex_at(ctx, i32(i), rel.compounds, last_idx, parent_sels, anchor, depth) {
+		if steps_remaining != nil && steps_remaining^ <= 0 {
 			return true
+		}
+		if _match_complex_at(ctx, i32(i), rel.compounds, last_idx, parent_sels, anchor, depth, steps_remaining) {
+			return true
+		}
+		if ctx.oom_hit {
+			return false
 		}
 	}
 	return false
 }
 
 @(private = "file", require_results)
-_check_has_anchor_or_self :: proc(ctx: ^_Match_Ctx, anchor: _Has_Anchor, target_idx: i32) -> bool {
+_check_has_anchor_or_self :: proc(
+	ctx: ^_Match_Ctx,
+	anchor: _Has_Anchor,
+	target_idx: i32,
+	steps_remaining: ^int,
+) -> bool {
 	if target_idx == anchor.node_idx {
 		return true
 	}
-	return _check_has_anchor(ctx, anchor, target_idx)
+	return _check_has_anchor(ctx, anchor, target_idx, steps_remaining)
 }
 
 @(private = "file", require_results)
-_check_has_anchor :: proc(ctx: ^_Match_Ctx, anchor: _Has_Anchor, target_idx: i32) -> bool {
+_check_has_anchor :: proc(
+	ctx: ^_Match_Ctx,
+	anchor: _Has_Anchor,
+	target_idx: i32,
+	steps_remaining: ^int,
+) -> bool {
 	if target_idx < 0 || int(target_idx) >= len(ctx.nodes) {
 		return false
 	}
-	target := ctx.nodes[target_idx]
+	target := &ctx.nodes[target_idx]
 
 	switch anchor.comb {
 	case .Descendant, .None:
 		cur := target_idx
 		max_hops := len(ctx.nodes) + 1
 		for hops := 0; hops < max_hops && cur >= 0 && int(cur) < len(ctx.nodes); hops += 1 {
-			node := ctx.nodes[cur]
+			node := &ctx.nodes[cur]
 			if node.parent_idx == anchor.node_idx {
 				return true
 			}
@@ -2213,6 +2644,13 @@ _check_has_anchor :: proc(ctx: ^_Match_Ctx, anchor: _Has_Anchor, target_idx: i32
 		return false
 
 	case .Next_Sibling:
+		if target.any_prev_sibling {
+			if anchor.node_idx >= 0 && int(anchor.node_idx) < len(ctx.nodes) {
+				return ctx.nodes[anchor.node_idx].parent_idx == target.parent_idx &&
+				       (target.in_each || anchor.node_idx < target_idx)
+			}
+			return false
+		}
 		for prev in target.prev_siblings {
 			if prev == anchor.node_idx {
 				return true
@@ -2221,7 +2659,7 @@ _check_has_anchor :: proc(ctx: ^_Match_Ctx, anchor: _Has_Anchor, target_idx: i32
 		return false
 
 	case .Subsequent_Sibling:
-		return _is_transitive_prev_sibling(ctx, target_idx, anchor.node_idx)
+		return _is_transitive_prev_sibling(ctx, target_idx, anchor.node_idx, steps_remaining)
 
 	case .Column, .Deep_Vue:
 		return true
@@ -2231,10 +2669,24 @@ _check_has_anchor :: proc(ctx: ^_Match_Ctx, anchor: _Has_Anchor, target_idx: i32
 }
 
 @(private = "file", require_results)
-_is_transitive_prev_sibling :: proc(ctx: ^_Match_Ctx, start_idx: i32, wanted_idx: i32) -> bool {
+_is_transitive_prev_sibling :: proc(
+	ctx: ^_Match_Ctx,
+	start_idx: i32,
+	wanted_idx: i32,
+	steps_remaining: ^int,
+) -> bool {
+	if steps_remaining != nil && steps_remaining^ <= 0 {
+		return true
+	}
 	n := len(ctx.nodes)
-	if n == 0 || start_idx < 0 || int(start_idx) >= n {
+	if n == 0 || start_idx < 0 || int(start_idx) >= n || wanted_idx < 0 || int(wanted_idx) >= n {
 		return false
+	}
+
+	start_node := &ctx.nodes[start_idx]
+	if start_node.any_prev_sibling {
+		return ctx.nodes[wanted_idx].parent_idx == start_node.parent_idx &&
+		       (start_node.in_each || wanted_idx < start_idx)
 	}
 
 	if n <= 256 {
@@ -2244,36 +2696,59 @@ _is_transitive_prev_sibling :: proc(ctx: ^_Match_Ctx, start_idx: i32, wanted_idx
 		tail := 0
 		_enqueue_prev_sibs_stack(ctx, start_idx, &visited, &queue, &tail)
 		for head < tail {
+			if steps_remaining != nil {
+				if steps_remaining^ <= 0 {
+					return true
+				}
+				steps_remaining^ -= 1
+			}
 			sib := queue[head]
 			head += 1
 			if sib == wanted_idx {
 				return true
+			}
+			sib_node := &ctx.nodes[sib]
+			if sib_node.any_prev_sibling {
+				if ctx.nodes[wanted_idx].parent_idx == sib_node.parent_idx &&
+				   (sib_node.in_each || wanted_idx < sib) {
+					return true
+				}
+				continue
 			}
 			_enqueue_prev_sibs_stack(ctx, sib, &visited, &queue, &tail)
 		}
 		return false
 	}
 
-	word_count := (n + 63) / 64
-	visited, v_err := make([]u64, word_count, ctx.alloc)
-	if v_err != nil {
-		ctx.oom_hit = true
+	if !_ensure_bfs_buffers(ctx) {
 		return false
 	}
-	queue, q_err := make([dynamic]i32, 0, 16, ctx.alloc)
-	if q_err != nil {
-		ctx.oom_hit = true
-		return false
+	base := ctx.bfs_queue_top
+	defer ctx.bfs_queue_top = base
+
+	gen := _next_bfs_gen(ctx)
+	tail := base
+	if _enqueue_prev_sibs_hoisted(ctx, start_idx, gen, &tail, steps_remaining) {
+		return true
 	}
-	_enqueue_prev_sibs_dyn(ctx, start_idx, visited, &queue)
-	head := 0
-	for head < len(queue) {
-		sib := queue[head]
+	head := base
+	for head < tail {
+		sib := ctx.bfs_queue[head]
 		head += 1
 		if sib == wanted_idx {
 			return true
 		}
-		_enqueue_prev_sibs_dyn(ctx, sib, visited, &queue)
+		sib_node := &ctx.nodes[sib]
+		if sib_node.any_prev_sibling {
+			if ctx.nodes[wanted_idx].parent_idx == sib_node.parent_idx &&
+			   (sib_node.in_each || wanted_idx < sib) {
+				return true
+			}
+			continue
+		}
+		if _enqueue_prev_sibs_hoisted(ctx, sib, gen, &tail, steps_remaining) {
+			return true
+		}
 	}
 	return false
 }
