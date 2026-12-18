@@ -12,6 +12,13 @@ import css_syntax "mimir_css:syntax"
 parse_top_level_items :: proc(p: ^Parser) -> []css_ast.Block_Item {
 	items: Small_Buf(css_ast.Block_Item, 16) = ---
 	small_buf_init(&items)
+	// Pre-size overflow buffer for large stylesheets to eliminate arena growth churn (32->64->...->16384).
+	if est_cap := min(len(p.lex.bytes) / 96, 16384); est_cap > 16 && !p.oom_hit && p.a != nil {
+		if ov, err := make([dynamic]css_ast.Block_Item, 0, est_cap, p.alloc); err == .None {
+			items.overflow = ov
+			items.spilled = true
+		}
+	}
 
 	for !at_eof(p) && !p.fatal_error_set {
 		loop_start := p.cur_tok.start
@@ -614,7 +621,28 @@ _parse_ambiguous_ident_colon :: proc(
 	stop_at_r_curly: bool,
 ) {
 	start_off := p.cur_tok.start
-	kind := _classify_ident_colon_item(p, t2)
+	// O(1) raw-byte fast path for tight `prop:ident;`, `prop:ident}`, `prop:ident<EOF>`, and `sel:pseudo{`:
+	// avoids lexer checkpoint/rewind and double-lexing on minified CSS.
+	kind: _Ident_Colon_Kind
+	if t2.kind == .Ident && t2.end >= p.base_offset {
+		local_end := t2.end - p.base_offset
+		if local_end >= u32(len(p.lex.bytes)) {
+			_parse_decl_with_recovery(p, items, pending_nested_decls, in_style_rule && seen_nested_rule^, start_off)
+			return
+		}
+		next_b := p.lex.bytes[local_end]
+		if next_b == ';' || next_b == '}' {
+			_parse_decl_with_recovery(p, items, pending_nested_decls, in_style_rule && seen_nested_rule^, start_off)
+			return
+		}
+		if next_b == '{' {
+			kind = .Style_Rule
+		} else {
+			kind = _classify_ident_colon_item(p, t2)
+		}
+	} else {
+		kind = _classify_ident_colon_item(p, t2)
+	}
 
 	if kind == .Style_Rule {
 		_flush_nested_decls(p, items, pending_nested_decls)

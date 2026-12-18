@@ -153,27 +153,38 @@ scan_ident_ascii_simd :: proc "contextless" (
 	}
 	raw := raw_data(bytes)
 
+	// Peel up to 6 scalar bytes before loading NEON constants so short CSS tokens
+	// (px, rem, em, gap, rgb, var, flex, grid, color, width) avoid SIMD setup overhead.
 	if i + 16 <= n {
-		v_20 := simd.u8x16(0x20)
-		v_a := simd.u8x16('a')
-		v_alpha_span := simd.u8x16('z' - 'a')
-		v_0 := simd.u8x16('0')
-		v_digit_span := simd.u8x16(9)
-		v_dash := simd.u8x16('-')
-		v_under := simd.u8x16('_')
-
-		for i + 16 <= n {
-			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
-			lower := chunk | v_20
-			is_alpha := simd.lanes_le(lower - v_a, v_alpha_span)
-			is_digit := simd.lanes_le(chunk - v_0, v_digit_span)
-			is_extra := simd.lanes_eq(chunk, v_dash) | simd.lanes_eq(chunk, v_under)
-			ok := is_alpha | is_digit | is_extra
-			bad := ~transmute(u16)simd.extract_msbs(ok)
-			if bad != 0 {
-				return u32(i + int(intrinsics.count_trailing_zeros(bad)))
+		peel_end := i + 6
+		for i < peel_end {
+			if !ASCII_IDENT_CHAR_LUT[raw[i]] {
+				return u32(i)
 			}
-			i += 16
+			i += 1
+		}
+		if i + 16 <= n {
+			v_20 := simd.u8x16(0x20)
+			v_a := simd.u8x16('a')
+			v_alpha_span := simd.u8x16('z' - 'a')
+			v_0 := simd.u8x16('0')
+			v_digit_span := simd.u8x16(9)
+			v_dash := simd.u8x16('-')
+			v_under := simd.u8x16('_')
+
+			for i + 16 <= n {
+				chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+				lower := chunk | v_20
+				is_alpha := simd.lanes_le(lower - v_a, v_alpha_span)
+				is_digit := simd.lanes_le(chunk - v_0, v_digit_span)
+				is_extra := simd.lanes_eq(chunk, v_dash) | simd.lanes_eq(chunk, v_under)
+				ok := is_alpha | is_digit | is_extra
+				bad := ~transmute(u16)simd.extract_msbs(ok)
+				if bad != 0 {
+					return u32(i + int(intrinsics.count_trailing_zeros(bad)))
+				}
+				i += 16
+			}
 		}
 	}
 

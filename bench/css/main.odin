@@ -10,6 +10,7 @@ import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
+import css_batch "mimir_css:batch"
 import css_lexer "mimir_css:lexer"
 import css_parser "mimir_css:parser"
 import css_semantic "mimir_css:semantic"
@@ -18,6 +19,10 @@ TARGET_CORPUS_BYTES :: 384 * 1024
 WARMUP_ROUNDS :: 2
 TRIALS :: 5
 ITERS_PER_TRIAL :: 10
+BATCH_FILE_COUNT :: 2000
+BATCH_TEMPLATE_VARIANTS :: 256
+BATCH_FILE_TARGET_BYTES :: 16 * 1024
+BATCH_TRIALS :: 3
 
 Corpus_Spec :: struct {
 	name:           string,
@@ -68,6 +73,10 @@ write_template_with_id :: proc(sb: ^strings.Builder, tmpl: string, id_str: strin
 // 1. Realistic Modern Design System CSS
 // -----------------------------------------------------------------------------
 make_realistic_modern_css :: proc(allocator: mem.Allocator) -> string {
+	return make_realistic_modern_css_sized(TARGET_CORPUS_BYTES, 0, allocator)
+}
+
+make_realistic_modern_css_sized :: proc(target_bytes: int, start_id: int, allocator: mem.Allocator) -> string {
 	preamble := `/* Mimir Synthetic Modern Design System Stylesheet */
 @layer reset, tokens, layout, components, overrides;
 
@@ -181,12 +190,12 @@ make_realistic_modern_css :: proc(allocator: mem.Allocator) -> string {
 
 `
 
-	sb := strings.builder_make(0, TARGET_CORPUS_BYTES + 8192, allocator)
+	sb := strings.builder_make(0, target_bytes + 4096, allocator)
 	strings.write_string(&sb, preamble)
 
 	id_buf: [32]u8
-	idx := 0
-	for strings.builder_len(sb) < TARGET_CORPUS_BYTES {
+	idx := start_id
+	for strings.builder_len(sb) < target_bytes {
 		id_str := fmt.bprintf(id_buf[:], "%d", idx)
 		write_template_with_id(&sb, chunk, id_str)
 		idx += 1
@@ -961,4 +970,143 @@ main :: proc() {
 			s.e2e.median_mb_s, s.e2e.best_mb_s,
 		)
 	}
+
+	run_batch_e2e_benchmark(cores)
+}
+
+// -----------------------------------------------------------------------------
+// 4-Core mimir_css:batch E2E Benchmark (2,000 realistic modern CSS files)
+// -----------------------------------------------------------------------------
+Batch_Bench_Stats :: struct {
+	median_ms:   f64,
+	best_ms:     f64,
+	median_mb_s: f64,
+	best_mb_s:   f64,
+	nodes_total: u64,
+	rules_total: u64,
+}
+
+bench_batch_run :: proc(
+	files: []css_batch.Batch_File_Input,
+	total_bytes: u64,
+	num_workers: int,
+	run_semantic: bool,
+) -> Batch_Bench_Stats {
+	opts := css_batch.Batch_Options{
+		num_workers  = num_workers,
+		run_semantic = run_semantic,
+	}
+
+	// Warmup + correctness verification
+	warm_sum, warm_err := css_batch.run_batch(files, opts, context.allocator)
+	if warm_err != .None || warm_sum.errors_total != 0 || warm_sum.oom_files != 0 || warm_sum.files_total != u64(len(files)) {
+		fmt.eprintf(
+			"ERROR: batch benchmark verification failed (workers=%d sem=%v err=%v files=%d errors=%d oom=%d)\n",
+			num_workers, run_semantic, warm_err, warm_sum.files_total, warm_sum.errors_total, warm_sum.oom_files,
+		)
+		css_batch.destroy_summary(&warm_sum, context.allocator)
+		os.exit(1)
+	}
+	nodes_total := warm_sum.nodes_total
+	rules_total := warm_sum.rules_total
+	css_batch.destroy_summary(&warm_sum, context.allocator)
+
+	trials: [BATCH_TRIALS]f64
+	for t in 0 ..< BATCH_TRIALS {
+		t0 := time.tick_now()
+		sum, err := css_batch.run_batch(files, opts, context.allocator)
+		elapsed := time.duration_seconds(time.tick_since(t0))
+		assert(err == .None && sum.errors_total == 0 && sum.oom_files == 0)
+		css_batch.destroy_summary(&sum, context.allocator)
+		trials[t] = elapsed
+	}
+
+	slice.sort(trials[:])
+	best_sec := trials[0]
+	median_sec := trials[BATCH_TRIALS / 2]
+	total_mb := f64(total_bytes) / 1e6
+
+	return Batch_Bench_Stats{
+		median_ms   = median_sec * 1000.0,
+		best_ms     = best_sec * 1000.0,
+		median_mb_s = total_mb / median_sec,
+		best_mb_s   = total_mb / best_sec,
+		nodes_total = nodes_total,
+		rules_total = rules_total,
+	}
+}
+
+run_batch_e2e_benchmark :: proc(cores: int) {
+	templates := make([]string, BATCH_TEMPLATE_VARIANTS, context.allocator)
+	defer {
+		for s in templates {
+			delete(s)
+		}
+		delete(templates)
+	}
+	for v in 0 ..< BATCH_TEMPLATE_VARIANTS {
+		templates[v] = make_realistic_modern_css_sized(BATCH_FILE_TARGET_BYTES, v * 16, context.allocator)
+	}
+
+	files := make([]css_batch.Batch_File_Input, BATCH_FILE_COUNT, context.allocator)
+	paths := make([]string, BATCH_FILE_COUNT, context.allocator)
+	defer {
+		for p in paths {
+			delete(p)
+		}
+		delete(paths)
+		delete(files)
+	}
+
+	total_bytes: u64 = 0
+	for i in 0 ..< BATCH_FILE_COUNT {
+		paths[i] = fmt.aprintf("src/components/panel-%04d.css", i)
+		text := templates[i % BATCH_TEMPLATE_VARIANTS]
+		files[i] = css_batch.Batch_File_Input{
+			path = paths[i],
+			text = text,
+			id   = sp.SOURCE_ID_FIRST + sp.Source_Id(i),
+		}
+		total_bytes += u64(len(text))
+	}
+
+	par_workers := max(min(cores, 4), 1)
+	parse_1w := bench_batch_run(files, total_bytes, 1, run_semantic = false)
+	parse_nw := bench_batch_run(files, total_bytes, par_workers, run_semantic = false)
+	e2e_1w := bench_batch_run(files, total_bytes, 1, run_semantic = true)
+	e2e_nw := bench_batch_run(files, total_bytes, par_workers, run_semantic = true)
+
+	parse_speedup := parse_1w.median_ms / parse_nw.median_ms
+	e2e_speedup := e2e_1w.median_ms / e2e_nw.median_ms
+
+	fmt.printf(
+		"\n=== mimir_css:batch Multi-Core E2E Benchmark (%d files, %.2f MB total, %.1f KiB/file, %d nodes, %d rules, %d trials) ===\n",
+		BATCH_FILE_COUNT,
+		f64(total_bytes) / 1e6,
+		(f64(total_bytes) / f64(BATCH_FILE_COUNT)) / 1024.0,
+		e2e_nw.nodes_total,
+		e2e_nw.rules_total,
+		BATCH_TRIALS,
+	)
+	fmt.printf(
+		"%-24s | %-10s | %10s | %12s | %12s | %8s\n",
+		"Pipeline", "Workers", "Median ms", "Median MB/s", "Best MB/s", "Speedup",
+	)
+	fmt.println("-------------------------+------------+------------+--------------+--------------+---------")
+	fmt.printf(
+		"%-24s | %-10s | %7.2f ms | %7.2f MB/s | %7.2f MB/s | %7.2fx\n",
+		"batch:parse-only", "1 worker", parse_1w.median_ms, parse_1w.median_mb_s, parse_1w.best_mb_s, 1.0,
+	)
+	fmt.printf(
+		"%-24s | %d workers  | %7.2f ms | %7.2f MB/s | %7.2f MB/s | %7.2fx\n",
+		"batch:parse-only", par_workers, parse_nw.median_ms, parse_nw.median_mb_s, parse_nw.best_mb_s, parse_speedup,
+	)
+	fmt.printf(
+		"%-24s | %-10s | %7.2f ms | %7.2f MB/s | %7.2f MB/s | %7.2fx\n",
+		"batch:parse+semantic", "1 worker", e2e_1w.median_ms, e2e_1w.median_mb_s, e2e_1w.best_mb_s, 1.0,
+	)
+	fmt.printf(
+		"%-24s | %d workers  | %7.2f ms | %7.2f MB/s | %7.2f MB/s | %7.2fx\n",
+		"batch:parse+semantic", par_workers, e2e_nw.median_ms, e2e_nw.median_mb_s, e2e_nw.best_mb_s, e2e_speedup,
+	)
 }

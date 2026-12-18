@@ -78,9 +78,10 @@ _builder_init :: proc(
 	}
 
 	nc := int(sheet.node_count)
-	rule_cap := max(nc / 8, 8)
-	decl_cap := max(nc / 4, 16)
-	interner_cap := u32(max(nc / 8, 64))
+	top_est := len(sheet.items) + len(sheet.items) / 8
+	rule_cap := min(max(top_est, nc / 6, 8), 262144)
+	decl_cap := min(max(nc / 4, 16), 524288)
+	interner_cap := u32(min(max(nc / 8, 64), 65536))
 
 	if str.interner_init(&sem.interner, {initial_cap = interner_cap}, alloc) != nil {
 		b.oom_hit = true

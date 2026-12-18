@@ -273,6 +273,25 @@ _expand_rule_selectors :: proc(
 	has_parent := parent_sel_count > 0
 
 	for sel in rule_selectors {
+		if !has_parent {
+			if canonical, spec, fast_ok := _try_fast_flat_selector(sel, sf); fast_ok {
+				rule_max_spec = specificity_max(rule_max_spec, spec)
+				if added < cap_limit {
+					if _, err := append(out, Resolved_Selector{
+						rule_id     = rule_id,
+						span        = sel.span,
+						specificity = spec,
+						canonical   = canonical,
+						has_nesting = false,
+					}); err != nil {
+						return added, rule_max_spec, true
+					}
+					added += 1
+				}
+				continue
+			}
+		}
+
 		has_amp := selector_has_nesting(sel)
 		spec: Specificity
 		if has_parent {
@@ -357,6 +376,71 @@ _expand_rule_selectors :: proc(
 	}
 
 	return added, rule_max_spec, false
+}
+
+@(private = "file", require_results)
+_has_ascii_upper :: #force_inline proc "contextless" (s: string) -> bool {
+	for i in 0 ..< len(s) {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
+// Zero-copy fast path for flat, unescaped, single-compound simple selectors (`div`, `*`, `.cls`, `#id`):
+// slices `sf.text` directly and returns exact specificity without scratch formatting or arena copying.
+@(private = "file", require_results)
+_try_fast_flat_selector :: #force_inline proc "contextless" (
+	sel: css_ast.Complex_Selector,
+	sf: ^source.Source_File,
+) -> (
+	canonical: string,
+	spec: Specificity,
+	ok: bool,
+) {
+	if len(sel.compounds) != 1 || (.Has_Nesting in sel.flags) || sf == nil {
+		return "", {}, false
+	}
+	comp := sel.compounds[0]
+	if comp.combinator_before != .None || (.Has_Nesting in comp.flags) {
+		return "", {}, false
+	}
+	raw := _slice_source_span(sf, sel.span)
+	if len(raw) == 0 || len(raw) > MAX_CANONICAL_SELECTOR_BYTES {
+		return "", {}, false
+	}
+
+	if comp.type_sel != nil {
+		if len(comp.sub_selectors) != 0 {
+			return "", {}, false
+		}
+		ts := comp.type_sel
+		if (.Has_Ns in ts.flags) || (.Escaped in ts.flags) {
+			return "", {}, false
+		}
+		if len(raw) != len(ts.name) || _has_ascii_upper(raw) {
+			return "", {}, false
+		}
+		is_univ := (.Universal in ts.flags) || ts.name == "*" || len(ts.name) == 0
+		return raw, SPECIFICITY_ZERO if is_univ else SPECIFICITY_TYPE, true
+	}
+
+	if len(comp.sub_selectors) != 1 {
+		return "", {}, false
+	}
+	#partial switch s in comp.sub_selectors[0] {
+	case ^css_ast.Class_Selector:
+		if s != nil && !(.Escaped in s.flags) && len(raw) == len(s.name) + 1 && raw[0] == '.' {
+			return raw, SPECIFICITY_CLASS, true
+		}
+	case ^css_ast.Id_Selector:
+		if s != nil && !(.Escaped in s.flags) && len(raw) == len(s.name) + 1 && raw[0] == '#' {
+			return raw, SPECIFICITY_ID, true
+		}
+	}
+	return "", {}, false
 }
 
 @(private = "file", require_results)

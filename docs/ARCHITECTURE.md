@@ -1,14 +1,20 @@
 # `mimir` — Architecture & Contract Specification
 
-**Project:** `mimir` — High-performance, AI-agent-first JavaScript/TypeScript compiler & tooling foundation in **Odin** (`dev-2026-12`).  
-**Collection:** `-collection:mimir=packages/core` (`import "mimir:span"`, `import "mimir:ast"`, `import "mimir:parser"`, `import "mimir:semantic"`, ...)  
-**Monorepo Layout:** Core library packages live under `packages/core/` (isolated downward-only DAG); future higher-level tools (`packages/lint/`, `packages/fmt/`, `packages/check/`, `packages/cli/`, etc.) live as sibling directories under `packages/` and depend strictly downward on `packages/core/`.  
-**Scope:** Pure JS/TS (`js`, `mjs`, `cjs`, `ts`, `mts`, `cts`) first; architected day-1 for **JSX, TSX, Svelte, Vue**, and downstream platform tools (linter, formatter, incremental TS typechecker, test runner/coverage, LSP).  
-**Quality Gate:** `Makefile` + `scripts/` enforcing strict `-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors`, `#+vet explicit-allocators`, `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`, and `-sanitize:address`.
+**Project:** `mimir` — High-performance, AI-agent-first JavaScript, TypeScript, Modern CSS & TOML compiler & tooling foundation in **Odin** (`dev-2026-12`).  
+**Collections:**
+- `-collection:mimir=packages/core` — 14 JS/TS core packages, L0–L6 (`import "mimir:span"`, `import "mimir:ast"`, `import "mimir:parser"`, `import "mimir:semantic"`, ...)
+- `-collection:mimir_css=packages/css` — 7 modern CSS packages (`import "mimir_css:syntax"`, `import "mimir_css:lexer"`, `import "mimir_css:ast"`, `import "mimir_css:parser"`, `import "mimir_css:values"`, `import "mimir_css:semantic"`, `import "mimir_css:batch"`)
+- `packages/toml/` (`package mimir_toml`) — standalone, config-agnostic TOML v1.0.0 arena parser & zero-alloc query API
+
+**Monorepo Layout:** `packages/core/` (JS/TS L0–L6), `packages/css/` (modern CSS foundation), and `packages/toml/` (standalone TOML v1.0.0) form isolated downward-only DAGs; future higher-level tools (`packages/lint/`, `packages/fmt/`, `packages/check/`, `packages/cli/`, etc.) live as sibling directories under `packages/` and depend strictly downward.  
+**Scope:** Pure JS/TS (`js`, `mjs`, `cjs`, `ts`, `mts`, `cts`), Modern CSS (Syntax L3, Selectors L4/L5, Nesting L1, 2023–2026 specs + embedded SFCs/dialects), and TOML v1.0.0; architected day-1 for **JSX, TSX, Svelte, Vue**, and downstream platform tools (linter, formatter, minifier, incremental TS typechecker, test runner/coverage, LSP).  
+**Quality Gate:** `Makefile` + `scripts/` enforcing strict `-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors`, `#+vet explicit-allocators`, `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`, and `-sanitize:address` (`make verify`, `make verify PKG=css`, `make verify PKG=toml`, `make verify PKG=examples`, `make bench PKG=css`).
 
 ---
 
-## 1. Package Map & Acyclic DAG (14 Packages, L0 -> L6)
+## 1. Package Maps & Acyclic DAGs
+
+### 1.1 Core JS/TS DAG (`-collection:mimir=packages/core`, 14 Packages, L0 -> L6)
 
 ```mermaid
 flowchart TD
@@ -77,6 +83,35 @@ flowchart TD
 ```
 
 *Direct composition + optional L6 `mimir:batch`:* Consumers compose `mimir:source`, `mimir:parser`, `mimir:semantic`, and `mimir:diag` directly for a single unambiguous API path; `mimir:batch` (added in Phase 7) provides an optional multi-threaded worker-pool orchestrator with thread-local `@(align=64)` arenas without wrapping lower-layer options.
+
+### 1.2 Modern CSS DAG (`-collection:mimir_css=packages/css`, 7 Packages)
+
+```mermaid
+flowchart TD
+    core_l01["mimir: arena, span, str, source, diag"]
+    css_syntax["mimir_css:syntax"]
+    css_lexer["mimir_css:lexer"]
+    css_ast["mimir_css:ast"]
+    css_parser["mimir_css:parser"]
+    css_values["mimir_css:values"]
+    css_semantic["mimir_css:semantic"]
+    css_batch["mimir_css:batch"]
+
+    core_l01 --> css_syntax
+    css_syntax --> css_lexer
+    css_syntax --> css_ast
+    css_lexer --> css_parser
+    css_ast --> css_parser
+    css_lexer --> css_values
+    css_ast --> css_values
+    css_ast --> css_semantic
+    css_values --> css_semantic
+    css_parser --> css_batch
+    css_semantic --> css_batch
+```
+
+### 1.3 Standalone TOML (`packages/toml/`, `package mimir_toml`)
+Depends strictly on `mimir:{arena, span, source, diag}` with zero coupling to JS/TS or CSS packages.
 
 ---
 
@@ -248,7 +283,9 @@ Populated during parse (unless `Parse_Options.skip_module_record == true`) to po
 | `2000..=2999` | `S` | Semantic JS (`S2001..S2999`) |
 | `3000..=3999` | `T` | TypeScript Parser & Semantic (`T3001..T3999`, static LUT to `TSxxxx`) |
 | `4000..=4999` | `R` | RegExp (`R4001..R4999`) |
-| `5000..=8999` | — | Reserved future core (`H5xxx` Host/SFC, `F6xxx` Fmt, `M7xxx` Module Graph) |
+| `5000..=6999` | `H` / `F` | Reserved future core (`H5xxx` Host/SFC, `F6xxx` Fmt) |
+| `7000..=7999` | `M` | TOML v1.0.0 (`M7001..M7099` Lexer, `M7200..M7299` Parser/Semantic; `packages/toml`) |
+| `8000..=8999` | `C` | Modern CSS (`C8001..C8199` Lexer, `C8200..C8599` Parser, `C8600..C8799` Values, `C8800..C8999` Semantic; `mimir_css:syntax`) |
 | `9000..=65535` | `X` | Downstream / custom lint rules (`X9000` generic custom + `tag` rule slug, or `X9001..`) |
 
 ### 7.2 Flat 120-Byte `Diagnostic` & Hybrid 0-Alloc/Multi-Edit Fixes
@@ -288,7 +325,8 @@ Even on malformed or fatal input, `Parse_Result` guarantees:
 1. **Single host `Source_File`:** `source.slice(sf, s)` universally subtracts `sf.descriptor.base_offset`.
 2. **`parser.parse_section(a, &host_sf, range, section_desc, bag)`:** Slices `host_sf.text[range.start:range.end]` internally and anchors all spans in host-file offsets (exact `.svelte`/`.vue` line:col in `Line_Index` & `mimir:diag`).
 3. **`parser.parse_expression_until(a, &host_sf, start_offset, stop_set, section_desc, bag)`:** Returns `Expr_Parse_Result{expr, end_offset, stop_token, has_errors, panicked}` so template scanners resume at the exact byte offset.
-4. **`semantic.Dialect_Hooks`:** Optional `{user_data, on_enter_root, on_exit_root}` + `declare_synthetic_symbol` (`$state`, `$derived`, `defineProps`), `push_scope`/`pop_scope`, and `visit_extra_expr` — zero cost when `dialect_hooks == nil`.
+4. **`css_parser.parse_section(a, &host_sf, range, bag, opts)`:** Anchors embedded `<style>` (`.Embedded_Style` + `.Svelte_Compat`/`.Vue_Scoped`, optional `host_stop_tag`) and inline `style=""` (`.Inline_Declarations` + `.Html_Quote_Entities`) directly in the same host `Source_File` byte coordinates (demonstrated full-stack in `examples/svelte_adapter.odin`).
+5. **`semantic.Dialect_Hooks`:** Optional `{user_data, on_enter_root, on_exit_root}` + `declare_synthetic_symbol` (`$state`, `$derived`, `defineProps`), `push_scope`/`pop_scope`, and `visit_extra_expr` — zero cost when `dialect_hooks == nil`.
 
 ---
 
@@ -323,7 +361,35 @@ Plugin hosting, rule runners, formatters, typecheckers, test runners, and LSP se
 
 ---
 
-## 10. Build & Execution Roadmap (Phases 0–7 Complete)
+## 10. Modern CSS Engine (`packages/css/`) & Standalone TOML (`packages/toml/`)
+
+### 10.1 Modern CSS Architecture (`-collection:mimir_css=packages/css`, 7 Packages)
+
+| Package | Key Types & Contracts |
+|---|---|
+| `mimir_css:syntax` | 12B `Token` (`Token_Kind`, `Token_Flags`, `aux`), 4B `Css_Source_Options` (`Css_Embedding_Kind` + `Css_Dialect_Flags`, `css_options_from_path`), dense `u32` IDs (`Node_Id`, `Rule_Id`, `Layer_Id`, `At_Property_Id`, `Custom_Prop_Id`, `Var_Ref_Id`, `Keyframe_Id`, `Container_Id`, all `*_NONE = max(u32)`), ASCII case-insensitive LUTs (at-rules, units, pseudos, properties), `C8001..C8999` diag codes. |
+| `mimir_css:lexer` | CSS Syntax L3 + modern CSS NEON/SIMD lexer, CSS escape decoding, 5 `Lex_Context` modes (`Regular`, `Unicode_Range`, `Nth`, `Tailwind_Utility`, `Tailwind_Utility_Name`), lazy comment trivia side-table, POD `Lexer_Checkpoint` rewind, `host_stop_tag` (e.g. `</style>`). |
+| `mimir_css:ast` | **64 concrete AST nodes** (`Css_Node_Kind` `1..=64`; `65..=127` reserved), 16B primary pointer unions (`!no_nil`, `!shared_nil`, tag `@ +8`), O(1) `Node_Header{span, id}`, 128-bit `Css_Node_Kind_Set`, 5 explicit `Bogus_*` recovery nodes (`Bogus_Rule`/`Decl`/`Selector`/`Sub_Selector`/`At_Rule`), `core:reflect` layout/bijection/zero-heap invariant suite, `walk_stylesheet`, `node_at_offset`, `Comment_Table`. |
+| `mimir_css:parser` | Stack-allocated cache-line-packed recursive-descent parser (`DEFAULT_MAX_RECURSION_DEPTH = 512`, `DEFAULT_MAX_RECOVERIES = 64`), `parse`, `parse_section`, `parse_selector_list_string`, `parse_declaration_list_string`, opt-in `retain_tokens` & `attach_comments`, total partial-AST & `.Static_VM` OOM safety. |
+| `mimir_css:values` | Typed micro-grammar parsers & evaluators: Color L4/L5 (hex, named/system, `rgb`/`hsl`/`oklch`/`oklab`/`lab`/`lch`/`hwb`/`color()`, relative colors, `alpha()`, `light-dark()`, multi-color `color-mix()`), dimensions/ratios & canonical unit conversions, `calc()`/`Math_Expr` parser + constant-folding `simplify_math_expr`, `An+B` (`an_plus_b_matches`), `@property` `<syntax>` parser & `validate_property_value`, `@media`/`@container`/`@supports` condition lowering & `evaluate_supports`. |
+| `mimir_css:semantic` | Single-pass arena `Semantic_Model`: `#soa` `Rule_Entry` tree (`#soa_split span`) + O(log R) `rule_at_offset`, CSS Nesting L1 selector resolution & specificity (`compute_selector_specificity`, `specificity_cmp`), custom properties / `@property` / `var()` resolution (`unresolved_var_refs` + `synthetic_custom_properties` + `custom_properties_open`), `@layer`/`@keyframes`/`@container`/`@function` registries. |
+| `mimir_css:batch` | Multi-threaded worker pool (`run_batch`, `destroy_summary`) with per-worker arenas, optional `run_semantic`, deterministic input-order `Batch_File_Result`, escaping diag cloning, and worker-thread `File_Callback`. |
+
+- **Embedding modes (`Css_Embedding_Kind`):** `Stylesheet`, `Embedded_Style`, `Inline_Declarations`, `Styled_Snippet`.
+- **Dialect flags (`Css_Dialect_Flags`):** `Css_Modules`, `Vue_Scoped`, `Svelte_Compat`, `Tailwind_V4`, `Allow_Line_Comments`, `Custom_Media`, `Html_Quote_Entities`.
+- **Modern 2023–2026 CSS coverage** (detailed matrix in [CSS_MODERN_FEATURES.md](CSS_MODERN_FEATURES.md)): Full CSS Syntax L3, Selectors L4/L5, CSS Nesting L1 (`Nested_Declarations` interleaved order), `if()`, typed `attr()`, `@function`, `@container` (name-only, `scroll-state()`, `anchored()`, `style()` ranges), `@supports` (`at-rule()`, `named-feature()`), `@scope`, `@starting-style`, `@layer`, `@property`, `@keyframes scroll 50%`, `::scroll-button(*)`, `:heading()`, chained pseudos, `revert-rule`.
+- **Verified conformance & ARM64 Pi 5 benchmarks:**
+  - Conformance: Biome `ok/` **181/181** pure CSS (100%), Biome `error/` **150/150** safe recovery, Biome `analyze/` **215/215**, **1,200-case** deterministic fuzzer, **4–32 KiB `.Static_VM`** OOM suite.
+  - Benchmarks (`make bench PKG=css`): **21 : 0** sweep vs Rust `cssparser v0.37.0` (**1.48×–1.92×** lexer) and `lightningcss v1.0.0-alpha.72` (**2.02×–4.38×** parser, **1.58×–3.55×** full Parse+Semantic E2E vs `lightningcss` parse alone).
+
+### 10.2 Standalone TOML v1.0.0 (`packages/toml/`, `package mimir_toml`)
+- **Contract:** Config-agnostic TOML v1.0.0 arena parser (`parse`, `parse_string`) with zero heap containers in the document graph, UTF-8 BOM stripping, host `base_offset` spans, `DEFAULT_MAX_DEPTH = 128`, `DEFAULT_MAX_ERRORS = 64`, `M7001..M7999` diagnostics, and graceful OOM reporting (`oom_hit`).
+- **Compact data layout:** 32B `Value` (16B `#raw_union` `Value_Payload` + 8B `Span` + `Value_Kind` + `is_array_of_tables`), 16B `Date_Time` (all 4 RFC 3339 / TOML v1.0.0 temporal forms), ordered `Table` with automatic arena-allocated open-addressing hash index above 16 keys (`Table_Kind` enforces strict redefinition & inline-table/static-array immutability rules).
+- **Zero-alloc query API:** `table_get`, `table_has_key`, `table_get_path(root, "a", "b", ...)`, and typed accessors `table_get_{string,int,float,bool,table,array,datetime}`.
+
+---
+
+## 11. Build & Execution Roadmap
 
 | Phase | Status | Branch & Packages | Exit Gate (Verified) |
 |---|---|---|---|
@@ -334,4 +400,5 @@ Plugin hosting, rule runners, formatters, typecheckers, test runners, and LSP se
 | **Phase 4 (L4 JS Parser)** | **Done** | `mimir:parser` (`js_*.odin`, cover grammar, arrows, classes, modules, `Module_Record_Builder`) | `regex_div`, JS `misc/{pass,fail}`, `node_ids`, span monotonicity & partial-AST safety fuzz tests pass. |
 | **Phase 5 (L4 TS + Regex)** | **Done** | `mimir:parser` (`ts_*.odin`, `ts_type_args.odin`, TLA `Unambiguous`, `Comment_Attacher`, `parse_section`), `mimir:regex` | **110/110** JS pass, **87/87** TS pass + **185/185** TS fail, **18:0** vs Oxc `0.139.0` (98 MB/s JS / 92 MB/s TS). |
 | **Phase 6 (L4 CFG + L5 Semantic)** | **Done** | `mimir:cfg`, `mimir:semantic` (`Scoping`, `Ast_Nodes`, `Class_Table`, `Enum_Data`, 29 JS + 14 TS early checkers, `Dialect_Hooks`) | **43/43** CFG, **302/302** semantic + **197/197** pass, **6:0** vs Oxc `0.139.0` (142 MB/s, 1.46×), 0 leaks + ASan green. |
-| **Phase 7 (Hardening & Smoke Tools)** | **Done** | `mimir:batch`, cross-layer benchmarks, 4 downstream AI-agent smoke tools (`examples/{mini_linter,ts_stripper,mini_formatter,svelte_adapter}.odin`), compact `README.md` | All 4 smoke tools pass `panic_allocator` + ASan + strict `-vet*`; documented ARM64 benchmarks vs Oxc `0.139.0`. |
+| **Phase 7 (Hardening & Smoke Tools)** | **Done** | `mimir:batch`, cross-layer benchmarks, JS/TS smoke tools (`examples/{mini_linter,ts_stripper,mini_formatter,svelte_adapter}.odin`), compact `README.md` | Smoke tools pass `panic_allocator` + ASan + strict `-vet*`; documented ARM64 benchmarks vs Oxc `0.139.0`. |
+| **Phase 8 (TOML & Modern CSS Foundation)** | **Done** | `feat/css-foundation`: `packages/toml/` (`package mimir_toml`), `packages/css/` (`mimir_css:{syntax,lexer,ast,parser,values,semantic,batch}`), `examples/{css_linter,css_minifier}.odin`, full-stack `examples/svelte_adapter.odin`, `docs/CSS_MODERN_FEATURES.md` | Biome `ok/` **181/181**, `error/` **150/150**, `analyze/` **215/215**, 1,200-case fuzzer, 4–32 KiB `.Static_VM` OOM suite, **21:0** ARM64 Pi 5 sweep vs `cssparser v0.37.0` & `lightningcss v1.0.0-alpha.72`, `make verify` green across `core`/`css`/`toml`/`examples`. |
