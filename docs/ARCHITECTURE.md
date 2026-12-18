@@ -7,7 +7,7 @@
 
 ---
 
-## 1. Package Map & Acyclic DAG (13 Packages, L0 -> L5)
+## 1. Package Map & Acyclic DAG (14 Packages, L0 -> L6)
 
 ```mermaid
 flowchart TD
@@ -75,7 +75,7 @@ flowchart TD
     cfg --> semantic
 ```
 
-*No L6 facade in Phases 0-6:* Consumers compose `mimir:source`, `mimir:parser`, `mimir:semantic`, and `mimir:diag` directly for a single unambiguous API path. An optional thin `mimir:batch` worker-pool orchestrator may be added in Phase 7 without wrapping options.
+*Direct composition + optional L6 `mimir:batch`:* Consumers compose `mimir:source`, `mimir:parser`, `mimir:semantic`, and `mimir:diag` directly for a single unambiguous API path; `mimir:batch` (added in Phase 7) provides an optional multi-threaded worker-pool orchestrator with thread-local `@(align=64)` arenas without wrapping lower-layer options.
 
 ---
 
@@ -109,18 +109,26 @@ flowchart TD
 
 ## 3. Memory Lifecycle, `dev-2026-12` Layouts & ASan Contract
 
-### 3.1 `mimir:arena` (`core:mem/virtual` + ASan Poisoning)
+### 3.1 `mimir:arena` (Custom Single-Threaded 5-Instruction VM Bump Arena + ASan Poisoning)
 ```odin
 Arena :: struct {
-	raw:            virtual.Arena, // initialized with flags = {.Single_Thread}
-	trim_threshold: uint,          // default 16 MiB
-	trim_keep:      uint,          // default  4 MiB
+	cur:                 uintptr,    // hot bump cursor (always 8B-aligned; +0..+7)
+	end:                 uintptr,    // committed block end (64B-aligned; +8..+15)
+	curr_block:          ^Block,     // active OS virtual-memory reservation block
+	prev_blocks_used:    uint,
+	default_commit_size: uint,       // default 1 MiB
+	min_block_size:      uint,       // default 64 MiB (.Static_VM) / 4 MiB (.Growing_VM)
+	trim_threshold:      uint,       // default 16 MiB
+	trim_keep:           uint,       // default  4 MiB
+	temp_count:          uint,
+	mode:                Arena_Mode, // .Static_VM (default) or .Growing_VM
 }
 ```
-- **Default mode:** `.Static` (`64 MiB` virtual reserve, `1 MiB` commit, `{.Single_Thread}` disables atomic CAS on bump fast path).
-- **Live usage & in-place trim:** Always read `virtual.arena_total_used(&a.raw)` (never stale `a.raw.total_used`). On `arena.reset(&a)`, if usage exceeded `trim_threshold`, call `virtual.arena_trim(&a.raw, keep = a.trim_keep)` to decommit physical pages without releasing the 64 MiB VM reservation.
+- **5-instruction bump fast path:** Hot `cur`/`end` pointers occupy bytes `0..15` with an 8-byte alignment invariant on `cur`, eliminating atomic CAS and runtime alignment instructions for `align_of(T) <= 8` (`alloc`, `alloc_uninit`, `alloc_clone`, `alloc_slice`, `alloc_slice_clone_fast`).
+- **Default mode:** `.Static_VM` (`64 MiB` virtual reserve, `1 MiB` initial commit via `core:mem/virtual`). `.Growing_VM` chains OS reservations when unbounded growth is required.
+- **Live usage & in-place trim:** `arena.total_used(&a)` computes live bytes directly from `a.cur - uintptr(a.curr_block.base)`. On `arena.reset(&a)`, if usage or commit exceeded `trim_threshold`, `arena.trim(&a, a.trim_keep)` calls `virtual.decommit` in place without releasing the 64 MiB VM reservation.
 - **ASan shadow poisoning (`ASAN_ENABLED :: .Address in ODIN_SANITIZER_FLAGS` — 0 cycles in non-ASan builds):**
-  - Unpoison blocks before `arena_free_all` / `arena_temp_end` / `arena_destroy` (prevents poisoned alignment-gap traps during `mem.zero` and stale shadow bytes across `linux.munmap`) and poison free tails after init/reset/temp_end.
+  - Unpoison blocks before reset / `temp_end` / `trim` / `destroy` (preventing poisoned alignment-gap traps during `mem.zero` and stale shadow bytes across `linux.munmap`) and poison free tails after init/reset/`temp_end`.
 
 ### 3.2 Ownership & 10,000-File Parallel Execution
 | Artifact | Owner | Lifetime Invariant |
@@ -201,7 +209,7 @@ Zero value `Parse_Options{}` is the canonical default:
 1. **Primary union layout (`core:reflect`):** Every primary union has `size == 16`, `!no_nil`, `!shared_nil`, `tag_offset == 8`, all variants `^Struct`, and is a subset of `Ast_Node`.
 2. **Concrete header layout (`core:reflect`):** Every `Ast_Node` struct has `span: span.Span` at offset `0`, `id: syntax.Node_Id` at offset `8`, non-packed, size `<= 160` (except `Program`).
 3. **Zero heap containers in AST (`core:reflect`):** No `[dynamic]T`, `map[K]V`, `[dynamic; N]T`, or `#soa[dynamic]` anywhere in the reachable AST type graph.
-4. **Bijection (`core:reflect`):** Exact 1-to-1 match between active `Ast_Kind` enum names (`1..=195`) and `Ast_Node` union variants (`196..=223` reserved JSX, `224..=255` reserved Host).
+4. **Bijection (`core:reflect`):** Exact 1-to-1 match between active `Ast_Kind` enum names (`1..=180`) and `Ast_Node` union variants (`181..=195` reserved future JS/TS, `196..=223` reserved JSX, `224..=255` reserved Host).
 5. **Parent-Encloses-Child Span Monotonicity:** For every non-`Invalid_*` parent `P` and child `C`, `P.span.start <= C.span.start && C.span.end <= P.span.end` (enables sound O(depth) `node_at_offset` pruning).
 6. **Erasable-TS Span Invariants:** Every erasable TypeScript construct (`Ts_Type_Annotation`, `Ts_Type_Param_Decl`, `Ts_Type_Param_Instantiation`, `Ts_As_Expr` type tail, `Ts_Satisfies_Expr` type tail, `Ts_Non_Null_Expr` `!`, `Ts_Interface_Decl`, `Ts_Type_Alias_Decl`, `import type` / `export type` specifiers, `declare` decls, modifiers) carries exact byte spans covering its full erasable source range (including leading `:` / `as` / `satisfies` where owned by the node) so zero-codegen TS stripping maps 1:1 to `[]source.Text_Edit`.
 
@@ -314,15 +322,15 @@ Plugin hosting, rule runners, formatters, typecheckers, test runners, and LSP se
 
 ---
 
-## 10. Build & Execution Roadmap
+## 10. Build & Execution Roadmap (Phases 0–7 Complete)
 
-| Phase | Branch & Packages | Parallel Subagent Tracks | Exit Gate |
+| Phase | Status | Branch & Packages | Exit Gate (Verified) |
 |---|---|---|---|
-| **Phase 0** | `feat/phase0-scaffolding`: Repo rename (`mimir`), `docs/ARCHITECTURE.md`, `Makefile`, `scripts/`, `ols.json`, `odinfmt.json` | Single track | `make check`, `make test`, `make asan`, `make bench`, `make verify` green. |
-| **Phase 1 (L0-L1)** | `mimir:arena`, `mimir:span`, `mimir:str`, `mimir:source`, `mimir:diag` | **3 parallel worktree tracks:** (A) `arena` + `span`, (B) `str`, (C) `source` + `diag` | `#assert` layouts, 0 leaks, ASan arena poisoning verified, UTF-16/WTF-8/JSONL/`apply_edits` golden tests pass. |
-| **Phase 2 (L2-L3)** | `mimir:syntax`, `mimir:ast` (JS+TS nodes, `Walk_Ctx`/`Visitor`/`Traverse_Visitor`, `node_at_offset`), `mimir:ecmascript` | **2 parallel tracks:** `syntax` -> `ast` + `ecmascript` | Full `core:reflect` invariant suite + `Symbol_Flags` merging matrix + exhaustive op/prec LUT tests. |
-| **Phase 3 (L4 Lexer)** | `mimir:lexer` (256-dispatch, `#simd[16]u8`, 512-slot PHF keywords, numbers, WTF-8 strings, templates, `Trivia_Builder`) | **2 parallel tracks:** core lexer + `Trivia_Builder`/Oxc test ports | `oxc_lexer` diagnostics/keywords/module_goal/whitespace/template CRLF suites + MB/s baseline. |
-| **Phase 4 (L4 JS Parser)** | `mimir:parser` (`js_*.odin`, cover grammar, arrows, classes, modules, `Module_Record_Builder`) | **2 parallel tracks:** expressions/cover/arrows + statements/classes/modules | `regex_div`, JS `misc/{pass,fail}`, `node_ids`, span monotonicity & partial-AST safety fuzz tests. |
-| **Phase 5 (L4 TS + Regex)** | `mimir:parser` (`ts_*.odin`, `ts_type_args.odin`, TLA `Unambiguous`, `Comment_Attacher`, `parse_section`), `mimir:regex` | **3 parallel tracks:** TS grammar + TLA/comments/section + `mimir:regex` | 24 `unambiguous-await-*`, `comment_attachment`, erasable-TS spans, TS `misc/{pass,fail}`, `oxc_regular_expression`, linear `<` bench. |
-| **Phase 6 (L4 CFG + L5 Semantic)** | `mimir:cfg`, `mimir:semantic` (`Scoping`, `Ast_Nodes`, `Class_Table`, `Enum_Data`, 29 JS + 14 TS early checkers) | **3 parallel tracks:** `cfg` (43 `.js` fixtures) + core `semantic` (302 JS/TS pairs) + early checkers/enums | All 302 JS/TS semantic fixtures + 43 CFG fixtures + reflexivity invariants + 0 leaks + ASan green. |
-| **Phase 7 (Hardening)** | Cross-layer benchmarks (`checker.ts`, `react-dom`, `three.js`), AI-agent consumer smoke tools, optional `mimir:batch` | **2 parallel tracks:** profiling/tuning + consumer ergonomics verification | Documented MB/s benchmarks, 10k-file zero-leak stress test. |
+| **Phase 0** | **Done** | `feat/phase0-scaffolding`: Repo rename (`mimir`), `docs/ARCHITECTURE.md`, `Makefile`, `scripts/`, `ols.json`, `odinfmt.json` | `make check`, `make test`, `make asan`, `make bench`, `make verify` green. |
+| **Phase 1 (L0-L1)** | **Done** | `mimir:arena`, `mimir:span`, `mimir:str`, `mimir:source`, `mimir:diag` | `#assert` layouts, 0 leaks, ASan arena poisoning, UTF-16/WTF-8/JSONL/`apply_edits` golden tests pass. |
+| **Phase 2 (L2-L3)** | **Done** | `mimir:syntax`, `mimir:ast` (180 JS+TS nodes, `Walk_Ctx`/`Visitor`/`Traverse_Visitor`, `node_at_offset`), `mimir:ecmascript` | Full `core:reflect` invariant suite + `Symbol_Flags` merging matrix + exhaustive op/prec LUT tests. |
+| **Phase 3 (L4 Lexer)** | **Done** | `mimir:lexer` (256-dispatch, 64B NEON/SIMD, 512-slot PHF keywords, WTF-8 strings/templates, `Trivia_Builder`) | Oxc lexer suites pass; **10:0** vs Oxc `0.139.0` fat-LTO (up to 291 MB/s ARM64). |
+| **Phase 4 (L4 JS Parser)** | **Done** | `mimir:parser` (`js_*.odin`, cover grammar, arrows, classes, modules, `Module_Record_Builder`) | `regex_div`, JS `misc/{pass,fail}`, `node_ids`, span monotonicity & partial-AST safety fuzz tests pass. |
+| **Phase 5 (L4 TS + Regex)** | **Done** | `mimir:parser` (`ts_*.odin`, `ts_type_args.odin`, TLA `Unambiguous`, `Comment_Attacher`, `parse_section`), `mimir:regex` | **110/110** JS pass, **87/87** TS pass + **185/185** TS fail, **18:0** vs Oxc `0.139.0` (98 MB/s JS / 92 MB/s TS). |
+| **Phase 6 (L4 CFG + L5 Semantic)** | **Done** | `mimir:cfg`, `mimir:semantic` (`Scoping`, `Ast_Nodes`, `Class_Table`, `Enum_Data`, 29 JS + 14 TS early checkers, `Dialect_Hooks`) | **43/43** CFG, **302/302** semantic + **197/197** pass, **6:0** vs Oxc `0.139.0` (142 MB/s, 1.46×), 0 leaks + ASan green. |
+| **Phase 7 (Hardening & Smoke Tools)** | **Done** | `mimir:batch`, cross-layer benchmarks, 4 downstream AI-agent smoke tools (`examples/{mini_linter,ts_stripper,mini_formatter,svelte_adapter}.odin`), compact `README.md` | All 4 smoke tools pass `panic_allocator` + ASan + strict `-vet*`; documented ARM64 benchmarks vs Oxc `0.139.0`. |
