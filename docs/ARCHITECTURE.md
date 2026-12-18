@@ -1,7 +1,7 @@
 # `mimir` — Architecture & Contract Specification
 
-**Project:** `mimir` — High-performance, AI-agent-first **JavaScript, TypeScript, Modern CSS, HTML5, Markdown, XML, JSON/JSONC, YAML & TOML** compiler & tooling foundation in **Odin** (`dev-2026-12`) — **27 workspace packages**.  
-**Collections & Standalone Packages:**
+**Project:** `mimir` — High-performance, AI-agent-first **JavaScript, TypeScript, Modern CSS, Svelte 5, HTML5, Markdown, XML, JSON/JSONC, YAML & TOML** compiler & tooling foundation in **Odin** (`dev-2026-12`) — **28 workspace packages**.  
+**Collections & Standalone/SFC Packages:**
 - `-collection:mimir=packages/core` — 14 JS/TS core packages, L0–L6 (`import "mimir:span"`, `import "mimir:ast"`, `import "mimir:parser"`, `import "mimir:semantic"`, ...)
 - `-collection:mimir_css=packages/css` — 7 Modern CSS 2023–2026 packages (`import "mimir_css:syntax"`, `import "mimir_css:lexer"`, `import "mimir_css:ast"`, `import "mimir_css:parser"`, `import "mimir_css:values"`, `import "mimir_css:semantic"`, `import "mimir_css:batch"`)
 - Standalone data & markup packages (6 packages, strictly downward on `mimir:{arena,span,source,diag}`):
@@ -11,10 +11,12 @@
   - `packages/xml/` (`package mimir_xml`) — XML 1.0 Fifth Ed + Namespaces 1.0 (`M7650..M7699`)
   - `packages/html/` (`package mimir_html`) — WHATWG HTML5 tokenizer + lossless tooling parser (`M7700..M7849`)
   - `packages/yaml/` (`package mimir_yaml`) — YAML 1.2.2 Core Schema + pointer-graph aliases (`M7850..M7999`)
+- Polyglot SFC package (1 package, composing `mimir:{parser,semantic}` + `mimir_css:{parser,semantic}` + `mimir_html`):
+  - `packages/svelte/` (`package mimir_svelte`) — Svelte 5.61.1 SFC + `.svelte.ts`/`.svelte.js` engine (`H5000..=H5299`)
 
-**Monorepo Layout:** `packages/core/` (14 JS/TS packages, L0–L6), `packages/css/` (7 Modern CSS packages), and 6 standalone engines (`packages/{toml,json,md,xml,html,yaml}/`) form isolated downward-only DAGs (**27 total workspace packages**); future higher-level tools (`packages/lint/`, `packages/fmt/`, `packages/check/`, `packages/cli/`, etc.) live as sibling directories under `packages/` and depend strictly downward.  
-**Scope:** Pure JS/TS (`js`, `mjs`, `cjs`, `ts`, `mts`, `cts`), Modern CSS (Syntax L3, Selectors L4/L5, Nesting L1, 2023–2026 specs + embedded SFCs/dialects), HTML5 (WHATWG + SVG/MathML + template `{expr}` hooks), Markdown (CommonMark 0.31.2 + GFM + Frontmatter), XML 1.0 + Namespaces 1.0 (`allow_fragment`), JSON/JSONC, YAML 1.2.2, and TOML v1.0.0; architected day-1 for **JSX, TSX, Svelte, Vue**, and downstream platform tools (linter, formatter, minifier, incremental TS typechecker, test runner/coverage, LSP).  
-**Quality Gate:** `Makefile` + `scripts/` enforcing strict `-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors`, `#+vet explicit-allocators`, `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`, and `-sanitize:address` (`make verify`, `make verify PKG={core,css,toml,json,md,xml,html,yaml,examples}`, `make bench PKG={css,json,md,xml,html,yaml}`).
+**Monorepo Layout:** `packages/core/` (14 JS/TS packages, L0–L6), `packages/css/` (7 Modern CSS packages), and 7 standalone/SFC engines (`packages/{toml,json,md,xml,html,yaml,svelte}/`) form isolated downward-only DAGs (**28 total workspace packages**); future higher-level tools (`packages/lint/`, `packages/fmt/`, `packages/check/`, `packages/cli/`, etc.) live as sibling directories under `packages/` and depend strictly downward.  
+**Scope:** Pure JS/TS (`js`, `mjs`, `cjs`, `ts`, `mts`, `cts`), Modern CSS (Syntax L3, Selectors L4/L5, Nesting L1, 2023–2026 specs + embedded SFCs/dialects), **Svelte 5.61.1** SFCs (`.svelte`) & rune modules (`.svelte.ts`/`.svelte.js`), HTML5 (WHATWG + SVG/MathML + template `{expr}` hooks), Markdown (CommonMark 0.31.2 + GFM + Frontmatter), XML 1.0 + Namespaces 1.0 (`allow_fragment`), JSON/JSONC, YAML 1.2.2, and TOML v1.0.0; architected day-1 for **JSX, TSX, Svelte, Vue**, and downstream platform tools (linter, formatter, minifier, incremental TS typechecker, test runner/coverage, LSP).  
+**Quality Gate:** `Makefile` + `scripts/` enforcing strict `-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors`, `#+vet explicit-allocators`, `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`, and `-sanitize:address` (`make verify`, `make verify PKG={core,css,toml,json,md,xml,html,yaml,svelte,examples}`, `make bench PKG={css,json,md,xml,html,yaml,svelte}`).
 
 ---
 
@@ -118,6 +120,9 @@ flowchart TD
 
 ### 1.3 Standalone Data & Markup Packages (6 Packages: `packages/{toml,json,md,xml,html,yaml}/`)
 Each standalone package (`mimir_toml`, `mimir_json`, `mimir_md`, `mimir_xml`, `mimir_html`, `mimir_yaml`) depends **strictly downward** on `mimir:{arena, span, source, diag}` with **zero coupling** to JS/TS (`mimir:lexer`/`parser`/`semantic`), CSS (`mimir_css:*`), or sibling standalone packages. Polyglot composition (HTML `<script>`/`<style>`/`style=""`, Markdown fenced code blocks, YAML/TOML/JSON frontmatter, XML AI-prompt fragments) happens zero-copy in callers over shared `source.Source_File` byte spans + `base_offset`.
+
+### 1.4 Polyglot SFC Engine (1 Package: `packages/svelte/`, `package mimir_svelte`)
+`packages/svelte/` sits strictly above and composes **`mimir:{parser, semantic}`** + **`mimir_css:{parser, semantic}`** + **`mimir_html`** (zero HTML entity-table or NEON-SIMD duplication) over a single host `source.Source_File`, unifying `<script module>`, `<script>`, template markup/blocks/expressions, `<style>`, inline `style=""`, 18 Svelte 5.61.1 runes, and scoped CSS selector matching into one arena-backed document & semantic model.
 
 ---
 
@@ -289,7 +294,8 @@ Populated during parse (unless `Parse_Options.skip_module_record == true`) to po
 | `2000..=2999` | `S` | Semantic JS (`S2001..S2999`) |
 | `3000..=3999` | `T` | TypeScript Parser & Semantic (`T3001..T3999`, static LUT to `TSxxxx`) |
 | `4000..=4999` | `R` | RegExp (`R4001..R4999`) |
-| `5000..=6999` | `H` / `F` | Reserved future core (`H5xxx` Host/SFC, `F6xxx` Fmt) |
+| `5000..=5299` | `H` | Svelte 5.61.1 SFC (`H5000..H5049` Lexer/Tag/Attr/Directive, `H5050..H5149` Template Blocks/Structure, `H5150..H5249` Semantic & Runes, `H5250..H5299` Scoped CSS Matcher; `packages/svelte`) |
+| `5300..=6999` | `H` / `F` | Reserved future core (`H5300..H5999` other Host/SFC, `F6xxx` Fmt) |
 | `7001..=7299` | `M` | TOML v1.0.0 (`M7001..M7099` Lexer, `M7200..M7299` Parser/Semantic; `packages/toml`) |
 | `7300..=7499` | `M` | JSON / JSONC (`M7300..M7309` Lexer/Literals, `M7400..M7407` Parser/Structure; `packages/json`) |
 | `7500..=7649` | `M` | Markdown CommonMark + GFM (`M7500..M7649`; `packages/md`) |
@@ -376,7 +382,7 @@ Plugin hosting, rule runners, formatters, typecheckers, test runners, and LSP se
 
 ---
 
-## 10. Modern CSS Engine (`packages/css/`) & Standalone Data/Markup Engines (`packages/{toml,json,md,xml,html,yaml}/`)
+## 10. Modern CSS (`packages/css/`), Standalone Data/Markup (`packages/{toml,json,md,xml,html,yaml}/`) & Polyglot Svelte 5 (`packages/svelte/`)
 
 ### 10.1 Modern CSS Architecture (`-collection:mimir_css=packages/css`, 7 Packages)
 
@@ -427,6 +433,18 @@ Plugin hosting, rule runners, formatters, typecheckers, test runners, and LSP se
 - **Compact layout & zero-copy pointer-graph aliases:** 32B `Value` (8B `#raw_union` payload + optional `^Node_Props` anchor/tag/raw metadata + 8B `Span` + `_len: u32` + `kind`/`style`/`flags`), 72B `Mapping_Entry`, 16B `Comment`, seeded open-addressing hash index (`>=16` string keys); `*alias` resolves to zero-copy `Alias_Ref{target: ^Value, is_cycle}` with cycle detection and billion-laughs expansion budgets (`resolve_alias`, `map_get*`, `map_get_path`, `seq_get`, `value_*`).
 - **Verified conformance & ARM64 Pi 5 benchmarks (`make bench PKG=yaml`):** **402/402** `yaml-test-suite`, **126/126** Biome YAML; **59–217 MB/s** — **15×–41×** vs C `libyaml`.
 
+### 10.8 Polyglot Svelte 5.61.1 SFC & `.svelte.ts` Engine (`packages/svelte/`, `package mimir_svelte`, `H5000..=H5299`)
+- **Composition & parser contract:** Full **Svelte 5.61.1** SFC parser (`parse`, `parse_string`, `SVELTE_OPTIONS_DEFAULT`, `SVELTE_OPTIONS_LOOSE`) composing `mimir:{parser,semantic}` + `mimir_css:{parser,semantic}` + `mimir_html` (zero HTML entity-table or NEON-SIMD duplication) over one host `Source_File` with exact `.svelte` host byte spans, `DEFAULT_MAX_DEPTH = 256` (`MAX_HARD_DEPTH = 1024`), `DEFAULT_MAX_RECOVERIES = 64`, and graceful `.Static_VM` OOM handling (`oom_hit`).
+- **Compact AST & traversal:** **16B `Node_Header`** + **16B `Node` / `Attr_Item` pointer unions**, zero heap containers in the AST graph, `walk_document`/`walk_node`, `attr_get`, `find_components`, `find_directives`, `find_snippets`, `find_elements`.
+- **Modern 2025–2026 Svelte 5.61.1 syntax** (full grammar & traps spec in [SVELTE_MODERN_SYNTAX.md](SVELTE_MODERN_SYNTAX.md)): inline `{const}` / `{let}` declaration tags (+ legacy `{@const}`), `{@attach}`, Async Svelte `await` in scripts/templates (`allow_async`), generic snippets `{#snippet name<T>(x: T)}`, `<script generics="...">`, opening-tag JS `//` & `/* */` comments, clsx `class={{...}}`/`class={[...]}`, function bindings `bind:prop={get, set}`, Declarative Shadow DOM `<template shadowrootmode><slot>`, `<svelte:boundary>`, `<svelte:options customRenderer=...>` & `loose` IDE error-recovery mode.
+- **Unified cross-section semantic layer & runes (`analyze`, `analyze_svelte_module`):**
+  - Recognizes and validates all **18 compiler-recognized runes** (`$state`[`.raw`/`.snapshot`/`.eager`], `$derived`[`.by`], `$effect`[`.pre`/`.tracking`/`.root`/`.pending`], `$props`[`.id`], `$bindable`, `$inspect`[`.with`/`.trace`], `$host`), plus standalone `.svelte.ts` / `.svelte.js` rune module analysis (`analyze_svelte_module`).
+  - Builds a unified `<script module>` -> `<script>` -> template scope and reference chain (`module_scope`, `instance_scope`, `template_scope`, `is_script_symbol_used_in_template`, `find_runes_by_kind`) including `$store` auto-subscriptions (`Store_Sub`).
+  - **Template-vs-CSS Scoped Unused Selector Matcher** (`match_scoped_css`, `H5250`/`H5251`): evaluates `<style>` rules against the template element graph with `:global(...)`/`:global`, CSS nesting `&`, dynamic `class:` / `{...spread}` over-approximation, `{#each}` self-sibling combinators, and bounded step/frontier DoS caps.
+- **Verified conformance & ARM64 Pi 5 benchmarks (`make bench PKG=svelte`, `-o:speed`):**
+  - Conformance & hardening: **32/32** official `svelte@5.61.1` `parser-modern/samples`, **129/131** Biome `ok/svelte` (+2 strict JS-invalid rejects), **60/60** Biome `error/svelte`, **600/600** deterministic PRNG fuzz, **10/10** tight 4–64 KiB `.Static_VM` OOM sweep, ASan clean.
+  - Throughput: **55.5–64.4 MB/s** Full Polyglot Parse (Svelte + TS + CSS), **28.8–32.7 MB/s** Full Polyglot E2E (Parse + TS Semantic + Runes + CSS Semantic + Scoped CSS Matcher), **635 MB/s** pathological malformed recovery.
+
 ---
 
 ## 11. Build & Execution Roadmap
@@ -446,4 +464,5 @@ Plugin hosting, rule runners, formatters, typecheckers, test runners, and LSP se
 | **Phase 10 (Markdown CommonMark + GFM)** | **Done** | `packages/md/` (`package mimir_md`, `M7500..M7649`), `bench/md/` | **655/655** CommonMark 0.31.2 spec tests, GFM + Frontmatter + cross-engine code-block handoff + DoS/fuzzer hardening, **96–159 MB/s**, 0 leaks + ASan green. |
 | **Phase 11 (WHATWG HTML5)** | **Done** | `packages/html/` (`package mimir_html`, `M7700..M7849`), `bench/html/` | **6,820/6,820** `html5lib-tests`, **86/86** Biome HTML `ok/`, SVG/MathML, `{expr}` template hooks, zero-copy `<script>`/`<style>`/`style=""` handoff, **76–344 MB/s** parse / **186–456 MB/s** tokenize / **77 MB/s** polyglot E2E, ASan green. |
 | **Phase 12 (YAML 1.2.2 Core Schema)** | **Done** | `packages/yaml/` (`package mimir_yaml`, `M7850..M7999`), `bench/yaml/` | **402/402** `yaml-test-suite`, **126/126** Biome YAML, Markdown `---`-Frontmatter bridge, zero-copy pointer-graph aliases + billion-laughs/cycle guards, **59–217 MB/s** (**15×–41×** vs C `libyaml`), ASan green. |
-| **Phase 13 (XML 1.0 + Namespaces 1.0)** | **Done** | `packages/xml/` (`package mimir_xml`, `M7650..M7699`), `bench/xml/` | XML 1.0 Fifth Ed + Namespaces 1.0 + `allow_fragment` AI-prompt MD handoff, **153–476 MB/s**, **5:0 sweep** vs Rust `roxmltree 0.21.1` fat-LTO (**1.30×–2.64×**), `make verify` green across all **27 packages**. |
+| **Phase 13 (XML 1.0 + Namespaces 1.0)** | **Done** | `packages/xml/` (`package mimir_xml`, `M7650..M7699`), `bench/xml/` | XML 1.0 Fifth Ed + Namespaces 1.0 + `allow_fragment` AI-prompt MD handoff, **153–476 MB/s**, **5:0 sweep** vs Rust `roxmltree 0.21.1` fat-LTO (**1.30×–2.64×**), `make verify` green across 27 packages. |
+| **Phase 14 (Svelte 5.61.1 SFC Engine)** | **Done** | `feat/svelte-package`: `packages/svelte/` (`package mimir_svelte`, `H5000..=H5299`), `bench/svelte/`, `docs/SVELTE_MODERN_SYNTAX.md` | Full Svelte 5.61.1 SFC + `.svelte.ts` engine composing `mimir:{parser,semantic}` + `mimir_css:{parser,semantic}` + `mimir_html` (all 18 runes, unified scopes + `$store`, Scoped CSS Matcher); **32/32** `svelte@5.61.1` `parser-modern/samples`, **129/131** Biome `ok/svelte` (+2 strict JS-invalid rejects), **60/60** Biome `error/svelte`, **600/600** PRNG fuzz, **10/10** 4–64 KiB `.Static_VM` OOM; **55.5–64.4 MB/s** Polyglot Parse, **28.8–32.7 MB/s** Polyglot E2E, **635 MB/s** malformed recovery; `make verify` green across all **28 packages**. |
