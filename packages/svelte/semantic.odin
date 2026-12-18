@@ -49,6 +49,7 @@ Semantic_Model :: struct {
 	is_runes_mode:       bool,
 	has_custom_element:  bool,
 	store_subscriptions: []Store_Sub,
+	unused_css:          []Unused_Css_Selector,
 	module_scope:        syntax.Scope_Id,
 	instance_scope:      syntax.Scope_Id,
 	template_scope:      syntax.Scope_Id,
@@ -222,6 +223,18 @@ analyze :: proc(
 			model.has_errors = true
 		} else if css_res.has_errors {
 			model.has_errors = true
+		}
+
+		// 6. Match scoped `<style>` selectors against template elements.
+		if opts.check_unused_css && model.css != nil && !model.oom_hit {
+			match_res := match_scoped_css(a, doc, model.css, bag, Css_Match_Options{
+				emit_diagnostics = true,
+			})
+			model.unused_css = match_res.unused
+			if match_res.oom_hit {
+				model.oom_hit = true
+				model.has_errors = true
+			}
 		}
 	}
 

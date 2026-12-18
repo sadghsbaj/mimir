@@ -748,7 +748,7 @@ test_css_semantic_integration_and_custom_properties :: proc(t: ^testing.T) {
 
 	src := `<div class="card">hello</div>
 <style>
-	:root { --local-gap: 8px; }
+	:global(:root) { --local-gap: 8px; }
 	.card {
 		gap: var(--local-gap);
 		color: var(--theme-fg);
