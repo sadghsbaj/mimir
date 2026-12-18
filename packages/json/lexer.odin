@@ -15,6 +15,52 @@ POW10_TABLE := [23]f64{
 	1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 }
 
+// Maximum exact integer significand representable in IEEE 754 binary64 (2^53).
+@(private = "file")
+MAX_EXACT_MANT :: u64(1) << 53
+
+// Exact integer powers of 10 from 10^0..10^15 (all <= 2^53).
+@(private = "file", rodata)
+POW10_U64 := [16]u64{
+	1,
+	10,
+	100,
+	1_000,
+	10_000,
+	100_000,
+	1_000_000,
+	10_000_000,
+	100_000_000,
+	1_000_000_000,
+	10_000_000_000,
+	100_000_000_000,
+	1_000_000_000_000,
+	10_000_000_000_000,
+	100_000_000_000_000,
+	1_000_000_000_000_000,
+}
+
+// Maximum mantissa m such that m * 10^k <= (1 << 53) for k in 0..=15.
+@(private = "file", rodata)
+MAX_MANT_FOR_POW10 := [16]u64{
+	MAX_EXACT_MANT / 1,
+	MAX_EXACT_MANT / 10,
+	MAX_EXACT_MANT / 100,
+	MAX_EXACT_MANT / 1_000,
+	MAX_EXACT_MANT / 10_000,
+	MAX_EXACT_MANT / 100_000,
+	MAX_EXACT_MANT / 1_000_000,
+	MAX_EXACT_MANT / 10_000_000,
+	MAX_EXACT_MANT / 100_000_000,
+	MAX_EXACT_MANT / 1_000_000_000,
+	MAX_EXACT_MANT / 10_000_000_000,
+	MAX_EXACT_MANT / 100_000_000_000,
+	MAX_EXACT_MANT / 1_000_000_000_000,
+	MAX_EXACT_MANT / 10_000_000_000_000,
+	MAX_EXACT_MANT / 100_000_000_000_000,
+	MAX_EXACT_MANT / 1_000_000_000_000_000,
+}
+
 // Lookup table mapping ASCII hex digit byte -> 0..15, or 0xFF for non-hex.
 @(private = "file", rodata, align = 64)
 HEX_LUT := [256]u8{
@@ -564,10 +610,26 @@ parse_hex4 :: #force_inline proc "contextless" (raw: [^]u8, pos: u32) -> (u32, b
 	return (u32(d0) << 12) | (u32(d1) << 8) | (u32(d2) << 4) | u32(d3), true
 }
 
+// Compute clamped error span end for a malformed \uXXXX escape starting at u_pos (pointing at '\').
+// Advances at most 4 bytes past "\u", never crossing a closing '"', next '\', control char, or EOF.
+@(private = "file", require_results)
+unicode_escape_error_end :: #force_inline proc "contextless" (raw: [^]u8, n: u32, u_pos: u32) -> u32 #no_bounds_check {
+	limit := min(u_pos + 6, n)
+	end := min(u_pos + 2, n)
+	for end < limit {
+		c := raw[end]
+		if c == '"' || c == '\\' || c < 0x20 {
+			break
+		}
+		end += 1
+	}
+	return end
+}
+
 // Scan a JSON string starting at l.pos (which must point at `"`).
 // Fast path: unescaped ASCII strings return a zero-copy slice with zero arena allocation.
 @(private, require_results)
-lexer_scan_string :: proc(l: ^Lexer) -> (str: string, span: sp.Span, escaped: bool, ok: bool) #no_bounds_check {
+lexer_scan_string :: #force_inline proc(l: ^Lexer) -> (str: string, span: sp.Span, escaped: bool, ok: bool) #no_bounds_check {
 	start := l.pos
 	body_start := start + 1
 
@@ -630,6 +692,7 @@ lexer_scan_string_slow :: proc(
 	raw := raw_data(l.bytes)
 	sb: Str_Buf
 	had_error := false
+	had_invalid_utf8 := false
 	did_escape := false
 
 	seg_start := initial_seg_start
@@ -642,6 +705,7 @@ lexer_scan_string_slow :: proc(
 			if has_non_ascii {
 				if bad_off, valid := validate_utf8_strict(l.bytes[seg_start:stop_pos]); !valid {
 					had_error = true
+					had_invalid_utf8 = true
 					err_pos := seg_start + bad_off
 					lexer_emit_error(
 						l,
@@ -658,9 +722,11 @@ lexer_scan_string_slow :: proc(
 					}
 				}
 			}
-			if !str_buf_push_bytes(&sb, l, l.bytes[seg_start:stop_pos]) {
-				l.pos = stop_pos
-				return "", lexer_span(l, start, stop_pos), did_escape, false
+			if !had_invalid_utf8 {
+				if !str_buf_push_bytes(&sb, l, l.bytes[seg_start:stop_pos]) {
+					l.pos = stop_pos
+					return "", lexer_span(l, start, stop_pos), did_escape, false
+				}
 			}
 		}
 
@@ -668,7 +734,7 @@ lexer_scan_string_slow :: proc(
 		case .Quote:
 			l.pos = stop_pos + 1
 			span = lexer_span(l, start, l.pos)
-			if sb.length == 0 {
+			if had_invalid_utf8 || sb.length == 0 {
 				return "", span, did_escape, !had_error
 			}
 			if !sb.on_heap {
@@ -783,26 +849,28 @@ lexer_scan_string_slow :: proc(
 			case 'u':
 				if bs_pos + 6 > n {
 					had_error = true
+					err_end := unicode_escape_error_end(raw, n, bs_pos)
 					lexer_emit_error(
 						l,
 						DIAG_M_JSON_INVALID_UNICODE_ESCAPE,
-						lexer_span(l, bs_pos, n),
+						lexer_span(l, bs_pos, err_end),
 						"json.invalid_unicode_escape",
 						"4 hex digits",
 						"",
 						"incomplete \\uXXXX unicode escape",
 					)
 					if lexer_stopped(l) {
-						l.pos = n
-						return "", lexer_span(l, start, n), did_escape, false
+						l.pos = err_end
+						return "", lexer_span(l, start, err_end), did_escape, false
 					}
 					seg_start = bs_pos + 2
 				} else if cu, hex_ok := parse_hex4(raw, bs_pos + 2); !hex_ok {
 					had_error = true
+					err_end := unicode_escape_error_end(raw, n, bs_pos)
 					lexer_emit_error(
 						l,
 						DIAG_M_JSON_INVALID_UNICODE_ESCAPE,
-						lexer_span(l, bs_pos, bs_pos + 6),
+						lexer_span(l, bs_pos, err_end),
 						"json.invalid_unicode_escape",
 						"4 hex digits",
 						"",
@@ -820,26 +888,28 @@ lexer_scan_string_slow :: proc(
 						if cur + 2 <= n && raw[cur] == '\\' && raw[cur + 1] == 'u' {
 							if cur + 6 > n {
 								had_error = true
+								err_end := unicode_escape_error_end(raw, n, cur)
 								lexer_emit_error(
 									l,
 									DIAG_M_JSON_INVALID_UNICODE_ESCAPE,
-									lexer_span(l, cur, n),
+									lexer_span(l, cur, err_end),
 									"json.invalid_unicode_escape",
 									"4 hex digits",
 									"",
 									"incomplete \\uXXXX trailing surrogate escape",
 								)
 								if lexer_stopped(l) {
-									l.pos = n
-									return "", lexer_span(l, start, n), did_escape, false
+									l.pos = err_end
+									return "", lexer_span(l, start, err_end), did_escape, false
 								}
 								seg_start = cur + 2
 							} else if cu2, hex2_ok := parse_hex4(raw, cur + 2); !hex2_ok {
 								had_error = true
+								err_end := unicode_escape_error_end(raw, n, cur)
 								lexer_emit_error(
 									l,
 									DIAG_M_JSON_INVALID_UNICODE_ESCAPE,
-									lexer_span(l, cur, cur + 6),
+									lexer_span(l, cur, err_end),
 									"json.invalid_unicode_escape",
 									"4 hex digits",
 									"",
@@ -1086,14 +1156,12 @@ lexer_scan_number :: proc(l: ^Lexer) -> (val: Value, ok: bool) #no_bounds_check 
 
 	// Float path: optional fraction and/or exponent.
 	mant := sig
-	mant_digits := sig_digits
-	exp10: i32 = 0
-	can_fast_f64 := !int_overflow && sig_digits <= 15
-	has_nonzero := sig != 0
+	exp10: i64 = 0
+	can_fast_f64 := !int_overflow && mant <= MAX_EXACT_MANT
 
 	if i < n && raw[i] == '.' {
 		i += 1
-		if i >= n || raw[i] < '0' || raw[i] > '9' {
+		if i >= n || raw[i] - '0' > 9 {
 			l.pos = u32(i)
 			lexer_emit_error(
 				l,
@@ -1107,26 +1175,19 @@ lexer_scan_number :: proc(l: ^Lexer) -> (val: Value, ok: bool) #no_bounds_check 
 			return {}, false
 		}
 		for i < n {
-			c := raw[i]
-			if c < '0' || c > '9' {
+			d8 := raw[i] - '0'
+			if d8 > 9 {
 				break
 			}
-			d := u64(c - '0')
-			if d != 0 {
-				has_nonzero = true
-			}
-			if can_fast_f64 {
-				if mant == 0 && d == 0 {
-					if exp10 > -1000 {
-						exp10 -= 1
-					} else {
-						can_fast_f64 = false
-					}
-				} else if mant_digits < 15 {
+			if mant < MAX_EXACT_MANT / 10 {
+				mant = mant * 10 + u64(d8)
+				exp10 -= 1
+			} else if can_fast_f64 {
+				d := u64(d8)
+				if mant == MAX_EXACT_MANT / 10 && d <= MAX_EXACT_MANT % 10 {
 					mant = mant * 10 + d
-					mant_digits += 1
 					exp10 -= 1
-				} else {
+				} else if d != 0 {
 					can_fast_f64 = false
 				}
 			}
@@ -1142,7 +1203,7 @@ lexer_scan_number :: proc(l: ^Lexer) -> (val: Value, ok: bool) #no_bounds_check 
 			exp_neg = raw[i] == '-'
 			i += 1
 		}
-		if i >= n || raw[i] < '0' || raw[i] > '9' {
+		if i >= n || raw[i] - '0' > 9 {
 			l.pos = u32(i)
 			lexer_emit_error(
 				l,
@@ -1156,19 +1217,19 @@ lexer_scan_number :: proc(l: ^Lexer) -> (val: Value, ok: bool) #no_bounds_check 
 			return {}, false
 		}
 		for i < n {
-			c := raw[i]
-			if c < '0' || c > '9' {
+			d8 := raw[i] - '0'
+			if d8 > 9 {
 				break
 			}
 			if parsed_exp < 100000 {
-				parsed_exp = parsed_exp * 10 + i32(c - '0')
+				parsed_exp = parsed_exp * 10 + i32(d8)
 			}
 			i += 1
 		}
 		if exp_neg {
-			exp10 -= parsed_exp
+			exp10 -= i64(parsed_exp)
 		} else {
-			exp10 += parsed_exp
+			exp10 += i64(parsed_exp)
 		}
 	}
 
@@ -1176,7 +1237,7 @@ lexer_scan_number :: proc(l: ^Lexer) -> (val: Value, ok: bool) #no_bounds_check 
 	span := lexer_span(l, start, l.pos)
 
 	// Exact zero (e.g. 0.0, -0.0, 0e+9999).
-	if !has_nonzero {
+	if mant == 0 {
 		v := Value{
 			span  = span,
 			kind  = .Float,
@@ -1186,24 +1247,44 @@ lexer_scan_number :: proc(l: ^Lexer) -> (val: Value, ok: bool) #no_bounds_check 
 		return v, true
 	}
 
-	// Clinger exact IEEE 754 fast path: <= 15 significant digits and -22 <= exp10 <= 22.
-	if can_fast_f64 && exp10 >= -22 && exp10 <= 22 {
-		f := f64(mant)
-		if exp10 > 0 {
-			f *= POW10_TABLE[exp10]
-		} else if exp10 < 0 {
-			f /= POW10_TABLE[-exp10]
+	// Clinger exact IEEE 754 fast path:
+	// mant <= 2^53 and -22 <= exp10 <= 22, plus exact disguised fast path for 23 <= exp10 <= 37
+	// whenever mant * 10^(exp10 - 22) <= 2^53.
+	if can_fast_f64 {
+		if exp10 >= -22 && exp10 <= 22 {
+			f := f64(mant)
+			if exp10 > 0 {
+				f *= POW10_TABLE[exp10]
+			} else if exp10 < 0 {
+				f /= POW10_TABLE[-exp10]
+			}
+			if neg {
+				f = -f
+			}
+			v := Value{
+				span  = span,
+				kind  = .Float,
+				flags = {.Negative_Zero} if (neg && f == 0.0) else {},
+			}
+			v.payload.float_val = f
+			return v, true
 		}
-		if neg {
-			f = -f
+		if exp10 > 22 && exp10 <= 37 {
+			extra := exp10 - 22
+			if mant <= MAX_MANT_FOR_POW10[extra] {
+				f := f64(mant * POW10_U64[extra]) * POW10_TABLE[22]
+				if neg {
+					f = -f
+				}
+				v := Value{
+					span  = span,
+					kind  = .Float,
+					flags = {},
+				}
+				v.payload.float_val = f
+				return v, true
+			}
 		}
-		v := Value{
-			span  = span,
-			kind  = .Float,
-			flags = {.Negative_Zero} if (neg && f == 0.0) else {},
-		}
-		v.payload.float_val = f
-		return v, true
 	}
 
 	// Fast guard for astronomically huge exponents (avoids scanning 100+ digit exponents in strconv).

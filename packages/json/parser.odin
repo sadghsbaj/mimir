@@ -19,8 +19,33 @@ parse :: proc(
 	source_id := sf.id if sf != nil else sp.SOURCE_ID_NONE
 	base_offset := sf.desc.base_offset if sf != nil else 0
 
+	if uint(len(src)) > uint(sp.MAX_SOURCE_LEN) ||
+	   u64(base_offset) + u64(len(src)) > u64(max(u32) - 1) {
+		if bag != nil {
+			err_span := sp.empty_at(base_offset) if base_offset < max(u32) else sp.SPAN_EMPTY
+			tag := "json.file_too_large" if uint(len(src)) > uint(sp.MAX_SOURCE_LEN) else "json.span_overflow"
+			diag.bag_push(bag, diag.Diagnostic{
+				span      = err_span,
+				source_id = source_id,
+				code      = DIAG_M_JSON_UNEXPECTED_TOKEN,
+				severity  = .Error,
+				flags     = {.Fatal},
+				tag       = tag,
+				hint      = "input length or base_offset exceeds 32-bit span bounds",
+			})
+		}
+		return Parse_Result{
+			doc        = nil,
+			has_errors = true,
+			oom_hit    = false,
+		}
+	}
+
+	elem_stage: [ELEM_STAGE_CAP]Value = ---
+	member_stage: [MEMBER_STAGE_CAP]Member = ---
+
 	p: Parser
-	parser_init(&p, a, src, source_id, base_offset, bag, opts)
+	parser_init(&p, a, src, source_id, base_offset, bag, opts, elem_stage[:], member_stage[:])
 
 	doc_span := sp.from_bounds(base_offset, base_offset + u32(len(src)))
 	if a == nil {
@@ -127,11 +152,21 @@ parse_string :: proc(
 // =============================================================================
 
 @(private = "file")
-INLINE_STAGE_CAP :: 16
+ELEM_STAGE_CAP :: 256
+@(private = "file")
+MEMBER_STAGE_CAP :: 128
+@(private = "file")
+MAX_INLINE_ARRAY_STAGE :: 32
+@(private = "file")
+MAX_INLINE_OBJECT_STAGE :: 32
 
 @(private = "file")
 Parser :: struct {
 	lex:                   Lexer,
+	elem_stage:            []Value,
+	elem_stage_len:        u32,
+	member_stage:          []Member,
+	member_stage_len:      u32,
 	depth:                 u32,
 	max_depth:             u32,
 	allow_trailing_commas: bool,
@@ -147,9 +182,14 @@ parser_init :: proc(
 	base_offset: u32,
 	bag: ^diag.Diag_Bag,
 	opts: Parse_Options,
+	elem_stage: []Value,
+	member_stage: []Member,
 ) {
 	p^ = {}
-	p.max_depth = opts.max_depth if opts.max_depth > 0 else DEFAULT_MAX_DEPTH
+	p.elem_stage = elem_stage
+	p.member_stage = member_stage
+	req_depth := opts.max_depth if opts.max_depth > 0 else DEFAULT_MAX_DEPTH
+	p.max_depth = min(req_depth, MAX_ALLOWED_DEPTH)
 	p.allow_trailing_commas = opts.allow_trailing_commas
 	p.reject_duplicate_keys = opts.reject_duplicate_keys
 	lexer_init(&p.lex, a, src, source_id, base_offset, bag, opts)
@@ -281,7 +321,7 @@ parse_value :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 }
 
 // =============================================================================
-// Array Parsing (Stack Inline Staging [16]Value + Arena Spill)
+// Array Parsing (Flat Parser Staging Stack + Arena Spill)
 // =============================================================================
 
 @(private = "file", require_results)
@@ -318,7 +358,11 @@ parse_array :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 		}, true
 	}
 
-	inline_elems: [INLINE_STAGE_CAP]Value = ---
+	base := p.elem_stage_len
+	stage_data := raw_data(p.elem_stage)
+	stage_limit := min(u32(MAX_INLINE_ARRAY_STAGE), u32(len(p.elem_stage)) - base)
+	defer p.elem_stage_len = base
+
 	heap_elems: []Value
 	count: u32 = 0
 	on_heap := false
@@ -328,20 +372,25 @@ parse_array :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 		elem, elem_ok := parse_value(p)
 		if elem_ok {
 			if !on_heap {
-				if count < INLINE_STAGE_CAP {
-					inline_elems[count] = elem
+				if count < stage_limit {
+					stage_data[base + count] = elem
 					count += 1
+					p.elem_stage_len = base + count
 				} else {
-					buf, err := arena.alloc_slice(p.lex.a, Value, INLINE_STAGE_CAP * 2)
+					new_cap := max(int(count) * 2, 16)
+					buf, err := arena.alloc_slice(p.lex.a, Value, new_cap)
 					if err != nil {
 						lexer_emit_oom(&p.lex)
 						return {}, false
 					}
-					copy(buf[:INLINE_STAGE_CAP], inline_elems[:])
-					buf[INLINE_STAGE_CAP] = elem
+					if count > 0 {
+						copy(buf[:count], stage_data[base : base + count])
+					}
+					buf[count] = elem
 					heap_elems = buf
-					count = INLINE_STAGE_CAP + 1
+					count += 1
 					on_heap = true
+					p.elem_stage_len = base
 				}
 			} else {
 				if int(count) >= len(heap_elems) {
@@ -368,6 +417,9 @@ parse_array :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 			if b == ',' {
 				p.lex.pos += 1
 				lexer_skip_trivia(&p.lex)
+				if lexer_stopped(&p.lex) {
+					break
+				}
 				if lexer_peek(&p.lex) == ']' {
 					p.lex.pos += 1
 					break
@@ -447,6 +499,9 @@ parse_array :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 		if rb == ',' {
 			p.lex.pos += 1
 			lexer_skip_trivia(&p.lex)
+			if lexer_stopped(&p.lex) {
+				break
+			}
 			if lexer_peek(&p.lex) == ']' {
 				p.lex.pos += 1
 				break
@@ -467,7 +522,7 @@ parse_array :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 	elems: []Value
 	if count > 0 {
 		if !on_heap {
-			dst, err := arena.alloc_slice_clone_fast(p.lex.a, inline_elems[:count])
+			dst, err := arena.alloc_slice_clone_fast(p.lex.a, stage_data[base : base + count])
 			if err != nil {
 				lexer_emit_oom(&p.lex)
 				return {}, false
@@ -489,7 +544,7 @@ parse_array :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 }
 
 // =============================================================================
-// Object Parsing (Stack Inline Staging [16]Member + Open-Addressing FNV-1a Index)
+// Object Parsing (Flat Parser Staging Stack + Open-Addressing FNV-1a Index)
 // =============================================================================
 
 @(private = "file", require_results)
@@ -534,7 +589,11 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 		return v, true
 	}
 
-	inline_members: [INLINE_STAGE_CAP]Member = ---
+	base := p.member_stage_len
+	stage_data := raw_data(p.member_stage)
+	stage_limit := min(u32(MAX_INLINE_OBJECT_STAGE), u32(len(p.member_stage)) - base)
+	defer p.member_stage_len = base
+
 	heap_members: []Member
 	dup_index: []u32
 	count: u32 = 0
@@ -572,6 +631,9 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 			if rb == ',' {
 				p.lex.pos += 1
 				lexer_skip_trivia(&p.lex)
+				if lexer_stopped(&p.lex) {
+					break
+				}
 				if lexer_peek(&p.lex) == '}' {
 					p.lex.pos += 1
 					break
@@ -612,6 +674,9 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 			if rb == ',' {
 				p.lex.pos += 1
 				lexer_skip_trivia(&p.lex)
+				if lexer_stopped(&p.lex) {
+					break
+				}
 				if lexer_peek(&p.lex) == '}' {
 					p.lex.pos += 1
 					break
@@ -646,7 +711,7 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 
 		// Optional strict duplicate-key check with .Prev_Decl secondary label.
 		if p.reject_duplicate_keys && key_ok && count > 0 {
-			cur_members := heap_members[:count] if on_heap else inline_members[:count]
+			cur_members := heap_members[:count] if on_heap else stage_data[base : base + count]
 			if prev_idx, dup := find_member_index(cur_members, dup_index, key); dup {
 				lexer_emit_error_with_label(
 					&p.lex,
@@ -666,27 +731,49 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 		}
 
 		if !on_heap {
-			if count < INLINE_STAGE_CAP {
-				inline_members[count] = member
+			if count < stage_limit {
+				stage_data[base + count] = member
 				count += 1
+				p.member_stage_len = base + count
+				if p.reject_duplicate_keys && count >= OBJECT_INDEX_THRESHOLD {
+					cur_slice := stage_data[base : base + count]
+					if len(dup_index) == 0 || int(count) * 2 > len(dup_index) {
+						idx_buf, ok_idx := build_object_index(p.lex.a, cur_slice)
+						if !ok_idx {
+							lexer_emit_oom(&p.lex)
+							return {}, false
+						}
+						dup_index = idx_buf
+					} else {
+						index_insert_last_wins(dup_index, cur_slice, count - 1)
+					}
+				}
 			} else {
-				buf, err := arena.alloc_slice(p.lex.a, Member, INLINE_STAGE_CAP * 2)
+				new_cap := max(int(count) * 2, 16)
+				buf, err := arena.alloc_slice(p.lex.a, Member, new_cap)
 				if err != nil {
 					lexer_emit_oom(&p.lex)
 					return {}, false
 				}
-				copy(buf[:INLINE_STAGE_CAP], inline_members[:])
-				buf[INLINE_STAGE_CAP] = member
+				if count > 0 {
+					copy(buf[:count], stage_data[base : base + count])
+				}
+				buf[count] = member
 				heap_members = buf
-				count = INLINE_STAGE_CAP + 1
+				count += 1
 				on_heap = true
-				if p.reject_duplicate_keys {
-					idx_buf, ok_idx := build_object_index(p.lex.a, heap_members[:count])
-					if !ok_idx {
-						lexer_emit_oom(&p.lex)
-						return {}, false
+				p.member_stage_len = base
+				if p.reject_duplicate_keys && count >= OBJECT_INDEX_THRESHOLD {
+					if len(dup_index) == 0 || int(count) * 2 > len(dup_index) {
+						idx_buf, ok_idx := build_object_index(p.lex.a, heap_members[:count])
+						if !ok_idx {
+							lexer_emit_oom(&p.lex)
+							return {}, false
+						}
+						dup_index = idx_buf
+					} else {
+						index_insert_last_wins(dup_index, heap_members[:count], count - 1)
 					}
-					dup_index = idx_buf
 				}
 			}
 		} else {
@@ -701,8 +788,8 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 			}
 			heap_members[count] = member
 			count += 1
-			if p.reject_duplicate_keys {
-				if int(count) * 2 > len(dup_index) {
+			if p.reject_duplicate_keys && count >= OBJECT_INDEX_THRESHOLD {
+				if len(dup_index) == 0 || int(count) * 2 > len(dup_index) {
 					idx_buf, ok_idx := build_object_index(p.lex.a, heap_members[:count])
 					if !ok_idx {
 						lexer_emit_oom(&p.lex)
@@ -723,6 +810,9 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 			if rb == ',' {
 				p.lex.pos += 1
 				lexer_skip_trivia(&p.lex)
+				if lexer_stopped(&p.lex) {
+					break
+				}
 				if lexer_peek(&p.lex) == '}' {
 					p.lex.pos += 1
 					break
@@ -802,6 +892,9 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 		if rb == ',' {
 			p.lex.pos += 1
 			lexer_skip_trivia(&p.lex)
+			if lexer_stopped(&p.lex) {
+				break
+			}
 			if lexer_peek(&p.lex) == '}' {
 				p.lex.pos += 1
 				break
@@ -822,7 +915,7 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 	members: []Member
 	if count > 0 {
 		if !on_heap {
-			dst, err := arena.alloc_slice_clone_fast(p.lex.a, inline_members[:count])
+			dst, err := arena.alloc_slice_clone_fast(p.lex.a, stage_data[base : base + count])
 			if err != nil {
 				lexer_emit_oom(&p.lex)
 				return {}, false
@@ -937,9 +1030,15 @@ find_member_index :: proc "contextless" (members: []Member, index: []u32, key: s
 // Guarantees forward progress by skipping at least one non-delimiter byte or string.
 @(private = "file", require_results)
 recover_to_delim :: proc(l: ^Lexer, close_ch: u8) -> bool #no_bounds_check {
+	if lexer_stopped(l) {
+		return false
+	}
 	n := u32(len(l.bytes))
 	raw := raw_data(l.bytes)
 	for l.pos < n {
+		if lexer_stopped(l) {
+			return false
+		}
 		b := raw[l.pos]
 		if b == ',' || b == close_ch {
 			return true
@@ -963,6 +1062,9 @@ recover_to_delim :: proc(l: ^Lexer, close_ch: u8) -> bool #no_bounds_check {
 		if b == ' ' || b == '\t' || b == '\n' || b == '\r' || (l.allow_comments && b == '/') {
 			prev := l.pos
 			lexer_skip_trivia(l)
+			if lexer_stopped(l) {
+				return false
+			}
 			if l.pos == prev {
 				l.pos += 1
 			}

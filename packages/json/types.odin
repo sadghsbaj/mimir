@@ -33,6 +33,9 @@ DIAG_M_JSON_ERROR_LIMIT      :: diag.Diag_Code(7407)
 // Default nesting guard when Parse_Options.max_depth == 0.
 DEFAULT_MAX_DEPTH :: u32(128)
 
+// Hard upper ceiling for Parse_Options.max_depth to guarantee stack safety.
+MAX_ALLOWED_DEPTH :: u32(1024)
+
 // Default diagnostic cap per parse when Parse_Options.max_errors == 0.
 DEFAULT_MAX_ERRORS :: u32(64)
 

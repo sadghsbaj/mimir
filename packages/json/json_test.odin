@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:mem"
+import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "mimir:arena"
@@ -778,5 +779,260 @@ test_deterministic_prng_fuzzer :: proc(t: ^testing.T) {
 		}
 		res := parse_string(&a, string(buf[:n]), &bag, opts)
 		testing.expect(t, !res.oom_hit, "fuzzer should not OOM on 1 MiB growing arena")
+	}
+}
+
+// =============================================================================
+// 10. Hardening Regressions (Depth Ceiling, Span Bounds, Recovery OOM, Clinger, P2 #15)
+// =============================================================================
+
+@(test)
+test_max_depth_hard_ceiling :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	// Deeply nested arrays exceeding MAX_ALLOWED_DEPTH with opts.max_depth = 100_000 must clamp safely.
+	{
+		sb := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&sb)
+		for _ in 0 ..< 2000 {
+			strings.write_byte(&sb, '[')
+		}
+		strings.write_byte(&sb, '1')
+		for _ in 0 ..< 2000 {
+			strings.write_byte(&sb, ']')
+		}
+
+		bag := make_test_bag(t, &a)
+		res := parse_string(&a, strings.to_string(sb), &bag, Parse_Options{max_depth = 100_000})
+		testing.expect_value(t, res.has_errors, true)
+		testing.expect_value(t, res.oom_hit, false)
+		expect_has_code(t, &bag, DIAG_M_JSON_DEPTH_LIMIT)
+	}
+
+	// Deeply nested objects exceeding MAX_ALLOWED_DEPTH with opts.max_depth = 100_000 must clamp safely.
+	{
+		arena.reset(&a)
+		sb := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&sb)
+		for _ in 0 ..< 1500 {
+			strings.write_string(&sb, `{"a":`)
+		}
+		strings.write_byte(&sb, '1')
+		for _ in 0 ..< 1500 {
+			strings.write_byte(&sb, '}')
+		}
+
+		bag := make_test_bag(t, &a)
+		res := parse_string(&a, strings.to_string(sb), &bag, Parse_Options{max_depth = 100_000})
+		testing.expect_value(t, res.has_errors, true)
+		testing.expect_value(t, res.oom_hit, false)
+		expect_has_code(t, &bag, DIAG_M_JSON_DEPTH_LIMIT)
+	}
+}
+
+@(test)
+test_high_base_offset_span_bounds :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	// Exact maximum valid end: base_offset + len("{}") == max(u32) - 1.
+	{
+		bag := make_test_bag(t, &a)
+		src := "{}"
+		base := max(u32) - 3
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "hi_ok.json", src, source.Source_Descriptor{
+			base_offset = base,
+		})
+		testing.expect_value(t, sf_err, nil)
+
+		res := parse(&a, &sf, &bag)
+		testing.expect_value(t, res.has_errors, false)
+		testing.expect(t, res.doc != nil && res.doc.has_root, "expected valid root at max valid base_offset")
+		testing.expect_value(t, res.doc.span, sp.from_bounds(base, max(u32) - 1))
+		testing.expect_value(t, sp.is_none(res.doc.span), false)
+	}
+
+	// base_offset + len(src) == max(u32) (would touch SPAN_NONE) -> rejected cleanly.
+	{
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+		src := "{}"
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "hi_none.json", src, source.Source_Descriptor{
+			base_offset = max(u32) - 2,
+		})
+		testing.expect_value(t, sf_err, nil)
+
+		res := parse(&a, &sf, &bag)
+		testing.expect_value(t, res.has_errors, true)
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expect(t, res.doc == nil, "expected nil doc on span overflow")
+		testing.expect_value(t, len(bag.items), 1)
+		testing.expect_value(t, sp.is_none(bag.items[0].span), false)
+	}
+
+	// base_offset + len(src) wraps past max(u32) -> rejected cleanly without u32 wraparound.
+	{
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+		src := `{"k": 1234567890}`
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "hi_wrap.json", src, source.Source_Descriptor{
+			base_offset = max(u32) - 5,
+		})
+		testing.expect_value(t, sf_err, nil)
+
+		res := parse(&a, &sf, &bag)
+		testing.expect_value(t, res.has_errors, true)
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expect(t, res.doc == nil, "expected nil doc on base_offset wraparound")
+		testing.expect_value(t, len(bag.items), 1)
+		testing.expect_value(t, sp.is_none(bag.items[0].span), false)
+	}
+
+	// base_offset == max(u32) even with empty input -> rejected cleanly (no SPAN_NONE).
+	{
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "hi_max.json", "", source.Source_Descriptor{
+			base_offset = max(u32),
+		})
+		testing.expect_value(t, sf_err, nil)
+
+		res := parse(&a, &sf, &bag)
+		testing.expect_value(t, res.has_errors, true)
+		testing.expect(t, res.doc == nil, "expected nil doc when base_offset == max(u32)")
+		testing.expect_value(t, len(bag.items), 1)
+		testing.expect_value(t, sp.is_none(bag.items[0].span), false)
+	}
+}
+
+@(test)
+test_recover_to_delim_stops_on_comment_oom :: proc(t: ^testing.T) {
+	// Build malformed array where recover_to_delim skips hundreds of comments while retain_comments is on.
+	sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "[@ ")
+	for i in 0 ..< 400 {
+		fmt.sbprintf(&sb, "/* comment %d */ ", i)
+	}
+	strings.write_string(&sb, ", 1, @, 2]")
+	src := strings.to_string(sb)
+
+	tight: arena.Arena
+	err := arena.init(&tight, arena.Arena_Options{
+		mode         = .Static_VM,
+		reserve_size = 4 * mem.Kilobyte,
+		commit_size  = 4 * mem.Kilobyte,
+	})
+	testing.expect_value(t, err, nil)
+	defer arena.destroy(&tight)
+
+	diag_arena := make_test_arena(t)
+	defer arena.destroy(&diag_arena)
+	bag := make_test_bag(t, &diag_arena)
+
+	opts := JSON_OPTIONS_JSONC
+	opts.retain_comments = true
+	res := parse_string(&tight, src, &bag, opts)
+	testing.expect_value(t, res.oom_hit, true)
+	testing.expect_value(t, res.has_errors, true)
+	expect_has_code(t, &bag, diag.DIAG_X_ENGINE_OOM)
+	// Must stop right after the initial '@' error + OOM without continuing to the second '@' after ','.
+	testing.expect_value(t, len(bag.items), 2)
+}
+
+@(test)
+test_clinger_geojson_floats_bit_exact :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	samples := [?]string{
+		"-122.41941550000001",
+		"-122.4194155000001",
+		"-122.41941550000000",
+		"-122.4194155",
+		"37.77492950000000",
+		"37.77492950000001",
+		"-82.41941550000001",
+		"900719925474099.2",
+		"900719925474099.3",
+		"9007199254740992.0000",
+		"9007199254740992.0001",
+		"90071992547409.02",
+		"0.0000000000000000000005",
+		"1.5000000000000000000000",
+		"1.23e+30",
+		"9e+37",
+		"9.007199254740992e+22",
+		"-1.234567890123456e-10",
+		"0.0000000000000001234567890123456",
+		"1.482910e+4",
+	}
+
+	for s in samples {
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+		res := parse_string(&a, s, &bag)
+		testing.expectf(t, !res.has_errors, "unexpected error parsing %q", s)
+		got, ok := value_float(&res.doc.root)
+		testing.expectf(t, ok, "expected float for %q", s)
+
+		expected, std_ok := strconv.parse_f64(s)
+		testing.expectf(t, std_ok, "strconv.parse_f64 failed on %q", s)
+		testing.expectf(
+			t,
+			transmute(u64)got == transmute(u64)expected,
+			"bit mismatch for %q: got 0x%016x (%.17g), expected 0x%016x (%.17g)",
+			s,
+			transmute(u64)got,
+			got,
+			transmute(u64)expected,
+			expected,
+		)
+	}
+}
+
+@(test)
+test_unicode_escape_span_clamp_and_escaped_invalid_utf8_key :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	// \uXXXX error span must never cross closing '"' or EOF.
+	{
+		bag := make_test_bag(t, &a)
+		src := `["\u12", 1]`
+		res := parse_string(&a, src, &bag)
+		testing.expect_value(t, res.has_errors, true)
+		expect_has_code(t, &bag, DIAG_M_JSON_INVALID_UNICODE_ESCAPE)
+		err_slice, ok := sp.slice(bag.items[0].span, src)
+		testing.expect_value(t, ok, true)
+		testing.expect_value(t, err_slice, `\u12`)
+	}
+	{
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+		src := `"\uD800\u12"`
+		res := parse_string(&a, src, &bag)
+		testing.expect_value(t, res.has_errors, true)
+		expect_has_code(t, &bag, DIAG_M_JSON_INVALID_UNICODE_ESCAPE)
+		err_slice, ok := sp.slice(bag.items[0].span, src)
+		testing.expect_value(t, ok, true)
+		testing.expect_value(t, err_slice, `\u12`)
+	}
+
+	// Escaped key with invalid UTF-8 must not leak invalid raw bytes into Member.key.
+	{
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+		src := "{\"a\\n\xff\": 1}"
+		res := parse_string(&a, src, &bag)
+		testing.expect_value(t, res.has_errors, true)
+		expect_has_code(t, &bag, DIAG_M_JSON_INVALID_UTF8)
+		root, obj_ok := value_object(&res.doc.root)
+		testing.expect_value(t, obj_ok, true)
+		testing.expect_value(t, len(root.members), 1)
+		_, key_valid := validate_utf8_strict(transmute([]u8)root.members[0].key)
+		testing.expect_value(t, key_valid, true)
+		testing.expect_value(t, root.members[0].key, "")
 	}
 }
