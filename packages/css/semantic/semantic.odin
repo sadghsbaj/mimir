@@ -141,6 +141,7 @@ analyze :: proc(
 	}
 
 	_builder_analyze_stylesheet(&b, sheet)
+	_finalize_layer_cascade_order(&b)
 	_resolve_all_var_refs(&b)
 	_resolve_all_keyframe_refs(&b)
 

@@ -236,17 +236,17 @@ test_specificity_nesting_amp :: proc(t: ^testing.T) {
 	testing.expect_value(t, sels4[0].canonical, ".card .sub:hover")
 	testing.expect_value(t, sels4[1].canonical, "#hero .sub:hover")
 
-	// Rule 5: `:where(&) .low` -> & inside :where() does NOT prepend implicit &, spec = (0, 1, 0)
+	// Rule 5: `:where(&) .low` -> & inside :where() expands to comma-joined parent list as 1 selector, spec = (0, 1, 0)
 	sels5 := rule_selectors(sem, css_syntax.Rule_Id(5))
-	testing.expect_value(t, len(sels5), 2)
+	testing.expect_value(t, len(sels5), 1)
 	testing.expect_value(t, sels5[0].specificity, Specificity{0, 1, 0, 0})
-	testing.expect_value(t, sels5[0].canonical, ":where(.card) .low")
+	testing.expect_value(t, sels5[0].canonical, ":where(.card, #hero) .low")
 
 	// Rule 6: `:is(&, .fallback) .high` -> max((1,0,0), (0,1,0)) + (0,1,0) = (1, 1, 0)
 	sels6 := rule_selectors(sem, css_syntax.Rule_Id(6))
-	testing.expect_value(t, len(sels6), 2)
+	testing.expect_value(t, len(sels6), 1)
 	testing.expect_value(t, sels6[0].specificity, Specificity{1, 1, 0, 0})
-	testing.expect_value(t, sels6[0].canonical, ":is(.card, .fallback) .high")
+	testing.expect_value(t, sels6[0].canonical, ":is(.card, #hero, .fallback) .high")
 }
 
 // =============================================================================
@@ -554,7 +554,8 @@ test_at_property_validation_and_diagnostics :: proc(t: ^testing.T) {
 	_, ok_vi := lookup_at_property(sem, "--var-in-initial")
 	testing.expect(t, !ok_ms && !ok_bs && !ok_bi && !ok_mi && !ok_vi, "invalid @property rules must not register")
 
-	// Count diagnostics: 5 DIAG_C_INVALID_AT_PROPERTY (C8800) + 1 DIAG_C_UNDEFINED_CUSTOM_PROP (C8801) for --missing-syntax
+	// Count diagnostics: 5 DIAG_C_INVALID_AT_PROPERTY (C8800) + 2 DIAG_C_UNDEFINED_CUSTOM_PROP (C8801)
+	// for --missing-syntax AND --valid-universal (universal `*` without `initial-value` is guaranteed-invalid).
 	at_prop_errs := 0
 	undef_prop_errs := 0
 	for d in r.bag.items {
@@ -565,7 +566,7 @@ test_at_property_validation_and_diagnostics :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect_value(t, at_prop_errs, 5)
-	testing.expect_value(t, undef_prop_errs, 1)
+	testing.expect_value(t, undef_prop_errs, 2)
 }
 
 @(test)
@@ -844,13 +845,14 @@ test_layer_cascade_tree_and_ordering :: proc(t: ^testing.T) {
 	testing.expect_value(t, sem.layers[id_theme].parent_id, id_fw)
 	testing.expect_value(t, sem.layers[id_dark].parent_id, id_theme)
 
-	// Verify first-seen cascade_order strictly follows CSS Cascade L5 declaration order:
-	// framework (0) < framework.reset (1) < base (2) < framework.components (3) < utilities (4) < framework.theme (5) < framework.theme.dark (6) < anon (7)
-	testing.expect(t, sem.layers[id_fw].cascade_order < sem.layers[id_reset].cascade_order, "framework before framework.reset")
-	testing.expect(t, sem.layers[id_reset].cascade_order < sem.layers[id_base].cascade_order, "framework.reset before base")
-	testing.expect(t, sem.layers[id_base].cascade_order < sem.layers[id_comp].cascade_order, "base before framework.components")
-	testing.expect(t, sem.layers[id_comp].cascade_order < sem.layers[id_util].cascade_order, "framework.components before utilities")
-	testing.expect(t, sem.layers[id_util].cascade_order < sem.layers[id_dark].cascade_order, "utilities before framework.theme.dark")
+	// Verify true CSS Cascade L5 hierarchical post-order DFS `cascade_order` (sub-layers strictly BEFORE parent):
+	// framework.reset (0) < framework.components (1) < framework.theme.dark (2) < framework.theme (3) < framework (4) < base (5) < utilities (6) < anon (7)
+	testing.expect(t, sem.layers[id_reset].cascade_order < sem.layers[id_comp].cascade_order, "framework.reset before framework.components")
+	testing.expect(t, sem.layers[id_comp].cascade_order < sem.layers[id_dark].cascade_order, "framework.components before framework.theme.dark")
+	testing.expect(t, sem.layers[id_dark].cascade_order < sem.layers[id_theme].cascade_order, "framework.theme.dark before framework.theme")
+	testing.expect(t, sem.layers[id_theme].cascade_order < sem.layers[id_fw].cascade_order, "framework.theme before framework")
+	testing.expect(t, sem.layers[id_fw].cascade_order < sem.layers[id_base].cascade_order, "framework before base")
+	testing.expect(t, sem.layers[id_base].cascade_order < sem.layers[id_util].cascade_order, "base before utilities")
 
 	// Verify reopened layer increments decl_count without losing original order
 	testing.expect_value(t, sem.layers[id_base].decl_count, u32(2))
@@ -1243,4 +1245,253 @@ test_embedded_inline_tailwind_theme_and_malformed_recovery :: proc(t: ^testing.T
 	_run_css(t, &r_bad, malformed, sem_opts = {check_diagnostics = true})
 	defer _destroy_run(&r_bad)
 	testing.expect(t, !r_bad.sem_res.oom_hit, "malformed CSS must not OOM or panic")
+}
+
+// =============================================================================
+// 8. Red-Team Hardening & Spec-Correctness Regression Suite
+// =============================================================================
+
+@(test)
+test_redteam_exponential_nesting_selector_budget :: proc(t: ^testing.T) {
+	// 30-deep `.a { & & { & & { ... } } }` would explode to 2^30 (~3.2GB) without MAX_CANONICAL_SELECTOR_BYTES.
+	sb: strings.Builder
+	strings.builder_init_len_cap(&sb, 0, 512, context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, ".a { ")
+	for _ in 0 ..< 30 {
+		strings.write_string(&sb, "& & { ")
+	}
+	strings.write_string(&sb, "color: red;")
+	for _ in 0 ..< 31 {
+		strings.write_string(&sb, " }")
+	}
+
+	r: _Test_Run
+	_run_css(t, &r, strings.to_string(sb))
+	defer _destroy_run(&r)
+	sem := r.sem_res.sem
+
+	testing.expect_value(t, rule_count(sem), u32(31))
+	for i in 0 ..< len(sem.selectors) {
+		testing.expect(t, len(sem.selectors[i].canonical) <= MAX_CANONICAL_SELECTOR_BYTES, "canonical selector must obey byte budget")
+	}
+	last_sels := rule_selectors(sem, css_syntax.Rule_Id(30))
+	testing.expect_value(t, len(last_sels), 1)
+	if len(last_sels) == 1 {
+		testing.expect_value(t, len(last_sels[0].canonical), MAX_CANONICAL_SELECTOR_BYTES)
+	}
+}
+
+@(test)
+test_redteam_nesting_is_wrap_not_list_and_max_spec_cap :: proc(t: ^testing.T) {
+	// 1. `.a > .b { .c& {} }` -> `.c:is(.a > .b)`
+	{
+		r: _Test_Run
+		_run_css(t, &r, ".a > .b { .c& { color: red; } }")
+		defer _destroy_run(&r)
+		sels := rule_selectors(r.sem_res.sem, css_syntax.Rule_Id(1))
+		testing.expect_value(t, len(sels), 1)
+		if len(sels) == 1 {
+			testing.expect_value(t, sels[0].canonical, ".c:is(.a > .b)")
+		}
+	}
+
+	// 2. `.a, #b { :not(&) {} }` -> `:not(.a, #b)` (single selector, no Cartesian product)
+	{
+		r: _Test_Run
+		_run_css(t, &r, ".a, #b { :not(&) { color: blue; } }")
+		defer _destroy_run(&r)
+		sels := rule_selectors(r.sem_res.sem, css_syntax.Rule_Id(1))
+		testing.expect_value(t, len(sels), 1)
+		if len(sels) == 1 {
+			testing.expect_value(t, sels[0].canonical, ":not(.a, #b)")
+			testing.expect_value(t, sels[0].specificity, Specificity{1, 0, 0, 0})
+		}
+	}
+
+	// 3. `rule_max_spec` must still include selectors past `max_expanded_selectors_per_rule`.
+	{
+		r: _Test_Run
+		_run_css(t, &r, ".a, .b, #hero { color: green; }", sem_opts = {max_expanded_selectors_per_rule = 1})
+		defer _destroy_run(&r)
+		sem := r.sem_res.sem
+		testing.expect_value(t, len(rule_selectors(sem, css_syntax.Rule_Id(0))), 1)
+		testing.expect_value(t, sem.rules.max_specificity[0], Specificity{1, 0, 0, 0})
+	}
+}
+
+@(test)
+test_redteam_layer_hierarchy_anon_scoping_and_deep_dotted :: proc(t: ^testing.T) {
+	// 1. `@layer a, b; @layer a.sub {}` -> order(a.sub) < order(a) < order(b)
+	{
+		r: _Test_Run
+		_run_css(t, &r, "@layer a, b; @layer a.sub { .x { color: red; } }")
+		defer _destroy_run(&r)
+		sem := r.sem_res.sem
+
+		id_a, ok_a := lookup_layer(sem, "a")
+		id_b, ok_b := lookup_layer(sem, "b")
+		id_sub, ok_sub := lookup_layer(sem, "a.sub")
+		testing.expect(t, ok_a && ok_b && ok_sub, "expected a, b, and a.sub layers")
+		testing.expect(t, sem.layers[id_sub].cascade_order < sem.layers[id_a].cascade_order, "a.sub must sort before a")
+		testing.expect(t, sem.layers[id_a].cascade_order < sem.layers[id_b].cascade_order, "a must sort before b")
+	}
+
+	// 2. `@layer { @layer sub {} } @layer sub {}` -> two distinct Layer_Ids (no collision!)
+	{
+		r: _Test_Run
+		_run_css(t, &r, "@layer { @layer sub { .in-anon { color: red; } } } @layer sub { .top { color: blue; } }")
+		defer _destroy_run(&r)
+		sem := r.sem_res.sem
+
+		// Layer 0: anon, Layer 1: anon's `sub`, Layer 2: top-level `sub`.
+		testing.expect_value(t, len(sem.layers), 3)
+		top_sub, ok_top := lookup_layer(sem, "sub")
+		testing.expect(t, ok_top, "top-level sub must be found via lookup_layer")
+		testing.expect_value(t, top_sub, css_syntax.Layer_Id(2))
+		testing.expect(t, sem.layers[1].parent_id == css_syntax.Layer_Id(0), "anon sub's parent must be anon layer 0")
+		testing.expect(t, css_syntax.layer_id_is_none(sem.layers[2].parent_id), "top-level sub must have no parent")
+		testing.expect(t, sem.layers[1].cascade_order < sem.layers[0].cascade_order, "anon sub must sort before anon parent")
+		testing.expect(t, sem.layers[0].cascade_order < sem.layers[2].cascade_order, "anon parent must sort before top-level sub")
+	}
+
+	// 3. `@import` with >16 dotted layer segments must not silently drop segments beyond 16.
+	{
+		r: _Test_Run
+		_run_css(t, &r, `@import "x.css" layer(l1.l2.l3.l4.l5.l6.l7.l8.l9.l10.l11.l12.l13.l14.l15.l16.l17.l18.l19.l20);`)
+		defer _destroy_run(&r)
+		sem := r.sem_res.sem
+		testing.expect_value(t, len(sem.layers), 20)
+		_, ok_l20 := lookup_layer(sem, "l1.l2.l3.l4.l5.l6.l7.l8.l9.l10.l11.l12.l13.l14.l15.l16.l17.l18.l19.l20")
+		testing.expect(t, ok_l20, "20-deep dotted layer name must register completely")
+	}
+}
+
+@(test)
+test_redteam_custom_props_cycles_important_and_dashed_registries :: proc(t: ^testing.T) {
+	// 1. `--a: var(--a)` self-cycle -> unresolved & cyclic; universal `@property` without initial-value -> unresolved.
+	{
+		css := `
+@property --univ-no-init {
+	syntax: "*";
+	inherits: false;
+}
+:root {
+	--a: 10px;
+}
+.box {
+	--a: var(--a);
+	width: var(--univ-no-init);
+}
+`
+		r: _Test_Run
+		_run_css(t, &r, css, sem_opts = {check_diagnostics = true})
+		defer _destroy_run(&r)
+		sem := r.sem_res.sem
+
+		testing.expect_value(t, var_ref_count(sem), u32(2))
+		testing.expect(t, !sem.var_refs.is_resolved[0], "--a: var(--a) self-cycle must be unresolved")
+		testing.expect(t, sem.var_refs.is_cyclic[0], "--a: var(--a) must be marked is_cyclic")
+		testing.expect(t, !sem.var_refs.is_resolved[1], "universal @property without initial-value must not resolve var()")
+		testing.expect(t, !css_syntax.at_property_id_is_none(sem.var_refs.resolved_at_prop[1]), "at_property metadata should still attach")
+	}
+
+	// 2. `@property` descriptors with `!important` must be rejected with DIAG_C_INVALID_AT_PROPERTY (C8800).
+	{
+		css := `
+@property --imp-syn {
+	syntax: "<color>" !important;
+	inherits: false;
+	initial-value: red;
+}
+@property --imp-inh {
+	syntax: "<color>";
+	inherits: false !important;
+	initial-value: red;
+}
+@property --imp-init {
+	syntax: "<color>";
+	inherits: false;
+	initial-value: red !important;
+}
+`
+		r: _Test_Run
+		_run_css(t, &r, css, sem_opts = {check_diagnostics = true})
+		defer _destroy_run(&r)
+		sem := r.sem_res.sem
+
+		_, ok1 := lookup_at_property(sem, "--imp-syn")
+		_, ok2 := lookup_at_property(sem, "--imp-inh")
+		_, ok3 := lookup_at_property(sem, "--imp-init")
+		testing.expect(t, !ok1 && !ok2 && !ok3, "@property descriptors with !important must be rejected")
+
+		c8800 := 0
+		for d in r.bag.items {
+			if d.code == css_syntax.DIAG_C_INVALID_AT_PROPERTY {
+				c8800 += 1
+			}
+		}
+		testing.expect_value(t, c8800, 3)
+	}
+
+	// 3. Dashed-ident container names (`--my-container`) and animation names (`--my-kf`) must hit registries.
+	{
+		css := `
+@keyframes --my-kf {
+	from { opacity: 0; }
+	to { opacity: 1; }
+}
+.host {
+	container-name: --my-container;
+	animation-name: --my-kf;
+}
+@container --my-container (width > 100px) {
+	.child { animation: 1s --my-kf; }
+}
+`
+		r: _Test_Run
+		_run_css(t, &r, css)
+		defer _destroy_run(&r)
+		sem := r.sem_res.sem
+
+		c_id, ok_c := lookup_container(sem, "--my-container")
+		testing.expect(t, ok_c, "--my-container must register in containers")
+		if ok_c {
+			testing.expect_value(t, sem.containers[c_id].decl_count, u32(1))
+			testing.expect_value(t, sem.containers[c_id].ref_count, u32(1))
+		}
+
+		kf_id, ok_kf := lookup_keyframes(sem, "--my-kf")
+		testing.expect(t, ok_kf, "--my-kf must register in keyframes")
+		if ok_kf {
+			testing.expect(t, sem.keyframes[kf_id].is_used, "--my-kf must be marked used")
+			testing.expect_value(t, sem.keyframes[kf_id].use_count, u32(2))
+		}
+	}
+
+	// 4. Nested rules inside auxiliary at-rules must attach cleanly to parent's child list (no dummy_tail clobber).
+	{
+		css := `
+.parent {
+	.first { color: red; }
+	@unknown-block {
+		.from-aux { color: green; }
+	}
+	.last { color: blue; }
+}
+`
+		r: _Test_Run
+		_run_css(t, &r, css)
+		defer _destroy_run(&r)
+		sem := r.sem_res.sem
+
+		// Walk children of rule 0 (`.parent`): must visit `.first`, `.from-aux`, `.last` in order.
+		child := sem.rules.first_child[0]
+		visited := 0
+		for !css_syntax.rule_id_is_none(child) && visited < 10 {
+			visited += 1
+			child = sem.rules.next_sibling[child]
+		}
+		testing.expect_value(t, visited, 3)
+	}
 }

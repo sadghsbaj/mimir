@@ -90,20 +90,25 @@ parse_supports_condition :: proc(
 // Follows CSS Conditional Rules L3/4/5 boolean semantics (`General_Enclosed` always returns false).
 @(require_results)
 evaluate_supports :: proc(q: ^Supports_Query, eval: Supports_Evaluator) -> bool {
-	if q == nil {
+	return _evaluate_supports_inner(q, eval, 0)
+}
+
+@(private = "file", require_results)
+_evaluate_supports_inner :: proc(q: ^Supports_Query, eval: Supports_Evaluator, depth: u32) -> bool {
+	if q == nil || depth >= MAX_EVAL_DEPTH {
 		return false
 	}
 
 	switch q.kind {
 	case .Not:
-		return !evaluate_supports(q.inner, eval)
+		return !_evaluate_supports_inner(q.inner, eval, depth + 1)
 
 	case .And:
 		if len(q.operands) == 0 {
 			return false
 		}
 		for op in q.operands {
-			if !evaluate_supports(op, eval) {
+			if !_evaluate_supports_inner(op, eval, depth + 1) {
 				return false
 			}
 		}
@@ -111,7 +116,7 @@ evaluate_supports :: proc(q: ^Supports_Query, eval: Supports_Evaluator) -> bool 
 
 	case .Or:
 		for op in q.operands {
-			if evaluate_supports(op, eval) {
+			if _evaluate_supports_inner(op, eval, depth + 1) {
 				return true
 			}
 		}
@@ -173,7 +178,7 @@ _lower_supports_condition :: proc(
 	^Supports_Query,
 	bool,
 ) {
-	if depth >= MAX_VALUE_DEPTH {
+	if depth >= MAX_EVAL_DEPTH {
 		return nil, false
 	}
 
@@ -195,19 +200,22 @@ _lower_supports_condition :: proc(
 
 	case ^css_ast.Supports_Binary:
 		op_kind := Supports_Query_Kind.And if c.op == .And else Supports_Query_Kind.Or
-		count := _count_supports_chain(c, c.op)
+		count, count_ok := _count_supports_chain(c, c.op, depth)
+		if !count_ok || count <= 0 {
+			return nil, false
+		}
 		ops, err := arena.alloc_slice(a, ^Supports_Query, count)
 		if err != nil {
 			return nil, false
 		}
-		write_idx := 0
-		if !_flatten_supports_chain(a, c, c.op, ops, &write_idx, sf, bag, depth + 1) {
+		end_idx := count
+		if !_flatten_supports_chain(a, c, c.op, ops, &end_idx, sf, bag, depth + 1) {
 			return nil, false
 		}
 		node, n_err := arena.alloc_clone(a, Supports_Query{
 			span     = c.span,
 			kind     = op_kind,
-			operands = ops[:write_idx],
+			operands = ops[end_idx:],
 		})
 		if n_err != nil {
 			return nil, false
@@ -239,11 +247,36 @@ _lower_supports_condition :: proc(
 }
 
 @(private = "file", require_results)
-_count_supports_chain :: proc "contextless" (c: css_ast.Supports_Condition, op: css_ast.Logical_Op) -> int {
-	if bin, is_bin := c.(^css_ast.Supports_Binary); is_bin && bin != nil && bin.op == op {
-		return _count_supports_chain(bin.left, op) + _count_supports_chain(bin.right, op)
+_count_supports_chain :: proc "contextless" (
+	c: css_ast.Supports_Condition,
+	op: css_ast.Logical_Op,
+	depth: u32 = 0,
+) -> (
+	int,
+	bool,
+) {
+	if depth >= MAX_EVAL_DEPTH {
+		return 0, false
 	}
-	return 1
+	count := 0
+	cur := c
+	for {
+		bin, is_bin := cur.(^css_ast.Supports_Binary)
+		if !is_bin || bin == nil || bin.op != op {
+			count += 1
+			return count, true
+		}
+		if rbin, r_is_bin := bin.right.(^css_ast.Supports_Binary); r_is_bin && rbin != nil && rbin.op == op {
+			rc, ok := _count_supports_chain(bin.right, op, depth + 1)
+			if !ok {
+				return 0, false
+			}
+			count += rc
+		} else {
+			count += 1
+		}
+		cur = bin.left
+	}
 }
 
 @(private = "file", require_results)
@@ -252,26 +285,40 @@ _flatten_supports_chain :: proc(
 	c: css_ast.Supports_Condition,
 	op: css_ast.Logical_Op,
 	out: []^Supports_Query,
-	write_idx: ^int,
+	end_idx: ^int,
 	sf: ^source.Source_File,
 	bag: ^diag.Diag_Bag,
 	depth: u32,
 ) -> bool {
-	if bin, is_bin := c.(^css_ast.Supports_Binary); is_bin && bin != nil && bin.op == op {
-		if !_flatten_supports_chain(a, bin.left, op, out, write_idx, sf, bag, depth) {
-			return false
-		}
-		return _flatten_supports_chain(a, bin.right, op, out, write_idx, sf, bag, depth)
-	}
-	node, ok := _lower_supports_condition(a, c, sf, bag, depth)
-	if !ok {
+	if depth >= MAX_EVAL_DEPTH {
 		return false
 	}
-	if write_idx^ < len(out) {
-		out[write_idx^] = node
-		write_idx^ += 1
+	cur := c
+	for {
+		bin, is_bin := cur.(^css_ast.Supports_Binary)
+		if !is_bin || bin == nil || bin.op != op {
+			node, ok := _lower_supports_condition(a, cur, sf, bag, depth)
+			if !ok || end_idx^ <= 0 {
+				return false
+			}
+			end_idx^ -= 1
+			out[end_idx^] = node
+			return true
+		}
+		if rbin, r_is_bin := bin.right.(^css_ast.Supports_Binary); r_is_bin && rbin != nil && rbin.op == op {
+			if !_flatten_supports_chain(a, bin.right, op, out, end_idx, sf, bag, depth + 1) {
+				return false
+			}
+		} else {
+			node, ok := _lower_supports_condition(a, bin.right, sf, bag, depth)
+			if !ok || end_idx^ <= 0 {
+				return false
+			}
+			end_idx^ -= 1
+			out[end_idx^] = node
+		}
+		cur = bin.left
 	}
-	return true
 }
 
 @(private = "file", require_results)

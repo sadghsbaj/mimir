@@ -209,7 +209,7 @@ _lower_container_condition :: proc(
 	^Container_Query_Node,
 	bool,
 ) {
-	if depth >= MAX_VALUE_DEPTH {
+	if depth >= MAX_EVAL_DEPTH {
 		return nil, false
 	}
 
@@ -231,19 +231,22 @@ _lower_container_condition :: proc(
 
 	case ^css_ast.Container_Binary:
 		op_kind := Container_Query_Kind.And if c.op == .And else Container_Query_Kind.Or
-		count := _count_container_chain(c, c.op)
+		count, count_ok := _count_container_chain(c, c.op, depth)
+		if !count_ok || count <= 0 {
+			return nil, false
+		}
 		ops, err := arena.alloc_slice(a, ^Container_Query_Node, count)
 		if err != nil {
 			return nil, false
 		}
-		write_idx := 0
-		if !_flatten_container_chain(a, c, c.op, ops, &write_idx, sf, bag, depth + 1) {
+		end_idx := count
+		if !_flatten_container_chain(a, c, c.op, ops, &end_idx, sf, bag, depth + 1) {
 			return nil, false
 		}
 		node, n_err := arena.alloc_clone(a, Container_Query_Node{
 			span     = c.span,
 			kind     = op_kind,
-			operands = ops[:write_idx],
+			operands = ops[end_idx:],
 		})
 		if n_err != nil {
 			return nil, false
@@ -267,11 +270,36 @@ _lower_container_condition :: proc(
 }
 
 @(private = "file", require_results)
-_count_container_chain :: proc "contextless" (c: css_ast.Container_Condition, op: css_ast.Logical_Op) -> int {
-	if bin, is_bin := c.(^css_ast.Container_Binary); is_bin && bin != nil && bin.op == op {
-		return _count_container_chain(bin.left, op) + _count_container_chain(bin.right, op)
+_count_container_chain :: proc "contextless" (
+	c: css_ast.Container_Condition,
+	op: css_ast.Logical_Op,
+	depth: u32 = 0,
+) -> (
+	int,
+	bool,
+) {
+	if depth >= MAX_EVAL_DEPTH {
+		return 0, false
 	}
-	return 1
+	count := 0
+	cur := c
+	for {
+		bin, is_bin := cur.(^css_ast.Container_Binary)
+		if !is_bin || bin == nil || bin.op != op {
+			count += 1
+			return count, true
+		}
+		if rbin, r_is_bin := bin.right.(^css_ast.Container_Binary); r_is_bin && rbin != nil && rbin.op == op {
+			rc, ok := _count_container_chain(bin.right, op, depth + 1)
+			if !ok {
+				return 0, false
+			}
+			count += rc
+		} else {
+			count += 1
+		}
+		cur = bin.left
+	}
 }
 
 @(private = "file", require_results)
@@ -280,26 +308,40 @@ _flatten_container_chain :: proc(
 	c: css_ast.Container_Condition,
 	op: css_ast.Logical_Op,
 	out: []^Container_Query_Node,
-	write_idx: ^int,
+	end_idx: ^int,
 	sf: ^source.Source_File,
 	bag: ^diag.Diag_Bag,
 	depth: u32,
 ) -> bool {
-	if bin, is_bin := c.(^css_ast.Container_Binary); is_bin && bin != nil && bin.op == op {
-		if !_flatten_container_chain(a, bin.left, op, out, write_idx, sf, bag, depth) {
-			return false
-		}
-		return _flatten_container_chain(a, bin.right, op, out, write_idx, sf, bag, depth)
-	}
-	node, ok := _lower_container_condition(a, c, sf, bag, depth)
-	if !ok {
+	if depth >= MAX_EVAL_DEPTH {
 		return false
 	}
-	if write_idx^ < len(out) {
-		out[write_idx^] = node
-		write_idx^ += 1
+	cur := c
+	for {
+		bin, is_bin := cur.(^css_ast.Container_Binary)
+		if !is_bin || bin == nil || bin.op != op {
+			node, ok := _lower_container_condition(a, cur, sf, bag, depth)
+			if !ok || end_idx^ <= 0 {
+				return false
+			}
+			end_idx^ -= 1
+			out[end_idx^] = node
+			return true
+		}
+		if rbin, r_is_bin := bin.right.(^css_ast.Container_Binary); r_is_bin && rbin != nil && rbin.op == op {
+			if !_flatten_container_chain(a, bin.right, op, out, end_idx, sf, bag, depth + 1) {
+				return false
+			}
+		} else {
+			node, ok := _lower_container_condition(a, bin.right, sf, bag, depth)
+			if !ok || end_idx^ <= 0 {
+				return false
+			}
+			end_idx^ -= 1
+			out[end_idx^] = node
+		}
+		cur = bin.left
 	}
-	return true
 }
 
 // --- Internal value-level container query parsers ---
@@ -452,13 +494,26 @@ _parse_container_in_parens :: proc(
 	}
 
 	// Nested parenthesized container condition: `(not ...)`, `((...) and (...))`, `(style(...) or (...))`.
+	// Restrict leading `.Function` check to query functions (`style`/`scroll-state`/`anchored`) so
+	// size ranges starting with math functions like `(calc(100px) <= width)` fall through to `_analyze_size_query`.
 	if inner[0].kind == .Simple_Block ||
-		inner[0].kind == .Function ||
+		_is_container_query_func(inner[0]) ||
 		(inner[0].kind == .Ident && len(inner) >= 2 && css_syntax.ascii_ieq(_cv_ident_text(inner[0], sf), "not") && !_cv_is_colon(inner[1])) {
 		return _parse_container_expr_values(a, inner, sf, bag, depth + 1)
 	}
 
 	return _analyze_size_query(a, cv.span, inner, sf, bag)
+}
+
+@(private = "file", require_results)
+_is_container_query_func :: proc "contextless" (cv: css_ast.Component_Value) -> bool {
+	if cv.kind != .Function || cv.payload.func == nil {
+		return false
+	}
+	name := cv.payload.func.name
+	return css_syntax.ascii_ieq(name, "style") ||
+		css_syntax.ascii_ieq(name, "scroll-state") ||
+		css_syntax.ascii_ieq(name, "anchored")
 }
 
 @(private = "file", require_results)

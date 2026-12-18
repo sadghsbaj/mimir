@@ -665,30 +665,47 @@ _parse_value :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
 		return nil, false
 	}
 
-	cv := c.vals[c.pos]
-
-	// Unary `+` / `-` before parenthesized expression or function.
-	if _cv_is_minus(cv) || _cv_is_plus(cv) {
-		is_neg := _cv_is_minus(cv)
-		start_span := cv.span
+	// Iteratively fold any chain of unary `+` / `-` tokens to prevent stack overflow on pathological inputs.
+	negate := false
+	has_sign := false
+	sign_start := sp.SPAN_NONE
+	for c.pos < len(c.vals) && (_cv_is_minus(c.vals[c.pos]) || _cv_is_plus(c.vals[c.pos])) {
+		if !has_sign {
+			sign_start = c.vals[c.pos].span
+			has_sign = true
+		}
+		if _cv_is_minus(c.vals[c.pos]) {
+			negate = !negate
+		}
 		c.pos += 1
-		inner, ok := _parse_value(c)
-		if !ok {
-			return nil, false
-		}
-		if !is_neg {
-			return inner, true
-		}
-		node, err := arena.alloc_clone(c.a, Math_Expr{
-			span = sp.merge(start_span, inner.span),
-			kind = .Neg,
-			left = inner,
-		})
-		if err != nil {
-			return nil, false
-		}
-		return node, true
 	}
+
+	if c.pos >= len(c.vals) {
+		_emit_diag(c.bag, c.sf, css_syntax.DIAG_C_INVALID_CALC, sign_start, "expected_calc_value", expected = "<calc-value>")
+		return nil, false
+	}
+
+	inner, ok := _parse_primary_value(c)
+	if !ok {
+		return nil, false
+	}
+	if !negate {
+		return inner, true
+	}
+	node, err := arena.alloc_clone(c.a, Math_Expr{
+		span = sp.merge(sign_start, inner.span),
+		kind = .Neg,
+		left = inner,
+	})
+	if err != nil {
+		return nil, false
+	}
+	return node, true
+}
+
+@(private = "file", require_results)
+_parse_primary_value :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
+	cv := c.vals[c.pos]
 
 	#partial switch cv.kind {
 	case .Number:
@@ -1008,6 +1025,23 @@ _fold_binary :: proc "contextless" (
 	return {}, false
 }
 
+// CSS Values L4 §10.5: min()/max()/clamp() propagate NaN if any operand is NaN.
+@(private = "file", require_results)
+_css_min :: #force_inline proc "contextless" (a, b: f64) -> f64 {
+	if math.is_nan(a) || math.is_nan(b) {
+		return math.nan_f64()
+	}
+	return min(a, b)
+}
+
+@(private = "file", require_results)
+_css_max :: #force_inline proc "contextless" (a, b: f64) -> f64 {
+	if math.is_nan(a) || math.is_nan(b) {
+		return math.nan_f64()
+	}
+	return max(a, b)
+}
+
 @(private = "file", require_results)
 _fold_func :: proc "contextless" (
 	expr: ^Math_Expr,
@@ -1041,7 +1075,7 @@ _fold_func :: proc "contextless" (
 			if !ok_align {
 				return {}, false
 			}
-			chosen := min(va, vb) if expr.func_kind == .Min else max(va, vb)
+			chosen := _css_min(va, vb) if expr.func_kind == .Min else _css_max(va, vb)
 			acc = Simplified_Value{value = chosen, kind = kind, unit = unit}
 		}
 		return acc, true
@@ -1067,12 +1101,12 @@ _fold_func :: proc "contextless" (
 		if !ok_vh {
 			return {}, false
 		}
-		mid := Simplified_Value{value = min(v_val, v_hi), kind = kind, unit = unit}
+		mid := Simplified_Value{value = _css_min(v_val, v_hi), kind = kind, unit = unit}
 		v_lo, v_mid, kind2, unit2, ok_lm := _align_values(lo, mid)
 		if !ok_lm {
 			return {}, false
 		}
-		return Simplified_Value{value = max(v_lo, v_mid), kind = kind2, unit = unit2}, true
+		return Simplified_Value{value = _css_max(v_lo, v_mid), kind = kind2, unit = unit2}, true
 
 	case .Abs:
 		v, ok := _simplify_inner(args[0], has_size_val, size_val, depth)
@@ -1182,28 +1216,32 @@ _fold_func :: proc "contextless" (
 		}
 		cur_kind := first.kind
 		cur_unit := first.unit
-		sum_sq := first.value * first.value
-		ref := first
+		acc := abs(first.value)
 		for i in 1 ..< len(args) {
 			v, ok_i := _simplify_inner(args[i], has_size_val, size_val, depth)
 			if !ok_i {
 				return {}, false
 			}
-			va, vb, kind, unit, ok_a := _align_values(ref, v)
-			if !ok_a {
+			if v.kind != cur_kind {
 				return {}, false
 			}
-			if unit != cur_unit {
-				// Rescale accumulated sum_sq into canonical unit.
-				scale := va / ref.value if ref.value != 0 else 1.0
-				sum_sq *= scale * scale
-				cur_kind = kind
-				cur_unit = unit
-				ref = Simplified_Value{value = va, kind = kind, unit = unit}
+			cur_val := v.value
+			if cur_kind == .Dimension && v.unit != cur_unit {
+				if css_syntax.unit_category(v.unit) != css_syntax.unit_category(cur_unit) {
+					return {}, false
+				}
+				scale, canon_u, ok_cur := _to_canonical_unit(1.0, cur_unit)
+				vb, canon_v, ok_v := _to_canonical_unit(v.value, v.unit)
+				if !(ok_cur && ok_v) || canon_u != canon_v {
+					return {}, false
+				}
+				acc *= scale
+				cur_unit = canon_u
+				cur_val = vb
 			}
-			sum_sq += vb * vb
+			acc = math.hypot(acc, cur_val)
 		}
-		return Simplified_Value{value = math.sqrt(sum_sq), kind = cur_kind, unit = cur_unit}, true
+		return Simplified_Value{value = acc, kind = cur_kind, unit = cur_unit}, true
 
 	case .Log:
 		v, ok0 := _simplify_inner(args[0], has_size_val, size_val, depth)
@@ -1306,12 +1344,30 @@ _fold_func :: proc "contextless" (
 		if !(ok0 && ok1 && ok2) {
 			return {}, false
 		}
-		vv, vs, _, _, ok_vs := _align_values(v, s)
-		_, ve, _, _, ok_ve := _align_values(v, e)
-		if !(ok_vs && ok_ve) || (ve - vs) == 0 {
+		if v.kind != s.kind || v.kind != e.kind {
 			return {}, false
 		}
-		return Simplified_Value{value = (vv - vs) / (ve - vs), kind = .Number}, true
+		vv, vs, ve: f64
+		if v.kind != .Dimension || (v.unit == s.unit && v.unit == e.unit) {
+			vv, vs, ve = v.value, s.value, e.value
+		} else {
+			cat := css_syntax.unit_category(v.unit)
+			if css_syntax.unit_category(s.unit) != cat || css_syntax.unit_category(e.unit) != cat {
+				return {}, false
+			}
+			cv, uv, ok_v := _to_canonical_unit(v.value, v.unit)
+			cs, us, ok_s := _to_canonical_unit(s.value, s.unit)
+			ce, ue, ok_e := _to_canonical_unit(e.value, e.unit)
+			if !(ok_v && ok_s && ok_e) || uv != us || uv != ue {
+				return {}, false
+			}
+			vv, vs, ve = cv, cs, ce
+		}
+		denom := ve - vs
+		if denom == 0 {
+			return {}, false
+		}
+		return Simplified_Value{value = (vv - vs) / denom, kind = .Number}, true
 
 	case .Calc_Size:
 		return {}, false

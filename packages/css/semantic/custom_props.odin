@@ -67,7 +67,7 @@ Var_Ref_Entry :: struct {
 	has_fallback:     bool,
 	is_synthetic:     bool,
 	is_resolved:      bool,
-	_pad:             u8,
+	is_cyclic:        bool,
 }
 
 // =============================================================================
@@ -200,7 +200,7 @@ _complex_selector_is_global_scope :: proc "contextless" (
 	return false
 }
 
-// Register a custom property declaration (`--*`) into the semantic model.
+// Register a custom property declaration (`--*`) into the semantic model and return its interned atom.
 @(private)
 _register_custom_prop :: proc(
 	b: ^_Semantic_Builder,
@@ -210,14 +210,14 @@ _register_custom_prop :: proc(
 	span: sp.Span,
 	is_global: bool,
 	is_important: bool,
-) {
+) -> str.Atom {
 	if len(name) == 0 {
-		return
+		return str.ATOM_EMPTY
 	}
 	atom, err := str.interner_intern_copy(&b.sem.interner, name)
 	if err != nil {
 		b.oom_hit = true
-		return
+		return str.ATOM_EMPTY
 	}
 
 	prev_id := u32(css_syntax.CUSTOM_PROP_ID_NONE)
@@ -239,16 +239,21 @@ _register_custom_prop :: proc(
 		},
 	); a_err != nil {
 		b.oom_hit = true
-		return
+		return str.ATOM_EMPTY
 	}
 
-	b.sem.custom_prop_head[atom] = id
+	if !_map_set(b, &b.sem.custom_prop_head, atom, id) {
+		return atom
+	}
 	if !css_syntax.rule_id_is_none(rule_id) {
-		b.sem.rule_custom_props[_pack_rule_atom(rule_id, atom)] = id
+		if !_map_set(b, &b.sem.rule_custom_props, _pack_rule_atom(rule_id, atom), id) {
+			return atom
+		}
 	}
 	if is_global {
-		b.sem.global_custom_props[atom] = id
+		_ = _map_set(b, &b.sem.global_custom_props, atom, id)
 	}
+	return atom
 }
 
 // Validate and register an `@property --name { ... }` at-rule.
@@ -264,6 +269,7 @@ _register_at_property :: proc(b: ^_Semantic_Builder, rule: ^css_ast.Property_Rul
 	}
 
 	syntax_raw := ""
+	syntax_vals: []css_ast.Component_Value
 	syntax_str_ok := false
 	has_syntax := false
 	syntax_span := sp.SPAN_NONE
@@ -276,31 +282,36 @@ _register_at_property :: proc(b: ^_Semantic_Builder, rule: ^css_ast.Property_Rul
 	initial_values: []css_ast.Component_Value
 	initial_span := sp.SPAN_NONE
 	has_initial := false
+	initial_important := false
 
 	for decl in rule.declarations {
 		if decl == nil {
 			continue
 		}
+		is_imp := .Is_Important in decl.flags
 		if css_syntax.ascii_ieq(decl.name, "syntax") {
 			has_syntax = true
 			syntax_span = decl.span
-			if len(decl.values) == 1 && decl.values[0].kind == .String {
+			if !is_imp && len(decl.values) == 1 && decl.values[0].kind == .String {
 				s, ok := _cv_string_text(b.sf, decl.values[0])
 				if ok {
 					syntax_raw = s
+					syntax_vals = decl.values
 					syntax_str_ok = true
 				} else {
 					syntax_raw = ""
+					syntax_vals = nil
 					syntax_str_ok = false
 				}
 			} else {
 				syntax_raw = ""
+				syntax_vals = nil
 				syntax_str_ok = false
 			}
 		} else if css_syntax.ascii_ieq(decl.name, "inherits") {
 			has_inherits = true
 			inherits_span = decl.span
-			if len(decl.values) == 1 && decl.values[0].kind == .Ident {
+			if !is_imp && len(decl.values) == 1 && decl.values[0].kind == .Ident {
 				val := _cv_ident_text(b.sf, decl.values[0])
 				inherits_val = val
 				inherits_ok = css_syntax.ascii_ieq(val, "true") || css_syntax.ascii_ieq(val, "false")
@@ -310,6 +321,7 @@ _register_at_property :: proc(b: ^_Semantic_Builder, rule: ^css_ast.Property_Rul
 			}
 		} else if css_syntax.ascii_ieq(decl.name, "initial-value") {
 			has_initial = true
+			initial_important = is_imp
 			initial_values = decl.values
 			if len(decl.values) > 0 {
 				initial_span = sp.merge(decl.values[0].span, decl.values[len(decl.values) - 1].span)
@@ -331,12 +343,20 @@ _register_at_property :: proc(b: ^_Semantic_Builder, rule: ^css_ast.Property_Rul
 				b.sf,
 				b.opts.property_syntax_user_data,
 			)
+			if initial_important {
+				initial_valid = false
+			}
 		}
 	} else if has_syntax && syntax_str_ok {
-		parsed_syntax, syntax_valid = css_values.parse_property_syntax(b.a, syntax_raw)
+		parsed_syntax, syntax_valid = css_values.parse_css_type_values(b.a, syntax_vals, b.sf, nil, &b.oom_hit)
+		if b.oom_hit {
+			return
+		}
 		if syntax_valid {
 			has_parsed_syntax = true
-			if parsed_syntax.is_universal {
+			if initial_important {
+				initial_valid = false
+			} else if parsed_syntax.is_universal {
 				if has_initial {
 					initial_valid = css_values.validate_property_value(parsed_syntax, initial_values, b.sf)
 				} else {
@@ -374,7 +394,7 @@ _register_at_property :: proc(b: ^_Semantic_Builder, rule: ^css_ast.Property_Rul
 	}
 
 	if is_valid {
-		b.sem.last_valid_at_property[atom] = id
+		_ = _map_set(b, &b.sem.last_valid_at_property, atom, id)
 		return
 	}
 
@@ -444,6 +464,7 @@ _collect_var_refs_in_values :: proc(
 	values: []css_ast.Component_Value,
 	rule_id: css_syntax.Rule_Id,
 	decl_node_id: css_syntax.Node_Id,
+	decl_prop_atom: str.Atom,
 	depth: int,
 ) {
 	if depth >= MAX_VALUE_SCAN_DEPTH {
@@ -457,28 +478,28 @@ _collect_var_refs_in_values :: proc(
 				continue
 			}
 			if css_syntax.ascii_ieq(fn.name, "var") {
-				_record_var_function(b, fn, rule_id, decl_node_id)
+				_record_var_function(b, fn, rule_id, decl_node_id, decl_prop_atom)
 			}
 			// Always descend into arguments so nested `var(--a, var(--b))` and `calc(var(--x))` are captured.
-			_collect_var_refs_in_values(b, fn.args, rule_id, decl_node_id, depth + 1)
+			_collect_var_refs_in_values(b, fn.args, rule_id, decl_node_id, decl_prop_atom, depth + 1)
 
 		case .Simple_Block:
 			if cv.payload.block != nil {
-				_collect_var_refs_in_values(b, cv.payload.block.values, rule_id, decl_node_id, depth + 1)
+				_collect_var_refs_in_values(b, cv.payload.block.values, rule_id, decl_node_id, decl_prop_atom, depth + 1)
 			}
 
 		case .If_Function:
 			if cv.payload.if_fn != nil {
 				for br in cv.payload.if_fn.branches {
-					_collect_var_refs_in_values(b, br.test_values, rule_id, decl_node_id, depth + 1)
-					_collect_var_refs_in_values(b, br.result_values, rule_id, decl_node_id, depth + 1)
+					_collect_var_refs_in_values(b, br.test_values, rule_id, decl_node_id, decl_prop_atom, depth + 1)
+					_collect_var_refs_in_values(b, br.result_values, rule_id, decl_node_id, decl_prop_atom, depth + 1)
 				}
 			}
 
 		case .Attr_Function:
 			if cv.payload.attr_fn != nil {
-				_collect_var_refs_in_values(b, cv.payload.attr_fn.type_values, rule_id, decl_node_id, depth + 1)
-				_collect_var_refs_in_values(b, cv.payload.attr_fn.fallback, rule_id, decl_node_id, depth + 1)
+				_collect_var_refs_in_values(b, cv.payload.attr_fn.type_values, rule_id, decl_node_id, decl_prop_atom, depth + 1)
+				_collect_var_refs_in_values(b, cv.payload.attr_fn.fallback, rule_id, decl_node_id, decl_prop_atom, depth + 1)
 			}
 		}
 	}
@@ -490,6 +511,7 @@ _record_var_function :: proc(
 	fn: ^css_ast.Function_Value,
 	rule_id: css_syntax.Rule_Id,
 	decl_node_id: css_syntax.Node_Id,
+	decl_prop_atom: str.Atom,
 ) {
 	if len(fn.args) == 0 || fn.args[0].kind != .Dashed_Ident {
 		return
@@ -512,6 +534,9 @@ _record_var_function :: proc(
 		}
 	}
 
+	// Direct self-cycle (`--a: var(--a)`): per CSS Variables L1 §3, cyclic custom properties are guaranteed-invalid.
+	is_cyclic := decl_prop_atom != str.ATOM_EMPTY && atom == decl_prop_atom
+
 	if _, a_err := append_soa(
 		&b.sem.var_refs,
 		Var_Ref_Entry{
@@ -524,6 +549,7 @@ _record_var_function :: proc(
 			has_fallback     = has_fallback,
 			is_synthetic     = false,
 			is_resolved      = false,
+			is_cyclic        = is_cyclic,
 		},
 	); a_err != nil {
 		b.oom_hit = true
@@ -531,7 +557,7 @@ _record_var_function :: proc(
 }
 
 // Resolve every collected `var(--x)` reference in priority order:
-// 1. Same rule -> 2. Ancestor rules -> 3. Global (`:root`/`html`/`:host`/root) -> 4. `@property` -> 5. Synthetic host props.
+// 1. Same rule -> 2. Ancestor rules -> 3. Global (`:root`/`html`/`:host`/root) -> 4. `@property` (with `initial-value`) -> 5. Synthetic host props.
 @(private)
 _resolve_all_var_refs :: proc(b: ^_Semantic_Builder) {
 	sem := b.sem
@@ -541,44 +567,50 @@ _resolve_all_var_refs :: proc(b: ^_Semantic_Builder) {
 	for i in 0 ..< n {
 		atom := sem.var_refs.atom[i]
 		rule_id := sem.var_refs.rule_id[i]
+		is_cyclic := sem.var_refs.is_cyclic[i]
 
 		resolved_prop := css_syntax.CUSTOM_PROP_ID_NONE
 		resolved_at := css_syntax.AT_PROPERTY_ID_NONE
 		is_synthetic := false
 		is_resolved := false
 
-		// 1 & 2. Same rule -> ancestor rules.
-		cur := rule_id
-		steps := 0
-		for !css_syntax.rule_id_is_none(cur) && int(cur) < len(sem.rules) && steps <= max_steps {
-			if prop_id, ok := sem.rule_custom_props[_pack_rule_atom(cur, atom)]; ok {
-				resolved_prop = prop_id
-				is_resolved = true
-				break
+		if !is_cyclic {
+			// 1 & 2. Same rule -> ancestor rules.
+			cur := rule_id
+			steps := 0
+			for !css_syntax.rule_id_is_none(cur) && int(cur) < len(sem.rules) && steps <= max_steps {
+				if prop_id, ok := sem.rule_custom_props[_pack_rule_atom(cur, atom)]; ok {
+					resolved_prop = prop_id
+					is_resolved = true
+					break
+				}
+				cur = sem.rules.parent_id[cur]
+				steps += 1
 			}
-			cur = sem.rules.parent_id[cur]
-			steps += 1
-		}
 
-		// 3. Global custom property (`:root`, `html`, `:host`, `:global(:root)`, root inline/snippet).
-		if !is_resolved {
-			if prop_id, ok := sem.global_custom_props[atom]; ok {
-				resolved_prop = prop_id
-				is_resolved = true
+			// 3. Global custom property (`:root`, `html`, `:host`, `:global(:root)`, root inline/snippet).
+			if !is_resolved {
+				if prop_id, ok := sem.global_custom_props[atom]; ok {
+					resolved_prop = prop_id
+					is_resolved = true
+				}
 			}
-		}
 
-		// 4. Valid `@property` registration (always attach if registered, and resolves var even without `:root`).
-		if at_id, ok := sem.last_valid_at_property[atom]; ok {
-			resolved_at = at_id
-			is_resolved = true
-		}
+			// 4. Valid `@property` registration: always attach metadata, but only mark `is_resolved`
+			// when an `initial-value` exists (universal `syntax: "*"` without `initial-value` is guaranteed-invalid).
+			if at_id, ok := sem.last_valid_at_property[atom]; ok {
+				resolved_at = at_id
+				if int(at_id) < len(sem.at_properties) && sem.at_properties[at_id].has_initial_value {
+					is_resolved = true
+				}
+			}
 
-		// 5. Synthetic host custom property.
-		if !is_resolved {
-			if _, ok := sem.synthetic_props[atom]; ok {
-				is_synthetic = true
-				is_resolved = true
+			// 5. Synthetic host custom property.
+			if !is_resolved {
+				if _, ok := sem.synthetic_props[atom]; ok {
+					is_synthetic = true
+					is_resolved = true
+				}
 			}
 		}
 
@@ -596,9 +628,9 @@ _resolve_all_var_refs :: proc(b: ^_Semantic_Builder) {
 				b,
 				css_syntax.DIAG_C_UNDEFINED_CUSTOM_PROP,
 				span,
-				"undefined_custom_property",
+				"cyclic_custom_property" if is_cyclic else "undefined_custom_property",
 				found = str.interner_str(&sem.interner, atom),
-				hint = "declare in :root, ancestor rule, or @property",
+				hint = "remove self-reference cycle" if is_cyclic else "declare in :root, ancestor rule, or @property",
 			)
 		}
 	}

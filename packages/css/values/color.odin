@@ -715,6 +715,7 @@ _parse_channel :: proc "contextless" (
 	allow_none: bool,
 	relative_space: Color_Space = .Srgb,
 	is_relative := false,
+	alpha_only := false,
 ) -> (
 	Color_Channel,
 	bool,
@@ -728,8 +729,14 @@ _parse_channel :: proc "contextless" (
 		if allow_none && css_syntax.ascii_ieq(ident, "none") {
 			return Color_Channel{kind = .None, keyword = ident}, true
 		}
-		if is_relative && _is_valid_relative_channel_ident(ident, relative_space) {
-			return Color_Channel{kind = .Keyword, keyword = ident}, true
+		if is_relative {
+			if alpha_only {
+				if css_syntax.ascii_ieq(ident, "alpha") {
+					return Color_Channel{kind = .Keyword, keyword = ident}, true
+				}
+			} else if _is_valid_relative_channel_ident(ident, relative_space) {
+				return Color_Channel{kind = .Keyword, keyword = ident}, true
+			}
 		}
 		return {}, false
 	}
@@ -1178,7 +1185,7 @@ _parse_alpha_func :: proc(
 			return {}, false
 		}
 		a_ok: bool
-		alpha, a_ok = _parse_channel(args[3], .Num_Or_Pct, sf, allow_none = true, relative_space = .Srgb, is_relative = true)
+		alpha, a_ok = _parse_channel(args[3], .Num_Or_Pct, sf, allow_none = true, relative_space = .Srgb, is_relative = true, alpha_only = true)
 		if !a_ok {
 			_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_COLOR, args[3].span, "invalid_alpha_value", expected = "<alpha-value>")
 			return {}, false
@@ -1357,20 +1364,33 @@ _parse_color_mix_func :: proc(
 
 	stop_idx := 0
 	seg_start := 0
+	all_static_pct := true
+	static_pct_sum: f64 = 0
 	for i := 0; i <= len(rest); i += 1 {
 		if i < len(rest) && !_cv_is_comma(rest[i]) {
 			continue
 		}
 		seg := rest[seg_start:i]
 		seg_start = i + 1
-		stop, ok_stop := _parse_color_mix_stop(a, seg, sf, bag, depth)
+		stop, is_dynamic_pct, ok_stop := _parse_color_mix_stop(a, seg, sf, bag, depth)
 		if !ok_stop {
 			return {}, false
+		}
+		if !stop.has_percentage || is_dynamic_pct {
+			all_static_pct = false
+		} else {
+			static_pct_sum += stop.percentage
 		}
 		if a != nil {
 			stops[stop_idx] = stop
 		}
 		stop_idx += 1
+	}
+
+	// CSS Color 5 §2.2: if all stops specify percentages summing to 0%, color-mix() is invalid.
+	if all_static_pct && static_pct_sum == 0 {
+		_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_COLOR, fn.span, "color_mix_zero_sum_percentages", expected = "non-zero percentage sum")
+		return {}, false
 	}
 
 	mix_ptr: ^Color_Mix
@@ -1397,6 +1417,46 @@ _parse_color_mix_func :: proc(
 }
 
 @(private = "file", require_results)
+_parse_color_mix_pct :: proc(
+	a: ^arena.Arena,
+	cv: css_ast.Component_Value,
+	sf: ^source.Source_File,
+	bag: ^diag.Diag_Bag,
+) -> (
+	pct: f64,
+	is_dynamic: bool,
+	ok: bool,
+) {
+	if cv.kind == .Percentage {
+		v := cv.payload.num
+		if v < 0 || v > 100 {
+			_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_COLOR, cv.span, "color_mix_percentage_out_of_range", expected = "0%..100%")
+			return 0, false, false
+		}
+		return v, false, true
+	}
+	if cv.kind == .Function && cv.payload.func != nil {
+		if _, is_math := lookup_math_func(cv.payload.func.name); is_math {
+			if a != nil {
+				expr, ok_m := parse_math_expr(a, cv, sf, bag)
+				if !ok_m {
+					return 0, false, false
+				}
+				if sv, ok_s := simplify_math_expr(expr); ok_s {
+					if sv.kind != .Percentage || sv.value < 0 || sv.value > 100 {
+						_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_COLOR, cv.span, "color_mix_percentage_out_of_range", expected = "0%..100%")
+						return 0, false, false
+					}
+					return sv.value, false, true
+				}
+			}
+			return 0, true, true
+		}
+	}
+	return 0, false, false
+}
+
+@(private = "file", require_results)
 _parse_color_mix_stop :: proc(
 	a: ^arena.Arena,
 	seg: []css_ast.Component_Value,
@@ -1404,43 +1464,50 @@ _parse_color_mix_stop :: proc(
 	bag: ^diag.Diag_Bag,
 	depth: u32,
 ) -> (
-	Color_Mix_Stop,
-	bool,
+	stop: Color_Mix_Stop,
+	is_dynamic_pct: bool,
+	ok: bool,
 ) {
 	if len(seg) == 1 {
-		col, ok := _parse_color_token_inner(a, seg[0], sf, bag, allow_var = true, depth = depth)
-		if !ok {
-			return {}, false
+		col, col_ok := _parse_color_token_inner(a, seg[0], sf, bag, allow_var = true, depth = depth)
+		if !col_ok {
+			return {}, false, false
 		}
-		return Color_Mix_Stop{color = col}, true
+		return Color_Mix_Stop{color = col}, false, true
 	}
 	if len(seg) == 2 {
-		// `<color> <percentage>` or `<percentage> <color>`.
-		if seg[1].kind == .Percentage {
-			pct := seg[1].payload.num
-			if pct < 0 || pct > 100 {
-				_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_COLOR, seg[1].span, "color_mix_percentage_out_of_range", expected = "0%..100%")
-				return {}, false
+		// `<color> <percentage>` or `<percentage> <color>` (including math functions like `calc(...)`).
+		seg1_is_pct := seg[1].kind == .Percentage || (seg[1].kind == .Function && seg[1].payload.func != nil && _is_pure_math_fn(seg[1].payload.func.name))
+		if seg1_is_pct {
+			pct, is_dyn, pct_ok := _parse_color_mix_pct(a, seg[1], sf, bag)
+			if !pct_ok {
+				return {}, false, false
 			}
-			col, ok := _parse_color_token_inner(a, seg[0], sf, bag, allow_var = true, depth = depth)
-			if !ok {
-				return {}, false
+			col, col_ok := _parse_color_token_inner(a, seg[0], sf, bag, allow_var = true, depth = depth)
+			if !col_ok {
+				return {}, false, false
 			}
-			return Color_Mix_Stop{color = col, percentage = pct, has_percentage = true}, true
+			return Color_Mix_Stop{color = col, percentage = pct, has_percentage = true}, is_dyn, true
 		}
-		if seg[0].kind == .Percentage {
-			pct := seg[0].payload.num
-			if pct < 0 || pct > 100 {
-				_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_COLOR, seg[0].span, "color_mix_percentage_out_of_range", expected = "0%..100%")
-				return {}, false
+		seg0_is_pct := seg[0].kind == .Percentage || (seg[0].kind == .Function && seg[0].payload.func != nil && _is_pure_math_fn(seg[0].payload.func.name))
+		if seg0_is_pct {
+			pct, is_dyn, pct_ok := _parse_color_mix_pct(a, seg[0], sf, bag)
+			if !pct_ok {
+				return {}, false, false
 			}
-			col, ok := _parse_color_token_inner(a, seg[1], sf, bag, allow_var = true, depth = depth)
-			if !ok {
-				return {}, false
+			col, col_ok := _parse_color_token_inner(a, seg[1], sf, bag, allow_var = true, depth = depth)
+			if !col_ok {
+				return {}, false, false
 			}
-			return Color_Mix_Stop{color = col, percentage = pct, has_percentage = true}, true
+			return Color_Mix_Stop{color = col, percentage = pct, has_percentage = true}, is_dyn, true
 		}
 	}
 	_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_COLOR, _values_span(seg), "invalid_color_mix_stop", expected = "<color> [<percentage>]?")
-	return {}, false
+	return {}, false, false
+}
+
+@(private = "file", require_results)
+_is_pure_math_fn :: #force_inline proc "contextless" (name: string) -> bool {
+	_, ok := lookup_math_func(name)
+	return ok
 }

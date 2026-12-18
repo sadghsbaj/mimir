@@ -2,6 +2,7 @@ package css_values
 
 import "base:runtime"
 import "core:math"
+import "core:strings"
 import "core:testing"
 import "mimir:arena"
 import "mimir:diag"
@@ -1283,4 +1284,248 @@ test_zero_implicit_context_allocator :: proc(t: ^testing.T) {
 
 	sq, ok_sq := parse_supports_rule(&val_arena, res.sheet.items[3].(^css_ast.Supports_Rule), &sf)
 	testing.expect(t, ok_sq && sq != nil)
+}
+
+@(test)
+test_redteam_iterative_supports_and_container_chains :: proc(t: ^testing.T) {
+	// 5,000-term flat `@supports (a:1) and ...` must lower & evaluate iteratively with zero stack overflow.
+	{
+		sb: strings.Builder
+		strings.builder_init_len_cap(&sb, 0, 80000, context.allocator)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "@supports (a: 1)")
+		for _ in 1 ..< 5000 {
+			strings.write_string(&sb, " and (a: 1)")
+		}
+		strings.write_string(&sb, " {}")
+
+		a, bag, sf, res := _parse_sheet(t, strings.to_string(sb))
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+		testing.expect(t, !res.has_errors, "5000-term @supports should parse cleanly")
+		testing.expect(t, res.sheet != nil && len(res.sheet.items) == 1)
+
+		sr, ok_sr := res.sheet.items[0].(^css_ast.Supports_Rule)
+		testing.expect(t, ok_sr && sr != nil)
+		sq, ok_sq := parse_supports_rule(&a, sr, &sf, &bag)
+		testing.expect(t, ok_sq && sq != nil, "5000-term @supports lowering must succeed")
+		if sq != nil {
+			testing.expect_value(t, sq.kind, Supports_Query_Kind.And)
+			testing.expect_value(t, len(sq.operands), 5000)
+			eval := Supports_Evaluator{
+				declaration = proc(_: rawptr, prop: string, _: []css_ast.Component_Value) -> bool {
+					return prop == "a"
+				},
+			}
+			testing.expect(t, evaluate_supports(sq, eval), "evaluate_supports on 5000-term chain must return true")
+		}
+	}
+
+	// Verify MAX_EVAL_DEPTH guard on deeply nested Supports_Query (.Not chain > 512).
+	{
+		a: arena.Arena
+		testing.expect(t, arena.init(&a, {mode = .Growing_VM}) == nil)
+		defer arena.destroy(&a)
+
+		leaf, err := arena.alloc_clone(&a, Supports_Query{kind = .Declaration, property = "a"})
+		testing.expect(t, err == nil)
+		cur := leaf
+		for _ in 0 ..< 600 {
+			nxt, n_err := arena.alloc_clone(&a, Supports_Query{kind = .Not, inner = cur})
+			testing.expect(t, n_err == nil)
+			cur = nxt
+		}
+		eval := Supports_Evaluator{
+			declaration = proc(_: rawptr, _: string, _: []css_ast.Component_Value) -> bool { return true },
+		}
+		// Must not stack overflow and must terminate cleanly at MAX_EVAL_DEPTH.
+		_ = evaluate_supports(cur, eval)
+	}
+
+	// 5,000-term flat `@container (width > 1px) and ...` must lower iteratively with zero stack overflow.
+	{
+		sb: strings.Builder
+		strings.builder_init_len_cap(&sb, 0, 110000, context.allocator)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "@container (width > 1px)")
+		for _ in 1 ..< 5000 {
+			strings.write_string(&sb, " and (width > 1px)")
+		}
+		strings.write_string(&sb, " {}")
+
+		a, bag, sf, res := _parse_sheet(t, strings.to_string(sb))
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+		testing.expect(t, !res.has_errors, "5000-term @container should parse cleanly")
+		testing.expect(t, res.sheet != nil && len(res.sheet.items) == 1)
+
+		cr, ok_cr := res.sheet.items[0].(^css_ast.Container_Rule)
+		testing.expect(t, ok_cr && cr != nil)
+		cq, ok_cq := parse_container_rule(&a, cr, &sf, &bag)
+		testing.expect(t, ok_cq && cq.root != nil, "5000-term @container lowering must succeed")
+		if cq.root != nil {
+			testing.expect_value(t, cq.root.kind, Container_Query_Kind.And)
+			testing.expect_value(t, len(cq.root.operands), 5000)
+		}
+	}
+}
+
+@(test)
+test_redteam_calc_unary_chain_and_math_correctness :: proc(t: ^testing.T) {
+	// 5,000 repeated unary `-` signs: must parse & fold iteratively without stack overflow.
+	{
+		sb: strings.Builder
+		strings.builder_init_len_cap(&sb, 0, 12000, context.allocator)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "calc(")
+		for _ in 0 ..< 5000 {
+			strings.write_string(&sb, "- ")
+		}
+		strings.write_string(&sb, "1px)")
+
+		a, sf, vals := _parse_prop_val(t, strings.to_string(sb))
+		defer arena.destroy(&a)
+		testing.expect_value(t, len(vals), 1)
+		expr, ok := parse_math_expr(&a, vals[0], &sf)
+		testing.expect(t, ok && expr != nil, "5000 unary signs must parse cleanly")
+		sv, ok_s := simplify_math_expr(expr)
+		testing.expect(t, ok_s && sv.kind == .Dimension && sv.unit == .Px && _approx_eq(sv.value, 1.0), "5000 unary minuses should fold to +1px")
+	}
+
+	// Odd count (5001) unary `-` signs folds to -1px.
+	{
+		sb: strings.Builder
+		strings.builder_init_len_cap(&sb, 0, 12000, context.allocator)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "calc(")
+		for _ in 0 ..< 5001 {
+			strings.write_string(&sb, "- ")
+		}
+		strings.write_string(&sb, "1px)")
+
+		a, sf, vals := _parse_prop_val(t, strings.to_string(sb))
+		defer arena.destroy(&a)
+		expr, ok := parse_math_expr(&a, vals[0], &sf)
+		testing.expect(t, ok && expr != nil, "5001 unary signs must parse cleanly")
+		sv, ok_s := simplify_math_expr(expr)
+		testing.expect(t, ok_s && sv.kind == .Dimension && sv.unit == .Px && _approx_eq(sv.value, -1.0), "5001 unary minuses should fold to -1px")
+	}
+
+	// progress(1in, 0in, 192px) == 0.5 (single common canonical unit alignment).
+	{
+		a, sf, vals := _parse_prop_val(t, "progress(1in, 0in, 192px)")
+		defer arena.destroy(&a)
+		expr, ok := parse_math_expr(&a, vals[0], &sf)
+		testing.expect(t, ok)
+		sv, ok_s := simplify_math_expr(expr)
+		testing.expect(t, ok_s && sv.kind == .Number && _approx_eq(sv.value, 0.5), "progress(1in, 0in, 192px) must equal 0.5")
+	}
+
+	// hypot(0in, 1in, 96px) ≈ 135.764502px (rescaling when arg 0 is 0in + overflow-safe math.hypot).
+	{
+		a, sf, vals := _parse_prop_val(t, "hypot(0in, 1in, 96px)")
+		defer arena.destroy(&a)
+		expr, ok := parse_math_expr(&a, vals[0], &sf)
+		testing.expect(t, ok)
+		sv, ok_s := simplify_math_expr(expr)
+		want := math.hypot(96.0, 96.0)
+		testing.expect(t, ok_s && sv.kind == .Dimension && sv.unit == .Px && _approx_eq(sv.value, want, 1e-4), "hypot(0in, 1in, 96px) must equal sqrt(96^2 + 96^2)px")
+	}
+
+	// min/max/clamp NaN propagation per CSS Values L4 §10.5.
+	{
+		for raw in ([?]string{
+			"min(1px, calc(NaN * 1px))",
+			"min(calc(NaN * 1px), 1px)",
+			"max(1px, calc(NaN * 1px))",
+			"clamp(0px, calc(NaN * 1px), 10px)",
+			"clamp(calc(NaN * 1px), 5px, 10px)",
+			"clamp(0px, 5px, calc(NaN * 1px))",
+		}) {
+			a, sf, vals := _parse_prop_val(t, raw)
+			expr, ok := parse_math_expr(&a, vals[0], &sf)
+			testing.expectf(t, ok, "expected '%s' to parse", raw)
+			sv, ok_s := simplify_math_expr(expr)
+			testing.expectf(t, ok_s && math.is_nan(sv.value), "expected '%s' to propagate NaN", raw)
+			arena.destroy(&a)
+		}
+	}
+}
+
+@(test)
+test_redteam_container_color_and_property_syntax :: proc(t: ^testing.T) {
+	// `@container (calc(100px) <= width)` must parse cleanly via both parse_container_rule and parse_container_query_values.
+	{
+		a, bag, sf, res := _parse_sheet(t, "@container (calc(100px) <= width) {}")
+		defer arena.destroy(&a)
+		defer diag.bag_destroy(&bag)
+		testing.expect(t, !res.has_errors)
+		cr := res.sheet.items[0].(^css_ast.Container_Rule)
+		cq, ok_cq := parse_container_rule(&a, cr, &sf, &bag)
+		testing.expect(t, ok_cq && cq.root != nil && cq.root.kind == .Size_Range && cq.root.feature == "width")
+
+		// Also test direct value-level parser `parse_container_query_values`.
+		a2, sf2, vals2 := _parse_prop_val(t, "(calc(100px) <= width)")
+		defer arena.destroy(&a2)
+		cq2, ok_cq2 := parse_container_query_values(&a2, vals2, &sf2)
+		testing.expect(t, ok_cq2 && cq2.root != nil && cq2.root.kind == .Size_Range && cq2.root.feature == "width")
+	}
+
+	// `alpha(from red / r)` rejected; `alpha(from red / alpha)` accepted.
+	{
+		a_bad, sf_bad, vals_bad := _parse_prop_val(t, "alpha(from red / r)")
+		defer arena.destroy(&a_bad)
+		_, ok_bad := parse_color(&a_bad, vals_bad, &sf_bad)
+		testing.expect(t, !ok_bad, "alpha(from red / r) must reject RGB channel keyword 'r'")
+
+		a_ok, sf_ok, vals_ok := _parse_prop_val(t, "alpha(from red / alpha)")
+		defer arena.destroy(&a_ok)
+		col_ok, ok_good := parse_color(&a_ok, vals_ok, &sf_ok)
+		testing.expect(t, ok_good && col_ok.kind == .Relative, "alpha(from red / alpha) must be accepted")
+	}
+
+	// `color-mix()` rejects zero-sum `0% + 0%` and accepts `calc(...)` stop percentages.
+	{
+		a_zero, sf_zero, vals_zero := _parse_prop_val(t, "color-mix(in srgb, red 0%, blue 0%)")
+		defer arena.destroy(&a_zero)
+		_, ok_zero := parse_color(&a_zero, vals_zero, &sf_zero)
+		testing.expect(t, !ok_zero, "color-mix(in srgb, red 0%, blue 0%) must be rejected")
+
+		a_calc, sf_calc, vals_calc := _parse_prop_val(t, "color-mix(in srgb, red calc(25% + 25%), blue)")
+		defer arena.destroy(&a_calc)
+		col_calc, ok_calc := parse_color(&a_calc, vals_calc, &sf_calc)
+		testing.expect(t, ok_calc && col_calc.kind == .Color_Mix && col_calc.mix != nil)
+		if col_calc.mix != nil && len(col_calc.mix.stops) == 2 {
+			testing.expect(t, col_calc.mix.stops[0].has_percentage && _approx_eq(col_calc.mix.stops[0].percentage, 50.0))
+		}
+	}
+
+	// `calc(red)` rejected for `<length>`; `calc(10px + 20px)` accepted; `calc(10deg)` rejected for `<length>`.
+	{
+		a, sf, vals_bad := _parse_prop_val(t, "calc(red)")
+		defer arena.destroy(&a)
+		syn_len, ok_syn := parse_property_syntax(&a, `"<length>"`)
+		testing.expect(t, ok_syn)
+		testing.expect(t, !validate_property_value(syn_len, vals_bad, &sf), "calc(red) must be rejected for <length>")
+
+		a2, sf2, vals_good := _parse_prop_val(t, "calc(10px + 20px)")
+		defer arena.destroy(&a2)
+		testing.expect(t, validate_property_value(syn_len, vals_good, &sf2), "calc(10px + 20px) must be accepted for <length>")
+
+		a3, sf3, vals_deg := _parse_prop_val(t, "calc(10deg)")
+		defer arena.destroy(&a3)
+		testing.expect(t, !validate_property_value(syn_len, vals_deg, &sf3), "calc(10deg) must be rejected for <length>")
+	}
+
+	// `'"*"'` (single-quoted string containing double-quoted star) must NOT double-strip into universal `*`.
+	{
+		a, sf, vals := _parse_prop_val(t, `'"*"'`)
+		defer arena.destroy(&a)
+		bag: diag.Diag_Bag
+		testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == .None)
+		defer diag.bag_destroy(&bag)
+		_, ok := parse_css_type_values(&a, vals, &sf, &bag)
+		testing.expect(t, !ok, "'\"*\"' must be rejected and not double-stripped to universal *")
+		testing.expect(t, len(bag.items) >= 1 && bag.items[0].source_id == sf.id, "diagnostic must carry source_id from sf")
+	}
 }

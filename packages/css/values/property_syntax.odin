@@ -129,14 +129,30 @@ parse_property_syntax :: proc(
 	raw_syntax_string: string,
 	bag: ^diag.Diag_Bag = nil,
 	span: sp.Span = {},
+	oom_hit: ^bool = nil,
 ) -> (
 	Property_Syntax,
 	bool,
 ) {
 	unquoted := css_lexer.strip_css_string_quotes(raw_syntax_string)
+	return _parse_property_syntax_unquoted(a, unquoted, nil, bag, span, oom_hit)
+}
+
+@(private = "file", require_results)
+_parse_property_syntax_unquoted :: proc(
+	a: ^arena.Arena,
+	unquoted: string,
+	sf: ^source.Source_File,
+	bag: ^diag.Diag_Bag,
+	span: sp.Span,
+	oom_hit: ^bool,
+) -> (
+	Property_Syntax,
+	bool,
+) {
 	s := _trim_css_ws(unquoted)
 	if len(s) == 0 {
-		_emit_diag(bag, nil, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "empty_property_syntax", expected = "\"*\" | <syntax-component>")
+		_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "empty_property_syntax", expected = "\"*\" | <syntax-component>")
 		return {}, false
 	}
 
@@ -146,6 +162,9 @@ parse_property_syntax :: proc(
 		if a != nil {
 			alloc_comps, err := arena.alloc_slice(a, Syntax_Component, 1)
 			if err != nil {
+				if oom_hit != nil {
+					oom_hit^ = true
+				}
 				return {}, false
 			}
 			alloc_comps[0] = Syntax_Component{kind = .Universal, multiplier = .Single}
@@ -169,6 +188,9 @@ parse_property_syntax :: proc(
 	if a != nil {
 		alloc_comps, err := arena.alloc_slice(a, Syntax_Component, comp_count)
 		if err != nil {
+			if oom_hit != nil {
+				oom_hit^ = true
+			}
 			return {}, false
 		}
 		comps = alloc_comps
@@ -183,10 +205,10 @@ parse_property_syntax :: proc(
 		seg := _trim_css_ws(s[seg_start:i])
 		seg_start = i + 1
 		if len(seg) == 0 {
-			_emit_diag(bag, nil, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "empty_syntax_combinator", expected = "<syntax-component>")
+			_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "empty_syntax_combinator", expected = "<syntax-component>")
 			return {}, false
 		}
-		comp, ok := _parse_single_syntax_component(seg, bag, span)
+		comp, ok := _parse_single_syntax_component(seg, sf, bag, span)
 		if !ok {
 			return {}, false
 		}
@@ -210,6 +232,7 @@ parse_css_type_values :: proc(
 	vals: []css_ast.Component_Value,
 	sf: ^source.Source_File,
 	bag: ^diag.Diag_Bag = nil,
+	oom_hit: ^bool = nil,
 ) -> (
 	Property_Syntax,
 	bool,
@@ -219,7 +242,8 @@ parse_css_type_values :: proc(
 		return {}, false
 	}
 	if len(vals) == 1 && vals[0].kind == .String {
-		return parse_property_syntax(a, _cv_string_text(vals[0], sf), bag, vals[0].span)
+		// `_cv_string_text` already strips the single outer quote pair; do NOT double-strip.
+		return _parse_property_syntax_unquoted(a, _cv_string_text(vals[0], sf), sf, bag, vals[0].span, oom_hit)
 	}
 	target := vals
 	if len(vals) == 1 && vals[0].kind == .Function && vals[0].payload.func != nil && css_syntax.ascii_ieq(vals[0].payload.func.name, "type") {
@@ -235,7 +259,7 @@ parse_css_type_values :: proc(
 		_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "invalid_css_type_span", expected = "<css-type>")
 		return {}, false
 	}
-	return parse_property_syntax(a, raw, bag, span)
+	return _parse_property_syntax_unquoted(a, raw, sf, bag, span, oom_hit)
 }
 
 // Validate a CSS declaration / `@property` `initial-value` token list against a parsed `Property_Syntax`.
@@ -315,6 +339,7 @@ _lookup_sorted_name :: proc "contextless" (table: []string, name: string) -> boo
 @(private = "file", require_results)
 _parse_single_syntax_component :: proc(
 	seg: string,
+	sf: ^source.Source_File,
 	bag: ^diag.Diag_Bag,
 	span: sp.Span,
 ) -> (
@@ -327,7 +352,7 @@ _parse_single_syntax_component :: proc(
 
 	// Reject `*` anywhere inside an alternation or with multipliers.
 	if seg[0] == '*' {
-		_emit_diag(bag, nil, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "universal_syntax_must_be_alone", expected = "\"*\"")
+		_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "universal_syntax_must_be_alone", expected = "\"*\"")
 		return {}, false
 	}
 
@@ -344,14 +369,14 @@ _parse_single_syntax_component :: proc(
 	}
 
 	if len(body) == 0 || _is_css_ws(body[len(body) - 1]) {
-		_emit_diag(bag, nil, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "invalid_syntax_multiplier", expected = "<type>[+|#]")
+		_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "invalid_syntax_multiplier", expected = "<type>[+|#]")
 		return {}, false
 	}
 
 	// Typed `<type-name>` form.
 	if body[0] == '<' {
 		if len(body) < 3 || body[len(body) - 1] != '>' {
-			_emit_diag(bag, nil, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "unclosed_syntax_type", expected = "<type-name>")
+			_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "unclosed_syntax_type", expected = "<type-name>")
 			return {}, false
 		}
 		type_name := body[1:len(body) - 1]
@@ -359,18 +384,18 @@ _parse_single_syntax_component :: proc(
 		for i in 0 ..< len(type_name) {
 			b := type_name[i]
 			if _is_css_ws(b) || b == '<' || b == '>' {
-				_emit_diag(bag, nil, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "invalid_syntax_type_name", found = type_name)
+				_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "invalid_syntax_type_name", found = type_name)
 				return {}, false
 			}
 		}
 		kind, ok := _lookup_syntax_type(type_name)
 		if !ok {
-			_emit_diag(bag, nil, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "unknown_syntax_type", found = type_name)
+			_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "unknown_syntax_type", found = type_name)
 			return {}, false
 		}
 		// CSS Properties & Values L1 §3: `<transform-list>` cannot be combined with `+` or `#`.
 		if kind == .Transform_List && mult != .Single {
-			_emit_diag(bag, nil, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "transform_list_multiplier_forbidden", expected = "<transform-list>")
+			_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "transform_list_multiplier_forbidden", expected = "<transform-list>")
 			return {}, false
 		}
 		return Syntax_Component{
@@ -381,11 +406,11 @@ _parse_single_syntax_component :: proc(
 
 	// Custom identifier literal (`auto`, `none`, `small`, etc.).
 	if !_is_valid_syntax_ident(body) {
-		_emit_diag(bag, nil, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "invalid_syntax_ident", found = body)
+		_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "invalid_syntax_ident", found = body)
 		return {}, false
 	}
 	if css_syntax.lookup_css_wide_keyword(body) != .None || css_syntax.ascii_ieq(body, "default") {
-		_emit_diag(bag, nil, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "reserved_keyword_in_syntax", found = body)
+		_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_PROPERTY_SYNTAX, span, "reserved_keyword_in_syntax", found = body)
 		return {}, false
 	}
 
@@ -501,22 +526,22 @@ _match_single_value :: proc(
 		if _, ok := parse_length(cv, sf, nil, allow_unitless_zero = true); ok {
 			return true
 		}
-		return _is_math_fn_cv(cv)
+		return _match_math_fn_for_kind(cv, .Length, sf)
 
 	case .Number:
-		return cv.kind == .Number || _is_math_fn_cv(cv)
+		return cv.kind == .Number || _match_math_fn_for_kind(cv, .Number, sf)
 
 	case .Integer:
-		return _cv_is_integer(cv) || _is_math_fn_cv(cv)
+		return _cv_is_integer(cv) || _match_math_fn_for_kind(cv, .Integer, sf)
 
 	case .Percentage:
-		return cv.kind == .Percentage || _is_math_fn_cv(cv)
+		return cv.kind == .Percentage || _match_math_fn_for_kind(cv, .Percentage, sf)
 
 	case .Length_Percentage:
 		if _, ok := parse_length_percentage(cv, sf, nil, allow_unitless_zero = true); ok {
 			return true
 		}
-		return _is_math_fn_cv(cv)
+		return _match_math_fn_for_kind(cv, .Length_Percentage, sf)
 
 	case .Color:
 		_, ok := parse_color_token(nil, cv, sf, nil)
@@ -526,13 +551,13 @@ _match_single_value :: proc(
 		if _, ok := parse_angle(cv, sf, nil, allow_unitless_zero = true); ok {
 			return true
 		}
-		return _is_math_fn_cv(cv)
+		return _match_math_fn_for_kind(cv, .Angle, sf)
 
 	case .Time:
 		if _, ok := parse_time(cv, sf, nil); ok {
 			return true
 		}
-		return _is_math_fn_cv(cv)
+		return _match_math_fn_for_kind(cv, .Time, sf)
 
 	case .Resolution:
 		_, ok := parse_resolution(cv, sf, nil)
@@ -546,8 +571,7 @@ _match_single_value :: proc(
 			return true
 		}
 		if cv.kind == .Function && cv.payload.func != nil {
-			table := IMAGE_FUNCTION_TABLE
-			return _lookup_sorted_name(table[:], cv.payload.func.name)
+			return _lookup_sorted_name(IMAGE_FUNCTION_TABLE[:], cv.payload.func.name)
 		}
 		return false
 
@@ -579,6 +603,44 @@ _match_single_value :: proc(
 }
 
 @(private = "file", require_results)
+_match_math_fn_for_kind :: proc(
+	cv: css_ast.Component_Value,
+	kind: Syntax_Component_Kind,
+	sf: ^source.Source_File,
+) -> bool {
+	if !_is_math_fn_cv(cv) {
+		return false
+	}
+	tmp: arena.Arena
+	if arena.init(&tmp, arena.Arena_Options{mode = .Static_VM, reserve_size = 64 * 1024, commit_size = 16 * 1024}) != nil {
+		return false
+	}
+	defer arena.destroy(&tmp)
+
+	expr, ok := parse_math_expr(&tmp, cv, sf, nil)
+	if !ok {
+		return false
+	}
+	if sv, sv_ok := simplify_math_expr(expr); sv_ok {
+		#partial switch kind {
+		case .Length:
+			return sv.kind == .Dimension && css_syntax.unit_category(sv.unit) == .Length
+		case .Number, .Integer:
+			return sv.kind == .Number
+		case .Percentage:
+			return sv.kind == .Percentage
+		case .Length_Percentage:
+			return sv.kind == .Percentage || (sv.kind == .Dimension && css_syntax.unit_category(sv.unit) == .Length)
+		case .Angle:
+			return sv.kind == .Dimension && css_syntax.unit_category(sv.unit) == .Angle
+		case .Time:
+			return sv.kind == .Dimension && css_syntax.unit_category(sv.unit) == .Time
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
 _is_math_fn_cv :: #force_inline proc "contextless" (cv: css_ast.Component_Value) -> bool {
 	if cv.kind != .Function || cv.payload.func == nil {
 		return false
@@ -604,6 +666,5 @@ _is_transform_function :: proc "contextless" (cv: css_ast.Component_Value) -> bo
 	if cv.kind != .Function || cv.payload.func == nil {
 		return false
 	}
-	table := TRANSFORM_FUNCTION_TABLE
-	return _lookup_sorted_name(table[:], cv.payload.func.name)
+	return _lookup_sorted_name(TRANSFORM_FUNCTION_TABLE[:], cv.payload.func.name)
 }

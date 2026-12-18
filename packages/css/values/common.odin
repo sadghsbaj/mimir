@@ -12,6 +12,10 @@ import css_syntax "mimir_css:syntax"
 @(private)
 MAX_VALUE_DEPTH :: u32(128)
 
+// Maximum recursion depth for AST condition lowering & static evaluation (`@supports` / `@container`).
+@(private)
+MAX_EVAL_DEPTH :: u32(512)
+
 // Push a CSS value diagnostic into bag if bag != nil.
 @(private)
 _emit_diag :: proc(

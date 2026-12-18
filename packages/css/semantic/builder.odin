@@ -11,25 +11,40 @@ import "mimir:str"
 import css_ast "mimir_css:ast"
 import css_syntax "mimir_css:syntax"
 
+MAX_SEMANTIC_DEPTH :: u32(512)
+
 _Semantic_Builder :: struct {
-	a:                 ^arena.Arena,
-	sem:               ^Semantic_Model,
-	sf:                ^source.Source_File,
-	bag:               ^diag.Diag_Bag,
-	opts:              Css_Semantic_Options,
-	alloc:             mem.Allocator,
-	had_errors:        bool,
-	oom_hit:           bool,
+	a:                     ^arena.Arena,
+	sem:                   ^Semantic_Model,
+	sf:                    ^source.Source_File,
+	bag:                   ^diag.Diag_Bag,
+	opts:                  Css_Semantic_Options,
+	alloc:                 mem.Allocator,
+	had_errors:            bool,
+	oom_hit:               bool,
 
 	// Active rule / cascade traversal state
-	current_rule_id:   css_syntax.Rule_Id,
-	current_layer_id:  css_syntax.Layer_Id,
-	conditional_depth: u16,
-	next_layer_order:  u32,
-	max_expanded:      u32,
+	current_rule_id:       css_syntax.Rule_Id,
+	current_layer_id:      css_syntax.Layer_Id,
+	conditional_depth:     u16,
+	next_layer_order:      u32,
+	max_expanded:          u32,
+
+	// Parent-scoped layer lookup `(parent_id << 32) | short_atom` so anonymous sub-layers never collide.
+	layer_by_parent_short: map[u64]css_syntax.Layer_Id,
 
 	// Reusable arena-backed byte buffer for canonical selector & dotted layer formatting
-	scratch:           [dynamic]u8,
+	scratch:               [dynamic]u8,
+}
+
+_map_set :: proc(b: ^_Semantic_Builder, m: ^map[$K]$V, key: K, val: V) -> bool {
+	_, val_ptr, _, err := map_entry(m, key)
+	if err != nil {
+		b.oom_hit = true
+		return false
+	}
+	val_ptr^ = val
+	return true
 }
 
 @(require_results)
@@ -126,10 +141,16 @@ _builder_init :: proc(
 	sem.rule_custom_props = make(map[u64]css_syntax.Custom_Prop_Id, 0, alloc)
 	sem.at_properties = make([dynamic]At_Property_Entry, 0, 0, alloc)
 	sem.last_valid_at_property = make(map[str.Atom]css_syntax.At_Property_Id, 0, alloc)
-	sem.synthetic_props = make(map[str.Atom]bool, len(opts.synthetic_custom_properties), alloc)
+	syn_props, sp_err := make(map[str.Atom]bool, len(opts.synthetic_custom_properties), alloc)
+	if sp_err != nil {
+		b.oom_hit = true
+		return false
+	}
+	sem.synthetic_props = syn_props
 
 	sem.layers = make([dynamic]Layer_Entry, 0, 0, alloc)
 	sem.layer_by_full_name = make(map[str.Atom]css_syntax.Layer_Id, 0, alloc)
+	b.layer_by_parent_short = make(map[u64]css_syntax.Layer_Id, 0, alloc)
 	sem.keyframes = make([dynamic]Keyframe_Entry, 0, 0, alloc)
 	sem.keyframes_by_atom = make(map[str.Atom]css_syntax.Keyframe_Id, 0, alloc)
 	sem.keyframe_refs = make([dynamic]Keyframe_Ref_Entry, 0, 0, alloc)
@@ -155,7 +176,9 @@ _builder_init :: proc(
 			b.oom_hit = true
 			return false
 		}
-		sem.synthetic_props[atom] = sp_prop.is_global
+		if !_map_set(b, &sem.synthetic_props, atom, sp_prop.is_global) {
+			return false
+		}
 	}
 
 	return true
@@ -214,14 +237,20 @@ _visit_top_level_items :: proc(
 		switch n in item {
 		case ^css_ast.Declaration:
 			if n != nil {
-				_, _ = append(&b.sem.root_declarations, n)
+				if _, err := append(&b.sem.root_declarations, n); err != nil {
+					b.oom_hit = true
+					return
+				}
 				_process_declaration(b, n, css_syntax.RULE_ID_NONE, is_global_scope = true)
 			}
 		case ^css_ast.Nested_Declarations:
 			if n != nil {
 				for d in n.declarations {
 					if d != nil {
-						_, _ = append(&b.sem.root_declarations, d)
+						if _, err := append(&b.sem.root_declarations, d); err != nil {
+							b.oom_hit = true
+							return
+						}
 						_process_declaration(b, d, css_syntax.RULE_ID_NONE, is_global_scope = true)
 					}
 				}
@@ -260,7 +289,7 @@ _visit_top_level_items :: proc(
 		     ^css_ast.Bogus_Rule,
 		     ^css_ast.Bogus_Decl,
 		     ^css_ast.Bogus_At_Rule:
-			_visit_non_decl_item(b, item, child_tail)
+			_visit_non_decl_item(b, item, child_tail, depth = 0)
 		}
 	}
 }
@@ -364,7 +393,11 @@ _visit_rule_body :: proc(
 	b: ^_Semantic_Builder,
 	rule_id: css_syntax.Rule_Id,
 	items: []css_ast.Block_Item,
+	depth: u32,
 ) {
+	if depth >= MAX_SEMANTIC_DEPTH {
+		return
+	}
 	is_global := _is_in_global_custom_prop_scope(b.sem, rule_id)
 	decl_start := u32(len(b.sem.declarations))
 	decl_count: u32 = 0
@@ -415,7 +448,7 @@ _visit_rule_body :: proc(
 		case ^css_ast.Declaration, ^css_ast.Nested_Declarations:
 			continue
 		}
-		_visit_non_decl_item(b, item, &child_tail)
+		_visit_non_decl_item(b, item, &child_tail, depth + 1)
 	}
 	b.current_rule_id = saved_rule
 }
@@ -430,8 +463,9 @@ _process_declaration :: proc(
 	if decl == nil {
 		return
 	}
+	decl_prop_atom := str.ATOM_EMPTY
 	if .Is_Custom_Property in decl.flags {
-		_register_custom_prop(
+		decl_prop_atom = _register_custom_prop(
 			b,
 			decl.name,
 			rule_id,
@@ -443,7 +477,7 @@ _process_declaration :: proc(
 	}
 	// Always scan values recursively (covers nested var() inside calc/if/color-mix/fallback even if
 	// a custom AST did not set Decl_Flag.Has_Var_Ref).
-	_collect_var_refs_in_values(b, decl.values, rule_id, decl.id, 0)
+	_collect_var_refs_in_values(b, decl.values, rule_id, decl.id, decl_prop_atom, 0)
 	_collect_animation_refs(b, decl, rule_id)
 	_collect_container_decls(b, decl, rule_id)
 }
@@ -453,52 +487,59 @@ _visit_non_decl_item :: proc(
 	b: ^_Semantic_Builder,
 	item: css_ast.Block_Item,
 	parent_child_tail: ^css_syntax.Rule_Id,
+	depth: u32,
 ) {
+	if depth >= MAX_SEMANTIC_DEPTH {
+		return
+	}
 	switch n in item {
 	case ^css_ast.Style_Rule:
 		if n != nil {
-			_visit_style_rule(b, n, parent_child_tail)
+			_visit_style_rule(b, n, parent_child_tail, depth)
 		}
 
 	case ^css_ast.Media_Rule:
 		if n != nil {
-			_visit_conditional_rule(b, n.id, n.span, .Media, n.items, parent_child_tail)
+			_visit_conditional_rule(b, n.id, n.span, .Media, n.items, parent_child_tail, depth)
 		}
 
 	case ^css_ast.Supports_Rule:
 		if n != nil {
-			_visit_conditional_rule(b, n.id, n.span, .Supports, n.items, parent_child_tail)
+			_visit_conditional_rule(b, n.id, n.span, .Supports, n.items, parent_child_tail, depth)
 		}
 
 	case ^css_ast.Container_Rule:
 		if n != nil {
-			b.conditional_depth += 1
+			saved_cond := b.conditional_depth
+			if b.conditional_depth < max(u16) {
+				b.conditional_depth += 1
+			}
 			rule_id := _push_rule(b, n.id, n.span, .Container, false, parent_child_tail)
 			if !css_syntax.rule_id_is_none(rule_id) {
 				_register_container_query_ref(b, n, rule_id)
-				_visit_rule_body(b, rule_id, n.items)
+				_visit_rule_body(b, rule_id, n.items, depth + 1)
 			}
-			b.conditional_depth -= 1
+			b.conditional_depth = saved_cond
 		}
 
 	case ^css_ast.Scope_Rule:
 		if n != nil {
-			_visit_conditional_rule(b, n.id, n.span, .Scope, n.items, parent_child_tail)
+			_visit_conditional_rule(b, n.id, n.span, .Scope, n.items, parent_child_tail, depth)
 		}
 
 	case ^css_ast.Starting_Style_Rule:
 		if n != nil {
-			_visit_conditional_rule(b, n.id, n.span, .Starting_Style, n.items, parent_child_tail)
+			_visit_conditional_rule(b, n.id, n.span, .Starting_Style, n.items, parent_child_tail, depth)
 		}
 
 	case ^css_ast.Document_Rule:
 		if n != nil {
-			_visit_conditional_rule(b, n.id, n.span, .Document, n.items, parent_child_tail)
+			_visit_conditional_rule(b, n.id, n.span, .Document, n.items, parent_child_tail, depth)
 		}
 
 	case ^css_ast.Layer_Block_Rule:
 		if n != nil {
-			_visit_layer_block_rule(b, n, parent_child_tail)
+			_visit_layer_block_rule(b, n, parent_child_tail, depth)
 		}
 
 	case ^css_ast.Layer_Statement_Rule:
@@ -534,13 +575,13 @@ _visit_non_decl_item :: proc(
 
 	case ^css_ast.Function_Rule:
 		if n != nil {
-			_visit_function_rule(b, n, parent_child_tail)
+			_visit_function_rule(b, n, parent_child_tail, depth)
 		}
 
 	case ^css_ast.Tailwind_At_Rule:
 		if n != nil && n.has_block {
 			is_theme := n.kind == .Theme
-			_visit_auxiliary_items(b, n.items, is_global_scope = is_theme)
+			_visit_auxiliary_items(b, n.items, is_global_scope = is_theme, parent_child_tail = parent_child_tail, depth = depth + 1)
 		}
 
 	case ^css_ast.Position_Try_Rule:
@@ -577,19 +618,19 @@ _visit_non_decl_item :: proc(
 		}
 	case ^css_ast.Font_Feature_Values_Rule:
 		if n != nil {
-			_visit_auxiliary_items(b, n.items, is_global_scope = false)
+			_visit_auxiliary_items(b, n.items, is_global_scope = false, parent_child_tail = parent_child_tail, depth = depth + 1)
 		}
 	case ^css_ast.Page_Rule:
 		if n != nil {
-			_visit_auxiliary_items(b, n.items, is_global_scope = false)
+			_visit_auxiliary_items(b, n.items, is_global_scope = false, parent_child_tail = parent_child_tail, depth = depth + 1)
 		}
 	case ^css_ast.Page_Margin_Rule:
 		if n != nil {
-			_visit_auxiliary_items(b, n.items, is_global_scope = false)
+			_visit_auxiliary_items(b, n.items, is_global_scope = false, parent_child_tail = parent_child_tail, depth = depth + 1)
 		}
 	case ^css_ast.Unknown_At_Rule:
 		if n != nil && len(n.items) > 0 {
-			_visit_auxiliary_items(b, n.items, is_global_scope = false)
+			_visit_auxiliary_items(b, n.items, is_global_scope = false, parent_child_tail = parent_child_tail, depth = depth + 1)
 		}
 
 	case ^css_ast.Declaration,
@@ -610,6 +651,7 @@ _visit_style_rule :: proc(
 	b: ^_Semantic_Builder,
 	rule: ^css_ast.Style_Rule,
 	parent_child_tail: ^css_syntax.Rule_Id,
+	depth: u32,
 ) {
 	parent_style_id := _find_enclosing_style_rule(b.sem, b.current_rule_id)
 	has_parent_style := !css_syntax.rule_id_is_none(parent_style_id)
@@ -651,7 +693,7 @@ _visit_style_rule :: proc(
 	b.sem.rules.selector_count[rule_id] = added
 	b.sem.rules.max_specificity[rule_id] = max_spec
 
-	_visit_rule_body(b, rule_id, rule.items)
+	_visit_rule_body(b, rule_id, rule.items, depth + 1)
 }
 
 @(private = "file")
@@ -662,13 +704,17 @@ _visit_conditional_rule :: proc(
 	kind: Rule_Kind,
 	items: []css_ast.Block_Item,
 	parent_child_tail: ^css_syntax.Rule_Id,
+	depth: u32,
 ) {
-	b.conditional_depth += 1
+	saved_cond := b.conditional_depth
+	if b.conditional_depth < max(u16) {
+		b.conditional_depth += 1
+	}
 	rule_id := _push_rule(b, node_id, span, kind, false, parent_child_tail)
 	if !css_syntax.rule_id_is_none(rule_id) {
-		_visit_rule_body(b, rule_id, items)
+		_visit_rule_body(b, rule_id, items, depth + 1)
 	}
-	b.conditional_depth -= 1
+	b.conditional_depth = saved_cond
 }
 
 @(private = "file")
@@ -676,6 +722,7 @@ _visit_layer_block_rule :: proc(
 	b: ^_Semantic_Builder,
 	rule: ^css_ast.Layer_Block_Rule,
 	parent_child_tail: ^css_syntax.Rule_Id,
+	depth: u32,
 ) {
 	saved_layer := b.current_layer_id
 	layer_id: css_syntax.Layer_Id
@@ -688,7 +735,7 @@ _visit_layer_block_rule :: proc(
 
 	rule_id := _push_rule(b, rule.id, rule.span, .Layer, false, parent_child_tail)
 	if !css_syntax.rule_id_is_none(rule_id) {
-		_visit_rule_body(b, rule_id, rule.items)
+		_visit_rule_body(b, rule_id, rule.items, depth + 1)
 	}
 
 	b.current_layer_id = saved_layer
@@ -699,6 +746,7 @@ _visit_function_rule :: proc(
 	b: ^_Semantic_Builder,
 	rule: ^css_ast.Function_Rule,
 	parent_child_tail: ^css_syntax.Rule_Id,
+	depth: u32,
 ) {
 	rule_id := _push_rule(b, rule.id, rule.span, .Function, false, parent_child_tail)
 	if css_syntax.rule_id_is_none(rule_id) {
@@ -709,13 +757,14 @@ _visit_function_rule :: proc(
 	// Register `@function` typed parameters (`--param`) in the function rule's local custom-property scope
 	// so `var(--param)` inside `result: ...` resolves cleanly.
 	for param in rule.params {
+		param_atom := str.ATOM_EMPTY
 		if len(param.name) > 0 {
-			_register_custom_prop(b, param.name, rule_id, rule.id, param.name_span, false, false)
+			param_atom = _register_custom_prop(b, param.name, rule_id, rule.id, param.name_span, false, false)
 		}
-		_collect_var_refs_in_values(b, param.default_value, rule_id, rule.id, 0)
+		_collect_var_refs_in_values(b, param.default_value, rule_id, rule.id, param_atom, 0)
 	}
 
-	_visit_rule_body(b, rule_id, rule.items)
+	_visit_rule_body(b, rule_id, rule.items, depth + 1)
 }
 
 @(private = "file")
@@ -732,8 +781,12 @@ _visit_auxiliary_items :: proc(
 	b: ^_Semantic_Builder,
 	items: []css_ast.Block_Item,
 	is_global_scope: bool,
+	parent_child_tail: ^css_syntax.Rule_Id,
+	depth: u32,
 ) {
-	dummy_tail := css_syntax.RULE_ID_NONE
+	if depth >= MAX_SEMANTIC_DEPTH {
+		return
+	}
 	for item in items {
 		if b.oom_hit {
 			return
@@ -750,7 +803,7 @@ _visit_auxiliary_items :: proc(
 				}
 			}
 		case:
-			_visit_non_decl_item(b, item, &dummy_tail)
+			_visit_non_decl_item(b, item, parent_child_tail, depth + 1)
 		}
 	}
 }

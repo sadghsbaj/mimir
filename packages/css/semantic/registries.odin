@@ -108,8 +108,114 @@ _register_anonymous_layer :: proc(
 	return id
 }
 
+// Return true iff `layer_id` is anonymous or nested beneath an anonymous `@layer {}` block.
+@(private = "file", require_results)
+_layer_has_anon_ancestor :: proc "contextless" (
+	layers: []Layer_Entry,
+	layer_id: css_syntax.Layer_Id,
+) -> bool {
+	if css_syntax.layer_id_is_none(layer_id) || int(layer_id) >= len(layers) {
+		return false
+	}
+	// Named layers under an anonymous ancestor keep `full_name == ""`, so checking `is_anonymous || len(full_name) == 0` is O(1).
+	l := layers[layer_id]
+	return l.is_anonymous || len(l.full_name) == 0
+}
+
+@(private = "file", require_results)
+_pack_layer_short_key :: #force_inline proc "contextless" (
+	parent_id: css_syntax.Layer_Id,
+	short_atom: str.Atom,
+) -> u64 {
+	return (u64(parent_id) << 32) | u64(short_atom)
+}
+
+// Register a single layer name segment `seg` beneath `cur_parent`, updating `b.scratch` for named layers.
+@(private = "file", require_results)
+_register_layer_segment :: proc(
+	b: ^_Semantic_Builder,
+	cur_parent: css_syntax.Layer_Id,
+	seg: string,
+	has_anon_ancestor: bool,
+	node_id: css_syntax.Node_Id,
+	span: sp.Span,
+) -> css_syntax.Layer_Id {
+	short_atom, sa_err := str.interner_intern_copy(&b.sem.interner, seg)
+	if sa_err != nil {
+		b.oom_hit = true
+		return css_syntax.LAYER_ID_NONE
+	}
+	stable_short := str.interner_str(&b.sem.interner, short_atom)
+
+	if !has_anon_ancestor {
+		if len(b.scratch) > 0 {
+			if !_buf_write_byte(&b.scratch, '.') {
+				b.oom_hit = true
+				return css_syntax.LAYER_ID_NONE
+			}
+		}
+		if !_buf_write_str(&b.scratch, seg) {
+			b.oom_hit = true
+			return css_syntax.LAYER_ID_NONE
+		}
+	}
+
+	pk := _pack_layer_short_key(cur_parent, short_atom)
+	if existing_id, exists := b.layer_by_parent_short[pk]; exists {
+		if int(existing_id) < len(b.sem.layers) {
+			b.sem.layers[existing_id].decl_count += 1
+		}
+		return existing_id
+	}
+
+	full_atom := str.ATOM_EMPTY
+	stable_full := ""
+	if !has_anon_ancestor {
+		full_candidate := string(b.scratch[:])
+		fa, fa_err := str.interner_intern_copy(&b.sem.interner, full_candidate)
+		if fa_err != nil {
+			b.oom_hit = true
+			return css_syntax.LAYER_ID_NONE
+		}
+		full_atom = fa
+		stable_full = str.interner_str(&b.sem.interner, full_atom)
+	}
+
+	id := css_syntax.Layer_Id(len(b.sem.layers))
+	order := b.next_layer_order
+	b.next_layer_order += 1
+
+	if _, a_err := append(
+		&b.sem.layers,
+		Layer_Entry{
+			atom          = full_atom,
+			short_name    = stable_short,
+			full_name     = stable_full,
+			parent_id     = cur_parent,
+			node_id       = node_id,
+			span          = span,
+			cascade_order = order,
+			decl_count    = 1,
+			is_anonymous  = false,
+		},
+	); a_err != nil {
+		b.oom_hit = true
+		return css_syntax.LAYER_ID_NONE
+	}
+
+	if !_map_set(b, &b.layer_by_parent_short, pk, id) {
+		return css_syntax.LAYER_ID_NONE
+	}
+	if !has_anon_ancestor {
+		if !_map_set(b, &b.sem.layer_by_full_name, full_atom, id) {
+			return css_syntax.LAYER_ID_NONE
+		}
+	}
+	return id
+}
+
 // Register a dotted `@layer` name (e.g., `["a", "b", "c"]`) relative to `parent_layer`,
-// creating any missing intermediate parent layers in first-seen cascade order.
+// creating any missing intermediate parent layers in first-seen declaration order.
 @(private, require_results)
 _register_layer_parts :: proc(
 	b: ^_Semantic_Builder,
@@ -123,72 +229,34 @@ _register_layer_parts :: proc(
 	}
 
 	cur_parent := parent_layer
-	prefix := ""
-	if !css_syntax.layer_id_is_none(parent_layer) && int(parent_layer) < len(b.sem.layers) {
-		prefix = b.sem.layers[parent_layer].full_name
-	}
-
+	has_anon := _layer_has_anon_ancestor(b.sem.layers[:], parent_layer)
 	clear(&b.scratch)
-	if len(prefix) > 0 {
-		_buf_write_str(&b.scratch, prefix)
+	if !has_anon && !css_syntax.layer_id_is_none(parent_layer) && int(parent_layer) < len(b.sem.layers) {
+		if !_buf_write_str(&b.scratch, b.sem.layers[parent_layer].full_name) {
+			b.oom_hit = true
+			return css_syntax.LAYER_ID_NONE
+		}
 	}
 
+	seg_count := 0
 	for seg in parts {
 		if len(seg) == 0 {
 			continue
 		}
-		if len(b.scratch) > 0 {
-			_buf_write_byte(&b.scratch, '.')
-		}
-		_buf_write_str(&b.scratch, seg)
-
-		full_candidate := string(b.scratch[:])
-		atom, i_err := str.interner_intern_copy(&b.sem.interner, full_candidate)
-		if i_err != nil {
-			b.oom_hit = true
+		seg_count += 1
+		cur_parent = _register_layer_segment(b, cur_parent, seg, has_anon, node_id, span)
+		if b.oom_hit {
 			return css_syntax.LAYER_ID_NONE
 		}
-
-		if existing_id, exists := b.sem.layer_by_full_name[atom]; exists {
-			if int(existing_id) < len(b.sem.layers) {
-				b.sem.layers[existing_id].decl_count += 1
-			}
-			cur_parent = existing_id
-			continue
-		}
-
-		// Interner owns the stable arena-allocated copy of `full_candidate`.
-		stable_full := str.interner_str(&b.sem.interner, atom)
-		id := css_syntax.Layer_Id(len(b.sem.layers))
-		order := b.next_layer_order
-		b.next_layer_order += 1
-
-		if _, a_err := append(
-			&b.sem.layers,
-			Layer_Entry{
-				atom          = atom,
-				short_name    = seg,
-				full_name     = stable_full,
-				parent_id     = cur_parent,
-				node_id       = node_id,
-				span          = span,
-				cascade_order = order,
-				decl_count    = 1,
-				is_anonymous  = false,
-			},
-		); a_err != nil {
-			b.oom_hit = true
-			return css_syntax.LAYER_ID_NONE
-		}
-
-		b.sem.layer_by_full_name[atom] = id
-		cur_parent = id
 	}
-
+	if seg_count == 0 {
+		return _register_anonymous_layer(b, parent_layer, node_id, span)
+	}
 	return cur_parent
 }
 
 // Register a dotted layer name given as a single `"a.b.c"` string (used by `@import ... layer(a.b.c)`).
+// Iterates dot segments directly with no fixed depth limit.
 @(private, require_results)
 _register_layer_dotted_string :: proc(
 	b: ^_Semantic_Builder,
@@ -200,18 +268,125 @@ _register_layer_dotted_string :: proc(
 	if len(dotted) == 0 {
 		return _register_anonymous_layer(b, parent_layer, node_id, span)
 	}
-	parts: [dynamic; 16]string
+
+	cur_parent := parent_layer
+	has_anon := _layer_has_anon_ancestor(b.sem.layers[:], parent_layer)
+	clear(&b.scratch)
+	if !has_anon && !css_syntax.layer_id_is_none(parent_layer) && int(parent_layer) < len(b.sem.layers) {
+		if !_buf_write_str(&b.scratch, b.sem.layers[parent_layer].full_name) {
+			b.oom_hit = true
+			return css_syntax.LAYER_ID_NONE
+		}
+	}
+
+	seg_count := 0
 	start := 0
 	for i := 0; i <= len(dotted); i += 1 {
 		if i == len(dotted) || dotted[i] == '.' {
 			seg := dotted[start:i]
-			if len(seg) > 0 {
-				_ = append(&parts, seg)
-			}
 			start = i + 1
+			if len(seg) == 0 {
+				continue
+			}
+			seg_count += 1
+			cur_parent = _register_layer_segment(b, cur_parent, seg, has_anon, node_id, span)
+			if b.oom_hit {
+				return css_syntax.LAYER_ID_NONE
+			}
 		}
 	}
-	return _register_layer_parts(b, parent_layer, parts[:], node_id, span)
+	if seg_count == 0 {
+		return _register_anonymous_layer(b, parent_layer, node_id, span)
+	}
+	return cur_parent
+}
+
+// Assign true CSS Cascade Level 5 hierarchical `cascade_order` via an iterative post-order DFS
+// over the `@layer` forest so sub-layers always sort strictly BEFORE their parent layer
+// (e.g., `@layer a, b; @layer a.sub {}` -> `order(a.sub) < order(a) < order(b)`).
+@(private)
+_finalize_layer_cascade_order :: proc(b: ^_Semantic_Builder) {
+	layers := b.sem.layers[:]
+	n := len(layers)
+	if n == 0 {
+		return
+	}
+	if n == 1 {
+		layers[0].cascade_order = 0
+		return
+	}
+
+	NONE :: max(u32)
+	first_child, err1 := make([]u32, n, b.alloc)
+	last_child, err2 := make([]u32, n, b.alloc)
+	next_sib, err3 := make([]u32, n, b.alloc)
+	if err1 != nil || err2 != nil || err3 != nil {
+		b.oom_hit = true
+		return
+	}
+	for i in 0 ..< n {
+		first_child[i] = NONE
+		last_child[i] = NONE
+		next_sib[i] = NONE
+	}
+
+	root_head := NONE
+	root_tail := NONE
+	for i in 0 ..< n {
+		uid := u32(i)
+		pid := layers[i].parent_id
+		if css_syntax.layer_id_is_none(pid) || int(pid) >= n || int(pid) == i {
+			if root_head == NONE {
+				root_head = uid
+			} else {
+				next_sib[root_tail] = uid
+			}
+			root_tail = uid
+		} else {
+			p := u32(pid)
+			if first_child[p] == NONE {
+				first_child[p] = uid
+			} else {
+				next_sib[last_child[p]] = uid
+			}
+			last_child[p] = uid
+		}
+	}
+
+	Frame :: struct {
+		node:       u32,
+		next_child: u32,
+	}
+	stack, err4 := make([dynamic]Frame, 0, min(n, 64), b.alloc)
+	if err4 != nil {
+		b.oom_hit = true
+		return
+	}
+
+	order: u32 = 0
+	cur_root := root_head
+	for cur_root != NONE {
+		if _, err := append(&stack, Frame{node = cur_root, next_child = first_child[cur_root]}); err != nil {
+			b.oom_hit = true
+			return
+		}
+		for len(stack) > 0 {
+			top := &stack[len(stack) - 1]
+			ch := top.next_child
+			if ch != NONE {
+				top.next_child = next_sib[ch]
+				if _, err := append(&stack, Frame{node = ch, next_child = first_child[ch]}); err != nil {
+					b.oom_hit = true
+					return
+				}
+			} else {
+				layers[top.node].cascade_order = order
+				order += 1
+				pop(&stack)
+			}
+		}
+		cur_root = next_sib[cur_root]
+	}
 }
 
 // =============================================================================
@@ -265,7 +440,7 @@ _register_keyframes :: proc(b: ^_Semantic_Builder, rule: ^css_ast.Keyframes_Rule
 
 	// Prefer standard unprefixed `@keyframes` in primary lookup map when both prefixed and unprefixed exist.
 	if existing_id, exists := b.sem.keyframes_by_atom[atom]; !exists || !is_prefixed || b.sem.keyframes[existing_id].is_prefixed {
-		b.sem.keyframes_by_atom[atom] = id
+		_ = _map_set(b, &b.sem.keyframes_by_atom, atom, id)
 	}
 }
 
@@ -276,7 +451,11 @@ _collect_animation_refs :: proc(
 	decl: ^css_ast.Declaration,
 	rule_id: css_syntax.Rule_Id,
 ) {
-	if decl == nil || len(decl.values) == 0 {
+	if decl == nil || len(decl.values) == 0 || len(decl.name) < 9 {
+		return
+	}
+	b0 := decl.name[0] | 0x20
+	if b0 != 'a' && (decl.name[0] != '-' || decl.name[1] == '-') {
 		return
 	}
 	is_anim_name := css_syntax.ascii_ieq(decl.name, "animation-name") ||
@@ -296,7 +475,7 @@ _collect_animation_refs :: proc(
 			continue
 		}
 		name := ""
-		if cv.kind == .Ident {
+		if cv.kind == .Ident || cv.kind == .Dashed_Ident {
 			name = _cv_ident_text(b.sf, cv)
 			if len(name) == 0 || css_syntax.lookup_css_wide_keyword(name) != .None {
 				continue
@@ -387,7 +566,10 @@ _collect_container_decls :: proc(
 	decl: ^css_ast.Declaration,
 	rule_id: css_syntax.Rule_Id,
 ) {
-	if decl == nil || len(decl.values) == 0 {
+	if decl == nil || len(decl.values) == 0 || len(decl.name) < 9 {
+		return
+	}
+	if (decl.name[0] | 0x20) != 'c' {
 		return
 	}
 	is_container_name := css_syntax.ascii_ieq(decl.name, "container-name")
@@ -401,7 +583,7 @@ _collect_container_decls :: proc(
 		if is_container_short && cv.kind == .Delim && cv.delim == '/' {
 			break
 		}
-		if cv.kind != .Ident {
+		if cv.kind != .Ident && cv.kind != .Dashed_Ident {
 			continue
 		}
 		name := _cv_ident_text(b.sf, cv)
@@ -475,7 +657,7 @@ _record_container_entry :: proc(
 		return
 	}
 
-	b.sem.containers_by_atom[atom] = id
+	_ = _map_set(b, &b.sem.containers_by_atom, atom, id)
 }
 
 // =============================================================================
@@ -515,5 +697,5 @@ _register_function_rule :: proc(
 		return
 	}
 
-	b.sem.functions_by_atom[atom] = idx
+	_ = _map_set(b, &b.sem.functions_by_atom, atom, idx)
 }
