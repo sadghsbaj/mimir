@@ -402,7 +402,7 @@ _func_context_delta :: proc "contextless" (
 	rem: Context,
 ) {
 	add = Context{.In, .New_Target}
-	rem = Context{.Top_Level, .Decorator, .Disallow_Arrow_Return_Type}
+	rem = Context{.Top_Level, .Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr}
 	if allow_return {
 		add += {.Return}
 		rem += {.Disallow_Await_Expr, .Disallow_Yield_Expr}

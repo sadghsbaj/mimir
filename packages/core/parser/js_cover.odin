@@ -86,7 +86,7 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 	base := len(p.state.cover_elements)
 	p.state.cover_depth += 1
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	has_trailing_comma, trailing_comma_span, has_spread := _parse_cover_list(p)
 	ctx_restore(p, prev_ctx)
 
@@ -368,7 +368,7 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 	base := len(p.state.cover_elements)
 	p.state.cover_depth += 1
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	has_trailing_comma, trailing_comma_span, _ := _parse_cover_list(p)
 	ctx_restore(p, prev_ctx)
 

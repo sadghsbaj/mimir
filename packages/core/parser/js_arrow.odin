@@ -173,7 +173,7 @@ try_parse_generic_arrow_function :: #force_no_inline proc(
 	}
 
 	param_add := Context{.In}
-	param_rem := Context{.Yield, .Decorator, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type}
+	param_rem := Context{.Yield, .Decorator, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type, .Disallow_As_Expr}
 	if is_async {
 		param_add += {.Await, .Disallow_Await_Expr}
 	} else {
@@ -284,7 +284,7 @@ _try_parse_ts_typed_arrow_after_lparen_impl :: proc(
 	bool,
 ) {
 	param_add := Context{.In}
-	param_rem := Context{.Yield, .Decorator, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type}
+	param_rem := Context{.Yield, .Decorator, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type, .Disallow_As_Expr}
 	if is_async {
 		param_add += {.Await, .Disallow_Await_Expr}
 	} else {
@@ -325,7 +325,7 @@ parse_arrow_function_body :: proc(p: ^Parser, is_async: bool) -> (ast.Arrow_Func
 
 	if at(p, .L_Curly) {
 		add := Context{.In, .Return}
-		rem := Context{.Yield, .Top_Level, .Decorator, .Disallow_Await_Expr, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type}
+		rem := Context{.Yield, .Top_Level, .Decorator, .Disallow_Await_Expr, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type, .Disallow_As_Expr}
 		if is_async {
 			add += {.Await}
 		} else {

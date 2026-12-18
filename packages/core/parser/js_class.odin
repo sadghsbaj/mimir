@@ -255,7 +255,7 @@ _parse_class_body :: proc(p: ^Parser, class_is_abstract: bool) -> ^ast.Class_Bod
 		return alloc_node(p, ast.Class_Body{span = end_span(p, body_start)}, .Class_Body)
 	}
 
-	prev_ctx := ctx_with(p, {}, {.Decorator, .Top_Level, .Disallow_Arrow_Return_Type})
+	prev_ctx := ctx_with(p, {}, {.Decorator, .Top_Level, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
 	elements: Small_Buf(ast.Class_Element, 8) = ---

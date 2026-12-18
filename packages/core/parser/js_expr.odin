@@ -28,7 +28,7 @@ _fail_or_error :: proc(p: ^Parser, d: diag.Diagnostic) -> u32 {
 // Clears `.Decorator` context on entry.
 @(require_results)
 parse_expr :: proc(p: ^Parser) -> ast.Expr {
-	prev_ctx := ctx_with(p, {}, {.Decorator, .Disallow_Arrow_Return_Type})
+	prev_ctx := ctx_with(p, {}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
 	start := cur_start(p)
@@ -36,11 +36,11 @@ parse_expr :: proc(p: ^Parser) -> ast.Expr {
 	if !at(p, .Comma) || has_fatal_error(p) {
 		return first
 	}
-	return _parse_sequence_expr_rest(p, start, first)
+	return parse_sequence_expr_rest(p, start, first)
 }
 
-@(private = "file", require_results)
-_parse_sequence_expr_rest :: #force_no_inline proc(p: ^Parser, start: u32, first: ast.Expr) -> ast.Expr {
+@(require_results)
+parse_sequence_expr_rest :: #force_no_inline proc(p: ^Parser, start: u32, first: ast.Expr) -> ast.Expr {
 	exprs: Small_Buf(ast.Expr, 4) = ---
 	small_buf_init(&exprs)
 	small_buf_push(&exprs, first, p.alloc)
@@ -337,7 +337,9 @@ parse_binary_expression_rest :: proc(
 
 		// TypeScript `expr as Type` and `expr satisfies Type` at Precedence.Compare (same line).
 		if is_ts(p) && (kind == .As || kind == .Satisfies) {
-			if lexer.token_is_on_new_line(p.cur_tok) || lexer.token_is_escaped(p.cur_tok) {
+			if (kind == .As && ctx_has_disallow_as_expr(p.ctx)) ||
+				lexer.token_is_on_new_line(p.cur_tok) ||
+				lexer.token_is_escaped(p.cur_tok) {
 				break
 			}
 			if syntax.Precedence.Compare <= min_prec {
@@ -996,7 +998,7 @@ parse_call_arguments :: proc(p: ^Parser) -> []ast.Argument {
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Paren)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
 	args: Small_Buf(ast.Argument, 4) = ---
@@ -1529,7 +1531,7 @@ parse_array_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Array_Expr {
 
 	_ = expect(p, .L_Brack)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
 	elems: Small_Buf(ast.Array_Elem, 12) = ---
@@ -1614,14 +1616,14 @@ parse_decorators :: #force_no_inline proc(p: ^Parser) -> []^ast.Decorator {
 		expr: ast.Expr
 		if is_ts(p) {
 			// TypeScript accepts any LeftHandSideExpression (excluding `[` computed member via `.Decorator`).
-			dec_ctx := ctx_with(p, {.Decorator}, {.Disallow_Arrow_Return_Type})
+			dec_ctx := ctx_with(p, {.Decorator}, {.Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 			expr = parse_lhs_expression_or_higher(p)
 			ctx_restore(p, dec_ctx)
 		} else if at(p, .L_Paren) {
 			p_start := cur_start(p)
 			open_span := lexer.token_span(p.cur_tok)
 			bump_any(p)
-			inner_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
+			inner_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 			inner := parse_expr(p)
 			ctx_restore(p, inner_ctx)
 			_ = expect_closing(p, .R_Paren, open_span)
@@ -1678,7 +1680,7 @@ parse_import_expression :: proc(p: ^Parser, start: u32, phase: ast.Import_Phase)
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Paren)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
 	src: ast.Expr = nil

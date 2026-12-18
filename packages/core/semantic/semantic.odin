@@ -6,6 +6,7 @@ import "mimir:arena"
 import "mimir:ast"
 import "mimir:cfg"
 import "mimir:diag"
+import "mimir:ecmascript"
 import "mimir:source"
 import sp "mimir:span"
 import "mimir:syntax"
@@ -180,4 +181,99 @@ dialect_visit_extra_expr :: proc(ctx: ^Dialect_Ctx, expr: ast.Expr) {
 		return
 	}
 	_visit_expr(ctx.builder, expr)
+}
+
+// Visit an externally parsed slice of statements (e.g. an instance `<script>` body living as a
+// child scope of `<script module>`, or an embedded `{@const ...}` declaration) in the active scope.
+dialect_visit_extra_stmts :: proc(ctx: ^Dialect_Ctx, stmts: []ast.Stmt) {
+	if ctx == nil || ctx.builder == nil || len(stmts) == 0 {
+		return
+	}
+	_visit_stmts(ctx.builder, stmts)
+}
+
+// Declare all bindings in an externally parsed binding pattern (e.g. `{#each}`, `{#await}`,
+// `{@const}`, `{let}`, `let:`) in the active scope and visit any computed property keys,
+// default initializers, and optional TS type annotation.
+dialect_visit_extra_binding_pattern :: proc(
+	ctx: ^Dialect_Ctx,
+	pat: ast.Binding_Pattern,
+	flags: syntax.Symbol_Flags,
+	type_ann: ^ast.Ts_Type_Annotation = nil,
+) {
+	if ctx == nil || ctx.builder == nil {
+		return
+	}
+	b := ctx.builder
+	if pat != nil {
+		excludes: syntax.Symbol_Flags
+		if .Block_Scoped_Variable in flags || .Const_Variable in flags {
+			excludes = TS_EXCLUDES_BLOCK_SCOPED_VARIABLE
+		} else if .Function_Scoped_Variable in flags {
+			excludes = TS_EXCLUDES_FUNCTION_SCOPED_VARIABLE
+		}
+		bind_ctx := _Var_Bind_Ctx{
+			b        = b,
+			includes = flags,
+			excludes = excludes,
+		}
+		ecmascript.bound_names_of_pattern(pat, _bind_lexical_var_cb, &bind_ctx)
+		_visit_binding_pattern(b, pat)
+	}
+	if type_ann != nil {
+		_visit_ts_type_annotation(b, type_ann)
+	}
+}
+
+// Declare externally parsed formal parameters and optional TS type parameters
+// (e.g. `{#snippet name<T>(param1: T, param2 = 1)}` or `<script lang="ts" generics="T">`)
+// in the active semantic scope.
+dialect_visit_extra_params :: proc(
+	ctx: ^Dialect_Ctx,
+	params: ^ast.Formal_Parameters,
+	type_params: ^ast.Ts_Type_Parameter_Declaration = nil,
+) {
+	if ctx == nil || ctx.builder == nil {
+		return
+	}
+	b := ctx.builder
+	if type_params != nil {
+		_visit_ts_type_param_decl(b, type_params)
+	}
+	if params != nil {
+		_visit_formal_parameters(b, params)
+	}
+}
+
+// Record an identifier reference discovered in host markup/directives (e.g. `<Component />`,
+// `use:action`, `transition:fade`, `bind:value`, `class:active`, `$store`) in the active scope
+// so referenced script and template symbols are marked as used.
+dialect_record_extra_ident_ref :: proc(
+	ctx: ^Dialect_Ctx,
+	name: string,
+	node_id: syntax.Node_Id,
+	flags: syntax.Reference_Flags,
+) -> syntax.Reference_Id {
+	if ctx == nil || ctx.builder == nil || len(name) == 0 {
+		return syntax.REFERENCE_ID_NONE
+	}
+	b := ctx.builder
+	atom, err := scoping_intern(&b.sem.scoping, name)
+	if err != nil {
+		return syntax.REFERENCE_ID_NONE
+	}
+	ref_flags := flags if flags != {} else syntax.Reference_Flags{.Read}
+	ref_id := scoping_add_reference(&b.sem.scoping, node_id, b.current_scope_id, ref_flags)
+	if syntax.reference_id_is_none(ref_id) {
+		return syntax.REFERENCE_ID_NONE
+	}
+	_, _ = append(
+		&b.unresolved_refs,
+		Pending_Unresolved{
+			name            = atom,
+			ref_id          = ref_id,
+			lookup_scope_id = b.current_scope_id,
+		},
+	)
+	return ref_id
 }

@@ -149,6 +149,36 @@ parse_ts_type_parameters_with_trailing_comma :: proc(
 	}, .Ts_Type_Parameter_Declaration), has_trailing_comma
 }
 
+// Parse a bare comma-separated TypeScript type parameter list (`T extends Foo, U = Bar`)
+// without surrounding `<...>` delimiters until `.Eof` or `.Host_Stop`.
+@(require_results)
+parse_ts_type_parameter_list :: proc(
+	p: ^Parser,
+	allow_variance: bool,
+	allow_const: bool,
+) -> (
+	params: []^ast.Ts_Type_Parameter,
+	has_trailing_comma: bool,
+) {
+	buf: Small_Buf(^ast.Ts_Type_Parameter, 4) = ---
+	small_buf_init(&buf)
+
+	for !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		param := _parse_ts_type_parameter(p, allow_variance, allow_const)
+		small_buf_push(&buf, param, p.alloc)
+		if eat(p, .Comma) {
+			if at(p, .Eof) || at(p, .Host_Stop) {
+				has_trailing_comma = true
+				break
+			}
+		} else {
+			break
+		}
+	}
+
+	return small_buf_finish(p, &buf), has_trailing_comma
+}
+
 // Parse an optional `<T, U>` type argument instantiation (used in heritage clauses, `typeof`, `import(...)`, etc.).
 @(require_results)
 parse_ts_type_arguments :: proc(p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {

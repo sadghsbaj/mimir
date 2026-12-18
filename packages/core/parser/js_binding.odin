@@ -162,7 +162,7 @@ parse_object_pattern :: proc(p: ^Parser) -> ^ast.Object_Pattern {
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Curly)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
 	props: Small_Buf(^ast.Binding_Property, 4) = ---
@@ -267,7 +267,7 @@ parse_array_pattern :: proc(p: ^Parser) -> ^ast.Array_Pattern {
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Brack)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
 	elems: Small_Buf(ast.Array_Pattern_Elem, 4) = ---
@@ -399,7 +399,7 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 	params: ^ast.Formal_Parameters,
 ) {
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type})
+	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
 	items: Small_Buf(^ast.Formal_Parameter, 4) = ---
