@@ -16,8 +16,10 @@ render_html :: proc(doc: ^Document, allocator: mem.Allocator) -> (string, mem.Al
 		return "", err
 	}
 	w := Html_Writer{
-		sb = b,
+		sb        = b,
+		allocator = allocator,
 	}
+	defer delete(w.fn_labels)
 	render_blocks(&w, doc.blocks, tight = false)
 	if w.err != .None {
 		strings.builder_destroy(&w.sb)
@@ -32,8 +34,28 @@ render_html :: proc(doc: ^Document, allocator: mem.Allocator) -> (string, mem.Al
 
 @(private = "file")
 Html_Writer :: struct {
-	sb:  strings.Builder,
-	err: mem.Allocator_Error,
+	sb:        strings.Builder,
+	allocator: mem.Allocator,
+	fn_labels: [dynamic]string,
+	err:       mem.Allocator_Error,
+}
+
+@(private = "file", require_results)
+hw_footnote_number :: proc(w: ^Html_Writer, norm_label: string) -> u32 {
+	for lbl, i in w.fn_labels {
+		if lbl == norm_label {
+			return u32(i + 1)
+		}
+	}
+	if w.fn_labels.allocator.procedure == nil {
+		w.fn_labels.allocator = w.allocator
+	}
+	_, err := append(&w.fn_labels, norm_label)
+	if err != .None {
+		w.err = err
+		return 1
+	}
+	return u32(len(w.fn_labels))
 }
 
 @(private = "file")
@@ -148,8 +170,11 @@ is_visible_block :: #force_inline proc "contextless" (bn: Block_Node) -> bool {
 	if bn == nil {
 		return false
 	}
-	_, is_def := bn.(^Link_Ref_Def)
-	return !is_def
+	#partial switch _ in bn {
+	case ^Link_Ref_Def, ^Frontmatter:
+		return false
+	}
+	return true
 }
 
 @(private = "file")
@@ -186,7 +211,20 @@ render_block :: proc(w: ^Html_Writer, bn: Block_Node, tight: bool) {
 		}
 
 	case ^Block_Quote:
-		hw_write_str(w, "<blockquote>\n")
+		switch n.alert_kind {
+		case .None:
+			hw_write_str(w, "<blockquote>\n")
+		case .Note:
+			hw_write_str(w, "<blockquote class=\"markdown-alert-note\">\n")
+		case .Tip:
+			hw_write_str(w, "<blockquote class=\"markdown-alert-tip\">\n")
+		case .Important:
+			hw_write_str(w, "<blockquote class=\"markdown-alert-important\">\n")
+		case .Warning:
+			hw_write_str(w, "<blockquote class=\"markdown-alert-warning\">\n")
+		case .Caution:
+			hw_write_str(w, "<blockquote class=\"markdown-alert-caution\">\n")
+		}
 		render_blocks(w, n.blocks, tight = false)
 		hw_write_str(w, "</blockquote>\n")
 
@@ -234,12 +272,86 @@ render_block :: proc(w: ^Html_Writer, bn: Block_Node, tight: bool) {
 	case ^Thematic_Break:
 		hw_write_str(w, "<hr />\n")
 
-	case ^Link_Ref_Def:
-		// Link reference definitions emit no HTML output.
+	case ^Link_Ref_Def, ^Frontmatter:
+		// Link reference definitions and frontmatter metadata emit no HTML output.
 
-	case ^Frontmatter, ^Table, ^Table_Row, ^Table_Cell, ^Footnote_Def:
-		// Phase 2 extensions.
+	case ^Table:
+		hw_write_str(w, "<table>\n")
+		if len(n.rows) > 0 {
+			hw_write_str(w, "<thead>\n")
+			render_table_row(w, n.rows[0])
+			hw_write_str(w, "</thead>\n")
+		}
+		if len(n.rows) > 1 {
+			hw_write_str(w, "<tbody>\n")
+			for row in n.rows[1:] {
+				render_table_row(w, row)
+			}
+			hw_write_str(w, "</tbody>\n")
+		} else {
+			hw_write_str(w, "<tbody></tbody>\n")
+		}
+		hw_write_str(w, "</table>\n")
+
+	case ^Table_Row:
+		render_table_row(w, n)
+
+	case ^Table_Cell:
+		render_table_cell(w, n)
+
+	case ^Footnote_Def:
+		num := hw_footnote_number(w, n.normalized_label)
+		num_buf: [16]u8
+		num_str := strconv.write_uint(num_buf[:], u64(num), 10)
+		hw_write_str(w, "<div class=\"footnote-definition\" id=\"")
+		hw_write_escaped(w, n.label)
+		hw_write_str(w, "\"><sup class=\"footnote-definition-label\">")
+		hw_write_str(w, num_str)
+		hw_write_str(w, "</sup>")
+		if len(n.blocks) == 0 {
+			hw_write_str(w, "</div>\n")
+		} else {
+			hw_write_byte(w, '\n')
+			render_blocks(w, n.blocks, tight = false)
+			hw_write_str(w, "</div>\n")
+		}
 	}
+}
+
+@(private = "file")
+render_table_row :: proc(w: ^Html_Writer, row: ^Table_Row) {
+	if row == nil || w.err != .None {
+		return
+	}
+	hw_write_str(w, "<tr>\n")
+	for cell in row.cells {
+		render_table_cell(w, cell)
+	}
+	hw_write_str(w, "</tr>\n")
+}
+
+@(private = "file")
+render_table_cell :: proc(w: ^Html_Writer, cell: ^Table_Cell) {
+	if cell == nil || w.err != .None {
+		return
+	}
+	tag := "th" if cell.is_header else "td"
+	hw_write_byte(w, '<')
+	hw_write_str(w, tag)
+	switch cell.align {
+	case .None:
+	case .Left:
+		hw_write_str(w, " style=\"text-align: left\"")
+	case .Center:
+		hw_write_str(w, " style=\"text-align: center\"")
+	case .Right:
+		hw_write_str(w, " style=\"text-align: right\"")
+	}
+	hw_write_byte(w, '>')
+	render_inlines(w, cell.inlines)
+	hw_write_str(w, "</")
+	hw_write_str(w, tag)
+	hw_write_str(w, ">\n")
 }
 
 @(private = "file")
@@ -305,11 +417,19 @@ render_list_item :: proc(w: ^Html_Writer, item: ^List_Item, tight: bool) {
 
 @(private = "file")
 render_inlines :: proc(w: ^Html_Writer, inlines: []Inline_Node) {
-	for node in inlines {
+	for node, i in inlines {
 		if w.err != .None {
 			return
 		}
 		render_inline(w, node)
+		if _, is_tm := node.(^Task_Marker); is_tm && i + 1 < len(inlines) {
+			next_n := inlines[i + 1]
+			_, is_sb := next_n.(^Soft_Break)
+			_, is_hb := next_n.(^Hard_Break)
+			if !is_sb && !is_hb {
+				hw_write_byte(w, ' ')
+			}
+		}
 	}
 }
 
@@ -376,8 +496,27 @@ render_inline :: proc(w: ^Html_Writer, node: Inline_Node) {
 	case ^Html_Inline:
 		hw_write_str(w, n.raw)
 
-	case ^Strikethrough, ^Footnote_Ref, ^Task_Marker:
-		// Phase 2 extensions.
+	case ^Strikethrough:
+		hw_write_str(w, "<del>")
+		render_inlines(w, n.children)
+		hw_write_str(w, "</del>")
+
+	case ^Footnote_Ref:
+		num := hw_footnote_number(w, n.normalized_label)
+		num_buf: [16]u8
+		num_str := strconv.write_uint(num_buf[:], u64(num), 10)
+		hw_write_str(w, "<sup class=\"footnote-reference\"><a href=\"#")
+		hw_write_escaped(w, n.label)
+		hw_write_str(w, "\">")
+		hw_write_str(w, num_str)
+		hw_write_str(w, "</a></sup>")
+
+	case ^Task_Marker:
+		if n.checked {
+			hw_write_str(w, "<input disabled=\"\" type=\"checkbox\" checked=\"\">")
+		} else {
+			hw_write_str(w, "<input disabled=\"\" type=\"checkbox\">")
+		}
 	}
 }
 
@@ -409,7 +548,13 @@ render_alt_text :: proc(w: ^Html_Writer, inlines: []Inline_Node) {
 			// Raw HTML is omitted from image alt text per CommonMark §6.4.
 		case ^Strikethrough:
 			render_alt_text(w, n.children)
-		case ^Footnote_Ref, ^Task_Marker:
+		case ^Footnote_Ref:
+			num := hw_footnote_number(w, n.normalized_label)
+			num_buf: [16]u8
+			hw_write_byte(w, '[')
+			hw_write_str(w, strconv.write_uint(num_buf[:], u64(num), 10))
+			hw_write_byte(w, ']')
+		case ^Task_Marker:
 		}
 	}
 }

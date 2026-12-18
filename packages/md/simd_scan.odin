@@ -125,6 +125,62 @@ simd_find_inline_special :: proc "contextless" (src: string, start, end: int) ->
 	return end
 }
 
+// Scan forward in `src[start:end]` for the next inline special byte including GFM `'~'`.
+// Used only when `.Strikethrough in opts.dialects`; pure CommonMark calls `simd_find_inline_special`.
+@(require_results)
+simd_find_inline_special_gfm :: proc "contextless" (src: string, start, end: int) -> int #no_bounds_check {
+	i := start
+	if i >= end {
+		return end
+	}
+	raw := raw_data(src)
+	if i + 16 <= end {
+		v_bs    := simd.u8x16('\\')
+		v_bt    := simd.u8x16('`')
+		v_star  := simd.u8x16('*')
+		v_us    := simd.u8x16('_')
+		v_tilde := simd.u8x16('~')
+		v_lb    := simd.u8x16('[')
+		v_rb    := simd.u8x16(']')
+		v_bang  := simd.u8x16('!')
+		v_lt    := simd.u8x16('<')
+		v_amp   := simd.u8x16('&')
+		v_lf    := simd.u8x16('\n')
+		v_cr    := simd.u8x16('\r')
+		v_nul   := simd.u8x16(0)
+		for i + 16 <= end {
+			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+			hit :=
+				simd.lanes_eq(chunk, v_bs) |
+				simd.lanes_eq(chunk, v_bt) |
+				simd.lanes_eq(chunk, v_star) |
+				simd.lanes_eq(chunk, v_us) |
+				simd.lanes_eq(chunk, v_tilde) |
+				simd.lanes_eq(chunk, v_lb) |
+				simd.lanes_eq(chunk, v_rb) |
+				simd.lanes_eq(chunk, v_bang) |
+				simd.lanes_eq(chunk, v_lt) |
+				simd.lanes_eq(chunk, v_amp) |
+				simd.lanes_eq(chunk, v_lf) |
+				simd.lanes_eq(chunk, v_cr) |
+				simd.lanes_eq(chunk, v_nul)
+			mask := transmute(u16)simd.extract_msbs(hit)
+			if mask != 0 {
+				return i + int(intrinsics.count_trailing_zeros(mask))
+			}
+			i += 16
+		}
+	}
+	for i < end {
+		b := raw[i]
+		if (ASCII_CLASS_LUT[b] & ASCII_FLAG_INLINE_SPECIAL) != 0 || b == '~' || b == 0 {
+			return i
+		}
+		i += 1
+	}
+	return end
+}
+
 // Scan forward in `src[start:end]` for the next HTML-escapable byte (`'&'`, `'<'`, `'>'`, `'"'`).
 // Returns the byte index of the match, or `end` if none is found.
 @(require_results)

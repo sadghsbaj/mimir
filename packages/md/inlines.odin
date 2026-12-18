@@ -92,6 +92,7 @@ parse_inlines :: proc(p: ^Parser, text: string, base_local: u32) -> []Inline_Nod
 	}
 
 	n := len(text)
+	has_strike := .Strikethrough in p.opts.dialects
 	for ip.pos < n && !p.oom_hit {
 		b := text[ip.pos]
 		switch b {
@@ -101,6 +102,15 @@ parse_inlines :: proc(p: ^Parser, text: string, base_local: u32) -> []Inline_Nod
 			parse_backticks(&ip)
 		case '*', '_':
 			parse_delim_run(&ip, b)
+		case '~':
+			if has_strike {
+				parse_delim_run(&ip, b)
+			} else {
+				start := ip.pos
+				end := simd_find_inline_special(text, start + 1, n)
+				emit_text(&ip, text[start:end], start, end, is_raw = true)
+				ip.pos = end
+			}
 		case '[':
 			parse_open_bracket(&ip, is_image = false)
 		case '!':
@@ -124,7 +134,12 @@ parse_inlines :: proc(p: ^Parser, text: string, base_local: u32) -> []Inline_Nod
 		case:
 			// SIMD fast-forward across plain text until next inline special byte!
 			start := ip.pos
-			end := simd_find_inline_special(text, start + 1, n)
+			end: int
+			if has_strike {
+				end = simd_find_inline_special_gfm(text, start + 1, n)
+			} else {
+				end = simd_find_inline_special(text, start + 1, n)
+			}
 			emit_text(&ip, text[start:end], start, end, is_raw = true)
 			ip.pos = end
 		}
@@ -134,10 +149,14 @@ parse_inlines :: proc(p: ^Parser, text: string, base_local: u32) -> []Inline_Nod
 		return nil
 	}
 
-	// Resolve all remaining emphasis delimiters across the entire inline list.
+	// Resolve all remaining emphasis & strikethrough delimiters across the entire inline list.
 	process_emphasis(&ip, nil)
 
-	return materialize_inline_list(&ip, ip.head, nil)
+	nodes := materialize_inline_list(&ip, ip.head, nil)
+	if !p.oom_hit && (.Autolinks in p.opts.dialects) && len(nodes) > 0 {
+		nodes = apply_gfm_autolinks(p, nodes)
+	}
+	return nodes
 }
 
 // =============================================================================
@@ -631,6 +650,20 @@ parse_delim_run :: proc(ip: ^Inline_Parser, delim: u8) {
 	if delim == '_' {
 		can_open = left_flanking && (!right_flanking || before_is_punct)
 		can_close = right_flanking && (!left_flanking || after_is_punct)
+	} else if delim == '~' {
+		if count == 2 {
+			// GFM double-tilde strikethrough (`~~...~~`) requires only non-whitespace inside.
+			can_open = !after_is_ws
+			can_close = !before_is_ws
+		} else if count == 1 {
+			// GFM single-tilde strikethrough (`~...~`) uses underscore-style intraword rules.
+			can_open = left_flanking && (!right_flanking || before_is_punct)
+			can_close = right_flanking && (!left_flanking || after_is_punct)
+		} else {
+			// Runs of 3+ tildes never open or close strikethrough per GFM §6.5.
+			can_open = false
+			can_close = false
+		}
 	} else {
 		can_open = left_flanking
 		can_close = right_flanking
@@ -723,9 +756,9 @@ process_emphasis :: proc(ip: ^Inline_Parser, stack_bottom: ^Delim_Entry) {
 		closer = closer.prev
 	}
 
-	// O(N) bottom pointers indexed by [delim_idx (*=0, _=1)][closer.orig_count % 3][closer.can_open ? 1 : 0].
-	openers_bottom: [2][3][2]^Delim_Entry
-	for c in 0 ..< 2 {
+	// O(N) bottom pointers indexed by [delim_idx (*=0, _=1, ~=2, ~~=3)][closer.orig_count % 3][closer.can_open ? 1 : 0].
+	openers_bottom: [4][3][2]^Delim_Entry
+	for c in 0 ..< 4 {
 		for m in 0 ..< 3 {
 			for o in 0 ..< 2 {
 				openers_bottom[c][m][o] = stack_bottom
@@ -739,7 +772,16 @@ process_emphasis :: proc(ip: ^Inline_Parser, stack_bottom: ^Delim_Entry) {
 			continue
 		}
 
-		c_idx := 0 if closer.delim_char == '*' else 1
+		c_idx: int
+		if closer.delim_char == '*' {
+			c_idx = 0
+		} else if closer.delim_char == '_' {
+			c_idx = 1
+		} else if closer.orig_count == 1 {
+			c_idx = 2
+		} else {
+			c_idx = 3
+		}
 		m_idx := int(closer.orig_count % 3)
 		o_idx := 1 if closer.can_open else 0
 		bottom := openers_bottom[c_idx][m_idx][o_idx]
@@ -749,14 +791,22 @@ process_emphasis :: proc(ip: ^Inline_Parser, stack_bottom: ^Delim_Entry) {
 		opener_found := false
 		for opener != nil && opener != stack_bottom && opener != bottom {
 			if opener.can_open && opener.delim_char == closer.delim_char {
-				// CommonMark Rule of 3:
-				odd_match :=
-					(closer.can_open || opener.can_close) &&
-					closer.orig_count % 3 != 0 &&
-					(opener.orig_count + closer.orig_count) % 3 == 0
-				if !odd_match {
-					opener_found = true
-					break
+				if closer.delim_char == '~' {
+					// GFM §6.5: strikethrough requires exact matching tilde run length (1 or 2).
+					if opener.orig_count == closer.orig_count {
+						opener_found = true
+						break
+					}
+				} else {
+					// CommonMark Rule of 3:
+					odd_match :=
+						(closer.can_open || opener.can_close) &&
+						closer.orig_count % 3 != 0 &&
+						(opener.orig_count + closer.orig_count) % 3 == 0
+					if !odd_match {
+						opener_found = true
+						break
+					}
 				}
 			}
 			opener = opener.prev
@@ -775,24 +825,33 @@ process_emphasis :: proc(ip: ^Inline_Parser, stack_bottom: ^Delim_Entry) {
 			continue
 		}
 
-		// Matched opener & closer! Determine Strong (2) vs Emphasis (1).
-		use_delims := u32(2) if (opener.count >= 2 && closer.count >= 2) else u32(1)
+		// Matched opener & closer! Determine Strong (2), Emphasis (1), or Strikethrough (1 or 2).
+		use_delims: u32
+		if closer.delim_char == '~' {
+			use_delims = closer.count
+		} else {
+			use_delims = u32(2) if (opener.count >= 2 && closer.count >= 2) else u32(1)
+		}
 		opener.count -= use_delims
 		closer.count -= use_delims
 
-		// Trim consumed delimiter bytes from opener's tail and closer's head.
+		// Trim consumed delimiter bytes from opener's tail and closer's head (clamped to valid host bounds).
 		opener_txt := opener.text_node
 		closer_txt := closer.text_node
-		opener_use_start := opener_txt.span.end - use_delims
-		closer_use_end := closer_txt.span.start + use_delims
+		max_host_end := ip.p.base_offset + u32(len(ip.p.src))
+		opener_use_start := opener_txt.span.end - use_delims if opener_txt.span.end >= opener_txt.span.start + use_delims else opener_txt.span.start
+		closer_use_end := min(closer_txt.span.start + use_delims, max_host_end)
+		if closer_use_end < opener_use_start {
+			closer_use_end = opener_use_start
+		}
 
 		opener_txt.text = opener_txt.text[:len(opener_txt.text) - int(use_delims)]
-		opener_txt.span.end -= use_delims
+		opener_txt.span.end = opener_use_start
 
 		closer_txt.text = closer_txt.text[int(use_delims):]
-		closer_txt.span.start += use_delims
+		closer_txt.span.start = min(closer_use_end, closer_txt.span.end)
 
-		// Materialize inner Inline_Items between opener.item and closer.item into Strong / Emphasis node.
+		// Materialize inner Inline_Items between opener.item and closer.item into Strikethrough / Strong / Emphasis node.
 		children := materialize_inline_list(ip, opener.item.next, closer.item)
 		if ip.p.oom_hit {
 			return
@@ -800,7 +859,23 @@ process_emphasis :: proc(ip: ^Inline_Parser, stack_bottom: ^Delim_Entry) {
 
 		emph_span := sp.from_bounds(opener_use_start, closer_use_end)
 		emph_node: Inline_Node
-		if use_delims == 2 {
+		if closer.delim_char == '~' {
+			stn, sterr := arena.alloc_clone(ip.p.a, Strikethrough{
+				header = Node_Header{
+					span = emph_span,
+					id   = parser_next_id(ip.p),
+					kind = .Strikethrough,
+					meta = u16(use_delims),
+				},
+				children   = children,
+				marker_len = u8(use_delims),
+			})
+			if sterr != nil {
+				parser_emit_oom(ip.p)
+				return
+			}
+			emph_node = stn
+		} else if use_delims == 2 {
 			sn, serr := arena.alloc_clone(ip.p.a, Strong{
 				header = Node_Header{
 					span = emph_span,
@@ -878,6 +953,55 @@ process_emphasis :: proc(ip: ^Inline_Parser, stack_bottom: ^Delim_Entry) {
 @(private = "file")
 parse_open_bracket :: proc(ip: ^Inline_Parser, is_image: bool) {
 	start := ip.pos
+
+	// Footnote reference `[^label]` when .Footnotes is enabled and a matching Footnote_Def exists.
+	if !is_image && (.Footnotes in ip.p.opts.dialects) && ip.p.fn_labels.count > 0 {
+		src := ip.src
+		n := len(src)
+		if start + 3 < n && src[start] == '[' && src[start + 1] == '^' {
+			lstart := start + 2
+			j := lstart
+			valid_fn := true
+			for j < n {
+				c := src[j]
+				if c == ']' {
+					break
+				}
+				if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '[' {
+					valid_fn = false
+					break
+				}
+				j += 1
+			}
+			if valid_fn && j > lstart && j < n && src[j] == ']' {
+				raw_lbl := src[lstart:j]
+				norm_lbl, norm_oom := normalize_footnote_label(ip.p.a, raw_lbl)
+				if norm_oom {
+					parser_emit_oom(ip.p)
+					return
+				}
+				if fnlabel_set_contains(&ip.p.fn_labels, norm_lbl) {
+					fn_ref, ferr := arena.alloc_clone(ip.p.a, Footnote_Ref{
+						header = Node_Header{
+							span = parser_span(ip.p, ip.base_local + u32(start), ip.base_local + u32(j + 1)),
+							id   = parser_next_id(ip.p),
+							kind = .Footnote_Ref,
+						},
+						label            = raw_lbl,
+						normalized_label = norm_lbl,
+					})
+					if ferr != nil {
+						parser_emit_oom(ip.p)
+						return
+					}
+					_ = append_inline_node(ip, fn_ref, is_raw = false)
+					ip.pos = j + 1
+					return
+				}
+			}
+		}
+	}
+
 	end := start + (2 if is_image else 1)
 	lit := "![" if is_image else "["
 
@@ -1030,11 +1154,28 @@ parse_close_bracket :: proc(ip: ^Inline_Parser) {
 					ref_label_raw = src[opener.content_start:close_pos]
 				}
 			} else if lbl_end, lbl_ok := scan_link_label_end(src, after_close); lbl_ok {
-				// Full reference: `[text][label]`
-				tried_full_or_collapsed = true
-				link_kind = .Full_Ref
-				ref_end_pos = lbl_end + 1
-				ref_label_raw = src[after_close + 1:lbl_end]
+				// If .Footnotes is enabled and `[label]` is a defined footnote `[^fn]` (not a link ref def),
+				// let the preceding `[text]` resolve as a shortcut reference link so `[^fn]` parses next!
+				is_following_footnote := false
+				if (.Footnotes in ip.p.opts.dialects) && ip.p.fn_labels.count > 0 &&
+					after_close + 2 < lbl_end && src[after_close + 1] == '^' {
+					fn_cand := src[after_close + 2:lbl_end]
+					fn_norm, fn_oom := normalize_footnote_label(ip.p.a, fn_cand)
+					if fn_oom {
+						parser_emit_oom(ip.p)
+						return
+					}
+					if fnlabel_set_contains(&ip.p.fn_labels, fn_norm) {
+						is_following_footnote = true
+					}
+				}
+				if !is_following_footnote {
+					// Full reference: `[text][label]`
+					tried_full_or_collapsed = true
+					link_kind = .Full_Ref
+					ref_end_pos = lbl_end + 1
+					ref_label_raw = src[after_close + 1:lbl_end]
+				}
 			}
 		}
 

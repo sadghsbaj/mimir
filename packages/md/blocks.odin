@@ -16,6 +16,7 @@ Text_Chunk :: struct {
 	text:         string,
 	src_start:    u32,
 	src_end:      u32,
+	lead_indent:  u16,
 	has_newline:  bool,
 	is_synthetic: bool,
 }
@@ -79,6 +80,15 @@ Block_Builder :: struct {
 
 	// Link_Ref_Def node (created when link ref defs are stripped from a paragraph).
 	link_def:           ^Link_Ref_Def,
+
+	// Phase 2 extension metadata (Frontmatter, Table, Block_Quote Alert, Footnote_Def).
+	frontmatter:        ^Frontmatter,
+	table_aligns:       []Table_Align,
+	alert_kind:         Alert_Kind,
+	fn_label:           string,
+	fn_norm_label:      string,
+	fn_label_start:     u32,
+	fn_label_end:       u32,
 }
 
 @(private)
@@ -96,6 +106,8 @@ Parser :: struct {
 	root:                    ^Block_Builder,
 	current:                 ^Block_Builder,
 	refmap:                  Link_Ref_Map,
+	fn_labels:               Footnote_Label_Set,
+	fnmap:                   Footnote_Map,
 	next_node_id:            u32,
 	line_num:                u32,
 
@@ -132,7 +144,10 @@ parser_next_id :: #force_inline proc "contextless" (p: ^Parser) -> Node_Id {
 
 @(private, require_results)
 parser_span :: #force_inline proc "contextless" (p: ^Parser, start, end: u32) -> sp.Span {
-	return sp.from_bounds(p.base_offset + start, p.base_offset + end)
+	max_local := u32(len(p.src))
+	s := min(start, max_local)
+	e := min(max(end, s), max_local)
+	return sp.from_bounds(p.base_offset + s, p.base_offset + e)
 }
 
 @(private)
@@ -410,6 +425,7 @@ block_add_line :: proc(
 		text         = text,
 		src_start    = u32(line_bytes_start),
 		src_end      = u32(cur.line_end),
+		lead_indent  = u16(min(max(cur.indent, 0), int(max(u16)))),
 		has_newline  = include_newline,
 		is_synthetic = is_synth || cur.has_crlf_or_cr,
 	})
@@ -522,6 +538,25 @@ parse_blocks :: proc(p: ^Parser, start_pos: int) {
 
 	pos := start_pos
 	n := len(p.src)
+
+	// Optional leading Frontmatter block (line 1 only, before any other blocks).
+	if .Frontmatter in p.opts.dialects {
+		if fm, fm_next, fm_ok := try_parse_frontmatter(p, pos); fm_ok {
+			fm_blk := alloc_block(p, .Frontmatter, u32(pos))
+			if fm_blk == nil {
+				return
+			}
+			fm_blk.open = false
+			fm_blk.end_offset = u32(fm_next)
+			fm_blk.frontmatter = fm
+			append_child_block(root, fm_blk)
+			pos = fm_next
+		}
+		if p.oom_hit {
+			return
+		}
+	}
+
 	for pos < n && !p.oom_hit {
 		p.line_num += 1
 		cur: Line_Cursor
@@ -629,8 +664,22 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 				all_matched = false
 			}
 
+		case .Table:
+			if cur.blank {
+				all_matched = false
+			}
+
+		case .Footnote_Def:
+			if cur.blank {
+				line_cursor_advance_next_nonspace(cur)
+			} else if cur.indent >= 4 {
+				line_cursor_advance_offset(cur, 4, true)
+			} else {
+				all_matched = false
+			}
+
 		case .Heading, .Thematic_Break, .Link_Ref_Def, .Document,
-			.Frontmatter, .Table, .Table_Row, .Table_Cell, .Footnote_Def,
+			.Frontmatter, .Table_Row, .Table_Cell,
 			.Invalid, .Text, .Soft_Break, .Hard_Break, .Code_Span, .Emphasis,
 			.Strong, .Link, .Image, .Autolink, .Html_Inline, .Strikethrough,
 			.Footnote_Ref, .Task_Marker:
@@ -772,12 +821,12 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 				}
 			}
 
-			// 2d. HTML Block (types 1–7; type 7 cannot interrupt a paragraph!)
+			// 2d. HTML Block (types 1–7; type 7 cannot interrupt a paragraph or table!)
 			if b == '<' {
-				if html_kind, ok := match_html_block_open(cur, can_interrupt_paragraph = (tip.kind != .Paragraph && !maybe_lazy)); ok {
+				if html_kind, ok := match_html_block_open(cur, can_interrupt_paragraph = (tip.kind != .Paragraph && tip.kind != .Table && !maybe_lazy)); ok {
 					// Wait: if maybe_lazy is true (old_tip is Paragraph) and unmatched is NOT closed,
 					// only types 1-6 can interrupt old_tip! Type 7 cannot interrupt old_tip.
-					if html_kind < 7 || (!maybe_lazy && tip.kind != .Paragraph) {
+					if html_kind < 7 || (!maybe_lazy && tip.kind != .Paragraph && tip.kind != .Table) {
 						if !unmatched_closed {
 							close_unmatched(p, old_tip, last_matched_container, u32(cur.line_start))
 							unmatched_closed = true
@@ -822,6 +871,72 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 					last_matched_container = parent
 					old_tip = parent
 					maybe_lazy = false
+				}
+			}
+
+			// 2e-bis. GFM Table Delimiter Row (only when .Tables enabled and tip is an open Paragraph)
+			if .Tables in p.opts.dialects && tip.kind == .Paragraph && (b == '|' || b == '-' || b == ':') {
+				if aligns, tbl_ok := match_table_delimiter_row(p, cur); tbl_ok {
+					if p.oom_hit {
+						return
+					}
+					if tip.lines_tail != nil {
+						hdr := tip.lines_tail
+						can_start_table := false
+						if tip.line_count == 1 {
+							can_start_table = true
+						} else if hdr.lead_indent <= 3 && len(hdr.text) > 0 && hdr.text[0] == '|' {
+							// Interrupt a multi-line paragraph only when the header line starts with '|'.
+							can_start_table = true
+						}
+
+						if can_start_table && count_table_row_cells(hdr.text) == len(aligns) {
+							if tip.line_count == 1 {
+								tip.kind = .Table
+								tip.table_aligns = aligns
+								tip.end_offset = u32(cur.next_line_start)
+								p.current = tip
+								set_last_line_blank_chain(tip, false)
+								return
+							}
+							// Split off hdr from the preceding paragraph lines.
+							prev_ch := tip.lines_head
+							for prev_ch != nil && prev_ch.next != hdr {
+								prev_ch = prev_ch.next
+							}
+							if prev_ch != nil {
+								prev_ch.next = nil
+								tip.lines_tail = prev_ch
+								tip.line_count -= 1
+								hdr_bytes := u32(len(hdr.text)) + (1 if hdr.has_newline else 0)
+								if tip.lines_total_bytes >= hdr_bytes {
+									tip.lines_total_bytes -= hdr_bytes
+								}
+								parent := tip.parent
+								finalize_block(p, tip, hdr.src_start)
+								if p.oom_hit {
+									return
+								}
+								tbl := add_child_block(p, parent, .Table, hdr.src_start)
+								if tbl == nil {
+									return
+								}
+								hdr.next = nil
+								tbl.lines_head = hdr
+								tbl.lines_tail = hdr
+								tbl.lines_total_bytes = u32(len(hdr.text))
+								tbl.line_count = 1
+								tbl.table_aligns = aligns
+								tbl.end_offset = u32(cur.next_line_start)
+								p.current = tbl
+								set_last_line_blank_chain(tbl, false)
+								return
+							}
+						}
+					}
+				}
+				if p.oom_hit {
+					return
 				}
 			}
 
@@ -890,10 +1005,60 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 				tip = item
 				continue
 			}
+
+			// 2g-bis. Footnote Definition (`[^label]: ...`) when .Footnotes enabled.
+			if .Footnotes in p.opts.dialects && b == '[' {
+				if lstart, lend, after_colon, fn_ok := match_footnote_def_open(cur); fn_ok {
+					if !unmatched_closed {
+						close_unmatched(p, old_tip, last_matched_container, u32(cur.line_start))
+						unmatched_closed = true
+					}
+					// Footnote definitions cannot nest directly inside another Footnote_Def.
+					if tip.kind == .Footnote_Def {
+						finalize_block(p, tip, u32(cur.line_start))
+						tip = tip.parent
+						p.current = tip
+					}
+					if block_depth(tip) >= p.max_depth {
+						emit_depth_limit(p, u32(cur.first_nonspace))
+						break
+					}
+
+					raw_label := cur.src[lstart:lend]
+					norm_label, norm_oom := normalize_footnote_label(p.a, raw_label)
+					if norm_oom {
+						parser_emit_oom(p)
+						return
+					}
+					if !fnlabel_set_insert(&p.fn_labels, p.a, norm_label, raw_label) {
+						parser_emit_oom(p)
+						return
+					}
+
+					// Advance cursor past `[^label]:` and any spaces/tabs immediately after ':'.
+					cur.offset = after_colon
+					cur.column = cur.first_nonspace_col + (after_colon - cur.first_nonspace)
+					cur.partially_consumed_tab = false
+					for cur.offset < cur.line_end && (cur.src[cur.offset] == ' ' || cur.src[cur.offset] == '\t') {
+						line_cursor_advance_offset(cur, 1, false)
+					}
+
+					fn := add_child_block(p, tip, .Footnote_Def, u32(cur.line_start))
+					if fn == nil {
+						return
+					}
+					fn.fn_label = raw_label
+					fn.fn_norm_label = norm_label
+					fn.fn_label_start = u32(lstart)
+					fn.fn_label_end = u32(lend)
+					tip = fn
+					continue
+				}
+			}
 		}
 
-		// 2h. Indented Code Block (4+ spaces when NOT interrupting a paragraph and not blank)
-		if indented && !cur.blank && tip.kind != .Paragraph && !maybe_lazy {
+		// 2h. Indented Code Block (4+ spaces when NOT interrupting a paragraph/table and not blank)
+		if indented && !cur.blank && tip.kind != .Paragraph && tip.kind != .Table && !maybe_lazy && old_tip.kind != .Table {
 			if !unmatched_closed {
 				close_unmatched(p, old_tip, last_matched_container, u32(cur.line_start))
 				unmatched_closed = true
@@ -979,7 +1144,12 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 		_ = block_add_line(p, tip, cur, include_newline = true)
 		set_last_line_blank_chain(tip, false)
 
-	case .Document, .Block_Quote, .List, .List_Item:
+	case .Table:
+		line_cursor_advance_next_nonspace(cur)
+		_ = block_add_line(p, tip, cur, include_newline = false)
+		set_last_line_blank_chain(tip, false)
+
+	case .Document, .Block_Quote, .List, .List_Item, .Footnote_Def:
 		// Open a new Paragraph!
 		line_cursor_advance_next_nonspace(cur)
 		para := add_child_block(p, tip, .Paragraph, u32(cur.offset))
@@ -990,8 +1160,8 @@ process_line :: proc(p: ^Parser, cur: ^Line_Cursor) {
 		p.current = para
 		set_last_line_blank_chain(para, false)
 
-	case .Heading, .Thematic_Break, .Link_Ref_Def, .Frontmatter, .Table, .Table_Row,
-		.Table_Cell, .Footnote_Def, .Invalid, .Text, .Soft_Break, .Hard_Break, .Code_Span,
+	case .Heading, .Thematic_Break, .Link_Ref_Def, .Frontmatter, .Table_Row,
+		.Table_Cell, .Invalid, .Text, .Soft_Break, .Hard_Break, .Code_Span,
 		.Emphasis, .Strong, .Link, .Image, .Autolink, .Html_Inline, .Strikethrough,
 		.Footnote_Ref, .Task_Marker:
 		// Never open at this point.
@@ -1034,10 +1204,12 @@ can_contain :: #force_inline proc "contextless" (parent_kind, child_kind: Node_K
 	switch parent_kind {
 	case .Document, .Block_Quote, .List_Item:
 		return child_kind != .List_Item
+	case .Footnote_Def:
+		return child_kind != .List_Item && child_kind != .Footnote_Def
 	case .List:
 		return child_kind == .List_Item
 	case .Paragraph, .Heading, .Code_Block, .Html_Block, .Thematic_Break, .Link_Ref_Def,
-		.Frontmatter, .Table, .Table_Row, .Table_Cell, .Footnote_Def,
+		.Frontmatter, .Table, .Table_Row, .Table_Cell,
 		.Invalid, .Text, .Soft_Break, .Hard_Break, .Code_Span, .Emphasis, .Strong,
 		.Link, .Image, .Autolink, .Html_Inline, .Strikethrough, .Footnote_Ref, .Task_Marker:
 		return false
@@ -1112,11 +1284,38 @@ finalize_block :: proc(p: ^Parser, b: ^Block_Builder, end_offset: u32) {
 
 	switch b.kind {
 	case .Paragraph:
+		// Check for GitHub Blockquote Alert marker on first line of a Block_Quote's first paragraph!
+		if .Blockquote_Alerts in p.opts.dialects &&
+			b.parent != nil &&
+			b.parent.kind == .Block_Quote &&
+			b.parent.first_child == b &&
+			b.parent.alert_kind == .None &&
+			b.lines_head != nil {
+			if ak, ak_ok := match_blockquote_alert(b.lines_head.text); ak_ok {
+				b.parent.alert_kind = ak
+				popped := b.lines_head
+				b.lines_head = popped.next
+				if b.lines_head == nil {
+					b.lines_tail = nil
+					b.lines_total_bytes = 0
+					b.line_count = 0
+				} else {
+					popped_bytes := u32(len(popped.text)) + (1 if popped.has_newline else 0)
+					if b.lines_total_bytes >= popped_bytes {
+						b.lines_total_bytes -= popped_bytes
+					}
+					if b.line_count > 0 {
+						b.line_count -= 1
+					}
+				}
+			}
+		}
+
 		// Strip any leading Link Reference Definitions from the paragraph!
 		if !strip_link_ref_defs_from_paragraph(p, b) {
 			return
 		}
-		// If paragraph is now empty (100% link reference definitions), unlink it from its parent!
+		// If paragraph is now empty (100% link reference definitions or alert tag only), unlink it from its parent!
 		if b.lines_head == nil || b.lines_total_bytes == 0 {
 			if b.parent != nil {
 				unlink_child_block(b.parent, b)
@@ -2170,11 +2369,12 @@ materialize_document :: proc(p: ^Parser) -> ^Document {
 			id   = parser_next_id(p),
 			kind = .Document,
 		},
-		blocks     = blocks,
-		link_defs  = p.refmap.defs,
-		source_id  = p.source_id,
-		has_errors = p.has_errors,
-		oom_hit    = p.oom_hit,
+		blocks        = blocks,
+		link_defs     = p.refmap.defs,
+		footnote_defs = p.fnmap.defs,
+		source_id     = p.source_id,
+		has_errors    = p.has_errors,
+		oom_hit       = p.oom_hit,
 	})
 	if err != nil {
 		parser_emit_oom(p)
@@ -2219,8 +2419,10 @@ materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
 				span = span,
 				id   = parser_next_id(p),
 				kind = .Block_Quote,
+				meta = u16(b.alert_kind),
 			},
-			blocks = children,
+			blocks     = children,
+			alert_kind = b.alert_kind,
 		})
 		if err != nil {
 			parser_emit_oom(p)
@@ -2239,14 +2441,16 @@ materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
 			if ch.kind != .List_Item {
 				continue
 			}
-			item_blocks := materialize_children(p, ch)
+			item_blocks, task_state := materialize_list_item_children(p, ch)
 			item_node, err := arena.alloc_clone(p.a, List_Item{
 				header = Node_Header{
 					span = parser_span(p, ch.start_offset, ch.end_offset),
 					id   = parser_next_id(p),
 					kind = .List_Item,
+					meta = u16(task_state),
 				},
-				blocks = item_blocks,
+				blocks     = item_blocks,
+				task_state = task_state,
 			})
 			if err != nil {
 				parser_emit_oom(p)
@@ -2467,12 +2671,168 @@ materialize_block :: proc(p: ^Parser, b: ^Block_Builder) -> Block_Node {
 	case .Link_Ref_Def:
 		return b.link_def
 
-	case .Document, .List_Item, .Frontmatter, .Table, .Table_Row, .Table_Cell, .Footnote_Def,
+	case .Frontmatter:
+		return b.frontmatter
+
+	case .Table:
+		return materialize_table(p, b)
+
+	case .Footnote_Def:
+		children := materialize_children(p, b)
+		node, err := arena.alloc_clone(p.a, Footnote_Def{
+			header = Node_Header{
+				span = span,
+				id   = parser_next_id(p),
+				kind = .Footnote_Def,
+			},
+			label_span       = parser_span(p, b.fn_label_start, b.fn_label_end),
+			label            = b.fn_label,
+			normalized_label = b.fn_norm_label,
+			blocks           = children,
+		})
+		if err != nil {
+			parser_emit_oom(p)
+			return nil
+		}
+		if !fnmap_insert(&p.fnmap, p.a, node) {
+			parser_emit_oom(p)
+			return nil
+		}
+		return node
+
+	case .Document, .List_Item, .Table_Row, .Table_Cell,
 		.Invalid, .Text, .Soft_Break, .Hard_Break, .Code_Span, .Emphasis, .Strong,
 		.Link, .Image, .Autolink, .Html_Inline, .Strikethrough, .Footnote_Ref, .Task_Marker:
 		return nil
 	}
 	return nil
+}
+
+// Materialize children of a List_Item, extracting a GFM Task_Marker from the first Paragraph if .Task_Lists is enabled.
+@(private = "file", require_results)
+materialize_list_item_children :: proc(
+	p: ^Parser,
+	item: ^Block_Builder,
+) -> (
+	blocks: []Block_Node,
+	task_state: Task_State,
+) {
+	if p.oom_hit || item == nil || item.child_count == 0 {
+		return nil, .None
+	}
+	if !(.Task_Lists in p.opts.dialects) {
+		return materialize_children(p, item), .None
+	}
+
+	nodes, err := arena.alloc_slice(p.a, Block_Node, int(item.child_count))
+	if err != nil {
+		parser_emit_oom(p)
+		return nil, .None
+	}
+
+	idx := 0
+	checked_first_para := false
+	for ch := item.first_child; ch != nil && !p.oom_hit; ch = ch.next_sibling {
+		// Task list marker is only valid at the start of the first non-Link_Ref_Def child if it is a Paragraph.
+		if !checked_first_para && ch.kind != .Link_Ref_Def {
+			checked_first_para = true
+			if ch.kind == .Paragraph {
+				pnode, ts := materialize_task_paragraph(p, ch)
+				if p.oom_hit {
+					return nil, .None
+				}
+				if pnode != nil {
+					task_state = ts
+					nodes[idx] = pnode
+					idx += 1
+					continue
+				}
+			}
+		}
+		bn := materialize_block(p, ch)
+		if bn != nil {
+			nodes[idx] = bn
+			idx += 1
+		}
+	}
+	return nodes[:idx], task_state
+}
+
+@(private = "file", require_results)
+materialize_task_paragraph :: proc(
+	p: ^Parser,
+	b: ^Block_Builder,
+) -> (
+	node: ^Paragraph,
+	state: Task_State,
+) {
+	raw := join_paragraph_lines_raw(p, b)
+	if p.oom_hit {
+		return nil, .None
+	}
+	trimmed := trim_trailing_spaces_tabs(raw)
+	content_local_start := b.lines_head.src_start if b.lines_head != nil else b.start_offset
+
+	ts, marker_end, rest_start, ok := extract_task_list_prefix(trimmed)
+	if !ok {
+		inlines := parse_inlines(p, trimmed, content_local_start)
+		pnode, perr := arena.alloc_clone(p.a, Paragraph{
+			header = Node_Header{
+				span = parser_span(p, b.start_offset, b.end_offset),
+				id   = parser_next_id(p),
+				kind = .Paragraph,
+			},
+			inlines = inlines,
+		})
+		if perr != nil {
+			parser_emit_oom(p)
+			return nil, .None
+		}
+		return pnode, .None
+	}
+
+	marker, merr := arena.alloc_clone(p.a, Task_Marker{
+		header = Node_Header{
+			span = parser_span(p, content_local_start, content_local_start + u32(marker_end)),
+			id   = parser_next_id(p),
+			kind = .Task_Marker,
+			meta = u16(ts),
+		},
+		checked = ts == .Checked,
+	})
+	if merr != nil {
+		parser_emit_oom(p)
+		return nil, .None
+	}
+
+	rest_inlines := parse_inlines(p, trimmed[rest_start:], content_local_start + u32(rest_start))
+	if p.oom_hit {
+		return nil, .None
+	}
+
+	combined, cerr := arena.alloc_slice(p.a, Inline_Node, 1 + len(rest_inlines))
+	if cerr != nil {
+		parser_emit_oom(p)
+		return nil, .None
+	}
+	combined[0] = marker
+	if len(rest_inlines) > 0 {
+		copy(combined[1:], rest_inlines)
+	}
+
+	pnode, perr := arena.alloc_clone(p.a, Paragraph{
+		header = Node_Header{
+			span = parser_span(p, b.start_offset, b.end_offset),
+			id   = parser_next_id(p),
+			kind = .Paragraph,
+		},
+		inlines = combined,
+	})
+	if perr != nil {
+		parser_emit_oom(p)
+		return nil, .None
+	}
+	return pnode, ts
 }
 
 @(private = "file", require_results)

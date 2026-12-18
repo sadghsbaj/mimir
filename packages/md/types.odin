@@ -16,6 +16,8 @@ DIAG_M_MD_UNDEFINED_LINK_REF   :: diag.Diag_Code(7504)
 DIAG_M_MD_FILE_TOO_LARGE       :: diag.Diag_Code(7505)
 DIAG_M_MD_INVALID_UTF8         :: diag.Diag_Code(7506)
 DIAG_M_MD_LINK_PAREN_DEPTH     :: diag.Diag_Code(7507)
+DIAG_M_MD_UNCLOSED_FRONTMATTER :: diag.Diag_Code(7508)
+DIAG_M_MD_INVALID_FRONTMATTER  :: diag.Diag_Code(7509)
 
 // Return true iff code lies within the Markdown diagnostic code bucket (M7500..=M7699).
 @(require_results)
@@ -45,6 +47,26 @@ Dialect_Flag :: enum u8 {
 
 Dialect_Flags :: bit_set[Dialect_Flag; u16]
 
+// Standard dialect preset bitsets.
+DIALECTS_COMMONMARK :: Dialect_Flags{}
+DIALECTS_GFM :: Dialect_Flags{
+	.Tables,
+	.Task_Lists,
+	.Strikethrough,
+	.Autolinks,
+	.Footnotes,
+	.Blockquote_Alerts,
+}
+DIALECTS_DOCS :: Dialect_Flags{
+	.Tables,
+	.Task_Lists,
+	.Strikethrough,
+	.Autolinks,
+	.Footnotes,
+	.Frontmatter,
+	.Blockquote_Alerts,
+}
+
 // Configuration for Markdown parsing; zero value `{}` selects pure CommonMark 0.31.2 with default limits.
 Parse_Options :: struct {
 	dialects:                Dialect_Flags,
@@ -52,6 +74,19 @@ Parse_Options :: struct {
 	max_link_paren_depth:    u32,
 	max_ref_expansion_bytes: u32,
 	strict_diagnostics:      bool,
+}
+
+// Preset Parse_Options configurations for CommonMark, GFM, and documentation pipelines (GFM + Frontmatter).
+MD_OPTIONS_COMMONMARK :: Parse_Options{
+	dialects = DIALECTS_COMMONMARK,
+}
+
+MD_OPTIONS_GFM :: Parse_Options{
+	dialects = DIALECTS_GFM,
+}
+
+MD_OPTIONS_DOCS :: Parse_Options{
+	dialects = DIALECTS_DOCS,
 }
 
 // Complete output of parsing a Markdown document.
@@ -224,17 +259,31 @@ Table_Align :: enum u8 {
 	Right  = 3,
 }
 
+Frontmatter_Format :: enum u8 {
+	YAML = 0,
+	TOML = 1,
+}
+
+Frontmatter_Entry :: struct {
+	key:        string,
+	key_span:   sp.Span,
+	value:      string,
+	value_span: sp.Span,
+	span:       sp.Span,
+}
+
 // =============================================================================
 // Concrete Arena-Only Block AST Nodes (Zero Heap Containers)
 // =============================================================================
 
 Document :: struct {
-	using header: Node_Header,
-	blocks:       []Block_Node,
-	link_defs:    []^Link_Ref_Def,
-	source_id:    sp.Source_Id,
-	has_errors:   bool,
-	oom_hit:      bool,
+	using header:  Node_Header,
+	blocks:        []Block_Node,
+	link_defs:     []^Link_Ref_Def,
+	footnote_defs: []^Footnote_Def,
+	source_id:     sp.Source_Id,
+	has_errors:    bool,
+	oom_hit:       bool,
 }
 
 Heading :: struct {
@@ -307,12 +356,15 @@ Link_Ref_Def :: struct {
 	title:            string,
 }
 
-// Phase 2 forward-ready block structs.
+// Phase 2 block structs.
 Frontmatter :: struct {
 	using header: Node_Header,
+	body_span:    sp.Span,
 	raw:          string,
 	delimiter:    string,
-	format:       u8,
+	entries:      []Frontmatter_Entry,
+	format:       Frontmatter_Format,
+	unclosed:     bool,
 }
 
 Table :: struct {
@@ -335,9 +387,11 @@ Table_Cell :: struct {
 }
 
 Footnote_Def :: struct {
-	using header: Node_Header,
-	label:        string,
-	blocks:       []Block_Node,
+	using header:     Node_Header,
+	label_span:       sp.Span,
+	label:            string,
+	normalized_label: string,
+	blocks:           []Block_Node,
 }
 
 // =============================================================================
@@ -410,15 +464,17 @@ Html_Inline :: struct {
 	raw:          string,
 }
 
-// Phase 2 forward-ready inline structs.
+// Phase 2 inline structs.
 Strikethrough :: struct {
 	using header: Node_Header,
 	children:     []Inline_Node,
+	marker_len:   u8,
 }
 
 Footnote_Ref :: struct {
-	using header: Node_Header,
-	label:        string,
+	using header:     Node_Header,
+	label:            string,
+	normalized_label: string,
 }
 
 Task_Marker :: struct {
