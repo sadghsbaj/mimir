@@ -13,6 +13,7 @@ import sp "mimir:span"
 import css_ast "mimir_css:ast"
 import css_parser "mimir_css:parser"
 import css_syntax "mimir_css:syntax"
+import css_values "mimir_css:values"
 
 // =============================================================================
 // Test Helpers
@@ -613,6 +614,140 @@ test_at_property_custom_validator_hook :: proc(t: ^testing.T) {
 	if len(r.bag.items) == 1 {
 		testing.expect_value(t, r.bag.items[0].code, css_syntax.DIAG_C_INVALID_AT_PROPERTY)
 	}
+
+	// Also verify custom validator can override default mimir_css:values rejection (accepting custom syntax/value).
+	override_accept :: proc(
+		syntax_raw: string,
+		initial_values: []css_ast.Component_Value,
+		sf: ^source.Source_File,
+		user_data: rawptr,
+	) -> (
+		bool,
+		bool,
+	) {
+		_ = syntax_raw
+		_ = initial_values
+		_ = sf
+		_ = user_data
+		return true, true
+	}
+
+	r_ok: _Test_Run
+	_run_css(
+		t,
+		&r_ok,
+		css,
+		sem_opts = {
+			check_diagnostics         = true,
+			property_syntax_validator = override_accept,
+		},
+	)
+	defer _destroy_run(&r_ok)
+
+	at_id, ok_acc := lookup_at_property(r_ok.sem_res.sem, "--custom-hooked")
+	testing.expect(t, ok_acc, "custom validator override accepting @property must register it")
+	_, has_ps := at_property_syntax(r_ok.sem_res.sem, at_id)
+	testing.expect(t, !has_ps, "custom validator override does not populate mimir_css:values parsed_syntax")
+	testing.expect_value(t, len(r_ok.bag.items), 0)
+}
+
+@(test)
+test_at_property_values_integration :: proc(t: ^testing.T) {
+	css := `
+@property --c {
+	syntax: "<color>";
+	inherits: false;
+	initial-value: oklch(65% 0.15 240);
+}
+@property --bad-c {
+	syntax: "<color>";
+	inherits: false;
+	initial-value: 12px;
+}
+@property --bad-var {
+	syntax: "<length>";
+	inherits: true;
+	initial-value: var(--other);
+}
+@property --list {
+	syntax: "<length-percentage>+";
+	inherits: false;
+	initial-value: 10px 50%;
+}
+@property --bad-syntax {
+	syntax: "* | <color>";
+	inherits: false;
+}
+@property --univ-var {
+	syntax: "*";
+	inherits: false;
+	initial-value: var(--other);
+}
+@property --univ-ok {
+	syntax: "*";
+	inherits: true;
+}
+`
+	r: _Test_Run
+	_run_css(t, &r, css, sem_opts = {check_diagnostics = true})
+	defer _destroy_run(&r)
+	sem := r.sem_res.sem
+
+	testing.expect_value(t, len(sem.at_properties), 7)
+
+	// Valid: --c (oklch color)
+	c_id, ok_c := lookup_at_property(sem, "--c")
+	testing.expect(t, ok_c, "--c with oklch(65% 0.15 240) must be valid")
+	if ok_c {
+		ps, ps_ok := at_property_syntax(sem, c_id)
+		testing.expect(t, ps_ok && !ps.is_universal, "--c must store parsed non-universal syntax")
+		testing.expect_value(t, len(ps.components), 1)
+		if len(ps.components) == 1 {
+			testing.expect_value(t, ps.components[0].kind, css_values.Syntax_Component_Kind.Color)
+			testing.expect_value(t, ps.components[0].multiplier, css_values.Syntax_Multiplier.Single)
+		}
+	}
+
+	// Valid: --list (<length-percentage>+ with `10px 50%`)
+	list_id, ok_list := lookup_at_property(sem, "--list")
+	testing.expect(t, ok_list, "--list with <length-percentage>+ and '10px 50%' must be valid")
+	if ok_list {
+		ps, ps_ok := at_property_syntax(sem, list_id)
+		testing.expect(t, ps_ok && !ps.is_universal, "--list must store parsed non-universal syntax")
+		testing.expect_value(t, len(ps.components), 1)
+		if len(ps.components) == 1 {
+			testing.expect_value(t, ps.components[0].kind, css_values.Syntax_Component_Kind.Length_Percentage)
+			testing.expect_value(t, ps.components[0].multiplier, css_values.Syntax_Multiplier.Space_List)
+		}
+	}
+
+	// Valid: --univ-ok ("*" without initial-value)
+	univ_id, ok_univ := lookup_at_property(sem, "--univ-ok")
+	testing.expect(t, ok_univ, "--univ-ok with syntax '*' must be valid")
+	if ok_univ {
+		ps, ps_ok := at_property_syntax(sem, univ_id)
+		testing.expect(t, ps_ok && ps.is_universal, "--univ-ok must store universal parsed syntax")
+	}
+
+	// Invalid entries must NOT register in last_valid_at_property
+	_, ok_bad_c := lookup_at_property(sem, "--bad-c")
+	_, ok_bad_var := lookup_at_property(sem, "--bad-var")
+	_, ok_bad_syn := lookup_at_property(sem, "--bad-syntax")
+	_, ok_univ_var := lookup_at_property(sem, "--univ-var")
+	testing.expect(t, !ok_bad_c, "--bad-c (12px for <color>) must be invalid")
+	testing.expect(t, !ok_bad_var, "--bad-var (var() in initial-value) must be invalid")
+	testing.expect(t, !ok_bad_syn, "--bad-syntax ('* | <color>') must be invalid")
+	testing.expect(t, !ok_univ_var, "--univ-var (var() in universal initial-value) must be invalid")
+
+	// Exactly 4 DIAG_C_INVALID_AT_PROPERTY diagnostics emitted
+	invalid_count := 0
+	for d in r.bag.items {
+		if d.code == css_syntax.DIAG_C_INVALID_AT_PROPERTY {
+			invalid_count += 1
+		}
+	}
+	testing.expect_value(t, invalid_count, 4)
+	testing.expect_value(t, len(r.bag.items), 4)
 }
 
 @(test)

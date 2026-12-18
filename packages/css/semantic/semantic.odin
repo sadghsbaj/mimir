@@ -10,6 +10,7 @@ import sp "mimir:span"
 import "mimir:str"
 import css_ast "mimir_css:ast"
 import css_syntax "mimir_css:syntax"
+import css_values "mimir_css:values"
 
 // Semantic rule classification for CSS style rules, conditional/grouping at-rules, and `@function`.
 Rule_Kind :: enum u8 {
@@ -52,7 +53,7 @@ Rule_Span_Entry :: struct {
 }
 
 // Configuration for `css_semantic.analyze`. Zero value `{}` provides safe defaults:
-// max_expanded_selectors_per_rule = 64, diagnostics off, closed custom-property universe, built-in `@property` validator.
+// max_expanded_selectors_per_rule = 64, diagnostics off, closed custom-property universe, `mimir_css:values` `@property` validator.
 Css_Semantic_Options :: struct {
 	synthetic_custom_properties:     []Synthetic_Custom_Property,
 	custom_properties_open:          bool,
@@ -131,7 +132,7 @@ analyze :: proc(
 	}
 
 	b: _Semantic_Builder
-	if !_builder_init(&b, sem, sheet, sf, bag, opts, alloc) {
+	if !_builder_init(&b, a, sem, sheet, sf, bag, opts, alloc) {
 		return Semantic_Result{
 			sem        = sem,
 			has_errors = true,
@@ -336,6 +337,25 @@ lookup_at_property :: proc(
 		return css_syntax.AT_PROPERTY_ID_NONE, false
 	}
 	return id, true
+}
+
+// Return the parsed `Property_Syntax` for an `@property` entry, or `({}, false)` if invalid or overridden.
+@(require_results)
+at_property_syntax :: #force_inline proc "contextless" (
+	sem: ^Semantic_Model,
+	id: css_syntax.At_Property_Id,
+) -> (
+	css_values.Property_Syntax,
+	bool,
+) {
+	if sem == nil || css_syntax.at_property_id_is_none(id) || int(id) >= len(sem.at_properties) {
+		return {}, false
+	}
+	entry := sem.at_properties[id]
+	if !entry.has_parsed_syntax {
+		return {}, false
+	}
+	return entry.parsed_syntax, true
 }
 
 // Look up a named cascade `@layer` by its full dotted name (e.g., `"a.b.c"`).

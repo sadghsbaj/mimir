@@ -6,10 +6,10 @@ import sp "mimir:span"
 import "mimir:str"
 import css_ast "mimir_css:ast"
 import css_syntax "mimir_css:syntax"
+import css_values "mimir_css:values"
 
-// Optional callback hook enabling downstream or sibling value-grammar packages
-// (e.g., `mimir_css:values`) to perform full CSS Properties & Values API L1 syntax parsing
-// and `initial-value` type validation without introducing a circular package dependency.
+// Optional override callback for `@property` `syntax` and `initial-value` validation.
+// When nil, `mimir_css:values` (`parse_property_syntax` + `validate_property_value`) is used by default.
 Property_Syntax_Validator :: proc(
 	syntax_raw: string,
 	initial_values: []css_ast.Component_Value,
@@ -46,9 +46,11 @@ At_Property_Entry :: struct {
 	span:               sp.Span,
 	name:               string,
 	syntax_raw:         string,
+	parsed_syntax:      css_values.Property_Syntax,
 	inherits_val:       string,
 	initial_value_span: sp.Span,
 	has_syntax:         bool,
+	has_parsed_syntax:  bool,
 	has_inherits:       bool,
 	has_initial_value:  bool,
 	is_valid:           bool,
@@ -317,8 +319,8 @@ _register_at_property :: proc(b: ^_Semantic_Builder, rule: ^css_ast.Property_Rul
 		}
 	}
 
-	is_universal := syntax_str_ok && _trim_ascii_ws(syntax_raw) == "*"
-
+	parsed_syntax: css_values.Property_Syntax
+	has_parsed_syntax := false
 	syntax_valid := false
 	initial_valid := false
 	if b.opts.property_syntax_validator != nil {
@@ -330,12 +332,19 @@ _register_at_property :: proc(b: ^_Semantic_Builder, rule: ^css_ast.Property_Rul
 				b.opts.property_syntax_user_data,
 			)
 		}
-	} else {
-		syntax_valid = has_syntax && syntax_str_ok && _validate_property_syntax_raw(syntax_raw)
-		if is_universal {
-			initial_valid = true
-		} else {
-			initial_valid = has_initial && _validate_initial_value_basic(initial_values, b.sf)
+	} else if has_syntax && syntax_str_ok {
+		parsed_syntax, syntax_valid = css_values.parse_property_syntax(b.a, syntax_raw)
+		if syntax_valid {
+			has_parsed_syntax = true
+			if parsed_syntax.is_universal {
+				if has_initial {
+					initial_valid = css_values.validate_property_value(parsed_syntax, initial_values, b.sf)
+				} else {
+					initial_valid = true
+				}
+			} else {
+				initial_valid = has_initial && css_values.validate_property_value(parsed_syntax, initial_values, b.sf)
+			}
 		}
 	}
 
@@ -350,9 +359,11 @@ _register_at_property :: proc(b: ^_Semantic_Builder, rule: ^css_ast.Property_Rul
 			span               = rule.span,
 			name               = rule.name,
 			syntax_raw         = syntax_raw,
+			parsed_syntax      = parsed_syntax,
 			inherits_val       = inherits_val,
 			initial_value_span = initial_span,
 			has_syntax         = has_syntax,
+			has_parsed_syntax  = has_parsed_syntax,
 			has_inherits       = has_inherits,
 			has_initial_value  = has_initial,
 			is_valid           = is_valid,
@@ -591,182 +602,4 @@ _resolve_all_var_refs :: proc(b: ^_Semantic_Builder) {
 			)
 		}
 	}
-}
-
-// =============================================================================
-// Built-in `@property` Syntax & Initial-Value Validation Helpers
-// =============================================================================
-
-@(private = "file", require_results)
-_is_ascii_ws :: #force_inline proc "contextless" (c: u8) -> bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
-}
-
-@(private = "file", require_results)
-_trim_ascii_ws :: proc "contextless" (s: string) -> string {
-	lo := 0
-	hi := len(s)
-	for lo < hi && _is_ascii_ws(s[lo]) {
-		lo += 1
-	}
-	for hi > lo && _is_ascii_ws(s[hi - 1]) {
-		hi -= 1
-	}
-	return s[lo:hi]
-}
-
-@(private = "file", require_results)
-_validate_property_syntax_raw :: proc "contextless" (raw: string) -> bool {
-	trimmed := _trim_ascii_ws(raw)
-	if len(trimmed) == 0 {
-		return false
-	}
-	if trimmed == "*" {
-		return true
-	}
-
-	// Split by top-level `|` combinator; every branch must be a valid `<type>` or custom-ident
-	// with optional `+` or `#` multiplier.
-	start := 0
-	for i := 0; i <= len(trimmed); i += 1 {
-		if i == len(trimmed) || trimmed[i] == '|' {
-			branch := _trim_ascii_ws(trimmed[start:i])
-			if !_validate_syntax_component(branch) {
-				return false
-			}
-			start = i + 1
-		}
-	}
-	return true
-}
-
-@(private = "file", require_results)
-_validate_syntax_component :: proc "contextless" (comp: string) -> bool {
-	if len(comp) == 0 {
-		return false
-	}
-	body := comp
-	has_mult := false
-	last := body[len(body) - 1]
-	if last == '+' || last == '#' {
-		has_mult = true
-		body = body[:len(body) - 1]
-		if len(body) == 0 {
-			return false
-		}
-	}
-
-	if body[0] == '<' {
-		if len(body) < 3 || body[len(body) - 1] != '>' {
-			return false
-		}
-		type_name := body[1:len(body) - 1]
-		if css_syntax.ascii_ieq(type_name, "transform-list") {
-			// Per CSS Properties & Values L1: `<transform-list>` cannot take `+` or `#`.
-			return !has_mult
-		}
-		return _is_supported_syntax_type_name(type_name)
-	}
-
-	// Bare custom-ident keyword branch (e.g., `auto | <length>`).
-	return _is_valid_syntax_custom_ident(body)
-}
-
-@(private = "file", require_results)
-_is_supported_syntax_type_name :: proc "contextless" (name: string) -> bool {
-	return css_syntax.ascii_ieq(name, "length") ||
-		css_syntax.ascii_ieq(name, "number") ||
-		css_syntax.ascii_ieq(name, "percentage") ||
-		css_syntax.ascii_ieq(name, "length-percentage") ||
-		css_syntax.ascii_ieq(name, "color") ||
-		css_syntax.ascii_ieq(name, "image") ||
-		css_syntax.ascii_ieq(name, "url") ||
-		css_syntax.ascii_ieq(name, "integer") ||
-		css_syntax.ascii_ieq(name, "angle") ||
-		css_syntax.ascii_ieq(name, "time") ||
-		css_syntax.ascii_ieq(name, "resolution") ||
-		css_syntax.ascii_ieq(name, "transform-function") ||
-		css_syntax.ascii_ieq(name, "custom-ident") ||
-		css_syntax.ascii_ieq(name, "string")
-}
-
-@(private = "file", require_results)
-_is_valid_syntax_custom_ident :: proc "contextless" (s: string) -> bool {
-	if len(s) == 0 {
-		return false
-	}
-	if len(s) >= 2 && s[0] == '-' && s[1] == '-' {
-		return false
-	}
-	if s[0] >= '0' && s[0] <= '9' {
-		return false
-	}
-	if css_syntax.lookup_css_wide_keyword(s) != .None || css_syntax.ascii_ieq(s, "default") {
-		return false
-	}
-	for i in 0 ..< len(s) {
-		c := s[i]
-		if _is_ascii_ws(c) || c == '<' || c == '>' || c == '|' || c == '+' || c == '#' || c == '*' {
-			return false
-		}
-	}
-	return true
-}
-
-@(private = "file", require_results)
-_validate_initial_value_basic :: proc "contextless" (
-	values: []css_ast.Component_Value,
-	sf: ^source.Source_File,
-) -> bool {
-	if len(values) == 0 {
-		return false
-	}
-	if len(values) == 1 && values[0].kind == .Ident {
-		kw := _cv_ident_text(sf, values[0])
-		if css_syntax.lookup_css_wide_keyword(kw) != .None {
-			return false
-		}
-	}
-	return !_values_contain_var(values, 0)
-}
-
-@(private = "file", require_results)
-_values_contain_var :: proc "contextless" (values: []css_ast.Component_Value, depth: int) -> bool {
-	if depth >= MAX_VALUE_SCAN_DEPTH {
-		return false
-	}
-	for cv in values {
-		#partial switch cv.kind {
-		case .Function:
-			if cv.payload.func != nil {
-				if css_syntax.ascii_ieq(cv.payload.func.name, "var") {
-					return true
-				}
-				if _values_contain_var(cv.payload.func.args, depth + 1) {
-					return true
-				}
-			}
-		case .Simple_Block:
-			if cv.payload.block != nil && _values_contain_var(cv.payload.block.values, depth + 1) {
-				return true
-			}
-		case .If_Function:
-			if cv.payload.if_fn != nil {
-				for br in cv.payload.if_fn.branches {
-					if _values_contain_var(br.test_values, depth + 1) ||
-					   _values_contain_var(br.result_values, depth + 1) {
-						return true
-					}
-				}
-			}
-		case .Attr_Function:
-			if cv.payload.attr_fn != nil {
-				if _values_contain_var(cv.payload.attr_fn.type_values, depth + 1) ||
-				   _values_contain_var(cv.payload.attr_fn.fallback, depth + 1) {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }

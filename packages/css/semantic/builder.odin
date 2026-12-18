@@ -3,6 +3,7 @@
 package css_semantic
 
 import "core:mem"
+import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
@@ -11,6 +12,7 @@ import css_ast "mimir_css:ast"
 import css_syntax "mimir_css:syntax"
 
 _Semantic_Builder :: struct {
+	a:                 ^arena.Arena,
 	sem:               ^Semantic_Model,
 	sf:                ^source.Source_File,
 	bag:               ^diag.Diag_Bag,
@@ -33,6 +35,7 @@ _Semantic_Builder :: struct {
 @(require_results)
 _builder_init :: proc(
 	b: ^_Semantic_Builder,
+	a: ^arena.Arena,
 	sem: ^Semantic_Model,
 	sheet: ^css_ast.Stylesheet,
 	sf: ^source.Source_File,
@@ -41,6 +44,7 @@ _builder_init :: proc(
 	alloc: mem.Allocator,
 ) -> bool {
 	b^ = _Semantic_Builder{
+		a                = a,
 		sem              = sem,
 		sf               = sf,
 		bag              = bag,
