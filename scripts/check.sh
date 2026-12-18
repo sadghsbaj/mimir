@@ -19,13 +19,13 @@ if [[ "${#dirs[@]}" -eq 1 ]]; then
 	echo "[check] ${dirs[0]}"
 	"$ODIN" check "${dirs[0]}" \
 		-no-entry-point \
-		"$MIMIR_COLLECTION" \
+		"${MIMIR_COLLECTIONS_ARRAY[@]}" \
 		"${STRICT_VET_FLAGS_ARRAY[@]}"
 else
 	echo "[check] workspace (${#dirs[@]} packages): ${dirs[*]}"
 	"$ODIN" check "${dirs[@]}" \
 		-workspace \
 		-no-entry-point \
-		"$MIMIR_COLLECTION" \
+		"${MIMIR_COLLECTIONS_ARRAY[@]}" \
 		"${STRICT_VET_FLAGS_ARRAY[@]}"
 fi

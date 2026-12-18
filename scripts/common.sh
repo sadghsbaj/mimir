@@ -20,9 +20,12 @@ fi
 export ODIN
 
 export MIMIR_CORE_DIR="packages/core"
+export MIMIR_CSS_DIR="packages/css"
 export MIMIR_COLLECTION="-collection:mimir=packages/core"
+export MIMIR_COLLECTIONS="-collection:mimir=packages/core -collection:mimir_css=packages/css"
 export STRICT_VET_FLAGS="-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors"
 
+read -r -a MIMIR_COLLECTIONS_ARRAY <<< "$MIMIR_COLLECTIONS"
 read -r -a STRICT_VET_FLAGS_ARRAY <<< "$STRICT_VET_FLAGS"
 
 _normalize_pkg_dir() {
@@ -97,9 +100,16 @@ discover_bench_dirs() {
 			echo "error: benchmark directory '$target' does not exist" >&2
 			return 1
 		fi
-		if [[ -n "$(find "$target" -maxdepth 1 -type f -name '*.odin' -print -quit)" ]]; then
-			printf '%s\n' "$target"
+		if [[ -z "$(find "$target" -maxdepth 1 -type f -name '*.odin' -print -quit)" ]]; then
+			# Allow targeting a nested benchmark group like PKG=css or PKG=bench/css
+			local subdirs
+			subdirs="$(find "$target" -type f -name '*.odin' -exec dirname {} + | LC_ALL=C sort -u)"
+			if [[ -n "$subdirs" ]]; then
+				printf '%s\n' "$subdirs"
+			fi
+			return 0
 		fi
+		printf '%s\n' "$target"
 		return 0
 	fi
 

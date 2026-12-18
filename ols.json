@@ -4,6 +4,10 @@
 		{
 			"name": "mimir",
 			"path": "packages/core"
+		},
+		{
+			"name": "mimir_css",
+			"path": "packages/css"
 		}
 	],
 	"enable_checker_on_change": true,

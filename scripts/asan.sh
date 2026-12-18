@@ -22,7 +22,7 @@ mapfile -t dirs <<< "$raw_dirs"
 for dir in "${dirs[@]}"; do
 	echo "[asan] $dir"
 	"$ODIN" test "$dir" \
-		"$MIMIR_COLLECTION" \
+		"${MIMIR_COLLECTIONS_ARRAY[@]}" \
 		-sanitize:address \
 		"${STRICT_VET_FLAGS_ARRAY[@]}" \
 		-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true \

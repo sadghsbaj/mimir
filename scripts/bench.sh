@@ -23,5 +23,5 @@ for dir in "${dirs[@]}"; do
 	echo "[bench] $dir"
 	"$ODIN" run "$dir" \
 		-o:speed \
-		"$MIMIR_COLLECTION"
+		"${MIMIR_COLLECTIONS_ARRAY[@]}"
 done
