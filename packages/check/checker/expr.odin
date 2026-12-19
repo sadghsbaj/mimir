@@ -502,6 +502,17 @@ _check_object_expr :: proc(
 
 	effective_ctx := narrow_contextual_object_type(c, file_id, e, contextual)
 
+	// Apply `ThisType<U>` contextual marker (e.g. `Methods & ThisType<State>`) to `c.cur_this_type`.
+	ctx_this := _extract_contextual_this_type(c, effective_ctx)
+	if ctx_this == ct.TYPE_NONE && effective_ctx != contextual {
+		ctx_this = _extract_contextual_this_type(c, contextual)
+	}
+	save_this := c.cur_this_type
+	if ctx_this != ct.TYPE_NONE {
+		c.cur_this_type = ctx_this
+	}
+	defer c.cur_this_type = save_this
+
 	has_spread := false
 
 	for prop_kind in e.properties {
@@ -1192,6 +1203,9 @@ _check_call_expr :: proc(
 		return ct.TYPE_ERROR
 	}
 
+	// Verify explicit `this: Foo` parameter compatibility against call receiver (or `void` for unbound calls).
+	_check_call_this_context(c, file_id, e, sigs)
+
 	ret_t := _resolve_call_against_signatures(c, file_id, e.span, sigs, e.type_arguments, e.arguments, false)
 	if became_opt && c.opts.strict_null_checks {
 		ret_t, _ = ct.make_union2(&c.store, ret_t, ct.TYPE_UNDEFINED)
@@ -1835,6 +1849,7 @@ _check_function_expr :: proc(
 		.Async in fn.flags,
 		.Generator in fn.flags,
 		is_method,
+		false,
 		ctx_sig,
 	)
 	obj_id, _ := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
@@ -1876,6 +1891,7 @@ _check_arrow_expr :: proc(
 		.Async in e.flags,
 		false,
 		false,
+		true,
 		ctx_sig,
 	)
 	obj_id, _ := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
@@ -1923,6 +1939,7 @@ _build_and_check_fn_like :: proc(
 	is_async: bool,
 	is_gen: bool,
 	is_method: bool,
+	is_arrow: bool,
 	ctx_sig_id: ct.Sig_Id,
 ) -> ct.Sig_Id {
 	tparams := _resolve_type_param_list(c, file_id, tparams_decl)
@@ -1988,6 +2005,7 @@ _build_and_check_fn_like :: proc(
 			} else {
 				_bind_pattern_types(c, file_id, p.pattern, sym_pt, false, false)
 			}
+			_cache_node_type(c, file_id, p.id, sym_pt)
 
 			pname := str.ATOM_NONE
 			if bi, ok := p.pattern.(^ast.Binding_Ident); ok && bi != nil {
@@ -2092,6 +2110,8 @@ _build_and_check_fn_like :: proc(
 		c.in_generator = is_gen
 		if this_t != ct.TYPE_NONE {
 			c.cur_this_type = this_t
+		} else if !is_arrow && has_ctx_sig && ctx_sig.this_param != ct.TYPE_NONE {
+			c.cur_this_type = ctx_sig.this_param
 		}
 
 		for st in body_block.statements {
@@ -2117,6 +2137,12 @@ _build_and_check_fn_like :: proc(
 		}
 	} else if actual_ret == ct.TYPE_NONE {
 		actual_ret = ct.TYPE_VOID
+	}
+
+	// TS 5.5 inferred type predicates for unannotated arrow/function expressions returning
+	// a single boolean narrowing expression (e.g. `items.filter(x => typeof x === "string")`).
+	if return_type_ann == nil && !is_async && !is_gen && pred.kind == .None && len(params_buf) > 0 {
+		pred = infer_type_predicate_from_expr(c, file_id, params_buf[:], body_expr, body_block, actual_ret)
 	}
 
 	sig_id, _ := ct.store_add_signature(&c.store, ct.Signature{
@@ -2219,4 +2245,231 @@ _check_instantiation_expr :: proc(
 	obj.call_sigs = make([dynamic]ct.Sig_Id, 0, 1, c.store.alloc)
 	_, _ = append(&obj.call_sigs, inst_sig)
 	return obj_id
+}
+
+// =============================================================================
+// Phase 4B: `ThisType<T>` Extraction & Explicit `this` Call Context Checking
+// =============================================================================
+
+// Extract the contextual `this` type `U` from any `ThisType<U>` marker embedded in `ctx`
+// (including intersections like `{ m(): number } & ThisType<{ x: number }>` and unions).
+@(private = "file", require_results)
+_extract_contextual_this_type :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+	if ctx == ct.TYPE_NONE || depth >= 8 {
+		return ct.TYPE_NONE
+	}
+	h := ct.store_header(&c.store, ctx)
+	if h == nil {
+		return ct.TYPE_NONE
+	}
+	#partial switch h.kind {
+	case .Object:
+		if .Reference in h.object_flags {
+			obj := ct.store_object(&c.store, ctx)
+			if obj != nil && len(obj.type_args) == 1 {
+				_ensure_globals_cached(c)
+				if (c.global_this_type_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_this_type_sym) ||
+					obj.name == c.atom_this_type {
+					return obj.type_args[0]
+				}
+			}
+		}
+	case .Intersection:
+		inter := ct.store_intersection(&c.store, ctx)
+		if inter == nil || len(inter.types) == 0 {
+			return ct.TYPE_NONE
+		}
+		found: [dynamic; 4]ct.Type_Id
+		for m in inter.types {
+			if u := _extract_contextual_this_type(c, m, depth + 1); u != ct.TYPE_NONE {
+				if len(found) < cap(found) {
+					append(&found, u)
+				}
+			}
+		}
+		if len(found) == 1 {
+			return found[0]
+		}
+		if len(found) > 1 {
+			res, _ := ct.make_intersection(&c.store, found[:])
+			return res
+		}
+	case .Union:
+		u := ct.store_union(&c.store, ctx)
+		if u == nil || len(u.types) == 0 {
+			return ct.TYPE_NONE
+		}
+		found: [dynamic; 4]ct.Type_Id
+		for m in u.types {
+			if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_NULLABLE) != {} {
+				continue
+			}
+			if sub := _extract_contextual_this_type(c, m, depth + 1); sub != ct.TYPE_NONE {
+				if len(found) < cap(found) {
+					append(&found, sub)
+				}
+			}
+		}
+		if len(found) == 1 {
+			return found[0]
+		}
+		if len(found) > 1 {
+			res, _ := ct.make_union(&c.store, found[:])
+			return res
+		}
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file")
+_check_call_this_context :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	e: ^ast.Call_Expr,
+	sigs: []ct.Sig_Id,
+) {
+	if len(sigs) == 0 || c.diags == nil {
+		return
+	}
+	any_has_this := false
+	all_have_this := true
+	for sid in sigs {
+		sig := ct.store_signature(&c.store, sid)
+		if sig != nil && sig.this_param != ct.TYPE_NONE {
+			any_has_this = true
+		} else {
+			all_have_this = false
+		}
+	}
+	if !any_has_this || !all_have_this {
+		return
+	}
+
+	receiver_t := _extract_call_receiver_type(c, file_id, e.callee)
+	first_this := ct.TYPE_NONE
+	for sid in sigs {
+		sig := ct.store_signature(&c.store, sid)
+		if sig == nil || sig.this_param == ct.TYPE_NONE {
+			return
+		}
+		if first_this == ct.TYPE_NONE {
+			first_this = sig.this_param
+		}
+		if _is_receiver_compatible_with_this_param(c, receiver_t, sig.this_param) {
+			return
+		}
+	}
+
+	if first_this != ct.TYPE_NONE {
+		emit_assign_error(
+			c,
+			file_id,
+			e.span,
+			diag.DIAG_T_THIS_CONTEXT,
+			receiver_t,
+			first_this,
+			"this_context_mismatch",
+			"the 'this' context of call is not assignable to signature's 'this' parameter",
+		)
+	}
+}
+
+@(private = "file", require_results)
+_extract_call_receiver_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	callee: ast.Expr,
+) -> ct.Type_Id {
+	cur := callee
+	for cur != nil {
+		#partial switch e in cur {
+		case ^ast.Paren_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Ts_Non_Null_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Chain_Expr:
+			if e != nil {
+				#partial switch ce in e.expression {
+				case ^ast.Static_Member_Expr:
+					cur = ce
+				case ^ast.Computed_Member_Expr:
+					cur = ce
+				case ^ast.Private_Field_Expr:
+					cur = ce
+				case ^ast.Ts_Non_Null_Expr:
+					cur = ce
+				case:
+					return ct.TYPE_VOID
+				}
+				continue
+			}
+			return ct.TYPE_VOID
+		case ^ast.Static_Member_Expr:
+			if e != nil {
+				return _receiver_obj_type(c, file_id, e.object, e.optional)
+			}
+			return ct.TYPE_VOID
+		case ^ast.Computed_Member_Expr:
+			if e != nil {
+				return _receiver_obj_type(c, file_id, e.object, e.optional)
+			}
+			return ct.TYPE_VOID
+		case ^ast.Private_Field_Expr:
+			if e != nil {
+				return _receiver_obj_type(c, file_id, e.object, e.optional)
+			}
+			return ct.TYPE_VOID
+		case:
+			// Unbound function call (`fn(...)`, `const f = obj.m; f()`): `this` context is `void`.
+			return ct.TYPE_VOID
+		}
+	}
+	return ct.TYPE_VOID
+}
+
+@(private = "file", require_results)
+_receiver_obj_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	obj_expr: ast.Expr,
+	is_opt: bool,
+) -> ct.Type_Id {
+	if obj_expr == nil {
+		return ct.TYPE_VOID
+	}
+	if _, is_super := ast.expr_without_parens(obj_expr).(^ast.Super_Expr); is_super {
+		return c.cur_this_type if c.cur_this_type != ct.TYPE_NONE else ct.TYPE_ANY
+	}
+	t := _get_cached_node_type(c, file_id, ast.expr_id(obj_expr))
+	if t == ct.TYPE_NONE {
+		t = check_expr(c, file_id, obj_expr)
+	}
+	if is_opt && c.opts.strict_null_checks {
+		nn, _ := ct.get_non_nullable_type(&c.store, t)
+		return nn
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_is_receiver_compatible_with_this_param :: proc(
+	c: ^Checker,
+	receiver_t, this_param: ct.Type_Id,
+) -> bool {
+	if receiver_t == ct.TYPE_NONE || receiver_t == ct.TYPE_ANY || receiver_t == ct.TYPE_ERROR {
+		return true
+	}
+	if this_param == ct.TYPE_NONE || this_param == ct.TYPE_ANY ||
+		this_param == ct.TYPE_UNKNOWN || this_param == ct.TYPE_VOID {
+		return true
+	}
+	if (ct.store_flags(&c.store, this_param) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+		if ct.store_kind(&c.store, this_param) == .Type_Parameter {
+			if con := get_type_param_constraint(c, this_param); con != ct.TYPE_NONE {
+				return is_type_assignable_to(c, receiver_t, con)
+			}
+		}
+		return true
+	}
+	return is_type_assignable_to(c, receiver_t, this_param)
 }

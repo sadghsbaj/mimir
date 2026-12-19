@@ -30,6 +30,8 @@ Mismatch_Info :: struct {
 	source:            ct.Type_Id,
 	target:            ct.Type_Id,
 	prop_name:         str.Atom,
+	prop_path:         [4]str.Atom,
+	prop_path_len:     u8,
 	missing_prop:      bool,
 	excess_prop:       bool,
 	weak_type:         bool,
@@ -39,14 +41,17 @@ Mismatch_Info :: struct {
 
 // Reusable coinductive relater state stored on `Checker` (zero per-call heap allocations).
 Relater_State :: struct {
-	source_stack:   [dynamic]ct.Type_Id,
-	target_stack:   [dynamic]ct.Type_Id,
-	maybe_keys:     [dynamic]Relater_Key,
-	relation_count: int,
-	depth_limit:    int,
-	budget_limit:   int,
-	mismatch:       Mismatch_Info,
-	report_errors:  bool,
+	source_stack:    [dynamic]ct.Type_Id,
+	target_stack:    [dynamic]ct.Type_Id,
+	maybe_keys:      [dynamic]Relater_Key,
+	prop_path_stack: [16]str.Atom,
+	prop_path_depth: int,
+	relation_count:  int,
+	depth_limit:     int,
+	budget_limit:    int,
+	expanding_flags: u8,
+	mismatch:        Mismatch_Info,
+	report_errors:   bool,
 }
 
 @(private = "package")
@@ -154,12 +159,13 @@ check_type_assignable_to :: proc(
 
 	hint := ""
 	if m.has_mismatch {
-		if m.missing_prop && m.prop_name != str.ATOM_NONE {
-			hint = _fmt_arena_pair(c, "missing property: ", atom_str(c, m.prop_name))
-		} else if m.private_mismatch && m.prop_name != str.ATOM_NONE {
-			hint = _fmt_arena_pair(c, "separate private/protected declarations of: ", atom_str(c, m.prop_name))
-		} else if m.prop_name != str.ATOM_NONE {
-			hint = _fmt_arena_pair(c, "incompatible property: ", atom_str(c, m.prop_name))
+		path_str := _fmt_mismatch_path(c, &m)
+		if m.missing_prop && len(path_str) > 0 {
+			hint = _fmt_arena_pair(c, "missing property: ", path_str)
+		} else if m.private_mismatch && len(path_str) > 0 {
+			hint = _fmt_arena_pair(c, "separate private/protected declarations of: ", path_str)
+		} else if len(path_str) > 0 {
+			hint = _fmt_arena_pair(c, "incompatible property: ", path_str)
 		}
 	}
 	tag := "type_not_assignable"
@@ -190,6 +196,8 @@ _relate_entry :: proc(
 		}
 		c.relater.mismatch = {}
 		c.relater.relation_count = 0
+		c.relater.expanding_flags = 0
+		c.relater.prop_path_depth = 0
 		c.relater.report_errors = report
 		clear(&c.relater.maybe_keys)
 	}
@@ -229,6 +237,10 @@ is_simple_type_related_to :: proc(
 	if source == ct.TYPE_ERROR || target == ct.TYPE_ERROR {
 		return .True
 	}
+	// Permissive wildcard (`TYPE_WILDCARD`) relates to/from anything (including `never` in conditional checks).
+	if (source == ct.TYPE_WILDCARD || target == ct.TYPE_WILDCARD) && kind != .Identity {
+		return .True
+	}
 
 	sh := ct.store_header(&c.store, source)
 	th := ct.store_header(&c.store, target)
@@ -240,6 +252,30 @@ is_simple_type_related_to :: proc(
 
 	if .Error_Flag in sf || .Error_Flag in tf {
 		return .True
+	}
+
+	// Empirical variance probing markers: `TYPE_MARKER_SUB <: TYPE_MARKER_SUPER` only.
+	if _is_variance_marker(source) || _is_variance_marker(target) {
+		if kind == .Identity {
+			return .True if source == target else .False
+		}
+		if source == ct.TYPE_MARKER_SUB && target == ct.TYPE_MARKER_SUPER {
+			return .True
+		}
+		if .Never in sf || .Unknown in tf || .Any in tf {
+			return .True
+		}
+		if .Any in sf && .Never not_in tf && kind != .Strict_Subtype {
+			return .True
+		}
+		if target == ct.TYPE_EMPTY_OBJECT && _is_variance_marker(source) {
+			return .True
+		}
+		if (sf & (ct.TYPE_FLAGS_UNION_OR_INTERSECTION | ct.TYPE_FLAGS_INSTANTIABLE)) == {} &&
+			(tf & (ct.TYPE_FLAGS_UNION_OR_INTERSECTION | ct.TYPE_FLAGS_INSTANTIABLE)) == {} {
+			return .False
+		}
+		return .Unknown
 	}
 
 	if kind == .Identity {
@@ -424,15 +460,53 @@ _relate_types :: proc(
 	source := source_in
 	target := target_in
 
-	// Unwrap Substitution (NoInfer / narrowed substitution) to base type.
+	// Substitution types (`NoInfer<T>` vs narrowed conditional `Substitution(base, constraint)`):
+	// `NoInfer<T>` is transparent to assignability; narrowed substitutions relate via BOTH `base` and `constraint`.
 	if ct.store_kind(&c.store, source) == .Substitution {
 		if sub := ct.store_substitution(&c.store, source); sub != nil {
-			source = sub.base_type
+			if sub.is_no_infer {
+				source = sub.base_type
+			} else if kind == .Identity {
+				if ct.store_kind(&c.store, target) == .Substitution {
+					if tsub := ct.store_substitution(&c.store, target); tsub != nil && !tsub.is_no_infer {
+						r1 := _relate_types(c, sub.base_type, tsub.base_type, .Identity, false)
+						r2 := _relate_types(c, sub.constraint, tsub.constraint, .Identity, false)
+						return ct.ternary_and(r1, r2)
+					}
+				}
+				return _relate_types(c, sub.base_type, target, .Identity, false)
+			} else {
+				base_t := sub.base_type
+				con_t := sub.constraint
+				if r := _relate_types(c, base_t, target, kind, check_excess); r != .False {
+					return r
+				}
+				if con_t != ct.TYPE_NONE && con_t != ct.TYPE_UNKNOWN && con_t != base_t {
+					return _relate_types(c, con_t, target, kind, false)
+				}
+				return .False
+			}
 		}
 	}
 	if ct.store_kind(&c.store, target) == .Substitution {
 		if sub := ct.store_substitution(&c.store, target); sub != nil {
-			target = sub.base_type
+			if sub.is_no_infer {
+				target = sub.base_type
+			} else if kind == .Identity {
+				return _relate_types(c, source, sub.base_type, .Identity, false)
+			} else {
+				base_t := sub.base_type
+				con_t := sub.constraint
+				r1 := _relate_types(c, source, base_t, kind, check_excess)
+				if r1 == .False {
+					return .False
+				}
+				if con_t != ct.TYPE_NONE && con_t != ct.TYPE_UNKNOWN && con_t != base_t {
+					r2 := _relate_types(c, source, con_t, kind, false)
+					return ct.ternary_and(r1, r2)
+				}
+				return r1
+			}
 		}
 	}
 
@@ -440,9 +514,16 @@ _relate_types :: proc(
 		return simple
 	}
 
-	// Budget & depth guards.
+	// Hard complexity, budget & depth guards.
+	if !_bump_instantiation_budget(c) {
+		return .Maybe
+	}
 	c.relater.relation_count += 1
-	if c.relater.relation_count > c.relater.budget_limit || len(c.relater.source_stack) >= c.relater.depth_limit {
+	if c.relater.relation_count > c.relater.budget_limit {
+		_emit_complexity_limit_once(c, sp.SPAN_EMPTY, "relation_budget_limit")
+		return .Maybe
+	}
+	if len(c.relater.source_stack) >= c.relater.depth_limit {
 		return .Maybe
 	}
 
@@ -612,6 +693,11 @@ _relate_types :: proc(
 		return .True if kind == .Comparable else .False
 	}
 	if tk == .Type_Parameter {
+		// Allow deferred conditional / mapped / indexed-access sources to simplify to their
+		// base constraints (e.g. `Substitution(T, string) <: T`) in Step 6 before rejecting!
+		if sk == .Conditional || sk == .Mapped || sk == .Indexed_Access {
+			return _relate_type_level(c, source, target, kind)
+		}
 		if kind == .Comparable {
 			constraint := get_type_param_constraint(c, target)
 			if constraint != ct.TYPE_NONE && constraint != target {
@@ -712,6 +798,42 @@ _relate_objects :: proc(
 	for i in 0 ..< len(c.relater.source_stack) {
 		if c.relater.source_stack[i] == source && c.relater.target_stack[i] == target {
 			return .Maybe
+		}
+	}
+
+	// Hard non-termination guard for infinitely expanding generic coinductive types
+	// (e.g. `interface Inf<T> { next: Inf<Box<T>> }`).
+	save_expanding := c.relater.expanding_flags
+	if is_deeply_nested_type(c, source, c.relater.source_stack[:], 3) {
+		c.relater.expanding_flags |= 1
+	}
+	if is_deeply_nested_type(c, target, c.relater.target_stack[:], 3) {
+		c.relater.expanding_flags |= 2
+	}
+	defer c.relater.expanding_flags = save_expanding
+	if c.relater.expanding_flags == 3 {
+		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
+		return .Maybe
+	}
+
+	// Empirical / explicit variance O(arity) fast-path for two Type_References to the same generic target.
+	sh_pre := ct.store_header(&c.store, source)
+	th_pre := ct.store_header(&c.store, target)
+	if sh_pre != nil && th_pre != nil &&
+		(.Reference in sh_pre.object_flags) && (.Reference in th_pre.object_flags) &&
+		!_is_variance_marker_ref(c, source) && !_is_variance_marker_ref(c, target) {
+		sobj_pre := ct.store_object(&c.store, source)
+		tobj_pre := ct.store_object(&c.store, target)
+		if sobj_pre != nil && tobj_pre != nil &&
+			sobj_pre.target != ct.TYPE_NONE && sobj_pre.target == tobj_pre.target &&
+			len(sobj_pre.type_args) > 0 && len(sobj_pre.type_args) == len(tobj_pre.type_args) {
+			if var_res, decided := _relate_same_target_via_variance(c, source, target, sobj_pre.target, kind); decided {
+				if var_res != .Maybe {
+					res_flag := u8(ct.Relation_Result.Succeeded) if var_res == .True else u8(ct.Relation_Result.Failed)
+					_ = ct.relation_cache_put(cache, source, target, res_flag, state)
+				}
+				return var_res
+			}
 		}
 	}
 
@@ -829,15 +951,12 @@ _relate_object_members :: proc(
 			// Check if source has a compatible string index signature (only for non-private/protected props).
 			if (.Private not_in tp.flags) && (.Protected not_in tp.flags) {
 				if idx_val, has_idx := _find_index_value_type(sobj, ct.TYPE_STRING); has_idx {
+					_push_mismatch_prop(c, tp.name)
 					r := _relate_types(c, idx_val, tp.type_id, kind, false)
+					_pop_mismatch_prop(c)
 					if r == .False {
 						if c.relater.report_errors {
-							c.relater.mismatch = Mismatch_Info{
-								has_mismatch = true,
-								source       = idx_val,
-								target       = tp.type_id,
-								prop_name    = tp.name,
-							}
+							_record_prop_mismatch(c, idx_val, tp.type_id, tp.name, false, false)
 						}
 						return .False
 					}
@@ -846,13 +965,7 @@ _relate_object_members :: proc(
 				}
 			}
 			if c.relater.report_errors {
-				c.relater.mismatch = Mismatch_Info{
-					has_mismatch = true,
-					source       = source,
-					target       = target,
-					prop_name    = tp.name,
-					missing_prop = true,
-				}
+				_record_prop_mismatch(c, source, target, tp.name, true, false)
 			}
 			return .False
 		}
@@ -863,13 +976,7 @@ _relate_object_members :: proc(
 		if (.Private in tp.flags) || (.Protected in tp.flags) {
 			if !_is_nominal_member_compatible(c, sp_info, tp) {
 				if c.relater.report_errors {
-					c.relater.mismatch = Mismatch_Info{
-						has_mismatch     = true,
-						source           = source,
-						target           = target,
-						prop_name        = tp.name,
-						private_mismatch = true,
-					}
+					_record_prop_mismatch(c, source, target, tp.name, false, true)
 				}
 				return .False
 			}
@@ -878,12 +985,7 @@ _relate_object_members :: proc(
 		// Optional source property cannot satisfy required target property.
 		if (.Optional in sp_info.flags) && (.Optional not_in tp.flags) {
 			if c.relater.report_errors {
-				c.relater.mismatch = Mismatch_Info{
-					has_mismatch = true,
-					source       = sp_info.type_id,
-					target       = tp.type_id,
-					prop_name    = tp.name,
-				}
+				_record_prop_mismatch(c, sp_info.type_id, tp.type_id, tp.name, false, false)
 			}
 			return .False
 		}
@@ -898,15 +1000,12 @@ _relate_object_members :: proc(
 			s_prop_t, _ = ct.make_union2(&c.store, s_prop_t, ct.TYPE_UNDEFINED)
 		}
 
+		_push_mismatch_prop(c, tp.name)
 		r := _relate_types(c, s_prop_t, t_prop_t, kind, false)
+		_pop_mismatch_prop(c)
 		if r == .False {
 			if c.relater.report_errors {
-				c.relater.mismatch = Mismatch_Info{
-					has_mismatch = true,
-					source       = s_prop_t,
-					target       = t_prop_t,
-					prop_name    = tp.name,
-				}
+				_record_prop_mismatch(c, s_prop_t, t_prop_t, tp.name, false, false)
 			}
 			return .False
 		}
@@ -1740,7 +1839,17 @@ _relate_type_level :: proc(
 		}
 	}
 
-	// 5. Conditional types: try evaluating, or fall back to base constraint (`true_branch | false_branch`)!
+	// 5. Conditional types: try evaluating, structural deferred comparison, or base constraint (`true | false`)!
+	if sk == .Conditional && tk == .Conditional {
+		s_res := eval_conditional_type(c, source)
+		t_res := eval_conditional_type(c, target)
+		if s_res != source || t_res != target {
+			return _relate_types(c, s_res, t_res, kind, false)
+		}
+		if r := _relate_deferred_conditionals(c, source, target, kind); r != .False {
+			return r
+		}
+	}
 	if sk == .Conditional {
 		resolved := eval_conditional_type(c, source)
 		if resolved != source && resolved != ct.TYPE_NONE {
@@ -1755,6 +1864,20 @@ _relate_type_level :: proc(
 		resolved := eval_conditional_type(c, target)
 		if resolved != target && resolved != ct.TYPE_NONE {
 			return _relate_types(c, source, resolved, kind, false)
+		}
+		// Non-conditional source is assignable to deferred `T extends U ? X : Y` iff assignable to BOTH branches!
+		if kind != .Identity {
+			t_true := get_conditional_true_type(c, target)
+			t_false := get_conditional_false_type(c, target)
+			if t_true != ct.TYPE_NONE && t_false != ct.TYPE_NONE && t_true != target && t_false != target {
+				rt := _relate_types(c, source, t_true, kind, false)
+				if rt != .False {
+					rf := _relate_types(c, source, t_false, kind, false)
+					if rf != .False {
+						return ct.ternary_and(rt, rf)
+					}
+				}
+			}
 		}
 	}
 
@@ -2261,5 +2384,351 @@ _fmt_arena_pair :: proc(c: ^Checker, prefix, value: string) -> string {
 	}
 	strings.write_string(&b, prefix)
 	strings.write_string(&b, value)
+	return strings.to_string(b)
+}
+
+// =============================================================================
+// Variance Fast-Path, Deep Nesting Guard, Deferred Conditionals & Mismatch Paths
+// =============================================================================
+
+// Return true iff `t` appears `>= depth_limit` times on `stack` with the same recursion
+// identity and non-decreasing `Type_Id` (detecting infinite coinductive expansions like
+// `interface Inf<T> { next: Inf<Box<T>> }`).
+@(require_results)
+is_deeply_nested_type :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	stack: []ct.Type_Id,
+	depth_limit: int = 3,
+) -> bool {
+	if c == nil || len(stack) < depth_limit || t == ct.TYPE_NONE {
+		return false
+	}
+	target := _recursion_identity_target(c, t)
+	if ct.store_kind(&c.store, target) == .Intersection {
+		if inter := ct.store_intersection(&c.store, target); inter != nil {
+			for m in inter.types {
+				if is_deeply_nested_type(c, m, stack, depth_limit) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	id_key, has_id := _recursion_identity_key(c, target)
+	if !has_id {
+		return false
+	}
+	count := 0
+	last_id := ct.TYPE_NONE
+	for st in stack {
+		st_target := _recursion_identity_target(c, st)
+		if st_key, ok := _recursion_identity_key(c, st_target); ok && st_key == id_key {
+			if st >= last_id {
+				count += 1
+				if count >= depth_limit {
+					return true
+				}
+			}
+			last_id = st
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_recursion_identity_target :: proc "contextless" (c: ^Checker, t_in: ct.Type_Id) -> ct.Type_Id {
+	t := t_in
+	for _ in 0 ..< 8 {
+		h := ct.store_header(&c.store, t)
+		if h == nil {
+			return t
+		}
+		if h.kind == .Indexed_Access {
+			if ia := ct.store_indexed_access(&c.store, t); ia != nil {
+				t = ia.object_type
+				continue
+			}
+		}
+		if h.kind == .Substitution {
+			if sub := ct.store_substitution(&c.store, t); sub != nil {
+				t = sub.base_type
+				continue
+			}
+		}
+		break
+	}
+	return t
+}
+
+// Canonical identity key for recursion detection: distinguishes generic instantiations
+// originating from the same generic interface/class/mapped/conditional declaration.
+@(private = "file", require_results)
+_recursion_identity_key :: proc "contextless" (c: ^Checker, t: ct.Type_Id) -> (u64, bool) {
+	h := ct.store_header(&c.store, t)
+	if h == nil {
+		return 0, false
+	}
+	#partial switch h.kind {
+	case .Object:
+		obj := ct.store_object(&c.store, t)
+		if obj == nil {
+			return 0, false
+		}
+		if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE {
+			return (u64(1) << 56) | u64(obj.target), true
+		}
+		if h.symbol != binder.SYMBOL_ID_NONE {
+			return (u64(2) << 56) | u64(h.symbol), true
+		}
+		if obj.decl != binder.NODE_REF_NONE {
+			return (u64(3) << 56) | (u64(obj.decl.file) << 32) | u64(obj.decl.node), true
+		}
+	case .Mapped:
+		if md := ct.store_mapped(&c.store, t); md != nil && md.decl != binder.NODE_REF_NONE {
+			return (u64(4) << 56) | (u64(md.decl.file) << 32) | u64(md.decl.node), true
+		}
+	case .Conditional:
+		if cd := ct.store_conditional(&c.store, t); cd != nil && cd.decl != binder.NODE_REF_NONE {
+			return (u64(5) << 56) | (u64(cd.decl.file) << 32) | u64(cd.decl.node), true
+		}
+	}
+	return 0, false
+}
+
+// Fast-path relation for two generic Type_References sharing `target_type` (e.g. `Tree<Sub>` vs `Tree<Base>`).
+// Returns `(result, true)` if variance definitively decides the relation, or `(.Unknown, false)` to fall back structurally.
+@(private = "file", require_results)
+_relate_same_target_via_variance :: proc(
+	c: ^Checker,
+	source, target, target_type: ct.Type_Id,
+	kind: Relation_Kind,
+) -> (ct.Ternary, bool) {
+	th := ct.store_header(&c.store, target_type)
+	if th == nil || th.symbol == binder.SYMBOL_ID_NONE {
+		return .Unknown, false
+	}
+
+	variances, has_explicit := _get_type_param_variances_ex(c, th.symbol)
+	if len(variances) == 0 {
+		return .Unknown, false
+	}
+
+	// Copy type arguments because recursive relation calls may grow store arrays.
+	sobj := ct.store_object(&c.store, source)
+	tobj := ct.store_object(&c.store, target)
+	if sobj == nil || tobj == nil || len(sobj.type_args) != len(tobj.type_args) {
+		return .Unknown, false
+	}
+	n := min(len(sobj.type_args), len(variances))
+	if n == 0 {
+		return .Unknown, false
+	}
+
+	s_args, e1 := make([]ct.Type_Id, n, c.heap_alloc)
+	t_args, e2 := make([]ct.Type_Id, n, c.heap_alloc)
+	if e1 != nil || e2 != nil {
+		delete(s_args, c.heap_alloc)
+		delete(t_args, c.heap_alloc)
+		return .Unknown, false
+	}
+	defer {
+		delete(s_args, c.heap_alloc)
+		delete(t_args, c.heap_alloc)
+	}
+	copy(s_args, sobj.type_args[:n])
+	copy(t_args, tobj.type_args[:n])
+
+	result := ct.Ternary.True
+	for i in 0 ..< n {
+		vf := variances[i]
+		// Unmeasurable or unreliable variance must fall back safely to structural comparison!
+		if (.Unmeasurable in vf) || (.Unreliable in vf) {
+			if s_args[i] == t_args[i] {
+				continue
+			}
+			return .Unknown, false
+		}
+
+		base_v := vf & VARIANCE_MASK_BASE
+		if base_v == {.Independent} {
+			continue
+		}
+
+		s_arg := s_args[i]
+		t_arg := t_args[i]
+		arg_r := ct.Ternary.False
+
+		if kind == .Identity {
+			arg_r = _relate_types(c, s_arg, t_arg, .Identity, false)
+		} else if kind == .Comparable {
+			r1 := _relate_types(c, s_arg, t_arg, .Comparable, false)
+			r2 := _relate_types(c, t_arg, s_arg, .Comparable, false)
+			arg_r = ct.ternary_or(r1, r2)
+		} else if base_v == {.Covariant} {
+			arg_r = _relate_types(c, s_arg, t_arg, kind, false)
+		} else if base_v == {.Contravariant} {
+			arg_r = _relate_types(c, t_arg, s_arg, kind, false)
+		} else if base_v == {.Covariant, .Contravariant} {
+			// Invariant: requires BOTH A <: B and B <: A!
+			r1 := _relate_types(c, s_arg, t_arg, kind, false)
+			if r1 != .False {
+				r2 := _relate_types(c, t_arg, s_arg, kind, false)
+				arg_r = ct.ternary_and(r1, r2)
+			}
+		} else {
+			// Bivariant (`{}`): succeeds if A <: B OR B <: A.
+			r1 := _relate_types(c, s_arg, t_arg, kind, false)
+			if r1 != .False {
+				arg_r = r1
+			} else {
+				arg_r = _relate_types(c, t_arg, s_arg, kind, false)
+			}
+		}
+
+		if arg_r == .False {
+			// Explicit TS 4.7 `in`/`out`/`in out` annotations are authoritative even if structurally compatible.
+			if has_explicit {
+				return .False, true
+			}
+			// Empirically measured failure falls back cleanly to structural comparison (which also produces crisp prop mismatch hints!).
+			return .Unknown, false
+		}
+		result = ct.ternary_and(result, arg_r)
+	}
+
+	return result, true
+}
+
+@(private = "file", require_results)
+_relate_deferred_conditionals :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	kind: Relation_Kind,
+) -> ct.Ternary {
+	sc := ct.store_conditional(&c.store, source)
+	tc := ct.store_conditional(&c.store, target)
+	if sc == nil || tc == nil {
+		return .False
+	}
+	s_data := sc^
+	t_data := tc^
+
+	if s_data.is_distributive != t_data.is_distributive {
+		return .False
+	}
+	s_check := instantiate_type(c, s_data.check_type, s_data.mapper)
+	t_check := instantiate_type(c, t_data.check_type, t_data.mapper)
+	if _relate_types(c, s_check, t_check, .Identity, false) == .False {
+		return .False
+	}
+	s_ext := instantiate_type(c, s_data.extends_type, s_data.mapper)
+	t_ext := instantiate_type(c, t_data.extends_type, t_data.mapper)
+	if _relate_types(c, s_ext, t_ext, .Identity, false) == .False {
+		return .False
+	}
+
+	s_true := get_conditional_true_type(c, source)
+	t_true := get_conditional_true_type(c, target)
+	rt := _relate_types(c, s_true, t_true, kind, false)
+	if rt == .False {
+		return .False
+	}
+
+	s_false := get_conditional_false_type(c, source)
+	t_false := get_conditional_false_type(c, target)
+	rf := _relate_types(c, s_false, t_false, kind, false)
+	if rf == .False {
+		return .False
+	}
+	return ct.ternary_and(rt, rf)
+}
+
+@(private = "file")
+_push_mismatch_prop :: #force_inline proc "contextless" (c: ^Checker, name: str.Atom) {
+	if c.relater.prop_path_depth < len(c.relater.prop_path_stack) {
+		c.relater.prop_path_stack[c.relater.prop_path_depth] = name
+	}
+	c.relater.prop_path_depth += 1
+}
+
+@(private = "file")
+_pop_mismatch_prop :: #force_inline proc "contextless" (c: ^Checker) {
+	if c.relater.prop_path_depth > 0 {
+		c.relater.prop_path_depth -= 1
+	}
+}
+
+@(private = "file")
+_record_prop_mismatch :: proc "contextless" (
+	c: ^Checker,
+	src, tgt: ct.Type_Id,
+	prop_name: str.Atom,
+	missing: bool,
+	priv: bool,
+) {
+	// Keep the deepest leaf failure so nested paths like `user.address.zip` are never overwritten by outer frames!
+	if c.relater.mismatch.has_mismatch {
+		return
+	}
+	info := Mismatch_Info{
+		has_mismatch     = true,
+		source           = src,
+		target           = tgt,
+		prop_name        = prop_name,
+		missing_prop     = missing,
+		private_mismatch = priv,
+	}
+	depth := min(c.relater.prop_path_depth, len(c.relater.prop_path_stack))
+	start := 0
+	if depth > 4 {
+		start = depth - 4
+	}
+	idx := 0
+	for i := start; i < depth && idx < 4; i += 1 {
+		info.prop_path[idx] = c.relater.prop_path_stack[i]
+		idx += 1
+	}
+	// If leaf prop_name was not already pushed (e.g. missing/optional/private prop), append it!
+	if prop_name != str.ATOM_NONE && (idx == 0 || info.prop_path[idx - 1] != prop_name) {
+		if idx < 4 {
+			info.prop_path[idx] = prop_name
+			idx += 1
+		} else {
+			info.prop_path[0] = info.prop_path[1]
+			info.prop_path[1] = info.prop_path[2]
+			info.prop_path[2] = info.prop_path[3]
+			info.prop_path[3] = prop_name
+		}
+	}
+	info.prop_path_len = u8(idx)
+	c.relater.mismatch = info
+}
+
+@(private = "file", require_results)
+_fmt_mismatch_path :: proc(c: ^Checker, m: ^Mismatch_Info) -> string {
+	if m.prop_path_len == 0 {
+		if m.prop_name == str.ATOM_NONE {
+			return ""
+		}
+		return atom_str(c, m.prop_name)
+	}
+	if m.prop_path_len == 1 {
+		return atom_str(c, m.prop_path[0])
+	}
+	total_len := int(m.prop_path_len) - 1
+	for i in 0 ..< int(m.prop_path_len) {
+		total_len += len(atom_str(c, m.prop_path[i]))
+	}
+	b, err := strings.builder_make(0, total_len, arena.allocator(&c.arena))
+	if err != nil {
+		return atom_str(c, m.prop_name)
+	}
+	for i in 0 ..< int(m.prop_path_len) {
+		if i > 0 {
+			strings.write_byte(&b, '.')
+		}
+		strings.write_string(&b, atom_str(c, m.prop_path[i]))
+	}
 	return strings.to_string(b)
 }

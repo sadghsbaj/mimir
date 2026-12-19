@@ -18,6 +18,37 @@ TAIL_RECURSION_CAP :: 1000
 TEMPLATE_CROSS_PRODUCT_CAP :: 100_000
 TUPLE_DISTRIBUTION_CAP :: 256
 
+@(private = "package")
+_emit_complexity_limit_once :: proc(c: ^Checker, span: sp.Span, tag: string) {
+	if c == nil || c.complexity_limit_emitted {
+		return
+	}
+	c.complexity_limit_emitted = true
+	emit_diag(
+		c,
+		c.cur_file,
+		span,
+		diag.DIAG_T_TYPE_COMPLEXITY_LIMIT,
+		tag,
+		"",
+		"",
+		"type instantiation is excessively deep and possibly infinite",
+	)
+}
+
+@(private = "package", require_results)
+_bump_instantiation_budget :: proc(c: ^Checker, span: sp.Span = {}) -> bool {
+	if c == nil {
+		return true
+	}
+	c.instantiation_count += 1
+	if c.instantiation_count > INSTANTIATION_COUNT_BUDGET {
+		_emit_complexity_limit_once(c, span, "instantiation_budget_limit")
+		return false
+	}
+	return true
+}
+
 // =============================================================================
 // `keyof T` Evaluation
 // =============================================================================
@@ -27,6 +58,9 @@ TUPLE_DISTRIBUTION_CAP :: 256
 eval_keyof_type :: proc(c: ^Checker, target_in: ct.Type_Id) -> ct.Type_Id {
 	if c == nil || target_in == ct.TYPE_NONE {
 		return ct.TYPE_NEVER
+	}
+	if !_bump_instantiation_budget(c) {
+		return ct.TYPE_ERROR
 	}
 	target := _unwrap_algebra_wrapper(c, target_in)
 	h := ct.store_header(&c.store, target)
@@ -235,6 +269,9 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 		return ct.TYPE_ERROR
 	}
 	if obj_in == ct.TYPE_NONE || idx_in == ct.TYPE_NONE {
+		return ct.TYPE_ERROR
+	}
+	if !_bump_instantiation_budget(c) {
 		return ct.TYPE_ERROR
 	}
 
@@ -659,6 +696,9 @@ eval_mapped_type :: proc(
 	}
 	if md.resolved_object != ct.TYPE_NONE {
 		return md.resolved_object
+	}
+	if !_bump_instantiation_budget(c) {
+		return ct.TYPE_ERROR
 	}
 
 	data := md^
@@ -1156,6 +1196,9 @@ _eval_conditional_loop :: proc(
 	cur_mapper := start_mapper
 
 	for step := start_step; step < TAIL_RECURSION_CAP; step += 1 {
+		if !_bump_instantiation_budget(c) {
+			return ct.TYPE_ERROR
+		}
 		inst_check := instantiate_type(c, cur_data.check_type, cur_mapper)
 		inst_check = _unwrap_algebra_wrapper(c, inst_check)
 
@@ -1163,8 +1206,33 @@ _eval_conditional_loop :: proc(
 			return ct.TYPE_ERROR
 		}
 
-		// If check_type still contains an uninstantiated type parameter (e.g. `T`, `[T]`, `Promise<T>`), defer!
+		// If check_type still contains an uninstantiated type parameter (e.g. `T`, `[T]`, `Promise<T>`):
+		// for non-distributive conditionals without `infer`, attempt permissive (definitely-false)
+		// and restrictive (definitely-true) early resolution before deferring!
 		if _is_instantiable_type(c, inst_check) {
+			if !cur_data.is_distributive && len(cur_data.infer_params) == 0 {
+				inst_ext := instantiate_type(c, cur_data.extends_type, cur_mapper)
+				if inst_ext != ct.TYPE_ERROR {
+					ext_flags := ct.store_flags(&c.store, inst_ext)
+					// Permissive check (replace type params with TYPE_WILDCARD): detects definitely-false early!
+					if (ext_flags & ct.Type_Flags{.Any, .Unknown}) == {} {
+						perm_check := _get_permissive_instantiation(c, inst_check, 0)
+						perm_ext := _get_permissive_instantiation(c, inst_ext, 0)
+						if !is_type_assignable_to(c, perm_check, perm_ext) {
+							return _resolve_conditional_branch(c, cur_data, cur_mapper, false)
+						}
+					}
+					// Restrictive check (replace constrained type params with unconstrained clones): detects definitely-true early!
+					if (ext_flags & ct.Type_Flags{.Any, .Unknown}) != {} {
+						return _resolve_conditional_branch(c, cur_data, cur_mapper, true)
+					}
+					rest_check := _get_restrictive_instantiation(c, inst_check, 0)
+					rest_ext := _get_restrictive_instantiation(c, inst_ext, 0)
+					if is_type_assignable_to(c, rest_check, rest_ext) {
+						return _resolve_conditional_branch(c, cur_data, cur_mapper, true)
+					}
+				}
+			}
 			if cur_cond_id != ct.TYPE_NONE && cur_mapper == ct.store_conditional(&c.store, cur_cond_id).mapper {
 				return cur_cond_id
 			}
@@ -1483,25 +1551,294 @@ _try_prepare_tail_alias_step :: proc(
 	return next_data, next_mapper, true
 }
 
-// Compute the base constraint (`true_branch | false_branch`) of a deferred conditional type
-// (used by `relater.odin` so e.g. `Exclude<keyof T, K>` is assignable to `keyof T`).
+// Resolve the true branch of a deferred conditional type, substituting `T` with
+// `Substitution_Type(base = T, constraint = U)` so `T` is narrowed to `U` inside the true branch!
 @(private = "package", require_results)
-get_conditional_base_constraint :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_Id {
+get_conditional_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_Id {
 	cd := ct.store_conditional(&c.store, cond_id)
 	if cd == nil {
 		return ct.TYPE_UNKNOWN
 	}
-	data := cd^
+	if cd.resolved_true != ct.TYPE_NONE {
+		return cd.resolved_true
+	}
 	if c.eval_depth >= MAX_EVAL_DEPTH {
 		return ct.TYPE_UNKNOWN
 	}
 	c.eval_depth += 1
 	defer c.eval_depth -= 1
 
-	t_res := _resolve_conditional_branch(c, data, data.mapper, true)
-	f_res := _resolve_conditional_branch(c, data, data.mapper, false)
+	data := cd^
+	branch_mapper := data.mapper
+
+	// If check_type is a Type_Parameter `T`, substitute `T -> Substitution(base = T, constraint = inst_ext)`.
+	inst_check := instantiate_type(c, data.check_type, data.mapper)
+	if ct.store_kind(&c.store, inst_check) == .Type_Parameter {
+		inst_ext := instantiate_type(c, data.extends_type, data.mapper)
+		if inst_ext != ct.TYPE_NONE && inst_ext != ct.TYPE_ERROR && inst_ext != inst_check {
+			sub_t, _ := ct.make_substitution_type(&c.store, inst_check, inst_ext, false)
+			// Bind both original `data.check_type` and `inst_check` so AST references to `T` get the substitution!
+			sm, _ := ct.make_simple_mapper(&c.store, data.check_type, sub_t)
+			branch_mapper, _ = ct.merge_mappers(&c.store, sm, branch_mapper)
+			if inst_check != data.check_type {
+				sm2, _ := ct.make_simple_mapper(&c.store, inst_check, sub_t)
+				branch_mapper, _ = ct.merge_mappers(&c.store, sm2, branch_mapper)
+			}
+		}
+	}
+
+	res := _resolve_conditional_branch(c, data, branch_mapper, true)
+	if cd_now := ct.store_conditional(&c.store, cond_id); cd_now != nil {
+		cd_now.resolved_true = res
+	}
+	return res
+}
+
+// Resolve and cache the false branch of a deferred conditional type.
+@(private = "package", require_results)
+get_conditional_false_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_Id {
+	cd := ct.store_conditional(&c.store, cond_id)
+	if cd == nil {
+		return ct.TYPE_UNKNOWN
+	}
+	if cd.resolved_false != ct.TYPE_NONE {
+		return cd.resolved_false
+	}
+	if c.eval_depth >= MAX_EVAL_DEPTH {
+		return ct.TYPE_UNKNOWN
+	}
+	c.eval_depth += 1
+	defer c.eval_depth -= 1
+
+	data := cd^
+	res := _resolve_conditional_branch(c, data, data.mapper, false)
+	if cd_now := ct.store_conditional(&c.store, cond_id); cd_now != nil {
+		cd_now.resolved_false = res
+	}
+	return res
+}
+
+// Compute the base constraint (`true_branch | false_branch`) of a deferred conditional type
+// (used by `relater.odin` so e.g. `Exclude<keyof T, K>` is assignable to `keyof T`,
+// and `T extends string ? T : never` is assignable to `string` via `Substitution_Type`!).
+@(private = "package", require_results)
+get_conditional_base_constraint :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_Id {
+	cd := ct.store_conditional(&c.store, cond_id)
+	if cd == nil {
+		return ct.TYPE_UNKNOWN
+	}
+	t_res := get_conditional_true_type(c, cond_id)
+	f_res := get_conditional_false_type(c, cond_id)
 	u, _ := ct.make_union2(&c.store, t_res, f_res)
 	return u
+}
+
+// Permissive instantiation for deferred conditionals: replaces every free Type_Parameter
+// with `TYPE_WILDCARD` (which matches anything), allowing early detection of definitely-false branches.
+@(private = "file", require_results)
+_get_permissive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> ct.Type_Id {
+	if depth >= 16 || id == ct.TYPE_NONE {
+		return id
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return id
+	}
+	#partial switch h.kind {
+	case .Intrinsic, .Literal, .Unique_Symbol:
+		return id
+	case .Type_Parameter:
+		return ct.TYPE_WILDCARD
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, id); sub != nil {
+			return _get_permissive_instantiation(c, sub.base_type, depth + 1)
+		}
+		return ct.TYPE_WILDCARD
+	case .Union:
+		if u := ct.store_union(&c.store, id); u != nil && len(u.types) > 0 {
+			parts, err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+			if err != nil {
+				return ct.TYPE_WILDCARD
+			}
+			defer delete(parts, c.heap_alloc)
+			copy(parts, u.types)
+			changed := false
+			for m, i in parts {
+				pm := _get_permissive_instantiation(c, m, depth + 1)
+				if pm != m {
+					changed = true
+				}
+				parts[i] = pm
+			}
+			if !changed {
+				return id
+			}
+			res, _ := ct.make_union(&c.store, parts)
+			return res
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, id); inter != nil && len(inter.types) > 0 {
+			parts, err := make([]ct.Type_Id, len(inter.types), c.heap_alloc)
+			if err != nil {
+				return ct.TYPE_WILDCARD
+			}
+			defer delete(parts, c.heap_alloc)
+			copy(parts, inter.types)
+			changed := false
+			for m, i in parts {
+				pm := _get_permissive_instantiation(c, m, depth + 1)
+				if pm != m {
+					changed = true
+				}
+				parts[i] = pm
+			}
+			if !changed {
+				return id
+			}
+			res, _ := ct.make_intersection(&c.store, parts)
+			return res
+		}
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, id); tup != nil && len(tup.elem_types) > 0 {
+			elems, e1 := make([]ct.Type_Id, len(tup.elem_types), c.heap_alloc)
+			flags, e2 := make([]ct.Tuple_Elem_Flags, len(tup.elem_flags), c.heap_alloc)
+			if e1 != nil || e2 != nil {
+				delete(elems, c.heap_alloc)
+				delete(flags, c.heap_alloc)
+				return ct.TYPE_WILDCARD
+			}
+			defer {
+				delete(elems, c.heap_alloc)
+				delete(flags, c.heap_alloc)
+			}
+			copy(elems, tup.elem_types)
+			copy(flags, tup.elem_flags)
+			is_ro := tup.is_readonly
+			changed := false
+			for el, i in elems {
+				pel := _get_permissive_instantiation(c, el, depth + 1)
+				if pel != el {
+					changed = true
+				}
+				elems[i] = pel
+			}
+			if !changed {
+				return id
+			}
+			return eval_tuple_type(c, elems, flags, nil, is_ro)
+		}
+	case .Object:
+		if (.Reference in h.object_flags) {
+			if obj := ct.store_object(&c.store, id); obj != nil && obj.target != ct.TYPE_NONE && len(obj.type_args) > 0 {
+				target := obj.target
+				args, err := make([]ct.Type_Id, len(obj.type_args), c.heap_alloc)
+				if err != nil {
+					return ct.TYPE_WILDCARD
+				}
+				defer delete(args, c.heap_alloc)
+				copy(args, obj.type_args)
+				changed := false
+				for a, i in args {
+					pa := _get_permissive_instantiation(c, a, depth + 1)
+					if pa != a {
+						changed = true
+					}
+					args[i] = pa
+				}
+				if !changed {
+					return id
+				}
+				res, _ := ct.make_type_reference(&c.store, target, args)
+				return res
+			}
+		}
+	case .Index, .Indexed_Access, .Conditional, .Mapped, .Template_Literal, .String_Mapping:
+		return ct.TYPE_WILDCARD
+	}
+	return id
+}
+
+// Restrictive instantiation for deferred conditionals: replaces unconstrained or constrained
+// Type_Parameters with their base constraints (or `unknown` if unconstrained), allowing early
+// detection of definitely-true non-distributive branches (e.g. `[T] extends [unknown]`, `T[] extends readonly unknown[]`).
+@(private = "file", require_results)
+_get_restrictive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> ct.Type_Id {
+	if depth >= 16 || id == ct.TYPE_NONE {
+		return id
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return id
+	}
+	#partial switch h.kind {
+	case .Intrinsic, .Literal, .Unique_Symbol:
+		return id
+	case .Type_Parameter:
+		con := get_type_param_constraint(c, id)
+		if con != ct.TYPE_NONE && con != id {
+			// Avoid collapsing `T extends { x: any }` prematurely: if constraint contains `any`, keep `unknown`!
+			if (ct.store_flags(&c.store, con) & ct.Type_Flags{.Any}) != {} {
+				return ct.TYPE_UNKNOWN
+			}
+			return con
+		}
+		return ct.TYPE_UNKNOWN
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, id); tup != nil && len(tup.elem_types) > 0 {
+			elems, e1 := make([]ct.Type_Id, len(tup.elem_types), c.heap_alloc)
+			flags, e2 := make([]ct.Tuple_Elem_Flags, len(tup.elem_flags), c.heap_alloc)
+			if e1 != nil || e2 != nil {
+				delete(elems, c.heap_alloc)
+				delete(flags, c.heap_alloc)
+				return id
+			}
+			defer {
+				delete(elems, c.heap_alloc)
+				delete(flags, c.heap_alloc)
+			}
+			copy(elems, tup.elem_types)
+			copy(flags, tup.elem_flags)
+			is_ro := tup.is_readonly
+			changed := false
+			for el, i in elems {
+				rel := _get_restrictive_instantiation(c, el, depth + 1)
+				if rel != el {
+					changed = true
+				}
+				elems[i] = rel
+			}
+			if !changed {
+				return id
+			}
+			return eval_tuple_type(c, elems, flags, nil, is_ro)
+		}
+	case .Object:
+		if (.Reference in h.object_flags) {
+			if obj := ct.store_object(&c.store, id); obj != nil && obj.target != ct.TYPE_NONE && len(obj.type_args) > 0 {
+				target := obj.target
+				args, err := make([]ct.Type_Id, len(obj.type_args), c.heap_alloc)
+				if err != nil {
+					return id
+				}
+				defer delete(args, c.heap_alloc)
+				copy(args, obj.type_args)
+				changed := false
+				for a, i in args {
+					ra := _get_restrictive_instantiation(c, a, depth + 1)
+					if ra != a {
+						changed = true
+					}
+					args[i] = ra
+				}
+				if !changed {
+					return id
+				}
+				res, _ := ct.make_type_reference(&c.store, target, args)
+				return res
+			}
+		}
+	}
+	return id
 }
 
 // =============================================================================
@@ -2465,6 +2802,9 @@ eval_template_literal_type :: proc(
 ) -> ct.Type_Id {
 	if len(texts) == 0 {
 		return ct.TYPE_STRING
+	}
+	if !_bump_instantiation_budget(c, span) {
+		return ct.TYPE_ERROR
 	}
 	if len(types) == 0 {
 		atom := intern_str(c, texts[0])

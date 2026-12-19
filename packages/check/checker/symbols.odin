@@ -9,6 +9,7 @@ import sp "mimir:span"
 import "mimir:str"
 import "mimir:syntax"
 import binder "mimir_check:binder"
+import program "mimir_check:program"
 import ct "mimir_check:types"
 
 // =============================================================================
@@ -39,6 +40,11 @@ get_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_
 	// Follow import / export / `import x = ...` aliases transparently.
 	if .Alias in sym.flags && sym.alias_kind != .None {
 		if target_sym, ok := binder.resolve_alias(c.pb, sym_id); ok && target_sym != sym_id {
+			t := get_type_of_symbol(c, target_sym)
+			c.symbol_types[sym_id] = t
+			return t
+		}
+		if target_sym, ok := _resolve_wildcard_ambient_alias(c, sym); ok && target_sym != sym_id {
 			t := get_type_of_symbol(c, target_sym)
 			c.symbol_types[sym_id] = t
 			return t
@@ -91,6 +97,11 @@ get_declared_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 
 	if .Alias in sym.flags && sym.alias_kind != .None {
 		if target_sym, ok := binder.resolve_alias(c.pb, sym_id); ok && target_sym != sym_id {
+			t := get_declared_type_of_symbol(c, target_sym)
+			c.declared_types[sym_id] = t
+			return t
+		}
+		if target_sym, ok := _resolve_wildcard_ambient_alias(c, sym); ok && target_sym != sym_id {
 			t := get_declared_type_of_symbol(c, target_sym)
 			c.declared_types[sym_id] = t
 			return t
@@ -212,6 +223,11 @@ _resolve_variable_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 	if decl_ref == binder.NODE_REF_NONE {
 		return ct.TYPE_ANY
 	}
+	save_diags := c.diags
+	if _should_suppress_diags_for_file(c, decl_ref.file) {
+		c.diags = nil
+	}
+	defer c.diags = save_diags
 	f := binder.get_file(c.pb, decl_ref.file)
 	if f == nil || int(decl_ref.node) >= len(f.nodes) {
 		return ct.TYPE_ANY
@@ -226,7 +242,23 @@ _resolve_variable_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 		if d.type_annotation != nil {
 			return get_type_from_type_annotation(c, decl_ref.file, d.type_annotation)
 		}
+		// Check secondary merged `declare var` declarations (e.g. lib.es5.d.ts + lib.dom.d.ts).
+		for extra_ref in sym.declarations {
+			if extra_ref == decl_ref {
+				continue
+			}
+			ef := binder.get_file(c.pb, extra_ref.file)
+			if ef == nil || int(extra_ref.node) >= len(ef.nodes) {
+				continue
+			}
+			if ed, is_vd := ef.nodes[extra_ref.node].(^ast.Variable_Declarator); is_vd && ed != nil && ed.type_annotation != nil {
+				return get_type_from_type_annotation(c, extra_ref.file, ed.type_annotation)
+			}
+		}
 		if d.init != nil {
+			if !c.in_const_context && _is_empty_array_literal(d.init) {
+				return make_evolving_array_type(c)
+			}
 			is_const := d.kind == .Const || d.kind == .Using || d.kind == .Await_Using
 			init_t := check_expr(c, decl_ref.file, d.init)
 			if is_const {
@@ -418,11 +450,22 @@ _build_function_node_signature :: proc(
 		false,
 	)
 
-	// If return type annotation is omitted on a function with a body, infer return type!
+	// If return type annotation is omitted on a function with a body, infer return type
+	// and (TS 5.5) infer type predicates for single-return narrowing functions!
 	if fn.return_type == nil && fn.body != nil {
-		inferred := _infer_function_body_return_type(c, file_id, fn.body, .Async in fn.flags, .Generator in fn.flags)
+		is_async := .Async in fn.flags
+		is_gen := .Generator in fn.flags
+		inferred := _infer_function_body_return_type(c, file_id, fn.body, is_async, is_gen)
 		if sig := ct.store_signature(&c.store, sig_id); sig != nil {
 			sig.return_type = inferred
+			if !is_async && !is_gen && sig.predicate.kind == .None && len(sig.params) > 0 {
+				params_snap, _ := make([]ct.Param_Info, len(sig.params), c.heap_alloc)
+				defer delete(params_snap, c.heap_alloc)
+				copy(params_snap, sig.params)
+				if pred := infer_type_predicate_from_expr(c, file_id, params_snap, nil, fn.body, inferred); pred.kind != .None {
+					ct.store_signature(&c.store, sig_id).predicate = pred
+				}
+			}
 		}
 	}
 	return sig_id
@@ -574,7 +617,13 @@ _create_interface_shell :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Ty
 	// Cache immediately so recursive references (`interface Node { next?: Node }`) hit cache!
 	c.declared_types[sym.id] = obj_id
 
-	// Resolve type parameters from first declaration that has them.
+	// Create dedicated polymorphic `this` type parameter constrained to this interface.
+	if this_tp, tp_err := ct.make_type_param(&c.store, sym.id, c.atom_this, obj_id, ct.TYPE_NONE, true, false); tp_err == nil {
+		ct.store_object(&c.store, obj_id).this_type = this_tp
+	}
+
+	// Resolve type parameters from first declaration that has them, and unify type-param symbols
+	// across ALL merged declarations (e.g. lib.es5.d.ts + lib.es2015.d.ts + declare global/module).
 	for ref in sym.declarations {
 		f := binder.get_file(c.pb, ref.file)
 		if f == nil || int(ref.node) >= len(f.nodes) {
@@ -582,13 +631,19 @@ _create_interface_shell :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Ty
 		}
 		if iface, ok := f.nodes[ref.node].(^ast.Ts_Interface_Declaration); ok && iface != nil {
 			if iface.type_parameters != nil && len(iface.type_parameters.params) > 0 {
+				save_diags := c.diags
+				if _should_suppress_diags_for_file(c, ref.file) {
+					c.diags = nil
+				}
 				tparams := _resolve_type_param_list(c, ref.file, iface.type_parameters)
+				c.diags = save_diags
 				defer delete(tparams, c.heap_alloc)
 				if len(tparams) > 0 {
 					tp_copy, _ := make([]ct.Type_Id, len(tparams), c.store.alloc)
 					copy(tp_copy, tparams)
 					ct.store_object(&c.store, obj_id).type_params = tp_copy
 					ct.store_header(&c.store, obj_id).object_flags += {.Is_Generic_Object_Type}
+					_unify_merged_type_params(c, sym, tp_copy)
 				}
 				break
 			}
@@ -605,6 +660,11 @@ _create_class_instance_shell :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> 
 	}
 	c.declared_types[sym.id] = obj_id
 
+	// Create dedicated polymorphic `this` type parameter constrained to this class instance.
+	if this_tp, tp_err := ct.make_type_param(&c.store, sym.id, c.atom_this, obj_id, ct.TYPE_NONE, true, false); tp_err == nil {
+		ct.store_object(&c.store, obj_id).this_type = this_tp
+	}
+
 	for ref in sym.declarations {
 		f := binder.get_file(c.pb, ref.file)
 		if f == nil || int(ref.node) >= len(f.nodes) {
@@ -612,19 +672,63 @@ _create_class_instance_shell :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> 
 		}
 		if cls, ok := f.nodes[ref.node].(^ast.Class_Node); ok && cls != nil {
 			if cls.type_parameters != nil && len(cls.type_parameters.params) > 0 {
+				save_diags := c.diags
+				if _should_suppress_diags_for_file(c, ref.file) {
+					c.diags = nil
+				}
 				tparams := _resolve_type_param_list(c, ref.file, cls.type_parameters)
+				c.diags = save_diags
 				defer delete(tparams, c.heap_alloc)
 				if len(tparams) > 0 {
 					tp_copy, _ := make([]ct.Type_Id, len(tparams), c.store.alloc)
 					copy(tp_copy, tparams)
 					ct.store_object(&c.store, obj_id).type_params = tp_copy
 					ct.store_header(&c.store, obj_id).object_flags += {.Is_Generic_Object_Type}
+					_unify_merged_type_params(c, sym, tp_copy)
 				}
 			}
 			break
 		}
 	}
 	return obj_id
+}
+
+// Map type-parameter symbols from secondary merged declarations of a generic interface/class
+// to the canonical Type_Ids created by the primary declaration.
+@(private = "file")
+_unify_merged_type_params :: proc(c: ^Checker, sym: ^binder.Check_Symbol, canonical: []ct.Type_Id) {
+	if len(canonical) == 0 || len(sym.declarations) <= 1 {
+		return
+	}
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		tp_decl: ^ast.Ts_Type_Parameter_Declaration
+		#partial switch d in f.nodes[ref.node] {
+		case ^ast.Ts_Interface_Declaration:
+			if d != nil {
+				tp_decl = d.type_parameters
+			}
+		case ^ast.Class_Node:
+			if d != nil {
+				tp_decl = d.type_parameters
+			}
+		}
+		if tp_decl == nil {
+			continue
+		}
+		for param, idx in tp_decl.params {
+			if param == nil || idx >= len(canonical) {
+				break
+			}
+			psym := _node_symbol(c, ref.file, param.id)
+			if psym != binder.SYMBOL_ID_NONE && int(psym) < len(c.declared_types) && c.declared_types[psym] == ct.TYPE_NONE {
+				c.declared_types[psym] = canonical[idx]
+			}
+		}
+	}
 }
 
 // Lazily populate properties, signatures, indexers, and inherited heritage members of any Object type.
@@ -660,14 +764,7 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 			return
 		}
 
-		mapper := ct.store_object(&c.store, type_id).mapper
-		if mapper == ct.MAPPER_ID_NONE && len(tobj.type_params) > 0 && len(args_copy) > 0 {
-			tp_copy, _ := make([]ct.Type_Id, len(tobj.type_params), c.heap_alloc)
-			defer delete(tp_copy, c.heap_alloc)
-			copy(tp_copy, tobj.type_params)
-			mapper, _ = ct.make_array_mapper(&c.store, tp_copy, args_copy)
-			ct.store_object(&c.store, type_id).mapper = mapper
-		}
+		mapper := _get_or_create_ref_mapper(c, type_id, target)
 
 		// Snapshot target's members before instantiating (store arrays may grow!).
 		tobj = ct.store_object(&c.store, target)
@@ -694,7 +791,7 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 			}
 			np := p
 			if mapper != ct.MAPPER_ID_NONE {
-				np.type_id = instantiate_type(c, p.type_id, mapper)
+				np.type_id = _rebind_instantiated_callable_tparams(c, instantiate_type(c, p.type_id, mapper), mapper)
 				if p.write_type_id != ct.TYPE_NONE {
 					np.write_type_id = instantiate_type(c, p.write_type_id, mapper)
 				}
@@ -702,7 +799,7 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 			_ = ct.object_add_prop(ct.store_object(&c.store, type_id), np, c.store.alloc)
 		}
 		for sid in calls_snap {
-			ns := instantiate_signature(c, sid, mapper) if mapper != ct.MAPPER_ID_NONE else sid
+			ns := _rebind_instantiated_sig_tparams(c, instantiate_signature(c, sid, mapper), mapper) if mapper != ct.MAPPER_ID_NONE else sid
 			o := ct.store_object(&c.store, type_id)
 			if cap(o.call_sigs) == 0 {
 				o.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
@@ -742,8 +839,9 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		return
 	}
 
+	this_t := obj.this_type if obj.this_type != ct.TYPE_NONE else type_id
 	save_this := c.cur_this_type
-	c.cur_this_type = type_id
+	c.cur_this_type = this_t
 	defer c.cur_this_type = save_this
 
 	// Populate own members from all declarations (supports interface merging & class+interface merging!).
@@ -751,6 +849,10 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		f := binder.get_file(c.pb, ref.file)
 		if f == nil || int(ref.node) >= len(f.nodes) {
 			continue
+		}
+		save_diags := c.diags
+		if _should_suppress_diags_for_file(c, ref.file) {
+			c.diags = nil
 		}
 		#partial switch d in f.nodes[ref.node] {
 		case ^ast.Ts_Interface_Declaration:
@@ -762,6 +864,7 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 				_populate_class_instance_members(c, ref.file, type_id, d, sym.id)
 			}
 		}
+		c.diags = save_diags
 	}
 
 	// Resolve heritage (`extends`) with circular-base guard.
@@ -784,9 +887,14 @@ _resolve_heritage_for_symbol :: proc(c: ^Checker, obj_id: ct.Type_Id, sym: ^bind
 		if f == nil || int(ref.node) >= len(f.nodes) {
 			continue
 		}
+		save_diags := c.diags
+		if _should_suppress_diags_for_file(c, ref.file) {
+			c.diags = nil
+		}
 		#partial switch d in f.nodes[ref.node] {
 		case ^ast.Ts_Interface_Declaration:
 			if d == nil {
+				c.diags = save_diags
 				continue
 			}
 			for ext in d.extends {
@@ -800,6 +908,7 @@ _resolve_heritage_for_symbol :: proc(c: ^Checker, obj_id: ct.Type_Id, sym: ^bind
 			}
 		case ^ast.Class_Node:
 			if d == nil || d.super_class == nil {
+				c.diags = save_diags
 				continue
 			}
 			base_t := _resolve_heritage_expr_as_type(c, ref.file, d.id, d.super_class, d.super_type_arguments, sym.id, ast.expr_span(d.super_class))
@@ -807,6 +916,7 @@ _resolve_heritage_for_symbol :: proc(c: ^Checker, obj_id: ct.Type_Id, sym: ^bind
 				_merge_base_type_into_object(c, obj_id, base_t)
 			}
 		}
+		c.diags = save_diags
 	}
 }
 
@@ -940,7 +1050,51 @@ _merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id) {
 	}
 	_, _ = append(&dst.base_types, base_id)
 
-	base := ct.store_object(&c.store, base_id)
+	// If `base_id` is a generic Type_Reference (e.g. `class Sub extends Box<number>`) and `dst`
+	// has a polymorphic `this_type`, instantiate directly from `base.target` mapping
+	// `[type_params -> type_args, target_this_types -> dst.this_type]` so fluent `: this`
+	// methods stay polymorphic on `Sub`!
+	base_h := ct.store_header(&c.store, base_id)
+	dst_this := ct.store_object(&c.store, dst_id).this_type
+	src_obj_id := base_id
+	inherit_mapper := ct.MAPPER_ID_NONE
+
+	if base_h != nil && (.Reference in base_h.object_flags) && dst_this != ct.TYPE_NONE {
+		ref_obj := ct.store_object(&c.store, base_id)
+		if ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
+			target := ref_obj.target
+			ensure_object_members_resolved(c, target)
+			tobj := ct.store_object(&c.store, target)
+			if tobj != nil {
+				this_tps: [dynamic; 8]ct.Type_Id
+				_collect_hierarchy_this_types(c, target, &this_tps)
+				if len(this_tps) > 0 {
+					src_obj_id = target
+					total := len(tobj.type_params) + len(this_tps)
+					srcs, _ := make([]ct.Type_Id, total, c.heap_alloc)
+					tgts, _ := make([]ct.Type_Id, total, c.heap_alloc)
+					defer {
+						delete(srcs, c.heap_alloc)
+						delete(tgts, c.heap_alloc)
+					}
+					n_tp := min(len(tobj.type_params), len(ref_obj.type_args))
+					for i in 0 ..< n_tp {
+						srcs[i] = tobj.type_params[i]
+						tgts[i] = ref_obj.type_args[i]
+					}
+					w_idx := n_tp
+					for tp in this_tps {
+						srcs[w_idx] = tp
+						tgts[w_idx] = dst_this
+						w_idx += 1
+					}
+					inherit_mapper, _ = ct.make_array_mapper(&c.store, srcs[:w_idx], tgts[:w_idx])
+				}
+			}
+		}
+	}
+
+	base := ct.store_object(&c.store, src_obj_id)
 	if base == nil {
 		return
 	}
@@ -967,30 +1121,43 @@ _merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id) {
 		if _, exists := ct.object_find_prop(dst, p.name); !exists {
 			inherited := p
 			inherited.flags += {.Inherited}
-			_ = ct.object_add_prop(dst, inherited, c.store.alloc)
+			if inherit_mapper != ct.MAPPER_ID_NONE {
+				inherited.type_id = instantiate_type(c, p.type_id, inherit_mapper)
+				if p.write_type_id != ct.TYPE_NONE {
+					inherited.write_type_id = instantiate_type(c, p.write_type_id, inherit_mapper)
+				}
+			}
+			_ = ct.object_add_prop(ct.store_object(&c.store, dst_id), inherited, c.store.alloc)
 		}
 	}
 	for sid in calls_snap {
+		ns := instantiate_signature(c, sid, inherit_mapper) if inherit_mapper != ct.MAPPER_ID_NONE else sid
 		dst = ct.store_object(&c.store, dst_id)
 		if cap(dst.call_sigs) == 0 {
 			dst.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
 		}
-		_, _ = append(&dst.call_sigs, sid)
+		_, _ = append(&dst.call_sigs, ns)
 	}
 	for sid in ctors_snap {
+		ns := instantiate_signature(c, sid, inherit_mapper) if inherit_mapper != ct.MAPPER_ID_NONE else sid
 		dst = ct.store_object(&c.store, dst_id)
 		if cap(dst.construct_sigs) == 0 {
 			dst.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
 		}
-		_, _ = append(&dst.construct_sigs, sid)
+		_, _ = append(&dst.construct_sigs, ns)
 	}
 	for ii in idx_snap {
+		nii := ii
+		if inherit_mapper != ct.MAPPER_ID_NONE {
+			nii.key_type = instantiate_type(c, ii.key_type, inherit_mapper)
+			nii.value_type = instantiate_type(c, ii.value_type, inherit_mapper)
+		}
 		dst = ct.store_object(&c.store, dst_id)
-		if _, has_same := _find_index_value_type(dst, ii.key_type); !has_same {
+		if _, has_same := _find_index_value_type(dst, nii.key_type); !has_same {
 			if cap(dst.index_infos) == 0 {
 				dst.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
 			}
-			_, _ = append(&dst.index_infos, ii)
+			_, _ = append(&dst.index_infos, nii)
 		}
 	}
 }
@@ -1528,6 +1695,11 @@ _resolve_type_alias_body :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.T
 	if decl == nil {
 		return ct.TYPE_ERROR
 	}
+	save_diags := c.diags
+	if _should_suppress_diags_for_file(c, file_id) {
+		c.diags = nil
+	}
+	defer c.diags = save_diags
 	// Ensure type parameters are registered before resolving alias RHS.
 	if decl.type_parameters != nil {
 		tps := _resolve_type_param_list(c, file_id, decl.type_parameters)
@@ -1550,6 +1722,11 @@ _resolve_type_param_symbol :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct
 		return id
 	}
 	if tp, ok := f.nodes[ref.node].(^ast.Ts_Type_Parameter); ok && tp != nil {
+		save_diags := c.diags
+		if _should_suppress_diags_for_file(c, ref.file) {
+			c.diags = nil
+		}
+		defer c.diags = save_diags
 		id, _ := ct.make_type_param(&c.store, sym.id, sym.name, ct.TYPE_NONE, ct.TYPE_NONE, false, .Const in tp.flags)
 		c.declared_types[sym.id] = id
 		if tp.constraint != nil {
@@ -2130,7 +2307,7 @@ get_instantiated_property_of_ref :: proc(
 	mapper := _get_or_create_ref_mapper(c, ref_id, target)
 	inst_prop := raw_prop
 	if mapper != ct.MAPPER_ID_NONE {
-		inst_prop.type_id = instantiate_type(c, raw_prop.type_id, mapper)
+		inst_prop.type_id = _rebind_instantiated_callable_tparams(c, instantiate_type(c, raw_prop.type_id, mapper), mapper)
 		if raw_prop.write_type_id != ct.TYPE_NONE {
 			inst_prop.write_type_id = instantiate_type(c, raw_prop.write_type_id, mapper)
 		}
@@ -2149,11 +2326,21 @@ _get_or_create_ref_mapper :: proc(c: ^Checker, ref_id, target: ct.Type_Id) -> ct
 		return obj.mapper
 	}
 	tobj := ct.store_object(&c.store, target)
-	if tobj == nil || len(tobj.type_params) == 0 || len(obj.type_args) == 0 {
+	if tobj == nil {
 		return ct.MAPPER_ID_NONE
 	}
-	tp_copy, e1 := make([]ct.Type_Id, len(tobj.type_params), c.heap_alloc)
-	args_copy, e2 := make([]ct.Type_Id, len(obj.type_args), c.heap_alloc)
+
+	this_tps: [dynamic; 8]ct.Type_Id
+	_collect_hierarchy_this_types(c, target, &this_tps)
+
+	n_tp := min(len(tobj.type_params), len(obj.type_args))
+	total := n_tp + len(this_tps)
+	if total == 0 {
+		return ct.MAPPER_ID_NONE
+	}
+
+	tp_copy, e1 := make([]ct.Type_Id, total, c.heap_alloc)
+	args_copy, e2 := make([]ct.Type_Id, total, c.heap_alloc)
 	if e1 != nil || e2 != nil {
 		delete(tp_copy, c.heap_alloc)
 		delete(args_copy, c.heap_alloc)
@@ -2163,8 +2350,14 @@ _get_or_create_ref_mapper :: proc(c: ^Checker, ref_id, target: ct.Type_Id) -> ct
 		delete(tp_copy, c.heap_alloc)
 		delete(args_copy, c.heap_alloc)
 	}
-	copy(tp_copy, tobj.type_params)
-	copy(args_copy, obj.type_args)
+	for i in 0 ..< n_tp {
+		tp_copy[i] = tobj.type_params[i]
+		args_copy[i] = obj.type_args[i]
+	}
+	for tp, i in this_tps {
+		tp_copy[n_tp + i] = tp
+		args_copy[n_tp + i] = ref_id
+	}
 	mapper, _ := ct.make_array_mapper(&c.store, tp_copy, args_copy)
 	ct.store_object(&c.store, ref_id).mapper = mapper
 	return mapper
@@ -2234,7 +2427,11 @@ get_property_of_type :: proc(
 		obj := ct.store_object(&c.store, type_id)
 		if obj != nil {
 			if p, ok := ct.object_find_prop(obj, prop_name); ok {
-				return p^, true
+				prop := p^
+				if (.Reference not_in obj_flags) && (obj.this_type != ct.TYPE_NONE || len(obj.base_types) > 0) {
+					prop = _instantiate_prop_this_types(c, prop, type_id, type_id)
+				}
+				return prop, true
 			}
 			has_sigs := len(obj.call_sigs) > 0 || len(obj.construct_sigs) > 0
 			// Fallback to global `Function` properties (call/apply/bind) for callables.
@@ -2389,7 +2586,26 @@ get_property_of_type :: proc(
 		}
 		return {}, false
 
-	case .Type_Parameter, .Intrinsic, .Literal, .Unique_Symbol, .Template_Literal, .String_Mapping, .Substitution:
+	case .Type_Parameter:
+		// Polymorphic `this` type parameter: look up on constraint object and keep `this` bound to `type_id`!
+		if tp := ct.store_type_param(&c.store, type_id); tp != nil && tp.is_this_type && tp.constraint != ct.TYPE_NONE {
+			con := tp.constraint
+			if ct.store_kind(&c.store, con) == .Object {
+				ensure_object_members_resolved(c, con)
+				if cobj := ct.store_object(&c.store, con); cobj != nil {
+					if p, ok := ct.object_find_prop(cobj, prop_name); ok {
+						return _instantiate_prop_this_types(c, p^, con, type_id), true
+					}
+				}
+			}
+		}
+		apparent := get_apparent_type(c, type_id)
+		if apparent != type_id && apparent != ct.TYPE_NONE {
+			return get_property_of_type(c, apparent, prop_name)
+		}
+		return {}, false
+
+	case .Intrinsic, .Literal, .Unique_Symbol, .Template_Literal, .String_Mapping, .Substitution:
 		apparent := get_apparent_type(c, type_id)
 		if apparent != type_id && apparent != ct.TYPE_NONE {
 			return get_property_of_type(c, apparent, prop_name)
@@ -2574,4 +2790,454 @@ _is_class_derived_from :: proc(c: ^Checker, derived_sym, base_sym: binder.Symbol
 		cur = next_sym
 	}
 	return false
+}
+
+// =============================================================================
+// Phase 4B: Polymorphic `this`, Evolving Arrays & Wildcard Ambient Helpers
+// =============================================================================
+
+// Create a fresh evolving array type (`Object_Flag.Evolving_Array`) backed by `Array<any>`.
+// Mutation sites (`arr.push(...)`, `arr[0] = ...`) accept any element type, while read sites
+// run CFA over `Flow_Flag.Array_Mutation` nodes to compute the evolved element union!
+@(private = "package", require_results)
+make_evolving_array_type :: proc(c: ^Checker) -> ct.Type_Id {
+	_ensure_globals_cached(c)
+	target_sym := c.global_array_sym
+	target_type := ct.TYPE_NONE
+	if target_sym != binder.SYMBOL_ID_NONE {
+		target_type = get_declared_type_of_symbol(c, target_sym)
+	} else {
+		target_type = _get_or_create_fallback_array_target(c, false)
+	}
+	th := ct.store_header(&c.store, target_type)
+	tobj := ct.store_object(&c.store, target_type)
+	sym_id := th.symbol if th != nil else binder.SYMBOL_ID_NONE
+	name := tobj.name if tobj != nil else c.atom_array
+
+	obj_id, err := ct.make_object_type(&c.store, {.Reference, .Evolving_Array}, sym_id, name)
+	if err != nil {
+		return make_array_type(c, ct.TYPE_ANY, false)
+	}
+	args, a_err := make([]ct.Type_Id, 1, c.store.alloc)
+	if a_err != nil {
+		return make_array_type(c, ct.TYPE_ANY, false)
+	}
+	args[0] = ct.TYPE_ANY
+	o := ct.store_object(&c.store, obj_id)
+	o.target = target_type
+	o.type_args = args
+	o.evolving_element_type = ct.TYPE_AUTO
+	return obj_id
+}
+
+@(private = "package", require_results)
+_is_empty_array_literal :: proc "contextless" (expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	arr, is_arr := ast.expr_without_parens(expr).(^ast.Array_Expr)
+	return is_arr && arr != nil && len(arr.elements) == 0
+}
+
+// Collect `obj_id.this_type` and all inherited base `this_type`s into `out` (deduplicated).
+@(private = "file")
+_collect_hierarchy_this_types :: proc(
+	c: ^Checker,
+	obj_id: ct.Type_Id,
+	out: ^[dynamic; 8]ct.Type_Id,
+	depth: int = 0,
+) {
+	if depth >= 16 || obj_id == ct.TYPE_NONE || len(out) >= cap(out) {
+		return
+	}
+	h := ct.store_header(&c.store, obj_id)
+	if h == nil || h.kind != .Object {
+		return
+	}
+	obj := ct.store_object(&c.store, obj_id)
+	if obj == nil {
+		return
+	}
+	if obj.this_type != ct.TYPE_NONE {
+		dup := false
+		for existing in out {
+			if existing == obj.this_type {
+				dup = true
+				break
+			}
+		}
+		if !dup && len(out) < cap(out) {
+			append(out, obj.this_type)
+		}
+	}
+	if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE {
+		_collect_hierarchy_this_types(c, obj.target, out, depth + 1)
+	}
+	for bt in obj.base_types {
+		_collect_hierarchy_this_types(c, bt, out, depth + 1)
+	}
+}
+
+// Substitute any polymorphic `this_type` from `owner_obj_id`'s class/interface hierarchy with
+// `receiver_t` on `prop` (fast zero-alloc skip when `prop` does not mention any `this_type`).
+@(private = "file", require_results)
+_instantiate_prop_this_types :: proc(
+	c: ^Checker,
+	prop: ct.Prop_Info,
+	owner_obj_id: ct.Type_Id,
+	receiver_t: ct.Type_Id,
+) -> ct.Prop_Info {
+	if prop.type_id < ct.TYPE_FIRST_DYNAMIC && prop.write_type_id < ct.TYPE_FIRST_DYNAMIC {
+		return prop
+	}
+	this_tps: [dynamic; 8]ct.Type_Id
+	_collect_hierarchy_this_types(c, owner_obj_id, &this_tps)
+	if len(this_tps) == 0 {
+		return prop
+	}
+	// If all hierarchy this_types already equal receiver_t, nothing to substitute!
+	if len(this_tps) == 1 && this_tps[0] == receiver_t {
+		return prop
+	}
+	needs_r := _type_contains_any_target(c, prop.type_id, this_tps[:], 0)
+	needs_w := prop.write_type_id != ct.TYPE_NONE && _type_contains_any_target(c, prop.write_type_id, this_tps[:], 0)
+	if !needs_r && !needs_w {
+		return prop
+	}
+	targets: [8]ct.Type_Id
+	for i in 0 ..< len(this_tps) {
+		targets[i] = receiver_t
+	}
+	mapper, err := ct.make_array_mapper(&c.store, this_tps[:], targets[:len(this_tps)])
+	if err != nil || mapper == ct.MAPPER_ID_NONE {
+		return prop
+	}
+	out := prop
+	if needs_r {
+		out.type_id = instantiate_type(c, prop.type_id, mapper)
+	}
+	if needs_w {
+		out.write_type_id = instantiate_type(c, prop.write_type_id, mapper)
+	}
+	return out
+}
+
+@(private = "file", require_results)
+_type_contains_any_target :: proc(
+	c: ^Checker,
+	tid: ct.Type_Id,
+	targets: []ct.Type_Id,
+	depth: int,
+) -> bool {
+	if tid < ct.TYPE_FIRST_DYNAMIC || depth >= 6 {
+		return false
+	}
+	for t in targets {
+		if tid == t {
+			return true
+		}
+	}
+	h := ct.store_header(&c.store, tid)
+	if h == nil {
+		return false
+	}
+	#partial switch h.kind {
+	case .Union:
+		if u := ct.store_union(&c.store, tid); u != nil {
+			for m in u.types {
+				if _type_contains_any_target(c, m, targets, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, tid); inter != nil {
+			for m in inter.types {
+				if _type_contains_any_target(c, m, targets, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, tid); tup != nil {
+			for el in tup.elem_types {
+				if _type_contains_any_target(c, el, targets, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Object:
+		obj := ct.store_object(&c.store, tid)
+		if obj == nil {
+			return false
+		}
+		if .Reference in h.object_flags {
+			for a in obj.type_args {
+				if _type_contains_any_target(c, a, targets, depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
+		// Only inspect anonymous objects / callable method wrappers (not nominal classes/interfaces).
+		if (.Class in h.object_flags) || (.Interface in h.object_flags) {
+			return false
+		}
+		for sid in obj.call_sigs {
+			if sig := ct.store_signature(&c.store, sid); sig != nil {
+				if _type_contains_any_target(c, sig.return_type, targets, depth + 1) {
+					return true
+				}
+				if sig.this_param != ct.TYPE_NONE && _type_contains_any_target(c, sig.this_param, targets, depth + 1) {
+					return true
+				}
+				if sig.predicate.type_id != ct.TYPE_NONE && _type_contains_any_target(c, sig.predicate.type_id, targets, depth + 1) {
+					return true
+				}
+				for p in sig.params {
+					if _type_contains_any_target(c, p.type_id, targets, depth + 1) {
+						return true
+					}
+				}
+			}
+		}
+		for sid in obj.construct_sigs {
+			if sig := ct.store_signature(&c.store, sid); sig != nil {
+				if _type_contains_any_target(c, sig.return_type, targets, depth + 1) {
+					return true
+				}
+				for p in sig.params {
+					if _type_contains_any_target(c, p.type_id, targets, depth + 1) {
+						return true
+					}
+				}
+			}
+		}
+		for p in obj.props {
+			if _type_contains_any_target(c, p.type_id, targets, depth + 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// When checking `class C implements I`, if interface `I` mentions polymorphic `this`,
+// create a structural check view of `I` with `I`'s hierarchy `this_type`s substituted by `C`'s `this_type`.
+@(private = "package", require_results)
+_instantiate_interface_this_for_implements :: proc(
+	c: ^Checker,
+	iface_t: ct.Type_Id,
+	replacement_this: ct.Type_Id,
+) -> ct.Type_Id {
+	if iface_t == ct.TYPE_NONE || replacement_this == ct.TYPE_NONE || ct.store_kind(&c.store, iface_t) != .Object {
+		return iface_t
+	}
+	ensure_object_members_resolved(c, iface_t)
+	this_tps: [dynamic; 8]ct.Type_Id
+	_collect_hierarchy_this_types(c, iface_t, &this_tps)
+	if len(this_tps) == 0 {
+		return iface_t
+	}
+	iobj := ct.store_object(&c.store, iface_t)
+	if iobj == nil {
+		return iface_t
+	}
+	has_this := false
+	for p in iobj.props {
+		if _type_contains_any_target(c, p.type_id, this_tps[:], 0) {
+			has_this = true
+			break
+		}
+	}
+	if !has_this {
+		return iface_t
+	}
+
+	targets: [8]ct.Type_Id
+	for i in 0 ..< len(this_tps) {
+		targets[i] = replacement_this
+	}
+	mapper, err := ct.make_array_mapper(&c.store, this_tps[:], targets[:len(this_tps)])
+	if err != nil || mapper == ct.MAPPER_ID_NONE {
+		return iface_t
+	}
+
+	props_snap, _ := make([]ct.Prop_Info, len(iobj.props), c.heap_alloc)
+	defer delete(props_snap, c.heap_alloc)
+	copy(props_snap, iobj.props[:])
+
+	view_id, v_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	if v_err != nil {
+		return iface_t
+	}
+	for p in props_snap {
+		np := p
+		np.type_id = instantiate_type(c, p.type_id, mapper)
+		if p.write_type_id != ct.TYPE_NONE {
+			np.write_type_id = instantiate_type(c, p.write_type_id, mapper)
+		}
+		_ = ct.object_add_prop(ct.store_object(&c.store, view_id), np, c.store.alloc)
+	}
+	return view_id
+}
+
+// Fallback alias resolution for wildcard ambient modules (e.g. `declare module "*.css"`).
+@(private = "file", require_results)
+_resolve_wildcard_ambient_alias :: proc(
+	c: ^Checker,
+	sym: ^binder.Check_Symbol,
+) -> (binder.Symbol_Id, bool) {
+	if c == nil || c.prog == nil || sym == nil || len(sym.alias_specifier) == 0 {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	_, amb_sym, ok := program.program_match_ambient_module(c.prog, sym.alias_specifier)
+	if !ok || amb_sym == binder.SYMBOL_ID_NONE {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	#partial switch sym.alias_kind {
+	case .Namespace_Import, .Namespace_Export, .Require_Import:
+		return amb_sym, true
+	case .Named_Import, .Default_Import, .Re_Export:
+		mod := binder.get_symbol(c.pb, amb_sym)
+		if mod != nil && mod.exports != binder.SYMBOL_TABLE_ID_NONE && sym.alias_export_name != str.ATOM_NONE {
+			if exp_id, found := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, sym.alias_export_name); found {
+				return binder.get_canonical_symbol(c.pb, exp_id), true
+			}
+		}
+	}
+	return binder.SYMBOL_ID_NONE, false
+}
+
+// Return true iff diagnostics emitted while lazily resolving symbols inside `file_id`
+// should be suppressed (all standard lib files, plus `.d.ts` files under `skipLibCheck`).
+@(private = "file", require_results)
+_should_suppress_diags_for_file :: proc "contextless" (c: ^Checker, file_id: binder.File_Id) -> bool {
+	if c == nil || c.prog == nil || file_id == binder.FILE_ID_NONE {
+		return false
+	}
+	if int(file_id) < len(c.prog.files) {
+		meta := c.prog.files[file_id]
+		if meta.kind == .Lib {
+			return true
+		}
+		if c.opts.skip_lib_check && (meta.is_declaration_file || meta.is_external_lib) {
+			return true
+		}
+	}
+	return false
+}
+
+// Rebind method-level generic type parameters whose constraint or default references an outer
+// class/interface type parameter (e.g. `Array<T>.filter<S extends T>` instantiated at `T = string | number`
+// produces `S' extends string | number` so generic call constraint validation succeeds!).
+@(private = "file", require_results)
+_rebind_instantiated_callable_tparams :: proc(
+	c: ^Checker,
+	type_id: ct.Type_Id,
+	outer_mapper: ct.Mapper_Id,
+) -> ct.Type_Id {
+	if outer_mapper == ct.MAPPER_ID_NONE || type_id < ct.TYPE_FIRST_DYNAMIC {
+		return type_id
+	}
+	h := ct.store_header(&c.store, type_id)
+	if h == nil || h.kind != .Object || (.Class in h.object_flags) || (.Interface in h.object_flags) {
+		return type_id
+	}
+	obj := ct.store_object(&c.store, type_id)
+	if obj == nil || len(obj.call_sigs) == 0 {
+		return type_id
+	}
+	sig_count := len(obj.call_sigs)
+	for i in 0 ..< sig_count {
+		sid := ct.store_object(&c.store, type_id).call_sigs[i]
+		new_sid := _rebind_instantiated_sig_tparams(c, sid, outer_mapper)
+		if new_sid != sid {
+			ct.store_object(&c.store, type_id).call_sigs[i] = new_sid
+		}
+	}
+	return type_id
+}
+
+@(private = "file", require_results)
+_rebind_instantiated_sig_tparams :: proc(
+	c: ^Checker,
+	sig_id: ct.Sig_Id,
+	outer_mapper: ct.Mapper_Id,
+) -> ct.Sig_Id {
+	if sig_id == ct.SIG_ID_NONE || outer_mapper == ct.MAPPER_ID_NONE {
+		return sig_id
+	}
+	sig := ct.store_signature(&c.store, sig_id)
+	if sig == nil || len(sig.type_params) == 0 {
+		return sig_id
+	}
+	old_tps, err := make([]ct.Type_Id, len(sig.type_params), c.heap_alloc)
+	if err != nil {
+		return sig_id
+	}
+	defer delete(old_tps, c.heap_alloc)
+	copy(old_tps, sig.type_params)
+
+	new_tps, err2 := make([]ct.Type_Id, len(old_tps), c.heap_alloc)
+	if err2 != nil {
+		return sig_id
+	}
+	defer delete(new_tps, c.heap_alloc)
+
+	any_changed := false
+	for tp, i in old_tps {
+		new_tps[i] = tp
+		tpd := ct.store_type_param(&c.store, tp)
+		if tpd == nil {
+			continue
+		}
+		orig_con := tpd.constraint
+		orig_def := tpd.default_type
+		inst_con := instantiate_type(c, orig_con, outer_mapper) if orig_con != ct.TYPE_NONE else ct.TYPE_NONE
+		inst_def := instantiate_type(c, orig_def, outer_mapper) if orig_def != ct.TYPE_NONE else ct.TYPE_NONE
+		if inst_con != orig_con || inst_def != orig_def {
+			// Re-fetch tpd after instantiate_type (store pools may have grown).
+			tpd2 := ct.store_type_param(&c.store, tp)
+			if cloned, c_err := ct.make_type_param(&c.store, tpd2.symbol, tpd2.name, inst_con, inst_def, tpd2.is_this_type, tpd2.is_const); c_err == nil {
+				new_tps[i] = cloned
+				any_changed = true
+			}
+		}
+	}
+	if !any_changed {
+		return sig_id
+	}
+
+	rebind_mapper, m_err := ct.make_array_mapper(&c.store, old_tps, new_tps)
+	if m_err != nil || rebind_mapper == ct.MAPPER_ID_NONE {
+		return sig_id
+	}
+	// Substitute inter-parameter constraint/default references among `new_tps`.
+	for tp in new_tps {
+		tpd := ct.store_type_param(&c.store, tp)
+		if tpd == nil {
+			continue
+		}
+		con := tpd.constraint
+		def := tpd.default_type
+		if con != ct.TYPE_NONE {
+			nc := instantiate_type(c, con, rebind_mapper)
+			ct.store_type_param(&c.store, tp).constraint = nc
+		}
+		if def != ct.TYPE_NONE {
+			nd := instantiate_type(c, def, rebind_mapper)
+			ct.store_type_param(&c.store, tp).default_type = nd
+		}
+	}
+
+	rebound_sid := instantiate_signature(c, sig_id, rebind_mapper, false)
+	if rsig := ct.store_signature(&c.store, rebound_sid); rsig != nil {
+		tp_store, tp_err := make([]ct.Type_Id, len(new_tps), c.store.alloc)
+		if tp_err == nil {
+			copy(tp_store, new_tps)
+			rsig.type_params = tp_store
+		}
+	}
+	return rebound_sid
 }

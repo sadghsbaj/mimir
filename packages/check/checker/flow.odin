@@ -17,20 +17,28 @@ import ct "mimir_check:types"
 // Phase 3A: Control-Flow Analysis (CFA) & Type Narrowing
 // =============================================================================
 
-FLOW_DEPTH_LIMIT    :: 2000
-MAX_FLOW_PROP_CHAIN :: 4
-MAX_FLOW_EVAL_DEPTH :: 4
+FLOW_DEPTH_LIMIT          :: 2000
+MAX_FLOW_PROP_CHAIN       :: 4
+MAX_FLOW_EVAL_DEPTH       :: 4
+MAX_CONST_ALIAS_DEPTH     :: 2
+MAX_LOOP_FIXED_POINT_PASS :: 4
+
+FLOW_MEMO_UNTAINTED  :: max(u32)
+FLOW_MEMO_SLOT_COUNT :: 4096 // power of 2; 32B * 4096 = 128 KB + 4 KB tags (lazy arena alloc)
 
 // Normalized target identity for narrowing:
 // - Identifier reference: `base_sym = sym`, `prop_len = 0`, `is_this = false`
 // - `this` reference:     `base_sym = 0`,   `prop_len = 0`, `is_this = true`
 // - Member chain:         `obj.a.b`, `obj["a"]`, `this.x`, `this.#x`
+// - Destructured pattern: `is_destr_pattern = true`, `destr_pattern = Object_Pattern/Array_Pattern Node_Id`
 Flow_Target :: struct {
-	base_sym:   binder.Symbol_Id,
-	prop_chain: [MAX_FLOW_PROP_CHAIN]str.Atom,
-	prop_len:   u8,
-	is_this:    bool,
-	valid:      bool,
+	base_sym:         binder.Symbol_Id,
+	destr_pattern:    syntax.Node_Id,
+	prop_chain:       [MAX_FLOW_PROP_CHAIN]str.Atom,
+	prop_len:         u8,
+	is_this:          bool,
+	is_destr_pattern: bool,
+	valid:            bool,
 }
 
 Flow_Result :: struct {
@@ -53,17 +61,54 @@ Flow_Loop_Entry :: struct {
 	flow_id: binder.Flow_Id,
 	target:  Flow_Target,
 	type_id: ct.Type_Id,
+	serial:  u32,
+}
+
+// Per-file lazy bitset of symbols that have at least one write/assignment/update target.
+File_Mutated_Symbols :: struct {
+	computed: bool,
+	bits:     []u64,
+}
+
+// Direct-mapped 32-byte checkpoint memo slot (zero Type_Info, arena-backed).
+Flow_Memo_Slot :: struct {
+	h1:      u64, // 0 = empty; always odd when occupied
+	h2:      u64, // secondary 64-bit hash (128-bit total key fingerprint)
+	file_id: binder.File_Id,
+	flow_id: binder.Flow_Id,
+	type_id: ct.Type_Id,
+	_pad:    u32,
+}
+#assert(size_of(Flow_Memo_Slot) == 32 && align_of(Flow_Memo_Slot) == 8)
+
+Flow_Memo_Frame :: struct {
+	start:       u32,
+	saved_taint: u32,
+}
+
+// Persistent cross-walk CFA checkpoint cache at `.Shared` / `.Branch_Label` / `.Loop_Label` nodes,
+// guarded by serial-number tainting so loop/resolution cycles can never poison cached entries.
+Flow_Memo_Cache :: struct {
+	slots:     []Flow_Memo_Slot,
+	tags:      []u8, // 1-byte non-zero fingerprint per slot (4 KB stays L1-resident)
+	alloc:     mem.Allocator,
+	serial:    u32,
+	cur_taint: u32,
+	hits:      u64,
+	stores:    u64,
+	disabled:  bool,
 }
 
 // Reusable per-Checker CFA scratch state (zero per-lookup heap churn).
 Flow_State :: struct {
-	shared_flows:  [dynamic]Flow_Shared_Entry,
-	active_loops:  [dynamic]Flow_Loop_Entry,
-	reduce_labels: [dynamic]u32, // indices into File_Bind_Result.reduce_labels
-	bool_memo:     [dynamic]Flow_Bool_Entry,
-	eval_depth:    int,
-	in_typeof:     bool,
-	disabled:      bool,
+	shared_flows:    [dynamic]Flow_Shared_Entry,
+	active_loops:    [dynamic]Flow_Loop_Entry,
+	reduce_labels:   [dynamic]u32, // indices into File_Bind_Result.reduce_labels
+	bool_memo:       [dynamic]Flow_Bool_Entry,
+	mutated_by_file: []File_Mutated_Symbols, // lazily allocated in c.arena
+	eval_depth:      int,
+	in_typeof:       bool,
+	disabled:        bool,
 }
 
 // Per-walk immutable context threaded down recursive CFG traversal.
@@ -75,8 +120,13 @@ _Flow_Walk :: struct {
 	target:        Flow_Target,
 	declared_type: ct.Type_Id,
 	initial_type:  ct.Type_Id,
+	target_h1:     u64,
+	target_h2:     u64,
+	cur_flow:      binder.Flow_Id,
 	shared_start:  int,
 	depth:         int,
+	alias_depth:   u8,
+	is_evolving:   bool,
 	bailed:        bool,
 }
 
@@ -160,6 +210,170 @@ _flow_state_destroy :: proc(fs: ^Flow_State) {
 	fs^ = {}
 }
 
+@(private = "package")
+_flow_memo_init :: proc(m: ^Flow_Memo_Cache, alloc: mem.Allocator) {
+	m^ = Flow_Memo_Cache{
+		alloc     = alloc,
+		serial    = 1,
+		cur_taint = FLOW_MEMO_UNTAINTED,
+	}
+}
+
+@(private = "package")
+_flow_memo_destroy :: proc(m: ^Flow_Memo_Cache) {
+	if m == nil {
+		return
+	}
+	// Slots and tags live in c.arena; simply clear header.
+	m^ = {}
+}
+
+@(private = "file", require_results)
+_flow_memo_next_serial :: #force_inline proc "contextless" (m: ^Flow_Memo_Cache) -> u32 {
+	s := m.serial
+	m.serial += 1
+	if m.serial == FLOW_MEMO_UNTAINTED {
+		m.disabled = true
+		m.serial = 1
+	}
+	return s
+}
+
+@(private = "file", require_results)
+_flow_memo_begin :: #force_inline proc "contextless" (m: ^Flow_Memo_Cache) -> Flow_Memo_Frame {
+	frame := Flow_Memo_Frame{
+		start       = _flow_memo_next_serial(m),
+		saved_taint = m.cur_taint,
+	}
+	m.cur_taint = FLOW_MEMO_UNTAINTED
+	return frame
+}
+
+@(private = "file")
+_flow_memo_taint :: #force_inline proc "contextless" (m: ^Flow_Memo_Cache, source: u32) {
+	if source < m.cur_taint {
+		m.cur_taint = source
+	}
+}
+
+@(private = "file", require_results)
+_flow_memo_end :: #force_inline proc "contextless" (m: ^Flow_Memo_Cache, frame: Flow_Memo_Frame) -> bool {
+	r_taint := m.cur_taint
+	frame_taint := r_taint if r_taint < frame.start else FLOW_MEMO_UNTAINTED
+	m.cur_taint = min(r_taint, frame.saved_taint)
+	return frame_taint == FLOW_MEMO_UNTAINTED
+}
+
+@(private = "file", require_results)
+_mix64 :: #force_inline proc "contextless" (x_in: u64) -> u64 {
+	x := x_in
+	x ~= x >> 30
+	x *= 0xBF58476D1CE4E5B9
+	x ~= x >> 27
+	x *= 0x94D049BB133111EB
+	x ~= x >> 31
+	return x
+}
+
+@(private = "file", require_results)
+_flow_walk_base_hash :: proc "contextless" (
+	file_id: binder.File_Id,
+	target: Flow_Target,
+	declared_t, initial_t: ct.Type_Id,
+	is_evolving: bool,
+) -> (h1: u64, h2: u64) {
+	a := (u64(file_id) << 32) | u64(target.base_sym)
+	b := (u64(declared_t) << 32) | u64(initial_t)
+	flags_bits := u64(target.prop_len) |
+		(u64(1 if target.is_this else 0) << 8) |
+		(u64(1 if target.is_destr_pattern else 0) << 9) |
+		(u64(1 if is_evolving else 0) << 10)
+	c := (u64(target.destr_pattern) << 32) | flags_bits
+
+	h1 = _mix64(a ~ 0x9E3779B97F4A7C15) ~ _mix64(b ~ 0x517CC1B727220A95) ~ _mix64(c)
+	h2 = _mix64(a + 0xA0761D6478BD642F) ~ _mix64(b * 0xE7037ED1A0B428DB) ~ _mix64(c + 0x8EBC6AF09C88C6E3)
+
+	for i in 0 ..< int(target.prop_len) {
+		p := u64(target.prop_chain[i])
+		h1 = _mix64(h1 ~ (p * 0x9E3779B97F4A7C15 + u64(i + 1)))
+		h2 = _mix64(h2 + (p * 0x517CC1B727220A95 ~ u64(i + 7)))
+	}
+	return h1, h2
+}
+
+@(private = "file", require_results)
+_flow_memo_slot_and_tag :: #force_inline proc "contextless" (
+	base_h1, base_h2: u64,
+	flow_id: binder.Flow_Id,
+) -> (slot_idx: u32, tag: u8, k1: u64, k2: u64) {
+	f64_bits := u64(flow_id)
+	k1 = _mix64(base_h1 ~ (f64_bits * 0x9E3779B97F4A7C15)) | 1
+	k2 = _mix64(base_h2 + (f64_bits * 0xFF51AFD7ED558CCD))
+	raw_tag := u8(k1 >> 56)
+	tag = raw_tag if raw_tag != 0 else 1
+	slot_idx = u32(k1 >> 32) & (FLOW_MEMO_SLOT_COUNT - 1)
+	return
+}
+
+@(private = "file", require_results)
+_flow_memo_lookup :: #force_inline proc "contextless" (
+	m: ^Flow_Memo_Cache,
+	file_id: binder.File_Id,
+	flow_id: binder.Flow_Id,
+	base_h1, base_h2: u64,
+) -> (ct.Type_Id, bool) {
+	if m.disabled || len(m.slots) == 0 {
+		return ct.TYPE_NONE, false
+	}
+	idx, tag, k1, k2 := _flow_memo_slot_and_tag(base_h1, base_h2, flow_id)
+	if m.tags[idx] != tag {
+		return ct.TYPE_NONE, false
+	}
+	s := m.slots[idx]
+	if s.h1 == k1 && s.h2 == k2 && s.file_id == file_id && s.flow_id == flow_id {
+		m.hits += 1
+		return s.type_id, true
+	}
+	return ct.TYPE_NONE, false
+}
+
+@(private = "file")
+_flow_memo_store :: proc(
+	m: ^Flow_Memo_Cache,
+	file_id: binder.File_Id,
+	flow_id: binder.Flow_Id,
+	base_h1, base_h2: u64,
+	type_id: ct.Type_Id,
+) {
+	if m.disabled || m.alloc.procedure == nil {
+		return
+	}
+	if len(m.slots) == 0 {
+		slots, s_err := make([]Flow_Memo_Slot, FLOW_MEMO_SLOT_COUNT, m.alloc)
+		if s_err != nil {
+			m.disabled = true
+			return
+		}
+		tags, t_err := make([]u8, FLOW_MEMO_SLOT_COUNT, m.alloc)
+		if t_err != nil {
+			m.disabled = true
+			return
+		}
+		m.slots = slots
+		m.tags = tags
+	}
+	idx, tag, k1, k2 := _flow_memo_slot_and_tag(base_h1, base_h2, flow_id)
+	m.slots[idx] = Flow_Memo_Slot{
+		h1      = k1,
+		h2      = k2,
+		file_id = file_id,
+		flow_id = flow_id,
+		type_id = type_id,
+	}
+	m.tags[idx] = tag
+	m.stores += 1
+}
+
 // =============================================================================
 // Public Narrowing & Reachability Entry Points
 // =============================================================================
@@ -201,11 +415,42 @@ get_flow_type_of_reference :: proc(
 		_check_definite_assignment(c, file_id, f, node_id, flow_id, canon_sym, declared_t)
 	}
 
+	// Evolving `any[]` arrays (`const arr = []; arr.push(1); arr.push("x");`):
+	// keep evolving `Array<any>` at mutation targets (`arr.push`, `arr.unshift`, `arr[i] = ...`),
+	// and compute the evolved element union at read sites!
+	if .Evolving_Array in ct.store_object_flags(&c.store, declared_t) {
+		if _is_evolving_array_mutation_target(f, node_id) {
+			return declared_t
+		}
+		return _run_evolving_array_walk(c, file_id, f, flow_id, canon_sym)
+	}
+
+	// Destructured discriminated unions (`const { kind, value } = action; if (kind === "num") value.toFixed();`):
+	// if `canon_sym` is an immutable binding destructured from a union, narrow the source union via
+	// sibling discriminant bindings first, then project our property and apply direct narrowing!
+	effective_declared := declared_t
+	if destr, is_destr := _get_destructured_binding_info(c, file_id, f, canon_sym); is_destr {
+		pat_target := Flow_Target{
+			destr_pattern    = destr.pattern_node,
+			is_destr_pattern = true,
+			valid            = true,
+		}
+		narrowed_union := _run_flow_walk(c, file_id, f, flow_id, pat_target, destr.source_union)
+		if narrowed_union == ct.TYPE_NEVER {
+			return ct.TYPE_NEVER
+		}
+		if narrowed_union != destr.source_union && narrowed_union != ct.TYPE_NONE && narrowed_union != ct.TYPE_ERROR {
+			if proj, ok := _project_destructured_prop(c, narrowed_union, destr.prop_atom); ok {
+				effective_declared = proj
+			}
+		}
+	}
+
 	target := Flow_Target{
 		base_sym = canon_sym,
 		valid    = true,
 	}
-	return _run_flow_walk(c, file_id, f, flow_id, target, declared_t)
+	return _run_flow_walk(c, file_id, f, flow_id, target, effective_declared)
 }
 
 // Compute the control-flow-narrowed type of a `this` expression.
@@ -512,6 +757,7 @@ _run_flow_walk :: proc(
 	shared_start := len(fs.shared_flows)
 	defer resize(&fs.shared_flows, shared_start)
 
+	h1, h2 := _flow_walk_base_hash(file_id, target, declared_t, declared_t, false)
 	w := _Flow_Walk{
 		c             = c,
 		file_id       = file_id,
@@ -519,6 +765,8 @@ _run_flow_walk :: proc(
 		target        = target,
 		declared_type = declared_t,
 		initial_type  = declared_t,
+		target_h1     = h1,
+		target_h2     = h2,
 		shared_start  = shared_start,
 	}
 	res := _get_type_at_flow_node(&w, flow_id)
@@ -535,9 +783,47 @@ _run_flow_walk :: proc(
 }
 
 @(private = "file", require_results)
+_run_evolving_array_walk :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	flow_id: binder.Flow_Id,
+	sym_id: binder.Symbol_Id,
+) -> ct.Type_Id {
+	fs := &c.flow_state
+	shared_start := len(fs.shared_flows)
+	defer resize(&fs.shared_flows, shared_start)
+
+	target := Flow_Target{
+		base_sym = sym_id,
+		valid    = true,
+	}
+	h1, h2 := _flow_walk_base_hash(file_id, target, ct.TYPE_NEVER, ct.TYPE_NEVER, true)
+	w := _Flow_Walk{
+		c             = c,
+		file_id       = file_id,
+		f             = f,
+		target        = target,
+		declared_type = ct.TYPE_NEVER,
+		initial_type  = ct.TYPE_NEVER,
+		target_h1     = h1,
+		target_h2     = h2,
+		shared_start  = shared_start,
+		is_evolving   = true,
+	}
+	res := _get_type_at_flow_node(&w, flow_id)
+	elem_t := res.type_id
+	if w.bailed || elem_t == ct.TYPE_NONE || elem_t == ct.TYPE_SILENT_NEVER {
+		elem_t = ct.TYPE_NEVER
+	}
+	return make_array_type(c, elem_t, false)
+}
+
+@(private = "file", require_results)
 _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Flow_Result {
 	if w.depth >= FLOW_DEPTH_LIMIT {
 		w.bailed = true
+		_flow_memo_taint(&w.c.flow_memo, 0)
 		return Flow_Result{type_id = w.declared_type}
 	}
 	w.depth += 1
@@ -546,17 +832,50 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 	c := w.c
 	f := w.f
 	fs := &c.flow_state
+	memo := &c.flow_memo
+
+	frame := _flow_memo_begin(memo)
+	if len(c.resolution_stack) > 0 || fs.eval_depth > 0 || len(fs.reduce_labels) > 0 {
+		_flow_memo_taint(memo, 0)
+	}
+
 	flow_id := start_flow
 	shared_flow := binder.FLOW_ID_NONE
+	memo_checkpoint := binder.FLOW_ID_NONE
+	can_consult_memo := !memo.disabled && len(fs.active_loops) == 0 && len(fs.reduce_labels) == 0 &&
+		len(c.resolution_stack) == 0 && fs.eval_depth == 0
 
 	for {
 		if flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
+			_ = _flow_memo_end(memo, frame)
 			return Flow_Result{type_id = w.initial_type}
 		}
 		fn := f.flow_nodes[flow_id]
 		flags := fn.flags
+		is_checkpoint := (.Shared in flags) || (.Branch_Label in flags) || (.Loop_Label in flags)
 
-		// Shared-node memoization (O(N) on diamond chains). Only read/write when no active Reduce_Label overrides.
+		// 1. Cross-walk persistent `flowmemo` lookup at checkpoint nodes (only when untainted context).
+		if is_checkpoint && can_consult_memo {
+			if cached_t, hit_ok := _flow_memo_lookup(memo, w.file_id, flow_id, w.target_h1, w.target_h2); hit_ok {
+				if shared_flow != binder.FLOW_ID_NONE && shared_flow != flow_id {
+					_, _ = append(&fs.shared_flows, Flow_Shared_Entry{
+						flow_id    = shared_flow,
+						type_id    = cached_t,
+						incomplete = false,
+					})
+				}
+				is_pure := _flow_memo_end(memo, frame)
+				if is_pure && memo_checkpoint != binder.FLOW_ID_NONE && memo_checkpoint != flow_id {
+					_flow_memo_store(memo, w.file_id, memo_checkpoint, w.target_h1, w.target_h2, cached_t)
+				}
+				return Flow_Result{type_id = cached_t, incomplete = false}
+			}
+			if memo_checkpoint == binder.FLOW_ID_NONE {
+				memo_checkpoint = flow_id
+			}
+		}
+
+		// 2. Intra-walk shared-node memoization (O(N) on diamond chains).
 		if (.Shared in flags) && len(fs.reduce_labels) == 0 {
 			for i := len(fs.shared_flows) - 1; i >= w.shared_start; i -= 1 {
 				if fs.shared_flows[i].flow_id == flow_id {
@@ -564,12 +883,20 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 						type_id    = fs.shared_flows[i].type_id,
 						incomplete = fs.shared_flows[i].incomplete,
 					}
+					if hit.incomplete {
+						_flow_memo_taint(memo, 0)
+					}
 					if shared_flow != binder.FLOW_ID_NONE && shared_flow != flow_id && !hit.incomplete {
 						_, _ = append(&fs.shared_flows, Flow_Shared_Entry{
 							flow_id    = shared_flow,
 							type_id    = hit.type_id,
 							incomplete = hit.incomplete,
 						})
+					}
+					is_pure := _flow_memo_end(memo, frame)
+					if is_pure && !hit.incomplete && !w.bailed && memo_checkpoint != binder.FLOW_ID_NONE &&
+						len(fs.reduce_labels) == 0 && len(c.resolution_stack) == 0 && fs.eval_depth == 0 {
+						_flow_memo_store(memo, w.file_id, memo_checkpoint, w.target_h1, w.target_h2, hit.type_id)
 					}
 					return hit
 				}
@@ -591,6 +918,10 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 			res = assign_res
 			has_res = true
 		} else if .Call in flags {
+			if w.is_evolving {
+				flow_id = binder.flow_node_antecedent(fn)
+				continue
+			}
 			call_res, matched := _get_type_at_flow_call(w, fn)
 			if !matched {
 				flow_id = binder.flow_node_antecedent(fn)
@@ -599,9 +930,20 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 			res = call_res
 			has_res = true
 		} else if (flags & binder.FLOW_FLAGS_CONDITION) != {} {
+			if w.is_evolving {
+				flow_id = binder.flow_node_antecedent(fn)
+				continue
+			}
+			save_cur := w.cur_flow
+			w.cur_flow = flow_id
 			res = _get_type_at_flow_condition(w, fn)
+			w.cur_flow = save_cur
 			has_res = true
 		} else if .Switch_Clause in flags {
+			if w.is_evolving {
+				flow_id = binder.flow_node_antecedent(fn)
+				continue
+			}
 			res = _get_type_at_switch_clause(w, fn)
 			has_res = true
 		} else if .Branch_Label in flags {
@@ -629,18 +971,35 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 				has_res = true
 			}
 		} else if .Array_Mutation in flags {
-			flow_id = binder.flow_node_antecedent(fn)
-			continue
+			if w.is_evolving {
+				mut_res, matched := _get_type_at_array_mutation(w, fn)
+				if matched {
+					res = mut_res
+					has_res = true
+				} else {
+					flow_id = binder.flow_node_antecedent(fn)
+					continue
+				}
+			} else {
+				flow_id = binder.flow_node_antecedent(fn)
+				continue
+			}
 		} else if .Reduce_Label in flags {
+			_flow_memo_taint(memo, 0)
 			_, _ = append(&fs.reduce_labels, fn.edge_count)
 			res = _get_type_at_flow_node(w, binder.flow_node_antecedent(fn))
 			_ = pop(&fs.reduce_labels)
 			has_res = true
 		} else if .Start in flags {
-			// Check enclosing flow for closures / arrow functions when target is a non-member const or variable.
+			// Check enclosing flow for closures / arrow functions when target is an immutable outer binding.
 			ant := binder.flow_node_antecedent(fn)
 			if ant != binder.FLOW_ID_NONE && w.target.prop_len == 0 && !w.target.is_this {
-				if _can_flow_cross_closure(c, w.file_id, fn.node, w.target.base_sym) {
+				if w.target.is_destr_pattern {
+					if _can_pattern_cross_closure(c, w.file_id, fn.node, w.target.destr_pattern) {
+						flow_id = ant
+						continue
+					}
+				} else if _can_flow_cross_closure(c, w.file_id, fn.node, w.target.base_sym) {
 					flow_id = ant
 					continue
 				}
@@ -654,12 +1013,20 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 		}
 
 		if has_res {
+			if res.incomplete || w.bailed {
+				_flow_memo_taint(memo, 0)
+			}
+			is_pure := _flow_memo_end(memo, frame)
 			if shared_flow != binder.FLOW_ID_NONE && len(fs.reduce_labels) == 0 && !res.incomplete && !w.bailed {
 				_, _ = append(&fs.shared_flows, Flow_Shared_Entry{
 					flow_id    = shared_flow,
 					type_id    = res.type_id,
 					incomplete = res.incomplete,
 				})
+			}
+			if is_pure && !res.incomplete && !w.bailed && memo_checkpoint != binder.FLOW_ID_NONE &&
+				len(fs.reduce_labels) == 0 && len(c.resolution_stack) == 0 && fs.eval_depth == 0 {
+				_flow_memo_store(memo, w.file_id, memo_checkpoint, w.target_h1, w.target_h2, res.type_id)
 			}
 			return res
 		}
@@ -690,8 +1057,8 @@ _get_branch_antecedents :: proc "contextless" (
 	return binder.flow_node_edges(fn, f.flow_edges)
 }
 
-// Allow narrowing of captured outer `const` variables (or non-reassigned params/vars? Conservatively:
-// only `const` variables declared outside the closure safely preserve narrowing across closure calls).
+// Allow narrowing of captured outer `const` variables AND never-reassigned `let`/`var`/parameter
+// bindings declared outside the closure (sound: zero write references in the file).
 @(private = "file", require_results)
 _can_flow_cross_closure :: proc(
 	c: ^Checker,
@@ -700,28 +1067,62 @@ _can_flow_cross_closure :: proc(
 	sym_id: binder.Symbol_Id,
 ) -> bool {
 	sym := binder.get_symbol(c.pb, sym_id)
-	if sym == nil || .Const_Variable not_in sym.flags {
+	if sym == nil {
 		return false
 	}
-	// Only cross into enclosing flow if the symbol is NOT declared inside this closure.
+	is_const := .Const_Variable in sym.flags
+	// Symbols declared in another file (imports/globals): only cross closure if `const`.
 	if sym.value_declaration.file != file_id {
-		return true
+		return is_const
 	}
+	// If non-const, require zero assignments/updates anywhere in this file.
+	if !is_const {
+		if (sym.flags & binder.SYMBOL_VARIABLE_MASK) == {} {
+			return false
+		}
+		if _is_symbol_mutated_in_file(c, file_id, sym_id) {
+			return false
+		}
+	}
+	// Only cross into enclosing flow if the symbol is NOT declared inside this closure.
 	f := binder.get_file(c.pb, file_id)
 	if f == nil {
 		return false
 	}
-	cur := sym.value_declaration.node
+	return !_node_is_descendant_of(f, sym.value_declaration.node, closure_node_id)
+}
+
+@(private = "file", require_results)
+_can_pattern_cross_closure :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	closure_node_id: syntax.Node_Id,
+	pattern_node_id: syntax.Node_Id,
+) -> bool {
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || pattern_node_id == syntax.NODE_ID_NONE {
+		return false
+	}
+	return !_node_is_descendant_of(f, pattern_node_id, closure_node_id)
+}
+
+@(private = "file", require_results)
+_node_is_descendant_of :: proc "contextless" (
+	f: ^binder.File_Bind_Result,
+	node_id: syntax.Node_Id,
+	ancestor_id: syntax.Node_Id,
+) -> bool {
+	cur := node_id
 	for _ in 0 ..< 128 {
 		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.parents) {
 			break
 		}
-		if cur == closure_node_id {
-			return false
+		if cur == ancestor_id {
+			return true
 		}
 		cur = f.parents[cur]
 	}
-	return true
+	return false
 }
 
 // =============================================================================
@@ -770,7 +1171,7 @@ _get_type_at_branch_label :: proc(
 		if sub.type_id == ct.TYPE_SILENT_NEVER {
 			continue
 		}
-		if sub.type_id == w.declared_type && w.declared_type == w.initial_type && !sub.incomplete {
+		if !w.is_evolving && sub.type_id == w.declared_type && w.declared_type == w.initial_type && !sub.incomplete {
 			return Flow_Result{type_id = w.declared_type}
 		}
 		if sub.incomplete {
@@ -819,11 +1220,14 @@ _get_type_at_loop_label :: proc(
 	edges: []binder.Flow_Id,
 ) -> Flow_Result {
 	fs := &w.c.flow_state
+	memo := &w.c.flow_memo
 
-	// Cycle detection: if already analyzing this (loop, target), return current accumulated type as incomplete!
+	// Cycle detection: if already analyzing this (loop, target), taint active inner frames
+	// with the loop's serial and return the current accumulated type as incomplete!
 	for i := len(fs.active_loops) - 1; i >= 0; i -= 1 {
 		entry := fs.active_loops[i]
 		if entry.flow_id == flow_id && _flow_target_eq(entry.target, w.target) {
+			_flow_memo_taint(memo, entry.serial)
 			return Flow_Result{type_id = entry.type_id, incomplete = true}
 		}
 	}
@@ -833,38 +1237,59 @@ _get_type_at_loop_label :: proc(
 	if w.bailed {
 		return Flow_Result{type_id = w.declared_type}
 	}
-	if entry_res.type_id == w.declared_type && w.declared_type == w.initial_type {
+	if !w.is_evolving && entry_res.type_id == w.declared_type && w.declared_type == w.initial_type {
 		return Flow_Result{type_id = w.declared_type, incomplete = entry_res.incomplete}
 	}
 
+	// Allocate loop serial AFTER the loop label's own Flow_Memo_Frame began so this loop's
+	// converged fixed-point result is NOT tainted by its own back-edges, while every inner
+	// frame computed along a back-edge IS tainted and never poisons `flow_memo`!
+	loop_serial := _flow_memo_next_serial(memo)
 	accum := entry_res.type_id
 	loop_idx := len(fs.active_loops)
 	_, _ = append(&fs.active_loops, Flow_Loop_Entry{
 		flow_id = flow_id,
 		target  = w.target,
 		type_id = accum,
+		serial  = loop_serial,
 	})
 	defer resize(&fs.active_loops, loop_idx)
 
-	for edge in edges[1:] {
-		back_res := _get_type_at_flow_node(w, edge)
-		if w.bailed {
-			return Flow_Result{type_id = w.declared_type}
+	// Iterative fixed-point loop over back-edges until convergence (handles multi-iteration
+	// state transitions like `"a" -> "b" -> "c"` and evolving array mutations in loops).
+	pass_shared_start := len(fs.shared_flows)
+	for _ in 0 ..< MAX_LOOP_FIXED_POINT_PASS {
+		changed := false
+		resize(&fs.shared_flows, pass_shared_start)
+		for edge in edges[1:] {
+			back_res := _get_type_at_flow_node(w, edge)
+			if w.bailed {
+				return Flow_Result{type_id = w.declared_type}
+			}
+			if back_res.type_id == ct.TYPE_SILENT_NEVER || back_res.type_id == ct.TYPE_NEVER {
+				continue
+			}
+			next_accum := accum
+			if accum == ct.TYPE_SILENT_NEVER || accum == ct.TYPE_NEVER {
+				next_accum = back_res.type_id
+			} else if back_res.type_id != accum {
+				next_accum, _ = ct.make_union2(&w.c.store, accum, back_res.type_id)
+			}
+			if next_accum != accum {
+				accum = next_accum
+				fs.active_loops[loop_idx].type_id = accum
+				changed = true
+				if !w.is_evolving && accum == w.declared_type && w.declared_type == w.initial_type {
+					resize(&fs.shared_flows, pass_shared_start)
+					return Flow_Result{type_id = accum, incomplete = entry_res.incomplete}
+				}
+			}
 		}
-		if back_res.type_id == ct.TYPE_SILENT_NEVER || back_res.type_id == ct.TYPE_NEVER {
-			continue
-		}
-		if accum == ct.TYPE_SILENT_NEVER || accum == ct.TYPE_NEVER {
-			accum = back_res.type_id
-		} else if back_res.type_id != accum {
-			accum, _ = ct.make_union2(&w.c.store, accum, back_res.type_id)
-		}
-		fs.active_loops[loop_idx].type_id = accum
-		if accum == w.declared_type && w.declared_type == w.initial_type {
+		if !changed {
 			break
 		}
 	}
-
+	resize(&fs.shared_flows, pass_shared_start)
 	return Flow_Result{type_id = accum, incomplete = entry_res.incomplete}
 }
 
@@ -891,11 +1316,21 @@ _get_type_at_flow_assignment :: proc(
 		if n == nil {
 			return {}, false
 		}
+		if w.target.is_destr_pattern {
+			// Stop walking a destructured pattern at the declarator that initialized it.
+			if n.binding != nil && _binding_pattern_id(n.binding) == w.target.destr_pattern {
+				return Flow_Result{type_id = w.declared_type}, true
+			}
+			return {}, false
+		}
 		decl_sym := _node_symbol(c, w.file_id, n.id)
 		if decl_sym != binder.SYMBOL_ID_NONE {
 			decl_sym = binder.get_canonical_symbol(c.pb, decl_sym)
 		}
 		if !w.target.is_this && w.target.base_sym == decl_sym {
+			if w.is_evolving {
+				return Flow_Result{type_id = _evolving_array_init_elem_type(c, w.file_id, n.init)}, true
+			}
 			if w.target.prop_len > 0 {
 				// Base variable initialized/rebound -> reset property narrowing to declared type.
 				return Flow_Result{type_id = w.declared_type}, true
@@ -910,6 +1345,12 @@ _get_type_at_flow_assignment :: proc(
 
 	case ^ast.Binding_Ident:
 		if n == nil {
+			return {}, false
+		}
+		if w.target.is_destr_pattern {
+			if _node_is_descendant_of(f, n.id, w.target.destr_pattern) {
+				return Flow_Result{type_id = w.declared_type}, true
+			}
 			return {}, false
 		}
 		bi_sym := _node_symbol(c, w.file_id, n.id)
@@ -966,6 +1407,9 @@ _get_type_at_flow_assignment :: proc(
 			case ^ast.Assignment_Expr:
 				if par != nil {
 					if par.op == .Assign || syntax.assignment_op_is_logical(par.op) {
+						if w.is_evolving {
+							return Flow_Result{type_id = _evolving_array_init_elem_type(c, w.file_id, par.right)}, true
+						}
 						if _type_can_be_assignment_narrowed(c, w.declared_type) {
 							rhs_t := _eval_flow_expr_type(c, w.file_id, par.right)
 							return Flow_Result{type_id = _get_assignment_reduced_type(c, w.declared_type, rhs_t)}, true
@@ -1304,7 +1748,7 @@ _narrow_by_optionality :: proc(
 		return t
 	}
 	facts := _Type_Facts{.NE_Undefined_Or_Null} if assume_present else _Type_Facts{.EQ_Undefined_Or_Null}
-	et := _extract_flow_target(c, w.file_id, expr)
+	et := _extract_flow_target_for_walk(w, expr)
 	if !et.valid {
 		return t
 	}
@@ -1333,7 +1777,7 @@ _narrow_by_truthiness :: proc(
 		cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
 	}
 
-	et := _extract_flow_target(c, w.file_id, expr)
+	et := _extract_flow_target_for_walk(w, expr)
 	if !et.valid {
 		return cur_t
 	}
@@ -1346,12 +1790,17 @@ _narrow_by_truthiness :: proc(
 		return _narrow_by_discriminant_facts(c, cur_t, et.prop_chain[w.target.prop_len:disc_len], facts)
 	}
 
-	// Check const alias to a condition expression (e.g. `const isValid = typeof x === "string"; if (isValid)`).
-	if ir, is_ir := ast.expr_without_parens(expr).(^ast.Ident_Ref); is_ir && ir != nil {
-		if init_expr, has_init := _const_var_initializer(c, w.file_id, ir); has_init {
-			// Avoid recursing if initializer is itself an identical reference.
-			if ast.expr_id(init_expr) != ir.id {
-				return _narrow_type(w, cur_t, init_expr, assume_true)
+	// Check const alias to a condition expression up to MAX_CONST_ALIAS_DEPTH (2) levels
+	// (e.g. `const isStr = typeof x === "string"; const ok = isStr && x.length > 0; if (ok)` / `if (!isStr)`).
+	if w.alias_depth < MAX_CONST_ALIAS_DEPTH {
+		if ir, is_ir := ast.expr_without_parens(expr).(^ast.Ident_Ref); is_ir && ir != nil {
+			if vd, init_expr, has_init := _const_var_initializer(c, w.file_id, ir); has_init {
+				if ast.expr_id(init_expr) != ir.id && _is_const_alias_valid_at_flow(w, vd) {
+					w.alias_depth += 1
+					narrowed := _narrow_type(w, cur_t, init_expr, assume_true)
+					w.alias_depth -= 1
+					return narrowed
+				}
 			}
 		}
 	}
@@ -1389,12 +1838,12 @@ _narrow_by_binary :: proc(
 		}
 
 		// 2. Direct target equality: `x === val` or `val === x`
-		left_target := _extract_flow_target(c, w.file_id, left)
+		left_target := _extract_flow_target_for_walk(w, left)
 		if left_target.valid && _flow_target_eq(w.target, left_target) {
 			val_t := _eval_flow_expr_type(c, w.file_id, right)
 			return _narrow_type_by_equality_type(c, t, e.op, val_t, assume_true)
 		}
-		right_target := _extract_flow_target(c, w.file_id, right)
+		right_target := _extract_flow_target_for_walk(w, right)
 		if right_target.valid && _flow_target_eq(w.target, right_target) {
 			val_t := _eval_flow_expr_type(c, w.file_id, left)
 			return _narrow_type_by_equality_type(c, t, e.op, val_t, assume_true)
@@ -1454,7 +1903,7 @@ _narrow_by_typeof :: proc(
 	}
 	c := w.c
 	cand := _unwrap_reference_candidate(operand)
-	et := _extract_flow_target(c, w.file_id, cand)
+	et := _extract_flow_target_for_walk(w, cand)
 	if !et.valid {
 		return t
 	}
@@ -2196,7 +2645,7 @@ _narrow_by_call :: proc(
 	// 1. Special built-in `Array.isArray(x)` (supports `T[]`, `readonly T[]`, tuples, `unknown`, `noLib`, discriminants).
 	if _is_array_is_array_call(call) && len(call.arguments) >= 1 {
 		if arg_expr, ok := call.arguments[0].(ast.Expr); ok && arg_expr != nil {
-			arg_target := _extract_flow_target(c, w.file_id, _unwrap_reference_candidate(arg_expr))
+			arg_target := _extract_flow_target_for_walk(w, _unwrap_reference_candidate(arg_expr))
 			if arg_target.valid {
 				if _flow_target_eq(w.target, arg_target) {
 					return _narrow_by_array_is_array(c, t, assume_true)
@@ -2371,7 +2820,7 @@ _narrow_by_type_predicate :: proc(
 		return t
 	}
 
-	arg_target := _extract_flow_target(c, w.file_id, _unwrap_reference_candidate(arg_expr))
+	arg_target := _extract_flow_target_for_walk(w, _unwrap_reference_candidate(arg_expr))
 	if !arg_target.valid {
 		return t
 	}
@@ -2556,7 +3005,7 @@ _get_type_at_switch_clause :: proc(
 
 	// 2. `switch (typeof x)`
 	if u, is_u := disc.(^ast.Unary_Expr); is_u && u != nil && u.op == .Typeof {
-		op_target := _extract_flow_target(c, w.file_id, _unwrap_reference_candidate(u.argument))
+		op_target := _extract_flow_target_for_walk(w, _unwrap_reference_candidate(u.argument))
 		if op_target.valid {
 			if _flow_target_eq(w.target, op_target) {
 				narrowed := _narrow_by_switch_typeof(c, t, sw, clause_start, clause_end)
@@ -2570,8 +3019,8 @@ _get_type_at_switch_clause :: proc(
 		return ant_res
 	}
 
-	// 3. `switch (x)` or discriminated `switch (action.kind)`
-	disc_target := _extract_flow_target(c, w.file_id, disc)
+	// 3. `switch (x)` or discriminated `switch (action.kind)` / destructured `switch (kind)`
+	disc_target := _extract_flow_target_for_walk(w, disc)
 	if !disc_target.valid {
 		return ant_res
 	}
@@ -3940,7 +4389,8 @@ _computed_index_atom :: proc(c: ^Checker, expr: ast.Expr) -> (str.Atom, bool) {
 
 @(private = "file", require_results)
 _flow_target_eq :: proc "contextless" (a, b: Flow_Target) -> bool {
-	if !a.valid || !b.valid || a.is_this != b.is_this || a.base_sym != b.base_sym || a.prop_len != b.prop_len {
+	if !a.valid || !b.valid || a.is_this != b.is_this || a.is_destr_pattern != b.is_destr_pattern ||
+		a.destr_pattern != b.destr_pattern || a.base_sym != b.base_sym || a.prop_len != b.prop_len {
 		return false
 	}
 	for i in 0 ..< int(a.prop_len) {
@@ -3954,7 +4404,9 @@ _flow_target_eq :: proc "contextless" (a, b: Flow_Target) -> bool {
 // Return true iff `prefix` is a strict prefix of `full` (e.g. `obj` is a strict prefix of `obj.a.b`).
 @(private = "file", require_results)
 _flow_target_is_prefix :: proc "contextless" (prefix, full: Flow_Target) -> bool {
-	if !prefix.valid || !full.valid || prefix.is_this != full.is_this || prefix.base_sym != full.base_sym {
+	if !prefix.valid || !full.valid || prefix.is_this != full.is_this ||
+		prefix.is_destr_pattern != full.is_destr_pattern ||
+		prefix.destr_pattern != full.destr_pattern || prefix.base_sym != full.base_sym {
 		return false
 	}
 	if prefix.prop_len >= full.prop_len {
@@ -4192,27 +4644,27 @@ _const_var_initializer :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	ref: ^ast.Ident_Ref,
-) -> (ast.Expr, bool) {
+) -> (^ast.Variable_Declarator, ast.Expr, bool) {
 	atom, in_pb := lookup_pb_atom(c, ref.name)
 	if !in_pb {
-		return nil, false
+		return nil, nil, false
 	}
 	sym_id := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_VALUE_MASK)
 	if sym_id == binder.SYMBOL_ID_NONE {
-		return nil, false
+		return nil, nil, false
 	}
 	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym_id))
 	if sym == nil || .Const_Variable not_in sym.flags || sym.value_declaration.file != file_id {
-		return nil, false
+		return nil, nil, false
 	}
 	f := binder.get_file(c.pb, file_id)
 	if f == nil || int(sym.value_declaration.node) >= len(f.nodes) {
-		return nil, false
+		return nil, nil, false
 	}
 	if vd, ok := f.nodes[sym.value_declaration.node].(^ast.Variable_Declarator); ok && vd != nil && vd.type_annotation == nil && vd.init != nil {
-		return vd.init, true
+		return vd, vd.init, true
 	}
-	return nil, false
+	return nil, nil, false
 }
 
 @(private = "file", require_results)
@@ -4417,4 +4869,807 @@ _push_type_unique :: proc(
 		use_heap^ = true
 	}
 	_, _ = append(heap_buf, t)
+}
+
+// =============================================================================
+// Phase 4B: Per-File Mutated-Symbols Bitset (Lazy Closure & Alias Soundness)
+// =============================================================================
+
+@(private = "file", require_results)
+_is_symbol_mutated_in_file :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	sym_id: binder.Symbol_Id,
+) -> bool {
+	if c == nil || c.pb == nil || file_id == binder.FILE_ID_NONE || sym_id == binder.SYMBOL_ID_NONE {
+		return true
+	}
+	canon := binder.get_canonical_symbol(c.pb, sym_id)
+	fs := &c.flow_state
+	if len(fs.mutated_by_file) == 0 && len(c.pb.files) > 0 {
+		arr, err := make([]File_Mutated_Symbols, len(c.pb.files), arena.allocator(&c.arena))
+		if err != nil {
+			return true
+		}
+		fs.mutated_by_file = arr
+	}
+	if int(file_id) >= len(fs.mutated_by_file) {
+		return true
+	}
+	entry := &fs.mutated_by_file[file_id]
+	if !entry.computed {
+		_compute_file_mutated_symbols(c, file_id, entry)
+	}
+	word := int(canon) >> 6
+	bit := u64(1) << (u64(canon) & 63)
+	if word >= len(entry.bits) {
+		return false
+	}
+	return (entry.bits[word] & bit) != 0
+}
+
+@(private = "file")
+_compute_file_mutated_symbols :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	out: ^File_Mutated_Symbols,
+) {
+	out.computed = true
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || len(c.pb.symbols) == 0 {
+		return
+	}
+	word_count := (len(c.pb.symbols) + 63) / 64
+	bits, err := make([]u64, word_count, arena.allocator(&c.arena))
+	if err != nil {
+		return
+	}
+	out.bits = bits
+
+	for node in f.nodes {
+		#partial switch n in node {
+		case ^ast.Assignment_Expr:
+			if n != nil {
+				_mark_assign_target_mutated(c, file_id, n.left, bits)
+			}
+		case ^ast.Update_Expr:
+			if n != nil {
+				_mark_simple_assign_target_mutated(c, file_id, n.argument, bits)
+			}
+		case ^ast.For_In_Stmt:
+			if n != nil {
+				if tgt, ok := n.left.(ast.Assign_Target); ok {
+					_mark_assign_target_mutated(c, file_id, tgt, bits)
+				}
+			}
+		case ^ast.For_Of_Stmt:
+			if n != nil {
+				if tgt, ok := n.left.(ast.Assign_Target); ok {
+					_mark_assign_target_mutated(c, file_id, tgt, bits)
+				}
+			}
+		case ^ast.Variable_Declarator:
+			// A secondary `var` re-declaration with an initializer mutates the symbol.
+			if n != nil && n.init != nil {
+				if ds := _node_symbol(c, file_id, n.id); ds != binder.SYMBOL_ID_NONE {
+					canon := binder.get_canonical_symbol(c.pb, ds)
+					if sym := binder.get_symbol(c.pb, canon); sym != nil &&
+						sym.value_declaration.file == file_id && sym.value_declaration.node != n.id {
+						_set_mutated_bit(bits, canon)
+					}
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+_set_mutated_bit :: #force_inline proc "contextless" (bits: []u64, sym_id: binder.Symbol_Id) {
+	w := int(sym_id) >> 6
+	if w >= 0 && w < len(bits) {
+		bits[w] |= u64(1) << (u64(sym_id) & 63)
+	}
+}
+
+@(private = "file")
+_mark_ident_ref_mutated :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	ref: ^ast.Ident_Ref,
+	bits: []u64,
+) {
+	if ref == nil {
+		return
+	}
+	if atom, ok := lookup_pb_atom(c, ref.name); ok {
+		sym_id := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+		if sym_id != binder.SYMBOL_ID_NONE {
+			_set_mutated_bit(bits, binder.get_canonical_symbol(c.pb, sym_id))
+		}
+	}
+}
+
+@(private = "file")
+_mark_simple_assign_target_mutated :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	target: ast.Simple_Assign_Target,
+	bits: []u64,
+) {
+	#partial switch t in target {
+	case ^ast.Ident_Ref:
+		_mark_ident_ref_mutated(c, file_id, t, bits)
+	case ^ast.Ts_Non_Null_Expr:
+		if t != nil {
+			if ir, ok := ast.expr_without_parens(t.expression).(^ast.Ident_Ref); ok {
+				_mark_ident_ref_mutated(c, file_id, ir, bits)
+			}
+		}
+	case ^ast.Ts_As_Expr:
+		if t != nil {
+			if ir, ok := ast.expr_without_parens(t.expression).(^ast.Ident_Ref); ok {
+				_mark_ident_ref_mutated(c, file_id, ir, bits)
+			}
+		}
+	case ^ast.Ts_Type_Assertion:
+		if t != nil {
+			if ir, ok := ast.expr_without_parens(t.expression).(^ast.Ident_Ref); ok {
+				_mark_ident_ref_mutated(c, file_id, ir, bits)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_mark_assign_target_maybe_default_mutated :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	t: ast.Assign_Target_Maybe_Default,
+	bits: []u64,
+) {
+	#partial switch v in t {
+	case ^ast.Assign_Target_With_Default:
+		if v != nil {
+			_mark_assign_target_mutated(c, file_id, v.binding, bits)
+		}
+	case ast.Assign_Target:
+		_mark_assign_target_mutated(c, file_id, v, bits)
+	}
+}
+
+@(private = "file")
+_mark_assign_target_mutated :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	target: ast.Assign_Target,
+	bits: []u64,
+) {
+	#partial switch t in target {
+	case ^ast.Ident_Ref:
+		_mark_ident_ref_mutated(c, file_id, t, bits)
+	case ^ast.Ts_Non_Null_Expr:
+		if t != nil {
+			if ir, ok := ast.expr_without_parens(t.expression).(^ast.Ident_Ref); ok {
+				_mark_ident_ref_mutated(c, file_id, ir, bits)
+			}
+		}
+	case ^ast.Array_Assign_Target:
+		if t != nil {
+			for el in t.elements {
+				#partial switch e in el {
+				case ^ast.Assign_Target_With_Default:
+					if e != nil {
+						_mark_assign_target_mutated(c, file_id, e.binding, bits)
+					}
+				case ast.Assign_Target:
+					_mark_assign_target_mutated(c, file_id, e, bits)
+				}
+			}
+			if t.rest != nil {
+				_mark_assign_target_mutated(c, file_id, t.rest.target, bits)
+			}
+		}
+	case ^ast.Object_Assign_Target:
+		if t != nil {
+			for prop in t.properties {
+				switch p in prop {
+				case ^ast.Assign_Target_Property_Ident:
+					if p != nil {
+						_mark_ident_ref_mutated(c, file_id, p.binding, bits)
+					}
+				case ^ast.Assign_Target_Property_Property:
+					if p != nil {
+						_mark_assign_target_maybe_default_mutated(c, file_id, p.binding, bits)
+					}
+				}
+			}
+			if t.rest != nil {
+				_mark_assign_target_mutated(c, file_id, t.rest.target, bits)
+			}
+		}
+	}
+}
+
+// =============================================================================
+// Phase 4B: Aliased `const` Condition Soundness Verification
+// =============================================================================
+
+// Ensure that expanding `const isStr = typeof x === "string";` at the active condition
+// is sound: `w.target` must NOT have been reassigned between `vd`'s initializer and `w.cur_flow`.
+@(private = "file", require_results)
+_is_const_alias_valid_at_flow :: proc(w: ^_Flow_Walk, vd: ^ast.Variable_Declarator) -> bool {
+	if vd == nil {
+		return false
+	}
+	if w.target.is_destr_pattern {
+		return true
+	}
+	if !w.target.is_this && w.target.prop_len == 0 && w.target.base_sym != binder.SYMBOL_ID_NONE {
+		sym := binder.get_symbol(w.c.pb, w.target.base_sym)
+		if sym != nil && .Const_Variable in sym.flags {
+			return true
+		}
+		if !_is_symbol_mutated_in_file(w.c, w.file_id, w.target.base_sym) {
+			return true
+		}
+		// Symbol IS mutated somewhere in the file: walk linear chain from `w.cur_flow` back to `vd`'s flow node
+		// to verify no assignment to `w.target` intervened!
+		f := w.f
+		if w.cur_flow == binder.FLOW_ID_NONE || int(vd.id) >= len(f.node_flow) {
+			return false
+		}
+		vd_flow := f.node_flow[vd.id]
+		cur := w.cur_flow
+		for _ in 0 ..< 64 {
+			if cur == binder.FLOW_ID_NONE || int(cur) >= len(f.flow_nodes) {
+				return false
+			}
+			if cur == vd_flow {
+				return true
+			}
+			fn := f.flow_nodes[cur]
+			if .Assignment in fn.flags {
+				if fn.node == vd.id {
+					return true
+				}
+				if _flow_assignment_targets_sym(w.c, w.file_id, f, fn.node, w.target.base_sym) {
+					return false
+				}
+				cur = binder.flow_node_antecedent(fn)
+				continue
+			}
+			if .Start in fn.flags || .Unreachable in fn.flags || .Loop_Label in fn.flags || .Branch_Label in fn.flags {
+				return false
+			}
+			cur = binder.flow_node_antecedent(fn)
+		}
+		return false
+	}
+	return true
+}
+
+// =============================================================================
+// Phase 4B: Destructured Discriminated Unions (`const { kind, val } = action`)
+// =============================================================================
+
+@(private = "file")
+_Destructured_Binding :: struct {
+	pattern_node: syntax.Node_Id,
+	prop_atom:    str.Atom,
+	source_union: ct.Type_Id,
+}
+
+@(private = "file", require_results)
+_get_destructured_binding_info :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	sym_id: binder.Symbol_Id,
+) -> (_Destructured_Binding, bool) {
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym == nil || sym.value_declaration.file != file_id {
+		return {}, false
+	}
+	// Only immutable destructured bindings (const or never-reassigned) can participate in union discrimination.
+	if .Const_Variable not_in sym.flags && _is_symbol_mutated_in_file(c, file_id, sym_id) {
+		return {}, false
+	}
+	bi_id := sym.value_declaration.node
+	if bi_id == syntax.NODE_ID_NONE || int(bi_id) >= len(f.nodes) || int(bi_id) >= len(f.parents) {
+		return {}, false
+	}
+	if _, is_bi := f.nodes[bi_id].(^ast.Binding_Ident); !is_bi {
+		return {}, false
+	}
+
+	par_id := f.parents[bi_id]
+	if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+		return {}, false
+	}
+
+	pat_node_id := syntax.NODE_ID_NONE
+	prop_atom := str.ATOM_NONE
+
+	#partial switch par in f.nodes[par_id] {
+	case ^ast.Binding_Property:
+		if par == nil || int(par_id) >= len(f.parents) {
+			return {}, false
+		}
+		gp_id := f.parents[par_id]
+		if gp_id == syntax.NODE_ID_NONE || int(gp_id) >= len(f.nodes) {
+			return {}, false
+		}
+		if _, is_op := f.nodes[gp_id].(^ast.Object_Pattern); !is_op {
+			return {}, false
+		}
+		ka, kok := _property_key_atom(c, file_id, par.key, par.computed)
+		if !kok {
+			return {}, false
+		}
+		pat_node_id = gp_id
+		prop_atom = ka
+
+	case ^ast.Array_Pattern:
+		if par == nil {
+			return {}, false
+		}
+		elem_idx := -1
+		for raw_el, idx in par.elements {
+			if el_pat, ok := raw_el.(ast.Binding_Pattern); ok && el_pat != nil && _binding_pattern_id(el_pat) == bi_id {
+				elem_idx = idx
+				break
+			}
+		}
+		if elem_idx < 0 {
+			return {}, false
+		}
+		idx_lit, _ := ct.make_number_literal(&c.store, f64(elem_idx))
+		ld := ct.store_literal(&c.store, idx_lit)
+		if ld == nil {
+			return {}, false
+		}
+		pat_node_id = par_id
+		prop_atom = intern_str(c, ld.raw_text)
+	}
+
+	if pat_node_id == syntax.NODE_ID_NONE || int(pat_node_id) >= len(f.parents) {
+		return {}, false
+	}
+
+	// Find the enclosing Variable_Declarator or Formal_Parameter and get its union source type.
+	owner_id := f.parents[pat_node_id]
+	if owner_id == syntax.NODE_ID_NONE || int(owner_id) >= len(f.nodes) {
+		return {}, false
+	}
+	src_t := ct.TYPE_NONE
+	#partial switch own in f.nodes[owner_id] {
+	case ^ast.Variable_Declarator:
+		if own != nil {
+			src_t = _get_cached_node_type(c, file_id, own.id)
+			if src_t == ct.TYPE_NONE {
+				if own.type_annotation != nil {
+					src_t = get_type_from_type_annotation(c, file_id, own.type_annotation)
+				} else if own.init != nil {
+					src_t = _eval_flow_expr_type(c, file_id, own.init)
+				}
+			}
+		}
+	case ^ast.Formal_Parameter:
+		if own != nil {
+			src_t = _get_cached_node_type(c, file_id, own.id)
+			if src_t == ct.TYPE_NONE && own.type_annotation != nil {
+				src_t = get_type_from_type_annotation(c, file_id, own.type_annotation)
+			}
+		}
+	}
+
+	if src_t == ct.TYPE_NONE || src_t == ct.TYPE_ANY || src_t == ct.TYPE_ERROR {
+		return {}, false
+	}
+	nn_src, _ := ct.get_non_nullable_type(&c.store, src_t)
+	if ct.store_kind(&c.store, nn_src) != .Union {
+		return {}, false
+	}
+	return _Destructured_Binding{
+		pattern_node = pat_node_id,
+		prop_atom    = prop_atom,
+		source_union = nn_src,
+	}, true
+}
+
+// Extract a Flow_Target for `expr` within walk `w`. When `w.target` is a destructured union
+// pattern (`const { kind, val } = action`), rewrites any immutable sibling binding reference
+// `kind` (or `kind.sub`) into `<pattern>.kind(.sub)` so ALL existing discriminant narrowers
+// (`===`, `!==`, `typeof`, truthiness, `switch`, `Array.isArray`, type predicates) apply uniformly!
+@(private = "file", require_results)
+_extract_flow_target_for_walk :: proc(w: ^_Flow_Walk, expr: ast.Expr) -> Flow_Target {
+	et := _extract_flow_target(w.c, w.file_id, expr)
+	if !et.valid || !w.target.is_destr_pattern || et.is_this {
+		return et
+	}
+	if int(et.prop_len) >= MAX_FLOW_PROP_CHAIN {
+		return et
+	}
+	if sib_prop, is_sib := _lookup_sibling_destr_prop(w.c, w.file_id, w.f, et.base_sym, w.target.destr_pattern); is_sib {
+		mapped := Flow_Target{
+			destr_pattern    = w.target.destr_pattern,
+			is_destr_pattern = true,
+			prop_len         = et.prop_len + 1,
+			valid            = true,
+		}
+		mapped.prop_chain[0] = sib_prop
+		for i in 0 ..< int(et.prop_len) {
+			mapped.prop_chain[i + 1] = et.prop_chain[i]
+		}
+		return mapped
+	}
+	return et
+}
+
+@(private = "file", require_results)
+_lookup_sibling_destr_prop :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	sym_id: binder.Symbol_Id,
+	pattern_node: syntax.Node_Id,
+) -> (str.Atom, bool) {
+	if sym_id == binder.SYMBOL_ID_NONE || pattern_node == syntax.NODE_ID_NONE {
+		return str.ATOM_NONE, false
+	}
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym == nil || sym.value_declaration.file != file_id {
+		return str.ATOM_NONE, false
+	}
+	if .Const_Variable not_in sym.flags && _is_symbol_mutated_in_file(c, file_id, sym_id) {
+		return str.ATOM_NONE, false
+	}
+	bi_id := sym.value_declaration.node
+	if bi_id == syntax.NODE_ID_NONE || int(bi_id) >= len(f.parents) {
+		return str.ATOM_NONE, false
+	}
+	par_id := f.parents[bi_id]
+	if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+		return str.ATOM_NONE, false
+	}
+	#partial switch par in f.nodes[par_id] {
+	case ^ast.Binding_Property:
+		if par != nil && int(par_id) < len(f.parents) && f.parents[par_id] == pattern_node {
+			return _property_key_atom(c, file_id, par.key, par.computed)
+		}
+	case ^ast.Array_Pattern:
+		if par != nil && par_id == pattern_node {
+			for raw_el, idx in par.elements {
+				if el_pat, ok := raw_el.(ast.Binding_Pattern); ok && el_pat != nil && _binding_pattern_id(el_pat) == bi_id {
+					idx_lit, _ := ct.make_number_literal(&c.store, f64(idx))
+					if ld := ct.store_literal(&c.store, idx_lit); ld != nil {
+						return intern_str(c, ld.raw_text), true
+					}
+				}
+			}
+		}
+	}
+	return str.ATOM_NONE, false
+}
+
+@(private = "file", require_results)
+_project_destructured_prop :: proc(
+	c: ^Checker,
+	union_t: ct.Type_Id,
+	prop_atom: str.Atom,
+) -> (ct.Type_Id, bool) {
+	if prop, ok := get_property_of_type(c, union_t, prop_atom); ok {
+		pt := prop.type_id
+		if (.Optional in prop.flags) && c.opts.strict_null_checks {
+			pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+		}
+		return pt, true
+	}
+	return ct.TYPE_NONE, false
+}
+
+// =============================================================================
+// Phase 4B: Evolving `any[]` Arrays (`const a = []; a.push(1); a.push("x");`)
+// =============================================================================
+
+// Return true iff `ident_node_id` is the direct receiver of an evolving array mutation
+// (`arr.push(...)`, `arr.unshift(...)`, or `arr[i] = val`), where `arr` must stay `any[]`.
+@(private = "file", require_results)
+_is_evolving_array_mutation_target :: proc "contextless" (
+	f: ^binder.File_Bind_Result,
+	ident_node_id: syntax.Node_Id,
+) -> bool {
+	if f == nil || ident_node_id == syntax.NODE_ID_NONE || int(ident_node_id) >= len(f.parents) {
+		return false
+	}
+	par_id := f.parents[ident_node_id]
+	if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) || int(par_id) >= len(f.parents) {
+		return false
+	}
+	gp_id := f.parents[par_id]
+	if gp_id == syntax.NODE_ID_NONE || int(gp_id) >= len(f.nodes) {
+		return false
+	}
+	#partial switch par in f.nodes[par_id] {
+	case ^ast.Static_Member_Expr:
+		if par != nil && par.property != nil && ast.expr_id(par.object) == ident_node_id {
+			pname := par.property.name
+			if pname == "push" || pname == "unshift" {
+				if call, is_call := f.nodes[gp_id].(^ast.Call_Expr); is_call && call != nil {
+					return ast.expr_id(call.callee) == par_id
+				}
+			}
+		}
+	case ^ast.Computed_Member_Expr:
+		if par != nil && ast.expr_id(par.object) == ident_node_id {
+			if assign, is_as := f.nodes[gp_id].(^ast.Assignment_Expr); is_as && assign != nil && assign.op == .Assign {
+				if le, ok := _assign_target_to_expr(assign.left); ok {
+					return ast.expr_id(le) == par_id
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_evolving_array_init_elem_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	init: ast.Expr,
+) -> ct.Type_Id {
+	if init == nil {
+		return ct.TYPE_NEVER
+	}
+	unwrapped := ast.expr_without_parens(init)
+	if arr, is_arr := unwrapped.(^ast.Array_Expr); is_arr && arr != nil && len(arr.elements) == 0 {
+		return ct.TYPE_NEVER
+	}
+	t := _eval_flow_expr_type(c, file_id, init)
+	if elem, _, ok := get_array_element_type(c, t); ok {
+		return elem
+	}
+	return ct.TYPE_ANY
+}
+
+@(private = "file", require_results)
+_get_type_at_array_mutation :: proc(
+	w: ^_Flow_Walk,
+	fn: binder.Flow_Node,
+) -> (res: Flow_Result, matched: bool) {
+	c := w.c
+	f := w.f
+	if fn.node == syntax.NODE_ID_NONE || int(fn.node) >= len(f.nodes) {
+		return {}, false
+	}
+	#partial switch n in f.nodes[fn.node] {
+	case ^ast.Call_Expr:
+		if n == nil {
+			return {}, false
+		}
+		sm, is_sm := ast.expr_without_parens(n.callee).(^ast.Static_Member_Expr)
+		if !is_sm || sm == nil || sm.property == nil {
+			return {}, false
+		}
+		obj_target := _extract_flow_target(c, w.file_id, sm.object)
+		if !obj_target.valid || !_flow_target_eq(w.target, obj_target) {
+			return {}, false
+		}
+		ant := _get_type_at_flow_node(w, binder.flow_node_antecedent(fn))
+		if w.bailed {
+			return Flow_Result{type_id = ct.TYPE_ANY}, true
+		}
+		accum := ant.type_id
+		if accum == ct.TYPE_SILENT_NEVER {
+			accum = ct.TYPE_NEVER
+		}
+		for arg in n.arguments {
+			arg_elem := ct.TYPE_NONE
+			switch a in arg {
+			case ^ast.Spread_Element:
+				if a != nil {
+					st := _eval_flow_expr_type(c, w.file_id, a.argument)
+					if el, _, is_a := get_array_element_type(c, st); is_a {
+						arg_elem = el
+					} else if el2, is_it := get_iterable_element_type(c, st); is_it {
+						arg_elem = el2
+					}
+				}
+			case ast.Expr:
+				if a != nil {
+					arg_elem = widen_fresh_type(c, _eval_flow_expr_type(c, w.file_id, a))
+				}
+			}
+			if arg_elem == ct.TYPE_NONE || arg_elem == ct.TYPE_NEVER || arg_elem == ct.TYPE_SILENT_NEVER {
+				continue
+			}
+			if accum == ct.TYPE_NEVER {
+				accum = arg_elem
+			} else if accum != arg_elem {
+				accum, _ = ct.make_union2(&c.store, accum, arg_elem)
+			}
+		}
+		return Flow_Result{type_id = accum, incomplete = ant.incomplete}, true
+
+	case ^ast.Assignment_Expr:
+		if n == nil || n.op != .Assign {
+			return {}, false
+		}
+		cm, is_cm := n.left.(^ast.Computed_Member_Expr)
+		if !is_cm || cm == nil {
+			return {}, false
+		}
+		obj_target := _extract_flow_target(c, w.file_id, cm.object)
+		if !obj_target.valid || !_flow_target_eq(w.target, obj_target) {
+			return {}, false
+		}
+		ant := _get_type_at_flow_node(w, binder.flow_node_antecedent(fn))
+		if w.bailed {
+			return Flow_Result{type_id = ct.TYPE_ANY}, true
+		}
+		accum := ant.type_id
+		if accum == ct.TYPE_SILENT_NEVER {
+			accum = ct.TYPE_NEVER
+		}
+		rhs_t := widen_fresh_type(c, _eval_flow_expr_type(c, w.file_id, n.right))
+		if rhs_t != ct.TYPE_NONE && rhs_t != ct.TYPE_NEVER && rhs_t != ct.TYPE_SILENT_NEVER {
+			if accum == ct.TYPE_NEVER {
+				accum = rhs_t
+			} else if accum != rhs_t {
+				accum, _ = ct.make_union2(&c.store, accum, rhs_t)
+			}
+		}
+		return Flow_Result{type_id = accum, incomplete = ant.incomplete}, true
+	}
+	return {}, false
+}
+
+// =============================================================================
+// Phase 4B: TS 5.5 Inferred Type Predicates
+// =============================================================================
+
+// Infer a sound TS 5.5 `param is T` type predicate for an unannotated function/arrow returning
+// a single boolean narrowing expression (e.g. `x => typeof x === "string"`, `x => x !== null`).
+@(private = "package", require_results)
+infer_type_predicate_from_expr :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	params: []ct.Param_Info,
+	body_expr: ast.Expr,
+	body_block: ^ast.Function_Body,
+	actual_ret: ct.Type_Id,
+) -> ct.Type_Predicate_Info {
+	if c == nil || c.pb == nil || len(params) == 0 {
+		return {}
+	}
+	// Only infer predicates for functions returning a boolean value (not e.g. `x => x`).
+	if (ct.store_flags(&c.store, actual_ret) & ct.TYPE_FLAGS_BOOLEAN_LIKE) == {} {
+		return {}
+	}
+
+	ret_expr: ast.Expr
+	if body_expr != nil {
+		ret_expr = body_expr
+	} else if body_block != nil && len(body_block.statements) == 1 {
+		if rs, is_rs := body_block.statements[0].(^ast.Return_Stmt); is_rs && rs != nil && rs.argument != nil {
+			ret_expr = rs.argument
+		}
+	}
+	if ret_expr == nil {
+		return {}
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil {
+		return {}
+	}
+
+	for p, idx in params {
+		if p.is_rest || p.symbol == binder.SYMBOL_ID_NONE || p.name == str.ATOM_NONE {
+			continue
+		}
+		param_t := p.type_id
+		if param_t == ct.TYPE_NONE || param_t == ct.TYPE_ERROR || param_t == ct.TYPE_NEVER {
+			continue
+		}
+		canon_sym := binder.get_canonical_symbol(c.pb, p.symbol)
+		if _is_symbol_mutated_in_file(c, file_id, canon_sym) {
+			continue
+		}
+
+		w := _Flow_Walk{
+			c             = c,
+			file_id       = file_id,
+			f             = f,
+			target        = Flow_Target{base_sym = canon_sym, valid = true},
+			declared_type = param_t,
+			initial_type  = param_t,
+		}
+		narrowed_true := _narrow_type(&w, param_t, ret_expr, true)
+		if narrowed_true == ct.TYPE_NONE || narrowed_true == ct.TYPE_NEVER ||
+			narrowed_true == ct.TYPE_SILENT_NEVER || narrowed_true == ct.TYPE_ERROR ||
+			narrowed_true == param_t {
+			continue
+		}
+		narrowed_true = ct.get_regular_type(&c.store, narrowed_true)
+		if narrowed_true == param_t {
+			continue
+		}
+
+		// Must be strictly narrower than the parameter's declared type.
+		if is_type_assignable_to(c, param_t, narrowed_true) {
+			continue
+		}
+
+		if param_t == ct.TYPE_UNKNOWN || param_t == ct.TYPE_ANY {
+			if narrowed_true == ct.TYPE_UNKNOWN || narrowed_true == ct.TYPE_ANY {
+				continue
+			}
+			if !_expr_is_pure_type_guard(ret_expr) {
+				continue
+			}
+		} else {
+			if !is_type_assignable_to(c, narrowed_true, param_t) {
+				continue
+			}
+			// TS 5.5 soundness: false branch must not overlap the narrowed true type
+			// (rejects e.g. `x => x !== null && x.length > 0` on `string | null` where `""` returns false!).
+			narrowed_false := _narrow_type(&w, param_t, ret_expr, false)
+			if narrowed_false != ct.TYPE_NEVER && narrowed_false != ct.TYPE_SILENT_NEVER &&
+				is_type_assignable_to(c, narrowed_true, narrowed_false) {
+				continue
+			}
+		}
+
+		return ct.Type_Predicate_Info{
+			param_index = i32(idx),
+			param_name  = p.name,
+			type_id     = narrowed_true,
+			kind        = .Identifier,
+		}
+	}
+	return {}
+}
+
+@(private = "file", require_results)
+_expr_is_pure_type_guard :: proc(expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	#partial switch e in ast.expr_without_parens(expr) {
+	case ^ast.Unary_Expr:
+		return e != nil && e.op == .Logical_Not && _expr_is_pure_type_guard(e.argument)
+	case ^ast.Logical_Expr:
+		return e != nil && (e.op == .And || e.op == .Or) &&
+			_expr_is_pure_type_guard(e.left) && _expr_is_pure_type_guard(e.right)
+	case ^ast.Binary_Expr:
+		if e == nil {
+			return false
+		}
+		#partial switch e.op {
+		case .Equality, .Inequality, .Strict_Equality, .Strict_Inequality, .Instanceof, .In:
+			return true
+		}
+	case ^ast.Private_In_Expr:
+		return e != nil
+	case ^ast.Call_Expr:
+		return e != nil
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_binding_pattern_id :: proc "contextless" (pat: ast.Binding_Pattern) -> syntax.Node_Id {
+	switch p in pat {
+	case ^ast.Invalid_Binding:
+		return p.id if p != nil else syntax.NODE_ID_NONE
+	case ^ast.Binding_Ident:
+		return p.id if p != nil else syntax.NODE_ID_NONE
+	case ^ast.Object_Pattern:
+		return p.id if p != nil else syntax.NODE_ID_NONE
+	case ^ast.Array_Pattern:
+		return p.id if p != nil else syntax.NODE_ID_NONE
+	case ^ast.Assignment_Pattern:
+		return p.id if p != nil else syntax.NODE_ID_NONE
+	}
+	return syntax.NODE_ID_NONE
 }

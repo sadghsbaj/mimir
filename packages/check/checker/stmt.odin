@@ -6,6 +6,7 @@ import "mimir:diag"
 import sp "mimir:span"
 import "mimir:str"
 import binder "mimir_check:binder"
+import program "mimir_check:program"
 import ct "mimir_check:types"
 
 // =============================================================================
@@ -247,14 +248,24 @@ _check_variable_declaration :: proc(
 		var_t := ann_t
 
 		if decl.init != nil {
-			init_t := check_expr(c, file_id, decl.init, ann_t)
-			if ann_t != ct.TYPE_NONE {
-				_ = check_type_assignable_to(c, init_t, ann_t, file_id, decl.span)
-				var_t = ann_t
-			} else if is_const {
-				var_t = ct.get_regular_type(&c.store, init_t)
+			if ann_t == ct.TYPE_NONE && !c.in_const_context && _is_empty_array_literal(decl.init) {
+				if _, is_bi := decl.binding.(^ast.Binding_Ident); is_bi {
+					var_t = make_evolving_array_type(c)
+					_cache_node_type(c, file_id, ast.expr_id(decl.init), var_t)
+				} else {
+					init_t := check_expr(c, file_id, decl.init, ann_t)
+					var_t = ct.get_regular_type(&c.store, init_t) if is_const else widen_fresh_type(c, init_t)
+				}
 			} else {
-				var_t = widen_fresh_type(c, init_t)
+				init_t := check_expr(c, file_id, decl.init, ann_t)
+				if ann_t != ct.TYPE_NONE {
+					_ = check_type_assignable_to(c, init_t, ann_t, file_id, decl.span)
+					var_t = ann_t
+				} else if is_const {
+					var_t = ct.get_regular_type(&c.store, init_t)
+				} else {
+					var_t = widen_fresh_type(c, init_t)
+				}
 			}
 		} else if var_t == ct.TYPE_NONE {
 			var_t = ct.TYPE_ANY
@@ -488,6 +499,7 @@ _check_function_declaration :: proc(
 			} else {
 				_bind_pattern_types(c, file_id, p.pattern, sym_pt, false, false)
 			}
+			_cache_node_type(c, file_id, p.id, sym_pt)
 		}
 		if fn.params.rest != nil {
 			rt := get_type_from_type_annotation(c, file_id, fn.params.rest.type_annotation)
@@ -657,6 +669,10 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 	ensure_object_members_resolved(c, inst_t)
 
 	is_abstract_class := .Abstract in cls.flags
+	inst_this_t := inst_t
+	if inst_obj := ct.store_object(&c.store, inst_t); inst_obj != nil && inst_obj.this_type != ct.TYPE_NONE {
+		inst_this_t = inst_obj.this_type
+	}
 
 	// 1. Validate `implements` clauses against instance type!
 	for impl in cls.implements {
@@ -665,7 +681,8 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 		}
 		iface_t := _resolve_implements_clause(c, file_id, impl)
 		if iface_t != ct.TYPE_NONE && iface_t != ct.TYPE_ERROR {
-			_ = check_type_assignable_to(c, inst_t, iface_t, file_id, impl.span, diag.DIAG_T_CLASS_IMPLEMENTS)
+			check_iface_t := _instantiate_interface_this_for_implements(c, iface_t, inst_this_t)
+			_ = check_type_assignable_to(c, inst_t, check_iface_t, file_id, impl.span, diag.DIAG_T_CLASS_IMPLEMENTS)
 		}
 	}
 
@@ -700,11 +717,11 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 		}
 	}
 
-	// 3. Check all class body elements with active class context!
+	// 3. Check all class body elements with active class context (polymorphic `this` for instance members)!
 	save_cls := c.cur_class_sym
 	save_this := c.cur_this_type
 	c.cur_class_sym = cls_sym
-	c.cur_this_type = inst_t
+	c.cur_this_type = inst_this_t
 	defer {
 		c.cur_class_sym = save_cls
 		c.cur_this_type = save_this
@@ -722,7 +739,7 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 				for st in el.body {
 					check_stmt(c, file_id, st)
 				}
-				c.cur_this_type = inst_t
+				c.cur_this_type = inst_this_t
 			}
 
 		case ^ast.Ts_Index_Signature:
@@ -737,7 +754,7 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 			}
 			_check_override_flag(c, file_id, el.span, el.key, .Computed in el.flags, .Override in el.flags, .Static in el.flags, base_t)
 
-			c.cur_this_type = ctor_t if (.Static in el.flags) else inst_t
+			c.cur_this_type = ctor_t if (.Static in el.flags) else inst_this_t
 			if el.value != nil {
 				ann_t := get_type_from_type_annotation(c, file_id, el.type_annotation)
 				val_t := check_expr(c, file_id, el.value, ann_t)
@@ -745,7 +762,7 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 					_ = check_type_assignable_to(c, val_t, ann_t, file_id, el.span)
 				}
 			}
-			c.cur_this_type = inst_t
+			c.cur_this_type = inst_this_t
 
 		case ^ast.Accessor_Property:
 			if el == nil {
@@ -755,7 +772,7 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 				emit_diag(c, file_id, el.span, diag.DIAG_T_ABSTRACT_IN_CONCRETE, "abstract_member_in_concrete_class")
 			}
 			_check_override_flag(c, file_id, el.span, el.key, .Computed in el.flags, .Override in el.flags, .Static in el.flags, base_t)
-			c.cur_this_type = ctor_t if (.Static in el.flags) else inst_t
+			c.cur_this_type = ctor_t if (.Static in el.flags) else inst_this_t
 			if el.value != nil {
 				ann_t := get_type_from_type_annotation(c, file_id, el.type_annotation)
 				val_t := check_expr(c, file_id, el.value, ann_t)
@@ -763,7 +780,7 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 					_ = check_type_assignable_to(c, val_t, ann_t, file_id, el.span)
 				}
 			}
-			c.cur_this_type = inst_t
+			c.cur_this_type = inst_this_t
 
 		case ^ast.Method_Definition:
 			if el == nil || el.value == nil {
@@ -775,9 +792,9 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 			if el.kind != .Constructor {
 				_check_override_flag(c, file_id, el.span, el.key, .Computed in el.flags, .Override in el.flags, .Static in el.flags, base_t)
 			}
-			c.cur_this_type = ctor_t if (.Static in el.flags) else inst_t
+			c.cur_this_type = ctor_t if (.Static in el.flags) else inst_this_t
 			_check_function_declaration(c, file_id, el.value)
-			c.cur_this_type = inst_t
+			c.cur_this_type = inst_this_t
 		}
 	}
 
@@ -1021,6 +1038,11 @@ _check_import_declaration :: proc(c: ^Checker, file_id: binder.File_Id, imp: ^as
 	spec := string(imp.source.value)
 	target_file, has_edge := binder.program_binder_get_module_edge(c.pb, file_id, spec)
 	amb_mod := binder.get_ambient_module(c.pb, spec) if !has_edge else binder.SYMBOL_ID_NONE
+	if !has_edge && amb_mod == binder.SYMBOL_ID_NONE && c.prog != nil {
+		if _, matched_sym, ok := program.program_match_ambient_module(c.prog, spec); ok {
+			amb_mod = matched_sym
+		}
+	}
 	if !has_edge && amb_mod == binder.SYMBOL_ID_NONE {
 		// Unresolved module diagnostic was already emitted by `program`.
 		return
@@ -1083,6 +1105,11 @@ _check_export_from_declaration :: proc(c: ^Checker, file_id: binder.File_Id, exp
 	spec := string(exp.source.value)
 	target_file, has_edge := binder.program_binder_get_module_edge(c.pb, file_id, spec)
 	amb_mod := binder.get_ambient_module(c.pb, spec) if !has_edge else binder.SYMBOL_ID_NONE
+	if !has_edge && amb_mod == binder.SYMBOL_ID_NONE && c.prog != nil {
+		if _, matched_sym, ok := program.program_match_ambient_module(c.prog, spec); ok {
+			amb_mod = matched_sym
+		}
+	}
 	if !has_edge && amb_mod == binder.SYMBOL_ID_NONE {
 		return
 	}

@@ -14,8 +14,9 @@ import program "mimir_check:program"
 import tsconfig "mimir_check:tsconfig"
 import ct "mimir_check:types"
 
-MAX_INSTANTIATION_DEPTH :: 50
-MAX_EVAL_DEPTH :: 64
+MAX_INSTANTIATION_DEPTH    :: 50
+MAX_EVAL_DEPTH             :: 64
+INSTANTIATION_COUNT_BUDGET :: 5_000_000
 
 Resolution_Kind :: enum u8 {
 	Symbol_Value        = 0,
@@ -42,10 +43,13 @@ Checker :: struct {
 	interner:      str.Interner,
 	pb_atom_count: u32,
 
-	store:      ct.Type_Store,
-	relations:  ct.Relation_Caches,
-	relater:    Relater_State,
-	flow_state: Flow_State,
+	store:          ct.Type_Store,
+	relations:      ct.Relation_Caches,
+	relater:        Relater_State,
+	flow_state:     Flow_State,
+	flow_memo:      Flow_Memo_Cache,
+	infer_memo:     Infer_Memo_Cache,
+	variance_cache: Variance_Cache,
 
 	prog:  ^program.Program,
 	pb:    ^binder.Program_Binder,
@@ -76,6 +80,7 @@ Checker :: struct {
 	global_regexp_sym:         binder.Symbol_Id,
 	global_symbol_sym:         binder.Symbol_Id,
 	global_bigint_sym:         binder.Symbol_Id,
+	global_this_type_sym:      binder.Symbol_Id,
 
 	// Synthetic fallback array/readonly-array target types used when `noLib` is enabled.
 	fallback_array_target:          ct.Type_Id,
@@ -108,6 +113,8 @@ Checker :: struct {
 	atom_uncapitalize:   str.Atom,
 	atom_noinfer:        str.Atom,
 	atom_default_export: str.Atom,
+	atom_this:           str.Atom,
+	atom_this_type:      str.Atom,
 
 	// Active checking context.
 	cur_file:             binder.File_Id,
@@ -118,10 +125,12 @@ Checker :: struct {
 	in_async:             bool,
 	in_generator:         bool,
 	in_const_context:     bool,
-	contextual_type:      ct.Type_Id,
-	instantiation_depth:  int,
-	eval_depth:           int,
-	oom:                  bool,
+	contextual_type:          ct.Type_Id,
+	instantiation_depth:      int,
+	instantiation_count:      int,
+	eval_depth:               int,
+	complexity_limit_emitted: bool,
+	oom:                      bool,
 }
 
 // Result returned by `check_memory_files`. Caller MUST call `check_memory_result_destroy`.
@@ -197,6 +206,9 @@ checker_init :: proc(
 	ct.relation_caches_init(&c.relations, a_alloc)
 	_relater_state_init(&c.relater, allocator)
 	_flow_state_init(&c.flow_state, allocator)
+	_flow_memo_init(&c.flow_memo, a_alloc)
+	_infer_memo_init(&c.infer_memo, allocator)
+	_variance_cache_init(&c.variance_cache, allocator)
 
 	// Allocate flat direct-indexed caches.
 	file_count := len(c.pb.files)
@@ -272,6 +284,8 @@ checker_init :: proc(
 	c.atom_uncapitalize = intern_str(c, "Uncapitalize")
 	c.atom_noinfer = intern_str(c, "NoInfer")
 	c.atom_default_export = str.ATOM_DEFAULT
+	c.atom_this = intern_str(c, "this")
+	c.atom_this_type = intern_str(c, "ThisType")
 
 	return nil
 }
@@ -280,6 +294,9 @@ checker_destroy :: proc(c: ^Checker) {
 	if c == nil {
 		return
 	}
+	_variance_cache_destroy(&c.variance_cache)
+	_infer_memo_destroy(&c.infer_memo)
+	_flow_memo_destroy(&c.flow_memo)
 	_flow_state_destroy(&c.flow_state)
 	_relater_state_destroy(&c.relater)
 	delete(c.resolution_stack)
@@ -333,6 +350,8 @@ check_file :: proc(c: ^Checker, file_id: binder.File_Id) {
 	}
 
 	for stmt in f.program.body {
+		c.instantiation_count = 0
+		c.complexity_limit_emitted = false
 		check_stmt(c, file_id, stmt)
 	}
 }
@@ -699,6 +718,7 @@ _ensure_globals_cached :: proc(c: ^Checker) {
 	c.global_regexp_sym = _lookup_global_symbol(c, "RegExp")
 	c.global_symbol_sym = _lookup_global_symbol(c, "Symbol")
 	c.global_bigint_sym = _lookup_global_symbol(c, "BigInt")
+	c.global_this_type_sym = _lookup_global_symbol(c, "ThisType")
 }
 
 @(private = "package", require_results)

@@ -112,6 +112,8 @@ resolve_call_overloads :: proc(
 	if len(sigs) == 0 {
 		return ct.TYPE_ERROR
 	}
+	// Capture outer contextual return type BEFORE checking any call arguments!
+	call_ctx := c.contextual_type
 	if len(sigs) == 1 {
 		ret, _ := _check_signature_call(
 			c,
@@ -120,6 +122,7 @@ resolve_call_overloads :: proc(
 			sigs[0],
 			ta_node,
 			args,
+			call_ctx,
 			is_construct,
 			.Assignable,
 			true,
@@ -142,6 +145,7 @@ resolve_call_overloads :: proc(
 				sid,
 				ta_node,
 				args,
+				call_ctx,
 				is_construct,
 				phase_kind,
 				false,
@@ -195,6 +199,7 @@ _check_signature_call :: proc(
 	sig_id_in: ct.Sig_Id,
 	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
 	args: []ast.Argument,
+	call_ctx: ct.Type_Id,
 	is_construct: bool,
 	rel_kind: Relation_Kind,
 	report: bool,
@@ -203,8 +208,9 @@ _check_signature_call :: proc(
 	if sig_ptr == nil {
 		return ct.TYPE_ERROR, false
 	}
+	orig_sig := sig_ptr^
 	sig_id := sig_id_in
-	sig := sig_ptr^
+	sig := orig_sig
 
 	// 1. Quick argument count check BEFORE expensive generic instantiation (unless spread is present).
 	has_spread := false
@@ -250,7 +256,7 @@ _check_signature_call :: proc(
 				sig = ct.store_signature(&c.store, sig_id)^
 			}
 		} else {
-			inferred, inf_ok := _infer_generic_call_type_args_v2(c, file_id, tparams, &sig, args, !report)
+			inferred, inf_ok := infer_call_type_arguments(c, file_id, sig_id_in, tparams, &sig, args, call_ctx, !report)
 			defer delete(inferred, c.heap_alloc)
 			if !inf_ok {
 				if !report {
@@ -260,6 +266,9 @@ _check_signature_call :: proc(
 				mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
 				sig_id = instantiate_signature(c, sig_id_in, mapper, true)
 				sig = ct.store_signature(&c.store, sig_id)^
+				// Clear speculative node_type cache entries inside arguments so Step 3/4 re-checks
+				// all sub-expressions cleanly with final inferred contextual types and emits exact diagnostics!
+				_invalidate_all_arg_caches(c, file_id, args)
 			}
 		}
 	} else if ta_node != nil && len(ta_node.params) > 0 {
@@ -290,7 +299,13 @@ _check_signature_call :: proc(
 				}
 			case ast.Expr:
 				if !_is_context_sensitive_expr(a) {
+					arg_const := _sig_arg_is_const_context(c, &orig_sig, param_idx)
+					save_const := c.in_const_context
+					if arg_const {
+						c.in_const_context = true
+					}
 					at := check_expr(c, file_id, a, param_t)
+					c.in_const_context = save_const
 					if has_param && !_arg_matches_param(c, at, param_t, rel_kind) {
 						return sig.return_type, false
 					}
@@ -327,7 +342,13 @@ _check_signature_call :: proc(
 				param_idx += 1
 				continue
 			}
+			arg_const := _sig_arg_is_const_context(c, &orig_sig, param_idx)
+			save_const := c.in_const_context
+			if arg_const {
+				c.in_const_context = true
+			}
 			at := check_expr(c, file_id, a, param_t)
+			c.in_const_context = save_const
 			if has_param {
 				if report {
 					if !check_type_assignable_to(c, at, param_t, file_id, ast.expr_span(a), diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
@@ -343,7 +364,7 @@ _check_signature_call :: proc(
 
 	ret_t := sig.return_type
 	// Wrap generic class constructor return type into interned `Type_Reference` `Foo<T>`.
-	if is_construct && len(sig_ptr.type_params) > 0 && ct.store_kind(&c.store, ret_t) == .Object {
+	if is_construct && len(orig_sig.type_params) > 0 && ct.store_kind(&c.store, ret_t) == .Object {
 		rh := ct.store_header(&c.store, ret_t)
 		if rh != nil && (.Class in rh.object_flags) && (.Reference not_in rh.object_flags) {
 			ro := ct.store_object(&c.store, ret_t)
@@ -384,327 +405,10 @@ _arg_matches_param :: proc(
 }
 
 // =============================================================================
-// 2-Pass Generic Type Argument Inference (Respecting `NoInfer<T>` & Constraints)
+// Context Sensitivity & Cache Invalidation Helpers
 // =============================================================================
 
-@(private = "file", require_results)
-_infer_generic_call_type_args_v2 :: proc(
-	c: ^Checker,
-	file_id: binder.File_Id,
-	tparams: []ct.Type_Id,
-	sig: ^ct.Signature,
-	args: []ast.Argument,
-	strict_constraints: bool,
-) -> ([]ct.Type_Id, bool) {
-	inferred, err := make([]ct.Type_Id, len(tparams), c.heap_alloc)
-	if err != nil {
-		return nil, false
-	}
-
-	// Precompute which type parameters prefer literal inference (constrained to primitive/unit/template or `const`).
-	prefer_lit, pl_err := make([]bool, len(tparams), c.heap_alloc)
-	if pl_err != nil {
-		delete(inferred, c.heap_alloc)
-		return nil, false
-	}
-	defer delete(prefer_lit, c.heap_alloc)
-	for tp, i in tparams {
-		prefer_lit[i] = _type_param_prefers_literal_inference(c, tp)
-	}
-
-	// Pass 1: infer from non-context-sensitive arguments.
-	param_idx := 0
-	for arg in args {
-		expr, is_expr := arg.(ast.Expr)
-		if !is_expr || expr == nil {
-			continue
-		}
-		pt, has_p := _sig_param_type_at(c, sig, param_idx)
-		param_idx += 1
-		if !has_p || _is_context_sensitive_expr(expr) {
-			continue
-		}
-		// Skip `NoInfer<...>` direct param during Pass 1 inference.
-		if _is_no_infer_type(c, pt) {
-			continue
-		}
-		// Pass contextual param type when checking array/object literals if target mentions a literal-preferring param!
-		pass1_ctx := pt if _param_prefers_literal_ctx(c, pt, tparams, prefer_lit) else ct.TYPE_NONE
-		at := check_expr(c, file_id, expr, pass1_ctx)
-		_collect_type_inference_v2(c, tparams, prefer_lit, inferred, at, pt, 0)
-	}
-
-	// Pass 2: infer from context-sensitive callbacks/objects using already-inferred type params!
-	partial_args, pa_err := make([]ct.Type_Id, len(tparams), c.heap_alloc)
-	if pa_err != nil {
-		delete(inferred, c.heap_alloc)
-		return nil, false
-	}
-	defer delete(partial_args, c.heap_alloc)
-	for tp, i in tparams {
-		partial_args[i] = inferred[i] if inferred[i] != ct.TYPE_NONE else tp
-	}
-	partial_mapper, _ := ct.make_array_mapper(&c.store, tparams, partial_args)
-
-	param_idx = 0
-	for arg in args {
-		expr, is_expr := arg.(ast.Expr)
-		if !is_expr || expr == nil {
-			continue
-		}
-		pt, has_p := _sig_param_type_at(c, sig, param_idx)
-		param_idx += 1
-		if !has_p || !_is_context_sensitive_expr(expr) {
-			continue
-		}
-		ctx_pt := instantiate_type(c, pt, partial_mapper)
-		at := check_expr(c, file_id, expr, ctx_pt)
-		if !_is_no_infer_type(c, pt) {
-			_collect_type_inference_v2(c, tparams, prefer_lit, inferred, at, pt, 0)
-		}
-	}
-
-	// Fill unresolved type params with default (substituting earlier params!) or constraint or unknown.
-	for tp, i in tparams {
-		if inferred[i] == ct.TYPE_NONE {
-			tpd := ct.store_type_param(&c.store, tp)
-			if tpd != nil && tpd.default_type != ct.TYPE_NONE {
-				def_t := tpd.default_type
-				if i > 0 {
-					dm, _ := ct.make_array_mapper(&c.store, tparams[:i], inferred[:i])
-					def_t = instantiate_type(c, def_t, dm)
-				}
-				inferred[i] = def_t
-			} else if con := get_type_param_constraint(c, tp); con != ct.TYPE_NONE {
-				con_inst := con
-				if i > 0 {
-					cm, _ := ct.make_array_mapper(&c.store, tparams[:i], inferred[:i])
-					con_inst = instantiate_type(c, con, cm)
-				}
-				inferred[i] = con_inst
-			} else {
-				inferred[i] = ct.TYPE_UNKNOWN
-			}
-		}
-	}
-
-	// When probing overload candidates, reject candidates whose inferred type args violate constraints!
-	if strict_constraints {
-		full_mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
-		for tp, i in tparams {
-			if con := get_type_param_constraint(c, tp); con != ct.TYPE_NONE {
-				inst_con := instantiate_type(c, con, full_mapper)
-				if !is_type_assignable_to(c, inferred[i], inst_con) {
-					delete(inferred, c.heap_alloc)
-					return nil, false
-				}
-			}
-		}
-	}
-
-	return inferred, true
-}
-
-@(private = "file", require_results)
-_type_param_prefers_literal_inference :: proc(c: ^Checker, tp_id: ct.Type_Id) -> bool {
-	tp := ct.store_type_param(&c.store, tp_id)
-	if tp == nil {
-		return false
-	}
-	if tp.is_const {
-		return true
-	}
-	con := get_type_param_constraint(c, tp_id)
-	if con == ct.TYPE_NONE {
-		return false
-	}
-	return _constraint_prefers_literal(c, con)
-}
-
-@(private = "file", require_results)
-_constraint_prefers_literal :: proc(c: ^Checker, con: ct.Type_Id) -> bool {
-	f := ct.store_flags(&c.store, con)
-	if (f & (ct.TYPE_FLAGS_STRING_LIKE | ct.TYPE_FLAGS_NUMBER_LIKE | ct.TYPE_FLAGS_BIGINT_LIKE |
-		ct.TYPE_FLAGS_BOOLEAN_LIKE | ct.TYPE_FLAGS_ES_SYMBOL_LIKE | ct.TYPE_FLAGS_UNIT)) != {} {
-		return true
-	}
-	if ct.store_kind(&c.store, con) == .Index {
-		return true
-	}
-	if ct.store_kind(&c.store, con) == .Union {
-		if u := ct.store_union(&c.store, con); u != nil {
-			for m in u.types {
-				if _constraint_prefers_literal(c, m) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-@(private = "file", require_results)
-_param_prefers_literal_ctx :: proc(
-	c: ^Checker,
-	pt: ct.Type_Id,
-	tparams: []ct.Type_Id,
-	prefer_lit: []bool,
-) -> bool {
-	for tp, i in tparams {
-		if prefer_lit[i] {
-			if pt == tp {
-				return true
-			}
-			if elem, _, is_arr := get_array_element_type(c, pt); is_arr && elem == tp {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-@(private = "file", require_results)
-_is_no_infer_type :: proc "contextless" (c: ^Checker, id: ct.Type_Id) -> bool {
-	if ct.store_kind(&c.store, id) != .Substitution {
-		return false
-	}
-	sub := ct.store_substitution(&c.store, id)
-	return sub != nil && sub.is_no_infer
-}
-
-@(private = "file")
-_collect_type_inference_v2 :: proc(
-	c: ^Checker,
-	tparams: []ct.Type_Id,
-	prefer_lit: []bool,
-	inferred: []ct.Type_Id,
-	source, target: ct.Type_Id,
-	depth: int,
-) {
-	if depth >= 10 || source == ct.TYPE_NONE || target == ct.TYPE_NONE {
-		return
-	}
-	// Respect `NoInfer<T>`: never infer type parameters from inside `NoInfer<...>`!
-	if _is_no_infer_type(c, target) {
-		return
-	}
-
-	// Direct match on type parameter T.
-	for tp, i in tparams {
-		if target == tp {
-			cand := ct.get_regular_type(&c.store, source) if prefer_lit[i] else widen_fresh_type(c, source)
-			if inferred[i] == ct.TYPE_NONE {
-				inferred[i] = cand
-			} else if inferred[i] != cand {
-				inferred[i], _ = ct.make_union2(&c.store, inferred[i], cand)
-			}
-			return
-		}
-	}
-
-	// Array<S> vs Array<T> (and Tuple vs Array<T>).
-	s_el, _, s_arr := get_array_element_type(c, source)
-	t_el, _, t_arr := get_array_element_type(c, target)
-	if s_arr && t_arr {
-		_collect_type_inference_v2(c, tparams, prefer_lit, inferred, s_el, t_el, depth + 1)
-		return
-	}
-	if ct.store_kind(&c.store, source) == .Tuple && t_arr {
-		_collect_type_inference_v2(c, tparams, prefer_lit, inferred, _tuple_element_union(c, source), t_el, depth + 1)
-		return
-	}
-
-	// Tuple vs Tuple.
-	if ct.store_kind(&c.store, source) == .Tuple && ct.store_kind(&c.store, target) == .Tuple {
-		st := ct.store_tuple(&c.store, source)
-		tt := ct.store_tuple(&c.store, target)
-		if st != nil && tt != nil {
-			n := min(len(st.elem_types), len(tt.elem_types))
-			for i in 0 ..< n {
-				se := ct.store_tuple(&c.store, source).elem_types[i]
-				te := ct.store_tuple(&c.store, target).elem_types[i]
-				_collect_type_inference_v2(c, tparams, prefer_lit, inferred, se, te, depth + 1)
-			}
-		}
-		return
-	}
-
-	// Union target (e.g. `T | PromiseLike<T>` or `T | undefined`): infer against each member!
-	if ct.store_kind(&c.store, target) == .Union {
-		u := ct.store_union(&c.store, target)
-		if u != nil {
-			m_copy, err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-			if err == nil {
-				defer delete(m_copy, c.heap_alloc)
-				copy(m_copy, u.types)
-				for m in m_copy {
-					_collect_type_inference_v2(c, tparams, prefer_lit, inferred, source, m, depth + 1)
-				}
-			}
-		}
-		return
-	}
-
-	sh := ct.store_header(&c.store, source)
-	th := ct.store_header(&c.store, target)
-	if sh == nil || th == nil {
-		return
-	}
-
-	if sh.kind == .Object && th.kind == .Object {
-		sobj := ct.store_object(&c.store, source)
-		tobj := ct.store_object(&c.store, target)
-		if sobj == nil || tobj == nil {
-			return
-		}
-		// Generic Type_Reference Foo<S...> vs Foo<T...>.
-		if len(sobj.type_args) > 0 && len(sobj.type_args) == len(tobj.type_args) &&
-			sobj.target != ct.TYPE_NONE && sobj.target == tobj.target {
-			s_args, e1 := make([]ct.Type_Id, len(sobj.type_args), c.heap_alloc)
-			t_args, e2 := make([]ct.Type_Id, len(tobj.type_args), c.heap_alloc)
-			if e1 == nil && e2 == nil {
-				copy(s_args, sobj.type_args)
-				copy(t_args, tobj.type_args)
-				for i in 0 ..< len(s_args) {
-					_collect_type_inference_v2(c, tparams, prefer_lit, inferred, s_args[i], t_args[i], depth + 1)
-				}
-			}
-			delete(s_args, c.heap_alloc)
-			delete(t_args, c.heap_alloc)
-			return
-		}
-
-		// Function return type & type-predicate inference (`() => R` / `(x) => x is S`).
-		if len(sobj.call_sigs) > 0 && len(tobj.call_sigs) > 0 {
-			ssig := ct.store_signature(&c.store, sobj.call_sigs[0])
-			tsig := ct.store_signature(&c.store, tobj.call_sigs[0])
-			if ssig != nil && tsig != nil {
-				s_ret := ssig.return_type
-				t_ret := tsig.return_type
-				s_pred := ssig.predicate
-				t_pred := tsig.predicate
-				if t_pred.kind != .None && s_pred.kind != .None &&
-					t_pred.type_id != ct.TYPE_NONE && s_pred.type_id != ct.TYPE_NONE {
-					_collect_type_inference_v2(c, tparams, prefer_lit, inferred, s_pred.type_id, t_pred.type_id, depth + 1)
-				}
-				_collect_type_inference_v2(c, tparams, prefer_lit, inferred, s_ret, t_ret, depth + 1)
-			}
-		}
-
-		// Structural object property inference.
-		ensure_object_members_resolved(c, source)
-		ensure_object_members_resolved(c, target)
-		t_prop_count := len(ct.store_object(&c.store, target).props)
-		for i in 0 ..< t_prop_count {
-			tp_prop := ct.store_object(&c.store, target).props[i]
-			if sp_prop, ok := get_property_of_type(c, source, tp_prop.name); ok {
-				_collect_type_inference_v2(c, tparams, prefer_lit, inferred, sp_prop.type_id, tp_prop.type_id, depth + 1)
-			}
-		}
-	}
-}
-
-@(private = "file", require_results)
+@(private = "package", require_results)
 _is_context_sensitive_expr :: proc "contextless" (expr: ast.Expr) -> bool {
 	if expr == nil {
 		return false
@@ -756,6 +460,50 @@ _is_context_sensitive_expr :: proc "contextless" (expr: ast.Expr) -> bool {
 		}
 	}
 	return false
+}
+
+@(private = "file")
+_invalidate_all_arg_caches :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	args: []ast.Argument,
+) {
+	if file_id == binder.FILE_ID_NONE || int(file_id) >= len(c.node_types) {
+		return
+	}
+	nt := c.node_types[file_id]
+	if len(nt) == 0 {
+		return
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil {
+		return
+	}
+	for arg in args {
+		arg_span: sp.Span
+		switch a in arg {
+		case ^ast.Spread_Element:
+			if a != nil {
+				arg_span = a.span
+			}
+		case ast.Expr:
+			if a != nil {
+				arg_span = ast.expr_span(a)
+			}
+		}
+		if arg_span.end <= arg_span.start {
+			continue
+		}
+		for node, idx in f.nodes {
+			if idx >= len(nt) || nt[idx] == ct.TYPE_NONE {
+				continue
+			}
+			nsp := ast.node_span(node)
+			if nsp.start >= arg_span.start && nsp.end <= arg_span.end {
+				nt[idx] = ct.TYPE_NONE
+			}
+		}
+	}
 }
 
 // Clear cached `node_types` entries inside context-sensitive arguments when an overload
