@@ -1,0 +1,4420 @@
+#+vet explicit-allocators
+package checker
+
+import "core:math"
+import "core:mem"
+import "core:strings"
+import "mimir:arena"
+import "mimir:ast"
+import "mimir:diag"
+import sp "mimir:span"
+import "mimir:str"
+import "mimir:syntax"
+import binder "mimir_check:binder"
+import ct "mimir_check:types"
+
+// =============================================================================
+// Phase 3A: Control-Flow Analysis (CFA) & Type Narrowing
+// =============================================================================
+
+FLOW_DEPTH_LIMIT    :: 2000
+MAX_FLOW_PROP_CHAIN :: 4
+MAX_FLOW_EVAL_DEPTH :: 4
+
+// Normalized target identity for narrowing:
+// - Identifier reference: `base_sym = sym`, `prop_len = 0`, `is_this = false`
+// - `this` reference:     `base_sym = 0`,   `prop_len = 0`, `is_this = true`
+// - Member chain:         `obj.a.b`, `obj["a"]`, `this.x`, `this.#x`
+Flow_Target :: struct {
+	base_sym:   binder.Symbol_Id,
+	prop_chain: [MAX_FLOW_PROP_CHAIN]str.Atom,
+	prop_len:   u8,
+	is_this:    bool,
+	valid:      bool,
+}
+
+Flow_Result :: struct {
+	type_id:    ct.Type_Id,
+	incomplete: bool,
+}
+
+Flow_Shared_Entry :: struct {
+	flow_id:    binder.Flow_Id,
+	type_id:    ct.Type_Id,
+	incomplete: bool,
+}
+
+Flow_Bool_Entry :: struct {
+	flow_id: binder.Flow_Id,
+	value:   bool,
+}
+
+Flow_Loop_Entry :: struct {
+	flow_id: binder.Flow_Id,
+	target:  Flow_Target,
+	type_id: ct.Type_Id,
+}
+
+// Reusable per-Checker CFA scratch state (zero per-lookup heap churn).
+Flow_State :: struct {
+	shared_flows:  [dynamic]Flow_Shared_Entry,
+	active_loops:  [dynamic]Flow_Loop_Entry,
+	reduce_labels: [dynamic]u32, // indices into File_Bind_Result.reduce_labels
+	bool_memo:     [dynamic]Flow_Bool_Entry,
+	eval_depth:    int,
+	in_typeof:     bool,
+	disabled:      bool,
+}
+
+// Per-walk immutable context threaded down recursive CFG traversal.
+@(private = "file")
+_Flow_Walk :: struct {
+	c:             ^Checker,
+	file_id:       binder.File_Id,
+	f:             ^binder.File_Bind_Result,
+	target:        Flow_Target,
+	declared_type: ct.Type_Id,
+	initial_type:  ct.Type_Id,
+	shared_start:  int,
+	depth:         int,
+	bailed:        bool,
+}
+
+// Bitset of runtime JS facts used for typeof, nullish, and truthiness narrowing.
+@(private = "file")
+_Type_Fact :: enum u32 {
+	Typeof_EQ_String,
+	Typeof_EQ_Number,
+	Typeof_EQ_BigInt,
+	Typeof_EQ_Boolean,
+	Typeof_EQ_Symbol,
+	Typeof_EQ_Object,
+	Typeof_EQ_Function,
+	Typeof_EQ_Host_Object,
+	Typeof_NE_String,
+	Typeof_NE_Number,
+	Typeof_NE_BigInt,
+	Typeof_NE_Boolean,
+	Typeof_NE_Symbol,
+	Typeof_NE_Object,
+	Typeof_NE_Function,
+	Typeof_NE_Host_Object,
+	EQ_Undefined,
+	EQ_Null,
+	EQ_Undefined_Or_Null,
+	NE_Undefined,
+	NE_Null,
+	NE_Undefined_Or_Null,
+	Truthy,
+	Falsy,
+}
+
+@(private = "file")
+_Type_Facts :: bit_set[_Type_Fact; u32]
+
+@(private = "file")
+_FACTS_ALL :: _Type_Facts{
+	.Typeof_EQ_String, .Typeof_EQ_Number, .Typeof_EQ_BigInt, .Typeof_EQ_Boolean,
+	.Typeof_EQ_Symbol, .Typeof_EQ_Object, .Typeof_EQ_Function, .Typeof_EQ_Host_Object,
+	.Typeof_NE_String, .Typeof_NE_Number, .Typeof_NE_BigInt, .Typeof_NE_Boolean,
+	.Typeof_NE_Symbol, .Typeof_NE_Object, .Typeof_NE_Function, .Typeof_NE_Host_Object,
+	.EQ_Undefined, .EQ_Null, .EQ_Undefined_Or_Null,
+	.NE_Undefined, .NE_Null, .NE_Undefined_Or_Null,
+	.Truthy, .Falsy,
+}
+
+@(private = "file")
+_FACTS_ALL_TYPEOF_NE :: _Type_Facts{
+	.Typeof_NE_String, .Typeof_NE_Number, .Typeof_NE_BigInt, .Typeof_NE_Boolean,
+	.Typeof_NE_Symbol, .Typeof_NE_Object, .Typeof_NE_Function, .Typeof_NE_Host_Object,
+}
+
+@(private = "file")
+_FACTS_NON_NULLISH :: _Type_Facts{.NE_Undefined, .NE_Null, .NE_Undefined_Or_Null}
+
+@(private = "file")
+_FACTS_NULLISH_LOOSE :: _Type_Facts{.EQ_Undefined, .EQ_Null, .EQ_Undefined_Or_Null, .Falsy}
+
+// =============================================================================
+// Lifecycle
+// =============================================================================
+
+@(private = "package")
+_flow_state_init :: proc(fs: ^Flow_State, allocator: mem.Allocator) {
+	fs^ = {}
+	fs.shared_flows, _ = make([dynamic]Flow_Shared_Entry, 0, 64, allocator)
+	fs.active_loops, _ = make([dynamic]Flow_Loop_Entry, 0, 16, allocator)
+	fs.reduce_labels, _ = make([dynamic]u32, 0, 8, allocator)
+	fs.bool_memo, _ = make([dynamic]Flow_Bool_Entry, 0, 64, allocator)
+}
+
+@(private = "package")
+_flow_state_destroy :: proc(fs: ^Flow_State) {
+	if fs == nil {
+		return
+	}
+	delete(fs.shared_flows)
+	delete(fs.active_loops)
+	delete(fs.reduce_labels)
+	delete(fs.bool_memo)
+	fs^ = {}
+}
+
+// =============================================================================
+// Public Narrowing & Reachability Entry Points
+// =============================================================================
+
+// Compute the control-flow-narrowed type of an identifier reference at `node_id`.
+// Also enforces definite assignment checking (`DIAG_T_DEFINITE_ASSIGNMENT`) for
+// uninitialized local `let`/`var` variables whose declared type excludes `undefined`.
+@(require_results)
+get_flow_type_of_reference :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	node_id: syntax.Node_Id,
+	sym_id_in: binder.Symbol_Id,
+	declared_t: ct.Type_Id,
+	check_da: bool = true,
+) -> ct.Type_Id {
+	if c == nil || c.pb == nil || c.flow_state.disabled || c.flow_state.eval_depth >= MAX_FLOW_EVAL_DEPTH {
+		return declared_t
+	}
+	if declared_t == ct.TYPE_NONE || declared_t == ct.TYPE_ERROR {
+		return declared_t
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || node_id == syntax.NODE_ID_NONE || int(node_id) >= len(f.node_flow) {
+		return declared_t
+	}
+	flow_id := f.node_flow[node_id]
+	if flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
+		return declared_t
+	}
+
+	canon_sym := binder.get_canonical_symbol(c.pb, sym_id_in)
+	if canon_sym == binder.SYMBOL_ID_NONE {
+		return declared_t
+	}
+
+	// Definite assignment check on uninitialized local variables before reading.
+	if check_da && c.diags != nil && c.flow_state.eval_depth == 0 {
+		_check_definite_assignment(c, file_id, f, node_id, flow_id, canon_sym, declared_t)
+	}
+
+	target := Flow_Target{
+		base_sym = canon_sym,
+		valid    = true,
+	}
+	return _run_flow_walk(c, file_id, f, flow_id, target, declared_t)
+}
+
+// Compute the control-flow-narrowed type of a `this` expression.
+@(require_results)
+get_flow_type_of_this :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	e: ^ast.This_Expr,
+	declared_t: ct.Type_Id,
+) -> ct.Type_Id {
+	if c == nil || c.pb == nil || e == nil || c.flow_state.disabled || c.flow_state.eval_depth >= MAX_FLOW_EVAL_DEPTH {
+		return declared_t
+	}
+	if declared_t == ct.TYPE_NONE || declared_t == ct.TYPE_ERROR || declared_t == ct.TYPE_ANY {
+		return declared_t
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || e.id == syntax.NODE_ID_NONE || int(e.id) >= len(f.node_flow) {
+		return declared_t
+	}
+	flow_id := f.node_flow[e.id]
+	if flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
+		return declared_t
+	}
+	target := Flow_Target{is_this = true, valid = true}
+	return _run_flow_walk(c, file_id, f, flow_id, target, declared_t)
+}
+
+// Compute the control-flow-narrowed type of a static, computed, or private member access (`obj.prop`, `obj["k"]`, `this.x`).
+@(require_results)
+get_flow_type_of_member :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+	declared_t: ct.Type_Id,
+) -> ct.Type_Id {
+	if c == nil || c.pb == nil || expr == nil || c.flow_state.disabled || c.flow_state.eval_depth >= MAX_FLOW_EVAL_DEPTH {
+		return declared_t
+	}
+	if declared_t == ct.TYPE_NONE || declared_t == ct.TYPE_ERROR {
+		return declared_t
+	}
+	node_id := ast.expr_id(expr)
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || node_id == syntax.NODE_ID_NONE || int(node_id) >= len(f.node_flow) {
+		return declared_t
+	}
+	flow_id := f.node_flow[node_id]
+	if flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
+		return declared_t
+	}
+	target := _extract_flow_target(c, file_id, expr)
+	if !target.valid {
+		return declared_t
+	}
+	return _run_flow_walk(c, file_id, f, flow_id, target, declared_t)
+}
+
+// Return true iff `flow_id` is reachable from a `.Start` node (recognizing `.Unreachable`,
+// `never`-returning `.Call` nodes, `asserts` of `false`, and exhaustive `.Switch_Clause` bypasses).
+@(require_results)
+is_flow_reachable :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	flow_id: binder.Flow_Id,
+) -> bool {
+	if c == nil || c.pb == nil {
+		return true
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
+		return false
+	}
+	memo_start := len(c.flow_state.bool_memo)
+	defer resize(&c.flow_state.bool_memo, memo_start)
+	depth := 0
+	return _is_flow_reachable_walk(c, file_id, f, flow_id, memo_start, &depth)
+}
+
+// Return true iff `sym_id` is definitely assigned on every reachable path to `flow_id`.
+@(require_results)
+is_symbol_definitely_assigned :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	flow_id: binder.Flow_Id,
+	sym_id: binder.Symbol_Id,
+) -> bool {
+	if c == nil || c.pb == nil || sym_id == binder.SYMBOL_ID_NONE {
+		return true
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
+		return true
+	}
+	canon := binder.get_canonical_symbol(c.pb, sym_id)
+	memo_start := len(c.flow_state.bool_memo)
+	defer resize(&c.flow_state.bool_memo, memo_start)
+	depth := 0
+	return _is_da_walk(c, file_id, f, flow_id, canon, memo_start, &depth)
+}
+
+// Return true iff `stmt` (or a statement list) definitely terminates via `return`, `throw`,
+// `never`-returning call, exhaustive `switch`, or terminating `if/else` / `try`.
+@(private = "package", require_results)
+stmt_list_terminates_with_flow :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	stmts: []ast.Stmt,
+) -> bool {
+	for s in stmts {
+		if stmt_terminates_with_flow(c, file_id, s) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "package", require_results)
+stmt_terminates_with_flow :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	stmt: ast.Stmt,
+) -> bool {
+	if stmt == nil {
+		return false
+	}
+	#partial switch s in stmt {
+	case ^ast.Return_Stmt, ^ast.Throw_Stmt:
+		return true
+	case ^ast.Block_Stmt:
+		return s != nil && stmt_list_terminates_with_flow(c, file_id, s.body)
+	case ^ast.Expr_Stmt:
+		if s == nil {
+			return false
+		}
+		return _expr_terminates_control_flow(c, file_id, s.expression)
+	case ^ast.If_Stmt:
+		if s == nil {
+			return false
+		}
+		unwrapped := ast.expr_without_parens(s.test)
+		if bl, is_b := unwrapped.(^ast.Boolean_Literal); is_b && bl != nil {
+			if bl.value {
+				return stmt_terminates_with_flow(c, file_id, s.consequent)
+			}
+			return s.alternate != nil && stmt_terminates_with_flow(c, file_id, s.alternate)
+		}
+		return s.alternate != nil &&
+			stmt_terminates_with_flow(c, file_id, s.consequent) &&
+			stmt_terminates_with_flow(c, file_id, s.alternate)
+	case ^ast.Switch_Stmt:
+		return _switch_terminates_with_flow(c, file_id, s)
+	case ^ast.Try_Stmt:
+		if s == nil {
+			return false
+		}
+		if s.finalizer != nil && stmt_list_terminates_with_flow(c, file_id, s.finalizer.body) {
+			return true
+		}
+		try_term := s.block != nil && stmt_list_terminates_with_flow(c, file_id, s.block.body)
+		catch_term := s.handler == nil || (s.handler.body != nil && stmt_list_terminates_with_flow(c, file_id, s.handler.body.body))
+		return try_term && catch_term
+	case ^ast.Labeled_Stmt:
+		return s != nil && stmt_terminates_with_flow(c, file_id, s.body)
+	case ^ast.While_Stmt:
+		if s != nil {
+			if bl, is_b := ast.expr_without_parens(s.test).(^ast.Boolean_Literal); is_b && bl != nil && bl.value {
+				return !_stmt_contains_unlabeled_break(s.body)
+			}
+		}
+	case ^ast.For_Stmt:
+		if s != nil {
+			always_true := s.test == nil
+			if !always_true {
+				if bl, is_b := ast.expr_without_parens(s.test).(^ast.Boolean_Literal); is_b && bl != nil && bl.value {
+					always_true = true
+				}
+			}
+			if always_true {
+				return !_stmt_contains_unlabeled_break(s.body)
+			}
+		}
+	}
+	return false
+}
+
+// Verify `strictPropertyInitialization` for all instance properties of a concrete class.
+@(private = "package")
+check_class_property_initialization :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	cls: ^ast.Class_Node,
+) {
+	if c == nil || cls == nil || cls.body == nil {
+		return
+	}
+	if !c.opts.strict_property_initialization || !c.opts.strict_null_checks {
+		return
+	}
+	if (.Abstract in cls.flags) || (.Declare in cls.flags) {
+		return
+	}
+	if f := binder.get_file(c.pb, file_id); f != nil && f.is_declaration_file {
+		return
+	}
+
+	// Find constructor implementation body (if present).
+	ctor_stmts: []ast.Stmt
+	has_ctor := false
+	for elem in cls.body.body {
+		if md, ok := elem.(^ast.Method_Definition); ok && md != nil && md.kind == .Constructor && md.value != nil && md.value.body != nil {
+			ctor_stmts = md.value.body.statements
+			has_ctor = true
+			break
+		}
+	}
+
+	for elem in cls.body.body {
+		prop_key: ast.Property_Key
+		prop_flags: ast.Class_Member_Flags
+		prop_ann: ^ast.Ts_Type_Annotation
+		prop_val: ast.Expr
+		prop_span: sp.Span
+		is_prop := false
+
+		#partial switch el in elem {
+		case ^ast.Property_Definition:
+			if el != nil {
+				prop_key = el.key
+				prop_flags = el.flags
+				prop_ann = el.type_annotation
+				prop_val = el.value
+				prop_span = el.span
+				is_prop = true
+			}
+		case ^ast.Accessor_Property:
+			if el != nil {
+				prop_key = el.key
+				prop_flags = el.flags
+				prop_ann = el.type_annotation
+				prop_val = el.value
+				prop_span = el.span
+				is_prop = true
+			}
+		}
+		if !is_prop {
+			continue
+		}
+		if (.Static in prop_flags) || (.Abstract in prop_flags) || (.Declare in prop_flags) ||
+			(.Optional in prop_flags) || (.Definite in prop_flags) || prop_val != nil {
+			continue
+		}
+		if prop_ann == nil {
+			continue
+		}
+		prop_t := get_type_from_type_annotation(c, file_id, prop_ann)
+		if prop_t == ct.TYPE_NONE || prop_t == ct.TYPE_ANY || prop_t == ct.TYPE_UNKNOWN ||
+			prop_t == ct.TYPE_VOID || prop_t == ct.TYPE_ERROR {
+			continue
+		}
+		if is_type_assignable_to(c, ct.TYPE_UNDEFINED, prop_t) {
+			continue
+		}
+
+		key_atom, key_ok := _class_prop_key_atom(c, file_id, prop_key, .Computed in prop_flags)
+		if !key_ok {
+			continue
+		}
+
+		assigned := false
+		if has_ctor {
+			res_a, _ := _ctor_stmts_assign_prop(c, file_id, ctor_stmts, key_atom)
+			assigned = res_a
+		}
+		if !assigned {
+			emit_diag(
+				c,
+				file_id,
+				prop_span,
+				diag.DIAG_T_DEFINITE_ASSIGNMENT,
+				"property_not_initialized",
+				type_string(c, prop_t),
+				atom_str(c, key_atom),
+				"property has no initializer and is not definitely assigned in the constructor",
+			)
+		}
+	}
+}
+
+// =============================================================================
+// Core CFG Walker
+// =============================================================================
+
+@(private = "file", require_results)
+_run_flow_walk :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	flow_id: binder.Flow_Id,
+	target: Flow_Target,
+	declared_t: ct.Type_Id,
+) -> ct.Type_Id {
+	fs := &c.flow_state
+	shared_start := len(fs.shared_flows)
+	defer resize(&fs.shared_flows, shared_start)
+
+	w := _Flow_Walk{
+		c             = c,
+		file_id       = file_id,
+		f             = f,
+		target        = target,
+		declared_type = declared_t,
+		initial_type  = declared_t,
+		shared_start  = shared_start,
+	}
+	res := _get_type_at_flow_node(&w, flow_id)
+	if w.bailed || res.type_id == ct.TYPE_NONE {
+		return declared_t
+	}
+	// If the point itself is unreachable (e.g. after `never` return), preserve declared type
+	// to avoid cascading false errors on dead code, while keeping genuine narrowed `never`
+	// from exhaustive discrimination (e.g. `default: const _: never = x;`).
+	if res.type_id == ct.TYPE_SILENT_NEVER {
+		return declared_t
+	}
+	return res.type_id
+}
+
+@(private = "file", require_results)
+_get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Flow_Result {
+	if w.depth >= FLOW_DEPTH_LIMIT {
+		w.bailed = true
+		return Flow_Result{type_id = w.declared_type}
+	}
+	w.depth += 1
+	defer w.depth -= 1
+
+	c := w.c
+	f := w.f
+	fs := &c.flow_state
+	flow_id := start_flow
+	shared_flow := binder.FLOW_ID_NONE
+
+	for {
+		if flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
+			return Flow_Result{type_id = w.initial_type}
+		}
+		fn := f.flow_nodes[flow_id]
+		flags := fn.flags
+
+		// Shared-node memoization (O(N) on diamond chains). Only read/write when no active Reduce_Label overrides.
+		if (.Shared in flags) && len(fs.reduce_labels) == 0 {
+			for i := len(fs.shared_flows) - 1; i >= w.shared_start; i -= 1 {
+				if fs.shared_flows[i].flow_id == flow_id {
+					hit := Flow_Result{
+						type_id    = fs.shared_flows[i].type_id,
+						incomplete = fs.shared_flows[i].incomplete,
+					}
+					if shared_flow != binder.FLOW_ID_NONE && shared_flow != flow_id && !hit.incomplete {
+						_, _ = append(&fs.shared_flows, Flow_Shared_Entry{
+							flow_id    = shared_flow,
+							type_id    = hit.type_id,
+							incomplete = hit.incomplete,
+						})
+					}
+					return hit
+				}
+			}
+			if shared_flow == binder.FLOW_ID_NONE {
+				shared_flow = flow_id
+			}
+		}
+
+		res: Flow_Result
+		has_res := false
+
+		if .Assignment in flags {
+			assign_res, matched := _get_type_at_flow_assignment(w, flow_id, fn)
+			if !matched {
+				flow_id = binder.flow_node_antecedent(fn)
+				continue
+			}
+			res = assign_res
+			has_res = true
+		} else if .Call in flags {
+			call_res, matched := _get_type_at_flow_call(w, fn)
+			if !matched {
+				flow_id = binder.flow_node_antecedent(fn)
+				continue
+			}
+			res = call_res
+			has_res = true
+		} else if (flags & binder.FLOW_FLAGS_CONDITION) != {} {
+			res = _get_type_at_flow_condition(w, fn)
+			has_res = true
+		} else if .Switch_Clause in flags {
+			res = _get_type_at_switch_clause(w, fn)
+			has_res = true
+		} else if .Branch_Label in flags {
+			edges := _get_branch_antecedents(f, flow_id, fn, fs.reduce_labels[:])
+			if len(edges) == 0 {
+				res = Flow_Result{type_id = ct.TYPE_SILENT_NEVER}
+				has_res = true
+			} else if len(edges) == 1 {
+				flow_id = edges[0]
+				continue
+			} else {
+				res = _get_type_at_branch_label(w, edges)
+				has_res = true
+			}
+		} else if .Loop_Label in flags {
+			edges := binder.flow_node_edges(fn, f.flow_edges)
+			if len(edges) == 0 {
+				res = Flow_Result{type_id = ct.TYPE_SILENT_NEVER}
+				has_res = true
+			} else if len(edges) == 1 {
+				flow_id = edges[0]
+				continue
+			} else {
+				res = _get_type_at_loop_label(w, flow_id, edges)
+				has_res = true
+			}
+		} else if .Array_Mutation in flags {
+			flow_id = binder.flow_node_antecedent(fn)
+			continue
+		} else if .Reduce_Label in flags {
+			_, _ = append(&fs.reduce_labels, fn.edge_count)
+			res = _get_type_at_flow_node(w, binder.flow_node_antecedent(fn))
+			_ = pop(&fs.reduce_labels)
+			has_res = true
+		} else if .Start in flags {
+			// Check enclosing flow for closures / arrow functions when target is a non-member const or variable.
+			ant := binder.flow_node_antecedent(fn)
+			if ant != binder.FLOW_ID_NONE && w.target.prop_len == 0 && !w.target.is_this {
+				if _can_flow_cross_closure(c, w.file_id, fn.node, w.target.base_sym) {
+					flow_id = ant
+					continue
+				}
+			}
+			res = Flow_Result{type_id = w.initial_type}
+			has_res = true
+		} else {
+			// .Unreachable
+			res = Flow_Result{type_id = ct.TYPE_SILENT_NEVER}
+			has_res = true
+		}
+
+		if has_res {
+			if shared_flow != binder.FLOW_ID_NONE && len(fs.reduce_labels) == 0 && !res.incomplete && !w.bailed {
+				_, _ = append(&fs.shared_flows, Flow_Shared_Entry{
+					flow_id    = shared_flow,
+					type_id    = res.type_id,
+					incomplete = res.incomplete,
+				})
+			}
+			return res
+		}
+	}
+}
+
+@(private = "file", require_results)
+_get_branch_antecedents :: proc "contextless" (
+	f: ^binder.File_Bind_Result,
+	flow_id: binder.Flow_Id,
+	fn: binder.Flow_Node,
+	active_reduces: []u32,
+) -> []binder.Flow_Id {
+	for i := len(active_reduces) - 1; i >= 0; i -= 1 {
+		ridx := int(active_reduces[i])
+		if ridx >= 0 && ridx < len(f.reduce_labels) {
+			rd := f.reduce_labels[ridx]
+			if rd.target == flow_id {
+				start := int(rd.edge_start)
+				end := start + int(rd.edge_count)
+				if start >= 0 && end <= len(f.flow_edges) {
+					return f.flow_edges[start:end]
+				}
+				return nil
+			}
+		}
+	}
+	return binder.flow_node_edges(fn, f.flow_edges)
+}
+
+// Allow narrowing of captured outer `const` variables (or non-reassigned params/vars? Conservatively:
+// only `const` variables declared outside the closure safely preserve narrowing across closure calls).
+@(private = "file", require_results)
+_can_flow_cross_closure :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	closure_node_id: syntax.Node_Id,
+	sym_id: binder.Symbol_Id,
+) -> bool {
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym == nil || .Const_Variable not_in sym.flags {
+		return false
+	}
+	// Only cross into enclosing flow if the symbol is NOT declared inside this closure.
+	if sym.value_declaration.file != file_id {
+		return true
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil {
+		return false
+	}
+	cur := sym.value_declaration.node
+	for _ in 0 ..< 128 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.parents) {
+			break
+		}
+		if cur == closure_node_id {
+			return false
+		}
+		cur = f.parents[cur]
+	}
+	return true
+}
+
+// =============================================================================
+// Branch & Loop Joins
+// =============================================================================
+
+@(private = "file", require_results)
+_get_type_at_branch_label :: proc(
+	w: ^_Flow_Walk,
+	edges: []binder.Flow_Id,
+) -> Flow_Result {
+	c := w.c
+	f := w.f
+
+	buf: [dynamic; 16]ct.Type_Id
+	heap_buf: [dynamic]ct.Type_Id
+	use_heap := false
+	defer if use_heap {
+		delete(heap_buf)
+	}
+
+	seen_incomplete := false
+	bypass_flow := binder.FLOW_ID_NONE
+
+	for ant in edges {
+		if ant == binder.FLOW_ID_NONE || int(ant) >= len(f.flow_nodes) {
+			continue
+		}
+		ant_fn := f.flow_nodes[ant]
+		if .Unreachable in ant_fn.flags {
+			continue
+		}
+		// Defer empty switch bypass clauses so we only check switch exhaustiveness if needed.
+		if .Switch_Clause in ant_fn.flags {
+			cs, ce := binder.flow_switch_clause_range(ant_fn)
+			if cs == ce && bypass_flow == binder.FLOW_ID_NONE {
+				bypass_flow = ant
+				continue
+			}
+		}
+
+		sub := _get_type_at_flow_node(w, ant)
+		if w.bailed {
+			return Flow_Result{type_id = w.declared_type}
+		}
+		if sub.type_id == ct.TYPE_SILENT_NEVER {
+			continue
+		}
+		if sub.type_id == w.declared_type && w.declared_type == w.initial_type && !sub.incomplete {
+			return Flow_Result{type_id = w.declared_type}
+		}
+		if sub.incomplete {
+			seen_incomplete = true
+		}
+		_push_type_unique(&buf, &heap_buf, &use_heap, c.heap_alloc, sub.type_id)
+	}
+
+	if bypass_flow != binder.FLOW_ID_NONE {
+		bfn := f.flow_nodes[bypass_flow]
+		sw_exhausted := false
+		if bfn.node != syntax.NODE_ID_NONE && int(bfn.node) < len(f.nodes) {
+			if sw, is_sw := f.nodes[bfn.node].(^ast.Switch_Stmt); is_sw && sw != nil {
+				sw_exhausted = _is_exhaustive_switch(c, w.file_id, sw)
+			}
+		}
+		if !sw_exhausted {
+			sub := _get_type_at_flow_node(w, bypass_flow)
+			if w.bailed {
+				return Flow_Result{type_id = w.declared_type}
+			}
+			if sub.type_id != ct.TYPE_SILENT_NEVER && sub.type_id != ct.TYPE_NEVER {
+				if sub.incomplete {
+					seen_incomplete = true
+				}
+				_push_type_unique(&buf, &heap_buf, &use_heap, c.heap_alloc, sub.type_id)
+			}
+		}
+	}
+
+	items := heap_buf[:] if use_heap else buf[:]
+	if len(items) == 0 {
+		return Flow_Result{type_id = ct.TYPE_SILENT_NEVER, incomplete = seen_incomplete}
+	}
+	if len(items) == 1 {
+		return Flow_Result{type_id = items[0], incomplete = seen_incomplete}
+	}
+	u, _ := ct.make_union(&c.store, items)
+	return Flow_Result{type_id = u, incomplete = seen_incomplete}
+}
+
+@(private = "file", require_results)
+_get_type_at_loop_label :: proc(
+	w: ^_Flow_Walk,
+	flow_id: binder.Flow_Id,
+	edges: []binder.Flow_Id,
+) -> Flow_Result {
+	fs := &w.c.flow_state
+
+	// Cycle detection: if already analyzing this (loop, target), return current accumulated type as incomplete!
+	for i := len(fs.active_loops) - 1; i >= 0; i -= 1 {
+		entry := fs.active_loops[i]
+		if entry.flow_id == flow_id && _flow_target_eq(entry.target, w.target) {
+			return Flow_Result{type_id = entry.type_id, incomplete = true}
+		}
+	}
+
+	// Edge 0 is ALWAYS the non-looping entry edge leading into the loop.
+	entry_res := _get_type_at_flow_node(w, edges[0])
+	if w.bailed {
+		return Flow_Result{type_id = w.declared_type}
+	}
+	if entry_res.type_id == w.declared_type && w.declared_type == w.initial_type {
+		return Flow_Result{type_id = w.declared_type, incomplete = entry_res.incomplete}
+	}
+
+	accum := entry_res.type_id
+	loop_idx := len(fs.active_loops)
+	_, _ = append(&fs.active_loops, Flow_Loop_Entry{
+		flow_id = flow_id,
+		target  = w.target,
+		type_id = accum,
+	})
+	defer resize(&fs.active_loops, loop_idx)
+
+	for edge in edges[1:] {
+		back_res := _get_type_at_flow_node(w, edge)
+		if w.bailed {
+			return Flow_Result{type_id = w.declared_type}
+		}
+		if back_res.type_id == ct.TYPE_SILENT_NEVER || back_res.type_id == ct.TYPE_NEVER {
+			continue
+		}
+		if accum == ct.TYPE_SILENT_NEVER || accum == ct.TYPE_NEVER {
+			accum = back_res.type_id
+		} else if back_res.type_id != accum {
+			accum, _ = ct.make_union2(&w.c.store, accum, back_res.type_id)
+		}
+		fs.active_loops[loop_idx].type_id = accum
+		if accum == w.declared_type && w.declared_type == w.initial_type {
+			break
+		}
+	}
+
+	return Flow_Result{type_id = accum, incomplete = entry_res.incomplete}
+}
+
+// =============================================================================
+// Assignment & Initializer Narrowing (Flow_Flag.Assignment)
+// =============================================================================
+
+@(private = "file", require_results)
+_get_type_at_flow_assignment :: proc(
+	w: ^_Flow_Walk,
+	flow_id: binder.Flow_Id,
+	fn: binder.Flow_Node,
+) -> (res: Flow_Result, matched: bool) {
+	c := w.c
+	f := w.f
+	node_id := fn.node
+	if node_id == syntax.NODE_ID_NONE || int(node_id) >= len(f.nodes) {
+		return {}, false
+	}
+
+	node := f.nodes[node_id]
+	#partial switch n in node {
+	case ^ast.Variable_Declarator:
+		if n == nil {
+			return {}, false
+		}
+		decl_sym := _node_symbol(c, w.file_id, n.id)
+		if decl_sym != binder.SYMBOL_ID_NONE {
+			decl_sym = binder.get_canonical_symbol(c.pb, decl_sym)
+		}
+		if !w.target.is_this && w.target.base_sym == decl_sym {
+			if w.target.prop_len > 0 {
+				// Base variable initialized/rebound -> reset property narrowing to declared type.
+				return Flow_Result{type_id = w.declared_type}, true
+			}
+			if n.init != nil && _type_can_be_assignment_narrowed(c, w.declared_type) {
+				init_t := _eval_flow_expr_type(c, w.file_id, n.init)
+				return Flow_Result{type_id = _get_assignment_reduced_type(c, w.declared_type, init_t)}, true
+			}
+			return Flow_Result{type_id = w.declared_type}, true
+		}
+		return {}, false
+
+	case ^ast.Binding_Ident:
+		if n == nil {
+			return {}, false
+		}
+		bi_sym := _node_symbol(c, w.file_id, n.id)
+		if bi_sym != binder.SYMBOL_ID_NONE {
+			bi_sym = binder.get_canonical_symbol(c.pb, bi_sym)
+		}
+		if !w.target.is_this && w.target.base_sym == bi_sym {
+			return Flow_Result{type_id = w.declared_type}, true
+		}
+		return {}, false
+
+	case ^ast.Update_Expr:
+		if n == nil {
+			return {}, false
+		}
+		upd_target := _extract_simple_assign_flow_target(c, w.file_id, n.argument)
+		if !upd_target.valid {
+			return {}, false
+		}
+		if _flow_target_eq(w.target, upd_target) {
+			ant := _get_type_at_flow_node(w, binder.flow_node_antecedent(fn))
+			return Flow_Result{type_id = ct.widen_literal_type(&c.store, ant.type_id), incomplete = ant.incomplete}, true
+		}
+		if _flow_target_is_prefix(upd_target, w.target) {
+			return Flow_Result{type_id = w.declared_type}, true
+		}
+		return {}, false
+	}
+
+	// Expression assignment target (`Ident_Ref`, `Static_Member_Expr`, `Computed_Member_Expr`, `Private_Field_Expr`, `Ts_Non_Null_Expr`).
+	expr, is_expr := _ast_node_to_expr(node)
+	if !is_expr {
+		return {}, false
+	}
+	lhs_target := _extract_flow_target(c, w.file_id, expr)
+	if !lhs_target.valid {
+		return {}, false
+	}
+
+	if _flow_target_eq(w.target, lhs_target) {
+		if !is_flow_reachable(c, w.file_id, binder.flow_node_antecedent(fn)) {
+			return Flow_Result{type_id = ct.TYPE_SILENT_NEVER}, true
+		}
+		par_id := f.parents[node_id]
+		if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
+			#partial switch par in f.nodes[par_id] {
+			case ^ast.Unary_Expr:
+				if par != nil && par.op == .Delete {
+					if _type_can_be_assignment_narrowed(c, w.declared_type) {
+						return Flow_Result{type_id = _get_assignment_reduced_type(c, w.declared_type, ct.TYPE_UNDEFINED)}, true
+					}
+					return Flow_Result{type_id = w.declared_type}, true
+				}
+			case ^ast.Assignment_Expr:
+				if par != nil {
+					if par.op == .Assign || syntax.assignment_op_is_logical(par.op) {
+						if _type_can_be_assignment_narrowed(c, w.declared_type) {
+							rhs_t := _eval_flow_expr_type(c, w.file_id, par.right)
+							return Flow_Result{type_id = _get_assignment_reduced_type(c, w.declared_type, rhs_t)}, true
+						}
+						return Flow_Result{type_id = w.declared_type}, true
+					}
+					// Compound arithmetic/bitwise assignment (`+=`, `-=`, etc.).
+					ant := _get_type_at_flow_node(w, binder.flow_node_antecedent(fn))
+					return Flow_Result{type_id = ct.widen_literal_type(&c.store, ant.type_id), incomplete = ant.incomplete}, true
+				}
+			}
+		}
+		// Destructuring assignment or for-in / for-of target -> reset to declared type.
+		_ = flow_id
+		return Flow_Result{type_id = w.declared_type}, true
+	}
+
+	// Reassignment of a prefix object (e.g. `obj = newObj`) invalidates narrowing of `obj.prop`.
+	if _flow_target_is_prefix(lhs_target, w.target) {
+		return Flow_Result{type_id = w.declared_type}, true
+	}
+
+	return {}, false
+}
+
+@(private = "file", require_results)
+_type_can_be_assignment_narrowed :: proc "contextless" (c: ^Checker, t: ct.Type_Id) -> bool {
+	return ct.store_kind(&c.store, t) == .Union || t == ct.TYPE_BOOLEAN
+}
+
+// Keep constituents of `declared_t` to which at least one constituent of `assigned_t` is assignable.
+@(private = "file", require_results)
+_get_assignment_reduced_type :: proc(
+	c: ^Checker,
+	declared_t, assigned_t: ct.Type_Id,
+) -> ct.Type_Id {
+	if declared_t == assigned_t || assigned_t == ct.TYPE_NONE || assigned_t == ct.TYPE_ERROR {
+		return declared_t
+	}
+	if assigned_t == ct.TYPE_NEVER {
+		return ct.TYPE_NEVER
+	}
+	if assigned_t == ct.TYPE_ANY {
+		return declared_t
+	}
+
+	// Expand `boolean` as `true | false` so `let b: boolean; b = true;` narrows to `true`.
+	bool_members := [2]ct.Type_Id{ct.TYPE_TRUE, ct.TYPE_FALSE}
+	members: []ct.Type_Id
+	if declared_t == ct.TYPE_BOOLEAN {
+		members = bool_members[:]
+	} else if ct.store_kind(&c.store, declared_t) == .Union {
+		u := ct.store_union(&c.store, declared_t)
+		if u == nil || len(u.types) == 0 {
+			return declared_t
+		}
+		members = u.types
+	} else {
+		return declared_t
+	}
+
+	// Snapshot member slice before calling relater/store ops that may reallocate store pools.
+	snap, _ := make([]ct.Type_Id, len(members), c.heap_alloc)
+	defer delete(snap, c.heap_alloc)
+	copy(snap, members)
+
+	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+	defer delete(kept)
+
+	for m in snap {
+		if _type_maybe_assignable_to(c, assigned_t, m) {
+			_, _ = append(&kept, m)
+		}
+	}
+	if len(kept) == 0 {
+		return declared_t
+	}
+	reduced, _ := ct.make_union(&c.store, kept[:])
+	// Only narrow if the assigned type is actually assignable to the reduced union (avoids bad narrowing on type errors).
+	if is_type_assignable_to(c, assigned_t, reduced) {
+		return reduced
+	}
+	return declared_t
+}
+
+@(private = "file", require_results)
+_type_maybe_assignable_to :: proc(c: ^Checker, source, target: ct.Type_Id) -> bool {
+	if ct.store_kind(&c.store, source) != .Union {
+		return is_type_assignable_to(c, source, target)
+	}
+	u := ct.store_union(&c.store, source)
+	if u == nil {
+		return false
+	}
+	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+	defer delete(snap, c.heap_alloc)
+	copy(snap, u.types)
+	for m in snap {
+		if is_type_assignable_to(c, m, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// =============================================================================
+// Assertion & Never-Returning Calls (Flow_Flag.Call)
+// =============================================================================
+
+@(private = "file", require_results)
+_get_type_at_flow_call :: proc(
+	w: ^_Flow_Walk,
+	fn: binder.Flow_Node,
+) -> (res: Flow_Result, matched: bool) {
+	c := w.c
+	f := w.f
+	if fn.node == syntax.NODE_ID_NONE || int(fn.node) >= len(f.nodes) {
+		return {}, false
+	}
+	call, is_call := f.nodes[fn.node].(^ast.Call_Expr)
+	if !is_call || call == nil {
+		return {}, false
+	}
+
+	sig, has_sig := _get_call_effects_signature(c, w.file_id, call)
+	if !has_sig {
+		return {}, false
+	}
+
+	// 1. Assertion predicates (`asserts x is T`, `asserts x`, `asserts this is T`).
+	if sig.predicate.kind == .Asserts_Identifier || sig.predicate.kind == .Asserts_This {
+		ant_res := _get_type_at_flow_node(w, binder.flow_node_antecedent(fn))
+		if w.bailed || ant_res.type_id == ct.TYPE_NEVER || ant_res.type_id == ct.TYPE_SILENT_NEVER {
+			return ant_res, true
+		}
+		narrowed := ant_res.type_id
+		if sig.predicate.type_id != ct.TYPE_NONE {
+			narrowed = _narrow_by_type_predicate(w, ant_res.type_id, sig.predicate, call, true)
+		} else if sig.predicate.kind == .Asserts_Identifier {
+			pidx := int(sig.predicate.param_index)
+			if pidx >= 0 && pidx < len(call.arguments) {
+				if arg_expr, ok := call.arguments[pidx].(ast.Expr); ok && arg_expr != nil {
+					if _is_always_false_expr(arg_expr) {
+						return Flow_Result{type_id = ct.TYPE_SILENT_NEVER}, true
+					}
+					narrowed = _narrow_type(w, ant_res.type_id, arg_expr, true)
+				}
+			}
+		}
+		return Flow_Result{type_id = narrowed, incomplete = ant_res.incomplete}, true
+	}
+
+	// 2. `never`-returning function call (e.g. `function fail(): never`) -> flow after call is unreachable!
+	if .Never in ct.store_flags(&c.store, sig.return_type) {
+		return Flow_Result{type_id = ct.TYPE_SILENT_NEVER}, true
+	}
+
+	return {}, false
+}
+
+// =============================================================================
+// Condition Narrowing (True_Condition / False_Condition)
+// =============================================================================
+
+@(private = "file", require_results)
+_get_type_at_flow_condition :: proc(
+	w: ^_Flow_Walk,
+	fn: binder.Flow_Node,
+) -> Flow_Result {
+	ant_res := _get_type_at_flow_node(w, binder.flow_node_antecedent(fn))
+	if w.bailed || ant_res.type_id == ct.TYPE_NEVER || ant_res.type_id == ct.TYPE_SILENT_NEVER {
+		return ant_res
+	}
+	if fn.node == syntax.NODE_ID_NONE || int(fn.node) >= len(w.f.nodes) {
+		return ant_res
+	}
+	expr, is_expr := _ast_node_to_expr(w.f.nodes[fn.node])
+	if !is_expr || expr == nil {
+		return ant_res
+	}
+	assume_true := .True_Condition in fn.flags
+	narrowed := _narrow_type(w, ant_res.type_id, expr, assume_true)
+	if narrowed == ct.TYPE_NEVER && ant_res.incomplete {
+		narrowed = ct.TYPE_SILENT_NEVER
+	}
+	return Flow_Result{type_id = narrowed, incomplete = ant_res.incomplete}
+}
+
+@(private = "file", require_results)
+_narrow_type :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	expr: ast.Expr,
+	assume_true: bool,
+) -> ct.Type_Id {
+	if expr == nil || t == ct.TYPE_NEVER || t == ct.TYPE_SILENT_NEVER || t == ct.TYPE_ERROR {
+		return t
+	}
+
+	// Nullish coalescing LHS (`x ?? fallback`, `x ??= fallback`) narrows by optionality (null/undefined), not truthiness!
+	if _is_nullish_coalesce_lhs(w.f, expr) {
+		return _narrow_by_optionality(w, t, expr, assume_true)
+	}
+
+	#partial switch e in expr {
+	case ^ast.Paren_Expr:
+		if e != nil {
+			return _narrow_type(w, t, e.expression, assume_true)
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if e != nil {
+			return _narrow_type(w, t, e.expression, assume_true)
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if e != nil {
+			return _narrow_type(w, t, e.expression, assume_true)
+		}
+	case ^ast.Chain_Expr:
+		if e != nil {
+			return _narrow_by_chain_elem(w, t, e.expression, assume_true)
+		}
+	case ^ast.Sequence_Expr:
+		if e != nil && len(e.expressions) > 0 {
+			return _narrow_type(w, t, e.expressions[len(e.expressions) - 1], assume_true)
+		}
+	case ^ast.Unary_Expr:
+		if e != nil && e.op == .Logical_Not {
+			return _narrow_type(w, t, e.argument, !assume_true)
+		}
+	case ^ast.Logical_Expr:
+		if e != nil {
+			return _narrow_by_logical(w, t, e, assume_true)
+		}
+	case ^ast.Binary_Expr:
+		if e != nil {
+			return _narrow_by_binary(w, t, e, assume_true)
+		}
+	case ^ast.Private_In_Expr:
+		if e != nil {
+			return _narrow_by_private_in(w, t, e, assume_true)
+		}
+	case ^ast.Call_Expr:
+		if e != nil {
+			return _narrow_by_call(w, t, e, assume_true)
+		}
+	case ^ast.Assignment_Expr:
+		if e != nil && (e.op == .Assign || syntax.assignment_op_is_logical(e.op)) {
+			if left_expr, ok := _assign_target_to_expr(e.left); ok {
+				t1 := _narrow_type(w, t, e.right, assume_true)
+				return _narrow_by_truthiness(w, t1, left_expr, assume_true)
+			}
+		}
+	case ^ast.Ident_Ref, ^ast.This_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
+		return _narrow_by_truthiness(w, t, expr, assume_true)
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_narrow_by_chain_elem :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	elem: ast.Chain_Elem,
+	assume_true: bool,
+) -> ct.Type_Id {
+	switch el in elem {
+	case ^ast.Static_Member_Expr:
+		return _narrow_by_truthiness(w, t, el, assume_true)
+	case ^ast.Computed_Member_Expr:
+		return _narrow_by_truthiness(w, t, el, assume_true)
+	case ^ast.Private_Field_Expr:
+		return _narrow_by_truthiness(w, t, el, assume_true)
+	case ^ast.Call_Expr:
+		return _narrow_by_call(w, t, el, assume_true)
+	case ^ast.Ts_Non_Null_Expr:
+		return _narrow_type(w, t, el, assume_true)
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_narrow_by_logical :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	e: ^ast.Logical_Expr,
+	assume_true: bool,
+) -> ct.Type_Id {
+	switch e.op {
+	case .And:
+		if assume_true {
+			t1 := _narrow_type(w, t, e.left, true)
+			return _narrow_type(w, t1, e.right, true)
+		}
+		// !(a && b) => (!a) || (a && !b)
+		t_left_false := _narrow_type(w, t, e.left, false)
+		t_left_true := _narrow_type(w, t, e.left, true)
+		t_right_false := _narrow_type(w, t_left_true, e.right, false)
+		res, _ := ct.make_union2(&w.c.store, t_left_false, t_right_false)
+		return res
+
+	case .Or:
+		if assume_true {
+			// (a || b) => a || (!a && b)
+			t_left_true := _narrow_type(w, t, e.left, true)
+			t_left_false := _narrow_type(w, t, e.left, false)
+			t_right_true := _narrow_type(w, t_left_false, e.right, true)
+			res, _ := ct.make_union2(&w.c.store, t_left_true, t_right_true)
+			return res
+		}
+		t1 := _narrow_type(w, t, e.left, false)
+		return _narrow_type(w, t1, e.right, false)
+
+	case .Coalesce:
+		if assume_true {
+			t_present := _narrow_by_optionality(w, t, e.left, true)
+			t_absent := _narrow_by_optionality(w, t, e.left, false)
+			t_right := _narrow_type(w, t_absent, e.right, true)
+			res, _ := ct.make_union2(&w.c.store, t_present, t_right)
+			return res
+		}
+		t_absent := _narrow_by_optionality(w, t, e.left, false)
+		return _narrow_type(w, t_absent, e.right, false)
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_narrow_by_optionality :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	expr: ast.Expr,
+	assume_present: bool,
+) -> ct.Type_Id {
+	c := w.c
+	if !c.opts.strict_null_checks {
+		return t
+	}
+	facts := _Type_Facts{.NE_Undefined_Or_Null} if assume_present else _Type_Facts{.EQ_Undefined_Or_Null}
+	et := _extract_flow_target(c, w.file_id, expr)
+	if !et.valid {
+		return t
+	}
+	if _flow_target_eq(w.target, et) {
+		return _get_adjusted_type_with_facts(c, t, facts)
+	}
+	if disc_len, ok := _discriminant_prop_slice(w.target, et); ok {
+		return _narrow_by_discriminant_facts(c, t, et.prop_chain[w.target.prop_len:disc_len], facts)
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_narrow_by_truthiness :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	expr: ast.Expr,
+	assume_true: bool,
+) -> ct.Type_Id {
+	c := w.c
+	facts := _Type_Facts{.Truthy} if assume_true else _Type_Facts{.Falsy}
+
+	// Check optional chain root narrowing (e.g. `if (obj?.prop)` narrows `obj` to non-nullish).
+	cur_t := t
+	if c.opts.strict_null_checks && assume_true && _optional_chain_contains_target(c, w.file_id, expr, w.target) {
+		cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
+	}
+
+	et := _extract_flow_target(c, w.file_id, expr)
+	if !et.valid {
+		return cur_t
+	}
+	if _flow_target_eq(w.target, et) {
+		return _get_adjusted_type_with_facts(c, cur_t, facts)
+	}
+
+	// Discriminant truthiness (e.g. `if (r.ok)` on `{ ok: true, v: number } | { ok: false, e: string }`).
+	if disc_len, ok := _discriminant_prop_slice(w.target, et); ok {
+		return _narrow_by_discriminant_facts(c, cur_t, et.prop_chain[w.target.prop_len:disc_len], facts)
+	}
+
+	// Check const alias to a condition expression (e.g. `const isValid = typeof x === "string"; if (isValid)`).
+	if ir, is_ir := ast.expr_without_parens(expr).(^ast.Ident_Ref); is_ir && ir != nil {
+		if init_expr, has_init := _const_var_initializer(c, w.file_id, ir); has_init {
+			// Avoid recursing if initializer is itself an identical reference.
+			if ast.expr_id(init_expr) != ir.id {
+				return _narrow_type(w, cur_t, init_expr, assume_true)
+			}
+		}
+	}
+
+	return cur_t
+}
+
+// =============================================================================
+// Binary Operator Narrowing (`typeof`, `===`/`!==`/`==`/`!=`, `in`, `instanceof`)
+// =============================================================================
+
+@(private = "file", require_results)
+_narrow_by_binary :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	e: ^ast.Binary_Expr,
+	assume_true: bool,
+) -> ct.Type_Id {
+	c := w.c
+	#partial switch e.op {
+	case .Equality, .Inequality, .Strict_Equality, .Strict_Inequality:
+		left := _unwrap_reference_candidate(e.left)
+		right := _unwrap_reference_candidate(e.right)
+
+		// 1. `typeof x === "string"` or `"string" === typeof x`
+		if u, is_u := left.(^ast.Unary_Expr); is_u && u != nil && u.op == .Typeof {
+			if lit_str, ok := _extract_string_literal_text(right); ok {
+				return _narrow_by_typeof(w, t, u.argument, e.op, lit_str, assume_true)
+			}
+		}
+		if u, is_u := right.(^ast.Unary_Expr); is_u && u != nil && u.op == .Typeof {
+			if lit_str, ok := _extract_string_literal_text(left); ok {
+				return _narrow_by_typeof(w, t, u.argument, e.op, lit_str, assume_true)
+			}
+		}
+
+		// 2. Direct target equality: `x === val` or `val === x`
+		left_target := _extract_flow_target(c, w.file_id, left)
+		if left_target.valid && _flow_target_eq(w.target, left_target) {
+			val_t := _eval_flow_expr_type(c, w.file_id, right)
+			return _narrow_type_by_equality_type(c, t, e.op, val_t, assume_true)
+		}
+		right_target := _extract_flow_target(c, w.file_id, right)
+		if right_target.valid && _flow_target_eq(w.target, right_target) {
+			val_t := _eval_flow_expr_type(c, w.file_id, left)
+			return _narrow_type_by_equality_type(c, t, e.op, val_t, assume_true)
+		}
+
+		// 3. Discriminated union equality: `action.kind === "add"` or `"add" === action.kind`
+		if left_target.valid {
+			if disc_len, ok := _discriminant_prop_slice(w.target, left_target); ok {
+				val_t := _eval_flow_expr_type(c, w.file_id, right)
+				return _narrow_by_discriminant_equality(c, t, left_target.prop_chain[w.target.prop_len:disc_len], e.op, val_t, assume_true)
+			}
+		}
+		if right_target.valid {
+			if disc_len, ok := _discriminant_prop_slice(w.target, right_target); ok {
+				val_t := _eval_flow_expr_type(c, w.file_id, left)
+				return _narrow_by_discriminant_equality(c, t, right_target.prop_chain[w.target.prop_len:disc_len], e.op, val_t, assume_true)
+			}
+		}
+
+		// 4. Boolean comparison: `isFoo(x) === true`, `(typeof x === "string") === false`
+		if bl, is_b := right.(^ast.Boolean_Literal); is_b && bl != nil {
+			eff_eq := e.op == .Equality || e.op == .Strict_Equality
+			eff_true := (assume_true == eff_eq) == bl.value
+			return _narrow_type(w, t, left, eff_true)
+		}
+		if bl, is_b := left.(^ast.Boolean_Literal); is_b && bl != nil {
+			eff_eq := e.op == .Equality || e.op == .Strict_Equality
+			eff_true := (assume_true == eff_eq) == bl.value
+			return _narrow_type(w, t, right, eff_true)
+		}
+
+	case .In:
+		return _narrow_by_in(w, t, e, assume_true)
+
+	case .Instanceof:
+		return _narrow_by_instanceof(w, t, e, assume_true)
+	}
+	return t
+}
+
+// =============================================================================
+// `typeof` Narrowing
+// =============================================================================
+
+@(private = "file", require_results)
+_narrow_by_typeof :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	operand: ast.Expr,
+	op: syntax.Binary_Op,
+	type_name: string,
+	assume_true_in: bool,
+) -> ct.Type_Id {
+	assume_true := assume_true_in
+	if op == .Inequality || op == .Strict_Inequality {
+		assume_true = !assume_true
+	}
+	c := w.c
+	cand := _unwrap_reference_candidate(operand)
+	et := _extract_flow_target(c, w.file_id, cand)
+	if !et.valid {
+		return t
+	}
+	if _flow_target_eq(w.target, et) {
+		return _narrow_type_by_typeof_name(c, t, type_name, assume_true)
+	}
+	if disc_len, ok := _discriminant_prop_slice(w.target, et); ok {
+		return _narrow_by_discriminant_typeof(c, t, et.prop_chain[w.target.prop_len:disc_len], type_name, assume_true)
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_typeof_ne_fact :: proc "contextless" (type_name: string) -> _Type_Facts {
+	switch type_name {
+	case "string":
+		return {.Typeof_NE_String}
+	case "number":
+		return {.Typeof_NE_Number}
+	case "bigint":
+		return {.Typeof_NE_BigInt}
+	case "boolean":
+		return {.Typeof_NE_Boolean}
+	case "symbol":
+		return {.Typeof_NE_Symbol}
+	case "undefined":
+		return {.NE_Undefined}
+	case "object":
+		return {.Typeof_NE_Object}
+	case "function":
+		return {.Typeof_NE_Function}
+	}
+	return {.Typeof_NE_Host_Object}
+}
+
+@(private = "file", require_results)
+_narrow_type_by_typeof_name :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	type_name: string,
+	assume_true: bool,
+) -> ct.Type_Id {
+	if !assume_true {
+		return _get_adjusted_type_with_facts(c, t, _typeof_ne_fact(type_name))
+	}
+	switch type_name {
+	case "string":
+		return _narrow_by_type_facts_and_implied(c, t, ct.TYPE_STRING, {.Typeof_EQ_String})
+	case "number":
+		return _narrow_by_type_facts_and_implied(c, t, ct.TYPE_NUMBER, {.Typeof_EQ_Number})
+	case "bigint":
+		return _narrow_by_type_facts_and_implied(c, t, ct.TYPE_BIGINT, {.Typeof_EQ_BigInt})
+	case "boolean":
+		return _narrow_by_type_facts_and_implied(c, t, ct.TYPE_BOOLEAN, {.Typeof_EQ_Boolean})
+	case "symbol":
+		return _narrow_by_type_facts_and_implied(c, t, ct.TYPE_ES_SYMBOL, {.Typeof_EQ_Symbol})
+	case "undefined":
+		return _narrow_by_type_facts_and_implied(c, t, ct.TYPE_UNDEFINED, {.EQ_Undefined})
+	case "object":
+		if .Any in ct.store_flags(&c.store, t) {
+			return t
+		}
+		obj_part := _narrow_by_type_facts_and_implied(c, t, ct.TYPE_NON_PRIMITIVE_OBJECT, {.Typeof_EQ_Object})
+		null_part := _narrow_by_type_facts_and_implied(c, t, ct.TYPE_NULL, {.EQ_Null})
+		res, _ := ct.make_union2(&c.store, obj_part, null_part)
+		return res
+	case "function":
+		if .Any in ct.store_flags(&c.store, t) {
+			return t
+		}
+		fn_t := _get_global_function_type(c)
+		return _narrow_by_type_facts_and_implied(c, t, fn_t, {.Typeof_EQ_Function})
+	}
+	return _narrow_by_type_facts_and_implied(c, t, ct.TYPE_NON_PRIMITIVE_OBJECT, {.Typeof_EQ_Host_Object})
+}
+
+@(private = "file", require_results)
+_get_global_function_type :: proc(c: ^Checker) -> ct.Type_Id {
+	_ensure_globals_cached(c)
+	if c.global_function_sym != binder.SYMBOL_ID_NONE {
+		return get_declared_type_of_symbol(c, c.global_function_sym)
+	}
+	return ct.TYPE_NON_PRIMITIVE_OBJECT
+}
+
+@(private = "file", require_results)
+_narrow_by_type_facts_and_implied :: proc(
+	c: ^Checker,
+	t, implied_t: ct.Type_Id,
+	facts: _Type_Facts,
+) -> ct.Type_Id {
+	if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil || len(u.types) == 0 {
+			return ct.TYPE_NEVER
+		}
+		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		defer delete(snap, c.heap_alloc)
+		copy(snap, u.types)
+		mapped, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+		defer delete(mapped)
+		for m in snap {
+			nm := _narrow_single_by_type_facts_and_implied(c, m, implied_t, facts)
+			if nm != ct.TYPE_NEVER {
+				_, _ = append(&mapped, nm)
+			}
+		}
+		res, _ := ct.make_union(&c.store, mapped[:])
+		return res
+	}
+	return _narrow_single_by_type_facts_and_implied(c, t, implied_t, facts)
+}
+
+@(private = "file", require_results)
+_narrow_single_by_type_facts_and_implied :: proc(
+	c: ^Checker,
+	m, implied_t: ct.Type_Id,
+	facts: _Type_Facts,
+) -> ct.Type_Id {
+	mf := ct.store_flags(&c.store, m)
+	if .Never in mf {
+		return ct.TYPE_NEVER
+	}
+	if .Any in mf || .Unknown in mf {
+		return implied_t
+	}
+	// Special case: `typeof null === "object"`: `null` has Typeof_EQ_Object, NOT Non_Primitive;
+	// handle `null` exclusively under `implied_t == TYPE_NULL` so we don't produce `null & object -> never`.
+	if m == ct.TYPE_NULL {
+		if implied_t == ct.TYPE_NULL {
+			return ct.TYPE_NULL
+		}
+		return ct.TYPE_NEVER
+	}
+	// If constituent is already a subtype of `implied_t` (e.g. `"hello" <: string`, `{ a: 1 } <: object`, `() => void <: Function`).
+	if is_type_related_to(c, m, implied_t, .Strict_Subtype) {
+		if _has_type_facts(c, m, facts) {
+			return m
+		}
+		return ct.TYPE_NEVER
+	}
+	// For callable object types vs `Function`, check call/construct signatures directly when `noLib` or structural fn!
+	if facts == {.Typeof_EQ_Function} && _is_function_object_type(c, m) {
+		return m
+	}
+	// If `implied_t` is a subtype of `m` (e.g. `m` is `{}` or `unknown` or a supertype).
+	if is_type_subtype_of(c, implied_t, m) {
+		return implied_t
+	}
+	if _has_type_facts(c, m, facts) {
+		inter, _ := ct.make_intersection2(&c.store, m, implied_t)
+		return inter
+	}
+	return ct.TYPE_NEVER
+}
+
+// =============================================================================
+// Equality Narrowing (`===`, `!==`, `==`, `!=`)
+// =============================================================================
+
+@(private = "file", require_results)
+_narrow_type_by_equality_type :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	op: syntax.Binary_Op,
+	val_t: ct.Type_Id,
+	assume_true_in: bool,
+) -> ct.Type_Id {
+	if .Any in ct.store_flags(&c.store, t) || val_t == ct.TYPE_NONE || val_t == ct.TYPE_ERROR {
+		return t
+	}
+	assume_true := assume_true_in
+	if op == .Inequality || op == .Strict_Inequality {
+		assume_true = !assume_true
+	}
+	is_double := op == .Equality || op == .Inequality
+	vf := ct.store_flags(&c.store, val_t)
+
+	// Null / undefined comparison.
+	if (vf & ct.TYPE_FLAGS_NULLABLE) != {} {
+		if !c.opts.strict_null_checks {
+			return t
+		}
+		facts: _Type_Facts
+		if is_double {
+			facts = {.EQ_Undefined_Or_Null} if assume_true else {.NE_Undefined_Or_Null}
+		} else if .Null in vf {
+			facts = {.EQ_Null} if assume_true else {.NE_Null}
+		} else {
+			facts = {.EQ_Undefined} if assume_true else {.NE_Undefined}
+		}
+		return _get_adjusted_type_with_facts(c, t, facts)
+	}
+
+	// Null | undefined union value on RHS (e.g. `declare const n: null | undefined`).
+	if ct.store_kind(&c.store, val_t) == .Union && _is_all_nullable(c, val_t) {
+		if !c.opts.strict_null_checks {
+			return t
+		}
+		facts := _Type_Facts{.EQ_Undefined_Or_Null} if assume_true else _Type_Facts{.NE_Undefined_Or_Null}
+		return _get_adjusted_type_with_facts(c, t, facts)
+	}
+
+	reg_val := ct.get_regular_type(&c.store, val_t)
+
+	if assume_true {
+		// Narrow `unknown` or `{}` to compared primitive/unit value under strict `===`.
+		if !is_double && (t == ct.TYPE_UNKNOWN || _is_empty_anonymous_object(c, t)) {
+			if (vf & (ct.TYPE_FLAGS_PRIMITIVE | {.Non_Primitive})) != {} {
+				return reg_val
+			}
+			if .Object in vf {
+				return ct.TYPE_NON_PRIMITIVE_OBJECT
+			}
+		}
+		return _filter_and_refine_equality_true(c, t, reg_val, is_double)
+	}
+
+	// `assume_true == false` (`!==` / `!=`): exclude unit types comparable to `val_t`.
+	if ct.is_unit_type(&c.store, reg_val) {
+		return _filter_equality_false(c, t, reg_val)
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_filter_and_refine_equality_true :: proc(
+	c: ^Checker,
+	t, val_t: ct.Type_Id,
+	is_double: bool,
+) -> ct.Type_Id {
+	vf := ct.store_flags(&c.store, val_t)
+	expand_bool := (vf & ct.TYPE_FLAGS_BOOLEAN_LIKE) != {}
+
+	if t == ct.TYPE_BOOLEAN && expand_bool {
+		return val_t if .Boolean_Literal in vf else ct.TYPE_BOOLEAN
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil {
+			return ct.TYPE_NEVER
+		}
+		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		defer delete(snap, c.heap_alloc)
+		copy(snap, u.types)
+
+		kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+		defer delete(kept)
+		for m in snap {
+			nm := _filter_and_refine_equality_true(c, m, val_t, is_double)
+			if nm != ct.TYPE_NEVER {
+				_, _ = append(&kept, nm)
+			}
+		}
+		res, _ := ct.make_union(&c.store, kept[:])
+		return res
+	}
+
+	// Single constituent check.
+	comparable := is_type_comparable_to(c, t, val_t) || is_type_comparable_to(c, val_t, t)
+	if !comparable && is_double && _is_coercible_double_equals(c, t, val_t) {
+		comparable = true
+	}
+	if !comparable {
+		return ct.TYPE_NEVER
+	}
+
+	// Replace wide primitive with matching literal (`string` compared === `"ok"` -> `"ok"`).
+	if !is_double {
+		return _replace_primitive_with_literal(c, t, val_t)
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_filter_equality_false :: proc(
+	c: ^Checker,
+	t, unit_val: ct.Type_Id,
+) -> ct.Type_Id {
+	if t == ct.TYPE_BOOLEAN {
+		if unit_val == ct.TYPE_TRUE {
+			return ct.TYPE_FALSE
+		}
+		if unit_val == ct.TYPE_FALSE {
+			return ct.TYPE_TRUE
+		}
+		return t
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil {
+			return t
+		}
+		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		defer delete(snap, c.heap_alloc)
+		copy(snap, u.types)
+
+		kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+		defer delete(kept)
+		for m in snap {
+			nm := _filter_equality_false(c, m, unit_val)
+			if nm != ct.TYPE_NEVER {
+				_, _ = append(&kept, nm)
+			}
+		}
+		res, _ := ct.make_union(&c.store, kept[:])
+		return res
+	}
+	if ct.is_unit_type(&c.store, t) && (is_type_comparable_to(c, t, unit_val) || is_type_comparable_to(c, unit_val, t)) {
+		return ct.TYPE_NEVER
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_replace_primitive_with_literal :: proc(
+	c: ^Checker,
+	t, val_t: ct.Type_Id,
+) -> ct.Type_Id {
+	tf := ct.store_flags(&c.store, t)
+	vf := ct.store_flags(&c.store, val_t)
+	if .String in tf && (vf & ct.Type_Flags{.String_Literal, .Template_Literal, .String_Mapping}) != {} {
+		return val_t
+	}
+	if .Number in tf && (.Number_Literal in vf || .Enum_Literal in vf) {
+		return val_t
+	}
+	if .BigInt in tf && .BigInt_Literal in vf {
+		return val_t
+	}
+	if .Boolean in tf && .Boolean_Literal in vf {
+		return val_t
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_is_coercible_double_equals :: proc "contextless" (c: ^Checker, a, b: ct.Type_Id) -> bool {
+	af := ct.store_flags(&c.store, a)
+	bf := ct.store_flags(&c.store, b)
+	m := ct.TYPE_FLAGS_STRING_LIKE | ct.TYPE_FLAGS_NUMBER_LIKE | ct.TYPE_FLAGS_BOOLEAN_LIKE
+	return (af & m) != {} && (bf & m) != {}
+}
+
+// =============================================================================
+// Discriminated Union Narrowing (Equality, Truthiness, typeof, Predicate, Switch)
+// =============================================================================
+
+@(private = "file", require_results)
+_lookup_prop_chain_on_type :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	props: []str.Atom,
+) -> (ct.Type_Id, bool) {
+	cur := t
+	for prop_atom in props {
+		if cur == ct.TYPE_NULL || cur == ct.TYPE_UNDEFINED {
+			return ct.TYPE_UNDEFINED, false
+		}
+		if prop, ok := get_property_of_type(c, cur, prop_atom); ok {
+			pt := prop.type_id
+			if (.Optional in prop.flags) && c.opts.strict_null_checks {
+				pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+			}
+			cur = pt
+			continue
+		}
+		if idx_t, has_idx := get_index_value_of_type(c, cur, ct.TYPE_STRING); has_idx {
+			cur = idx_t
+			continue
+		}
+		return ct.TYPE_UNDEFINED, false
+	}
+	return cur, true
+}
+
+@(private = "file", require_results)
+_narrow_by_discriminant_equality :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	props: []str.Atom,
+	op: syntax.Binary_Op,
+	val_t: ct.Type_Id,
+	assume_true: bool,
+) -> ct.Type_Id {
+	if ct.store_kind(&c.store, t) != .Union || len(props) == 0 {
+		return t
+	}
+	u := ct.store_union(&c.store, t)
+	if u == nil {
+		return t
+	}
+	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+	defer delete(snap, c.heap_alloc)
+	copy(snap, u.types)
+
+	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+	defer delete(kept)
+	for m in snap {
+		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
+		if !found {
+			// If property does not exist on this constituent, treat as undefined for comparison.
+			prop_t = ct.TYPE_UNDEFINED
+		}
+		narrowed := _narrow_type_by_equality_type(c, prop_t, op, val_t, assume_true)
+		if narrowed != ct.TYPE_NEVER {
+			_, _ = append(&kept, m)
+		}
+	}
+	res, _ := ct.make_union(&c.store, kept[:])
+	return res
+}
+
+@(private = "file", require_results)
+_narrow_by_discriminant_facts :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	props: []str.Atom,
+	facts: _Type_Facts,
+) -> ct.Type_Id {
+	if ct.store_kind(&c.store, t) != .Union || len(props) == 0 {
+		return t
+	}
+	u := ct.store_union(&c.store, t)
+	if u == nil {
+		return t
+	}
+	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+	defer delete(snap, c.heap_alloc)
+	copy(snap, u.types)
+
+	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+	defer delete(kept)
+	for m in snap {
+		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
+		if !found {
+			prop_t = ct.TYPE_UNDEFINED
+		}
+		narrowed := _get_adjusted_type_with_facts(c, prop_t, facts)
+		if narrowed != ct.TYPE_NEVER {
+			_, _ = append(&kept, m)
+		}
+	}
+	res, _ := ct.make_union(&c.store, kept[:])
+	return res
+}
+
+@(private = "file", require_results)
+_narrow_by_discriminant_typeof :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	props: []str.Atom,
+	type_name: string,
+	assume_true: bool,
+) -> ct.Type_Id {
+	if ct.store_kind(&c.store, t) != .Union || len(props) == 0 {
+		return t
+	}
+	u := ct.store_union(&c.store, t)
+	if u == nil {
+		return t
+	}
+	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+	defer delete(snap, c.heap_alloc)
+	copy(snap, u.types)
+
+	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+	defer delete(kept)
+	for m in snap {
+		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
+		if !found {
+			prop_t = ct.TYPE_UNDEFINED
+		}
+		narrowed := _narrow_type_by_typeof_name(c, prop_t, type_name, assume_true)
+		if narrowed != ct.TYPE_NEVER {
+			_, _ = append(&kept, m)
+		}
+	}
+	res, _ := ct.make_union(&c.store, kept[:])
+	return res
+}
+
+// =============================================================================
+// `in`, `#priv in`, `instanceof`, `Array.isArray`, and Type Predicate Narrowing
+// =============================================================================
+
+@(private = "file", require_results)
+_narrow_by_in :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	e: ^ast.Binary_Expr,
+	assume_true: bool,
+) -> ct.Type_Id {
+	c := w.c
+	rhs := _unwrap_reference_candidate(e.right)
+	rhs_target := _extract_flow_target(c, w.file_id, rhs)
+	if !rhs_target.valid || !_flow_target_eq(w.target, rhs_target) {
+		return t
+	}
+
+	left_t := _eval_flow_expr_type(c, w.file_id, e.left)
+	prop_atom, key_t, has_key := _extract_in_key(c, left_t)
+	if !has_key {
+		return t
+	}
+
+	is_known := _some_constituent_has_in_prop(c, t, prop_atom, key_t)
+	if is_known {
+		return _filter_constituents_by_in(c, t, prop_atom, key_t, assume_true)
+	}
+
+	// Unknown property in true branch (e.g. `"foo" in obj` where `obj: object` or `unknown`):
+	// intersect with `{ foo: unknown }`.
+	if assume_true {
+		rec_obj, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+		if err == nil {
+			_ = ct.object_add_prop(ct.store_object(&c.store, rec_obj), ct.Prop_Info{
+				name    = prop_atom,
+				type_id = ct.TYPE_UNKNOWN,
+			}, c.store.alloc)
+			if t == ct.TYPE_UNKNOWN {
+				return rec_obj
+			}
+			inter, _ := ct.make_intersection2(&c.store, t, rec_obj)
+			return inter
+		}
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_extract_in_key :: proc(c: ^Checker, left_t: ct.Type_Id) -> (atom: str.Atom, key_t: ct.Type_Id, ok: bool) {
+	if lit := ct.store_literal(&c.store, left_t); lit != nil {
+		if lit.kind == .String {
+			return lit.str_atom, ct.TYPE_STRING, true
+		}
+		if lit.kind == .Number {
+			return intern_str(c, lit.raw_text), ct.TYPE_NUMBER, true
+		}
+	}
+	return str.ATOM_NONE, ct.TYPE_NONE, false
+}
+
+@(private = "file", require_results)
+_some_constituent_has_in_prop :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	prop_atom: str.Atom,
+	key_t: ct.Type_Id,
+) -> bool {
+	if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil {
+			return false
+		}
+		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		defer delete(snap, c.heap_alloc)
+		copy(snap, u.types)
+		for m in snap {
+			if _constituent_has_in_prop_declared(c, m, prop_atom, key_t) {
+				return true
+			}
+		}
+		return false
+	}
+	return _constituent_has_in_prop_declared(c, t, prop_atom, key_t)
+}
+
+@(private = "file", require_results)
+_constituent_has_in_prop_declared :: proc(
+	c: ^Checker,
+	m: ct.Type_Id,
+	prop_atom: str.Atom,
+	key_t: ct.Type_Id,
+) -> bool {
+	mf := ct.store_flags(&c.store, m)
+	if (mf & (ct.TYPE_FLAGS_NULLABLE | ct.TYPE_FLAGS_PRIMITIVE | {.Never, .Unknown, .Non_Primitive})) != {} {
+		return false
+	}
+	if _, ok := get_property_of_type(c, m, prop_atom); ok {
+		return true
+	}
+	if _, has_idx := get_index_value_of_type(c, m, key_t); has_idx {
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_filter_constituents_by_in :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	prop_atom: str.Atom,
+	key_t: ct.Type_Id,
+	assume_true: bool,
+) -> ct.Type_Id {
+	if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil {
+			return ct.TYPE_NEVER
+		}
+		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		defer delete(snap, c.heap_alloc)
+		copy(snap, u.types)
+		kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+		defer delete(kept)
+		for m in snap {
+			if _is_in_presence_possible(c, m, prop_atom, key_t, assume_true) {
+				_, _ = append(&kept, m)
+			}
+		}
+		res, _ := ct.make_union(&c.store, kept[:])
+		return res
+	}
+	if _is_in_presence_possible(c, t, prop_atom, key_t, assume_true) {
+		return t
+	}
+	return ct.TYPE_NEVER
+}
+
+@(private = "file", require_results)
+_is_in_presence_possible :: proc(
+	c: ^Checker,
+	m: ct.Type_Id,
+	prop_atom: str.Atom,
+	key_t: ct.Type_Id,
+	assume_true: bool,
+) -> bool {
+	mf := ct.store_flags(&c.store, m)
+	if .Any in mf || .Unknown in mf || .Error_Flag in mf {
+		return true
+	}
+	if (mf & ct.TYPE_FLAGS_NULLABLE) != {} {
+		return !assume_true
+	}
+	if prop, ok := get_property_of_type(c, m, prop_atom); ok {
+		if .Optional in prop.flags {
+			return true
+		}
+		return assume_true
+	}
+	if _, has_idx := get_index_value_of_type(c, m, key_t); has_idx {
+		return true
+	}
+	if m == ct.TYPE_NON_PRIMITIVE_OBJECT || _is_empty_anonymous_object(c, m) {
+		return true
+	}
+	return !assume_true
+}
+
+@(private = "file", require_results)
+_narrow_by_private_in :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	e: ^ast.Private_In_Expr,
+	assume_true: bool,
+) -> ct.Type_Id {
+	c := w.c
+	if e.left == nil {
+		return t
+	}
+	rhs := _unwrap_reference_candidate(e.right)
+	rhs_target := _extract_flow_target(c, w.file_id, rhs)
+	if !rhs_target.valid || !_flow_target_eq(w.target, rhs_target) {
+		return t
+	}
+	b, _ := strings.builder_make(0, len(e.left.name) + 1, arena.allocator(&c.arena))
+	strings.write_byte(&b, '#')
+	strings.write_string(&b, e.left.name)
+	priv_atom := intern_str(c, strings.to_string(b))
+	return _filter_constituents_by_in(c, t, priv_atom, ct.TYPE_STRING, assume_true)
+}
+
+@(private = "file", require_results)
+_narrow_by_instanceof :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	e: ^ast.Binary_Expr,
+	assume_true: bool,
+) -> ct.Type_Id {
+	c := w.c
+	lhs := _unwrap_reference_candidate(e.left)
+	lhs_target := _extract_flow_target(c, w.file_id, lhs)
+	if !lhs_target.valid || !_flow_target_eq(w.target, lhs_target) {
+		if assume_true && c.opts.strict_null_checks && _optional_chain_contains_target(c, w.file_id, lhs, w.target) {
+			return _get_adjusted_type_with_facts(c, t, {.NE_Undefined_Or_Null})
+		}
+		return t
+	}
+
+	right_t := _eval_flow_expr_type(c, w.file_id, e.right)
+	if right_t == ct.TYPE_NONE || right_t == ct.TYPE_ERROR || right_t == ct.TYPE_ANY {
+		return t
+	}
+	inst_t := _get_instance_type_of_ctor(c, right_t)
+	if inst_t == ct.TYPE_NONE || inst_t == ct.TYPE_ERROR {
+		return t
+	}
+	// Do not narrow `any` to global `Object` or `Function`; in false branch don't exclude empty object.
+	if !assume_true && _is_empty_anonymous_object(c, inst_t) {
+		return t
+	}
+	return _get_narrowed_type(c, t, inst_t, assume_true, true)
+}
+
+@(private = "file", require_results)
+_get_instance_type_of_ctor :: proc(c: ^Checker, ctor_t: ct.Type_Id) -> ct.Type_Id {
+	sigs := _get_construct_signatures(c, ctor_t)
+	defer delete(sigs, c.heap_alloc)
+	if len(sigs) > 0 {
+		rets, _ := make([dynamic]ct.Type_Id, 0, len(sigs), c.heap_alloc)
+		defer delete(rets)
+		for sid in sigs {
+			if sig := ct.store_signature(&c.store, sid); sig != nil && sig.return_type != ct.TYPE_NONE {
+				_, _ = append(&rets, sig.return_type)
+			}
+		}
+		if len(rets) > 0 {
+			u, _ := ct.make_union(&c.store, rets[:])
+			return u
+		}
+	}
+	proto_atom := intern_str(c, "prototype")
+	if prop, ok := get_property_of_type(c, ctor_t, proto_atom); ok && prop.type_id != ct.TYPE_ANY {
+		return prop.type_id
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_narrow_by_call :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	call: ^ast.Call_Expr,
+	assume_true: bool,
+) -> ct.Type_Id {
+	c := w.c
+
+	// 1. Special built-in `Array.isArray(x)` (supports `T[]`, `readonly T[]`, tuples, `unknown`, `noLib`, discriminants).
+	if _is_array_is_array_call(call) && len(call.arguments) >= 1 {
+		if arg_expr, ok := call.arguments[0].(ast.Expr); ok && arg_expr != nil {
+			arg_target := _extract_flow_target(c, w.file_id, _unwrap_reference_candidate(arg_expr))
+			if arg_target.valid {
+				if _flow_target_eq(w.target, arg_target) {
+					return _narrow_by_array_is_array(c, t, assume_true)
+				}
+				if disc_len, is_disc := _discriminant_prop_slice(w.target, arg_target); is_disc {
+					return _narrow_by_discriminant_array(c, t, arg_target.prop_chain[w.target.prop_len:disc_len], assume_true)
+				}
+			}
+		}
+	}
+
+	// 2. User-defined type predicate calls (`isFoo(x)` or `obj.isFoo()`).
+	sig, has_sig := _get_call_effects_signature(c, w.file_id, call)
+	if !has_sig {
+		return t
+	}
+	if sig.predicate.kind == .Identifier || sig.predicate.kind == .This {
+		return _narrow_by_type_predicate(w, t, sig.predicate, call, assume_true)
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_is_array_is_array_call :: proc "contextless" (call: ^ast.Call_Expr) -> bool {
+	if call == nil {
+		return false
+	}
+	sm, is_sm := ast.expr_without_parens(call.callee).(^ast.Static_Member_Expr)
+	if !is_sm || sm == nil || sm.property == nil || sm.property.name != "isArray" {
+		return false
+	}
+	ir, is_ir := ast.expr_without_parens(sm.object).(^ast.Ident_Ref)
+	return is_ir && ir != nil && ir.name == "Array"
+}
+
+@(private = "file", require_results)
+_narrow_by_array_is_array :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	assume_true: bool,
+) -> ct.Type_Id {
+	if !assume_true {
+		if ct.store_kind(&c.store, t) == .Union {
+			u := ct.store_union(&c.store, t)
+			if u == nil {
+				return t
+			}
+			snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+			defer delete(snap, c.heap_alloc)
+			copy(snap, u.types)
+			kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+			defer delete(kept)
+			for m in snap {
+				if !_is_array_or_tuple_type(c, m) {
+					_, _ = append(&kept, m)
+				}
+			}
+			res, _ := ct.make_union(&c.store, kept[:])
+			return res
+		}
+		if _is_array_or_tuple_type(c, t) {
+			return ct.TYPE_NEVER
+		}
+		return t
+	}
+
+	// `assume_true == true`: keep array/tuple constituents, or narrow `any`/`unknown`/`object`/`{}` to `any[]`.
+	tf := ct.store_flags(&c.store, t)
+	if .Any in tf || .Unknown in tf {
+		return make_array_type(c, ct.TYPE_ANY, false)
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil {
+			return ct.TYPE_NEVER
+		}
+		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		defer delete(snap, c.heap_alloc)
+		copy(snap, u.types)
+		kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+		defer delete(kept)
+		for m in snap {
+			nm := _narrow_by_array_is_array(c, m, true)
+			if nm != ct.TYPE_NEVER {
+				_, _ = append(&kept, nm)
+			}
+		}
+		res, _ := ct.make_union(&c.store, kept[:])
+		return res
+	}
+	if _is_array_or_tuple_type(c, t) {
+		return t
+	}
+	any_arr := make_array_type(c, ct.TYPE_ANY, false)
+	if t == ct.TYPE_NON_PRIMITIVE_OBJECT || _is_empty_anonymous_object(c, t) || is_type_subtype_of(c, any_arr, t) {
+		return any_arr
+	}
+	return ct.TYPE_NEVER
+}
+
+@(private = "file", require_results)
+_narrow_by_discriminant_array :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	props: []str.Atom,
+	assume_true: bool,
+) -> ct.Type_Id {
+	if ct.store_kind(&c.store, t) != .Union || len(props) == 0 {
+		return t
+	}
+	u := ct.store_union(&c.store, t)
+	if u == nil {
+		return t
+	}
+	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+	defer delete(snap, c.heap_alloc)
+	copy(snap, u.types)
+	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+	defer delete(kept)
+	for m in snap {
+		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
+		if !found {
+			prop_t = ct.TYPE_UNDEFINED
+		}
+		if _narrow_by_array_is_array(c, prop_t, assume_true) != ct.TYPE_NEVER {
+			_, _ = append(&kept, m)
+		}
+	}
+	res, _ := ct.make_union(&c.store, kept[:])
+	return res
+}
+
+@(private = "file", require_results)
+_is_array_or_tuple_type :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	if ct.store_kind(&c.store, t) == .Tuple {
+		return true
+	}
+	_, _, is_arr := get_array_element_type(c, t)
+	return is_arr
+}
+
+@(private = "file", require_results)
+_narrow_by_type_predicate :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	pred: ct.Type_Predicate_Info,
+	call: ^ast.Call_Expr,
+	assume_true: bool,
+) -> ct.Type_Id {
+	c := w.c
+	if pred.type_id == ct.TYPE_NONE || pred.type_id == ct.TYPE_ERROR {
+		return t
+	}
+	arg_expr: ast.Expr
+	if pred.kind == .Identifier || pred.kind == .Asserts_Identifier {
+		pidx := int(pred.param_index)
+		if pidx < 0 || pidx >= len(call.arguments) {
+			return t
+		}
+		ae, ok := call.arguments[pidx].(ast.Expr)
+		if !ok || ae == nil {
+			return t
+		}
+		arg_expr = ae
+	} else if pred.kind == .This || pred.kind == .Asserts_This {
+		if sm, ok := ast.expr_without_parens(call.callee).(^ast.Static_Member_Expr); ok && sm != nil {
+			arg_expr = sm.object
+		} else {
+			return t
+		}
+	} else {
+		return t
+	}
+
+	arg_target := _extract_flow_target(c, w.file_id, _unwrap_reference_candidate(arg_expr))
+	if !arg_target.valid {
+		return t
+	}
+	if _flow_target_eq(w.target, arg_target) {
+		return _get_narrowed_type(c, t, pred.type_id, assume_true, false)
+	}
+	if disc_len, is_disc := _discriminant_prop_slice(w.target, arg_target); is_disc {
+		if ct.store_kind(&c.store, t) == .Union {
+			u := ct.store_union(&c.store, t)
+			if u == nil {
+				return t
+			}
+			snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+			defer delete(snap, c.heap_alloc)
+			copy(snap, u.types)
+			kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+			defer delete(kept)
+			props := arg_target.prop_chain[w.target.prop_len:disc_len]
+			for m in snap {
+				prop_t, found := _lookup_prop_chain_on_type(c, m, props)
+				if !found {
+					prop_t = ct.TYPE_UNDEFINED
+				}
+				if _get_narrowed_type(c, prop_t, pred.type_id, assume_true, false) != ct.TYPE_NEVER {
+					_, _ = append(&kept, m)
+				}
+			}
+			res, _ := ct.make_union(&c.store, kept[:])
+			return res
+		}
+	}
+	return t
+}
+
+// Narrow `t` by a predicate or `instanceof` candidate type `candidate`.
+@(private = "file", require_results)
+_get_narrowed_type :: proc(
+	c: ^Checker,
+	t, candidate: ct.Type_Id,
+	assume_true: bool,
+	check_derived: bool,
+) -> ct.Type_Id {
+	if !assume_true {
+		if t == candidate {
+			return ct.TYPE_NEVER
+		}
+		if ct.store_kind(&c.store, t) == .Union {
+			u := ct.store_union(&c.store, t)
+			if u == nil {
+				return ct.TYPE_NEVER
+			}
+			snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+			defer delete(snap, c.heap_alloc)
+			copy(snap, u.types)
+			kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+			defer delete(kept)
+			for m in snap {
+				excluded := _is_type_derived_or_subtype(c, m, candidate, check_derived)
+				if !excluded {
+					_, _ = append(&kept, m)
+				}
+			}
+			res, _ := ct.make_union(&c.store, kept[:])
+			return res
+		}
+		if _is_type_derived_or_subtype(c, t, candidate, check_derived) {
+			return ct.TYPE_NEVER
+		}
+		return t
+	}
+
+	// `assume_true == true`
+	tf := ct.store_flags(&c.store, t)
+	if .Any in tf || .Unknown in tf {
+		return candidate
+	}
+	if t == candidate {
+		return candidate
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil {
+			return ct.TYPE_NEVER
+		}
+		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		defer delete(snap, c.heap_alloc)
+		copy(snap, u.types)
+		kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+		defer delete(kept)
+		for m in snap {
+			if _is_type_derived_or_subtype(c, m, candidate, check_derived) {
+				_, _ = append(&kept, m)
+			} else if _is_type_derived_or_subtype(c, candidate, m, check_derived) {
+				_, _ = append(&kept, candidate)
+			}
+		}
+		if len(kept) > 0 {
+			res, _ := ct.make_union(&c.store, kept[:])
+			return res
+		}
+	} else {
+		if _is_type_derived_or_subtype(c, t, candidate, check_derived) {
+			return t
+		}
+		if _is_type_derived_or_subtype(c, candidate, t, check_derived) {
+			return candidate
+		}
+	}
+
+	// Fallback: assignability or intersection.
+	if is_type_assignable_to(c, candidate, t) {
+		return candidate
+	}
+	if is_type_assignable_to(c, t, candidate) {
+		return t
+	}
+	inter, _ := ct.make_intersection2(&c.store, t, candidate)
+	return inter
+}
+
+@(private = "file", require_results)
+_is_type_derived_or_subtype :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	check_derived: bool,
+) -> bool {
+	if source == target {
+		return true
+	}
+	if check_derived {
+		sh := ct.store_header(&c.store, source)
+		th := ct.store_header(&c.store, target)
+		if sh != nil && th != nil && sh.kind == .Object && th.kind == .Object &&
+			(.Class in sh.object_flags) && (.Class in th.object_flags) &&
+			sh.symbol != binder.SYMBOL_ID_NONE && th.symbol != binder.SYMBOL_ID_NONE {
+			return _is_class_derived_from(c, sh.symbol, th.symbol)
+		}
+	}
+	return is_type_subtype_of(c, source, target)
+}
+
+// =============================================================================
+// Switch Clause Narrowing (Flow_Flag.Switch_Clause)
+// =============================================================================
+
+@(private = "file", require_results)
+_get_type_at_switch_clause :: proc(
+	w: ^_Flow_Walk,
+	fn: binder.Flow_Node,
+) -> Flow_Result {
+	ant_res := _get_type_at_flow_node(w, binder.flow_node_antecedent(fn))
+	if w.bailed || ant_res.type_id == ct.TYPE_NEVER || ant_res.type_id == ct.TYPE_SILENT_NEVER {
+		return ant_res
+	}
+	if fn.node == syntax.NODE_ID_NONE || int(fn.node) >= len(w.f.nodes) {
+		return ant_res
+	}
+	sw, is_sw := w.f.nodes[fn.node].(^ast.Switch_Stmt)
+	if !is_sw || sw == nil {
+		return ant_res
+	}
+
+	clause_start_u16, clause_end_u16 := binder.flow_switch_clause_range(fn)
+	clause_start := int(clause_start_u16)
+	clause_end := int(clause_end_u16)
+	if clause_end > len(sw.cases) {
+		clause_end = len(sw.cases)
+	}
+	if clause_start > clause_end {
+		clause_start = clause_end
+	}
+
+	c := w.c
+	t := ant_res.type_id
+	disc := _unwrap_reference_candidate(sw.discriminant)
+
+	// 1. `switch (true)`
+	if bl, is_b := disc.(^ast.Boolean_Literal); is_b && bl != nil && bl.value {
+		narrowed := _narrow_by_switch_on_true(w, t, sw, clause_start, clause_end)
+		return Flow_Result{type_id = narrowed, incomplete = ant_res.incomplete}
+	}
+
+	// 2. `switch (typeof x)`
+	if u, is_u := disc.(^ast.Unary_Expr); is_u && u != nil && u.op == .Typeof {
+		op_target := _extract_flow_target(c, w.file_id, _unwrap_reference_candidate(u.argument))
+		if op_target.valid {
+			if _flow_target_eq(w.target, op_target) {
+				narrowed := _narrow_by_switch_typeof(c, t, sw, clause_start, clause_end)
+				return Flow_Result{type_id = narrowed, incomplete = ant_res.incomplete}
+			}
+			if disc_len, is_disc := _discriminant_prop_slice(w.target, op_target); is_disc {
+				narrowed := _narrow_by_discriminant_switch_typeof(c, t, op_target.prop_chain[w.target.prop_len:disc_len], sw, clause_start, clause_end)
+				return Flow_Result{type_id = narrowed, incomplete = ant_res.incomplete}
+			}
+		}
+		return ant_res
+	}
+
+	// 3. `switch (x)` or discriminated `switch (action.kind)`
+	disc_target := _extract_flow_target(c, w.file_id, disc)
+	if !disc_target.valid {
+		return ant_res
+	}
+	if _flow_target_eq(w.target, disc_target) {
+		narrowed := _narrow_by_switch_discriminant(c, w.file_id, t, sw, clause_start, clause_end)
+		return Flow_Result{type_id = narrowed, incomplete = ant_res.incomplete}
+	}
+	if disc_len, is_disc := _discriminant_prop_slice(w.target, disc_target); is_disc {
+		narrowed := _narrow_by_discriminant_switch(c, w.file_id, t, disc_target.prop_chain[w.target.prop_len:disc_len], sw, clause_start, clause_end)
+		return Flow_Result{type_id = narrowed, incomplete = ant_res.incomplete}
+	}
+
+	return ant_res
+}
+
+@(private = "file", require_results)
+_narrow_by_switch_discriminant :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	t: ct.Type_Id,
+	sw: ^ast.Switch_Stmt,
+	clause_start, clause_end: int,
+) -> ct.Type_Id {
+	has_default := clause_start == clause_end
+	case_types, _ := make([dynamic]ct.Type_Id, 0, max(clause_end - clause_start, 1), c.heap_alloc)
+	defer delete(case_types)
+
+	for i in clause_start ..< clause_end {
+		cs := sw.cases[i]
+		if cs == nil {
+			continue
+		}
+		if cs.test == nil {
+			has_default = true
+			continue
+		}
+		ct_t := _eval_flow_expr_type(c, file_id, cs.test)
+		nt := _narrow_type_by_equality_type(c, t, .Strict_Equality, ct_t, true)
+		if nt != ct.TYPE_NEVER {
+			_, _ = append(&case_types, nt)
+		}
+	}
+
+	case_union := ct.TYPE_NEVER
+	if len(case_types) > 0 {
+		case_union, _ = ct.make_union(&c.store, case_types[:])
+	}
+	if !has_default {
+		return case_union
+	}
+
+	// Default (or implicit bypass): exclude all handled unit case types!
+	default_t := t
+	for cs in sw.cases {
+		if cs == nil || cs.test == nil {
+			continue
+		}
+		ct_t := _eval_flow_expr_type(c, file_id, cs.test)
+		default_t = _narrow_type_by_equality_type(c, default_t, .Strict_Inequality, ct_t, true)
+		if default_t == ct.TYPE_NEVER {
+			break
+		}
+	}
+
+	if case_union == ct.TYPE_NEVER {
+		return default_t
+	}
+	if default_t == ct.TYPE_NEVER {
+		return case_union
+	}
+	res, _ := ct.make_union2(&c.store, case_union, default_t)
+	return res
+}
+
+@(private = "file", require_results)
+_narrow_by_discriminant_switch :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	t: ct.Type_Id,
+	props: []str.Atom,
+	sw: ^ast.Switch_Stmt,
+	clause_start, clause_end: int,
+) -> ct.Type_Id {
+	if ct.store_kind(&c.store, t) != .Union || len(props) == 0 {
+		return t
+	}
+	u := ct.store_union(&c.store, t)
+	if u == nil {
+		return t
+	}
+	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+	defer delete(snap, c.heap_alloc)
+	copy(snap, u.types)
+
+	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+	defer delete(kept)
+	for m in snap {
+		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
+		if !found {
+			prop_t = ct.TYPE_UNDEFINED
+		}
+		if _narrow_by_switch_discriminant(c, file_id, prop_t, sw, clause_start, clause_end) != ct.TYPE_NEVER {
+			_, _ = append(&kept, m)
+		}
+	}
+	res, _ := ct.make_union(&c.store, kept[:])
+	return res
+}
+
+@(private = "file", require_results)
+_narrow_by_switch_typeof :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	sw: ^ast.Switch_Stmt,
+	clause_start, clause_end: int,
+) -> ct.Type_Id {
+	has_default := clause_start == clause_end
+	parts, _ := make([dynamic]ct.Type_Id, 0, max(clause_end - clause_start, 1), c.heap_alloc)
+	defer delete(parts)
+
+	for i in clause_start ..< clause_end {
+		cs := sw.cases[i]
+		if cs == nil {
+			continue
+		}
+		if cs.test == nil {
+			has_default = true
+			continue
+		}
+		if lit_str, ok := _extract_string_literal_text(cs.test); ok {
+			nt := _narrow_type_by_typeof_name(c, t, lit_str, true)
+			if nt != ct.TYPE_NEVER {
+				_, _ = append(&parts, nt)
+			}
+		} else {
+			return t
+		}
+	}
+
+	case_union := ct.TYPE_NEVER
+	if len(parts) > 0 {
+		case_union, _ = ct.make_union(&c.store, parts[:])
+	}
+	if !has_default {
+		return case_union
+	}
+
+	default_t := t
+	for cs in sw.cases {
+		if cs == nil || cs.test == nil {
+			continue
+		}
+		if lit_str, ok := _extract_string_literal_text(cs.test); ok {
+			default_t = _narrow_type_by_typeof_name(c, default_t, lit_str, false)
+		}
+	}
+	if case_union == ct.TYPE_NEVER {
+		return default_t
+	}
+	if default_t == ct.TYPE_NEVER {
+		return case_union
+	}
+	res, _ := ct.make_union2(&c.store, case_union, default_t)
+	return res
+}
+
+@(private = "file", require_results)
+_narrow_by_discriminant_switch_typeof :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	props: []str.Atom,
+	sw: ^ast.Switch_Stmt,
+	clause_start, clause_end: int,
+) -> ct.Type_Id {
+	if ct.store_kind(&c.store, t) != .Union || len(props) == 0 {
+		return t
+	}
+	u := ct.store_union(&c.store, t)
+	if u == nil {
+		return t
+	}
+	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+	defer delete(snap, c.heap_alloc)
+	copy(snap, u.types)
+	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+	defer delete(kept)
+	for m in snap {
+		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
+		if !found {
+			prop_t = ct.TYPE_UNDEFINED
+		}
+		if _narrow_by_switch_typeof(c, prop_t, sw, clause_start, clause_end) != ct.TYPE_NEVER {
+			_, _ = append(&kept, m)
+		}
+	}
+	res, _ := ct.make_union(&c.store, kept[:])
+	return res
+}
+
+@(private = "file", require_results)
+_narrow_by_switch_on_true :: proc(
+	w: ^_Flow_Walk,
+	t: ct.Type_Id,
+	sw: ^ast.Switch_Stmt,
+	clause_start, clause_end: int,
+) -> ct.Type_Id {
+	has_default := clause_start == clause_end
+	cur := t
+	for i in 0 ..< clause_start {
+		if cs := sw.cases[i]; cs != nil && cs.test != nil {
+			cur = _narrow_type(w, cur, cs.test, false)
+		}
+	}
+	for i in clause_start ..< clause_end {
+		if cs := sw.cases[i]; cs != nil && cs.test == nil {
+			has_default = true
+		}
+	}
+	if has_default {
+		for i in clause_end ..< len(sw.cases) {
+			if cs := sw.cases[i]; cs != nil && cs.test != nil {
+				cur = _narrow_type(w, cur, cs.test, false)
+			}
+		}
+		return cur
+	}
+	parts, _ := make([dynamic]ct.Type_Id, 0, max(clause_end - clause_start, 1), w.c.heap_alloc)
+	defer delete(parts)
+	for i in clause_start ..< clause_end {
+		if cs := sw.cases[i]; cs != nil && cs.test != nil {
+			nt := _narrow_type(w, cur, cs.test, true)
+			if nt != ct.TYPE_NEVER {
+				_, _ = append(&parts, nt)
+			}
+		}
+	}
+	res, _ := ct.make_union(&w.c.store, parts[:])
+	return res
+}
+
+// Return true iff `sw` exhaustively covers all possible values of its discriminant.
+@(private = "file", require_results)
+_is_exhaustive_switch :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	sw: ^ast.Switch_Stmt,
+) -> bool {
+	if sw == nil || len(sw.cases) == 0 {
+		return false
+	}
+	for cs in sw.cases {
+		if cs != nil && cs.test == nil {
+			return true
+		}
+	}
+	disc := _unwrap_reference_candidate(sw.discriminant)
+
+	// `switch (typeof x)` exhaustive check.
+	if u, is_u := disc.(^ast.Unary_Expr); is_u && u != nil && u.op == .Typeof {
+		op_t := _eval_flow_expr_type(c, file_id, u.argument)
+		if op_t == ct.TYPE_NONE || op_t == ct.TYPE_ANY || op_t == ct.TYPE_ERROR {
+			return false
+		}
+		rem := op_t
+		for cs in sw.cases {
+			if cs == nil || cs.test == nil {
+				continue
+			}
+			lit_str, ok := _extract_string_literal_text(cs.test)
+			if !ok {
+				return false
+			}
+			rem = _narrow_type_by_typeof_name(c, rem, lit_str, false)
+		}
+		return rem == ct.TYPE_NEVER
+	}
+
+	disc_t := _eval_flow_expr_type(c, file_id, disc)
+	if disc_t == ct.TYPE_NONE || disc_t == ct.TYPE_ANY || disc_t == ct.TYPE_UNKNOWN || disc_t == ct.TYPE_ERROR {
+		return false
+	}
+	if !_is_finite_unit_type(c, disc_t) {
+		return false
+	}
+	rem := disc_t
+	for cs in sw.cases {
+		if cs == nil || cs.test == nil {
+			continue
+		}
+		ct_t := _eval_flow_expr_type(c, file_id, cs.test)
+		if !ct.is_unit_type(&c.store, ct_t) {
+			return false
+		}
+		rem = _narrow_type_by_equality_type(c, rem, .Strict_Inequality, ct_t, true)
+	}
+	return rem == ct.TYPE_NEVER
+}
+
+@(private = "file", require_results)
+_is_finite_unit_type :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	if t == ct.TYPE_BOOLEAN || ct.is_unit_type(&c.store, t) {
+		return true
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil || len(u.types) == 0 {
+			return false
+		}
+		for m in u.types {
+			if m != ct.TYPE_BOOLEAN && !ct.is_unit_type(&c.store, m) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// =============================================================================
+// Type Facts Computation
+// =============================================================================
+
+@(private = "file", require_results)
+_get_adjusted_type_with_facts :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	facts: _Type_Facts,
+) -> ct.Type_Id {
+	if t == ct.TYPE_UNKNOWN && c.opts.strict_null_checks {
+		// Expand `unknown` -> `{} | null | undefined`, filter, and recombine if all 3 remain.
+		parts := [3]ct.Type_Id{ct.TYPE_EMPTY_OBJECT, ct.TYPE_NULL, ct.TYPE_UNDEFINED}
+		kept: [dynamic; 3]ct.Type_Id
+		for p in parts {
+			if _has_type_facts(c, p, facts) {
+				append(&kept, p)
+			}
+		}
+		if len(kept) == 3 {
+			return ct.TYPE_UNKNOWN
+		}
+		res, _ := ct.make_union(&c.store, kept[:])
+		return res
+	}
+	if t == ct.TYPE_BOOLEAN {
+		has_t := _has_type_facts(c, ct.TYPE_TRUE, facts)
+		has_f := _has_type_facts(c, ct.TYPE_FALSE, facts)
+		if has_t && has_f {
+			return ct.TYPE_BOOLEAN
+		}
+		if has_t {
+			return ct.TYPE_TRUE
+		}
+		if has_f {
+			return ct.TYPE_FALSE
+		}
+		return ct.TYPE_NEVER
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil {
+			return ct.TYPE_NEVER
+		}
+		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		defer delete(snap, c.heap_alloc)
+		copy(snap, u.types)
+		kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+		defer delete(kept)
+		for m in snap {
+			nm := _get_adjusted_type_with_facts(c, m, facts)
+			if nm != ct.TYPE_NEVER {
+				_, _ = append(&kept, nm)
+			}
+		}
+		res, _ := ct.make_union(&c.store, kept[:])
+		return res
+	}
+	if _has_type_facts(c, t, facts) {
+		return t
+	}
+	return ct.TYPE_NEVER
+}
+
+@(private = "file", require_results)
+_has_type_facts :: proc(c: ^Checker, t: ct.Type_Id, mask: _Type_Facts) -> bool {
+	return (_get_type_facts(c, t) & mask) != {}
+}
+
+@(private = "file", require_results)
+_get_type_facts :: proc(c: ^Checker, t_in: ct.Type_Id) -> _Type_Facts {
+	t := t_in
+	h := ct.store_header(&c.store, t)
+	if h == nil {
+		return _FACTS_ALL
+	}
+	strict := c.opts.strict_null_checks
+
+	if h.kind == .Type_Parameter {
+		if con := get_type_param_constraint(c, t); con != ct.TYPE_NONE {
+			return _get_type_facts(c, con)
+		}
+		return _FACTS_ALL
+	}
+	if h.kind == .Intersection {
+		inter := ct.store_intersection(&c.store, t)
+		if inter == nil || len(inter.types) == 0 {
+			return _FACTS_ALL
+		}
+		has_prim := ct.type_contains_flag(&c.store, t, ct.TYPE_FLAGS_PRIMITIVE)
+		snap, _ := make([]ct.Type_Id, len(inter.types), c.heap_alloc)
+		defer delete(snap, c.heap_alloc)
+		copy(snap, inter.types)
+		anded := _FACTS_ALL
+		for m in snap {
+			if has_prim && (.Object in ct.store_flags(&c.store, m)) {
+				continue
+			}
+			anded &= _get_type_facts(c, m)
+		}
+		return anded
+	}
+	if h.kind == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil {
+			return {}
+		}
+		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		defer delete(snap, c.heap_alloc)
+		copy(snap, u.types)
+		ored: _Type_Facts
+		for m in snap {
+			ored |= _get_type_facts(c, m)
+		}
+		return ored
+	}
+
+	f := h.flags
+	if .Never in f {
+		return {}
+	}
+	if .Any in f || .Unknown in f || .Error_Flag in f {
+		return _FACTS_ALL
+	}
+	if .Undefined in f || .Void in f {
+		return _FACTS_ALL_TYPEOF_NE | {.EQ_Undefined, .EQ_Undefined_Or_Null, .NE_Null, .Falsy}
+	}
+	if .Null in f {
+		// In JS, `typeof null === "object"`, so `null` has Typeof_EQ_Object and LACKS Typeof_NE_Object!
+		return (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_Object}) | {.Typeof_EQ_Object, .EQ_Null, .EQ_Undefined_Or_Null, .NE_Undefined, .Falsy}
+	}
+	if .String in f || .String_Mapping in f {
+		base := (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_String}) | {.Typeof_EQ_String} | _FACTS_NON_NULLISH
+		return (base | {.Truthy, .Falsy}) if strict else (base | _FACTS_NULLISH_LOOSE | {.Truthy})
+	}
+	if .String_Literal in f || .Template_Literal in f {
+		base := (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_String}) | {.Typeof_EQ_String} | _FACTS_NON_NULLISH
+		is_empty := false
+		if lit := ct.store_literal(&c.store, t); lit != nil {
+			is_empty = len(lit.raw_text) == 0
+		}
+		if is_empty {
+			return (base | {.Falsy}) if strict else (base | _FACTS_NULLISH_LOOSE)
+		}
+		return (base | {.Truthy}) if strict else (base | _FACTS_NULLISH_LOOSE | {.Truthy})
+	}
+	if .Number in f || .Enum in f {
+		base := (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_Number}) | {.Typeof_EQ_Number} | _FACTS_NON_NULLISH
+		return (base | {.Truthy, .Falsy}) if strict else (base | _FACTS_NULLISH_LOOSE | {.Truthy})
+	}
+	if .Number_Literal in f {
+		base := (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_Number}) | {.Typeof_EQ_Number} | _FACTS_NON_NULLISH
+		is_zero := false
+		if lit := ct.store_literal(&c.store, t); lit != nil {
+			is_zero = lit.num_val == 0 || math.is_nan(lit.num_val)
+		}
+		if is_zero {
+			return (base | {.Falsy}) if strict else (base | _FACTS_NULLISH_LOOSE)
+		}
+		return (base | {.Truthy}) if strict else (base | _FACTS_NULLISH_LOOSE | {.Truthy})
+	}
+	if .BigInt in f {
+		base := (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_BigInt}) | {.Typeof_EQ_BigInt} | _FACTS_NON_NULLISH
+		return (base | {.Truthy, .Falsy}) if strict else (base | _FACTS_NULLISH_LOOSE | {.Truthy})
+	}
+	if .BigInt_Literal in f {
+		base := (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_BigInt}) | {.Typeof_EQ_BigInt} | _FACTS_NON_NULLISH
+		is_zero := false
+		if lit := ct.store_literal(&c.store, t); lit != nil {
+			is_zero = lit.raw_text == "0" || lit.raw_text == "-0"
+		}
+		if is_zero {
+			return (base | {.Falsy}) if strict else (base | _FACTS_NULLISH_LOOSE)
+		}
+		return (base | {.Truthy}) if strict else (base | _FACTS_NULLISH_LOOSE | {.Truthy})
+	}
+	if .Boolean in f {
+		base := (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_Boolean}) | {.Typeof_EQ_Boolean} | _FACTS_NON_NULLISH
+		return (base | {.Truthy, .Falsy}) if strict else (base | _FACTS_NULLISH_LOOSE | {.Truthy})
+	}
+	if .Boolean_Literal in f {
+		base := (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_Boolean}) | {.Typeof_EQ_Boolean} | _FACTS_NON_NULLISH
+		is_true := t == ct.TYPE_TRUE
+		if lit := ct.store_literal(&c.store, t); lit != nil {
+			is_true = lit.bool_val
+		}
+		if is_true {
+			return (base | {.Truthy}) if strict else (base | _FACTS_NULLISH_LOOSE | {.Truthy})
+		}
+		return (base | {.Falsy}) if strict else (base | _FACTS_NULLISH_LOOSE)
+	}
+	if (f & ct.TYPE_FLAGS_ES_SYMBOL_LIKE) != {} {
+		base := (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_Symbol}) | {.Typeof_EQ_Symbol} | _FACTS_NON_NULLISH | {.Truthy}
+		return base if strict else (base | _FACTS_NULLISH_LOOSE)
+	}
+	if .Non_Primitive in f {
+		base := (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_Object, .Typeof_NE_Host_Object}) | {.Typeof_EQ_Object, .Typeof_EQ_Host_Object} | _FACTS_NON_NULLISH | {.Truthy}
+		return base if strict else (base | _FACTS_NULLISH_LOOSE)
+	}
+	if .Object in f {
+		if _is_empty_anonymous_object(c, t) {
+			return (_FACTS_ALL - {.EQ_Undefined, .EQ_Null, .EQ_Undefined_Or_Null}) if strict else _FACTS_ALL
+		}
+		if _is_function_object_type(c, t) {
+			base := (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_Function, .Typeof_NE_Host_Object}) | {.Typeof_EQ_Function, .Typeof_EQ_Host_Object} | _FACTS_NON_NULLISH | {.Truthy}
+			return base if strict else (base | _FACTS_NULLISH_LOOSE)
+		}
+		base := (_FACTS_ALL_TYPEOF_NE - {.Typeof_NE_Object, .Typeof_NE_Host_Object}) | {.Typeof_EQ_Object, .Typeof_EQ_Host_Object} | _FACTS_NON_NULLISH | {.Truthy}
+		return base if strict else (base | _FACTS_NULLISH_LOOSE)
+	}
+	return _FACTS_ALL
+}
+
+@(private = "file", require_results)
+_is_empty_anonymous_object :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	if t == ct.TYPE_EMPTY_OBJECT {
+		return true
+	}
+	h := ct.store_header(&c.store, t)
+	if h == nil || h.kind != .Object || .Anonymous not_in h.object_flags {
+		return false
+	}
+	ensure_object_members_resolved(c, t)
+	obj := ct.store_object(&c.store, t)
+	if obj == nil {
+		return false
+	}
+	return len(obj.props) == 0 && len(obj.call_sigs) == 0 && len(obj.construct_sigs) == 0 && len(obj.index_infos) == 0
+}
+
+@(private = "file", require_results)
+_is_function_object_type :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	h := ct.store_header(&c.store, t)
+	if h == nil || h.kind != .Object {
+		return false
+	}
+	_ensure_globals_cached(c)
+	if c.global_function_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_function_sym {
+		return true
+	}
+	ensure_object_members_resolved(c, t)
+	obj := ct.store_object(&c.store, t)
+	if obj == nil {
+		return false
+	}
+	return len(obj.call_sigs) > 0 || len(obj.construct_sigs) > 0
+}
+
+@(private = "file", require_results)
+_is_all_nullable :: proc "contextless" (c: ^Checker, t: ct.Type_Id) -> bool {
+	if (ct.store_flags(&c.store, t) & ct.TYPE_FLAGS_NULLABLE) != {} {
+		return true
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil || len(u.types) == 0 {
+			return false
+		}
+		for m in u.types {
+			if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_NULLABLE) == {} {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// =============================================================================
+// Reachability & Definite Assignment Walkers
+// =============================================================================
+
+@(private = "file", require_results)
+_is_flow_reachable_walk :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	start_flow: binder.Flow_Id,
+	memo_start: int,
+	depth: ^int,
+) -> bool {
+	if depth^ >= FLOW_DEPTH_LIMIT {
+		return true
+	}
+	depth^ += 1
+	defer depth^ -= 1
+
+	fs := &c.flow_state
+	flow_id := start_flow
+	shared_flow := binder.FLOW_ID_NONE
+
+	for {
+		if flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
+			return false
+		}
+		fn := f.flow_nodes[flow_id]
+		flags := fn.flags
+
+		if (.Shared in flags) && len(fs.reduce_labels) == 0 {
+			for i := len(fs.bool_memo) - 1; i >= memo_start; i -= 1 {
+				if fs.bool_memo[i].flow_id == flow_id {
+					hit := fs.bool_memo[i].value
+					if shared_flow != binder.FLOW_ID_NONE && shared_flow != flow_id {
+						_, _ = append(&fs.bool_memo, Flow_Bool_Entry{flow_id = shared_flow, value = hit})
+					}
+					return hit
+				}
+			}
+			if shared_flow == binder.FLOW_ID_NONE {
+				shared_flow = flow_id
+			}
+		}
+
+		res := false
+		done := false
+
+		if .Unreachable in flags {
+			res = false
+			done = true
+		} else if .Start in flags {
+			res = true
+			done = true
+		} else if .Assignment in flags || (flags & binder.FLOW_FLAGS_CONDITION) != {} || .Array_Mutation in flags {
+			flow_id = binder.flow_node_antecedent(fn)
+			continue
+		} else if .Call in flags {
+			if fn.node != syntax.NODE_ID_NONE && int(fn.node) < len(f.nodes) {
+				if call, is_call := f.nodes[fn.node].(^ast.Call_Expr); is_call && call != nil {
+					if sig, has_sig := _get_call_effects_signature(c, file_id, call); has_sig {
+						if .Never in ct.store_flags(&c.store, sig.return_type) {
+							res = false
+							done = true
+						} else if sig.predicate.kind == .Asserts_Identifier && sig.predicate.type_id == ct.TYPE_NONE {
+							pidx := int(sig.predicate.param_index)
+							if pidx >= 0 && pidx < len(call.arguments) {
+								if ae, ok := call.arguments[pidx].(ast.Expr); ok && _is_always_false_expr(ae) {
+									res = false
+									done = true
+								}
+							}
+						}
+					}
+				}
+			}
+			if !done {
+				flow_id = binder.flow_node_antecedent(fn)
+				continue
+			}
+		} else if .Switch_Clause in flags {
+			cs, ce := binder.flow_switch_clause_range(fn)
+			if cs == ce && fn.node != syntax.NODE_ID_NONE && int(fn.node) < len(f.nodes) {
+				if sw, is_sw := f.nodes[fn.node].(^ast.Switch_Stmt); is_sw && _is_exhaustive_switch(c, file_id, sw) {
+					res = false
+					done = true
+				}
+			}
+			if !done {
+				flow_id = binder.flow_node_antecedent(fn)
+				continue
+			}
+		} else if .Branch_Label in flags {
+			edges := _get_branch_antecedents(f, flow_id, fn, fs.reduce_labels[:])
+			res = false
+			for e in edges {
+				if _is_flow_reachable_walk(c, file_id, f, e, memo_start, depth) {
+					res = true
+					break
+				}
+			}
+			done = true
+		} else if .Loop_Label in flags {
+			edges := binder.flow_node_edges(fn, f.flow_edges)
+			if len(edges) == 0 {
+				res = false
+				done = true
+			} else {
+				flow_id = edges[0]
+				continue
+			}
+		} else if .Reduce_Label in flags {
+			_, _ = append(&fs.reduce_labels, fn.edge_count)
+			res = _is_flow_reachable_walk(c, file_id, f, binder.flow_node_antecedent(fn), memo_start, depth)
+			_ = pop(&fs.reduce_labels)
+			done = true
+		} else {
+			res = true
+			done = true
+		}
+
+		if done {
+			if shared_flow != binder.FLOW_ID_NONE && len(fs.reduce_labels) == 0 {
+				_, _ = append(&fs.bool_memo, Flow_Bool_Entry{flow_id = shared_flow, value = res})
+			}
+			return res
+		}
+	}
+}
+
+@(private = "file")
+_check_definite_assignment :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	ref_node_id: syntax.Node_Id,
+	flow_id: binder.Flow_Id,
+	sym_id: binder.Symbol_Id,
+	declared_t: ct.Type_Id,
+) {
+	if !c.opts.strict_null_checks || f.is_declaration_file {
+		return
+	}
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym == nil {
+		return
+	}
+	if (sym.flags & binder.SYMBOL_VARIABLE_MASK) == {} {
+		return
+	}
+	if (.Const_Variable in sym.flags) || (.Ambient in sym.flags) {
+		return
+	}
+	if sym.value_declaration.file != file_id || sym.value_declaration.node == syntax.NODE_ID_NONE {
+		return
+	}
+	if int(sym.value_declaration.node) >= len(f.nodes) {
+		return
+	}
+	vd, is_vd := f.nodes[sym.value_declaration.node].(^ast.Variable_Declarator)
+	if !is_vd || vd == nil || vd.init != nil || vd.definite || vd.type_annotation == nil {
+		return
+	}
+	// Skip `for (let x in ...)` / `for (let x of ...)`.
+	if par_id := f.parents[vd.id]; par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.parents) {
+		if gp_id := f.parents[par_id]; gp_id != syntax.NODE_ID_NONE && int(gp_id) < len(f.nodes) {
+			#partial switch _ in f.nodes[gp_id] {
+			case ^ast.For_In_Stmt, ^ast.For_Of_Stmt:
+				return
+			}
+		}
+	}
+	// If `undefined` is assignable to declared type (e.g. `let x: string | undefined;`), no DA error.
+	if declared_t == ct.TYPE_ANY || declared_t == ct.TYPE_UNKNOWN || declared_t == ct.TYPE_VOID || declared_t == ct.TYPE_ERROR {
+		return
+	}
+	if is_type_assignable_to(c, ct.TYPE_UNDEFINED, declared_t) {
+		return
+	}
+	// Only enforce DA within the same function/module container (closures can execute after assignment).
+	if _enclosing_flow_container(f, ref_node_id) != _enclosing_flow_container(f, vd.id) {
+		return
+	}
+
+	if !is_symbol_definitely_assigned(c, file_id, flow_id, sym_id) && is_flow_reachable(c, file_id, flow_id) {
+		span := ast.node_span(f.nodes[ref_node_id])
+		emit_diag(
+			c,
+			file_id,
+			span,
+			diag.DIAG_T_DEFINITE_ASSIGNMENT,
+			"used_before_assigned",
+			type_string(c, declared_t),
+			atom_str(c, sym.name),
+			"variable is used before being assigned",
+		)
+	}
+}
+
+@(private = "file", require_results)
+_is_da_walk :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	start_flow: binder.Flow_Id,
+	sym_id: binder.Symbol_Id,
+	memo_start: int,
+	depth: ^int,
+) -> bool {
+	if depth^ >= FLOW_DEPTH_LIMIT {
+		return true
+	}
+	depth^ += 1
+	defer depth^ -= 1
+
+	fs := &c.flow_state
+	flow_id := start_flow
+	shared_flow := binder.FLOW_ID_NONE
+
+	for {
+		if flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
+			return true
+		}
+		fn := f.flow_nodes[flow_id]
+		flags := fn.flags
+
+		if (.Shared in flags) && len(fs.reduce_labels) == 0 {
+			for i := len(fs.bool_memo) - 1; i >= memo_start; i -= 1 {
+				if fs.bool_memo[i].flow_id == flow_id {
+					hit := fs.bool_memo[i].value
+					if shared_flow != binder.FLOW_ID_NONE && shared_flow != flow_id {
+						_, _ = append(&fs.bool_memo, Flow_Bool_Entry{flow_id = shared_flow, value = hit})
+					}
+					return hit
+				}
+			}
+			if shared_flow == binder.FLOW_ID_NONE {
+				shared_flow = flow_id
+			}
+		}
+
+		res := false
+		done := false
+
+		if .Unreachable in flags {
+			res = true
+			done = true
+		} else if .Start in flags {
+			res = false
+			done = true
+		} else if .Assignment in flags {
+			if _flow_assignment_targets_sym(c, file_id, f, fn.node, sym_id) {
+				res = true
+				done = true
+			} else {
+				flow_id = binder.flow_node_antecedent(fn)
+				continue
+			}
+		} else if .Call in flags {
+			if fn.node != syntax.NODE_ID_NONE && int(fn.node) < len(f.nodes) {
+				if call, is_call := f.nodes[fn.node].(^ast.Call_Expr); is_call && call != nil {
+					if sig, has_sig := _get_call_effects_signature(c, file_id, call); has_sig {
+						if .Never in ct.store_flags(&c.store, sig.return_type) {
+							res = true
+							done = true
+						}
+					}
+				}
+			}
+			if !done {
+				flow_id = binder.flow_node_antecedent(fn)
+				continue
+			}
+		} else if (flags & binder.FLOW_FLAGS_CONDITION) != {} || .Array_Mutation in flags {
+			flow_id = binder.flow_node_antecedent(fn)
+			continue
+		} else if .Switch_Clause in flags {
+			cs, ce := binder.flow_switch_clause_range(fn)
+			if cs == ce && fn.node != syntax.NODE_ID_NONE && int(fn.node) < len(f.nodes) {
+				if sw, is_sw := f.nodes[fn.node].(^ast.Switch_Stmt); is_sw && _is_exhaustive_switch(c, file_id, sw) {
+					res = true
+					done = true
+				}
+			}
+			if !done {
+				flow_id = binder.flow_node_antecedent(fn)
+				continue
+			}
+		} else if .Branch_Label in flags {
+			edges := _get_branch_antecedents(f, flow_id, fn, fs.reduce_labels[:])
+			res = true
+			for e in edges {
+				if !_is_da_walk(c, file_id, f, e, sym_id, memo_start, depth) {
+					res = false
+					break
+				}
+			}
+			done = true
+		} else if .Loop_Label in flags {
+			edges := binder.flow_node_edges(fn, f.flow_edges)
+			if len(edges) == 0 {
+				res = true
+				done = true
+			} else {
+				flow_id = edges[0]
+				continue
+			}
+		} else if .Reduce_Label in flags {
+			_, _ = append(&fs.reduce_labels, fn.edge_count)
+			res = _is_da_walk(c, file_id, f, binder.flow_node_antecedent(fn), sym_id, memo_start, depth)
+			_ = pop(&fs.reduce_labels)
+			done = true
+		} else {
+			res = true
+			done = true
+		}
+
+		if done {
+			if shared_flow != binder.FLOW_ID_NONE && len(fs.reduce_labels) == 0 {
+				_, _ = append(&fs.bool_memo, Flow_Bool_Entry{flow_id = shared_flow, value = res})
+			}
+			return res
+		}
+	}
+}
+
+@(private = "file", require_results)
+_flow_assignment_targets_sym :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	node_id: syntax.Node_Id,
+	sym_id: binder.Symbol_Id,
+) -> bool {
+	if node_id == syntax.NODE_ID_NONE || int(node_id) >= len(f.nodes) {
+		return false
+	}
+	#partial switch n in f.nodes[node_id] {
+	case ^ast.Variable_Declarator:
+		if n != nil {
+			ds := _node_symbol(c, file_id, n.id)
+			return ds != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, ds) == sym_id
+		}
+	case ^ast.Binding_Ident:
+		if n != nil {
+			bs := _node_symbol(c, file_id, n.id)
+			return bs != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, bs) == sym_id
+		}
+	case ^ast.Ident_Ref:
+		if n != nil {
+			et := _extract_flow_target(c, file_id, n)
+			return et.valid && !et.is_this && et.prop_len == 0 && et.base_sym == sym_id
+		}
+	}
+	return false
+}
+
+// =============================================================================
+// Constructor Property Initialization & Statement Termination Helpers
+// =============================================================================
+
+@(private = "file", require_results)
+_ctor_stmts_assign_prop :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	stmts: []ast.Stmt,
+	prop_atom: str.Atom,
+) -> (assigned: bool, terminated: bool) {
+	for st in stmts {
+		a, term := _ctor_stmt_assigns_prop(c, file_id, st, prop_atom)
+		if a {
+			return true, term
+		}
+		if term {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+@(private = "file", require_results)
+_ctor_stmt_assigns_prop :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	stmt: ast.Stmt,
+	prop_atom: str.Atom,
+) -> (assigned: bool, terminated: bool) {
+	if stmt == nil {
+		return false, false
+	}
+	#partial switch s in stmt {
+	case ^ast.Throw_Stmt:
+		return true, true
+	case ^ast.Return_Stmt:
+		return false, true
+	case ^ast.Block_Stmt:
+		if s != nil {
+			return _ctor_stmts_assign_prop(c, file_id, s.body, prop_atom)
+		}
+	case ^ast.Expr_Stmt:
+		if s != nil {
+			if _expr_assigns_this_prop(c, file_id, s.expression, prop_atom) {
+				return true, false
+			}
+			if _expr_terminates_control_flow(c, file_id, s.expression) {
+				return true, true
+			}
+		}
+	case ^ast.If_Stmt:
+		if s != nil && s.alternate != nil {
+			a1, t1 := _ctor_stmt_assigns_prop(c, file_id, s.consequent, prop_atom)
+			a2, t2 := _ctor_stmt_assigns_prop(c, file_id, s.alternate, prop_atom)
+			return a1 && a2, t1 && t2
+		}
+	case ^ast.Switch_Stmt:
+		if s != nil && len(s.cases) > 0 {
+			has_default := false
+			for cs in s.cases {
+				if cs != nil && cs.test == nil {
+					has_default = true
+					break
+				}
+			}
+			if !has_default && !_is_exhaustive_switch(c, file_id, s) {
+				return false, false
+			}
+			all_assigned := true
+			all_term := true
+			for cs in s.cases {
+				if cs == nil || len(cs.consequent) == 0 {
+					continue
+				}
+				ca, ct_term := _ctor_stmts_assign_prop(c, file_id, cs.consequent, prop_atom)
+				if !ca {
+					all_assigned = false
+				}
+				if !ct_term {
+					all_term = false
+				}
+			}
+			return all_assigned, all_term
+		}
+	case ^ast.Try_Stmt:
+		if s != nil {
+			if s.finalizer != nil {
+				fa, ft := _ctor_stmts_assign_prop(c, file_id, s.finalizer.body, prop_atom)
+				if fa {
+					return true, ft
+				}
+			}
+			ba, bt := false, false
+			if s.block != nil {
+				ba, bt = _ctor_stmts_assign_prop(c, file_id, s.block.body, prop_atom)
+			}
+			if s.handler == nil {
+				return ba, bt
+			}
+			ha, ht := false, false
+			if s.handler.body != nil {
+				ha, ht = _ctor_stmts_assign_prop(c, file_id, s.handler.body.body, prop_atom)
+			}
+			return ba && ha, bt && ht
+		}
+	case ^ast.Do_While_Stmt:
+		if s != nil {
+			return _ctor_stmt_assigns_prop(c, file_id, s.body, prop_atom)
+		}
+	case ^ast.Labeled_Stmt:
+		if s != nil {
+			return _ctor_stmt_assigns_prop(c, file_id, s.body, prop_atom)
+		}
+	}
+	return false, false
+}
+
+@(private = "file", require_results)
+_expr_assigns_this_prop :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+	prop_atom: str.Atom,
+) -> bool {
+	if expr == nil {
+		return false
+	}
+	#partial switch e in ast.expr_without_parens(expr) {
+	case ^ast.Assignment_Expr:
+		if e == nil {
+			return false
+		}
+		if e.op == .Assign {
+			if left_expr, ok := _assign_target_to_expr(e.left); ok {
+				ft := _extract_flow_target(c, file_id, left_expr)
+				if ft.valid && ft.is_this && ft.prop_len == 1 && ft.prop_chain[0] == prop_atom {
+					return true
+				}
+			}
+		}
+		return _expr_assigns_this_prop(c, file_id, e.right, prop_atom)
+	case ^ast.Sequence_Expr:
+		if e != nil {
+			for sub in e.expressions {
+				if _expr_assigns_this_prop(c, file_id, sub, prop_atom) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_class_prop_key_atom :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	key: ast.Property_Key,
+	computed: bool,
+) -> (str.Atom, bool) {
+	if pi, is_priv := key.(^ast.Private_Ident); is_priv && pi != nil {
+		b, _ := strings.builder_make(0, len(pi.name) + 1, arena.allocator(&c.arena))
+		strings.write_byte(&b, '#')
+		strings.write_string(&b, pi.name)
+		return intern_str(c, strings.to_string(b)), true
+	}
+	return _property_key_atom(c, file_id, key, computed)
+}
+
+@(private = "file", require_results)
+_switch_terminates_with_flow :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	s: ^ast.Switch_Stmt,
+) -> bool {
+	if s == nil || len(s.cases) == 0 {
+		return false
+	}
+	has_default := false
+	for cs in s.cases {
+		if cs != nil && cs.test == nil {
+			has_default = true
+			break
+		}
+	}
+	if !has_default && !_is_exhaustive_switch(c, file_id, s) {
+		return false
+	}
+	// Check each clause group (empty clauses fall through to the next non-empty clause).
+	for i := 0; i < len(s.cases); i += 1 {
+		cs := s.cases[i]
+		if cs == nil {
+			continue
+		}
+		if len(cs.consequent) == 0 {
+			// Empty last clause does not terminate.
+			if i == len(s.cases) - 1 {
+				return false
+			}
+			continue
+		}
+		if _stmt_list_contains_unlabeled_break(cs.consequent) {
+			return false
+		}
+		if !stmt_list_terminates_with_flow(c, file_id, cs.consequent) {
+			// Fallthrough to next clause is only terminating if there IS a next clause that terminates.
+			if i == len(s.cases) - 1 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_expr_terminates_control_flow :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+) -> bool {
+	if expr == nil {
+		return false
+	}
+	unwrapped := ast.expr_without_parens(expr)
+	if call, is_call := unwrapped.(^ast.Call_Expr); is_call && call != nil {
+		if sig, has_sig := _get_call_effects_signature(c, file_id, call); has_sig {
+			if .Never in ct.store_flags(&c.store, sig.return_type) {
+				return true
+			}
+			if sig.predicate.kind == .Asserts_Identifier && sig.predicate.type_id == ct.TYPE_NONE {
+				pidx := int(sig.predicate.param_index)
+				if pidx >= 0 && pidx < len(call.arguments) {
+					if ae, ok := call.arguments[pidx].(ast.Expr); ok && _is_always_false_expr(ae) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_stmt_list_contains_unlabeled_break :: proc(stmts: []ast.Stmt) -> bool {
+	for s in stmts {
+		if _stmt_contains_unlabeled_break(s) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_stmt_contains_unlabeled_break :: proc(stmt: ast.Stmt) -> bool {
+	if stmt == nil {
+		return false
+	}
+	#partial switch s in stmt {
+	case ^ast.Break_Stmt:
+		return s != nil && s.label == nil
+	case ^ast.Block_Stmt:
+		return s != nil && _stmt_list_contains_unlabeled_break(s.body)
+	case ^ast.If_Stmt:
+		return s != nil && (_stmt_contains_unlabeled_break(s.consequent) || _stmt_contains_unlabeled_break(s.alternate))
+	case ^ast.Try_Stmt:
+		if s == nil {
+			return false
+		}
+		if s.block != nil && _stmt_list_contains_unlabeled_break(s.block.body) {
+			return true
+		}
+		if s.handler != nil && s.handler.body != nil && _stmt_list_contains_unlabeled_break(s.handler.body.body) {
+			return true
+		}
+		if s.finalizer != nil && _stmt_list_contains_unlabeled_break(s.finalizer.body) {
+			return true
+		}
+	case ^ast.Labeled_Stmt:
+		return s != nil && _stmt_contains_unlabeled_break(s.body)
+	}
+	return false
+}
+
+// =============================================================================
+// Flow_Target Extraction, Comparison & Expression Evaluation Helpers
+// =============================================================================
+
+@(private = "file", require_results)
+_extract_flow_target :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+) -> Flow_Target {
+	if expr == nil {
+		return {}
+	}
+	#partial switch e in expr {
+	case ^ast.Paren_Expr:
+		return _extract_flow_target(c, file_id, e.expression) if e != nil else {}
+	case ^ast.Ts_Non_Null_Expr:
+		return _extract_flow_target(c, file_id, e.expression) if e != nil else {}
+	case ^ast.Chain_Expr:
+		if e != nil {
+			#partial switch ce in e.expression {
+			case ^ast.Static_Member_Expr:
+				return _extract_flow_target(c, file_id, ce)
+			case ^ast.Computed_Member_Expr:
+				return _extract_flow_target(c, file_id, ce)
+			case ^ast.Private_Field_Expr:
+				return _extract_flow_target(c, file_id, ce)
+			}
+		}
+		return {}
+	case ^ast.Ident_Ref:
+		if e == nil {
+			return {}
+		}
+		atom, in_pb := lookup_pb_atom(c, e.name)
+		if !in_pb {
+			return {}
+		}
+		sym_id := binder.resolve_name(c.pb, file_id, e.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+		if sym_id == binder.SYMBOL_ID_NONE {
+			return {}
+		}
+		return Flow_Target{
+			base_sym = binder.get_canonical_symbol(c.pb, sym_id),
+			valid    = true,
+		}
+	case ^ast.This_Expr:
+		if e == nil {
+			return {}
+		}
+		return Flow_Target{is_this = true, valid = true}
+	case ^ast.Static_Member_Expr:
+		if e == nil || e.property == nil {
+			return {}
+		}
+		base := _extract_flow_target(c, file_id, e.object)
+		if !base.valid || int(base.prop_len) >= MAX_FLOW_PROP_CHAIN {
+			return {}
+		}
+		base.prop_chain[base.prop_len] = intern_str(c, e.property.name)
+		base.prop_len += 1
+		return base
+	case ^ast.Private_Field_Expr:
+		if e == nil || e.field == nil {
+			return {}
+		}
+		base := _extract_flow_target(c, file_id, e.object)
+		if !base.valid || int(base.prop_len) >= MAX_FLOW_PROP_CHAIN {
+			return {}
+		}
+		b, _ := strings.builder_make(0, len(e.field.name) + 1, arena.allocator(&c.arena))
+		strings.write_byte(&b, '#')
+		strings.write_string(&b, e.field.name)
+		base.prop_chain[base.prop_len] = intern_str(c, strings.to_string(b))
+		base.prop_len += 1
+		return base
+	case ^ast.Computed_Member_Expr:
+		if e == nil {
+			return {}
+		}
+		base := _extract_flow_target(c, file_id, e.object)
+		if !base.valid || int(base.prop_len) >= MAX_FLOW_PROP_CHAIN {
+			return {}
+		}
+		prop_atom, ok := _computed_index_atom(c, e.expression)
+		if !ok {
+			return {}
+		}
+		base.prop_chain[base.prop_len] = prop_atom
+		base.prop_len += 1
+		return base
+	}
+	return {}
+}
+
+@(private = "file", require_results)
+_extract_simple_assign_flow_target :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	target: ast.Simple_Assign_Target,
+) -> Flow_Target {
+	#partial switch t in target {
+	case ^ast.Ident_Ref:
+		return _extract_flow_target(c, file_id, t)
+	case ^ast.Static_Member_Expr:
+		return _extract_flow_target(c, file_id, t)
+	case ^ast.Computed_Member_Expr:
+		return _extract_flow_target(c, file_id, t)
+	case ^ast.Private_Field_Expr:
+		return _extract_flow_target(c, file_id, t)
+	case ^ast.Ts_Non_Null_Expr:
+		return _extract_flow_target(c, file_id, t)
+	}
+	return {}
+}
+
+@(private = "file", require_results)
+_computed_index_atom :: proc(c: ^Checker, expr: ast.Expr) -> (str.Atom, bool) {
+	unwrapped := ast.expr_without_parens(expr)
+	#partial switch e in unwrapped {
+	case ^ast.String_Literal:
+		if e != nil {
+			return intern_str(c, string(e.value)), true
+		}
+	case ^ast.Numeric_Literal:
+		if e != nil {
+			lit_t, _ := ct.make_number_literal(&c.store, e.value)
+			if ld := ct.store_literal(&c.store, lit_t); ld != nil {
+				return intern_str(c, ld.raw_text), true
+			}
+		}
+	case ^ast.Template_Literal:
+		if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 && e.quasis[0] != nil {
+			return intern_str(c, string(e.quasis[0].cooked)), true
+		}
+	}
+	return str.ATOM_NONE, false
+}
+
+@(private = "file", require_results)
+_flow_target_eq :: proc "contextless" (a, b: Flow_Target) -> bool {
+	if !a.valid || !b.valid || a.is_this != b.is_this || a.base_sym != b.base_sym || a.prop_len != b.prop_len {
+		return false
+	}
+	for i in 0 ..< int(a.prop_len) {
+		if a.prop_chain[i] != b.prop_chain[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Return true iff `prefix` is a strict prefix of `full` (e.g. `obj` is a strict prefix of `obj.a.b`).
+@(private = "file", require_results)
+_flow_target_is_prefix :: proc "contextless" (prefix, full: Flow_Target) -> bool {
+	if !prefix.valid || !full.valid || prefix.is_this != full.is_this || prefix.base_sym != full.base_sym {
+		return false
+	}
+	if prefix.prop_len >= full.prop_len {
+		return false
+	}
+	for i in 0 ..< int(prefix.prop_len) {
+		if prefix.prop_chain[i] != full.prop_chain[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_discriminant_prop_slice :: proc "contextless" (target, access: Flow_Target) -> (end_idx: u8, ok: bool) {
+	if _flow_target_is_prefix(target, access) {
+		return access.prop_len, true
+	}
+	return 0, false
+}
+
+@(private = "file", require_results)
+_optional_chain_contains_target :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+	target: Flow_Target,
+) -> bool {
+	if expr == nil {
+		return false
+	}
+	#partial switch e in expr {
+	case ^ast.Chain_Expr:
+		if e != nil {
+			#partial switch ce in e.expression {
+			case ^ast.Static_Member_Expr:
+				return _optional_chain_contains_target(c, file_id, ce, target)
+			case ^ast.Computed_Member_Expr:
+				return _optional_chain_contains_target(c, file_id, ce, target)
+			case ^ast.Private_Field_Expr:
+				return _optional_chain_contains_target(c, file_id, ce, target)
+			case ^ast.Call_Expr:
+				return _optional_chain_contains_target(c, file_id, ce, target)
+			}
+		}
+	case ^ast.Static_Member_Expr:
+		if e != nil {
+			if e.optional && _flow_target_eq(target, _extract_flow_target(c, file_id, e.object)) {
+				return true
+			}
+			return _optional_chain_contains_target(c, file_id, e.object, target)
+		}
+	case ^ast.Computed_Member_Expr:
+		if e != nil {
+			if e.optional && _flow_target_eq(target, _extract_flow_target(c, file_id, e.object)) {
+				return true
+			}
+			return _optional_chain_contains_target(c, file_id, e.object, target)
+		}
+	case ^ast.Private_Field_Expr:
+		if e != nil {
+			if e.optional && _flow_target_eq(target, _extract_flow_target(c, file_id, e.object)) {
+				return true
+			}
+			return _optional_chain_contains_target(c, file_id, e.object, target)
+		}
+	case ^ast.Call_Expr:
+		if e != nil {
+			if e.optional && _flow_target_eq(target, _extract_flow_target(c, file_id, e.callee)) {
+				return true
+			}
+			return _optional_chain_contains_target(c, file_id, e.callee, target)
+		}
+	}
+	return false
+}
+
+// Safely evaluate the type of an expression during CFA without emitting duplicate diagnostics
+// or polluting `node_types` for statements that haven't been checked yet.
+@(private = "file", require_results)
+_eval_flow_expr_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+) -> ct.Type_Id {
+	if expr == nil {
+		return ct.TYPE_NONE
+	}
+	id := ast.expr_id(expr)
+	if cached := _get_cached_node_type(c, file_id, id); cached != ct.TYPE_NONE {
+		return cached
+	}
+
+	// Fast zero-side-effect path for literals, `undefined`, and simple identifiers.
+	unwrapped := ast.expr_without_parens(expr)
+	#partial switch e in unwrapped {
+	case ^ast.Null_Literal:
+		return ct.TYPE_NULL
+	case ^ast.Boolean_Literal:
+		if e != nil {
+			return ct.TYPE_TRUE if e.value else ct.TYPE_FALSE
+		}
+	case ^ast.Numeric_Literal:
+		if e != nil {
+			lit, _ := ct.make_number_literal(&c.store, e.value)
+			return lit
+		}
+	case ^ast.String_Literal:
+		if e != nil {
+			raw := string(e.value)
+			lit, _ := ct.make_string_literal(&c.store, intern_str(c, raw), raw)
+			return lit
+		}
+	case ^ast.BigInt_Literal:
+		if e != nil {
+			lit, _ := ct.make_bigint_literal(&c.store, intern_str(c, e.value), e.value)
+			return lit
+		}
+	case ^ast.Ident_Ref:
+		if e != nil {
+			if e.name == "undefined" {
+				return ct.TYPE_UNDEFINED
+			}
+			if e.name == "NaN" || e.name == "Infinity" {
+				return ct.TYPE_NUMBER
+			}
+			if atom, ok := lookup_pb_atom(c, e.name); ok {
+				sym_id := binder.resolve_name(c.pb, file_id, e.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+				if sym_id != binder.SYMBOL_ID_NONE {
+					return get_type_of_symbol(c, sym_id)
+				}
+			}
+			return ct.TYPE_ANY
+		}
+	case ^ast.Static_Member_Expr:
+		if e != nil && e.property != nil {
+			obj_t := _eval_flow_expr_type(c, file_id, e.object)
+			if obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ANY && obj_t != ct.TYPE_ERROR {
+				if prop, ok := get_property_of_type(c, obj_t, intern_str(c, e.property.name)); ok {
+					return prop.type_id
+				}
+			}
+		}
+	}
+
+	if c.flow_state.eval_depth >= MAX_FLOW_EVAL_DEPTH {
+		return ct.TYPE_ANY
+	}
+	c.flow_state.eval_depth += 1
+	save_diags := c.diags
+	c.diags = nil
+	res := check_expr(c, file_id, expr)
+	c.diags = save_diags
+	c.flow_state.eval_depth -= 1
+	return res
+}
+
+@(private = "file", require_results)
+_get_call_effects_signature :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	call: ^ast.Call_Expr,
+) -> (sig: ct.Signature, ok: bool) {
+	if call == nil {
+		return {}, false
+	}
+	callee_t := _eval_flow_expr_type(c, file_id, call.callee)
+	if callee_t == ct.TYPE_NONE || callee_t == ct.TYPE_ANY || callee_t == ct.TYPE_ERROR {
+		return {}, false
+	}
+	sigs := _get_call_signatures(c, callee_t)
+	defer delete(sigs, c.heap_alloc)
+	if len(sigs) == 0 {
+		return {}, false
+	}
+
+	arg_count := len(call.arguments)
+	for sid in sigs {
+		sp_ptr := ct.store_signature(&c.store, sid)
+		if sp_ptr == nil {
+			continue
+		}
+		has_effect := sp_ptr.predicate.kind != .None || (.Never in ct.store_flags(&c.store, sp_ptr.return_type))
+		if !has_effect {
+			continue
+		}
+		if arg_count >= int(sp_ptr.min_arg_count) && (sp_ptr.has_rest || arg_count <= len(sp_ptr.params)) {
+			// Instantiate generic predicate signature if explicit type arguments are provided.
+			if len(sp_ptr.type_params) > 0 && call.type_arguments != nil && len(call.type_arguments.params) == len(sp_ptr.type_params) {
+				targs, _ := make([]ct.Type_Id, len(sp_ptr.type_params), c.heap_alloc)
+				defer delete(targs, c.heap_alloc)
+				for ta, i in call.type_arguments.params {
+					targs[i] = get_type_from_type_node(c, file_id, ta)
+				}
+				tparams_copy, _ := make([]ct.Type_Id, len(sp_ptr.type_params), c.heap_alloc)
+				defer delete(tparams_copy, c.heap_alloc)
+				copy(tparams_copy, sp_ptr.type_params)
+				mapper, _ := ct.make_array_mapper(&c.store, tparams_copy, targs)
+				inst_sid := instantiate_signature(c, sid, mapper, true)
+				if inst_sp := ct.store_signature(&c.store, inst_sid); inst_sp != nil {
+					return inst_sp^, true
+				}
+			}
+			return sp_ptr^, true
+		}
+	}
+	return {}, false
+}
+
+@(private = "file", require_results)
+_is_nullish_coalesce_lhs :: proc "contextless" (f: ^binder.File_Bind_Result, expr: ast.Expr) -> bool {
+	id := ast.expr_id(expr)
+	if id == syntax.NODE_ID_NONE || int(id) >= len(f.parents) {
+		return false
+	}
+	par_id := f.parents[id]
+	if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+		return false
+	}
+	#partial switch par in f.nodes[par_id] {
+	case ^ast.Logical_Expr:
+		return par != nil && par.op == .Coalesce && ast.expr_id(par.left) == id
+	case ^ast.Assignment_Expr:
+		if par != nil && par.op == .Logical_Nullish {
+			if le, ok := _assign_target_to_expr(par.left); ok {
+				return ast.expr_id(le) == id
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_const_var_initializer :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	ref: ^ast.Ident_Ref,
+) -> (ast.Expr, bool) {
+	atom, in_pb := lookup_pb_atom(c, ref.name)
+	if !in_pb {
+		return nil, false
+	}
+	sym_id := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_VALUE_MASK)
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return nil, false
+	}
+	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym_id))
+	if sym == nil || .Const_Variable not_in sym.flags || sym.value_declaration.file != file_id {
+		return nil, false
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(sym.value_declaration.node) >= len(f.nodes) {
+		return nil, false
+	}
+	if vd, ok := f.nodes[sym.value_declaration.node].(^ast.Variable_Declarator); ok && vd != nil && vd.type_annotation == nil && vd.init != nil {
+		return vd.init, true
+	}
+	return nil, false
+}
+
+@(private = "file", require_results)
+_enclosing_flow_container :: proc "contextless" (f: ^binder.File_Bind_Result, node_id: syntax.Node_Id) -> syntax.Node_Id {
+	cur := node_id
+	for _ in 0 ..< 256 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.parents) {
+			break
+		}
+		par := f.parents[cur]
+		if par == syntax.NODE_ID_NONE || int(par) >= len(f.nodes) {
+			return f.program.id if f.program != nil else syntax.NODE_ID_NONE
+		}
+		#partial switch _ in f.nodes[par] {
+		case ^ast.Function_Node, ^ast.Arrow_Function_Expr, ^ast.Static_Block, ^ast.Program:
+			return par
+		}
+		cur = par
+	}
+	return f.program.id if f.program != nil else syntax.NODE_ID_NONE
+}
+
+@(private = "file", require_results)
+_unwrap_reference_candidate :: proc "contextless" (expr: ast.Expr) -> ast.Expr {
+	cur := expr
+	for cur != nil {
+		#partial switch e in cur {
+		case ^ast.Paren_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Assignment_Expr:
+			if e != nil && (e.op == .Assign || syntax.assignment_op_is_logical(e.op)) {
+				if le, ok := _assign_target_to_expr(e.left); ok {
+					cur = le
+					continue
+				}
+			}
+			return cur
+		case ^ast.Sequence_Expr:
+			if e != nil && len(e.expressions) > 0 {
+				cur = e.expressions[len(e.expressions) - 1]
+				continue
+			}
+			return cur
+		case:
+			return cur
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+_extract_string_literal_text :: proc "contextless" (expr: ast.Expr) -> (string, bool) {
+	unwrapped := ast.expr_without_parens(expr)
+	#partial switch e in unwrapped {
+	case ^ast.String_Literal:
+		if e != nil {
+			return string(e.value), true
+		}
+	case ^ast.Template_Literal:
+		if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 && e.quasis[0] != nil {
+			return string(e.quasis[0].cooked), true
+		}
+	}
+	return "", false
+}
+
+@(private = "file", require_results)
+_is_always_false_expr :: proc "contextless" (expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	unwrapped := ast.expr_without_parens(expr)
+	#partial switch e in unwrapped {
+	case ^ast.Boolean_Literal:
+		return e != nil && !e.value
+	case ^ast.Logical_Expr:
+		if e == nil {
+			return false
+		}
+		if e.op == .And {
+			return _is_always_false_expr(e.left) || _is_always_false_expr(e.right)
+		}
+		if e.op == .Or {
+			return _is_always_false_expr(e.left) && _is_always_false_expr(e.right)
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_assign_target_to_expr :: proc "contextless" (target: ast.Assign_Target) -> (ast.Expr, bool) {
+	#partial switch t in target {
+	case ^ast.Ident_Ref:
+		return t, t != nil
+	case ^ast.Static_Member_Expr:
+		return t, t != nil
+	case ^ast.Computed_Member_Expr:
+		return t, t != nil
+	case ^ast.Private_Field_Expr:
+		return t, t != nil
+	case ^ast.Ts_Non_Null_Expr:
+		return t, t != nil
+	case ^ast.Ts_As_Expr:
+		return t, t != nil
+	case ^ast.Ts_Satisfies_Expr:
+		return t, t != nil
+	case ^ast.Ts_Type_Assertion:
+		return t, t != nil
+	}
+	return nil, false
+}
+
+@(private = "file", require_results)
+_ast_node_to_expr :: proc "contextless" (n: ast.Ast_Node) -> (ast.Expr, bool) {
+	#partial switch v in n {
+	case ^ast.Boolean_Literal:
+		return v, true
+	case ^ast.Null_Literal:
+		return v, true
+	case ^ast.Numeric_Literal:
+		return v, true
+	case ^ast.BigInt_Literal:
+		return v, true
+	case ^ast.String_Literal:
+		return v, true
+	case ^ast.RegExp_Literal:
+		return v, true
+	case ^ast.Ident_Ref:
+		return v, true
+	case ^ast.This_Expr:
+		return v, true
+	case ^ast.Super_Expr:
+		return v, true
+	case ^ast.Template_Literal:
+		return v, true
+	case ^ast.Computed_Member_Expr:
+		return v, true
+	case ^ast.Static_Member_Expr:
+		return v, true
+	case ^ast.Private_Field_Expr:
+		return v, true
+	case ^ast.Call_Expr:
+		return v, true
+	case ^ast.New_Expr:
+		return v, true
+	case ^ast.Update_Expr:
+		return v, true
+	case ^ast.Unary_Expr:
+		return v, true
+	case ^ast.Binary_Expr:
+		return v, true
+	case ^ast.Private_In_Expr:
+		return v, true
+	case ^ast.Logical_Expr:
+		return v, true
+	case ^ast.Conditional_Expr:
+		return v, true
+	case ^ast.Assignment_Expr:
+		return v, true
+	case ^ast.Sequence_Expr:
+		return v, true
+	case ^ast.Await_Expr:
+		return v, true
+	case ^ast.Chain_Expr:
+		return v, true
+	case ^ast.Paren_Expr:
+		return v, true
+	case ^ast.Ts_As_Expr:
+		return v, true
+	case ^ast.Ts_Satisfies_Expr:
+		return v, true
+	case ^ast.Ts_Type_Assertion:
+		return v, true
+	case ^ast.Ts_Non_Null_Expr:
+		return v, true
+	}
+	return nil, false
+}
+
+@(private = "file")
+_push_type_unique :: proc(
+	stack_buf: ^[dynamic; 16]ct.Type_Id,
+	heap_buf: ^[dynamic]ct.Type_Id,
+	use_heap: ^bool,
+	alloc: mem.Allocator,
+	t: ct.Type_Id,
+) {
+	items := heap_buf[:] if use_heap^ else stack_buf[:]
+	for existing in items {
+		if existing == t {
+			return
+		}
+	}
+	if !use_heap^ {
+		if len(stack_buf^) < cap(stack_buf^) {
+			append(stack_buf, t)
+			return
+		}
+		hb, _ := make([dynamic]ct.Type_Id, len(stack_buf^), 32, alloc)
+		copy(hb[:], stack_buf[:])
+		heap_buf^ = hb
+		use_heap^ = true
+	}
+	_, _ = append(heap_buf, t)
+}

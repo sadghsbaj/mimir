@@ -1,0 +1,755 @@
+package checker
+
+import "core:log"
+import "core:os"
+import "core:testing"
+import "mimir:diag"
+import binder "mimir_check:binder"
+import program "mimir_check:program"
+import ct "mimir_check:types"
+
+// =============================================================================
+// Local Test Helpers
+// =============================================================================
+
+@(private = "file")
+_alg_check :: proc(
+	src: string,
+	cfg: program.Load_Config = program.DEFAULT_LOAD_CONFIG,
+) -> Check_Memory_Result {
+	files := [1]program.Memory_File{{path = "/app/main.ts", content = src}}
+	roots := [1]string{"/app/main.ts"}
+	return check_memory_files(files[:], roots[:], cfg)
+}
+
+@(private = "file")
+_alg_has_code :: proc(res: ^Check_Memory_Result, code: diag.Diag_Code) -> bool {
+	for d in res.diags.items {
+		if d.code == code {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_alg_count_code :: proc(res: ^Check_Memory_Result, code: diag.Diag_Code) -> int {
+	n := 0
+	for d in res.diags.items {
+		if d.code == code {
+			n += 1
+		}
+	}
+	return n
+}
+
+@(private = "file")
+_alg_log_diags :: proc(res: ^Check_Memory_Result) {
+	for d in res.diags.items {
+		log.errorf("diag code=%v tag=%s expected=%q found=%q hint=%q", d.code, d.tag, d.expected, d.found, d.hint)
+	}
+}
+
+@(private = "file")
+_alg_expect_ok :: proc(t: ^testing.T, res: ^Check_Memory_Result) {
+	if res.has_errors {
+		_alg_log_diags(res)
+	}
+	testing.expect(t, res.ok, "expected 0 typechecker errors")
+}
+
+@(private = "file")
+_alg_expect_code :: proc(t: ^testing.T, res: ^Check_Memory_Result, code: diag.Diag_Code) {
+	if !_alg_has_code(res, code) {
+		log.errorf("expected diag code %v, got %d diagnostics:", code, len(res.diags.items))
+		_alg_log_diags(res)
+	}
+	testing.expect(t, _alg_has_code(res, code), "expected specific diagnostic code")
+}
+
+@(private = "file")
+_find_ts_lib_dir :: proc() -> (dir: string, owned: bool, ok: bool) {
+	candidates := [?]string{
+		"references/typescript/src/lib",
+		"../../../references/typescript/src/lib",
+		"/home/Schaefer/lab/fast-lint/references/typescript/src/lib",
+	}
+	for c in candidates {
+		if os.is_dir(c) {
+			return c, false, true
+		}
+	}
+	env_dir, env_found := os.lookup_env("MIMIR_TS_LIB_DIR", context.allocator)
+	if env_found {
+		if len(env_dir) > 0 && os.is_dir(env_dir) {
+			return env_dir, true, true
+		}
+		delete(env_dir, context.allocator)
+	}
+	return "", false, false
+}
+
+// =============================================================================
+// 1. All Built-in Utility Types End-to-End
+// =============================================================================
+
+@(test)
+test_algebra_all_builtin_utility_types :: proc(t: ^testing.T) {
+	// Positive coverage of every built-in utility type in prelude.
+	{
+		res := _alg_check(`
+			interface User {
+				id: number;
+				name?: string;
+				readonly role: "admin" | "guest";
+			}
+
+			// Partial, Required, Readonly, Pick, Omit, Record
+			const p1: Partial<User> = {};
+			const p2: Partial<User> = { id: 1 };
+			const req: Required<User> = { id: 1, name: "Ada", role: "admin" };
+			const reqName: string = req.name;
+			const ro: Readonly<User> = { id: 1, role: "guest" };
+			const picked: Pick<User, "id" | "name"> = { id: 42 };
+			const omitted: Omit<User, "role"> = { id: 7 };
+			const recLit: Record<"x" | "y", number> = { x: 1, y: 2 };
+			const recStr: Record<string, boolean> = { a: true, b: false };
+			const recVal: boolean = recStr["anything"];
+
+			// Exclude, Extract, NonNullable
+			type E1 = Exclude<"a" | "b" | "c", "a" | "c">;
+			const e1: E1 = "b";
+			type E2 = Extract<string | number | boolean, string | boolean>;
+			const e2a: E2 = "ok";
+			const e2b: E2 = true;
+			type NN = NonNullable<string | number | null | undefined>;
+			const nn1: NN = "hi";
+			const nn2: NN = 42;
+
+			// Parameters, ReturnType, ConstructorParameters, InstanceType
+			type Fn = (a: string, b: number, c?: boolean) => { ok: true };
+			const params: Parameters<Fn> = ["hi", 10];
+			const paramsFull: Parameters<Fn> = ["hi", 10, true];
+			const ret: ReturnType<Fn> = { ok: true };
+
+			class Widget {
+				constructor(public label: string, public count: number) {}
+				render(): string { return this.label; }
+			}
+			const cparams: ConstructorParameters<typeof Widget> = ["btn", 3];
+			declare const inst: InstanceType<typeof Widget>;
+			const lbl: string = inst.label;
+			const rendered: string = inst.render();
+
+			// Awaited (single, deeply nested, union, non-promise)
+			type Aw1 = Awaited<Promise<number>>;
+			const aw1: Aw1 = 42;
+			type Aw2 = Awaited<Promise<Promise<Promise<string>>>>;
+			const aw2: Aw2 = "deep";
+			type Aw3 = Awaited<Promise<boolean> | number>;
+			const aw3a: Aw3 = true;
+			const aw3b: Aw3 = 99;
+			type Aw4 = Awaited<null | undefined>;
+			const aw4: Aw4 = null;
+
+			// Intrinsic string mappings
+			const up: Uppercase<"hello"> = "HELLO";
+			const lo: Lowercase<"WORLD"> = "world";
+			const cap: Capitalize<"click"> = "Click";
+			const uncap: Uncapitalize<"OnClick"> = "onClick";
+
+			// NoInfer<T>
+			declare function createFSM<S extends string>(states: S[], initial: NoInfer<S>): S;
+			const state: "idle" | "running" = createFSM(["idle", "running"], "idle");
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// Negative tests proving every utility type actually catches violations!
+	{
+		res := _alg_check(`
+			interface User { id: number; name?: string; role: string }
+			const badReq: Required<User> = { id: 1, role: "a" };
+			const badOmit: Omit<User, "role"> = { id: 1, role: "a" };
+			const ro: Readonly<User> = { id: 1, role: "a" };
+			ro.id = 2;
+
+			type E1 = Exclude<"a" | "b" | "c", "b">;
+			const badExcl: E1 = "b";
+
+			type E2 = Extract<"a" | "b", "b" | "c">;
+			const badExtr: E2 = "a";
+
+			type NN = NonNullable<string | null | undefined>;
+			const badNN1: NN = null;
+			const badNN2: NN = undefined;
+
+			type Aw = Awaited<Promise<Promise<number>>>;
+			const badAw: Aw = "not a number";
+
+			type Ret = ReturnType<() => number>;
+			const badRet: Ret = "nope";
+
+			type P = Parameters<(x: string, y: number) => void>;
+			const badParams: P = [123, "wrong"];
+
+			const badUp: Uppercase<"hi"> = "hi";
+
+			// NoInfer must reject unknown initial state instead of widening S!
+			declare function createFSM<S extends string>(states: S[], initial: NoInfer<S>): S;
+			createFSM(["idle", "running"], "bogus");
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_EXCESS_PROPERTY)
+		_alg_expect_code(t, &res, diag.DIAG_T_READONLY_ASSIGN)
+		_alg_expect_code(t, &res, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+		testing.expect(t, _alg_count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE) >= 8, "expected multiple assignability failures")
+	}
+}
+
+// =============================================================================
+// 2. `keyof T` & `T[K]` Indexed Access
+// =============================================================================
+
+@(test)
+test_algebra_keyof_and_indexed_access :: proc(t: ^testing.T) {
+	{
+		res := _alg_check(`
+			// keyof Union = Intersection of keys!
+			type UKeys = keyof ({ a: 1; b: 2 } | { b: 3; c: 4 });
+			const uk: UKeys = "b";
+
+			// keyof Intersection = Union of keys!
+			type IKeys = keyof ({ a: 1 } & { b: 2 });
+			const ik1: IKeys = "a";
+			const ik2: IKeys = "b";
+
+			// keyof any / never / unknown / primitive
+			type KAny = keyof any;
+			const ka1: KAny = "s";
+			const ka2: KAny = 1;
+			type KNever = keyof never;
+			const kn1: KNever = "x";
+			const kn2: KNever = 42;
+			type KStr = keyof string;
+			const ks1: KStr = "length";
+			const ks2: KStr = "toUpperCase";
+
+			// Tuple indexing: T[0], T[1], T[number], T["length"], variadic rest
+			type Pair = [string, number, boolean];
+			const t0: Pair[0] = "hi";
+			const t1: Pair[1] = 123;
+			const tLen: Pair["length"] = 3;
+			const tElem1: Pair[number] = "a";
+			const tElem2: Pair[number] = 1;
+			const tElem3: Pair[number] = false;
+
+			// Array indexing
+			type Arr = string[];
+			const aElem: Arr[number] = "hello";
+			const aLen: Arr["length"] = 10;
+
+			// Nested & distributive T[K]
+			interface Deep { nested: { x: number; y: string } }
+			const deepX: Deep["nested"]["x"] = 5;
+			type UnionIdx = Deep["nested"]["x" | "y"];
+			const ui1: UnionIdx = 1;
+			const ui2: UnionIdx = "s";
+			type UnionObj = ({ v: number } | { v: string })["v"];
+			const uo1: UnionObj = 1;
+			const uo2: UnionObj = "s";
+
+			// Record<string, V>[string]
+			type RecVal = Record<string, number>[string];
+			const rv: RecVal = 99;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// Negative tests: keyof union excludes non-common keys; keyof unknown is never; tuple length is exact literal.
+	{
+		res := _alg_check(`
+			type UKeys = keyof ({ a: 1; b: 2 } | { b: 3; c: 4 });
+			const badA: UKeys = "a";
+			const badC: UKeys = "c";
+
+			type KUnk = keyof unknown;
+			const badUnk: KUnk = "anything";
+
+			type Pair = [string, number];
+			const badLen: Pair["length"] = 5;
+			const badIdx0: Pair[0] = 42;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _alg_count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 5)
+	}
+}
+
+// =============================================================================
+// 3. Mapped Types (Key Remapping `as`, Filtering `as never`, Modifiers, Tuple/Array)
+// =============================================================================
+
+@(test)
+test_algebra_mapped_types :: proc(t: ^testing.T) {
+	{
+		res := _alg_check(`
+			interface Person {
+				readonly id: number;
+				name: string;
+				secret?: string;
+			}
+
+			// Key remapping with template literals + Capitalize
+			type Getters<T> = {
+				[K in keyof T as ` + "`get${Capitalize<K & string>}`" + `]: () => T[K];
+			};
+			const g: Getters<{ name: string; age: number }> = {
+				getName: () => "Ada",
+				getAge: () => 36,
+			};
+			const gn: string = g.getName();
+			const ga: number = g.getAge();
+
+			// Filtering keys via as never
+			type StripKey<T, Bad> = {
+				[K in keyof T as K extends Bad ? never : K]: T[K];
+			};
+			const stripped: StripKey<Person, "secret"> = { id: 1, name: "Ada" };
+
+			// -readonly and -? modifier removal
+			type MutableRequired<T> = { -readonly [K in keyof T]-?: T[K] };
+			const mr: MutableRequired<Person> = { id: 1, name: "Ada", secret: "shh" };
+			mr.id = 2;
+			const sec: string = mr.secret;
+
+			// Homomorphic Tuple preservation: Partial, Required, Readonly, custom Boxify!
+			type Box<T> = { value: T };
+			type Boxify<T> = { [K in keyof T]: Box<T[K]> };
+
+			const ptup: Partial<[string, number]> = ["onlyFirst"];
+			const ptup2: Partial<[string, number]> = ["a", 1];
+			const rtup: Required<[string?, number?]> = ["a", 1];
+			const rotup: Readonly<[string, number]> = ["a", 1];
+			const btup: Boxify<[string, number]> = [{ value: "hi" }, { value: 42 }];
+			const b0: string = btup[0].value;
+			const b1: number = btup[1].value;
+
+			// Homomorphic Array preservation
+			const roArr: Readonly<number[]> = [1, 2, 3];
+			const boxArr: Boxify<string[]> = [{ value: "a" }, { value: "b" }];
+			const ba0: string = boxArr[0].value;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// Negative tests: filtered key rejected as excess, Readonly tuple & array reject writes.
+	{
+		res := _alg_check(`
+			type StripKey<T, Bad> = {
+				[K in keyof T as K extends Bad ? never : K]: T[K];
+			};
+			const bad: StripKey<{ a: number; b: string }, "b"> = { a: 1, b: "nope" };
+
+			const roArr: Readonly<number[]> = [1, 2];
+			roArr[0] = 9;
+
+			const roTup: Readonly<[string, number]> = ["x", 1];
+			roTup[0] = "y";
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_EXCESS_PROPERTY)
+		testing.expect_value(t, _alg_count_code(&res, diag.DIAG_T_READONLY_ASSIGN), 2)
+	}
+}
+
+// =============================================================================
+// 4. Conditional Types, `infer U [extends C]`, & Tail-Recursion (>100 iterations!)
+// =============================================================================
+
+@(test)
+test_algebra_conditional_types_infer_and_tail_recursion :: proc(t: ^testing.T) {
+	{
+		res := _alg_check(`
+			// Distributive vs non-distributive [T] extends [U]
+			type ToArrayDist<T> = T extends any ? T[] : never;
+			type ToArrayNonDist<T> = [T] extends [any] ? T[] : never;
+			const d1: ToArrayDist<string | number> = ["a", "b"];
+			const d2: ToArrayDist<string | number> = [1, 2];
+			const nd: ToArrayNonDist<string | number> = ["a", 1];
+
+			type IsNeverDist<T> = T extends never ? true : false;
+			type IsNeverBoxed<T> = [T] extends [never] ? true : false;
+			const isNvBoxed: IsNeverBoxed<never> = true;
+			const notNvBoxed: IsNeverBoxed<string> = false;
+
+			// TS 4.7 infer U extends Constraint
+			type FirstIfString<T> = T extends [infer S extends string, ...any[]] ? S : never;
+			const fs1: FirstIfString<["hello", 42]> = "hello";
+			type NoMatch = FirstIfString<[123, "hello"]>;
+			type CheckNoMatch = [NoMatch] extends [never] ? true : false;
+			const cnm: CheckNoMatch = true;
+
+			// Generic Type_Reference infer: Map, Array, PromiseLike
+			type MapValue<T> = T extends Map<any, infer V> ? V : never;
+			const mv: MapValue<Map<string, boolean>> = true;
+			type ArrayElem<T> = T extends Array<infer E> ? E : never;
+			const ae: ArrayElem<number[]> = 7;
+
+			// Tuple head/tail/init/last infer
+			type Head<T extends any[]> = T extends [infer H, ...any[]] ? H : never;
+			type Tail<T extends any[]> = T extends [any, ...infer R] ? R : never;
+			type Init<T extends any[]> = T extends [...infer I, any] ? I : never;
+			type Last<T extends any[]> = T extends [...any[], infer L] ? L : never;
+
+			const h: Head<[1, 2, 3]> = 1;
+			const tl: Tail<[1, 2, 3]> = [2, 3];
+			const ini: Init<[1, 2, 3]> = [1, 2];
+			const lst: Last<[1, 2, 3]> = 3;
+
+			// Template literal infer (including infer N extends number!)
+			type SplitDash<S extends string> = S extends ` + "`${infer A}-${infer B}`" + ` ? [A, B] : never;
+			const sd: SplitDash<"foo-bar-baz"> = ["foo", "bar-baz"];
+
+			type ExtractNum<S extends string> = S extends ` + "`v${infer N extends number}`" + ` ? N : never;
+			const en: ExtractNum<"v42"> = 42;
+
+			// Tail-recursive conditional types: TrimLeft (>120 spaces!) & SplitAcc!
+			type TrimLeft<S extends string> = S extends ` + "` ${infer R}`" + ` ? TrimLeft<R> : S;
+			type Trimmed120 = TrimLeft<"                                                                                                                        done">;
+			const t120: Trimmed120 = "done";
+
+			type SplitAcc<S extends string, D extends string, Acc extends string[] = []> =
+				S extends ` + "`${infer H}${D}${infer T}`" + `
+					? SplitAcc<T, D, [...Acc, H]>
+					: [...Acc, S];
+			type Parts = SplitAcc<"a/b/c/d", "/">;
+			const parts: Parts = ["a", "b", "c", "d"];
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// Negative tests: non-distributive array rejects mixed vs single, infinite tail recursion hits limit cleanly!
+	{
+		res := _alg_check(`
+			type ToArrayDist<T> = T extends any ? T[] : never;
+			const badMixed: ToArrayDist<string | number> = ["a", 1];
+
+			type Inf<T> = T extends any ? Inf<T> : never;
+			type Boom = Inf<1>;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_COMPLEXITY_LIMIT)
+	}
+}
+
+// =============================================================================
+// 5. Template Literal Types, String Mapping Distribution & Complexity Cap
+// =============================================================================
+
+@(test)
+test_algebra_template_literals_and_cap :: proc(t: ^testing.T) {
+	{
+		res := _alg_check(`
+			// Union cartesian expansion
+			type Grid = ` + "`${\"a\" | \"b\"}_${1 | 2}`" + `;
+			const g1: Grid = "a_1";
+			const g2: Grid = "a_2";
+			const g3: Grid = "b_1";
+			const g4: Grid = "b_2";
+
+			// Capitalize / Uppercase distribution over unions AND template literals
+			type CapTpl = Capitalize<` + "`hello_${string}`" + `>;
+			const ct1: CapTpl = "Hello_world";
+			type UpUnion = Uppercase<"get" | "post">;
+			const uu1: UpUnion = "GET";
+			const uu2: UpUnion = "POST";
+
+			// Template literal assignability
+			type EventName = ` + "`on${string}`" + `;
+			const ev: EventName = "onClick";
+
+			type UserId = ` + "`user_${number}`" + `;
+			const uid: UserId = "user_42";
+			const uidNeg: UserId = "user_-3.5";
+
+			type Flag = ` + "`flag_${boolean}`" + `;
+			const fl1: Flag = "flag_true";
+			const fl2: Flag = "flag_false";
+
+			// Template-to-template assignability
+			declare const numPrefix: ` + "`prefix_${number}`" + `;
+			const strPrefix: ` + "`prefix_${string}`" + ` = numPrefix;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// Negative template literal assignability + cross-product complexity cap (10^6 > 100,000)!
+	{
+		res := _alg_check(`
+			type EventName = ` + "`on${string}`" + `;
+			const badEv: EventName = "bad";
+
+			type UserId = ` + "`user_${number}`" + `;
+			const badUid: UserId = "user_abc";
+
+			type Flag = ` + "`flag_${boolean}`" + `;
+			const badFlag: Flag = "flag_yes";
+
+			type Grid = ` + "`${\"a\" | \"b\"}_${1 | 2}`" + `;
+			const badGrid: Grid = "c_1";
+
+			type CapTpl = Capitalize<` + "`hello_${string}`" + `>;
+			const badCap: CapTpl = "hello_world";
+
+			type D = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9";
+			type TooBig = ` + "`${D}${D}${D}${D}${D}${D}`" + `;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _alg_count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 5)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_COMPLEXITY_LIMIT)
+	}
+}
+
+// =============================================================================
+// 6. Variadic Tuples (Flattening + Leading/Middle/Trailing Rest Assignability)
+// =============================================================================
+
+@(test)
+test_algebra_variadic_tuples :: proc(t: ^testing.T) {
+	{
+		res := _alg_check(`
+			// Spread flattening
+			type Flat = [...[1, 2], 3, ...[4, 5]];
+			const f: Flat = [1, 2, 3, 4, 5];
+
+			type Concat<A extends any[], B extends any[]> = [...A, ...B];
+			const c: Concat<[string, number], [boolean]> = ["hi", 1, true];
+
+			// Leading rest assignability: [number, number, string] -> [...number[], string]
+			type LeadRest = [...number[], string];
+			const lr1: LeadRest = [1, 2, "end"];
+			const lr2: LeadRest = ["onlyEnd"];
+
+			// Middle rest assignability: [boolean, number, number, string] -> [boolean, ...number[], string]
+			type MidRest = [boolean, ...number[], string];
+			const mr1: MidRest = [true, 1, 2, "end"];
+			const mr2: MidRest = [false, "end"];
+
+			// Trailing rest assignability
+			type TrailRest = [string, ...number[]];
+			const tr1: TrailRest = ["head"];
+			const tr2: TrailRest = ["head", 1, 2, 3];
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// Negative variadic tuple tests!
+	{
+		res := _alg_check(`
+			type LeadRest = [...number[], string];
+			const bad1: LeadRest = ["wrong", 42];
+			const bad2: LeadRest = [];
+
+			type MidRest = [boolean, ...number[], string];
+			const bad3: MidRest = [true, "notNum", "end"];
+			const bad4: MidRest = [123, 1, "end"];
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _alg_count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 4)
+	}
+}
+
+// =============================================================================
+// 7. Generic Constraints, Defaults & Lazy Generic Member Instantiation
+// =============================================================================
+
+@(test)
+test_algebra_generic_constraints_defaults_and_lazy_refs :: proc(t: ^testing.T) {
+	{
+		res := _alg_check(`
+			// Dependent constraint <T, K extends keyof T> & default <T, U = T[]>
+			interface PairBox<T, U = T[]> {
+				item: T;
+				list: U;
+			}
+			const pb: PairBox<number> = { item: 1, list: [1, 2, 3] };
+			const pItem: number = pb.item;
+			const pList: number[] = pb.list;
+
+			type PropOf<T, K extends keyof T> = T[K];
+			const age: PropOf<{ name: string; age: number }, "age"> = 30;
+
+			// Lazy member instantiation check on Array<number> & Map<string, number>
+			const nums: number[] = [1, 2, 3];
+			const len: number = nums.length;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+
+		// Verify `nums` (`Array<number>`) stayed LAZILY materialized (only `length` cached, NOT all 50+ methods!).
+		main_meta, found := program.program_file_by_path(res.prog, "/app/main.ts")
+		testing.expect(t, found)
+		if found {
+			f := binder.get_file(&res.prog.pb, main_meta.file_id)
+			nums_atom, a_ok := lookup_pb_atom(res.checker, "nums")
+			testing.expect(t, a_ok)
+			nums_sym := binder.resolve_name(&res.prog.pb, main_meta.file_id, f.program.id, nums_atom)
+			nums_t := get_type_of_symbol(res.checker, nums_sym)
+			h := ct.store_header(&res.checker.store, nums_t)
+			obj := ct.store_object(&res.checker.store, nums_t)
+			testing.expect(t, h != nil && (.Reference in h.object_flags), "expected Type_Reference for number[]")
+			testing.expect(t, h != nil && (.Members_Resolved not_in h.object_flags), "expected lazy Type_Reference (not eagerly materialized)")
+			testing.expect(t, obj != nil && len(obj.props) == 1, "expected only `length` lazily cached on number[]")
+		}
+	}
+
+	// Constraint violations & count mismatches
+	{
+		res := _alg_check(`
+			type PropOf<T, K extends keyof T> = T[K];
+			type BadKey = PropOf<{ a: number }, "missing">;
+
+			interface Box<T, U = T[]> { item: T; list: U }
+			type TooFew = Box;
+			type TooMany = Box<number, number[], string>;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_ARG_CONSTRAINT)
+		testing.expect_value(t, _alg_count_code(&res, diag.DIAG_T_TYPE_ARG_COUNT), 2)
+	}
+}
+
+// =============================================================================
+// 8. 2-Phase Overload Resolution & Discriminated Union Contextual Typing
+// =============================================================================
+
+@(test)
+test_algebra_overloads_and_contextual_unions :: proc(t: ^testing.T) {
+	{
+		res := _alg_check(`
+			interface BaseEv { type: string }
+			interface MouseEv extends BaseEv { clientX: number }
+			interface KeyEv extends BaseEv { keyCode: number }
+
+			// General string overload declared FIRST — specialized literal overloads MUST win!
+			declare function on(ev: string, cb: (e: BaseEv) => void): string;
+			declare function on(ev: "click", cb: (e: MouseEv) => void): number;
+			declare function on(ev: "keydown", cb: (e: KeyEv) => void): boolean;
+
+			const rClick: number = on("click", e => {
+				const x: number = e.clientX;
+			});
+			const rKey: boolean = on("keydown", e => {
+				const k: number = e.keyCode;
+			});
+			const rOther: string = on("custom", e => {
+				const ty: string = e.type;
+			});
+
+			// 2-Phase Subtype vs Assignable: void return relaxation happens in Phase 2!
+			declare function invoke(cb: () => undefined): 1;
+			declare function invoke(cb: () => void): 2;
+			const rVoid: 2 = invoke(() => 42);
+			const rUndef: 1 = invoke(() => undefined);
+
+			// Callback body error rollback across overloads!
+			declare function run(cb: (x: { a: number }) => number): number;
+			declare function run(cb: (x: { b: string }) => string): string;
+			const rStr: string = run(x => x.b);
+			const rNum: number = run(x => x.a);
+
+			// Discriminated union contextual object literal typing (including callback BEFORE discriminant!)
+			type Action =
+				| { kind: "num"; value: number; handle: (x: number) => number }
+				| { kind: "str"; value: string; handle: (s: string) => number };
+
+			const a1: Action = {
+				kind: "str",
+				value: "hello",
+				handle: s => s.length,
+			};
+			const a2: Action = {
+				handle: x => x + 1,
+				kind: "num",
+				value: 10,
+			};
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// Wrong overload -> DIAG_T_NO_OVERLOAD_MATCHES!
+	{
+		res := _alg_check(`
+			declare function parse(x: "json"): object;
+			declare function parse(x: "num"): number;
+			parse("xml");
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_NO_OVERLOAD_MATCHES)
+	}
+}
+
+// =============================================================================
+// 9. Real-World `es5.d.ts` + `es2015.d.ts` Smoke Check
+// =============================================================================
+
+@(test)
+test_algebra_real_es5_es2015_libs_smoke :: proc(t: ^testing.T) {
+	lib_dir, owned, found := _find_ts_lib_dir()
+	if !found {
+		log.info("skipping real es5+es2015 smoke test: references/typescript/src/lib not present")
+		return
+	}
+	defer if owned {
+		delete(lib_dir, context.allocator)
+	}
+
+	libs := [2]string{"es5", "es2015"}
+	cfg := program.default_load_config()
+	cfg.use_builtin_prelude = false
+	cfg.lib_dir = lib_dir
+	cfg.options.lib = libs[:]
+	cfg.options.present += {.Lib}
+
+	res := _alg_check(`
+		interface User {
+			id: number;
+			name: string;
+			email?: string;
+		}
+
+		type UserUpdate = Partial<Omit<User, "id">>;
+
+		function makeUser(id: number, name: string): User {
+			return { id, name };
+		}
+		type Created = ReturnType<typeof makeUser>;
+
+		async function pipeline(users: Created[]): Promise<number[]> {
+			const names: string[] = users.map(u => u.name);
+			const longNames: string[] = names.filter(n => n.length > 2);
+			const lengths: number[] = longNames.map(n => n.length);
+
+			const lookup = new Map<string, UserUpdate>();
+			lookup.set("u1", { name: "Ada" });
+			const maybe: UserUpdate | undefined = lookup.get("u1");
+
+			const resolved: Promise<number> = Promise.resolve(Promise.resolve(lengths.length));
+			declare const nestedP: Promise<Promise<number>>;
+			type Unwrapped = Awaited<typeof nestedP>;
+			const count: Unwrapped = await resolved;
+			const count2: Unwrapped = await nestedP;
+			return [count, count2, maybe ? 1 : 0];
+		}
+	`, cfg)
+	defer check_memory_result_destroy(&res)
+	_alg_expect_ok(t, &res)
+}

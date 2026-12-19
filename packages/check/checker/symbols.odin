@@ -660,12 +660,13 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 			return
 		}
 
-		mapper := ct.MAPPER_ID_NONE
-		if len(tobj.type_params) > 0 && len(args_copy) > 0 {
+		mapper := ct.store_object(&c.store, type_id).mapper
+		if mapper == ct.MAPPER_ID_NONE && len(tobj.type_params) > 0 && len(args_copy) > 0 {
 			tp_copy, _ := make([]ct.Type_Id, len(tobj.type_params), c.heap_alloc)
 			defer delete(tp_copy, c.heap_alloc)
 			copy(tp_copy, tobj.type_params)
 			mapper, _ = ct.make_array_mapper(&c.store, tp_copy, args_copy)
+			ct.store_object(&c.store, type_id).mapper = mapper
 		}
 
 		// Snapshot target's members before instantiating (store arrays may grow!).
@@ -687,6 +688,10 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		copy(idx_snap, tobj.index_infos[:])
 
 		for p in props_snap {
+			// Skip properties already materialized lazily via `get_instantiated_property_of_ref`!
+			if _, already := ct.object_find_prop(ct.store_object(&c.store, type_id), p.name); already {
+				continue
+			}
 			np := p
 			if mapper != ct.MAPPER_ID_NONE {
 				np.type_id = instantiate_type(c, p.type_id, mapper)
@@ -2079,6 +2084,92 @@ get_apparent_type :: proc(c: ^Checker, type_id: ct.Type_Id) -> ct.Type_Id {
 	return type_id
 }
 
+// Lazily instantiate and cache a SINGLE property of a generic `Type_Reference` (e.g. `Array<T>.length`,
+// `Promise<T>.then`, `Map<K, V>.get`) without eagerly materializing all 50+ sibling methods!
+@(require_results)
+get_instantiated_property_of_ref :: proc(
+	c: ^Checker,
+	ref_id: ct.Type_Id,
+	prop_name: str.Atom,
+) -> (ct.Prop_Info, bool) {
+	if c == nil || ref_id == ct.TYPE_NONE || prop_name == str.ATOM_NONE {
+		return {}, false
+	}
+	h := ct.store_header(&c.store, ref_id)
+	if h == nil || h.kind != .Object || (.Reference not_in h.object_flags) {
+		return {}, false
+	}
+	obj := ct.store_object(&c.store, ref_id)
+	if obj == nil {
+		return {}, false
+	}
+
+	// Fast O(1) hit if this property was already lazily materialized on `ref_id`.
+	if cached, hit := ct.object_find_prop(obj, prop_name); hit {
+		return cached^, true
+	}
+	if .Members_Resolved in h.object_flags {
+		return {}, false
+	}
+
+	target := obj.target
+	if target == ct.TYPE_NONE {
+		return {}, false
+	}
+	ensure_object_members_resolved(c, target)
+	tobj := ct.store_object(&c.store, target)
+	if tobj == nil {
+		return {}, false
+	}
+	raw_ptr, found := ct.object_find_prop(tobj, prop_name)
+	if !found {
+		return {}, false
+	}
+	raw_prop := raw_ptr^
+
+	mapper := _get_or_create_ref_mapper(c, ref_id, target)
+	inst_prop := raw_prop
+	if mapper != ct.MAPPER_ID_NONE {
+		inst_prop.type_id = instantiate_type(c, raw_prop.type_id, mapper)
+		if raw_prop.write_type_id != ct.TYPE_NONE {
+			inst_prop.write_type_id = instantiate_type(c, raw_prop.write_type_id, mapper)
+		}
+	}
+	_ = ct.object_add_prop(ct.store_object(&c.store, ref_id), inst_prop, c.store.alloc)
+	return inst_prop, true
+}
+
+@(private = "file", require_results)
+_get_or_create_ref_mapper :: proc(c: ^Checker, ref_id, target: ct.Type_Id) -> ct.Mapper_Id {
+	obj := ct.store_object(&c.store, ref_id)
+	if obj == nil {
+		return ct.MAPPER_ID_NONE
+	}
+	if obj.mapper != ct.MAPPER_ID_NONE {
+		return obj.mapper
+	}
+	tobj := ct.store_object(&c.store, target)
+	if tobj == nil || len(tobj.type_params) == 0 || len(obj.type_args) == 0 {
+		return ct.MAPPER_ID_NONE
+	}
+	tp_copy, e1 := make([]ct.Type_Id, len(tobj.type_params), c.heap_alloc)
+	args_copy, e2 := make([]ct.Type_Id, len(obj.type_args), c.heap_alloc)
+	if e1 != nil || e2 != nil {
+		delete(tp_copy, c.heap_alloc)
+		delete(args_copy, c.heap_alloc)
+		return ct.MAPPER_ID_NONE
+	}
+	defer {
+		delete(tp_copy, c.heap_alloc)
+		delete(args_copy, c.heap_alloc)
+	}
+	copy(tp_copy, tobj.type_params)
+	copy(args_copy, obj.type_args)
+	mapper, _ := ct.make_array_mapper(&c.store, tp_copy, args_copy)
+	ct.store_object(&c.store, ref_id).mapper = mapper
+	return mapper
+}
+
 // Look up property `prop_name` on any type (Object, Union, Intersection, Tuple, Primitive apparent type).
 @(require_results)
 get_property_of_type :: proc(
@@ -2095,9 +2186,50 @@ get_property_of_type :: proc(
 	}
 	kind := h.kind
 	sym := h.symbol
+	obj_flags := h.object_flags
 
 	switch kind {
 	case .Object:
+		// Lazy on-demand property lookup for generic `Type_Reference`s without materializing all members!
+		if (.Reference in obj_flags) && (.Members_Resolved not_in obj_flags) {
+			if p, ok := get_instantiated_property_of_ref(c, type_id, prop_name); ok {
+				return p, true
+			}
+			// Check if target has call/construct signatures for `Function` fallback without materializing `ref_id`.
+			ref_obj := ct.store_object(&c.store, type_id)
+			has_sigs := false
+			if ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
+				ensure_object_members_resolved(c, ref_obj.target)
+				if tobj := ct.store_object(&c.store, ref_obj.target); tobj != nil {
+					has_sigs = len(tobj.call_sigs) > 0 || len(tobj.construct_sigs) > 0
+				}
+			}
+			if has_sigs {
+				_ensure_globals_cached(c)
+				if c.global_function_sym != binder.SYMBOL_ID_NONE && sym != c.global_function_sym {
+					fn_t := get_declared_type_of_symbol(c, c.global_function_sym)
+					if fn_t != type_id {
+						if p, ok := get_property_of_type(c, fn_t, prop_name); ok {
+							return p, true
+						}
+					}
+				}
+			}
+			_ensure_globals_cached(c)
+			if c.global_object_sym != binder.SYMBOL_ID_NONE && sym != c.global_object_sym {
+				obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
+				if obj_t != type_id {
+					ensure_object_members_resolved(c, obj_t)
+					if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+						if p, ok := ct.object_find_prop(base_o, prop_name); ok {
+							return p^, true
+						}
+					}
+				}
+			}
+			return {}, false
+		}
+
 		ensure_object_members_resolved(c, type_id)
 		obj := ct.store_object(&c.store, type_id)
 		if obj != nil {
@@ -2140,11 +2272,7 @@ get_property_of_type :: proc(
 		}
 		is_ro := tup.is_readonly
 		if prop_name == c.atom_length {
-			len_t := ct.TYPE_NUMBER
-			if (.Rest not_in tup.combined_flags) && (.Variadic not_in tup.combined_flags) &&
-				tup.min_length == u32(len(tup.elem_types)) {
-				len_t, _ = ct.make_number_literal(&c.store, f64(len(tup.elem_types)))
-			}
+			len_t := _tuple_length_type(c, type_id)
 			return ct.Prop_Info{
 				name    = c.atom_length,
 				type_id = len_t,
@@ -2152,7 +2280,7 @@ get_property_of_type :: proc(
 			}, true
 		}
 		if idx, ok := strconv.parse_int(atom_str(c, prop_name)); ok && idx >= 0 {
-			if el, is_opt, el_ok := _tuple_elem_type_at_index(c, tup, idx); el_ok {
+			if el, is_opt, el_ok := _tuple_elem_type_at_variadic(c, type_id, idx); el_ok {
 				pf: ct.Prop_Flags
 				if is_ro {
 					pf += {.Readonly}
@@ -2313,6 +2441,22 @@ get_index_value_of_type :: proc(
 			return get_index_value_of_type(c, apparent, key_type)
 		}
 		return ct.TYPE_NONE, false
+	}
+
+	// Lazy index-signature lookup for unmaterialized generic `Type_Reference`s!
+	if (.Reference in h.object_flags) && (.Members_Resolved not_in h.object_flags) {
+		if ref_obj := ct.store_object(&c.store, obj_t); ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
+			target := ref_obj.target
+			ensure_object_members_resolved(c, target)
+			if raw_val, ok := get_index_value_of_type(c, target, key_type); ok {
+				mapper := _get_or_create_ref_mapper(c, obj_t, target)
+				if mapper != ct.MAPPER_ID_NONE {
+					return instantiate_type(c, raw_val, mapper), true
+				}
+				return raw_val, true
+			}
+			return ct.TYPE_NONE, false
+		}
 	}
 
 	ensure_object_members_resolved(c, obj_t)

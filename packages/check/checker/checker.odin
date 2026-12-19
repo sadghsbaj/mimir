@@ -42,9 +42,10 @@ Checker :: struct {
 	interner:      str.Interner,
 	pb_atom_count: u32,
 
-	store:     ct.Type_Store,
-	relations: ct.Relation_Caches,
-	relater:   Relater_State,
+	store:      ct.Type_Store,
+	relations:  ct.Relation_Caches,
+	relater:    Relater_State,
+	flow_state: Flow_State,
 
 	prog:  ^program.Program,
 	pb:    ^binder.Program_Binder,
@@ -195,6 +196,7 @@ checker_init :: proc(
 	}
 	ct.relation_caches_init(&c.relations, a_alloc)
 	_relater_state_init(&c.relater, allocator)
+	_flow_state_init(&c.flow_state, allocator)
 
 	// Allocate flat direct-indexed caches.
 	file_count := len(c.pb.files)
@@ -278,6 +280,7 @@ checker_destroy :: proc(c: ^Checker) {
 	if c == nil {
 		return
 	}
+	_flow_state_destroy(&c.flow_state)
 	_relater_state_destroy(&c.relater)
 	delete(c.resolution_stack)
 	str.interner_destroy(&c.interner)

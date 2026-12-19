@@ -501,6 +501,11 @@ _check_function_declaration :: proc(
 	}
 
 	explicit_ret := get_type_from_type_annotation(c, file_id, fn.return_type)
+	if fn.return_type != nil {
+		if tp, is_pred := fn.return_type.type_annotation.(^ast.Ts_Type_Predicate); is_pred && tp != nil && tp.asserts {
+			explicit_ret = ct.TYPE_VOID
+		}
+	}
 	if fn.body == nil {
 		return
 	}
@@ -602,7 +607,7 @@ _check_missing_return :: proc(
 	if _return_allows_void(c, eff_ret) {
 		return
 	}
-	if !_stmt_list_terminates(stmts) {
+	if !stmt_list_terminates_with_flow(c, file_id, stmts) {
 		emit_diag(
 			c,
 			file_id,
@@ -633,61 +638,6 @@ _return_allows_void :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
 				}
 			}
 		}
-	}
-	return false
-}
-
-@(private = "file", require_results)
-_stmt_list_terminates :: proc(stmts: []ast.Stmt) -> bool {
-	for s in stmts {
-		if _stmt_terminates(s) {
-			return true
-		}
-	}
-	return false
-}
-
-@(private = "file", require_results)
-_stmt_terminates :: proc(stmt: ast.Stmt) -> bool {
-	if stmt == nil {
-		return false
-	}
-	#partial switch s in stmt {
-	case ^ast.Return_Stmt, ^ast.Throw_Stmt:
-		return true
-	case ^ast.Block_Stmt:
-		return s != nil && _stmt_list_terminates(s.body)
-	case ^ast.If_Stmt:
-		return s != nil && s.alternate != nil && _stmt_terminates(s.consequent) && _stmt_terminates(s.alternate)
-	case ^ast.Switch_Stmt:
-		if s == nil {
-			return false
-		}
-		has_default := false
-		for cs in s.cases {
-			if cs == nil {
-				continue
-			}
-			if cs.test == nil {
-				has_default = true
-			}
-			if len(cs.consequent) > 0 && !_stmt_list_terminates(cs.consequent) {
-				return false
-			}
-		}
-		return has_default && len(s.cases) > 0
-	case ^ast.Try_Stmt:
-		if s == nil {
-			return false
-		}
-		if s.finalizer != nil && _stmt_list_terminates(s.finalizer.body) {
-			return true
-		}
-		try_term := s.block != nil && _stmt_list_terminates(s.block.body)
-		catch_term := s.handler == nil || (s.handler.body != nil && _stmt_list_terminates(s.handler.body.body))
-		return try_term && catch_term
-	case ^ast.Labeled_Stmt:
-		return s != nil && _stmt_terminates(s.body)
 	}
 	return false
 }
@@ -830,6 +780,9 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 			c.cur_this_type = inst_t
 		}
 	}
+
+	// 4. Verify `strictPropertyInitialization` on uninitialized instance fields.
+	check_class_property_initialization(c, file_id, cls)
 }
 
 @(private = "file", require_results)
@@ -965,7 +918,7 @@ _check_assign_target_stmt :: proc(c: ^Checker, file_id: binder.File_Id, target: 
 	#partial switch t in target {
 	case ^ast.Ident_Ref:
 		if t != nil {
-			lhs_t := check_expr(c, file_id, t)
+			lhs_t := _check_ident_ref(c, file_id, t, false)
 			_ = check_type_assignable_to(c, val_t, lhs_t, file_id, t.span)
 			return lhs_t
 		}

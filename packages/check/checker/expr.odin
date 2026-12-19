@@ -43,7 +43,9 @@ check_expr :: proc(
 	if res == ct.TYPE_NONE {
 		res = ct.TYPE_ANY
 	}
-	_cache_node_type(c, file_id, id, res)
+	if c.flow_state.eval_depth == 0 {
+		_cache_node_type(c, file_id, id, res)
+	}
 	return res
 }
 
@@ -126,7 +128,7 @@ _check_expr_inner :: proc(
 
 	case ^ast.This_Expr:
 		if c.cur_this_type != ct.TYPE_NONE {
-			return c.cur_this_type
+			return get_flow_type_of_this(c, file_id, e, c.cur_this_type)
 		}
 		return ct.TYPE_ANY
 
@@ -302,11 +304,12 @@ _check_expr_inner :: proc(
 // Identifiers, Template Literals & Super
 // =============================================================================
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _check_ident_ref :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	ref: ^ast.Ident_Ref,
+	narrow: bool = true,
 ) -> ct.Type_Id {
 	if ref == nil {
 		return ct.TYPE_ERROR
@@ -357,7 +360,11 @@ _check_ident_ref :: proc(
 		}
 	}
 
-	return get_type_of_symbol(c, sym_id)
+	declared_t := get_type_of_symbol(c, sym_id)
+	if narrow && !c.flow_state.in_typeof {
+		return get_flow_type_of_reference(c, file_id, ref.id, sym_id, declared_t)
+	}
+	return declared_t
 }
 
 @(private = "file", require_results)
@@ -493,6 +500,8 @@ _check_object_expr :: proc(
 	}
 	reg_id, _ := ct.make_object_type(&c.store, {.Anonymous, .Object_Literal, .Members_Resolved, .Base_Types_Resolved})
 
+	effective_ctx := narrow_contextual_object_type(c, file_id, e, contextual)
+
 	has_spread := false
 
 	for prop_kind in e.properties {
@@ -502,7 +511,7 @@ _check_object_expr :: proc(
 				continue
 			}
 			key_atom, key_ok := _property_key_atom(c, file_id, pk.key, .Computed in pk.flags)
-			prop_ctx := _get_contextual_property_type(c, contextual, key_atom) if key_ok else ct.TYPE_NONE
+			prop_ctx := _get_contextual_property_type(c, effective_ctx, key_atom) if key_ok else ct.TYPE_NONE
 			val_t := check_expr(c, file_id, pk.value, prop_ctx)
 			if c.in_const_context {
 				val_t = ct.get_regular_type(&c.store, val_t)
@@ -532,7 +541,7 @@ _check_object_expr :: proc(
 				continue
 			}
 			key_atom, key_ok := _property_key_atom(c, file_id, pk.key, .Computed in pk.flags)
-			prop_ctx := _get_contextual_property_type(c, contextual, key_atom) if key_ok else ct.TYPE_NONE
+			prop_ctx := _get_contextual_property_type(c, effective_ctx, key_atom) if key_ok else ct.TYPE_NONE
 
 			if pk.kind == .Get {
 				ret_t := get_type_from_type_annotation(c, file_id, pk.value.return_type)
@@ -867,6 +876,8 @@ _check_static_member :: proc(
 	res_t := _lookup_property_access(c, file_id, e.property.span, effective_obj, prop_atom, e.property.name, false)
 	if became_opt && c.opts.strict_null_checks {
 		res_t, _ = ct.make_union2(&c.store, res_t, ct.TYPE_UNDEFINED)
+	} else if res_t != ct.TYPE_ERROR && res_t != ct.TYPE_ANY {
+		res_t = get_flow_type_of_member(c, file_id, e, res_t)
 	}
 	return res_t
 }
@@ -897,6 +908,8 @@ _check_private_field :: proc(
 	res_t := _lookup_property_access(c, file_id, e.field.span, effective_obj, prop_atom, priv_name, true)
 	if became_opt && c.opts.strict_null_checks {
 		res_t, _ = ct.make_union2(&c.store, res_t, ct.TYPE_UNDEFINED)
+	} else if res_t != ct.TYPE_ERROR && res_t != ct.TYPE_ANY {
+		res_t = get_flow_type_of_member(c, file_id, e, res_t)
 	}
 	return res_t
 }
@@ -926,6 +939,8 @@ _check_computed_member :: proc(
 	res_t := _lookup_element_access(c, file_id, e.span, effective_obj, idx_t)
 	if became_opt && c.opts.strict_null_checks {
 		res_t, _ = ct.make_union2(&c.store, res_t, ct.TYPE_UNDEFINED)
+	} else if res_t != ct.TYPE_ERROR && res_t != ct.TYPE_ANY {
+		res_t = get_flow_type_of_member(c, file_id, e, res_t)
 	}
 	return res_t
 }
@@ -1259,337 +1274,10 @@ _resolve_call_against_signatures :: proc(
 	args: []ast.Argument,
 	is_construct: bool,
 ) -> ct.Type_Id {
-	if len(sigs) == 1 {
-		ret, _ := _check_single_signature_call(c, file_id, call_span, sigs[0], ta_node, args, is_construct, true)
-		return ret
-	}
-
-	// Overload resolution: try each signature speculatively using diag.bag_rewind.
-	checkpoint := len(c.diags.items) if c.diags != nil else 0
-	for sid in sigs {
-		ret, matched := _check_single_signature_call(c, file_id, call_span, sid, ta_node, args, is_construct, false)
-		if matched {
-			// Commit diagnostics (should be 0) and return matched signature's return type!
-			return ret
-		}
-		if c.diags != nil {
-			diag.bag_rewind(c.diags, checkpoint)
-		}
-	}
-
-	// No overload matched: still check all arguments once so inner errors are visible, then emit NO_OVERLOAD_MATCHES.
-	for arg in args {
-		_check_argument_expr(c, file_id, arg, ct.TYPE_NONE)
-	}
-	emit_diag(c, file_id, call_span, diag.DIAG_T_NO_OVERLOAD_MATCHES, "no_overload_matches")
-	if sig := ct.store_signature(&c.store, sigs[0]); sig != nil {
-		return sig.return_type
-	}
-	return ct.TYPE_ERROR
+	return resolve_call_overloads(c, file_id, call_span, sigs, ta_node, args, is_construct)
 }
 
-@(private = "file", require_results)
-_check_single_signature_call :: proc(
-	c: ^Checker,
-	file_id: binder.File_Id,
-	call_span: sp.Span,
-	sig_id_in: ct.Sig_Id,
-	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
-	args: []ast.Argument,
-	is_construct: bool,
-	report: bool,
-) -> (ret_type: ct.Type_Id, ok: bool) {
-	sig_ptr := ct.store_signature(&c.store, sig_id_in)
-	if sig_ptr == nil {
-		return ct.TYPE_ERROR, false
-	}
-	sig_id := sig_id_in
-	sig := sig_ptr^
-
-	// 1. Handle explicit or inferred type arguments on generic signatures.
-	if len(sig.type_params) > 0 {
-		tparams, _ := make([]ct.Type_Id, len(sig.type_params), c.heap_alloc)
-		defer delete(tparams, c.heap_alloc)
-		copy(tparams, sig.type_params)
-
-		if ta_node != nil && len(ta_node.params) > 0 {
-			targs, ta_ok := _resolve_and_check_type_args(c, file_id, call_span, tparams, ta_node)
-			defer delete(targs, c.heap_alloc)
-			if !ta_ok {
-				if !report {
-					return ct.TYPE_ERROR, false
-				}
-			} else {
-				mapper, _ := ct.make_array_mapper(&c.store, tparams, targs)
-				sig_id = instantiate_signature(c, sig_id_in, mapper, true)
-				sig = ct.store_signature(&c.store, sig_id)^
-			}
-		} else {
-			// Lightweight 1-pass inference from positional argument types (Phase 4 upgrades to full 2-pass!).
-			inferred, inf_ok := _infer_generic_call_type_args(c, file_id, tparams, &sig, args)
-			defer delete(inferred, c.heap_alloc)
-			if inf_ok {
-				mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
-				sig_id = instantiate_signature(c, sig_id_in, mapper, true)
-				sig = ct.store_signature(&c.store, sig_id)^
-			}
-		}
-	} else if ta_node != nil && len(ta_node.params) > 0 {
-		if report {
-			emit_diag(c, file_id, call_span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic", "0 type arguments", "")
-		}
-		return sig.return_type, false
-	}
-
-	// 2. Check argument count (accounting for spread arguments).
-	has_spread := false
-	for a in args {
-		if _, is_sp := a.(^ast.Spread_Element); is_sp {
-			has_spread = true
-			break
-		}
-	}
-	arg_count := len(args)
-	max_args := len(sig.params)
-	if !has_spread {
-		if arg_count < int(sig.min_arg_count) || (!sig.has_rest && arg_count > max_args) {
-			if report {
-				for arg in args {
-					_check_argument_expr(c, file_id, arg, ct.TYPE_NONE)
-				}
-				emit_diag(c, file_id, call_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
-			}
-			return sig.return_type, false
-		}
-	}
-
-	// 3. Check each argument with contextual parameter type!
-	all_ok := true
-	param_idx := 0
-	for arg in args {
-		param_t, has_param := _sig_param_type_at(c, &sig, param_idx)
-		if !has_param {
-			param_t = ct.TYPE_NONE
-		}
-		switch a in arg {
-		case ^ast.Spread_Element:
-			if a != nil {
-				st := check_expr(c, file_id, a.argument)
-				if arr_el, _, is_arr := get_array_element_type(c, st); is_arr && has_param {
-					if !is_type_assignable_to(c, arr_el, param_t) {
-						all_ok = false
-						if report {
-							_ = check_type_assignable_to(c, arr_el, param_t, file_id, a.span, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
-						}
-					}
-				}
-			}
-		case ast.Expr:
-			at := check_expr(c, file_id, a, param_t)
-			if has_param {
-				if report {
-					if !check_type_assignable_to(c, at, param_t, file_id, ast.expr_span(a), diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
-						all_ok = false
-					}
-				} else if !is_type_assignable_to(c, at, param_t) {
-					all_ok = false
-				}
-			}
-			param_idx += 1
-		}
-	}
-
-	ret_t := sig.return_type
-	// For `new Foo<T>(...)` on a generic class where construct signature returned uninstantiated instance `Foo`,
-	// wrap with inferred/explicit type arguments into `Foo<T>`.
-	if is_construct && len(sig_ptr.type_params) > 0 && ct.store_kind(&c.store, ret_t) == .Object {
-		rh := ct.store_header(&c.store, ret_t)
-		if rh != nil && (.Class in rh.object_flags) && (.Reference not_in rh.object_flags) {
-			ro := ct.store_object(&c.store, ret_t)
-			if ro != nil && len(ro.type_params) > 0 && sig.mapper != ct.MAPPER_ID_NONE {
-				inst_args, _ := make([]ct.Type_Id, len(ro.type_params), c.heap_alloc)
-				defer delete(inst_args, c.heap_alloc)
-				for tp, i in ro.type_params {
-					inst_args[i] = instantiate_type(c, tp, sig.mapper)
-				}
-				ret_t, _ = ct.make_type_reference(&c.store, ret_t, inst_args)
-			}
-		}
-	}
-
-	return ret_t, all_ok
-}
-
-@(private = "file", require_results)
-_infer_generic_call_type_args :: proc(
-	c: ^Checker,
-	file_id: binder.File_Id,
-	tparams: []ct.Type_Id,
-	sig: ^ct.Signature,
-	args: []ast.Argument,
-) -> ([]ct.Type_Id, bool) {
-	inferred, err := make([]ct.Type_Id, len(tparams), c.heap_alloc)
-	if err != nil {
-		return nil, false
-	}
-
-	// Pass 1: infer from non-callback arguments.
-	for arg, i in args {
-		expr, is_expr := arg.(ast.Expr)
-		if !is_expr || expr == nil {
-			continue
-		}
-		// Skip unannotated arrow/function expressions in pass 1 (they need contextual types first).
-		if _is_context_sensitive_fn(expr) {
-			continue
-		}
-		pt, has_p := _sig_param_type_at(c, sig, i)
-		if !has_p {
-			continue
-		}
-		at := check_expr(c, file_id, expr)
-		at_w := widen_fresh_type(c, at)
-		_collect_type_inference(c, tparams, inferred, at_w, pt, 0)
-	}
-
-	// Pass 2: infer from context-sensitive callbacks using already-inferred params!
-	partial_args, _ := make([]ct.Type_Id, len(tparams), c.heap_alloc)
-	defer delete(partial_args, c.heap_alloc)
-	for tp, i in tparams {
-		partial_args[i] = inferred[i] if inferred[i] != ct.TYPE_NONE else tp
-	}
-	partial_mapper, _ := ct.make_array_mapper(&c.store, tparams, partial_args)
-
-	for arg, i in args {
-		expr, is_expr := arg.(ast.Expr)
-		if !is_expr || expr == nil || !_is_context_sensitive_fn(expr) {
-			continue
-		}
-		pt, has_p := _sig_param_type_at(c, sig, i)
-		if !has_p {
-			continue
-		}
-		ctx_pt := instantiate_type(c, pt, partial_mapper)
-		at := check_expr(c, file_id, expr, ctx_pt)
-		_collect_type_inference(c, tparams, inferred, at, pt, 0)
-	}
-
-	// Fill unresolved type params with their default or constraint or unknown.
-	for tp, i in tparams {
-		if inferred[i] == ct.TYPE_NONE {
-			tpd := ct.store_type_param(&c.store, tp)
-			if tpd != nil && tpd.default_type != ct.TYPE_NONE {
-				inferred[i] = tpd.default_type
-			} else if con := get_type_param_constraint(c, tp); con != ct.TYPE_NONE {
-				inferred[i] = con
-			} else {
-				inferred[i] = ct.TYPE_UNKNOWN
-			}
-		}
-	}
-	return inferred, true
-}
-
-@(private = "file", require_results)
-_is_context_sensitive_fn :: proc "contextless" (expr: ast.Expr) -> bool {
-	#partial switch e in expr {
-	case ^ast.Arrow_Function_Expr:
-		if e != nil && e.params != nil {
-			for p in e.params.items {
-				if p != nil && p.type_annotation == nil {
-					return true
-				}
-			}
-		}
-		return e != nil && e.return_type == nil
-	case ^ast.Function_Node:
-		if e != nil && e.params != nil {
-			for p in e.params.items {
-				if p != nil && p.type_annotation == nil {
-					return true
-				}
-			}
-		}
-		return e != nil && e.return_type == nil
-	}
-	return false
-}
-
-@(private = "file")
-_collect_type_inference :: proc(
-	c: ^Checker,
-	tparams: []ct.Type_Id,
-	inferred: []ct.Type_Id,
-	source, target: ct.Type_Id,
-	depth: int,
-) {
-	if depth >= 8 || source == ct.TYPE_NONE || target == ct.TYPE_NONE {
-		return
-	}
-	// Direct match on type parameter T.
-	for tp, i in tparams {
-		if target == tp {
-			if inferred[i] == ct.TYPE_NONE {
-				inferred[i] = source
-			} else if inferred[i] != source {
-				inferred[i], _ = ct.make_union2(&c.store, inferred[i], source)
-			}
-			return
-		}
-	}
-
-	// Array<S> vs Array<T>.
-	s_el, _, s_arr := get_array_element_type(c, source)
-	t_el, _, t_arr := get_array_element_type(c, target)
-	if s_arr && t_arr {
-		_collect_type_inference(c, tparams, inferred, s_el, t_el, depth + 1)
-		return
-	}
-	if ct.store_kind(&c.store, source) == .Tuple && t_arr {
-		_collect_type_inference(c, tparams, inferred, _tuple_element_union(c, source), t_el, depth + 1)
-		return
-	}
-
-	// Generic reference Foo<S> vs Foo<T>.
-	sh := ct.store_header(&c.store, source)
-	th := ct.store_header(&c.store, target)
-	if sh == nil || th == nil {
-		return
-	}
-	if sh.kind == .Object && th.kind == .Object {
-		sobj := ct.store_object(&c.store, source)
-		tobj := ct.store_object(&c.store, target)
-		if sobj != nil && tobj != nil {
-			if len(sobj.type_args) > 0 && len(sobj.type_args) == len(tobj.type_args) &&
-				sobj.target != ct.TYPE_NONE && sobj.target == tobj.target {
-				for i in 0 ..< len(sobj.type_args) {
-					_collect_type_inference(c, tparams, inferred, sobj.type_args[i], tobj.type_args[i], depth + 1)
-				}
-				return
-			}
-			// Function return type inference (`() => R` matching callback).
-			if len(sobj.call_sigs) > 0 && len(tobj.call_sigs) > 0 {
-				ssig := ct.store_signature(&c.store, sobj.call_sigs[0])
-				tsig := ct.store_signature(&c.store, tobj.call_sigs[0])
-				if ssig != nil && tsig != nil {
-					_collect_type_inference(c, tparams, inferred, ssig.return_type, tsig.return_type, depth + 1)
-				}
-			}
-			// Object property inference.
-			ensure_object_members_resolved(c, source)
-			ensure_object_members_resolved(c, target)
-			t_prop_count := len(ct.store_object(&c.store, target).props)
-			for i in 0 ..< t_prop_count {
-				tp_prop := ct.store_object(&c.store, target).props[i]
-				if sp_prop, ok := ct.object_find_prop(ct.store_object(&c.store, source), tp_prop.name); ok {
-					_collect_type_inference(c, tparams, inferred, sp_prop.type_id, tp_prop.type_id, depth + 1)
-				}
-			}
-		}
-	}
-}
-
-@(private = "file")
+@(private = "package")
 _check_argument_expr :: proc(c: ^Checker, file_id: binder.File_Id, arg: ast.Argument, ctx: ct.Type_Id) {
 	switch a in arg {
 	case ^ast.Spread_Element:
@@ -1661,7 +1349,19 @@ _check_unary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Unary_Ex
 	if e == nil {
 		return ct.TYPE_ERROR
 	}
-	arg_t := check_expr(c, file_id, e.argument)
+	arg_t: ct.Type_Id
+	if e.op == .Typeof {
+		if _, is_ident := ast.expr_without_parens(e.argument).(^ast.Ident_Ref); is_ident {
+			save_typeof := c.flow_state.in_typeof
+			c.flow_state.in_typeof = true
+			arg_t = check_expr(c, file_id, e.argument)
+			c.flow_state.in_typeof = save_typeof
+		} else {
+			arg_t = check_expr(c, file_id, e.argument)
+		}
+	} else {
+		arg_t = check_expr(c, file_id, e.argument)
+	}
 	switch e.op {
 	case .Logical_Not:
 		return ct.TYPE_BOOLEAN
@@ -1911,8 +1611,10 @@ _check_assignment_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Ass
 	if e == nil {
 		return ct.TYPE_ERROR
 	}
-	lhs_t := _check_assign_target(c, file_id, e.left)
-	rhs_ctx := lhs_t if e.op == .Assign else ct.TYPE_NONE
+	is_write_only := e.op == .Assign
+	is_logical_assign := syntax.assignment_op_is_logical(e.op)
+	lhs_t := _check_assign_target(c, file_id, e.left, is_write_only || is_logical_assign)
+	rhs_ctx := lhs_t if (e.op == .Assign || is_logical_assign) else ct.TYPE_NONE
 	rhs_t := check_expr(c, file_id, e.right, rhs_ctx)
 
 	if e.op == .Assign {
@@ -1952,12 +1654,12 @@ _check_assignment_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Ass
 }
 
 @(private = "file", require_results)
-_check_assign_target :: proc(c: ^Checker, file_id: binder.File_Id, target: ast.Assign_Target) -> ct.Type_Id {
+_check_assign_target :: proc(c: ^Checker, file_id: binder.File_Id, target: ast.Assign_Target, is_write_only: bool) -> ct.Type_Id {
 	switch t in target {
 	case ^ast.Invalid_Expr:
 		return ct.TYPE_ERROR
 	case ^ast.Ident_Ref:
-		return _check_assign_ident_ref(c, file_id, t)
+		return _check_assign_ident_ref(c, file_id, t, is_write_only)
 	case ^ast.Static_Member_Expr:
 		return _check_assign_static_member(c, file_id, t)
 	case ^ast.Computed_Member_Expr:
@@ -1984,7 +1686,7 @@ _check_simple_assign_target :: proc(c: ^Checker, file_id: binder.File_Id, target
 	case ^ast.Invalid_Expr:
 		return ct.TYPE_ERROR
 	case ^ast.Ident_Ref:
-		return _check_assign_ident_ref(c, file_id, t)
+		return _check_assign_ident_ref(c, file_id, t, false)
 	case ^ast.Static_Member_Expr:
 		return _check_assign_static_member(c, file_id, t)
 	case ^ast.Computed_Member_Expr:
@@ -2004,8 +1706,8 @@ _check_simple_assign_target :: proc(c: ^Checker, file_id: binder.File_Id, target
 }
 
 @(private = "file", require_results)
-_check_assign_ident_ref :: proc(c: ^Checker, file_id: binder.File_Id, ref: ^ast.Ident_Ref) -> ct.Type_Id {
-	t := _check_ident_ref(c, file_id, ref)
+_check_assign_ident_ref :: proc(c: ^Checker, file_id: binder.File_Id, ref: ^ast.Ident_Ref, is_write_only: bool) -> ct.Type_Id {
+	t := _check_ident_ref(c, file_id, ref, !is_write_only)
 	if ref == nil {
 		return t
 	}
@@ -2319,6 +2021,31 @@ _build_and_check_fn_like :: proc(
 	}
 
 	explicit_ret := get_type_from_type_annotation(c, file_id, return_type_ann)
+	pred: ct.Type_Predicate_Info
+	if return_type_ann != nil {
+		if tp, is_pred := return_type_ann.type_annotation.(^ast.Ts_Type_Predicate); is_pred && tp != nil {
+			explicit_ret = ct.TYPE_VOID if tp.asserts else ct.TYPE_BOOLEAN
+			pred.param_index = -1
+			if tp.type_annotation != nil {
+				pred.type_id = get_type_from_type_annotation(c, file_id, tp.type_annotation)
+			}
+			switch pn in tp.parameter_name {
+			case ^ast.Ts_This_Type:
+				pred.kind = .Asserts_This if tp.asserts else .This
+			case ^ast.Ident_Name:
+				pred.kind = .Asserts_Identifier if tp.asserts else .Identifier
+				if pn != nil {
+					pred.param_name = intern_str(c, pn.name)
+					for p, idx in params_buf {
+						if p.name == pred.param_name {
+							pred.param_index = i32(idx)
+							break
+						}
+					}
+				}
+			}
+		}
+	}
 	ctx_ret := ctx_sig.return_type if has_ctx_sig else ct.TYPE_NONE
 	expected_ret := explicit_ret
 	if expected_ret == ct.TYPE_NONE && ctx_ret != ct.TYPE_NONE && ctx_ret != ct.TYPE_VOID {
@@ -2396,6 +2123,7 @@ _build_and_check_fn_like :: proc(
 		type_params   = tparams,
 		params        = params_buf[:],
 		decl          = binder.Node_Ref{file = file_id, node = decl_node},
+		predicate     = pred,
 		this_param    = this_t,
 		return_type   = actual_ret,
 		min_arg_count = min_args,

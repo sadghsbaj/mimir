@@ -1,7 +1,6 @@
 #+vet explicit-allocators
 package checker
 
-import "core:strconv"
 import "core:strings"
 import "mimir:arena"
 import "mimir:ast"
@@ -401,8 +400,7 @@ _type_from_tuple_type :: proc(
 	}
 
 	names_arg := elem_names if has_names else nil
-	t, _ := ct.make_tuple_type(&c.store, elem_types, elem_flags, names_arg, is_readonly)
-	return t
+	return eval_tuple_type(c, elem_types, elem_flags, names_arg, is_readonly)
 }
 
 @(private = "file", require_results)
@@ -967,6 +965,9 @@ _resolve_and_check_type_args :: proc(
 		if tp == nil || tp.constraint == ct.TYPE_NONE {
 			continue
 		}
+		if args[i] == ct.TYPE_ERROR || args[i] == ct.TYPE_ANY {
+			continue
+		}
 		inst_constraint := instantiate_type(c, tp.constraint, mapper)
 		if !is_type_assignable_to(c, args[i], inst_constraint) {
 			arg_span := ast.ts_type_span(ta_node.params[i])
@@ -1006,7 +1007,7 @@ _instantiate_type_alias_ref :: proc(
 	}
 
 	// Guard against runaway recursive generic alias expansion.
-	if c.instantiation_depth >= MAX_INSTANTIATION_DEPTH {
+	if c.instantiation_depth >= INSTANTIATION_DEPTH_LIMIT {
 		emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_COMPLEXITY_LIMIT, "instantiation_depth_limit")
 		return ct.TYPE_ERROR
 	}
@@ -1062,72 +1063,7 @@ _eval_string_mapping :: proc(
 	kind: ct.String_Mapping_Kind,
 	target: ct.Type_Id,
 ) -> ct.Type_Id {
-	h := ct.store_header(&c.store, target)
-	if h == nil {
-		return ct.TYPE_STRING
-	}
-	if h.kind == .Union {
-		u := ct.store_union(&c.store, target)
-		if u == nil || len(u.types) == 0 {
-			return ct.TYPE_NEVER
-		}
-		mapped, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(mapped, c.heap_alloc)
-		for m, i in u.types {
-			mapped[i] = _eval_string_mapping(c, kind, m)
-		}
-		res, _ := ct.make_union(&c.store, mapped)
-		return res
-	}
-	if h.kind == .Literal {
-		lit := ct.store_literal(&c.store, target)
-		if lit != nil && lit.kind == .String {
-			transformed := _transform_string(c, kind, lit.raw_text)
-			atom := intern_str(c, transformed)
-			res, _ := ct.make_string_literal(&c.store, atom, transformed)
-			return res
-		}
-	}
-	if (h.flags & ct.Type_Flags{.Any, .Never, .Error_Flag}) != {} {
-		return target
-	}
-	res, _ := ct.make_string_mapping_type(&c.store, kind, target)
-	return res
-}
-
-@(private = "file", require_results)
-_transform_string :: proc(c: ^Checker, kind: ct.String_Mapping_Kind, s: string) -> string {
-	if len(s) == 0 {
-		return s
-	}
-	buf, err := make([]u8, len(s), arena.allocator(&c.arena))
-	if err != nil {
-		return s
-	}
-	copy(buf, s)
-	switch kind {
-	case .Uppercase:
-		for i in 0 ..< len(buf) {
-			if buf[i] >= 'a' && buf[i] <= 'z' {
-				buf[i] -= 'a' - 'A'
-			}
-		}
-	case .Lowercase:
-		for i in 0 ..< len(buf) {
-			if buf[i] >= 'A' && buf[i] <= 'Z' {
-				buf[i] += 'a' - 'A'
-			}
-		}
-	case .Capitalize:
-		if buf[0] >= 'a' && buf[0] <= 'z' {
-			buf[0] -= 'a' - 'A'
-		}
-	case .Uncapitalize:
-		if buf[0] >= 'A' && buf[0] <= 'Z' {
-			buf[0] += 'a' - 'A'
-		}
-	}
-	return string(buf)
+	return eval_string_mapping_type(c, kind, target)
 }
 
 @(private = "package", require_results)
@@ -1315,203 +1251,13 @@ _type_from_type_operator :: proc(
 // Evaluate `keyof T` concretely when possible, or return a deferred `Index` type.
 @(require_results)
 get_index_type_of :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id {
-	h := ct.store_header(&c.store, target)
-	if h == nil {
-		return ct.TYPE_NEVER
-	}
-	if .Any in h.flags {
-		parts := [3]ct.Type_Id{ct.TYPE_STRING, ct.TYPE_NUMBER, ct.TYPE_ES_SYMBOL}
-		u, _ := ct.make_union(&c.store, parts[:])
-		return u
-	}
-	if .Never in h.flags || .Unknown in h.flags || .Void in h.flags || .Null in h.flags || .Undefined in h.flags {
-		return ct.TYPE_NEVER
-	}
-	if (h.flags & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
-		idx, _ := ct.make_index_type(&c.store, target)
-		return idx
-	}
-	if h.kind == .Mapped {
-		resolved := resolve_mapped_type(c, target)
-		if resolved != target && resolved != ct.TYPE_NONE {
-			return get_index_type_of(c, resolved)
-		}
-		idx, _ := ct.make_index_type(&c.store, target)
-		return idx
-	}
-	if h.kind == .Object {
-		ensure_object_members_resolved(c, target)
-		obj := ct.store_object(&c.store, target)
-		if obj == nil {
-			return ct.TYPE_NEVER
-		}
-		keys, _ := make([dynamic]ct.Type_Id, 0, len(obj.props) + len(obj.index_infos), c.heap_alloc)
-		defer delete(keys)
-		for p in obj.props {
-			if (.Private in p.flags) || (.Protected in p.flags) {
-				continue
-			}
-			kstr := atom_str(c, p.name)
-			lit, _ := ct.make_string_literal(&c.store, p.name, kstr)
-			_, _ = append(&keys, lit)
-		}
-		for idx_info in obj.index_infos {
-			if idx_info.key_type == ct.TYPE_STRING {
-				_, _ = append(&keys, ct.TYPE_STRING)
-				_, _ = append(&keys, ct.TYPE_NUMBER)
-			} else {
-				_, _ = append(&keys, idx_info.key_type)
-			}
-		}
-		u, _ := ct.make_union(&c.store, keys[:])
-		return u
-	}
-	if h.kind == .Intersection {
-		inter := ct.store_intersection(&c.store, target)
-		if inter == nil {
-			return ct.TYPE_NEVER
-		}
-		keys, _ := make([dynamic]ct.Type_Id, 0, len(inter.types) * 2, c.heap_alloc)
-		defer delete(keys)
-		for m in inter.types {
-			_, _ = append(&keys, get_index_type_of(c, m))
-		}
-		u, _ := ct.make_union(&c.store, keys[:])
-		return u
-	}
-	if h.kind == .Union {
-		// keyof (A | B) = (keyof A) & (keyof B).
-		u := ct.store_union(&c.store, target)
-		if u == nil || len(u.types) == 0 {
-			return ct.TYPE_NEVER
-		}
-		parts, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(parts, c.heap_alloc)
-		for m, i in u.types {
-			parts[i] = get_index_type_of(c, m)
-		}
-		inter, _ := ct.make_intersection(&c.store, parts)
-		return inter
-	}
-	idx, _ := ct.make_index_type(&c.store, target)
-	return idx
+	return eval_keyof_type(c, target)
 }
 
 // Evaluate `T[K]` concretely when possible, or return a deferred `Indexed_Access` type.
 @(require_results)
 get_indexed_access_type :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> ct.Type_Id {
-	if obj_t == ct.TYPE_ERROR || idx_t == ct.TYPE_ERROR {
-		return ct.TYPE_ERROR
-	}
-	if obj_t == ct.TYPE_ANY {
-		return ct.TYPE_ANY
-	}
-	if obj_t == ct.TYPE_NEVER || idx_t == ct.TYPE_NEVER {
-		return ct.TYPE_NEVER
-	}
-
-	// Distribute over union index types: T[K1 | K2] => T[K1] | T[K2].
-	if ct.store_kind(&c.store, idx_t) == .Union {
-		u := ct.store_union(&c.store, idx_t)
-		if u != nil && len(u.types) > 0 {
-			parts, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-			defer delete(parts, c.heap_alloc)
-			for m, i in u.types {
-				parts[i] = get_indexed_access_type(c, obj_t, m)
-			}
-			res, _ := ct.make_union(&c.store, parts)
-			return res
-		}
-	}
-
-	// Distribute over union object types: (A | B)[K] => A[K] | B[K].
-	if ct.store_kind(&c.store, obj_t) == .Union {
-		u := ct.store_union(&c.store, obj_t)
-		if u != nil && len(u.types) > 0 {
-			parts, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-			defer delete(parts, c.heap_alloc)
-			for m, i in u.types {
-				parts[i] = get_indexed_access_type(c, m, idx_t)
-			}
-			res, _ := ct.make_union(&c.store, parts)
-			return res
-		}
-	}
-
-	// Defer if either side is instantiable (type param, index, etc.).
-	if (ct.store_flags(&c.store, obj_t) & ct.TYPE_FLAGS_INSTANTIABLE) != {} ||
-		(ct.store_flags(&c.store, idx_t) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
-		ia, _ := ct.make_indexed_access_type(&c.store, obj_t, idx_t)
-		return ia
-	}
-
-	// Concrete tuple indexing: T[0], T[number], T["length"].
-	if ct.store_kind(&c.store, obj_t) == .Tuple {
-		tup := ct.store_tuple(&c.store, obj_t)
-		if tup != nil {
-			if .Number in ct.store_flags(&c.store, idx_t) {
-				return _tuple_element_union(c, obj_t)
-			}
-			if lit := ct.store_literal(&c.store, idx_t); lit != nil {
-				if lit.kind == .Number {
-					idx := int(lit.num_val)
-					if idx >= 0 && f64(idx) == lit.num_val {
-						if el, _, ok := _tuple_elem_type_at_index(c, tup, idx); ok {
-							return el
-						}
-					}
-				} else if lit.kind == .String {
-					if lit.str_atom == c.atom_length {
-						if (.Rest not_in tup.combined_flags) && (.Variadic not_in tup.combined_flags) &&
-							tup.min_length == u32(len(tup.elem_types)) {
-							lt, _ := ct.make_number_literal(&c.store, f64(len(tup.elem_types)))
-							return lt
-						}
-						return ct.TYPE_NUMBER
-					}
-					if parsed, ok := strconv.parse_int(lit.raw_text); ok && parsed >= 0 {
-						if el, _, el_ok := _tuple_elem_type_at_index(c, tup, parsed); el_ok {
-							return el
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// Concrete array indexing: T[][number] => T.
-	if elem, _, is_arr := get_array_element_type(c, obj_t); is_arr {
-		if (.Number in ct.store_flags(&c.store, idx_t)) || (.Number_Literal in ct.store_flags(&c.store, idx_t)) {
-			return elem
-		}
-	}
-
-	// Concrete property access by string or number literal.
-	if lit := ct.store_literal(&c.store, idx_t); lit != nil {
-		prop_atom := str.ATOM_NONE
-		if lit.kind == .String {
-			prop_atom = lit.str_atom
-		} else if lit.kind == .Number {
-			prop_atom = intern_str(c, lit.raw_text)
-		}
-		if prop_atom != str.ATOM_NONE {
-			if prop, ok := get_property_of_type(c, obj_t, prop_atom); ok {
-				pt := prop.type_id
-				if (.Optional in prop.flags) && c.opts.strict_null_checks {
-					pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
-				}
-				return pt
-			}
-		}
-	}
-
-	// Index signature lookup.
-	if val_t, ok := get_index_value_of_type(c, obj_t, idx_t); ok {
-		return val_t
-	}
-
-	ia, _ := ct.make_indexed_access_type(&c.store, obj_t, idx_t)
-	return ia
+	return eval_indexed_access_type(c, obj_t, idx_t)
 }
 
 @(private = "package", require_results)
@@ -1549,68 +1295,12 @@ _type_from_conditional_type :: proc(
 	file_id: binder.File_Id,
 	n: ^ast.Ts_Conditional_Type,
 ) -> ct.Type_Id {
-	if n == nil {
-		return ct.TYPE_ERROR
-	}
-	check_t := get_type_from_type_node(c, file_id, n.check_type)
-	extends_t := get_type_from_type_node(c, file_id, n.extends_type)
-	true_t := get_type_from_type_node(c, file_id, n.true_type)
-	false_t := get_type_from_type_node(c, file_id, n.false_type)
-
-	is_dist := ct.store_kind(&c.store, check_t) == .Type_Parameter
-	cond_id, _ := ct.make_conditional_type(&c.store, ct.Conditional_Data{
-		decl            = binder.Node_Ref{file = file_id, node = n.id},
-		check_type      = check_t,
-		extends_type    = extends_t,
-		true_type       = true_t,
-		false_type      = false_t,
-		is_distributive = is_dist,
-	})
-	return evaluate_conditional_type(c, cond_id)
+	return _build_conditional_from_ast(c, file_id, n)
 }
 
 @(require_results)
 evaluate_conditional_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_Id {
-	cd := ct.store_conditional(&c.store, cond_id)
-	if cd == nil {
-		return cond_id
-	}
-	data := cd^
-	// If check or extends is still instantiable, keep deferred.
-	if (ct.store_flags(&c.store, data.check_type) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
-		return cond_id
-	}
-	if data.check_type == ct.TYPE_NEVER {
-		return ct.TYPE_NEVER if data.is_distributive else data.false_type
-	}
-	if data.check_type == ct.TYPE_ANY {
-		u, _ := ct.make_union2(&c.store, data.true_type, data.false_type)
-		return u
-	}
-	// Distribute over unions if distributive.
-	if data.is_distributive && ct.store_kind(&c.store, data.check_type) == .Union {
-		u := ct.store_union(&c.store, data.check_type)
-		if u != nil && len(u.types) > 0 {
-			u_copy, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-			defer delete(u_copy, c.heap_alloc)
-			copy(u_copy, u.types)
-			results, _ := make([]ct.Type_Id, len(u_copy), c.heap_alloc)
-			defer delete(results, c.heap_alloc)
-			for m, i in u_copy {
-				if is_type_assignable_to(c, m, data.extends_type) {
-					results[i] = data.true_type
-				} else {
-					results[i] = data.false_type
-				}
-			}
-			res, _ := ct.make_union(&c.store, results)
-			return res
-		}
-	}
-	if is_type_assignable_to(c, data.check_type, data.extends_type) {
-		return data.true_type
-	}
-	return data.false_type
+	return eval_conditional_type(c, cond_id)
 }
 
 @(private = "file", require_results)
@@ -1624,8 +1314,16 @@ _type_from_mapped_type :: proc(
 	}
 	tp_id := _get_or_make_type_param(c, file_id, n.type_parameter)
 	constraint_t := ct.TYPE_NONE
+	homomorphic_src := ct.TYPE_NONE
+	direct_keyof := false
 	if n.type_parameter.constraint != nil {
-		constraint_t = get_type_from_type_node(c, file_id, n.type_parameter.constraint)
+		if op, is_op := n.type_parameter.constraint.(^ast.Ts_Type_Operator); is_op && op != nil && op.op == .Keyof {
+			homomorphic_src = get_type_from_type_node(c, file_id, op.type_annotation)
+			direct_keyof = true
+			constraint_t = eval_keyof_type(c, homomorphic_src)
+		} else {
+			constraint_t = get_type_from_type_node(c, file_id, n.type_parameter.constraint)
+		}
 	}
 	name_t := ct.TYPE_NONE
 	if n.name_type != nil {
@@ -1648,7 +1346,7 @@ _type_from_mapped_type :: proc(
 		readonly_mod    = ro_mod,
 		optional_mod    = opt_mod,
 	})
-	return resolve_mapped_type(c, mapped_id)
+	return eval_mapped_type(c, mapped_id, homomorphic_src, direct_keyof)
 }
 
 @(private = "file", require_results)
@@ -1664,143 +1362,10 @@ _mapped_mod_from_ast :: proc "contextless" (m: ast.Ts_Mapped_Type_Modifier) -> c
 	return .None
 }
 
-// Evaluate a Mapped type into a concrete Object when its constraint is a concrete set of keys
-// (e.g. `Partial<User>`, `Required<User>`, `Readonly<User>`, `Pick<User, "a">`, `Record<"x" | "y", number>`).
+// Evaluate a Mapped type into a concrete Object, Tuple, or Array when concrete.
 @(require_results)
 resolve_mapped_type :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Type_Id {
-	md := ct.store_mapped(&c.store, mapped_id)
-	if md == nil {
-		return mapped_id
-	}
-	if md.resolved_object != ct.TYPE_NONE {
-		return md.resolved_object
-	}
-
-	data := md^
-	if data.constraint_type == ct.TYPE_NONE ||
-		(ct.store_flags(&c.store, data.constraint_type) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
-		return mapped_id
-	}
-
-	// Collect concrete keys from constraint_type.
-	keys, _ := make([dynamic]ct.Type_Id, 0, 8, c.heap_alloc)
-	defer delete(keys)
-	if ct.store_kind(&c.store, data.constraint_type) == .Union {
-		u := ct.store_union(&c.store, data.constraint_type)
-		if u != nil {
-			for m in u.types {
-				_, _ = append(&keys, m)
-			}
-		}
-	} else if data.constraint_type != ct.TYPE_NEVER {
-		_, _ = append(&keys, data.constraint_type)
-	}
-
-	// Check if constraint is purely concrete literals or string/number indexers.
-	for k in keys {
-		kf := ct.store_flags(&c.store, k)
-		if (kf & (ct.Type_Flags{.String_Literal, .Number_Literal, .String, .Number, .ES_Symbol})) == {} {
-			return mapped_id
-		}
-	}
-
-	obj_id, o_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	if o_err != nil {
-		return mapped_id
-	}
-
-	// Determine if homomorphic over a source object (`[P in keyof T]`) to preserve optional/readonly modifiers.
-	homomorphic_src := ct.TYPE_NONE
-	if data.template_type != ct.TYPE_NONE && ct.store_kind(&c.store, data.template_type) == .Indexed_Access {
-		if ia := ct.store_indexed_access(&c.store, data.template_type); ia != nil && ia.index_type == data.type_param {
-			homomorphic_src = ia.object_type
-		}
-	}
-
-	for k in keys {
-		kf := ct.store_flags(&c.store, k)
-		mapper, _ := ct.make_simple_mapper(&c.store, data.type_param, k)
-		if data.mapper != ct.MAPPER_ID_NONE {
-			mapper, _ = ct.merge_mappers(&c.store, mapper, data.mapper)
-		}
-		val_t := instantiate_type(c, data.template_type, mapper)
-
-		if (.String in kf) || (.Number in kf) {
-			obj := ct.store_object(&c.store, obj_id)
-			if cap(obj.index_infos) == 0 {
-				obj.index_infos = make([dynamic]ct.Index_Info, 0, 2, c.store.alloc)
-			}
-			_, _ = append(&obj.index_infos, ct.Index_Info{
-				key_type    = k,
-				value_type  = val_t,
-				is_readonly = data.readonly_mod == .Add,
-			})
-			continue
-		}
-
-		lit := ct.store_literal(&c.store, k)
-		if lit == nil {
-			continue
-		}
-		prop_atom := lit.str_atom if lit.kind == .String else intern_str(c, lit.raw_text)
-		pflags: ct.Prop_Flags
-		if homomorphic_src != ct.TYPE_NONE {
-			if orig, ok := get_property_of_type(c, homomorphic_src, prop_atom); ok {
-				pflags = orig.flags & {.Optional, .Readonly}
-			}
-		}
-		switch data.readonly_mod {
-		case .None:
-		case .Add:
-			pflags += {.Readonly}
-		case .Remove:
-			pflags -= {.Readonly}
-		}
-		switch data.optional_mod {
-		case .None:
-		case .Add:
-			pflags += {.Optional}
-		case .Remove:
-			pflags -= {.Optional}
-			if val_t != ct.TYPE_NONE {
-				val_t = _remove_undefined_from_type(c, val_t)
-			}
-		}
-		obj := ct.store_object(&c.store, obj_id)
-		_ = ct.object_add_prop(obj, ct.Prop_Info{
-			name    = prop_atom,
-			type_id = val_t,
-			flags   = pflags,
-		}, c.store.alloc)
-	}
-
-	if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
-		md_now.resolved_object = obj_id
-	}
-	return obj_id
-}
-
-@(private = "file", require_results)
-_remove_undefined_from_type :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
-	if id == ct.TYPE_UNDEFINED {
-		return ct.TYPE_NEVER
-	}
-	if ct.store_kind(&c.store, id) != .Union {
-		return id
-	}
-	u := ct.store_union(&c.store, id)
-	if u == nil {
-		return id
-	}
-	kept, _ := make([dynamic]ct.Type_Id, 0, len(u.types), c.heap_alloc)
-	defer delete(kept)
-	for m in u.types {
-		if m != ct.TYPE_UNDEFINED {
-			_, _ = append(&kept, m)
-		}
-	}
-	res, _ := ct.make_union(&c.store, kept[:])
-	return res
+	return eval_mapped_type(c, mapped_id)
 }
 
 @(private = "file", require_results)
@@ -1819,36 +1384,10 @@ _type_from_template_literal_type :: proc(
 	}
 	types, _ := make([]ct.Type_Id, len(n.types), c.heap_alloc)
 	defer delete(types, c.heap_alloc)
-	all_literal := true
 	for t, i in n.types {
-		tid := get_type_from_type_node(c, file_id, t)
-		types[i] = tid
-		if ct.store_kind(&c.store, tid) != .Literal {
-			all_literal = false
-		}
+		types[i] = get_type_from_type_node(c, file_id, t)
 	}
-
-	// Fold fully concrete literal template into a single string literal.
-	if all_literal {
-		b, err := strings.builder_make(0, 32, arena.allocator(&c.arena))
-		if err == nil {
-			for i in 0 ..< len(texts) {
-				strings.write_string(&b, texts[i])
-				if i < len(types) {
-					if lit := ct.store_literal(&c.store, types[i]); lit != nil {
-						strings.write_string(&b, lit.raw_text)
-					}
-				}
-			}
-			s := strings.to_string(b)
-			atom := intern_str(c, s)
-			res, _ := ct.make_string_literal(&c.store, atom, s)
-			return res
-		}
-	}
-
-	res, _ := ct.make_template_literal_type(&c.store, texts, types)
-	return res
+	return eval_template_literal_type(c, texts, types, n.span)
 }
 
 @(private = "file", require_results)
@@ -1961,7 +1500,7 @@ _resolve_type_param_list :: proc(
 	return out
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _get_or_make_type_param :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
@@ -2067,7 +1606,7 @@ instantiate_type :: proc(
 	if c == nil || type_id == ct.TYPE_NONE || mapper_id == ct.MAPPER_ID_NONE {
 		return type_id
 	}
-	if c.instantiation_depth >= MAX_INSTANTIATION_DEPTH {
+	if c.instantiation_depth >= INSTANTIATION_DEPTH_LIMIT {
 		return ct.TYPE_ANY
 	}
 	h := ct.store_header(&c.store, type_id)
@@ -2089,10 +1628,7 @@ instantiate_type :: proc(
 		return type_id
 
 	case .Type_Parameter:
-		if mapped, ok := ct.mapper_lookup(&c.store, mapper_id, type_id); ok {
-			return mapped
-		}
-		return type_id
+		return _apply_mapper_to_type_param(c, type_id, mapper_id)
 
 	case .Union:
 		u := ct.store_union(&c.store, type_id)
@@ -2168,8 +1704,7 @@ instantiate_type :: proc(
 		if !changed {
 			return type_id
 		}
-		res, _ := ct.make_tuple_type(&c.store, elems, flags, names, is_ro)
-		return res
+		return eval_tuple_type(c, elems, flags, names, is_ro)
 
 	case .Object:
 		return _instantiate_object_type(c, type_id, mapper_id)
@@ -2203,19 +1738,14 @@ instantiate_type :: proc(
 			return type_id
 		}
 		data := cd^
-		new_check := instantiate_type(c, data.check_type, mapper_id)
-		new_ext := instantiate_type(c, data.extends_type, mapper_id)
-		new_true := instantiate_type(c, data.true_type, mapper_id)
-		new_false := instantiate_type(c, data.false_type, mapper_id)
-		new_id, _ := ct.make_conditional_type(&c.store, ct.Conditional_Data{
-			decl            = data.decl,
-			check_type      = new_check,
-			extends_type    = new_ext,
-			true_type       = new_true,
-			false_type      = new_false,
-			is_distributive = data.is_distributive,
-		})
-		return evaluate_conditional_type(c, new_id)
+		combined_mapper := mapper_id
+		if data.mapper != ct.MAPPER_ID_NONE {
+			combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
+		}
+		new_data := data
+		new_data.mapper = combined_mapper
+		new_id, _ := ct.make_conditional_type(&c.store, new_data)
+		return eval_conditional_type(c, new_id)
 
 	case .Mapped:
 		md := ct.store_mapped(&c.store, type_id)
@@ -2223,22 +1753,37 @@ instantiate_type :: proc(
 			return type_id
 		}
 		data := md^
-		new_con := instantiate_type(c, data.constraint_type, mapper_id)
-		merged_mapper := mapper_id
+		combined_mapper := mapper_id
 		if data.mapper != ct.MAPPER_ID_NONE {
-			merged_mapper, _ = ct.merge_mappers(&c.store, data.mapper, mapper_id)
+			combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
 		}
+
+		// Detect homomorphic source BEFORE expanding `keyof S` constraint!
+		homomorphic_src := ct.TYPE_NONE
+		direct_keyof := false
+		if idx_t := ct.store_index_type(&c.store, data.constraint_type); idx_t != nil {
+			homomorphic_src = instantiate_type(c, idx_t.target, combined_mapper)
+			direct_keyof = true
+		} else if ct.store_kind(&c.store, data.constraint_type) == .Type_Parameter {
+			if tp_con := get_type_param_constraint(c, data.constraint_type); tp_con != ct.TYPE_NONE {
+				if con_idx_t := ct.store_index_type(&c.store, tp_con); con_idx_t != nil {
+					homomorphic_src = instantiate_type(c, con_idx_t.target, combined_mapper)
+				}
+			}
+		}
+
+		new_con := instantiate_type(c, data.constraint_type, mapper_id)
 		new_id, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
 			decl            = data.decl,
 			type_param      = data.type_param,
 			constraint_type = new_con,
 			name_type       = data.name_type,
 			template_type   = data.template_type,
-			mapper          = merged_mapper,
+			mapper          = combined_mapper,
 			readonly_mod    = data.readonly_mod,
 			optional_mod    = data.optional_mod,
 		})
-		return resolve_mapped_type(c, new_id)
+		return eval_mapped_type(c, new_id, homomorphic_src, direct_keyof)
 
 	case .Template_Literal:
 		tpl := ct.store_template_literal(&c.store, type_id)
@@ -2262,8 +1807,7 @@ instantiate_type :: proc(
 		if !changed {
 			return type_id
 		}
-		res, _ := ct.make_template_literal_type(&c.store, texts_copy, t_copy)
-		return res
+		return eval_template_literal_type(c, texts_copy, t_copy)
 
 	case .String_Mapping:
 		sm := ct.store_string_mapping(&c.store, type_id)
@@ -2292,6 +1836,94 @@ instantiate_type :: proc(
 		return res
 	}
 	return type_id
+}
+
+// Resolve a Type_Parameter through any composable mapper (Simple, Array, Merged, Composite),
+// properly instantiating composite results (e.g. `T -> U[]` followed by `U -> number` => `number[]`).
+@(private = "file", require_results)
+_apply_mapper_to_type_param :: proc(
+	c: ^Checker,
+	tp_id: ct.Type_Id,
+	mapper_id: ct.Mapper_Id,
+	depth: int = 0,
+) -> ct.Type_Id {
+	if mapper_id == ct.MAPPER_ID_NONE || depth >= 64 {
+		return tp_id
+	}
+	m_ptr := ct.store_mapper(&c.store, mapper_id)
+	if m_ptr == nil {
+		return tp_id
+	}
+	switch m in m_ptr^ {
+	case ct.Mapper_Simple:
+		if tp_id == m.source {
+			return m.target
+		}
+		return tp_id
+	case ct.Mapper_Array:
+		for src, i in m.sources {
+			if src == tp_id {
+				return m.targets[i] if i < len(m.targets) else ct.TYPE_ANY
+			}
+		}
+		return tp_id
+	case ct.Mapper_Merged:
+		m1, m2 := m.m1, m.m2
+		if t1, ok := _apply_mapper_lookup(c, tp_id, m1, depth + 1); ok {
+			return t1
+		}
+		return _apply_mapper_to_type_param(c, tp_id, m2, depth + 1)
+	case ct.Mapper_Composite:
+		m1, m2 := m.m1, m.m2
+		if t1, ok := _apply_mapper_lookup(c, tp_id, m1, depth + 1); ok {
+			return instantiate_type(c, t1, m2)
+		}
+		return _apply_mapper_to_type_param(c, tp_id, m2, depth + 1)
+	}
+	return tp_id
+}
+
+@(private = "file", require_results)
+_apply_mapper_lookup :: proc(
+	c: ^Checker,
+	tp_id: ct.Type_Id,
+	mapper_id: ct.Mapper_Id,
+	depth: int,
+) -> (ct.Type_Id, bool) {
+	if mapper_id == ct.MAPPER_ID_NONE || depth >= 64 {
+		return ct.TYPE_NONE, false
+	}
+	m_ptr := ct.store_mapper(&c.store, mapper_id)
+	if m_ptr == nil {
+		return ct.TYPE_NONE, false
+	}
+	switch m in m_ptr^ {
+	case ct.Mapper_Simple:
+		if tp_id == m.source {
+			return m.target, true
+		}
+		return ct.TYPE_NONE, false
+	case ct.Mapper_Array:
+		for src, i in m.sources {
+			if src == tp_id {
+				return (m.targets[i] if i < len(m.targets) else ct.TYPE_ANY), true
+			}
+		}
+		return ct.TYPE_NONE, false
+	case ct.Mapper_Merged:
+		m1, m2 := m.m1, m.m2
+		if t1, ok := _apply_mapper_lookup(c, tp_id, m1, depth + 1); ok {
+			return t1, true
+		}
+		return _apply_mapper_lookup(c, tp_id, m2, depth + 1)
+	case ct.Mapper_Composite:
+		m1, m2 := m.m1, m.m2
+		if t1, ok := _apply_mapper_lookup(c, tp_id, m1, depth + 1); ok {
+			return instantiate_type(c, t1, m2), true
+		}
+		return _apply_mapper_lookup(c, tp_id, m2, depth + 1)
+	}
+	return ct.TYPE_NONE, false
 }
 
 @(private = "file", require_results)
@@ -2338,7 +1970,8 @@ _instantiate_object_type :: proc(
 		copy(tparams, obj.type_params)
 		changed := false
 		for tp, i in tparams {
-			if mapped, ok := ct.mapper_lookup(&c.store, mapper_id, tp); ok && mapped != tp {
+			mapped := _apply_mapper_to_type_param(c, tp, mapper_id)
+			if mapped != tp {
 				tparams[i] = mapped
 				changed = true
 			}

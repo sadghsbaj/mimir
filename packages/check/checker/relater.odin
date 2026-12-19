@@ -480,6 +480,25 @@ _relate_types :: proc(
 		if u == nil || len(u.types) == 0 {
 			return .False
 		}
+		// `keyof T` is always assignable to `string | number | symbol` (PropertyKey).
+		if ct.store_kind(&c.store, source) == .Index {
+			has_str, has_num, has_sym := false, false, false
+			for m in u.types {
+				mf := ct.store_flags(&c.store, m)
+				if .String in mf {
+					has_str = true
+				}
+				if .Number in mf {
+					has_num = true
+				}
+				if .ES_Symbol in mf {
+					has_sym = true
+				}
+			}
+			if has_str && has_num && has_sym {
+				return .True
+			}
+		}
 		// Check excess properties across the whole target union if source is a fresh literal.
 		if check_excess && kind == .Assignable && (.Fresh_Literal in ct.store_object_flags(&c.store, source)) &&
 			ct.store_kind(&c.store, source) == .Object {
@@ -1032,9 +1051,10 @@ _relate_signatures :: proc(
 		return .False
 	}
 
-	// Source cannot require more parameters than target provides (unless target has a rest param).
-	t_max_params := len(t.params)
-	if !t.has_rest && int(s.min_arg_count) > t_max_params {
+	// Source cannot require more parameters than target provides (unless target has an unbounded rest param).
+	s_min, s_fixed_total, s_unbounded := _sig_effective_arity(c, &s)
+	_, t_fixed_total, t_unbounded := _sig_effective_arity(c, &t)
+	if !t_unbounded && s_min > t_fixed_total {
 		return .False
 	}
 
@@ -1053,11 +1073,9 @@ _relate_signatures :: proc(
 	}
 
 	// Compare shared positional parameters (fewer params in source callback is allowed!).
-	s_fixed := len(s.params) - (1 if s.has_rest else 0)
-	t_fixed := len(t.params) - (1 if t.has_rest else 0)
-	check_len := max(s_fixed, t_fixed)
-	if !s.has_rest {
-		check_len = min(check_len, s_fixed)
+	check_len := max(s_fixed_total, t_fixed_total)
+	if !s_unbounded {
+		check_len = min(check_len, s_fixed_total)
 	}
 
 	for i in 0 ..< check_len {
@@ -1073,8 +1091,8 @@ _relate_signatures :: proc(
 		result = ct.ternary_and(result, r)
 	}
 
-	// Compare rest element types if both have rest params.
-	if s.has_rest && t.has_rest && len(s.params) > 0 && len(t.params) > 0 {
+	// Compare rest element types if both have unbounded rest params.
+	if s_unbounded && t_unbounded && len(s.params) > 0 && len(t.params) > 0 {
 		s_rest := _rest_param_elem_type(c, s.params[len(s.params) - 1].type_id)
 		t_rest := _rest_param_elem_type(c, t.params[len(t.params) - 1].type_id)
 		r := _relate_param_types(c, s_rest, t_rest, kind, contravariant)
@@ -1082,6 +1100,23 @@ _relate_signatures :: proc(
 			return .False
 		}
 		result = ct.ternary_and(result, r)
+	}
+
+	// Type predicate check: a target expecting a type guard (`x is S`) cannot be satisfied by a plain `boolean` fn!
+	if t.predicate.kind != .None && kind != .Comparable {
+		if s.predicate.kind != t.predicate.kind {
+			return .False
+		}
+		if t.predicate.type_id != ct.TYPE_NONE {
+			if s.predicate.type_id == ct.TYPE_NONE {
+				return .False
+			}
+			pred_r := _relate_types(c, s.predicate.type_id, t.predicate.type_id, kind, false)
+			if pred_r == .False {
+				return .False
+			}
+			result = ct.ternary_and(result, pred_r)
+		}
 	}
 
 	// Return type check: `void` target return type accepts ANY source return type in Assignable!
@@ -1093,6 +1128,27 @@ _relate_signatures :: proc(
 		return .False
 	}
 	return ct.ternary_and(result, ret_r)
+}
+
+@(private = "file", require_results)
+_sig_effective_arity :: proc(c: ^Checker, sig: ^ct.Signature) -> (min_args: int, max_fixed: int, unbounded: bool) {
+	fixed := len(sig.params) - (1 if sig.has_rest else 0)
+	min_args = int(sig.min_arg_count)
+	max_fixed = fixed
+	if !sig.has_rest || len(sig.params) == 0 {
+		return min_args, max_fixed, false
+	}
+	rest_t := sig.params[len(sig.params) - 1].type_id
+	if ct.store_kind(&c.store, rest_t) == .Tuple {
+		if tup := ct.store_tuple(&c.store, rest_t); tup != nil {
+			min_args += int(tup.min_length)
+			if (.Rest in tup.combined_flags) || (.Variadic in tup.combined_flags) {
+				return min_args, max_fixed + len(tup.elem_types), true
+			}
+			return min_args, max_fixed + len(tup.elem_types), false
+		}
+	}
+	return min_args, max_fixed, true
 }
 
 @(private = "file", require_results)
@@ -1129,6 +1185,10 @@ _sig_param_type_at :: proc(c: ^Checker, sig: ^ct.Signature, idx: int) -> (ct.Typ
 	}
 	if sig.has_rest && len(sig.params) > 0 {
 		rest_t := sig.params[len(sig.params) - 1].type_id
+		if ct.store_kind(&c.store, rest_t) == .Tuple {
+			el, _, ok := _tuple_elem_type_at_variadic(c, rest_t, idx - fixed)
+			return el, ok
+		}
 		return _rest_param_elem_type(c, rest_t), true
 	}
 	return ct.TYPE_NONE, false
@@ -1195,78 +1255,228 @@ _relate_tuples :: proc(
 	}
 
 	// Minimum length check.
-	if st.min_length < tt.min_length && !s_has_rest {
+	if st.min_length < tt.min_length {
 		return .False
 	}
-	// Maximum length check when target has no rest element.
+	// Maximum length check when target has no rest/variadic element.
 	if !t_has_rest {
 		if s_has_rest || len(st.elem_types) > len(tt.elem_types) {
 			return .False
 		}
 	}
 
-	// Copy slices locally because recursive calls may grow `c.store.tuples`.
 	s_len := len(st.elem_types)
 	t_len := len(tt.elem_types)
-	result := ct.Ternary.True
 
-	// Compare fixed prefix / positional elements.
-	max_i := max(s_len, t_len)
-	for i in 0 ..< max_i {
-		st_now := ct.store_tuple(&c.store, source)
-		tt_now := ct.store_tuple(&c.store, target)
-		se, se_opt, se_ok := _tuple_elem_at(c, st_now, i)
-		te, te_opt, te_ok := _tuple_elem_at(c, tt_now, i)
-
-		if !se_ok && !te_ok {
+	// Locate first rest/variadic element on each side (supports leading, middle, and trailing rest!).
+	s_rest_idx := -1
+	for i in 0 ..< s_len {
+		if (.Rest in st.elem_flags[i]) || (.Variadic in st.elem_flags[i]) {
+			s_rest_idx = i
 			break
 		}
-		if !se_ok {
-			// Source ended; target element must be optional or rest.
-			if !te_opt {
+	}
+	t_rest_idx := -1
+	for i in 0 ..< t_len {
+		if (.Rest in tt.elem_flags[i]) || (.Variadic in tt.elem_flags[i]) {
+			t_rest_idx = i
+			break
+		}
+	}
+
+	// Case A: Neither side has a rest/variadic element -> exact positional comparison.
+	if s_rest_idx < 0 && t_rest_idx < 0 {
+		result := ct.Ternary.True
+		for i in 0 ..< t_len {
+			st_now := ct.store_tuple(&c.store, source)
+			tt_now := ct.store_tuple(&c.store, target)
+			if i >= s_len {
+				if .Optional not_in tt_now.elem_flags[i] {
+					return .False
+				}
+				continue
+			}
+			se_opt := .Optional in st_now.elem_flags[i]
+			te_opt := .Optional in tt_now.elem_flags[i]
+			if se_opt && !te_opt {
 				return .False
 			}
-			continue
+			se := st_now.elem_types[i]
+			te := tt_now.elem_types[i]
+			if se_opt && c.opts.strict_null_checks {
+				se, _ = ct.make_union2(&c.store, se, ct.TYPE_UNDEFINED)
+			}
+			if te_opt && c.opts.strict_null_checks {
+				te, _ = ct.make_union2(&c.store, te, ct.TYPE_UNDEFINED)
+			}
+			r := _relate_types(c, se, te, kind, false)
+			if r == .False {
+				return .False
+			}
+			result = ct.ternary_and(result, r)
 		}
-		if !te_ok {
+		return result
+	}
+
+	// Case B: Target has a leading/middle/trailing rest or variadic element at `t_rest_idx`.
+	if t_rest_idx >= 0 {
+		t_pre := t_rest_idx
+		t_suf := t_len - t_rest_idx - 1
+		result := ct.Ternary.True
+
+		if s_rest_idx < 0 {
+			// Fixed source vs variadic/rest target (e.g. `[number, number, string]` -> `[...number[], string]`!).
+			if s_len < t_suf {
+				return .False
+			}
+			mid_end := s_len - t_suf
+
+			// 1. Match leading prefix `0 ..< t_pre`.
+			for i in 0 ..< t_pre {
+				st_now := ct.store_tuple(&c.store, source)
+				tt_now := ct.store_tuple(&c.store, target)
+				if i >= mid_end {
+					if .Optional not_in tt_now.elem_flags[i] {
+						return .False
+					}
+					continue
+				}
+				se_opt := .Optional in st_now.elem_flags[i]
+				te_opt := .Optional in tt_now.elem_flags[i]
+				if se_opt && !te_opt {
+					return .False
+				}
+				se := st_now.elem_types[i]
+				te := tt_now.elem_types[i]
+				if se_opt && c.opts.strict_null_checks {
+					se, _ = ct.make_union2(&c.store, se, ct.TYPE_UNDEFINED)
+				}
+				if te_opt && c.opts.strict_null_checks {
+					te, _ = ct.make_union2(&c.store, te, ct.TYPE_UNDEFINED)
+				}
+				r := _relate_types(c, se, te, kind, false)
+				if r == .False {
+					return .False
+				}
+				result = ct.ternary_and(result, r)
+			}
+
+			// 2. Match trailing suffix `0 ..< t_suf`.
+			for j in 0 ..< t_suf {
+				st_now := ct.store_tuple(&c.store, source)
+				tt_now := ct.store_tuple(&c.store, target)
+				si := mid_end + j
+				ti := t_rest_idx + 1 + j
+				se_opt := .Optional in st_now.elem_flags[si]
+				te_opt := .Optional in tt_now.elem_flags[ti]
+				if se_opt && !te_opt {
+					return .False
+				}
+				se := st_now.elem_types[si]
+				te := tt_now.elem_types[ti]
+				if se_opt && c.opts.strict_null_checks {
+					se, _ = ct.make_union2(&c.store, se, ct.TYPE_UNDEFINED)
+				}
+				if te_opt && c.opts.strict_null_checks {
+					te, _ = ct.make_union2(&c.store, te, ct.TYPE_UNDEFINED)
+				}
+				r := _relate_types(c, se, te, kind, false)
+				if r == .False {
+					return .False
+				}
+				result = ct.ternary_and(result, r)
+			}
+
+			// 3. Match middle elements `t_pre ..< mid_end` against target rest/variadic element.
+			tt_now := ct.store_tuple(&c.store, target)
+			t_rest_el := _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx])
+			for k := t_pre; k < mid_end; k += 1 {
+				st_now := ct.store_tuple(&c.store, source)
+				se := st_now.elem_types[k]
+				if (.Optional in st_now.elem_flags[k]) && c.opts.strict_null_checks {
+					se, _ = ct.make_union2(&c.store, se, ct.TYPE_UNDEFINED)
+				}
+				r := _relate_types(c, se, t_rest_el, kind, false)
+				if r == .False {
+					return .False
+				}
+				result = ct.ternary_and(result, r)
+			}
+			return result
+		}
+
+		// Both source and target have rest/variadic elements!
+		s_pre := s_rest_idx
+		s_suf := s_len - s_rest_idx - 1
+		if s_suf < t_suf {
 			return .False
 		}
-		if se_opt && !te_opt {
-			return .False
+
+		// Leading prefix up to max(s_pre, t_pre).
+		max_pre := max(s_pre, t_pre)
+		for i in 0 ..< max_pre {
+			st_now := ct.store_tuple(&c.store, source)
+			tt_now := ct.store_tuple(&c.store, target)
+			se := st_now.elem_types[i] if i < s_pre else _unwrap_tuple_rest_elem(c, st_now.elem_types[s_rest_idx], st_now.elem_flags[s_rest_idx])
+			te := tt_now.elem_types[i] if i < t_pre else _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx])
+			if i < s_pre && (.Optional in st_now.elem_flags[i]) && c.opts.strict_null_checks {
+				se, _ = ct.make_union2(&c.store, se, ct.TYPE_UNDEFINED)
+			}
+			if i < t_pre && (.Optional in tt_now.elem_flags[i]) && c.opts.strict_null_checks {
+				te, _ = ct.make_union2(&c.store, te, ct.TYPE_UNDEFINED)
+			}
+			r := _relate_types(c, se, te, kind, false)
+			if r == .False {
+				return .False
+			}
+			result = ct.ternary_and(result, r)
 		}
-		r := _relate_types(c, se, te, kind, false)
+
+		// Trailing suffix up to s_suf (matching right-aligned against t_suf and t_rest).
+		for j in 0 ..< s_suf {
+			st_now := ct.store_tuple(&c.store, source)
+			tt_now := ct.store_tuple(&c.store, target)
+			si := s_len - 1 - j
+			se := st_now.elem_types[si]
+			te := tt_now.elem_types[t_len - 1 - j] if j < t_suf else _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx])
+			r := _relate_types(c, se, te, kind, false)
+			if r == .False {
+				return .False
+			}
+			result = ct.ternary_and(result, r)
+		}
+
+		// Compare rest element types directly.
+		st_now := ct.store_tuple(&c.store, source)
+		tt_now := ct.store_tuple(&c.store, target)
+		s_rest_el := _unwrap_tuple_rest_elem(c, st_now.elem_types[s_rest_idx], st_now.elem_flags[s_rest_idx])
+		t_rest_el := _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx])
+		r := _relate_types(c, s_rest_el, t_rest_el, kind, false)
 		if r == .False {
 			return .False
 		}
-		result = ct.ternary_and(result, r)
+		return ct.ternary_and(result, r)
 	}
 
-	return result
+	return .False
 }
 
 @(private = "file", require_results)
-_tuple_elem_at :: proc(c: ^Checker, tup: ^ct.Tuple_Data, idx: int) -> (elem: ct.Type_Id, is_opt: bool, ok: bool) {
-	for i in 0 ..< len(tup.elem_types) {
-		f := tup.elem_flags[i]
-		if .Rest in f || .Variadic in f {
-			et := tup.elem_types[i]
-			if .Variadic in f {
-				if arr_el, _, is_arr := get_array_element_type(c, et); is_arr {
-					et = arr_el
-				}
-			}
-			return et, true, true
+_unwrap_tuple_rest_elem :: proc(c: ^Checker, et: ct.Type_Id, ef: ct.Tuple_Elem_Flags) -> ct.Type_Id {
+	if .Variadic in ef {
+		if arr_el, _, is_arr := get_array_element_type(c, et); is_arr {
+			return arr_el
 		}
-		if i == idx {
-			et := tup.elem_types[i]
-			opt := .Optional in f
-			if opt && c.opts.strict_null_checks {
-				et, _ = ct.make_union2(&c.store, et, ct.TYPE_UNDEFINED)
+		if ct.store_kind(&c.store, et) == .Tuple {
+			return _tuple_element_union(c, et)
+		}
+		if con := get_type_param_constraint(c, et); con != ct.TYPE_NONE {
+			if arr_el, _, is_arr := get_array_element_type(c, con); is_arr {
+				return arr_el
 			}
-			return et, opt, true
 		}
 	}
-	return ct.TYPE_NONE, false, false
+	return et
 }
 
 @(private = "file", require_results)
@@ -1467,7 +1677,7 @@ _relate_intersection_source_to_object :: proc(
 }
 
 // =============================================================================
-// Deferred Type-Level Relations (Phase 2 baseline, expandable in Phase 3)
+// Type-Level Relations (Template Literals, String Mappings, Mapped, Conditional, Index)
 // =============================================================================
 
 @(private = "file", require_results)
@@ -1479,7 +1689,7 @@ _relate_type_level :: proc(
 	sk := ct.store_kind(&c.store, source)
 	tk := ct.store_kind(&c.store, target)
 
-	// Template literal -> string is already handled in fast-path; handle string literal -> template literal.
+	// 1. String literal -> Template_Literal (`"onClick"` -> `` `on${string}` ``, `"user_42"` -> `` `user_${number}` ``).
 	if tk == .Template_Literal && sk == .Literal {
 		if lit := ct.store_literal(&c.store, source); lit != nil && lit.kind == .String {
 			if _string_matches_template_literal(c, lit.raw_text, target) {
@@ -1488,11 +1698,35 @@ _relate_type_level :: proc(
 			return .False
 		}
 	}
+
+	// 2. Template_Literal -> Template_Literal (`` `prefix_${number}` `` -> `` `prefix_${string}` ``).
 	if sk == .Template_Literal && tk == .Template_Literal {
-		return .True if source == target else .False
+		return _relate_template_to_template(c, source, target, kind)
 	}
 
-	// Mapped types: try resolving mapped object if possible.
+	// 3. String_Mapping relations (`"ABC"` -> `Uppercase<string>`, `Uppercase<S>` -> `Uppercase<T>`).
+	if tk == .String_Mapping {
+		sm := ct.store_string_mapping(&c.store, target)
+		if sm != nil {
+			if sk == .Literal {
+				if lit := ct.store_literal(&c.store, source); lit != nil && lit.kind == .String {
+					transformed := transform_string_by_mapping(c, sm.kind, lit.raw_text)
+					if transformed == lit.raw_text && _relate_types(c, source, sm.target, kind, false) != .False {
+						return .True
+					}
+					return .False
+				}
+			}
+			if sk == .String_Mapping {
+				ssm := ct.store_string_mapping(&c.store, source)
+				if ssm != nil && ssm.kind == sm.kind {
+					return _relate_types(c, ssm.target, sm.target, kind, false)
+				}
+			}
+		}
+	}
+
+	// 4. Mapped types: resolve mapped object/tuple/array if concrete.
 	if sk == .Mapped {
 		resolved := resolve_mapped_type(c, source)
 		if resolved != source && resolved != ct.TYPE_NONE {
@@ -1506,12 +1740,26 @@ _relate_type_level :: proc(
 		}
 	}
 
-	// Index (`keyof T`) is always assignable to `string | number | symbol`.
-	if sk == .Index {
-		if (ct.store_flags(&c.store, target) & ct.Type_Flags{.String, .Number, .ES_Symbol}) != {} {
-			return .False
+	// 5. Conditional types: try evaluating, or fall back to base constraint (`true_branch | false_branch`)!
+	if sk == .Conditional {
+		resolved := eval_conditional_type(c, source)
+		if resolved != source && resolved != ct.TYPE_NONE {
+			return _relate_types(c, resolved, target, kind, false)
 		}
-		// `keyof T` vs `keyof U` (contravariant in T).
+		base_c := get_conditional_base_constraint(c, source)
+		if base_c != source && base_c != ct.TYPE_NONE && base_c != ct.TYPE_UNKNOWN {
+			return _relate_types(c, base_c, target, kind, false)
+		}
+	}
+	if tk == .Conditional {
+		resolved := eval_conditional_type(c, target)
+		if resolved != target && resolved != ct.TYPE_NONE {
+			return _relate_types(c, source, resolved, kind, false)
+		}
+	}
+
+	// 6. Index (`keyof T`) vs `keyof U` (contravariant in T).
+	if sk == .Index {
 		if tk == .Index {
 			si := ct.store_index_type(&c.store, source)
 			ti := ct.store_index_type(&c.store, target)
@@ -1519,9 +1767,12 @@ _relate_type_level :: proc(
 				return _relate_types(c, ti.target, si.target, kind, false)
 			}
 		}
+		if (ct.store_flags(&c.store, target) & ct.Type_Flags{.String, .Number, .ES_Symbol}) != {} {
+			return .False
+		}
 	}
 
-	// Indexed_Access: simplify to base constraint when source is `T[K]`.
+	// 7. Indexed_Access: simplify to base constraint when source is `T[K]`.
 	if sk == .Indexed_Access {
 		ia := ct.store_indexed_access(&c.store, source)
 		if ia != nil {
@@ -1548,39 +1799,272 @@ _string_matches_template_literal :: proc(c: ^Checker, text: string, tpl_id: ct.T
 	if tpl == nil || len(tpl.texts) == 0 {
 		return false
 	}
-	// Check prefix and suffix match cleanly; full regex/backtracking is expanded in Phase 3.
-	prefix := tpl.texts[0]
-	suffix := tpl.texts[len(tpl.texts) - 1]
-	if !strings.has_prefix(text, prefix) || !strings.has_suffix(text, suffix) {
+	texts, e1 := make([]string, len(tpl.texts), c.heap_alloc)
+	types, e2 := make([]ct.Type_Id, len(tpl.types), c.heap_alloc)
+	if e1 != nil || e2 != nil {
+		delete(texts, c.heap_alloc)
+		delete(types, c.heap_alloc)
 		return false
 	}
-	if len(text) < len(prefix) + len(suffix) {
+	defer {
+		delete(texts, c.heap_alloc)
+		delete(types, c.heap_alloc)
+	}
+	copy(texts, tpl.texts)
+	copy(types, tpl.types)
+	return _match_string_to_template_segments(c, text, texts, types, 0, 0)
+}
+
+@(private = "file", require_results)
+_match_string_to_template_segments :: proc(
+	c: ^Checker,
+	rem: string,
+	texts: []string,
+	types: []ct.Type_Id,
+	idx: int,
+	depth: int,
+) -> bool {
+	if depth >= 32 {
 		return false
 	}
-	if len(tpl.types) == 0 {
-		return text == prefix
+	if idx >= len(types) {
+		return rem == texts[idx]
 	}
-	// For single-hole `${string}` / `${number}` / `${boolean}` checks:
-	if len(tpl.types) == 1 {
-		middle := text[len(prefix):len(text) - len(suffix)]
-		hole := tpl.types[0]
-		hf := ct.store_flags(&c.store, hole)
-		if .String in hf || .Any in hf {
-			return true
+	prefix := texts[idx]
+	if !strings.has_prefix(rem, prefix) {
+		return false
+	}
+	after_pre := rem[len(prefix):]
+	hole := types[idx]
+	next_sep := texts[idx + 1]
+
+	// Last placeholder: strip trailing suffix and validate the entire middle slice.
+	if idx == len(types) - 1 {
+		if !strings.has_suffix(after_pre, next_sep) {
+			return false
 		}
-		if .Number in hf {
-			return _is_numeric_prop_name(middle)
+		piece := after_pre[:len(after_pre) - len(next_sep)]
+		return _string_matches_template_hole(c, piece, hole)
+	}
+
+	// Non-empty separator: try each occurrence of `next_sep` (backtracking on failure).
+	if len(next_sep) > 0 {
+		search_from := 0
+		for search_from <= len(after_pre) {
+			rel := strings.index(after_pre[search_from:], next_sep)
+			if rel < 0 {
+				break
+			}
+			split := search_from + rel
+			if _string_matches_template_hole(c, after_pre[:split], hole) {
+				if _match_string_to_template_segments(c, after_pre[split:], texts, types, idx + 1, depth + 1) {
+					return true
+				}
+			}
+			search_from = split + 1
 		}
-		if .Boolean in hf {
-			return middle == "true" || middle == "false"
-		}
-		if .String_Literal in hf {
-			if lit := ct.store_literal(&c.store, hole); lit != nil {
-				return middle == lit.raw_text
+		return false
+	}
+
+	// Adjacent placeholders with empty separator: try splits bounded to string length.
+	for split in 0 ..= len(after_pre) {
+		if _string_matches_template_hole(c, after_pre[:split], hole) {
+			if _match_string_to_template_segments(c, after_pre[split:], texts, types, idx + 1, depth + 1) {
+				return true
 			}
 		}
 	}
-	return true
+	return false
+}
+
+@(private = "file", require_results)
+_string_matches_template_hole :: proc(c: ^Checker, piece: string, hole: ct.Type_Id) -> bool {
+	h := ct.store_header(&c.store, hole)
+	if h == nil {
+		return false
+	}
+	hf := h.flags
+	if (.String in hf) || (.Any in hf) || (.Error_Flag in hf) {
+		return true
+	}
+	if .Never in hf {
+		return false
+	}
+	if .Number in hf {
+		_, ok := _parse_ts_number_str(piece)
+		return ok
+	}
+	if .BigInt in hf {
+		return _is_ts_bigint_str(piece)
+	}
+	if .Boolean in hf {
+		return piece == "true" || piece == "false"
+	}
+	if .Null in hf {
+		return piece == "null"
+	}
+	if .Undefined in hf {
+		return piece == "undefined"
+	}
+	if h.kind == .Literal {
+		if lit := ct.store_literal(&c.store, hole); lit != nil {
+			switch lit.kind {
+			case .String, .Number:
+				return piece == lit.raw_text
+			case .BigInt:
+				raw := lit.raw_text
+				if len(raw) > 0 && raw[len(raw) - 1] == 'n' {
+					raw = raw[:len(raw) - 1]
+				}
+				return piece == raw
+			case .Boolean:
+				return piece == ("true" if lit.bool_val else "false")
+			}
+		}
+		return false
+	}
+	if h.kind == .Template_Literal {
+		return _string_matches_template_literal(c, piece, hole)
+	}
+	if h.kind == .String_Mapping {
+		if sm := ct.store_string_mapping(&c.store, hole); sm != nil {
+			transformed := transform_string_by_mapping(c, sm.kind, piece)
+			return transformed == piece && _string_matches_template_hole(c, piece, sm.target)
+		}
+	}
+	if h.kind == .Union {
+		if u := ct.store_union(&c.store, hole); u != nil {
+			for m in u.types {
+				if _string_matches_template_hole(c, piece, m) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_relate_template_to_template :: proc(
+	c: ^Checker,
+	src_id, tgt_id: ct.Type_Id,
+	kind: Relation_Kind,
+) -> ct.Ternary {
+	if src_id == tgt_id {
+		return .True
+	}
+	st := ct.store_template_literal(&c.store, src_id)
+	tt := ct.store_template_literal(&c.store, tgt_id)
+	if st == nil || tt == nil || len(st.texts) == 0 || len(tt.texts) == 0 {
+		return .False
+	}
+
+	// Copy slices locally before recursive calls.
+	s_texts, e1 := make([]string, len(st.texts), c.heap_alloc)
+	s_types, e2 := make([]ct.Type_Id, len(st.types), c.heap_alloc)
+	t_texts, e3 := make([]string, len(tt.texts), c.heap_alloc)
+	t_types, e4 := make([]ct.Type_Id, len(tt.types), c.heap_alloc)
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil {
+		delete(s_texts, c.heap_alloc)
+		delete(s_types, c.heap_alloc)
+		delete(t_texts, c.heap_alloc)
+		delete(t_types, c.heap_alloc)
+		return .False
+	}
+	defer {
+		delete(s_texts, c.heap_alloc)
+		delete(s_types, c.heap_alloc)
+		delete(t_texts, c.heap_alloc)
+		delete(t_types, c.heap_alloc)
+	}
+	copy(s_texts, st.texts)
+	copy(s_types, st.types)
+	copy(t_texts, tt.texts)
+	copy(t_types, tt.types)
+
+	if kind == .Identity {
+		if len(s_texts) != len(t_texts) || len(s_types) != len(t_types) {
+			return .False
+		}
+		for i in 0 ..< len(s_texts) {
+			if s_texts[i] != t_texts[i] {
+				return .False
+			}
+		}
+		for i in 0 ..< len(s_types) {
+			if _relate_types(c, s_types[i], t_types[i], .Identity, false) == .False {
+				return .False
+			}
+		}
+		return .True
+	}
+
+	// Fast case 1: identical static segments -> compare placeholders pairwise!
+	if len(s_texts) == len(t_texts) && len(s_types) == len(t_types) {
+		same_texts := true
+		for i in 0 ..< len(s_texts) {
+			if s_texts[i] != t_texts[i] {
+				same_texts = false
+				break
+			}
+		}
+		if same_texts {
+			result := ct.Ternary.True
+			for i in 0 ..< len(s_types) {
+				r := _relate_template_placeholder(c, s_types[i], t_types[i], kind)
+				if r == .False {
+					return .False
+				}
+				result = ct.ternary_and(result, r)
+			}
+			return result
+		}
+	}
+
+	// Fast case 2: target is single `${string}` (or `${any}`) with prefix & suffix
+	// (e.g. `` `onClick_${number}` `` -> `` `on${string}` ``, `` `a_${number}_b` `` -> `` `a_${string}_b` ``).
+	if len(t_types) == 1 && (t_types[0] == ct.TYPE_STRING || t_types[0] == ct.TYPE_ANY) {
+		if strings.has_prefix(s_texts[0], t_texts[0]) &&
+			strings.has_suffix(s_texts[len(s_texts) - 1], t_texts[1]) {
+			return .True
+		}
+		return .False
+	}
+
+	// General prefix/suffix & hole check when target has multiple segments.
+	if !strings.has_prefix(s_texts[0], t_texts[0]) ||
+		!strings.has_suffix(s_texts[len(s_texts) - 1], t_texts[len(t_texts) - 1]) {
+		return .False
+	}
+	if len(t_types) == 1 {
+		// Single non-string hole in target: only succeeds if source collapses cleanly within that hole.
+		if len(s_types) == 1 && s_texts[0] == t_texts[0] && s_texts[1] == t_texts[1] {
+			return _relate_template_placeholder(c, s_types[0], t_types[0], kind)
+		}
+	}
+	return .False
+}
+
+// Relate two types in template-literal interpolation position (where `${number}`, `${bigint}`,
+// `${boolean}`, `${null}`, `${undefined}` are all subtypes of `${string}`!).
+@(private = "file", require_results)
+_relate_template_placeholder :: proc(
+	c: ^Checker,
+	s_hole, t_hole: ct.Type_Id,
+	kind: Relation_Kind,
+) -> ct.Ternary {
+	if s_hole == t_hole {
+		return .True
+	}
+	if t_hole == ct.TYPE_STRING || t_hole == ct.TYPE_ANY {
+		sf := ct.store_flags(&c.store, s_hole)
+		if (sf & (ct.TYPE_FLAGS_STRING_LIKE | ct.TYPE_FLAGS_NUMBER_LIKE | ct.TYPE_FLAGS_BIGINT_LIKE |
+			ct.TYPE_FLAGS_BOOLEAN_LIKE | ct.TYPE_FLAGS_NULLABLE | ct.Type_Flags{.Any, .Never})) != {} {
+			return .True
+		}
+	}
+	return _relate_types(c, s_hole, t_hole, kind, false)
 }
 
 // =============================================================================
