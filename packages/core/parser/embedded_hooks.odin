@@ -59,7 +59,8 @@ Ts_Type_Params_Result :: struct {
 // Reusable embedded expression parser session that amortizes the ~1.8 KB Parser+Lexer
 // initialization across all `{...}` expressions within a single host file (Astro/Svelte/Vue).
 // Re-entrant invocations (e.g. from `host_primary_expr_hook` while an outer expression is live)
-// transparently fall back to a stack-local Parser.
+// lazily chain to a reusable `nested` session in the same arena so even nested JSX expressions
+// avoid full stack-local Parser initialization.
 Embedded_Session :: struct {
 	p:            Parser,
 	sf:           source.Source_File,
@@ -68,6 +69,7 @@ Embedded_Session :: struct {
 	a:            ^arena.Arena,
 	bag:          ^diag.Diag_Bag,
 	opts:         Parse_Options,
+	nested:       ^Embedded_Session,
 	initialized:  bool,
 	in_use:       bool,
 }
@@ -87,10 +89,25 @@ embedded_session_init :: proc(
 	sess.bag = bag
 	sess.opts = opts
 	sess.opts.skip_module_record = true
+	sess.nested = nil
 	sess.in_use = false
 	sess.sf = _make_sub_source_from_offset(host_sf, host_sf.desc.base_offset if host_sf != nil else 0, section_desc)
 	_parser_init(&sess.p, a, &sess.sf, bag, sess.opts, {})
 	sess.initialized = true
+}
+
+@(private = "file", cold, require_results)
+_embedded_session_acquire_nested :: #force_no_inline proc(sess: ^Embedded_Session) -> ^Embedded_Session {
+	if sess.nested != nil {
+		return sess.nested
+	}
+	sub, err := arena.alloc_uninit(sess.a, Embedded_Session)
+	if err != nil {
+		return nil
+	}
+	embedded_session_init(sub, sess.a, sess.host_sf, sess.section_desc, sess.bag, sess.opts)
+	sess.nested = sub
+	return sub
 }
 
 // Parse an embedded expression prefix using `sess`, resetting only hot cursor state (~80 B)
@@ -114,8 +131,20 @@ embedded_session_parse_expression_prefix :: proc(
 		}
 	}
 
-	// Re-entrant call from inside `host_primary_expr_hook`: use stack-local Parser cleanly.
+	// Re-entrant call from inside `host_primary_expr_hook`: lazily reuse a chained session
+	// in the same arena, falling back to stack-local Parser only if arena allocation fails.
 	if sess.in_use {
+		if sub := _embedded_session_acquire_nested(sess); sub != nil {
+			return embedded_session_parse_expression_prefix(
+				sub,
+				start_offset,
+				stop_set,
+				end_offset = end_offset,
+				allow_sequence = allow_sequence,
+				allow_await = allow_await,
+				disallow_ts_as = disallow_ts_as,
+			)
+		}
 		if end_offset > start_offset {
 			bounded := _make_sub_source_from_range(sess.host_sf, sp.from_bounds(start_offset, end_offset), sess.section_desc)
 			return parse_expression_prefix(
@@ -174,7 +203,6 @@ embedded_session_parse_expression_prefix :: proc(
 	sess.sf.desc.base_offset = new_base
 
 	p := &sess.p
-	p.cur_tok = {}
 	p.prev_token_end = new_base
 	p.next_node_id = 1
 	p.depth = 0
@@ -187,7 +215,6 @@ embedded_session_parse_expression_prefix :: proc(
 		p.ctx += {.Disallow_As_Expr}
 	}
 	p.fatal_error_set = false
-	p.present_kinds = {}
 	p.initial_diag_len = len(p.bag.items) if p.bag != nil else 0
 	p.program_flags = {}
 	p.recovery_count = 0

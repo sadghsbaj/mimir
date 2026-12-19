@@ -39,9 +39,57 @@ SEEN_ATTRS_INLINE_CAP :: 16
 @(private = "file")
 Seen_Attrs :: struct {
 	inline_buf: [SEEN_ATTRS_INLINE_CAP]string,
+	overflow:   ^map[string]struct{},
 	inline_len: int,
-	use_set:    bool,
-	set:        map[string]struct{},
+}
+
+@(private = "file")
+Scratch :: struct($T: typeid) {
+	data: [^]T,
+	len:  int,
+	cap:  int,
+}
+
+@(private = "file", require_results)
+scratch_push :: #force_inline proc(p: ^Parser, s: ^Scratch($T), val: T) -> bool #no_bounds_check {
+	n := s.len
+	if intrinsics.likely(n < s.cap) {
+		s.data[n] = val
+		s.len = n + 1
+		return true
+	}
+	return _scratch_push_grow(p, s, val)
+}
+
+@(private = "file", cold, require_results)
+_scratch_push_grow :: #force_no_inline proc(p: ^Parser, s: ^Scratch($T), val: T) -> bool #no_bounds_check {
+	new_cap := max(s.cap * 2, 32)
+	buf, err := arena.alloc_slice(p.a, T, new_cap)
+	if err != nil {
+		emit_oom(p)
+		return false
+	}
+	if s.len > 0 {
+		copy(buf[:s.len], s.data[:s.len])
+	}
+	s.data = raw_data(buf)
+	s.cap = new_cap
+	s.data[s.len] = val
+	s.len += 1
+	return true
+}
+
+@(private = "file")
+scratch_truncate :: #force_inline proc "contextless" (s: ^Scratch($T), new_len: int) {
+	s.len = new_len
+}
+
+@(private = "file", require_results)
+scratch_slice :: #force_inline proc "contextless" (s: ^Scratch($T), base: int) -> []T #no_bounds_check {
+	if s.len <= base {
+		return nil
+	}
+	return s.data[base:s.len]
 }
 
 @(private = "file")
@@ -70,9 +118,9 @@ Parser :: struct {
 	matched_close_span:     sp.Span,
 	matched_close_valid:    bool,
 	open_stack_base:        int,
-	open_stack:             [dynamic]Open_Entry,
-	node_scratch:           [dynamic]Node,
-	attr_scratch:           [dynamic]Attr_Item,
+	open_stack:             Scratch(Open_Entry),
+	node_scratch:           Scratch(Node),
+	attr_scratch:           Scratch(Attr_Item),
 	scripts:                [dynamic]^Script_Block,
 	styles:                 [dynamic]^Style_Block,
 	js_sess:                ^js_parser.Embedded_Session,
@@ -194,6 +242,10 @@ parse :: proc(
 		return Parse_Result{doc = nil, has_errors = true, oom_hit = true}
 	}
 
+	open_inline: [32]Open_Entry = ---
+	node_inline: [64]Node = ---
+	attr_inline: [16]Attr_Item = ---
+
 	p := Parser{
 		a              = a,
 		alloc          = alloc,
@@ -207,16 +259,13 @@ parse :: proc(
 		max_depth      = max_depth,
 		max_recoveries = max_rec,
 		next_id        = 1,
+		open_stack     = Scratch(Open_Entry){data = &open_inline[0], len = 0, cap = len(open_inline)},
+		node_scratch   = Scratch(Node){data = &node_inline[0], len = 0, cap = len(node_inline)},
+		attr_scratch   = Scratch(Attr_Item){data = &attr_inline[0], len = 0, cap = len(attr_inline)},
 		doc            = doc,
 	}
-	p.open_stack.allocator = alloc
-	p.node_scratch.allocator = alloc
-	p.attr_scratch.allocator = alloc
 	p.scripts.allocator = alloc
 	p.styles.allocator = alloc
-	_ = non_zero_reserve(&p.open_stack, 32)
-	_ = non_zero_reserve(&p.node_scratch, 128)
-	_ = non_zero_reserve(&p.attr_scratch, 16)
 
 	children := parse_document_body(&p)
 
@@ -355,6 +404,38 @@ active_bag :: #force_inline proc "contextless" (p: ^Parser) -> ^diag.Diag_Bag {
 }
 
 @(private = "file", require_results)
+alloc_node_raw :: #force_inline proc(p: ^Parser, $T: typeid, kind: Node_Kind, span: sp.Span, flags: Node_Flags = {}) -> ^T {
+	if intrinsics.unlikely(p.oom_hit) {
+		return nil
+	}
+	ptr, err := arena.alloc_uninit(p.a, T)
+	if intrinsics.unlikely(err != nil) {
+		emit_oom(p)
+		return nil
+	}
+	ptr.header = Node_Header{
+		span  = span,
+		id    = next_node_id(p),
+		kind  = kind,
+		flags = flags,
+	}
+	return ptr
+}
+
+@(private = "file", require_results)
+alloc_struct_raw :: #force_inline proc(p: ^Parser, $T: typeid) -> ^T {
+	if intrinsics.unlikely(p.oom_hit) {
+		return nil
+	}
+	ptr, err := arena.alloc_uninit(p.a, T)
+	if intrinsics.unlikely(err != nil) {
+		emit_oom(p)
+		return nil
+	}
+	return ptr
+}
+
+@(private = "file", require_results)
 alloc_node :: #force_inline proc(p: ^Parser, val: $T, kind: Node_Kind) -> ^T {
 	if intrinsics.unlikely(p.oom_hit) {
 		return nil
@@ -385,27 +466,43 @@ alloc_struct :: #force_inline proc(p: ^Parser, val: $T) -> ^T {
 }
 
 @(private = "file", require_results)
-clone_nodes :: #force_inline proc(p: ^Parser, items: []Node) -> []Node {
-	if len(items) == 0 || intrinsics.unlikely(p.oom_hit) {
+clone_nodes :: #force_inline proc(p: ^Parser, items: []Node) -> []Node #no_bounds_check {
+	n := len(items)
+	if n == 0 || intrinsics.unlikely(p.oom_hit) {
 		return nil
 	}
-	dst, err := arena.alloc_slice_clone_fast(p.a, items)
+	dst, err := arena.alloc_slice(p.a, Node, n)
 	if intrinsics.unlikely(err != nil) {
 		emit_oom(p)
 		return nil
+	}
+	if n <= 4 {
+		for i in 0 ..< n {
+			dst[i] = items[i]
+		}
+	} else {
+		copy(dst, items)
 	}
 	return dst
 }
 
 @(private = "file", require_results)
-clone_attrs :: #force_inline proc(p: ^Parser, items: []Attr_Item) -> []Attr_Item {
-	if len(items) == 0 || intrinsics.unlikely(p.oom_hit) {
+clone_attrs :: #force_inline proc(p: ^Parser, items: []Attr_Item) -> []Attr_Item #no_bounds_check {
+	n := len(items)
+	if n == 0 || intrinsics.unlikely(p.oom_hit) {
 		return nil
 	}
-	dst, err := arena.alloc_slice_clone_fast(p.a, items)
+	dst, err := arena.alloc_slice(p.a, Attr_Item, n)
 	if intrinsics.unlikely(err != nil) {
 		emit_oom(p)
 		return nil
+	}
+	if n <= 4 {
+		for i in 0 ..< n {
+			dst[i] = items[i]
+		}
+	} else {
+		copy(dst, items)
 	}
 	return dst
 }
@@ -468,8 +565,8 @@ astro_expr_parse_opts :: proc "contextless" (p: ^Parser) -> js_parser.Parse_Opti
 // =============================================================================
 
 @(private = "file", require_results)
-seen_attrs_insert :: #force_inline proc(p: ^Parser, s: ^Seen_Attrs, key: string) -> (is_dup: bool) {
-	if intrinsics.likely(!s.use_set) {
+seen_attrs_insert :: #force_inline proc(p: ^Parser, s: ^Seen_Attrs, key: string) -> (is_dup: bool) #no_bounds_check {
+	if intrinsics.likely(s.overflow == nil) {
 		n := s.inline_len
 		if n == 0 {
 			s.inline_buf[0] = key
@@ -496,11 +593,16 @@ seen_attrs_insert :: #force_inline proc(p: ^Parser, s: ^Seen_Attrs, key: string)
 		}
 		return _seen_attrs_insert_overflow(p, s, key)
 	}
-	return _seen_attrs_insert_map(s, key)
+	return _seen_attrs_insert_map(s.overflow, key)
 }
 
 @(private = "file", cold, require_results)
 _seen_attrs_insert_overflow :: #force_no_inline proc(p: ^Parser, s: ^Seen_Attrs, key: string) -> bool {
+	mp, aerr := arena.alloc(p.a, map[string]struct{})
+	if aerr != nil {
+		emit_oom(p)
+		return false
+	}
 	m, merr := make(map[string]struct{}, SEEN_ATTRS_INLINE_CAP * 2, p.alloc)
 	if merr != .None {
 		emit_oom(p)
@@ -509,17 +611,17 @@ _seen_attrs_insert_overflow :: #force_no_inline proc(p: ^Parser, s: ^Seen_Attrs,
 	for i in 0 ..< s.inline_len {
 		m[s.inline_buf[i]] = {}
 	}
-	s.set = m
-	s.use_set = true
-	return _seen_attrs_insert_map(s, key)
+	mp^ = m
+	s.overflow = mp
+	return _seen_attrs_insert_map(mp, key)
 }
 
 @(private = "file", cold, require_results)
-_seen_attrs_insert_map :: #force_no_inline proc(s: ^Seen_Attrs, key: string) -> bool {
-	if key in s.set {
+_seen_attrs_insert_map :: #force_no_inline proc(m: ^map[string]struct{}, key: string) -> bool {
+	if key in m^ {
 		return true
 	}
-	s.set[key] = {}
+	m^[key] = {}
 	return false
 }
 
@@ -529,8 +631,8 @@ _seen_attrs_insert_map :: #force_no_inline proc(s: ^Seen_Attrs, key: string) -> 
 
 @(private = "file", require_results)
 parse_document_body :: proc(p: ^Parser) -> []Node {
-	base := len(p.node_scratch)
-	defer resize(&p.node_scratch, base)
+	base := p.node_scratch.len
+	defer scratch_truncate(&p.node_scratch, base)
 
 	// Phase 1: Check for optional leading frontmatter `--- ... ---`.
 	// Leading whitespace and HTML comments (`<!-- ... -->`) are allowed before the opening fence.
@@ -540,9 +642,7 @@ parse_document_body :: proc(p: ^Parser) -> []Node {
 		if sc_at_eof(&p.sc) {
 			if p.sc.pos > ws_start {
 				if txt := make_text_node(p, ws_start, p.sc.pos, decode = false); txt != nil {
-					if _, aerr := append(&p.node_scratch, Node(txt)); aerr != nil {
-						emit_oom(p)
-					}
+					_ = scratch_push(p, &p.node_scratch, Node(txt))
 				}
 			}
 			break
@@ -552,15 +652,11 @@ parse_document_body :: proc(p: ^Parser) -> []Node {
 		if sc_starts_with(&p.sc, "<!--") {
 			if p.sc.pos > ws_start {
 				if txt := make_text_node(p, ws_start, p.sc.pos, decode = false); txt != nil {
-					if _, aerr := append(&p.node_scratch, Node(txt)); aerr != nil {
-						emit_oom(p)
-					}
+					_ = scratch_push(p, &p.node_scratch, Node(txt))
 				}
 			}
 			if cmt := parse_html_comment(p); cmt != nil {
-				if _, aerr := append(&p.node_scratch, Node(cmt)); aerr != nil {
-					emit_oom(p)
-				}
+				_ = scratch_push(p, &p.node_scratch, Node(cmt))
 			}
 			continue
 		}
@@ -578,7 +674,7 @@ parse_document_body :: proc(p: ^Parser) -> []Node {
 
 	// Phase 2: Parse template children until EOF.
 	parse_children_into_scratch(p, 0, .HTML, allow_top_missing_fm_check = (p.doc.frontmatter == nil))
-	return clone_nodes(p, p.node_scratch[base:])
+	return clone_nodes(p, scratch_slice(&p.node_scratch, base))
 }
 
 @(private = "file")
@@ -740,8 +836,7 @@ parse_children_into_scratch :: proc(
 				p.seen_top_markup = true
 			}
 			if expr_node := parse_expression(p, depth); expr_node != nil {
-				if _, aerr := append(&p.node_scratch, Node(expr_node)); aerr != nil {
-					emit_oom(p)
+				if !scratch_push(p, &p.node_scratch, Node(expr_node)) {
 					break
 				}
 			}
@@ -766,8 +861,7 @@ parse_children_into_scratch :: proc(
 					p.seen_top_markup = true
 				}
 				if node, ok := parse_start_tag(p, depth, ns); ok {
-					if _, aerr := append(&p.node_scratch, node); aerr != nil {
-						emit_oom(p)
+					if !scratch_push(p, &p.node_scratch, node) {
 						break
 					}
 				}
@@ -778,8 +872,7 @@ parse_children_into_scratch :: proc(
 			if b1 == '!' {
 				if sc_starts_with(&p.sc, "<!--") {
 					if cmt := parse_html_comment(p); cmt != nil {
-						if _, aerr := append(&p.node_scratch, Node(cmt)); aerr != nil {
-							emit_oom(p)
+						if !scratch_push(p, &p.node_scratch, Node(cmt)) {
 							break
 						}
 					}
@@ -790,8 +883,7 @@ parse_children_into_scratch :: proc(
 						p.seen_top_markup = true
 					}
 					if dt := parse_doctype(p); dt != nil {
-						if _, aerr := append(&p.node_scratch, Node(dt)); aerr != nil {
-							emit_oom(p)
+						if !scratch_push(p, &p.node_scratch, Node(dt)) {
 							break
 						}
 					}
@@ -805,8 +897,7 @@ parse_children_into_scratch :: proc(
 					p.seen_top_markup = true
 				}
 				if frag := parse_fragment_shorthand(p, depth, ns, has_erroneous_attrs = false); frag != nil {
-					if _, aerr := append(&p.node_scratch, Node(frag)); aerr != nil {
-						emit_oom(p)
+					if !scratch_push(p, &p.node_scratch, Node(frag)) {
 						break
 					}
 				}
@@ -819,8 +910,7 @@ parse_children_into_scratch :: proc(
 					p.seen_top_markup = true
 				}
 				if frag := parse_fragment_shorthand(p, depth, ns, has_erroneous_attrs = true); frag != nil {
-					if _, aerr := append(&p.node_scratch, Node(frag)); aerr != nil {
-						emit_oom(p)
+					if !scratch_push(p, &p.node_scratch, Node(frag)) {
 						break
 					}
 				}
@@ -846,8 +936,7 @@ parse_children_into_scratch :: proc(
 			check_missing_frontmatter_open(p, text_start, p.sc.pos)
 		}
 		if txt := make_text_node(p, text_start, p.sc.pos, decode = needs_decode); txt != nil {
-			if _, aerr := append(&p.node_scratch, Node(txt)); aerr != nil {
-				emit_oom(p)
+			if !scratch_push(p, &p.node_scratch, Node(txt)) {
 				break
 			}
 		}
@@ -872,12 +961,13 @@ make_text_node :: #force_inline proc(p: ^Parser, start, end: int, decode: bool) 
 			}
 		}
 	}
-	return alloc_node(p, Text{
-		header       = Node_Header{span = sc_span(&p.sc, start, end), flags = flags},
-		raw          = raw,
-		decoded      = decoded,
-		has_entities = has_entities,
-	}, .Text)
+	txt := alloc_node_raw(p, Text, .Text, sc_span(&p.sc, start, end), flags)
+	if intrinsics.likely(txt != nil) {
+		txt.raw = raw
+		txt.decoded = decoded
+		txt.has_entities = has_entities
+	}
+	return txt
 }
 
 @(private = "file", require_results)
@@ -1055,25 +1145,24 @@ parse_fragment_shorthand :: proc(
 	} else if open_unclosed {
 		flags += {.Unclosed}
 	} else {
-		stack_idx := len(p.open_stack)
-		if _, aerr := append(&p.open_stack, Open_Entry{
-			kind      = .Fragment,
-			tag_name  = "",
+		stack_idx := p.open_stack.len
+		if !scratch_push(p, &p.open_stack, Open_Entry{
+			kind       = .Fragment,
+			tag_name   = "",
 			lower_name = "",
-			ns        = ns,
-			open_span = open_span,
-		}); aerr != nil {
-			emit_oom(p)
+			ns         = ns,
+			open_span  = open_span,
+		}) {
 			return nil
 		}
 
-		cbase := len(p.node_scratch)
+		cbase := p.node_scratch.len
 		parse_children_into_scratch(p, depth + 1, ns)
-		children = clone_nodes(p, p.node_scratch[cbase:])
-		resize(&p.node_scratch, cbase)
+		children = clone_nodes(p, scratch_slice(&p.node_scratch, cbase))
+		scratch_truncate(&p.node_scratch, cbase)
 
 		// Check if matching `</>` closed us.
-		if len(p.open_stack) == stack_idx + 1 {
+		if p.open_stack.len == stack_idx + 1 {
 			if intrinsics.likely(p.matched_close_valid) {
 				close_span = p.matched_close_span
 				p.matched_close_valid = false
@@ -1085,7 +1174,7 @@ parse_fragment_shorthand :: proc(
 				flags += {.Unclosed}
 				emit_error(p, DIAG_H_ASTRO_UNCLOSED_ELEMENT, open_span, "astro.unclosed_fragment", "unclosed <> fragment", expected = "</>")
 			}
-			resize(&p.open_stack, stack_idx)
+			scratch_truncate(&p.open_stack, stack_idx)
 		} else {
 			// Already unwound by an enclosing mismatched end tag; emit unclosed diagnostic.
 			flags += {.Unclosed}
@@ -1668,19 +1757,20 @@ parse_component :: proc(
 		})
 	}
 
-	return alloc_node(p, Component{
-		header            = Node_Header{span = sc_span(&p.sc, open_start, p.sc.pos), flags = flags},
-		open_span         = open_span,
-		close_span        = close_span,
-		name              = name,
-		name_span         = name_span,
-		attrs             = attrs,
-		children          = children,
-		is_self_closing   = self_closing,
-		is_fragment_named = is_frag_named,
-		is_member_expr    = is_member,
-		is_raw            = is_raw,
-	}, .Component)
+	comp := alloc_node_raw(p, Component, .Component, sc_span(&p.sc, open_start, p.sc.pos), flags)
+	if intrinsics.likely(comp != nil) {
+		comp.open_span = open_span
+		comp.close_span = close_span
+		comp.name = name
+		comp.name_span = name_span
+		comp.attrs = attrs
+		comp.children = children
+		comp.is_self_closing = self_closing
+		comp.is_fragment_named = is_frag_named
+		comp.is_member_expr = is_member
+		comp.is_raw = is_raw
+	}
+	return comp
 }
 
 @(private = "file", require_results)
@@ -1784,21 +1874,22 @@ parse_element :: proc(
 		}
 	}
 
-	return alloc_node(p, Element{
-		header            = Node_Header{span = sc_span(&p.sc, open_start, p.sc.pos), flags = flags},
-		open_span         = open_span,
-		close_span        = close_span,
-		name              = name,
-		name_lower        = name_lower,
-		name_span         = name_span,
-		attrs             = attrs,
-		children          = children,
-		ns                = ns,
-		is_void           = is_void,
-		is_self_closing   = self_closing,
-		is_custom_element = is_custom,
-		is_raw            = is_raw,
-	}, .Element)
+	el := alloc_node_raw(p, Element, .Element, sc_span(&p.sc, open_start, p.sc.pos), flags)
+	if intrinsics.likely(el != nil) {
+		el.open_span = open_span
+		el.close_span = close_span
+		el.name = name
+		el.name_lower = name_lower
+		el.name_span = name_span
+		el.attrs = attrs
+		el.children = children
+		el.ns = ns
+		el.is_void = is_void
+		el.is_self_closing = self_closing
+		el.is_custom_element = is_custom
+		el.is_raw = is_raw
+	}
+	return el
 }
 
 @(private = "file", require_results)
@@ -1852,8 +1943,8 @@ parse_rcdata_children :: proc(
 ) -> (children: []Node, close_span: sp.Span, flags: Node_Flags) {
 	flags = base_flags
 	close_span = sp.SPAN_NONE
-	cbase := len(p.node_scratch)
-	defer resize(&p.node_scratch, cbase)
+	cbase := p.node_scratch.len
+	defer scratch_truncate(&p.node_scratch, cbase)
 
 	allow_expr := p.no_expr_depth == 0
 	stop_on_rbrace := p.expr_embed_depth > 0
@@ -1867,8 +1958,7 @@ parse_rcdata_children :: proc(
 		}
 		if b == '{' && allow_expr {
 			if expr_node := parse_expression(p, depth + 1); expr_node != nil {
-				if _, aerr := append(&p.node_scratch, Node(expr_node)); aerr != nil {
-					emit_oom(p)
+				if !scratch_push(p, &p.node_scratch, Node(expr_node)) {
 					break
 				}
 			}
@@ -1895,13 +1985,15 @@ parse_rcdata_children :: proc(
 		if b == '<' || (b == '{' && !allow_expr) {
 			p.sc.pos += 1
 		}
-		p.sc.pos = simd_find_astro_text_stop(p.sc.src, p.sc.pos, p.sc.end, allow_expr, stop_on_rbrace)
-		if p.sc.pos == text_start {
-			p.sc.pos += 1
+		stop_pos, needs_decode := simd_find_astro_text_stop_with_ent(p.sc.src, p.sc.pos, p.sc.end, allow_expr, stop_on_rbrace)
+		if stop_pos == text_start {
+			stop_pos += 1
+			c0 := p.sc.src[text_start]
+			needs_decode = c0 == '&' || c0 == '\r'
 		}
-		if txt := make_text_node(p, text_start, p.sc.pos, decode = true); txt != nil {
-			if _, aerr := append(&p.node_scratch, Node(txt)); aerr != nil {
-				emit_oom(p)
+		p.sc.pos = stop_pos
+		if txt := make_text_node(p, text_start, p.sc.pos, decode = needs_decode); txt != nil {
+			if !scratch_push(p, &p.node_scratch, Node(txt)) {
 				break
 			}
 		}
@@ -1912,7 +2004,7 @@ parse_rcdata_children :: proc(
 		emit_error(p, DIAG_H_ASTRO_UNCLOSED_ELEMENT, open_span, "astro.unclosed_element", "unclosed RCDATA element", expected = lower_tag)
 	}
 
-	children = clone_nodes(p, p.node_scratch[cbase:])
+	children = clone_nodes(p, scratch_slice(&p.node_scratch, cbase))
 	return children, close_span, flags
 }
 
@@ -1927,18 +2019,17 @@ parse_element_children :: proc(
 	flags = base_flags
 	close_span = sp.SPAN_NONE
 
-	stack_idx := len(p.open_stack)
-	if _, aerr := append(&p.open_stack, entry); aerr != nil {
-		emit_oom(p)
+	stack_idx := p.open_stack.len
+	if !scratch_push(p, &p.open_stack, entry) {
 		return nil, sp.SPAN_NONE, flags
 	}
 
-	cbase := len(p.node_scratch)
+	cbase := p.node_scratch.len
 	parse_children_into_scratch(p, depth + 1, child_ns)
-	children = clone_nodes(p, p.node_scratch[cbase:])
-	resize(&p.node_scratch, cbase)
+	children = clone_nodes(p, scratch_slice(&p.node_scratch, cbase))
+	scratch_truncate(&p.node_scratch, cbase)
 
-	if len(p.open_stack) == stack_idx + 1 {
+	if p.open_stack.len == stack_idx + 1 {
 		// Fast path: `handle_end_tag` already matched and consumed our closing tag!
 		if intrinsics.likely(p.matched_close_valid) {
 			close_span = p.matched_close_span
@@ -1956,7 +2047,7 @@ parse_element_children :: proc(
 				expected = entry.tag_name,
 			)
 		}
-		resize(&p.open_stack, stack_idx)
+		scratch_truncate(&p.open_stack, stack_idx)
 	} else {
 		// Already unwound by an enclosing mismatched end tag; emit unclosed diagnostic for this element.
 		flags += {.Unclosed}
@@ -2042,8 +2133,8 @@ handle_end_tag :: proc(p: ^Parser, depth: u32) -> (should_break: bool) {
 	close_span := sc_span(&p.sc, start, tag_end)
 
 	// 1. Check if it matches the innermost open element (within current open_stack_base scope).
-	if len(p.open_stack) > p.open_stack_base {
-		top := p.open_stack[len(p.open_stack) - 1]
+	if p.open_stack.len > p.open_stack_base {
+		top := p.open_stack.data[p.open_stack.len - 1]
 		if intrinsics.likely(end_tag_matches_entry(top, close_name)) {
 			p.sc.pos = tag_end
 			p.matched_close_span = close_span
@@ -2081,8 +2172,8 @@ handle_end_tag :: proc(p: ^Parser, depth: u32) -> (should_break: bool) {
 
 	// 3. Search open_stack[open_stack_base ..< len-1] for a matching ancestor.
 	match_idx := -1
-	for idx := len(p.open_stack) - 2; idx >= p.open_stack_base; idx -= 1 {
-		if end_tag_matches_entry(p.open_stack[idx], close_name) {
+	for idx := p.open_stack.len - 2; idx >= p.open_stack_base; idx -= 1 {
+		if end_tag_matches_entry(p.open_stack.data[idx], close_name) {
 			match_idx = idx
 			break
 		}
@@ -2090,7 +2181,7 @@ handle_end_tag :: proc(p: ^Parser, depth: u32) -> (should_break: bool) {
 
 	if match_idx >= 0 {
 		// Mismatched end tag closes an outer ancestor: emit diagnostic and unwind inner entries.
-		top := p.open_stack[len(p.open_stack) - 1]
+		top := p.open_stack.data[p.open_stack.len - 1]
 		emit_error(
 			p,
 			DIAG_H_ASTRO_MISMATCHED_END_TAG,
@@ -2101,7 +2192,7 @@ handle_end_tag :: proc(p: ^Parser, depth: u32) -> (should_break: bool) {
 			found = close_name,
 		)
 		// Unwind down to `match_idx + 1` so `match_idx` remains on top to consume `</...>`.
-		resize(&p.open_stack, match_idx + 1)
+		scratch_truncate(&p.open_stack, match_idx + 1)
 		_ = record_recovery(p, close_span)
 		return true
 	}
@@ -2146,13 +2237,13 @@ parse_tag_attrs :: proc(
 		}
 	}
 
-	abase := len(p.attr_scratch)
-	defer resize(&p.attr_scratch, abase)
+	abase := p.attr_scratch.len
+	defer scratch_truncate(&p.attr_scratch, abase)
 
-	// Uninitialized stack buffer (avoids 304-byte memset on every opening tag).
+	// Uninitialized inline buffer with zero map value on stack (eliminates 304-byte memset!).
 	seen: Seen_Attrs = ---
+	seen.overflow = nil
 	seen.inline_len = 0
-	seen.use_set = false
 
 	for !sc_at_eof(&p.sc) && !p.oom_hit {
 		sc_skip_ws(&p.sc)
@@ -2194,8 +2285,7 @@ parse_tag_attrs :: proc(
 					raw     = p.sc.src[c_start:p.sc.pos],
 					is_line = false,
 				}); tc != nil {
-					if _, aerr := append(&p.attr_scratch, Attr_Item(tc)); aerr != nil {
-						emit_oom(p)
+					if !scratch_push(p, &p.attr_scratch, Attr_Item(tc)) {
 						break
 					}
 				}
@@ -2212,8 +2302,7 @@ parse_tag_attrs :: proc(
 					raw     = p.sc.src[c_start:p.sc.pos],
 					is_line = true,
 				}); tc != nil {
-					if _, aerr := append(&p.attr_scratch, Attr_Item(tc)); aerr != nil {
-						emit_oom(p)
+					if !scratch_push(p, &p.attr_scratch, Attr_Item(tc)) {
 						break
 					}
 				}
@@ -2227,8 +2316,7 @@ parse_tag_attrs :: proc(
 		// `{...}` inside tag: Tag Comment `{/* */}`, Spread `{...props}`, or Shorthand `{prop}`.
 		if b == '{' {
 			if item, ok := parse_brace_attr_item(p, &seen); ok {
-				if _, aerr := append(&p.attr_scratch, item); aerr != nil {
-					emit_oom(p)
+				if !scratch_push(p, &p.attr_scratch, item) {
 					break
 				}
 			}
@@ -2275,9 +2363,15 @@ parse_tag_attrs :: proc(
 			emit_error(p, DIAG_H_ASTRO_DUPLICATE_ATTR, name_span, "astro.duplicate_attr", "duplicate attribute", found = raw_name)
 		}
 
-		// Optional `= value`.
+		// Optional `= value` (fast-path immediate `=` without ws skip).
 		ws_after_name := p.sc.pos
-		sc_skip_ws(&p.sc)
+		has_eq := false
+		if p.sc.pos < p.sc.end && p.sc.src[p.sc.pos] == '=' {
+			has_eq = true
+		} else {
+			sc_skip_ws(&p.sc)
+			has_eq = p.sc.pos < p.sc.end && p.sc.src[p.sc.pos] == '='
+		}
 
 		val_kind := Attr_Value_Kind.Boolean
 		val_span := sp.SPAN_NONE
@@ -2286,11 +2380,17 @@ parse_tag_attrs :: proc(
 		val_expr: js_ast.Expr
 		quote: u8 = 0
 
-		if !sc_at_eof(&p.sc) && sc_peek(&p.sc) == '=' {
+		if has_eq {
 			p.sc.pos += 1 // skip `=`
-			after_eq := p.sc.pos
-			sc_skip_ws(&p.sc)
-			had_ws_after_eq := p.sc.pos > after_eq
+			had_ws_after_eq := false
+			if p.sc.pos < p.sc.end {
+				nb := p.sc.src[p.sc.pos]
+				if nb != '"' && nb != '{' && nb != '\'' {
+					after_eq := p.sc.pos
+					sc_skip_ws(&p.sc)
+					had_ws_after_eq = p.sc.pos > after_eq
+				}
+			}
 			if sc_at_eof(&p.sc) || sc_peek(&p.sc) == '>' || (had_ws_after_eq && sc_peek(&p.sc) == '/' && sc_peek(&p.sc, 1) == '>') {
 				emit_error(p, DIAG_H_ASTRO_MISSING_ATTR_VALUE, sc_span(&p.sc, attr_start, p.sc.pos), "astro.missing_attr_value", "expected attribute value after `=`")
 			} else {
@@ -2399,7 +2499,7 @@ parse_tag_attrs :: proc(
 
 		attr_span := sc_span(&p.sc, attr_start, p.sc.pos)
 
-		if is_dir {
+		if intrinsics.unlikely(is_dir) {
 			#partial switch dir_prefix {
 			case .Client:
 				p.doc.doc_flags += {.Has_Client_Directive}
@@ -2412,30 +2512,28 @@ parse_tag_attrs :: proc(
 			case .Is_Raw:
 				has_is_raw = true
 			}
-			d := alloc_struct(p, Directive{
-				span          = attr_span,
-				name_span     = name_span,
-				value_span    = val_span,
-				full_name     = raw_name,
-				sub_name      = dir_sub,
-				raw_value     = raw_val,
-				decoded_value = decoded_val,
-				expr          = val_expr,
-				prefix        = dir_prefix,
-				value_kind    = val_kind,
-				quote         = quote,
-				is_duplicate  = is_dup,
-			})
-			if d != nil {
-				if _, aerr := append(&p.attr_scratch, Attr_Item(d)); aerr != nil {
-					emit_oom(p)
+			d := alloc_struct_raw(p, Directive)
+			if intrinsics.likely(d != nil) {
+				d.span = attr_span
+				d.name_span = name_span
+				d.value_span = val_span
+				d.full_name = raw_name
+				d.sub_name = dir_sub
+				d.raw_value = raw_val
+				d.decoded_value = decoded_val
+				d.expr = val_expr
+				d.prefix = dir_prefix
+				d.value_kind = val_kind
+				d.quote = quote
+				d.is_duplicate = is_dup
+				if !scratch_push(p, &p.attr_scratch, Attr_Item(d)) {
 					break
 				}
 			}
 		} else {
 			inline_sheet: ^css_ast.Stylesheet
-			if p.opts.parse_inline_styles && !is_component && len(name_lower) == 5 && name_lower == "style" &&
-			   (val_kind == .Quoted || val_kind == .Unquoted) && len(raw_val) > 0 && !p.oom_hit {
+			if intrinsics.unlikely(p.opts.parse_inline_styles && !is_component && len(name_lower) == 5 && name_lower == "style" &&
+			   (val_kind == .Quoted || val_kind == .Unquoted) && len(raw_val) > 0 && !p.oom_hit) {
 				inline_opts := css_parser.Css_Parse_Options{
 					source_opts = css_syntax.Css_Source_Options{
 						embedding = .Inline_Declarations,
@@ -2452,30 +2550,34 @@ parse_tag_attrs :: proc(
 				}
 			}
 
-			a := alloc_struct(p, Attribute{
-				span          = attr_span,
-				name_span     = name_span,
-				value_span    = val_span,
-				name          = raw_name,
-				name_lower    = name_lower,
-				raw_value     = raw_val,
-				decoded_value = decoded_val,
-				expr          = val_expr,
-				inline_style  = inline_sheet,
-				value_kind    = val_kind,
-				quote         = quote,
-				is_duplicate  = is_dup,
-			})
-			if a != nil {
-				if _, aerr := append(&p.attr_scratch, Attr_Item(a)); aerr != nil {
-					emit_oom(p)
+			a := alloc_struct_raw(p, Attribute)
+			if intrinsics.likely(a != nil) {
+				a.span = attr_span
+				a.name_span = name_span
+				a.value_span = val_span
+				a.name = raw_name
+				a.name_lower = name_lower
+				a.raw_value = raw_val
+				a.decoded_value = decoded_val
+				a.expr = val_expr
+				a.inline_style = inline_sheet
+				a.value_kind = val_kind
+				a.quote = quote
+				a.is_duplicate = is_dup
+				if !scratch_push(p, &p.attr_scratch, Attr_Item(a)) {
 					break
 				}
 			}
 		}
+
+		// Fast-path immediate closing `>` right after attribute value (avoids loop-top ws skip).
+		if p.sc.pos < p.sc.end && p.sc.src[p.sc.pos] == '>' {
+			p.sc.pos += 1
+			break
+		}
 	}
 
-	attrs = clone_attrs(p, p.attr_scratch[abase:])
+	attrs = clone_attrs(p, scratch_slice(&p.attr_scratch, abase))
 	return attrs, self_closing, open_unclosed, has_is_raw
 }
 
@@ -2863,12 +2965,16 @@ parse_expression :: proc(p: ^Parser, depth: u32) -> ^Expression {
 		emit_error(p, DIAG_H_ASTRO_UNCLOSED_EXPRESSION, sc_span(&p.sc, brace_start, p.sc.pos), "astro.unclosed_expression", "unclosed `{...}` expression", expected = "}")
 	}
 
-	return alloc_node(p, Expression{
-		header    = Node_Header{span = sc_span(&p.sc, brace_start, p.sc.pos), flags = flags},
-		expr_span = expr_span,
-		raw       = raw,
-		expr      = expr,
-	}, .Expression)
+	en := alloc_node_raw(p, Expression, .Expression, sc_span(&p.sc, brace_start, p.sc.pos), flags)
+	if intrinsics.likely(en != nil) {
+		en.expr_span = expr_span
+		en.raw = raw
+		en.expr = expr
+		en.implicit_children = nil
+		en.is_empty = false
+		en.is_comment_only = false
+	}
+	return en
 }
 
 // Attempt to parse `{ <...> }` or `{ <div>1</div> <div>2</div> }` or `{ <!-- comment --> }`
@@ -2890,10 +2996,10 @@ try_parse_implicit_markup_expr :: proc(
 	saved_scripts := len(p.scripts)
 	saved_styles := len(p.styles)
 
-	p.open_stack_base = len(p.open_stack)
+	p.open_stack_base = p.open_stack.len
 	p.expr_embed_depth += 1
 
-	cbase := len(p.node_scratch)
+	cbase := p.node_scratch.len
 	only_comments := true
 
 	// Parse first markup/comment node.
@@ -2916,23 +3022,21 @@ try_parse_implicit_markup_expr :: proc(
 	}
 
 	if !first_ok {
-		resize(&p.node_scratch, cbase)
+		scratch_truncate(&p.node_scratch, cbase)
 		p.open_stack_base = saved_open_base
 		p.expr_embed_depth = saved_embed
 		p.sc.pos = saved_pos
 		return nil, false
 	}
 
-	if _, aerr := append(&p.node_scratch, first_node); aerr != nil {
-		emit_oom(p)
-	}
+	_ = scratch_push(p, &p.node_scratch, first_node)
 
 	sc_skip_ws(&p.sc)
 	next_b := sc_peek(&p.sc)
 
 	// If followed by a JS operator (not `}`, not `<`, not EOF), fall back to full JS parser!
 	if !sc_at_eof(&p.sc) && next_b != '}' && next_b != '<' {
-		resize(&p.node_scratch, cbase)
+		scratch_truncate(&p.node_scratch, cbase)
 		resize(&p.scripts, saved_scripts)
 		resize(&p.styles, saved_styles)
 		if p.bag != nil && len(p.bag.items) > saved_bag_len {
@@ -2953,8 +3057,7 @@ try_parse_implicit_markup_expr :: proc(
 		}
 		if sc_starts_with(&p.sc, "<!--") {
 			if cmt := parse_html_comment(p); cmt != nil {
-				if _, aerr := append(&p.node_scratch, Node(cmt)); aerr != nil {
-					emit_oom(p)
+				if !scratch_push(p, &p.node_scratch, Node(cmt)) {
 					break
 				}
 			}
@@ -2963,8 +3066,7 @@ try_parse_implicit_markup_expr :: proc(
 		if sc_starts_with(&p.sc, "<>") {
 			only_comments = false
 			if frag := parse_fragment_shorthand(p, depth + 1, .HTML, has_erroneous_attrs = false); frag != nil {
-				if _, aerr := append(&p.node_scratch, Node(frag)); aerr != nil {
-					emit_oom(p)
+				if !scratch_push(p, &p.node_scratch, Node(frag)) {
 					break
 				}
 			}
@@ -2975,8 +3077,7 @@ try_parse_implicit_markup_expr :: proc(
 			if html.is_ascii_alpha(b1) || b1 == '_' || b1 == '$' {
 				only_comments = false
 				if n, ok := parse_start_tag(p, depth + 1, .HTML); ok {
-					if _, aerr := append(&p.node_scratch, n); aerr != nil {
-						emit_oom(p)
+					if !scratch_push(p, &p.node_scratch, n) {
 						break
 					}
 				}
@@ -3006,8 +3107,8 @@ try_parse_implicit_markup_expr :: proc(
 		}
 	}
 
-	implicit_children := clone_nodes(p, p.node_scratch[cbase:])
-	resize(&p.node_scratch, cbase)
+	implicit_children := clone_nodes(p, scratch_slice(&p.node_scratch, cbase))
+	scratch_truncate(&p.node_scratch, cbase)
 
 	expr_node := alloc_node(p, Expression{
 		header            = Node_Header{span = sc_span(&p.sc, brace_start, p.sc.pos), flags = flags},
@@ -3260,7 +3361,7 @@ _astro_host_expr_hook :: proc(
 	}
 
 	// Guard against runaway nesting through JS <-> Astro mutual recursion.
-	cur_depth := u32(len(p.open_stack)) + p.expr_embed_depth
+	cur_depth := u32(p.open_stack.len) + p.expr_embed_depth
 	if cur_depth >= p.max_depth {
 		if !p.depth_limit_emitted {
 			p.depth_limit_emitted = true
@@ -3274,7 +3375,7 @@ _astro_host_expr_hook :: proc(
 	saved_embed := p.expr_embed_depth
 
 	p.sc.pos = local_pos
-	p.open_stack_base = len(p.open_stack)
+	p.open_stack_base = p.open_stack.len
 	p.expr_embed_depth += 1
 
 	node: Node
@@ -3292,30 +3393,26 @@ _astro_host_expr_hook :: proc(
 	// without an explicit `<>...</>` wrapper (e.g. `return (<p>1</p> <h2>2</h2>)` or `cond && (<style>...</style> <div/>)`).
 	if parsed && !p.oom_hit {
 		after_first := p.sc.pos
-		next_pos := html.simd_skip_html_ws(p.sc.src, after_first, p.sc.end)
+		next_pos := fast_skip_ws_at(p.sc.src, after_first, p.sc.end)
 		if _looks_like_embedded_sibling_markup(p.sc.src, next_pos, p.sc.end) {
-			nbase := len(p.node_scratch)
-			defer resize(&p.node_scratch, nbase)
-			if _, aerr := append(&p.node_scratch, node); aerr != nil {
-				emit_oom(p)
-			} else {
+			nbase := p.node_scratch.len
+			defer scratch_truncate(&p.node_scratch, nbase)
+			if scratch_push(p, &p.node_scratch, node) {
 				for !p.oom_hit {
-					cand := html.simd_skip_html_ws(p.sc.src, p.sc.pos, p.sc.end)
+					cand := fast_skip_ws_at(p.sc.src, p.sc.pos, p.sc.end)
 					if !_looks_like_embedded_sibling_markup(p.sc.src, cand, p.sc.end) {
 						break
 					}
 					p.sc.pos = cand
 					if sc_starts_with(&p.sc, "<!--") {
 						if cnode := parse_html_comment(p); cnode != nil {
-							if _, aerr2 := append(&p.node_scratch, Node(cnode)); aerr2 != nil {
-								emit_oom(p)
+							if !scratch_push(p, &p.node_scratch, Node(cnode)) {
 								break
 							}
 						}
 					} else if p.sc.pos + 1 < p.sc.end && p.sc.src[p.sc.pos + 1] == '>' {
 						if frag := parse_fragment_shorthand(p, cur_depth, .HTML, has_erroneous_attrs = false); frag != nil {
-							if _, aerr2 := append(&p.node_scratch, Node(frag)); aerr2 != nil {
-								emit_oom(p)
+							if !scratch_push(p, &p.node_scratch, Node(frag)) {
 								break
 							}
 						} else {
@@ -3326,14 +3423,14 @@ _astro_host_expr_hook :: proc(
 						if !sok {
 							break
 						}
-						if _, aerr2 := append(&p.node_scratch, sib); aerr2 != nil {
-							emit_oom(p)
+						if !scratch_push(p, &p.node_scratch, sib) {
 							break
 						}
 					}
 				}
-				if len(p.node_scratch) > nbase + 1 {
-					if kids, kerr := arena.alloc_slice_clone_fast(p.a, p.node_scratch[nbase:]); kerr == nil {
+				if p.node_scratch.len > nbase + 1 {
+					kids := clone_nodes(p, scratch_slice(&p.node_scratch, nbase))
+					if kids != nil {
 						if imp_frag := alloc_node(p, Fragment{
 							header      = Node_Header{
 								span  = sc_span(&p.sc, local_pos, p.sc.pos),
@@ -3344,8 +3441,6 @@ _astro_host_expr_hook :: proc(
 						}, .Fragment); imp_frag != nil {
 							node = imp_frag
 						}
-					} else {
-						emit_oom(p)
 					}
 				}
 			}
