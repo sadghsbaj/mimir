@@ -2712,14 +2712,23 @@ _type_mentions_any_param :: proc(
 	id: ct.Type_Id,
 	params: []ct.Type_Id,
 	depth: int,
+	visited: ^_Type_Visit_Set = nil,
 ) -> bool {
-	if depth >= 12 || id == ct.TYPE_NONE {
+	if depth >= 12 || id < ct.TYPE_FIRST_DYNAMIC {
 		return false
 	}
 	for p in params {
 		if id == p {
 			return true
 		}
+	}
+	if !could_contain_type_variables(c, id) {
+		return false
+	}
+	local_v: _Type_Visit_Set
+	v := visited if visited != nil else &local_v
+	if !_type_visit_enter(v, id) {
+		return false
 	}
 	h := ct.store_header(&c.store, id)
 	if h == nil {
@@ -2729,7 +2738,7 @@ _type_mentions_any_param :: proc(
 	case .Union:
 		if u := ct.store_union(&c.store, id); u != nil {
 			for m in u.types {
-				if _type_mentions_any_param(c, m, params, depth + 1) {
+				if _type_mentions_any_param(c, m, params, depth + 1, v) {
 					return true
 				}
 			}
@@ -2737,7 +2746,7 @@ _type_mentions_any_param :: proc(
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil {
 			for m in inter.types {
-				if _type_mentions_any_param(c, m, params, depth + 1) {
+				if _type_mentions_any_param(c, m, params, depth + 1, v) {
 					return true
 				}
 			}
@@ -2745,7 +2754,7 @@ _type_mentions_any_param :: proc(
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil {
 			for e in tup.elem_types {
-				if _type_mentions_any_param(c, e, params, depth + 1) {
+				if _type_mentions_any_param(c, e, params, depth + 1, v) {
 					return true
 				}
 			}
@@ -2753,7 +2762,7 @@ _type_mentions_any_param :: proc(
 	case .Template_Literal:
 		if tpl := ct.store_template_literal(&c.store, id); tpl != nil {
 			for t in tpl.types {
-				if _type_mentions_any_param(c, t, params, depth + 1) {
+				if _type_mentions_any_param(c, t, params, depth + 1, v) {
 					return true
 				}
 			}
@@ -2761,23 +2770,25 @@ _type_mentions_any_param :: proc(
 	case .Object:
 		if obj := ct.store_object(&c.store, id); obj != nil {
 			for a in obj.type_args {
-				if _type_mentions_any_param(c, a, params, depth + 1) {
+				if _type_mentions_any_param(c, a, params, depth + 1, v) {
 					return true
 				}
 			}
-			for prop in obj.props {
-				if _type_mentions_any_param(c, prop.type_id, params, depth + 1) {
-					return true
-				}
-			}
-			for sid in obj.call_sigs {
-				if sig := ct.store_signature(&c.store, sid); sig != nil {
-					if _type_mentions_any_param(c, sig.return_type, params, depth + 1) {
+			if .Reference not_in h.object_flags {
+				for prop in obj.props {
+					if _type_mentions_any_param(c, prop.type_id, params, depth + 1, v) {
 						return true
 					}
-					for prm in sig.params {
-						if _type_mentions_any_param(c, prm.type_id, params, depth + 1) {
+				}
+				for sid in obj.call_sigs {
+					if sig := ct.store_signature(&c.store, sid); sig != nil {
+						if _type_mentions_any_param(c, sig.return_type, params, depth + 1, v) {
 							return true
+						}
+						for prm in sig.params {
+							if _type_mentions_any_param(c, prm.type_id, params, depth + 1, v) {
+								return true
+							}
 						}
 					}
 				}
@@ -3195,8 +3206,18 @@ transform_string_by_mapping :: proc(c: ^Checker, kind: ct.String_Mapping_Kind, s
 
 // Return true iff `id` is or transitively contains an uninstantiated type parameter or deferred type-level operator.
 @(private = "file", require_results)
-_is_instantiable_type :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bool {
-	if depth >= 16 || id == ct.TYPE_NONE {
+_is_instantiable_type :: proc(
+	c: ^Checker,
+	id: ct.Type_Id,
+	depth: int = 0,
+	visited: ^_Type_Visit_Set = nil,
+) -> bool {
+	if depth >= 16 || id < ct.TYPE_FIRST_DYNAMIC {
+		return false
+	}
+	local_v: _Type_Visit_Set
+	v := visited if visited != nil else &local_v
+	if !_type_visit_enter(v, id) {
 		return false
 	}
 	h := ct.store_header(&c.store, id)
@@ -3210,18 +3231,18 @@ _is_instantiable_type :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bo
 		return true
 	case .Substitution:
 		if sub := ct.store_substitution(&c.store, id); sub != nil {
-			return _is_instantiable_type(c, sub.base_type, depth + 1)
+			return _is_instantiable_type(c, sub.base_type, depth + 1, v)
 		}
 		return false
 	case .String_Mapping:
 		if sm := ct.store_string_mapping(&c.store, id); sm != nil {
-			return _is_instantiable_type(c, sm.target, depth + 1)
+			return _is_instantiable_type(c, sm.target, depth + 1, v)
 		}
 		return false
 	case .Template_Literal:
 		if tpl := ct.store_template_literal(&c.store, id); tpl != nil {
 			for t in tpl.types {
-				if _is_instantiable_type(c, t, depth + 1) {
+				if _is_instantiable_type(c, t, depth + 1, v) {
 					return true
 				}
 			}
@@ -3230,7 +3251,7 @@ _is_instantiable_type :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bo
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil {
 			for el in tup.elem_types {
-				if _is_instantiable_type(c, el, depth + 1) {
+				if _is_instantiable_type(c, el, depth + 1, v) {
 					return true
 				}
 			}
@@ -3239,7 +3260,7 @@ _is_instantiable_type :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bo
 	case .Union:
 		if u := ct.store_union(&c.store, id); u != nil {
 			for m in u.types {
-				if _is_instantiable_type(c, m, depth + 1) {
+				if _is_instantiable_type(c, m, depth + 1, v) {
 					return true
 				}
 			}
@@ -3248,7 +3269,7 @@ _is_instantiable_type :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bo
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil {
 			for m in inter.types {
-				if _is_instantiable_type(c, m, depth + 1) {
+				if _is_instantiable_type(c, m, depth + 1, v) {
 					return true
 				}
 			}
@@ -3261,7 +3282,7 @@ _is_instantiable_type :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bo
 		}
 		if .Reference in h.object_flags {
 			for a in obj.type_args {
-				if _is_instantiable_type(c, a, depth + 1) {
+				if _is_instantiable_type(c, a, depth + 1, v) {
 					return true
 				}
 			}
@@ -3272,13 +3293,13 @@ _is_instantiable_type :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bo
 			// because method-level type parameters like `TResult1` are bound by the outer signature,
 			// not free instantiable type parameters of the conditional!
 			for p in obj.props {
-				if _is_instantiable_type(c, p.type_id, depth + 1) {
+				if _is_instantiable_type(c, p.type_id, depth + 1, v) {
 					return true
 				}
 			}
 			for ii in obj.index_infos {
-				if _is_instantiable_type(c, ii.key_type, depth + 1) ||
-					_is_instantiable_type(c, ii.value_type, depth + 1) {
+				if _is_instantiable_type(c, ii.key_type, depth + 1, v) ||
+					_is_instantiable_type(c, ii.value_type, depth + 1, v) {
 					return true
 				}
 			}

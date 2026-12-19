@@ -524,29 +524,44 @@ _check_object_expr :: proc(
 			}
 			key_atom, key_ok := _property_key_atom(c, file_id, pk.key, .Computed in pk.flags)
 			prop_ctx := _get_contextual_property_type(c, effective_ctx, key_atom) if key_ok else ct.TYPE_NONE
-			val_t := check_expr(c, file_id, pk.value, prop_ctx)
+			raw_val_t := check_expr(c, file_id, pk.value, prop_ctx)
+			reg_val_t := raw_val_t
 			if c.in_const_context {
-				val_t = ct.get_regular_type(&c.store, val_t)
+				reg_val_t = ct.get_regular_type(&c.store, raw_val_t)
 			} else if !_context_prefers_literal(c, prop_ctx) {
-				val_t = widen_fresh_type(c, val_t)
+				reg_val_t = widen_fresh_type(c, raw_val_t)
 			} else {
-				val_t = ct.get_regular_type(&c.store, val_t)
+				reg_val_t = ct.get_regular_type(&c.store, raw_val_t)
 			}
 			if !key_ok {
 				continue
+			}
+			// Keep `Fresh_Literal` on nested object literals for `obj_id` so deep
+			// excess-property checks (e.g. `const x: Outer = { inner: { a: 1, bad: 2 } }`) fire,
+			// while `reg_id` holds the non-fresh regular type for indirect assignments.
+			fresh_val_t := reg_val_t
+			if raw_h := ct.store_header(&c.store, raw_val_t); raw_h != nil &&
+				raw_h.kind == .Object && (.Fresh_Literal in raw_h.object_flags) {
+				fresh_val_t = raw_val_t
 			}
 			pf: ct.Prop_Flags
 			if c.in_const_context {
 				pf += {.Readonly}
 			}
-			pinfo := ct.Prop_Info{
+			fresh_pinfo := ct.Prop_Info{
 				name    = key_atom,
-				type_id = val_t,
+				type_id = fresh_val_t,
 				decl    = binder.Node_Ref{file = file_id, node = pk.id},
 				flags   = pf,
 			}
-			_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), pinfo, c.store.alloc)
-			_ = ct.object_add_prop(ct.store_object(&c.store, reg_id), pinfo, c.store.alloc)
+			reg_pinfo := ct.Prop_Info{
+				name    = key_atom,
+				type_id = reg_val_t,
+				decl    = binder.Node_Ref{file = file_id, node = pk.id},
+				flags   = pf,
+			}
+			_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), fresh_pinfo, c.store.alloc)
+			_ = ct.object_add_prop(ct.store_object(&c.store, reg_id), reg_pinfo, c.store.alloc)
 
 		case ^ast.Object_Method_Property:
 			if pk == nil || pk.value == nil {
@@ -1370,6 +1385,10 @@ _collect_signatures_buf :: proc(
 		for sid in src {
 			_sig_buf_push(out, sid, c.heap_alloc)
 		}
+	case .Union:
+		if synth_sid, ok := _synthesize_union_signature(c, type_id, construct); ok {
+			_sig_buf_push(out, synth_sid, c.heap_alloc)
+		}
 	case .Intersection:
 		inter := ct.store_intersection(&c.store, type_id)
 		if inter == nil {
@@ -1383,6 +1402,148 @@ _collect_signatures_buf :: proc(
 			_collect_signatures_buf(c, con, construct, out)
 		}
 	}
+}
+
+// TS 3.3+ union-of-callables synthesis: a union `F1 | F2 | ...` is callable iff every
+// constituent has a call/construct signature; the combined signature intersects each
+// parameter position and unions the return types.
+@(private = "file", require_results)
+_synthesize_union_signature :: proc(
+	c: ^Checker,
+	union_type_id: ct.Type_Id,
+	construct: bool,
+) -> (ct.Sig_Id, bool) {
+	u := ct.store_union(&c.store, union_type_id)
+	if u == nil || len(u.types) < 2 || len(u.types) > 32 {
+		return ct.SIG_ID_NONE, false
+	}
+	n := len(u.types)
+	members_buf: [32]ct.Type_Id
+	copy(members_buf[:n], u.types[:n])
+	members := members_buf[:n]
+
+	sig_ids_buf: [32]ct.Sig_Id
+	for m, i in members {
+		mbuf: _Sig_Buf
+		defer _sig_buf_destroy(&mbuf)
+		_collect_signatures_buf(c, m, construct, &mbuf)
+		msigs := _sig_buf_slice(&mbuf)
+		if len(msigs) == 0 {
+			return ct.SIG_ID_NONE, false
+		}
+		// Pick the last signature if overloaded (or the single signature in the common case).
+		sid := msigs[len(msigs) - 1]
+		sig := ct.store_signature(&c.store, sid)
+		if sig == nil || len(sig.type_params) > 0 {
+			return ct.SIG_ID_NONE, false
+		}
+		sig_ids_buf[i] = sid
+	}
+
+	ret_buf: [32]ct.Type_Id
+	all_have_rest := true
+	combined_min_args := u32(0)
+	max_fixed_accepted := 64
+	max_declared_fixed := 0
+	for i in 0 ..< n {
+		sig := ct.store_signature(&c.store, sig_ids_buf[i])
+		ret_buf[i] = sig.return_type
+		if sig.min_arg_count > combined_min_args {
+			combined_min_args = sig.min_arg_count
+		}
+		fixed_n := len(sig.params)
+		if sig.has_rest && fixed_n > 0 {
+			fixed_n -= 1
+		} else {
+			all_have_rest = false
+			if fixed_n < max_fixed_accepted {
+				max_fixed_accepted = fixed_n
+			}
+		}
+		if fixed_n > max_declared_fixed {
+			max_declared_fixed = fixed_n
+		}
+	}
+
+	if !all_have_rest && int(combined_min_args) > max_fixed_accepted {
+		return ct.SIG_ID_NONE, false
+	}
+
+	fixed_param_count := max_declared_fixed if all_have_rest else min(max_declared_fixed, max_fixed_accepted)
+	total_params := fixed_param_count + (1 if all_have_rest else 0)
+	params: []ct.Param_Info
+	if total_params > 0 {
+		p_err: mem.Allocator_Error
+		params, p_err = make([]ct.Param_Info, total_params, c.store.alloc)
+		if p_err != nil {
+			return ct.SIG_ID_NONE, false
+		}
+	}
+
+	p_types_buf: [32]ct.Type_Id
+	for pi in 0 ..< fixed_param_count {
+		pname := str.ATOM_NONE
+		for i in 0 ..< n {
+			sig := ct.store_signature(&c.store, sig_ids_buf[i])
+			pt := ct.TYPE_ANY
+			fixed_n := len(sig.params) - (1 if (sig.has_rest && len(sig.params) > 0) else 0)
+			if pi < fixed_n {
+				p := sig.params[pi]
+				if pname == str.ATOM_NONE {
+					pname = p.name
+				}
+				pt = p.type_id
+				if p.is_optional && c.opts.strict_null_checks {
+					pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+				}
+			} else if sig.has_rest && len(sig.params) > 0 {
+				rest_t := sig.params[len(sig.params) - 1].type_id
+				if el, _, is_arr := get_array_element_type(c, rest_t); is_arr {
+					pt = el
+				}
+			}
+			p_types_buf[i] = pt
+		}
+		inter_pt, _ := ct.make_intersection(&c.store, p_types_buf[:n])
+		params[pi] = ct.Param_Info{
+			name        = pname,
+			type_id     = inter_pt,
+			is_optional = u32(pi) >= combined_min_args,
+		}
+	}
+
+	if all_have_rest {
+		for i in 0 ..< n {
+			sig := ct.store_signature(&c.store, sig_ids_buf[i])
+			el_t := ct.TYPE_ANY
+			if len(sig.params) > 0 {
+				rest_t := sig.params[len(sig.params) - 1].type_id
+				if el, _, is_arr := get_array_element_type(c, rest_t); is_arr {
+					el_t = el
+				}
+			}
+			p_types_buf[i] = el_t
+		}
+		inter_el, _ := ct.make_intersection(&c.store, p_types_buf[:n])
+		rest_arr := make_array_type(c, inter_el, false)
+		params[fixed_param_count] = ct.Param_Info{
+			name    = intern_str(c, "args"),
+			type_id = rest_arr,
+			is_rest = true,
+		}
+	}
+
+	combined_ret, _ := ct.make_union(&c.store, ret_buf[:n])
+	synth_sid, add_err := ct.store_add_signature(&c.store, ct.Signature{
+		params        = params,
+		return_type   = combined_ret,
+		min_arg_count = combined_min_args,
+		has_rest      = all_have_rest,
+	})
+	if add_err != nil {
+		return ct.SIG_ID_NONE, false
+	}
+	return synth_sid, true
 }
 
 @(private = "package", require_results)
@@ -1420,6 +1581,10 @@ _collect_signatures :: proc(
 		src := obj.construct_sigs[:] if construct else obj.call_sigs[:]
 		for sid in src {
 			_, _ = append(out, sid)
+		}
+	case .Union:
+		if synth_sid, ok := _synthesize_union_signature(c, type_id, construct); ok {
+			_, _ = append(out, synth_sid)
 		}
 	case .Intersection:
 		inter := ct.store_intersection(&c.store, type_id)

@@ -1223,3 +1223,41 @@ test_format_writer_error_propagation_and_zero_alloc :: proc(t: ^testing.T) {
 	testing.expect_value(t, format_jsonl(sw, &d, &sf), io.Error.None)
 	testing.expect(t, sink.n > 1500, "jsonl zero-alloc write must produce full output")
 }
+
+@(test)
+test_bag_push_after_merge_cloned_safe_destroy :: proc(t: ^testing.T) {
+	// Regression for P0 SIGSEGV: pushing a borrowed/static-literal diagnostic via `bag_push`
+	// AFTER `bag_merge_cloned` sets `owns_cloned_strings = true` must clone its strings so
+	// `bag_destroy` never frees `.rodata` string literals.
+	src_bag: Diag_Bag
+	testing.expect_value(t, bag_init(&src_bag, {}, context.allocator), runtime.Allocator_Error.None)
+	defer bag_destroy(&src_bag)
+	bag_push(&src_bag, Diagnostic{
+		code     = DIAG_T_CANNOT_FIND_MODULE,
+		severity = .Error,
+		tag      = "src.tag",
+		expected = "module",
+		found    = "./a",
+		hint     = "from worker bag",
+	})
+
+	dst_bag: Diag_Bag
+	testing.expect_value(t, bag_init(&dst_bag, {}, context.allocator), runtime.Allocator_Error.None)
+	defer bag_destroy(&dst_bag)
+
+	testing.expect_value(t, bag_merge_cloned(&dst_bag, &src_bag), runtime.Allocator_Error.None)
+	testing.expect(t, dst_bag.owns_cloned_strings, "bag_merge_cloned must enable owns_cloned_strings")
+
+	// Now push a fresh static-literal diagnostic directly into dst_bag.
+	bag_push(&dst_bag, Diagnostic{
+		code     = DIAG_T_CANNOT_FIND_MODULE,
+		severity = .Error,
+		tag      = "program.file_not_found",
+		expected = "readable source file",
+		found    = "./missing",
+		hint     = "cannot read root source file",
+	})
+	testing.expect_value(t, len(dst_bag.items), 2)
+	testing.expect_value(t, dst_bag.items[1].tag, "program.file_not_found")
+	testing.expect_value(t, dst_bag.items[1].hint, "cannot read root source file")
+}

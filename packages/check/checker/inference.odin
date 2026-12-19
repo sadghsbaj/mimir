@@ -1139,6 +1139,11 @@ _infer_from_types :: proc(
 		return
 	}
 
+	// Fast-path: if `target` contains no free type variables, no inference candidate can ever be found inside it.
+	if !could_contain_type_variables(c, target) {
+		return
+	}
+
 	// Cycle protection on `(source, target, contravariant)`.
 	vkey := Infer_Visit_Key{source = source, target = target, contravariant = state.contravariant}
 	for v in state.visited {
@@ -2101,6 +2106,9 @@ _infer_to_object :: proc(
 	}
 
 	ensure_object_members_resolved(c, target)
+	if !could_contain_type_variables(c, target) {
+		return
+	}
 	if sh.kind == .Object {
 		ensure_object_members_resolved(c, source)
 	}
@@ -2478,14 +2486,332 @@ _sig_arg_is_const_context :: proc(c: ^Checker, sig: ^ct.Signature, arg_idx: int)
 	return _type_mentions_const_tparam(c, pt, sig.type_params, 0)
 }
 
+@(private = "package")
+_Type_Visit_Set :: struct {
+	buf: [128]ct.Type_Id,
+	len: int,
+}
+
+@(private = "package", require_results)
+_type_visit_contains :: proc "contextless" (v: ^_Type_Visit_Set, id: ct.Type_Id) -> bool {
+	if v == nil {
+		return false
+	}
+	for i in 0 ..< v.len {
+		if v.buf[i] == id {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "package", require_results)
+_type_visit_enter :: proc "contextless" (v: ^_Type_Visit_Set, id: ct.Type_Id) -> bool {
+	if v == nil {
+		return true
+	}
+	for i in 0 ..< v.len {
+		if v.buf[i] == id {
+			return false
+		}
+	}
+	if v.len >= len(v.buf) {
+		return false
+	}
+	v.buf[v.len] = id
+	v.len += 1
+	return true
+}
+
+@(private = "file")
+_Type_Var_Check_State :: struct {
+	visited:        _Type_Visit_Set,
+	saw_unresolved: bool,
+	overflow:       bool,
+}
+
+@(private = "file", require_results)
+_id_in_slice :: proc "contextless" (xs: []ct.Type_Id, id: ct.Type_Id) -> bool {
+	for x in xs {
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+
+// O(1)-cached check returning whether `id` can transitively contain any free type variable
+// (Type_Parameter, generic operator, or reverse-mapped placeholder).
+// Non-generic nominal classes/interfaces immediately return `false` without walking members;
+// anonymous/structural object graphs are walked cycle-safely with generic method type params bound.
+@(private = "package", require_results)
+could_contain_type_variables :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
+	if id < ct.TYPE_FIRST_DYNAMIC {
+		return false
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return false
+	}
+	if .Contains_Type_Variables_Computed in h.object_flags {
+		return .Contains_Type_Variables in h.object_flags
+	}
+	state: _Type_Var_Check_State
+	res := _could_contain_type_vars_walk(c, id, &state, nil, nil, 0)
+	if res {
+		if h2 := ct.store_header(&c.store, id); h2 != nil {
+			h2.object_flags += {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+		}
+		return true
+	}
+	if !state.overflow && !state.saw_unresolved {
+		for i in 0 ..< state.visited.len {
+			vid := state.visited.buf[i]
+			if vh := ct.store_header(&c.store, vid); vh != nil {
+				if vh.kind != .Object ||
+					(.Members_Resolved in vh.object_flags) ||
+					(.Reference in vh.object_flags) ||
+					(.Class in vh.object_flags) ||
+					(.Interface in vh.object_flags) {
+					vh.object_flags += {.Contains_Type_Variables_Computed}
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_could_contain_type_vars_sig :: proc(
+	c: ^Checker,
+	sid: ct.Sig_Id,
+	state: ^_Type_Var_Check_State,
+	bound_visited: ^_Type_Visit_Set,
+	bound_tparams: []ct.Type_Id,
+	depth: int,
+) -> bool {
+	sig := ct.store_signature(&c.store, sid)
+	if sig == nil {
+		return false
+	}
+	next_bound := bound_tparams
+	next_bv := bound_visited
+	local_bv: _Type_Visit_Set
+	bound_stack: [32]ct.Type_Id
+	if len(sig.type_params) > 0 {
+		bn := 0
+		for bp in bound_tparams {
+			if bn < len(bound_stack) {
+				bound_stack[bn] = bp
+				bn += 1
+			}
+		}
+		for tp in sig.type_params {
+			if bn < len(bound_stack) {
+				bound_stack[bn] = tp
+				bn += 1
+			}
+		}
+		next_bound = bound_stack[:bn]
+		if bound_visited != nil {
+			local_bv = bound_visited^
+		}
+		next_bv = &local_bv
+	}
+	if _could_contain_type_vars_walk(c, sig.return_type, state, next_bv, next_bound, depth + 1) {
+		return true
+	}
+	if sig.this_param != ct.TYPE_NONE &&
+		_could_contain_type_vars_walk(c, sig.this_param, state, next_bv, next_bound, depth + 1) {
+		return true
+	}
+	if sig.predicate.type_id != ct.TYPE_NONE &&
+		_could_contain_type_vars_walk(c, sig.predicate.type_id, state, next_bv, next_bound, depth + 1) {
+		return true
+	}
+	for p in sig.params {
+		if _could_contain_type_vars_walk(c, p.type_id, state, next_bv, next_bound, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_could_contain_type_vars_walk :: proc(
+	c: ^Checker,
+	id: ct.Type_Id,
+	state: ^_Type_Var_Check_State,
+	bound_visited: ^_Type_Visit_Set,
+	bound_tparams: []ct.Type_Id,
+	depth: int,
+) -> bool {
+	if id < ct.TYPE_FIRST_DYNAMIC {
+		return false
+	}
+	if depth >= 16 {
+		state.overflow = true
+		return true
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return false
+	}
+	if .Contains_Type_Variables_Computed in h.object_flags {
+		if .Contains_Type_Variables not_in h.object_flags {
+			return false
+		}
+		if len(bound_tparams) == 0 {
+			return true
+		}
+	}
+
+	if len(bound_tparams) == 0 {
+		if _type_visit_contains(&state.visited, id) {
+			return false
+		}
+		if !_type_visit_enter(&state.visited, id) {
+			state.overflow = true
+			return true
+		}
+	} else {
+		if _type_visit_contains(&state.visited, id) || _type_visit_contains(bound_visited, id) {
+			return false
+		}
+		if bound_visited != nil && !_type_visit_enter(bound_visited, id) {
+			state.overflow = true
+			return true
+		}
+	}
+
+	switch h.kind {
+	case .Intrinsic, .Literal, .Unique_Symbol:
+		return false
+	case .Type_Parameter:
+		return !_id_in_slice(bound_tparams, id)
+	case .Mapped, .Conditional:
+		return true
+	case .Index:
+		if ix := ct.store_index_type(&c.store, id); ix != nil {
+			return _could_contain_type_vars_walk(c, ix.target, state, bound_visited, bound_tparams, depth + 1)
+		}
+		return false
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, id); ia != nil {
+			return _could_contain_type_vars_walk(c, ia.object_type, state, bound_visited, bound_tparams, depth + 1) ||
+				_could_contain_type_vars_walk(c, ia.index_type, state, bound_visited, bound_tparams, depth + 1)
+		}
+		return false
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, id); sub != nil {
+			return _could_contain_type_vars_walk(c, sub.base_type, state, bound_visited, bound_tparams, depth + 1) ||
+				_could_contain_type_vars_walk(c, sub.constraint, state, bound_visited, bound_tparams, depth + 1)
+		}
+		return false
+	case .String_Mapping:
+		if sm := ct.store_string_mapping(&c.store, id); sm != nil {
+			return _could_contain_type_vars_walk(c, sm.target, state, bound_visited, bound_tparams, depth + 1)
+		}
+		return false
+	case .Template_Literal:
+		if tpl := ct.store_template_literal(&c.store, id); tpl != nil {
+			for t in tpl.types {
+				if _could_contain_type_vars_walk(c, t, state, bound_visited, bound_tparams, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, id); tup != nil {
+			for el in tup.elem_types {
+				if _could_contain_type_vars_walk(c, el, state, bound_visited, bound_tparams, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case .Union:
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				if _could_contain_type_vars_walk(c, m, state, bound_visited, bound_tparams, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, id); inter != nil {
+			for m in inter.types {
+				if _could_contain_type_vars_walk(c, m, state, bound_visited, bound_tparams, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case .Object:
+		if .Reverse_Mapped in h.object_flags {
+			return true
+		}
+		obj := ct.store_object(&c.store, id)
+		if obj == nil {
+			return false
+		}
+		if .Reference in h.object_flags {
+			for a in obj.type_args {
+				if _could_contain_type_vars_walk(c, a, state, bound_visited, bound_tparams, depth + 1) {
+					return true
+				}
+			}
+			return false
+		}
+		if (.Class in h.object_flags) || (.Interface in h.object_flags) {
+			return len(obj.type_params) > 0 || obj.outer_type_param_count > 0 || obj.mapper != ct.MAPPER_ID_NONE
+		}
+		if .Members_Resolved not_in h.object_flags {
+			state.saw_unresolved = true
+			return true
+		}
+		for a in obj.type_args {
+			if _could_contain_type_vars_walk(c, a, state, bound_visited, bound_tparams, depth + 1) {
+				return true
+			}
+		}
+		for p in obj.props {
+			if _could_contain_type_vars_walk(c, p.type_id, state, bound_visited, bound_tparams, depth + 1) {
+				return true
+			}
+		}
+		for ii in obj.index_infos {
+			if _could_contain_type_vars_walk(c, ii.key_type, state, bound_visited, bound_tparams, depth + 1) ||
+				_could_contain_type_vars_walk(c, ii.value_type, state, bound_visited, bound_tparams, depth + 1) {
+				return true
+			}
+		}
+		for sid in obj.call_sigs {
+			if _could_contain_type_vars_sig(c, sid, state, bound_visited, bound_tparams, depth) {
+				return true
+			}
+		}
+		for sid in obj.construct_sigs {
+			if _could_contain_type_vars_sig(c, sid, state, bound_visited, bound_tparams, depth) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
 @(private = "file", require_results)
 _type_mentions_const_tparam :: proc(
 	c: ^Checker,
 	id: ct.Type_Id,
 	tparams: []ct.Type_Id,
 	depth: int,
+	visited: ^_Type_Visit_Set = nil,
 ) -> bool {
-	if depth >= 8 || id == ct.TYPE_NONE {
+	if depth >= 8 || id < ct.TYPE_FIRST_DYNAMIC {
 		return false
 	}
 	if _is_no_infer_type(c, id) {
@@ -2497,6 +2823,14 @@ _type_mentions_const_tparam :: proc(
 			return tpd != nil && tpd.is_const
 		}
 	}
+	if !could_contain_type_variables(c, id) {
+		return false
+	}
+	local_v: _Type_Visit_Set
+	v := visited if visited != nil else &local_v
+	if !_type_visit_enter(v, id) {
+		return false
+	}
 	h := ct.store_header(&c.store, id)
 	if h == nil {
 		return false
@@ -2505,7 +2839,7 @@ _type_mentions_const_tparam :: proc(
 	case .Union:
 		if u := ct.store_union(&c.store, id); u != nil {
 			for m in u.types {
-				if _type_mentions_const_tparam(c, m, tparams, depth + 1) {
+				if _type_mentions_const_tparam(c, m, tparams, depth + 1, v) {
 					return true
 				}
 			}
@@ -2513,7 +2847,7 @@ _type_mentions_const_tparam :: proc(
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil {
 			for m in inter.types {
-				if _type_mentions_const_tparam(c, m, tparams, depth + 1) {
+				if _type_mentions_const_tparam(c, m, tparams, depth + 1, v) {
 					return true
 				}
 			}
@@ -2521,7 +2855,7 @@ _type_mentions_const_tparam :: proc(
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil {
 			for el in tup.elem_types {
-				if _type_mentions_const_tparam(c, el, tparams, depth + 1) {
+				if _type_mentions_const_tparam(c, el, tparams, depth + 1, v) {
 					return true
 				}
 			}
@@ -2529,19 +2863,21 @@ _type_mentions_const_tparam :: proc(
 	case .Object:
 		if obj := ct.store_object(&c.store, id); obj != nil {
 			for a in obj.type_args {
-				if _type_mentions_const_tparam(c, a, tparams, depth + 1) {
+				if _type_mentions_const_tparam(c, a, tparams, depth + 1, v) {
 					return true
 				}
 			}
-			for p in obj.props {
-				if _type_mentions_const_tparam(c, p.type_id, tparams, depth + 1) {
-					return true
+			if .Reference not_in h.object_flags {
+				for p in obj.props {
+					if _type_mentions_const_tparam(c, p.type_id, tparams, depth + 1, v) {
+						return true
+					}
 				}
 			}
 		}
 	case .Mapped:
 		if md := ct.store_mapped(&c.store, id); md != nil {
-			if _type_mentions_const_tparam(c, md.template_type, tparams, depth + 1) {
+			if _type_mentions_const_tparam(c, md.template_type, tparams, depth + 1, v) {
 				return true
 			}
 		}
@@ -2555,12 +2891,21 @@ _param_references_const_param :: proc(
 	id: ct.Type_Id,
 	infos: []Inference_Info,
 	depth: int,
+	visited: ^_Type_Visit_Set = nil,
 ) -> bool {
-	if depth >= 8 || id == ct.TYPE_NONE || _is_no_infer_type(c, id) {
+	if depth >= 8 || id < ct.TYPE_FIRST_DYNAMIC || _is_no_infer_type(c, id) {
 		return false
 	}
 	if info := _find_inference_info(infos, id); info != nil {
 		return info.is_const_param
+	}
+	if !could_contain_type_variables(c, id) {
+		return false
+	}
+	local_v: _Type_Visit_Set
+	v := visited if visited != nil else &local_v
+	if !_type_visit_enter(v, id) {
+		return false
 	}
 	h := ct.store_header(&c.store, id)
 	if h == nil {
@@ -2570,7 +2915,7 @@ _param_references_const_param :: proc(
 	case .Union:
 		if u := ct.store_union(&c.store, id); u != nil {
 			for m in u.types {
-				if _param_references_const_param(c, m, infos, depth + 1) {
+				if _param_references_const_param(c, m, infos, depth + 1, v) {
 					return true
 				}
 			}
@@ -2578,7 +2923,7 @@ _param_references_const_param :: proc(
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil {
 			for m in inter.types {
-				if _param_references_const_param(c, m, infos, depth + 1) {
+				if _param_references_const_param(c, m, infos, depth + 1, v) {
 					return true
 				}
 			}
@@ -2586,7 +2931,7 @@ _param_references_const_param :: proc(
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil {
 			for el in tup.elem_types {
-				if _param_references_const_param(c, el, infos, depth + 1) {
+				if _param_references_const_param(c, el, infos, depth + 1, v) {
 					return true
 				}
 			}
@@ -2594,19 +2939,21 @@ _param_references_const_param :: proc(
 	case .Object:
 		if obj := ct.store_object(&c.store, id); obj != nil {
 			for a in obj.type_args {
-				if _param_references_const_param(c, a, infos, depth + 1) {
+				if _param_references_const_param(c, a, infos, depth + 1, v) {
 					return true
 				}
 			}
-			for p in obj.props {
-				if _param_references_const_param(c, p.type_id, infos, depth + 1) {
-					return true
+			if .Reference not_in h.object_flags {
+				for p in obj.props {
+					if _param_references_const_param(c, p.type_id, infos, depth + 1, v) {
+						return true
+					}
 				}
 			}
 		}
 	case .Mapped:
 		if md := ct.store_mapped(&c.store, id); md != nil {
-			if _param_references_const_param(c, md.template_type, infos, depth + 1) {
+			if _param_references_const_param(c, md.template_type, infos, depth + 1, v) {
 				return true
 			}
 		}
@@ -2620,12 +2967,21 @@ _type_mentions_any_info :: proc(
 	id: ct.Type_Id,
 	infos: []Inference_Info,
 	depth: int,
+	visited: ^_Type_Visit_Set = nil,
 ) -> bool {
-	if depth >= 10 || id == ct.TYPE_NONE || _is_no_infer_type(c, id) {
+	if depth >= 10 || id < ct.TYPE_FIRST_DYNAMIC || _is_no_infer_type(c, id) {
 		return false
 	}
 	if _find_inference_info(infos, id) != nil {
 		return true
+	}
+	if !could_contain_type_variables(c, id) {
+		return false
+	}
+	local_v: _Type_Visit_Set
+	v := visited if visited != nil else &local_v
+	if !_type_visit_enter(v, id) {
+		return false
 	}
 	h := ct.store_header(&c.store, id)
 	if h == nil {
@@ -2635,7 +2991,7 @@ _type_mentions_any_info :: proc(
 	case .Union:
 		if u := ct.store_union(&c.store, id); u != nil {
 			for m in u.types {
-				if _type_mentions_any_info(c, m, infos, depth + 1) {
+				if _type_mentions_any_info(c, m, infos, depth + 1, v) {
 					return true
 				}
 			}
@@ -2643,7 +2999,7 @@ _type_mentions_any_info :: proc(
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil {
 			for m in inter.types {
-				if _type_mentions_any_info(c, m, infos, depth + 1) {
+				if _type_mentions_any_info(c, m, infos, depth + 1, v) {
 					return true
 				}
 			}
@@ -2651,7 +3007,7 @@ _type_mentions_any_info :: proc(
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil {
 			for e in tup.elem_types {
-				if _type_mentions_any_info(c, e, infos, depth + 1) {
+				if _type_mentions_any_info(c, e, infos, depth + 1, v) {
 					return true
 				}
 			}
@@ -2659,49 +3015,51 @@ _type_mentions_any_info :: proc(
 	case .Template_Literal:
 		if tpl := ct.store_template_literal(&c.store, id); tpl != nil {
 			for t in tpl.types {
-				if _type_mentions_any_info(c, t, infos, depth + 1) {
+				if _type_mentions_any_info(c, t, infos, depth + 1, v) {
 					return true
 				}
 			}
 		}
 	case .String_Mapping:
 		if sm := ct.store_string_mapping(&c.store, id); sm != nil {
-			return _type_mentions_any_info(c, sm.target, infos, depth + 1)
+			return _type_mentions_any_info(c, sm.target, infos, depth + 1, v)
 		}
 	case .Mapped:
 		if md := ct.store_mapped(&c.store, id); md != nil {
-			return _type_mentions_any_info(c, md.constraint_type, infos, depth + 1) ||
-				_type_mentions_any_info(c, md.template_type, infos, depth + 1)
+			return _type_mentions_any_info(c, md.constraint_type, infos, depth + 1, v) ||
+				_type_mentions_any_info(c, md.template_type, infos, depth + 1, v)
 		}
 	case .Index:
 		if ix := ct.store_index_type(&c.store, id); ix != nil {
-			return _type_mentions_any_info(c, ix.target, infos, depth + 1)
+			return _type_mentions_any_info(c, ix.target, infos, depth + 1, v)
 		}
 	case .Indexed_Access:
 		if ia := ct.store_indexed_access(&c.store, id); ia != nil {
-			return _type_mentions_any_info(c, ia.object_type, infos, depth + 1) ||
-				_type_mentions_any_info(c, ia.index_type, infos, depth + 1)
+			return _type_mentions_any_info(c, ia.object_type, infos, depth + 1, v) ||
+				_type_mentions_any_info(c, ia.index_type, infos, depth + 1, v)
 		}
 	case .Object:
 		if obj := ct.store_object(&c.store, id); obj != nil {
 			for a in obj.type_args {
-				if _type_mentions_any_info(c, a, infos, depth + 1) {
+				if _type_mentions_any_info(c, a, infos, depth + 1, v) {
 					return true
 				}
 			}
-			for p in obj.props {
-				if _type_mentions_any_info(c, p.type_id, infos, depth + 1) {
-					return true
-				}
-			}
-			for sid in obj.call_sigs {
-				if sig := ct.store_signature(&c.store, sid); sig != nil {
-					if _type_mentions_any_info(c, sig.return_type, infos, depth + 1) {
+			if .Reference not_in h.object_flags {
+				for p in obj.props {
+					if _type_mentions_any_info(c, p.type_id, infos, depth + 1, v) {
 						return true
 					}
-					for prm in sig.params {
-						if _type_mentions_any_info(c, prm.type_id, infos, depth + 1) {
+				}
+				for sid in obj.call_sigs {
+					if sig := ct.store_signature(&c.store, sid); sig != nil {
+						if _type_mentions_any_info(c, sig.return_type, infos, depth + 1, v) {
 							return true
+						}
+						for prm in sig.params {
+							if _type_mentions_any_info(c, prm.type_id, infos, depth + 1, v) {
+								return true
+							}
 						}
 					}
 				}

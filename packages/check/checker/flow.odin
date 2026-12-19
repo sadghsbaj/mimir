@@ -5440,33 +5440,150 @@ _get_destructured_binding_info :: proc(
 	}, true
 }
 
-// Extract a Flow_Target for `expr` within walk `w`. When `w.target` is a destructured union
-// pattern (`const { kind, val } = action`), rewrites any immutable sibling binding reference
-// `kind` (or `kind.sub`) into `<pattern>.kind(.sub)` so ALL existing discriminant narrowers
-// (`===`, `!==`, `typeof`, truthiness, `switch`, `Array.isArray`, type predicates) apply uniformly!
+// Extract a Flow_Target for `expr` within walk `w`.
+//   1. When `w.target` is a destructured union pattern (`const { kind, val } = action`), rewrites
+//      any immutable sibling binding reference `kind` (or `kind.sub`) into `<pattern>.kind(.sub)`.
+//   2. When `w.target` is a base object (`e`), rewrites immutable aliased/destructured property
+//      bindings (`const { kind } = e` or `const k = e.kind`) into `e.kind(.sub)` so ALL
+//      discriminant narrowers (`===`, `!==`, `typeof`, truthiness, `switch`, `Array.isArray`,
+//      type predicates) narrow `e` uniformly!
 @(private = "file", require_results)
 _extract_flow_target_for_walk :: proc(w: ^_Flow_Walk, expr: ast.Expr) -> Flow_Target {
 	et := _extract_flow_target(w.c, w.file_id, expr)
-	if !et.valid || !w.target.is_destr_pattern || et.is_this {
+	if !et.valid || et.is_this {
 		return et
 	}
 	if int(et.prop_len) >= MAX_FLOW_PROP_CHAIN {
 		return et
 	}
-	if sib_prop, is_sib := _lookup_sibling_destr_prop(w.c, w.file_id, w.f, et.base_sym, w.target.destr_pattern); is_sib {
-		mapped := Flow_Target{
-			destr_pattern    = w.target.destr_pattern,
-			is_destr_pattern = true,
-			prop_len         = et.prop_len + 1,
-			valid            = true,
+	if w.target.is_destr_pattern {
+		if sib_prop, is_sib := _lookup_sibling_destr_prop(w.c, w.file_id, w.f, et.base_sym, w.target.destr_pattern); is_sib {
+			mapped := Flow_Target{
+				destr_pattern    = w.target.destr_pattern,
+				is_destr_pattern = true,
+				prop_len         = et.prop_len + 1,
+				valid            = true,
+			}
+			mapped.prop_chain[0] = sib_prop
+			for i in 0 ..< int(et.prop_len) {
+				mapped.prop_chain[i + 1] = et.prop_chain[i]
+			}
+			return mapped
 		}
-		mapped.prop_chain[0] = sib_prop
-		for i in 0 ..< int(et.prop_len) {
-			mapped.prop_chain[i + 1] = et.prop_chain[i]
+		return et
+	}
+	if !w.target.is_this && w.target.base_sym != binder.SYMBOL_ID_NONE && et.base_sym != w.target.base_sym {
+		if prefix, prefix_len, ok := _lookup_aliased_base_prop_chain(w.c, w.file_id, w.f, et.base_sym, w.target.base_sym); ok {
+			if prefix_len + int(et.prop_len) <= MAX_FLOW_PROP_CHAIN {
+				mapped := Flow_Target{
+					base_sym = w.target.base_sym,
+					prop_len = u8(prefix_len) + et.prop_len,
+					valid    = true,
+				}
+				for i in 0 ..< prefix_len {
+					mapped.prop_chain[i] = prefix[i]
+				}
+				for i in 0 ..< int(et.prop_len) {
+					mapped.prop_chain[prefix_len + i] = et.prop_chain[i]
+				}
+				return mapped
+			}
 		}
-		return mapped
 	}
 	return et
+}
+
+@(private = "file", require_results)
+_lookup_aliased_base_prop_chain :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	alias_sym: binder.Symbol_Id,
+	target_base_sym: binder.Symbol_Id,
+) -> (chain: [MAX_FLOW_PROP_CHAIN]str.Atom, chain_len: int, ok: bool) {
+	if alias_sym == binder.SYMBOL_ID_NONE || target_base_sym == binder.SYMBOL_ID_NONE {
+		return {}, 0, false
+	}
+	sym := binder.get_symbol(c.pb, alias_sym)
+	if sym == nil || sym.value_declaration.file != file_id {
+		return {}, 0, false
+	}
+	// Both the alias binding and the underlying base object must stay immutable in this file.
+	if .Const_Variable not_in sym.flags && _is_symbol_mutated_in_file(c, file_id, alias_sym) {
+		return {}, 0, false
+	}
+	if _is_symbol_mutated_in_file(c, file_id, target_base_sym) {
+		return {}, 0, false
+	}
+	bi_id := sym.value_declaration.node
+	if bi_id == syntax.NODE_ID_NONE || int(bi_id) >= len(f.nodes) || int(bi_id) >= len(f.parents) {
+		return {}, 0, false
+	}
+	// Simple `const k = e.kind` (or `const k = e.meta.kind`): `value_declaration.node` may be
+	// the `Variable_Declarator` itself or its `Binding_Ident` child.
+	if vd, is_vd := f.nodes[bi_id].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init != nil {
+		init_t := _extract_flow_target(c, file_id, vd.init)
+		if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len > 0 {
+			return init_t.prop_chain, int(init_t.prop_len), true
+		}
+	}
+	par_id := f.parents[bi_id]
+	if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+		return {}, 0, false
+	}
+	#partial switch par in f.nodes[par_id] {
+	case ^ast.Variable_Declarator:
+		// `const k = e.kind` (or `const k = e.meta.kind`)
+		if par != nil && par.init != nil {
+			init_t := _extract_flow_target(c, file_id, par.init)
+			if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len > 0 {
+				return init_t.prop_chain, int(init_t.prop_len), true
+			}
+		}
+	case ^ast.Binding_Property:
+		// `const { kind } = e` (or `const { kind: k } = e`)
+		if par != nil && int(par_id) < len(f.parents) {
+			gp_id := f.parents[par_id]
+			if gp_id != syntax.NODE_ID_NONE && int(gp_id) < len(f.nodes) && int(gp_id) < len(f.parents) {
+				if _, is_op := f.nodes[gp_id].(^ast.Object_Pattern); is_op {
+					owner_id := f.parents[gp_id]
+					if owner_id != syntax.NODE_ID_NONE && int(owner_id) < len(f.nodes) {
+						if vd, is_vd := f.nodes[owner_id].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init != nil {
+							init_t := _extract_flow_target(c, file_id, vd.init)
+							if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len == 0 {
+								if prop_atom, kok := _property_key_atom(c, file_id, par.key, par.computed); kok {
+									chain[0] = prop_atom
+									return chain, 1, true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	case ^ast.Array_Pattern:
+		// `const [tag] = e`
+		if par != nil && int(par_id) < len(f.parents) {
+			owner_id := f.parents[par_id]
+			if owner_id != syntax.NODE_ID_NONE && int(owner_id) < len(f.nodes) {
+				if vd, is_vd := f.nodes[owner_id].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init != nil {
+					init_t := _extract_flow_target(c, file_id, vd.init)
+					if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len == 0 {
+						for raw_el, idx in par.elements {
+							if el_pat, is_p := raw_el.(ast.Binding_Pattern); is_p && el_pat != nil && _binding_pattern_id(el_pat) == bi_id {
+								idx_lit, _ := ct.make_number_literal(&c.store, f64(idx))
+								if ld := ct.store_literal(&c.store, idx_lit); ld != nil {
+									chain[0] = intern_str(c, ld.raw_text)
+									return chain, 1, true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return {}, 0, false
 }
 
 @(private = "file", require_results)

@@ -897,11 +897,11 @@ _relate_objects :: proc(
 		_ = pop(&c.relater.target_stack)
 	}
 
-	result := _relate_object_members(c, source, target, kind)
+	result := _relate_object_members(c, source, target, kind, check_excess)
 
 	// For Identity, require symmetry in member count/direction.
 	if kind == .Identity && result != .False {
-		rev := _relate_object_members(c, target, source, .Identity)
+		rev := _relate_object_members(c, target, source, .Identity, false)
 		result = ct.ternary_and(result, rev)
 	}
 
@@ -933,6 +933,7 @@ _relate_object_members :: proc(
 	c: ^Checker,
 	source, target: ct.Type_Id,
 	kind: Relation_Kind,
+	check_excess: bool,
 ) -> ct.Ternary {
 	// NOTE: Re-fetch pointers via store_object after any recursive call because `c.store.objects` may grow!
 	result := ct.Ternary.True
@@ -1001,7 +1002,7 @@ _relate_object_members :: proc(
 		}
 
 		_push_mismatch_prop(c, tp.name)
-		r := _relate_types(c, s_prop_t, t_prop_t, kind, false)
+		r := _relate_types(c, s_prop_t, t_prop_t, kind, check_excess)
 		_pop_mismatch_prop(c)
 		if r == .False {
 			if c.relater.report_errors {
@@ -1054,9 +1055,9 @@ _relate_object_members :: proc(
 			if (.Optional in sp_info.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
 				prop_val_t, _ = ct.make_union2(&c.store, prop_val_t, ct.TYPE_UNDEFINED)
 			}
-			r := _relate_types(c, prop_val_t, t_idx.value_type, kind, false)
+			r := _relate_types(c, prop_val_t, t_idx.value_type, kind, check_excess)
 			if r == .False {
-				if c.relater.report_errors {
+				if c.relater.report_errors && !c.relater.mismatch.has_mismatch {
 					c.relater.mismatch = Mismatch_Info{
 						has_mismatch = true,
 						source       = prop_val_t,

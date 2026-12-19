@@ -847,8 +847,9 @@ _load_files_internal :: proc(
 				}
 
 				// Ensure `p.parse_arenas` has `w_count` persistent worker arenas (using `allocator`).
+				// Pre-allocate full capacity (4) up front so later waves never reallocate the backing array.
 				if p.parse_arenas.allocator.procedure == nil {
-					p.parse_arenas, _ = make([dynamic]_Worker_Arena, 0, w_count, allocator)
+					p.parse_arenas, _ = make([dynamic]_Worker_Arena, 0, 4, allocator)
 				}
 				for len(p.parse_arenas) < w_count {
 					pa: arena.Arena

@@ -60,6 +60,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 			if sym_id := _node_symbol(c, file_id, s.id); sym_id != binder.SYMBOL_ID_NONE {
 				t := get_declared_type_of_symbol(c, sym_id)
 				ensure_object_members_resolved(c, t)
+				_check_object_index_signature_compat(c, file_id, t, s.span)
 			}
 		}
 
@@ -658,6 +659,70 @@ _return_allows_void :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
 // Class Declarations (Heritage, Implements, Abstract, Override, Member Bodies)
 // =============================================================================
 
+// Verify TS2411 / TS2413: every explicitly declared property on an interface or class
+// must be assignable to every matching index signature (`string` or `number`), and a
+// `number` index value type must be assignable to the `string` index value type when both exist.
+@(private = "file")
+_check_object_index_signature_compat :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	type_id: ct.Type_Id,
+	fallback_span: sp.Span,
+) {
+	obj := ct.store_object(&c.store, type_id)
+	if obj == nil || len(obj.index_infos) == 0 {
+		return
+	}
+
+	idx_count := len(obj.index_infos)
+	prop_count := len(obj.props)
+
+	// 1. If both string and number index signatures exist, number-index value must satisfy string-index value.
+	str_idx_val := ct.TYPE_NONE
+	for i in 0 ..< idx_count {
+		ii := ct.store_object(&c.store, type_id).index_infos[i]
+		if ii.key_type == ct.TYPE_STRING {
+			str_idx_val = ii.value_type
+			break
+		}
+	}
+	if str_idx_val != ct.TYPE_NONE {
+		for i in 0 ..< idx_count {
+			ii := ct.store_object(&c.store, type_id).index_infos[i]
+			if ii.key_type == ct.TYPE_NUMBER {
+				if ii.decl.file == file_id || ii.decl.file == binder.FILE_ID_NONE {
+					_ = check_type_assignable_to(c, ii.value_type, str_idx_val, file_id, fallback_span, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+				}
+			}
+		}
+	}
+
+	// 2. Check each explicit property against every matching index signature.
+	for i in 0 ..< idx_count {
+		ii := ct.store_object(&c.store, type_id).index_infos[i]
+		if ii.key_type != ct.TYPE_STRING && ii.key_type != ct.TYPE_NUMBER {
+			continue
+		}
+		for j in 0 ..< prop_count {
+			p := ct.store_object(&c.store, type_id).props[j]
+			if p.decl.file != file_id && p.decl.file != binder.FILE_ID_NONE {
+				continue
+			}
+			if .Late_Bound in p.flags {
+				continue
+			}
+			if ii.key_type == ct.TYPE_NUMBER && !_is_numeric_prop_name(atom_str(c, p.name)) {
+				continue
+			}
+			prop_t := p.type_id
+			if (.Optional in p.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+				prop_t, _ = ct.make_union2(&c.store, prop_t, ct.TYPE_UNDEFINED)
+			}
+			_ = check_type_assignable_to(c, prop_t, ii.value_type, file_id, fallback_span, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+		}
+	}
+}
+
 @(private = "package")
 check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_Node) {
 	if cls == nil {
@@ -667,6 +732,7 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 	inst_t := get_declared_type_of_symbol(c, cls_sym) if cls_sym != binder.SYMBOL_ID_NONE else ct.TYPE_ANY
 	ctor_t := get_type_of_symbol(c, cls_sym) if cls_sym != binder.SYMBOL_ID_NONE else ct.TYPE_ANY
 	ensure_object_members_resolved(c, inst_t)
+	_check_object_index_signature_compat(c, file_id, inst_t, cls.span)
 
 	is_abstract_class := .Abstract in cls.flags
 	inst_this_t := inst_t

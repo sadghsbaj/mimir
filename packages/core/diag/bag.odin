@@ -108,8 +108,21 @@ bag_push :: proc(b: ^Diag_Bag, d: Diagnostic) {
 		return
 	}
 
-	_, err := append(&b.items, d)
+	item := d
+	if b.owns_cloned_strings {
+		cloned, c_err := diag_clone(&item, b.allocator)
+		if c_err != .None {
+			b.truncated = true
+			return
+		}
+		item = cloned
+	}
+
+	_, err := append(&b.items, item)
 	if err != .None {
+		if b.owns_cloned_strings {
+			diag_destroy_cloned(&item, b.allocator)
+		}
 		b.truncated = true
 		return
 	}

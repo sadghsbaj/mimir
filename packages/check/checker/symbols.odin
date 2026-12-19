@@ -2928,6 +2928,7 @@ _type_contains_any_target :: proc(
 	tid: ct.Type_Id,
 	targets: []ct.Type_Id,
 	depth: int,
+	visited: ^_Type_Visit_Set = nil,
 ) -> bool {
 	if tid < ct.TYPE_FIRST_DYNAMIC || depth >= 6 {
 		return false
@@ -2937,6 +2938,11 @@ _type_contains_any_target :: proc(
 			return true
 		}
 	}
+	local_v: _Type_Visit_Set
+	v := visited if visited != nil else &local_v
+	if !_type_visit_enter(v, tid) {
+		return false
+	}
 	h := ct.store_header(&c.store, tid)
 	if h == nil {
 		return false
@@ -2945,7 +2951,7 @@ _type_contains_any_target :: proc(
 	case .Union:
 		if u := ct.store_union(&c.store, tid); u != nil {
 			for m in u.types {
-				if _type_contains_any_target(c, m, targets, depth + 1) {
+				if _type_contains_any_target(c, m, targets, depth + 1, v) {
 					return true
 				}
 			}
@@ -2953,7 +2959,7 @@ _type_contains_any_target :: proc(
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, tid); inter != nil {
 			for m in inter.types {
-				if _type_contains_any_target(c, m, targets, depth + 1) {
+				if _type_contains_any_target(c, m, targets, depth + 1, v) {
 					return true
 				}
 			}
@@ -2961,7 +2967,7 @@ _type_contains_any_target :: proc(
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, tid); tup != nil {
 			for el in tup.elem_types {
-				if _type_contains_any_target(c, el, targets, depth + 1) {
+				if _type_contains_any_target(c, el, targets, depth + 1, v) {
 					return true
 				}
 			}
@@ -2973,7 +2979,7 @@ _type_contains_any_target :: proc(
 		}
 		if .Reference in h.object_flags {
 			for a in obj.type_args {
-				if _type_contains_any_target(c, a, targets, depth + 1) {
+				if _type_contains_any_target(c, a, targets, depth + 1, v) {
 					return true
 				}
 			}
@@ -2985,17 +2991,17 @@ _type_contains_any_target :: proc(
 		}
 		for sid in obj.call_sigs {
 			if sig := ct.store_signature(&c.store, sid); sig != nil {
-				if _type_contains_any_target(c, sig.return_type, targets, depth + 1) {
+				if _type_contains_any_target(c, sig.return_type, targets, depth + 1, v) {
 					return true
 				}
-				if sig.this_param != ct.TYPE_NONE && _type_contains_any_target(c, sig.this_param, targets, depth + 1) {
+				if sig.this_param != ct.TYPE_NONE && _type_contains_any_target(c, sig.this_param, targets, depth + 1, v) {
 					return true
 				}
-				if sig.predicate.type_id != ct.TYPE_NONE && _type_contains_any_target(c, sig.predicate.type_id, targets, depth + 1) {
+				if sig.predicate.type_id != ct.TYPE_NONE && _type_contains_any_target(c, sig.predicate.type_id, targets, depth + 1, v) {
 					return true
 				}
 				for p in sig.params {
-					if _type_contains_any_target(c, p.type_id, targets, depth + 1) {
+					if _type_contains_any_target(c, p.type_id, targets, depth + 1, v) {
 						return true
 					}
 				}
@@ -3003,18 +3009,18 @@ _type_contains_any_target :: proc(
 		}
 		for sid in obj.construct_sigs {
 			if sig := ct.store_signature(&c.store, sid); sig != nil {
-				if _type_contains_any_target(c, sig.return_type, targets, depth + 1) {
+				if _type_contains_any_target(c, sig.return_type, targets, depth + 1, v) {
 					return true
 				}
 				for p in sig.params {
-					if _type_contains_any_target(c, p.type_id, targets, depth + 1) {
+					if _type_contains_any_target(c, p.type_id, targets, depth + 1, v) {
 						return true
 					}
 				}
 			}
 		}
 		for p in obj.props {
-			if _type_contains_any_target(c, p.type_id, targets, depth + 1) {
+			if _type_contains_any_target(c, p.type_id, targets, depth + 1, v) {
 				return true
 			}
 		}
