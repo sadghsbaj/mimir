@@ -1,0 +1,38 @@
+# Declarative manifest of third-party reference repositories fetched into references/ (gitignored).
+# Parsed by scripts/fetch-references.sh using pure POSIX/bash (no Python/jq required).
+#
+# Format (pipe-delimited, leading/trailing whitespace around fields is trimmed):
+#   name | groups | url | rev | sparse_paths
+#
+# Fields:
+#   name         - Target directory name under references/<name>
+#   groups       - Comma-separated selection tags (e.g. check,ts,all)
+#   url          - Git clone URL
+#   rev          - Pinned 40-char commit SHA, tag, or branch ref
+#   sparse_paths - Space-separated root-relative paths for sparse checkout, or '.' for full shallow checkout
+
+# TypeScript / Typechecker references & official libs
+typescript      | check,ts,all    | https://github.com/microsoft/TypeScript.git         | b465fdbfe175304d9b977da137b2c178ae1091d3 | src/lib src/compiler package.json LICENSE.txt
+typescript-go   | check,ts,all    | https://github.com/microsoft/typescript-go.git      | 89d5d5b2849a0db0957065889ca58536fa6d2e4a | cmd internal go.mod go.sum LICENSE README.md
+tsrs            | check,ts,all    | https://github.com/oxc-project/tsrs.git             | 191787f822941616ec49d218ed9f413c62b0c214 | crates Cargo.toml LICENSE NOTICE
+
+# Core JS/TS parser & semantic conformance references
+oxc             | core,all        | https://github.com/oxc-project/oxc.git              | main                                     | crates/oxc_span crates/oxc_syntax crates/oxc_ast crates/oxc_parser crates/oxc_semantic crates/oxc_cfg crates/oxc_ecmascript tasks/coverage/misc Cargo.toml LICENSE
+
+# Svelte & HTML references / conformance suites
+svelte          | svelte,all      | https://github.com/sveltejs/svelte.git              | 5ae4b5933d31688bcd449c904ceaabd84404e865 | packages/svelte/src/compiler packages/svelte/tests/parser-modern packages/svelte/package.json documentation/docs LICENSE.md
+biome-html      | html,svelte,all | https://github.com/biomejs/biome.git                | 6192ac6ae55964fc5b4639344bf5102bfd18f888 | crates/biome_html_parser crates/biome_html_syntax crates/biome_html_analyze xtask/codegen/html.ungram LICENSE-MIT
+html5lib-tests  | html,all        | https://github.com/html5lib/html5lib-tests.git      | c5495c539ca8a79c3c5107f5f14010bcff9a35d5 | tokenizer LICENSE
+
+# CSS references / conformance suites
+biome-css       | css,all         | https://github.com/biomejs/biome.git                | 9a347f2a0c1e2889327f6e4d403b3ce80490b2fc | crates/biome_css_syntax crates/biome_css_parser crates/biome_css_semantic crates/biome_css_analyze xtask/codegen/css.ungram LICENSE-MIT
+lightningcss    | css,all         | https://github.com/parcel-bundler/lightningcss.git  | 29e346f8585dc7711e0e82c5615e7fdd09d02097 | src selectors benches tests wpt Cargo.toml Cargo.lock LICENSE
+
+# JSON & YAML conformance suites
+json-test-suite | json,all        | https://github.com/nst/JSONTestSuite.git            | 1ef36fa01286573e846ac449e8683f8833c5b26a | test_parsing LICENSE
+yaml-test-suite | yaml,all        | https://github.com/yaml/yaml-test-suite.git         | 6ad3d2c62885d82fc349026c136ef560838fdf3d | .
+biome-yaml      | yaml,all        | https://github.com/biomejs/biome.git                | 6192ac6ae55964fc5b4639344bf5102bfd18f888 | crates/biome_yaml_syntax crates/biome_yaml_parser xtask/codegen/yaml.ungram LICENSE-MIT
+
+# Markdown conformance & references
+commonmark-spec | md,all          | https://github.com/commonmark/commonmark-spec.git   | 8a5f7646e9f67c3004f023d262b3e6b596afc2ed | spec.txt LICENSE
+pulldown-cmark  | md,all          | https://github.com/pulldown-cmark/pulldown-cmark.git | a9dc6d93641238c5256e6e7a6a6ed072483c6e5e | pulldown-cmark Cargo.toml LICENSE

@@ -214,10 +214,14 @@ export class Repository<T extends Entity> {
 @(private = "file")
 _write_fixture_to_disk :: proc(out_dir: string, size_name: string, alloc: mem.Allocator) {
 	count := 24
-	if size_name == "large" {
+	if size_name == "medium" {
+		count = 24
+	} else if size_name == "large" {
 		count = 100
 	} else if size_name == "xlarge" {
 		count = 500
+	} else if parsed, ok := strconv.parse_int(size_name); ok && parsed >= 1 {
+		count = parsed
 	}
 	app := _generate_strict_ts_app(count, alloc)
 	defer _destroy_app(&app, alloc)
