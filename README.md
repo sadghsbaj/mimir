@@ -128,8 +128,8 @@ make bench  PKG=check    # Also: PKG=css | PKG=json | PKG=md | PKG=xml | PKG=htm
 
 | Workload (Strict TS + Official `lib.es2022.d.ts`, 0 Diags) | `tsgo 7.1.0-dev` (Go 1.26) | `mimir` (Odin `-o:speed`, 4T FENNEL) | Speedup vs `tsgo` | Peak RSS |
 |---|---|---|---|---|
-| **100 files** (`10.5k LOC`, 157 total incl. libs) | `95.2 ms` median (`84.9 ms` best) | **`30.0 ms`** median (`29.9 ms` best; check `9.5 ms`) | **3.17× faster** | **21.6 MiB** vs `44.5 MiB` (**2.06× less**) |
-| **500 files** (`52.9k LOC`, 557 total incl. libs) | `353.0 ms` median (`336.4 ms` best) | **`114.1 ms`** median (`111.9 ms` best; check `39.2 ms`) | **3.09× faster** | **75.2 MiB** vs `113.5 MiB` (**1.51× less**) |
+| **100 files** (`10.5k LOC`, 157 total incl. libs) | `96.9 ms` median (`94.3 ms` best) | **`25.2 ms`** median (`25.1 ms` best; check `8.7 ms`) | **3.85× faster** | **27.7 MiB** vs `44.9 MiB` (**1.62× less**) |
+| **500 files** (`52.9k LOC`, 557 total incl. libs) | `356.1 ms` median (`342.8 ms` best) | **`95.2 ms`** median (`92.4 ms` best; check `36.4 ms`) | **3.74× faster** | **82.7 MiB** vs `114.2 MiB` (**1.38× less**) |
 
 - **Verification gate (`make verify PKG=check`):** **122 / 122** test suites across all 7 `packages/check/` packages green under `ODIN_TEST_FAIL_ON_BAD_MEMORY=true` + AddressSanitizer (0 leaks), incl. 1/2/4-worker FENNEL parity, memory-budget resets, real official `es5`+`es2015`+`es2022`+`dom.generated.d.ts`, type-bomb suite, 55 malformed recovery snippets, and 150 seeded fuzz programs.
 

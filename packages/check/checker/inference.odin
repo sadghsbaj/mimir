@@ -8,6 +8,7 @@ import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:str"
+import "mimir:syntax"
 import binder "mimir_check:binder"
 import ct "mimir_check:types"
 
@@ -319,17 +320,28 @@ infer_call_type_arguments :: proc(
 		}
 	}
 
-	// Pre-evaluate non-context-sensitive arguments for memo lookup if eligible.
+	// Pre-evaluate non-context-sensitive arguments for memo lookup if eligible (zero heap alloc for <= 8 args!).
+	at_stack: [8]ct.Type_Id
 	pre_arg_types: []ct.Type_Id
-	defer if pre_arg_types != nil {
+	pre_arg_heap := false
+	defer if pre_arg_heap && pre_arg_types != nil {
 		delete(pre_arg_types, c.heap_alloc)
 	}
 	arg_hash: u64 = 0
 
 	if can_memo && !has_any_const_param {
-		at_buf, at_err := make([]ct.Type_Id, len(args), c.heap_alloc)
-		if at_err == nil {
-			pre_arg_types = at_buf
+		if len(args) <= len(at_stack) {
+			pre_arg_types = at_stack[:len(args)]
+		} else {
+			at_buf, at_err := make([]ct.Type_Id, len(args), c.heap_alloc)
+			if at_err == nil {
+				pre_arg_types = at_buf
+				pre_arg_heap = true
+			} else {
+				can_memo = false
+			}
+		}
+		if can_memo {
 			for arg, idx in args {
 				expr, is_expr := arg.(ast.Expr)
 				if !is_expr || expr == nil {
@@ -353,24 +365,37 @@ infer_call_type_arguments :: proc(
 				}
 				return out, true
 			}
-		} else {
-			can_memo = false
 		}
 	} else {
 		can_memo = false
 	}
 
-	// Allocate per-type-parameter Inference_Info records.
-	infos, i_err := make([]Inference_Info, n_tp, c.heap_alloc)
-	if i_err != nil {
-		return nil, false
+	// Stack-allocate per-type-parameter Inference_Info records for <= 8 type params (zero heap alloc!).
+	infos_stack: [8]Inference_Info
+	infos: []Inference_Info
+	infos_heap := false
+	if n_tp <= len(infos_stack) {
+		infos = infos_stack[:n_tp]
+	} else {
+		inf_buf, i_err := make([]Inference_Info, n_tp, c.heap_alloc)
+		if i_err != nil {
+			return nil, false
+		}
+		infos = inf_buf
+		infos_heap = true
 	}
 	defer {
 		for &info in infos {
-			delete(info.candidates)
-			delete(info.contra_candidates)
+			if info.candidates.allocator.procedure != nil {
+				delete(info.candidates)
+			}
+			if info.contra_candidates.allocator.procedure != nil {
+				delete(info.contra_candidates)
+			}
 		}
-		delete(infos, c.heap_alloc)
+		if infos_heap {
+			delete(infos, c.heap_alloc)
+		}
 	}
 
 	for tp, i in tparams {
@@ -384,8 +409,6 @@ infer_call_type_arguments :: proc(
 			prefer_literal = is_const || _type_param_prefers_literal(c, tp),
 			implied_arity  = -1,
 		}
-		infos[i].candidates, _ = make([dynamic]ct.Type_Id, 0, 2, c.heap_alloc)
-		infos[i].contra_candidates, _ = make([dynamic]ct.Type_Id, 0, 2, c.heap_alloc)
 	}
 
 	// =========================================================================
@@ -935,11 +958,22 @@ _build_partial_inference_mapper :: proc(
 	infos: []Inference_Info,
 	sig: ^ct.Signature,
 ) -> ct.Mapper_Id {
-	partial_args, err := make([]ct.Type_Id, len(tparams), c.heap_alloc)
-	if err != nil {
-		return ct.MAPPER_ID_NONE
+	pa_stack: [8]ct.Type_Id
+	partial_args: []ct.Type_Id
+	pa_heap := false
+	if len(tparams) <= len(pa_stack) {
+		partial_args = pa_stack[:len(tparams)]
+	} else {
+		buf, err := make([]ct.Type_Id, len(tparams), c.heap_alloc)
+		if err != nil {
+			return ct.MAPPER_ID_NONE
+		}
+		partial_args = buf
+		pa_heap = true
 	}
-	defer delete(partial_args, c.heap_alloc)
+	defer if pa_heap {
+		delete(partial_args, c.heap_alloc)
+	}
 
 	for tp, i in tparams {
 		if infos[i].inferred_type != ct.TYPE_NONE {
@@ -956,31 +990,32 @@ _build_partial_inference_mapper :: proc(
 }
 
 @(private = "file")
+_invalidate_node_enter :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+	nt := (^[]ct.Type_Id)(ctx.user_data)^
+	id := ast.node_id(node)
+	if id != syntax.NODE_ID_NONE && int(id) < len(nt) {
+		nt[id] = ct.TYPE_NONE
+	}
+	return .Continue
+}
+
+// O(subtree) AST-walk cache invalidation (replaces O(file_nodes) linear scans).
+@(private = "package")
 _invalidate_expr_node_cache :: proc(c: ^Checker, file_id: binder.File_Id, expr: ast.Expr) {
-	if file_id == binder.FILE_ID_NONE || int(file_id) >= len(c.node_types) {
+	if expr == nil || file_id == binder.FILE_ID_NONE || int(file_id) >= len(c.node_types) {
 		return
 	}
 	nt := c.node_types[file_id]
 	if len(nt) == 0 {
 		return
 	}
-	f := binder.get_file(c.pb, file_id)
-	if f == nil {
-		return
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, c.heap_alloc, &nt)
+	defer ast.walk_ctx_destroy(&wctx)
+	v := ast.Visitor{
+		enter_node = _invalidate_node_enter,
 	}
-	sp_expr := ast.expr_span(expr)
-	if sp_expr.end <= sp_expr.start {
-		return
-	}
-	for node, idx in f.nodes {
-		if idx >= len(nt) || nt[idx] == ct.TYPE_NONE {
-			continue
-		}
-		nsp := ast.node_span(node)
-		if nsp.start >= sp_expr.start && nsp.end <= sp_expr.end {
-			nt[idx] = ct.TYPE_NONE
-		}
-	}
+	ast.walk_expr(expr, &v, &wctx)
 }
 
 // =============================================================================
@@ -1050,12 +1085,18 @@ _record_candidate :: proc(
 				return
 			}
 		}
+		if info.contra_candidates.allocator.procedure == nil {
+			info.contra_candidates, _ = make([dynamic]ct.Type_Id, 0, 2, c.heap_alloc)
+		}
 		_, _ = append(&info.contra_candidates, cand)
 	} else {
 		for existing in info.candidates {
 			if existing == cand {
 				return
 			}
+		}
+		if info.candidates.allocator.procedure == nil {
+			info.candidates, _ = make([dynamic]ct.Type_Id, 0, 2, c.heap_alloc)
 		}
 		_, _ = append(&info.candidates, cand)
 	}

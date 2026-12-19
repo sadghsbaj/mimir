@@ -5,6 +5,8 @@ import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:sync"
+import "core:thread"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
@@ -12,6 +14,7 @@ import "mimir:parser"
 import "mimir:source"
 import sp "mimir:span"
 import "mimir:str"
+import "mimir:syntax"
 import binder "mimir_check:binder"
 import libs "mimir_check:libs"
 import resolver "mimir_check:resolver"
@@ -70,10 +73,14 @@ default_load_config :: proc "contextless" () -> Load_Config {
 	}
 }
 
+@(private = "file")
+_Worker_Arena :: arena.Arena
+
 // Frozen, immutable multi-file TypeScript compilation unit wiring tsconfig, libs, resolver,
 // parser, and Program_Binder together as read-only input for single- or multi-threaded checking.
 Program :: struct {
 	arena:               arena.Arena,
+	parse_arenas:        [dynamic]_Worker_Arena, // per-worker arenas from parallel wave parsing
 	owned_lib_cache:     libs.Lib_Cache,
 	has_owned_lib_cache: bool,
 	options:             tsconfig.Compiler_Options,
@@ -370,6 +377,10 @@ program_destroy :: proc(p: ^Program) {
 	if p.has_owned_lib_cache {
 		libs.cache_destroy(&p.owned_lib_cache)
 	}
+	for &pa in p.parse_arenas {
+		arena.destroy(&pa)
+	}
+	delete(p.parse_arenas)
 	arena.destroy(&p.arena)
 	p^ = {}
 	if alloc.procedure != nil {
@@ -482,10 +493,107 @@ _Pending_User_File :: struct {
 	is_external_lib:     bool,
 	is_declaration_file: bool,
 	read_ok:             bool,
+	parsed_in_wave:      bool,
+	file_too_large:      bool,
+	assigned_sid:        sp.Source_Id,
 	sf:                  ^source.Source_File,
 	prog:                ^ast.Program,
+	module_record:       syntax.Module_Record,
+	has_module_record:   bool,
 	edges:               [dynamic]_Pending_Edge,
 	unresolved:          [dynamic]_Pending_Unresolved,
+}
+
+@(private = "file")
+_Wave_Cursor :: struct #align(64) {
+	next: int,
+}
+#assert(align_of(_Wave_Cursor) == 64)
+
+@(private = "file")
+_Wave_Shared :: struct {
+	files:      []_Pending_User_File,
+	wave_start: int,
+	wave_len:   int,
+	fs:         resolver.FS_Hooks,
+	cursor:     _Wave_Cursor,
+}
+
+@(private = "file")
+_Wave_Worker_Slot :: struct #align(64) {
+	shared: ^_Wave_Shared,
+	arena:  ^arena.Arena,
+	diags:  diag.Diag_Bag,
+	alloc:  mem.Allocator,
+}
+#assert(align_of(_Wave_Worker_Slot) == 64)
+
+@(private = "file")
+_wave_parse_worker :: proc(data: rawptr) {
+	slot := (^_Wave_Worker_Slot)(data)
+	sh := slot.shared
+	for {
+		k := sync.atomic_add(&sh.cursor.next, 1)
+		if k >= sh.wave_len {
+			break
+		}
+		pf := &sh.files[sh.wave_start + k]
+		pf.parsed_in_wave = true
+
+		text, read_ok := _fs_read_file(sh.fs, pf.path, slot.arena)
+		if !read_ok {
+			pf.read_ok = false
+			continue
+		}
+
+		is_json := _ends_with_ascii_ci(pf.path, ".json")
+		desc, desc_ok := source.descriptor_from_path(pf.path)
+		if !desc_ok {
+			desc = source.descriptor_ts(.Unambiguous)
+		}
+
+		sf_val, sf_err := source.from_string(pf.assigned_sid, pf.path, text, desc)
+		if sf_err != nil {
+			pf.read_ok = false
+			pf.file_too_large = true
+			continue
+		}
+
+		sf_ptr, sf_alloc_err := arena.alloc_clone(slot.arena, sf_val)
+		if sf_alloc_err != nil || sf_ptr == nil {
+			pf.read_ok = false
+			continue
+		}
+
+		pf.read_ok = true
+		pf.sf = sf_ptr
+		pf.is_declaration_file = source.descriptor_is_dts(desc)
+		if is_json {
+			continue
+		}
+
+		parse_res := parser.parse(slot.arena, sf_ptr, &slot.diags, parser.Parse_Options{
+			recovery_mode = .Sync_Statements,
+		})
+		pf.prog = parse_res.program
+		pf.module_record = parse_res.module_record
+		pf.has_module_record = parse_res.has_module_record
+	}
+}
+
+@(private = "file")
+_Bg_Lib_Task :: struct {
+	cache: ^libs.Lib_Cache,
+	opts:  ^tsconfig.Compiler_Options,
+	diags: diag.Diag_Bag,
+	alloc: mem.Allocator,
+}
+
+@(private = "file")
+_bg_lib_preload_worker :: proc(data: rawptr) {
+	task := (^_Bg_Lib_Task)(data)
+	ls := libs.cache_load_for_options(task.cache, task.opts, task.alloc, &task.diags)
+	libs.lib_set_destroy(&ls, task.alloc)
 }
 
 @(private = "file")
@@ -684,77 +792,228 @@ _load_files_internal :: proc(
 	}
 	defer delete(file_reqs)
 
-	for idx := 0; idx < len(pending_files); idx += 1 {
-		cur_path := pending_files[idx].path
-		cur_kind := pending_files[idx].kind
+	// Safe parallel FS detection: OS default hooks (`user_data == nil`) or our read-only Memory VFS.
+	can_parallel_fs := (fs.user_data == nil) || (fs.read_file == _mem_vfs_read_file)
 
-		text, read_ok := _fs_read_file(fs, cur_path, &p.arena)
-		if !read_ok {
-			pending_files[idx].read_ok = false
-			if cur_kind == .Root {
-				diag.bag_push(&p.diags, diag.Diagnostic{
-					span      = sp.SPAN_EMPTY,
-					source_id = sp.SOURCE_ID_NONE,
-					code      = diag.DIAG_T_CANNOT_FIND_MODULE,
-					severity  = .Error,
-					tag       = "program.file_not_found",
-					expected  = "readable source file",
-					found     = cur_path,
-					hint      = "cannot read root source file",
-				})
+	// Overlap cold `lib.*.d.ts` disk read+parse on a background thread while parsing user files!
+	bg_lib_task: _Bg_Lib_Task
+	bg_lib_thread: ^thread.Thread
+	bg_lib_started := false
+	if cfg.lib_cache == nil && !p.options.no_lib && len(cfg.lib_dir) > 0 && can_parallel_fs && len(pending_files) >= 4 {
+		cache_opts := libs.Lib_Cache_Options{
+			lib_dir   = cfg.lib_dir,
+			reader    = vfs_lib_reader,
+			user_data = vfs_lib_ud,
+		}
+		if c_err := libs.cache_init(&p.owned_lib_cache, cache_opts, allocator); c_err == nil {
+			p.has_owned_lib_cache = true
+			if diag.bag_init(&bg_lib_task.diags, diag.Bag_Options{unlimited = true}, allocator) == .None {
+				bg_lib_task.cache = &p.owned_lib_cache
+				bg_lib_task.opts = &p.options
+				bg_lib_task.alloc = allocator
+				bg_lib_thread = thread.create_and_start_with_data(&bg_lib_task, _bg_lib_preload_worker)
+				bg_lib_started = (bg_lib_thread != nil)
 			}
-			continue
+		}
+	}
+	defer if bg_lib_started {
+		if bg_lib_thread != nil {
+			thread.join(bg_lib_thread)
+			thread.destroy(bg_lib_thread)
+			bg_lib_thread = nil
+		}
+		diag.bag_destroy(&bg_lib_task.diags)
+	}
+
+	// Wave-parallel BFS: pre-parse large waves concurrently across per-worker arenas, then
+	// run deterministic module resolution to discover the next wave.
+	for wave_start := 0; wave_start < len(pending_files); {
+		wave_end := len(pending_files)
+		wave_len := wave_end - wave_start
+
+		if can_parallel_fs && wave_len >= 8 {
+			cores := os.get_processor_core_count()
+			if cores <= 0 {
+				cores = 4
+			}
+			// Reserve 1 core for background lib loader if running on <=4-core machines.
+			max_w := 3 if (bg_lib_started && cores <= 4) else min(cores, 4)
+			w_count := clamp(min(max_w, wave_len / 4), 1, 4)
+			if w_count >= 2 {
+				// Assign deterministic Source_Ids upfront before workers start.
+				for k in 0 ..< wave_len {
+					pending_files[wave_start + k].assigned_sid = sp.Source_Id(next_source_id)
+					next_source_id += 1
+				}
+
+				// Ensure `p.parse_arenas` has `w_count` persistent worker arenas (using `allocator`).
+				if p.parse_arenas.allocator.procedure == nil {
+					p.parse_arenas, _ = make([dynamic]_Worker_Arena, 0, w_count, allocator)
+				}
+				for len(p.parse_arenas) < w_count {
+					pa: arena.Arena
+					if arena.init(&pa, arena.Arena_Options{
+						mode         = .Growing_VM,
+						reserve_size = 2 * mem.Megabyte,
+					}) != nil {
+						break
+					}
+					_, _ = append(&p.parse_arenas, pa)
+				}
+				actual_w := min(w_count, len(p.parse_arenas))
+				if actual_w >= 2 {
+					w_shared := _Wave_Shared{
+						files      = pending_files[:],
+						wave_start = wave_start,
+						wave_len   = wave_len,
+						fs         = fs,
+					}
+					slots: [4]_Wave_Worker_Slot
+					threads: [3]^thread.Thread
+					for wi in 0 ..< actual_w {
+						slots[wi].shared = &w_shared
+						slots[wi].arena = &p.parse_arenas[wi]
+						slots[wi].alloc = allocator
+						_ = diag.bag_init(&slots[wi].diags, diag.Bag_Options{unlimited = true}, allocator)
+					}
+					for wi in 1 ..< actual_w {
+						threads[wi - 1] = thread.create_and_start_with_data(&slots[wi], _wave_parse_worker)
+					}
+					_wave_parse_worker(&slots[0])
+					for wi in 1 ..< actual_w {
+						if threads[wi - 1] != nil {
+							thread.join(threads[wi - 1])
+							thread.destroy(threads[wi - 1])
+						}
+					}
+					for wi in 0 ..< actual_w {
+						if len(slots[wi].diags.items) > 0 {
+							_ = diag.bag_merge_cloned(&p.diags, &slots[wi].diags)
+						}
+						diag.bag_destroy(&slots[wi].diags)
+					}
+				}
+			}
 		}
 
-		sid := sp.Source_Id(next_source_id)
-		next_source_id += 1
+		for idx := wave_start; idx < wave_end; idx += 1 {
+			cur_path := pending_files[idx].path
+			cur_kind := pending_files[idx].kind
 
-		is_json := _ends_with_ascii_ci(cur_path, ".json")
-		desc, desc_ok := source.descriptor_from_path(cur_path)
-		if !desc_ok {
-			desc = source.descriptor_ts(.Unambiguous)
-		}
+			sid: sp.Source_Id
+			sf_ptr: ^source.Source_File
+			parsed_prog: ^ast.Program
 
-		sf_val, sf_err := source.from_string(sid, cur_path, text, desc)
-		if sf_err != nil {
-			pending_files[idx].read_ok = false
-			diag.bag_push(&p.diags, diag.Diagnostic{
-				span      = sp.SPAN_EMPTY,
-				source_id = sid,
-				code      = diag.DIAG_T_CANNOT_FIND_MODULE,
-				severity  = .Error,
-				tag       = "program.file_too_large",
-				expected  = "source file within size limit",
-				found     = cur_path,
-			})
-			continue
-		}
+			if pending_files[idx].parsed_in_wave {
+				sid = pending_files[idx].assigned_sid
+				if !pending_files[idx].read_ok {
+					if pending_files[idx].file_too_large {
+						diag.bag_push(&p.diags, diag.Diagnostic{
+							span      = sp.SPAN_EMPTY,
+							source_id = sid,
+							code      = diag.DIAG_T_CANNOT_FIND_MODULE,
+							severity  = .Error,
+							tag       = "program.file_too_large",
+							expected  = "source file within size limit",
+							found     = cur_path,
+						})
+					} else if cur_kind == .Root {
+						diag.bag_push(&p.diags, diag.Diagnostic{
+							span      = sp.SPAN_EMPTY,
+							source_id = sp.SOURCE_ID_NONE,
+							code      = diag.DIAG_T_CANNOT_FIND_MODULE,
+							severity  = .Error,
+							tag       = "program.file_not_found",
+							expected  = "readable source file",
+							found     = cur_path,
+							hint      = "cannot read root source file",
+						})
+					}
+					continue
+				}
+				sf_ptr = pending_files[idx].sf
+				parsed_prog = pending_files[idx].prog
+				if parsed_prog == nil {
+					continue
+				}
+			} else {
+				text, read_ok := _fs_read_file(fs, cur_path, &p.arena)
+				if !read_ok {
+					pending_files[idx].read_ok = false
+					if cur_kind == .Root {
+						diag.bag_push(&p.diags, diag.Diagnostic{
+							span      = sp.SPAN_EMPTY,
+							source_id = sp.SOURCE_ID_NONE,
+							code      = diag.DIAG_T_CANNOT_FIND_MODULE,
+							severity  = .Error,
+							tag       = "program.file_not_found",
+							expected  = "readable source file",
+							found     = cur_path,
+							hint      = "cannot read root source file",
+						})
+					}
+					continue
+				}
 
-		sf_ptr, sf_alloc_err := arena.alloc_clone(&p.arena, sf_val)
-		if sf_alloc_err != nil || sf_ptr == nil {
-			program_destroy(p)
-			return nil, false
-		}
+				sid = sp.Source_Id(next_source_id)
+				next_source_id += 1
 
-		pending_files[idx].read_ok = true
-		pending_files[idx].sf = sf_ptr
-		pending_files[idx].is_declaration_file = source.descriptor_is_dts(desc)
+				is_json := _ends_with_ascii_ci(cur_path, ".json")
+				desc, desc_ok := source.descriptor_from_path(cur_path)
+				if !desc_ok {
+					desc = source.descriptor_ts(.Unambiguous)
+				}
 
-		// JSON modules are tracked in the file table without JS/TS parsing.
-		if is_json {
-			continue
-		}
+				sf_val, sf_err := source.from_string(sid, cur_path, text, desc)
+				if sf_err != nil {
+					pending_files[idx].read_ok = false
+					diag.bag_push(&p.diags, diag.Diagnostic{
+						span      = sp.SPAN_EMPTY,
+						source_id = sid,
+						code      = diag.DIAG_T_CANNOT_FIND_MODULE,
+						severity  = .Error,
+						tag       = "program.file_too_large",
+						expected  = "source file within size limit",
+						found     = cur_path,
+					})
+					continue
+				}
 
-		parse_res := parser.parse(&p.arena, sf_ptr, &p.diags, parser.Parse_Options{
-			recovery_mode = .Sync_Statements,
-		})
-		pending_files[idx].prog = parse_res.program
-		if parse_res.program == nil {
-			continue
-		}
+				sf_cloned, sf_alloc_err := arena.alloc_clone(&p.arena, sf_val)
+				if sf_alloc_err != nil || sf_cloned == nil {
+					if bg_lib_thread != nil {
+						thread.join(bg_lib_thread)
+						thread.destroy(bg_lib_thread)
+						bg_lib_thread = nil
+					}
+					program_destroy(p)
+					return nil, false
+				}
+				sf_ptr = sf_cloned
 
-		// 1. Scan leading triple-slash directives (`path`, `types`, `lib`, `no-default-lib`).
-		ts_scan := resolver.scan_triple_slash_directives(&p.arena, parse_res.program, sf_ptr.text)
+				pending_files[idx].read_ok = true
+				pending_files[idx].sf = sf_ptr
+				pending_files[idx].is_declaration_file = source.descriptor_is_dts(desc)
+
+				// JSON modules are tracked in the file table without JS/TS parsing.
+				if is_json {
+					continue
+				}
+
+				parse_res := parser.parse(&p.arena, sf_ptr, &p.diags, parser.Parse_Options{
+					recovery_mode = .Sync_Statements,
+				})
+				parsed_prog = parse_res.program
+				pending_files[idx].prog = parsed_prog
+				pending_files[idx].module_record = parse_res.module_record
+				pending_files[idx].has_module_record = parse_res.has_module_record
+				if parsed_prog == nil {
+					continue
+				}
+			}
+
+			// 1. Scan leading triple-slash directives (`path`, `types`, `lib`, `no-default-lib`).
+			ts_scan := resolver.scan_triple_slash_directives(&p.arena, parsed_prog, sf_ptr.text)
 		if ts_scan.no_default_lib {
 			saw_no_default_lib = true
 		}
@@ -845,8 +1104,8 @@ _load_files_internal :: proc(
 
 		// 2. Collect static imports/re-exports, `import x = require(...)`, and static dynamic `import("...")`.
 		clear(&file_reqs)
-		if parse_res.has_module_record {
-			mr := &parse_res.module_record
+		if pending_files[idx].has_module_record {
+			mr := &pending_files[idx].module_record
 
 			for ie in mr.ts_import_equals {
 				if ie.is_external_module && len(ie.module_request) > 0 {
@@ -931,8 +1190,8 @@ _load_files_internal :: proc(
 		}
 
 		// 3. Wire physical module augmentations (`declare module "./target" { ... }` inside external modules).
-		if parse_res.has_module_record && parse_res.module_record.has_module_syntax {
-			for stmt in parse_res.program.body {
+		if pending_files[idx].has_module_record && pending_files[idx].module_record.has_module_syntax {
+			for stmt in parsed_prog.body {
 				md, is_md := stmt.(^ast.Ts_Module_Declaration)
 				if !is_md || md == nil {
 					continue
@@ -962,6 +1221,18 @@ _load_files_internal :: proc(
 				}
 			}
 		}
+		}
+		wave_start = wave_end
+	}
+
+	// Join concurrent background lib pre-loader if started.
+	if bg_lib_thread != nil {
+		thread.join(bg_lib_thread)
+		thread.destroy(bg_lib_thread)
+		bg_lib_thread = nil
+		if !saw_no_default_lib && len(bg_lib_task.diags.items) > 0 {
+			_ = diag.bag_merge_cloned(&p.diags, &bg_lib_task.diags)
+		}
 	}
 
 	// --- Phase B: Load Standard Libraries (Topological Order, ALWAYS Bound Before User Files) ---
@@ -969,6 +1240,8 @@ _load_files_internal :: proc(
 	active_cache: ^libs.Lib_Cache
 	if cfg.lib_cache != nil {
 		active_cache = cfg.lib_cache
+	} else if p.has_owned_lib_cache {
+		active_cache = &p.owned_lib_cache
 	} else {
 		cache_opts := libs.Lib_Cache_Options{
 			lib_dir   = cfg.lib_dir,

@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package checker
 
+import "core:mem"
 import "core:strings"
 import "mimir:arena"
 import "mimir:ast"
@@ -1193,8 +1194,10 @@ _check_call_expr :: proc(
 		return effective_callee
 	}
 
-	sigs := _get_call_signatures(c, effective_callee)
-	defer delete(sigs, c.heap_alloc)
+	sig_buf: _Sig_Buf
+	_collect_signatures_buf(c, effective_callee, false, &sig_buf)
+	defer _sig_buf_destroy(&sig_buf)
+	sigs := _sig_buf_slice(&sig_buf)
 	if len(sigs) == 0 {
 		for arg in e.arguments {
 			_check_argument_expr(c, file_id, arg, ct.TYPE_NONE)
@@ -1228,8 +1231,10 @@ _check_super_call :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Call_Exp
 		base_h := ct.store_header(&c.store, obj.base_types[0])
 		if base_h != nil && base_h.symbol != binder.SYMBOL_ID_NONE {
 			base_ctor := get_type_of_symbol(c, base_h.symbol)
-			sigs := _get_construct_signatures(c, base_ctor)
-			defer delete(sigs, c.heap_alloc)
+			sig_buf: _Sig_Buf
+			_collect_signatures_buf(c, base_ctor, true, &sig_buf)
+			defer _sig_buf_destroy(&sig_buf)
+			sigs := _sig_buf_slice(&sig_buf)
 			if len(sigs) > 0 {
 				_ = _resolve_call_against_signatures(c, file_id, e.span, sigs, e.type_arguments, e.arguments, true)
 				return ct.TYPE_VOID
@@ -1253,8 +1258,10 @@ _check_new_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.New_Expr) 
 		return effective_callee
 	}
 
-	sigs := _get_construct_signatures(c, effective_callee)
-	defer delete(sigs, c.heap_alloc)
+	sig_buf: _Sig_Buf
+	_collect_signatures_buf(c, effective_callee, true, &sig_buf)
+	defer _sig_buf_destroy(&sig_buf)
+	sigs := _sig_buf_slice(&sig_buf)
 	if len(sigs) == 0 {
 		for arg in e.arguments {
 			_check_argument_expr(c, file_id, arg, ct.TYPE_NONE)
@@ -1300,6 +1307,81 @@ _check_argument_expr :: proc(c: ^Checker, file_id: binder.File_Id, arg: ast.Argu
 		}
 	case ast.Expr:
 		_ = check_expr(c, file_id, a, ctx)
+	}
+}
+
+@(private = "package")
+_Sig_Buf :: struct {
+	inline_buf: [8]ct.Sig_Id,
+	len:        int,
+	heap:       [dynamic]ct.Sig_Id,
+	is_heap:    bool,
+}
+
+@(private = "package", require_results)
+_sig_buf_slice :: #force_inline proc "contextless" (b: ^_Sig_Buf) -> []ct.Sig_Id {
+	if b.is_heap {
+		return b.heap[:]
+	}
+	return b.inline_buf[:b.len]
+}
+
+@(private = "package")
+_sig_buf_destroy :: #force_inline proc(b: ^_Sig_Buf) {
+	if b.is_heap {
+		delete(b.heap)
+	}
+}
+
+@(private = "file")
+_sig_buf_push :: proc(b: ^_Sig_Buf, sid: ct.Sig_Id, alloc: mem.Allocator) {
+	if !b.is_heap {
+		if b.len < len(b.inline_buf) {
+			b.inline_buf[b.len] = sid
+			b.len += 1
+			return
+		}
+		b.heap, _ = make([dynamic]ct.Sig_Id, b.len, b.len * 2, alloc)
+		copy(b.heap[:], b.inline_buf[:b.len])
+		b.is_heap = true
+	}
+	_, _ = append(&b.heap, sid)
+}
+
+@(private = "package")
+_collect_signatures_buf :: proc(
+	c: ^Checker,
+	type_id: ct.Type_Id,
+	construct: bool,
+	out: ^_Sig_Buf,
+) {
+	h := ct.store_header(&c.store, type_id)
+	if h == nil {
+		return
+	}
+	#partial switch h.kind {
+	case .Object:
+		ensure_object_members_resolved(c, type_id)
+		obj := ct.store_object(&c.store, type_id)
+		if obj == nil {
+			return
+		}
+		src := obj.construct_sigs[:] if construct else obj.call_sigs[:]
+		for sid in src {
+			_sig_buf_push(out, sid, c.heap_alloc)
+		}
+	case .Intersection:
+		inter := ct.store_intersection(&c.store, type_id)
+		if inter == nil {
+			return
+		}
+		for m in inter.types {
+			_collect_signatures_buf(c, m, construct, out)
+		}
+	case .Type_Parameter:
+		if con := get_type_param_constraint(c, type_id); con != ct.TYPE_NONE {
+			_collect_signatures_buf(c, con, construct, out)
+		}
 	}
 }
 

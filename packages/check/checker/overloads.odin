@@ -471,36 +471,18 @@ _invalidate_all_arg_caches :: proc(
 	if file_id == binder.FILE_ID_NONE || int(file_id) >= len(c.node_types) {
 		return
 	}
-	nt := c.node_types[file_id]
-	if len(nt) == 0 {
-		return
-	}
-	f := binder.get_file(c.pb, file_id)
-	if f == nil {
+	if len(c.node_types[file_id]) == 0 {
 		return
 	}
 	for arg in args {
-		arg_span: sp.Span
 		switch a in arg {
 		case ^ast.Spread_Element:
-			if a != nil {
-				arg_span = a.span
+			if a != nil && a.argument != nil {
+				_invalidate_expr_node_cache(c, file_id, a.argument)
 			}
 		case ast.Expr:
 			if a != nil {
-				arg_span = ast.expr_span(a)
-			}
-		}
-		if arg_span.end <= arg_span.start {
-			continue
-		}
-		for node, idx in f.nodes {
-			if idx >= len(nt) || nt[idx] == ct.TYPE_NONE {
-				continue
-			}
-			nsp := ast.node_span(node)
-			if nsp.start >= arg_span.start && nsp.end <= arg_span.end {
-				nt[idx] = ct.TYPE_NONE
+				_invalidate_expr_node_cache(c, file_id, a)
 			}
 		}
 	}
@@ -517,12 +499,7 @@ _invalidate_context_sensitive_arg_caches :: proc(
 	if file_id == binder.FILE_ID_NONE || int(file_id) >= len(c.node_types) {
 		return
 	}
-	nt := c.node_types[file_id]
-	if len(nt) == 0 {
-		return
-	}
-	f := binder.get_file(c.pb, file_id)
-	if f == nil {
+	if len(c.node_types[file_id]) == 0 {
 		return
 	}
 	for arg in args {
@@ -530,20 +507,7 @@ _invalidate_context_sensitive_arg_caches :: proc(
 		if !is_expr || expr == nil || !_is_context_sensitive_expr(expr) {
 			continue
 		}
-		// Every descendant AST node of `expr` lies strictly within `expr`'s byte span!
-		arg_span := ast.expr_span(expr)
-		if arg_span.end <= arg_span.start {
-			continue
-		}
-		for node, idx in f.nodes {
-			if idx >= len(nt) || nt[idx] == ct.TYPE_NONE {
-				continue
-			}
-			nsp := ast.node_span(node)
-			if nsp.start >= arg_span.start && nsp.end <= arg_span.end {
-				nt[idx] = ct.TYPE_NONE
-			}
-		}
+		_invalidate_expr_node_cache(c, file_id, expr)
 	}
 }
 

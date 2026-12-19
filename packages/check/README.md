@@ -14,8 +14,8 @@ AI-agent-first, strict-mode-first, high-performance TypeScript typechecker in Od
 
 ## Verified ARM64 Cold-CLI Performance vs Official `tsgo 7.1.0-dev` (Go 1.26)
 
-- **100 strict TS files (`10.5k LOC` + official `lib.es2022.d.ts`, 157 total):** `30.0 ms` vs `95.2 ms` (**3.17× faster**), `21.6 MiB` vs `44.5 MiB` Peak RSS (**2.06× less RAM**).
-- **500 strict TS files (`52.9k LOC` + official `lib.es2022.d.ts`, 557 total):** `114.1 ms` vs `353.0 ms` (**3.09× faster**), `75.2 MiB` vs `113.5 MiB` Peak RSS (**1.51× less RAM**).
+- **100 strict TS files (`10.5k LOC` + official `lib.es2022.d.ts`, 157 total):** `25.2 ms` vs `96.9 ms` (**3.85× faster**), `27.7 MiB` vs `44.9 MiB` Peak RSS (**1.62× less RAM**).
+- **500 strict TS files (`52.9k LOC` + official `lib.es2022.d.ts`, 557 total):** `95.2 ms` vs `356.1 ms` (**3.74× faster**), `82.7 MiB` vs `114.2 MiB` Peak RSS (**1.38× less RAM**).
 
 ## Verification
 

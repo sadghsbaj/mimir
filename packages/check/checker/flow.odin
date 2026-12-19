@@ -1471,23 +1471,47 @@ _get_assignment_reduced_type :: proc(
 		return declared_t
 	}
 
-	// Snapshot member slice before calling relater/store ops that may reallocate store pools.
-	snap, _ := make([]ct.Type_Id, len(members), c.heap_alloc)
-	defer delete(snap, c.heap_alloc)
+	// Stack-buffered snapshot for <= 16 union members (zero heap alloc on common unions!).
+	snap_stack: [16]ct.Type_Id
+	kept_stack: [16]ct.Type_Id
+	snap: []ct.Type_Id
+	snap_heap := false
+	if len(members) <= len(snap_stack) {
+		snap = snap_stack[:len(members)]
+	} else {
+		snap, _ = make([]ct.Type_Id, len(members), c.heap_alloc)
+		snap_heap = true
+	}
+	defer if snap_heap {
+		delete(snap, c.heap_alloc)
+	}
 	copy(snap, members)
 
-	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-	defer delete(kept)
+	kept_len := 0
+	kept_heap: [dynamic]ct.Type_Id
+	use_kept_heap := len(snap) > len(kept_stack)
+	if use_kept_heap {
+		kept_heap, _ = make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+	}
+	defer if use_kept_heap {
+		delete(kept_heap)
+	}
 
 	for m in snap {
 		if _type_maybe_assignable_to(c, assigned_t, m) {
-			_, _ = append(&kept, m)
+			if use_kept_heap {
+				_, _ = append(&kept_heap, m)
+			} else {
+				kept_stack[kept_len] = m
+				kept_len += 1
+			}
 		}
 	}
-	if len(kept) == 0 {
+	kept_slice := kept_heap[:] if use_kept_heap else kept_stack[:kept_len]
+	if len(kept_slice) == 0 {
 		return declared_t
 	}
-	reduced, _ := ct.make_union(&c.store, kept[:])
+	reduced, _ := ct.make_union(&c.store, kept_slice)
 	// Only narrow if the assigned type is actually assignable to the reduced union (avoids bad narrowing on type errors).
 	if is_type_assignable_to(c, assigned_t, reduced) {
 		return reduced
@@ -1504,8 +1528,18 @@ _type_maybe_assignable_to :: proc(c: ^Checker, source, target: ct.Type_Id) -> bo
 	if u == nil {
 		return false
 	}
-	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-	defer delete(snap, c.heap_alloc)
+	snap_stack: [16]ct.Type_Id
+	snap: []ct.Type_Id
+	snap_heap := false
+	if len(u.types) <= len(snap_stack) {
+		snap = snap_stack[:len(u.types)]
+	} else {
+		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		snap_heap = true
+	}
+	defer if snap_heap {
+		delete(snap, c.heap_alloc)
+	}
 	copy(snap, u.types)
 	for m in snap {
 		if is_type_assignable_to(c, m, target) {
@@ -2000,18 +2034,41 @@ _narrow_by_type_facts_and_implied :: proc(
 		if u == nil || len(u.types) == 0 {
 			return ct.TYPE_NEVER
 		}
-		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(snap, c.heap_alloc)
+		snap_stack: [16]ct.Type_Id
+		map_stack: [16]ct.Type_Id
+		snap: []ct.Type_Id
+		snap_heap := false
+		if len(u.types) <= len(snap_stack) {
+			snap = snap_stack[:len(u.types)]
+		} else {
+			snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
+			snap_heap = true
+		}
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
+		}
 		copy(snap, u.types)
-		mapped, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-		defer delete(mapped)
+		map_len := 0
+		map_heap: [dynamic]ct.Type_Id
+		use_map_heap := len(snap) > len(map_stack)
+		if use_map_heap {
+			map_heap, _ = make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+		}
+		defer if use_map_heap {
+			delete(map_heap)
+		}
 		for m in snap {
 			nm := _narrow_single_by_type_facts_and_implied(c, m, implied_t, facts)
 			if nm != ct.TYPE_NEVER {
-				_, _ = append(&mapped, nm)
+				if use_map_heap {
+					_, _ = append(&map_heap, nm)
+				} else {
+					map_stack[map_len] = nm
+					map_len += 1
+				}
 			}
 		}
-		res, _ := ct.make_union(&c.store, mapped[:])
+		res, _ := ct.make_union(&c.store, map_heap[:] if use_map_heap else map_stack[:map_len])
 		return res
 	}
 	return _narrow_single_by_type_facts_and_implied(c, t, implied_t, facts)
@@ -2146,19 +2203,42 @@ _filter_and_refine_equality_true :: proc(
 		if u == nil {
 			return ct.TYPE_NEVER
 		}
-		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(snap, c.heap_alloc)
+		snap_stack: [16]ct.Type_Id
+		kept_stack: [16]ct.Type_Id
+		snap: []ct.Type_Id
+		snap_heap := false
+		if len(u.types) <= len(snap_stack) {
+			snap = snap_stack[:len(u.types)]
+		} else {
+			snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
+			snap_heap = true
+		}
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
+		}
 		copy(snap, u.types)
 
-		kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-		defer delete(kept)
+		kept_len := 0
+		kept_heap: [dynamic]ct.Type_Id
+		use_kept_heap := len(snap) > len(kept_stack)
+		if use_kept_heap {
+			kept_heap, _ = make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+		}
+		defer if use_kept_heap {
+			delete(kept_heap)
+		}
 		for m in snap {
 			nm := _filter_and_refine_equality_true(c, m, val_t, is_double)
 			if nm != ct.TYPE_NEVER {
-				_, _ = append(&kept, nm)
+				if use_kept_heap {
+					_, _ = append(&kept_heap, nm)
+				} else {
+					kept_stack[kept_len] = nm
+					kept_len += 1
+				}
 			}
 		}
-		res, _ := ct.make_union(&c.store, kept[:])
+		res, _ := ct.make_union(&c.store, kept_heap[:] if use_kept_heap else kept_stack[:kept_len])
 		return res
 	}
 
@@ -2197,19 +2277,42 @@ _filter_equality_false :: proc(
 		if u == nil {
 			return t
 		}
-		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(snap, c.heap_alloc)
+		snap_stack: [16]ct.Type_Id
+		kept_stack: [16]ct.Type_Id
+		snap: []ct.Type_Id
+		snap_heap := false
+		if len(u.types) <= len(snap_stack) {
+			snap = snap_stack[:len(u.types)]
+		} else {
+			snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
+			snap_heap = true
+		}
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
+		}
 		copy(snap, u.types)
 
-		kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-		defer delete(kept)
+		kept_len := 0
+		kept_heap: [dynamic]ct.Type_Id
+		use_kept_heap := len(snap) > len(kept_stack)
+		if use_kept_heap {
+			kept_heap, _ = make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
+		}
+		defer if use_kept_heap {
+			delete(kept_heap)
+		}
 		for m in snap {
 			nm := _filter_equality_false(c, m, unit_val)
 			if nm != ct.TYPE_NEVER {
-				_, _ = append(&kept, nm)
+				if use_kept_heap {
+					_, _ = append(&kept_heap, nm)
+				} else {
+					kept_stack[kept_len] = nm
+					kept_len += 1
+				}
 			}
 		}
-		res, _ := ct.make_union(&c.store, kept[:])
+		res, _ := ct.make_union(&c.store, kept_heap[:] if use_kept_heap else kept_stack[:kept_len])
 		return res
 	}
 	if ct.is_unit_type(&c.store, t) && (is_type_comparable_to(c, t, unit_val) || is_type_comparable_to(c, unit_val, t)) {
@@ -2296,8 +2399,18 @@ _narrow_by_discriminant_equality :: proc(
 	if u == nil {
 		return t
 	}
-	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-	defer delete(snap, c.heap_alloc)
+	snap_stack: [16]ct.Type_Id
+	snap: []ct.Type_Id
+	snap_heap := false
+	if len(u.types) <= len(snap_stack) {
+		snap = snap_stack[:len(u.types)]
+	} else {
+		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		snap_heap = true
+	}
+	defer if snap_heap {
+		delete(snap, c.heap_alloc)
+	}
 	copy(snap, u.types)
 
 	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
@@ -2331,8 +2444,18 @@ _narrow_by_discriminant_facts :: proc(
 	if u == nil {
 		return t
 	}
-	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-	defer delete(snap, c.heap_alloc)
+	snap_stack: [16]ct.Type_Id
+	snap: []ct.Type_Id
+	snap_heap := false
+	if len(u.types) <= len(snap_stack) {
+		snap = snap_stack[:len(u.types)]
+	} else {
+		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		snap_heap = true
+	}
+	defer if snap_heap {
+		delete(snap, c.heap_alloc)
+	}
 	copy(snap, u.types)
 
 	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
@@ -2366,8 +2489,18 @@ _narrow_by_discriminant_typeof :: proc(
 	if u == nil {
 		return t
 	}
-	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-	defer delete(snap, c.heap_alloc)
+	snap_stack: [16]ct.Type_Id
+	snap: []ct.Type_Id
+	snap_heap := false
+	if len(u.types) <= len(snap_stack) {
+		snap = snap_stack[:len(u.types)]
+	} else {
+		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		snap_heap = true
+	}
+	defer if snap_heap {
+		delete(snap, c.heap_alloc)
+	}
 	copy(snap, u.types)
 
 	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
@@ -2760,8 +2893,18 @@ _narrow_by_discriminant_array :: proc(
 	if u == nil {
 		return t
 	}
-	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-	defer delete(snap, c.heap_alloc)
+	snap_stack: [16]ct.Type_Id
+	snap: []ct.Type_Id
+	snap_heap := false
+	if len(u.types) <= len(snap_stack) {
+		snap = snap_stack[:len(u.types)]
+	} else {
+		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		snap_heap = true
+	}
+	defer if snap_heap {
+		delete(snap, c.heap_alloc)
+	}
 	copy(snap, u.types)
 	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
 	defer delete(kept)
@@ -3111,8 +3254,18 @@ _narrow_by_discriminant_switch :: proc(
 	if u == nil {
 		return t
 	}
-	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-	defer delete(snap, c.heap_alloc)
+	snap_stack: [16]ct.Type_Id
+	snap: []ct.Type_Id
+	snap_heap := false
+	if len(u.types) <= len(snap_stack) {
+		snap = snap_stack[:len(u.types)]
+	} else {
+		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		snap_heap = true
+	}
+	defer if snap_heap {
+		delete(snap, c.heap_alloc)
+	}
 	copy(snap, u.types)
 
 	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
@@ -3202,8 +3355,18 @@ _narrow_by_discriminant_switch_typeof :: proc(
 	if u == nil {
 		return t
 	}
-	snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-	defer delete(snap, c.heap_alloc)
+	snap_stack: [16]ct.Type_Id
+	snap: []ct.Type_Id
+	snap_heap := false
+	if len(u.types) <= len(snap_stack) {
+		snap = snap_stack[:len(u.types)]
+	} else {
+		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
+		snap_heap = true
+	}
+	defer if snap_heap {
+		delete(snap, c.heap_alloc)
+	}
 	copy(snap, u.types)
 	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
 	defer delete(kept)

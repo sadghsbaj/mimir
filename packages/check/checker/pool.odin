@@ -4,6 +4,7 @@ package checker
 import "core:math"
 import "core:mem"
 import "core:os"
+import "core:sync"
 import "core:thread"
 import "mimir:arena"
 import "mimir:diag"
@@ -44,6 +45,9 @@ File_Partitions :: struct {
 _Check_Worker_Slot :: struct #align(64) {
 	prog:            ^program.Program,
 	files:           []binder.File_Id,
+	all_slots:       []_Check_Worker_Slot,
+	slot_idx:        int,
+	next_idx:        int, // atomic cursor for own FENNEL partition + tail work-stealing
 	allocator:       mem.Allocator,
 	budget_bytes:    uint,
 	collected_diags: diag.Diag_Bag,
@@ -455,6 +459,8 @@ check_program_parallel :: proc(
 		slots[i] = _Check_Worker_Slot{
 			prog         = prog,
 			files        = slice,
+			all_slots    = slots,
+			slot_idx     = i,
 			allocator    = allocator,
 			budget_bytes = opts.memory_budget_bytes,
 		}
@@ -584,26 +590,63 @@ _check_worker_entry :: proc(data: rawptr) {
 		checker_destroy(&c)
 	}
 
-	for fid, idx in slot.files {
-		check_file(&c, fid)
-		slot.files_checked += 1
-
-		// Check memory budget between files (never after the last file to avoid pointless re-init).
-		if slot.budget_bytes > 0 && idx + 1 < len(slot.files) && arena.total_used(&c.arena) > slot.budget_bytes {
-			// Flush & clone diagnostics before tearing down the checker arena.
-			if len(local_bag.items) > 0 {
-				_ = diag.bag_merge_cloned(&slot.collected_diags, &local_bag)
-				diag.bag_rewind(&local_bag, 0)
-			}
-			checker_destroy(&c)
-			checker_alive = false
-			slot.budget_resets += 1
-
-			if err := checker_init(&c, slot.prog, &local_bag, alloc); err != nil {
-				slot.failed = true
-				return
-			}
-			checker_alive = true
+	// 1. Drain own FENNEL partition first (preserving cache locality).
+	for {
+		idx := sync.atomic_add(&slot.next_idx, 1)
+		if idx >= len(slot.files) {
+			break
 		}
+		_worker_check_one(slot, &c, &local_bag, &checker_alive, slot.files[idx], idx + 1 < len(slot.files))
+		if slot.failed {
+			return
+		}
+	}
+
+	// 2. Bounded tail work-stealing: once own FENNEL partition is empty, help finish any straggler sibling.
+	n_slots := len(slot.all_slots)
+	if n_slots > 1 {
+		for step in 1 ..< n_slots {
+			victim := &slot.all_slots[(slot.slot_idx + step) % n_slots]
+			for {
+				vidx := sync.atomic_add(&victim.next_idx, 1)
+				if vidx >= len(victim.files) {
+					break
+				}
+				_worker_check_one(slot, &c, &local_bag, &checker_alive, victim.files[vidx], true)
+				if slot.failed {
+					return
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+_worker_check_one :: proc(
+	slot: ^_Check_Worker_Slot,
+	c: ^Checker,
+	local_bag: ^diag.Diag_Bag,
+	checker_alive: ^bool,
+	fid: binder.File_Id,
+	has_more: bool,
+) {
+	check_file(c, fid)
+	slot.files_checked += 1
+
+	// Check memory budget between files (never after the last known file to avoid pointless re-init).
+	if slot.budget_bytes > 0 && has_more && arena.total_used(&c.arena) > slot.budget_bytes {
+		if len(local_bag.items) > 0 {
+			_ = diag.bag_merge_cloned(&slot.collected_diags, local_bag)
+			diag.bag_rewind(local_bag, 0)
+		}
+		checker_destroy(c)
+		checker_alive^ = false
+		slot.budget_resets += 1
+
+		if err := checker_init(c, slot.prog, local_bag, slot.allocator); err != nil {
+			slot.failed = true
+			return
+		}
+		checker_alive^ = true
 	}
 }
