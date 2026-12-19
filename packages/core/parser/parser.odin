@@ -22,6 +22,18 @@ Recovery_Mode :: enum u8 {
 	Sync_Statements = 1,
 }
 
+// Callback invoked when `<` appears in primary-expression position and a host dialect
+// (e.g. Astro, JSX/TSX, Vue, MDX) wants to parse embedded markup starting at host_offset.
+// Returns the exclusive end host byte offset, an opaque host AST payload, and ok=true on match.
+Host_Primary_Expr_Proc :: #type proc(
+	user_data: rawptr,
+	host_offset: u32,
+) -> (
+	end_host_offset: u32,
+	payload: rawptr,
+	ok: bool,
+)
+
 // Parser configuration; zero value {} is the canonical default (parens preserved,
 // module record built, regex literals validated, fail-fast recovery, token retention and comment attachment off).
 Parse_Options :: struct {
@@ -35,6 +47,8 @@ Parse_Options :: struct {
 	recovery_mode:                 Recovery_Mode,
 	max_recursion_depth:           u32,
 	max_recoveries:                u32,
+	host_primary_expr_hook:        Host_Primary_Expr_Proc,
+	host_primary_expr_user_data:   rawptr,
 }
 
 // Complete output of parsing a source file or embedded script section.

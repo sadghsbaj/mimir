@@ -420,3 +420,100 @@ test_dialect_hooks_nil_safety :: proc(t: ^testing.T) {
 	ref2 := dialect_record_extra_ident_ref(&empty_ctx, "", syntax.NODE_ID_ROOT, {.Read})
 	testing.expect_value(t, ref2, syntax.REFERENCE_ID_NONE)
 }
+
+@(private = "file")
+_Host_Expr_Hook_State :: struct {
+	nested_expr: ast.Expr,
+	hook_calls:  int,
+}
+
+@(private = "file")
+_host_expr_on_visit :: proc(ctx: ^Dialect_Ctx, expr: ^ast.Host_Expr) {
+	st := (^_Host_Expr_Hook_State)(ctx.user_data)
+	st.hook_calls += 1
+	if expr.payload != nil {
+		inner := (^ast.Expr)(expr.payload)
+		dialect_visit_extra_expr(ctx, inner^)
+	}
+}
+
+@(test)
+test_dialect_hooks_on_host_expr :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), nil)
+	defer diag.bag_destroy(&bag)
+
+	// Parse a nested expression `x` that will live inside the Host_Expr payload.
+	inner_sf, i_err := source.from_string(sp.Source_Id(1), "inner.ts", "x", source.descriptor_ts(.Module))
+	testing.expect_value(t, i_err, nil)
+	inner_res := parser.parse_expression(&a, &inner_sf, &bag)
+	testing.expect_value(t, inner_res.has_errors, false)
+
+	// Parse outer code `const items = [1]; items.map(x => <li/>);` with a mock host primary hook.
+	Mock_Parse_State :: struct {
+		src:        string,
+		payload:    rawptr,
+	}
+	mock_hook :: proc(user_data: rawptr, host_offset: u32) -> (u32, rawptr, bool) {
+		ms := (^Mock_Parse_State)(user_data)
+		idx := int(host_offset)
+		for i := idx + 1; i + 1 < len(ms.src); i += 1 {
+			if ms.src[i] == '/' && ms.src[i + 1] == '>' {
+				return u32(i + 2), ms.payload, true
+			}
+		}
+		return 0, nil, false
+	}
+
+	nested_slot := inner_res.expr
+	outer_src := "const items = [1]; items.map(x => <li/>);"
+	outer_sf, o_err := source.from_string(sp.Source_Id(0), "Page.astro", outer_src, source.descriptor_ts(.Module))
+	testing.expect_value(t, o_err, nil)
+	pstate := Mock_Parse_State{src = outer_src, payload = &nested_slot}
+	pres := parser.parse(
+		&a,
+		&outer_sf,
+		&bag,
+		parser.Parse_Options{
+			host_primary_expr_hook      = mock_hook,
+			host_primary_expr_user_data = &pstate,
+		},
+	)
+	testing.expect_value(t, pres.has_errors, false)
+
+	hstate := _Host_Expr_Hook_State{nested_expr = nested_slot}
+	hooks := Dialect_Hooks{
+		user_data    = &hstate,
+		on_host_expr = _host_expr_on_visit,
+	}
+
+	sem_res := analyze(&a, pres.program, &bag, Semantic_Options{
+		build_nodes   = true,
+		dialect_hooks = &hooks,
+	})
+	defer destroy(&sem_res.semantic)
+
+	testing.expect_value(t, sem_res.has_errors, false)
+	testing.expect_value(t, hstate.hook_calls, 1)
+
+	sc := &sem_res.semantic.scoping
+	items_sym, items_ok := find_binding_str(sc, syntax.SCOPE_ID_ROOT, "items")
+	testing.expect(t, items_ok, "items binding exists")
+	testing.expect_value(t, len(scoping_symbol_resolved_references(sc, items_sym)), 1)
+
+	// `x` inside Host_Expr payload must resolve to the arrow parameter `x`, NOT root unresolved!
+	testing.expect_value(t, len(scoping_root_unresolved_str(sc, "x")), 0)
+	found_x_ref := false
+	for sid_idx in u32(0) ..< scoping_symbol_count(sc) {
+		sid := syntax.Symbol_Id(sid_idx)
+		if scoping_symbol_name(sc, sid) == "x" {
+			testing.expect_value(t, len(scoping_symbol_resolved_references(sc, sid)), 1)
+			found_x_ref = true
+		}
+	}
+	testing.expect(t, found_x_ref, "arrow parameter x must have 1 resolved reference from Host_Expr")
+}

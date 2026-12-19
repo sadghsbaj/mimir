@@ -505,7 +505,7 @@ parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 	start := cur_start(p)
 	k := cur_kind(p)
 
-	if intrinsics.unlikely(k == .L_Angle) && is_ts(p) && !is_jsx(p) {
+	if intrinsics.unlikely(k == .L_Angle) && is_ts(p) && !is_jsx(p) && p.opts.host_primary_expr_hook == nil {
 		if !enter_depth(p) {
 			return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
 		}
@@ -1135,6 +1135,31 @@ parse_primary_expression :: proc(p: ^Parser) -> ast.Expr {
 	case .Percent:
 		if p.opts.allow_v8_intrinsics {
 			return _parse_v8_intrinsic(p, start)
+		}
+
+	case .L_Angle:
+		if p.opts.host_primary_expr_hook != nil {
+			host_lt_offset := lexer.token_span(tok).start
+			end_off, payload, ok := p.opts.host_primary_expr_hook(
+				p.opts.host_primary_expr_user_data,
+				host_lt_offset,
+			)
+			if ok && end_off > host_lt_offset {
+				max_host_end := p.base_offset + u32(len(p.lex.bytes))
+				clamped_end := min(end_off, max_host_end)
+				local_end := clamped_end - p.base_offset
+				lexer.seek_offset(&p.lex, local_end)
+				p.prev_token_end = clamped_end
+				p.cur_tok = lexer.next_token(&p.lex)
+				return alloc_node(
+					p,
+					ast.Host_Expr{
+						span    = sp.from_bounds(host_lt_offset, clamped_end),
+						payload = payload,
+					},
+					.Host_Expr,
+				)
+			}
 		}
 
 	case .Host_Stop:

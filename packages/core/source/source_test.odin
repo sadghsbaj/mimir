@@ -77,9 +77,11 @@ test_descriptor_from_path_matrix :: proc(t: ^testing.T) {
 		{"ui/App.tsx", true, .TypeScript, .Unambiguous, .JSX, .TSX, true, false, true},
 		{"src/Page.svelte", true, .JavaScript, .Module, .Svelte, .Svelte, false, false, false},
 		{"src/Page.vue", true, .JavaScript, .Module, .Vue, .Vue, false, false, false},
+		{"src/pages/index.astro", true, .TypeScript, .Module, .Astro, .Astro, true, false, false},
 		// Case-insensitive extension matching
 		{"README_MOD.MJS", true, .JavaScript, .Module, .None, .MJS, false, false, false},
 		{"types/Index.D.TS", true, .TypeScript_Definition, .Unambiguous, .None, .TS, true, true, false},
+		{"src/pages/About.ASTRO", true, .TypeScript, .Module, .Astro, .Astro, true, false, false},
 		// Oxc-matching .d.ts / .d.mts / .d.cts / .d.<ext>.ts matrix
 		{"index.d.ts", true, .TypeScript_Definition, .Unambiguous, .None, .TS, true, true, false},
 		{"dir/sub/index.d.ts", true, .TypeScript_Definition, .Unambiguous, .None, .TS, true, true, false},
@@ -170,6 +172,21 @@ test_descriptor_from_path_matrix :: proc(t: ^testing.T) {
 			c.is_jsx,
 		)
 	}
+
+	// Verify exact Astro descriptor features.
+	astro_desc, astro_ok := descriptor_from_path("src/pages/index.astro")
+	testing.expect_value(t, astro_ok, true)
+	testing.expect_value(
+		t,
+		astro_desc,
+		Source_Descriptor{
+			language    = .TypeScript,
+			module_kind = .Module,
+			host        = .Astro,
+			extension   = .Astro,
+			features    = {.TypeScript, .Embedded_Script},
+		},
+	)
 }
 
 @(test)

@@ -38,6 +38,7 @@ File_Extension :: enum u8 {
 	TSX,
 	Svelte,
 	Vue,
+	Astro,
 }
 
 // Fine-grained syntax dialect and host feature toggles.
@@ -237,6 +238,15 @@ descriptor_from_path :: proc "contextless" (path: string) -> (Source_Descriptor,
 			host        = .Vue,
 			extension   = .Vue,
 			features    = {.Embedded_Script, .Vue_Macros},
+		}, true
+	}
+	if ascii_eq_fold(ext, "astro") {
+		return Source_Descriptor{
+			language    = .TypeScript,
+			module_kind = .Module,
+			host        = .Astro,
+			extension   = .Astro,
+			features    = {.TypeScript, .Embedded_Script},
 		}, true
 	}
 

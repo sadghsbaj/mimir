@@ -3096,6 +3096,17 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 		if e != nil {
 			_visit_leaf_node(b, e, e.id)
 		}
+	case ^ast.Host_Expr:
+		if e != nil {
+			if hooks := b.opts.dialect_hooks; hooks != nil && hooks.on_host_expr != nil {
+				_enter_node(b, e, e.id)
+				dctx := Dialect_Ctx{builder = b, user_data = hooks.user_data}
+				hooks.on_host_expr(&dctx, e)
+				_leave_node_no_check(b)
+			} else {
+				_visit_leaf_node(b, e, e.id)
+			}
+		}
 	case ^ast.Boolean_Literal:
 		if e != nil {
 			_visit_leaf_node(b, e, e.id)

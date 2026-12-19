@@ -1202,7 +1202,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 		if n.expression != nil {
 			_visit_node(n.expression, v, tv, ctx)
 		}
-	case ^Invalid_Expr, ^Invalid_Stmt, ^Invalid_Binding, ^Invalid_Ts_Type:
+	case ^Invalid_Expr, ^Invalid_Stmt, ^Invalid_Binding, ^Invalid_Ts_Type, ^Host_Expr:
 
 	// --- 8..=12: Identifiers ---
 	case ^Ident_Name, ^Ident_Ref, ^Binding_Ident, ^Label_Ident, ^Private_Ident:

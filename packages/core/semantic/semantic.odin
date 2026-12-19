@@ -17,6 +17,7 @@ Dialect_Hooks :: struct {
 	user_data:     rawptr,
 	on_enter_root: proc(ctx: ^Dialect_Ctx, prog: ^ast.Program),
 	on_exit_root:  proc(ctx: ^Dialect_Ctx, prog: ^ast.Program),
+	on_host_expr:  proc(ctx: ^Dialect_Ctx, expr: ^ast.Host_Expr),
 }
 
 // Opaque hook context passed to Dialect_Hooks callbacks.

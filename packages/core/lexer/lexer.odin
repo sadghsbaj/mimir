@@ -287,6 +287,17 @@ advance_to_end :: #force_inline proc "contextless" (l: ^Lexer) {
 	}
 }
 
+// Seek the lexer cursor directly to local byte offset `offset` (clamped to len(l.bytes)).
+seek_offset :: proc "contextless" (l: ^Lexer, offset: u32) {
+	if l == nil {
+		return
+	}
+	clamped := min(offset, u32(len(l.bytes)))
+	l.pos = clamped
+	l.token_start = clamped
+	l.pending = {}
+}
+
 // --- Contextual re-lexing (JS & TypeScript) ---
 
 // Re-lex a single `>` (.R_Angle) into `>`, `>=`, `>>`, `>>=`, `>>>`, or `>>>=`.

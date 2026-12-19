@@ -95,6 +95,10 @@ set_node_id :: #force_inline proc "contextless" (n: Ast_Node, id: syntax.Node_Id
 	}
 }
 
+// 1-based Ast_Node union tag for ^Host_Expr (appended after the 180 contiguous JS/TS variants).
+@(private = "file")
+AST_NODE_TAG_HOST_EXPR :: uintptr(181)
+
 // Return the concrete Ast_Kind of n, or .Invalid if n is nil or typed-nil.
 @(require_results)
 node_kind :: #force_inline proc "contextless" (n: Ast_Node) -> Ast_Kind {
@@ -107,6 +111,9 @@ node_kind :: #force_inline proc "contextless" (n: Ast_Node) -> Ast_Kind {
 		raw := transmute(Raw_Ptr_Union)n
 		if raw.ptr == nil {
 			return .Invalid
+		}
+		if raw._tag == AST_NODE_TAG_HOST_EXPR {
+			return .Host_Expr
 		}
 		return Ast_Kind(raw._tag)
 	}
@@ -383,6 +390,8 @@ expr_without_parens :: proc "contextless" (e: Expr) -> Expr {
 expr_to_node :: proc "contextless" (e: Expr) -> Ast_Node {
 	switch v in e {
 	case ^Invalid_Expr:
+		return v if v != nil else nil
+	case ^Host_Expr:
 		return v if v != nil else nil
 	case ^Boolean_Literal:
 		return v if v != nil else nil
@@ -1130,6 +1139,8 @@ when MIMIR_SAFE_AST_HEADER {
 			return (^Node_Header)(v)
 		case ^Jsdoc_Unknown_Type:
 			return (^Node_Header)(v)
+		case ^Host_Expr:
+			return (^Node_Header)(v)
 		}
 		return nil
 	}
@@ -1500,6 +1511,8 @@ when MIMIR_SAFE_AST_HEADER {
 			return .Jsdoc_Non_Nullable_Type
 		case ^Jsdoc_Unknown_Type:
 			return .Jsdoc_Unknown_Type
+		case ^Host_Expr:
+			return .Host_Expr
 		}
 		return .Invalid
 	}

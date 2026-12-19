@@ -256,6 +256,14 @@ Invalid_Ts_Type :: struct {
 	diag_index: u32,
 }
 
+// Opaque host-language primary expression (e.g. embedded Astro/JSX/Vue/MDX markup).
+Host_Expr :: struct {
+	span:     sp.Span,
+	id:       syntax.Node_Id,
+	kind_tag: u32,
+	payload:  rawptr,
+}
+
 // =============================================================================
 // 8..=12: Identifiers
 // =============================================================================
@@ -1347,11 +1355,14 @@ Ast_Node :: union {
 	^Jsdoc_Nullable_Type,
 	^Jsdoc_Non_Nullable_Type,
 	^Jsdoc_Unknown_Type,
+	// 224 (union tag 181): Host Format Extensions
+	^Host_Expr,
 }
 
-// Primary expression union (43 variants).
+// Primary expression union (44 variants).
 Expr :: union {
 	^Invalid_Expr,
+	^Host_Expr,
 	^Boolean_Literal,
 	^Null_Literal,
 	^Numeric_Literal,

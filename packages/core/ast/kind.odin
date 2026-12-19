@@ -215,6 +215,9 @@ Ast_Kind :: enum u8 {
 	Jsdoc_Nullable_Type           = 178,
 	Jsdoc_Non_Nullable_Type       = 179,
 	Jsdoc_Unknown_Type            = 180,
+
+	// 224..=255: Host Format Extensions
+	Host_Expr = 224,
 }
 
 AST_KIND_ACTIVE_MIN :: u8(1)

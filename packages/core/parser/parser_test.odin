@@ -1335,3 +1335,183 @@ export function wrap<T>(v: T): { value: T } { return { value: v } as { value: T 
 		testing.expect(t, found_oom, "parse_expression OOM must emit DIAG_X_ENGINE_OOM")
 	}
 }
+
+@(test)
+test_parser_host_primary_expr_hook :: proc(t: ^testing.T) {
+	Hook_State :: struct {
+		host_src:    string,
+		call_count:  int,
+		last_offset: u32,
+		sentinel:    int,
+	}
+
+	mock_host_hook :: proc(user_data: rawptr, host_offset: u32) -> (u32, rawptr, bool) {
+		st := (^Hook_State)(user_data)
+		st.call_count += 1
+		st.last_offset = host_offset
+
+		// Scan a minimal self-closing tag `<.../>` in host coordinates.
+		idx := int(host_offset)
+		if idx >= len(st.host_src) || st.host_src[idx] != '<' {
+			return 0, nil, false
+		}
+		for i := idx + 1; i + 1 < len(st.host_src); i += 1 {
+			if st.host_src[i] == '/' && st.host_src[i + 1] == '>' {
+				return u32(i + 2), &st.sentinel, true
+			}
+		}
+		return 0, nil, false
+	}
+
+	env: _Test_Env
+	_env_init(t, &env)
+	defer _env_destroy(&env)
+
+	astro_desc, astro_ok := source.descriptor_from_path("src/pages/index.astro")
+	testing.expect(t, astro_ok, "expected .astro descriptor")
+
+	// 1. `cond && <div />` embedded inside `{...}` at base_offset > 0.
+	{
+		arena.reset(&env.a)
+		_ = diag.bag_init(&env.bag, {}, arena.allocator(&env.a))
+
+		host_src := "---\nconst cond = true;\n---\n<main>{cond && <div />}</main>"
+		// Byte offset right after `{`
+		expr_start := u32(strings.index(host_src, "cond &&"))
+		tag_start := u32(strings.index(host_src, "<div />"))
+		tag_end := tag_start + u32(len("<div />"))
+		close_brace := u32(strings.index(host_src, "}</main>"))
+		testing.expect(t, expr_start > 0, "base_offset must be > 0")
+
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "src/pages/index.astro", host_src, astro_desc)
+		testing.expect_value(t, sf_err, nil)
+		defer source.destroy(&sf)
+
+		st := Hook_State{host_src = host_src, sentinel = 42}
+		opts := Parse_Options{
+			host_primary_expr_hook      = mock_host_hook,
+			host_primary_expr_user_data = &st,
+		}
+		res := parse_expression_until(&env.a, &sf, expr_start, {.R_Curly}, astro_desc, &env.bag, opts)
+		testing.expect_value(t, res.has_errors, false)
+		testing.expect_value(t, res.stop_token, lexer.Token_Kind.Host_Stop)
+		testing.expect_value(t, res.end_offset, close_brace)
+		testing.expect_value(t, st.call_count, 1)
+		testing.expect_value(t, st.last_offset, tag_start)
+
+		log_expr, is_log := res.expr.(^ast.Logical_Expr)
+		testing.expect(t, is_log && log_expr != nil, "expected Logical_Expr")
+		if is_log && log_expr != nil {
+			host_expr, is_host := log_expr.right.(^ast.Host_Expr)
+			testing.expect(t, is_host && host_expr != nil, "expected Host_Expr on RHS")
+			if is_host && host_expr != nil {
+				testing.expect_value(t, host_expr.span, sp.from_bounds(tag_start, tag_end))
+				testing.expect_value(t, host_expr.payload, rawptr(&st.sentinel))
+				testing.expect_value(t, ast.node_kind(host_expr), ast.Ast_Kind.Host_Expr)
+			}
+		}
+	}
+
+	// 2. `items.map(x => <li/>)` at base_offset > 0.
+	{
+		arena.reset(&env.a)
+		_ = diag.bag_init(&env.bag, {}, arena.allocator(&env.a))
+
+		host_src := "<ul>{items.map(x => <li/>)}</ul>"
+		expr_start := u32(strings.index(host_src, "items.map"))
+		tag_start := u32(strings.index(host_src, "<li/>"))
+		tag_end := tag_start + u32(len("<li/>"))
+		close_brace := u32(strings.index(host_src, "}</ul>"))
+		testing.expect(t, expr_start > 0, "base_offset must be > 0")
+
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "src/pages/list.astro", host_src, astro_desc)
+		testing.expect_value(t, sf_err, nil)
+		defer source.destroy(&sf)
+
+		st := Hook_State{host_src = host_src, sentinel = 99}
+		opts := Parse_Options{
+			host_primary_expr_hook      = mock_host_hook,
+			host_primary_expr_user_data = &st,
+		}
+		res := parse_expression_until(&env.a, &sf, expr_start, {.R_Curly}, astro_desc, &env.bag, opts)
+		testing.expect_value(t, res.has_errors, false)
+		testing.expect_value(t, res.stop_token, lexer.Token_Kind.Host_Stop)
+		testing.expect_value(t, res.end_offset, close_brace)
+		testing.expect_value(t, st.call_count, 1)
+
+		call_expr, is_call := res.expr.(^ast.Call_Expr)
+		testing.expect(t, is_call && call_expr != nil && len(call_expr.arguments) == 1, "expected Call_Expr")
+		if is_call && call_expr != nil && len(call_expr.arguments) == 1 {
+			arg_expr, is_arg_expr := call_expr.arguments[0].(ast.Expr)
+			testing.expect(t, is_arg_expr, "expected Expr argument")
+			if is_arg_expr {
+				arrow, is_arrow := arg_expr.(^ast.Arrow_Function_Expr)
+				testing.expect(t, is_arrow && arrow != nil, "expected Arrow_Function_Expr")
+				if is_arrow && arrow != nil {
+					body_expr, is_body_expr := arrow.body.(ast.Expr)
+					testing.expect(t, is_body_expr, "expected expression arrow body")
+					if is_body_expr {
+						host_expr, is_host := body_expr.(^ast.Host_Expr)
+						testing.expect(t, is_host && host_expr != nil, "expected Host_Expr arrow body")
+						if is_host && host_expr != nil {
+							testing.expect_value(t, host_expr.span, sp.from_bounds(tag_start, tag_end))
+							testing.expect_value(t, host_expr.payload, rawptr(&st.sentinel))
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 3. `a < b` must parse as Binary_Expr and NOT invoke the host hook.
+	{
+		arena.reset(&env.a)
+		_ = diag.bag_init(&env.bag, {}, arena.allocator(&env.a))
+
+		host_src := "<div>{a < b}</div>"
+		expr_start := u32(strings.index(host_src, "a < b"))
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "src/pages/cmp.astro", host_src, astro_desc)
+		testing.expect_value(t, sf_err, nil)
+		defer source.destroy(&sf)
+
+		st := Hook_State{host_src = host_src}
+		opts := Parse_Options{
+			host_primary_expr_hook      = mock_host_hook,
+			host_primary_expr_user_data = &st,
+		}
+		res := parse_expression_until(&env.a, &sf, expr_start, {.R_Curly}, astro_desc, &env.bag, opts)
+		testing.expect_value(t, res.has_errors, false)
+		testing.expect_value(t, res.stop_token, lexer.Token_Kind.Host_Stop)
+		testing.expect_value(t, st.call_count, 0)
+		bin, is_bin := res.expr.(^ast.Binary_Expr)
+		testing.expect(t, is_bin && bin != nil && bin.op == .Less_Than, "expected Binary_Expr <")
+	}
+
+	// 4. `fn<string>(x)` must parse as generic Call_Expr and NOT invoke the host hook.
+	{
+		arena.reset(&env.a)
+		_ = diag.bag_init(&env.bag, {}, arena.allocator(&env.a))
+
+		host_src := "<div>{fn<string>(x)}</div>"
+		expr_start := u32(strings.index(host_src, "fn<string>"))
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "src/pages/gen.astro", host_src, astro_desc)
+		testing.expect_value(t, sf_err, nil)
+		defer source.destroy(&sf)
+
+		st := Hook_State{host_src = host_src}
+		opts := Parse_Options{
+			host_primary_expr_hook      = mock_host_hook,
+			host_primary_expr_user_data = &st,
+		}
+		res := parse_expression_until(&env.a, &sf, expr_start, {.R_Curly}, astro_desc, &env.bag, opts)
+		testing.expect_value(t, res.has_errors, false)
+		testing.expect_value(t, res.stop_token, lexer.Token_Kind.Host_Stop)
+		testing.expect_value(t, st.call_count, 0)
+		call_expr, is_call := res.expr.(^ast.Call_Expr)
+		testing.expect(
+			t,
+			is_call && call_expr != nil && call_expr.type_arguments != nil && len(call_expr.arguments) == 1,
+			"expected generic Call_Expr with type_arguments",
+		)
+	}
+}

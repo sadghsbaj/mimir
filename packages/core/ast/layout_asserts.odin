@@ -65,6 +65,8 @@ package ast
 #assert(size_of(Invalid_Stmt) == 16)
 #assert(size_of(Invalid_Binding) == 16)
 #assert(size_of(Invalid_Ts_Type) == 16)
+#assert(size_of(Host_Expr) == 24 && align_of(Host_Expr) == 8)
+#assert(offset_of(Host_Expr, span) == 0 && offset_of(Host_Expr, id) == 8)
 #assert(size_of(Numeric_Literal) <= 40)
 #assert(size_of(String_Literal) <= 48)
 #assert(size_of(Binary_Expr) <= 56)

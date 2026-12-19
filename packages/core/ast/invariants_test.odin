@@ -48,7 +48,7 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 	root_ti := runtime.type_info_base(type_info_of(Ast_Node))
 	root_u, root_ok := root_ti.variant.(^runtime.Type_Info_Union)
 	testing.expect(t, root_ok, "Ast_Node must be a union")
-	testing.expect_value(t, len(root_u.variants), 180)
+	testing.expect_value(t, len(root_u.variants), 181)
 
 	root_variants := make(map[typeid]bool, len(root_u.variants), context.allocator)
 	defer delete(root_variants)
@@ -140,7 +140,7 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 @(test)
 test_all_ast_node_headers :: proc(t: ^testing.T) {
 	root_u := runtime.type_info_base(type_info_of(Ast_Node)).variant.(^runtime.Type_Info_Union)
-	testing.expect_value(t, len(root_u.variants), 180)
+	testing.expect_value(t, len(root_u.variants), 181)
 
 	for v in root_u.variants {
 		ptr := runtime.type_info_base(v).variant.(^runtime.Type_Info_Pointer)
@@ -308,10 +308,10 @@ test_zero_dynamic_containers_in_ast_graph :: proc(t: ^testing.T) {
 @(test)
 test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 	fields := reflect.enum_fields_zipped(Ast_Kind)
-	testing.expect_value(t, len(fields), 181) // Invalid (0) + 180 active kinds
+	testing.expect_value(t, len(fields), 182) // Invalid (0) + 180 active kinds + Host_Expr (224)
 
 	root_u := runtime.type_info_base(type_info_of(Ast_Node)).variant.(^runtime.Type_Info_Union)
-	testing.expect_value(t, len(root_u.variants), 180)
+	testing.expect_value(t, len(root_u.variants), 181)
 
 	seen: [256]bool
 	active_count := 0
@@ -324,6 +324,14 @@ test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 
 		if f.name == "Invalid" {
 			testing.expect_value(t, val, 0)
+			continue
+		}
+
+		if f.name == "Host_Expr" {
+			testing.expect_value(t, val, int(AST_KIND_HOST_MIN))
+			variant_ptr := runtime.type_info_base(root_u.variants[180]).variant.(^runtime.Type_Info_Pointer)
+			named, is_named := variant_ptr.elem.variant.(^runtime.Type_Info_Named)
+			testing.expect(t, is_named && named.name == "Host_Expr", "Ast_Node variant 180 must be ^Host_Expr")
 			continue
 		}
 
@@ -354,18 +362,25 @@ test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, active_count, 180)
 
-	// Verify reserved ranges (181..=255) are completely empty.
+	// Verify unused reserved ranges (181..=223 and 225..=255) remain completely empty.
 	for r in int(AST_KIND_FUTURE_MIN) ..= int(AST_KIND_HOST_MAX) {
+		if r == int(Ast_Kind.Host_Expr) {
+			continue
+		}
 		testing.expectf(t, !seen[r], "Reserved Ast_Kind slot %d must remain unused", r)
 	}
 
-	// Spot-check runtime node_kind tag alignment across boundary variants (first, middle, last).
+	// Spot-check runtime node_kind tag alignment across boundary variants (first, middle, last, host).
 	prog := Program{span = sp.from_bounds(0, 10), id = syntax.NODE_ID_ROOT}
 	bin := Binary_Expr{span = sp.from_bounds(1, 5), id = syntax.Node_Id(1)}
 	jsdoc := Jsdoc_Unknown_Type{span = sp.from_bounds(6, 7), id = syntax.Node_Id(2)}
+	host := Host_Expr{span = sp.from_bounds(7, 10), id = syntax.Node_Id(3)}
 	testing.expect_value(t, node_kind(&prog), Ast_Kind.Program)
 	testing.expect_value(t, node_kind(&bin), Ast_Kind.Binary_Expr)
 	testing.expect_value(t, node_kind(&jsdoc), Ast_Kind.Jsdoc_Unknown_Type)
+	testing.expect_value(t, node_kind(&host), Ast_Kind.Host_Expr)
+	testing.expect_value(t, expr_span(&host), sp.from_bounds(7, 10))
+	testing.expect_value(t, node_kind(expr_to_node(&host)), Ast_Kind.Host_Expr)
 }
 
 // =============================================================================

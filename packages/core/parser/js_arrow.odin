@@ -163,8 +163,8 @@ try_parse_generic_arrow_function :: #force_no_inline proc(
 		return nil, false
 	}
 
-	// In JSX/TSX, `<T>(x) => x` without trailing comma or constraint/default is a JSX tag, not a generic arrow.
-	if is_jsx(p) && !has_trailing_comma && len(type_params.params) == 1 {
+	// In JSX/TSX or host-markup expressions, `<T>(x) => x` without trailing comma or constraint/default is a tag, not a generic arrow.
+	if (is_jsx(p) || p.opts.host_primary_expr_hook != nil) && !has_trailing_comma && len(type_params.params) == 1 {
 		tp0 := type_params.params[0]
 		if tp0 != nil && tp0.constraint == nil && tp0.default_type == nil {
 			rewind(p, cp)

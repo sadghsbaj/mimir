@@ -263,6 +263,9 @@ _check_expr_inner :: proc(
 	case ^ast.V8_Intrinsic_Expr:
 		return ct.TYPE_ANY
 
+	case ^ast.Host_Expr:
+		return ct.TYPE_ANY
+
 	case ^ast.Ts_As_Expr:
 		if e == nil {
 			return ct.TYPE_ERROR

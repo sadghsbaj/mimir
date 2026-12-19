@@ -1738,7 +1738,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 		if n.expression != nil {
 			_visit_child(w, frame, n.expression)
 		}
-	case ^ast.Invalid_Expr, ^ast.Invalid_Stmt, ^ast.Invalid_Binding, ^ast.Invalid_Ts_Type:
+	case ^ast.Invalid_Expr, ^ast.Invalid_Stmt, ^ast.Invalid_Binding, ^ast.Invalid_Ts_Type, ^ast.Host_Expr:
 
 	// --- 8..=12: Identifiers ---
 	case ^ast.Ident_Name, ^ast.Ident_Ref, ^ast.Binding_Ident, ^ast.Label_Ident, ^ast.Private_Ident:

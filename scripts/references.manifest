@@ -37,3 +37,9 @@ biome-yaml      | yaml,all        | https://github.com/biomejs/biome.git        
 # Markdown conformance & references
 commonmark-spec | md,all          | https://github.com/commonmark/commonmark-spec.git   | 8a5f7646e9f67c3004f023d262b3e6b596afc2ed | spec.txt LICENSE
 pulldown-cmark  | md,all          | https://github.com/pulldown-cmark/pulldown-cmark.git | a9dc6d93641238c5256e6e7a6a6ed072483c6e5e | pulldown-cmark Cargo.toml LICENSE
+
+# Astro compiler, language-tools, and types references
+astro-compiler       | astro,all       | https://github.com/withastro/compiler.git           | 47969586c2fe04f4298e9cbd74556babf406943f | SYNTAX_SPEC.md internal lib go.mod go.sum LICENSE
+astro-compiler-rs    | astro,all       | https://github.com/withastro/compiler-rs.git        | ae89f86d9f97190b2796761ecf2b75aca599cea9 | crates docs Cargo.toml Cargo.lock LICENSE
+astro                | astro,all       | https://github.com/withastro/astro.git              | a41bed2d5dc202a17f3b8766083438bf0ee01e44 | packages/astro/astro-jsx.d.ts packages/astro/client.d.ts packages/astro/env.d.ts packages/astro/jsx-runtime.d.ts packages/astro/types.d.ts packages/astro/types packages/astro/CHANGELOG-v5.md packages/astro/CHANGELOG-v6.md packages/astro/CHANGELOG.md LICENSE
+astro-language-tools | astro,check,all | https://github.com/withastro/language-tools.git     | b4bcb4fc02cd960936a5faee6c9cc0ad94fc4c05 | packages/astro-check/src packages/ts-plugin/src packages/language-server/src LICENSE
