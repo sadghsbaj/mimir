@@ -216,22 +216,13 @@ Ast_Kind :: enum u8 {
 	Jsdoc_Non_Nullable_Type       = 179,
 	Jsdoc_Unknown_Type            = 180,
 
-	// 196..=210: JSX / TSX Nodes (15)
-	Jsx_Element              = 196,
-	Jsx_Opening_Element      = 197,
-	Jsx_Closing_Element      = 198,
-	Jsx_Fragment             = 199,
-	Jsx_Opening_Fragment     = 200,
-	Jsx_Closing_Fragment     = 201,
-	Jsx_Identifier           = 202,
-	Jsx_Namespaced_Name      = 203,
-	Jsx_Member_Expression    = 204,
-	Jsx_Expression_Container = 205,
-	Jsx_Empty_Expression     = 206,
-	Jsx_Attribute            = 207,
-	Jsx_Spread_Attribute     = 208,
-	Jsx_Spread_Child         = 209,
-	Jsx_Text                 = 210,
+	// 196..=201: JSX / TSX Nodes (6)
+	Jsx_Element           = 196,
+	Jsx_Fragment          = 197,
+	Jsx_Namespaced_Name   = 198,
+	Jsx_Member_Expression = 199,
+	Jsx_Spread_Attribute  = 200,
+	Jsx_Spread_Child      = 201,
 
 	// 224..=255: Host Format Extensions
 	Host_Expr = 224,
@@ -242,7 +233,7 @@ AST_KIND_ACTIVE_MAX :: u8(180)
 AST_KIND_FUTURE_MIN :: u8(181)
 AST_KIND_FUTURE_MAX :: u8(195)
 AST_KIND_JSX_MIN :: u8(196)
-AST_KIND_JSX_ACTIVE_MAX :: u8(210)
+AST_KIND_JSX_ACTIVE_MAX :: u8(201)
 AST_KIND_JSX_MAX :: u8(223)
 AST_KIND_HOST_MIN :: u8(224)
 AST_KIND_HOST_MAX :: u8(255)

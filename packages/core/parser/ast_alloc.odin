@@ -396,121 +396,22 @@ alloc_expr_stmt :: #force_inline proc(p: ^Parser, span: sp.Span, expression: ast
 }
 
 @(require_results)
-alloc_jsx_identifier :: #force_inline proc(p: ^Parser, span: sp.Span, name: string) -> ^ast.Jsx_Identifier {
-	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Identifier)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node._pad = 0
-		node.name = name
-		p.present_kinds += {.Jsx_Identifier}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Jsx_Identifier)(&_OOM_ZERO_SINK[0])
-}
-
-@(require_results)
-alloc_jsx_text :: #force_inline proc(
-	p: ^Parser,
-	span: sp.Span,
-	contains_only_trivia_whitespaces: bool,
-	value: string,
-	raw: string,
-) -> ^ast.Jsx_Text {
-	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Text)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node.contains_only_trivia_whitespaces = contains_only_trivia_whitespaces
-		node._pad = {}
-		node.value = value
-		node.raw = raw
-		p.present_kinds += {.Jsx_Text}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Jsx_Text)(&_OOM_ZERO_SINK[0])
-}
-
-@(require_results)
-alloc_jsx_attribute :: #force_inline proc(
-	p: ^Parser,
-	span: sp.Span,
-	name: ast.Jsx_Attribute_Name,
-	value: ast.Jsx_Attribute_Value,
-) -> ^ast.Jsx_Attribute {
-	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Attribute)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node._pad = 0
-		node.name = name
-		node.value = value
-		p.present_kinds += {.Jsx_Attribute}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Jsx_Attribute)(&_OOM_ZERO_SINK[0])
-}
-
-@(require_results)
-alloc_jsx_opening_element :: #force_inline proc(
-	p: ^Parser,
-	span: sp.Span,
-	self_closing: bool,
-	name: ast.Jsx_Element_Name,
-	type_arguments: ^ast.Ts_Type_Parameter_Instantiation,
-	attributes: []ast.Jsx_Attribute_Item,
-) -> ^ast.Jsx_Opening_Element {
-	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Opening_Element)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node.self_closing = self_closing
-		node._pad = {}
-		node.name = name
-		node.type_arguments = type_arguments
-		node.attributes = attributes
-		p.present_kinds += {.Jsx_Opening_Element}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Jsx_Opening_Element)(&_OOM_ZERO_SINK[0])
-}
-
-@(require_results)
-alloc_jsx_closing_element :: #force_inline proc(
-	p: ^Parser,
-	span: sp.Span,
-	name: ast.Jsx_Element_Name,
-) -> ^ast.Jsx_Closing_Element {
-	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Closing_Element)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node._pad = 0
-		node.name = name
-		p.present_kinds += {.Jsx_Closing_Element}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Jsx_Closing_Element)(&_OOM_ZERO_SINK[0])
-}
-
-@(require_results)
 alloc_jsx_element :: #force_inline proc(
 	p: ^Parser,
 	span: sp.Span,
-	opening_element: ^ast.Jsx_Opening_Element,
-	closing_element: ^ast.Jsx_Closing_Element,
+	has_closing: bool,
+	opening_element: ast.Jsx_Opening_Element,
+	closing_element: ast.Jsx_Closing_Element,
 	children: []ast.Jsx_Child,
 ) -> ^ast.Jsx_Element {
+	#assert(size_of(ast.Jsx_Element) <= size_of(_OOM_ZERO_SINK))
+	#assert(align_of(ast.Jsx_Element) <= align_of(type_of(_OOM_ZERO_SINK)))
 	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Element)
 	if intrinsics.likely(node != nil) {
 		node.span = span
 		node.id = next_id(p)
-		node._pad = 0
+		node.has_closing = has_closing
+		node._pad = {}
 		node.opening_element = opening_element
 		node.closing_element = closing_element
 		node.children = children

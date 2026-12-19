@@ -801,10 +801,7 @@ _visit_jsx_element_name :: proc(name: Jsx_Element_Name, v: ^Visitor, tv: ^Traver
 		return
 	}
 	switch x in name {
-	case ^Jsx_Identifier:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
-		}
+	case Jsx_Identifier:
 	case ^Ident_Ref:
 		if x != nil {
 			_visit_node(x, v, tv, ctx)
@@ -852,18 +849,36 @@ _visit_jsx_member_expr_object :: proc(
 
 @(private = "file")
 _visit_jsx_attribute_item :: proc(
-	item: Jsx_Attribute_Item,
+	item: ^Jsx_Attribute_Item,
 	v: ^Visitor,
 	tv: ^Traverse_Visitor,
 	ctx: ^$C,
 ) {
-	if ctx.stopped {
+	if item == nil || ctx.stopped {
 		return
 	}
-	switch x in item {
-	case ^Jsx_Attribute:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+	switch &x in item^ {
+	case Jsx_Attribute:
+		if ns, ok := x.name.(^Jsx_Namespaced_Name); ok && ns != nil {
+			_visit_node(ns, v, tv, ctx)
+		}
+		if ctx.stopped {
+			return
+		}
+		switch &val in x.value {
+		case Jsx_Attr_String:
+		case Jsx_Expression_Container:
+			if val.expression != nil {
+				_visit_expr(&val.expression, v, tv, ctx)
+			}
+		case ^Jsx_Element:
+			if val != nil {
+				_visit_node(val, v, tv, ctx)
+			}
+		case ^Jsx_Fragment:
+			if val != nil {
+				_visit_node(val, v, tv, ctx)
+			}
 		}
 	case ^Jsx_Spread_Attribute:
 		if x != nil {
@@ -873,46 +888,12 @@ _visit_jsx_attribute_item :: proc(
 }
 
 @(private = "file")
-_visit_jsx_attribute_name :: proc(
-	name: Jsx_Attribute_Name,
-	v: ^Visitor,
-	tv: ^Traverse_Visitor,
-	ctx: ^$C,
-) {
-	if ctx.stopped {
+_visit_jsx_child :: proc(child: ^Jsx_Child, v: ^Visitor, tv: ^Traverse_Visitor, ctx: ^$C) {
+	if child == nil || ctx.stopped {
 		return
 	}
-	switch x in name {
-	case ^Jsx_Identifier:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
-		}
-	case ^Jsx_Namespaced_Name:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
-		}
-	}
-}
-
-@(private = "file")
-_visit_jsx_attribute_value :: proc(
-	val: Jsx_Attribute_Value,
-	v: ^Visitor,
-	tv: ^Traverse_Visitor,
-	ctx: ^$C,
-) {
-	if ctx.stopped {
-		return
-	}
-	switch x in val {
-	case ^String_Literal:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
-		}
-	case ^Jsx_Expression_Container:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
-		}
+	switch &x in child^ {
+	case Jsx_Text:
 	case ^Jsx_Element:
 		if x != nil {
 			_visit_node(x, v, tv, ctx)
@@ -921,50 +902,14 @@ _visit_jsx_attribute_value :: proc(
 		if x != nil {
 			_visit_node(x, v, tv, ctx)
 		}
-	}
-}
-
-@(private = "file")
-_visit_jsx_child :: proc(child: Jsx_Child, v: ^Visitor, tv: ^Traverse_Visitor, ctx: ^$C) {
-	if ctx.stopped {
-		return
-	}
-	switch x in child {
-	case ^Jsx_Text:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
-		}
-	case ^Jsx_Element:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
-		}
-	case ^Jsx_Fragment:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
-		}
-	case ^Jsx_Expression_Container:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+	case Jsx_Expression_Container:
+		if x.expression != nil {
+			_visit_expr(&x.expression, v, tv, ctx)
 		}
 	case ^Jsx_Spread_Child:
 		if x != nil {
 			_visit_node(x, v, tv, ctx)
 		}
-	}
-}
-
-@(private = "file")
-_visit_jsx_expression :: proc(slot: ^Jsx_Expression, v: ^Visitor, tv: ^Traverse_Visitor, ctx: ^$C) {
-	if ctx.stopped {
-		return
-	}
-	switch &x in slot^ {
-	case ^Jsx_Empty_Expression:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
-		}
-	case Expr:
-		_visit_expr(&x, v, tv, ctx)
 	}
 }
 
@@ -2473,106 +2418,86 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 		_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 	case ^Jsdoc_Unknown_Type:
 
-	// --- 196..=210: JSX / TSX Nodes ---
+	// --- 196..=201: JSX / TSX Nodes ---
 	case ^Jsx_Element:
-		if n.opening_element != nil {
-			_visit_node(n.opening_element, v, tv, ctx)
-		}
+		open := &n.opening_element
 		when C == _Offset_Ctx {
-			for child in n.children {
-				s := jsx_child_span(child)
+			if _span_matches_offset(open.span, ctx.offset, ctx.match_mode) {
+				_visit_jsx_element_name(open.name, nil, nil, ctx)
+				if open.type_arguments != nil {
+					_visit_node(open.type_arguments, nil, nil, ctx)
+				}
+				for i in 0 ..< len(open.attributes) {
+					s := jsx_attribute_item_span(open.attributes[i])
+					if sp.is_valid(s) {
+						if s.start > ctx.offset {
+							break
+						}
+						if _span_matches_offset(s, ctx.offset, ctx.match_mode) {
+							_visit_jsx_attribute_item(&open.attributes[i], nil, nil, ctx)
+						}
+					}
+				}
+			}
+			for i in 0 ..< len(n.children) {
+				s := jsx_child_span(n.children[i])
 				if sp.is_valid(s) {
 					if s.start > ctx.offset {
 						break
 					}
 					if _span_matches_offset(s, ctx.offset, ctx.match_mode) {
-						_visit_jsx_child(child, nil, nil, ctx)
+						_visit_jsx_child(&n.children[i], nil, nil, ctx)
 					}
 				}
 			}
+			if n.has_closing && _span_matches_offset(n.closing_element.span, ctx.offset, ctx.match_mode) {
+				_visit_jsx_element_name(n.closing_element.name, nil, nil, ctx)
+			}
 		} else {
-			for child in n.children {
+			_visit_jsx_element_name(open.name, v, tv, ctx)
+			if open.type_arguments != nil {
+				_visit_node(open.type_arguments, v, tv, ctx)
+			}
+			for i in 0 ..< len(open.attributes) {
 				if ctx.stopped {
 					return
 				}
-				_visit_jsx_child(child, v, tv, ctx)
+				_visit_jsx_attribute_item(&open.attributes[i], v, tv, ctx)
 			}
-		}
-		if n.closing_element != nil {
-			_visit_node(n.closing_element, v, tv, ctx)
-		}
-	case ^Jsx_Opening_Element:
-		_visit_jsx_element_name(n.name, v, tv, ctx)
-		if n.type_arguments != nil {
-			_visit_node(n.type_arguments, v, tv, ctx)
-		}
-		when C == _Offset_Ctx {
-			for attr in n.attributes {
-				s := jsx_attribute_item_span(attr)
-				if sp.is_valid(s) {
-					if s.start > ctx.offset {
-						break
-					}
-					if _span_matches_offset(s, ctx.offset, ctx.match_mode) {
-						_visit_jsx_attribute_item(attr, nil, nil, ctx)
-					}
-				}
-			}
-		} else {
-			for attr in n.attributes {
+			for i in 0 ..< len(n.children) {
 				if ctx.stopped {
 					return
 				}
-				_visit_jsx_attribute_item(attr, v, tv, ctx)
+				_visit_jsx_child(&n.children[i], v, tv, ctx)
+			}
+			if n.has_closing {
+				_visit_jsx_element_name(n.closing_element.name, v, tv, ctx)
 			}
 		}
-	case ^Jsx_Closing_Element:
-		_visit_jsx_element_name(n.name, v, tv, ctx)
 	case ^Jsx_Fragment:
-		if n.opening_fragment != nil {
-			_visit_node(n.opening_fragment, v, tv, ctx)
-		}
 		when C == _Offset_Ctx {
-			for child in n.children {
-				s := jsx_child_span(child)
+			for i in 0 ..< len(n.children) {
+				s := jsx_child_span(n.children[i])
 				if sp.is_valid(s) {
 					if s.start > ctx.offset {
 						break
 					}
 					if _span_matches_offset(s, ctx.offset, ctx.match_mode) {
-						_visit_jsx_child(child, nil, nil, ctx)
+						_visit_jsx_child(&n.children[i], nil, nil, ctx)
 					}
 				}
 			}
 		} else {
-			for child in n.children {
+			for i in 0 ..< len(n.children) {
 				if ctx.stopped {
 					return
 				}
-				_visit_jsx_child(child, v, tv, ctx)
+				_visit_jsx_child(&n.children[i], v, tv, ctx)
 			}
 		}
-		if n.closing_fragment != nil {
-			_visit_node(n.closing_fragment, v, tv, ctx)
-		}
-	case ^Jsx_Opening_Fragment, ^Jsx_Closing_Fragment, ^Jsx_Identifier, ^Jsx_Empty_Expression, ^Jsx_Text:
 	case ^Jsx_Namespaced_Name:
-		if n.namespace != nil {
-			_visit_node(n.namespace, v, tv, ctx)
-		}
-		if n.name != nil {
-			_visit_node(n.name, v, tv, ctx)
-		}
 	case ^Jsx_Member_Expression:
 		_visit_jsx_member_expr_object(n.object, v, tv, ctx)
-		if n.property != nil {
-			_visit_node(n.property, v, tv, ctx)
-		}
-	case ^Jsx_Expression_Container:
-		_visit_jsx_expression(&n.expression, v, tv, ctx)
-	case ^Jsx_Attribute:
-		_visit_jsx_attribute_name(n.name, v, tv, ctx)
-		_visit_jsx_attribute_value(n.value, v, tv, ctx)
 	case ^Jsx_Spread_Attribute:
 		_visit_expr(&n.argument, v, tv, ctx)
 	case ^Jsx_Spread_Child:

@@ -322,20 +322,20 @@ test_jsx_text_trivia_whitespace_and_raw_strings :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(root.children), 5)
 
 	// Child 0: "\n  " -> trivia whitespace
-	t0 := root.children[0].(^ast.Jsx_Text)
-	testing.expect_value(t, t0.raw, "\n  ")
+	t0 := root.children[0].(ast.Jsx_Text)
+	testing.expect_value(t, t0.value, "\n  ")
 	testing.expect(t, t0.contains_only_trivia_whitespaces, "newline + spaces must be trivia whitespace")
 
 	// Child 1: <span> </span> -> single space without newline is NOT trivia!
 	span_el := root.children[1].(^ast.Jsx_Element)
 	testing.expect_value(t, len(span_el.children), 1)
-	span_txt := span_el.children[0].(^ast.Jsx_Text)
-	testing.expect_value(t, span_txt.raw, " ")
+	span_txt := span_el.children[0].(ast.Jsx_Text)
+	testing.expect_value(t, span_txt.value, " ")
 	testing.expect(t, !span_txt.contains_only_trivia_whitespaces, "space without newline is significant text")
 
 	// Child 3: <p>Hello</p> -> non-whitespace
 	p_el := root.children[3].(^ast.Jsx_Element)
-	p_txt := p_el.children[0].(^ast.Jsx_Text)
+	p_txt := p_el.children[0].(ast.Jsx_Text)
 	testing.expect_value(t, p_txt.value, "Hello")
 	testing.expect(t, !p_txt.contains_only_trivia_whitespaces)
 
@@ -349,12 +349,12 @@ test_jsx_text_trivia_whitespace_and_raw_strings :: proc(t: ^testing.T) {
 
 	inp := res2.program.body[0].(^ast.Expr_Stmt).expression.(^ast.Jsx_Element)
 	testing.expect_value(t, len(inp.opening_element.attributes), 3)
-	attr0 := inp.opening_element.attributes[0].(^ast.Jsx_Attribute)
-	attr1 := inp.opening_element.attributes[1].(^ast.Jsx_Attribute)
-	attr2 := inp.opening_element.attributes[2].(^ast.Jsx_Attribute)
-	testing.expect_value(t, string(attr0.value.(^ast.String_Literal).value), "line1\nline2")
-	testing.expect_value(t, string(attr1.value.(^ast.String_Literal).value), "\\9\\07\\x")
-	testing.expect_value(t, string(attr2.value.(^ast.String_Literal).value), "a\\")
+	attr0 := inp.opening_element.attributes[0].(ast.Jsx_Attribute)
+	attr1 := inp.opening_element.attributes[1].(ast.Jsx_Attribute)
+	attr2 := inp.opening_element.attributes[2].(ast.Jsx_Attribute)
+	testing.expect_value(t, string(attr0.value.(ast.Jsx_Attr_String).value), "line1\nline2")
+	testing.expect_value(t, string(attr1.value.(ast.Jsx_Attr_String).value), "\\9\\07\\x")
+	testing.expect_value(t, string(attr2.value.(ast.Jsx_Attr_String).value), "a\\")
 }
 
 // =============================================================================
@@ -389,32 +389,41 @@ test_jsx_tag_classification_generics_and_errors :: proc(t: ^testing.T) {
 	verify_ast_invariants(t, res.program, &sf, "jsx_classification", context.allocator)
 	testing.expect_value(t, len(res.program.body), 13)
 
-	// Verify exact AST kinds for all tag names:
-	check_open_name :: proc(t: ^testing.T, stmt: ast.Stmt, want: ast.Ast_Kind, loc := #caller_location) {
+	// Verify exact tag name variants across all 5 Jsx_Element_Name variants:
+	Open_Name_Kind :: enum u8 {
+		Jsx_Ident,
+		Ident_Ref,
+		Namespaced,
+		Member_Expr,
+		This_Expr,
+	}
+	check_open_name :: proc(t: ^testing.T, stmt: ast.Stmt, want: Open_Name_Kind, loc := #caller_location) {
 		el := stmt.(^ast.Expr_Stmt).expression.(^ast.Jsx_Element)
-		switch nm in el.opening_element.name {
-		case ^ast.Jsx_Identifier:
-			testing.expect_value(t, ast.node_kind(nm), want, loc = loc)
+		got: Open_Name_Kind
+		switch _ in el.opening_element.name {
+		case ast.Jsx_Identifier:
+			got = .Jsx_Ident
 		case ^ast.Ident_Ref:
-			testing.expect_value(t, ast.node_kind(nm), want, loc = loc)
+			got = .Ident_Ref
 		case ^ast.Jsx_Namespaced_Name:
-			testing.expect_value(t, ast.node_kind(nm), want, loc = loc)
+			got = .Namespaced
 		case ^ast.Jsx_Member_Expression:
-			testing.expect_value(t, ast.node_kind(nm), want, loc = loc)
+			got = .Member_Expr
 		case ^ast.This_Expr:
-			testing.expect_value(t, ast.node_kind(nm), want, loc = loc)
+			got = .This_Expr
 		}
+		testing.expect_value(t, got, want, loc = loc)
 	}
 
-	check_open_name(t, res.program.body[0], .Jsx_Identifier) // <div />
-	check_open_name(t, res.program.body[1], .Jsx_Identifier) // <my-element />
-	check_open_name(t, res.program.body[2], .Ident_Ref)      // <Foo />
-	check_open_name(t, res.program.body[3], .Ident_Ref)      // <_bar />
-	check_open_name(t, res.program.body[4], .Ident_Ref)      // <$baz />
-	check_open_name(t, res.program.body[5], .This_Expr)      // <this />
-	check_open_name(t, res.program.body[6], .Jsx_Namespaced_Name)   // <svg:path />
-	check_open_name(t, res.program.body[7], .Jsx_Member_Expression) // <App.Nav.Item />
-	check_open_name(t, res.program.body[8], .Jsx_Member_Expression) // <this.Item />
+	check_open_name(t, res.program.body[0], .Jsx_Ident)   // <div />
+	check_open_name(t, res.program.body[1], .Jsx_Ident)   // <my-element />
+	check_open_name(t, res.program.body[2], .Ident_Ref)   // <Foo />
+	check_open_name(t, res.program.body[3], .Ident_Ref)   // <_bar />
+	check_open_name(t, res.program.body[4], .Ident_Ref)   // <$baz />
+	check_open_name(t, res.program.body[5], .This_Expr)   // <this />
+	check_open_name(t, res.program.body[6], .Namespaced)  // <svg:path />
+	check_open_name(t, res.program.body[7], .Member_Expr) // <App.Nav.Item />
+	check_open_name(t, res.program.body[8], .Member_Expr) // <this.Item />
 
 	// Verify generic JSX opening elements (including `>>` split in `<Box<string>>hello</Box>`!).
 	list_el := res.program.body[9].(^ast.Expr_Stmt).expression.(^ast.Jsx_Element)
@@ -422,10 +431,10 @@ test_jsx_tag_classification_generics_and_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(list_el.opening_element.type_arguments.params), 1)
 	box_el := res.program.body[10].(^ast.Expr_Stmt).expression.(^ast.Jsx_Element)
 	testing.expect(t, box_el.opening_element.type_arguments != nil, "<Box<string>>hello</Box> must have type_arguments")
-	testing.expect_value(t, box_el.children[0].(^ast.Jsx_Text).value, "hello")
+	testing.expect_value(t, box_el.children[0].(ast.Jsx_Text).value, "hello")
 
-	// Verify all 15 JSX Ast_Kinds are represented in present_kinds!
-	for k in ast.Ast_Kind.Jsx_Element ..= ast.Ast_Kind.Jsx_Text {
+	// Verify all concrete JSX Ast_Kinds used above are represented in present_kinds!
+	for k in ast.Ast_Kind.Jsx_Element ..= ast.Ast_Kind.Jsx_Spread_Child {
 		if k == .Jsx_Spread_Attribute {
 			continue
 		}

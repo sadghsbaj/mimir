@@ -612,12 +612,6 @@ _check_string_literal :: proc(b: ^Semantic_Builder, lit: ^ast.String_Literal) {
 	if lit == nil || !_strict_mode(b) {
 		return
 	}
-	// JSX attribute strings have no backslash escape sequences (legacy octals like `\9` are valid).
-	if parent, ok := ancestry_parent(&b.ancestry); ok {
-		if _, is_jsx_attr := parent.node.(^ast.Jsx_Attribute); is_jsx_attr {
-			return
-		}
-	}
 	if .Has_Legacy_Octal in lit.flags {
 		_emit_error(b, diag.DIAG_S_STRICT_LITERAL, lit.span, "strict_octal_escape", found = lit.raw)
 		return
@@ -659,13 +653,10 @@ _Jsx_Attr_Key :: struct {
 @(private = "file", require_results)
 _jsx_attr_key :: proc "contextless" (name: ast.Jsx_Attribute_Name) -> (_Jsx_Attr_Key, bool) {
 	switch n in name {
-	case ^ast.Jsx_Identifier:
-		if n == nil {
-			return {}, false
-		}
+	case ast.Jsx_Identifier:
 		return _Jsx_Attr_Key{name = n.name}, true
 	case ^ast.Jsx_Namespaced_Name:
-		if n == nil || n.namespace == nil || n.name == nil {
+		if n == nil {
 			return {}, false
 		}
 		return _Jsx_Attr_Key{namespace = n.namespace.name, name = n.name.name}, true
@@ -683,8 +674,8 @@ _check_jsx_opening_element :: proc(b: ^Semantic_Builder, open: ^ast.Jsx_Opening_
 		return
 	}
 	for i in 0 ..< len(attrs) {
-		ai, ok_i := attrs[i].(^ast.Jsx_Attribute)
-		if !ok_i || ai == nil {
+		ai, ok_i := attrs[i].(ast.Jsx_Attribute)
+		if !ok_i {
 			continue
 		}
 		ki, valid_i := _jsx_attr_key(ai.name)
@@ -692,8 +683,8 @@ _check_jsx_opening_element :: proc(b: ^Semantic_Builder, open: ^ast.Jsx_Opening_
 			continue
 		}
 		for j in 0 ..< i {
-			aj, ok_j := attrs[j].(^ast.Jsx_Attribute)
-			if !ok_j || aj == nil {
+			aj, ok_j := attrs[j].(ast.Jsx_Attribute)
+			if !ok_j {
 				continue
 			}
 			kj, valid_j := _jsx_attr_key(aj.name)
@@ -719,8 +710,8 @@ _check_jsx_opening_element_large :: #force_no_inline proc(
 	seen := make(map[_Jsx_Attr_Key]struct{}, len(attrs), b.allocator)
 	defer delete(seen)
 	for item in attrs {
-		attr, ok := item.(^ast.Jsx_Attribute)
-		if !ok || attr == nil {
+		attr, ok := item.(ast.Jsx_Attribute)
+		if !ok {
 			continue
 		}
 		key, valid := _jsx_attr_key(attr.name)

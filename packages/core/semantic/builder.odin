@@ -3402,19 +3402,17 @@ _visit_jsx_element :: proc(b: ^Semantic_Builder, el: ^ast.Jsx_Element) {
 		return
 	}
 	_enter_node(b, el, el.id)
-	_visit_jsx_opening_element(b, el.opening_element)
+	_visit_jsx_opening_element(b, &el.opening_element)
 	for child in el.children {
 		_visit_jsx_child(b, child)
 	}
-	_visit_jsx_closing_element(b, el.closing_element)
+	if el.has_closing {
+		_visit_jsx_element_name(b, el.closing_element.name)
+	}
 	_leave_node_no_check(b)
 }
 
 _visit_jsx_opening_element :: proc(b: ^Semantic_Builder, open: ^ast.Jsx_Opening_Element) {
-	if open == nil {
-		return
-	}
-	_enter_node(b, open, open.id)
 	if b.check_syntax && len(open.attributes) >= 2 {
 		_check_jsx_opening_element(b, open)
 	}
@@ -3428,16 +3426,6 @@ _visit_jsx_opening_element :: proc(b: ^Semantic_Builder, open: ^ast.Jsx_Opening_
 	for attr in open.attributes {
 		_visit_jsx_attribute_item(b, attr)
 	}
-	_leave_node_no_check(b)
-}
-
-_visit_jsx_closing_element :: proc(b: ^Semantic_Builder, close: ^ast.Jsx_Closing_Element) {
-	if close == nil {
-		return
-	}
-	_enter_node(b, close, close.id)
-	_visit_jsx_element_name(b, close.name)
-	_leave_node_no_check(b)
 }
 
 _visit_jsx_fragment :: proc(b: ^Semantic_Builder, frag: ^ast.Jsx_Fragment) {
@@ -3445,24 +3433,15 @@ _visit_jsx_fragment :: proc(b: ^Semantic_Builder, frag: ^ast.Jsx_Fragment) {
 		return
 	}
 	_enter_node(b, frag, frag.id)
-	if frag.opening_fragment != nil {
-		_visit_leaf_node(b, frag.opening_fragment, frag.opening_fragment.id)
-	}
 	for child in frag.children {
 		_visit_jsx_child(b, child)
-	}
-	if frag.closing_fragment != nil {
-		_visit_leaf_node(b, frag.closing_fragment, frag.closing_fragment.id)
 	}
 	_leave_node_no_check(b)
 }
 
 _visit_jsx_element_name :: proc(b: ^Semantic_Builder, name: ast.Jsx_Element_Name) {
 	switch n in name {
-	case ^ast.Jsx_Identifier:
-		if n != nil {
-			_visit_leaf_node(b, n, n.id)
-		}
+	case ast.Jsx_Identifier:
 	case ^ast.Ident_Ref:
 		if n != nil {
 			saved := b.current_reference_flags
@@ -3485,14 +3464,7 @@ _visit_jsx_namespaced_name :: proc(b: ^Semantic_Builder, ns: ^ast.Jsx_Namespaced
 	if ns == nil {
 		return
 	}
-	_enter_node(b, ns, ns.id)
-	if ns.namespace != nil {
-		_visit_leaf_node(b, ns.namespace, ns.namespace.id)
-	}
-	if ns.name != nil {
-		_visit_leaf_node(b, ns.name, ns.name.id)
-	}
-	_leave_node_no_check(b)
+	_visit_leaf_node(b, ns, ns.id)
 }
 
 _visit_jsx_member_expression :: proc(b: ^Semantic_Builder, mem: ^ast.Jsx_Member_Expression) {
@@ -3515,41 +3487,25 @@ _visit_jsx_member_expression :: proc(b: ^Semantic_Builder, mem: ^ast.Jsx_Member_
 			_visit_leaf_node(b, obj, obj.id)
 		}
 	}
-	if mem.property != nil {
-		_visit_leaf_node(b, mem.property, mem.property.id)
-	}
 	_leave_node_no_check(b)
 }
 
 _visit_jsx_attribute_item :: proc(b: ^Semantic_Builder, item: ast.Jsx_Attribute_Item) {
 	switch a in item {
-	case ^ast.Jsx_Attribute:
-		if a == nil {
-			return
-		}
-		_enter_node(b, a, a.id)
-		switch nm in a.name {
-		case ^ast.Jsx_Identifier:
-			if nm != nil {
-				_visit_leaf_node(b, nm, nm.id)
-			}
-		case ^ast.Jsx_Namespaced_Name:
-			_visit_jsx_namespaced_name(b, nm)
+	case ast.Jsx_Attribute:
+		if ns, ok := a.name.(^ast.Jsx_Namespaced_Name); ok {
+			_visit_jsx_namespaced_name(b, ns)
 		}
 		switch val in a.value {
-		case ^ast.String_Literal:
+		case ast.Jsx_Attr_String:
 			// JSX attribute strings have no JS escape sequences (skip strict octal escape check).
-			if val != nil {
-				_visit_leaf_node(b, val, val.id)
-			}
-		case ^ast.Jsx_Expression_Container:
+		case ast.Jsx_Expression_Container:
 			_visit_jsx_expression_container(b, val)
 		case ^ast.Jsx_Element:
 			_visit_jsx_element(b, val)
 		case ^ast.Jsx_Fragment:
 			_visit_jsx_fragment(b, val)
 		}
-		_leave_node_no_check(b)
 	case ^ast.Jsx_Spread_Attribute:
 		if a == nil {
 			return
@@ -3565,15 +3521,12 @@ _visit_jsx_attribute_item :: proc(b: ^Semantic_Builder, item: ast.Jsx_Attribute_
 
 _visit_jsx_child :: proc(b: ^Semantic_Builder, child: ast.Jsx_Child) {
 	switch c in child {
-	case ^ast.Jsx_Text:
-		if c != nil {
-			_visit_leaf_node(b, c, c.id)
-		}
+	case ast.Jsx_Text:
 	case ^ast.Jsx_Element:
 		_visit_jsx_element(b, c)
 	case ^ast.Jsx_Fragment:
 		_visit_jsx_fragment(b, c)
-	case ^ast.Jsx_Expression_Container:
+	case ast.Jsx_Expression_Container:
 		_visit_jsx_expression_container(b, c)
 	case ^ast.Jsx_Spread_Child:
 		if c == nil {
@@ -3588,23 +3541,13 @@ _visit_jsx_child :: proc(b: ^Semantic_Builder, child: ast.Jsx_Child) {
 	}
 }
 
-_visit_jsx_expression_container :: proc(b: ^Semantic_Builder, ec: ^ast.Jsx_Expression_Container) {
-	if ec == nil {
-		return
-	}
-	_enter_node(b, ec, ec.id)
-	switch e in ec.expression {
-	case ^ast.Jsx_Empty_Expression:
-		if e != nil {
-			_visit_leaf_node(b, e, e.id)
-		}
-	case ast.Expr:
+_visit_jsx_expression_container :: proc(b: ^Semantic_Builder, ec: ast.Jsx_Expression_Container) {
+	if ec.expression != nil {
 		saved := b.current_reference_flags
 		b.current_reference_flags = {.Read}
-		_visit_expr(b, e)
+		_visit_expr(b, ec.expression)
 		b.current_reference_flags = saved
 	}
-	_leave_node_no_check(b)
 }
 
 // Iterative left-spine traversal for deep `a + b + c...` Binary_Expr chains (prevents stack overflow).

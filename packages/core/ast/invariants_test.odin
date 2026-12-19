@@ -41,20 +41,15 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		Ts_Module_Decl_Name,
 		Ts_Module_Decl_Body,
 		Ts_Module_Ref,
-		Jsx_Element_Name,
 		Jsx_Member_Expression_Object,
-		Jsx_Attribute_Item,
-		Jsx_Attribute_Name,
-		Jsx_Attribute_Value,
-		Jsx_Child,
 	}
-	testing.expect_value(t, len(primary_unions), 33)
+	testing.expect_value(t, len(primary_unions), 28)
 
 	// Build set of all Ast_Node variant typeids for subset closure checking.
 	root_ti := runtime.type_info_base(type_info_of(Ast_Node))
 	root_u, root_ok := root_ti.variant.(^runtime.Type_Info_Union)
 	testing.expect(t, root_ok, "Ast_Node must be a union")
-	testing.expect_value(t, len(root_u.variants), 196)
+	testing.expect_value(t, len(root_u.variants), 187)
 
 	root_variants := make(map[typeid]bool, len(root_u.variants), context.allocator)
 	defer delete(root_variants)
@@ -108,7 +103,7 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Verify all 12 wrapper unions are 24B, align 8, nullable.
+	// Verify all 11 wrapper unions are 24B, align 8, nullable.
 	wrapper_unions := [?]typeid{
 		Property_Key,
 		Argument,
@@ -121,9 +116,8 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		Assign_Target_Maybe_Default,
 		Array_Assign_Target_Elem,
 		Ts_Tuple_Elem,
-		Jsx_Expression,
 	}
-	testing.expect_value(t, len(wrapper_unions), 12)
+	testing.expect_value(t, len(wrapper_unions), 11)
 
 	for tid in wrapper_unions {
 		ti := type_info_of(tid)
@@ -147,7 +141,7 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 @(test)
 test_all_ast_node_headers :: proc(t: ^testing.T) {
 	root_u := runtime.type_info_base(type_info_of(Ast_Node)).variant.(^runtime.Type_Info_Union)
-	testing.expect_value(t, len(root_u.variants), 196)
+	testing.expect_value(t, len(root_u.variants), 187)
 
 	for v in root_u.variants {
 		ptr := runtime.type_info_base(v).variant.(^runtime.Type_Info_Pointer)
@@ -315,10 +309,10 @@ test_zero_dynamic_containers_in_ast_graph :: proc(t: ^testing.T) {
 @(test)
 test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 	fields := reflect.enum_fields_zipped(Ast_Kind)
-	testing.expect_value(t, len(fields), 197) // Invalid (0) + 180 JS/TS + 15 JSX + Host_Expr (224)
+	testing.expect_value(t, len(fields), 188) // Invalid (0) + 180 JS/TS + 6 JSX + Host_Expr (224)
 
 	root_u := runtime.type_info_base(type_info_of(Ast_Node)).variant.(^runtime.Type_Info_Union)
-	testing.expect_value(t, len(root_u.variants), 196)
+	testing.expect_value(t, len(root_u.variants), 187)
 
 	seen: [256]bool
 	active_count := 0
@@ -388,9 +382,9 @@ test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, active_count, 180)
-	testing.expect_value(t, jsx_count, 15)
+	testing.expect_value(t, jsx_count, 6)
 
-	// Verify unused reserved ranges (181..=195, 211..=223, 225..=255) remain completely empty.
+	// Verify unused reserved ranges (181..=195, 202..=223, 225..=255) remain completely empty.
 	for r in int(AST_KIND_FUTURE_MIN) ..= int(AST_KIND_HOST_MAX) {
 		if r == int(Ast_Kind.Host_Expr) || (r >= int(AST_KIND_JSX_MIN) && r <= int(AST_KIND_JSX_ACTIVE_MAX)) {
 			continue
@@ -405,7 +399,7 @@ test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 	host := Host_Expr{span = sp.from_bounds(7, 10), id = syntax.Node_Id(3)}
 	jsx_el := Jsx_Element{span = sp.from_bounds(10, 20), id = syntax.Node_Id(4)}
 	jsx_frag := Jsx_Fragment{span = sp.from_bounds(20, 25), id = syntax.Node_Id(5)}
-	jsx_txt := Jsx_Text{span = sp.from_bounds(25, 30), id = syntax.Node_Id(6)}
+	jsx_sc := Jsx_Spread_Child{span = sp.from_bounds(25, 30), id = syntax.Node_Id(6)}
 	testing.expect_value(t, node_kind(&prog), Ast_Kind.Program)
 	testing.expect_value(t, node_kind(&bin), Ast_Kind.Binary_Expr)
 	testing.expect_value(t, node_kind(&jsdoc), Ast_Kind.Jsdoc_Unknown_Type)
@@ -418,7 +412,7 @@ test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 	testing.expect_value(t, node_kind(&jsx_frag), Ast_Kind.Jsx_Fragment)
 	testing.expect_value(t, expr_span(&jsx_frag), sp.from_bounds(20, 25))
 	testing.expect_value(t, node_kind(expr_to_node(&jsx_frag)), Ast_Kind.Jsx_Fragment)
-	testing.expect_value(t, node_kind(&jsx_txt), Ast_Kind.Jsx_Text)
+	testing.expect_value(t, node_kind(&jsx_sc), Ast_Kind.Jsx_Spread_Child)
 }
 
 // =============================================================================
@@ -1217,4 +1211,118 @@ test_comment_table_lookup :: proc(t: ^testing.T) {
 
 	// Verify explicit allocator discipline doesn't leak via mem.Allocator check.
 	_ = mem.Allocator{}
+}
+
+// =============================================================================
+// 10. Value-Inlined JSX Spans, Traverse In-Place Rewrite & Cursor Lookup
+// =============================================================================
+
+@(test)
+test_jsx_inlined_spans_traverse_and_offset :: proc(t: ^testing.T) {
+	// Construct `<Comp a={x} b="hi">{y}</Comp>` with value-inlined JSX sub-structs.
+	open_comp := Ident_Ref{span = sp.from_bounds(1, 5), id = syntax.Node_Id(3), name = "Comp"}
+	close_comp := Ident_Ref{span = sp.from_bounds(26, 30), id = syntax.Node_Id(4), name = "Comp"}
+	attr_expr := Ident_Ref{span = sp.from_bounds(9, 10), id = syntax.Node_Id(5), name = "x"}
+	child_expr := Ident_Ref{span = sp.from_bounds(20, 21), id = syntax.Node_Id(6), name = "y"}
+	folded_a := Ident_Ref{span = sp.from_bounds(9, 10), id = syntax.Node_Id(7), name = "x2"}
+	folded_c := Ident_Ref{span = sp.from_bounds(20, 21), id = syntax.Node_Id(8), name = "y2"}
+
+	attrs := [2]Jsx_Attribute_Item{
+		Jsx_Attribute{
+			span  = sp.from_bounds(6, 11),
+			name  = Jsx_Identifier{span = sp.from_bounds(6, 7), name = "a"},
+			value = Jsx_Expression_Container{
+				span       = sp.from_bounds(8, 11),
+				inner_span = sp.from_bounds(9, 10),
+				expression = &attr_expr,
+			},
+		},
+		Jsx_Attribute{
+			span  = sp.from_bounds(12, 18),
+			name  = Jsx_Identifier{span = sp.from_bounds(12, 13), name = "b"},
+			value = Jsx_Attr_String{span = sp.from_bounds(14, 18), value = "hi"},
+		},
+	}
+	children := [2]Jsx_Child{
+		Jsx_Expression_Container{
+			span       = sp.from_bounds(19, 22),
+			inner_span = sp.from_bounds(20, 21),
+			expression = &child_expr,
+		},
+		Jsx_Text{span = sp.from_bounds(22, 24), value = "ok"},
+	}
+
+	el := Jsx_Element{
+		span        = sp.from_bounds(0, 31),
+		id          = syntax.Node_Id(2),
+		has_closing = true,
+		opening_element = Jsx_Opening_Element{
+			span       = sp.from_bounds(0, 19),
+			name       = &open_comp,
+			attributes = attrs[:],
+		},
+		closing_element = Jsx_Closing_Element{
+			span = sp.from_bounds(24, 31),
+			name = &close_comp,
+		},
+		children = children[:],
+	}
+	stmt := Expr_Stmt{span = sp.from_bounds(0, 31), id = syntax.Node_Id(1), expression = &el}
+	body := [1]Stmt{&stmt}
+	prog := Program{
+		span          = sp.from_bounds(0, 31),
+		id            = syntax.NODE_ID_ROOT,
+		present_kinds = {.Program, .Expr_Stmt, .Jsx_Element, .Ident_Ref},
+		body          = body[:],
+	}
+
+	// Verify value-inlined JSX span helpers (live + nil + typed-nil).
+	testing.expect_value(t, jsx_element_name_span(Jsx_Identifier{span = sp.from_bounds(1, 4), name = "div"}), sp.from_bounds(1, 4))
+	testing.expect_value(t, jsx_element_name_span(nil), sp.SPAN_NONE)
+	testing.expect_value(t, jsx_element_name_span((^Ident_Ref)(nil)), sp.SPAN_NONE)
+	testing.expect_value(t, jsx_attribute_item_span(attrs[0]), sp.from_bounds(6, 11))
+	testing.expect_value(t, jsx_attribute_item_span((^Jsx_Spread_Attribute)(nil)), sp.SPAN_NONE)
+	testing.expect_value(t, jsx_attribute_name_span(Jsx_Identifier{span = sp.from_bounds(6, 7), name = "a"}), sp.from_bounds(6, 7))
+	testing.expect_value(t, jsx_attribute_value_span(Jsx_Attr_String{span = sp.from_bounds(14, 18), value = "hi"}), sp.from_bounds(14, 18))
+	testing.expect_value(t, jsx_child_span(children[0]), sp.from_bounds(19, 22))
+	testing.expect_value(t, jsx_child_span(children[1]), sp.from_bounds(22, 24))
+
+	// Verify node_at_offset descends through value-inlined opening_element, attributes, children, and closing_element.
+	n_open, ok_open := node_at_offset(&prog, 2, .Inclusive_End)
+	testing.expect(t, ok_open && node_rawptr(n_open) == rawptr(&open_comp))
+	n_attr, ok_attr := node_at_offset(&prog, 9, .Inclusive_End)
+	testing.expect(t, ok_attr && node_rawptr(n_attr) == rawptr(&attr_expr))
+	n_child, ok_child := node_at_offset(&prog, 20, .Inclusive_End)
+	testing.expect(t, ok_child && node_rawptr(n_child) == rawptr(&child_expr))
+	n_close, ok_close := node_at_offset(&prog, 28, .Inclusive_End)
+	testing.expect(t, ok_close && node_rawptr(n_close) == rawptr(&close_comp))
+
+	// Verify traverse_program mutates Expr slots in-place inside value-inlined Jsx_Expression_Containers!
+	Rewrite_Ctx :: struct {
+		repl_x: ^Ident_Ref,
+		repl_y: ^Ident_Ref,
+	}
+	rctx := Rewrite_Ctx{repl_x = &folded_a, repl_y = &folded_c}
+	wctx: Walk_Ctx
+	walk_ctx_init(&wctx, context.allocator, &rctx)
+	defer walk_ctx_destroy(&wctx)
+
+	tv := Traverse_Visitor{
+		leave_expr = proc(c: ^Walk_Ctx, slot: ^Expr) {
+			st := (^Rewrite_Ctx)(c.user_data)
+			if id, ok := slot^.(^Ident_Ref); ok && id != nil {
+				if id.name == "x" {
+					slot^ = st.repl_x
+				} else if id.name == "y" {
+					slot^ = st.repl_y
+				}
+			}
+		},
+	}
+	traverse_program(&prog, &tv, &wctx)
+
+	rewritten_attr := el.opening_element.attributes[0].(Jsx_Attribute).value.(Jsx_Expression_Container)
+	testing.expect_value(t, rewritten_attr.expression.(^Ident_Ref).name, "x2")
+	rewritten_child := el.children[0].(Jsx_Expression_Container)
+	testing.expect_value(t, rewritten_child.expression.(^Ident_Ref).name, "y2")
 }

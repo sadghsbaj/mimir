@@ -97,7 +97,7 @@ set_node_id :: #force_inline proc "contextless" (n: Ast_Node, id: syntax.Node_Id
 }
 
 // 1-based Ast_Node union tag for ^Host_Expr (appended after the 180 contiguous JS/TS variants)
-// and the 15 contiguous JSX/TSX variants (tags 182..=196 -> Ast_Kind 196..=210).
+// and the 6 contiguous JSX/TSX variants (tags 182..=187 -> Ast_Kind 196..=201).
 @(private = "file")
 AST_NODE_TAG_HOST_EXPR :: uintptr(181)
 @(private = "file")
@@ -242,33 +242,83 @@ ts_signature_span :: #force_inline proc "contextless" (s: Ts_Signature) -> sp.Sp
 }
 
 @(require_results)
-jsx_element_name_span :: #force_inline proc "contextless" (n: Jsx_Element_Name) -> sp.Span {
-	return _header_span(_primary_header(n))
-}
-
-@(require_results)
 jsx_member_expr_object_span :: #force_inline proc "contextless" (o: Jsx_Member_Expression_Object) -> sp.Span {
 	return _header_span(_primary_header(o))
 }
 
+// =============================================================================
+// Value-Inlined JSX Union Span Accessors
+// =============================================================================
+
 @(require_results)
-jsx_attribute_item_span :: #force_inline proc "contextless" (a: Jsx_Attribute_Item) -> sp.Span {
-	return _header_span(_primary_header(a))
+jsx_element_name_span :: proc "contextless" (n: Jsx_Element_Name) -> sp.Span {
+	switch v in n {
+	case Jsx_Identifier:
+		return v.span
+	case ^Ident_Ref:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^Jsx_Namespaced_Name:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^Jsx_Member_Expression:
+		return v.span if v != nil else sp.SPAN_NONE
+	case ^This_Expr:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
 }
 
 @(require_results)
-jsx_attribute_name_span :: #force_inline proc "contextless" (n: Jsx_Attribute_Name) -> sp.Span {
-	return _header_span(_primary_header(n))
+jsx_attribute_item_span :: proc "contextless" (a: Jsx_Attribute_Item) -> sp.Span {
+	switch v in a {
+	case Jsx_Attribute:
+		return v.span
+	case ^Jsx_Spread_Attribute:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
 }
 
 @(require_results)
-jsx_attribute_value_span :: #force_inline proc "contextless" (v: Jsx_Attribute_Value) -> sp.Span {
-	return _header_span(_primary_header(v))
+jsx_attribute_name_span :: proc "contextless" (n: Jsx_Attribute_Name) -> sp.Span {
+	switch v in n {
+	case Jsx_Identifier:
+		return v.span
+	case ^Jsx_Namespaced_Name:
+		return v.span if v != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
 }
 
 @(require_results)
-jsx_child_span :: #force_inline proc "contextless" (c: Jsx_Child) -> sp.Span {
-	return _header_span(_primary_header(c))
+jsx_attribute_value_span :: proc "contextless" (v: Jsx_Attribute_Value) -> sp.Span {
+	switch x in v {
+	case Jsx_Attr_String:
+		return x.span
+	case Jsx_Expression_Container:
+		return x.span
+	case ^Jsx_Element:
+		return x.span if x != nil else sp.SPAN_NONE
+	case ^Jsx_Fragment:
+		return x.span if x != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
+}
+
+@(require_results)
+jsx_child_span :: proc "contextless" (c: Jsx_Child) -> sp.Span {
+	switch x in c {
+	case Jsx_Text:
+		return x.span
+	case ^Jsx_Element:
+		return x.span if x != nil else sp.SPAN_NONE
+	case ^Jsx_Fragment:
+		return x.span if x != nil else sp.SPAN_NONE
+	case Jsx_Expression_Container:
+		return x.span
+	case ^Jsx_Spread_Child:
+		return x.span if x != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
 }
 
 // =============================================================================
@@ -404,17 +454,6 @@ ts_tuple_elem_span :: proc "contextless" (e: Ts_Tuple_Elem) -> sp.Span {
 		return v.span if v != nil else sp.SPAN_NONE
 	case Ts_Type:
 		return ts_type_span(v)
-	}
-	return sp.SPAN_NONE
-}
-
-@(require_results)
-jsx_expression_span :: proc "contextless" (e: Jsx_Expression) -> sp.Span {
-	switch v in e {
-	case ^Jsx_Empty_Expression:
-		return v.span if v != nil else sp.SPAN_NONE
-	case Expr:
-		return expr_span(v)
 	}
 	return sp.SPAN_NONE
 }
@@ -1197,33 +1236,15 @@ when MIMIR_SAFE_AST_HEADER {
 			return (^Node_Header)(v)
 		case ^Jsx_Element:
 			return (^Node_Header)(v)
-		case ^Jsx_Opening_Element:
-			return (^Node_Header)(v)
-		case ^Jsx_Closing_Element:
-			return (^Node_Header)(v)
 		case ^Jsx_Fragment:
-			return (^Node_Header)(v)
-		case ^Jsx_Opening_Fragment:
-			return (^Node_Header)(v)
-		case ^Jsx_Closing_Fragment:
-			return (^Node_Header)(v)
-		case ^Jsx_Identifier:
 			return (^Node_Header)(v)
 		case ^Jsx_Namespaced_Name:
 			return (^Node_Header)(v)
 		case ^Jsx_Member_Expression:
 			return (^Node_Header)(v)
-		case ^Jsx_Expression_Container:
-			return (^Node_Header)(v)
-		case ^Jsx_Empty_Expression:
-			return (^Node_Header)(v)
-		case ^Jsx_Attribute:
-			return (^Node_Header)(v)
 		case ^Jsx_Spread_Attribute:
 			return (^Node_Header)(v)
 		case ^Jsx_Spread_Child:
-			return (^Node_Header)(v)
-		case ^Jsx_Text:
 			return (^Node_Header)(v)
 		}
 		return nil
@@ -1599,34 +1620,16 @@ when MIMIR_SAFE_AST_HEADER {
 			return .Host_Expr
 		case ^Jsx_Element:
 			return .Jsx_Element
-		case ^Jsx_Opening_Element:
-			return .Jsx_Opening_Element
-		case ^Jsx_Closing_Element:
-			return .Jsx_Closing_Element
 		case ^Jsx_Fragment:
 			return .Jsx_Fragment
-		case ^Jsx_Opening_Fragment:
-			return .Jsx_Opening_Fragment
-		case ^Jsx_Closing_Fragment:
-			return .Jsx_Closing_Fragment
-		case ^Jsx_Identifier:
-			return .Jsx_Identifier
 		case ^Jsx_Namespaced_Name:
 			return .Jsx_Namespaced_Name
 		case ^Jsx_Member_Expression:
 			return .Jsx_Member_Expression
-		case ^Jsx_Expression_Container:
-			return .Jsx_Expression_Container
-		case ^Jsx_Empty_Expression:
-			return .Jsx_Empty_Expression
-		case ^Jsx_Attribute:
-			return .Jsx_Attribute
 		case ^Jsx_Spread_Attribute:
 			return .Jsx_Spread_Attribute
 		case ^Jsx_Spread_Child:
 			return .Jsx_Spread_Child
-		case ^Jsx_Text:
-			return .Jsx_Text
 		}
 		return .Invalid
 	}

@@ -29,13 +29,13 @@ check_jsx_element :: proc(
 	file_id: binder.File_Id,
 	e: ^ast.Jsx_Element,
 ) -> ct.Type_Id {
-	if e == nil || e.opening_element == nil {
+	if e == nil {
 		return ct.TYPE_ERROR
 	}
-	open := e.opening_element
-	_check_jsx_preconditions(c, file_id, open.span, open.id)
+	open := &e.opening_element
+	_check_jsx_preconditions(c, file_id, open.span, e.id)
 
-	ns_sym := _resolve_jsx_namespace(c, file_id, open.id)
+	ns_sym := _resolve_jsx_namespace(c, file_id, e.id)
 	jsx_elem_t := _get_jsx_type(c, ns_sym, c.atom_jsx_element)
 	ret_elem_t := jsx_elem_t if jsx_elem_t != ct.TYPE_NONE else ct.TYPE_ANY
 
@@ -94,7 +94,7 @@ check_jsx_element :: proc(
 	tag_span := ast.jsx_element_name_span(open.name)
 	tag_t := _check_jsx_tag_expr(c, file_id, open.name)
 	// Also type-check closing tag expression (for non-intrinsic components) to catch broken refs.
-	if e.closing_element != nil && !_is_jsx_intrinsic_name(e.closing_element.name) {
+	if e.has_closing && !_is_jsx_intrinsic_name(e.closing_element.name) {
 		_ = _check_jsx_tag_expr(c, file_id, e.closing_element.name)
 	}
 
@@ -222,7 +222,7 @@ check_jsx_fragment :: proc(
 	if f == nil {
 		return ct.TYPE_ERROR
 	}
-	open_id := f.opening_fragment.id if f.opening_fragment != nil else f.id
+	open_id := f.id
 	_check_jsx_preconditions(c, file_id, f.span, open_id)
 
 	// In classic `.React` mode, setting `jsxFactory` (or `@jsx`) without `jsxFragmentFactory` (or `@jsxFrag`) is an error.
@@ -532,7 +532,7 @@ _get_jsx_element_type_bound :: proc(c: ^Checker, ns_sym: binder.Symbol_Id) -> ct
 @(private = "file", require_results)
 _is_jsx_intrinsic_name :: #force_inline proc "contextless" (name: ast.Jsx_Element_Name) -> bool {
 	#partial switch _ in name {
-	case ^ast.Jsx_Identifier, ^ast.Jsx_Namespaced_Name:
+	case ast.Jsx_Identifier, ^ast.Jsx_Namespaced_Name:
 		return true
 	}
 	return false
@@ -541,19 +541,19 @@ _is_jsx_intrinsic_name :: #force_inline proc "contextless" (name: ast.Jsx_Elemen
 @(private = "file", require_results)
 _jsx_element_name_text :: proc(name: ast.Jsx_Element_Name) -> string {
 	switch n in name {
-	case ^ast.Jsx_Identifier:
-		return n.name if n != nil else ""
+	case ast.Jsx_Identifier:
+		return n.name
 	case ^ast.Ident_Ref:
 		return n.name if n != nil else ""
 	case ^ast.This_Expr:
 		return "this"
 	case ^ast.Jsx_Namespaced_Name:
-		if n != nil && n.namespace != nil && n.name != nil {
+		if n != nil {
 			return n.name.name
 		}
 		return ""
 	case ^ast.Jsx_Member_Expression:
-		if n != nil && n.property != nil {
+		if n != nil {
 			return n.property.name
 		}
 		return ""
@@ -564,13 +564,10 @@ _jsx_element_name_text :: proc(name: ast.Jsx_Element_Name) -> string {
 @(private = "file", require_results)
 _jsx_attr_name_atom :: proc(c: ^Checker, name: ast.Jsx_Attribute_Name) -> (str.Atom, string, bool) {
 	switch n in name {
-	case ^ast.Jsx_Identifier:
-		if n == nil {
-			return str.ATOM_NONE, "", false
-		}
+	case ast.Jsx_Identifier:
 		return intern_str(c, n.name), n.name, true
 	case ^ast.Jsx_Namespaced_Name:
-		if n == nil || n.namespace == nil || n.name == nil {
+		if n == nil {
 			return str.ATOM_NONE, "", false
 		}
 		// Build `ns:name` in checker arena for exact lookup & duplicate detection.
@@ -588,13 +585,10 @@ _jsx_attr_name_atom :: proc(c: ^Checker, name: ast.Jsx_Attribute_Name) -> (str.A
 @(private = "file", require_results)
 _jsx_element_full_tag_name :: proc(c: ^Checker, name: ast.Jsx_Element_Name) -> (str.Atom, string) {
 	switch n in name {
-	case ^ast.Jsx_Identifier:
-		if n == nil {
-			return str.ATOM_NONE, ""
-		}
+	case ast.Jsx_Identifier:
 		return intern_str(c, n.name), n.name
 	case ^ast.Jsx_Namespaced_Name:
-		if n == nil || n.namespace == nil || n.name == nil {
+		if n == nil {
 			return str.ATOM_NONE, ""
 		}
 		joined, err := strings.concatenate({n.namespace.name, ":", n.name.name}, c.heap_alloc)
@@ -661,7 +655,7 @@ _check_jsx_tag_expr :: proc(
 		return check_expr(c, file_id, n)
 	case ^ast.Jsx_Member_Expression:
 		return _check_jsx_member_expr(c, file_id, n)
-	case ^ast.Jsx_Identifier, ^ast.Jsx_Namespaced_Name:
+	case ast.Jsx_Identifier, ^ast.Jsx_Namespaced_Name:
 		return ct.TYPE_ANY
 	}
 	return ct.TYPE_ERROR
@@ -684,9 +678,6 @@ _check_jsx_member_expr :: proc(
 		obj_t = check_expr(c, file_id, obj)
 	case ^ast.Jsx_Member_Expression:
 		obj_t = _check_jsx_member_expr(c, file_id, obj)
-	}
-	if mem.property == nil {
-		return ct.TYPE_ERROR
 	}
 	prop_atom := intern_str(c, mem.property.name)
 	if obj_t == ct.TYPE_ANY || obj_t == ct.TYPE_ERROR {
@@ -877,7 +868,7 @@ _resolve_jsx_component_call :: proc(
 	target_props: ct.Type_Id,
 	ok: bool,
 ) {
-	open := e.opening_element
+	open := &e.opening_element
 	ta_node := open.type_arguments
 
 	if len(sigs) == 1 {
@@ -1171,7 +1162,7 @@ _build_jsx_attributes_type :: proc(
 	contextual_props: ct.Type_Id,
 	skip_context_sensitive: bool,
 ) -> ct.Type_Id {
-	open := e.opening_element
+	open := &e.opening_element
 	fresh_flags := ct.Object_Flags{
 		.Anonymous,
 		.Object_Literal,
@@ -1201,10 +1192,7 @@ _build_jsx_attributes_type :: proc(
 
 	for item in open.attributes {
 		switch ai in item {
-		case ^ast.Jsx_Attribute:
-			if ai == nil {
-				continue
-			}
+		case ast.Jsx_Attribute:
 			key_atom, key_str, key_ok := _jsx_attr_name_atom(c, ai.name)
 			if key_ok && !skip_context_sensitive {
 				is_dup := false
@@ -1273,12 +1261,12 @@ _build_jsx_attributes_type :: proc(
 			fresh_pinfo := ct.Prop_Info{
 				name    = key_atom,
 				type_id = fresh_val_t,
-				decl    = binder.Node_Ref{file = file_id, node = ai.id},
+				decl    = binder.Node_Ref{file = file_id, node = e.id},
 			}
 			reg_pinfo := ct.Prop_Info{
 				name    = key_atom,
 				type_id = reg_val_t,
-				decl    = binder.Node_Ref{file = file_id, node = ai.id},
+				decl    = binder.Node_Ref{file = file_id, node = e.id},
 			}
 			_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), fresh_pinfo, c.store.alloc)
 			_ = ct.object_add_prop(ct.store_object(&c.store, reg_id), reg_pinfo, c.store.alloc)
@@ -1358,7 +1346,7 @@ _build_jsx_attributes_type :: proc(
 _check_jsx_attribute_value :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
-	attr: ^ast.Jsx_Attribute,
+	attr: ast.Jsx_Attribute,
 	prop_ctx: ct.Type_Id,
 	skip_context_sensitive: bool,
 ) -> (
@@ -1371,30 +1359,21 @@ _check_jsx_attribute_value :: proc(
 	}
 
 	switch val in attr.value {
-	case ^ast.String_Literal:
-		if val == nil {
-			return ct.TYPE_STRING, false
-		}
+	case ast.Jsx_Attr_String:
 		raw := string(val.value)
 		atom := intern_str(c, raw)
 		lit, _ := ct.make_string_literal(&c.store, atom, raw)
 		fresh, _ := ct.make_fresh_literal(&c.store, lit)
 		return fresh, false
 
-	case ^ast.Jsx_Expression_Container:
-		if val == nil {
-			return ct.TYPE_ANY, false
-		}
-		switch inner in val.expression {
-		case ^ast.Jsx_Empty_Expression:
+	case ast.Jsx_Expression_Container:
+		if val.expression == nil {
 			return ct.TYPE_ERROR, false
-		case ast.Expr:
-			if skip_context_sensitive && _is_context_sensitive_expr(inner) {
-				return ct.TYPE_NONE, true
-			}
-			return check_expr(c, file_id, inner, prop_ctx), false
 		}
-		return ct.TYPE_ERROR, false
+		if skip_context_sensitive && _is_context_sensitive_expr(val.expression) {
+			return ct.TYPE_NONE, true
+		}
+		return check_expr(c, file_id, val.expression, prop_ctx), false
 
 	case ^ast.Jsx_Element:
 		return check_jsx_element(c, file_id, val), false
@@ -1438,7 +1417,7 @@ _check_jsx_children :: proc(
 		sem_idx += 1
 
 		switch node in ch {
-		case ^ast.Jsx_Text:
+		case ast.Jsx_Text:
 			_, _ = append(&out, ct.TYPE_STRING)
 
 		case ^ast.Jsx_Element:
@@ -1447,12 +1426,12 @@ _check_jsx_children :: proc(
 		case ^ast.Jsx_Fragment:
 			_, _ = append(&out, check_jsx_fragment(c, file_id, node))
 
-		case ^ast.Jsx_Expression_Container:
-			if inner, is_expr := node.expression.(ast.Expr); is_expr {
-				if skip_context_sensitive && _is_context_sensitive_expr(inner) {
+		case ast.Jsx_Expression_Container:
+			if node.expression != nil {
+				if skip_context_sensitive && _is_context_sensitive_expr(node.expression) {
 					continue
 				}
-				_, _ = append(&out, check_expr(c, file_id, inner, child_ctx))
+				_, _ = append(&out, check_expr(c, file_id, node.expression, child_ctx))
 			}
 
 		case ^ast.Jsx_Spread_Child:
@@ -1488,14 +1467,10 @@ _check_jsx_children :: proc(
 @(private = "file", require_results)
 _is_semantic_jsx_child :: #force_inline proc "contextless" (ch: ast.Jsx_Child) -> bool {
 	switch c in ch {
-	case ^ast.Jsx_Text:
-		return c != nil && !c.contains_only_trivia_whitespaces
-	case ^ast.Jsx_Expression_Container:
-		if c == nil {
-			return false
-		}
-		_, is_empty := c.expression.(^ast.Jsx_Empty_Expression)
-		return !is_empty
+	case ast.Jsx_Text:
+		return !c.contains_only_trivia_whitespaces
+	case ast.Jsx_Expression_Container:
+		return c.expression != nil
 	case ^ast.Jsx_Element:
 		return c != nil
 	case ^ast.Jsx_Fragment:
@@ -1568,21 +1543,16 @@ _contextual_expects_tuple :: proc(c: ^Checker, ctx: ct.Type_Id) -> bool {
 // Clear cached node types inside a JSX element's attributes and children between speculative passes.
 @(private = "file")
 _invalidate_jsx_element_caches :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Jsx_Element) {
-	if e == nil || e.opening_element == nil {
+	if e == nil {
 		return
 	}
 	for item in e.opening_element.attributes {
 		switch ai in item {
-		case ^ast.Jsx_Attribute:
-			if ai == nil {
-				continue
-			}
+		case ast.Jsx_Attribute:
 			#partial switch val in ai.value {
-			case ^ast.Jsx_Expression_Container:
-				if val != nil {
-					if expr, ok := val.expression.(ast.Expr); ok {
-						_invalidate_expr_node_cache(c, file_id, expr)
-					}
+			case ast.Jsx_Expression_Container:
+				if val.expression != nil {
+					_invalidate_expr_node_cache(c, file_id, val.expression)
 				}
 			case ^ast.Jsx_Element:
 				_invalidate_expr_node_cache(c, file_id, val)
@@ -1597,11 +1567,9 @@ _invalidate_jsx_element_caches :: proc(c: ^Checker, file_id: binder.File_Id, e: 
 	}
 	for ch in e.children {
 		#partial switch node in ch {
-		case ^ast.Jsx_Expression_Container:
-			if node != nil {
-				if expr, ok := node.expression.(ast.Expr); ok {
-					_invalidate_expr_node_cache(c, file_id, expr)
-				}
+		case ast.Jsx_Expression_Container:
+			if node.expression != nil {
+				_invalidate_expr_node_cache(c, file_id, node.expression)
 			}
 		case ^ast.Jsx_Spread_Child:
 			if node != nil {

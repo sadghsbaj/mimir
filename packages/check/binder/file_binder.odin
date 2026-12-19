@@ -2840,7 +2840,7 @@ _bind_logical_assign_branches :: proc(
 }
 
 // =============================================================================
-// JSX / TSX Binding (Records all 15 JSX nodes + flows into expressions & children)
+// JSX / TSX Binding (Records all 6 concrete JSX nodes + flows into expressions & children)
 // =============================================================================
 
 @(private = "file")
@@ -2850,54 +2850,37 @@ _bind_jsx_element :: proc(b: ^File_Binder, e: ^ast.Jsx_Element, parent_id: synta
 	}
 	_record_node(b, e.id, e, parent_id)
 	_set_node_flow(b, e.id, b.fb.current_flow)
-	if e.opening_element != nil {
-		open := e.opening_element
-		_record_node(b, open.id, open, e.id)
-		_bind_jsx_element_name(b, open.name, open.id)
-		_bind_type_arg_instantiation(b, open.type_arguments, open.id)
-		for attr_item in open.attributes {
-			switch ai in attr_item {
-			case ^ast.Jsx_Attribute:
-				if ai == nil {
-					continue
-				}
-				_record_node(b, ai.id, ai, open.id)
-				switch nm in ai.name {
-				case ^ast.Jsx_Identifier:
-					if nm != nil {
-						_record_node(b, nm.id, nm, ai.id)
-					}
-				case ^ast.Jsx_Namespaced_Name:
-					_bind_jsx_namespaced_name(b, nm, ai.id)
-				}
-				switch val in ai.value {
-				case ^ast.String_Literal:
-					if val != nil {
-						_record_node(b, val.id, val, ai.id)
-					}
-				case ^ast.Jsx_Expression_Container:
-					_bind_jsx_expression_container(b, val, ai.id)
-				case ^ast.Jsx_Element:
-					_bind_jsx_element(b, val, ai.id)
-				case ^ast.Jsx_Fragment:
-					_bind_jsx_fragment(b, val, ai.id)
-				}
-			case ^ast.Jsx_Spread_Attribute:
-				if ai == nil {
-					continue
-				}
-				_record_node(b, ai.id, ai, open.id)
-				_bind_expr(b, ai.argument, ai.id)
+	open := &e.opening_element
+	_bind_jsx_element_name(b, open.name, e.id)
+	_bind_type_arg_instantiation(b, open.type_arguments, e.id)
+	for attr_item in open.attributes {
+		switch ai in attr_item {
+		case ast.Jsx_Attribute:
+			if ns, ok := ai.name.(^ast.Jsx_Namespaced_Name); ok {
+				_bind_jsx_namespaced_name(b, ns, e.id)
 			}
+			switch val in ai.value {
+			case ast.Jsx_Attr_String:
+			case ast.Jsx_Expression_Container:
+				_bind_jsx_expression_container(b, val, e.id)
+			case ^ast.Jsx_Element:
+				_bind_jsx_element(b, val, e.id)
+			case ^ast.Jsx_Fragment:
+				_bind_jsx_fragment(b, val, e.id)
+			}
+		case ^ast.Jsx_Spread_Attribute:
+			if ai == nil {
+				continue
+			}
+			_record_node(b, ai.id, ai, e.id)
+			_bind_expr(b, ai.argument, ai.id)
 		}
 	}
 	for ch in e.children {
 		_bind_jsx_child(b, ch, e.id)
 	}
-	if e.closing_element != nil {
-		close := e.closing_element
-		_record_node(b, close.id, close, e.id)
-		_bind_jsx_element_name(b, close.name, close.id)
+	if e.has_closing {
+		_bind_jsx_element_name(b, e.closing_element.name, e.id)
 	}
 }
 
@@ -2908,24 +2891,15 @@ _bind_jsx_fragment :: proc(b: ^File_Binder, f: ^ast.Jsx_Fragment, parent_id: syn
 	}
 	_record_node(b, f.id, f, parent_id)
 	_set_node_flow(b, f.id, b.fb.current_flow)
-	if f.opening_fragment != nil {
-		_record_node(b, f.opening_fragment.id, f.opening_fragment, f.id)
-	}
 	for ch in f.children {
 		_bind_jsx_child(b, ch, f.id)
-	}
-	if f.closing_fragment != nil {
-		_record_node(b, f.closing_fragment.id, f.closing_fragment, f.id)
 	}
 }
 
 @(private = "file")
 _bind_jsx_element_name :: proc(b: ^File_Binder, name: ast.Jsx_Element_Name, parent_id: syntax.Node_Id) {
 	switch n in name {
-	case ^ast.Jsx_Identifier:
-		if n != nil {
-			_record_node(b, n.id, n, parent_id)
-		}
+	case ast.Jsx_Identifier:
 	case ^ast.Ident_Ref:
 		if n != nil {
 			_record_node(b, n.id, n, parent_id)
@@ -2949,12 +2923,6 @@ _bind_jsx_namespaced_name :: proc(b: ^File_Binder, ns: ^ast.Jsx_Namespaced_Name,
 		return
 	}
 	_record_node(b, ns.id, ns, parent_id)
-	if ns.namespace != nil {
-		_record_node(b, ns.namespace.id, ns.namespace, ns.id)
-	}
-	if ns.name != nil {
-		_record_node(b, ns.name.id, ns.name, ns.id)
-	}
 }
 
 @(private = "file")
@@ -2977,24 +2945,18 @@ _bind_jsx_member_expression :: proc(b: ^File_Binder, mem: ^ast.Jsx_Member_Expres
 			_set_node_flow(b, obj.id, b.fb.current_flow)
 		}
 	}
-	if mem.property != nil {
-		_record_node(b, mem.property.id, mem.property, mem.id)
-	}
 	_set_node_flow(b, mem.id, b.fb.current_flow)
 }
 
 @(private = "file")
 _bind_jsx_child :: proc(b: ^File_Binder, child: ast.Jsx_Child, parent_id: syntax.Node_Id) {
 	switch c in child {
-	case ^ast.Jsx_Text:
-		if c != nil {
-			_record_node(b, c.id, c, parent_id)
-		}
+	case ast.Jsx_Text:
 	case ^ast.Jsx_Element:
 		_bind_jsx_element(b, c, parent_id)
 	case ^ast.Jsx_Fragment:
 		_bind_jsx_fragment(b, c, parent_id)
-	case ^ast.Jsx_Expression_Container:
+	case ast.Jsx_Expression_Container:
 		_bind_jsx_expression_container(b, c, parent_id)
 	case ^ast.Jsx_Spread_Child:
 		if c != nil {
@@ -3005,18 +2967,9 @@ _bind_jsx_child :: proc(b: ^File_Binder, child: ast.Jsx_Child, parent_id: syntax
 }
 
 @(private = "file")
-_bind_jsx_expression_container :: proc(b: ^File_Binder, ec: ^ast.Jsx_Expression_Container, parent_id: syntax.Node_Id) {
-	if ec == nil {
-		return
-	}
-	_record_node(b, ec.id, ec, parent_id)
-	switch e in ec.expression {
-	case ^ast.Jsx_Empty_Expression:
-		if e != nil {
-			_record_node(b, e.id, e, ec.id)
-		}
-	case ast.Expr:
-		_bind_expr(b, e, ec.id)
+_bind_jsx_expression_container :: proc(b: ^File_Binder, ec: ast.Jsx_Expression_Container, parent_id: syntax.Node_Id) {
+	if ec.expression != nil {
+		_bind_expr(b, ec.expression, parent_id)
 	}
 }
 

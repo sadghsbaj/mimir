@@ -1628,7 +1628,7 @@ obj.default;
 		testing.expect_value(t, el0.opening_element.self_closing, true)
 		testing.expect(t, el0.opening_element.type_arguments == nil, "el0 type_arguments must be nil")
 		testing.expect_value(t, len(el0.opening_element.attributes), 0)
-		testing.expect(t, el0.closing_element == nil, "el0 closing_element must be nil")
+		testing.expect(t, !el0.has_closing, "el0 has_closing must be false")
 		testing.expect_value(t, len(el0.children), 0)
 
 		// Verify Jsx_Element (6 attrs -> Small_Buf spill, Jsx_Attribute with/without value, Jsx_Text, empty child element)
@@ -1636,11 +1636,11 @@ obj.default;
 		el1 := vd14.declarations[0].init.(^ast.Jsx_Element)
 		testing.expect_value(t, el1.opening_element.self_closing, false)
 		testing.expect_value(t, len(el1.opening_element.attributes), 6)
-		testing.expect(t, el1.closing_element != nil, "el1 closing_element must be non-nil")
-		disabled_attr := el1.opening_element.attributes[2].(^ast.Jsx_Attribute)
+		testing.expect(t, el1.has_closing, "el1 has_closing must be true")
+		disabled_attr := el1.opening_element.attributes[2].(ast.Jsx_Attribute)
 		testing.expect(t, disabled_attr.value == nil, "boolean shorthand attr value must be nil")
 		span_el := el1.children[0].(^ast.Jsx_Element)
-		hi_txt := span_el.children[0].(^ast.Jsx_Text)
+		hi_txt := span_el.children[0].(ast.Jsx_Text)
 		testing.expect_value(t, hi_txt.contains_only_trivia_whitespaces, false)
 		testing.expect_value(t, hi_txt.value, "hi")
 		empty_div := el1.children[1].(^ast.Jsx_Element)
@@ -1651,7 +1651,7 @@ obj.default;
 		el3 := vd16.declarations[0].init.(^ast.Jsx_Element)
 		_, open_is_this := el3.opening_element.name.(^ast.This_Expr)
 		_, close_is_this := el3.closing_element.name.(^ast.This_Expr)
-		testing.expect(t, open_is_this && close_is_this, "expected This_Expr on both <this> and </this>")
+		testing.expect(t, open_is_this && el3.has_closing && close_is_this, "expected This_Expr on both <this> and </this>")
 
 		// Verify Expr_Stmt at body[17]
 		es := res.program.body[17].(^ast.Expr_Stmt)

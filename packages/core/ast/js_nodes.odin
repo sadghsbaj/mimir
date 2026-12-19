@@ -1357,22 +1357,13 @@ Ast_Node :: union {
 	^Jsdoc_Unknown_Type,
 	// 224 (union tag 181): Host Format Extensions
 	^Host_Expr,
-	// 196..=210 (union tags 182..=196): JSX / TSX Nodes
+	// 196..=201 (union tags 182..=187): JSX / TSX Nodes
 	^Jsx_Element,
-	^Jsx_Opening_Element,
-	^Jsx_Closing_Element,
 	^Jsx_Fragment,
-	^Jsx_Opening_Fragment,
-	^Jsx_Closing_Fragment,
-	^Jsx_Identifier,
 	^Jsx_Namespaced_Name,
 	^Jsx_Member_Expression,
-	^Jsx_Expression_Container,
-	^Jsx_Empty_Expression,
-	^Jsx_Attribute,
 	^Jsx_Spread_Attribute,
 	^Jsx_Spread_Child,
-	^Jsx_Text,
 }
 
 // Primary expression union (46 variants).
