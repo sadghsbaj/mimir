@@ -2853,6 +2853,14 @@ _bind_expr :: proc(b: ^File_Binder, expr: ast.Expr, parent_id: syntax.Node_Id) {
 		if e != nil {
 			_record_node(b, e.id, e, parent_id)
 		}
+	case ^ast.Jsx_Element:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+		}
+	case ^ast.Jsx_Fragment:
+		if e != nil {
+			_record_node(b, e.id, e, parent_id)
+		}
 	case ^ast.Boolean_Literal:
 		if e != nil {
 			_record_node(b, e.id, e, parent_id)

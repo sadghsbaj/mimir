@@ -889,6 +889,11 @@ _finish_fresh_token_on_new_line :: #force_inline proc(
 	return tok
 }
 
+@(private, require_results)
+_finish_next_push :: #force_inline proc(l: ^Lexer, kind: Token_Kind) -> Token {
+	return _finish_next_inner(l, kind, .Push)
+}
+
 @(private = "file", require_results)
 _finish_next_inner :: proc(l: ^Lexer, kind: Token_Kind, mode: Finish_Mode) -> Token {
 	pending := l.pending
@@ -914,7 +919,7 @@ _finish_next_inner :: proc(l: ^Lexer, kind: Token_Kind, mode: Finish_Mode) -> To
 	return tok
 }
 
-@(private = "file")
+@(private)
 _update_host_brace_depth :: #force_inline proc "contextless" (l: ^Lexer, kind: Token_Kind) {
 	if kind == .L_Curly {
 		l.host_brace_depth += 1
@@ -923,7 +928,7 @@ _update_host_brace_depth :: #force_inline proc "contextless" (l: ^Lexer, kind: T
 	}
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 _is_host_stop_at :: proc "contextless" (l: ^Lexer, pos: u32) -> bool {
 	bytes := l.bytes
 	n := u32(len(bytes))
@@ -1138,7 +1143,7 @@ _scan_ws_and_newlines_simd :: #force_no_inline proc "contextless" (raw: [^]u8, s
 
 // --- 12-entry Single-Byte Token LUT ---
 
-@(private = "file", rodata, align = 64)
+@(private, rodata, align = 64)
 SINGLE_BYTE_TOKENS := [256]Token_Kind{
 	'(' = .L_Paren,
 	')' = .R_Paren,
@@ -1156,13 +1161,13 @@ SINGLE_BYTE_TOKENS := [256]Token_Kind{
 
 // --- 256-entry Byte Handler & Token Handler jump tables ---
 
-@(private = "file")
+@(private)
 Byte_Handler :: #type proc(l: ^Lexer) -> Token_Kind
 
 @(private = "file")
 Token_Handler :: #type proc(l: ^Lexer, pos: u32) -> Token
 
-@(private = "file", rodata)
+@(private, rodata)
 BYTE_HANDLERS := [256]Byte_Handler{
 	// 0x00..0x0F
 	_bh_err, _bh_err, _bh_err, _bh_err, _bh_err, _bh_err, _bh_err, _bh_err,

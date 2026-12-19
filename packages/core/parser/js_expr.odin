@@ -79,14 +79,42 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 		}
 	}
 
-	// TypeScript generic arrow function `<T>(...) => ...` (takes precedence over `<T>expr` type assertion).
-	if intrinsics.unlikely(at(p, .L_Angle)) && is_ts(p) {
-		nse_start, nse_end, has_nse := peek_no_side_effects_comment(p)
-		if arrow, ok := try_parse_generic_arrow_function(p, start, false, has_nse); ok {
-			if intrinsics.unlikely(has_nse) {
-				lexer.trivia_mark_no_side_effects_comments_applied(&p.lex.trivia, nse_start, nse_end)
+	// JSX/TSX element, fragment, or TypeScript generic arrow function at `<`.
+	if intrinsics.unlikely(at(p, .L_Angle)) {
+		if is_jsx(p) {
+			if is_ts(p) {
+				nse_start, nse_end, has_nse := peek_no_side_effects_comment(p)
+				expr, is_arrow := parse_jsx_expression_or_generic_arrow_function(p, start, has_nse, nse_start, nse_end)
+				if is_arrow {
+					return expr
+				}
+				lhs := parse_binary_expression_rest(p, expr, start, false, .Lowest)
+				k := cur_kind(p)
+				if k != .Arrow && k != .Question && !lexer.kind_is_assignment_op(k) {
+					return lhs
+				}
+				return parse_assignment_after_binary(p, lhs, start, false)
 			}
-			return arrow
+			// Pure JSX (non-TS): `<` starts a JSX PrimaryExpression operand (allows member/call suffixes).
+			lhs := parse_jsx_operand(p)
+			lhs = parse_update_expression_postfix(p, lhs, start)
+			lhs = parse_binary_expression_rest(p, lhs, start, false, .Lowest)
+			k := cur_kind(p)
+			if k != .Arrow && k != .Question && !lexer.kind_is_assignment_op(k) {
+				return lhs
+			}
+			return parse_assignment_after_binary(p, lhs, start, false)
+		}
+
+		// TypeScript generic arrow function `<T>(...) => ...` (takes precedence over `<T>expr` type assertion).
+		if is_ts(p) {
+			nse_start, nse_end, has_nse := peek_no_side_effects_comment(p)
+			if arrow, ok := try_parse_generic_arrow_function(p, start, false, has_nse); ok {
+				if intrinsics.unlikely(has_nse) {
+					lexer.trivia_mark_no_side_effects_comments_applied(&p.lex.trivia, nse_start, nse_end)
+				}
+				return arrow
+			}
 		}
 	}
 
@@ -505,12 +533,26 @@ parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 	start := cur_start(p)
 	k := cur_kind(p)
 
-	if intrinsics.unlikely(k == .L_Angle) && is_ts(p) && !is_jsx(p) && p.opts.host_primary_expr_hook == nil {
-		if !enter_depth(p) {
-			return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+	if intrinsics.unlikely(k == .L_Angle) && !is_jsx(p) && p.opts.host_primary_expr_hook == nil {
+		if is_ts(p) {
+			if !enter_depth(p) {
+				return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+			}
+			defer exit_depth(p)
+			return parse_ts_type_assertion(p)
 		}
-		defer exit_depth(p)
-		return parse_ts_type_assertion(p)
+		tok_span := lexer.token_span(p.cur_tok)
+		idx := _fail_or_error(
+			p,
+			diag.Diagnostic{
+				span     = tok_span,
+				code     = diag.DIAG_P_JSX_IN_NON_JSX,
+				severity = .Error,
+				tag      = "jsx_in_non_jsx",
+				hint     = "enable_jsx_dialect",
+			},
+		)
+		return make_invalid_expr(p, tok_span, idx)
 	}
 
 	if un_op, is_un := token_to_unary_op(k); is_un {
@@ -573,6 +615,9 @@ parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 
 @(require_results)
 parse_update_expression :: #force_inline proc(p: ^Parser) -> ast.Expr {
+	if intrinsics.unlikely(at(p, .L_Angle)) && is_jsx(p) {
+		return parse_jsx_operand(p)
+	}
 	start := cur_start(p)
 	lhs := parse_lhs_expression_or_higher(p)
 	return parse_update_expression_postfix(p, lhs, start)
@@ -1138,6 +1183,9 @@ parse_primary_expression :: proc(p: ^Parser) -> ast.Expr {
 		}
 
 	case .L_Angle:
+		if is_jsx(p) && !is_ts(p) {
+			return parse_jsx_expression(p)
+		}
 		if p.opts.host_primary_expr_hook != nil {
 			host_lt_offset := lexer.token_span(tok).start
 			end_off, payload, ok := p.opts.host_primary_expr_hook(

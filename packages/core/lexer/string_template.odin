@@ -1366,7 +1366,7 @@ _template_inner_raw :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) 
 	#no_bounds_check return string(l.bytes[local_start + lead:local_end - trail])
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 _find_byte_simd :: proc "contextless" (bytes: []u8, target: u8) -> int #no_bounds_check {
 	n := len(bytes)
 	i := 0

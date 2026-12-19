@@ -13,7 +13,7 @@ package ast
 #assert(size_of(Node_Comment_Entry) == 32 && align_of(Node_Comment_Entry) == 8)
 #assert(size_of(Comment_Table) == 32 && align_of(Comment_Table) == 8)
 
-// --- All 27 Primary 16B All-Pointer Unions ---
+// --- All 33 Primary 16B All-Pointer Unions ---
 #assert(size_of(Ast_Node) == 16 && align_of(Ast_Node) == 8)
 #assert(size_of(Expr) == 16 && align_of(Expr) == 8)
 #assert(size_of(Stmt) == 16 && align_of(Stmt) == 8)
@@ -41,8 +41,14 @@ package ast
 #assert(size_of(Ts_Module_Decl_Name) == 16 && align_of(Ts_Module_Decl_Name) == 8)
 #assert(size_of(Ts_Module_Decl_Body) == 16 && align_of(Ts_Module_Decl_Body) == 8)
 #assert(size_of(Ts_Module_Ref) == 16 && align_of(Ts_Module_Ref) == 8)
+#assert(size_of(Jsx_Element_Name) == 16 && align_of(Jsx_Element_Name) == 8)
+#assert(size_of(Jsx_Member_Expression_Object) == 16 && align_of(Jsx_Member_Expression_Object) == 8)
+#assert(size_of(Jsx_Attribute_Item) == 16 && align_of(Jsx_Attribute_Item) == 8)
+#assert(size_of(Jsx_Attribute_Name) == 16 && align_of(Jsx_Attribute_Name) == 8)
+#assert(size_of(Jsx_Attribute_Value) == 16 && align_of(Jsx_Attribute_Value) == 8)
+#assert(size_of(Jsx_Child) == 16 && align_of(Jsx_Child) == 8)
 
-// --- All 11 Wrapper 24B Unions ---
+// --- All 12 Wrapper 24B Unions ---
 #assert(size_of(Property_Key) == 24 && align_of(Property_Key) == 8)
 #assert(size_of(Argument) == 24 && align_of(Argument) == 8)
 #assert(size_of(Array_Elem) == 24 && align_of(Array_Elem) == 8)
@@ -54,6 +60,7 @@ package ast
 #assert(size_of(Assign_Target_Maybe_Default) == 24 && align_of(Assign_Target_Maybe_Default) == 8)
 #assert(size_of(Array_Assign_Target_Elem) == 24 && align_of(Array_Assign_Target_Elem) == 8)
 #assert(size_of(Ts_Tuple_Elem) == 24 && align_of(Ts_Tuple_Elem) == 8)
+#assert(size_of(Jsx_Expression) == 24 && align_of(Jsx_Expression) == 8)
 
 // --- Hot Concrete Node Size Budgets ---
 #assert(size_of(Ident_Ref) == 32)
@@ -73,3 +80,20 @@ package ast
 #assert(size_of(Call_Expr) <= 72)
 #assert(size_of(Property_Definition) == 80 && offset_of(Property_Definition, decorators) == 16)
 #assert(size_of(Accessor_Property) == 80 && offset_of(Accessor_Property, decorators) == 16)
+
+// --- All 15 JSX Concrete Node Layouts ---
+#assert(size_of(Jsx_Element) == 48 && align_of(Jsx_Element) == 8)
+#assert(size_of(Jsx_Opening_Element) == 56 && align_of(Jsx_Opening_Element) == 8)
+#assert(size_of(Jsx_Closing_Element) == 32 && align_of(Jsx_Closing_Element) == 8)
+#assert(size_of(Jsx_Fragment) == 48 && align_of(Jsx_Fragment) == 8)
+#assert(size_of(Jsx_Opening_Fragment) == 16 && align_of(Jsx_Opening_Fragment) == 8)
+#assert(size_of(Jsx_Closing_Fragment) == 16 && align_of(Jsx_Closing_Fragment) == 8)
+#assert(size_of(Jsx_Identifier) == 32 && align_of(Jsx_Identifier) == 8)
+#assert(size_of(Jsx_Namespaced_Name) == 32 && align_of(Jsx_Namespaced_Name) == 8)
+#assert(size_of(Jsx_Member_Expression) == 40 && align_of(Jsx_Member_Expression) == 8)
+#assert(size_of(Jsx_Expression_Container) == 40 && align_of(Jsx_Expression_Container) == 8)
+#assert(size_of(Jsx_Empty_Expression) == 16 && align_of(Jsx_Empty_Expression) == 8)
+#assert(size_of(Jsx_Attribute) == 48 && align_of(Jsx_Attribute) == 8)
+#assert(size_of(Jsx_Spread_Attribute) == 32 && align_of(Jsx_Spread_Attribute) == 8)
+#assert(size_of(Jsx_Spread_Child) == 32 && align_of(Jsx_Spread_Child) == 8)
+#assert(size_of(Jsx_Text) == 48 && align_of(Jsx_Text) == 8)

@@ -2659,5 +2659,185 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 	case ^ast.Jsdoc_Non_Nullable_Type:
 		_visit_ts_type(w, frame, n.type_annotation)
 	case ^ast.Jsdoc_Unknown_Type:
+
+	// --- 196..=210: JSX / TSX Nodes ---
+	case ^ast.Jsx_Element:
+		if n.opening_element != nil {
+			_visit_child(w, frame, n.opening_element)
+		}
+		for ch in n.children {
+			if frame.cursor == frame.end {
+				return
+			}
+			_visit_jsx_child_comment(w, frame, ch)
+		}
+		if n.closing_element != nil {
+			_visit_child(w, frame, n.closing_element)
+		}
+	case ^ast.Jsx_Opening_Element:
+		_visit_jsx_element_name_comment(w, frame, n.name)
+		if n.type_arguments != nil {
+			_visit_child(w, frame, n.type_arguments)
+		}
+		for attr in n.attributes {
+			if frame.cursor == frame.end {
+				return
+			}
+			_visit_jsx_attr_item_comment(w, frame, attr)
+		}
+	case ^ast.Jsx_Closing_Element:
+		_visit_jsx_element_name_comment(w, frame, n.name)
+	case ^ast.Jsx_Fragment:
+		if n.opening_fragment != nil {
+			_visit_child(w, frame, n.opening_fragment)
+		}
+		for ch in n.children {
+			if frame.cursor == frame.end {
+				return
+			}
+			_visit_jsx_child_comment(w, frame, ch)
+		}
+		if n.closing_fragment != nil {
+			_visit_child(w, frame, n.closing_fragment)
+		}
+	case ^ast.Jsx_Opening_Fragment, ^ast.Jsx_Closing_Fragment, ^ast.Jsx_Identifier, ^ast.Jsx_Empty_Expression, ^ast.Jsx_Text:
+	case ^ast.Jsx_Namespaced_Name:
+		if n.namespace != nil {
+			_visit_child(w, frame, n.namespace)
+		}
+		if n.name != nil {
+			_visit_child(w, frame, n.name)
+		}
+	case ^ast.Jsx_Member_Expression:
+		_visit_jsx_member_obj_comment(w, frame, n.object)
+		if n.property != nil {
+			_visit_child(w, frame, n.property)
+		}
+	case ^ast.Jsx_Expression_Container:
+		switch e in n.expression {
+		case ^ast.Jsx_Empty_Expression:
+			if e != nil {
+				_visit_child(w, frame, e)
+			}
+		case ast.Expr:
+			_visit_expr(w, frame, e)
+		}
+	case ^ast.Jsx_Attribute:
+		switch nm in n.name {
+		case ^ast.Jsx_Identifier:
+			if nm != nil {
+				_visit_child(w, frame, nm)
+			}
+		case ^ast.Jsx_Namespaced_Name:
+			if nm != nil {
+				_visit_child(w, frame, nm)
+			}
+		}
+		switch val in n.value {
+		case ^ast.String_Literal:
+			if val != nil {
+				_visit_child(w, frame, val)
+			}
+		case ^ast.Jsx_Expression_Container:
+			if val != nil {
+				_visit_child(w, frame, val)
+			}
+		case ^ast.Jsx_Element:
+			if val != nil {
+				_visit_child(w, frame, val)
+			}
+		case ^ast.Jsx_Fragment:
+			if val != nil {
+				_visit_child(w, frame, val)
+			}
+		}
+	case ^ast.Jsx_Spread_Attribute:
+		_visit_expr(w, frame, n.argument)
+	case ^ast.Jsx_Spread_Child:
+		_visit_expr(w, frame, n.expression)
+	}
+}
+
+@(private = "file")
+_visit_jsx_element_name_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, name: ast.Jsx_Element_Name) {
+	switch x in name {
+	case ^ast.Jsx_Identifier:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	case ^ast.Ident_Ref:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	case ^ast.Jsx_Namespaced_Name:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	case ^ast.Jsx_Member_Expression:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	case ^ast.This_Expr:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	}
+}
+
+@(private = "file")
+_visit_jsx_member_obj_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, obj: ast.Jsx_Member_Expression_Object) {
+	switch x in obj {
+	case ^ast.Ident_Ref:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	case ^ast.Jsx_Member_Expression:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	case ^ast.This_Expr:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	}
+}
+
+@(private = "file")
+_visit_jsx_attr_item_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, item: ast.Jsx_Attribute_Item) {
+	switch x in item {
+	case ^ast.Jsx_Attribute:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	case ^ast.Jsx_Spread_Attribute:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	}
+}
+
+@(private = "file")
+_visit_jsx_child_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, ch: ast.Jsx_Child) {
+	switch x in ch {
+	case ^ast.Jsx_Text:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	case ^ast.Jsx_Element:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	case ^ast.Jsx_Fragment:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	case ^ast.Jsx_Expression_Container:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
+	case ^ast.Jsx_Spread_Child:
+		if x != nil {
+			_visit_child(w, frame, x)
+		}
 	}
 }

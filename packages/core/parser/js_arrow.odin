@@ -218,6 +218,47 @@ try_parse_generic_arrow_function :: #force_no_inline proc(
 	return parse_arrow_function_rest_ts(p, start, type_params, params, return_type, is_async, pure), true
 }
 
+// Parse a generic arrow function `<T, ...>(...)[: R] => body` once committed (TSX disambiguation).
+// Emits syntax errors directly without rewinding to JSX if parameters or `=>` are malformed.
+@(require_results)
+parse_committed_generic_arrow_function :: #force_no_inline proc(
+	p: ^Parser,
+	start: u32,
+	is_async: bool,
+	pure := false,
+) -> ast.Expr {
+	type_params, _ := parse_ts_type_parameters_with_trailing_comma(p, false, true)
+	if has_fatal_error(p) {
+		return make_invalid_expr(p, end_span(p, start), last_diag_idx(p))
+	}
+
+	param_add := Context{.In}
+	param_rem := Context{.Yield, .Decorator, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type, .Disallow_As_Expr}
+	if is_async {
+		param_add += {.Await, .Disallow_Await_Expr}
+	} else {
+		param_rem += {.Await, .Disallow_Await_Expr}
+	}
+	prev_ctx := ctx_with(p, param_add, param_rem)
+	this_param, params := parse_formal_parameters_with_this(p, .Arrow_Formal, false)
+	ctx_restore(p, prev_ctx)
+
+	if has_fatal_error(p) {
+		return make_invalid_expr(p, end_span(p, start), last_diag_idx(p))
+	}
+
+	return_type: ^ast.Ts_Type_Annotation
+	if at(p, .Colon) {
+		return_type = parse_ts_return_type_annotation(p)
+	}
+
+	if this_param != nil {
+		_ = error_at(p, diag.DIAG_T_INVALID_THIS_PARAM, this_param.span, "arrow_function_this_param")
+	}
+
+	return parse_arrow_function_rest_ts(p, start, type_params, params, return_type, is_async, pure)
+}
+
 // Speculatively parse a parenthesized TypeScript typed arrow function `(a: T, b?: U)[: R] => body`
 // or `async (a: T)[: R] => body`, memoizing failures in `not_parenthesized_arrow`.
 @(require_results)

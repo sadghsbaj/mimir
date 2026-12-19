@@ -743,6 +743,10 @@ _ast_node_as_expr :: proc "contextless" (n: ast.Ast_Node) -> (ast.Expr, bool) {
 		return v, true
 	case ^ast.Host_Expr:
 		return v, true
+	case ^ast.Jsx_Element:
+		return v, true
+	case ^ast.Jsx_Fragment:
+		return v, true
 	case ^ast.Boolean_Literal:
 		return v, true
 	case ^ast.Null_Literal:

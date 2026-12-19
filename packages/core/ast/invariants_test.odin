@@ -41,14 +41,20 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		Ts_Module_Decl_Name,
 		Ts_Module_Decl_Body,
 		Ts_Module_Ref,
+		Jsx_Element_Name,
+		Jsx_Member_Expression_Object,
+		Jsx_Attribute_Item,
+		Jsx_Attribute_Name,
+		Jsx_Attribute_Value,
+		Jsx_Child,
 	}
-	testing.expect_value(t, len(primary_unions), 27)
+	testing.expect_value(t, len(primary_unions), 33)
 
 	// Build set of all Ast_Node variant typeids for subset closure checking.
 	root_ti := runtime.type_info_base(type_info_of(Ast_Node))
 	root_u, root_ok := root_ti.variant.(^runtime.Type_Info_Union)
 	testing.expect(t, root_ok, "Ast_Node must be a union")
-	testing.expect_value(t, len(root_u.variants), 181)
+	testing.expect_value(t, len(root_u.variants), 196)
 
 	root_variants := make(map[typeid]bool, len(root_u.variants), context.allocator)
 	defer delete(root_variants)
@@ -102,7 +108,7 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Verify all 11 wrapper unions are 24B, align 8, nullable.
+	// Verify all 12 wrapper unions are 24B, align 8, nullable.
 	wrapper_unions := [?]typeid{
 		Property_Key,
 		Argument,
@@ -115,8 +121,9 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		Assign_Target_Maybe_Default,
 		Array_Assign_Target_Elem,
 		Ts_Tuple_Elem,
+		Jsx_Expression,
 	}
-	testing.expect_value(t, len(wrapper_unions), 11)
+	testing.expect_value(t, len(wrapper_unions), 12)
 
 	for tid in wrapper_unions {
 		ti := type_info_of(tid)
@@ -140,7 +147,7 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 @(test)
 test_all_ast_node_headers :: proc(t: ^testing.T) {
 	root_u := runtime.type_info_base(type_info_of(Ast_Node)).variant.(^runtime.Type_Info_Union)
-	testing.expect_value(t, len(root_u.variants), 181)
+	testing.expect_value(t, len(root_u.variants), 196)
 
 	for v in root_u.variants {
 		ptr := runtime.type_info_base(v).variant.(^runtime.Type_Info_Pointer)
@@ -308,13 +315,14 @@ test_zero_dynamic_containers_in_ast_graph :: proc(t: ^testing.T) {
 @(test)
 test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 	fields := reflect.enum_fields_zipped(Ast_Kind)
-	testing.expect_value(t, len(fields), 182) // Invalid (0) + 180 active kinds + Host_Expr (224)
+	testing.expect_value(t, len(fields), 197) // Invalid (0) + 180 JS/TS + 15 JSX + Host_Expr (224)
 
 	root_u := runtime.type_info_base(type_info_of(Ast_Node)).variant.(^runtime.Type_Info_Union)
-	testing.expect_value(t, len(root_u.variants), 181)
+	testing.expect_value(t, len(root_u.variants), 196)
 
 	seen: [256]bool
 	active_count := 0
+	jsx_count := 0
 
 	for f in fields {
 		val := int(f.value)
@@ -332,6 +340,25 @@ test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 			variant_ptr := runtime.type_info_base(root_u.variants[180]).variant.(^runtime.Type_Info_Pointer)
 			named, is_named := variant_ptr.elem.variant.(^runtime.Type_Info_Named)
 			testing.expect(t, is_named && named.name == "Host_Expr", "Ast_Node variant 180 must be ^Host_Expr")
+			continue
+		}
+
+		if val >= int(AST_KIND_JSX_MIN) && val <= int(AST_KIND_JSX_ACTIVE_MAX) {
+			jsx_count += 1
+			variant_idx := 181 + (val - int(AST_KIND_JSX_MIN))
+			variant_ptr := runtime.type_info_base(root_u.variants[variant_idx]).variant.(^runtime.Type_Info_Pointer)
+			named, is_named := variant_ptr.elem.variant.(^runtime.Type_Info_Named)
+			testing.expectf(t, is_named, "Ast_Node JSX variant %d must be named struct", variant_idx)
+			if is_named {
+				testing.expectf(
+					t,
+					named.name == f.name,
+					"JSX bijection mismatch at kind %d: Ast_Kind=%s vs Ast_Node=^%s",
+					val,
+					f.name,
+					named.name,
+				)
+			}
 			continue
 		}
 
@@ -361,26 +388,37 @@ test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, active_count, 180)
+	testing.expect_value(t, jsx_count, 15)
 
-	// Verify unused reserved ranges (181..=223 and 225..=255) remain completely empty.
+	// Verify unused reserved ranges (181..=195, 211..=223, 225..=255) remain completely empty.
 	for r in int(AST_KIND_FUTURE_MIN) ..= int(AST_KIND_HOST_MAX) {
-		if r == int(Ast_Kind.Host_Expr) {
+		if r == int(Ast_Kind.Host_Expr) || (r >= int(AST_KIND_JSX_MIN) && r <= int(AST_KIND_JSX_ACTIVE_MAX)) {
 			continue
 		}
 		testing.expectf(t, !seen[r], "Reserved Ast_Kind slot %d must remain unused", r)
 	}
 
-	// Spot-check runtime node_kind tag alignment across boundary variants (first, middle, last, host).
+	// Spot-check runtime node_kind tag alignment across boundary variants (first, middle, last, host, JSX).
 	prog := Program{span = sp.from_bounds(0, 10), id = syntax.NODE_ID_ROOT}
 	bin := Binary_Expr{span = sp.from_bounds(1, 5), id = syntax.Node_Id(1)}
 	jsdoc := Jsdoc_Unknown_Type{span = sp.from_bounds(6, 7), id = syntax.Node_Id(2)}
 	host := Host_Expr{span = sp.from_bounds(7, 10), id = syntax.Node_Id(3)}
+	jsx_el := Jsx_Element{span = sp.from_bounds(10, 20), id = syntax.Node_Id(4)}
+	jsx_frag := Jsx_Fragment{span = sp.from_bounds(20, 25), id = syntax.Node_Id(5)}
+	jsx_txt := Jsx_Text{span = sp.from_bounds(25, 30), id = syntax.Node_Id(6)}
 	testing.expect_value(t, node_kind(&prog), Ast_Kind.Program)
 	testing.expect_value(t, node_kind(&bin), Ast_Kind.Binary_Expr)
 	testing.expect_value(t, node_kind(&jsdoc), Ast_Kind.Jsdoc_Unknown_Type)
 	testing.expect_value(t, node_kind(&host), Ast_Kind.Host_Expr)
 	testing.expect_value(t, expr_span(&host), sp.from_bounds(7, 10))
 	testing.expect_value(t, node_kind(expr_to_node(&host)), Ast_Kind.Host_Expr)
+	testing.expect_value(t, node_kind(&jsx_el), Ast_Kind.Jsx_Element)
+	testing.expect_value(t, expr_span(&jsx_el), sp.from_bounds(10, 20))
+	testing.expect_value(t, node_kind(expr_to_node(&jsx_el)), Ast_Kind.Jsx_Element)
+	testing.expect_value(t, node_kind(&jsx_frag), Ast_Kind.Jsx_Fragment)
+	testing.expect_value(t, expr_span(&jsx_frag), sp.from_bounds(20, 25))
+	testing.expect_value(t, node_kind(expr_to_node(&jsx_frag)), Ast_Kind.Jsx_Fragment)
+	testing.expect_value(t, node_kind(&jsx_txt), Ast_Kind.Jsx_Text)
 }
 
 // =============================================================================

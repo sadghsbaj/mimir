@@ -107,6 +107,32 @@ descriptor_dts :: proc "contextless" (kind: Module_Kind = .Module) -> Source_Des
 	}
 }
 
+// Construct a JavaScript JSX (.jsx) Source_Descriptor.
+@(require_results)
+descriptor_jsx :: proc "contextless" (kind: Module_Kind = .Unambiguous) -> Source_Descriptor {
+	return Source_Descriptor{
+		language    = .JavaScript,
+		module_kind = kind,
+		host        = .JSX,
+		extension   = .JSX,
+		features    = {.JSX},
+		base_offset = 0,
+	}
+}
+
+// Construct a TypeScript JSX (.tsx) Source_Descriptor.
+@(require_results)
+descriptor_tsx :: proc "contextless" (kind: Module_Kind = .Unambiguous) -> Source_Descriptor {
+	return Source_Descriptor{
+		language    = .TypeScript,
+		module_kind = kind,
+		host        = .JSX,
+		extension   = .TSX,
+		features    = {.TypeScript, .JSX},
+		base_offset = 0,
+	}
+}
+
 // Derive a Source_Descriptor from a file path extension, including .d.ts/.d.mts/.d.cts/.d.<ext>.ts.
 @(require_results)
 descriptor_from_path :: proc "contextless" (path: string) -> (Source_Descriptor, bool) {

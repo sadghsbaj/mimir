@@ -266,6 +266,10 @@ _check_expr_inner :: proc(
 	case ^ast.Host_Expr:
 		return ct.TYPE_ANY
 
+	case ^ast.Jsx_Element, ^ast.Jsx_Fragment:
+		// Phase 2 adds full JSX/TSX typechecking (JSX.Element / IntrinsicElements / SFCs).
+		return ct.TYPE_ANY
+
 	case ^ast.Ts_As_Expr:
 		if e == nil {
 			return ct.TYPE_ERROR
