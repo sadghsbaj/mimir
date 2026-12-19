@@ -20,8 +20,9 @@ tsrs            | check,ts,all    | https://github.com/oxc-project/tsrs.git     
 oxc             | core,all        | https://github.com/oxc-project/oxc.git              | main                                     | crates/oxc_span crates/oxc_syntax crates/oxc_ast crates/oxc_parser crates/oxc_semantic crates/oxc_cfg crates/oxc_ecmascript tasks/coverage/misc Cargo.toml LICENSE
 
 # Svelte & HTML references / conformance suites
-svelte          | svelte,all      | https://github.com/sveltejs/svelte.git              | 5ae4b5933d31688bcd449c904ceaabd84404e865 | packages/svelte/src/compiler packages/svelte/tests/parser-modern packages/svelte/package.json documentation/docs LICENSE.md
-biome-html      | html,svelte,all | https://github.com/biomejs/biome.git                | 6192ac6ae55964fc5b4639344bf5102bfd18f888 | crates/biome_html_parser crates/biome_html_syntax crates/biome_html_analyze xtask/codegen/html.ungram LICENSE-MIT
+svelte                 | svelte,all      | https://github.com/sveltejs/svelte.git              | 5ae4b5933d31688bcd449c904ceaabd84404e865 | packages/svelte/src/compiler packages/svelte/tests/parser-modern packages/svelte/package.json documentation/docs LICENSE.md
+svelte-language-tools  | svelte,check,all | https://github.com/sveltejs/language-tools.git      | 69d0cd665a924307dc61a517bde46c7aa93dbd9a | packages/svelte2tsx/src packages/svelte2tsx/test packages/svelte-check/src LICENSE
+biome-html             | html,svelte,all | https://github.com/biomejs/biome.git                | 6192ac6ae55964fc5b4639344bf5102bfd18f888 | crates/biome_html_parser crates/biome_html_syntax crates/biome_html_analyze xtask/codegen/html.ungram LICENSE-MIT
 html5lib-tests  | html,all        | https://github.com/html5lib/html5lib-tests.git      | c5495c539ca8a79c3c5107f5f14010bcff9a35d5 | tokenizer LICENSE
 
 # CSS references / conformance suites
