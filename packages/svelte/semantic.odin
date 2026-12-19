@@ -143,10 +143,15 @@ analyze :: proc(
 		return Semantic_Result{model = model, has_errors = true, oom_hit = true}
 	}
 
+	host_text := host_sf.text if host_sf != nil else ""
+	base_offset := host_sf.desc.base_offset if host_sf != nil else 0
+
 	hook_state := _Svelte_Hook_State{
 		doc            = doc,
 		bag            = bag,
 		alloc          = alloc,
+		host_text      = host_text,
+		base_offset    = base_offset,
 		source_id      = doc.source_id,
 		prog_id        = root_prog.id,
 		module_scope   = syntax.SCOPE_ID_ROOT,
@@ -155,6 +160,8 @@ analyze :: proc(
 		store_subs     = &store_subs,
 	}
 	hook_state.tpl_dollar_shadows.allocator = alloc
+	hook_state.store_sc.shadow_names.allocator = alloc
+	hook_state.store_sc.shadow_marks.allocator = alloc
 
 	hooks := js_sem.Dialect_Hooks{
 		user_data     = &hook_state,
@@ -204,6 +211,8 @@ analyze :: proc(
 		bag,
 		opts.check_runes,
 		mode_sig,
+		host_text,
+		base_offset,
 	)
 	model.runes = runes
 	model.is_runes_mode = is_runes_mode
@@ -407,6 +416,8 @@ _Svelte_Hook_State :: struct {
 	doc:                ^Document,
 	bag:                ^diag.Diag_Bag,
 	alloc:              mem.Allocator,
+	host_text:          string,
+	base_offset:        u32,
 	source_id:          sp.Source_Id,
 	prog_id:            syntax.Node_Id,
 	module_scope:       syntax.Scope_Id,
@@ -414,8 +425,37 @@ _Svelte_Hook_State :: struct {
 	template_scope:     syntax.Scope_Id,
 	store_subs:         ^[dynamic]Store_Sub,
 	tpl_dollar_shadows: [dynamic]string,
+	store_sc:           _Store_Scan_Ctx,
+	store_wctx:         js_ast.Walk_Ctx,
+	store_wctx_ready:   bool,
 	has_errors:         bool,
 	oom_hit:            bool,
+}
+
+// Fast O(len) pre-check: returns false iff `span` within `host_text` contains neither '$' nor '\\'
+// (so neither `$store` auto-subscriptions nor `$rune` calls — even via `\u0024` — can occur inside it).
+// Returns true conservatively when `host_text` is empty or `span` is out of bounds.
+@(private = "package", require_results)
+_span_has_dollar_or_escape :: proc "contextless" (
+	host_text: string,
+	base_offset: u32,
+	span: sp.Span,
+) -> bool #no_bounds_check {
+	if len(host_text) == 0 || span.end <= span.start || span.start < base_offset {
+		return true
+	}
+	lo := int(span.start - base_offset)
+	hi := int(span.end - base_offset)
+	if lo < 0 || hi > len(host_text) {
+		return true
+	}
+	for i in lo ..< hi {
+		b := host_text[i]
+		if b == '$' || b == '\\' {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file")
@@ -1472,6 +1512,30 @@ _store_scan_leave :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) {
 }
 
 @(private = "file")
+_prepare_store_scan :: proc(
+	st: ^_Svelte_Hook_State,
+	ctx: ^js_sem.Dialect_Ctx,
+	in_template: bool,
+) -> ^js_ast.Walk_Ctx {
+	st.store_sc.st = st
+	st.store_sc.ctx = ctx
+	st.store_sc.in_template = in_template
+	clear(&st.store_sc.shadow_names)
+	clear(&st.store_sc.shadow_marks)
+	if !st.store_wctx_ready {
+		js_ast.walk_ctx_init(&st.store_wctx, st.alloc, &st.store_sc)
+		st.store_wctx_ready = true
+	} else {
+		clear(&st.store_wctx.inline_ancestors)
+		clear(&st.store_wctx.overflow_ancestors)
+		st.store_wctx.depth = 0
+		st.store_wctx.stopped = false
+		st.store_wctx.user_data = &st.store_sc
+	}
+	return &st.store_wctx
+}
+
+@(private = "file")
 _scan_store_subs_in_expr :: proc(
 	st: ^_Svelte_Hook_State,
 	ctx: ^js_sem.Dialect_Ctx,
@@ -1481,23 +1545,15 @@ _scan_store_subs_in_expr :: proc(
 	if expr == nil || st.oom_hit {
 		return
 	}
-	sc := _Store_Scan_Ctx{
-		st          = st,
-		ctx         = ctx,
-		in_template = in_template,
+	if !_span_has_dollar_or_escape(st.host_text, st.base_offset, js_ast.expr_span(expr)) {
+		return
 	}
-	sc.shadow_names.allocator = st.alloc
-	sc.shadow_marks.allocator = st.alloc
-
-	wctx: js_ast.Walk_Ctx
-	js_ast.walk_ctx_init(&wctx, st.alloc, &sc)
-	defer js_ast.walk_ctx_destroy(&wctx)
-
+	wctx := _prepare_store_scan(st, ctx, in_template)
 	v := js_ast.Visitor{
 		enter_node = _store_scan_enter,
 		leave_node = _store_scan_leave,
 	}
-	js_ast.walk_expr(expr, &v, &wctx)
+	js_ast.walk_expr(expr, &v, wctx)
 }
 
 @(private = "file")
@@ -1510,18 +1566,11 @@ _scan_store_subs_in_stmts :: proc(
 	if len(stmts) == 0 || st.oom_hit {
 		return
 	}
-	sc := _Store_Scan_Ctx{
-		st          = st,
-		ctx         = ctx,
-		in_template = in_template,
+	// Fast skip for single-statement `{const}` / `{let}` decls with no '$'.
+	if len(stmts) == 1 && !_span_has_dollar_or_escape(st.host_text, st.base_offset, js_ast.stmt_span(stmts[0])) {
+		return
 	}
-	sc.shadow_names.allocator = st.alloc
-	sc.shadow_marks.allocator = st.alloc
-
-	wctx: js_ast.Walk_Ctx
-	js_ast.walk_ctx_init(&wctx, st.alloc, &sc)
-	defer js_ast.walk_ctx_destroy(&wctx)
-
+	wctx := _prepare_store_scan(st, ctx, in_template)
 	v := js_ast.Visitor{
 		enter_node = _store_scan_enter,
 		leave_node = _store_scan_leave,
@@ -1530,7 +1579,10 @@ _scan_store_subs_in_stmts :: proc(
 		if st.oom_hit {
 			break
 		}
-		js_ast.walk_stmt(s, &v, &wctx)
+		if !_span_has_dollar_or_escape(st.host_text, st.base_offset, js_ast.stmt_span(s)) {
+			continue
+		}
+		js_ast.walk_stmt(s, &v, wctx)
 	}
 }
 
@@ -1544,23 +1596,15 @@ _scan_store_subs_in_binding_pattern :: proc(
 	if pat == nil || st.oom_hit {
 		return
 	}
-	sc := _Store_Scan_Ctx{
-		st          = st,
-		ctx         = ctx,
-		in_template = in_template,
+	if !_span_has_dollar_or_escape(st.host_text, st.base_offset, js_ast.pattern_span(pat)) {
+		return
 	}
-	sc.shadow_names.allocator = st.alloc
-	sc.shadow_marks.allocator = st.alloc
-
-	wctx: js_ast.Walk_Ctx
-	js_ast.walk_ctx_init(&wctx, st.alloc, &sc)
-	defer js_ast.walk_ctx_destroy(&wctx)
-
+	wctx := _prepare_store_scan(st, ctx, in_template)
 	v := js_ast.Visitor{
 		enter_node = _store_scan_enter,
 		leave_node = _store_scan_leave,
 	}
-	js_ast.walk_binding_pattern(pat, &v, &wctx)
+	js_ast.walk_binding_pattern(pat, &v, wctx)
 }
 
 // =============================================================================

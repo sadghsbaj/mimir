@@ -355,7 +355,11 @@ _Rune_Collect_Ctx :: struct {
 	sc:                    ^js_sem.Scoping,
 	bag:                   ^diag.Diag_Bag,
 	source_id:             sp.Source_Id,
+	host_text:             string,
+	base_offset:           u32,
 	runes:                 ^[dynamic]Rune_Call,
+	wctx:                  js_ast.Walk_Ctx,
+	wctx_ready:            bool,
 	check_runes:           bool,
 	is_svelte_module_file: bool,
 	in_module:             bool,
@@ -987,6 +991,21 @@ _rune_walk_enter :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_as
 
 // Collect and validate runes across a single JS/TS Program (used for `<script module>`,
 // `<script>`, and standalone `.svelte.ts` / `.svelte.js` modules).
+@(private = "file")
+_prepare_rune_wctx :: proc(c: ^_Rune_Collect_Ctx, alloc: mem.Allocator) -> ^js_ast.Walk_Ctx {
+	if !c.wctx_ready {
+		js_ast.walk_ctx_init(&c.wctx, alloc, c)
+		c.wctx_ready = true
+	} else {
+		clear(&c.wctx.inline_ancestors)
+		clear(&c.wctx.overflow_ancestors)
+		c.wctx.depth = 0
+		c.wctx.stopped = false
+		c.wctx.user_data = c
+	}
+	return &c.wctx
+}
+
 @(private = "package")
 _collect_runes_in_program :: proc(
 	prog: ^js_ast.Program,
@@ -996,14 +1015,14 @@ _collect_runes_in_program :: proc(
 	if prog == nil || c == nil || c.oom_hit {
 		return
 	}
-	wctx: js_ast.Walk_Ctx
-	js_ast.walk_ctx_init(&wctx, alloc, c)
-	defer js_ast.walk_ctx_destroy(&wctx)
-
+	if len(c.host_text) > 0 && !_span_has_dollar_or_escape(c.host_text, c.base_offset, prog.span) {
+		return
+	}
+	wctx := _prepare_rune_wctx(c, alloc)
 	v := js_ast.Visitor{
 		enter_node = _rune_walk_enter,
 	}
-	js_ast.walk_program(prog, &v, &wctx)
+	js_ast.walk_program(prog, &v, wctx)
 }
 
 // Collect and validate runes across a template expression or declaration node.
@@ -1016,14 +1035,14 @@ _collect_runes_in_expr :: proc(
 	if expr == nil || c == nil || c.oom_hit {
 		return
 	}
-	wctx: js_ast.Walk_Ctx
-	js_ast.walk_ctx_init(&wctx, alloc, c)
-	defer js_ast.walk_ctx_destroy(&wctx)
-
+	if len(c.host_text) > 0 && !_span_has_dollar_or_escape(c.host_text, c.base_offset, js_ast.expr_span(expr)) {
+		return
+	}
+	wctx := _prepare_rune_wctx(c, alloc)
 	v := js_ast.Visitor{
 		enter_node = _rune_walk_enter,
 	}
-	js_ast.walk_expr(expr, &v, &wctx)
+	js_ast.walk_expr(expr, &v, wctx)
 }
 
 @(private = "file")
@@ -1035,14 +1054,14 @@ _collect_runes_in_var_decl :: proc(
 	if decl == nil || c == nil || c.oom_hit {
 		return
 	}
-	wctx: js_ast.Walk_Ctx
-	js_ast.walk_ctx_init(&wctx, alloc, c)
-	defer js_ast.walk_ctx_destroy(&wctx)
-
+	if len(c.host_text) > 0 && !_span_has_dollar_or_escape(c.host_text, c.base_offset, decl.span) {
+		return
+	}
+	wctx := _prepare_rune_wctx(c, alloc)
 	v := js_ast.Visitor{
 		enter_node = _rune_walk_enter,
 	}
-	js_ast.walk_stmt(decl, &v, &wctx)
+	js_ast.walk_stmt(decl, &v, wctx)
 }
 
 @(private = "file")
@@ -1054,14 +1073,14 @@ _collect_runes_in_binding_pattern :: proc(
 	if pat == nil || c == nil || c.oom_hit {
 		return
 	}
-	wctx: js_ast.Walk_Ctx
-	js_ast.walk_ctx_init(&wctx, alloc, c)
-	defer js_ast.walk_ctx_destroy(&wctx)
-
+	if len(c.host_text) > 0 && !_span_has_dollar_or_escape(c.host_text, c.base_offset, js_ast.pattern_span(pat)) {
+		return
+	}
+	wctx := _prepare_rune_wctx(c, alloc)
 	v := js_ast.Visitor{
 		enter_node = _rune_walk_enter,
 	}
-	js_ast.walk_binding_pattern(pat, &v, &wctx)
+	js_ast.walk_binding_pattern(pat, &v, wctx)
 }
 
 @(private = "file")
@@ -1117,6 +1136,8 @@ _analyze_document_runes :: proc(
 	bag: ^diag.Diag_Bag,
 	check_runes: bool,
 	sig: _Mode_Signals,
+	host_text: string = "",
+	base_offset: u32 = 0,
 ) -> (
 	runes: []Rune_Call,
 	is_runes_mode: bool,
@@ -1133,6 +1154,8 @@ _analyze_document_runes :: proc(
 		sc                    = sc,
 		bag                   = bag,
 		source_id             = doc.source_id,
+		host_text             = host_text,
+		base_offset           = base_offset,
 		runes                 = &list,
 		check_runes           = check_runes,
 		is_svelte_module_file = false,
@@ -1200,6 +1223,10 @@ _analyze_document_runes :: proc(
 					_collect_runes_in_expr(n.expr, tc.alloc, tc.c)
 				}
 			case ^Render_Tag:
+				if n != nil {
+					_collect_runes_in_expr(n.expr, tc.alloc, tc.c)
+				}
+			case ^Attach_Tag:
 				if n != nil {
 					_collect_runes_in_expr(n.expr, tc.alloc, tc.c)
 				}

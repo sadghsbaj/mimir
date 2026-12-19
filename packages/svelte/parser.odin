@@ -1744,7 +1744,7 @@ parse_top_level_style :: proc(p: ^Parser, open_start: int, open_name_span: sp.Sp
 	} else if open_unclosed {
 		node_flags += {.Unclosed}
 	} else {
-		close_start, close_end, found := scan_rawtext_close_tag(p.sc.src, body_start, p.sc.end, "style")
+		close_start, close_end, found := scan_style_close_tag(p.sc.src, body_start, p.sc.end)
 		body_end = close_start
 		if found {
 			p.sc.pos = close_end
@@ -2681,10 +2681,11 @@ parse_mustache :: proc(p: ^Parser, depth: u32, ns: Namespace) -> Node {
 	if match_keyword_boundary(p.sc.src, p.sc.pos, "let") && is_let_declaration_tag(p) {
 		return parse_inline_decl_tag(p, start, is_const = false)
 	}
-	// Unsupported declaration keywords (`var`, `interface`, `enum`) in declaration-tag position.
+	// Unsupported declaration keywords (`var`, `interface`, `enum`, and TS `type Foo = ...`) in declaration-tag position.
 	if match_keyword_boundary(p.sc.src, p.sc.pos, "var") ||
 	   match_keyword_boundary(p.sc.src, p.sc.pos, "interface") ||
-	   match_keyword_boundary(p.sc.src, p.sc.pos, "enum") {
+	   match_keyword_boundary(p.sc.src, p.sc.pos, "enum") ||
+	   (match_keyword_boundary(p.sc.src, p.sc.pos, "type") && _is_ts_type_alias_decl_tag(p)) {
 		kw_start := p.sc.pos
 		rbrace, found := find_matching_rbrace(p.sc.src, p.sc.pos, p.sc.end)
 		p.sc.pos = rbrace + 1 if found else p.sc.end
@@ -2694,6 +2695,31 @@ parse_mustache :: proc(p: ^Parser, depth: u32, ns: Namespace) -> Node {
 
 	// Default: `{expr}` expression tag (re-use `start`, `p.sc.pos` is already past `{` and ws).
 	return parse_expression_tag_body(p, start)
+}
+
+@(private = "file", require_results)
+_is_ts_type_alias_decl_tag :: proc(p: ^Parser) -> bool #no_bounds_check {
+	// Distinguish `{type Foo = ...}` / `{type Foo<T> = ...}` (invalid declaration tag)
+	// from valid expression tags `{type}`, `{type.name}`, `{type + 1}`, `{type ? a : b}`.
+	pos := skip_ws_and_comments_from(p.sc.src, p.sc.pos + 4, p.sc.end)
+	if pos >= p.sc.end || !is_js_ident_start_at(p.sc.src, pos) {
+		return false
+	}
+	// Avoid matching `{type in obj}` or `{type instanceof C}`.
+	if match_keyword_boundary(p.sc.src, pos, "in") || match_keyword_boundary(p.sc.src, pos, "instanceof") || match_keyword_boundary(p.sc.src, pos, "as") || match_keyword_boundary(p.sc.src, pos, "satisfies") {
+		return false
+	}
+	// Advance over the alias identifier.
+	pos += 1
+	for pos < p.sc.end && is_js_ident_continue_at(p.sc.src, pos) {
+		pos += 1
+	}
+	pos = skip_ws_and_comments_from(p.sc.src, pos, p.sc.end)
+	if pos >= p.sc.end {
+		return false
+	}
+	// `type Foo = ...` or `type Foo<...> = ...`
+	return p.sc.src[pos] == '=' || p.sc.src[pos] == '<'
 }
 
 @(private = "file", require_results)
@@ -3913,8 +3939,9 @@ parse_embedded_expr :: proc(
 		return nil, sc_span(&p.sc, expr_start, expr_start), false
 	}
 
-	// Fast path: bare ASCII identifier `[a-zA-Z_$][a-zA-Z0-9_$]*` followed by optional ASCII ws + `}`.
-	// Avoids initializing a >1 KB `js_parser.Parser` for ~40% of Svelte template expressions.
+	// Fast path: bare ASCII identifier (`{foo}`), dotted member chain (`{a.b.c}`),
+	// or simple `true` / `false` / `null` literal followed by optional ASCII ws + `}`.
+	// Avoids initializing a >1 KB `js_parser.Parser` for ~60% of Svelte template expressions.
 	if expr_start < p.sc.end {
 		b0 := p.sc.src[expr_start]
 		if html.is_ascii_alpha(b0) || b0 == '_' || b0 == '$' {
@@ -3930,22 +3957,138 @@ parse_embedded_expr :: proc(
 			// Reject non-ASCII UTF-8 continuation or Unicode escape `\uXXXX` to full JS parser.
 			if id_end < p.sc.end && p.sc.src[id_end] < 0x80 && p.sc.src[id_end] != '\\' {
 				after_ws := html.simd_skip_html_ws(p.sc.src, id_end, p.sc.end)
-				if after_ws < p.sc.end && p.sc.src[after_ws] == '}' {
+				if after_ws < p.sc.end {
 					name := p.sc.src[expr_start:id_end]
-					if !_is_js_non_ident_expr_keyword(name) {
+					if p.sc.src[after_ws] == '}' {
 						ident_span := sc_span(&p.sc, expr_start, id_end)
-						ident_ptr, aerr := arena.alloc_clone(p.a, js_ast.Ident_Ref{
-							span         = ident_span,
-							id           = syntax.Node_Id(1),
-							reference_id = syntax.REFERENCE_ID_NONE,
-							name         = name,
-						})
-						p.sc.pos = after_ws + 1
-						if aerr != nil {
-							emit_oom(p)
-							return nil, ident_span, false
+						if name == "true" || name == "false" {
+							lit_ptr, aerr := arena.alloc_clone(p.a, js_ast.Boolean_Literal{
+								span  = ident_span,
+								id    = syntax.Node_Id(1),
+								value = name == "true",
+							})
+							p.sc.pos = after_ws + 1
+							if aerr != nil {
+								emit_oom(p)
+								return nil, ident_span, false
+							}
+							return lit_ptr, ident_span, true
+						} else if name == "null" {
+							lit_ptr, aerr := arena.alloc_clone(p.a, js_ast.Null_Literal{
+								span = ident_span,
+								id   = syntax.Node_Id(1),
+							})
+							p.sc.pos = after_ws + 1
+							if aerr != nil {
+								emit_oom(p)
+								return nil, ident_span, false
+							}
+							return lit_ptr, ident_span, true
+						} else if !_is_js_non_ident_expr_keyword(name) {
+							ident_ptr, aerr := arena.alloc_clone(p.a, js_ast.Ident_Ref{
+								span         = ident_span,
+								id           = syntax.Node_Id(1),
+								reference_id = syntax.REFERENCE_ID_NONE,
+								name         = name,
+							})
+							p.sc.pos = after_ws + 1
+							if aerr != nil {
+								emit_oom(p)
+								return nil, ident_span, false
+							}
+							return ident_ptr, ident_span, true
 						}
-						return ident_ptr, ident_span, true
+					} else if p.sc.src[after_ws] == '.' && !_is_js_non_ident_expr_keyword(name) {
+						// Fast dotted ASCII member chain: `a.b`, `a.b.c`, etc. (no optional `?.`, no private `#`, no call `()`).
+						seg_starts: [8]int = ---
+						seg_ends: [8]int = ---
+						seg_count := 0
+						cur := after_ws
+						chain_ok := true
+						for cur < p.sc.end && p.sc.src[cur] == '.' {
+							if seg_count >= len(seg_starts) {
+								chain_ok = false
+								break
+							}
+							cur += 1
+							// Reject `..` or `...`
+							if cur >= p.sc.end || p.sc.src[cur] == '.' {
+								chain_ok = false
+								break
+							}
+							cur = html.simd_skip_html_ws(p.sc.src, cur, p.sc.end)
+							if cur >= p.sc.end {
+								chain_ok = false
+								break
+							}
+							sb0 := p.sc.src[cur]
+							if !(html.is_ascii_alpha(sb0) || sb0 == '_' || sb0 == '$') {
+								chain_ok = false
+								break
+							}
+							s_end := cur + 1
+							for s_end < p.sc.end {
+								ch := p.sc.src[s_end]
+								if html.is_ascii_alnum(ch) || ch == '_' || ch == '$' {
+									s_end += 1
+								} else {
+									break
+								}
+							}
+							if s_end >= p.sc.end || p.sc.src[s_end] >= 0x80 || p.sc.src[s_end] == '\\' {
+								chain_ok = false
+								break
+							}
+							seg_starts[seg_count] = cur
+							seg_ends[seg_count] = s_end
+							seg_count += 1
+							cur = html.simd_skip_html_ws(p.sc.src, s_end, p.sc.end)
+						}
+						if chain_ok && seg_count > 0 && cur < p.sc.end && p.sc.src[cur] == '}' {
+							nid := syntax.Node_Id(1)
+							root_span := sc_span(&p.sc, expr_start, id_end)
+							root_ptr, rerr := arena.alloc_clone(p.a, js_ast.Ident_Ref{
+								span         = root_span,
+								id           = nid,
+								reference_id = syntax.REFERENCE_ID_NONE,
+								name         = name,
+							})
+							if rerr != nil {
+								emit_oom(p)
+								return nil, root_span, false
+							}
+							nid += 1
+							cur_expr: js_ast.Expr = root_ptr
+							for si in 0 ..< seg_count {
+								pspan := sc_span(&p.sc, seg_starts[si], seg_ends[si])
+								pname_ptr, perr := arena.alloc_clone(p.a, js_ast.Ident_Name{
+									span = pspan,
+									id   = nid,
+									name = p.sc.src[seg_starts[si]:seg_ends[si]],
+								})
+								if perr != nil {
+									emit_oom(p)
+									return nil, pspan, false
+								}
+								nid += 1
+								mspan := sc_span(&p.sc, expr_start, seg_ends[si])
+								mem_ptr, merr := arena.alloc_clone(p.a, js_ast.Static_Member_Expr{
+									span     = mspan,
+									id       = nid,
+									object   = cur_expr,
+									property = pname_ptr,
+								})
+								if merr != nil {
+									emit_oom(p)
+									return nil, mspan, false
+								}
+								nid += 1
+								cur_expr = mem_ptr
+							}
+							p.sc.pos = cur + 1
+							full_span := sc_span(&p.sc, expr_start, seg_ends[seg_count - 1])
+							return cur_expr, full_span, true
+						}
 					}
 				}
 			}

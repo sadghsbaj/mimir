@@ -1,6 +1,8 @@
 #+vet explicit-allocators
 package mimir_svelte
 
+import "base:intrinsics"
+import "core:simd"
 import "core:unicode"
 import "core:unicode/utf8"
 import "mimir:arena"
@@ -313,7 +315,7 @@ prescan_has_typescript :: proc "contextless" (src: string) -> bool #no_bounds_ch
 			if gt >= n {
 				return false
 			}
-			_, close_end, found := scan_rawtext_close_tag(src, gt + 1, n, "style")
+			_, close_end, found := scan_style_close_tag(src, gt + 1, n)
 			if !found {
 				return false
 			}
@@ -490,6 +492,112 @@ scan_rawtext_close_tag :: proc "contextless" (
 			}
 		}
 		i += 1
+	}
+	return end, end, false
+}
+
+@(private = "file", require_results)
+_simd_find_style_delim :: proc "contextless" (src: string, start, end: int) -> int #no_bounds_check {
+	i := start
+	if i >= end {
+		return end
+	}
+	raw := raw_data(src)
+	if i + 16 <= end {
+		v_lt := simd.u8x16('<')
+		v_sl := simd.u8x16('/')
+		v_dq := simd.u8x16('"')
+		v_sq := simd.u8x16('\'')
+		for i + 16 <= end {
+			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+			hit :=
+				simd.lanes_eq(chunk, v_lt) |
+				simd.lanes_eq(chunk, v_sl) |
+				simd.lanes_eq(chunk, v_dq) |
+				simd.lanes_eq(chunk, v_sq)
+			mask := transmute(u16)simd.extract_msbs(hit)
+			if mask != 0 {
+				return i + int(intrinsics.count_trailing_zeros(mask))
+			}
+			i += 16
+		}
+	}
+	for i < end {
+		b := raw[i]
+		if b == '<' || b == '/' || b == '"' || b == '\'' {
+			return i
+		}
+		i += 1
+	}
+	return end
+}
+
+// Find the next `</style\s*>` starting at `start` (ASCII case-insensitive), skipping CSS
+// block comments (`/* ... */`) and quoted CSS string literals (`"..."`, `'...'`) so
+// `/* </style> */` and `content: "</style>"` never terminate the `<style>` block prematurely.
+@(require_results)
+scan_style_close_tag :: proc "contextless" (
+	src: string,
+	start, end: int,
+) -> (close_start: int, close_end: int, found: bool) #no_bounds_check {
+	i := start
+	for i < end {
+		i = _simd_find_style_delim(src, i, end)
+		if i >= end {
+			break
+		}
+		b := src[i]
+		switch b {
+		case '/':
+			if i + 1 < end && src[i + 1] == '*' {
+				i += 2
+				closed := false
+				for i + 1 < end {
+					if src[i] == '*' && src[i + 1] == '/' {
+						i += 2
+						closed = true
+						break
+					}
+					i += 1
+				}
+				if !closed {
+					i = end
+				}
+			} else {
+				i += 1
+			}
+		case '"', '\'':
+			q := b
+			i += 1
+			for i < end {
+				c := src[i]
+				if c == '\\' && i + 1 < end {
+					i += 2
+					continue
+				}
+				if c == q {
+					i += 1
+					break
+				}
+				if c == '\n' || c == '\r' {
+					break
+				}
+				i += 1
+			}
+		case '<':
+			if i + 7 <= end && src[i + 1] == '/' && html.ascii_eq_ignore_case(src[i + 2:i + 7], "style") {
+				j := i + 7
+				if j < end && (html.is_html_whitespace(src[j]) || src[j] == '>' || src[j] == '/') {
+					j = html.simd_skip_html_ws(src, j, end)
+					if j < end && src[j] == '>' {
+						return i, j + 1, true
+					}
+				}
+			}
+			i += 1
+		case:
+			i += 1
+		}
 	}
 	return end, end, false
 }
