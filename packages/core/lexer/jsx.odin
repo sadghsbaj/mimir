@@ -12,11 +12,21 @@ import "mimir:syntax"
 // Lex the next JSX child token without skipping whitespace or comments.
 // Emits `.L_Angle` (`<`), `.L_Curly` (`{`), `.JSX_Text` (with `.Jsx_Trivia_Ws` fused in one pass), or `.Eof`.
 // Reports DIAG_P_JSX_UNEXPECTED_TEXT_CHAR on unescaped `>` or `}` in JSX text.
-// Void-return in-place JSX child advance (64-bit+32-bit stores, zero return-register pack/unpack).
+@(private = "file")
+_advance_jsx_child_slow_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token) {
+	store_token(out_tok, _next_jsx_child_slow(l))
+}
+
+@(private = "file")
+_advance_jsx_child_text_into :: #force_no_inline proc(l: ^Lexer, start: u32, out_tok: ^Token) {
+	store_token(out_tok, _next_jsx_child_text_fast(l, start))
+}
+
+// Void-return zero-push in-place JSX child advance (64-bit+32-bit stores).
 advance_jsx_child_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token, out_prev_end: ^u32) #no_bounds_check {
 	out_prev_end^ = out_tok.end
 	if intrinsics.unlikely(l.fast_flags != {} || l.pending != {}) {
-		store_token(out_tok, _next_jsx_child_slow(l))
+		_advance_jsx_child_slow_into(l, out_tok)
 		return
 	}
 	start := l.pos
@@ -42,7 +52,7 @@ advance_jsx_child_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token, out_
 		store_token_parts(out_tok, start, end, .L_Curly)
 		return
 	}
-	store_token(out_tok, _next_jsx_child_text_fast(l, start))
+	_advance_jsx_child_text_into(l, start, out_tok)
 }
 
 @(require_results)
