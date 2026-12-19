@@ -1637,16 +1637,6 @@ parse_style_block :: proc(p: ^Parser, open_start: int, name_span: sp.Span) -> ^S
 // =============================================================================
 
 @(private = "file", require_results)
-attrs_has_directive :: proc "contextless" (attrs: []Attr_Item, prefix: Directive_Prefix) -> bool {
-	for item in attrs {
-		if d, ok := item.(^Directive); ok && d != nil && d.prefix == prefix {
-			return true
-		}
-	}
-	return false
-}
-
-@(private = "file", require_results)
 parse_slot_element :: proc(
 	p: ^Parser,
 	depth: u32,
