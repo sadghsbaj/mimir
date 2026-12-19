@@ -253,7 +253,7 @@ const totalCount = activeItems.length;
 		fmt.sbprint(&sb, `</section>
 
 <script define:vars={{ totalCount }}>
-	const doubled: number = totalCount * 2;
+	const doubled = totalCount * 2;
 	void doubled;
 </script>
 
