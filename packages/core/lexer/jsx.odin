@@ -135,8 +135,8 @@ continue_lex_jsx_identifier :: #force_inline proc(
 ) -> (
 	tok: Token,
 	contains_dash: bool,
-) {
-	if intrinsics.likely(l.pos >= u32(len(l.bytes)) || l.bytes[l.pos] != '-') {
+) #no_bounds_check {
+	if intrinsics.likely(l.pos >= u32(len(l.bytes)) || raw_data(l.bytes)[l.pos] != '-') {
 		return start_tok, false
 	}
 	return _continue_lex_jsx_identifier_at_dash(l, start_tok), true

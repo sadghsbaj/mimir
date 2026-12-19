@@ -76,12 +76,17 @@ end_span :: #force_inline proc "contextless" (p: ^Parser, start: u32) -> sp.Span
 
 @(require_results)
 cur_src :: #force_inline proc "contextless" (p: ^Parser) -> string {
-	return lexer.token_raw(&p.lex, p.cur_tok)
+	return lexer.token_raw_unchecked(&p.lex, p.cur_tok)
 }
 
 @(require_results)
 cur_ident_str :: #force_inline proc(p: ^Parser) -> string {
-	return lexer.token_ident_str(&p.lex, p.cur_tok)
+	return lexer.token_ident_str_unchecked(&p.lex, p.cur_tok)
+}
+
+@(require_results)
+cur_plain_ident_str :: #force_inline proc(p: ^Parser) -> string {
+	return lexer.token_plain_ident_str_unchecked(&p.lex, p.cur_tok)
 }
 
 @(require_results)
@@ -114,10 +119,10 @@ _reject_escaped_keyword_cold :: proc(p: ^Parser, tok: lexer.Token) {
 	)
 }
 
-// Advance the cursor by one token, updating prev_token_end (inlined single-byte punctuator fast path).
+// Advance the cursor by one token, updating prev_token_end.
 advance :: #force_inline proc(p: ^Parser) {
 	p.prev_token_end = p.cur_tok.end
-	p.cur_tok = lexer.next_token_inline(&p.lex)
+	p.cur_tok = lexer.next_token(&p.lex)
 }
 
 // Advance the cursor using IdentifierName fast path (skips PHF keyword probe when tokens aren't retained).

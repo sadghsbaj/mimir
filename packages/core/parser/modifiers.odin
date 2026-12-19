@@ -366,8 +366,33 @@ verify_modifiers :: #force_inline proc(
 
 // --- Internal helpers ---
 
+// Zero-checkpoint 1-byte classification for modifier lookahead:
+// Returns +1 if next non-hspace byte definitely starts a same-line modifier target (`a..z`, `A..Z`, `_`, `$`, `[`, `#`),
+// -1 if it definitely CANNOT follow a modifier (`:`, `(`, `;`, `,`, `)`, `=`, `?`, `>`, `}`, `]`, `\n`, `\r`),
+// or 0 to fall back to a full lexer checkpoint (comments `/`, `{`, `*`, `.`, quotes, digits, non-ASCII, host stops).
+@(private = "file", rodata)
+_MODIFIER_PEEK_LUT := [128]i8{
+	'a' ..= 'z' = 1,
+	'A' ..= 'Z' = 1,
+	'_'         = 1,
+	'$'         = 1,
+	'['         = 1,
+	':'         = -1,
+	'('         = -1,
+	';'         = -1,
+	','         = -1,
+	')'         = -1,
+	'='         = -1,
+	'?'         = -1,
+	'>'         = -1,
+	'}'         = -1,
+	']'         = -1,
+	'\n'        = -1,
+	'\r'        = -1,
+}
+
 @(private = "file", require_results)
-_eat_modifier_before_declaration :: proc(p: ^Parser) -> (Modifier, bool) {
+_eat_modifier_before_declaration :: proc(p: ^Parser) -> (Modifier, bool) #no_bounds_check {
 	if lexer.token_is_escaped(p.cur_tok) {
 		return {}, false
 	}
@@ -380,6 +405,16 @@ _eat_modifier_before_declaration :: proc(p: ^Parser) -> (Modifier, bool) {
 		return {}, false
 	}
 	start := cur_start(p)
+	if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+		cls := _MODIFIER_PEEK_LUT[b]
+		if cls > 0 {
+			bump_any(p)
+			return Modifier{start = start, kind = mk}, true
+		}
+		if cls < 0 && (k != .Accessor && k != .Static || (b != '\n' && b != '\r')) {
+			return {}, false
+		}
+	}
 	lex_cp := lexer.checkpoint(&p.lex)
 	next := lexer.next_token(&p.lex)
 	can_follow := _can_follow_modifier(next.kind)
@@ -453,8 +488,18 @@ _try_parse_modifier :: proc(
 }
 
 @(private = "file", require_results)
-_eat_if_next_can_follow_modifier :: proc(p: ^Parser) -> bool {
+_eat_if_next_can_follow_modifier :: proc(p: ^Parser) -> bool #no_bounds_check {
 	k := cur_kind(p)
+	if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+		cls := _MODIFIER_PEEK_LUT[b]
+		if cls > 0 {
+			bump_any(p)
+			return true
+		}
+		if cls < 0 && (k != .Get && k != .Set || (b != '\n' && b != '\r')) {
+			return false
+		}
+	}
 	lex_cp := lexer.checkpoint(&p.lex)
 	next := lexer.next_token(&p.lex)
 	if k == .Get || k == .Set {

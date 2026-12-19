@@ -649,9 +649,30 @@ _populate_exported_bindings :: proc(b: ^Module_Record_Builder, p: ^Parser) {
 		return
 	}
 
-	_ = reserve(&b.record.exported_bindings, total)
 	// TypeScript allows declaration merging of exported symbols (validated in semantic pass).
 	check_dups := !is_ts(p)
+	_ = reserve(&b.record.exported_bindings, min(total, 64))
+
+	if !check_dups {
+		for &ee in b.export_entries {
+			if ee.export_kind != .Name {
+				continue
+			}
+			key := string(ee.export_name.name)
+			if key not_in b.record.exported_bindings {
+				b.record.exported_bindings[key] = ee.export_name.span
+			}
+		}
+		if intrinsics.unlikely(len(b.skipped_exported_bindings) > 0) {
+			for sb in b.skipped_exported_bindings {
+				key := string(sb.name)
+				if key not_in b.record.exported_bindings {
+					b.record.exported_bindings[key] = sb.span
+				}
+			}
+		}
+		return
+	}
 
 	for &ee in b.export_entries {
 		if ee.export_kind != .Name {

@@ -77,11 +77,16 @@ _LEAF_EXPR_STOP_LUT := [256]bool{
 }
 
 @(private = "file", require_results)
-_finish_assignment_from_primary :: #force_inline proc(
+_finish_assignment_from_primary :: #force_no_inline proc(
 	p: ^Parser,
 	lhs_in: ast.Expr,
 	start: u32,
 ) -> ast.Expr {
+	if !enter_depth(p) {
+		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+	}
+	defer exit_depth(p)
+
 	lhs := lhs_in
 	k := cur_kind(p)
 	if k == .Dot || k == .L_Brack || k == .L_Paren || k == .Question_Dot || k == .No_Sub_Template || k == .Template_Head ||
@@ -103,27 +108,26 @@ _finish_assignment_from_primary :: #force_inline proc(
 
 // Parse AssignmentExpression (arrows, async arrows/calls, yield, conditional, binary, assignment).
 @(require_results)
-parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
-	if !enter_depth(p) {
-		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
-	}
-	defer exit_depth(p)
-
+parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds_check {
 	tok := p.cur_tok
 	start := tok.start
 
-	// 1-frame Leaf Ident/Literal + Delimiter Early-Exit (and zero-waste `x =>` single-ident arrow).
+	// 1-frame Leaf Ident/Literal + Delimiter Early-Exit BEFORE enter_depth (leaves never recurse!).
 	if intrinsics.likely(!(.Has_Annotations in p.lex.fast_flags)) {
 		#partial switch tok.kind {
 		case .Ident:
 			ident_span := lexer.token_span(tok)
-			name := cur_ident_str(p)
+			name := cur_plain_ident_str(p)
 			bump_any(p)
 			next_k := cur_kind(p)
 			if _LEAF_EXPR_STOP_LUT[u8(next_k)] {
 				return alloc_ident_ref(p, ident_span, name)
 			}
 			if intrinsics.unlikely(next_k == .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
+				if !enter_depth(p) {
+					return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+				}
+				defer exit_depth(p)
 				return parse_simple_arrow_function(p, start, name, ident_span, false, false)
 			}
 			return _finish_assignment_from_primary(p, alloc_ident_ref(p, ident_span, name), start)
@@ -179,6 +183,11 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 			return _finish_assignment_from_primary(p, node, start)
 		}
 	}
+
+	if !enter_depth(p) {
+		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+	}
+	defer exit_depth(p)
 
 	// Async arrow or async(...) call disambiguation.
 	if intrinsics.unlikely(at(p, .Async)) && !lexer.token_is_escaped(p.cur_tok) {
@@ -1361,12 +1370,39 @@ parse_private_identifier :: proc(p: ^Parser) -> ^ast.Private_Ident {
 }
 
 @(require_results)
-parse_numeric_literal :: proc(p: ^Parser) -> ^ast.Numeric_Literal {
+parse_numeric_literal :: proc(p: ^Parser) -> ^ast.Numeric_Literal #no_bounds_check {
 	tok := p.cur_tok
 	span := lexer.token_span(tok)
 	raw := cur_src(p)
 	has_sep := lexer.token_has_separator(tok)
 
+	// Fast path: 1..=15 digit decimal integer without separators (exact in IEEE-754 f64; ~95% of numbers).
+	if intrinsics.likely(tok.kind == .Decimal && !has_sep && len(raw) >= 1 && len(raw) <= 15) {
+		bytes := raw_data(raw)
+		n := len(raw)
+		flags: ast.Numeric_Lit_Flags
+		if intrinsics.unlikely(n > 1 && bytes[0] == '0') {
+			flags += {.Has_Leading_Zero}
+		}
+		acc: u64 = 0
+		for i in 0 ..< n {
+			acc = acc * 10 + u64(bytes[i] - '0')
+		}
+		bump_any(p)
+		return alloc_numeric_literal(p, span, .Decimal, flags, f64(acc), raw)
+	}
+
+	return _parse_numeric_literal_slow(p, tok, span, raw, has_sep)
+}
+
+@(private = "file", require_results)
+_parse_numeric_literal_slow :: #force_no_inline proc(
+	p: ^Parser,
+	tok: lexer.Token,
+	span: sp.Span,
+	raw: string,
+	has_sep: bool,
+) -> ^ast.Numeric_Literal {
 	flags: ast.Numeric_Lit_Flags
 	if has_sep {
 		flags += {.Has_Separator}

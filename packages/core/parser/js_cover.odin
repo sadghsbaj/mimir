@@ -352,6 +352,19 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 				ctx_restore(p, prev_ctx)
 			}
 		}
+	} else if !_can_start_ts_arrow_param(cur_kind(p)) {
+		// Unambiguous non-arrow parenthesized expression (e.g. `return (<div />)`, `(!x)`, `(1 + 2)`, `(("a"))`).
+		// Skips Cover_Scratch, 104B Cover_Element, and arrow disambiguation completely.
+		prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
+		expr_start := cur_start(p)
+		first := parse_assignment_expression_or_higher(p)
+		inner := first
+		if intrinsics.unlikely(at(p, .Comma) && !has_fatal_error(p)) {
+			inner = parse_sequence_expr_rest(p, expr_start, first)
+		}
+		ctx_restore(p, prev_ctx)
+		_ = expect_closing(p, .R_Paren, open_span)
+		return _finish_paren_single_expr(p, start, p.prev_token_end, inner)
 	} else {
 		have_ts_cp := false
 		ts_cp: Parser_Checkpoint = ---

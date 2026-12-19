@@ -721,6 +721,65 @@ rewrite_last_collected_token :: proc "contextless" (l: ^Lexer, tok: Token) {
 
 // --- Token text & batch helpers ---
 
+// Fast 1-byte peek skipping horizontal ASCII space/tab (`' '` / `'\t'`) at `l.pos`.
+// Returns `(byte, true)` if a non-hspace ASCII byte (< 0x80) is available and `host_stops` is empty,
+// or `(0, false)` at EOF / non-ASCII / host-stop mode (caller falls back to full lexer checkpoint).
+@(require_results)
+peek_next_non_hspace_ascii :: #force_inline proc "contextless" (l: ^Lexer) -> (u8, bool) #no_bounds_check {
+	if intrinsics.unlikely(.Has_Host_Stops in l.fast_flags) {
+		return 0, false
+	}
+	pos := l.pos
+	n := u32(len(l.bytes))
+	raw := raw_data(l.bytes)
+	for pos < n {
+		b := raw[pos]
+		if b == ' ' || b == '\t' {
+			pos += 1
+			continue
+		}
+		if b < 0x80 {
+			return b, true
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+// Fast unchecked raw source slice for tokens guaranteed to have been produced by `l`
+// (invariant: l != nil && l.base_offset <= tok.start <= tok.end <= l.base_offset + len(l.bytes)).
+@(require_results)
+token_raw_unchecked :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) -> string #no_bounds_check {
+	base := l.base_offset
+	lo := tok.start - base
+	hi := tok.end - base
+	return string(raw_data(l.bytes)[lo:hi])
+}
+
+// Fast unchecked identifier string (zero-copy unless escaped; strips leading '#' for Private_Ident).
+@(require_results)
+token_ident_str_unchecked :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) -> string #no_bounds_check {
+	if intrinsics.unlikely(.Escaped in tok.flags) {
+		return _token_ident_str_escaped(l, tok)
+	}
+	raw := token_raw_unchecked(l, tok)
+	if intrinsics.unlikely(tok.kind == .Private_Ident) && len(raw) > 0 {
+		if raw[0] == '#' {
+			return raw[1:]
+		}
+	}
+	return raw
+}
+
+// Fast unchecked identifier string when caller already knows `tok.kind != .Private_Ident`.
+@(require_results)
+token_plain_ident_str_unchecked :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) -> string #no_bounds_check {
+	if intrinsics.unlikely(.Escaped in tok.flags) {
+		return _token_ident_str_escaped(l, tok)
+	}
+	return token_raw_unchecked(l, tok)
+}
+
 // Return the exact raw source slice covered by tok (zero-copy).
 @(require_results)
 token_raw :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) -> string {
