@@ -20,16 +20,16 @@ Token_Flag :: enum u8 {
 Token_Flags :: bit_set[Token_Flag; u16]
 #assert(size_of(Token_Flags) == 2 && align_of(Token_Flags) == 2)
 
-// Compact 12-byte token record with host-file half-open byte span [start, end).
-Token :: struct {
+// 16-byte 8-byte-aligned token record with host-file half-open byte span [start, end).
+// 8-byte alignment ensures single 64-bit load/store of [start, end) without x86 STLF stalls.
+Token :: struct #align(8) {
 	start: u32,
 	end:   u32,
 	flags: Token_Flags,
 	kind:  Token_Kind,
-	_pad:  u8,
 }
 
-#assert(size_of(Token) == 12 && align_of(Token) == 4)
+#assert(size_of(Token) == 16 && align_of(Token) == 8)
 
 // Token kind enum with contiguous ranges verified by compile-time assertions.
 Token_Kind :: enum u8 {

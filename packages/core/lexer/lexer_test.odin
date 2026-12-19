@@ -26,8 +26,8 @@ _make_sf :: proc(
 
 @(test)
 test_layout_and_kind_ranges :: proc(t: ^testing.T) {
-	testing.expect_value(t, size_of(Token), 12)
-	testing.expect_value(t, align_of(Token), 4)
+	testing.expect_value(t, size_of(Token), 16)
+	testing.expect_value(t, align_of(Token), 8)
 	testing.expect_value(t, size_of(Token_Flags), 2)
 	testing.expect_value(t, align_of(Token_Flags), 2)
 	testing.expect_value(t, size_of(Token_Kind), 1)

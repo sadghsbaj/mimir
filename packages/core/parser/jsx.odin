@@ -10,16 +10,12 @@ import "mimir:lexer"
 import sp "mimir:span"
 import "mimir:str"
 
-// Internal value union representing a parsed closing tag (`</Foo>` or `</>`).
+// Discriminant returned by `_parse_jsx_children_and_closing_into` (avoids 48B union return copies).
 @(private = "file")
-_Jsx_Closing_Fragment :: struct {
-	span: sp.Span,
-}
-
-@(private = "file")
-_Jsx_Closing :: union {
-	ast.Jsx_Closing_Element,
-	_Jsx_Closing_Fragment,
+_Jsx_Closing_Kind :: enum u8 {
+	None     = 0,
+	Element  = 1,
+	Fragment = 2,
 }
 
 // Parse a JSX element or fragment starting at `<`.
@@ -229,27 +225,24 @@ parse_jsx_fragment :: proc(
 
 	advance_for_jsx_child(p) // consume `>` and lex first JSX child
 	open_span := end_span(p, start)
-	children, closing := _parse_jsx_children_and_closing(p, in_jsx_child)
+	closing_el: ast.Jsx_Closing_Element = ---
+	children, closing_kind, frag_close_span := _parse_jsx_children_and_closing_into(p, in_jsx_child, &closing_el)
 
 	close_span: sp.Span
-	has_close := false
-	switch c in closing {
-	case _Jsx_Closing_Fragment:
-		close_span = c.span
-		has_close = true
-	case ast.Jsx_Closing_Element:
+	switch closing_kind {
+	case .Fragment:
+		close_span = frag_close_span
+	case .Element:
 		_emit_jsx_tag_mismatch(
 			p,
 			open_span,
-			ast.jsx_element_name_span(c.name),
+			ast.jsx_element_name_span(closing_el.name),
 			"<>",
-			_span_src(p, ast.jsx_element_name_span(c.name)),
+			_span_src(p, ast.jsx_element_name_span(closing_el.name)),
 			false,
 		)
-		close_span = c.span
-		has_close = true
-	}
-	if !has_close {
+		close_span = closing_el.span
+	case .None:
 		close_span = sp.empty_at(cur_start(p))
 	}
 
@@ -301,17 +294,20 @@ _parse_jsx_element_rest :: proc(
 	_parse_jsx_opening_element_into(p, start, name, in_jsx_child, &el.opening_element)
 	el.children = nil
 	el.has_closing = false
-	el.closing_element = {}
 
 	if !el.opening_element.self_closing && !has_fatal_error(p) {
-		parsed_children, closing := _parse_jsx_children_and_closing(p, in_jsx_child)
+		parsed_children, closing_kind, frag_close_span := _parse_jsx_children_and_closing_into(
+			p,
+			in_jsx_child,
+			&el.closing_element,
+		)
 		el.children = parsed_children
 
-		switch c in closing {
-		case ast.Jsx_Closing_Element:
-			if !jsx_element_name_eq(el.opening_element.name, c.name) {
+		switch closing_kind {
+		case .Element:
+			if !jsx_element_name_eq(el.opening_element.name, el.closing_element.name) {
 				open_name_span := ast.jsx_element_name_span(el.opening_element.name)
-				close_name_span := ast.jsx_element_name_span(c.name)
+				close_name_span := ast.jsx_element_name_span(el.closing_element.name)
 				_emit_jsx_tag_mismatch(
 					p,
 					open_name_span,
@@ -321,21 +317,25 @@ _parse_jsx_element_rest :: proc(
 					false,
 				)
 			}
-			el.closing_element = c
 			el.has_closing = true
-		case _Jsx_Closing_Fragment:
+		case .Fragment:
+			el.closing_element = {}
 			if !has_fatal_error(p) {
 				open_name_span := ast.jsx_element_name_span(el.opening_element.name)
 				_emit_jsx_tag_mismatch(
 					p,
 					open_name_span,
-					c.span,
+					frag_close_span,
 					_span_src(p, open_name_span),
 					"</>",
 					true,
 				)
 			}
+		case .None:
+			el.closing_element = {}
 		}
+	} else {
+		el.closing_element = {}
 	}
 
 	el_span := end_span(p, start)
@@ -560,12 +560,14 @@ _parse_jsx_member_expression :: proc(
 // --- JSX Children & Closing Tag ---
 
 @(private = "file", require_results)
-_parse_jsx_children_and_closing :: proc(
+_parse_jsx_children_and_closing_into :: proc(
 	p: ^Parser,
 	in_jsx_child: bool,
+	closing_out: ^ast.Jsx_Closing_Element,
 ) -> (
 	[]ast.Jsx_Child,
-	_Jsx_Closing,
+	_Jsx_Closing_Kind,
+	sp.Span,
 ) {
 	// Zero-child fast-exit (`</...>` immediately after `>`) before initializing Small_Buf.
 	if !has_fatal_error(p) && cur_kind(p) == .L_Angle {
@@ -574,27 +576,32 @@ _parse_jsx_children_and_closing :: proc(
 		first_k := cur_kind(p)
 		if first_k == .Slash {
 			advance_ident_name(p) // consume `/` and lex closing tag name (or `>`)
-			return nil, _parse_jsx_closing_inline(p, first_start, in_jsx_child)
+			ck, fspan := _parse_jsx_closing_inline_into(p, first_start, in_jsx_child, closing_out)
+			return nil, ck, fspan
 		}
 		children: Small_Buf(ast.Jsx_Child, 8) = ---
 		small_buf_init(&children)
 		if first_k == .R_Angle {
 			frag := parse_jsx_fragment(p, first_start, true)
-			small_buf_push(&children, ast.Jsx_Child(frag), p.a)
+			if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+				slot^ = frag
+			}
 		} else if lexer.kind_is_identifier_name(first_k) {
 			elem := parse_jsx_element(p, first_start, true)
-			small_buf_push(&children, ast.Jsx_Child(elem), p.a)
+			if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+				slot^ = elem
+			}
 		} else {
 			tok_span := lexer.token_span(p.cur_tok)
 			unexpected(p)
-			return nil, _Jsx_Closing_Fragment{span = tok_span}
+			return nil, .Fragment, tok_span
 		}
-		return _parse_jsx_children_loop(p, &children, in_jsx_child)
+		return _parse_jsx_children_loop(p, &children, in_jsx_child, closing_out)
 	}
 
 	children: Small_Buf(ast.Jsx_Child, 8) = ---
 	small_buf_init(&children)
-	return _parse_jsx_children_loop(p, &children, in_jsx_child)
+	return _parse_jsx_children_loop(p, &children, in_jsx_child, closing_out)
 }
 
 @(private = "file", require_results)
@@ -602,16 +609,15 @@ _parse_jsx_children_loop :: #force_inline proc(
 	p: ^Parser,
 	children: ^Small_Buf(ast.Jsx_Child, 8),
 	in_jsx_child: bool,
+	closing_out: ^ast.Jsx_Closing_Element,
 ) -> (
 	[]ast.Jsx_Child,
-	_Jsx_Closing,
+	_Jsx_Closing_Kind,
+	sp.Span,
 ) {
-	closing: _Jsx_Closing
-
 	for {
 		if has_fatal_error(p) {
-			closing = _Jsx_Closing_Fragment{span = lexer.token_span(p.cur_tok)}
-			break
+			return small_buf_finish(p, children), .Fragment, lexer.token_span(p.cur_tok)
 		}
 
 		#partial switch cur_kind(p) {
@@ -631,13 +637,12 @@ _parse_jsx_children_loop :: #force_inline proc(
 				}
 			} else if k == .Slash {
 				advance_ident_name(p) // consume `/` and lex closing tag name (or `>`)
-				closing = _parse_jsx_closing_inline(p, start, in_jsx_child)
-				return small_buf_finish(p, children), closing
+				ck, fspan := _parse_jsx_closing_inline_into(p, start, in_jsx_child, closing_out)
+				return small_buf_finish(p, children), ck, fspan
 			} else {
 				tok_span := lexer.token_span(p.cur_tok)
 				unexpected(p)
-				closing = _Jsx_Closing_Fragment{span = tok_span}
-				return small_buf_finish(p, children), closing
+				return small_buf_finish(p, children), .Fragment, tok_span
 			}
 
 		case .L_Curly:
@@ -671,27 +676,28 @@ _parse_jsx_children_loop :: #force_inline proc(
 		case:
 			tok_span := lexer.token_span(p.cur_tok)
 			unexpected(p)
-			closing = _Jsx_Closing_Fragment{span = tok_span}
-			return small_buf_finish(p, children), closing
+			return small_buf_finish(p, children), .Fragment, tok_span
 		}
 	}
-
-	return small_buf_finish(p, children), closing
 }
 
 @(private = "file", require_results)
-_parse_jsx_closing_inline :: proc(
+_parse_jsx_closing_inline_into :: proc(
 	p: ^Parser,
 	open_angle_start: u32,
 	in_jsx_child: bool,
-) -> _Jsx_Closing {
+	closing_out: ^ast.Jsx_Closing_Element,
+) -> (
+	_Jsx_Closing_Kind,
+	sp.Span,
+) {
 	if at(p, .R_Angle) {
 		if in_jsx_child {
 			advance_for_jsx_child(p)
 		} else {
 			bump_any(p)
 		}
-		return _Jsx_Closing_Fragment{span = end_span(p, open_angle_start)}
+		return .Fragment, end_span(p, open_angle_start)
 	}
 
 	name := _parse_jsx_element_name(p, true)
@@ -704,10 +710,9 @@ _parse_jsx_closing_inline :: proc(
 	if intrinsics.unlikely(has_any_error(p)) {
 		close_span = enclose_span(close_span, ast.jsx_element_name_span(name))
 	}
-	return ast.Jsx_Closing_Element{
-		span = close_span,
-		name = name,
-	}
+	closing_out.span = close_span
+	closing_out.name = name
+	return .Element, {}
 }
 
 @(private = "file", require_results)
@@ -831,7 +836,7 @@ _parse_jsx_attributes :: proc(p: ^Parser) -> []ast.Jsx_Attribute_Item {
 }
 
 @(private = "file", require_results)
-_parse_jsx_attribute :: proc(p: ^Parser) -> ast.Jsx_Attribute {
+_parse_jsx_attribute :: #force_inline proc(p: ^Parser) -> ast.Jsx_Attribute {
 	start := cur_start(p)
 	name := _parse_jsx_attribute_name(p)
 	value: ast.Jsx_Attribute_Value
