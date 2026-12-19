@@ -77,7 +77,18 @@ Read [dev-2026-12 verified reference](./references/dev-2026-12.md) for full sign
   - `#no_alias` on hot slice/string/dynamic-array parameters.
   - `map_entry`, `non_zero_make`/`non_zero_append`, `virtual.new`/`virtual.make`.
 
-## 4. Verification Checklist Before Finishing Any Odin Edit
+## 4. Hot-Path Performance Guardrails (Empirically Verified in Mimir)
+
+Read [empirically verified performance patterns](./references/perf-patterns.md) before writing or optimizing hot-path parsers, scanners, checkers, formatters, or linters. Core defaults to apply from line 1 (and exact caveats to respect):
+- **Correctness first, micro-tuning second:** Get unit, conformance, fuzz, leak, and ASan gates green before `perf`/`objdump`-driven micro-optimizations.
+- **No hidden stack `memset`s:** Never put a `map` value directly inside a hot stack struct (causes full-struct `memset` even with `= ---`); keep overflow maps behind a cold `^map` pointer.
+- **No `[dynamic]` arrays for recursive parser scratches/stacks:** `resize(&arr, base)` calls `runtime::_resize_dynamic_array` on every node; use a stack-backed `Scratch($T)` with 1-instruction `s.len = base` truncation and cold arena spill.
+- **Reuse heavy embedded sessions:** Use `mimir:parser.Embedded_Session` (with `skip_module_record = true` and `nested` re-entrancy chaining) instead of per-expression `parse_expression_prefix` (~1.8 KB init each).
+- **In-place arena writes & small-slice copies:** On proven hot AST nodes, write fields directly into `arena.alloc_uninit` (ONLY when every field is assigned — `arena.reset()` reuses dirty memory!), and use an inline loop for `n <= 4` slice copies instead of glibc `memmove`.
+- **Single-pass scanning:** Use compile-time `@(rodata) [256]u8` flag LUTs and fuse `&`/`\r`/escape tracking into SIMD stop scans.
+- **Fair profiling discipline:** Verify hot procs with `perf` + `objdump` (zero unexpected `memset`/`_resize_dynamic_array`), benchmark at default `-o:speed` (never global `-no-bounds-check`), and append new empirically verified patterns (with caveats) to [perf-patterns.md](./references/perf-patterns.md).
+
+## 5. Verification Checklist Before Finishing Any Odin Edit
 1. Strict `odin check` passes with zero errors and zero warnings (`-warnings-as-errors`).
 2. `odin test` passes with `-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true` (zero leaks, zero bad frees).
 3. Hot-path / memory-sensitive packages pass `-sanitize:address` and explicit-allocator checks.
