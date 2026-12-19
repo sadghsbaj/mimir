@@ -831,15 +831,15 @@ _load_files_internal :: proc(
 		wave_end := len(pending_files)
 		wave_len := wave_end - wave_start
 
-		if can_parallel_fs && wave_len >= 8 {
-			MAX_PARSE_WORKERS :: 16
+		if can_parallel_fs && wave_len >= 16 {
+			MAX_PARSE_WORKERS :: 8
 			cores := os.get_processor_core_count()
 			if cores <= 0 {
 				cores = 4
 			}
-			// Reserve 1 core on <=4-core machines for concurrent lib pre-loading; scale up to 16 workers on high-core CPUs.
+			// Reserve 1 core on <=4-core machines for concurrent lib pre-loading; cap at 8 workers to keep RSS lean.
 			max_w := 3 if (bg_lib_started && cores <= 4) else min(cores, MAX_PARSE_WORKERS)
-			w_count := clamp(min(max_w, wave_len / 4), 1, MAX_PARSE_WORKERS)
+			w_count := clamp(min(max_w, wave_len / 8), 1, MAX_PARSE_WORKERS)
 			if w_count >= 2 {
 				// Assign deterministic Source_Ids upfront before workers start.
 				for k in 0 ..< wave_len {

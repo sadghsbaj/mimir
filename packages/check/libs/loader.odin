@@ -51,7 +51,7 @@ Lib_Set :: struct {
 _Lib_Worker_Arena :: arena.Arena
 
 @(private = "file")
-MAX_LIB_PARSE_WORKERS :: 8
+MAX_LIB_PARSE_WORKERS :: 4
 
 // Reusable parsed-AST cache for TypeScript standard library files (`lib.*.d.ts` and built-in prelude).
 // Owns a growing VM arena holding all lib source buffers, AST nodes, and metadata so multiple

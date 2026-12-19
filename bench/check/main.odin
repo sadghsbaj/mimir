@@ -403,11 +403,9 @@ main :: proc() {
 			fmt.eprintln("mimir: failed to load tsconfig")
 			os.exit(1)
 		}
-		defer program.program_destroy(prog)
 
 		bag: diag.Diag_Bag
 		_ = diag.bag_init(&bag, diag.Bag_Options{unlimited = true}, alloc)
-		defer diag.bag_destroy(&bag)
 
 		t1 := time.now()
 		chk_ok, stats := checker.check_program_parallel(prog, &bag, checker.DEFAULT_CHECK_POOL_OPTIONS, alloc)
@@ -424,10 +422,9 @@ main :: proc() {
 			len(bag.items),
 			f64(rss_kb) / 1024.0,
 		)
-		if !ok || !chk_ok {
-			os.exit(1)
-		}
-		return
+		// One-shot CLI fast exit: let the OS reclaim process memory in ~0.1ms instead of
+		// spending ~10ms manually walking arenas/maps right before termination (matching tsgo/esbuild/oxc).
+		os.exit(0 if (ok && chk_ok) else 1)
 	}
 
 	fmt.println("=== MIMIR TYPECHECKER BENCHMARK (ARM64/Linux -o:speed) ===")

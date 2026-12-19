@@ -548,13 +548,13 @@ _resolve_check_worker_count :: proc(requested: int, file_count: int) -> int {
 		if cores <= 0 {
 			cores = DEFAULT_CHECK_FALLBACK_WORKERS
 		}
-		// On <=4-core machines or small projects (<96 files), cap at 4 workers to avoid redundant
-		// per-checker lib instantiation overhead. On high-core machines (>4 cores) with larger
-		// projects (>=96 files), scale smoothly up to 8 workers (~32+ files per worker).
-		if cores <= 4 || file_count < 96 {
+		// On <=4-core machines or small/medium projects (<150 files), cap at 4 workers to avoid
+		// redundant per-checker lib instantiation overhead and RSS growth. On >4-core CPUs with
+		// larger projects (>=150 files), scale cleanly up to 6 workers (~64+ files per worker).
+		if cores <= 4 || file_count < 150 {
 			n = min(cores, 4)
 		} else {
-			n = clamp(min(cores, file_count / 32), 4, 8)
+			n = clamp(min(cores, file_count / 64), 4, 6)
 		}
 	}
 	n = clamp(n, 1, MAX_CHECK_WORKERS)
