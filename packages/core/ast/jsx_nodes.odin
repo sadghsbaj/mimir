@@ -11,44 +11,77 @@ import "mimir:syntax"
 
 // --- Value-Inlined JSX Sub-Structs (NOT boxed, NOT in Ast_Node) ---
 
-// JSX identifier (intrinsic tag name, attribute name, member property, or namespace segment).
+// JSX identifier (intrinsic tag name, member property, or namespace segment).
 // Never creates a JS/TS variable reference.
 Jsx_Identifier :: struct {
 	span: sp.Span,
 	name: string,
 }
 
-// Raw JSX string attribute value (`foo="bar"` or `foo='bar'`).
-Jsx_Attr_String :: struct {
-	span:  sp.Span,
-	value: str.JS_String,
-	flags: String_Lit_Flags,
+// Flat 32-byte value-inlined JSX child discriminant.
+Jsx_Child_Kind :: enum u8 {
+	Text                 = 0,
+	Element              = 1,
+	Fragment             = 2,
+	Expression_Container = 3,
+	Spread_Child         = 4,
 }
 
-// JSX expression container (`{expr}` or `{/* comment */}`) in attributes or children.
-// `expression == nil` represents an empty expression `{}` / `{/* comment */}` with `inner_span`
-// covering the interior span between `{` and `}`.
-Jsx_Expression_Container :: struct {
-	span:       sp.Span,
-	inner_span: sp.Span,
-	expression: Expr,
+// Raw-union payload for Jsx_Child (16 bytes, align 8).
+Jsx_Child_Payload :: struct #raw_union {
+	text:     string,
+	expr:     Expr,
+	element:  ^Jsx_Element,
+	fragment: ^Jsx_Fragment,
+	spread:   ^Jsx_Spread_Child,
 }
 
-// Raw text child inside a JSX element or fragment.
-// `contains_only_trivia_whitespaces` is true iff all characters are whitespace and at least one
-// line terminator (`\n`, `\r`, U+2028, U+2029) appears (matching TypeScript's JSX trivia rule).
-// `value` is the exact source slice (no duplicate `raw` field).
-Jsx_Text :: struct {
-	span:                             sp.Span,
-	value:                            string, // exact source slice (no duplicate `raw` field)
-	contains_only_trivia_whitespaces: bool,
+// Flat 32-byte value-inlined JSX child inside a Jsx_Element or Jsx_Fragment.
+// - `.Text`: `payload.text` is the exact source slice; `only_trivia` is true iff all characters
+//   are whitespace and at least one line terminator (`\n`, `\r`, U+2028, U+2029) appears.
+// - `.Expression_Container`: `payload.expr == nil` represents an empty expression `{}` / `{/* comment */}`;
+//   use `jsx_empty_expr_inner_span(c.span)` for the interior span.
+Jsx_Child :: struct {
+	span:        sp.Span,
+	payload:     Jsx_Child_Payload,
+	kind:        Jsx_Child_Kind,
+	only_trivia: bool, // used iff kind == .Text
 }
 
-// JSX attribute (`foo="bar"`, `foo={x}`, or boolean shorthand `disabled` with value == nil).
-Jsx_Attribute :: struct {
-	span:  sp.Span,
-	name:  Jsx_Attribute_Name,
-	value: Jsx_Attribute_Value, // nil for boolean shorthand attributes
+// Flat 56-byte value-inlined JSX attribute discriminant.
+Jsx_Attr_Kind :: enum u8 {
+	Boolean  = 0, // `disabled` (no value)
+	String   = 1, // `className="btn"` (value.str, str_flags, value_span)
+	Expr     = 2, // `onClick={fn}` (value.expr, value_span; value.expr == nil for empty `{}`)
+	Element  = 3, // `icon={<Icon />}` (value.element, value_span)
+	Fragment = 4, // `icon={<>...</>}` (value.fragment, value_span)
+	Spread   = 5, // `{...props}` (value.spread)
+}
+
+// Raw-union attribute name payload for Jsx_Attribute_Item (16 bytes, align 8).
+Jsx_Attr_Name_Payload :: struct #raw_union {
+	ident:      string,               // valid iff kind != .Spread && !is_namespaced
+	namespaced: ^Jsx_Namespaced_Name, // valid iff kind != .Spread && is_namespaced
+}
+
+// Raw-union attribute value payload for Jsx_Attribute_Item (16 bytes, align 8).
+Jsx_Attr_Value_Payload :: struct #raw_union {
+	str:      str.JS_String,
+	expr:     Expr,
+	element:  ^Jsx_Element,
+	fragment: ^Jsx_Fragment,
+	spread:   ^Jsx_Spread_Attribute,
+}
+
+// Flat 56-byte value-inlined JSX opening-element attribute or spread attribute.
+Jsx_Attribute_Item :: struct {
+	span:          sp.Span,
+	name:          Jsx_Attr_Name_Payload,
+	value:         Jsx_Attr_Value_Payload,
+	value_span:    sp.Span,
+	kind:          Jsx_Attr_Kind,
+	is_namespaced: bool,
+	str_flags:     String_Lit_Flags,
 }
 
 // JSX opening tag (`<Foo<T> bar="1" />` or `<div className={c}>`).
@@ -141,33 +174,4 @@ Jsx_Element_Name :: union {
 	^Jsx_Namespaced_Name,
 	^Jsx_Member_Expression,
 	^This_Expr,
-}
-
-// Value-inlined JSX attribute name (2 variants, 32B).
-Jsx_Attribute_Name :: union {
-	Jsx_Identifier,
-	^Jsx_Namespaced_Name,
-}
-
-// Value-inlined JSX attribute value (4 variants, 40B).
-Jsx_Attribute_Value :: union {
-	Jsx_Attr_String,
-	Jsx_Expression_Container,
-	^Jsx_Element,
-	^Jsx_Fragment,
-}
-
-// Value-inlined JSX opening-element attribute item (2 variants, 88B).
-Jsx_Attribute_Item :: union {
-	Jsx_Attribute,
-	^Jsx_Spread_Attribute,
-}
-
-// Value-inlined JSX child node (5 variants, 40B).
-Jsx_Child :: union {
-	Jsx_Text,
-	^Jsx_Element,
-	^Jsx_Fragment,
-	Jsx_Expression_Container,
-	^Jsx_Spread_Child,
 }

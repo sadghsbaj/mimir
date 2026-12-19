@@ -2854,26 +2854,28 @@ _bind_jsx_element :: proc(b: ^File_Binder, e: ^ast.Jsx_Element, parent_id: synta
 	_bind_jsx_element_name(b, open.name, e.id)
 	_bind_type_arg_instantiation(b, open.type_arguments, e.id)
 	for attr_item in open.attributes {
-		switch ai in attr_item {
-		case ast.Jsx_Attribute:
-			if ns, ok := ai.name.(^ast.Jsx_Namespaced_Name); ok {
-				_bind_jsx_namespaced_name(b, ns, e.id)
-			}
-			switch val in ai.value {
-			case ast.Jsx_Attr_String:
-			case ast.Jsx_Expression_Container:
-				_bind_jsx_expression_container(b, val, e.id)
-			case ^ast.Jsx_Element:
-				_bind_jsx_element(b, val, e.id)
-			case ^ast.Jsx_Fragment:
-				_bind_jsx_fragment(b, val, e.id)
-			}
-		case ^ast.Jsx_Spread_Attribute:
-			if ai == nil {
+		if attr_item.kind == .Spread {
+			sp_attr := attr_item.value.spread
+			if sp_attr == nil {
 				continue
 			}
-			_record_node(b, ai.id, ai, e.id)
-			_bind_expr(b, ai.argument, ai.id)
+			_record_node(b, sp_attr.id, sp_attr, e.id)
+			_bind_expr(b, sp_attr.argument, sp_attr.id)
+			continue
+		}
+		if attr_item.is_namespaced && attr_item.name.namespaced != nil {
+			_bind_jsx_namespaced_name(b, attr_item.name.namespaced, e.id)
+		}
+		switch attr_item.kind {
+		case .Boolean, .String, .Spread:
+		case .Expr:
+			if attr_item.value.expr != nil {
+				_bind_expr(b, attr_item.value.expr, e.id)
+			}
+		case .Element:
+			_bind_jsx_element(b, attr_item.value.element, e.id)
+		case .Fragment:
+			_bind_jsx_fragment(b, attr_item.value.fragment, e.id)
 		}
 	}
 	for ch in e.children {
@@ -2950,26 +2952,22 @@ _bind_jsx_member_expression :: proc(b: ^File_Binder, mem: ^ast.Jsx_Member_Expres
 
 @(private = "file")
 _bind_jsx_child :: proc(b: ^File_Binder, child: ast.Jsx_Child, parent_id: syntax.Node_Id) {
-	switch c in child {
-	case ast.Jsx_Text:
-	case ^ast.Jsx_Element:
-		_bind_jsx_element(b, c, parent_id)
-	case ^ast.Jsx_Fragment:
-		_bind_jsx_fragment(b, c, parent_id)
-	case ast.Jsx_Expression_Container:
-		_bind_jsx_expression_container(b, c, parent_id)
-	case ^ast.Jsx_Spread_Child:
-		if c != nil {
-			_record_node(b, c.id, c, parent_id)
-			_bind_expr(b, c.expression, c.id)
+	switch child.kind {
+	case .Text:
+	case .Element:
+		_bind_jsx_element(b, child.payload.element, parent_id)
+	case .Fragment:
+		_bind_jsx_fragment(b, child.payload.fragment, parent_id)
+	case .Expression_Container:
+		if child.payload.expr != nil {
+			_bind_expr(b, child.payload.expr, parent_id)
 		}
-	}
-}
-
-@(private = "file")
-_bind_jsx_expression_container :: proc(b: ^File_Binder, ec: ast.Jsx_Expression_Container, parent_id: syntax.Node_Id) {
-	if ec.expression != nil {
-		_bind_expr(b, ec.expression, parent_id)
+	case .Spread_Child:
+		sc := child.payload.spread
+		if sc != nil {
+			_record_node(b, sc.id, sc, parent_id)
+			_bind_expr(b, sc.expression, sc.id)
+		}
 	}
 }
 

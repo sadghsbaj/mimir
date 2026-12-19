@@ -869,32 +869,31 @@ _visit_jsx_attribute_item :: proc(
 	if item == nil || ctx.stopped {
 		return
 	}
-	switch &x in item^ {
-	case Jsx_Attribute:
-		if ns, ok := x.name.(^Jsx_Namespaced_Name); ok && ns != nil {
-			_visit_node(ns, v, tv, ctx)
+	if item.kind == .Spread {
+		if item.value.spread != nil {
+			_visit_node(item.value.spread, v, tv, ctx)
 		}
+		return
+	}
+	if item.is_namespaced && item.name.namespaced != nil {
+		_visit_node(item.name.namespaced, v, tv, ctx)
 		if ctx.stopped {
 			return
 		}
-		switch &val in x.value {
-		case Jsx_Attr_String:
-		case Jsx_Expression_Container:
-			if val.expression != nil {
-				_visit_expr(&val.expression, v, tv, ctx)
-			}
-		case ^Jsx_Element:
-			if val != nil {
-				_visit_node(val, v, tv, ctx)
-			}
-		case ^Jsx_Fragment:
-			if val != nil {
-				_visit_node(val, v, tv, ctx)
-			}
+	}
+	switch item.kind {
+	case .Boolean, .String, .Spread:
+	case .Expr:
+		if item.value.expr != nil {
+			_visit_expr(&item.value.expr, v, tv, ctx)
 		}
-	case ^Jsx_Spread_Attribute:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+	case .Element:
+		if item.value.element != nil {
+			_visit_node(item.value.element, v, tv, ctx)
+		}
+	case .Fragment:
+		if item.value.fragment != nil {
+			_visit_node(item.value.fragment, v, tv, ctx)
 		}
 	}
 }
@@ -904,23 +903,23 @@ _visit_jsx_child :: proc(child: ^Jsx_Child, v: ^Visitor, tv: ^Traverse_Visitor, 
 	if child == nil || ctx.stopped {
 		return
 	}
-	switch &x in child^ {
-	case Jsx_Text:
-	case ^Jsx_Element:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+	switch child.kind {
+	case .Text:
+	case .Element:
+		if child.payload.element != nil {
+			_visit_node(child.payload.element, v, tv, ctx)
 		}
-	case ^Jsx_Fragment:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+	case .Fragment:
+		if child.payload.fragment != nil {
+			_visit_node(child.payload.fragment, v, tv, ctx)
 		}
-	case Jsx_Expression_Container:
-		if x.expression != nil {
-			_visit_expr(&x.expression, v, tv, ctx)
+	case .Expression_Container:
+		if child.payload.expr != nil {
+			_visit_expr(&child.payload.expr, v, tv, ctx)
 		}
-	case ^Jsx_Spread_Child:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+	case .Spread_Child:
+		if child.payload.spread != nil {
+			_visit_node(child.payload.spread, v, tv, ctx)
 		}
 	}
 }

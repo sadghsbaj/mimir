@@ -77,17 +77,11 @@ package ast
 #assert(size_of(Property_Definition) == 88 && offset_of(Property_Definition, decorators) == 16)
 #assert(size_of(Accessor_Property) == 88 && offset_of(Accessor_Property, decorators) == 16)
 
-// --- Value-Inlined JSX Sub-Structs & Unions ---
+// --- Flat & Value-Inlined JSX Sub-Structs & Unions ---
 #assert(size_of(Jsx_Identifier) == 24 && align_of(Jsx_Identifier) == 8)
-#assert(size_of(Jsx_Attr_String) == 32 && align_of(Jsx_Attr_String) == 8)
-#assert(size_of(Jsx_Expression_Container) == 32 && align_of(Jsx_Expression_Container) == 8)
-#assert(size_of(Jsx_Text) == 32 && align_of(Jsx_Text) == 8)
 #assert(size_of(Jsx_Element_Name) == 32 && align_of(Jsx_Element_Name) == 8)
-#assert(size_of(Jsx_Attribute_Name) == 32 && align_of(Jsx_Attribute_Name) == 8)
-#assert(size_of(Jsx_Attribute_Value) == 40 && align_of(Jsx_Attribute_Value) == 8)
-#assert(size_of(Jsx_Attribute) == 80 && align_of(Jsx_Attribute) == 8)
-#assert(size_of(Jsx_Attribute_Item) == 88 && align_of(Jsx_Attribute_Item) == 8)
-#assert(size_of(Jsx_Child) == 40 && align_of(Jsx_Child) == 8)
+#assert(size_of(Jsx_Attribute_Item) == 56 && align_of(Jsx_Attribute_Item) == 8)
+#assert(size_of(Jsx_Child) == 32 && align_of(Jsx_Child) == 8)
 #assert(size_of(Jsx_Opening_Element) == 72 && align_of(Jsx_Opening_Element) == 8)
 #assert(size_of(Jsx_Closing_Element) == 40 && align_of(Jsx_Closing_Element) == 8)
 

@@ -322,22 +322,27 @@ test_jsx_text_trivia_whitespace_and_raw_strings :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(root.children), 5)
 
 	// Child 0: "\n  " -> trivia whitespace
-	t0 := root.children[0].(ast.Jsx_Text)
-	testing.expect_value(t, t0.value, "\n  ")
-	testing.expect(t, t0.contains_only_trivia_whitespaces, "newline + spaces must be trivia whitespace")
+	t0 := root.children[0]
+	testing.expect_value(t, t0.kind, ast.Jsx_Child_Kind.Text)
+	testing.expect_value(t, t0.payload.text, "\n  ")
+	testing.expect(t, t0.only_trivia, "newline + spaces must be trivia whitespace")
 
 	// Child 1: <span> </span> -> single space without newline is NOT trivia!
-	span_el := root.children[1].(^ast.Jsx_Element)
+	testing.expect_value(t, root.children[1].kind, ast.Jsx_Child_Kind.Element)
+	span_el := root.children[1].payload.element
 	testing.expect_value(t, len(span_el.children), 1)
-	span_txt := span_el.children[0].(ast.Jsx_Text)
-	testing.expect_value(t, span_txt.value, " ")
-	testing.expect(t, !span_txt.contains_only_trivia_whitespaces, "space without newline is significant text")
+	span_txt := span_el.children[0]
+	testing.expect_value(t, span_txt.kind, ast.Jsx_Child_Kind.Text)
+	testing.expect_value(t, span_txt.payload.text, " ")
+	testing.expect(t, !span_txt.only_trivia, "space without newline is significant text")
 
 	// Child 3: <p>Hello</p> -> non-whitespace
-	p_el := root.children[3].(^ast.Jsx_Element)
-	p_txt := p_el.children[0].(ast.Jsx_Text)
-	testing.expect_value(t, p_txt.value, "Hello")
-	testing.expect(t, !p_txt.contains_only_trivia_whitespaces)
+	testing.expect_value(t, root.children[3].kind, ast.Jsx_Child_Kind.Element)
+	p_el := root.children[3].payload.element
+	p_txt := p_el.children[0]
+	testing.expect_value(t, p_txt.kind, ast.Jsx_Child_Kind.Text)
+	testing.expect_value(t, p_txt.payload.text, "Hello")
+	testing.expect(t, !p_txt.only_trivia)
 
 	// Raw JSX string attribute: raw newlines + backslash legacy octal + no escape decoding.
 	raw_str_src := "<Input a=\"line1\nline2\" b='\\9\\07\\x' c=\"a\\\" />;"
@@ -349,12 +354,15 @@ test_jsx_text_trivia_whitespace_and_raw_strings :: proc(t: ^testing.T) {
 
 	inp := res2.program.body[0].(^ast.Expr_Stmt).expression.(^ast.Jsx_Element)
 	testing.expect_value(t, len(inp.opening_element.attributes), 3)
-	attr0 := inp.opening_element.attributes[0].(ast.Jsx_Attribute)
-	attr1 := inp.opening_element.attributes[1].(ast.Jsx_Attribute)
-	attr2 := inp.opening_element.attributes[2].(ast.Jsx_Attribute)
-	testing.expect_value(t, string(attr0.value.(ast.Jsx_Attr_String).value), "line1\nline2")
-	testing.expect_value(t, string(attr1.value.(ast.Jsx_Attr_String).value), "\\9\\07\\x")
-	testing.expect_value(t, string(attr2.value.(ast.Jsx_Attr_String).value), "a\\")
+	attr0 := inp.opening_element.attributes[0]
+	attr1 := inp.opening_element.attributes[1]
+	attr2 := inp.opening_element.attributes[2]
+	testing.expect_value(t, attr0.kind, ast.Jsx_Attr_Kind.String)
+	testing.expect_value(t, attr1.kind, ast.Jsx_Attr_Kind.String)
+	testing.expect_value(t, attr2.kind, ast.Jsx_Attr_Kind.String)
+	testing.expect_value(t, string(attr0.value.str), "line1\nline2")
+	testing.expect_value(t, string(attr1.value.str), "\\9\\07\\x")
+	testing.expect_value(t, string(attr2.value.str), "a\\")
 }
 
 // =============================================================================
@@ -431,7 +439,8 @@ test_jsx_tag_classification_generics_and_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(list_el.opening_element.type_arguments.params), 1)
 	box_el := res.program.body[10].(^ast.Expr_Stmt).expression.(^ast.Jsx_Element)
 	testing.expect(t, box_el.opening_element.type_arguments != nil, "<Box<string>>hello</Box> must have type_arguments")
-	testing.expect_value(t, box_el.children[0].(ast.Jsx_Text).value, "hello")
+	testing.expect_value(t, box_el.children[0].kind, ast.Jsx_Child_Kind.Text)
+	testing.expect_value(t, box_el.children[0].payload.text, "hello")
 
 	// Verify all concrete JSX Ast_Kinds used above are represented in present_kinds!
 	for k in ast.Ast_Kind.Jsx_Element ..= ast.Ast_Kind.Jsx_Spread_Child {

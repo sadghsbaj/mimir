@@ -1632,19 +1632,23 @@ obj.default;
 		testing.expect(t, !el0.has_closing, "el0 has_closing must be false")
 		testing.expect_value(t, len(el0.children), 0)
 
-		// Verify Jsx_Element (6 attrs -> Small_Buf spill, Jsx_Attribute with/without value, Jsx_Text, empty child element)
+		// Verify Jsx_Element (6 attrs -> Small_Buf spill, flat Jsx_Attribute_Item with/without value, flat Jsx_Child text & empty child element)
 		vd14 := res.program.body[14].(^ast.Variable_Declaration)
 		el1 := vd14.declarations[0].init.(^ast.Jsx_Element)
 		testing.expect_value(t, el1.opening_element.self_closing, false)
 		testing.expect_value(t, len(el1.opening_element.attributes), 6)
 		testing.expect(t, el1.has_closing, "el1 has_closing must be true")
-		disabled_attr := el1.opening_element.attributes[2].(ast.Jsx_Attribute)
-		testing.expect(t, disabled_attr.value == nil, "boolean shorthand attr value must be nil")
-		span_el := el1.children[0].(^ast.Jsx_Element)
-		hi_txt := span_el.children[0].(ast.Jsx_Text)
-		testing.expect_value(t, hi_txt.contains_only_trivia_whitespaces, false)
-		testing.expect_value(t, hi_txt.value, "hi")
-		empty_div := el1.children[1].(^ast.Jsx_Element)
+		disabled_attr := el1.opening_element.attributes[2]
+		testing.expect_value(t, disabled_attr.kind, ast.Jsx_Attr_Kind.Boolean)
+		testing.expect_value(t, disabled_attr.is_namespaced, false)
+		testing.expect_value(t, disabled_attr.name.ident, "disabled")
+		testing.expect_value(t, el1.children[0].kind, ast.Jsx_Child_Kind.Element)
+		span_el := el1.children[0].payload.element
+		testing.expect_value(t, span_el.children[0].kind, ast.Jsx_Child_Kind.Text)
+		testing.expect_value(t, span_el.children[0].only_trivia, false)
+		testing.expect_value(t, span_el.children[0].payload.text, "hi")
+		testing.expect_value(t, el1.children[1].kind, ast.Jsx_Child_Kind.Element)
+		empty_div := el1.children[1].payload.element
 		testing.expect_value(t, len(empty_div.children), 0)
 
 		// Verify `<this>ok</this>` matches This_Expr on both opening and closing tags

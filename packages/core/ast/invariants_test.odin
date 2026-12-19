@@ -1298,28 +1298,32 @@ test_jsx_inlined_spans_traverse_and_offset :: proc(t: ^testing.T) {
 	folded_c := Ident_Ref{span = sp.from_bounds(20, 21), id = syntax.Node_Id(8), name = "y2"}
 
 	attrs := [2]Jsx_Attribute_Item{
-		Jsx_Attribute{
-			span  = sp.from_bounds(6, 11),
-			name  = Jsx_Identifier{span = sp.from_bounds(6, 7), name = "a"},
-			value = Jsx_Expression_Container{
-				span       = sp.from_bounds(8, 11),
-				inner_span = sp.from_bounds(9, 10),
-				expression = &attr_expr,
-			},
+		Jsx_Attribute_Item{
+			span       = sp.from_bounds(6, 11),
+			name       = {ident = "a"},
+			value      = {expr = &attr_expr},
+			value_span = sp.from_bounds(8, 11),
+			kind       = .Expr,
 		},
-		Jsx_Attribute{
-			span  = sp.from_bounds(12, 18),
-			name  = Jsx_Identifier{span = sp.from_bounds(12, 13), name = "b"},
-			value = Jsx_Attr_String{span = sp.from_bounds(14, 18), value = "hi"},
+		Jsx_Attribute_Item{
+			span       = sp.from_bounds(12, 18),
+			name       = {ident = "b"},
+			value      = {str = "hi"},
+			value_span = sp.from_bounds(14, 18),
+			kind       = .String,
 		},
 	}
 	children := [2]Jsx_Child{
-		Jsx_Expression_Container{
-			span       = sp.from_bounds(19, 22),
-			inner_span = sp.from_bounds(20, 21),
-			expression = &child_expr,
+		Jsx_Child{
+			span    = sp.from_bounds(19, 22),
+			payload = {expr = &child_expr},
+			kind    = .Expression_Container,
 		},
-		Jsx_Text{span = sp.from_bounds(22, 24), value = "ok"},
+		Jsx_Child{
+			span    = sp.from_bounds(22, 24),
+			payload = {text = "ok"},
+			kind    = .Text,
+		},
 	}
 
 	el := Jsx_Element{
@@ -1346,18 +1350,30 @@ test_jsx_inlined_spans_traverse_and_offset :: proc(t: ^testing.T) {
 		body          = body[:],
 	}
 
-	// Verify value-inlined JSX span helpers (live + nil + typed-nil).
+	// Verify flat & value-inlined JSX span helpers (live + nil + typed-nil).
 	testing.expect_value(t, jsx_element_name_span(Jsx_Identifier{span = sp.from_bounds(1, 4), name = "div"}), sp.from_bounds(1, 4))
 	testing.expect_value(t, jsx_element_name_span(nil), sp.SPAN_NONE)
 	testing.expect_value(t, jsx_element_name_span((^Ident_Ref)(nil)), sp.SPAN_NONE)
 	testing.expect_value(t, jsx_attribute_item_span(attrs[0]), sp.from_bounds(6, 11))
-	testing.expect_value(t, jsx_attribute_item_span((^Jsx_Spread_Attribute)(nil)), sp.SPAN_NONE)
-	testing.expect_value(t, jsx_attribute_name_span(Jsx_Identifier{span = sp.from_bounds(6, 7), name = "a"}), sp.from_bounds(6, 7))
-	testing.expect_value(t, jsx_attribute_value_span(Jsx_Attr_String{span = sp.from_bounds(14, 18), value = "hi"}), sp.from_bounds(14, 18))
+	testing.expect_value(t, jsx_attribute_item_span(Jsx_Attribute_Item{span = sp.SPAN_NONE, kind = .Spread}), sp.SPAN_NONE)
+	testing.expect_value(t, jsx_attribute_name_span(attrs[0]), sp.from_bounds(6, 7))
+	testing.expect_value(t, jsx_attribute_name_span(Jsx_Attribute_Item{kind = .Spread}), sp.SPAN_NONE)
+	ns_attr := Jsx_Namespaced_Name{
+		span      = sp.from_bounds(6, 12),
+		namespace = Jsx_Identifier{span = sp.from_bounds(6, 9), name = "xml"},
+		name      = Jsx_Identifier{span = sp.from_bounds(10, 12), name = "id"},
+	}
+	testing.expect_value(
+		t,
+		jsx_attribute_name_span(Jsx_Attribute_Item{span = sp.from_bounds(6, 12), name = {namespaced = &ns_attr}, is_namespaced = true}),
+		sp.from_bounds(6, 12),
+	)
 	testing.expect_value(t, jsx_child_span(children[0]), sp.from_bounds(19, 22))
 	testing.expect_value(t, jsx_child_span(children[1]), sp.from_bounds(22, 24))
+	testing.expect_value(t, jsx_empty_expr_inner_span(sp.from_bounds(10, 12)), sp.from_bounds(11, 11))
+	testing.expect_value(t, jsx_empty_expr_inner_span(sp.from_bounds(10, 20)), sp.from_bounds(11, 19))
 
-	// Verify node_at_offset descends through value-inlined opening_element, attributes, children, and closing_element.
+	// Verify node_at_offset descends through flat opening_element, attributes, children, and closing_element.
 	n_open, ok_open := node_at_offset(&prog, 2, .Inclusive_End)
 	testing.expect(t, ok_open && node_rawptr(n_open) == rawptr(&open_comp))
 	n_attr, ok_attr := node_at_offset(&prog, 9, .Inclusive_End)
@@ -1367,7 +1383,7 @@ test_jsx_inlined_spans_traverse_and_offset :: proc(t: ^testing.T) {
 	n_close, ok_close := node_at_offset(&prog, 28, .Inclusive_End)
 	testing.expect(t, ok_close && node_rawptr(n_close) == rawptr(&close_comp))
 
-	// Verify traverse_program mutates Expr slots in-place inside value-inlined Jsx_Expression_Containers!
+	// Verify traverse_program mutates Expr slots in-place inside flat Jsx_Attribute_Item & Jsx_Child!
 	Rewrite_Ctx :: struct {
 		repl_x: ^Ident_Ref,
 		repl_y: ^Ident_Ref,
@@ -1391,8 +1407,10 @@ test_jsx_inlined_spans_traverse_and_offset :: proc(t: ^testing.T) {
 	}
 	traverse_program(&prog, &tv, &wctx)
 
-	rewritten_attr := el.opening_element.attributes[0].(Jsx_Attribute).value.(Jsx_Expression_Container)
-	testing.expect_value(t, rewritten_attr.expression.(^Ident_Ref).name, "x2")
-	rewritten_child := el.children[0].(Jsx_Expression_Container)
-	testing.expect_value(t, rewritten_child.expression.(^Ident_Ref).name, "y2")
+	rewritten_attr := el.opening_element.attributes[0]
+	testing.expect_value(t, rewritten_attr.kind, Jsx_Attr_Kind.Expr)
+	testing.expect_value(t, rewritten_attr.value.expr.(^Ident_Ref).name, "x2")
+	rewritten_child := el.children[0]
+	testing.expect_value(t, rewritten_child.kind, Jsx_Child_Kind.Expression_Container)
+	testing.expect_value(t, rewritten_child.payload.expr.(^Ident_Ref).name, "y2")
 }

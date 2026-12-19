@@ -3490,61 +3490,62 @@ _visit_jsx_member_expression :: proc(b: ^Semantic_Builder, mem: ^ast.Jsx_Member_
 }
 
 _visit_jsx_attribute_item :: proc(b: ^Semantic_Builder, item: ast.Jsx_Attribute_Item) {
-	switch a in item {
-	case ast.Jsx_Attribute:
-		if ns, ok := a.name.(^ast.Jsx_Namespaced_Name); ok {
-			_visit_jsx_namespaced_name(b, ns)
-		}
-		switch val in a.value {
-		case ast.Jsx_Attr_String:
-			// JSX attribute strings have no JS escape sequences (skip strict octal escape check).
-		case ast.Jsx_Expression_Container:
-			_visit_jsx_expression_container(b, val)
-		case ^ast.Jsx_Element:
-			_visit_jsx_element(b, val)
-		case ^ast.Jsx_Fragment:
-			_visit_jsx_fragment(b, val)
-		}
-	case ^ast.Jsx_Spread_Attribute:
-		if a == nil {
+	if item.kind == .Spread {
+		sp_attr := item.value.spread
+		if sp_attr == nil {
 			return
 		}
-		_enter_node(b, a, a.id)
+		_enter_node(b, sp_attr, sp_attr.id)
 		saved := b.current_reference_flags
 		b.current_reference_flags = {.Read}
-		_visit_expr(b, a.argument)
+		_visit_expr(b, sp_attr.argument)
 		b.current_reference_flags = saved
 		_leave_node_no_check(b)
+		return
+	}
+	if item.is_namespaced && item.name.namespaced != nil {
+		_visit_jsx_namespaced_name(b, item.name.namespaced)
+	}
+	switch item.kind {
+	case .Boolean, .String, .Spread:
+		// JSX attribute strings have no JS escape sequences (skip strict octal escape check).
+	case .Expr:
+		_visit_jsx_expression_container_expr(b, item.value.expr)
+	case .Element:
+		_visit_jsx_element(b, item.value.element)
+	case .Fragment:
+		_visit_jsx_fragment(b, item.value.fragment)
 	}
 }
 
 _visit_jsx_child :: proc(b: ^Semantic_Builder, child: ast.Jsx_Child) {
-	switch c in child {
-	case ast.Jsx_Text:
-	case ^ast.Jsx_Element:
-		_visit_jsx_element(b, c)
-	case ^ast.Jsx_Fragment:
-		_visit_jsx_fragment(b, c)
-	case ast.Jsx_Expression_Container:
-		_visit_jsx_expression_container(b, c)
-	case ^ast.Jsx_Spread_Child:
-		if c == nil {
+	switch child.kind {
+	case .Text:
+	case .Element:
+		_visit_jsx_element(b, child.payload.element)
+	case .Fragment:
+		_visit_jsx_fragment(b, child.payload.fragment)
+	case .Expression_Container:
+		_visit_jsx_expression_container_expr(b, child.payload.expr)
+	case .Spread_Child:
+		sc := child.payload.spread
+		if sc == nil {
 			return
 		}
-		_enter_node(b, c, c.id)
+		_enter_node(b, sc, sc.id)
 		saved := b.current_reference_flags
 		b.current_reference_flags = {.Read}
-		_visit_expr(b, c.expression)
+		_visit_expr(b, sc.expression)
 		b.current_reference_flags = saved
 		_leave_node_no_check(b)
 	}
 }
 
-_visit_jsx_expression_container :: proc(b: ^Semantic_Builder, ec: ast.Jsx_Expression_Container) {
-	if ec.expression != nil {
+_visit_jsx_expression_container_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
+	if expr != nil {
 		saved := b.current_reference_flags
 		b.current_reference_flags = {.Read}
-		_visit_expr(b, ec.expression)
+		_visit_expr(b, expr)
 		b.current_reference_flags = saved
 	}
 }

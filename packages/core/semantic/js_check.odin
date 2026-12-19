@@ -651,17 +651,18 @@ _Jsx_Attr_Key :: struct {
 }
 
 @(private = "file", require_results)
-_jsx_attr_key :: proc "contextless" (name: ast.Jsx_Attribute_Name) -> (_Jsx_Attr_Key, bool) {
-	switch n in name {
-	case ast.Jsx_Identifier:
-		return _Jsx_Attr_Key{name = n.name}, true
-	case ^ast.Jsx_Namespaced_Name:
+_jsx_attr_key :: proc "contextless" (item: ast.Jsx_Attribute_Item) -> (_Jsx_Attr_Key, bool) {
+	if item.kind == .Spread {
+		return {}, false
+	}
+	if item.is_namespaced {
+		n := item.name.namespaced
 		if n == nil {
 			return {}, false
 		}
 		return _Jsx_Attr_Key{namespace = n.namespace.name, name = n.name.name}, true
 	}
-	return {}, false
+	return _Jsx_Attr_Key{name = item.name.ident}, true
 }
 
 _check_jsx_opening_element :: proc(b: ^Semantic_Builder, open: ^ast.Jsx_Opening_Element) {
@@ -674,25 +675,18 @@ _check_jsx_opening_element :: proc(b: ^Semantic_Builder, open: ^ast.Jsx_Opening_
 		return
 	}
 	for i in 0 ..< len(attrs) {
-		ai, ok_i := attrs[i].(ast.Jsx_Attribute)
-		if !ok_i {
-			continue
-		}
-		ki, valid_i := _jsx_attr_key(ai.name)
+		ai := attrs[i]
+		ki, valid_i := _jsx_attr_key(ai)
 		if !valid_i {
 			continue
 		}
 		for j in 0 ..< i {
-			aj, ok_j := attrs[j].(ast.Jsx_Attribute)
-			if !ok_j {
-				continue
-			}
-			kj, valid_j := _jsx_attr_key(aj.name)
+			kj, valid_j := _jsx_attr_key(attrs[j])
 			if valid_j && ki == kj {
 				_emit_error(
 					b,
 					diag.DIAG_S_JSX_DUPLICATE_ATTR,
-					ast.jsx_attribute_name_span(ai.name),
+					ast.jsx_attribute_name_span(ai),
 					"jsx_duplicate_attribute",
 					found = ki.name,
 				)
@@ -710,11 +704,7 @@ _check_jsx_opening_element_large :: #force_no_inline proc(
 	seen := make(map[_Jsx_Attr_Key]struct{}, len(attrs), b.allocator)
 	defer delete(seen)
 	for item in attrs {
-		attr, ok := item.(ast.Jsx_Attribute)
-		if !ok {
-			continue
-		}
-		key, valid := _jsx_attr_key(attr.name)
+		key, valid := _jsx_attr_key(item)
 		if !valid {
 			continue
 		}
@@ -722,7 +712,7 @@ _check_jsx_opening_element_large :: #force_no_inline proc(
 			_emit_error(
 				b,
 				diag.DIAG_S_JSX_DUPLICATE_ATTR,
-				ast.jsx_attribute_name_span(attr.name),
+				ast.jsx_attribute_name_span(item),
 				"jsx_duplicate_attribute",
 				found = key.name,
 			)

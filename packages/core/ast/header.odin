@@ -360,7 +360,7 @@ array_elem_as_expr :: #force_inline proc "contextless" (el: Array_Elem) -> (Expr
 }
 
 // =============================================================================
-// Value-Inlined JSX Union Span Accessors
+// Flat & Value-Inlined JSX Span Accessors
 // =============================================================================
 
 @(require_results)
@@ -381,57 +381,32 @@ jsx_element_name_span :: proc "contextless" (n: Jsx_Element_Name) -> sp.Span {
 }
 
 @(require_results)
-jsx_attribute_item_span :: proc "contextless" (a: Jsx_Attribute_Item) -> sp.Span {
-	switch v in a {
-	case Jsx_Attribute:
-		return v.span
-	case ^Jsx_Spread_Attribute:
-		return v.span if v != nil else sp.SPAN_NONE
-	}
-	return sp.SPAN_NONE
+jsx_attribute_item_span :: #force_inline proc "contextless" (a: Jsx_Attribute_Item) -> sp.Span {
+	return a.span
 }
 
 @(require_results)
-jsx_attribute_name_span :: proc "contextless" (n: Jsx_Attribute_Name) -> sp.Span {
-	switch v in n {
-	case Jsx_Identifier:
-		return v.span
-	case ^Jsx_Namespaced_Name:
-		return v.span if v != nil else sp.SPAN_NONE
+jsx_attribute_name_span :: #force_inline proc "contextless" (a: Jsx_Attribute_Item) -> sp.Span {
+	if a.kind == .Spread {
+		return sp.SPAN_NONE
 	}
-	return sp.SPAN_NONE
+	if a.is_namespaced {
+		return a.name.namespaced.span if a.name.namespaced != nil else sp.SPAN_NONE
+	}
+	return sp.from_bounds(a.span.start, a.span.start + u32(len(a.name.ident)))
 }
 
 @(require_results)
-jsx_attribute_value_span :: proc "contextless" (v: Jsx_Attribute_Value) -> sp.Span {
-	switch x in v {
-	case Jsx_Attr_String:
-		return x.span
-	case Jsx_Expression_Container:
-		return x.span
-	case ^Jsx_Element:
-		return x.span if x != nil else sp.SPAN_NONE
-	case ^Jsx_Fragment:
-		return x.span if x != nil else sp.SPAN_NONE
-	}
-	return sp.SPAN_NONE
+jsx_child_span :: #force_inline proc "contextless" (c: Jsx_Child) -> sp.Span {
+	return c.span
 }
 
+// Interior span between `{` and `}` for an empty JSX expression container `{}` / `{/* comment */}`.
 @(require_results)
-jsx_child_span :: proc "contextless" (c: Jsx_Child) -> sp.Span {
-	switch x in c {
-	case Jsx_Text:
-		return x.span
-	case ^Jsx_Element:
-		return x.span if x != nil else sp.SPAN_NONE
-	case ^Jsx_Fragment:
-		return x.span if x != nil else sp.SPAN_NONE
-	case Jsx_Expression_Container:
-		return x.span
-	case ^Jsx_Spread_Child:
-		return x.span if x != nil else sp.SPAN_NONE
-	}
-	return sp.SPAN_NONE
+jsx_empty_expr_inner_span :: #force_inline proc "contextless" (container_span: sp.Span) -> sp.Span {
+	inner_start := min(container_span.start + 1, container_span.end)
+	inner_end := container_span.end - 1 if container_span.end > inner_start else inner_start
+	return sp.from_bounds(inner_start, inner_end)
 }
 
 // =============================================================================

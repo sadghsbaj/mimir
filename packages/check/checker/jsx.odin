@@ -562,24 +562,25 @@ _jsx_element_name_text :: proc(name: ast.Jsx_Element_Name) -> string {
 }
 
 @(private = "file", require_results)
-_jsx_attr_name_atom :: proc(c: ^Checker, name: ast.Jsx_Attribute_Name) -> (str.Atom, string, bool) {
-	switch n in name {
-	case ast.Jsx_Identifier:
-		return intern_str(c, n.name), n.name, true
-	case ^ast.Jsx_Namespaced_Name:
-		if n == nil {
-			return str.ATOM_NONE, "", false
-		}
-		// Build `ns:name` in checker arena for exact lookup & duplicate detection.
-		joined, err := strings.concatenate({n.namespace.name, ":", n.name.name}, c.heap_alloc)
-		if err != nil {
-			return str.ATOM_NONE, "", false
-		}
-		defer delete(joined, c.heap_alloc)
-		atom := intern_str(c, joined)
-		return atom, atom_str(c, atom), true
+_jsx_attr_name_atom :: proc(c: ^Checker, item: ast.Jsx_Attribute_Item) -> (str.Atom, string, bool) {
+	if item.kind == .Spread {
+		return str.ATOM_NONE, "", false
 	}
-	return str.ATOM_NONE, "", false
+	if !item.is_namespaced {
+		return intern_str(c, item.name.ident), item.name.ident, true
+	}
+	n := item.name.namespaced
+	if n == nil {
+		return str.ATOM_NONE, "", false
+	}
+	// Build `ns:name` in checker arena for exact lookup & duplicate detection.
+	joined, err := strings.concatenate({n.namespace.name, ":", n.name.name}, c.heap_alloc)
+	if err != nil {
+		return str.ATOM_NONE, "", false
+	}
+	defer delete(joined, c.heap_alloc)
+	atom := intern_str(c, joined)
+	return atom, atom_str(c, atom), true
 }
 
 @(private = "file", require_results)
@@ -1191,92 +1192,13 @@ _build_jsx_attributes_type :: proc(
 	}
 
 	for item in open.attributes {
-		switch ai in item {
-		case ast.Jsx_Attribute:
-			key_atom, key_str, key_ok := _jsx_attr_name_atom(c, ai.name)
-			if key_ok && !skip_context_sensitive {
-				is_dup := false
-				if seen_len < len(seen_inline) && len(seen_overflow) == 0 {
-					for k in 0 ..< seen_len {
-						if seen_inline[k] == key_atom {
-							is_dup = true
-							break
-						}
-					}
-					if !is_dup {
-						seen_inline[seen_len] = key_atom
-						seen_len += 1
-					}
-				} else {
-					if len(seen_overflow) == 0 {
-						seen_overflow = make(map[str.Atom]struct{}, 32, c.heap_alloc)
-						for k in 0 ..< seen_len {
-							seen_overflow[seen_inline[k]] = {}
-						}
-					}
-					if key_atom in seen_overflow {
-						is_dup = true
-					} else {
-						seen_overflow[key_atom] = {}
-					}
-				}
-				if is_dup {
-					emit_diag(
-						c,
-						file_id,
-						ast.jsx_attribute_name_span(ai.name),
-						diag.DIAG_T_JSX_DUPLICATE_ATTR,
-						"jsx_duplicate_attribute",
-						"unique attribute name",
-						key_str,
-					)
-				}
-			}
-
-			prop_ctx := _get_contextual_property_type(c, contextual_props, key_atom) if (key_ok && contextual_props != ct.TYPE_NONE) else ct.TYPE_NONE
-			val_t, skipped := _check_jsx_attribute_value(c, file_id, ai, prop_ctx, skip_context_sensitive)
-			if skipped || !key_ok {
-				if key_ok && has_children_prop && key_atom == children_prop_atom {
-					explicit_children_attr = true
-				}
-				continue
-			}
-
-			if has_children_prop && key_atom == children_prop_atom {
-				explicit_children_attr = true
-			}
-
-			reg_val_t := val_t
-			if !_context_prefers_literal(c, prop_ctx) {
-				reg_val_t = widen_fresh_type(c, val_t)
-			} else {
-				reg_val_t = ct.get_regular_type(&c.store, val_t)
-			}
-			fresh_val_t := reg_val_t
-			if raw_h := ct.store_header(&c.store, val_t); raw_h != nil &&
-				raw_h.kind == .Object && (.Fresh_Literal in raw_h.object_flags) {
-				fresh_val_t = val_t
-			}
-
-			fresh_pinfo := ct.Prop_Info{
-				name    = key_atom,
-				type_id = fresh_val_t,
-				decl    = binder.Node_Ref{file = file_id, node = e.id},
-			}
-			reg_pinfo := ct.Prop_Info{
-				name    = key_atom,
-				type_id = reg_val_t,
-				decl    = binder.Node_Ref{file = file_id, node = e.id},
-			}
-			_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), fresh_pinfo, c.store.alloc)
-			_ = ct.object_add_prop(ct.store_object(&c.store, reg_id), reg_pinfo, c.store.alloc)
-
-		case ^ast.Jsx_Spread_Attribute:
-			if ai == nil {
+		if item.kind == .Spread {
+			sp_attr := item.value.spread
+			if sp_attr == nil {
 				continue
 			}
 			has_spread = true
-			spread_t := check_expr(c, file_id, ai.argument)
+			spread_t := check_expr(c, file_id, sp_attr.argument)
 			sf := ct.store_flags(&c.store, spread_t)
 			if .Any in sf {
 				has_spread_any = true
@@ -1284,12 +1206,91 @@ _build_jsx_attributes_type :: proc(
 			}
 			if (sf & (ct.Type_Flags{.Error_Flag, .Object, .Non_Primitive, .Intersection, .Union, .Type_Parameter})) == {} {
 				if !skip_context_sensitive {
-					emit_diag(c, file_id, ai.span, diag.DIAG_T_SPREAD_TYPE, "spread_must_be_object", "object", type_string(c, spread_t))
+					emit_diag(c, file_id, sp_attr.span, diag.DIAG_T_SPREAD_TYPE, "spread_must_be_object", "object", type_string(c, spread_t))
 				}
 				continue
 			}
 			_merge_spread_props(c, obj_id, reg_id, spread_t)
+			continue
 		}
+
+		key_atom, key_str, key_ok := _jsx_attr_name_atom(c, item)
+		if key_ok && !skip_context_sensitive {
+			is_dup := false
+			if seen_len < len(seen_inline) && len(seen_overflow) == 0 {
+				for k in 0 ..< seen_len {
+					if seen_inline[k] == key_atom {
+						is_dup = true
+						break
+					}
+				}
+				if !is_dup {
+					seen_inline[seen_len] = key_atom
+					seen_len += 1
+				}
+			} else {
+				if len(seen_overflow) == 0 {
+					seen_overflow = make(map[str.Atom]struct{}, 32, c.heap_alloc)
+					for k in 0 ..< seen_len {
+						seen_overflow[seen_inline[k]] = {}
+					}
+				}
+				if key_atom in seen_overflow {
+					is_dup = true
+				} else {
+					seen_overflow[key_atom] = {}
+				}
+			}
+			if is_dup {
+				emit_diag(
+					c,
+					file_id,
+					ast.jsx_attribute_name_span(item),
+					diag.DIAG_T_JSX_DUPLICATE_ATTR,
+					"jsx_duplicate_attribute",
+					"unique attribute name",
+					key_str,
+				)
+			}
+		}
+
+		prop_ctx := _get_contextual_property_type(c, contextual_props, key_atom) if (key_ok && contextual_props != ct.TYPE_NONE) else ct.TYPE_NONE
+		val_t, skipped := _check_jsx_attribute_value(c, file_id, item, prop_ctx, skip_context_sensitive)
+		if skipped || !key_ok {
+			if key_ok && has_children_prop && key_atom == children_prop_atom {
+				explicit_children_attr = true
+			}
+			continue
+		}
+
+		if has_children_prop && key_atom == children_prop_atom {
+			explicit_children_attr = true
+		}
+
+		reg_val_t := val_t
+		if !_context_prefers_literal(c, prop_ctx) {
+			reg_val_t = widen_fresh_type(c, val_t)
+		} else {
+			reg_val_t = ct.get_regular_type(&c.store, val_t)
+		}
+		fresh_val_t := reg_val_t
+		if raw_h := ct.store_header(&c.store, val_t); raw_h != nil &&
+			raw_h.kind == .Object && (.Fresh_Literal in raw_h.object_flags) {
+			fresh_val_t = val_t
+		}
+
+		fresh_pinfo := ct.Prop_Info{
+			name    = key_atom,
+			type_id = fresh_val_t,
+			decl    = binder.Node_Ref{file = file_id, node = e.id},
+		}
+		reg_pinfo := ct.Prop_Info{
+			name    = key_atom,
+			type_id = reg_val_t,
+			decl    = binder.Node_Ref{file = file_id, node = e.id},
+		}
+		_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), fresh_pinfo, c.store.alloc)
+		_ = ct.object_add_prop(ct.store_object(&c.store, reg_id), reg_pinfo, c.store.alloc)
 	}
 
 	// Process semantic JSX children (ignoring trivia-only whitespace and empty `{/* comment */}`).
@@ -1346,40 +1347,42 @@ _build_jsx_attributes_type :: proc(
 _check_jsx_attribute_value :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
-	attr: ast.Jsx_Attribute,
+	attr: ast.Jsx_Attribute_Item,
 	prop_ctx: ct.Type_Id,
 	skip_context_sensitive: bool,
 ) -> (
 	type_id: ct.Type_Id,
 	skipped: bool,
 ) {
-	if attr.value == nil {
+	switch attr.kind {
+	case .Boolean:
 		// Boolean shorthand `<Comp disabled />` has literal type `true`.
 		return ct.TYPE_TRUE, false
-	}
 
-	switch val in attr.value {
-	case ast.Jsx_Attr_String:
-		raw := string(val.value)
+	case .String:
+		raw := string(attr.value.str)
 		atom := intern_str(c, raw)
 		lit, _ := ct.make_string_literal(&c.store, atom, raw)
 		fresh, _ := ct.make_fresh_literal(&c.store, lit)
 		return fresh, false
 
-	case ast.Jsx_Expression_Container:
-		if val.expression == nil {
+	case .Expr:
+		if attr.value.expr == nil {
 			return ct.TYPE_ERROR, false
 		}
-		if skip_context_sensitive && _is_context_sensitive_expr(val.expression) {
+		if skip_context_sensitive && _is_context_sensitive_expr(attr.value.expr) {
 			return ct.TYPE_NONE, true
 		}
-		return check_expr(c, file_id, val.expression, prop_ctx), false
+		return check_expr(c, file_id, attr.value.expr, prop_ctx), false
 
-	case ^ast.Jsx_Element:
-		return check_jsx_element(c, file_id, val), false
+	case .Element:
+		return check_jsx_element(c, file_id, attr.value.element), false
 
-	case ^ast.Jsx_Fragment:
-		return check_jsx_fragment(c, file_id, val), false
+	case .Fragment:
+		return check_jsx_fragment(c, file_id, attr.value.fragment), false
+
+	case .Spread:
+		return ct.TYPE_ANY, false
 	}
 	return ct.TYPE_ANY, false
 }
@@ -1416,25 +1419,26 @@ _check_jsx_children :: proc(
 		child_ctx := _get_jsx_child_contextual_type(c, children_ctx, semantic_count, sem_idx)
 		sem_idx += 1
 
-		switch node in ch {
-		case ast.Jsx_Text:
+		switch ch.kind {
+		case .Text:
 			_, _ = append(&out, ct.TYPE_STRING)
 
-		case ^ast.Jsx_Element:
-			_, _ = append(&out, check_jsx_element(c, file_id, node))
+		case .Element:
+			_, _ = append(&out, check_jsx_element(c, file_id, ch.payload.element))
 
-		case ^ast.Jsx_Fragment:
-			_, _ = append(&out, check_jsx_fragment(c, file_id, node))
+		case .Fragment:
+			_, _ = append(&out, check_jsx_fragment(c, file_id, ch.payload.fragment))
 
-		case ast.Jsx_Expression_Container:
-			if node.expression != nil {
-				if skip_context_sensitive && _is_context_sensitive_expr(node.expression) {
+		case .Expression_Container:
+			if ch.payload.expr != nil {
+				if skip_context_sensitive && _is_context_sensitive_expr(ch.payload.expr) {
 					continue
 				}
-				_, _ = append(&out, check_expr(c, file_id, node.expression, child_ctx))
+				_, _ = append(&out, check_expr(c, file_id, ch.payload.expr, child_ctx))
 			}
 
-		case ^ast.Jsx_Spread_Child:
+		case .Spread_Child:
+			node := ch.payload.spread
 			if node != nil {
 				st := check_expr(c, file_id, node.expression)
 				if st != ct.TYPE_ANY && st != ct.TYPE_ERROR {
@@ -1466,17 +1470,17 @@ _check_jsx_children :: proc(
 
 @(private = "file", require_results)
 _is_semantic_jsx_child :: #force_inline proc "contextless" (ch: ast.Jsx_Child) -> bool {
-	switch c in ch {
-	case ast.Jsx_Text:
-		return !c.contains_only_trivia_whitespaces
-	case ast.Jsx_Expression_Container:
-		return c.expression != nil
-	case ^ast.Jsx_Element:
-		return c != nil
-	case ^ast.Jsx_Fragment:
-		return c != nil
-	case ^ast.Jsx_Spread_Child:
-		return c != nil
+	switch ch.kind {
+	case .Text:
+		return !ch.only_trivia
+	case .Expression_Container:
+		return ch.payload.expr != nil
+	case .Element:
+		return ch.payload.element != nil
+	case .Fragment:
+		return ch.payload.fragment != nil
+	case .Spread_Child:
+		return ch.payload.spread != nil
 	}
 	return false
 }
@@ -1547,38 +1551,37 @@ _invalidate_jsx_element_caches :: proc(c: ^Checker, file_id: binder.File_Id, e: 
 		return
 	}
 	for item in e.opening_element.attributes {
-		switch ai in item {
-		case ast.Jsx_Attribute:
-			#partial switch val in ai.value {
-			case ast.Jsx_Expression_Container:
-				if val.expression != nil {
-					_invalidate_expr_node_cache(c, file_id, val.expression)
-				}
-			case ^ast.Jsx_Element:
-				_invalidate_expr_node_cache(c, file_id, val)
-			case ^ast.Jsx_Fragment:
-				_invalidate_expr_node_cache(c, file_id, val)
+		switch item.kind {
+		case .Boolean, .String:
+		case .Expr:
+			if item.value.expr != nil {
+				_invalidate_expr_node_cache(c, file_id, item.value.expr)
 			}
-		case ^ast.Jsx_Spread_Attribute:
-			if ai != nil {
-				_invalidate_expr_node_cache(c, file_id, ai.argument)
+		case .Element:
+			_invalidate_expr_node_cache(c, file_id, item.value.element)
+		case .Fragment:
+			_invalidate_expr_node_cache(c, file_id, item.value.fragment)
+		case .Spread:
+			if item.value.spread != nil {
+				_invalidate_expr_node_cache(c, file_id, item.value.spread.argument)
 			}
 		}
 	}
 	for ch in e.children {
-		#partial switch node in ch {
-		case ast.Jsx_Expression_Container:
-			if node.expression != nil {
-				_invalidate_expr_node_cache(c, file_id, node.expression)
+		switch ch.kind {
+		case .Text:
+		case .Expression_Container:
+			if ch.payload.expr != nil {
+				_invalidate_expr_node_cache(c, file_id, ch.payload.expr)
 			}
-		case ^ast.Jsx_Spread_Child:
-			if node != nil {
-				_invalidate_expr_node_cache(c, file_id, node.expression)
+		case .Spread_Child:
+			if ch.payload.spread != nil {
+				_invalidate_expr_node_cache(c, file_id, ch.payload.spread.expression)
 			}
-		case ^ast.Jsx_Element:
-			_invalidate_expr_node_cache(c, file_id, node)
-		case ^ast.Jsx_Fragment:
-			_invalidate_expr_node_cache(c, file_id, node)
+		case .Element:
+			_invalidate_expr_node_cache(c, file_id, ch.payload.element)
+		case .Fragment:
+			_invalidate_expr_node_cache(c, file_id, ch.payload.fragment)
 		}
 	}
 }

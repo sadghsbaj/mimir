@@ -2741,55 +2741,54 @@ _visit_jsx_member_obj_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, obj: 
 
 @(private = "file")
 _visit_jsx_attr_item_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, item: ast.Jsx_Attribute_Item) {
-	switch x in item {
-	case ast.Jsx_Attribute:
-		if ns, ok := x.name.(^ast.Jsx_Namespaced_Name); ok && ns != nil {
-			_visit_child(w, frame, ns)
+	if item.kind == .Spread {
+		if item.value.spread != nil {
+			_visit_child(w, frame, item.value.spread)
 		}
+		return
+	}
+	if item.is_namespaced && item.name.namespaced != nil {
+		_visit_child(w, frame, item.name.namespaced)
 		if frame.cursor == frame.end {
 			return
 		}
-		switch val in x.value {
-		case ast.Jsx_Attr_String:
-		case ast.Jsx_Expression_Container:
-			if val.expression != nil {
-				_visit_expr(w, frame, val.expression)
-			}
-		case ^ast.Jsx_Element:
-			if val != nil {
-				_visit_child(w, frame, val)
-			}
-		case ^ast.Jsx_Fragment:
-			if val != nil {
-				_visit_child(w, frame, val)
-			}
+	}
+	switch item.kind {
+	case .Boolean, .String, .Spread:
+	case .Expr:
+		if item.value.expr != nil {
+			_visit_expr(w, frame, item.value.expr)
 		}
-	case ^ast.Jsx_Spread_Attribute:
-		if x != nil {
-			_visit_child(w, frame, x)
+	case .Element:
+		if item.value.element != nil {
+			_visit_child(w, frame, item.value.element)
+		}
+	case .Fragment:
+		if item.value.fragment != nil {
+			_visit_child(w, frame, item.value.fragment)
 		}
 	}
 }
 
 @(private = "file")
 _visit_jsx_child_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, ch: ast.Jsx_Child) {
-	switch x in ch {
-	case ast.Jsx_Text:
-	case ^ast.Jsx_Element:
-		if x != nil {
-			_visit_child(w, frame, x)
+	switch ch.kind {
+	case .Text:
+	case .Element:
+		if ch.payload.element != nil {
+			_visit_child(w, frame, ch.payload.element)
 		}
-	case ^ast.Jsx_Fragment:
-		if x != nil {
-			_visit_child(w, frame, x)
+	case .Fragment:
+		if ch.payload.fragment != nil {
+			_visit_child(w, frame, ch.payload.fragment)
 		}
-	case ast.Jsx_Expression_Container:
-		if x.expression != nil {
-			_visit_expr(w, frame, x.expression)
+	case .Expression_Container:
+		if ch.payload.expr != nil {
+			_visit_expr(w, frame, ch.payload.expr)
 		}
-	case ^ast.Jsx_Spread_Child:
-		if x != nil {
-			_visit_child(w, frame, x)
+	case .Spread_Child:
+		if ch.payload.spread != nil {
+			_visit_child(w, frame, ch.payload.spread)
 		}
 	}
 }
