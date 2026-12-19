@@ -1638,6 +1638,9 @@ _load_files_internal :: proc(
 
 	if cfg.emit_unresolved_module_diags {
 		for &pf in pending_files {
+			if p.options.skip_lib_check && pf.is_declaration_file && (pf.is_external_lib || pf.kind != .Root) {
+				continue
+			}
 			for u in pf.unresolved {
 				if u.kind == .Triple_Slash_Types {
 					diag.bag_push(&p.diags, diag.Diagnostic{
@@ -1671,8 +1674,55 @@ _load_files_internal :: proc(
 		}
 	}
 
+	if p.options.skip_lib_check && len(p.diags.items) > 0 {
+		_filter_skip_lib_check_diags(p, allocator)
+	}
+
 	diag.bag_sort_and_dedup(&p.diags)
 	return p, !diag.bag_has_errors(&p.diags)
+}
+
+@(private = "file")
+_filter_skip_lib_check_diags :: proc(p: ^Program, allocator: mem.Allocator) {
+	skip_sids, err := make(map[sp.Source_Id]struct{}, 16, allocator)
+	if err != .None {
+		return
+	}
+	defer delete(skip_sids)
+
+	for meta in p.files {
+		if meta.sf != nil && meta.is_declaration_file && (meta.kind == .Lib || meta.is_external_lib || meta.kind != .Root) {
+			skip_sids[meta.sf.id] = {}
+		}
+	}
+	if len(skip_sids) == 0 {
+		return
+	}
+
+	w := 0
+	errs: u32 = 0
+	warns: u32 = 0
+	for &item in p.diags.items {
+		if _, skip := skip_sids[item.source_id]; skip {
+			if p.diags.owns_cloned_strings {
+				diag.diag_destroy_cloned(&item, p.diags.allocator)
+			}
+			continue
+		}
+		if w != 0 || &p.diags.items[w] != &item {
+			p.diags.items[w] = item
+		}
+		w += 1
+		#partial switch item.severity {
+		case .Error:
+			errs += 1
+		case .Warning:
+			warns += 1
+		}
+	}
+	resize(&p.diags.items, w)
+	p.diags.error_count = errs
+	p.diags.warning_count = warns
 }
 
 // =============================================================================

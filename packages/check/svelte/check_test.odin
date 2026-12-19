@@ -471,7 +471,8 @@ test_e2e_node_modules_svelte_ambient_dts_interop :: proc(t: ^testing.T) {
     "./store": { "types": "./types/index.d.ts" }
   }
 }`
-	svelte_dts := `declare const SnippetReturn: unique symbol;
+	svelte_dts := `/// <reference types="esrap" />
+declare const SnippetReturn: unique symbol;
 declare module 'svelte' {
 	export interface Snippet<Parameters extends unknown[] = []> {
 		(
@@ -481,10 +482,16 @@ declare module 'svelte' {
 			'{@render ...} must be called with a Snippet': "import type { Snippet } from 'svelte'";
 		} & typeof SnippetReturn;
 	}
+	export type ComponentProps<Comp> = Comp;
+}
+declare module 'svelte/compiler' {
+	import type { MagicString } from 'magic-string';
+	export function compile(src: string): MagicString;
 }
 declare module 'svelte/store' {
+	export type Subscriber<T> = (value: T) => void;
 	export interface Writable<T> {
-		subscribe(run: (value: T) => void): () => void;
+		subscribe(run: Subscriber<T>): () => void;
 		set(value: T): void;
 	}
 	export function writable<T>(value: T): Writable<T>;
@@ -529,7 +536,9 @@ declare module 'svelte/store' {
 	}
 	roots := [1]string{"/ws/src/App.svelte"}
 
-	res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+	opts := default_svelte_check_options()
+	opts.load.options.skip_lib_check = true
+	res := check_svelte_memory(files[:], roots[:], opts, context.allocator)
 	defer svelte_check_result_destroy(&res)
 
 	if !res.ok {
