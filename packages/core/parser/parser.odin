@@ -489,10 +489,7 @@ _parser_init :: proc(
 	state_init(&p.state, alloc)
 	if !opts.skip_module_record {
 		module_builder_init(&p.module_builder, alloc)
-	} else {
-		p.module_builder = {}
 	}
-	p.fatal_diag = {}
 	p.fatal_diag_pos = 0
 	p.shared_invalid_expr = nil
 	p.shared_invalid_stmt = nil

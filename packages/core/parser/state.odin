@@ -76,6 +76,27 @@ state_init :: proc "contextless" (s: ^Parser_State, alloc: mem.Allocator) {
 	s.not_parenthesized_arrow.allocator = alloc
 }
 
+// Fast lightweight reset of an already-initialized Parser_State for Embedded_Session reuse.
+state_reset_reuse :: proc(s: ^Parser_State) {
+	if intrinsics.unlikely(len(s.cover_elements) > 0) { clear(&s.cover_elements) }
+	if intrinsics.unlikely(len(s.cover_parenthesized) > 0) { clear(&s.cover_parenthesized) }
+	if intrinsics.unlikely(len(s.cover_initialized_name) > 0) { clear(&s.cover_initialized_name) }
+	if intrinsics.unlikely(len(s.trailing_commas) > 0) { clear(&s.trailing_commas) }
+	if intrinsics.unlikely(len(s.parenthesized_targets) > 0) { clear(&s.parenthesized_targets) }
+	if intrinsics.unlikely(len(s.deferred_script_errors) > 0) { clear(&s.deferred_script_errors) }
+	if intrinsics.unlikely(len(s.deferred_module_errors) > 0) { clear(&s.deferred_module_errors) }
+	if intrinsics.unlikely(len(s.statement_checkpoints) > 0) { clear(&s.statement_checkpoints) }
+	if intrinsics.unlikely(len(s.not_parenthesized_arrow) > 0) { clear(&s.not_parenthesized_arrow) }
+	s.cover_depth = 0
+	s.mentions_await = false
+	s.has_module_syntax = false
+	s.encountered_await_identifier = false
+	s.type_argument_depth = 0
+	s.type_argument_lookahead = nil
+	s.in_ts_namespace_body = false
+	s.reported_ambient_statement = false
+}
+
 // Record that an expression starting at `start` was wrapped in parentheses (used when omit_parens is true).
 state_add_cover_parenthesized :: proc(s: ^Parser_State, start: u32) {
 	_, _ = append(&s.cover_parenthesized, start)

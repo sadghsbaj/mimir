@@ -99,7 +99,10 @@ init :: proc(
 		pending     = PENDING_START_OF_FILE,
 	}
 
-	trivia_init(&l.trivia, allocator, opts.skip_trivia)
+	l.trivia.previous_token = Token{kind = .Undetermined}
+	l.trivia.skip_trivia = opts.skip_trivia
+	l.trivia.comments.allocator = allocator
+	l.trivia.irregular_whitespaces.allocator = allocator
 	l.tokens.allocator = allocator
 	l.deferred_module_errors.allocator = allocator
 	l.escaped_strings.allocator = allocator
@@ -114,6 +117,47 @@ init :: proc(
 	}
 
 	return .None
+}
+
+// Fast lightweight reset of an already-initialized arena-backed Lexer for a new sub-source slice
+// (used by parser.Embedded_Session to avoid re-zeroing the 488-byte Lexer struct per expression).
+reset_for_sub_source :: proc "contextless" (
+	l: ^Lexer,
+	sf: ^source.Source_File,
+	host_stops: Host_Stop_Set,
+) {
+	l.sf = sf
+	l.opts.host_stops = host_stops
+	l.bytes = transmute([]u8)sf.text if sf != nil else nil
+	l.base_offset = sf.desc.base_offset if sf != nil else 0
+	l.pos = 0
+	l.token_start = 0
+	l.host_brace_depth = 0
+	l.pending = PENDING_START_OF_FILE
+	l.trivia.token_comments_start = 0
+	l.trivia.processed = 0
+	l.trivia.previous_token = Token{kind = .Undetermined}
+	l.trivia.annotation_comments = {}
+	if intrinsics.unlikely(len(l.trivia.comments) > 0) {
+		clear(&l.trivia.comments)
+	}
+	if intrinsics.unlikely(len(l.trivia.irregular_whitespaces) > 0) {
+		clear(&l.trivia.irregular_whitespaces)
+	}
+	if intrinsics.unlikely(len(l.tokens) > 0) {
+		clear(&l.tokens)
+	}
+	if intrinsics.unlikely(len(l.deferred_module_errors) > 0) {
+		clear(&l.deferred_module_errors)
+	}
+	if intrinsics.unlikely(len(l.escaped_strings) > 0) {
+		clear(&l.escaped_strings)
+	}
+	if intrinsics.unlikely(len(l.escaped_templates) > 0) {
+		clear(&l.escaped_templates)
+	}
+	l.last_regex_flags = {}
+	l.last_regex_pattern_end = 0
 }
 
 // Release all dynamic buffers, slabs, and decoded strings owned by l and zero it.
@@ -180,7 +224,7 @@ next_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
 			b = raw[pos]
 		}
 
-		if intrinsics.unlikely(l.opts.host_stops != {}) {
+		if intrinsics.unlikely(l.opts.host_stops != {} && (b == '}' || b == '{' || b == '<')) {
 			return _next_token_with_host_stops(l, pos, b)
 		}
 

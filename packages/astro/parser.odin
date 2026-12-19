@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package mimir_astro
 
+import "base:intrinsics"
 import "core:mem"
 import "core:strings"
 import "mimir:arena"
@@ -25,11 +26,11 @@ Open_Kind :: enum u8 {
 
 @(private = "file")
 Open_Entry :: struct {
-	kind:       Open_Kind,
 	tag_name:   string,
 	lower_name: string,
-	ns:         Namespace,
 	open_span:  sp.Span,
+	kind:       Open_Kind,
+	ns:         Namespace,
 }
 
 @(private = "file")
@@ -66,12 +67,15 @@ Parser :: struct {
 	no_expr_depth:          u32,
 	non_hoistable_depth:    u32,
 	expr_embed_depth:       u32,
+	matched_close_span:     sp.Span,
+	matched_close_valid:    bool,
 	open_stack_base:        int,
 	open_stack:             [dynamic]Open_Entry,
 	node_scratch:           [dynamic]Node,
 	attr_scratch:           [dynamic]Attr_Item,
 	scripts:                [dynamic]^Script_Block,
 	styles:                 [dynamic]^Style_Block,
+	js_sess:                ^js_parser.Embedded_Session,
 	doc:                    ^Document,
 }
 
@@ -210,6 +214,9 @@ parse :: proc(
 	p.attr_scratch.allocator = alloc
 	p.scripts.allocator = alloc
 	p.styles.allocator = alloc
+	_ = non_zero_reserve(&p.open_stack, 32)
+	_ = non_zero_reserve(&p.node_scratch, 128)
+	_ = non_zero_reserve(&p.attr_scratch, 16)
 
 	children := parse_document_body(&p)
 
@@ -260,8 +267,8 @@ next_node_id :: #force_inline proc "contextless" (p: ^Parser) -> Node_Id {
 	return id
 }
 
-@(private = "file")
-emit_oom :: proc(p: ^Parser) {
+@(private = "file", cold)
+emit_oom :: #force_no_inline proc(p: ^Parser) {
 	if p.oom_hit {
 		return
 	}
@@ -348,60 +355,79 @@ active_bag :: #force_inline proc "contextless" (p: ^Parser) -> ^diag.Diag_Bag {
 }
 
 @(private = "file", require_results)
-alloc_node :: proc(p: ^Parser, val: $T, kind: Node_Kind) -> ^T {
-	if p.oom_hit {
+alloc_node :: #force_inline proc(p: ^Parser, val: $T, kind: Node_Kind) -> ^T {
+	if intrinsics.unlikely(p.oom_hit) {
 		return nil
 	}
-	v := val
-	v.header.id = next_node_id(p)
-	v.header.kind = kind
-	ptr, err := arena.alloc_clone(p.a, v)
-	if err != nil {
+	ptr, err := arena.alloc_uninit(p.a, T)
+	if intrinsics.unlikely(err != nil) {
 		emit_oom(p)
 		return nil
 	}
+	ptr^ = val
+	ptr.header.id = next_node_id(p)
+	ptr.header.kind = kind
 	return ptr
 }
 
 @(private = "file", require_results)
-alloc_struct :: proc(p: ^Parser, val: $T) -> ^T {
-	if p.oom_hit {
+alloc_struct :: #force_inline proc(p: ^Parser, val: $T) -> ^T {
+	if intrinsics.unlikely(p.oom_hit) {
 		return nil
 	}
-	ptr, err := arena.alloc_clone(p.a, val)
-	if err != nil {
+	ptr, err := arena.alloc_uninit(p.a, T)
+	if intrinsics.unlikely(err != nil) {
 		emit_oom(p)
 		return nil
 	}
+	ptr^ = val
 	return ptr
 }
 
 @(private = "file", require_results)
-clone_nodes :: proc(p: ^Parser, items: []Node) -> []Node {
-	if len(items) == 0 || p.oom_hit {
+clone_nodes :: #force_inline proc(p: ^Parser, items: []Node) -> []Node {
+	if len(items) == 0 || intrinsics.unlikely(p.oom_hit) {
 		return nil
 	}
-	dst, err := arena.alloc_slice(p.a, Node, len(items))
-	if err != nil {
+	dst, err := arena.alloc_slice_clone_fast(p.a, items)
+	if intrinsics.unlikely(err != nil) {
 		emit_oom(p)
 		return nil
 	}
-	copy(dst, items)
 	return dst
 }
 
 @(private = "file", require_results)
-clone_attrs :: proc(p: ^Parser, items: []Attr_Item) -> []Attr_Item {
-	if len(items) == 0 || p.oom_hit {
+clone_attrs :: #force_inline proc(p: ^Parser, items: []Attr_Item) -> []Attr_Item {
+	if len(items) == 0 || intrinsics.unlikely(p.oom_hit) {
 		return nil
 	}
-	dst, err := arena.alloc_slice(p.a, Attr_Item, len(items))
+	dst, err := arena.alloc_slice_clone_fast(p.a, items)
+	if intrinsics.unlikely(err != nil) {
+		emit_oom(p)
+		return nil
+	}
+	return dst
+}
+
+@(private = "file", require_results)
+ensure_js_session :: #force_inline proc(p: ^Parser) -> ^js_parser.Embedded_Session {
+	if intrinsics.likely(p.js_sess != nil) {
+		return p.js_sess
+	}
+	return _init_js_session_slow(p)
+}
+
+@(private = "file", cold, require_results)
+_init_js_session_slow :: #force_no_inline proc(p: ^Parser) -> ^js_parser.Embedded_Session {
+	sess, err := arena.alloc_uninit(p.a, js_parser.Embedded_Session)
 	if err != nil {
 		emit_oom(p)
 		return nil
 	}
-	copy(dst, items)
-	return dst
+	js_parser.embedded_session_init(sess, p.a, p.host_sf, astro_expr_desc(), active_bag(p), astro_expr_parse_opts(p))
+	p.js_sess = sess
+	return sess
 }
 
 @(private = "file", require_results)
@@ -442,29 +468,54 @@ astro_expr_parse_opts :: proc "contextless" (p: ^Parser) -> js_parser.Parse_Opti
 // =============================================================================
 
 @(private = "file", require_results)
-seen_attrs_insert :: proc(p: ^Parser, s: ^Seen_Attrs, key: string) -> (is_dup: bool) {
-	if !s.use_set {
-		for i in 0 ..< s.inline_len {
+seen_attrs_insert :: #force_inline proc(p: ^Parser, s: ^Seen_Attrs, key: string) -> (is_dup: bool) {
+	if intrinsics.likely(!s.use_set) {
+		n := s.inline_len
+		if n == 0 {
+			s.inline_buf[0] = key
+			s.inline_len = 1
+			return false
+		}
+		if n == 1 {
+			if s.inline_buf[0] == key {
+				return true
+			}
+			s.inline_buf[1] = key
+			s.inline_len = 2
+			return false
+		}
+		for i in 0 ..< n {
 			if s.inline_buf[i] == key {
 				return true
 			}
 		}
-		if s.inline_len < SEEN_ATTRS_INLINE_CAP {
-			s.inline_buf[s.inline_len] = key
-			s.inline_len += 1
+		if intrinsics.likely(n < SEEN_ATTRS_INLINE_CAP) {
+			s.inline_buf[n] = key
+			s.inline_len = n + 1
 			return false
 		}
-		m, merr := make(map[string]struct{}, SEEN_ATTRS_INLINE_CAP * 2, p.alloc)
-		if merr != .None {
-			emit_oom(p)
-			return false
-		}
-		for i in 0 ..< s.inline_len {
-			m[s.inline_buf[i]] = {}
-		}
-		s.set = m
-		s.use_set = true
+		return _seen_attrs_insert_overflow(p, s, key)
 	}
+	return _seen_attrs_insert_map(s, key)
+}
+
+@(private = "file", cold, require_results)
+_seen_attrs_insert_overflow :: #force_no_inline proc(p: ^Parser, s: ^Seen_Attrs, key: string) -> bool {
+	m, merr := make(map[string]struct{}, SEEN_ATTRS_INLINE_CAP * 2, p.alloc)
+	if merr != .None {
+		emit_oom(p)
+		return false
+	}
+	for i in 0 ..< s.inline_len {
+		m[s.inline_buf[i]] = {}
+	}
+	s.set = m
+	s.use_set = true
+	return _seen_attrs_insert_map(s, key)
+}
+
+@(private = "file", cold, require_results)
+_seen_attrs_insert_map :: #force_no_inline proc(s: ^Seen_Attrs, key: string) -> bool {
 	if key in s.set {
 		return true
 	}
@@ -581,6 +632,7 @@ parse_frontmatter :: proc(p: ^Parser) {
 			fm_desc,
 			active_bag(p),
 			js_parser.Parse_Options{
+				skip_module_record            = true,
 				allow_return_outside_function = true,
 				recovery_mode                 = .Sync_Statements if p.opts.loose else .Fail_Fast,
 			},
@@ -696,7 +748,7 @@ parse_children_into_scratch :: proc(
 			continue
 		}
 
-		// Markup starting with `<`.
+		// Markup starting with `<` (most common cases first: `</`, `<tag`, `<!`, `<>`).
 		if b == '<' {
 			b1 := sc_peek(&p.sc, 1)
 
@@ -704,6 +756,20 @@ parse_children_into_scratch :: proc(
 			if b1 == '/' {
 				if handle_end_tag(p, depth) {
 					break
+				}
+				continue
+			}
+
+			// Start tag `<tagname ...>` (>95% of non-closing `<`).
+			if intrinsics.likely(html.is_ascii_alpha(b1) || b1 == '_' || b1 == '$') {
+				if depth == 0 {
+					p.seen_top_markup = true
+				}
+				if node, ok := parse_start_tag(p, depth, ns); ok {
+					if _, aerr := append(&p.node_scratch, node); aerr != nil {
+						emit_oom(p)
+						break
+					}
 				}
 				continue
 			}
@@ -761,36 +827,25 @@ parse_children_into_scratch :: proc(
 				continue
 			}
 
-			// Start tag `<tagname ...>`.
-			if html.is_ascii_alpha(b1) || b1 == '_' || b1 == '$' {
-				if depth == 0 {
-					p.seen_top_markup = true
-				}
-				if node, ok := parse_start_tag(p, depth, ns); ok {
-					if _, aerr := append(&p.node_scratch, node); aerr != nil {
-						emit_oom(p)
-						break
-					}
-				}
-				continue
-			}
-
 			// Stray `<` (e.g. `1 < 2`): scan as part of a text node.
 		}
 
-		// Plain text run (consume at least 1 byte to guarantee progress).
+		// Plain text run (consume at least 1 byte to guarantee progress; fused SIMD `&`/`\r` check).
 		text_start := p.sc.pos
 		if b == '<' || (b == '{' && !allow_expr) {
 			p.sc.pos += 1
 		}
-		p.sc.pos = simd_find_astro_text_stop(p.sc.src, p.sc.pos, p.sc.end, allow_expr, stop_on_rbrace)
-		if p.sc.pos == text_start {
-			p.sc.pos += 1
+		stop_pos, needs_decode := simd_find_astro_text_stop_with_ent(p.sc.src, p.sc.pos, p.sc.end, allow_expr, stop_on_rbrace)
+		if stop_pos == text_start {
+			stop_pos += 1
+			c0 := p.sc.src[text_start]
+			needs_decode = c0 == '&' || c0 == '\r'
 		}
+		p.sc.pos = stop_pos
 		if allow_top_missing_fm_check && depth == 0 {
 			check_missing_frontmatter_open(p, text_start, p.sc.pos)
 		}
-		if txt := make_text_node(p, text_start, p.sc.pos, decode = true); txt != nil {
+		if txt := make_text_node(p, text_start, p.sc.pos, decode = needs_decode); txt != nil {
 			if _, aerr := append(&p.node_scratch, Node(txt)); aerr != nil {
 				emit_oom(p)
 				break
@@ -800,12 +855,12 @@ parse_children_into_scratch :: proc(
 }
 
 @(private = "file", require_results)
-make_text_node :: proc(p: ^Parser, start, end: int, decode: bool) -> ^Text {
+make_text_node :: #force_inline proc(p: ^Parser, start, end: int, decode: bool) -> ^Text {
 	raw := p.sc.src[start:end]
 	decoded := raw
 	has_entities := false
 	flags: Node_Flags
-	if decode && !p.oom_hit {
+	if intrinsics.unlikely(decode) && !p.oom_hit {
 		dec, had_ent, derr := html.decode_html_entities(raw, in_attr = false, allocator = p.alloc)
 		if derr != .None {
 			emit_oom(p)
@@ -964,7 +1019,7 @@ parse_fragment_shorthand :: proc(
 	self_closing := false
 	open_unclosed := false
 	if has_erroneous_attrs {
-		_, self_closing, open_unclosed = parse_tag_attrs(p, is_component = true)
+		_, self_closing, open_unclosed, _ = parse_tag_attrs(p, is_component = true)
 		emit_error(
 			p,
 			DIAG_H_ASTRO_FRAGMENT_SHORTHAND_ATTRS,
@@ -1019,8 +1074,10 @@ parse_fragment_shorthand :: proc(
 
 		// Check if matching `</>` closed us.
 		if len(p.open_stack) == stack_idx + 1 {
-			// Still on stack: check if we stopped right at `</>`.
-			if sc_starts_with(&p.sc, "</>") {
+			if intrinsics.likely(p.matched_close_valid) {
+				close_span = p.matched_close_span
+				p.matched_close_valid = false
+			} else if sc_starts_with(&p.sc, "</>") {
 				cstart := p.sc.pos
 				p.sc.pos += 3
 				close_span = sc_span(&p.sc, cstart, p.sc.pos)
@@ -1050,11 +1107,9 @@ parse_start_tag :: proc(p: ^Parser, depth: u32, ns: Namespace) -> (Node, bool) {
 	open_start := p.sc.pos
 	p.sc.pos += 1 // skip `<`
 	name_start := p.sc.pos
-	for !sc_at_eof(&p.sc) && !is_tag_name_stop(sc_peek(&p.sc)) {
-		p.sc.pos += 1
-	}
-	name_end := p.sc.pos
-	if name_end == name_start {
+	name_end, nflags := scan_tag_name_fast(p.sc.src, name_start, p.sc.end)
+	p.sc.pos = name_end
+	if intrinsics.unlikely(name_end == name_start) {
 		emit_error(p, DIAG_H_ASTRO_INVALID_TAG_NAME, sc_span(&p.sc, open_start, name_end), "astro.invalid_tag_name", "expected tag name after `<`")
 		return nil, false
 	}
@@ -1062,44 +1117,14 @@ parse_start_tag :: proc(p: ^Parser, depth: u32, ns: Namespace) -> (Node, bool) {
 	name := p.sc.src[name_start:name_end]
 	name_span := sc_span(&p.sc, name_start, name_end)
 
-	is_comp, is_frag_named, is_member := classify_component_name(name)
-	name_lower := name
-	if !is_comp {
-		low, oom := ascii_lower_in_arena(p.a, name)
-		if oom {
-			emit_oom(p)
-		}
-		name_lower = low
+	b0 := name[0]
+	is_comp := false
+	is_frag_named := false
+	is_member := false
+	if intrinsics.unlikely((b0 >= 'A' && b0 <= 'Z') || (nflags & (NAME_FLAG_DOT | NAME_FLAG_COLON)) != 0) {
+		is_comp, is_frag_named, is_member = classify_component_name(name)
 	}
 
-	// `<script ...>`
-	if !is_comp && name_lower == "script" {
-		blk := parse_script_block(p, open_start, name_span)
-		if blk != nil {
-			return blk, true
-		}
-		return nil, false
-	}
-
-	// `<style ...>`
-	if !is_comp && name_lower == "style" {
-		blk := parse_style_block(p, open_start, name_span)
-		if blk != nil {
-			return blk, true
-		}
-		return nil, false
-	}
-
-	// `<slot ...>`
-	if !is_comp && name_lower == "slot" {
-		sl := parse_slot_element(p, depth, ns, open_start, name_span)
-		if sl != nil {
-			return sl, true
-		}
-		return nil, false
-	}
-
-	// `<Component ...>`
 	if is_comp {
 		comp := parse_component(p, depth, ns, open_start, name_span, name, is_frag_named, is_member)
 		if comp != nil {
@@ -1108,8 +1133,40 @@ parse_start_tag :: proc(p: ^Parser, depth: u32, ns: Namespace) -> (Node, bool) {
 		return nil, false
 	}
 
+	name_lower := name
+	if intrinsics.unlikely((nflags & NAME_FLAG_UPPER) != 0) {
+		low, oom := ascii_lower_in_arena(p.a, name)
+		if oom {
+			emit_oom(p)
+		}
+		name_lower = low
+	}
+
+	// Single-length-gated dispatch for special Astro blocks (`<script>`, `<style>`, `<slot>`).
+	if len(name_lower) == 6 && name_lower == "script" {
+		blk := parse_script_block(p, open_start, name_span)
+		if blk != nil {
+			return blk, true
+		}
+		return nil, false
+	}
+	if len(name_lower) == 5 && name_lower == "style" {
+		blk := parse_style_block(p, open_start, name_span)
+		if blk != nil {
+			return blk, true
+		}
+		return nil, false
+	}
+	if len(name_lower) == 4 && name_lower == "slot" {
+		sl := parse_slot_element(p, depth, ns, open_start, name_span)
+		if sl != nil {
+			return sl, true
+		}
+		return nil, false
+	}
+
 	// Standard HTML / SVG / MathML / Custom Element
-	el := parse_element(p, depth, ns, open_start, name_span, name, name_lower)
+	el := parse_element(p, depth, ns, open_start, name_span, name, name_lower, (nflags & NAME_FLAG_HYPHEN) != 0)
 	if el != nil {
 		return el, true
 	}
@@ -1142,7 +1199,7 @@ _is_json_mime :: proc "contextless" (mime: string) -> bool {
 @(private = "file", require_results)
 parse_script_block :: proc(p: ^Parser, open_start: int, name_span: sp.Span) -> ^Script_Block {
 	_ = name_span
-	attrs, self_closing, open_unclosed := parse_tag_attrs(p, is_component = false)
+	attrs, self_closing, open_unclosed, _ := parse_tag_attrs(p, is_component = false)
 	open_span := sc_span(&p.sc, open_start, p.sc.pos)
 
 	has_is_raw := false
@@ -1323,7 +1380,8 @@ parse_script_block :: proc(p: ^Parser, open_start: int, name_span: sp.Span) -> ^
 			sec_desc,
 			active_bag(p),
 			js_parser.Parse_Options{
-				recovery_mode = .Sync_Statements if p.opts.loose else .Fail_Fast,
+				skip_module_record = true,
+				recovery_mode      = .Sync_Statements if p.opts.loose else .Fail_Fast,
 			},
 		)
 		check_js_oom(p, js_res.has_fatal_error, bag_before, js_res.program == nil)
@@ -1365,7 +1423,7 @@ parse_script_block :: proc(p: ^Parser, open_start: int, name_span: sp.Span) -> ^
 @(private = "file", require_results)
 parse_style_block :: proc(p: ^Parser, open_start: int, name_span: sp.Span) -> ^Style_Block {
 	_ = name_span
-	attrs, self_closing, open_unclosed := parse_tag_attrs(p, is_component = false)
+	attrs, self_closing, open_unclosed, _ := parse_tag_attrs(p, is_component = false)
 	open_span := sc_span(&p.sc, open_start, p.sc.pos)
 
 	is_global := false
@@ -1507,7 +1565,7 @@ parse_slot_element :: proc(
 	open_start: int,
 	name_span: sp.Span,
 ) -> ^Slot {
-	attrs, self_closing, open_unclosed := parse_tag_attrs(p, is_component = false)
+	attrs, self_closing, open_unclosed, _ := parse_tag_attrs(p, is_component = false)
 	open_span := sc_span(&p.sc, open_start, p.sc.pos)
 	p.doc.doc_flags += {.Has_Slot}
 
@@ -1580,9 +1638,8 @@ parse_component :: proc(
 	is_frag_named: bool,
 	is_member: bool,
 ) -> ^Component {
-	attrs, self_closing, open_unclosed := parse_tag_attrs(p, is_component = true)
+	attrs, self_closing, open_unclosed, is_raw := parse_tag_attrs(p, is_component = true)
 	open_span := sc_span(&p.sc, open_start, p.sc.pos)
-	is_raw := attrs_has_directive(attrs, .Is_Raw)
 
 	flags: Node_Flags
 	close_span := sp.SPAN_NONE
@@ -1635,32 +1692,45 @@ parse_element :: proc(
 	name_span: sp.Span,
 	name: string,
 	name_lower: string,
+	is_custom: bool,
 ) -> ^Element {
-	attrs, self_closing, open_unclosed := parse_tag_attrs(p, is_component = false)
+	attrs, self_closing, open_unclosed, has_is_raw := parse_tag_attrs(p, is_component = false)
 	open_span := sc_span(&p.sc, open_start, p.sc.pos)
 
+	// Single O(1) HTML tag classification instead of ~10 sequential string compares per element.
+	known := html.classify_known_tag(name_lower)
 	ns := parent_ns
-	if name_lower == "svg" {
+	if intrinsics.unlikely(known == .Svg) {
 		ns = .SVG
-	} else if name_lower == "math" {
+	} else if intrinsics.unlikely(known == .Math) {
 		ns = .MathML
 	}
 
-	if name_lower == "template" {
+	if intrinsics.unlikely(known == .Template) {
 		p.doc.doc_flags += {.Has_Template_Element}
 	}
 
-	is_custom := strings.index_byte(name, '-') >= 0
-	is_void := ns == .HTML && is_astro_void_element(name_lower)
-	has_is_raw := attrs_has_directive(attrs, .Is_Raw)
-	is_raw := has_is_raw || (ns == .HTML && is_astro_raw_tag(name_lower))
-	is_rcdata := !has_is_raw && ns == .HTML && is_astro_rcdata_tag(name_lower)
+	is_void := false
+	is_raw := has_is_raw
+	is_rcdata := false
+	if ns == .HTML {
+		if known != .Unknown {
+			cm := html.KNOWN_CONTENT_MODEL[known]
+			is_void = cm == .Void
+			if !is_raw {
+				is_raw = cm == .Raw_Text || cm == .Plaintext
+				is_rcdata = cm == .Rcdata
+			}
+		} else if len(name_lower) >= 6 {
+			is_void = name_lower == "command" || name_lower == "keygen" || name_lower == "selectedcontent"
+		}
+	}
 
 	flags: Node_Flags
-	if ns != .HTML {
+	if intrinsics.unlikely(ns != .HTML) {
 		flags += {.Foreign}
 	}
-	if name_lower == "math" {
+	if intrinsics.unlikely(known == .Math) {
 		flags += {.No_Expressions}
 	}
 
@@ -1671,14 +1741,14 @@ parse_element :: proc(
 		flags += {.Self_Closing}
 	} else if is_void {
 		// Void elements have no children and no closing tag.
-	} else if open_unclosed {
+	} else if intrinsics.unlikely(open_unclosed) {
 		flags += {.Unclosed}
-	} else if is_raw {
+	} else if intrinsics.unlikely(is_raw) {
 		flags += {.Raw_Text}
 		children, close_span, flags = parse_raw_children(p, open_span, name_lower, case_sensitive = false, base_flags = flags)
-	} else if is_rcdata {
+	} else if intrinsics.unlikely(is_rcdata) {
 		children, close_span, flags = parse_rcdata_children(p, depth, open_span, name_lower, base_flags = flags)
-	} else if depth + 1 > p.max_depth {
+	} else if intrinsics.unlikely(depth + 1 > p.max_depth) {
 		if !p.depth_limit_emitted {
 			p.depth_limit_emitted = true
 			emit_error(p, DIAG_H_ASTRO_DEPTH_LIMIT, open_span, "astro.depth_limit", "maximum nesting depth exceeded")
@@ -1686,30 +1756,30 @@ parse_element :: proc(
 		flags += {.Unclosed}
 	} else {
 		child_ns := ns
-		if parent_ns == .SVG && name_lower == "foreignobject" {
+		if intrinsics.unlikely(parent_ns == .SVG && name_lower == "foreignobject") {
 			child_ns = .HTML
 		}
-		entered_math := name_lower == "math"
-		entered_non_hoist := is_non_hoistable_container(name_lower)
-		if entered_math {
+		entered_math := known == .Math
+		entered_non_hoist := known == .Svg || known == .Noscript || known == .Template
+		if intrinsics.unlikely(entered_math) {
 			p.no_expr_depth += 1
 		}
-		if entered_non_hoist {
+		if intrinsics.unlikely(entered_non_hoist) {
 			p.non_hoistable_depth += 1
 		}
 
 		children, close_span, flags = parse_element_children(p, depth, child_ns, Open_Entry{
-			kind       = .Element,
 			tag_name   = name,
 			lower_name = name_lower,
-			ns         = ns,
 			open_span  = open_span,
+			kind       = .Element,
+			ns         = ns,
 		}, base_flags = flags)
 
-		if entered_math {
+		if intrinsics.unlikely(entered_math) {
 			p.no_expr_depth -= 1
 		}
-		if entered_non_hoist {
+		if intrinsics.unlikely(entered_non_hoist) {
 			p.non_hoistable_depth -= 1
 		}
 	}
@@ -1869,8 +1939,11 @@ parse_element_children :: proc(
 	resize(&p.node_scratch, cbase)
 
 	if len(p.open_stack) == stack_idx + 1 {
-		// Check if we stopped right at our own matching closing tag `</...>`.
-		if cspan, matched := try_consume_matching_end_tag(p, entry); matched {
+		// Fast path: `handle_end_tag` already matched and consumed our closing tag!
+		if intrinsics.likely(p.matched_close_valid) {
+			close_span = p.matched_close_span
+			p.matched_close_valid = false
+		} else if cspan, matched := try_consume_matching_end_tag(p, entry); matched {
 			close_span = cspan
 		} else {
 			flags += {.Unclosed}
@@ -1900,16 +1973,22 @@ parse_element_children :: proc(
 }
 
 @(private = "file", require_results)
-end_tag_matches_entry :: proc "contextless" (entry: Open_Entry, close_name: string) -> bool {
+end_tag_matches_entry :: #force_inline proc "contextless" (entry: Open_Entry, close_name: string) -> bool {
 	switch entry.kind {
-	case .Fragment:
-		return len(close_name) == 0
+	case .Element:
+		if intrinsics.likely(close_name == entry.lower_name) {
+			return true
+		}
+		return html.ascii_eq_ignore_case(close_name, entry.lower_name)
 	case .Component:
 		return entry.tag_name == close_name
+	case .Fragment:
+		return len(close_name) == 0
 	case .Slot:
+		if close_name == "slot" {
+			return true
+		}
 		return html.ascii_eq_ignore_case(close_name, "slot")
-	case .Element:
-		return html.ascii_eq_ignore_case(close_name, entry.lower_name)
 	}
 	return false
 }
@@ -1920,17 +1999,13 @@ try_consume_matching_end_tag :: proc(p: ^Parser, entry: Open_Entry) -> (close_sp
 		return sp.SPAN_NONE, false
 	}
 	start := p.sc.pos
-	i := start + 2
-	name_start := i
-	for i < p.sc.end && !is_tag_name_stop(p.sc.src[i]) {
-		i += 1
-	}
+	name_start := start + 2
+	i, _ := scan_tag_name_fast(p.sc.src, name_start, p.sc.end)
 	close_name := p.sc.src[name_start:i]
 	if !end_tag_matches_entry(entry, close_name) {
 		return sp.SPAN_NONE, false
 	}
-	// Skip ws to `>`.
-	i = html.simd_skip_html_ws(p.sc.src, i, p.sc.end)
+	i = fast_skip_ws_at(p.sc.src, i, p.sc.end)
 	for i < p.sc.end && p.sc.src[i] != '>' && p.sc.src[i] != '<' {
 		i += 1
 	}
@@ -1942,34 +2017,37 @@ try_consume_matching_end_tag :: proc(p: ^Parser, entry: Open_Entry) -> (close_sp
 }
 
 // Inspect a closing tag `</...>` at `p.sc.pos`.
-// Returns `true` if the current `parse_children_into_scratch` loop should break so its
-// owning element (or an ancestor) can consume the closing tag or unwind cleanly.
+// Consumes the closing tag directly on exact top-of-stack match (zero double-scanning!).
 @(private = "file", require_results)
 handle_end_tag :: proc(p: ^Parser, depth: u32) -> (should_break: bool) {
 	_ = depth
 	start := p.sc.pos
-	i := start + 2
-	name_start := i
-	for i < p.sc.end && !is_tag_name_stop(p.sc.src[i]) {
-		i += 1
-	}
+	name_start := start + 2
+	i, _ := scan_tag_name_fast(p.sc.src, name_start, p.sc.end)
 	close_name := p.sc.src[name_start:i]
 
-	// Compute end of this closing tag (for diagnostics / consuming stray tags).
-	tag_end := html.simd_skip_html_ws(p.sc.src, i, p.sc.end)
-	for tag_end < p.sc.end && p.sc.src[tag_end] != '>' && p.sc.src[tag_end] != '<' {
+	// Fast path for `</name>` with no trailing whitespace.
+	tag_end := i
+	if intrinsics.likely(tag_end < p.sc.end && p.sc.src[tag_end] == '>') {
 		tag_end += 1
-	}
-	if tag_end < p.sc.end && p.sc.src[tag_end] == '>' {
-		tag_end += 1
+	} else {
+		tag_end = fast_skip_ws_at(p.sc.src, tag_end, p.sc.end)
+		for tag_end < p.sc.end && p.sc.src[tag_end] != '>' && p.sc.src[tag_end] != '<' {
+			tag_end += 1
+		}
+		if tag_end < p.sc.end && p.sc.src[tag_end] == '>' {
+			tag_end += 1
+		}
 	}
 	close_span := sc_span(&p.sc, start, tag_end)
 
 	// 1. Check if it matches the innermost open element (within current open_stack_base scope).
 	if len(p.open_stack) > p.open_stack_base {
 		top := p.open_stack[len(p.open_stack) - 1]
-		if end_tag_matches_entry(top, close_name) {
-			// Leave scanner positioned at `</...>` so owning `parse_element_children` consumes it.
+		if intrinsics.likely(end_tag_matches_entry(top, close_name)) {
+			p.sc.pos = tag_end
+			p.matched_close_span = close_span
+			p.matched_close_valid = true
 			return true
 		}
 	}
@@ -2053,11 +2131,28 @@ handle_end_tag :: proc(p: ^Parser, depth: u32) -> (should_break: bool) {
 parse_tag_attrs :: proc(
 	p: ^Parser,
 	is_component: bool,
-) -> (attrs: []Attr_Item, self_closing: bool, open_unclosed: bool) {
+) -> (attrs: []Attr_Item, self_closing: bool, open_unclosed: bool, has_is_raw: bool) {
+	// Zero-attribute fast-exit before touching `Seen_Attrs` or `p.attr_scratch`.
+	sc_skip_ws(&p.sc)
+	if !sc_at_eof(&p.sc) {
+		b0 := sc_peek(&p.sc)
+		if b0 == '>' {
+			p.sc.pos += 1
+			return nil, false, false, false
+		}
+		if b0 == '/' && sc_peek(&p.sc, 1) == '>' {
+			p.sc.pos += 2
+			return nil, true, false, false
+		}
+	}
+
 	abase := len(p.attr_scratch)
 	defer resize(&p.attr_scratch, abase)
 
-	seen: Seen_Attrs
+	// Uninitialized stack buffer (avoids 304-byte memset on every opening tag).
+	seen: Seen_Attrs = ---
+	seen.inline_len = 0
+	seen.use_set = false
 
 	for !sc_at_eof(&p.sc) && !p.oom_hit {
 		sc_skip_ws(&p.sc)
@@ -2143,11 +2238,9 @@ parse_tag_attrs :: proc(
 		// Standard attribute or Astro directive (`name`, `name="val"`, `name={expr}`, `` name=`tpl` ``, `name=unquoted`).
 		attr_start := p.sc.pos
 		name_start := p.sc.pos
-		for !sc_at_eof(&p.sc) && !is_attr_name_stop(sc_peek(&p.sc)) {
-			p.sc.pos += 1
-		}
-		name_end := p.sc.pos
-		if name_end == name_start {
+		name_end, aflags := scan_attr_name_fast(p.sc.src, name_start, p.sc.end)
+		p.sc.pos = name_end
+		if intrinsics.unlikely(name_end == name_start) {
 			bad_span := sc_span(&p.sc, p.sc.pos, p.sc.pos + 1)
 			emit_error(p, DIAG_H_ASTRO_INVALID_ATTR_NAME, bad_span, "astro.invalid_attr_name", "unexpected character in attribute list")
 			p.sc.pos += 1
@@ -2161,9 +2254,14 @@ parse_tag_attrs :: proc(
 		raw_name := p.sc.src[name_start:name_end]
 		name_span := sc_span(&p.sc, name_start, name_end)
 
-		dir_prefix, dir_sub, is_dir := classify_astro_directive(raw_name)
+		dir_prefix: Directive_Prefix
+		dir_sub := ""
+		is_dir := false
+		if intrinsics.unlikely((aflags & NAME_FLAG_COLON) != 0) {
+			dir_prefix, dir_sub, is_dir = classify_astro_directive(raw_name)
+		}
 		name_lower := raw_name
-		if !is_dir && !is_component {
+		if !is_dir && !is_component && intrinsics.unlikely((aflags & NAME_FLAG_UPPER) != 0) {
 			low, oom := ascii_lower_in_arena(p.a, raw_name)
 			if oom {
 				emit_oom(p)
@@ -2173,7 +2271,7 @@ parse_tag_attrs :: proc(
 
 		dup_key := raw_name if (is_dir || is_component) else name_lower
 		is_dup := seen_attrs_insert(p, &seen, dup_key)
-		if is_dup {
+		if intrinsics.unlikely(is_dup) {
 			emit_error(p, DIAG_H_ASTRO_DUPLICATE_ATTR, name_span, "astro.duplicate_attr", "duplicate attribute", found = raw_name)
 		}
 
@@ -2202,25 +2300,26 @@ parse_tag_attrs :: proc(
 					quote = vb
 					val_kind = .Quoted
 					q_open := p.sc.pos
-					p.sc.pos += 1
-					v_start := p.sc.pos
-					for !sc_at_eof(&p.sc) && sc_peek(&p.sc) != quote {
-						p.sc.pos += 1
-					}
-					v_end := p.sc.pos
-					if !sc_at_eof(&p.sc) && sc_peek(&p.sc) == quote {
-						p.sc.pos += 1
+					v_start := q_open + 1
+					v_end, closed, needs_decode := simd_scan_quoted_attr(p.sc.src, v_start, p.sc.end, quote)
+					if intrinsics.likely(closed) {
+						p.sc.pos = v_end + 1
 					} else {
+						p.sc.pos = v_end
 						emit_error(p, DIAG_H_ASTRO_UNTERMINATED_ATTR, sc_span(&p.sc, q_open, p.sc.pos), "astro.unterminated_attr", "unterminated quoted attribute value")
 					}
 					val_span = sc_span(&p.sc, v_start, v_end)
 					raw_val = p.sc.src[v_start:v_end]
-					dec, _, derr := html.decode_html_entities(raw_val, in_attr = true, allocator = p.alloc)
-					if derr != .None {
-						emit_oom(p)
-						decoded_val = raw_val
+					if intrinsics.unlikely(needs_decode) {
+						dec, _, derr := html.decode_html_entities(raw_val, in_attr = true, allocator = p.alloc)
+						if derr != .None {
+							emit_oom(p)
+							decoded_val = raw_val
+						} else {
+							decoded_val = dec
+						}
 					} else {
-						decoded_val = dec
+						decoded_val = raw_val
 					}
 
 				case '`':
@@ -2254,13 +2353,24 @@ parse_tag_attrs :: proc(
 				case:
 					val_kind = .Unquoted
 					v_start := p.sc.pos
-					for !sc_at_eof(&p.sc) && !html.is_html_whitespace(sc_peek(&p.sc)) && sc_peek(&p.sc) != '>' {
-						p.sc.pos += 1
+					needs_decode := false
+					raw_bytes := raw_data(p.sc.src)
+					pos := v_start
+					for pos < p.sc.end {
+						c := raw_bytes[pos]
+						if html.is_html_whitespace(c) || c == '>' {
+							break
+						}
+						if c == '&' || c == '\r' {
+							needs_decode = true
+						}
+						pos += 1
 					}
-					v_end := p.sc.pos
+					v_end := pos
+					p.sc.pos = pos
 					// Handle trailing `/>`: keep `/` in URLs (`https://.../` or `/path/`),
 					// otherwise back up so `<img src=foo.png/>` self-closes cleanly.
-					if v_end > v_start && p.sc.src[v_end - 1] == '/' && sc_peek(&p.sc) == '>' {
+					if v_end > v_start && raw_bytes[v_end - 1] == '/' && sc_peek(&p.sc) == '>' {
 						cand := p.sc.src[v_start:v_end]
 						is_url_or_path := strings.contains(cand, "://") || cand[0] == '/'
 						if !is_url_or_path {
@@ -2270,12 +2380,16 @@ parse_tag_attrs :: proc(
 					}
 					val_span = sc_span(&p.sc, v_start, v_end)
 					raw_val = p.sc.src[v_start:v_end]
-					dec, _, derr := html.decode_html_entities(raw_val, in_attr = true, allocator = p.alloc)
-					if derr != .None {
-						emit_oom(p)
-						decoded_val = raw_val
+					if intrinsics.unlikely(needs_decode) {
+						dec, _, derr := html.decode_html_entities(raw_val, in_attr = true, allocator = p.alloc)
+						if derr != .None {
+							emit_oom(p)
+							decoded_val = raw_val
+						} else {
+							decoded_val = dec
+						}
 					} else {
-						decoded_val = dec
+						decoded_val = raw_val
 					}
 				}
 			}
@@ -2295,18 +2409,20 @@ parse_tag_attrs :: proc(
 				p.doc.doc_flags += {.Has_Transitions}
 			case .Define_Vars:
 				p.doc.doc_flags += {.Has_Define_Vars}
+			case .Is_Raw:
+				has_is_raw = true
 			}
 			d := alloc_struct(p, Directive{
 				span          = attr_span,
 				name_span     = name_span,
 				value_span    = val_span,
-				prefix        = dir_prefix,
 				full_name     = raw_name,
 				sub_name      = dir_sub,
-				value_kind    = val_kind,
 				raw_value     = raw_val,
 				decoded_value = decoded_val,
 				expr          = val_expr,
+				prefix        = dir_prefix,
+				value_kind    = val_kind,
 				quote         = quote,
 				is_duplicate  = is_dup,
 			})
@@ -2318,7 +2434,7 @@ parse_tag_attrs :: proc(
 			}
 		} else {
 			inline_sheet: ^css_ast.Stylesheet
-			if p.opts.parse_inline_styles && !is_component && name_lower == "style" &&
+			if p.opts.parse_inline_styles && !is_component && len(name_lower) == 5 && name_lower == "style" &&
 			   (val_kind == .Quoted || val_kind == .Unquoted) && len(raw_val) > 0 && !p.oom_hit {
 				inline_opts := css_parser.Css_Parse_Options{
 					source_opts = css_syntax.Css_Source_Options{
@@ -2342,11 +2458,11 @@ parse_tag_attrs :: proc(
 				value_span    = val_span,
 				name          = raw_name,
 				name_lower    = name_lower,
-				value_kind    = val_kind,
 				raw_value     = raw_val,
 				decoded_value = decoded_val,
 				expr          = val_expr,
 				inline_style  = inline_sheet,
+				value_kind    = val_kind,
 				quote         = quote,
 				is_duplicate  = is_dup,
 			})
@@ -2360,30 +2476,23 @@ parse_tag_attrs :: proc(
 	}
 
 	attrs = clone_attrs(p, p.attr_scratch[abase:])
-	return attrs, self_closing, open_unclosed
+	return attrs, self_closing, open_unclosed, has_is_raw
 }
 
-// Parse a template-literal attribute value `` `hello ${expr}` `` via a host-bounded sub-Source_File
-// so `/>` immediately following the closing backtick is never misparsed as division.
+// Parse a template-literal attribute value `` `hello ${expr}` `` via reusable Embedded_Session
+// bounded to `[tpl_start, tpl_end)` so `/>` right after `` ` `` is never misparsed as division.
 @(private = "file", require_results)
 parse_template_literal_attr_expr :: proc(p: ^Parser, tpl_start, tpl_end: int) -> js_ast.Expr {
-	desc := astro_expr_desc()
-	desc.base_offset = sc_host_offset(&p.sc, tpl_start)
-	tpl_sf := source.Source_File{
-		text = p.sc.src[tpl_start:tpl_end],
-		path = p.host_sf.path if p.host_sf != nil else "",
-		desc = desc,
-		id   = p.source_id,
+	sess := ensure_js_session(p)
+	if sess == nil {
+		return nil
 	}
 	bag_before := len(p.bag.items) if p.bag != nil else 0
-	res := js_parser.parse_expression_prefix(
-		p.a,
-		&tpl_sf,
-		desc.base_offset,
+	res := js_parser.embedded_session_parse_expression_prefix(
+		sess,
+		sc_host_offset(&p.sc, tpl_start),
 		{},
-		desc,
-		active_bag(p),
-		astro_expr_parse_opts(p),
+		end_offset = sc_host_offset(&p.sc, tpl_end),
 		allow_sequence = false,
 		allow_await = true,
 	)
@@ -2587,15 +2696,43 @@ parse_brace_attr_item :: proc(p: ^Parser, seen: ^Seen_Attrs) -> (Attr_Item, bool
 // Template Expressions `{...}` & Host Primary Expression Hook
 // =============================================================================
 
+// Bitmask of first letters ('a'..'z') of JS non-ident keywords: a,b,c,d,e,f,i,n,r,s,t,v,w,y.
+@(private = "file")
+_JS_KW_FIRST_MASK :: u32(
+	(1 << ('a' - 'a')) | (1 << ('b' - 'a')) | (1 << ('c' - 'a')) | (1 << ('d' - 'a')) |
+	(1 << ('e' - 'a')) | (1 << ('f' - 'a')) | (1 << ('i' - 'a')) | (1 << ('n' - 'a')) |
+	(1 << ('r' - 'a')) | (1 << ('s' - 'a')) | (1 << ('t' - 'a')) | (1 << ('v' - 'a')) |
+	(1 << ('w' - 'a')) | (1 << ('y' - 'a')),
+)
+
 @(private = "file", require_results)
-_is_js_non_ident_expr_keyword :: proc "contextless" (name: string) -> bool {
-	switch name {
-	case "await", "break", "case", "catch", "class", "const", "continue",
-	     "debugger", "default", "delete", "do", "else", "enum", "export",
-	     "extends", "finally", "for", "function", "if", "import", "in",
-	     "instanceof", "new", "return", "super", "switch", "this", "throw",
-	     "try", "typeof", "var", "void", "while", "with", "yield", "async":
-		return true
+_is_js_non_ident_expr_keyword :: #force_inline proc "contextless" (name: string) -> bool #no_bounds_check {
+	n := len(name)
+	if n < 2 || n > 10 {
+		return false
+	}
+	b0 := name[0]
+	if b0 < 'a' || b0 > 'z' || (_JS_KW_FIRST_MASK & (u32(1) << (b0 - 'a'))) == 0 {
+		return false
+	}
+	switch n {
+	case 2:
+		return name == "if" || name == "in" || name == "do"
+	case 3:
+		return name == "for" || name == "new" || name == "try" || name == "var"
+	case 4:
+		return name == "case" || name == "else" || name == "enum" || name == "this" || name == "void" || name == "with"
+	case 5:
+		return name == "await" || name == "break" || name == "catch" || name == "class" || name == "const" ||
+		       name == "super" || name == "throw" || name == "while" || name == "yield" || name == "async"
+	case 6:
+		return name == "delete" || name == "export" || name == "import" || name == "return" || name == "switch" || name == "typeof"
+	case 7:
+		return name == "default" || name == "extends" || name == "finally"
+	case 8:
+		return name == "continue" || name == "debugger" || name == "function"
+	case 10:
+		return name == "instanceof"
 	}
 	return false
 }
@@ -2605,14 +2742,18 @@ _is_js_non_ident_expr_keyword :: proc "contextless" (name: string) -> bool {
 skip_js_ws_and_comments :: proc(p: ^Parser) -> (unterminated: bool) {
 	for !sc_at_eof(&p.sc) {
 		sc_skip_ws(&p.sc)
-		if sc_starts_with(&p.sc, "//") {
+		if sc_at_eof(&p.sc) || sc_peek(&p.sc) != '/' {
+			break
+		}
+		b1 := sc_peek(&p.sc, 1)
+		if b1 == '/' {
 			p.sc.pos += 2
 			for !sc_at_eof(&p.sc) && sc_peek(&p.sc) != '\n' && sc_peek(&p.sc) != '\r' {
 				p.sc.pos += 1
 			}
 			continue
 		}
-		if sc_starts_with(&p.sc, "/*") {
+		if b1 == '*' {
 			c_start := p.sc.pos
 			p.sc.pos += 2
 			closed := false
@@ -2657,8 +2798,8 @@ parse_expression :: proc(p: ^Parser, depth: u32) -> ^Expression {
 		}, .Expression)
 	}
 
-	// 2. Comment-only JS expression `{/* ... */}` or `{// ...\n}`.
-	if sc_starts_with(&p.sc, "/*") || sc_starts_with(&p.sc, "//") {
+	// 2. Comment-only JS expression `{/* ... */}` or `{// ...\n}` (guarded on leading `/`).
+	if intrinsics.unlikely(sc_peek(&p.sc) == '/' && (sc_peek(&p.sc, 1) == '*' || sc_peek(&p.sc, 1) == '/')) {
 		saved := p.sc.pos
 		unterm := skip_js_ws_and_comments(p)
 		if !unterm && !sc_at_eof(&p.sc) && sc_peek(&p.sc) == '}' {
@@ -2909,7 +3050,7 @@ parse_js_expr_in_braces :: proc(
 				}
 			}
 			if id_end < p.sc.end && p.sc.src[id_end] < 0x80 && p.sc.src[id_end] != '\\' {
-				after_ws := html.simd_skip_html_ws(p.sc.src, id_end, p.sc.end)
+				after_ws := fast_skip_ws_at(p.sc.src, id_end, p.sc.end)
 				if after_ws < p.sc.end {
 					name := p.sc.src[expr_start:id_end]
 					if p.sc.src[after_ws] == '}' {
@@ -2967,7 +3108,7 @@ parse_js_expr_in_braces :: proc(
 								chain_ok = false
 								break
 							}
-							cur = html.simd_skip_html_ws(p.sc.src, cur, p.sc.end)
+							cur = fast_skip_ws_at(p.sc.src, cur, p.sc.end)
 							if cur >= p.sc.end {
 								chain_ok = false
 								break
@@ -2993,7 +3134,7 @@ parse_js_expr_in_braces :: proc(
 							seg_starts[seg_count] = cur
 							seg_ends[seg_count] = s_end
 							seg_count += 1
-							cur = html.simd_skip_html_ws(p.sc.src, s_end, p.sc.end)
+							cur = fast_skip_ws_at(p.sc.src, s_end, p.sc.end)
 						}
 						if chain_ok && seg_count > 0 && cur < p.sc.end && p.sc.src[cur] == '}' {
 							nid := syntax.Node_Id(1)
@@ -3046,17 +3187,17 @@ parse_js_expr_in_braces :: proc(
 		}
 	}
 
-	// Full JS/TS parser path with `host_primary_expr_hook`.
+	// Full JS/TS parser path via reusable Embedded_Session with `host_primary_expr_hook`.
+	sess := ensure_js_session(p)
+	if sess == nil {
+		return nil, sc_span(&p.sc, expr_start, expr_start), "", false
+	}
 	saved_bag_len := len(p.bag.items) if p.bag != nil else 0
 
-	res := js_parser.parse_expression_prefix(
-		p.a,
-		p.host_sf,
+	res := js_parser.embedded_session_parse_expression_prefix(
+		sess,
 		sc_host_offset(&p.sc, expr_start),
 		{.R_Curly},
-		astro_expr_desc(),
-		active_bag(p),
-		astro_expr_parse_opts(p),
 		allow_sequence = allow_sequence,
 		allow_await = true,
 	)
@@ -3067,7 +3208,9 @@ parse_js_expr_in_braces :: proc(
 
 	end_local := clamp_local_pos(p, res.end_offset)
 	p.sc.pos = max(end_local, expr_start)
-	_ = skip_js_ws_and_comments(p)
+	if !sc_at_eof(&p.sc) && sc_peek(&p.sc) != '}' {
+		_ = skip_js_ws_and_comments(p)
+	}
 
 	if !sc_at_eof(&p.sc) && sc_peek(&p.sc) == '}' {
 		close_pos := p.sc.pos

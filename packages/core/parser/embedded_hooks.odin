@@ -56,6 +56,205 @@ Ts_Type_Params_Result :: struct {
 	has_fatal_error: bool,
 }
 
+// Reusable embedded expression parser session that amortizes the ~1.8 KB Parser+Lexer
+// initialization across all `{...}` expressions within a single host file (Astro/Svelte/Vue).
+// Re-entrant invocations (e.g. from `host_primary_expr_hook` while an outer expression is live)
+// transparently fall back to a stack-local Parser.
+Embedded_Session :: struct {
+	p:            Parser,
+	sf:           source.Source_File,
+	host_sf:      ^source.Source_File,
+	section_desc: source.Source_Descriptor,
+	a:            ^arena.Arena,
+	bag:          ^diag.Diag_Bag,
+	opts:         Parse_Options,
+	initialized:  bool,
+	in_use:       bool,
+}
+
+// Initialize a reusable Embedded_Session once per host file.
+embedded_session_init :: proc(
+	sess: ^Embedded_Session,
+	a: ^arena.Arena,
+	host_sf: ^source.Source_File,
+	section_desc: source.Source_Descriptor,
+	bag: ^diag.Diag_Bag,
+	opts: Parse_Options = {},
+) {
+	sess.a = a
+	sess.host_sf = host_sf
+	sess.section_desc = section_desc
+	sess.bag = bag
+	sess.opts = opts
+	sess.opts.skip_module_record = true
+	sess.in_use = false
+	sess.sf = _make_sub_source_from_offset(host_sf, host_sf.desc.base_offset if host_sf != nil else 0, section_desc)
+	_parser_init(&sess.p, a, &sess.sf, bag, sess.opts, {})
+	sess.initialized = true
+}
+
+// Parse an embedded expression prefix using `sess`, resetting only hot cursor state (~80 B)
+// instead of re-initializing a full 1.8 KB Parser+Lexer. When `end_offset > start_offset`,
+// bounds the sub-source slice at `end_offset` (zero duplicate Source_File construction).
+@(require_results)
+embedded_session_parse_expression_prefix :: proc(
+	sess: ^Embedded_Session,
+	start_offset: u32,
+	stop_set: lexer.Host_Stop_Set,
+	end_offset: u32 = 0,
+	allow_sequence := true,
+	allow_await := false,
+	disallow_ts_as := false,
+) -> Prefix_Expr_Result {
+	if sess == nil || sess.a == nil || !sess.initialized {
+		return Prefix_Expr_Result{
+			end_offset      = start_offset,
+			has_errors      = true,
+			has_fatal_error = true,
+		}
+	}
+
+	// Re-entrant call from inside `host_primary_expr_hook`: use stack-local Parser cleanly.
+	if sess.in_use {
+		if end_offset > start_offset {
+			bounded := _make_sub_source_from_range(sess.host_sf, sp.from_bounds(start_offset, end_offset), sess.section_desc)
+			return parse_expression_prefix(
+				sess.a,
+				&bounded,
+				start_offset,
+				stop_set,
+				sess.section_desc,
+				sess.bag,
+				sess.opts,
+				allow_sequence = allow_sequence,
+				allow_await = allow_await,
+				disallow_ts_as = disallow_ts_as,
+			)
+		}
+		return parse_expression_prefix(
+			sess.a,
+			sess.host_sf,
+			start_offset,
+			stop_set,
+			sess.section_desc,
+			sess.bag,
+			sess.opts,
+			allow_sequence = allow_sequence,
+			allow_await = allow_await,
+			disallow_ts_as = disallow_ts_as,
+		)
+	}
+
+	sess.in_use = true
+	defer sess.in_use = false
+
+	host_sf := sess.host_sf
+	host_base := host_sf.desc.base_offset if host_sf != nil else 0
+	host_text := host_sf.text if host_sf != nil else ""
+	text_len := u32(len(host_text))
+
+	local_start: u32 = 0
+	if start_offset > host_base {
+		local_start = min(start_offset - host_base, text_len)
+	}
+	local_end := text_len
+	if end_offset > start_offset {
+		if end_offset > host_base {
+			local_end = min(end_offset - host_base, text_len)
+		} else {
+			local_end = local_start
+		}
+		if local_end < local_start {
+			local_end = local_start
+		}
+	}
+
+	new_base := host_base + local_start
+	sess.sf.text = host_text[local_start:local_end]
+	sess.sf.desc.base_offset = new_base
+
+	p := &sess.p
+	p.cur_tok = {}
+	p.prev_token_end = new_base
+	p.next_node_id = 1
+	p.depth = 0
+	p.base_offset = new_base
+	p.ctx = default_context(sess.sf.desc, sess.opts)
+	if allow_await {
+		p.ctx = (p.ctx | {.Await}) - {.Disallow_Await_Expr}
+	}
+	if disallow_ts_as {
+		p.ctx += {.Disallow_As_Expr}
+	}
+	p.fatal_error_set = false
+	p.present_kinds = {}
+	p.initial_diag_len = len(p.bag.items) if p.bag != nil else 0
+	p.program_flags = {}
+	p.recovery_count = 0
+	p.fatal_diag_pos = 0
+	p.shared_invalid_expr = nil
+	p.shared_invalid_stmt = nil
+	p.shared_invalid_binding = nil
+	p.shared_invalid_ts_type = nil
+	p.oom_hit = false
+	state_reset_reuse(&p.state)
+	lexer.reset_for_sub_source(&p.lex, &sess.sf, stop_set)
+
+	p.cur_tok = lexer.first_token_without_hashbang(&p.lex)
+
+	prev_ctx := ctx_with(p, {}, {.Decorator, .Disallow_Arrow_Return_Type})
+	expr: ast.Expr
+	if allow_sequence {
+		start := cur_start(p)
+		first := parse_assignment_expression_or_higher(p)
+		if at(p, .Comma) && !has_fatal_error(p) {
+			expr = parse_sequence_expr_rest(p, start, first)
+		} else {
+			expr = first
+		}
+	} else {
+		expr = parse_assignment_expression_or_higher(p)
+	}
+	ctx_restore(p, prev_ctx)
+
+	check_unfinished_errors(p)
+	end_off := _embedded_end_offset(p)
+
+	if p.oom_hit {
+		_rewind_fatal_diag(p, sess.opts)
+		return Prefix_Expr_Result{
+			expr            = nil,
+			end_offset      = end_off,
+			next_tok        = p.cur_tok,
+			has_errors      = true,
+			has_fatal_error = true,
+		}
+	}
+
+	if p.fatal_error_set && sess.opts.recovery_mode == .Fail_Fast {
+		_rewind_fatal_diag(p, sess.opts)
+		diag_idx := _last_bag_idx(p.bag)
+		if p.shared_invalid_expr != nil {
+			p.shared_invalid_expr.diag_index = diag_idx
+		}
+		return Prefix_Expr_Result{
+			expr            = make_invalid_expr(p, sp.empty_at(p.base_offset), diag_idx),
+			end_offset      = end_off,
+			next_tok        = p.cur_tok,
+			has_errors      = true,
+			has_fatal_error = true,
+		}
+	}
+
+	return Prefix_Expr_Result{
+		expr            = expr,
+		end_offset      = end_off,
+		next_tok        = p.cur_tok,
+		has_errors      = _embedded_has_new_errors(p),
+		has_fatal_error = p.fatal_error_set,
+	}
+}
+
 // Parse an embedded expression prefix starting at host byte start_offset without emitting
 // unexpected-token diagnostics on trailing host tokens (e.g. `as`, `,`, `then`, `}`).
 // When allow_sequence is false, parses AssignmentExpression; when allow_await is true, enables

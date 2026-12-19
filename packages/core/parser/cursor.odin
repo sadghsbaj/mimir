@@ -367,8 +367,8 @@ checkpoint :: proc "contextless" (p: ^Parser) -> Parser_Checkpoint {
 		diag_len                   = len(p.bag.items) if p.bag != nil else 0,
 		cover_parenthesized_len    = len(p.state.cover_parenthesized),
 		parenthesized_targets_len  = len(p.state.parenthesized_targets),
-		dynamic_imports_len        = len(p.module_builder.record.dynamic_imports),
-		import_metas_len           = len(p.module_builder.record.import_metas),
+		dynamic_imports_len        = 0 if p.opts.skip_module_record else len(p.module_builder.record.dynamic_imports),
+		import_metas_len           = 0 if p.opts.skip_module_record else len(p.module_builder.record.import_metas),
 		deferred_script_errors_len = len(p.state.deferred_script_errors),
 		deferred_module_errors_len = len(p.state.deferred_module_errors),
 		has_module_syntax          = p.state.has_module_syntax,
@@ -391,11 +391,13 @@ rewind :: proc(p: ^Parser, cp: Parser_Checkpoint) {
 	if len(p.state.parenthesized_targets) > cp.parenthesized_targets_len {
 		resize(&p.state.parenthesized_targets, cp.parenthesized_targets_len)
 	}
-	if len(p.module_builder.record.dynamic_imports) > cp.dynamic_imports_len {
-		resize(&p.module_builder.record.dynamic_imports, cp.dynamic_imports_len)
-	}
-	if len(p.module_builder.record.import_metas) > cp.import_metas_len {
-		resize(&p.module_builder.record.import_metas, cp.import_metas_len)
+	if !p.opts.skip_module_record {
+		if len(p.module_builder.record.dynamic_imports) > cp.dynamic_imports_len {
+			resize(&p.module_builder.record.dynamic_imports, cp.dynamic_imports_len)
+		}
+		if len(p.module_builder.record.import_metas) > cp.import_metas_len {
+			resize(&p.module_builder.record.import_metas, cp.import_metas_len)
+		}
 	}
 	if len(p.state.deferred_script_errors) > cp.deferred_script_errors_len {
 		resize(&p.state.deferred_script_errors, cp.deferred_script_errors_len)

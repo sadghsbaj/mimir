@@ -52,7 +52,7 @@ sc_span :: #force_inline proc "contextless" (s: ^Scanner, start, end: int) -> sp
 }
 
 @(require_results)
-sc_starts_with :: proc "contextless" (s: ^Scanner, lit: string) -> bool #no_bounds_check {
+sc_starts_with :: #force_inline proc "contextless" (s: ^Scanner, lit: string) -> bool #no_bounds_check {
 	if s.pos + len(lit) > s.end {
 		return false
 	}
@@ -60,16 +60,125 @@ sc_starts_with :: proc "contextless" (s: ^Scanner, lit: string) -> bool #no_boun
 }
 
 @(require_results)
-sc_starts_with_ci :: proc "contextless" (s: ^Scanner, lit: string) -> bool #no_bounds_check {
+sc_starts_with_ci :: #force_inline proc "contextless" (s: ^Scanner, lit: string) -> bool #no_bounds_check {
 	if s.pos + len(lit) > s.end {
 		return false
 	}
 	return html.ascii_eq_ignore_case(s.src[s.pos:s.pos + len(lit)], lit)
 }
 
-// Skip HTML/ASCII whitespace using the shared NEON/SIMD scanner from mimir_html.
-sc_skip_ws :: #force_inline proc "contextless" (s: ^Scanner) {
-	s.pos = html.simd_skip_html_ws(s.src, s.pos, s.end)
+// Skip HTML/ASCII whitespace with O(1) 0-space and 1-space fast paths before entering SIMD.
+sc_skip_ws :: #force_inline proc "contextless" (s: ^Scanner) #no_bounds_check {
+	pos := s.pos
+	end := s.end
+	if pos >= end {
+		return
+	}
+	raw := raw_data(s.src)
+	b0 := raw[pos]
+	if b0 > ' ' {
+		return
+	}
+	if b0 == ' ' {
+		pos += 1
+		if pos >= end || raw[pos] > ' ' {
+			s.pos = pos
+			return
+		}
+		s.pos = html.simd_skip_html_ws(s.src, pos, end)
+		return
+	}
+	if html.is_html_whitespace(b0) {
+		s.pos = html.simd_skip_html_ws(s.src, pos + 1, end)
+	}
+}
+
+// Fast 0/1-space whitespace skip returning new offset (avoids non-inlined SIMD call on common 0-ws sites).
+@(require_results)
+fast_skip_ws_at :: #force_inline proc "contextless" (src: string, pos, end: int) -> int #no_bounds_check {
+	if pos >= end {
+		return pos
+	}
+	raw := raw_data(src)
+	b0 := raw[pos]
+	if b0 > ' ' {
+		return pos
+	}
+	if b0 == ' ' {
+		p1 := pos + 1
+		if p1 >= end || raw[p1] > ' ' {
+			return p1
+		}
+		return html.simd_skip_html_ws(src, p1, end)
+	}
+	if html.is_html_whitespace(b0) {
+		return html.simd_skip_html_ws(src, pos + 1, end)
+	}
+	return pos
+}
+
+// Single-pass 256-byte LUT for Astro tag & attribute name scanning.
+NAME_FLAG_TAG_STOP  :: u8(1 << 0)
+NAME_FLAG_ATTR_STOP :: u8(1 << 1)
+NAME_FLAG_UPPER     :: u8(1 << 2)
+NAME_FLAG_COLON     :: u8(1 << 3)
+NAME_FLAG_DOT       :: u8(1 << 4)
+NAME_FLAG_HYPHEN    :: u8(1 << 5)
+
+@(rodata)
+ASTRO_NAME_LUT := [256]u8{
+	0           = NAME_FLAG_TAG_STOP | NAME_FLAG_ATTR_STOP,
+	' '         = NAME_FLAG_TAG_STOP | NAME_FLAG_ATTR_STOP,
+	'\t'        = NAME_FLAG_TAG_STOP | NAME_FLAG_ATTR_STOP,
+	'\n'        = NAME_FLAG_TAG_STOP | NAME_FLAG_ATTR_STOP,
+	'\r'        = NAME_FLAG_TAG_STOP | NAME_FLAG_ATTR_STOP,
+	'\f'        = NAME_FLAG_TAG_STOP | NAME_FLAG_ATTR_STOP,
+	'/'         = NAME_FLAG_TAG_STOP | NAME_FLAG_ATTR_STOP,
+	'>'         = NAME_FLAG_TAG_STOP | NAME_FLAG_ATTR_STOP,
+	'<'         = NAME_FLAG_TAG_STOP | NAME_FLAG_ATTR_STOP,
+	'{'         = NAME_FLAG_TAG_STOP | NAME_FLAG_ATTR_STOP,
+	'='         = NAME_FLAG_ATTR_STOP,
+	'"'         = NAME_FLAG_ATTR_STOP,
+	'\''        = NAME_FLAG_ATTR_STOP,
+	'}'         = NAME_FLAG_ATTR_STOP,
+	'A' ..= 'Z' = NAME_FLAG_UPPER,
+	':'         = NAME_FLAG_COLON,
+	'.'         = NAME_FLAG_DOT,
+	'-'         = NAME_FLAG_HYPHEN,
+}
+
+// Single-pass tag-name scan returning end offset and accumulated ASCII feature flags.
+@(require_results)
+scan_tag_name_fast :: #force_inline proc "contextless" (src: string, start, end: int) -> (name_end: int, flags: u8) #no_bounds_check {
+	raw := raw_data(src)
+	i := start
+	f: u8 = 0
+	for i < end {
+		fl := ASTRO_NAME_LUT[raw[i]]
+		if (fl & NAME_FLAG_TAG_STOP) != 0 {
+			break
+		}
+		f |= fl
+		i += 1
+	}
+	return i, f
+}
+
+// Single-pass attribute-name scan returning end offset and accumulated ASCII feature flags.
+@(require_results)
+scan_attr_name_fast :: #force_inline proc "contextless" (src: string, start, end: int) -> (name_end: int, flags: u8) #no_bounds_check {
+	raw := raw_data(src)
+	i := start
+	f: u8 = 0
+	for i < end {
+		fl := ASTRO_NAME_LUT[raw[i]]
+		if (fl & NAME_FLAG_ATTR_STOP) != 0 {
+			break
+		}
+		f |= fl
+		i += 1
+	}
+	return i, f
 }
 
 // =============================================================================
@@ -337,31 +446,200 @@ _skip_js_regex :: proc "contextless" (src: string, start, end: int) -> int #no_b
 	return end
 }
 
+// Determine whether a `/` at `slash_pos` starts a JS regex literal vs division operator
+// by inspecting only the single token immediately preceding `slash_pos` (lazy backward check).
+@(private = "file", require_results)
+_backward_allows_regex :: proc "contextless" (
+	src: string,
+	region_start: int,
+	slash_pos: int,
+	comment_run_start: int,
+	comment_run_end: int,
+	last_lit_end: int,
+) -> bool #no_bounds_check {
+	raw := raw_data(src)
+	j := slash_pos - 1
+	for j >= region_start {
+		// Skip whitespace backward.
+		for j >= region_start && html.is_html_whitespace(raw[j]) {
+			j -= 1
+		}
+		if j < region_start {
+			return true
+		}
+		// Jump back across the most recent skipped comment run if we landed right at its end.
+		if comment_run_end > 0 && j + 1 == comment_run_end {
+			j = comment_run_start - 1
+			continue
+		}
+		// If we landed right at the end of a string / template / regex literal, `/` is division.
+		if last_lit_end > 0 && j + 1 == last_lit_end {
+			return false
+		}
+		b := raw[j]
+		switch b {
+		case ')', ']', '}':
+			return false
+		case '+':
+			return !(j > region_start && raw[j - 1] == '+')
+		case '-':
+			return !(j > region_start && raw[j - 1] == '-')
+		case '(', '[', '{', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '*', '%', '<', '>', '/':
+			return true
+		case:
+			if html.is_ascii_alnum(b) || b == '_' || b == '$' {
+				tok_end := j + 1
+				for j > region_start && (html.is_ascii_alnum(raw[j - 1]) || raw[j - 1] == '_' || raw[j - 1] == '$') {
+					j -= 1
+				}
+				if html.is_ascii_digit(raw[j]) {
+					return false
+				}
+				return _js_keyword_allows_regex(src[j:tok_end])
+			}
+			return true
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_simd_find_fm_delim :: proc "contextless" (src: string, start, end: int) -> int #no_bounds_check {
+	i := start
+	raw := raw_data(src)
+	if i + 16 <= end {
+		v_dash := simd.u8x16('-')
+		v_sl := simd.u8x16('/')
+		v_sq := simd.u8x16('\'')
+		v_dq := simd.u8x16('"')
+		v_bt := simd.u8x16('`')
+		for i + 16 <= end {
+			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+			hit :=
+				simd.lanes_eq(chunk, v_dash) |
+				simd.lanes_eq(chunk, v_sl) |
+				simd.lanes_eq(chunk, v_sq) |
+				simd.lanes_eq(chunk, v_dq) |
+				simd.lanes_eq(chunk, v_bt)
+			mask := transmute(u16)simd.extract_msbs(hit)
+			if mask != 0 {
+				return i + int(intrinsics.count_trailing_zeros(mask))
+			}
+			i += 16
+		}
+	}
+	for i < end {
+		b := raw[i]
+		if b == '-' || b == '/' || b == '\'' || b == '"' || b == '`' {
+			return i
+		}
+		i += 1
+	}
+	return end
+}
+
+@(private = "file", require_results)
+_simd_find_script_delim :: proc "contextless" (src: string, start, end: int) -> int #no_bounds_check {
+	i := start
+	raw := raw_data(src)
+	if i + 16 <= end {
+		v_lt := simd.u8x16('<')
+		v_sl := simd.u8x16('/')
+		v_sq := simd.u8x16('\'')
+		v_dq := simd.u8x16('"')
+		v_bt := simd.u8x16('`')
+		for i + 16 <= end {
+			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+			hit :=
+				simd.lanes_eq(chunk, v_lt) |
+				simd.lanes_eq(chunk, v_sl) |
+				simd.lanes_eq(chunk, v_sq) |
+				simd.lanes_eq(chunk, v_dq) |
+				simd.lanes_eq(chunk, v_bt)
+			mask := transmute(u16)simd.extract_msbs(hit)
+			if mask != 0 {
+				return i + int(intrinsics.count_trailing_zeros(mask))
+			}
+			i += 16
+		}
+	}
+	for i < end {
+		b := raw[i]
+		if b == '<' || b == '/' || b == '\'' || b == '"' || b == '`' {
+			return i
+		}
+		i += 1
+	}
+	return end
+}
+
+@(private = "file", require_results)
+_simd_skip_js_string :: proc "contextless" (src: string, start, end: int, quote: u8) -> int #no_bounds_check {
+	i := start + 1
+	raw := raw_data(src)
+	v_q := simd.u8x16(quote)
+	v_bs := simd.u8x16('\\')
+	v_nl := simd.u8x16('\n')
+	v_cr := simd.u8x16('\r')
+	for i < end {
+		if i + 16 <= end {
+			for i + 16 <= end {
+				chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+				hit :=
+					simd.lanes_eq(chunk, v_q) |
+					simd.lanes_eq(chunk, v_bs) |
+					simd.lanes_eq(chunk, v_nl) |
+					simd.lanes_eq(chunk, v_cr)
+				mask := transmute(u16)simd.extract_msbs(hit)
+				if mask != 0 {
+					i += int(intrinsics.count_trailing_zeros(mask))
+					break
+				}
+				i += 16
+			}
+			if i >= end {
+				return end
+			}
+		}
+		c := raw[i]
+		if c == '\\' && i + 1 < end {
+			i += 2
+			continue
+		}
+		if c == quote {
+			return i + 1
+		}
+		if c == '\n' || c == '\r' {
+			return i
+		}
+		i += 1
+	}
+	return end
+}
+
 // Scan frontmatter body starting immediately after the opening `---` until the closing `---`.
-// Properly skips JS strings (`'...'`, `"..."`), template literals (`` `...` `` with `${...}`),
-// `// ...` line comments, `/* ... */` block comments, and `/.../` regex literals.
+// Uses 16-byte SIMD delimiter scanning and lazy backward regex-vs-division detection.
 @(require_results)
 scan_frontmatter_body :: proc "contextless" (src: string, start, end: int) -> Frontmatter_Scan_Result #no_bounds_check {
 	i := start
-	allows_regex := true
+	raw := raw_data(src)
+	comment_run_start := -1
+	comment_run_end := -1
+	last_lit_end := -1
 
 	for i < end {
-		b := src[i]
-
-		// Fast skip whitespace without changing `allows_regex`.
-		if html.is_html_whitespace(b) {
-			i = html.simd_skip_html_ws(src, i, end)
-			continue
+		i = _simd_find_fm_delim(src, i, end)
+		if i >= end {
+			break
 		}
+		b := raw[i]
 
-		// Dash run: match exact 3-dash fence `---`, skip 4+ dashes completely.
 		if b == '-' {
 			dash_start := i
-			for i < end && src[i] == '-' {
+			for i < end && raw[i] == '-' {
 				i += 1
 			}
-			run_len := i - dash_start
-			if run_len == 3 {
+			if i - dash_start == 3 {
 				return Frontmatter_Scan_Result{
 					content_start = start,
 					content_end   = dash_start,
@@ -370,122 +648,71 @@ scan_frontmatter_body :: proc "contextless" (src: string, start, end: int) -> Fr
 					has_close     = true,
 				}
 			}
-			// `--` (decrement) disallows regex; `-` (minus) allows regex.
-			allows_regex = run_len == 1
 			continue
 		}
 
-		// Single/double-quoted JS string literal.
 		if b == '\'' || b == '"' {
-			q := b
-			i += 1
-			for i < end {
-				c := src[i]
-				if c == '\\' && i + 1 < end {
-					i += 2
-					continue
-				}
-				if c == q {
-					i += 1
-					break
-				}
-				if c == '\n' || c == '\r' {
-					break
-				}
-				i += 1
-			}
-			allows_regex = false
+			i = _simd_skip_js_string(src, i, end, b)
+			last_lit_end = i
 			continue
 		}
 
-		// Template literal (multiline, `${...}` aware).
 		if b == '`' {
 			i, _ = scan_template_literal(src, i, end, 0)
-			allows_regex = false
+			last_lit_end = i
 			continue
 		}
 
 		// Slash: line comment, block comment, regex literal, or division operator.
-		if b == '/' {
-			if i + 1 < end && src[i + 1] == '/' {
-				i += 2
-				for i < end && src[i] != '\n' && src[i] != '\r' {
-					i += 1
-				}
-				continue
+		if i + 1 < end && raw[i + 1] == '/' {
+			c_start := i
+			i += 2
+			for i < end && raw[i] != '\n' && raw[i] != '\r' {
+				i += 1
 			}
-			if i + 1 < end && src[i + 1] == '*' {
-				c_start := i
-				i += 2
-				closed := false
-				for i + 1 < end {
-					if src[i] == '*' && src[i + 1] == '/' {
-						i += 2
-						closed = true
-						break
-					}
-					i += 1
-				}
-				if !closed {
-					return Frontmatter_Scan_Result{
-						content_start            = start,
-						content_end              = end,
-						close_start              = end,
-						close_end                = end,
-						has_close                = false,
-						unterminated_comment     = true,
-						unterminated_comment_pos = c_start,
-					}
-				}
-				continue
+			// Extend previous comment run if only ws separated them.
+			ws_only := comment_run_end >= 0 && fast_skip_ws_at(src, comment_run_end, c_start) == c_start
+			if !ws_only {
+				comment_run_start = c_start
 			}
-			if allows_regex {
-				i = _skip_js_regex(src, i, end)
-				allows_regex = false
-				continue
+			comment_run_end = i
+			continue
+		}
+		if i + 1 < end && raw[i + 1] == '*' {
+			c_start := i
+			i += 2
+			closed := false
+			for i + 1 < end {
+				if raw[i] == '*' && raw[i + 1] == '/' {
+					i += 2
+					closed = true
+					break
+				}
+				i += 1
 			}
-			i += 1
-			allows_regex = true
+			if !closed {
+				return Frontmatter_Scan_Result{
+					content_start            = start,
+					content_end              = end,
+					close_start              = end,
+					close_end                = end,
+					has_close                = false,
+					unterminated_comment     = true,
+					unterminated_comment_pos = c_start,
+				}
+			}
+			ws_only := comment_run_end >= 0 && fast_skip_ws_at(src, comment_run_end, c_start) == c_start
+			if !ws_only {
+				comment_run_start = c_start
+			}
+			comment_run_end = i
 			continue
 		}
 
-		// Identifiers / keywords update `allows_regex`.
-		if html.is_ascii_alpha(b) || b == '_' || b == '$' {
-			id_start := i
-			i += 1
-			for i < end && (html.is_ascii_alnum(src[i]) || src[i] == '_' || src[i] == '$') {
-				i += 1
-			}
-			allows_regex = _js_keyword_allows_regex(src[id_start:i])
-			continue
-		}
-
-		// Numbers disallow regex.
-		if html.is_ascii_digit(b) {
-			i += 1
-			for i < end && (html.is_ascii_alnum(src[i]) || src[i] == '_' || src[i] == '.') {
-				i += 1
-			}
-			allows_regex = false
-			continue
-		}
-
-		switch b {
-		case ')', ']', '}':
-			allows_regex = false
-			i += 1
-		case '+':
-			if i + 1 < end && src[i + 1] == '+' {
-				allows_regex = false
-				i += 2
-			} else {
-				allows_regex = true
-				i += 1
-			}
-		case '(', '[', '{', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '*', '%', '<', '>':
-			allows_regex = true
-			i += 1
-		case:
+		if _backward_allows_regex(src, start, i, comment_run_start, comment_run_end, last_lit_end) {
+			i = _skip_js_regex(src, i, end)
+			last_lit_end = i
+		} else {
 			i += 1
 		}
 	}
@@ -500,77 +727,178 @@ scan_frontmatter_body :: proc "contextless" (src: string, start, end: int) -> Fr
 }
 
 // =============================================================================
-// SIMD Template Text Scanner
+// SIMD Template Text & Attribute Value Scanners (Fused `&`/`\r` Entity Tracking)
 // =============================================================================
 
 // Scan forward in `src[start:end]` for the next Astro template stop byte:
-// `'<'`, `'{'` (when `allow_expr`), or `'}'` (when `stop_on_rbrace`).
+// `'<'`, `'{'` (when `allow_expr`), or `'}'` (when `stop_on_rbrace`),
+// while simultaneously tracking whether `'&'` or `'\r'` appeared (to skip `decode_html_entities`).
 @(require_results)
-simd_find_astro_text_stop :: proc "contextless" (
+simd_find_astro_text_stop_with_ent :: proc "contextless" (
 	src: string,
 	start, end: int,
 	allow_expr: bool,
 	stop_on_rbrace: bool,
-) -> int #no_bounds_check {
+) -> (stop_pos: int, needs_decode: bool) #no_bounds_check {
 	i := start
 	if i >= end {
-		return end
-	}
-	if !allow_expr && !stop_on_rbrace {
-		return html.simd_find_rawtext_lt(src, i, end)
+		return end, false
 	}
 	raw := raw_data(src)
+	ent_seen: u32 = 0
+
 	if i + 16 <= end {
 		v_lt := simd.u8x16('<')
-		v_lb := simd.u8x16('{')
-		v_rb := simd.u8x16('}')
-		if allow_expr && stop_on_rbrace {
+		v_amp := simd.u8x16('&')
+		v_cr := simd.u8x16('\r')
+		if allow_expr && !stop_on_rbrace {
+			v_lb := simd.u8x16('{')
 			for i + 16 <= end {
 				chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
-				hit :=
-					simd.lanes_eq(chunk, v_lt) |
-					simd.lanes_eq(chunk, v_lb) |
-					simd.lanes_eq(chunk, v_rb)
+				hit := simd.lanes_eq(chunk, v_lt) | simd.lanes_eq(chunk, v_lb)
+				ent := simd.lanes_eq(chunk, v_amp) | simd.lanes_eq(chunk, v_cr)
 				mask := transmute(u16)simd.extract_msbs(hit)
 				if mask != 0 {
-					return i + int(intrinsics.count_trailing_zeros(mask))
+					tz := intrinsics.count_trailing_zeros(mask)
+					if tz > 0 {
+						em := transmute(u16)simd.extract_msbs(ent)
+						before_mask := (u16(1) << tz) - 1
+						ent_seen |= u32(em & before_mask)
+					}
+					return i + int(tz), ent_seen != 0
 				}
+				ent_seen |= u32(transmute(u16)simd.extract_msbs(ent))
 				i += 16
 			}
-		} else if allow_expr {
+		} else if allow_expr && stop_on_rbrace {
+			v_lb := simd.u8x16('{')
+			v_rb := simd.u8x16('}')
 			for i + 16 <= end {
 				chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
-				hit :=
-					simd.lanes_eq(chunk, v_lt) |
-					simd.lanes_eq(chunk, v_lb)
+				hit := simd.lanes_eq(chunk, v_lt) | simd.lanes_eq(chunk, v_lb) | simd.lanes_eq(chunk, v_rb)
+				ent := simd.lanes_eq(chunk, v_amp) | simd.lanes_eq(chunk, v_cr)
 				mask := transmute(u16)simd.extract_msbs(hit)
 				if mask != 0 {
-					return i + int(intrinsics.count_trailing_zeros(mask))
+					tz := intrinsics.count_trailing_zeros(mask)
+					if tz > 0 {
+						em := transmute(u16)simd.extract_msbs(ent)
+						before_mask := (u16(1) << tz) - 1
+						ent_seen |= u32(em & before_mask)
+					}
+					return i + int(tz), ent_seen != 0
 				}
+				ent_seen |= u32(transmute(u16)simd.extract_msbs(ent))
+				i += 16
+			}
+		} else if !allow_expr && stop_on_rbrace {
+			v_rb := simd.u8x16('}')
+			for i + 16 <= end {
+				chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+				hit := simd.lanes_eq(chunk, v_lt) | simd.lanes_eq(chunk, v_rb)
+				ent := simd.lanes_eq(chunk, v_amp) | simd.lanes_eq(chunk, v_cr)
+				mask := transmute(u16)simd.extract_msbs(hit)
+				if mask != 0 {
+					tz := intrinsics.count_trailing_zeros(mask)
+					if tz > 0 {
+						em := transmute(u16)simd.extract_msbs(ent)
+						before_mask := (u16(1) << tz) - 1
+						ent_seen |= u32(em & before_mask)
+					}
+					return i + int(tz), ent_seen != 0
+				}
+				ent_seen |= u32(transmute(u16)simd.extract_msbs(ent))
 				i += 16
 			}
 		} else {
 			for i + 16 <= end {
 				chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
-				hit :=
-					simd.lanes_eq(chunk, v_lt) |
-					simd.lanes_eq(chunk, v_rb)
+				hit := simd.lanes_eq(chunk, v_lt)
+				ent := simd.lanes_eq(chunk, v_amp) | simd.lanes_eq(chunk, v_cr)
 				mask := transmute(u16)simd.extract_msbs(hit)
 				if mask != 0 {
-					return i + int(intrinsics.count_trailing_zeros(mask))
+					tz := intrinsics.count_trailing_zeros(mask)
+					if tz > 0 {
+						em := transmute(u16)simd.extract_msbs(ent)
+						before_mask := (u16(1) << tz) - 1
+						ent_seen |= u32(em & before_mask)
+					}
+					return i + int(tz), ent_seen != 0
 				}
+				ent_seen |= u32(transmute(u16)simd.extract_msbs(ent))
 				i += 16
 			}
 		}
 	}
+
 	for i < end {
 		b := raw[i]
 		if b == '<' || (allow_expr && b == '{') || (stop_on_rbrace && b == '}') {
-			return i
+			return i, ent_seen != 0
+		}
+		if b == '&' || b == '\r' {
+			ent_seen = 1
 		}
 		i += 1
 	}
-	return end
+	return end, ent_seen != 0
+}
+
+// Backwards-compatible wrapper for callers that only need the stop offset.
+@(require_results)
+simd_find_astro_text_stop :: #force_inline proc "contextless" (
+	src: string,
+	start, end: int,
+	allow_expr: bool,
+	stop_on_rbrace: bool,
+) -> int #no_bounds_check {
+	stop, _ := simd_find_astro_text_stop_with_ent(src, start, end, allow_expr, stop_on_rbrace)
+	return stop
+}
+
+// Scan a quoted attribute value starting right after the opening `quote` (`"` or `'`),
+// returning `val_end`, `closed`, and whether `&` or `\r` appeared in `src[start:val_end]`.
+@(require_results)
+simd_scan_quoted_attr :: proc "contextless" (
+	src: string,
+	start, end: int,
+	quote: u8,
+) -> (val_end: int, closed: bool, needs_decode: bool) #no_bounds_check {
+	i := start
+	raw := raw_data(src)
+	ent_seen: u32 = 0
+	if i + 16 <= end {
+		v_q := simd.u8x16(quote)
+		v_amp := simd.u8x16('&')
+		v_cr := simd.u8x16('\r')
+		for i + 16 <= end {
+			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+			hit := simd.lanes_eq(chunk, v_q)
+			ent := simd.lanes_eq(chunk, v_amp) | simd.lanes_eq(chunk, v_cr)
+			mask := transmute(u16)simd.extract_msbs(hit)
+			if mask != 0 {
+				tz := intrinsics.count_trailing_zeros(mask)
+				if tz > 0 {
+					em := transmute(u16)simd.extract_msbs(ent)
+					before_mask := (u16(1) << tz) - 1
+					ent_seen |= u32(em & before_mask)
+				}
+				return i + int(tz), true, ent_seen != 0
+			}
+			ent_seen |= u32(transmute(u16)simd.extract_msbs(ent))
+			i += 16
+		}
+	}
+	for i < end {
+		b := raw[i]
+		if b == quote {
+			return i, true, ent_seen != 0
+		}
+		if b == '&' || b == '\r' {
+			ent_seen = 1
+		}
+		i += 1
+	}
+	return end, false, ent_seen != 0
 }
 
 // =============================================================================
@@ -612,68 +940,61 @@ scan_rawtext_close_tag :: proc "contextless" (
 
 // Find the next `</script\s*>` starting at `start` (ASCII case-insensitive), skipping JS strings,
 // template literals (including `${...}`), `//` line comments, `/* */` block comments, and regexes
-// so `</script>` inside JS literals/comments never terminates the `<script>` block prematurely.
+// Find the next `</script\s*>` starting at `start` (ASCII case-insensitive),
+// using 16-byte SIMD delimiter scanning and lazy backward regex-vs-division detection.
 @(require_results)
 scan_script_close_tag :: proc "contextless" (
 	src: string,
 	start, end: int,
 ) -> (close_start: int, close_end: int, found: bool) #no_bounds_check {
 	i := start
-	allows_regex := true
+	raw := raw_data(src)
+	comment_run_start := -1
+	comment_run_end := -1
+	last_lit_end := -1
 
 	for i < end {
-		b := src[i]
-		if html.is_html_whitespace(b) {
-			i = html.simd_skip_html_ws(src, i, end)
-			continue
+		i = _simd_find_script_delim(src, i, end)
+		if i >= end {
+			break
 		}
-
+		b := raw[i]
 		switch b {
 		case '<':
-			if i + 8 <= end && src[i + 1] == '/' && html.ascii_eq_ignore_case(src[i + 2:i + 8], "script") {
+			if i + 8 <= end && raw[i + 1] == '/' && html.ascii_eq_ignore_case(src[i + 2:i + 8], "script") {
 				j := i + 8
-				if j < end && (html.is_html_whitespace(src[j]) || src[j] == '>' || src[j] == '/') {
-					j = html.simd_skip_html_ws(src, j, end)
-					if j < end && src[j] == '>' {
+				if j < end && (html.is_html_whitespace(raw[j]) || raw[j] == '>' || raw[j] == '/') {
+					j = fast_skip_ws_at(src, j, end)
+					if j < end && raw[j] == '>' {
 						return i, j + 1, true
 					}
 				}
 			}
-			allows_regex = true
 			i += 1
 		case '\'', '"':
-			q := b
-			i += 1
-			for i < end {
-				c := src[i]
-				if c == '\\' && i + 1 < end {
-					i += 2
-					continue
-				}
-				if c == q {
-					i += 1
-					break
-				}
-				if c == '\n' || c == '\r' {
-					break
-				}
-				i += 1
-			}
-			allows_regex = false
+			i = _simd_skip_js_string(src, i, end, b)
+			last_lit_end = i
 		case '`':
 			i, _ = scan_template_literal(src, i, end, 0)
-			allows_regex = false
+			last_lit_end = i
 		case '/':
-			if i + 1 < end && src[i + 1] == '/' {
+			if i + 1 < end && raw[i + 1] == '/' {
+				c_start := i
 				i += 2
-				for i < end && src[i] != '\n' && src[i] != '\r' {
+				for i < end && raw[i] != '\n' && raw[i] != '\r' {
 					i += 1
 				}
-			} else if i + 1 < end && src[i + 1] == '*' {
+				ws_only := comment_run_end >= 0 && fast_skip_ws_at(src, comment_run_end, c_start) == c_start
+				if !ws_only {
+					comment_run_start = c_start
+				}
+				comment_run_end = i
+			} else if i + 1 < end && raw[i + 1] == '*' {
+				c_start := i
 				i += 2
 				closed := false
 				for i + 1 < end {
-					if src[i] == '*' && src[i + 1] == '/' {
+					if raw[i] == '*' && raw[i + 1] == '/' {
 						i += 2
 						closed = true
 						break
@@ -683,49 +1004,14 @@ scan_script_close_tag :: proc "contextless" (
 				if !closed {
 					i = end
 				}
-			} else if allows_regex {
+				ws_only := comment_run_end >= 0 && fast_skip_ws_at(src, comment_run_end, c_start) == c_start
+				if !ws_only {
+					comment_run_start = c_start
+				}
+				comment_run_end = i
+			} else if _backward_allows_regex(src, start, i, comment_run_start, comment_run_end, last_lit_end) {
 				i = _skip_js_regex(src, i, end)
-				allows_regex = false
-			} else {
-				i += 1
-				allows_regex = true
-			}
-		case ')', ']', '}':
-			allows_regex = false
-			i += 1
-		case '+':
-			if i + 1 < end && src[i + 1] == '+' {
-				allows_regex = false
-				i += 2
-			} else {
-				allows_regex = true
-				i += 1
-			}
-		case '-':
-			if i + 1 < end && src[i + 1] == '-' {
-				allows_regex = false
-				i += 2
-			} else {
-				allows_regex = true
-				i += 1
-			}
-		case '(', '[', '{', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '*', '%', '>':
-			allows_regex = true
-			i += 1
-		case:
-			if html.is_ascii_alpha(b) || b == '_' || b == '$' {
-				id_start := i
-				i += 1
-				for i < end && (html.is_ascii_alnum(src[i]) || src[i] == '_' || src[i] == '$') {
-					i += 1
-				}
-				allows_regex = _js_keyword_allows_regex(src[id_start:i])
-			} else if html.is_ascii_digit(b) {
-				i += 1
-				for i < end && (html.is_ascii_alnum(src[i]) || src[i] == '_' || src[i] == '.') {
-					i += 1
-				}
-				allows_regex = false
+				last_lit_end = i
 			} else {
 				i += 1
 			}
