@@ -306,11 +306,176 @@ next_token_inline :: #force_inline proc(l: ^Lexer) -> Token #no_bounds_check {
 	return next_token(l)
 }
 
-// Lex the next token (hot path: Cache-Line-0 state, single-byte fast path, inline ASCII
-// ident/keyword/newline/JSX `<` paths with a single shared finish epilogue, and direct
-// TOKEN_HANDLERS fallback for operators/numbers/strings/rare bytes).
+// Ultra-compact zero-push leaf fast path for standard parsing (`l.fast_flags == {}`: no
+// collect_tokens, host_stops, skip_trivia, annotations, or base_offset).
+// Single-byte punctuators (35-55% of all tokens) execute in ~15 instructions with ZERO
+// callee-saved spills; identifiers, newlines, operators/literals, and flagged modes tail-call
+// dedicated handlers so the hot entry frame stays completely stack-free.
 @(require_results)
 next_token :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
+	if intrinsics.unlikely(l.fast_flags != {}) {
+		return _next_token_flagged(l)
+	}
+
+	pos := l.pos
+	bytes := l.bytes
+	n := u32(len(bytes))
+	if intrinsics.unlikely(pos >= n) {
+		l.token_start = n
+		tok := Token{start = n, end = n, kind = .Eof}
+		l.trivia.previous_token = tok
+		return tok
+	}
+
+	raw := raw_data(bytes)
+	b := raw[pos]
+	if b == ' ' {
+		pos += 1
+		if intrinsics.unlikely(pos >= n) {
+			l.pos = n
+			l.token_start = n
+			tok := Token{start = n, end = n, kind = .Eof}
+			l.trivia.previous_token = tok
+			return tok
+		}
+		b = raw[pos]
+	}
+
+	// 1. Single-byte punctuators (35-55% of tokens) — zero pushes/pops, zero flag checks.
+	if single := SINGLE_BYTE_TOKENS[b]; single != .Eof {
+		end := pos + 1
+		l.pos = end
+		tok := Token{start = pos, end = end, kind = single}
+		l.trivia.previous_token = tok
+		return tok
+	}
+
+	// 2. Lowercase ASCII identifier / keyword (25-35% of tokens).
+	if b >= 'a' && b <= 'z' {
+		return _next_token_lower_fast(l, pos)
+	}
+
+	// 3. Newline + indentation + immediate next token.
+	if b == '\n' || b == '\r' {
+		return _next_token_nl_fast(l, pos)
+	}
+
+	// 4. Uppercase / `_` / `$` ASCII identifier (never a keyword).
+	if (b >= 'A' && b <= 'Z') || b == '_' || b == '$' {
+		return _next_token_upper_fast(l, pos)
+	}
+
+	// 5. Operators, numbers, strings, multi-space, comments, rare bytes.
+	l.pos = pos
+	return TOKEN_HANDLERS[b](l, pos)
+}
+
+@(private = "file", require_results)
+_next_token_lower_fast :: #force_no_inline proc(l: ^Lexer, pos: u32) -> Token #no_bounds_check {
+	bytes := l.bytes
+	raw := raw_data(bytes)
+	n := u32(len(bytes))
+	end := pos + 1
+	for end < n && ASCII_ID_CONTINUE_LUT[raw[end]] {
+		end += 1
+	}
+	if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
+		return _th_kwd_slow(l, pos)
+	}
+	kind := match_keyword(bytes[pos:end])
+	l.pos = end
+	tok := Token{start = pos, end = end, kind = kind}
+	l.trivia.previous_token = tok
+	return tok
+}
+
+@(private = "file", require_results)
+_next_token_upper_fast :: #force_no_inline proc(l: ^Lexer, pos: u32) -> Token #no_bounds_check {
+	bytes := l.bytes
+	raw := raw_data(bytes)
+	n := u32(len(bytes))
+	end := pos + 1
+	for end < n && ASCII_ID_CONTINUE_LUT[raw[end]] {
+		end += 1
+	}
+	if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
+		return _th_idt_slow(l, pos)
+	}
+	l.pos = end
+	tok := Token{start = pos, end = end, kind = .Ident}
+	l.trivia.previous_token = tok
+	return tok
+}
+
+@(private = "file", require_results)
+_next_token_nl_fast :: #force_no_inline proc(l: ^Lexer, pos: u32) -> Token #no_bounds_check {
+	bytes := l.bytes
+	raw := raw_data(bytes)
+	n := u32(len(bytes))
+	next_pos := pos + 1
+	for next_pos < n && WS_NL_LUT[raw[next_pos]] {
+		next_pos += 1
+	}
+	if intrinsics.unlikely(next_pos >= n) {
+		l.pos = n
+		tok := Token{start = n, end = n, flags = {.On_New_Line}, kind = .Eof}
+		l.trivia.previous_token = tok
+		return tok
+	}
+	nb := raw[next_pos]
+	if single_nl := SINGLE_BYTE_TOKENS[nb]; single_nl != .Eof {
+		end := next_pos + 1
+		l.pos = end
+		tok := Token{start = next_pos, end = end, flags = {.On_New_Line}, kind = single_nl}
+		l.trivia.previous_token = tok
+		return tok
+	}
+	if nb >= 'a' && nb <= 'z' {
+		end := next_pos + 1
+		for end < n && ASCII_ID_CONTINUE_LUT[raw[end]] {
+			end += 1
+		}
+		if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
+			return _th_lin_slow(l, next_pos)
+		}
+		kind := match_keyword(bytes[next_pos:end])
+		l.pos = end
+		tok := Token{start = next_pos, end = end, flags = {.On_New_Line}, kind = kind}
+		l.trivia.previous_token = tok
+		return tok
+	}
+	if (nb >= 'A' && nb <= 'Z') || nb == '_' || nb == '$' {
+		end := next_pos + 1
+		for end < n && ASCII_ID_CONTINUE_LUT[raw[end]] {
+			end += 1
+		}
+		if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
+			return _th_lin_slow(l, next_pos)
+		}
+		l.pos = end
+		tok := Token{start = next_pos, end = end, flags = {.On_New_Line}, kind = .Ident}
+		l.trivia.previous_token = tok
+		return tok
+	}
+	if nb == '<' && (next_pos + 1 >= n || (raw[next_pos + 1] != '=' && raw[next_pos + 1] != '<' && raw[next_pos + 1] != '!')) {
+		end := next_pos + 1
+		l.pos = end
+		tok := Token{start = next_pos, end = end, flags = {.On_New_Line}, kind = .L_Angle}
+		l.trivia.previous_token = tok
+		return tok
+	}
+	if nb == '.' && (next_pos + 1 >= n || (raw[next_pos + 1] != '.' && (raw[next_pos + 1] < '0' || raw[next_pos + 1] > '9'))) {
+		end := next_pos + 1
+		l.pos = end
+		tok := Token{start = next_pos, end = end, flags = {.On_New_Line}, kind = .Dot}
+		l.trivia.previous_token = tok
+		return tok
+	}
+	return _th_lin_slow(l, next_pos)
+}
+
+@(private = "file", require_results)
+_next_token_flagged :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
 	_clear_annotations(l)
 
 	pos := l.pos
@@ -339,13 +504,11 @@ next_token :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
 			return _next_token_with_host_stops(l, pos, b)
 		}
 
-		// 1. Single-byte punctuators (35-55% of tokens).
 		if single := SINGLE_BYTE_TOKENS[b]; single != .Eof {
 			kind = single
 			tok_start = pos
 			tok_end = pos + 1
 		} else if b >= 'a' && b <= 'z' {
-			// 2. Lowercase ASCII identifier / keyword (25-35% of tokens).
 			end := pos + 1
 			for end < n && ASCII_ID_CONTINUE_LUT[raw[end]] {
 				end += 1
@@ -357,7 +520,6 @@ next_token :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
 			tok_start = pos
 			tok_end = end
 		} else if b == '\n' || b == '\r' {
-			// 3. Newline + indentation + immediate next token (including JSX `<` and `.`).
 			next_pos := pos + 1
 			for next_pos < n && WS_NL_LUT[raw[next_pos]] {
 				next_pos += 1
@@ -414,7 +576,6 @@ next_token :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
 				return _th_lin_slow(l, next_pos)
 			}
 		} else if (b >= 'A' && b <= 'Z') || b == '_' || b == '$' {
-			// 4. Uppercase / `_` / `$` ASCII identifier (never a keyword).
 			end := pos + 1
 			for end < n && ASCII_ID_CONTINUE_LUT[raw[end]] {
 				end += 1
@@ -426,7 +587,6 @@ next_token :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
 			tok_start = pos
 			tok_end = end
 		} else {
-			// 5. Operators, numbers, strings, multi-space, comments, rare bytes.
 			l.pos = pos
 			return TOKEN_HANDLERS[b](l, pos)
 		}
@@ -492,14 +652,105 @@ _th_lin_host_stops :: #force_no_inline proc(l: ^Lexer, next_pos: u32) -> Token #
 	return _th_lin_slow(l, next_pos)
 }
 
-// Fast path for ECMAScript IdentifierName positions (e.g. property names after `.`, JSX closing
-// tag / attribute names) where keywords are accepted as plain identifiers: skips the 8 KiB PHF
-// keyword table probe and emits `.Ident` directly. Delegates to `next_token` when `collect_tokens`
-// is active or on non-identifier/escaped/comment/host-stop tokens.
+// Zero-push leaf fast path for ECMAScript IdentifierName positions (property names after `.`,
+// JSX tag/attribute names): skips the 8 KiB PHF keyword table probe and emits `.Ident` directly.
 @(require_results)
-next_ident_name_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
+next_ident_name_token :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
+	if intrinsics.unlikely(l.fast_flags != {}) {
+		return _next_ident_name_token_flagged(l)
+	}
+
+	pos := l.pos
+	bytes := l.bytes
+	n := u32(len(bytes))
+	if intrinsics.unlikely(pos >= n) {
+		l.token_start = n
+		tok := Token{start = n, end = n, kind = .Eof}
+		l.trivia.previous_token = tok
+		return tok
+	}
+
+	raw := raw_data(bytes)
+	b := raw[pos]
+	if b == ' ' {
+		pos += 1
+		if intrinsics.unlikely(pos >= n) {
+			l.pos = n
+			l.token_start = n
+			tok := Token{start = n, end = n, kind = .Eof}
+			l.trivia.previous_token = tok
+			return tok
+		}
+		b = raw[pos]
+	}
+
+	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' {
+		end := pos + 1
+		for end < n && ASCII_ID_CONTINUE_LUT[raw[end]] {
+			end += 1
+		}
+		if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
+			return _th_idt_slow(l, pos)
+		}
+		l.pos = end
+		tok := Token{start = pos, end = end, kind = .Ident}
+		l.trivia.previous_token = tok
+		return tok
+	}
+
+	if single := SINGLE_BYTE_TOKENS[b]; single != .Eof {
+		end := pos + 1
+		l.pos = end
+		tok := Token{start = pos, end = end, kind = single}
+		l.trivia.previous_token = tok
+		return tok
+	}
+
+	if b == '\n' || b == '\r' {
+		return _next_ident_name_nl_fast(l, pos)
+	}
+
+	l.pos = pos
+	return TOKEN_HANDLERS[b](l, pos)
+}
+
+@(private = "file", require_results)
+_next_ident_name_nl_fast :: #force_no_inline proc(l: ^Lexer, pos: u32) -> Token #no_bounds_check {
+	bytes := l.bytes
+	raw := raw_data(bytes)
+	n := u32(len(bytes))
+	next_pos := pos + 1
+	for next_pos < n && WS_NL_LUT[raw[next_pos]] {
+		next_pos += 1
+	}
+	if intrinsics.likely(next_pos < n) {
+		nb := raw[next_pos]
+		if (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') || nb == '_' || nb == '$' {
+			end := next_pos + 1
+			for end < n && ASCII_ID_CONTINUE_LUT[raw[end]] {
+				end += 1
+			}
+			if intrinsics.likely(end >= n || (raw[end] < 0x80 && raw[end] != '\\')) {
+				l.pos = end
+				tok := Token{start = next_pos, end = end, flags = {.On_New_Line}, kind = .Ident}
+				l.trivia.previous_token = tok
+				return tok
+			}
+		} else if single := SINGLE_BYTE_TOKENS[nb]; single != .Eof {
+			end := next_pos + 1
+			l.pos = end
+			tok := Token{start = next_pos, end = end, flags = {.On_New_Line}, kind = single}
+			l.trivia.previous_token = tok
+			return tok
+		}
+	}
+	return _next_token_nl_fast(l, pos)
+}
+
+@(private = "file", require_results)
+_next_ident_name_token_flagged :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
 	if intrinsics.unlikely(.Collect_Tokens in l.fast_flags) {
-		return next_token(l)
+		return _next_token_flagged(l)
 	}
 	_clear_annotations(l)
 
@@ -550,7 +801,7 @@ next_ident_name_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
 					}
 				}
 			}
-			return next_token(l)
+			return _next_token_flagged(l)
 		}
 
 		if intrinsics.likely(!(.Has_Host_Stops in l.fast_flags)) {
@@ -562,7 +813,7 @@ next_ident_name_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
 		}
 	}
 
-	return next_token(l)
+	return _next_token_flagged(l)
 }
 
 @(private = "file", require_results)

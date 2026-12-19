@@ -13,7 +13,63 @@ import "mimir:syntax"
 // Emits `.L_Angle` (`<`), `.L_Curly` (`{`), `.JSX_Text` (with `.Jsx_Trivia_Ws` fused in one pass), or `.Eof`.
 // Reports DIAG_P_JSX_UNEXPECTED_TEXT_CHAR on unescaped `>` or `}` in JSX text.
 @(require_results)
-next_jsx_child :: proc(l: ^Lexer) -> Token #no_bounds_check {
+next_jsx_child :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
+	if intrinsics.unlikely(l.fast_flags != {} || l.pending != {}) {
+		return _next_jsx_child_slow(l)
+	}
+	start := l.pos
+	bytes := l.bytes
+	n := u32(len(bytes))
+	if intrinsics.unlikely(start >= n) {
+		tok := Token{start = n, end = n, kind = .Eof}
+		l.trivia.previous_token = tok
+		return tok
+	}
+	b := raw_data(bytes)[start]
+	if b == '<' {
+		end := start + 1
+		l.pos = end
+		tok := Token{start = start, end = end, kind = .L_Angle}
+		l.trivia.previous_token = tok
+		return tok
+	}
+	if b == '{' {
+		end := start + 1
+		l.pos = end
+		tok := Token{start = start, end = end, kind = .L_Curly}
+		l.trivia.previous_token = tok
+		return tok
+	}
+	return _next_jsx_child_text_fast(l, start)
+}
+
+@(private = "file", require_results)
+_next_jsx_child_text_fast :: #force_no_inline proc(l: ^Lexer, start: u32) -> Token #no_bounds_check {
+	bytes := l.bytes
+	n := u32(len(bytes))
+	hit_pos, hit_byte, found, is_trivia_ws := _scan_jsx_child_end(bytes, start)
+	if intrinsics.unlikely(!found) {
+		l.pos = n
+		tok := Token{start = start, end = n, kind = .Eof}
+		l.trivia.previous_token = tok
+		return tok
+	}
+	l.pos = hit_pos
+	if intrinsics.likely(hit_byte == '<' || hit_byte == '{') {
+		flags: Token_Flags = {.Jsx_Trivia_Ws} if is_trivia_ws else {}
+		tok := Token{start = start, end = hit_pos, flags = flags, kind = .JSX_Text}
+		l.trivia.previous_token = tok
+		return tok
+	}
+	l.token_start = start
+	kind := _unexpected_jsx_text_char(l, hit_pos, hit_byte)
+	tok := Token{start = start, end = hit_pos, kind = kind}
+	l.trivia.previous_token = tok
+	return tok
+}
+
+@(private = "file", require_results)
+_next_jsx_child_slow :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
 	_clear_annotations(l)
 	start := l.pos
 	bytes := l.bytes
