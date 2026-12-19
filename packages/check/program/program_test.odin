@@ -4,9 +4,12 @@ import "core:fmt"
 import "core:log"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
+import sp "mimir:span"
 import "mimir:str"
 import binder "mimir_check:binder"
 import libs "mimir_check:libs"
@@ -1025,4 +1028,369 @@ test_program_disk_walk_getdents_symlinks_and_snapshot_cache :: proc(t: ^testing.
 	defer program_destroy(p_miss)
 	testing.expect(t, p_miss != nil && !ok_miss, "missing root file must fail cleanly")
 	testing.expect(t, diag.bag_has_errors(&p_miss.diags))
+}
+
+// =============================================================================
+// 11. Language-Agnostic Preprocessor, Extra Source Extensions & Ambient Sources
+// =============================================================================
+
+@(private = "file")
+_Mock_Preprocess_Ctx :: struct {
+	calls:        int,
+	handled_cnt:  int,
+	banner_label: string,
+}
+
+@(private = "file")
+_Mock_File_Meta :: struct {
+	orig_path: string,
+	raw_len:   int,
+	source_id: sp.Source_Id,
+	tag:       string,
+}
+
+// Thread-safe mock preprocessor lowering `.mock` files (format: `<ts-block>...</ts-block>`)
+// into virtual TypeScript modules allocated strictly inside `worker_arena`.
+@(private = "file")
+_mock_preprocess_file :: proc(
+	user_data: rawptr,
+	path: string,
+	raw_text: string,
+	source_id: sp.Source_Id,
+	worker_arena: ^arena.Arena,
+	diags: ^diag.Diag_Bag,
+) -> Preprocess_File_Result {
+	ctx := (^_Mock_Preprocess_Ctx)(user_data)
+	if ctx != nil {
+		sync.atomic_add(&ctx.calls, 1)
+	}
+	if !strings.has_suffix(path, ".mock") {
+		return Preprocess_File_Result{handled = false}
+	}
+	if ctx != nil {
+		sync.atomic_add(&ctx.handled_cnt, 1)
+	}
+
+	if strings.contains(raw_text, "FAIL_PREPROCESS") {
+		if diags != nil {
+			diag.bag_push(diags, diag.Diagnostic{
+				span      = sp.SPAN_EMPTY,
+				source_id = source_id,
+				code      = diag.DIAG_T_CANNOT_FIND_MODULE,
+				severity  = .Error,
+				tag       = "mock.preprocess_failed",
+				expected  = "valid mock block",
+				found     = "FAIL_PREPROCESS",
+			})
+		}
+		return Preprocess_File_Result{
+			handled = true,
+			failed  = true,
+		}
+	}
+
+	OPEN_TAG :: "<ts>"
+	CLOSE_TAG :: "</ts>"
+	start_idx := strings.index(raw_text, OPEN_TAG)
+	end_idx := strings.index(raw_text, CLOSE_TAG)
+	inner := raw_text
+	if start_idx >= 0 && end_idx > start_idx + len(OPEN_TAG) {
+		inner = raw_text[start_idx + len(OPEN_TAG):end_idx]
+	}
+
+	vtext, v_err := arena.alloc_string(worker_arena, inner)
+	if v_err != nil {
+		return Preprocess_File_Result{handled = true, failed = true}
+	}
+
+	meta_ptr, m_err := arena.alloc(worker_arena, _Mock_File_Meta)
+	if m_err == nil && meta_ptr != nil {
+		cloned_path, _ := arena.alloc_string(worker_arena, path)
+		label := ctx.banner_label if ctx != nil else "mock"
+		cloned_tag, _ := arena.alloc_string(worker_arena, label)
+		meta_ptr^ = _Mock_File_Meta{
+			orig_path = cloned_path,
+			raw_len   = len(raw_text),
+			source_id = source_id,
+			tag       = cloned_tag,
+		}
+	}
+
+	return Preprocess_File_Result{
+		virtual_text = vtext,
+		desc         = source.descriptor_ts(.Module),
+		user_data    = meta_ptr,
+		handled      = true,
+		failed       = false,
+	}
+}
+
+@(test)
+test_preprocessor_extra_extensions_and_ambient_sources_memory :: proc(t: ^testing.T) {
+	extra_exts := [?]string{".mock"}
+	ambients := [?]Memory_File{
+		{
+			path    = "/virtual/mock-runtime.d.ts",
+			content = `
+declare function __mockHelper(label: string): number;
+declare interface MockGlobalRegistry {
+	version: number;
+}
+`,
+		},
+	}
+
+	// A. Small serial wave: cross-file imports `.ts <-> .mock`, `user_data`, `extra_ambient_sources`.
+	{
+		files := [?]Memory_File{
+			{
+				path    = "/app/src/util.ts",
+				content = `export const baseValue: number = 42;`,
+			},
+			{
+				path    = "/app/src/Widget.mock",
+				content = `<ts>
+import { baseValue } from "./util";
+export const widgetScore: number = baseValue + __mockHelper("widget");
+export default function Widget(): number { return widgetScore; }
+</ts>`,
+			},
+			{
+				path    = "/app/src/entry.ts",
+				content = `
+import Widget, { widgetScore } from "./Widget.mock";
+export const total: number = Widget() + widgetScore + __mockHelper("entry");
+`,
+			},
+		}
+		roots := [1]string{"/app/src/entry.ts"}
+
+		pp_ctx := _Mock_Preprocess_Ctx{banner_label = "serial-v1"}
+		cfg := default_load_config()
+		cfg.options.no_lib = true
+		cfg.extra_source_extensions = extra_exts[:]
+		cfg.extra_ambient_sources = ambients[:]
+		cfg.preprocess_file = _mock_preprocess_file
+		cfg.preprocess_user_data = &pp_ctx
+
+		p, ok := program_load_memory(files[:], roots[:], cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "serial preprocess + ambient + cross-file import should succeed")
+		testing.expect_value(t, len(p.diags.items), 0)
+		// 1 extra ambient + 3 user/imported files = 4 files total.
+		testing.expect_value(t, program_file_count(p), 4)
+		testing.expect_value(t, sync.atomic_load_explicit(&pp_ctx.calls, .Relaxed), 3)
+		testing.expect_value(t, sync.atomic_load_explicit(&pp_ctx.handled_cnt, .Relaxed), 1)
+
+		// Extra ambient file is bound as .Lib before user files and exposes global declarations.
+		amb_meta, has_amb := program_file_by_path(p, "/virtual/mock-runtime.d.ts")
+		testing.expect(t, has_amb && amb_meta != nil)
+		testing.expect_value(t, amb_meta.kind, Program_File_Kind.Lib)
+		testing.expect(t, amb_meta.is_external_lib)
+		testing.expect(t, amb_meta.is_declaration_file)
+		testing.expect(t, amb_meta.user_data == nil)
+
+		helper_sym, has_helper := lookup_global(p, "__mockHelper")
+		testing.expect(t, has_helper && helper_sym != binder.SYMBOL_ID_NONE)
+		reg_sym, has_reg := lookup_global(p, "MockGlobalRegistry")
+		testing.expect(t, has_reg && reg_sym != binder.SYMBOL_ID_NONE)
+
+		// `.mock` file metadata preserves arena-owned `user_data` and exact final `Source_Id`.
+		widget_meta, has_widget := program_file_by_path(p, "/app/src/Widget.mock")
+		testing.expect(t, has_widget && widget_meta != nil)
+		testing.expect(t, amb_meta.file_id < widget_meta.file_id, "ambient must bind before user files")
+		testing.expect(t, widget_meta.user_data != nil)
+		md := (^_Mock_File_Meta)(widget_meta.user_data)
+		testing.expect_value(t, md.orig_path, "/app/src/Widget.mock")
+		testing.expect_value(t, md.source_id, widget_meta.sf.id)
+		testing.expect_value(t, md.tag, "serial-v1")
+		_, has_wscore := lookup_module_export(p, widget_meta.file_id, "widgetScore")
+		testing.expect(t, has_wscore)
+
+		// Plain `.ts` files have nil `user_data` and resolve exports from `.mock`.
+		entry_meta, has_entry := program_file_by_path(p, "/app/src/entry.ts")
+		testing.expect(t, has_entry && entry_meta != nil)
+		testing.expect(t, entry_meta.user_data == nil)
+		_, has_total := lookup_module_export(p, entry_meta.file_id, "total")
+		testing.expect(t, has_total)
+
+		// Verify module edges wired in both directions: entry.ts -> Widget.mock -> util.ts.
+		util_meta, has_util := program_file_by_path(p, "/app/src/util.ts")
+		testing.expect(t, has_util && util_meta != nil)
+		entry_edge, has_entry_edge := binder.program_binder_get_module_edge(&p.pb, entry_meta.file_id, "./Widget.mock")
+		testing.expect(t, has_entry_edge)
+		testing.expect_value(t, entry_edge, widget_meta.file_id)
+		widget_edge, has_widget_edge := binder.program_binder_get_module_edge(&p.pb, widget_meta.file_id, "./util")
+		testing.expect(t, has_widget_edge)
+		testing.expect_value(t, widget_edge, util_meta.file_id)
+	}
+
+	// B. Fatal preprocess failure (serial + parallel wave): must emit ONLY preprocessor diagnostic
+	//    and NEVER emit a bogus `program.file_not_found`.
+	{
+		// Serial failure (1 file).
+		files_s := [?]Memory_File{
+			{path = "/fail/bad.mock", content = "FAIL_PREPROCESS"},
+		}
+		roots_s := [1]string{"/fail/bad.mock"}
+		cfg := default_load_config()
+		cfg.options.no_lib = true
+		cfg.extra_source_extensions = extra_exts[:]
+		cfg.preprocess_file = _mock_preprocess_file
+
+		ps, oks := program_load_memory(files_s[:], roots_s[:], cfg, context.allocator)
+		defer program_destroy(ps)
+		testing.expect(t, ps != nil && !oks)
+		testing.expect_value(t, len(ps.diags.items), 1)
+		testing.expect_value(t, ps.diags.items[0].tag, "mock.preprocess_failed")
+
+		// Parallel wave failure (18 files, one failing).
+		N :: 18
+		files_p: [N]Memory_File
+		roots_p: [N]string
+		path_bufs: [N]string
+		content_bufs: [N]string
+		defer {
+			for i in 0 ..< N {
+				delete(path_bufs[i], context.allocator)
+				delete(content_bufs[i], context.allocator)
+			}
+		}
+		for i in 0 ..< N {
+			path_bufs[i] = fmt.aprintf("/pfail/c%02d.mock", i)
+			if i == 7 {
+				content_bufs[i] = strings.clone("FAIL_PREPROCESS", context.allocator)
+			} else {
+				content_bufs[i] = fmt.aprintf("<ts>export const v%d: number = %d;</ts>", i, i)
+			}
+			files_p[i] = Memory_File{path = path_bufs[i], content = content_bufs[i]}
+			roots_p[i] = path_bufs[i]
+		}
+
+		pp, okp := program_load_memory(files_p[:], roots_p[:], cfg, context.allocator)
+		defer program_destroy(pp)
+		testing.expect(t, pp != nil && !okp)
+		testing.expect_value(t, len(pp.diags.items), 1)
+		testing.expect_value(t, pp.diags.items[0].tag, "mock.preprocess_failed")
+		// 17 healthy files bound; the 1 failed file was skipped cleanly.
+		testing.expect_value(t, program_file_count(pp), N - 1)
+	}
+}
+
+@(test)
+test_preprocessor_extra_extensions_and_ambient_sources_tsconfig_parallel :: proc(t: ^testing.T) {
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-prog-ext-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer delete(tmp_dir, context.allocator)
+	defer _ = os.remove_all(tmp_dir)
+
+	src := fmt.tprintf("%s/src", tmp_dir)
+	nm := fmt.tprintf("%s/node_modules/extpkg", tmp_dir)
+	testing.expect_value(t, os.make_directory_all(src), nil)
+	testing.expect_value(t, os.make_directory_all(nm), nil)
+
+	// Shared TypeScript utility imported by `.mock` files.
+	testing.expect_value(t, os.write_entire_file(
+		fmt.tprintf("%s/shared.ts", src),
+		"export const sharedFactor: number = 10;\n",
+	), nil)
+
+	// 18 `.mock` files + 2 `.ts` files = 20 discovered files -> triggers parallel wave parsing (>= 16).
+	MOCK_COUNT :: 18
+	for i in 0 ..< MOCK_COUNT {
+		p := fmt.tprintf("%s/comp%02d.mock", src, i)
+		content: string
+		if i == 0 {
+			content = `<ts>
+import { sharedFactor } from "./shared";
+export const c0: number = sharedFactor + __mockGlobal(0);
+</ts>`
+		} else {
+			content = fmt.tprintf(
+				"<ts>\nimport {{ c%d }} from \"./comp%02d.mock\";\nexport const c%d: number = c%d + __mockGlobal(%d);\n</ts>",
+				i - 1, i - 1, i, i - 1, i,
+			)
+		}
+		testing.expect_value(t, os.write_entire_file(p, content), nil)
+	}
+
+	// TS entry importing the final `.mock` component.
+	testing.expect_value(t, os.write_entire_file(
+		fmt.tprintf("%s/app.ts", src),
+		"import { c17 } from \"./comp17.mock\";\nexport const finalAnswer: number = c17;\n",
+	), nil)
+
+	// Non-matching files and node_modules `.mock` file MUST NOT be discovered.
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/style.css", src), "body {}\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/README.md", tmp_dir), "# docs\n"), nil)
+	testing.expect_value(t, os.write_entire_file(
+		fmt.tprintf("%s/Ignored.mock", nm),
+		"<ts>export const bad = 1;</ts>\n",
+	), nil)
+
+	tc_path := fmt.tprintf("%s/tsconfig.json", tmp_dir)
+	testing.expect_value(t, os.write_entire_file(tc_path, `{
+  "compilerOptions": {
+    "strict": true,
+    "noLib": true,
+    "moduleResolution": "bundler"
+  },
+  "include": ["src/**/*"]
+}`), nil)
+
+	extra_exts := [?]string{".mock"}
+	ambients := [?]Memory_File{
+		{
+			path    = "/virtual/mock-globals.d.ts",
+			content = "declare function __mockGlobal(n: number): number;\n",
+		},
+	}
+
+	pp_ctx := _Mock_Preprocess_Ctx{banner_label = "wave-v1"}
+	cfg := default_load_config()
+	cfg.extra_source_extensions = extra_exts[:]
+	cfg.extra_ambient_sources = ambients[:]
+	cfg.preprocess_file = _mock_preprocess_file
+	cfg.preprocess_user_data = &pp_ctx
+
+	p, ok := program_load_from_tsconfig(tc_path, cfg, context.allocator)
+	defer program_destroy(p)
+	testing.expect(t, p != nil && ok, "tsconfig discovery + parallel wave preprocess + ambient should succeed")
+	testing.expect_value(t, len(p.diags.items), 0)
+	// 1 extra ambient + 18 .mock + 2 .ts = 21 files.
+	testing.expect_value(t, program_file_count(p), 1 + MOCK_COUNT + 2)
+	testing.expect_value(t, sync.atomic_load_explicit(&pp_ctx.handled_cnt, .Relaxed), MOCK_COUNT)
+
+	// Global declared in extra_ambient_sources is bound before user files.
+	glob_sym, has_glob := lookup_global(p, "__mockGlobal")
+	testing.expect(t, has_glob && glob_sym != binder.SYMBOL_ID_NONE)
+	amb_meta, has_amb := program_file_by_path(p, "/virtual/mock-globals.d.ts")
+	testing.expect(t, has_amb && amb_meta != nil)
+	testing.expect_value(t, amb_meta.kind, Program_File_Kind.Lib)
+
+	// Verify every `.mock` file got its arena-owned `user_data` with matching `Source_Id`.
+	for i in 0 ..< MOCK_COUNT {
+		mp := fmt.tprintf("%s/comp%02d.mock", src, i)
+		meta, found := program_file_by_path(p, mp)
+		testing.expect(t, found && meta != nil)
+		testing.expect(t, amb_meta.file_id < meta.file_id)
+		testing.expect(t, meta.user_data != nil)
+		md := (^_Mock_File_Meta)(meta.user_data)
+		testing.expect_value(t, md.orig_path, mp)
+		testing.expect_value(t, md.source_id, meta.sf.id)
+		testing.expect_value(t, md.tag, "wave-v1")
+	}
+
+	// Verify `.ts` entry resolved `./comp17.mock` and has `user_data == nil`.
+	app_meta, has_app := program_file_by_path(p, fmt.tprintf("%s/app.ts", src))
+	testing.expect(t, has_app && app_meta != nil)
+	testing.expect(t, app_meta.user_data == nil)
+	_, has_final := lookup_module_export(p, app_meta.file_id, "finalAnswer")
+	testing.expect(t, has_final)
+
+	// Verify ignored files were NOT loaded.
+	_, has_ignored_nm := program_file_by_path(p, fmt.tprintf("%s/Ignored.mock", nm))
+	testing.expect(t, !has_ignored_nm)
+	_, has_css := program_file_by_path(p, fmt.tprintf("%s/style.css", src))
+	testing.expect(t, !has_css)
 }

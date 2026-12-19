@@ -264,6 +264,27 @@ _check_signature_call :: proc(
 				}
 			} else {
 				mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
+				if report {
+					clamped := false
+					for tp, ti in tparams {
+						if ti >= len(inferred) {
+							break
+						}
+						if inferred[ti] == ct.TYPE_ANY || inferred[ti] == ct.TYPE_ERROR || inferred[ti] == ct.TYPE_NEVER {
+							continue
+						}
+						if con := get_type_param_constraint(c, tp); con != ct.TYPE_NONE {
+							inst_con := instantiate_type(c, con, mapper)
+							if inst_con != ct.TYPE_ANY && inst_con != ct.TYPE_ERROR && !is_type_assignable_to(c, inferred[ti], inst_con) {
+								inferred[ti] = inst_con
+								clamped = true
+							}
+						}
+					}
+					if clamped {
+						mapper, _ = ct.make_array_mapper(&c.store, tparams, inferred)
+					}
+				}
 				sig_id = instantiate_signature(c, sig_id_in, mapper, true)
 				sig = ct.store_signature(&c.store, sig_id)^
 				// Clear speculative node_type cache entries inside arguments so Step 3/4 re-checks

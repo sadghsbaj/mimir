@@ -120,6 +120,18 @@ glob_match :: proc "contextless" (pattern: string, path: string) -> bool {
 // `files` / `include` / `exclude` / default-exclude rules.
 @(require_results)
 tsconfig_matches_file :: proc "contextless" (cfg: ^Tsconfig, rel_path: string) -> bool {
+	return tsconfig_matches_file_with_extensions(cfg, rel_path, nil)
+}
+
+// Evaluate whether a project-relative `rel_path` is included by `cfg` under TypeScript's
+// `files` / `include` / `exclude` / default-exclude rules, additionally accepting any
+// caller-supplied `extra_extensions` (e.g. `{".svelte"}`) as source extensions.
+@(require_results)
+tsconfig_matches_file_with_extensions :: proc "contextless" (
+	cfg: ^Tsconfig,
+	rel_path: string,
+	extra_extensions: []string,
+) -> bool {
 	if cfg == nil || len(rel_path) == 0 {
 		return false
 	}
@@ -137,8 +149,8 @@ tsconfig_matches_file :: proc "contextless" (cfg: ^Tsconfig, rel_path: string) -
 		}
 	}
 
-	// 2. Wildcard inclusion only matches TypeScript files.
-	if !is_ts_file(rel_path) {
+	// 2. Wildcard inclusion matches TypeScript files and any configured extra extensions.
+	if !is_ts_file(rel_path) && !_has_extra_extension(rel_path, extra_extensions) {
 		return false
 	}
 
@@ -168,6 +180,20 @@ tsconfig_matches_file :: proc "contextless" (cfg: ^Tsconfig, rel_path: string) -
 }
 
 // --- Internal zero-allocation glob helpers ---
+
+@(private = "file", require_results)
+_has_extra_extension :: proc "contextless" (path: string, extra_extensions: []string) -> bool {
+	if len(extra_extensions) == 0 {
+		return false
+	}
+	base := glob_basename(path)
+	for ext in extra_extensions {
+		if len(ext) > 1 && ext[0] == '.' && len(base) > len(ext) && ends_with_fold(base, ext) {
+			return true
+		}
+	}
+	return false
+}
 
 @(private = "file", require_results)
 is_path_sep :: #force_inline proc "contextless" (b: u8) -> bool {

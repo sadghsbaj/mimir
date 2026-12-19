@@ -38,6 +38,7 @@ Resolve_Options :: struct {
 	type_roots:                    []string,
 	custom_conditions:             []string,
 	ambient_modules:               []string,
+	extra_source_extensions:       []string,
 	resolve_json_module:           bool,
 	allow_importing_ts_extensions: bool,
 	preserve_symlinks:             bool,

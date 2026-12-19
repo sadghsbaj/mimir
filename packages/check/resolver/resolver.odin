@@ -1164,6 +1164,15 @@ _load_file_from_package_json_field :: proc(
 		return "", .Unresolved, false
 	}
 
+	// Direct exact match for configured extra source extensions (e.g. `.svelte`, `.vue`).
+	if (.TypeScript in ext_mask) &&
+	   _has_extra_source_ext(r.opts.extra_source_extensions, candidate) &&
+	   _fs_file_exists(r, candidate) {
+		if owned, err := arena.alloc_string(r.arena, candidate); err == nil {
+			return owned, .Source_TS, true
+		}
+	}
+
 	return _load_file_no_implicit_extensions(r, candidate, ext_mask, !pattern_ends_with_star, resolved_using_ts_out)
 }
 
@@ -1398,6 +1407,12 @@ _try_adding_extensions :: proc(
 		return "", .Unresolved, false
 
 	case:
+		// Configured extra source extension (e.g. `./Foo.svelte` -> `./Foo.svelte`).
+		if (.TypeScript in ext_mask) && _has_extra_source_ext(r.opts.extra_source_extensions, orig_ext) {
+			if p, ok := _try_ext(r, stem, orig_ext); ok {
+				return p, .Source_TS, true
+			}
+		}
 		// Arbitrary extension declaration file: `foo.css` -> `foo.d.css.ts`.
 		if .Declaration in ext_mask && len(orig_ext) > 1 && orig_ext[0] == '.' {
 			arb_buf: [64]u8 = ---
@@ -1522,6 +1537,35 @@ _fs_read_file :: #force_inline proc(r: ^Resolver, path: string) -> (string, bool
 @(private, require_results)
 _is_in_node_modules :: proc "contextless" (path: string) -> bool {
 	return _str_contains(path, "/node_modules/")
+}
+
+@(private = "file", require_results)
+_has_extra_source_ext :: proc "contextless" (exts: []string, path_or_ext: string) -> bool {
+	for ext in exts {
+		if len(ext) <= 1 || ext[0] != '.' || len(path_or_ext) < len(ext) {
+			continue
+		}
+		tail := path_or_ext[len(path_or_ext) - len(ext):]
+		matched := true
+		for i in 0 ..< len(ext) {
+			ca := tail[i]
+			cb := ext[i]
+			if ca >= 'A' && ca <= 'Z' {
+				ca += 32
+			}
+			if cb >= 'A' && cb <= 'Z' {
+				cb += 32
+			}
+			if ca != cb {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)

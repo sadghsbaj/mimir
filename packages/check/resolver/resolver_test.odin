@@ -1217,3 +1217,103 @@ test_os_fs_hooks_io_boundaries_and_symlinks :: proc(t: ^testing.T) {
 	_, ok_nul := hooks.read_file(nil, "bad\x00path", &a)
 	testing.expect(t, !ok_nul)
 }
+
+@(test)
+test_extra_source_extensions_relative_and_package_exports :: proc(t: ^testing.T) {
+	fs: Mem_FS
+	mem_fs_init(&fs)
+	defer mem_fs_destroy(&fs)
+
+	mem_fs_add_file(&fs, "/app/src/index.ts", "")
+	mem_fs_add_file(&fs, "/app/src/Comp.svelte", "")
+	mem_fs_add_file(&fs, "/app/src/Widget.SVELTE", "")
+	mem_fs_add_file(&fs, "/app/src/Legacy.d.svelte.ts", "")
+	mem_fs_add_file(&fs, "/app/src/theme.d.css.ts", "")
+	mem_fs_add_file(&fs, "/app/node_modules/ui/package.json", `{
+		"name": "ui",
+		"exports": {
+			".": { "svelte": "./src/Button.svelte", "default": "./src/Button.svelte" },
+			"./button": "./src/Button.svelte"
+		}
+	}`)
+	mem_fs_add_file(&fs, "/app/node_modules/ui/src/Button.svelte", "")
+
+	// 1. With `extra_source_extensions = {".svelte"}`: resolves direct relative and package.json exports.
+	{
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a, {reserve_size = 1024 * 1024, commit_size = 64 * 1024}), nil)
+		defer arena.destroy(&a)
+
+		extra_exts := [?]string{".svelte"}
+		r: Resolver
+		resolver_init(&r, &a, mem_fs_hooks(&fs), Resolve_Options{
+			mode                    = .Bundler,
+			base_dir                = "/app",
+			extra_source_extensions = extra_exts[:],
+		})
+		defer resolver_destroy(&r)
+
+		m_rel := resolve_module(&r, "/app/src/index.ts", "./Comp.svelte", .ESM_Import)
+		testing.expect(t, resolved_is_found(m_rel))
+		testing.expect_value(t, m_rel.kind, Resolved_Module_Kind.Source_TS)
+		testing.expect_value(t, m_rel.resolved_path, "/app/src/Comp.svelte")
+
+		// Case-insensitive match on extension.
+		m_ci := resolve_module(&r, "/app/src/index.ts", "./Widget.SVELTE", .ESM_Import)
+		testing.expect(t, resolved_is_found(m_ci))
+		testing.expect_value(t, m_ci.kind, Resolved_Module_Kind.Source_TS)
+		testing.expect_value(t, m_ci.resolved_path, "/app/src/Widget.SVELTE")
+
+		// Package.json exports pointing to `.svelte` file (root and subpath).
+		m_pkg_root := resolve_module(&r, "/app/src/index.ts", "ui", .ESM_Import)
+		testing.expect(t, resolved_is_found(m_pkg_root))
+		testing.expect_value(t, m_pkg_root.kind, Resolved_Module_Kind.Source_TS)
+		testing.expect_value(t, m_pkg_root.resolved_path, "/app/node_modules/ui/src/Button.svelte")
+		testing.expect(t, m_pkg_root.is_external_library)
+
+		m_pkg_sub := resolve_module(&r, "/app/src/index.ts", "ui/button", .ESM_Import)
+		testing.expect(t, resolved_is_found(m_pkg_sub))
+		testing.expect_value(t, m_pkg_sub.kind, Resolved_Module_Kind.Source_TS)
+		testing.expect_value(t, m_pkg_sub.resolved_path, "/app/node_modules/ui/src/Button.svelte")
+
+		// `.d.<ext>.ts` fallback still works when direct `.svelte` does not exist, and for `.css`.
+		m_dts_fallback := resolve_module(&r, "/app/src/index.ts", "./Legacy.svelte", .ESM_Import)
+		testing.expect(t, resolved_is_found(m_dts_fallback))
+		testing.expect_value(t, m_dts_fallback.kind, Resolved_Module_Kind.Source_DTS)
+		testing.expect_value(t, m_dts_fallback.resolved_path, "/app/src/Legacy.d.svelte.ts")
+
+		m_css := resolve_module(&r, "/app/src/index.ts", "./theme.css", .ESM_Import)
+		testing.expect(t, resolved_is_found(m_css))
+		testing.expect_value(t, m_css.kind, Resolved_Module_Kind.Source_DTS)
+		testing.expect_value(t, m_css.resolved_path, "/app/src/theme.d.css.ts")
+	}
+
+	// 2. Without `extra_source_extensions`: `.svelte` files do NOT resolve directly.
+	{
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a, {reserve_size = 1024 * 1024, commit_size = 64 * 1024}), nil)
+		defer arena.destroy(&a)
+
+		r: Resolver
+		resolver_init(&r, &a, mem_fs_hooks(&fs), Resolve_Options{
+			mode     = .Bundler,
+			base_dir = "/app",
+		})
+		defer resolver_destroy(&r)
+
+		m_rel := resolve_module(&r, "/app/src/index.ts", "./Comp.svelte", .ESM_Import)
+		testing.expect(t, !resolved_is_found(m_rel))
+
+		m_pkg_root := resolve_module(&r, "/app/src/index.ts", "ui", .ESM_Import)
+		testing.expect(t, !resolved_is_found(m_pkg_root))
+
+		m_pkg_sub := resolve_module(&r, "/app/src/index.ts", "ui/button", .ESM_Import)
+		testing.expect(t, !resolved_is_found(m_pkg_sub))
+
+		// `.d.svelte.ts` declaration file still works without `extra_source_extensions`.
+		m_dts := resolve_module(&r, "/app/src/index.ts", "./Legacy.svelte", .ESM_Import)
+		testing.expect(t, resolved_is_found(m_dts))
+		testing.expect_value(t, m_dts.kind, Resolved_Module_Kind.Source_DTS)
+		testing.expect_value(t, m_dts.resolved_path, "/app/src/Legacy.d.svelte.ts")
+	}
+}

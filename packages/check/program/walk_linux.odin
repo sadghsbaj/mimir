@@ -81,13 +81,14 @@ _walk_tsconfig_dir :: proc(
 	cfg: ^tsconfig.Tsconfig,
 	abs_dir: string,
 	rel_dir: string,
+	extra_exts: []string,
 	out: ^[dynamic]string,
 	scratch_alloc: mem.Allocator,
 ) {
 	dir_cstr_buf: [4096]u8 = ---
 	dir_cstr, cstr_ok := _copy_path_cstr(dir_cstr_buf[:], abs_dir)
 	if !cstr_ok {
-		_walk_tsconfig_dir_portable(a, cfg, abs_dir, rel_dir, out, scratch_alloc)
+		_walk_tsconfig_dir_portable(a, cfg, abs_dir, rel_dir, extra_exts, out, scratch_alloc)
 		return
 	}
 
@@ -171,7 +172,7 @@ _walk_tsconfig_dir :: proc(
 						child_rel, _ = arena.alloc_concat(a, rel_dir, "/", name)
 					}
 				}
-				if tsconfig.tsconfig_matches_file(cfg, child_rel) {
+				if tsconfig.tsconfig_matches_file_with_extensions(cfg, child_rel, extra_exts) {
 					child_abs: string
 					if abs_joined, abs_ok := _join_dir_entry_buf(abs_buf[:], abs_dir, name); abs_ok {
 						child_abs, _ = arena.alloc_string(a, abs_joined)
@@ -199,6 +200,6 @@ _walk_tsconfig_dir :: proc(
 			child_rel, _ = arena.alloc_concat(a, rel_dir, "/", name)
 		}
 		child_abs := _join_norm_arena(a, abs_dir, name)
-		_walk_tsconfig_dir(a, cfg, child_abs, child_rel, out, scratch_alloc)
+		_walk_tsconfig_dir(a, cfg, child_abs, child_rel, extra_exts, out, scratch_alloc)
 	}
 }

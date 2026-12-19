@@ -2057,13 +2057,14 @@ _infer_to_object :: proc(
 	if sh == nil || th == nil {
 		return
 	}
+	source_kind := sh.kind
 
 	save_top := state.top_level
 	state.top_level = false
 	defer state.top_level = save_top
 
 	// 1. Generic Type_Reference matching (`Foo<S...>` vs `Foo<T...>`) respecting empirical variance!
-	if sh.kind == .Object && (.Reference in th.object_flags) {
+	if source_kind == .Object && (.Reference in th.object_flags) {
 		sobj := ct.store_object(&c.store, source)
 		tobj := ct.store_object(&c.store, target)
 		if sobj != nil && tobj != nil && len(tobj.type_args) > 0 &&
@@ -2109,7 +2110,7 @@ _infer_to_object :: proc(
 	if !could_contain_type_variables(c, target) {
 		return
 	}
-	if sh.kind == .Object {
+	if source_kind == .Object {
 		ensure_object_members_resolved(c, source)
 	}
 	tobj := ct.store_object(&c.store, target)
@@ -2168,7 +2169,7 @@ _infer_to_object :: proc(
 		t_idx := ct.store_object(&c.store, target).index_infos[i]
 		if s_val, has_idx := get_index_value_of_type(c, source, t_idx.key_type); has_idx {
 			_infer_from_types(c, state, s_val, t_idx.value_type)
-		} else if sh.kind == .Object && t_idx.key_type == ct.TYPE_STRING {
+		} else if source_kind == .Object && t_idx.key_type == ct.TYPE_STRING {
 			sobj := ct.store_object(&c.store, source)
 			if sobj != nil && len(sobj.props) > 0 {
 				vals, v_err := make([]ct.Type_Id, len(sobj.props), c.heap_alloc)

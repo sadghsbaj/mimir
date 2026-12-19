@@ -573,7 +573,13 @@ _detect_external_module :: proc(prog: ^ast.Program, desc: source.Source_Descript
 	if desc.module_kind == .Module {
 		return true
 	}
-	if .Is_Module in prog.flags {
+	if desc.module_kind == .Script {
+		return false
+	}
+	// In `.d.ts` files, `export` inside `declare namespace` / `declare module "..."` may set
+	// `.Is_Module` on the parser flags, but TypeScript only treats a `.d.ts` as an external
+	// module when it contains a top-level import or export declaration in `prog.body`.
+	if !source.descriptor_is_dts(desc) && (.Is_Module in prog.flags) {
 		return true
 	}
 	for stmt in prog.body {

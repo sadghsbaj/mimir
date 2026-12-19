@@ -28,6 +28,26 @@ Program_File_Kind :: enum u8 {
 	Type_Def = 3,
 }
 
+// Output of an optional per-file preprocessor (e.g. SFC-to-TS lowering for .svelte/.vue).
+Preprocess_File_Result :: struct {
+	virtual_text: string,                  // lowered JS/TS source allocated in worker_arena
+	desc:         source.Source_Descriptor,
+	user_data:    rawptr,                  // opaque arena-owned metadata stored on Program_File_Meta
+	handled:      bool,                    // true = transformed; false = treat as standard JS/TS file
+	failed:       bool,                    // true = fatal preprocess error (skip JS/TS parse)
+}
+
+// Thread-safe per-file preprocessor invoked concurrently inside wave workers (and serially for small waves).
+// All returned strings and `user_data` MUST be allocated in `worker_arena` so they live as long as `Program`.
+Preprocess_File_Proc :: #type proc(
+	user_data:    rawptr,
+	path:         string,
+	raw_text:     string,
+	source_id:    sp.Source_Id,
+	worker_arena: ^arena.Arena,
+	diags:        ^diag.Diag_Bag,
+) -> Preprocess_File_Result
+
 // Per-file metadata indexed directly by `binder.File_Id` in `Program.files`.
 Program_File_Meta :: struct {
 	file_id:             binder.File_Id,
@@ -37,6 +57,7 @@ Program_File_Meta :: struct {
 	is_declaration_file: bool,
 	sf:                  ^source.Source_File,
 	prog:                ^ast.Program,
+	user_data:           rawptr, // optional opaque arena-owned metadata produced by Load_Config.preprocess_file
 }
 
 // Single in-memory file entry for `program_load_memory`.
@@ -55,6 +76,10 @@ Load_Config :: struct {
 	use_builtin_prelude:          bool,              // default true when lib_dir == "" and !options.no_lib
 	lib_dir:                      string,            // optional disk/VFS directory for real lib.*.d.ts files
 	emit_unresolved_module_diags: bool,              // default true
+	extra_source_extensions:      []string,          // e.g. {".svelte"} discovered by tsconfig walk & resolved as TS modules
+	extra_ambient_sources:        []Memory_File,     // optional extra ambient .d.ts files bound alongside libs before user files
+	preprocess_file:              Preprocess_File_Proc,
+	preprocess_user_data:         rawptr,
 }
 
 // Canonical compile-time default Load_Config.
@@ -334,7 +359,7 @@ program_load_from_tsconfig :: proc(
 			walk_hits, w_err := make([dynamic]string, 0, 32, allocator)
 			if w_err == .None {
 				defer delete(walk_hits)
-				_walk_tsconfig_dir(&ts_arena, &ts_res.config, config_dir, "", &walk_hits, allocator)
+				_walk_tsconfig_dir(&ts_arena, &ts_res.config, config_dir, "", cfg_override.extra_source_extensions, &walk_hits, allocator)
 				slice.sort(walk_hits[:])
 				for full in walk_hits {
 					if _, dup := seen_roots[full]; !dup {
@@ -487,6 +512,16 @@ _Pending_Unresolved :: struct {
 }
 
 @(private = "file")
+_EXTRA_AMBIENT_SOURCE_ID_BASE :: u32(0x4000_0000)
+
+@(private = "file")
+_Parsed_Ambient_File :: struct {
+	path: string,
+	sf:   ^source.Source_File,
+	prog: ^ast.Program,
+}
+
+@(private = "file")
 _Pending_User_File :: struct {
 	path:                string,
 	kind:                Program_File_Kind,
@@ -495,9 +530,11 @@ _Pending_User_File :: struct {
 	read_ok:             bool,
 	parsed_in_wave:      bool,
 	file_too_large:      bool,
+	preprocess_failed:   bool,
 	assigned_sid:        sp.Source_Id,
 	sf:                  ^source.Source_File,
 	prog:                ^ast.Program,
+	user_data:           rawptr,
 	module_record:       syntax.Module_Record,
 	has_module_record:   bool,
 	edges:               [dynamic]_Pending_Edge,
@@ -512,11 +549,13 @@ _Wave_Cursor :: struct #align(64) {
 
 @(private = "file")
 _Wave_Shared :: struct {
-	files:      []_Pending_User_File,
-	wave_start: int,
-	wave_len:   int,
-	fs:         resolver.FS_Hooks,
-	cursor:     _Wave_Cursor,
+	files:                []_Pending_User_File,
+	wave_start:           int,
+	wave_len:             int,
+	fs:                   resolver.FS_Hooks,
+	preprocess_file:      Preprocess_File_Proc,
+	preprocess_user_data: rawptr,
+	cursor:               _Wave_Cursor,
 }
 
 @(private = "file")
@@ -546,10 +585,37 @@ _wave_parse_worker :: proc(data: rawptr) {
 			continue
 		}
 
-		is_json := _ends_with_ascii_ci(pf.path, ".json")
-		desc, desc_ok := source.descriptor_from_path(pf.path)
-		if !desc_ok {
-			desc = source.descriptor_ts(.Unambiguous)
+		is_json := false
+		desc: source.Source_Descriptor
+		pp_handled := false
+		if sh.preprocess_file != nil {
+			pp := sh.preprocess_file(
+				sh.preprocess_user_data,
+				pf.path,
+				text,
+				pf.assigned_sid,
+				slot.arena,
+				&slot.diags,
+			)
+			if pp.handled {
+				pp_handled = true
+				pf.user_data = pp.user_data
+				if pp.failed {
+					pf.read_ok = false
+					pf.preprocess_failed = true
+					continue
+				}
+				text = pp.virtual_text
+				desc = pp.desc
+			}
+		}
+		if !pp_handled {
+			is_json = _ends_with_ascii_ci(pf.path, ".json")
+			desc_ok: bool
+			desc, desc_ok = source.descriptor_from_path(pf.path)
+			if !desc_ok {
+				desc = source.descriptor_ts(.Unambiguous)
+			}
 		}
 
 		sf_val, sf_err := source.from_string(pf.assigned_sid, pf.path, text, desc)
@@ -721,6 +787,7 @@ _load_files_internal :: proc(
 
 	resolve_fs := _snapshot_fs_hooks(&snap_cache) if has_snap_cache else fs
 	resolve_opts := resolve_options_from_tsconfig(&p.options, base_dir, nil, arena.allocator(&p.arena))
+	resolve_opts.extra_source_extensions = _clone_string_slice(&p.arena, cfg.extra_source_extensions)
 	res: resolver.Resolver
 	resolver.resolver_init(&res, &p.arena, resolve_fs, resolve_opts)
 	defer resolver.resolver_destroy(&res)
@@ -901,10 +968,12 @@ _load_files_internal :: proc(
 				actual_w := min(w_count, len(p.parse_arenas))
 				if actual_w >= 2 {
 					w_shared := _Wave_Shared{
-						files      = pending_files[:],
-						wave_start = wave_start,
-						wave_len   = wave_len,
-						fs         = fs,
+						files                = pending_files[:],
+						wave_start           = wave_start,
+						wave_len             = wave_len,
+						fs                   = fs,
+						preprocess_file      = cfg.preprocess_file,
+						preprocess_user_data = cfg.preprocess_user_data,
 					}
 					slots: [MAX_PARSE_WORKERS]_Wave_Worker_Slot
 					threads: [MAX_PARSE_WORKERS - 1]^thread.Thread
@@ -932,7 +1001,7 @@ _load_files_internal :: proc(
 					}
 					if has_snap_cache {
 						for k in wave_start ..< wave_end {
-							if pending_files[k].read_ok {
+							if pending_files[k].read_ok || pending_files[k].preprocess_failed {
 								_snapshot_cache_record_file(&snap_cache, pending_files[k].path)
 							}
 						}
@@ -952,7 +1021,9 @@ _load_files_internal :: proc(
 			if pending_files[idx].parsed_in_wave {
 				sid = pending_files[idx].assigned_sid
 				if !pending_files[idx].read_ok {
-					if pending_files[idx].file_too_large {
+					if pending_files[idx].preprocess_failed {
+						// Preprocessor already recorded diagnostics into worker slot diags.
+					} else if pending_files[idx].file_too_large {
 						diag.bag_push(&p.diags, diag.Diagnostic{
 							span      = sp.SPAN_EMPTY,
 							source_id = sid,
@@ -1003,10 +1074,40 @@ _load_files_internal :: proc(
 				sid = sp.Source_Id(next_source_id)
 				next_source_id += 1
 
-				is_json := _ends_with_ascii_ci(cur_path, ".json")
-				desc, desc_ok := source.descriptor_from_path(cur_path)
-				if !desc_ok {
-					desc = source.descriptor_ts(.Unambiguous)
+				is_json := false
+				desc: source.Source_Descriptor
+				pp_handled := false
+				if cfg.preprocess_file != nil {
+					pp := cfg.preprocess_file(
+						cfg.preprocess_user_data,
+						cur_path,
+						text,
+						sid,
+						&p.arena,
+						&p.diags,
+					)
+					if pp.handled {
+						pp_handled = true
+						pending_files[idx].user_data = pp.user_data
+						if pp.failed {
+							pending_files[idx].read_ok = false
+							pending_files[idx].preprocess_failed = true
+							if has_snap_cache {
+								_snapshot_cache_record_file(&snap_cache, cur_path)
+							}
+							continue
+						}
+						text = pp.virtual_text
+						desc = pp.desc
+					}
+				}
+				if !pp_handled {
+					is_json = _ends_with_ascii_ci(cur_path, ".json")
+					desc_ok: bool
+					desc, desc_ok = source.descriptor_from_path(cur_path)
+					if !desc_ok {
+						desc = source.descriptor_ts(.Unambiguous)
+					}
 				}
 
 				sf_val, sf_err := source.from_string(sid, cur_path, text, desc)
@@ -1315,7 +1416,47 @@ _load_files_internal :: proc(
 	)
 	defer libs.lib_set_destroy(&lib_set, allocator)
 
-	// --- Phase C: Bind Libs First, Then User Files, Wire Edges, and Link ---
+	// --- Phase C: Bind Libs First, Then Extra Ambients, Then User Files, Wire Edges, and Link ---
+
+	// Parse any caller-provided extra ambient `.d.ts` files into `p.arena` so their file/node
+	// counts are included in `program_binder_reserve` and they are bound alongside libs before user files.
+	extra_ambients: [dynamic]_Parsed_Ambient_File
+	defer delete(extra_ambients)
+	if len(cfg.extra_ambient_sources) > 0 {
+		amb_arr, amb_err := make([dynamic]_Parsed_Ambient_File, 0, len(cfg.extra_ambient_sources), allocator)
+		if amb_err != .None {
+			program_destroy(p)
+			return nil, false
+		}
+		extra_ambients = amb_arr
+
+		for amb_src, amb_idx in cfg.extra_ambient_sources {
+			amb_path := _norm_owned(&p.arena, amb_src.path)
+			amb_text, t_err := arena.alloc_string(&p.arena, amb_src.content)
+			if t_err != nil {
+				program_destroy(p)
+				return nil, false
+			}
+			amb_sid := sp.Source_Id(_EXTRA_AMBIENT_SOURCE_ID_BASE + u32(amb_idx))
+			sf_val, sf_err := source.from_string(amb_sid, amb_path, amb_text, source.descriptor_dts(.Script))
+			if sf_err != nil {
+				continue
+			}
+			sf_ptr, sf_alloc_err := arena.alloc_clone(&p.arena, sf_val)
+			if sf_alloc_err != nil || sf_ptr == nil {
+				program_destroy(p)
+				return nil, false
+			}
+			parse_res := parser.parse(&p.arena, sf_ptr, &p.diags, parser.Parse_Options{
+				recovery_mode = .Sync_Statements,
+			})
+			_, _ = append(&extra_ambients, _Parsed_Ambient_File{
+				path = amb_path,
+				sf   = sf_ptr,
+				prog = parse_res.program,
+			})
+		}
+	}
 
 	// Pre-reserve Program_Binder tables from exact parsed file/node/edge totals to avoid realloc churn.
 	total_bind_files := 0
@@ -1327,6 +1468,12 @@ _load_files_internal :: proc(
 			if unit.program != nil {
 				total_bind_nodes += int(unit.program.node_count)
 			}
+		}
+	}
+	for &amb in extra_ambients {
+		total_bind_files += 1
+		if amb.prog != nil {
+			total_bind_nodes += int(amb.prog.node_count)
 		}
 	}
 	for &pf in pending_files {
@@ -1363,6 +1510,27 @@ _load_files_internal :: proc(
 		p.path_to_file[norm_lib_path] = fid
 	}
 
+	// 1b. Bind caller-provided extra ambient `.d.ts` files before user files.
+	for &amb in extra_ambients {
+		fid, add_err := binder.program_binder_add_file(&p.pb, amb.sf, amb.prog)
+		if add_err != nil {
+			program_destroy(p)
+			return nil, false
+		}
+		_, _ = append(&p.files, Program_File_Meta{
+			file_id             = fid,
+			path                = amb.path,
+			kind                = .Lib,
+			is_external_lib     = true,
+			is_declaration_file = true,
+			sf                  = amb.sf,
+			prog                = amb.prog,
+		})
+		if len(amb.path) > 0 {
+			p.path_to_file[amb.path] = fid
+		}
+	}
+
 	// 2. Bind discovered user / imported / type-def files in deterministic BFS order.
 	user_idx_to_file_id, uid_err := make([]binder.File_Id, len(pending_files), allocator)
 	if uid_err != .None {
@@ -1393,6 +1561,7 @@ _load_files_internal :: proc(
 			is_declaration_file = pf.is_declaration_file,
 			sf                  = pf.sf,
 			prog                = pf.prog,
+			user_data           = pf.user_data,
 		})
 		p.path_to_file[pf.path] = fid
 	}
@@ -1950,6 +2119,7 @@ _walk_tsconfig_dir_portable :: proc(
 	cfg: ^tsconfig.Tsconfig,
 	abs_dir: string,
 	rel_dir: string,
+	extra_exts: []string,
 	out: ^[dynamic]string,
 	scratch_alloc: mem.Allocator,
 ) {
@@ -1986,9 +2156,9 @@ _walk_tsconfig_dir_portable :: proc(
 			if !cfg.has_exclude && tsconfig.is_default_excluded(name) {
 				continue
 			}
-			_walk_tsconfig_dir_portable(a, cfg, child_abs, child_rel, out, scratch_alloc)
+			_walk_tsconfig_dir_portable(a, cfg, child_abs, child_rel, extra_exts, out, scratch_alloc)
 		} else if fi.type == .Regular || fi.type == .Symlink {
-			if tsconfig.tsconfig_matches_file(cfg, child_rel) {
+			if tsconfig.tsconfig_matches_file_with_extensions(cfg, child_rel, extra_exts) {
 				_, _ = append(out, child_abs)
 			}
 		}

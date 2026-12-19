@@ -623,6 +623,50 @@ test_glob_matching_and_ts_extensions :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_tsconfig_matches_file_with_extensions :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	extra_exts := [?]string{".svelte"}
+
+	// Explicit include & exclude.
+	res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+		"include": ["src/**/*"],
+		"exclude": ["src/excluded/**", "**/*.spec.svelte"]
+	}`)
+	testing.expect(t, !res.has_errors)
+
+	// Default tsconfig_matches_file must NOT match .svelte.
+	testing.expect(t, !tsconfig_matches_file(&res.config, "src/App.svelte"))
+
+	// With extra_extensions = {".svelte"}: matches .svelte (case-insensitive) and .ts.
+	testing.expect(t, tsconfig_matches_file_with_extensions(&res.config, "src/App.svelte", extra_exts[:]))
+	testing.expect(t, tsconfig_matches_file_with_extensions(&res.config, "src/nested/Button.SVELTE", extra_exts[:]))
+	testing.expect(t, tsconfig_matches_file_with_extensions(&res.config, "src/main.ts", extra_exts[:]))
+
+	// Rejects non-matching extensions and bare dotfiles without a stem.
+	testing.expect(t, !tsconfig_matches_file_with_extensions(&res.config, "src/style.css", extra_exts[:]))
+	testing.expect(t, !tsconfig_matches_file_with_extensions(&res.config, "src/README.md", extra_exts[:]))
+	testing.expect(t, !tsconfig_matches_file_with_extensions(&res.config, "src/.svelte", extra_exts[:]))
+
+	// Respects `include` and `exclude`.
+	testing.expect(t, !tsconfig_matches_file_with_extensions(&res.config, "other/App.svelte", extra_exts[:]))
+	testing.expect(t, !tsconfig_matches_file_with_extensions(&res.config, "src/excluded/App.svelte", extra_exts[:]))
+	testing.expect(t, !tsconfig_matches_file_with_extensions(&res.config, "src/Button.spec.svelte", extra_exts[:]))
+
+	// Default exclude (`node_modules`) still applies when `exclude` is omitted.
+	res_def := parse_tsconfig_source(&a, "/p/tsconfig.json", `{}`)
+	testing.expect(t, !res_def.has_errors)
+	testing.expect(t, tsconfig_matches_file_with_extensions(&res_def.config, "src/App.svelte", extra_exts[:]))
+	testing.expect(t, !tsconfig_matches_file_with_extensions(&res_def.config, "node_modules/ui/Button.svelte", extra_exts[:]))
+
+	// Invalid extension entries (empty, ".", missing leading dot) are safely ignored.
+	bad_exts := [?]string{"", ".", "svelte"}
+	testing.expect(t, !tsconfig_matches_file_with_extensions(&res_def.config, "src/App.svelte", bad_exts[:]))
+}
+
+@(test)
 test_zero_implicit_allocator_usage :: proc(t: ^testing.T) {
 	a: arena.Arena
 	testing.expect_value(t, arena.init(&a), nil)
