@@ -154,6 +154,7 @@ Program_Binder :: struct {
 	module_edges:    Module_Edge_Map,
 	diags:           ^diag.Diag_Bag,
 	linked:          bool,
+	frozen:          bool,
 }
 
 @(require_results)
@@ -317,6 +318,42 @@ program_binder_set_module_edge :: proc(
 }
 
 // Look up a previously recorded module specifier edge.
+// Direct resolved import edge between two files in the program graph.
+Module_Edge :: struct {
+	from: File_Id,
+	to:   File_Id,
+}
+
+// Collect all resolved inter-file module edges into a flat slice (deterministic slot order).
+@(require_results)
+program_binder_collect_module_edges :: proc(
+	pb: ^Program_Binder,
+	allocator: mem.Allocator = context.allocator,
+) -> (
+	[]Module_Edge,
+	mem.Allocator_Error,
+) {
+	if pb == nil || pb.module_edges.count == 0 {
+		return nil, .None
+	}
+	out, err := make([]Module_Edge, int(pb.module_edges.count), allocator)
+	if err != nil {
+		return nil, err
+	}
+	w := 0
+	for slot in pb.module_edges.slots {
+		if slot.key == MODULE_EDGE_EMPTY_KEY {
+			continue
+		}
+		out[w] = Module_Edge{
+			from = File_Id(slot.key >> 32),
+			to   = slot.val,
+		}
+		w += 1
+	}
+	return out[:w], .None
+}
+
 @(require_results)
 program_binder_get_module_edge :: proc(
 	pb: ^Program_Binder,
@@ -677,15 +714,16 @@ resolve_name :: proc(
 }
 
 // Resolve an exported symbol from `module_file_id` by name, including recursive `export *`
-// with cycle protection and ambiguity detection (emitting DIAG_T_AMBIGUOUS_EXPORT_STAR).
+// with cycle protection and ambiguity detection (emitting DIAG_T_AMBIGUOUS_EXPORT_STAR unless frozen or emit_diag == false).
 @(require_results)
 resolve_module_export :: proc(
 	pb: ^Program_Binder,
 	module_file_id: File_Id,
 	export_name: str.Atom,
+	emit_diag: bool = true,
 ) -> (sym_id: Symbol_Id, ambiguous: bool) {
 	visited: [dynamic; 64]File_Id
-	return _resolve_module_export_rec(pb, module_file_id, export_name, &visited, true)
+	return _resolve_module_export_rec(pb, module_file_id, export_name, &visited, emit_diag && !pb.frozen)
 }
 
 @(private = "file", require_results)
@@ -769,7 +807,7 @@ _resolve_module_export_rec :: proc(
 
 @(private = "file")
 _emit_ambiguous_export_star :: proc(pb: ^Program_Binder, f: ^File_Bind_Result, span: sp.Span, export_name: str.Atom) {
-	if pb.diags == nil {
+	if pb.diags == nil || pb.frozen {
 		return
 	}
 	src_id := f.sf.id if f.sf != nil else sp.SOURCE_ID_NONE
@@ -884,7 +922,7 @@ _lookup_external_export :: proc(
 	export_name: str.Atom,
 ) -> Symbol_Id {
 	if target_file_id, has_edge := program_binder_get_module_edge(pb, from_file, specifier); has_edge {
-		sym_id, amb := resolve_module_export(pb, target_file_id, export_name)
+		sym_id, amb := resolve_module_export(pb, target_file_id, export_name, emit_diag = false)
 		if amb {
 			return SYMBOL_ID_NONE
 		}

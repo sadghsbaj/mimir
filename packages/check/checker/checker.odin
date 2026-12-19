@@ -174,26 +174,16 @@ checker_init :: proc(
 
 	a_alloc := arena.allocator(&c.arena)
 
-	// Initialize checker-local interner with exact 1:1 atom numbering from pb.interner.
+	// Zero-seed layered interner: atoms 0..<pb_atom_count are read directly from
+	// the frozen shared `pb.interner` (O(1) startup, zero re-hashing across workers!);
+	// only checker-only synthetic strings are interned into `c.interner` at offset `pb_atom_count`.
 	pb_count := u32(len(c.pb.interner.entries))
 	if i_err := str.interner_init(&c.interner, str.Interner_Options{
-		initial_cap = max(u32(256), pb_count * 2),
+		initial_cap = 64,
 	}, allocator); i_err != nil {
 		arena.destroy(&c.arena)
 		c^ = {}
 		return i_err
-	}
-	// Seed atoms 22..pb_count-1 in exact index order (atoms 0..21 are seeded identically by interner_init).
-	seed_start := len(c.interner.entries)
-	for idx in seed_start ..< int(pb_count) {
-		s := str.interner_str(&c.pb.interner, str.Atom(idx))
-		_, err := str.interner_intern_slice(&c.interner, s)
-		if err != nil {
-			str.interner_destroy(&c.interner)
-			arena.destroy(&c.arena)
-			c^ = {}
-			return err
-		}
 	}
 	c.pb_atom_count = pb_count
 
@@ -530,7 +520,7 @@ type_string :: proc(c: ^Checker, id: ct.Type_Id, max_depth: int = 8) -> string {
 	if c == nil {
 		return ""
 	}
-	return ct.type_to_string(&c.store, &c.interner, id, arena.allocator(&c.arena), max_depth)
+	return ct.type_to_string_layered(&c.store, &c.pb.interner, &c.interner, c.pb_atom_count, id, arena.allocator(&c.arena), max_depth)
 }
 
 // =============================================================================
@@ -595,17 +585,23 @@ _get_cached_node_type :: #force_inline proc "contextless" (
 
 @(private = "package", require_results)
 intern_str :: proc(c: ^Checker, s: string) -> str.Atom {
-	atom, err := str.interner_intern_copy(&c.interner, s)
+	if atom, ok := str.interner_lookup(&c.pb.interner, s); ok {
+		return atom
+	}
+	local_atom, err := str.interner_intern_copy(&c.interner, s)
 	if err != nil {
 		c.oom = true
 		return str.ATOM_NONE
 	}
-	return atom
+	return str.Atom(c.pb_atom_count + u32(local_atom))
 }
 
 @(private = "package", require_results)
 atom_str :: #force_inline proc "contextless" (c: ^Checker, atom: str.Atom) -> string {
-	return str.interner_str(&c.interner, atom)
+	if u32(atom) < c.pb_atom_count {
+		return str.interner_str(&c.pb.interner, atom)
+	}
+	return str.interner_str(&c.interner, str.Atom(u32(atom) - c.pb_atom_count))
 }
 
 @(private = "package", require_results)

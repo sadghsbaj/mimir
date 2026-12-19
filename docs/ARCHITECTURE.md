@@ -1,9 +1,10 @@
 # `mimir` — Architecture & Contract Specification
 
-**Project:** `mimir` — High-performance, AI-agent-first **JavaScript, TypeScript, Modern CSS, Svelte 5, HTML5, Markdown, XML, JSON/JSONC, YAML & TOML** compiler & tooling foundation in **Odin** (`dev-2026-12`) — **28 workspace packages**.  
+**Project:** `mimir` — High-performance, AI-agent-first **JavaScript, TypeScript (+ Typechecker), Modern CSS, Svelte 5, HTML5, Markdown, XML, JSON/JSONC, YAML & TOML** compiler & tooling foundation in **Odin** (`dev-2026-12`) — **35 workspace packages**.  
 **Collections & Standalone/SFC Packages:**
 - `-collection:mimir=packages/core` — 14 JS/TS core packages, L0–L6 (`import "mimir:span"`, `import "mimir:ast"`, `import "mimir:parser"`, `import "mimir:semantic"`, ...)
 - `-collection:mimir_css=packages/css` — 7 Modern CSS 2023–2026 packages (`import "mimir_css:syntax"`, `import "mimir_css:lexer"`, `import "mimir_css:ast"`, `import "mimir_css:parser"`, `import "mimir_css:values"`, `import "mimir_css:semantic"`, `import "mimir_css:batch"`)
+- `-collection:mimir_check=packages/check` — 7 strict-first TypeScript typechecker packages (`tsconfig`, `libs`, `resolver`, `binder`, `types`, `program`, `checker`; diagnostics `T3101..T3160`, zero-lock FENNEL multi-worker pool)
 - Standalone data & markup packages (6 packages, strictly downward on `mimir:{arena,span,source,diag}`):
   - `packages/toml/` (`package mimir_toml`) — TOML v1.0.0 (`M7001..M7299`)
   - `packages/json/` (`package mimir_json`) — RFC 8259 JSON + JSONC (`M7300..M7499`)
@@ -14,7 +15,7 @@
 - Polyglot SFC package (1 package, composing `mimir:{parser,semantic}` + `mimir_css:{parser,semantic}` + `mimir_html`):
   - `packages/svelte/` (`package mimir_svelte`) — Svelte 5.61.1 SFC + `.svelte.ts`/`.svelte.js` engine (`H5000..=H5299`)
 
-**Monorepo Layout:** `packages/core/` (14 JS/TS packages, L0–L6), `packages/css/` (7 Modern CSS packages), and 7 standalone/SFC engines (`packages/{toml,json,md,xml,html,yaml,svelte}/`) form isolated downward-only DAGs (**28 total workspace packages**); future higher-level tools (`packages/lint/`, `packages/fmt/`, `packages/check/`, `packages/cli/`, etc.) live as sibling directories under `packages/` and depend strictly downward.  
+**Monorepo Layout:** `packages/core/` (14 JS/TS packages, L0–L6), `packages/css/` (7 Modern CSS packages), `packages/check/` (7 strict-first TypeScript typechecker packages), and 7 standalone/SFC engines (`packages/{toml,json,md,xml,html,yaml,svelte}/`) form isolated downward-only DAGs (**35 total workspace packages**); future higher-level tools (`packages/config/`, `packages/lint/`, `packages/fmt/`, `packages/test/`, `packages/cli/`, etc.) live as sibling directories under `packages/` and depend strictly downward.  
 **Scope:** Pure JS/TS (`js`, `mjs`, `cjs`, `ts`, `mts`, `cts`), Modern CSS (Syntax L3, Selectors L4/L5, Nesting L1, 2023–2026 specs + embedded SFCs/dialects), **Svelte 5.61.1** SFCs (`.svelte`) & rune modules (`.svelte.ts`/`.svelte.js`), HTML5 (WHATWG + SVG/MathML + template `{expr}` hooks), Markdown (CommonMark 0.31.2 + GFM + Frontmatter), XML 1.0 + Namespaces 1.0 (`allow_fragment`), JSON/JSONC, YAML 1.2.2, and TOML v1.0.0; architected day-1 for **JSX, TSX, Svelte, Vue**, and downstream platform tools (linter, formatter, minifier, incremental TS typechecker, test runner/coverage, LSP).  
 **Quality Gate:** `Makefile` + `scripts/` enforcing strict `-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors`, `#+vet explicit-allocators`, `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`, and `-sanitize:address` (`make verify`, `make verify PKG={core,css,toml,json,md,xml,html,yaml,svelte,examples}`, `make bench PKG={css,json,md,xml,html,yaml,svelte}`).
 

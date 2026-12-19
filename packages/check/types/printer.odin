@@ -20,11 +20,13 @@ MAX_TUPLE_PRINT_ELEMS :: 16
 
 @(private = "file")
 _Printer :: struct {
-	store:     ^Type_Store,
-	interner:  ^str.Interner,
-	b:         strings.Builder,
-	max_depth: int,
-	visited:   [dynamic; 32]Type_Id,
+	store:          ^Type_Store,
+	interner:       ^str.Interner,
+	extra_interner: ^str.Interner,
+	base_count:     u32,
+	b:              strings.Builder,
+	max_depth:      int,
+	visited:        [dynamic; 32]Type_Id,
 }
 
 // Format a Type_Id into a compact, deterministic, cycle-safe TypeScript type string.
@@ -37,15 +39,32 @@ type_to_string :: proc(
 	alloc: mem.Allocator,
 	max_depth: int = 8,
 ) -> string {
+	return type_to_string_layered(store, interner, nil, max(u32), type_id, alloc, max_depth)
+}
+
+// Format a Type_Id using a frozen shared base interner (atoms 0..<base_count) plus a
+// worker-local extra interner (atoms >= base_count) with zero base interner duplication.
+@(require_results)
+type_to_string_layered :: proc(
+	store: ^Type_Store,
+	base_interner: ^str.Interner,
+	extra_interner: ^str.Interner,
+	base_count: u32,
+	type_id: Type_Id,
+	alloc: mem.Allocator,
+	max_depth: int = 8,
+) -> string {
 	b, err := strings.builder_make(0, 64, alloc)
 	if err != nil {
 		return ""
 	}
 	p := _Printer{
-		store     = store,
-		interner  = interner,
-		b         = b,
-		max_depth = max(max_depth, 1),
+		store          = store,
+		interner       = base_interner,
+		extra_interner = extra_interner,
+		base_count     = base_count,
+		b              = b,
+		max_depth      = max(max_depth, 1),
 	}
 	_print_type(&p, type_id, 0)
 	return strings.to_string(p.b)
@@ -693,10 +712,21 @@ _needs_parens_in_prefix_or_access :: proc "contextless" (s: ^Type_Store, id: Typ
 
 @(private = "file", require_results)
 _resolve_atom_str :: proc "contextless" (p: ^_Printer, atom: str.Atom) -> (string, bool) {
-	if p.interner == nil || atom == str.ATOM_NONE {
+	if atom == str.ATOM_NONE {
 		return "", false
 	}
-	s := str.interner_str(p.interner, atom)
+	s: string
+	if u32(atom) < p.base_count {
+		if p.interner == nil {
+			return "", false
+		}
+		s = str.interner_str(p.interner, atom)
+	} else {
+		if p.extra_interner == nil {
+			return "", false
+		}
+		s = str.interner_str(p.extra_interner, str.Atom(u32(atom) - p.base_count))
+	}
 	if len(s) == 0 {
 		return "", false
 	}

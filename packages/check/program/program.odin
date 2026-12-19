@@ -1099,6 +1099,7 @@ _load_files_internal :: proc(
 		program_destroy(p)
 		return nil, false
 	}
+	p.pb.frozen = true
 
 	// --- Phase D: Collect Ambient Modules & Emit Final Unresolved Diagnostics ---
 

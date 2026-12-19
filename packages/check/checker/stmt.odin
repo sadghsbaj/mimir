@@ -1140,8 +1140,12 @@ _verify_module_has_export :: proc(
 			return
 		}
 		if has_atom {
-			sym, amb := binder.resolve_module_export(c.pb, target_file, atom)
-			if sym != binder.SYMBOL_ID_NONE || amb {
+			sym, amb := binder.resolve_module_export(c.pb, target_file, atom, emit_diag = false)
+			if amb {
+				emit_diag(c, file_id, span, diag.DIAG_T_AMBIGUOUS_EXPORT_STAR, "ambiguous_export_star", found = export_name)
+				return
+			}
+			if sym != binder.SYMBOL_ID_NONE {
 				return
 			}
 		}

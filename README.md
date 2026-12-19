@@ -1,18 +1,20 @@
 # `mimir`
 
-High-performance, AI-agent-first **JavaScript, TypeScript, Modern CSS, Svelte 5, HTML5, Markdown, XML, JSON/JSONC, YAML & TOML** compiler and tooling foundation in **Odin** (`dev-2026-12`) — **28 workspace packages**.  
+High-performance, AI-agent-first **JavaScript, TypeScript (+ Typechecker), Modern CSS, Svelte 5, HTML5, Markdown, XML, JSON/JSONC, YAML & TOML** compiler and tooling foundation in **Odin** (`dev-2026-12`) — **35 workspace packages**.  
 Import collections & standalone/SFC packages:
 - `-collection:mimir=packages/core` — 14 JS/TS core packages (L0–L6: `import "mimir:parser"`, `import "mimir:semantic"`)
 - `-collection:mimir_css=packages/css` — 7 Modern CSS 2023–2026 packages (`import "mimir_css:parser"`, `import "mimir_css:semantic"`)
+- `-collection:mimir_check=packages/check` — 7 strict-first TypeScript typechecker packages (`tsconfig`, `libs`, `resolver`, `binder`, `types`, `program`, `checker`)
 - Standalone data & markup engines (6 packages, strictly downward on `mimir:{arena,span,source,diag}`): `packages/toml/` (`mimir_toml`), `packages/json/` (`mimir_json`), `packages/md/` (`mimir_md`), `packages/xml/` (`mimir_xml`), `packages/html/` (`mimir_html`), `packages/yaml/` (`mimir_yaml`)
 - Polyglot SFC engine (1 package, composing `mimir:{parser,semantic}` + `mimir_css:{parser,semantic}` + `mimir_html`): `packages/svelte/` (`mimir_svelte`, Svelte 5.61.1 + `.svelte.ts`)
 
-## Monorepo Layout (28 Workspace Packages)
+## Monorepo Layout (35 Workspace Packages)
 
 ```text
 packages/
   core/        # 14 JS/TS compiler & tooling packages, L0–L6 (-collection:mimir=packages/core)
   css/         #  7 Modern CSS 2023–2026 packages (-collection:mimir_css=packages/css)
+  check/       #  7 Strict-first TypeScript typechecker packages (-collection:mimir_check=packages/check)
   toml/        #  1 Standalone TOML v1.0.0 arena parser & query API (package mimir_toml)
   json/        #  1 Standalone RFC 8259 JSON + JSONC NEON-SIMD engine (package mimir_json)
   md/          #  1 Standalone CommonMark 0.31.2 + GFM + Frontmatter engine (package mimir_md)
@@ -20,9 +22,9 @@ packages/
   html/        #  1 Standalone WHATWG HTML5 tokenizer + lossless tooling parser (package mimir_html)
   yaml/        #  1 Standalone YAML 1.2.2 Core Schema + pointer-graph engine (package mimir_yaml)
   svelte/      #  1 Polyglot Svelte 5.61.1 SFC + .svelte.ts engine (package mimir_svelte)
-  # Future sibling tools (e.g. lint/, fmt/, check/, cli/) depend strictly downward on packages/*.
+  # Future sibling tools (e.g. lint/, fmt/, config/, cli/) depend strictly downward on packages/*.
 examples/      # Runnable AI-agent downstream smoke templates (JS/TS, CSS, Svelte)
-bench/         # -o:speed benchmark suites (JS/TS, CSS, JSON, MD, XML, HTML, YAML, Svelte)
+bench/         # -o:speed benchmark suites (JS/TS, Typechecker, CSS, JSON, MD, XML, HTML, YAML, Svelte)
 docs/          # Architecture, contracts, modern CSS & Svelte 5.61.1 specs
 ```
 
@@ -81,10 +83,22 @@ docs/          # Architecture, contracts, modern CSS & Svelte 5.61.1 specs
   - Unified `<script module>` -> `<script>` -> template scope & reference tracking (including `$store` auto-subscriptions).
   - **Template-vs-CSS Scoped Unused Selector Matcher** (`match_scoped_css`): supports `:global`, CSS nesting `&`, `class:` / `{...spread}`, `{#each}` self-sibling combinators, and bounded step/frontier DoS caps.
 
+## TypeScript Typechecker Package DAG (7 Packages, `-collection:mimir_check=packages/check`, `T3101..T3160`)
+
+| Package | Contract |
+|---|---|
+| `mimir_check:tsconfig` | JSONC `tsconfig.json` loader (`packages/json`), TS 5.0 array `extends`, TS 5.5 `${configDir}`, strict-first modern `Compiler_Options`, zero-regex glob matcher. |
+| `mimir_check:libs` | Built-in Core ES+DOM prelude + official `lib.*.d.ts` canonical DAG expansion (`/// <reference lib>`), arena-cached parsed AST reuse. |
+| `mimir_check:resolver` | Modern `Bundler` / `Node16` / `NodeNext` / `Node10` resolver: `package.json` conditional `exports`/`#imports`, `typesVersions`, `paths`, `rootDirs`, `@types/*` mangling, ambient wildcards, triple-slash directives. |
+| `mimir_check:binder` | Single-pass `Node_Id`-indexed parent/symbol/flow tables, 16-byte immutable `Flow_Node` CFG + CSR edges, cross-file declaration merging, import/re-export/`export *` alias linker, frozen read-only boundary. |
+| `mimir_check:types` | 32-bit `Type_Id` SoA type store, 24B `Type_Header`, intrinsic singletons `0..23`, canonical union/intersection interning, composable `Type_Mapper`, 8-byte bit-packed `Relation_Cache` (all 5 relations), cycle-safe AI `type_to_string`. |
+| `mimir_check:program` | Deterministic multi-file `Program` driver wiring `tsconfig` + `resolver` + `libs` + `binder` (disk or zero-disk `Memory_File` VFS). |
+| `mimir_check:checker` | Isolated per-worker VM-arena checker, O(1) zero-seed layered interner, coinductive structural `Relater` + empirical variance + 4-level mismatch paths, full CFA narrowing (`flowmemo`, loops, closures, destructured unions, TS 5.5 inferred predicates, evolving arrays), type-level algebra (`keyof`/`T[K]`/mapped/conditional/template-literals/variadic tuples + 1000-step tail loop + complexity caps), 2-pass bidirectional generic inference (`NoInfer`/`<const T>`/reverse-mapped/template/`infermemo`), 2-phase overloads, polymorphic `this`/`ThisType<T>`, and zero-lock multi-threaded **FENNEL** pool (`check_program_parallel`). |
+
 ## Build, Verification & Benchmarks
 
 ```bash
-make check               # Strict odin check across all 28 packages (-vet*, -strict-style, -disallow-do, -warnings-as-errors)
+make check               # Strict odin check across all 35 packages (-vet*, -strict-style, -disallow-do, -warnings-as-errors)
 make test                # All package tests with ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 make asan                # All package tests under -sanitize:address
 make verify              # Full gate: check + test + asan
@@ -95,6 +109,7 @@ make check  PKG=parser
 make test   PKG=semantic
 make asan   PKG=arena
 make verify PKG=core
+make verify PKG=check
 make verify PKG=css
 make verify PKG=toml
 make verify PKG=json
@@ -104,10 +119,19 @@ make verify PKG=html
 make verify PKG=yaml
 make verify PKG=svelte
 make verify PKG=examples
-make bench  PKG=css      # Also: PKG=json | PKG=md | PKG=xml | PKG=html | PKG=yaml | PKG=svelte
+make bench  PKG=check    # Also: PKG=css | PKG=json | PKG=md | PKG=xml | PKG=html | PKG=yaml | PKG=svelte
 ```
 
 ## Verified ARM64 Performance (Raspberry Pi 5)
+
+### TypeScript Typechecker (`mimir_check`) vs Official Microsoft `tsgo 7.1.0-dev` (Go 1.26, Cold CLI from Disk)
+
+| Workload (Strict TS + Official `lib.es2022.d.ts`, 0 Diags) | `tsgo 7.1.0-dev` (Go 1.26) | `mimir` (Odin `-o:speed`, 4T FENNEL) | Speedup vs `tsgo` | Peak RSS |
+|---|---|---|---|---|
+| **100 files** (`10.5k LOC`, 157 total incl. libs) | `95.2 ms` median (`84.9 ms` best) | **`30.0 ms`** median (`29.9 ms` best; check `9.5 ms`) | **3.17× faster** | **21.6 MiB** vs `44.5 MiB` (**2.06× less**) |
+| **500 files** (`52.9k LOC`, 557 total incl. libs) | `353.0 ms` median (`336.4 ms` best) | **`114.1 ms`** median (`111.9 ms` best; check `39.2 ms`) | **3.09× faster** | **75.2 MiB** vs `113.5 MiB` (**1.51× less**) |
+
+- **Verification gate (`make verify PKG=check`):** **122 / 122** test suites across all 7 `packages/check/` packages green under `ODIN_TEST_FAIL_ON_BAD_MEMORY=true` + AddressSanitizer (0 leaks), incl. 1/2/4-worker FENNEL parity, memory-budget resets, real official `es5`+`es2015`+`es2022`+`dom.generated.d.ts`, type-bomb suite, 55 malformed recovery snippets, and 150 seeded fuzz programs.
 
 ### JS/TS vs Oxc `0.139.0` (fat-LTO, **34 : 0** Sweep)
 
