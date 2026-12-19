@@ -79,8 +79,8 @@ Parser :: struct {
 	// Cache line 0 (bytes 0..63)
 	cur_tok:                lexer.Token,
 	prev_token_end:         u32,
-	next_node_id:           u32,
 	a:                      ^arena.Arena,
+	next_node_id:           u32,
 	depth:                  u32,
 	max_depth:              u32,
 	base_offset:            u32,
@@ -89,11 +89,10 @@ Parser :: struct {
 	is_dts_flag:            bool,
 	is_jsx_flag:            bool,
 	fatal_error_set:        bool,
-	_cl0_pad:               [8]u8,
+	alloc:                  mem.Allocator,
 
 	// Cache line 1+: warm metadata, diagnostic bag, and options
 	present_kinds:          ast.Ast_Kind_Set,
-	alloc:                  mem.Allocator,
 	bag:                    ^diag.Diag_Bag,
 	sf:                     ^source.Source_File,
 	initial_diag_len:       int,

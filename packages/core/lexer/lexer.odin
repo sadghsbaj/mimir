@@ -136,8 +136,9 @@ Lexer :: struct {
 #assert(offset_of(Lexer, bytes) == 0)
 #assert(offset_of(Lexer, trivia) == 40)
 #assert(offset_of(Trivia_Builder, previous_token) == 0)
-#assert(offset_of(Trivia_Builder, annotation_comments) == 20)
+#assert(offset_of(Trivia_Builder, annotation_comments) == 16)
 #assert(offset_of(Annotation_Comments, ends) == 0)
+#assert(offset_of(Lexer, trivia) + offset_of(Trivia_Builder, annotation_comments) + size_of([2]u32) == 64)
 
 // Initialize l over sf with diagnostic sink bag and options opts on allocator.
 // Performs zero allocations when opts.collect_tokens == false (backing maps/arrays grow lazily).
