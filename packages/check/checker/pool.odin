@@ -548,9 +548,14 @@ _resolve_check_worker_count :: proc(requested: int, file_count: int) -> int {
 		if cores <= 0 {
 			cores = DEFAULT_CHECK_FALLBACK_WORKERS
 		}
-		// Match tsgo's sweet spot: default to at most 4 workers unless explicitly requested,
-		// balancing multi-core speedup against per-checker global/lib instantiation overhead.
-		n = min(cores, 4)
+		// On <=4-core machines or small projects (<96 files), cap at 4 workers to avoid redundant
+		// per-checker lib instantiation overhead. On high-core machines (>4 cores) with larger
+		// projects (>=96 files), scale smoothly up to 8 workers (~32+ files per worker).
+		if cores <= 4 || file_count < 96 {
+			n = min(cores, 4)
+		} else {
+			n = clamp(min(cores, file_count / 32), 4, 8)
+		}
 	}
 	n = clamp(n, 1, MAX_CHECK_WORKERS)
 	if n > file_count {

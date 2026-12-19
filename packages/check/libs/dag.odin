@@ -294,6 +294,95 @@ extract_reference_libs :: proc(
 	return out
 }
 
+// Fast zero-AST scanner for leading `/// <reference lib="..." />` directives directly from raw
+// `.d.ts` source text (skipping UTF-8 BOM, whitespace, `/* ... */` headers, and `//` comments).
+// Enables expanding the full lib DAG before parsing `.d.ts` files in parallel.
+@(require_results)
+extract_reference_libs_from_text :: proc(
+	text: string,
+	a: ^arena.Arena,
+) -> []string {
+	if len(text) == 0 || a == nil {
+		return nil
+	}
+
+	refs: [dynamic; 64]string
+	n := len(text)
+	i := 0
+	// Skip optional UTF-8 BOM.
+	if n >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF {
+		i = 3
+	}
+
+	for i < n {
+		// Skip whitespace.
+		for i < n && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
+			i += 1
+		}
+		if i + 1 >= n || text[i] != '/' {
+			break
+		}
+		if text[i + 1] == '*' {
+			// Skip block comment `/* ... */`.
+			i += 2
+			closed := false
+			for i + 1 < n {
+				if text[i] == '*' && text[i + 1] == '/' {
+					i += 2
+					closed = true
+					break
+				}
+				i += 1
+			}
+			if !closed {
+				break
+			}
+			continue
+		}
+		if text[i + 1] == '/' {
+			line_start := i + 2
+			line_end := line_start
+			for line_end < n && text[line_end] != '\n' && text[line_end] != '\r' {
+				line_end += 1
+			}
+			// Check triple-slash `/// ...`
+			if line_start < line_end && text[line_start] == '/' {
+				if lib_ref, found := parse_triple_slash_lib(text[line_start + 1:line_end]); found && len(lib_ref) > 0 {
+					resolved: string
+					if canon, is_known := canonical_lib_filename(lib_ref); is_known {
+						resolved = canon
+					} else {
+						cloned, _ := arena.alloc_string(a, lib_ref)
+						resolved = cloned
+					}
+					dup := false
+					for existing in refs {
+						if existing == resolved {
+							dup = true
+							break
+						}
+					}
+					if !dup && len(refs) < cap(refs) {
+						append(&refs, resolved)
+					}
+				}
+			}
+			i = line_end
+			continue
+		}
+		break
+	}
+
+	if len(refs) == 0 {
+		return nil
+	}
+	out, err := arena.alloc_slice_clone(a, refs[:])
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
 // Parse `/// <reference lib="name" />` from the slice immediately following `///`.
 // Matches TypeScript's triple-slash syntax: optional whitespace, `<reference`, `lib="..."` or `lib='...'`, `/>`.
 @(require_results)

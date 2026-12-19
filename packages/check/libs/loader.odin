@@ -3,6 +3,10 @@ package libs
 
 import "core:mem"
 import "core:mem/virtual"
+import "core:os"
+import "core:slice"
+import "core:sync"
+import "core:thread"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
@@ -43,11 +47,18 @@ Lib_Set :: struct {
 	has_errors: bool,
 }
 
+@(private = "file")
+_Lib_Worker_Arena :: arena.Arena
+
+@(private = "file")
+MAX_LIB_PARSE_WORKERS :: 8
+
 // Reusable parsed-AST cache for TypeScript standard library files (`lib.*.d.ts` and built-in prelude).
 // Owns a growing VM arena holding all lib source buffers, AST nodes, and metadata so multiple
 // typecheck runs share parsed stdlib ASTs with zero re-parsing.
 Lib_Cache :: struct {
 	arena:          arena.Arena,
+	worker_arenas:  [dynamic]_Lib_Worker_Arena,
 	allocator:      mem.Allocator,
 	units:          map[string]^Lib_Unit,
 	lib_dir:        string,
@@ -112,6 +123,10 @@ cache_destroy :: proc(c: ^Lib_Cache) {
 	if c == nil || !c.initialized {
 		return
 	}
+	for &wa in c.worker_arenas {
+		arena.destroy(&wa)
+	}
+	delete(c.worker_arenas)
 	delete(c.units)
 	arena.destroy(&c.arena)
 	c^ = {}
@@ -232,9 +247,24 @@ cache_load_libs :: proc(
 	}
 	defer delete(visited)
 
+	pending, pend_err := make([dynamic]^Lib_Unit, 0, 64, c.allocator)
+	if pend_err != .None {
+		delete(visited)
+		delete(out)
+		return Lib_Set{has_errors = true}
+	}
+	defer delete(pending)
+
 	has_errors := false
 	for name in names {
-		if !visit_lib_dag(c, name, &visited, &out, bag) {
+		if !discover_lib_dag(c, name, &visited, &out, &pending, bag) {
+			has_errors = true
+		}
+	}
+
+	// Parse all newly discovered uncached `.d.ts` units (in parallel when >= 4 files).
+	if len(pending) > 0 {
+		if parse_pending_lib_units(c, pending[:], bag) {
 			has_errors = true
 		}
 	}
@@ -312,12 +342,52 @@ VISIT_IN_PROGRESS :: u8(1)
 @(private = "file")
 VISIT_DONE :: u8(2)
 
+@(private = "file")
+_Lib_Parse_Shared :: struct {
+	units:    []^Lib_Unit,
+	next_idx: i32,
+}
+
+@(private = "file")
+_Lib_Parse_Slot :: struct {
+	shared: ^_Lib_Parse_Shared,
+	arena:  ^arena.Arena,
+	diags:  diag.Diag_Bag,
+	has_err: bool,
+}
+
+@(private = "file")
+_lib_parse_worker :: proc(raw: rawptr) {
+	slot := (^_Lib_Parse_Slot)(raw)
+	sh := slot.shared
+	n := i32(len(sh.units))
+	for {
+		idx := sync.atomic_add(&sh.next_idx, 1)
+		if idx >= n {
+			break
+		}
+		unit := sh.units[idx]
+		if unit == nil {
+			continue
+		}
+		parse_res := parser.parse(slot.arena, &unit.sf, &slot.diags, parser.Parse_Options{
+			skip_module_record = true,
+		})
+		unit.program = parse_res.program
+		unit.has_errors = parse_res.has_errors
+		if parse_res.has_errors {
+			slot.has_err = true
+		}
+	}
+}
+
 @(private = "file", require_results)
-visit_lib_dag :: proc(
+discover_lib_dag :: proc(
 	c: ^Lib_Cache,
 	name: string,
 	visited: ^map[string]u8,
 	out: ^[dynamic]^Lib_Unit,
+	pending: ^[dynamic]^Lib_Unit,
 	bag: ^diag.Diag_Bag,
 ) -> bool {
 	canon, is_known := canonical_lib_filename(name)
@@ -331,15 +401,63 @@ visit_lib_dag :: proc(
 
 	visited[key] = VISIT_IN_PROGRESS
 
-	unit, ok := cache_load_lib(c, key, bag)
-	if unit == nil {
-		visited[key] = VISIT_DONE
-		return false
+	unit: ^Lib_Unit
+	ok := true
+	if existing, hit := c.units[key]; hit {
+		unit = existing
+		ok = !existing.has_errors
+	} else {
+		path, text, read_ok := read_lib_file(c, key)
+		if !read_ok {
+			if bag != nil {
+				diag.bag_push(bag, diag.Diagnostic{
+					span      = sp.SPAN_EMPTY,
+					source_id = sp.SOURCE_ID_NONE,
+					code      = diag.DIAG_T_CANNOT_FIND_LIB,
+					severity  = .Error,
+					tag       = "libs.not_found",
+					expected  = "lib.*.d.ts",
+					found     = key,
+					hint      = "cannot find standard library declaration file",
+				})
+			}
+			visited[key] = VISIT_DONE
+			return false
+		}
+
+		key_owned := key
+		if !is_known {
+			cloned, _ := arena.alloc_string(&c.arena, key)
+			key_owned = cloned
+		}
+
+		sid := sp.Source_Id(c.next_source_id)
+		c.next_source_id += 1
+
+		sf, sf_err := source.from_string(sid, path, text, source.descriptor_dts(.Script))
+		if sf_err != nil {
+			visited[key] = VISIT_DONE
+			return false
+		}
+
+		refs := extract_reference_libs_from_text(text, &c.arena)
+		u_ptr, alloc_err := arena.alloc_clone(&c.arena, Lib_Unit{
+			canonical_name  = key_owned,
+			sf              = sf,
+			referenced_libs = refs,
+		})
+		if alloc_err != nil || u_ptr == nil {
+			visited[key] = VISIT_DONE
+			return false
+		}
+		c.units[key_owned] = u_ptr
+		unit = u_ptr
+		_, _ = append(pending, u_ptr)
 	}
 
 	all_ok := ok
 	for dep in unit.referenced_libs {
-		if !visit_lib_dag(c, dep, visited, out, bag) {
+		if !discover_lib_dag(c, dep, visited, out, pending, bag) {
 			all_ok = false
 		}
 	}
@@ -350,6 +468,131 @@ visit_lib_dag :: proc(
 		return false
 	}
 	return all_ok
+}
+
+// Parse all uncached `pending` lib units (largest files dispatched first in parallel across up to 8
+// worker arenas when >= 4 units and >= 2 CPU cores are available). Returns true iff any unit had errors.
+@(private = "file", require_results)
+parse_pending_lib_units :: proc(
+	c: ^Lib_Cache,
+	pending: []^Lib_Unit,
+	bag: ^diag.Diag_Bag,
+) -> bool {
+	if len(pending) == 0 {
+		return false
+	}
+
+	cores := os.get_processor_core_count()
+	if cores <= 0 {
+		cores = 4
+	}
+	w_count := clamp(min(cores, len(pending) / 2), 1, MAX_LIB_PARSE_WORKERS)
+
+	if len(pending) < 4 || w_count < 2 {
+		any_err := false
+		for unit in pending {
+			if unit == nil {
+				continue
+			}
+			parse_res := parser.parse(&c.arena, &unit.sf, bag, parser.Parse_Options{
+				skip_module_record = true,
+			})
+			unit.program = parse_res.program
+			unit.has_errors = parse_res.has_errors
+			if parse_res.has_errors {
+				any_err = true
+			}
+		}
+		return any_err
+	}
+
+	// Dispatch largest `.d.ts` files first (e.g. `lib.es5.d.ts`, `lib.dom.d.ts`) to eliminate straggler tail.
+	ordered, o_err := make([]^Lib_Unit, len(pending), c.allocator)
+	if o_err != .None {
+		any_err := false
+		for unit in pending {
+			if unit == nil {
+				continue
+			}
+			parse_res := parser.parse(&c.arena, &unit.sf, bag, parser.Parse_Options{
+				skip_module_record = true,
+			})
+			unit.program = parse_res.program
+			unit.has_errors = parse_res.has_errors
+			if parse_res.has_errors {
+				any_err = true
+			}
+		}
+		return any_err
+	}
+	defer delete(ordered, c.allocator)
+	copy(ordered, pending)
+	slice.sort_by(ordered, proc(a, b: ^Lib_Unit) -> bool {
+		return len(a.sf.text) > len(b.sf.text)
+	})
+
+	if c.worker_arenas.allocator.procedure == nil {
+		c.worker_arenas, _ = make([dynamic]_Lib_Worker_Arena, 0, MAX_LIB_PARSE_WORKERS, c.allocator)
+	}
+	for len(c.worker_arenas) < w_count {
+		wa: arena.Arena
+		if arena.init(&wa, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = 4 * mem.Megabyte,
+		}) != nil {
+			break
+		}
+		_, _ = append(&c.worker_arenas, wa)
+	}
+
+	actual_w := min(w_count, len(c.worker_arenas))
+	if actual_w < 2 {
+		any_err := false
+		for unit in ordered {
+			parse_res := parser.parse(&c.arena, &unit.sf, bag, parser.Parse_Options{
+				skip_module_record = true,
+			})
+			unit.program = parse_res.program
+			unit.has_errors = parse_res.has_errors
+			if parse_res.has_errors {
+				any_err = true
+			}
+		}
+		return any_err
+	}
+
+	shared := _Lib_Parse_Shared{
+		units = ordered,
+	}
+	slots: [MAX_LIB_PARSE_WORKERS]_Lib_Parse_Slot
+	threads: [MAX_LIB_PARSE_WORKERS - 1]^thread.Thread
+	for wi in 0 ..< actual_w {
+		slots[wi].shared = &shared
+		slots[wi].arena = &c.worker_arenas[wi]
+		_ = diag.bag_init(&slots[wi].diags, diag.Bag_Options{unlimited = true}, c.allocator)
+	}
+	for wi in 1 ..< actual_w {
+		threads[wi - 1] = thread.create_and_start_with_data(&slots[wi], _lib_parse_worker)
+	}
+	_lib_parse_worker(&slots[0])
+	for wi in 1 ..< actual_w {
+		if threads[wi - 1] != nil {
+			thread.join(threads[wi - 1])
+			thread.destroy(threads[wi - 1])
+		}
+	}
+
+	any_err := false
+	for wi in 0 ..< actual_w {
+		if slots[wi].has_err {
+			any_err = true
+		}
+		if bag != nil && len(slots[wi].diags.items) > 0 {
+			_ = diag.bag_merge_cloned(bag, &slots[wi].diags)
+		}
+		diag.bag_destroy(&slots[wi].diags)
+	}
+	return any_err
 }
 
 @(private = "file", require_results)

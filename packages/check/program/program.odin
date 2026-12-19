@@ -832,13 +832,14 @@ _load_files_internal :: proc(
 		wave_len := wave_end - wave_start
 
 		if can_parallel_fs && wave_len >= 8 {
+			MAX_PARSE_WORKERS :: 16
 			cores := os.get_processor_core_count()
 			if cores <= 0 {
 				cores = 4
 			}
-			// Reserve 1 core for background lib loader if running on <=4-core machines.
-			max_w := 3 if (bg_lib_started && cores <= 4) else min(cores, 4)
-			w_count := clamp(min(max_w, wave_len / 4), 1, 4)
+			// Reserve 1 core on <=4-core machines for concurrent lib pre-loading; scale up to 16 workers on high-core CPUs.
+			max_w := 3 if (bg_lib_started && cores <= 4) else min(cores, MAX_PARSE_WORKERS)
+			w_count := clamp(min(max_w, wave_len / 4), 1, MAX_PARSE_WORKERS)
 			if w_count >= 2 {
 				// Assign deterministic Source_Ids upfront before workers start.
 				for k in 0 ..< wave_len {
@@ -847,9 +848,9 @@ _load_files_internal :: proc(
 				}
 
 				// Ensure `p.parse_arenas` has `w_count` persistent worker arenas (using `allocator`).
-				// Pre-allocate full capacity (4) up front so later waves never reallocate the backing array.
+				// Pre-allocate full capacity (`max_w`) up front so later waves never reallocate the backing array.
 				if p.parse_arenas.allocator.procedure == nil {
-					p.parse_arenas, _ = make([dynamic]_Worker_Arena, 0, 4, allocator)
+					p.parse_arenas, _ = make([dynamic]_Worker_Arena, 0, max_w, allocator)
 				}
 				for len(p.parse_arenas) < w_count {
 					pa: arena.Arena
@@ -869,8 +870,8 @@ _load_files_internal :: proc(
 						wave_len   = wave_len,
 						fs         = fs,
 					}
-					slots: [4]_Wave_Worker_Slot
-					threads: [3]^thread.Thread
+					slots: [MAX_PARSE_WORKERS]_Wave_Worker_Slot
+					threads: [MAX_PARSE_WORKERS - 1]^thread.Thread
 					for wi in 0 ..< actual_w {
 						slots[wi].shared = &w_shared
 						slots[wi].arena = &p.parse_arenas[wi]
