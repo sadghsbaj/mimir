@@ -293,19 +293,24 @@ _parse_jsx_element_rest :: proc(
 	}
 	defer exit_depth(p)
 
-	opening := _parse_jsx_opening_element(p, start, name, in_jsx_child)
-	children: []ast.Jsx_Child
-	closing_el: ast.Jsx_Closing_Element
-	has_closing := false
+	el, ok := alloc_jsx_element_slot(p)
+	if intrinsics.unlikely(!ok) {
+		return el
+	}
 
-	if !opening.self_closing && !has_fatal_error(p) {
+	_parse_jsx_opening_element_into(p, start, name, in_jsx_child, &el.opening_element)
+	el.children = nil
+	el.has_closing = false
+	el.closing_element = {}
+
+	if !el.opening_element.self_closing && !has_fatal_error(p) {
 		parsed_children, closing := _parse_jsx_children_and_closing(p, in_jsx_child)
-		children = parsed_children
+		el.children = parsed_children
 
 		switch c in closing {
 		case ast.Jsx_Closing_Element:
-			if !jsx_element_name_eq(opening.name, c.name) {
-				open_name_span := ast.jsx_element_name_span(opening.name)
+			if !jsx_element_name_eq(el.opening_element.name, c.name) {
+				open_name_span := ast.jsx_element_name_span(el.opening_element.name)
 				close_name_span := ast.jsx_element_name_span(c.name)
 				_emit_jsx_tag_mismatch(
 					p,
@@ -316,11 +321,11 @@ _parse_jsx_element_rest :: proc(
 					false,
 				)
 			}
-			closing_el = c
-			has_closing = true
+			el.closing_element = c
+			el.has_closing = true
 		case _Jsx_Closing_Fragment:
 			if !has_fatal_error(p) {
-				open_name_span := ast.jsx_element_name_span(opening.name)
+				open_name_span := ast.jsx_element_name_span(el.opening_element.name)
 				_emit_jsx_tag_mismatch(
 					p,
 					open_name_span,
@@ -335,21 +340,23 @@ _parse_jsx_element_rest :: proc(
 
 	el_span := end_span(p, start)
 	if intrinsics.unlikely(has_any_error(p)) {
-		el_span = enclose_span(el_span, opening.span)
-		if has_closing {
-			el_span = enclose_span(el_span, closing_el.span)
+		el_span = enclose_span(el_span, el.opening_element.span)
+		if el.has_closing {
+			el_span = enclose_span(el_span, el.closing_element.span)
 		}
 	}
-	return alloc_jsx_element(p, el_span, has_closing, opening, closing_el, children)
+	el.span = el_span
+	return el
 }
 
-@(private = "file", require_results)
-_parse_jsx_opening_element :: proc(
+@(private = "file")
+_parse_jsx_opening_element_into :: #force_inline proc(
 	p: ^Parser,
 	start: u32,
 	name: ast.Jsx_Element_Name,
 	in_jsx_child: bool,
-) -> ast.Jsx_Opening_Element {
+	out: ^ast.Jsx_Opening_Element,
+) {
 	// Generic JSX element type arguments in TSX: `<List<Item> ... />`.
 	type_args: ^ast.Ts_Type_Parameter_Instantiation
 	k := cur_kind(p)
@@ -390,13 +397,11 @@ _parse_jsx_opening_element :: proc(
 			open_span = enclose_span(open_span, type_args.span)
 		}
 	}
-	return ast.Jsx_Opening_Element{
-		span           = open_span,
-		self_closing   = self_closing,
-		name           = name,
-		type_arguments = type_args,
-		attributes     = attrs,
-	}
+	out.span = open_span
+	out.name = name
+	out.type_arguments = type_args
+	out.attributes = attrs
+	out.self_closing = self_closing
 }
 
 @(private = "file", require_results)
@@ -616,10 +621,14 @@ _parse_jsx_children_loop :: #force_inline proc(
 			k := cur_kind(p)
 			if k == .R_Angle {
 				frag := parse_jsx_fragment(p, start, true)
-				small_buf_push(children, ast.Jsx_Child(frag), p.a)
+				if slot := small_buf_push_slot(children, p.a); intrinsics.likely(slot != nil) {
+					slot^ = frag
+				}
 			} else if lexer.kind_is_identifier_name(k) {
 				elem := parse_jsx_element(p, start, true)
-				small_buf_push(children, ast.Jsx_Child(elem), p.a)
+				if slot := small_buf_push_slot(children, p.a); intrinsics.likely(slot != nil) {
+					slot^ = elem
+				}
 			} else if k == .Slash {
 				advance_ident_name(p) // consume `/` and lex closing tag name (or `>`)
 				closing = _parse_jsx_closing_inline(p, start, in_jsx_child)
@@ -636,15 +645,28 @@ _parse_jsx_children_loop :: #force_inline proc(
 			bump_any(p) // consume `{`
 			if eat(p, .Dot3) {
 				sc := _parse_jsx_spread_child(p, start)
-				small_buf_push(children, ast.Jsx_Child(sc), p.a)
+				if slot := small_buf_push_slot(children, p.a); intrinsics.likely(slot != nil) {
+					slot^ = sc
+				}
 			} else {
 				ec := _parse_jsx_expression_container(p, start, true)
-				small_buf_push(children, ast.Jsx_Child(ec), p.a)
+				if slot := small_buf_push_slot(children, p.a); intrinsics.likely(slot != nil) {
+					slot^ = ec
+				}
 			}
 
 		case .JSX_Text:
-			txt := _parse_jsx_text(p)
-			small_buf_push(children, ast.Jsx_Child(txt), p.a)
+			span := lexer.token_span(p.cur_tok)
+			raw := cur_src(p)
+			only_trivia := .Jsx_Trivia_Ws in p.cur_tok.flags
+			advance_for_jsx_child(p)
+			if slot := small_buf_push_slot(children, p.a); intrinsics.likely(slot != nil) {
+				slot^ = ast.Jsx_Text{
+					span                             = span,
+					value                            = raw,
+					contains_only_trivia_whitespaces = only_trivia,
+				}
+			}
 
 		case:
 			tok_span := lexer.token_span(p.cur_tok)
@@ -774,20 +796,6 @@ _parse_jsx_spread_child :: proc(p: ^Parser, start: u32) -> ^ast.Jsx_Spread_Child
 	)
 }
 
-@(private = "file", require_results)
-_parse_jsx_text :: proc(p: ^Parser) -> ast.Jsx_Text {
-	span := lexer.token_span(p.cur_tok)
-	raw := cur_src(p)
-	only_trivia := .Jsx_Trivia_Ws in p.cur_tok.flags
-	// Next child token is `<` or `{` (or EOF); `next_jsx_child` handles it directly.
-	advance_for_jsx_child(p)
-	return ast.Jsx_Text{
-		span                             = span,
-		contains_only_trivia_whitespaces = only_trivia,
-		value                            = raw,
-	}
-}
-
 // --- JSX Attributes ---
 
 @(private = "file", require_results)
@@ -801,10 +809,17 @@ _parse_jsx_attributes :: proc(p: ^Parser) -> []ast.Jsx_Attribute_Item {
 			break
 		}
 		if k == .L_Curly {
-			small_buf_push(&attrs, ast.Jsx_Attribute_Item(_parse_jsx_spread_attribute(p)), p.a)
+			sp_attr := _parse_jsx_spread_attribute(p)
+			if slot := small_buf_push_slot(&attrs, p.a); intrinsics.likely(slot != nil) {
+				slot^ = sp_attr
+			}
 		} else {
 			prev_pos := cur_start(p)
-			small_buf_push(&attrs, ast.Jsx_Attribute_Item(_parse_jsx_attribute(p)), p.a)
+			if slot := small_buf_push_slot(&attrs, p.a); intrinsics.likely(slot != nil) {
+				slot^ = _parse_jsx_attribute(p)
+			} else {
+				_ = _parse_jsx_attribute(p)
+			}
 			if cur_start(p) == prev_pos && !has_fatal_error(p) {
 				// Progress guard in Sync_Statements recovery mode.
 				bump_any(p)

@@ -27,6 +27,56 @@ small_buf_init :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) {
 	b.overflow_cap = 0
 }
 
+// Reserve and return a pointer to the next uninitialized slot in `b` so large value items
+// (e.g. Jsx_Child, Jsx_Attribute_Item) can be constructed in place without stack-copy
+// store-to-load forwarding stalls. Returns nil only on arena OOM.
+@(require_results)
+small_buf_push_slot :: #force_inline proc(b: ^Small_Buf($T, $N), a: ^arena.Arena) -> ^T #no_bounds_check {
+	n := b.len
+	if intrinsics.likely(b.overflow_ptr == nil) {
+		if intrinsics.likely(n < N) {
+			b.len = n + 1
+			return &b.inline_buf[n]
+		}
+		return _small_buf_spill_slot(b, a)
+	}
+	if intrinsics.likely(n < b.overflow_cap) {
+		b.len = n + 1
+		return &b.overflow_ptr[n]
+	}
+	return _small_buf_grow_slot(b, a)
+}
+
+@(private = "file", cold, require_results)
+_small_buf_spill_slot :: #force_no_inline proc(b: ^Small_Buf($T, $N), a: ^arena.Arena) -> ^T #no_bounds_check {
+	new_cap := max(N * 2, 8)
+	buf, err := arena.alloc_slice(a, T, new_cap)
+	if err != nil {
+		return nil
+	}
+	copy(buf[:b.len], b.inline_buf[:b.len])
+	idx := b.len
+	b.overflow_ptr = raw_data(buf)
+	b.overflow_cap = new_cap
+	b.len = idx + 1
+	return &buf[idx]
+}
+
+@(private = "file", cold, require_results)
+_small_buf_grow_slot :: #force_no_inline proc(b: ^Small_Buf($T, $N), a: ^arena.Arena) -> ^T #no_bounds_check {
+	new_cap := max(b.overflow_cap * 2, 16)
+	buf, err := arena.alloc_slice(a, T, new_cap)
+	if err != nil {
+		return nil
+	}
+	copy(buf[:b.len], b.overflow_ptr[:b.len])
+	idx := b.len
+	b.overflow_ptr = raw_data(buf)
+	b.overflow_cap = new_cap
+	b.len = idx + 1
+	return &buf[idx]
+}
+
 small_buf_push :: #force_inline proc(b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
 	n := b.len
 	if intrinsics.likely(b.overflow_ptr == nil) {
@@ -393,6 +443,24 @@ alloc_expr_stmt :: #force_inline proc(p: ^Parser, span: sp.Span, expression: ast
 	}
 	handle_oom(p)
 	return (^ast.Expr_Stmt)(&_OOM_ZERO_SINK[0])
+}
+
+// Allocate an uninitialized Jsx_Element directly in the arena so opening/closing/children
+// can be written in place with zero 72B/40B/144B stack-to-arena copies.
+// When `ok == false` (OOM), `node` is the read-only zero sink and MUST NOT be written to.
+@(require_results)
+alloc_jsx_element_slot :: #force_inline proc(p: ^Parser) -> (node: ^ast.Jsx_Element, ok: bool) {
+	#assert(size_of(ast.Jsx_Element) <= size_of(_OOM_ZERO_SINK))
+	#assert(align_of(ast.Jsx_Element) <= align_of(type_of(_OOM_ZERO_SINK)))
+	raw, _ := arena.alloc_uninit(p.a, ast.Jsx_Element)
+	if intrinsics.likely(raw != nil) {
+		raw.id = next_id(p)
+		raw._pad = {}
+		p.present_kinds += {.Jsx_Element}
+		return raw, true
+	}
+	handle_oom(p)
+	return (^ast.Jsx_Element)(&_OOM_ZERO_SINK[0]), false
 }
 
 @(require_results)

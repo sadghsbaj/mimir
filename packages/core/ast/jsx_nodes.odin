@@ -21,9 +21,8 @@ Jsx_Identifier :: struct {
 // Raw JSX string attribute value (`foo="bar"` or `foo='bar'`).
 Jsx_Attr_String :: struct {
 	span:  sp.Span,
-	flags: String_Lit_Flags,
-	_pad:  [7]u8,
 	value: str.JS_String,
+	flags: String_Lit_Flags,
 }
 
 // JSX expression container (`{expr}` or `{/* comment */}`) in attributes or children.
@@ -41,9 +40,8 @@ Jsx_Expression_Container :: struct {
 // `value` is the exact source slice (no duplicate `raw` field).
 Jsx_Text :: struct {
 	span:                             sp.Span,
+	value:                            string, // exact source slice (no duplicate `raw` field)
 	contains_only_trivia_whitespaces: bool,
-	_pad:                             [7]u8,
-	value:                            string,
 }
 
 // JSX attribute (`foo="bar"`, `foo={x}`, or boolean shorthand `disabled` with value == nil).
@@ -56,11 +54,10 @@ Jsx_Attribute :: struct {
 // JSX opening tag (`<Foo<T> bar="1" />` or `<div className={c}>`).
 Jsx_Opening_Element :: struct {
 	span:           sp.Span,
-	self_closing:   bool,
-	_pad:           [7]u8,
 	name:           Jsx_Element_Name,
 	type_arguments: ^Ts_Type_Parameter_Instantiation,
 	attributes:     []Jsx_Attribute_Item,
+	self_closing:   bool,
 }
 
 // JSX closing tag (`</Foo>`).
