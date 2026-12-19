@@ -1001,6 +1001,200 @@ test_edge_cases_hoisting_labels_type_only_and_shorthand_ambient :: proc(t: ^test
 	testing.expect(t, found_type_lit, "found Ts_Type_Literal")
 }
 
+// =============================================================================
+// 7. Pre-Reservation, Scratch Flow_Builder Reuse & Arena Options
+// =============================================================================
+
+@(test)
+test_program_binder_reserve_bounds_and_behavior :: proc(t: ^testing.T) {
+	// Nil binder is a safe no-op.
+	testing.expect(t, program_binder_reserve(nil, 100, 10_000, 50) == nil, "nil pb reserve")
+
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	// 1. Zero / negative reserve is a no-op, followed by normal reserve.
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	testing.expect(t, program_binder_reserve(&pb, 0, 0, 0) == nil, "zero reserve")
+	testing.expect(t, program_binder_reserve(&pb, -5, -100, -10) == nil, "negative reserve")
+	testing.expect_value(t, len(pb.module_edges.slots), 0)
+
+	testing.expect(t, program_binder_reserve(&pb, 32, 16_000, 40) == nil, "normal reserve")
+	testing.expect(t, cap(pb.files) >= 32, "files reserved")
+	testing.expect(t, cap(pb.symbols) >= 2000, "symbols reserved")
+	testing.expect(t, cap(pb.tables.tables) >= 666, "tables reserved")
+	testing.expect(t, len(pb.module_edges.slots) >= 128, "module_edges reserved to power of 2 >= 80")
+	g_tbl := symbol_table_pool_table(&pb.tables, pb.globals)
+	testing.expect(t, g_tbl != nil && cap(g_tbl.entries) >= 512 && len(g_tbl.buckets) >= 512, "globals pre-reserved")
+
+	// Verify binding, edges, and linking work identically after pre-reservation.
+	f1 := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "a.ts", `export const aVal = 42;`, source.descriptor_ts(.Module))
+	f2 := parse_and_add(t, &pb, &pa, sp.Source_Id(2), "b.ts", `import { aVal } from "./a"; export const bVal = aVal;`, source.descriptor_ts(.Module))
+	_ = parse_and_add(t, &pb, &pa, sp.Source_Id(3), "g.d.ts", `declare const GlobalFlag: boolean;`, source.descriptor_dts(.Script))
+	testing.expect(t, program_binder_set_module_edge(&pb, f2.id, "./a", f1.id) == nil, "set edge")
+	testing.expect(t, program_binder_link(&pb) == nil, "link after reserve")
+	testing.expect_value(t, bag.error_count, u32(0))
+
+	gf_atom, ok_gf := str.interner_lookup(&pb.interner, "GlobalFlag")
+	testing.expect(t, ok_gf, "GlobalFlag interned")
+	gf_sym, has_gf := symbol_table_pool_get(&pb.tables, pb.globals, gf_atom)
+	testing.expect(t, has_gf && gf_sym != SYMBOL_ID_NONE, "GlobalFlag present in pre-reserved globals")
+
+	av_atom, _ := str.interner_lookup(&pb.interner, "aVal")
+	av_alias := resolve_name(&pb, f2.id, f2.prog.id, av_atom, SYMBOL_VALUE_MASK)
+	av_target, av_ok := resolve_alias(&pb, av_alias)
+	testing.expect(t, av_ok && av_target != SYMBOL_ID_NONE, "imported alias resolved with pre-reserved edge map")
+
+	// 2. Huge inputs must be strictly capped so they do not OOM or over-allocate.
+	pb_huge: Program_Binder
+	testing.expect(t, program_binder_init(&pb_huge, nil, context.allocator) == nil, "pb_huge init")
+	defer program_binder_destroy(&pb_huge)
+
+	testing.expect(t, program_binder_reserve(&pb_huge, 50_000_000, 1_000_000_000, 10_000_000) == nil, "huge reserve capped")
+	testing.expect(t, cap(pb_huge.files) >= 1_000_000 && cap(pb_huge.files) <= 2_000_000, "files cap bounded")
+	testing.expect(t, cap(pb_huge.symbols) >= 2_000_000 && cap(pb_huge.symbols) <= 4_000_000, "symbols cap bounded")
+	testing.expect(t, cap(pb_huge.tables.tables) >= 1_000_000 && cap(pb_huge.tables.tables) <= 2_000_000, "tables cap bounded")
+	testing.expect_value(t, len(pb_huge.module_edges.slots), 1_048_576)
+}
+
+@(test)
+test_reusable_scratch_flow_builder_no_cross_file_leakage :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, nil, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	testing.expect(t, !pb.has_scratch_fb, "scratch_fb lazily initialized")
+
+	// File 1: Rich CFG with branches, loops, labeled break/continue, switch, try/catch/finally (Reduce_Label), unreachable.
+	f1 := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "complex.ts", `
+		function complexCfg(x: string | number | null, items: number[]) {
+			outer: for (let i = 0; i < items.length; i++) {
+				if (typeof x === "string") {
+					continue outer;
+				}
+				switch (i) {
+					case 0:
+					case 1:
+						break outer;
+					default:
+						x = i;
+				}
+			}
+			try {
+				x = "assigned";
+			} catch (e) {
+				use(x);
+			} finally {
+				use(x);
+			}
+			return x;
+			const dead = x;
+		}
+	`, source.descriptor_ts(.Script))
+
+	testing.expect(t, pb.has_scratch_fb, "scratch_fb initialized after first file")
+	cap_nodes_after_f1 := cap(pb.scratch_fb.nodes)
+	cap_links_after_f1 := cap(pb.scratch_fb.edge_links)
+
+	res1 := get_file(&pb, f1.id)
+	f1_nodes_len := len(res1.flow_nodes)
+	f1_edges_len := len(res1.flow_edges)
+	f1_reduces_len := len(res1.reduce_labels)
+	testing.expect(t, f1_nodes_len > 10, "complex file built rich flow_nodes")
+	testing.expect(t, f1_edges_len > 0, "complex file built flow_edges")
+	testing.expect(t, f1_reduces_len > 0, "complex file built reduce_labels")
+
+	// File 2: Simple file with no branches, loops, labels, or try/finally.
+	f2 := parse_and_add(t, &pb, &pa, sp.Source_Id(2), "simple.ts", `
+		const answer = 42;
+		const copy = answer;
+	`, source.descriptor_ts(.Script))
+
+	res2 := get_file(&pb, f2.id)
+	testing.expect_value(t, len(res2.flow_edges), 0)
+	testing.expect_value(t, len(res2.reduce_labels), 0)
+	testing.expect(t, len(res2.flow_nodes) < f1_nodes_len, "simple file did not inherit complex flow nodes")
+	testing.expect_value(t, res2.flow_nodes[1].flags, Flow_Flags{.Unreachable})
+
+	// Verify scratch capacity was retained and no active_labels leaked.
+	testing.expect(t, cap(pb.scratch_fb.nodes) >= cap_nodes_after_f1, "scratch nodes cap retained")
+	testing.expect(t, cap(pb.scratch_fb.edge_links) >= cap_links_after_f1, "scratch links cap retained")
+	testing.expect_value(t, len(pb.scratch_fb.active_labels), 0)
+
+	// File 3: Another labeled loop + try/finally using the exact same label name `outer`.
+	f3 := parse_and_add(t, &pb, &pa, sp.Source_Id(3), "reuse_labels.ts", `
+		function secondLabeled(cond: boolean, v: number) {
+			outer: while (cond) {
+				if (v > 0) break outer;
+			}
+			try {
+				v = 2;
+			} finally {
+				use(v);
+			}
+			return v;
+		}
+	`, source.descriptor_ts(.Script))
+
+	res3 := get_file(&pb, f3.id)
+	testing.expect(t, len(res3.flow_nodes) > 4, "file 3 built its own flow nodes")
+	testing.expect(t, len(res3.flow_edges) > 0, "file 3 built its own flow edges")
+	testing.expect(t, len(res3.reduce_labels) > 0, "file 3 built its own reduce_labels")
+
+	// File 1 finalized slices must remain completely intact after Files 2 and 3.
+	res1_after := get_file(&pb, f1.id)
+	testing.expect_value(t, len(res1_after.flow_nodes), f1_nodes_len)
+	testing.expect_value(t, len(res1_after.flow_edges), f1_edges_len)
+	testing.expect_value(t, len(res1_after.reduce_labels), f1_reduces_len)
+}
+
+@(test)
+test_program_binder_options_huge_pages_and_commit_size :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	opts := Program_Binder_Options{
+		reserve_size      = 4 * mem.Megabyte,
+		commit_size       = 2 * mem.Megabyte,
+		advise_huge_pages = true,
+	}
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator, opts) == nil, "pb init with opts")
+	defer program_binder_destroy(&pb)
+
+	testing.expect(t, pb.arena.advise_huge_pages, "advise_huge_pages plumbed to arena")
+	testing.expect_value(t, pb.arena.default_commit_size, uint(2 * mem.Megabyte))
+
+	f := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "opts.ts", `
+		export interface Config { enabled: boolean; }
+		export function makeConfig(): Config { return { enabled: true }; }
+	`, source.descriptor_ts(.Module))
+	testing.expect(t, program_binder_link(&pb) == nil, "link with opts")
+	testing.expect_value(t, bag.error_count, u32(0))
+
+	cfg_atom, ok := str.interner_lookup(&pb.interner, "Config")
+	testing.expect(t, ok, "Config interned")
+	cfg_sym, amb := resolve_module_export(&pb, f.id, cfg_atom)
+	testing.expect(t, !amb && cfg_sym != SYMBOL_ID_NONE, "Config exported cleanly")
+}
+
 @(private = "file")
 _join_path :: proc(a, b: string, allocator: mem.Allocator) -> string {
 	buf, _ := make([]u8, len(a) + 1 + len(b), allocator)

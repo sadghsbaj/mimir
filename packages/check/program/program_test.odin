@@ -1,7 +1,9 @@
 package program
 
+import "core:fmt"
 import "core:log"
 import "core:os"
+import "core:strings"
 import "core:testing"
 import "mimir:diag"
 import "mimir:source"
@@ -933,4 +935,94 @@ export const y = x;
 		testing.expect(t, p2 != nil && ok2)
 		testing.expect_value(t, len(p2.diags.items), 0)
 	}
+}
+
+@(test)
+test_program_disk_walk_getdents_symlinks_and_snapshot_cache :: proc(t: ^testing.T) {
+	base := "/tmp/mimir-program-diksh-test"
+	_ = os.remove_all(base)
+	defer _ = os.remove_all(base)
+
+	proj := fmt.tprintf("%s/proj", base)
+	src := fmt.tprintf("%s/src", proj)
+	nested := fmt.tprintf("%s/nested", src)
+	nm := fmt.tprintf("%s/node_modules/pkg", proj)
+	git_dir := fmt.tprintf("%s/.git", proj)
+
+	testing.expect_value(t, os.make_directory_all(nested), nil)
+	testing.expect_value(t, os.make_directory_all(nm), nil)
+	testing.expect_value(t, os.make_directory_all(git_dir), nil)
+
+	// External symlink target outside project dir.
+	ext_target := fmt.tprintf("%s/external_target.ts", base)
+	testing.expect_value(t, os.write_entire_file(ext_target, "export const fromSymlink: number = 77;\n"), nil)
+
+	// Ignored files that MUST NOT be discovered.
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/ignored.ts", nm), "export const bad = 1;\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/ignored.ts", git_dir), "export const bad = 2;\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/README.md", proj), "# ignored\n"), nil)
+
+	// 18 small modules in src/ (triggers wave-parallel parse >= 16 + snapshot path cache).
+	for i in 0 ..< 18 {
+		path := fmt.tprintf("%s/m%02d.ts", src, i)
+		content: string
+		if i == 0 {
+			content = "export const v0: number = 1;\n"
+		} else {
+			content = fmt.tprintf("import {{ v%d }} from \"./m%02d\";\nexport const v%d: number = v%d + 1;\n", i - 1, i - 1, i, i - 1)
+		}
+		testing.expect_value(t, os.write_entire_file(path, content), nil)
+	}
+
+	// Large >8 KiB nested file crossing stack-read fast path.
+	sb: strings.Builder
+	strings.builder_init(&sb, context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "import { v17 } from \"../m17\";\nimport { fromSymlink } from \"../linked\";\n")
+	for i in 0 ..< 400 {
+		fmt.sbprintf(&sb, "// padding comment line %03d to force file size well beyond 8192 bytes\n", i)
+	}
+	strings.write_string(&sb, "export const bigResult: number = v17 + fromSymlink;\n")
+	testing.expect(t, len(strings.to_string(sb)) > 16384, "large file fixture must exceed 8 KiB")
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/big.ts", nested), strings.to_string(sb)), nil)
+
+	// Symlink to a regular .ts file (must be discovered) + cyclic symlink to parent dir (must NOT loop).
+	testing.expect_value(t, os.symlink(ext_target, fmt.tprintf("%s/linked.ts", src)), nil)
+	testing.expect_value(t, os.symlink(proj, fmt.tprintf("%s/loop_dir", src)), nil)
+
+	tc_path := fmt.tprintf("%s/tsconfig.json", proj)
+	testing.expect_value(t, os.write_entire_file(tc_path, `{
+  "compilerOptions": {
+    "strict": true,
+    "noLib": true,
+    "moduleResolution": "bundler"
+  },
+  "include": ["src/**/*"]
+}`), nil)
+
+	p, ok := program_load_from_tsconfig(tc_path, default_load_config(), context.allocator)
+	defer program_destroy(p)
+	testing.expect(t, p != nil && ok, "disk walk + symlink + snapshot cache load should succeed cleanly")
+	// 18 mXX.ts + 1 nested/big.ts + 1 linked.ts = 20 files (no node_modules/.git/loop_dir).
+	testing.expect_value(t, program_file_count(p), 20)
+
+	big_meta, has_big := program_file_by_path(p, fmt.tprintf("%s/big.ts", nested))
+	testing.expect(t, has_big && big_meta != nil)
+	_, has_big_res := lookup_module_export(p, big_meta.file_id, "bigResult")
+	testing.expect(t, has_big_res)
+
+	_, has_nm := program_file_by_path(p, fmt.tprintf("%s/ignored.ts", nm))
+	testing.expect(t, !has_nm, "node_modules file must not be discovered")
+
+	// Missing explicit root file must still report error (no false positive from snapshot cache).
+	missing_roots := [2]string{
+		fmt.tprintf("%s/m00.ts", src),
+		fmt.tprintf("%s/does_not_exist.ts", src),
+	}
+	cfg_missing := default_load_config()
+	cfg_missing.options.no_lib = true
+	p_miss, ok_miss := program_load_files(missing_roots[:], cfg_missing, context.allocator)
+	defer program_destroy(p_miss)
+	testing.expect(t, p_miss != nil && !ok_miss, "missing root file must fail cleanly")
+	testing.expect(t, diag.bag_has_errors(&p_miss.diags))
 }

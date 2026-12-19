@@ -142,6 +142,12 @@ _edge_map_get :: proc "contextless" (m: ^Module_Edge_Map, from_file: File_Id, sp
 // Program_Binder: Multi-File Symbol Store, Cross-File Merging & Alias Linker
 // =============================================================================
 
+Program_Binder_Options :: struct {
+	reserve_size:      uint,
+	commit_size:       uint,
+	advise_huge_pages: bool,
+}
+
 Program_Binder :: struct {
 	arena:           arena.Arena,
 	heap_alloc:      mem.Allocator,
@@ -152,6 +158,8 @@ Program_Binder :: struct {
 	globals:         Symbol_Table_Id,
 	ambient_modules: Symbol_Table_Id, // interned specifier str.Atom -> Symbol_Id
 	module_edges:    Module_Edge_Map,
+	scratch_fb:      Flow_Builder,
+	has_scratch_fb:  bool,
 	diags:           ^diag.Diag_Bag,
 	linked:          bool,
 	frozen:          bool,
@@ -162,14 +170,18 @@ program_binder_init :: proc(
 	pb: ^Program_Binder,
 	diags: ^diag.Diag_Bag = nil,
 	allocator: mem.Allocator = context.allocator,
+	opts: Program_Binder_Options = {},
 ) -> mem.Allocator_Error {
 	pb^ = {}
 	pb.heap_alloc = allocator
 	pb.diags = diags
 
+	reserve_size := opts.reserve_size if opts.reserve_size > 0 else 1 * mem.Megabyte
 	if a_err := arena.init(&pb.arena, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 1 * mem.Megabyte,
+		mode              = .Growing_VM,
+		reserve_size      = reserve_size,
+		commit_size       = opts.commit_size,
+		advise_huge_pages = opts.advise_huge_pages,
 	}); a_err != nil {
 		return .Out_Of_Memory
 	}
@@ -239,9 +251,65 @@ program_binder_destroy :: proc(pb: ^Program_Binder) {
 	if pb == nil {
 		return
 	}
+	if pb.has_scratch_fb {
+		flow_builder_destroy(&pb.scratch_fb)
+	}
 	str.interner_destroy(&pb.interner)
 	arena.destroy(&pb.arena)
 	pb^ = {}
+}
+
+// Pre-reserve binder backing pools using bounded heuristics derived from expected program size.
+@(require_results)
+program_binder_reserve :: proc(
+	pb: ^Program_Binder,
+	expected_files: int,
+	expected_nodes: int,
+	expected_edges: int = 0,
+) -> mem.Allocator_Error {
+	if pb == nil {
+		return nil
+	}
+	if expected_files > 0 {
+		target_files := min(expected_files, 1_000_000)
+		if target_files > cap(pb.files) {
+			if err := reserve(&pb.files, target_files); err != nil {
+				return err
+			}
+		}
+		if expected_files >= 16 {
+			if g_tbl := symbol_table_pool_table(&pb.tables, pb.globals); g_tbl != nil {
+				est_globals := 512 if expected_files < 64 else 1024
+				if err := symbol_table_reserve(g_tbl, est_globals, arena.allocator(&pb.arena)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if expected_nodes > 0 {
+		est_syms := clamp(expected_nodes / 8, 256, 2_000_000)
+		if est_syms > cap(pb.symbols) {
+			if err := reserve(&pb.symbols, est_syms); err != nil {
+				return err
+			}
+		}
+		est_tables := clamp(expected_nodes / 24, 128, 1_000_000)
+		if err := symbol_table_pool_reserve(&pb.tables, est_tables); err != nil {
+			return err
+		}
+	}
+	if expected_edges > 0 && len(pb.module_edges.slots) == 0 {
+		capped_edges := min(expected_edges, 524_288)
+		needed := u32(capped_edges * 2)
+		edge_cap := u32(32)
+		for edge_cap < needed && edge_cap < 1_048_576 {
+			edge_cap <<= 1
+		}
+		if err := _edge_map_grow(&pb.module_edges, edge_cap); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Allocate a new Check_Symbol in pb.symbols (1-based).

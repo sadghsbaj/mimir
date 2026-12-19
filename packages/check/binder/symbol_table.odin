@@ -74,6 +74,18 @@ symbol_table_pool_destroy :: proc(pool: ^Symbol_Table_Pool) {
 	pool^ = {}
 }
 
+// Pre-reserve table slots in pool (no-op if pool is nil/uninitialized or cap_n <= cap(pool.tables)).
+@(require_results)
+symbol_table_pool_reserve :: proc(
+	pool: ^Symbol_Table_Pool,
+	cap_n: int,
+) -> mem.Allocator_Error {
+	if pool == nil || pool.allocator.procedure == nil || cap_n <= 0 || cap_n <= cap(pool.tables) {
+		return nil
+	}
+	return reserve(&pool.tables, cap_n)
+}
+
 // Allocate a new empty Symbol_Table in pool and return its 1-based Symbol_Table_Id.
 @(require_results)
 symbol_table_pool_alloc :: proc(pool: ^Symbol_Table_Pool) -> (Symbol_Table_Id, mem.Allocator_Error) {
@@ -186,7 +198,7 @@ symbol_table_set :: proc(
 				return nil
 			}
 		}
-		if len(tbl.entries) == 0 {
+		if cap(tbl.entries) == 0 {
 			entries, err := make([dynamic]Symbol_Table_Entry, 0, 4, allocator)
 			if err != nil {
 				return err
@@ -256,6 +268,42 @@ symbol_table_len :: #force_inline proc "contextless" (tbl: ^Symbol_Table) -> int
 		return 0
 	}
 	return len(tbl.entries)
+}
+
+// Pre-reserve entry capacity (and hash buckets when cap_n > SYMBOL_TABLE_SMALL_CAP) on tbl.
+@(require_results)
+symbol_table_reserve :: proc(
+	tbl: ^Symbol_Table,
+	cap_n: int,
+	allocator: mem.Allocator,
+) -> mem.Allocator_Error {
+	if tbl == nil || cap_n <= 0 {
+		return nil
+	}
+	if cap(tbl.entries) == 0 {
+		entries, err := make([dynamic]Symbol_Table_Entry, 0, cap_n, allocator)
+		if err != nil {
+			return err
+		}
+		tbl.entries = entries
+	} else if cap_n > cap(tbl.entries) {
+		if err := reserve(&tbl.entries, cap_n); err != nil {
+			return err
+		}
+	}
+	if cap_n > SYMBOL_TABLE_SMALL_CAP {
+		needed := u64(cap_n) * 10 / 7 + 1
+		target_cap := SYMBOL_TABLE_INIT_BUCKETS
+		for u64(target_cap) < needed && target_cap < SYMBOL_TABLE_MAX_BUCKETS {
+			target_cap <<= 1
+		}
+		if int(target_cap) > len(tbl.buckets) {
+			if err := _symbol_table_rehash(tbl, target_cap, allocator); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 @(private = "file", require_results)

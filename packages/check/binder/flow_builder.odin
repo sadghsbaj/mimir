@@ -2,6 +2,7 @@
 package binder
 
 import "core:mem"
+import "mimir:arena"
 import "mimir:ast"
 import "mimir:syntax"
 
@@ -107,6 +108,99 @@ flow_builder_destroy :: proc(fb: ^Flow_Builder) {
 	fb^ = {}
 }
 
+// Reset fb for reuse on a subsequent file while retaining all scratch heap capacities.
+flow_builder_reset :: proc(fb: ^Flow_Builder) {
+	if fb == nil {
+		return
+	}
+	if cap(fb.nodes) >= 2 {
+		_ = non_zero_resize(&fb.nodes, 2)
+		fb.nodes[0] = Flow_Node{node = syntax.NODE_ID_NONE}
+		fb.nodes[1] = Flow_Node{
+			flags = {.Unreachable},
+			node  = syntax.NODE_ID_NONE,
+		}
+	} else {
+		clear(&fb.nodes)
+	}
+	if cap(fb.edge_links) >= 1 {
+		_ = non_zero_resize(&fb.edge_links, 1)
+		fb.edge_links[0] = {}
+	} else {
+		clear(&fb.edge_links)
+	}
+	clear(&fb.reduce_labels)
+	clear(&fb.active_labels)
+
+	fb.unreachable_flow = Flow_Id(1)
+	fb.current_flow = fb.unreachable_flow
+	fb.break_target = FLOW_ID_NONE
+	fb.continue_target = FLOW_ID_NONE
+	fb.return_target = FLOW_ID_NONE
+	fb.exception_target = FLOW_ID_NONE
+	fb.pre_switch_case_flow = FLOW_ID_NONE
+	fb.true_target = FLOW_ID_NONE
+	fb.false_target = FLOW_ID_NONE
+	fb.in_assignment_statement = false
+	fb.has_flow_effects = false
+	fb.oom = false
+}
+
+@(private = "file", require_results)
+_flow_builder_count_edges :: proc "contextless" (fb: ^Flow_Builder) -> u32 {
+	total_edges: u32 = 0
+	for i in 1 ..< len(fb.nodes) {
+		if (fb.nodes[i].flags & FLOW_FLAGS_LABEL) != {} {
+			total_edges += fb.nodes[i].edge_count
+		}
+	}
+	for rd in fb.reduce_labels {
+		total_edges += rd.edge_count
+	}
+	return total_edges
+}
+
+@(private = "file")
+_flow_builder_fill_csr :: proc "contextless" (
+	fb: ^Flow_Builder,
+	out_nodes: []Flow_Node,
+	out_edges: []Flow_Id,
+	out_reduces: []Flow_Reduce_Data,
+) {
+	copy(out_nodes, fb.nodes[:])
+	if len(out_reduces) > 0 {
+		copy(out_reduces, fb.reduce_labels[:])
+	}
+
+	cursor: u32 = 0
+	for i in 1 ..< len(out_nodes) {
+		if (out_nodes[i].flags & FLOW_FLAGS_LABEL) == {} {
+			continue
+		}
+		head := out_nodes[i].antecedent_or_edge_start
+		out_nodes[i].antecedent_or_edge_start = cursor
+		written: u32 = 0
+		for cur := head; cur != 0; cur = fb.edge_links[cur].next {
+			out_edges[cursor + written] = fb.edge_links[cur].flow
+			written += 1
+		}
+		out_nodes[i].edge_count = written
+		cursor += written
+	}
+
+	for &rd in out_reduces {
+		head := rd.edge_start
+		rd.edge_start = cursor
+		written: u32 = 0
+		for cur := head; cur != 0; cur = fb.edge_links[cur].next {
+			out_edges[cursor + written] = fb.edge_links[cur].flow
+			written += 1
+		}
+		rd.edge_count = written
+		cursor += written
+	}
+}
+
 // Finalize all Branch_Label / Loop_Label / Reduce_Label antecedent lists into immutable contiguous CSR slices.
 @(require_results)
 flow_builder_finish :: proc(
@@ -122,21 +216,12 @@ flow_builder_finish :: proc(
 		return nil, nil, nil, .Out_Of_Memory
 	}
 
-	total_edges: u32 = 0
-	for i in 1 ..< len(fb.nodes) {
-		if (fb.nodes[i].flags & FLOW_FLAGS_LABEL) != {} {
-			total_edges += fb.nodes[i].edge_count
-		}
-	}
-	for rd in fb.reduce_labels {
-		total_edges += rd.edge_count
-	}
+	total_edges := _flow_builder_count_edges(fb)
 
 	out_nodes, n_err := make([]Flow_Node, len(fb.nodes), out_alloc)
 	if n_err != nil {
 		return nil, nil, nil, n_err
 	}
-	copy(out_nodes, fb.nodes[:])
 
 	out_edges: []Flow_Id
 	if total_edges > 0 {
@@ -159,39 +244,53 @@ flow_builder_finish :: proc(
 			}
 			return nil, nil, nil, r_err
 		}
-		copy(out_reduces, fb.reduce_labels[:])
 	}
 
-	cursor: u32 = 0
-	for i in 1 ..< len(out_nodes) {
-		if (out_nodes[i].flags & FLOW_FLAGS_LABEL) == {} {
-			continue
-		}
-		head := out_nodes[i].antecedent_or_edge_start
-		count := out_nodes[i].edge_count
-		out_nodes[i].antecedent_or_edge_start = cursor
-		written: u32 = 0
-		for cur := head; cur != 0; cur = fb.edge_links[cur].next {
-			out_edges[cursor + written] = fb.edge_links[cur].flow
-			written += 1
-		}
-		out_nodes[i].edge_count = written
-		cursor += written
-		_ = count
+	_flow_builder_fill_csr(fb, out_nodes, out_edges, out_reduces)
+	return out_nodes, out_edges, out_reduces, nil
+}
+
+// Arena-direct finalization bypassing generic mem.Allocator dispatch.
+@(private = "package", require_results)
+_flow_builder_finish_arena :: proc(
+	fb: ^Flow_Builder,
+	out_arena: ^arena.Arena,
+) -> (
+	flow_nodes: []Flow_Node,
+	flow_edges: []Flow_Id,
+	reduce_labels: []Flow_Reduce_Data,
+	err: mem.Allocator_Error,
+) {
+	if fb.oom {
+		return nil, nil, nil, .Out_Of_Memory
 	}
 
-	for &rd in out_reduces {
-		head := rd.edge_start
-		rd.edge_start = cursor
-		written: u32 = 0
-		for cur := head; cur != 0; cur = fb.edge_links[cur].next {
-			out_edges[cursor + written] = fb.edge_links[cur].flow
-			written += 1
-		}
-		rd.edge_count = written
-		cursor += written
+	total_edges := _flow_builder_count_edges(fb)
+
+	out_nodes, n_err := arena.alloc_slice(out_arena, Flow_Node, len(fb.nodes))
+	if n_err != nil {
+		return nil, nil, nil, n_err
 	}
 
+	out_edges: []Flow_Id
+	if total_edges > 0 {
+		e_err: mem.Allocator_Error
+		out_edges, e_err = arena.alloc_slice(out_arena, Flow_Id, int(total_edges))
+		if e_err != nil {
+			return nil, nil, nil, e_err
+		}
+	}
+
+	out_reduces: []Flow_Reduce_Data
+	if len(fb.reduce_labels) > 0 {
+		r_err: mem.Allocator_Error
+		out_reduces, r_err = arena.alloc_slice(out_arena, Flow_Reduce_Data, len(fb.reduce_labels))
+		if r_err != nil {
+			return nil, nil, nil, r_err
+		}
+	}
+
+	_flow_builder_fill_csr(fb, out_nodes, out_edges, out_reduces)
 	return out_nodes, out_edges, out_reduces, nil
 }
 

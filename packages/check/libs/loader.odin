@@ -83,10 +83,15 @@ cache_init :: proc(
 	}
 
 	reserve := opts.reserve_size if opts.reserve_size > 0 else 16 * mem.Megabyte
-	arena_err := arena.init(&c.arena, arena.Arena_Options{
+	arena_opts := arena.Arena_Options{
 		mode         = .Growing_VM,
 		reserve_size = reserve,
-	})
+	}
+	if len(opts.lib_dir) > 0 {
+		arena_opts.commit_size = 2 * mem.Megabyte
+		arena_opts.advise_huge_pages = true
+	}
+	arena_err := arena.init(&c.arena, arena_opts)
 	if arena_err != nil {
 		return arena_err
 	}
@@ -536,10 +541,16 @@ parse_pending_lib_units :: proc(
 	}
 	for len(c.worker_arenas) < w_count {
 		wa: arena.Arena
-		if arena.init(&wa, arena.Arena_Options{
+		wa_opts := arena.Arena_Options{
 			mode         = .Growing_VM,
 			reserve_size = 4 * mem.Megabyte,
-		}) != nil {
+		}
+		if len(c.lib_dir) > 0 {
+			wa_opts.reserve_size = 8 * mem.Megabyte
+			wa_opts.commit_size = 2 * mem.Megabyte
+			wa_opts.advise_huge_pages = true
+		}
+		if arena.init(&wa, wa_opts) != nil {
 			break
 		}
 		_, _ = append(&c.worker_arenas, wa)

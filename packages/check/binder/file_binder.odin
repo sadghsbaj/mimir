@@ -123,26 +123,26 @@ bind_file :: proc(
 		table_len = 1
 	}
 
-	nodes, n_err := make([]ast.Ast_Node, table_len, out_alloc)
+	nodes, n_err := arena.alloc_slice(&pb.arena, ast.Ast_Node, table_len)
 	if n_err != nil {
 		return {}, n_err
 	}
-	parents, p_err := make([]syntax.Node_Id, table_len, out_alloc)
+	parents, p_err := arena.alloc_slice(&pb.arena, syntax.Node_Id, table_len)
 	if p_err != nil {
 		return {}, p_err
 	}
 	for i in 0 ..< table_len {
 		parents[i] = syntax.NODE_ID_NONE
 	}
-	node_symbol, ns_err := make([]Symbol_Id, table_len, out_alloc)
+	node_symbol, ns_err := arena.alloc_slice(&pb.arena, Symbol_Id, table_len)
 	if ns_err != nil {
 		return {}, ns_err
 	}
-	node_flow, nf_err := make([]Flow_Id, table_len, out_alloc)
+	node_flow, nf_err := arena.alloc_slice(&pb.arena, Flow_Id, table_len)
 	if nf_err != nil {
 		return {}, nf_err
 	}
-	node_locals, nl_err := make([]Symbol_Table_Id, table_len, out_alloc)
+	node_locals, nl_err := arena.alloc_slice(&pb.arena, Symbol_Table_Id, table_len)
 	if nl_err != nil {
 		return {}, nl_err
 	}
@@ -170,26 +170,17 @@ bind_file :: proc(
 		conditional_node    = syntax.NODE_ID_NONE,
 	}
 
-	if fb_err := flow_builder_init(&b.fb, scratch_alloc, max(int(program.node_count) / 4, 32)); fb_err != nil {
-		return {}, fb_err
+	if !pb.has_scratch_fb {
+		init_nodes := clamp(int(program.node_count) / 4, 64, 4096)
+		if fb_err := flow_builder_init(&pb.scratch_fb, scratch_alloc, init_nodes); fb_err != nil {
+			return {}, fb_err
+		}
+		pb.has_scratch_fb = true
+	} else {
+		flow_builder_reset(&pb.scratch_fb)
 	}
-	defer flow_builder_destroy(&b.fb)
-
-	am_list, am_err := make([dynamic]Ambient_Module_Entry, 0, 2, out_alloc)
-	if am_err != nil {
-		return {}, am_err
-	}
-	ga_list, ga_err := make([dynamic]Symbol_Id, 0, 2, out_alloc)
-	if ga_err != nil {
-		return {}, ga_err
-	}
-	se_list, se_err := make([dynamic]Star_Export_Entry, 0, 2, out_alloc)
-	if se_err != nil {
-		return {}, se_err
-	}
-	b.ambient_modules = am_list
-	b.global_augmentations = ga_list
-	b.star_exports = se_list
+	b.fb = pb.scratch_fb
+	defer pb.scratch_fb = b.fb
 
 	// Register Program root node.
 	_record_node(&b, program.id, program, syntax.NODE_ID_NONE)
@@ -222,7 +213,7 @@ bind_file :: proc(
 
 	_bind_stmt_list(&b, program.body, program.id)
 
-	flow_nodes, flow_edges, reduce_labels, fin_err := flow_builder_finish(&b.fb, out_alloc)
+	flow_nodes, flow_edges, reduce_labels, fin_err := _flow_builder_finish_arena(&b.fb, &pb.arena)
 	if fin_err != nil {
 		return {}, fin_err
 	}
@@ -255,6 +246,21 @@ bind_file :: proc(
 // =============================================================================
 // Core Node / Scope / Symbol Helpers
 // =============================================================================
+
+@(private = "file")
+_lazy_append :: proc(b: ^File_Binder, list: ^[dynamic]$T, elem: T) {
+	if list.allocator.procedure == nil {
+		created, err := make([dynamic]T, 0, 2, b.alloc)
+		if err != nil {
+			b.oom = true
+			return
+		}
+		list^ = created
+	}
+	if _, err := append(list, elem); err != nil {
+		b.oom = true
+	}
+}
 
 @(private = "file")
 _record_node :: #force_inline proc "contextless" (
@@ -2083,10 +2089,7 @@ _bind_module_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Module_Declaration, par
 		if int(decl.id) < len(b.node_locals) {
 			b.node_locals[decl.id] = exp_tbl
 		}
-		_, err := append(&b.global_augmentations, global_sym)
-		if err != nil {
-			b.oom = true
-		}
+		_lazy_append(b, &b.global_augmentations, global_sym)
 
 		save_var := b.var_container
 		save_block := b.block_container
@@ -2126,15 +2129,12 @@ _bind_module_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Module_Declaration, par
 		)
 		_ = _ensure_exports(b, mod_sym)
 		_set_node_symbol(b, decl.id, mod_sym)
-		_, app_err := append(&b.ambient_modules, Ambient_Module_Entry{
+		_lazy_append(b, &b.ambient_modules, Ambient_Module_Entry{
 			specifier       = spec,
 			symbol_id       = mod_sym,
 			node_id         = decl.id,
 			is_augmentation = b.is_external_module,
 		})
-		if app_err != nil {
-			b.oom = true
-		}
 
 		if decl.body != nil {
 			save_var := b.var_container
@@ -2623,15 +2623,12 @@ _bind_export_all_decl :: proc(b: ^File_Binder, decl: ^ast.Export_All_Declaration
 		}
 	} else {
 		// `export * from "spec"`
-		_, err := append(&b.star_exports, Star_Export_Entry{
+		_lazy_append(b, &b.star_exports, Star_Export_Entry{
 			specifier    = spec,
 			span         = decl.span,
 			node_id      = decl.id,
 			is_type_only = decl.export_kind == .Type,
 		})
-		if err != nil {
-			b.oom = true
-		}
 	}
 }
 

@@ -2,7 +2,6 @@
 package tsconfig
 
 import "core:mem"
-import "core:os"
 import "core:strings"
 import json "../../json"
 import "mimir:arena"
@@ -30,23 +29,6 @@ Load_Options :: struct {
 Load_Result :: struct {
 	config:     Tsconfig,
 	has_errors: bool,
-}
-
-// Default OS-backed File_Reader reading files from disk into `alloc`.
-default_os_file_reader :: proc(
-	path: string,
-	alloc: mem.Allocator,
-	user_data: rawptr,
-) -> (
-	string,
-	bool,
-) {
-	_ = user_data
-	data, err := os.read_entire_file(path, alloc)
-	if err != nil {
-		return "", false
-	}
-	return string(data), true
 }
 
 // Load a tsconfig.json from `path` using `opts.reader` (or `default_os_file_reader` if nil),

@@ -1,6 +1,8 @@
 package resolver
 
 import "base:runtime"
+import "core:os"
+import "core:strings"
 import "core:testing"
 import "mimir:arena"
 import "mimir:diag"
@@ -1049,4 +1051,169 @@ test_modes_shorthand_exports_and_embedded_spans :: proc(t: ^testing.T) {
 	rp, rp_ok := os_hooks.realpath(nil, "Makefile", &a)
 	testing.expect(t, rp_ok)
 	testing.expect(t, len(rp) > 0 && rp[0] == '/')
+}
+
+// =============================================================================
+// 12. Direct OS FS Hooks (8 KiB Stack Fast Path, Boundaries, Symlinks & Errors)
+// =============================================================================
+
+@(private = "file")
+_make_pattern_bytes :: proc(n: int, alloc := context.allocator) -> []u8 {
+	buf := make([]u8, n, alloc)
+	for i in 0 ..< n {
+		buf[i] = u8(32 + ((i * 37 + i / 257) % 95))
+	}
+	return buf
+}
+
+@(test)
+test_os_fs_hooks_io_boundaries_and_symlinks :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a, {reserve_size = 2 * 1024 * 1024, commit_size = 64 * 1024}), nil)
+	defer arena.destroy(&a)
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-resolver-os-io-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer delete(tmp_dir, context.allocator)
+	defer _ = os.remove(tmp_dir)
+
+	sub_dir := strings.concatenate({tmp_dir, "/subdir"}, context.allocator)
+	defer delete(sub_dir, context.allocator)
+	testing.expect_value(t, os.make_directory(sub_dir), nil)
+	defer _ = os.remove(sub_dir)
+
+	p_empty := strings.concatenate({tmp_dir, "/empty.txt"}, context.allocator)
+	p_small := strings.concatenate({tmp_dir, "/small.txt"}, context.allocator)
+	p_exact := strings.concatenate({tmp_dir, "/exact_8192.txt"}, context.allocator)
+	p_plus1 := strings.concatenate({tmp_dir, "/plus1_8193.txt"}, context.allocator)
+	p_large := strings.concatenate({tmp_dir, "/large_24000.txt"}, context.allocator)
+	p_link_file := strings.concatenate({tmp_dir, "/link_to_file"}, context.allocator)
+	p_link_dir := strings.concatenate({tmp_dir, "/link_to_dir"}, context.allocator)
+	p_link_broken := strings.concatenate({tmp_dir, "/link_broken"}, context.allocator)
+	p_missing := strings.concatenate({tmp_dir, "/does_not_exist.txt"}, context.allocator)
+	defer {
+		delete(p_empty, context.allocator)
+		delete(p_small, context.allocator)
+		delete(p_exact, context.allocator)
+		delete(p_plus1, context.allocator)
+		delete(p_large, context.allocator)
+		delete(p_link_file, context.allocator)
+		delete(p_link_dir, context.allocator)
+		delete(p_link_broken, context.allocator)
+		delete(p_missing, context.allocator)
+	}
+
+	b_small := _make_pattern_bytes(500)
+	b_exact := _make_pattern_bytes(8192)
+	b_plus1 := _make_pattern_bytes(8193)
+	b_large := _make_pattern_bytes(24000)
+	defer {
+		delete(b_small, context.allocator)
+		delete(b_exact, context.allocator)
+		delete(b_plus1, context.allocator)
+		delete(b_large, context.allocator)
+	}
+
+	testing.expect_value(t, os.write_entire_file(p_empty, []u8{}), nil)
+	defer _ = os.remove(p_empty)
+	testing.expect_value(t, os.write_entire_file(p_small, b_small), nil)
+	defer _ = os.remove(p_small)
+	testing.expect_value(t, os.write_entire_file(p_exact, b_exact), nil)
+	defer _ = os.remove(p_exact)
+	testing.expect_value(t, os.write_entire_file(p_plus1, b_plus1), nil)
+	defer _ = os.remove(p_plus1)
+	testing.expect_value(t, os.write_entire_file(p_large, b_large), nil)
+	defer _ = os.remove(p_large)
+
+	testing.expect_value(t, os.symlink(p_small, p_link_file), nil)
+	defer _ = os.remove(p_link_file)
+	testing.expect_value(t, os.symlink(sub_dir, p_link_dir), nil)
+	defer _ = os.remove(p_link_dir)
+	testing.expect_value(t, os.symlink(p_missing, p_link_broken), nil)
+	defer _ = os.remove(p_link_broken)
+
+	hooks := os_fs_hooks()
+
+	// On Linux, direct syscalls must never touch context.allocator or temp allocator.
+	when ODIN_OS == .Linux {
+		saved_alloc := context.allocator
+		saved_temp := context.temp_allocator
+		context.allocator = runtime.panic_allocator()
+		context.temp_allocator = runtime.panic_allocator()
+		defer {
+			context.allocator = saved_alloc
+			context.temp_allocator = saved_temp
+		}
+	}
+
+	// Existence checks: regular file, directory, symlinks, broken symlink, nonexistent, invalid paths.
+	testing.expect(t, hooks.file_exists(nil, p_small))
+	testing.expect(t, !hooks.dir_exists(nil, p_small))
+
+	testing.expect(t, !hooks.file_exists(nil, sub_dir))
+	testing.expect(t, hooks.dir_exists(nil, sub_dir))
+
+	testing.expect(t, hooks.file_exists(nil, p_link_file))
+	testing.expect(t, !hooks.dir_exists(nil, p_link_file))
+
+	testing.expect(t, !hooks.file_exists(nil, p_link_dir))
+	testing.expect(t, hooks.dir_exists(nil, p_link_dir))
+
+	testing.expect(t, !hooks.file_exists(nil, p_link_broken))
+	testing.expect(t, !hooks.dir_exists(nil, p_link_broken))
+
+	testing.expect(t, !hooks.file_exists(nil, p_missing))
+	testing.expect(t, !hooks.dir_exists(nil, p_missing))
+
+	testing.expect(t, !hooks.file_exists(nil, ""))
+	testing.expect(t, !hooks.dir_exists(nil, ""))
+	testing.expect(t, !hooks.file_exists(nil, "bad\x00path"))
+	testing.expect(t, !hooks.dir_exists(nil, "bad\x00path"))
+
+	// File reads: 0 B, 500 B (< 8 KiB), 8192 B (exact), 8193 B (+1), 24000 B (large), symlink.
+	s_empty, ok_empty := hooks.read_file(nil, p_empty, &a)
+	testing.expect(t, ok_empty)
+	testing.expect_value(t, len(s_empty), 0)
+
+	s_small, ok_small := hooks.read_file(nil, p_small, &a)
+	testing.expect(t, ok_small)
+	testing.expect_value(t, s_small, string(b_small))
+
+	s_exact, ok_exact := hooks.read_file(nil, p_exact, &a)
+	testing.expect(t, ok_exact)
+	testing.expect_value(t, len(s_exact), 8192)
+	testing.expect_value(t, s_exact, string(b_exact))
+
+	s_plus1, ok_plus1 := hooks.read_file(nil, p_plus1, &a)
+	testing.expect(t, ok_plus1)
+	testing.expect_value(t, len(s_plus1), 8193)
+	testing.expect_value(t, s_plus1, string(b_plus1))
+
+	s_large, ok_large := hooks.read_file(nil, p_large, &a)
+	testing.expect(t, ok_large)
+	testing.expect_value(t, len(s_large), 24000)
+	testing.expect_value(t, s_large, string(b_large))
+
+	s_link, ok_link := hooks.read_file(nil, p_link_file, &a)
+	testing.expect(t, ok_link)
+	testing.expect_value(t, s_link, string(b_small))
+
+	// Negative read cases: directory, symlink to directory, broken symlink, nonexistent, empty, NUL.
+	_, ok_dir := hooks.read_file(nil, sub_dir, &a)
+	testing.expect(t, !ok_dir)
+
+	_, ok_ldir := hooks.read_file(nil, p_link_dir, &a)
+	testing.expect(t, !ok_ldir)
+
+	_, ok_lbrk := hooks.read_file(nil, p_link_broken, &a)
+	testing.expect(t, !ok_lbrk)
+
+	_, ok_miss := hooks.read_file(nil, p_missing, &a)
+	testing.expect(t, !ok_miss)
+
+	_, ok_empty_path := hooks.read_file(nil, "", &a)
+	testing.expect(t, !ok_empty_path)
+
+	_, ok_nul := hooks.read_file(nil, "bad\x00path", &a)
+	testing.expect(t, !ok_nul)
 }

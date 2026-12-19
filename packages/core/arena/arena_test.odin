@@ -594,3 +594,42 @@ when ASAN_ENABLED {
 		testing.expect_value(t, p3^, u64(0x9999))
 	}
 }
+
+@(test)
+test_advise_huge_pages_lifecycle :: proc(t: ^testing.T) {
+	a: Arena
+	testing.expect_value(t, init(&a, Arena_Options{
+		mode              = .Growing_VM,
+		reserve_size      = 8 * mem.Megabyte,
+		commit_size       = 2 * mem.Megabyte,
+		advise_huge_pages = true,
+	}), nil)
+	defer destroy(&a)
+
+	// Fresh Growing_VM block commits only 1 page until first allocation.
+	testing.expect(t, !a.curr_block.huge_advised, "unused growing block should not advise huge pages prematurely")
+
+	// First allocation triggers 2 MiB commit and Linux THP madvise (no-op under ASan / non-Linux).
+	buf, err := alloc_slice(&a, u8, 4096)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, len(buf), 4096)
+	for i in 0 ..< len(buf) {
+		buf[i] = u8(i & 0xFF)
+	}
+	when ODIN_OS == .Linux && !ASAN_ENABLED {
+		testing.expect(t, a.curr_block.huge_advised, "block crossing 2 MiB commit should be hugepage-advised on Linux")
+	}
+
+	// Temp rollback and reset remain clean and zero-initialized.
+	tmp := temp_begin(&a)
+	big, err2 := alloc_slice(&a, u64, 1024)
+	testing.expect_value(t, err2, nil)
+	big[0] = 0xDEAD_BEEF
+	temp_end(tmp)
+
+	reset(&a)
+	testing.expect_value(t, total_used(&a), uint(0))
+	again, err3 := alloc_slice(&a, u64, 64)
+	testing.expect_value(t, err3, nil)
+	testing.expect_value(t, again[0], u64(0))
+}

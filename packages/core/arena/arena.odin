@@ -21,22 +21,24 @@ Arena_Mode :: enum u8 {
 
 // Zero value `{}` selects `.Static_VM` with `DEFAULT_*` sizes and trim thresholds.
 Arena_Options :: struct {
-	mode:           Arena_Mode,
-	reserve_size:   uint,
-	commit_size:    uint,
-	trim_threshold: uint,
-	trim_keep:      uint,
+	mode:              Arena_Mode,
+	reserve_size:      uint,
+	commit_size:       uint,
+	trim_threshold:    uint,
+	trim_keep:         uint,
+	advise_huge_pages: bool, // Linux THP opt-in (MADV_HUGEPAGE) once a block commits >= 2 MiB; ignored under ASan
 }
 
 // Virtual-memory block header placed at the base of each OS reservation.
 Block :: struct {
-	prev:      ^Block,
-	base:      [^]byte,
-	used:      uint,
-	committed: uint,
-	reserved:  uint,
-	raw_size:  uint,
-	raw_comm:  uint,
+	prev:         ^Block,
+	base:         [^]byte,
+	used:         uint,
+	committed:    uint,
+	reserved:     uint,
+	raw_size:     uint,
+	raw_comm:     uint,
+	huge_advised: bool,
 }
 
 // Single-threaded virtual-memory bump arena with hot `cur`/`end` pointers in the first 16 bytes.
@@ -51,6 +53,7 @@ Arena :: struct {
 	trim_keep:           uint,
 	temp_count:          uint,
 	mode:                Arena_Mode,
+	advise_huge_pages:   bool,
 }
 
 Temp :: struct {
@@ -64,6 +67,7 @@ Temp :: struct {
 init :: proc(a: ^Arena, opts: Arena_Options = {}) -> virtual.Allocator_Error {
 	a^ = {}
 	a.mode = opts.mode
+	a.advise_huge_pages = opts.advise_huge_pages
 	a.trim_threshold = opts.trim_threshold if opts.trim_threshold > 0 else DEFAULT_TRIM_THRESHOLD
 	trim_keep := opts.trim_keep if opts.trim_keep > 0 else DEFAULT_TRIM_KEEP
 	a.trim_keep = min(trim_keep, a.trim_threshold)
@@ -77,14 +81,14 @@ init :: proc(a: ^Arena, opts: Arena_Options = {}) -> virtual.Allocator_Error {
 		commit_size = min(commit_size, reserve_size)
 		a.min_block_size = reserve_size
 		a.default_commit_size = commit_size
-		block, err = _block_alloc(commit_size, reserve_size)
+		block, err = _block_alloc(commit_size, reserve_size, 0, a.advise_huge_pages)
 	case .Growing_VM:
 		min_block := opts.reserve_size if opts.reserve_size > 0 else DEFAULT_GROWING_MIN_BLOCK
 		a.min_block_size = min_block
 		if opts.commit_size > 0 {
 			a.default_commit_size = min(opts.commit_size, min_block)
 		}
-		block, err = _block_alloc(0, min_block)
+		block, err = _block_alloc(0, min_block, 0, a.advise_huge_pages)
 	}
 	if err != nil {
 		a^ = {}
@@ -537,7 +541,7 @@ _alloc_slow :: #force_no_inline proc "contextless" (
 		aligned_off, ov1 := intrinsics.overflow_add(live_used, pad)
 		new_used, ov2 := intrinsics.overflow_add(aligned_off, bumped_size)
 		if !ov1 && !ov2 && new_used <= block.reserved {
-			_commit_block_to(block, new_used, a.default_commit_size) or_return
+			_commit_block_to(block, new_used, a.default_commit_size, a.advise_huge_pages) or_return
 			a.cur = uintptr(block.base) + uintptr(new_used)
 			a.end = uintptr(block.base) + uintptr(block.committed)
 			return &block.base[aligned_off], nil
@@ -550,7 +554,7 @@ _alloc_slow :: #force_no_inline proc "contextless" (
 			reserve_sz := a.min_block_size if a.min_block_size > 0 else DEFAULT_STATIC_RESERVE
 			commit_sz := a.default_commit_size if a.default_commit_size > 0 else DEFAULT_STATIC_COMMIT
 			commit_sz = min(commit_sz, reserve_sz)
-			block := _block_alloc(commit_sz, reserve_sz, eff_align) or_return
+			block := _block_alloc(commit_sz, reserve_sz, eff_align, a.advise_huge_pages) or_return
 			a.curr_block = block
 			a.cur = uintptr(block.base)
 			a.end = uintptr(block.base) + uintptr(block.committed)
@@ -573,7 +577,7 @@ _alloc_slow :: #force_no_inline proc "contextless" (
 	needed_commit := max(bumped_size, def_commit)
 	needed_reserve := max(needed_commit, min_block)
 
-	new_block := _block_alloc(needed_commit, needed_reserve, eff_align) or_return
+	new_block := _block_alloc(needed_commit, needed_reserve, eff_align, a.advise_huge_pages) or_return
 	new_block.prev = a.curr_block
 	a.curr_block = new_block
 
@@ -583,7 +587,7 @@ _alloc_slow :: #force_no_inline proc "contextless" (
 		return nil, .Out_Of_Memory
 	}
 	if new_used > new_block.committed {
-		_commit_block_to(new_block, new_used, def_commit) or_return
+		_commit_block_to(new_block, new_used, def_commit, a.advise_huge_pages) or_return
 	}
 	a.cur = uintptr(new_block.base) + uintptr(new_used)
 	a.end = uintptr(new_block.base) + uintptr(new_block.committed)
@@ -594,6 +598,7 @@ _alloc_slow :: #force_no_inline proc "contextless" (
 _block_alloc :: proc "contextless" (
 	committed, reserved: uint,
 	alignment: uint = 0,
+	advise_huge_pages: bool = false,
 ) -> (
 	block: ^Block,
 	err: virtual.Allocator_Error,
@@ -626,6 +631,10 @@ _block_alloc :: proc "contextless" (
 	block.reserved = raw_reserved - base_offset
 	block.raw_size = raw_reserved
 	block.raw_comm = raw_committed
+	block.huge_advised = false
+	if advise_huge_pages {
+		_advise_block_huge_pages(block)
+	}
 	return block, nil
 }
 
@@ -634,6 +643,7 @@ _commit_block_to :: proc "contextless" (
 	block: ^Block,
 	min_payload_committed: uint,
 	default_commit_size: uint,
+	advise_huge_pages: bool = false,
 ) -> virtual.Allocator_Error {
 	if min_payload_committed <= block.committed {
 		return nil
@@ -654,6 +664,9 @@ _commit_block_to :: proc "contextless" (
 	virtual.commit(rawptr(uintptr(block) + uintptr(block.raw_comm)), target_raw - block.raw_comm) or_return
 	block.raw_comm = target_raw
 	block.committed = target_raw - base_offset
+	if advise_huge_pages {
+		_advise_block_huge_pages(block)
+	}
 	return nil
 }
 
@@ -814,7 +827,7 @@ _resize :: #force_no_inline proc(
 						when ASAN_ENABLED {
 							prev_committed := block.committed
 						}
-						_commit_block_to(block, new_cur_off, a.default_commit_size) or_return
+						_commit_block_to(block, new_cur_off, a.default_commit_size, a.advise_huge_pages) or_return
 						a.end = uintptr(block.base) + uintptr(block.committed)
 						when ASAN_ENABLED {
 							if block.committed > prev_committed {

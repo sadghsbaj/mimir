@@ -80,7 +80,7 @@ FS_Hooks :: struct {
 	realpath:    proc(user_data: rawptr, path: string, a: ^arena.Arena) -> (string, bool),
 }
 
-// Return default OS-backed FS_Hooks using core:os.
+// Return default OS-backed FS_Hooks (direct Linux syscalls on Linux, core:os elsewhere).
 @(require_results)
 os_fs_hooks :: proc "contextless" () -> FS_Hooks {
 	return FS_Hooks{
@@ -90,34 +90,6 @@ os_fs_hooks :: proc "contextless" () -> FS_Hooks {
 		read_file   = _os_read_file,
 		realpath    = _os_realpath,
 	}
-}
-
-@(private = "file")
-_os_file_exists :: proc(_: rawptr, path: string) -> bool {
-	if len(path) == 0 {
-		return false
-	}
-	return os.is_file(path)
-}
-
-@(private = "file")
-_os_dir_exists :: proc(_: rawptr, path: string) -> bool {
-	if len(path) == 0 {
-		return false
-	}
-	return os.is_directory(path)
-}
-
-@(private = "file")
-_os_read_file :: proc(_: rawptr, path: string, a: ^arena.Arena) -> (string, bool) {
-	if len(path) == 0 || a == nil {
-		return "", false
-	}
-	data, err := os.read_entire_file(path, arena.allocator(a))
-	if err != nil {
-		return "", false
-	}
-	return string(data), true
 }
 
 @(private = "file")

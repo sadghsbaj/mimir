@@ -629,10 +629,17 @@ _load_files_internal :: proc(
 	}
 	p.allocator = allocator
 
-	if a_err := arena.init(&p.arena, arena.Arena_Options{
+	use_huge_pages := len(root_paths) >= 32
+	prog_arena_opts := arena.Arena_Options{
 		mode         = .Growing_VM,
 		reserve_size = 4 * mem.Megabyte,
-	}); a_err != nil {
+	}
+	if use_huge_pages {
+		prog_arena_opts.reserve_size = 16 * mem.Megabyte
+		prog_arena_opts.commit_size = 2 * mem.Megabyte
+		prog_arena_opts.advise_huge_pages = true
+	}
+	if a_err := arena.init(&p.arena, prog_arena_opts); a_err != nil {
 		free(p, allocator)
 		return nil, false
 	}
@@ -643,7 +650,15 @@ _load_files_internal :: proc(
 		return nil, false
 	}
 
-	if b_err := binder.program_binder_init(&p.pb, &p.diags, allocator); b_err != nil {
+	binder_opts: binder.Program_Binder_Options
+	if use_huge_pages {
+		binder_opts = binder.Program_Binder_Options{
+			reserve_size      = 32 * mem.Megabyte,
+			commit_size       = 2 * mem.Megabyte,
+			advise_huge_pages = true,
+		}
+	}
+	if b_err := binder.program_binder_init(&p.pb, &p.diags, allocator, binder_opts); b_err != nil {
 		diag.bag_destroy(&p.diags)
 		arena.destroy(&p.arena)
 		free(p, allocator)
@@ -673,8 +688,9 @@ _load_files_internal :: proc(
 	}
 
 	// Resolve filesystem hooks (default to OS disk hooks).
+	using_os_fs := cfg.fs.file_exists == nil && cfg.fs.read_file == nil
 	fs := cfg.fs
-	if fs.file_exists == nil && fs.read_file == nil {
+	if using_os_fs {
 		fs = resolver.os_fs_hooks()
 	}
 
@@ -690,9 +706,23 @@ _load_files_internal :: proc(
 		base_dir = "."
 	}
 
+	// Snapshot-scoped positive path/dir cache for OS FS resolution (single-threaded resolver only).
+	// Populated strictly from confirmed existing files/dirs during this load pass.
+	snap_cache: _Snapshot_FS_Cache
+	has_snap_cache := false
+	if using_os_fs {
+		if _snapshot_cache_init(&snap_cache, fs, &p.arena, max(32, len(root_paths) * 2), allocator) == .None {
+			has_snap_cache = true
+		}
+	}
+	defer if has_snap_cache {
+		_snapshot_cache_destroy(&snap_cache)
+	}
+
+	resolve_fs := _snapshot_fs_hooks(&snap_cache) if has_snap_cache else fs
 	resolve_opts := resolve_options_from_tsconfig(&p.options, base_dir, nil, arena.allocator(&p.arena))
 	res: resolver.Resolver
-	resolver.resolver_init(&res, &p.arena, fs, resolve_opts)
+	resolver.resolver_init(&res, &p.arena, resolve_fs, resolve_opts)
 	defer resolver.resolver_destroy(&res)
 
 	// --- Phase A: Discover & Parse User / Imported / Type_Def Files (Deterministic BFS) ---
@@ -854,10 +884,16 @@ _load_files_internal :: proc(
 				}
 				for len(p.parse_arenas) < w_count {
 					pa: arena.Arena
-					if arena.init(&pa, arena.Arena_Options{
+					pa_opts := arena.Arena_Options{
 						mode         = .Growing_VM,
 						reserve_size = 2 * mem.Megabyte,
-					}) != nil {
+					}
+					if use_huge_pages || wave_len >= 32 {
+						pa_opts.reserve_size = 16 * mem.Megabyte
+						pa_opts.commit_size = 2 * mem.Megabyte
+						pa_opts.advise_huge_pages = true
+					}
+					if arena.init(&pa, pa_opts) != nil {
 						break
 					}
 					_, _ = append(&p.parse_arenas, pa)
@@ -893,6 +929,13 @@ _load_files_internal :: proc(
 							_ = diag.bag_merge_cloned(&p.diags, &slots[wi].diags)
 						}
 						diag.bag_destroy(&slots[wi].diags)
+					}
+					if has_snap_cache {
+						for k in wave_start ..< wave_end {
+							if pending_files[k].read_ok {
+								_snapshot_cache_record_file(&snap_cache, pending_files[k].path)
+							}
+						}
 					}
 				}
 			}
@@ -996,6 +1039,9 @@ _load_files_internal :: proc(
 				pending_files[idx].read_ok = true
 				pending_files[idx].sf = sf_ptr
 				pending_files[idx].is_declaration_file = source.descriptor_is_dts(desc)
+				if has_snap_cache {
+					_snapshot_cache_record_file(&snap_cache, cur_path)
+				}
 
 				// JSON modules are tracked in the file table without JS/TS parsing.
 				if is_json {
@@ -1270,6 +1316,29 @@ _load_files_internal :: proc(
 	defer libs.lib_set_destroy(&lib_set, allocator)
 
 	// --- Phase C: Bind Libs First, Then User Files, Wire Edges, and Link ---
+
+	// Pre-reserve Program_Binder tables from exact parsed file/node/edge totals to avoid realloc churn.
+	total_bind_files := 0
+	total_bind_nodes := 0
+	total_bind_edges := 0
+	for unit in lib_set.units {
+		if unit != nil {
+			total_bind_files += 1
+			if unit.program != nil {
+				total_bind_nodes += int(unit.program.node_count)
+			}
+		}
+	}
+	for &pf in pending_files {
+		if pf.read_ok {
+			total_bind_files += 1
+			if pf.prog != nil {
+				total_bind_nodes += int(pf.prog.node_count)
+			}
+			total_bind_edges += len(pf.edges)
+		}
+	}
+	_ = binder.program_binder_reserve(&p.pb, total_bind_files, total_bind_nodes, total_bind_edges)
 
 	// 1. Bind lib files in deterministic topological order.
 	for unit in lib_set.units {
@@ -1707,6 +1776,155 @@ _mem_vfs_lib_reader :: proc(path: string, alloc: mem.Allocator, ud: rawptr) -> (
 }
 
 // =============================================================================
+// Internal Snapshot-Scoped Positive Path Cache (OS FS Only)
+// =============================================================================
+
+@(private = "file")
+_Snapshot_FS_Cache :: struct {
+	base_fs:     resolver.FS_Hooks,
+	arena:       ^arena.Arena,
+	known_files: map[string]struct{},
+	known_dirs:  map[string]struct{},
+}
+
+@(private = "file", require_results)
+_snapshot_cache_init :: proc(
+	sc: ^_Snapshot_FS_Cache,
+	base_fs: resolver.FS_Hooks,
+	a: ^arena.Arena,
+	expected_files: int,
+	allocator: mem.Allocator,
+) -> mem.Allocator_Error {
+	sc^ = {}
+	fmap, f_err := make(map[string]struct{}, max(32, expected_files), allocator)
+	if f_err != .None {
+		return f_err
+	}
+	dmap, d_err := make(map[string]struct{}, max(32, expected_files / 2), allocator)
+	if d_err != .None {
+		delete(fmap)
+		return d_err
+	}
+	sc.base_fs = base_fs
+	sc.arena = a
+	sc.known_files = fmap
+	sc.known_dirs = dmap
+	return .None
+}
+
+@(private = "file")
+_snapshot_cache_destroy :: proc(sc: ^_Snapshot_FS_Cache) {
+	if sc == nil {
+		return
+	}
+	delete(sc.known_files)
+	delete(sc.known_dirs)
+	sc^ = {}
+}
+
+@(private = "file")
+_snapshot_cache_record_dir :: proc(sc: ^_Snapshot_FS_Cache, owned_dir: string) {
+	dir := owned_dir
+	for len(dir) > 0 {
+		if _, seen := sc.known_dirs[dir]; seen {
+			break
+		}
+		sc.known_dirs[dir] = {}
+		parent := resolver.dirname(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+}
+
+@(private = "file")
+_snapshot_cache_record_file :: proc(sc: ^_Snapshot_FS_Cache, owned_path: string) {
+	if len(owned_path) == 0 {
+		return
+	}
+	sc.known_files[owned_path] = {}
+	_snapshot_cache_record_dir(sc, resolver.dirname(owned_path))
+}
+
+@(private = "file", require_results)
+_snapshot_fs_hooks :: proc "contextless" (sc: ^_Snapshot_FS_Cache) -> resolver.FS_Hooks {
+	return resolver.FS_Hooks{
+		user_data   = sc,
+		file_exists = _snapshot_file_exists,
+		dir_exists  = _snapshot_dir_exists,
+		read_file   = _snapshot_read_file,
+		realpath    = _snapshot_realpath,
+	}
+}
+
+@(private = "file")
+_snapshot_file_exists :: proc(ud: rawptr, path: string) -> bool {
+	sc := (^_Snapshot_FS_Cache)(ud)
+	if sc == nil || len(path) == 0 {
+		return false
+	}
+	if _, ok := sc.known_files[path]; ok {
+		return true
+	}
+	if _, is_dir := sc.known_dirs[path]; is_dir {
+		return false
+	}
+	if sc.base_fs.file_exists == nil {
+		return false
+	}
+	if sc.base_fs.file_exists(sc.base_fs.user_data, path) {
+		if owned, err := arena.alloc_string(sc.arena, path); err == nil {
+			_snapshot_cache_record_file(sc, owned)
+		}
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+_snapshot_dir_exists :: proc(ud: rawptr, path: string) -> bool {
+	sc := (^_Snapshot_FS_Cache)(ud)
+	if sc == nil || len(path) == 0 {
+		return false
+	}
+	if _, ok := sc.known_dirs[path]; ok {
+		return true
+	}
+	if _, is_file := sc.known_files[path]; is_file {
+		return false
+	}
+	if sc.base_fs.dir_exists == nil {
+		return false
+	}
+	if sc.base_fs.dir_exists(sc.base_fs.user_data, path) {
+		if owned, err := arena.alloc_string(sc.arena, path); err == nil {
+			_snapshot_cache_record_dir(sc, owned)
+		}
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+_snapshot_read_file :: proc(ud: rawptr, path: string, a: ^arena.Arena) -> (string, bool) {
+	sc := (^_Snapshot_FS_Cache)(ud)
+	if sc == nil || sc.base_fs.read_file == nil {
+		return "", false
+	}
+	return sc.base_fs.read_file(sc.base_fs.user_data, path, a)
+}
+
+@(private = "file")
+_snapshot_realpath :: proc(ud: rawptr, path: string, a: ^arena.Arena) -> (string, bool) {
+	sc := (^_Snapshot_FS_Cache)(ud)
+	if sc == nil || sc.base_fs.realpath == nil {
+		return "", false
+	}
+	return sc.base_fs.realpath(sc.base_fs.user_data, path, a)
+}
+
+// =============================================================================
 // Internal tsconfig Bridge & Disk Directory Discovery
 // =============================================================================
 
@@ -1726,8 +1944,8 @@ _fs_hooks_as_file_reader :: proc(path: string, alloc: mem.Allocator, ud: rawptr)
 	return ad.fs.read_file(ad.fs.user_data, path, ad.a)
 }
 
-@(private = "file")
-_walk_tsconfig_dir :: proc(
+@(private = "package")
+_walk_tsconfig_dir_portable :: proc(
 	a: ^arena.Arena,
 	cfg: ^tsconfig.Tsconfig,
 	abs_dir: string,
@@ -1768,7 +1986,7 @@ _walk_tsconfig_dir :: proc(
 			if !cfg.has_exclude && tsconfig.is_default_excluded(name) {
 				continue
 			}
-			_walk_tsconfig_dir(a, cfg, child_abs, child_rel, out, scratch_alloc)
+			_walk_tsconfig_dir_portable(a, cfg, child_abs, child_rel, out, scratch_alloc)
 		} else if fi.type == .Regular || fi.type == .Symlink {
 			if tsconfig.tsconfig_matches_file(cfg, child_rel) {
 				_, _ = append(out, child_abs)
@@ -1857,7 +2075,7 @@ _norm_owned :: proc(a: ^arena.Arena, path: string) -> string {
 	return cloned
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _join_norm_arena :: proc(a: ^arena.Arena, base, rel: string) -> string {
 	joined := resolver.join_path(a, base, rel)
 	cloned, err := arena.alloc_string(a, joined)

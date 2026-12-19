@@ -2,6 +2,8 @@ package tsconfig
 
 import "base:runtime"
 import "core:mem"
+import "core:os"
+import "core:strings"
 import "core:testing"
 import "mimir:arena"
 import "mimir:diag"
@@ -647,4 +649,132 @@ test_zero_implicit_allocator_usage :: proc(t: ^testing.T) {
 	testing.expect_value(t, res.config.options.target, Target.ES2023)
 	testing.expect_value(t, res.config.options.paths[0].targets[0], "/app/src/*")
 	testing.expect(t, tsconfig_matches_file(&res.config, "src/index.ts"))
+}
+
+@(private = "file")
+_make_reader_pattern :: proc(n: int, alloc := context.allocator) -> []u8 {
+	buf := make([]u8, n, alloc)
+	for i in 0 ..< n {
+		buf[i] = u8(32 + ((i * 41 + i / 193) % 95))
+	}
+	return buf
+}
+
+@(test)
+test_default_os_file_reader_boundaries :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a, {reserve_size = 2 * 1024 * 1024, commit_size = 64 * 1024}), nil)
+	defer arena.destroy(&a)
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-tsconfig-io-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer delete(tmp_dir, context.allocator)
+	defer _ = os.remove(tmp_dir)
+
+	p_empty := strings.concatenate({tmp_dir, "/empty.json"}, context.allocator)
+	p_small := strings.concatenate({tmp_dir, "/small.json"}, context.allocator)
+	p_exact := strings.concatenate({tmp_dir, "/exact_8192.txt"}, context.allocator)
+	p_plus1 := strings.concatenate({tmp_dir, "/plus1_8193.txt"}, context.allocator)
+	p_large := strings.concatenate({tmp_dir, "/large_24000.txt"}, context.allocator)
+	p_missing := strings.concatenate({tmp_dir, "/missing.json"}, context.allocator)
+	defer {
+		delete(p_empty, context.allocator)
+		delete(p_small, context.allocator)
+		delete(p_exact, context.allocator)
+		delete(p_plus1, context.allocator)
+		delete(p_large, context.allocator)
+		delete(p_missing, context.allocator)
+	}
+
+	b_small := _make_reader_pattern(500)
+	b_exact := _make_reader_pattern(8192)
+	b_plus1 := _make_reader_pattern(8193)
+	b_large := _make_reader_pattern(24000)
+	defer {
+		delete(b_small, context.allocator)
+		delete(b_exact, context.allocator)
+		delete(b_plus1, context.allocator)
+		delete(b_large, context.allocator)
+	}
+
+	testing.expect_value(t, os.write_entire_file(p_empty, []u8{}), nil)
+	defer _ = os.remove(p_empty)
+	testing.expect_value(t, os.write_entire_file(p_small, b_small), nil)
+	defer _ = os.remove(p_small)
+	testing.expect_value(t, os.write_entire_file(p_exact, b_exact), nil)
+	defer _ = os.remove(p_exact)
+	testing.expect_value(t, os.write_entire_file(p_plus1, b_plus1), nil)
+	defer _ = os.remove(p_plus1)
+	testing.expect_value(t, os.write_entire_file(p_large, b_large), nil)
+	defer _ = os.remove(p_large)
+
+	// 1. Arena-backed reads (and zero implicit context/temp allocator usage on Linux).
+	{
+		when ODIN_OS == .Linux {
+			saved_alloc := context.allocator
+			saved_temp := context.temp_allocator
+			context.allocator = runtime.panic_allocator()
+			context.temp_allocator = runtime.panic_allocator()
+			defer {
+				context.allocator = saved_alloc
+				context.temp_allocator = saved_temp
+			}
+		}
+
+		arena_alloc := arena.allocator(&a)
+
+		s_empty, ok_empty := default_os_file_reader(p_empty, arena_alloc, nil)
+		testing.expect(t, ok_empty)
+		testing.expect_value(t, len(s_empty), 0)
+
+		s_small, ok_small := default_os_file_reader(p_small, arena_alloc, nil)
+		testing.expect(t, ok_small)
+		testing.expect_value(t, s_small, string(b_small))
+
+		s_exact, ok_exact := default_os_file_reader(p_exact, arena_alloc, nil)
+		testing.expect(t, ok_exact)
+		testing.expect_value(t, len(s_exact), 8192)
+		testing.expect_value(t, s_exact, string(b_exact))
+
+		s_plus1, ok_plus1 := default_os_file_reader(p_plus1, arena_alloc, nil)
+		testing.expect(t, ok_plus1)
+		testing.expect_value(t, len(s_plus1), 8193)
+		testing.expect_value(t, s_plus1, string(b_plus1))
+
+		s_large, ok_large := default_os_file_reader(p_large, arena_alloc, nil)
+		testing.expect(t, ok_large)
+		testing.expect_value(t, len(s_large), 24000)
+		testing.expect_value(t, s_large, string(b_large))
+
+		// Directory, missing file, empty path, and embedded NUL must return false.
+		_, ok_dir := default_os_file_reader(tmp_dir, arena_alloc, nil)
+		testing.expect(t, !ok_dir)
+		_, ok_miss := default_os_file_reader(p_missing, arena_alloc, nil)
+		testing.expect(t, !ok_miss)
+		_, ok_blank := default_os_file_reader("", arena_alloc, nil)
+		testing.expect(t, !ok_blank)
+		_, ok_nul := default_os_file_reader("bad\x00path", arena_alloc, nil)
+		testing.expect(t, !ok_nul)
+	}
+
+	// 2. Heap-backed reads (must free cleanly with zero leaks under Tracking_Allocator).
+	{
+		s_small, ok_small := default_os_file_reader(p_small, context.allocator, nil)
+		testing.expect(t, ok_small)
+		testing.expect_value(t, s_small, string(b_small))
+		delete(s_small, context.allocator)
+
+		s_exact, ok_exact := default_os_file_reader(p_exact, context.allocator, nil)
+		testing.expect(t, ok_exact)
+		testing.expect_value(t, s_exact, string(b_exact))
+		delete(s_exact, context.allocator)
+
+		s_large, ok_large := default_os_file_reader(p_large, context.allocator, nil)
+		testing.expect(t, ok_large)
+		testing.expect_value(t, s_large, string(b_large))
+		delete(s_large, context.allocator)
+
+		_, ok_dir := default_os_file_reader(tmp_dir, context.allocator, nil)
+		testing.expect(t, !ok_dir)
+	}
 }

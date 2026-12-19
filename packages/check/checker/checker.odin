@@ -165,10 +165,16 @@ checker_init :: proc(
 	c.diags = diags
 	c.cur_file = binder.FILE_ID_NONE
 
-	if a_err := arena.init(&c.arena, arena.Arena_Options{
+	checker_arena_opts := arena.Arena_Options{
 		mode         = .Growing_VM,
 		reserve_size = 4 * mem.Megabyte,
-	}); a_err != nil {
+	}
+	if len(prog.files) >= 64 {
+		checker_arena_opts.reserve_size = 16 * mem.Megabyte
+		checker_arena_opts.commit_size = 2 * mem.Megabyte
+		checker_arena_opts.advise_huge_pages = true
+	}
+	if a_err := arena.init(&c.arena, checker_arena_opts); a_err != nil {
 		return .Out_Of_Memory
 	}
 
