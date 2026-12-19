@@ -294,7 +294,13 @@ declare function __mimir_svelte_fn_component<
 	E,
 	B extends string,
 >(render: { props: P; exports: E; bindings: B }): __MimirSvelteComponent<P, E, B>;
-declare function __mimir_svelte_ensure_snippet(snippet: __MimirSvelteSnippetReturn | null | undefined): void;
+declare function __mimir_svelte_ensure_snippet(
+	snippet:
+		| __MimirSvelteSnippetReturn
+		| { "{@render ...} must be called with a Snippet": string }
+		| null
+		| undefined,
+): void;
 declare function __mimir_svelte_ensure_array<T>(arr: ArrayLike<T>): T[];
 declare function __mimir_svelte_ensure_array<K, V>(arr: {
 	readonly size: number;
@@ -761,13 +767,21 @@ declare function __mimir_svelte_el(
 // =============================================================================
 
 declare module "svelte" {
-	export type Snippet<Parameters extends unknown[] = []> = __MimirSvelteSnippet<Parameters>;
+	export interface Snippet<Parameters extends unknown[] = []> {
+		(this: void, ...args: Parameters): __MimirSvelteSnippetReturn;
+	}
 
-	export type Component<
+	export interface Component<
 		Props extends Record<string, any> = {},
 		Exports extends Record<string, any> = {},
-		Bindings extends keyof Props | "" = string,
-	> = __MimirSvelteComponent<Props, Exports, Extract<Bindings, string>>;
+		Bindings extends PropertyKey = string,
+	> {
+		(internals: unknown, props: Props): Exports;
+		readonly __props?: Props;
+		readonly __exports?: Exports;
+		readonly __bindings?: Bindings;
+		readonly __checkBinding?: (name: Bindings) => void;
+	}
 
 	export type ComponentProps<Comp extends Component<any, any, any>> =
 		Comp extends Component<infer Props, any, any> ? Props : never;

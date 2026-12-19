@@ -433,8 +433,8 @@ let optionalHeader: Snippet<[string]> | undefined = $state(undefined);
 	render_pos := strings.index(low.ts_text, "__mimir_svelte_ensure_snippet(row(\"early\"))")
 	testing.expect(t, row_decl_pos >= 0 && render_pos >= 0 && row_decl_pos < render_pos, "top-level snippet must be hoisted before render call")
 	testing.expect(t, strings.contains(low.ts_text, "const genericBadge = <T extends string>(val: T): __MimirSvelteSnippetReturn =>"), "generic snippet lowered")
-	testing.expect(t, strings.contains(low.ts_text, "cell: (text: string): __MimirSvelteSnippetReturn =>"), "component snippet child lowered as prop")
-	testing.expect(t, strings.contains(low.ts_text, "children: (): __MimirSvelteSnippetReturn => __mimir_svelte_any()"), "implicit children prop added for non-snippet body")
+	testing.expect(t, strings.contains(low.ts_text, "cell: (text: string) =>"), "component snippet child lowered as prop")
+	testing.expect(t, strings.contains(low.ts_text, "children: () => __mimir_svelte_any()"), "implicit children prop added for non-snippet body")
 
 	_expect_roundtrip(t, &low, src, "item.toUpperCase()", "item.toUpperCase()")
 	_expect_roundtrip(t, &low, src, "optionalHeader?.(\"hi\")", "optionalHeader?.(\"hi\")")
@@ -599,8 +599,8 @@ function tooltip(node: HTMLElement, text?: string) {
 	testing.expect(t, strings.contains(low.ts_text, "inputEl = __mimir_e"), "bind:this on element lowered")
 	testing.expect(t, strings.contains(low.ts_text, "DynComp(__mimir_svelte_internals, {"), "svelte:component lowered")
 	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_el(\"svelte:boundary\""), "svelte:boundary lowered")
-	testing.expect(t, strings.contains(low.ts_text, "failed: (error, reset): __MimirSvelteSnippetReturn =>"), "boundary failed snippet wired")
-	testing.expect(t, strings.contains(low.ts_text, "pending: (): __MimirSvelteSnippetReturn =>"), "boundary pending snippet wired")
+	testing.expect(t, strings.contains(low.ts_text, "failed: (error, reset) =>"), "boundary failed snippet wired")
+	testing.expect(t, strings.contains(low.ts_text, "pending: () =>"), "boundary pending snippet wired")
 
 	_expect_roundtrip(t, &low, src, "e.clientX", "e.clientX")
 	_expect_roundtrip(t, &low, src, "e.key", "e.key")

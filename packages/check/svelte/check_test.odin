@@ -456,3 +456,86 @@ export function fmtItem(it: Item): string { return it.name; }
 	sfd, has_sfd := svelte_file_data(res.prog, meta.file_id)
 	testing.expect(t, has_sfd && sfd != nil && sfd.doc != nil && sfd.sem != nil && len(sfd.span_map.entries) > 0)
 }
+
+@(test)
+test_e2e_node_modules_svelte_ambient_dts_interop :: proc(t: ^testing.T) {
+	// Reproduces real `node_modules/svelte` (Svelte 5.61.1) where package.json `exports["."].types`
+	// points to an ambient `.d.ts` script (`./types/index.d.ts`) declaring `declare module 'svelte' { ... }`
+	// with no top-level `export` statements.
+	pkg_json := `{
+  "name": "svelte",
+  "version": "5.61.1",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": { "types": "./types/index.d.ts" },
+    "./store": { "types": "./types/index.d.ts" }
+  }
+}`
+	svelte_dts := `declare const SnippetReturn: unique symbol;
+declare module 'svelte' {
+	export interface Snippet<Parameters extends unknown[] = []> {
+		(
+			this: void,
+			...args: number extends Parameters['length'] ? never : Parameters
+		): {
+			'{@render ...} must be called with a Snippet': "import type { Snippet } from 'svelte'";
+		} & typeof SnippetReturn;
+	}
+}
+declare module 'svelte/store' {
+	export interface Writable<T> {
+		subscribe(run: (value: T) => void): () => void;
+		set(value: T): void;
+	}
+	export function writable<T>(value: T): Writable<T>;
+}
+`
+	list_svelte := `<script lang="ts" generics="T extends { id: number }">
+	import type { Snippet } from "svelte";
+	interface Props {
+		items: T[];
+		row: Snippet<[item: T]>;
+	}
+	let { items, row }: Props = $props();
+</script>
+{#each items as item (item.id)}
+	{@render row(item)}
+{/each}
+`
+	app_svelte := `<script lang="ts">
+	import type { Snippet } from "svelte";
+	import { writable } from "svelte/store";
+	import List from "./List.svelte";
+
+	interface Props {
+		footer?: Snippet<[count: number]>;
+	}
+	let { footer }: Props = $props();
+	const count = writable(3);
+	const items = [{ id: 1, name: "Ada" }];
+</script>
+<List {items}>
+	{#snippet row(it)}
+		<p>{it.id}: {it.name}</p>
+	{/snippet}
+</List>
+{@render footer?.($count)}
+`
+	files := [?]program.Memory_File{
+		{path = "/ws/node_modules/svelte/package.json", content = pkg_json},
+		{path = "/ws/node_modules/svelte/types/index.d.ts", content = svelte_dts},
+		{path = "/ws/src/List.svelte", content = list_svelte},
+		{path = "/ws/src/App.svelte", content = app_svelte},
+	}
+	roots := [1]string{"/ws/src/App.svelte"}
+
+	res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+	defer svelte_check_result_destroy(&res)
+
+	if !res.ok {
+		for d in res.diags.items {
+			testing.expect(t, false, fmt.tprintf("unexpected diag with node_modules/svelte: code=%v tag=%s expected=%q found=%q", d.code, d.tag, d.expected, d.found))
+		}
+	}
+	testing.expect(t, res.ok && !res.has_errors, "real node_modules/svelte ambient .d.ts script interop must pass with 0 errors")
+}

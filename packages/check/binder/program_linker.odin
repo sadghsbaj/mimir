@@ -994,7 +994,15 @@ _lookup_external_export :: proc(
 		if amb {
 			return SYMBOL_ID_NONE
 		}
-		return sym_id
+		if sym_id != SYMBOL_ID_NONE {
+			return sym_id
+		}
+		// If the resolved file is an ambient `.d.ts` script (no `module_symbol` or `export =`,
+		// e.g. `node_modules/svelte/types/index.d.ts` declaring `declare module 'svelte'`),
+		// fall through to `get_ambient_module(pb, specifier)`.
+		if tf := get_file(pb, target_file_id); tf != nil && (tf.module_symbol != SYMBOL_ID_NONE || tf.export_assignment != SYMBOL_ID_NONE) {
+			return SYMBOL_ID_NONE
+		}
 	}
 	if amb_mod := get_ambient_module(pb, specifier); amb_mod != SYMBOL_ID_NONE {
 		if mod := get_symbol(pb, amb_mod); mod != nil && mod.exports != SYMBOL_TABLE_ID_NONE {
@@ -1015,13 +1023,15 @@ _lookup_external_module_symbol :: proc(
 ) -> Symbol_Id {
 	if target_file_id, has_edge := program_binder_get_module_edge(pb, from_file, specifier); has_edge {
 		tf := get_file(pb, target_file_id)
-		if tf == nil {
-			return SYMBOL_ID_NONE
+		if tf != nil {
+			if prefer_export_assignment && tf.export_assignment != SYMBOL_ID_NONE {
+				return get_canonical_symbol(pb, tf.export_assignment)
+			}
+			if tf.module_symbol != SYMBOL_ID_NONE {
+				return get_canonical_symbol(pb, tf.module_symbol)
+			}
 		}
-		if prefer_export_assignment && tf.export_assignment != SYMBOL_ID_NONE {
-			return get_canonical_symbol(pb, tf.export_assignment)
-		}
-		return get_canonical_symbol(pb, tf.module_symbol)
+		// Ambient `.d.ts` script target: fall through to ambient module declarations.
 	}
 	if amb_mod := get_ambient_module(pb, specifier); amb_mod != SYMBOL_ID_NONE {
 		if prefer_export_assignment {

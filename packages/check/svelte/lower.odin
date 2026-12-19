@@ -1892,12 +1892,12 @@ _lower_snippet_decl :: proc(e: ^_Emitter, sn: ^svelte.Snippet_Block, depth: u32 
 	_emit_str(e, "const ")
 	_emit_verbatim_span(e, sn.name_span)
 	_emit_str(e, " = ")
-	_emit_snippet_arrow(e, sn, depth)
+	_emit_snippet_arrow(e, sn, depth, annotate_return = true)
 	_emit_str(e, ";\n")
 }
 
 @(private = "file")
-_emit_snippet_arrow :: proc(e: ^_Emitter, sn: ^svelte.Snippet_Block, depth: u32) {
+_emit_snippet_arrow :: proc(e: ^_Emitter, sn: ^svelte.Snippet_Block, depth: u32, annotate_return: bool = false) {
 	if sn.type_params != nil && !sp.is_empty(sn.type_params.span) {
 		_emit_verbatim_span(e, sn.type_params.span)
 	}
@@ -1906,7 +1906,11 @@ _emit_snippet_arrow :: proc(e: ^_Emitter, sn: ^svelte.Snippet_Block, depth: u32)
 	} else {
 		_emit_str(e, "()")
 	}
-	_emit_str(e, ": __MimirSvelteSnippetReturn => {\n")
+	if annotate_return {
+		_emit_str(e, ": __MimirSvelteSnippetReturn => {\n")
+	} else {
+		_emit_str(e, " => {\n")
+	}
 
 	if _nodes_need_async(sn.body, false, depth + 1) {
 		sid := _next_tmp(e)
@@ -2065,7 +2069,7 @@ _lower_component :: proc(
 			_emit_str(e, ", ")
 		}
 		first_prop = false
-		_emit_str(e, "children: (): __MimirSvelteSnippetReturn => __mimir_svelte_any()")
+		_emit_str(e, "children: () => __mimir_svelte_any()")
 	}
 
 	_emit_byte(e, '}')

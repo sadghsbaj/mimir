@@ -1103,6 +1103,11 @@ _check_import_declaration :: proc(c: ^Checker, file_id: binder.File_Id, imp: ^as
 	}
 	spec := string(imp.source.value)
 	target_file, has_edge := binder.program_binder_get_module_edge(c.pb, file_id, spec)
+	if has_edge {
+		if tf := binder.get_file(c.pb, target_file); tf != nil && tf.module_symbol == binder.SYMBOL_ID_NONE && tf.export_assignment == binder.SYMBOL_ID_NONE {
+			has_edge = false
+		}
+	}
 	amb_mod := binder.get_ambient_module(c.pb, spec) if !has_edge else binder.SYMBOL_ID_NONE
 	if !has_edge && amb_mod == binder.SYMBOL_ID_NONE && c.prog != nil {
 		if _, matched_sym, ok := program.program_match_ambient_module(c.prog, spec); ok {
@@ -1170,6 +1175,11 @@ _check_export_from_declaration :: proc(c: ^Checker, file_id: binder.File_Id, exp
 	}
 	spec := string(exp.source.value)
 	target_file, has_edge := binder.program_binder_get_module_edge(c.pb, file_id, spec)
+	if has_edge {
+		if tf := binder.get_file(c.pb, target_file); tf != nil && tf.module_symbol == binder.SYMBOL_ID_NONE && tf.export_assignment == binder.SYMBOL_ID_NONE {
+			has_edge = false
+		}
+	}
 	amb_mod := binder.get_ambient_module(c.pb, spec) if !has_edge else binder.SYMBOL_ID_NONE
 	if !has_edge && amb_mod == binder.SYMBOL_ID_NONE && c.prog != nil {
 		if _, matched_sym, ok := program.program_match_ambient_module(c.prog, spec); ok {
