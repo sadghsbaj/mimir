@@ -984,12 +984,11 @@ _visit_argument :: proc(w: ^_Comment_Walker, frame: ^_Frame, a: ast.Argument) {
 	if frame.cursor == frame.end {
 		return
 	}
-	switch x in a {
-	case ^ast.Spread_Element:
+	if x, is_spread := a.(^ast.Spread_Element); is_spread {
 		if x != nil {
 			_visit_child(w, frame, x)
 		}
-	case ast.Expr:
+	} else if x, ok := ast.argument_as_expr(a); ok {
 		_visit_expr(w, frame, x)
 	}
 }
@@ -999,16 +998,15 @@ _visit_array_elem :: proc(w: ^_Comment_Walker, frame: ^_Frame, e: ast.Array_Elem
 	if frame.cursor == frame.end {
 		return
 	}
-	switch x in e {
-	case ^ast.Spread_Element:
+	if x, is_spread := e.(^ast.Spread_Element); is_spread {
 		if x != nil {
 			_visit_child(w, frame, x)
 		}
-	case ^ast.Elision:
+	} else if x, is_el := e.(^ast.Elision); is_el {
 		if x != nil {
 			_visit_child(w, frame, x)
 		}
-	case ast.Expr:
+	} else if x, ok := ast.array_elem_as_expr(e); ok {
 		_visit_expr(w, frame, x)
 	}
 }
@@ -1588,9 +1586,7 @@ _walk_left_spine_rest :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast
 	case ^ast.Logical_Expr:
 		_visit_expr(w, frame, n.right)
 	case ^ast.Static_Member_Expr:
-		if n.property != nil {
-			_visit_child(w, frame, n.property)
-		}
+		_visit_child(w, frame, &n.property)
 	case ^ast.Computed_Member_Expr:
 		_visit_expr(w, frame, n.expression)
 	case ^ast.Call_Expr:
@@ -1874,7 +1870,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 			_visit_child(w, frame, n.params)
 		}
 		if n.return_type != nil {
-			_visit_child(w, frame, n.return_type)
+			_visit_ts_type(w, frame, n.return_type)
 		}
 		_visit_arrow_body(w, frame, n.body)
 	case ^ast.V8_Intrinsic_Expr:
@@ -1936,7 +1932,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 	case ^ast.Variable_Declarator:
 		_visit_binding_pattern(w, frame, n.binding)
 		if n.type_annotation != nil {
-			_visit_child(w, frame, n.type_annotation)
+			_visit_ts_type(w, frame, n.type_annotation)
 		}
 		_visit_expr(w, frame, n.init)
 	case ^ast.Empty_Stmt, ^ast.Debugger_Stmt:
@@ -2018,7 +2014,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 	case ^ast.Catch_Param:
 		_visit_binding_pattern(w, frame, n.pattern)
 		if n.type_annotation != nil {
-			_visit_child(w, frame, n.type_annotation)
+			_visit_ts_type(w, frame, n.type_annotation)
 		}
 
 	// --- 81..=85: Patterns ---
@@ -2067,7 +2063,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 		}
 		_visit_formal_parameters(w, frame, n.params, n.this_param)
 		if n.return_type != nil {
-			_visit_child(w, frame, n.return_type)
+			_visit_ts_type(w, frame, n.return_type)
 		}
 		if n.body != nil {
 			_visit_child(w, frame, n.body)
@@ -2095,7 +2091,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 		}
 		_visit_binding_pattern(w, frame, n.pattern)
 		if n.type_annotation != nil {
-			_visit_child(w, frame, n.type_annotation)
+			_visit_ts_type(w, frame, n.type_annotation)
 		}
 		_visit_expr(w, frame, n.initializer)
 	case ^ast.Formal_Parameter_Rest:
@@ -2111,7 +2107,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 			_visit_child(w, frame, n.rest)
 		}
 		if n.type_annotation != nil {
-			_visit_child(w, frame, n.type_annotation)
+			_visit_ts_type(w, frame, n.type_annotation)
 		}
 	case ^ast.Function_Body:
 		for d in n.directives {
@@ -2208,7 +2204,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 		}
 		_visit_property_key(w, frame, n.key)
 		if n.type_annotation != nil {
-			_visit_child(w, frame, n.type_annotation)
+			_visit_ts_type(w, frame, n.type_annotation)
 		}
 		_visit_expr(w, frame, n.value)
 	case ^ast.Accessor_Property:
@@ -2222,7 +2218,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 		}
 		_visit_property_key(w, frame, n.key)
 		if n.type_annotation != nil {
-			_visit_child(w, frame, n.type_annotation)
+			_visit_ts_type(w, frame, n.type_annotation)
 		}
 		_visit_expr(w, frame, n.value)
 	case ^ast.Static_Block:
@@ -2414,7 +2410,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 	case ^ast.Ts_Property_Signature:
 		_visit_property_key(w, frame, n.key)
 		if n.type_annotation != nil {
-			_visit_child(w, frame, n.type_annotation)
+			_visit_ts_type(w, frame, n.type_annotation)
 		}
 	case ^ast.Ts_Index_Signature:
 		for p in n.parameters {
@@ -2426,11 +2422,11 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 			}
 		}
 		if n.type_annotation != nil {
-			_visit_child(w, frame, n.type_annotation)
+			_visit_ts_type(w, frame, n.type_annotation)
 		}
 	case ^ast.Ts_Index_Signature_Name:
 		if n.type_annotation != nil {
-			_visit_child(w, frame, n.type_annotation)
+			_visit_ts_type(w, frame, n.type_annotation)
 		}
 	case ^ast.Ts_Call_Signature_Declaration:
 		if n.type_parameters != nil {
@@ -2438,7 +2434,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 		}
 		_visit_formal_parameters(w, frame, n.params, n.this_param)
 		if n.return_type != nil {
-			_visit_child(w, frame, n.return_type)
+			_visit_ts_type(w, frame, n.return_type)
 		}
 	case ^ast.Ts_Method_Signature:
 		_visit_property_key(w, frame, n.key)
@@ -2447,7 +2443,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 		}
 		_visit_formal_parameters(w, frame, n.params, n.this_param)
 		if n.return_type != nil {
-			_visit_child(w, frame, n.return_type)
+			_visit_ts_type(w, frame, n.return_type)
 		}
 	case ^ast.Ts_Construct_Signature_Declaration:
 		if n.type_parameters != nil {
@@ -2457,16 +2453,14 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 			_visit_child(w, frame, n.params)
 		}
 		if n.return_type != nil {
-			_visit_child(w, frame, n.return_type)
+			_visit_ts_type(w, frame, n.return_type)
 		}
 
-	// --- 130..=139: TS Exprs, Params & Annotations ---
+	// --- 130..=138: TS Exprs & Params ---
 	case ^ast.Ts_This_Parameter:
 		if n.type_annotation != nil {
-			_visit_child(w, frame, n.type_annotation)
+			_visit_ts_type(w, frame, n.type_annotation)
 		}
-	case ^ast.Ts_Type_Annotation:
-		_visit_ts_type(w, frame, n.type_annotation)
 	case ^ast.Ts_Type_Parameter_Declaration:
 		for p in n.params {
 			if frame.cursor == frame.end {
@@ -2538,7 +2532,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 			_visit_child(w, frame, n.params)
 		}
 		if n.return_type != nil {
-			_visit_child(w, frame, n.return_type)
+			_visit_ts_type(w, frame, n.return_type)
 		}
 	case ^ast.Ts_Function_Type:
 		if n.type_parameters != nil {
@@ -2546,7 +2540,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 		}
 		_visit_formal_parameters(w, frame, n.params, n.this_param)
 		if n.return_type != nil {
-			_visit_child(w, frame, n.return_type)
+			_visit_ts_type(w, frame, n.return_type)
 		}
 	case ^ast.Ts_Import_Type:
 		if n.source != nil {
@@ -2632,7 +2626,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 	case ^ast.Ts_Type_Predicate:
 		_visit_ts_type_predicate_name(w, frame, n.parameter_name)
 		if n.type_annotation != nil {
-			_visit_child(w, frame, n.type_annotation)
+			_visit_ts_type(w, frame, n.type_annotation)
 		}
 	case ^ast.Ts_Type_Query:
 		_visit_ts_type_query_expr_name(w, frame, n.expr_name)
@@ -2640,7 +2634,11 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 			_visit_child(w, frame, n.type_arguments)
 		}
 	case ^ast.Ts_Type_Reference:
-		_visit_ts_type_name(w, frame, n.type_name)
+		if n.qualified != nil {
+			_visit_child(w, frame, n.qualified)
+		} else {
+			_visit_child(w, frame, &n.ident)
+		}
 		if n.type_arguments != nil {
 			_visit_child(w, frame, n.type_arguments)
 		}

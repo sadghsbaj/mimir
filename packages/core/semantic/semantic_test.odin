@@ -800,18 +800,17 @@ test_semantic_partial_ast_safety :: proc(t: ^testing.T) {
 	inv_stmt, _ := arena.alloc_clone(&a, ast.Invalid_Stmt{id = syntax.Node_Id(2)})
 	inv_bind, _ := arena.alloc_clone(&a, ast.Invalid_Binding{id = syntax.Node_Id(3)})
 	inv_type, _ := arena.alloc_clone(&a, ast.Invalid_Ts_Type{id = syntax.Node_Id(4)})
-	type_ann, _ := arena.alloc_clone(&a, ast.Ts_Type_Annotation{id = syntax.Node_Id(5), type_annotation = inv_type})
 	declarator, _ := arena.alloc_clone(&a, ast.Variable_Declarator{
-		id              = syntax.Node_Id(6),
+		id              = syntax.Node_Id(5),
 		kind            = .Const,
 		binding         = inv_bind,
-		type_annotation = type_ann,
+		type_annotation = inv_type,
 		init            = inv_expr,
 	})
 	decls, _ := arena.alloc_slice(&a, ^ast.Variable_Declarator, 1)
 	decls[0] = declarator
 	var_decl, _ := arena.alloc_clone(&a, ast.Variable_Declaration{
-		id           = syntax.Node_Id(7),
+		id           = syntax.Node_Id(6),
 		kind         = .Const,
 		declarations = decls,
 	})
@@ -820,7 +819,7 @@ test_semantic_partial_ast_safety :: proc(t: ^testing.T) {
 	body[1] = var_decl
 	prog, _ := arena.alloc_clone(&a, ast.Program{
 		id          = syntax.NODE_ID_ROOT,
-		node_count  = 8,
+		node_count  = 7,
 		source_desc = source.descriptor_ts(.Module),
 		body        = body,
 	})
@@ -831,7 +830,7 @@ test_semantic_partial_ast_safety :: proc(t: ^testing.T) {
 	res := analyze(&a, prog, &bag, Semantic_Options{build_nodes = true, build_cfg = true, eval_enums = true})
 	defer destroy(&res.semantic)
 	testing.expect_value(t, scoping_scope_count(&res.semantic.scoping), u32(1))
-	testing.expect_value(t, ast_nodes_len(&res.semantic.nodes), u32(8))
+	testing.expect_value(t, ast_nodes_len(&res.semantic.nodes), u32(7))
 }
 
 @(test)

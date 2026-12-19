@@ -1164,13 +1164,12 @@ _declare_let_expr_bindings :: proc(
 	case ^js_ast.Array_Expr:
 		if e != nil {
 			for elem in e.elements {
-				#partial switch el in elem {
-				case js_ast.Expr:
-					_declare_let_expr_bindings(st, ctx, el, depth + 1)
-				case ^js_ast.Spread_Element:
+				if el, is_spread := elem.(^js_ast.Spread_Element); is_spread {
 					if el != nil {
 						_declare_let_expr_bindings(st, ctx, el.argument, depth + 1)
 					}
+				} else if el, is_expr := js_ast.array_elem_as_expr(elem); is_expr {
+					_declare_let_expr_bindings(st, ctx, el, depth + 1)
 				}
 			}
 		}

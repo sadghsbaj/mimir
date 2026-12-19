@@ -352,12 +352,16 @@ _parse_interface_heritage_expr :: proc(p: ^Parser, start: u32) -> ast.Expr {
 	}
 	for eat(p, .Dot) && !has_fatal_error(p) {
 		if lexer.kind_is_identifier_name(cur_kind(p)) {
-			prop := parse_identifier_name(p)
-			left = alloc_node(p, ast.Static_Member_Expr{
-				span     = span_enclosing(end_span(p, start), ast.expr_span(left), prop.span),
-				object   = left,
-				property = prop,
-			}, .Static_Member_Expr)
+			prop_span, prop_flags, prop_name := parse_identifier_name_parts(p)
+			left = alloc_static_member_expr(
+				p,
+				span_enclosing(end_span(p, start), ast.expr_span(left), prop_span),
+				false,
+				left,
+				prop_span,
+				prop_flags,
+				prop_name,
+			)
 		} else {
 			unexpected(p)
 			break
@@ -1230,7 +1234,7 @@ parse_ts_this_parameter :: proc(p: ^Parser) -> ^ast.Ts_This_Parameter {
 	ann := parse_ts_type_annotation(p)
 	span := enclose_span(end_span(p, start), this_span)
 	if ann != nil {
-		span = enclose_span(span, ann.span)
+		span = enclose_span(span, ast.ts_type_span(ann))
 	}
 	return alloc_node(p, ast.Ts_This_Parameter{
 		span            = span,

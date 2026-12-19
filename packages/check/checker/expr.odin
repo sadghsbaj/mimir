@@ -707,12 +707,10 @@ _check_array_expr :: proc(
 			}
 		}
 
-		switch el in raw_el {
-		case ^ast.Elision:
+		if _, is_el := raw_el.(^ast.Elision); is_el {
 			_, _ = append(&elem_types, ct.TYPE_UNDEFINED)
 			_, _ = append(&elem_flags, ct.Tuple_Elem_Flags{.Required})
-
-		case ^ast.Spread_Element:
+		} else if el, is_spread := raw_el.(^ast.Spread_Element); is_spread {
 			if el == nil {
 				continue
 			}
@@ -739,8 +737,7 @@ _check_array_expr :: proc(
 				_, _ = append(&elem_types, ct.TYPE_ANY)
 				_, _ = append(&elem_flags, ct.Tuple_Elem_Flags{.Rest})
 			}
-
-		case ast.Expr:
+		} else if el, is_expr := ast.array_elem_as_expr(raw_el); is_expr {
 			et := check_expr(c, file_id, el, elem_ctx)
 			if c.in_const_context {
 				et = ct.get_regular_type(&c.store, et)
@@ -894,7 +891,7 @@ _check_static_member :: proc(
 	e: ^ast.Static_Member_Expr,
 	in_chain: bool,
 ) -> ct.Type_Id {
-	if e == nil || e.property == nil {
+	if e == nil {
 		return ct.TYPE_ERROR
 	}
 	obj_t := check_expr(c, file_id, e.object)
@@ -1324,12 +1321,11 @@ _resolve_call_against_signatures :: proc(
 
 @(private = "package")
 _check_argument_expr :: proc(c: ^Checker, file_id: binder.File_Id, arg: ast.Argument, ctx: ct.Type_Id) {
-	switch a in arg {
-	case ^ast.Spread_Element:
+	if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 		if a != nil {
 			_ = check_expr(c, file_id, a.argument)
 		}
-	case ast.Expr:
+	} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 		_ = check_expr(c, file_id, a, ctx)
 	}
 }
@@ -1992,7 +1988,7 @@ _check_assign_ident_ref :: proc(c: ^Checker, file_id: binder.File_Id, ref: ^ast.
 
 @(private = "file", require_results)
 _check_assign_static_member :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Static_Member_Expr) -> ct.Type_Id {
-	if e == nil || e.property == nil {
+	if e == nil {
 		return ct.TYPE_ERROR
 	}
 	obj_t := check_expr(c, file_id, e.object)
@@ -2189,7 +2185,7 @@ _build_and_check_fn_like :: proc(
 	tparams_decl: ^ast.Ts_Type_Parameter_Declaration,
 	this_param: ^ast.Ts_This_Parameter,
 	formal_params: ^ast.Formal_Parameters,
-	return_type_ann: ^ast.Ts_Type_Annotation,
+	return_type_ann: ast.Ts_Type,
 	body_block: ^ast.Function_Body,
 	body_expr: ast.Expr,
 	is_async: bool,
@@ -2297,7 +2293,7 @@ _build_and_check_fn_like :: proc(
 	explicit_ret := get_type_from_type_annotation(c, file_id, return_type_ann)
 	pred: ct.Type_Predicate_Info
 	if return_type_ann != nil {
-		if tp, is_pred := return_type_ann.type_annotation.(^ast.Ts_Type_Predicate); is_pred && tp != nil {
+		if tp, is_pred := return_type_ann.(^ast.Ts_Type_Predicate); is_pred && tp != nil {
 			explicit_ret = ct.TYPE_VOID if tp.asserts else ct.TYPE_BOOLEAN
 			pred.param_index = -1
 			if tp.type_annotation != nil {

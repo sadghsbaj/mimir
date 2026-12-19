@@ -13,9 +13,11 @@ package ast
 #assert(size_of(Node_Comment_Entry) == 32 && align_of(Node_Comment_Entry) == 8)
 #assert(size_of(Comment_Table) == 32 && align_of(Comment_Table) == 8)
 
-// --- All 28 Primary 16B All-Pointer Unions ---
+// --- All 30 Primary 16B All-Pointer Unions ---
 #assert(size_of(Ast_Node) == 16 && align_of(Ast_Node) == 8)
 #assert(size_of(Expr) == 16 && align_of(Expr) == 8)
+#assert(size_of(Argument) == 16 && align_of(Argument) == 8)
+#assert(size_of(Array_Elem) == 16 && align_of(Array_Elem) == 8)
 #assert(size_of(Stmt) == 16 && align_of(Stmt) == 8)
 #assert(size_of(Decl) == 16 && align_of(Decl) == 8)
 #assert(size_of(Module_Decl) == 16 && align_of(Module_Decl) == 8)
@@ -43,10 +45,8 @@ package ast
 #assert(size_of(Ts_Module_Ref) == 16 && align_of(Ts_Module_Ref) == 8)
 #assert(size_of(Jsx_Member_Expression_Object) == 16 && align_of(Jsx_Member_Expression_Object) == 8)
 
-// --- All 11 Wrapper 24B Unions ---
+// --- All 9 Wrapper 24B Unions ---
 #assert(size_of(Property_Key) == 24 && align_of(Property_Key) == 8)
-#assert(size_of(Argument) == 24 && align_of(Argument) == 8)
-#assert(size_of(Array_Elem) == 24 && align_of(Array_Elem) == 8)
 #assert(size_of(For_Init) == 24 && align_of(For_Init) == 8)
 #assert(size_of(For_Left) == 24 && align_of(For_Left) == 8)
 #assert(size_of(Export_Default_Decl_Kind) == 24 && align_of(Export_Default_Decl_Kind) == 8)
@@ -71,9 +71,11 @@ package ast
 #assert(size_of(Numeric_Literal) <= 40)
 #assert(size_of(String_Literal) <= 48)
 #assert(size_of(Binary_Expr) <= 56)
+#assert(size_of(Static_Member_Expr) == 64 && align_of(Static_Member_Expr) == 8)
+#assert(size_of(Ts_Type_Reference) == 64 && align_of(Ts_Type_Reference) == 8)
 #assert(size_of(Call_Expr) <= 72)
-#assert(size_of(Property_Definition) == 80 && offset_of(Property_Definition, decorators) == 16)
-#assert(size_of(Accessor_Property) == 80 && offset_of(Accessor_Property, decorators) == 16)
+#assert(size_of(Property_Definition) == 88 && offset_of(Property_Definition, decorators) == 16)
+#assert(size_of(Accessor_Property) == 88 && offset_of(Accessor_Property, decorators) == 16)
 
 // --- Value-Inlined JSX Sub-Structs & Unions ---
 #assert(size_of(Jsx_Identifier) == 24 && align_of(Jsx_Identifier) == 8)

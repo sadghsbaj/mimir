@@ -191,7 +191,7 @@ test_parse_binding_pattern_prefix :: proc(t: ^testing.T) {
 	_, prop1_has_def := obj.properties[1].value.(^ast.Assignment_Pattern)
 	testing.expect(t, prop1_has_def, "second property has default initializer")
 	testing.expect(t, res.type_ann != nil, "TS type annotation parsed")
-	testing.expect_value(t, res.type_ann.span, sp.from_bounds(28, 33))
+	testing.expect_value(t, ast.ts_type_span(res.type_ann), sp.from_bounds(30, 33))
 	testing.expect_value(t, res.end_offset, u32(33))
 	testing.expect_value(t, res.next_tok.kind, lexer.Token_Kind.Comma)
 	testing.expect_value(t, res.next_tok.start, u32(33))

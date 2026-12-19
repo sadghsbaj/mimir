@@ -11,9 +11,9 @@ import "mimir:str"
 
 // --- Public (package-private) TypeScript Type Entry Points ---
 
-// Parse an optional `: Type` annotation (span starts at `:`). Returns nil in JS mode or if not at `:`.
+// Parse an optional `: Type` annotation. Returns nil in JS mode or if not at `:`.
 @(require_results)
-parse_ts_type_annotation :: #force_inline proc(p: ^Parser) -> ^ast.Ts_Type_Annotation {
+parse_ts_type_annotation :: #force_inline proc(p: ^Parser) -> ast.Ts_Type {
 	if is_ts(p) && at(p, .Colon) {
 		return _parse_ts_type_annotation_slow(p)
 	}
@@ -39,20 +39,14 @@ _LEAF_TS_TYPE_STOP_LUT := [256]bool{
 }
 
 @(private = "file", require_results)
-_parse_ts_type_annotation_slow :: #force_no_inline proc(p: ^Parser) -> ^ast.Ts_Type_Annotation {
-	start := cur_start(p)
+_parse_ts_type_annotation_slow :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
 	bump_any(p) // consume `:`
-	ty := parse_ts_type(p)
-	span := end_span(p, start)
-	if intrinsics.unlikely(has_any_error(p)) {
-		span = enclose_span(span, ast.ts_type_span(ty))
-	}
-	return alloc_ts_type_annotation(p, span, ty)
+	return parse_ts_type(p)
 }
 
 // Parse an optional `: ReturnType` annotation (supporting type predicates `x is T`, `this is T`, `asserts x [is T]`).
 @(require_results)
-parse_ts_return_type_annotation :: #force_inline proc(p: ^Parser) -> ^ast.Ts_Type_Annotation {
+parse_ts_return_type_annotation :: #force_inline proc(p: ^Parser) -> ast.Ts_Type {
 	if is_ts(p) && at(p, .Colon) {
 		return _parse_ts_return_type_annotation_slow(p)
 	}
@@ -60,14 +54,8 @@ parse_ts_return_type_annotation :: #force_inline proc(p: ^Parser) -> ^ast.Ts_Typ
 }
 
 @(private = "file", require_results)
-_parse_ts_return_type_annotation_slow :: #force_no_inline proc(p: ^Parser) -> ^ast.Ts_Type_Annotation {
-	start := cur_start(p)
-	ty := _parse_return_type(p, .Colon)
-	span := end_span(p, start)
-	if intrinsics.unlikely(has_any_error(p)) {
-		span = enclose_span(span, ast.ts_type_span(ty))
-	}
-	return alloc_ts_type_annotation(p, span, ty)
+_parse_ts_return_type_annotation_slow :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
+	return _parse_return_type(p, .Colon)
 }
 
 // Parse any TypeScript type expression (function/constructor type, conditional, union, intersection, operator, postfix, primary).
@@ -87,8 +75,7 @@ parse_ts_type :: proc(p: ^Parser) -> ast.Ts_Type {
 		name := cur_ident_str(p)
 		bump_any(p)
 		if intrinsics.likely(_LEAF_TS_TYPE_STOP_LUT[u8(cur_kind(p))]) {
-			ident := alloc_ident_ref(p, span, name)
-			return alloc_ts_type_reference(p, span, ident, nil)
+			return alloc_ts_type_reference_ident(p, span, span, name, nil)
 		}
 		prev_ctx := ctx_with(p, {}, {.Await, .Yield})
 		defer ctx_restore(p, prev_ctx)
@@ -622,7 +609,7 @@ parse_ts_index_signature :: proc(
 	if len(param_slice) != 1 {
 		_ = error_at(p, diag.DIAG_T_INVALID_TYPE_ANNOTATION, end_span(p, start), "index_signature_one_parameter")
 	} else if param_slice[0] != nil && param_slice[0].type_annotation != nil {
-		#partial switch t in param_slice[0].type_annotation.type_annotation {
+		#partial switch t in param_slice[0].type_annotation {
 		case ^ast.Ts_Literal_Type:
 			if t != nil {
 				_ = error_at(p, diag.DIAG_T_INVALID_TYPE_ANNOTATION, t.span, "index_signature_literal_type")
@@ -649,16 +636,12 @@ parse_ts_index_signature :: proc(
 			"index_signature_missing_type_annotation",
 			expected = ":",
 		)
-		inv_ty := make_invalid_ts_type(p, sp.empty_at(cur_start(p)), diag_idx)
-		type_ann = alloc_node(p, ast.Ts_Type_Annotation{
-			span            = ast.ts_type_span(inv_ty),
-			type_annotation = inv_ty,
-		}, .Ts_Type_Annotation)
+		type_ann = make_invalid_ts_type(p, sp.empty_at(cur_start(p)), diag_idx)
 	}
 
 	parse_type_member_semicolon(p)
 
-	span := enclose_span(end_span(p, start), type_ann.span)
+	span := enclose_span(end_span(p, start), ast.ts_type_span(type_ann))
 	for pr in param_slice {
 		if pr != nil {
 			span = enclose_span(span, pr.span)
@@ -764,14 +747,9 @@ _parse_function_or_constructor_type :: #force_no_inline proc(p: ^Parser) -> ast.
 	this_param, params := parse_formal_parameters_with_this(p, .Signature, false)
 	ctx_restore(p, prev_ctx)
 
-	ret_start := cur_start(p)
-	ret_ty := _parse_return_type(p, .Arrow)
-	ret_ann := alloc_node(p, ast.Ts_Type_Annotation{
-		span            = enclose_span(end_span(p, ret_start), ast.ts_type_span(ret_ty)),
-		type_annotation = ret_ty,
-	}, .Ts_Type_Annotation)
+	ret_ann := _parse_return_type(p, .Arrow)
 
-	span := span_enclosing(end_span(p, start), params.span, ret_ann.span)
+	span := span_enclosing(end_span(p, start), params.span, ast.ts_type_span(ret_ann))
 	if type_params != nil {
 		span = enclose_span(span, type_params.span)
 	}
@@ -2049,14 +2027,22 @@ _is_next_colon_or_question_colon :: proc(p: ^Parser) -> bool {
 _parse_ts_type_from_identifier :: proc(p: ^Parser, ident_span: sp.Span, name: string) -> ast.Ts_Type {
 	start := ident_span.start
 	if intrinsics.likely(_LEAF_TS_TYPE_STOP_LUT[u8(cur_kind(p))]) {
-		return alloc_ts_type_reference(p, ident_span, alloc_ident_ref(p, ident_span, name), nil)
+		return alloc_ts_type_reference_ident(p, ident_span, ident_span, name, nil)
 	}
 	prev := ctx_with(p, {}, {.Disallow_Conditional_Types})
-	ref: ast.Ts_Type_Name = alloc_ident_ref(p, ident_span, name)
+	ty: ast.Ts_Type
 	if at(p, .Dot) {
+		ref: ast.Ts_Type_Name = alloc_ident_ref(p, ident_span, name)
 		ref = parse_ts_qualified_type_name(p, start, ref)
+		ty = _parse_type_reference_with_name(p, start, ref)
+	} else {
+		type_args := _parse_type_arguments_of_type_reference(p)
+		span := enclose_span(end_span(p, start), ident_span)
+		if type_args != nil {
+			span = enclose_span(span, type_args.span)
+		}
+		ty = alloc_ts_type_reference_ident(p, span, ident_span, name, type_args)
 	}
-	ty := _parse_type_reference_with_name(p, start, ref)
 	ty = _parse_postfix_type_rest(p, start, ty)
 	ctx_restore(p, prev)
 	return _parse_ts_type_after_postfix(p, start, ty)
@@ -2098,6 +2084,21 @@ _parse_type_reference :: proc(p: ^Parser) -> ast.Ts_Type {
 		unexpected(p)
 		return make_invalid_ts_type(p, tok_span, last_diag_idx(p))
 	}
+	if lexer.kind_is_identifier_name(cur_kind(p)) {
+		ident_span := lexer.token_span(p.cur_tok)
+		name := cur_ident_str(p)
+		bump_any(p)
+		if at(p, .Dot) {
+			ref := parse_ts_qualified_type_name(p, start, alloc_ident_ref(p, ident_span, name))
+			return _parse_type_reference_with_name(p, start, ref)
+		}
+		type_args := _parse_type_arguments_of_type_reference(p)
+		span := enclose_span(end_span(p, start), ident_span)
+		if type_args != nil {
+			span = enclose_span(span, type_args.span)
+		}
+		return alloc_ts_type_reference_ident(p, span, ident_span, name, type_args)
+	}
 	tn := parse_ts_type_name(p)
 	return _parse_type_reference_with_name(p, start, tn)
 }
@@ -2113,11 +2114,13 @@ _parse_type_reference_with_name :: proc(
 	if type_args != nil {
 		span = enclose_span(span, type_args.span)
 	}
-	return alloc_node(p, ast.Ts_Type_Reference{
-		span           = span,
-		type_name      = tn,
-		type_arguments = type_args,
-	}, .Ts_Type_Reference)
+	if q, ok := tn.(^ast.Ts_Qualified_Name); ok && q != nil {
+		return alloc_ts_type_reference_qualified(p, span, q, type_args)
+	}
+	if id, ok := tn.(^ast.Ident_Ref); ok && id != nil {
+		return alloc_ts_type_reference_ident(p, span, id.span, id.name, type_args)
+	}
+	return alloc_ts_type_reference_ident(p, span, ts_type_name_span(tn), "", type_args)
 }
 
 @(private = "file", require_results)
@@ -2265,16 +2268,12 @@ _parse_type_or_type_predicate :: proc(p: ^Parser) -> ast.Ts_Type {
 	ty := parse_ts_type(p)
 	if pred_name != nil {
 		ty_span := ast.ts_type_span(ty)
-		ann := alloc_node(p, ast.Ts_Type_Annotation{
-			span            = ty_span,
-			type_annotation = ty,
-		}, .Ts_Type_Annotation)
-		span := span_enclosing(end_span(p, start), ts_type_predicate_name_span(pred_name), ann.span)
+		span := span_enclosing(end_span(p, start), ts_type_predicate_name_span(pred_name), ty_span)
 		return alloc_node(p, ast.Ts_Type_Predicate{
 			span            = span,
 			asserts         = false,
 			parameter_name  = pred_name,
-			type_annotation = ann,
+			type_annotation = ty,
 		}, .Ts_Type_Predicate)
 	}
 	return ty
@@ -2328,35 +2327,26 @@ _check_type_predicate_ident :: proc(
 _parse_this_type_predicate :: proc(p: ^Parser, start: u32, this_ty: ^ast.Ts_This_Type) -> ast.Ts_Type {
 	bump_any(p) // consume `is`
 	ty := parse_ts_type(p)
-	ann := alloc_node(p, ast.Ts_Type_Annotation{
-		span            = ast.ts_type_span(ty),
-		type_annotation = ty,
-	}, .Ts_Type_Annotation)
-	span := span_enclosing(end_span(p, start), this_ty.span, ann.span)
+	span := span_enclosing(end_span(p, start), this_ty.span, ast.ts_type_span(ty))
 	return alloc_node(p, ast.Ts_Type_Predicate{
 		span            = span,
 		asserts         = false,
 		parameter_name  = this_ty,
-		type_annotation = ann,
+		type_annotation = ty,
 	}, .Ts_Type_Predicate)
 }
 
 @(private = "file", require_results)
 _parse_asserts_type_predicate :: proc(p: ^Parser, asserts_start: u32) -> ast.Ts_Type {
 	param_name := _parse_type_predicate_name(p)
-	ann: ^ast.Ts_Type_Annotation
+	ann: ast.Ts_Type
 	if at(p, .Is) && !lexer.token_is_on_new_line(p.cur_tok) && !lexer.token_is_escaped(p.cur_tok) {
 		bump_any(p) // consume `is`
-		ty_start := cur_start(p)
-		ty := parse_ts_type(p)
-		ann = alloc_node(p, ast.Ts_Type_Annotation{
-			span            = enclose_span(end_span(p, ty_start), ast.ts_type_span(ty)),
-			type_annotation = ty,
-		}, .Ts_Type_Annotation)
+		ann = parse_ts_type(p)
 	}
 	span := enclose_span(end_span(p, asserts_start), ts_type_predicate_name_span(param_name))
 	if ann != nil {
-		span = enclose_span(span, ann.span)
+		span = enclose_span(span, ast.ts_type_span(ann))
 	}
 	return alloc_node(p, ast.Ts_Type_Predicate{
 		span            = span,
@@ -2416,7 +2406,7 @@ _parse_signature_member :: proc(p: ^Parser, start: u32, is_ctor: bool) -> ast.Ts
 		span = enclose_span(span, type_params.span)
 	}
 	if ret_type != nil {
-		span = enclose_span(span, ret_type.span)
+		span = enclose_span(span, ast.ts_type_span(ret_type))
 	}
 	if is_ctor {
 		return alloc_node(p, ast.Ts_Construct_Signature_Declaration{
@@ -2463,7 +2453,7 @@ _parse_getter_setter_signature_member :: proc(
 		}
 	} else if kind == .Set {
 		if ret_type != nil {
-			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, ret_type.span, "setter_return_type_forbidden")
+			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, ast.ts_type_span(ret_type), "setter_return_type_forbidden")
 		}
 		if params.rest != nil {
 			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, params.rest.span, "setter_rest_param_forbidden")
@@ -2480,7 +2470,7 @@ _parse_getter_setter_signature_member :: proc(
 		span = enclose_span(span, this_param.span)
 	}
 	if ret_type != nil {
-		span = enclose_span(span, ret_type.span)
+		span = enclose_span(span, ast.ts_type_span(ret_type))
 	}
 	return alloc_node(p, ast.Ts_Method_Signature{
 		span        = span,
@@ -2522,7 +2512,7 @@ _parse_property_or_method_signature :: proc(
 			span = enclose_span(span, this_param.span)
 		}
 		if ret_type != nil {
-			span = enclose_span(span, ret_type.span)
+			span = enclose_span(span, ast.ts_type_span(ret_type))
 		}
 		return alloc_node(p, ast.Ts_Method_Signature{
 			span            = span,
@@ -2542,7 +2532,7 @@ _parse_property_or_method_signature :: proc(
 
 	span := enclose_span(end_span(p, start), ast.property_key_span(key))
 	if type_ann != nil {
-		span = enclose_span(span, type_ann.span)
+		span = enclose_span(span, ast.ts_type_span(type_ann))
 	}
 	return alloc_node(p, ast.Ts_Property_Signature{
 		span            = span,
@@ -2592,14 +2582,10 @@ _parse_ts_index_signature_name :: proc(p: ^Parser) -> ^ast.Ts_Index_Signature_Na
 	if ann == nil {
 		tok_span := lexer.token_span(p.cur_tok)
 		unexpected(p)
-		inv := make_invalid_ts_type(p, sp.empty_at(tok_span.start), last_diag_idx(p))
-		ann = alloc_node(p, ast.Ts_Type_Annotation{
-			span            = ast.ts_type_span(inv),
-			type_annotation = inv,
-		}, .Ts_Type_Annotation)
+		ann = make_invalid_ts_type(p, sp.empty_at(tok_span.start), last_diag_idx(p))
 	}
 	return alloc_node(p, ast.Ts_Index_Signature_Name{
-		span            = span_enclosing(end_span(p, start), ident.span, ann.span),
+		span            = span_enclosing(end_span(p, start), ident.span, ast.ts_type_span(ann)),
 		name            = ident.name,
 		type_annotation = ann,
 	}, .Ts_Index_Signature_Name)

@@ -894,13 +894,14 @@ test_comments_synthetic_ts_this_param_and_oxc_export_decorators :: proc(t: ^test
 	sf1, _ := source.from_string(sp.SOURCE_ID_FIRST, "this.ts", src1, source.descriptor_ts(.Module))
 
 	fn_name, _ := ast.alloc_node(ast.Binding_Ident{span = sp.from_bounds(9, 10), name = "f"}, alloc)
-	p_ref, _ := ast.alloc_node(ast.Ident_Ref{span = sp.from_bounds(17, 18), name = "P"}, alloc)
-	p_tref, _ := ast.alloc_node(ast.Ts_Type_Reference{span = sp.from_bounds(17, 18), type_name = p_ref}, alloc)
-	p_ann, _ := ast.alloc_node(ast.Ts_Type_Annotation{span = sp.from_bounds(15, 18), type_annotation = p_tref}, alloc)
+	p_tref, _ := ast.alloc_node(ast.Ts_Type_Reference{
+		span  = sp.from_bounds(17, 18),
+		ident = ast.Ident_Ref{span = sp.from_bounds(17, 18), name = "P"},
+	}, alloc)
 	this_p, _ := ast.alloc_node(ast.Ts_This_Parameter{
 		span            = sp.from_bounds(11, 18),
 		this_span       = sp.from_bounds(11, 15),
-		type_annotation = p_ann,
+		type_annotation = p_tref,
 	}, alloc)
 
 	a_bind, _ := ast.alloc_node(ast.Binding_Ident{span = sp.from_bounds(26, 27), name = "a"}, alloc)

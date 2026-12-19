@@ -386,7 +386,9 @@ alloc_static_member_expr :: #force_inline proc(
 	span: sp.Span,
 	optional: bool,
 	object: ast.Expr,
-	property: ^ast.Ident_Name,
+	prop_span: sp.Span,
+	prop_flags: ast.Ident_Flags,
+	prop_name: string,
 ) -> ^ast.Static_Member_Expr {
 	node, _ := arena.alloc_uninit(p.a, ast.Static_Member_Expr)
 	if intrinsics.likely(node != nil) {
@@ -395,8 +397,12 @@ alloc_static_member_expr :: #force_inline proc(
 		node.optional = optional
 		node._pad = {}
 		node.object = object
-		node.property = property
-		p.present_kinds += {.Static_Member_Expr}
+		node.property.span = prop_span
+		node.property.id = next_id(p)
+		node.property.flags = prop_flags
+		node.property._pad = {}
+		node.property.name = prop_name
+		p.present_kinds += {.Static_Member_Expr, .Ident_Name}
 		return node
 	}
 	handle_oom(p)
@@ -491,10 +497,11 @@ alloc_jsx_element :: #force_inline proc(
 }
 
 @(require_results)
-alloc_ts_type_reference :: #force_inline proc(
+alloc_ts_type_reference_ident :: #force_inline proc(
 	p: ^Parser,
 	span: sp.Span,
-	type_name: ast.Ts_Type_Name,
+	ident_span: sp.Span,
+	name: string,
 	type_arguments: ^ast.Ts_Type_Parameter_Instantiation,
 ) -> ^ast.Ts_Type_Reference {
 	node, _ := arena.alloc_uninit(p.a, ast.Ts_Type_Reference)
@@ -502,9 +509,13 @@ alloc_ts_type_reference :: #force_inline proc(
 		node.span = span
 		node.id = next_id(p)
 		node._pad = 0
-		node.type_name = type_name
+		node.ident.span = ident_span
+		node.ident.id = next_id(p)
+		node.ident.reference_id = syntax.REFERENCE_ID_NONE
+		node.ident.name = name
+		node.qualified = nil
 		node.type_arguments = type_arguments
-		p.present_kinds += {.Ts_Type_Reference}
+		p.present_kinds += {.Ts_Type_Reference, .Ident_Ref}
 		return node
 	}
 	handle_oom(p)
@@ -512,22 +523,25 @@ alloc_ts_type_reference :: #force_inline proc(
 }
 
 @(require_results)
-alloc_ts_type_annotation :: #force_inline proc(
+alloc_ts_type_reference_qualified :: #force_inline proc(
 	p: ^Parser,
 	span: sp.Span,
-	type_annotation: ast.Ts_Type,
-) -> ^ast.Ts_Type_Annotation {
-	node, _ := arena.alloc_uninit(p.a, ast.Ts_Type_Annotation)
+	qualified: ^ast.Ts_Qualified_Name,
+	type_arguments: ^ast.Ts_Type_Parameter_Instantiation,
+) -> ^ast.Ts_Type_Reference {
+	node, _ := arena.alloc_uninit(p.a, ast.Ts_Type_Reference)
 	if intrinsics.likely(node != nil) {
 		node.span = span
 		node.id = next_id(p)
 		node._pad = 0
-		node.type_annotation = type_annotation
-		p.present_kinds += {.Ts_Type_Annotation}
+		node.ident = {reference_id = syntax.REFERENCE_ID_NONE}
+		node.qualified = qualified
+		node.type_arguments = type_arguments
+		p.present_kinds += {.Ts_Type_Reference}
 		return node
 	}
 	handle_oom(p)
-	return (^ast.Ts_Type_Annotation)(&_OOM_ZERO_SINK[0])
+	return (^ast.Ts_Type_Reference)(&_OOM_ZERO_SINK[0])
 }
 
 // Clone a temporary slice/buffer into a single exact-sized slice in p.a (returns nil if empty or OOM).

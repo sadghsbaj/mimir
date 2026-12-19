@@ -836,7 +836,7 @@ _lower_export_declaration :: proc(e: ^_Emitter, exp: ^ast.Export_Declaration, me
 				if id, ok := decl.binding.(^ast.Binding_Ident); ok && id != nil {
 					ts := sp.SPAN_NONE
 					if decl.type_annotation != nil {
-						ts = ast.ts_type_span(decl.type_annotation.type_annotation)
+						ts = ast.ts_type_span(decl.type_annotation)
 					}
 					if _, err := append(meta.legacy_props, _Legacy_Prop{
 						name      = id.name,
@@ -1035,7 +1035,7 @@ _inspect_var_decl_for_props :: proc(e: ^_Emitter, vd: ^ast.Variable_Declaration,
 
 		// Capture explicit type annotation: `let { ... }: Props = $props()` or `let props = $props() as Props`.
 		if decl.type_annotation != nil {
-			ts := ast.ts_type_span(decl.type_annotation.type_annotation)
+			ts := ast.ts_type_span(decl.type_annotation)
 			if !sp.is_empty(ts) {
 				meta.props_type_span = ts
 			}
@@ -1171,11 +1171,9 @@ _hoist_generic_props_decl :: proc(e: ^_Emitter, inst: ^svelte.Script_Block, meta
 				continue
 			}
 			if decl.type_annotation != nil {
-				if tref, ok := decl.type_annotation.type_annotation.(^ast.Ts_Type_Reference); ok && tref != nil && tref.type_arguments == nil {
-					if id, ok_id := tref.type_name.(^ast.Ident_Ref); ok_id && id != nil {
-						props_ref_name = id.name
-						break
-					}
+				if tref, ok := decl.type_annotation.(^ast.Ts_Type_Reference); ok && tref != nil && tref.type_arguments == nil && tref.qualified == nil {
+					props_ref_name = tref.ident.name
+					break
 				}
 			}
 		}
@@ -1453,12 +1451,11 @@ _expr_contains_await :: proc(expr: ast.Expr, depth: u32 = 0) -> bool {
 			return true
 		}
 		for arg in x.arguments {
-			switch a in arg {
-			case ^ast.Spread_Element:
+			if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 				if a != nil && _expr_contains_await(a.argument, depth + 1) {
 					return true
 				}
-			case ast.Expr:
+			} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 				if _expr_contains_await(a, depth + 1) {
 					return true
 				}
@@ -1487,13 +1484,11 @@ _expr_contains_await :: proc(expr: ast.Expr, depth: u32 = 0) -> bool {
 	case ^ast.Array_Expr:
 		if x != nil {
 			for el in x.elements {
-				switch v in el {
-				case ^ast.Spread_Element:
+				if v, is_spread := el.(^ast.Spread_Element); is_spread {
 					if v != nil && _expr_contains_await(v.argument, depth + 1) {
 						return true
 					}
-				case ^ast.Elision:
-				case ast.Expr:
+				} else if v, is_expr := ast.array_elem_as_expr(el); is_expr {
 					if _expr_contains_await(v, depth + 1) {
 						return true
 					}

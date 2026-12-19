@@ -1270,14 +1270,14 @@ _parse_try_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Try_Stmt {
 			param_open := lexer.token_span(p.cur_tok)
 			bump_any(p)
 			pat := parse_binding_pattern(p)
-			type_ann: ^ast.Ts_Type_Annotation
+			type_ann: ast.Ts_Type
 			if is_ts(p) {
 				type_ann = parse_ts_type_annotation(p)
 			}
 			_ = expect_closing(p, .R_Paren, param_open)
 			param_span := ast.pattern_span(pat)
 			if type_ann != nil {
-				param_span = enclose_span(param_span, type_ann.span)
+				param_span = enclose_span(param_span, ast.ts_type_span(type_ann))
 			}
 			param = alloc_node(p, ast.Catch_Param{
 				span            = param_span,

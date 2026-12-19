@@ -3044,17 +3044,16 @@ _bind_expr :: proc(b: ^File_Binder, expr: ast.Expr, parent_id: syntax.Node_Id) {
 		if e != nil {
 			_record_node(b, e.id, e, parent_id)
 			for elem in e.elements {
-				switch el in elem {
-				case ^ast.Spread_Element:
+				if el, is_spread := elem.(^ast.Spread_Element); is_spread {
 					if el != nil {
 						_record_node(b, el.id, el, e.id)
 						_bind_expr(b, el.argument, el.id)
 					}
-				case ^ast.Elision:
+				} else if el, is_el := elem.(^ast.Elision); is_el {
 					if el != nil {
 						_record_node(b, el.id, el, e.id)
 					}
-				case ast.Expr:
+				} else if el, is_expr := ast.array_elem_as_expr(elem); is_expr {
 					_bind_expr(b, el, e.id)
 				}
 			}
@@ -3110,9 +3109,7 @@ _bind_expr :: proc(b: ^File_Binder, expr: ast.Expr, parent_id: syntax.Node_Id) {
 		if e != nil {
 			_record_node(b, e.id, e, parent_id)
 			_bind_expr(b, e.object, e.id)
-			if e.property != nil {
-				_record_node(b, e.property.id, e.property, e.id)
-			}
+			_record_node(b, e.property.id, &e.property, e.id)
 			_set_node_flow(b, e.id, b.fb.current_flow)
 		}
 	case ^ast.Private_Field_Expr:
@@ -3341,13 +3338,12 @@ _bind_template_literal :: proc(b: ^File_Binder, tl: ^ast.Template_Literal, paren
 @(private = "file")
 _bind_arguments :: proc(b: ^File_Binder, args: []ast.Argument, parent_id: syntax.Node_Id) {
 	for arg in args {
-		switch a in arg {
-		case ^ast.Spread_Element:
+		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			if a != nil {
 				_record_node(b, a.id, a, parent_id)
 				_bind_expr(b, a.argument, a.id)
 			}
-		case ast.Expr:
+		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 			_bind_expr(b, a, parent_id)
 		}
 	}
@@ -3580,12 +3576,11 @@ _assign_target_as_expr :: proc "contextless" (target: ast.Assign_Target) -> ast.
 // =============================================================================
 
 @(private = "file")
-_bind_type_annotation :: proc(b: ^File_Binder, ta: ^ast.Ts_Type_Annotation, parent_id: syntax.Node_Id) {
+_bind_type_annotation :: #force_inline proc(b: ^File_Binder, ta: ast.Ts_Type, parent_id: syntax.Node_Id) {
 	if ta == nil {
 		return
 	}
-	_record_node(b, ta.id, ta, parent_id)
-	_bind_ts_type(b, ta.type_annotation, ta.id)
+	_bind_ts_type(b, ta, parent_id)
 }
 
 @(private = "file")
@@ -3974,7 +3969,7 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 	case ^ast.Ts_Type_Reference:
 		if t != nil {
 			_record_node(b, t.id, t, parent_id)
-			_bind_ts_type_name(b, t.type_name, t.id)
+			_bind_ts_type_name(b, ast.ts_type_ref_name(t), t.id)
 			_bind_type_arg_instantiation(b, t.type_arguments, t.id)
 		}
 	case ^ast.Ts_Union_Type:

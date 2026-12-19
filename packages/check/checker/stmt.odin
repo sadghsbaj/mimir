@@ -515,7 +515,7 @@ _check_function_declaration :: proc(
 
 	explicit_ret := get_type_from_type_annotation(c, file_id, fn.return_type)
 	if fn.return_type != nil {
-		if tp, is_pred := fn.return_type.type_annotation.(^ast.Ts_Type_Predicate); is_pred && tp != nil && tp.asserts {
+		if tp, is_pred := fn.return_type.(^ast.Ts_Type_Predicate); is_pred && tp != nil && tp.asserts {
 			explicit_ret = ct.TYPE_VOID
 		}
 	}

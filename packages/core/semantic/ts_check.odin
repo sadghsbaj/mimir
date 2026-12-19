@@ -423,22 +423,14 @@ _is_allowed_type_predicate_position :: proc "contextless" (b: ^Semantic_Builder)
 	if !ok1 {
 		return false
 	}
-	if _, is_ann := parent.node.(^ast.Ts_Type_Annotation); !is_ann {
-		return false
-	}
 
-	gp, ok2 := ancestry_from_top(&b.ancestry, 2)
-	if !ok2 {
-		return false
-	}
-
-	#partial switch node in gp.node {
+	#partial switch node in parent.node {
 	case ^ast.Function_Node:
-		ggp, ok3 := ancestry_from_top(&b.ancestry, 3)
-		if !ok3 {
+		gp, ok2 := ancestry_from_top(&b.ancestry, 2)
+		if !ok2 {
 			return true
 		}
-		#partial switch owner in ggp.node {
+		#partial switch owner in gp.node {
 		case ^ast.Method_Definition:
 			return owner != nil && owner.kind == .Method
 		case ^ast.Object_Method_Property:

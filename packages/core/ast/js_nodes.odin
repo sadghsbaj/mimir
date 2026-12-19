@@ -458,7 +458,7 @@ Static_Member_Expr :: struct {
 	optional: bool,
 	_pad:     [3]u8,
 	object:   Expr,
-	property: ^Ident_Name,
+	property: Ident_Name,
 }
 
 Private_Field_Expr :: struct {
@@ -622,7 +622,7 @@ Arrow_Function_Expr :: struct {
 	scope_id:        syntax.Scope_Id,
 	type_parameters: ^Ts_Type_Parameter_Declaration,
 	params:          ^Formal_Parameters,
-	return_type:     ^Ts_Type_Annotation,
+	return_type:     Ts_Type,
 	body:            Arrow_Function_Body,
 	flags:           Arrow_Flags,
 }
@@ -710,7 +710,7 @@ Variable_Declarator :: struct {
 	definite:        bool,
 	_pad:            u16,
 	binding:         Binding_Pattern,
-	type_annotation: ^Ts_Type_Annotation,
+	type_annotation: Ts_Type,
 	init:            Expr,
 }
 
@@ -863,7 +863,7 @@ Catch_Param :: struct {
 	id:              syntax.Node_Id,
 	_pad:            u32,
 	pattern:         Binding_Pattern,
-	type_annotation: ^Ts_Type_Annotation,
+	type_annotation: Ts_Type,
 }
 
 Debugger_Stmt :: struct {
@@ -929,7 +929,7 @@ Function_Node :: struct {
 	this_param:      ^Ts_This_Parameter,
 	type_parameters: ^Ts_Type_Parameter_Declaration,
 	params:          ^Formal_Parameters,
-	return_type:     ^Ts_Type_Annotation,
+	return_type:     Ts_Type,
 	body:            ^Function_Body,
 	kind:            Function_Kind,
 	flags:           Function_Flags,
@@ -952,7 +952,7 @@ Formal_Parameter :: struct {
 	_pad:            u16,
 	decorators:      []^Decorator,
 	pattern:         Binding_Pattern,
-	type_annotation: ^Ts_Type_Annotation,
+	type_annotation: Ts_Type,
 	initializer:     Expr,
 }
 
@@ -962,7 +962,7 @@ Formal_Parameter_Rest :: struct {
 	_pad:            u32,
 	decorators:      []^Decorator,
 	rest:            ^Binding_Rest_Element,
-	type_annotation: ^Ts_Type_Annotation,
+	type_annotation: Ts_Type,
 }
 
 Function_Body :: struct {
@@ -1020,7 +1020,7 @@ Property_Definition :: struct {
 	_pad:            u8,
 	decorators:      []^Decorator,
 	key:             Property_Key,
-	type_annotation: ^Ts_Type_Annotation,
+	type_annotation: Ts_Type,
 	value:           Expr,
 }
 
@@ -1032,7 +1032,7 @@ Accessor_Property :: struct {
 	_pad:            u8,
 	decorators:      []^Decorator,
 	key:             Property_Key,
-	type_annotation: ^Ts_Type_Annotation,
+	type_annotation: Ts_Type,
 	value:           Expr,
 }
 
@@ -1160,7 +1160,7 @@ Export_Specifier :: struct {
 // Primary 16B All-Pointer Unions (JS + Root `Ast_Node`)
 // =============================================================================
 
-// Universal AST node union: all 180 concrete `^Struct` types in exact `Ast_Kind` (1..=180) order.
+// Universal AST node union: all 179 concrete `^Struct` types in exact `Ast_Kind` (1..=179) order.
 Ast_Node :: union {
 	// 1..=7
 	^Program,
@@ -1301,9 +1301,8 @@ Ast_Node :: union {
 	^Ts_Call_Signature_Declaration,
 	^Ts_Method_Signature,
 	^Ts_Construct_Signature_Declaration,
-	// 130..=139
+	// 130..=138
 	^Ts_This_Parameter,
-	^Ts_Type_Annotation,
 	^Ts_Type_Parameter_Declaration,
 	^Ts_Type_Parameter,
 	^Ts_Type_Parameter_Instantiation,
@@ -1312,7 +1311,7 @@ Ast_Node :: union {
 	^Ts_Type_Assertion,
 	^Ts_Non_Null_Expr,
 	^Ts_Instantiation_Expr,
-	// 140..=153
+	// 139..=152
 	^Ts_Any_Keyword,
 	^Ts_BigInt_Keyword,
 	^Ts_Boolean_Keyword,
@@ -1327,7 +1326,7 @@ Ast_Node :: union {
 	^Ts_Undefined_Keyword,
 	^Ts_Unknown_Keyword,
 	^Ts_Void_Keyword,
-	// 154..=180
+	// 153..=179
 	^Ts_Array_Type,
 	^Ts_Conditional_Type,
 	^Ts_Constructor_Type,
@@ -1355,9 +1354,9 @@ Ast_Node :: union {
 	^Jsdoc_Nullable_Type,
 	^Jsdoc_Non_Nullable_Type,
 	^Jsdoc_Unknown_Type,
-	// 224 (union tag 181): Host Format Extensions
+	// 224 (union tag 180): Host Format Extensions
 	^Host_Expr,
-	// 196..=201 (union tags 182..=187): JSX / TSX Nodes
+	// 196..=201 (union tags 181..=186): JSX / TSX Nodes
 	^Jsx_Element,
 	^Jsx_Fragment,
 	^Jsx_Namespaced_Name,
@@ -1574,6 +1573,111 @@ Import_Attribute_Key :: union {
 	^String_Literal,
 }
 
+// Call/new argument union (47 variants: exact 46 `Expr` variants in identical order + `^Spread_Element`).
+// Kept 16B all-pointer so `expr_to_argument` / `argument_as_expr` are zero-cost O(1).
+Argument :: union {
+	^Invalid_Expr,
+	^Host_Expr,
+	^Boolean_Literal,
+	^Null_Literal,
+	^Numeric_Literal,
+	^BigInt_Literal,
+	^String_Literal,
+	^RegExp_Literal,
+	^Ident_Ref,
+	^This_Expr,
+	^Super_Expr,
+	^Array_Expr,
+	^Object_Expr,
+	^Function_Node,
+	^Arrow_Function_Expr,
+	^Class_Node,
+	^Template_Literal,
+	^Tagged_Template_Expr,
+	^Computed_Member_Expr,
+	^Static_Member_Expr,
+	^Private_Field_Expr,
+	^Call_Expr,
+	^New_Expr,
+	^Import_Meta,
+	^New_Target,
+	^Update_Expr,
+	^Unary_Expr,
+	^Binary_Expr,
+	^Private_In_Expr,
+	^Logical_Expr,
+	^Conditional_Expr,
+	^Assignment_Expr,
+	^Sequence_Expr,
+	^Await_Expr,
+	^Chain_Expr,
+	^Paren_Expr,
+	^Yield_Expr,
+	^Import_Expr,
+	^V8_Intrinsic_Expr,
+	^Ts_As_Expr,
+	^Ts_Satisfies_Expr,
+	^Ts_Type_Assertion,
+	^Ts_Non_Null_Expr,
+	^Ts_Instantiation_Expr,
+	^Jsx_Element,
+	^Jsx_Fragment,
+	^Spread_Element,
+}
+
+// Array literal element union (48 variants: exact 46 `Expr` variants in identical order + `^Spread_Element`, `^Elision`).
+// Kept 16B all-pointer so `expr_to_array_elem` / `array_elem_as_expr` are zero-cost O(1).
+Array_Elem :: union {
+	^Invalid_Expr,
+	^Host_Expr,
+	^Boolean_Literal,
+	^Null_Literal,
+	^Numeric_Literal,
+	^BigInt_Literal,
+	^String_Literal,
+	^RegExp_Literal,
+	^Ident_Ref,
+	^This_Expr,
+	^Super_Expr,
+	^Array_Expr,
+	^Object_Expr,
+	^Function_Node,
+	^Arrow_Function_Expr,
+	^Class_Node,
+	^Template_Literal,
+	^Tagged_Template_Expr,
+	^Computed_Member_Expr,
+	^Static_Member_Expr,
+	^Private_Field_Expr,
+	^Call_Expr,
+	^New_Expr,
+	^Import_Meta,
+	^New_Target,
+	^Update_Expr,
+	^Unary_Expr,
+	^Binary_Expr,
+	^Private_In_Expr,
+	^Logical_Expr,
+	^Conditional_Expr,
+	^Assignment_Expr,
+	^Sequence_Expr,
+	^Await_Expr,
+	^Chain_Expr,
+	^Paren_Expr,
+	^Yield_Expr,
+	^Import_Expr,
+	^V8_Intrinsic_Expr,
+	^Ts_As_Expr,
+	^Ts_Satisfies_Expr,
+	^Ts_Type_Assertion,
+	^Ts_Non_Null_Expr,
+	^Ts_Instantiation_Expr,
+	^Jsx_Element,
+	^Jsx_Fragment,
+	^Spread_Element,
+	^Elision,
+}
+
 // =============================================================================
 // Wrapper 24B Unions (JS)
 // =============================================================================
@@ -1581,17 +1685,6 @@ Import_Attribute_Key :: union {
 Property_Key :: union {
 	^Ident_Name,
 	^Private_Ident,
-	Expr,
-}
-
-Argument :: union {
-	^Spread_Element,
-	Expr,
-}
-
-Array_Elem :: union {
-	^Spread_Element,
-	^Elision,
 	Expr,
 }
 

@@ -458,7 +458,7 @@ test_regex_vs_division_disambiguation :: proc(t: ^testing.T) {
 	{
 		res := _expect_ok(t, &env, "[ /a/ ];")
 		arr := _first_expr(t, res, "[ /a/ ];").(^ast.Array_Expr)
-		elem_expr, is_e := arr.elements[0].(ast.Expr)
+		elem_expr, is_e := ast.array_elem_as_expr(arr.elements[0])
 		_, is_re := elem_expr.(^ast.RegExp_Literal)
 		testing.expect(t, is_e && is_re, "[ /a/ ] must contain RegExp")
 	}
@@ -1442,7 +1442,7 @@ test_parser_host_primary_expr_hook :: proc(t: ^testing.T) {
 		call_expr, is_call := res.expr.(^ast.Call_Expr)
 		testing.expect(t, is_call && call_expr != nil && len(call_expr.arguments) == 1, "expected Call_Expr")
 		if is_call && call_expr != nil && len(call_expr.arguments) == 1 {
-			arg_expr, is_arg_expr := call_expr.arguments[0].(ast.Expr)
+			arg_expr, is_arg_expr := ast.argument_as_expr(call_expr.arguments[0])
 			testing.expect(t, is_arg_expr, "expected Expr argument")
 			if is_arg_expr {
 				arrow, is_arrow := arg_expr.(^ast.Arrow_Function_Expr)
@@ -1586,11 +1586,12 @@ obj.default;
 		testing.expect_value(t, nl1.flags, ast.Numeric_Lit_Flags{})
 		testing.expect_value(t, nl1.value, f64(42))
 
-		// Verify Ts_Type_Reference + Ident_Ref on `const ref: MyType = x;`
+		// Verify Ts_Type_Reference + inline Ident_Ref on `const ref: MyType = x;`
 		vd2 := res.program.body[2].(^ast.Variable_Declaration)
-		tref := vd2.declarations[0].type_annotation.type_annotation.(^ast.Ts_Type_Reference)
+		tref := vd2.declarations[0].type_annotation.(^ast.Ts_Type_Reference)
 		testing.expect(t, tref.type_arguments == nil, "type_arguments must be nil (not dirty)")
-		tref_id := tref.type_name.(^ast.Ident_Ref)
+		testing.expect(t, tref.qualified == nil, "qualified must be nil (not dirty)")
+		tref_id := &tref.ident
 		testing.expect_value(t, tref_id.reference_id, syntax.REFERENCE_ID_NONE)
 		testing.expect_value(t, tref_id.name, "MyType")
 		init_id := vd2.declarations[0].init.(^ast.Ident_Ref)

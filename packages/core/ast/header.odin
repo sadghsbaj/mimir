@@ -96,12 +96,12 @@ set_node_id :: #force_inline proc "contextless" (n: Ast_Node, id: syntax.Node_Id
 	}
 }
 
-// 1-based Ast_Node union tag for ^Host_Expr (appended after the 180 contiguous JS/TS variants)
-// and the 6 contiguous JSX/TSX variants (tags 182..=187 -> Ast_Kind 196..=201).
+// 1-based Ast_Node union tag for ^Host_Expr (appended after the 179 contiguous JS/TS variants)
+// and the 6 contiguous JSX/TSX variants (tags 181..=186 -> Ast_Kind 196..=201).
 @(private = "file")
-AST_NODE_TAG_HOST_EXPR :: uintptr(181)
+AST_NODE_TAG_HOST_EXPR :: uintptr(180)
 @(private = "file")
-AST_NODE_TAG_JSX_START :: uintptr(182)
+AST_NODE_TAG_JSX_START :: uintptr(181)
 @(private = "file")
 AST_NODE_JSX_KIND_OFFSET :: uintptr(u8(Ast_Kind.Jsx_Element)) - AST_NODE_TAG_JSX_START
 
@@ -197,8 +197,33 @@ module_decl_span :: #force_inline proc "contextless" (m: Module_Decl) -> sp.Span
 }
 
 @(require_results)
+ts_type_rawptr :: #force_inline proc "contextless" (t: Ts_Type) -> rawptr {
+	when MIMIR_SAFE_AST_HEADER {
+		return node_rawptr(ts_type_to_node(t))
+	} else {
+		return rawptr(_primary_header(t))
+	}
+}
+
+@(require_results)
 ts_type_span :: #force_inline proc "contextless" (t: Ts_Type) -> sp.Span {
-	return _header_span(_primary_header(t))
+	when MIMIR_SAFE_AST_HEADER {
+		return node_span(ts_type_to_node(t))
+	} else {
+		return _header_span(_primary_header(t))
+	}
+}
+
+// Return the Ts_Type_Name of a Ts_Type_Reference (`^Ts_Qualified_Name` if qualified, else `&r.ident`).
+@(require_results)
+ts_type_ref_name :: #force_inline proc "contextless" (r: ^Ts_Type_Reference) -> Ts_Type_Name {
+	if r == nil {
+		return nil
+	}
+	if r.qualified != nil {
+		return r.qualified
+	}
+	return &r.ident
 }
 
 @(require_results)
@@ -244,6 +269,94 @@ ts_signature_span :: #force_inline proc "contextless" (s: Ts_Signature) -> sp.Sp
 @(require_results)
 jsx_member_expr_object_span :: #force_inline proc "contextless" (o: Jsx_Member_Expression_Object) -> sp.Span {
 	return _header_span(_primary_header(o))
+}
+
+// 1-based union tag count of `Expr` variants (tags 1..=46), shared identically as the prefix
+// of `Argument` (tag 47 = ^Spread_Element) and `Array_Elem` (tag 47 = ^Spread_Element, 48 = ^Elision).
+@(private = "package")
+EXPR_VARIANT_COUNT :: uintptr(46)
+
+@(require_results)
+argument_span :: #force_inline proc "contextless" (a: Argument) -> sp.Span {
+	when MIMIR_SAFE_AST_HEADER {
+		if spread, ok := a.(^Spread_Element); ok {
+			return spread.span if spread != nil else sp.SPAN_NONE
+		}
+		if e, ok := argument_as_expr(a); ok {
+			return expr_span(e)
+		}
+		return sp.SPAN_NONE
+	} else {
+		return _header_span(_primary_header(a))
+	}
+}
+
+@(require_results)
+array_elem_span :: #force_inline proc "contextless" (e: Array_Elem) -> sp.Span {
+	when MIMIR_SAFE_AST_HEADER {
+		if spread, ok := e.(^Spread_Element); ok {
+			return spread.span if spread != nil else sp.SPAN_NONE
+		}
+		if el, ok := e.(^Elision); ok {
+			return el.span if el != nil else sp.SPAN_NONE
+		}
+		if ex, ok := array_elem_as_expr(e); ok {
+			return expr_span(ex)
+		}
+		return sp.SPAN_NONE
+	} else {
+		return _header_span(_primary_header(e))
+	}
+}
+
+// Zero-cost O(1) conversion from `Expr` to flattened 16B `Argument`.
+@(require_results)
+expr_to_argument :: #force_inline proc "contextless" (e: Expr) -> Argument {
+	when MIMIR_SAFE_AST_HEADER {
+		return _expr_to_argument_safe(e)
+	} else {
+		return transmute(Argument)e
+	}
+}
+
+// Zero-cost O(1) narrowing from flattened 16B `Argument` to `Expr`.
+// Returns `(nil, false)` for `nil` or `^Spread_Element`.
+@(require_results)
+argument_as_expr :: #force_inline proc "contextless" (a: Argument) -> (Expr, bool) {
+	when MIMIR_SAFE_AST_HEADER {
+		return _argument_as_expr_safe(a)
+	} else {
+		raw := transmute(Raw_Ptr_Union)a
+		if raw._tag == 0 || raw._tag > EXPR_VARIANT_COUNT {
+			return nil, false
+		}
+		return transmute(Expr)a, true
+	}
+}
+
+// Zero-cost O(1) conversion from `Expr` to flattened 16B `Array_Elem`.
+@(require_results)
+expr_to_array_elem :: #force_inline proc "contextless" (e: Expr) -> Array_Elem {
+	when MIMIR_SAFE_AST_HEADER {
+		return _expr_to_array_elem_safe(e)
+	} else {
+		return transmute(Array_Elem)e
+	}
+}
+
+// Zero-cost O(1) narrowing from flattened 16B `Array_Elem` to `Expr`.
+// Returns `(nil, false)` for `nil`, `^Spread_Element`, or `^Elision`.
+@(require_results)
+array_elem_as_expr :: #force_inline proc "contextless" (el: Array_Elem) -> (Expr, bool) {
+	when MIMIR_SAFE_AST_HEADER {
+		return _array_elem_as_expr_safe(el)
+	} else {
+		raw := transmute(Raw_Ptr_Union)el
+		if raw._tag == 0 || raw._tag > EXPR_VARIANT_COUNT {
+			return nil, false
+		}
+		return transmute(Expr)el, true
+	}
 }
 
 // =============================================================================
@@ -331,30 +444,6 @@ property_key_span :: proc "contextless" (k: Property_Key) -> sp.Span {
 	case ^Ident_Name:
 		return v.span if v != nil else sp.SPAN_NONE
 	case ^Private_Ident:
-		return v.span if v != nil else sp.SPAN_NONE
-	case Expr:
-		return expr_span(v)
-	}
-	return sp.SPAN_NONE
-}
-
-@(require_results)
-argument_span :: proc "contextless" (a: Argument) -> sp.Span {
-	switch v in a {
-	case ^Spread_Element:
-		return v.span if v != nil else sp.SPAN_NONE
-	case Expr:
-		return expr_span(v)
-	}
-	return sp.SPAN_NONE
-}
-
-@(require_results)
-array_elem_span :: proc "contextless" (e: Array_Elem) -> sp.Span {
-	switch v in e {
-	case ^Spread_Element:
-		return v.span if v != nil else sp.SPAN_NONE
-	case ^Elision:
 		return v.span if v != nil else sp.SPAN_NONE
 	case Expr:
 		return expr_span(v)
@@ -1132,8 +1221,6 @@ when MIMIR_SAFE_AST_HEADER {
 			return (^Node_Header)(v)
 		case ^Ts_This_Parameter:
 			return (^Node_Header)(v)
-		case ^Ts_Type_Annotation:
-			return (^Node_Header)(v)
 		case ^Ts_Type_Parameter_Declaration:
 			return (^Node_Header)(v)
 		case ^Ts_Type_Parameter:
@@ -1516,8 +1603,6 @@ when MIMIR_SAFE_AST_HEADER {
 			return .Ts_Construct_Signature_Declaration
 		case ^Ts_This_Parameter:
 			return .Ts_This_Parameter
-		case ^Ts_Type_Annotation:
-			return .Ts_Type_Annotation
 		case ^Ts_Type_Parameter_Declaration:
 			return .Ts_Type_Parameter_Declaration
 		case ^Ts_Type_Parameter:
@@ -1632,5 +1717,220 @@ when MIMIR_SAFE_AST_HEADER {
 			return .Jsx_Spread_Child
 		}
 		return .Invalid
+	}
+
+	@(private = "file", require_results)
+	_expr_to_argument_safe :: proc "contextless" (e: Expr) -> Argument {
+		switch v in e {
+		case ^Invalid_Expr:          return v
+		case ^Host_Expr:             return v
+		case ^Boolean_Literal:       return v
+		case ^Null_Literal:          return v
+		case ^Numeric_Literal:       return v
+		case ^BigInt_Literal:        return v
+		case ^String_Literal:        return v
+		case ^RegExp_Literal:        return v
+		case ^Ident_Ref:             return v
+		case ^This_Expr:             return v
+		case ^Super_Expr:            return v
+		case ^Array_Expr:            return v
+		case ^Object_Expr:           return v
+		case ^Function_Node:         return v
+		case ^Arrow_Function_Expr:   return v
+		case ^Class_Node:            return v
+		case ^Template_Literal:      return v
+		case ^Tagged_Template_Expr:  return v
+		case ^Computed_Member_Expr:  return v
+		case ^Static_Member_Expr:    return v
+		case ^Private_Field_Expr:    return v
+		case ^Call_Expr:             return v
+		case ^New_Expr:              return v
+		case ^Import_Meta:           return v
+		case ^New_Target:            return v
+		case ^Update_Expr:           return v
+		case ^Unary_Expr:            return v
+		case ^Binary_Expr:           return v
+		case ^Private_In_Expr:       return v
+		case ^Logical_Expr:          return v
+		case ^Conditional_Expr:      return v
+		case ^Assignment_Expr:       return v
+		case ^Sequence_Expr:         return v
+		case ^Await_Expr:            return v
+		case ^Chain_Expr:            return v
+		case ^Paren_Expr:            return v
+		case ^Yield_Expr:            return v
+		case ^Import_Expr:           return v
+		case ^V8_Intrinsic_Expr:     return v
+		case ^Ts_As_Expr:            return v
+		case ^Ts_Satisfies_Expr:     return v
+		case ^Ts_Type_Assertion:     return v
+		case ^Ts_Non_Null_Expr:      return v
+		case ^Ts_Instantiation_Expr: return v
+		case ^Jsx_Element:           return v
+		case ^Jsx_Fragment:          return v
+		}
+		return nil
+	}
+
+	@(private = "file", require_results)
+	_argument_as_expr_safe :: proc "contextless" (a: Argument) -> (Expr, bool) {
+		switch v in a {
+		case ^Spread_Element:        return nil, false
+		case ^Invalid_Expr:          return v, true
+		case ^Host_Expr:             return v, true
+		case ^Boolean_Literal:       return v, true
+		case ^Null_Literal:          return v, true
+		case ^Numeric_Literal:       return v, true
+		case ^BigInt_Literal:        return v, true
+		case ^String_Literal:        return v, true
+		case ^RegExp_Literal:        return v, true
+		case ^Ident_Ref:             return v, true
+		case ^This_Expr:             return v, true
+		case ^Super_Expr:            return v, true
+		case ^Array_Expr:            return v, true
+		case ^Object_Expr:           return v, true
+		case ^Function_Node:         return v, true
+		case ^Arrow_Function_Expr:   return v, true
+		case ^Class_Node:            return v, true
+		case ^Template_Literal:      return v, true
+		case ^Tagged_Template_Expr:  return v, true
+		case ^Computed_Member_Expr:  return v, true
+		case ^Static_Member_Expr:    return v, true
+		case ^Private_Field_Expr:    return v, true
+		case ^Call_Expr:             return v, true
+		case ^New_Expr:              return v, true
+		case ^Import_Meta:           return v, true
+		case ^New_Target:            return v, true
+		case ^Update_Expr:           return v, true
+		case ^Unary_Expr:            return v, true
+		case ^Binary_Expr:           return v, true
+		case ^Private_In_Expr:       return v, true
+		case ^Logical_Expr:          return v, true
+		case ^Conditional_Expr:      return v, true
+		case ^Assignment_Expr:       return v, true
+		case ^Sequence_Expr:         return v, true
+		case ^Await_Expr:            return v, true
+		case ^Chain_Expr:            return v, true
+		case ^Paren_Expr:            return v, true
+		case ^Yield_Expr:            return v, true
+		case ^Import_Expr:           return v, true
+		case ^V8_Intrinsic_Expr:     return v, true
+		case ^Ts_As_Expr:            return v, true
+		case ^Ts_Satisfies_Expr:     return v, true
+		case ^Ts_Type_Assertion:     return v, true
+		case ^Ts_Non_Null_Expr:      return v, true
+		case ^Ts_Instantiation_Expr: return v, true
+		case ^Jsx_Element:           return v, true
+		case ^Jsx_Fragment:          return v, true
+		}
+		return nil, false
+	}
+
+	@(private = "file", require_results)
+	_expr_to_array_elem_safe :: proc "contextless" (e: Expr) -> Array_Elem {
+		switch v in e {
+		case ^Invalid_Expr:          return v
+		case ^Host_Expr:             return v
+		case ^Boolean_Literal:       return v
+		case ^Null_Literal:          return v
+		case ^Numeric_Literal:       return v
+		case ^BigInt_Literal:        return v
+		case ^String_Literal:        return v
+		case ^RegExp_Literal:        return v
+		case ^Ident_Ref:             return v
+		case ^This_Expr:             return v
+		case ^Super_Expr:            return v
+		case ^Array_Expr:            return v
+		case ^Object_Expr:           return v
+		case ^Function_Node:         return v
+		case ^Arrow_Function_Expr:   return v
+		case ^Class_Node:            return v
+		case ^Template_Literal:      return v
+		case ^Tagged_Template_Expr:  return v
+		case ^Computed_Member_Expr:  return v
+		case ^Static_Member_Expr:    return v
+		case ^Private_Field_Expr:    return v
+		case ^Call_Expr:             return v
+		case ^New_Expr:              return v
+		case ^Import_Meta:           return v
+		case ^New_Target:            return v
+		case ^Update_Expr:           return v
+		case ^Unary_Expr:            return v
+		case ^Binary_Expr:           return v
+		case ^Private_In_Expr:       return v
+		case ^Logical_Expr:          return v
+		case ^Conditional_Expr:      return v
+		case ^Assignment_Expr:       return v
+		case ^Sequence_Expr:         return v
+		case ^Await_Expr:            return v
+		case ^Chain_Expr:            return v
+		case ^Paren_Expr:            return v
+		case ^Yield_Expr:            return v
+		case ^Import_Expr:           return v
+		case ^V8_Intrinsic_Expr:     return v
+		case ^Ts_As_Expr:            return v
+		case ^Ts_Satisfies_Expr:     return v
+		case ^Ts_Type_Assertion:     return v
+		case ^Ts_Non_Null_Expr:      return v
+		case ^Ts_Instantiation_Expr: return v
+		case ^Jsx_Element:           return v
+		case ^Jsx_Fragment:          return v
+		}
+		return nil
+	}
+
+	@(private = "file", require_results)
+	_array_elem_as_expr_safe :: proc "contextless" (el: Array_Elem) -> (Expr, bool) {
+		switch v in el {
+		case ^Spread_Element:        return nil, false
+		case ^Elision:               return nil, false
+		case ^Invalid_Expr:          return v, true
+		case ^Host_Expr:             return v, true
+		case ^Boolean_Literal:       return v, true
+		case ^Null_Literal:          return v, true
+		case ^Numeric_Literal:       return v, true
+		case ^BigInt_Literal:        return v, true
+		case ^String_Literal:        return v, true
+		case ^RegExp_Literal:        return v, true
+		case ^Ident_Ref:             return v, true
+		case ^This_Expr:             return v, true
+		case ^Super_Expr:            return v, true
+		case ^Array_Expr:            return v, true
+		case ^Object_Expr:           return v, true
+		case ^Function_Node:         return v, true
+		case ^Arrow_Function_Expr:   return v, true
+		case ^Class_Node:            return v, true
+		case ^Template_Literal:      return v, true
+		case ^Tagged_Template_Expr:  return v, true
+		case ^Computed_Member_Expr:  return v, true
+		case ^Static_Member_Expr:    return v, true
+		case ^Private_Field_Expr:    return v, true
+		case ^Call_Expr:             return v, true
+		case ^New_Expr:              return v, true
+		case ^Import_Meta:           return v, true
+		case ^New_Target:            return v, true
+		case ^Update_Expr:           return v, true
+		case ^Unary_Expr:            return v, true
+		case ^Binary_Expr:           return v, true
+		case ^Private_In_Expr:       return v, true
+		case ^Logical_Expr:          return v, true
+		case ^Conditional_Expr:      return v, true
+		case ^Assignment_Expr:       return v, true
+		case ^Sequence_Expr:         return v, true
+		case ^Await_Expr:            return v, true
+		case ^Chain_Expr:            return v, true
+		case ^Paren_Expr:            return v, true
+		case ^Yield_Expr:            return v, true
+		case ^Import_Expr:           return v, true
+		case ^V8_Intrinsic_Expr:     return v, true
+		case ^Ts_As_Expr:            return v, true
+		case ^Ts_Satisfies_Expr:     return v, true
+		case ^Ts_Type_Assertion:     return v, true
+		case ^Ts_Non_Null_Expr:      return v, true
+		case ^Ts_Instantiation_Expr: return v, true
+		case ^Jsx_Element:           return v, true
+		case ^Jsx_Fragment:          return v, true
+		}
+		return nil, false
 	}
 }

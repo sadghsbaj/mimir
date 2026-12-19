@@ -308,8 +308,7 @@ _check_signature_call :: proc(
 			if !has_param {
 				param_t = ct.TYPE_NONE
 			}
-			switch a in arg {
-			case ^ast.Spread_Element:
+			if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 				if a != nil {
 					st := check_expr(c, file_id, a.argument)
 					if arr_el, _, is_arr := get_array_element_type(c, st); is_arr && has_param {
@@ -318,7 +317,7 @@ _check_signature_call :: proc(
 						}
 					}
 				}
-			case ast.Expr:
+			} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 				if !_is_context_sensitive_expr(a) {
 					arg_const := _sig_arg_is_const_context(c, &orig_sig, param_idx)
 					save_const := c.in_const_context
@@ -344,8 +343,7 @@ _check_signature_call :: proc(
 		if !has_param {
 			param_t = ct.TYPE_NONE
 		}
-		switch a in arg {
-		case ^ast.Spread_Element:
+		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			if a != nil {
 				st := check_expr(c, file_id, a.argument)
 				if arr_el, _, is_arr := get_array_element_type(c, st); is_arr && has_param {
@@ -357,7 +355,7 @@ _check_signature_call :: proc(
 					}
 				}
 			}
-		case ast.Expr:
+		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 			if !report && !_is_context_sensitive_expr(a) {
 				// Already checked in fast pre-pass above.
 				param_idx += 1
@@ -474,7 +472,7 @@ _is_context_sensitive_expr :: proc "contextless" (expr: ast.Expr) -> bool {
 	case ^ast.Array_Expr:
 		if e != nil {
 			for el in e.elements {
-				if sub, ok := el.(ast.Expr); ok && _is_context_sensitive_expr(sub) {
+				if sub, ok := ast.array_elem_as_expr(el); ok && _is_context_sensitive_expr(sub) {
 					return true
 				}
 			}
@@ -496,12 +494,11 @@ _invalidate_all_arg_caches :: proc(
 		return
 	}
 	for arg in args {
-		switch a in arg {
-		case ^ast.Spread_Element:
+		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			if a != nil && a.argument != nil {
 				_invalidate_expr_node_cache(c, file_id, a.argument)
 			}
-		case ast.Expr:
+		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 			if a != nil {
 				_invalidate_expr_node_cache(c, file_id, a)
 			}
@@ -524,7 +521,7 @@ _invalidate_context_sensitive_arg_caches :: proc(
 		return
 	}
 	for arg in args {
-		expr, is_expr := arg.(ast.Expr)
+		expr, is_expr := ast.argument_as_expr(arg)
 		if !is_expr || expr == nil || !_is_context_sensitive_expr(expr) {
 			continue
 		}

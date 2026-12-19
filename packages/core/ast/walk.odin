@@ -605,13 +605,18 @@ _visit_argument :: proc(a: ^Argument, v: ^Visitor, tv: ^Traverse_Visitor, ctx: ^
 	if a == nil || ctx.stopped {
 		return
 	}
-	switch &x in a^ {
-	case ^Spread_Element:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+	if spread, is_spread := a^.(^Spread_Element); is_spread {
+		if spread != nil {
+			_visit_node(spread, v, tv, ctx)
 		}
-	case Expr:
-		_visit_expr(&x, v, tv, ctx)
+		return
+	}
+	if expr, ok := argument_as_expr(a^); ok {
+		slot := expr
+		_visit_expr(&slot, v, tv, ctx)
+		if tv != nil {
+			a^ = expr_to_argument(slot)
+		}
 	}
 }
 
@@ -620,17 +625,24 @@ _visit_array_elem :: proc(e: ^Array_Elem, v: ^Visitor, tv: ^Traverse_Visitor, ct
 	if e == nil || ctx.stopped {
 		return
 	}
-	switch &x in e^ {
-	case ^Spread_Element:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+	if spread, is_spread := e^.(^Spread_Element); is_spread {
+		if spread != nil {
+			_visit_node(spread, v, tv, ctx)
 		}
-	case ^Elision:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+		return
+	}
+	if el, is_el := e^.(^Elision); is_el {
+		if el != nil {
+			_visit_node(el, v, tv, ctx)
 		}
-	case Expr:
-		_visit_expr(&x, v, tv, ctx)
+		return
+	}
+	if expr, ok := array_elem_as_expr(e^); ok {
+		slot := expr
+		_visit_expr(&slot, v, tv, ctx)
+		if tv != nil {
+			e^ = expr_to_array_elem(slot)
+		}
 	}
 }
 
@@ -1295,7 +1307,7 @@ _visit_ts_module_ref :: proc(r: Ts_Module_Ref, v: ^Visitor, tv: ^Traverse_Visito
 }
 
 // =============================================================================
-// Authoritative ECMAScript Evaluation-Order Child Traversal (All 180 Kinds)
+// Authoritative ECMAScript Evaluation-Order Child Traversal (All 179 JS/TS + 6 JSX + Host Kinds)
 // =============================================================================
 
 @(private = "file")
@@ -1410,9 +1422,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 		_visit_expr(&n.expression, v, tv, ctx)
 	case ^Static_Member_Expr:
 		_visit_expr(&n.object, v, tv, ctx)
-		if n.property != nil {
-			_visit_node(n.property, v, tv, ctx)
-		}
+		_visit_node(&n.property, v, tv, ctx)
 	case ^Private_Field_Expr:
 		_visit_expr(&n.object, v, tv, ctx)
 		if n.field != nil {
@@ -1532,7 +1542,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			_visit_node(n.params, v, tv, ctx)
 		}
 		if n.return_type != nil {
-			_visit_node(n.return_type, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.return_type), v, tv, ctx)
 		}
 		_visit_arrow_body(&n.body, v, tv, ctx)
 	case ^V8_Intrinsic_Expr:
@@ -1610,7 +1620,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 	case ^Variable_Declarator:
 		_visit_node(pattern_to_node(n.binding), v, tv, ctx)
 		if n.type_annotation != nil {
-			_visit_node(n.type_annotation, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}
 		_visit_expr(&n.init, v, tv, ctx)
 	case ^Empty_Stmt, ^Debugger_Stmt:
@@ -1708,7 +1718,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 	case ^Catch_Param:
 		_visit_node(pattern_to_node(n.pattern), v, tv, ctx)
 		if n.type_annotation != nil {
-			_visit_node(n.type_annotation, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}
 
 	// --- 81..=85: Patterns ---
@@ -1758,7 +1768,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			_visit_node(n.params, v, tv, ctx)
 		}
 		if n.return_type != nil {
-			_visit_node(n.return_type, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.return_type), v, tv, ctx)
 		}
 		if n.body != nil {
 			_visit_node(n.body, v, tv, ctx)
@@ -1802,7 +1812,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 		}
 		_visit_node(pattern_to_node(n.pattern), v, tv, ctx)
 		if n.type_annotation != nil {
-			_visit_node(n.type_annotation, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}
 		_visit_expr(&n.initializer, v, tv, ctx)
 	case ^Formal_Parameter_Rest:
@@ -1818,7 +1828,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			_visit_node(n.rest, v, tv, ctx)
 		}
 		if n.type_annotation != nil {
-			_visit_node(n.type_annotation, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}
 	case ^Function_Body:
 		for d in n.directives {
@@ -1907,7 +1917,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 		}
 		_visit_property_key(&n.key, v, tv, ctx)
 		if n.type_annotation != nil {
-			_visit_node(n.type_annotation, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}
 		_visit_expr(&n.value, v, tv, ctx)
 	case ^Accessor_Property:
@@ -1921,7 +1931,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 		}
 		_visit_property_key(&n.key, v, tv, ctx)
 		if n.type_annotation != nil {
-			_visit_node(n.type_annotation, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}
 		_visit_expr(&n.value, v, tv, ctx)
 	case ^Static_Block:
@@ -2140,7 +2150,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 	case ^Ts_Property_Signature:
 		_visit_property_key(&n.key, v, tv, ctx)
 		if n.type_annotation != nil {
-			_visit_node(n.type_annotation, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}
 	case ^Ts_Index_Signature:
 		for p in n.parameters {
@@ -2152,11 +2162,11 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			}
 		}
 		if n.type_annotation != nil {
-			_visit_node(n.type_annotation, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}
 	case ^Ts_Index_Signature_Name:
 		if n.type_annotation != nil {
-			_visit_node(n.type_annotation, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}
 	case ^Ts_Call_Signature_Declaration:
 		if n.type_parameters != nil {
@@ -2169,7 +2179,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			_visit_node(n.params, v, tv, ctx)
 		}
 		if n.return_type != nil {
-			_visit_node(n.return_type, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.return_type), v, tv, ctx)
 		}
 	case ^Ts_Method_Signature:
 		_visit_property_key(&n.key, v, tv, ctx)
@@ -2183,7 +2193,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			_visit_node(n.params, v, tv, ctx)
 		}
 		if n.return_type != nil {
-			_visit_node(n.return_type, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.return_type), v, tv, ctx)
 		}
 	case ^Ts_Construct_Signature_Declaration:
 		if n.type_parameters != nil {
@@ -2193,16 +2203,14 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			_visit_node(n.params, v, tv, ctx)
 		}
 		if n.return_type != nil {
-			_visit_node(n.return_type, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.return_type), v, tv, ctx)
 		}
 
-	// --- 130..=139: TS Exprs, Params & Annotations ---
+	// --- 130..=138: TS Exprs & Params ---
 	case ^Ts_This_Parameter:
 		if n.type_annotation != nil {
-			_visit_node(n.type_annotation, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}
-	case ^Ts_Type_Annotation:
-		_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 	case ^Ts_Type_Parameter_Declaration:
 		for p in n.params {
 			if ctx.stopped {
@@ -2274,7 +2282,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			_visit_node(n.params, v, tv, ctx)
 		}
 		if n.return_type != nil {
-			_visit_node(n.return_type, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.return_type), v, tv, ctx)
 		}
 	case ^Ts_Function_Type:
 		if n.type_parameters != nil {
@@ -2287,7 +2295,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			_visit_node(n.params, v, tv, ctx)
 		}
 		if n.return_type != nil {
-			_visit_node(n.return_type, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.return_type), v, tv, ctx)
 		}
 	case ^Ts_Import_Type:
 		if n.source != nil {
@@ -2388,7 +2396,7 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 	case ^Ts_Type_Predicate:
 		_visit_ts_type_predicate_name(n.parameter_name, v, tv, ctx)
 		if n.type_annotation != nil {
-			_visit_node(n.type_annotation, v, tv, ctx)
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}
 	case ^Ts_Type_Query:
 		_visit_ts_type_query_expr_name(n.expr_name, v, tv, ctx)
@@ -2396,7 +2404,11 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			_visit_node(n.type_arguments, v, tv, ctx)
 		}
 	case ^Ts_Type_Reference:
-		_visit_ts_type_name(n.type_name, v, tv, ctx)
+		if n.qualified != nil {
+			_visit_node(n.qualified, v, tv, ctx)
+		} else {
+			_visit_node(&n.ident, v, tv, ctx)
+		}
 		if n.type_arguments != nil {
 			_visit_node(n.type_arguments, v, tv, ctx)
 		}

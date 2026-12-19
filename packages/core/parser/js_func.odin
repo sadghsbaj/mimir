@@ -155,14 +155,14 @@ parse_method :: proc(
 		}
 	}
 
-	ret_type: ^ast.Ts_Type_Annotation
+	ret_type: ast.Ts_Type
 	if ts {
 		ret_type = parse_ts_return_type_annotation(p)
 		if is_setter && ret_type != nil {
-			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, ret_type.span, "setter_return_type_forbidden")
+			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, ast.ts_type_span(ret_type), "setter_return_type_forbidden")
 		}
 		if is_constructor && ret_type != nil {
-			_ = error_at(p, diag.DIAG_T_INVALID_TYPE_ANNOTATION, ret_type.span, "constructor_return_type_forbidden")
+			_ = error_at(p, diag.DIAG_T_INVALID_TYPE_ANNOTATION, ast.ts_type_span(ret_type), "constructor_return_type_forbidden")
 		}
 	}
 
@@ -202,7 +202,7 @@ parse_method :: proc(
 		span = enclose_span(span, this_param.span)
 	}
 	if ret_type != nil {
-		span = enclose_span(span, ret_type.span)
+		span = enclose_span(span, ast.ts_type_span(ret_type))
 	}
 	if body != nil {
 		span = enclose_span(span, body.span)
@@ -293,7 +293,7 @@ parse_function_impl :: proc(
 	this_param, params := parse_formal_parameters_with_this(p, .Formal, false)
 	ctx_restore(p, prev_param_ctx)
 
-	ret_type: ^ast.Ts_Type_Annotation
+	ret_type: ast.Ts_Type
 	if ts {
 		ret_type = parse_ts_return_type_annotation(p)
 	}
@@ -343,7 +343,7 @@ parse_function_impl :: proc(
 		span = enclose_span(span, this_param.span)
 	}
 	if ret_type != nil {
-		span = enclose_span(span, ret_type.span)
+		span = enclose_span(span, ast.ts_type_span(ret_type))
 	}
 	if body != nil {
 		span = enclose_span(span, body.span)

@@ -117,7 +117,7 @@ classify_rune_call :: proc "contextless" (call: ^js_ast.Call_Expr) -> Rune_Kind 
 		}
 
 	case ^js_ast.Static_Member_Expr:
-		if c == nil || c.optional || c.property == nil {
+		if c == nil || c.optional {
 			return .None
 		}
 		prop := c.property.name
@@ -462,7 +462,7 @@ _is_inner_inspect_of_with :: proc "contextless" (wctx: ^js_ast.Walk_Ctx, call: ^
 		return false
 	}
 	mem_expr, is_mem := p0.(^js_ast.Static_Member_Expr)
-	if !is_mem || mem_expr == nil || mem_expr.optional || mem_expr.property == nil {
+	if !is_mem || mem_expr == nil || mem_expr.optional {
 		return false
 	}
 	if mem_expr.property.name != "with" {

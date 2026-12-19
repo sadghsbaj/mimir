@@ -16,6 +16,8 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 	primary_unions := [?]typeid{
 		Ast_Node,
 		Expr,
+		Argument,
+		Array_Elem,
 		Stmt,
 		Decl,
 		Module_Decl,
@@ -43,13 +45,13 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		Ts_Module_Ref,
 		Jsx_Member_Expression_Object,
 	}
-	testing.expect_value(t, len(primary_unions), 28)
+	testing.expect_value(t, len(primary_unions), 30)
 
 	// Build set of all Ast_Node variant typeids for subset closure checking.
 	root_ti := runtime.type_info_base(type_info_of(Ast_Node))
 	root_u, root_ok := root_ti.variant.(^runtime.Type_Info_Union)
 	testing.expect(t, root_ok, "Ast_Node must be a union")
-	testing.expect_value(t, len(root_u.variants), 187)
+	testing.expect_value(t, len(root_u.variants), 186)
 
 	root_variants := make(map[typeid]bool, len(root_u.variants), context.allocator)
 	defer delete(root_variants)
@@ -103,11 +105,40 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Verify all 11 wrapper unions are 24B, align 8, nullable.
+	// Verify flattened Expr / Argument / Array_Elem tag-prefix identity for O(1) transmutes.
+	expr_u := runtime.type_info_base(type_info_of(Expr)).variant.(^runtime.Type_Info_Union)
+	arg_u := runtime.type_info_base(type_info_of(Argument)).variant.(^runtime.Type_Info_Union)
+	arr_u := runtime.type_info_base(type_info_of(Array_Elem)).variant.(^runtime.Type_Info_Union)
+	testing.expect_value(t, len(expr_u.variants), int(EXPR_VARIANT_COUNT))
+	testing.expect_value(t, len(arg_u.variants), len(expr_u.variants) + 1)
+	testing.expect_value(t, len(arr_u.variants), len(expr_u.variants) + 2)
+	for i in 0 ..< len(expr_u.variants) {
+		testing.expectf(
+			t,
+			arg_u.variants[i].id == expr_u.variants[i].id,
+			"Argument variant %d (%v) must match Expr variant %d (%v)",
+			i,
+			arg_u.variants[i].id,
+			i,
+			expr_u.variants[i].id,
+		)
+		testing.expectf(
+			t,
+			arr_u.variants[i].id == expr_u.variants[i].id,
+			"Array_Elem variant %d (%v) must match Expr variant %d (%v)",
+			i,
+			arr_u.variants[i].id,
+			i,
+			expr_u.variants[i].id,
+		)
+	}
+	testing.expect_value(t, arg_u.variants[len(expr_u.variants)].id, typeid_of(^Spread_Element))
+	testing.expect_value(t, arr_u.variants[len(expr_u.variants)].id, typeid_of(^Spread_Element))
+	testing.expect_value(t, arr_u.variants[len(expr_u.variants) + 1].id, typeid_of(^Elision))
+
+	// Verify all 9 wrapper unions are 24B, align 8, nullable.
 	wrapper_unions := [?]typeid{
 		Property_Key,
-		Argument,
-		Array_Elem,
 		For_Init,
 		For_Left,
 		Export_Default_Decl_Kind,
@@ -117,7 +148,7 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		Array_Assign_Target_Elem,
 		Ts_Tuple_Elem,
 	}
-	testing.expect_value(t, len(wrapper_unions), 11)
+	testing.expect_value(t, len(wrapper_unions), 9)
 
 	for tid in wrapper_unions {
 		ti := type_info_of(tid)
@@ -141,7 +172,7 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 @(test)
 test_all_ast_node_headers :: proc(t: ^testing.T) {
 	root_u := runtime.type_info_base(type_info_of(Ast_Node)).variant.(^runtime.Type_Info_Union)
-	testing.expect_value(t, len(root_u.variants), 187)
+	testing.expect_value(t, len(root_u.variants), 186)
 
 	for v in root_u.variants {
 		ptr := runtime.type_info_base(v).variant.(^runtime.Type_Info_Pointer)
@@ -299,7 +330,7 @@ test_zero_dynamic_containers_in_ast_graph :: proc(t: ^testing.T) {
 
 	_check_no_dynamic_containers(t, type_info_of(Program), &visited)
 	_check_no_dynamic_containers(t, type_info_of(Ast_Node), &visited)
-	testing.expect(t, len(visited) >= 180, "DFS must traverse all concrete AST structs")
+	testing.expect(t, len(visited) >= 179, "DFS must traverse all concrete AST structs")
 }
 
 // =============================================================================
@@ -309,10 +340,10 @@ test_zero_dynamic_containers_in_ast_graph :: proc(t: ^testing.T) {
 @(test)
 test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 	fields := reflect.enum_fields_zipped(Ast_Kind)
-	testing.expect_value(t, len(fields), 188) // Invalid (0) + 180 JS/TS + 6 JSX + Host_Expr (224)
+	testing.expect_value(t, len(fields), 187) // Invalid (0) + 179 JS/TS + 6 JSX + Host_Expr (224)
 
 	root_u := runtime.type_info_base(type_info_of(Ast_Node)).variant.(^runtime.Type_Info_Union)
-	testing.expect_value(t, len(root_u.variants), 187)
+	testing.expect_value(t, len(root_u.variants), 186)
 
 	seen: [256]bool
 	active_count := 0
@@ -331,15 +362,15 @@ test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 
 		if f.name == "Host_Expr" {
 			testing.expect_value(t, val, int(AST_KIND_HOST_MIN))
-			variant_ptr := runtime.type_info_base(root_u.variants[180]).variant.(^runtime.Type_Info_Pointer)
+			variant_ptr := runtime.type_info_base(root_u.variants[179]).variant.(^runtime.Type_Info_Pointer)
 			named, is_named := variant_ptr.elem.variant.(^runtime.Type_Info_Named)
-			testing.expect(t, is_named && named.name == "Host_Expr", "Ast_Node variant 180 must be ^Host_Expr")
+			testing.expect(t, is_named && named.name == "Host_Expr", "Ast_Node variant 179 must be ^Host_Expr")
 			continue
 		}
 
 		if val >= int(AST_KIND_JSX_MIN) && val <= int(AST_KIND_JSX_ACTIVE_MAX) {
 			jsx_count += 1
-			variant_idx := 181 + (val - int(AST_KIND_JSX_MIN))
+			variant_idx := 180 + (val - int(AST_KIND_JSX_MIN))
 			variant_ptr := runtime.type_info_base(root_u.variants[variant_idx]).variant.(^runtime.Type_Info_Pointer)
 			named, is_named := variant_ptr.elem.variant.(^runtime.Type_Info_Named)
 			testing.expectf(t, is_named, "Ast_Node JSX variant %d must be named struct", variant_idx)
@@ -359,7 +390,7 @@ test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 		testing.expectf(
 			t,
 			val >= int(AST_KIND_ACTIVE_MIN) && val <= int(AST_KIND_ACTIVE_MAX),
-			"Active Ast_Kind %s=%d falls outside active range 1..=180",
+			"Active Ast_Kind %s=%d falls outside active range 1..=179",
 			f.name,
 			val,
 		)
@@ -381,7 +412,7 @@ test_ast_kind_bijection_and_reserved_ranges :: proc(t: ^testing.T) {
 		}
 	}
 
-	testing.expect_value(t, active_count, 180)
+	testing.expect_value(t, active_count, 179)
 	testing.expect_value(t, jsx_count, 6)
 
 	// Verify unused reserved ranges (181..=195, 202..=223, 225..=255) remain completely empty.
@@ -513,12 +544,51 @@ test_header_extraction_nil_and_wrapper_safety :: proc(t: ^testing.T) {
 	testing.expect_value(t, property_key_span(nil), sp.SPAN_NONE)
 
 	testing.expect_value(t, argument_span(&spread), sp.from_bounds(2, 7))
-	testing.expect_value(t, argument_span(Expr(&ident)), sp.from_bounds(3, 8))
+	testing.expect_value(t, argument_span(expr_to_argument(&ident)), sp.from_bounds(3, 8))
 	testing.expect_value(t, argument_span(nil), sp.SPAN_NONE)
+
+	// Flattened Argument / Array_Elem conversions (nil, spread, elision, expr)
+	_, nil_arg_ok := argument_as_expr(nil)
+	testing.expect(t, !nil_arg_ok, "nil Argument is not Expr")
+	_, spread_arg_ok := argument_as_expr(&spread)
+	testing.expect(t, !spread_arg_ok, "Spread_Element Argument is not Expr")
+	rt_arg_expr, rt_arg_ok := argument_as_expr(expr_to_argument(&ident))
+	testing.expect(t, rt_arg_ok && expr_rawptr(rt_arg_expr) == rawptr(&ident), "Argument expr round-trip")
 
 	testing.expect_value(t, array_elem_span(&elision), sp.from_bounds(5, 5))
 	testing.expect_value(t, array_elem_span(&spread), sp.from_bounds(2, 7))
-	testing.expect_value(t, array_elem_span(Expr(&ident)), sp.from_bounds(3, 8))
+	testing.expect_value(t, array_elem_span(expr_to_array_elem(&ident)), sp.from_bounds(3, 8))
+	testing.expect_value(t, array_elem_span(nil), sp.SPAN_NONE)
+
+	_, nil_el_ok := array_elem_as_expr(nil)
+	testing.expect(t, !nil_el_ok, "nil Array_Elem is not Expr")
+	_, spread_el_ok := array_elem_as_expr(&spread)
+	testing.expect(t, !spread_el_ok, "Spread_Element Array_Elem is not Expr")
+	_, elision_el_ok := array_elem_as_expr(&elision)
+	testing.expect(t, !elision_el_ok, "Elision Array_Elem is not Expr")
+	rt_el_expr, rt_el_ok := array_elem_as_expr(expr_to_array_elem(&ident))
+	testing.expect(t, rt_el_ok && expr_rawptr(rt_el_expr) == rawptr(&ident), "Array_Elem expr round-trip")
+
+	// Ts_Type_Reference inline ident vs qualified name helper
+	tref_inline := Ts_Type_Reference{
+		span  = sp.from_bounds(0, 3),
+		ident = Ident_Ref{span = sp.from_bounds(0, 3), name = "Foo"},
+	}
+	if id_ref, ok := ts_type_ref_name(&tref_inline).(^Ident_Ref); ok {
+		testing.expect_value(t, id_ref.name, "Foo")
+	} else {
+		testing.expect(t, false, "inline Ts_Type_Reference must return &r.ident")
+	}
+	qname := Ts_Qualified_Name{span = sp.from_bounds(0, 5)}
+	tref_qual := Ts_Type_Reference{
+		span      = sp.from_bounds(0, 5),
+		qualified = &qname,
+	}
+	if q, ok := ts_type_ref_name(&tref_qual).(^Ts_Qualified_Name); ok {
+		testing.expect_value(t, q, &qname)
+	} else {
+		testing.expect(t, false, "qualified Ts_Type_Reference must return r.qualified")
+	}
 
 	testing.expect_value(t, for_init_span(&vdecl), sp.from_bounds(0, 12))
 	testing.expect_value(t, for_init_span(Expr(&ident)), sp.from_bounds(3, 8))

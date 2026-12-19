@@ -822,12 +822,12 @@ parse_lhs_expression_rest :: proc(
 					.Private_Field_Expr,
 				)
 			} else if intrinsics.likely(lexer.kind_is_identifier_name(cur_kind(p))) {
-				prop := parse_identifier_name(p)
+				prop_span, prop_flags, prop_name := parse_identifier_name_parts(p)
 				mem_span := end_span(p, lhs_start)
 				if intrinsics.unlikely(has_any_error(p)) {
-					mem_span = span_enclosing(mem_span, ast.expr_span(lhs), prop.span)
+					mem_span = span_enclosing(mem_span, ast.expr_span(lhs), prop_span)
 				}
-				lhs = alloc_static_member_expr(p, mem_span, false, lhs, prop)
+				lhs = alloc_static_member_expr(p, mem_span, false, lhs, prop_span, prop_flags, prop_name)
 			} else {
 				err_span := lexer.token_span(p.cur_tok)
 				_ = _fail_or_error(
@@ -841,13 +841,15 @@ parse_lhs_expression_rest :: proc(
 						found    = token_display_name(p, p.cur_tok),
 					},
 				)
-				prop := alloc_ident_name(p, sp.empty_at(err_span.start), {}, "")
+				prop_span := sp.empty_at(err_span.start)
 				lhs = alloc_static_member_expr(
 					p,
-					span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), prop.span),
+					span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), prop_span),
 					false,
 					lhs,
-					prop,
+					prop_span,
+					{},
+					"",
 				)
 				return _finish_optional_chain(p, lhs, in_optional)
 			}
@@ -948,13 +950,15 @@ parse_lhs_expression_rest :: proc(
 					.Private_Field_Expr,
 				)
 			} else if lexer.kind_is_identifier_name(cur_kind(p)) {
-				prop := parse_identifier_name(p)
+				prop_span, prop_flags, prop_name := parse_identifier_name_parts(p)
 				lhs = alloc_static_member_expr(
 					p,
-					span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), prop.span),
+					span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), prop_span),
 					true,
 					lhs,
-					prop,
+					prop_span,
+					prop_flags,
+					prop_name,
 				)
 			} else if is_ts(p) && (at(p, .L_Angle) || at(p, .Shift_Left)) {
 				type_args := try_parse_type_arguments_in_expression(p)
@@ -1148,7 +1152,7 @@ parse_call_arguments :: proc(p: ^Parser) -> []ast.Argument {
 			small_buf_push(&args, ast.Argument(spread), p.a)
 		} else {
 			arg := parse_assignment_expression_or_higher(p)
-			small_buf_push(&args, ast.Argument(arg), p.a)
+			small_buf_push(&args, ast.expr_to_argument(arg), p.a)
 		}
 
 		if !eat(p, .Comma) {
@@ -1331,15 +1335,26 @@ parse_primary_expression :: proc(p: ^Parser) -> ast.Expr {
 }
 
 @(require_results)
-parse_identifier_name :: #force_inline proc(p: ^Parser) -> ^ast.Ident_Name {
+parse_identifier_name_parts :: #force_inline proc(
+	p: ^Parser,
+) -> (
+	span: sp.Span,
+	flags: ast.Ident_Flags,
+	name: string,
+) {
 	tok := p.cur_tok
-	span := lexer.token_span(tok)
-	name := cur_ident_str(p)
-	flags: ast.Ident_Flags
+	span = lexer.token_span(tok)
+	name = cur_ident_str(p)
 	if intrinsics.unlikely(lexer.token_is_escaped(tok)) {
 		flags += {.Has_Escapes}
 	}
 	bump_any(p)
+	return span, flags, name
+}
+
+@(require_results)
+parse_identifier_name :: #force_inline proc(p: ^Parser) -> ^ast.Ident_Name {
+	span, flags, name := parse_identifier_name_parts(p)
 	return alloc_ident_name(p, span, flags, name)
 }
 
@@ -1737,7 +1752,7 @@ parse_array_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Array_Expr {
 		}
 
 		el := parse_assignment_expression_or_higher(p)
-		small_buf_push(&elems, ast.Array_Elem(el), p.a)
+		small_buf_push(&elems, ast.expr_to_array_elem(el), p.a)
 
 		if !eat(p, .Comma) {
 			break
@@ -2240,15 +2255,15 @@ _parse_new_callee :: proc(p: ^Parser) -> (callee: ast.Expr, has_unparen_import: 
 					.Private_Field_Expr,
 				)
 			} else if lexer.kind_is_identifier_name(cur_kind(p)) {
-				prop := parse_identifier_name(p)
-				lhs = alloc_node(
+				prop_span, prop_flags, prop_name := parse_identifier_name_parts(p)
+				lhs = alloc_static_member_expr(
 					p,
-					ast.Static_Member_Expr{
-						span     = span_enclosing(end_span(p, start), ast.expr_span(lhs), prop.span),
-						object   = lhs,
-						property = prop,
-					},
-					.Static_Member_Expr,
+					span_enclosing(end_span(p, start), ast.expr_span(lhs), prop_span),
+					false,
+					lhs,
+					prop_span,
+					prop_flags,
+					prop_name,
 				)
 			} else {
 				err_span := lexer.token_span(p.cur_tok)

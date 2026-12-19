@@ -586,7 +586,7 @@ test_enum_data_eval_arithmetic_bitwise_strings_and_refs :: proc(t: ^testing.T) {
 	// Cross-enum static member access `Flags.B` and computed access `Other["S"]`.
 	flags_ref := ast.Ident_Ref{name = "Flags", reference_id = syntax.REFERENCE_ID_NONE}
 	prop_b := ast.Ident_Name{name = "B"}
-	static_flags_b := ast.Static_Member_Expr{object = &flags_ref, property = &prop_b}
+	static_flags_b := ast.Static_Member_Expr{object = &flags_ref, property = prop_b}
 	val, ok = evaluate_enum_expr(&ed, &sc, e2_sym, &static_flags_b, context.allocator)
 	testing.expect(t, ok)
 	testing.expect_value(t, val.number, 2.0)

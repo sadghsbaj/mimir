@@ -93,7 +93,7 @@ parse_arrow_function_rest_ts :: proc(
 	start: u32,
 	type_params: ^ast.Ts_Type_Parameter_Declaration,
 	params: ^ast.Formal_Parameters,
-	return_type: ^ast.Ts_Type_Annotation,
+	return_type: ast.Ts_Type,
 	is_async: bool,
 	pure := false,
 ) -> ^ast.Arrow_Function_Expr {
@@ -108,7 +108,7 @@ finish_arrow_function_expr :: proc(
 	start: u32,
 	type_params: ^ast.Ts_Type_Parameter_Declaration,
 	params: ^ast.Formal_Parameters,
-	return_type: ^ast.Ts_Type_Annotation,
+	return_type: ast.Ts_Type,
 	body: ast.Arrow_Function_Body,
 	is_expr: bool,
 	is_async: bool,
@@ -130,7 +130,7 @@ finish_arrow_function_expr :: proc(
 		span = enclose_span(span, type_params.span)
 	}
 	if return_type != nil {
-		span = enclose_span(span, return_type.span)
+		span = enclose_span(span, ast.ts_type_span(return_type))
 	}
 	return alloc_node(
 		p,
@@ -194,7 +194,7 @@ try_parse_generic_arrow_function :: #force_no_inline proc(
 		return nil, false
 	}
 
-	return_type: ^ast.Ts_Type_Annotation
+	return_type: ast.Ts_Type
 	if at(p, .Colon) {
 		return_type = parse_ts_return_type_annotation(p)
 	}
@@ -282,7 +282,7 @@ _finish_committed_generic_arrow :: proc(
 		return make_invalid_expr(p, end_span(p, start), last_diag_idx(p))
 	}
 
-	return_type: ^ast.Ts_Type_Annotation
+	return_type: ast.Ts_Type
 	if at(p, .Colon) {
 		return_type = parse_ts_return_type_annotation(p)
 	}
@@ -374,7 +374,7 @@ _try_parse_ts_typed_arrow_after_lparen_impl :: proc(
 		return nil, false
 	}
 
-	return_type: ^ast.Ts_Type_Annotation
+	return_type: ast.Ts_Type
 	if at(p, .Colon) {
 		return_type = parse_ts_return_type_annotation(p)
 	}
@@ -437,7 +437,7 @@ try_parse_ts_typed_arrow_after_first_ident :: #force_no_inline proc(
 	if intrinsics.unlikely(has_any_error(p)) {
 		param_span = span_enclosing(param_span, ident_span)
 		if type_ann != nil {
-			param_span = span_enclosing(param_span, type_ann.span)
+			param_span = span_enclosing(param_span, ast.ts_type_span(type_ann))
 		}
 		if init != nil {
 			param_span = span_enclosing(param_span, ast.expr_span(init))
@@ -495,7 +495,7 @@ try_parse_ts_typed_arrow_after_first_ident :: #force_no_inline proc(
 		return nil, false
 	}
 
-	return_type: ^ast.Ts_Type_Annotation
+	return_type: ast.Ts_Type
 	if at(p, .Colon) {
 		return_type = parse_ts_return_type_annotation(p)
 	}
@@ -546,7 +546,7 @@ try_parse_ts_typed_arrow_with_first_param :: #force_no_inline proc(
 		return nil, false
 	}
 
-	return_type: ^ast.Ts_Type_Annotation
+	return_type: ast.Ts_Type
 	if at(p, .Colon) {
 		return_type = parse_ts_return_type_annotation(p)
 	}

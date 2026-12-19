@@ -101,7 +101,7 @@ test_dialect_visit_extra_stmts_module_and_instance_script :: proc(t: ^testing.T)
 @(private = "file")
 _Each_Hook_State :: struct {
 	each_pat:   ast.Binding_Pattern,
-	each_type:  ^ast.Ts_Type_Annotation,
+	each_type:  ast.Ts_Type,
 	idx_pat:    ast.Binding_Pattern,
 	body_expr:  ast.Expr,
 	each_scope: syntax.Scope_Id,

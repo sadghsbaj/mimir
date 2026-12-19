@@ -739,7 +739,7 @@ _eval_static_member :: proc(
 	Enum_Member_Value,
 	bool,
 ) {
-	if mem_expr == nil || mem_expr.property == nil {
+	if mem_expr == nil {
 		return {}, false
 	}
 	obj_ident, is_ident := ast.expr_without_parens(mem_expr.object).(^ast.Ident_Ref)

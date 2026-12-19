@@ -123,8 +123,8 @@ test_svelte_redteam_fast_path_member_chain_and_literals :: proc(t: ^testing.T) {
 		}
 		#partial switch e in et.expr {
 		case ^js_ast.Static_Member_Expr:
-			if e.property != nil && e.property.name == "name" {
-				if inner, ok2 := e.object.(^js_ast.Static_Member_Expr); ok2 && inner.property != nil && inner.property.name == "profile" {
+			if e.property.name == "name" {
+				if inner, ok2 := e.object.(^js_ast.Static_Member_Expr); ok2 && inner.property.name == "profile" {
 					if root, ok3 := inner.object.(^js_ast.Ident_Ref); ok3 && root.name == "user" {
 						found_chain = true
 					}

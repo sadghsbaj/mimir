@@ -1,12 +1,12 @@
 #+vet explicit-allocators
 package ast
 
-// Concrete AST node kind discriminant (1..=180 active JS+TS, 0 = Invalid).
+// Concrete AST node kind discriminant (1..=179 active JS+TS, 0 = Invalid).
 // Reserved ranges:
-//   181..=195: future JS/TS nodes
+//   180..=195: future JS/TS nodes
 //   196..=223: JSX/TSX nodes
 //   224..=255: embedded host formats (Svelte/Vue/etc.)
-// Active enum values 1..=180 match the 1-based variant tag order of `Ast_Node` exactly.
+// Active enum values 1..=179 match the 1-based variant tag order of `Ast_Node` exactly.
 Ast_Kind :: enum u8 {
 	Invalid = 0,
 
@@ -159,62 +159,61 @@ Ast_Kind :: enum u8 {
 	Ts_Method_Signature              = 128,
 	Ts_Construct_Signature_Declaration = 129,
 
-	// 130..=139: TS Exprs, Params & Annotations (10)
+	// 130..=138: TS Exprs & Params (9)
 	Ts_This_Parameter               = 130,
-	Ts_Type_Annotation              = 131,
-	Ts_Type_Parameter_Declaration   = 132,
-	Ts_Type_Parameter               = 133,
-	Ts_Type_Parameter_Instantiation = 134,
-	Ts_As_Expr                      = 135,
-	Ts_Satisfies_Expr               = 136,
-	Ts_Type_Assertion               = 137,
-	Ts_Non_Null_Expr                = 138,
-	Ts_Instantiation_Expr           = 139,
+	Ts_Type_Parameter_Declaration   = 131,
+	Ts_Type_Parameter               = 132,
+	Ts_Type_Parameter_Instantiation = 133,
+	Ts_As_Expr                      = 134,
+	Ts_Satisfies_Expr               = 135,
+	Ts_Type_Assertion               = 136,
+	Ts_Non_Null_Expr                = 137,
+	Ts_Instantiation_Expr           = 138,
 
-	// 140..=153: TS Keyword Types (14)
-	Ts_Any_Keyword       = 140,
-	Ts_BigInt_Keyword    = 141,
-	Ts_Boolean_Keyword   = 142,
-	Ts_Intrinsic_Keyword = 143,
-	Ts_Never_Keyword     = 144,
-	Ts_Null_Keyword      = 145,
-	Ts_Number_Keyword    = 146,
-	Ts_Object_Keyword    = 147,
-	Ts_String_Keyword    = 148,
-	Ts_Symbol_Keyword    = 149,
-	Ts_This_Type         = 150,
-	Ts_Undefined_Keyword = 151,
-	Ts_Unknown_Keyword   = 152,
-	Ts_Void_Keyword      = 153,
+	// 139..=152: TS Keyword Types (14)
+	Ts_Any_Keyword       = 139,
+	Ts_BigInt_Keyword    = 140,
+	Ts_Boolean_Keyword   = 141,
+	Ts_Intrinsic_Keyword = 142,
+	Ts_Never_Keyword     = 143,
+	Ts_Null_Keyword      = 144,
+	Ts_Number_Keyword    = 145,
+	Ts_Object_Keyword    = 146,
+	Ts_String_Keyword    = 147,
+	Ts_Symbol_Keyword    = 148,
+	Ts_This_Type         = 149,
+	Ts_Undefined_Keyword = 150,
+	Ts_Unknown_Keyword   = 151,
+	Ts_Void_Keyword      = 152,
 
-	// 154..=180: TS Compound, Named & JSDoc Types (27)
-	Ts_Array_Type                 = 154,
-	Ts_Conditional_Type           = 155,
-	Ts_Constructor_Type           = 156,
-	Ts_Function_Type              = 157,
-	Ts_Import_Type                = 158,
-	Ts_Import_Type_Qualified_Name = 159,
-	Ts_Indexed_Access_Type        = 160,
-	Ts_Infer_Type                 = 161,
-	Ts_Intersection_Type          = 162,
-	Ts_Literal_Type               = 163,
-	Ts_Mapped_Type                = 164,
-	Ts_Named_Tuple_Member         = 165,
-	Ts_Optional_Type              = 166,
-	Ts_Rest_Type                  = 167,
-	Ts_Parenthesized_Type         = 168,
-	Ts_Template_Literal_Type      = 169,
-	Ts_Tuple_Type                 = 170,
-	Ts_Type_Literal               = 171,
-	Ts_Type_Operator              = 172,
-	Ts_Type_Predicate             = 173,
-	Ts_Type_Query                 = 174,
-	Ts_Type_Reference             = 175,
-	Ts_Qualified_Name             = 176,
-	Ts_Union_Type                 = 177,
-	Jsdoc_Nullable_Type           = 178,
-	Jsdoc_Non_Nullable_Type       = 179,
-	Jsdoc_Unknown_Type            = 180,
+	// 153..=179: TS Compound, Named & JSDoc Types (27)
+	Ts_Array_Type                 = 153,
+	Ts_Conditional_Type           = 154,
+	Ts_Constructor_Type           = 155,
+	Ts_Function_Type              = 156,
+	Ts_Import_Type                = 157,
+	Ts_Import_Type_Qualified_Name = 158,
+	Ts_Indexed_Access_Type        = 159,
+	Ts_Infer_Type                 = 160,
+	Ts_Intersection_Type          = 161,
+	Ts_Literal_Type               = 162,
+	Ts_Mapped_Type                = 163,
+	Ts_Named_Tuple_Member         = 164,
+	Ts_Optional_Type              = 165,
+	Ts_Rest_Type                  = 166,
+	Ts_Parenthesized_Type         = 167,
+	Ts_Template_Literal_Type      = 168,
+	Ts_Tuple_Type                 = 169,
+	Ts_Type_Literal               = 170,
+	Ts_Type_Operator              = 171,
+	Ts_Type_Predicate             = 172,
+	Ts_Type_Query                 = 173,
+	Ts_Type_Reference             = 174,
+	Ts_Qualified_Name             = 175,
+	Ts_Union_Type                 = 176,
+	Jsdoc_Nullable_Type           = 177,
+	Jsdoc_Non_Nullable_Type       = 178,
+	Jsdoc_Unknown_Type            = 179,
 
 	// 196..=201: JSX / TSX Nodes (6)
 	Jsx_Element           = 196,
@@ -229,8 +228,8 @@ Ast_Kind :: enum u8 {
 }
 
 AST_KIND_ACTIVE_MIN :: u8(1)
-AST_KIND_ACTIVE_MAX :: u8(180)
-AST_KIND_FUTURE_MIN :: u8(181)
+AST_KIND_ACTIVE_MAX :: u8(179)
+AST_KIND_FUTURE_MIN :: u8(180)
 AST_KIND_FUTURE_MAX :: u8(195)
 AST_KIND_JSX_MIN :: u8(196)
 AST_KIND_JSX_ACTIVE_MAX :: u8(201)

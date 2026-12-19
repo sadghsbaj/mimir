@@ -3227,7 +3227,7 @@ parse_each_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> N
 	expr: js_ast.Expr
 	expr_span := sp.SPAN_NONE
 	ctx_pat: js_ast.Binding_Pattern
-	ctx_type: ^js_ast.Ts_Type_Annotation
+	ctx_type: js_ast.Ts_Type
 	ctx_span := sp.SPAN_NONE
 	has_ctx := false
 	index_name := ""
@@ -3525,10 +3525,10 @@ parse_await_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> 
 	expr_span := sp.SPAN_NONE
 	form := Await_Form.Pending_Only
 	value_pat: js_ast.Binding_Pattern
-	value_type: ^js_ast.Ts_Type_Annotation
+	value_type: js_ast.Ts_Type
 	value_span := sp.SPAN_NONE
 	error_pat: js_ast.Binding_Pattern
-	error_type: ^js_ast.Ts_Type_Annotation
+	error_type: js_ast.Ts_Type
 	error_span := sp.SPAN_NONE
 	has_pending := false
 	has_then := false
@@ -4061,22 +4061,18 @@ parse_embedded_expr :: proc(
 							cur_expr: js_ast.Expr = root_ptr
 							for si in 0 ..< seg_count {
 								pspan := sc_span(&p.sc, seg_starts[si], seg_ends[si])
-								pname_ptr, perr := arena.alloc_clone(p.a, js_ast.Ident_Name{
-									span = pspan,
-									id   = nid,
-									name = p.sc.src[seg_starts[si]:seg_ends[si]],
-								})
-								if perr != nil {
-									emit_oom(p)
-									return nil, pspan, false
-								}
+								pid := nid
 								nid += 1
 								mspan := sc_span(&p.sc, expr_start, seg_ends[si])
 								mem_ptr, merr := arena.alloc_clone(p.a, js_ast.Static_Member_Expr{
 									span     = mspan,
 									id       = nid,
 									object   = cur_expr,
-									property = pname_ptr,
+									property = js_ast.Ident_Name{
+										span = pspan,
+										id   = pid,
+										name = p.sc.src[seg_starts[si]:seg_ends[si]],
+									},
 								})
 								if merr != nil {
 									emit_oom(p)

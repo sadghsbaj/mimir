@@ -839,7 +839,7 @@ is_array_mutation_call :: proc(call: ^ast.Call_Expr) -> bool {
 	}
 	unwrapped := ast.expr_without_parens(call.callee)
 	mem_expr, ok := unwrapped.(^ast.Static_Member_Expr)
-	if !ok || mem_expr == nil || mem_expr.property == nil {
+	if !ok || mem_expr == nil {
 		return false
 	}
 	prop := mem_expr.property.name
@@ -894,12 +894,11 @@ _is_narrowing_typeof_operands :: proc(e1, e2: ast.Expr) -> bool {
 @(private = "file", require_results)
 _has_narrowable_argument :: proc(call: ^ast.Call_Expr) -> bool {
 	for arg in call.arguments {
-		switch a in arg {
-		case ^ast.Spread_Element:
+		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			if a != nil && contains_narrowable_reference(a.argument) {
 				return true
 			}
-		case ast.Expr:
+		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 			if contains_narrowable_reference(a) {
 				return true
 			}

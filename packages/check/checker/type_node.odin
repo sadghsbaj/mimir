@@ -18,23 +18,22 @@ import ct "mimir_check:types"
 @(require_results)
 is_const_type_reference :: proc "contextless" (tn: ast.Ts_Type) -> bool {
 	ref, ok := tn.(^ast.Ts_Type_Reference)
-	if !ok || ref == nil || ref.type_arguments != nil {
+	if !ok || ref == nil || ref.type_arguments != nil || ref.qualified != nil {
 		return false
 	}
-	id, id_ok := ref.type_name.(^ast.Ident_Ref)
-	return id_ok && id != nil && id.name == "const"
+	return ref.ident.name == "const"
 }
 
 @(require_results)
 get_type_from_type_annotation :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
-	ann: ^ast.Ts_Type_Annotation,
+	ann: ast.Ts_Type,
 ) -> ct.Type_Id {
 	if ann == nil {
 		return ct.TYPE_NONE
 	}
-	return get_type_from_type_node(c, file_id, ann.type_annotation)
+	return get_type_from_type_node(c, file_id, ann)
 }
 
 // Resolve any of the 38 `ast.Ts_Type` AST variants into an interned `ct.Type_Id`.
@@ -703,7 +702,7 @@ _build_signature_from_parts :: proc(
 	type_params_decl: ^ast.Ts_Type_Parameter_Declaration,
 	this_param: ^ast.Ts_This_Parameter,
 	formal_params: ^ast.Formal_Parameters,
-	return_type_ann: ^ast.Ts_Type_Annotation,
+	return_type_ann: ast.Ts_Type,
 	is_method: bool,
 	is_abstract: bool,
 ) -> ct.Sig_Id {
@@ -774,7 +773,7 @@ _build_signature_from_parts :: proc(
 	ret_t := ct.TYPE_ANY
 	pred: ct.Type_Predicate_Info
 	if return_type_ann != nil {
-		if tp, is_pred := return_type_ann.type_annotation.(^ast.Ts_Type_Predicate); is_pred && tp != nil {
+		if tp, is_pred := return_type_ann.(^ast.Ts_Type_Predicate); is_pred && tp != nil {
 			ret_t = ct.TYPE_VOID if tp.asserts else ct.TYPE_BOOLEAN
 			pred = _build_type_predicate(c, file_id, tp, params_buf[:])
 		} else {
@@ -841,18 +840,18 @@ _type_from_type_reference :: proc(
 		return ct.TYPE_ERROR
 	}
 
-	sym_id, found := _resolve_type_name(c, file_id, ref.id, ref.type_name)
+	sym_id, found := _resolve_type_name(c, file_id, ref.id, ast.ts_type_ref_name(ref))
 	if !found || sym_id == binder.SYMBOL_ID_NONE {
 		// Check if it exists as a value-only symbol for a crisp error code.
-		if id_ref, ok := ref.type_name.(^ast.Ident_Ref); ok && id_ref != nil {
-			if atom, a_ok := lookup_pb_atom(c, id_ref.name); a_ok {
+		if ref.qualified == nil {
+			if atom, a_ok := lookup_pb_atom(c, ref.ident.name); a_ok {
 				val_sym := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_VALUE_MASK)
 				if val_sym != binder.SYMBOL_ID_NONE {
-					emit_diag(c, file_id, ref.span, diag.DIAG_T_VALUE_ONLY_TYPE, "value_used_as_type", "type", id_ref.name)
+					emit_diag(c, file_id, ref.span, diag.DIAG_T_VALUE_ONLY_TYPE, "value_used_as_type", "type", ref.ident.name)
 					return ct.TYPE_ERROR
 				}
 			}
-			emit_diag(c, file_id, ref.span, diag.DIAG_T_CANNOT_FIND_NAME, "cannot_find_type", "type name", id_ref.name)
+			emit_diag(c, file_id, ref.span, diag.DIAG_T_CANNOT_FIND_NAME, "cannot_find_type", "type name", ref.ident.name)
 		} else {
 			emit_diag(c, file_id, ref.span, diag.DIAG_T_CANNOT_FIND_NAME, "cannot_find_type", "type name", "")
 		}

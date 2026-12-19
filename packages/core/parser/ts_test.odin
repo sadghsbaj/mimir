@@ -287,8 +287,9 @@ test_ts_erasable_span_invariants :: proc(t: ^testing.T) {
 		d := vd.declarations[0]
 		testing.expect(t, d.type_annotation != nil, "declarator has type annotation")
 		if d.type_annotation != nil {
-			ann_src := src[d.type_annotation.span.start:d.type_annotation.span.end]
-			testing.expect_value(t, ann_src, ": number")
+			ann_sp := ast.ts_type_span(d.type_annotation)
+			ann_src := src[ann_sp.start:ann_sp.end]
+			testing.expect_value(t, ann_src, "number")
 		}
 		as_expr, is_as := d.init.(^ast.Ts_As_Expr)
 		testing.expect(t, is_as && as_expr != nil, "init is Ts_As_Expr")
@@ -315,8 +316,9 @@ test_ts_erasable_span_invariants :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, fn.return_type != nil, "fn has return_type")
 		if fn.return_type != nil {
-			rt_src := src[fn.return_type.span.start:fn.return_type.span.end]
-			testing.expect_value(t, rt_src, ": T")
+			rt_sp := ast.ts_type_span(fn.return_type)
+			rt_src := src[rt_sp.start:rt_sp.end]
+			testing.expect_value(t, rt_src, "T")
 		}
 	}
 }

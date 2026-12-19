@@ -655,9 +655,30 @@ _strip_enter_node :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Co
 			_push_delete(c, n.span.start, n.span.end)
 			return .Skip_Children
 		}
-	case ^ast.Ts_Type_Annotation:
-		_push_delete(c, n.span.start, n.span.end)
-		return .Skip_Children
+	case ^ast.Variable_Declarator:
+		if n.type_annotation != nil {
+			_push_delete_type_ann(c, n.type_annotation)
+		}
+	case ^ast.Catch_Param:
+		if n.type_annotation != nil {
+			_push_delete_type_ann(c, n.type_annotation)
+		}
+	case ^ast.Function_Node:
+		if n.return_type != nil {
+			_push_delete_type_ann(c, n.return_type)
+		}
+	case ^ast.Arrow_Function_Expr:
+		if n.return_type != nil {
+			_push_delete_type_ann(c, n.return_type)
+		}
+	case ^ast.Formal_Parameter_Rest:
+		if n.type_annotation != nil {
+			_push_delete_type_ann(c, n.type_annotation)
+		}
+	case ^ast.Accessor_Property:
+		if n.type_annotation != nil {
+			_push_delete_type_ann(c, n.type_annotation)
+		}
 	case ^ast.Ts_Type_Parameter_Declaration:
 		_push_delete(c, n.span.start, n.span.end)
 		return .Skip_Children
@@ -701,6 +722,9 @@ _strip_enter_node :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Co
 				_push_delete(c, mark, mark + 1)
 			}
 		}
+		if n.type_annotation != nil {
+			_push_delete_type_ann(c, n.type_annotation)
+		}
 	case ^ast.Formal_Parameter:
 		if .Optional in n.flags {
 			pat_sp := ast.pattern_span(n.pattern)
@@ -709,8 +733,25 @@ _strip_enter_node :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Co
 				_push_delete(c, mark, mark + 1)
 			}
 		}
+		if n.type_annotation != nil {
+			_push_delete_type_ann(c, n.type_annotation)
+		}
 	}
 	return .Continue
+}
+
+@(private = "file")
+_push_delete_type_ann :: proc(c: ^_Strip_Collector, ty: ast.Ts_Type) {
+	ts := ast.ts_type_span(ty)
+	if !sp.is_valid(ts) {
+		return
+	}
+	del_start := ts.start
+	before := _skip_ws_backward(c.src, del_start)
+	if before > 0 && c.src[before - 1] == ':' {
+		del_start = before - 1
+	}
+	_push_delete(c, del_start, ts.end)
 }
 
 @(private = "file")

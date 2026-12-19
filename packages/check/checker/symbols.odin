@@ -999,7 +999,7 @@ _resolve_heritage_symbol :: proc(
 			binder.SYMBOL_TYPE_MASK | binder.SYMBOL_VALUE_MASK | {.Alias},
 		)
 	case ^ast.Static_Member_Expr:
-		if e == nil || e.property == nil {
+		if e == nil {
 			return binder.SYMBOL_ID_NONE
 		}
 		left_sym := _resolve_heritage_symbol(c, file_id, context_node, e.object)

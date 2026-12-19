@@ -3165,14 +3165,13 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 		if e != nil {
 			_enter_node(b, e, e.id)
 			for elem in e.elements {
-				switch el in elem {
-				case ^ast.Spread_Element:
+				if el, is_spread := elem.(^ast.Spread_Element); is_spread {
 					_visit_spread_element(b, el)
-				case ^ast.Elision:
+				} else if el, is_el := elem.(^ast.Elision); is_el {
 					if el != nil {
 						_visit_leaf_node(b, el, el.id)
 					}
-				case ast.Expr:
+				} else if el, is_expr := ast.array_elem_as_expr(elem); is_expr {
 					_visit_expr(b, el)
 				}
 			}
@@ -3680,10 +3679,9 @@ _visit_call_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Call_Expr) {
 
 _visit_arguments :: proc(b: ^Semantic_Builder, args: []ast.Argument) {
 	for arg in args {
-		switch a in arg {
-		case ^ast.Spread_Element:
+		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			_visit_spread_element(b, a)
-		case ast.Expr:
+		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 			_visit_expr(b, a)
 		}
 	}
@@ -3812,7 +3810,7 @@ _visit_member_expr :: proc(b: ^Semantic_Builder, mem_expr: ast.Member_Expr) {
 			}
 			_enter_node(b, m, m.id)
 			_visit_expr(b, m.object)
-			_visit_ident_name(b, m.property)
+			_visit_ident_name(b, &m.property)
 			_leave_node_no_check(b)
 		}
 	case ^ast.Private_Field_Expr:
@@ -3877,7 +3875,7 @@ _visit_member_expr_iter :: proc(b: ^Semantic_Builder, root: ast.Member_Expr) {
 			_visit_expr(b, m.expression)
 			_leave_node_no_check(b)
 		case ^ast.Static_Member_Expr:
-			_visit_ident_name(b, m.property)
+			_visit_ident_name(b, &m.property)
 			_leave_node_no_check(b)
 		case ^ast.Private_Field_Expr:
 			_visit_private_ident(b, m.field)
@@ -4858,13 +4856,11 @@ _visit_ts_this_param :: proc(b: ^Semantic_Builder, tp: ^ast.Ts_This_Parameter) {
 	_leave_node(b, tp)
 }
 
-_visit_ts_type_annotation :: proc(b: ^Semantic_Builder, ann: ^ast.Ts_Type_Annotation) {
+_visit_ts_type_annotation :: #force_inline proc(b: ^Semantic_Builder, ann: ast.Ts_Type) {
 	if ann == nil {
 		return
 	}
-	_enter_node(b, ann, ann.id)
-	_visit_ts_type(b, ann.type_annotation)
-	_leave_node_no_check(b)
+	_visit_ts_type(b, ann)
 }
 
 _visit_ts_type_param_decl :: proc(b: ^Semantic_Builder, decl: ^ast.Ts_Type_Parameter_Declaration) {
@@ -5254,7 +5250,11 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 		if t != nil {
 			_enter_node(b, t, t.id)
 			b.current_reference_flags = {.Type}
-			_visit_ts_type_name(b, t.type_name)
+			if t.qualified != nil {
+				_visit_ts_type_name(b, t.qualified)
+			} else {
+				_visit_ident_ref(b, &t.ident)
+			}
 			b.current_reference_flags = {}
 			if t.type_arguments != nil {
 				_visit_ts_type_param_inst(b, t.type_arguments)

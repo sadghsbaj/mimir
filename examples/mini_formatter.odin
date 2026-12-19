@@ -335,11 +335,10 @@ _emit_expr :: proc(f: ^_Formatter, expr: ast.Expr) {
 			if i > 0 {
 				strings.write_string(f.sb, ", ")
 			}
-			switch a in arg {
-			case ^ast.Spread_Element:
+			if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 				strings.write_string(f.sb, "...")
 				_emit_expr(f, a.argument)
-			case ast.Expr:
+			} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 				_emit_expr(f, a)
 			}
 		}

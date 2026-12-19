@@ -195,7 +195,7 @@ build_realistic_function :: proc(b: ^Ast_Builder, fn_idx: int) -> ^ast.Function_
 	mem_prop := builder_ident_name(b, "length", record_leaf = true)
 	mem_expr := builder_alloc(b, ast.Static_Member_Expr, .Static_Member_Expr)
 	mem_expr.object = mem_obj
-	mem_expr.property = mem_prop
+	mem_expr.property = mem_prop^
 	mem_expr.span = sp.from_bounds(mem_start, b.cursor)
 	test_bin := builder_alloc(b, ast.Binary_Expr, .Binary_Expr)
 	test_bin.op = .Less_Than
@@ -254,7 +254,7 @@ build_realistic_function :: proc(b: ^Ast_Builder, fn_idx: int) -> ^ast.Function_
 	callee_prop := builder_ident_name(b, "push", record_leaf = true)
 	callee_mem := builder_alloc(b, ast.Static_Member_Expr, .Static_Member_Expr)
 	callee_mem.object = callee_obj
-	callee_mem.property = callee_prop
+	callee_mem.property = callee_prop^
 	callee_mem.span = sp.from_bounds(callee_start, b.cursor)
 
 	call_args, err_ca := arena.alloc_slice(b.ar, ast.Argument, 2)
@@ -268,18 +268,18 @@ build_realistic_function :: proc(b: ^Ast_Builder, fn_idx: int) -> ^ast.Function_
 	a0_bin.left = a0_lhs
 	a0_bin.right = a0_rhs
 	a0_bin.span = sp.from_bounds(a0_start, b.cursor)
-	call_args[0] = ast.Expr(a0_bin)
+	call_args[0] = a0_bin
 
 	a1_start := b.cursor
 	a1_callee := builder_ident_ref(b, "helper")
 	a1_args, err_a1 := arena.alloc_slice(b.ar, ast.Argument, 1)
 	assert(err_a1 == nil)
-	a1_args[0] = ast.Expr(builder_ident_ref(b, "i", record_leaf = true))
+	a1_args[0] = builder_ident_ref(b, "i", record_leaf = true)
 	a1_call := builder_alloc(b, ast.Call_Expr, .Call_Expr)
 	a1_call.callee = a1_callee
 	a1_call.arguments = a1_args
 	a1_call.span = sp.from_bounds(a1_start, b.cursor)
-	call_args[1] = ast.Expr(a1_call)
+	call_args[1] = a1_call
 
 	outer_call := builder_alloc(b, ast.Call_Expr, .Call_Expr)
 	outer_call.callee = callee_mem

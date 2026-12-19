@@ -455,7 +455,7 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 				bump_any(p)
 			}
 
-			rest_type_ann: ^ast.Ts_Type_Annotation
+			rest_type_ann: ast.Ts_Type
 			if ts {
 				rest_type_ann = parse_ts_type_annotation(p)
 			}
@@ -489,7 +489,7 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 				}
 			}
 			if rest_type_ann != nil {
-				rest_span = span_enclosing(rest_span, rest_type_ann.span)
+				rest_span = span_enclosing(rest_span, ast.ts_type_span(rest_type_ann))
 			}
 			rest = alloc_node(
 				p,
@@ -584,7 +584,7 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 				)
 			}
 		}
-		type_ann: ^ast.Ts_Type_Annotation
+		type_ann: ast.Ts_Type
 		if ts {
 			if eat(p, .Question) {
 				param_flags += {.Optional}
@@ -612,7 +612,7 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 			}
 		}
 		if type_ann != nil {
-			param_span = span_enclosing(param_span, type_ann.span)
+			param_span = span_enclosing(param_span, ast.ts_type_span(type_ann))
 		}
 		if init != nil {
 			param_span = span_enclosing(param_span, ast.expr_span(init))

@@ -671,7 +671,7 @@ check_class_property_initialization :: proc(
 	for elem in cls.body.body {
 		prop_key: ast.Property_Key
 		prop_flags: ast.Class_Member_Flags
-		prop_ann: ^ast.Ts_Type_Annotation
+		prop_ann: ast.Ts_Type
 		prop_val: ast.Expr
 		prop_span: sp.Span
 		is_prop := false
@@ -1585,7 +1585,7 @@ _get_type_at_flow_call :: proc(
 		} else if sig.predicate.kind == .Asserts_Identifier {
 			pidx := int(sig.predicate.param_index)
 			if pidx >= 0 && pidx < len(call.arguments) {
-				if arg_expr, ok := call.arguments[pidx].(ast.Expr); ok && arg_expr != nil {
+				if arg_expr, ok := ast.argument_as_expr(call.arguments[pidx]); ok && arg_expr != nil {
 					if _is_always_false_expr(arg_expr) {
 						return Flow_Result{type_id = ct.TYPE_SILENT_NEVER}, true
 					}
@@ -2777,7 +2777,7 @@ _narrow_by_call :: proc(
 
 	// 1. Special built-in `Array.isArray(x)` (supports `T[]`, `readonly T[]`, tuples, `unknown`, `noLib`, discriminants).
 	if _is_array_is_array_call(call) && len(call.arguments) >= 1 {
-		if arg_expr, ok := call.arguments[0].(ast.Expr); ok && arg_expr != nil {
+		if arg_expr, ok := ast.argument_as_expr(call.arguments[0]); ok && arg_expr != nil {
 			arg_target := _extract_flow_target_for_walk(w, _unwrap_reference_candidate(arg_expr))
 			if arg_target.valid {
 				if _flow_target_eq(w.target, arg_target) {
@@ -2807,7 +2807,7 @@ _is_array_is_array_call :: proc "contextless" (call: ^ast.Call_Expr) -> bool {
 		return false
 	}
 	sm, is_sm := ast.expr_without_parens(call.callee).(^ast.Static_Member_Expr)
-	if !is_sm || sm == nil || sm.property == nil || sm.property.name != "isArray" {
+	if !is_sm || sm == nil || sm.property.name != "isArray" {
 		return false
 	}
 	ir, is_ir := ast.expr_without_parens(sm.object).(^ast.Ident_Ref)
@@ -2948,7 +2948,7 @@ _narrow_by_type_predicate :: proc(
 		if pidx < 0 || pidx >= len(call.arguments) {
 			return t
 		}
-		ae, ok := call.arguments[pidx].(ast.Expr)
+		ae, ok := ast.argument_as_expr(call.arguments[pidx])
 		if !ok || ae == nil {
 			return t
 		}
@@ -3837,7 +3837,7 @@ _is_flow_reachable_walk :: proc(
 						} else if sig.predicate.kind == .Asserts_Identifier && sig.predicate.type_id == ct.TYPE_NONE {
 							pidx := int(sig.predicate.param_index)
 							if pidx >= 0 && pidx < len(call.arguments) {
-								if ae, ok := call.arguments[pidx].(ast.Expr); ok && _is_always_false_expr(ae) {
+								if ae, ok := ast.argument_as_expr(call.arguments[pidx]); ok && _is_always_false_expr(ae) {
 									res = false
 									done = true
 								}
@@ -4360,7 +4360,7 @@ _expr_terminates_control_flow :: proc(
 			if sig.predicate.kind == .Asserts_Identifier && sig.predicate.type_id == ct.TYPE_NONE {
 				pidx := int(sig.predicate.param_index)
 				if pidx >= 0 && pidx < len(call.arguments) {
-					if ae, ok := call.arguments[pidx].(ast.Expr); ok && _is_always_false_expr(ae) {
+					if ae, ok := ast.argument_as_expr(call.arguments[pidx]); ok && _is_always_false_expr(ae) {
 						return true
 					}
 				}
@@ -4463,7 +4463,7 @@ _extract_flow_target :: proc(
 		}
 		return Flow_Target{is_this = true, valid = true}
 	case ^ast.Static_Member_Expr:
-		if e == nil || e.property == nil {
+		if e == nil {
 			return {}
 		}
 		base := _extract_flow_target(c, file_id, e.object)
@@ -4705,7 +4705,7 @@ _eval_flow_expr_type :: proc(
 			return ct.TYPE_ANY
 		}
 	case ^ast.Static_Member_Expr:
-		if e != nil && e.property != nil {
+		if e != nil {
 			obj_t := _eval_flow_expr_type(c, file_id, e.object)
 			if obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ANY && obj_t != ct.TYPE_ERROR {
 				if prop, ok := get_property_of_type(c, obj_t, intern_str(c, e.property.name)); ok {
@@ -5672,7 +5672,7 @@ _is_evolving_array_mutation_target :: proc "contextless" (
 	}
 	#partial switch par in f.nodes[par_id] {
 	case ^ast.Static_Member_Expr:
-		if par != nil && par.property != nil && ast.expr_id(par.object) == ident_node_id {
+		if par != nil && ast.expr_id(par.object) == ident_node_id {
 			pname := par.property.name
 			if pname == "push" || pname == "unshift" {
 				if call, is_call := f.nodes[gp_id].(^ast.Call_Expr); is_call && call != nil {
@@ -5728,7 +5728,7 @@ _get_type_at_array_mutation :: proc(
 			return {}, false
 		}
 		sm, is_sm := ast.expr_without_parens(n.callee).(^ast.Static_Member_Expr)
-		if !is_sm || sm == nil || sm.property == nil {
+		if !is_sm || sm == nil {
 			return {}, false
 		}
 		obj_target := _extract_flow_target(c, w.file_id, sm.object)
@@ -5745,8 +5745,7 @@ _get_type_at_array_mutation :: proc(
 		}
 		for arg in n.arguments {
 			arg_elem := ct.TYPE_NONE
-			switch a in arg {
-			case ^ast.Spread_Element:
+			if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 				if a != nil {
 					st := _eval_flow_expr_type(c, w.file_id, a.argument)
 					if el, _, is_a := get_array_element_type(c, st); is_a {
@@ -5755,7 +5754,7 @@ _get_type_at_array_mutation :: proc(
 						arg_elem = el2
 					}
 				}
-			case ast.Expr:
+			} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 				if a != nil {
 					arg_elem = widen_fresh_type(c, _eval_flow_expr_type(c, w.file_id, a))
 				}

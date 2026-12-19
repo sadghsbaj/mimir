@@ -200,7 +200,7 @@ dialect_visit_extra_binding_pattern :: proc(
 	ctx: ^Dialect_Ctx,
 	pat: ast.Binding_Pattern,
 	flags: syntax.Symbol_Flags,
-	type_ann: ^ast.Ts_Type_Annotation = nil,
+	type_ann: ast.Ts_Type = nil,
 ) {
 	if ctx == nil || ctx.builder == nil {
 		return

@@ -253,7 +253,7 @@ _parse_variable_declarator :: proc(
 	}
 
 	definite := false
-	type_ann: ^ast.Ts_Type_Annotation
+	type_ann: ast.Ts_Type
 	if ts {
 		if !is_for && at(p, .Bang) {
 			bang_span := lexer.token_span(p.cur_tok)
@@ -301,7 +301,7 @@ _parse_variable_declarator :: proc(
 
 	d_span := enclose_span(end_span(p, d_start), ast.pattern_span(binding))
 	if type_ann != nil {
-		d_span = enclose_span(d_span, type_ann.span)
+		d_span = enclose_span(d_span, ast.ts_type_span(type_ann))
 	}
 	if init != nil {
 		d_span = enclose_span(d_span, ast.expr_span(init))

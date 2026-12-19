@@ -708,7 +708,7 @@ _parse_ts_class_element :: proc(
 		_ = asi(p)
 		span := enclose_span(end_span(p, elem_start), key_span)
 		span = _enclose_decorators(span, decorators)
-		if type_ann != nil { span = enclose_span(span, type_ann.span) }
+		if type_ann != nil { span = enclose_span(span, ast.ts_type_span(type_ann)) }
 		if init != nil { span = enclose_span(span, ast.expr_span(init)) }
 		return alloc_node(p, ast.Accessor_Property{
 			span            = span,
@@ -781,7 +781,7 @@ _parse_ts_class_element :: proc(
 	_ = asi(p)
 	span := enclose_span(end_span(p, elem_start), key_span)
 	span = _enclose_decorators(span, decorators)
-	if type_ann != nil { span = enclose_span(span, type_ann.span) }
+	if type_ann != nil { span = enclose_span(span, ast.ts_type_span(type_ann)) }
 	if init != nil { span = enclose_span(span, ast.expr_span(init)) }
 	return alloc_node(p, ast.Property_Definition{
 		span            = span,

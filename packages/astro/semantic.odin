@@ -695,7 +695,7 @@ _analyze_frontmatter_info :: proc(
 				}
 			case ^js_ast.Call_Expr:
 				if c.check && c.bag != nil && n != nil {
-					if sm, ok := n.callee.(^js_ast.Static_Member_Expr); ok && sm != nil && sm.property != nil && sm.property.name == "glob" {
+					if sm, ok := n.callee.(^js_ast.Static_Member_Expr); ok && sm != nil && sm.property.name == "glob" {
 						if obj, is_id := sm.object.(^js_ast.Ident_Ref); is_id && obj != nil && obj.name == "Astro" {
 							diag.bag_push(
 								c.bag,

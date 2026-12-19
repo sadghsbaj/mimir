@@ -1482,7 +1482,7 @@ _try_prepare_tail_alias_step :: proc(
 	ref: ^ast.Ts_Type_Reference,
 	branch_mapper: ct.Mapper_Id,
 ) -> (ct.Conditional_Data, ct.Mapper_Id, bool) {
-	sym_id, found := _resolve_type_name(c, file_id, ref.id, ref.type_name)
+	sym_id, found := _resolve_type_name(c, file_id, ref.id, ast.ts_type_ref_name(ref))
 	if !found || sym_id == binder.SYMBOL_ID_NONE {
 		return {}, ct.MAPPER_ID_NONE, false
 	}
@@ -1921,18 +1921,18 @@ _collect_infer_params_from_ast :: proc(
 	case ^ast.Ts_Function_Type:
 		if n != nil {
 			if n.this_param != nil && n.this_param.type_annotation != nil {
-				_collect_infer_params_from_ast(c, file_id, n.this_param.type_annotation.type_annotation, out)
+				_collect_infer_params_from_ast(c, file_id, n.this_param.type_annotation, out)
 			}
 			_collect_infer_from_formal_params(c, file_id, n.params, out)
 			if n.return_type != nil {
-				_collect_infer_params_from_ast(c, file_id, n.return_type.type_annotation, out)
+				_collect_infer_params_from_ast(c, file_id, n.return_type, out)
 			}
 		}
 	case ^ast.Ts_Constructor_Type:
 		if n != nil {
 			_collect_infer_from_formal_params(c, file_id, n.params, out)
 			if n.return_type != nil {
-				_collect_infer_params_from_ast(c, file_id, n.return_type.type_annotation, out)
+				_collect_infer_params_from_ast(c, file_id, n.return_type, out)
 			}
 		}
 	case ^ast.Ts_Type_Literal:
@@ -1941,38 +1941,38 @@ _collect_infer_params_from_ast :: proc(
 				switch s in m {
 				case ^ast.Ts_Property_Signature:
 					if s != nil && s.type_annotation != nil {
-						_collect_infer_params_from_ast(c, file_id, s.type_annotation.type_annotation, out)
+						_collect_infer_params_from_ast(c, file_id, s.type_annotation, out)
 					}
 				case ^ast.Ts_Method_Signature:
 					if s != nil {
 						if s.this_param != nil && s.this_param.type_annotation != nil {
-							_collect_infer_params_from_ast(c, file_id, s.this_param.type_annotation.type_annotation, out)
+							_collect_infer_params_from_ast(c, file_id, s.this_param.type_annotation, out)
 						}
 						_collect_infer_from_formal_params(c, file_id, s.params, out)
 						if s.return_type != nil {
-							_collect_infer_params_from_ast(c, file_id, s.return_type.type_annotation, out)
+							_collect_infer_params_from_ast(c, file_id, s.return_type, out)
 						}
 					}
 				case ^ast.Ts_Call_Signature_Declaration:
 					if s != nil {
 						if s.this_param != nil && s.this_param.type_annotation != nil {
-							_collect_infer_params_from_ast(c, file_id, s.this_param.type_annotation.type_annotation, out)
+							_collect_infer_params_from_ast(c, file_id, s.this_param.type_annotation, out)
 						}
 						_collect_infer_from_formal_params(c, file_id, s.params, out)
 						if s.return_type != nil {
-							_collect_infer_params_from_ast(c, file_id, s.return_type.type_annotation, out)
+							_collect_infer_params_from_ast(c, file_id, s.return_type, out)
 						}
 					}
 				case ^ast.Ts_Construct_Signature_Declaration:
 					if s != nil {
 						_collect_infer_from_formal_params(c, file_id, s.params, out)
 						if s.return_type != nil {
-							_collect_infer_params_from_ast(c, file_id, s.return_type.type_annotation, out)
+							_collect_infer_params_from_ast(c, file_id, s.return_type, out)
 						}
 					}
 				case ^ast.Ts_Index_Signature:
 					if s != nil && s.type_annotation != nil {
-						_collect_infer_params_from_ast(c, file_id, s.type_annotation.type_annotation, out)
+						_collect_infer_params_from_ast(c, file_id, s.type_annotation, out)
 					}
 				}
 			}
@@ -1983,7 +1983,7 @@ _collect_infer_params_from_ast :: proc(
 		}
 	case ^ast.Ts_Type_Predicate:
 		if n != nil && n.type_annotation != nil {
-			_collect_infer_params_from_ast(c, file_id, n.type_annotation.type_annotation, out)
+			_collect_infer_params_from_ast(c, file_id, n.type_annotation, out)
 		}
 	}
 }
@@ -2021,11 +2021,11 @@ _collect_infer_from_formal_params :: proc(
 	}
 	for p in fp.items {
 		if p != nil && p.type_annotation != nil {
-			_collect_infer_params_from_ast(c, file_id, p.type_annotation.type_annotation, out)
+			_collect_infer_params_from_ast(c, file_id, p.type_annotation, out)
 		}
 	}
 	if fp.rest != nil && fp.rest.type_annotation != nil {
-		_collect_infer_params_from_ast(c, file_id, fp.rest.type_annotation.type_annotation, out)
+		_collect_infer_params_from_ast(c, file_id, fp.rest.type_annotation, out)
 	}
 }
 

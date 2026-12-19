@@ -642,7 +642,7 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 	paren_end := p.prev_token_end
 
 	// Async arrow function iff followed by `=>` on the same line (or TS `: ReturnType =>`).
-	ts_ret_type: ^ast.Ts_Type_Annotation
+	ts_ret_type: ast.Ts_Type
 	is_async_arrow := at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok)
 	if !is_async_arrow && ts && at(p, .Colon) && !has_fatal_error(p) && _is_cover_param_list(p, cover_scratch_slice(&p.state.cover_elements, base, p.state.cover_elements.len)) {
 		ret_cp := checkpoint(p)
@@ -736,7 +736,7 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 			)
 			small_buf_push(&arg_buf, ast.Argument(spread), p.a)
 		} else {
-			small_buf_push(&arg_buf, ast.Argument(_cover_element_to_expr(p, elem)), p.a)
+			small_buf_push(&arg_buf, ast.expr_to_argument(_cover_element_to_expr(p, elem)), p.a)
 		}
 	}
 	args := small_buf_finish(p, &arg_buf)
@@ -1483,10 +1483,9 @@ _array_expr_to_assign_target :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.A
 	rest: ^ast.Assign_Target_Rest = nil
 
 	for el, idx in arr.elements {
-		switch v in el {
-		case ^ast.Elision:
-			small_buf_push(&elems, ast.Array_Assign_Target_Elem(v), p.a)
-		case ^ast.Spread_Element:
+		if elision, is_el := el.(^ast.Elision); is_el {
+			small_buf_push(&elems, ast.Array_Assign_Target_Elem(elision), p.a)
+		} else if v, is_spread := el.(^ast.Spread_Element); is_spread {
 			if idx != len(arr.elements) - 1 {
 				_ = error_at(
 					p,
@@ -1513,7 +1512,7 @@ _array_expr_to_assign_target :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.A
 				},
 				.Assign_Target_Rest,
 			)
-		case ast.Expr:
+		} else if v, is_expr := ast.array_elem_as_expr(el); is_expr {
 			small_buf_push(&elems, _expr_to_array_assign_target_elem(p, v), p.a)
 		}
 	}
@@ -1697,10 +1696,9 @@ _array_expr_to_binding_pattern :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast
 	rest: ^ast.Binding_Rest_Element = nil
 
 	for el, idx in arr.elements {
-		switch v in el {
-		case ^ast.Elision:
-			small_buf_push(&elems, ast.Array_Pattern_Elem(v), p.a)
-		case ^ast.Spread_Element:
+		if elision, is_el := el.(^ast.Elision); is_el {
+			small_buf_push(&elems, ast.Array_Pattern_Elem(elision), p.a)
+		} else if v, is_spread := el.(^ast.Spread_Element); is_spread {
 			if idx != len(arr.elements) - 1 {
 				_ = error_at(
 					p,
@@ -1727,7 +1725,7 @@ _array_expr_to_binding_pattern :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast
 				},
 				.Binding_Rest_Element,
 			)
-		case ast.Expr:
+		} else if v, is_expr := ast.array_elem_as_expr(el); is_expr {
 			bp := cover_expr_to_binding_pattern(p, v)
 			small_buf_push(&elems, ast.Array_Pattern_Elem(bp), p.a)
 		}

@@ -298,10 +298,9 @@ infer_call_type_arguments :: proc(
 		}
 	}
 	for arg in args {
-		switch a in arg {
-		case ^ast.Spread_Element:
+		if _, is_spread := arg.(^ast.Spread_Element); is_spread {
 			can_memo = false
-		case ast.Expr:
+		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 			if _is_context_sensitive_expr(a) {
 				can_memo = false
 			}
@@ -343,7 +342,7 @@ infer_call_type_arguments :: proc(
 		}
 		if can_memo {
 			for arg, idx in args {
-				expr, is_expr := arg.(ast.Expr)
+				expr, is_expr := ast.argument_as_expr(arg)
 				if !is_expr || expr == nil {
 					pre_arg_types[idx] = ct.TYPE_UNDEFINED
 					continue
@@ -437,8 +436,7 @@ infer_call_type_arguments :: proc(
 			break
 		}
 
-		switch a in arg {
-		case ^ast.Spread_Element:
+		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			if a != nil {
 				pt, has_p := _sig_param_type_at(c, sig, param_idx)
 				if has_p && !_is_no_infer_type(c, pt) {
@@ -450,8 +448,7 @@ infer_call_type_arguments :: proc(
 					}
 				}
 			}
-
-		case ast.Expr:
+		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 			pt, has_p := _sig_param_type_at(c, sig, param_idx)
 			param_idx += 1
 			if a == nil || !has_p || _is_no_infer_type(c, pt) {
@@ -497,7 +494,7 @@ infer_call_type_arguments :: proc(
 		if has_variadic_rest && param_idx >= fixed_param_count {
 			break
 		}
-		expr, is_expr := arg.(ast.Expr)
+		expr, is_expr := ast.argument_as_expr(arg)
 		if !is_expr {
 			continue
 		}
@@ -685,7 +682,7 @@ _infer_non_sensitive_subexprs :: proc(
 		is_tup := ct.store_kind(&c.store, target) == .Tuple
 		arr_el, _, is_arr := get_array_element_type(c, target)
 		for raw_el, i in e.elements {
-			sub, is_sub := raw_el.(ast.Expr)
+			sub, is_sub := ast.array_elem_as_expr(raw_el)
 			if !is_sub || sub == nil {
 				continue
 			}
@@ -905,8 +902,7 @@ _infer_variadic_rest_args :: proc(
 	}
 
 	for arg, offset in rest_args {
-		switch a in arg {
-		case ^ast.Spread_Element:
+		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			if a != nil {
 				st := check_expr(c, file_id, a.argument)
 				if arr_el, _, is_arr := get_array_element_type(c, st); is_arr {
@@ -924,7 +920,7 @@ _infer_variadic_rest_args :: proc(
 					_, _ = append(&flags, ct.Tuple_Elem_Flags{.Rest})
 				}
 			}
-		case ast.Expr:
+		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 			if a == nil {
 				continue
 			}

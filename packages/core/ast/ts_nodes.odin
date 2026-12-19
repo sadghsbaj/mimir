@@ -177,7 +177,7 @@ Ts_Property_Signature :: struct {
 	readonly:        bool,
 	_pad:            u8,
 	key:             Property_Key,
-	type_annotation: ^Ts_Type_Annotation,
+	type_annotation: Ts_Type,
 }
 
 Ts_Index_Signature :: struct {
@@ -187,7 +187,7 @@ Ts_Index_Signature :: struct {
 	static:          bool,
 	_pad:            u16,
 	parameters:      []^Ts_Index_Signature_Name,
-	type_annotation: ^Ts_Type_Annotation,
+	type_annotation: Ts_Type,
 }
 
 Ts_Index_Signature_Name :: struct {
@@ -195,7 +195,7 @@ Ts_Index_Signature_Name :: struct {
 	id:              syntax.Node_Id,
 	_pad:            u32,
 	name:            string,
-	type_annotation: ^Ts_Type_Annotation,
+	type_annotation: Ts_Type,
 }
 
 Ts_Call_Signature_Declaration :: struct {
@@ -205,7 +205,7 @@ Ts_Call_Signature_Declaration :: struct {
 	this_param:      ^Ts_This_Parameter,
 	type_parameters: ^Ts_Type_Parameter_Declaration,
 	params:          ^Formal_Parameters,
-	return_type:     ^Ts_Type_Annotation,
+	return_type:     Ts_Type,
 }
 
 Ts_Method_Signature :: struct {
@@ -216,7 +216,7 @@ Ts_Method_Signature :: struct {
 	this_param:      ^Ts_This_Parameter,
 	type_parameters: ^Ts_Type_Parameter_Declaration,
 	params:          ^Formal_Parameters,
-	return_type:     ^Ts_Type_Annotation,
+	return_type:     Ts_Type,
 	kind:            Ts_Method_Signature_Kind,
 	computed:        bool,
 	optional:        bool,
@@ -228,11 +228,11 @@ Ts_Construct_Signature_Declaration :: struct {
 	scope_id:        syntax.Scope_Id,
 	type_parameters: ^Ts_Type_Parameter_Declaration,
 	params:          ^Formal_Parameters,
-	return_type:     ^Ts_Type_Annotation,
+	return_type:     Ts_Type,
 }
 
 // =============================================================================
-// 130..=139: TS Exprs, Params & Annotations (10)
+// 130..=138: TS Exprs & Params (9)
 // =============================================================================
 
 Ts_This_Parameter :: struct {
@@ -240,13 +240,6 @@ Ts_This_Parameter :: struct {
 	id:              syntax.Node_Id,
 	_pad:            u32,
 	this_span:       sp.Span,
-	type_annotation: ^Ts_Type_Annotation,
-}
-
-Ts_Type_Annotation :: struct {
-	span:            sp.Span,
-	id:              syntax.Node_Id,
-	_pad:            u32,
 	type_annotation: Ts_Type,
 }
 
@@ -428,7 +421,7 @@ Ts_Constructor_Type :: struct {
 	scope_id:        syntax.Scope_Id,
 	type_parameters: ^Ts_Type_Parameter_Declaration,
 	params:          ^Formal_Parameters,
-	return_type:     ^Ts_Type_Annotation,
+	return_type:     Ts_Type,
 	is_abstract:     bool,
 }
 
@@ -439,7 +432,7 @@ Ts_Function_Type :: struct {
 	this_param:      ^Ts_This_Parameter,
 	type_parameters: ^Ts_Type_Parameter_Declaration,
 	params:          ^Formal_Parameters,
-	return_type:     ^Ts_Type_Annotation,
+	return_type:     Ts_Type,
 }
 
 Ts_Import_Type :: struct {
@@ -566,7 +559,7 @@ Ts_Type_Predicate :: struct {
 	asserts:         bool,
 	_pad:            [3]u8,
 	parameter_name:  Ts_Type_Predicate_Name,
-	type_annotation: ^Ts_Type_Annotation,
+	type_annotation: Ts_Type,
 }
 
 Ts_Type_Query :: struct {
@@ -581,7 +574,8 @@ Ts_Type_Reference :: struct {
 	span:           sp.Span,
 	id:             syntax.Node_Id,
 	_pad:           u32,
-	type_name:      Ts_Type_Name,
+	ident:          Ident_Ref,          // valid iff qualified == nil (inline — zero extra alloc)
+	qualified:      ^Ts_Qualified_Name, // non-nil for `A.B` qualified type names
 	type_arguments: ^Ts_Type_Parameter_Instantiation,
 }
 

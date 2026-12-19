@@ -21,7 +21,7 @@ Prefix_Expr_Result :: struct {
 // Output of parsing a host-embedded JS/TS binding pattern prefix (with optional TS type annotation).
 Prefix_Binding_Result :: struct {
 	pattern:         ast.Binding_Pattern,
-	type_ann:        ^ast.Ts_Type_Annotation,
+	type_ann:        ast.Ts_Type,
 	end_offset:      u32,
 	next_tok:        lexer.Token,
 	has_errors:      bool,
@@ -400,7 +400,7 @@ parse_binding_pattern_prefix :: proc(
 	p.cur_tok = lexer.first_token_without_hashbang(&p.lex)
 
 	pat := parse_binding_pattern(&p)
-	type_ann: ^ast.Ts_Type_Annotation
+	type_ann: ast.Ts_Type
 	if !has_fatal_error(&p) && is_ts(&p) {
 		type_ann = parse_ts_type_annotation(&p)
 	}

@@ -1239,7 +1239,7 @@ _check_super :: proc(b: ^Semantic_Builder, sup: ^ast.Super_Expr) {
 				case ^ast.Method_Definition:
 					found_class_elem = true
 				case ^ast.Ts_Index_Signature:
-					if node != nil && rawptr(node.type_annotation) == prev_ptr {
+					if node != nil && node.type_annotation != nil && ast.ts_type_rawptr(node.type_annotation) == prev_ptr {
 						if is_super_call {
 							break scopes_loop
 						}

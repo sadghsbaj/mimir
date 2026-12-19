@@ -189,7 +189,7 @@ _ts_strip_enter :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Cont
 		_push_del(c, s.start, s.end)
 		return .Skip_Children
 
-	case ^ast.Ts_Type_Annotation, ^ast.Ts_Type_Parameter_Declaration, ^ast.Ts_Type_Parameter_Instantiation:
+	case ^ast.Ts_Type_Parameter_Declaration, ^ast.Ts_Type_Parameter_Instantiation:
 		s := ast.node_span(node)
 		_push_del(c, s.start, s.end)
 		return .Skip_Children
@@ -293,11 +293,37 @@ _ts_strip_enter :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Cont
 				_push_del(c, mark, mark + 1)
 			}
 		}
+		if n.type_annotation != nil {
+			_push_del_type_ann(c, n.type_annotation)
+		}
+
+	case ^ast.Catch_Param:
+		if n.type_annotation != nil {
+			_push_del_type_ann(c, n.type_annotation)
+		}
 
 	case ^ast.Function_Node:
 		if .Declare in n.flags || n.body == nil {
 			_push_del(c, n.span.start, n.span.end)
 			return .Skip_Children
+		}
+		if n.return_type != nil {
+			_push_del_type_ann(c, n.return_type)
+		}
+
+	case ^ast.Arrow_Function_Expr:
+		if n.return_type != nil {
+			_push_del_type_ann(c, n.return_type)
+		}
+
+	case ^ast.Formal_Parameter_Rest:
+		if n.type_annotation != nil {
+			_push_del_type_ann(c, n.type_annotation)
+		}
+
+	case ^ast.Accessor_Property:
+		if n.type_annotation != nil {
+			_push_del_type_ann(c, n.type_annotation)
 		}
 
 	case ^ast.Class_Node:
@@ -339,6 +365,9 @@ _ts_strip_enter :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Cont
 				_push_del(c, mark, mark + 1)
 			}
 		}
+		if n.type_annotation != nil {
+			_push_del_type_ann(c, n.type_annotation)
+		}
 
 	case ^ast.Method_Definition:
 		if .Abstract in n.flags || n.value == nil || n.value.body == nil {
@@ -363,9 +392,28 @@ _ts_strip_enter :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Cont
 				_push_del(c, mark, mark + 1)
 			}
 		}
+		if n.type_annotation != nil {
+			_push_del_type_ann(c, n.type_annotation)
+		}
 	}
 
 	return .Continue
+}
+
+@(private = "file")
+_push_del_type_ann :: proc(c: ^_Ts_Strip_Collector, ty: ast.Ts_Type) {
+	ts := ast.ts_type_span(ty)
+	if !sp.is_valid(ts) {
+		return
+	}
+	del_start := ts.start
+	before := _skip_ws_bwd(c, del_start)
+	if before > c.base_offset {
+		if b, ok := _byte_at(c, before - 1); ok && b == ':' {
+			del_start = before - 1
+		}
+	}
+	_push_del(c, del_start, ts.end)
 }
 
 @(private = "file")
