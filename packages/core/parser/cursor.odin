@@ -119,22 +119,19 @@ _reject_escaped_keyword_cold :: proc(p: ^Parser, tok: lexer.Token) {
 	)
 }
 
-// Advance the cursor by one token, updating prev_token_end.
+// Advance the cursor by one token in place (64-bit span store avoids x86 STLF stalls).
 advance :: #force_inline proc(p: ^Parser) {
-	p.prev_token_end = p.cur_tok.end
-	p.cur_tok = lexer.next_token(&p.lex)
+	lexer.advance_token_into(&p.lex, &p.cur_tok, &p.prev_token_end)
 }
 
 // Advance the cursor using IdentifierName fast path (skips PHF keyword probe when tokens aren't retained).
 advance_ident_name :: #force_inline proc(p: ^Parser) {
-	p.prev_token_end = p.cur_tok.end
-	p.cur_tok = lexer.next_ident_name_token(&p.lex)
+	lexer.advance_ident_name_token_into(&p.lex, &p.cur_tok, &p.prev_token_end)
 }
 
 // Advance the cursor to the next JSX child token (does not skip whitespace/comments).
 advance_for_jsx_child :: #force_inline proc(p: ^Parser) {
-	p.prev_token_end = p.cur_tok.end
-	p.cur_tok = lexer.next_jsx_child(&p.lex)
+	lexer.advance_jsx_child_into(&p.lex, &p.cur_tok, &p.prev_token_end)
 }
 
 // Expect `kind` and advance directly into JSX child lexing mode.
@@ -149,7 +146,7 @@ expect_jsx_child :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bo
 // Advance past `=` in a JSX attribute, lexing the attribute value (supports raw JSX strings).
 advance_for_jsx_attribute_value :: #force_inline proc(p: ^Parser) {
 	p.prev_token_end = p.cur_tok.end
-	p.cur_tok = lexer.next_jsx_attribute_value(&p.lex)
+	lexer.store_token(&p.cur_tok, lexer.next_jsx_attribute_value(&p.lex))
 }
 
 // Continue lexing the current identifier/keyword token as a hyphenated JSX identifier if `-` follows.
@@ -157,7 +154,7 @@ advance_for_jsx_attribute_value :: #force_inline proc(p: ^Parser) {
 continue_lex_jsx_identifier :: #force_inline proc(p: ^Parser) -> bool {
 	new_tok, contains_dash := lexer.continue_lex_jsx_identifier(&p.lex, p.cur_tok)
 	if contains_dash {
-		p.cur_tok = new_tok
+		lexer.store_token(&p.cur_tok, new_tok)
 	}
 	return contains_dash
 }
@@ -165,7 +162,7 @@ continue_lex_jsx_identifier :: #force_inline proc(p: ^Parser) -> bool {
 // Commit a speculatively lexed next token as the current token without re-lexing.
 advance_to :: #force_inline proc "contextless" (p: ^Parser, next_tok: lexer.Token) {
 	p.prev_token_end = p.cur_tok.end
-	p.cur_tok = next_tok
+	lexer.store_token(&p.cur_tok, next_tok)
 }
 
 // Speculatively lex the next token; if its kind matches `expected_next`, commit it and return true.

@@ -12,6 +12,39 @@ import "mimir:syntax"
 // Lex the next JSX child token without skipping whitespace or comments.
 // Emits `.L_Angle` (`<`), `.L_Curly` (`{`), `.JSX_Text` (with `.Jsx_Trivia_Ws` fused in one pass), or `.Eof`.
 // Reports DIAG_P_JSX_UNEXPECTED_TEXT_CHAR on unescaped `>` or `}` in JSX text.
+// Void-return in-place JSX child advance (64-bit+32-bit stores, zero return-register pack/unpack).
+advance_jsx_child_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token, out_prev_end: ^u32) #no_bounds_check {
+	out_prev_end^ = out_tok.end
+	if intrinsics.unlikely(l.fast_flags != {} || l.pending != {}) {
+		store_token(out_tok, _next_jsx_child_slow(l))
+		return
+	}
+	start := l.pos
+	bytes := l.bytes
+	n := u32(len(bytes))
+	if intrinsics.unlikely(start >= n) {
+		store_token_parts(&l.trivia.previous_token, n, n, .Eof)
+		store_token_parts(out_tok, n, n, .Eof)
+		return
+	}
+	b := raw_data(bytes)[start]
+	if b == '<' {
+		end := start + 1
+		l.pos = end
+		store_token_parts(&l.trivia.previous_token, start, end, .L_Angle)
+		store_token_parts(out_tok, start, end, .L_Angle)
+		return
+	}
+	if b == '{' {
+		end := start + 1
+		l.pos = end
+		store_token_parts(&l.trivia.previous_token, start, end, .L_Curly)
+		store_token_parts(out_tok, start, end, .L_Curly)
+		return
+	}
+	store_token(out_tok, _next_jsx_child_text_fast(l, start))
+}
+
 @(require_results)
 next_jsx_child :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
 	if intrinsics.unlikely(l.fast_flags != {} || l.pending != {}) {
