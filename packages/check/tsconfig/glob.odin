@@ -33,6 +33,29 @@ is_ts_file :: proc "contextless" (path: string) -> bool {
 	return false
 }
 
+// Return true iff `path` has a recognized JavaScript file extension:
+// `.js`, `.jsx`, `.mjs`, `.cjs` (ASCII case-insensitive).
+@(require_results)
+is_js_file :: proc "contextless" (path: string) -> bool {
+	base := glob_basename(path)
+	if len(base) < 4 {
+		return false
+	}
+	if ends_with_fold(base, ".js") && len(base) > 3 {
+		return true
+	}
+	if ends_with_fold(base, ".jsx") && len(base) > 4 {
+		return true
+	}
+	if ends_with_fold(base, ".mjs") && len(base) > 4 {
+		return true
+	}
+	if ends_with_fold(base, ".cjs") && len(base) > 4 {
+		return true
+	}
+	return false
+}
+
 // Return true iff `path` has a TypeScript declaration file extension (`.d.ts`, `.d.mts`, `.d.cts`).
 @(require_results)
 is_dts_file :: proc "contextless" (path: string) -> bool {
@@ -149,8 +172,12 @@ tsconfig_matches_file_with_extensions :: proc "contextless" (
 		}
 	}
 
-	// 2. Wildcard inclusion matches TypeScript files and any configured extra extensions.
-	if !is_ts_file(rel_path) && !_has_extra_extension(rel_path, extra_extensions) {
+	// 2. Wildcard inclusion matches TypeScript files, JS/JSX files when `allowJs` is set,
+	//    and any configured extra extensions.
+	is_match_ext := is_ts_file(rel_path) ||
+		(cfg.options.allow_js && is_js_file(rel_path)) ||
+		_has_extra_extension(rel_path, extra_extensions)
+	if !is_match_ext {
 		return false
 	}
 

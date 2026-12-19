@@ -105,6 +105,9 @@ test_jsonc_comments_trailing_commas_and_all_options :: proc(t: ^testing.T) {
 			"moduleResolution": "NodeNext",
 			"jsx": "react-jsx",
 			"jsxImportSource": "preact",
+			"jsxFactory": "h",
+			"jsxFragmentFactory": "Fragment",
+			"allowJs": true,
 			"moduleDetection": "force",
 			"strict": true,
 			"exactOptionalPropertyTypes": true,
@@ -151,6 +154,11 @@ test_jsonc_comments_trailing_commas_and_all_options :: proc(t: ^testing.T) {
 	testing.expect_value(t, o.module_resolution, Module_Resolution.NodeNext)
 	testing.expect_value(t, o.jsx, Jsx_Mode.React_JSX)
 	testing.expect_value(t, o.jsx_import_source, "preact")
+	testing.expect_value(t, o.jsx_factory, "h")
+	testing.expect_value(t, o.jsx_fragment_factory, "Fragment")
+	testing.expect(t, o.allow_js)
+	testing.expect(t, tsconfig_matches_file(&res.config, "src/App.jsx"))
+	testing.expect(t, tsconfig_matches_file(&res.config, "src/App.tsx"))
 	testing.expect_value(t, o.module_detection, Module_Detection.Force)
 	testing.expect(t, o.exact_optional_property_types)
 	testing.expect(t, o.no_unchecked_indexed_access)

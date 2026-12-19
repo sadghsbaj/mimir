@@ -54,6 +54,20 @@ Preprocess_Hook :: struct {
 	user_data: rawptr,
 }
 
+// Per-file JSX pragma overrides extracted from leading comments (`@jsx`, `@jsxFrag`, `@jsxImportSource`, `@jsxRuntime`).
+Jsx_Runtime_Pragma :: enum u8 {
+	None      = 0,
+	Classic   = 1,
+	Automatic = 2,
+}
+
+Jsx_File_Pragmas :: struct {
+	jsx_factory:          string,
+	jsx_fragment_factory: string,
+	jsx_import_source:    string,
+	jsx_runtime:          Jsx_Runtime_Pragma,
+}
+
 // Per-file metadata indexed directly by `binder.File_Id` in `Program.files`.
 Program_File_Meta :: struct {
 	file_id:             binder.File_Id,
@@ -65,6 +79,8 @@ Program_File_Meta :: struct {
 	sf:                  ^source.Source_File,
 	prog:                ^ast.Program,
 	user_data:           rawptr, // optional opaque arena-owned metadata produced by Load_Config preprocessor
+	jsx_pragmas:         Jsx_File_Pragmas,
+	jsx_runtime_file_id: binder.File_Id, // resolved `<importSource>/jsx-(dev-)runtime` module, or FILE_ID_NONE
 }
 
 // Single in-memory file entry for `program_load_memory`.
@@ -548,6 +564,8 @@ _Pending_User_File :: struct {
 	has_module_record:   bool,
 	edges:               [dynamic]_Pending_Edge,
 	unresolved:          [dynamic]_Pending_Unresolved,
+	jsx_pragmas:         Jsx_File_Pragmas,
+	jsx_runtime_idx:     int, // 1-based index into pending_files (0 = none)
 }
 
 @(private = "file")
@@ -1416,6 +1434,58 @@ _load_files_internal :: proc(
 				}
 			}
 		}
+		// 3b. Extract JSX pragmas (`@jsx`, `@jsxFrag`, `@jsxImportSource`, `@jsxRuntime`) and
+		//     resolve implicit `<base>/jsx-runtime` / `<base>/jsx-dev-runtime` for files with JSX nodes.
+		if (parsed_prog.present_kinds & _JSX_AST_KINDS) != {} {
+			pragmas := _extract_jsx_pragmas(&p.arena, parsed_prog, sf_ptr.text)
+			pending_files[idx].jsx_pragmas = pragmas
+
+			use_auto := false
+			is_dev := false
+			switch pragmas.jsx_runtime {
+			case .Automatic:
+				use_auto = true
+				is_dev = (p.options.jsx == .React_JSX_Dev)
+			case .Classic:
+				use_auto = false
+			case .None:
+				if p.options.jsx == .React_JSX || p.options.jsx == .React_JSX_Dev {
+					use_auto = true
+					is_dev = (p.options.jsx == .React_JSX_Dev)
+				} else if len(pragmas.jsx_import_source) > 0 || len(p.options.jsx_import_source) > 0 {
+					use_auto = true
+				}
+			}
+
+			if use_auto {
+				base_src := pragmas.jsx_import_source
+				if len(base_src) == 0 {
+					base_src = p.options.jsx_import_source
+				}
+				if len(base_src) == 0 {
+					base_src = "react"
+				}
+				suffix := "/jsx-dev-runtime" if is_dev else "/jsx-runtime"
+				rt_spec, _ := arena.alloc_concat(&p.arena, base_src, suffix)
+				if len(rt_spec) > 0 {
+					rm := resolver.resolve_module(&res, cur_path, rt_spec, .ESM_Import)
+					if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
+						target_path := _norm_owned(&p.arena, rm.resolved_path)
+						target_idx, _ := _enqueue_user_file(
+							&pending_files,
+							&user_path_to_idx,
+							target_path,
+							.Imported,
+							rm.is_external_library || _is_in_node_modules(target_path),
+							allocator,
+						)
+						if target_idx >= 0 {
+							pending_files[idx].jsx_runtime_idx = target_idx + 1
+						}
+					}
+				}
+			}
+		}
 		}
 		wave_start = wave_end
 	}
@@ -1609,8 +1679,22 @@ _load_files_internal :: proc(
 			sf                  = pf.sf,
 			prog                = pf.prog,
 			user_data           = pf.user_data,
+			jsx_pragmas         = pf.jsx_pragmas,
+			jsx_runtime_file_id = binder.FILE_ID_NONE,
 		})
 		p.path_to_file[pf.path] = fid
+	}
+
+	// Wire resolved implicit `jsx_runtime_file_id` onto each file's Program_File_Meta.
+	for &pf, i in pending_files {
+		from_fid := user_idx_to_file_id[i]
+		if from_fid == binder.FILE_ID_NONE || pf.jsx_runtime_idx == 0 {
+			continue
+		}
+		rt_fid := user_idx_to_file_id[pf.jsx_runtime_idx - 1]
+		if rt_fid != binder.FILE_ID_NONE && int(from_fid) < len(p.files) {
+			p.files[from_fid].jsx_runtime_file_id = rt_fid
+		}
 	}
 
 	// Build frozen `root_file_ids` slice in `p.arena`.
@@ -2556,12 +2640,15 @@ _options_is_zero :: proc "contextless" (opts: ^tsconfig.Compiler_Options) -> boo
 		!opts.no_emit &&
 		!opts.resolve_json_module &&
 		!opts.allow_importing_ts_extensions &&
+		!opts.allow_js &&
 		opts.module_detection == .Auto &&
 		opts.target == .ES2015 &&
 		opts.module == .ESNext &&
 		opts.module_resolution == .Bundler &&
 		opts.jsx == .None &&
 		len(opts.jsx_import_source) == 0 &&
+		len(opts.jsx_factory) == 0 &&
+		len(opts.jsx_fragment_factory) == 0 &&
 		len(opts.lib) == 0 &&
 		len(opts.types) == 0 &&
 		len(opts.type_roots) == 0 &&
@@ -2592,6 +2679,12 @@ _clone_compiler_options :: proc(a: ^arena.Arena, src: ^tsconfig.Compiler_Options
 	dst := src^
 	if len(src.jsx_import_source) > 0 {
 		dst.jsx_import_source, _ = arena.alloc_string(a, src.jsx_import_source)
+	}
+	if len(src.jsx_factory) > 0 {
+		dst.jsx_factory, _ = arena.alloc_string(a, src.jsx_factory)
+	}
+	if len(src.jsx_fragment_factory) > 0 {
+		dst.jsx_fragment_factory, _ = arena.alloc_string(a, src.jsx_fragment_factory)
 	}
 	if len(src.base_url) > 0 {
 		dst.base_url, _ = arena.alloc_string(a, src.base_url)
@@ -2652,4 +2745,111 @@ _clone_diag_into_arena :: proc(a: ^arena.Arena, d: diag.Diagnostic) -> diag.Diag
 		}
 	}
 	return out
+}
+
+// =============================================================================
+// JSX Leading-Comment Pragma Extraction (`@jsx`, `@jsxFrag`, `@jsxImportSource`, `@jsxRuntime`)
+// =============================================================================
+
+@(private = "file")
+_JSX_AST_KINDS :: ast.Ast_Kind_Set{.Jsx_Element, .Jsx_Fragment}
+
+// Scan leading comments before the first statement/directive of `prog` for JSX pragmas.
+// Zero allocations unless a pragma value is cloned into `a`.
+@(private = "file", require_results)
+_extract_jsx_pragmas :: proc(a: ^arena.Arena, prog: ^ast.Program, text: string) -> Jsx_File_Pragmas {
+	res: Jsx_File_Pragmas
+	if prog == nil || len(prog.comments) == 0 || len(text) == 0 {
+		return res
+	}
+
+	first_code_start := u32(len(text))
+	if len(prog.directives) > 0 && prog.directives[0] != nil {
+		first_code_start = min(first_code_start, prog.directives[0].span.start)
+	}
+	if len(prog.body) > 0 {
+		s := ast.stmt_span(prog.body[0])
+		if sp.is_valid(s) {
+			first_code_start = min(first_code_start, s.start)
+		}
+	}
+
+	for c in prog.comments {
+		if c.span.start >= first_code_start {
+			break
+		}
+		lo := int(c.span.start)
+		hi := int(c.span.end)
+		if lo < 0 || hi > len(text) || hi <= lo + 2 {
+			continue
+		}
+		body := text[lo + 2:hi]
+		if c.kind == .Block {
+			if len(body) >= 2 {
+				body = body[:len(body) - 2]
+			}
+		}
+		_parse_jsx_pragmas_in_comment(a, body, &res)
+	}
+	return res
+}
+
+@(private = "file")
+_parse_jsx_pragmas_in_comment :: proc(a: ^arena.Arena, body: string, out: ^Jsx_File_Pragmas) {
+	i := 0
+	n := len(body)
+	for i < n {
+		// Scan line by line inside block or line comments.
+		line_start := i
+		for i < n && body[i] != '\n' && body[i] != '\r' {
+			i += 1
+		}
+		line := body[line_start:i]
+		for i < n && (body[i] == '\n' || body[i] == '\r') {
+			i += 1
+		}
+
+		// Strip leading whitespace and JSDoc `*` markers.
+		j := 0
+		for j < len(line) && (line[j] == ' ' || line[j] == '\t' || line[j] == '*') {
+			j += 1
+		}
+		if j >= len(line) || line[j] != '@' {
+			continue
+		}
+		j += 1
+		tag_start := j
+		for j < len(line) && ((line[j] >= 'a' && line[j] <= 'z') || (line[j] >= 'A' && line[j] <= 'Z')) {
+			j += 1
+		}
+		tag := line[tag_start:j]
+		if j >= len(line) || (line[j] != ' ' && line[j] != '\t') {
+			continue
+		}
+		for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+			j += 1
+		}
+		val_start := j
+		for j < len(line) && line[j] != ' ' && line[j] != '\t' && line[j] != '*' {
+			j += 1
+		}
+		val := line[val_start:j]
+		if len(val) == 0 {
+			continue
+		}
+
+		if strings.equal_fold(tag, "jsx") {
+			out.jsx_factory, _ = arena.alloc_string(a, val)
+		} else if strings.equal_fold(tag, "jsxFrag") {
+			out.jsx_fragment_factory, _ = arena.alloc_string(a, val)
+		} else if strings.equal_fold(tag, "jsxImportSource") {
+			out.jsx_import_source, _ = arena.alloc_string(a, val)
+		} else if strings.equal_fold(tag, "jsxRuntime") {
+			if strings.equal_fold(val, "classic") {
+				out.jsx_runtime = .Classic
+			} else if strings.equal_fold(val, "automatic") {
+				out.jsx_runtime = .Automatic
+			}
+		}
+	}
 }

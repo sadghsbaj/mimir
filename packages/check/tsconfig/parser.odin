@@ -442,6 +442,7 @@ parse_compiler_options :: proc(
 	read_opt_bool(ctx, sid, obj, "noEmit", &out.no_emit, &out.present, .No_Emit)
 	read_opt_bool(ctx, sid, obj, "resolveJsonModule", &out.resolve_json_module, &out.present, .Resolve_Json_Module)
 	read_opt_bool(ctx, sid, obj, "allowImportingTsExtensions", &out.allow_importing_ts_extensions, &out.present, .Allow_Importing_Ts_Extensions)
+	read_opt_bool(ctx, sid, obj, "allowJs", &out.allow_js, &out.present, .Allow_Js)
 
 	// Enum options
 	if m, has := json.object_get(obj, "target"); has {
@@ -506,6 +507,20 @@ parse_compiler_options :: proc(
 			cloned, _ := arena.alloc_string(ctx.a, s)
 			out.jsx_import_source = cloned
 			out.present += {.Jsx_Import_Source}
+		}
+	}
+	if m, has := json.object_get(obj, "jsxFactory"); has {
+		if s, ok := expect_string(ctx, sid, &m.value, "jsxFactory"); ok {
+			cloned, _ := arena.alloc_string(ctx.a, s)
+			out.jsx_factory = cloned
+			out.present += {.Jsx_Factory}
+		}
+	}
+	if m, has := json.object_get(obj, "jsxFragmentFactory"); has {
+		if s, ok := expect_string(ctx, sid, &m.value, "jsxFragmentFactory"); ok {
+			cloned, _ := arena.alloc_string(ctx.a, s)
+			out.jsx_fragment_factory = cloned
+			out.present += {.Jsx_Fragment_Factory}
 		}
 	}
 	if m, has := json.object_get(obj, "lib"); has {

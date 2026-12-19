@@ -1022,6 +1022,68 @@ _invalidate_expr_node_cache :: proc(c: ^Checker, file_id: binder.File_Id, expr: 
 // Core Priority-Ranked Bidirectional Structural Inference Engine
 // =============================================================================
 
+// Package-internal entry point for single-pair structural inference (used by JSX generic components).
+@(private = "package")
+infer_types_for_jsx :: proc(
+	c: ^Checker,
+	tparams: []ct.Type_Id,
+	source: ct.Type_Id,
+	target: ct.Type_Id,
+	sig: ^ct.Signature,
+) -> []ct.Type_Id {
+	n_tp := len(tparams)
+	if n_tp == 0 {
+		return nil
+	}
+	infos, i_err := make([]Inference_Info, n_tp, c.heap_alloc)
+	if i_err != nil {
+		return nil
+	}
+	defer {
+		for &info in infos {
+			delete(info.candidates)
+			delete(info.contra_candidates)
+		}
+		delete(infos, c.heap_alloc)
+	}
+	for tp, i in tparams {
+		is_const := false
+		if tpd := ct.store_type_param(&c.store, tp); tpd != nil {
+			is_const = tpd.is_const
+		}
+		infos[i] = Inference_Info{
+			type_param     = tp,
+			priority       = INFERENCE_PRIORITY_MAX,
+			is_const_param = is_const,
+			prefer_literal = _type_param_prefers_literal(c, tp),
+		}
+	}
+
+	_infer_types_entry(c, infos, source, target, u16(Inference_Priority.Direct), false)
+
+	out, o_err := make([]ct.Type_Id, n_tp, c.heap_alloc)
+	if o_err != nil {
+		return nil
+	}
+	for &info, i in infos {
+		inferred := _resolve_inference_info(c, &info, sig, infos)
+		if inferred == ct.TYPE_NONE {
+			if tpd := ct.store_type_param(&c.store, info.type_param); tpd != nil {
+				if tpd.default_type != ct.TYPE_NONE {
+					inferred = tpd.default_type
+				} else if tpd.constraint != ct.TYPE_NONE {
+					inferred = tpd.constraint
+				}
+			}
+		}
+		if inferred == ct.TYPE_NONE {
+			inferred = ct.TYPE_UNKNOWN
+		}
+		out[i] = inferred
+	}
+	return out
+}
+
 @(private = "file")
 _infer_types_entry :: proc(
 	c: ^Checker,

@@ -116,6 +116,22 @@ Checker :: struct {
 	atom_this:           str.Atom,
 	atom_this_type:      str.Atom,
 
+	// Pre-interned well-known JSX atoms.
+	atom_jsx:                          str.Atom,
+	atom_react:                        str.Atom,
+	atom_fragment:                     str.Atom,
+	atom_intrinsic_elements:           str.Atom,
+	atom_jsx_element:                  str.Atom,
+	atom_jsx_element_type:             str.Atom,
+	atom_jsx_element_class:            str.Atom,
+	atom_element_attributes_property:  str.Atom,
+	atom_element_children_attribute:   str.Atom,
+	atom_intrinsic_attributes:         str.Atom,
+	atom_intrinsic_class_attributes:   str.Atom,
+	atom_library_managed_attributes:   str.Atom,
+	atom_children:                     str.Atom,
+	atom_props:                        str.Atom,
+
 	// Active checking context.
 	cur_file:             binder.File_Id,
 	cur_return_type:      ct.Type_Id,
@@ -282,6 +298,21 @@ checker_init :: proc(
 	c.atom_default_export = str.ATOM_DEFAULT
 	c.atom_this = intern_str(c, "this")
 	c.atom_this_type = intern_str(c, "ThisType")
+
+	c.atom_jsx = intern_str(c, "JSX")
+	c.atom_react = intern_str(c, "React")
+	c.atom_fragment = intern_str(c, "Fragment")
+	c.atom_intrinsic_elements = intern_str(c, "IntrinsicElements")
+	c.atom_jsx_element = intern_str(c, "Element")
+	c.atom_jsx_element_type = intern_str(c, "ElementType")
+	c.atom_jsx_element_class = intern_str(c, "ElementClass")
+	c.atom_element_attributes_property = intern_str(c, "ElementAttributesProperty")
+	c.atom_element_children_attribute = intern_str(c, "ElementChildrenAttribute")
+	c.atom_intrinsic_attributes = intern_str(c, "IntrinsicAttributes")
+	c.atom_intrinsic_class_attributes = intern_str(c, "IntrinsicClassAttributes")
+	c.atom_library_managed_attributes = intern_str(c, "LibraryManagedAttributes")
+	c.atom_children = intern_str(c, "children")
+	c.atom_props = intern_str(c, "props")
 
 	return nil
 }

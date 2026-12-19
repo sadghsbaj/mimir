@@ -425,9 +425,13 @@ is_simple_type_related_to :: proc(
 		return .False
 	}
 
-	// Empty object `{}` target accepts any non-nullable, non-void, non-unknown type.
+	// Empty object `{}` target accepts any non-nullable, non-void, non-unknown type,
+	// EXCEPT fresh JSX attribute objects (which must still check excess properties against `{}`).
 	if target == ct.TYPE_EMPTY_OBJECT {
-		if (sf & (ct.TYPE_FLAGS_UNION_OR_INTERSECTION | ct.TYPE_FLAGS_INSTANTIABLE)) == {} {
+		if (.Jsx_Attributes in ct.store_object_flags(&c.store, source)) &&
+			(.Fresh_Literal in ct.store_object_flags(&c.store, source)) {
+			// Fall through to object excess-property check.
+		} else if (sf & (ct.TYPE_FLAGS_UNION_OR_INTERSECTION | ct.TYPE_FLAGS_INSTANTIABLE)) == {} {
 			if (sf & (ct.TYPE_FLAGS_NULLABLE | ct.Type_Flags{.Void, .Unknown})) != {} {
 				if c.opts.strict_null_checks || (.Void in sf) || (.Unknown in sf) {
 					return .False
@@ -537,6 +541,7 @@ _relate_types :: proc(
 		if u == nil || len(u.types) == 0 {
 			return .True
 		}
+		// Copy slice header by value because recursive relation calls may reallocate `c.store.unions`.
 		u_types := u.types
 		if kind == .Comparable {
 			best := ct.Ternary.False
@@ -566,6 +571,7 @@ _relate_types :: proc(
 		if u == nil || len(u.types) == 0 {
 			return .False
 		}
+		// Copy slice header by value because recursive relation calls may reallocate `c.store.unions`.
 		u_types := u.types
 		// `keyof T` is always assignable to `string | number | symbol` (PropertyKey).
 		if ct.store_kind(&c.store, source) == .Index {
@@ -626,6 +632,7 @@ _relate_types :: proc(
 		if inter == nil || len(inter.types) == 0 {
 			return .True
 		}
+		// Copy slice header by value because recursive relation calls may reallocate `c.store.intersections`.
 		inter_types := inter.types
 		// Excess property check for fresh object literal against intersection target.
 		if check_excess && kind == .Assignable && (.Fresh_Literal in ct.store_object_flags(&c.store, source)) &&
@@ -654,6 +661,29 @@ _relate_types :: proc(
 			}
 			return best
 		}
+		// Intersection-level weak-type detection: an intersection target is weak only if ALL
+		// constituents are weak (or empty) AND the source shares no property with ANY constituent.
+		// For JSX attributes, hyphenated attributes (`data-*`/`aria-*`) are ignored when checking
+		// whether the source has non-empty properties triggering weak-type mismatch.
+		if check_excess && kind == .Assignable && ct.store_kind(&c.store, source) == .Object {
+			ensure_object_members_resolved(c, source)
+			sobj := ct.store_object(&c.store, source)
+			if sobj != nil && _has_non_exempt_props_for_weak_check(c, source, sobj) && _is_weak_intersection(c, inter_types) {
+				// Re-fetch `sobj` because `_is_weak_intersection` resolves members and may grow `c.store.objects`.
+				sobj = ct.store_object(&c.store, source)
+				if sobj != nil && !_has_common_properties_with_any(c, sobj, inter_types) {
+					if c.relater.report_errors {
+						c.relater.mismatch = Mismatch_Info{
+							has_mismatch = true,
+							source       = source,
+							target       = target,
+							weak_type    = true,
+						}
+					}
+					return .False
+				}
+			}
+		}
 		acc := ct.Ternary.True
 		for m in inter_types {
 			r := _relate_types(c, source, m, kind, false)
@@ -671,6 +701,7 @@ _relate_types :: proc(
 		if inter == nil || len(inter.types) == 0 {
 			return .False
 		}
+		// Copy slice header by value because recursive relation calls may reallocate `c.store.intersections`.
 		inter_types := inter.types
 		for m in inter_types {
 			if r := _relate_types(c, m, target, kind, false); r == .True {
@@ -855,19 +886,10 @@ _relate_objects :: proc(
 		return .False
 	}
 
-	// Target has zero members, zero signatures, zero indexers -> empty object `{}` accepts any object!
-	if len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
-		if kind == .Identity {
-			if len(sobj.props) != 0 || len(sobj.call_sigs) != 0 || len(sobj.construct_sigs) != 0 || len(sobj.index_infos) != 0 {
-				return .False
-			}
-		}
-		return .True
-	}
-
-	// Excess property check for fresh object literals.
-	if check_excess && kind == .Assignable && (.Fresh_Literal in ct.store_object_flags(&c.store, source)) {
-		if excess_prop, has_excess := _find_excess_property(c, sobj, tobj); has_excess {
+	// Excess property check for fresh object literals (runs BEFORE empty-object fast exit for Jsx_Attributes).
+	s_obj_flags := ct.store_object_flags(&c.store, source)
+	if check_excess && kind == .Assignable && (.Fresh_Literal in s_obj_flags) {
+		if excess_prop, has_excess := _find_excess_property(c, source, sobj, tobj); has_excess {
 			if c.relater.report_errors {
 				c.relater.mismatch = Mismatch_Info{
 					has_mismatch = true,
@@ -881,9 +903,22 @@ _relate_objects :: proc(
 		}
 	}
 
+	// Target has zero members, zero signatures, zero indexers -> empty object `{}` accepts any object!
+	if len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
+		if kind == .Identity {
+			if len(sobj.props) != 0 || len(sobj.call_sigs) != 0 || len(sobj.construct_sigs) != 0 || len(sobj.index_infos) != 0 {
+				return .False
+			}
+		}
+		return .True
+	}
+
 	// Weak-type detection (target has >=1 optional props, 0 required props, 0 call/construct/index sigs).
-	if kind == .Assignable && _is_weak_object_type(tobj) {
-		if (len(sobj.props) > 0 || len(sobj.index_infos) > 0) && !_has_common_properties(sobj, tobj) {
+	// Note: when checking individual constituents of an intersection target (`check_excess == false`
+	// from intersection decomposition, or when suppressed), weak-type check runs on the whole intersection,
+	// not per constituent (e.g. `IntrinsicAttributes & { id: string }`).
+	if check_excess && kind == .Assignable && _is_weak_object_type(tobj) {
+		if _has_non_exempt_props_for_weak_check(c, source, sobj) && !_has_common_properties(sobj, tobj) {
 			if c.relater.report_errors {
 				c.relater.mismatch = Mismatch_Info{
 					has_mismatch = true,
@@ -2209,20 +2244,30 @@ _relate_template_placeholder :: proc(
 // =============================================================================
 
 @(private = "file", require_results)
+_is_hyphenated_jsx_attr_name :: #force_inline proc "contextless" (name: string) -> bool {
+	return strings.index_byte(name, '-') >= 0
+}
+
+@(private = "file", require_results)
 _find_excess_property :: proc(
 	c: ^Checker,
+	source: ct.Type_Id,
 	sobj, tobj: ^ct.Object_Type_Data,
 ) -> (str.Atom, bool) {
 	// Target with string index signature allows arbitrary string properties.
 	if _, has_str_idx := _find_index_value_type(tobj, ct.TYPE_STRING); has_str_idx {
 		return str.ATOM_NONE, false
 	}
-	// Empty object target `{}` (zero props, zero sigs, zero indexers) accepts anything.
-	if len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
+	is_jsx_attrs := .Jsx_Attributes in ct.store_object_flags(&c.store, source)
+	// Empty object target `{}` accepts anything EXCEPT fresh JSX attributes (matches TS/tsgo).
+	if !is_jsx_attrs && len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
 		return str.ATOM_NONE, false
 	}
 	_, has_num_idx := _find_index_value_type(tobj, ct.TYPE_NUMBER)
 	for p in sobj.props {
+		if is_jsx_attrs && _is_hyphenated_jsx_attr_name(atom_str(c, p.name)) {
+			continue
+		}
 		if _, exists := ct.object_find_prop(tobj, p.name); exists {
 			continue
 		}
@@ -2241,10 +2286,14 @@ _find_excess_property_in_union :: proc(
 	target_members: []ct.Type_Id,
 ) -> (str.Atom, bool) {
 	ensure_object_members_resolved(c, source)
+	is_jsx_attrs := .Jsx_Attributes in ct.store_object_flags(&c.store, source)
 	// First check if any target member is any/unknown/empty-object/non-primitive/string-indexed.
 	for tm in target_members {
 		tf := ct.store_flags(&c.store, tm)
-		if (tf & ct.Type_Flags{.Any, .Unknown, .Non_Primitive, .Error_Flag}) != {} || tm == ct.TYPE_EMPTY_OBJECT {
+		if (tf & ct.Type_Flags{.Any, .Unknown, .Non_Primitive, .Error_Flag}) != {} {
+			return str.ATOM_NONE, false
+		}
+		if !is_jsx_attrs && tm == ct.TYPE_EMPTY_OBJECT {
 			return str.ATOM_NONE, false
 		}
 		if ct.store_kind(&c.store, tm) == .Object {
@@ -2254,7 +2303,7 @@ _find_excess_property_in_union :: proc(
 				if _, has_str := _find_index_value_type(tobj, ct.TYPE_STRING); has_str {
 					return str.ATOM_NONE, false
 				}
-				if len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
+				if !is_jsx_attrs && len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
 					return str.ATOM_NONE, false
 				}
 			}
@@ -2264,6 +2313,9 @@ _find_excess_property_in_union :: proc(
 	s_prop_count := len(ct.store_object(&c.store, source).props)
 	for i in 0 ..< s_prop_count {
 		p := ct.store_object(&c.store, source).props[i]
+		if is_jsx_attrs && _is_hyphenated_jsx_attr_name(atom_str(c, p.name)) {
+			continue
+		}
 		known_somewhere := false
 		for tm in target_members {
 			if ct.store_kind(&c.store, tm) != .Object {
@@ -2287,6 +2339,68 @@ _find_excess_property_in_union :: proc(
 		}
 	}
 	return str.ATOM_NONE, false
+}
+
+@(private = "file", require_results)
+_has_non_exempt_props_for_weak_check :: proc(c: ^Checker, source: ct.Type_Id, sobj: ^ct.Object_Type_Data) -> bool {
+	if len(sobj.index_infos) > 0 {
+		return true
+	}
+	if len(sobj.props) == 0 {
+		return false
+	}
+	if .Jsx_Attributes not_in ct.store_object_flags(&c.store, source) {
+		return true
+	}
+	for p in sobj.props {
+		if !_is_hyphenated_jsx_attr_name(atom_str(c, p.name)) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_weak_intersection :: proc(c: ^Checker, members: []ct.Type_Id) -> bool {
+	has_any_weak := false
+	for m in members {
+		if ct.store_kind(&c.store, m) != .Object {
+			return false
+		}
+		ensure_object_members_resolved(c, m)
+		tobj := ct.store_object(&c.store, m)
+		if tobj == nil {
+			return false
+		}
+		if len(tobj.call_sigs) > 0 || len(tobj.construct_sigs) > 0 || len(tobj.index_infos) > 0 {
+			return false
+		}
+		if len(tobj.props) == 0 {
+			continue
+		}
+		for p in tobj.props {
+			if .Optional not_in p.flags {
+				return false
+			}
+		}
+		has_any_weak = true
+	}
+	return has_any_weak
+}
+
+@(private = "file", require_results)
+_has_common_properties_with_any :: proc(c: ^Checker, sobj: ^ct.Object_Type_Data, members: []ct.Type_Id) -> bool {
+	for m in members {
+		if ct.store_kind(&c.store, m) != .Object {
+			continue
+		}
+		if tobj := ct.store_object(&c.store, m); tobj != nil {
+			if _has_common_properties(sobj, tobj) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)

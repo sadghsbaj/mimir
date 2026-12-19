@@ -100,6 +100,9 @@ Option_Flag :: enum u8 {
 	Paths                                 = 36,
 	Root_Dirs                             = 37,
 	Custom_Conditions                     = 38,
+	Jsx_Factory                           = 39,
+	Jsx_Fragment_Factory                  = 40,
+	Allow_Js                              = 41,
 }
 
 Option_Presence :: bit_set[Option_Flag; u64]
@@ -139,6 +142,7 @@ Compiler_Options :: struct {
 	no_emit:                                 bool,
 	resolve_json_module:                     bool,
 	allow_importing_ts_extensions:           bool,
+	allow_js:                                bool,
 
 	// Enum options.
 	module_detection:                        Module_Detection,
@@ -149,6 +153,8 @@ Compiler_Options :: struct {
 
 	// String and path-list options (arena-allocated when loaded via parser).
 	jsx_import_source:                       string,
+	jsx_factory:                             string,
+	jsx_fragment_factory:                    string,
 	lib:                                     []string,
 	types:                                   []string,
 	type_roots:                              []string,
@@ -358,6 +364,9 @@ merge_compiler_options :: proc "contextless" (dst: ^Compiler_Options, child: ^Co
 	if .Allow_Importing_Ts_Extensions in p {
 		dst.allow_importing_ts_extensions = child.allow_importing_ts_extensions
 	}
+	if .Allow_Js in p {
+		dst.allow_js = child.allow_js
+	}
 	if .Module_Detection in p {
 		dst.module_detection = child.module_detection
 	}
@@ -375,6 +384,12 @@ merge_compiler_options :: proc "contextless" (dst: ^Compiler_Options, child: ^Co
 	}
 	if .Jsx_Import_Source in p {
 		dst.jsx_import_source = child.jsx_import_source
+	}
+	if .Jsx_Factory in p {
+		dst.jsx_factory = child.jsx_factory
+	}
+	if .Jsx_Fragment_Factory in p {
+		dst.jsx_fragment_factory = child.jsx_fragment_factory
 	}
 	if .Lib in p {
 		dst.lib = child.lib

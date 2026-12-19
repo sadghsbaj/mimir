@@ -266,9 +266,11 @@ _check_expr_inner :: proc(
 	case ^ast.Host_Expr:
 		return ct.TYPE_ANY
 
-	case ^ast.Jsx_Element, ^ast.Jsx_Fragment:
-		// Phase 2 adds full JSX/TSX typechecking (JSX.Element / IntrinsicElements / SFCs).
-		return ct.TYPE_ANY
+	case ^ast.Jsx_Element:
+		return check_jsx_element(c, file_id, e)
+
+	case ^ast.Jsx_Fragment:
+		return check_jsx_fragment(c, file_id, e)
 
 	case ^ast.Ts_As_Expr:
 		if e == nil {
@@ -635,7 +637,7 @@ _check_object_expr :: proc(
 	return obj_id
 }
 
-@(private = "file")
+@(private = "package")
 _merge_spread_props :: proc(c: ^Checker, obj_id, reg_id, spread_t: ct.Type_Id) {
 	sk := ct.store_kind(&c.store, spread_t)
 	if sk == .Object {
@@ -768,7 +770,7 @@ _check_array_expr :: proc(
 	return make_array_type(c, elem_union, false)
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _get_contextual_property_type :: proc(c: ^Checker, ctx: ct.Type_Id, prop: str.Atom) -> ct.Type_Id {
 	if ctx == ct.TYPE_NONE || prop == str.ATOM_NONE {
 		return ct.TYPE_NONE
@@ -798,7 +800,7 @@ _get_contextual_property_type :: proc(c: ^Checker, ctx: ct.Type_Id, prop: str.At
 	return ct.TYPE_NONE
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _context_prefers_literal :: proc(c: ^Checker, ctx: ct.Type_Id) -> bool {
 	if ctx == ct.TYPE_NONE {
 		return false
