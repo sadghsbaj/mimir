@@ -327,8 +327,8 @@ store_token :: #force_inline proc "contextless" (dst: ^Token, tok: Token) {
 	store_token_parts(dst, tok.start, tok.end, tok.kind, tok.flags)
 }
 
-// 5-instruction 16-byte SIMD scan of ASCII letters (`a..z`, `A..Z`) with scalar continuation for
-// `0..9`, `_`, `$`. All non-ASCII bytes (>= 0x80) map to 31..=158 (> 25), so zero false positives.
+// 5-instruction 16-byte SIMD scan of ASCII letters (`a..z`, `A..Z`) with unrolled first 16B chunk
+// (99% of JS/TS/JSX identifiers finish in 1 SIMD op with zero loop induction setup).
 @(private = "file", require_results)
 _scan_ident_end_simd :: #force_inline proc "contextless" (
 	raw: [^]u8,
@@ -336,12 +336,12 @@ _scan_ident_end_simd :: #force_inline proc "contextless" (
 	n: u32,
 ) -> u32 #no_bounds_check {
 	pos := start
-	for pos + 16 <= n {
+	if intrinsics.likely(pos + 16 <= n) {
 		v := intrinsics.unaligned_load((^simd.u8x16)(raw[pos:]))
 		shifted := (v | simd.u8x16(0x20)) + simd.u8x16(u8(256 - 'a'))
 		non_letter := simd.lanes_gt(shifted, simd.u8x16(25))
 		m := transmute(u16)simd.extract_msbs(non_letter)
-		if m != 0 {
+		if intrinsics.likely(m != 0) {
 			pos += u32(intrinsics.count_trailing_zeros(m))
 			if intrinsics.unlikely(ASCII_ID_CONTINUE_LUT[raw[pos]]) {
 				pos += 1
@@ -352,6 +352,22 @@ _scan_ident_end_simd :: #force_inline proc "contextless" (
 			return pos
 		}
 		pos += 16
+		for pos + 16 <= n {
+			v2 := intrinsics.unaligned_load((^simd.u8x16)(raw[pos:]))
+			s2 := (v2 | simd.u8x16(0x20)) + simd.u8x16(u8(256 - 'a'))
+			m2 := transmute(u16)simd.extract_msbs(simd.lanes_gt(s2, simd.u8x16(25)))
+			if m2 != 0 {
+				pos += u32(intrinsics.count_trailing_zeros(m2))
+				if intrinsics.unlikely(ASCII_ID_CONTINUE_LUT[raw[pos]]) {
+					pos += 1
+					for pos < n && ASCII_ID_CONTINUE_LUT[raw[pos]] {
+						pos += 1
+					}
+				}
+				return pos
+			}
+			pos += 16
+		}
 	}
 	for pos < n && ASCII_ID_CONTINUE_LUT[raw[pos]] {
 		pos += 1
@@ -359,8 +375,7 @@ _scan_ident_end_simd :: #force_inline proc "contextless" (
 	return pos
 }
 
-// 4-instruction 16-byte SIMD skip of post-newline space indentation, with WS_NL_LUT fallback for
-// tabs and consecutive blank lines.
+// 4-instruction 16-byte SIMD skip of post-newline space indentation (unrolled 1st 16B chunk).
 @(private = "file", require_results)
 _scan_nl_ws_simd :: #force_inline proc "contextless" (
 	raw: [^]u8,
@@ -368,11 +383,10 @@ _scan_nl_ws_simd :: #force_inline proc "contextless" (
 	n: u32,
 ) -> u32 #no_bounds_check {
 	pos := start
-	for pos + 16 <= n {
+	if intrinsics.likely(pos + 16 <= n) {
 		v := intrinsics.unaligned_load((^simd.u8x16)(raw[pos:]))
-		non_space := simd.lanes_ne(v, simd.u8x16(' '))
-		m := transmute(u16)simd.extract_msbs(non_space)
-		if m != 0 {
+		m := transmute(u16)simd.extract_msbs(simd.lanes_ne(v, simd.u8x16(' ')))
+		if intrinsics.likely(m != 0) {
 			pos += u32(intrinsics.count_trailing_zeros(m))
 			if intrinsics.unlikely(WS_NL_LUT[raw[pos]]) {
 				pos += 1
@@ -383,6 +397,21 @@ _scan_nl_ws_simd :: #force_inline proc "contextless" (
 			return pos
 		}
 		pos += 16
+		for pos + 16 <= n {
+			v2 := intrinsics.unaligned_load((^simd.u8x16)(raw[pos:]))
+			m2 := transmute(u16)simd.extract_msbs(simd.lanes_ne(v2, simd.u8x16(' ')))
+			if m2 != 0 {
+				pos += u32(intrinsics.count_trailing_zeros(m2))
+				if intrinsics.unlikely(WS_NL_LUT[raw[pos]]) {
+					pos += 1
+					for pos < n && WS_NL_LUT[raw[pos]] {
+						pos += 1
+					}
+				}
+				return pos
+			}
+			pos += 16
+		}
 	}
 	for pos < n && WS_NL_LUT[raw[pos]] {
 		pos += 1
@@ -443,44 +472,56 @@ advance_token_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token, out_prev
 	}
 
 	if b >= 'a' && b <= 'z' {
-		_next_token_lower_into(l, pos, out_tok)
+		_next_token_lower_into(l, raw, pos, n, out_tok)
 		return
 	}
 
 	if b == '\n' || b == '\r' {
-		_next_token_nl_into(l, pos, out_tok)
+		_next_token_nl_into(l, raw, pos, n, out_tok)
 		return
 	}
 
 	if (b >= 'A' && b <= 'Z') || b == '_' || b == '$' {
-		_next_token_upper_into(l, pos, out_tok)
+		_next_token_upper_into(l, raw, pos, n, out_tok)
 		return
+	}
+
+	if b == '.' {
+		end := pos + 1
+		if intrinsics.likely(end >= n || (raw[end] != '.' && (raw[end] < '0' || raw[end] > '9'))) {
+			l.pos = end
+			store_token_parts(&l.trivia.previous_token, pos, end, .Dot)
+			store_token_parts(out_tok, pos, end, .Dot)
+			return
+		}
+	} else if b == '=' {
+		end := pos + 1
+		if intrinsics.likely(end >= n || (raw[end] != '=' && raw[end] != '>')) {
+			l.pos = end
+			store_token_parts(&l.trivia.previous_token, pos, end, .Eq)
+			store_token_parts(out_tok, pos, end, .Eq)
+			return
+		}
 	}
 
 	_advance_token_handler_into(l, pos, b, out_tok)
 }
 
 @(private = "file")
-_next_token_lower_into :: #force_no_inline proc(l: ^Lexer, pos: u32, out_tok: ^Token) #no_bounds_check {
-	bytes := l.bytes
-	raw := raw_data(bytes)
-	n := u32(len(bytes))
+_next_token_lower_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, pos: u32, n: u32, out_tok: ^Token) #no_bounds_check {
 	end := _scan_ident_end_simd(raw, pos + 1, n)
 	if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
 		store_token(out_tok, _th_kwd_slow(l, pos))
 		return
 	}
-	kind := match_keyword(bytes[pos:end])
+	kind := match_keyword(raw[pos:end])
 	l.pos = end
 	store_token_parts(&l.trivia.previous_token, pos, end, kind)
 	store_token_parts(out_tok, pos, end, kind)
 }
 
 @(private = "file")
-_next_token_upper_into :: #force_no_inline proc(l: ^Lexer, pos: u32, out_tok: ^Token) #no_bounds_check {
-	bytes := l.bytes
-	raw := raw_data(bytes)
-	n := u32(len(bytes))
+_next_token_upper_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, pos: u32, n: u32, out_tok: ^Token) #no_bounds_check {
 	end := _scan_ident_end_simd(raw, pos + 1, n)
 	if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
 		store_token(out_tok, _th_idt_slow(l, pos))
@@ -492,10 +533,7 @@ _next_token_upper_into :: #force_no_inline proc(l: ^Lexer, pos: u32, out_tok: ^T
 }
 
 @(private = "file")
-_next_token_nl_into :: #force_no_inline proc(l: ^Lexer, pos: u32, out_tok: ^Token) #no_bounds_check {
-	bytes := l.bytes
-	raw := raw_data(bytes)
-	n := u32(len(bytes))
+_next_token_nl_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, pos: u32, n: u32, out_tok: ^Token) #no_bounds_check {
 	next_pos := _scan_nl_ws_simd(raw, pos + 1, n)
 	if intrinsics.unlikely(next_pos >= n) {
 		l.pos = n
@@ -517,7 +555,7 @@ _next_token_nl_into :: #force_no_inline proc(l: ^Lexer, pos: u32, out_tok: ^Toke
 			store_token(out_tok, _th_lin_slow(l, next_pos))
 			return
 		}
-		kind := match_keyword(bytes[next_pos:end])
+		kind := match_keyword(raw[next_pos:end])
 		l.pos = end
 		store_token_parts(&l.trivia.previous_token, next_pos, end, kind, {.On_New_Line})
 		store_token_parts(out_tok, next_pos, end, kind, {.On_New_Line})

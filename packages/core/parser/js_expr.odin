@@ -106,13 +106,50 @@ _finish_assignment_from_primary :: #force_no_inline proc(
 	return parse_assignment_after_binary(p, lhs, start, false)
 }
 
+@(private = "file", require_results)
+_finish_dot_member_slow :: #force_no_inline proc(
+	p: ^Parser,
+	lhs_in: ast.Expr,
+	start: u32,
+) -> ast.Expr {
+	lhs := lhs_in
+	if at(p, .Private_Ident) {
+		field := parse_private_identifier(p)
+		lhs = alloc_node(
+			p,
+			ast.Private_Field_Expr{
+				span     = span_enclosing(end_span(p, start), ast.expr_span(lhs), field.span),
+				optional = false,
+				object   = lhs,
+				field    = field,
+			},
+			.Private_Field_Expr,
+		)
+	} else {
+		err_span := lexer.token_span(p.cur_tok)
+		_ = _fail_or_error(
+			p,
+			diag.Diagnostic{
+				span     = err_span,
+				code     = diag.DIAG_P_EXPECTED_TOKEN,
+				severity = .Error,
+				tag      = "expected_member_property",
+				expected = "identifier",
+				found    = token_display_name(p, p.cur_tok),
+			},
+		)
+		return lhs
+	}
+	return _finish_assignment_from_primary(p, lhs, start)
+}
+
 // Parse AssignmentExpression (arrows, async arrows/calls, yield, conditional, binary, assignment).
 @(require_results)
 parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds_check {
 	tok := p.cur_tok
 	start := tok.start
 
-	// 1-frame Leaf Ident/Literal + Delimiter Early-Exit BEFORE enter_depth (leaves never recurse!).
+	// 1-frame Leaf Ident/Literal/Member + Delimiter Early-Exit BEFORE enter_depth (leaves never recurse!).
 	if intrinsics.likely(!(.Has_Annotations in p.lex.fast_flags)) {
 		#partial switch tok.kind {
 		case .Ident:
@@ -122,6 +159,22 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds
 			next_k := cur_kind(p)
 			if _LEAF_EXPR_STOP_LUT[u8(next_k)] {
 				return alloc_ident_ref(p, ident_span, name)
+			}
+			if next_k == .Dot {
+				lhs := ast.Expr(alloc_ident_ref(p, ident_span, name))
+				for cur_kind(p) == .Dot {
+					advance_ident_name(p)
+					if intrinsics.likely(lexer.kind_is_identifier_name(cur_kind(p))) {
+						p_span, p_flags, p_name := parse_identifier_name_parts(p)
+						lhs = alloc_static_member_expr(p, sp.from_bounds(start, p_span.end), false, lhs, p_span, p_flags, p_name)
+						continue
+					}
+					return _finish_dot_member_slow(p, lhs, start)
+				}
+				if _LEAF_EXPR_STOP_LUT[u8(cur_kind(p))] {
+					return lhs
+				}
+				return _finish_assignment_from_primary(p, lhs, start)
 			}
 			if intrinsics.unlikely(next_k == .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
 				if !enter_depth(p) {
@@ -149,7 +202,18 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds
 		case .This:
 			reject_escaped_keyword(p, tok)
 			bump_any(p)
-			node := alloc_node(p, ast.This_Expr{span = lexer.token_span(tok)}, .This_Expr)
+			node := ast.Expr(alloc_node(p, ast.This_Expr{span = lexer.token_span(tok)}, .This_Expr))
+			if cur_kind(p) == .Dot {
+				for cur_kind(p) == .Dot {
+					advance_ident_name(p)
+					if intrinsics.likely(lexer.kind_is_identifier_name(cur_kind(p))) {
+						p_span, p_flags, p_name := parse_identifier_name_parts(p)
+						node = alloc_static_member_expr(p, sp.from_bounds(start, p_span.end), false, node, p_span, p_flags, p_name)
+						continue
+					}
+					return _finish_dot_member_slow(p, node, start)
+				}
+			}
 			if _LEAF_EXPR_STOP_LUT[u8(cur_kind(p))] {
 				return node
 			}
