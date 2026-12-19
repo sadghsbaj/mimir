@@ -688,7 +688,7 @@ _parse_jsx_spread_child :: proc(p: ^Parser, start: u32) -> ^ast.Jsx_Spread_Child
 _parse_jsx_text :: proc(p: ^Parser) -> ^ast.Jsx_Text {
 	span := lexer.token_span(p.cur_tok)
 	raw := cur_src(p)
-	only_trivia := lexer.jsx_text_contains_only_trivia_whitespaces(raw)
+	only_trivia := .Jsx_Trivia_Ws in p.cur_tok.flags
 	// Next child token is `<` or `{` (or EOF); `next_jsx_child` handles it directly.
 	advance_for_jsx_child(p)
 	return alloc_node(

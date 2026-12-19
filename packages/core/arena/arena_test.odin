@@ -633,3 +633,160 @@ test_advise_huge_pages_lifecycle :: proc(t: ^testing.T) {
 	testing.expect_value(t, err3, nil)
 	testing.expect_value(t, again[0], u64(0))
 }
+
+@(test)
+test_lazy_zero_reset_temp_and_resize_contracts :: proc(t: ^testing.T) {
+	Rec :: struct {
+		a: u64,
+		b: u64,
+		c: u32,
+		d: bool,
+	}
+
+	a: Arena
+	testing.expect_value(t, init(&a, Arena_Options{
+		mode         = .Static_VM,
+		reserve_size = 2 * mem.Megabyte,
+		commit_size  = 128 * mem.Kilobyte,
+	}), nil)
+	defer destroy(&a)
+
+	testing.expect(t, !a.needs_zero, "fresh arena must start with needs_zero == false")
+
+	// Dirty the arena memory with non-zero bytes, then reset.
+	dirty, err_d := alloc_slice(&a, u64, 128)
+	testing.expect_value(t, err_d, nil)
+	for i in 0 ..< len(dirty) {
+		dirty[i] = 0xDEAD_BEEF_CAFE_BABE
+	}
+
+	reset(&a)
+	testing.expect(t, a.needs_zero, "reset after non-zero usage must mark needs_zero == true")
+	testing.expect_value(t, total_used(&a), uint(0))
+
+	// alloc(a, T) must zero-initialize reused dirty memory.
+	r, err_r := alloc(&a, Rec)
+	testing.expect_value(t, err_r, nil)
+	testing.expect_value(t, r.a, u64(0))
+	testing.expect_value(t, r.b, u64(0))
+	testing.expect_value(t, r.c, u32(0))
+	testing.expect_value(t, r.d, false)
+
+	// alloc_slice(a, T, count) must zero-initialize reused dirty memory.
+	z_slice, err_z := alloc_slice(&a, u64, 32)
+	testing.expect_value(t, err_z, nil)
+	for v in z_slice {
+		testing.expect_value(t, v, u64(0))
+	}
+
+	// mem.Allocator .Alloc must zero-initialize reused dirty memory.
+	al := allocator(&a)
+	al_buf, err_al := mem.alloc_bytes(64, 8, al)
+	testing.expect_value(t, err_al, nil)
+	for b in al_buf {
+		testing.expect_value(t, b, u8(0))
+	}
+
+	// Dirty tail, rollback with temp_end, then verify zero-init on next alloc and resize.
+	tmp := temp_begin(&a)
+	tmp_buf, err_tb := alloc_slice(&a, u8, 256)
+	testing.expect_value(t, err_tb, nil)
+	for i in 0 ..< len(tmp_buf) {
+		tmp_buf[i] = 0xA5
+	}
+	temp_end(tmp)
+	testing.expect(t, a.needs_zero, "temp_end rolling back used bytes must mark needs_zero == true")
+
+	// In-place grow via .Resize must zero newly grown tail even over dirty reclaimed memory.
+	small, err_s := mem.alloc_bytes(16, 8, al)
+	testing.expect_value(t, err_s, nil)
+	for i in 0 ..< 16 {
+		small[i] = u8(i + 1)
+	}
+	grown, err_g := mem.resize_bytes(small, 96, 8, al)
+	testing.expect_value(t, err_g, nil)
+	for i in 0 ..< 16 {
+		testing.expect_value(t, grown[i], u8(i + 1))
+	}
+	for i in 16 ..< 96 {
+		testing.expect_value(t, grown[i], u8(0))
+	}
+
+	// In-place shrink then re-grow must zero the previously written shrunk tail.
+	for i in 16 ..< 96 {
+		grown[i] = 0xEE
+	}
+	shrunk, err_sh := mem.resize_bytes(grown, 24, 8, al)
+	testing.expect_value(t, err_sh, nil)
+	regrown, err_rg := mem.resize_bytes(shrunk, 80, 8, al)
+	testing.expect_value(t, err_rg, nil)
+	for i in 16 ..< 24 {
+		testing.expect_value(t, regrown[i], u8(0xEE))
+	}
+	for i in 24 ..< 80 {
+		testing.expect_value(t, regrown[i], u8(0))
+	}
+
+	// Relocating .Resize must also zero the new tail past old_size.
+	_, err_pin := alloc_clone(&a, u64(0x1122_3344_5566_7788))
+	testing.expect_value(t, err_pin, nil)
+	reloc, err_rel := mem.resize_bytes(regrown, 160, 16, al)
+	testing.expect_value(t, err_rel, nil)
+	for i in 0 ..< 16 {
+		testing.expect_value(t, reloc[i], u8(i + 1))
+	}
+	for i in 80 ..< 160 {
+		testing.expect_value(t, reloc[i], u8(0))
+	}
+}
+
+@(test)
+test_alloc_slice_1_and_small_slice_clone_fast :: proc(t: ^testing.T) {
+	Empty :: struct {}
+	Aligned_16 :: struct #align(16) {
+		lo: u64,
+		hi: u64,
+	}
+
+	a: Arena
+	testing.expect_value(t, init(&a, Arena_Options{
+		mode         = .Static_VM,
+		reserve_size = 1 * mem.Megabyte,
+		commit_size  = 64 * mem.Kilobyte,
+	}), nil)
+	defer destroy(&a)
+
+	// alloc_slice_1 normal, aligned, and ZST
+	s1, e1 := alloc_slice_1(&a, u64(0x1234_5678_9ABC_DEF0))
+	testing.expect_value(t, e1, nil)
+	testing.expect_value(t, len(s1), 1)
+	testing.expect_value(t, s1[0], u64(0x1234_5678_9ABC_DEF0))
+
+	sa, ea := alloc_slice_1(&a, Aligned_16{lo = 11, hi = 22})
+	testing.expect_value(t, ea, nil)
+	testing.expect_value(t, len(sa), 1)
+	testing.expect_value(t, uintptr(raw_data(sa)) % 16, uintptr(0))
+	testing.expect_value(t, sa[0].lo, u64(11))
+	testing.expect_value(t, sa[0].hi, u64(22))
+
+	sz, ez := alloc_slice_1(&a, Empty{})
+	testing.expect_value(t, ez, nil)
+	testing.expect_value(t, len(sz), 1)
+
+	// alloc_slice_clone_fast across inline (n <= 4) and memmove (n > 4) paths, before and after reset.
+	for round in 0 ..< 2 {
+		data := [16]u64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+		lengths := [?]int{0, 1, 2, 3, 4, 5, 8, 16}
+		for n in lengths {
+			dst, err := alloc_slice_clone_fast(&a, data[:n])
+			testing.expect_value(t, err, nil)
+			testing.expect_value(t, len(dst), n)
+			for i in 0 ..< n {
+				testing.expect_value(t, dst[i], data[i])
+			}
+		}
+		if round == 0 {
+			reset(&a)
+		}
+	}
+}

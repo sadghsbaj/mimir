@@ -55,9 +55,10 @@ Trivia_Comment :: struct {
 
 // Ranges of @__PURE__ (index 0) and @__NO_SIDE_EFFECTS__ (index 1) comments before current token.
 // ends[i] == 0 indicates no annotation is active; non-zero stores exclusive end index (1..=N).
+// `ends` is placed first so it sits at bytes 56..63 (Cache Line 0, 8-byte aligned) inside Lexer.
 Annotation_Comments :: struct {
-	starts: [2]u32,
 	ends:   [2]u32,
+	starts: [2]u32,
 }
 
 // POD checkpoint state saved/restored across speculative parser lookahead.
@@ -70,13 +71,15 @@ Trivia_Checkpoint :: struct {
 }
 
 // Tracks comments, comment attachment, annotations, and irregular whitespace spans.
+// Hot per-token fields (`previous_token`, `token_comments_start`, `annotation_comments.ends`) are
+// placed first so they fit inside Cache Line 0 of `Lexer`.
 Trivia_Builder :: struct {
+	previous_token:        Token,
+	token_comments_start:  u32,
+	annotation_comments:   Annotation_Comments,
+	processed:             int,
 	comments:              [dynamic]Trivia_Comment,
 	irregular_whitespaces: [dynamic]span.Span,
-	token_comments_start:  u32,
-	processed:             int,
-	previous_token:        Token,
-	annotation_comments:   Annotation_Comments,
 	skip_trivia:           bool,
 }
 

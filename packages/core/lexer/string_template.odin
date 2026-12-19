@@ -1367,24 +1367,53 @@ _template_inner_raw :: #force_inline proc "contextless" (l: ^Lexer, tok: Token) 
 }
 
 @(private, require_results)
-_find_byte_simd :: proc "contextless" (bytes: []u8, target: u8) -> int #no_bounds_check {
+_find_byte_simd :: #force_inline proc "contextless" (bytes: []u8, target: u8) -> int #no_bounds_check {
 	n := len(bytes)
 	i := 0
 	raw := raw_data(bytes)
 
-	if n >= 16 {
-		v_target := simd.u8x16(target)
-		for i + 16 <= n {
-			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
-			eq := simd.lanes_eq(chunk, v_target)
-			if simd.reduce_or(eq) != 0 {
-				mask := transmute(u16)simd.extract_msbs(eq)
-				return i + int(intrinsics.count_trailing_zeros(mask))
-			}
-			i += 16
+	// Peel first 8 scalar bytes so short JSX attributes (`id="x"`, `className="btn"`) avoid SIMD setup.
+	peel_end := min(8, n)
+	for i < peel_end {
+		if raw[i] == target {
+			return i
 		}
+		i += 1
+	}
+	if i >= n {
+		return -1
 	}
 
+	if i + 16 <= n {
+		return _find_byte_simd_body(raw, i, n, target)
+	}
+
+	for i < n {
+		if raw[i] == target {
+			return i
+		}
+		i += 1
+	}
+	return -1
+}
+
+@(private = "file", require_results)
+_find_byte_simd_body :: #force_no_inline proc "contextless" (
+	raw: [^]u8,
+	start, n: int,
+	target: u8,
+) -> int #no_bounds_check {
+	i := start
+	v_target := simd.u8x16(target)
+	for i + 16 <= n {
+		chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+		eq := simd.lanes_eq(chunk, v_target)
+		if simd.reduce_or(eq) != 0 {
+			mask := transmute(u16)simd.extract_msbs(eq)
+			return i + int(intrinsics.count_trailing_zeros(mask))
+		}
+		i += 16
+	}
 	for i < n {
 		if raw[i] == target {
 			return i

@@ -28,7 +28,8 @@ _make_sf :: proc(
 test_layout_and_kind_ranges :: proc(t: ^testing.T) {
 	testing.expect_value(t, size_of(Token), 12)
 	testing.expect_value(t, align_of(Token), 4)
-	testing.expect_value(t, size_of(Token_Flags), 1)
+	testing.expect_value(t, size_of(Token_Flags), 2)
+	testing.expect_value(t, align_of(Token_Flags), 2)
 	testing.expect_value(t, size_of(Token_Kind), 1)
 	testing.expect_value(t, size_of(RegExp_Flags), 1)
 	testing.expect_value(t, size_of(Host_Stop_Set), 1)
@@ -1294,5 +1295,238 @@ test_token_flags_surrogate_octal_exponent :: proc(t: ^testing.T) {
 		tok = next_token(&l_exp)
 	}
 	testing.expect_value(t, tok.kind, Token_Kind.Eof)
+	testing.expect_value(t, len(bag.items), 0)
+}
+
+@(test)
+test_next_ident_name_token_fast_path_and_fallbacks :: proc(t: ^testing.T) {
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	// 1. Standard parser mode (collect_tokens == false): keywords emit .Ident without PHF lookup.
+	src := "obj.default .class\n    return\n  this.#priv ./* c */async .f\\u006fo >"
+	sf := _make_sf(t, src)
+	l: Lexer
+	testing.expect_value(t, init(&l, &sf, &bag, {}, context.allocator), .None)
+	defer destroy(&l)
+
+	t0 := first_token(&l)
+	testing.expect_value(t, t0.kind, Token_Kind.Ident)
+	testing.expect_value(t, token_raw(&l, t0), "obj")
+
+	testing.expect_value(t, next_token(&l).kind, Token_Kind.Dot)
+
+	t_def := next_ident_name_token(&l)
+	testing.expect_value(t, t_def.kind, Token_Kind.Ident)
+	testing.expect_value(t, token_raw(&l, t_def), "default")
+	testing.expect(t, !token_is_on_new_line(t_def), "default is on same line")
+
+	testing.expect_value(t, next_token(&l).kind, Token_Kind.Dot)
+
+	t_cls := next_ident_name_token(&l)
+	testing.expect_value(t, t_cls.kind, Token_Kind.Ident)
+	testing.expect_value(t, token_raw(&l, t_cls), "class")
+
+	// Newline + indentation before keyword in ident-name position -> .Ident with .On_New_Line.
+	t_ret := next_ident_name_token(&l)
+	testing.expect_value(t, t_ret.kind, Token_Kind.Ident)
+	testing.expect_value(t, token_raw(&l, t_ret), "return")
+	testing.expect(t, token_is_on_new_line(t_ret), "return follows newline")
+
+	t_this := next_ident_name_token(&l)
+	testing.expect_value(t, t_this.kind, Token_Kind.Ident)
+	testing.expect_value(t, token_raw(&l, t_this), "this")
+	testing.expect(t, token_is_on_new_line(t_this), "this follows newline")
+
+	testing.expect_value(t, next_token(&l).kind, Token_Kind.Dot)
+
+	// Private identifier fallback.
+	t_priv := next_ident_name_token(&l)
+	testing.expect_value(t, t_priv.kind, Token_Kind.Private_Ident)
+	testing.expect_value(t, token_ident_str(&l, t_priv), "priv")
+
+	testing.expect_value(t, next_token(&l).kind, Token_Kind.Dot)
+
+	// Comment before ident fallback preserves Follows_Comment.
+	t_async := next_ident_name_token(&l)
+	testing.expect(t, kind_is_identifier_name(t_async.kind), "async after comment must be identifier name")
+	testing.expect_value(t, token_raw(&l, t_async), "async")
+	testing.expect(t, token_follows_comment(t_async), "async follows block comment")
+
+	testing.expect_value(t, next_token(&l).kind, Token_Kind.Dot)
+
+	// Unicode escape inside identifier fallback preserves Escaped and decoded name.
+	t_esc := next_ident_name_token(&l)
+	testing.expect_value(t, t_esc.kind, Token_Kind.Ident)
+	testing.expect(t, token_is_escaped(t_esc), "escaped ident must set .Escaped")
+	testing.expect_value(t, token_ident_str(&l, t_esc), "foo")
+
+	// Single-byte punctuator fast path (`>`).
+	t_gt := next_ident_name_token(&l)
+	testing.expect_value(t, t_gt.kind, Token_Kind.R_Angle)
+
+	testing.expect_value(t, next_ident_name_token(&l).kind, Token_Kind.Eof)
+	testing.expect_value(t, len(bag.items), 0)
+
+	// 2. collect_tokens == true: delegates to next_token so collected stream preserves exact keyword Token_Kind.
+	sf_col := _make_sf(t, "a.default")
+	l_col: Lexer
+	testing.expect_value(t, init(&l_col, &sf_col, &bag, {collect_tokens = true}, context.allocator), .None)
+	defer destroy(&l_col)
+
+	_ = first_token(&l_col) // a
+	_ = next_token(&l_col)  // .
+	t_col := next_ident_name_token(&l_col)
+	testing.expect_value(t, t_col.kind, Token_Kind.Default)
+	testing.expect_value(t, len(lexer_tokens(&l_col)), 3)
+	testing.expect_value(t, lexer_tokens(&l_col)[2].kind, Token_Kind.Default)
+}
+
+@(test)
+test_jsx_fused_trivia_ws_flag_and_attr_fast_paths :: proc(t: ^testing.T) {
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	// Verify fused `.Jsx_Trivia_Ws` flag matches `jsx_text_contains_only_trivia_whitespaces` across:
+	// short (<=8B peel), medium (9..15B), long SIMD (>=16B), pure spaces without newline,
+	// tabs/CRLF/VT/FF, Unicode NBSP/LS/PS, and mixed whitespace + text after >=16 spaces.
+	cases := [?]string{
+		"\n  ",
+		"\r\n    ",
+		"   ",
+		"\t\t",
+		"hello",
+		"\n\v\f  ",
+		"\n                    ",
+		"                    \n    ",
+		"                         ",
+		"\n                    hello world from jsx",
+		"short text before long trailing spaces                    ",
+		"\n  \u00A0  ",
+		"  \u2028  ",
+		"  \u2029  ",
+		"\n  \u00A0x",
+		"                  \u2028  ",
+		"\n                    \u00A0  ",
+		"\n                    \u00A0x",
+		"\n\t\v\f              \t ",
+	}
+
+	for text, idx in cases {
+		full := strings.concatenate({">", text, "<"}, context.allocator)
+		defer delete(full, context.allocator)
+
+		sf := _make_sf(t, full, source.descriptor_tsx(.Module))
+		l: Lexer
+		testing.expect_value(t, init(&l, &sf, &bag, {}, context.allocator), .None)
+
+		first := first_token(&l)
+		testing.expect_value(t, first.kind, Token_Kind.R_Angle)
+
+		child := next_jsx_child(&l)
+		testing.expect_value(t, child.kind, Token_Kind.JSX_Text)
+		raw := token_raw(&l, child)
+		testing.expect_value(t, raw, text)
+
+		want := jsx_text_contains_only_trivia_whitespaces(text)
+		got := token_jsx_is_trivia_ws(child)
+		testing.expectf(
+			t,
+			got == want,
+			"jsx fused trivia_ws case %d (%q): got %v, want %v",
+			idx,
+			text,
+			got,
+			want,
+		)
+
+		angle := next_jsx_child(&l)
+		testing.expect_value(t, angle.kind, Token_Kind.L_Angle)
+		destroy(&l)
+	}
+
+	// Verify `next_jsx_attribute_value` fast paths (short <=8B, long >16B, single-quoted, `{`, spaces).
+	attr_src := `="x" ='hello' ="this is a much longer jsx attribute string value" ={expr}`
+	sf_a := _make_sf(t, attr_src, source.descriptor_tsx(.Module))
+	la: Lexer
+	testing.expect_value(t, init(&la, &sf_a, &bag, {}, context.allocator), .None)
+	defer destroy(&la)
+
+	testing.expect_value(t, first_token(&la).kind, Token_Kind.Eq)
+	a1 := next_jsx_attribute_value(&la)
+	testing.expect_value(t, a1.kind, Token_Kind.Str)
+	testing.expect_value(t, token_raw(&la, a1), `"x"`)
+
+	testing.expect_value(t, next_token(&la).kind, Token_Kind.Eq)
+	a2 := next_jsx_attribute_value(&la)
+	testing.expect_value(t, a2.kind, Token_Kind.Str)
+	testing.expect_value(t, token_raw(&la, a2), `'hello'`)
+
+	testing.expect_value(t, next_token(&la).kind, Token_Kind.Eq)
+	a3 := next_jsx_attribute_value(&la)
+	testing.expect_value(t, a3.kind, Token_Kind.Str)
+	testing.expect_value(t, token_raw(&la, a3), `"this is a much longer jsx attribute string value"`)
+
+	testing.expect_value(t, next_token(&la).kind, Token_Kind.Eq)
+	a4 := next_jsx_attribute_value(&la)
+	testing.expect_value(t, a4.kind, Token_Kind.L_Curly)
+	testing.expect_value(t, len(bag.items), 0)
+}
+
+@(test)
+test_inline_newline_and_multi_space_fast_paths :: proc(t: ^testing.T) {
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	// Exercise inline multi-space skip, non-keyword starting letters (h,j,q,x,z),
+	// and inline newline fast paths (<, ., ..., .5, <=, <<, ident, keyword, }).
+	src := "const   hello   =   (x) =>\n    <div\n      .map\n      ...rest\n      .5\n      <= 1\n      << 2\n      return\n      Foo\n      }\n"
+	sf := _make_sf(t, src, source.descriptor_tsx(.Module))
+	l: Lexer
+	testing.expect_value(t, init(&l, &sf, &bag, {}, context.allocator), .None)
+	defer destroy(&l)
+
+	Expected :: struct {
+		kind: Token_Kind,
+		nl:   bool,
+		raw:  string,
+	}
+	want := [?]Expected{
+		{.Const, true, "const"},
+		{.Ident, false, "hello"},
+		{.Eq, false, "="},
+		{.L_Paren, false, "("},
+		{.Ident, false, "x"},
+		{.R_Paren, false, ")"},
+		{.Arrow, false, "=>"},
+		{.L_Angle, true, "<"},
+		{.Ident, false, "div"},
+		{.Dot, true, "."},
+		{.Ident, false, "map"},
+		{.Dot3, true, "..."},
+		{.Ident, false, "rest"},
+		{.Float, true, ".5"},
+		{.Lt_Eq, true, "<="},
+		{.Decimal, false, "1"},
+		{.Shift_Left, true, "<<"},
+		{.Decimal, false, "2"},
+		{.Return, true, "return"},
+		{.Ident, true, "Foo"},
+		{.R_Curly, true, "}"},
+		{.Eof, true, ""},
+	}
+
+	tok := first_token(&l)
+	for w, idx in want {
+		testing.expectf(t, tok.kind == w.kind, "case %d: kind got %v, want %v", idx, tok.kind, w.kind)
+		testing.expectf(t, token_is_on_new_line(tok) == w.nl, "case %d (%s): nl got %v, want %v", idx, w.raw, token_is_on_new_line(tok), w.nl)
+		if w.kind != .Eof {
+			testing.expectf(t, token_raw(&l, tok) == w.raw, "case %d: raw got %q, want %q", idx, token_raw(&l, tok), w.raw)
+			tok = next_token(&l)
+		}
+	}
 	testing.expect_value(t, len(bag.items), 0)
 }

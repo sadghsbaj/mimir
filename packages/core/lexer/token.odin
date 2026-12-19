@@ -3,7 +3,8 @@ package lexer
 
 import "mimir:span"
 
-// Per-token metadata flags packed into 1 byte on Token.
+// Per-token metadata flags packed into 2 bytes on Token.
+// Bits 0..=7 match Pending_Flag 1-to-1; bits 8+ are token-specific (e.g. JSX text metadata).
 Token_Flag :: enum u8 {
 	On_New_Line        = 0,
 	Escaped            = 1,
@@ -13,18 +14,19 @@ Token_Flag :: enum u8 {
 	Has_Lone_Surrogate = 5,
 	Has_Legacy_Octal   = 6,
 	Has_Exponent       = 7,
+	Jsx_Trivia_Ws      = 8,
 }
 
-Token_Flags :: bit_set[Token_Flag; u8]
-#assert(size_of(Token_Flags) == 1 && align_of(Token_Flags) == 1)
+Token_Flags :: bit_set[Token_Flag; u16]
+#assert(size_of(Token_Flags) == 2 && align_of(Token_Flags) == 2)
 
 // Compact 12-byte token record with host-file half-open byte span [start, end).
 Token :: struct {
 	start: u32,
 	end:   u32,
-	kind:  Token_Kind,
 	flags: Token_Flags,
-	_pad:  u16,
+	kind:  Token_Kind,
+	_pad:  u8,
 }
 
 #assert(size_of(Token) == 12 && align_of(Token) == 4)
@@ -290,11 +292,11 @@ Pending_Flags :: bit_set[Pending_Flag; u16]
 PENDING_START_OF_FILE :: Pending_Flags{.On_New_Line, .Saw_Newline, .Saw_Newline_For_Comment}
 PENDING_AFTER_LINE_BREAK :: Pending_Flags{.On_New_Line, .Saw_Newline, .Saw_Newline_For_Comment}
 
-// Extract all 8 token flag bits (low byte) from Pending_Flags.
+// Extract all 8 shared token flag bits (low byte) from Pending_Flags.
 @(private, require_results)
 pending_to_token_flags :: #force_inline proc "contextless" (p: Pending_Flags) -> Token_Flags {
 	raw := transmute(u16)p
-	return transmute(Token_Flags)(u8(raw))
+	return transmute(Token_Flags)(raw & 0x00FF)
 }
 
 // --- Token_Kind range predicates ---
@@ -450,4 +452,10 @@ token_has_legacy_octal :: #force_inline proc "contextless" (tok: Token) -> bool 
 @(require_results)
 token_has_exponent :: #force_inline proc "contextless" (tok: Token) -> bool {
 	return .Has_Exponent in tok.flags
+}
+
+// Return true iff a JSX_Text token consists solely of ECMAScript trivia whitespace with >= 1 line terminator.
+@(require_results)
+token_jsx_is_trivia_ws :: #force_inline proc "contextless" (tok: Token) -> bool {
+	return .Jsx_Trivia_Ws in tok.flags
 }

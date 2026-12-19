@@ -714,8 +714,8 @@ _scan_ascii_id_continue :: #force_inline proc "contextless" (bytes: []u8, start:
 	raw := raw_data(bytes)
 
 	if i + 16 <= n {
-		// Peel first 12 bytes scalar via 256-byte LUT so typical JS/TS idents/keywords never touch NEON.
-		peel_end := i + 12
+		// Peel first 16 bytes scalar via 256-byte LUT so typical JS/TS idents/keywords never pay SIMD call+splat overhead.
+		peel_end := i + 16
 		for i < peel_end {
 			if !ASCII_ID_CONTINUE_LUT[raw[i]] {
 				return u32(i)

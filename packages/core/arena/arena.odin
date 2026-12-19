@@ -41,19 +41,20 @@ Block :: struct {
 	huge_advised: bool,
 }
 
-// Single-threaded virtual-memory bump arena with hot `cur`/`end` pointers in the first 16 bytes.
+// Single-threaded virtual-memory bump arena with hot `cur`/`end`/`needs_zero` in Cache Line 0.
 Arena :: struct {
 	cur:                 uintptr,
 	end:                 uintptr,
 	curr_block:          ^Block,
+	needs_zero:          bool,
+	mode:                Arena_Mode,
+	advise_huge_pages:   bool,
 	prev_blocks_used:    uint,
 	default_commit_size: uint,
 	min_block_size:      uint,
 	trim_threshold:      uint,
 	trim_keep:           uint,
 	temp_count:          uint,
-	mode:                Arena_Mode,
-	advise_huge_pages:   bool,
 }
 
 Temp :: struct {
@@ -230,10 +231,7 @@ temp_end :: proc(t: Temp) {
 		assert(live_used >= saved_used, "out of order use of temp_end")
 
 		if live_used > saved_used {
-			when ASAN_ENABLED {
-				sanitizer.address_unpoison(block.base[saved_used:live_used])
-			}
-			mem.zero_slice(block.base[saved_used:live_used])
+			a.needs_zero = true
 		}
 		a.cur = t.cur
 		block.used = saved_used
@@ -262,6 +260,9 @@ alloc :: #force_inline proc(a: ^Arena, $T: typeid) -> (ptr: ^T, err: virtual.All
 		return nil, nil
 	} else {
 		raw := _alloc_ptr_const(a, size_of(T), align_of(T)) or_return
+		if intrinsics.unlikely(a.needs_zero) {
+			mem.zero(raw, size_of(T))
+		}
 		return (^T)(raw), nil
 	}
 }
@@ -313,7 +314,29 @@ alloc_slice :: #force_inline proc(
 			return nil, .Out_Of_Memory
 		}
 		buf := _alloc_bytes(a, byte_size, align_of(T)) or_return
+		if intrinsics.unlikely(a.needs_zero) {
+			mem.zero(raw_data(buf), int(byte_size))
+		}
 		return ([^]T)(raw_data(buf))[:count], nil
+	}
+}
+
+// Allocates a 1-element `[]T` initialized with `val` directly from `a` via the constant-size bump fast-path.
+@(require_results)
+alloc_slice_1 :: #force_inline proc(
+	a: ^Arena,
+	val: $T,
+) -> (
+	dst: []T,
+	err: virtual.Allocator_Error,
+) #no_bounds_check {
+	when size_of(T) == 0 {
+		return ([^]T)(rawptr(a.cur))[:1], nil
+	} else {
+		raw := _alloc_ptr_const(a, size_of(T), align_of(T)) or_return
+		ptr := ([^]T)(raw)
+		ptr[0] = val
+		return ptr[:1], nil
 	}
 }
 
@@ -345,7 +368,13 @@ alloc_slice_clone_fast :: #force_inline proc(
 		}
 		buf := _alloc_bytes(a, byte_size, align_of(T)) or_return
 		dst = ([^]T)(raw_data(buf))[:n]
-		copy(dst, src)
+		if n <= 4 {
+			for i in 0 ..< n {
+				dst[i] = src[i]
+			}
+		} else {
+			copy(dst, src)
+		}
 		return dst, nil
 	}
 }
@@ -701,7 +730,7 @@ _free_all_unpoisoned :: proc(a: ^Arena) {
 	if block := a.curr_block; block != nil {
 		live_used := uint(a.cur - uintptr(block.base))
 		if live_used > 0 {
-			mem.zero(block.base, int(live_used))
+			a.needs_zero = true
 		}
 		block.used = 0
 		a.cur = uintptr(block.base)
@@ -756,7 +785,16 @@ _allocator_proc :: proc(
 	a := (^Arena)(allocator_data)
 
 	switch mode {
-	case .Alloc, .Alloc_Non_Zeroed:
+	case .Alloc:
+		if intrinsics.unlikely(byte_size < 0) {
+			return nil, .Invalid_Argument
+		}
+		buf, err = _alloc_bytes(a, uint(byte_size), max(uint(alignment), 1))
+		if err == nil && intrinsics.unlikely(a.needs_zero) && byte_size > 0 {
+			mem.zero(raw_data(buf), byte_size)
+		}
+		return buf, err
+	case .Alloc_Non_Zeroed:
 		if intrinsics.unlikely(byte_size < 0) {
 			return nil, .Invalid_Argument
 		}
@@ -771,8 +809,10 @@ _allocator_proc :: proc(
 			}
 		}
 		return nil, nil
-	case .Resize, .Resize_Non_Zeroed:
-		return _resize(a, byte_size, alignment, old_memory, old_size)
+	case .Resize:
+		return _resize(a, byte_size, alignment, old_memory, old_size, true)
+	case .Resize_Non_Zeroed:
+		return _resize(a, byte_size, alignment, old_memory, old_size, false)
 	case .Query_Features:
 		set := (^mem.Allocator_Mode_Set)(old_memory)
 		if set != nil {
@@ -791,6 +831,7 @@ _resize :: #force_no_inline proc(
 	byte_size, alignment: int,
 	old_memory: rawptr,
 	old_size: int,
+	zero_memory: bool,
 ) -> (
 	buf: []byte,
 	err: virtual.Allocator_Error,
@@ -800,7 +841,11 @@ _resize :: #force_no_inline proc(
 	}
 	eff_align := max(uint(alignment), 1)
 	if old_memory == nil {
-		return _alloc_bytes(a, uint(byte_size), eff_align)
+		buf, err = _alloc_bytes(a, uint(byte_size), eff_align)
+		if err == nil && zero_memory && intrinsics.unlikely(a.needs_zero) && byte_size > 0 {
+			mem.zero(raw_data(buf), byte_size)
+		}
+		return buf, err
 	}
 	if byte_size == 0 {
 		return nil, .Mode_Not_Implemented
@@ -840,14 +885,18 @@ _resize :: #force_no_inline proc(
 					when ASAN_ENABLED {
 						sanitizer.address_unpoison(block.base[old_end:new_end])
 					}
+					if zero_memory && intrinsics.unlikely(a.needs_zero) {
+						mem.zero(rawptr(&block.base[old_end]), byte_size - old_size)
+					}
 					return block.base[start:new_end], nil
 				}
 
 				if a.temp_count == 0 {
-					new_end := start + uint(byte_size)
-					mem.zero_slice(block.base[new_end:old_end])
+					a.needs_zero = true
 					a.cur = uintptr(block.base) + uintptr(new_cur_off)
 					block.used = new_cur_off
+				} else {
+					a.needs_zero = true
 				}
 				when ASAN_ENABLED {
 					sanitizer.address_poison(old_ptr[byte_size:old_size])
@@ -857,6 +906,7 @@ _resize :: #force_no_inline proc(
 		}
 
 		if byte_size < old_size {
+			a.needs_zero = true
 			when ASAN_ENABLED {
 				sanitizer.address_poison(old_ptr[byte_size:old_size])
 			}
@@ -865,8 +915,14 @@ _resize :: #force_no_inline proc(
 	}
 
 	new_buf := _alloc_bytes(a, uint(byte_size), eff_align) or_return
+	copy_len := max(min(old_size, byte_size), 0)
+	if copy_len > 0 {
+		copy(new_buf, old_ptr[:copy_len])
+	}
+	if zero_memory && intrinsics.unlikely(a.needs_zero) && byte_size > copy_len {
+		mem.zero(rawptr(&new_buf[copy_len]), byte_size - copy_len)
+	}
 	if old_size > 0 {
-		copy(new_buf, old_ptr[:min(old_size, byte_size)])
 		when ASAN_ENABLED {
 			sanitizer.address_poison(old_ptr[:old_size])
 		}
