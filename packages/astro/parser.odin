@@ -1456,8 +1456,15 @@ parse_script_block :: proc(p: ^Parser, open_start: int, name_span: sp.Span) -> ^
 			sec_desc = source.descriptor_js(.Module)
 			sec_desc.features = {.Embedded_Script}
 		case .Inline_JS, .Json, .Raw, .Unknown:
-			sec_desc = source.descriptor_js(.Script)
-			sec_desc.features = {.Embedded_Script}
+			// Note: `define:vars` scripts can be typed TypeScript in Astro check mode,
+			// while classic inline JS scripts are a strict subset of TypeScript in `.Script` mode.
+			if has_define_vars {
+				sec_desc = source.descriptor_ts(.Script)
+				sec_desc.features = {.TypeScript, .Embedded_Script}
+			} else {
+				sec_desc = source.descriptor_js(.Script)
+				sec_desc.features = {.Embedded_Script}
+			}
 		}
 		sec_desc.host = .Astro
 		sec_desc.extension = .Astro

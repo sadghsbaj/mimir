@@ -464,25 +464,28 @@ _relate_types :: proc(
 	// `NoInfer<T>` is transparent to assignability; narrowed substitutions relate via BOTH `base` and `constraint`.
 	if ct.store_kind(&c.store, source) == .Substitution {
 		if sub := ct.store_substitution(&c.store, source); sub != nil {
-			if sub.is_no_infer {
-				source = sub.base_type
+			s_base := sub.base_type
+			s_con := sub.constraint
+			s_no_infer := sub.is_no_infer
+			if s_no_infer {
+				source = s_base
 			} else if kind == .Identity {
 				if ct.store_kind(&c.store, target) == .Substitution {
 					if tsub := ct.store_substitution(&c.store, target); tsub != nil && !tsub.is_no_infer {
-						r1 := _relate_types(c, sub.base_type, tsub.base_type, .Identity, false)
-						r2 := _relate_types(c, sub.constraint, tsub.constraint, .Identity, false)
+						t_base := tsub.base_type
+						t_con := tsub.constraint
+						r1 := _relate_types(c, s_base, t_base, .Identity, false)
+						r2 := _relate_types(c, s_con, t_con, .Identity, false)
 						return ct.ternary_and(r1, r2)
 					}
 				}
-				return _relate_types(c, sub.base_type, target, .Identity, false)
+				return _relate_types(c, s_base, target, .Identity, false)
 			} else {
-				base_t := sub.base_type
-				con_t := sub.constraint
-				if r := _relate_types(c, base_t, target, kind, check_excess); r != .False {
+				if r := _relate_types(c, s_base, target, kind, check_excess); r != .False {
 					return r
 				}
-				if con_t != ct.TYPE_NONE && con_t != ct.TYPE_UNKNOWN && con_t != base_t {
-					return _relate_types(c, con_t, target, kind, false)
+				if s_con != ct.TYPE_NONE && s_con != ct.TYPE_UNKNOWN && s_con != s_base {
+					return _relate_types(c, s_con, target, kind, false)
 				}
 				return .False
 			}
@@ -490,19 +493,20 @@ _relate_types :: proc(
 	}
 	if ct.store_kind(&c.store, target) == .Substitution {
 		if sub := ct.store_substitution(&c.store, target); sub != nil {
-			if sub.is_no_infer {
-				target = sub.base_type
+			t_base := sub.base_type
+			t_con := sub.constraint
+			t_no_infer := sub.is_no_infer
+			if t_no_infer {
+				target = t_base
 			} else if kind == .Identity {
-				return _relate_types(c, source, sub.base_type, .Identity, false)
+				return _relate_types(c, source, t_base, .Identity, false)
 			} else {
-				base_t := sub.base_type
-				con_t := sub.constraint
-				r1 := _relate_types(c, source, base_t, kind, check_excess)
+				r1 := _relate_types(c, source, t_base, kind, check_excess)
 				if r1 == .False {
 					return .False
 				}
-				if con_t != ct.TYPE_NONE && con_t != ct.TYPE_UNKNOWN && con_t != base_t {
-					r2 := _relate_types(c, source, con_t, kind, false)
+				if t_con != ct.TYPE_NONE && t_con != ct.TYPE_UNKNOWN && t_con != t_base {
+					r2 := _relate_types(c, source, t_con, kind, false)
 					return ct.ternary_and(r1, r2)
 				}
 				return r1
@@ -533,9 +537,10 @@ _relate_types :: proc(
 		if u == nil || len(u.types) == 0 {
 			return .True
 		}
+		u_types := u.types
 		if kind == .Comparable {
 			best := ct.Ternary.False
-			for m in u.types {
+			for m in u_types {
 				r := _relate_types(c, m, target, kind, false)
 				if r == .True {
 					return .True
@@ -545,7 +550,7 @@ _relate_types :: proc(
 			return best
 		}
 		acc := ct.Ternary.True
-		for m in u.types {
+		for m in u_types {
 			r := _relate_types(c, m, target, kind, check_excess)
 			if r == .False {
 				return .False
@@ -561,10 +566,11 @@ _relate_types :: proc(
 		if u == nil || len(u.types) == 0 {
 			return .False
 		}
+		u_types := u.types
 		// `keyof T` is always assignable to `string | number | symbol` (PropertyKey).
 		if ct.store_kind(&c.store, source) == .Index {
 			has_str, has_num, has_sym := false, false, false
-			for m in u.types {
+			for m in u_types {
 				mf := ct.store_flags(&c.store, m)
 				if .String in mf {
 					has_str = true
@@ -583,7 +589,7 @@ _relate_types :: proc(
 		// Check excess properties across the whole target union if source is a fresh literal.
 		if check_excess && kind == .Assignable && (.Fresh_Literal in ct.store_object_flags(&c.store, source)) &&
 			ct.store_kind(&c.store, source) == .Object {
-			if excess_prop, has_excess := _find_excess_property_in_union(c, source, u.types); has_excess {
+			if excess_prop, has_excess := _find_excess_property_in_union(c, source, u_types); has_excess {
 				if c.relater.report_errors {
 					c.relater.mismatch = Mismatch_Info{
 						has_mismatch = true,
@@ -600,7 +606,7 @@ _relate_types :: proc(
 		// Try each constituent without per-member excess check (union-level check already ran above).
 		saved_mismatch := c.relater.mismatch
 		best := ct.Ternary.False
-		for m in u.types {
+		for m in u_types {
 			r := _relate_types(c, source, m, kind, false)
 			if r == .True {
 				c.relater.mismatch = saved_mismatch
@@ -620,10 +626,11 @@ _relate_types :: proc(
 		if inter == nil || len(inter.types) == 0 {
 			return .True
 		}
+		inter_types := inter.types
 		// Excess property check for fresh object literal against intersection target.
 		if check_excess && kind == .Assignable && (.Fresh_Literal in ct.store_object_flags(&c.store, source)) &&
 			ct.store_kind(&c.store, source) == .Object {
-			if excess_prop, has_excess := _find_excess_property_in_union(c, source, inter.types); has_excess {
+			if excess_prop, has_excess := _find_excess_property_in_union(c, source, inter_types); has_excess {
 				if c.relater.report_errors {
 					c.relater.mismatch = Mismatch_Info{
 						has_mismatch = true,
@@ -638,7 +645,7 @@ _relate_types :: proc(
 		}
 		if kind == .Comparable {
 			best := ct.Ternary.False
-			for m in inter.types {
+			for m in inter_types {
 				r := _relate_types(c, source, m, kind, false)
 				if r == .True {
 					return .True
@@ -648,7 +655,7 @@ _relate_types :: proc(
 			return best
 		}
 		acc := ct.Ternary.True
-		for m in inter.types {
+		for m in inter_types {
 			r := _relate_types(c, source, m, kind, false)
 			if r == .False {
 				return .False
@@ -664,14 +671,15 @@ _relate_types :: proc(
 		if inter == nil || len(inter.types) == 0 {
 			return .False
 		}
-		for m in inter.types {
+		inter_types := inter.types
+		for m in inter_types {
 			if r := _relate_types(c, m, target, kind, false); r == .True {
 				return .True
 			}
 		}
 		// Structural check against target using flattened intersection properties/signatures.
 		if ct.store_kind(&c.store, target) == .Object {
-			return _relate_intersection_source_to_object(c, source, inter.types, target, kind)
+			return _relate_intersection_source_to_object(c, source, inter_types, target, kind)
 		}
 		return .False
 	}
@@ -1808,10 +1816,13 @@ _relate_type_level :: proc(
 	if tk == .String_Mapping {
 		sm := ct.store_string_mapping(&c.store, target)
 		if sm != nil {
+			sm_kind := sm.kind
+			sm_target := sm.target
 			if sk == .Literal {
 				if lit := ct.store_literal(&c.store, source); lit != nil && lit.kind == .String {
-					transformed := transform_string_by_mapping(c, sm.kind, lit.raw_text)
-					if transformed == lit.raw_text && _relate_types(c, source, sm.target, kind, false) != .False {
+					lit_raw := lit.raw_text
+					transformed := transform_string_by_mapping(c, sm_kind, lit_raw)
+					if transformed == lit_raw && _relate_types(c, source, sm_target, kind, false) != .False {
 						return .True
 					}
 					return .False
@@ -1819,8 +1830,8 @@ _relate_type_level :: proc(
 			}
 			if sk == .String_Mapping {
 				ssm := ct.store_string_mapping(&c.store, source)
-				if ssm != nil && ssm.kind == sm.kind {
-					return _relate_types(c, ssm.target, sm.target, kind, false)
+				if ssm != nil && ssm.kind == sm_kind {
+					return _relate_types(c, ssm.target, sm_target, kind, false)
 				}
 			}
 		}
@@ -1900,9 +1911,11 @@ _relate_type_level :: proc(
 	if sk == .Indexed_Access {
 		ia := ct.store_indexed_access(&c.store, source)
 		if ia != nil {
-			base_obj := get_base_constraint_type(c, ia.object_type)
-			base_idx := get_base_constraint_type(c, ia.index_type)
-			if base_obj != ia.object_type || base_idx != ia.index_type {
+			ia_obj := ia.object_type
+			ia_idx := ia.index_type
+			base_obj := get_base_constraint_type(c, ia_obj)
+			base_idx := get_base_constraint_type(c, ia_idx)
+			if base_obj != ia_obj || base_idx != ia_idx {
 				eval_t := get_indexed_access_type(c, base_obj, base_idx)
 				if eval_t != source && eval_t != ct.TYPE_NONE {
 					return _relate_types(c, eval_t, target, kind, false)

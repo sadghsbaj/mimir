@@ -48,6 +48,12 @@ Preprocess_File_Proc :: #type proc(
 	diags:        ^diag.Diag_Bag,
 ) -> Preprocess_File_Result
 
+// Named preprocessor hook entry for multi-host projects (e.g. `.svelte` + `.astro` + `.ts`).
+Preprocess_Hook :: struct {
+	proc_:     Preprocess_File_Proc,
+	user_data: rawptr,
+}
+
 // Per-file metadata indexed directly by `binder.File_Id` in `Program.files`.
 Program_File_Meta :: struct {
 	file_id:             binder.File_Id,
@@ -55,9 +61,10 @@ Program_File_Meta :: struct {
 	kind:                Program_File_Kind,
 	is_external_lib:     bool,
 	is_declaration_file: bool,
+	user_data_host:      source.Host_Format, // host format from Preprocess_File_Result.desc.host when handled == true
 	sf:                  ^source.Source_File,
 	prog:                ^ast.Program,
-	user_data:           rawptr, // optional opaque arena-owned metadata produced by Load_Config.preprocess_file
+	user_data:           rawptr, // optional opaque arena-owned metadata produced by Load_Config preprocessor
 }
 
 // Single in-memory file entry for `program_load_memory`.
@@ -80,6 +87,7 @@ Load_Config :: struct {
 	extra_ambient_sources:        []Memory_File,     // optional extra ambient .d.ts files bound alongside libs before user files
 	preprocess_file:              Preprocess_File_Proc,
 	preprocess_user_data:         rawptr,
+	preprocessors:                []Preprocess_Hook, // optional ordered multi-host hooks invoked after legacy `preprocess_file`
 }
 
 // Canonical compile-time default Load_Config.
@@ -535,6 +543,7 @@ _Pending_User_File :: struct {
 	sf:                  ^source.Source_File,
 	prog:                ^ast.Program,
 	user_data:           rawptr,
+	user_data_host:      source.Host_Format,
 	module_record:       syntax.Module_Record,
 	has_module_record:   bool,
 	edges:               [dynamic]_Pending_Edge,
@@ -555,7 +564,37 @@ _Wave_Shared :: struct {
 	fs:                   resolver.FS_Hooks,
 	preprocess_file:      Preprocess_File_Proc,
 	preprocess_user_data: rawptr,
+	preprocessors:        []Preprocess_Hook,
 	cursor:               _Wave_Cursor,
+}
+
+@(private = "file", require_results)
+_run_preprocessors :: proc(
+	legacy_proc: Preprocess_File_Proc,
+	legacy_ud: rawptr,
+	hooks: []Preprocess_Hook,
+	path: string,
+	raw_text: string,
+	source_id: sp.Source_Id,
+	worker_arena: ^arena.Arena,
+	diags: ^diag.Diag_Bag,
+) -> Preprocess_File_Result {
+	if legacy_proc != nil {
+		pp := legacy_proc(legacy_ud, path, raw_text, source_id, worker_arena, diags)
+		if pp.handled {
+			return pp
+		}
+	}
+	for h in hooks {
+		if h.proc_ == nil {
+			continue
+		}
+		pp := h.proc_(h.user_data, path, raw_text, source_id, worker_arena, diags)
+		if pp.handled {
+			return pp
+		}
+	}
+	return {}
 }
 
 @(private = "file")
@@ -588,9 +627,11 @@ _wave_parse_worker :: proc(data: rawptr) {
 		is_json := false
 		desc: source.Source_Descriptor
 		pp_handled := false
-		if sh.preprocess_file != nil {
-			pp := sh.preprocess_file(
+		if sh.preprocess_file != nil || len(sh.preprocessors) > 0 {
+			pp := _run_preprocessors(
+				sh.preprocess_file,
 				sh.preprocess_user_data,
+				sh.preprocessors,
 				pf.path,
 				text,
 				pf.assigned_sid,
@@ -600,6 +641,7 @@ _wave_parse_worker :: proc(data: rawptr) {
 			if pp.handled {
 				pp_handled = true
 				pf.user_data = pp.user_data
+				pf.user_data_host = pp.desc.host
 				if pp.failed {
 					pf.read_ok = false
 					pf.preprocess_failed = true
@@ -974,6 +1016,7 @@ _load_files_internal :: proc(
 						fs                   = fs,
 						preprocess_file      = cfg.preprocess_file,
 						preprocess_user_data = cfg.preprocess_user_data,
+						preprocessors        = cfg.preprocessors,
 					}
 					slots: [MAX_PARSE_WORKERS]_Wave_Worker_Slot
 					threads: [MAX_PARSE_WORKERS - 1]^thread.Thread
@@ -1077,9 +1120,11 @@ _load_files_internal :: proc(
 				is_json := false
 				desc: source.Source_Descriptor
 				pp_handled := false
-				if cfg.preprocess_file != nil {
-					pp := cfg.preprocess_file(
+				if cfg.preprocess_file != nil || len(cfg.preprocessors) > 0 {
+					pp := _run_preprocessors(
+						cfg.preprocess_file,
 						cfg.preprocess_user_data,
+						cfg.preprocessors,
 						cur_path,
 						text,
 						sid,
@@ -1089,6 +1134,7 @@ _load_files_internal :: proc(
 					if pp.handled {
 						pp_handled = true
 						pending_files[idx].user_data = pp.user_data
+						pending_files[idx].user_data_host = pp.desc.host
 						if pp.failed {
 							pending_files[idx].read_ok = false
 							pending_files[idx].preprocess_failed = true
@@ -1559,6 +1605,7 @@ _load_files_internal :: proc(
 			kind                = pf.kind,
 			is_external_lib     = pf.is_external_lib,
 			is_declaration_file = pf.is_declaration_file,
+			user_data_host      = pf.user_data_host,
 			sf                  = pf.sf,
 			prog                = pf.prog,
 			user_data           = pf.user_data,

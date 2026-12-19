@@ -87,7 +87,7 @@ svelte_file_data :: proc "contextless" (
 	bool,
 ) {
 	meta, ok := program.program_file_by_id(prog, file_id)
-	if !ok || meta == nil || meta.user_data == nil {
+	if !ok || meta == nil || meta.user_data == nil || meta.user_data_host != .Svelte {
 		return nil, false
 	}
 	return (^Svelte_File_Data)(meta.user_data), true
@@ -109,7 +109,7 @@ svelte_original_source :: proc "contextless" (
 	}
 	for meta in prog.files {
 		if meta.sf != nil && meta.sf.id == source_id {
-			if meta.user_data != nil {
+			if meta.user_data != nil && meta.user_data_host == .Svelte {
 				sfd := (^Svelte_File_Data)(meta.user_data)
 				return meta.path, sfd.raw_text, true
 			}
@@ -133,9 +133,12 @@ check_svelte_tsconfig :: proc(
 		scratch_alloc      = allocator,
 	}
 
-	ambient_buf: [1]program.Memory_File
-	extra_exts_buf: [8]string
-	eff_cfg := _build_load_config(opts, &ctx, ambient_buf[:], extra_exts_buf[:])
+	ambient_buf: [16]program.Memory_File
+	extra_exts_buf: [16]string
+	eff_cfg, amb_owned := _build_load_config(opts, &ctx, ambient_buf[:], extra_exts_buf[:], allocator)
+	defer if amb_owned {
+		delete(eff_cfg.extra_ambient_sources, allocator)
+	}
 
 	prog, _ := program.program_load_from_tsconfig(tsconfig_path, eff_cfg, allocator)
 	return _finish_svelte_check(prog, opts, allocator)
@@ -154,9 +157,12 @@ check_svelte_files :: proc(
 		scratch_alloc      = allocator,
 	}
 
-	ambient_buf: [1]program.Memory_File
-	extra_exts_buf: [8]string
-	eff_cfg := _build_load_config(opts, &ctx, ambient_buf[:], extra_exts_buf[:])
+	ambient_buf: [16]program.Memory_File
+	extra_exts_buf: [16]string
+	eff_cfg, amb_owned := _build_load_config(opts, &ctx, ambient_buf[:], extra_exts_buf[:], allocator)
+	defer if amb_owned {
+		delete(eff_cfg.extra_ambient_sources, allocator)
+	}
 
 	prog, _ := program.program_load_files(root_paths, eff_cfg, allocator)
 	return _finish_svelte_check(prog, opts, allocator)
@@ -176,9 +182,12 @@ check_svelte_memory :: proc(
 		scratch_alloc      = allocator,
 	}
 
-	ambient_buf: [1]program.Memory_File
-	extra_exts_buf: [8]string
-	eff_cfg := _build_load_config(opts, &ctx, ambient_buf[:], extra_exts_buf[:])
+	ambient_buf: [16]program.Memory_File
+	extra_exts_buf: [16]string
+	eff_cfg, amb_owned := _build_load_config(opts, &ctx, ambient_buf[:], extra_exts_buf[:], allocator)
+	defer if amb_owned {
+		delete(eff_cfg.extra_ambient_sources, allocator)
+	}
 
 	prog, _ := program.program_load_memory(files, root_paths, eff_cfg, allocator)
 	return _finish_svelte_check(prog, opts, allocator)
@@ -201,8 +210,12 @@ _build_load_config :: proc(
 	ctx: ^_Preprocess_Ctx,
 	ambient_buf: []program.Memory_File,
 	extra_exts_buf: []string,
-) -> program.Load_Config {
-	cfg := opts.load
+	allocator: mem.Allocator,
+) -> (
+	cfg: program.Load_Config,
+	ambient_heap_owned: bool,
+) {
+	cfg = opts.load
 
 	// Ensure `.svelte` is included in `extra_source_extensions` without duplicating caller entries.
 	ext_n := 0
@@ -222,18 +235,37 @@ _build_load_config :: proc(
 	}
 	cfg.extra_source_extensions = extra_exts_buf[:ext_n]
 
-	// Inject embedded Svelte 5 ambient prelude unless caller disabled it or supplied custom ambients.
-	if opts.include_prelude && len(cfg.extra_ambient_sources) == 0 && len(ambient_buf) >= 1 {
-		ambient_buf[0] = program.Memory_File{
-			path    = SVELTE5_PRELUDE_PATH,
-			content = SVELTE5_PRELUDE_DTS,
+	// Inject embedded Svelte 5 ambient prelude while preserving any caller-supplied ambient sources.
+	if opts.include_prelude {
+		already := false
+		for amb in cfg.extra_ambient_sources {
+			if amb.path == SVELTE5_PRELUDE_PATH {
+				already = true
+				break
+			}
 		}
-		cfg.extra_ambient_sources = ambient_buf[:1]
+		if !already {
+			needed := len(cfg.extra_ambient_sources) + 1
+			prelude_file := program.Memory_File{
+				path    = SVELTE5_PRELUDE_PATH,
+				content = SVELTE5_PRELUDE_DTS,
+			}
+			if needed <= len(ambient_buf) {
+				copy(ambient_buf[:len(cfg.extra_ambient_sources)], cfg.extra_ambient_sources)
+				ambient_buf[len(cfg.extra_ambient_sources)] = prelude_file
+				cfg.extra_ambient_sources = ambient_buf[:needed]
+			} else if merged, merr := make([]program.Memory_File, needed, allocator); merr == .None {
+				copy(merged[:len(cfg.extra_ambient_sources)], cfg.extra_ambient_sources)
+				merged[len(cfg.extra_ambient_sources)] = prelude_file
+				cfg.extra_ambient_sources = merged
+				ambient_heap_owned = true
+			}
+		}
 	}
 
 	cfg.preprocess_file = _svelte_preprocess_file
 	cfg.preprocess_user_data = ctx
-	return cfg
+	return cfg, ambient_heap_owned
 }
 
 // Thread-safe preprocessor invoked concurrently across wave workers (and serially on small waves).
@@ -420,7 +452,7 @@ _remap_and_filter_diags :: proc(
 	defer delete(sid_map)
 
 	for meta in prog.files {
-		if meta.user_data != nil && meta.sf != nil {
+		if meta.user_data != nil && meta.user_data_host == .Svelte && meta.sf != nil {
 			sid_map[meta.sf.id] = (^Svelte_File_Data)(meta.user_data)
 		}
 	}

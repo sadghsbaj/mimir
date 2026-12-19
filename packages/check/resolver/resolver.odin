@@ -1506,6 +1506,9 @@ _file_is_esm_module :: proc(r: ^Resolver, containing_file: string, containing_di
 	   strings.has_suffix(containing_file, ".d.cts") {
 		return false
 	}
+	if _has_extra_source_ext(r.opts.extra_source_extensions, containing_file) {
+		return true
+	}
 	pkg := find_nearest_package_json(r, containing_dir)
 	return pkg != nil && pkg.type_is_module
 }

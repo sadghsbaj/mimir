@@ -1401,31 +1401,126 @@ _type_from_import_type :: proc(
 	}
 	spec := string(n.source.value)
 	target_file, has_edge := binder.program_binder_get_module_edge(c.pb, file_id, spec)
-	if !has_edge {
-		return ct.TYPE_ANY
-	}
-	if n.qualifier == nil {
+	amb_mod := binder.SYMBOL_ID_NONE
+	if has_edge {
 		tf := binder.get_file(c.pb, target_file)
-		if tf != nil && tf.module_symbol != binder.SYMBOL_ID_NONE {
-			return get_type_of_symbol(c, tf.module_symbol)
+		if tf == nil || (tf.module_symbol == binder.SYMBOL_ID_NONE && tf.export_assignment == binder.SYMBOL_ID_NONE) {
+			amb_mod = binder.get_ambient_module(c.pb, spec)
+		}
+	} else {
+		amb_mod = binder.get_ambient_module(c.pb, spec)
+		if amb_mod == binder.SYMBOL_ID_NONE {
+			return ct.TYPE_ANY
+		}
+	}
+
+	if n.qualifier == nil {
+		if has_edge {
+			tf := binder.get_file(c.pb, target_file)
+			if tf != nil && tf.module_symbol != binder.SYMBOL_ID_NONE {
+				return get_type_of_symbol(c, tf.module_symbol)
+			}
+		}
+		if amb_mod != binder.SYMBOL_ID_NONE {
+			return get_type_of_symbol(c, amb_mod)
 		}
 		return ct.TYPE_ANY
 	}
-	// Resolve top-level qualifier export from target module.
-	q_sym := _resolve_import_type_qualifier(c, target_file, n.qualifier)
+
+	// Resolve qualifier export from target module or ambient module.
+	q_sym := binder.SYMBOL_ID_NONE
+	if has_edge && amb_mod == binder.SYMBOL_ID_NONE {
+		q_sym = _resolve_import_type_qualifier(c, target_file, binder.SYMBOL_ID_NONE, n.qualifier)
+	} else if amb_mod != binder.SYMBOL_ID_NONE {
+		q_sym = _resolve_import_type_qualifier(c, binder.FILE_ID_NONE, amb_mod, n.qualifier)
+	}
 	if q_sym == binder.SYMBOL_ID_NONE {
 		return ct.TYPE_ERROR
 	}
 	if resolved, ok := binder.resolve_alias(c.pb, q_sym); ok {
 		q_sym = resolved
 	}
-	return get_declared_type_of_symbol(c, q_sym)
+	q_sym = binder.get_canonical_symbol(c.pb, q_sym)
+	sym := binder.get_symbol(c.pb, q_sym)
+	if sym == nil {
+		return ct.TYPE_ERROR
+	}
+
+	if .Type_Alias in sym.flags {
+		return _instantiate_type_alias_with_args(c, file_id, sym, n.span, n.type_arguments)
+	}
+
+	base_type := get_declared_type_of_symbol(c, q_sym)
+	if base_type == ct.TYPE_NONE || base_type == ct.TYPE_ERROR {
+		return ct.TYPE_ERROR
+	}
+
+	base_obj := ct.store_object(&c.store, base_type)
+	if base_obj != nil && len(base_obj.type_params) > 0 {
+		tparams, _ := make([]ct.Type_Id, len(base_obj.type_params), c.heap_alloc)
+		defer delete(tparams, c.heap_alloc)
+		copy(tparams, base_obj.type_params)
+
+		args, ok := _resolve_and_check_type_args(c, file_id, n.span, tparams, n.type_arguments)
+		defer delete(args, c.heap_alloc)
+		if !ok {
+			return ct.TYPE_ERROR
+		}
+		inst_id, _ := ct.make_type_reference(&c.store, base_type, args)
+		return inst_id
+	}
+
+	if n.type_arguments != nil && len(n.type_arguments.params) > 0 {
+		emit_diag(c, file_id, n.span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic", "0 type arguments", "")
+	}
+	return base_type
+}
+
+@(private = "file", require_results)
+_instantiate_type_alias_with_args :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	sym: ^binder.Check_Symbol,
+	span: sp.Span,
+	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
+) -> ct.Type_Id {
+	decl_node, decl_file := _find_type_alias_decl(c, sym)
+	if decl_node == nil {
+		return get_declared_type_of_symbol(c, sym.id)
+	}
+	if decl_node.type_parameters == nil || len(decl_node.type_parameters.params) == 0 {
+		if ta_node != nil && len(ta_node.params) > 0 {
+			emit_diag(c, file_id, span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic")
+		}
+		return get_declared_type_of_symbol(c, sym.id)
+	}
+
+	tparams := _resolve_type_param_list(c, decl_file, decl_node.type_parameters)
+	defer delete(tparams, c.heap_alloc)
+
+	args, ok := _resolve_and_check_type_args(c, file_id, span, tparams, ta_node)
+	defer delete(args, c.heap_alloc)
+	if !ok {
+		return ct.TYPE_ERROR
+	}
+
+	if c.instantiation_depth >= INSTANTIATION_DEPTH_LIMIT {
+		emit_diag(c, file_id, span, diag.DIAG_T_TYPE_COMPLEXITY_LIMIT, "instantiation_depth_limit")
+		return ct.TYPE_ERROR
+	}
+	c.instantiation_depth += 1
+	defer c.instantiation_depth -= 1
+
+	body_t := get_declared_type_of_symbol(c, sym.id)
+	mapper, _ := ct.make_array_mapper(&c.store, tparams, args)
+	return instantiate_type(c, body_t, mapper)
 }
 
 @(private = "file", require_results)
 _resolve_import_type_qualifier :: proc(
 	c: ^Checker,
 	target_file: binder.File_Id,
+	amb_mod: binder.Symbol_Id,
 	q: ast.Ts_Import_Type_Qualifier,
 ) -> binder.Symbol_Id {
 	switch v in q {
@@ -1437,13 +1532,21 @@ _resolve_import_type_qualifier :: proc(
 		if !ok {
 			return binder.SYMBOL_ID_NONE
 		}
+		if amb_mod != binder.SYMBOL_ID_NONE {
+			if mod := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, amb_mod)); mod != nil && mod.exports != binder.SYMBOL_TABLE_ID_NONE {
+				if exp_sym, found := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, atom); found {
+					return exp_sym
+				}
+			}
+			return binder.SYMBOL_ID_NONE
+		}
 		sym, _ := binder.resolve_module_export(c.pb, target_file, atom)
 		return sym
 	case ^ast.Ts_Import_Type_Qualified_Name:
 		if v == nil || v.right == nil {
 			return binder.SYMBOL_ID_NONE
 		}
-		left_sym := _resolve_import_type_qualifier(c, target_file, v.left)
+		left_sym := _resolve_import_type_qualifier(c, target_file, amb_mod, v.left)
 		if left_sym == binder.SYMBOL_ID_NONE {
 			return binder.SYMBOL_ID_NONE
 		}
