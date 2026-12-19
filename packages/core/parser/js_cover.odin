@@ -3,6 +3,7 @@
 package parser
 
 import "base:intrinsics"
+import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
@@ -18,6 +19,47 @@ _can_start_ts_arrow_param :: #force_inline proc "contextless" (k: lexer.Token_Ki
 		return true
 	}
 	return false
+}
+
+@(private = "file")
+_clear_cover_parenthesized_if_outer :: #force_inline proc "contextless" (p: ^Parser) {
+	if p.state.cover_depth == 0 && intrinsics.unlikely(len(p.state.cover_parenthesized) > 0) {
+		clear(&p.state.cover_parenthesized)
+	}
+}
+
+@(private = "file", require_results)
+_finish_paren_single_expr :: #force_inline proc(
+	p: ^Parser,
+	start: u32,
+	paren_end: u32,
+	inner: ast.Expr,
+) -> ast.Expr {
+	inner_span := ast.expr_span(inner)
+	paren_span := span_enclosing(sp.from_bounds(start, max(start, paren_end)), inner_span)
+
+	if p.state.cover_depth > 0 {
+		state_add_cover_parenthesized(&p.state, inner_span.start)
+	} else if intrinsics.unlikely(len(p.state.cover_parenthesized) > 0) {
+		clear(&p.state.cover_parenthesized)
+	}
+
+	if !p.opts.omit_parens {
+		return alloc_node(
+			p,
+			ast.Paren_Expr{
+				span       = paren_span,
+				expression = inner,
+			},
+			.Paren_Expr,
+		)
+	}
+
+	#partial switch _ in inner {
+	case ^ast.Array_Expr, ^ast.Object_Expr:
+		state_add_parenthesized_target(&p.state, inner_span.start, paren_span)
+	}
+	return inner
 }
 
 // Parse CoverParenthesizedExpressionAndArrowParameterList starting at `(`.
@@ -76,39 +118,271 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 		return make_invalid_expr(p, err_span, idx)
 	}
 
-	have_ts_cp := false
-	ts_cp: Parser_Checkpoint = ---
-	if ts && _can_start_ts_arrow_param(cur_kind(p)) {
-		ts_cp = checkpoint(p)
-		have_ts_cp = true
-	}
+	// Zero-checkpoint fast paths for `(ident ...)`: covers `(a)`, `(a) =>`, `(a.b)`, `(a + b)`,
+	// `(a())`, `(a: T) =>`, `(a?: T) =>`, `(a = 1)` without taking a 176-byte Parser_Checkpoint!
+	base := p.state.cover_elements.len
+	has_trailing_comma := false
+	trailing_comma_span := sp.SPAN_NONE
+	has_spread := false
 
-	base := len(p.state.cover_elements)
-	p.state.cover_depth += 1
+	if p.cur_tok.kind == .Ident {
+		tok := p.cur_tok
+		pure_start, pure_end, has_pure := peek_pure_comment(p)
+		nse_start, nse_end, has_nse := peek_no_side_effects_comment(p)
+		ident_span := lexer.token_span(tok)
+		name := cur_ident_str(p)
+		escaped := lexer.token_is_escaped(tok)
+		bump_any(p)
 
-	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
-	has_trailing_comma, trailing_comma_span, has_spread := _parse_cover_list(p)
-	ctx_restore(p, prev_ctx)
-
-	// In TypeScript, if cover parsing hit a parameter-only construct (`(a: T)`, `(a?: T)`, `(...a: T[])`, `({x}: T)`, `(this: T)`),
-	// rewind and try parsing as a typed arrow function.
-	if have_ts_cp && (!at(p, .R_Paren) || has_fatal_error(p)) {
-		if _, not_arrow := p.state.not_parenthesized_arrow[start]; !not_arrow {
-			resize(&p.state.cover_elements, base)
-			p.state.cover_depth -= 1
-			if p.state.cover_depth == 0 {
-				clear(&p.state.cover_parenthesized)
+		next_k := cur_kind(p)
+		if next_k == .R_Paren {
+			bump_any(p) // consume `)`
+			paren_end := p.prev_token_end
+			if at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
+				bi := alloc_binding_ident(p, ident_span, name)
+				param := alloc_node(
+					p,
+					ast.Formal_Parameter{
+						span    = ident_span,
+						pattern = bi,
+					},
+					.Formal_Parameter,
+				)
+				items, err := arena.alloc_slice_1(p.a, param)
+				if intrinsics.unlikely(err != nil) {
+					handle_oom(p)
+					items = nil
+				}
+				params := alloc_node(
+					p,
+					ast.Formal_Parameters{
+						span  = sp.from_bounds(start, max(start, paren_end)),
+						kind  = .Arrow_Formal,
+						items = items,
+					},
+					.Formal_Parameters,
+				)
+				_clear_cover_parenthesized_if_outer(p)
+				return parse_arrow_function_rest(p, start, params, false, pure)
 			}
-			rewind(p, ts_cp)
-			if arrow, ok := try_parse_ts_typed_arrow_function_after_lparen(p, start, open_span, false, pure); ok {
+			if ts && at(p, .Colon) && !has_fatal_error(p) {
+				ret_cp := checkpoint(p)
+				ret_type := parse_ts_return_type_annotation(p)
+				if !has_fatal_error(p) && at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
+					if ctx_has_disallow_arrow_return_type(p.ctx) {
+						_ = expect_arrow(p)
+						body, is_expr := parse_arrow_function_body(p, false)
+						if !has_fatal_error(p) && at(p, .Colon) {
+							bi := alloc_binding_ident(p, ident_span, name)
+							param := alloc_node(p, ast.Formal_Parameter{span = ident_span, pattern = bi}, .Formal_Parameter)
+							items, err := arena.alloc_slice_1(p.a, param)
+							if intrinsics.unlikely(err != nil) {
+								handle_oom(p)
+								items = nil
+							}
+							params := alloc_node(p, ast.Formal_Parameters{
+								span  = sp.from_bounds(start, max(start, paren_end)),
+								kind  = .Arrow_Formal,
+								items = items,
+							}, .Formal_Parameters)
+							_clear_cover_parenthesized_if_outer(p)
+							return finish_arrow_function_expr(p, start, nil, params, ret_type, body, is_expr, false, pure)
+						}
+						rewind(p, ret_cp)
+					} else {
+						bi := alloc_binding_ident(p, ident_span, name)
+						param := alloc_node(p, ast.Formal_Parameter{span = ident_span, pattern = bi}, .Formal_Parameter)
+						items, err := arena.alloc_slice_1(p.a, param)
+						if intrinsics.unlikely(err != nil) {
+							handle_oom(p)
+							items = nil
+						}
+						params := alloc_node(p, ast.Formal_Parameters{
+							span  = sp.from_bounds(start, max(start, paren_end)),
+							kind  = .Arrow_Formal,
+							items = items,
+						}, .Formal_Parameters)
+						_clear_cover_parenthesized_if_outer(p)
+						return parse_arrow_function_rest_ts(p, start, nil, params, ret_type, false, pure)
+					}
+				} else {
+					rewind(p, ret_cp)
+				}
+			}
+			inner := alloc_ident_ref(p, ident_span, name)
+			return _finish_paren_single_expr(p, start, paren_end, inner)
+		}
+
+		if ts && next_k == .Colon {
+			if arrow, ok := try_parse_ts_typed_arrow_after_first_ident(p, start, open_span, ident_span, name, pure); ok {
 				return arrow
 			}
-			// Not a typed arrow; fall through and re-parse once as normal parenthesized expression for real error reporting.
-			base = len(p.state.cover_elements)
+			_ = expect_closing(p, .R_Paren, open_span)
+			return _finish_paren_single_expr(p, start, p.prev_token_end, alloc_ident_ref(p, ident_span, name))
+		}
+
+		if ts && next_k == .Question {
+			after_q := peek_token(p).kind
+			if after_q == .Colon || after_q == .Comma || after_q == .R_Paren || after_q == .Eq {
+				if arrow, ok := try_parse_ts_typed_arrow_after_first_ident(p, start, open_span, ident_span, name, pure); ok {
+					return arrow
+				}
+			}
+		}
+
+		if next_k != .Comma && next_k != .Eq {
+			// Expression-only continuation: `(a.b)`, `(a + b)`, `(fn())`, `(a ? b : c)`, etc.
+			// Zero checkpoint and zero Cover_Scratch in the 99% single-expression case.
 			p.state.cover_depth += 1
-			prev_ctx = ctx_with(p, {.In}, {.Decorator})
-			has_trailing_comma, trailing_comma_span, has_spread = _parse_cover_list(p)
+			prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
+			if intrinsics.unlikely(has_pure) {
+				lexer.trivia_mark_pure_comments_applied(&p.lex.trivia, pure_start, pure_end)
+			}
+			ident := alloc_ident_ref(p, ident_span, name)
+			lhs := parse_lhs_expression_rest(p, ident, ident_span.start, false, has_pure)
+			lhs = parse_update_expression_postfix(p, lhs, ident_span.start)
+			lhs = parse_binary_expression_rest(p, lhs, ident_span.start, false, .Lowest)
+			first := parse_assignment_after_binary(p, lhs, ident_span.start, false, has_nse, nse_start, nse_end)
+
+			if intrinsics.likely(at(p, .R_Paren)) {
+				ctx_restore(p, prev_ctx)
+				bump_any(p) // consume `)`
+				paren_end := p.prev_token_end
+				p.state.cover_depth -= 1
+				if intrinsics.unlikely(at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok)) {
+					elem := [1]Cover_Element{{kind = .Expr, span = ast.expr_span(first), expr = first}}
+					params := _cover_elements_to_formal_params(p, start, paren_end, elem[:], false, sp.SPAN_NONE, false)
+					_clear_cover_parenthesized_if_outer(p)
+					return parse_arrow_function_rest(p, start, params, false, pure)
+				}
+				return _finish_paren_single_expr(p, start, paren_end, first)
+			}
+
+			// Comma sequence `(a + b, c)` or missing `)` error: continue via shared cover list path.
+			cover_scratch_push(p, Cover_Element{
+				kind = .Expr,
+				span = ast.expr_span(first),
+				expr = first,
+			})
+			if at(p, .Comma) {
+				comma_span := lexer.token_span(p.cur_tok)
+				bump_any(p)
+				if at(p, .R_Paren) {
+					has_trailing_comma = true
+					trailing_comma_span = comma_span
+				} else {
+					has_trailing_comma, trailing_comma_span, has_spread = _parse_cover_list(p)
+				}
+			}
 			ctx_restore(p, prev_ctx)
+		} else {
+			// `(a, ...)` or `(a = init[, ...])`: zero checkpoint for `(a = 1)` and `(a,)`,
+			// checkpoint only at 2nd param when `ts` and another param follows `,`.
+			p.state.cover_depth += 1
+			prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
+			first_elem: Cover_Element
+			if next_k == .Eq {
+				bump_any(p) // consume `=`
+				init := parse_assignment_expression_or_higher(p)
+				first_elem = Cover_Element{
+					kind          = .Ident_With_Init,
+					span          = span_enclosing(end_span(p, ident_span.start), ident_span, ast.expr_span(init)),
+					ident_span    = ident_span,
+					ident_name    = name,
+					ident_escaped = escaped,
+					init          = init,
+				}
+			} else {
+				first_elem = Cover_Element{
+					kind          = .Ident,
+					span          = ident_span,
+					ident_span    = ident_span,
+					ident_name    = name,
+					ident_escaped = escaped,
+				}
+			}
+			cover_scratch_push(p, first_elem)
+
+			if at(p, .Comma) {
+				comma_span := lexer.token_span(p.cur_tok)
+				bump_any(p)
+				if at(p, .R_Paren) {
+					has_trailing_comma = true
+					trailing_comma_span = comma_span
+					ctx_restore(p, prev_ctx)
+				} else {
+					have_ts_cp := false
+					ts_cp: Parser_Checkpoint = ---
+					if ts {
+						ts_cp = checkpoint(p)
+						have_ts_cp = true
+					}
+					has_trailing_comma, trailing_comma_span, has_spread = _parse_cover_list(p)
+					ctx_restore(p, prev_ctx)
+
+					if have_ts_cp && (!at(p, .R_Paren) || has_fatal_error(p)) {
+						if _, not_arrow := p.state.not_parenthesized_arrow[start]; !not_arrow {
+							cover_scratch_truncate(&p.state.cover_elements, base)
+							p.state.cover_depth -= 1
+							_clear_cover_parenthesized_if_outer(p)
+							rewind(p, ts_cp)
+							bi := alloc_binding_ident(p, first_elem.ident_span, first_elem.ident_name)
+							first_param := alloc_node(
+								p,
+								ast.Formal_Parameter{
+									span        = first_elem.span,
+									pattern     = bi,
+									initializer = first_elem.init if first_elem.kind == .Ident_With_Init else nil,
+								},
+								.Formal_Parameter,
+							)
+							if arrow, ok := try_parse_ts_typed_arrow_with_first_param(p, start, open_span, first_param, pure); ok {
+								return arrow
+							}
+							base = p.state.cover_elements.len
+							p.state.cover_depth += 1
+							cover_scratch_push(p, first_elem)
+							prev_ctx = ctx_with(p, {.In}, {.Decorator})
+							has_trailing_comma, trailing_comma_span, has_spread = _parse_cover_list(p)
+							ctx_restore(p, prev_ctx)
+						}
+					}
+				}
+			} else {
+				ctx_restore(p, prev_ctx)
+			}
+		}
+	} else {
+		have_ts_cp := false
+		ts_cp: Parser_Checkpoint = ---
+		if ts && _can_start_ts_arrow_param(cur_kind(p)) {
+			ts_cp = checkpoint(p)
+			have_ts_cp = true
+		}
+
+		p.state.cover_depth += 1
+		prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
+		has_trailing_comma, trailing_comma_span, has_spread = _parse_cover_list(p)
+		ctx_restore(p, prev_ctx)
+
+		// In TypeScript, if cover parsing hit a parameter-only construct (`({x}: T)`, `(...a: T[])`, `(this: T)`),
+		// rewind and try parsing as a typed arrow function.
+		if have_ts_cp && (!at(p, .R_Paren) || has_fatal_error(p)) {
+			if _, not_arrow := p.state.not_parenthesized_arrow[start]; !not_arrow {
+				cover_scratch_truncate(&p.state.cover_elements, base)
+				p.state.cover_depth -= 1
+				_clear_cover_parenthesized_if_outer(p)
+				rewind(p, ts_cp)
+				if arrow, ok := try_parse_ts_typed_arrow_function_after_lparen(p, start, open_span, false, pure); ok {
+					return arrow
+				}
+				// Not a typed arrow; fall through and re-parse once as normal parenthesized expression for real error reporting.
+				base = p.state.cover_elements.len
+				p.state.cover_depth += 1
+				prev_ctx = ctx_with(p, {.In}, {.Decorator})
+				has_trailing_comma, trailing_comma_span, has_spread = _parse_cover_list(p)
+				ctx_restore(p, prev_ctx)
+			}
 		}
 	}
 
@@ -117,7 +391,7 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 
 	// Arrow function iff followed by `=>` on the same line (or TS `: ReturnType =>` on the same line).
 	if at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
-		elems := p.state.cover_elements[base:]
+		elems := cover_scratch_slice(&p.state.cover_elements, base, p.state.cover_elements.len)
 		params := _cover_elements_to_formal_params(
 			p,
 			start,
@@ -127,24 +401,22 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 			trailing_comma_span,
 			false,
 		)
-		resize(&p.state.cover_elements, base)
+		cover_scratch_truncate(&p.state.cover_elements, base)
 		p.state.cover_depth -= 1
-		if p.state.cover_depth == 0 {
-			clear(&p.state.cover_parenthesized)
-		}
+		_clear_cover_parenthesized_if_outer(p)
 		return parse_arrow_function_rest(p, start, params, false, pure)
 	}
 
-	if ts && at(p, .Colon) && !has_fatal_error(p) && _is_cover_param_list(p, p.state.cover_elements[base:]) {
+	if ts && at(p, .Colon) && !has_fatal_error(p) && _is_cover_param_list(p, cover_scratch_slice(&p.state.cover_elements, base, p.state.cover_elements.len)) {
 		ret_cp := checkpoint(p)
-		cover_end := len(p.state.cover_elements)
+		cover_end := p.state.cover_elements.len
 		ret_type := parse_ts_return_type_annotation(p)
 		if !has_fatal_error(p) && at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
 			if ctx_has_disallow_arrow_return_type(p.ctx) {
 				_ = expect_arrow(p)
 				body, is_expr := parse_arrow_function_body(p, false)
 				if !has_fatal_error(p) && at(p, .Colon) {
-					elems := p.state.cover_elements[base:cover_end]
+					elems := cover_scratch_slice(&p.state.cover_elements, base, cover_end)
 					params := _cover_elements_to_formal_params(
 						p,
 						start,
@@ -154,17 +426,15 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 						trailing_comma_span,
 						false,
 					)
-					resize(&p.state.cover_elements, base)
+					cover_scratch_truncate(&p.state.cover_elements, base)
 					p.state.cover_depth -= 1
-					if p.state.cover_depth == 0 {
-						clear(&p.state.cover_parenthesized)
-					}
+					_clear_cover_parenthesized_if_outer(p)
 					return finish_arrow_function_expr(p, start, nil, params, ret_type, body, is_expr, false, pure)
 				}
-				resize(&p.state.cover_elements, cover_end)
+				cover_scratch_truncate(&p.state.cover_elements, cover_end)
 				rewind(p, ret_cp)
 			} else {
-				elems := p.state.cover_elements[base:]
+				elems := cover_scratch_slice(&p.state.cover_elements, base, p.state.cover_elements.len)
 				params := _cover_elements_to_formal_params(
 					p,
 					start,
@@ -174,11 +444,9 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 					trailing_comma_span,
 					false,
 				)
-				resize(&p.state.cover_elements, base)
+				cover_scratch_truncate(&p.state.cover_elements, base)
 				p.state.cover_depth -= 1
-				if p.state.cover_depth == 0 {
-					clear(&p.state.cover_parenthesized)
-				}
+				_clear_cover_parenthesized_if_outer(p)
 				return parse_arrow_function_rest_ts(p, start, nil, params, ret_type, false, pure)
 			}
 		} else {
@@ -187,7 +455,7 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 	}
 
 	// Parenthesized expression (not an arrow function).
-	elems := p.state.cover_elements[base:]
+	elems := cover_scratch_slice(&p.state.cover_elements, base, p.state.cover_elements.len)
 	if has_spread {
 		for elem in elems {
 			if elem.kind == .Spread {
@@ -228,7 +496,7 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 		expr_buf: Small_Buf(ast.Expr, 4) = ---
 		small_buf_init(&expr_buf)
 		for elem in elems {
-			small_buf_push(&expr_buf, _cover_element_to_expr(p, elem), p.alloc)
+			small_buf_push(&expr_buf, _cover_element_to_expr(p, elem), p.a)
 		}
 		expr_slice := small_buf_finish(p, &expr_buf)
 		seq_span := span_enclosing(
@@ -245,36 +513,10 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 		)
 	}
 
-	resize(&p.state.cover_elements, base)
+	cover_scratch_truncate(&p.state.cover_elements, base)
 	p.state.cover_depth -= 1
 
-	inner_span := ast.expr_span(inner)
-	paren_span := span_enclosing(sp.from_bounds(start, max(start, paren_end)), inner_span)
-
-	if p.state.cover_depth > 0 {
-		state_add_cover_parenthesized(&p.state, inner_span.start)
-	} else {
-		clear(&p.state.cover_parenthesized)
-	}
-
-	if !p.opts.omit_parens {
-		return alloc_node(
-			p,
-			ast.Paren_Expr{
-				span       = paren_span,
-				expression = inner,
-			},
-			.Paren_Expr,
-		)
-	}
-
-	// When omit_parens is true, record parenthesized destructuring targets so
-	// `({}) = x`, `([]) = x`, and `[([])] = x` still emit DIAG_P_INVALID_ASSIGN_TARGET.
-	#partial switch _ in inner {
-	case ^ast.Array_Expr, ^ast.Object_Expr:
-		state_add_parenthesized_target(&p.state, inner_span.start, paren_span)
-	}
-	return inner
+	return _finish_paren_single_expr(p, start, paren_end, inner)
 }
 
 // Parse CoverCallExpressionAndAsyncArrowHead after `async` has been consumed and cur_tok is `(`.
@@ -353,19 +595,11 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 				rewind(p, ret_cp)
 			}
 		}
-		callee := alloc_node(p, ast.Ident_Ref{span = async_span, name = "async"}, .Ident_Ref)
-		return alloc_node(
-			p,
-			ast.Call_Expr{
-				span   = end_span(p, start),
-				pure   = call_pure,
-				callee = callee,
-			},
-			.Call_Expr,
-		), false
+		callee := alloc_ident_ref(p, async_span, "async")
+		return alloc_call_expr(p, end_span(p, start), false, call_pure, callee, nil, nil), false
 	}
 
-	base := len(p.state.cover_elements)
+	base := p.state.cover_elements.len
 	p.state.cover_depth += 1
 
 	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
@@ -374,18 +608,16 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 
 	if ts && (!at(p, .R_Paren) || has_fatal_error(p)) {
 		if _, not_arrow := p.state.not_parenthesized_arrow[start]; !not_arrow {
-			resize(&p.state.cover_elements, base)
+			cover_scratch_truncate(&p.state.cover_elements, base)
 			p.state.cover_depth -= 1
-			if p.state.cover_depth == 0 {
-				clear(&p.state.cover_parenthesized)
-			}
+			_clear_cover_parenthesized_if_outer(p)
 			p.state.mentions_await = prev_mentions_await
 			rewind(p, cp)
 			if arrow, ok := try_parse_ts_typed_arrow_function(p, start, true, arrow_pure); ok {
 				return arrow, true
 			}
 			bump_any(p) // consume `(`
-			base = len(p.state.cover_elements)
+			base = p.state.cover_elements.len
 			p.state.cover_depth += 1
 			prev_ctx = ctx_with(p, {.In}, {.Decorator})
 			has_trailing_comma, trailing_comma_span, _ = _parse_cover_list(p)
@@ -399,9 +631,9 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 	// Async arrow function iff followed by `=>` on the same line (or TS `: ReturnType =>`).
 	ts_ret_type: ^ast.Ts_Type_Annotation
 	is_async_arrow := at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok)
-	if !is_async_arrow && ts && at(p, .Colon) && !has_fatal_error(p) && _is_cover_param_list(p, p.state.cover_elements[base:]) {
+	if !is_async_arrow && ts && at(p, .Colon) && !has_fatal_error(p) && _is_cover_param_list(p, cover_scratch_slice(&p.state.cover_elements, base, p.state.cover_elements.len)) {
 		ret_cp := checkpoint(p)
-		cover_end := len(p.state.cover_elements)
+		cover_end := p.state.cover_elements.len
 		rt := parse_ts_return_type_annotation(p)
 		if !has_fatal_error(p) && at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
 			if ctx_has_disallow_arrow_return_type(p.ctx) {
@@ -410,7 +642,7 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 				if !has_fatal_error(p) && at(p, .Colon) {
 					saw_await := p.state.mentions_await
 					p.state.mentions_await = prev_mentions_await || saw_await
-					elems := p.state.cover_elements[base:cover_end]
+					elems := cover_scratch_slice(&p.state.cover_elements, base, cover_end)
 					params := _cover_elements_to_formal_params(
 						p,
 						lparen_start,
@@ -420,14 +652,12 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 						trailing_comma_span,
 						true,
 					)
-					resize(&p.state.cover_elements, base)
+					cover_scratch_truncate(&p.state.cover_elements, base)
 					p.state.cover_depth -= 1
-					if p.state.cover_depth == 0 {
-						clear(&p.state.cover_parenthesized)
-					}
+					_clear_cover_parenthesized_if_outer(p)
 					return finish_arrow_function_expr(p, start, nil, params, rt, body, is_expr, true, arrow_pure), true
 				}
-				resize(&p.state.cover_elements, cover_end)
+				cover_scratch_truncate(&p.state.cover_elements, cover_end)
 				rewind(p, ret_cp)
 			} else {
 				ts_ret_type = rt
@@ -446,11 +676,9 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 		if saw_await {
 			// Rewind and reparse formal parameters under `+.Await, +.Disallow_Await_Expr` so `await`
 			// is rejected both as an identifier and as an AwaitExpression in async arrow params.
-			resize(&p.state.cover_elements, base)
+			cover_scratch_truncate(&p.state.cover_elements, base)
 			p.state.cover_depth -= 1
-			if p.state.cover_depth == 0 {
-				clear(&p.state.cover_parenthesized)
-			}
+			_clear_cover_parenthesized_if_outer(p)
 			rewind(p, cp)
 			await_ctx := ctx_with(p, {.Await, .In, .Disallow_Await_Expr}, {.Yield, .Decorator, .Disallow_Yield_Expr})
 			params = parse_formal_parameters(p, .Arrow_Formal)
@@ -459,7 +687,7 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 				ts_ret_type = parse_ts_return_type_annotation(p)
 			}
 		} else {
-			elems := p.state.cover_elements[base:]
+			elems := cover_scratch_slice(&p.state.cover_elements, base, p.state.cover_elements.len)
 			params = _cover_elements_to_formal_params(
 				p,
 				lparen_start,
@@ -469,11 +697,9 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 				trailing_comma_span,
 				true,
 			)
-			resize(&p.state.cover_elements, base)
+			cover_scratch_truncate(&p.state.cover_elements, base)
 			p.state.cover_depth -= 1
-			if p.state.cover_depth == 0 {
-				clear(&p.state.cover_parenthesized)
-			}
+			_clear_cover_parenthesized_if_outer(p)
 		}
 
 		return parse_arrow_function_rest_ts(p, start, nil, params, ts_ret_type, true, arrow_pure), true
@@ -482,7 +708,7 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 	// Not followed by `=>`: resolve as Call_Expr `async(...)`.
 	p.state.mentions_await = prev_mentions_await || p.state.mentions_await
 
-	elems := p.state.cover_elements[base:]
+	elems := cover_scratch_slice(&p.state.cover_elements, base, p.state.cover_elements.len)
 	arg_buf: Small_Buf(ast.Argument, 4) = ---
 	small_buf_init(&arg_buf)
 	for elem in elems {
@@ -495,31 +721,20 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 				},
 				.Spread_Element,
 			)
-			small_buf_push(&arg_buf, ast.Argument(spread), p.alloc)
+			small_buf_push(&arg_buf, ast.Argument(spread), p.a)
 		} else {
-			small_buf_push(&arg_buf, ast.Argument(_cover_element_to_expr(p, elem)), p.alloc)
+			small_buf_push(&arg_buf, ast.Argument(_cover_element_to_expr(p, elem)), p.a)
 		}
 	}
 	args := small_buf_finish(p, &arg_buf)
 
-	resize(&p.state.cover_elements, base)
+	cover_scratch_truncate(&p.state.cover_elements, base)
 	p.state.cover_depth -= 1
-	if p.state.cover_depth == 0 {
-		clear(&p.state.cover_parenthesized)
-	}
+	_clear_cover_parenthesized_if_outer(p)
 
-	callee := alloc_node(p, ast.Ident_Ref{span = async_span, name = "async"}, .Ident_Ref)
+	callee := alloc_ident_ref(p, async_span, "async")
 	call_span := sp.from_bounds(start, max(start, paren_end))
-	return alloc_node(
-		p,
-		ast.Call_Expr{
-			span      = call_span,
-			pure      = call_pure,
-			callee    = callee,
-			arguments = args,
-		},
-		.Call_Expr,
-	), false
+	return alloc_call_expr(p, call_span, false, call_pure, callee, nil, args), false
 }
 
 // Convert a parsed expression into an AssignmentTarget (destructuring Array/Object or Simple_Assign_Target).
@@ -759,7 +974,7 @@ cover_assign_target_to_binding_pattern :: proc(
 			for el in t.elements {
 				switch v in el {
 				case ^ast.Elision:
-					small_buf_push(&elems, ast.Array_Pattern_Elem(v), p.alloc)
+					small_buf_push(&elems, ast.Array_Pattern_Elem(v), p.a)
 				case ^ast.Assign_Target_With_Default:
 					left := cover_assign_target_to_binding_pattern(p, v.binding)
 					ap := alloc_node(
@@ -771,10 +986,10 @@ cover_assign_target_to_binding_pattern :: proc(
 						},
 						.Assignment_Pattern,
 					)
-					small_buf_push(&elems, ast.Array_Pattern_Elem(ast.Binding_Pattern(ap)), p.alloc)
+					small_buf_push(&elems, ast.Array_Pattern_Elem(ast.Binding_Pattern(ap)), p.a)
 				case ast.Assign_Target:
 					bp := cover_assign_target_to_binding_pattern(p, v)
-					small_buf_push(&elems, ast.Array_Pattern_Elem(bp), p.alloc)
+					small_buf_push(&elems, ast.Array_Pattern_Elem(bp), p.a)
 				}
 			}
 			rest: ^ast.Binding_Rest_Element = nil
@@ -836,7 +1051,7 @@ cover_assign_target_to_binding_pattern :: proc(
 						},
 						.Binding_Property,
 					)
-					small_buf_push(&props, bp, p.alloc)
+					small_buf_push(&props, bp, p.a)
 				case ^ast.Assign_Target_Property_Property:
 					val: ast.Binding_Pattern
 					switch b in v.binding {
@@ -865,7 +1080,7 @@ cover_assign_target_to_binding_pattern :: proc(
 						},
 						.Binding_Property,
 					)
-					small_buf_push(&props, bp, p.alloc)
+					small_buf_push(&props, bp, p.a)
 				}
 			}
 			rest: ^ast.Binding_Rest_Element = nil
@@ -967,8 +1182,8 @@ _parse_cover_list :: proc(p: ^Parser) -> (has_trailing_comma: bool, trailing_com
 			spread_tok_span := lexer.token_span(p.cur_tok)
 			bump_any(p)
 			arg := parse_assignment_expression_or_higher(p)
-			_, _ = append(
-				&p.state.cover_elements,
+			cover_scratch_push(
+				p,
 				Cover_Element{
 					kind        = .Spread,
 					span        = span_enclosing(end_span(p, spread_start), ast.expr_span(arg)),
@@ -978,7 +1193,7 @@ _parse_cover_list :: proc(p: ^Parser) -> (has_trailing_comma: bool, trailing_com
 			)
 		} else {
 			elem := _parse_cover_element(p)
-			_, _ = append(&p.state.cover_elements, elem)
+			cover_scratch_push(p, elem)
 		}
 
 		if at(p, .Comma) {
@@ -1036,7 +1251,7 @@ _parse_cover_element :: proc(p: ^Parser) -> Cover_Element {
 		if intrinsics.unlikely(has_pure) {
 			lexer.trivia_mark_pure_comments_applied(&p.lex.trivia, pure_start, pure_end)
 		}
-		ident := alloc_node(p, ast.Ident_Ref{span = ident_span, name = name}, .Ident_Ref)
+		ident := alloc_ident_ref(p, ident_span, name)
 		lhs := parse_lhs_expression_rest(p, ident, elem_start, false, has_pure)
 		lhs = parse_update_expression_postfix(p, lhs, elem_start)
 		lhs = parse_binary_expression_rest(p, lhs, elem_start, false, .Lowest)
@@ -1060,9 +1275,9 @@ _parse_cover_element :: proc(p: ^Parser) -> Cover_Element {
 _cover_element_to_expr :: proc(p: ^Parser, elem: Cover_Element) -> ast.Expr {
 	switch elem.kind {
 	case .Ident:
-		return alloc_node(p, ast.Ident_Ref{span = elem.ident_span, name = elem.ident_name}, .Ident_Ref)
+		return alloc_ident_ref(p, elem.ident_span, elem.ident_name)
 	case .Ident_With_Init:
-		left := alloc_node(p, ast.Ident_Ref{span = elem.ident_span, name = elem.ident_name}, .Ident_Ref)
+		left := alloc_ident_ref(p, elem.ident_span, elem.ident_name)
 		return alloc_node(
 			p,
 			ast.Assignment_Expr{
@@ -1106,11 +1321,7 @@ _cover_elements_to_formal_params :: proc(
 					found = "await",
 				)
 			}
-			bi := alloc_node(
-				p,
-				ast.Binding_Ident{span = elem.ident_span, name = elem.ident_name},
-				.Binding_Ident,
-			)
+			bi := alloc_binding_ident(p, elem.ident_span, elem.ident_name)
 			param := alloc_node(
 				p,
 				ast.Formal_Parameter{
@@ -1119,7 +1330,7 @@ _cover_elements_to_formal_params :: proc(
 				},
 				.Formal_Parameter,
 			)
-			small_buf_push(&items, param, p.alloc)
+			small_buf_push(&items, param, p.a)
 
 		case .Ident_With_Init:
 			if is_async && elem.ident_name == "await" {
@@ -1132,11 +1343,7 @@ _cover_elements_to_formal_params :: proc(
 					found = "await",
 				)
 			}
-			bi := alloc_node(
-				p,
-				ast.Binding_Ident{span = elem.ident_span, name = elem.ident_name},
-				.Binding_Ident,
-			)
+			bi := alloc_binding_ident(p, elem.ident_span, elem.ident_name)
 			param := alloc_node(
 				p,
 				ast.Formal_Parameter{
@@ -1146,7 +1353,7 @@ _cover_elements_to_formal_params :: proc(
 				},
 				.Formal_Parameter,
 			)
-			small_buf_push(&items, param, p.alloc)
+			small_buf_push(&items, param, p.a)
 
 		case .Lit_With_Init, .Expr:
 			// Top-level parameter default `pat = init` populates Formal_Parameter.initializer!
@@ -1170,7 +1377,7 @@ _cover_elements_to_formal_params :: proc(
 					},
 					.Formal_Parameter,
 				)
-				small_buf_push(&items, param, p.alloc)
+				small_buf_push(&items, param, p.a)
 			} else {
 				pat := cover_expr_to_binding_pattern(p, elem.expr)
 				param := alloc_node(
@@ -1181,7 +1388,7 @@ _cover_elements_to_formal_params :: proc(
 					},
 					.Formal_Parameter,
 				)
-				small_buf_push(&items, param, p.alloc)
+				small_buf_push(&items, param, p.a)
 			}
 
 		case .Spread:
@@ -1265,7 +1472,7 @@ _array_expr_to_assign_target :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.A
 	for el, idx in arr.elements {
 		switch v in el {
 		case ^ast.Elision:
-			small_buf_push(&elems, ast.Array_Assign_Target_Elem(v), p.alloc)
+			small_buf_push(&elems, ast.Array_Assign_Target_Elem(v), p.a)
 		case ^ast.Spread_Element:
 			if idx != len(arr.elements) - 1 {
 				_ = error_at(
@@ -1294,7 +1501,7 @@ _array_expr_to_assign_target :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.A
 				.Assign_Target_Rest,
 			)
 		case ast.Expr:
-			small_buf_push(&elems, _expr_to_array_assign_target_elem(p, v), p.alloc)
+			small_buf_push(&elems, _expr_to_array_assign_target_elem(p, v), p.a)
 		}
 	}
 
@@ -1430,7 +1637,7 @@ _object_expr_to_assign_target :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^ast
 					},
 					.Assign_Target_Property_Ident,
 				)
-				small_buf_push(&props, ast.Assign_Target_Property(node), p.alloc)
+				small_buf_push(&props, ast.Assign_Target_Property(node), p.a)
 			} else {
 				binding := _expr_to_assign_target_maybe_default(p, v.value)
 				node := alloc_node(
@@ -1443,7 +1650,7 @@ _object_expr_to_assign_target :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^ast
 					},
 					.Assign_Target_Property_Property,
 				)
-				small_buf_push(&props, ast.Assign_Target_Property(node), p.alloc)
+				small_buf_push(&props, ast.Assign_Target_Property(node), p.a)
 			}
 		}
 	}
@@ -1479,7 +1686,7 @@ _array_expr_to_binding_pattern :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast
 	for el, idx in arr.elements {
 		switch v in el {
 		case ^ast.Elision:
-			small_buf_push(&elems, ast.Array_Pattern_Elem(v), p.alloc)
+			small_buf_push(&elems, ast.Array_Pattern_Elem(v), p.a)
 		case ^ast.Spread_Element:
 			if idx != len(arr.elements) - 1 {
 				_ = error_at(
@@ -1509,7 +1716,7 @@ _array_expr_to_binding_pattern :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast
 			)
 		case ast.Expr:
 			bp := cover_expr_to_binding_pattern(p, v)
-			small_buf_push(&elems, ast.Array_Pattern_Elem(bp), p.alloc)
+			small_buf_push(&elems, ast.Array_Pattern_Elem(bp), p.a)
 		}
 	}
 
@@ -1607,7 +1814,7 @@ _object_expr_to_binding_pattern :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^a
 					},
 					.Binding_Property,
 				)
-				small_buf_push(&props, bp, p.alloc)
+				small_buf_push(&props, bp, p.a)
 			} else {
 				val := cover_expr_to_binding_pattern(p, v.value)
 				bp := alloc_node(
@@ -1621,7 +1828,7 @@ _object_expr_to_binding_pattern :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^a
 					},
 					.Binding_Property,
 				)
-				small_buf_push(&props, bp, p.alloc)
+				small_buf_push(&props, bp, p.a)
 			}
 		}
 	}

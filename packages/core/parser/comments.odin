@@ -45,6 +45,7 @@ _Comment_Walker :: struct {
 	records:     []_Comment_Record,
 	record_len:  int,
 	depth:       u32,
+	a:           ^arena.Arena,
 	alloc:       mem.Allocator,
 }
 
@@ -109,6 +110,7 @@ attach_program_comments :: proc(a: ^arena.Arena, sf: ^source.Source_File, prog: 
 		base_offset = sf.desc.base_offset if sf != nil else 0,
 		records     = records,
 		record_len  = 0,
+		a           = a,
 		alloc       = arena.allocator(a),
 	}
 
@@ -1679,7 +1681,7 @@ _walk_left_spine :: proc(w: ^_Comment_Walker, root_frame: ^_Frame, root_node: as
 			root_needs_rest = cur_frame.cursor < cur_frame.end
 			is_root = false
 		} else if cur_frame.cursor < cur_frame.end {
-			small_buf_push(&pending, cur_frame, w.alloc)
+			small_buf_push(&pending, cur_frame, w.a)
 		}
 
 		cur_frame = _Frame{
@@ -1694,9 +1696,9 @@ _walk_left_spine :: proc(w: ^_Comment_Walker, root_frame: ^_Frame, root_node: as
 		cur_node = left_child
 	}
 
-	pending_n := small_buf_len(&pending)
-	for i := pending_n - 1; i >= 0; i -= 1 {
-		pf := pending.overflow[i] if pending.spilled else pending.inline[i]
+	pending_slice := small_buf_slice(&pending)
+	for i := len(pending_slice) - 1; i >= 0; i -= 1 {
+		pf := pending_slice[i]
 		_walk_left_spine_rest(w, &pf, pf.node)
 		if pf.cursor < pf.end {
 			_assign_gap(w, pf.cursor, pf.end, &pf, nil, nil, 0)

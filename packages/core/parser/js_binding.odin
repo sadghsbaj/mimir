@@ -2,6 +2,7 @@
 #+private
 package parser
 
+import "base:intrinsics"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
@@ -73,22 +74,18 @@ parse_binding_identifier :: proc(p: ^Parser) -> ^ast.Binding_Ident {
 
 	if !is_binding_identifier(p, tok.kind) {
 		if !_validate_invalid_binding_identifier_token(p, tok, tok_span) {
-			return alloc_node(
-				p,
-				ast.Binding_Ident{span = sp.empty_at(tok.start), name = ""},
-				.Binding_Ident,
-			)
+			return alloc_binding_ident(p, sp.empty_at(tok.start), "")
 		}
 	}
 
-	if tok.kind == .Await && !ctx_has_await(p.ctx) {
+	if intrinsics.unlikely(tok.kind == .Await) && !ctx_has_await(p.ctx) {
 		p.state.mentions_await = true
 		p.state.encountered_await_identifier = true
 	}
 
 	name := cur_ident_str(p)
 	bump_any(p)
-	return alloc_node(p, ast.Binding_Ident{span = tok_span, name = name}, .Binding_Ident)
+	return alloc_binding_ident(p, tok_span, name)
 }
 
 @(private = "file", require_results)
@@ -233,7 +230,7 @@ parse_object_pattern :: proc(p: ^Parser) -> ^ast.Object_Pattern {
 		}
 
 		prop := _parse_binding_property(p)
-		small_buf_push(&props, prop, p.alloc)
+		small_buf_push(&props, prop, p.a)
 
 		if !eat(p, .Comma) {
 			break
@@ -279,7 +276,7 @@ parse_array_pattern :: proc(p: ^Parser) -> ^ast.Array_Pattern {
 			elision_span := sp.empty_at(cur_start(p))
 			bump_any(p)
 			el := alloc_node(p, ast.Elision{span = elision_span}, .Elision)
-			small_buf_push(&elems, ast.Array_Pattern_Elem(el), p.alloc)
+			small_buf_push(&elems, ast.Array_Pattern_Elem(el), p.a)
 			continue
 		}
 
@@ -332,7 +329,7 @@ parse_array_pattern :: proc(p: ^Parser) -> ^ast.Array_Pattern {
 		}
 
 		elem := parse_binding_pattern_with_default(p)
-		small_buf_push(&elems, ast.Array_Pattern_Elem(elem), p.alloc)
+		small_buf_push(&elems, ast.Array_Pattern_Elem(elem), p.a)
 
 		if !eat(p, .Comma) {
 			break
@@ -394,6 +391,7 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 	kind: ast.Formal_Param_Kind,
 	allow_param_props: bool,
 	allow_param_decs := false,
+	pre_parsed_first: ^ast.Formal_Parameter = nil,
 ) -> (
 	this_param: ^ast.Ts_This_Parameter,
 	params: ^ast.Formal_Parameters,
@@ -404,11 +402,14 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 
 	items: Small_Buf(^ast.Formal_Parameter, 4) = ---
 	small_buf_init(&items)
+	if pre_parsed_first != nil {
+		small_buf_push(&items, pre_parsed_first, p.a)
+	}
 	rest: ^ast.Formal_Parameter_Rest = nil
 	ts := is_ts(p)
 
 	// Leading TypeScript `this[: Type]` parameter.
-	if ts && at(p, .This) && !lexer.token_is_escaped(p.cur_tok) {
+	if pre_parsed_first == nil && ts && at(p, .This) && !lexer.token_is_escaped(p.cur_tok) {
 		this_param = parse_ts_this_parameter(p)
 		if !eat(p, .Comma) {
 			_ = expect_closing(p, .R_Paren, open_span)
@@ -629,7 +630,7 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 			},
 			.Formal_Parameter,
 		)
-		small_buf_push(&items, param, p.alloc)
+		small_buf_push(&items, param, p.a)
 
 		if !eat(p, .Comma) {
 			break

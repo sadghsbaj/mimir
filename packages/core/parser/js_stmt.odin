@@ -103,20 +103,17 @@ parse_directives_and_statements :: proc(
 					expression = str_lit,
 					directive  = _directive_raw_text(str_lit.raw),
 				}, .Directive)
-				small_buf_push(&dirs, dir, p.alloc)
+				small_buf_push(&dirs, dir, p.a)
 			} else {
 				expecting_directives = false
-				expr_stmt := alloc_node(p, ast.Expr_Stmt{
-					span       = span,
-					expression = expr,
-				}, .Expr_Stmt)
+				expr_stmt := alloc_expr_stmt(p, span, expr)
 				if have_cp {
 					stmt_cp.has_await_identifier = p.state.encountered_await_identifier
 					if stmt_cp.has_await_identifier || len(p.state.statement_checkpoints) > 0 {
 						_, _ = append(&p.state.statement_checkpoints, stmt_cp)
 					}
 				}
-				small_buf_push(&stmts, ast.Stmt(expr_stmt), p.alloc)
+				small_buf_push(&stmts, ast.Stmt(expr_stmt), p.a)
 			}
 		} else {
 			expecting_directives = false
@@ -137,7 +134,7 @@ parse_directives_and_statements :: proc(
 					check_ambient_statement(p, stmt)
 				}
 			}
-			small_buf_push(&stmts, stmt, p.alloc)
+			small_buf_push(&stmts, stmt, p.a)
 		}
 
 		if check_no_progress(p, before_start, before_kind, before_diag_len, !is_top_level, &stmts) {
@@ -419,7 +416,7 @@ parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
 		before_diag_len := len(p.bag.items) if p.bag != nil else 0
 
 		stmt := parse_statement_list_item(p, .Statement_List)
-		small_buf_push(&stmts, stmt, p.alloc)
+		small_buf_push(&stmts, stmt, p.a)
 
 		if check_no_progress(p, before_start, before_kind, before_diag_len, true, &stmts) {
 			break
@@ -468,11 +465,11 @@ _parse_expression_or_labeled_statement :: proc(
 	}
 
 	_ = asi(p)
-	span := enclose_span(end_span(p, start), ast.expr_span(expr))
-	return alloc_node(p, ast.Expr_Stmt{
-		span       = span,
-		expression = expr,
-	}, .Expr_Stmt)
+	span := end_span(p, start)
+	if intrinsics.unlikely(has_any_error(p)) {
+		span = enclose_span(span, ast.expr_span(expr))
+	}
+	return alloc_expr_stmt(p, span, expr)
 }
 
 @(private = "file", require_results)
@@ -1215,7 +1212,7 @@ _parse_switch_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Switch_Stmt
 			}
 
 			stmt := parse_statement_list_item(p, .Statement_List)
-			small_buf_push(&consequent, stmt, p.alloc)
+			small_buf_push(&consequent, stmt, p.a)
 
 			if check_no_progress(p, before_start, before_kind, before_diag_len, true, &consequent) {
 				break
@@ -1235,7 +1232,7 @@ _parse_switch_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Switch_Stmt
 			test       = test,
 			consequent = cons_slice,
 		}, .Switch_Case)
-		small_buf_push(&cases, sc, p.alloc)
+		small_buf_push(&cases, sc, p.a)
 	}
 
 	_ = expect_closing(p, .R_Curly, open_brace)
@@ -1444,7 +1441,7 @@ _check_no_progress_slow :: #force_no_inline proc(
 			}
 			bump_any(p)
 		}
-		small_buf_push(stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p.alloc)
+		small_buf_push(stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p.a)
 		return !synced && has_fatal_error(p)
 	}
 

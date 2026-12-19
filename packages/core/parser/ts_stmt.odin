@@ -324,7 +324,7 @@ _parse_ts_interface_extends_clause :: proc(p: ^Parser) -> []^ast.Ts_Interface_He
 			expression     = expr,
 			type_arguments = type_args,
 		}, .Ts_Interface_Heritage)
-		small_buf_push(&buf, h, p.alloc)
+		small_buf_push(&buf, h, p.a)
 
 		if !at(p, .Comma) {
 			break
@@ -387,7 +387,7 @@ _parse_ts_interface_body :: proc(p: ^Parser) -> ^ast.Ts_Interface_Body {
 		before_start := cur_start(p)
 		before_kind := cur_kind(p)
 		sig := parse_ts_type_member(p)
-		small_buf_push(&members, sig, p.alloc)
+		small_buf_push(&members, sig, p.a)
 		if cur_start(p) == before_start && cur_kind(p) == before_kind {
 			if has_fatal_error(p) || at(p, .R_Curly) || at(p, .Eof) || at(p, .Host_Stop) {
 				break
@@ -460,7 +460,7 @@ _parse_ts_enum_body :: proc(p: ^Parser) -> ^ast.Ts_Enum_Body {
 
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		m := _parse_ts_enum_member(p)
-		small_buf_push(&members, m, p.alloc)
+		small_buf_push(&members, m, p.a)
 		if !eat(p, .Comma) {
 			break
 		}
@@ -772,7 +772,7 @@ _parse_ts_module_declaration_attributes :: proc(p: ^Parser) -> ^ast.With_Clause 
 			key   = key,
 			value = val,
 		}, .Import_Attribute)
-		small_buf_push(&entries, entry, p.alloc)
+		small_buf_push(&entries, entry, p.a)
 	}
 
 	_ = expect_closing(p, .R_Curly, open_span)

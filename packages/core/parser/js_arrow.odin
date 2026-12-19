@@ -2,6 +2,8 @@
 #+private
 package parser
 
+import "base:intrinsics"
+import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
@@ -46,7 +48,7 @@ parse_simple_arrow_function :: proc(
 		)
 	}
 
-	binding := alloc_node(p, ast.Binding_Ident{span = ident_span, name = ident_name}, .Binding_Ident)
+	binding := alloc_binding_ident(p, ident_span, ident_name)
 	param := alloc_node(
 		p,
 		ast.Formal_Parameter{
@@ -55,13 +57,17 @@ parse_simple_arrow_function :: proc(
 		},
 		.Formal_Parameter,
 	)
-	items := [1]^ast.Formal_Parameter{param}
+	items, err := arena.alloc_slice_1(p.a, param)
+	if intrinsics.unlikely(err != nil) {
+		handle_oom(p)
+		items = nil
+	}
 	params := alloc_node(
 		p,
 		ast.Formal_Parameters{
 			span  = ident_span,
 			kind  = .Arrow_Formal,
-			items = alloc_slice_from_buf(p, items[:]),
+			items = items,
 		},
 		.Formal_Parameters,
 	)
@@ -218,16 +224,45 @@ try_parse_generic_arrow_function :: #force_no_inline proc(
 	return parse_arrow_function_rest_ts(p, start, type_params, params, return_type, is_async, pure), true
 }
 
-// Parse a generic arrow function `<T, ...>(...)[: R] => body` once committed (TSX disambiguation).
-// Emits syntax errors directly without rewinding to JSX if parameters or `=>` are malformed.
+// Parse a generic arrow function `<T, ...>(...)[: R] => body` once committed (TSX disambiguation)
+// when `<` has already been consumed.
 @(require_results)
-parse_committed_generic_arrow_function :: #force_no_inline proc(
+parse_committed_generic_arrow_after_l_angle :: #force_no_inline proc(
 	p: ^Parser,
 	start: u32,
+	open_span: sp.Span,
 	is_async: bool,
 	pure := false,
 ) -> ast.Expr {
-	type_params, _ := parse_ts_type_parameters_with_trailing_comma(p, false, true)
+	type_params, _ := parse_ts_type_parameters_after_l_angle(p, start, open_span, false, true)
+	return _finish_committed_generic_arrow(p, start, type_params, is_async, pure)
+}
+
+// Parse a generic arrow function `<T, ...>(...)[: R] => body` once committed (TSX disambiguation)
+// when `<` and the first type parameter identifier `T` have already been consumed (cursor at `,`, `=`, or `extends`).
+@(require_results)
+parse_committed_generic_arrow_after_first_param :: #force_no_inline proc(
+	p: ^Parser,
+	start: u32,
+	open_span: sp.Span,
+	first_kind: lexer.Token_Kind,
+	first_span: sp.Span,
+	first_name: string,
+	is_async: bool,
+	pure := false,
+) -> ast.Expr {
+	type_params := parse_ts_type_parameters_after_first_param(p, start, open_span, first_kind, first_span, first_name)
+	return _finish_committed_generic_arrow(p, start, type_params, is_async, pure)
+}
+
+@(private = "file", require_results)
+_finish_committed_generic_arrow :: proc(
+	p: ^Parser,
+	start: u32,
+	type_params: ^ast.Ts_Type_Parameter_Declaration,
+	is_async: bool,
+	pure: bool,
+) -> ast.Expr {
 	if has_fatal_error(p) {
 		return make_invalid_expr(p, end_span(p, start), last_diag_idx(p))
 	}
@@ -353,6 +388,176 @@ _try_parse_ts_typed_arrow_after_lparen_impl :: proc(
 	}
 
 	return parse_arrow_function_rest_ts(p, start, nil, params, return_type, is_async, pure), true
+}
+
+// Speculatively parse a TS typed arrow function `(ident: T, ...)[: R] => body` or
+// `(ident?: T, ...)[: R] => body` after `(` and the first `.Ident` have already been consumed.
+// Takes a checkpoint only at `:` / `?` and rewinds back there cleanly on failure.
+@(require_results)
+try_parse_ts_typed_arrow_after_first_ident :: #force_no_inline proc(
+	p: ^Parser,
+	start: u32,
+	open_span: sp.Span,
+	ident_span: sp.Span,
+	ident_name: string,
+	pure := false,
+) -> (
+	ast.Expr,
+	bool,
+) {
+	if _, not_arrow := p.state.not_parenthesized_arrow[start]; not_arrow {
+		return nil, false
+	}
+
+	cp := checkpoint(p)
+	param_add := Context{.In}
+	param_rem := Context{.Await, .Yield, .Decorator, .Disallow_Await_Expr, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type, .Disallow_As_Expr}
+	prev_ctx := ctx_with(p, param_add, param_rem)
+
+	bi := alloc_binding_ident(p, ident_span, ident_name)
+	param_flags: ast.Param_Flags
+	if eat(p, .Question) {
+		param_flags += {.Optional}
+	}
+	type_ann := parse_ts_type_annotation(p)
+	init: ast.Expr = nil
+	if !has_fatal_error(p) && eat(p, .Eq) {
+		if .Optional in param_flags {
+			_ = error_at(
+				p,
+				diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE,
+				ident_span,
+				"param_optional_and_initializer",
+			)
+		}
+		init = parse_assignment_expression_or_higher(p)
+	}
+
+	param_span := end_span(p, ident_span.start)
+	if intrinsics.unlikely(has_any_error(p)) {
+		param_span = span_enclosing(param_span, ident_span)
+		if type_ann != nil {
+			param_span = span_enclosing(param_span, type_ann.span)
+		}
+		if init != nil {
+			param_span = span_enclosing(param_span, ast.expr_span(init))
+		}
+	}
+	first_param := alloc_node(
+		p,
+		ast.Formal_Parameter{
+			span            = param_span,
+			flags           = param_flags,
+			pattern         = bi,
+			type_annotation = type_ann,
+			initializer     = init,
+		},
+		.Formal_Parameter,
+	)
+
+	params: ^ast.Formal_Parameters
+	if !has_fatal_error(p) && eat(p, .Comma) {
+		_, params = parse_formal_parameters_with_this_after_lparen(
+			p,
+			open_span.start,
+			open_span,
+			.Arrow_Formal,
+			false,
+			false,
+			first_param,
+		)
+	} else {
+		_ = expect_closing(p, .R_Paren, open_span)
+		items, err := arena.alloc_slice_1(p.a, first_param)
+		if intrinsics.unlikely(err != nil) {
+			handle_oom(p)
+			items = nil
+		}
+		params_span := end_span(p, open_span.start)
+		if intrinsics.unlikely(has_any_error(p)) {
+			params_span = span_enclosing(params_span, first_param.span)
+		}
+		params = alloc_node(
+			p,
+			ast.Formal_Parameters{
+				span  = params_span,
+				kind  = .Arrow_Formal,
+				items = items,
+			},
+			.Formal_Parameters,
+		)
+	}
+	ctx_restore(p, prev_ctx)
+
+	if has_fatal_error(p) {
+		p.state.not_parenthesized_arrow[start] = {}
+		rewind(p, cp)
+		return nil, false
+	}
+
+	return_type: ^ast.Ts_Type_Annotation
+	if at(p, .Colon) {
+		return_type = parse_ts_return_type_annotation(p)
+	}
+
+	if has_fatal_error(p) || !at(p, .Arrow) || lexer.token_is_on_new_line(p.cur_tok) {
+		p.state.not_parenthesized_arrow[start] = {}
+		rewind(p, cp)
+		return nil, false
+	}
+
+	return parse_arrow_function_rest_ts(p, start, nil, params, return_type, false, pure), true
+}
+
+// Speculatively parse a TS typed arrow function `(first, rest...)[: R] => body` after `first,` has
+// already been parsed into `first_param` and cursor sits on the second parameter.
+@(require_results)
+try_parse_ts_typed_arrow_with_first_param :: #force_no_inline proc(
+	p: ^Parser,
+	start: u32,
+	open_span: sp.Span,
+	first_param: ^ast.Formal_Parameter,
+	pure := false,
+) -> (
+	ast.Expr,
+	bool,
+) {
+	if _, not_arrow := p.state.not_parenthesized_arrow[start]; not_arrow {
+		return nil, false
+	}
+	cp := checkpoint(p)
+	param_add := Context{.In}
+	param_rem := Context{.Await, .Yield, .Decorator, .Disallow_Await_Expr, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type, .Disallow_As_Expr}
+	prev_ctx := ctx_with(p, param_add, param_rem)
+	_, params := parse_formal_parameters_with_this_after_lparen(
+		p,
+		open_span.start,
+		open_span,
+		.Arrow_Formal,
+		false,
+		false,
+		first_param,
+	)
+	ctx_restore(p, prev_ctx)
+
+	if has_fatal_error(p) {
+		p.state.not_parenthesized_arrow[start] = {}
+		rewind(p, cp)
+		return nil, false
+	}
+
+	return_type: ^ast.Ts_Type_Annotation
+	if at(p, .Colon) {
+		return_type = parse_ts_return_type_annotation(p)
+	}
+
+	if has_fatal_error(p) || !at(p, .Arrow) || lexer.token_is_on_new_line(p.cur_tok) {
+		p.state.not_parenthesized_arrow[start] = {}
+		rewind(p, cp)
+		return nil, false
+	}
+
+	return parse_arrow_function_rest_ts(p, start, nil, params, return_type, false, pure), true
 }
 
 // Parse the concise body of an arrow function: either a block Function_Body (`expression = false`)

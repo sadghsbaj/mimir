@@ -40,7 +40,7 @@ parse_object_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Object_Expr
 				},
 				.Spread_Element,
 			)
-			small_buf_push(&props, ast.Object_Property_Kind(spread), p.alloc)
+			small_buf_push(&props, ast.Object_Property_Kind(spread), p.a)
 
 			if at(p, .Comma) {
 				comma_span := lexer.token_span(p.cur_tok)
@@ -55,7 +55,7 @@ parse_object_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Object_Expr
 		}
 
 		prop := _parse_object_property(p)
-		small_buf_push(&props, prop, p.alloc)
+		small_buf_push(&props, prop, p.a)
 
 		if !eat(p, .Comma) {
 			break

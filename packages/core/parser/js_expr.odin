@@ -43,10 +43,10 @@ parse_expr :: proc(p: ^Parser) -> ast.Expr {
 parse_sequence_expr_rest :: #force_no_inline proc(p: ^Parser, start: u32, first: ast.Expr) -> ast.Expr {
 	exprs: Small_Buf(ast.Expr, 4) = ---
 	small_buf_init(&exprs)
-	small_buf_push(&exprs, first, p.alloc)
+	small_buf_push(&exprs, first, p.a)
 
 	for eat(p, .Comma) && !has_fatal_error(p) {
-		small_buf_push(&exprs, parse_assignment_expression_or_higher(p), p.alloc)
+		small_buf_push(&exprs, parse_assignment_expression_or_higher(p), p.a)
 	}
 
 	slice := small_buf_finish(p, &exprs)
@@ -62,6 +62,45 @@ parse_sequence_expr_rest :: #force_no_inline proc(p: ^Parser, start: u32, first:
 	)
 }
 
+// Compile-time LUT of follow tokens that guarantee a primary leaf expression cannot continue
+// into member/call/template/postfix/binary/conditional/arrow/assignment expressions.
+@(private = "file", rodata)
+_LEAF_EXPR_STOP_LUT := [256]bool{
+	u8(lexer.Token_Kind.Comma)     = true,
+	u8(lexer.Token_Kind.R_Paren)   = true,
+	u8(lexer.Token_Kind.R_Brack)   = true,
+	u8(lexer.Token_Kind.R_Curly)   = true,
+	u8(lexer.Token_Kind.Semicolon) = true,
+	u8(lexer.Token_Kind.Colon)     = true,
+	u8(lexer.Token_Kind.Eof)       = true,
+	u8(lexer.Token_Kind.Host_Stop) = true,
+}
+
+@(private = "file", require_results)
+_finish_assignment_from_primary :: #force_inline proc(
+	p: ^Parser,
+	lhs_in: ast.Expr,
+	start: u32,
+) -> ast.Expr {
+	lhs := lhs_in
+	k := cur_kind(p)
+	if k == .Dot || k == .L_Brack || k == .L_Paren || k == .Question_Dot || k == .No_Sub_Template || k == .Template_Head ||
+		(is_ts(p) && (k == .Bang || k == .L_Angle || k == .Shift_Left)) {
+		lhs = parse_lhs_expression_rest(p, lhs, start, false, false)
+	}
+	lhs = parse_update_expression_postfix(p, lhs, start)
+	k = cur_kind(p)
+	prec := token_precedence(k)
+	if prec != .Lowest || k == .R_Angle || (is_ts(p) && (k == .As || k == .Satisfies)) {
+		lhs = parse_binary_expression_rest(p, lhs, start, false, .Lowest)
+		k = cur_kind(p)
+	}
+	if k != .Arrow && k != .Question && !lexer.kind_is_assignment_op(k) {
+		return lhs
+	}
+	return parse_assignment_after_binary(p, lhs, start, false)
+}
+
 // Parse AssignmentExpression (arrows, async arrows/calls, yield, conditional, binary, assignment).
 @(require_results)
 parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
@@ -70,7 +109,76 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 	}
 	defer exit_depth(p)
 
-	start := cur_start(p)
+	tok := p.cur_tok
+	start := tok.start
+
+	// 1-frame Leaf Ident/Literal + Delimiter Early-Exit (and zero-waste `x =>` single-ident arrow).
+	if intrinsics.likely(!(.Has_Annotations in p.lex.fast_flags)) {
+		#partial switch tok.kind {
+		case .Ident:
+			ident_span := lexer.token_span(tok)
+			name := cur_ident_str(p)
+			bump_any(p)
+			next_k := cur_kind(p)
+			if _LEAF_EXPR_STOP_LUT[u8(next_k)] {
+				return alloc_ident_ref(p, ident_span, name)
+			}
+			if intrinsics.unlikely(next_k == .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
+				return parse_simple_arrow_function(p, start, name, ident_span, false, false)
+			}
+			return _finish_assignment_from_primary(p, alloc_ident_ref(p, ident_span, name), start)
+
+		case .Str:
+			lit := parse_string_literal(p)
+			if intrinsics.likely(_LEAF_EXPR_STOP_LUT[u8(cur_kind(p))]) {
+				return lit
+			}
+			return _finish_assignment_from_primary(p, lit, start)
+
+		case .Decimal, .Float, .Binary, .Octal, .Hex, .Pos_Exp, .Neg_Exp:
+			lit := parse_numeric_literal(p)
+			if intrinsics.likely(_LEAF_EXPR_STOP_LUT[u8(cur_kind(p))]) {
+				return lit
+			}
+			return _finish_assignment_from_primary(p, lit, start)
+
+		case .This:
+			reject_escaped_keyword(p, tok)
+			bump_any(p)
+			node := alloc_node(p, ast.This_Expr{span = lexer.token_span(tok)}, .This_Expr)
+			if _LEAF_EXPR_STOP_LUT[u8(cur_kind(p))] {
+				return node
+			}
+			return _finish_assignment_from_primary(p, node, start)
+
+		case .True:
+			reject_escaped_keyword(p, tok)
+			bump_any(p)
+			node := alloc_node(p, ast.Boolean_Literal{span = lexer.token_span(tok), value = true}, .Boolean_Literal)
+			if intrinsics.likely(_LEAF_EXPR_STOP_LUT[u8(cur_kind(p))]) {
+				return node
+			}
+			return _finish_assignment_from_primary(p, node, start)
+
+		case .False:
+			reject_escaped_keyword(p, tok)
+			bump_any(p)
+			node := alloc_node(p, ast.Boolean_Literal{span = lexer.token_span(tok), value = false}, .Boolean_Literal)
+			if intrinsics.likely(_LEAF_EXPR_STOP_LUT[u8(cur_kind(p))]) {
+				return node
+			}
+			return _finish_assignment_from_primary(p, node, start)
+
+		case .Null:
+			reject_escaped_keyword(p, tok)
+			bump_any(p)
+			node := alloc_node(p, ast.Null_Literal{span = lexer.token_span(tok)}, .Null_Literal)
+			if intrinsics.likely(_LEAF_EXPR_STOP_LUT[u8(cur_kind(p))]) {
+				return node
+			}
+			return _finish_assignment_from_primary(p, node, start)
+		}
+	}
 
 	// Async arrow or async(...) call disambiguation.
 	if intrinsics.unlikely(at(p, .Async)) && !lexer.token_is_escaped(p.cur_tok) {
@@ -505,16 +613,7 @@ parse_binary_expression_rest :: proc(
 				.Logical_Expr,
 			)
 		} else if bin_op, is_bin := token_to_binary_op(op_kind); is_bin {
-			lhs = alloc_node(
-				p,
-				ast.Binary_Expr{
-					span  = node_span,
-					op    = bin_op,
-					left  = lhs,
-					right = rhs,
-				},
-				.Binary_Expr,
-			)
+			lhs = alloc_binary_expr(p, node_span, bin_op, lhs, rhs)
 		}
 
 		lhs_paren = false
@@ -692,8 +791,8 @@ parse_lhs_expression_rest :: proc(
 	for !has_fatal_error(p) {
 		#partial switch cur_kind(p) {
 		case .Dot:
-			bump_any(p)
-			if at(p, .Private_Ident) {
+			advance_ident_name(p)
+			if intrinsics.unlikely(at(p, .Private_Ident)) {
 				if _, is_super := lhs.(^ast.Super_Expr); is_super {
 					_ = error_at(
 						p,
@@ -713,18 +812,13 @@ parse_lhs_expression_rest :: proc(
 					},
 					.Private_Field_Expr,
 				)
-			} else if lexer.kind_is_identifier_name(cur_kind(p)) {
+			} else if intrinsics.likely(lexer.kind_is_identifier_name(cur_kind(p))) {
 				prop := parse_identifier_name(p)
-				lhs = alloc_node(
-					p,
-					ast.Static_Member_Expr{
-						span     = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), prop.span),
-						optional = false,
-						object   = lhs,
-						property = prop,
-					},
-					.Static_Member_Expr,
-				)
+				mem_span := end_span(p, lhs_start)
+				if intrinsics.unlikely(has_any_error(p)) {
+					mem_span = span_enclosing(mem_span, ast.expr_span(lhs), prop.span)
+				}
+				lhs = alloc_static_member_expr(p, mem_span, false, lhs, prop)
 			} else {
 				err_span := lexer.token_span(p.cur_tok)
 				_ = _fail_or_error(
@@ -738,16 +832,13 @@ parse_lhs_expression_rest :: proc(
 						found    = token_display_name(p, p.cur_tok),
 					},
 				)
-				prop := alloc_node(p, ast.Ident_Name{span = sp.empty_at(err_span.start), name = ""}, .Ident_Name)
-				lhs = alloc_node(
+				prop := alloc_ident_name(p, sp.empty_at(err_span.start), {}, "")
+				lhs = alloc_static_member_expr(
 					p,
-					ast.Static_Member_Expr{
-						span     = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), prop.span),
-						optional = false,
-						object   = lhs,
-						property = prop,
-					},
-					.Static_Member_Expr,
+					span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), prop.span),
+					false,
+					lhs,
+					prop,
 				)
 				return _finish_optional_chain(p, lhs, in_optional)
 			}
@@ -779,17 +870,11 @@ parse_lhs_expression_rest :: proc(
 			call_pure := leading_pure || take_pure_comment(p)
 			leading_pure = false
 			args := parse_call_arguments(p)
-			lhs = alloc_node(
-				p,
-				ast.Call_Expr{
-					span      = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs)),
-					optional  = false,
-					pure      = call_pure,
-					callee    = lhs,
-					arguments = args,
-				},
-				.Call_Expr,
-			)
+			call_span := end_span(p, lhs_start)
+			if intrinsics.unlikely(has_any_error(p)) {
+				call_span = span_enclosing(call_span, ast.expr_span(lhs))
+			}
+			lhs = alloc_call_expr(p, call_span, false, call_pure, lhs, nil, args)
 
 		case .Question_Dot:
 			if ctx_has_decorator(p.ctx) && !is_ts(p) {
@@ -809,22 +894,20 @@ parse_lhs_expression_rest :: proc(
 				)
 			}
 			in_optional = true
-			bump_any(p) // consume `?.`
+			advance_ident_name(p) // consume `?.`
 
 			if at(p, .L_Paren) {
 				call_pure := leading_pure || take_pure_comment(p)
 				leading_pure = false
 				args := parse_call_arguments(p)
-				lhs = alloc_node(
+				lhs = alloc_call_expr(
 					p,
-					ast.Call_Expr{
-						span      = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs)),
-						optional  = true,
-						pure      = call_pure,
-						callee    = lhs,
-						arguments = args,
-					},
-					.Call_Expr,
+					span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs)),
+					true,
+					call_pure,
+					lhs,
+					nil,
+					args,
 				)
 			} else if at(p, .L_Brack) {
 				open_span := lexer.token_span(p.cur_tok)
@@ -857,15 +940,12 @@ parse_lhs_expression_rest :: proc(
 				)
 			} else if lexer.kind_is_identifier_name(cur_kind(p)) {
 				prop := parse_identifier_name(p)
-				lhs = alloc_node(
+				lhs = alloc_static_member_expr(
 					p,
-					ast.Static_Member_Expr{
-						span     = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), prop.span),
-						optional = true,
-						object   = lhs,
-						property = prop,
-					},
-					.Static_Member_Expr,
+					span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), prop.span),
+					true,
+					lhs,
+					prop,
 				)
 			} else if is_ts(p) && (at(p, .L_Angle) || at(p, .Shift_Left)) {
 				type_args := try_parse_type_arguments_in_expression(p)
@@ -873,17 +953,14 @@ parse_lhs_expression_rest :: proc(
 					call_pure := leading_pure || take_pure_comment(p)
 					leading_pure = false
 					args := parse_call_arguments(p)
-					lhs = alloc_node(
+					lhs = alloc_call_expr(
 						p,
-						ast.Call_Expr{
-							span           = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), type_args.span),
-							optional       = true,
-							pure           = call_pure,
-							callee         = lhs,
-							type_arguments = type_args,
-							arguments      = args,
-						},
-						.Call_Expr,
+						span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), type_args.span),
+						true,
+						call_pure,
+						lhs,
+						type_args,
+						args,
 					)
 				} else if type_args != nil && (at(p, .No_Sub_Template) || at(p, .Template_Head)) {
 					_ = error_at(
@@ -984,17 +1061,14 @@ parse_lhs_expression_rest :: proc(
 				call_pure := leading_pure || take_pure_comment(p)
 				leading_pure = false
 				args := parse_call_arguments(p)
-				lhs = alloc_node(
+				lhs = alloc_call_expr(
 					p,
-					ast.Call_Expr{
-						span           = span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), type_args.span),
-						optional       = false,
-						pure           = call_pure,
-						callee         = lhs,
-						type_arguments = type_args,
-						arguments      = args,
-					},
-					.Call_Expr,
+					span_enclosing(end_span(p, lhs_start), ast.expr_span(lhs), type_args.span),
+					false,
+					call_pure,
+					lhs,
+					type_args,
+					args,
 				)
 			} else if at(p, .No_Sub_Template) || at(p, .Template_Head) {
 				if in_optional {
@@ -1062,10 +1136,10 @@ parse_call_arguments :: proc(p: ^Parser) -> []ast.Argument {
 				},
 				.Spread_Element,
 			)
-			small_buf_push(&args, ast.Argument(spread), p.alloc)
+			small_buf_push(&args, ast.Argument(spread), p.a)
 		} else {
 			arg := parse_assignment_expression_or_higher(p)
-			small_buf_push(&args, ast.Argument(arg), p.alloc)
+			small_buf_push(&args, ast.Argument(arg), p.a)
 		}
 
 		if !eat(p, .Comma) {
@@ -1257,7 +1331,7 @@ parse_identifier_name :: #force_inline proc(p: ^Parser) -> ^ast.Ident_Name {
 		flags += {.Has_Escapes}
 	}
 	bump_any(p)
-	return alloc_node(p, ast.Ident_Name{span = span, flags = flags, name = name}, .Ident_Name)
+	return alloc_ident_name(p, span, flags, name)
 }
 
 @(require_results)
@@ -1270,7 +1344,7 @@ parse_identifier_reference :: #force_inline proc(p: ^Parser) -> ^ast.Ident_Ref {
 		p.state.encountered_await_identifier = true
 	}
 	bump_any(p)
-	return alloc_node(p, ast.Ident_Ref{span = span, name = name}, .Ident_Ref)
+	return alloc_ident_ref(p, span, name)
 }
 
 @(require_results)
@@ -1341,17 +1415,7 @@ parse_numeric_literal :: proc(p: ^Parser) -> ^ast.Numeric_Literal {
 	}
 
 	bump_any(p)
-	return alloc_node(
-		p,
-		ast.Numeric_Literal{
-			span  = span,
-			base  = base,
-			flags = flags,
-			value = val,
-			raw   = raw,
-		},
-		.Numeric_Literal,
-	)
+	return alloc_numeric_literal(p, span, base, flags, val, raw)
 }
 
 @(require_results)
@@ -1424,16 +1488,7 @@ parse_string_literal :: proc(p: ^Parser) -> ^ast.String_Literal {
 	}
 
 	bump_any(p)
-	return alloc_node(
-		p,
-		ast.String_Literal{
-			span  = span,
-			flags = flags,
-			value = val,
-			raw   = raw,
-		},
-		.String_Literal,
-	)
+	return alloc_string_literal(p, span, flags, val, raw)
 }
 
 @(require_results)
@@ -1522,7 +1577,7 @@ parse_template_literal :: #force_no_inline proc(p: ^Parser, tagged: bool) -> ^as
 	small_buf_init(&exprs)
 
 	head_q := _make_template_element(p, p.cur_tok, false, tagged)
-	small_buf_push(&quasis, head_q, p.alloc)
+	small_buf_push(&quasis, head_q, p.a)
 	bump_any(p) // consume Template_Head
 
 	prev_ctx := ctx_with(p, {.In}, {.Decorator})
@@ -1530,7 +1585,7 @@ parse_template_literal :: #force_no_inline proc(p: ^Parser, tagged: bool) -> ^as
 
 	for !has_fatal_error(p) {
 		expr := parse_expr(p)
-		small_buf_push(&exprs, expr, p.alloc)
+		small_buf_push(&exprs, expr, p.a)
 
 		if !at(p, .R_Curly) {
 			_ = expect(p, .R_Curly)
@@ -1542,20 +1597,20 @@ parse_template_literal :: #force_no_inline proc(p: ^Parser, tagged: bool) -> ^as
 				},
 				.Template_Element,
 			)
-			small_buf_push(&quasis, tail_q, p.alloc)
+			small_buf_push(&quasis, tail_q, p.a)
 			break
 		}
 
 		re_lex_template_substitution_tail(p)
 		if at(p, .Template_Tail) {
 			tail_q := _make_template_element(p, p.cur_tok, true, tagged)
-			small_buf_push(&quasis, tail_q, p.alloc)
+			small_buf_push(&quasis, tail_q, p.a)
 			bump_any(p)
 			break
 		}
 		if at(p, .Template_Middle) {
 			mid_q := _make_template_element(p, p.cur_tok, false, tagged)
-			small_buf_push(&quasis, mid_q, p.alloc)
+			small_buf_push(&quasis, mid_q, p.a)
 			bump_any(p)
 			continue
 		}
@@ -1569,7 +1624,7 @@ parse_template_literal :: #force_no_inline proc(p: ^Parser, tagged: bool) -> ^as
 			},
 			.Template_Element,
 		)
-		small_buf_push(&quasis, tail_q, p.alloc)
+		small_buf_push(&quasis, tail_q, p.a)
 		break
 	}
 
@@ -1615,7 +1670,7 @@ parse_array_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Array_Expr {
 			el_span := sp.empty_at(cur_start(p))
 			bump_any(p)
 			el := alloc_node(p, ast.Elision{span = el_span}, .Elision)
-			small_buf_push(&elems, ast.Array_Elem(el), p.alloc)
+			small_buf_push(&elems, ast.Array_Elem(el), p.a)
 			continue
 		}
 
@@ -1631,7 +1686,7 @@ parse_array_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Array_Expr {
 				},
 				.Spread_Element,
 			)
-			small_buf_push(&elems, ast.Array_Elem(spread), p.alloc)
+			small_buf_push(&elems, ast.Array_Elem(spread), p.a)
 
 			if at(p, .Comma) {
 				comma_span := lexer.token_span(p.cur_tok)
@@ -1646,7 +1701,7 @@ parse_array_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Array_Expr {
 		}
 
 		el := parse_assignment_expression_or_higher(p)
-		small_buf_push(&elems, ast.Array_Elem(el), p.alloc)
+		small_buf_push(&elems, ast.Array_Elem(el), p.a)
 
 		if !eat(p, .Comma) {
 			break
@@ -1741,7 +1796,7 @@ parse_decorators :: #force_no_inline proc(p: ^Parser) -> []^ast.Decorator {
 			},
 			.Decorator,
 		)
-		small_buf_push(&decs, dec, p.alloc)
+		small_buf_push(&decs, dec, p.a)
 	}
 
 	return small_buf_finish(p, &decs)

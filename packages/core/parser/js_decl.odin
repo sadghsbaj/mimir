@@ -328,11 +328,11 @@ _parse_remaining_variable_declarators :: #force_no_inline proc(
 ) -> []^ast.Variable_Declarator {
 	decls: Small_Buf(^ast.Variable_Declarator, 4) = ---
 	small_buf_init(&decls)
-	small_buf_push(&decls, first, p.alloc)
+	small_buf_push(&decls, first, p.a)
 
 	for !has_fatal_error(p) {
 		declarator := _parse_variable_declarator(p, kind, is_for, ts, ambient, needs_init_by_kind)
-		small_buf_push(&decls, declarator, p.alloc)
+		small_buf_push(&decls, declarator, p.a)
 		if !eat(p, .Comma) {
 			break
 		}

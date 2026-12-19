@@ -15,7 +15,6 @@ Parser_Checkpoint :: struct {
 	lex_cp:                     lexer.Lexer_Checkpoint,
 	cur_tok:                    lexer.Token,
 	prev_token_end:             u32,
-	diag_len:                   int,
 	cover_parenthesized_len:    int,
 	parenthesized_targets_len:  int,
 	dynamic_imports_len:        int,
@@ -115,10 +114,16 @@ _reject_escaped_keyword_cold :: proc(p: ^Parser, tok: lexer.Token) {
 	)
 }
 
-// Advance the cursor by one token, updating prev_token_end.
+// Advance the cursor by one token, updating prev_token_end (inlined single-byte punctuator fast path).
 advance :: #force_inline proc(p: ^Parser) {
 	p.prev_token_end = p.cur_tok.end
-	p.cur_tok = lexer.next_token(&p.lex)
+	p.cur_tok = lexer.next_token_inline(&p.lex)
+}
+
+// Advance the cursor using IdentifierName fast path (skips PHF keyword probe when tokens aren't retained).
+advance_ident_name :: #force_inline proc(p: ^Parser) {
+	p.prev_token_end = p.cur_tok.end
+	p.cur_tok = lexer.next_ident_name_token(&p.lex)
 }
 
 // Advance the cursor to the next JSX child token (does not skip whitespace/comments).
@@ -395,7 +400,6 @@ checkpoint :: proc "contextless" (p: ^Parser) -> Parser_Checkpoint {
 		lex_cp                     = lexer.checkpoint(&p.lex),
 		cur_tok                    = p.cur_tok,
 		prev_token_end             = p.prev_token_end,
-		diag_len                   = len(p.bag.items) if p.bag != nil else 0,
 		cover_parenthesized_len    = len(p.state.cover_parenthesized),
 		parenthesized_targets_len  = len(p.state.parenthesized_targets),
 		dynamic_imports_len        = 0 if p.opts.skip_module_record else len(p.module_builder.record.dynamic_imports),
@@ -408,14 +412,12 @@ checkpoint :: proc "contextless" (p: ^Parser) -> Parser_Checkpoint {
 }
 
 // Roll back parser, lexer, diagnostics, cover state, and module expression records to cp.
+// Note: `lexer.rewind` rewinds the shared `p.lex.bag` (== `p.bag`) back to `cp.lex_cp.diag_len`.
 rewind :: proc(p: ^Parser, cp: Parser_Checkpoint) {
 	lexer.rewind(&p.lex, cp.lex_cp)
 	p.cur_tok = cp.cur_tok
 	lexer.rewrite_last_collected_token(&p.lex, p.cur_tok)
 	p.prev_token_end = cp.prev_token_end
-	if p.bag != nil {
-		diag.bag_rewind(p.bag, cp.diag_len)
-	}
 	if len(p.state.cover_parenthesized) > cp.cover_parenthesized_len {
 		resize(&p.state.cover_parenthesized, cp.cover_parenthesized_len)
 	}

@@ -50,16 +50,21 @@ Lexer_Checkpoint :: struct {
 
 // Packed 1-byte fast-path mode bitset stored in Cache Line 0 of Lexer.
 Lexer_Fast_Flag :: enum u8 {
-	Collect_Tokens = 0,
-	Has_Host_Stops = 1,
-	Skip_Trivia    = 2,
+	Collect_Tokens  = 0,
+	Has_Host_Stops  = 1,
+	Skip_Trivia     = 2,
+	Has_Annotations = 3,
+	Has_Base_Offset = 4,
 }
 
 Lexer_Fast_Flags :: bit_set[Lexer_Fast_Flag; u8]
 #assert(size_of(Lexer_Fast_Flags) == 1 && align_of(Lexer_Fast_Flags) == 1)
 
 @(private = "file", require_results)
-_compute_fast_flags :: #force_inline proc "contextless" (opts: Lexer_Options) -> Lexer_Fast_Flags {
+_compute_fast_flags :: #force_inline proc "contextless" (
+	opts: Lexer_Options,
+	base_offset: u32,
+) -> Lexer_Fast_Flags {
 	ff: Lexer_Fast_Flags
 	if opts.collect_tokens {
 		ff += {.Collect_Tokens}
@@ -70,7 +75,27 @@ _compute_fast_flags :: #force_inline proc "contextless" (opts: Lexer_Options) ->
 	if opts.skip_trivia {
 		ff += {.Skip_Trivia}
 	}
+	if base_offset != 0 {
+		ff += {.Has_Base_Offset}
+	}
 	return ff
+}
+
+@(private)
+_clear_annotations :: #force_inline proc "contextless" (l: ^Lexer) {
+	if intrinsics.unlikely(.Has_Annotations in l.fast_flags) {
+		l.trivia.annotation_comments.ends = {}
+		l.fast_flags -= {.Has_Annotations}
+	}
+}
+
+@(private)
+_sync_annotation_fast_flag :: #force_inline proc "contextless" (l: ^Lexer) {
+	if intrinsics.unlikely(l.trivia.annotation_comments.ends != {}) {
+		l.fast_flags += {.Has_Annotations}
+	} else {
+		l.fast_flags -= {.Has_Annotations}
+	}
 }
 
 // High-performance ECMAScript / TypeScript lexer with Cache-Line-0 hot state, inlined fast paths,
@@ -129,14 +154,15 @@ init :: proc(
 		return .None
 	}
 
+	base_offset := sf.desc.base_offset if sf != nil else 0
 	l^ = Lexer{
 		sf          = sf,
 		bag         = bag,
 		allocator   = allocator,
 		opts        = opts,
-		fast_flags  = _compute_fast_flags(opts),
+		fast_flags  = _compute_fast_flags(opts, base_offset),
 		bytes       = transmute([]u8)sf.text if sf != nil else nil,
-		base_offset = sf.desc.base_offset if sf != nil else 0,
+		base_offset = base_offset,
 		pending     = PENDING_START_OF_FILE,
 	}
 
@@ -169,9 +195,10 @@ reset_for_sub_source :: proc "contextless" (
 ) {
 	l.sf = sf
 	l.opts.host_stops = host_stops
-	l.fast_flags = _compute_fast_flags(l.opts)
+	base_offset := sf.desc.base_offset if sf != nil else 0
+	l.fast_flags = _compute_fast_flags(l.opts, base_offset)
 	l.bytes = transmute([]u8)sf.text if sf != nil else nil
-	l.base_offset = sf.desc.base_offset if sf != nil else 0
+	l.base_offset = base_offset
 	l.pos = 0
 	l.token_start = 0
 	l.host_brace_depth = 0
@@ -244,12 +271,47 @@ first_token_without_hashbang :: proc(l: ^Lexer) -> Token {
 	return _finish_next_inner(l, kind, .Push)
 }
 
+// Ultra-compact inlined single-byte punctuator fast path for parser cursor advance.
+// Handles `( ) ; , : [ ] { } ~ @ >` (optionally preceded by 1 space) with zero function call
+// whenever `l.fast_flags == {}` (no collect_tokens, host_stops, skip_trivia, annotations, or base_offset).
+@(require_results)
+next_token_inline :: #force_inline proc(l: ^Lexer) -> Token #no_bounds_check {
+	if intrinsics.likely(l.fast_flags == {}) {
+		pos := l.pos
+		bytes := l.bytes
+		n := u32(len(bytes))
+		if intrinsics.likely(pos < n) {
+			raw := raw_data(bytes)
+			b := raw[pos]
+			if b == ' ' {
+				pos += 1
+				if intrinsics.unlikely(pos >= n) {
+					return next_token(l)
+				}
+				b = raw[pos]
+			}
+			if single := SINGLE_BYTE_TOKENS[b]; single != .Eof {
+				end := pos + 1
+				l.pos = end
+				tok := Token{
+					start = pos,
+					end   = end,
+					kind  = single,
+				}
+				l.trivia.previous_token = tok
+				return tok
+			}
+		}
+	}
+	return next_token(l)
+}
+
 // Lex the next token (hot path: Cache-Line-0 state, single-byte fast path, inline ASCII
 // ident/keyword/newline/JSX `<` paths with a single shared finish epilogue, and direct
 // TOKEN_HANDLERS fallback for operators/numbers/strings/rare bytes).
 @(require_results)
-next_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
-	trivia_clear_annotations(&l.trivia)
+next_token :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
+	_clear_annotations(l)
 
 	pos := l.pos
 	bytes := l.bytes
@@ -439,7 +501,7 @@ next_ident_name_token :: proc(l: ^Lexer) -> Token #no_bounds_check {
 	if intrinsics.unlikely(.Collect_Tokens in l.fast_flags) {
 		return next_token(l)
 	}
-	trivia_clear_annotations(&l.trivia)
+	_clear_annotations(l)
 
 	pos := l.pos
 	bytes := l.bytes
@@ -553,7 +615,7 @@ rewind :: proc(l: ^Lexer, cp: Lexer_Checkpoint) {
 	l.pos = cp.pos
 	l.host_brace_depth = cp.host_brace_depth
 	l.pending = cp.pending
-	if l.bag != nil {
+	if l.bag != nil && len(l.bag.items) > cp.diag_len {
 		diag.bag_rewind(l.bag, cp.diag_len)
 	}
 	if len(l.deferred_module_errors) > cp.deferred_module_errors_len {
@@ -569,6 +631,7 @@ rewind :: proc(l: ^Lexer, cp: Lexer_Checkpoint) {
 		resize(&l.escaped_templates, int(cp.escaped_templates_len))
 	}
 	trivia_rewind(&l.trivia, cp.trivia)
+	_sync_annotation_fast_flag(l)
 }
 
 // Resume lexing from cp while retaining already-collected trivia.
@@ -583,6 +646,7 @@ resume :: proc(l: ^Lexer, cp: Lexer_Checkpoint) {
 		resize(&l.escaped_templates, int(cp.escaped_templates_len))
 	}
 	trivia_resume(&l.trivia, cp.trivia)
+	_sync_annotation_fast_flag(l)
 }
 
 // Advance the lexer cursor directly to EOF (used by fail-fast fatal error unwinding).

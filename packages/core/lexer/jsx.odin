@@ -14,7 +14,7 @@ import "mimir:syntax"
 // Reports DIAG_P_JSX_UNEXPECTED_TEXT_CHAR on unescaped `>` or `}` in JSX text.
 @(require_results)
 next_jsx_child :: proc(l: ^Lexer) -> Token #no_bounds_check {
-	trivia_clear_annotations(&l.trivia)
+	_clear_annotations(l)
 	start := l.pos
 	bytes := l.bytes
 	n := u32(len(bytes))
@@ -74,7 +74,7 @@ next_jsx_child :: proc(l: ^Lexer) -> Token #no_bounds_check {
 // JSX string literal (no backslash escapes, raw newlines allowed); otherwise lexes a normal token.
 @(require_results)
 next_jsx_attribute_value :: proc(l: ^Lexer) -> Token #no_bounds_check {
-	trivia_clear_annotations(&l.trivia)
+	_clear_annotations(l)
 	pos := l.pos
 	bytes := l.bytes
 	n := u32(len(bytes))

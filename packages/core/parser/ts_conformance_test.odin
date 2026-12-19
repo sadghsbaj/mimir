@@ -19,24 +19,25 @@ import "mimir:syntax"
 
 @(private = "file")
 _ts_resolve_oxc_misc_dir :: proc(subdir: string) -> (string, bool) {
-	candidates := [2]string{
-		"references/oxc/tasks/coverage/misc",
-		"../../references/oxc/tasks/coverage/misc",
+	if env_root, has_env := os.lookup_env("MIMIR_OXC_ROOT", context.allocator); has_env {
+		defer delete(env_root, context.allocator)
+		p := strings.concatenate({env_root, "/tasks/coverage/misc/", subdir}, context.allocator)
+		if os.is_directory(p) {
+			return p, true
+		}
+		delete(p, context.allocator)
 	}
-	for base in candidates {
-		if os.is_directory(base) {
-			if subdir == "pass" {
-				if base == candidates[0] {
-					return "references/oxc/tasks/coverage/misc/pass", true
-				}
-				return "../../references/oxc/tasks/coverage/misc/pass", true
-			}
-			if subdir == "fail" {
-				if base == candidates[0] {
-					return "references/oxc/tasks/coverage/misc/fail", true
-				}
-				return "../../references/oxc/tasks/coverage/misc/fail", true
-			}
+	candidates := [2]string{
+		strings.concatenate({"references/oxc/tasks/coverage/misc/", subdir}, context.allocator),
+		strings.concatenate({"../../references/oxc/tasks/coverage/misc/", subdir}, context.allocator),
+	}
+	defer {
+		delete(candidates[0], context.allocator)
+		delete(candidates[1], context.allocator)
+	}
+	for c in candidates {
+		if os.is_directory(c) {
+			return strings.clone(c, context.allocator), true
 		}
 	}
 	return "", false
@@ -169,6 +170,7 @@ test_oxc_misc_pass_pure_ts :: proc(t: ^testing.T) {
 		log.info("Skipping test_oxc_misc_pass_pure_ts: references/oxc/tasks/coverage/misc/pass not present")
 		return
 	}
+	defer delete(pass_dir, context.allocator)
 
 	entries, dir_err := os.read_all_directory_by_path(pass_dir, context.allocator)
 	testing.expectf(t, dir_err == nil, "read_all_directory_by_path(%s) failed: %v", pass_dir, dir_err)
@@ -309,6 +311,7 @@ test_oxc_misc_fail_pure_ts_parser_errors :: proc(t: ^testing.T) {
 		log.info("Skipping test_oxc_misc_fail_pure_ts_parser_errors: references/oxc/tasks/coverage/misc/fail not present")
 		return
 	}
+	defer delete(fail_dir, context.allocator)
 
 	// All 185 pure TS parser-error fixtures from Oxc `misc/fail/`.
 	// Excludes only the 7 pure Phase 6 `mimir:semantic` checks:

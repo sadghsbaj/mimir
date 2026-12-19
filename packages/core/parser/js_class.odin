@@ -273,7 +273,7 @@ _parse_class_body :: proc(p: ^Parser, class_is_abstract: bool) -> ^ast.Class_Bod
 
 		elem, ok := _parse_class_element(p, class_is_abstract, &has_constructor)
 		if ok {
-			small_buf_push(&elements, elem, p.alloc)
+			small_buf_push(&elements, elem, p.a)
 		}
 
 		// Forward-progress guard inside class body.
@@ -836,7 +836,7 @@ _parse_static_block :: proc(p: ^Parser, start: u32) -> ^ast.Static_Block {
 		before_diag_len := len(p.bag.items) if p.bag != nil else 0
 
 		stmt := parse_statement_list_item(p, .Statement_List)
-		small_buf_push(&stmts, stmt, p.alloc)
+		small_buf_push(&stmts, stmt, p.a)
 
 		if cur_start(p) == before_start && cur_kind(p) == before_kind {
 			if has_fatal_error(p) || at(p, .R_Curly) || at(p, .Eof) || at(p, .Host_Stop) {
@@ -858,7 +858,7 @@ _parse_static_block :: proc(p: ^Parser, start: u32) -> ^ast.Static_Block {
 					}
 					bump_any(p)
 				}
-				small_buf_push(&stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p.alloc)
+				small_buf_push(&stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p.a)
 			} else {
 				unexpected(p)
 				break

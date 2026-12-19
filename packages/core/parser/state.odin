@@ -4,6 +4,7 @@ package parser
 
 import "base:intrinsics"
 import "core:mem"
+import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
 import sp "mimir:span"
@@ -41,9 +42,59 @@ Parenthesized_Target :: struct {
 	error_span: sp.Span,
 }
 
+// Arena-backed scratch stack for CoverParenthesizedExpressionAndArrowParameterList elements.
+// Uses 1-instruction `len = base` truncation (zero `runtime::_resize_dynamic_array` calls) and
+// cold direct `arena.alloc_slice` growth (zero `mem.Allocator` indirection).
+Cover_Scratch :: struct {
+	data: [^]Cover_Element,
+	len:  int,
+	cap:  int,
+}
+
+cover_scratch_push :: #force_inline proc(p: ^Parser, elem: Cover_Element) #no_bounds_check {
+	s := &p.state.cover_elements
+	n := s.len
+	if intrinsics.likely(n < s.cap) {
+		s.data[n] = elem
+		s.len = n + 1
+		return
+	}
+	_cover_scratch_push_grow(p, elem)
+}
+
+@(private = "file", cold)
+_cover_scratch_push_grow :: #force_no_inline proc(p: ^Parser, elem: Cover_Element) #no_bounds_check {
+	s := &p.state.cover_elements
+	new_cap := max(s.cap * 2, 16)
+	buf, err := arena.alloc_slice(p.a, Cover_Element, new_cap)
+	if err != nil {
+		handle_oom(p)
+		return
+	}
+	if s.len > 0 {
+		copy(buf[:s.len], s.data[:s.len])
+	}
+	buf[s.len] = elem
+	s.data = raw_data(buf)
+	s.cap = new_cap
+	s.len += 1
+}
+
+cover_scratch_truncate :: #force_inline proc "contextless" (s: ^Cover_Scratch, new_len: int) {
+	s.len = new_len
+}
+
+@(require_results)
+cover_scratch_slice :: #force_inline proc "contextless" (s: ^Cover_Scratch, lo, hi: int) -> []Cover_Element #no_bounds_check {
+	if lo >= hi || s.data == nil {
+		return nil
+	}
+	return s.data[lo:hi]
+}
+
 // Auxiliary parser state for cover grammar, trailing commas, TS lookahead caches, and deferred errors.
 Parser_State :: struct {
-	cover_elements:             [dynamic]Cover_Element,
+	cover_elements:             Cover_Scratch,
 	cover_depth:                u32,
 	mentions_await:             bool,
 	cover_parenthesized:        [dynamic]u32,
@@ -65,7 +116,6 @@ Parser_State :: struct {
 // Configure allocators lazily on all containers in s with zero initial allocations.
 state_init :: proc "contextless" (s: ^Parser_State, alloc: mem.Allocator) {
 	s^ = {}
-	s.cover_elements.allocator = alloc
 	s.cover_parenthesized.allocator = alloc
 	s.cover_initialized_name.allocator = alloc
 	s.trailing_commas.allocator = alloc
@@ -78,7 +128,7 @@ state_init :: proc "contextless" (s: ^Parser_State, alloc: mem.Allocator) {
 
 // Fast lightweight reset of an already-initialized Parser_State for Embedded_Session reuse.
 state_reset_reuse :: proc(s: ^Parser_State) {
-	if intrinsics.unlikely(len(s.cover_elements) > 0) { clear(&s.cover_elements) }
+	s.cover_elements.len = 0
 	if intrinsics.unlikely(len(s.cover_parenthesized) > 0) { clear(&s.cover_parenthesized) }
 	if intrinsics.unlikely(len(s.cover_initialized_name) > 0) { clear(&s.cover_initialized_name) }
 	if intrinsics.unlikely(len(s.trailing_commas) > 0) { clear(&s.trailing_commas) }

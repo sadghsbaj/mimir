@@ -3,96 +3,125 @@
 package parser
 
 import "base:intrinsics"
-import "core:mem"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
 import sp "mimir:span"
+import "mimir:str"
 import "mimir:syntax"
 
-// Stack-backed list buffer for common short AST lists (<= N items: zero intermediate arena growth
-// and zero stack zeroing of unused inline slots via `= ---` + `small_buf_init`; > N items spills
-// seamlessly into an arena-backed `[dynamic]T`).
+// Stack-backed list buffer for common short AST lists (<= N items: zero arena growth and zero
+// stack zeroing of unused inline slots via `= ---` + `small_buf_init`; > N items spills directly
+// into `arena.alloc_slice(a, T, new_cap)` with zero `mem.Allocator` indirection).
 Small_Buf :: struct($T: typeid, $N: int = 4) {
-	len:      int,
-	spilled:  bool,
-	overflow: [dynamic]T,
-	inline:   [N]T,
+	len:          int,
+	overflow_ptr: [^]T,
+	overflow_cap: int,
+	inline_buf:   [N]T,
 }
 
 small_buf_init :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) {
 	b.len = 0
-	b.spilled = false
+	b.overflow_ptr = nil
+	b.overflow_cap = 0
 }
 
-small_buf_push :: #force_inline proc(b: ^Small_Buf($T, $N), item: T, alloc: mem.Allocator) {
-	if intrinsics.likely(!b.spilled) {
-		if intrinsics.likely(b.len < N) {
-			b.inline[b.len] = item
-			b.len += 1
+small_buf_push :: #force_inline proc(b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
+	n := b.len
+	if intrinsics.likely(b.overflow_ptr == nil) {
+		if intrinsics.likely(n < N) {
+			b.inline_buf[n] = item
+			b.len = n + 1
 			return
 		}
-		_small_buf_spill(b, item, alloc)
+		_small_buf_spill(b, item, a)
 		return
 	}
-	_, _ = append(&b.overflow, item)
+	if intrinsics.likely(n < b.overflow_cap) {
+		b.overflow_ptr[n] = item
+		b.len = n + 1
+		return
+	}
+	_small_buf_grow(b, item, a)
 }
 
 @(private = "file", cold)
-_small_buf_spill :: proc(b: ^Small_Buf($T, $N), item: T, alloc: mem.Allocator) {
-	b.overflow, _ = make([dynamic]T, 0, max(N * 2, 8), alloc)
-	_, _ = append(&b.overflow, ..b.inline[:b.len])
-	_, _ = append(&b.overflow, item)
-	b.spilled = true
+_small_buf_spill :: #force_no_inline proc(b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
+	new_cap := max(N * 2, 8)
+	buf, err := arena.alloc_slice(a, T, new_cap)
+	if err != nil {
+		return
+	}
+	copy(buf[:b.len], b.inline_buf[:b.len])
+	buf[b.len] = item
+	b.overflow_ptr = raw_data(buf)
+	b.overflow_cap = new_cap
+	b.len += 1
+}
+
+@(private = "file", cold)
+_small_buf_grow :: #force_no_inline proc(b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
+	new_cap := max(b.overflow_cap * 2, 16)
+	buf, err := arena.alloc_slice(a, T, new_cap)
+	if err != nil {
+		return
+	}
+	copy(buf[:b.len], b.overflow_ptr[:b.len])
+	buf[b.len] = item
+	b.overflow_ptr = raw_data(buf)
+	b.overflow_cap = new_cap
+	b.len += 1
 }
 
 @(require_results)
 small_buf_len :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) -> int {
-	if intrinsics.unlikely(b.spilled) {
-		return len(b.overflow)
-	}
 	return b.len
 }
 
-small_buf_truncate :: proc(b: ^Small_Buf($T, $N), new_len: int) {
-	if b.spilled {
-		if len(b.overflow) > new_len {
-			resize(&b.overflow, new_len)
-		}
-		return
-	}
+small_buf_truncate :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N), new_len: int) {
 	if b.len > new_len {
 		b.len = new_len
 	}
 }
 
-small_buf_append_slice :: proc(b: ^Small_Buf($T, $N), items: []T, alloc: mem.Allocator) {
+small_buf_append_slice :: proc(b: ^Small_Buf($T, $N), items: []T, a: ^arena.Arena) {
 	for item in items {
-		small_buf_push(b, item, alloc)
+		small_buf_push(b, item, a)
 	}
 }
 
 @(require_results)
-small_buf_slice :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) -> []T {
-	if intrinsics.unlikely(b.spilled) {
-		return b.overflow[:]
+small_buf_slice :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) -> []T #no_bounds_check {
+	if intrinsics.unlikely(b.overflow_ptr != nil) {
+		return b.overflow_ptr[:b.len]
 	}
-	return b.inline[:b.len]
+	return b.inline_buf[:b.len]
 }
 
 @(require_results)
-small_buf_finish :: #force_inline proc(p: ^Parser, b: ^Small_Buf($T, $N)) -> []T {
-	if intrinsics.unlikely(b.spilled) {
-		if len(b.overflow) == 0 {
-			return nil
-		}
-		return b.overflow[:]
-	}
-	if b.len == 0 {
+small_buf_finish :: #force_inline proc(p: ^Parser, b: ^Small_Buf($T, $N)) -> []T #no_bounds_check {
+	n := b.len
+	if n == 0 {
 		return nil
 	}
-	return alloc_slice_from_buf(p, b.inline[:b.len])
+	if intrinsics.unlikely(b.overflow_ptr != nil) {
+		return b.overflow_ptr[:n]
+	}
+	if n == 1 {
+		out, err := arena.alloc_slice_1(p.a, b.inline_buf[0])
+		if intrinsics.unlikely(err != nil) {
+			handle_oom(p)
+			return nil
+		}
+		return out
+	}
+	out, err := arena.alloc_slice_clone_fast(p.a, b.inline_buf[:n])
+	if intrinsics.unlikely(err != nil) {
+		handle_oom(p)
+		return nil
+	}
+	return out
 }
 
 // Allocate the next dense parser Node_Id (Program is 0; all subsequent nodes are 1..node_count-1).
@@ -174,6 +203,362 @@ alloc_node :: #force_inline proc(p: ^Parser, val: $T, $KIND: ast.Ast_Kind) -> ^T
 	}
 	handle_oom(p)
 	return (^T)(&_OOM_ZERO_SINK[0])
+}
+
+// --- Direct in-place `alloc_uninit` constructors for top hot AST nodes ---
+// INVARIANT: Every single field (including padding) MUST be assigned explicitly so `arena.reset()`
+// dirty memory can never leak stale state across parses.
+
+@(require_results)
+alloc_ident_ref :: #force_inline proc(p: ^Parser, span: sp.Span, name: string) -> ^ast.Ident_Ref {
+	node, _ := arena.alloc_uninit(p.a, ast.Ident_Ref)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node.reference_id = syntax.REFERENCE_ID_NONE
+		node.name = name
+		p.present_kinds += {.Ident_Ref}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Ident_Ref)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_binding_ident :: #force_inline proc(p: ^Parser, span: sp.Span, name: string) -> ^ast.Binding_Ident {
+	node, _ := arena.alloc_uninit(p.a, ast.Binding_Ident)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node.symbol_id = syntax.SYMBOL_ID_NONE
+		node.name = name
+		p.present_kinds += {.Binding_Ident}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Binding_Ident)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_ident_name :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	flags: ast.Ident_Flags,
+	name: string,
+) -> ^ast.Ident_Name {
+	node, _ := arena.alloc_uninit(p.a, ast.Ident_Name)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node.flags = flags
+		node._pad = {}
+		node.name = name
+		p.present_kinds += {.Ident_Name}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Ident_Name)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_numeric_literal :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	base: ast.Numeric_Base,
+	flags: ast.Numeric_Lit_Flags,
+	value: f64,
+	raw: string,
+) -> ^ast.Numeric_Literal {
+	node, _ := arena.alloc_uninit(p.a, ast.Numeric_Literal)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node.base = base
+		node.flags = flags
+		node._pad = 0
+		node.value = value
+		node.raw = raw
+		p.present_kinds += {.Numeric_Literal}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Numeric_Literal)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_string_literal :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	flags: ast.String_Lit_Flags,
+	value: str.JS_String,
+	raw: string,
+) -> ^ast.String_Literal {
+	node, _ := arena.alloc_uninit(p.a, ast.String_Literal)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node.flags = flags
+		node._pad = {}
+		node.value = value
+		node.raw = raw
+		p.present_kinds += {.String_Literal}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.String_Literal)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_binary_expr :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	op: syntax.Binary_Op,
+	left, right: ast.Expr,
+) -> ^ast.Binary_Expr {
+	node, _ := arena.alloc_uninit(p.a, ast.Binary_Expr)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node.op = op
+		node._pad = {}
+		node.left = left
+		node.right = right
+		p.present_kinds += {.Binary_Expr}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Binary_Expr)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_static_member_expr :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	optional: bool,
+	object: ast.Expr,
+	property: ^ast.Ident_Name,
+) -> ^ast.Static_Member_Expr {
+	node, _ := arena.alloc_uninit(p.a, ast.Static_Member_Expr)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node.optional = optional
+		node._pad = {}
+		node.object = object
+		node.property = property
+		p.present_kinds += {.Static_Member_Expr}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Static_Member_Expr)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_call_expr :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	optional: bool,
+	pure: bool,
+	callee: ast.Expr,
+	type_arguments: ^ast.Ts_Type_Parameter_Instantiation,
+	arguments: []ast.Argument,
+) -> ^ast.Call_Expr {
+	node, _ := arena.alloc_uninit(p.a, ast.Call_Expr)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node.optional = optional
+		node.pure = pure
+		node._pad = 0
+		node.callee = callee
+		node.type_arguments = type_arguments
+		node.arguments = arguments
+		p.present_kinds += {.Call_Expr}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Call_Expr)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_expr_stmt :: #force_inline proc(p: ^Parser, span: sp.Span, expression: ast.Expr) -> ^ast.Expr_Stmt {
+	node, _ := arena.alloc_uninit(p.a, ast.Expr_Stmt)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node._pad = 0
+		node.expression = expression
+		p.present_kinds += {.Expr_Stmt}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Expr_Stmt)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_jsx_identifier :: #force_inline proc(p: ^Parser, span: sp.Span, name: string) -> ^ast.Jsx_Identifier {
+	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Identifier)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node._pad = 0
+		node.name = name
+		p.present_kinds += {.Jsx_Identifier}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Jsx_Identifier)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_jsx_text :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	contains_only_trivia_whitespaces: bool,
+	value: string,
+	raw: string,
+) -> ^ast.Jsx_Text {
+	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Text)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node.contains_only_trivia_whitespaces = contains_only_trivia_whitespaces
+		node._pad = {}
+		node.value = value
+		node.raw = raw
+		p.present_kinds += {.Jsx_Text}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Jsx_Text)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_jsx_attribute :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	name: ast.Jsx_Attribute_Name,
+	value: ast.Jsx_Attribute_Value,
+) -> ^ast.Jsx_Attribute {
+	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Attribute)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node._pad = 0
+		node.name = name
+		node.value = value
+		p.present_kinds += {.Jsx_Attribute}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Jsx_Attribute)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_jsx_opening_element :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	self_closing: bool,
+	name: ast.Jsx_Element_Name,
+	type_arguments: ^ast.Ts_Type_Parameter_Instantiation,
+	attributes: []ast.Jsx_Attribute_Item,
+) -> ^ast.Jsx_Opening_Element {
+	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Opening_Element)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node.self_closing = self_closing
+		node._pad = {}
+		node.name = name
+		node.type_arguments = type_arguments
+		node.attributes = attributes
+		p.present_kinds += {.Jsx_Opening_Element}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Jsx_Opening_Element)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_jsx_closing_element :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	name: ast.Jsx_Element_Name,
+) -> ^ast.Jsx_Closing_Element {
+	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Closing_Element)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node._pad = 0
+		node.name = name
+		p.present_kinds += {.Jsx_Closing_Element}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Jsx_Closing_Element)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_jsx_element :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	opening_element: ^ast.Jsx_Opening_Element,
+	closing_element: ^ast.Jsx_Closing_Element,
+	children: []ast.Jsx_Child,
+) -> ^ast.Jsx_Element {
+	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Element)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node._pad = 0
+		node.opening_element = opening_element
+		node.closing_element = closing_element
+		node.children = children
+		p.present_kinds += {.Jsx_Element}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Jsx_Element)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_ts_type_reference :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	type_name: ast.Ts_Type_Name,
+	type_arguments: ^ast.Ts_Type_Parameter_Instantiation,
+) -> ^ast.Ts_Type_Reference {
+	node, _ := arena.alloc_uninit(p.a, ast.Ts_Type_Reference)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node._pad = 0
+		node.type_name = type_name
+		node.type_arguments = type_arguments
+		p.present_kinds += {.Ts_Type_Reference}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Ts_Type_Reference)(&_OOM_ZERO_SINK[0])
+}
+
+@(require_results)
+alloc_ts_type_annotation :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	type_annotation: ast.Ts_Type,
+) -> ^ast.Ts_Type_Annotation {
+	node, _ := arena.alloc_uninit(p.a, ast.Ts_Type_Annotation)
+	if intrinsics.likely(node != nil) {
+		node.span = span
+		node.id = next_id(p)
+		node._pad = 0
+		node.type_annotation = type_annotation
+		p.present_kinds += {.Ts_Type_Annotation}
+		return node
+	}
+	handle_oom(p)
+	return (^ast.Ts_Type_Annotation)(&_OOM_ZERO_SINK[0])
 }
 
 // Clone a temporary slice/buffer into a single exact-sized slice in p.a (returns nil if empty or OOM).
@@ -265,7 +650,7 @@ to_ast_comments :: proc(p: ^Parser) -> []ast.Comment {
 // Peek any leading /*@__PURE__*/ comments attached to the current token without marking applied.
 @(require_results)
 peek_pure_comment :: #force_inline proc "contextless" (p: ^Parser) -> (start, end: u32, ok: bool) {
-	if intrinsics.unlikely(p.lex.trivia.annotation_comments.ends[0] != 0) {
+	if intrinsics.unlikely(.Has_Annotations in p.lex.fast_flags) && p.lex.trivia.annotation_comments.ends[0] != 0 {
 		return p.lex.trivia.annotation_comments.starts[0], p.lex.trivia.annotation_comments.ends[0], true
 	}
 	return 0, 0, false
@@ -274,7 +659,7 @@ peek_pure_comment :: #force_inline proc "contextless" (p: ^Parser) -> (start, en
 // Peek any leading /*@__NO_SIDE_EFFECTS__*/ comments attached to the current token without marking applied.
 @(require_results)
 peek_no_side_effects_comment :: #force_inline proc "contextless" (p: ^Parser) -> (start, end: u32, ok: bool) {
-	if intrinsics.unlikely(p.lex.trivia.annotation_comments.ends[1] != 0) {
+	if intrinsics.unlikely(.Has_Annotations in p.lex.fast_flags) && p.lex.trivia.annotation_comments.ends[1] != 0 {
 		return p.lex.trivia.annotation_comments.starts[1], p.lex.trivia.annotation_comments.ends[1], true
 	}
 	return 0, 0, false
@@ -283,7 +668,7 @@ peek_no_side_effects_comment :: #force_inline proc "contextless" (p: ^Parser) ->
 // Consume and mark any leading /*@__PURE__*/ comments attached to the current call/new expression.
 @(require_results)
 take_pure_comment :: #force_inline proc "contextless" (p: ^Parser) -> bool {
-	if intrinsics.unlikely(p.lex.trivia.annotation_comments.ends[0] != 0) {
+	if intrinsics.unlikely(.Has_Annotations in p.lex.fast_flags) && p.lex.trivia.annotation_comments.ends[0] != 0 {
 		return _take_pure_comment_cold(p)
 	}
 	return false
@@ -302,7 +687,7 @@ _take_pure_comment_cold :: proc "contextless" (p: ^Parser) -> bool {
 // Consume and mark any leading /*@__NO_SIDE_EFFECTS__*/ comments attached to a function/arrow declaration.
 @(require_results)
 take_no_side_effects_comment :: #force_inline proc "contextless" (p: ^Parser) -> bool {
-	if intrinsics.unlikely(p.lex.trivia.annotation_comments.ends[1] != 0) {
+	if intrinsics.unlikely(.Has_Annotations in p.lex.fast_flags) && p.lex.trivia.annotation_comments.ends[1] != 0 {
 		return _take_no_side_effects_comment_cold(p)
 	}
 	return false

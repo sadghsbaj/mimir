@@ -232,7 +232,7 @@ _parse_remaining_top_level_statements :: proc(p: ^Parser, stmts: ^Small_Buf(ast.
 				check_ambient_statement(p, stmt)
 			}
 		}
-		small_buf_push(stmts, stmt, p.alloc)
+		small_buf_push(stmts, stmt, p.a)
 
 		if check_no_progress(p, before_start, before_kind, before_diag_len, false, stmts) {
 			break
@@ -271,8 +271,8 @@ _snapshot_first_parse :: proc(
 		snap.stmts_tail, _ = arena.alloc_slice_clone(p.a, stmt_slice[cp.stmt_index:])
 	}
 
-	if p.bag != nil && cp.parser_cp.diag_len < len(p.bag.items) {
-		snap.diag_tail, _ = arena.alloc_slice_clone(p.a, p.bag.items[cp.parser_cp.diag_len:])
+	if p.bag != nil && cp.parser_cp.lex_cp.diag_len < len(p.bag.items) {
+		snap.diag_tail, _ = arena.alloc_slice_clone(p.a, p.bag.items[cp.parser_cp.lex_cp.diag_len:])
 	}
 
 	lex_cp := cp.parser_cp.lex_cp
@@ -426,7 +426,7 @@ _restore_first_parse :: proc(
 	_rewind_to_statement(p, cp, stmts)
 	set_await_context(p, false)
 
-	small_buf_append_slice(stmts, snap.stmts_tail, p.alloc)
+	small_buf_append_slice(stmts, snap.stmts_tail, p.a)
 
 	if p.bag != nil && len(snap.diag_tail) > 0 {
 		for d in snap.diag_tail {
@@ -530,7 +530,7 @@ _has_errors_since :: proc "contextless" (p: ^Parser, cp: Statement_Checkpoint) -
 	if p.fatal_error_set {
 		return true
 	}
-	if p.bag != nil && len(p.bag.items) > cp.parser_cp.diag_len {
+	if p.bag != nil && len(p.bag.items) > cp.parser_cp.lex_cp.diag_len {
 		return true
 	}
 	start := cp.parser_cp.cur_tok.start

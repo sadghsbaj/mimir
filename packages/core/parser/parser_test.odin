@@ -1515,3 +1515,146 @@ test_parser_host_primary_expr_hook :: proc(t: ^testing.T) {
 		)
 	}
 }
+
+@(test)
+test_multi_iteration_arena_reset_dirty_memory_reuse :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// Exercises all alloc_uninit hot AST nodes, Small_Buf inline + spill, Cover_Scratch,
+	// zero-checkpoint TSX/cover paths, leaf expression/type fast-exits, and pure annotations.
+	src := `
+const x: string = "hello";
+const n: number = 42;
+const ref: MyType = x;
+const sum = (n) + (n + 1);
+const mem = obj.default;
+const call0 = fn(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+const pureCall = /*@__PURE__*/ fn(x);
+const arr0 = x => x;
+const arr1 = (a) => a;
+const arr2 = (a: string) => a;
+const arr3 = (a?: number) => a;
+const arr4 = (a, b: boolean) => a;
+const arr5 = <T,>(v: T): T => v;
+const el0 = <div />;
+const el1 = <div className="a" type="button" disabled data-id="1" role="main" tabIndex={0}><span>hi</span><div></div></div>;
+const el2 = <div extends />;
+const el3 = <this>ok</this>;
+obj.default;
+`
+	desc, desc_ok := source.descriptor_from_path("reuse.tsx")
+	testing.expect(t, desc_ok, "expected valid tsx descriptor")
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "reuse.tsx", src, desc)
+	testing.expect_value(t, sf_err, nil)
+	defer source.destroy(&sf)
+
+	for iter in 0 ..< 8 {
+		// Deliberately poison the arena backing pages with 0xAA before resetting so every
+		// subsequent `arena.alloc_uninit` receives non-zero dirty memory.
+		if dirty, err := arena.alloc_slice(&a, u8, 64 * 1024); err == nil {
+			for i in 0 ..< len(dirty) {
+				dirty[i] = 0xAA
+			}
+		}
+		arena.reset(&a)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), nil)
+
+		res := parse(&a, &sf, &bag)
+		testing.expectf(t, !res.has_errors && !res.has_fatal_error && res.program != nil, "iter %d failed with %d errors", iter, len(bag.items))
+		if res.program == nil {
+			continue
+		}
+		testing.expect_value(t, len(res.program.body), 18)
+
+		// Verify Binding_Ident, String_Literal, Ts_Type_Annotation on `const x: string = "hello";`
+		vd0 := res.program.body[0].(^ast.Variable_Declaration)
+		bi0 := vd0.declarations[0].binding.(^ast.Binding_Ident)
+		testing.expect_value(t, bi0.symbol_id, syntax.SYMBOL_ID_NONE)
+		testing.expect_value(t, bi0.name, "x")
+		sl0 := vd0.declarations[0].init.(^ast.String_Literal)
+		testing.expect_value(t, sl0.flags, ast.String_Lit_Flags{})
+		testing.expect_value(t, string(sl0.value), "hello")
+
+		// Verify Numeric_Literal on `const n: number = 42;`
+		vd1 := res.program.body[1].(^ast.Variable_Declaration)
+		nl1 := vd1.declarations[0].init.(^ast.Numeric_Literal)
+		testing.expect_value(t, nl1.base, ast.Numeric_Base.Decimal)
+		testing.expect_value(t, nl1.flags, ast.Numeric_Lit_Flags{})
+		testing.expect_value(t, nl1.value, f64(42))
+
+		// Verify Ts_Type_Reference + Ident_Ref on `const ref: MyType = x;`
+		vd2 := res.program.body[2].(^ast.Variable_Declaration)
+		tref := vd2.declarations[0].type_annotation.type_annotation.(^ast.Ts_Type_Reference)
+		testing.expect(t, tref.type_arguments == nil, "type_arguments must be nil (not dirty)")
+		tref_id := tref.type_name.(^ast.Ident_Ref)
+		testing.expect_value(t, tref_id.reference_id, syntax.REFERENCE_ID_NONE)
+		testing.expect_value(t, tref_id.name, "MyType")
+		init_id := vd2.declarations[0].init.(^ast.Ident_Ref)
+		testing.expect_value(t, init_id.reference_id, syntax.REFERENCE_ID_NONE)
+		testing.expect_value(t, init_id.name, "x")
+
+		// Verify Binary_Expr on `const sum = (n) + (n + 1);`
+		vd3 := res.program.body[3].(^ast.Variable_Declaration)
+		bin := vd3.declarations[0].init.(^ast.Binary_Expr)
+		testing.expect_value(t, bin.op, syntax.Binary_Op.Addition)
+
+		// Verify Static_Member_Expr + Ident_Name on `const mem = obj.default;`
+		vd4 := res.program.body[4].(^ast.Variable_Declaration)
+		sme := vd4.declarations[0].init.(^ast.Static_Member_Expr)
+		testing.expect_value(t, sme.optional, false)
+		testing.expect_value(t, sme.property.flags, ast.Ident_Flags{})
+		testing.expect_value(t, sme.property.name, "default")
+
+		// Verify Call_Expr + Small_Buf spill (10 args) on `const call0 = fn(1..10);`
+		vd5 := res.program.body[5].(^ast.Variable_Declaration)
+		call0 := vd5.declarations[0].init.(^ast.Call_Expr)
+		testing.expect_value(t, call0.optional, false)
+		testing.expect_value(t, call0.pure, false)
+		testing.expect(t, call0.type_arguments == nil, "call0.type_arguments must be nil")
+		testing.expect_value(t, len(call0.arguments), 10)
+
+		// Verify /*@__PURE__*/ annotation on `const pureCall = /*@__PURE__*/ fn(x);`
+		vd6 := res.program.body[6].(^ast.Variable_Declaration)
+		pure_call := vd6.declarations[0].init.(^ast.Call_Expr)
+		testing.expect_value(t, pure_call.pure, true)
+
+		// Verify Jsx_Element (self-closing, 0 attrs) on `const el0 = <div />;`
+		vd13 := res.program.body[13].(^ast.Variable_Declaration)
+		el0 := vd13.declarations[0].init.(^ast.Jsx_Element)
+		testing.expect_value(t, el0.opening_element.self_closing, true)
+		testing.expect(t, el0.opening_element.type_arguments == nil, "el0 type_arguments must be nil")
+		testing.expect_value(t, len(el0.opening_element.attributes), 0)
+		testing.expect(t, el0.closing_element == nil, "el0 closing_element must be nil")
+		testing.expect_value(t, len(el0.children), 0)
+
+		// Verify Jsx_Element (6 attrs -> Small_Buf spill, Jsx_Attribute with/without value, Jsx_Text, empty child element)
+		vd14 := res.program.body[14].(^ast.Variable_Declaration)
+		el1 := vd14.declarations[0].init.(^ast.Jsx_Element)
+		testing.expect_value(t, el1.opening_element.self_closing, false)
+		testing.expect_value(t, len(el1.opening_element.attributes), 6)
+		testing.expect(t, el1.closing_element != nil, "el1 closing_element must be non-nil")
+		disabled_attr := el1.opening_element.attributes[2].(^ast.Jsx_Attribute)
+		testing.expect(t, disabled_attr.value == nil, "boolean shorthand attr value must be nil")
+		span_el := el1.children[0].(^ast.Jsx_Element)
+		hi_txt := span_el.children[0].(^ast.Jsx_Text)
+		testing.expect_value(t, hi_txt.contains_only_trivia_whitespaces, false)
+		testing.expect_value(t, hi_txt.value, "hi")
+		empty_div := el1.children[1].(^ast.Jsx_Element)
+		testing.expect_value(t, len(empty_div.children), 0)
+
+		// Verify `<this>ok</this>` matches This_Expr on both opening and closing tags
+		vd16 := res.program.body[16].(^ast.Variable_Declaration)
+		el3 := vd16.declarations[0].init.(^ast.Jsx_Element)
+		_, open_is_this := el3.opening_element.name.(^ast.This_Expr)
+		_, close_is_this := el3.closing_element.name.(^ast.This_Expr)
+		testing.expect(t, open_is_this && close_is_this, "expected This_Expr on both <this> and </this>")
+
+		// Verify Expr_Stmt at body[17]
+		es := res.program.body[17].(^ast.Expr_Stmt)
+		testing.expect(t, es != nil && es.expression != nil, "expected Expr_Stmt")
+	}
+}

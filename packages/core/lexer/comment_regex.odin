@@ -188,6 +188,9 @@ _skip_single_line_comment :: proc(l: ^Lexer, kind: Comment_Kind) -> Token_Kind #
 			string(bytes),
 			&l.pending,
 		)
+		if intrinsics.unlikely(l.trivia.annotation_comments.ends != {}) {
+			l.fast_flags += {.Has_Annotations}
+		}
 		return .Skip
 	}
 
@@ -202,6 +205,9 @@ _skip_single_line_comment :: proc(l: ^Lexer, kind: Comment_Kind) -> Token_Kind #
 		string(bytes),
 		&l.pending,
 	)
+	if intrinsics.unlikely(l.trivia.annotation_comments.ends != {}) {
+		l.fast_flags += {.Has_Annotations}
+	}
 	if end_break_len == 3 {
 		trivia_add_irregular_whitespace(
 			&l.trivia,
@@ -401,6 +407,9 @@ _skip_block_comment :: proc(l: ^Lexer) -> Token_Kind #no_bounds_check {
 		string(bytes),
 		&l.pending,
 	)
+	if intrinsics.unlikely(l.trivia.annotation_comments.ends != {}) {
+		l.fast_flags += {.Has_Annotations}
+	}
 	return .Skip
 }
 

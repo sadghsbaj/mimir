@@ -130,9 +130,9 @@ speculative_type_arguments_can_close :: proc(p: ^Parser) -> bool {
 
 	angles: Small_Buf(u32, 32) = ---
 	small_buf_init(&angles)
-	small_buf_push(&angles, start, p.alloc)
+	small_buf_push(&angles, start, p.a)
 	if cur_kind(p) == .Shift_Left || cur_kind(p) == .Shift_Left_Eq {
-		small_buf_push(&angles, start + 1, p.alloc)
+		small_buf_push(&angles, start + 1, p.a)
 	}
 
 	groups: Small_Buf(_Lookahead_Group, 16) = ---
@@ -164,9 +164,9 @@ speculative_type_arguments_can_close :: proc(p: ^Parser) -> bool {
 				can_close = true
 				break
 			}
-			small_buf_push(&angles, tok.start, p.alloc)
+			small_buf_push(&angles, tok.start, p.a)
 			if tok.kind == .Shift_Left || tok.kind == .Shift_Left_Eq {
-				small_buf_push(&angles, tok.start + 1, p.alloc)
+				small_buf_push(&angles, tok.start + 1, p.a)
 			}
 			continue
 
@@ -174,7 +174,7 @@ speculative_type_arguments_can_close :: proc(p: ^Parser) -> bool {
 			small_buf_push(&groups, _Lookahead_Group{
 				opening     = tok.kind,
 				first_angle = _sb_len(&angles),
-			}, p.alloc)
+			}, p.a)
 			continue
 
 		case .R_Paren, .R_Brack, .R_Curly:
@@ -393,7 +393,7 @@ _parse_type_arguments_in_expression_worker :: proc(
 	_ = expect(p, .R_Angle)
 
 	failed := has_fatal_error(p)
-	if !failed && p.opts.recovery_mode == .Sync_Statements && p.bag != nil && len(p.bag.items) > cp.diag_len {
+	if !failed && p.opts.recovery_mode == .Sync_Statements && p.bag != nil && len(p.bag.items) > cp.lex_cp.diag_len {
 		failed = true
 	}
 	if failed || !can_follow_type_arguments_in_expr(p) {
@@ -408,30 +408,28 @@ _parse_type_arguments_in_expression_worker :: proc(
 
 @(private = "file", require_results)
 _sb_len :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) -> int {
-	return len(b.overflow) if b.spilled else b.len
+	return b.len
 }
 
 @(private = "file", require_results)
-_sb_pop :: #force_inline proc(b: ^Small_Buf($T, $N)) -> T {
-	if b.spilled {
-		v := b.overflow[len(b.overflow) - 1]
-		pop(&b.overflow)
-		return v
-	}
+_sb_pop :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) -> T #no_bounds_check {
 	b.len -= 1
-	return b.inline[b.len]
+	if b.overflow_ptr != nil {
+		return b.overflow_ptr[b.len]
+	}
+	return b.inline_buf[b.len]
 }
 
 @(private = "file", require_results)
-_sb_last_first_angle :: #force_inline proc "contextless" (b: ^Small_Buf(_Lookahead_Group, $N)) -> int {
-	n := _sb_len(b)
+_sb_last_first_angle :: #force_inline proc "contextless" (b: ^Small_Buf(_Lookahead_Group, $N)) -> int #no_bounds_check {
+	n := b.len
 	if n == 0 {
 		return 0
 	}
-	if b.spilled {
-		return b.overflow[n - 1].first_angle
+	if b.overflow_ptr != nil {
+		return b.overflow_ptr[n - 1].first_angle
 	}
-	return b.inline[n - 1].first_angle
+	return b.inline_buf[n - 1].first_angle
 }
 
 @(private = "file")
@@ -440,15 +438,9 @@ _drain_angles_into_unclosed :: proc(
 	from_idx: int,
 	unclosed: ^map[u32]struct{},
 ) {
-	if b.spilled {
-		for i in from_idx ..< len(b.overflow) {
-			unclosed[b.overflow[i]] = {}
-		}
-		resize(&b.overflow, from_idx)
-		return
-	}
-	for i in from_idx ..< b.len {
-		unclosed[b.inline[i]] = {}
+	s := small_buf_slice(b)
+	for i in from_idx ..< len(s) {
+		unclosed[s[i]] = {}
 	}
 	b.len = from_idx
 }
