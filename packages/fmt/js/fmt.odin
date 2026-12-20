@@ -27,6 +27,7 @@ format_js :: proc(
 	diags: ^diag.Diag_Bag = nil,
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		_emit_fmt_error(
@@ -42,23 +43,39 @@ format_js :: proc(
 
 	norm_opts := ir.normalize_format_options(opts)
 
-	scratch: arena.Arena
-	if init_err := arena.init(&scratch, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 8 * mem.Megabyte,
-		commit_size  = 64 * mem.Kilobyte,
-	}); init_err != nil {
-		_emit_fmt_error(
-			diags,
-			source_id,
-			sp.SPAN_EMPTY,
-			ir.DIAG_F_OOM,
-			"fmt.js.oom",
-			"failed to initialize formatter scratch arena",
-		)
-		return ir.Format_Result{ok = false}
+	local_scratch: arena.Arena
+	active_scratch: ^arena.Arena
+	tmp: arena.Temp
+	use_ext_scratch := scratch_arena != nil &&
+		scratch_arena != out_arena &&
+		(diags == nil || diags.allocator.data != rawptr(scratch_arena)) &&
+		(out_arena != nil || alloc.data != rawptr(scratch_arena))
+	if use_ext_scratch {
+		active_scratch = scratch_arena
+		tmp = arena.temp_begin(active_scratch)
+	} else {
+		if init_err := arena.init(&local_scratch, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = 8 * mem.Megabyte,
+			commit_size  = 64 * mem.Kilobyte,
+		}); init_err != nil {
+			_emit_fmt_error(
+				diags,
+				source_id,
+				sp.SPAN_EMPTY,
+				ir.DIAG_F_OOM,
+				"fmt.js.oom",
+				"failed to initialize formatter scratch arena",
+			)
+			return ir.Format_Result{ok = false}
+		}
+		active_scratch = &local_scratch
 	}
-	defer arena.destroy(&scratch)
+	defer if use_ext_scratch {
+		arena.temp_end(tmp)
+	} else {
+		arena.destroy(&local_scratch)
+	}
 
 	sf, sf_err := source.from_string(source_id, _virtual_path_for_desc(desc), src, desc)
 	if sf_err != nil {
@@ -77,7 +94,7 @@ format_js :: proc(
 	}
 
 	parse_bag: diag.Diag_Bag
-	if bag_err := diag.bag_init(&parse_bag, {}, arena.allocator(&scratch)); bag_err != .None {
+	if bag_err := diag.bag_init(&parse_bag, {}, arena.allocator(active_scratch)); bag_err != .None {
 		_emit_fmt_error(
 			diags,
 			source_id,
@@ -95,7 +112,7 @@ format_js :: proc(
 		skip_module_record = true,
 	}
 
-	parse_res := parser.parse(&scratch, &sf, &parse_bag, parse_opts)
+	parse_res := parser.parse(active_scratch, &sf, &parse_bag, parse_opts)
 	if parse_res.has_errors ||
 		parse_res.has_fatal_error ||
 		parse_res.program == nil ||
@@ -114,7 +131,7 @@ format_js :: proc(
 
 	emitted_comments: []bool
 	if comments_in > 0 {
-		ec, ec_err := arena.alloc_slice(&scratch, bool, int(comments_in))
+		ec, ec_err := arena.alloc_slice(active_scratch, bool, int(comments_in))
 		if ec_err != nil {
 			_emit_fmt_error(
 				diags,
@@ -137,14 +154,14 @@ format_js :: proc(
 		comments         = prog.comments,
 		comment_table    = &prog.comment_table,
 		emitted_comments = emitted_comments,
-		scratch          = &scratch,
+		scratch          = active_scratch,
 		is_ts              = source.descriptor_is_ts(desc),
 		is_jsx             = source.descriptor_is_jsx(desc),
 		comment_emit_limit = max(u32),
 	}
 
 	est_cap := max(ir.DOC_DEFAULT_CAP, u32(min(len(src) + 64, 131072)))
-	if !ir.doc_builder_init(&f.b, &scratch, est_cap) {
+	if !ir.doc_builder_init(&f.b, active_scratch, est_cap) {
 		_emit_fmt_error(
 			diags,
 			source_id,
@@ -205,8 +222,7 @@ format_js :: proc(
 		}
 	}
 
-	print_scratch_alloc := alloc if alloc.procedure != nil else arena.allocator(&scratch)
-	output, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, print_scratch_alloc)
+	output, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, alloc, active_scratch)
 	if !print_ok {
 		_emit_fmt_error(
 			diags,
@@ -241,6 +257,7 @@ format_js_expr :: proc(
 	opts: ir.Format_Options = ir.DEFAULT_FORMAT_OPTIONS,
 	out_arena: ^arena.Arena = nil,
 	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> (
 	formatted: string,
 	ok: bool,
@@ -256,30 +273,45 @@ format_js_expr :: proc(
 
 	norm_opts := ir.normalize_format_options(opts)
 
-	scratch: arena.Arena
-	if init_err := arena.init(&scratch, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 2 * mem.Megabyte,
-		commit_size  = 64 * mem.Kilobyte,
-	}); init_err != nil {
-		return "", false
+	local_scratch: arena.Arena
+	active_scratch: ^arena.Arena
+	tmp: arena.Temp
+	use_ext_scratch := scratch_arena != nil &&
+		scratch_arena != out_arena &&
+		(out_arena != nil || alloc.data != rawptr(scratch_arena))
+	if use_ext_scratch {
+		active_scratch = scratch_arena
+		tmp = arena.temp_begin(active_scratch)
+	} else {
+		if init_err := arena.init(&local_scratch, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = 2 * mem.Megabyte,
+			commit_size  = 64 * mem.Kilobyte,
+		}); init_err != nil {
+			return "", false
+		}
+		active_scratch = &local_scratch
 	}
-	defer arena.destroy(&scratch)
+	defer if use_ext_scratch {
+		arena.temp_end(tmp)
+	} else {
+		arena.destroy(&local_scratch)
+	}
 
 	parse_bag: diag.Diag_Bag
-	if bag_err := diag.bag_init(&parse_bag, {}, arena.allocator(&scratch)); bag_err != .None {
+	if bag_err := diag.bag_init(&parse_bag, {}, arena.allocator(active_scratch)); bag_err != .None {
 		return "", false
 	}
 
 	f: Formatter
 	f.opts = norm_opts
-	f.scratch = &scratch
+	f.scratch = active_scratch
 	f.is_ts = source.descriptor_is_ts(desc)
 	f.is_jsx = source.descriptor_is_jsx(desc)
 	f.comment_emit_limit = max(u32)
 
 	est_cap := max(ir.DOC_DEFAULT_CAP, u32(min(len(src) + 64, 32768)))
-	if !ir.doc_builder_init(&f.b, &scratch, est_cap) {
+	if !ir.doc_builder_init(&f.b, active_scratch, est_cap) {
 		return "", false
 	}
 
@@ -289,7 +321,7 @@ format_js_expr :: proc(
 	if has_comment_marker {
 		// Wrap in `(\n<src>\n)` so full program comment attachment runs cleanly.
 		wrapped_len := len(src) + 4
-		buf, b_err := arena.alloc_slice(&scratch, u8, wrapped_len)
+		buf, b_err := arena.alloc_slice(active_scratch, u8, wrapped_len)
 		if b_err != nil {
 			return "", false
 		}
@@ -304,7 +336,7 @@ format_js_expr :: proc(
 		if sf_err != nil {
 			return "", false
 		}
-		parse_res := parser.parse(&scratch, &sf, &parse_bag, parser.Parse_Options{
+		parse_res := parser.parse(active_scratch, &sf, &parse_bag, parser.Parse_Options{
 			omit_parens        = false,
 			attach_comments    = true,
 			skip_module_record = true,
@@ -328,7 +360,7 @@ format_js_expr :: proc(
 		prog := parse_res.program
 		comments_in = u32(len(prog.comments))
 		if comments_in > 0 {
-			ec, ec_err := arena.alloc_slice(&scratch, bool, int(comments_in))
+			ec, ec_err := arena.alloc_slice(active_scratch, bool, int(comments_in))
 			if ec_err != nil {
 				return "", false
 			}
@@ -350,7 +382,7 @@ format_js_expr :: proc(
 		if sf_err != nil {
 			return "", false
 		}
-		expr_res := parser.parse_expression(&scratch, &sf, &parse_bag, parser.Parse_Options{
+		expr_res := parser.parse_expression(active_scratch, &sf, &parse_bag, parser.Parse_Options{
 			omit_parens        = false,
 			skip_module_record = true,
 		})
@@ -369,8 +401,7 @@ format_js_expr :: proc(
 		return "", false
 	}
 
-	print_scratch_alloc := alloc if alloc.procedure != nil else arena.allocator(&scratch)
-	raw_out, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, print_scratch_alloc)
+	raw_out, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, alloc, active_scratch)
 	if !print_ok {
 		return "", false
 	}

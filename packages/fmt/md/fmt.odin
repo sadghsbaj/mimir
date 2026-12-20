@@ -58,6 +58,7 @@ format_md :: proc(
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
 	batch_embedded: bool = false,
+	scratch_arena: ^arena.Arena = nil,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		_push_fmt_diag(
@@ -74,23 +75,39 @@ format_md :: proc(
 	eff_source_id := source_id if source_id != sp.SOURCE_ID_NONE else sp.SOURCE_ID_FIRST
 	eff_opts := ir.normalize_format_options(opts)
 
-	work_arena: arena.Arena
-	if a_err := arena.init(&work_arena, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = max(uint(len(src)) * 8, WORK_ARENA_RESERVE),
-		commit_size  = WORK_ARENA_COMMIT,
-	}); a_err != nil {
-		_push_fmt_diag(
-			diags,
-			eff_source_id,
-			sp.SPAN_EMPTY,
-			ir.DIAG_F_OOM,
-			"fmt.md.oom",
-			"failed to initialize Markdown formatter arena",
-		)
-		return ir.Format_Result{ok = false}
+	local_work: arena.Arena
+	active_work: ^arena.Arena
+	tmp: arena.Temp
+	use_ext_scratch := scratch_arena != nil &&
+		scratch_arena != out_arena &&
+		(diags == nil || diags.allocator.data != rawptr(scratch_arena)) &&
+		(out_arena != nil || alloc.data != rawptr(scratch_arena))
+	if use_ext_scratch {
+		active_work = scratch_arena
+		tmp = arena.temp_begin(active_work)
+	} else {
+		if a_err := arena.init(&local_work, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = max(uint(len(src)) * 8, WORK_ARENA_RESERVE),
+			commit_size  = WORK_ARENA_COMMIT,
+		}); a_err != nil {
+			_push_fmt_diag(
+				diags,
+				eff_source_id,
+				sp.SPAN_EMPTY,
+				ir.DIAG_F_OOM,
+				"fmt.md.oom",
+				"failed to initialize Markdown formatter arena",
+			)
+			return ir.Format_Result{ok = false}
+		}
+		active_work = &local_work
 	}
-	defer arena.destroy(&work_arena)
+	defer if use_ext_scratch {
+		arena.temp_end(tmp)
+	} else {
+		arena.destroy(&local_work)
+	}
 
 	sf, sf_err := source.from_string(eff_source_id, "<md>", src, {})
 	if sf_err != nil {
@@ -111,7 +128,7 @@ format_md :: proc(
 	parse_bag: diag.Diag_Bag
 	parse_bag_ptr: ^diag.Diag_Bag = nil
 	if diags != nil {
-		if b_err := diag.bag_init(&parse_bag, {}, arena.allocator(&work_arena)); b_err != .None {
+		if b_err := diag.bag_init(&parse_bag, {}, arena.allocator(active_work)); b_err != .None {
 			_push_fmt_diag(
 				diags,
 				eff_source_id,
@@ -125,7 +142,7 @@ format_md :: proc(
 		parse_bag_ptr = &parse_bag
 	}
 
-	parse_res := md.parse(&work_arena, &sf, parse_bag_ptr, md.MD_OPTIONS_DOCS)
+	parse_res := md.parse(active_work, &sf, parse_bag_ptr, md.MD_OPTIONS_DOCS)
 	if parse_res.oom_hit {
 		if diags != nil && parse_bag_ptr != nil {
 			_ = diag.bag_merge_cloned(diags, parse_bag_ptr)
@@ -165,12 +182,12 @@ format_md :: proc(
 	f.doc = doc
 	f.opts = eff_opts
 	f.embedded = embedded
-	f.work_arena = &work_arena
+	f.work_arena = active_work
 	f.w.at_line_start = true
-	f.w.buf.a = &work_arena
+	f.w.buf.a = active_work
 
 	init_cap := max(len(src) + len(src) / 4 + 64, 256)
-	if !_buf_init(&f.w.buf, &work_arena, init_cap) {
+	if !_buf_init(&f.w.buf, active_work, init_cap) {
 		_push_fmt_diag(
 			diags,
 			eff_source_id,

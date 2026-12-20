@@ -50,6 +50,7 @@ _FORMATTABLE_KINDS :: bit_set[workspace.File_Kind; u32]{
 @(private = "file")
 _Embedded_Ctx :: struct {
 	root:        ^_Embedded_Ctx,
+	out_arena:   ^arena.Arena,
 	depth:       int,
 	alloc:       mem.Allocator,
 	scratch:     arena.Arena,
@@ -138,6 +139,8 @@ apply_config_overrides :: proc "contextless" (
 // Allocation contract:
 // - If `out_arena != nil`, `res.output` is allocated in `out_arena`.
 // - If `out_arena == nil`, `res.output` is allocated on `alloc` (caller owns it).
+// - If `scratch_arena != nil` and distinct from `out_arena` / `diags`, intermediate AST and Doc-IR
+//   allocations reuse `scratch_arena` inside a `temp_begin`/`temp_end` rollback scope.
 // - Returns `{ok = false}` and pushes `ir.DIAG_F_UNSUPPORTED_DIALECT` when `kind == .Unknown`.
 @(require_results)
 format_source :: proc(
@@ -148,6 +151,7 @@ format_source :: proc(
 	diags: ^diag.Diag_Bag = nil,
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> ir.Format_Result {
 	emb_ctx := _Embedded_Ctx{
 		depth = 0,
@@ -161,7 +165,7 @@ format_source :: proc(
 		proc_     = _embedded_dispatch,
 		user_data = &emb_ctx,
 	}
-	return _format_source_internal(src, kind, opts, hook, out_arena, diags, source_id, alloc)
+	return _format_source_internal(src, kind, opts, hook, out_arena, diags, source_id, alloc, scratch_arena)
 }
 
 // Classifies `path` via `workspace.classify_path` and dispatches to `format_source`.
@@ -174,9 +178,10 @@ format_path :: proc(
 	diags: ^diag.Diag_Bag = nil,
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> ir.Format_Result {
 	kind := workspace.classify_path(path)
-	return format_source(src, kind, opts, out_arena, diags, source_id, alloc)
+	return format_source(src, kind, opts, out_arena, diags, source_id, alloc, scratch_arena)
 }
 
 // =============================================================================
@@ -193,40 +198,59 @@ _format_source_internal :: proc(
 	diags: ^diag.Diag_Bag,
 	source_id: sp.Source_Id,
 	alloc: mem.Allocator,
+	scratch_arena: ^arena.Arena,
 ) -> ir.Format_Result {
 	norm_opts := ir.normalize_format_options(opts)
 
 	switch kind {
 	case .JS, .MJS, .CJS, .JSX, .TS, .MTS, .CTS, .TSX, .D_TS:
 		desc := _js_descriptor_for_kind(kind)
-		return fmt_js.format_js(src, desc, norm_opts, out_arena, diags, source_id, alloc)
+		return fmt_js.format_js(src, desc, norm_opts, out_arena, diags, source_id, alloc, scratch_arena)
 
 	case .CSS:
-		return fmt_css.format_css(src, norm_opts, out_arena, diags, source_id, alloc)
+		return fmt_css.format_css(src, norm_opts, out_arena, diags, source_id, alloc, scratch_arena)
 
 	case .HTML:
-		return fmt_html.format_html(src, norm_opts, hook, out_arena, diags, source_id, alloc)
+		return fmt_html.format_html(src, norm_opts, hook, out_arena, diags, source_id, alloc, scratch_arena)
 
 	case .Svelte:
-		return fmt_svelte.format_svelte(src, norm_opts, hook, out_arena, diags, source_id, alloc)
+		return fmt_svelte.format_svelte(src, norm_opts, hook, out_arena, diags, source_id, alloc, scratch_arena)
 
 	case .Astro:
-		return fmt_astro.format_astro(src, norm_opts, hook, out_arena, diags, source_id, alloc)
+		return fmt_astro.format_astro(src, norm_opts, hook, out_arena, diags, source_id, alloc, scratch_arena)
 
 	case .JSON:
-		return fmt_json.format_json(src, norm_opts, is_jsonc = false, out_arena = out_arena, diags = diags, source_id = source_id, alloc = alloc)
+		return fmt_json.format_json(
+			src,
+			norm_opts,
+			is_jsonc      = false,
+			out_arena     = out_arena,
+			diags         = diags,
+			source_id     = source_id,
+			alloc         = alloc,
+			scratch_arena = scratch_arena,
+		)
 
 	case .JSONC:
-		return fmt_json.format_json(src, norm_opts, is_jsonc = true, out_arena = out_arena, diags = diags, source_id = source_id, alloc = alloc)
+		return fmt_json.format_json(
+			src,
+			norm_opts,
+			is_jsonc      = true,
+			out_arena     = out_arena,
+			diags         = diags,
+			source_id     = source_id,
+			alloc         = alloc,
+			scratch_arena = scratch_arena,
+		)
 
 	case .TOML:
-		return fmt_toml.format_toml(src, norm_opts, out_arena, diags, source_id, alloc)
+		return fmt_toml.format_toml(src, norm_opts, out_arena, diags, source_id, alloc, scratch_arena)
 
 	case .YAML:
-		return fmt_yaml.format_yaml(src, norm_opts, out_arena, diags, source_id, alloc)
+		return fmt_yaml.format_yaml(src, norm_opts, out_arena, diags, source_id, alloc, scratch_arena)
 
 	case .XML:
-		return fmt_xml.format_xml(src, norm_opts, out_arena, diags, source_id, alloc)
+		return fmt_xml.format_xml(src, norm_opts, out_arena, diags, source_id, alloc, scratch_arena)
 
 	case .MD:
 		return fmt_md.format_md(
@@ -238,6 +262,7 @@ _format_source_internal :: proc(
 			source_id,
 			alloc,
 			batch_embedded = (hook.proc_ == _embedded_dispatch),
+			scratch_arena  = scratch_arena,
 		)
 
 	case .Unknown:
@@ -247,6 +272,37 @@ _format_source_internal :: proc(
 
 	_emit_unsupported_dialect(diags, source_id)
 	return ir.Format_Result{ok = false}
+}
+
+// Selects a reusable scratch arena guaranteed distinct from `out_a` for embedded formatting.
+// At depth 1, uses `root_ctx.scratch`; at depth >= 2 when `out_a == &root_ctx.scratch`,
+// ping-pongs safely onto `parent_ctx.out_arena` (the grandparent's paused scratch arena).
+@(private = "file", require_results)
+_pick_embedded_scratch :: proc(
+	root_ctx: ^_Embedded_Ctx,
+	parent_ctx: ^_Embedded_Ctx,
+	out_a: ^arena.Arena,
+) -> ^arena.Arena {
+	if root_ctx == nil {
+		return nil
+	}
+	if &root_ctx.scratch != out_a {
+		if !root_ctx.has_scratch {
+			if init_err := arena.init(&root_ctx.scratch, arena.Arena_Options{
+				mode         = .Growing_VM,
+				reserve_size = 4 * mem.Megabyte,
+				commit_size  = 64 * mem.Kilobyte,
+			}); init_err != nil {
+				return nil
+			}
+			root_ctx.has_scratch = true
+		}
+		return &root_ctx.scratch
+	}
+	if parent_ctx != nil && parent_ctx.depth >= 1 && parent_ctx.out_arena != nil && parent_ctx.out_arena != out_a {
+		return parent_ctx.out_arena
+	}
+	return nil
 }
 
 @(private = "file")
@@ -269,18 +325,20 @@ _embedded_dispatch :: proc(
 	}
 
 	root_ctx := parent_ctx.root if parent_ctx.root != nil else parent_ctx
+	child_scratch := _pick_embedded_scratch(root_ctx, parent_ctx, a)
 
 	// Fast arena-reusing path for embedded strict JSON (eliminates per-block VM syscalls).
-	if lang == .JSON && len(src) <= 64 * 1024 {
-		if out, handled, json_ok := _try_format_embedded_json(root_ctx, src, opts, a); handled {
+	if lang == .JSON && len(src) <= 64 * 1024 && child_scratch != nil {
+		if out, handled, json_ok := _try_format_embedded_json(child_scratch, src, opts, a); handled {
 			return out, json_ok
 		}
 	}
 
 	child_ctx := _Embedded_Ctx{
-		root  = root_ctx,
-		depth = parent_ctx.depth + 1,
-		alloc = parent_ctx.alloc,
+		root      = root_ctx,
+		out_arena = a,
+		depth     = parent_ctx.depth + 1,
+		alloc     = parent_ctx.alloc,
 	}
 	child_hook := ir.Embedded_Hook{
 		proc_     = _embedded_dispatch,
@@ -293,10 +351,11 @@ _embedded_dispatch :: proc(
 		kind,
 		opts,
 		child_hook,
-		out_arena = a,
-		diags     = nil,
-		source_id = sp.SOURCE_ID_NONE,
-		alloc     = parent_ctx.alloc,
+		out_arena     = a,
+		diags         = nil,
+		source_id     = sp.SOURCE_ID_NONE,
+		alloc         = parent_ctx.alloc,
+		scratch_arena = child_scratch,
 	)
 	if !res.ok {
 		return "", false
@@ -496,7 +555,7 @@ _map_html_whitespace :: #force_inline proc "contextless" (m: config.Fmt_Html_Whi
 
 @(private = "file", require_results)
 _try_format_embedded_json :: proc(
-	root_ctx: ^_Embedded_Ctx,
+	emb_scratch: ^arena.Arena,
 	src: string,
 	opts: ir.Format_Options,
 	out_arena: ^arena.Arena,
@@ -505,21 +564,11 @@ _try_format_embedded_json :: proc(
 	handled: bool,
 	ok: bool,
 ) {
-	if root_ctx == nil || out_arena == nil {
+	if emb_scratch == nil || out_arena == nil || emb_scratch == out_arena {
 		return "", false, false
 	}
-	if !root_ctx.has_scratch {
-		if init_err := arena.init(&root_ctx.scratch, arena.Arena_Options{
-			mode         = .Growing_VM,
-			reserve_size = 1 * mem.Megabyte,
-			commit_size  = 64 * mem.Kilobyte,
-		}); init_err != nil {
-			return "", false, false
-		}
-		root_ctx.has_scratch = true
-	} else {
-		arena.reset(&root_ctx.scratch)
-	}
+	tmp := arena.temp_begin(emb_scratch)
+	defer arena.temp_end(tmp)
 
 	sf, sf_err := source.from_string(sp.SOURCE_ID_NONE, "<json>", src, {})
 	if sf_err != nil {
@@ -532,7 +581,7 @@ _try_format_embedded_json :: proc(
 		retain_comments       = false,
 		max_depth             = json.MAX_ALLOWED_DEPTH,
 	}
-	parse_res := json.parse(&root_ctx.scratch, &sf, nil, parse_opts)
+	parse_res := json.parse(emb_scratch, &sf, nil, parse_opts)
 	if parse_res.oom_hit {
 		return "", false, false
 	}
@@ -558,7 +607,7 @@ _try_format_embedded_json :: proc(
 
 	b: ir.Doc_Builder
 	est_cap := max(ir.DOC_DEFAULT_CAP, u32(min(len(src) / 2 + 32, 65536)))
-	if !ir.doc_builder_init(&b, &root_ctx.scratch, est_cap) {
+	if !ir.doc_builder_init(&b, emb_scratch, est_cap) {
 		return "", false, false
 	}
 
@@ -567,7 +616,7 @@ _try_format_embedded_json :: proc(
 		return "", false, false
 	}
 
-	out, print_ok := ir.doc_print(&b, norm_opts, out_arena, arena.allocator(&root_ctx.scratch))
+	out, print_ok := ir.doc_print(&b, norm_opts, out_arena, arena.allocator(emb_scratch), emb_scratch)
 	if !print_ok {
 		return "", false, false
 	}
