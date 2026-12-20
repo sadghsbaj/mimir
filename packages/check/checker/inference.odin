@@ -1329,31 +1329,29 @@ _infer_to_union :: proc(
 	if u == nil || len(u.types) == 0 {
 		return
 	}
-	targets, t_err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-	if t_err != nil {
+	targets_stack: [16]ct.Type_Id = ---
+	targets, targets_heap := _stack_or_heap_copy(u.types, targets_stack[:], c.heap_alloc)
+	if len(targets) != len(u.types) {
 		return
 	}
-	defer delete(targets, c.heap_alloc)
-	copy(targets, u.types)
+	defer if targets_heap {
+		delete(targets, c.heap_alloc)
+	}
 
 	// Split source if it is also a union.
+	src_stack: [16]ct.Type_Id = ---
 	sources: []ct.Type_Id
-	single_src := [1]ct.Type_Id{source}
-	src_allocated := false
+	src_heap := false
 	if ct.store_kind(&c.store, source) == .Union {
 		if su := ct.store_union(&c.store, source); su != nil && len(su.types) > 0 {
-			sc, s_err := make([]ct.Type_Id, len(su.types), c.heap_alloc)
-			if s_err == nil {
-				copy(sc, su.types)
-				sources = sc
-				src_allocated = true
-			}
+			sources, src_heap = _stack_or_heap_copy(su.types, src_stack[:], c.heap_alloc)
 		}
 	}
-	if !src_allocated {
-		sources = single_src[:]
+	if len(sources) == 0 {
+		src_stack[0] = source
+		sources = src_stack[:1]
 	}
-	defer if src_allocated {
+	defer if src_heap {
 		delete(sources, c.heap_alloc)
 	}
 
@@ -2130,11 +2128,11 @@ _infer_to_object :: proc(
 			((sobj.target != ct.TYPE_NONE && sobj.target == tobj.target) ||
 				(sh.symbol != binder.SYMBOL_ID_NONE && sh.symbol == th.symbol)) {
 			n := len(sobj.type_args)
-			s_args, e1 := make([]ct.Type_Id, n, c.heap_alloc)
-			t_args, e2 := make([]ct.Type_Id, n, c.heap_alloc)
-			if e1 == nil && e2 == nil {
-				copy(s_args, sobj.type_args)
-				copy(t_args, tobj.type_args)
+			s_stack: [8]ct.Type_Id = ---
+			t_stack: [8]ct.Type_Id = ---
+			s_args, s_heap := _stack_or_heap_copy(sobj.type_args, s_stack[:], c.heap_alloc)
+			t_args, t_heap := _stack_or_heap_copy(tobj.type_args, t_stack[:], c.heap_alloc)
+			if len(s_args) == n && len(t_args) == n {
 				target_sym := th.symbol
 				if tobj.target != ct.TYPE_NONE {
 					if base_h := ct.store_header(&c.store, tobj.target); base_h != nil && base_h.symbol != binder.SYMBOL_ID_NONE {
@@ -2158,8 +2156,12 @@ _infer_to_object :: proc(
 					state.bivariant = save_b
 				}
 			}
-			delete(s_args, c.heap_alloc)
-			delete(t_args, c.heap_alloc)
+			if s_heap {
+				delete(s_args, c.heap_alloc)
+			}
+			if t_heap {
+				delete(t_args, c.heap_alloc)
+			}
 			return
 		}
 	}
@@ -2179,8 +2181,10 @@ _infer_to_object :: proc(
 	// 2. Call signatures (`(x: S) => R1` vs `(x: T) => R2`, contravariant in parameters, covariant in return/predicate!).
 	t_call_n := len(tobj.call_sigs)
 	if t_call_n > 0 {
-		s_sigs := _get_call_signatures(c, source)
-		defer delete(s_sigs, c.heap_alloc)
+		sbuf: _Sig_Buf
+		defer _sig_buf_destroy(&sbuf)
+		_collect_signatures_buf(c, source, false, &sbuf)
+		s_sigs := _sig_buf_slice(&sbuf)
 		if len(s_sigs) > 0 {
 			for i in 0 ..< t_call_n {
 				t_sig_id := ct.store_object(&c.store, target).call_sigs[i]
@@ -2193,8 +2197,10 @@ _infer_to_object :: proc(
 	// 3. Construct signatures (`new (...args: S) => R1` vs `new (...args: T) => R2`).
 	t_ctor_n := len(ct.store_object(&c.store, target).construct_sigs)
 	if t_ctor_n > 0 {
-		s_sigs := _get_construct_signatures(c, source)
-		defer delete(s_sigs, c.heap_alloc)
+		sbuf: _Sig_Buf
+		defer _sig_buf_destroy(&sbuf)
+		_collect_signatures_buf(c, source, true, &sbuf)
+		s_sigs := _sig_buf_slice(&sbuf)
 		if len(s_sigs) > 0 {
 			for i in 0 ..< t_ctor_n {
 				t_sig_id := ct.store_object(&c.store, target).construct_sigs[i]

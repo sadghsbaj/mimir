@@ -198,11 +198,12 @@ checker_init :: proc(
 
 	// Zero-seed layered interner: atoms 0..<pb_atom_count are read directly from
 	// the frozen shared `pb.interner` (O(1) startup, zero re-hashing across workers!);
-	// only checker-only synthetic strings are interned into `c.interner` at offset `pb_atom_count`.
+	// only checker-only synthetic strings are interned into `c.interner` (arena-backed!) at offset `pb_atom_count`.
 	pb_count := u32(len(c.pb.interner.entries))
+	intern_cap := u32(256) if len(prog.files) >= 16 else u32(64)
 	if i_err := str.interner_init(&c.interner, str.Interner_Options{
-		initial_cap = 64,
-	}, allocator); i_err != nil {
+		initial_cap = intern_cap,
+	}, a_alloc); i_err != nil {
 		arena.destroy(&c.arena)
 		c^ = {}
 		return i_err
@@ -210,11 +211,11 @@ checker_init :: proc(
 	c.pb_atom_count = pb_count
 
 	if s_err := ct.store_init(&c.store, a_alloc); s_err != nil {
-		str.interner_destroy(&c.interner)
 		arena.destroy(&c.arena)
 		c^ = {}
 		return s_err
 	}
+	ct.store_reserve_for_program(&c.store, len(prog.files))
 	ct.relation_caches_init(&c.relations, a_alloc)
 	_relater_state_init(&c.relater, allocator)
 	_flow_state_init(&c.flow_state, allocator)
@@ -327,7 +328,8 @@ checker_destroy :: proc(c: ^Checker) {
 	_flow_state_destroy(&c.flow_state)
 	_relater_state_destroy(&c.relater)
 	delete(c.resolution_stack)
-	str.interner_destroy(&c.interner)
+	// c.interner lives inside c.arena, reclaimed in O(1) by arena.destroy.
+	c.interner = {}
 	arena.destroy(&c.arena)
 	c^ = {}
 }
@@ -620,17 +622,72 @@ _get_cached_node_type :: #force_inline proc "contextless" (
 	return ct.TYPE_NONE
 }
 
-@(private = "package", require_results)
-intern_str :: proc(c: ^Checker, s: string) -> str.Atom {
-	if atom, ok := str.interner_lookup(&c.pb.interner, s); ok {
-		return atom
-	}
+@(private = "file", require_results)
+_intern_str_local :: #force_no_inline proc(c: ^Checker, s: string) -> str.Atom {
 	local_atom, err := str.interner_intern_copy(&c.interner, s)
 	if err != nil {
 		c.oom = true
 		return str.ATOM_NONE
 	}
 	return str.Atom(c.pb_atom_count + u32(local_atom))
+}
+
+@(private = "package", require_results)
+intern_str :: #force_inline proc(c: ^Checker, s: string) -> str.Atom {
+	if atom, ok := str.interner_lookup(&c.pb.interner, s); ok {
+		return atom
+	}
+	return _intern_str_local(c, s)
+}
+
+// =============================================================================
+// Zero-Allocation Stack-Backed Temporary Slice Helpers (Cold Heap Fallback)
+// =============================================================================
+
+@(private = "package", require_results)
+_stack_or_heap_copy :: #force_inline proc(
+	src: []$T,
+	stack: []T,
+	alloc: mem.Allocator,
+) -> (dst: []T, on_heap: bool) {
+	n := len(src)
+	if n == 0 {
+		return nil, false
+	}
+	if n <= len(stack) {
+		dst = stack[:n]
+	} else {
+		dst, _ = non_zero_make([]T, n, alloc)
+		if dst == nil {
+			return nil, false
+		}
+		on_heap = true
+	}
+	if n <= 4 {
+		for i in 0 ..< n {
+			dst[i] = src[i]
+		}
+	} else {
+		copy(dst, src)
+	}
+	return dst, on_heap
+}
+
+@(private = "package", require_results)
+_stack_or_heap_alloc :: #force_inline proc(
+	$T: typeid,
+	stack: []T,
+	n: int,
+	alloc: mem.Allocator,
+) -> (dst: []T, on_heap: bool) {
+	if n <= 0 {
+		return nil, false
+	}
+	if n <= len(stack) {
+		return stack[:n], false
+	}
+	dst, _ = non_zero_make([]T, n, alloc)
+	return dst, dst != nil
 }
 
 @(private = "package", require_results)

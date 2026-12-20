@@ -236,16 +236,21 @@ _check_signature_call :: proc(
 
 	// 2. Explicit or inferred generic type arguments.
 	if len(sig.type_params) > 0 {
-		tparams, tp_err := make([]ct.Type_Id, len(sig.type_params), c.heap_alloc)
-		if tp_err != nil {
+		tp_stack: [8]ct.Type_Id = ---
+		tparams, tp_heap := _stack_or_heap_copy(sig.type_params, tp_stack[:], c.heap_alloc)
+		if len(tparams) != len(sig.type_params) {
 			return ct.TYPE_ERROR, false
 		}
-		defer delete(tparams, c.heap_alloc)
-		copy(tparams, sig.type_params)
+		defer if tp_heap {
+			delete(tparams, c.heap_alloc)
+		}
 
 		if ta_node != nil && len(ta_node.params) > 0 {
-			targs, ta_ok := _resolve_and_check_type_args(c, file_id, call_span, tparams, ta_node)
-			defer delete(targs, c.heap_alloc)
+			ta_stack: [8]ct.Type_Id = ---
+			targs, ta_heap, ta_ok := _resolve_and_check_type_args_buf(c, file_id, call_span, tparams, ta_node, ta_stack[:])
+			defer if ta_heap {
+				delete(targs, c.heap_alloc)
+			}
 			if !ta_ok {
 				if !report {
 					return ct.TYPE_ERROR, false

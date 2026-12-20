@@ -239,6 +239,29 @@ store_init :: proc(s: ^Type_Store, alloc: mem.Allocator) -> mem.Allocator_Error 
 	return nil
 }
 
+// Pre-reserve Type_Store dynamic pools for multi-file programs so arena-backed stores
+// avoid repeated slab-leaking doubling resizes during checking.
+store_reserve_for_program :: proc(s: ^Type_Store, file_count: int) {
+	if s == nil || file_count < 16 {
+		return
+	}
+	est_headers := clamp(file_count * 16, 1024, 8192)
+	est_objects := clamp(file_count * 6, 256, 2048)
+	est_sigs := clamp(file_count * 6, 256, 2048)
+	est_mappers := clamp(file_count * 3, 128, 1024)
+	est_lits := clamp(file_count * 2, 128, 512)
+	est_unions := clamp(file_count * 2, 128, 512)
+	est_tparams := clamp(file_count, 64, 512)
+
+	_ = reserve(&s.headers, est_headers)
+	_ = reserve(&s.objects, est_objects)
+	_ = reserve(&s.signatures, est_sigs)
+	_ = reserve(&s.mappers, est_mappers)
+	_ = reserve(&s.literals, est_lits)
+	_ = reserve(&s.unions, est_unions)
+	_ = reserve(&s.type_params, est_tparams)
+}
+
 // Release all memory allocated by Type_Store (safe with both tracking allocators and arenas).
 store_destroy :: proc(s: ^Type_Store) {
 	if s == nil {
@@ -547,14 +570,21 @@ store_add_signature :: proc(s: ^Type_Store, sig: Signature) -> (Sig_Id, mem.Allo
 		copy_sig.type_params = nil
 	}
 	if len(sig.params) > 0 {
-		ps, err := make([]Param_Info, len(sig.params), s.alloc)
+		n := len(sig.params)
+		ps, err := non_zero_make([]Param_Info, n, s.alloc)
 		if err != nil {
 			if copy_sig.type_params != nil {
 				delete(copy_sig.type_params, s.alloc)
 			}
 			return SIG_ID_NONE, err
 		}
-		copy(ps, sig.params)
+		if n <= 4 {
+			for i in 0 ..< n {
+				ps[i] = sig.params[i]
+			}
+		} else {
+			copy(ps, sig.params)
+		}
 		copy_sig.params = ps
 	} else {
 		copy_sig.params = nil
@@ -1126,7 +1156,7 @@ make_tuple_type :: proc(
 		}
 		types_copy = tc
 
-		fc, f_err := make([]Tuple_Elem_Flags, n, s.alloc)
+		fc, f_err := non_zero_make([]Tuple_Elem_Flags, n, s.alloc)
 		if f_err != nil {
 			delete(types_copy, s.alloc)
 			return TYPE_NONE, f_err
@@ -1141,7 +1171,7 @@ make_tuple_type :: proc(
 		flags_copy = fc
 
 		if len(elem_names) > 0 {
-			nc, n_err := make([]str.Atom, n, s.alloc)
+			nc, n_err := non_zero_make([]str.Atom, n, s.alloc)
 			if n_err != nil {
 				delete(types_copy, s.alloc)
 				delete(flags_copy, s.alloc)
@@ -1426,7 +1456,7 @@ make_template_literal_type :: proc(
 
 	texts_copy: []string
 	if len(texts) > 0 {
-		tc, err := make([]string, len(texts), s.alloc)
+		tc, err := non_zero_make([]string, len(texts), s.alloc)
 		if err != nil {
 			return TYPE_NONE, err
 		}
@@ -2167,14 +2197,21 @@ type_contains_flag :: proc "contextless" (s: ^Type_Store, id: Type_Id, mask: Typ
 
 @(private = "package", require_results)
 _clone_type_slice :: proc(alloc: mem.Allocator, src: []Type_Id) -> ([]Type_Id, mem.Allocator_Error) {
-	if len(src) == 0 {
+	n := len(src)
+	if n == 0 {
 		return nil, nil
 	}
-	dst, err := make([]Type_Id, len(src), alloc)
+	dst, err := non_zero_make([]Type_Id, n, alloc)
 	if err != nil {
 		return nil, err
 	}
-	copy(dst, src)
+	if n <= 4 {
+		for i in 0 ..< n {
+			dst[i] = src[i]
+		}
+	} else {
+		copy(dst, src)
+	}
 	return dst, nil
 }
 
@@ -2183,7 +2220,7 @@ _clone_string :: proc(s: ^Type_Store, src: string) -> (string, mem.Allocator_Err
 	if len(src) == 0 {
 		return "", nil
 	}
-	raw, err := make([]u8, len(src), s.alloc)
+	raw, err := non_zero_make([]u8, len(src), s.alloc)
 	if err != nil {
 		return "", err
 	}
@@ -2589,17 +2626,37 @@ _distribute_intersection_over_unions :: proc(
 	}
 
 	u_members := s.unions[s.headers[items[union_pos]].payload_idx].types
-	results, r_err := make([dynamic]Type_Id, 0, len(u_members), s.alloc)
-	if r_err != nil {
-		return TYPE_NONE, r_err
+	res_stack: [16]Type_Id = ---
+	res_len := 0
+	res_heap: [dynamic]Type_Id
+	use_res_heap := len(u_members) > len(res_stack)
+	if use_res_heap {
+		r_err: mem.Allocator_Error
+		res_heap, r_err = make([dynamic]Type_Id, 0, len(u_members), s.alloc)
+		if r_err != nil {
+			return TYPE_NONE, r_err
+		}
 	}
-	defer delete(results)
+	defer if use_res_heap {
+		delete(res_heap)
+	}
 
-	work, w_err := make([]Type_Id, len(items), s.alloc)
-	if w_err != nil {
-		return TYPE_NONE, w_err
+	work_stack: [16]Type_Id = ---
+	work: []Type_Id
+	work_heap := false
+	if len(items) <= len(work_stack) {
+		work = work_stack[:len(items)]
+	} else {
+		w_err: mem.Allocator_Error
+		work, w_err = non_zero_make([]Type_Id, len(items), s.alloc)
+		if w_err != nil {
+			return TYPE_NONE, w_err
+		}
+		work_heap = true
 	}
-	defer delete(work, s.alloc)
+	defer if work_heap {
+		delete(work, s.alloc)
+	}
 	copy(work, items)
 
 	for m in u_members {
@@ -2609,13 +2666,19 @@ _distribute_intersection_over_unions :: proc(
 			return TYPE_NONE, err
 		}
 		if sub != TYPE_NEVER {
-			_, a_err := append(&results, sub)
-			if a_err != nil {
-				return TYPE_NONE, a_err
+			if use_res_heap {
+				_, a_err := append(&res_heap, sub)
+				if a_err != nil {
+					return TYPE_NONE, a_err
+				}
+			} else {
+				res_stack[res_len] = sub
+				res_len += 1
 			}
 		}
 	}
-	return make_union(s, results[:])
+	res_slice := res_heap[:] if use_res_heap else res_stack[:res_len]
+	return make_union(s, res_slice)
 }
 
 @(private = "file")

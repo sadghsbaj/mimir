@@ -396,9 +396,19 @@ _check_template_literal :: proc(
 		return ct.TYPE_STRING
 	}
 
-	all_literal := c.in_const_context
-	expr_types, _ := make([]ct.Type_Id, len(e.expressions), c.heap_alloc)
-	defer delete(expr_types, c.heap_alloc)
+	if !c.in_const_context {
+		for sub in e.expressions {
+			_ = check_expr(c, file_id, sub)
+		}
+		return ct.TYPE_STRING
+	}
+
+	all_literal := true
+	et_stack: [16]ct.Type_Id = ---
+	expr_types, et_heap := _stack_or_heap_alloc(ct.Type_Id, et_stack[:], len(e.expressions), c.heap_alloc)
+	defer if et_heap {
+		delete(expr_types, c.heap_alloc)
+	}
 	for sub, i in e.expressions {
 		t := check_expr(c, file_id, sub)
 		expr_types[i] = t
@@ -407,33 +417,33 @@ _check_template_literal :: proc(
 		}
 	}
 
-	if c.in_const_context {
-		if all_literal {
-			b, err := strings.builder_make(0, 32, arena.allocator(&c.arena))
-			if err == nil {
-				for &q, i in e.quasis {
-					strings.write_string(&b, string(q.cooked))
-					if i < len(expr_types) {
-						if lit := ct.store_literal(&c.store, expr_types[i]); lit != nil {
-							strings.write_string(&b, lit.raw_text)
-						}
+	if all_literal {
+		b, err := strings.builder_make(0, 32, arena.allocator(&c.arena))
+		if err == nil {
+			for &q, i in e.quasis {
+				strings.write_string(&b, string(q.cooked))
+				if i < len(expr_types) {
+					if lit := ct.store_literal(&c.store, expr_types[i]); lit != nil {
+						strings.write_string(&b, lit.raw_text)
 					}
 				}
-				s := strings.to_string(b)
-				atom := intern_str(c, s)
-				lit, _ := ct.make_string_literal(&c.store, atom, s)
-				return lit
 			}
+			s := strings.to_string(b)
+			atom := intern_str(c, s)
+			lit, _ := ct.make_string_literal(&c.store, atom, s)
+			return lit
 		}
-		texts, _ := make([]string, len(e.quasis), c.heap_alloc)
-		defer delete(texts, c.heap_alloc)
-		for &q, i in e.quasis {
-			texts[i] = string(q.cooked)
-		}
-		tpl, _ := ct.make_template_literal_type(&c.store, texts, expr_types)
-		return tpl
 	}
-	return ct.TYPE_STRING
+	texts_stack: [16]string = ---
+	texts, texts_heap := _stack_or_heap_alloc(string, texts_stack[:], len(e.quasis), c.heap_alloc)
+	defer if texts_heap {
+		delete(texts, c.heap_alloc)
+	}
+	for &q, i in e.quasis {
+		texts[i] = string(q.cooked)
+	}
+	tpl, _ := ct.make_template_literal_type(&c.store, texts, expr_types)
+	return tpl
 }
 
 @(private = "file", require_results)
@@ -644,9 +654,11 @@ _merge_spread_props :: proc(c: ^Checker, obj_id, reg_id, spread_t: ct.Type_Id) {
 		if sobj == nil {
 			return
 		}
-		props_snap, _ := make([]ct.Prop_Info, len(sobj.props), c.heap_alloc)
-		defer delete(props_snap, c.heap_alloc)
-		copy(props_snap, sobj.props[:])
+		props_stack: [16]ct.Prop_Info = ---
+		props_snap, props_heap := _stack_or_heap_copy(sobj.props[:], props_stack[:], c.heap_alloc)
+		defer if props_heap {
+			delete(props_snap, c.heap_alloc)
+		}
 		for p in props_snap {
 			if (.Private in p.flags) || (.Protected in p.flags) {
 				continue
@@ -665,9 +677,11 @@ _merge_spread_props :: proc(c: ^Checker, obj_id, reg_id, spread_t: ct.Type_Id) {
 		if inter == nil {
 			return
 		}
-		members, _ := make([]ct.Type_Id, len(inter.types), c.heap_alloc)
-		defer delete(members, c.heap_alloc)
-		copy(members, inter.types)
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
 		for m in members {
 			_merge_spread_props(c, obj_id, reg_id, m)
 		}
@@ -1099,11 +1113,16 @@ _lookup_element_access :: proc(
 	if ct.store_kind(&c.store, idx_t) == .Union {
 		u := ct.store_union(&c.store, idx_t)
 		if u != nil && len(u.types) > 0 {
-			u_copy, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-			defer delete(u_copy, c.heap_alloc)
-			copy(u_copy, u.types)
-			parts, _ := make([]ct.Type_Id, len(u_copy), c.heap_alloc)
-			defer delete(parts, c.heap_alloc)
+			u_stack: [16]ct.Type_Id = ---
+			u_copy, u_heap := _stack_or_heap_copy(u.types, u_stack[:], c.heap_alloc)
+			defer if u_heap {
+				delete(u_copy, c.heap_alloc)
+			}
+			parts_stack: [16]ct.Type_Id = ---
+			parts, parts_heap := _stack_or_heap_alloc(ct.Type_Id, parts_stack[:], len(u_copy), c.heap_alloc)
+			defer if parts_heap {
+				delete(parts, c.heap_alloc)
+			}
 			for m, i in u_copy {
 				parts[i] = _lookup_element_access(c, file_id, span, obj_t, m)
 			}
@@ -2156,17 +2175,19 @@ _extract_contextual_call_sig :: proc(c: ^Checker, contextual: ct.Type_Id) -> ct.
 	if contextual == ct.TYPE_NONE {
 		return ct.SIG_ID_NONE
 	}
-	sigs := _get_call_signatures(c, contextual)
-	defer delete(sigs, c.heap_alloc)
-	if len(sigs) > 0 {
+	sbuf: _Sig_Buf
+	defer _sig_buf_destroy(&sbuf)
+	_collect_signatures_buf(c, contextual, false, &sbuf)
+	if sigs := _sig_buf_slice(&sbuf); len(sigs) > 0 {
 		return sigs[0]
 	}
 	if ct.store_kind(&c.store, contextual) == .Union {
 		if u := ct.store_union(&c.store, contextual); u != nil {
 			for m in u.types {
-				ms := _get_call_signatures(c, m)
-				defer delete(ms, c.heap_alloc)
-				if len(ms) > 0 {
+				mbuf: _Sig_Buf
+				defer _sig_buf_destroy(&mbuf)
+				_collect_signatures_buf(c, m, false, &mbuf)
+				if ms := _sig_buf_slice(&mbuf); len(ms) > 0 {
 					return ms[0]
 				}
 			}
@@ -2192,8 +2213,11 @@ _build_and_check_fn_like :: proc(
 	is_arrow: bool,
 	ctx_sig_id: ct.Sig_Id,
 ) -> ct.Sig_Id {
-	tparams := _resolve_type_param_list(c, file_id, tparams_decl)
-	defer delete(tparams, c.heap_alloc)
+	tp_stack: [8]ct.Type_Id = ---
+	tparams, tp_heap := _resolve_type_param_list_buf(c, file_id, tparams_decl, tp_stack[:])
+	defer if tp_heap {
+		delete(tparams, c.heap_alloc)
+	}
 
 	ctx_sig: ct.Signature
 	has_ctx_sig := false
@@ -2209,8 +2233,16 @@ _build_and_check_fn_like :: proc(
 		this_t = get_type_from_type_annotation(c, file_id, this_param.type_annotation)
 	}
 
-	params_buf, _ := make([dynamic]ct.Param_Info, 0, 4, c.heap_alloc)
-	defer delete(params_buf)
+	total_params := 0
+	if formal_params != nil {
+		total_params = len(formal_params.items) + (1 if formal_params.rest != nil else 0)
+	}
+	params_stack: [8]ct.Param_Info = ---
+	params_slice, params_heap := _stack_or_heap_alloc(ct.Param_Info, params_stack[:], total_params, c.heap_alloc)
+	defer if params_heap {
+		delete(params_slice, c.heap_alloc)
+	}
+	params_len := 0
 	min_args: u32 = 0
 	has_rest := false
 
@@ -2258,13 +2290,16 @@ _build_and_check_fn_like :: proc(
 			if bi, ok := p.pattern.(^ast.Binding_Ident); ok && bi != nil {
 				pname = intern_str(c, bi.name)
 			}
-			_, _ = append(&params_buf, ct.Param_Info{
-				name        = pname,
-				type_id     = pt,
-				symbol      = sym_id,
-				is_optional = is_opt,
-				is_rest     = false,
-			})
+			if params_len < len(params_slice) {
+				params_slice[params_len] = ct.Param_Info{
+					name        = pname,
+					type_id     = pt,
+					symbol      = sym_id,
+					is_optional = is_opt,
+					is_rest     = false,
+				}
+				params_len += 1
+			}
 		}
 		if formal_params.rest != nil {
 			has_rest = true
@@ -2276,14 +2311,18 @@ _build_and_check_fn_like :: proc(
 			if rsym != binder.SYMBOL_ID_NONE && int(rsym) < len(c.symbol_types) {
 				c.symbol_types[rsym] = rt
 			}
-			_, _ = append(&params_buf, ct.Param_Info{
-				name    = str.ATOM_NONE,
-				type_id = rt,
-				symbol  = rsym,
-				is_rest = true,
-			})
+			if params_len < len(params_slice) {
+				params_slice[params_len] = ct.Param_Info{
+					name    = str.ATOM_NONE,
+					type_id = rt,
+					symbol  = rsym,
+					is_rest = true,
+				}
+				params_len += 1
+			}
 		}
 	}
+	params_view := params_slice[:params_len]
 
 	explicit_ret := get_type_from_type_annotation(c, file_id, return_type_ann)
 	pred: ct.Type_Predicate_Info
@@ -2301,7 +2340,7 @@ _build_and_check_fn_like :: proc(
 				pred.kind = .Asserts_Identifier if tp.asserts else .Identifier
 				if pn != nil {
 					pred.param_name = intern_str(c, pn.name)
-					for p, idx in params_buf {
+					for p, idx in params_view {
 						if p.name == pred.param_name {
 							pred.param_index = i32(idx)
 							break
@@ -2388,13 +2427,13 @@ _build_and_check_fn_like :: proc(
 
 	// TS 5.5 inferred type predicates for unannotated arrow/function expressions returning
 	// a single boolean narrowing expression (e.g. `items.filter(x => typeof x === "string")`).
-	if return_type_ann == nil && !is_async && !is_gen && pred.kind == .None && len(params_buf) > 0 {
-		pred = infer_type_predicate_from_expr(c, file_id, params_buf[:], body_expr, body_block, actual_ret)
+	if return_type_ann == nil && !is_async && !is_gen && pred.kind == .None && len(params_view) > 0 {
+		pred = infer_type_predicate_from_expr(c, file_id, params_view, body_expr, body_block, actual_ret)
 	}
 
 	sig_id, _ := ct.store_add_signature(&c.store, ct.Signature{
 		type_params   = tparams,
-		params        = params_buf[:],
+		params        = params_view,
 		decl          = binder.Node_Ref{file = file_id, node = decl_node},
 		predicate     = pred,
 		this_param    = this_t,
@@ -2467,8 +2506,10 @@ _check_instantiation_expr :: proc(
 	e: ^ast.Ts_Instantiation_Expr,
 ) -> ct.Type_Id {
 	base_t := check_expr(c, file_id, e.expression)
-	sigs := _get_call_signatures(c, base_t)
-	defer delete(sigs, c.heap_alloc)
+	sbuf: _Sig_Buf
+	defer _sig_buf_destroy(&sbuf)
+	_collect_signatures_buf(c, base_t, false, &sbuf)
+	sigs := _sig_buf_slice(&sbuf)
 	if len(sigs) == 0 {
 		return base_t
 	}
@@ -2476,12 +2517,17 @@ _check_instantiation_expr :: proc(
 	if sig == nil || len(sig.type_params) == 0 {
 		return base_t
 	}
-	tparams, _ := make([]ct.Type_Id, len(sig.type_params), c.heap_alloc)
-	defer delete(tparams, c.heap_alloc)
-	copy(tparams, sig.type_params)
+	tp_stack: [8]ct.Type_Id = ---
+	tparams, tp_heap := _stack_or_heap_copy(sig.type_params, tp_stack[:], c.heap_alloc)
+	defer if tp_heap {
+		delete(tparams, c.heap_alloc)
+	}
 
-	targs, ok := _resolve_and_check_type_args(c, file_id, e.span, tparams, e.type_arguments)
-	defer delete(targs, c.heap_alloc)
+	ta_stack: [8]ct.Type_Id = ---
+	targs, ta_heap, ok := _resolve_and_check_type_args_buf(c, file_id, e.span, tparams, e.type_arguments, ta_stack[:])
+	defer if ta_heap {
+		delete(targs, c.heap_alloc)
+	}
 	if !ok {
 		return ct.TYPE_ERROR
 	}

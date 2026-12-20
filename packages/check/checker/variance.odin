@@ -136,12 +136,14 @@ _get_type_param_variances_ex :: proc(
 	}
 
 	n_params := len(base_obj.type_params)
-	tparams, tp_err := make([]ct.Type_Id, n_params, c.heap_alloc)
-	if tp_err != nil {
+	tp_stack: [8]ct.Type_Id = ---
+	tparams, tp_heap := _stack_or_heap_copy(base_obj.type_params, tp_stack[:], c.heap_alloc)
+	if len(tparams) != n_params {
 		return nil, false
 	}
-	defer delete(tparams, c.heap_alloc)
-	copy(tparams, base_obj.type_params)
+	defer if tp_heap {
+		delete(tparams, c.heap_alloc)
+	}
 
 	out, out_err := make([]ct.Variance_Flags, n_params, arena.allocator(&c.arena))
 	if out_err != nil {
@@ -151,11 +153,14 @@ _get_type_param_variances_ex :: proc(
 	_, _ = append(&c.variance_cache.stack, sym_id)
 	defer _ = pop(&c.variance_cache.stack)
 
-	args_buf, ab_err := make([]ct.Type_Id, n_params, c.heap_alloc)
-	if ab_err != nil {
+	args_stack: [8]ct.Type_Id = ---
+	args_buf, ab_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], n_params, c.heap_alloc)
+	if len(args_buf) != n_params {
 		return nil, false
 	}
-	defer delete(args_buf, c.heap_alloc)
+	defer if ab_heap {
+		delete(args_buf, c.heap_alloc)
+	}
 
 	any_explicit := false
 	for tp, i in tparams {

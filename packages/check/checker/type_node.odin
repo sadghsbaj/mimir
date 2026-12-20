@@ -101,11 +101,14 @@ get_type_from_type_node :: proc(
 		if n == nil || len(n.types) == 0 {
 			return ct.TYPE_NEVER
 		}
-		members, err := make([]ct.Type_Id, len(n.types), c.heap_alloc)
-		if err != nil {
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_alloc(ct.Type_Id, m_stack[:], len(n.types), c.heap_alloc)
+		if len(members) != len(n.types) {
 			return ct.TYPE_ERROR
 		}
-		defer delete(members, c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
 		for t, i in n.types {
 			members[i] = get_type_from_type_node(c, file_id, t)
 		}
@@ -116,11 +119,14 @@ get_type_from_type_node :: proc(
 		if n == nil || len(n.types) == 0 {
 			return ct.TYPE_UNKNOWN
 		}
-		members, err := make([]ct.Type_Id, len(n.types), c.heap_alloc)
-		if err != nil {
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_alloc(ct.Type_Id, m_stack[:], len(n.types), c.heap_alloc)
+		if len(members) != len(n.types) {
 			return ct.TYPE_ERROR
 		}
-		defer delete(members, c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
 		for t, i in n.types {
 			members[i] = get_type_from_type_node(c, file_id, t)
 		}
@@ -705,16 +711,27 @@ _build_signature_from_parts :: proc(
 	is_method: bool,
 	is_abstract: bool,
 ) -> ct.Sig_Id {
-	tparams := _resolve_type_param_list(c, file_id, type_params_decl)
-	defer delete(tparams, c.heap_alloc)
+	tp_stack: [8]ct.Type_Id = ---
+	tparams, tp_heap := _resolve_type_param_list_buf(c, file_id, type_params_decl, tp_stack[:])
+	defer if tp_heap {
+		delete(tparams, c.heap_alloc)
+	}
 
 	this_t := ct.TYPE_NONE
 	if this_param != nil && this_param.type_annotation != nil {
 		this_t = get_type_from_type_annotation(c, file_id, this_param.type_annotation)
 	}
 
-	params_buf, _ := make([dynamic]ct.Param_Info, 0, 4, c.heap_alloc)
-	defer delete(params_buf)
+	total_params := 0
+	if formal_params != nil {
+		total_params = len(formal_params.items) + (1 if formal_params.rest != nil else 0)
+	}
+	params_stack: [8]ct.Param_Info = ---
+	params_slice, params_heap := _stack_or_heap_alloc(ct.Param_Info, params_stack[:], total_params, c.heap_alloc)
+	defer if params_heap {
+		delete(params_slice, c.heap_alloc)
+	}
+	params_len := 0
 	min_args: u32 = 0
 	has_rest := false
 
@@ -736,13 +753,16 @@ _build_signature_from_parts :: proc(
 			if bi, ok := p.pattern.(^ast.Binding_Ident); ok && bi != nil {
 				pname = intern_str(c, bi.name)
 			}
-			_, _ = append(&params_buf, ct.Param_Info{
-				name        = pname,
-				type_id     = pt,
-				symbol      = _node_symbol(c, file_id, p.id),
-				is_optional = is_opt,
-				is_rest     = false,
-			})
+			if params_len < len(params_slice) {
+				params_slice[params_len] = ct.Param_Info{
+					name        = pname,
+					type_id     = pt,
+					symbol      = _node_symbol(c, file_id, p.id),
+					is_optional = is_opt,
+					is_rest     = false,
+				}
+				params_len += 1
+			}
 		}
 		if formal_params.rest != nil {
 			has_rest = true
@@ -756,22 +776,26 @@ _build_signature_from_parts :: proc(
 					rname = intern_str(c, bi.name)
 				}
 			}
-			_, _ = append(&params_buf, ct.Param_Info{
-				name        = rname,
-				type_id     = rt,
-				symbol      = _node_symbol(c, file_id, formal_params.rest.id),
-				is_optional = false,
-				is_rest     = true,
-			})
+			if params_len < len(params_slice) {
+				params_slice[params_len] = ct.Param_Info{
+					name        = rname,
+					type_id     = rt,
+					symbol      = _node_symbol(c, file_id, formal_params.rest.id),
+					is_optional = false,
+					is_rest     = true,
+				}
+				params_len += 1
+			}
 		}
 	}
 
+	params_view := params_slice[:params_len]
 	ret_t := ct.TYPE_ANY
 	pred: ct.Type_Predicate_Info
 	if return_type_ann != nil {
 		if tp, is_pred := return_type_ann.(^ast.Ts_Type_Predicate); is_pred && tp != nil {
 			ret_t = ct.TYPE_VOID if tp.asserts else ct.TYPE_BOOLEAN
-			pred = _build_type_predicate(c, file_id, tp, params_buf[:])
+			pred = _build_type_predicate(c, file_id, tp, params_view)
 		} else {
 			ret_t = get_type_from_type_annotation(c, file_id, return_type_ann)
 		}
@@ -779,7 +803,7 @@ _build_signature_from_parts :: proc(
 
 	sig_id, _ := ct.store_add_signature(&c.store, ct.Signature{
 		type_params   = tparams,
-		params        = params_buf[:],
+		params        = params_view,
 		decl          = binder.Node_Ref{file = file_id, node = decl_node},
 		predicate     = pred,
 		this_param    = this_t,
@@ -883,12 +907,17 @@ _type_from_type_reference :: proc(
 	base_obj := ct.store_object(&c.store, base_type)
 	if base_obj != nil && len(base_obj.type_params) > 0 {
 		// Copy type_params because evaluating type arguments may grow store arrays.
-		tparams, _ := make([]ct.Type_Id, len(base_obj.type_params), c.heap_alloc)
-		defer delete(tparams, c.heap_alloc)
-		copy(tparams, base_obj.type_params)
+		tp_stack: [8]ct.Type_Id = ---
+		tparams, tp_heap := _stack_or_heap_copy(base_obj.type_params, tp_stack[:], c.heap_alloc)
+		defer if tp_heap {
+			delete(tparams, c.heap_alloc)
+		}
 
-		args, ok := _resolve_and_check_type_args(c, file_id, ref.span, tparams, ref.type_arguments)
-		defer delete(args, c.heap_alloc)
+		args_stack: [8]ct.Type_Id = ---
+		args, args_heap, ok := _resolve_and_check_type_args_buf(c, file_id, ref.span, tparams, ref.type_arguments, args_stack[:])
+		defer if args_heap {
+			delete(args, c.heap_alloc)
+		}
 		if !ok {
 			return ct.TYPE_ERROR
 		}
@@ -903,13 +932,14 @@ _type_from_type_reference :: proc(
 }
 
 @(private = "package", require_results)
-_resolve_and_check_type_args :: proc(
+_resolve_and_check_type_args_buf :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	span: sp.Span,
 	tparams: []ct.Type_Id,
 	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
-) -> ([]ct.Type_Id, bool) {
+	stack_buf: []ct.Type_Id,
+) -> (args: []ct.Type_Id, on_heap: bool, ok: bool) {
 	provided := 0
 	if ta_node != nil {
 		provided = len(ta_node.params)
@@ -932,12 +962,12 @@ _resolve_and_check_type_args :: proc(
 			"valid type argument count",
 			"",
 		)
-		return nil, false
+		return nil, false, false
 	}
 
-	args, err := make([]ct.Type_Id, len(tparams), c.heap_alloc)
-	if err != nil {
-		return nil, false
+	args, on_heap = _stack_or_heap_alloc(ct.Type_Id, stack_buf, len(tparams), c.heap_alloc)
+	if len(args) != len(tparams) {
+		return nil, false, false
 	}
 	for i in 0 ..< provided {
 		args[i] = get_type_from_type_node(c, file_id, ta_node.params[i])
@@ -953,24 +983,47 @@ _resolve_and_check_type_args :: proc(
 		args[i] = def_t
 	}
 
-	// Validate constraints on provided concrete arguments.
-	mapper, _ := ct.make_array_mapper(&c.store, tparams, args)
+	// Validate constraints on provided concrete arguments (only allocate mapper if any param has a constraint!).
+	has_constraint := false
 	for i in 0 ..< provided {
-		tp := ct.store_type_param(&c.store, tparams[i])
-		if tp == nil || tp.constraint == ct.TYPE_NONE {
-			continue
+		if tp := ct.store_type_param(&c.store, tparams[i]); tp != nil && tp.constraint != ct.TYPE_NONE {
+			if args[i] != ct.TYPE_ERROR && args[i] != ct.TYPE_ANY {
+				has_constraint = true
+				break
+			}
 		}
-		if args[i] == ct.TYPE_ERROR || args[i] == ct.TYPE_ANY {
-			continue
-		}
-		inst_constraint := instantiate_type(c, tp.constraint, mapper)
-		if !is_type_assignable_to(c, args[i], inst_constraint) {
-			arg_span := ast.ts_type_span(ta_node.params[i])
-			emit_assign_error(c, file_id, arg_span, diag.DIAG_T_TYPE_ARG_CONSTRAINT, args[i], inst_constraint, "type_arg_constraint")
+	}
+	if has_constraint {
+		mapper, _ := ct.make_array_mapper(&c.store, tparams, args)
+		for i in 0 ..< provided {
+			tp := ct.store_type_param(&c.store, tparams[i])
+			if tp == nil || tp.constraint == ct.TYPE_NONE {
+				continue
+			}
+			if args[i] == ct.TYPE_ERROR || args[i] == ct.TYPE_ANY {
+				continue
+			}
+			inst_constraint := instantiate_type(c, tp.constraint, mapper)
+			if !is_type_assignable_to(c, args[i], inst_constraint) {
+				arg_span := ast.ts_type_span(ta_node.params[i])
+				emit_assign_error(c, file_id, arg_span, diag.DIAG_T_TYPE_ARG_CONSTRAINT, args[i], inst_constraint, "type_arg_constraint")
+			}
 		}
 	}
 
-	return args, true
+	return args, on_heap, true
+}
+
+@(private = "package", require_results)
+_resolve_and_check_type_args :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	span: sp.Span,
+	tparams: []ct.Type_Id,
+	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
+) -> ([]ct.Type_Id, bool) {
+	args, _, ok := _resolve_and_check_type_args_buf(c, file_id, span, tparams, ta_node, nil)
+	return args, ok
 }
 
 @(private = "file", require_results)
@@ -992,11 +1045,17 @@ _instantiate_type_alias_ref :: proc(
 		return get_declared_type_of_symbol(c, sym.id)
 	}
 
-	tparams := _resolve_type_param_list(c, decl_file, decl_node.type_parameters)
-	defer delete(tparams, c.heap_alloc)
+	tp_stack: [8]ct.Type_Id = ---
+	tparams, tp_heap := _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+	defer if tp_heap {
+		delete(tparams, c.heap_alloc)
+	}
 
-	args, ok := _resolve_and_check_type_args(c, file_id, ref.span, tparams, ref.type_arguments)
-	defer delete(args, c.heap_alloc)
+	args_stack: [8]ct.Type_Id = ---
+	args, args_heap, ok := _resolve_and_check_type_args_buf(c, file_id, ref.span, tparams, ref.type_arguments, args_stack[:])
+	defer if args_heap {
+		delete(args, c.heap_alloc)
+	}
 	if !ok {
 		return ct.TYPE_ERROR
 	}
@@ -1568,17 +1627,18 @@ _resolve_import_type_qualifier :: proc(
 // =============================================================================
 
 @(private = "package", require_results)
-_resolve_type_param_list :: proc(
+_resolve_type_param_list_buf :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	decl: ^ast.Ts_Type_Parameter_Declaration,
-) -> []ct.Type_Id {
+	stack_buf: []ct.Type_Id,
+) -> (out: []ct.Type_Id, on_heap: bool) {
 	if decl == nil || len(decl.params) == 0 {
-		return nil
+		return nil, false
 	}
-	out, err := make([]ct.Type_Id, len(decl.params), c.heap_alloc)
-	if err != nil {
-		return nil
+	out, on_heap = _stack_or_heap_alloc(ct.Type_Id, stack_buf, len(decl.params), c.heap_alloc)
+	if len(out) != len(decl.params) {
+		return nil, false
 	}
 	// First pass: register all type parameter shells so forward/mutual references (`<T, U extends T>`) resolve!
 	for &tp, i in decl.params {
@@ -1591,6 +1651,16 @@ _resolve_type_param_list :: proc(
 		}
 		_resolve_type_param_bounds(c, file_id, &tp, out[i])
 	}
+	return out, on_heap
+}
+
+@(private = "package", require_results)
+_resolve_type_param_list :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	decl: ^ast.Ts_Type_Parameter_Declaration,
+) -> []ct.Type_Id {
+	out, _ := _resolve_type_param_list_buf(c, file_id, decl, nil)
 	return out
 }
 
@@ -1729,9 +1799,11 @@ instantiate_type :: proc(
 		if u == nil || len(u.types) == 0 {
 			return type_id
 		}
-		orig, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(orig, c.heap_alloc)
-		copy(orig, u.types)
+		orig_stack: [16]ct.Type_Id = ---
+		orig, orig_heap := _stack_or_heap_copy(u.types, orig_stack[:], c.heap_alloc)
+		defer if orig_heap {
+			delete(orig, c.heap_alloc)
+		}
 		changed := false
 		for m, i in orig {
 			im := instantiate_type(c, m, mapper_id)
@@ -1751,9 +1823,11 @@ instantiate_type :: proc(
 		if inter == nil || len(inter.types) == 0 {
 			return type_id
 		}
-		orig, _ := make([]ct.Type_Id, len(inter.types), c.heap_alloc)
-		defer delete(orig, c.heap_alloc)
-		copy(orig, inter.types)
+		orig_stack: [16]ct.Type_Id = ---
+		orig, orig_heap := _stack_or_heap_copy(inter.types, orig_stack[:], c.heap_alloc)
+		defer if orig_heap {
+			delete(orig, c.heap_alloc)
+		}
 		changed := false
 		for m, i in orig {
 			im := instantiate_type(c, m, mapper_id)
@@ -1773,18 +1847,21 @@ instantiate_type :: proc(
 		if tup == nil || len(tup.elem_types) == 0 {
 			return type_id
 		}
-		elems, _ := make([]ct.Type_Id, len(tup.elem_types), c.heap_alloc)
-		defer delete(elems, c.heap_alloc)
-		flags, _ := make([]ct.Tuple_Elem_Flags, len(tup.elem_flags), c.heap_alloc)
-		defer delete(flags, c.heap_alloc)
-		names: []str.Atom
-		if len(tup.elem_names) > 0 {
-			names, _ = make([]str.Atom, len(tup.elem_names), c.heap_alloc)
-			copy(names, tup.elem_names)
+		elems_stack: [8]ct.Type_Id = ---
+		elems, elems_heap := _stack_or_heap_copy(tup.elem_types, elems_stack[:], c.heap_alloc)
+		defer if elems_heap {
+			delete(elems, c.heap_alloc)
 		}
-		defer delete(names, c.heap_alloc)
-		copy(elems, tup.elem_types)
-		copy(flags, tup.elem_flags)
+		flags_stack: [8]ct.Tuple_Elem_Flags = ---
+		flags, flags_heap := _stack_or_heap_copy(tup.elem_flags, flags_stack[:], c.heap_alloc)
+		defer if flags_heap {
+			delete(flags, c.heap_alloc)
+		}
+		names_stack: [8]str.Atom = ---
+		names, names_heap := _stack_or_heap_copy(tup.elem_names, names_stack[:], c.heap_alloc)
+		defer if names_heap {
+			delete(names, c.heap_alloc)
+		}
 		is_ro := tup.is_readonly
 
 		changed := false
@@ -2035,9 +2112,11 @@ _instantiate_object_type :: proc(
 	// Generic type reference `Foo<T, U>` -> instantiate its type arguments and intern via `make_type_reference`!
 	if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE && len(obj.type_args) > 0 {
 		target := obj.target
-		args, _ := make([]ct.Type_Id, len(obj.type_args), c.heap_alloc)
-		defer delete(args, c.heap_alloc)
-		copy(args, obj.type_args)
+		args_stack: [8]ct.Type_Id = ---
+		args, args_heap := _stack_or_heap_copy(obj.type_args, args_stack[:], c.heap_alloc)
+		defer if args_heap {
+			delete(args, c.heap_alloc)
+		}
 		changed := false
 		for a, i in args {
 			ia := instantiate_type(c, a, mapper_id)
@@ -2059,9 +2138,11 @@ _instantiate_object_type :: proc(
 		if len(obj.type_params) == 0 {
 			return type_id
 		}
-		tparams, _ := make([]ct.Type_Id, len(obj.type_params), c.heap_alloc)
-		defer delete(tparams, c.heap_alloc)
-		copy(tparams, obj.type_params)
+		tp_stack: [8]ct.Type_Id = ---
+		tparams, tp_heap := _stack_or_heap_copy(obj.type_params, tp_stack[:], c.heap_alloc)
+		defer if tp_heap {
+			delete(tparams, c.heap_alloc)
+		}
 		changed := false
 		for tp, i in tparams {
 			mapped := _apply_mapper_to_type_param(c, tp, mapper_id)
@@ -2089,21 +2170,29 @@ _instantiate_object_type :: proc(
 	}
 
 	// Snapshot members before creating new object (store may grow).
-	props_snap, _ := make([]ct.Prop_Info, len(obj.props), c.heap_alloc)
-	defer delete(props_snap, c.heap_alloc)
-	copy(props_snap, obj.props[:])
+	props_stack: [16]ct.Prop_Info = ---
+	props_snap, props_heap := _stack_or_heap_copy(obj.props[:], props_stack[:], c.heap_alloc)
+	defer if props_heap {
+		delete(props_snap, c.heap_alloc)
+	}
 
-	calls_snap, _ := make([]ct.Sig_Id, len(obj.call_sigs), c.heap_alloc)
-	defer delete(calls_snap, c.heap_alloc)
-	copy(calls_snap, obj.call_sigs[:])
+	calls_stack: [8]ct.Sig_Id = ---
+	calls_snap, calls_heap := _stack_or_heap_copy(obj.call_sigs[:], calls_stack[:], c.heap_alloc)
+	defer if calls_heap {
+		delete(calls_snap, c.heap_alloc)
+	}
 
-	ctors_snap, _ := make([]ct.Sig_Id, len(obj.construct_sigs), c.heap_alloc)
-	defer delete(ctors_snap, c.heap_alloc)
-	copy(ctors_snap, obj.construct_sigs[:])
+	ctors_stack: [8]ct.Sig_Id = ---
+	ctors_snap, ctors_heap := _stack_or_heap_copy(obj.construct_sigs[:], ctors_stack[:], c.heap_alloc)
+	defer if ctors_heap {
+		delete(ctors_snap, c.heap_alloc)
+	}
 
-	idx_snap, _ := make([]ct.Index_Info, len(obj.index_infos), c.heap_alloc)
-	defer delete(idx_snap, c.heap_alloc)
-	copy(idx_snap, obj.index_infos[:])
+	idx_stack: [4]ct.Index_Info = ---
+	idx_snap, idx_heap := _stack_or_heap_copy(obj.index_infos[:], idx_stack[:], c.heap_alloc)
+	defer if idx_heap {
+		delete(idx_snap, c.heap_alloc)
+	}
 
 	orig_flags := h.object_flags
 	orig_sym := h.symbol
@@ -2167,23 +2256,45 @@ instantiate_signature :: proc(
 	}
 	s := sig^
 
-	params_copy, _ := make([]ct.Param_Info, len(s.params), c.heap_alloc)
-	defer delete(params_copy, c.heap_alloc)
-	copy(params_copy, s.params)
+	params_stack: [8]ct.Param_Info = ---
+	params_copy, params_heap := _stack_or_heap_copy(s.params, params_stack[:], c.heap_alloc)
+	defer if params_heap {
+		delete(params_copy, c.heap_alloc)
+	}
+	changed := false
 	for &p in params_copy {
-		p.type_id = instantiate_type(c, p.type_id, mapper_id)
+		nt := instantiate_type(c, p.type_id, mapper_id)
+		if nt != p.type_id {
+			p.type_id = nt
+			changed = true
+		}
 	}
 
 	new_this := instantiate_type(c, s.this_param, mapper_id) if s.this_param != ct.TYPE_NONE else ct.TYPE_NONE
+	if new_this != s.this_param {
+		changed = true
+	}
 	new_ret := instantiate_type(c, s.return_type, mapper_id)
+	if new_ret != s.return_type {
+		changed = true
+	}
 	new_pred := s.predicate
 	if new_pred.type_id != ct.TYPE_NONE {
-		new_pred.type_id = instantiate_type(c, new_pred.type_id, mapper_id)
+		nt := instantiate_type(c, new_pred.type_id, mapper_id)
+		if nt != new_pred.type_id {
+			new_pred.type_id = nt
+			changed = true
+		}
 	}
 
 	new_tparams := s.type_params
-	if erase_type_params {
+	if erase_type_params && len(s.type_params) > 0 {
 		new_tparams = nil
+		changed = true
+	}
+
+	if !changed {
+		return sig_id
 	}
 
 	new_id, _ := ct.store_add_signature(&c.store, ct.Signature{

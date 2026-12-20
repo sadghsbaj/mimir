@@ -1071,11 +1071,17 @@ _merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id) {
 				if len(this_tps) > 0 {
 					src_obj_id = target
 					total := len(tobj.type_params) + len(this_tps)
-					srcs, _ := make([]ct.Type_Id, total, c.heap_alloc)
-					tgts, _ := make([]ct.Type_Id, total, c.heap_alloc)
+					srcs_stack: [16]ct.Type_Id = ---
+					tgts_stack: [16]ct.Type_Id = ---
+					srcs, srcs_heap := _stack_or_heap_alloc(ct.Type_Id, srcs_stack[:], total, c.heap_alloc)
+					tgts, tgts_heap := _stack_or_heap_alloc(ct.Type_Id, tgts_stack[:], total, c.heap_alloc)
 					defer {
-						delete(srcs, c.heap_alloc)
-						delete(tgts, c.heap_alloc)
+						if srcs_heap {
+							delete(srcs, c.heap_alloc)
+						}
+						if tgts_heap {
+							delete(tgts, c.heap_alloc)
+						}
 					}
 					n_tp := min(len(tobj.type_params), len(ref_obj.type_args))
 					for i in 0 ..< n_tp {
@@ -1100,21 +1106,29 @@ _merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id) {
 	}
 
 	// Snapshot base members (store could grow during add_prop rehash, though objects slice doesn't move here).
-	props_snap, _ := make([]ct.Prop_Info, len(base.props), c.heap_alloc)
-	defer delete(props_snap, c.heap_alloc)
-	copy(props_snap, base.props[:])
+	props_stack: [16]ct.Prop_Info = ---
+	props_snap, props_heap := _stack_or_heap_copy(base.props[:], props_stack[:], c.heap_alloc)
+	defer if props_heap {
+		delete(props_snap, c.heap_alloc)
+	}
 
-	calls_snap, _ := make([]ct.Sig_Id, len(base.call_sigs), c.heap_alloc)
-	defer delete(calls_snap, c.heap_alloc)
-	copy(calls_snap, base.call_sigs[:])
+	calls_stack: [8]ct.Sig_Id = ---
+	calls_snap, calls_heap := _stack_or_heap_copy(base.call_sigs[:], calls_stack[:], c.heap_alloc)
+	defer if calls_heap {
+		delete(calls_snap, c.heap_alloc)
+	}
 
-	ctors_snap, _ := make([]ct.Sig_Id, len(base.construct_sigs), c.heap_alloc)
-	defer delete(ctors_snap, c.heap_alloc)
-	copy(ctors_snap, base.construct_sigs[:])
+	ctors_stack: [8]ct.Sig_Id = ---
+	ctors_snap, ctors_heap := _stack_or_heap_copy(base.construct_sigs[:], ctors_stack[:], c.heap_alloc)
+	defer if ctors_heap {
+		delete(ctors_snap, c.heap_alloc)
+	}
 
-	idx_snap, _ := make([]ct.Index_Info, len(base.index_infos), c.heap_alloc)
-	defer delete(idx_snap, c.heap_alloc)
-	copy(idx_snap, base.index_infos[:])
+	idx_stack: [4]ct.Index_Info = ---
+	idx_snap, idx_heap := _stack_or_heap_copy(base.index_infos[:], idx_stack[:], c.heap_alloc)
+	defer if idx_heap {
+		delete(idx_snap, c.heap_alloc)
+	}
 
 	for p in props_snap {
 		dst = ct.store_object(&c.store, dst_id)
@@ -2181,9 +2195,12 @@ unwrap_awaited_type :: proc(c: ^Checker, type_id: ct.Type_Id, depth: int = 0) ->
 		if u == nil || len(u.types) == 0 {
 			return type_id
 		}
-		parts, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(parts, c.heap_alloc)
-		for m, i in u.types {
+		parts_stack: [16]ct.Type_Id = ---
+		parts, parts_heap := _stack_or_heap_copy(u.types, parts_stack[:], c.heap_alloc)
+		defer if parts_heap {
+			delete(parts, c.heap_alloc)
+		}
+		for m, i in parts {
 			parts[i] = unwrap_awaited_type(c, m, depth + 1)
 		}
 		res, _ := ct.make_union(&c.store, parts)
@@ -2336,16 +2353,26 @@ _get_or_create_ref_mapper :: proc(c: ^Checker, ref_id, target: ct.Type_Id) -> ct
 		return ct.MAPPER_ID_NONE
 	}
 
-	tp_copy, e1 := make([]ct.Type_Id, total, c.heap_alloc)
-	args_copy, e2 := make([]ct.Type_Id, total, c.heap_alloc)
-	if e1 != nil || e2 != nil {
-		delete(tp_copy, c.heap_alloc)
-		delete(args_copy, c.heap_alloc)
+	tp_stack: [16]ct.Type_Id = ---
+	args_stack: [16]ct.Type_Id = ---
+	tp_copy, tp_heap := _stack_or_heap_alloc(ct.Type_Id, tp_stack[:], total, c.heap_alloc)
+	args_copy, args_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], total, c.heap_alloc)
+	if len(tp_copy) != total || len(args_copy) != total {
+		if tp_heap {
+			delete(tp_copy, c.heap_alloc)
+		}
+		if args_heap {
+			delete(args_copy, c.heap_alloc)
+		}
 		return ct.MAPPER_ID_NONE
 	}
 	defer {
-		delete(tp_copy, c.heap_alloc)
-		delete(args_copy, c.heap_alloc)
+		if tp_heap {
+			delete(tp_copy, c.heap_alloc)
+		}
+		if args_heap {
+			delete(args_copy, c.heap_alloc)
+		}
 	}
 	for i in 0 ..< n_tp {
 		tp_copy[i] = tobj.type_params[i]
@@ -2494,12 +2521,17 @@ get_property_of_type :: proc(
 		if u == nil || len(u.types) == 0 {
 			return {}, false
 		}
-		members_copy, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(members_copy, c.heap_alloc)
-		copy(members_copy, u.types)
+		members_stack: [16]ct.Type_Id = ---
+		members_copy, members_heap := _stack_or_heap_copy(u.types, members_stack[:], c.heap_alloc)
+		defer if members_heap {
+			delete(members_copy, c.heap_alloc)
+		}
 
-		prop_types, _ := make([]ct.Type_Id, len(members_copy), c.heap_alloc)
-		defer delete(prop_types, c.heap_alloc)
+		prop_stack: [16]ct.Type_Id = ---
+		prop_types, prop_heap := _stack_or_heap_alloc(ct.Type_Id, prop_stack[:], len(members_copy), c.heap_alloc)
+		defer if prop_heap {
+			delete(prop_types, c.heap_alloc)
+		}
 		any_opt := false
 		any_ro := false
 		for m, i in members_copy {
@@ -2534,18 +2566,24 @@ get_property_of_type :: proc(
 		if inter == nil || len(inter.types) == 0 {
 			return {}, false
 		}
-		members_copy, _ := make([]ct.Type_Id, len(inter.types), c.heap_alloc)
-		defer delete(members_copy, c.heap_alloc)
-		copy(members_copy, inter.types)
+		members_stack: [16]ct.Type_Id = ---
+		members_copy, members_heap := _stack_or_heap_copy(inter.types, members_stack[:], c.heap_alloc)
+		defer if members_heap {
+			delete(members_copy, c.heap_alloc)
+		}
 
-		found_types, _ := make([dynamic]ct.Type_Id, 0, len(members_copy), c.heap_alloc)
-		defer delete(found_types)
+		found_stack: [16]ct.Type_Id = ---
+		found_buf, found_heap := _stack_or_heap_alloc(ct.Type_Id, found_stack[:], len(members_copy), c.heap_alloc)
+		defer if found_heap {
+			delete(found_buf, c.heap_alloc)
+		}
+		found_len := 0
 		first_prop: ct.Prop_Info
 		all_opt := true
 		all_ro := true
 		for m in members_copy {
 			if p, ok := get_property_of_type(c, m, prop_name); ok {
-				if len(found_types) == 0 {
+				if found_len == 0 {
 					first_prop = p
 				}
 				if .Optional not_in p.flags {
@@ -2554,13 +2592,16 @@ get_property_of_type :: proc(
 				if .Readonly not_in p.flags {
 					all_ro = false
 				}
-				_, _ = append(&found_types, p.type_id)
+				if found_len < len(found_buf) {
+					found_buf[found_len] = p.type_id
+					found_len += 1
+				}
 			}
 		}
-		if len(found_types) == 0 {
+		if found_len == 0 {
 			return {}, false
 		}
-		res_t, _ := ct.make_intersection(&c.store, found_types[:])
+		res_t, _ := ct.make_intersection(&c.store, found_buf[:found_len])
 		pf := first_prop.flags - {.Optional, .Readonly}
 		if all_opt {
 			pf += {.Optional}
@@ -2731,9 +2772,12 @@ widen_fresh_type :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
 			return id
 		}
 		changed := false
-		parts, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(parts, c.heap_alloc)
-		for m, i in u.types {
+		parts_stack: [16]ct.Type_Id = ---
+		parts, parts_heap := _stack_or_heap_copy(u.types, parts_stack[:], c.heap_alloc)
+		defer if parts_heap {
+			delete(parts, c.heap_alloc)
+		}
+		for m, i in parts {
 			wm := widen_fresh_type(c, m)
 			if wm != m {
 				changed = true
@@ -3175,18 +3219,23 @@ _rebind_instantiated_sig_tparams :: proc(
 	if sig == nil || len(sig.type_params) == 0 {
 		return sig_id
 	}
-	old_tps, err := make([]ct.Type_Id, len(sig.type_params), c.heap_alloc)
-	if err != nil {
+	old_stack: [8]ct.Type_Id = ---
+	old_tps, old_heap := _stack_or_heap_copy(sig.type_params, old_stack[:], c.heap_alloc)
+	if len(old_tps) == 0 {
 		return sig_id
 	}
-	defer delete(old_tps, c.heap_alloc)
-	copy(old_tps, sig.type_params)
+	defer if old_heap {
+		delete(old_tps, c.heap_alloc)
+	}
 
-	new_tps, err2 := make([]ct.Type_Id, len(old_tps), c.heap_alloc)
-	if err2 != nil {
+	new_stack: [8]ct.Type_Id = ---
+	new_tps, new_heap := _stack_or_heap_alloc(ct.Type_Id, new_stack[:], len(old_tps), c.heap_alloc)
+	if len(new_tps) != len(old_tps) {
 		return sig_id
 	}
-	defer delete(new_tps, c.heap_alloc)
+	defer if new_heap {
+		delete(new_tps, c.heap_alloc)
+	}
 
 	any_changed := false
 	for tp, i in old_tps {

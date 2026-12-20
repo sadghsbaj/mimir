@@ -223,7 +223,7 @@ _cache_for_kind :: #force_inline proc "contextless" (c: ^Checker, kind: Relation
 
 // O(1) bitflag fast-path relation check returning .True, .False, or .Unknown (needs structural check).
 @(require_results)
-is_simple_type_related_to :: proc(
+is_simple_type_related_to :: proc "contextless" (
 	c: ^Checker,
 	source, target: ct.Type_Id,
 	kind: Relation_Kind,
@@ -1713,12 +1713,14 @@ _relate_intersection_source_to_object :: proc(
 	}
 
 	// Copy member list because recursive calls may reallocate store slices.
-	m_copy, err := make([]ct.Type_Id, len(members), c.heap_alloc)
-	if err != nil {
+	m_stack: [16]ct.Type_Id = ---
+	m_copy, m_heap := _stack_or_heap_copy(members, m_stack[:], c.heap_alloc)
+	if len(m_copy) == 0 && len(members) > 0 {
 		return .False
 	}
-	defer delete(m_copy, c.heap_alloc)
-	copy(m_copy, members)
+	defer if m_heap {
+		delete(m_copy, c.heap_alloc)
+	}
 
 	result := ct.Ternary.True
 
@@ -2653,19 +2655,27 @@ _relate_same_target_via_variance :: proc(
 		return .Unknown, false
 	}
 
-	s_args, e1 := make([]ct.Type_Id, n, c.heap_alloc)
-	t_args, e2 := make([]ct.Type_Id, n, c.heap_alloc)
-	if e1 != nil || e2 != nil {
-		delete(s_args, c.heap_alloc)
-		delete(t_args, c.heap_alloc)
+	s_stack: [8]ct.Type_Id = ---
+	t_stack: [8]ct.Type_Id = ---
+	s_args, s_heap := _stack_or_heap_copy(sobj.type_args[:n], s_stack[:], c.heap_alloc)
+	t_args, t_heap := _stack_or_heap_copy(tobj.type_args[:n], t_stack[:], c.heap_alloc)
+	if len(s_args) != n || len(t_args) != n {
+		if s_heap {
+			delete(s_args, c.heap_alloc)
+		}
+		if t_heap {
+			delete(t_args, c.heap_alloc)
+		}
 		return .Unknown, false
 	}
 	defer {
-		delete(s_args, c.heap_alloc)
-		delete(t_args, c.heap_alloc)
+		if s_heap {
+			delete(s_args, c.heap_alloc)
+		}
+		if t_heap {
+			delete(t_args, c.heap_alloc)
+		}
 	}
-	copy(s_args, sobj.type_args[:n])
-	copy(t_args, tobj.type_args[:n])
 
 	result := ct.Ternary.True
 	for i in 0 ..< n {

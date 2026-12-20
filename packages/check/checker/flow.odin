@@ -64,10 +64,11 @@ Flow_Loop_Entry :: struct {
 	serial:  u32,
 }
 
-// Per-file lazy bitset of symbols that have at least one write/assignment/update target.
+// Per-file lazy compact list of symbols that have at least one write/assignment/update target.
+// Stored sorted & deduplicated in c.arena (nil when zero symbols are mutated in the file!).
 File_Mutated_Symbols :: struct {
+	syms:     []binder.Symbol_Id,
 	computed: bool,
-	bits:     []u64,
 }
 
 // Direct-mapped 32-byte checkpoint memo slot (zero Type_Info, arena-backed).
@@ -425,6 +426,13 @@ get_flow_type_of_reference :: proc(
 		return _run_evolving_array_walk(c, file_id, f, flow_id, canon_sym)
 	}
 
+	// Fast-path: at an isolated `.Start` node (no preceding statements/conditions and no enclosing
+	// closure flow), neither destructured-union narrowing nor direct CFA can refine `declared_t`.
+	start_fn := f.flow_nodes[flow_id]
+	if (.Start in start_fn.flags) && binder.flow_node_antecedent(start_fn) == binder.FLOW_ID_NONE {
+		return declared_t
+	}
+
 	// Destructured discriminated unions (`const { kind, value } = action; if (kind === "num") value.toFixed();`):
 	// if `canon_sym` is an immutable binding destructured from a union, narrow the source union via
 	// sibling discriminant bindings first, then project our property and apply direct narrowing!
@@ -475,6 +483,9 @@ get_flow_type_of_this :: proc(
 	if flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
 		return declared_t
 	}
+	if .Start in f.flow_nodes[flow_id].flags {
+		return declared_t
+	}
 	target := Flow_Target{is_this = true, valid = true}
 	return _run_flow_walk(c, file_id, f, flow_id, target, declared_t)
 }
@@ -502,6 +513,10 @@ get_flow_type_of_member :: proc(
 	if flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
 		return declared_t
 	}
+	// Member targets (`prop_len > 0`) never cross `.Start` closure boundaries.
+	if .Start in f.flow_nodes[flow_id].flags {
+		return declared_t
+	}
 	target := _extract_flow_target(c, file_id, expr)
 	if !target.valid {
 		return declared_t
@@ -525,7 +540,9 @@ is_flow_reachable :: proc(
 		return false
 	}
 	memo_start := len(c.flow_state.bool_memo)
-	defer resize(&c.flow_state.bool_memo, memo_start)
+	defer if len(c.flow_state.bool_memo) != memo_start {
+		resize(&c.flow_state.bool_memo, memo_start)
+	}
 	depth := 0
 	return _is_flow_reachable_walk(c, file_id, f, flow_id, memo_start, &depth)
 }
@@ -547,7 +564,9 @@ is_symbol_definitely_assigned :: proc(
 	}
 	canon := binder.get_canonical_symbol(c.pb, sym_id)
 	memo_start := len(c.flow_state.bool_memo)
-	defer resize(&c.flow_state.bool_memo, memo_start)
+	defer if len(c.flow_state.bool_memo) != memo_start {
+		resize(&c.flow_state.bool_memo, memo_start)
+	}
 	depth := 0
 	return _is_da_walk(c, file_id, f, flow_id, canon, memo_start, &depth)
 }
@@ -755,7 +774,9 @@ _run_flow_walk :: proc(
 ) -> ct.Type_Id {
 	fs := &c.flow_state
 	shared_start := len(fs.shared_flows)
-	defer resize(&fs.shared_flows, shared_start)
+	defer if len(fs.shared_flows) != shared_start {
+		resize(&fs.shared_flows, shared_start)
+	}
 
 	h1, h2 := _flow_walk_base_hash(file_id, target, declared_t, declared_t, false)
 	w := _Flow_Walk{
@@ -792,7 +813,9 @@ _run_evolving_array_walk :: proc(
 ) -> ct.Type_Id {
 	fs := &c.flow_state
 	shared_start := len(fs.shared_flows)
-	defer resize(&fs.shared_flows, shared_start)
+	defer if len(fs.shared_flows) != shared_start {
+		resize(&fs.shared_flows, shared_start)
+	}
 
 	target := Flow_Target{
 		base_sym = sym_id,
@@ -1260,7 +1283,9 @@ _get_type_at_loop_label :: proc(
 	pass_shared_start := len(fs.shared_flows)
 	for _ in 0 ..< MAX_LOOP_FIXED_POINT_PASS {
 		changed := false
-		resize(&fs.shared_flows, pass_shared_start)
+		if len(fs.shared_flows) != pass_shared_start {
+			resize(&fs.shared_flows, pass_shared_start)
+		}
 		for edge in edges[1:] {
 			back_res := _get_type_at_flow_node(w, edge)
 			if w.bailed {
@@ -1280,7 +1305,9 @@ _get_type_at_loop_label :: proc(
 				fs.active_loops[loop_idx].type_id = accum
 				changed = true
 				if !w.is_evolving && accum == w.declared_type && w.declared_type == w.initial_type {
-					resize(&fs.shared_flows, pass_shared_start)
+					if len(fs.shared_flows) != pass_shared_start {
+						resize(&fs.shared_flows, pass_shared_start)
+					}
 					return Flow_Result{type_id = accum, incomplete = entry_res.incomplete}
 				}
 			}
@@ -1289,7 +1316,9 @@ _get_type_at_loop_label :: proc(
 			break
 		}
 	}
-	resize(&fs.shared_flows, pass_shared_start)
+	if len(fs.shared_flows) != pass_shared_start {
+		resize(&fs.shared_flows, pass_shared_start)
+	}
 	return Flow_Result{type_id = accum, incomplete = entry_res.incomplete}
 }
 
@@ -2399,22 +2428,18 @@ _narrow_by_discriminant_equality :: proc(
 	if u == nil {
 		return t
 	}
-	snap_stack: [16]ct.Type_Id
-	snap: []ct.Type_Id
-	snap_heap := false
-	if len(u.types) <= len(snap_stack) {
-		snap = snap_stack[:len(u.types)]
-	} else {
-		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		snap_heap = true
-	}
+	snap_stack: [16]ct.Type_Id = ---
+	snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
 	defer if snap_heap {
 		delete(snap, c.heap_alloc)
 	}
-	copy(snap, u.types)
 
-	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-	defer delete(kept)
+	kept_stack: [16]ct.Type_Id = ---
+	kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+	defer if kept_heap {
+		delete(kept_buf, c.heap_alloc)
+	}
+	kept_len := 0
 	for m in snap {
 		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
 		if !found {
@@ -2422,11 +2447,12 @@ _narrow_by_discriminant_equality :: proc(
 			prop_t = ct.TYPE_UNDEFINED
 		}
 		narrowed := _narrow_type_by_equality_type(c, prop_t, op, val_t, assume_true)
-		if narrowed != ct.TYPE_NEVER {
-			_, _ = append(&kept, m)
+		if narrowed != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+			kept_buf[kept_len] = m
+			kept_len += 1
 		}
 	}
-	res, _ := ct.make_union(&c.store, kept[:])
+	res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 	return res
 }
 
@@ -2444,33 +2470,30 @@ _narrow_by_discriminant_facts :: proc(
 	if u == nil {
 		return t
 	}
-	snap_stack: [16]ct.Type_Id
-	snap: []ct.Type_Id
-	snap_heap := false
-	if len(u.types) <= len(snap_stack) {
-		snap = snap_stack[:len(u.types)]
-	} else {
-		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		snap_heap = true
-	}
+	snap_stack: [16]ct.Type_Id = ---
+	snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
 	defer if snap_heap {
 		delete(snap, c.heap_alloc)
 	}
-	copy(snap, u.types)
 
-	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-	defer delete(kept)
+	kept_stack: [16]ct.Type_Id = ---
+	kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+	defer if kept_heap {
+		delete(kept_buf, c.heap_alloc)
+	}
+	kept_len := 0
 	for m in snap {
 		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
 		if !found {
 			prop_t = ct.TYPE_UNDEFINED
 		}
 		narrowed := _get_adjusted_type_with_facts(c, prop_t, facts)
-		if narrowed != ct.TYPE_NEVER {
-			_, _ = append(&kept, m)
+		if narrowed != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+			kept_buf[kept_len] = m
+			kept_len += 1
 		}
 	}
-	res, _ := ct.make_union(&c.store, kept[:])
+	res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 	return res
 }
 
@@ -2489,33 +2512,30 @@ _narrow_by_discriminant_typeof :: proc(
 	if u == nil {
 		return t
 	}
-	snap_stack: [16]ct.Type_Id
-	snap: []ct.Type_Id
-	snap_heap := false
-	if len(u.types) <= len(snap_stack) {
-		snap = snap_stack[:len(u.types)]
-	} else {
-		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		snap_heap = true
-	}
+	snap_stack: [16]ct.Type_Id = ---
+	snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
 	defer if snap_heap {
 		delete(snap, c.heap_alloc)
 	}
-	copy(snap, u.types)
 
-	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-	defer delete(kept)
+	kept_stack: [16]ct.Type_Id = ---
+	kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+	defer if kept_heap {
+		delete(kept_buf, c.heap_alloc)
+	}
+	kept_len := 0
 	for m in snap {
 		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
 		if !found {
 			prop_t = ct.TYPE_UNDEFINED
 		}
 		narrowed := _narrow_type_by_typeof_name(c, prop_t, type_name, assume_true)
-		if narrowed != ct.TYPE_NEVER {
-			_, _ = append(&kept, m)
+		if narrowed != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+			kept_buf[kept_len] = m
+			kept_len += 1
 		}
 	}
-	res, _ := ct.make_union(&c.store, kept[:])
+	res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 	return res
 }
 
@@ -2592,9 +2612,11 @@ _some_constituent_has_in_prop :: proc(
 		if u == nil {
 			return false
 		}
-		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(snap, c.heap_alloc)
-		copy(snap, u.types)
+		snap_stack: [16]ct.Type_Id = ---
+		snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
+		}
 		for m in snap {
 			if _constituent_has_in_prop_declared(c, m, prop_atom, key_t) {
 				return true
@@ -2638,17 +2660,24 @@ _filter_constituents_by_in :: proc(
 		if u == nil {
 			return ct.TYPE_NEVER
 		}
-		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(snap, c.heap_alloc)
-		copy(snap, u.types)
-		kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-		defer delete(kept)
+		snap_stack: [16]ct.Type_Id = ---
+		snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
+		}
+		kept_stack: [16]ct.Type_Id = ---
+		kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+		defer if kept_heap {
+			delete(kept_buf, c.heap_alloc)
+		}
+		kept_len := 0
 		for m in snap {
-			if _is_in_presence_possible(c, m, prop_atom, key_t, assume_true) {
-				_, _ = append(&kept, m)
+			if _is_in_presence_possible(c, m, prop_atom, key_t, assume_true) && kept_len < len(kept_buf) {
+				kept_buf[kept_len] = m
+				kept_len += 1
 			}
 		}
-		res, _ := ct.make_union(&c.store, kept[:])
+		res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 		return res
 	}
 	if _is_in_presence_possible(c, t, prop_atom, key_t, assume_true) {
@@ -2744,18 +2773,25 @@ _narrow_by_instanceof :: proc(
 
 @(private = "file", require_results)
 _get_instance_type_of_ctor :: proc(c: ^Checker, ctor_t: ct.Type_Id) -> ct.Type_Id {
-	sigs := _get_construct_signatures(c, ctor_t)
-	defer delete(sigs, c.heap_alloc)
+	sbuf: _Sig_Buf
+	defer _sig_buf_destroy(&sbuf)
+	_collect_signatures_buf(c, ctor_t, true, &sbuf)
+	sigs := _sig_buf_slice(&sbuf)
 	if len(sigs) > 0 {
-		rets, _ := make([dynamic]ct.Type_Id, 0, len(sigs), c.heap_alloc)
-		defer delete(rets)
+		ret_stack: [16]ct.Type_Id = ---
+		ret_buf, ret_heap := _stack_or_heap_alloc(ct.Type_Id, ret_stack[:], len(sigs), c.heap_alloc)
+		defer if ret_heap {
+			delete(ret_buf, c.heap_alloc)
+		}
+		ret_len := 0
 		for sid in sigs {
-			if sig := ct.store_signature(&c.store, sid); sig != nil && sig.return_type != ct.TYPE_NONE {
-				_, _ = append(&rets, sig.return_type)
+			if sig := ct.store_signature(&c.store, sid); sig != nil && sig.return_type != ct.TYPE_NONE && ret_len < len(ret_buf) {
+				ret_buf[ret_len] = sig.return_type
+				ret_len += 1
 			}
 		}
-		if len(rets) > 0 {
-			u, _ := ct.make_union(&c.store, rets[:])
+		if ret_len > 0 {
+			u, _ := ct.make_union(&c.store, ret_buf[:ret_len])
 			return u
 		}
 	}
@@ -2826,17 +2862,24 @@ _narrow_by_array_is_array :: proc(
 			if u == nil {
 				return t
 			}
-			snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-			defer delete(snap, c.heap_alloc)
-			copy(snap, u.types)
-			kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-			defer delete(kept)
+			snap_stack: [16]ct.Type_Id = ---
+			snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
+			defer if snap_heap {
+				delete(snap, c.heap_alloc)
+			}
+			kept_stack: [16]ct.Type_Id = ---
+			kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+			defer if kept_heap {
+				delete(kept_buf, c.heap_alloc)
+			}
+			kept_len := 0
 			for m in snap {
-				if !_is_array_or_tuple_type(c, m) {
-					_, _ = append(&kept, m)
+				if !_is_array_or_tuple_type(c, m) && kept_len < len(kept_buf) {
+					kept_buf[kept_len] = m
+					kept_len += 1
 				}
 			}
-			res, _ := ct.make_union(&c.store, kept[:])
+			res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 			return res
 		}
 		if _is_array_or_tuple_type(c, t) {
@@ -2855,18 +2898,25 @@ _narrow_by_array_is_array :: proc(
 		if u == nil {
 			return ct.TYPE_NEVER
 		}
-		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(snap, c.heap_alloc)
-		copy(snap, u.types)
-		kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-		defer delete(kept)
+		snap_stack: [16]ct.Type_Id = ---
+		snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
+		}
+		kept_stack: [16]ct.Type_Id = ---
+		kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+		defer if kept_heap {
+			delete(kept_buf, c.heap_alloc)
+		}
+		kept_len := 0
 		for m in snap {
 			nm := _narrow_by_array_is_array(c, m, true)
-			if nm != ct.TYPE_NEVER {
-				_, _ = append(&kept, nm)
+			if nm != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+				kept_buf[kept_len] = nm
+				kept_len += 1
 			}
 		}
-		res, _ := ct.make_union(&c.store, kept[:])
+		res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 		return res
 	}
 	if _is_array_or_tuple_type(c, t) {
@@ -2893,31 +2943,28 @@ _narrow_by_discriminant_array :: proc(
 	if u == nil {
 		return t
 	}
-	snap_stack: [16]ct.Type_Id
-	snap: []ct.Type_Id
-	snap_heap := false
-	if len(u.types) <= len(snap_stack) {
-		snap = snap_stack[:len(u.types)]
-	} else {
-		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		snap_heap = true
-	}
+	snap_stack: [16]ct.Type_Id = ---
+	snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
 	defer if snap_heap {
 		delete(snap, c.heap_alloc)
 	}
-	copy(snap, u.types)
-	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-	defer delete(kept)
+	kept_stack: [16]ct.Type_Id = ---
+	kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+	defer if kept_heap {
+		delete(kept_buf, c.heap_alloc)
+	}
+	kept_len := 0
 	for m in snap {
 		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
 		if !found {
 			prop_t = ct.TYPE_UNDEFINED
 		}
-		if _narrow_by_array_is_array(c, prop_t, assume_true) != ct.TYPE_NEVER {
-			_, _ = append(&kept, m)
+		if _narrow_by_array_is_array(c, prop_t, assume_true) != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+			kept_buf[kept_len] = m
+			kept_len += 1
 		}
 	}
-	res, _ := ct.make_union(&c.store, kept[:])
+	res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 	return res
 }
 
@@ -2976,22 +3023,29 @@ _narrow_by_type_predicate :: proc(
 			if u == nil {
 				return t
 			}
-			snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-			defer delete(snap, c.heap_alloc)
-			copy(snap, u.types)
-			kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-			defer delete(kept)
+			snap_stack: [16]ct.Type_Id = ---
+			snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
+			defer if snap_heap {
+				delete(snap, c.heap_alloc)
+			}
+			kept_stack: [16]ct.Type_Id = ---
+			kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+			defer if kept_heap {
+				delete(kept_buf, c.heap_alloc)
+			}
+			kept_len := 0
 			props := arg_target.prop_chain[w.target.prop_len:disc_len]
 			for m in snap {
 				prop_t, found := _lookup_prop_chain_on_type(c, m, props)
 				if !found {
 					prop_t = ct.TYPE_UNDEFINED
 				}
-				if _get_narrowed_type(c, prop_t, pred.type_id, assume_true, false) != ct.TYPE_NEVER {
-					_, _ = append(&kept, m)
+				if _get_narrowed_type(c, prop_t, pred.type_id, assume_true, false) != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+					kept_buf[kept_len] = m
+					kept_len += 1
 				}
 			}
-			res, _ := ct.make_union(&c.store, kept[:])
+			res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 			return res
 		}
 	}
@@ -3015,18 +3069,25 @@ _get_narrowed_type :: proc(
 			if u == nil {
 				return ct.TYPE_NEVER
 			}
-			snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-			defer delete(snap, c.heap_alloc)
-			copy(snap, u.types)
-			kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-			defer delete(kept)
+			snap_stack: [16]ct.Type_Id = ---
+			snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
+			defer if snap_heap {
+				delete(snap, c.heap_alloc)
+			}
+			kept_stack: [16]ct.Type_Id = ---
+			kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+			defer if kept_heap {
+				delete(kept_buf, c.heap_alloc)
+			}
+			kept_len := 0
 			for m in snap {
 				excluded := _is_type_derived_or_subtype(c, m, candidate, check_derived)
-				if !excluded {
-					_, _ = append(&kept, m)
+				if !excluded && kept_len < len(kept_buf) {
+					kept_buf[kept_len] = m
+					kept_len += 1
 				}
 			}
-			res, _ := ct.make_union(&c.store, kept[:])
+			res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 			return res
 		}
 		if _is_type_derived_or_subtype(c, t, candidate, check_derived) {
@@ -3048,20 +3109,32 @@ _get_narrowed_type :: proc(
 		if u == nil {
 			return ct.TYPE_NEVER
 		}
-		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(snap, c.heap_alloc)
-		copy(snap, u.types)
-		kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-		defer delete(kept)
+		snap_stack: [16]ct.Type_Id = ---
+		snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
+		}
+		kept_stack: [16]ct.Type_Id = ---
+		kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+		defer if kept_heap {
+			delete(kept_buf, c.heap_alloc)
+		}
+		kept_len := 0
 		for m in snap {
 			if _is_type_derived_or_subtype(c, m, candidate, check_derived) {
-				_, _ = append(&kept, m)
+				if kept_len < len(kept_buf) {
+					kept_buf[kept_len] = m
+					kept_len += 1
+				}
 			} else if _is_type_derived_or_subtype(c, candidate, m, check_derived) {
-				_, _ = append(&kept, candidate)
+				if kept_len < len(kept_buf) {
+					kept_buf[kept_len] = candidate
+					kept_len += 1
+				}
 			}
 		}
-		if len(kept) > 0 {
-			res, _ := ct.make_union(&c.store, kept[:])
+		if kept_len > 0 {
+			res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 			return res
 		}
 	} else {
@@ -3188,8 +3261,13 @@ _narrow_by_switch_discriminant :: proc(
 	clause_start, clause_end: int,
 ) -> ct.Type_Id {
 	has_default := clause_start == clause_end
-	case_types, _ := make([dynamic]ct.Type_Id, 0, max(clause_end - clause_start, 1), c.heap_alloc)
-	defer delete(case_types)
+	clause_count := max(clause_end - clause_start, 0)
+	case_stack: [16]ct.Type_Id = ---
+	case_buf, case_heap := _stack_or_heap_alloc(ct.Type_Id, case_stack[:], clause_count, c.heap_alloc)
+	defer if case_heap {
+		delete(case_buf, c.heap_alloc)
+	}
+	case_len := 0
 
 	for i in clause_start ..< clause_end {
 		cs := sw.cases[i]
@@ -3202,14 +3280,15 @@ _narrow_by_switch_discriminant :: proc(
 		}
 		ct_t := _eval_flow_expr_type(c, file_id, cs.test)
 		nt := _narrow_type_by_equality_type(c, t, .Strict_Equality, ct_t, true)
-		if nt != ct.TYPE_NEVER {
-			_, _ = append(&case_types, nt)
+		if nt != ct.TYPE_NEVER && case_len < len(case_buf) {
+			case_buf[case_len] = nt
+			case_len += 1
 		}
 	}
 
 	case_union := ct.TYPE_NEVER
-	if len(case_types) > 0 {
-		case_union, _ = ct.make_union(&c.store, case_types[:])
+	if case_len > 0 {
+		case_union, _ = ct.make_union(&c.store, case_buf[:case_len])
 	}
 	if !has_default {
 		return case_union
@@ -3254,32 +3333,29 @@ _narrow_by_discriminant_switch :: proc(
 	if u == nil {
 		return t
 	}
-	snap_stack: [16]ct.Type_Id
-	snap: []ct.Type_Id
-	snap_heap := false
-	if len(u.types) <= len(snap_stack) {
-		snap = snap_stack[:len(u.types)]
-	} else {
-		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		snap_heap = true
-	}
+	snap_stack: [16]ct.Type_Id = ---
+	snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
 	defer if snap_heap {
 		delete(snap, c.heap_alloc)
 	}
-	copy(snap, u.types)
 
-	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-	defer delete(kept)
+	kept_stack: [16]ct.Type_Id = ---
+	kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+	defer if kept_heap {
+		delete(kept_buf, c.heap_alloc)
+	}
+	kept_len := 0
 	for m in snap {
 		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
 		if !found {
 			prop_t = ct.TYPE_UNDEFINED
 		}
-		if _narrow_by_switch_discriminant(c, file_id, prop_t, sw, clause_start, clause_end) != ct.TYPE_NEVER {
-			_, _ = append(&kept, m)
+		if _narrow_by_switch_discriminant(c, file_id, prop_t, sw, clause_start, clause_end) != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+			kept_buf[kept_len] = m
+			kept_len += 1
 		}
 	}
-	res, _ := ct.make_union(&c.store, kept[:])
+	res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 	return res
 }
 
@@ -3291,8 +3367,13 @@ _narrow_by_switch_typeof :: proc(
 	clause_start, clause_end: int,
 ) -> ct.Type_Id {
 	has_default := clause_start == clause_end
-	parts, _ := make([dynamic]ct.Type_Id, 0, max(clause_end - clause_start, 1), c.heap_alloc)
-	defer delete(parts)
+	clause_count := max(clause_end - clause_start, 0)
+	parts_stack: [16]ct.Type_Id = ---
+	parts_buf, parts_heap := _stack_or_heap_alloc(ct.Type_Id, parts_stack[:], clause_count, c.heap_alloc)
+	defer if parts_heap {
+		delete(parts_buf, c.heap_alloc)
+	}
+	parts_len := 0
 
 	for i in clause_start ..< clause_end {
 		cs := sw.cases[i]
@@ -3305,8 +3386,9 @@ _narrow_by_switch_typeof :: proc(
 		}
 		if lit_str, ok := _extract_string_literal_text(cs.test); ok {
 			nt := _narrow_type_by_typeof_name(c, t, lit_str, true)
-			if nt != ct.TYPE_NEVER {
-				_, _ = append(&parts, nt)
+			if nt != ct.TYPE_NEVER && parts_len < len(parts_buf) {
+				parts_buf[parts_len] = nt
+				parts_len += 1
 			}
 		} else {
 			return t
@@ -3314,8 +3396,8 @@ _narrow_by_switch_typeof :: proc(
 	}
 
 	case_union := ct.TYPE_NEVER
-	if len(parts) > 0 {
-		case_union, _ = ct.make_union(&c.store, parts[:])
+	if parts_len > 0 {
+		case_union, _ = ct.make_union(&c.store, parts_buf[:parts_len])
 	}
 	if !has_default {
 		return case_union
@@ -3355,31 +3437,28 @@ _narrow_by_discriminant_switch_typeof :: proc(
 	if u == nil {
 		return t
 	}
-	snap_stack: [16]ct.Type_Id
-	snap: []ct.Type_Id
-	snap_heap := false
-	if len(u.types) <= len(snap_stack) {
-		snap = snap_stack[:len(u.types)]
-	} else {
-		snap, _ = make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		snap_heap = true
-	}
+	snap_stack: [16]ct.Type_Id = ---
+	snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
 	defer if snap_heap {
 		delete(snap, c.heap_alloc)
 	}
-	copy(snap, u.types)
-	kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-	defer delete(kept)
+	kept_stack: [16]ct.Type_Id = ---
+	kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+	defer if kept_heap {
+		delete(kept_buf, c.heap_alloc)
+	}
+	kept_len := 0
 	for m in snap {
 		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
 		if !found {
 			prop_t = ct.TYPE_UNDEFINED
 		}
-		if _narrow_by_switch_typeof(c, prop_t, sw, clause_start, clause_end) != ct.TYPE_NEVER {
-			_, _ = append(&kept, m)
+		if _narrow_by_switch_typeof(c, prop_t, sw, clause_start, clause_end) != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+			kept_buf[kept_len] = m
+			kept_len += 1
 		}
 	}
-	res, _ := ct.make_union(&c.store, kept[:])
+	res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 	return res
 }
 
@@ -3410,17 +3489,23 @@ _narrow_by_switch_on_true :: proc(
 		}
 		return cur
 	}
-	parts, _ := make([dynamic]ct.Type_Id, 0, max(clause_end - clause_start, 1), w.c.heap_alloc)
-	defer delete(parts)
+	clause_count := max(clause_end - clause_start, 0)
+	parts_stack: [16]ct.Type_Id = ---
+	parts_buf, parts_heap := _stack_or_heap_alloc(ct.Type_Id, parts_stack[:], clause_count, w.c.heap_alloc)
+	defer if parts_heap {
+		delete(parts_buf, w.c.heap_alloc)
+	}
+	parts_len := 0
 	for i in clause_start ..< clause_end {
 		if cs := sw.cases[i]; cs != nil && cs.test != nil {
 			nt := _narrow_type(w, cur, cs.test, true)
-			if nt != ct.TYPE_NEVER {
-				_, _ = append(&parts, nt)
+			if nt != ct.TYPE_NEVER && parts_len < len(parts_buf) {
+				parts_buf[parts_len] = nt
+				parts_len += 1
 			}
 		}
 	}
-	res, _ := ct.make_union(&w.c.store, parts[:])
+	res, _ := ct.make_union(&w.c.store, parts_buf[:parts_len])
 	return res
 }
 
@@ -3546,18 +3631,25 @@ _get_adjusted_type_with_facts :: proc(
 		if u == nil {
 			return ct.TYPE_NEVER
 		}
-		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(snap, c.heap_alloc)
-		copy(snap, u.types)
-		kept, _ := make([dynamic]ct.Type_Id, 0, len(snap), c.heap_alloc)
-		defer delete(kept)
+		snap_stack: [16]ct.Type_Id = ---
+		snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
+		}
+		kept_stack: [16]ct.Type_Id = ---
+		kept_buf, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(snap), c.heap_alloc)
+		defer if kept_heap {
+			delete(kept_buf, c.heap_alloc)
+		}
+		kept_len := 0
 		for m in snap {
 			nm := _get_adjusted_type_with_facts(c, m, facts)
-			if nm != ct.TYPE_NEVER {
-				_, _ = append(&kept, nm)
+			if nm != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+				kept_buf[kept_len] = nm
+				kept_len += 1
 			}
 		}
-		res, _ := ct.make_union(&c.store, kept[:])
+		res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 		return res
 	}
 	if _has_type_facts(c, t, facts) {
@@ -3592,9 +3684,11 @@ _get_type_facts :: proc(c: ^Checker, t_in: ct.Type_Id) -> _Type_Facts {
 			return _FACTS_ALL
 		}
 		has_prim := ct.type_contains_flag(&c.store, t, ct.TYPE_FLAGS_PRIMITIVE)
-		snap, _ := make([]ct.Type_Id, len(inter.types), c.heap_alloc)
-		defer delete(snap, c.heap_alloc)
-		copy(snap, inter.types)
+		snap_stack: [16]ct.Type_Id = ---
+		snap, snap_heap := _stack_or_heap_copy(inter.types, snap_stack[:], c.heap_alloc)
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
+		}
 		anded := _FACTS_ALL
 		for m in snap {
 			if has_prim && (.Object in ct.store_flags(&c.store, m)) {
@@ -3609,9 +3703,11 @@ _get_type_facts :: proc(c: ^Checker, t_in: ct.Type_Id) -> _Type_Facts {
 		if u == nil {
 			return {}
 		}
-		snap, _ := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		defer delete(snap, c.heap_alloc)
-		copy(snap, u.types)
+		snap_stack: [16]ct.Type_Id = ---
+		snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
+		}
 		ored: _Type_Facts
 		for m in snap {
 			ored |= _get_type_facts(c, m)
@@ -4740,8 +4836,10 @@ _get_call_effects_signature :: proc(
 	if callee_t == ct.TYPE_NONE || callee_t == ct.TYPE_ANY || callee_t == ct.TYPE_ERROR {
 		return {}, false
 	}
-	sigs := _get_call_signatures(c, callee_t)
-	defer delete(sigs, c.heap_alloc)
+	sbuf: _Sig_Buf
+	defer _sig_buf_destroy(&sbuf)
+	_collect_signatures_buf(c, callee_t, false, &sbuf)
+	sigs := _sig_buf_slice(&sbuf)
 	if len(sigs) == 0 {
 		return {}, false
 	}
@@ -4759,14 +4857,19 @@ _get_call_effects_signature :: proc(
 		if arg_count >= int(sp_ptr.min_arg_count) && (sp_ptr.has_rest || arg_count <= len(sp_ptr.params)) {
 			// Instantiate generic predicate signature if explicit type arguments are provided.
 			if len(sp_ptr.type_params) > 0 && call.type_arguments != nil && len(call.type_arguments.params) == len(sp_ptr.type_params) {
-				targs, _ := make([]ct.Type_Id, len(sp_ptr.type_params), c.heap_alloc)
-				defer delete(targs, c.heap_alloc)
+				tparams_stack: [8]ct.Type_Id = ---
+				tparams_copy, tp_heap := _stack_or_heap_copy(sp_ptr.type_params, tparams_stack[:], c.heap_alloc)
+				defer if tp_heap {
+					delete(tparams_copy, c.heap_alloc)
+				}
+				targs_stack: [8]ct.Type_Id = ---
+				targs, ta_heap := _stack_or_heap_alloc(ct.Type_Id, targs_stack[:], len(tparams_copy), c.heap_alloc)
+				defer if ta_heap {
+					delete(targs, c.heap_alloc)
+				}
 				for ta, i in call.type_arguments.params {
 					targs[i] = get_type_from_type_node(c, file_id, ta)
 				}
-				tparams_copy, _ := make([]ct.Type_Id, len(sp_ptr.type_params), c.heap_alloc)
-				defer delete(tparams_copy, c.heap_alloc)
-				copy(tparams_copy, sp_ptr.type_params)
 				mapper, _ := ct.make_array_mapper(&c.store, tparams_copy, targs)
 				inst_sid := instantiate_signature(c, sid, mapper, true)
 				if inst_sp := ct.store_signature(&c.store, inst_sid); inst_sp != nil {
@@ -5035,8 +5138,45 @@ _push_type_unique :: proc(
 }
 
 // =============================================================================
-// Phase 4B: Per-File Mutated-Symbols Bitset (Lazy Closure & Alias Soundness)
+// Phase 4B: Per-File Mutated-Symbols Compact Table (Lazy Closure & Alias Soundness)
 // =============================================================================
+
+@(private = "file")
+_Mutated_Sym_Collector :: struct {
+	stack_buf: [32]binder.Symbol_Id,
+	len:       int,
+	heap:      [dynamic]binder.Symbol_Id,
+	is_heap:   bool,
+	alloc:     mem.Allocator,
+}
+
+@(private = "file")
+_mutated_collector_push :: proc(col: ^_Mutated_Sym_Collector, sym_id: binder.Symbol_Id) {
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return
+	}
+	items := col.heap[:] if col.is_heap else col.stack_buf[:col.len]
+	for existing in items {
+		if existing == sym_id {
+			return
+		}
+	}
+	if !col.is_heap {
+		if col.len < len(col.stack_buf) {
+			col.stack_buf[col.len] = sym_id
+			col.len += 1
+			return
+		}
+		hb, err := make([dynamic]binder.Symbol_Id, col.len, 64, col.alloc)
+		if err != nil {
+			return
+		}
+		copy(hb[:], col.stack_buf[:col.len])
+		col.heap = hb
+		col.is_heap = true
+	}
+	_, _ = append(&col.heap, sym_id)
+}
 
 @(private = "file", require_results)
 _is_symbol_mutated_in_file :: proc(
@@ -5063,12 +5203,35 @@ _is_symbol_mutated_in_file :: proc(
 	if !entry.computed {
 		_compute_file_mutated_symbols(c, file_id, entry)
 	}
-	word := int(canon) >> 6
-	bit := u64(1) << (u64(canon) & 63)
-	if word >= len(entry.bits) {
+	syms := entry.syms
+	n := len(syms)
+	if n == 0 {
 		return false
 	}
-	return (entry.bits[word] & bit) != 0
+	if n <= 16 {
+		for s in syms {
+			if s == canon {
+				return true
+			}
+		}
+		return false
+	}
+	// Binary search on sorted unique Symbol_Ids when > 16 mutated symbols in a file.
+	lo := 0
+	hi := n - 1
+	for lo <= hi {
+		mid := int(uint(lo + hi) >> 1)
+		v := syms[mid]
+		if v == canon {
+			return true
+		}
+		if v < canon {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return false
 }
 
 @(private = "file")
@@ -5082,56 +5245,78 @@ _compute_file_mutated_symbols :: proc(
 	if f == nil || len(c.pb.symbols) == 0 {
 		return
 	}
-	word_count := (len(c.pb.symbols) + 63) / 64
-	bits, err := make([]u64, word_count, arena.allocator(&c.arena))
-	if err != nil {
-		return
+
+	col: _Mutated_Sym_Collector = ---
+	col.len = 0
+	col.is_heap = false
+	col.alloc = c.heap_alloc
+	defer if col.is_heap {
+		delete(col.heap)
 	}
-	out.bits = bits
 
 	for node in f.nodes {
 		#partial switch n in node {
 		case ^ast.Assignment_Expr:
 			if n != nil {
-				_mark_assign_target_mutated(c, file_id, n.left, bits)
+				_mark_assign_target_mutated(c, file_id, n.left, &col)
 			}
 		case ^ast.Update_Expr:
 			if n != nil {
-				_mark_simple_assign_target_mutated(c, file_id, n.argument, bits)
+				_mark_simple_assign_target_mutated(c, file_id, n.argument, &col)
 			}
 		case ^ast.For_In_Stmt:
 			if n != nil {
 				if tgt, ok := n.left.(ast.Assign_Target); ok {
-					_mark_assign_target_mutated(c, file_id, tgt, bits)
+					_mark_assign_target_mutated(c, file_id, tgt, &col)
 				}
 			}
 		case ^ast.For_Of_Stmt:
 			if n != nil {
 				if tgt, ok := n.left.(ast.Assign_Target); ok {
-					_mark_assign_target_mutated(c, file_id, tgt, bits)
+					_mark_assign_target_mutated(c, file_id, tgt, &col)
 				}
 			}
 		case ^ast.Variable_Declarator:
-			// A secondary `var` re-declaration with an initializer mutates the symbol.
-			if n != nil && n.init != nil {
-				if ds := _node_symbol(c, file_id, n.id); ds != binder.SYMBOL_ID_NONE {
-					canon := binder.get_canonical_symbol(c.pb, ds)
-					if sym := binder.get_symbol(c.pb, canon); sym != nil &&
-						sym.value_declaration.file == file_id && sym.value_declaration.node != n.id {
-						_set_mutated_bit(bits, canon)
+			// Only `var` declarations can legally re-declare and mutate an earlier symbol.
+			if n != nil && n.init != nil && int(n.id) < len(f.parents) {
+				par_id := f.parents[n.id]
+				if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
+					if vd, is_vd := f.nodes[par_id].(^ast.Variable_Declaration); is_vd && vd != nil && vd.kind == .Var {
+						if ds := _node_symbol(c, file_id, n.id); ds != binder.SYMBOL_ID_NONE {
+							canon := binder.get_canonical_symbol(c.pb, ds)
+							if sym := binder.get_symbol(c.pb, canon); sym != nil &&
+								sym.value_declaration.file == file_id && sym.value_declaration.node != n.id {
+								_mutated_collector_push(&col, canon)
+							}
+						}
 					}
 				}
 			}
 		}
 	}
-}
 
-@(private = "file")
-_set_mutated_bit :: #force_inline proc "contextless" (bits: []u64, sym_id: binder.Symbol_Id) {
-	w := int(sym_id) >> 6
-	if w >= 0 && w < len(bits) {
-		bits[w] |= u64(1) << (u64(sym_id) & 63)
+	src := col.heap[:] if col.is_heap else col.stack_buf[:col.len]
+	if len(src) == 0 {
+		return
 	}
+	stored, err := non_zero_make([]binder.Symbol_Id, len(src), arena.allocator(&c.arena))
+	if err != nil {
+		return
+	}
+	copy(stored, src)
+	if len(stored) > 16 {
+		// Insertion sort (small n, zero extra alloc) to enable O(log n) binary search.
+		for i in 1 ..< len(stored) {
+			key := stored[i]
+			j := i - 1
+			for j >= 0 && stored[j] > key {
+				stored[j + 1] = stored[j]
+				j -= 1
+			}
+			stored[j + 1] = key
+		}
+	}
+	out.syms = stored
 }
 
 @(private = "file")
@@ -5139,7 +5324,7 @@ _mark_ident_ref_mutated :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	ref: ^ast.Ident_Ref,
-	bits: []u64,
+	col: ^_Mutated_Sym_Collector,
 ) {
 	if ref == nil {
 		return
@@ -5147,7 +5332,7 @@ _mark_ident_ref_mutated :: proc(
 	if atom, ok := lookup_pb_atom(c, ref.name); ok {
 		sym_id := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
 		if sym_id != binder.SYMBOL_ID_NONE {
-			_set_mutated_bit(bits, binder.get_canonical_symbol(c.pb, sym_id))
+			_mutated_collector_push(col, binder.get_canonical_symbol(c.pb, sym_id))
 		}
 	}
 }
@@ -5157,27 +5342,27 @@ _mark_simple_assign_target_mutated :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	target: ast.Simple_Assign_Target,
-	bits: []u64,
+	col: ^_Mutated_Sym_Collector,
 ) {
 	#partial switch t in target {
 	case ^ast.Ident_Ref:
-		_mark_ident_ref_mutated(c, file_id, t, bits)
+		_mark_ident_ref_mutated(c, file_id, t, col)
 	case ^ast.Ts_Non_Null_Expr:
 		if t != nil {
 			if ir, ok := ast.expr_without_parens(t.expression).(^ast.Ident_Ref); ok {
-				_mark_ident_ref_mutated(c, file_id, ir, bits)
+				_mark_ident_ref_mutated(c, file_id, ir, col)
 			}
 		}
 	case ^ast.Ts_As_Expr:
 		if t != nil {
 			if ir, ok := ast.expr_without_parens(t.expression).(^ast.Ident_Ref); ok {
-				_mark_ident_ref_mutated(c, file_id, ir, bits)
+				_mark_ident_ref_mutated(c, file_id, ir, col)
 			}
 		}
 	case ^ast.Ts_Type_Assertion:
 		if t != nil {
 			if ir, ok := ast.expr_without_parens(t.expression).(^ast.Ident_Ref); ok {
-				_mark_ident_ref_mutated(c, file_id, ir, bits)
+				_mark_ident_ref_mutated(c, file_id, ir, col)
 			}
 		}
 	}
@@ -5188,15 +5373,15 @@ _mark_assign_target_maybe_default_mutated :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	t: ast.Assign_Target_Maybe_Default,
-	bits: []u64,
+	col: ^_Mutated_Sym_Collector,
 ) {
 	#partial switch v in t {
 	case ^ast.Assign_Target_With_Default:
 		if v != nil {
-			_mark_assign_target_mutated(c, file_id, v.binding, bits)
+			_mark_assign_target_mutated(c, file_id, v.binding, col)
 		}
 	case ast.Assign_Target:
-		_mark_assign_target_mutated(c, file_id, v, bits)
+		_mark_assign_target_mutated(c, file_id, v, col)
 	}
 }
 
@@ -5205,15 +5390,15 @@ _mark_assign_target_mutated :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	target: ast.Assign_Target,
-	bits: []u64,
+	col: ^_Mutated_Sym_Collector,
 ) {
 	#partial switch t in target {
 	case ^ast.Ident_Ref:
-		_mark_ident_ref_mutated(c, file_id, t, bits)
+		_mark_ident_ref_mutated(c, file_id, t, col)
 	case ^ast.Ts_Non_Null_Expr:
 		if t != nil {
 			if ir, ok := ast.expr_without_parens(t.expression).(^ast.Ident_Ref); ok {
-				_mark_ident_ref_mutated(c, file_id, ir, bits)
+				_mark_ident_ref_mutated(c, file_id, ir, col)
 			}
 		}
 	case ^ast.Array_Assign_Target:
@@ -5222,14 +5407,14 @@ _mark_assign_target_mutated :: proc(
 				#partial switch e in el {
 				case ^ast.Assign_Target_With_Default:
 					if e != nil {
-						_mark_assign_target_mutated(c, file_id, e.binding, bits)
+						_mark_assign_target_mutated(c, file_id, e.binding, col)
 					}
 				case ast.Assign_Target:
-					_mark_assign_target_mutated(c, file_id, e, bits)
+					_mark_assign_target_mutated(c, file_id, e, col)
 				}
 			}
 			if t.rest != nil {
-				_mark_assign_target_mutated(c, file_id, t.rest.target, bits)
+				_mark_assign_target_mutated(c, file_id, t.rest.target, col)
 			}
 		}
 	case ^ast.Object_Assign_Target:
@@ -5238,16 +5423,16 @@ _mark_assign_target_mutated :: proc(
 				switch p in prop {
 				case ^ast.Assign_Target_Property_Ident:
 					if p != nil {
-						_mark_ident_ref_mutated(c, file_id, p.binding, bits)
+						_mark_ident_ref_mutated(c, file_id, p.binding, col)
 					}
 				case ^ast.Assign_Target_Property_Property:
 					if p != nil {
-						_mark_assign_target_maybe_default_mutated(c, file_id, p.binding, bits)
+						_mark_assign_target_maybe_default_mutated(c, file_id, p.binding, col)
 					}
 				}
 			}
 			if t.rest != nil {
-				_mark_assign_target_mutated(c, file_id, t.rest.target, bits)
+				_mark_assign_target_mutated(c, file_id, t.rest.target, col)
 			}
 		}
 	}
@@ -5333,10 +5518,6 @@ _get_destructured_binding_info :: proc(
 	if sym == nil || sym.value_declaration.file != file_id {
 		return {}, false
 	}
-	// Only immutable destructured bindings (const or never-reassigned) can participate in union discrimination.
-	if .Const_Variable not_in sym.flags && _is_symbol_mutated_in_file(c, file_id, sym_id) {
-		return {}, false
-	}
 	bi_id := sym.value_declaration.node
 	if bi_id == syntax.NODE_ID_NONE || int(bi_id) >= len(f.nodes) || int(bi_id) >= len(f.parents) {
 		return {}, false
@@ -5396,6 +5577,10 @@ _get_destructured_binding_info :: proc(
 	}
 
 	if pat_node_id == syntax.NODE_ID_NONE || int(pat_node_id) >= len(f.parents) {
+		return {}, false
+	}
+	// Only immutable destructured bindings (const or never-reassigned) can participate in union discrimination.
+	if .Const_Variable not_in sym.flags && _is_symbol_mutated_in_file(c, file_id, sym_id) {
 		return {}, false
 	}
 
@@ -5508,6 +5693,88 @@ _lookup_aliased_base_prop_chain :: proc(
 	if sym == nil || sym.value_declaration.file != file_id {
 		return {}, 0, false
 	}
+	bi_id := sym.value_declaration.node
+	if bi_id == syntax.NODE_ID_NONE || int(bi_id) >= len(f.nodes) || int(bi_id) >= len(f.parents) {
+		return {}, 0, false
+	}
+	// Check AST alias shape BEFORE running per-file mutation checks (rejects 99%+ of non-alias refs in O(1)!).
+	matched := false
+	// Simple `const k = e.kind` (or `const k = e.meta.kind`): `value_declaration.node` may be
+	// the `Variable_Declarator` itself or its `Binding_Ident` child.
+	if vd, is_vd := f.nodes[bi_id].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init != nil {
+		init_t := _extract_flow_target(c, file_id, vd.init)
+		if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len > 0 {
+			chain = init_t.prop_chain
+			chain_len = int(init_t.prop_len)
+			matched = true
+		}
+	}
+	if !matched {
+		par_id := f.parents[bi_id]
+		if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+			return {}, 0, false
+		}
+		#partial switch par in f.nodes[par_id] {
+		case ^ast.Variable_Declarator:
+			// `const k = e.kind` (or `const k = e.meta.kind`)
+			if par != nil && par.init != nil {
+				init_t := _extract_flow_target(c, file_id, par.init)
+				if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len > 0 {
+					chain = init_t.prop_chain
+					chain_len = int(init_t.prop_len)
+					matched = true
+				}
+			}
+		case ^ast.Binding_Property:
+			// `const { kind } = e` (or `const { kind: k } = e`)
+			if par != nil && int(par_id) < len(f.parents) {
+				gp_id := f.parents[par_id]
+				if gp_id != syntax.NODE_ID_NONE && int(gp_id) < len(f.nodes) && int(gp_id) < len(f.parents) {
+					if _, is_op := f.nodes[gp_id].(^ast.Object_Pattern); is_op {
+						owner_id := f.parents[gp_id]
+						if owner_id != syntax.NODE_ID_NONE && int(owner_id) < len(f.nodes) {
+							if vd, is_vd := f.nodes[owner_id].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init != nil {
+								init_t := _extract_flow_target(c, file_id, vd.init)
+								if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len == 0 {
+									if prop_atom, kok := _property_key_atom(c, file_id, ast.binding_property_key(par), par.computed); kok {
+										chain[0] = prop_atom
+										chain_len = 1
+										matched = true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		case ^ast.Array_Pattern:
+			// `const [tag] = e`
+			if par != nil && int(par_id) < len(f.parents) {
+				owner_id := f.parents[par_id]
+				if owner_id != syntax.NODE_ID_NONE && int(owner_id) < len(f.nodes) {
+					if vd, is_vd := f.nodes[owner_id].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init != nil {
+						init_t := _extract_flow_target(c, file_id, vd.init)
+						if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len == 0 {
+							for raw_el, idx in par.elements {
+								if el_pat, is_p := raw_el.(ast.Binding_Pattern); is_p && el_pat != nil && _binding_pattern_id(el_pat) == bi_id {
+									idx_lit, _ := ct.make_number_literal(&c.store, f64(idx))
+									if ld := ct.store_literal(&c.store, idx_lit); ld != nil {
+										chain[0] = intern_str(c, ld.raw_text)
+										chain_len = 1
+										matched = true
+										break
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if !matched {
+		return {}, 0, false
+	}
 	// Both the alias binding and the underlying base object must stay immutable in this file.
 	if .Const_Variable not_in sym.flags && _is_symbol_mutated_in_file(c, file_id, alias_sym) {
 		return {}, 0, false
@@ -5515,75 +5782,7 @@ _lookup_aliased_base_prop_chain :: proc(
 	if _is_symbol_mutated_in_file(c, file_id, target_base_sym) {
 		return {}, 0, false
 	}
-	bi_id := sym.value_declaration.node
-	if bi_id == syntax.NODE_ID_NONE || int(bi_id) >= len(f.nodes) || int(bi_id) >= len(f.parents) {
-		return {}, 0, false
-	}
-	// Simple `const k = e.kind` (or `const k = e.meta.kind`): `value_declaration.node` may be
-	// the `Variable_Declarator` itself or its `Binding_Ident` child.
-	if vd, is_vd := f.nodes[bi_id].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init != nil {
-		init_t := _extract_flow_target(c, file_id, vd.init)
-		if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len > 0 {
-			return init_t.prop_chain, int(init_t.prop_len), true
-		}
-	}
-	par_id := f.parents[bi_id]
-	if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
-		return {}, 0, false
-	}
-	#partial switch par in f.nodes[par_id] {
-	case ^ast.Variable_Declarator:
-		// `const k = e.kind` (or `const k = e.meta.kind`)
-		if par != nil && par.init != nil {
-			init_t := _extract_flow_target(c, file_id, par.init)
-			if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len > 0 {
-				return init_t.prop_chain, int(init_t.prop_len), true
-			}
-		}
-	case ^ast.Binding_Property:
-		// `const { kind } = e` (or `const { kind: k } = e`)
-		if par != nil && int(par_id) < len(f.parents) {
-			gp_id := f.parents[par_id]
-			if gp_id != syntax.NODE_ID_NONE && int(gp_id) < len(f.nodes) && int(gp_id) < len(f.parents) {
-				if _, is_op := f.nodes[gp_id].(^ast.Object_Pattern); is_op {
-					owner_id := f.parents[gp_id]
-					if owner_id != syntax.NODE_ID_NONE && int(owner_id) < len(f.nodes) {
-						if vd, is_vd := f.nodes[owner_id].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init != nil {
-							init_t := _extract_flow_target(c, file_id, vd.init)
-							if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len == 0 {
-								if prop_atom, kok := _property_key_atom(c, file_id, ast.binding_property_key(par), par.computed); kok {
-									chain[0] = prop_atom
-									return chain, 1, true
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	case ^ast.Array_Pattern:
-		// `const [tag] = e`
-		if par != nil && int(par_id) < len(f.parents) {
-			owner_id := f.parents[par_id]
-			if owner_id != syntax.NODE_ID_NONE && int(owner_id) < len(f.nodes) {
-				if vd, is_vd := f.nodes[owner_id].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init != nil {
-					init_t := _extract_flow_target(c, file_id, vd.init)
-					if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len == 0 {
-						for raw_el, idx in par.elements {
-							if el_pat, is_p := raw_el.(ast.Binding_Pattern); is_p && el_pat != nil && _binding_pattern_id(el_pat) == bi_id {
-								idx_lit, _ := ct.make_number_literal(&c.store, f64(idx))
-								if ld := ct.store_literal(&c.store, idx_lit); ld != nil {
-									chain[0] = intern_str(c, ld.raw_text)
-									return chain, 1, true
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	return {}, 0, false
+	return chain, chain_len, true
 }
 
 @(private = "file", require_results)
@@ -5601,9 +5800,6 @@ _lookup_sibling_destr_prop :: proc(
 	if sym == nil || sym.value_declaration.file != file_id {
 		return str.ATOM_NONE, false
 	}
-	if .Const_Variable not_in sym.flags && _is_symbol_mutated_in_file(c, file_id, sym_id) {
-		return str.ATOM_NONE, false
-	}
 	bi_id := sym.value_declaration.node
 	if bi_id == syntax.NODE_ID_NONE || int(bi_id) >= len(f.parents) {
 		return str.ATOM_NONE, false
@@ -5615,10 +5811,16 @@ _lookup_sibling_destr_prop :: proc(
 	#partial switch par in f.nodes[par_id] {
 	case ^ast.Binding_Property:
 		if par != nil && int(par_id) < len(f.parents) && f.parents[par_id] == pattern_node {
+			if .Const_Variable not_in sym.flags && _is_symbol_mutated_in_file(c, file_id, sym_id) {
+				return str.ATOM_NONE, false
+			}
 			return _property_key_atom(c, file_id, ast.binding_property_key(par), par.computed)
 		}
 	case ^ast.Array_Pattern:
 		if par != nil && par_id == pattern_node {
+			if .Const_Variable not_in sym.flags && _is_symbol_mutated_in_file(c, file_id, sym_id) {
+				return str.ATOM_NONE, false
+			}
 			for raw_el, idx in par.elements {
 				if el_pat, ok := raw_el.(ast.Binding_Pattern); ok && el_pat != nil && _binding_pattern_id(el_pat) == bi_id {
 					idx_lit, _ := ct.make_number_literal(&c.store, f64(idx))

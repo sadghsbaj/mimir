@@ -107,18 +107,23 @@ eval_keyof_type :: proc(c: ^Checker, target_in: ct.Type_Id) -> ct.Type_Id {
 		if u == nil || len(u.types) == 0 {
 			return ct.TYPE_NEVER
 		}
-		members, m_err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		if m_err != nil {
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		if len(members) != len(u.types) {
 			return ct.TYPE_ERROR
 		}
-		defer delete(members, c.heap_alloc)
-		copy(members, u.types)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
 
-		parts, p_err := make([]ct.Type_Id, len(members), c.heap_alloc)
-		if p_err != nil {
+		p_stack: [16]ct.Type_Id = ---
+		parts, p_heap := _stack_or_heap_alloc(ct.Type_Id, p_stack[:], len(members), c.heap_alloc)
+		if len(parts) != len(members) {
 			return ct.TYPE_ERROR
 		}
-		defer delete(parts, c.heap_alloc)
+		defer if p_heap {
+			delete(parts, c.heap_alloc)
+		}
 		for m, i in members {
 			parts[i] = eval_keyof_type(c, m)
 		}
@@ -132,22 +137,27 @@ eval_keyof_type :: proc(c: ^Checker, target_in: ct.Type_Id) -> ct.Type_Id {
 		if inter == nil || len(inter.types) == 0 {
 			return ct.TYPE_NEVER
 		}
-		members, m_err := make([]ct.Type_Id, len(inter.types), c.heap_alloc)
-		if m_err != nil {
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		if len(members) != len(inter.types) {
 			return ct.TYPE_ERROR
 		}
-		defer delete(members, c.heap_alloc)
-		copy(members, inter.types)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
 
-		keys, k_err := make([dynamic]ct.Type_Id, 0, len(members) * 2, c.heap_alloc)
-		if k_err != nil {
+		k_stack: [16]ct.Type_Id = ---
+		keys, k_heap := _stack_or_heap_alloc(ct.Type_Id, k_stack[:], len(members), c.heap_alloc)
+		if len(keys) != len(members) {
 			return ct.TYPE_ERROR
 		}
-		defer delete(keys)
-		for m in members {
-			_, _ = append(&keys, eval_keyof_type(c, m))
+		defer if k_heap {
+			delete(keys, c.heap_alloc)
 		}
-		res, _ := ct.make_union(&c.store, keys[:])
+		for m, i in members {
+			keys[i] = eval_keyof_type(c, m)
+		}
+		res, _ := ct.make_union(&c.store, keys)
 		return res
 	}
 
@@ -327,18 +337,23 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 	if ct.store_kind(&c.store, idx_t) == .Union {
 		u := ct.store_union(&c.store, idx_t)
 		if u != nil && len(u.types) > 0 {
-			u_copy, u_err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-			if u_err != nil {
+			u_stack: [16]ct.Type_Id = ---
+			u_copy, u_heap := _stack_or_heap_copy(u.types, u_stack[:], c.heap_alloc)
+			if len(u_copy) != len(u.types) {
 				return ct.TYPE_ERROR
 			}
-			defer delete(u_copy, c.heap_alloc)
-			copy(u_copy, u.types)
+			defer if u_heap {
+				delete(u_copy, c.heap_alloc)
+			}
 
-			parts, p_err := make([]ct.Type_Id, len(u_copy), c.heap_alloc)
-			if p_err != nil {
+			p_stack: [16]ct.Type_Id = ---
+			parts, p_heap := _stack_or_heap_alloc(ct.Type_Id, p_stack[:], len(u_copy), c.heap_alloc)
+			if len(parts) != len(u_copy) {
 				return ct.TYPE_ERROR
 			}
-			defer delete(parts, c.heap_alloc)
+			defer if p_heap {
+				delete(parts, c.heap_alloc)
+			}
 			for m, i in u_copy {
 				parts[i] = eval_indexed_access_type(c, obj_t, m)
 			}
@@ -351,18 +366,23 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 	if ct.store_kind(&c.store, obj_t) == .Union {
 		u := ct.store_union(&c.store, obj_t)
 		if u != nil && len(u.types) > 0 {
-			u_copy, u_err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-			if u_err != nil {
+			u_stack: [16]ct.Type_Id = ---
+			u_copy, u_heap := _stack_or_heap_copy(u.types, u_stack[:], c.heap_alloc)
+			if len(u_copy) != len(u.types) {
 				return ct.TYPE_ERROR
 			}
-			defer delete(u_copy, c.heap_alloc)
-			copy(u_copy, u.types)
+			defer if u_heap {
+				delete(u_copy, c.heap_alloc)
+			}
 
-			parts, p_err := make([]ct.Type_Id, len(u_copy), c.heap_alloc)
-			if p_err != nil {
+			p_stack: [16]ct.Type_Id = ---
+			parts, p_heap := _stack_or_heap_alloc(ct.Type_Id, p_stack[:], len(u_copy), c.heap_alloc)
+			if len(parts) != len(u_copy) {
 				return ct.TYPE_ERROR
 			}
-			defer delete(parts, c.heap_alloc)
+			defer if p_heap {
+				delete(parts, c.heap_alloc)
+			}
 			for m, i in u_copy {
 				parts[i] = eval_indexed_access_type(c, m, idx_t)
 			}
@@ -1656,12 +1676,14 @@ _get_permissive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -
 		return ct.TYPE_WILDCARD
 	case .Union:
 		if u := ct.store_union(&c.store, id); u != nil && len(u.types) > 0 {
-			parts, err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-			if err != nil {
+			p_stack: [16]ct.Type_Id = ---
+			parts, p_heap := _stack_or_heap_copy(u.types, p_stack[:], c.heap_alloc)
+			if len(parts) != len(u.types) {
 				return ct.TYPE_WILDCARD
 			}
-			defer delete(parts, c.heap_alloc)
-			copy(parts, u.types)
+			defer if p_heap {
+				delete(parts, c.heap_alloc)
+			}
 			changed := false
 			for m, i in parts {
 				pm := _get_permissive_instantiation(c, m, depth + 1)
@@ -1678,12 +1700,14 @@ _get_permissive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -
 		}
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil && len(inter.types) > 0 {
-			parts, err := make([]ct.Type_Id, len(inter.types), c.heap_alloc)
-			if err != nil {
+			p_stack: [16]ct.Type_Id = ---
+			parts, p_heap := _stack_or_heap_copy(inter.types, p_stack[:], c.heap_alloc)
+			if len(parts) != len(inter.types) {
 				return ct.TYPE_WILDCARD
 			}
-			defer delete(parts, c.heap_alloc)
-			copy(parts, inter.types)
+			defer if p_heap {
+				delete(parts, c.heap_alloc)
+			}
 			changed := false
 			for m, i in parts {
 				pm := _get_permissive_instantiation(c, m, depth + 1)
@@ -1700,19 +1724,27 @@ _get_permissive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -
 		}
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil && len(tup.elem_types) > 0 {
-			elems, e1 := make([]ct.Type_Id, len(tup.elem_types), c.heap_alloc)
-			flags, e2 := make([]ct.Tuple_Elem_Flags, len(tup.elem_flags), c.heap_alloc)
-			if e1 != nil || e2 != nil {
-				delete(elems, c.heap_alloc)
-				delete(flags, c.heap_alloc)
+			e_stack: [8]ct.Type_Id = ---
+			f_stack: [8]ct.Tuple_Elem_Flags = ---
+			elems, e_heap := _stack_or_heap_copy(tup.elem_types, e_stack[:], c.heap_alloc)
+			flags, f_heap := _stack_or_heap_copy(tup.elem_flags, f_stack[:], c.heap_alloc)
+			if len(elems) != len(tup.elem_types) || len(flags) != len(tup.elem_flags) {
+				if e_heap {
+					delete(elems, c.heap_alloc)
+				}
+				if f_heap {
+					delete(flags, c.heap_alloc)
+				}
 				return ct.TYPE_WILDCARD
 			}
 			defer {
-				delete(elems, c.heap_alloc)
-				delete(flags, c.heap_alloc)
+				if e_heap {
+					delete(elems, c.heap_alloc)
+				}
+				if f_heap {
+					delete(flags, c.heap_alloc)
+				}
 			}
-			copy(elems, tup.elem_types)
-			copy(flags, tup.elem_flags)
 			is_ro := tup.is_readonly
 			changed := false
 			for el, i in elems {
@@ -1731,12 +1763,14 @@ _get_permissive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -
 		if (.Reference in h.object_flags) {
 			if obj := ct.store_object(&c.store, id); obj != nil && obj.target != ct.TYPE_NONE && len(obj.type_args) > 0 {
 				target := obj.target
-				args, err := make([]ct.Type_Id, len(obj.type_args), c.heap_alloc)
-				if err != nil {
+				a_stack: [8]ct.Type_Id = ---
+				args, a_heap := _stack_or_heap_copy(obj.type_args, a_stack[:], c.heap_alloc)
+				if len(args) != len(obj.type_args) {
 					return ct.TYPE_WILDCARD
 				}
-				defer delete(args, c.heap_alloc)
-				copy(args, obj.type_args)
+				defer if a_heap {
+					delete(args, c.heap_alloc)
+				}
 				changed := false
 				for a, i in args {
 					pa := _get_permissive_instantiation(c, a, depth + 1)
@@ -2514,8 +2548,10 @@ _match_infer_object :: proc(
 
 	// 2. Call signatures: `(...args: infer P) => infer R`!
 	if len(tobj.call_sigs) > 0 {
-		s_sigs := _get_call_signatures(c, source)
-		defer delete(s_sigs, c.heap_alloc)
+		sbuf: _Sig_Buf
+		defer _sig_buf_destroy(&sbuf)
+		_collect_signatures_buf(c, source, false, &sbuf)
+		s_sigs := _sig_buf_slice(&sbuf)
 		if len(s_sigs) == 0 {
 			return false
 		}
@@ -2529,8 +2565,10 @@ _match_infer_object :: proc(
 
 	// 3. Construct signatures: `abstract new (...args: infer P) => infer R`!
 	if len(ct.store_object(&c.store, target).construct_sigs) > 0 {
-		s_sigs := _get_construct_signatures(c, source)
-		defer delete(s_sigs, c.heap_alloc)
+		sbuf: _Sig_Buf
+		defer _sig_buf_destroy(&sbuf)
+		_collect_signatures_buf(c, source, true, &sbuf)
+		s_sigs := _sig_buf_slice(&sbuf)
 		if len(s_sigs) == 0 {
 			return false
 		}
