@@ -2,6 +2,7 @@
 #+private
 package parser
 
+import "base:intrinsics"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
@@ -164,12 +165,15 @@ parse_import_declaration :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 	_ = asi(p)
 
 	spec_slice := small_buf_finish(p, &specs)
-	span := enclose_span(end_span(p, start), src.span)
-	if wc != nil {
-		span = enclose_span(span, wc.span)
-	}
-	for s in spec_slice {
-		span = enclose_span(span, _import_spec_span(s))
+	span := end_span(p, start)
+	if intrinsics.unlikely(has_any_error(p)) {
+		span = enclose_span(span, src.span)
+		if wc != nil {
+			span = enclose_span(span, wc.span)
+		}
+		for s in spec_slice {
+			span = enclose_span(span, _import_spec_span(s))
+		}
 	}
 	decl := alloc_node(p, ast.Import_Declaration{
 		span        = span,
@@ -312,7 +316,195 @@ parse_with_clause :: proc(p: ^Parser) -> ^ast.With_Clause {
 @(require_results)
 parse_export_declaration :: #force_no_inline proc(p: ^Parser, decorators: []^ast.Decorator) -> ast.Stmt {
 	start := cur_start(p)
-	if len(decorators) > 0 && decorators[0] != nil && decorators[0].span.start < start {
+	if intrinsics.unlikely(len(decorators) > 0) {
+		return _parse_decorated_export_declaration(p, start, decorators)
+	}
+	kw_tok := p.cur_tok
+	reject_escaped_keyword(p, kw_tok)
+	bump_any(p) // `.Export`
+	ts := is_ts(p)
+	if intrinsics.unlikely(!ts && p.sf != nil && (p.sf.desc.module_kind == .Script || p.sf.desc.module_kind == .CommonJS)) {
+		_export_in_script_error(p, lexer.token_span(kw_tok))
+	}
+	if intrinsics.unlikely((!p.state.has_module_syntax || !ctx_has_await(p.ctx)) && ctx_has_top_level(p.ctx)) {
+		mark_top_level_module_syntax(p)
+	}
+
+	decl: ast.Decl
+	empty_mods: Modifiers = ---
+	k := cur_kind(p)
+	#partial switch k {
+	case .Const, .Let, .Var:
+		decl_start := cur_start(p)
+		var_tok := p.cur_tok
+		reject_escaped_keyword(p, var_tok)
+		bump_any(p) // consume `const` / `let` / `var`
+		if k == .Const && intrinsics.unlikely(ts && !lexer.token_is_escaped(var_tok) && at(p, .Enum) && !lexer.token_is_escaped(p.cur_tok)) {
+			empty_mods.kinds = {}
+			decl = parse_ts_enum_declaration(p, decl_start, &empty_mods, true)
+		} else {
+			var_kind := ast.Variable_Decl_Kind.Const if k == .Const else (ast.Variable_Decl_Kind.Let if k == .Let else ast.Variable_Decl_Kind.Var)
+			vd := parse_variable_declaration_after_keyword(p, var_kind, false, false, decl_start)
+			_ = asi(p)
+			if intrinsics.likely(!p.oom_hit) {
+				vd.span = end_span(p, decl_start) if intrinsics.likely(!has_any_error(p)) else enclose_span(end_span(p, decl_start), vd.span)
+			}
+			decl = vd
+		}
+
+	case .Function:
+		empty_mods.kinds = {}
+		decl = parse_function_with_modifiers(p, cur_start(p), .Declaration, false, &empty_mods)
+
+	case .Class:
+		decl = parse_class_declaration(p, cur_start(p), nil)
+
+	case .Interface:
+		if ts {
+			empty_mods.kinds = {}
+			decl = parse_ts_interface_declaration(p, cur_start(p), &empty_mods)
+		} else {
+			decl = parse_declaration(p, nil)
+		}
+
+	case .Type:
+		if !ts {
+			decl = parse_declaration(p, nil)
+		} else if intrinsics.unlikely(lexer.token_is_escaped(p.cur_tok)) {
+			empty_mods.kinds = {}
+			decl = parse_ts_type_alias_declaration(p, cur_start(p), &empty_mods)
+		} else if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+			if b == '{' {
+				bump_any(p)
+				return _parse_export_named_or_from_declaration(p, start, nil, .Type)
+			}
+			if b != '*' && b != '/' && b != '\n' && b != '\r' && b != '\v' && b != '\f' && b != '<' && b != '-' {
+				empty_mods.kinds = {}
+				decl = parse_ts_type_alias_declaration(p, cur_start(p), &empty_mods)
+			} else {
+				return _parse_export_type_slow(p, start)
+			}
+		} else {
+			return _parse_export_type_slow(p, start)
+		}
+
+	case .Enum:
+		if ts {
+			empty_mods.kinds = {}
+			decl = parse_ts_enum_declaration(p, cur_start(p), &empty_mods, false)
+		} else {
+			decl = parse_declaration(p, nil)
+		}
+
+	case .Namespace, .Module, .Global:
+		if ts {
+			empty_mods.kinds = {}
+			decl = parse_ts_module_declaration(p, cur_start(p), &empty_mods)
+		} else {
+			decl = parse_declaration(p, nil)
+		}
+
+	case .Async:
+		if !lexer.token_is_escaped(p.cur_tok) {
+			next := peek_token(p)
+			if next.kind == .Function && !lexer.token_is_on_new_line(next) {
+				empty_mods.kinds = {.Async}
+				if ts {
+					prev_ctx := p.ctx
+					p.ctx += {.Await}
+					decl = parse_function_with_modifiers(p, cur_start(p), .Declaration, false, &empty_mods)
+					p.ctx = prev_ctx
+				} else {
+					decl = parse_function_with_modifiers(p, cur_start(p), .Declaration, false, &empty_mods)
+				}
+				break
+			}
+		}
+		decl = parse_declaration(p, nil)
+
+	case .Default:
+		return _parse_export_default_declaration(p, start, nil)
+
+	case .Star:
+		return _parse_export_all_declaration(p, start, nil, .Value)
+
+	case .L_Curly:
+		return _parse_export_named_or_from_declaration(p, start, nil, .Value)
+
+	case .Eq:
+		if ts {
+			return parse_ts_export_assignment(p, start)
+		}
+		decl = parse_declaration(p, nil)
+
+	case .As:
+		if ts && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Namespace {
+			return parse_ts_namespace_export_declaration(p, start)
+		}
+		decl = parse_declaration(p, nil)
+
+	case:
+		decl = parse_declaration(p, nil)
+	}
+
+	span := end_span(p, start)
+	if intrinsics.unlikely(has_any_error(p)) {
+		span = enclose_span(span, ast.decl_span(decl))
+	}
+	node := alloc_node(p, ast.Export_Declaration{
+		span        = span,
+		declaration = decl,
+	}, .Export_Declaration)
+	visit_export_declaration(&p.module_builder, p, node)
+	return node
+}
+
+@(private = "file", cold)
+_export_in_script_error :: #force_no_inline proc(p: ^Parser, kw_span: sp.Span) {
+	_ = error_at(
+		p,
+		diag.DIAG_P_INVALID_IMPORT_EXPORT,
+		kw_span,
+		"export_not_allowed_in_script",
+		hint = "use_module_goal",
+	)
+}
+
+@(private = "file", cold, require_results)
+_parse_export_type_slow :: #force_no_inline proc(p: ^Parser, start: u32) -> ast.Stmt {
+	lex_cp := lex_checkpoint(p)
+	next := lexer.next_token(&p.lex)
+	if next.kind == .L_Curly {
+		advance_to(p, next)
+		return _parse_export_named_or_from_declaration(p, start, nil, .Type)
+	}
+	if next.kind == .Star {
+		advance_to(p, next)
+		return _parse_export_all_declaration(p, start, nil, .Type)
+	}
+	lexer.rewind(&p.lex, lex_cp)
+	empty_mods := modifiers_empty()
+	decl: ast.Decl = parse_ts_type_alias_declaration(p, cur_start(p), &empty_mods)
+	span := end_span(p, start)
+	if intrinsics.unlikely(has_any_error(p)) {
+		span = enclose_span(span, ast.decl_span(decl))
+	}
+	node := alloc_node(p, ast.Export_Declaration{
+		span        = span,
+		declaration = decl,
+	}, .Export_Declaration)
+	visit_export_declaration(&p.module_builder, p, node)
+	return node
+}
+
+@(private = "file", cold, require_results)
+_parse_decorated_export_declaration :: #force_no_inline proc(
+	p: ^Parser,
+	export_start: u32,
+	decorators: []^ast.Decorator,
+) -> ast.Stmt {
+	start := export_start
+	if decorators[0] != nil && decorators[0].span.start < start {
 		start = decorators[0].span.start
 	}
 	kw_span := lexer.token_span(p.cur_tok)
@@ -320,57 +512,22 @@ parse_export_declaration :: #force_no_inline proc(p: ^Parser, decorators: []^ast
 	bump_any(p) // `.Export`
 	ts := is_ts(p)
 	if !ts && p.sf != nil && (p.sf.desc.module_kind == .Script || p.sf.desc.module_kind == .CommonJS) {
-		_ = error_at(
-			p,
-			diag.DIAG_P_INVALID_IMPORT_EXPORT,
-			kw_span,
-			"export_not_allowed_in_script",
-			hint = "use_module_goal",
-		)
+		_export_in_script_error(p, kw_span)
 	}
 	if ctx_has_top_level(p.ctx) {
 		mark_top_level_module_syntax(p)
 	}
 
-	// TypeScript `export = expr;` and `export as namespace Id;`.
 	if ts {
 		if at(p, .Eq) {
-			if len(decorators) > 0 {
-				_ = error_at(p, diag.DIAG_P_INVALID_DECORATOR, decorators[0].span, "decorator_only_on_class", expected = "class")
-			}
+			_ = error_at(p, diag.DIAG_P_INVALID_DECORATOR, decorators[0].span, "decorator_only_on_class", expected = "class")
 			return parse_ts_export_assignment(p, start)
 		}
 		if at(p, .As) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Namespace {
-			if len(decorators) > 0 {
-				_ = error_at(p, diag.DIAG_P_INVALID_DECORATOR, decorators[0].span, "decorator_only_on_class", expected = "class")
-			}
+			_ = error_at(p, diag.DIAG_P_INVALID_DECORATOR, decorators[0].span, "decorator_only_on_class", expected = "class")
 			return parse_ts_namespace_export_declaration(p, start)
 		}
-	}
-
-	// TypeScript `export type { ... }` and `export type * [as ns] from "..."`.
-	if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
-			if b == '{' {
-				bump_any(p)
-				return _parse_export_named_or_from_declaration(p, start, decorators, .Type)
-			}
-			if b != '*' && b != '/' && b != '\n' && b != '\r' && b != '\v' && b != '\f' && b != '<' && b != '-' {
-				// Cannot be `export type { ... }` or `export type * ...` (e.g. `export type Foo = ...`).
-			} else {
-				lex_cp := lex_checkpoint(p)
-				next := lexer.next_token(&p.lex)
-				if next.kind == .L_Curly {
-					advance_to(p, next)
-					return _parse_export_named_or_from_declaration(p, start, decorators, .Type)
-				}
-				if next.kind == .Star {
-					advance_to(p, next)
-					return _parse_export_all_declaration(p, start, decorators, .Type)
-				}
-				lexer.rewind(&p.lex, lex_cp)
-			}
-		} else {
+		if at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
 			lex_cp := lex_checkpoint(p)
 			next := lexer.next_token(&p.lex)
 			if next.kind == .L_Curly {
@@ -385,22 +542,16 @@ parse_export_declaration :: #force_no_inline proc(p: ^Parser, decorators: []^ast
 		}
 	}
 
-	// 1. `export default ...`
 	if at(p, .Default) {
 		return _parse_export_default_declaration(p, start, decorators)
 	}
-
-	// 2. `export * [as name] from "mod" [with_clause];`
 	if at(p, .Star) {
 		return _parse_export_all_declaration(p, start, decorators, .Value)
 	}
-
-	// 3. `export { ... } [from "mod" [with_clause]];`
 	if at(p, .L_Curly) {
 		return _parse_export_named_or_from_declaration(p, start, decorators, .Value)
 	}
 
-	// 4. `export <declaration>`
 	decl := parse_declaration(p, decorators)
 	span := enclose_span(end_span(p, start), ast.decl_span(decl))
 	node := alloc_node(p, ast.Export_Declaration{
@@ -638,7 +789,7 @@ _parse_named_import_specifiers :: proc(
 }
 
 @(private = "file", require_results)
-_parse_export_default_declaration :: proc(
+_parse_export_default_declaration :: #force_no_inline proc(
 	p: ^Parser,
 	start: u32,
 	decorators: []^ast.Decorator,
@@ -737,7 +888,10 @@ _parse_export_default_declaration :: proc(
 		decl_kind = expr
 	}
 
-	span := enclose_span(end_span(p, start), ast.export_default_decl_kind_span(decl_kind))
+	span := end_span(p, start)
+	if intrinsics.unlikely(has_any_error(p)) {
+		span = enclose_span(span, ast.export_default_decl_kind_span(decl_kind))
+	}
 	node := alloc_node(p, ast.Export_Default_Declaration{
 		span        = span,
 		declaration = decl_kind,
@@ -747,7 +901,7 @@ _parse_export_default_declaration :: proc(
 }
 
 @(private = "file", require_results)
-_parse_export_all_declaration :: proc(
+_parse_export_all_declaration :: #force_no_inline proc(
 	p: ^Parser,
 	start: u32,
 	decorators: []^ast.Decorator,
@@ -793,7 +947,7 @@ _parse_export_all_declaration :: proc(
 }
 
 @(private = "file", require_results)
-_parse_export_named_or_from_declaration :: proc(
+_parse_export_named_or_from_declaration :: #force_no_inline proc(
 	p: ^Parser,
 	start: u32,
 	decorators: []^ast.Decorator,
@@ -887,10 +1041,13 @@ _parse_export_named_or_from_declaration :: proc(
 			exported = _clone_module_export_name(p, local)
 		}
 
-		span := enclose_span(
-			enclose_span(end_span(p, spec_start), _module_export_name_span_local(local)),
-			_module_export_name_span_local(exported),
-		)
+		span := end_span(p, spec_start)
+		if intrinsics.unlikely(has_any_error(p)) {
+			span = enclose_span(
+				enclose_span(span, _module_export_name_span_local(local)),
+				_module_export_name_span_local(exported),
+			)
+		}
 		spec := alloc_node(p, ast.Export_Specifier{
 			span        = span,
 			export_kind = spec_export_kind,
@@ -919,13 +1076,16 @@ _parse_export_named_or_from_declaration :: proc(
 		wc := parse_with_clause(p)
 		_ = asi(p)
 
-		span := enclose_span(end_span(p, start), src.span)
-		if wc != nil {
-			span = enclose_span(span, wc.span)
-		}
-		for s in spec_slice {
-			if s != nil {
-				span = enclose_span(span, s.span)
+		span := end_span(p, start)
+		if intrinsics.unlikely(has_any_error(p)) {
+			span = enclose_span(span, src.span)
+			if wc != nil {
+				span = enclose_span(span, wc.span)
+			}
+			for s in spec_slice {
+				if s != nil {
+					span = enclose_span(span, s.span)
+				}
 			}
 		}
 		node := alloc_node(p, ast.Export_From_Declaration{
@@ -981,9 +1141,11 @@ _parse_export_named_or_from_declaration :: proc(
 
 	_ = asi(p)
 	span := end_span(p, start)
-	for s in spec_slice {
-		if s != nil {
-			span = enclose_span(span, s.span)
+	if intrinsics.unlikely(has_any_error(p)) {
+		for s in spec_slice {
+			if s != nil {
+				span = enclose_span(span, s.span)
+			}
 		}
 	}
 	node := alloc_node(p, ast.Export_Named_Declaration{
