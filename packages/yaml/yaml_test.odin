@@ -859,3 +859,132 @@ test_yaml_redteam_nested_anchor_tagged_empty_block_and_stream_billion_laughs :: 
 	testing.expect(t, b_seq[4].payload.alias_ptr != nil && b_seq[4].payload.alias_ptr.target == nil,
 		"Alias_Ref.target must be nil once expansion budget is exceeded")
 }
+
+@(test)
+test_yaml_tag_amplification_dos_and_cache :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	// Build a 64 KiB %TAG prefix.
+	prefix_sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&prefix_sb)
+	strings.write_string(&prefix_sb, "tag:example.com,2026:")
+	for _ in 0 ..< 64 * 1024 {
+		strings.write_byte(&prefix_sb, 'a')
+	}
+	strings.write_byte(&prefix_sb, '/')
+	big_prefix := strings.to_string(prefix_sb)
+
+	// 1. Identical suffix repeated 2,000x (would allocate ~130 MiB uncached -> must stay tiny via cache!).
+	src1_sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&src1_sb)
+	strings.write_string(&src1_sb, "%TAG !a! ")
+	strings.write_string(&src1_sb, big_prefix)
+	strings.write_string(&src1_sb, "\n---\n")
+	for _ in 0 ..< 2000 {
+		strings.write_string(&src1_sb, "- !a!x 1\n")
+	}
+
+	bag1 := make_test_bag(t)
+	defer diag.bag_destroy(&bag1)
+	res1 := parse_string(&a, strings.to_string(src1_sb), &bag1)
+	testing.expect(t, !res1.has_errors && !res1.oom_hit, "repeated %TAG suffix must cache cleanly without error or OOM")
+	seq1, sok1 := value_seq(&res1.doc.root)
+	testing.expect(t, sok1 && len(seq1) == 2000)
+	t0, tok0 := value_tag(&seq1[0])
+	tlast, tokl := value_tag(&seq1[1999])
+	testing.expect(t, tok0 && tokl && len(t0) == len(big_prefix) + 1 && t0 == tlast)
+	used1 := arena.total_used(&a)
+	testing.expect(t, used1 < 2 * mem.Megabyte, "cached %TAG resolution must not amplify arena memory")
+
+	// 2. Distinct suffixes with 64 KiB prefix (50 distinct tags would allocate >3 MiB -> capped at 1 MiB budget!).
+	arena.reset(&a)
+	src2_sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&src2_sb)
+	strings.write_string(&src2_sb, "%TAG !a! ")
+	strings.write_string(&src2_sb, big_prefix)
+	strings.write_string(&src2_sb, "\n---\n")
+	for i in 0 ..< 50 {
+		strings.write_string(&src2_sb, "- !a!x")
+		strings.write_int(&src2_sb, i)
+		strings.write_string(&src2_sb, " 1\n")
+	}
+
+	bag2 := make_test_bag(t)
+	defer diag.bag_destroy(&bag2)
+	res2 := parse_string(&a, strings.to_string(src2_sb), &bag2)
+	testing.expect(t, res2.has_errors && !res2.oom_hit, "distinct %TAG amplification must trigger budget error, not OOM")
+	limit_count := 0
+	for d in bag2.items {
+		if d.code == DIAG_M_YAML_TAG_EXPANSION_LIMIT {
+			limit_count += 1
+		}
+	}
+	testing.expect_value(t, limit_count, 1)
+	used2 := arena.total_used(&a)
+	testing.expect(t, used2 < 2 * mem.Megabyte, "budget-capped %TAG resolution must bound arena usage")
+
+	// 3. Multi-document stream-wide budget enforcement (each doc under budget, stream exceeds budget).
+	arena.reset(&a)
+	src3_sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&src3_sb)
+	for doc_i in 0 ..< 4 {
+		strings.write_string(&src3_sb, "%TAG !a! ")
+		strings.write_string(&src3_sb, big_prefix)
+		strings.write_string(&src3_sb, "\n---\n- !a!k")
+		strings.write_int(&src3_sb, doc_i)
+		strings.write_string(&src3_sb, " 1\n...\n")
+	}
+	bag3 := make_test_bag(t)
+	defer diag.bag_destroy(&bag3)
+	res3 := parse_string(&a, strings.to_string(src3_sb), &bag3, Parse_Options{max_tag_uri_bytes = 150 * 1024})
+	testing.expect(t, res3.has_errors && !res3.oom_hit, "stream-wide %TAG budget must trigger across documents")
+	found_stream_limit := false
+	for d in bag3.items {
+		if d.code == DIAG_M_YAML_TAG_EXPANSION_LIMIT {
+			found_stream_limit = true
+		}
+	}
+	testing.expect(t, found_stream_limit, "expected DIAG_M_YAML_TAG_EXPANSION_LIMIT across multi-doc stream")
+}
+
+@(test)
+test_yaml_tight_arena_oom_stepped :: proc(t: ^testing.T) {
+	// Rich multi-document YAML payload exercising directives, tags, anchors, aliases, flow/block collections, and scalars.
+	sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "%YAML 1.2\n%TAG !e! tag:example.com,2026:ns/\n---\n")
+	strings.write_string(&sb, "base: &b { alpha: 1, beta: [\"hello\\nworld\", 'single''q', true, null, 3.14] }\n")
+	strings.write_string(&sb, "items:\n")
+	for i in 0 ..< 120 {
+		strings.write_string(&sb, "  - !e!item")
+		strings.write_int(&sb, i % 16)
+		strings.write_string(&sb, "\n    id: ")
+		strings.write_int(&sb, i)
+		strings.write_string(&sb, "\n    ref: *b\n    note: |\n      line one\n      line two\n")
+	}
+	src := strings.to_string(sb)
+
+	budgets := [?]uint{4 * 1024, 8 * 1024, 16 * 1024, 32 * 1024}
+	oom_seen := false
+	for budget in budgets {
+		a: arena.Arena
+		aerr := arena.init(&a, {
+			mode         = .Static_VM,
+			reserve_size = budget,
+			commit_size  = budget,
+		})
+		testing.expect(t, aerr == nil)
+		defer arena.destroy(&a)
+
+		bag := make_test_bag(t)
+		defer diag.bag_destroy(&bag)
+
+		res := parse_string(&a, src, &bag, Parse_Options{retain_comments = true, reject_duplicate_keys = true})
+		if res.oom_hit {
+			oom_seen = true
+			testing.expect(t, res.has_errors, "oom_hit must imply has_errors")
+		}
+	}
+	testing.expect(t, oom_seen, "expected at least one tight arena budget to hit OOM cleanly")
+}

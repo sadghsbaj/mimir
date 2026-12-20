@@ -4,9 +4,9 @@ package mimir_toml
 import "mimir:diag"
 import sp "mimir:span"
 
-// TOML diagnostic codes partitioned in mimir:diag bucket M7001..=M7999.
+// TOML diagnostic codes partitioned in mimir:diag bucket M7001..=M7299.
 TOML_DIAG_CODE_MIN :: diag.Diag_Code(7001)
-TOML_DIAG_CODE_MAX :: diag.Diag_Code(7999)
+TOML_DIAG_CODE_MAX :: diag.Diag_Code(7299)
 
 // Lexer & literal diagnostics (M7001..=M7099).
 DIAG_M_UNEXPECTED_CHAR        :: diag.Diag_Code(7001)
@@ -34,8 +34,36 @@ DIAG_M_UNCLOSED_DELIM             :: diag.Diag_Code(7210)
 DIAG_M_DEPTH_LIMIT                :: diag.Diag_Code(7211)
 DIAG_M_ERROR_LIMIT                :: diag.Diag_Code(7212)
 
+// Compile-time guarantee that every TOML diagnostic code stays strictly inside M7001..=M7299
+// (disjoint from JSON 7300..=7499, MD 7500..=7649, XML 7650..=7699, YAML 7850..=7999).
+#assert(DIAG_M_UNEXPECTED_CHAR        >= TOML_DIAG_CODE_MIN && DIAG_M_UNEXPECTED_CHAR        <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_INVALID_CONTROL_CHAR   >= TOML_DIAG_CODE_MIN && DIAG_M_INVALID_CONTROL_CHAR   <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_UNTERMINATED_STRING    >= TOML_DIAG_CODE_MIN && DIAG_M_UNTERMINATED_STRING    <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_INVALID_ESCAPE         >= TOML_DIAG_CODE_MIN && DIAG_M_INVALID_ESCAPE         <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_INVALID_UNICODE_ESCAPE >= TOML_DIAG_CODE_MIN && DIAG_M_INVALID_UNICODE_ESCAPE <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_INVALID_NUMBER         >= TOML_DIAG_CODE_MIN && DIAG_M_INVALID_NUMBER         <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_INTEGER_OVERFLOW       >= TOML_DIAG_CODE_MIN && DIAG_M_INTEGER_OVERFLOW       <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_INVALID_DATETIME       >= TOML_DIAG_CODE_MIN && DIAG_M_INVALID_DATETIME       <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_INVALID_UTF8           >= TOML_DIAG_CODE_MIN && DIAG_M_INVALID_UTF8           <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_UNEXPECTED_TOKEN           >= TOML_DIAG_CODE_MIN && DIAG_M_UNEXPECTED_TOKEN           <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_EXPECTED_TOKEN             >= TOML_DIAG_CODE_MIN && DIAG_M_EXPECTED_TOKEN             <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_INVALID_KEY                >= TOML_DIAG_CODE_MIN && DIAG_M_INVALID_KEY                <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_DUPLICATE_KEY              >= TOML_DIAG_CODE_MIN && DIAG_M_DUPLICATE_KEY              <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_REDEFINED_TABLE            >= TOML_DIAG_CODE_MIN && DIAG_M_REDEFINED_TABLE            <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_INLINE_TABLE_NEWLINE       >= TOML_DIAG_CODE_MIN && DIAG_M_INLINE_TABLE_NEWLINE       <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_INLINE_TABLE_TRAILING_COMMA >= TOML_DIAG_CODE_MIN && DIAG_M_INLINE_TABLE_TRAILING_COMMA <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_INLINE_TABLE_IMMUTABLE     >= TOML_DIAG_CODE_MIN && DIAG_M_INLINE_TABLE_IMMUTABLE     <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_STATIC_ARRAY_MUTATION      >= TOML_DIAG_CODE_MIN && DIAG_M_STATIC_ARRAY_MUTATION      <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_EXPECTED_NEWLINE           >= TOML_DIAG_CODE_MIN && DIAG_M_EXPECTED_NEWLINE           <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_UNCLOSED_DELIM             >= TOML_DIAG_CODE_MIN && DIAG_M_UNCLOSED_DELIM             <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_DEPTH_LIMIT                >= TOML_DIAG_CODE_MIN && DIAG_M_DEPTH_LIMIT                <= TOML_DIAG_CODE_MAX)
+#assert(DIAG_M_ERROR_LIMIT                >= TOML_DIAG_CODE_MIN && DIAG_M_ERROR_LIMIT                <= TOML_DIAG_CODE_MAX)
+
 // Default nesting guard when Parse_Options.max_depth == 0.
 DEFAULT_MAX_DEPTH :: u32(128)
+
+// Hard upper ceiling for Parse_Options.max_depth to guarantee stack safety.
+MAX_ALLOWED_DEPTH :: u32(1024)
 
 // Default diagnostic cap per parse when Parse_Options.max_errors == 0.
 DEFAULT_MAX_ERRORS :: u32(64)
@@ -126,12 +154,13 @@ Entry :: struct {
 	span:     sp.Span,
 }
 
-// Ordered TOML table with optional arena-allocated open-addressing index for O(1) lookup on large tables.
+// Ordered TOML table with optional arena-allocated seeded open-addressing index for O(1) lookup on large tables.
 Table :: struct {
 	span:         sp.Span,
 	header_span:  sp.Span,
 	entries:      []Entry,
 	_index:       []u32,
+	_hash_seed:   u64,
 	_entries_cap: u32,
 	kind:         Table_Kind,
 	closed:       bool,
@@ -160,7 +189,7 @@ Parse_Result :: struct {
 	oom_hit:    bool,
 }
 
-// Return true iff code lies within the TOML diagnostic code bucket (M7001..=M7999).
+// Return true iff code lies within the TOML diagnostic code bucket (M7001..=M7299).
 @(require_results)
 is_toml_diag_code :: #force_inline proc "contextless" (code: diag.Diag_Code) -> bool {
 	return code >= TOML_DIAG_CODE_MIN && code <= TOML_DIAG_CODE_MAX

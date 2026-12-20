@@ -71,10 +71,17 @@ discover_pkg_dirs() {
 		return 0
 	fi
 
-	if [[ ! -d "packages" ]]; then
+	local roots=()
+	if [[ -d "packages" ]]; then
+		roots+=("packages")
+	fi
+	if [[ -d "examples" ]]; then
+		roots+=("examples")
+	fi
+	if [[ "${#roots[@]}" -eq 0 ]]; then
 		return 0
 	fi
-	find packages -type f -name '*.odin' -exec dirname {} + | LC_ALL=C sort -u
+	find "${roots[@]}" -type f -name '*.odin' -exec dirname {} + | LC_ALL=C sort -u
 }
 
 discover_test_dirs() {
@@ -86,10 +93,17 @@ discover_test_dirs() {
 		return 0
 	fi
 
-	if [[ ! -d "packages" ]]; then
+	local roots=()
+	if [[ -d "packages" ]]; then
+		roots+=("packages")
+	fi
+	if [[ -d "examples" ]]; then
+		roots+=("examples")
+	fi
+	if [[ "${#roots[@]}" -eq 0 ]]; then
 		return 0
 	fi
-	find packages -type f -name '*_test.odin' -exec dirname {} + | LC_ALL=C sort -u
+	find "${roots[@]}" -type f -name '*_test.odin' -exec dirname {} + | LC_ALL=C sort -u
 }
 
 discover_bench_dirs() {

@@ -127,6 +127,13 @@ Anchor_Entry :: struct {
 }
 
 @(private = "file")
+Tag_Cache_Entry :: struct {
+	handle:   string,
+	suffix:   string,
+	resolved: string,
+}
+
+@(private = "file")
 Parser :: struct {
 	s:                        Scanner,
 	opts:                     Parse_Options,
@@ -135,7 +142,10 @@ Parser :: struct {
 	max_alias_expansions:     u64,
 	doc_alias_expansions:     u64,
 	stream_alias_expansions:  u64,
+	max_tag_uri_bytes:        u64,
+	tag_uri_bytes:            u64,
 	expansion_limit_emitted:  bool,
+	tag_limit_emitted:        bool,
 	single_doc_mode:          bool,
 
 	// Document-scoped anchor table (stack-backed, spills to arena; O(1) hash index at >= 16).
@@ -149,6 +159,12 @@ Parser :: struct {
 	tag_handles_len:          u32,
 	tag_handle_index:         []u32,
 	tag_hash_seed:            u64,
+
+	// Document-scoped cache of resolved non-static `(handle, suffix) -> resolved` URIs.
+	// Lazily arena-allocated on first non-static tag resolution so untagged YAML pays 0 bytes.
+	tag_cache:                []Tag_Cache_Entry,
+	tag_cache_len:            u32,
+	tag_cache_index:          []u32,
 
 	// Reusable stack staging slices for sequence elements and mapping entries.
 	elem_stage:               []Value,
@@ -194,6 +210,8 @@ parse_internal :: proc(
 	req_depth := opts.max_depth if opts.max_depth > 0 else DEFAULT_MAX_DEPTH
 	p.max_depth = min(req_depth, MAX_ALLOWED_DEPTH)
 	p.max_alias_expansions = u64(opts.max_alias_expansions if opts.max_alias_expansions > 0 else DEFAULT_MAX_ALIAS_EXPANSIONS)
+	req_tag_bytes := opts.max_tag_uri_bytes if opts.max_tag_uri_bytes > 0 else DEFAULT_MAX_TAG_URI_BYTES
+	p.max_tag_uri_bytes = u64(min(req_tag_bytes, MAX_ALLOWED_TAG_URI_BYTES))
 	p.single_doc_mode = single_doc_mode
 
 	p.anchors = anchor_buf[:]
@@ -343,7 +361,111 @@ parser_reset_doc_state :: proc(p: ^Parser) {
 	p.anchor_index = nil
 	p.tag_handles_len = 0
 	p.tag_handle_index = nil
+	p.tag_cache_len = 0
+	p.tag_cache_index = nil
 	p.doc_alias_expansions = 0
+}
+
+@(private = "file", require_results)
+hash_tag_pair_seeded :: #force_inline proc "contextless" (handle, suffix: string, seed: u64) -> u64 #no_bounds_check {
+	h: u64 = 0xcbf29ce484222325 ~ seed
+	for i in 0 ..< len(handle) {
+		h ~= u64(handle[i])
+		h *= 0x100000001b3
+	}
+	h ~= 0xFF
+	h *= 0x100000001b3
+	for i in 0 ..< len(suffix) {
+		h ~= u64(suffix[i])
+		h *= 0x100000001b3
+	}
+	return mix_u64(h)
+}
+
+@(private = "file", require_results)
+parser_tag_cache_get :: proc "contextless" (p: ^Parser, handle, suffix: string) -> (string, bool) {
+	if len(p.tag_cache_index) == 0 || p.tag_cache_len == 0 {
+		return "", false
+	}
+	mask := u32(len(p.tag_cache_index) - 1)
+	slot := u32(hash_tag_pair_seeded(handle, suffix, p.tag_hash_seed)) & mask
+	for {
+		v := p.tag_cache_index[slot]
+		if v == 0 {
+			return "", false
+		}
+		e := p.tag_cache[v - 1]
+		if e.handle == handle && e.suffix == suffix {
+			return e.resolved, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file", require_results)
+parser_tag_cache_rebuild :: proc(p: ^Parser, min_entries: int) -> bool {
+	if p.s.oom_hit || p.s.a == nil {
+		scanner_emit_oom(&p.s)
+		return false
+	}
+	cap := 64
+	for cap < min_entries * 2 {
+		cap <<= 1
+	}
+	idx_mem, err := arena.alloc_slice(p.s.a, u32, cap)
+	if err != nil {
+		scanner_emit_oom(&p.s)
+		return false
+	}
+	mask := u32(cap - 1)
+	for i in u32(0) ..< p.tag_cache_len {
+		e := p.tag_cache[i]
+		slot := u32(hash_tag_pair_seeded(e.handle, e.suffix, p.tag_hash_seed)) & mask
+		for idx_mem[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+		idx_mem[slot] = i + 1
+	}
+	p.tag_cache_index = idx_mem
+	return true
+}
+
+@(private = "file", require_results)
+parser_tag_cache_put :: proc(p: ^Parser, handle, suffix, resolved: string) -> bool {
+	if p.s.oom_hit || p.s.a == nil {
+		scanner_emit_oom(&p.s)
+		return false
+	}
+	if int(p.tag_cache_len) >= len(p.tag_cache) {
+		new_cap := max(len(p.tag_cache) * 2, 32)
+		dst, err := arena.alloc_slice(p.s.a, Tag_Cache_Entry, new_cap)
+		if err != nil {
+			scanner_emit_oom(&p.s)
+			return false
+		}
+		if p.tag_cache_len > 0 {
+			copy(dst[:p.tag_cache_len], p.tag_cache[:p.tag_cache_len])
+		}
+		p.tag_cache = dst
+	}
+	entry_idx := p.tag_cache_len
+	p.tag_cache[entry_idx] = Tag_Cache_Entry{
+		handle   = handle,
+		suffix   = suffix,
+		resolved = resolved,
+	}
+	p.tag_cache_len += 1
+
+	if len(p.tag_cache_index) == 0 || int(p.tag_cache_len) * 2 > len(p.tag_cache_index) {
+		return parser_tag_cache_rebuild(p, int(p.tag_cache_len))
+	}
+	mask := u32(len(p.tag_cache_index) - 1)
+	slot := u32(hash_tag_pair_seeded(handle, suffix, p.tag_hash_seed)) & mask
+	for p.tag_cache_index[slot] != 0 {
+		slot = (slot + 1) & mask
+	}
+	p.tag_cache_index[slot] = entry_idx + 1
+	return true
 }
 
 @(private = "file", require_results)
@@ -975,22 +1097,41 @@ parse_node :: proc(p: ^Parser, block: bool, indentless_seq: bool) -> (val: Value
 					if !is_verb && len(raw_tag) >= len(t.text) {
 						handle = raw_tag[:len(raw_tag) - len(t.text)]
 					}
-					resolved, res_ok, res_oom := resolve_tag_uri(
+					if !is_verb && !(handle == "!" && len(t.text) == 0) {
+						if cached, hit := parser_tag_cache_get(p, handle, t.text); hit {
+							tag_resolved = cached
+							continue
+						}
+					}
+					budget_rem := p.max_tag_uri_bytes - p.tag_uri_bytes if p.tag_uri_bytes < p.max_tag_uri_bytes else 0
+					resolved, res_status, alloc_bytes := resolve_tag_uri(
 						p.s.a,
 						handle,
 						t.text,
+						raw_tag,
 						is_verb,
 						Tag_Handle_Table{
 							entries = p.tag_handles[:p.tag_handles_len],
 							index   = p.tag_handle_index,
 							seed    = p.tag_hash_seed,
 						},
+						budget_rem,
 					)
-					if res_oom {
+					switch res_status {
+					case .Ok:
+						tag_resolved = resolved
+						if alloc_bytes > 0 {
+							p.tag_uri_bytes += alloc_bytes
+							if !is_verb {
+								if !parser_tag_cache_put(p, handle, t.text, resolved) {
+									return {}, 1
+								}
+							}
+						}
+					case .Oom:
 						scanner_emit_oom(&p.s)
 						return {}, 1
-					}
-					if !res_ok {
+					case .Undefined_Handle:
 						scanner_emit_error(
 							&p.s,
 							DIAG_M_YAML_UNDEFINED_TAG_HANDLE,
@@ -1001,8 +1142,31 @@ parse_node :: proc(p: ^Parser, block: bool, indentless_seq: bool) -> (val: Value
 							"tag uses an undeclared %TAG handle",
 						)
 						tag_resolved = raw_tag
-					} else {
-						tag_resolved = resolved
+					case .Invalid_Tag:
+						scanner_emit_error(
+							&p.s,
+							DIAG_M_YAML_INVALID_TAG,
+							t.span,
+							"yaml.invalid_tag",
+							"valid percent-encoded tag URI",
+							raw_tag,
+							"tag contains invalid URI percent-encoding",
+						)
+						tag_resolved = raw_tag
+					case .Budget_Exceeded:
+						if !p.tag_limit_emitted {
+							p.tag_limit_emitted = true
+							scanner_emit_error(
+								&p.s,
+								DIAG_M_YAML_TAG_EXPANSION_LIMIT,
+								t.span,
+								"yaml.tag_expansion_limit",
+								"",
+								handle,
+								"resolved %TAG URI byte budget exceeded (potential memory-amplification DoS)",
+							)
+						}
+						tag_resolved = raw_tag
 					}
 				}
 				continue

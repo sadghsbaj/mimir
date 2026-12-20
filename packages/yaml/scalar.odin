@@ -193,69 +193,60 @@ parse_hex_digits :: proc "contextless" (bytes: []u8, pos: u32, count: u32) -> (u
 	return val, true
 }
 
-// Decode a URI percent-encoded tag suffix into arena memory if '%' is present, else zero-copy.
-@(private, require_results)
-decode_tag_percent :: proc(a: ^arena.Arena, s: string) -> (res: string, valid: bool, oom: bool) {
-	has_pct := false
-	for i in 0 ..< len(s) {
-		if s[i] == '%' {
-			has_pct = true
-			break
-		}
+@(private)
+Tag_Resolve_Status :: enum u8 {
+	Ok               = 0,
+	Undefined_Handle = 1,
+	Invalid_Tag      = 2,
+	Budget_Exceeded  = 3,
+	Oom              = 4,
+}
+
+@(private = "file", require_results)
+match_core_schema_tag :: #force_inline proc "contextless" (suffix: string) -> (string, bool) {
+	switch suffix {
+	case "null":
+		return TAG_YAML_NULL, true
+	case "bool":
+		return TAG_YAML_BOOL, true
+	case "int":
+		return TAG_YAML_INT, true
+	case "float":
+		return TAG_YAML_FLOAT, true
+	case "str":
+		return TAG_YAML_STR, true
+	case "seq":
+		return TAG_YAML_SEQ, true
+	case "map":
+		return TAG_YAML_MAP, true
 	}
-	if !has_pct {
-		return s, true, false
-	}
-	if a == nil {
-		return "", false, true
-	}
-	dst, err := arena.alloc_slice(a, u8, len(s))
-	if err != nil {
-		return "", false, true
-	}
-	bytes := transmute([]u8)s
-	w := 0
-	i := 0
-	for i < len(bytes) {
-		if bytes[i] == '%' {
-			val, ok := parse_hex_digits(bytes, u32(i + 1), 2)
-			if !ok {
-				return "", false, false
-			}
-			dst[w] = u8(val)
-			w += 1
-			i += 3
-		} else {
-			dst[w] = bytes[i]
-			w += 1
-			i += 1
-		}
-	}
-	return string(dst[:w]), true, false
+	return "", false
 }
 
 // Resolve a YAML 1.2.2 tag token using the current document's %TAG handle table.
-// Returns (resolved_tag, ok, oom).
+// Enforces `budget_rem` before arena allocation to prevent %TAG memory-amplification bombs.
 @(private, require_results)
 resolve_tag_uri :: proc(
 	a: ^arena.Arena,
 	handle: string,
 	suffix: string,
+	raw_tag: string,
 	is_verbatim: bool,
 	handles: Tag_Handle_Table,
+	budget_rem: u64,
 ) -> (
 	resolved: string,
-	ok: bool,
-	oom: bool,
+	status: Tag_Resolve_Status,
+	alloc_bytes: u64,
 ) {
 	if is_verbatim {
 		// Verbatim tag `!<...>` uses the inner URI directly.
-		return suffix, true, false
+		return suffix, .Ok, 0
 	}
 
-	// Non-specific tag `!` (empty handle and suffix == "!" or handle == "!" and suffix == "").
+	// Non-specific tag `!` (handle == "!" and suffix == "").
 	if handle == "!" && len(suffix) == 0 {
-		return "!", true, false
+		return "!", .Ok, 0
 	}
 
 	// Look up handle in document %TAG directives (O(1) hash index when large, else linear scan).
@@ -296,48 +287,115 @@ resolve_tag_uri :: proc(
 		}
 	}
 	if !found {
-		return "", false, false
+		return "", .Undefined_Handle, 0
 	}
 
-	decoded_suffix, pct_ok, pct_oom := decode_tag_percent(a, suffix)
-	if pct_oom {
-		return "", false, true
-	}
-	if !pct_ok {
-		return "", false, false
-	}
-
-	// Fast path for standard YAML Core Schema tags (zero allocation!).
-	if prefix == TAG_YAML_PREFIX {
-		switch decoded_suffix {
-		case "null":
-			return TAG_YAML_NULL, true, false
-		case "bool":
-			return TAG_YAML_BOOL, true, false
-		case "int":
-			return TAG_YAML_INT, true, false
-		case "float":
-			return TAG_YAML_FLOAT, true, false
-		case "str":
-			return TAG_YAML_STR, true, false
-		case "seq":
-			return TAG_YAML_SEQ, true, false
-		case "map":
-			return TAG_YAML_MAP, true, false
+	has_pct := false
+	for i in 0 ..< len(suffix) {
+		if suffix[i] == '%' {
+			has_pct = true
+			break
 		}
 	}
 
-	if a == nil {
-		return "", false, true
+	if !has_pct {
+		// Fast path for standard YAML Core Schema tags (zero allocation).
+		if prefix == TAG_YAML_PREFIX {
+			if core_tag, is_core := match_core_schema_tag(suffix); is_core {
+				return core_tag, .Ok, 0
+			}
+		}
+		// Zero-copy fast path when prefix == handle (e.g. default local tag `!foo`).
+		if len(raw_tag) == len(prefix) + len(suffix) &&
+		   raw_tag[:len(prefix)] == prefix &&
+		   raw_tag[len(prefix):] == suffix {
+			return raw_tag, .Ok, 0
+		}
+
+		total_len := u64(len(prefix)) + u64(len(suffix))
+		if total_len > budget_rem {
+			return "", .Budget_Exceeded, 0
+		}
+		if a == nil {
+			return "", .Oom, 0
+		}
+		dst, err := arena.alloc_slice(a, u8, int(total_len))
+		if err != nil {
+			return "", .Oom, 0
+		}
+		copy(dst[:len(prefix)], prefix)
+		copy(dst[len(prefix):], suffix)
+		return string(dst), .Ok, total_len
 	}
-	total_len := len(prefix) + len(decoded_suffix)
-	dst, err := arena.alloc_slice(a, u8, total_len)
+
+	// Validate percent-escapes and measure exact decoded suffix length without allocating.
+	sbytes := transmute([]u8)suffix
+	decoded_len := 0
+	{
+		i := 0
+		for i < len(sbytes) {
+			if sbytes[i] == '%' {
+				if _, ok := parse_hex_digits(sbytes, u32(i + 1), 2); !ok {
+					return "", .Invalid_Tag, 0
+				}
+				decoded_len += 1
+				i += 3
+			} else {
+				decoded_len += 1
+				i += 1
+			}
+		}
+	}
+
+	// Fast path for percent-encoded standard YAML Core Schema tags (zero allocation).
+	if prefix == TAG_YAML_PREFIX && decoded_len <= 5 {
+		tmp: [8]u8 = ---
+		w := 0
+		i := 0
+		for i < len(sbytes) {
+			if sbytes[i] == '%' {
+				val, _ := parse_hex_digits(sbytes, u32(i + 1), 2)
+				tmp[w] = u8(val)
+				w += 1
+				i += 3
+			} else {
+				tmp[w] = sbytes[i]
+				w += 1
+				i += 1
+			}
+		}
+		if core_tag, is_core := match_core_schema_tag(string(tmp[:w])); is_core {
+			return core_tag, .Ok, 0
+		}
+	}
+
+	total_len := u64(len(prefix)) + u64(decoded_len)
+	if total_len > budget_rem {
+		return "", .Budget_Exceeded, 0
+	}
+	if a == nil {
+		return "", .Oom, 0
+	}
+	dst, err := arena.alloc_slice(a, u8, int(total_len))
 	if err != nil {
-		return "", false, true
+		return "", .Oom, 0
 	}
 	copy(dst[:len(prefix)], prefix)
-	copy(dst[len(prefix):], decoded_suffix)
-	return string(dst), true, false
+	w := len(prefix)
+	i := 0
+	for i < len(sbytes) {
+		if sbytes[i] == '%' {
+			val, _ := parse_hex_digits(sbytes, u32(i + 1), 2)
+			dst[w] = u8(val)
+			w += 1
+			i += 3
+		} else {
+			dst[w] = sbytes[i]
+			w += 1
+			i += 1
+		}
+	}
+	return string(dst), .Ok, total_len
 }
 
 // =============================================================================

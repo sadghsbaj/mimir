@@ -47,6 +47,7 @@ DIAG_M_YAML_MULTIPLE_DOCUMENTS     :: diag.Diag_Code(7914)
 DIAG_M_YAML_DEPTH_LIMIT            :: diag.Diag_Code(7915)
 DIAG_M_YAML_ERROR_LIMIT            :: diag.Diag_Code(7916)
 DIAG_M_YAML_FILE_TOO_LARGE         :: diag.Diag_Code(7917)
+DIAG_M_YAML_TAG_EXPANSION_LIMIT    :: diag.Diag_Code(7918)
 
 // Default nesting guard when Parse_Options.max_depth == 0.
 DEFAULT_MAX_DEPTH :: u32(128)
@@ -60,16 +61,24 @@ DEFAULT_MAX_ERRORS :: u32(64)
 // Default alias expansion budget (billion-laughs DoS guard) when Parse_Options.max_alias_expansions == 0.
 DEFAULT_MAX_ALIAS_EXPANSIONS :: u32(10_000)
 
+// Default cumulative byte budget for allocated resolved %TAG URIs per parse (DoS guard)
+// when Parse_Options.max_tag_uri_bytes == 0.
+DEFAULT_MAX_TAG_URI_BYTES :: u32(1 * 1024 * 1024)
+
+// Hard upper ceiling for Parse_Options.max_tag_uri_bytes to bound worst-case arena amplification.
+MAX_ALLOWED_TAG_URI_BYTES :: u32(16 * 1024 * 1024)
+
 // Configuration for YAML 1.2.2 parsing.
 // Zero value {} selects strict YAML 1.2.2 Core Schema with default safety bounds.
 Parse_Options :: struct {
-	retain_comments:        bool,
-	reject_duplicate_keys:  bool,
-	allow_cyclic_aliases:   bool,
+	retain_comments:         bool,
+	reject_duplicate_keys:   bool,
+	allow_cyclic_aliases:    bool,
 	allow_undefined_aliases: bool,
-	max_depth:              u32,
-	max_errors:             u32,
-	max_alias_expansions:   u32,
+	max_depth:               u32,
+	max_errors:              u32,
+	max_alias_expansions:    u32,
+	max_tag_uri_bytes:       u32,
 }
 
 // Discriminant for a YAML 1.2.2 Value.

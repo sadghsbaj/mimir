@@ -912,3 +912,229 @@ test_simd_scanners_boundary_lengths :: proc(t: ^testing.T) {
 	long_pi := "0123456789abcdef0123456789abcdef?>"
 	testing.expect_value(t, simd_find_pi_end(long_pi, 0, len(long_pi)), 32)
 }
+
+// =============================================================================
+// 15. Security Hardening Regressions (P0-6, P0-7, P0-8, P2-2 & Stepped OOM)
+// =============================================================================
+
+@(test)
+test_xml_builtin_entity_expansion_cap_and_clamp :: proc(t: ^testing.T) {
+	a := init_test_arena(t, 48)
+	defer arena.destroy(&a)
+
+	// 1. Builtin-entity (`&lt;`) amplification bomb inside DTD entity must enforce MAX_ENTITY_EXPANSION_BYTES!
+	{
+		sb, _ := strings.builder_make_len_cap(0, 64 * 1024, context.allocator)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "<!DOCTYPE r [\n  <!ENTITY b \"")
+		for _ in 0 ..< 4096 {
+			strings.write_string(&sb, "&lt;")
+		}
+		strings.write_string(&sb, "\">\n  <!ENTITY b2 \"")
+		for _ in 0 ..< 64 {
+			strings.write_string(&sb, "&b;")
+		}
+		strings.write_string(&sb, "\">\n  <!ENTITY b3 \"")
+		for _ in 0 ..< 100 {
+			strings.write_string(&sb, "&b2;")
+		}
+		strings.write_string(&sb, "\">\n]><r>&b3;</r>")
+
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		opts := XML_OPTIONS_DEFAULT
+		opts.allow_dtd_entities = true
+		opts.max_entity_expansions = max(u32) // Must clamp to MAX_ALLOWED_ENTITY_EXPANSIONS!
+		res := parse_string(&a, strings.to_string(sb), &bag, opts)
+		testing.expect(t, res.has_errors && !res.oom_hit, "builtin-entity bomb must hit expansion cap before OOM")
+		testing.expect(t, has_diag_code(&bag, DIAG_M_XML_ENTITY_EXPANSION_LIMIT))
+	}
+
+	// 2. Pure expansion-count bomb with huge caller-supplied max_entity_expansions must clamp cleanly.
+	{
+		arena.reset(&a)
+		src := `<!DOCTYPE r [
+			<!ENTITY a "x">
+			<!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+			<!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">
+			<!ENTITY d "&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;">
+			<!ENTITY e "&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;">
+			<!ENTITY f "&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;">
+			<!ENTITY g "&f;&f;&f;&f;&f;&f;&f;&f;&f;&f;">
+		]><r>&g;</r>`
+
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		opts := XML_OPTIONS_DEFAULT
+		opts.allow_dtd_entities = true
+		opts.max_entity_expansions = max(u32)
+		res := parse_string(&a, src, &bag, opts)
+		testing.expect(t, res.has_errors && !res.oom_hit)
+		testing.expect(t, has_diag_code(&bag, DIAG_M_XML_ENTITY_EXPANSION_LIMIT))
+	}
+}
+
+@(test)
+test_xml_10k_xmlns_resolve_prefix_scoping_and_dtd_index :: proc(t: ^testing.T) {
+	a := init_test_arena(t, 64)
+	defer arena.destroy(&a)
+
+	// 1. 10,000 xmlns bindings on root + 2,000 prefixed child resolutions + nested shadowing & pop restore!
+	{
+		sb, _ := strings.builder_make_len_cap(0, 512 * 1024, context.allocator)
+		defer strings.builder_destroy(&sb)
+
+		strings.write_string(&sb, "<root")
+		for i in 0 ..< 10_000 {
+			fmt.sbprintf(&sb, " xmlns:p%d=\"urn:ns:%d\"", i, i)
+		}
+		strings.write_string(&sb, ">")
+		// Shadow p0 and add new prefix p_inner inside a child scope.
+		strings.write_string(&sb, "<inner xmlns:p0=\"urn:shadow0\" xmlns:p_inner=\"urn:inner\">")
+		strings.write_string(&sb, "<p0:a p_inner:x=\"1\" p9999:y=\"2\"/>")
+		strings.write_string(&sb, "</inner>")
+		// After </inner>, p0 must restore to urn:ns:0 and p_inner must be unbound!
+		strings.write_string(&sb, "<p0:after p9999:z=\"3\"/>")
+		for i in 0 ..< 2000 {
+			idx := (i * 7) % 10_000
+			fmt.sbprintf(&sb, "<p%d:item p%d:k=\"v\"/>", idx, (idx + 1) % 10_000)
+		}
+		strings.write_string(&sb, "</root>")
+
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		res := parse_string(&a, strings.to_string(sb), &bag)
+		testing.expect(t, !res.has_errors && !res.oom_hit, "10k xmlns + 2k resolutions must parse cleanly in O(N)")
+		testing.expect(t, res.doc != nil && res.doc.root != nil)
+		testing.expect_value(t, len(res.doc.root.children), 2002)
+
+		inner_el, ok_in := res.doc.root.children[0].(^Element)
+		testing.expect(t, ok_in && len(inner_el.children) == 1)
+		shadow_el, ok_sh := inner_el.children[0].(^Element)
+		testing.expect(t, ok_sh)
+		testing.expect_value(t, shadow_el.namespace_uri, "urn:shadow0")
+		testing.expect_value(t, shadow_el.attrs[0].namespace_uri, "urn:inner")
+		testing.expect_value(t, shadow_el.attrs[1].namespace_uri, "urn:ns:9999")
+
+		after_el, ok_af := res.doc.root.children[1].(^Element)
+		testing.expect(t, ok_af)
+		testing.expect_value(t, after_el.namespace_uri, "urn:ns:0")
+		testing.expect_value(t, after_el.attrs[0].namespace_uri, "urn:ns:9999")
+	}
+
+	// Verify popped prefix is truly unbound after scope exit (backward-shift delete correctness).
+	{
+		arena.reset(&a)
+		sb, _ := strings.builder_make_len_cap(0, 4096, context.allocator)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "<root><inner")
+		for i in 0 ..< 32 {
+			fmt.sbprintf(&sb, " xmlns:k%d=\"urn:%d\"", i, i)
+		}
+		strings.write_string(&sb, "><k15:ok/></inner><k15:bad/></root>")
+
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		res := parse_string(&a, strings.to_string(sb), &bag)
+		testing.expect(t, res.has_errors && !res.oom_hit)
+		testing.expect(t, has_diag_code(&bag, DIAG_M_XML_UNBOUND_PREFIX))
+	}
+
+	// 2. 2,000 DTD entities + 2,000 entity refs (O(1) seeded hash lookup in both allowed and disallowed modes).
+	{
+		arena.reset(&a)
+		sb, _ := strings.builder_make_len_cap(0, 128 * 1024, context.allocator)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "<!DOCTYPE r [\n")
+		for i in 0 ..< 2000 {
+			fmt.sbprintf(&sb, "  <!ENTITY e%d \"v%d\">\n", i, i)
+		}
+		// Duplicate declaration for e0: XML 1.0 first-declaration-wins must keep "v0".
+		strings.write_string(&sb, "  <!ENTITY e0 \"SECOND\">\n]><r>")
+		for i in 0 ..< 500 {
+			fmt.sbprintf(&sb, "&e%d;", (i * 3) % 2000)
+		}
+		strings.write_string(&sb, "</r>")
+		src := strings.to_string(sb)
+
+		// Disallowed mode: O(1) lookup still emits DIAG_M_XML_DTD_ENTITY_DISALLOWED.
+		bag_dis: diag.Diag_Bag
+		_ = diag.bag_init(&bag_dis, {}, context.allocator)
+		defer diag.bag_destroy(&bag_dis)
+		res_dis := parse_string(&a, src, &bag_dis, XML_OPTIONS_DEFAULT)
+		testing.expect(t, res_dis.has_errors && !res_dis.oom_hit)
+		testing.expect(t, has_diag_code(&bag_dis, DIAG_M_XML_DTD_ENTITY_DISALLOWED))
+
+		// Allowed mode: O(1) lookup resolves all 500 refs and preserves first-declaration-wins for e0.
+		arena.reset(&a)
+		bag_ok: diag.Diag_Bag
+		_ = diag.bag_init(&bag_ok, {}, context.allocator)
+		defer diag.bag_destroy(&bag_ok)
+		opts := XML_OPTIONS_DEFAULT
+		opts.allow_dtd_entities = true
+		res_ok := parse_string(&a, src, &bag_ok, opts)
+		testing.expect(t, !res_ok.has_errors && !res_ok.oom_hit)
+		txt, txt_ok := element_text(res_ok.doc.root)
+		testing.expect(t, txt_ok && strings.has_prefix(txt, "v0v3v6"))
+	}
+}
+
+@(test)
+test_xml_tight_arena_oom_stepped :: proc(t: ^testing.T) {
+	// Rich XML payload exercising frame spill (>32 depth), child_stage spill (>64 siblings),
+	// ns_index (>=16 xmlns), dtd_entity_index (>=16 entities), and attr dedup_table (>=16 attrs).
+	sb, _ := strings.builder_make_len_cap(0, 16 * 1024, context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "<!DOCTYPE root [\n")
+	for i in 0 ..< 24 {
+		fmt.sbprintf(&sb, "  <!ENTITY e%d \"val%d\">\n", i, i)
+	}
+	strings.write_string(&sb, "]><root")
+	for i in 0 ..< 24 {
+		fmt.sbprintf(&sb, " xmlns:n%d=\"urn:n%d\" a%d=\"v%d\"", i, i, i, i)
+	}
+	strings.write_string(&sb, ">")
+	for _ in 0 ..< 40 {
+		strings.write_string(&sb, "<d>")
+	}
+	for i in 0 ..< 80 {
+		fmt.sbprintf(&sb, "<n%d:leaf>text &amp; %d</n%d:leaf>", i % 24, i, i % 24)
+	}
+	for _ in 0 ..< 40 {
+		strings.write_string(&sb, "</d>")
+	}
+	strings.write_string(&sb, "</root>")
+	src := strings.to_string(sb)
+
+	budgets := [?]uint{4 * 1024, 8 * 1024, 16 * 1024, 32 * 1024}
+	oom_seen := false
+	for budget in budgets {
+		a: arena.Arena
+		aerr := arena.init(&a, arena.Arena_Options{
+			mode         = .Static_VM,
+			reserve_size = budget,
+			commit_size  = budget,
+		})
+		testing.expect_value(t, aerr, nil)
+		defer arena.destroy(&a)
+
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		res := parse_string(&a, src, &bag)
+		if res.oom_hit {
+			oom_seen = true
+			testing.expect(t, res.has_errors)
+		}
+	}
+	testing.expect(t, oom_seen, "expected at least one tight arena budget to hit OOM cleanly")
+}

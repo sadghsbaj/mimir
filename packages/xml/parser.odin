@@ -14,16 +14,38 @@ STACK_ATTR_CAP :: 16
 STACK_NS_CAP :: 8
 
 @(private = "file")
+STACK_FRAME_CAP :: 32
+
+@(private = "file")
+STACK_CHILD_CAP :: 64
+
+@(private = "file")
+STACK_NS_STACK_CAP :: 16
+
+@(private = "file")
 STACK_TEXT_CAP :: 256
 
 @(private = "file")
 ATTR_DEDUP_HASH_THRESHOLD :: 16
 
 @(private = "file")
+NS_INDEX_THRESHOLD :: 16
+
+@(private = "file")
+DTD_ENTITY_INDEX_THRESHOLD :: 16
+
+@(private = "file")
 MAX_ENTITY_RECURSION :: 16
 
 @(private = "file")
 MAX_ENTITY_EXPANSION_BYTES :: u64(16 * 1024 * 1024)
+
+@(private = "file")
+Scratch :: struct($T: typeid) {
+	data: [^]T,
+	len:  int,
+	cap:  int,
+}
 
 @(private = "file")
 Open_Frame :: struct {
@@ -36,8 +58,9 @@ Open_Frame :: struct {
 
 @(private = "file")
 Ns_Binding :: struct {
-	prefix: string,
-	uri:    string,
+	prefix:    string,
+	uri:       string,
+	prev_same: i32,
 }
 
 @(private = "file")
@@ -74,25 +97,30 @@ Parser :: struct {
 	max_entity_expansions: u32,
 	error_count:           u32,
 	next_id:               u32,
-	entity_expansions:     u32,
-	entity_expanded_bytes: u64,
-	has_errors:            bool,
-	oom_hit:               bool,
-	stop_parsing:          bool,
-	seen_root:             bool,
-	seen_doctype:          bool,
-	default_ns_uri:        string,
-	dtd_entities:          []Entity_Decl,
-	frames:                [dynamic]Open_Frame,
-	child_stage:           [dynamic]Node,
-	ns_stack:              [dynamic]Ns_Binding,
-	attr_stage:            [dynamic]Attribute,
-	ns_stage:              [dynamic]Namespace_Decl,
-	text_buf:              [dynamic]u8,
-	dedup_table:           [dynamic]u32,
-	small_attrs:           [STACK_ATTR_CAP]Attribute,
-	small_ns:              [STACK_NS_CAP]Namespace_Decl,
-	scratch:               Scratch_Buf,
+	entity_expansions:      u32,
+	entity_expanded_bytes:  u64,
+	hash_seed:              u64,
+	has_errors:             bool,
+	oom_hit:                bool,
+	stop_parsing:           bool,
+	seen_root:              bool,
+	seen_doctype:           bool,
+	dtd_entity_index_built: bool,
+	default_ns_uri:         string,
+	dtd_entities:           []Entity_Decl,
+	dtd_entity_index:       []u32,
+	frames:                 Scratch(Open_Frame),
+	child_stage:            Scratch(Node),
+	ns_stack:               Scratch(Ns_Binding),
+	ns_index:               []u32,
+	ns_index_count:         int,
+	attr_stage:             [dynamic]Attribute,
+	ns_stage:               [dynamic]Namespace_Decl,
+	text_buf:               [dynamic]u8,
+	dedup_table:            [dynamic]u32,
+	small_attrs:            [STACK_ATTR_CAP]Attribute,
+	small_ns:               [STACK_NS_CAP]Namespace_Decl,
+	scratch:                Scratch_Buf,
 }
 
 // =============================================================================
@@ -202,19 +230,36 @@ parser_emit_error :: proc(
 	})
 }
 
+// Splitmix64 finalizer for collision-resistant seeded hashing (mirrors packages/yaml/query.odin).
 @(private = "file", require_results)
-fnv1a_64 :: #force_inline proc "contextless" (s: string) -> u64 #no_bounds_check {
-	h: u64 = 0xcbf29ce484222325
+mix_u64 :: #force_inline proc "contextless" (x: u64) -> u64 {
+	z := x
+	z ~= z >> 30
+	z *= 0xbf58476d1ce4e5b9
+	z ~= z >> 27
+	z *= 0x94d049bb133111eb
+	z ~= z >> 31
+	return z
+}
+
+@(private = "file", require_results)
+make_hash_seed :: #force_inline proc "contextless" (ptr_addr: uintptr, src_len: int) -> u64 {
+	return mix_u64((u64(ptr_addr) ~ (u64(src_len) << 32)) | 1)
+}
+
+@(private = "file", require_results)
+hash_string_seeded :: #force_inline proc "contextless" (s: string, seed: u64) -> u64 #no_bounds_check {
+	h: u64 = 0xcbf29ce484222325 ~ seed
 	for i in 0 ..< len(s) {
 		h ~= u64(s[i])
 		h *= 0x100000001b3
 	}
-	return h
+	return mix_u64(h)
 }
 
 @(private = "file", require_results)
-fnv1a_64_pair :: #force_inline proc "contextless" (a, b: string) -> u64 #no_bounds_check {
-	h: u64 = 0xcbf29ce484222325
+hash_pair_seeded :: #force_inline proc "contextless" (a, b: string, seed: u64) -> u64 #no_bounds_check {
+	h: u64 = 0xcbf29ce484222325 ~ seed
 	for i in 0 ..< len(a) {
 		h ~= u64(a[i])
 		h *= 0x100000001b3
@@ -225,7 +270,7 @@ fnv1a_64_pair :: #force_inline proc "contextless" (a, b: string) -> u64 #no_boun
 		h ~= u64(b[i])
 		h *= 0x100000001b3
 	}
-	return h
+	return mix_u64(h)
 }
 
 @(private = "file", require_results)
@@ -237,16 +282,45 @@ next_pow2 :: #force_inline proc "contextless" (n: int) -> int {
 	return v
 }
 
+@(private = "file", require_results)
+scratch_push :: #force_inline proc(p: ^Parser, s: ^Scratch($T), val: T) -> bool #no_bounds_check {
+	n := s.len
+	if n < s.cap {
+		s.data[n] = val
+		s.len = n + 1
+		return true
+	}
+	return _scratch_push_grow(p, s, val)
+}
+
+@(private = "file", cold, require_results)
+_scratch_push_grow :: #force_no_inline proc(p: ^Parser, s: ^Scratch($T), val: T) -> bool #no_bounds_check {
+	if p.oom_hit || p.a == nil {
+		parser_emit_oom(p)
+		return false
+	}
+	new_cap := max(s.cap * 2, 32)
+	dst, err := arena.alloc_slice(p.a, T, new_cap)
+	if err != nil {
+		parser_emit_oom(p)
+		return false
+	}
+	if s.len > 0 {
+		copy(dst[:s.len], s.data[:s.len])
+	}
+	dst[s.len] = val
+	s.data = raw_data(dst)
+	s.len += 1
+	s.cap = new_cap
+	return true
+}
+
 @(private = "file")
 append_child :: #force_inline proc(p: ^Parser, n: Node) -> bool {
 	if p.oom_hit {
 		return false
 	}
-	if _, err := append(&p.child_stage, n); err != .None {
-		parser_emit_oom(p)
-		return false
-	}
-	return true
+	return scratch_push(p, &p.child_stage, n)
 }
 
 @(private = "file")
@@ -491,9 +565,71 @@ parse_name :: proc(p: ^Parser, allow_colon: bool = true) -> Parsed_Name #no_boun
 // Entity & Character Reference Decoding
 // =============================================================================
 
-@(private = "file", require_results)
-find_dtd_entity :: proc "contextless" (p: ^Parser, name: string) -> (^Entity_Decl, bool) {
+@(private = "file", cold)
+ensure_dtd_entity_index :: #force_no_inline proc(p: ^Parser) #no_bounds_check {
+	p.dtd_entity_index_built = true
+	if p.oom_hit || p.a == nil || len(p.dtd_entities) < DTD_ENTITY_INDEX_THRESHOLD {
+		return
+	}
+	cap_needed := next_pow2(len(p.dtd_entities) * 2)
+	tbl, err := arena.alloc_slice(p.a, u32, cap_needed)
+	if err != nil {
+		parser_emit_oom(p)
+		return
+	}
+	mask := u32(cap_needed - 1)
 	for i in 0 ..< len(p.dtd_entities) {
+		e := &p.dtd_entities[i]
+		if e.is_param {
+			continue
+		}
+		slot := u32(hash_string_seeded(e.name, p.hash_seed)) & mask
+		for {
+			entry := tbl[slot]
+			if entry == 0 {
+				tbl[slot] = u32(i + 1)
+				break
+			}
+			// XML 1.0 §4.2: first entity declaration wins.
+			if p.dtd_entities[entry - 1].name == e.name {
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	p.dtd_entity_index = tbl
+}
+
+@(private = "file", require_results)
+find_dtd_entity :: proc(p: ^Parser, name: string) -> (^Entity_Decl, bool) #no_bounds_check {
+	n := len(p.dtd_entities)
+	if n == 0 {
+		return nil, false
+	}
+	if n >= DTD_ENTITY_INDEX_THRESHOLD {
+		if !p.dtd_entity_index_built {
+			ensure_dtd_entity_index(p)
+		}
+		if len(p.dtd_entity_index) > 0 {
+			mask := u32(len(p.dtd_entity_index) - 1)
+			slot := u32(hash_string_seeded(name, p.hash_seed)) & mask
+			for {
+				entry := p.dtd_entity_index[slot]
+				if entry == 0 {
+					return nil, false
+				}
+				e := &p.dtd_entities[entry - 1]
+				if e.name == name {
+					return e, true
+				}
+				slot = (slot + 1) & mask
+			}
+		}
+		if p.oom_hit {
+			return nil, false
+		}
+	}
+	for i in 0 ..< n {
 		e := &p.dtd_entities[i]
 		if !e.is_param && e.name == name {
 			return e, true
@@ -608,6 +744,17 @@ expand_dtd_entity_value :: proc(
 				}
 			} else if builtin, is_builtin := lookup_builtin_entity(inner); is_builtin {
 				p.entity_expanded_bytes += 1
+				if p.entity_expanded_bytes > MAX_ENTITY_EXPANSION_BYTES {
+					parser_emit_error(
+						p,
+						DIAG_M_XML_ENTITY_EXPANSION_LIMIT,
+						ref_span,
+						"xml.entity_expansion_limit",
+						"maximum entity expansion byte limit exceeded",
+					)
+					p.stop_parsing = true
+					return false
+				}
 				if !scratch_append_byte(p, sb, builtin) {
 					return false
 				}
@@ -896,14 +1043,167 @@ parse_reference_into :: proc(p: ^Parser, sb: ^Scratch_Buf, start: int, in_attr: 
 // Namespace Stack & Validation (XML Namespaces 1.0)
 // =============================================================================
 
+@(private = "file", cold, require_results)
+ns_index_rebuild :: #force_no_inline proc(p: ^Parser, cap_needed: int) -> bool #no_bounds_check {
+	if p.oom_hit || p.a == nil {
+		parser_emit_oom(p)
+		return false
+	}
+	tbl, err := arena.alloc_slice(p.a, u32, cap_needed)
+	if err != nil {
+		parser_emit_oom(p)
+		return false
+	}
+	mask := u32(cap_needed - 1)
+	unique_count := 0
+	for i in 0 ..< p.ns_stack.len {
+		b := &p.ns_stack.data[i]
+		slot := u32(hash_string_seeded(b.prefix, p.hash_seed)) & mask
+		for {
+			entry := tbl[slot]
+			if entry == 0 {
+				b.prev_same = -1
+				tbl[slot] = u32(i + 1)
+				unique_count += 1
+				break
+			}
+			prev_idx := int(entry - 1)
+			if p.ns_stack.data[prev_idx].prefix == b.prefix {
+				b.prev_same = i32(prev_idx)
+				tbl[slot] = u32(i + 1)
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	p.ns_index = tbl
+	p.ns_index_count = unique_count
+	return true
+}
+
+@(private = "file", cold, require_results)
+ns_index_insert :: #force_no_inline proc(p: ^Parser, idx: int) -> bool #no_bounds_check {
+	b := &p.ns_stack.data[idx]
+	mask := u32(len(p.ns_index) - 1)
+	slot := u32(hash_string_seeded(b.prefix, p.hash_seed)) & mask
+	for {
+		entry := p.ns_index[slot]
+		if entry == 0 {
+			if (p.ns_index_count + 1) * 2 > len(p.ns_index) {
+				return ns_index_rebuild(p, len(p.ns_index) * 2)
+			}
+			b.prev_same = -1
+			p.ns_index[slot] = u32(idx + 1)
+			p.ns_index_count += 1
+			return true
+		}
+		prev_idx := int(entry - 1)
+		if p.ns_stack.data[prev_idx].prefix == b.prefix {
+			b.prev_same = i32(prev_idx)
+			p.ns_index[slot] = u32(idx + 1)
+			return true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
 @(private = "file", require_results)
-resolve_prefix :: proc "contextless" (p: ^Parser, prefix: string) -> (string, bool) {
+ns_stack_push :: proc(p: ^Parser, prefix, uri: string) -> bool #no_bounds_check {
+	if !scratch_push(p, &p.ns_stack, Ns_Binding{prefix = prefix, uri = uri, prev_same = -1}) {
+		return false
+	}
+	if len(p.ns_index) > 0 {
+		if !ns_index_insert(p, p.ns_stack.len - 1) {
+			p.ns_stack.len -= 1
+			return false
+		}
+	} else if p.ns_stack.len >= NS_INDEX_THRESHOLD {
+		if !ns_index_rebuild(p, next_pow2(p.ns_stack.len * 2)) {
+			p.ns_stack.len -= 1
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", cold)
+_ns_stack_pop_indexed :: #force_no_inline proc "contextless" (p: ^Parser, target_len: int) #no_bounds_check {
+	tbl := p.ns_index
+	mask := u32(len(tbl) - 1)
+	for i := p.ns_stack.len - 1; i >= target_len; i -= 1 {
+		b := p.ns_stack.data[i]
+		slot := u32(hash_string_seeded(b.prefix, p.hash_seed)) & mask
+		for {
+			entry := tbl[slot]
+			if entry == 0 {
+				break
+			}
+			if p.ns_stack.data[entry - 1].prefix == b.prefix {
+				if b.prev_same >= 0 {
+					tbl[slot] = u32(b.prev_same + 1)
+				} else {
+					// Backward-shift deletion preserves open-addressing probe chains with zero tombstones.
+					del := slot
+					tbl[del] = 0
+					cur := del
+					for {
+						cur = (cur + 1) & mask
+						next_entry := tbl[cur]
+						if next_entry == 0 {
+							break
+						}
+						home := u32(hash_string_seeded(p.ns_stack.data[next_entry - 1].prefix, p.hash_seed)) & mask
+						if ((del - home) & mask) < ((cur - home) & mask) {
+							tbl[del] = next_entry
+							tbl[cur] = 0
+							del = cur
+						}
+					}
+					p.ns_index_count -= 1
+				}
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	p.ns_stack.len = target_len
+}
+
+@(private = "file")
+ns_stack_pop :: #force_inline proc "contextless" (p: ^Parser, target_len: int) {
+	if p.ns_stack.len <= target_len {
+		return
+	}
+	if len(p.ns_index) == 0 {
+		p.ns_stack.len = target_len
+		return
+	}
+	_ns_stack_pop_indexed(p, target_len)
+}
+
+@(private = "file", require_results)
+resolve_prefix :: proc "contextless" (p: ^Parser, prefix: string) -> (string, bool) #no_bounds_check {
 	if prefix == XML_NS_PREFIX {
 		return XML_NS_URI, true
 	}
-	for i := len(p.ns_stack) - 1; i >= 0; i -= 1 {
-		if p.ns_stack[i].prefix == prefix {
-			return p.ns_stack[i].uri, true
+	if len(p.ns_index) > 0 {
+		mask := u32(len(p.ns_index) - 1)
+		slot := u32(hash_string_seeded(prefix, p.hash_seed)) & mask
+		for {
+			entry := p.ns_index[slot]
+			if entry == 0 {
+				return "", false
+			}
+			b := p.ns_stack.data[entry - 1]
+			if b.prefix == prefix {
+				return b.uri, true
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	for i := p.ns_stack.len - 1; i >= 0; i -= 1 {
+		if p.ns_stack.data[i].prefix == prefix {
+			return p.ns_stack.data[i].uri, true
 		}
 	}
 	return "", false
@@ -1429,7 +1729,7 @@ parse_cdata :: proc(p: ^Parser) #no_bounds_check {
 	p.pos += 9 // consume "<![CDATA["
 	data_start := p.pos
 
-	if len(p.frames) == 0 && !p.opts.allow_fragment {
+	if p.frames.len == 0 && !p.opts.allow_fragment {
 		parser_emit_error(
 			p,
 			DIAG_M_XML_CONTENT_OUTSIDE_ROOT,
@@ -1807,7 +2107,7 @@ parse_doctype :: proc(p: ^Parser, doc: ^Document) #no_bounds_check {
 	start := p.pos
 	p.pos += 9 // consume "<!DOCTYPE"
 
-	if p.seen_root || p.seen_doctype || len(p.frames) > 0 {
+	if p.seen_root || p.seen_doctype || p.frames.len > 0 {
 		parser_emit_error(
 			p,
 			DIAG_M_XML_MISPLACED_DOCTYPE,
@@ -2105,7 +2405,7 @@ check_duplicate_attrs_hash :: proc(p: ^Parser, attrs: []Attribute, prefixed_coun
 	mem.zero_slice(table)
 	for i in 0 ..< len(attrs) {
 		qname := attrs[i].qualified_name
-		slot := u32(fnv1a_64(qname)) & mask
+		slot := u32(hash_string_seeded(qname, p.hash_seed)) & mask
 		for {
 			entry := table[slot]
 			if entry == 0 {
@@ -2136,7 +2436,7 @@ check_duplicate_attrs_hash :: proc(p: ^Parser, attrs: []Attribute, prefixed_coun
 			if len(a.namespace_uri) == 0 {
 				continue
 			}
-			slot := u32(fnv1a_64_pair(a.namespace_uri, a.local_name)) & mask
+			slot := u32(hash_pair_seeded(a.namespace_uri, a.local_name, p.hash_seed)) & mask
 			for {
 				entry := table[slot]
 				if entry == 0 {
@@ -2178,7 +2478,7 @@ check_duplicate_ns_hash :: proc(p: ^Parser, ns_list: []Namespace_Decl) #no_bound
 	mem.zero_slice(table)
 	for i in 0 ..< len(ns_list) {
 		pref := ns_list[i].prefix
-		slot := u32(fnv1a_64(pref)) & mask
+		slot := u32(hash_string_seeded(pref, p.hash_seed)) & mask
 		for {
 			entry := table[slot]
 			if entry == 0 {
@@ -2224,7 +2524,7 @@ parse_start_tag :: proc(p: ^Parser, doc: ^Document) #no_bounds_check {
 	}
 
 	// Enforce single-root rule in strict mode.
-	if len(p.frames) == 0 {
+	if p.frames.len == 0 {
 		if p.seen_root && !p.opts.allow_fragment {
 			parser_emit_error(
 				p,
@@ -2454,7 +2754,7 @@ parse_start_tag :: proc(p: ^Parser, doc: ^Document) #no_bounds_check {
 	open_span := parser_span(p, tag_start, open_end)
 
 	// Push scoped namespace bindings BEFORE resolving this element's name and attributes.
-	ns_base := len(p.ns_stack)
+	ns_base := p.ns_stack.len
 	prev_default_ns := p.default_ns_uri
 	changed_default := false
 	ns_slice: []Namespace_Decl
@@ -2489,8 +2789,7 @@ parse_start_tag :: proc(p: ^Parser, doc: ^Document) #no_bounds_check {
 				}
 				p.default_ns_uri = d.uri
 			} else if d.prefix != XML_NS_PREFIX && d.prefix != XMLNS_NS_PREFIX {
-				if _, aerr := append(&p.ns_stack, Ns_Binding{prefix = d.prefix, uri = d.uri}); aerr != .None {
-					parser_emit_oom(p)
+				if !ns_stack_push(p, d.prefix, d.uri) {
 					return
 				}
 			}
@@ -2636,7 +2935,7 @@ parse_start_tag :: proc(p: ^Parser, doc: ^Document) #no_bounds_check {
 		return
 	}
 
-	if len(p.frames) == 0 && doc.root == nil {
+	if p.frames.len == 0 && doc.root == nil {
 		doc.root = elem
 	}
 
@@ -2646,9 +2945,7 @@ parse_start_tag :: proc(p: ^Parser, doc: ^Document) #no_bounds_check {
 
 	if self_closing {
 		// Restore namespace scope immediately for self-closing element.
-		if len(p.ns_stack) > ns_base {
-			non_zero_resize(&p.ns_stack, ns_base)
-		}
+		ns_stack_pop(p, ns_base)
 		if changed_default {
 			p.default_ns_uri = prev_default_ns
 		}
@@ -2656,7 +2953,7 @@ parse_start_tag :: proc(p: ^Parser, doc: ^Document) #no_bounds_check {
 	}
 
 	// Enforce hard element nesting depth limit.
-	if u32(len(p.frames)) >= p.max_depth {
+	if u32(p.frames.len) >= p.max_depth {
 		parser_emit_error(
 			p,
 			DIAG_M_XML_DEPTH_LIMIT,
@@ -2665,9 +2962,7 @@ parse_start_tag :: proc(p: ^Parser, doc: ^Document) #no_bounds_check {
 			"maximum XML element nesting depth exceeded",
 		)
 		// Restore namespace scope and stop parsing deeper.
-		if len(p.ns_stack) > ns_base {
-			non_zero_resize(&p.ns_stack, ns_base)
-		}
+		ns_stack_pop(p, ns_base)
 		if changed_default {
 			p.default_ns_uri = prev_default_ns
 		}
@@ -2675,14 +2970,13 @@ parse_start_tag :: proc(p: ^Parser, doc: ^Document) #no_bounds_check {
 		return
 	}
 
-	if _, ferr := append(&p.frames, Open_Frame{
+	if !scratch_push(p, &p.frames, Open_Frame{
 		elem            = elem,
-		child_base      = len(p.child_stage),
+		child_base      = p.child_stage.len,
 		ns_base         = ns_base,
 		prev_default_ns = prev_default_ns,
 		changed_default = changed_default,
-	}); ferr != .None {
-		parser_emit_oom(p)
+	}) {
 		return
 	}
 }
@@ -2690,20 +2984,18 @@ parse_start_tag :: proc(p: ^Parser, doc: ^Document) #no_bounds_check {
 @(private = "file")
 pop_frame_common :: proc(p: ^Parser, frame: ^Open_Frame) {
 	base := frame.child_base
-	total := len(p.child_stage)
+	total := p.child_stage.len
 	if total > base {
-		cloned, cerr := arena.alloc_slice_clone_fast(p.a, p.child_stage[base:total])
+		cloned, cerr := arena.alloc_slice_clone_fast(p.a, p.child_stage.data[base:total])
 		if cerr != nil {
 			parser_emit_oom(p)
 			frame.elem.children = nil
 		} else {
 			frame.elem.children = cloned
 		}
-		non_zero_resize(&p.child_stage, base)
+		p.child_stage.len = base
 	}
-	if len(p.ns_stack) > frame.ns_base {
-		non_zero_resize(&p.ns_stack, frame.ns_base)
-	}
+	ns_stack_pop(p, frame.ns_base)
 	if frame.changed_default {
 		p.default_ns_uri = frame.prev_default_ns
 	}
@@ -2716,8 +3008,8 @@ parse_end_tag :: proc(p: ^Parser) #no_bounds_check {
 	p.pos += 2 // consume "</"
 
 	// Ultra-fast well-formed closing tag path (`</expected>` with zero trailing whitespace).
-	if len(p.frames) > 0 {
-		top := &p.frames[len(p.frames) - 1]
+	if p.frames.len > 0 {
+		top := &p.frames.data[p.frames.len - 1]
 		exp := top.elem.qualified_name
 		elen := len(exp)
 		if p.pos + elen < p.end && raw[p.pos + elen] == '>' && p.src[p.pos:p.pos + elen] == exp {
@@ -2728,7 +3020,7 @@ parse_end_tag :: proc(p: ^Parser) #no_bounds_check {
 			e.body_span = sp.from_bounds(e.open_span.end, close_span.start)
 			e.header.span = sp.from_bounds(e.open_span.start, close_span.end)
 			pop_frame_common(p, top)
-			non_zero_resize(&p.frames, len(p.frames) - 1)
+			p.frames.len -= 1
 			return
 		}
 	}
@@ -2762,7 +3054,7 @@ parse_end_tag :: proc(p: ^Parser) #no_bounds_check {
 		return
 	}
 
-	if len(p.frames) == 0 {
+	if p.frames.len == 0 {
 		parser_emit_error(
 			p,
 			DIAG_M_XML_STRAY_END_TAG,
@@ -2775,15 +3067,15 @@ parse_end_tag :: proc(p: ^Parser) #no_bounds_check {
 	}
 
 	// Exact case-sensitive match against top open element.
-	top_idx := len(p.frames) - 1
-	top := &p.frames[top_idx]
+	top_idx := p.frames.len - 1
+	top := &p.frames.data[top_idx]
 	if top.elem.qualified_name == name_info.qualified {
 		e := top.elem
 		e.close_span = close_span
 		e.body_span = sp.from_bounds(e.open_span.end, close_span.start)
 		e.header.span = sp.from_bounds(e.open_span.start, close_span.end)
 		pop_frame_common(p, top)
-		non_zero_resize(&p.frames, top_idx)
+		p.frames.len = top_idx
 		return
 	}
 
@@ -2803,7 +3095,7 @@ parse_end_tag :: proc(p: ^Parser) #no_bounds_check {
 	// Recover cleanly if this closing tag matches an ancestor on the open stack.
 	match_idx := -1
 	for i := top_idx - 1; i >= 0; i -= 1 {
-		if p.frames[i].elem.qualified_name == name_info.qualified {
+		if p.frames.data[i].elem.qualified_name == name_info.qualified {
 			match_idx = i
 			break
 		}
@@ -2811,18 +3103,18 @@ parse_end_tag :: proc(p: ^Parser) #no_bounds_check {
 	if match_idx >= 0 {
 		close_start_off := close_span.start
 		for i := top_idx; i > match_idx; i -= 1 {
-			f := &p.frames[i]
+			f := &p.frames.data[i]
 			f.elem.header.flags += {.Unclosed}
 			f.elem.body_span = sp.from_bounds(f.elem.open_span.end, close_start_off)
 			f.elem.header.span = sp.from_bounds(f.elem.open_span.start, close_start_off)
 			pop_frame_common(p, f)
 		}
-		mf := &p.frames[match_idx]
+		mf := &p.frames.data[match_idx]
 		mf.elem.close_span = close_span
 		mf.elem.body_span = sp.from_bounds(mf.elem.open_span.end, close_span.start)
 		mf.elem.header.span = sp.from_bounds(mf.elem.open_span.start, close_span.end)
 		pop_frame_common(p, mf)
-		non_zero_resize(&p.frames, match_idx)
+		p.frames.len = match_idx
 	}
 }
 
@@ -2834,7 +3126,7 @@ parse_end_tag :: proc(p: ^Parser) #no_bounds_check {
 parse_text :: proc(p: ^Parser) #no_bounds_check {
 	raw := raw_data(p.src)
 	text_start := p.pos
-	in_element := len(p.frames) > 0
+	in_element := p.frames.len > 0
 
 	// Fast NEON scan to first stop byte.
 	stop := simd_find_text_stop(p.src, text_start, p.end)
@@ -3085,6 +3377,13 @@ parse :: proc(
 	}
 	eff_max_errors := opts.max_errors if opts.max_errors > 0 else DEFAULT_MAX_ERRORS
 	eff_max_exp := opts.max_entity_expansions if opts.max_entity_expansions > 0 else DEFAULT_MAX_ENTITY_EXPANSIONS
+	if eff_max_exp > MAX_ALLOWED_ENTITY_EXPANSIONS {
+		eff_max_exp = MAX_ALLOWED_ENTITY_EXPANSIONS
+	}
+
+	frame_buf: [STACK_FRAME_CAP]Open_Frame = ---
+	child_buf: [STACK_CHILD_CAP]Node = ---
+	ns_buf: [STACK_NS_STACK_CAP]Ns_Binding = ---
 
 	p := Parser{
 		a                     = a,
@@ -3099,7 +3398,11 @@ parse :: proc(
 		max_depth             = eff_max_depth,
 		max_errors            = eff_max_errors,
 		max_entity_expansions = eff_max_exp,
+		frames                = Scratch(Open_Frame){data = raw_data(frame_buf[:]), cap = STACK_FRAME_CAP},
+		child_stage           = Scratch(Node){data = raw_data(child_buf[:]), cap = STACK_CHILD_CAP},
+		ns_stack              = Scratch(Ns_Binding){data = raw_data(ns_buf[:]), cap = STACK_NS_STACK_CAP},
 	}
+	p.hash_seed = make_hash_seed(uintptr(&p), len(src))
 
 	if a == nil {
 		parser_emit_oom(&p)
@@ -3156,9 +3459,6 @@ parse :: proc(
 	}
 
 	// Initialize arena-backed staging buffers lazily (0 initial cap so tiny OOM arenas still behave cleanly).
-	p.frames.allocator = p.alloc
-	p.child_stage.allocator = p.alloc
-	p.ns_stack.allocator = p.alloc
 	p.attr_stage.allocator = p.alloc
 	p.ns_stage.allocator = p.alloc
 	p.text_buf.allocator = p.alloc
@@ -3219,9 +3519,9 @@ parse :: proc(
 	}
 
 	// Close any unclosed open elements left on the stack at EOF (or after early stop).
-	if !p.oom_hit && len(p.frames) > 0 {
-		for i := len(p.frames) - 1; i >= 0; i -= 1 {
-			f := &p.frames[i]
+	if !p.oom_hit && p.frames.len > 0 {
+		for i := p.frames.len - 1; i >= 0; i -= 1 {
+			f := &p.frames.data[i]
 			if !p.stop_parsing {
 				parser_emit_error(
 					&p,
@@ -3239,7 +3539,7 @@ parse :: proc(
 			f.elem.header.span = sp.from_bounds(f.elem.open_span.start, eof_offset)
 			pop_frame_common(&p, f)
 		}
-		non_zero_resize(&p.frames, 0)
+		p.frames.len = 0
 	}
 
 	// Enforce root element presence in strict document mode.
@@ -3253,8 +3553,8 @@ parse :: proc(
 		)
 	}
 
-	if !p.oom_hit && len(p.child_stage) > 0 {
-		top_children, cerr := arena.alloc_slice_clone_fast(a, p.child_stage[:])
+	if !p.oom_hit && p.child_stage.len > 0 {
+		top_children, cerr := arena.alloc_slice_clone_fast(a, p.child_stage.data[:p.child_stage.len])
 		if cerr != nil {
 			parser_emit_oom(&p)
 		} else {

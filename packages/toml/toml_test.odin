@@ -1124,3 +1124,212 @@ test_deterministic_fuzzer_300_cases :: proc(t: ^testing.T) {
 		testing.expect_value(t, res.oom_hit, false)
 	}
 }
+
+@(test)
+test_toml_hardening_dotted_key_depth_and_clamp :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	// 1. Disjoint diagnostic code bucket (7001..=7299, never overlapping JSON 7300..=7499 or YAML 7850..=7999).
+	testing.expect_value(t, TOML_DIAG_CODE_MIN, diag.Diag_Code(7001))
+	testing.expect_value(t, TOML_DIAG_CODE_MAX, diag.Diag_Code(7299))
+	testing.expect_value(t, is_toml_diag_code(diag.Diag_Code(7299)), true)
+	testing.expect_value(t, is_toml_diag_code(diag.Diag_Code(7300)), false)
+	testing.expect_value(t, is_toml_diag_code(diag.Diag_Code(7999)), false)
+
+	// 2. Deep dotted key (`a.b.c.d.e = 1`) exceeding max_depth=3 emits DIAG_M_DEPTH_LIMIT.
+	{
+		bag := make_test_bag(t, &a)
+		res := parse_string(&a, "a.b.c.d.e = 1\n", &bag, Parse_Options{max_depth = 3})
+		testing.expect_value(t, res.has_errors, true)
+		expect_has_code(t, &bag, DIAG_M_DEPTH_LIMIT)
+	}
+
+	// 3. Deep table header (`[a.b.c.d]`) exceeding max_depth=3 emits DIAG_M_DEPTH_LIMIT.
+	{
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+		res := parse_string(&a, "[a.b.c.d]\nx = 1\n", &bag, Parse_Options{max_depth = 3})
+		testing.expect_value(t, res.has_errors, true)
+		expect_has_code(t, &bag, DIAG_M_DEPTH_LIMIT)
+	}
+
+	// 4. Deep dotted key inside inline table (`x = { a.b.c = 1 }`) counts cumulatively against max_depth.
+	{
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+		res := parse_string(&a, "x = { a.b.c = 1 }\n", &bag, Parse_Options{max_depth = 2})
+		testing.expect_value(t, res.has_errors, true)
+		expect_has_code(t, &bag, DIAG_M_DEPTH_LIMIT)
+	}
+
+	// 5. Huge caller-supplied max_depth is clamped to MAX_ALLOWED_DEPTH (1024) for both arrays & dotted keys.
+	{
+		arena.reset(&a)
+		sb := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "a = ")
+		for _ in 0 ..< 1500 {
+			strings.write_byte(&sb, '[')
+		}
+		strings.write_byte(&sb, '1')
+		for _ in 0 ..< 1500 {
+			strings.write_byte(&sb, ']')
+		}
+		strings.write_byte(&sb, '\n')
+
+		bag := make_test_bag(t, &a)
+		res := parse_string(&a, strings.to_string(sb), &bag, Parse_Options{max_depth = 1_000_000})
+		testing.expect_value(t, res.has_errors, true)
+		testing.expect_value(t, res.oom_hit, false)
+		expect_has_code(t, &bag, DIAG_M_DEPTH_LIMIT)
+	}
+
+	{
+		arena.reset(&a)
+		sb := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&sb)
+		for i in 0 ..< 1500 {
+			if i > 0 {
+				strings.write_byte(&sb, '.')
+			}
+			strings.write_string(&sb, "k")
+			strings.write_int(&sb, i)
+		}
+		strings.write_string(&sb, " = 1\n")
+
+		bag := make_test_bag(t, &a)
+		res := parse_string(&a, strings.to_string(sb), &bag, Parse_Options{max_depth = max(u32)})
+		testing.expect_value(t, res.has_errors, true)
+		testing.expect_value(t, res.oom_hit, false)
+		expect_has_code(t, &bag, DIAG_M_DEPTH_LIMIT)
+	}
+
+	// 6. 32-bit base_offset + len(src) span-overflow guard in toml.parse.
+	{
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+		sf := source.Source_File{
+			id   = sp.SOURCE_ID_FIRST,
+			text = "key = \"value\"\n",
+			desc = {
+				base_offset = max(u32) - 4,
+			},
+		}
+		res := parse(&a, &sf, &bag)
+		testing.expect_value(t, res.doc, nil)
+		testing.expect_value(t, res.has_errors, true)
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expect(t, len(bag.items) == 1 && bag.items[0].tag == "toml.span_overflow")
+	}
+}
+
+@(test)
+test_toml_tight_arena_oom_stepped :: proc(t: ^testing.T) {
+	// Rich TOML payload exercising key_stage spill (>32 segs), elem_stage spill (>64 vals),
+	// large seeded table hash index (>16 keys), inline tables, arrays of tables, and escaped strings.
+	sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "# header comment\n")
+	for i in 0 ..< 80 {
+		strings.write_string(&sb, "k")
+		strings.write_int(&sb, i)
+		strings.write_string(&sb, " = \"val\\n")
+		strings.write_int(&sb, i)
+		strings.write_string(&sb, "\"\n")
+	}
+	strings.write_string(&sb, "arr = [")
+	for i in 0 ..< 96 {
+		if i > 0 {
+			strings.write_string(&sb, ", ")
+		}
+		strings.write_int(&sb, i)
+	}
+	strings.write_string(&sb, "]\n")
+	for i in 0 ..< 16 {
+		strings.write_string(&sb, "[[items]]\nname = \"item")
+		strings.write_int(&sb, i)
+		strings.write_string(&sb, "\"\nmeta = { a.b.c = ")
+		strings.write_int(&sb, i)
+		strings.write_string(&sb, ", nested = [1, [2, 3]] }\n")
+	}
+	src := strings.to_string(sb)
+
+	budgets := [?]uint{4 * 1024, 8 * 1024, 16 * 1024, 32 * 1024}
+	oom_seen := false
+	for budget in budgets {
+		a: arena.Arena
+		aerr := arena.init(&a, arena.Arena_Options{
+			mode         = .Static_VM,
+			reserve_size = budget,
+			commit_size  = budget,
+		})
+		testing.expect_value(t, aerr, nil)
+		defer arena.destroy(&a)
+
+		bag: diag.Diag_Bag
+		berr := diag.bag_init(&bag, {}, context.allocator)
+		testing.expect_value(t, berr, mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag)
+
+		res := parse_string(&a, src, &bag, Parse_Options{retain_comments = true})
+		if res.oom_hit {
+			oom_seen = true
+			testing.expect_value(t, res.has_errors, true)
+		}
+	}
+	testing.expect(t, oom_seen, "expected at least one tight arena budget to hit OOM cleanly")
+}
+
+@(test)
+test_toml_multi_iteration_arena_reset_reuse :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+
+	// Build a payload that triggers seeded table index (>= 16 keys), nested arrays & inline tables,
+	// dotted keys inside inline tables, and both unescaped zero-copy and escaped strings.
+	sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "plain = \"zero-copy-string\"\n")
+	strings.write_string(&sb, "escaped = \"line1\\nline2\\t\\u0041\"\n")
+	strings.write_string(&sb, "ml_plain = \"\"\"\nhello multiline\"\"\"\n")
+	strings.write_string(&sb, "ml_esc = \"\"\"\nhello\\nmultiline\"\"\"\n")
+	strings.write_string(&sb, "nested = [[1, 2, [3, 4]], { a.b = { c.d = \"deep\" }, x = [5, 6] }]\n")
+	for i in 0 ..< 48 {
+		strings.write_string(&sb, "key_")
+		strings.write_int(&sb, i)
+		strings.write_string(&sb, " = ")
+		strings.write_int(&sb, i * 10)
+		strings.write_byte(&sb, '\n')
+	}
+	src := strings.to_string(sb)
+
+	for iter in 0 ..< 20 {
+		arena.reset(&a)
+		bag := make_test_bag(t, &a)
+
+		res := parse_string(&a, src, &bag, Parse_Options{retain_comments = true})
+		testing.expect_value(t, res.has_errors, false)
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expect(t, res.doc != nil && res.doc.root != nil)
+		testing.expect(t, res.doc.root._hash_seed != 0)
+
+		plain, pok := table_get_string(res.doc.root, "plain")
+		testing.expect(t, pok && plain == "zero-copy-string")
+		esc, eok := table_get_string(res.doc.root, "escaped")
+		testing.expect(t, eok && esc == "line1\nline2\tA")
+		mlp, mlpok := table_get_string(res.doc.root, "ml_plain")
+		testing.expect(t, mlpok && mlp == "hello multiline")
+		mle, mleok := table_get_string(res.doc.root, "ml_esc")
+		testing.expect(t, mleok && mle == "hello\nmultiline")
+
+		k47, k47ok := table_get_int(res.doc.root, "key_47")
+		testing.expect(t, k47ok && k47 == 470)
+
+		arr, aok := table_get_array(res.doc.root, "nested")
+		testing.expect(t, aok && len(arr) == 2 && arr[1].kind == .Table)
+		deep_v, dok := table_get_path(arr[1].table, "a", "b", "c", "d")
+		testing.expect(t, dok && deep_v.kind == .String && deep_v.str_val == "deep")
+		_ = iter
+	}
+}

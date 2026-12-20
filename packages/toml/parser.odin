@@ -19,8 +19,33 @@ parse :: proc(
 	source_id := sf.id if sf != nil else sp.SOURCE_ID_NONE
 	base_offset := sf.desc.base_offset if sf != nil else 0
 
+	if uint(len(src)) > uint(sp.MAX_SOURCE_LEN) ||
+	   u64(base_offset) + u64(len(src)) > u64(max(u32) - 1) {
+		if bag != nil {
+			err_span := sp.empty_at(base_offset) if base_offset < max(u32) else sp.SPAN_EMPTY
+			tag := "toml.file_too_large" if uint(len(src)) > uint(sp.MAX_SOURCE_LEN) else "toml.span_overflow"
+			diag.bag_push(bag, diag.Diagnostic{
+				span      = err_span,
+				source_id = source_id,
+				code      = DIAG_M_UNEXPECTED_TOKEN,
+				severity  = .Error,
+				flags     = {.Fatal},
+				tag       = tag,
+				hint      = "input length or base_offset exceeds 32-bit span bounds",
+			})
+		}
+		return Parse_Result{
+			doc        = nil,
+			has_errors = true,
+			oom_hit    = false,
+		}
+	}
+
+	elem_stage: [ELEM_STAGE_CAP]Value = ---
+	key_stage: [KEY_STAGE_CAP]Key_Seg = ---
+
 	p: Parser
-	parser_init(&p, a, src, source_id, base_offset, bag, opts)
+	parser_init(&p, a, src, source_id, base_offset, bag, opts, elem_stage[:], key_stage[:])
 
 	doc_span := sp.from_bounds(base_offset, base_offset + u32(len(src)))
 	if a == nil {
@@ -108,26 +133,31 @@ parse_string :: proc(
 // =============================================================================
 
 @(private = "file")
+ELEM_STAGE_CAP :: 64
+
+@(private = "file")
+KEY_STAGE_CAP :: 32
+
+@(private = "file")
 Parser :: struct {
-	lex:          Lexer,
-	root:         ^Table,
-	active_table: ^Table,
-	depth:        u32,
-	max_depth:    u32,
+	lex:                Lexer,
+	root:               ^Table,
+	active_table:       ^Table,
+	depth:              u32,
+	active_table_depth: u32,
+	max_depth:          u32,
+	hash_seed:          u64,
+	table_seq:          u64,
+	elem_stage:         []Value,
+	elem_stage_len:     u32,
+	key_stage:          []Key_Seg,
+	key_stage_len:      u32,
 }
 
 @(private = "file")
 Key_Seg :: struct {
 	key:  string,
 	span: sp.Span,
-}
-
-@(private = "file")
-Key_Path_Buf :: struct {
-	inline_segs: [32]Key_Seg,
-	heap_segs:   []Key_Seg,
-	length:      u32,
-	on_heap:     bool,
 }
 
 @(private = "file")
@@ -139,9 +169,15 @@ parser_init :: proc(
 	base_offset: u32,
 	bag: ^diag.Diag_Bag,
 	opts: Parse_Options,
+	elem_stage: []Value,
+	key_stage: []Key_Seg,
 ) {
 	p^ = {}
-	p.max_depth = opts.max_depth if opts.max_depth > 0 else DEFAULT_MAX_DEPTH
+	req_depth := opts.max_depth if opts.max_depth > 0 else DEFAULT_MAX_DEPTH
+	p.max_depth = min(req_depth, MAX_ALLOWED_DEPTH)
+	p.hash_seed = make_hash_seed(uintptr(p), len(src))
+	p.elem_stage = elem_stage
+	p.key_stage = key_stage
 	lexer_init(&p.lex, a, src, source_id, base_offset, bag, opts)
 }
 
@@ -178,8 +214,10 @@ parse_table_header :: proc(p: ^Parser) {
 		p.lex.pos += 1
 	}
 
-	segs_buf: Key_Path_Buf
-	if !parse_key_path(p, &segs_buf) {
+	key_base := p.key_stage_len
+	defer p.key_stage_len = key_base
+	k_start, k_count, k_ok := parse_key_path(p, base_depth = 0, is_header = true)
+	if !k_ok {
 		if !lexer_stopped(&p.lex) {
 			lexer_skip_to_next_line(&p.lex)
 		}
@@ -227,7 +265,7 @@ parse_table_header :: proc(p: ^Parser) {
 		return
 	}
 
-	segs := kp_slice(&segs_buf)
+	segs := p.key_stage[k_start:k_start + k_count]
 	target: ^Table
 	if is_array {
 		target = resolve_array_table_header(p, segs, header_span)
@@ -237,11 +275,13 @@ parse_table_header :: proc(p: ^Parser) {
 
 	if target != nil {
 		p.active_table = target
+		p.active_table_depth = k_count
 	} else if !lexer_stopped(&p.lex) {
 		// Isolate subsequent keys in this invalid section from unrelated earlier tables.
 		scratch := parser_alloc_table(p, .Standard, header_span, header_span)
 		if scratch != nil {
 			p.active_table = scratch
+			p.active_table_depth = 0
 		}
 	}
 }
@@ -528,8 +568,12 @@ parse_top_level_keyval :: proc(p: ^Parser) {
 
 @(private = "file", require_results)
 parse_keyval :: proc(p: ^Parser, target: ^Table, in_inline: bool) -> bool {
-	segs_buf: Key_Path_Buf
-	if !parse_key_path(p, &segs_buf) {
+	key_base := p.key_stage_len
+	defer p.key_stage_len = key_base
+
+	base_depth := p.depth if in_inline else p.active_table_depth
+	k_start, k_count, k_ok := parse_key_path(p, base_depth = base_depth, is_header = false)
+	if !k_ok {
 		return false
 	}
 
@@ -549,13 +593,17 @@ parse_keyval :: proc(p: ^Parser, target: ^Table, in_inline: bool) -> bool {
 	}
 	p.lex.pos += 1 // consume '='
 
+	extra_depth := k_count - 1
+	p.depth += extra_depth
+	defer p.depth -= extra_depth
+
 	lexer_skip_ws(&p.lex)
 	val, val_ok := parse_value(p, in_inline = in_inline)
 	if !val_ok {
 		return false
 	}
 
-	segs := kp_slice(&segs_buf)
+	segs := p.key_stage[k_start:k_start + k_count]
 	insert_dotted_keyval(p, target, segs, val)
 	return true
 }
@@ -684,10 +732,18 @@ insert_dotted_keyval :: proc(p: ^Parser, target: ^Table, segs: []Key_Seg, val: V
 }
 
 @(private = "file", require_results)
-parse_key_path :: proc(p: ^Parser, out: ^Key_Path_Buf) -> bool {
-	out^ = {}
-	key, span, ok := lexer_scan_key(&p.lex)
-	if !ok {
+parse_key_path :: proc(
+	p: ^Parser,
+	base_depth: u32,
+	is_header: bool,
+) -> (
+	start_idx: u32,
+	count: u32,
+	ok: bool,
+) {
+	start_idx = p.key_stage_len
+	key, span, key_ok := lexer_scan_key(&p.lex)
+	if !key_ok {
 		if !lexer_stopped(&p.lex) && !p.lex.has_errors {
 			pos := p.lex.pos
 			lexer_emit_error(
@@ -711,12 +767,26 @@ parse_key_path :: proc(p: ^Parser, out: ^Key_Path_Buf) -> bool {
 				"expected a TOML key",
 			)
 		}
-		return false
+		return 0, 0, false
 	}
 
-	if !kp_push(out, p, Key_Seg{key = key, span = span}) {
-		return false
+	if is_header && p.max_depth == 0 {
+		lexer_emit_error(
+			&p.lex,
+			DIAG_M_DEPTH_LIMIT,
+			span,
+			"toml.depth_limit",
+			"",
+			key,
+			"maximum table nesting depth exceeded",
+		)
+		return 0, 0, false
 	}
+
+	if !key_stage_push(p, Key_Seg{key = key, span = span}) {
+		return 0, 0, false
+	}
+	count = 1
 
 	for !lexer_at_eof(&p.lex) && !lexer_stopped(&p.lex) {
 		lexer_skip_ws(&p.lex)
@@ -739,14 +809,31 @@ parse_key_path :: proc(p: ^Parser, out: ^Key_Path_Buf) -> bool {
 					"expected key segment after '.'",
 				)
 			}
-			return false
+			return 0, 0, false
 		}
-		if !kp_push(out, p, Key_Seg{key = next_key, span = next_span}) {
-			return false
+
+		next_count := count + 1
+		exceeds := next_count > p.max_depth if is_header else (base_depth + (next_count - 1) > p.max_depth)
+		if exceeds {
+			lexer_emit_error(
+				&p.lex,
+				DIAG_M_DEPTH_LIMIT,
+				next_span,
+				"toml.depth_limit",
+				"",
+				next_key,
+				"maximum dotted-key / table nesting depth exceeded",
+			)
+			return 0, 0, false
 		}
+
+		if !key_stage_push(p, Key_Seg{key = next_key, span = next_span}) {
+			return 0, 0, false
+		}
+		count = next_count
 	}
 
-	return true
+	return start_idx, count, true
 }
 
 // =============================================================================
@@ -867,10 +954,8 @@ parse_array :: proc(p: ^Parser) -> (Value, bool) {
 
 	p.lex.pos += 1 // consume '['
 
-	inline_vals: [16]Value
-	heap_vals: []Value
-	count: u32 = 0
-	on_heap := false
+	elem_base := p.elem_stage_len
+	defer p.elem_stage_len = elem_base
 	closed := false
 
 	for !lexer_stopped(&p.lex) {
@@ -921,7 +1006,7 @@ parse_array :: proc(p: ^Parser) -> (Value, bool) {
 			p.lex.pos += 1
 		}
 		if elem_ok {
-			if !array_buf_push(p, &inline_vals, &heap_vals, &count, &on_heap, elem) {
+			if !elem_stage_push(p, elem) {
 				break
 			}
 		}
@@ -968,17 +1053,14 @@ parse_array :: proc(p: ^Parser) -> (Value, bool) {
 
 	span := lexer_span(&p.lex, start, p.lex.pos)
 	arr_slice: []Value
+	count := p.elem_stage_len - elem_base
 	if count > 0 && !p.lex.oom_hit {
-		if on_heap {
-			arr_slice = heap_vals[:count]
-		} else {
-			cloned, err := arena.alloc_slice_clone_fast(p.lex.a, inline_vals[:count])
-			if err != nil {
-				lexer_emit_oom(&p.lex)
-				return Value{span = span, kind = .Array}, false
-			}
-			arr_slice = cloned
+		cloned, err := arena.alloc_slice_clone_fast(p.lex.a, p.elem_stage[elem_base:p.elem_stage_len])
+		if err != nil {
+			lexer_emit_oom(&p.lex)
+			return Value{span = span, kind = .Array}, false
 		}
+		arr_slice = cloned
 	}
 
 	v := Value{span = span, kind = .Array}
@@ -1236,9 +1318,12 @@ parser_alloc_table :: proc(
 		lexer_emit_oom(&p.lex)
 		return nil
 	}
+	p.table_seq += 1
+	seed := mix_u64(p.hash_seed ~ p.table_seq)
 	t, err := arena.alloc_clone(p.lex.a, Table{
 		span        = span,
 		header_span = header_span,
+		_hash_seed  = seed,
 		kind        = kind,
 	})
 	if err != nil {
@@ -1287,7 +1372,7 @@ table_insert :: proc(p: ^Parser, t: ^Table, entry: Entry) -> bool {
 				return false
 			}
 		} else {
-			table_index_put(t._index, t.entries, cur_len)
+			table_index_put(t._index, t.entries, cur_len, t._hash_seed)
 		}
 	}
 
@@ -1302,16 +1387,16 @@ table_rebuild_index :: proc(p: ^Parser, t: ^Table, new_cap: u32) -> bool {
 		return false
 	}
 	for i in 0 ..< u32(len(t.entries)) {
-		table_index_put(idx_buf, t.entries, i)
+		table_index_put(idx_buf, t.entries, i, t._hash_seed)
 	}
 	t._index = idx_buf
 	return true
 }
 
 @(private = "file")
-table_index_put :: proc "contextless" (index: []u32, entries: []Entry, entry_idx: u32) {
+table_index_put :: proc "contextless" (index: []u32, entries: []Entry, entry_idx: u32, seed: u64) {
 	mask := u32(len(index) - 1)
-	slot := u32(fnv1a_64(entries[entry_idx].key)) & mask
+	slot := u32(hash_string_seeded(entries[entry_idx].key, seed)) & mask
 	for index[slot] != 0 {
 		slot = (slot + 1) & mask
 	}
@@ -1340,84 +1425,65 @@ aot_append :: proc(p: ^Parser, arr: ^[]Value, elem: Value) -> bool {
 }
 
 @(private = "file", require_results)
-kp_push :: proc(buf: ^Key_Path_Buf, p: ^Parser, seg: Key_Seg) -> bool {
-	if !buf.on_heap {
-		if int(buf.length) < len(buf.inline_segs) {
-			buf.inline_segs[buf.length] = seg
-			buf.length += 1
-			return true
-		}
-		new_cap := len(buf.inline_segs) * 2
-		slice, err := arena.alloc_slice(p.lex.a, Key_Seg, new_cap)
-		if err != nil {
-			lexer_emit_oom(&p.lex)
-			return false
-		}
-		copy(slice[:buf.length], buf.inline_segs[:buf.length])
-		buf.heap_segs = slice
-		buf.on_heap = true
+key_stage_push :: #force_inline proc(p: ^Parser, seg: Key_Seg) -> bool #no_bounds_check {
+	n := p.key_stage_len
+	if int(n) < len(p.key_stage) {
+		p.key_stage[n] = seg
+		p.key_stage_len = n + 1
+		return true
 	}
+	return _key_stage_grow(p, seg)
+}
 
-	if int(buf.length) >= len(buf.heap_segs) {
-		new_cap := len(buf.heap_segs) * 2
-		slice, err := arena.alloc_slice(p.lex.a, Key_Seg, new_cap)
-		if err != nil {
-			lexer_emit_oom(&p.lex)
-			return false
-		}
-		copy(slice[:buf.length], buf.heap_segs[:buf.length])
-		buf.heap_segs = slice
+@(private = "file", cold, require_results)
+_key_stage_grow :: #force_no_inline proc(p: ^Parser, seg: Key_Seg) -> bool {
+	if p.lex.oom_hit || p.lex.a == nil {
+		lexer_emit_oom(&p.lex)
+		return false
 	}
-
-	buf.heap_segs[buf.length] = seg
-	buf.length += 1
+	new_cap := max(len(p.key_stage) * 2, 64)
+	dst, err := arena.alloc_slice(p.lex.a, Key_Seg, new_cap)
+	if err != nil {
+		lexer_emit_oom(&p.lex)
+		return false
+	}
+	if p.key_stage_len > 0 {
+		copy(dst[:p.key_stage_len], p.key_stage[:p.key_stage_len])
+	}
+	dst[p.key_stage_len] = seg
+	p.key_stage = dst
+	p.key_stage_len += 1
 	return true
 }
 
 @(private = "file", require_results)
-kp_slice :: #force_inline proc "contextless" (buf: ^Key_Path_Buf) -> []Key_Seg {
-	if buf.on_heap {
-		return buf.heap_segs[:buf.length]
+elem_stage_push :: #force_inline proc(p: ^Parser, elem: Value) -> bool #no_bounds_check {
+	n := p.elem_stage_len
+	if int(n) < len(p.elem_stage) {
+		p.elem_stage[n] = elem
+		p.elem_stage_len = n + 1
+		return true
 	}
-	return buf.inline_segs[:buf.length]
+	return _elem_stage_grow(p, elem)
 }
 
-@(private = "file", require_results)
-array_buf_push :: proc(
-	p: ^Parser,
-	inline_vals: ^[16]Value,
-	heap_vals: ^[]Value,
-	count: ^u32,
-	on_heap: ^bool,
-	elem: Value,
-) -> bool {
-	if !on_heap^ {
-		if int(count^) < len(inline_vals^) {
-			inline_vals^[count^] = elem
-			count^ += 1
-			return true
-		}
-		buf, err := arena.alloc_slice(p.lex.a, Value, 32)
-		if err != nil {
-			lexer_emit_oom(&p.lex)
-			return false
-		}
-		copy(buf[:count^], inline_vals^[:count^])
-		heap_vals^ = buf
-		on_heap^ = true
+@(private = "file", cold, require_results)
+_elem_stage_grow :: #force_no_inline proc(p: ^Parser, elem: Value) -> bool {
+	if p.lex.oom_hit || p.lex.a == nil {
+		lexer_emit_oom(&p.lex)
+		return false
 	}
-
-	if int(count^) >= len(heap_vals^) {
-		buf, err := arena.alloc_slice(p.lex.a, Value, len(heap_vals^) * 2)
-		if err != nil {
-			lexer_emit_oom(&p.lex)
-			return false
-		}
-		copy(buf[:count^], heap_vals^[:count^])
-		heap_vals^ = buf
+	new_cap := max(len(p.elem_stage) * 2, 128)
+	dst, err := arena.alloc_slice(p.lex.a, Value, new_cap)
+	if err != nil {
+		lexer_emit_oom(&p.lex)
+		return false
 	}
-
-	heap_vals^[count^] = elem
-	count^ += 1
+	if p.elem_stage_len > 0 {
+		copy(dst[:p.elem_stage_len], p.elem_stage[:p.elem_stage_len])
+	}
+	dst[p.elem_stage_len] = elem
+	p.elem_stage = dst
+	p.elem_stage_len += 1
 	return true
 }

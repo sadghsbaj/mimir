@@ -76,6 +76,7 @@ DEFAULT_MAX_DEPTH             :: u32(256)
 MAX_HARD_DEPTH                :: u32(1024)
 DEFAULT_MAX_ERRORS            :: u32(64)
 DEFAULT_MAX_ENTITY_EXPANSIONS :: u32(10_000)
+MAX_ALLOWED_ENTITY_EXPANSIONS :: u32(100_000)
 
 // Configuration for XML 1.0 (Fifth Edition) + XML Namespaces 1.0 parsing.
 // Prefer `XML_OPTIONS_DEFAULT` (or `default_options()`) so `resolve_namespaces` defaults to `true`.

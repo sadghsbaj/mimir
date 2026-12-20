@@ -447,7 +447,10 @@ lexer_scan_basic_string :: proc(l: ^Lexer) -> (val: string, span: sp.Span, ok: b
 	l.pos += 1 // consume opening '"'
 	content_start := l.pos
 
-	buf: String_Builder
+	buf: String_Builder = ---
+	buf.heap_buf = nil
+	buf.length = 0
+	buf.on_heap = false
 	using_buf := false
 	had_err := false
 
@@ -570,7 +573,10 @@ lexer_scan_multiline_basic_string :: proc(l: ^Lexer) -> (val: string, span: sp.S
 	}
 
 	content_start := l.pos
-	buf: String_Builder
+	buf: String_Builder = ---
+	buf.heap_buf = nil
+	buf.length = 0
+	buf.on_heap = false
 	using_buf := false
 	had_err := false
 
