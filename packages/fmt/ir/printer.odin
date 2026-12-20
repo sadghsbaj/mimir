@@ -220,7 +220,7 @@ doc_print :: proc(
 				continue
 			}
 			if has_pending_indent {
-				if cmd.text[0] != '\n' {
+				if cmd.text[0] != '\n' && cmd.text[0] != '\r' {
 					if !_emit_indent(&out, pending_indent, indent_width, indent_style) {
 						return "", false
 					}
@@ -1295,7 +1295,7 @@ _tail_width_after_last_newline :: proc "contextless" (s: string) -> u32 #no_boun
 	i := len(bytes)
 	for i > 0 {
 		i -= 1
-		if bytes[i] == '\n' {
+		if bytes[i] == '\n' || bytes[i] == '\r' {
 			return doc_width_utf8(s[i + 1:])
 		}
 	}

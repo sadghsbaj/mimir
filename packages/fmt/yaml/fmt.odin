@@ -350,14 +350,19 @@ _emit_leading_comments :: proc "contextless" (
 	return emitted, ignore_active
 }
 
-// Emits a single trailing comment on the same line as `ref_end` (block context).
+// Emits a single trailing comment on the same line as `ref_end` (block context),
+// optionally bounded so it never steals a comment that appears at or after `max_pos`.
 @(private = "file")
-_emit_trailing_line_comment :: proc "contextless" (f: ^Yaml_Fmt, ref_end: u32) -> bool {
+_emit_trailing_line_comment :: proc "contextless" (
+	f: ^Yaml_Fmt,
+	ref_end: u32,
+	max_pos: u32 = max(u32),
+) -> bool {
 	if f.comment_idx >= len(f.comments) {
 		return false
 	}
 	c := f.comments[f.comment_idx]
-	if c.span.start < ref_end {
+	if c.span.start < ref_end || c.span.start >= max_pos {
 		return false
 	}
 	if ir.count_newlines_between(f.src, ref_end, c.span.start) != 0 {
@@ -815,7 +820,7 @@ _format_block_mapping_entry :: proc(f: ^Yaml_Fmt, entry: ^yaml.Mapping_Entry, en
 				if _has_props(key) {
 					ir.doc_space(&f.b)
 					prop_end := _emit_props(f, key.props)
-					_ = _emit_trailing_line_comment(f, prop_end)
+					_ = _emit_trailing_line_comment(f, prop_end, key.span.start)
 					ind := ir.doc_indent_begin(&f.b, 1)
 					ir.doc_hardline(&f.b)
 					_format_node(f, key, false, true, entry_col)
@@ -835,21 +840,32 @@ _format_block_mapping_entry :: proc(f: ^Yaml_Fmt, entry: ^yaml.Mapping_Entry, en
 			}
 		}
 		key_tight_end := _tight_node_end(f, key)
-		val_start := _node_start_offset(val)
-		_, _ = _emit_leading_comments(f, val_start, true)
+		colon_pos, has_colon := _find_colon_pos_after(f.bytes, max(key_tight_end, key.span.end), entry.span.end)
+		if !has_colon && .Implicit_Null in val.flags && !_has_props(val) {
+			_mark_content_emitted(f, max(key_tight_end, entry.span.start + 1))
+			return
+		}
+		if has_colon {
+			_, _ = _emit_leading_comments(f, colon_pos, true)
+		}
 		ir.doc_hardline(&f.b)
 		ir.doc_text(&f.b, ":")
-		_mark_content_emitted(f, max(key_tight_end, entry.span.start + 1))
+		colon_end := (colon_pos + 1) if has_colon else max(key_tight_end, entry.span.start + 1)
+		_mark_content_emitted(f, colon_end)
 	} else {
 		if !(.Implicit_Null in key.flags && !_has_props(key)) {
 			_format_node(f, key, false, false, entry_col)
+		}
+		if _key_needs_space_before_colon(key) {
+			ir.doc_space(&f.b)
 		}
 		ir.doc_text(&f.b, ":")
 		colon_end := _find_colon_after(f.bytes, key.span.end, entry.span.end)
 		_mark_content_emitted(f, colon_end)
 	}
 
-	colon_ref := _find_colon_after(f.bytes, key.span.end, entry.span.end)
+	colon_ref := _find_colon_after(f.bytes, max(_tight_node_end(f, key), key.span.end), entry.span.end)
+	val_start := _node_start_offset(val)
 
 	// Case 1: Empty implicit null value without properties.
 	if .Implicit_Null in val.flags && !_has_props(val) {
@@ -862,9 +878,9 @@ _format_block_mapping_entry :: proc(f: ^Yaml_Fmt, entry: ^yaml.Mapping_Entry, en
 		if _has_props(val) {
 			ir.doc_space(&f.b)
 			prop_end := _emit_props(f, val.props)
-			_ = _emit_trailing_line_comment(f, prop_end)
+			_ = _emit_trailing_line_comment(f, prop_end, val.span.start)
 		} else {
-			_ = _emit_trailing_line_comment(f, colon_ref)
+			_ = _emit_trailing_line_comment(f, colon_ref, val_start)
 		}
 		ind := ir.doc_indent_begin(&f.b, 1)
 		ir.doc_hardline(&f.b)
@@ -1061,18 +1077,16 @@ _format_block_entry_flow_value :: proc(f: ^Yaml_Fmt, val: ^yaml.Value) {
 }
 
 @(private = "file", require_results)
+_key_needs_space_before_colon :: #force_inline proc "contextless" (key: ^yaml.Value) -> bool {
+	// YAML 1.2 §6.9.1/§6.9.2/§7.1: `:` is a valid anchor/tag/alias character, so
+	// `*alias:`, `&anchor:`, and `!tag:` would swallow `:` into the token name!
+	return key.kind == .Alias || (.Implicit_Null in key.flags && _has_props(key))
+}
+
+@(private = "file", require_results)
 _needs_explicit_key :: proc "contextless" (f: ^Yaml_Fmt, key: ^yaml.Value) -> bool {
 	if key.kind == .Mapping || key.kind == .Sequence {
-		if .Flow not_in key.flags {
-			return true
-		}
-		if key.span.end - key.span.start > 1024 {
-			return true
-		}
-		if _has_newline_in_span(f.bytes, key.span.start, key.span.end) {
-			return true
-		}
-		return false
+		return true
 	}
 	if _is_block_scalar(key) {
 		return true
@@ -1329,8 +1343,25 @@ _format_flow_mapping_inner :: proc(f: ^Yaml_Fmt, v: ^yaml.Value) {
 _format_flow_mapping_entry :: proc(f: ^Yaml_Fmt, entry: ^yaml.Mapping_Entry) {
 	key := &entry.key
 	val := &entry.value
+	if _needs_explicit_key(f, key) {
+		ir.doc_text(&f.b, "?")
+		if !(.Implicit_Null in key.flags && !_has_props(key)) {
+			ir.doc_space(&f.b)
+			_format_node(f, key, true, false, -1)
+		}
+		if !(.Implicit_Null in val.flags && !_has_props(val)) {
+			ir.doc_hardline(&f.b)
+			ir.doc_text(&f.b, ":")
+			ir.doc_space(&f.b)
+			_format_node(f, val, true, false, -1)
+		}
+		return
+	}
 	if !(.Implicit_Null in key.flags && !_has_props(key)) {
 		_format_node(f, key, true, false, -1)
+	}
+	if _key_needs_space_before_colon(key) {
+		ir.doc_space(&f.b)
 	}
 	ir.doc_text(&f.b, ":")
 	if !(.Implicit_Null in val.flags && !_has_props(val)) {
@@ -1628,7 +1659,7 @@ _format_block_scalar :: proc(f: ^Yaml_Fmt, v: ^yaml.Value, parent_orig_indent: i
 	first_content_starts_with_space := false
 	found_first_content := false
 
-	if body_start <= n && body_start > header_end {
+	if body_start < n && body_start > header_end {
 		pos := body_start
 		idx := 0
 		for pos <= n {
@@ -1698,20 +1729,37 @@ _format_block_scalar :: proc(f: ^Yaml_Fmt, v: ^yaml.Value, parent_orig_indent: i
 
 	// Determine how many body lines to emit:
 	// - Clip/Strip: emit through `last_content_line` (trailing empty lines are sibling separators).
-	// - Keep: emit ALL `total_lines` (trailing empty lines are semantically part of the scalar!).
+	// - Keep (non-empty): emit ALL `total_lines` (trailing empty lines are semantically part of the scalar!).
+	// - Keep (empty, no content lines): exact trailing empty line count equals '\n' count in parsed value.
 	emit_lines := total_lines if chomp == .Keep else (last_content_line + 1)
 
 	trailing_empty_lines: u32 = 0
+	empty_keep_lines: u32 = 0
 	if chomp == .Keep {
 		if last_content_line < 0 {
-			trailing_empty_lines = u32(total_lines)
+			if v.kind == .String && v._len > 0 && v.payload.str_ptr != nil {
+				sbytes := v.payload.str_ptr[:v._len]
+				for b in sbytes {
+					if b == '\n' {
+						empty_keep_lines += 1
+					}
+				}
+			}
+			trailing_empty_lines = empty_keep_lines
+			emit_lines = 0
 		} else if total_lines > last_content_line + 1 {
 			trailing_empty_lines = u32(total_lines - (last_content_line + 1))
 		}
 	}
 
+	if empty_keep_lines > 0 {
+		for _ in 0 ..< empty_keep_lines {
+			ir.doc_literal_line(&f.b)
+		}
+	}
+
 	// Pass 2: Emit content lines re-indented cleanly by 1 indent level (always spaces).
-	if emit_lines > 0 && body_start <= n && body_start > header_end {
+	if emit_lines > 0 && body_start < n && body_start > header_end {
 		ind := ir.doc_indent_begin(&f.b, 1)
 		pos := body_start
 		idx := 0
@@ -1860,9 +1908,9 @@ _find_next_dash :: proc "contextless" (bytes: []u8, from: u32, limit: u32) -> u3
 	return min(from, u32(len(bytes)))
 }
 
-// Scans forward from `from` up to `limit` for the mapping `:` value indicator, returning offset after `:`.
+// Scans forward from `from` up to `limit` for the mapping `:` value indicator, returning offset and found flag.
 @(private = "file", require_results)
-_find_colon_after :: proc "contextless" (bytes: []u8, from: u32, limit: u32) -> u32 #no_bounds_check {
+_find_colon_pos_after :: proc "contextless" (bytes: []u8, from: u32, limit: u32) -> (pos: u32, found: bool) #no_bounds_check {
 	n := min(limit, u32(len(bytes)))
 	p := min(from, n)
 	for p < n {
@@ -1878,11 +1926,18 @@ _find_colon_after :: proc "contextless" (bytes: []u8, from: u32, limit: u32) -> 
 			continue
 		}
 		if b == ':' {
-			return p + 1
+			return p, true
 		}
 		break
 	}
-	return min(from, u32(len(bytes)))
+	return min(from, u32(len(bytes))), false
+}
+
+// Scans forward from `from` up to `limit` for the mapping `:` value indicator, returning offset after `:`.
+@(private = "file", require_results)
+_find_colon_after :: proc "contextless" (bytes: []u8, from: u32, limit: u32) -> u32 #no_bounds_check {
+	pos, found := _find_colon_pos_after(bytes, from, limit)
+	return (pos + 1) if found else pos
 }
 
 // Scans forward from `from` up to `limit` for a flow `,` separator, returning offset after `,`.

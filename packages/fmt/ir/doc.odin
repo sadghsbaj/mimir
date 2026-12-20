@@ -633,7 +633,7 @@ _propagate_expand :: proc "contextless" (b: ^Doc_Builder) #no_bounds_check {
 _has_newline :: proc "contextless" (s: string) -> bool #no_bounds_check {
 	bytes := transmute([]u8)s
 	for i in 0 ..< len(bytes) {
-		if bytes[i] == '\n' {
+		if bytes[i] == '\n' || bytes[i] == '\r' {
 			return true
 		}
 	}

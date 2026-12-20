@@ -123,28 +123,21 @@ write_unified_diff :: proc(
 	defer delete(new_lines, alloc)
 
 	// Trim common prefix & suffix lines to keep Myers work minimal.
+	// Compare both line content AND trailing newline presence so EOF newline diffs are never dropped.
 	n_old := len(old_lines)
 	n_new := len(new_lines)
 
 	prefix := 0
 	min_len := min(n_old, n_new)
-	for prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+	for prefix < min_len && _diff_line_eq(old_lines, prefix, old_ends_nl, new_lines, prefix, new_ends_nl) {
 		prefix += 1
 	}
 
 	suffix := 0
 	rem_min := min(n_old - prefix, n_new - prefix)
-	for suffix < rem_min && old_lines[n_old - 1 - suffix] == new_lines[n_new - 1 - suffix] {
+	for suffix < rem_min &&
+		_diff_line_eq(old_lines, n_old - 1 - suffix, old_ends_nl, new_lines, n_new - 1 - suffix, new_ends_nl) {
 		suffix += 1
-	}
-
-	// Handle trailing-newline-only difference on the final line.
-	if prefix + suffix == n_old && prefix + suffix == n_new && old_ends_nl != new_ends_nl && n_old > 0 {
-		if suffix > 0 {
-			suffix -= 1
-		} else if prefix > 0 {
-			prefix -= 1
-		}
 	}
 
 	ops: [dynamic]_Diff_Op
@@ -161,8 +154,10 @@ write_unified_diff :: proc(
 	// Middle changed region via bounded Myers diff.
 	old_mid := old_lines[prefix:n_old - suffix]
 	new_mid := new_lines[prefix:n_new - suffix]
+	old_mid_ends_nl := true if suffix > 0 else old_ends_nl
+	new_mid_ends_nl := true if suffix > 0 else new_ends_nl
 	if len(old_mid) > 0 || len(new_mid) > 0 {
-		if !_diff_middle(&ops, old_mid, new_mid, prefix, prefix, alloc) {
+		if !_diff_middle(&ops, old_mid, old_mid_ends_nl, new_mid, new_mid_ends_nl, prefix, prefix, alloc) {
 			return .Unknown
 		}
 	}
@@ -337,10 +332,29 @@ _split_lines :: proc(s: string, alloc: mem.Allocator) -> (lines: []string, ends_
 }
 
 @(private = "file", require_results)
+_diff_line_eq :: #force_inline proc "contextless" (
+	a: []string,
+	ai: int,
+	a_ends_nl: bool,
+	b: []string,
+	bi: int,
+	b_ends_nl: bool,
+) -> bool {
+	if a[ai] != b[bi] {
+		return false
+	}
+	a_nl := a_ends_nl || (ai + 1 < len(a))
+	b_nl := b_ends_nl || (bi + 1 < len(b))
+	return a_nl == b_nl
+}
+
+@(private = "file", require_results)
 _diff_middle :: proc(
 	ops: ^[dynamic]_Diff_Op,
 	a: []string,
+	a_ends_nl: bool,
 	b: []string,
+	b_ends_nl: bool,
 	old_base: int,
 	new_base: int,
 	alloc: mem.Allocator,
@@ -362,17 +376,6 @@ _diff_middle :: proc(
 			if _, err := append(ops, _Diff_Op{kind = .Delete, old_idx = old_base + i, new_idx = new_base}); err != .None {
 				return false
 			}
-		}
-		return true
-	}
-
-	// Special case: identical single line with differing trailing newline.
-	if n == 1 && m == 1 && a[0] == b[0] {
-		if _, err := append(ops, _Diff_Op{kind = .Delete, old_idx = old_base, new_idx = new_base}); err != .None {
-			return false
-		}
-		if _, err := append(ops, _Diff_Op{kind = .Insert, old_idx = old_base + 1, new_idx = new_base}); err != .None {
-			return false
 		}
 		return true
 	}
@@ -401,7 +404,7 @@ _diff_middle :: proc(
 				x = v[k - 1 + offset] + 1
 			}
 			y := x - i32(k)
-			for int(x) < n && int(y) < m && a[x] == b[y] {
+			for int(x) < n && int(y) < m && _diff_line_eq(a, int(x), a_ends_nl, b, int(y), b_ends_nl) {
 				x += 1
 				y += 1
 			}
@@ -581,6 +584,9 @@ _write_hunk :: proc(
 			io.write_byte(w, ' ') or_return
 			_write_str(w, old_lines[op.old_idx]) or_return
 			io.write_byte(w, '\n') or_return
+			if !old_ends_nl && op.old_idx == last_old {
+				_write_str(w, "\\ No newline at end of file\n") or_return
+			}
 		case .Delete:
 			io.write_byte(w, '-') or_return
 			_write_str(w, old_lines[op.old_idx]) or_return

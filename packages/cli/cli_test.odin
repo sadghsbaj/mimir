@@ -3,6 +3,7 @@ package mimir_cli
 
 import "core:mem"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:testing"
 
@@ -1422,5 +1423,358 @@ semicolons = "as_needed"
 		testing.expect_value(t, or_err, nil)
 		defer delete(o_raw, alloc)
 		testing.expect_value(t, string(o_raw), "export const b = 'world'\n")
+	}
+}
+
+@(private = "file")
+_populate_redteam_mixed_workspace :: proc(
+	t: ^testing.T,
+	proj: string,
+	rel_paths: ^[dynamic]string,
+	alloc: mem.Allocator,
+) {
+	_write_file(t, proj, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[fmt]
+line_width = 80
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+`, alloc)
+
+	Template :: struct {
+		ext: string,
+		src: string,
+	}
+	templates := [?]Template{
+		{".js", "export function add(a,b){return a+b}\n"},
+		{".ts", "export const val:number=1+2+3\n"},
+		{".json", "{\"z\":1,\"a\":[1,2,3],\"nested\":{\"k\":\"v\"}}"},
+		{".jsonc", "{ // header\n  \"a\": 1, \"b\": [1, 2,] }\n"},
+		{".toml", "[pkg]\nname='mimir'\narr=[1,2,3]\n"},
+		{".yaml", "name:   mimir\nitems: [  1,   2,   3 ]\n"},
+		{".xml", "<root a='1'   b='2'><child>hi</child></root>\n"},
+		{".css", ".card{display:flex;gap:8px;color:red}\n"},
+		{".html", "<div><span>hi</span><p>world</p></div>\n"},
+		{".md", "#   Heading\n\n-  one\n-  two\n"},
+	}
+
+	// 110 mixed-language files (11 groups x 10 dialects) across nested subdirectories.
+	for i in 0 ..< 110 {
+		tmpl := templates[i % len(templates)]
+		dir_buf: [16]u8 = ---
+		idx_buf: [16]u8 = ---
+		dir_s := strconv.write_int(dir_buf[:], i64(i / 10), 10)
+		idx_s := strconv.write_int(idx_buf[:], i64(i), 10)
+
+		sub_dir := strings.concatenate({"g", dir_s}, alloc)
+		defer delete(sub_dir, alloc)
+		fname := strings.concatenate({"file_", idx_s, tmpl.ext}, alloc)
+		defer delete(fname, alloc)
+
+		_write_file(t, proj, {"src", sub_dir, fname}, tmpl.src, alloc)
+
+		if rel_paths != nil {
+			rel, j_err := os.join_path({"src", sub_dir, fname}, alloc)
+			testing.expect_value(t, j_err, mem.Allocator_Error.None)
+			_, a_err := append(rel_paths, rel)
+			testing.expect_value(t, a_err, mem.Allocator_Error.None)
+		}
+	}
+}
+
+@(test)
+test_redteam_fmt_parallel_determinism_110_files :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-fmt-det-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	ws1, _ := os.join_path({tmp_root, "ws1"}, alloc)
+	defer delete(ws1, alloc)
+	ws4, _ := os.join_path({tmp_root, "ws4"}, alloc)
+	defer delete(ws4, alloc)
+
+	rel_paths, rp_err := make([dynamic]string, 0, 110, alloc)
+	testing.expect_value(t, rp_err, mem.Allocator_Error.None)
+	defer {
+		for p in rel_paths {
+			delete(p, alloc)
+		}
+		delete(rel_paths)
+	}
+
+	_populate_redteam_mixed_workspace(t, ws1, &rel_paths, alloc)
+	_populate_redteam_mixed_workspace(t, ws4, nil, alloc)
+
+	// 1. `--check --threads 1` vs `--threads 4` MUST be byte-for-byte identical.
+	{
+		c1 := _run_capture({"fmt", "--check", "--threads", "1"}, ws1, alloc)
+		defer _capture_destroy(&c1)
+		c4 := _run_capture({"fmt", "--check", "--threads", "4"}, ws4, alloc)
+		defer _capture_destroy(&c4)
+		testing.expect_value(t, c1.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, c4.code, c1.code)
+		testing.expect_value(t, c4.stdout, c1.stdout)
+		testing.expect_value(t, c4.stderr, c1.stderr)
+	}
+
+	// 2. `--diff --threads 1` vs `--threads 4` MUST be byte-for-byte identical.
+	{
+		d1 := _run_capture({"fmt", "--diff", "--threads", "1"}, ws1, alloc)
+		defer _capture_destroy(&d1)
+		d4 := _run_capture({"fmt", "--diff", "--threads", "4"}, ws4, alloc)
+		defer _capture_destroy(&d4)
+		testing.expect_value(t, d1.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, d4.code, d1.code)
+		testing.expect_value(t, d4.stdout, d1.stdout)
+		testing.expect_value(t, d4.stderr, d1.stderr)
+	}
+
+	// 3. `--write --threads 1` vs `--threads 4` MUST produce identical stdout and identical files on disk!
+	{
+		w1 := _run_capture({"fmt", "--write", "--threads", "1"}, ws1, alloc)
+		defer _capture_destroy(&w1)
+		w4 := _run_capture({"fmt", "--write", "--threads", "4"}, ws4, alloc)
+		defer _capture_destroy(&w4)
+		testing.expect_value(t, w1.code, Exit_Code.Ok)
+		testing.expect_value(t, w4.code, w1.code)
+		testing.expect_value(t, w4.stdout, w1.stdout)
+		testing.expect_value(t, w4.stderr, w1.stderr)
+		testing.expect(t, strings.contains(w1.stdout, "formatted 110 files"), "must format all 110 files")
+
+		for rel in rel_paths {
+			p1, _ := os.join_path({ws1, rel}, alloc)
+			defer delete(p1, alloc)
+			p4, _ := os.join_path({ws4, rel}, alloc)
+			defer delete(p4, alloc)
+
+			b1, e1 := os.read_entire_file(p1, alloc)
+			testing.expect_value(t, e1, nil)
+			defer delete(b1, alloc)
+			b4, e4 := os.read_entire_file(p4, alloc)
+			testing.expect_value(t, e4, nil)
+			defer delete(b4, alloc)
+
+			testing.expectf(t, string(b1) == string(b4), "file %s diverged between threads=1 and threads=4", rel)
+		}
+	}
+
+	// 4. Subsequent `--check --threads 4` must pass with exit 0.
+	{
+		chk := _run_capture({"fmt", "--check", "--threads", "4"}, ws4, alloc)
+		defer _capture_destroy(&chk)
+		testing.expect_value(t, chk.code, Exit_Code.Ok)
+		testing.expect_value(t, chk.stdout, "ok: checked 110 files (all formatted)\n")
+	}
+}
+
+@(test)
+test_redteam_fmt_cli_edge_cases :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-fmt-rt-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "proj"}, alloc)
+	defer delete(proj, alloc)
+	_write_file(t, proj, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 2
+
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+
+[[overrides]]
+files = ["src/nested/deep/**/*.json"]
+[overrides.fmt]
+indent_width = 4
+
+[[overrides]]
+files = ["src/nested/deep/**/*.ts"]
+[overrides.fmt]
+quotes = "single"
+semicolons = "as_needed"
+`, alloc)
+
+	// 1. Empty 0-byte files: .toml/.yaml/.ts succeed unchanged; .json/.xml fail as syntax error untouched.
+	_write_file(t, proj, {"src", "empty.toml"}, "", alloc)
+	_write_file(t, proj, {"src", "empty.yaml"}, "", alloc)
+	_write_file(t, proj, {"src", "empty.ts"}, "", alloc)
+	_write_file(t, proj, {"src", "empty.json"}, "", alloc)
+	_write_file(t, proj, {"src", "empty.xml"}, "", alloc)
+	{
+		c_ok := _run_capture({"fmt", "--check", "src/empty.toml", "src/empty.yaml", "src/empty.ts"}, proj, alloc)
+		defer _capture_destroy(&c_ok)
+		testing.expect_value(t, c_ok.code, Exit_Code.Ok)
+
+		c_bad := _run_capture({"fmt", "src/empty.json", "src/empty.xml"}, proj, alloc)
+		defer _capture_destroy(&c_bad)
+		testing.expect_value(t, c_bad.code, Exit_Code.Diag_Error)
+	}
+
+	// 2. Binary / invalid UTF-8 file MUST be rejected safely and NEVER modified on disk!
+	bin_bytes := "a: \"\xff\xfe\x00\x80\"\n"
+	_write_file(t, proj, {"src", "binary.yaml"}, bin_bytes, alloc)
+	{
+		c_bin := _run_capture({"fmt", "src/binary.yaml"}, proj, alloc)
+		defer _capture_destroy(&c_bin)
+		testing.expect_value(t, c_bin.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_bin.stdout, "fmt.invalid_utf8"), "must report fmt.invalid_utf8")
+
+		bin_path, _ := os.join_path({proj, "src", "binary.yaml"}, alloc)
+		defer delete(bin_path, alloc)
+		raw, rerr := os.read_entire_file(bin_path, alloc)
+		testing.expect_value(t, rerr, nil)
+		defer delete(raw, alloc)
+		testing.expect_value(t, string(raw), bin_bytes)
+
+		// Also `--stdin` with invalid UTF-8 must reject with exit 1.
+		c_sbin := _run_capture_stdin({"fmt", "--stdin", "src/binary.yaml"}, proj, bin_bytes, alloc)
+		defer _capture_destroy(&c_sbin)
+		testing.expect_value(t, c_sbin.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_sbin.stdout, "fmt.invalid_utf8"))
+	}
+
+	// 3. `--stdin` with empty input & unsupported extension.
+	{
+		c_et := _run_capture_stdin({"fmt", "--stdin", "empty.toml"}, proj, "", alloc)
+		defer _capture_destroy(&c_et)
+		testing.expect_value(t, c_et.code, Exit_Code.Ok)
+		testing.expect_value(t, c_et.stdout, "")
+
+		c_ej := _run_capture_stdin({"fmt", "--stdin", "empty.json"}, proj, "", alloc)
+		defer _capture_destroy(&c_ej)
+		testing.expect_value(t, c_ej.code, Exit_Code.Diag_Error)
+
+		c_un := _run_capture_stdin({"fmt", "--stdin", "archive.bin"}, proj, "abc", alloc)
+		defer _capture_destroy(&c_un)
+		testing.expect_value(t, c_un.code, Exit_Code.Usage_Or_Config)
+	}
+
+	// 4. `--diff` on file without trailing newline MUST include `\ No newline at end of file`.
+	_write_file(t, proj, {"src", "nonl.json"}, "{\"a\":1,\"b\":2}", alloc)
+	{
+		c_diff := _run_capture({"fmt", "--diff", "src/nonl.json"}, proj, alloc)
+		defer _capture_destroy(&c_diff)
+		testing.expect_value(t, c_diff.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_diff.stdout, "\\ No newline at end of file\n"), "diff must mark missing EOF newline")
+	}
+
+	// 5. Nested `[overrides.fmt]` globs: on-disk AND `--stdin` invoked from nested subdirectory cwd!
+	_write_file(t, proj, {"src", "nested", "deep", "sub", "cfg.json"}, "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9,\"j\":10,\"k\":11,\"l\":12,\"m\":13,\"n\":14}\n", alloc)
+	{
+		c_ov := _run_capture({"fmt", "src/nested/deep/sub/cfg.json"}, proj, alloc)
+		defer _capture_destroy(&c_ov)
+		testing.expect_value(t, c_ov.code, Exit_Code.Ok)
+
+		cfg_path, _ := os.join_path({proj, "src", "nested", "deep", "sub", "cfg.json"}, alloc)
+		defer delete(cfg_path, alloc)
+		raw, rerr := os.read_entire_file(cfg_path, alloc)
+		testing.expect_value(t, rerr, nil)
+		defer delete(raw, alloc)
+		testing.expect(t, strings.contains(string(raw), "\n    \"a\": 1"), "nested glob override must apply indent_width=4")
+
+		// Run `--stdin mod.ts` from nested cwd `proj/src/nested/deep/sub`!
+		nested_cwd, _ := os.join_path({proj, "src", "nested", "deep", "sub"}, alloc)
+		defer delete(nested_cwd, alloc)
+		c_sub := _run_capture_stdin({"fmt", "--stdin", "mod.ts"}, nested_cwd, "export const s:string=\"hi\";\n", alloc)
+		defer _capture_destroy(&c_sub)
+		testing.expect_value(t, c_sub.code, Exit_Code.Ok)
+		testing.expect_value(t, c_sub.stdout, "export const s: string = 'hi'\n")
+	}
+
+	// 6. Syntax-error file mixed with valid files: valid files formatted, broken untouched, exit 1.
+	mixed_dir, _ := os.join_path({tmp_root, "mixed"}, alloc)
+	defer delete(mixed_dir, alloc)
+	_write_file(t, mixed_dir, {"mimir.toml"}, _TEST_FMT_CONFIG, alloc)
+	_write_file(t, mixed_dir, {"src", "good.json"}, "{\"a\":1}", alloc)
+	broken_json := "{\"a\": [1, 2}\n"
+	_write_file(t, mixed_dir, {"src", "bad.json"}, broken_json, alloc)
+	{
+		c_mix := _run_capture({"fmt", "--threads", "2"}, mixed_dir, alloc)
+		defer _capture_destroy(&c_mix)
+		testing.expect_value(t, c_mix.code, Exit_Code.Diag_Error)
+
+		good_p, _ := os.join_path({mixed_dir, "src", "good.json"}, alloc)
+		defer delete(good_p, alloc)
+		g_raw, _ := os.read_entire_file(good_p, alloc)
+		defer delete(g_raw, alloc)
+		testing.expect_value(t, string(g_raw), "{ \"a\": 1 }\n")
+
+		bad_p, _ := os.join_path({mixed_dir, "src", "bad.json"}, alloc)
+		defer delete(bad_p, alloc)
+		b_raw, _ := os.read_entire_file(bad_p, alloc)
+		defer delete(b_raw, alloc)
+		testing.expect_value(t, string(b_raw), broken_json)
+	}
+
+	// 7. Symlink cycle inside workspace + read-only / permission errors (POSIX).
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin {
+		sym_ws, _ := os.join_path({tmp_root, "sym_ws"}, alloc)
+		defer delete(sym_ws, alloc)
+		_write_file(t, sym_ws, {"mimir.toml"}, _TEST_FMT_CONFIG, alloc)
+		_write_file(t, sym_ws, {"src", "a.json"}, "{\"x\":1}", alloc)
+
+		link_path, _ := os.join_path({sym_ws, "src", "loop"}, alloc)
+		defer delete(link_path, alloc)
+		sym_err := os.symlink("..", link_path)
+		testing.expect_value(t, sym_err, nil)
+
+		c_sym := _run_capture({"fmt", "--threads", "2"}, sym_ws, alloc)
+		defer _capture_destroy(&c_sym)
+		testing.expect_value(t, c_sym.code, Exit_Code.Ok)
+
+		// Read-only file write error (skip if running as root uid 0).
+		ro_path, _ := os.join_path({sym_ws, "src", "ro.json"}, alloc)
+		defer delete(ro_path, alloc)
+		_write_file(t, sym_ws, {"src", "ro.json"}, "{\"ro\":1}", alloc)
+		if os.change_mode(ro_path, os.perm(0o444)) == nil {
+			defer _ = os.change_mode(ro_path, os.perm(0o644))
+			// Verify chmod actually blocks writes (not root).
+			if w_test_err := os.write_entire_file(ro_path, "{\"ro\":1}"); w_test_err != nil {
+				c_ro := _run_capture({"fmt", "src/ro.json"}, sym_ws, alloc)
+				defer _capture_destroy(&c_ro)
+				testing.expect_value(t, c_ro.code, Exit_Code.IO_Error)
+				testing.expect(t, strings.contains(c_ro.stderr, "failed to write"), "must report write error")
+			}
+		}
+
+		// Unreadable file read error.
+		nr_path, _ := os.join_path({sym_ws, "src", "noread.json"}, alloc)
+		defer delete(nr_path, alloc)
+		_write_file(t, sym_ws, {"src", "noread.json"}, "{\"nr\":1}", alloc)
+		if os.change_mode(nr_path, os.perm(0o000)) == nil {
+			defer _ = os.change_mode(nr_path, os.perm(0o644))
+			if r_test, r_test_err := os.read_entire_file(nr_path, alloc); r_test_err != nil {
+				c_nr := _run_capture({"fmt", "src/noread.json"}, sym_ws, alloc)
+				defer _capture_destroy(&c_nr)
+				testing.expect_value(t, c_nr.code, Exit_Code.IO_Error)
+				testing.expect(t, strings.contains(c_nr.stderr, "failed to read"), "must report read error")
+			} else {
+				delete(r_test, alloc)
+			}
+		}
 	}
 }

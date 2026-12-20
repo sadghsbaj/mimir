@@ -600,7 +600,7 @@ emit_quoted_raw_value :: proc "contextless" (b: ^ir.Doc_Builder, raw_val: string
 	ir.doc_text(b, quote)
 	if len(raw_val) > 0 {
 		if contains_newline(raw_val) {
-			ir.doc_verbatim(b, raw_val)
+			ir.doc_verbatim(b, normalize_eol_arena(b, raw_val))
 		} else {
 			ir.doc_text(b, raw_val)
 		}
@@ -620,10 +620,45 @@ emit_verbatim_element :: proc "contextless" (f: ^Formatter, elem: ^xml.Element) 
 	mark_subtree_comments(f.b, elem.children)
 }
 
-// Emits raw text verbatim, splitting at the first '\n' via `doc_literal_line` so preceding
-// single-line open-tag groups measure only up to the first newline instead of forcing a break.
+// Normalizes CRLF / bare CR to LF inside `b.a` (XML 1.0 §2.11 end-of-line handling).
+// Zero-allocation fast path when `s` contains no '\r'.
+@(private = "file", require_results)
+normalize_eol_arena :: proc "contextless" (b: ^ir.Doc_Builder, s: string) -> string #no_bounds_check {
+	if !contains_byte(s, '\r') || b.oom_hit || b.a == nil {
+		return s
+	}
+	buf, err := arena.alloc_slice(b.a, u8, len(s))
+	if err != nil {
+		b.oom_hit = true
+		return ""
+	}
+	bytes := transmute([]u8)s
+	w := 0
+	for i := 0; i < len(bytes); i += 1 {
+		c := bytes[i]
+		if c == '\r' {
+			if i + 1 < len(bytes) && bytes[i + 1] == '\n' {
+				continue
+			}
+			buf[w] = '\n'
+			w += 1
+		} else {
+			buf[w] = c
+			w += 1
+		}
+	}
+	return string(buf[:w])
+}
+
+// Emits raw text verbatim (normalizing CRLF/CR to LF per XML 1.0 §2.11), splitting at the first '\n'
+// via `doc_literal_line` so preceding single-line open-tag groups measure only up to the first newline
+// instead of forcing a break.
 @(private = "file")
-emit_verbatim_raw :: proc "contextless" (b: ^ir.Doc_Builder, s: string) #no_bounds_check {
+emit_verbatim_raw :: proc "contextless" (b: ^ir.Doc_Builder, raw_s: string) #no_bounds_check {
+	if len(raw_s) == 0 {
+		return
+	}
+	s := normalize_eol_arena(b, raw_s)
 	if len(s) == 0 {
 		return
 	}

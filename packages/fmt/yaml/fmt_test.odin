@@ -92,7 +92,7 @@ _assert_values_equal :: proc(t: ^testing.T, a: ^yaml.Value, b: ^yaml.Value, ctx:
 	}
 }
 
-@(private = "file")
+@(private = "package")
 _assert_yaml_roundtrip :: proc(
 	t: ^testing.T,
 	orig_src: string,

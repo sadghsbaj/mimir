@@ -150,7 +150,8 @@ format_toml :: proc(
 		}
 	}
 
-	output, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, alloc)
+	print_alloc := scratch_alloc if out_arena != nil else alloc
+	output, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, print_alloc)
 	if !print_ok {
 		_emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.toml.print_oom", "failed to print formatted TOML output")
 		return ir.Format_Result{
@@ -566,7 +567,45 @@ _emit_ignored_span :: proc(f: ^Formatter, raw_start: u32, raw_end: u32) {
 		}
 		f.comment_idx += 1
 	}
-	ir.doc_verbatim(&f.b, _slice_bounds(f.src, raw_start, raw_end))
+	raw := _slice_bounds(f.src, raw_start, raw_end)
+	// Normalize structural CRLF -> LF outside multiline string literals so string values stay bit-exact.
+	if _has_cr(raw) && !_contains_multiline_quote(raw) {
+		_emit_verbatim_normalized(f, raw)
+	} else {
+		ir.doc_verbatim(&f.b, raw)
+	}
+}
+
+@(private = "file")
+_emit_verbatim_normalized :: proc(f: ^Formatter, s: string) {
+	if len(s) == 0 || f.b.oom_hit {
+		return
+	}
+	if !_has_cr(s) {
+		ir.doc_verbatim(&f.b, s)
+		return
+	}
+	buf, err := arena.alloc_slice(f.work_arena, u8, len(s))
+	if err != nil {
+		f.oom_hit = true
+		return
+	}
+	bytes := transmute([]u8)s
+	w := 0
+	for i := 0; i < len(bytes); i += 1 {
+		b := bytes[i]
+		if b == '\r' {
+			if i + 1 < len(bytes) && bytes[i + 1] == '\n' {
+				continue
+			}
+			buf[w] = '\n'
+			w += 1
+		} else {
+			buf[w] = b
+			w += 1
+		}
+	}
+	ir.doc_verbatim(&f.b, string(buf[:w]))
 }
 
 // =============================================================================
@@ -587,6 +626,7 @@ _format_value :: proc(f: ^Formatter, v: ^toml.Value, in_inline: bool, depth: u32
 	case .String:
 		raw := _slice_span(f.src, v.span)
 		if _has_newline(raw) {
+			// TOML v1.0.0 preserves raw CRLF inside multiline strings; emit verbatim to keep exact string value.
 			ir.doc_verbatim(&f.b, raw)
 		} else {
 			ir.doc_text(&f.b, raw)
@@ -1001,6 +1041,30 @@ _has_true_blank_line_between :: proc "contextless" (src: string, start_off: u32,
 			}
 		} else if c != ' ' && c != '\t' {
 			line_has_non_ws = true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_contains_multiline_quote :: proc "contextless" (s: string) -> bool #no_bounds_check {
+	if len(s) < 3 {
+		return false
+	}
+	for i in 0 ..< len(s) - 2 {
+		c := s[i]
+		if (c == '"' || c == '\'') && s[i + 1] == c && s[i + 2] == c {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_has_cr :: proc "contextless" (s: string) -> bool #no_bounds_check {
+	for i in 0 ..< len(s) {
+		if s[i] == '\r' {
+			return true
 		}
 	}
 	return false

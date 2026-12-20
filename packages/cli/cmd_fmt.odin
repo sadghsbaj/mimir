@@ -8,6 +8,7 @@ import "core:slice"
 import "core:strconv"
 import "core:sync"
 import "core:thread"
+import "core:unicode/utf8"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
@@ -483,12 +484,27 @@ _run_fmt_stdin :: proc(
 		delete(stdin_buf, allocator)
 	}
 
-	norm_name, norm_name_owned := _fmt_normalize_path_slashes(stdin_filename, allocator)
+	resolved_stdin, res_stdin_owned, res_stdin_ok := _resolve_path_from_dir(io_ctx.cwd, stdin_filename, allocator)
+	defer if res_stdin_owned {
+		delete(resolved_stdin, allocator)
+	}
+	match_path := resolved_stdin if res_stdin_ok else stdin_filename
+	norm_name, norm_name_owned := _fmt_normalize_path_slashes(match_path, allocator)
 	defer if norm_name_owned {
 		delete(norm_name, allocator)
 	}
 	rel_stdin := _fmt_strip_dot_slash(_fmt_rel_or_orig_path(norm_root, norm_name))
 	opts := mimir_fmt.apply_config_overrides(base_opts, rel_stdin, overrides)
+
+	if !utf8.valid_string(src) {
+		sf_bad, _ := source.from_string(sp.SOURCE_ID_FIRST, stdin_filename, "", {})
+		d := _make_invalid_utf8_diag(sp.SOURCE_ID_FIRST)
+		emit_err := diag.format_jsonl(io_ctx.stdout, &d, &sf_bad) if json_mode else diag.format_compact(io_ctx.stdout, &d, &sf_bad)
+		if emit_err != .None {
+			return .IO_Error
+		}
+		return .Diag_Error
+	}
 
 	out_arena: arena.Arena
 	if a_err := arena.init(&out_arena, arena.Arena_Options{
@@ -813,8 +829,20 @@ _fmt_worker_entry :: proc(data: rawptr) {
 		}
 
 		src := string(raw_bytes)
-		file_opts := mimir_fmt.apply_config_overrides(shared.base_opts, target.rel_path, shared.overrides)
 		sid := sp.Source_Id(idx + 1)
+
+		if !utf8.valid_string(src) {
+			if _worker_ensure_persist(w) {
+				p_alloc := arena.allocator(&w.persist_arena)
+				if diag.bag_init(&slot.diags, diag.Bag_Options{unlimited = true}, p_alloc) == .None {
+					diag.bag_push(&slot.diags, _make_invalid_utf8_diag(sid))
+				}
+			}
+			slot.status = .Syntax_Error
+			continue
+		}
+
+		file_opts := mimir_fmt.apply_config_overrides(shared.base_opts, target.rel_path, shared.overrides)
 
 		local_diags: diag.Diag_Bag
 		_ = diag.bag_init(&local_diags, diag.Bag_Options{unlimited = true}, scratch_alloc)
@@ -912,6 +940,18 @@ _make_not_formatted_diag :: proc "contextless" (sid: sp.Source_Id) -> diag.Diagn
 		severity  = .Error,
 		tag       = "fmt.not_formatted",
 		hint      = "file is not formatted; run 'mimir fmt'",
+	}
+}
+
+@(private = "file", require_results)
+_make_invalid_utf8_diag :: proc "contextless" (sid: sp.Source_Id) -> diag.Diagnostic {
+	return diag.Diagnostic{
+		span      = sp.SPAN_EMPTY,
+		source_id = sid,
+		code      = ir.DIAG_F_PARSE_ERROR,
+		severity  = .Error,
+		tag       = "fmt.invalid_utf8",
+		hint      = "file is not valid UTF-8; formatting skipped",
 	}
 }
 

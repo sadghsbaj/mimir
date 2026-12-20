@@ -16,7 +16,7 @@ import json "../../json"
 // Test Helpers
 // =============================================================================
 
-@(private = "file")
+@(private = "package")
 _make_arena :: proc(t: ^testing.T) -> arena.Arena {
 	a: arena.Arena
 	err := arena.init(&a, arena.Arena_Options{
@@ -91,7 +91,7 @@ _values_equal :: proc(a, b: ^json.Value) -> bool {
 // 2. Strict idempotency: fmt(fmt(src)) == fmt(src) and second pass reports changed == false.
 // 3. Semantic AST equivalence: re-parsed formatted output equals re-parsed original input.
 // 4. 100% comment preservation: comments_in == comments_out AND every comment text is preserved in order.
-@(private = "file")
+@(private = "package")
 _verify_roundtrip_and_idempotency :: proc(
 	t: ^testing.T,
 	src: string,
