@@ -2,7 +2,9 @@
 package binder
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
+import "mimir:arena"
 import "mimir:str"
 
 @(private = "file")
@@ -14,7 +16,7 @@ SYMBOL_TABLE_INIT_BUCKETS :: u32(32)
 @(private = "file")
 SYMBOL_TABLE_MAX_BUCKETS :: u32(1) << 28
 
-@(private = "file")
+@(private = "package")
 FIB_HASH_32 :: u32(2654435769)
 
 // Key-value pair stored in insertion order for deterministic symbol iteration.
@@ -39,6 +41,7 @@ Symbol_Table :: struct {
 Symbol_Table_Pool :: struct {
 	tables:    [dynamic]Symbol_Table,
 	allocator: mem.Allocator,
+	arena_ptr: ^arena.Arena, // optional fast-path arena for initial small-table bump allocation
 }
 
 @(require_results)
@@ -89,7 +92,14 @@ symbol_table_pool_reserve :: proc(
 // Allocate a new empty Symbol_Table in pool and return its 1-based Symbol_Table_Id.
 @(require_results)
 symbol_table_pool_alloc :: proc(pool: ^Symbol_Table_Pool) -> (Symbol_Table_Id, mem.Allocator_Error) {
-	id := Symbol_Table_Id(len(pool.tables))
+	n := len(pool.tables)
+	if intrinsics.likely(n < cap(pool.tables)) {
+		raw_arr := (^runtime.Raw_Dynamic_Array)(&pool.tables)
+		raw_arr.len = n + 1
+		pool.tables[n] = {}
+		return Symbol_Table_Id(n), nil
+	}
+	id := Symbol_Table_Id(n)
 	_, err := append(&pool.tables, Symbol_Table{})
 	if err != nil {
 		return SYMBOL_TABLE_ID_NONE, err
@@ -151,14 +161,111 @@ symbol_table_pool_entries :: #force_inline proc "contextless" (
 	return tbl.entries[:]
 }
 
-// Look up key in tbl in O(1) expected time.
-@(require_results)
-symbol_table_get :: proc "contextless" (tbl: ^Symbol_Table, key: str.Atom) -> (Symbol_Id, bool) {
-	if tbl == nil || len(tbl.entries) == 0 {
-		return SYMBOL_ID_NONE, false
+// Insert a key that the caller has already verified is absent from table id.
+// Skips the redundant duplicate-scan / hash-probe pass used by `symbol_table_pool_set`.
+@(private = "package", require_results)
+_symbol_table_pool_insert_new :: proc(
+	pool: ^Symbol_Table_Pool,
+	id: Symbol_Table_Id,
+	key: str.Atom,
+	sym: Symbol_Id,
+) -> mem.Allocator_Error {
+	tbl := symbol_table_pool_table(pool, id)
+	if tbl == nil {
+		return .Invalid_Argument
 	}
 	if len(tbl.buckets) == 0 {
-		for e in tbl.entries {
+		n := len(tbl.entries)
+		if cap(tbl.entries) == 0 {
+			if pool.arena_ptr != nil {
+				raw_mem, a_err := arena.alloc_bytes_raw(
+					pool.arena_ptr,
+					4 * size_of(Symbol_Table_Entry),
+					align_of(Symbol_Table_Entry),
+				)
+				if a_err != nil {
+					return a_err
+				}
+				entries_ptr := ([^]Symbol_Table_Entry)(raw_mem)
+				entries_ptr[0] = Symbol_Table_Entry{key = key, sym = sym}
+				raw_arr := (^runtime.Raw_Dynamic_Array)(&tbl.entries)
+				raw_arr.data = raw_mem
+				raw_arr.len = 1
+				raw_arr.cap = 4
+				raw_arr.allocator = pool.allocator
+				return nil
+			}
+			entries, err := make([dynamic]Symbol_Table_Entry, 0, 4, pool.allocator)
+			if err != nil {
+				return err
+			}
+			tbl.entries = entries
+		}
+		if intrinsics.likely(n < cap(tbl.entries)) {
+			raw_arr := (^runtime.Raw_Dynamic_Array)(&tbl.entries)
+			raw_arr.len = n + 1
+			raw_data(tbl.entries)[n] = Symbol_Table_Entry{key = key, sym = sym}
+		} else {
+			if _, err := append(&tbl.entries, Symbol_Table_Entry{key = key, sym = sym}); err != nil {
+				return err
+			}
+		}
+		if len(tbl.entries) > SYMBOL_TABLE_SMALL_CAP {
+			if grow_err := _symbol_table_rehash(tbl, SYMBOL_TABLE_INIT_BUCKETS, pool.allocator); grow_err != nil {
+				return grow_err
+			}
+		}
+		return nil
+	}
+
+	// Hashed mode: grow buckets if load factor would exceed 0.7.
+	next_len := u64(len(tbl.entries)) + 1
+	if next_len * 10 > u64(len(tbl.buckets)) * 7 {
+		new_cap := u32(len(tbl.buckets)) << 1
+		if new_cap == 0 || new_cap > SYMBOL_TABLE_MAX_BUCKETS {
+			return .Out_Of_Memory
+		}
+		if err := _symbol_table_rehash(tbl, new_cap, pool.allocator); err != nil {
+			return err
+		}
+	}
+
+	buckets := raw_data(tbl.buckets)
+	mask := tbl.mask
+	slot := _fib_slot_hashed(u32(key) * FIB_HASH_32, tbl.shift)
+	for buckets[slot] != 0 {
+		slot = (slot + 1) & mask
+	}
+
+	n := len(tbl.entries)
+	if intrinsics.likely(n < cap(tbl.entries)) {
+		raw_arr := (^runtime.Raw_Dynamic_Array)(&tbl.entries)
+		raw_arr.len = n + 1
+		raw_data(tbl.entries)[n] = Symbol_Table_Entry{key = key, sym = sym}
+	} else {
+		if _, err := append(&tbl.entries, Symbol_Table_Entry{key = key, sym = sym}); err != nil {
+			return err
+		}
+	}
+	buckets[slot] = u32(n) + 1
+	return nil
+}
+
+// Look up key in tbl using a precomputed `hash_mul = u32(key) * FIB_HASH_32`.
+@(private = "package", require_results)
+_symbol_table_get_hashed :: #force_inline proc "contextless" (
+	tbl: ^Symbol_Table,
+	key: str.Atom,
+	hash_mul: u32,
+) -> (Symbol_Id, bool) {
+	n := len(tbl.entries)
+	if n == 0 {
+		return SYMBOL_ID_NONE, false
+	}
+	entries := raw_data(tbl.entries)
+	if len(tbl.buckets) == 0 {
+		for i in 0 ..< n {
+			e := entries[i]
 			if e.key == key {
 				return e.sym, true
 			}
@@ -167,9 +274,8 @@ symbol_table_get :: proc "contextless" (tbl: ^Symbol_Table, key: str.Atom) -> (S
 	}
 
 	buckets := raw_data(tbl.buckets)
-	entries := raw_data(tbl.entries)
 	mask := tbl.mask
-	slot := _fib_slot(key, tbl.shift, mask)
+	slot := _fib_slot_hashed(hash_mul, tbl.shift)
 	for {
 		idx_plus_one := buckets[slot]
 		if idx_plus_one == 0 {
@@ -181,6 +287,15 @@ symbol_table_get :: proc "contextless" (tbl: ^Symbol_Table, key: str.Atom) -> (S
 		}
 		slot = (slot + 1) & mask
 	}
+}
+
+// Look up key in tbl in O(1) expected time.
+@(require_results)
+symbol_table_get :: proc "contextless" (tbl: ^Symbol_Table, key: str.Atom) -> (Symbol_Id, bool) {
+	if tbl == nil {
+		return SYMBOL_ID_NONE, false
+	}
+	return _symbol_table_get_hashed(tbl, key, u32(key) * FIB_HASH_32)
 }
 
 // Insert or overwrite key -> sym in tbl using allocator.
@@ -307,8 +422,16 @@ symbol_table_reserve :: proc(
 }
 
 @(private = "file", require_results)
+_fib_slot_hashed :: #force_inline proc "contextless" (hash_mul: u32, shift: u8) -> u32 {
+	// shift = 32 - log2(cap) is always in [4, 27], so masking by 31 elides the
+	// dynamic shift-overflow guard and the shifted result already fits in [0, cap-1].
+	return hash_mul >> (u32(shift) & 31)
+}
+
+@(private = "file", require_results)
 _fib_slot :: #force_inline proc "contextless" (key: str.Atom, shift: u8, mask: u32) -> u32 {
-	return ((u32(key) * FIB_HASH_32) >> shift) & mask
+	_ = mask
+	return _fib_slot_hashed(u32(key) * FIB_HASH_32, shift)
 }
 
 @(private = "file", require_results)

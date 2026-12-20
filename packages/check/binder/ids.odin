@@ -295,21 +295,38 @@ Alias_Kind :: enum u8 {
 	Export_Assignment    = 10, // export = ident
 }
 
+// Compact 16-byte compressed lexical scope node used by `resolve_name` to jump
+// directly across non-empty lexical containers without walking intermediate AST parents.
+@(private = "package")
+Lexical_Scope :: struct {
+	parent:      u32,             // 0 = none (jump directly to globals)
+	locals:      Symbol_Table_Id, // SYMBOL_TABLE_ID_NONE if none/empty
+	exports_sym: Symbol_Id,       // Program / Ts_Module_Declaration symbol (SYMBOL_ID_NONE otherwise)
+	node_id:     syntax.Node_Id,  // AST node owning this scope (populated during bind_file)
+}
+#assert(size_of(Lexical_Scope) == 16 && align_of(Lexical_Scope) == 4)
+
 // Binder symbol record shared across single-file binding and cross-file program linking.
+// Hot lookup fields (flags, merged_into, exports, members, alias metadata) are packed into
+// Cache Line 0 (bytes 0..55) so `resolve_name` touches a single cache line per symbol.
 Check_Symbol :: struct {
 	id:                 Symbol_Id,
 	name:               str.Atom,
 	flags:              Check_Symbol_Flags,
-	parent:             Symbol_Id,
-	value_declaration:  Node_Ref,
-	declarations:       [dynamic]Node_Ref,
-	members:            Symbol_Table_Id,
+	merged_into:        Symbol_Id,
 	exports:            Symbol_Table_Id,
+	members:            Symbol_Table_Id,
+	parent:             Symbol_Id,
 	export_symbol:      Symbol_Id,
 	alias_file:         File_Id,
-	alias_specifier:    string,
 	alias_export_name:  str.Atom,
+	value_declaration:  Node_Ref,
 	alias_kind:         Alias_Kind,
 	is_type_only_alias: bool,
-	merged_into:        Symbol_Id,
+	alias_specifier:    string,
+	declarations:       [dynamic]Node_Ref,
 }
+#assert(offset_of(Check_Symbol, flags) < 64)
+#assert(offset_of(Check_Symbol, merged_into) < 64)
+#assert(offset_of(Check_Symbol, exports) < 64)
+#assert(offset_of(Check_Symbol, is_type_only_alias) < 64)

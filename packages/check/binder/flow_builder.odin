@@ -1,6 +1,8 @@
 #+vet explicit-allocators
 package binder
 
+import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 import "mimir:arena"
 import "mimir:ast"
@@ -109,28 +111,28 @@ flow_builder_destroy :: proc(fb: ^Flow_Builder) {
 }
 
 // Reset fb for reuse on a subsequent file while retaining all scratch heap capacities.
-flow_builder_reset :: proc(fb: ^Flow_Builder) {
+flow_builder_reset :: proc "contextless" (fb: ^Flow_Builder) {
 	if fb == nil {
 		return
 	}
 	if cap(fb.nodes) >= 2 {
-		_ = non_zero_resize(&fb.nodes, 2)
+		(^runtime.Raw_Dynamic_Array)(&fb.nodes).len = 2
 		fb.nodes[0] = Flow_Node{node = syntax.NODE_ID_NONE}
 		fb.nodes[1] = Flow_Node{
 			flags = {.Unreachable},
 			node  = syntax.NODE_ID_NONE,
 		}
 	} else {
-		clear(&fb.nodes)
+		(^runtime.Raw_Dynamic_Array)(&fb.nodes).len = 0
 	}
 	if cap(fb.edge_links) >= 1 {
-		_ = non_zero_resize(&fb.edge_links, 1)
+		(^runtime.Raw_Dynamic_Array)(&fb.edge_links).len = 1
 		fb.edge_links[0] = {}
 	} else {
-		clear(&fb.edge_links)
+		(^runtime.Raw_Dynamic_Array)(&fb.edge_links).len = 0
 	}
-	clear(&fb.reduce_labels)
-	clear(&fb.active_labels)
+	(^runtime.Raw_Dynamic_Array)(&fb.reduce_labels).len = 0
+	(^runtime.Raw_Dynamic_Array)(&fb.active_labels).len = 0
 
 	fb.unreachable_flow = Flow_Id(1)
 	fb.current_flow = fb.unreachable_flow
@@ -313,8 +315,9 @@ flow_mark_referenced :: #force_inline proc "contextless" (fb: ^Flow_Builder, id:
 	}
 }
 
-@(private = "file", require_results)
-_flow_push_node :: proc(fb: ^Flow_Builder, fn: Flow_Node) -> Flow_Id {
+@(private = "file", cold, require_results)
+_flow_push_node_grow :: #force_no_inline proc "contextless" (fb: ^Flow_Builder, fn: Flow_Node) -> Flow_Id {
+	context = runtime.default_context()
 	id := Flow_Id(len(fb.nodes))
 	_, err := append(&fb.nodes, fn)
 	if err != nil {
@@ -324,8 +327,51 @@ _flow_push_node :: proc(fb: ^Flow_Builder, fn: Flow_Node) -> Flow_Id {
 	return id
 }
 
+@(private = "file", require_results)
+_flow_push_node :: #force_inline proc "contextless" (fb: ^Flow_Builder, fn: Flow_Node) -> Flow_Id {
+	n := len(fb.nodes)
+	if intrinsics.likely(n < cap(fb.nodes)) {
+		(^runtime.Raw_Dynamic_Array)(&fb.nodes).len = n + 1
+		raw_data(fb.nodes)[n] = fn
+		return Flow_Id(n)
+	}
+	return _flow_push_node_grow(fb, fn)
+}
+
+@(private = "file", cold, require_results)
+_flow_push_edge_link_grow :: #force_no_inline proc "contextless" (fb: ^Flow_Builder, link: Flow_Edge_Link) -> (u32, bool) {
+	context = runtime.default_context()
+	idx := u32(len(fb.edge_links))
+	_, err := append(&fb.edge_links, link)
+	if err != nil {
+		fb.oom = true
+		return 0, false
+	}
+	return idx, true
+}
+
+@(private = "file", require_results)
+_flow_push_edge_link :: #force_inline proc "contextless" (fb: ^Flow_Builder, link: Flow_Edge_Link) -> (u32, bool) {
+	n := len(fb.edge_links)
+	if intrinsics.likely(n < cap(fb.edge_links)) {
+		(^runtime.Raw_Dynamic_Array)(&fb.edge_links).len = n + 1
+		raw_data(fb.edge_links)[n] = link
+		return u32(n), true
+	}
+	return _flow_push_edge_link_grow(fb, link)
+}
+
+@(private = "file", cold)
+_flow_push_active_label_grow :: #force_no_inline proc "contextless" (fb: ^Flow_Builder, lbl: Active_Label) {
+	context = runtime.default_context()
+	_, err := append(&fb.active_labels, lbl)
+	if err != nil {
+		fb.oom = true
+	}
+}
+
 @(require_results)
-flow_create_start :: proc(
+flow_create_start :: proc "contextless" (
 	fb: ^Flow_Builder,
 	node_id: syntax.Node_Id,
 	enclosing_flow: Flow_Id = FLOW_ID_NONE,
@@ -346,7 +392,7 @@ flow_create_start :: proc(
 }
 
 @(require_results)
-flow_create_branch_label :: proc(fb: ^Flow_Builder) -> Flow_Id {
+flow_create_branch_label :: #force_inline proc "contextless" (fb: ^Flow_Builder) -> Flow_Id {
 	return _flow_push_node(fb, Flow_Node{
 		flags = {.Branch_Label},
 		node  = syntax.NODE_ID_NONE,
@@ -354,14 +400,14 @@ flow_create_branch_label :: proc(fb: ^Flow_Builder) -> Flow_Id {
 }
 
 @(require_results)
-flow_create_loop_label :: proc(fb: ^Flow_Builder) -> Flow_Id {
+flow_create_loop_label :: #force_inline proc "contextless" (fb: ^Flow_Builder) -> Flow_Id {
 	return _flow_push_node(fb, Flow_Node{
 		flags = {.Loop_Label},
 		node  = syntax.NODE_ID_NONE,
 	})
 }
 
-flow_add_antecedent :: proc(fb: ^Flow_Builder, label_id: Flow_Id, antecedent: Flow_Id) {
+flow_add_antecedent :: proc "contextless" (fb: ^Flow_Builder, label_id: Flow_Id, antecedent: Flow_Id) {
 	if label_id == FLOW_ID_NONE || int(label_id) >= len(fb.nodes) {
 		return
 	}
@@ -382,10 +428,8 @@ flow_add_antecedent :: proc(fb: ^Flow_Builder, label_id: Flow_Id, antecedent: Fl
 		last = cur
 	}
 
-	link_idx := u32(len(fb.edge_links))
-	_, err := append(&fb.edge_links, Flow_Edge_Link{flow = antecedent, next = 0})
-	if err != nil {
-		fb.oom = true
+	link_idx, ok := _flow_push_edge_link(fb, Flow_Edge_Link{flow = antecedent, next = 0})
+	if !ok {
 		return
 	}
 
@@ -400,7 +444,7 @@ flow_add_antecedent :: proc(fb: ^Flow_Builder, label_id: Flow_Id, antecedent: Fl
 }
 
 // Copy all antecedents from src_label into dst_label (deduplicated).
-flow_copy_antecedents :: proc(fb: ^Flow_Builder, dst_label: Flow_Id, src_label: Flow_Id) {
+flow_copy_antecedents :: proc "contextless" (fb: ^Flow_Builder, dst_label: Flow_Id, src_label: Flow_Id) {
 	if src_label == FLOW_ID_NONE || int(src_label) >= len(fb.nodes) {
 		return
 	}
@@ -415,7 +459,7 @@ flow_copy_antecedents :: proc(fb: ^Flow_Builder, dst_label: Flow_Id, src_label: 
 
 // Collapse a finalized Branch_Label: 0 antecedents -> unreachable, 1 antecedent -> that flow, >=2 -> label.
 @(require_results)
-flow_finish_label :: proc(fb: ^Flow_Builder, label_id: Flow_Id) -> Flow_Id {
+flow_finish_label :: #force_inline proc "contextless" (fb: ^Flow_Builder, label_id: Flow_Id) -> Flow_Id {
 	if label_id == FLOW_ID_NONE || int(label_id) >= len(fb.nodes) {
 		return fb.unreachable_flow
 	}
@@ -486,7 +530,7 @@ flow_create_reduce_label :: proc(
 }
 
 @(require_results)
-flow_create_condition :: proc(
+flow_create_condition :: proc "contextless" (
 	fb: ^Flow_Builder,
 	flags: Flow_Flags,
 	antecedent: Flow_Id,
@@ -524,7 +568,7 @@ flow_create_condition :: proc(
 }
 
 @(require_results)
-flow_create_mutation :: proc(
+flow_create_mutation :: proc "contextless" (
 	fb: ^Flow_Builder,
 	flags: Flow_Flags,
 	antecedent: Flow_Id,
@@ -548,7 +592,7 @@ flow_create_mutation :: proc(
 }
 
 @(require_results)
-flow_create_switch_clause :: proc(
+flow_create_switch_clause :: proc "contextless" (
 	fb: ^Flow_Builder,
 	antecedent: Flow_Id,
 	switch_node_id: syntax.Node_Id,
@@ -569,7 +613,7 @@ flow_create_switch_clause :: proc(
 }
 
 @(require_results)
-flow_create_call :: proc(
+flow_create_call :: proc "contextless" (
 	fb: ^Flow_Builder,
 	antecedent: Flow_Id,
 	call_node_id: syntax.Node_Id,
@@ -591,24 +635,29 @@ flow_create_call :: proc(
 	return res
 }
 
-flow_push_active_label :: proc(fb: ^Flow_Builder, name: string, break_target: Flow_Id) {
-	_, err := append(&fb.active_labels, Active_Label{
+flow_push_active_label :: proc "contextless" (fb: ^Flow_Builder, name: string, break_target: Flow_Id) {
+	lbl := Active_Label{
 		name         = name,
 		break_target = break_target,
-	})
-	if err != nil {
-		fb.oom = true
 	}
+	n := len(fb.active_labels)
+	if intrinsics.likely(n < cap(fb.active_labels)) {
+		(^runtime.Raw_Dynamic_Array)(&fb.active_labels).len = n + 1
+		raw_data(fb.active_labels)[n] = lbl
+		return
+	}
+	_flow_push_active_label_grow(fb, lbl)
 }
 
-flow_pop_active_label :: proc(fb: ^Flow_Builder) {
-	if len(fb.active_labels) > 0 {
-		_ = pop(&fb.active_labels)
+flow_pop_active_label :: #force_inline proc "contextless" (fb: ^Flow_Builder) {
+	n := len(fb.active_labels)
+	if n > 0 {
+		(^runtime.Raw_Dynamic_Array)(&fb.active_labels).len = n - 1
 	}
 }
 
 // Associate continue_target with the immediately enclosing labeled statement(s) of a loop.
-flow_set_labeled_continue_target :: proc(
+flow_set_labeled_continue_target :: proc "contextless" (
 	fb: ^Flow_Builder,
 	loop_node_id: syntax.Node_Id,
 	parents: []syntax.Node_Id,
@@ -635,7 +684,7 @@ flow_set_labeled_continue_target :: proc(
 }
 
 @(require_results)
-flow_find_active_label :: proc(fb: ^Flow_Builder, name: string) -> ^Active_Label {
+flow_find_active_label :: proc "contextless" (fb: ^Flow_Builder, name: string) -> ^Active_Label {
 	for i := len(fb.active_labels) - 1; i >= 0; i -= 1 {
 		if fb.active_labels[i].name == name {
 			return &fb.active_labels[i]
@@ -649,7 +698,7 @@ flow_find_active_label :: proc(fb: ^Flow_Builder, name: string) -> ^Active_Label
 // =============================================================================
 
 @(require_results)
-is_narrowing_expression :: proc(expr: ast.Expr) -> bool {
+is_narrowing_expression :: proc "contextless" (expr: ast.Expr) -> bool {
 	if expr == nil {
 		return false
 	}
@@ -699,7 +748,7 @@ is_narrowing_expression :: proc(expr: ast.Expr) -> bool {
 }
 
 @(require_results)
-is_narrowable_reference :: proc(expr: ast.Expr) -> bool {
+is_narrowable_reference :: proc "contextless" (expr: ast.Expr) -> bool {
 	if expr == nil {
 		return false
 	}
@@ -732,7 +781,7 @@ is_narrowable_reference :: proc(expr: ast.Expr) -> bool {
 }
 
 @(require_results)
-is_narrowable_simple_target :: proc(t: ast.Simple_Assign_Target) -> bool {
+is_narrowable_simple_target :: proc "contextless" (t: ast.Simple_Assign_Target) -> bool {
 	if t == nil {
 		return false
 	}
@@ -756,7 +805,7 @@ is_narrowable_simple_target :: proc(t: ast.Simple_Assign_Target) -> bool {
 }
 
 @(require_results)
-contains_narrowable_reference :: proc(expr: ast.Expr) -> bool {
+contains_narrowable_reference :: proc "contextless" (expr: ast.Expr) -> bool {
 	if is_narrowable_reference(expr) {
 		return true
 	}
@@ -790,7 +839,7 @@ contains_narrowable_reference :: proc(expr: ast.Expr) -> bool {
 }
 
 @(require_results)
-is_narrowable_operand :: proc(expr: ast.Expr) -> bool {
+is_narrowable_operand :: proc "contextless" (expr: ast.Expr) -> bool {
 	if expr == nil {
 		return false
 	}
@@ -811,7 +860,7 @@ is_narrowable_operand :: proc(expr: ast.Expr) -> bool {
 
 // Return true iff expr is a dotted call target eligible for assertion / never-returning Call flow nodes.
 @(require_results)
-is_dotted_callee :: proc(expr: ast.Expr) -> bool {
+is_dotted_callee :: proc "contextless" (expr: ast.Expr) -> bool {
 	if expr == nil {
 		return false
 	}
@@ -833,7 +882,7 @@ is_dotted_callee :: proc(expr: ast.Expr) -> bool {
 
 // Return true iff call is `arr.push(...)` or `arr.unshift(...)` on a narrowable operand.
 @(require_results)
-is_array_mutation_call :: proc(call: ^ast.Call_Expr) -> bool {
+is_array_mutation_call :: proc "contextless" (call: ^ast.Call_Expr) -> bool {
 	if call == nil {
 		return false
 	}
@@ -851,7 +900,7 @@ is_array_mutation_call :: proc(call: ^ast.Call_Expr) -> bool {
 
 // Return true iff assign is `arr[i] = val` on a narrowable operand.
 @(require_results)
-is_array_mutation_assign :: proc(assign: ^ast.Assignment_Expr) -> bool {
+is_array_mutation_assign :: proc "contextless" (assign: ^ast.Assignment_Expr) -> bool {
 	if assign == nil || assign.op != .Assign {
 		return false
 	}
@@ -863,7 +912,7 @@ is_array_mutation_assign :: proc(assign: ^ast.Assignment_Expr) -> bool {
 }
 
 @(private = "file", require_results)
-_is_narrowing_binary_expr :: proc(e: ^ast.Binary_Expr) -> bool {
+_is_narrowing_binary_expr :: proc "contextless" (e: ^ast.Binary_Expr) -> bool {
 	#partial switch e.op {
 	case .Equality, .Inequality, .Strict_Equality, .Strict_Inequality:
 		left := ast.expr_without_parens(e.left)
@@ -883,7 +932,7 @@ _is_narrowing_binary_expr :: proc(e: ^ast.Binary_Expr) -> bool {
 }
 
 @(private = "file", require_results)
-_is_narrowing_typeof_operands :: proc(e1, e2: ast.Expr) -> bool {
+_is_narrowing_typeof_operands :: proc "contextless" (e1, e2: ast.Expr) -> bool {
 	u, is_u := e1.(^ast.Unary_Expr)
 	if !is_u || u == nil || u.op != .Typeof {
 		return false
@@ -892,7 +941,7 @@ _is_narrowing_typeof_operands :: proc(e1, e2: ast.Expr) -> bool {
 }
 
 @(private = "file", require_results)
-_has_narrowable_argument :: proc(call: ^ast.Call_Expr) -> bool {
+_has_narrowable_argument :: proc "contextless" (call: ^ast.Call_Expr) -> bool {
 	for arg in call.arguments {
 		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			if a != nil && contains_narrowable_reference(a.argument) {
@@ -913,7 +962,7 @@ _has_narrowable_argument :: proc(call: ^ast.Call_Expr) -> bool {
 }
 
 @(private = "file", require_results)
-_contains_narrowable_assign_target :: proc(t: ast.Assign_Target) -> bool {
+_contains_narrowable_assign_target :: proc "contextless" (t: ast.Assign_Target) -> bool {
 	if t == nil {
 		return false
 	}
@@ -933,7 +982,7 @@ _contains_narrowable_assign_target :: proc(t: ast.Assign_Target) -> bool {
 }
 
 @(private = "file", require_results)
-_is_narrowing_chain_elem :: proc(c: ast.Chain_Elem) -> bool {
+_is_narrowing_chain_elem :: proc "contextless" (c: ast.Chain_Elem) -> bool {
 	switch v in c {
 	case ^ast.Call_Expr:
 		return v != nil && (_has_narrowable_argument(v) || contains_narrowable_reference(v.callee))
@@ -950,7 +999,7 @@ _is_narrowing_chain_elem :: proc(c: ast.Chain_Elem) -> bool {
 }
 
 @(private = "file", require_results)
-_contains_narrowable_chain_elem :: proc(c: ast.Chain_Elem) -> bool {
+_contains_narrowable_chain_elem :: proc "contextless" (c: ast.Chain_Elem) -> bool {
 	switch v in c {
 	case ^ast.Call_Expr:
 		return v != nil && contains_narrowable_reference(v.callee)
@@ -1000,7 +1049,7 @@ _is_string_or_numeric_literal :: proc "contextless" (e: ast.Expr) -> bool {
 }
 
 @(private = "file", require_results)
-_is_entity_name_expr :: proc(e: ast.Expr) -> bool {
+_is_entity_name_expr :: proc "contextless" (e: ast.Expr) -> bool {
 	#partial switch v in e {
 	case ^ast.Ident_Ref:
 		return v != nil

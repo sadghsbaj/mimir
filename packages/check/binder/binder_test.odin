@@ -1196,6 +1196,181 @@ test_program_binder_options_huge_pages_and_commit_size :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
+_reference_resolve_name_parents :: proc(
+	pb: ^Program_Binder,
+	file_id: File_Id,
+	node_id: syntax.Node_Id,
+	name: str.Atom,
+	meaning: Check_Symbol_Flags,
+) -> Symbol_Id {
+	if pb == nil || name == str.ATOM_EMPTY || name == str.ATOM_NONE {
+		return SYMBOL_ID_NONE
+	}
+	f := get_file(pb, file_id)
+	if f != nil && node_id != syntax.NODE_ID_NONE && int(node_id) < len(f.parents) {
+		cur := node_id
+		for cur != syntax.NODE_ID_NONE && int(cur) < len(f.parents) {
+			if locals_id := f.node_locals[cur]; locals_id != SYMBOL_TABLE_ID_NONE {
+				if sym_id, ok := symbol_table_pool_get(&pb.tables, locals_id, name); ok {
+					canon := get_canonical_symbol(pb, sym_id)
+					if sym := get_symbol(pb, canon); sym != nil && _ref_matches_meaning(sym, meaning) {
+						return canon
+					}
+				}
+			}
+			if cur_sym_id := f.node_symbol[cur]; cur_sym_id != SYMBOL_ID_NONE {
+				#partial switch _ in f.nodes[cur] {
+				case ^ast.Program, ^ast.Ts_Module_Declaration:
+					canon_cont := get_canonical_symbol(pb, cur_sym_id)
+					if cont := get_symbol(pb, canon_cont); cont != nil && cont.exports != SYMBOL_TABLE_ID_NONE {
+						if sym_id, ok := symbol_table_pool_get(&pb.tables, cont.exports, name); ok {
+							canon := get_canonical_symbol(pb, sym_id)
+							if sym := get_symbol(pb, canon); sym != nil && _ref_matches_meaning(sym, meaning) {
+								return canon
+							}
+						}
+					}
+				}
+			}
+			cur = f.parents[cur]
+		}
+	}
+	if sym_id, ok := symbol_table_pool_get(&pb.tables, pb.globals, name); ok {
+		canon := get_canonical_symbol(pb, sym_id)
+		if sym := get_symbol(pb, canon); sym != nil && _ref_matches_meaning(sym, meaning) {
+			return canon
+		}
+	}
+	return SYMBOL_ID_NONE
+}
+
+@(private = "file")
+_ref_matches_meaning :: proc(sym: ^Check_Symbol, meaning: Check_Symbol_Flags) -> bool {
+	if (sym.flags & meaning) != {} {
+		return true
+	}
+	if .Alias in sym.flags {
+		if sym.is_type_only_alias {
+			return (meaning & Check_Symbol_Flags{.Interface, .Type_Alias, .Type_Parameter, .Type_Literal, .Namespace_Module, .Alias}) != {}
+		}
+		return (meaning & (SYMBOL_VALUE_MASK | SYMBOL_TYPE_MASK | SYMBOL_NAMESPACE_MASK | {.Alias})) != {}
+	}
+	return false
+}
+
+@(test)
+test_resolve_name_compressed_scope_equivalence :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	_ = parse_and_add(t, &pb, &pa, sp.Source_Id(1), "globals.d.ts", `
+		declare const globalVal: number;
+		interface GlobalType { g: string; }
+	`, source.descriptor_dts(.Script))
+
+	src := `
+		export const topExp = 1;
+		const topLocal = 2;
+		type Alias<T> = T extends Array<infer U> ? { [K in keyof U]: U[K] } : never;
+		interface Iface<A> {
+			method<B>(p: A): B;
+			<C>(c: C): A;
+			new <D>(d: D): A;
+		}
+		type FnTy = <E>(x: E) => E;
+		type CtorTy = new <F>(x: F) => F;
+		class Box<T> {
+			static { const sb = 1; }
+			value: T;
+			run<M>(arg: M): T {
+				{
+					// empty intermediate block
+					{
+						const inner = arg;
+						if (inner) {
+							for (let i = 0; i < 1; i++) {
+								for (const k of [1, 2]) {
+									switch (k) {
+										case 1: {
+											try {
+												const tr = k;
+												const fn = (a: number) => a + tr + i + topLocal + topExp + globalVal;
+												fn(1);
+											} catch (err) {
+												const ce = err;
+												void ce;
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				return this.value;
+			}
+		}
+		namespace NS.Sub {
+			export const nsVal = 42;
+			export interface NsType { x: number; }
+			const nsPriv = nsVal;
+			void nsPriv;
+		}
+		export default function (anonParam: number) {
+			const fexpr = function namedExpr(p: number) { return p + anonParam; };
+			return fexpr(1);
+		}
+	`
+	tf := parse_and_add(t, &pb, &pa, sp.Source_Id(2), "complex.ts", src, source.descriptor_ts(.Module))
+	testing.expect(t, program_binder_link(&pb) == nil, "link")
+
+	f := get_file(&pb, tf.id)
+	testing.expect(t, f != nil, "file")
+	names := []string{
+		"globalVal", "GlobalType", "topExp", "topLocal", "Alias", "T", "U", "K",
+		"Iface", "A", "B", "C", "D", "E", "F", "Box", "M", "sb", "inner", "i",
+		"k", "tr", "fn", "err", "ce", "NS", "Sub", "nsVal", "NsType", "nsPriv",
+		"anonParam", "fexpr", "namedExpr", "p", "missing",
+	}
+	meanings := []Check_Symbol_Flags{
+		SYMBOL_ALL_MASK,
+		SYMBOL_VALUE_MASK | {.Alias},
+		SYMBOL_TYPE_MASK | {.Alias},
+		SYMBOL_NAMESPACE_MASK | {.Alias},
+	}
+
+	for nid in 0 ..< len(f.nodes) {
+		if f.nodes[nid] == nil {
+			continue
+		}
+		node_id := syntax.Node_Id(nid)
+		for nm in names {
+			atom, ok := str.interner_lookup(&pb.interner, nm)
+			if !ok {
+				continue
+			}
+			for m in meanings {
+				got := resolve_name(&pb, tf.id, node_id, atom, m)
+				want := _reference_resolve_name_parents(&pb, tf.id, node_id, atom, m)
+				if got != want {
+					log.errorf("resolve_name mismatch at node %d name=%s meaning=%v: got=%d want=%d", nid, nm, m, got, want)
+					testing.fail_now(t)
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
 _join_path :: proc(a, b: string, allocator: mem.Allocator) -> string {
 	buf, _ := make([]u8, len(a) + 1 + len(b), allocator)
 	copy(buf, a)

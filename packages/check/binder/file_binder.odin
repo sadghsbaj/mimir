@@ -1,6 +1,8 @@
 #+vet explicit-allocators
 package binder
 
+import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 import "core:strings"
 import "mimir:arena"
@@ -41,6 +43,8 @@ File_Bind_Result :: struct {
 	node_symbol:          []Symbol_Id,
 	node_flow:            []Flow_Id,
 	node_locals:          []Symbol_Table_Id,
+	node_scope:           []u32,
+	scopes:               []Lexical_Scope,
 
 	// Immutable finalized Control Flow Graph.
 	flow_nodes:           []Flow_Node,
@@ -71,6 +75,9 @@ File_Binder :: struct {
 	node_symbol:        []Symbol_Id,
 	node_flow:          []Flow_Id,
 	node_locals:        []Symbol_Table_Id,
+	node_scope:         []u32,
+	current_scope:      u32,
+	scopes:             [dynamic]Lexical_Scope,
 
 	// Active scope & container state.
 	var_container:      syntax.Node_Id,
@@ -131,9 +138,8 @@ bind_file :: proc(
 	if p_err != nil {
 		return {}, p_err
 	}
-	for i in 0 ..< table_len {
-		parents[i] = syntax.NODE_ID_NONE
-	}
+	#assert(u32(syntax.NODE_ID_NONE) == 0xFFFF_FFFF)
+	mem.set(raw_data(parents), 0xFF, table_len * size_of(syntax.Node_Id))
 	node_symbol, ns_err := arena.alloc_slice(&pb.arena, Symbol_Id, table_len)
 	if ns_err != nil {
 		return {}, ns_err
@@ -145,6 +151,22 @@ bind_file :: proc(
 	node_locals, nl_err := arena.alloc_slice(&pb.arena, Symbol_Table_Id, table_len)
 	if nl_err != nil {
 		return {}, nl_err
+	}
+	node_scope, nsc_err := arena.alloc_slice(&pb.arena, u32, table_len)
+	if nsc_err != nil {
+		return {}, nsc_err
+	}
+
+	if pb.scratch_scopes.allocator.procedure == nil {
+		sc_init, sc_err := make([dynamic]Lexical_Scope, 1, 32, scratch_alloc)
+		if sc_err != nil {
+			return {}, sc_err
+		}
+		sc_init[0] = {}
+		pb.scratch_scopes = sc_init
+	} else {
+		(^runtime.Raw_Dynamic_Array)(&pb.scratch_scopes).len = 1
+		pb.scratch_scopes[0] = {}
 	}
 
 	desc := sf.desc if sf != nil else program.source_desc
@@ -164,11 +186,14 @@ bind_file :: proc(
 		node_symbol         = node_symbol,
 		node_flow           = node_flow,
 		node_locals         = node_locals,
+		node_scope          = node_scope,
+		scopes              = pb.scratch_scopes,
 		var_container       = program.id,
 		block_container     = program.id,
 		in_ambient          = is_dts,
 		conditional_node    = syntax.NODE_ID_NONE,
 	}
+	defer pb.scratch_scopes = b.scopes
 
 	if !pb.has_scratch_fb {
 		init_nodes := clamp(int(program.node_count) / 4, 64, 4096)
@@ -182,7 +207,8 @@ bind_file :: proc(
 	b.fb = pb.scratch_fb
 	defer pb.scratch_fb = b.fb
 
-	// Register Program root node.
+	// Register Program root node & root lexical scope.
+	_ = _push_scope(&b, program.id, true)
 	_record_node(&b, program.id, program, syntax.NODE_ID_NONE)
 	_ensure_locals(&b, program.id)
 
@@ -217,6 +243,10 @@ bind_file :: proc(
 	if fin_err != nil {
 		return {}, fin_err
 	}
+	scopes_out, sc_fin_err := _finalize_scopes(&b)
+	if sc_fin_err != nil {
+		return {}, sc_fin_err
+	}
 	if b.oom {
 		return {}, .Out_Of_Memory
 	}
@@ -232,6 +262,8 @@ bind_file :: proc(
 		node_symbol          = b.node_symbol,
 		node_flow            = b.node_flow,
 		node_locals          = b.node_locals,
+		node_scope           = b.node_scope,
+		scopes               = scopes_out,
 		flow_nodes           = flow_nodes,
 		flow_edges           = flow_edges,
 		reduce_labels        = reduce_labels,
@@ -262,6 +294,106 @@ _lazy_append :: proc(b: ^File_Binder, list: ^[dynamic]$T, elem: T) {
 	}
 }
 
+@(private = "file", cold)
+_push_scope_grow :: #force_no_inline proc "contextless" (b: ^File_Binder, sc: Lexical_Scope) -> u32 {
+	context = runtime.default_context()
+	idx := u32(len(b.scopes))
+	if _, err := append(&b.scopes, sc); err != nil {
+		b.oom = true
+		return b.current_scope
+	}
+	return idx
+}
+
+// Push a scope-capable AST node onto the per-file lexical scope chain and return the previous scope id.
+// `is_module` marks Program / Ts_Module_Declaration nodes whose symbol exports must be checked in `resolve_name`.
+@(private = "file", require_results)
+_push_scope :: #force_inline proc "contextless" (
+	b: ^File_Binder,
+	node_id: syntax.Node_Id,
+	is_module: bool = false,
+) -> u32 {
+	prev := b.current_scope
+	sc := Lexical_Scope{
+		parent      = prev,
+		exports_sym = Symbol_Id(1) if is_module else SYMBOL_ID_NONE,
+		node_id     = node_id,
+	}
+	n := len(b.scopes)
+	idx: u32
+	if intrinsics.likely(n < cap(b.scopes)) {
+		(^runtime.Raw_Dynamic_Array)(&b.scopes).len = n + 1
+		raw_data(b.scopes)[n] = sc
+		idx = u32(n)
+	} else {
+		idx = _push_scope_grow(b, sc)
+	}
+	b.current_scope = idx
+	return prev
+}
+
+// Populate finalized locals/exports_sym on b.scopes, compress empty scopes in O(K) DFS pre-order,
+// and copy the compact scope table into pb.arena.
+@(private = "file", require_results)
+_finalize_scopes :: proc(b: ^File_Binder) -> ([]Lexical_Scope, mem.Allocator_Error) {
+	n := len(b.scopes)
+	if n <= 1 {
+		return nil, nil
+	}
+
+	eff_stack: [256]u32 = ---
+	eff: []u32
+	if n <= len(eff_stack) {
+		eff = eff_stack[:n]
+	} else {
+		eff_alloc, err := arena.alloc_slice(&b.pb.arena, u32, n)
+		if err != nil {
+			return nil, err
+		}
+		eff = eff_alloc
+	}
+	eff[0] = 0
+
+	scopes := raw_data(b.scopes)
+	node_locals := b.node_locals
+	node_symbol := b.node_symbol
+	tables := &b.pb.tables
+
+	for i in 1 ..< n {
+		sc := scopes[i]
+		nid := sc.node_id
+		locals := SYMBOL_TABLE_ID_NONE
+		exp_sym := SYMBOL_ID_NONE
+		if nid != syntax.NODE_ID_NONE && int(nid) < len(node_locals) {
+			locals = node_locals[nid]
+			if locals != SYMBOL_TABLE_ID_NONE {
+				if tbl := symbol_table_pool_table(tables, locals); tbl == nil || len(tbl.entries) == 0 {
+					locals = SYMBOL_TABLE_ID_NONE
+				}
+			}
+			if sc.exports_sym != SYMBOL_ID_NONE {
+				exp_sym = node_symbol[nid]
+			}
+		}
+
+		par_eff := eff[sc.parent]
+		if locals != SYMBOL_TABLE_ID_NONE || exp_sym != SYMBOL_ID_NONE {
+			scopes[i] = Lexical_Scope{
+				parent      = par_eff,
+				locals      = locals,
+				exports_sym = exp_sym,
+				node_id     = nid,
+			}
+			eff[i] = u32(i)
+		} else {
+			eff[i] = par_eff
+			scopes[i] = scopes[par_eff]
+		}
+	}
+
+	return arena.alloc_slice_clone_fast(&b.pb.arena, b.scopes[:n])
+}
+
 @(private = "file")
 _record_node :: #force_inline proc "contextless" (
 	b: ^File_Binder,
@@ -274,6 +406,7 @@ _record_node :: #force_inline proc "contextless" (
 	}
 	b.nodes[id] = node
 	b.parents[id] = parent_id
+	b.node_scope[id] = b.current_scope
 }
 
 @(private = "file")
@@ -294,7 +427,7 @@ _set_node_flow :: #force_inline proc "contextless" (b: ^File_Binder, id: syntax.
 
 @(private = "file")
 _intern_copy :: proc(b: ^File_Binder, s: string) -> str.Atom {
-	atom, err := str.interner_intern_copy(&b.pb.interner, s)
+	atom, err := _pb_intern_copy(b.pb, s)
 	if err != nil {
 		b.oom = true
 		return str.ATOM_EMPTY
@@ -378,8 +511,9 @@ _new_symbol :: proc(
 	flags: Check_Symbol_Flags,
 	parent: Symbol_Id,
 	decl: Node_Ref,
+	is_value_decl: bool = true,
 ) -> Symbol_Id {
-	sym_id, err := _pb_alloc_symbol(b.pb, name, flags, parent, decl)
+	sym_id, err := _pb_alloc_symbol(b.pb, name, flags, parent, decl, is_value_decl)
 	if err != nil {
 		b.oom = true
 		return SYMBOL_ID_NONE
@@ -407,15 +541,10 @@ _declare_in_table :: proc(
 	decl_ref := Node_Ref{file = b.file_id, node = decl_node_id}
 
 	existing_id, found := symbol_table_pool_get(&b.pb.tables, table_id, name)
-	if !found {
-		sym_id := _new_symbol(b, name, flags, parent, decl_ref)
+	if intrinsics.likely(!found) {
+		sym_id := _new_symbol(b, name, flags, parent, decl_ref, is_value_decl)
 		if sym_id != SYMBOL_ID_NONE {
-			if !is_value_decl {
-				if s := get_symbol(b.pb, sym_id); s != nil {
-					s.value_declaration = NODE_REF_NONE
-				}
-			}
-			if set_err := symbol_table_pool_set(&b.pb.tables, table_id, name, sym_id); set_err != nil {
+			if set_err := _symbol_table_pool_insert_new(&b.pb.tables, table_id, name, sym_id); set_err != nil {
 				b.oom = true
 			}
 		}
@@ -512,8 +641,8 @@ _declare_in_scope :: proc(
 	)
 }
 
-@(private = "file")
-_emit_duplicate_ident :: proc(
+@(private = "file", cold)
+_emit_duplicate_ident :: #force_no_inline proc(
 	b: ^File_Binder,
 	name: str.Atom,
 	decl_node_id: syntax.Node_Id,
@@ -569,7 +698,7 @@ _emit_duplicate_ident :: proc(
 }
 
 @(private = "file")
-_detect_external_module :: proc(prog: ^ast.Program, desc: source.Source_Descriptor) -> bool {
+_detect_external_module :: proc "contextless" (prog: ^ast.Program, desc: source.Source_Descriptor) -> bool {
 	if desc.module_kind == .Module {
 		return true
 	}
@@ -606,7 +735,7 @@ _detect_external_module :: proc(prog: ^ast.Program, desc: source.Source_Descript
 }
 
 @(private = "file")
-_stmts_have_export_decls :: proc(stmts: []ast.Stmt) -> bool {
+_stmts_have_export_decls :: proc "contextless" (stmts: []ast.Stmt) -> bool {
 	for stmt in stmts {
 		#partial switch s in stmt {
 		case ^ast.Export_Named_Declaration,
@@ -631,7 +760,7 @@ _should_export_current :: #force_inline proc "contextless" (b: ^File_Binder) -> 
 // =============================================================================
 
 @(private = "file")
-_bind_directive :: proc(b: ^File_Binder, d: ^ast.Directive, parent_id: syntax.Node_Id) {
+_bind_directive :: proc "contextless" (b: ^File_Binder, d: ^ast.Directive, parent_id: syntax.Node_Id) {
 	if d == nil {
 		return
 	}
@@ -738,11 +867,13 @@ _bind_block_stmt :: proc(b: ^File_Binder, s: ^ast.Block_Stmt, parent_id: syntax.
 	if s == nil {
 		return
 	}
-	_record_node(b, s.id, s, parent_id)
 	if !new_scope {
+		_record_node(b, s.id, s, parent_id)
 		_bind_stmt_list(b, s.body, s.id)
 		return
 	}
+	save_scope := _push_scope(b, s.id)
+	_record_node(b, s.id, s, parent_id)
 	save_block := b.block_container
 	save_exp_ctx := b.in_export_context
 	b.block_container = s.id
@@ -750,6 +881,7 @@ _bind_block_stmt :: proc(b: ^File_Binder, s: ^ast.Block_Stmt, parent_id: syntax.
 	_bind_stmt_list(b, s.body, s.id)
 	b.block_container = save_block
 	b.in_export_context = save_exp_ctx
+	b.current_scope = save_scope
 }
 
 @(private = "file")
@@ -763,7 +895,7 @@ _bind_expr_stmt :: proc(b: ^File_Binder, s: ^ast.Expr_Stmt, parent_id: syntax.No
 }
 
 @(private = "file")
-_maybe_bind_call_flow :: proc(b: ^File_Binder, expr: ast.Expr) {
+_maybe_bind_call_flow :: #force_inline proc "contextless" (b: ^File_Binder, expr: ast.Expr) {
 	if call, ok := expr.(^ast.Call_Expr); ok && call != nil {
 		if _, is_super := call.callee.(^ast.Super_Expr); !is_super && is_dotted_callee(call.callee) {
 			b.fb.current_flow = flow_create_call(&b.fb, b.fb.current_flow, call.id)
@@ -795,7 +927,7 @@ _bind_if_stmt :: proc(b: ^File_Binder, s: ^ast.If_Stmt, parent_id: syntax.Node_I
 }
 
 @(private = "file")
-_bind_while_stmt :: proc(b: ^File_Binder, s: ^ast.While_Stmt, parent_id: syntax.Node_Id) {
+_bind_while_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.While_Stmt, parent_id: syntax.Node_Id) {
 	if s == nil {
 		return
 	}
@@ -823,7 +955,7 @@ _bind_while_stmt :: proc(b: ^File_Binder, s: ^ast.While_Stmt, parent_id: syntax.
 }
 
 @(private = "file")
-_bind_do_while_stmt :: proc(b: ^File_Binder, s: ^ast.Do_While_Stmt, parent_id: syntax.Node_Id) {
+_bind_do_while_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.Do_While_Stmt, parent_id: syntax.Node_Id) {
 	if s == nil {
 		return
 	}
@@ -851,10 +983,11 @@ _bind_do_while_stmt :: proc(b: ^File_Binder, s: ^ast.Do_While_Stmt, parent_id: s
 }
 
 @(private = "file")
-_bind_for_stmt :: proc(b: ^File_Binder, s: ^ast.For_Stmt, parent_id: syntax.Node_Id) {
+_bind_for_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.For_Stmt, parent_id: syntax.Node_Id) {
 	if s == nil {
 		return
 	}
+	save_scope := _push_scope(b, s.id)
 	_record_node(b, s.id, s, parent_id)
 	save_block := b.block_container
 	save_exp_ctx := b.in_export_context
@@ -863,6 +996,7 @@ _bind_for_stmt :: proc(b: ^File_Binder, s: ^ast.For_Stmt, parent_id: syntax.Node
 	defer {
 		b.block_container = save_block
 		b.in_export_context = save_exp_ctx
+		b.current_scope = save_scope
 	}
 
 	switch init in s.init {
@@ -906,25 +1040,29 @@ _bind_for_stmt :: proc(b: ^File_Binder, s: ^ast.For_Stmt, parent_id: syntax.Node
 }
 
 @(private = "file")
-_bind_for_in_stmt :: proc(b: ^File_Binder, s: ^ast.For_In_Stmt, parent_id: syntax.Node_Id) {
+_bind_for_in_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.For_In_Stmt, parent_id: syntax.Node_Id) {
 	if s == nil {
 		return
 	}
+	save_scope := _push_scope(b, s.id)
 	_record_node(b, s.id, s, parent_id)
 	_bind_for_in_or_of_common(b, s.id, s.left, s.right, s.body)
+	b.current_scope = save_scope
 }
 
 @(private = "file")
-_bind_for_of_stmt :: proc(b: ^File_Binder, s: ^ast.For_Of_Stmt, parent_id: syntax.Node_Id) {
+_bind_for_of_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.For_Of_Stmt, parent_id: syntax.Node_Id) {
 	if s == nil {
 		return
 	}
+	save_scope := _push_scope(b, s.id)
 	_record_node(b, s.id, s, parent_id)
 	_bind_for_in_or_of_common(b, s.id, s.left, s.right, s.body)
+	b.current_scope = save_scope
 }
 
 @(private = "file")
-_bind_for_in_or_of_common :: proc(
+_bind_for_in_or_of_common :: #force_no_inline proc(
 	b: ^File_Binder,
 	stmt_id: syntax.Node_Id,
 	left: ast.For_Left,
@@ -1000,7 +1138,7 @@ _bind_throw_stmt :: proc(b: ^File_Binder, s: ^ast.Throw_Stmt, parent_id: syntax.
 }
 
 @(private = "file")
-_bind_break_stmt :: proc(b: ^File_Binder, s: ^ast.Break_Stmt, parent_id: syntax.Node_Id) {
+_bind_break_stmt :: proc "contextless" (b: ^File_Binder, s: ^ast.Break_Stmt, parent_id: syntax.Node_Id) {
 	if s == nil {
 		return
 	}
@@ -1024,7 +1162,7 @@ _bind_break_stmt :: proc(b: ^File_Binder, s: ^ast.Break_Stmt, parent_id: syntax.
 }
 
 @(private = "file")
-_bind_continue_stmt :: proc(b: ^File_Binder, s: ^ast.Continue_Stmt, parent_id: syntax.Node_Id) {
+_bind_continue_stmt :: proc "contextless" (b: ^File_Binder, s: ^ast.Continue_Stmt, parent_id: syntax.Node_Id) {
 	if s == nil {
 		return
 	}
@@ -1048,20 +1186,22 @@ _bind_continue_stmt :: proc(b: ^File_Binder, s: ^ast.Continue_Stmt, parent_id: s
 }
 
 @(private = "file")
-_bind_with_stmt :: proc(b: ^File_Binder, s: ^ast.With_Stmt, parent_id: syntax.Node_Id) {
+_bind_with_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.With_Stmt, parent_id: syntax.Node_Id) {
 	if s == nil {
 		return
 	}
+	save_scope := _push_scope(b, s.id)
 	_record_node(b, s.id, s, parent_id)
 	_bind_expr(b, s.object, s.id)
 	save_block := b.block_container
 	b.block_container = s.id
 	_bind_stmt(b, s.body, s.id)
 	b.block_container = save_block
+	b.current_scope = save_scope
 }
 
 @(private = "file")
-_bind_labeled_stmt :: proc(b: ^File_Binder, s: ^ast.Labeled_Stmt, parent_id: syntax.Node_Id) {
+_bind_labeled_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.Labeled_Stmt, parent_id: syntax.Node_Id) {
 	if s == nil {
 		return
 	}
@@ -1080,10 +1220,11 @@ _bind_labeled_stmt :: proc(b: ^File_Binder, s: ^ast.Labeled_Stmt, parent_id: syn
 }
 
 @(private = "file")
-_bind_switch_stmt :: proc(b: ^File_Binder, s: ^ast.Switch_Stmt, parent_id: syntax.Node_Id) {
+_bind_switch_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.Switch_Stmt, parent_id: syntax.Node_Id) {
 	if s == nil {
 		return
 	}
+	save_scope := _push_scope(b, s.id)
 	_record_node(b, s.id, s, parent_id)
 	save_block := b.block_container
 	save_exp_ctx := b.in_export_context
@@ -1092,6 +1233,7 @@ _bind_switch_stmt :: proc(b: ^File_Binder, s: ^ast.Switch_Stmt, parent_id: synta
 	defer {
 		b.block_container = save_block
 		b.in_export_context = save_exp_ctx
+		b.current_scope = save_scope
 	}
 
 	post_switch := flow_create_branch_label(&b.fb)
@@ -1169,7 +1311,7 @@ _bind_switch_stmt :: proc(b: ^File_Binder, s: ^ast.Switch_Stmt, parent_id: synta
 }
 
 @(private = "file")
-_bind_try_stmt :: proc(b: ^File_Binder, s: ^ast.Try_Stmt, parent_id: syntax.Node_Id) {
+_bind_try_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.Try_Stmt, parent_id: syntax.Node_Id) {
 	if s == nil {
 		return
 	}
@@ -1234,10 +1376,11 @@ _bind_try_stmt :: proc(b: ^File_Binder, s: ^ast.Try_Stmt, parent_id: syntax.Node
 }
 
 @(private = "file")
-_bind_catch_clause :: proc(b: ^File_Binder, c: ^ast.Catch_Clause, parent_id: syntax.Node_Id) {
+_bind_catch_clause :: #force_no_inline proc(b: ^File_Binder, c: ^ast.Catch_Clause, parent_id: syntax.Node_Id) {
 	if c == nil {
 		return
 	}
+	save_scope := _push_scope(b, c.id)
 	_record_node(b, c.id, c, parent_id)
 	save_block := b.block_container
 	save_exp_ctx := b.in_export_context
@@ -1246,6 +1389,7 @@ _bind_catch_clause :: proc(b: ^File_Binder, c: ^ast.Catch_Clause, parent_id: syn
 	defer {
 		b.block_container = save_block
 		b.in_export_context = save_exp_ctx
+		b.current_scope = save_scope
 	}
 
 	if c.param != nil {
@@ -1325,7 +1469,7 @@ _bind_var_decl :: proc(b: ^File_Binder, d: ^ast.Variable_Declaration, parent_id:
 }
 
 @(private = "file")
-_bind_initialized_var_flow :: proc(b: ^File_Binder, decl: ^ast.Variable_Declarator) {
+_bind_initialized_var_flow :: proc "contextless" (b: ^File_Binder, decl: ^ast.Variable_Declarator) {
 	if _, is_ident := decl.binding.(^ast.Binding_Ident); is_ident {
 		b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, decl.id)
 		return
@@ -1334,7 +1478,7 @@ _bind_initialized_var_flow :: proc(b: ^File_Binder, decl: ^ast.Variable_Declarat
 }
 
 @(private = "file")
-_bind_pattern_assignment_flow :: proc(b: ^File_Binder, pat: ast.Binding_Pattern) {
+_bind_pattern_assignment_flow :: proc "contextless" (b: ^File_Binder, pat: ast.Binding_Pattern) {
 	if pat == nil {
 		return
 	}
@@ -1450,6 +1594,7 @@ _bind_function_decl :: proc(b: ^File_Binder, fn: ^ast.Function_Node, parent_id: 
 	if fn == nil {
 		return
 	}
+	save_scope := _push_scope(b, fn.id)
 	_record_node(b, fn.id, fn, parent_id)
 	is_exported := _should_export_current(b)
 	b.export_next_decl = false
@@ -1480,13 +1625,15 @@ _bind_function_decl :: proc(b: ^File_Binder, fn: ^ast.Function_Node, parent_id: 
 	}
 
 	_bind_function_inner(b, fn, false)
+	b.current_scope = save_scope
 }
 
 @(private = "file")
-_bind_function_expr :: proc(b: ^File_Binder, fn: ^ast.Function_Node, parent_id: syntax.Node_Id) {
+_bind_function_expr :: #force_no_inline proc(b: ^File_Binder, fn: ^ast.Function_Node, parent_id: syntax.Node_Id) {
 	if fn == nil {
 		return
 	}
+	save_scope := _push_scope(b, fn.id)
 	_record_node(b, fn.id, fn, parent_id)
 	if fn.name != nil {
 		_record_node(b, fn.name.id, fn.name, fn.id)
@@ -1497,6 +1644,7 @@ _bind_function_expr :: proc(b: ^File_Binder, fn: ^ast.Function_Node, parent_id: 
 		_set_node_symbol(b, fn.name.id, sym_id)
 	}
 	_bind_function_inner(b, fn, true)
+	b.current_scope = save_scope
 }
 
 @(private = "file")
@@ -1541,7 +1689,9 @@ _bind_function_inner :: proc(b: ^File_Binder, fn: ^ast.Function_Node, is_closure
 		_bind_stmt_list(b, fn.body.statements, fn.body.id)
 	}
 
-	resize(&b.fb.active_labels, save_labels_len)
+	if len(b.fb.active_labels) != save_labels_len {
+		(^runtime.Raw_Dynamic_Array)(&b.fb.active_labels).len = save_labels_len
+	}
 	b.fb.current_flow = save_flow
 	b.fb.break_target = save_break
 	b.fb.continue_target = save_cont
@@ -1555,10 +1705,11 @@ _bind_function_inner :: proc(b: ^File_Binder, fn: ^ast.Function_Node, is_closure
 }
 
 @(private = "file")
-_bind_arrow_function :: proc(b: ^File_Binder, fn: ^ast.Arrow_Function_Expr, parent_id: syntax.Node_Id) {
+_bind_arrow_function :: #force_no_inline proc(b: ^File_Binder, fn: ^ast.Arrow_Function_Expr, parent_id: syntax.Node_Id) {
 	if fn == nil {
 		return
 	}
+	save_scope := _push_scope(b, fn.id)
 	_record_node(b, fn.id, fn, parent_id)
 
 	save_var := b.var_container
@@ -1600,7 +1751,9 @@ _bind_arrow_function :: proc(b: ^File_Binder, fn: ^ast.Arrow_Function_Expr, pare
 		_bind_expr(b, body, fn.id)
 	}
 
-	resize(&b.fb.active_labels, save_labels_len)
+	if len(b.fb.active_labels) != save_labels_len {
+		(^runtime.Raw_Dynamic_Array)(&b.fb.active_labels).len = save_labels_len
+	}
 	b.fb.current_flow = save_flow
 	b.fb.break_target = save_break
 	b.fb.continue_target = save_cont
@@ -1610,6 +1763,7 @@ _bind_arrow_function :: proc(b: ^File_Binder, fn: ^ast.Arrow_Function_Expr, pare
 	b.block_container = save_block
 	b.container_sym = save_cont_sym
 	b.in_export_context = save_exp_ctx
+	b.current_scope = save_scope
 }
 
 @(private = "file")
@@ -1697,10 +1851,12 @@ _bind_formal_params :: proc(
 }
 
 @(private = "file")
-_bind_class :: proc(b: ^File_Binder, cls: ^ast.Class_Node, parent_id: syntax.Node_Id, is_decl: bool) {
+_bind_class :: #force_no_inline proc(b: ^File_Binder, cls: ^ast.Class_Node, parent_id: syntax.Node_Id, is_decl: bool) {
 	if cls == nil {
 		return
 	}
+	save_scope := _push_scope(b, cls.id)
+	defer b.current_scope = save_scope
 	_record_node(b, cls.id, cls, parent_id)
 	is_exported := is_decl && _should_export_current(b)
 	if is_decl {
@@ -1782,6 +1938,7 @@ _bind_class_element :: proc(b: ^File_Binder, elem: ast.Class_Element, parent_id:
 		if el == nil {
 			return
 		}
+		save_scope := _push_scope(b, el.id)
 		_record_node(b, el.id, el, parent_id)
 		save_var := b.var_container
 		save_block := b.block_container
@@ -1811,6 +1968,7 @@ _bind_class_element :: proc(b: ^File_Binder, elem: ast.Class_Element, parent_id:
 		b.var_container = save_var
 		b.block_container = save_block
 		b.container_sym = save_cont_sym
+		b.current_scope = save_scope
 
 	case ^ast.Method_Definition:
 		if el == nil {
@@ -1849,11 +2007,13 @@ _bind_class_element :: proc(b: ^File_Binder, elem: ast.Class_Element, parent_id:
 		}
 
 		if el.value != nil {
+			save_val_scope := _push_scope(b, el.value.id)
 			_record_node(b, el.value.id, el.value, el.id)
 			save_ctor := b.in_constructor
 			b.in_constructor = el.kind == .Constructor
 			_bind_function_inner(b, el.value, false)
 			b.in_constructor = save_ctor
+			b.current_scope = save_val_scope
 		}
 
 	case ^ast.Property_Definition:
@@ -1922,7 +2082,7 @@ _bind_decorator :: proc(b: ^File_Binder, dec: ^ast.Decorator, parent_id: syntax.
 }
 
 @(private = "file")
-_bind_enum_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Enum_Declaration, parent_id: syntax.Node_Id) {
+_bind_enum_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_Enum_Declaration, parent_id: syntax.Node_Id) {
 	if decl == nil {
 		return
 	}
@@ -1995,6 +2155,8 @@ _bind_type_alias_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Type_Alias_Declarat
 	if decl == nil {
 		return
 	}
+	save_scope := _push_scope(b, decl.id)
+	defer b.current_scope = save_scope
 	_record_node(b, decl.id, decl, parent_id)
 	is_exported := _should_export_current(b)
 	b.export_next_decl = false
@@ -2020,6 +2182,8 @@ _bind_interface_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Interface_Declaratio
 	if decl == nil {
 		return
 	}
+	save_scope := _push_scope(b, decl.id)
+	defer b.current_scope = save_scope
 	_record_node(b, decl.id, decl, parent_id)
 	is_exported := _should_export_current(b)
 	b.export_next_decl = false
@@ -2058,10 +2222,12 @@ _bind_interface_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Interface_Declaratio
 }
 
 @(private = "file")
-_bind_module_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Module_Declaration, parent_id: syntax.Node_Id) {
+_bind_module_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_Module_Declaration, parent_id: syntax.Node_Id) {
 	if decl == nil {
 		return
 	}
+	save_scope := _push_scope(b, decl.id, true)
+	defer b.current_scope = save_scope
 	_record_node(b, decl.id, decl, parent_id)
 	is_exported := _should_export_current(b)
 	b.export_next_decl = false
@@ -2241,7 +2407,7 @@ _bind_module_decl_body :: proc(b: ^File_Binder, body: ast.Ts_Module_Decl_Body, p
 }
 
 @(private = "file")
-_is_namespace_instantiated :: proc(decl: ^ast.Ts_Module_Declaration) -> bool {
+_is_namespace_instantiated :: proc "contextless" (decl: ^ast.Ts_Module_Declaration) -> bool {
 	if decl == nil || decl.body == nil {
 		return false
 	}
@@ -2262,7 +2428,7 @@ _is_namespace_instantiated :: proc(decl: ^ast.Ts_Module_Declaration) -> bool {
 }
 
 @(private = "file")
-_stmt_instantiates_namespace :: proc(stmt: ast.Stmt) -> bool {
+_stmt_instantiates_namespace :: proc "contextless" (stmt: ast.Stmt) -> bool {
 	if stmt == nil {
 		return false
 	}
@@ -2373,7 +2539,7 @@ _bind_import_decl :: proc(b: ^File_Binder, decl: ^ast.Import_Declaration, parent
 }
 
 @(private = "file")
-_bind_import_equals_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Import_Equals_Declaration, parent_id: syntax.Node_Id) {
+_bind_import_equals_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_Import_Equals_Declaration, parent_id: syntax.Node_Id) {
 	if decl == nil {
 		return
 	}
@@ -2432,7 +2598,7 @@ _bind_export_decl :: proc(b: ^File_Binder, decl: ^ast.Export_Declaration, parent
 }
 
 @(private = "file")
-_bind_export_named_decl :: proc(b: ^File_Binder, decl: ^ast.Export_Named_Declaration, parent_id: syntax.Node_Id) {
+_bind_export_named_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Export_Named_Declaration, parent_id: syntax.Node_Id) {
 	if decl == nil {
 		return
 	}
@@ -2465,7 +2631,7 @@ _bind_export_named_decl :: proc(b: ^File_Binder, decl: ^ast.Export_Named_Declara
 }
 
 @(private = "file")
-_bind_export_from_decl :: proc(b: ^File_Binder, decl: ^ast.Export_From_Declaration, parent_id: syntax.Node_Id) {
+_bind_export_from_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Export_From_Declaration, parent_id: syntax.Node_Id) {
 	if decl == nil {
 		return
 	}
@@ -2506,7 +2672,7 @@ _bind_export_from_decl :: proc(b: ^File_Binder, decl: ^ast.Export_From_Declarati
 }
 
 @(private = "file")
-_bind_export_default_decl :: proc(b: ^File_Binder, decl: ^ast.Export_Default_Declaration, parent_id: syntax.Node_Id) {
+_bind_export_default_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Export_Default_Declaration, parent_id: syntax.Node_Id) {
 	if decl == nil {
 		return
 	}
@@ -2526,6 +2692,7 @@ _bind_export_default_decl :: proc(b: ^File_Binder, decl: ^ast.Export_Default_Dec
 				_ = symbol_table_pool_set(&b.pb.tables, exp_tbl, str.ATOM_DEFAULT, local_sym)
 			}
 		} else {
+			save_fn_scope := _push_scope(b, d.id)
 			_record_node(b, d.id, d, decl.id)
 			if exp_tbl != SYMBOL_TABLE_ID_NONE {
 				sym_id := _declare_in_table(b, exp_tbl, b.container_sym, str.ATOM_DEFAULT, {.Function}, SYMBOL_EXCLUDES_FUNCTION, d.id)
@@ -2533,6 +2700,7 @@ _bind_export_default_decl :: proc(b: ^File_Binder, decl: ^ast.Export_Default_Dec
 				_set_node_symbol(b, decl.id, sym_id)
 			}
 			_bind_function_inner(b, d, false)
+			b.current_scope = save_fn_scope
 		}
 
 	case ^ast.Class_Node:
@@ -2587,7 +2755,7 @@ _bind_export_default_decl :: proc(b: ^File_Binder, decl: ^ast.Export_Default_Dec
 }
 
 @(private = "file")
-_bind_export_all_decl :: proc(b: ^File_Binder, decl: ^ast.Export_All_Declaration, parent_id: syntax.Node_Id) {
+_bind_export_all_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Export_All_Declaration, parent_id: syntax.Node_Id) {
 	if decl == nil {
 		return
 	}
@@ -2628,7 +2796,7 @@ _bind_export_all_decl :: proc(b: ^File_Binder, decl: ^ast.Export_All_Declaration
 }
 
 @(private = "file")
-_bind_export_assignment :: proc(b: ^File_Binder, decl: ^ast.Ts_Export_Assignment, parent_id: syntax.Node_Id) {
+_bind_export_assignment :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_Export_Assignment, parent_id: syntax.Node_Id) {
 	if decl == nil {
 		return
 	}
@@ -2663,7 +2831,7 @@ _bind_export_assignment :: proc(b: ^File_Binder, decl: ^ast.Ts_Export_Assignment
 }
 
 @(private = "file")
-_bind_namespace_export_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Namespace_Export_Declaration, parent_id: syntax.Node_Id) {
+_bind_namespace_export_decl :: #force_no_inline proc "contextless" (b: ^File_Binder, decl: ^ast.Ts_Namespace_Export_Declaration, parent_id: syntax.Node_Id) {
 	if decl == nil {
 		return
 	}
@@ -2674,7 +2842,7 @@ _bind_namespace_export_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Namespace_Exp
 }
 
 @(private = "file")
-_bind_with_clause :: proc(b: ^File_Binder, wc: ^ast.With_Clause, parent_id: syntax.Node_Id) {
+_bind_with_clause :: proc "contextless" (b: ^File_Binder, wc: ^ast.With_Clause, parent_id: syntax.Node_Id) {
 	if wc == nil {
 		return
 	}
@@ -2802,7 +2970,7 @@ _bind_logical_expr_branches :: proc(
 }
 
 @(private = "file")
-_bind_logical_assign_branches :: proc(
+_bind_logical_assign_branches :: #force_no_inline proc(
 	b: ^File_Binder,
 	e: ^ast.Assignment_Expr,
 	true_target: Flow_Id,
@@ -2833,7 +3001,7 @@ _bind_logical_assign_branches :: proc(
 // =============================================================================
 
 @(private = "file")
-_bind_jsx_element :: proc(b: ^File_Binder, e: ^ast.Jsx_Element, parent_id: syntax.Node_Id) {
+_bind_jsx_element :: #force_no_inline proc(b: ^File_Binder, e: ^ast.Jsx_Element, parent_id: syntax.Node_Id) {
 	if e == nil {
 		return
 	}
@@ -2876,7 +3044,7 @@ _bind_jsx_element :: proc(b: ^File_Binder, e: ^ast.Jsx_Element, parent_id: synta
 }
 
 @(private = "file")
-_bind_jsx_fragment :: proc(b: ^File_Binder, f: ^ast.Jsx_Fragment, parent_id: syntax.Node_Id) {
+_bind_jsx_fragment :: #force_no_inline proc(b: ^File_Binder, f: ^ast.Jsx_Fragment, parent_id: syntax.Node_Id) {
 	if f == nil {
 		return
 	}
@@ -2888,7 +3056,7 @@ _bind_jsx_fragment :: proc(b: ^File_Binder, f: ^ast.Jsx_Fragment, parent_id: syn
 }
 
 @(private = "file")
-_bind_jsx_element_name :: proc(b: ^File_Binder, name: ast.Jsx_Element_Name, parent_id: syntax.Node_Id) {
+_bind_jsx_element_name :: proc "contextless" (b: ^File_Binder, name: ast.Jsx_Element_Name, parent_id: syntax.Node_Id) {
 	switch n in name {
 	case ast.Jsx_Identifier:
 	case ^ast.Ident_Ref:
@@ -2909,7 +3077,7 @@ _bind_jsx_element_name :: proc(b: ^File_Binder, name: ast.Jsx_Element_Name, pare
 }
 
 @(private = "file")
-_bind_jsx_namespaced_name :: proc(b: ^File_Binder, ns: ^ast.Jsx_Namespaced_Name, parent_id: syntax.Node_Id) {
+_bind_jsx_namespaced_name :: proc "contextless" (b: ^File_Binder, ns: ^ast.Jsx_Namespaced_Name, parent_id: syntax.Node_Id) {
 	if ns == nil {
 		return
 	}
@@ -2917,7 +3085,7 @@ _bind_jsx_namespaced_name :: proc(b: ^File_Binder, ns: ^ast.Jsx_Namespaced_Name,
 }
 
 @(private = "file")
-_bind_jsx_member_expression :: proc(b: ^File_Binder, mem: ^ast.Jsx_Member_Expression, parent_id: syntax.Node_Id) {
+_bind_jsx_member_expression :: proc "contextless" (b: ^File_Binder, mem: ^ast.Jsx_Member_Expression, parent_id: syntax.Node_Id) {
 	if mem == nil {
 		return
 	}
@@ -3462,7 +3630,7 @@ _bind_simple_assign_target :: proc(b: ^File_Binder, target: ast.Simple_Assign_Ta
 }
 
 @(private = "file")
-_bind_assign_target_flow :: proc(b: ^File_Binder, target: ast.Assign_Target) {
+_bind_assign_target_flow :: proc "contextless" (b: ^File_Binder, target: ast.Assign_Target) {
 	if target == nil {
 		return
 	}
@@ -3638,6 +3806,7 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 		if s == nil {
 			return
 		}
+		save_scope := _push_scope(b, s.id)
 		_record_node(b, s.id, s, parent_id)
 		_bind_property_key(b, s.key, s.id, s.computed)
 		if owner_sym != SYMBOL_ID_NONE {
@@ -3667,25 +3836,30 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 		_bind_this_param(b, s.this_param, s.id)
 		_bind_formal_params(b, s.params, s.id, s.id, false)
 		_bind_type_annotation(b, s.return_type, s.id)
+		b.current_scope = save_scope
 
 	case ^ast.Ts_Call_Signature_Declaration:
 		if s == nil {
 			return
 		}
+		save_scope := _push_scope(b, s.id)
 		_record_node(b, s.id, s, parent_id)
 		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
 		_bind_this_param(b, s.this_param, s.id)
 		_bind_formal_params(b, s.params, s.id, s.id, false)
 		_bind_type_annotation(b, s.return_type, s.id)
+		b.current_scope = save_scope
 
 	case ^ast.Ts_Construct_Signature_Declaration:
 		if s == nil {
 			return
 		}
+		save_scope := _push_scope(b, s.id)
 		_record_node(b, s.id, s, parent_id)
 		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
 		_bind_formal_params(b, s.params, s.id, s.id, false)
 		_bind_type_annotation(b, s.return_type, s.id)
+		b.current_scope = save_scope
 
 	case ^ast.Ts_Index_Signature:
 		_bind_ts_index_signature(b, s, parent_id)
@@ -3754,6 +3928,7 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 		}
 	case ^ast.Ts_Conditional_Type:
 		if t != nil {
+			save_scope := _push_scope(b, t.id)
 			_record_node(b, t.id, t, parent_id)
 			_bind_ts_type(b, t.check_type, t.id)
 			save_cond := b.conditional_node
@@ -3762,21 +3937,26 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 			b.conditional_node = save_cond
 			_bind_ts_type(b, t.true_type, t.id)
 			_bind_ts_type(b, t.false_type, t.id)
+			b.current_scope = save_scope
 		}
 	case ^ast.Ts_Constructor_Type:
 		if t != nil {
+			save_scope := _push_scope(b, t.id)
 			_record_node(b, t.id, t, parent_id)
 			_bind_type_param_decl(b, t.type_parameters, t.id, t.id)
 			_bind_formal_params(b, t.params, t.id, t.id, false)
 			_bind_type_annotation(b, t.return_type, t.id)
+			b.current_scope = save_scope
 		}
 	case ^ast.Ts_Function_Type:
 		if t != nil {
+			save_scope := _push_scope(b, t.id)
 			_record_node(b, t.id, t, parent_id)
 			_bind_type_param_decl(b, t.type_parameters, t.id, t.id)
 			_bind_this_param(b, t.this_param, t.id)
 			_bind_formal_params(b, t.params, t.id, t.id, false)
 			_bind_type_annotation(b, t.return_type, t.id)
+			b.current_scope = save_scope
 		}
 	case ^ast.Ts_Import_Type:
 		if t != nil {
@@ -3843,6 +4023,7 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 		}
 	case ^ast.Ts_Mapped_Type:
 		if t != nil {
+			save_scope := _push_scope(b, t.id)
 			_record_node(b, t.id, t, parent_id)
 			if t.type_parameter != nil {
 				tp := t.type_parameter
@@ -3860,6 +4041,7 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 			}
 			_bind_ts_type(b, t.name_type, t.id)
 			_bind_ts_type(b, t.type_annotation, t.id)
+			b.current_scope = save_scope
 		}
 	case ^ast.Ts_Named_Tuple_Member:
 		if t != nil {
@@ -3894,10 +4076,7 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 	case ^ast.Ts_Type_Literal:
 		if t != nil {
 			_record_node(b, t.id, t, parent_id)
-			tl_sym := _new_symbol(b, str.ATOM_EMPTY, {.Type_Literal}, SYMBOL_ID_NONE, Node_Ref{file = b.file_id, node = t.id})
-			if sym := get_symbol(b.pb, tl_sym); sym != nil {
-				sym.value_declaration = NODE_REF_NONE
-			}
+			tl_sym := _new_symbol(b, str.ATOM_EMPTY, {.Type_Literal}, SYMBOL_ID_NONE, Node_Ref{file = b.file_id, node = t.id}, false)
 			_set_node_symbol(b, t.id, tl_sym)
 			for m in t.members {
 				_bind_ts_signature(b, m, t.id, tl_sym)
@@ -3995,7 +4174,7 @@ _bind_ts_tuple_elem :: proc(b: ^File_Binder, elem: ast.Ts_Tuple_Elem, parent_id:
 }
 
 @(private = "file")
-_bind_ts_type_name :: proc(b: ^File_Binder, tn: ast.Ts_Type_Name, parent_id: syntax.Node_Id) {
+_bind_ts_type_name :: proc "contextless" (b: ^File_Binder, tn: ast.Ts_Type_Name, parent_id: syntax.Node_Id) {
 	switch n in tn {
 	case ^ast.Ident_Ref:
 		if n != nil {
@@ -4017,7 +4196,7 @@ _bind_ts_type_name :: proc(b: ^File_Binder, tn: ast.Ts_Type_Name, parent_id: syn
 }
 
 @(private = "file")
-_bind_ts_qualified_name :: proc(b: ^File_Binder, qn: ^ast.Ts_Qualified_Name, parent_id: syntax.Node_Id) {
+_bind_ts_qualified_name :: proc "contextless" (b: ^File_Binder, qn: ^ast.Ts_Qualified_Name, parent_id: syntax.Node_Id) {
 	if qn == nil {
 		return
 	}
@@ -4032,7 +4211,7 @@ _bind_ts_qualified_name :: proc(b: ^File_Binder, qn: ^ast.Ts_Qualified_Name, par
 }
 
 @(private = "file")
-_bind_import_type_qualifier :: proc(b: ^File_Binder, q: ast.Ts_Import_Type_Qualifier, parent_id: syntax.Node_Id) {
+_bind_import_type_qualifier :: proc "contextless" (b: ^File_Binder, q: ast.Ts_Import_Type_Qualifier, parent_id: syntax.Node_Id) {
 	switch v in q {
 	case ^ast.Ident_Name:
 		if v != nil {

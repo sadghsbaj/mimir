@@ -2,6 +2,7 @@
 package binder
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 import "mimir:arena"
 import "mimir:ast"
@@ -159,6 +160,7 @@ Program_Binder :: struct {
 	ambient_modules: Symbol_Table_Id, // interned specifier str.Atom -> Symbol_Id
 	module_edges:    Module_Edge_Map,
 	scratch_fb:      Flow_Builder,
+	scratch_scopes:  [dynamic]Lexical_Scope,
 	has_scratch_fb:  bool,
 	diags:           ^diag.Diag_Bag,
 	linked:          bool,
@@ -186,19 +188,21 @@ program_binder_init :: proc(
 		return .Out_Of_Memory
 	}
 
-	if i_err := str.interner_init(&pb.interner, {}, allocator); i_err != nil {
+	a_alloc := arena.allocator(&pb.arena)
+	intern_cap: u32 = 4096 if reserve_size >= 8 * mem.Megabyte else (1024 if reserve_size >= 256 * mem.Kilobyte else 64)
+	if i_err := str.interner_init(&pb.interner, str.Interner_Options{initial_cap = intern_cap}, allocator); i_err != nil {
 		arena.destroy(&pb.arena)
 		pb^ = {}
 		return i_err
 	}
 
-	a_alloc := arena.allocator(&pb.arena)
 	if t_err := symbol_table_pool_init(&pb.tables, a_alloc, 128); t_err != nil {
 		str.interner_destroy(&pb.interner)
 		arena.destroy(&pb.arena)
 		pb^ = {}
 		return t_err
 	}
+	pb.tables.arena_ptr = &pb.arena
 
 	syms, s_err := make([dynamic]Check_Symbol, 1, 256, a_alloc)
 	if s_err != nil {
@@ -254,9 +258,30 @@ program_binder_destroy :: proc(pb: ^Program_Binder) {
 	if pb.has_scratch_fb {
 		flow_builder_destroy(&pb.scratch_fb)
 	}
+	if pb.scratch_scopes.allocator.procedure != nil {
+		delete(pb.scratch_scopes)
+	}
+	// Destroy interner before pb.arena since arena-copied string slices live in pb.arena.
 	str.interner_destroy(&pb.interner)
 	arena.destroy(&pb.arena)
 	pb^ = {}
+}
+
+// Intern `s`, copying bytes into `pb.arena` ONLY on a miss and registering via `interner_intern_slice`.
+// Avoids per-string heap malloc/free and `interner_intern_copy`'s exact-capacity `owned_copies` realloc churn.
+@(private = "package", require_results)
+_pb_intern_copy :: proc(pb: ^Program_Binder, s: string) -> (str.Atom, mem.Allocator_Error) {
+	if len(s) == 0 {
+		return str.ATOM_EMPTY, nil
+	}
+	if atom, ok := str.interner_lookup(&pb.interner, s); ok {
+		return atom, nil
+	}
+	cloned, a_err := arena.alloc_string(&pb.arena, s)
+	if a_err != nil {
+		return str.ATOM_EMPTY, a_err
+	}
+	return str.interner_intern_slice(&pb.interner, cloned)
 }
 
 // Pre-reserve binder backing pools using bounded heuristics derived from expected program size.
@@ -320,26 +345,49 @@ _pb_alloc_symbol :: proc(
 	flags: Check_Symbol_Flags,
 	parent: Symbol_Id,
 	decl: Node_Ref,
+	is_value_decl: bool = true,
 ) -> (Symbol_Id, mem.Allocator_Error) {
 	a_alloc := arena.allocator(&pb.arena)
-	decls, d_err := make([dynamic]Node_Ref, 0, 1, a_alloc)
-	if d_err != nil {
-		return SYMBOL_ID_NONE, d_err
-	}
+
+	decls: [dynamic]Node_Ref
+	raw_decls := (^runtime.Raw_Dynamic_Array)(&decls)
+	raw_decls.allocator = a_alloc
 	if decl != NODE_REF_NONE {
-		_, app_err := append(&decls, decl)
-		if app_err != nil {
-			return SYMBOL_ID_NONE, app_err
+		decl_ptr, d_err := arena.alloc_uninit(&pb.arena, Node_Ref)
+		if d_err != nil {
+			return SYMBOL_ID_NONE, d_err
 		}
+		decl_ptr^ = decl
+		raw_decls.data = decl_ptr
+		raw_decls.len = 1
+		raw_decls.cap = 1
 	}
 
-	id := Symbol_Id(len(pb.symbols))
+	val_decl := decl if is_value_decl else NODE_REF_NONE
+	n := len(pb.symbols)
+	id := Symbol_Id(n)
+	if intrinsics.likely(n < cap(pb.symbols)) {
+		(^runtime.Raw_Dynamic_Array)(&pb.symbols).len = n + 1
+		s := &raw_data(pb.symbols)[n]
+		s^ = Check_Symbol{
+			id                = id,
+			name              = name,
+			flags             = flags,
+			parent            = parent,
+			value_declaration = val_decl,
+			declarations      = decls,
+			alias_file        = FILE_ID_NONE,
+			alias_export_name = str.ATOM_NONE,
+		}
+		return id, nil
+	}
+
 	_, err := append(&pb.symbols, Check_Symbol{
 		id                = id,
 		name              = name,
 		flags             = flags,
 		parent            = parent,
-		value_declaration = decl,
+		value_declaration = val_decl,
 		declarations      = decls,
 		alias_file        = FILE_ID_NONE,
 		alias_export_name = str.ATOM_NONE,
@@ -378,7 +426,7 @@ program_binder_set_module_edge :: proc(
 	specifier: string,
 	to_file: File_Id,
 ) -> mem.Allocator_Error {
-	spec_atom, i_err := str.interner_intern_copy(&pb.interner, specifier)
+	spec_atom, i_err := _pb_intern_copy(pb, specifier)
 	if i_err != nil {
 		return i_err
 	}
@@ -513,7 +561,7 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 
 @(private = "file", require_results)
 _register_ambient_module :: proc(pb: ^Program_Binder, specifier: string, sym_id: Symbol_Id) -> mem.Allocator_Error {
-	spec_atom, i_err := str.interner_intern_copy(&pb.interner, specifier)
+	spec_atom, i_err := _pb_intern_copy(pb, specifier)
 	if i_err != nil {
 		return i_err
 	}
@@ -672,21 +720,35 @@ _node_ref_span_and_source :: proc(pb: ^Program_Binder, ref: Node_Ref) -> (sp.Spa
 // Public Query & Resolution APIs
 // =============================================================================
 
-// Return canonical Symbol_Id after following any cross-file `merged_into` chain.
-@(require_results)
-get_canonical_symbol :: proc "contextless" (pb: ^Program_Binder, sym_id: Symbol_Id) -> Symbol_Id {
-	if pb == nil || sym_id == SYMBOL_ID_NONE || int(sym_id) >= len(pb.symbols) {
-		return SYMBOL_ID_NONE
-	}
-	cur := sym_id
+@(private = "file", cold, require_results)
+_canonicalize_symbol_slow :: #force_no_inline proc "contextless" (
+	syms: [^]Check_Symbol,
+	syms_len: int,
+	start_id: Symbol_Id,
+) -> Symbol_Id {
+	cur := start_id
 	for _ in 0 ..< 64 {
-		next := pb.symbols[cur].merged_into
-		if next == SYMBOL_ID_NONE || next == cur || int(next) >= len(pb.symbols) {
+		next := syms[cur].merged_into
+		if next == SYMBOL_ID_NONE || next == cur || int(next) >= syms_len {
 			return cur
 		}
 		cur = next
 	}
 	return cur
+}
+
+// Return canonical Symbol_Id after following any cross-file `merged_into` chain.
+@(require_results)
+get_canonical_symbol :: #force_inline proc "contextless" (pb: ^Program_Binder, sym_id: Symbol_Id) -> Symbol_Id {
+	if pb == nil || sym_id == SYMBOL_ID_NONE || int(sym_id) >= len(pb.symbols) {
+		return SYMBOL_ID_NONE
+	}
+	syms := raw_data(pb.symbols)
+	next := syms[sym_id].merged_into
+	if intrinsics.likely(next == SYMBOL_ID_NONE) {
+		return sym_id
+	}
+	return _canonicalize_symbol_slow(syms, len(pb.symbols), sym_id)
 }
 
 // Return pointer to Check_Symbol for sym_id (without canonicalizing), or nil if NONE/OOB.
@@ -724,10 +786,63 @@ get_ambient_module :: proc(pb: ^Program_Binder, specifier: string) -> Symbol_Id 
 	return get_canonical_symbol(pb, sym_id)
 }
 
-// Lexical name resolution walking `parents[]` -> `node_locals[]` / container `exports` -> `globals`
+@(private = "file", require_results)
+_resolve_table_get :: #force_inline proc "contextless" (
+	tables: [^]Symbol_Table,
+	tables_len: int,
+	id: Symbol_Table_Id,
+	key: str.Atom,
+	hash_mul: u32,
+) -> (Symbol_Id, bool) {
+	if id == SYMBOL_TABLE_ID_NONE || int(id) >= tables_len {
+		return SYMBOL_ID_NONE, false
+	}
+	return _symbol_table_get_hashed(&tables[id], key, hash_mul)
+}
+
+@(private = "file", require_results)
+_resolve_match_symbol :: #force_inline proc "contextless" (
+	syms: [^]Check_Symbol,
+	syms_len: int,
+	sym_id: Symbol_Id,
+	meaning: Check_Symbol_Flags,
+) -> Symbol_Id {
+	if sym_id == SYMBOL_ID_NONE || int(sym_id) >= syms_len {
+		return SYMBOL_ID_NONE
+	}
+	canon := sym_id
+	sym := &syms[canon]
+	if intrinsics.unlikely(sym.merged_into != SYMBOL_ID_NONE) {
+		canon = _canonicalize_symbol_slow(syms, syms_len, canon)
+		sym = &syms[canon]
+	}
+	if _symbol_matches_meaning(sym, meaning) {
+		return canon
+	}
+	return SYMBOL_ID_NONE
+}
+
+@(private = "file", require_results)
+_resolve_canonical_ptr :: #force_inline proc "contextless" (
+	syms: [^]Check_Symbol,
+	syms_len: int,
+	sym_id: Symbol_Id,
+) -> ^Check_Symbol {
+	if sym_id == SYMBOL_ID_NONE || int(sym_id) >= syms_len {
+		return nil
+	}
+	sym := &syms[sym_id]
+	if intrinsics.unlikely(sym.merged_into != SYMBOL_ID_NONE) {
+		canon := _canonicalize_symbol_slow(syms, syms_len, sym_id)
+		return &syms[canon]
+	}
+	return sym
+}
+
+// Lexical name resolution walking pre-compressed `scopes[]` -> `locals` / container `exports` -> `globals`
 // filtered by TypeScript Value / Type / Namespace meaning flags.
 @(require_results)
-resolve_name :: proc(
+resolve_name :: proc "contextless" (
 	pb: ^Program_Binder,
 	file_id: File_Id,
 	node_id: syntax.Node_Id,
@@ -737,46 +852,48 @@ resolve_name :: proc(
 	if pb == nil || name == str.ATOM_EMPTY || name == str.ATOM_NONE {
 		return SYMBOL_ID_NONE
 	}
+
+	tables_ptr := raw_data(pb.tables.tables)
+	tables_len := len(pb.tables.tables)
+	syms_ptr := raw_data(pb.symbols)
+	syms_len := len(pb.symbols)
+	hash_mul := u32(name) * FIB_HASH_32
+
 	f := get_file(pb, file_id)
-	if f != nil && node_id != syntax.NODE_ID_NONE && int(node_id) < len(f.parents) {
-		cur := node_id
-		for cur != syntax.NODE_ID_NONE && int(cur) < len(f.parents) {
-			// 1. Check lexical locals of this container node.
-			if locals_id := f.node_locals[cur]; locals_id != SYMBOL_TABLE_ID_NONE {
-				if sym_id, ok := symbol_table_pool_get(&pb.tables, locals_id, name); ok {
-					canon := get_canonical_symbol(pb, sym_id)
-					if sym := get_symbol(pb, canon); sym != nil && _symbol_matches_meaning(sym, meaning) {
-						return canon
+	if f != nil && node_id != syntax.NODE_ID_NONE && int(node_id) < len(f.node_scope) {
+		scopes_ptr := raw_data(f.scopes)
+		scopes_len := len(f.scopes)
+		sc_idx := raw_data(f.node_scope)[node_id]
+		for sc_idx != 0 && int(sc_idx) < scopes_len {
+			sc := scopes_ptr[sc_idx]
+
+			// 1. Check lexical locals of this scope.
+			if sc.locals != SYMBOL_TABLE_ID_NONE {
+				if sym_id, ok := _resolve_table_get(tables_ptr, tables_len, sc.locals, name, hash_mul); ok {
+					if matched := _resolve_match_symbol(syms_ptr, syms_len, sym_id, meaning); matched != SYMBOL_ID_NONE {
+						return matched
 					}
 				}
 			}
 
 			// 2. Check container exports on modules & namespaces (including merged namespace exports).
-			if cur_sym_id := f.node_symbol[cur]; cur_sym_id != SYMBOL_ID_NONE {
-				#partial switch _ in f.nodes[cur] {
-				case ^ast.Program, ^ast.Ts_Module_Declaration:
-					canon_cont := get_canonical_symbol(pb, cur_sym_id)
-					if cont := get_symbol(pb, canon_cont); cont != nil && cont.exports != SYMBOL_TABLE_ID_NONE {
-						if sym_id, ok := symbol_table_pool_get(&pb.tables, cont.exports, name); ok {
-							canon := get_canonical_symbol(pb, sym_id)
-							if sym := get_symbol(pb, canon); sym != nil && _symbol_matches_meaning(sym, meaning) {
-								return canon
-							}
+			if sc.exports_sym != SYMBOL_ID_NONE {
+				if cont := _resolve_canonical_ptr(syms_ptr, syms_len, sc.exports_sym); cont != nil && cont.exports != SYMBOL_TABLE_ID_NONE {
+					if sym_id, ok := _resolve_table_get(tables_ptr, tables_len, cont.exports, name, hash_mul); ok {
+						if matched := _resolve_match_symbol(syms_ptr, syms_len, sym_id, meaning); matched != SYMBOL_ID_NONE {
+							return matched
 						}
 					}
 				}
 			}
 
-			cur = f.parents[cur]
+			sc_idx = sc.parent
 		}
 	}
 
 	// 3. Fallback to merged program globals.
-	if sym_id, ok := symbol_table_pool_get(&pb.tables, pb.globals, name); ok {
-		canon := get_canonical_symbol(pb, sym_id)
-		if sym := get_symbol(pb, canon); sym != nil && _symbol_matches_meaning(sym, meaning) {
-			return canon
-		}
+	if sym_id, ok := _resolve_table_get(tables_ptr, tables_len, pb.globals, name, hash_mul); ok {
+		return _resolve_match_symbol(syms_ptr, syms_len, sym_id, meaning)
 	}
 	return SYMBOL_ID_NONE
 }
