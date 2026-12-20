@@ -923,10 +923,8 @@ _collect_pattern_exports :: proc(e: ^_Emitter, pat: ast.Binding_Pattern, out: ^[
 		}
 	case ^ast.Object_Pattern:
 		if p != nil {
-			for prop in p.properties {
-				if prop != nil {
-					_collect_pattern_exports(e, prop.value, out)
-				}
+			for &prop in p.properties {
+				_collect_pattern_exports(e, prop.value, out)
 			}
 			if p.rest != nil {
 				_collect_pattern_exports(e, p.rest.argument, out)
@@ -1046,11 +1044,11 @@ _inspect_var_decl_for_props :: proc(e: ^_Emitter, vd: ^ast.Variable_Declaration,
 			if obj.rest != nil {
 				meta.has_rest_props = true
 			}
-			for prop in obj.properties {
-				if prop == nil || prop.computed {
+			for &prop in obj.properties {
+				if prop.computed {
 					continue
 				}
-				pname, pspan, has_key := _prop_key_name(prop.key)
+				pname, pspan, has_key := _prop_key_name(ast.binding_property_key(&prop))
 				if !has_key || len(pname) == 0 {
 					continue
 				}

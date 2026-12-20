@@ -576,7 +576,7 @@ narrow_contextual_object_type :: proc(
 		if !is_lit {
 			continue
 		}
-		key_atom, key_ok := _property_key_atom(c, file_id, op.key, false)
+		key_atom, key_ok := _property_key_atom(c, file_id, ast.object_property_key(op), false)
 		if !key_ok || key_atom == str.ATOM_NONE {
 			continue
 		}

@@ -1543,6 +1543,12 @@ const el1 = <div className="a" type="button" disabled data-id="1" role="main" ta
 const el2 = <div extends />;
 const el3 = <this>ok</this>;
 obj.default;
+interface Props { title: string; readonly count?: number; "aria-label": string; [k]: boolean; }
+const objLit = { a: 1, b, "c": 2, [k]: 3 };
+const { to } = target;
+const { single, } = target;
+const { p1, p2: renamed, p3 = 1, [k]: comp, ...restObj } = target;
+const arrowPat = ({ a, b = 2, [k]: c }) => a;
 `
 	desc, desc_ok := source.descriptor_from_path("reuse.tsx")
 	testing.expect(t, desc_ok, "expected valid tsx descriptor")
@@ -1568,7 +1574,7 @@ obj.default;
 		if res.program == nil {
 			continue
 		}
-		testing.expect_value(t, len(res.program.body), 18)
+		testing.expect_value(t, len(res.program.body), 24)
 
 		// Verify Binding_Ident, String_Literal, Ts_Type_Annotation on `const x: string = "hello";`
 		vd0 := res.program.body[0].(^ast.Variable_Declaration)
@@ -1661,5 +1667,68 @@ obj.default;
 		// Verify Expr_Stmt at body[17]
 		es := res.program.body[17].(^ast.Expr_Stmt)
 		testing.expect(t, es != nil && es.expression != nil, "expected Expr_Stmt")
+
+		// Verify Ts_Property_Signature inline ident_key vs explicit key at body[18]
+		iface := res.program.body[18].(^ast.Ts_Interface_Declaration)
+		testing.expect_value(t, len(iface.body.body), 4)
+		sig0 := iface.body.body[0].(^ast.Ts_Property_Signature)
+		testing.expect(t, sig0.key == nil && !sig0.computed && !sig0.optional && !sig0.readonly, "sig0 inline flags clean")
+		testing.expect_value(t, sig0.ident_key.name, "title")
+		testing.expect_value(t, sig0.ident_key.flags, ast.Ident_Flags{})
+		sig1 := iface.body.body[1].(^ast.Ts_Property_Signature)
+		testing.expect(t, sig1.key == nil && !sig1.computed && sig1.optional && sig1.readonly, "sig1 inline flags clean")
+		testing.expect_value(t, sig1.ident_key.name, "count")
+		sig2 := iface.body.body[2].(^ast.Ts_Property_Signature)
+		_, sig2_is_str := ast.ts_property_signature_key(sig2).(^ast.String_Literal)
+		testing.expect(t, sig2.key != nil && sig2_is_str && sig2.ident_key.name == "", "sig2 explicit key clean")
+		sig3 := iface.body.body[3].(^ast.Ts_Property_Signature)
+		testing.expect(t, sig3.key != nil && sig3.computed && sig3.ident_key.name == "", "sig3 computed key clean")
+
+		// Verify Object_Property inline ident_key vs explicit key at body[19]
+		vd_obj := res.program.body[19].(^ast.Variable_Declaration)
+		obj_lit := vd_obj.declarations[0].init.(^ast.Object_Expr)
+		testing.expect_value(t, len(obj_lit.properties), 4)
+		op0 := obj_lit.properties[0].(^ast.Object_Property)
+		testing.expect(t, op0.key == nil && op0.flags == {}, "op0 inline key clean")
+		testing.expect_value(t, op0.ident_key.name, "a")
+		op1 := obj_lit.properties[1].(^ast.Object_Property)
+		testing.expect(t, op1.key == nil && op1.flags == {.Shorthand}, "op1 shorthand inline key clean")
+		testing.expect_value(t, op1.ident_key.name, "b")
+		op2 := obj_lit.properties[2].(^ast.Object_Property)
+		_, op2_is_str := ast.object_property_key(op2).(^ast.String_Literal)
+		testing.expect(t, op2.key != nil && op2_is_str && op2.ident_key.name == "", "op2 explicit key clean")
+		op3 := obj_lit.properties[3].(^ast.Object_Property)
+		testing.expect(t, op3.key != nil && (.Computed in op3.flags) && op3.ident_key.name == "", "op3 computed key clean")
+
+		// Verify 1-prop direct Object_Pattern fast paths (`{ to }` and `{ single, }`) at body[20..21]
+		vd_pat1 := res.program.body[20].(^ast.Variable_Declaration)
+		pat1 := vd_pat1.declarations[0].binding.(^ast.Object_Pattern)
+		testing.expect(t, len(pat1.properties) == 1 && pat1.rest == nil, "pat1 single prop")
+		testing.expect(t, pat1.properties[0].key == nil && pat1.properties[0].shorthand && !pat1.properties[0].computed, "pat1[0] inline flags clean")
+		testing.expect_value(t, pat1.properties[0].ident_key.name, "to")
+
+		vd_pat2 := res.program.body[21].(^ast.Variable_Declaration)
+		pat2 := vd_pat2.declarations[0].binding.(^ast.Object_Pattern)
+		testing.expect(t, len(pat2.properties) == 1 && pat2.rest == nil, "pat2 single trailing-comma prop")
+		testing.expect(t, pat2.properties[0].key == nil && pat2.properties[0].shorthand && !pat2.properties[0].computed, "pat2[0] inline flags clean")
+		testing.expect_value(t, pat2.properties[0].ident_key.name, "single")
+
+		// Verify multi-prop Object_Pattern (inline + computed + rest) at body[22]
+		vd_pat3 := res.program.body[22].(^ast.Variable_Declaration)
+		pat3 := vd_pat3.declarations[0].binding.(^ast.Object_Pattern)
+		testing.expect(t, len(pat3.properties) == 4 && pat3.rest != nil, "pat3 4 props + rest")
+		testing.expect(t, pat3.properties[0].key == nil && pat3.properties[0].shorthand && pat3.properties[0].ident_key.name == "p1", "pat3[0] p1")
+		testing.expect(t, pat3.properties[1].key == nil && !pat3.properties[1].shorthand && pat3.properties[1].ident_key.name == "p2", "pat3[1] p2")
+		testing.expect(t, pat3.properties[2].key == nil && pat3.properties[2].shorthand && pat3.properties[2].ident_key.name == "p3", "pat3[2] p3")
+		testing.expect(t, pat3.properties[3].key != nil && pat3.properties[3].computed && pat3.properties[3].ident_key.name == "", "pat3[3] computed")
+
+		// Verify arrow cover-grammar Object_Pattern conversion at body[23]
+		vd_arr := res.program.body[23].(^ast.Variable_Declaration)
+		arr_fn := vd_arr.declarations[0].init.(^ast.Arrow_Function_Expr)
+		arr_pat := arr_fn.params.items[0].pattern.(^ast.Object_Pattern)
+		testing.expect_value(t, len(arr_pat.properties), 3)
+		testing.expect(t, arr_pat.properties[0].key == nil && arr_pat.properties[0].shorthand && arr_pat.properties[0].ident_key.name == "a", "arr_pat[0] a")
+		testing.expect(t, arr_pat.properties[1].key == nil && arr_pat.properties[1].shorthand && arr_pat.properties[1].ident_key.name == "b", "arr_pat[1] b")
+		testing.expect(t, arr_pat.properties[2].key != nil && arr_pat.properties[2].computed && arr_pat.properties[2].ident_key.name == "", "arr_pat[2] computed")
 	}
 }

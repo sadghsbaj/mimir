@@ -529,7 +529,7 @@ _check_object_expr :: proc(
 			if pk == nil {
 				continue
 			}
-			key_atom, key_ok := _property_key_atom(c, file_id, pk.key, .Computed in pk.flags)
+			key_atom, key_ok := _property_key_atom(c, file_id, ast.object_property_key(pk), .Computed in pk.flags)
 			prop_ctx := _get_contextual_property_type(c, effective_ctx, key_atom) if key_ok else ct.TYPE_NONE
 			raw_val_t := check_expr(c, file_id, pk.value, prop_ctx)
 			reg_val_t := raw_val_t

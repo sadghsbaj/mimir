@@ -226,6 +226,42 @@ ts_type_ref_name :: #force_inline proc "contextless" (r: ^Ts_Type_Reference) -> 
 	return &r.ident
 }
 
+// Return the Property_Key of a Ts_Property_Signature (`n.key` if non-nil, else `&n.ident_key`).
+@(require_results)
+ts_property_signature_key :: #force_inline proc "contextless" (n: ^Ts_Property_Signature) -> Property_Key {
+	if n == nil {
+		return nil
+	}
+	if n.key != nil {
+		return n.key
+	}
+	return &n.ident_key
+}
+
+// Return the Property_Key of an Object_Property (`n.key` if non-nil, else `&n.ident_key`).
+@(require_results)
+object_property_key :: #force_inline proc "contextless" (n: ^Object_Property) -> Property_Key {
+	if n == nil {
+		return nil
+	}
+	if n.key != nil {
+		return n.key
+	}
+	return &n.ident_key
+}
+
+// Return the Property_Key of a Binding_Property (`n.key` if non-nil, else `&n.ident_key`).
+@(require_results)
+binding_property_key :: #force_inline proc "contextless" (n: ^Binding_Property) -> Property_Key {
+	if n == nil {
+		return nil
+	}
+	if n.key != nil {
+		return n.key
+	}
+	return &n.ident_key
+}
+
 @(require_results)
 pattern_span :: #force_inline proc "contextless" (p: Binding_Pattern) -> sp.Span {
 	return _header_span(_primary_header(p))

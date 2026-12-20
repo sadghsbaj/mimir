@@ -272,7 +272,6 @@ Ident_Name :: struct {
 	span:  sp.Span,
 	id:    syntax.Node_Id,
 	flags: Ident_Flags,
-	_pad:  [3]u8,
 	name:  string,
 }
 
@@ -398,13 +397,13 @@ Object_Expr :: struct {
 }
 
 Object_Property :: struct {
-	span:  sp.Span,
-	id:    syntax.Node_Id,
-	kind:  Property_Kind,
-	flags: Object_Property_Flags,
-	_pad:  u16,
-	key:   Property_Key,
-	value: Expr,
+	span:      sp.Span,
+	id:        syntax.Node_Id,
+	kind:      Property_Kind,
+	flags:     Object_Property_Flags,
+	ident_key: Ident_Name,   // valid iff key == nil (inline — zero extra alloc)
+	key:       Property_Key, // non-nil for computed / literal / non-Ident_Name keys
+	value:     Expr,
 }
 
 Object_Method_Property :: struct {
@@ -886,7 +885,7 @@ Object_Pattern :: struct {
 	span:       sp.Span,
 	id:         syntax.Node_Id,
 	_pad:       u32,
-	properties: []^Binding_Property,
+	properties: []Binding_Property,
 	rest:       ^Binding_Rest_Element,
 }
 
@@ -895,8 +894,8 @@ Binding_Property :: struct {
 	id:        syntax.Node_Id,
 	shorthand: bool,
 	computed:  bool,
-	_pad:      u16,
-	key:       Property_Key,
+	ident_key: Ident_Name,      // valid iff key == nil (inline — zero extra alloc)
+	key:       Property_Key,    // non-nil for computed / literal / non-Ident_Name keys
 	value:     Binding_Pattern,
 }
 

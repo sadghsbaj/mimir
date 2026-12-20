@@ -1330,7 +1330,7 @@ _extract_define_vars_names :: proc "contextless" (attrs: []Attr_Item, out: []str
 			continue
 		}
 		key_name := ""
-		#partial switch k in p.key {
+		#partial switch k in js_ast.object_property_key(p) {
 		case ^js_ast.Ident_Name:
 			if k != nil { key_name = k.name }
 		case ^js_ast.String_Literal:

@@ -826,9 +826,9 @@ _finish_ident_type_member :: #force_inline proc(
 	ident_name: string,
 	readonly: bool,
 ) -> ast.Ts_Signature {
-	key := alloc_ident_name(p, ident_span, ident_flags, ident_name)
 	optional := eat(p, .Question)
 	if intrinsics.unlikely(at(p, .L_Paren) || at(p, .L_Angle)) {
+		key := alloc_ident_name(p, ident_span, ident_flags, ident_name)
 		return _parse_method_signature_after_ident(p, start, key, optional, readonly)
 	}
 	type_ann: ast.Ts_Type
@@ -846,14 +846,7 @@ _finish_ident_type_member :: #force_inline proc(
 			span = enclose_span(span, ast.ts_type_span(type_ann))
 		}
 	}
-	return alloc_node(p, ast.Ts_Property_Signature{
-		span            = span,
-		computed        = false,
-		optional        = optional,
-		readonly        = readonly,
-		key             = key,
-		type_annotation = type_ann,
-	}, .Ts_Property_Signature)
+	return alloc_ts_property_signature_ident(p, span, optional, readonly, ident_span, ident_flags, ident_name, type_ann)
 }
 
 @(private = "file", require_results)
@@ -2278,7 +2271,6 @@ _parse_ts_import_type_options :: proc(p: ^Parser) -> ^ast.Object_Expr {
 	key_name := cur_ident_str(p)
 	key_start := cur_start(p)
 	bump_any(p)
-	with_key := alloc_node(p, ast.Ident_Name{span = key_span, name = key_name}, .Ident_Name)
 
 	_ = expect(p, .Colon)
 	val: ast.Expr
@@ -2288,13 +2280,8 @@ _parse_ts_import_type_options :: proc(p: ^Parser) -> ^ast.Object_Expr {
 		val = parse_assignment_expression_or_higher(p)
 	}
 
-	prop_span := span_enclosing(end_span(p, key_start), with_key.span, ast.expr_span(val))
-	prop := alloc_node(p, ast.Object_Property{
-		span  = prop_span,
-		kind  = .Init,
-		key   = with_key,
-		value = val,
-	}, .Object_Property)
+	prop_span := span_enclosing(end_span(p, key_start), key_span, ast.expr_span(val))
+	prop := alloc_object_property_ident(p, prop_span, .Init, {}, key_span, {}, key_name, val)
 
 	_ = eat(p, .Comma)
 	_ = expect_closing(p, .R_Curly, open_span)
@@ -2346,12 +2333,14 @@ _parse_ts_import_type_attributes :: proc(p: ^Parser) -> ^ast.Object_Expr {
 
 		_ = expect(p, .Colon)
 		val := parse_assignment_expression_or_higher(p)
-		prop := alloc_node(p, ast.Object_Property{
-			span  = span_enclosing(end_span(p, prop_start), ast.property_key_span(key), ast.expr_span(val)),
-			kind  = .Init,
-			key   = key,
-			value = val,
-		}, .Object_Property)
+		prop := alloc_object_property_key(
+			p,
+			span_enclosing(end_span(p, prop_start), ast.property_key_span(key), ast.expr_span(val)),
+			.Init,
+			{},
+			key,
+			val,
+		)
 		small_buf_push(&props, ast.Object_Property_Kind(prop), p.a)
 
 		if !eat(p, .Comma) {
@@ -3392,14 +3381,15 @@ _parse_property_or_method_signature :: proc(
 	if type_ann != nil {
 		span = enclose_span(span, ast.ts_type_span(type_ann))
 	}
-	return alloc_node(p, ast.Ts_Property_Signature{
-		span            = span,
-		computed        = computed,
-		optional        = optional,
-		readonly        = modifiers_contains(mods, .Readonly),
-		key             = key,
-		type_annotation = type_ann,
-	}, .Ts_Property_Signature)
+	return alloc_ts_property_signature_key(
+		p,
+		span,
+		computed,
+		optional,
+		modifiers_contains(mods, .Readonly),
+		key,
+		type_ann,
+	)
 }
 
 @(private = "file", require_results)

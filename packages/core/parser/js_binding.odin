@@ -195,19 +195,89 @@ _validate_invalid_binding_identifier_token :: #force_no_inline proc(
 parse_object_pattern :: #force_no_inline proc(p: ^Parser) -> ^ast.Object_Pattern {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
-	if intrinsics.likely(expect(p, .L_Curly)) && at(p, .R_Curly) {
-		bump_any(p)
-		return alloc_node(p, ast.Object_Pattern{span = end_span(p, start)}, .Object_Pattern)
+	if intrinsics.likely(expect(p, .L_Curly)) {
+		tok := p.cur_tok
+		if tok.kind == .R_Curly {
+			bump_any(p)
+			return alloc_node(p, ast.Object_Pattern{span = end_span(p, start)}, .Object_Pattern)
+		}
+		// Fast path for single-property shorthand `{ a }` / `{ a, }` (e.g. `for (const { to } of targets)`):
+		// allocates a 1-element slice directly with zero Small_Buf stack copy or ctx save/restore.
+		if intrinsics.likely(tok.kind == .Ident && !lexer.token_is_escaped(tok)) {
+			key_span := lexer.token_span(tok)
+			key_name := lexer.token_raw_unchecked(&p.lex, tok)
+			bump_any(p)
+			if at(p, .R_Curly) {
+				bump_any(p)
+				binding := alloc_binding_ident(p, key_span, key_name)
+				props := alloc_uninit_slice_1(p, ast.Binding_Property)
+				init_binding_property_ident_slot(p, &props[0], key_span, true, key_span, {}, key_name, binding)
+				return alloc_node(
+					p,
+					ast.Object_Pattern{
+						span       = end_span(p, start),
+						properties = props,
+					},
+					.Object_Pattern,
+				)
+			}
+			if eat(p, .Comma) {
+				if at(p, .R_Curly) {
+					bump_any(p)
+					binding := alloc_binding_ident(p, key_span, key_name)
+					props := alloc_uninit_slice_1(p, ast.Binding_Property)
+					init_binding_property_ident_slot(p, &props[0], key_span, true, key_span, {}, key_name, binding)
+					return alloc_node(
+						p,
+						ast.Object_Pattern{
+							span       = end_span(p, start),
+							properties = props,
+						},
+						.Object_Pattern,
+					)
+				}
+				return _parse_object_pattern_multi(p, start, open_span, key_span, key_name, true, false)
+			}
+			return _parse_object_pattern_multi(p, start, open_span, key_span, key_name, true, true)
+		}
 	}
+	return _parse_object_pattern_multi(p, start, open_span, {}, "", false, false)
+}
 
+@(private = "file", require_results)
+_parse_object_pattern_multi :: #force_no_inline proc(
+	p: ^Parser,
+	start: u32,
+	open_span: sp.Span,
+	first_key_span: sp.Span,
+	first_key_name: string,
+	has_first: bool,
+	first_needs_finish: bool,
+) -> ^ast.Object_Pattern {
 	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
-	props: Small_Buf(^ast.Binding_Property, 4) = ---
+	props: Small_Buf(ast.Binding_Property, 4) = ---
 	small_buf_init(&props)
 	rest: ^ast.Binding_Rest_Element = nil
+	continue_loop := true
 
-	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+	if has_first {
+		if slot0 := small_buf_push_slot(&props, p.a); intrinsics.likely(slot0 != nil) {
+			if first_needs_finish {
+				_finish_plain_ident_binding_property_into(p, slot0, first_key_span, first_key_name)
+				continue_loop = eat(p, .Comma)
+			} else {
+				binding := alloc_binding_ident(p, first_key_span, first_key_name)
+				init_binding_property_ident_slot(p, slot0, first_key_span, true, first_key_span, {}, first_key_name, binding)
+			}
+		} else {
+			handle_oom(p)
+			continue_loop = false
+		}
+	}
+
+	for continue_loop && !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		if at(p, .Dot3) {
 			rest_start := cur_start(p)
 			bump_any(p)
@@ -270,8 +340,12 @@ parse_object_pattern :: #force_no_inline proc(p: ^Parser) -> ^ast.Object_Pattern
 			break
 		}
 
-		prop := _parse_binding_property(p)
-		small_buf_push(&props, prop, p.a)
+		slot := small_buf_push_slot(&props, p.a)
+		if intrinsics.unlikely(slot == nil) {
+			handle_oom(p)
+			break
+		}
+		_parse_binding_property_into(p, slot)
 
 		if !eat(p, .Comma) {
 			break
@@ -963,8 +1037,50 @@ _validate_param_property_binding :: #force_no_inline proc(p: ^Parser, pat: ast.B
 
 // --- File-private helpers ---
 
-@(private = "file", require_results)
-_parse_binding_property :: proc(p: ^Parser) -> ^ast.Binding_Property {
+@(private = "file")
+_finish_plain_ident_binding_property_into :: proc(
+	p: ^Parser,
+	slot: ^ast.Binding_Property,
+	key_span: sp.Span,
+	key_name: string,
+) {
+	prop_start := key_span.start
+	if eat(p, .Colon) {
+		val := parse_binding_pattern_with_default(p)
+		prop_span := span_enclosing(end_span(p, prop_start), key_span, ast.pattern_span(val))
+		init_binding_property_ident_slot(p, slot, prop_span, false, key_span, {}, key_name, val)
+		return
+	}
+
+	if at(p, .Eq) {
+		binding := alloc_binding_ident(p, key_span, key_name)
+		val: ast.Binding_Pattern = binding
+		if !has_fatal_error(p) && eat(p, .Eq) {
+			right := parse_assignment_expression_or_higher(p)
+			asgn_span := span_enclosing(end_span(p, prop_start), binding.span, ast.expr_span(right))
+			val = alloc_node(
+				p,
+				ast.Assignment_Pattern{
+					span  = asgn_span,
+					left  = binding,
+					right = right,
+				},
+				.Assignment_Pattern,
+			)
+		}
+		prop_span := span_enclosing(end_span(p, prop_start), key_span, ast.pattern_span(val))
+		init_binding_property_ident_slot(p, slot, prop_span, true, key_span, {}, key_name, val)
+		return
+	}
+
+	_ = expect(p, .Colon)
+	val := parse_binding_pattern_with_default(p)
+	prop_span := span_enclosing(end_span(p, prop_start), key_span, ast.pattern_span(val))
+	init_binding_property_ident_slot(p, slot, prop_span, false, key_span, {}, key_name, val)
+}
+
+@(private = "file")
+_parse_binding_property_into :: proc(p: ^Parser, slot: ^ast.Binding_Property) {
 	prop_start := cur_start(p)
 	key_tok := p.cur_tok
 
@@ -978,22 +1094,11 @@ _parse_binding_property :: proc(p: ^Parser) -> ^ast.Binding_Property {
 		key_name := cur_plain_ident_str(p)
 		bump_any(p)
 
-		key_node := alloc_ident_name(p, key_span, ident_flags, key_name)
-
 		if eat(p, .Colon) {
 			val := parse_binding_pattern_with_default(p)
-			prop_span := span_enclosing(end_span(p, prop_start), key_node.span, ast.pattern_span(val))
-			return alloc_node(
-				p,
-				ast.Binding_Property{
-					span      = prop_span,
-					shorthand = false,
-					computed  = false,
-					key       = key_node,
-					value     = val,
-				},
-				.Binding_Property,
-			)
+			prop_span := span_enclosing(end_span(p, prop_start), key_span, ast.pattern_span(val))
+			init_binding_property_ident_slot(p, slot, prop_span, false, key_span, ident_flags, key_name, val)
+			return
 		}
 
 		if at(p, .Comma) || at(p, .R_Curly) || at(p, .Eq) {
@@ -1019,34 +1124,16 @@ _parse_binding_property :: proc(p: ^Parser) -> ^ast.Binding_Property {
 					.Assignment_Pattern,
 				)
 			}
-			prop_span := span_enclosing(end_span(p, prop_start), key_node.span, ast.pattern_span(val))
-			return alloc_node(
-				p,
-				ast.Binding_Property{
-					span      = prop_span,
-					shorthand = true,
-					computed  = false,
-					key       = key_node,
-					value     = val,
-				},
-				.Binding_Property,
-			)
+			prop_span := span_enclosing(end_span(p, prop_start), key_span, ast.pattern_span(val))
+			init_binding_property_ident_slot(p, slot, prop_span, true, key_span, ident_flags, key_name, val)
+			return
 		}
 
 		_ = expect(p, .Colon)
 		val := parse_binding_pattern_with_default(p)
-		prop_span := span_enclosing(end_span(p, prop_start), key_node.span, ast.pattern_span(val))
-		return alloc_node(
-			p,
-			ast.Binding_Property{
-				span      = prop_span,
-				shorthand = false,
-				computed  = false,
-				key       = key_node,
-				value     = val,
-			},
-			.Binding_Property,
-		)
+		prop_span := span_enclosing(end_span(p, prop_start), key_span, ast.pattern_span(val))
+		init_binding_property_ident_slot(p, slot, prop_span, false, key_span, ident_flags, key_name, val)
+		return
 	}
 
 	key, computed := parse_property_key(p)
@@ -1063,15 +1150,5 @@ _parse_binding_property :: proc(p: ^Parser) -> ^ast.Binding_Property {
 	_ = expect(p, .Colon)
 	val := parse_binding_pattern_with_default(p)
 	prop_span := span_enclosing(end_span(p, prop_start), ast.property_key_span(key), ast.pattern_span(val))
-	return alloc_node(
-		p,
-		ast.Binding_Property{
-			span      = prop_span,
-			shorthand = false,
-			computed  = computed,
-			key       = key,
-			value     = val,
-		},
-		.Binding_Property,
-	)
+	init_binding_property_key_slot(p, slot, prop_span, false, computed, key, val)
 }

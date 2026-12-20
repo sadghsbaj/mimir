@@ -1394,7 +1394,11 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			}
 		}
 	case ^Object_Property:
-		_visit_property_key(&n.key, v, tv, ctx)
+		if n.key != nil {
+			_visit_property_key(&n.key, v, tv, ctx)
+		} else {
+			_visit_node(&n.ident_key, v, tv, ctx)
+		}
 		_visit_expr(&n.value, v, tv, ctx)
 	case ^Object_Method_Property:
 		_visit_property_key(&n.key, v, tv, ctx)
@@ -1730,19 +1734,21 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 		_visit_node(pattern_to_node(n.left), v, tv, ctx)
 		_visit_expr(&n.right, v, tv, ctx)
 	case ^Object_Pattern:
-		for p in n.properties {
+		for &p in n.properties {
 			if ctx.stopped {
 				return
 			}
-			if p != nil {
-				_visit_node(p, v, tv, ctx)
-			}
+			_visit_node(&p, v, tv, ctx)
 		}
 		if n.rest != nil {
 			_visit_node(n.rest, v, tv, ctx)
 		}
 	case ^Binding_Property:
-		_visit_property_key(&n.key, v, tv, ctx)
+		if n.key != nil {
+			_visit_property_key(&n.key, v, tv, ctx)
+		} else {
+			_visit_node(&n.ident_key, v, tv, ctx)
+		}
 		_visit_node(pattern_to_node(n.value), v, tv, ctx)
 	case ^Array_Pattern:
 		for e in n.elements {
@@ -2147,7 +2153,11 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			_visit_node(n.name, v, tv, ctx)
 		}
 	case ^Ts_Property_Signature:
-		_visit_property_key(&n.key, v, tv, ctx)
+		if n.key != nil {
+			_visit_property_key(&n.key, v, tv, ctx)
+		} else {
+			_visit_node(&n.ident_key, v, tv, ctx)
+		}
 		if n.type_annotation != nil {
 			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}

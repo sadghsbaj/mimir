@@ -329,6 +329,67 @@ init_ts_type_parameter_slot :: #force_inline proc(
 	p.present_kinds += {.Ts_Type_Parameter}
 }
 
+init_binding_property_ident_slot :: #force_inline proc(
+	p: ^Parser,
+	slot: ^ast.Binding_Property,
+	span: sp.Span,
+	shorthand: bool,
+	key_span: sp.Span,
+	key_flags: ast.Ident_Flags,
+	key_name: string,
+	value: ast.Binding_Pattern,
+) {
+	slot.span = span
+	slot.id = next_id(p)
+	slot.shorthand = shorthand
+	slot.computed = false
+	slot.ident_key.span = key_span
+	slot.ident_key.id = next_id(p)
+	slot.ident_key.flags = key_flags
+	slot.ident_key.name = key_name
+	slot.key = nil
+	slot.value = value
+	p.present_kinds += {.Binding_Property, .Ident_Name}
+}
+
+init_binding_property_key_slot :: #force_inline proc(
+	p: ^Parser,
+	slot: ^ast.Binding_Property,
+	span: sp.Span,
+	shorthand: bool,
+	computed: bool,
+	key: ast.Property_Key,
+	value: ast.Binding_Pattern,
+) {
+	slot.span = span
+	slot.id = next_id(p)
+	slot.shorthand = shorthand
+	slot.computed = computed
+	slot.ident_key = {}
+	slot.key = key
+	slot.value = value
+	p.present_kinds += {.Binding_Property}
+}
+
+init_binding_property_from_obj_prop_slot :: #force_inline proc(
+	p: ^Parser,
+	slot: ^ast.Binding_Property,
+	span: sp.Span,
+	shorthand: bool,
+	computed: bool,
+	src: ^ast.Object_Property,
+	value: ast.Binding_Pattern,
+) {
+	slot.span = span
+	slot.id = next_id(p)
+	slot.shorthand = shorthand
+	slot.computed = computed
+	slot.ident_key = src.ident_key
+	slot.key = src.key
+	slot.value = value
+	p.present_kinds += {.Binding_Property}
+}
+
 // Allocate an AST node in p.a, assign a dense Node_Id, record kind in present_kinds,
 // and initialize all semantic ID fields (scope_id/symbol_id/reference_id/label_id/class_id) to *_ID_NONE.
 // On arena exhaustion, triggers handle_oom(p) and writes into p.oom_sink (never escapes parse).
@@ -413,7 +474,6 @@ alloc_ident_name :: #force_inline proc(
 	node.span = span
 	node.id = next_id(p)
 	node.flags = flags
-	node._pad = {}
 	node.name = name
 	p.present_kinds += {.Ident_Name}
 	return node
@@ -496,7 +556,6 @@ alloc_static_member_expr :: #force_inline proc(
 	node.property.span = prop_span
 	node.property.id = next_id(p)
 	node.property.flags = prop_flags
-	node.property._pad = {}
 	node.property.name = prop_name
 	p.present_kinds += {.Static_Member_Expr, .Ident_Name}
 	return node
@@ -605,6 +664,103 @@ alloc_ts_type_reference_qualified :: #force_inline proc(
 	node.qualified = qualified
 	node.type_arguments = type_arguments
 	p.present_kinds += {.Ts_Type_Reference}
+	return node
+}
+
+@(require_results)
+alloc_object_property_ident :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	kind: ast.Property_Kind,
+	flags: ast.Object_Property_Flags,
+	key_span: sp.Span,
+	key_flags: ast.Ident_Flags,
+	key_name: string,
+	value: ast.Expr,
+) -> ^ast.Object_Property {
+	node := _alloc_ast_uninit(p, ast.Object_Property)
+	node.span = span
+	node.id = next_id(p)
+	node.kind = kind
+	node.flags = flags
+	node.ident_key.span = key_span
+	node.ident_key.id = next_id(p)
+	node.ident_key.flags = key_flags
+	node.ident_key.name = key_name
+	node.key = nil
+	node.value = value
+	p.present_kinds += {.Object_Property, .Ident_Name}
+	return node
+}
+
+@(require_results)
+alloc_object_property_key :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	kind: ast.Property_Kind,
+	flags: ast.Object_Property_Flags,
+	key: ast.Property_Key,
+	value: ast.Expr,
+) -> ^ast.Object_Property {
+	node := _alloc_ast_uninit(p, ast.Object_Property)
+	node.span = span
+	node.id = next_id(p)
+	node.kind = kind
+	node.flags = flags
+	node.ident_key = {}
+	node.key = key
+	node.value = value
+	p.present_kinds += {.Object_Property}
+	return node
+}
+
+@(require_results)
+alloc_ts_property_signature_ident :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	optional: bool,
+	readonly: bool,
+	key_span: sp.Span,
+	key_flags: ast.Ident_Flags,
+	key_name: string,
+	type_annotation: ast.Ts_Type,
+) -> ^ast.Ts_Property_Signature {
+	node := _alloc_ast_uninit(p, ast.Ts_Property_Signature)
+	node.span = span
+	node.id = next_id(p)
+	node.computed = false
+	node.optional = optional
+	node.readonly = readonly
+	node.ident_key.span = key_span
+	node.ident_key.id = next_id(p)
+	node.ident_key.flags = key_flags
+	node.ident_key.name = key_name
+	node.key = nil
+	node.type_annotation = type_annotation
+	p.present_kinds += {.Ts_Property_Signature, .Ident_Name}
+	return node
+}
+
+@(require_results)
+alloc_ts_property_signature_key :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	computed: bool,
+	optional: bool,
+	readonly: bool,
+	key: ast.Property_Key,
+	type_annotation: ast.Ts_Type,
+) -> ^ast.Ts_Property_Signature {
+	node := _alloc_ast_uninit(p, ast.Ts_Property_Signature)
+	node.span = span
+	node.id = next_id(p)
+	node.computed = computed
+	node.optional = optional
+	node.readonly = readonly
+	node.ident_key = {}
+	node.key = key
+	node.type_annotation = type_annotation
+	p.present_kinds += {.Ts_Property_Signature}
 	return node
 }
 

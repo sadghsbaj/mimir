@@ -1342,11 +1342,12 @@ _check_object_expression :: proc(b: ^Semantic_Builder, obj: ^ast.Object_Expr) {
 		if (.Computed in p.flags) || (.Shorthand in p.flags) || (.Method in p.flags) || p.kind != .Init {
 			continue
 		}
-		name, ok := ecmascript.prop_name(p.key, false)
+		pkey := ast.object_property_key(p)
+		name, ok := ecmascript.prop_name(pkey, false)
 		if !ok || name != "__proto__" {
 			continue
 		}
-		key_span := ast.property_key_span(p.key)
+		key_span := ast.property_key_span(pkey)
 		if !sp.is_none(prev_proto) {
 			_emit_error(
 				b,

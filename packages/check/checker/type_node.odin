@@ -436,7 +436,7 @@ _populate_ts_signatures :: proc(
 			if s == nil {
 				continue
 			}
-			key_atom, key_ok := _property_key_atom(c, file_id, s.key, s.computed)
+			key_atom, key_ok := _property_key_atom(c, file_id, ast.ts_property_signature_key(s), s.computed)
 			if !key_ok {
 				continue
 			}

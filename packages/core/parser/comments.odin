@@ -1768,7 +1768,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 		if .Shorthand in n.flags {
 			_visit_expr(w, frame, n.value)
 		} else {
-			_visit_property_key(w, frame, n.key)
+			_visit_property_key(w, frame, ast.object_property_key(n))
 			_visit_expr(w, frame, n.value)
 		}
 	case ^ast.Object_Method_Property:
@@ -2024,13 +2024,11 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 		_visit_binding_pattern(w, frame, n.left)
 		_visit_expr(w, frame, n.right)
 	case ^ast.Object_Pattern:
-		for p in n.properties {
+		for &p in n.properties {
 			if frame.cursor == frame.end {
 				return
 			}
-			if p != nil {
-				_visit_child(w, frame, p)
-			}
+			_visit_child(w, frame, &p)
 		}
 		if n.rest != nil {
 			_visit_child(w, frame, n.rest)
@@ -2039,7 +2037,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 		if n.shorthand {
 			_visit_binding_pattern(w, frame, n.value)
 		} else {
-			_visit_property_key(w, frame, n.key)
+			_visit_property_key(w, frame, ast.binding_property_key(n))
 			_visit_binding_pattern(w, frame, n.value)
 		}
 	case ^ast.Array_Pattern:
@@ -2408,7 +2406,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 			_visit_child(w, frame, n.name)
 		}
 	case ^ast.Ts_Property_Signature:
-		_visit_property_key(w, frame, n.key)
+		_visit_property_key(w, frame, ast.ts_property_signature_key(n))
 		if n.type_annotation != nil {
 			_visit_ts_type(w, frame, n.type_annotation)
 		}

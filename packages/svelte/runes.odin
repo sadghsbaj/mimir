@@ -669,10 +669,8 @@ _mark_pattern_reactive_bindings :: proc "contextless" (
 		}
 	case ^js_ast.Object_Pattern:
 		if p != nil {
-			for prop in p.properties {
-				if prop != nil {
-					_mark_pattern_reactive_bindings(sc, prop.value, depth + 1)
-				}
+			for &prop in p.properties {
+				_mark_pattern_reactive_bindings(sc, prop.value, depth + 1)
 			}
 			if p.rest != nil {
 				_mark_pattern_reactive_bindings(sc, p.rest.argument, depth + 1)

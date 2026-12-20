@@ -57,7 +57,6 @@ _parse_object_expression_non_empty :: #force_no_inline proc(
 			key_span := lexer.token_span(tok)
 			key_name := lexer.token_raw_unchecked(&p.lex, tok)
 			bump_any(p)
-			key_node := alloc_ident_name(p, key_span, {}, key_name)
 
 			if intrinsics.likely(eat(p, .Colon)) {
 				val := parse_assignment_expression_or_higher(p)
@@ -65,33 +64,14 @@ _parse_object_expression_non_empty :: #force_no_inline proc(
 				if intrinsics.unlikely(has_any_error(p)) {
 					prop_span = span_enclosing(prop_span, key_span, ast.expr_span(val))
 				}
-				prop := alloc_node(
-					p,
-					ast.Object_Property{
-						span  = prop_span,
-						kind  = .Init,
-						key   = key_node,
-						value = val,
-					},
-					.Object_Property,
-				)
+				prop := alloc_object_property_ident(p, prop_span, .Init, {}, key_span, {}, key_name, val)
 				small_buf_push(&props, ast.Object_Property_Kind(prop), p.a)
 			} else if at(p, .Comma) || at(p, .R_Curly) {
 				val_ref := alloc_ident_ref(p, key_span, key_name)
-				prop := alloc_node(
-					p,
-					ast.Object_Property{
-						span  = key_span,
-						kind  = .Init,
-						flags = {.Shorthand},
-						key   = key_node,
-						value = val_ref,
-					},
-					.Object_Property,
-				)
+				prop := alloc_object_property_ident(p, key_span, .Init, {.Shorthand}, key_span, {}, key_name, val_ref)
 				small_buf_push(&props, ast.Object_Property_Kind(prop), p.a)
 			} else {
-				prop := _parse_object_ident_property_rest(p, prop_start, key_node)
+				prop := _parse_object_ident_property_rest(p, prop_start, key_span, key_name)
 				small_buf_push(&props, prop, p.a)
 			}
 
@@ -256,9 +236,11 @@ _parse_object_spread :: #force_no_inline proc(
 _parse_object_ident_property_rest :: #force_no_inline proc(
 	p: ^Parser,
 	prop_start: u32,
-	key_node: ^ast.Ident_Name,
+	key_span: sp.Span,
+	key_name: string,
 ) -> ast.Object_Property_Kind {
 	if at(p, .L_Paren) || (is_ts(p) && at(p, .L_Angle)) {
+		key_node := alloc_ident_name(p, key_span, {}, key_name)
 		fn := parse_method(p, false, false, false, false)
 		return alloc_node(
 			p,
@@ -273,8 +255,8 @@ _parse_object_ident_property_rest :: #force_no_inline proc(
 		)
 	}
 
-	val_ref := alloc_ident_ref(p, key_node.span, key_node.name)
-	prop_span := key_node.span
+	val_ref := alloc_ident_ref(p, key_span, key_name)
+	prop_span := key_span
 	if at(p, .Eq) {
 		eq_span := lexer.token_span(p.cur_tok)
 		bump_any(p)
@@ -283,20 +265,10 @@ _parse_object_ident_property_rest :: #force_no_inline proc(
 			span        = eq_span,
 			initializer = init_expr,
 		}
-		prop_span = span_enclosing(end_span(p, prop_start), key_node.span, ast.expr_span(init_expr))
+		prop_span = span_enclosing(end_span(p, prop_start), key_span, ast.expr_span(init_expr))
 	}
 
-	return alloc_node(
-		p,
-		ast.Object_Property{
-			span  = prop_span,
-			kind  = .Init,
-			flags = {.Shorthand},
-			key   = key_node,
-			value = val_ref,
-		},
-		.Object_Property,
-	)
+	return alloc_object_property_ident(p, prop_span, .Init, {.Shorthand}, key_span, {}, key_name, val_ref)
 }
 
 @(private = "file", require_results)
@@ -461,16 +433,13 @@ _parse_object_property_slow :: #force_no_inline proc(p: ^Parser) -> ast.Object_P
 		if computed {
 			flags += {.Computed}
 		}
-		return alloc_node(
+		return alloc_object_property_key(
 			p,
-			ast.Object_Property{
-				span  = span_enclosing(end_span(p, prop_start), ast.property_key_span(key), ast.expr_span(val)),
-				kind  = .Init,
-				flags = flags,
-				key   = key,
-				value = val,
-			},
-			.Object_Property,
+			span_enclosing(end_span(p, prop_start), ast.property_key_span(key), ast.expr_span(val)),
+			.Init,
+			flags,
+			key,
+			val,
 		)
 	}
 
@@ -532,17 +501,7 @@ _parse_object_property_slow :: #force_no_inline proc(p: ^Parser) -> ast.Object_P
 				prop_span = span_enclosing(end_span(p, prop_start), ident_key.span, ast.expr_span(init_expr))
 			}
 
-			return alloc_node(
-				p,
-				ast.Object_Property{
-					span  = prop_span,
-					kind  = .Init,
-					flags = {.Shorthand},
-					key   = key,
-					value = val_ref,
-				},
-				.Object_Property,
-			)
+			return alloc_object_property_key(p, prop_span, .Init, {.Shorthand}, key, val_ref)
 		}
 	}
 
@@ -558,16 +517,13 @@ _parse_object_property_slow :: #force_no_inline proc(p: ^Parser) -> ast.Object_P
 	if computed {
 		flags += {.Computed}
 	}
-	return alloc_node(
+	return alloc_object_property_key(
 		p,
-		ast.Object_Property{
-			span  = span_enclosing(end_span(p, prop_start), ast.property_key_span(key), ast.expr_span(val)),
-			kind  = .Init,
-			flags = flags,
-			key   = key,
-			value = val,
-		},
-		.Object_Property,
+		span_enclosing(end_span(p, prop_start), ast.property_key_span(key), ast.expr_span(val)),
+		.Init,
+		flags,
+		key,
+		val,
 	)
 }
 

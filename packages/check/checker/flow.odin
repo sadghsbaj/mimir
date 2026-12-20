@@ -5365,7 +5365,7 @@ _get_destructured_binding_info :: proc(
 		if _, is_op := f.nodes[gp_id].(^ast.Object_Pattern); !is_op {
 			return {}, false
 		}
-		ka, kok := _property_key_atom(c, file_id, par.key, par.computed)
+		ka, kok := _property_key_atom(c, file_id, ast.binding_property_key(par), par.computed)
 		if !kok {
 			return {}, false
 		}
@@ -5551,7 +5551,7 @@ _lookup_aliased_base_prop_chain :: proc(
 						if vd, is_vd := f.nodes[owner_id].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init != nil {
 							init_t := _extract_flow_target(c, file_id, vd.init)
 							if init_t.valid && !init_t.is_this && init_t.base_sym == target_base_sym && init_t.prop_len == 0 {
-								if prop_atom, kok := _property_key_atom(c, file_id, par.key, par.computed); kok {
+								if prop_atom, kok := _property_key_atom(c, file_id, ast.binding_property_key(par), par.computed); kok {
 									chain[0] = prop_atom
 									return chain, 1, true
 								}
@@ -5615,7 +5615,7 @@ _lookup_sibling_destr_prop :: proc(
 	#partial switch par in f.nodes[par_id] {
 	case ^ast.Binding_Property:
 		if par != nil && int(par_id) < len(f.parents) && f.parents[par_id] == pattern_node {
-			return _property_key_atom(c, file_id, par.key, par.computed)
+			return _property_key_atom(c, file_id, ast.binding_property_key(par), par.computed)
 		}
 	case ^ast.Array_Pattern:
 		if par != nil && par_id == pattern_node {

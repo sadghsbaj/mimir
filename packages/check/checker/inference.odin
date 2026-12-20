@@ -650,7 +650,7 @@ _infer_non_sensitive_subexprs :: proc(
 			if !is_op || op == nil || op.value == nil {
 				continue
 			}
-			key_atom, key_ok := _property_key_atom(c, file_id, op.key, .Computed in op.flags)
+			key_atom, key_ok := _property_key_atom(c, file_id, ast.object_property_key(op), .Computed in op.flags)
 			if !key_ok || key_atom == str.ATOM_NONE {
 				continue
 			}
@@ -772,7 +772,7 @@ _materialize_contextual_target_for_expr :: proc(
 			switch p in pk {
 			case ^ast.Object_Property:
 				if p != nil {
-					key_atom, key_ok = _property_key_atom(c, file_id, p.key, .Computed in p.flags)
+					key_atom, key_ok = _property_key_atom(c, file_id, ast.object_property_key(p), .Computed in p.flags)
 					sub_val = p.value
 				}
 			case ^ast.Object_Method_Property:
@@ -811,7 +811,7 @@ _materialize_contextual_target_for_expr :: proc(
 			if !is_op || op == nil || op.value == nil {
 				continue
 			}
-			key_atom, key_ok := _property_key_atom(c, file_id, op.key, .Computed in op.flags)
+			key_atom, key_ok := _property_key_atom(c, file_id, ast.object_property_key(op), .Computed in op.flags)
 			if !key_ok {
 				continue
 			}
@@ -848,7 +848,7 @@ _materialize_contextual_target_for_expr :: proc(
 				if !is_op || op == nil || op.value == nil {
 					continue
 				}
-				key_atom, key_ok := _property_key_atom(c, file_id, op.key, .Computed in op.flags)
+				key_atom, key_ok := _property_key_atom(c, file_id, ast.object_property_key(op), .Computed in op.flags)
 				if key_ok && key_atom == p.name {
 					np.type_id = _materialize_contextual_target_for_expr(c, file_id, op.value, p.type_id, depth + 1)
 					break

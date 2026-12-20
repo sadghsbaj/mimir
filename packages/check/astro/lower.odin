@@ -599,10 +599,8 @@ _collect_pattern_bindings :: proc(pat: js_ast.Binding_Pattern, cb: proc(ud: rawp
 		}
 	case ^js_ast.Object_Pattern:
 		if p != nil {
-			for pr in p.properties {
-				if pr != nil {
-					_collect_pattern_bindings(pr.value, cb, ud, depth + 1)
-				}
+			for &pr in p.properties {
+				_collect_pattern_bindings(pr.value, cb, ud, depth + 1)
 			}
 			if p.rest != nil {
 				_collect_pattern_bindings(p.rest.argument, cb, ud, depth + 1)
@@ -2119,7 +2117,7 @@ _extract_define_vars_keys :: proc(
 		}
 		kname := ""
 		kspan := op.span
-		#partial switch k in op.key {
+		#partial switch k in js_ast.object_property_key(op) {
 		case ^js_ast.Ident_Name:
 			if k != nil {
 				kname = k.name

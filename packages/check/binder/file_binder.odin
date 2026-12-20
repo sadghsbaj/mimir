@@ -1350,10 +1350,8 @@ _bind_pattern_assignment_flow :: proc(b: ^File_Binder, pat: ast.Binding_Pattern)
 		}
 	case ^ast.Object_Pattern:
 		if p != nil {
-			for prop in p.properties {
-				if prop != nil {
-					_bind_pattern_assignment_flow(b, prop.value)
-				}
+			for &prop in p.properties {
+				_bind_pattern_assignment_flow(b, prop.value)
 			}
 			if p.rest != nil {
 				_bind_pattern_assignment_flow(b, p.rest.argument)
@@ -1416,12 +1414,9 @@ _bind_binding_pattern :: proc(
 	case ^ast.Object_Pattern:
 		if p != nil {
 			_record_node(b, p.id, p, parent_id)
-			for prop in p.properties {
-				if prop == nil {
-					continue
-				}
-				_record_node(b, prop.id, prop, p.id)
-				_bind_property_key(b, prop.key, prop.id, prop.computed)
+			for &prop in p.properties {
+				_record_node(b, prop.id, &prop, p.id)
+				_bind_property_key(b, ast.binding_property_key(&prop), prop.id, prop.computed)
 				_bind_binding_pattern(b, prop.value, prop.id, scope_container, flags, excludes, is_exported, is_param)
 			}
 			if p.rest != nil {
@@ -3058,7 +3053,7 @@ _bind_expr :: proc(b: ^File_Binder, expr: ast.Expr, parent_id: syntax.Node_Id) {
 				case ^ast.Object_Property:
 					if pr != nil {
 						_record_node(b, pr.id, pr, e.id)
-						_bind_property_key(b, pr.key, pr.id, .Computed in pr.flags)
+						_bind_property_key(b, ast.object_property_key(pr), pr.id, .Computed in pr.flags)
 						_bind_expr(b, pr.value, pr.id)
 					}
 				case ^ast.Object_Method_Property:
@@ -3621,9 +3616,10 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 			return
 		}
 		_record_node(b, s.id, s, parent_id)
-		_bind_property_key(b, s.key, s.id, s.computed)
+		skey := ast.ts_property_signature_key(s)
+		_bind_property_key(b, skey, s.id, s.computed)
 		if owner_sym != SYMBOL_ID_NONE {
-			if name_atom, has_name := _property_key_atom(b, s.key, s.computed); has_name {
+			if name_atom, has_name := _property_key_atom(b, skey, s.computed); has_name {
 				flags := Check_Symbol_Flags{.Property}
 				if s.optional {
 					flags += {.Optional}

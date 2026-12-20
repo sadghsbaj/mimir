@@ -1240,10 +1240,8 @@ _push_tpl_dollar_shadow_from_pattern :: proc(
 		}
 	case ^js_ast.Object_Pattern:
 		if p != nil {
-			for prop in p.properties {
-				if prop != nil {
-					_push_tpl_dollar_shadow_from_pattern(st, prop.value, depth + 1)
-				}
+			for &prop in p.properties {
+				_push_tpl_dollar_shadow_from_pattern(st, prop.value, depth + 1)
 			}
 			if p.rest != nil {
 				_push_tpl_dollar_shadow_from_pattern(st, p.rest.argument, depth + 1)
@@ -1317,10 +1315,8 @@ _push_dollar_shadow_from_pattern :: proc(
 		}
 	case ^js_ast.Object_Pattern:
 		if p != nil {
-			for prop in p.properties {
-				if prop != nil {
-					_push_dollar_shadow_from_pattern(sc, prop.value, depth + 1)
-				}
+			for &prop in p.properties {
+				_push_dollar_shadow_from_pattern(sc, prop.value, depth + 1)
 			}
 			if p.rest != nil {
 				_push_dollar_shadow_from_pattern(sc, p.rest.argument, depth + 1)

@@ -298,7 +298,7 @@ test_bound_names_zero_alloc_and_all_constructs :: proc(t: ^testing.T) {
 		shorthand = true,
 		value     = &assign_d,
 	}
-	inner_obj_props := [1]^ast.Binding_Property{&prop_d}
+	inner_obj_props := [1]ast.Binding_Property{prop_d}
 	inner_obj := ast.Object_Pattern{
 		properties = inner_obj_props[:],
 	}
@@ -326,7 +326,7 @@ test_bound_names_zero_alloc_and_all_constructs :: proc(t: ^testing.T) {
 	prop_b := ast.Binding_Property{
 		value = &arr_pat,
 	}
-	outer_props := [2]^ast.Binding_Property{&prop_a, &prop_b}
+	outer_props := [2]ast.Binding_Property{prop_a, prop_b}
 	outer_obj := ast.Object_Pattern{
 		properties = outer_props[:],
 	}

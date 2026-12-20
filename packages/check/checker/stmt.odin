@@ -343,11 +343,8 @@ _bind_pattern_types :: proc(
 		omitted_keys, _ := make([dynamic]str.Atom, 0, len(p.properties), c.heap_alloc)
 		defer delete(omitted_keys)
 
-		for prop in p.properties {
-			if prop == nil {
-				continue
-			}
-			key_atom, key_ok := _property_key_atom(c, file_id, prop.key, prop.computed)
+		for &prop in p.properties {
+			key_atom, key_ok := _property_key_atom(c, file_id, ast.binding_property_key(&prop), prop.computed)
 			prop_t := ct.TYPE_ANY
 			if key_ok {
 				_, _ = append(&omitted_keys, key_atom)

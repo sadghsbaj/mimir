@@ -3724,7 +3724,7 @@ _visit_object_expr :: proc(b: ^Semantic_Builder, obj: ^ast.Object_Expr) {
 		case ^ast.Object_Property:
 			if p != nil {
 				_enter_node(b, p, p.id)
-				_visit_property_key(b, p.key)
+				_visit_property_key(b, ast.object_property_key(p))
 				_visit_expr(b, p.value)
 				_leave_node_no_check(b)
 			}
@@ -4317,13 +4317,11 @@ _visit_binding_pattern :: proc(b: ^Semantic_Builder, pat: ast.Binding_Pattern) {
 	case ^ast.Object_Pattern:
 		if p != nil {
 			_enter_node(b, p, p.id)
-			for prop in p.properties {
-				if prop != nil {
-					_enter_node(b, prop, prop.id)
-					_visit_property_key(b, prop.key)
-					_visit_binding_pattern(b, prop.value)
-					_leave_node(b, prop)
-				}
+			for &prop in p.properties {
+				_enter_node(b, &prop, prop.id)
+				_visit_property_key(b, ast.binding_property_key(&prop))
+				_visit_binding_pattern(b, prop.value)
+				_leave_node(b, &prop)
 			}
 			if p.rest != nil {
 				_visit_binding_rest_element(b, p.rest)
@@ -4758,7 +4756,7 @@ _visit_ts_signature :: proc(b: ^Semantic_Builder, sig: ast.Ts_Signature) {
 			if s.computed {
 				b.current_reference_flags = {.Value_As_Type}
 			}
-			_visit_property_key(b, s.key)
+			_visit_property_key(b, ast.ts_property_signature_key(s))
 			b.current_reference_flags = {}
 			if s.type_annotation != nil {
 				_visit_ts_type_annotation(b, s.type_annotation)

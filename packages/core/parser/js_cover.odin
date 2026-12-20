@@ -1009,21 +1009,12 @@ cover_assign_target_to_binding_pattern :: proc(
 		}
 	case ^ast.Object_Assign_Target:
 		if t != nil {
-			props: Small_Buf(^ast.Binding_Property, 4) = ---
-	small_buf_init(&props)
+			props: Small_Buf(ast.Binding_Property, 4) = ---
+			small_buf_init(&props)
 			for prop in t.properties {
 				switch v in prop {
 				case ^ast.Assign_Target_Property_Ident:
-					key_name := alloc_node(
-						p,
-						ast.Ident_Name{span = v.binding.span, name = v.binding.name},
-						.Ident_Name,
-					)
-					bi := alloc_node(
-						p,
-						ast.Binding_Ident{span = v.binding.span, name = v.binding.name},
-						.Binding_Ident,
-					)
+					bi := alloc_binding_ident(p, v.binding.span, v.binding.name)
 					val: ast.Binding_Pattern = bi
 					if v.init != nil {
 						val = alloc_node(
@@ -1036,18 +1027,11 @@ cover_assign_target_to_binding_pattern :: proc(
 							.Assignment_Pattern,
 						)
 					}
-					bp := alloc_node(
-						p,
-						ast.Binding_Property{
-							span      = v.span,
-							shorthand = true,
-							computed  = false,
-							key       = key_name,
-							value     = val,
-						},
-						.Binding_Property,
-					)
-					small_buf_push(&props, bp, p.a)
+					if slot := small_buf_push_slot(&props, p.a); intrinsics.likely(slot != nil) {
+						init_binding_property_ident_slot(p, slot, v.span, true, v.binding.span, {}, v.binding.name, val)
+					} else {
+						handle_oom(p)
+					}
 				case ^ast.Assign_Target_Property_Property:
 					val: ast.Binding_Pattern
 					switch b in v.binding {
@@ -1065,18 +1049,11 @@ cover_assign_target_to_binding_pattern :: proc(
 					case ast.Assign_Target:
 						val = cover_assign_target_to_binding_pattern(p, b)
 					}
-					bp := alloc_node(
-						p,
-						ast.Binding_Property{
-							span      = v.span,
-							shorthand = false,
-							computed  = v.computed,
-							key       = v.name,
-							value     = val,
-						},
-						.Binding_Property,
-					)
-					small_buf_push(&props, bp, p.a)
+					if slot := small_buf_push_slot(&props, p.a); intrinsics.likely(slot != nil) {
+						init_binding_property_key_slot(p, slot, v.span, false, v.computed, v.name, val)
+					} else {
+						handle_oom(p)
+					}
 				}
 			}
 			rest: ^ast.Binding_Rest_Element = nil
@@ -1622,7 +1599,7 @@ _object_expr_to_assign_target :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^ast
 					ast.Assign_Target_Property_Property{
 						span     = v.span,
 						computed = .Computed in v.flags,
-						name     = v.key,
+						name     = ast.object_property_key(v),
 						binding  = binding,
 					},
 					.Assign_Target_Property_Property,
@@ -1720,7 +1697,7 @@ _object_expr_to_binding_pattern :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^a
 		)
 	}
 
-	props: Small_Buf(^ast.Binding_Property, 4) = ---
+	props: Small_Buf(ast.Binding_Property, 4) = ---
 	small_buf_init(&props)
 	rest: ^ast.Binding_Rest_Element = nil
 
@@ -1765,7 +1742,7 @@ _object_expr_to_binding_pattern :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^a
 				ident_ref, _ := v.value.(^ast.Ident_Ref)
 				bi_span := ident_ref.span if ident_ref != nil else v.span
 				bi_name := ident_ref.name if ident_ref != nil else ""
-				bi := alloc_node(p, ast.Binding_Ident{span = bi_span, name = bi_name}, .Binding_Ident)
+				bi := alloc_binding_ident(p, bi_span, bi_name)
 				val: ast.Binding_Pattern = bi
 				if entry, has_init := p.state.cover_initialized_name[v.span.start]; has_init {
 					delete_key(&p.state.cover_initialized_name, v.span.start)
@@ -1779,32 +1756,18 @@ _object_expr_to_binding_pattern :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^a
 						.Assignment_Pattern,
 					)
 				}
-				bp := alloc_node(
-					p,
-					ast.Binding_Property{
-						span      = v.span,
-						shorthand = true,
-						computed  = false,
-						key       = v.key,
-						value     = val,
-					},
-					.Binding_Property,
-				)
-				small_buf_push(&props, bp, p.a)
+				if slot := small_buf_push_slot(&props, p.a); intrinsics.likely(slot != nil) {
+					init_binding_property_from_obj_prop_slot(p, slot, v.span, true, false, v, val)
+				} else {
+					handle_oom(p)
+				}
 			} else {
 				val := cover_expr_to_binding_pattern(p, v.value)
-				bp := alloc_node(
-					p,
-					ast.Binding_Property{
-						span      = v.span,
-						shorthand = false,
-						computed  = .Computed in v.flags,
-						key       = v.key,
-						value     = val,
-					},
-					.Binding_Property,
-				)
-				small_buf_push(&props, bp, p.a)
+				if slot := small_buf_push_slot(&props, p.a); intrinsics.likely(slot != nil) {
+					init_binding_property_from_obj_prop_slot(p, slot, v.span, false, .Computed in v.flags, v, val)
+				} else {
+					handle_oom(p)
+				}
 			}
 		}
 	}

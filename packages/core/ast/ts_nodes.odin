@@ -175,8 +175,8 @@ Ts_Property_Signature :: struct {
 	computed:        bool,
 	optional:        bool,
 	readonly:        bool,
-	_pad:            u8,
-	key:             Property_Key,
+	ident_key:       Ident_Name,   // valid iff key == nil (inline — zero extra alloc)
+	key:             Property_Key, // non-nil for computed / literal / non-Ident_Name keys
 	type_annotation: Ts_Type,
 }
 

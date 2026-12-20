@@ -636,6 +636,72 @@ test_header_extraction_nil_and_wrapper_safety :: proc(t: ^testing.T) {
 		testing.expect(t, false, "qualified Ts_Type_Reference must return r.qualified")
 	}
 
+	// Inline Ident_Name key vs explicit Property_Key helpers
+	testing.expect(t, ts_property_signature_key(nil) == nil, "nil Ts_Property_Signature key must be nil")
+	testing.expect(t, object_property_key(nil) == nil, "nil Object_Property key must be nil")
+	testing.expect(t, binding_property_key(nil) == nil, "nil Binding_Property key must be nil")
+
+	psig_inline := Ts_Property_Signature{
+		span      = sp.from_bounds(0, 10),
+		ident_key = Ident_Name{span = sp.from_bounds(0, 3), name = "foo"},
+	}
+	if pk_id, ok := ts_property_signature_key(&psig_inline).(^Ident_Name); ok {
+		testing.expect_value(t, pk_id, &psig_inline.ident_key)
+		testing.expect_value(t, pk_id.name, "foo")
+	} else {
+		testing.expect(t, false, "inline Ts_Property_Signature must return &n.ident_key")
+	}
+	psig_str_key := String_Literal{span = sp.from_bounds(0, 5), raw = `"bar"`}
+	psig_explicit := Ts_Property_Signature{
+		span = sp.from_bounds(0, 12),
+		key  = &psig_str_key,
+	}
+	if pk_str, ok := ts_property_signature_key(&psig_explicit).(^String_Literal); ok {
+		testing.expect_value(t, pk_str, &psig_str_key)
+	} else {
+		testing.expect(t, false, "explicit Ts_Property_Signature must return n.key")
+	}
+
+	oprop_inline := Object_Property{
+		span      = sp.from_bounds(0, 6),
+		ident_key = Ident_Name{span = sp.from_bounds(0, 1), name = "a"},
+	}
+	if pk_id, ok := object_property_key(&oprop_inline).(^Ident_Name); ok {
+		testing.expect_value(t, pk_id, &oprop_inline.ident_key)
+		testing.expect_value(t, pk_id.name, "a")
+	} else {
+		testing.expect(t, false, "inline Object_Property must return &n.ident_key")
+	}
+	oprop_explicit := Object_Property{
+		span = sp.from_bounds(0, 8),
+		key  = &psig_str_key,
+	}
+	if pk_str, ok := object_property_key(&oprop_explicit).(^String_Literal); ok {
+		testing.expect_value(t, pk_str, &psig_str_key)
+	} else {
+		testing.expect(t, false, "explicit Object_Property must return n.key")
+	}
+
+	bprop_inline := Binding_Property{
+		span      = sp.from_bounds(0, 4),
+		ident_key = Ident_Name{span = sp.from_bounds(0, 2), name = "to"},
+	}
+	if pk_id, ok := binding_property_key(&bprop_inline).(^Ident_Name); ok {
+		testing.expect_value(t, pk_id, &bprop_inline.ident_key)
+		testing.expect_value(t, pk_id.name, "to")
+	} else {
+		testing.expect(t, false, "inline Binding_Property must return &n.ident_key")
+	}
+	bprop_explicit := Binding_Property{
+		span = sp.from_bounds(0, 9),
+		key  = &psig_str_key,
+	}
+	if pk_str, ok := binding_property_key(&bprop_explicit).(^String_Literal); ok {
+		testing.expect_value(t, pk_str, &psig_str_key)
+	} else {
+		testing.expect(t, false, "explicit Binding_Property must return n.key")
+	}
+
 	testing.expect_value(t, for_init_span(&vdecl), sp.from_bounds(0, 12))
 	testing.expect_value(t, for_init_span(Expr(&ident)), sp.from_bounds(3, 8))
 	testing.expect_value(t, for_left_span(&vdecl), sp.from_bounds(0, 12))

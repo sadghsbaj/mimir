@@ -20,10 +20,8 @@ bound_names_of_pattern :: proc(pattern: ast.Binding_Pattern, cb: Bound_Name_Call
 		}
 	case ^ast.Object_Pattern:
 		if p != nil {
-			for prop in p.properties {
-				if prop != nil {
-					bound_names_of_pattern(prop.value, cb, user_data)
-				}
+			for &prop in p.properties {
+				bound_names_of_pattern(prop.value, cb, user_data)
 			}
 			if p.rest != nil {
 				bound_names_of_pattern(p.rest.argument, cb, user_data)
