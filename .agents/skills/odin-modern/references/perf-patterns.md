@@ -5,13 +5,15 @@
 
 ---
 
-## 1. Engineering Discipline: Correctness First, Profile-Guided Tuning Second
+## 1. Engineering Discipline: Day-1 Architecture Checklist & Profile-Guided Tuning
 
-1. **Good defaults from line 1 (low-risk, high-value, keep code clean):**
-   - Arena-backed AST/IR (`mimir:arena`), zero-copy source slices, `skip_module_record = true` for embedded parsers, `Embedded_Session` reuse for embedded JS/TS expressions, stack-backed `Scratch` buffers for recursive parser children/attrs, and packed struct field ordering.
-2. **Micro-optimizations ONLY after correctness gates pass:**
-   - Do **not** complicate a new parser/pass with `= ---`, manual uninit writes, or tricky fused SIMD before unit, conformance, fuzz, leak-tracking, and ASan tests are green.
-   - Once green, profile with `perf` + `objdump` and target the actual top hotspots. Re-run the full verification gate (including ASan + tight-arena OOM + corpus tests) after every optimization round.
+1. **Day-1 Defaults (build right from line 1 — zero extra complexity, prevents expensive later rewrites):**
+   - **Memory & data layout:** Arena-backed AST/IR (`mimir:arena`), zero-copy source slices, descending-alignment struct field packing (`#assert(size_of(...))`), flat primary unions (`<= 16 B`), and value-inlined slices (`[]T` instead of `[]^T`) for small uniform elements.
+   - **Calling convention & cold isolation:** Design hot engine passes (arena bump, lexer, parser, IR emitter, lint/format hot loops) as `proc "contextless"` from day 1; isolate `runtime.default_context()`, error emission, OOM, and rare fallbacks into `@(cold) #force_no_inline` helpers so hot frames stay small and L1i-friendly.
+   - **Common-case structure:** Provide simple 0/1-element fast paths, dense `@(rodata) [256]u8` dispatch LUTs over long `if/else` chains, stack-backed `Scratch($T)` buffers for recursive lists, `skip_module_record = true` for embedded parsers, and `Embedded_Session` reuse for embedded expressions.
+2. **Micro-optimizations ONLY after correctness gates pass (`perf` + `objdump` guided):**
+   - Do **not** complicate a new parser/pass with `= ---`, manual `alloc_uninit` writes, branchless `cmove` tricks, or fused SIMD before unit, conformance, fuzz, leak-tracking, and ASan tests are green.
+   - Once green, profile with `perf` + `objdump` on both ARM64 and x86_64 and target the actual top hotspots. Re-run the full verification gate (including ASan + tight-arena OOM + corpus tests) after every optimization round.
 
 ---
 
