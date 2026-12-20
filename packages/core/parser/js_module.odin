@@ -55,28 +55,40 @@ parse_import_declaration :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 
 	// TypeScript `import type ...` disambiguation.
 	if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-		lex_cp := lex_checkpoint(p)
-		next := lexer.next_token(&p.lex)
-		if next.kind == .L_Curly || next.kind == .Star {
-			import_kind = .Type
-			advance_to(p, next)
-		} else if next.kind != .From && next.kind != .Comma && next.kind != .Eq && is_binding_identifier(p, next.kind) {
-			import_kind = .Type
-			advance_to(p, next)
-		} else if next.kind == .From {
-			// `import type from from "mod"` -> type-only default import named `from`;
-			// `import type from "mod"` -> value default import named `type`.
-			lex_cp2 := lex_checkpoint(p)
-			is_type_from := lexer.next_token(&p.lex).kind == .From
-			if is_type_from {
-				lexer.rewind(&p.lex, lex_cp2)
+		handled := false
+		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+			if b == '{' || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' {
+				import_kind = .Type
+				bump_any(p)
+				handled = true
+			} else if b == ',' || b == '=' {
+				handled = true
+			}
+		}
+		if !handled {
+			lex_cp := lex_checkpoint(p)
+			next := lexer.next_token(&p.lex)
+			if next.kind == .L_Curly || next.kind == .Star {
 				import_kind = .Type
 				advance_to(p, next)
+			} else if next.kind != .From && next.kind != .Comma && next.kind != .Eq && is_binding_identifier(p, next.kind) {
+				import_kind = .Type
+				advance_to(p, next)
+			} else if next.kind == .From {
+				// `import type from from "mod"` -> type-only default import named `from`;
+				// `import type from "mod"` -> value default import named `type`.
+				lex_cp2 := lex_checkpoint(p)
+				is_type_from := lexer.next_token(&p.lex).kind == .From
+				if is_type_from {
+					lexer.rewind(&p.lex, lex_cp2)
+					import_kind = .Type
+					advance_to(p, next)
+				} else {
+					lexer.rewind(&p.lex, lex_cp)
+				}
 			} else {
 				lexer.rewind(&p.lex, lex_cp)
 			}
-		} else {
-			lexer.rewind(&p.lex, lex_cp)
 		}
 	}
 
@@ -338,17 +350,39 @@ parse_export_declaration :: #force_no_inline proc(p: ^Parser, decorators: []^ast
 
 	// TypeScript `export type { ... }` and `export type * [as ns] from "..."`.
 	if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-		lex_cp := lex_checkpoint(p)
-		next := lexer.next_token(&p.lex)
-		if next.kind == .L_Curly {
-			advance_to(p, next)
-			return _parse_export_named_or_from_declaration(p, start, decorators, .Type)
+		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+			if b == '{' {
+				bump_any(p)
+				return _parse_export_named_or_from_declaration(p, start, decorators, .Type)
+			}
+			if b != '*' && b != '/' && b != '\n' && b != '\r' && b != '\v' && b != '\f' && b != '<' && b != '-' {
+				// Cannot be `export type { ... }` or `export type * ...` (e.g. `export type Foo = ...`).
+			} else {
+				lex_cp := lex_checkpoint(p)
+				next := lexer.next_token(&p.lex)
+				if next.kind == .L_Curly {
+					advance_to(p, next)
+					return _parse_export_named_or_from_declaration(p, start, decorators, .Type)
+				}
+				if next.kind == .Star {
+					advance_to(p, next)
+					return _parse_export_all_declaration(p, start, decorators, .Type)
+				}
+				lexer.rewind(&p.lex, lex_cp)
+			}
+		} else {
+			lex_cp := lex_checkpoint(p)
+			next := lexer.next_token(&p.lex)
+			if next.kind == .L_Curly {
+				advance_to(p, next)
+				return _parse_export_named_or_from_declaration(p, start, decorators, .Type)
+			}
+			if next.kind == .Star {
+				advance_to(p, next)
+				return _parse_export_all_declaration(p, start, decorators, .Type)
+			}
+			lexer.rewind(&p.lex, lex_cp)
 		}
-		if next.kind == .Star {
-			advance_to(p, next)
-			return _parse_export_all_declaration(p, start, decorators, .Type)
-		}
-		lexer.rewind(&p.lex, lex_cp)
 	}
 
 	// 1. `export default ...`
@@ -471,32 +505,52 @@ _parse_named_import_specifiers :: proc(
 		//   3. `{ type X }` / `{ type X as Y }` / `{ type "str" as Y }` -> type-only specifier
 		//   4. `{ type as as X }` -> type-only specifier `as` aliased as `X`
 		if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-			lex_cp := lex_checkpoint(p)
-			next := lexer.next_token(&p.lex)
-			is_type_mod := false
-			if next.kind == .As && !lexer.token_is_escaped(next) {
-				lex_cp2 := lex_checkpoint(p)
-				t2 := lexer.next_token(&p.lex)
-				if t2.kind == .As && !lexer.token_is_escaped(t2) {
+			handled := false
+			if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+				if b == ',' || b == '}' {
+					handled = true
+				} else if (b >= 'A' && b <= 'Z') || (b >= 'b' && b <= 'z') || b == '_' || b == '$' || b == '"' || b == '\'' {
+					if decl_import_kind == .Type {
+						_ = error_at(
+							p,
+							diag.DIAG_T_INVALID_IMPORT_EXPORT,
+							lexer.token_span(p.cur_tok),
+							"duplicate_type_modifier_in_import",
+						)
+					}
+					spec_import_kind = .Type
+					bump_any(p)
+					handled = true
+				}
+			}
+			if !handled {
+				lex_cp := lex_checkpoint(p)
+				next := lexer.next_token(&p.lex)
+				is_type_mod := false
+				if next.kind == .As && !lexer.token_is_escaped(next) {
+					lex_cp2 := lex_checkpoint(p)
+					t2 := lexer.next_token(&p.lex)
+					if t2.kind == .As && !lexer.token_is_escaped(t2) {
+						is_type_mod = true
+					}
+					lexer.rewind(&p.lex, lex_cp2)
+				} else if next.kind == .Str || lexer.kind_is_identifier_name(next.kind) {
 					is_type_mod = true
 				}
-				lexer.rewind(&p.lex, lex_cp2)
-			} else if next.kind == .Str || lexer.kind_is_identifier_name(next.kind) {
-				is_type_mod = true
-			}
-			if is_type_mod {
-				if decl_import_kind == .Type {
-					_ = error_at(
-						p,
-						diag.DIAG_T_INVALID_IMPORT_EXPORT,
-						lexer.token_span(p.cur_tok),
-						"duplicate_type_modifier_in_import",
-					)
+				if is_type_mod {
+					if decl_import_kind == .Type {
+						_ = error_at(
+							p,
+							diag.DIAG_T_INVALID_IMPORT_EXPORT,
+							lexer.token_span(p.cur_tok),
+							"duplicate_type_modifier_in_import",
+						)
+					}
+					spec_import_kind = .Type
+					advance_to(p, next)
+				} else {
+					lexer.rewind(&p.lex, lex_cp)
 				}
-				spec_import_kind = .Type
-				advance_to(p, next)
-			} else {
-				lexer.rewind(&p.lex, lex_cp)
 			}
 		}
 
@@ -774,32 +828,52 @@ _parse_export_named_or_from_declaration :: proc(
 		//   3. `{ type X }` / `{ type X as Y }` / `{ type "str" as Y }` -> type-only specifier
 		//   4. `{ type as as X }` -> type-only specifier `as` aliased as `X`
 		if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-			lex_cp := lex_checkpoint(p)
-			next := lexer.next_token(&p.lex)
-			is_type_mod := false
-			if next.kind == .As && !lexer.token_is_escaped(next) {
-				lex_cp2 := lex_checkpoint(p)
-				t2 := lexer.next_token(&p.lex)
-				if t2.kind == .As && !lexer.token_is_escaped(t2) {
+			handled := false
+			if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+				if b == ',' || b == '}' {
+					handled = true
+				} else if (b >= 'A' && b <= 'Z') || (b >= 'b' && b <= 'z') || b == '_' || b == '$' || b == '"' || b == '\'' {
+					if decl_export_kind == .Type {
+						_ = error_at(
+							p,
+							diag.DIAG_T_INVALID_IMPORT_EXPORT,
+							lexer.token_span(p.cur_tok),
+							"duplicate_type_modifier_in_export",
+						)
+					}
+					spec_export_kind = .Type
+					bump_any(p)
+					handled = true
+				}
+			}
+			if !handled {
+				lex_cp := lex_checkpoint(p)
+				next := lexer.next_token(&p.lex)
+				is_type_mod := false
+				if next.kind == .As && !lexer.token_is_escaped(next) {
+					lex_cp2 := lex_checkpoint(p)
+					t2 := lexer.next_token(&p.lex)
+					if t2.kind == .As && !lexer.token_is_escaped(t2) {
+						is_type_mod = true
+					}
+					lexer.rewind(&p.lex, lex_cp2)
+				} else if next.kind == .Str || lexer.kind_is_identifier_name(next.kind) {
 					is_type_mod = true
 				}
-				lexer.rewind(&p.lex, lex_cp2)
-			} else if next.kind == .Str || lexer.kind_is_identifier_name(next.kind) {
-				is_type_mod = true
-			}
-			if is_type_mod {
-				if decl_export_kind == .Type {
-					_ = error_at(
-						p,
-						diag.DIAG_T_INVALID_IMPORT_EXPORT,
-						lexer.token_span(p.cur_tok),
-						"duplicate_type_modifier_in_export",
-					)
+				if is_type_mod {
+					if decl_export_kind == .Type {
+						_ = error_at(
+							p,
+							diag.DIAG_T_INVALID_IMPORT_EXPORT,
+							lexer.token_span(p.cur_tok),
+							"duplicate_type_modifier_in_export",
+						)
+					}
+					spec_export_kind = .Type
+					advance_to(p, next)
+				} else {
+					lexer.rewind(&p.lex, lex_cp)
 				}
-				spec_export_kind = .Type
-				advance_to(p, next)
-			} else {
-				lexer.rewind(&p.lex, lex_cp)
 			}
 		}
 

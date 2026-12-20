@@ -1381,6 +1381,27 @@ rewind :: proc(l: ^Lexer, cp: Lexer_Checkpoint) {
 	l.pos = cp.pos
 	l.host_brace_depth = cp.host_brace_depth
 	l.pending = cp.pending
+	if intrinsics.likely(
+		l.fast_flags == {} &&
+		len(l.trivia.comments) == cp.trivia.comments_len &&
+		len(l.trivia.irregular_whitespaces) == cp.trivia.irregular_whitespaces_len &&
+		(l.bag == nil || len(l.bag.items) == cp.diag_len) &&
+		len(l.escaped_strings) == int(cp.escaped_strings_len) &&
+		len(l.escaped_templates) == int(cp.escaped_templates_len) &&
+		len(l.deferred_module_errors) == cp.deferred_module_errors_len &&
+		cp.trivia.annotation_comments.ends == {},
+	) {
+		l.trivia.token_comments_start = cp.trivia.token_comments_start
+		l.trivia.processed = cp.trivia.comments_len
+		l.trivia.previous_token = cp.trivia.previous_token
+		l.trivia.annotation_comments = cp.trivia.annotation_comments
+		return
+	}
+	_rewind_slow(l, cp)
+}
+
+@(private = "file", cold)
+_rewind_slow :: #force_no_inline proc(l: ^Lexer, cp: Lexer_Checkpoint) {
 	if l.bag != nil && len(l.bag.items) > cp.diag_len {
 		diag.bag_rewind(l.bag, cp.diag_len)
 	}

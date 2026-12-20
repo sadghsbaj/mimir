@@ -651,7 +651,7 @@ _populate_exported_bindings :: proc(b: ^Module_Record_Builder, p: ^Parser) {
 
 	// TypeScript allows declaration merging of exported symbols (validated in semantic pass).
 	check_dups := !is_ts(p)
-	_ = reserve(&b.record.exported_bindings, min(total, 64))
+	_ = reserve(&b.record.exported_bindings, total)
 
 	if !check_dups {
 		for &ee in b.export_entries {
@@ -659,15 +659,17 @@ _populate_exported_bindings :: proc(b: ^Module_Record_Builder, p: ^Parser) {
 				continue
 			}
 			key := string(ee.export_name.name)
-			if key not_in b.record.exported_bindings {
-				b.record.exported_bindings[key] = ee.export_name.span
+			_, val_ptr, just_inserted, _ := map_entry(&b.record.exported_bindings, key)
+			if just_inserted && val_ptr != nil {
+				val_ptr^ = ee.export_name.span
 			}
 		}
 		if intrinsics.unlikely(len(b.skipped_exported_bindings) > 0) {
 			for sb in b.skipped_exported_bindings {
 				key := string(sb.name)
-				if key not_in b.record.exported_bindings {
-					b.record.exported_bindings[key] = sb.span
+				_, val_ptr, just_inserted, _ := map_entry(&b.record.exported_bindings, key)
+				if just_inserted && val_ptr != nil {
+					val_ptr^ = sb.span
 				}
 			}
 		}
@@ -734,8 +736,9 @@ _resolve_export_entries :: proc(b: ^Module_Record_Builder) {
 		import_index = make(map[string]int, len(imports) * 2, b.alloc)
 		for ie, i in imports {
 			key := string(ie.local_name.name)
-			if key not_in import_index {
-				import_index[key] = i
+			_, val_ptr, just_inserted, _ := map_entry(&import_index, key)
+			if just_inserted && val_ptr != nil {
+				val_ptr^ = i
 			}
 		}
 	}

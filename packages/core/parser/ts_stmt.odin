@@ -53,18 +53,83 @@ check_reserved_ts_type_name :: proc(
 
 // --- Lookahead & Dispatch ---
 
+// Zero-checkpoint 1-byte classification after `interface`, `type`, `module`, `namespace`:
+// +1: guaranteed same-line BindingIdentifier (never a reserved word, never `await`/`yield`).
+// +2: string literal quote (`"` or `'`) -> true for `module`/`namespace`, false for `interface`/`type`.
+// -1: guaranteed cannot start a same-line BindingIdentifier or string literal (excludes `\v`, `\f`, `/`, `<`, `-`, `\`).
+//  0: fall back to full lexer checkpoint (lowercase reserved-keyword starts, comments, escapes, non-ASCII).
+@(private = "file", rodata)
+_TS_DECL_IDENT_PEEK_LUT := [128]i8{
+	'A' ..= 'Z' = 1,
+	'_'         = 1,
+	'$'         = 1,
+	'g'         = 1,
+	'h'         = 1,
+	'j'         = 1,
+	'k'         = 1,
+	'l'         = 1,
+	'm'         = 1,
+	'o'         = 1,
+	'p'         = 1,
+	'q'         = 1,
+	'u'         = 1,
+	'x'         = 1,
+	'z'         = 1,
+	'"'         = 2,
+	'\''        = 2,
+	'\n'        = -1,
+	'\r'        = -1,
+	'='         = -1,
+	'('         = -1,
+	')'         = -1,
+	'['         = -1,
+	']'         = -1,
+	'{'         = -1,
+	'}'         = -1,
+	';'         = -1,
+	','         = -1,
+	'.'         = -1,
+	':'         = -1,
+	'?'         = -1,
+	'!'         = -1,
+	'+'         = -1,
+	'*'         = -1,
+	'%'         = -1,
+	'&'         = -1,
+	'|'         = -1,
+	'^'         = -1,
+	'~'         = -1,
+	'>'         = -1,
+	'0' ..= '9' = -1,
+	'@'         = -1,
+	'#'         = -1,
+	'`'         = -1,
+}
+
 // Return true iff the parser cursor is at the start of a TypeScript declaration statement.
 @(require_results)
-at_start_of_ts_declaration :: proc(p: ^Parser) -> bool {
+at_start_of_ts_declaration :: proc(p: ^Parser) -> bool #no_bounds_check {
 	k := cur_kind(p)
 	#partial switch k {
 	case .Var, .Let, .Const, .Function, .Class, .Enum:
 		return true
-	case .Interface,
-	     .Type,
-	     .Module,
-	     .Namespace,
-	     .Abstract,
+	case .Interface, .Type, .Module, .Namespace:
+		if lexer.token_is_escaped(p.cur_tok) {
+			return false
+		}
+		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+			cls := _TS_DECL_IDENT_PEEK_LUT[b]
+			if cls == 1 {
+				return true
+			}
+			if cls == 2 {
+				return k == .Module || k == .Namespace
+			}
+			if cls < 0 {
+				return false
+			}
+		}
+	case .Abstract,
 	     .Accessor,
 	     .Async,
 	     .Declare,
@@ -148,7 +213,8 @@ parse_ts_declaration_statement :: proc(
 	decorators: []^ast.Decorator,
 ) -> ast.Stmt {
 	prev_ctx := p.ctx
-	mods := eat_modifiers_before_declaration(p)
+	mods: Modifiers = ---
+	eat_modifiers_before_declaration_into(p, &mods)
 	if dec_mod, has_dec := modifiers_get(&mods, .Declare); has_dec {
 		if ctx_has_ambient(prev_ctx) && !ctx_has_top_level(prev_ctx) {
 			_ = error_at(

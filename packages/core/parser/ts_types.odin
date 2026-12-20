@@ -525,16 +525,35 @@ parse_ts_type_member :: proc(p: ^Parser) -> ast.Ts_Signature {
 	}
 
 	if k == .New && !lexer.token_is_escaped(p.cur_tok) {
-		lex_cp := lex_checkpoint(p)
-		next := lexer.next_token(&p.lex)
-		if next.kind == .L_Paren || next.kind == .L_Angle {
-			advance_to(p, next)
-			return _parse_signature_member(p, start, true)
+		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+			if b == '(' {
+				bump_any(p)
+				return _parse_signature_member(p, start, true)
+			}
+			if b != '<' && b != '/' && b != '\n' && b != '\r' && b != '\v' && b != '\f' && b != '-' {
+				// Not `new(...)` or `new<...>(...)`; fall through to property/method named `new`.
+			} else {
+				lex_cp := lex_checkpoint(p)
+				next := lexer.next_token(&p.lex)
+				if next.kind == .L_Paren || next.kind == .L_Angle {
+					advance_to(p, next)
+					return _parse_signature_member(p, start, true)
+				}
+				lexer.rewind(&p.lex, lex_cp)
+			}
+		} else {
+			lex_cp := lex_checkpoint(p)
+			next := lexer.next_token(&p.lex)
+			if next.kind == .L_Paren || next.kind == .L_Angle {
+				advance_to(p, next)
+				return _parse_signature_member(p, start, true)
+			}
+			lexer.rewind(&p.lex, lex_cp)
 		}
-		lexer.rewind(&p.lex, lex_cp)
 	}
 
-	mods := parse_modifiers(p, true, false)
+	mods: Modifiers = ---
+	parse_modifiers_into(p, &mods, true, false)
 
 	if is_ts_index_signature(p) {
 		verify_modifiers(p, &mods, {.Readonly}, "invalid_index_signature_modifier")
@@ -554,9 +573,19 @@ parse_ts_type_member :: proc(p: ^Parser) -> ast.Ts_Signature {
 
 // Look ahead without consuming to determine whether `[` starts an index signature `[k: string]: T`.
 @(require_results)
-is_ts_index_signature :: proc(p: ^Parser) -> bool {
+is_ts_index_signature :: #force_inline proc(p: ^Parser) -> bool {
 	if !at(p, .L_Brack) {
 		return false
+	}
+	return _is_ts_index_signature_slow(p)
+}
+
+@(private = "file", require_results)
+_is_ts_index_signature_slow :: #force_no_inline proc(p: ^Parser) -> bool {
+	if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+		if b == '\'' || b == '"' || (b >= '0' && b <= '9') || b == ']' || b == '[' || b == '{' || b == '(' || b == '`' {
+			return false
+		}
 	}
 	lex_cp := lex_checkpoint(p)
 	is_idx := _is_unambiguously_index_signature(p)
@@ -785,9 +814,25 @@ _is_start_of_function_or_constructor_type :: #force_no_inline proc(p: ^Parser) -
 	case .L_Angle, .New:
 		return true
 	case .Abstract:
-		return !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .New
+		if lexer.token_is_escaped(p.cur_tok) {
+			return false
+		}
+		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b &&
+			b != 'n' && b != '\\' && b != '/' && b != '\n' && b != '\r' && b != '\v' && b != '\f' && b != '<' && b != '-' {
+			return false
+		}
+		return peek_token(p).kind == .New
 	case .L_Paren:
-		// Fast lexer-only lookahead for common cases: `()`, `(...`, `(x: ...)`, `(x, ...)`, `(x?)`, `(x) =>`.
+		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+			if b == ')' {
+				return true
+			}
+			if b == '(' || b == '\'' || b == '"' || b == '`' || (b >= '0' && b <= '9') || b == '|' || b == '&' || b == '*' || b == '!' || b == '?' {
+				return false
+			}
+		}
+		// Fast lexer-only lookahead for common cases: `()`, `(...`, `(x: ...)`, `(x, ...)`, `(x?)`, `(x) =>`,
+		// plus quick rejection of object type literals `({ ok: true; ... })` before full binding-pattern rollback.
 		lex_cp := lex_checkpoint(p)
 		second := lexer.next_token(&p.lex).kind
 		decided := false
@@ -807,6 +852,27 @@ _is_start_of_function_or_constructor_type :: #force_no_inline proc(p: ^Parser) -
 			} else {
 				decided = true
 				result = false
+			}
+		} else if second == .L_Curly {
+			t1 := lexer.next_token(&p.lex).kind
+			if lexer.kind_is_identifier_name(t1) {
+				t2 := lexer.next_token(&p.lex).kind
+				if t2 != .Colon && t2 != .Comma && t2 != .R_Curly && t2 != .Eq {
+					decided = true
+					result = false
+				} else if t2 == .Colon {
+					t3 := lexer.next_token(&p.lex).kind
+					if !is_binding_identifier(p, t3) && t3 != .L_Curly && t3 != .L_Brack {
+						decided = true
+						result = false
+					} else if is_binding_identifier(p, t3) {
+						t4 := lexer.next_token(&p.lex).kind
+						if t4 != .Comma && t4 != .R_Curly && t4 != .Eq {
+							decided = true
+							result = false
+						}
+					}
+				}
 			}
 		}
 		lexer.rewind(&p.lex, lex_cp)
@@ -858,7 +924,8 @@ _parse_ts_type_parameter :: proc(
 	allow_const: bool,
 ) -> ^ast.Ts_Type_Parameter {
 	start := cur_start(p)
-	mods := parse_modifiers(p, true, false)
+	mods: Modifiers = ---
+	parse_modifiers_into(p, &mods, true, false)
 
 	allowed: Modifier_Kinds
 	if allow_variance {
@@ -1119,6 +1186,21 @@ _parse_postfix_type_rest_slow :: #force_no_inline proc(p: ^Parser, start: u32, t
 			}, .Jsdoc_Non_Nullable_Type)
 
 		case .Question:
+			if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+				if (b >= 'A' && b <= 'Z') || b == '_' || b == '$' || b == '{' || b == '[' || b == '"' || b == '\'' || (b >= '0' && b <= '9') {
+					return ty
+				}
+				if b == ',' || b == ']' || b == ')' || b == '}' || b == ';' || b == '>' || b == ':' || b == '=' {
+					bump_any(p)
+					span := enclose_span(end_span(p, start), ast.ts_type_span(ty))
+					ty = alloc_node(p, ast.Jsdoc_Nullable_Type{
+						span            = span,
+						postfix         = true,
+						type_annotation = ty,
+					}, .Jsdoc_Nullable_Type)
+					continue
+				}
+			}
 			lex_cp := lex_checkpoint(p)
 			next := lexer.next_token(&p.lex)
 			if _is_start_of_type_tok(p, next.kind) {
@@ -1219,6 +1301,9 @@ _parse_non_array_type :: proc(p: ^Parser) -> ast.Ts_Type {
 		return _parse_template_literal_type(p)
 
 	case .Minus, .Plus:
+		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b && b >= '0' && b <= '9' {
+			return _parse_signed_literal_type(p)
+		}
 		next := peek_token(p)
 		if lexer.kind_is_number(next.kind) {
 			return _parse_signed_literal_type(p)
@@ -1730,8 +1815,16 @@ _parse_ts_import_type_attributes :: proc(p: ^Parser) -> ^ast.Object_Expr {
 _is_start_of_mapped_type :: proc(p: ^Parser) -> bool {
 	#partial switch cur_kind(p) {
 	case .Plus, .Minus:
+		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b &&
+			b != 'r' && b != '\\' && b != '/' && b != '\n' && b != '\r' && b != '\v' && b != '\f' && b != '<' && b != '-' {
+			return false
+		}
 		return peek_token(p).kind == .Readonly
 	case .Readonly:
+		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b &&
+			b != '[' && b != '/' && b != '\n' && b != '\r' && b != '\v' && b != '\f' && b != '<' && b != '-' {
+			return false
+		}
 		lex_cp := lex_checkpoint(p)
 		ok :=
 			lexer.next_token(&p.lex).kind == .L_Brack &&
@@ -1740,6 +1833,10 @@ _is_start_of_mapped_type :: proc(p: ^Parser) -> bool {
 		lexer.rewind(&p.lex, lex_cp)
 		return ok
 	case .L_Brack:
+		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b &&
+			(b == '\'' || b == '"' || (b >= '0' && b <= '9') || b == ']' || b == '[' || b == '{' || b == '(' || b == '`' || b == '.') {
+			return false
+		}
 		lex_cp := lex_checkpoint(p)
 		ok :=
 			is_binding_identifier(p, lexer.next_token(&p.lex).kind) &&
@@ -2016,6 +2113,14 @@ _convert_type_to_tuple_element :: proc(p: ^Parser, ty: ast.Ts_Type) -> ast.Ts_Tu
 
 @(private = "file", require_results)
 _is_next_colon_or_question_colon :: proc(p: ^Parser) -> bool {
+	if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
+		if b == ':' {
+			return true
+		}
+		if b != '?' && b != '/' && b != '\n' && b != '\r' && b != '\v' && b != '\f' && b != '<' && b != '-' {
+			return false
+		}
+	}
 	lex_cp := lex_checkpoint(p)
 	next := lexer.next_token(&p.lex).kind
 	ok := next == .Colon || (next == .Question && lexer.next_token(&p.lex).kind == .Colon)
@@ -2282,6 +2387,10 @@ _parse_type_or_type_predicate :: proc(p: ^Parser) -> ast.Ts_Type {
 @(private = "file", require_results)
 _try_parse_type_predicate_prefix :: proc(p: ^Parser) -> ast.Ts_Type_Predicate_Name {
 	if !lexer.kind_is_identifier_name(cur_kind(p)) {
+		return nil
+	}
+	if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b &&
+		b != 'i' && b != '/' && b != '\v' && b != '\f' && b != '<' && b != '-' {
 		return nil
 	}
 	next := peek_token(p)
