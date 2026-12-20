@@ -3,7 +3,7 @@
   "host_id": "pi5-arm64",
   "status": "ok",
   "reason": "",
-  "timestamp_utc": "2026-12-20T15:43:20Z",
+  "timestamp_utc": "2026-12-20T16:57:28Z",
   "host": {
     "host_id": "pi5-arm64",
     "hostname": "raspiserver",
@@ -21,9 +21,9 @@
       "go": "go version go1.25.4 linux/arm64",
       "node": "v24.24.0"
     },
-    "git_sha": "29d05256064b",
-    "git_dirty": true,
-    "git_branch": "feat/benchmark-suite"
+    "git_sha": "eafab4a0b90e",
+    "git_dirty": false,
+    "git_branch": "fix/audit-hardening-and-quickwins"
   },
   "fixture_manifest_sha": "7b427d77ef9db70fe3be5b26e0ba09c6e2248dab8e441b95a14b15af252383c1",
   "suites_requested": [
@@ -56,22 +56,22 @@
         "bytes": 512677,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 3.491,
-        "min_ms": 3.385,
-        "max_ms": 3.837,
-        "mb_s": 146.857,
-        "peak_rss_mib": 10.65,
+        "median_ms": 3.657,
+        "min_ms": 3.47,
+        "max_ms": 4.673,
+        "mb_s": 140.191,
+        "peak_rss_mib": 10.78,
         "arena_mib": 4.31,
         "diags": 0,
         "sink": 547,
         "trial_ms": [
-          3.583,
-          3.491,
-          3.413
+          3.657,
+          3.674,
+          3.521
         ],
         "trial_rss_mib": [
-          10.65,
-          10.65,
+          10.78,
+          10.78,
           10.65
         ]
       },
@@ -83,27 +83,27 @@
         "bytes": 512677,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 3.972,
-        "min_ms": 3.949,
-        "max_ms": 4.428,
-        "mb_s": 129.073,
-        "peak_rss_mib": 8.89,
+        "median_ms": 4.136,
+        "min_ms": 3.969,
+        "max_ms": 5.019,
+        "mb_s": 123.955,
+        "peak_rss_mib": 8.96,
         "arena_mib": 4.53,
         "diags": 0,
         "sink": 547,
         "trial_ms": [
-          3.972,
-          4.019,
-          3.968
+          4.136,
+          4.219,
+          4.047
         ],
         "trial_rss_mib": [
-          8.86,
-          8.89,
-          8.91
+          8.96,
+          8.97,
+          8.95
         ]
       },
-      "speedup": 1.138,
-      "rss_ratio": 0.835,
+      "speedup": 1.131,
+      "rss_ratio": 0.831,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -123,23 +123,23 @@
         "bytes": 512173,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 7.597,
-        "min_ms": 7.499,
-        "max_ms": 8.188,
-        "mb_s": 67.418,
-        "peak_rss_mib": 16.52,
+        "median_ms": 7.796,
+        "min_ms": 7.717,
+        "max_ms": 8.414,
+        "mb_s": 65.697,
+        "peak_rss_mib": 16.78,
         "arena_mib": 10.47,
         "diags": 0,
         "sink": 2665,
         "trial_ms": [
-          7.556,
-          7.741,
-          7.597
+          8.158,
+          7.796,
+          7.791
         ],
         "trial_rss_mib": [
-          16.4,
-          16.53,
-          16.52
+          16.78,
+          16.77,
+          16.78
         ]
       },
       "other": {
@@ -150,27 +150,27 @@
         "bytes": 512173,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 8.961,
-        "min_ms": 8.896,
-        "max_ms": 9.522,
-        "mb_s": 57.156,
-        "peak_rss_mib": 15.32,
+        "median_ms": 8.98,
+        "min_ms": 8.787,
+        "max_ms": 10.817,
+        "mb_s": 57.035,
+        "peak_rss_mib": 15.38,
         "arena_mib": 11.09,
         "diags": 0,
         "sink": 2665,
         "trial_ms": [
-          8.961,
-          8.956,
-          9.031
+          8.959,
+          8.98,
+          9.05
         ],
         "trial_rss_mib": [
-          15.31,
-          15.32,
-          15.32
+          15.38,
+          15.38,
+          15.38
         ]
       },
-      "speedup": 1.18,
-      "rss_ratio": 0.927,
+      "speedup": 1.152,
+      "rss_ratio": 0.917,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -190,23 +190,23 @@
         "bytes": 513056,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 3.501,
-        "min_ms": 3.452,
-        "max_ms": 3.927,
-        "mb_s": 146.546,
+        "median_ms": 3.516,
+        "min_ms": 3.434,
+        "max_ms": 4.026,
+        "mb_s": 145.92,
         "peak_rss_mib": 11.15,
         "arena_mib": 5.01,
         "diags": 0,
         "sink": 2342,
         "trial_ms": [
-          3.501,
-          3.473,
-          3.52
+          3.651,
+          3.516,
+          3.486
         ],
         "trial_rss_mib": [
           11.15,
           11.15,
-          11.15
+          11.14
         ]
       },
       "other": {
@@ -217,27 +217,27 @@
         "bytes": 513056,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 4.843,
-        "min_ms": 4.814,
-        "max_ms": 5.169,
-        "mb_s": 105.938,
-        "peak_rss_mib": 10.02,
+        "median_ms": 4.935,
+        "min_ms": 4.83,
+        "max_ms": 5.808,
+        "mb_s": 103.963,
+        "peak_rss_mib": 10.08,
         "arena_mib": 5.9,
         "diags": 0,
         "sink": 2342,
         "trial_ms": [
-          4.829,
-          4.843,
-          4.881
+          5.121,
+          4.935,
+          4.9
         ],
         "trial_rss_mib": [
-          10.02,
-          10.02,
-          10.02
+          10.08,
+          10.08,
+          10.07
         ]
       },
-      "speedup": 1.383,
-      "rss_ratio": 0.899,
+      "speedup": 1.404,
+      "rss_ratio": 0.904,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -257,23 +257,23 @@
         "bytes": 512768,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 3.215,
-        "min_ms": 3.136,
-        "max_ms": 3.555,
-        "mb_s": 159.492,
+        "median_ms": 3.186,
+        "min_ms": 3.133,
+        "max_ms": 4.104,
+        "mb_s": 160.944,
         "peak_rss_mib": 10.4,
         "arena_mib": 4.48,
         "diags": 0,
         "sink": 1000,
         "trial_ms": [
-          3.215,
-          3.23,
+          3.32,
+          3.186,
           3.179
         ],
         "trial_rss_mib": [
           10.4,
           10.4,
-          10.4
+          10.39
         ]
       },
       "other": {
@@ -284,27 +284,27 @@
         "bytes": 512768,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 4.238,
-        "min_ms": 4.217,
-        "max_ms": 4.42,
-        "mb_s": 120.993,
-        "peak_rss_mib": 10.05,
+        "median_ms": 4.287,
+        "min_ms": 4.216,
+        "max_ms": 4.714,
+        "mb_s": 119.61,
+        "peak_rss_mib": 10.1,
         "arena_mib": 5.6,
         "diags": 0,
         "sink": 1000,
         "trial_ms": [
-          4.28,
-          4.238,
-          4.233
+          4.274,
+          4.292,
+          4.287
         ],
         "trial_rss_mib": [
-          10.05,
-          10.04,
-          10.05
+          10.11,
+          10.1,
+          10.09
         ]
       },
-      "speedup": 1.318,
-      "rss_ratio": 0.966,
+      "speedup": 1.346,
+      "rss_ratio": 0.971,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -324,22 +324,22 @@
         "bytes": 512811,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 3.178,
-        "min_ms": 3.117,
-        "max_ms": 3.494,
-        "mb_s": 161.363,
-        "peak_rss_mib": 10.14,
+        "median_ms": 3.166,
+        "min_ms": 3.057,
+        "max_ms": 3.554,
+        "mb_s": 161.974,
+        "peak_rss_mib": 10.15,
         "arena_mib": 4.12,
         "diags": 0,
         "sink": 582,
         "trial_ms": [
-          3.178,
-          3.145,
-          3.239
+          3.212,
+          3.166,
+          3.096
         ],
         "trial_rss_mib": [
-          10.14,
-          10.14,
+          10.15,
+          10.15,
           10.15
         ]
       },
@@ -351,27 +351,27 @@
         "bytes": 512811,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 3.841,
-        "min_ms": 3.8,
-        "max_ms": 4.033,
-        "mb_s": 133.51,
-        "peak_rss_mib": 9.77,
+        "median_ms": 3.893,
+        "min_ms": 3.807,
+        "max_ms": 4.267,
+        "mb_s": 131.726,
+        "peak_rss_mib": 9.81,
         "arena_mib": 5.48,
         "diags": 0,
         "sink": 582,
         "trial_ms": [
-          3.841,
-          3.845,
-          3.822
+          3.939,
+          3.893,
+          3.823
         ],
         "trial_rss_mib": [
-          9.77,
-          9.77,
-          9.76
+          9.82,
+          9.8,
+          9.81
         ]
       },
-      "speedup": 1.209,
-      "rss_ratio": 0.964,
+      "speedup": 1.23,
+      "rss_ratio": 0.967,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -391,23 +391,23 @@
         "bytes": 2098496,
         "rounds": 6,
         "trials": 3,
-        "median_ms": 15.797,
-        "min_ms": 15.506,
-        "max_ms": 18.828,
-        "mb_s": 132.841,
-        "peak_rss_mib": 28.77,
+        "median_ms": 15.71,
+        "min_ms": 15.493,
+        "max_ms": 16.417,
+        "mb_s": 133.577,
+        "peak_rss_mib": 28.78,
         "arena_mib": 21.1,
         "diags": 0,
         "sink": 9524,
         "trial_ms": [
-          15.651,
-          16.078,
-          15.797
+          15.71,
+          16.186,
+          15.687
         ],
         "trial_rss_mib": [
-          28.77,
-          28.77,
-          28.78
+          28.78,
+          28.78,
+          28.76
         ]
       },
       "other": {
@@ -418,27 +418,27 @@
         "bytes": 2098496,
         "rounds": 6,
         "trials": 3,
-        "median_ms": 20.91,
-        "min_ms": 20.166,
-        "max_ms": 27.229,
-        "mb_s": 100.358,
-        "peak_rss_mib": 28.76,
+        "median_ms": 20.888,
+        "min_ms": 20.524,
+        "max_ms": 26.935,
+        "mb_s": 100.464,
+        "peak_rss_mib": 28.81,
         "arena_mib": 23.9,
         "diags": 0,
         "sink": 9524,
         "trial_ms": [
-          21.394,
-          20.91,
-          20.576
+          20.741,
+          20.888,
+          21.231
         ],
         "trial_rss_mib": [
-          28.76,
-          28.77,
-          28.75
+          28.81,
+          28.82,
+          28.81
         ]
       },
-      "speedup": 1.324,
-      "rss_ratio": 1.0,
+      "speedup": 1.33,
+      "rss_ratio": 1.001,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -458,22 +458,22 @@
         "bytes": 512677,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 7.055,
-        "min_ms": 6.923,
-        "max_ms": 7.637,
-        "mb_s": 72.669,
+        "median_ms": 7.02,
+        "min_ms": 6.89,
+        "max_ms": 7.874,
+        "mb_s": 73.031,
         "peak_rss_mib": 12.4,
-        "arena_mib": 6.2,
+        "arena_mib": 6.21,
         "diags": 0,
         "sink": 13107,
         "trial_ms": [
-          7.055,
-          7.111,
-          7.045
+          7.048,
+          7.02,
+          6.985
         ],
         "trial_rss_mib": [
           12.4,
-          12.39,
+          12.4,
           12.4
         ]
       },
@@ -485,27 +485,27 @@
         "bytes": 512677,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 9.313,
-        "min_ms": 9.235,
-        "max_ms": 10.055,
-        "mb_s": 55.05,
-        "peak_rss_mib": 11.15,
+        "median_ms": 9.287,
+        "min_ms": 9.129,
+        "max_ms": 9.861,
+        "mb_s": 55.204,
+        "peak_rss_mib": 11.2,
         "arena_mib": 4.53,
         "diags": 0,
         "sink": 13107,
         "trial_ms": [
-          9.29,
-          9.313,
-          9.314
+          9.192,
+          9.287,
+          9.307
         ],
         "trial_rss_mib": [
-          11.15,
-          11.15,
-          11.15
+          11.18,
+          11.2,
+          11.2
         ]
       },
-      "speedup": 1.32,
-      "rss_ratio": 0.899,
+      "speedup": 1.323,
+      "rss_ratio": 0.903,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -525,23 +525,23 @@
         "bytes": 512173,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 16.248,
-        "min_ms": 15.975,
-        "max_ms": 20.26,
-        "mb_s": 31.522,
-        "peak_rss_mib": 20.15,
-        "arena_mib": 14.55,
+        "median_ms": 16.502,
+        "min_ms": 16.128,
+        "max_ms": 17.496,
+        "mb_s": 31.037,
+        "peak_rss_mib": 20.27,
+        "arena_mib": 14.58,
         "diags": 0,
         "sink": 33303,
         "trial_ms": [
-          16.248,
-          17.699,
-          16.118
+          16.502,
+          16.438,
+          16.92
         ],
         "trial_rss_mib": [
-          20.15,
-          20.15,
-          20.15
+          20.28,
+          20.27,
+          20.26
         ]
       },
       "other": {
@@ -552,27 +552,27 @@
         "bytes": 512173,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 21.495,
-        "min_ms": 20.986,
-        "max_ms": 22.31,
-        "mb_s": 23.828,
-        "peak_rss_mib": 20.54,
+        "median_ms": 21.224,
+        "min_ms": 21.021,
+        "max_ms": 24.403,
+        "mb_s": 24.132,
+        "peak_rss_mib": 20.59,
         "arena_mib": 11.09,
         "diags": 0,
         "sink": 33303,
         "trial_ms": [
-          21.687,
-          21.061,
-          21.495
+          21.224,
+          21.344,
+          21.196
         ],
         "trial_rss_mib": [
-          20.54,
-          20.54,
-          20.54
+          20.59,
+          20.59,
+          20.59
         ]
       },
-      "speedup": 1.323,
-      "rss_ratio": 1.019,
+      "speedup": 1.286,
+      "rss_ratio": 1.016,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -592,21 +592,21 @@
         "bytes": 513056,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 6.655,
-        "min_ms": 6.565,
-        "max_ms": 7.425,
-        "mb_s": 77.093,
+        "median_ms": 6.652,
+        "min_ms": 6.471,
+        "max_ms": 7.228,
+        "mb_s": 77.128,
         "peak_rss_mib": 12.65,
         "arena_mib": 6.87,
         "diags": 0,
         "sink": 11376,
         "trial_ms": [
-          6.777,
-          6.655,
+          6.674,
+          6.627,
           6.652
         ],
         "trial_rss_mib": [
-          12.65,
+          12.64,
           12.65,
           12.65
         ]
@@ -619,27 +619,27 @@
         "bytes": 513056,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 9.731,
-        "min_ms": 9.582,
-        "max_ms": 10.378,
-        "mb_s": 52.724,
-        "peak_rss_mib": 11.73,
+        "median_ms": 9.724,
+        "min_ms": 9.505,
+        "max_ms": 10.409,
+        "mb_s": 52.762,
+        "peak_rss_mib": 11.78,
         "arena_mib": 5.9,
         "diags": 0,
         "sink": 11376,
         "trial_ms": [
-          9.731,
-          9.733,
-          9.696
+          9.678,
+          9.724,
+          9.757
         ],
         "trial_rss_mib": [
-          11.73,
-          11.74,
-          11.72
+          11.78,
+          11.78,
+          11.78
         ]
       },
       "speedup": 1.462,
-      "rss_ratio": 0.927,
+      "rss_ratio": 0.931,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -659,22 +659,22 @@
         "bytes": 512768,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 5.868,
-        "min_ms": 5.706,
-        "max_ms": 6.769,
-        "mb_s": 87.384,
+        "median_ms": 5.867,
+        "min_ms": 5.758,
+        "max_ms": 6.48,
+        "mb_s": 87.399,
         "peak_rss_mib": 11.65,
         "arena_mib": 5.7,
         "diags": 0,
         "sink": 10486,
         "trial_ms": [
-          5.874,
-          5.868,
-          5.773
+          5.842,
+          5.867,
+          5.891
         ],
         "trial_rss_mib": [
-          11.65,
           11.64,
+          11.65,
           11.65
         ]
       },
@@ -686,27 +686,27 @@
         "bytes": 512768,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 9.382,
-        "min_ms": 9.298,
-        "max_ms": 9.806,
-        "mb_s": 54.654,
-        "peak_rss_mib": 11.71,
+        "median_ms": 9.353,
+        "min_ms": 9.2,
+        "max_ms": 9.915,
+        "mb_s": 54.824,
+        "peak_rss_mib": 11.75,
         "arena_mib": 5.6,
         "diags": 0,
         "sink": 10486,
         "trial_ms": [
-          9.376,
-          9.382,
-          9.407
+          9.353,
+          9.396,
+          9.328
         ],
         "trial_rss_mib": [
-          11.71,
-          11.71,
-          11.71
+          11.75,
+          11.75,
+          11.74
         ]
       },
-      "speedup": 1.599,
-      "rss_ratio": 1.005,
+      "speedup": 1.594,
+      "rss_ratio": 1.009,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -726,21 +726,21 @@
         "bytes": 512811,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 5.381,
-        "min_ms": 5.295,
-        "max_ms": 6.356,
-        "mb_s": 95.3,
+        "median_ms": 5.422,
+        "min_ms": 5.323,
+        "max_ms": 6.087,
+        "mb_s": 94.58,
         "peak_rss_mib": 11.28,
         "arena_mib": 5.05,
         "diags": 0,
         "sink": 8718,
         "trial_ms": [
-          5.406,
-          5.354,
-          5.381
+          5.399,
+          5.422,
+          5.429
         ],
         "trial_rss_mib": [
-          11.27,
+          11.28,
           11.28,
           11.28
         ]
@@ -753,27 +753,27 @@
         "bytes": 512811,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 8.438,
-        "min_ms": 8.327,
-        "max_ms": 9.168,
-        "mb_s": 60.774,
-        "peak_rss_mib": 11.07,
+        "median_ms": 8.319,
+        "min_ms": 8.188,
+        "max_ms": 9.009,
+        "mb_s": 61.643,
+        "peak_rss_mib": 11.11,
         "arena_mib": 5.48,
         "diags": 0,
         "sink": 8718,
         "trial_ms": [
-          8.438,
-          8.459,
-          8.427
+          8.319,
+          8.299,
+          8.389
         ],
         "trial_rss_mib": [
-          11.06,
-          11.07,
-          11.07
+          11.11,
+          11.1,
+          11.11
         ]
       },
-      "speedup": 1.568,
-      "rss_ratio": 0.981,
+      "speedup": 1.534,
+      "rss_ratio": 0.985,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -793,23 +793,23 @@
         "bytes": 2098496,
         "rounds": 5,
         "trials": 3,
-        "median_ms": 32.084,
-        "min_ms": 31.437,
-        "max_ms": 33.719,
-        "mb_s": 65.406,
-        "peak_rss_mib": 33.78,
-        "arena_mib": 28.58,
+        "median_ms": 31.221,
+        "min_ms": 30.203,
+        "max_ms": 33.405,
+        "mb_s": 67.214,
+        "peak_rss_mib": 33.9,
+        "arena_mib": 28.61,
         "diags": 0,
         "sink": 46260,
         "trial_ms": [
-          33.566,
-          31.456,
-          32.084
+          31.221,
+          30.355,
+          31.323
         ],
         "trial_rss_mib": [
-          33.78,
-          33.78,
-          33.78
+          33.77,
+          33.9,
+          33.9
         ]
       },
       "other": {
@@ -820,27 +820,27 @@
         "bytes": 2098496,
         "rounds": 5,
         "trials": 3,
-        "median_ms": 42.098,
-        "min_ms": 41.511,
-        "max_ms": 50.143,
-        "mb_s": 49.848,
-        "peak_rss_mib": 35.44,
+        "median_ms": 40.6,
+        "min_ms": 39.967,
+        "max_ms": 54.01,
+        "mb_s": 51.687,
+        "peak_rss_mib": 35.48,
         "arena_mib": 23.9,
         "diags": 0,
         "sink": 46260,
         "trial_ms": [
-          42.355,
-          41.996,
-          42.098
+          40.6,
+          40.547,
+          48.098
         ],
         "trial_rss_mib": [
-          35.44,
-          35.44,
-          35.43
+          35.48,
+          35.48,
+          35.48
         ]
       },
-      "speedup": 1.312,
-      "rss_ratio": 1.049,
+      "speedup": 1.3,
+      "rss_ratio": 1.047,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -860,18 +860,18 @@
         "bytes": 512677,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 10.799,
-        "min_ms": 10.605,
-        "max_ms": 13.065,
-        "mb_s": 47.474,
+        "median_ms": 10.847,
+        "min_ms": 10.593,
+        "max_ms": 11.868,
+        "mb_s": 47.264,
         "peak_rss_mib": 17.15,
-        "arena_mib": 11.17,
+        "arena_mib": 11.18,
         "diags": 0,
         "sink": 13107,
         "trial_ms": [
-          10.923,
-          10.799,
-          10.788
+          10.742,
+          10.868,
+          10.847
         ],
         "trial_rss_mib": [
           17.15,
@@ -887,27 +887,27 @@
         "bytes": 512677,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 13.527,
-        "min_ms": 13.227,
-        "max_ms": 14.576,
-        "mb_s": 37.9,
-        "peak_rss_mib": 18.18,
+        "median_ms": 13.522,
+        "min_ms": 13.011,
+        "max_ms": 14.9,
+        "mb_s": 37.914,
+        "peak_rss_mib": 18.23,
         "arena_mib": 4.53,
         "diags": 0,
         "sink": 13107,
         "trial_ms": [
-          13.527,
-          13.525,
-          13.676
+          13.591,
+          13.264,
+          13.522
         ],
         "trial_rss_mib": [
-          18.18,
-          18.18,
-          18.18
+          18.23,
+          18.23,
+          18.21
         ]
       },
-      "speedup": 1.253,
-      "rss_ratio": 1.06,
+      "speedup": 1.247,
+      "rss_ratio": 1.063,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -927,21 +927,21 @@
         "bytes": 513056,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 10.646,
-        "min_ms": 10.265,
-        "max_ms": 11.508,
-        "mb_s": 48.192,
+        "median_ms": 10.425,
+        "min_ms": 10.19,
+        "max_ms": 13.219,
+        "mb_s": 49.214,
         "peak_rss_mib": 18.15,
-        "arena_mib": 12.56,
+        "arena_mib": 12.57,
         "diags": 0,
         "sink": 11376,
         "trial_ms": [
-          10.716,
-          10.457,
-          10.646
+          10.432,
+          10.393,
+          10.425
         ],
         "trial_rss_mib": [
-          18.03,
+          18.15,
           18.15,
           18.15
         ]
@@ -954,27 +954,27 @@
         "bytes": 513056,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 13.116,
-        "min_ms": 12.912,
-        "max_ms": 16.31,
-        "mb_s": 39.117,
-        "peak_rss_mib": 17.46,
+        "median_ms": 13.017,
+        "min_ms": 12.582,
+        "max_ms": 16.699,
+        "mb_s": 39.414,
+        "peak_rss_mib": 17.51,
         "arena_mib": 5.9,
         "diags": 0,
         "sink": 11376,
         "trial_ms": [
-          13.238,
-          13.096,
-          13.116
+          13.017,
+          13.149,
+          12.759
         ],
         "trial_rss_mib": [
-          17.45,
-          17.46,
-          17.47
+          17.51,
+          17.51,
+          17.52
         ]
       },
-      "speedup": 1.232,
-      "rss_ratio": 0.962,
+      "speedup": 1.249,
+      "rss_ratio": 0.965,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -994,18 +994,18 @@
         "bytes": 512768,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 8.31,
-        "min_ms": 7.99,
-        "max_ms": 9.834,
-        "mb_s": 61.705,
+        "median_ms": 8.269,
+        "min_ms": 8.012,
+        "max_ms": 9.668,
+        "mb_s": 62.011,
         "peak_rss_mib": 14.9,
         "arena_mib": 9.15,
         "diags": 0,
         "sink": 10486,
         "trial_ms": [
-          8.477,
-          8.31,
-          8.256
+          8.234,
+          8.269,
+          8.417
         ],
         "trial_rss_mib": [
           14.9,
@@ -1021,27 +1021,27 @@
         "bytes": 512768,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 12.341,
-        "min_ms": 12.093,
-        "max_ms": 13.783,
-        "mb_s": 41.55,
-        "peak_rss_mib": 17.45,
+        "median_ms": 11.906,
+        "min_ms": 11.648,
+        "max_ms": 15.15,
+        "mb_s": 43.068,
+        "peak_rss_mib": 17.5,
         "arena_mib": 5.6,
         "diags": 0,
         "sink": 10486,
         "trial_ms": [
-          12.341,
-          12.262,
-          12.343
+          11.971,
+          11.786,
+          11.906
         ],
         "trial_rss_mib": [
-          17.46,
-          17.45,
-          17.45
+          17.49,
+          17.5,
+          17.5
         ]
       },
-      "speedup": 1.485,
-      "rss_ratio": 1.171,
+      "speedup": 1.44,
+      "rss_ratio": 1.174,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -1061,23 +1061,23 @@
         "bytes": 2098496,
         "rounds": 5,
         "trials": 3,
-        "median_ms": 46.516,
-        "min_ms": 46.056,
-        "max_ms": 47.019,
-        "mb_s": 45.113,
-        "peak_rss_mib": 55.9,
-        "arena_mib": 51.74,
+        "median_ms": 45.923,
+        "min_ms": 44.975,
+        "max_ms": 56.115,
+        "mb_s": 45.696,
+        "peak_rss_mib": 56.03,
+        "arena_mib": 51.77,
         "diags": 0,
         "sink": 46260,
         "trial_ms": [
-          46.369,
-          46.624,
-          46.516
+          45.23,
+          45.923,
+          50.015
         ],
         "trial_rss_mib": [
-          55.9,
-          55.9,
-          55.9
+          56.03,
+          56.03,
+          56.01
         ]
       },
       "other": {
@@ -1088,27 +1088,27 @@
         "bytes": 2098496,
         "rounds": 5,
         "trials": 3,
-        "median_ms": 56.129,
-        "min_ms": 55.365,
-        "max_ms": 74.228,
-        "mb_s": 37.387,
-        "peak_rss_mib": 57.18,
+        "median_ms": 56.207,
+        "min_ms": 52.8,
+        "max_ms": 78.189,
+        "mb_s": 37.335,
+        "peak_rss_mib": 57.23,
         "arena_mib": 23.9,
         "diags": 0,
         "sink": 46260,
         "trial_ms": [
-          56.888,
-          56.129,
-          55.846
+          56.207,
+          56.556,
+          54.391
         ],
         "trial_rss_mib": [
-          57.18,
-          57.19,
-          57.18
+          57.23,
+          57.23,
+          57.21
         ]
       },
-      "speedup": 1.207,
-      "rss_ratio": 1.023,
+      "speedup": 1.224,
+      "rss_ratio": 1.021,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -1128,23 +1128,23 @@
         "bytes": 1271288,
         "rounds": 5,
         "trials": 3,
-        "median_ms": 4.56,
-        "min_ms": 4.524,
-        "max_ms": 4.623,
-        "mb_s": 278.791,
-        "peak_rss_mib": 8.07,
+        "median_ms": 4.674,
+        "min_ms": 4.612,
+        "max_ms": 6.432,
+        "mb_s": 271.991,
+        "peak_rss_mib": 8.26,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 25000,
         "trial_ms": [
-          4.585,
-          4.559,
-          4.56
+          4.819,
+          4.674,
+          4.668
         ],
         "trial_rss_mib": [
-          8.13,
-          7.95,
-          8.07
+          8.46,
+          8.26,
+          8.2
         ]
       },
       "other": {
@@ -1155,27 +1155,27 @@
         "bytes": 1271288,
         "rounds": 5,
         "trials": 3,
-        "median_ms": 5.581,
-        "min_ms": 5.457,
-        "max_ms": 9.812,
-        "mb_s": 227.789,
-        "peak_rss_mib": 5.98,
+        "median_ms": 5.658,
+        "min_ms": 5.507,
+        "max_ms": 8.629,
+        "mb_s": 224.689,
+        "peak_rss_mib": 6.04,
         "arena_mib": 0.06,
         "diags": 0,
         "sink": 25000,
         "trial_ms": [
-          5.696,
-          5.526,
-          5.581
+          5.679,
+          5.658,
+          5.608
         ],
         "trial_rss_mib": [
-          6.14,
-          5.98,
-          5.95
+          6.07,
+          6.04,
+          6.04
         ]
       },
-      "speedup": 1.224,
-      "rss_ratio": 0.741,
+      "speedup": 1.211,
+      "rss_ratio": 0.731,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -1195,27 +1195,27 @@
         "bytes": 279726,
         "rounds": 1,
         "trials": 5,
-        "median_ms": 19.2436,
-        "min_ms": 18.58,
-        "max_ms": 20.2953,
-        "mb_s": 14.536,
-        "peak_rss_mib": 22.77,
+        "median_ms": 18.7642,
+        "min_ms": 18.6405,
+        "max_ms": 18.8723,
+        "mb_s": 14.907,
+        "peak_rss_mib": 22.87,
         "arena_mib": 3.22,
         "diags": 0,
         "sink": 100,
         "trial_ms": [
-          20.2953,
-          18.58,
-          18.788,
-          19.2436,
-          19.9048
+          18.8723,
+          18.8374,
+          18.6405,
+          18.6508,
+          18.7642
         ],
         "trial_rss_mib": [
-          23.09,
-          22.67,
-          22.45,
-          22.77,
-          23.0
+          22.74,
+          22.83,
+          23.06,
+          22.87,
+          22.89
         ]
       },
       "other": {
@@ -1226,31 +1226,31 @@
         "bytes": 279954,
         "rounds": 1,
         "trials": 5,
-        "median_ms": 77.3341,
-        "min_ms": 70.0172,
-        "max_ms": 90.8593,
-        "mb_s": 3.62,
-        "peak_rss_mib": 44.23,
+        "median_ms": 76.0452,
+        "min_ms": 74.943,
+        "max_ms": 77.1303,
+        "mb_s": 3.681,
+        "peak_rss_mib": 43.5,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 0,
         "trial_ms": [
-          77.3341,
-          90.8593,
-          77.2802,
-          78.3593,
-          70.0172
+          77.1303,
+          76.5623,
+          74.943,
+          75.2007,
+          76.0452
         ],
         "trial_rss_mib": [
-          43.676,
-          44.406,
-          43.785,
-          44.23,
-          44.559
+          43.5,
+          43.738,
+          43.492,
+          43.637,
+          43.305
         ]
       },
-      "speedup": 4.019,
-      "rss_ratio": 1.942,
+      "speedup": 4.053,
+      "rss_ratio": 1.902,
       "fairness_note": "Both run cold-CLI with strict ES2022 + skipLibCheck + noEmit; Mimir reads TS src/lib from disk while tsgo embeds libs (favors tsgo).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1270,27 +1270,27 @@
         "bytes": 1407726,
         "rounds": 1,
         "trials": 5,
-        "median_ms": 69.4322,
-        "min_ms": 68.1089,
-        "max_ms": 70.0736,
-        "mb_s": 20.275,
-        "peak_rss_mib": 67.71,
+        "median_ms": 67.1942,
+        "min_ms": 66.6906,
+        "max_ms": 69.6486,
+        "mb_s": 20.95,
+        "peak_rss_mib": 67.93,
         "arena_mib": 16.12,
         "diags": 0,
         "sink": 500,
         "trial_ms": [
-          69.4322,
-          69.486,
-          68.1089,
-          68.2972,
-          70.0736
+          66.7421,
+          69.6486,
+          68.0839,
+          66.6906,
+          67.1942
         ],
         "trial_rss_mib": [
-          67.71,
-          67.73,
-          68.01,
-          67.69,
-          67.64
+          67.93,
+          67.62,
+          68.48,
+          67.88,
+          67.96
         ]
       },
       "other": {
@@ -1301,31 +1301,31 @@
         "bytes": 1407954,
         "rounds": 1,
         "trials": 5,
-        "median_ms": 287.4983,
-        "min_ms": 284.6565,
-        "max_ms": 302.4698,
-        "mb_s": 4.897,
-        "peak_rss_mib": 113.137,
+        "median_ms": 289.0998,
+        "min_ms": 259.0893,
+        "max_ms": 300.2513,
+        "mb_s": 4.87,
+        "peak_rss_mib": 112.684,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 0,
         "trial_ms": [
-          287.4983,
-          288.7721,
-          302.4698,
-          284.6565,
-          286.3643
+          299.935,
+          300.2513,
+          279.6569,
+          289.0998,
+          259.0893
         ],
         "trial_rss_mib": [
-          113.488,
-          112.809,
-          113.824,
-          112.934,
-          113.137
+          112.684,
+          112.227,
+          113.012,
+          112.145,
+          114.957
         ]
       },
-      "speedup": 4.141,
-      "rss_ratio": 1.671,
+      "speedup": 4.302,
+      "rss_ratio": 1.659,
       "fairness_note": "Both run cold-CLI with strict ES2022 + skipLibCheck + noEmit; Mimir reads TS src/lib from disk while tsgo embeds libs (favors tsgo).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1345,23 +1345,23 @@
         "bytes": 512096,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 6.981,
-        "min_ms": 6.937,
-        "max_ms": 7.193,
-        "mb_s": 73.356,
-        "peak_rss_mib": 10.65,
+        "median_ms": 6.464,
+        "min_ms": 6.351,
+        "max_ms": 6.742,
+        "mb_s": 79.223,
+        "peak_rss_mib": 10.77,
         "arena_mib": 4.32,
         "diags": 0,
         "sink": 32456,
         "trial_ms": [
-          6.98,
-          7.018,
-          6.981
+          6.464,
+          6.502,
+          6.398
         ],
         "trial_rss_mib": [
+          10.77,
           10.65,
-          10.65,
-          10.65
+          10.78
         ]
       },
       "other": {
@@ -1372,27 +1372,27 @@
         "bytes": 512096,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 243.8594,
-        "min_ms": 234.1572,
-        "max_ms": 331.4229,
-        "mb_s": 2.1,
-        "peak_rss_mib": 486.35,
+        "median_ms": 240.5783,
+        "min_ms": 228.1644,
+        "max_ms": 319.5538,
+        "mb_s": 2.129,
+        "peak_rss_mib": 488.1,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 8,
         "trial_ms": [
-          248.047,
-          243.846,
-          243.8594
+          240.5783,
+          237.1274,
+          241.6359
         ],
         "trial_rss_mib": [
-          485.57,
-          486.35,
-          487.59
+          494.55,
+          485.78,
+          488.1
         ]
       },
-      "speedup": 34.932,
-      "rss_ratio": 45.667,
+      "speedup": 37.218,
+      "rss_ratio": 45.32,
       "fairness_note": "Mimir parses full Svelte 5 + embedded TS/CSS; svelte/compiler runs in V8 with warmup.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1412,23 +1412,23 @@
         "bytes": 512323,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 7.891,
-        "min_ms": 7.811,
-        "max_ms": 8.4,
-        "mb_s": 64.925,
-        "peak_rss_mib": 11.15,
+        "median_ms": 7.287,
+        "min_ms": 7.232,
+        "max_ms": 7.505,
+        "mb_s": 70.306,
+        "peak_rss_mib": 11.14,
         "arena_mib": 4.79,
         "diags": 0,
         "sink": 40544,
         "trial_ms": [
-          8.318,
-          7.85,
-          7.891
+          7.288,
+          7.283,
+          7.287
         ],
         "trial_rss_mib": [
-          11.15,
-          11.15,
-          11.14
+          11.02,
+          11.14,
+          11.15
         ]
       },
       "other": {
@@ -1439,27 +1439,27 @@
         "bytes": 512323,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 267.6763,
-        "min_ms": 246.5268,
-        "max_ms": 364.0398,
-        "mb_s": 1.914,
-        "peak_rss_mib": 486.76,
+        "median_ms": 261.3856,
+        "min_ms": 235.7934,
+        "max_ms": 353.5412,
+        "mb_s": 1.96,
+        "peak_rss_mib": 424.35,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 5,
         "trial_ms": [
-          271.1369,
-          267.6763,
-          265.1945
+          261.3856,
+          259.4688,
+          262.9032
         ],
         "trial_rss_mib": [
-          496.98,
-          486.76,
-          486.25
+          408.04,
+          490.3,
+          424.35
         ]
       },
-      "speedup": 33.922,
-      "rss_ratio": 43.656,
+      "speedup": 35.87,
+      "rss_ratio": 38.092,
       "fairness_note": "Mimir parses full Svelte 5 + embedded TS/CSS; svelte/compiler runs in V8 with warmup.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1479,23 +1479,23 @@
         "bytes": 98417,
         "rounds": 1,
         "trials": 3,
-        "median_ms": 47.4384,
-        "min_ms": 47.3636,
-        "max_ms": 47.8813,
-        "mb_s": 2.075,
-        "peak_rss_mib": 54.64,
-        "arena_mib": 4.04,
+        "median_ms": 45.7579,
+        "min_ms": 45.1663,
+        "max_ms": 46.0396,
+        "mb_s": 2.151,
+        "peak_rss_mib": 55.49,
+        "arena_mib": 4.06,
         "diags": 0,
         "sink": 50,
         "trial_ms": [
-          47.8813,
-          47.4384,
-          47.3636
+          45.7579,
+          45.1663,
+          46.0396
         ],
         "trial_rss_mib": [
-          54.64,
-          55.64,
-          54.51
+          55.7,
+          55.44,
+          55.49
         ]
       },
       "other": {
@@ -1506,27 +1506,27 @@
         "bytes": 98417,
         "rounds": 1,
         "trials": 3,
-        "median_ms": 4045.518,
-        "min_ms": 4024.6731,
-        "max_ms": 4089.451,
-        "mb_s": 0.024,
-        "peak_rss_mib": 420.16,
+        "median_ms": 3977.1055,
+        "min_ms": 3953.2371,
+        "max_ms": 4026.9227,
+        "mb_s": 0.025,
+        "peak_rss_mib": 422.15,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 129,
         "trial_ms": [
-          4089.451,
-          4024.6731,
-          4045.518
+          3953.2371,
+          4026.9227,
+          3977.1055
         ],
         "trial_rss_mib": [
-          422.08,
-          420.07,
-          420.16
+          423.61,
+          421.71,
+          422.15
         ]
       },
-      "speedup": 85.279,
-      "rss_ratio": 7.69,
+      "speedup": 86.916,
+      "rss_ratio": 7.608,
       "fairness_note": "Both run cold-CLI typechecking 50 strict Svelte 5 + TS files with 0 diagnostics.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1546,23 +1546,23 @@
         "bytes": 512565,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 4.076,
-        "min_ms": 4.037,
-        "max_ms": 4.597,
-        "mb_s": 125.752,
-        "peak_rss_mib": 11.4,
+        "median_ms": 3.974,
+        "min_ms": 3.912,
+        "max_ms": 4.555,
+        "mb_s": 128.98,
+        "peak_rss_mib": 11.53,
         "arena_mib": 5.2,
         "diags": 0,
         "sink": 28093,
         "trial_ms": [
-          4.151,
-          4.063,
-          4.076
+          4.026,
+          3.964,
+          3.974
         ],
         "trial_rss_mib": [
-          11.39,
-          11.4,
-          11.4
+          11.53,
+          11.53,
+          11.53
         ]
       },
       "other": {
@@ -1573,27 +1573,27 @@
         "bytes": 512565,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 10.8547,
-        "min_ms": 10.6002,
-        "max_ms": 11.1714,
-        "mb_s": 47.221,
-        "peak_rss_mib": 10.46,
+        "median_ms": 10.6706,
+        "min_ms": 10.6031,
+        "max_ms": 11.8099,
+        "mb_s": 48.035,
+        "peak_rss_mib": 10.53,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 18,
         "trial_ms": [
-          10.8547,
-          10.9069,
-          10.7536
+          10.887,
+          10.6706,
+          10.6656
         ],
         "trial_rss_mib": [
-          10.37,
-          10.46,
-          10.46
+          10.53,
+          10.53,
+          10.52
         ]
       },
-      "speedup": 2.663,
-      "rss_ratio": 0.918,
+      "speedup": 2.685,
+      "rss_ratio": 0.913,
       "fairness_note": "Mimir parses frontmatter TS + embedded JS/CSS; astro-compiler-rs skips CSS parsing (favors astro-compiler-rs).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1613,23 +1613,23 @@
         "bytes": 512122,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 3.942,
-        "min_ms": 3.849,
-        "max_ms": 4.162,
-        "mb_s": 129.914,
-        "peak_rss_mib": 11.78,
+        "median_ms": 3.81,
+        "min_ms": 3.76,
+        "max_ms": 4.065,
+        "mb_s": 134.415,
+        "peak_rss_mib": 11.9,
         "arena_mib": 5.56,
         "diags": 0,
         "sink": 21036,
         "trial_ms": [
-          3.942,
-          3.905,
-          4.026
+          3.816,
+          3.78,
+          3.81
         ],
         "trial_rss_mib": [
-          11.77,
-          11.78,
-          11.78
+          11.9,
+          11.9,
+          11.89
         ]
       },
       "other": {
@@ -1640,27 +1640,27 @@
         "bytes": 512122,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 6.584,
-        "min_ms": 6.4905,
-        "max_ms": 7.5937,
-        "mb_s": 77.783,
+        "median_ms": 6.5537,
+        "min_ms": 6.4773,
+        "max_ms": 7.7407,
+        "mb_s": 78.142,
         "peak_rss_mib": 12.2,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 9,
         "trial_ms": [
-          6.5181,
-          6.6573,
-          6.584
+          6.5537,
+          6.5406,
+          6.585
         ],
         "trial_rss_mib": [
           12.2,
           12.2,
-          12.18
+          12.2
         ]
       },
-      "speedup": 1.67,
-      "rss_ratio": 1.036,
+      "speedup": 1.72,
+      "rss_ratio": 1.025,
       "fairness_note": "Mimir parses frontmatter TS + embedded JS/CSS; astro-compiler-rs skips CSS parsing (favors astro-compiler-rs).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1680,23 +1680,23 @@
         "bytes": 86522,
         "rounds": 1,
         "trials": 3,
-        "median_ms": 35.5844,
-        "min_ms": 35.4472,
-        "max_ms": 35.9904,
-        "mb_s": 2.431,
-        "peak_rss_mib": 40.52,
-        "arena_mib": 3.93,
+        "median_ms": 34.5517,
+        "min_ms": 34.0414,
+        "max_ms": 35.0448,
+        "mb_s": 2.504,
+        "peak_rss_mib": 40.89,
+        "arena_mib": 3.94,
         "diags": 0,
         "sink": 50,
         "trial_ms": [
-          35.5844,
-          35.4472,
-          35.9904
+          34.5517,
+          35.0448,
+          34.0414
         ],
         "trial_rss_mib": [
-          40.52,
-          40.46,
-          40.59
+          40.32,
+          40.89,
+          41.13
         ]
       },
       "other": {
@@ -1707,27 +1707,27 @@
         "bytes": 86522,
         "rounds": 1,
         "trials": 3,
-        "median_ms": 2979.445,
-        "min_ms": 2957.537,
-        "max_ms": 2997.4245,
+        "median_ms": 2944.0566,
+        "min_ms": 2907.9619,
+        "max_ms": 2953.5982,
         "mb_s": 0.029,
-        "peak_rss_mib": 331.93,
+        "peak_rss_mib": 332.4,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 50,
         "trial_ms": [
-          2979.445,
-          2997.4245,
-          2957.537
+          2953.5982,
+          2944.0566,
+          2907.9619
         ],
         "trial_rss_mib": [
-          377.36,
-          329.88,
-          331.93
+          332.4,
+          334.33,
+          332.19
         ]
       },
-      "speedup": 83.729,
-      "rss_ratio": 8.192,
+      "speedup": 85.207,
+      "rss_ratio": 8.129,
       "fairness_note": "Both run cold-CLI typechecking 50 strict Astro + TS files with 0 diagnostics.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1747,23 +1747,23 @@
         "bytes": 409990,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 2.822,
-        "min_ms": 2.803,
-        "max_ms": 2.933,
-        "mb_s": 145.283,
+        "median_ms": 2.781,
+        "min_ms": 2.767,
+        "max_ms": 2.847,
+        "mb_s": 147.425,
         "peak_rss_mib": 3.9,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 86100,
         "trial_ms": [
-          2.817,
-          2.823,
-          2.822
+          2.796,
+          2.775,
+          2.781
         ],
         "trial_rss_mib": [
           3.9,
           3.9,
-          3.9
+          3.89
         ]
       },
       "other": {
@@ -1774,27 +1774,27 @@
         "bytes": 409990,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 4.646,
-        "min_ms": 4.594,
-        "max_ms": 5.171,
-        "mb_s": 88.246,
-        "peak_rss_mib": 3.43,
+        "median_ms": 4.624,
+        "min_ms": 4.58,
+        "max_ms": 5.655,
+        "mb_s": 88.666,
+        "peak_rss_mib": 3.46,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 128239,
         "trial_ms": [
-          4.646,
           4.61,
-          4.85
+          4.624,
+          4.694
         ],
         "trial_rss_mib": [
-          3.43,
-          3.43,
-          3.43
+          3.46,
+          3.46,
+          3.46
         ]
       },
-      "speedup": 1.646,
-      "rss_ratio": 0.879,
+      "speedup": 1.663,
+      "rss_ratio": 0.887,
       "fairness_note": "Lex cases compare raw CSS tokenizers (cssparser); parse cases compare full modern CSS AST parsing (lightningcss).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1814,22 +1814,22 @@
         "bytes": 409701,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 3.574,
-        "min_ms": 3.529,
-        "max_ms": 3.664,
-        "mb_s": 114.634,
+        "median_ms": 3.612,
+        "min_ms": 3.569,
+        "max_ms": 4.594,
+        "mb_s": 113.428,
         "peak_rss_mib": 3.9,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 127690,
         "trial_ms": [
-          3.574,
-          3.584,
-          3.57
+          3.596,
+          3.629,
+          3.612
         ],
         "trial_rss_mib": [
           3.9,
-          3.9,
+          3.89,
           3.9
         ]
       },
@@ -1841,27 +1841,27 @@
         "bytes": 409701,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 5.127,
-        "min_ms": 5.073,
-        "max_ms": 5.596,
-        "mb_s": 79.91,
-        "peak_rss_mib": 3.43,
+        "median_ms": 5.163,
+        "min_ms": 5.089,
+        "max_ms": 6.428,
+        "mb_s": 79.353,
+        "peak_rss_mib": 3.46,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 141703,
         "trial_ms": [
-          5.099,
-          5.127,
-          5.185
+          5.138,
+          5.163,
+          5.186
         ],
         "trial_rss_mib": [
-          3.43,
-          3.43,
-          3.43
+          3.46,
+          3.46,
+          3.46
         ]
       },
-      "speedup": 1.435,
-      "rss_ratio": 0.879,
+      "speedup": 1.429,
+      "rss_ratio": 0.887,
       "fairness_note": "Lex cases compare raw CSS tokenizers (cssparser); parse cases compare full modern CSS AST parsing (lightningcss).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1881,18 +1881,18 @@
         "bytes": 409990,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.753,
-        "min_ms": 5.698,
-        "max_ms": 5.985,
-        "mb_s": 71.265,
+        "median_ms": 5.714,
+        "min_ms": 5.67,
+        "max_ms": 5.903,
+        "mb_s": 71.752,
         "peak_rss_mib": 7.4,
         "arena_mib": 2.72,
         "diags": 0,
         "sink": 613,
         "trial_ms": [
-          5.753,
-          5.743,
-          5.773
+          5.714,
+          5.703,
+          5.762
         ],
         "trial_rss_mib": [
           7.4,
@@ -1909,26 +1909,26 @@
         "rounds": 15,
         "trials": 3,
         "median_ms": 25.626,
-        "min_ms": 25.427,
-        "max_ms": 26.629,
+        "min_ms": 25.125,
+        "max_ms": 26.768,
         "mb_s": 15.999,
-        "peak_rss_mib": 13.29,
+        "peak_rss_mib": 13.36,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 613,
         "trial_ms": [
-          25.674,
-          25.623,
+          26.178,
+          25.316,
           25.626
         ],
         "trial_rss_mib": [
-          13.29,
-          13.29,
-          13.3
+          13.36,
+          13.35,
+          13.36
         ]
       },
-      "speedup": 4.454,
-      "rss_ratio": 1.796,
+      "speedup": 4.485,
+      "rss_ratio": 1.805,
       "fairness_note": "Lex cases compare raw CSS tokenizers (cssparser); parse cases compare full modern CSS AST parsing (lightningcss).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1948,18 +1948,18 @@
         "bytes": 409701,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 8.82,
-        "min_ms": 8.698,
-        "max_ms": 9.052,
-        "mb_s": 46.451,
+        "median_ms": 8.679,
+        "min_ms": 8.526,
+        "max_ms": 8.816,
+        "mb_s": 47.206,
         "peak_rss_mib": 8.78,
         "arena_mib": 4.06,
         "diags": 0,
         "sink": 4672,
         "trial_ms": [
-          8.82,
-          8.836,
-          8.735
+          8.697,
+          8.656,
+          8.679
         ],
         "trial_rss_mib": [
           8.78,
@@ -1975,27 +1975,27 @@
         "bytes": 409701,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 27.011,
-        "min_ms": 26.795,
-        "max_ms": 27.625,
-        "mb_s": 15.168,
-        "peak_rss_mib": 17.07,
+        "median_ms": 27.633,
+        "min_ms": 26.712,
+        "max_ms": 28.141,
+        "mb_s": 14.827,
+        "peak_rss_mib": 17.18,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 4672,
         "trial_ms": [
-          27.052,
-          27.011,
-          26.931
+          27.633,
+          26.78,
+          27.809
         ],
         "trial_rss_mib": [
-          17.07,
-          17.07,
-          17.07
+          17.18,
+          17.18,
+          17.17
         ]
       },
-      "speedup": 3.062,
-      "rss_ratio": 1.944,
+      "speedup": 3.184,
+      "rss_ratio": 1.957,
       "fairness_note": "Lex cases compare raw CSS tokenizers (cssparser); parse cases compare full modern CSS AST parsing (lightningcss).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2015,23 +2015,23 @@
         "bytes": 409615,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 7.773,
-        "min_ms": 7.622,
-        "max_ms": 8.102,
-        "mb_s": 52.697,
-        "peak_rss_mib": 8.78,
+        "median_ms": 7.763,
+        "min_ms": 7.636,
+        "max_ms": 9.053,
+        "mb_s": 52.765,
+        "peak_rss_mib": 8.9,
         "arena_mib": 4.15,
         "diags": 0,
         "sink": 11016,
         "trial_ms": [
-          7.813,
-          7.773,
-          7.661
+          7.763,
+          7.754,
+          7.813
         ],
         "trial_rss_mib": [
-          8.78,
-          8.78,
-          8.78
+          8.9,
+          8.9,
+          8.9
         ]
       },
       "other": {
@@ -2042,27 +2042,27 @@
         "bytes": 409615,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 30.002,
-        "min_ms": 29.517,
-        "max_ms": 31.379,
-        "mb_s": 13.653,
-        "peak_rss_mib": 23.12,
+        "median_ms": 29.493,
+        "min_ms": 29.32,
+        "max_ms": 32.483,
+        "mb_s": 13.889,
+        "peak_rss_mib": 23.08,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 11016,
         "trial_ms": [
-          29.669,
-          30.79,
-          30.002
+          29.726,
+          29.458,
+          29.493
         ],
         "trial_rss_mib": [
-          23.12,
-          23.09,
-          23.12
+          22.96,
+          23.08,
+          23.1
         ]
       },
-      "speedup": 3.86,
-      "rss_ratio": 2.633,
+      "speedup": 3.799,
+      "rss_ratio": 2.593,
       "fairness_note": "Lex cases compare raw CSS tokenizers (cssparser); parse cases compare full modern CSS AST parsing (lightningcss).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2082,23 +2082,23 @@
         "bytes": 409904,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 7.107,
-        "min_ms": 6.979,
-        "max_ms": 7.393,
-        "mb_s": 57.676,
-        "peak_rss_mib": 8.53,
+        "median_ms": 6.905,
+        "min_ms": 6.818,
+        "max_ms": 7.174,
+        "mb_s": 59.363,
+        "peak_rss_mib": 8.65,
         "arena_mib": 3.86,
         "diags": 0,
         "sink": 2184,
         "trial_ms": [
-          7.107,
-          7.081,
-          7.134
+          6.909,
+          6.897,
+          6.905
         ],
         "trial_rss_mib": [
-          8.53,
-          8.53,
-          8.53
+          8.64,
+          8.65,
+          8.65
         ]
       },
       "other": {
@@ -2109,27 +2109,27 @@
         "bytes": 409904,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 16.986,
-        "min_ms": 16.796,
-        "max_ms": 20.961,
-        "mb_s": 24.132,
-        "peak_rss_mib": 10.47,
+        "median_ms": 16.804,
+        "min_ms": 16.686,
+        "max_ms": 17.042,
+        "mb_s": 24.393,
+        "peak_rss_mib": 10.54,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 2184,
         "trial_ms": [
-          17.062,
-          16.986,
-          16.918
+          16.804,
+          16.819,
+          16.779
         ],
         "trial_rss_mib": [
-          10.47,
-          10.47,
-          10.47
+          10.54,
+          10.54,
+          10.53
         ]
       },
-      "speedup": 2.39,
-      "rss_ratio": 1.227,
+      "speedup": 2.434,
+      "rss_ratio": 1.218,
       "fairness_note": "Lex cases compare raw CSS tokenizers (cssparser); parse cases compare full modern CSS AST parsing (lightningcss).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2149,23 +2149,23 @@
         "bytes": 512169,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 3.706,
-        "min_ms": 3.655,
-        "max_ms": 4.697,
-        "mb_s": 138.2,
-        "peak_rss_mib": 8.53,
-        "arena_mib": 3.85,
+        "median_ms": 3.343,
+        "min_ms": 3.279,
+        "max_ms": 3.618,
+        "mb_s": 153.206,
+        "peak_rss_mib": 8.39,
+        "arena_mib": 3.91,
         "diags": 0,
         "sink": 35259,
         "trial_ms": [
-          3.706,
-          3.679,
-          3.715
+          3.366,
+          3.343,
+          3.31
         ],
         "trial_rss_mib": [
-          8.53,
-          8.53,
-          8.53
+          8.39,
+          8.4,
+          8.39
         ]
       },
       "other": {
@@ -2176,27 +2176,27 @@
         "bytes": 512169,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 29.318,
-        "min_ms": 29.021,
-        "max_ms": 32.553,
-        "mb_s": 17.469,
-        "peak_rss_mib": 11.55,
+        "median_ms": 29.173,
+        "min_ms": 28.917,
+        "max_ms": 30.1,
+        "mb_s": 17.556,
+        "peak_rss_mib": 11.6,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 35255,
         "trial_ms": [
-          29.318,
-          29.447,
-          29.314
+          29.173,
+          29.104,
+          29.197
         ],
         "trial_rss_mib": [
-          11.55,
-          11.55,
-          11.55
+          11.59,
+          11.6,
+          11.6
         ]
       },
-      "speedup": 7.911,
-      "rss_ratio": 1.354,
+      "speedup": 8.727,
+      "rss_ratio": 1.383,
       "fairness_note": "Both implement WHATWG HTML5 tokenization and tree construction.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2216,23 +2216,23 @@
         "bytes": 512039,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.325,
-        "min_ms": 5.253,
-        "max_ms": 6.333,
-        "mb_s": 96.158,
-        "peak_rss_mib": 6.03,
-        "arena_mib": 1.38,
+        "median_ms": 5.339,
+        "min_ms": 5.282,
+        "max_ms": 5.566,
+        "mb_s": 95.905,
+        "peak_rss_mib": 6.15,
+        "arena_mib": 1.44,
         "diags": 0,
         "sink": 6227,
         "trial_ms": [
-          5.325,
-          5.296,
-          5.332
+          5.378,
+          5.323,
+          5.339
         ],
         "trial_rss_mib": [
-          6.03,
-          6.02,
-          6.03
+          6.15,
+          6.15,
+          6.15
         ]
       },
       "other": {
@@ -2243,27 +2243,27 @@
         "bytes": 512039,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 49.75,
-        "min_ms": 49.388,
-        "max_ms": 52.374,
-        "mb_s": 10.292,
-        "peak_rss_mib": 6.63,
+        "median_ms": 49.8,
+        "min_ms": 49.499,
+        "max_ms": 51.336,
+        "mb_s": 10.282,
+        "peak_rss_mib": 6.73,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 6223,
         "trial_ms": [
-          49.75,
-          51.529,
-          49.669
+          49.757,
+          49.8,
+          51.167
         ],
         "trial_rss_mib": [
-          6.61,
-          6.63,
-          6.64
+          6.73,
+          6.66,
+          6.73
         ]
       },
-      "speedup": 9.343,
-      "rss_ratio": 1.1,
+      "speedup": 9.328,
+      "rss_ratio": 1.094,
       "fairness_note": "Both implement WHATWG HTML5 tokenization and tree construction.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2283,23 +2283,23 @@
         "bytes": 512137,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.78,
-        "min_ms": 5.727,
-        "max_ms": 6.102,
-        "mb_s": 88.605,
-        "peak_rss_mib": 10.64,
-        "arena_mib": 5.83,
+        "median_ms": 4.866,
+        "min_ms": 4.815,
+        "max_ms": 5.191,
+        "mb_s": 105.248,
+        "peak_rss_mib": 10.4,
+        "arena_mib": 5.89,
         "diags": 0,
         "sink": 49076,
         "trial_ms": [
-          5.796,
-          5.78,
-          5.771
+          4.872,
+          4.866,
+          4.849
         ],
         "trial_rss_mib": [
-          10.65,
-          10.64,
-          10.64
+          10.4,
+          10.4,
+          10.4
         ]
       },
       "other": {
@@ -2310,27 +2310,27 @@
         "bytes": 512137,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 38.12,
-        "min_ms": 37.429,
-        "max_ms": 38.549,
-        "mb_s": 13.435,
-        "peak_rss_mib": 13.93,
+        "median_ms": 37.982,
+        "min_ms": 37.731,
+        "max_ms": 38.85,
+        "mb_s": 13.484,
+        "peak_rss_mib": 13.97,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 49072,
         "trial_ms": [
-          38.248,
-          38.12,
-          37.666
+          37.888,
+          38.515,
+          37.982
         ],
         "trial_rss_mib": [
-          13.93,
-          13.93,
-          13.93
+          13.97,
+          13.97,
+          13.96
         ]
       },
-      "speedup": 6.595,
-      "rss_ratio": 1.309,
+      "speedup": 7.806,
+      "rss_ratio": 1.343,
       "fairness_note": "Both implement WHATWG HTML5 tokenization and tree construction.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2350,18 +2350,18 @@
         "bytes": 488471,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 1.521,
-        "min_ms": 1.512,
-        "max_ms": 3.274,
-        "mb_s": 321.151,
+        "median_ms": 1.512,
+        "min_ms": 1.501,
+        "max_ms": 1.746,
+        "mb_s": 323.063,
         "peak_rss_mib": 5.4,
-        "arena_mib": 1.13,
+        "arena_mib": 1.15,
         "diags": 0,
         "sink": 21184,
         "trial_ms": [
-          1.521,
-          1.521,
-          1.519
+          1.512,
+          1.513,
+          1.512
         ],
         "trial_rss_mib": [
           5.4,
@@ -2377,27 +2377,27 @@
         "bytes": 488471,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 4.864,
-        "min_ms": 4.781,
-        "max_ms": 5.529,
-        "mb_s": 100.426,
-        "peak_rss_mib": 6.37,
+        "median_ms": 4.865,
+        "min_ms": 4.78,
+        "max_ms": 5.42,
+        "mb_s": 100.405,
+        "peak_rss_mib": 6.42,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 21184,
         "trial_ms": [
-          4.99,
-          4.815,
-          4.864
+          4.865,
+          4.85,
+          4.929
         ],
         "trial_rss_mib": [
-          6.32,
-          6.38,
-          6.37
+          6.42,
+          6.41,
+          6.42
         ]
       },
-      "speedup": 3.198,
-      "rss_ratio": 1.18,
+      "speedup": 3.218,
+      "rss_ratio": 1.189,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2417,18 +2417,18 @@
         "bytes": 488471,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 1.521,
-        "min_ms": 1.512,
-        "max_ms": 3.274,
-        "mb_s": 321.151,
+        "median_ms": 1.512,
+        "min_ms": 1.501,
+        "max_ms": 1.746,
+        "mb_s": 323.063,
         "peak_rss_mib": 5.4,
-        "arena_mib": 1.13,
+        "arena_mib": 1.15,
         "diags": 0,
         "sink": 21184,
         "trial_ms": [
-          1.521,
-          1.521,
-          1.519
+          1.512,
+          1.513,
+          1.512
         ],
         "trial_rss_mib": [
           5.4,
@@ -2444,27 +2444,27 @@
         "bytes": 488471,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 1.697,
-        "min_ms": 1.677,
-        "max_ms": 1.811,
-        "mb_s": 287.844,
-        "peak_rss_mib": 7.37,
+        "median_ms": 1.702,
+        "min_ms": 1.67,
+        "max_ms": 2.088,
+        "mb_s": 286.998,
+        "peak_rss_mib": 7.39,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 21184,
         "trial_ms": [
-          1.711,
-          1.693,
-          1.697
+          1.7,
+          1.702,
+          1.71
         ],
         "trial_rss_mib": [
-          7.37,
           7.38,
-          7.37
+          7.39,
+          7.39
         ]
       },
-      "speedup": 1.116,
-      "rss_ratio": 1.365,
+      "speedup": 1.126,
+      "rss_ratio": 1.369,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2484,18 +2484,18 @@
         "bytes": 295776,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 1.396,
-        "min_ms": 1.389,
-        "max_ms": 1.488,
-        "mb_s": 211.874,
+        "median_ms": 1.393,
+        "min_ms": 1.377,
+        "max_ms": 1.57,
+        "mb_s": 212.33,
         "peak_rss_mib": 5.28,
-        "arena_mib": 1.25,
+        "arena_mib": 1.28,
         "diags": 0,
         "sink": 31307,
         "trial_ms": [
-          1.402,
-          1.396,
-          1.395
+          1.409,
+          1.393,
+          1.389
         ],
         "trial_rss_mib": [
           5.28,
@@ -2511,27 +2511,27 @@
         "bytes": 295776,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 5.162,
-        "min_ms": 5.072,
-        "max_ms": 6.85,
-        "mb_s": 57.299,
-        "peak_rss_mib": 7.5,
+        "median_ms": 5.173,
+        "min_ms": 5.031,
+        "max_ms": 5.572,
+        "mb_s": 57.177,
+        "peak_rss_mib": 7.59,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 31307,
         "trial_ms": [
-          5.189,
-          5.162,
-          5.135
+          5.173,
+          5.123,
+          5.174
         ],
         "trial_rss_mib": [
-          7.51,
-          7.5,
-          7.5
+          7.59,
+          7.59,
+          7.6
         ]
       },
-      "speedup": 3.698,
-      "rss_ratio": 1.42,
+      "speedup": 3.714,
+      "rss_ratio": 1.438,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2551,18 +2551,18 @@
         "bytes": 295776,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 1.396,
-        "min_ms": 1.389,
-        "max_ms": 1.488,
-        "mb_s": 211.874,
+        "median_ms": 1.393,
+        "min_ms": 1.377,
+        "max_ms": 1.57,
+        "mb_s": 212.33,
         "peak_rss_mib": 5.28,
-        "arena_mib": 1.25,
+        "arena_mib": 1.28,
         "diags": 0,
         "sink": 31307,
         "trial_ms": [
-          1.402,
-          1.396,
-          1.395
+          1.409,
+          1.393,
+          1.389
         ],
         "trial_rss_mib": [
           5.28,
@@ -2578,27 +2578,27 @@
         "bytes": 295776,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 3.127,
-        "min_ms": 3.069,
-        "max_ms": 3.57,
-        "mb_s": 94.588,
-        "peak_rss_mib": 7.58,
+        "median_ms": 3.118,
+        "min_ms": 3.045,
+        "max_ms": 3.611,
+        "mb_s": 94.861,
+        "peak_rss_mib": 7.59,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 31307,
         "trial_ms": [
-          3.103,
-          3.127,
-          3.137
+          3.118,
+          3.112,
+          3.118
         ],
         "trial_rss_mib": [
-          7.57,
-          7.58,
-          7.58
+          7.59,
+          7.59,
+          7.59
         ]
       },
-      "speedup": 2.24,
-      "rss_ratio": 1.436,
+      "speedup": 2.238,
+      "rss_ratio": 1.438,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2618,23 +2618,23 @@
         "bytes": 478479,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 1.865,
-        "min_ms": 1.846,
-        "max_ms": 2.328,
-        "mb_s": 256.557,
-        "peak_rss_mib": 6.15,
-        "arena_mib": 2.0,
+        "median_ms": 1.853,
+        "min_ms": 1.83,
+        "max_ms": 2.078,
+        "mb_s": 258.219,
+        "peak_rss_mib": 6.28,
+        "arena_mib": 2.08,
         "diags": 0,
         "sink": 31504,
         "trial_ms": [
-          1.938,
-          1.864,
-          1.865
+          1.885,
+          1.845,
+          1.853
         ],
         "trial_rss_mib": [
-          5.9,
-          6.15,
-          6.15
+          6.28,
+          6.27,
+          6.28
         ]
       },
       "other": {
@@ -2645,27 +2645,27 @@
         "bytes": 478479,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 9.958,
-        "min_ms": 9.859,
-        "max_ms": 11.312,
-        "mb_s": 48.05,
-        "peak_rss_mib": 11.01,
+        "median_ms": 9.877,
+        "min_ms": 9.761,
+        "max_ms": 10.473,
+        "mb_s": 48.444,
+        "peak_rss_mib": 11.09,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 31504,
         "trial_ms": [
-          9.931,
-          9.958,
-          10.654
+          9.82,
+          9.922,
+          9.877
         ],
         "trial_rss_mib": [
-          11.01,
-          11.01,
-          11.0
+          11.04,
+          11.09,
+          11.09
         ]
       },
-      "speedup": 5.339,
-      "rss_ratio": 1.79,
+      "speedup": 5.33,
+      "rss_ratio": 1.766,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2685,23 +2685,23 @@
         "bytes": 478479,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 1.865,
-        "min_ms": 1.846,
-        "max_ms": 2.328,
-        "mb_s": 256.557,
-        "peak_rss_mib": 6.15,
-        "arena_mib": 2.0,
+        "median_ms": 1.853,
+        "min_ms": 1.83,
+        "max_ms": 2.078,
+        "mb_s": 258.219,
+        "peak_rss_mib": 6.28,
+        "arena_mib": 2.08,
         "diags": 0,
         "sink": 31504,
         "trial_ms": [
-          1.938,
-          1.864,
-          1.865
+          1.885,
+          1.845,
+          1.853
         ],
         "trial_rss_mib": [
-          5.9,
-          6.15,
-          6.15
+          6.28,
+          6.27,
+          6.28
         ]
       },
       "other": {
@@ -2712,27 +2712,27 @@
         "bytes": 478479,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 4.099,
-        "min_ms": 3.294,
-        "max_ms": 5.573,
-        "mb_s": 116.731,
-        "peak_rss_mib": 9.11,
+        "median_ms": 3.595,
+        "min_ms": 3.144,
+        "max_ms": 4.89,
+        "mb_s": 133.096,
+        "peak_rss_mib": 9.12,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 31504,
         "trial_ms": [
-          3.684,
-          4.355,
-          4.099
+          3.64,
+          3.59,
+          3.595
         ],
         "trial_rss_mib": [
-          9.11,
-          9.11,
+          9.12,
+          9.12,
           9.11
         ]
       },
-      "speedup": 2.198,
-      "rss_ratio": 1.481,
+      "speedup": 1.94,
+      "rss_ratio": 1.452,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2752,23 +2752,23 @@
         "bytes": 409386,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 0.867,
-        "min_ms": 0.861,
-        "max_ms": 1.075,
-        "mb_s": 472.187,
+        "median_ms": 0.891,
+        "min_ms": 0.884,
+        "max_ms": 0.932,
+        "mb_s": 459.468,
         "peak_rss_mib": 5.15,
-        "arena_mib": 0.78,
+        "arena_mib": 0.81,
         "diags": 0,
         "sink": 10518,
         "trial_ms": [
-          0.953,
-          0.865,
-          0.867
+          0.896,
+          0.886,
+          0.891
         ],
         "trial_rss_mib": [
           5.15,
-          5.14,
-          5.15
+          5.15,
+          5.14
         ]
       },
       "other": {
@@ -2779,26 +2779,26 @@
         "bytes": 409386,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 3.88,
-        "min_ms": 3.583,
-        "max_ms": 4.644,
-        "mb_s": 105.512,
+        "median_ms": 3.932,
+        "min_ms": 3.56,
+        "max_ms": 4.665,
+        "mb_s": 104.116,
         "peak_rss_mib": 6.14,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 22324,
         "trial_ms": [
-          3.935,
-          3.88,
-          3.845
+          4.0,
+          3.844,
+          3.932
         ],
         "trial_rss_mib": [
           6.13,
-          6.27,
+          6.14,
           6.14
         ]
       },
-      "speedup": 4.475,
+      "speedup": 4.413,
       "rss_ratio": 1.192,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
@@ -2819,23 +2819,23 @@
         "bytes": 409709,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.037,
-        "min_ms": 5.007,
-        "max_ms": 5.184,
-        "mb_s": 81.34,
-        "peak_rss_mib": 6.4,
+        "median_ms": 5.056,
+        "min_ms": 5.019,
+        "max_ms": 5.21,
+        "mb_s": 81.034,
+        "peak_rss_mib": 6.52,
         "arena_mib": 1.58,
         "diags": 0,
         "sink": 33322,
         "trial_ms": [
-          5.042,
-          5.023,
-          5.037
+          5.056,
+          5.027,
+          5.076
         ],
         "trial_rss_mib": [
-          6.4,
-          6.4,
-          6.4
+          6.53,
+          6.52,
+          6.52
         ]
       },
       "other": {
@@ -2846,27 +2846,27 @@
         "bytes": 409709,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 24.603,
-        "min_ms": 23.667,
-        "max_ms": 27.162,
-        "mb_s": 16.653,
-        "peak_rss_mib": 9.68,
+        "median_ms": 24.493,
+        "min_ms": 23.458,
+        "max_ms": 26.842,
+        "mb_s": 16.728,
+        "peak_rss_mib": 9.69,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 1,
         "trial_ms": [
-          24.55,
-          24.603,
-          24.992
+          24.493,
+          24.154,
+          24.561
         ],
         "trial_rss_mib": [
-          9.68,
-          9.68,
-          9.68
+          9.69,
+          9.69,
+          9.69
         ]
       },
-      "speedup": 4.884,
-      "rss_ratio": 1.512,
+      "speedup": 4.844,
+      "rss_ratio": 1.486,
       "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2886,23 +2886,23 @@
         "bytes": 409709,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.037,
-        "min_ms": 5.007,
-        "max_ms": 5.184,
-        "mb_s": 81.34,
-        "peak_rss_mib": 6.4,
+        "median_ms": 5.056,
+        "min_ms": 5.019,
+        "max_ms": 5.21,
+        "mb_s": 81.034,
+        "peak_rss_mib": 6.52,
         "arena_mib": 1.58,
         "diags": 0,
         "sink": 33322,
         "trial_ms": [
-          5.042,
-          5.023,
-          5.037
+          5.056,
+          5.027,
+          5.076
         ],
         "trial_rss_mib": [
-          6.4,
-          6.4,
-          6.4
+          6.53,
+          6.52,
+          6.52
         ]
       },
       "other": {
@@ -2913,27 +2913,27 @@
         "bytes": 409709,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 20.973,
-        "min_ms": 20.699,
-        "max_ms": 26.329,
-        "mb_s": 19.535,
-        "peak_rss_mib": 9.99,
+        "median_ms": 20.928,
+        "min_ms": 20.614,
+        "max_ms": 22.461,
+        "mb_s": 19.577,
+        "peak_rss_mib": 10.01,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 1,
         "trial_ms": [
-          20.954,
-          21.108,
-          20.973
+          20.979,
+          20.835,
+          20.928
         ],
         "trial_rss_mib": [
-          9.99,
-          9.99,
-          10.0
+          10.02,
+          10.0,
+          10.01
         ]
       },
-      "speedup": 4.164,
-      "rss_ratio": 1.561,
+      "speedup": 4.139,
+      "rss_ratio": 1.535,
       "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2953,23 +2953,23 @@
         "bytes": 410370,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.921,
-        "min_ms": 5.907,
-        "max_ms": 6.147,
-        "mb_s": 69.308,
-        "peak_rss_mib": 6.53,
+        "median_ms": 5.958,
+        "min_ms": 5.914,
+        "max_ms": 6.257,
+        "mb_s": 68.877,
+        "peak_rss_mib": 6.65,
         "arena_mib": 1.81,
         "diags": 0,
         "sink": 40670,
         "trial_ms": [
-          5.976,
-          5.914,
-          5.921
+          6.038,
+          5.958,
+          5.945
         ],
         "trial_rss_mib": [
-          6.4,
-          6.53,
-          6.53
+          6.64,
+          6.65,
+          6.65
         ]
       },
       "other": {
@@ -2980,27 +2980,27 @@
         "bytes": 410370,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 31.062,
-        "min_ms": 30.375,
-        "max_ms": 33.57,
-        "mb_s": 13.211,
-        "peak_rss_mib": 11.26,
+        "median_ms": 30.631,
+        "min_ms": 29.841,
+        "max_ms": 31.325,
+        "mb_s": 13.397,
+        "peak_rss_mib": 11.27,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 490,
         "trial_ms": [
-          31.285,
-          31.051,
-          31.062
+          30.631,
+          30.582,
+          30.865
         ],
         "trial_rss_mib": [
-          11.26,
+          11.27,
           11.25,
-          11.26
+          11.27
         ]
       },
-      "speedup": 5.246,
-      "rss_ratio": 1.724,
+      "speedup": 5.141,
+      "rss_ratio": 1.695,
       "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3020,23 +3020,23 @@
         "bytes": 410370,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.921,
-        "min_ms": 5.907,
-        "max_ms": 6.147,
-        "mb_s": 69.308,
-        "peak_rss_mib": 6.53,
+        "median_ms": 5.958,
+        "min_ms": 5.914,
+        "max_ms": 6.257,
+        "mb_s": 68.877,
+        "peak_rss_mib": 6.65,
         "arena_mib": 1.81,
         "diags": 0,
         "sink": 40670,
         "trial_ms": [
-          5.976,
-          5.914,
-          5.921
+          6.038,
+          5.958,
+          5.945
         ],
         "trial_rss_mib": [
-          6.4,
-          6.53,
-          6.53
+          6.64,
+          6.65,
+          6.65
         ]
       },
       "other": {
@@ -3047,27 +3047,27 @@
         "bytes": 410370,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 21.986,
-        "min_ms": 21.822,
-        "max_ms": 23.491,
-        "mb_s": 18.665,
-        "peak_rss_mib": 3.46,
+        "median_ms": 21.978,
+        "min_ms": 21.746,
+        "max_ms": 28.139,
+        "mb_s": 18.672,
+        "peak_rss_mib": 3.48,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 490,
         "trial_ms": [
-          21.986,
-          22.007,
-          21.966
+          21.978,
+          22.055,
+          21.885
         ],
         "trial_rss_mib": [
           3.46,
-          3.46,
-          3.46
+          3.48,
+          3.48
         ]
       },
-      "speedup": 3.713,
-      "rss_ratio": 0.53,
+      "speedup": 3.689,
+      "rss_ratio": 0.523,
       "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3087,23 +3087,23 @@
         "bytes": 409901,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 4.573,
-        "min_ms": 4.554,
-        "max_ms": 5.74,
-        "mb_s": 89.635,
-        "peak_rss_mib": 6.28,
+        "median_ms": 4.617,
+        "min_ms": 4.538,
+        "max_ms": 5.298,
+        "mb_s": 88.781,
+        "peak_rss_mib": 6.4,
         "arena_mib": 1.62,
         "diags": 0,
         "sink": 30928,
         "trial_ms": [
-          4.628,
-          4.573,
-          4.559
+          5.096,
+          4.617,
+          4.545
         ],
         "trial_rss_mib": [
           6.28,
-          6.28,
-          6.28
+          6.4,
+          6.4
         ]
       },
       "other": {
@@ -3114,27 +3114,27 @@
         "bytes": 409901,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 23.43,
-        "min_ms": 23.175,
-        "max_ms": 24.073,
-        "mb_s": 17.495,
-        "peak_rss_mib": 9.69,
+        "median_ms": 23.229,
+        "min_ms": 22.997,
+        "max_ms": 23.923,
+        "mb_s": 17.646,
+        "peak_rss_mib": 9.7,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 1,
         "trial_ms": [
-          23.354,
-          23.43,
-          23.433
+          23.206,
+          23.52,
+          23.229
         ],
         "trial_rss_mib": [
-          9.69,
-          9.69,
-          9.69
+          9.7,
+          9.7,
+          9.7
         ]
       },
-      "speedup": 5.124,
-      "rss_ratio": 1.543,
+      "speedup": 5.031,
+      "rss_ratio": 1.516,
       "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3154,23 +3154,23 @@
         "bytes": 409901,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 4.573,
-        "min_ms": 4.554,
-        "max_ms": 5.74,
-        "mb_s": 89.635,
-        "peak_rss_mib": 6.28,
+        "median_ms": 4.617,
+        "min_ms": 4.538,
+        "max_ms": 5.298,
+        "mb_s": 88.781,
+        "peak_rss_mib": 6.4,
         "arena_mib": 1.62,
         "diags": 0,
         "sink": 30928,
         "trial_ms": [
-          4.628,
-          4.573,
-          4.559
+          5.096,
+          4.617,
+          4.545
         ],
         "trial_rss_mib": [
           6.28,
-          6.28,
-          6.28
+          6.4,
+          6.4
         ]
       },
       "other": {
@@ -3181,27 +3181,27 @@
         "bytes": 409901,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 19.321,
-        "min_ms": 18.962,
-        "max_ms": 19.97,
-        "mb_s": 21.215,
-        "peak_rss_mib": 9.61,
+        "median_ms": 19.081,
+        "min_ms": 18.791,
+        "max_ms": 19.606,
+        "mb_s": 21.482,
+        "peak_rss_mib": 9.62,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 1,
         "trial_ms": [
-          19.321,
-          19.383,
-          19.301
+          19.081,
+          19.017,
+          19.091
         ],
         "trial_rss_mib": [
-          9.61,
-          9.61,
-          9.61
+          9.62,
+          9.62,
+          9.62
         ]
       },
-      "speedup": 4.225,
-      "rss_ratio": 1.53,
+      "speedup": 4.133,
+      "rss_ratio": 1.503,
       "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3221,23 +3221,23 @@
         "bytes": 409706,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 2.666,
-        "min_ms": 2.604,
-        "max_ms": 2.951,
-        "mb_s": 153.678,
-        "peak_rss_mib": 8.78,
+        "median_ms": 2.609,
+        "min_ms": 2.555,
+        "max_ms": 2.949,
+        "mb_s": 157.036,
+        "peak_rss_mib": 8.53,
         "arena_mib": 4.12,
         "diags": 0,
         "sink": 6494,
         "trial_ms": [
-          2.682,
-          2.623,
-          2.666
+          2.63,
+          2.585,
+          2.609
         ],
         "trial_rss_mib": [
-          8.78,
-          8.78,
-          8.78
+          8.53,
+          8.53,
+          8.53
         ]
       },
       "other": {
@@ -3248,27 +3248,27 @@
         "bytes": 409706,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 3.37,
-        "min_ms": 3.31,
-        "max_ms": 4.029,
-        "mb_s": 121.574,
-        "peak_rss_mib": 13.64,
+        "median_ms": 3.342,
+        "min_ms": 3.272,
+        "max_ms": 3.934,
+        "mb_s": 122.593,
+        "peak_rss_mib": 13.65,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 6494,
         "trial_ms": [
-          3.37,
-          3.356,
-          3.465
+          3.346,
+          3.32,
+          3.342
         ],
         "trial_rss_mib": [
-          13.64,
-          13.64,
-          13.63
+          13.66,
+          13.65,
+          13.65
         ]
       },
-      "speedup": 1.264,
-      "rss_ratio": 1.554,
+      "speedup": 1.281,
+      "rss_ratio": 1.6,
       "fairness_note": "Both build read-only XML DOM trees with zero-copy slices and namespace/entity validation.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3288,23 +3288,23 @@
         "bytes": 409602,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 1.598,
-        "min_ms": 1.553,
-        "max_ms": 2.468,
-        "mb_s": 256.322,
-        "peak_rss_mib": 7.76,
+        "median_ms": 1.457,
+        "min_ms": 1.423,
+        "max_ms": 1.654,
+        "mb_s": 281.127,
+        "peak_rss_mib": 7.65,
         "arena_mib": 3.17,
         "diags": 0,
         "sink": 10243,
         "trial_ms": [
-          1.598,
-          1.599,
-          1.579
+          1.492,
+          1.45,
+          1.457
         ],
         "trial_rss_mib": [
           7.65,
-          7.76,
-          7.78
+          7.65,
+          7.65
         ]
       },
       "other": {
@@ -3315,27 +3315,27 @@
         "bytes": 409602,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 4.459,
-        "min_ms": 4.405,
-        "max_ms": 5.24,
-        "mb_s": 91.86,
-        "peak_rss_mib": 8.55,
+        "median_ms": 4.324,
+        "min_ms": 4.272,
+        "max_ms": 4.79,
+        "mb_s": 94.728,
+        "peak_rss_mib": 8.5,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 10243,
         "trial_ms": [
-          4.493,
-          4.454,
-          4.459
+          4.425,
+          4.295,
+          4.324
         ],
         "trial_rss_mib": [
-          8.55,
-          8.55,
-          8.55
+          8.5,
+          8.5,
+          8.49
         ]
       },
-      "speedup": 2.79,
-      "rss_ratio": 1.102,
+      "speedup": 2.968,
+      "rss_ratio": 1.111,
       "fairness_note": "Both build read-only XML DOM trees with zero-copy slices and namespace/entity validation.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3355,23 +3355,23 @@
         "bytes": 409651,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 1.378,
-        "min_ms": 1.347,
-        "max_ms": 1.654,
-        "mb_s": 297.279,
-        "peak_rss_mib": 6.89,
+        "median_ms": 1.25,
+        "min_ms": 1.226,
+        "max_ms": 1.585,
+        "mb_s": 327.721,
+        "peak_rss_mib": 6.9,
         "arena_mib": 2.35,
         "diags": 0,
         "sink": 6880,
         "trial_ms": [
-          1.393,
-          1.365,
-          1.378
+          1.313,
+          1.25,
+          1.25
         ],
         "trial_rss_mib": [
-          6.89,
           6.9,
-          6.89
+          6.89,
+          6.9
         ]
       },
       "other": {
@@ -3382,27 +3382,27 @@
         "bytes": 409651,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 4.519,
-        "min_ms": 4.457,
-        "max_ms": 4.897,
-        "mb_s": 90.651,
-        "peak_rss_mib": 6.55,
+        "median_ms": 4.539,
+        "min_ms": 4.412,
+        "max_ms": 6.047,
+        "mb_s": 90.251,
+        "peak_rss_mib": 6.5,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 6880,
         "trial_ms": [
-          4.51,
-          4.519,
-          4.584
+          4.539,
+          5.566,
+          4.444
         ],
         "trial_rss_mib": [
-          6.55,
-          6.55,
-          6.55
+          6.5,
+          6.49,
+          6.5
         ]
       },
-      "speedup": 3.279,
-      "rss_ratio": 0.951,
+      "speedup": 3.631,
+      "rss_ratio": 0.942,
       "fairness_note": "Both build read-only XML DOM trees with zero-copy slices and namespace/entity validation.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3422,23 +3422,23 @@
         "bytes": 409779,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 0.899,
-        "min_ms": 0.887,
-        "max_ms": 1.535,
-        "mb_s": 455.816,
-        "peak_rss_mib": 6.28,
-        "arena_mib": 1.74,
+        "median_ms": 0.814,
+        "min_ms": 0.803,
+        "max_ms": 0.974,
+        "mb_s": 503.414,
+        "peak_rss_mib": 6.03,
+        "arena_mib": 1.73,
         "diags": 0,
         "sink": 3934,
         "trial_ms": [
-          0.914,
-          0.899,
-          0.892
+          0.876,
+          0.814,
+          0.808
         ],
         "trial_rss_mib": [
-          6.28,
-          6.28,
-          6.28
+          6.03,
+          6.01,
+          6.03
         ]
       },
       "other": {
@@ -3449,27 +3449,27 @@
         "bytes": 409779,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 2.381,
-        "min_ms": 2.361,
-        "max_ms": 2.598,
-        "mb_s": 172.104,
-        "peak_rss_mib": 4.77,
+        "median_ms": 2.386,
+        "min_ms": 2.366,
+        "max_ms": 2.562,
+        "mb_s": 171.743,
+        "peak_rss_mib": 4.71,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 3934,
         "trial_ms": [
-          2.375,
-          2.393,
-          2.381
+          2.384,
+          2.386,
+          2.398
         ],
         "trial_rss_mib": [
-          4.77,
-          4.77,
-          4.77
+          4.71,
+          4.71,
+          4.71
         ]
       },
-      "speedup": 2.648,
-      "rss_ratio": 0.76,
+      "speedup": 2.931,
+      "rss_ratio": 0.781,
       "fairness_note": "Both build read-only XML DOM trees with zero-copy slices and namespace/entity validation.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3489,21 +3489,21 @@
         "bytes": 512294,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.929,
-        "min_ms": 5.802,
-        "max_ms": 6.387,
-        "mb_s": 86.405,
+        "median_ms": 5.837,
+        "min_ms": 5.749,
+        "max_ms": 6.208,
+        "mb_s": 87.767,
         "peak_rss_mib": 12.28,
-        "arena_mib": 7.23,
+        "arena_mib": 7.02,
         "diags": 0,
         "sink": 3922,
         "trial_ms": [
-          5.883,
-          5.971,
-          5.929
+          5.884,
+          5.837,
+          5.836
         ],
         "trial_rss_mib": [
-          12.28,
+          12.15,
           12.28,
           12.28
         ]
@@ -3516,27 +3516,27 @@
         "bytes": 512294,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.297,
-        "min_ms": 5.257,
-        "max_ms": 5.615,
-        "mb_s": 96.714,
-        "peak_rss_mib": 7.6,
+        "median_ms": 5.31,
+        "min_ms": 5.258,
+        "max_ms": 5.712,
+        "mb_s": 96.477,
+        "peak_rss_mib": 7.61,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 77624,
         "trial_ms": [
-          5.343,
-          5.273,
-          5.297
+          5.288,
+          5.31,
+          5.358
         ],
         "trial_rss_mib": [
-          7.6,
-          7.6,
-          7.59
+          7.61,
+          7.61,
+          7.6
         ]
       },
-      "speedup": 0.893,
-      "rss_ratio": 0.619,
+      "speedup": 0.91,
+      "rss_ratio": 0.62,
       "fairness_note": "Both enable GFM extensions; Mimir builds a full AST while pulldown-cmark streams events (favors pulldown_cmark on parse).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3556,23 +3556,23 @@
         "bytes": 512249,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 3.993,
-        "min_ms": 3.878,
-        "max_ms": 4.437,
-        "mb_s": 128.287,
-        "peak_rss_mib": 10.28,
-        "arena_mib": 5.23,
+        "median_ms": 3.377,
+        "min_ms": 3.334,
+        "max_ms": 3.823,
+        "mb_s": 151.688,
+        "peak_rss_mib": 10.03,
+        "arena_mib": 4.81,
         "diags": 0,
         "sink": 2645,
         "trial_ms": [
-          3.993,
-          3.988,
-          4.074
+          3.467,
+          3.377,
+          3.377
         ],
         "trial_rss_mib": [
-          10.27,
-          10.28,
-          10.28
+          10.03,
+          10.03,
+          10.01
         ]
       },
       "other": {
@@ -3583,27 +3583,27 @@
         "bytes": 512249,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 4.322,
-        "min_ms": 4.283,
-        "max_ms": 5.867,
-        "mb_s": 118.521,
-        "peak_rss_mib": 6.62,
+        "median_ms": 4.326,
+        "min_ms": 4.256,
+        "max_ms": 4.68,
+        "mb_s": 118.412,
+        "peak_rss_mib": 6.63,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 33053,
         "trial_ms": [
-          4.316,
-          4.322,
-          4.511
+          4.326,
+          4.353,
+          4.31
         ],
         "trial_rss_mib": [
           6.62,
-          6.62,
-          6.62
+          6.63,
+          6.63
         ]
       },
-      "speedup": 1.082,
-      "rss_ratio": 0.644,
+      "speedup": 1.281,
+      "rss_ratio": 0.661,
       "fairness_note": "Both enable GFM extensions; Mimir builds a full AST while pulldown-cmark streams events (favors pulldown_cmark on parse).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3623,23 +3623,23 @@
         "bytes": 512294,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 8.263,
-        "min_ms": 8.15,
-        "max_ms": 8.738,
-        "mb_s": 61.999,
-        "peak_rss_mib": 13.78,
-        "arena_mib": 8.31,
+        "median_ms": 7.305,
+        "min_ms": 7.177,
+        "max_ms": 8.957,
+        "mb_s": 70.129,
+        "peak_rss_mib": 14.27,
+        "arena_mib": 9.58,
         "diags": 0,
         "sink": 1007823,
         "trial_ms": [
-          8.263,
-          8.202,
-          8.28
+          7.305,
+          7.265,
+          7.325
         ],
         "trial_rss_mib": [
-          13.78,
-          13.78,
-          13.77
+          14.27,
+          14.15,
+          14.28
         ]
       },
       "other": {
@@ -3650,18 +3650,18 @@
         "bytes": 512294,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 6.148,
-        "min_ms": 6.059,
-        "max_ms": 7.408,
-        "mb_s": 83.327,
+        "median_ms": 6.07,
+        "min_ms": 6.003,
+        "max_ms": 6.787,
+        "mb_s": 84.398,
         "peak_rss_mib": 8.61,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 990575,
         "trial_ms": [
-          6.191,
-          6.148,
-          6.113
+          6.056,
+          6.07,
+          6.089
         ],
         "trial_rss_mib": [
           8.61,
@@ -3669,8 +3669,8 @@
           8.6
         ]
       },
-      "speedup": 0.744,
-      "rss_ratio": 0.625,
+      "speedup": 0.831,
+      "rss_ratio": 0.603,
       "fairness_note": "Both enable GFM extensions; Mimir builds a full AST while pulldown-cmark streams events (favors pulldown_cmark on parse).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3690,23 +3690,23 @@
         "bytes": 512249,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.5,
-        "min_ms": 5.392,
-        "max_ms": 5.829,
-        "mb_s": 93.136,
-        "peak_rss_mib": 11.65,
-        "arena_mib": 6.3,
+        "median_ms": 4.412,
+        "min_ms": 4.326,
+        "max_ms": 4.92,
+        "mb_s": 116.104,
+        "peak_rss_mib": 10.64,
+        "arena_mib": 5.66,
         "diags": 0,
         "sink": 634993,
         "trial_ms": [
-          5.596,
-          5.5,
-          5.493
+          4.384,
+          4.412,
+          4.466
         ],
         "trial_rss_mib": [
-          11.65,
-          11.65,
-          11.65
+          10.65,
+          10.64,
+          10.64
         ]
       },
       "other": {
@@ -3717,27 +3717,27 @@
         "bytes": 512249,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.035,
-        "min_ms": 4.991,
-        "max_ms": 5.478,
-        "mb_s": 101.738,
+        "median_ms": 5.055,
+        "min_ms": 4.975,
+        "max_ms": 5.512,
+        "mb_s": 101.335,
         "peak_rss_mib": 7.3,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 634993,
         "trial_ms": [
-          5.035,
-          5.038,
-          5.028
+          5.055,
+          5.028,
+          5.081
         ],
         "trial_rss_mib": [
-          7.3,
           7.29,
+          7.3,
           7.3
         ]
       },
-      "speedup": 0.915,
-      "rss_ratio": 0.627,
+      "speedup": 1.146,
+      "rss_ratio": 0.686,
       "fairness_note": "Both enable GFM extensions; Mimir builds a full AST while pulldown-cmark streams events (favors pulldown_cmark on parse).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3757,22 +3757,22 @@
         "bytes": 409625,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 3.693,
-        "min_ms": 3.554,
-        "max_ms": 4.181,
-        "mb_s": 110.919,
+        "median_ms": 3.506,
+        "min_ms": 3.462,
+        "max_ms": 4.194,
+        "mb_s": 116.835,
         "peak_rss_mib": 6.78,
-        "arena_mib": 2.22,
+        "arena_mib": 2.25,
         "diags": 0,
         "sink": 16394,
         "trial_ms": [
-          3.672,
-          3.693,
-          3.719
+          3.561,
+          3.506,
+          3.506
         ],
         "trial_rss_mib": [
           6.78,
-          6.77,
+          6.78,
           6.78
         ]
       },
@@ -3784,18 +3784,18 @@
         "bytes": 409625,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 18.094,
-        "min_ms": 16.806,
-        "max_ms": 21.509,
-        "mb_s": 22.639,
+        "median_ms": 17.872,
+        "min_ms": 16.751,
+        "max_ms": 19.088,
+        "mb_s": 22.92,
         "peak_rss_mib": 16.29,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 1,
         "trial_ms": [
-          18.094,
-          17.904,
-          18.112
+          18.013,
+          17.827,
+          17.872
         ],
         "trial_rss_mib": [
           16.29,
@@ -3803,7 +3803,7 @@
           16.29
         ]
       },
-      "speedup": 4.9,
+      "speedup": 5.098,
       "rss_ratio": 2.403,
       "fairness_note": "Mimir builds a span-preserving TOML 1.0 AST; Rust toml crate deserializes into toml::Table.",
       "expected_diags": 0,
@@ -3824,23 +3824,23 @@
         "bytes": 409700,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 3.992,
-        "min_ms": 3.941,
-        "max_ms": 5.189,
-        "mb_s": 102.63,
-        "peak_rss_mib": 6.78,
-        "arena_mib": 2.12,
+        "median_ms": 3.684,
+        "min_ms": 3.637,
+        "max_ms": 3.888,
+        "mb_s": 111.211,
+        "peak_rss_mib": 6.9,
+        "arena_mib": 2.14,
         "diags": 0,
         "sink": 18645,
         "trial_ms": [
-          4.052,
-          3.992,
-          3.958
+          3.708,
+          3.657,
+          3.684
         ],
         "trial_rss_mib": [
-          6.78,
-          6.78,
-          6.77
+          6.9,
+          6.9,
+          6.9
         ]
       },
       "other": {
@@ -3851,27 +3851,27 @@
         "bytes": 409700,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 15.705,
-        "min_ms": 15.316,
-        "max_ms": 16.167,
-        "mb_s": 26.087,
+        "median_ms": 15.401,
+        "min_ms": 15.1,
+        "max_ms": 18.801,
+        "mb_s": 26.602,
         "peak_rss_mib": 14.24,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 6,
         "trial_ms": [
-          15.705,
-          15.71,
-          15.637
+          15.401,
+          15.381,
+          15.774
         ],
         "trial_rss_mib": [
-          14.23,
+          14.25,
           14.24,
           14.24
         ]
       },
-      "speedup": 3.934,
-      "rss_ratio": 2.1,
+      "speedup": 4.181,
+      "rss_ratio": 2.064,
       "fairness_note": "Mimir builds a span-preserving TOML 1.0 AST; Rust toml crate deserializes into toml::Table.",
       "expected_diags": 0,
       "verify_sink": false,
