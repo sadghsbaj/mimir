@@ -56,6 +56,12 @@ lower_astro_to_ts :: proc(
 	}
 	defer delete(ignore_ranges)
 
+	host_scratch, herr := make([dynamic]^js_ast.Host_Expr, 0, 0, scratch_alloc)
+	if herr != .None {
+		return Lower_Result{oom_hit = true}
+	}
+	defer delete(host_scratch)
+
 	e := _Emitter{
 		scratch_alloc = scratch_alloc,
 		raw_text      = raw_text,
@@ -63,11 +69,13 @@ lower_astro_to_ts :: proc(
 		buf           = buf,
 		entries       = entries,
 		ignore_ranges = ignore_ranges,
+		host_scratch  = host_scratch,
 	}
 	defer {
 		buf = e.buf
 		entries = e.entries
 		ignore_ranges = e.ignore_ranges
+		host_scratch = e.host_scratch
 	}
 
 	// 1. Analyze frontmatter AST for Props, generic Props<T>, getStaticPaths, top-level returns,
@@ -300,6 +308,7 @@ _Emitter :: struct {
 	buf:              [dynamic]u8,
 	entries:          [dynamic]Span_Map_Entry,
 	ignore_ranges:    [dynamic]Ignore_Range,
+	host_scratch:     [dynamic]^js_ast.Host_Expr,
 	fm_value_names:   []string,
 	script_plans:     []_Script_Plan,
 	script_index_map: ^map[^astro.Script_Block]int,
@@ -467,7 +476,7 @@ _emit_js_string_lit :: proc(e: ^_Emitter, s: string) {
 		case '\t':
 			_emit_str(e, "\\t")
 		case 0:
-			_emit_str(e, "\\0")
+			_emit_str(e, "\\u0000")
 		case 0xE2:
 			if i + 2 < len(s) && s[i + 1] == 0x80 && (s[i + 2] == 0xA8 || s[i + 2] == 0xA9) {
 				if s[i + 2] == 0xA8 {
@@ -2371,26 +2380,27 @@ _emit_js_expr_with_host_subst :: proc(
 		return
 	}
 
-	// Collect top-level `^js_ast.Host_Expr` occurrences inside `expr`.
+	// Collect top-level `^js_ast.Host_Expr` occurrences inside `expr` into reusable `e.host_scratch`.
 	// `js_ast.walk_expr` does NOT descend into `Host_Expr.payload`, so every collected node
 	// is a direct, non-overlapping host markup subtree inside `expr_span`.
-	Host_Collect :: struct {
-		items: [dynamic]^js_ast.Host_Expr,
-		oom:   bool,
-	}
-	hc := Host_Collect{}
-	hc.items, _ = make([dynamic]^js_ast.Host_Expr, 0, 4, e.scratch_alloc)
-	defer delete(hc.items)
+	base := len(e.host_scratch)
+	defer resize(&e.host_scratch, base)
 
-	wctx: js_ast.Walk_Ctx
-	wctx.user_data = &hc
+	wctx: js_ast.Walk_Ctx = ---
+	wctx.user_data = e
+	wctx.allocator = {}
+	clear(&wctx.inline_ancestors)
+	wctx.overflow_ancestors = {}
+	wctx.depth = 0
+	wctx.stopped = false
+
 	jv := js_ast.Visitor{
 		kind_filter = {.Host_Expr},
 		enter_node = proc(ctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
-			c := (^Host_Collect)(ctx.user_data)
+			em := (^_Emitter)(ctx.user_data)
 			if he, ok := node.(^js_ast.Host_Expr); ok && he != nil {
-				if _, err := append(&c.items, he); err != nil {
-					c.oom = true
+				if _, err := append(&em.host_scratch, he); err != nil {
+					em.oom_hit = true
 					return .Stop
 				}
 			}
@@ -2398,25 +2408,29 @@ _emit_js_expr_with_host_subst :: proc(
 		},
 	}
 	js_ast.walk_expr(expr, &jv, &wctx)
-	if hc.oom {
-		e.oom_hit = true
+	if e.oom_hit {
 		return
 	}
 
+	end_idx := len(e.host_scratch)
+
 	// Fast path 3: pure JS/TS expression with zero nested markup -> 1:1 verbatim emit!
-	if len(hc.items) == 0 {
+	if end_idx == base {
 		_emit_verbatim_span(e, expr_span)
 		return
 	}
 
-	if len(hc.items) > 1 {
-		slice.sort_by(hc.items[:], proc(a, b: ^js_ast.Host_Expr) -> bool {
+	if end_idx - base > 1 {
+		slice.sort_by(e.host_scratch[base:end_idx], proc(a, b: ^js_ast.Host_Expr) -> bool {
 			return a.span.start < b.span.start
 		})
 	}
 
+	// Iterate by index so nested `_emit_host_expr_as_ts` calls that grow `e.host_scratch`
+	// past `end_idx` cannot invalidate our active range `[base ..< end_idx)`.
 	cursor := expr_span.start
-	for he in hc.items {
+	for i := base; i < end_idx; i += 1 {
+		he := e.host_scratch[i]
 		if he.span.start < cursor || he.span.end > expr_span.end {
 			continue
 		}

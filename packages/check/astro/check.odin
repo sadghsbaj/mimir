@@ -421,12 +421,32 @@ _astro_preprocess_file :: proc(
 			// Retain only native Astro diagnostics from this parse, dropping secondary embedded JS errors.
 			w := diag_before
 			for idx := diag_before; idx < len(diags.items); idx += 1 {
-				if astro.is_astro_diag_code(diags.items[idx].code) || diags.items[idx].code == diag.DIAG_X_ENGINE_OOM {
-					diags.items[w] = diags.items[idx]
+				item := &diags.items[idx]
+				if astro.is_astro_diag_code(item.code) || item.code == diag.DIAG_X_ENGINE_OOM {
+					if w != idx {
+						diags.items[w] = item^
+					}
 					w += 1
+				} else {
+					#partial switch item.severity {
+					case .Error:
+						if diags.error_count > 0 {
+							diags.error_count -= 1
+						}
+					case .Warning:
+						if diags.warning_count > 0 {
+							diags.warning_count -= 1
+						}
+					}
+					if diags.owns_cloned_strings {
+						diag.diag_destroy_cloned(item, diags.allocator)
+					}
 				}
 			}
 			resize(&diags.items, w)
+			if !diags.unlimited && diags.max_diagnostics > 0 && u32(w) < diags.max_diagnostics {
+				diags.truncated = false
+			}
 			return program.Preprocess_File_Result{desc = astro_desc, handled = true, failed = true}
 		}
 	}

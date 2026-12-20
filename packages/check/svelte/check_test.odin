@@ -4,9 +4,12 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "mimir:arena"
 import "mimir:diag"
+import "mimir:source"
 import sp "mimir:span"
 import svelte "../../svelte"
+import checker "mimir_check:checker"
 import program "mimir_check:program"
 
 @(private = "file")
@@ -547,4 +550,251 @@ declare module 'svelte/store' {
 		}
 	}
 	testing.expect(t, res.ok && !res.has_errors, "real node_modules/svelte ambient .d.ts script interop must pass with 0 errors")
+}
+
+// =============================================================================
+// P0-8: NUL + Digit String Literal Escaping (`\u0000` vs Strict Octal `\01`)
+// =============================================================================
+
+@(test)
+test_svelte_p0_nul_plus_digit_string_escaping :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	src := "<script lang=\"ts\">\nconst ok = true;\nvoid ok;\n</script>\n" +
+		"<div title=\"a\x001b\x000c\x007\">ok</div>\n"
+
+	// Lower directly and verify `\u0000` is emitted instead of strict-mode octal `\01`.
+	sf := source.Source_File{
+		id   = sp.SOURCE_ID_FIRST,
+		path = "/app/Nul.svelte",
+		text = src,
+		desc = source.Source_Descriptor{
+			language    = .TypeScript,
+			module_kind = .Module,
+			extension   = .Svelte,
+			host        = .Svelte,
+			features    = {.TypeScript, .Svelte_Runes},
+		},
+	}
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), nil)
+	pres := svelte.parse(&a, &sf, &bag, svelte.SVELTE_OPTIONS_DEFAULT)
+	testing.expect(t, pres.doc != nil && !pres.oom_hit && !pres.has_errors)
+	sres := svelte.analyze(&a, pres.doc, &sf, &bag, svelte.SVELTE_SEMANTIC_OPTIONS_DEFAULT)
+	testing.expect(t, !sres.oom_hit)
+	low := lower_svelte_to_ts(&a, pres.doc, src, sres.model, context.allocator)
+	testing.expect(t, !low.oom_hit)
+	testing.expect(t, strings.contains(low.ts_text, "\\u00001"), "expected \\u0000 escape before digit 1")
+	testing.expect(t, strings.contains(low.ts_text, "\\u00000"), "expected \\u0000 escape before digit 0")
+	testing.expect(t, !strings.contains(low.ts_text, "\\01"), "must not emit invalid strict-mode octal \\01")
+
+	// Full E2E check must succeed with zero errors.
+	files := [1]program.Memory_File{
+		{path = "/app/Nul.svelte", content = src},
+	}
+	roots := [1]string{"/app/Nul.svelte"}
+	res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+	defer svelte_check_result_destroy(&res)
+	testing.expect(t, res.ok && !res.has_errors, "NUL+digit attribute in Svelte must typecheck with 0 errors")
+	testing.expect_value(t, len(res.diags.items), 0)
+}
+
+// =============================================================================
+// Hygiene: `svelte_preprocess_hook`, `svelte_remap_diag` & Non-Clobbering Hooks
+// =============================================================================
+
+@(test)
+test_svelte_preprocess_hook_remap_and_preserve_caller_hooks :: proc(t: ^testing.T) {
+	// 1. Verify caller-supplied `cfg.preprocessors` are preserved (not clobbered!) by `check_svelte_memory`.
+	Spy :: struct {
+		called: int,
+	}
+	spy := Spy{}
+	spy_proc :: proc(
+		user_data: rawptr,
+		path: string,
+		raw_text: string,
+		source_id: sp.Source_Id,
+		worker_arena: ^arena.Arena,
+		diags: ^diag.Diag_Bag,
+	) -> program.Preprocess_File_Result {
+		_ = raw_text
+		_ = source_id
+		_ = worker_arena
+		_ = diags
+		s := (^Spy)(user_data)
+		if s != nil && strings.has_suffix(path, ".svelte") {
+			s.called += 1
+		}
+		return program.Preprocess_File_Result{handled = false}
+	}
+
+	caller_hooks := [1]program.Preprocess_Hook{
+		{proc_ = spy_proc, user_data = &spy},
+	}
+
+	src := `<script lang="ts">
+	const bad: number = "not_a_number";
+	void bad;
+</script>
+<p>hi</p>
+`
+	files := [1]program.Memory_File{
+		{path = "/hook/App.svelte", content = src},
+	}
+	roots := [1]string{"/hook/App.svelte"}
+
+	opts := default_svelte_check_options()
+	opts.load.preprocessors = caller_hooks[:]
+	opts.pool.worker_count = 1
+
+	res := check_svelte_memory(files[:], roots[:], opts, context.allocator)
+	defer svelte_check_result_destroy(&res)
+	testing.expect(t, spy.called >= 1, "caller-supplied preprocessors hook must be preserved and invoked")
+	testing.expect(t, !res.ok && res.has_errors, "Svelte hook appended after caller hook must still lower & typecheck")
+
+	// 2. Verify standalone `svelte_preprocess_hook` + `svelte_remap_diag` API symmetry.
+	ctx := Svelte_Preprocess_Context{
+		check_svelte_runes = true,
+		check_unused_css   = true,
+		scratch_alloc      = {}, // Zero allocator must fall back cleanly to worker_arena!
+	}
+	exts := [1]string{".svelte"}
+	amb := [1]program.Memory_File{{path = SVELTE5_PRELUDE_PATH, content = SVELTE5_PRELUDE_DTS}}
+	hooks := [1]program.Preprocess_Hook{svelte_preprocess_hook(&ctx)}
+	cfg := program.default_load_config()
+	cfg.extra_source_extensions = exts[:]
+	cfg.extra_ambient_sources = amb[:]
+	cfg.preprocessors = hooks[:]
+
+	prog, _ := program.program_load_memory(files[:], roots[:], cfg, context.allocator)
+	testing.expect(t, prog != nil)
+	defer program.program_destroy(prog)
+
+	raw_diags: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&raw_diags, diag.Bag_Options{unlimited = true}, context.allocator), nil)
+	defer diag.bag_destroy(&raw_diags)
+	_, _ = checker.check_program_parallel(prog, &raw_diags, checker.DEFAULT_CHECK_POOL_OPTIONS, context.allocator)
+
+	remapped_found := false
+	for d in raw_diags.items {
+		if remapped, keep := svelte_remap_diag(prog, d); keep && remapped.severity == .Error {
+			if _, raw, ok := svelte_original_source(prog, d.source_id); ok {
+				snip := _diag_slice(raw, remapped.span)
+				if strings.contains(snip, "bad") || strings.contains(snip, "not_a_number") {
+					remapped_found = true
+				}
+			}
+		}
+	}
+	testing.expect(t, remapped_found, "svelte_remap_diag must remap .svelte TS error to original offsets")
+}
+
+// =============================================================================
+// Multi-Worker (1 vs 4) Bit-for-Bit Determinism
+// =============================================================================
+
+@(test)
+test_svelte_multi_worker_1_vs_4_determinism :: proc(t: ^testing.T) {
+	N_COMPS :: 24
+	files, ferr := make([dynamic]program.Memory_File, 0, N_COMPS + 1, context.allocator)
+	testing.expect_value(t, ferr, nil)
+	defer {
+		for f in files {
+			delete(f.path, context.allocator)
+			delete(f.content, context.allocator)
+		}
+		delete(files)
+	}
+	roots, rerr := make([dynamic]string, 0, N_COMPS + 1, context.allocator)
+	testing.expect_value(t, rerr, nil)
+	defer delete(roots)
+
+	shared_path, _ := strings.clone("/sdet/shared.ts", context.allocator)
+	shared_src, _ := strings.clone(`export interface Item { id: number; name: string; }
+export function fmtItem(it: Item): string { return it.name; }
+`, context.allocator)
+	_, _ = append(&files, program.Memory_File{path = shared_path, content = shared_src})
+	_, _ = append(&roots, shared_path)
+
+	for i in 0 ..< N_COMPS {
+		path := fmt.aprintf("/sdet/S%02d.svelte", i, allocator = context.allocator)
+		content: string
+		switch i % 4 {
+		case 0:
+			// Clean Svelte 5 component.
+			content = fmt.aprintf(`<script lang="ts">
+	import type {{ Item }} from "./shared";
+	import {{ fmtItem }} from "./shared";
+	interface Props {{ items: Item[]; }}
+	let {{ items }}: Props = $props();
+</script>
+<ul class="list">{{#each items as it (it.id)}}<li class="row">{{fmtItem(it)}}</li>{{/each}}</ul>
+<style>.list {{ margin: 0; }} .row {{ color: green; }}</style>
+`, allocator = context.allocator)
+		case 1:
+			// Intentional TS type error.
+			content = fmt.aprintf(`<script lang="ts">
+	import type {{ Item }} from "./shared";
+	interface Props {{ item: Item; }}
+	let {{ item }}: Props = $props();
+	const wrong: number = item.name;
+	void wrong;
+</script>
+<p>{{item.id}}</p>
+`, allocator = context.allocator)
+		case 2:
+			// Unused scoped CSS warning + Svelte rune placement error ($props inside function).
+			content = fmt.aprintf(`<script lang="ts">
+	function bad() {{ return $props(); }}
+	void bad;
+</script>
+<div class="used">ok %d</div>
+<style>.used {{ color: black; }} .ghost_%d {{ color: red; }}</style>
+`, i, i, allocator = context.allocator)
+		case 3:
+			// Cross-component prop mismatch against S00.svelte.
+			content = fmt.aprintf(`<script lang="ts">
+	import S00 from "./S00.svelte";
+	const n = %d;
+</script>
+<S00 items={{n}} />
+`, i, allocator = context.allocator)
+		}
+		_, _ = append(&files, program.Memory_File{path = path, content = content})
+		_, _ = append(&roots, path)
+	}
+
+	opts_1 := default_svelte_check_options()
+	opts_1.pool.worker_count = 1
+	r1 := check_svelte_memory(files[:], roots[:], opts_1, context.allocator)
+	defer svelte_check_result_destroy(&r1)
+	testing.expect(t, !r1.ok && len(r1.diags.items) >= 12, "svelte determinism suite must produce multiple diagnostics")
+
+	opts_4 := default_svelte_check_options()
+	opts_4.pool.worker_count = 4
+	for round in 0 ..< 3 {
+		r4 := check_svelte_memory(files[:], roots[:], opts_4, context.allocator)
+		defer svelte_check_result_destroy(&r4)
+
+		testing.expectf(t, len(r4.diags.items) == len(r1.diags.items), "round %d: diag count mismatch %d vs %d", round, len(r4.diags.items), len(r1.diags.items))
+		testing.expect_value(t, r4.has_errors, r1.has_errors)
+
+		n := min(len(r1.diags.items), len(r4.diags.items))
+		for k in 0 ..< n {
+			d1 := r1.diags.items[k]
+			d4 := r4.diags.items[k]
+			p1, _, _ := svelte_original_source(r1.prog, d1.source_id)
+			p4, _, _ := svelte_original_source(r4.prog, d4.source_id)
+			testing.expectf(t, p1 == p4, "round %d diag[%d]: path mismatch %q vs %q", round, k, p1, p4)
+			testing.expectf(t, d1.code == d4.code, "round %d diag[%d]: code mismatch %v vs %v", round, k, d1.code, d4.code)
+			testing.expectf(t, d1.severity == d4.severity, "round %d diag[%d]: severity mismatch", round, k)
+			testing.expectf(t, d1.span == d4.span, "round %d diag[%d]: span mismatch %v vs %v", round, k, d1.span, d4.span)
+			testing.expectf(t, d1.tag == d4.tag, "round %d diag[%d]: tag mismatch %q vs %q", round, k, d1.tag, d4.tag)
+			testing.expectf(t, d1.expected == d4.expected, "round %d diag[%d]: expected mismatch", round, k)
+			testing.expectf(t, d1.found == d4.found, "round %d diag[%d]: found mismatch", round, k)
+		}
+	}
 }

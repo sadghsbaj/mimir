@@ -889,10 +889,16 @@ const x = 1;
 		if rerr != nil {
 			alt, _ := strings.concatenate({"../../", rel_path}, arena.allocator(&env.a))
 			data, rerr = os.read_entire_file(alt, arena.allocator(&env.a))
-			if rerr != nil {
-				continue
+			if rerr == nil {
+				path = alt
+			} else {
+				wt_alt, _ := strings.concatenate({"/home/Schaefer/lab/fast-lint/", rel_path}, arena.allocator(&env.a))
+				data, rerr = os.read_entire_file(wt_alt, arena.allocator(&env.a))
+				if rerr != nil {
+					continue
+				}
+				path = wt_alt
 			}
-			path = alt
 		}
 		parsed_fixtures += 1
 

@@ -411,6 +411,7 @@ _Astro_Hook_State :: struct {
 	prog_id:        syntax.Node_Id,
 	template_scope: syntax.Scope_Id,
 	astro_sym_id:   syntax.Symbol_Id,
+	depth:          u32,
 }
 
 @(private = "file")
@@ -428,8 +429,9 @@ _astro_on_exit_root :: proc(ctx: ^js_sem.Dialect_Ctx, prog: ^js_ast.Program) {
 		return
 	}
 	_ = prog
+	st.depth = 0
 	st.template_scope = js_sem.dialect_push_scope(ctx, st.prog_id, {.Template_Scope})
-	_visit_template_nodes_in_sem(ctx, st.doc.children, st.prog_id, 0)
+	_visit_template_nodes_in_sem(ctx, st, st.doc.children)
 	js_sem.dialect_pop_scope(ctx)
 }
 
@@ -438,20 +440,24 @@ _astro_on_exit_root :: proc(ctx: ^js_sem.Dialect_Ctx, prog: ^js_ast.Program) {
 @(private = "file")
 _astro_on_host_expr :: proc(ctx: ^js_sem.Dialect_Ctx, expr: ^js_ast.Host_Expr) {
 	st := (^_Astro_Hook_State)(ctx.user_data)
-	if st == nil || expr == nil {
+	if st == nil || expr == nil || st.depth >= MAX_HARD_DEPTH {
 		return
 	}
 	if child, ok := host_expr_to_node(expr); ok {
 		one := [1]Node{child}
-		_visit_template_nodes_in_sem(ctx, one[:], st.prog_id, 0)
+		_visit_template_nodes_in_sem(ctx, st, one[:])
 	}
 }
 
 @(private = "file")
-_visit_template_nodes_in_sem :: proc(ctx: ^js_sem.Dialect_Ctx, nodes: []Node, prog_id: syntax.Node_Id, depth: u32) {
-	if depth >= MAX_HARD_DEPTH {
+_visit_template_nodes_in_sem :: proc(ctx: ^js_sem.Dialect_Ctx, st: ^_Astro_Hook_State, nodes: []Node) {
+	if st == nil || st.depth >= MAX_HARD_DEPTH {
 		return
 	}
+	st.depth += 1
+	defer st.depth -= 1
+
+	prog_id := st.prog_id
 	for node in nodes {
 		if node == nil {
 			continue
@@ -460,22 +466,22 @@ _visit_template_nodes_in_sem :: proc(ctx: ^js_sem.Dialect_Ctx, nodes: []Node, pr
 		case ^Element:
 			if n != nil {
 				_visit_attrs_in_sem(ctx, n.attrs, prog_id)
-				_visit_template_nodes_in_sem(ctx, n.children, prog_id, depth + 1)
+				_visit_template_nodes_in_sem(ctx, st, n.children)
 			}
 		case ^Component:
 			if n != nil {
 				_record_component_root_ref(ctx, n.name, prog_id)
 				_visit_attrs_in_sem(ctx, n.attrs, prog_id)
-				_visit_template_nodes_in_sem(ctx, n.children, prog_id, depth + 1)
+				_visit_template_nodes_in_sem(ctx, st, n.children)
 			}
 		case ^Fragment:
 			if n != nil {
-				_visit_template_nodes_in_sem(ctx, n.children, prog_id, depth + 1)
+				_visit_template_nodes_in_sem(ctx, st, n.children)
 			}
 		case ^Slot:
 			if n != nil {
 				_visit_attrs_in_sem(ctx, n.attrs, prog_id)
-				_visit_template_nodes_in_sem(ctx, n.children, prog_id, depth + 1)
+				_visit_template_nodes_in_sem(ctx, st, n.children)
 			}
 		case ^Script_Block:
 			if n != nil {
@@ -488,7 +494,7 @@ _visit_template_nodes_in_sem :: proc(ctx: ^js_sem.Dialect_Ctx, nodes: []Node, pr
 		case ^Expression:
 			if n != nil {
 				if len(n.implicit_children) > 0 {
-					_visit_template_nodes_in_sem(ctx, n.implicit_children, prog_id, depth + 1)
+					_visit_template_nodes_in_sem(ctx, st, n.implicit_children)
 				}
 				if n.expr != nil {
 					js_sem.dialect_visit_extra_expr(ctx, n.expr)

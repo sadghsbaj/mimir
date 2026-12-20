@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:mem"
 import "core:testing"
 import "mimir:arena"
+import js_ast "mimir:ast"
 import "mimir:diag"
 import js_sem "mimir:semantic"
 import "mimir:source"
@@ -268,4 +269,75 @@ const msg = "ok";
 	testing.expect_value(t, sres.oom_hit, false)
 	testing.expect_value(t, sres.has_errors, false)
 	testing.expect_value(t, len(sres.model.unused_css), 0)
+}
+
+@(test)
+test_semantic_p0_cumulative_host_expr_depth_cap :: proc(t: ^testing.T) {
+	ar: arena.Arena
+	testing.expect_value(t, arena.init(&ar, arena.Arena_Options{mode = .Growing_VM, reserve_size = 8 * mem.Megabyte}), nil)
+	defer arena.destroy(&ar)
+
+	src := "---\nconst shallowLeaf = 1;\nconst deepLeaf = 2;\n---\n<div>{shallowLeaf}</div>\n"
+	desc, _ := source.descriptor_from_path("src/pages/depth.astro")
+	sf := source.Source_File{id = sp.Source_Id(0), path = "src/pages/depth.astro", text = src, desc = desc}
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&ar)), nil)
+
+	pres := parse(&ar, &sf, &bag, ASTRO_OPTIONS_DEFAULT)
+	testing.expect(t, pres.doc != nil && !pres.oom_hit && !pres.has_errors)
+
+	// Build a synthetic alternating `Element -> Expression(Host_Expr -> Element)` chain exceeding
+	// `MAX_HARD_DEPTH`, terminating in an `Ident_Ref("deepLeaf")`. If `_astro_on_host_expr` reset
+	// `depth` to 0 on every `Host_Expr` hop, `deepLeaf` would be visited despite exceeding
+	// `MAX_HARD_DEPTH` (and a deeper chain would stack-overflow).
+	leaf_ident, _ := arena.alloc_clone(&ar, js_ast.Ident_Ref{
+		span         = sp.from_bounds(0, 1),
+		id           = syntax.Node_Id(99999),
+		reference_id = syntax.REFERENCE_ID_NONE,
+		name         = "deepLeaf",
+	})
+	leaf_expr, _ := arena.alloc_clone(&ar, Expression{
+		header = Node_Header{span = sp.from_bounds(0, 1), kind = .Expression},
+		expr   = leaf_ident,
+	})
+	cur_child: Node = leaf_expr
+	chain_steps :: int(MAX_HARD_DEPTH) + 16
+	for _ in 0 ..< chain_steps {
+		kids, _ := arena.alloc_slice(&ar, Node, 1)
+		kids[0] = cur_child
+		el, _ := arena.alloc_clone(&ar, Element{
+			header     = Node_Header{span = sp.from_bounds(0, 1), kind = .Element},
+			name       = "div",
+			name_lower = "div",
+			children   = kids,
+		})
+		he, _ := arena.alloc_clone(&ar, js_ast.Host_Expr{
+			span    = sp.from_bounds(0, 1),
+			id      = syntax.Node_Id(1),
+			payload = rawptr(el),
+		})
+		ex, _ := arena.alloc_clone(&ar, Expression{
+			header = Node_Header{span = sp.from_bounds(0, 1), kind = .Expression},
+			expr   = he,
+		})
+		cur_child = ex
+	}
+
+	// Append the deep synthetic chain alongside the shallow parsed `<div>{shallowLeaf}</div>`.
+	combined, _ := arena.alloc_slice(&ar, Node, len(pres.doc.children) + 1)
+	copy(combined[:len(pres.doc.children)], pres.doc.children)
+	combined[len(pres.doc.children)] = cur_child
+	pres.doc.children = combined
+
+	sres := analyze(&ar, pres.doc, &sf, &bag, Semantic_Options{
+		check_directives = false,
+		check_unused_css = false,
+	})
+	testing.expect(t, sres.model != nil && !sres.oom_hit && sres.model.frontmatter_has_sem)
+	sc := &sres.model.frontmatter_sem.scoping
+	shallow_sym, has_shallow := js_sem.find_binding_str(sc, syntax.SCOPE_ID_ROOT, "shallowLeaf")
+	deep_sym, has_deep := js_sem.find_binding_str(sc, syntax.SCOPE_ID_ROOT, "deepLeaf")
+	testing.expect(t, has_shallow && has_deep)
+	testing.expect_value(t, is_frontmatter_symbol_used_in_template(sres.model, shallow_sym), true)
+	testing.expect_value(t, is_frontmatter_symbol_used_in_template(sres.model, deep_sym), false)
 }

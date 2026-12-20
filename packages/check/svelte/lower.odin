@@ -468,7 +468,7 @@ _emit_js_string_lit :: proc(e: ^_Emitter, s: string) {
 		case '\t':
 			_emit_str(e, "\\t")
 		case 0:
-			_emit_str(e, "\\0")
+			_emit_str(e, "\\u0000")
 		case 0xE2:
 			// Escape U+2028 (E2 80 A8) and U+2029 (E2 80 A9) line terminators.
 			if i + 2 < len(s) && s[i + 1] == 0x80 && (s[i + 2] == 0xA8 || s[i + 2] == 0xA9) {

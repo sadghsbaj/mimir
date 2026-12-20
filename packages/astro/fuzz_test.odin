@@ -7,6 +7,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
@@ -299,9 +300,24 @@ test_astro_fuzz_pathological_nesting :: proc(t: ^testing.T) {
 
 @(test)
 test_astro_official_compiler_rs_corpus_sweep :: proc(t: ^testing.T) {
-	dirs := [2]string{
-		"references/astro-compiler-rs/crates/astro_codegen/benches/fixtures",
-		"references/astro-compiler-rs/crates/astro_codegen/tests/fixtures",
+	candidate_roots := [2]string{
+		"references/astro-compiler-rs",
+		"/home/Schaefer/lab/fast-lint/references/astro-compiler-rs",
+	}
+	corpus_root := ""
+	for r in candidate_roots {
+		if os.exists(r) {
+			corpus_root = r
+			break
+		}
+	}
+	if len(corpus_root) == 0 {
+		return
+	}
+
+	sub_dirs := [2]string{
+		"crates/astro_codegen/benches/fixtures",
+		"crates/astro_codegen/tests/fixtures",
 	}
 
 	ar: arena.Arena
@@ -317,12 +333,13 @@ test_astro_official_compiler_rs_corpus_sweep :: proc(t: ^testing.T) {
 	clean_files := 0
 	error_files := 0
 
-	for dir in dirs {
-		if !os.exists(dir) {
-			continue
-		}
+	for sub in sub_dirs {
 		arena.reset(&io_ar)
 		io_alloc := arena.allocator(&io_ar)
+		dir, derr := filepath.join({corpus_root, sub}, io_alloc)
+		if derr != nil || !os.exists(dir) {
+			continue
+		}
 
 		entries, rerr := os.read_all_directory_by_path(dir, io_alloc)
 		if rerr != nil {
@@ -374,4 +391,197 @@ test_astro_official_compiler_rs_corpus_sweep :: proc(t: ^testing.T) {
 		log.infof("Astro compiler-rs corpus sweep: total=%d clean=%d with_parse_errors=%d", total_files, clean_files, error_files)
 		testing.expectf(t, clean_files * 100 / total_files >= 80, "expected >=80%% clean parse on official corpus, got %d/%d", clean_files, total_files)
 	}
+}
+
+// =============================================================================
+// 3. P0 Regressions: Exponential Backtracking DoS, Bag Rewind, Semantic Depth
+// =============================================================================
+
+@(test)
+test_astro_p0_exponential_backtracking_dos_and_sem_depth :: proc(t: ^testing.T) {
+	ar: arena.Arena
+	testing.expect_value(t, arena.init(&ar, arena.Arena_Options{mode = .Growing_VM, reserve_size = 16 * mem.Megabyte}), nil)
+	defer arena.destroy(&ar)
+
+	scratch_ar: arena.Arena
+	testing.expect_value(t, arena.init(&scratch_ar, arena.Arena_Options{mode = .Growing_VM, reserve_size = 4 * mem.Megabyte}), nil)
+	defer arena.destroy(&scratch_ar)
+	salloc := arena.allocator(&scratch_ar)
+	desc, _ := source.descriptor_from_path("dos.astro")
+
+	// 3a. 40-level `{<div>{<div>...</div> + 1}</div> + 1}` (previously O(2^40) hang!).
+	// Also test `&& <span/>` and `? a : b` trailing JS operators at depth 40.
+	suffixes := [3]string{" + 1", " && <span/>", " ? a : b"}
+	for sfx in suffixes {
+		arena.reset(&ar)
+		arena.reset(&scratch_ar)
+		sb, _ := strings.builder_make_len_cap(0, 4096, salloc)
+		DEPTH :: 40
+		for _ in 0 ..< DEPTH {
+			strings.write_string(&sb, "{<div>")
+		}
+		strings.write_string(&sb, "leaf")
+		for _ in 0 ..< DEPTH {
+			strings.write_string(&sb, "</div>")
+			strings.write_string(&sb, sfx)
+			strings.write_byte(&sb, '}')
+		}
+		src := strings.to_string(sb)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&ar)), nil)
+		sf := source.Source_File{id = sp.Source_Id(0), path = "dos.astro", text = src, desc = desc}
+
+		t0 := time.tick_now()
+		pres := parse(&ar, &sf, &bag, ASTRO_OPTIONS_DEFAULT)
+		elapsed := time.tick_since(t0)
+		elapsed_ms := time.duration_milliseconds(elapsed)
+		log.infof("Astro depth-40 backtracking regression (%q): %.3f ms", sfx, elapsed_ms)
+
+		testing.expectf(t, elapsed < 250 * time.Millisecond, "depth-40 %q took %.2f ms (exponential backtracking regression?)", sfx, elapsed_ms)
+		testing.expect(t, pres.doc != nil && !pres.oom_hit && !pres.has_errors, "depth-40 expr must parse cleanly")
+		testing.expect_value(t, len(bag.items), 0)
+		_assert_doc_invariants(t, src, pres.doc, &bag, "dos_depth40")
+
+		divs, _ := find_elements(pres.doc, arena.allocator(&ar), "div")
+		testing.expect_value(t, len(divs), DEPTH)
+
+		sres := analyze(&ar, pres.doc, &sf, &bag, ASTRO_SEMANTIC_OPTIONS_DEFAULT)
+		testing.expect(t, sres.model != nil && !sres.oom_hit, "depth-40 semantic analysis must succeed")
+	}
+
+	// 3b. P0-2: Speculative HTML comment rewind inside `{...}` with `owns_cloned_strings = true`
+	// must use `diag.bag_rewind` so error/warning counters stay exact and zero cloned strings leak.
+	{
+		arena.reset(&ar)
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, diag.Bag_Options{unlimited = true}, context.allocator), nil)
+		bag.owns_cloned_strings = true
+		defer diag.bag_destroy(&bag)
+
+		cases := [3]string{
+			"{<!-- comment --> + 1}",
+			"{<!-- unclosed + 1}",
+			"{<!-- c1 --> <div>ok</div>}",
+		}
+		for src in cases {
+			arena.reset(&ar)
+			diag.bag_reset(&bag)
+			sf := source.Source_File{id = sp.Source_Id(0), path = "rewind.astro", text = src, desc = desc}
+			pres := parse(&ar, &sf, &bag, ASTRO_OPTIONS_DEFAULT)
+			testing.expect(t, pres.doc != nil && !pres.oom_hit)
+			actual_errs: u32 = 0
+			actual_warns: u32 = 0
+			for d in bag.items {
+				#partial switch d.severity {
+				case .Error:
+					actual_errs += 1
+				case .Warning:
+					actual_warns += 1
+				}
+			}
+			testing.expect_value(t, bag.error_count, actual_errs)
+			testing.expect_value(t, bag.warning_count, actual_warns)
+		}
+	}
+
+	// 3c. P0-3: Semantic analysis cumulative template/host-expr mutual recursion depth cap.
+	// Alternating `<div>{<div>{...` must never reset depth to 0 in `_astro_on_host_expr`.
+	{
+		arena.reset(&ar)
+		arena.reset(&scratch_ar)
+		sb, _ := strings.builder_make_len_cap(0, 16 * 1024, salloc)
+		ALT_DEPTH :: 320
+		for _ in 0 ..< ALT_DEPTH {
+			strings.write_string(&sb, "<div>{")
+		}
+		strings.write_string(&sb, "x")
+		for _ in 0 ..< ALT_DEPTH {
+			strings.write_string(&sb, "}</div>")
+		}
+		src := strings.to_string(sb)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&ar)), nil)
+		sf := source.Source_File{id = sp.Source_Id(0), path = "alt_depth.astro", text = src, desc = desc}
+		opts := ASTRO_OPTIONS_DEFAULT
+		opts.max_depth = MAX_HARD_DEPTH
+		pres := parse(&ar, &sf, &bag, opts)
+		testing.expect(t, pres.doc != nil && !pres.oom_hit)
+		sres := analyze(&ar, pres.doc, &sf, &bag, ASTRO_SEMANTIC_OPTIONS_DEFAULT)
+		testing.expect(t, !sres.oom_hit, "cumulative depth cap in semantic analysis must prevent overflow without OOM")
+	}
+}
+
+// =============================================================================
+// 4. P0-4 & Tight Static_VM Arena OOM Sweep (4 / 8 / 16 / 32 KiB)
+// =============================================================================
+
+@(test)
+test_astro_p0_tight_static_vm_oom_sweep :: proc(t: ^testing.T) {
+	desc, _ := source.descriptor_from_path("oom.astro")
+
+	// Build an element with 120 distinct attributes to force `Seen_Attrs` map overflow (>16)
+	// and subsequent `map_entry` table growth under tight Static_VM arena pressure (P0-4).
+	attr_sb, _ := strings.builder_make_len_cap(0, 2048, context.allocator)
+	defer strings.builder_destroy(&attr_sb)
+	strings.write_string(&attr_sb, "<div")
+	for i in 0 ..< 120 {
+		strings.write_string(&attr_sb, " data-attr-")
+		strings.write_byte(&attr_sb, u8('a' + (i / 26)))
+		strings.write_byte(&attr_sb, u8('a' + (i % 26)))
+		strings.write_string(&attr_sb, "=\"v\"")
+	}
+	strings.write_string(&attr_sb, ">ok</div>")
+	many_attrs_src := strings.to_string(attr_sb)
+
+	rich_src := `---
+import Card from "./Card.astro";
+interface Props { title: string; items: { id: number; name: string }[]; }
+const { title, items } = Astro.props;
+const accent = "#2563eb";
+---
+<main class="wrap" data-a="1" data-b="2" data-c="3">
+	<h1>{title}</h1>
+	<ul>{items.map((it) => <li class="item">{it.id}: {it.name}</li>)}</ul>
+	<Card title={title} client:load><p>child</p></Card>
+</main>
+<script>const el = document.querySelector(".wrap"); console.log(el);</script>
+<style define:vars={{ accent }}>.wrap { color: var(--accent); } .item { margin: 0; }</style>
+`
+
+	nested_src := "{<div>{<div>{<div>{<div>{<div>{<div>x</div>+1}</div>+1}</div>+1}</div>+1}</div>+1}</div>+1}"
+
+	inputs := [3]string{many_attrs_src, rich_src, nested_src}
+	caps := [4]uint{4 * 1024, 8 * 1024, 16 * 1024, 32 * 1024}
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, diag.Bag_Options{unlimited = true}, context.allocator), nil)
+	defer diag.bag_destroy(&bag)
+
+	saw_oom := false
+	for cap_bytes in caps {
+		for src, idx in inputs {
+			ar: arena.Arena
+			ierr := arena.init(&ar, arena.Arena_Options{
+				mode         = .Static_VM,
+				reserve_size = cap_bytes,
+			})
+			testing.expect_value(t, ierr, nil)
+			defer arena.destroy(&ar)
+
+			diag.bag_reset(&bag)
+			sf := source.Source_File{id = sp.Source_Id(0), path = "oom.astro", text = src, desc = desc}
+			pres := parse(&ar, &sf, &bag, ASTRO_OPTIONS_DEFAULT)
+
+			if pres.oom_hit {
+				saw_oom = true
+				testing.expectf(t, pres.has_errors, "cap=%d input=%d: oom_hit must set has_errors", cap_bytes, idx)
+			} else {
+				testing.expectf(t, pres.doc != nil, "cap=%d input=%d: non-OOM parse must yield doc", cap_bytes, idx)
+				_assert_doc_invariants(t, src, pres.doc, &bag, "tight_oom_parse")
+			}
+		}
+	}
+	testing.expect(t, saw_oom, "tight 4-32 KiB Static_VM sweep must exercise at least one graceful OOM path")
 }

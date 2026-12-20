@@ -124,8 +124,15 @@ Parser :: struct {
 	scripts:                [dynamic]^Script_Block,
 	styles:                 [dynamic]^Style_Block,
 	js_sess:                ^js_parser.Embedded_Session,
+	js_sess_pool:           Scratch(^js_parser.Embedded_Session),
+	js_embed_level:         int,
 	doc:                    ^Document,
 }
+
+// Hard cap on mutual JS <-> Astro expression embedding depth so even when `opts.max_depth == MAX_HARD_DEPTH`,
+// mutual recursion across `mimir:parser` and `mimir_astro` cannot exhaust small worker/ASan stacks.
+@(private = "file")
+MAX_EXPR_EMBED_DEPTH :: u32(96)
 
 // =============================================================================
 // Public Entry Points
@@ -509,7 +516,7 @@ clone_attrs :: #force_inline proc(p: ^Parser, items: []Attr_Item) -> []Attr_Item
 
 @(private = "file", require_results)
 ensure_js_session :: #force_inline proc(p: ^Parser) -> ^js_parser.Embedded_Session {
-	if intrinsics.likely(p.js_sess != nil) {
+	if intrinsics.likely(p.js_embed_level == 0 && p.js_sess != nil) {
 		return p.js_sess
 	}
 	return _init_js_session_slow(p)
@@ -517,14 +524,40 @@ ensure_js_session :: #force_inline proc(p: ^Parser) -> ^js_parser.Embedded_Sessi
 
 @(private = "file", cold, require_results)
 _init_js_session_slow :: #force_no_inline proc(p: ^Parser) -> ^js_parser.Embedded_Session {
-	sess, err := arena.alloc_uninit(p.a, js_parser.Embedded_Session)
-	if err != nil {
-		emit_oom(p)
-		return nil
+	level := p.js_embed_level
+	if level == 0 {
+		if p.js_sess != nil {
+			return p.js_sess
+		}
+		sess, err := arena.alloc_uninit(p.a, js_parser.Embedded_Session)
+		if err != nil {
+			emit_oom(p)
+			return nil
+		}
+		js_parser.embedded_session_init(sess, p.a, p.host_sf, astro_expr_desc(), active_bag(p), astro_expr_parse_opts(p))
+		p.js_sess = sess
+		return sess
 	}
-	js_parser.embedded_session_init(sess, p.a, p.host_sf, astro_expr_desc(), active_bag(p), astro_expr_parse_opts(p))
-	p.js_sess = sess
-	return sess
+
+	idx := level - 1
+	if idx < p.js_sess_pool.len {
+		return p.js_sess_pool.data[idx]
+	}
+
+	// Ensure every slot up to `idx` has a dedicated non-in-use Embedded_Session (O(1) re-entrancy,
+	// avoiding recursive linked-list chaining inside `embedded_session_parse_expression_prefix`).
+	for p.js_sess_pool.len <= idx {
+		sess, err := arena.alloc_uninit(p.a, js_parser.Embedded_Session)
+		if err != nil {
+			emit_oom(p)
+			return nil
+		}
+		js_parser.embedded_session_init(sess, p.a, p.host_sf, astro_expr_desc(), active_bag(p), astro_expr_parse_opts(p))
+		if !scratch_push(p, &p.js_sess_pool, sess) {
+			return nil
+		}
+	}
+	return p.js_sess_pool.data[idx]
 }
 
 @(private = "file", require_results)
@@ -593,7 +626,7 @@ seen_attrs_insert :: #force_inline proc(p: ^Parser, s: ^Seen_Attrs, key: string)
 		}
 		return _seen_attrs_insert_overflow(p, s, key)
 	}
-	return _seen_attrs_insert_map(s.overflow, key)
+	return _seen_attrs_insert_map(p, s.overflow, key)
 }
 
 @(private = "file", cold, require_results)
@@ -609,20 +642,25 @@ _seen_attrs_insert_overflow :: #force_no_inline proc(p: ^Parser, s: ^Seen_Attrs,
 		return false
 	}
 	for i in 0 ..< s.inline_len {
-		m[s.inline_buf[i]] = {}
+		_, _, _, ierr := map_entry(&m, s.inline_buf[i])
+		if ierr != .None {
+			emit_oom(p)
+			return false
+		}
 	}
 	mp^ = m
 	s.overflow = mp
-	return _seen_attrs_insert_map(mp, key)
+	return _seen_attrs_insert_map(p, mp, key)
 }
 
 @(private = "file", cold, require_results)
-_seen_attrs_insert_map :: #force_no_inline proc(m: ^map[string]struct{}, key: string) -> bool {
-	if key in m^ {
-		return true
+_seen_attrs_insert_map :: #force_no_inline proc(p: ^Parser, m: ^map[string]struct{}, key: string) -> bool {
+	_, _, just_inserted, aerr := map_entry(m, key)
+	if aerr != .None {
+		emit_oom(p)
+		return false
 	}
-	m^[key] = {}
-	return false
+	return !just_inserted
 }
 
 // =============================================================================
@@ -2586,6 +2624,9 @@ parse_template_literal_attr_expr :: proc(p: ^Parser, tpl_start, tpl_end: int) ->
 	if sess == nil {
 		return nil
 	}
+	p.js_embed_level += 1
+	defer p.js_embed_level -= 1
+
 	bag_before := len(p.bag.items) if p.bag != nil else 0
 	res := js_parser.embedded_session_parse_expression_prefix(
 		sess,
@@ -2924,10 +2965,12 @@ parse_expression :: proc(p: ^Parser, depth: u32) -> ^Expression {
 		p.sc.pos = saved
 	}
 
-	// 3. Implicit Astro markup / multi-root fragment / HTML comments inside `{ ... }`:
-	// e.g. `{ <div>1</div> <div>2</div> }`, `{ <div /> }`, `{<!-- html comment -->}`.
-	// Skip when `<` begins a TS generic arrow function (`<T,>(...) => ...`, `<T extends ...>(...) => ...`).
-	if sc_peek(&p.sc) == '<' && !looks_like_ts_generic_arrow(p.sc.src, p.sc.pos, p.sc.end) {
+	// 3. Implicit Astro HTML comments (and optional following sibling markup) inside `{ ... }`:
+	// e.g. `{<!-- html comment -->}`, `{<!-- c --> <div>1</div>}`.
+	// Markup starting with `<tag` or `<>` routes directly to `js_parser` + `_astro_host_expr_hook`
+	// (when `parse_expressions` is enabled), which handles single elements, adjacent sibling markup,
+	// TS generic arrows, and JS operators (`+ 1`, `&&`, `?`) in a single O(N) pass without backtracking.
+	if sc_starts_with(&p.sc, "<!--") {
 		if depth + 1 <= p.max_depth {
 			if node, handled := try_parse_implicit_markup_expr(p, depth, brace_start, inner_start); handled {
 				return node
@@ -3020,6 +3063,12 @@ try_parse_implicit_markup_expr :: proc(
 
 	if !first_ok {
 		scratch_truncate(&p.node_scratch, cbase)
+		resize(&p.scripts, saved_scripts)
+		resize(&p.styles, saved_styles)
+		if p.bag != nil && len(p.bag.items) > saved_bag_len {
+			diag.bag_rewind(p.bag, saved_bag_len)
+		}
+		p.has_errors = saved_has_errors
 		p.open_stack_base = saved_open_base
 		p.expr_embed_depth = saved_embed
 		p.sc.pos = saved_pos
@@ -3037,7 +3086,7 @@ try_parse_implicit_markup_expr :: proc(
 		resize(&p.scripts, saved_scripts)
 		resize(&p.styles, saved_styles)
 		if p.bag != nil && len(p.bag.items) > saved_bag_len {
-			resize(&p.bag.items, saved_bag_len)
+			diag.bag_rewind(p.bag, saved_bag_len)
 		}
 		p.has_errors = saved_has_errors
 		p.open_stack_base = saved_open_base
@@ -3286,6 +3335,9 @@ parse_js_expr_in_braces :: proc(
 	if sess == nil {
 		return nil, sc_span(&p.sc, expr_start, expr_start), "", false
 	}
+	p.js_embed_level += 1
+	defer p.js_embed_level -= 1
+
 	saved_bag_len := len(p.bag.items) if p.bag != nil else 0
 
 	res := js_parser.embedded_session_parse_expression_prefix(
@@ -3355,7 +3407,7 @@ _astro_host_expr_hook :: proc(
 
 	// Guard against runaway nesting through JS <-> Astro mutual recursion.
 	cur_depth := u32(p.open_stack.len) + p.expr_embed_depth
-	if cur_depth >= p.max_depth {
+	if cur_depth >= p.max_depth || p.expr_embed_depth >= MAX_EXPR_EMBED_DEPTH {
 		if !p.depth_limit_emitted {
 			p.depth_limit_emitted = true
 			emit_error(p, DIAG_H_ASTRO_DEPTH_LIMIT, sc_span(&p.sc, local_pos, local_pos + 1), "astro.depth_limit", "maximum nesting depth exceeded")

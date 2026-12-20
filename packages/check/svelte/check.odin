@@ -14,7 +14,8 @@ import program "mimir_check:program"
 @(rodata)
 SVELTE_SOURCE_EXTENSIONS := [1]string{".svelte"}
 
-// Per-`.svelte` file metadata stored in `Program_File_Meta.user_data` (arena-owned by Program).
+// Per-`.svelte` file metadata stored in `Program_File_Meta.user_data` (arena-owned by Program,
+// tagged with `Program_File_Meta.user_data_host == .Svelte`).
 Svelte_File_Data :: struct {
 	raw_text:      string,
 	doc:           ^svelte.Document,
@@ -22,6 +23,13 @@ Svelte_File_Data :: struct {
 	span_map:      Span_Map,
 	is_runes_mode: bool,
 	has_generics:  bool,
+}
+
+// Reusable, thread-safe context for `svelte_preprocess_hook` in single- or multi-host programs.
+Svelte_Preprocess_Context :: struct {
+	check_svelte_runes: bool,
+	check_unused_css:   bool,
+	scratch_alloc:      mem.Allocator,
 }
 
 // Configuration for Svelte 5 + TypeScript end-to-end project checking.
@@ -77,6 +85,17 @@ svelte_check_result_destroy :: proc(res: ^Svelte_Check_Result) {
 	res^ = {}
 }
 
+// Return a `program.Preprocess_Hook` for wiring `.svelte` / `.svelte.ts` / `.svelte.js`
+// parsing and lowering into any multi-host `program.Load_Config.preprocessors` pipeline
+// (e.g. mixed `.ts` + `.svelte` + `.astro` projects).
+@(require_results)
+svelte_preprocess_hook :: proc "contextless" (ctx: ^Svelte_Preprocess_Context) -> program.Preprocess_Hook {
+	return program.Preprocess_Hook{
+		proc_     = _svelte_preprocess_file,
+		user_data = ctx,
+	}
+}
+
 // Retrieve the arena-owned `^Svelte_File_Data` for a `.svelte` file in `prog`, if present.
 @(require_results)
 svelte_file_data :: proc "contextless" (
@@ -119,6 +138,35 @@ svelte_original_source :: proc "contextless" (
 	return "", "", false
 }
 
+// Remap and filter a single diagnostic `d` against `prog`'s preprocessed `.svelte` span maps.
+// Non-`.svelte` diagnostics and native Svelte diagnostics (`H5000..H5299`) are returned verbatim with `keep = true`.
+// Secondary labels are NOT mutated in place (clone via `diag.bag_push` first if mutating labels).
+@(require_results)
+svelte_remap_diag :: proc "contextless" (
+	prog: ^program.Program,
+	d: diag.Diagnostic,
+) -> (
+	remapped: diag.Diagnostic,
+	keep: bool,
+) {
+	if prog == nil {
+		return d, true
+	}
+	sfd: ^Svelte_File_Data
+	for meta in prog.files {
+		if meta.sf != nil && meta.sf.id == d.source_id {
+			if meta.user_data != nil && meta.user_data_host == .Svelte {
+				sfd = (^Svelte_File_Data)(meta.user_data)
+			}
+			break
+		}
+	}
+	if sfd == nil {
+		return d, true
+	}
+	return _remap_single_svelte_diag(sfd, d)
+}
+
 // Load a `tsconfig.json` project (discovering `.ts`/`.tsx`/`.mts`/`.cts` AND `.svelte` files),
 // lower `.svelte` components in parallel, and run multi-threaded TypeScript + Svelte 5 checking.
 @(require_results)
@@ -127,7 +175,7 @@ check_svelte_tsconfig :: proc(
 	opts: Svelte_Check_Options = DEFAULT_SVELTE_CHECK_OPTIONS,
 	allocator: mem.Allocator = context.allocator,
 ) -> Svelte_Check_Result {
-	ctx := _Preprocess_Ctx{
+	ctx := Svelte_Preprocess_Context{
 		check_svelte_runes = opts.check_svelte_runes,
 		check_unused_css   = opts.check_unused_css,
 		scratch_alloc      = allocator,
@@ -135,9 +183,15 @@ check_svelte_tsconfig :: proc(
 
 	ambient_buf: [16]program.Memory_File
 	extra_exts_buf: [16]string
-	eff_cfg, amb_owned := _build_load_config(opts, &ctx, ambient_buf[:], extra_exts_buf[:], allocator)
-	defer if amb_owned {
-		delete(eff_cfg.extra_ambient_sources, allocator)
+	hooks_buf: [8]program.Preprocess_Hook
+	eff_cfg, amb_owned, hooks_owned := _build_load_config(opts, &ctx, ambient_buf[:], extra_exts_buf[:], hooks_buf[:], allocator)
+	defer {
+		if amb_owned {
+			delete(eff_cfg.extra_ambient_sources, allocator)
+		}
+		if hooks_owned {
+			delete(eff_cfg.preprocessors, allocator)
+		}
 	}
 
 	prog, _ := program.program_load_from_tsconfig(tsconfig_path, eff_cfg, allocator)
@@ -151,7 +205,7 @@ check_svelte_files :: proc(
 	opts: Svelte_Check_Options = DEFAULT_SVELTE_CHECK_OPTIONS,
 	allocator: mem.Allocator = context.allocator,
 ) -> Svelte_Check_Result {
-	ctx := _Preprocess_Ctx{
+	ctx := Svelte_Preprocess_Context{
 		check_svelte_runes = opts.check_svelte_runes,
 		check_unused_css   = opts.check_unused_css,
 		scratch_alloc      = allocator,
@@ -159,9 +213,15 @@ check_svelte_files :: proc(
 
 	ambient_buf: [16]program.Memory_File
 	extra_exts_buf: [16]string
-	eff_cfg, amb_owned := _build_load_config(opts, &ctx, ambient_buf[:], extra_exts_buf[:], allocator)
-	defer if amb_owned {
-		delete(eff_cfg.extra_ambient_sources, allocator)
+	hooks_buf: [8]program.Preprocess_Hook
+	eff_cfg, amb_owned, hooks_owned := _build_load_config(opts, &ctx, ambient_buf[:], extra_exts_buf[:], hooks_buf[:], allocator)
+	defer {
+		if amb_owned {
+			delete(eff_cfg.extra_ambient_sources, allocator)
+		}
+		if hooks_owned {
+			delete(eff_cfg.preprocessors, allocator)
+		}
 	}
 
 	prog, _ := program.program_load_files(root_paths, eff_cfg, allocator)
@@ -176,7 +236,7 @@ check_svelte_memory :: proc(
 	opts: Svelte_Check_Options = DEFAULT_SVELTE_CHECK_OPTIONS,
 	allocator: mem.Allocator = context.allocator,
 ) -> Svelte_Check_Result {
-	ctx := _Preprocess_Ctx{
+	ctx := Svelte_Preprocess_Context{
 		check_svelte_runes = opts.check_svelte_runes,
 		check_unused_css   = opts.check_unused_css,
 		scratch_alloc      = allocator,
@@ -184,9 +244,15 @@ check_svelte_memory :: proc(
 
 	ambient_buf: [16]program.Memory_File
 	extra_exts_buf: [16]string
-	eff_cfg, amb_owned := _build_load_config(opts, &ctx, ambient_buf[:], extra_exts_buf[:], allocator)
-	defer if amb_owned {
-		delete(eff_cfg.extra_ambient_sources, allocator)
+	hooks_buf: [8]program.Preprocess_Hook
+	eff_cfg, amb_owned, hooks_owned := _build_load_config(opts, &ctx, ambient_buf[:], extra_exts_buf[:], hooks_buf[:], allocator)
+	defer {
+		if amb_owned {
+			delete(eff_cfg.extra_ambient_sources, allocator)
+		}
+		if hooks_owned {
+			delete(eff_cfg.preprocessors, allocator)
+		}
 	}
 
 	prog, _ := program.program_load_memory(files, root_paths, eff_cfg, allocator)
@@ -197,23 +263,18 @@ check_svelte_memory :: proc(
 // Internal Preprocessing & Diagnostic Remapping Pipeline
 // =============================================================================
 
-@(private = "file")
-_Preprocess_Ctx :: struct {
-	check_svelte_runes: bool,
-	check_unused_css:   bool,
-	scratch_alloc:      mem.Allocator,
-}
-
 @(private = "file", require_results)
 _build_load_config :: proc(
 	opts: Svelte_Check_Options,
-	ctx: ^_Preprocess_Ctx,
+	ctx: ^Svelte_Preprocess_Context,
 	ambient_buf: []program.Memory_File,
 	extra_exts_buf: []string,
+	hooks_buf: []program.Preprocess_Hook,
 	allocator: mem.Allocator,
 ) -> (
 	cfg: program.Load_Config,
 	ambient_heap_owned: bool,
+	hooks_heap_owned: bool,
 ) {
 	cfg = opts.load
 
@@ -263,9 +324,21 @@ _build_load_config :: proc(
 		}
 	}
 
-	cfg.preprocess_file = _svelte_preprocess_file
-	cfg.preprocess_user_data = ctx
-	return cfg, ambient_heap_owned
+	// Append Svelte hook to `preprocessors` while preserving any caller `preprocess_file` & `preprocessors`.
+	svelte_hook := svelte_preprocess_hook(ctx)
+	need_hooks := len(cfg.preprocessors) + 1
+	if need_hooks <= len(hooks_buf) {
+		copy(hooks_buf[:len(cfg.preprocessors)], cfg.preprocessors)
+		hooks_buf[len(cfg.preprocessors)] = svelte_hook
+		cfg.preprocessors = hooks_buf[:need_hooks]
+	} else if merged, herr := make([]program.Preprocess_Hook, need_hooks, allocator); herr == .None {
+		copy(merged[:len(cfg.preprocessors)], cfg.preprocessors)
+		merged[len(cfg.preprocessors)] = svelte_hook
+		cfg.preprocessors = merged
+		hooks_heap_owned = true
+	}
+
+	return cfg, ambient_heap_owned, hooks_heap_owned
 }
 
 // Thread-safe preprocessor invoked concurrently across wave workers (and serially on small waves).
@@ -278,10 +351,11 @@ _svelte_preprocess_file :: proc(
 	worker_arena: ^arena.Arena,
 	diags: ^diag.Diag_Bag,
 ) -> program.Preprocess_File_Result {
-	ctx := (^_Preprocess_Ctx)(user_data)
+	ctx := (^Svelte_Preprocess_Context)(user_data)
 	if ctx == nil || worker_arena == nil {
 		return {}
 	}
+	scratch := ctx.scratch_alloc if ctx.scratch_alloc.procedure != nil else arena.allocator(worker_arena)
 
 	// Standalone `.svelte.ts` / `.svelte.js` rune modules: validate Svelte rune placement rules,
 	// then let `program` parse and check the file normally as standard TypeScript/JavaScript.
@@ -291,7 +365,7 @@ _svelte_preprocess_file :: proc(
 		desc.features += {.Svelte_Runes}
 		if sf_val, sf_err := source.from_string(source_id, path, raw_text, desc); sf_err == nil {
 			mod_bag: diag.Diag_Bag
-			if diag.bag_init(&mod_bag, diag.Bag_Options{unlimited = true}, ctx.scratch_alloc) == .None {
+			if diag.bag_init(&mod_bag, diag.Bag_Options{unlimited = true}, scratch) == .None {
 				defer diag.bag_destroy(&mod_bag)
 				_ = svelte.analyze_svelte_module(worker_arena, &sf_val, &mod_bag, svelte.Semantic_Options{
 					check_runes      = true,
@@ -355,7 +429,7 @@ _svelte_preprocess_file :: proc(
 	}
 
 	// 3. Lower Svelte 5 AST into pure TypeScript + sorted byte-span map.
-	lres := lower_svelte_to_ts(worker_arena, pres.doc, raw_text, sres.model, ctx.scratch_alloc)
+	lres := lower_svelte_to_ts(worker_arena, pres.doc, raw_text, sres.model, scratch)
 	if lres.oom_hit {
 		return program.Preprocess_File_Result{handled = true, failed = true}
 	}
@@ -429,6 +503,45 @@ _finish_svelte_check :: proc(
 	return res
 }
 
+@(private = "file", require_results)
+_remap_single_svelte_diag :: proc "contextless" (
+	sfd: ^Svelte_File_Data,
+	d: diag.Diagnostic,
+) -> (
+	remapped: diag.Diagnostic,
+	keep: bool,
+) {
+	// Native Svelte parse/semantic/CSS diagnostics (H5000..H5299) already use `.svelte` offsets.
+	if svelte.is_svelte_diag_code(d.code) {
+		return d, true
+	}
+
+	// Program-level module resolution / I/O diagnostics are never dropped even if span is empty.
+	is_program_diag := d.code == diag.DIAG_T_CANNOT_FIND_MODULE ||
+		d.code == diag.DIAG_T_CANNOT_FIND_TYPE_DEF ||
+		d.code == diag.DIAG_T_CANNOT_FIND_LIB
+
+	remapped = d
+	if is_program_diag {
+		if sp.is_valid(d.span) && !sp.is_empty(d.span) {
+			if orig, mapped := span_map_to_original(&sfd.span_map, d.span); mapped {
+				remapped.span = orig
+			}
+		}
+		return remapped, true
+	}
+
+	if span_map_is_ignored(&sfd.span_map, d.span) {
+		return {}, false
+	}
+	orig, mapped := span_map_to_original(&sfd.span_map, d.span)
+	if !mapped {
+		return {}, false
+	}
+	remapped.span = orig
+	return remapped, true
+}
+
 @(private = "file")
 _remap_and_filter_diags :: proc(
 	prog: ^program.Program,
@@ -464,33 +577,9 @@ _remap_and_filter_diags :: proc(
 			continue
 		}
 
-		// Native Svelte parse/semantic/CSS diagnostics (H5000..H5299) already use `.svelte` offsets.
-		if svelte.is_svelte_diag_code(d.code) {
-			diag.bag_push(out_diags, d)
+		remapped, keep := _remap_single_svelte_diag(sfd, d)
+		if !keep {
 			continue
-		}
-
-		// Program-level module resolution / I/O diagnostics are never dropped even if span is empty.
-		is_program_diag := d.code == diag.DIAG_T_CANNOT_FIND_MODULE ||
-			d.code == diag.DIAG_T_CANNOT_FIND_TYPE_DEF ||
-			d.code == diag.DIAG_T_CANNOT_FIND_LIB
-
-		remapped := d
-		if is_program_diag {
-			if sp.is_valid(d.span) && !sp.is_empty(d.span) {
-				if orig, mapped := span_map_to_original(&sfd.span_map, d.span); mapped {
-					remapped.span = orig
-				}
-			}
-		} else {
-			if span_map_is_ignored(&sfd.span_map, d.span) {
-				continue
-			}
-			orig, mapped := span_map_to_original(&sfd.span_map, d.span)
-			if !mapped {
-				continue
-			}
-			remapped.span = orig
 		}
 
 		prev_len := len(out_diags.items)
