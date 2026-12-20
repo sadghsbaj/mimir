@@ -24,6 +24,17 @@ WORK_ARENA_COMMIT :: uint(64 * 1024)
 @(private = "file")
 PREFIX_INLINE_CAP :: 32
 
+@(private = "file")
+BATCH_CHUNK_MAX :: 128
+
+@(private = "file")
+Batched_Code_Entry :: struct {
+	cb:        ^md.Code_Block,
+	formatted: string,
+	lang:      ir.Embedded_Lang,
+	has_res:   bool,
+}
+
 // Formats a CommonMark + GFM Markdown document cleanly and idempotently using `packages/md`.
 //
 // Features:
@@ -46,6 +57,7 @@ format_md :: proc(
 	diags: ^diag.Diag_Bag = nil,
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
+	batch_embedded: bool = false,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		_push_fmt_diag(
@@ -170,6 +182,10 @@ format_md :: proc(
 		return ir.Format_Result{ok = false}
 	}
 
+	if batch_embedded && f.embedded.proc_ != nil {
+		_preformat_batched_code_blocks(&f, doc.blocks)
+	}
+
 	_format_block_list(&f, doc.blocks, tight = false)
 	if !f.oom_hit && !f.depth_exceeded && f.w.buf.len > 0 && !f.w.at_line_start {
 		_w_newline(&f.w)
@@ -272,15 +288,17 @@ Inline_Ctx :: struct {
 
 @(private = "file")
 Md_Fmt :: struct {
-	src:            string,
-	doc:            ^md.Document,
-	work_arena:     ^arena.Arena,
-	embedded:       ir.Embedded_Hook,
-	opts:           ir.Format_Options,
-	w:              Md_Writer,
-	depth:          u32,
-	depth_exceeded: bool,
-	oom_hit:        bool,
+	src:             string,
+	doc:             ^md.Document,
+	work_arena:      ^arena.Arena,
+	embedded:        ir.Embedded_Hook,
+	batched_entries: []Batched_Code_Entry,
+	batch_cursor:    int,
+	opts:            ir.Format_Options,
+	w:               Md_Writer,
+	depth:           u32,
+	depth_exceeded:  bool,
+	oom_hit:         bool,
 }
 
 @(private = "file")
@@ -400,13 +418,20 @@ _buf_write_str :: #force_inline proc "contextless" (b: ^Byte_Buf, s: string) #no
 	if n == 0 || intrinsics.unlikely(b.oom_hit) {
 		return
 	}
-	if intrinsics.unlikely(b.len + n > len(b.data)) {
+	cur := b.len
+	if intrinsics.unlikely(cur + n > len(b.data)) {
 		if !_buf_grow(b, n) {
 			return
 		}
 	}
-	copy(b.data[b.len:b.len + n], s)
-	b.len += n
+	if n <= 8 {
+		for i in 0 ..< n {
+			b.data[cur + i] = s[i]
+		}
+	} else {
+		copy(b.data[cur:cur + n], s)
+	}
+	b.len = cur + n
 }
 
 @(private = "file")
@@ -982,11 +1007,38 @@ _format_code_block :: proc(f: ^Md_Fmt, cb: ^md.Code_Block) {
 	body := cb.body
 
 	// Delegate to embedded language formatter if hooked and recognized.
+	// Use pre-batched result when available (O(1) traversal-order cursor).
 	if f.embedded.proc_ != nil && len(cb.lang) > 0 && len(body) > 0 {
-		if emb_lang, matched := _map_embedded_lang(cb.lang); matched {
-			formatted, ok := f.embedded.proc_(f.embedded.user_data, emb_lang, body, f.opts, f.work_arena)
-			if ok {
-				body = formatted
+		used_batch := false
+		if f.batch_cursor < len(f.batched_entries) {
+			if f.batched_entries[f.batch_cursor].cb == cb {
+				entry := f.batched_entries[f.batch_cursor]
+				f.batch_cursor += 1
+				if entry.has_res {
+					body = entry.formatted
+					used_batch = true
+				}
+			} else {
+				for k := f.batch_cursor + 1; k < len(f.batched_entries); k += 1 {
+					if f.batched_entries[k].cb == cb {
+						entry := f.batched_entries[k]
+						f.batch_cursor = k + 1
+						if entry.has_res {
+							body = entry.formatted
+							used_batch = true
+						}
+						break
+					}
+				}
+			}
+		}
+
+		if !used_batch {
+			if emb_lang, matched := _map_embedded_lang(cb.lang); matched {
+				formatted, ok := f.embedded.proc_(f.embedded.user_data, emb_lang, body, f.opts, f.work_arena)
+				if ok {
+					body = formatted
+				}
 			}
 		}
 	}
@@ -1028,6 +1080,18 @@ _emit_code_lines :: proc(f: ^Md_Fmt, body: string) {
 		}
 	} else if eff[len(eff) - 1] == '\r' {
 		eff = eff[:len(eff) - 1]
+	}
+
+	// Fast path: top-level code block (`prefix_len == 0`) with LF-only line endings.
+	if f.w.prefix_len == 0 && !_contains_byte(eff, '\r') {
+		_buf_write_byte(&f.w.buf, '\n')
+		if len(eff) > 0 {
+			_buf_write_str(&f.w.buf, eff)
+			f.w.at_line_start = (eff[len(eff) - 1] == '\n')
+		} else {
+			f.w.at_line_start = true
+		}
+		return
 	}
 
 	pos := 0
@@ -1272,7 +1336,24 @@ _format_table :: proc(f: ^Md_Fmt, tbl: ^md.Table) {
 		}
 	}
 
-	// Render every cell into arena-backed scratch strings and measure UTF-8 widths.
+	// Render every cell into a single shared arena-backed scratch buffer (zero per-cell allocs,
+	// zero 1.8 KiB Md_Writer copies) and measure UTF-8 display widths.
+	cell_buf: Byte_Buf
+	if !_buf_init(&cell_buf, f.work_arena, max(total_cells * 16, 256)) {
+		f.oom_hit = true
+		return
+	}
+
+	saved_buf := f.w.buf
+	saved_prefix_len := f.w.prefix_len
+	saved_at_line_start := f.w.at_line_start
+	has_link_defs := len(f.doc.link_defs) > 0
+
+	f.w.buf = cell_buf
+	f.w.prefix_len = 0
+	f.w.at_line_start = false
+
+	cell_oom := false
 	for r in 0 ..< num_rows {
 		row := tbl.rows[r]
 		if row == nil {
@@ -1285,10 +1366,27 @@ _format_table :: proc(f: ^Md_Fmt, tbl: ^md.Table) {
 				cell_widths[idx] = 0
 				continue
 			}
-			rendered := _render_table_cell_to_arena(f, row.cells[c].inlines)
-			if f.oom_hit || f.depth_exceeded {
-				return
+			inlines := row.cells[c].inlines
+			if len(inlines) == 0 {
+				cell_texts[idx] = ""
+				cell_widths[idx] = 0
+				continue
 			}
+
+			start_len := f.w.buf.len
+			ctx := Inline_Ctx{
+				in_table_cell    = true,
+				has_link_defs    = has_link_defs,
+				has_bracket_tail = _inlines_have_bracket_tail(inlines),
+			}
+			_format_inlines(f, inlines, &ctx)
+			if f.oom_hit || f.w.buf.oom_hit || f.depth_exceeded {
+				cell_oom = f.oom_hit || f.w.buf.oom_hit
+				break
+			}
+			end_len := f.w.buf.len
+			raw_cell := string(f.w.buf.data[start_len:end_len]) if end_len > start_len else ""
+			rendered := _trim_spaces_tabs(raw_cell)
 			w := _display_width_utf8(rendered)
 			cell_texts[idx] = rendered
 			cell_widths[idx] = w
@@ -1296,6 +1394,20 @@ _format_table :: proc(f: ^Md_Fmt, tbl: ^md.Table) {
 				col_widths[c] = w
 			}
 		}
+		if cell_oom || f.depth_exceeded {
+			break
+		}
+	}
+
+	f.w.buf = saved_buf
+	f.w.prefix_len = saved_prefix_len
+	f.w.at_line_start = saved_at_line_start
+	if cell_oom {
+		f.oom_hit = true
+		return
+	}
+	if f.depth_exceeded {
+		return
 	}
 
 	// Emit header row (row 0).
@@ -1367,38 +1479,6 @@ _emit_table_data_row :: proc(
 		}
 		_w_write_str(&f.w, " |")
 	}
-}
-
-@(private = "file", require_results)
-_render_table_cell_to_arena :: proc(f: ^Md_Fmt, inlines: []md.Inline_Node) -> string {
-	if len(inlines) == 0 {
-		return ""
-	}
-	saved_w := f.w
-	f.w = Md_Writer{
-		at_line_start = false,
-	}
-	if !_buf_init(&f.w.buf, f.work_arena, 64) {
-		f.w = saved_w
-		f.oom_hit = true
-		return ""
-	}
-
-	ctx := Inline_Ctx{
-		in_table_cell    = true,
-		has_link_defs    = len(f.doc.link_defs) > 0,
-		has_bracket_tail = _inlines_have_bracket_tail(inlines),
-	}
-	_format_inlines(f, inlines, &ctx)
-
-	cell_oom := f.w.buf.oom_hit
-	res := _trim_spaces_tabs(_buf_string(&f.w.buf))
-	f.w = saved_w
-	if cell_oom {
-		f.oom_hit = true
-		return ""
-	}
-	return res
 }
 
 // =============================================================================
@@ -1852,6 +1932,23 @@ _format_html_inline :: proc(f: ^Md_Fmt, hi: ^md.Html_Inline) {
 	}
 }
 
+@(private = "file", rodata)
+MD_TEXT_SPECIAL := [256]u8{
+	'\n' = 1,
+	'\r' = 1,
+	'\\' = 1,
+	'!'  = 1,
+	'`'  = 1,
+	'*'  = 1,
+	'_'  = 1,
+	'~'  = 1,
+	'['  = 1,
+	']'  = 1,
+	'<'  = 1,
+	'&'  = 1,
+	'|'  = 1,
+}
+
 @(private = "file")
 _format_text_node :: proc(
 	f: ^Md_Fmt,
@@ -1860,7 +1957,7 @@ _format_text_node :: proc(
 	is_first: bool,
 	is_last: bool,
 	next_node: md.Inline_Node,
-) {
+) #no_bounds_check {
 	s := t.text
 	n := len(s)
 	if n == 0 {
@@ -1885,26 +1982,55 @@ _format_text_node :: proc(
 		}
 	}
 
-	for i := 0; i < n; i += 1 {
+	// Ensure line prefix is emitted once before bulk-writing clean runs.
+	_w_ensure_prefix(&f.w)
+
+	i := 0
+	for i < n {
+		// Bulk-emit maximal clean run of bytes that cannot need escaping or entity encoding.
+		if i > 0 || !(ctx.line_start_ready || (ctx.in_heading && is_first) || ctx.prev_was_shortcut_ref) {
+			scan_limit := n
+			if ol_delim_pos >= i && ol_delim_pos < scan_limit {
+				scan_limit = ol_delim_pos
+			}
+			if heading_escape_last_hash && n - 1 >= i && n - 1 < scan_limit {
+				scan_limit = n - 1
+			}
+			run_start := i
+			for i < scan_limit && MD_TEXT_SPECIAL[s[i]] == 0 {
+				i += 1
+			}
+			if i > run_start {
+				_buf_write_str(&f.w.buf, s[run_start:i])
+				if i >= n {
+					break
+				}
+			}
+		}
+
 		c := s[i]
 
 		// 0. Preserve decoded control/whitespace entities that would alter block structure if emitted raw
 		// (e.g. `&#10;` splitting a paragraph or leading `&#9;` turning a paragraph into an indented code block).
 		if c == '\n' {
-			_w_write_str(&f.w, "&#10;")
+			_buf_write_str(&f.w.buf, "&#10;")
+			i += 1
 			continue
 		}
 		if c == '\r' {
-			_w_write_str(&f.w, "&#13;")
+			_buf_write_str(&f.w.buf, "&#13;")
+			i += 1
 			continue
 		}
 		if i == 0 && (ctx.line_start_ready || (ctx.in_heading && is_first)) {
 			if c == '\t' {
-				_w_write_str(&f.w, "&#9;")
+				_buf_write_str(&f.w.buf, "&#9;")
+				i += 1
 				continue
 			}
 			if c == ' ' {
-				_w_write_str(&f.w, "&#32;")
+				_buf_write_str(&f.w.buf, "&#32;")
+				i += 1
 				continue
 			}
 		}
@@ -2025,9 +2151,10 @@ _format_text_node :: proc(
 		}
 
 		if need_escape {
-			_w_write_byte(&f.w, '\\')
+			_buf_write_byte(&f.w.buf, '\\')
 		}
-		_w_write_byte(&f.w, c)
+		_buf_write_byte(&f.w.buf, c)
+		i += 1
 	}
 }
 
@@ -2564,9 +2691,21 @@ _is_md_label_ws :: #force_inline proc "contextless" (c: u8) -> bool {
 // combining marks / variation selectors / ZWJ = 0, standard printable chars = 1).
 @(private = "file", require_results)
 _display_width_utf8 :: proc "contextless" (s: string) -> u32 #no_bounds_check {
-	width: u32 = 0
-	i := 0
 	n := len(s)
+	i := 0
+	// Fast path: pure printable ASCII (0x20..0x7E) — 1 column per byte, zero UTF-8 decoding.
+	for i < n {
+		b := s[i]
+		if b < 0x20 || b >= 0x7F {
+			break
+		}
+		i += 1
+	}
+	if i == n {
+		return u32(n)
+	}
+
+	width := u32(i)
 	for i < n {
 		b := s[i]
 		if b < 0x80 {
@@ -2627,4 +2766,637 @@ _is_ascii_punctuation :: #force_inline proc "contextless" (c: u8) -> bool {
 		(c >= ':' && c <= '@') ||
 		(c >= '[' && c <= '`') ||
 		(c >= '{' && c <= '~')
+}
+
+// =============================================================================
+// Safe Multi-Block Embedded Code Batching (JS/TS/JSX/TSX & CSS)
+// =============================================================================
+
+@(private = "file")
+_BATCH_LANG_COUNT :: 5
+
+@(private = "file", require_results)
+_batch_lang_slot :: #force_inline proc "contextless" (lang: ir.Embedded_Lang) -> int {
+	#partial switch lang {
+	case .JS:  return 0
+	case .TS:  return 1
+	case .JSX: return 2
+	case .TSX: return 3
+	case .CSS: return 4
+	}
+	return -1
+}
+
+@(private = "file", require_results)
+_slot_to_batch_lang :: #force_inline proc "contextless" (slot: int) -> ir.Embedded_Lang {
+	switch slot {
+	case 0: return .JS
+	case 1: return .TS
+	case 2: return .JSX
+	case 3: return .TSX
+	case 4: return .CSS
+	}
+	return .JS
+}
+
+@(private = "file")
+_preformat_batched_code_blocks :: proc(f: ^Md_Fmt, blocks: []md.Block_Node) {
+	if f.embedded.proc_ == nil || len(blocks) == 0 {
+		return
+	}
+
+	// Pass 1: count batch-eligible code blocks per language in traversal order.
+	counts: [_BATCH_LANG_COUNT]int
+	total := 0
+	_count_batchable_blocks(blocks, 0, &counts, &total)
+	if total < 2 {
+		return
+	}
+
+	has_any_multi := false
+	for c in counts {
+		if c >= 2 {
+			has_any_multi = true
+			break
+		}
+	}
+	if !has_any_multi {
+		return
+	}
+
+	entries, err := arena.alloc_slice(f.work_arena, Batched_Code_Entry, total)
+	if err != nil {
+		return
+	}
+
+	// Pass 2: collect entries in exact DFS formatting traversal order.
+	filled := 0
+	_collect_batchable_blocks(blocks, 0, entries, &filled)
+	if filled < 2 {
+		return
+	}
+	entries = entries[:filled]
+	f.batched_entries = entries
+	f.batch_cursor = 0
+
+	// Build compact per-language index lists and format in bounded chunks of BATCH_CHUNK_MAX.
+	idx_buf, idx_err := arena.alloc_slice(f.work_arena, int, filled)
+	if idx_err != nil {
+		return
+	}
+
+	for slot in 0 ..< _BATCH_LANG_COUNT {
+		if counts[slot] < 2 {
+			continue
+		}
+		lang := _slot_to_batch_lang(slot)
+		n_lang := 0
+		for i in 0 ..< filled {
+			if entries[i].lang == lang {
+				idx_buf[n_lang] = i
+				n_lang += 1
+			}
+		}
+		if n_lang < 2 {
+			continue
+		}
+
+		for offset := 0; offset < n_lang; offset += BATCH_CHUNK_MAX {
+			chunk_end := min(offset + BATCH_CHUNK_MAX, n_lang)
+			chunk_indices := idx_buf[offset:chunk_end]
+			if len(chunk_indices) < 2 {
+				break
+			}
+			if lang == .CSS {
+				_run_css_batch_chunk(f, entries, chunk_indices)
+			} else {
+				_run_js_batch_chunk(f, lang, entries, chunk_indices)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_count_batchable_blocks :: proc "contextless" (
+	blocks: []md.Block_Node,
+	depth: u32,
+	counts: ^[_BATCH_LANG_COUNT]int,
+	total: ^int,
+) {
+	if depth >= MAX_FORMAT_DEPTH {
+		return
+	}
+	i := 0
+	for i < len(blocks) {
+		bn := blocks[i]
+		if bn == nil {
+			i += 1
+			continue
+		}
+		if hb, is_hb := bn.(^md.Html_Block); is_hb && _is_ignore_html_block(hb) && i + 1 < len(blocks) {
+			i += 2
+			continue
+		}
+		#partial switch n in bn {
+		case ^md.Document:
+			_count_batchable_blocks(n.blocks, depth + 1, counts, total)
+		case ^md.Block_Quote:
+			_count_batchable_blocks(n.blocks, depth + 1, counts, total)
+		case ^md.List:
+			for item in n.items {
+				if item != nil {
+					_count_batchable_blocks(item.blocks, depth + 1, counts, total)
+				}
+			}
+		case ^md.List_Item:
+			_count_batchable_blocks(n.blocks, depth + 1, counts, total)
+		case ^md.Footnote_Def:
+			_count_batchable_blocks(n.blocks, depth + 1, counts, total)
+		case ^md.Code_Block:
+			if len(n.lang) > 0 && len(n.body) > 0 {
+				if lang, matched := _map_embedded_lang(n.lang); matched {
+					slot := _batch_lang_slot(lang)
+					if slot >= 0 && _is_code_block_batch_eligible(lang, n.body) {
+						counts[slot] += 1
+						total^ += 1
+					}
+				}
+			}
+		}
+		i += 1
+	}
+}
+
+@(private = "file")
+_collect_batchable_blocks :: proc "contextless" (
+	blocks: []md.Block_Node,
+	depth: u32,
+	entries: []Batched_Code_Entry,
+	filled: ^int,
+) {
+	if depth >= MAX_FORMAT_DEPTH {
+		return
+	}
+	i := 0
+	for i < len(blocks) {
+		bn := blocks[i]
+		if bn == nil {
+			i += 1
+			continue
+		}
+		if hb, is_hb := bn.(^md.Html_Block); is_hb && _is_ignore_html_block(hb) && i + 1 < len(blocks) {
+			i += 2
+			continue
+		}
+		#partial switch n in bn {
+		case ^md.Document:
+			_collect_batchable_blocks(n.blocks, depth + 1, entries, filled)
+		case ^md.Block_Quote:
+			_collect_batchable_blocks(n.blocks, depth + 1, entries, filled)
+		case ^md.List:
+			for item in n.items {
+				if item != nil {
+					_collect_batchable_blocks(item.blocks, depth + 1, entries, filled)
+				}
+			}
+		case ^md.List_Item:
+			_collect_batchable_blocks(n.blocks, depth + 1, entries, filled)
+		case ^md.Footnote_Def:
+			_collect_batchable_blocks(n.blocks, depth + 1, entries, filled)
+		case ^md.Code_Block:
+			if len(n.lang) > 0 && len(n.body) > 0 {
+				if lang, matched := _map_embedded_lang(n.lang); matched {
+					slot := _batch_lang_slot(lang)
+					if slot >= 0 && _is_code_block_batch_eligible(lang, n.body) && filled^ < len(entries) {
+						entries[filled^] = Batched_Code_Entry{
+							cb   = n,
+							lang = lang,
+						}
+						filled^ += 1
+					}
+				}
+			}
+		}
+		i += 1
+	}
+}
+
+@(private = "file", require_results)
+_is_code_block_batch_eligible :: proc "contextless" (lang: ir.Embedded_Lang, body: string) -> bool {
+	if lang == .CSS {
+		return _is_css_batch_eligible(body)
+	}
+	return _is_js_batch_eligible(body)
+}
+
+@(private = "file", require_results)
+_contains_substr :: proc "contextless" (s: string, sub: string) -> bool #no_bounds_check {
+	n := len(s)
+	m := len(sub)
+	if m == 0 {
+		return true
+	}
+	if n < m {
+		return false
+	}
+	limit := n - m
+	for i := 0; i <= limit; i += 1 {
+		if s[i] != sub[0] {
+			continue
+		}
+		ok := true
+		for j in 1 ..< m {
+			if s[i + j] != sub[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_has_prefix_ci :: proc "contextless" (s: string, pos: int, word: string) -> bool #no_bounds_check {
+	if pos + len(word) > len(s) {
+		return false
+	}
+	for i in 0 ..< len(word) {
+		c := s[pos + i]
+		if c >= 'A' && c <= 'Z' {
+			c += 32
+		}
+		if c != word[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_is_js_batch_eligible :: proc "contextless" (body: string) -> bool #no_bounds_check {
+	n := len(body)
+	if n == 0 || n > 16384 {
+		return false
+	}
+	trimmed := _trim_ws(body)
+	if len(trimmed) == 0 || trimmed[len(trimmed) - 1] == '\\' {
+		return false
+	}
+	if _contains_substr(trimmed, "__mimir_bsep_") ||
+	   _contains_substr(trimmed, "export default") ||
+	   _contains_substr(trimmed, "use strict") {
+		return false
+	}
+
+	braces := 0
+	parens := 0
+	brackets := 0
+	quote: u8 = 0
+	i := 0
+	for i < len(trimmed) {
+		c := trimmed[i]
+		if quote != 0 {
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if c == quote {
+				quote = 0
+			} else if quote != '`' && (c == '\n' || c == '\r') {
+				return false
+			}
+			i += 1
+			continue
+		}
+		if c == '\'' || c == '"' || c == '`' {
+			if c == '`' {
+				// Keep template-literal snippets standalone to avoid `${}` nesting ambiguity.
+				return false
+			}
+			quote = c
+			i += 1
+			continue
+		}
+		if c == '/' && i + 1 < len(trimmed) {
+			next_c := trimmed[i + 1]
+			if next_c == '/' || next_c == '*' {
+				// Keep blocks with comments standalone so comment attachment is 100% identical.
+				return false
+			}
+		}
+		switch c {
+		case '{':
+			braces += 1
+		case '}':
+			braces -= 1
+			if braces < 0 { return false }
+		case '(':
+			parens += 1
+		case ')':
+			parens -= 1
+			if parens < 0 { return false }
+		case '[':
+			brackets += 1
+		case ']':
+			brackets -= 1
+			if brackets < 0 { return false }
+		}
+		i += 1
+	}
+	return quote == 0 && braces == 0 && parens == 0 && brackets == 0
+}
+
+@(private = "file", require_results)
+_is_css_batch_eligible :: proc "contextless" (body: string) -> bool #no_bounds_check {
+	n := len(body)
+	if n == 0 || n > 16384 {
+		return false
+	}
+	trimmed := _trim_ws(body)
+	if len(trimmed) == 0 || _contains_substr(trimmed, "__mimir_csep_") {
+		return false
+	}
+
+	braces := 0
+	parens := 0
+	quote: u8 = 0
+	i := 0
+	for i < len(trimmed) {
+		c := trimmed[i]
+		if quote != 0 {
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if c == quote {
+				quote = 0
+			} else if c == '\n' || c == '\r' {
+				return false
+			}
+			i += 1
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			i += 1
+			continue
+		}
+		if c == '/' && i + 1 < len(trimmed) {
+			next_c := trimmed[i + 1]
+			if next_c == '*' || next_c == '/' {
+				return false
+			}
+		}
+		if c == '@' {
+			if _has_prefix_ci(trimmed, i + 1, "charset") ||
+			   _has_prefix_ci(trimmed, i + 1, "import") ||
+			   _has_prefix_ci(trimmed, i + 1, "namespace") {
+				return false
+			}
+		}
+		switch c {
+		case '{':
+			braces += 1
+		case '}':
+			braces -= 1
+			if braces < 0 { return false }
+		case '(':
+			parens += 1
+		case ')':
+			parens -= 1
+			if parens < 0 { return false }
+		}
+		i += 1
+	}
+	return quote == 0 && braces == 0 && parens == 0
+}
+
+@(private = "file")
+_run_js_batch_chunk :: proc(
+	f: ^Md_Fmt,
+	lang: ir.Embedded_Lang,
+	entries: []Batched_Code_Entry,
+	chunk_indices: []int,
+) {
+	k := len(chunk_indices)
+	if k < 2 {
+		return
+	}
+
+	// Build combined source separated by unique top-level sentinel statements.
+	total_len := 0
+	for idx, ci in chunk_indices {
+		total_len += len(entries[idx].cb.body)
+		if ci + 1 < k {
+			total_len += 28 // "\n\n__mimir_bsep_XX__;\n\n"
+		}
+	}
+
+	buf: Byte_Buf
+	if !_buf_init(&buf, f.work_arena, total_len + 32) {
+		return
+	}
+
+	num_buf: [16]u8 = ---
+	for idx, ci in chunk_indices {
+		_buf_write_str(&buf, entries[idx].cb.body)
+		if ci + 1 < k {
+			_buf_write_str(&buf, "\n\n__mimir_bsep_")
+			_buf_write_str(&buf, strconv.write_int(num_buf[:], i64(ci), 10))
+			_buf_write_str(&buf, "__;\n\n")
+		}
+	}
+	if buf.oom_hit {
+		return
+	}
+
+	formatted, ok := f.embedded.proc_(f.embedded.user_data, lang, _buf_string(&buf), f.opts, f.work_arena)
+	if !ok || len(formatted) == 0 {
+		return
+	}
+
+	// Split strictly on sentinel lines at col 0 (`__mimir_bsep_<i>__` with optional `;`).
+	pieces, p_err := arena.alloc_slice(f.work_arena, string, k)
+	if p_err != nil {
+		return
+	}
+
+	pos := 0
+	fn := len(formatted)
+	for ci in 0 ..< k - 1 {
+		prefix_buf: [32]u8 = ---
+		num_s := strconv.write_int(num_buf[:], i64(ci), 10)
+		plen := 0
+		copy(prefix_buf[plen:], "__mimir_bsep_")
+		plen += len("__mimir_bsep_")
+		copy(prefix_buf[plen:], num_s)
+		plen += len(num_s)
+		copy(prefix_buf[plen:], "__")
+		plen += 2
+		marker := string(prefix_buf[:plen])
+
+		line_start, line_end, found := _find_sentinel_line(formatted, pos, marker, allow_semi = true)
+		if !found {
+			return
+		}
+		piece := _normalize_batch_piece(formatted[pos:line_start])
+		if len(piece) == 0 {
+			return
+		}
+		pieces[ci] = piece
+		pos = line_end
+	}
+	last_piece := _normalize_batch_piece(formatted[pos:fn])
+	if len(last_piece) == 0 {
+		return
+	}
+	pieces[k - 1] = last_piece
+
+	for idx, ci in chunk_indices {
+		entries[idx].formatted = pieces[ci]
+		entries[idx].has_res = true
+	}
+}
+
+@(private = "file")
+_run_css_batch_chunk :: proc(
+	f: ^Md_Fmt,
+	entries: []Batched_Code_Entry,
+	chunk_indices: []int,
+) {
+	k := len(chunk_indices)
+	if k < 2 {
+		return
+	}
+
+	total_len := 0
+	for idx, ci in chunk_indices {
+		total_len += len(entries[idx].cb.body)
+		if ci + 1 < k {
+			total_len += 32 // "\n\n/*__mimir_csep_XX__*/\n\n"
+		}
+	}
+
+	buf: Byte_Buf
+	if !_buf_init(&buf, f.work_arena, total_len + 32) {
+		return
+	}
+
+	num_buf: [16]u8 = ---
+	for idx, ci in chunk_indices {
+		_buf_write_str(&buf, entries[idx].cb.body)
+		if ci + 1 < k {
+			_buf_write_str(&buf, "\n\n/*__mimir_csep_")
+			_buf_write_str(&buf, strconv.write_int(num_buf[:], i64(ci), 10))
+			_buf_write_str(&buf, "__*/\n\n")
+		}
+	}
+	if buf.oom_hit {
+		return
+	}
+
+	formatted, ok := f.embedded.proc_(f.embedded.user_data, .CSS, _buf_string(&buf), f.opts, f.work_arena)
+	if !ok || len(formatted) == 0 {
+		return
+	}
+
+	pieces, p_err := arena.alloc_slice(f.work_arena, string, k)
+	if p_err != nil {
+		return
+	}
+
+	pos := 0
+	fn := len(formatted)
+	for ci in 0 ..< k - 1 {
+		prefix_buf: [36]u8 = ---
+		num_s := strconv.write_int(num_buf[:], i64(ci), 10)
+		plen := 0
+		copy(prefix_buf[plen:], "/*__mimir_csep_")
+		plen += len("/*__mimir_csep_")
+		copy(prefix_buf[plen:], num_s)
+		plen += len(num_s)
+		copy(prefix_buf[plen:], "__*/")
+		plen += 4
+		marker := string(prefix_buf[:plen])
+
+		line_start, line_end, found := _find_sentinel_line(formatted, pos, marker, allow_semi = false)
+		if !found {
+			return
+		}
+		piece := _normalize_batch_piece(formatted[pos:line_start])
+		if len(piece) == 0 {
+			return
+		}
+		pieces[ci] = piece
+		pos = line_end
+	}
+	last_piece := _normalize_batch_piece(formatted[pos:fn])
+	if len(last_piece) == 0 {
+		return
+	}
+	pieces[k - 1] = last_piece
+
+	for idx, ci in chunk_indices {
+		entries[idx].formatted = pieces[ci]
+		entries[idx].has_res = true
+	}
+}
+
+@(private = "file", require_results)
+_find_sentinel_line :: proc "contextless" (
+	s: string,
+	from: int,
+	marker: string,
+	allow_semi: bool,
+) -> (
+	line_start: int,
+	line_end: int,
+	ok: bool,
+) #no_bounds_check {
+	n := len(s)
+	mlen := len(marker)
+	p := from
+	for p < n {
+		eol := p
+		for eol < n && s[eol] != '\n' {
+			eol += 1
+		}
+		llen := eol - p
+		matched := false
+		if llen == mlen {
+			matched = (s[p:p + mlen] == marker)
+		} else if allow_semi && llen == mlen + 1 && s[p + mlen] == ';' {
+			matched = (s[p:p + mlen] == marker)
+		}
+		next_p := eol + 1 if eol < n else n
+		if matched {
+			return p, next_p, true
+		}
+		p = next_p
+	}
+	return 0, 0, false
+}
+
+// Strips leading separator newlines and normalizes trailing separator newlines to a single `\n`.
+@(private = "file", require_results)
+_normalize_batch_piece :: proc "contextless" (s: string) -> string #no_bounds_check {
+	lo := 0
+	hi := len(s)
+	for lo < hi && s[lo] == '\n' {
+		lo += 1
+	}
+	for hi > lo && s[hi - 1] == '\n' {
+		hi -= 1
+	}
+	if hi <= lo {
+		return ""
+	}
+	// Preserve a single trailing `\n` from the formatted buffer when present.
+	if hi < len(s) && s[hi] == '\n' {
+		return s[lo:hi + 1]
+	}
+	return s[lo:hi]
 }
