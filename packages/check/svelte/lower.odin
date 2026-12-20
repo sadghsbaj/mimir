@@ -616,8 +616,8 @@ _stmt_has_rune_call :: proc(stmt: ast.Stmt) -> bool {
 		if s == nil {
 			return false
 		}
-		for d in s.declarations {
-			if d != nil && _expr_has_rune_call(d.init) {
+		for &d in s.declarations {
+			if _expr_has_rune_call(d.init) {
 				return true
 			}
 		}
@@ -798,8 +798,8 @@ _emit_legacy_prop_var_decl :: proc(e: ^_Emitter, vd: ^ast.Variable_Declaration) 
 	}
 	_emit_str(e, "let ")
 	first := true
-	for decl in vd.declarations {
-		if decl == nil || sp.is_empty(decl.span) {
+	for &decl in vd.declarations {
+		if sp.is_empty(decl.span) {
 			continue
 		}
 		if !first {
@@ -829,10 +829,7 @@ _lower_export_declaration :: proc(e: ^_Emitter, exp: ^ast.Export_Declaration, me
 			// Legacy Svelte 4 prop (`export let foo: string; export let count = 1;`):
 			// Initialize uninitialized props so strict definite-assignment (TS2454) does not fire.
 			_emit_legacy_prop_var_decl(e, vd)
-			for decl in vd.declarations {
-				if decl == nil {
-					continue
-				}
+			for &decl in vd.declarations {
 				if id, ok := decl.binding.(^ast.Binding_Ident); ok && id != nil {
 					ts := sp.SPAN_NONE
 					if decl.type_annotation != nil {
@@ -865,10 +862,8 @@ _lower_export_declaration :: proc(e: ^_Emitter, exp: ^ast.Export_Declaration, me
 			return
 		}
 		// Component instance export (`export const ...`, or `export let ...` in runes mode).
-		for decl in d.declarations {
-			if decl != nil {
-				_collect_pattern_exports(e, decl.binding, meta.exports)
-			}
+		for &decl in d.declarations {
+			_collect_pattern_exports(e, decl.binding, meta.exports)
 		}
 
 	case ^ast.Function_Node:
@@ -1007,7 +1002,7 @@ _props_init_as_type_span :: proc "contextless" (expr: ast.Expr) -> sp.Span {
 
 @(private = "file", require_results)
 _prop_key_name :: proc "contextless" (key: ast.Property_Key) -> (name: string, span: sp.Span, ok: bool) {
-	switch k in key {
+	#partial switch k in key {
 	case ^ast.Ident_Name:
 		if k != nil {
 			return k.name, k.span, true
@@ -1016,9 +1011,9 @@ _prop_key_name :: proc "contextless" (key: ast.Property_Key) -> (name: string, s
 		if k != nil {
 			return k.name, k.span, true
 		}
-	case ast.Expr:
-		if s, is_s := k.(^ast.String_Literal); is_s && s != nil {
-			return string(s.value), s.span, true
+	case ^ast.String_Literal:
+		if k != nil {
+			return string(k.value), k.span, true
 		}
 	}
 	return "", sp.SPAN_NONE, false
@@ -1026,8 +1021,8 @@ _prop_key_name :: proc "contextless" (key: ast.Property_Key) -> (name: string, s
 
 @(private = "file")
 _inspect_var_decl_for_props :: proc(e: ^_Emitter, vd: ^ast.Variable_Declaration, meta: ^_Script_Meta) {
-	for decl in vd.declarations {
-		if decl == nil || !_is_call_to_ident(decl.init, "$props") {
+	for &decl in vd.declarations {
+		if !_is_call_to_ident(decl.init, "$props") {
 			continue
 		}
 		meta.has_props_rune = true
@@ -1144,12 +1139,12 @@ _emit_props_type :: proc(e: ^_Emitter, meta: ^_Script_Meta) {
 }
 
 @(private = "file")
-_emit_generic_param_names :: proc(e: ^_Emitter, params: []^ast.Ts_Type_Parameter) {
-	for tp, idx in params {
+_emit_generic_param_names :: proc(e: ^_Emitter, params: []ast.Ts_Type_Parameter) {
+	for &tp, idx in params {
 		if idx > 0 {
 			_emit_str(e, ", ")
 		}
-		if tp != nil && tp.name != nil {
+		if tp.name != nil {
 			_emit_str(e, tp.name.name)
 		} else {
 			_emit_str(e, "any")
@@ -1166,8 +1161,8 @@ _hoist_generic_props_decl :: proc(e: ^_Emitter, inst: ^svelte.Script_Block, meta
 		if !is_vd || vd == nil {
 			continue
 		}
-		for decl in vd.declarations {
-			if decl == nil || !_is_call_to_ident(decl.init, "$props") {
+		for &decl in vd.declarations {
+			if !_is_call_to_ident(decl.init, "$props") {
 				continue
 			}
 			if decl.type_annotation != nil {
@@ -1318,16 +1313,16 @@ _nodes_need_async :: proc(nodes: []svelte.Node, skip_top_snippets := false, dept
 			}
 		case ^svelte.Const_Tag:
 			if n != nil && n.decl != nil {
-				for d in n.decl.declarations {
-					if d != nil && _expr_contains_await(d.init) {
+				for &d in n.decl.declarations {
+					if _expr_contains_await(d.init) {
 						return true
 					}
 				}
 			}
 		case ^svelte.Let_Tag:
 			if n != nil && n.decl != nil {
-				for d in n.decl.declarations {
-					if d != nil && _expr_contains_await(d.init) {
+				for &d in n.decl.declarations {
+					if _expr_contains_await(d.init) {
 						return true
 					}
 				}

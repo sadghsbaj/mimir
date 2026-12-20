@@ -568,7 +568,7 @@ _parse_ts_enum_member :: proc(p: ^Parser) -> ^ast.Ts_Enum_Member {
 			has_str = true
 		}
 	case ^ast.Template_Literal:
-		if v != nil && len(v.quasis) == 1 && v.quasis[0] != nil && !(.Cooked_Invalid in v.quasis[0].flags) {
+		if v != nil && len(v.quasis) == 1 && !(.Cooked_Invalid in v.quasis[0].flags) {
 			str_val = v.quasis[0].cooked
 			has_str = true
 		}

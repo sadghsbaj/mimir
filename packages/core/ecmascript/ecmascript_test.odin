@@ -333,9 +333,10 @@ test_bound_names_zero_alloc_and_all_constructs :: proc(t: ^testing.T) {
 
 	// Variable_Declaration with two declarators
 	id_z := ast.Binding_Ident{name = "z"}
-	decl1 := ast.Variable_Declarator{binding = &outer_obj}
-	decl2 := ast.Variable_Declarator{binding = &id_z}
-	decls := [2]^ast.Variable_Declarator{&decl1, &decl2}
+	decls := [2]ast.Variable_Declarator{
+		{binding = &outer_obj},
+		{binding = &id_z},
+	}
 	var_decl := ast.Variable_Declaration{
 		kind         = .Const,
 		declarations = decls[:],
@@ -344,9 +345,10 @@ test_bound_names_zero_alloc_and_all_constructs :: proc(t: ^testing.T) {
 	// Formal_Parameters: (p1, { a, b: ... }, ...rest_p)
 	id_p1 := ast.Binding_Ident{name = "p1"}
 	id_rest_p := ast.Binding_Ident{name = "rest_p"}
-	fp1 := ast.Formal_Parameter{pattern = &id_p1}
-	fp2 := ast.Formal_Parameter{pattern = &outer_obj}
-	fp_items := [2]^ast.Formal_Parameter{&fp1, &fp2}
+	fp_items := [2]ast.Formal_Parameter{
+		{pattern = &id_p1},
+		{pattern = &outer_obj},
+	}
 	fp_rest_elem := ast.Binding_Rest_Element{argument = &id_rest_p}
 	fp_rest := ast.Formal_Parameter_Rest{rest = &fp_rest_elem}
 	formal_params := ast.Formal_Parameters{
@@ -476,22 +478,25 @@ test_is_simple_parameter_list_matrix :: proc(t: ^testing.T) {
 	testing.expect(t, is_simple_parameter_list(&empty_params))
 
 	// (a, b) -> true
-	p_a := ast.Formal_Parameter{pattern = &id_a}
-	p_b := ast.Formal_Parameter{pattern = &id_b}
-	simple_items := [2]^ast.Formal_Parameter{&p_a, &p_b}
+	simple_items := [2]ast.Formal_Parameter{
+		{pattern = &id_a},
+		{pattern = &id_b},
+	}
 	simple_params := ast.Formal_Parameters{items = simple_items[:]}
 	testing.expect(t, is_simple_parameter_list(&simple_params))
 
 	// (a = 1) via initializer -> false
-	p_default := ast.Formal_Parameter{pattern = &id_a, initializer = &lit_1}
-	default_items := [1]^ast.Formal_Parameter{&p_default}
+	default_items := [1]ast.Formal_Parameter{
+		{pattern = &id_a, initializer = &lit_1},
+	}
 	default_params := ast.Formal_Parameters{items = default_items[:]}
 	testing.expect(t, !is_simple_parameter_list(&default_params))
 
 	// (a = 1) via Assignment_Pattern -> false
 	assign_pat := ast.Assignment_Pattern{left = &id_a, right = &lit_1}
-	p_assign := ast.Formal_Parameter{pattern = &assign_pat}
-	assign_items := [1]^ast.Formal_Parameter{&p_assign}
+	assign_items := [1]ast.Formal_Parameter{
+		{pattern = &assign_pat},
+	}
 	assign_params := ast.Formal_Parameters{items = assign_items[:]}
 	testing.expect(t, !is_simple_parameter_list(&assign_params))
 
@@ -503,22 +508,25 @@ test_is_simple_parameter_list_matrix :: proc(t: ^testing.T) {
 
 	// ({a}) -> false
 	obj_pat := ast.Object_Pattern{}
-	p_obj := ast.Formal_Parameter{pattern = &obj_pat}
-	obj_items := [1]^ast.Formal_Parameter{&p_obj}
+	obj_items := [1]ast.Formal_Parameter{
+		{pattern = &obj_pat},
+	}
 	obj_params := ast.Formal_Parameters{items = obj_items[:]}
 	testing.expect(t, !is_simple_parameter_list(&obj_params))
 
 	// ([a]) -> false
 	arr_pat := ast.Array_Pattern{}
-	p_arr := ast.Formal_Parameter{pattern = &arr_pat}
-	arr_items := [1]^ast.Formal_Parameter{&p_arr}
+	arr_items := [1]ast.Formal_Parameter{
+		{pattern = &arr_pat},
+	}
 	arr_params := ast.Formal_Parameters{items = arr_items[:]}
 	testing.expect(t, !is_simple_parameter_list(&arr_params))
 
 	// Invalid_Binding -> false
 	inv := ast.Invalid_Binding{}
-	p_inv := ast.Formal_Parameter{pattern = &inv}
-	inv_items := [1]^ast.Formal_Parameter{&p_inv}
+	inv_items := [1]ast.Formal_Parameter{
+		{pattern = &inv},
+	}
 	inv_params := ast.Formal_Parameters{items = inv_items[:]}
 	testing.expect(t, !is_simple_parameter_list(&inv_params))
 }
@@ -542,26 +550,29 @@ test_prop_name_matrix :: proc(t: ^testing.T) {
 	bigint_raw_only := ast.BigInt_Literal{raw = "7n"}
 
 	// No-substitution template literal with valid cooked
-	q_valid := ast.Template_Element{
-		flags  = {.Tail},
-		raw    = "baz",
-		cooked = str.JS_String("baz"),
+	q_valid_slice := [1]ast.Template_Element{
+		{
+			flags  = {.Tail},
+			raw    = "baz",
+			cooked = str.JS_String("baz"),
+		},
 	}
-	q_valid_slice := [1]^ast.Template_Element{&q_valid}
 	tpl_static := ast.Template_Literal{quasis = q_valid_slice[:]}
 
 	// Template literal with invalid cooked
-	q_invalid := ast.Template_Element{
-		flags = {.Tail, .Cooked_Invalid},
-		raw   = `\xZZ`,
+	q_invalid_slice := [1]ast.Template_Element{
+		{
+			flags = {.Tail, .Cooked_Invalid},
+			raw   = `\xZZ`,
+		},
 	}
-	q_invalid_slice := [1]^ast.Template_Element{&q_invalid}
 	tpl_invalid_cooked := ast.Template_Literal{quasis = q_invalid_slice[:]}
 
 	// Template literal with substitution
-	q_head := ast.Template_Element{raw = "a", cooked = str.JS_String("a")}
-	q_tail := ast.Template_Element{flags = {.Tail}, raw = "b", cooked = str.JS_String("b")}
-	q_sub_slice := [2]^ast.Template_Element{&q_head, &q_tail}
+	q_sub_slice := [2]ast.Template_Element{
+		{raw = "a", cooked = str.JS_String("a")},
+		{flags = {.Tail}, raw = "b", cooked = str.JS_String("b")},
+	}
 	expr_sub_slice := [1]ast.Expr{&ident_ref}
 	tpl_with_sub := ast.Template_Literal{
 		quasis      = q_sub_slice[:],
@@ -575,22 +586,22 @@ test_prop_name_matrix :: proc(t: ^testing.T) {
 		testing.expect_value(t, name, "foo")
 	}
 	{
-		name, ok := prop_name(ast.Expr(&str_lit), false)
+		name, ok := prop_name(&str_lit, false)
 		testing.expect(t, ok)
 		testing.expect_value(t, name, "bar")
 	}
 	{
-		name, ok := prop_name(ast.Expr(&num_lit), false)
+		name, ok := prop_name(&num_lit, false)
 		testing.expect(t, ok)
 		testing.expect_value(t, name, "42")
 	}
 	{
-		name, ok := prop_name(ast.Expr(&bigint_lit), false)
+		name, ok := prop_name(&bigint_lit, false)
 		testing.expect(t, ok)
 		testing.expect_value(t, name, "99")
 	}
 	{
-		name, ok := prop_name(ast.Expr(&bigint_raw_only), false)
+		name, ok := prop_name(&bigint_raw_only, false)
 		testing.expect(t, ok)
 		testing.expect_value(t, name, "7n")
 	}
@@ -602,12 +613,12 @@ test_prop_name_matrix :: proc(t: ^testing.T) {
 		testing.expect_value(t, name, "")
 	}
 	{
-		name, ok := prop_name(ast.Expr(&str_lone_flag), false)
+		name, ok := prop_name(&str_lone_flag, false)
 		testing.expect(t, !ok)
 		testing.expect_value(t, name, "")
 	}
 	{
-		name, ok := prop_name(ast.Expr(&str_lone_unflagged), false)
+		name, ok := prop_name(&str_lone_unflagged, false)
 		testing.expect(t, !ok)
 		testing.expect_value(t, name, "")
 	}
@@ -619,34 +630,34 @@ test_prop_name_matrix :: proc(t: ^testing.T) {
 
 	// Computed static keys (string & no-substitution template)
 	{
-		name, ok := prop_name(ast.Expr(&str_lit), true)
+		name, ok := prop_name(&str_lit, true)
 		testing.expect(t, ok)
 		testing.expect_value(t, name, "bar")
 	}
 	{
-		name, ok := prop_name(ast.Expr(&tpl_static), true)
+		name, ok := prop_name(&tpl_static, true)
 		testing.expect(t, ok)
 		testing.expect_value(t, name, "baz")
 	}
 
 	// Computed rejected keys
 	{
-		name, ok := prop_name(ast.Expr(&ident_ref), true)
+		name, ok := prop_name(&ident_ref, true)
 		testing.expect(t, !ok)
 		testing.expect_value(t, name, "")
 	}
 	{
-		name, ok := prop_name(ast.Expr(&tpl_with_sub), true)
+		name, ok := prop_name(&tpl_with_sub, true)
 		testing.expect(t, !ok)
 		testing.expect_value(t, name, "")
 	}
 	{
-		name, ok := prop_name(ast.Expr(&tpl_invalid_cooked), true)
+		name, ok := prop_name(&tpl_invalid_cooked, true)
 		testing.expect(t, !ok)
 		testing.expect_value(t, name, "")
 	}
 	{
-		name, ok := prop_name(ast.Expr(&str_lone_flag), true)
+		name, ok := prop_name(&str_lone_flag, true)
 		testing.expect(t, !ok)
 		testing.expect_value(t, name, "")
 	}

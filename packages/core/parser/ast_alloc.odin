@@ -249,6 +249,86 @@ alloc_uninit_slice_1 :: #force_inline proc(p: ^Parser, $T: typeid) -> []T #no_bo
 	return ([^]T)(ptr)[:1]
 }
 
+// --- Direct in-place initializers for value-inlined AST slice elements ---
+// INVARIANT: Every field MUST be assigned explicitly so `arena.reset()` dirty memory or
+// uninitialized `Small_Buf` stack slots can never leak stale state.
+
+init_variable_declarator_slot :: #force_inline proc(
+	p: ^Parser,
+	slot: ^ast.Variable_Declarator,
+	span: sp.Span,
+	kind: ast.Variable_Decl_Kind,
+	definite: bool,
+	binding: ast.Binding_Pattern,
+	type_annotation: ast.Ts_Type,
+	init: ast.Expr,
+) {
+	slot.span = span
+	slot.id = next_id(p)
+	slot.kind = kind
+	slot.definite = definite
+	slot.binding = binding
+	slot.type_annotation = type_annotation
+	slot.init = init
+	p.present_kinds += {.Variable_Declarator}
+}
+
+init_formal_parameter_slot :: #force_inline proc(
+	p: ^Parser,
+	slot: ^ast.Formal_Parameter,
+	span: sp.Span,
+	accessibility: ast.Ts_Accessibility,
+	flags: ast.Param_Flags,
+	decorators: []^ast.Decorator,
+	pattern: ast.Binding_Pattern,
+	type_annotation: ast.Ts_Type,
+	initializer: ast.Expr,
+) {
+	slot.span = span
+	slot.id = next_id(p)
+	slot.accessibility = accessibility
+	slot.flags = flags
+	slot.decorators = decorators
+	slot.pattern = pattern
+	slot.type_annotation = type_annotation
+	slot.initializer = initializer
+	p.present_kinds += {.Formal_Parameter}
+}
+
+init_template_element_slot :: #force_inline proc(
+	p: ^Parser,
+	slot: ^ast.Template_Element,
+	span: sp.Span,
+	flags: ast.Template_Element_Flags,
+	raw: string,
+	cooked: str.JS_String,
+) {
+	slot.span = span
+	slot.id = next_id(p)
+	slot.flags = flags
+	slot.raw = raw
+	slot.cooked = cooked
+	p.present_kinds += {.Template_Element}
+}
+
+init_ts_type_parameter_slot :: #force_inline proc(
+	p: ^Parser,
+	slot: ^ast.Ts_Type_Parameter,
+	span: sp.Span,
+	flags: ast.Ts_Type_Param_Flags,
+	name: ^ast.Binding_Ident,
+	constraint: ast.Ts_Type,
+	default_type: ast.Ts_Type,
+) {
+	slot.span = span
+	slot.id = next_id(p)
+	slot.flags = flags
+	slot.name = name
+	slot.constraint = constraint
+	slot.default_type = default_type
+	p.present_kinds += {.Ts_Type_Parameter}
+}
+
 // Allocate an AST node in p.a, assign a dense Node_Id, record kind in present_kinds,
 // and initialize all semantic ID fields (scope_id/symbol_id/reference_id/label_id/class_id) to *_ID_NONE.
 // On arena exhaustion, triggers handle_oom(p) and writes into p.oom_sink (never escapes parse).

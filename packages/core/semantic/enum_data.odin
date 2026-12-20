@@ -325,8 +325,8 @@ _static_template_utf8 :: proc "contextless" (lit: ^ast.Template_Literal) -> (str
 	if lit == nil || len(lit.expressions) != 0 || len(lit.quasis) != 1 {
 		return "", false
 	}
-	q := lit.quasis[0]
-	if q == nil || .Cooked_Invalid in q.flags || .Has_Lone_Surrogate in q.flags {
+	q := &lit.quasis[0]
+	if .Cooked_Invalid in q.flags || .Has_Lone_Surrogate in q.flags {
 		return "", false
 	}
 	return str.js_str_as_utf8(q.cooked)
@@ -429,8 +429,8 @@ _eval_template_literal :: proc(
 	}
 	num_buf: [64]u8
 
-	for q, i in lit.quasis {
-		if q == nil || .Cooked_Invalid in q.flags || .Has_Lone_Surrogate in q.flags {
+	for &q, i in lit.quasis {
+		if .Cooked_Invalid in q.flags || .Has_Lone_Surrogate in q.flags {
 			strings.builder_destroy(&b)
 			return {}, false, false
 		}

@@ -451,13 +451,11 @@ _visit_formal_parameters :: proc(
 		w.depth += 1
 		defer w.depth -= 1
 		_visit_child(w, &child_frame, this_param)
-		for p in params.items {
+		for &p in params.items {
 			if child_frame.cursor == child_frame.end {
 				break
 			}
-			if p != nil {
-				_visit_child(w, &child_frame, p)
-			}
+			_visit_child(w, &child_frame, &p)
 		}
 		if params.rest != nil && child_frame.cursor < child_frame.end {
 			_visit_child(w, &child_frame, params.rest)
@@ -965,17 +963,20 @@ _visit_property_key :: proc(w: ^_Comment_Walker, frame: ^_Frame, k: ast.Property
 	if frame.cursor == frame.end {
 		return
 	}
-	switch x in k {
-	case ^ast.Ident_Name:
-		if x != nil {
-			_visit_child(w, frame, x)
+	if id, is_id := k.(^ast.Ident_Name); is_id {
+		if id != nil {
+			_visit_child(w, frame, id)
 		}
-	case ^ast.Private_Ident:
-		if x != nil {
-			_visit_child(w, frame, x)
+		return
+	}
+	if priv, is_priv := k.(^ast.Private_Ident); is_priv {
+		if priv != nil {
+			_visit_child(w, frame, priv)
 		}
-	case ast.Expr:
-		_visit_expr(w, frame, x)
+		return
+	}
+	if expr, ok := ast.property_key_as_expr(k); ok {
+		_visit_expr(w, frame, expr)
 	}
 }
 
@@ -1139,17 +1140,20 @@ _visit_ts_tuple_elem :: proc(w: ^_Comment_Walker, frame: ^_Frame, e: ast.Ts_Tupl
 	if frame.cursor == frame.end {
 		return
 	}
-	switch x in e {
-	case ^ast.Ts_Optional_Type:
-		if x != nil {
-			_visit_child(w, frame, x)
+	if opt, is_opt := e.(^ast.Ts_Optional_Type); is_opt {
+		if opt != nil {
+			_visit_child(w, frame, opt)
 		}
-	case ^ast.Ts_Rest_Type:
-		if x != nil {
-			_visit_child(w, frame, x)
+		return
+	}
+	if rest, is_rest := e.(^ast.Ts_Rest_Type); is_rest {
+		if rest != nil {
+			_visit_child(w, frame, rest)
 		}
-	case ast.Ts_Type:
-		_visit_ts_type(w, frame, x)
+		return
+	}
+	if ty, ok := ast.ts_tuple_elem_as_type(e); ok {
+		_visit_ts_type(w, frame, ty)
 	}
 }
 
@@ -1778,8 +1782,8 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 			if frame.cursor == frame.end {
 				return
 			}
-			if i < len(n.quasis) && n.quasis[i] != nil {
-				_visit_child(w, frame, n.quasis[i])
+			if i < len(n.quasis) {
+				_visit_child(w, frame, &n.quasis[i])
 			}
 			if frame.cursor == frame.end {
 				return
@@ -1921,13 +1925,11 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 	case ^ast.Block_Stmt:
 		_visit_stmts(w, frame, n.body)
 	case ^ast.Variable_Declaration:
-		for d in n.declarations {
+		for &d in n.declarations {
 			if frame.cursor == frame.end {
 				return
 			}
-			if d != nil {
-				_visit_child(w, frame, d)
-			}
+			_visit_child(w, frame, &d)
 		}
 	case ^ast.Variable_Declarator:
 		_visit_binding_pattern(w, frame, n.binding)
@@ -2069,13 +2071,11 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 			_visit_child(w, frame, n.body)
 		}
 	case ^ast.Formal_Parameters:
-		for p in n.items {
+		for &p in n.items {
 			if frame.cursor == frame.end {
 				return
 			}
-			if p != nil {
-				_visit_child(w, frame, p)
-			}
+			_visit_child(w, frame, &p)
 		}
 		if n.rest != nil {
 			_visit_child(w, frame, n.rest)
@@ -2462,13 +2462,11 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 			_visit_ts_type(w, frame, n.type_annotation)
 		}
 	case ^ast.Ts_Type_Parameter_Declaration:
-		for p in n.params {
+		for &p in n.params {
 			if frame.cursor == frame.end {
 				return
 			}
-			if p != nil {
-				_visit_child(w, frame, p)
-			}
+			_visit_child(w, frame, &p)
 		}
 	case ^ast.Ts_Type_Parameter:
 		if n.name != nil {
@@ -2597,8 +2595,8 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 			if frame.cursor == frame.end {
 				return
 			}
-			if i < len(n.quasis) && n.quasis[i] != nil {
-				_visit_child(w, frame, n.quasis[i])
+			if i < len(n.quasis) {
+				_visit_child(w, frame, &n.quasis[i])
 			}
 			if frame.cursor == frame.end {
 				return

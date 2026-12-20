@@ -247,14 +247,13 @@ Ts_Type_Parameter_Declaration :: struct {
 	span:   sp.Span,
 	id:     syntax.Node_Id,
 	_pad:   u32,
-	params: []^Ts_Type_Parameter,
+	params: []Ts_Type_Parameter,
 }
 
 Ts_Type_Parameter :: struct {
 	span:         sp.Span,
 	id:           syntax.Node_Id,
 	flags:        Ts_Type_Param_Flags,
-	_pad:         [3]u8,
 	name:         ^Binding_Ident,
 	constraint:   Ts_Type,
 	default_type: Ts_Type,
@@ -527,7 +526,7 @@ Ts_Template_Literal_Type :: struct {
 	span:   sp.Span,
 	id:     syntax.Node_Id,
 	_pad:   u32,
-	quasis: []^Template_Element,
+	quasis: []Template_Element,
 	types:  []Ts_Type,
 }
 
@@ -735,12 +734,47 @@ Ts_Module_Ref :: union {
 	^Ts_External_Module_Reference,
 }
 
-// =============================================================================
-// Wrapper 24B Union (TS)
-// =============================================================================
-
+// TypeScript tuple element union (40 variants: exact 38 `Ts_Type` variants in identical order + `^Ts_Optional_Type`, `^Ts_Rest_Type`).
+// Kept 16B all-pointer so `ts_type_to_tuple_elem` / `ts_tuple_elem_as_type` are zero-cost O(1).
 Ts_Tuple_Elem :: union {
+	^Invalid_Ts_Type,
+	^Ts_Any_Keyword,
+	^Ts_BigInt_Keyword,
+	^Ts_Boolean_Keyword,
+	^Ts_Intrinsic_Keyword,
+	^Ts_Never_Keyword,
+	^Ts_Null_Keyword,
+	^Ts_Number_Keyword,
+	^Ts_Object_Keyword,
+	^Ts_String_Keyword,
+	^Ts_Symbol_Keyword,
+	^Ts_This_Type,
+	^Ts_Undefined_Keyword,
+	^Ts_Unknown_Keyword,
+	^Ts_Void_Keyword,
+	^Ts_Array_Type,
+	^Ts_Conditional_Type,
+	^Ts_Constructor_Type,
+	^Ts_Function_Type,
+	^Ts_Import_Type,
+	^Ts_Indexed_Access_Type,
+	^Ts_Infer_Type,
+	^Ts_Intersection_Type,
+	^Ts_Literal_Type,
+	^Ts_Mapped_Type,
+	^Ts_Named_Tuple_Member,
+	^Ts_Parenthesized_Type,
+	^Ts_Template_Literal_Type,
+	^Ts_Tuple_Type,
+	^Ts_Type_Literal,
+	^Ts_Type_Operator,
+	^Ts_Type_Predicate,
+	^Ts_Type_Query,
+	^Ts_Type_Reference,
+	^Ts_Union_Type,
+	^Jsdoc_Nullable_Type,
+	^Jsdoc_Non_Nullable_Type,
+	^Jsdoc_Unknown_Type,
 	^Ts_Optional_Type,
 	^Ts_Rest_Type,
-	Ts_Type,
 }

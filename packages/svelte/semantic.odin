@@ -753,10 +753,8 @@ _walk_template_node :: proc(
 			stmts := [1]js_ast.Stmt{n.decl}
 			js_sem.dialect_visit_extra_stmts(ctx, stmts[:])
 			_scan_store_subs_in_stmts(st, ctx, stmts[:], in_template = true)
-			for d in n.decl.declarations {
-				if d != nil {
-					_push_tpl_dollar_shadow_from_pattern(st, d.binding)
-				}
+			for &d in n.decl.declarations {
+				_push_tpl_dollar_shadow_from_pattern(st, d.binding)
 			}
 		}
 
@@ -765,10 +763,8 @@ _walk_template_node :: proc(
 			stmts := [1]js_ast.Stmt{n.decl}
 			js_sem.dialect_visit_extra_stmts(ctx, stmts[:])
 			_scan_store_subs_in_stmts(st, ctx, stmts[:], in_template = true)
-			for d in n.decl.declarations {
-				if d != nil {
-					_push_tpl_dollar_shadow_from_pattern(st, d.binding)
-				}
+			for &d in n.decl.declarations {
+				_push_tpl_dollar_shadow_from_pattern(st, d.binding)
 			}
 		}
 
@@ -886,17 +882,15 @@ _walk_template_node :: proc(
 		_ = js_sem.dialect_push_scope(ctx, st.prog_id, {.Function, .Template_Scope, .Strict_Mode})
 		js_sem.dialect_visit_extra_params(ctx, n.params, n.type_params)
 		if n.params != nil {
-			for param in n.params.items {
-				if param != nil {
-					if param.pattern != nil {
-						_scan_store_subs_in_binding_pattern(st, ctx, param.pattern, in_template = true)
-					}
-					if param.initializer != nil {
-						_scan_store_subs_in_expr(st, ctx, param.initializer, in_template = true)
-					}
-					if param.pattern != nil {
-						_push_tpl_dollar_shadow_from_pattern(st, param.pattern)
-					}
+			for &param in n.params.items {
+				if param.pattern != nil {
+					_scan_store_subs_in_binding_pattern(st, ctx, param.pattern, in_template = true)
+				}
+				if param.initializer != nil {
+					_scan_store_subs_in_expr(st, ctx, param.initializer, in_template = true)
+				}
+				if param.pattern != nil {
+					_push_tpl_dollar_shadow_from_pattern(st, param.pattern)
 				}
 			}
 			if n.params.rest != nil && n.params.rest.rest != nil {
@@ -1351,10 +1345,8 @@ _push_dollar_shadow_from_params :: proc(sc: ^_Store_Scan_Ctx, params: ^js_ast.Fo
 	if params == nil || sc.st.oom_hit {
 		return
 	}
-	for item in params.items {
-		if item != nil {
-			_push_dollar_shadow_from_pattern(sc, item.pattern)
-		}
+	for &item in params.items {
+		_push_dollar_shadow_from_pattern(sc, item.pattern)
 	}
 	if params.rest != nil && params.rest.rest != nil {
 		_push_dollar_shadow_from_pattern(sc, params.rest.rest.argument)

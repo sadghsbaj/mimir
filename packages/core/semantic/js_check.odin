@@ -966,8 +966,8 @@ _check_for_statement_left :: proc(b: ^Semantic_Builder, left: ast.For_Left, is_f
 		return
 	}
 	strict := _strict_mode(b)
-	for declarator in decl.declarations {
-		if declarator == nil || declarator.init == nil {
+	for &declarator in decl.declarations {
+		if declarator.init == nil {
 			continue
 		}
 		_, is_ident := declarator.binding.(^ast.Binding_Ident)

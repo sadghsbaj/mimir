@@ -905,9 +905,8 @@ test_comments_synthetic_ts_this_param_and_oxc_export_decorators :: proc(t: ^test
 	}, alloc)
 
 	a_bind, _ := ast.alloc_node(ast.Binding_Ident{span = sp.from_bounds(26, 27), name = "a"}, alloc)
-	param_a, _ := ast.alloc_node(ast.Formal_Parameter{span = sp.from_bounds(26, 27), pattern = a_bind}, alloc)
-	param_items, _ := arena.alloc_slice(&a, ^ast.Formal_Parameter, 1)
-	param_items[0] = param_a
+	param_items, _ := arena.alloc_slice(&a, ast.Formal_Parameter, 1)
+	param_items[0] = ast.Formal_Parameter{span = sp.from_bounds(26, 27), pattern = a_bind}
 	params, _ := ast.alloc_node(ast.Formal_Parameters{
 		span  = sp.from_bounds(10, 28),
 		items = param_items,

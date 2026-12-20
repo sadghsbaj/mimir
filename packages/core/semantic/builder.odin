@@ -2433,8 +2433,8 @@ _visit_variable_declaration :: proc(b: ^Semantic_Builder, decl: ^ast.Variable_De
 	if b.build_cfg {
 		cfg.push_statement(&b.cfg_builder, decl.id)
 	}
-	for d in decl.declarations {
-		_visit_variable_declarator(b, d)
+	for &d in decl.declarations {
+		_visit_variable_declarator(b, &d)
 	}
 	_leave_node(b, decl)
 	_leave_ambient(b, decl.declare)
@@ -2633,8 +2633,8 @@ _visit_formal_parameters :: proc(b: ^Semantic_Builder, params: ^ast.Formal_Param
 	b.formal_parameter_excludes = excludes
 
 	_enter_node(b, params, params.id)
-	for item in params.items {
-		_visit_formal_parameter(b, item)
+	for &item in params.items {
+		_visit_formal_parameter(b, &item)
 	}
 	if params.rest != nil {
 		_visit_formal_parameter_rest(b, params.rest)
@@ -3703,11 +3703,9 @@ _visit_template_literal :: proc(b: ^Semantic_Builder, lit: ^ast.Template_Literal
 	}
 	_enter_node(b, lit, lit.id)
 	if b.track_leaves {
-		for q in lit.quasis {
-			if q != nil {
-				_enter_node(b, q, q.id)
-				_leave_node_no_check(b)
-			}
+		for &q in lit.quasis {
+			_enter_node(b, &q, q.id)
+			_leave_node_no_check(b)
 		}
 	}
 	for e in lit.expressions {
@@ -3751,13 +3749,16 @@ _visit_property_key :: proc(b: ^Semantic_Builder, key: ast.Property_Key) {
 	if key == nil {
 		return
 	}
-	switch k in key {
-	case ^ast.Ident_Name:
-		_visit_ident_name(b, k)
-	case ^ast.Private_Ident:
-		_visit_private_ident(b, k)
-	case ast.Expr:
-		_visit_expr(b, k)
+	if id, is_id := key.(^ast.Ident_Name); is_id {
+		_visit_ident_name(b, id)
+		return
+	}
+	if priv, is_priv := key.(^ast.Private_Ident); is_priv {
+		_visit_private_ident(b, priv)
+		return
+	}
+	if expr, ok := ast.property_key_as_expr(key); ok {
+		_visit_expr(b, expr)
 	}
 }
 
@@ -4517,8 +4518,8 @@ _visit_ts_enum_member :: proc(b: ^Semantic_Builder, member: ^ast.Ts_Enum_Member)
 	case ^ast.Template_Literal:
 		if n != nil {
 			name_span = n.span
-			if len(n.expressions) == 0 && len(n.quasis) == 1 && n.quasis[0] != nil {
-				q := n.quasis[0]
+			if len(n.expressions) == 0 && len(n.quasis) == 1 {
+				q := &n.quasis[0]
 				if !(.Cooked_Invalid in q.flags) && !(.Has_Lone_Surrogate in q.flags) {
 					name, name_ok = str.js_str_as_utf8(q.cooked)
 				}
@@ -4869,8 +4870,8 @@ _visit_ts_type_param_decl :: proc(b: ^Semantic_Builder, decl: ^ast.Ts_Type_Param
 		return
 	}
 	_enter_node(b, decl, decl.id)
-	for p in decl.params {
-		_visit_ts_type_param(b, p)
+	for &p in decl.params {
+		_visit_ts_type_param(b, &p)
 	}
 	_leave_node_no_check(b)
 }
@@ -5173,11 +5174,9 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 	case ^ast.Ts_Template_Literal_Type:
 		if t != nil {
 			_enter_node(b, t, t.id)
-			for q in t.quasis {
-				if q != nil {
-					_enter_node(b, q, q.id)
-					_leave_node(b, q)
-				}
+			for &q in t.quasis {
+				_enter_node(b, &q, q.id)
+				_leave_node(b, &q)
 			}
 			for sub in t.types {
 				_visit_ts_type(b, sub)
@@ -5294,21 +5293,24 @@ _visit_ts_tuple_elem :: proc(b: ^Semantic_Builder, el: ast.Ts_Tuple_Elem) {
 	if el == nil {
 		return
 	}
-	switch e in el {
-	case ^ast.Ts_Optional_Type:
-		if e != nil {
-			_enter_node(b, e, e.id)
-			_visit_ts_type(b, e.type_annotation)
-			_leave_node(b, e)
+	if opt, is_opt := el.(^ast.Ts_Optional_Type); is_opt {
+		if opt != nil {
+			_enter_node(b, opt, opt.id)
+			_visit_ts_type(b, opt.type_annotation)
+			_leave_node(b, opt)
 		}
-	case ^ast.Ts_Rest_Type:
-		if e != nil {
-			_enter_node(b, e, e.id)
-			_visit_ts_type(b, e.type_annotation)
-			_leave_node(b, e)
+		return
+	}
+	if rest, is_rest := el.(^ast.Ts_Rest_Type); is_rest {
+		if rest != nil {
+			_enter_node(b, rest, rest.id)
+			_visit_ts_type(b, rest.type_annotation)
+			_leave_node(b, rest)
 		}
-	case ast.Ts_Type:
-		_visit_ts_type(b, e)
+		return
+	}
+	if ty, ok := ast.ts_tuple_elem_as_type(el); ok {
+		_visit_ts_type(b, ty)
 	}
 }
 

@@ -106,7 +106,7 @@ build_realistic_function :: proc(b: ^Ast_Builder, fn_idx: int) -> ^ast.Function_
 	params_start := b.cursor
 	params := builder_alloc(b, ast.Formal_Parameters, .Formal_Parameters)
 	params.kind = .Formal
-	param_items, err_p := arena.alloc_slice(b.ar, ^ast.Formal_Parameter, 2)
+	param_items, err_p := arena.alloc_slice(b.ar, ast.Formal_Parameter, 2)
 	assert(err_p == nil)
 
 	p0_start := b.cursor
@@ -114,14 +114,14 @@ build_realistic_function :: proc(b: ^Ast_Builder, fn_idx: int) -> ^ast.Function_
 	p0 := builder_alloc(b, ast.Formal_Parameter, .Formal_Parameter)
 	p0.pattern = p0_bi
 	p0.span = sp.from_bounds(p0_start, b.cursor)
-	param_items[0] = p0
+	param_items[0] = p0^
 
 	p1_start := b.cursor
 	p1_bi := builder_binding_ident(b, "threshold")
 	p1 := builder_alloc(b, ast.Formal_Parameter, .Formal_Parameter)
 	p1.pattern = p1_bi
 	p1.span = sp.from_bounds(p1_start, b.cursor)
-	param_items[1] = p1
+	param_items[1] = p1^
 
 	params.items = param_items
 	params.span = sp.from_bounds(params_start, b.cursor)
@@ -138,7 +138,7 @@ build_realistic_function :: proc(b: ^Ast_Builder, fn_idx: int) -> ^ast.Function_
 	b.cursor += 6
 	vdecl := builder_alloc(b, ast.Variable_Declaration, .Variable_Declaration)
 	vdecl.kind = .Const
-	vdecl_list, err_vd := arena.alloc_slice(b.ar, ^ast.Variable_Declarator, 1)
+	vdecl_list, err_vd := arena.alloc_slice(b.ar, ast.Variable_Declarator, 1)
 	assert(err_vd == nil)
 
 	d0_start := b.cursor
@@ -157,7 +157,7 @@ build_realistic_function :: proc(b: ^Ast_Builder, fn_idx: int) -> ^ast.Function_
 	d0.binding = d0_bind
 	d0.init = d0_bin
 	d0.span = sp.from_bounds(d0_start, b.cursor)
-	vdecl_list[0] = d0
+	vdecl_list[0] = d0^
 	vdecl.declarations = vdecl_list
 	vdecl.span = sp.from_bounds(vdecl_start, b.cursor)
 	body_stmts[0] = vdecl
@@ -172,7 +172,7 @@ build_realistic_function :: proc(b: ^Ast_Builder, fn_idx: int) -> ^ast.Function_
 	init_start := b.cursor
 	init_decl := builder_alloc(b, ast.Variable_Declaration, .Variable_Declaration)
 	init_decl.kind = .Let
-	init_list, err_il := arena.alloc_slice(b.ar, ^ast.Variable_Declarator, 1)
+	init_list, err_il := arena.alloc_slice(b.ar, ast.Variable_Declarator, 1)
 	assert(err_il == nil)
 	id_start := b.cursor
 	id_bind := builder_binding_ident(b, "i")
@@ -182,7 +182,7 @@ build_realistic_function :: proc(b: ^Ast_Builder, fn_idx: int) -> ^ast.Function_
 	id_tor.binding = id_bind
 	id_tor.init = id_num
 	id_tor.span = sp.from_bounds(id_start, b.cursor)
-	init_list[0] = id_tor
+	init_list[0] = id_tor^
 	init_decl.declarations = init_list
 	init_decl.span = sp.from_bounds(init_start, b.cursor)
 	for_stmt.init = init_decl
@@ -302,14 +302,14 @@ build_realistic_function :: proc(b: ^Ast_Builder, fn_idx: int) -> ^ast.Function_
 	in_params_start := b.cursor
 	in_params := builder_alloc(b, ast.Formal_Parameters, .Formal_Parameters)
 	in_params.kind = .Formal
-	in_param_items, err_ip := arena.alloc_slice(b.ar, ^ast.Formal_Parameter, 1)
+	in_param_items, err_ip := arena.alloc_slice(b.ar, ast.Formal_Parameter, 1)
 	assert(err_ip == nil)
 	ip0_start := b.cursor
 	ip0_bi := builder_binding_ident(b, "x")
 	ip0 := builder_alloc(b, ast.Formal_Parameter, .Formal_Parameter)
 	ip0.pattern = ip0_bi
 	ip0.span = sp.from_bounds(ip0_start, b.cursor)
-	in_param_items[0] = ip0
+	in_param_items[0] = ip0^
 	in_params.items = in_param_items
 	in_params.span = sp.from_bounds(in_params_start, b.cursor)
 	in_fn.params = in_params

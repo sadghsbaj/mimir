@@ -586,17 +586,24 @@ _visit_property_key :: proc(k: ^Property_Key, v: ^Visitor, tv: ^Traverse_Visitor
 	if k == nil || ctx.stopped {
 		return
 	}
-	switch &x in k^ {
-	case ^Ident_Name:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+	if id, is_id := k^.(^Ident_Name); is_id {
+		if id != nil {
+			_visit_node(id, v, tv, ctx)
 		}
-	case ^Private_Ident:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+		return
+	}
+	if priv, is_priv := k^.(^Private_Ident); is_priv {
+		if priv != nil {
+			_visit_node(priv, v, tv, ctx)
 		}
-	case Expr:
-		_visit_expr(&x, v, tv, ctx)
+		return
+	}
+	if expr, ok := property_key_as_expr(k^); ok {
+		slot := expr
+		_visit_expr(&slot, v, tv, ctx)
+		if tv != nil {
+			k^ = expr_to_property_key(slot)
+		}
 	}
 }
 
@@ -793,17 +800,20 @@ _visit_ts_tuple_elem :: proc(e: Ts_Tuple_Elem, v: ^Visitor, tv: ^Traverse_Visito
 	if ctx.stopped {
 		return
 	}
-	switch x in e {
-	case ^Ts_Optional_Type:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+	if opt, is_opt := e.(^Ts_Optional_Type); is_opt {
+		if opt != nil {
+			_visit_node(opt, v, tv, ctx)
 		}
-	case ^Ts_Rest_Type:
-		if x != nil {
-			_visit_node(x, v, tv, ctx)
+		return
+	}
+	if rest, is_rest := e.(^Ts_Rest_Type); is_rest {
+		if rest != nil {
+			_visit_node(rest, v, tv, ctx)
 		}
-	case Ts_Type:
-		_visit_node(ts_type_to_node(x), v, tv, ctx)
+		return
+	}
+	if t, ok := ts_tuple_elem_as_type(e); ok {
+		_visit_node(ts_type_to_node(t), v, tv, ctx)
 	}
 }
 
@@ -1398,8 +1408,8 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			if ctx.stopped {
 				return
 			}
-			if i < len(n.quasis) && n.quasis[i] != nil {
-				_visit_node(n.quasis[i], v, tv, ctx)
+			if i < len(n.quasis) {
+				_visit_node(&n.quasis[i], v, tv, ctx)
 			}
 			if ctx.stopped {
 				return
@@ -1593,27 +1603,22 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 		_visit_stmts(&n.body, v, tv, ctx)
 	case ^Variable_Declaration:
 		when C == _Offset_Ctx {
-			for d in n.declarations {
-				if d == nil {
-					continue
-				}
+			for &d in n.declarations {
 				if sp.is_valid(d.span) {
 					if d.span.start > ctx.offset {
 						break
 					}
 					if _span_matches_offset(d.span, ctx.offset, ctx.match_mode) {
-						_enter_matched_offset_node(d, ctx)
+						_enter_matched_offset_node(&d, ctx)
 					}
 				}
 			}
 		} else {
-			for d in n.declarations {
+			for &d in n.declarations {
 				if ctx.stopped {
 					return
 				}
-				if d != nil {
-					_visit_node(d, v, tv, ctx)
-				}
+				_visit_node(&d, v, tv, ctx)
 			}
 		}
 	case ^Variable_Declarator:
@@ -1774,27 +1779,22 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 		}
 	case ^Formal_Parameters:
 		when C == _Offset_Ctx {
-			for p in n.items {
-				if p == nil {
-					continue
-				}
+			for &p in n.items {
 				if sp.is_valid(p.span) {
 					if p.span.start > ctx.offset {
 						break
 					}
 					if _span_matches_offset(p.span, ctx.offset, ctx.match_mode) {
-						_enter_matched_offset_node(p, ctx)
+						_enter_matched_offset_node(&p, ctx)
 					}
 				}
 			}
 		} else {
-			for p in n.items {
+			for &p in n.items {
 				if ctx.stopped {
 					return
 				}
-				if p != nil {
-					_visit_node(p, v, tv, ctx)
-				}
+				_visit_node(&p, v, tv, ctx)
 			}
 		}
 		if n.rest != nil {
@@ -2211,13 +2211,11 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
 		}
 	case ^Ts_Type_Parameter_Declaration:
-		for p in n.params {
+		for &p in n.params {
 			if ctx.stopped {
 				return
 			}
-			if p != nil {
-				_visit_node(p, v, tv, ctx)
-			}
+			_visit_node(&p, v, tv, ctx)
 		}
 	case ^Ts_Type_Parameter:
 		if n.name != nil {
@@ -2352,8 +2350,8 @@ _walk_children :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: 
 			if ctx.stopped {
 				return
 			}
-			if i < len(n.quasis) && n.quasis[i] != nil {
-				_visit_node(n.quasis[i], v, tv, ctx)
+			if i < len(n.quasis) {
+				_visit_node(&n.quasis[i], v, tv, ctx)
 			}
 			if ctx.stopped {
 				return

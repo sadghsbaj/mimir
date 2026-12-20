@@ -1673,26 +1673,29 @@ parse_template_literal :: #force_no_inline proc(p: ^Parser, tagged: bool) -> ^as
 	start := cur_start(p)
 
 	if at(p, .No_Sub_Template) {
-		q := _make_template_element(p, p.cur_tok, true, tagged)
+		quasis := alloc_uninit_slice_1(p, ast.Template_Element)
+		_make_template_element_into(p, &quasis[0], p.cur_tok, true, tagged)
 		bump_any(p)
-		qs := [1]^ast.Template_Element{q}
 		return alloc_node(
 			p,
 			ast.Template_Literal{
-				span   = span_enclosing(end_span(p, start), q.span),
-				quasis = alloc_slice_from_buf(p, qs[:]),
+				span   = span_enclosing(end_span(p, start), quasis[0].span),
+				quasis = quasis,
 			},
 			.Template_Literal,
 		)
 	}
 
-	quasis: Small_Buf(^ast.Template_Element, 8) = ---
+	quasis: Small_Buf(ast.Template_Element, 8) = ---
 	small_buf_init(&quasis)
 	exprs: Small_Buf(ast.Expr, 8) = ---
 	small_buf_init(&exprs)
 
-	head_q := _make_template_element(p, p.cur_tok, false, tagged)
-	small_buf_push(&quasis, head_q, p.a)
+	if head_slot := small_buf_push_slot(&quasis, p.a); head_slot != nil {
+		_make_template_element_into(p, head_slot, p.cur_tok, false, tagged)
+	} else {
+		handle_oom(p)
+	}
 	bump_any(p) // consume Template_Head
 
 	prev_ctx := ctx_with(p, {.In}, {.Decorator})
@@ -1704,42 +1707,40 @@ parse_template_literal :: #force_no_inline proc(p: ^Parser, tagged: bool) -> ^as
 
 		if !at(p, .R_Curly) {
 			_ = expect(p, .R_Curly)
-			tail_q := alloc_node(
-				p,
-				ast.Template_Element{
-					span  = sp.empty_at(p.prev_token_end),
-					flags = {.Tail},
-				},
-				.Template_Element,
-			)
-			small_buf_push(&quasis, tail_q, p.a)
+			if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
+				init_template_element_slot(p, tail_slot, sp.empty_at(p.prev_token_end), {.Tail}, "", "")
+			} else {
+				handle_oom(p)
+			}
 			break
 		}
 
 		re_lex_template_substitution_tail(p)
 		if at(p, .Template_Tail) {
-			tail_q := _make_template_element(p, p.cur_tok, true, tagged)
-			small_buf_push(&quasis, tail_q, p.a)
+			if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
+				_make_template_element_into(p, tail_slot, p.cur_tok, true, tagged)
+			} else {
+				handle_oom(p)
+			}
 			bump_any(p)
 			break
 		}
 		if at(p, .Template_Middle) {
-			mid_q := _make_template_element(p, p.cur_tok, false, tagged)
-			small_buf_push(&quasis, mid_q, p.a)
+			if mid_slot := small_buf_push_slot(&quasis, p.a); mid_slot != nil {
+				_make_template_element_into(p, mid_slot, p.cur_tok, false, tagged)
+			} else {
+				handle_oom(p)
+			}
 			bump_any(p)
 			continue
 		}
 
 		// Unterminated template literal (lexer already reported DIAG_L_UNTERMINATED_TEMPLATE).
-		tail_q := alloc_node(
-			p,
-			ast.Template_Element{
-				span  = sp.empty_at(p.prev_token_end),
-				flags = {.Tail},
-			},
-			.Template_Element,
-		)
-		small_buf_push(&quasis, tail_q, p.a)
+		if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
+			init_template_element_slot(p, tail_slot, sp.empty_at(p.prev_token_end), {.Tail}, "", "")
+		} else {
+			handle_oom(p)
+		}
 		break
 	}
 
@@ -2534,13 +2535,14 @@ _parse_import_meta_or_expr :: #force_no_inline proc(p: ^Parser, start: u32) -> a
 	return make_invalid_expr(p, end_span(p, start), idx)
 }
 
-@(private = "file", require_results)
-_make_template_element :: proc(
+@(private = "file")
+_make_template_element_into :: proc(
 	p: ^Parser,
+	slot: ^ast.Template_Element,
 	tok: lexer.Token,
 	is_tail: bool,
 	tagged: bool,
-) -> ^ast.Template_Element {
+) {
 	q_start := tok.start + 1
 	end_trim: u32 = 1 if (tok.kind == .No_Sub_Template || tok.kind == .Template_Tail) else 2
 	q_end := tok.end - end_trim if tok.end >= tok.start + 1 + end_trim else q_start
@@ -2560,16 +2562,8 @@ _make_template_element :: proc(
 		if intrinsics.likely(q_start >= base && q_end >= q_start && uint(q_end - base) <= uint(len(p.lex.bytes))) {
 			#no_bounds_check raw_str = string(p.lex.bytes[q_start - base : q_end - base])
 		}
-		return alloc_node(
-			p,
-			ast.Template_Element{
-				span   = q_span,
-				flags  = flags,
-				raw    = raw_str,
-				cooked = str.JS_String(raw_str),
-			},
-			.Template_Element,
-		)
+		init_template_element_slot(p, slot, q_span, flags, raw_str, str.JS_String(raw_str))
+		return
 	}
 
 	raw_str, _, _ := lexer.token_template_raw(&p.lex, tok, p.alloc)
@@ -2590,15 +2584,13 @@ _make_template_element :: proc(
 		flags += {.Has_Lone_Surrogate}
 	}
 
-	return alloc_node(
+	init_template_element_slot(
 		p,
-		ast.Template_Element{
-			span   = q_span,
-			flags  = flags,
-			raw    = raw_str,
-			cooked = cooked.value if cooked.valid else str.JS_String(""),
-		},
-		.Template_Element,
+		slot,
+		q_span,
+		flags,
+		raw_str,
+		cooked.value if cooked.valid else str.JS_String(""),
 	)
 }
 

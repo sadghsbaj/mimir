@@ -191,33 +191,31 @@ parse_ts_type_parameters_after_l_angle :: proc(
 	^ast.Ts_Type_Parameter_Declaration,
 	bool,
 ) {
-	params: Small_Buf(^ast.Ts_Type_Parameter, 4) = ---
-	small_buf_init(&params)
+	param_slice: []ast.Ts_Type_Parameter
 	has_trailing_comma := false
 
-	for !at(p, .R_Angle) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
-		param := _parse_ts_type_parameter(p, allow_variance, allow_const)
-		small_buf_push(&params, param, p.a)
+	if !at(p, .R_Angle) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		first_slice := alloc_uninit_slice_1(p, ast.Ts_Type_Parameter)
+		_parse_ts_type_parameter_into(p, &first_slice[0], allow_variance, allow_const)
 		if eat(p, .Comma) {
 			if at(p, .R_Angle) {
 				has_trailing_comma = true
-				break
+				param_slice = first_slice
+			} else {
+				param_slice, has_trailing_comma = _parse_remaining_ts_type_parameters(p, &first_slice[0], allow_variance, allow_const)
 			}
 		} else {
-			break
+			param_slice = first_slice
 		}
 	}
 
 	_ = re_lex_ts_r_angle(p)
 	_ = expect_closing(p, .R_Angle, open_span)
 
-	param_slice := small_buf_finish(p, &params)
 	span := end_span(p, start)
 	if intrinsics.unlikely(has_any_error(p)) {
-		for pr in param_slice {
-			if pr != nil {
-				span = enclose_span(span, pr.span)
-			}
+		for &pr in param_slice {
+			span = enclose_span(span, pr.span)
 		}
 	}
 	if len(param_slice) == 0 {
@@ -233,6 +231,44 @@ parse_ts_type_parameters_after_l_angle :: proc(
 		span   = span,
 		params = param_slice,
 	}, .Ts_Type_Parameter_Declaration), has_trailing_comma
+}
+
+@(private = "file", require_results)
+_parse_remaining_ts_type_parameters :: #force_no_inline proc(
+	p: ^Parser,
+	first: ^ast.Ts_Type_Parameter,
+	allow_variance: bool,
+	allow_const: bool,
+) -> (
+	[]ast.Ts_Type_Parameter,
+	bool,
+) {
+	params: Small_Buf(ast.Ts_Type_Parameter, 4) = ---
+	small_buf_init(&params)
+	if first_slot := small_buf_push_slot(&params, p.a); first_slot != nil {
+		first_slot^ = first^
+	} else {
+		handle_oom(p)
+		return nil, false
+	}
+	has_trailing_comma := false
+	for !at(p, .R_Angle) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+		slot := small_buf_push_slot(&params, p.a)
+		if intrinsics.unlikely(slot == nil) {
+			handle_oom(p)
+			break
+		}
+		_parse_ts_type_parameter_into(p, slot, allow_variance, allow_const)
+		if eat(p, .Comma) {
+			if at(p, .R_Angle) {
+				has_trailing_comma = true
+				break
+			}
+		} else {
+			break
+		}
+	}
+	return small_buf_finish(p, &params), has_trailing_comma
 }
 
 // Parse `<T, ...>` type parameter declaration after `<` and the first type parameter identifier `T`
@@ -273,41 +309,24 @@ parse_ts_type_parameters_after_first_param :: proc(
 			first_param_span = enclose_span(first_param_span, ast.ts_type_span(default_ty))
 		}
 	}
-	first_param := alloc_node(p, ast.Ts_Type_Parameter{
-		span         = first_param_span,
-		name         = bi,
-		constraint   = constraint,
-		default_type = default_ty,
-	}, .Ts_Type_Parameter)
 
-	params: Small_Buf(^ast.Ts_Type_Parameter, 4) = ---
-	small_buf_init(&params)
-	small_buf_push(&params, first_param, p.a)
+	first_slice := alloc_uninit_slice_1(p, ast.Ts_Type_Parameter)
+	init_ts_type_parameter_slot(p, &first_slice[0], first_param_span, {}, bi, constraint, default_ty)
 
-	if eat(p, .Comma) {
-		for !at(p, .R_Angle) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
-			param := _parse_ts_type_parameter(p, false, true)
-			small_buf_push(&params, param, p.a)
-			if eat(p, .Comma) {
-				if at(p, .R_Angle) {
-					break
-				}
-			} else {
-				break
-			}
-		}
+	param_slice: []ast.Ts_Type_Parameter
+	if eat(p, .Comma) && !at(p, .R_Angle) {
+		param_slice, _ = _parse_remaining_ts_type_parameters(p, &first_slice[0], false, true)
+	} else {
+		param_slice = first_slice
 	}
 
 	_ = re_lex_ts_r_angle(p)
 	_ = expect_closing(p, .R_Angle, open_span)
 
-	param_slice := small_buf_finish(p, &params)
 	span := end_span(p, start)
 	if intrinsics.unlikely(has_any_error(p)) {
-		for pr in param_slice {
-			if pr != nil {
-				span = enclose_span(span, pr.span)
-			}
+		for &pr in param_slice {
+			span = enclose_span(span, pr.span)
 		}
 	}
 	return alloc_node(p, ast.Ts_Type_Parameter_Declaration{
@@ -324,15 +343,19 @@ parse_ts_type_parameter_list :: proc(
 	allow_variance: bool,
 	allow_const: bool,
 ) -> (
-	params: []^ast.Ts_Type_Parameter,
+	params: []ast.Ts_Type_Parameter,
 	has_trailing_comma: bool,
 ) {
-	buf: Small_Buf(^ast.Ts_Type_Parameter, 4) = ---
+	buf: Small_Buf(ast.Ts_Type_Parameter, 4) = ---
 	small_buf_init(&buf)
 
 	for !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
-		param := _parse_ts_type_parameter(p, allow_variance, allow_const)
-		small_buf_push(&buf, param, p.a)
+		slot := small_buf_push_slot(&buf, p.a)
+		if intrinsics.unlikely(slot == nil) {
+			handle_oom(p)
+			break
+		}
+		_parse_ts_type_parameter_into(p, slot, allow_variance, allow_const)
 		if eat(p, .Comma) {
 			if at(p, .Eof) || at(p, .Host_Stop) {
 				has_trailing_comma = true
@@ -917,12 +940,13 @@ _skip_parameter_start :: proc(p: ^Parser) -> bool {
 	return false
 }
 
-@(private = "file", require_results)
-_parse_ts_type_parameter :: proc(
+@(private = "file")
+_parse_ts_type_parameter_into :: proc(
 	p: ^Parser,
+	slot: ^ast.Ts_Type_Parameter,
 	allow_variance: bool,
 	allow_const: bool,
-) -> ^ast.Ts_Type_Parameter {
+) {
 	start := cur_start(p)
 	mods: Modifiers = ---
 	parse_modifiers_into(p, &mods, true, false)
@@ -966,13 +990,7 @@ _parse_ts_type_parameter :: proc(
 	if default_ty != nil {
 		span = enclose_span(span, ast.ts_type_span(default_ty))
 	}
-	return alloc_node(p, ast.Ts_Type_Parameter{
-		span         = span,
-		flags        = flags,
-		name         = name,
-		constraint   = constraint,
-		default_type = default_ty,
-	}, .Ts_Type_Parameter)
+	init_ts_type_parameter_slot(p, slot, span, flags, name, constraint, default_ty)
 }
 
 @(private = "file", require_results)
@@ -1455,13 +1473,16 @@ _parse_signed_literal_type :: proc(p: ^Parser) -> ast.Ts_Type {
 @(private = "file", require_results)
 _parse_template_literal_type :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
-	quasis: Small_Buf(^ast.Template_Element, 4) = ---
+	quasis: Small_Buf(ast.Template_Element, 4) = ---
 	small_buf_init(&quasis)
 	types: Small_Buf(ast.Ts_Type, 4) = ---
 	small_buf_init(&types)
 
-	head_q := _make_ts_template_element(p, p.cur_tok, false)
-	small_buf_push(&quasis, head_q, p.a)
+	if head_slot := small_buf_push_slot(&quasis, p.a); head_slot != nil {
+		_make_ts_template_element_into(p, head_slot, p.cur_tok, false)
+	} else {
+		handle_oom(p)
+	}
 	bump_any(p) // consume Template_Head
 
 	for !has_fatal_error(p) {
@@ -1470,33 +1491,39 @@ _parse_template_literal_type :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type
 
 		if !at(p, .R_Curly) {
 			_ = expect(p, .R_Curly)
-			tail_q := alloc_node(p, ast.Template_Element{
-				span  = sp.empty_at(p.prev_token_end),
-				flags = {.Tail},
-			}, .Template_Element)
-			small_buf_push(&quasis, tail_q, p.a)
+			if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
+				init_template_element_slot(p, tail_slot, sp.empty_at(p.prev_token_end), {.Tail}, "", "")
+			} else {
+				handle_oom(p)
+			}
 			break
 		}
 
 		re_lex_template_substitution_tail(p)
 		if at(p, .Template_Tail) {
-			tail_q := _make_ts_template_element(p, p.cur_tok, true)
-			small_buf_push(&quasis, tail_q, p.a)
+			if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
+				_make_ts_template_element_into(p, tail_slot, p.cur_tok, true)
+			} else {
+				handle_oom(p)
+			}
 			bump_any(p)
 			break
 		}
 		if at(p, .Template_Middle) {
-			mid_q := _make_ts_template_element(p, p.cur_tok, false)
-			small_buf_push(&quasis, mid_q, p.a)
+			if mid_slot := small_buf_push_slot(&quasis, p.a); mid_slot != nil {
+				_make_ts_template_element_into(p, mid_slot, p.cur_tok, false)
+			} else {
+				handle_oom(p)
+			}
 			bump_any(p)
 			continue
 		}
 
-		tail_q := alloc_node(p, ast.Template_Element{
-			span  = sp.empty_at(p.prev_token_end),
-			flags = {.Tail},
-		}, .Template_Element)
-		small_buf_push(&quasis, tail_q, p.a)
+		if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
+			init_template_element_slot(p, tail_slot, sp.empty_at(p.prev_token_end), {.Tail}, "", "")
+		} else {
+			handle_oom(p)
+		}
 		break
 	}
 
@@ -1504,10 +1531,8 @@ _parse_template_literal_type :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type
 	t_slice := small_buf_finish(p, &types)
 	span := end_span(p, start)
 	if intrinsics.unlikely(has_any_error(p)) {
-		for q in q_slice {
-			if q != nil {
-				span = enclose_span(span, q.span)
-			}
+		for &q in q_slice {
+			span = enclose_span(span, q.span)
 		}
 		for t in t_slice {
 			if t != nil {
@@ -1522,12 +1547,13 @@ _parse_template_literal_type :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type
 	}, .Ts_Template_Literal_Type)
 }
 
-@(private = "file", require_results)
-_make_ts_template_element :: proc(
+@(private = "file")
+_make_ts_template_element_into :: proc(
 	p: ^Parser,
+	slot: ^ast.Template_Element,
 	tok: lexer.Token,
 	is_tail: bool,
-) -> ^ast.Template_Element {
+) {
 	q_start := tok.start + 1
 	end_trim: u32 = 1 if (tok.kind == .No_Sub_Template || tok.kind == .Template_Tail) else 2
 	q_end := tok.end - end_trim if tok.end >= tok.start + 1 + end_trim else q_start
@@ -1547,12 +1573,8 @@ _make_ts_template_element :: proc(
 		if intrinsics.likely(q_start >= base && q_end >= q_start && uint(q_end - base) <= uint(len(p.lex.bytes))) {
 			#no_bounds_check raw_str = string(p.lex.bytes[q_start - base : q_end - base])
 		}
-		return alloc_node(p, ast.Template_Element{
-			span   = q_span,
-			flags  = flags,
-			raw    = raw_str,
-			cooked = str.JS_String(raw_str),
-		}, .Template_Element)
+		init_template_element_slot(p, slot, q_span, flags, raw_str, str.JS_String(raw_str))
+		return
 	}
 
 	raw_str, _, _ := lexer.token_template_raw(&p.lex, tok, p.alloc)
@@ -1564,12 +1586,14 @@ _make_ts_template_element :: proc(
 	if cooked.has_lone_surrogate {
 		flags += {.Has_Lone_Surrogate}
 	}
-	return alloc_node(p, ast.Template_Element{
-		span   = q_span,
-		flags  = flags,
-		raw    = raw_str,
-		cooked = cooked.value if cooked.valid else str.JS_String(""),
-	}, .Template_Element)
+	init_template_element_slot(
+		p,
+		slot,
+		q_span,
+		flags,
+		raw_str,
+		cooked.value if cooked.valid else str.JS_String(""),
+	)
 }
 
 @(private = "file", require_results)
@@ -1772,9 +1796,9 @@ _parse_ts_import_type_attributes :: proc(p: ^Parser) -> ^ast.Object_Expr {
 			bump_any(p)
 			_ = parse_assignment_expression_or_higher(p)
 			_ = expect(p, .R_Brack)
-			key = ast.Expr(alloc_node(p, ast.String_Literal{span = br_span}, .String_Literal))
+			key = alloc_node(p, ast.String_Literal{span = br_span}, .String_Literal)
 		} else if at(p, .Str) {
-			key = ast.Expr(parse_string_literal(p))
+			key = parse_string_literal(p)
 		} else if lexer.kind_is_identifier_name(cur_kind(p)) {
 			key = parse_identifier_name(p)
 		} else {
@@ -1977,14 +2001,14 @@ _parse_tuple_type :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
 		elem := _parse_tuple_element(p)
 		is_opt_or_rest := false
 		is_opt := false
-		switch v in elem {
+		#partial switch v in elem {
 		case ^ast.Ts_Optional_Type:
 			is_opt_or_rest = true
 			is_opt = true
 		case ^ast.Ts_Rest_Type:
 			is_opt_or_rest = true
-		case ast.Ts_Type:
-			if named, ok := v.(^ast.Ts_Named_Tuple_Member); ok && named != nil && named.optional {
+		case ^ast.Ts_Named_Tuple_Member:
+			if v != nil && v.optional {
 				is_opt_or_rest = true
 				is_opt = true
 			}
@@ -2087,7 +2111,7 @@ _parse_tuple_element :: proc(p: ^Parser) -> ast.Ts_Tuple_Elem {
 				type_annotation = named,
 			}, .Ts_Rest_Type)
 		}
-		return ast.Ts_Type(named)
+		return named
 	}
 
 	ty := parse_ts_type(p)
@@ -2108,7 +2132,7 @@ _convert_type_to_tuple_element :: proc(p: ^Parser, ty: ast.Ts_Type) -> ast.Ts_Tu
 			type_annotation = jn.type_annotation,
 		}, .Ts_Optional_Type)
 	}
-	return ty
+	return ast.ts_type_to_tuple_elem(ty)
 }
 
 @(private = "file", require_results)
@@ -2569,7 +2593,7 @@ _parse_getter_setter_signature_member :: proc(
 		}
 		if len(params.items) != 1 {
 			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, params.span, "setter_must_have_one_param")
-		} else if params.items[0] != nil && (.Optional in params.items[0].flags) {
+		} else if .Optional in params.items[0].flags {
 			_ = error_at(p, diag.DIAG_P_INVALID_GETTER_SETTER, params.items[0].span, "setter_optional_param_forbidden")
 		}
 	}

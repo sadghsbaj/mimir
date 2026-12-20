@@ -800,15 +800,14 @@ test_semantic_partial_ast_safety :: proc(t: ^testing.T) {
 	inv_stmt, _ := arena.alloc_clone(&a, ast.Invalid_Stmt{id = syntax.Node_Id(2)})
 	inv_bind, _ := arena.alloc_clone(&a, ast.Invalid_Binding{id = syntax.Node_Id(3)})
 	inv_type, _ := arena.alloc_clone(&a, ast.Invalid_Ts_Type{id = syntax.Node_Id(4)})
-	declarator, _ := arena.alloc_clone(&a, ast.Variable_Declarator{
+	decls, _ := arena.alloc_slice(&a, ast.Variable_Declarator, 1)
+	decls[0] = ast.Variable_Declarator{
 		id              = syntax.Node_Id(5),
 		kind            = .Const,
 		binding         = inv_bind,
 		type_annotation = inv_type,
 		init            = inv_expr,
-	})
-	decls, _ := arena.alloc_slice(&a, ^ast.Variable_Declarator, 1)
-	decls[0] = declarator
+	}
 	var_decl, _ := arena.alloc_clone(&a, ast.Variable_Declaration{
 		id           = syntax.Node_Id(6),
 		kind         = .Const,

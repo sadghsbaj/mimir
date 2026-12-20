@@ -526,12 +526,8 @@ test_ts_modifiers_before_literal_property_names :: proc(t: ^testing.T) {
 			testing.expect(t, s0_ok, "member 0 must be Ts_Property_Signature")
 			if s0_ok {
 				testing.expect(t, sig0.readonly, "member 0 must be readonly")
-				key_expr, ke_ok := sig0.key.(ast.Expr)
-				testing.expect(t, ke_ok, "member 0 key must be Expr")
-				if ke_ok {
-					_, is_str := key_expr.(^ast.String_Literal)
-					testing.expect(t, is_str, "member 0 key must be String_Literal")
-				}
+				_, is_str := sig0.key.(^ast.String_Literal)
+				testing.expect(t, is_str, "member 0 key must be String_Literal")
 			}
 
 			sig1, s1_ok := iface.body.body[1].(^ast.Ts_Property_Signature)

@@ -1268,14 +1268,12 @@ _analyze_document_runes :: proc(
 				}
 			case ^Snippet_Block:
 				if n != nil && n.params != nil {
-					for param in n.params.items {
-						if param != nil {
-							if param.pattern != nil {
-								_collect_runes_in_binding_pattern(param.pattern, tc.alloc, tc.c)
-							}
-							if param.initializer != nil {
-								_collect_runes_in_expr(param.initializer, tc.alloc, tc.c)
-							}
+					for &param in n.params.items {
+						if param.pattern != nil {
+							_collect_runes_in_binding_pattern(param.pattern, tc.alloc, tc.c)
+						}
+						if param.initializer != nil {
+							_collect_runes_in_expr(param.initializer, tc.alloc, tc.c)
 						}
 					}
 					if n.params.rest != nil && n.params.rest.rest != nil {

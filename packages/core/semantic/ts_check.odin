@@ -80,8 +80,8 @@ _check_ts_for_statement_left :: proc(b: ^Semantic_Builder, left: ast.For_Left, i
 	if !is_decl || decl == nil {
 		return
 	}
-	for declarator in decl.declarations {
-		if declarator != nil && declarator.type_annotation != nil {
+	for &declarator in decl.declarations {
+		if declarator.type_annotation != nil {
 			_emit_error(
 				b,
 				diag.DIAG_T_FOR_LEFT_TYPE_ANNOTATION,
@@ -120,54 +120,45 @@ _class_elem_is_abstract :: proc "contextless" (elem: ast.Class_Element) -> (is_a
 @(private = "file", require_results)
 _method_static_name :: proc "contextless" (key: ast.Property_Key, computed: bool) -> (str.JS_String, bool) {
 	if !computed {
-		switch k in key {
+		#partial switch k in key {
 		case ^ast.Ident_Name:
 			if k == nil {
 				return "", false
 			}
 			return str.JS_String(k.name), true
-		case ^ast.Private_Ident:
-			return "", false
-		case ast.Expr:
-			#partial switch e in k {
-			case ^ast.String_Literal:
-				if e == nil {
-					return "", false
-				}
-				return e.value, true
-			case ^ast.Numeric_Literal:
-				if e == nil || len(e.raw) == 0 {
-					return "", false
-				}
-				return str.JS_String(e.raw), true
-			case ^ast.BigInt_Literal:
-				if e == nil {
-					return "", false
-				}
-				if len(e.value) > 0 {
-					return str.JS_String(e.value), true
-				}
-				if len(e.raw) > 0 {
-					return str.JS_String(e.raw), true
-				}
+		case ^ast.String_Literal:
+			if k == nil {
+				return "", false
+			}
+			return k.value, true
+		case ^ast.Numeric_Literal:
+			if k == nil || len(k.raw) == 0 {
+				return "", false
+			}
+			return str.JS_String(k.raw), true
+		case ^ast.BigInt_Literal:
+			if k == nil {
+				return "", false
+			}
+			if len(k.value) > 0 {
+				return str.JS_String(k.value), true
+			}
+			if len(k.raw) > 0 {
+				return str.JS_String(k.raw), true
 			}
 		}
 		return "", false
 	}
 
-	expr, is_expr := key.(ast.Expr)
-	if !is_expr {
-		return "", false
-	}
-	#partial switch e in expr {
+	#partial switch e in key {
 	case ^ast.String_Literal:
 		if e == nil {
 			return "", false
 		}
 		return e.value, true
 	case ^ast.Template_Literal:
-		if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 && e.quasis[0] != nil {
-			q := e.quasis[0]
+		if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 {
+			q := &e.quasis[0]
 			if !(.Cooked_Invalid in q.flags) {
 				return q.cooked, true
 			}
@@ -269,10 +260,7 @@ _check_ts_method_definition :: proc(b: ^Semantic_Builder, m: ^ast.Method_Definit
 	}
 
 	if m.kind == .Constructor && m.value.params != nil {
-		for param in m.value.params.items {
-			if param == nil {
-				continue
-			}
+		for &param in m.value.params.items {
 			has_modifier := param.accessibility != .None || (.Readonly in param.flags) || (.Override in param.flags)
 			if has_modifier {
 				_emit_error(
@@ -629,8 +617,8 @@ _check_ts_enum_declaration :: proc(b: ^Semantic_Builder, decl: ^ast.Ts_Enum_Decl
 				name_span = n.span
 			}
 		case ^ast.Template_Literal:
-			if n != nil && len(n.expressions) == 0 && len(n.quasis) == 1 && n.quasis[0] != nil {
-				q := n.quasis[0]
+			if n != nil && len(n.expressions) == 0 && len(n.quasis) == 1 {
+				q := &n.quasis[0]
 				if !(.Cooked_Invalid in q.flags) && (.Has_Lone_Surrogate in q.flags) {
 					js_name = q.cooked
 					has_lone = true

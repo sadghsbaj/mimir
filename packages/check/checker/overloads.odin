@@ -437,8 +437,8 @@ _is_context_sensitive_expr :: proc "contextless" (expr: ast.Expr) -> bool {
 		return e != nil && _is_context_sensitive_expr(e.expression)
 	case ^ast.Arrow_Function_Expr:
 		if e != nil && e.params != nil {
-			for p in e.params.items {
-				if p != nil && p.type_annotation == nil {
+			for &p in e.params.items {
+				if p.type_annotation == nil {
 					return true
 				}
 			}
@@ -446,8 +446,8 @@ _is_context_sensitive_expr :: proc "contextless" (expr: ast.Expr) -> bool {
 		return e != nil && e.return_type == nil
 	case ^ast.Function_Node:
 		if e != nil && e.params != nil {
-			for p in e.params.items {
-				if p != nil && p.type_annotation == nil {
+			for &p in e.params.items {
+				if p.type_annotation == nil {
 					return true
 				}
 			}

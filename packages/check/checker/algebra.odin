@@ -1995,17 +1995,20 @@ _collect_infer_from_tuple_elem :: proc(
 	el: ast.Ts_Tuple_Elem,
 	out: ^[dynamic]ct.Type_Id,
 ) {
-	switch v in el {
-	case ^ast.Ts_Optional_Type:
+	if v, is_opt := el.(^ast.Ts_Optional_Type); is_opt {
 		if v != nil {
 			_collect_infer_params_from_ast(c, file_id, v.type_annotation, out)
 		}
-	case ^ast.Ts_Rest_Type:
+		return
+	}
+	if v, is_rest := el.(^ast.Ts_Rest_Type); is_rest {
 		if v != nil {
 			_collect_infer_params_from_ast(c, file_id, v.type_annotation, out)
 		}
-	case ast.Ts_Type:
-		_collect_infer_params_from_ast(c, file_id, v, out)
+		return
+	}
+	if ty, ok := ast.ts_tuple_elem_as_type(el); ok {
+		_collect_infer_params_from_ast(c, file_id, ty, out)
 	}
 }
 
@@ -2019,8 +2022,8 @@ _collect_infer_from_formal_params :: proc(
 	if fp == nil {
 		return
 	}
-	for p in fp.items {
-		if p != nil && p.type_annotation != nil {
+	for &p in fp.items {
+		if p.type_annotation != nil {
 			_collect_infer_params_from_ast(c, file_id, p.type_annotation, out)
 		}
 	}

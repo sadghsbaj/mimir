@@ -930,7 +930,7 @@ _class_key_static_name :: proc "contextless" (
 	if computed {
 		return "", false, false
 	}
-	switch k in key {
+	#partial switch k in key {
 	case ^ast.Ident_Name:
 		if k != nil {
 			return k.name, false, true
@@ -939,9 +939,9 @@ _class_key_static_name :: proc "contextless" (
 		if k != nil {
 			return k.name, true, true
 		}
-	case ast.Expr:
-		if sl, is_str := k.(^ast.String_Literal); is_str && sl != nil {
-			return string(sl.value), false, true
+	case ^ast.String_Literal:
+		if k != nil {
+			return string(k.value), false, true
 		}
 	}
 	return "", false, false

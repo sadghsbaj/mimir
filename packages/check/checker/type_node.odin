@@ -292,17 +292,20 @@ _type_from_literal_type :: proc(c: ^Checker, n: ^ast.Ts_Literal_Type) -> ct.Type
 
 @(private = "file", require_results)
 _type_from_tuple_elem_raw :: proc(c: ^Checker, file_id: binder.File_Id, el: ast.Ts_Tuple_Elem) -> ct.Type_Id {
-	switch v in el {
-	case ^ast.Ts_Optional_Type:
+	if v, is_opt := el.(^ast.Ts_Optional_Type); is_opt {
 		if v != nil {
 			return get_type_from_type_node(c, file_id, v.type_annotation)
 		}
-	case ^ast.Ts_Rest_Type:
+		return ct.TYPE_ERROR
+	}
+	if v, is_rest := el.(^ast.Ts_Rest_Type); is_rest {
 		if v != nil {
 			return get_type_from_type_node(c, file_id, v.type_annotation)
 		}
-	case ast.Ts_Type:
-		return get_type_from_type_node(c, file_id, v)
+		return ct.TYPE_ERROR
+	}
+	if ty, ok := ast.ts_tuple_elem_as_type(el); ok {
+		return get_type_from_type_node(c, file_id, ty)
 	}
 	return ct.TYPE_ERROR
 }
@@ -343,13 +346,12 @@ _type_from_tuple_type :: proc(
 		flags := ct.Tuple_Elem_Flags{.Required}
 		et: ct.Type_Id = ct.TYPE_ERROR
 
-		switch el in raw_el {
-		case ^ast.Ts_Optional_Type:
+		if el, is_opt := raw_el.(^ast.Ts_Optional_Type); is_opt {
 			flags = {.Optional}
 			if el != nil {
 				et = get_type_from_type_node(c, file_id, el.type_annotation)
 			}
-		case ^ast.Ts_Rest_Type:
+		} else if el, is_rest := raw_el.(^ast.Ts_Rest_Type); is_rest {
 			if el != nil {
 				inner := get_type_from_type_node(c, file_id, el.type_annotation)
 				if arr_el, _, is_arr := get_array_element_type(c, inner); is_arr {
@@ -360,38 +362,35 @@ _type_from_tuple_type :: proc(
 					et = inner
 				}
 			}
-		case ast.Ts_Type:
-			if named, is_named := el.(^ast.Ts_Named_Tuple_Member); is_named && named != nil {
-				if named.label != nil {
-					elem_names[i] = intern_str(c, named.label.name)
-					has_names = true
-				}
-				switch sub in named.element_type {
-				case ^ast.Ts_Rest_Type:
-					if sub != nil {
-						inner := get_type_from_type_node(c, file_id, sub.type_annotation)
-						if arr_el, _, is_arr := get_array_element_type(c, inner); is_arr {
-							flags = {.Rest}
-							et = arr_el
-						} else {
-							flags = {.Variadic}
-							et = inner
-						}
-					}
-				case ^ast.Ts_Optional_Type:
-					flags = {.Optional}
-					if sub != nil {
-						et = get_type_from_type_node(c, file_id, sub.type_annotation)
-					}
-				case ast.Ts_Type:
-					if named.optional {
-						flags = {.Optional}
-					}
-					et = get_type_from_type_node(c, file_id, sub)
-				}
-			} else {
-				et = get_type_from_type_node(c, file_id, el)
+		} else if named, is_named := raw_el.(^ast.Ts_Named_Tuple_Member); is_named && named != nil {
+			if named.label != nil {
+				elem_names[i] = intern_str(c, named.label.name)
+				has_names = true
 			}
+			if sub, is_sub_rest := named.element_type.(^ast.Ts_Rest_Type); is_sub_rest {
+				if sub != nil {
+					inner := get_type_from_type_node(c, file_id, sub.type_annotation)
+					if arr_el, _, is_arr := get_array_element_type(c, inner); is_arr {
+						flags = {.Rest}
+						et = arr_el
+					} else {
+						flags = {.Variadic}
+						et = inner
+					}
+				}
+			} else if sub, is_sub_opt := named.element_type.(^ast.Ts_Optional_Type); is_sub_opt {
+				flags = {.Optional}
+				if sub != nil {
+					et = get_type_from_type_node(c, file_id, sub.type_annotation)
+				}
+			} else if sub_ty, sub_ok := ast.ts_tuple_elem_as_type(named.element_type); sub_ok {
+				if named.optional {
+					flags = {.Optional}
+				}
+				et = get_type_from_type_node(c, file_id, sub_ty)
+			}
+		} else if ty, ty_ok := ast.ts_tuple_elem_as_type(raw_el); ty_ok {
+			et = get_type_from_type_node(c, file_id, ty)
 		}
 
 		elem_types[i] = et
@@ -499,7 +498,7 @@ _populate_ts_signatures :: proc(
 			}
 			if s.kind == .Set {
 				write_t := ct.TYPE_ANY
-				if s.params != nil && len(s.params.items) > 0 && s.params.items[0] != nil {
+				if s.params != nil && len(s.params.items) > 0 {
 					if pt := get_type_from_type_annotation(c, file_id, s.params.items[0].type_annotation); pt != ct.TYPE_NONE {
 						write_t = pt
 					}
@@ -720,10 +719,7 @@ _build_signature_from_parts :: proc(
 	has_rest := false
 
 	if formal_params != nil {
-		for p in formal_params.items {
-			if p == nil {
-				continue
-			}
+		for &p in formal_params.items {
 			is_opt := (.Optional in p.flags) || (p.initializer != nil)
 			if !is_opt {
 				min_args += 1
@@ -1378,8 +1374,8 @@ _type_from_template_literal_type :: proc(
 	}
 	texts, _ := make([]string, len(n.quasis), c.heap_alloc)
 	defer delete(texts, c.heap_alloc)
-	for q, i in n.quasis {
-		texts[i] = string(q.cooked) if q != nil else ""
+	for &q, i in n.quasis {
+		texts[i] = string(q.cooked)
 	}
 	types, _ := make([]ct.Type_Id, len(n.types), c.heap_alloc)
 	defer delete(types, c.heap_alloc)
@@ -1585,19 +1581,15 @@ _resolve_type_param_list :: proc(
 		return nil
 	}
 	// First pass: register all type parameter shells so forward/mutual references (`<T, U extends T>`) resolve!
-	for tp, i in decl.params {
-		if tp == nil {
-			out[i] = ct.TYPE_ERROR
-			continue
-		}
-		out[i] = _get_or_make_type_param_shell(c, file_id, tp)
+	for &tp, i in decl.params {
+		out[i] = _get_or_make_type_param_shell(c, file_id, &tp)
 	}
 	// Second pass: resolve constraints & defaults.
-	for tp, i in decl.params {
-		if tp == nil || out[i] == ct.TYPE_ERROR {
+	for &tp, i in decl.params {
+		if out[i] == ct.TYPE_ERROR {
 			continue
 		}
-		_resolve_type_param_bounds(c, file_id, tp, out[i])
+		_resolve_type_param_bounds(c, file_id, &tp, out[i])
 	}
 	return out
 }
@@ -2222,12 +2214,13 @@ _property_key_atom :: proc(
 	key: ast.Property_Key,
 	computed: bool,
 ) -> (str.Atom, bool) {
-	switch k in key {
-	case ^ast.Ident_Name:
+	if k, is_id := key.(^ast.Ident_Name); is_id {
 		if k != nil {
 			return intern_str(c, k.name), true
 		}
-	case ^ast.Private_Ident:
+		return str.ATOM_NONE, false
+	}
+	if k, is_priv := key.(^ast.Private_Ident); is_priv {
 		if k != nil {
 			b, err := strings.builder_make(0, len(k.name) + 1, arena.allocator(&c.arena))
 			if err == nil {
@@ -2237,9 +2230,11 @@ _property_key_atom :: proc(
 			}
 			return intern_str(c, k.name), true
 		}
-	case ast.Expr:
+		return str.ATOM_NONE, false
+	}
+	if expr, ok := ast.property_key_as_expr(key); ok {
 		if !computed {
-			#partial switch e in k {
+			#partial switch e in expr {
 			case ^ast.String_Literal:
 				if e != nil {
 					return intern_str(c, string(e.value)), true
@@ -2255,7 +2250,7 @@ _property_key_atom :: proc(
 			}
 		} else {
 			// Evaluate computed key if it is a string/number literal type.
-			kt := check_expr(c, file_id, k)
+			kt := check_expr(c, file_id, expr)
 			if lit := ct.store_literal(&c.store, kt); lit != nil {
 				if lit.kind == .String {
 					return lit.str_atom, true

@@ -400,10 +400,14 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
-	items: Small_Buf(^ast.Formal_Parameter, 4) = ---
+	items: Small_Buf(ast.Formal_Parameter, 4) = ---
 	small_buf_init(&items)
 	if pre_parsed_first != nil {
-		small_buf_push(&items, pre_parsed_first, p.a)
+		if first_slot := small_buf_push_slot(&items, p.a); first_slot != nil {
+			first_slot^ = pre_parsed_first^
+		} else {
+			handle_oom(p)
+		}
 	}
 	rest: ^ast.Formal_Parameter_Rest = nil
 	ts := is_ts(p)
@@ -617,20 +621,21 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 		if init != nil {
 			param_span = span_enclosing(param_span, ast.expr_span(init))
 		}
-		param := alloc_node(
-			p,
-			ast.Formal_Parameter{
-				span            = param_span,
-				accessibility   = accessibility,
-				flags           = param_flags,
-				decorators      = param_decs,
-				pattern         = pat,
-				type_annotation = type_ann,
-				initializer     = init,
-			},
-			.Formal_Parameter,
-		)
-		small_buf_push(&items, param, p.a)
+		if slot := small_buf_push_slot(&items, p.a); slot != nil {
+			init_formal_parameter_slot(
+				p,
+				slot,
+				param_span,
+				accessibility,
+				param_flags,
+				param_decs,
+				pat,
+				type_ann,
+				init,
+			)
+		} else {
+			handle_oom(p)
+		}
 
 		if !eat(p, .Comma) {
 			break

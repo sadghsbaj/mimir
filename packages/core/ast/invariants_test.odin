@@ -18,10 +18,12 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		Expr,
 		Argument,
 		Array_Elem,
+		Property_Key,
 		Stmt,
 		Decl,
 		Module_Decl,
 		Ts_Type,
+		Ts_Tuple_Elem,
 		Binding_Pattern,
 		Assign_Target,
 		Simple_Assign_Target,
@@ -45,7 +47,7 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		Ts_Module_Ref,
 		Jsx_Member_Expression_Object,
 	}
-	testing.expect_value(t, len(primary_unions), 30)
+	testing.expect_value(t, len(primary_unions), 32)
 
 	// Build set of all Ast_Node variant typeids for subset closure checking.
 	root_ti := runtime.type_info_base(type_info_of(Ast_Node))
@@ -105,13 +107,15 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Verify flattened Expr / Argument / Array_Elem tag-prefix identity for O(1) transmutes.
+	// Verify flattened Expr / Argument / Array_Elem / Property_Key tag-prefix identity for O(1) transmutes.
 	expr_u := runtime.type_info_base(type_info_of(Expr)).variant.(^runtime.Type_Info_Union)
 	arg_u := runtime.type_info_base(type_info_of(Argument)).variant.(^runtime.Type_Info_Union)
 	arr_u := runtime.type_info_base(type_info_of(Array_Elem)).variant.(^runtime.Type_Info_Union)
+	pkey_u := runtime.type_info_base(type_info_of(Property_Key)).variant.(^runtime.Type_Info_Union)
 	testing.expect_value(t, len(expr_u.variants), int(EXPR_VARIANT_COUNT))
 	testing.expect_value(t, len(arg_u.variants), len(expr_u.variants) + 1)
 	testing.expect_value(t, len(arr_u.variants), len(expr_u.variants) + 2)
+	testing.expect_value(t, len(pkey_u.variants), len(expr_u.variants) + 2)
 	for i in 0 ..< len(expr_u.variants) {
 		testing.expectf(
 			t,
@@ -131,14 +135,43 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 			i,
 			expr_u.variants[i].id,
 		)
+		testing.expectf(
+			t,
+			pkey_u.variants[i].id == expr_u.variants[i].id,
+			"Property_Key variant %d (%v) must match Expr variant %d (%v)",
+			i,
+			pkey_u.variants[i].id,
+			i,
+			expr_u.variants[i].id,
+		)
 	}
 	testing.expect_value(t, arg_u.variants[len(expr_u.variants)].id, typeid_of(^Spread_Element))
 	testing.expect_value(t, arr_u.variants[len(expr_u.variants)].id, typeid_of(^Spread_Element))
 	testing.expect_value(t, arr_u.variants[len(expr_u.variants) + 1].id, typeid_of(^Elision))
+	testing.expect_value(t, pkey_u.variants[len(expr_u.variants)].id, typeid_of(^Ident_Name))
+	testing.expect_value(t, pkey_u.variants[len(expr_u.variants) + 1].id, typeid_of(^Private_Ident))
 
-	// Verify all 9 wrapper unions are 24B, align 8, nullable.
+	// Verify flattened Ts_Type / Ts_Tuple_Elem tag-prefix identity for O(1) transmutes.
+	tst_u := runtime.type_info_base(type_info_of(Ts_Type)).variant.(^runtime.Type_Info_Union)
+	tup_u := runtime.type_info_base(type_info_of(Ts_Tuple_Elem)).variant.(^runtime.Type_Info_Union)
+	testing.expect_value(t, len(tst_u.variants), int(TS_TYPE_VARIANT_COUNT))
+	testing.expect_value(t, len(tup_u.variants), len(tst_u.variants) + 2)
+	for i in 0 ..< len(tst_u.variants) {
+		testing.expectf(
+			t,
+			tup_u.variants[i].id == tst_u.variants[i].id,
+			"Ts_Tuple_Elem variant %d (%v) must match Ts_Type variant %d (%v)",
+			i,
+			tup_u.variants[i].id,
+			i,
+			tst_u.variants[i].id,
+		)
+	}
+	testing.expect_value(t, tup_u.variants[len(tst_u.variants)].id, typeid_of(^Ts_Optional_Type))
+	testing.expect_value(t, tup_u.variants[len(tst_u.variants) + 1].id, typeid_of(^Ts_Rest_Type))
+
+	// Verify all 7 wrapper unions are 24B, align 8, nullable.
 	wrapper_unions := [?]typeid{
-		Property_Key,
 		For_Init,
 		For_Left,
 		Export_Default_Decl_Kind,
@@ -146,9 +179,8 @@ test_primary_union_layout_and_subset_closure :: proc(t: ^testing.T) {
 		Array_Pattern_Elem,
 		Assign_Target_Maybe_Default,
 		Array_Assign_Target_Elem,
-		Ts_Tuple_Elem,
 	}
-	testing.expect_value(t, len(wrapper_unions), 9)
+	testing.expect_value(t, len(wrapper_unions), 7)
 
 	for tid in wrapper_unions {
 		ti := type_info_of(tid)
@@ -539,9 +571,23 @@ test_header_extraction_nil_and_wrapper_safety :: proc(t: ^testing.T) {
 	opt_type := Ts_Optional_Type{span = sp.from_bounds(7, 14)}
 	at_def := Assign_Target_With_Default{span = sp.from_bounds(3, 9)}
 
+	priv := Private_Ident{span = sp.from_bounds(4, 8), name = "bar"}
+	rest_type := Ts_Rest_Type{span = sp.from_bounds(15, 22)}
+
 	testing.expect_value(t, property_key_span(&iname), sp.from_bounds(1, 4))
-	testing.expect_value(t, property_key_span(Expr(&ident)), sp.from_bounds(3, 8))
+	testing.expect_value(t, property_key_span(&priv), sp.from_bounds(4, 8))
+	testing.expect_value(t, property_key_span(expr_to_property_key(&ident)), sp.from_bounds(3, 8))
 	testing.expect_value(t, property_key_span(nil), sp.SPAN_NONE)
+
+	// Flattened Property_Key conversions (nil, Ident_Name, Private_Ident, expr)
+	_, nil_pk_ok := property_key_as_expr(nil)
+	testing.expect(t, !nil_pk_ok, "nil Property_Key is not Expr")
+	_, id_pk_ok := property_key_as_expr(&iname)
+	testing.expect(t, !id_pk_ok, "Ident_Name Property_Key is not Expr")
+	_, priv_pk_ok := property_key_as_expr(&priv)
+	testing.expect(t, !priv_pk_ok, "Private_Ident Property_Key is not Expr")
+	rt_pk_expr, rt_pk_ok := property_key_as_expr(expr_to_property_key(&ident))
+	testing.expect(t, rt_pk_ok && expr_rawptr(rt_pk_expr) == rawptr(&ident), "Property_Key expr round-trip")
 
 	testing.expect_value(t, argument_span(&spread), sp.from_bounds(2, 7))
 	testing.expect_value(t, argument_span(expr_to_argument(&ident)), sp.from_bounds(3, 8))
@@ -611,7 +657,19 @@ test_header_extraction_nil_and_wrapper_safety :: proc(t: ^testing.T) {
 	testing.expect_value(t, array_assign_target_elem_span(Assign_Target(&ident)), sp.from_bounds(3, 8))
 
 	testing.expect_value(t, ts_tuple_elem_span(&opt_type), sp.from_bounds(7, 14))
-	testing.expect_value(t, ts_tuple_elem_span(Ts_Type(&num_kw)), sp.from_bounds(10, 16))
+	testing.expect_value(t, ts_tuple_elem_span(&rest_type), sp.from_bounds(15, 22))
+	testing.expect_value(t, ts_tuple_elem_span(ts_type_to_tuple_elem(&num_kw)), sp.from_bounds(10, 16))
+	testing.expect_value(t, ts_tuple_elem_span(nil), sp.SPAN_NONE)
+
+	// Flattened Ts_Tuple_Elem conversions (nil, Optional, Rest, Ts_Type)
+	_, nil_te_ok := ts_tuple_elem_as_type(nil)
+	testing.expect(t, !nil_te_ok, "nil Ts_Tuple_Elem is not Ts_Type")
+	_, opt_te_ok := ts_tuple_elem_as_type(&opt_type)
+	testing.expect(t, !opt_te_ok, "Ts_Optional_Type Ts_Tuple_Elem is not Ts_Type")
+	_, rest_te_ok := ts_tuple_elem_as_type(&rest_type)
+	testing.expect(t, !rest_te_ok, "Ts_Rest_Type Ts_Tuple_Elem is not Ts_Type")
+	rt_te_type, rt_te_ok := ts_tuple_elem_as_type(ts_type_to_tuple_elem(&num_kw))
+	testing.expect(t, rt_te_ok && ts_type_rawptr(rt_te_type) == rawptr(&num_kw), "Ts_Tuple_Elem Ts_Type round-trip")
 
 	// has_invalid_nodes
 	clean_prog := Program{present_kinds = {.Program, .Ident_Ref}}
@@ -628,13 +686,13 @@ test_header_extraction_nil_and_wrapper_safety :: proc(t: ^testing.T) {
 @(test)
 test_visitor_whole_file_skip_and_evaluation_order :: proc(t: ^testing.T) {
 	// Build `` `a${x}b${y}c` `` inside Program -> Expr_Stmt -> Template_Literal
-	q0 := Template_Element{span = sp.from_bounds(1, 2), raw = "a"}
+	quasis := [3]Template_Element{
+		{span = sp.from_bounds(1, 2), raw = "a"},
+		{span = sp.from_bounds(6, 7), raw = "b"},
+		{span = sp.from_bounds(11, 12), raw = "c", flags = {.Tail}},
+	}
 	x := Ident_Ref{span = sp.from_bounds(4, 5), name = "x"}
-	q1 := Template_Element{span = sp.from_bounds(6, 7), raw = "b"}
 	y := Ident_Ref{span = sp.from_bounds(9, 10), name = "y"}
-	q2 := Template_Element{span = sp.from_bounds(11, 12), raw = "c", flags = {.Tail}}
-
-	quasis := [3]^Template_Element{&q0, &q1, &q2}
 	exprs := [2]Expr{&x, &y}
 	tpl := Template_Literal{
 		span        = sp.from_bounds(0, 13),

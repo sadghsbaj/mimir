@@ -421,7 +421,7 @@ Template_Literal :: struct {
 	span:        sp.Span,
 	id:          syntax.Node_Id,
 	_pad:        u32,
-	quasis:      []^Template_Element,
+	quasis:      []Template_Element,
 	expressions: []Expr,
 }
 
@@ -438,7 +438,6 @@ Template_Element :: struct {
 	span:   sp.Span,
 	id:     syntax.Node_Id,
 	flags:  Template_Element_Flags,
-	_pad:   [3]u8,
 	raw:    string,
 	cooked: str.JS_String,
 }
@@ -700,7 +699,7 @@ Variable_Declaration :: struct {
 	kind:         Variable_Decl_Kind,
 	declare:      bool,
 	_pad:         u16,
-	declarations: []^Variable_Declarator,
+	declarations: []Variable_Declarator,
 }
 
 Variable_Declarator :: struct {
@@ -708,7 +707,6 @@ Variable_Declarator :: struct {
 	id:              syntax.Node_Id,
 	kind:            Variable_Decl_Kind,
 	definite:        bool,
-	_pad:            u16,
 	binding:         Binding_Pattern,
 	type_annotation: Ts_Type,
 	init:            Expr,
@@ -940,7 +938,7 @@ Formal_Parameters :: struct {
 	id:    syntax.Node_Id,
 	kind:  Formal_Param_Kind,
 	_pad:  [3]u8,
-	items: []^Formal_Parameter,
+	items: []Formal_Parameter,
 	rest:  ^Formal_Parameter_Rest,
 }
 
@@ -949,7 +947,6 @@ Formal_Parameter :: struct {
 	id:              syntax.Node_Id,
 	accessibility:   Ts_Accessibility,
 	flags:           Param_Flags,
-	_pad:            u16,
 	decorators:      []^Decorator,
 	pattern:         Binding_Pattern,
 	type_annotation: Ts_Type,
@@ -1678,15 +1675,62 @@ Array_Elem :: union {
 	^Elision,
 }
 
+// Object/class/property key union (48 variants: exact 46 `Expr` variants in identical order + `^Ident_Name`, `^Private_Ident`).
+// Kept 16B all-pointer so `expr_to_property_key` / `property_key_as_expr` are zero-cost O(1).
+Property_Key :: union {
+	^Invalid_Expr,
+	^Host_Expr,
+	^Boolean_Literal,
+	^Null_Literal,
+	^Numeric_Literal,
+	^BigInt_Literal,
+	^String_Literal,
+	^RegExp_Literal,
+	^Ident_Ref,
+	^This_Expr,
+	^Super_Expr,
+	^Array_Expr,
+	^Object_Expr,
+	^Function_Node,
+	^Arrow_Function_Expr,
+	^Class_Node,
+	^Template_Literal,
+	^Tagged_Template_Expr,
+	^Computed_Member_Expr,
+	^Static_Member_Expr,
+	^Private_Field_Expr,
+	^Call_Expr,
+	^New_Expr,
+	^Import_Meta,
+	^New_Target,
+	^Update_Expr,
+	^Unary_Expr,
+	^Binary_Expr,
+	^Private_In_Expr,
+	^Logical_Expr,
+	^Conditional_Expr,
+	^Assignment_Expr,
+	^Sequence_Expr,
+	^Await_Expr,
+	^Chain_Expr,
+	^Paren_Expr,
+	^Yield_Expr,
+	^Import_Expr,
+	^V8_Intrinsic_Expr,
+	^Ts_As_Expr,
+	^Ts_Satisfies_Expr,
+	^Ts_Type_Assertion,
+	^Ts_Non_Null_Expr,
+	^Ts_Instantiation_Expr,
+	^Jsx_Element,
+	^Jsx_Fragment,
+	^Ident_Name,
+	^Private_Ident,
+}
+
 // =============================================================================
 // Wrapper 24B Unions (JS)
 // =============================================================================
-
-Property_Key :: union {
-	^Ident_Name,
-	^Private_Ident,
-	Expr,
-}
 
 For_Init :: union {
 	^Variable_Declaration,

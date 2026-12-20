@@ -90,13 +90,13 @@ parse_property_key :: proc(p: ^Parser) -> (key: ast.Property_Key, computed: bool
 		expr := parse_assignment_expression_or_higher(p)
 		ctx_restore(p, prev_ctx)
 		_ = expect_closing(p, .R_Brack, open_span)
-		return expr, true
+		return ast.expr_to_property_key(expr), true
 	case .Str:
-		return ast.Expr(parse_string_literal(p)), false
+		return parse_string_literal(p), false
 	case .Decimal, .Float, .Binary, .Octal, .Hex, .Pos_Exp, .Neg_Exp:
-		return ast.Expr(parse_numeric_literal(p)), false
+		return parse_numeric_literal(p), false
 	case .Decimal_BigInt, .Binary_BigInt, .Octal_BigInt, .Hex_BigInt:
-		return ast.Expr(parse_bigint_literal(p)), false
+		return parse_bigint_literal(p), false
 	case .Private_Ident:
 		return parse_private_identifier(p), false
 	case:
@@ -115,7 +115,7 @@ parse_property_key :: proc(p: ^Parser) -> (key: ast.Property_Key, computed: bool
 				found    = token_display_name(p, p.cur_tok),
 			},
 		)
-		return make_invalid_expr(p, tok_span, idx), false
+		return ast.expr_to_property_key(make_invalid_expr(p, tok_span, idx)), false
 	}
 }
 

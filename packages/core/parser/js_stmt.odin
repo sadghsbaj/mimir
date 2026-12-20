@@ -738,8 +738,8 @@ _parse_for_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 			if len(decl.declarations) > 1 {
 				_ = error_at(p, diag.DIAG_P_INVALID_FOR_HEAD, decl.span, "for_of_multiple_declarators")
 			}
-			for d in decl.declarations {
-				if d != nil && d.init != nil {
+			for &d in decl.declarations {
+				if d.init != nil {
 					_ = error_at(p, diag.DIAG_P_INVALID_FOR_HEAD, ast.expr_span(d.init), "for_of_initializer")
 				}
 			}
@@ -929,8 +929,8 @@ _validate_for_c_style_decl :: proc(p: ^Parser, decl: ^ast.Variable_Declaration) 
 		return
 	}
 	needs_by_kind := decl.kind == .Const || decl.kind == .Using || decl.kind == .Await_Using
-	for d in decl.declarations {
-		if d == nil || d.init != nil {
+	for &d in decl.declarations {
+		if d.init != nil {
 			continue
 		}
 		is_destructuring := false

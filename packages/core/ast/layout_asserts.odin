@@ -13,15 +13,17 @@ package ast
 #assert(size_of(Node_Comment_Entry) == 32 && align_of(Node_Comment_Entry) == 8)
 #assert(size_of(Comment_Table) == 32 && align_of(Comment_Table) == 8)
 
-// --- All 30 Primary 16B All-Pointer Unions ---
+// --- All 32 Primary 16B All-Pointer Unions ---
 #assert(size_of(Ast_Node) == 16 && align_of(Ast_Node) == 8)
 #assert(size_of(Expr) == 16 && align_of(Expr) == 8)
 #assert(size_of(Argument) == 16 && align_of(Argument) == 8)
 #assert(size_of(Array_Elem) == 16 && align_of(Array_Elem) == 8)
+#assert(size_of(Property_Key) == 16 && align_of(Property_Key) == 8)
 #assert(size_of(Stmt) == 16 && align_of(Stmt) == 8)
 #assert(size_of(Decl) == 16 && align_of(Decl) == 8)
 #assert(size_of(Module_Decl) == 16 && align_of(Module_Decl) == 8)
 #assert(size_of(Ts_Type) == 16 && align_of(Ts_Type) == 8)
+#assert(size_of(Ts_Tuple_Elem) == 16 && align_of(Ts_Tuple_Elem) == 8)
 #assert(size_of(Binding_Pattern) == 16 && align_of(Binding_Pattern) == 8)
 #assert(size_of(Assign_Target) == 16 && align_of(Assign_Target) == 8)
 #assert(size_of(Simple_Assign_Target) == 16 && align_of(Simple_Assign_Target) == 8)
@@ -45,8 +47,7 @@ package ast
 #assert(size_of(Ts_Module_Ref) == 16 && align_of(Ts_Module_Ref) == 8)
 #assert(size_of(Jsx_Member_Expression_Object) == 16 && align_of(Jsx_Member_Expression_Object) == 8)
 
-// --- All 9 Wrapper 24B Unions ---
-#assert(size_of(Property_Key) == 24 && align_of(Property_Key) == 8)
+// --- All 7 Wrapper 24B Unions ---
 #assert(size_of(For_Init) == 24 && align_of(For_Init) == 8)
 #assert(size_of(For_Left) == 24 && align_of(For_Left) == 8)
 #assert(size_of(Export_Default_Decl_Kind) == 24 && align_of(Export_Default_Decl_Kind) == 8)
@@ -54,7 +55,6 @@ package ast
 #assert(size_of(Array_Pattern_Elem) == 24 && align_of(Array_Pattern_Elem) == 8)
 #assert(size_of(Assign_Target_Maybe_Default) == 24 && align_of(Assign_Target_Maybe_Default) == 8)
 #assert(size_of(Array_Assign_Target_Elem) == 24 && align_of(Array_Assign_Target_Elem) == 8)
-#assert(size_of(Ts_Tuple_Elem) == 24 && align_of(Ts_Tuple_Elem) == 8)
 
 // --- Hot Concrete Node Size Budgets ---
 #assert(size_of(Ident_Ref) == 32)
@@ -74,8 +74,16 @@ package ast
 #assert(size_of(Static_Member_Expr) == 64 && align_of(Static_Member_Expr) == 8)
 #assert(size_of(Ts_Type_Reference) == 64 && align_of(Ts_Type_Reference) == 8)
 #assert(size_of(Call_Expr) <= 72)
-#assert(size_of(Property_Definition) == 88 && offset_of(Property_Definition, decorators) == 16)
-#assert(size_of(Accessor_Property) == 88 && offset_of(Accessor_Property, decorators) == 16)
+#assert(size_of(Object_Property) == 48 && align_of(Object_Property) == 8)
+#assert(size_of(Object_Method_Property) == 40 && align_of(Object_Method_Property) == 8)
+#assert(size_of(Property_Definition) == 80 && offset_of(Property_Definition, decorators) == 16)
+#assert(size_of(Accessor_Property) == 80 && offset_of(Accessor_Property, decorators) == 16)
+#assert(size_of(Ts_Property_Signature) == 48 && align_of(Ts_Property_Signature) == 8)
+#assert(size_of(Ts_Named_Tuple_Member) == 40 && align_of(Ts_Named_Tuple_Member) == 8)
+#assert(size_of(Variable_Declarator) == 64 && align_of(Variable_Declarator) == 8)
+#assert(size_of(Formal_Parameter) == 80 && align_of(Formal_Parameter) == 8)
+#assert(size_of(Template_Element) == 48 && align_of(Template_Element) == 8)
+#assert(size_of(Ts_Type_Parameter) == 56 && align_of(Ts_Type_Parameter) == 8)
 
 // --- Flat & Value-Inlined JSX Sub-Structs & Unions ---
 #assert(size_of(Jsx_Identifier) == 24 && align_of(Jsx_Identifier) == 8)

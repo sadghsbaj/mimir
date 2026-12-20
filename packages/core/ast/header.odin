@@ -272,9 +272,101 @@ jsx_member_expr_object_span :: #force_inline proc "contextless" (o: Jsx_Member_E
 }
 
 // 1-based union tag count of `Expr` variants (tags 1..=46), shared identically as the prefix
-// of `Argument` (tag 47 = ^Spread_Element) and `Array_Elem` (tag 47 = ^Spread_Element, 48 = ^Elision).
+// of `Argument` (tag 47 = ^Spread_Element), `Array_Elem` (tag 47 = ^Spread_Element, 48 = ^Elision),
+// and `Property_Key` (tag 47 = ^Ident_Name, 48 = ^Private_Ident).
 @(private = "package")
 EXPR_VARIANT_COUNT :: uintptr(46)
+
+// 1-based union tag count of `Ts_Type` variants (tags 1..=38), shared identically as the prefix
+// of `Ts_Tuple_Elem` (tag 39 = ^Ts_Optional_Type, 40 = ^Ts_Rest_Type).
+@(private = "package")
+TS_TYPE_VARIANT_COUNT :: uintptr(38)
+
+@(require_results)
+property_key_span :: #force_inline proc "contextless" (k: Property_Key) -> sp.Span {
+	when MIMIR_SAFE_AST_HEADER {
+		if id, ok := k.(^Ident_Name); ok {
+			return id.span if id != nil else sp.SPAN_NONE
+		}
+		if priv, ok := k.(^Private_Ident); ok {
+			return priv.span if priv != nil else sp.SPAN_NONE
+		}
+		if e, ok := property_key_as_expr(k); ok {
+			return expr_span(e)
+		}
+		return sp.SPAN_NONE
+	} else {
+		return _header_span(_primary_header(k))
+	}
+}
+
+@(require_results)
+ts_tuple_elem_span :: #force_inline proc "contextless" (e: Ts_Tuple_Elem) -> sp.Span {
+	when MIMIR_SAFE_AST_HEADER {
+		if opt, ok := e.(^Ts_Optional_Type); ok {
+			return opt.span if opt != nil else sp.SPAN_NONE
+		}
+		if rest, ok := e.(^Ts_Rest_Type); ok {
+			return rest.span if rest != nil else sp.SPAN_NONE
+		}
+		if t, ok := ts_tuple_elem_as_type(e); ok {
+			return ts_type_span(t)
+		}
+		return sp.SPAN_NONE
+	} else {
+		return _header_span(_primary_header(e))
+	}
+}
+
+// Zero-cost O(1) conversion from `Expr` to flattened 16B `Property_Key`.
+@(require_results)
+expr_to_property_key :: #force_inline proc "contextless" (e: Expr) -> Property_Key {
+	when MIMIR_SAFE_AST_HEADER {
+		return _expr_to_property_key_safe(e)
+	} else {
+		return transmute(Property_Key)e
+	}
+}
+
+// Zero-cost O(1) narrowing from flattened 16B `Property_Key` to `Expr`.
+// Returns `(nil, false)` for `nil`, `^Ident_Name`, or `^Private_Ident`.
+@(require_results)
+property_key_as_expr :: #force_inline proc "contextless" (k: Property_Key) -> (Expr, bool) {
+	when MIMIR_SAFE_AST_HEADER {
+		return _property_key_as_expr_safe(k)
+	} else {
+		raw := transmute(Raw_Ptr_Union)k
+		if raw._tag == 0 || raw._tag > EXPR_VARIANT_COUNT {
+			return nil, false
+		}
+		return transmute(Expr)k, true
+	}
+}
+
+// Zero-cost O(1) conversion from `Ts_Type` to flattened 16B `Ts_Tuple_Elem`.
+@(require_results)
+ts_type_to_tuple_elem :: #force_inline proc "contextless" (t: Ts_Type) -> Ts_Tuple_Elem {
+	when MIMIR_SAFE_AST_HEADER {
+		return _ts_type_to_tuple_elem_safe(t)
+	} else {
+		return transmute(Ts_Tuple_Elem)t
+	}
+}
+
+// Zero-cost O(1) narrowing from flattened 16B `Ts_Tuple_Elem` to `Ts_Type`.
+// Returns `(nil, false)` for `nil`, `^Ts_Optional_Type`, or `^Ts_Rest_Type`.
+@(require_results)
+ts_tuple_elem_as_type :: #force_inline proc "contextless" (e: Ts_Tuple_Elem) -> (Ts_Type, bool) {
+	when MIMIR_SAFE_AST_HEADER {
+		return _ts_tuple_elem_as_type_safe(e)
+	} else {
+		raw := transmute(Raw_Ptr_Union)e
+		if raw._tag == 0 || raw._tag > TS_TYPE_VARIANT_COUNT {
+			return nil, false
+		}
+		return transmute(Ts_Type)e, true
+	}
+}
 
 @(require_results)
 argument_span :: #force_inline proc "contextless" (a: Argument) -> sp.Span {
@@ -414,19 +506,6 @@ jsx_empty_expr_inner_span :: #force_inline proc "contextless" (container_span: s
 // =============================================================================
 
 @(require_results)
-property_key_span :: proc "contextless" (k: Property_Key) -> sp.Span {
-	switch v in k {
-	case ^Ident_Name:
-		return v.span if v != nil else sp.SPAN_NONE
-	case ^Private_Ident:
-		return v.span if v != nil else sp.SPAN_NONE
-	case Expr:
-		return expr_span(v)
-	}
-	return sp.SPAN_NONE
-}
-
-@(require_results)
 for_init_span :: proc "contextless" (i: For_Init) -> sp.Span {
 	switch v in i {
 	case ^Variable_Declaration:
@@ -505,19 +584,6 @@ array_assign_target_elem_span :: proc "contextless" (e: Array_Assign_Target_Elem
 		return v.span if v != nil else sp.SPAN_NONE
 	case Assign_Target:
 		return assign_target_span(v)
-	}
-	return sp.SPAN_NONE
-}
-
-@(require_results)
-ts_tuple_elem_span :: proc "contextless" (e: Ts_Tuple_Elem) -> sp.Span {
-	switch v in e {
-	case ^Ts_Optional_Type:
-		return v.span if v != nil else sp.SPAN_NONE
-	case ^Ts_Rest_Type:
-		return v.span if v != nil else sp.SPAN_NONE
-	case Ts_Type:
-		return ts_type_span(v)
 	}
 	return sp.SPAN_NONE
 }
@@ -1905,6 +1971,206 @@ when MIMIR_SAFE_AST_HEADER {
 		case ^Ts_Instantiation_Expr: return v, true
 		case ^Jsx_Element:           return v, true
 		case ^Jsx_Fragment:          return v, true
+		}
+		return nil, false
+	}
+
+	@(private = "file", require_results)
+	_expr_to_property_key_safe :: proc "contextless" (e: Expr) -> Property_Key {
+		switch v in e {
+		case ^Invalid_Expr:          return v
+		case ^Host_Expr:             return v
+		case ^Boolean_Literal:       return v
+		case ^Null_Literal:          return v
+		case ^Numeric_Literal:       return v
+		case ^BigInt_Literal:        return v
+		case ^String_Literal:        return v
+		case ^RegExp_Literal:        return v
+		case ^Ident_Ref:             return v
+		case ^This_Expr:             return v
+		case ^Super_Expr:            return v
+		case ^Array_Expr:            return v
+		case ^Object_Expr:           return v
+		case ^Function_Node:         return v
+		case ^Arrow_Function_Expr:   return v
+		case ^Class_Node:            return v
+		case ^Template_Literal:      return v
+		case ^Tagged_Template_Expr:  return v
+		case ^Computed_Member_Expr:  return v
+		case ^Static_Member_Expr:    return v
+		case ^Private_Field_Expr:    return v
+		case ^Call_Expr:             return v
+		case ^New_Expr:              return v
+		case ^Import_Meta:           return v
+		case ^New_Target:            return v
+		case ^Update_Expr:           return v
+		case ^Unary_Expr:            return v
+		case ^Binary_Expr:           return v
+		case ^Private_In_Expr:       return v
+		case ^Logical_Expr:          return v
+		case ^Conditional_Expr:      return v
+		case ^Assignment_Expr:       return v
+		case ^Sequence_Expr:         return v
+		case ^Await_Expr:            return v
+		case ^Chain_Expr:            return v
+		case ^Paren_Expr:            return v
+		case ^Yield_Expr:            return v
+		case ^Import_Expr:           return v
+		case ^V8_Intrinsic_Expr:     return v
+		case ^Ts_As_Expr:            return v
+		case ^Ts_Satisfies_Expr:     return v
+		case ^Ts_Type_Assertion:     return v
+		case ^Ts_Non_Null_Expr:      return v
+		case ^Ts_Instantiation_Expr: return v
+		case ^Jsx_Element:           return v
+		case ^Jsx_Fragment:          return v
+		}
+		return nil
+	}
+
+	@(private = "file", require_results)
+	_property_key_as_expr_safe :: proc "contextless" (k: Property_Key) -> (Expr, bool) {
+		switch v in k {
+		case ^Ident_Name:            return nil, false
+		case ^Private_Ident:         return nil, false
+		case ^Invalid_Expr:          return v, true
+		case ^Host_Expr:             return v, true
+		case ^Boolean_Literal:       return v, true
+		case ^Null_Literal:          return v, true
+		case ^Numeric_Literal:       return v, true
+		case ^BigInt_Literal:        return v, true
+		case ^String_Literal:        return v, true
+		case ^RegExp_Literal:        return v, true
+		case ^Ident_Ref:             return v, true
+		case ^This_Expr:             return v, true
+		case ^Super_Expr:            return v, true
+		case ^Array_Expr:            return v, true
+		case ^Object_Expr:           return v, true
+		case ^Function_Node:         return v, true
+		case ^Arrow_Function_Expr:   return v, true
+		case ^Class_Node:            return v, true
+		case ^Template_Literal:      return v, true
+		case ^Tagged_Template_Expr:  return v, true
+		case ^Computed_Member_Expr:  return v, true
+		case ^Static_Member_Expr:    return v, true
+		case ^Private_Field_Expr:    return v, true
+		case ^Call_Expr:             return v, true
+		case ^New_Expr:              return v, true
+		case ^Import_Meta:           return v, true
+		case ^New_Target:            return v, true
+		case ^Update_Expr:           return v, true
+		case ^Unary_Expr:            return v, true
+		case ^Binary_Expr:           return v, true
+		case ^Private_In_Expr:       return v, true
+		case ^Logical_Expr:          return v, true
+		case ^Conditional_Expr:      return v, true
+		case ^Assignment_Expr:       return v, true
+		case ^Sequence_Expr:         return v, true
+		case ^Await_Expr:            return v, true
+		case ^Chain_Expr:            return v, true
+		case ^Paren_Expr:            return v, true
+		case ^Yield_Expr:            return v, true
+		case ^Import_Expr:           return v, true
+		case ^V8_Intrinsic_Expr:     return v, true
+		case ^Ts_As_Expr:            return v, true
+		case ^Ts_Satisfies_Expr:     return v, true
+		case ^Ts_Type_Assertion:     return v, true
+		case ^Ts_Non_Null_Expr:      return v, true
+		case ^Ts_Instantiation_Expr: return v, true
+		case ^Jsx_Element:           return v, true
+		case ^Jsx_Fragment:          return v, true
+		}
+		return nil, false
+	}
+
+	@(private = "file", require_results)
+	_ts_type_to_tuple_elem_safe :: proc "contextless" (t: Ts_Type) -> Ts_Tuple_Elem {
+		switch v in t {
+		case ^Invalid_Ts_Type:          return v
+		case ^Ts_Any_Keyword:           return v
+		case ^Ts_BigInt_Keyword:        return v
+		case ^Ts_Boolean_Keyword:       return v
+		case ^Ts_Intrinsic_Keyword:     return v
+		case ^Ts_Never_Keyword:         return v
+		case ^Ts_Null_Keyword:          return v
+		case ^Ts_Number_Keyword:        return v
+		case ^Ts_Object_Keyword:        return v
+		case ^Ts_String_Keyword:        return v
+		case ^Ts_Symbol_Keyword:        return v
+		case ^Ts_This_Type:             return v
+		case ^Ts_Undefined_Keyword:     return v
+		case ^Ts_Unknown_Keyword:       return v
+		case ^Ts_Void_Keyword:          return v
+		case ^Ts_Array_Type:            return v
+		case ^Ts_Conditional_Type:      return v
+		case ^Ts_Constructor_Type:      return v
+		case ^Ts_Function_Type:         return v
+		case ^Ts_Import_Type:           return v
+		case ^Ts_Indexed_Access_Type:   return v
+		case ^Ts_Infer_Type:            return v
+		case ^Ts_Intersection_Type:     return v
+		case ^Ts_Literal_Type:          return v
+		case ^Ts_Mapped_Type:           return v
+		case ^Ts_Named_Tuple_Member:    return v
+		case ^Ts_Parenthesized_Type:    return v
+		case ^Ts_Template_Literal_Type: return v
+		case ^Ts_Tuple_Type:            return v
+		case ^Ts_Type_Literal:          return v
+		case ^Ts_Type_Operator:         return v
+		case ^Ts_Type_Predicate:        return v
+		case ^Ts_Type_Query:            return v
+		case ^Ts_Type_Reference:        return v
+		case ^Ts_Union_Type:            return v
+		case ^Jsdoc_Nullable_Type:      return v
+		case ^Jsdoc_Non_Nullable_Type:  return v
+		case ^Jsdoc_Unknown_Type:       return v
+		}
+		return nil
+	}
+
+	@(private = "file", require_results)
+	_ts_tuple_elem_as_type_safe :: proc "contextless" (e: Ts_Tuple_Elem) -> (Ts_Type, bool) {
+		switch v in e {
+		case ^Ts_Optional_Type:         return nil, false
+		case ^Ts_Rest_Type:             return nil, false
+		case ^Invalid_Ts_Type:          return v, true
+		case ^Ts_Any_Keyword:           return v, true
+		case ^Ts_BigInt_Keyword:        return v, true
+		case ^Ts_Boolean_Keyword:       return v, true
+		case ^Ts_Intrinsic_Keyword:     return v, true
+		case ^Ts_Never_Keyword:         return v, true
+		case ^Ts_Null_Keyword:          return v, true
+		case ^Ts_Number_Keyword:        return v, true
+		case ^Ts_Object_Keyword:        return v, true
+		case ^Ts_String_Keyword:        return v, true
+		case ^Ts_Symbol_Keyword:        return v, true
+		case ^Ts_This_Type:             return v, true
+		case ^Ts_Undefined_Keyword:     return v, true
+		case ^Ts_Unknown_Keyword:       return v, true
+		case ^Ts_Void_Keyword:          return v, true
+		case ^Ts_Array_Type:            return v, true
+		case ^Ts_Conditional_Type:      return v, true
+		case ^Ts_Constructor_Type:      return v, true
+		case ^Ts_Function_Type:         return v, true
+		case ^Ts_Import_Type:           return v, true
+		case ^Ts_Indexed_Access_Type:   return v, true
+		case ^Ts_Infer_Type:            return v, true
+		case ^Ts_Intersection_Type:     return v, true
+		case ^Ts_Literal_Type:          return v, true
+		case ^Ts_Mapped_Type:           return v, true
+		case ^Ts_Named_Tuple_Member:    return v, true
+		case ^Ts_Parenthesized_Type:    return v, true
+		case ^Ts_Template_Literal_Type: return v, true
+		case ^Ts_Tuple_Type:            return v, true
+		case ^Ts_Type_Literal:          return v, true
+		case ^Ts_Type_Operator:         return v, true
+		case ^Ts_Type_Predicate:        return v, true
+		case ^Ts_Type_Query:            return v, true
+		case ^Ts_Type_Reference:        return v, true
+		case ^Ts_Union_Type:            return v, true
+		case ^Jsdoc_Nullable_Type:      return v, true
+		case ^Jsdoc_Non_Nullable_Type:  return v, true
+		case ^Jsdoc_Unknown_Type:       return v, true
 		}
 		return nil, false
 	}

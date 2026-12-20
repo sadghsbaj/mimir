@@ -703,10 +703,8 @@ _analyze_frontmatter :: proc(m: ^_Frontmatter_Meta, prog: ^js_ast.Program) {
 
 		case ^js_ast.Variable_Declaration:
 			if s != nil {
-				for d in s.declarations {
-					if d != nil {
-						_collect_pattern_bindings(d.binding, _fm_value_cb, m)
-					}
+				for &d in s.declarations {
+					_collect_pattern_bindings(d.binding, _fm_value_cb, m)
 				}
 			}
 
@@ -815,10 +813,8 @@ _analyze_frontmatter :: proc(m: ^_Frontmatter_Meta, prog: ^js_ast.Program) {
 			case ^js_ast.Variable_Declaration:
 				if d != nil {
 					cb := _fm_value_cb if is_type_export else _gsp_check_cb
-					for decl in d.declarations {
-						if decl != nil {
-							_collect_pattern_bindings(decl.binding, cb, m)
-						}
+					for &decl in d.declarations {
+						_collect_pattern_bindings(decl.binding, cb, m)
 					}
 				}
 			}
@@ -968,8 +964,8 @@ _emit_generic_param_decl :: proc(e: ^_Emitter, tparams: ^js_ast.Ts_Type_Paramete
 		return
 	}
 	_emit_byte(e, '<')
-	for pr, idx in tparams.params {
-		if pr == nil || pr.name == nil {
+	for &pr, idx in tparams.params {
+		if pr.name == nil {
 			continue
 		}
 		if idx > 0 {
@@ -998,10 +994,10 @@ _emit_generic_param_decl :: proc(e: ^_Emitter, tparams: ^js_ast.Ts_Type_Paramete
 }
 
 @(private = "file")
-_emit_generic_param_names :: proc(e: ^_Emitter, params: []^js_ast.Ts_Type_Parameter) {
+_emit_generic_param_names :: proc(e: ^_Emitter, params: []js_ast.Ts_Type_Parameter) {
 	first := true
-	for pr in params {
-		if pr == nil || pr.name == nil {
+	for &pr in params {
+		if pr.name == nil {
 			continue
 		}
 		if !first {
@@ -1015,10 +1011,10 @@ _emit_generic_param_names :: proc(e: ^_Emitter, params: []^js_ast.Ts_Type_Parame
 // Emit concrete fallback type arguments for `Astro.props` inside a generic `Props<T>` component:
 // prefers each parameter's default type, then its `extends` constraint, then `any`.
 @(private = "file")
-_emit_generic_props_internal_args :: proc(e: ^_Emitter, params: []^js_ast.Ts_Type_Parameter) {
+_emit_generic_props_internal_args :: proc(e: ^_Emitter, params: []js_ast.Ts_Type_Parameter) {
 	first := true
-	for pr in params {
-		if pr == nil || pr.name == nil {
+	for &pr in params {
+		if pr.name == nil {
 			continue
 		}
 		if !first {
@@ -1180,10 +1176,8 @@ _collect_script_locals :: proc(prog: ^js_ast.Program, out: ^map[string]struct{})
 		#partial switch s in stmt {
 		case ^js_ast.Variable_Declaration:
 			if s != nil {
-				for d in s.declarations {
-					if d != nil {
-						_collect_pattern_bindings(d.binding, _script_local_cb, out)
-					}
+				for &d in s.declarations {
+					_collect_pattern_bindings(d.binding, _script_local_cb, out)
 				}
 			}
 		case ^js_ast.Function_Node:
@@ -1234,10 +1228,8 @@ _collect_script_locals :: proc(prog: ^js_ast.Program, out: ^map[string]struct{})
 				#partial switch d in s.declaration {
 				case ^js_ast.Variable_Declaration:
 					if d != nil {
-						for decl in d.declarations {
-							if decl != nil {
-								_collect_pattern_bindings(decl.binding, _script_local_cb, out)
-							}
+						for &decl in d.declarations {
+							_collect_pattern_bindings(decl.binding, _script_local_cb, out)
 						}
 					}
 				case ^js_ast.Function_Node:
@@ -2133,10 +2125,10 @@ _extract_define_vars_keys :: proc(
 				kname = k.name
 				kspan = k.span
 			}
-		case js_ast.Expr:
-			if sl, is_sl := k.(^js_ast.String_Literal); is_sl && sl != nil {
-				kname = string(sl.value)
-				kspan = sl.span
+		case ^js_ast.String_Literal:
+			if k != nil {
+				kname = string(k.value)
+				kspan = k.span
 			}
 		}
 		if len(kname) == 0 || !_is_valid_js_ident(kname) || _is_js_reserved_word(kname) {

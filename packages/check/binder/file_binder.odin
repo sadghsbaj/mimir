@@ -1298,11 +1298,8 @@ _bind_var_decl :: proc(b: ^File_Binder, d: ^ast.Variable_Declaration, parent_id:
 		flags += {.Ambient}
 	}
 
-	for decl in d.declarations {
-		if decl == nil {
-			continue
-		}
-		_record_node(b, decl.id, decl, d.id)
+	for &decl in d.declarations {
+		_record_node(b, decl.id, &decl, d.id)
 		_set_node_flow(b, decl.id, b.fb.current_flow)
 
 		if bi, is_ident := decl.binding.(^ast.Binding_Ident); is_ident && bi != nil {
@@ -1322,7 +1319,7 @@ _bind_var_decl :: proc(b: ^File_Binder, d: ^ast.Variable_Declaration, parent_id:
 
 		// Record assignment flow for initialized variables or for-in / for-of targets.
 		if decl.init != nil || b.in_for_in_or_of {
-			_bind_initialized_var_flow(b, decl)
+			_bind_initialized_var_flow(b, &decl)
 		}
 	}
 }
@@ -1641,11 +1638,8 @@ _bind_formal_params :: proc(
 		return
 	}
 	_record_node(b, params.id, params, parent_id)
-	for p in params.items {
-		if p == nil {
-			continue
-		}
-		_record_node(b, p.id, p, params.id)
+	for &p in params.items {
+		_record_node(b, p.id, &p, params.id)
 		for dec in p.decorators {
 			_bind_decorator(b, dec, p.id)
 		}
@@ -1993,7 +1987,7 @@ _bind_enum_member_name :: proc(b: ^File_Binder, name: ast.Ts_Enum_Member_Name, p
 	case ^ast.Template_Literal:
 		if n != nil {
 			_bind_template_literal(b, n, parent_id)
-			if len(n.expressions) == 0 && len(n.quasis) == 1 && n.quasis[0] != nil {
+			if len(n.expressions) == 0 && len(n.quasis) == 1 {
 				return _intern_copy(b, string(n.quasis[0].cooked)), true
 			}
 		}
@@ -3323,10 +3317,8 @@ _bind_template_literal :: proc(b: ^File_Binder, tl: ^ast.Template_Literal, paren
 		return
 	}
 	_record_node(b, tl.id, tl, parent_id)
-	for q in tl.quasis {
-		if q != nil {
-			_record_node(b, q.id, q, tl.id)
-		}
+	for &q in tl.quasis {
+		_record_node(b, q.id, &q, tl.id)
 	}
 	for ex in tl.expressions {
 		_bind_expr(b, ex, tl.id)
@@ -3593,11 +3585,8 @@ _bind_type_param_decl :: proc(
 	}
 	_record_node(b, tpd.id, tpd, parent_id)
 	tbl := _ensure_locals(b, scope_container)
-	for tp in tpd.params {
-		if tp == nil {
-			continue
-		}
-		_record_node(b, tp.id, tp, tpd.id)
+	for &tp in tpd.params {
+		_record_node(b, tp.id, &tp, tpd.id)
 		if tp.name != nil {
 			_record_node(b, tp.name.id, tp.name, tp.id)
 			atom := _intern_copy(b, tp.name.name)
@@ -3892,10 +3881,8 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 	case ^ast.Ts_Template_Literal_Type:
 		if t != nil {
 			_record_node(b, t.id, t, parent_id)
-			for q in t.quasis {
-				if q != nil {
-					_record_node(b, q.id, q, t.id)
-				}
+			for &q in t.quasis {
+				_record_node(b, q.id, &q, t.id)
 			}
 			for sub in t.types {
 				_bind_ts_type(b, sub, t.id)
@@ -3992,19 +3979,22 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 
 @(private = "file")
 _bind_ts_tuple_elem :: proc(b: ^File_Binder, elem: ast.Ts_Tuple_Elem, parent_id: syntax.Node_Id) {
-	switch e in elem {
-	case ^ast.Ts_Optional_Type:
+	if e, is_opt := elem.(^ast.Ts_Optional_Type); is_opt {
 		if e != nil {
 			_record_node(b, e.id, e, parent_id)
 			_bind_ts_type(b, e.type_annotation, e.id)
 		}
-	case ^ast.Ts_Rest_Type:
+		return
+	}
+	if e, is_rest := elem.(^ast.Ts_Rest_Type); is_rest {
 		if e != nil {
 			_record_node(b, e.id, e, parent_id)
 			_bind_ts_type(b, e.type_annotation, e.id)
 		}
-	case ast.Ts_Type:
-		_bind_ts_type(b, e, parent_id)
+		return
+	}
+	if ty, ok := ast.ts_tuple_elem_as_type(elem); ok {
+		_bind_ts_type(b, ty, parent_id)
 	}
 }
 
@@ -4070,33 +4060,39 @@ _bind_import_type_qualifier :: proc(b: ^File_Binder, q: ast.Ts_Import_Type_Quali
 @(private = "file")
 _bind_property_key :: proc(b: ^File_Binder, key: ast.Property_Key, parent_id: syntax.Node_Id, computed: bool) {
 	_ = computed
-	switch k in key {
-	case ^ast.Ident_Name:
+	if k, is_id := key.(^ast.Ident_Name); is_id {
 		if k != nil {
 			_record_node(b, k.id, k, parent_id)
 		}
-	case ^ast.Private_Ident:
+		return
+	}
+	if k, is_priv := key.(^ast.Private_Ident); is_priv {
 		if k != nil {
 			_record_node(b, k.id, k, parent_id)
 		}
-	case ast.Expr:
-		_bind_expr(b, k, parent_id)
+		return
+	}
+	if expr, ok := ast.property_key_as_expr(key); ok {
+		_bind_expr(b, expr, parent_id)
 	}
 }
 
 @(private = "file", require_results)
 _property_key_atom :: proc(b: ^File_Binder, key: ast.Property_Key, computed: bool) -> (str.Atom, bool) {
-	switch k in key {
-	case ^ast.Ident_Name:
+	if k, is_id := key.(^ast.Ident_Name); is_id {
 		if k != nil && !computed {
 			return _intern_copy(b, k.name), true
 		}
-	case ^ast.Private_Ident:
+		return str.ATOM_EMPTY, false
+	}
+	if k, is_priv := key.(^ast.Private_Ident); is_priv {
 		if k != nil && !computed {
 			return _intern_private(b, k.name), true
 		}
-	case ast.Expr:
-		unwrapped := ast.expr_without_parens(k)
+		return str.ATOM_EMPTY, false
+	}
+	if expr, ok := ast.property_key_as_expr(key); ok {
+		unwrapped := ast.expr_without_parens(expr)
 		#partial switch e in unwrapped {
 		case ^ast.String_Literal:
 			if e != nil {
@@ -4107,7 +4103,7 @@ _property_key_atom :: proc(b: ^File_Binder, key: ast.Property_Key, computed: boo
 				return _intern_copy(b, e.raw), true
 			}
 		case ^ast.Template_Literal:
-			if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 && e.quasis[0] != nil {
+			if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 {
 				return _intern_copy(b, string(e.quasis[0].cooked)), true
 			}
 		}

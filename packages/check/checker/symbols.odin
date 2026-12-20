@@ -719,8 +719,8 @@ _unify_merged_type_params :: proc(c: ^Checker, sym: ^binder.Check_Symbol, canoni
 		if tp_decl == nil {
 			continue
 		}
-		for param, idx in tp_decl.params {
-			if param == nil || idx >= len(canonical) {
+		for &param, idx in tp_decl.params {
+			if idx >= len(canonical) {
 				break
 			}
 			psym := _node_symbol(c, ref.file, param.id)
@@ -1265,10 +1265,7 @@ _populate_class_instance_members :: proc(
 			if el.kind == .Constructor {
 				// Constructor parameter properties (`constructor(public x: number, private readonly y: string)`).
 				if el.value != nil && el.value.params != nil {
-					for p in el.value.params.items {
-						if p == nil {
-							continue
-						}
+					for &p in el.value.params.items {
 						is_param_prop := p.accessibility != .None || (.Readonly in p.flags) || (.Override in p.flags)
 						if !is_param_prop {
 							continue
@@ -1355,7 +1352,7 @@ _populate_class_instance_members :: proc(
 
 			if el.kind == .Set {
 				write_t := ct.TYPE_ANY
-				if el.value.params != nil && len(el.value.params.items) > 0 && el.value.params.items[0] != nil {
+				if el.value.params != nil && len(el.value.params.items) > 0 {
 					if pt := get_type_from_type_annotation(c, file_id, el.value.params.items[0].type_annotation); pt != ct.TYPE_NONE {
 						write_t = pt
 					}
@@ -1873,7 +1870,7 @@ _enum_member_name_atom :: proc(c: ^Checker, name: ast.Ts_Enum_Member_Name) -> st
 			return intern_str(c, string(n.value))
 		}
 	case ^ast.Template_Literal:
-		if n != nil && len(n.quasis) > 0 && n.quasis[0] != nil {
+		if n != nil && len(n.quasis) > 0 {
 			return intern_str(c, string(n.quasis[0].cooked))
 		}
 	}
@@ -1889,7 +1886,7 @@ _eval_const_enum_str :: proc "contextless" (expr: ast.Expr) -> (string, bool) {
 			return string(e.value), true
 		}
 	case ^ast.Template_Literal:
-		if e != nil && len(e.expressions) == 0 && len(e.quasis) > 0 && e.quasis[0] != nil {
+		if e != nil && len(e.expressions) == 0 && len(e.quasis) > 0 {
 			return string(e.quasis[0].cooked), true
 		}
 	}

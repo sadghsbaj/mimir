@@ -678,10 +678,8 @@ parse_ts_type_params_section :: proc(
 	} else {
 		span = end_span(&p, start)
 		if intrinsics.unlikely(has_any_error(&p)) {
-			for pr in param_slice {
-				if pr != nil {
-					span = enclose_span(span, pr.span)
-				}
+			for &pr in param_slice {
+				span = enclose_span(span, pr.span)
 			}
 		}
 	}

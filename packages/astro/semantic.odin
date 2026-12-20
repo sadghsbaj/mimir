@@ -758,10 +758,7 @@ _inspect_exported_decl :: proc(
 		if d == nil {
 			return
 		}
-		for declarator in d.declarations {
-			if declarator == nil {
-				continue
-			}
+		for &declarator in d.declarations {
 			bi, ok := declarator.binding.(^js_ast.Binding_Ident)
 			if !ok || bi == nil {
 				continue
@@ -1336,10 +1333,8 @@ _extract_define_vars_names :: proc "contextless" (attrs: []Attr_Item, out: []str
 		#partial switch k in p.key {
 		case ^js_ast.Ident_Name:
 			if k != nil { key_name = k.name }
-		case js_ast.Expr:
-			if sl, is_sl := k.(^js_ast.String_Literal); is_sl && sl != nil {
-				key_name = string(sl.value)
-			}
+		case ^js_ast.String_Literal:
+			if k != nil { key_name = string(k.value) }
 		}
 		if len(key_name) > 0 {
 			out[n] = key_name

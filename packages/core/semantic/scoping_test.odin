@@ -604,16 +604,18 @@ test_enum_data_eval_arithmetic_bitwise_strings_and_refs :: proc(t: ^testing.T) {
 	testing.expect_value(t, val.str_val, "tag_12")
 
 	// No-substitution template literal & template with substitution.
-	q_only := ast.Template_Element{cooked = str.JS_String("plain"), flags = {.Tail}}
-	quasis_only := [1]^ast.Template_Element{&q_only}
+	quasis_only := [1]ast.Template_Element{
+		{cooked = str.JS_String("plain"), flags = {.Tail}},
+	}
 	tpl_plain := ast.Template_Literal{quasis = quasis_only[:]}
 	val, ok = evaluate_enum_expr(&ed, &sc, e1_sym, &tpl_plain, context.allocator)
 	testing.expect(t, ok)
 	testing.expect_value(t, val.str_val, "plain")
 
-	q_head := ast.Template_Element{cooked = str.JS_String("v")}
-	q_tail := ast.Template_Element{cooked = str.JS_String("!"), flags = {.Tail}}
-	quasis_sub := [2]^ast.Template_Element{&q_head, &q_tail}
+	quasis_sub := [2]ast.Template_Element{
+		{cooked = str.JS_String("v")},
+		{cooked = str.JS_String("!"), flags = {.Tail}},
+	}
 	exprs_sub := [1]ast.Expr{&or_ab}
 	tpl_sub := ast.Template_Literal{quasis = quasis_sub[:], expressions = exprs_sub[:]}
 	val, ok = evaluate_enum_expr(&ed, &sc, e1_sym, &tpl_sub, context.allocator)

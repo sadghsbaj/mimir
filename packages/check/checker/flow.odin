@@ -4543,7 +4543,7 @@ _computed_index_atom :: proc(c: ^Checker, expr: ast.Expr) -> (str.Atom, bool) {
 			}
 		}
 	case ^ast.Template_Literal:
-		if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 && e.quasis[0] != nil {
+		if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 {
 			return intern_str(c, string(e.quasis[0].cooked)), true
 		}
 	}
@@ -4887,7 +4887,7 @@ _extract_string_literal_text :: proc "contextless" (expr: ast.Expr) -> (string, 
 			return string(e.value), true
 		}
 	case ^ast.Template_Literal:
-		if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 && e.quasis[0] != nil {
+		if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 {
 			return string(e.quasis[0].cooked), true
 		}
 	}

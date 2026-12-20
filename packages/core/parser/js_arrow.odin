@@ -3,7 +3,6 @@
 package parser
 
 import "base:intrinsics"
-import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
@@ -49,19 +48,8 @@ parse_simple_arrow_function :: proc(
 	}
 
 	binding := alloc_binding_ident(p, ident_span, ident_name)
-	param := alloc_node(
-		p,
-		ast.Formal_Parameter{
-			span    = ident_span,
-			pattern = binding,
-		},
-		.Formal_Parameter,
-	)
-	items, err := arena.alloc_slice_1(p.a, param)
-	if intrinsics.unlikely(err != nil) {
-		handle_oom(p)
-		items = nil
-	}
+	items := alloc_uninit_slice_1(p, ast.Formal_Parameter)
+	init_formal_parameter_slot(p, &items[0], ident_span, .None, {}, nil, binding, nil, nil)
 	params := alloc_node(
 		p,
 		ast.Formal_Parameters{
@@ -171,8 +159,8 @@ try_parse_generic_arrow_function :: #force_no_inline proc(
 
 	// In JSX/TSX or host-markup expressions, `<T>(x) => x` without trailing comma or constraint/default is a tag, not a generic arrow.
 	if (is_jsx(p) || p.opts.host_primary_expr_hook != nil) && !has_trailing_comma && len(type_params.params) == 1 {
-		tp0 := type_params.params[0]
-		if tp0 != nil && tp0.constraint == nil && tp0.default_type == nil {
+		tp0 := &type_params.params[0]
+		if tp0.constraint == nil && tp0.default_type == nil {
 			rewind(p, cp)
 			return nil, false
 		}
@@ -443,17 +431,8 @@ try_parse_ts_typed_arrow_after_first_ident :: #force_no_inline proc(
 			param_span = span_enclosing(param_span, ast.expr_span(init))
 		}
 	}
-	first_param := alloc_node(
-		p,
-		ast.Formal_Parameter{
-			span            = param_span,
-			flags           = param_flags,
-			pattern         = bi,
-			type_annotation = type_ann,
-			initializer     = init,
-		},
-		.Formal_Parameter,
-	)
+	first_param: ast.Formal_Parameter = ---
+	init_formal_parameter_slot(p, &first_param, param_span, .None, param_flags, nil, bi, type_ann, init)
 
 	params: ^ast.Formal_Parameters
 	if !has_fatal_error(p) && eat(p, .Comma) {
@@ -464,15 +443,12 @@ try_parse_ts_typed_arrow_after_first_ident :: #force_no_inline proc(
 			.Arrow_Formal,
 			false,
 			false,
-			first_param,
+			&first_param,
 		)
 	} else {
 		_ = expect_closing(p, .R_Paren, open_span)
-		items, err := arena.alloc_slice_1(p.a, first_param)
-		if intrinsics.unlikely(err != nil) {
-			handle_oom(p)
-			items = nil
-		}
+		items := alloc_uninit_slice_1(p, ast.Formal_Parameter)
+		items[0] = first_param
 		params_span := end_span(p, open_span.start)
 		if intrinsics.unlikely(has_any_error(p)) {
 			params_span = span_enclosing(params_span, first_param.span)

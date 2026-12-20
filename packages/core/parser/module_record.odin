@@ -279,7 +279,7 @@ visit_export_declaration :: proc(
 
 	#partial switch d in decl.declaration {
 	case ^ast.Variable_Declaration:
-		if d != nil && len(d.declarations) == 1 && d.declarations[0] != nil {
+		if d != nil && len(d.declarations) == 1 {
 			if bi, ok := d.declarations[0].binding.(^ast.Binding_Ident); ok && bi != nil {
 				_push_local_export_entry(b, decl.span, d.span, bi, decl.export_kind == .Type || d.declare)
 				return

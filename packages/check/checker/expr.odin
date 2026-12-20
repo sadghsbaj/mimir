@@ -386,7 +386,7 @@ _check_template_literal :: proc(
 	if e == nil {
 		return ct.TYPE_STRING
 	}
-	if len(e.expressions) == 0 && len(e.quasis) > 0 && e.quasis[0] != nil {
+	if len(e.expressions) == 0 && len(e.quasis) > 0 {
 		if c.in_const_context {
 			raw := string(e.quasis[0].cooked)
 			atom := intern_str(c, raw)
@@ -411,10 +411,8 @@ _check_template_literal :: proc(
 		if all_literal {
 			b, err := strings.builder_make(0, 32, arena.allocator(&c.arena))
 			if err == nil {
-				for q, i in e.quasis {
-					if q != nil {
-						strings.write_string(&b, string(q.cooked))
-					}
+				for &q, i in e.quasis {
+					strings.write_string(&b, string(q.cooked))
 					if i < len(expr_types) {
 						if lit := ct.store_literal(&c.store, expr_types[i]); lit != nil {
 							strings.write_string(&b, lit.raw_text)
@@ -429,8 +427,8 @@ _check_template_literal :: proc(
 		}
 		texts, _ := make([]string, len(e.quasis), c.heap_alloc)
 		defer delete(texts, c.heap_alloc)
-		for q, i in e.quasis {
-			texts[i] = string(q.cooked) if q != nil else ""
+		for &q, i in e.quasis {
+			texts[i] = string(q.cooked)
 		}
 		tpl, _ := ct.make_template_literal_type(&c.store, texts, expr_types)
 		return tpl
@@ -2217,10 +2215,7 @@ _build_and_check_fn_like :: proc(
 	has_rest := false
 
 	if formal_params != nil {
-		for p, i in formal_params.items {
-			if p == nil {
-				continue
-			}
+		for &p, i in formal_params.items {
 			is_opt := (.Optional in p.flags) || (p.initializer != nil)
 			if !is_opt {
 				min_args += 1

@@ -241,10 +241,7 @@ _check_variable_declaration :: proc(
 	}
 	is_const := vd.kind == .Const || vd.kind == .Using || vd.kind == .Await_Using
 
-	for decl in vd.declarations {
-		if decl == nil {
-			continue
-		}
+	for &decl in vd.declarations {
 		ann_t := get_type_from_type_annotation(c, file_id, decl.type_annotation)
 		var_t := ann_t
 
@@ -472,10 +469,7 @@ _check_function_declaration :: proc(
 		delete(tps, c.heap_alloc)
 	}
 	if fn.params != nil {
-		for p in fn.params.items {
-			if p == nil {
-				continue
-			}
+		for &p in fn.params.items {
 			pt := get_type_from_type_annotation(c, file_id, p.type_annotation)
 			if pt == ct.TYPE_NONE {
 				if p.initializer != nil {
@@ -963,10 +957,8 @@ _check_for_in_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.For_In_
 	switch l in s.left {
 	case ^ast.Variable_Declaration:
 		if l != nil {
-			for d in l.declarations {
-				if d != nil {
-					_bind_pattern_types(c, file_id, d.binding, ct.TYPE_STRING, l.kind == .Const, true)
-				}
+			for &d in l.declarations {
+				_bind_pattern_types(c, file_id, d.binding, ct.TYPE_STRING, l.kind == .Const, true)
 			}
 		}
 	case ast.Assign_Target:
@@ -984,10 +976,8 @@ _check_for_of_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.For_Of_
 	switch l in s.left {
 	case ^ast.Variable_Declaration:
 		if l != nil {
-			for d in l.declarations {
-				if d != nil {
-					_bind_pattern_types(c, file_id, d.binding, elem_t, l.kind == .Const, true)
-				}
+			for &d in l.declarations {
+				_bind_pattern_types(c, file_id, d.binding, elem_t, l.kind == .Const, true)
 			}
 		}
 	case ast.Assign_Target:

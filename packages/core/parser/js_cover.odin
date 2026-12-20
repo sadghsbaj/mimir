@@ -3,7 +3,6 @@
 package parser
 
 import "base:intrinsics"
-import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
@@ -140,19 +139,8 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 			paren_end := p.prev_token_end
 			if at(p, .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
 				bi := alloc_binding_ident(p, ident_span, name)
-				param := alloc_node(
-					p,
-					ast.Formal_Parameter{
-						span    = ident_span,
-						pattern = bi,
-					},
-					.Formal_Parameter,
-				)
-				items, err := arena.alloc_slice_1(p.a, param)
-				if intrinsics.unlikely(err != nil) {
-					handle_oom(p)
-					items = nil
-				}
+				items := alloc_uninit_slice_1(p, ast.Formal_Parameter)
+				init_formal_parameter_slot(p, &items[0], ident_span, .None, {}, nil, bi, nil, nil)
 				params := alloc_node(
 					p,
 					ast.Formal_Parameters{
@@ -174,12 +162,8 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 						body, is_expr := parse_arrow_function_body(p, false)
 						if !has_fatal_error(p) && at(p, .Colon) {
 							bi := alloc_binding_ident(p, ident_span, name)
-							param := alloc_node(p, ast.Formal_Parameter{span = ident_span, pattern = bi}, .Formal_Parameter)
-							items, err := arena.alloc_slice_1(p.a, param)
-							if intrinsics.unlikely(err != nil) {
-								handle_oom(p)
-								items = nil
-							}
+							items := alloc_uninit_slice_1(p, ast.Formal_Parameter)
+							init_formal_parameter_slot(p, &items[0], ident_span, .None, {}, nil, bi, nil, nil)
 							params := alloc_node(p, ast.Formal_Parameters{
 								span  = sp.from_bounds(start, max(start, paren_end)),
 								kind  = .Arrow_Formal,
@@ -191,12 +175,8 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 						rewind(p, ret_cp)
 					} else {
 						bi := alloc_binding_ident(p, ident_span, name)
-						param := alloc_node(p, ast.Formal_Parameter{span = ident_span, pattern = bi}, .Formal_Parameter)
-						items, err := arena.alloc_slice_1(p.a, param)
-						if intrinsics.unlikely(err != nil) {
-							handle_oom(p)
-							items = nil
-						}
+						items := alloc_uninit_slice_1(p, ast.Formal_Parameter)
+						init_formal_parameter_slot(p, &items[0], ident_span, .None, {}, nil, bi, nil, nil)
 						params := alloc_node(p, ast.Formal_Parameters{
 							span  = sp.from_bounds(start, max(start, paren_end)),
 							kind  = .Arrow_Formal,
@@ -327,16 +307,19 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 							_clear_cover_parenthesized_if_outer(p)
 							rewind(p, ts_cp)
 							bi := alloc_binding_ident(p, first_elem.ident_span, first_elem.ident_name)
-							first_param := alloc_node(
+							first_param: ast.Formal_Parameter = ---
+							init_formal_parameter_slot(
 								p,
-								ast.Formal_Parameter{
-									span        = first_elem.span,
-									pattern     = bi,
-									initializer = first_elem.init if first_elem.kind == .Ident_With_Init else nil,
-								},
-								.Formal_Parameter,
+								&first_param,
+								first_elem.span,
+								.None,
+								{},
+								nil,
+								bi,
+								nil,
+								first_elem.init if first_elem.kind == .Ident_With_Init else nil,
 							)
-							if arrow, ok := try_parse_ts_typed_arrow_with_first_param(p, start, open_span, first_param, pure); ok {
+							if arrow, ok := try_parse_ts_typed_arrow_with_first_param(p, start, open_span, &first_param, pure); ok {
 								return arrow
 							}
 							base = p.state.cover_elements.len
@@ -1317,7 +1300,7 @@ _cover_elements_to_formal_params :: proc(
 	trailing_comma_span: sp.Span,
 	is_async: bool,
 ) -> ^ast.Formal_Parameters {
-	items: Small_Buf(^ast.Formal_Parameter, 4) = ---
+	items: Small_Buf(ast.Formal_Parameter, 4) = ---
 	small_buf_init(&items)
 	rest: ^ast.Formal_Parameter_Rest = nil
 
@@ -1335,15 +1318,11 @@ _cover_elements_to_formal_params :: proc(
 				)
 			}
 			bi := alloc_binding_ident(p, elem.ident_span, elem.ident_name)
-			param := alloc_node(
-				p,
-				ast.Formal_Parameter{
-					span    = elem.span,
-					pattern = bi,
-				},
-				.Formal_Parameter,
-			)
-			small_buf_push(&items, param, p.a)
+			if slot := small_buf_push_slot(&items, p.a); slot != nil {
+				init_formal_parameter_slot(p, slot, elem.span, .None, {}, nil, bi, nil, nil)
+			} else {
+				handle_oom(p)
+			}
 
 		case .Ident_With_Init:
 			if is_async && elem.ident_name == "await" {
@@ -1357,16 +1336,11 @@ _cover_elements_to_formal_params :: proc(
 				)
 			}
 			bi := alloc_binding_ident(p, elem.ident_span, elem.ident_name)
-			param := alloc_node(
-				p,
-				ast.Formal_Parameter{
-					span        = elem.span,
-					pattern     = bi,
-					initializer = elem.init,
-				},
-				.Formal_Parameter,
-			)
-			small_buf_push(&items, param, p.a)
+			if slot := small_buf_push_slot(&items, p.a); slot != nil {
+				init_formal_parameter_slot(p, slot, elem.span, .None, {}, nil, bi, nil, elem.init)
+			} else {
+				handle_oom(p)
+			}
 
 		case .Lit_With_Init, .Expr:
 			// Top-level parameter default `pat = init` populates Formal_Parameter.initializer!
@@ -1381,27 +1355,18 @@ _cover_elements_to_formal_params :: proc(
 					)
 				}
 				pat := cover_assign_target_to_binding_pattern(p, asgn.left)
-				param := alloc_node(
-					p,
-					ast.Formal_Parameter{
-						span        = asgn.span,
-						pattern     = pat,
-						initializer = asgn.right,
-					},
-					.Formal_Parameter,
-				)
-				small_buf_push(&items, param, p.a)
+				if slot := small_buf_push_slot(&items, p.a); slot != nil {
+					init_formal_parameter_slot(p, slot, asgn.span, .None, {}, nil, pat, nil, asgn.right)
+				} else {
+					handle_oom(p)
+				}
 			} else {
 				pat := cover_expr_to_binding_pattern(p, elem.expr)
-				param := alloc_node(
-					p,
-					ast.Formal_Parameter{
-						span    = span_enclosing(elem.span, ast.pattern_span(pat)),
-						pattern = pat,
-					},
-					.Formal_Parameter,
-				)
-				small_buf_push(&items, param, p.a)
+				if slot := small_buf_push_slot(&items, p.a); slot != nil {
+					init_formal_parameter_slot(p, slot, span_enclosing(elem.span, ast.pattern_span(pat)), .None, {}, nil, pat, nil, nil)
+				} else {
+					handle_oom(p)
+				}
 			}
 
 		case .Spread:

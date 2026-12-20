@@ -191,23 +191,22 @@ parse_variable_declaration_after_keyword :: proc(
 	}
 
 	needs_init_by_kind := kind == .Const || kind == .Using || kind == .Await_Using
-	decl_slice: []^ast.Variable_Declarator
+	decl_slice: []ast.Variable_Declarator
 	if intrinsics.likely(!has_fatal_error(p)) {
-		first := _parse_variable_declarator(p, kind, is_for, ts, ambient, needs_init_by_kind)
-		if !has_fatal_error(p) && eat(p, .Comma) {
-			decl_slice = _parse_remaining_variable_declarators(p, first, kind, is_for, ts, ambient, needs_init_by_kind)
+		// 1-declarator direct arena fast-path (~95% of const/let/var): zero Small_Buf stack copy.
+		first_slice := alloc_uninit_slice_1(p, ast.Variable_Declarator)
+		_parse_variable_declarator_into(p, &first_slice[0], kind, is_for, ts, ambient, needs_init_by_kind)
+		if intrinsics.unlikely(!has_fatal_error(p) && eat(p, .Comma)) {
+			decl_slice = _parse_remaining_variable_declarators(p, &first_slice[0], kind, is_for, ts, ambient, needs_init_by_kind)
 		} else {
-			single := [1]^ast.Variable_Declarator{first}
-			decl_slice = alloc_slice_from_buf(p, single[:])
+			decl_slice = first_slice
 		}
 	}
 
 	span := end_span(p, start)
 	if intrinsics.unlikely(has_any_error(p)) {
-		for d in decl_slice {
-			if d != nil {
-				span = enclose_span(span, d.span)
-			}
+		for &d in decl_slice {
+			span = enclose_span(span, d.span)
 		}
 	}
 	return alloc_node(p, ast.Variable_Declaration{
@@ -218,15 +217,16 @@ parse_variable_declaration_after_keyword :: proc(
 	}, .Variable_Declaration)
 }
 
-@(private = "file", require_results)
-_parse_variable_declarator :: proc(
+@(private = "file")
+_parse_variable_declarator_into :: proc(
 	p: ^Parser,
+	slot: ^ast.Variable_Declarator,
 	kind: ast.Variable_Decl_Kind,
 	is_for: bool,
 	ts: bool,
 	ambient: bool,
 	needs_init_by_kind: bool,
-) -> ^ast.Variable_Declarator {
+) {
 	d_start := cur_start(p)
 	binding := parse_binding_pattern(p)
 
@@ -306,14 +306,7 @@ _parse_variable_declarator :: proc(
 	if init != nil {
 		d_span = enclose_span(d_span, ast.expr_span(init))
 	}
-	return alloc_node(p, ast.Variable_Declarator{
-		span            = d_span,
-		kind            = kind,
-		definite        = definite,
-		binding         = binding,
-		type_annotation = type_ann,
-		init            = init,
-	}, .Variable_Declarator)
+	init_variable_declarator_slot(p, slot, d_span, kind, definite, binding, type_ann, init)
 }
 
 @(private = "file", require_results)
@@ -325,14 +318,23 @@ _parse_remaining_variable_declarators :: #force_no_inline proc(
 	ts: bool,
 	ambient: bool,
 	needs_init_by_kind: bool,
-) -> []^ast.Variable_Declarator {
-	decls: Small_Buf(^ast.Variable_Declarator, 4) = ---
+) -> []ast.Variable_Declarator {
+	decls: Small_Buf(ast.Variable_Declarator, 4) = ---
 	small_buf_init(&decls)
-	small_buf_push(&decls, first, p.a)
+	first_slot := small_buf_push_slot(&decls, p.a)
+	if intrinsics.unlikely(first_slot == nil) {
+		handle_oom(p)
+		return nil
+	}
+	first_slot^ = first^
 
 	for !has_fatal_error(p) {
-		declarator := _parse_variable_declarator(p, kind, is_for, ts, ambient, needs_init_by_kind)
-		small_buf_push(&decls, declarator, p.a)
+		slot := small_buf_push_slot(&decls, p.a)
+		if intrinsics.unlikely(slot == nil) {
+			handle_oom(p)
+			break
+		}
+		_parse_variable_declarator_into(p, slot, kind, is_for, ts, ambient, needs_init_by_kind)
 		if !eat(p, .Comma) {
 			break
 		}
