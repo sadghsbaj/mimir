@@ -438,7 +438,11 @@ _resolve_export_or_import_target :: proc(
 
 		if !strings.has_prefix(substituted, "./") {
 			// In `imports`, non-relative targets redirect to bare package resolution from `pkg.dir`.
-			if is_imports && !strings.has_prefix(substituted, "../") && !strings.has_prefix(substituted, "/") {
+			if is_imports &&
+			   !strings.has_prefix(substituted, "../") &&
+			   !strings.has_prefix(substituted, "/") &&
+			   !strings.has_prefix(substituted, "..\\") &&
+			   !strings.has_prefix(substituted, "\\") {
 				import_kind := Import_Kind.ESM_Import if is_esm else Import_Kind.CJS_Require
 				sub_res := _resolve_uncached(r, pkg.dir, substituted, import_kind, ext_mask, depth + 1)
 				if resolved_is_found(sub_res) {
@@ -454,6 +458,9 @@ _resolve_export_or_import_target :: proc(
 
 		cand_buf: [1024]u8 = ---
 		candidate := _join_path_buf(r.arena, cand_buf[:], pkg.dir, substituted)
+		if !_is_path_within_dir(candidate, pkg.dir) {
+			return {}, .Not_Found
+		}
 
 		resolved_using_ts := false
 		if path, kind, found := _load_file_from_package_json_field(
@@ -763,7 +770,7 @@ _has_forbidden_export_segment :: proc "contextless" (rel: string) -> bool {
 	pos := 0
 	for pos <= len(rel) {
 		end := pos
-		for end < len(rel) && rel[end] != '/' {
+		for end < len(rel) && rel[end] != '/' && rel[end] != '\\' {
 			end += 1
 		}
 		seg := rel[pos:end]
@@ -773,4 +780,27 @@ _has_forbidden_export_segment :: proc "contextless" (rel: string) -> bool {
 		pos = end + 1
 	}
 	return false
+}
+
+// Verify that a normalized candidate path stays strictly within normalized package directory `dir`.
+@(private = "file", require_results)
+_is_path_within_dir :: proc "contextless" (candidate, dir: string) -> bool {
+	if len(dir) == 0 || len(candidate) == 0 {
+		return false
+	}
+	if dir == "/" {
+		return len(candidate) > 1 && candidate[0] == '/'
+	}
+	d_end := len(dir)
+	for d_end > 1 && dir[d_end - 1] == '/' {
+		d_end -= 1
+	}
+	clean_dir := dir[:d_end]
+	if len(candidate) <= len(clean_dir) {
+		return false
+	}
+	if candidate[:len(clean_dir)] != clean_dir {
+		return false
+	}
+	return candidate[len(clean_dir)] == '/'
 }

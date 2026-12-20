@@ -3,6 +3,7 @@ package checker
 
 import "core:math"
 import "core:mem"
+import "core:slice"
 import "core:strings"
 import "mimir:arena"
 import "mimir:ast"
@@ -4862,10 +4863,18 @@ _get_call_effects_signature :: proc(
 				defer if tp_heap {
 					delete(tparams_copy, c.heap_alloc)
 				}
+				if len(tparams_copy) != len(sp_ptr.type_params) {
+					c.oom = true
+					return {}, false
+				}
 				targs_stack: [8]ct.Type_Id = ---
 				targs, ta_heap := _stack_or_heap_alloc(ct.Type_Id, targs_stack[:], len(tparams_copy), c.heap_alloc)
 				defer if ta_heap {
 					delete(targs, c.heap_alloc)
+				}
+				if len(targs) != len(tparams_copy) {
+					c.oom = true
+					return {}, false
 				}
 				for ta, i in call.type_arguments.params {
 					targs[i] = get_type_from_type_node(c, file_id, ta)
@@ -5155,13 +5164,12 @@ _mutated_collector_push :: proc(col: ^_Mutated_Sym_Collector, sym_id: binder.Sym
 	if sym_id == binder.SYMBOL_ID_NONE {
 		return
 	}
-	items := col.heap[:] if col.is_heap else col.stack_buf[:col.len]
-	for existing in items {
-		if existing == sym_id {
-			return
-		}
-	}
 	if !col.is_heap {
+		for existing in col.stack_buf[:col.len] {
+			if existing == sym_id {
+				return
+			}
+		}
 		if col.len < len(col.stack_buf) {
 			col.stack_buf[col.len] = sym_id
 			col.len += 1
@@ -5299,23 +5307,25 @@ _compute_file_mutated_symbols :: proc(
 	if len(src) == 0 {
 		return
 	}
+	if col.is_heap {
+		// Sort and deduplicate in O(m log m) before copying the compact unique slice into checker arena.
+		slice.sort(src)
+		w := 1
+		for i in 1 ..< len(src) {
+			if src[i] != src[w - 1] {
+				src[w] = src[i]
+				w += 1
+			}
+		}
+		src = src[:w]
+	} else if len(src) > 16 {
+		slice.sort(src)
+	}
 	stored, err := non_zero_make([]binder.Symbol_Id, len(src), arena.allocator(&c.arena))
 	if err != nil {
 		return
 	}
 	copy(stored, src)
-	if len(stored) > 16 {
-		// Insertion sort (small n, zero extra alloc) to enable O(log n) binary search.
-		for i in 1 ..< len(stored) {
-			key := stored[i]
-			j := i - 1
-			for j >= 0 && stored[j] > key {
-				stored[j + 1] = stored[j]
-				j -= 1
-			}
-			stored[j + 1] = key
-		}
-	}
 	out.syms = stored
 }
 

@@ -1370,6 +1370,103 @@ test_resolve_name_compressed_scope_equivalence :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+test_cyclic_import_equals_and_export_star_no_stack_overflow :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	// 1. Self-referential and mutually-referential `import A = A.B;` (P0-1 trigger A).
+	f_ie := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "cyclic_ie.ts", `
+		import A = A.B;
+		import C = D.X;
+		import D = C.Y;
+	`, source.descriptor_ts(.Script))
+
+	// 2. Circular `export * from "./b"` + `export { x } from "./a"` (P0-1 trigger B).
+	f_a := parse_and_add(t, &pb, &pa, sp.Source_Id(2), "a.ts", `
+		export * from "./b";
+	`, source.descriptor_ts(.Module))
+	f_b := parse_and_add(t, &pb, &pa, sp.Source_Id(3), "b.ts", `
+		export { x } from "./a";
+	`, source.descriptor_ts(.Module))
+	f_c := parse_and_add(t, &pb, &pa, sp.Source_Id(4), "c.ts", `
+		import { x } from "./a";
+		export const y = x;
+	`, source.descriptor_ts(.Module))
+
+	// 3. Diamond `export *` via two distinct re-export aliases to the same leaf must NOT be ambiguous.
+	f_leaf := parse_and_add(t, &pb, &pa, sp.Source_Id(5), "leaf.ts", `
+		export const sharedVal = 42;
+	`, source.descriptor_ts(.Module))
+	f_left := parse_and_add(t, &pb, &pa, sp.Source_Id(6), "left.ts", `
+		export { sharedVal } from "./leaf";
+	`, source.descriptor_ts(.Module))
+	f_right := parse_and_add(t, &pb, &pa, sp.Source_Id(7), "right.ts", `
+		export { sharedVal } from "./leaf";
+	`, source.descriptor_ts(.Module))
+	f_diam := parse_and_add(t, &pb, &pa, sp.Source_Id(8), "diam.ts", `
+		export * from "./left";
+		export * from "./right";
+	`, source.descriptor_ts(.Module))
+
+	testing.expect(t, program_binder_set_module_edge(&pb, f_a.id, "./b", f_b.id) == nil, "edge a->b")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_b.id, "./a", f_a.id) == nil, "edge b->a")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_c.id, "./a", f_a.id) == nil, "edge c->a")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_left.id, "./leaf", f_leaf.id) == nil, "edge left->leaf")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_right.id, "./leaf", f_leaf.id) == nil, "edge right->leaf")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_diam.id, "./left", f_left.id) == nil, "edge diam->left")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_diam.id, "./right", f_right.id) == nil, "edge diam->right")
+	testing.expect(t, program_binder_link(&pb) == nil, "link")
+
+	// Trigger A: `import A = A.B;`, `import C = D.X; import D = C.Y;` terminate cleanly as unresolved aliases.
+	for name in ([?]string{"A", "C", "D"}) {
+		atom, ok := str.interner_lookup(&pb.interner, name)
+		testing.expect(t, ok, "interned cyclic import-equals name")
+		sym := resolve_name(&pb, f_ie.id, f_ie.prog.id, atom, SYMBOL_ALL_MASK)
+		testing.expect(t, sym != SYMBOL_ID_NONE, "cyclic import-equals symbol exists")
+		target, resolved := resolve_alias(&pb, sym)
+		testing.expect(t, !resolved, "cyclic import-equals must not resolve")
+		testing.expect_value(t, target, SYMBOL_ID_NONE)
+	}
+
+	// Trigger B: circular `export * from "./b"` + `export { x } from "./a"` terminates cleanly.
+	x_atom, x_ok := str.interner_lookup(&pb.interner, "x")
+	testing.expect(t, x_ok, "interned x")
+	exp_a, amb_a := resolve_module_export(&pb, f_a.id, x_atom)
+	testing.expect(t, !amb_a, "circular export* is not ambiguous")
+	// Even if `exp_a` points to `b`'s re-export alias, resolving that alias must terminate cleanly.
+	if exp_a != SYMBOL_ID_NONE {
+		target, res_ok := resolve_alias(&pb, exp_a)
+		testing.expect(t, !res_ok, "circular re-export alias must not resolve")
+		testing.expect_value(t, target, SYMBOL_ID_NONE)
+	}
+	imp_c := resolve_name(&pb, f_c.id, f_c.prog.id, x_atom, SYMBOL_ALL_MASK)
+	testing.expect(t, imp_c != SYMBOL_ID_NONE, "import x symbol exists in c.ts")
+	c_target, c_ok := resolve_alias(&pb, imp_c)
+	testing.expect(t, !c_ok, "import of circular export*+re-export must terminate cleanly")
+	testing.expect_value(t, c_target, SYMBOL_ID_NONE)
+
+	// Diamond `export *` across two re-export aliases to the same leaf resolves without ambiguity.
+	sv_atom, sv_ok := str.interner_lookup(&pb.interner, "sharedVal")
+	testing.expect(t, sv_ok, "interned sharedVal")
+	diam_sym, diam_amb := resolve_module_export(&pb, f_diam.id, sv_atom)
+	testing.expect(t, !diam_amb, "diamond export* to same leaf is not ambiguous")
+	testing.expect(t, diam_sym != SYMBOL_ID_NONE, "diamond export* finds symbol")
+	diam_target, diam_res := resolve_alias(&pb, diam_sym)
+	testing.expect(t, diam_res && diam_target != SYMBOL_ID_NONE, "diamond target resolves to leaf")
+	leaf_sym, leaf_amb := resolve_module_export(&pb, f_leaf.id, sv_atom)
+	testing.expect(t, !leaf_amb && diam_target == leaf_sym, "diamond resolves to exact leaf symbol")
+}
+
 @(private = "file")
 _join_path :: proc(a, b: string, allocator: mem.Allocator) -> string {
 	buf, _ := make([]u8, len(a) + 1 + len(b), allocator)

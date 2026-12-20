@@ -1083,6 +1083,10 @@ _merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id) {
 							delete(tgts, c.heap_alloc)
 						}
 					}
+					if len(srcs) != total || len(tgts) != total {
+						c.oom = true
+						return
+					}
 					n_tp := min(len(tobj.type_params), len(ref_obj.type_args))
 					for i in 0 ..< n_tp {
 						srcs[i] = tobj.type_params[i]
@@ -2526,11 +2530,19 @@ get_property_of_type :: proc(
 		defer if members_heap {
 			delete(members_copy, c.heap_alloc)
 		}
+		if len(members_copy) != len(u.types) {
+			c.oom = true
+			return {}, false
+		}
 
 		prop_stack: [16]ct.Type_Id = ---
 		prop_types, prop_heap := _stack_or_heap_alloc(ct.Type_Id, prop_stack[:], len(members_copy), c.heap_alloc)
 		defer if prop_heap {
 			delete(prop_types, c.heap_alloc)
+		}
+		if len(prop_types) != len(members_copy) {
+			c.oom = true
+			return {}, false
 		}
 		any_opt := false
 		any_ro := false

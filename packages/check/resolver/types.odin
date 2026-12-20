@@ -100,27 +100,134 @@ _os_realpath :: proc(_: rawptr, path: string, a: ^arena.Arena) -> (string, bool)
 	}
 
 	MAX_SYMLINK_HOPS :: 40
+	tmp := arena.temp_begin(a)
 	alloc := arena.allocator(a)
 
 	cur := path
 	if cur[0] != '/' {
 		abs, abs_err := os.get_absolute_path(cur, alloc)
-		if abs_err == nil && len(abs) > 0 {
-			cur = abs
+		if abs_err != nil || len(abs) == 0 {
+			arena.temp_end(tmp)
+			return "", false
 		}
+		cur = abs
 	}
 
-	for _ in 0 ..< MAX_SYMLINK_HOPS {
-		target, link_err := os.read_link(cur, alloc)
-		if link_err != nil {
+	if cur[0] != '/' {
+		norm := normalize_path(a, cur)
+		if len(norm) <= 4096 {
+			out_buf: [4096]u8 = ---
+			copy(out_buf[:len(norm)], norm)
+			out_len := len(norm)
+			arena.temp_end(tmp)
+			final, a_err := arena.alloc_string(a, string(out_buf[:out_len]))
+			if a_err != nil {
+				return "", false
+			}
+			return final, true
+		}
+		return norm, true
+	}
+
+	resolved := "/"
+	rest := cur[1:]
+	hops := 0
+
+	for len(rest) > 0 {
+		skip := 0
+		for skip < len(rest) && rest[skip] == '/' {
+			skip += 1
+		}
+		rest = rest[skip:]
+		if len(rest) == 0 {
 			break
 		}
-		if len(target) > 0 && target[0] == '/' {
-			cur = normalize_path(a, target)
+
+		sep := 0
+		for sep < len(rest) && rest[sep] != '/' {
+			sep += 1
+		}
+		comp := rest[:sep]
+		if sep < len(rest) {
+			rest = rest[sep + 1:]
 		} else {
-			cur = join_path(a, dirname(cur), target)
+			rest = ""
+		}
+
+		if comp == "." {
+			continue
+		}
+		if comp == ".." {
+			resolved = dirname(resolved)
+			continue
+		}
+
+		next: string
+		if resolved == "/" {
+			n_str, n_err := arena.alloc_concat(a, "/", comp)
+			if n_err != nil {
+				arena.temp_end(tmp)
+				return "", false
+			}
+			next = n_str
+		} else {
+			n_str, n_err := arena.alloc_concat(a, resolved, "/", comp)
+			if n_err != nil {
+				arena.temp_end(tmp)
+				return "", false
+			}
+			next = n_str
+		}
+
+		if target, link_err := os.read_link(next, alloc); link_err == nil {
+			hops += 1
+			if hops > MAX_SYMLINK_HOPS {
+				arena.temp_end(tmp)
+				return "", false
+			}
+			if len(target) == 0 {
+				continue
+			}
+			if target[0] == '/' {
+				resolved = "/"
+				t_rel := target[1:]
+				if len(rest) > 0 {
+					joined, j_err := arena.alloc_concat(a, t_rel, "/", rest)
+					if j_err != nil {
+						arena.temp_end(tmp)
+						return "", false
+					}
+					rest = joined
+				} else {
+					rest = t_rel
+				}
+			} else {
+				if len(rest) > 0 {
+					joined, j_err := arena.alloc_concat(a, target, "/", rest)
+					if j_err != nil {
+						arena.temp_end(tmp)
+						return "", false
+					}
+					rest = joined
+				} else {
+					rest = target
+				}
+			}
+		} else {
+			resolved = next
 		}
 	}
 
-	return normalize_path(a, cur), true
+	if len(resolved) <= 4096 {
+		out_buf: [4096]u8 = ---
+		copy(out_buf[:len(resolved)], resolved)
+		out_len := len(resolved)
+		arena.temp_end(tmp)
+		final, a_err := arena.alloc_string(a, string(out_buf[:out_len]))
+		if a_err != nil {
+			return "", false
+		}
+		return final, true
+	}
+	return resolved, true
 }

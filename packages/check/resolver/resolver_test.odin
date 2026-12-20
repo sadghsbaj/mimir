@@ -1317,3 +1317,115 @@ test_extra_source_extensions_relative_and_package_exports :: proc(t: ^testing.T)
 		testing.expect_value(t, m_dts.resolved_path, "/app/src/Legacy.d.svelte.ts")
 	}
 }
+
+@(test)
+test_package_exports_backslash_traversal_blocked :: proc(t: ^testing.T) {
+	fs: Mem_FS
+	mem_fs_init(&fs)
+	defer mem_fs_destroy(&fs)
+
+	mem_fs_add_file(&fs, "/proj/secret.js", "export const leaked = true;")
+	mem_fs_add_file(&fs, "/proj/node_modules/pkg/package.json", `{
+		"name": "pkg",
+		"exports": {
+			"./*": "./dist/*",
+			"./escape-bs": "./dist\\..\\..\\..\\secret.js",
+			"./escape-slash": "./dist/../../../secret.js",
+			"./ok": "./dist/ok.js"
+		}
+	}`)
+	mem_fs_add_file(&fs, "/proj/node_modules/pkg/dist/ok.js", "export const ok = 1;")
+	mem_fs_add_file(&fs, "/proj/src/index.ts", "")
+
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a, {reserve_size = 1024 * 1024, commit_size = 64 * 1024}), nil)
+	defer arena.destroy(&a)
+
+	r: Resolver
+	resolver_init(&r, &a, mem_fs_hooks(&fs), Resolve_Options{
+		mode     = .Bundler,
+		base_dir = "/proj",
+	})
+	defer resolver_destroy(&r)
+
+	// Valid export inside package still resolves cleanly.
+	m_ok := resolve_module(&r, "/proj/src/index.ts", "pkg/ok", .ESM_Import)
+	testing.expect(t, resolved_is_found(m_ok))
+	testing.expect_value(t, m_ok.resolved_path, "/proj/node_modules/pkg/dist/ok.js")
+
+	// Backslash and forward-slash traversals via wildcard subpath or literal target MUST be blocked.
+	traversal_specs := [?]string{
+		"pkg/..\\..\\..\\secret.js",
+		"pkg/sub\\..\\..\\..\\..\\secret.js",
+		"pkg/../../../secret.js",
+		"pkg/escape-bs",
+		"pkg/escape-slash",
+	}
+	for spec in traversal_specs {
+		m := resolve_module(&r, "/proj/src/index.ts", spec, .ESM_Import)
+		testing.expect(t, !resolved_is_found(m), "path traversal in package.json exports must be blocked")
+	}
+}
+
+@(test)
+test_os_realpath_ancestor_symlink_and_loop_detection :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a, {reserve_size = 1024 * 1024, commit_size = 64 * 1024}), nil)
+	defer arena.destroy(&a)
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-resolver-rp-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer delete(tmp_dir, context.allocator)
+	defer _ = os.remove_all(tmp_dir)
+
+	// Layout:
+	//   <tmp>/packages/pkg/dist/index.js
+	//   <tmp>/app/node_modules/pkg -> ../../packages/pkg
+	real_dist := strings.concatenate({tmp_dir, "/packages/pkg/dist"}, context.allocator)
+	defer delete(real_dist, context.allocator)
+	testing.expect_value(t, os.make_directory_all(real_dist), nil)
+
+	real_index := strings.concatenate({real_dist, "/index.js"}, context.allocator)
+	defer delete(real_index, context.allocator)
+	testing.expect_value(t, os.write_entire_file(real_index, "export const x = 1;\n"), nil)
+
+	nm_dir := strings.concatenate({tmp_dir, "/app/node_modules"}, context.allocator)
+	defer delete(nm_dir, context.allocator)
+	testing.expect_value(t, os.make_directory_all(nm_dir), nil)
+
+	nm_pkg_link := strings.concatenate({nm_dir, "/pkg"}, context.allocator)
+	defer delete(nm_pkg_link, context.allocator)
+	testing.expect_value(t, os.symlink("../../packages/pkg", nm_pkg_link), nil)
+
+	via_link := strings.concatenate({nm_pkg_link, "/dist/index.js"}, context.allocator)
+	defer delete(via_link, context.allocator)
+
+	hooks := os_fs_hooks()
+	// Canonicalize temp dir itself first (e.g. /var -> /private/var on macOS).
+	canon_real_index, canon_ok := hooks.realpath(nil, real_index, &a)
+	testing.expect(t, canon_ok)
+
+	rp, rp_ok := hooks.realpath(nil, via_link, &a)
+	testing.expect(t, rp_ok, "symlinked ancestor directory must resolve")
+	testing.expect_value(t, rp, canon_real_index)
+
+	// Symlink loops (self-loop and mutual 2-cycle) must exhaust MAX_SYMLINK_HOPS and return ("", false).
+	loop_self := strings.concatenate({tmp_dir, "/self_loop"}, context.allocator)
+	defer delete(loop_self, context.allocator)
+	testing.expect_value(t, os.symlink("self_loop", loop_self), nil)
+
+	lp1, lp1_ok := hooks.realpath(nil, loop_self, &a)
+	testing.expect(t, !lp1_ok, "self-referential symlink loop must return ok=false")
+	testing.expect_value(t, lp1, "")
+
+	loop_a := strings.concatenate({tmp_dir, "/loop_a"}, context.allocator)
+	loop_b := strings.concatenate({tmp_dir, "/loop_b"}, context.allocator)
+	defer delete(loop_a, context.allocator)
+	defer delete(loop_b, context.allocator)
+	testing.expect_value(t, os.symlink("loop_b", loop_a), nil)
+	testing.expect_value(t, os.symlink("loop_a", loop_b), nil)
+
+	lp2, lp2_ok := hooks.realpath(nil, loop_a, &a)
+	testing.expect(t, !lp2_ok, "mutual symlink loop must return ok=false")
+	testing.expect_value(t, lp2, "")
+}

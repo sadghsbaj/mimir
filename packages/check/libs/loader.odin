@@ -192,9 +192,24 @@ cache_load_lib :: proc(
 		return nil, false
 	}
 
-	// Normalize canonical lib filename when recognized; allow custom names for VFS tests.
+	// Normalize canonical lib filename when recognized; allow safe custom names for VFS tests.
 	canon, is_known := canonical_lib_filename(name)
 	key := canon if is_known else name
+	if !is_known && !_is_safe_lib_name(key) {
+		if bag != nil {
+			diag.bag_push(bag, diag.Diagnostic{
+				span      = sp.SPAN_EMPTY,
+				source_id = sp.SOURCE_ID_NONE,
+				code      = diag.DIAG_T_CANNOT_FIND_LIB,
+				severity  = .Error,
+				tag       = "libs.not_found",
+				expected  = "lib.*.d.ts",
+				found     = key,
+				hint      = "invalid standard library name",
+			})
+		}
+		return nil, false
+	}
 
 	if existing, hit := c.units[key]; hit {
 		return existing, !existing.has_errors
@@ -254,7 +269,6 @@ cache_load_libs :: proc(
 
 	pending, pend_err := make([dynamic]^Lib_Unit, 0, 64, c.allocator)
 	if pend_err != .None {
-		delete(visited)
 		delete(out)
 		return Lib_Set{has_errors = true}
 	}
@@ -397,6 +411,21 @@ discover_lib_dag :: proc(
 ) -> bool {
 	canon, is_known := canonical_lib_filename(name)
 	key := canon if is_known else name
+	if !is_known && !_is_safe_lib_name(key) {
+		if bag != nil {
+			diag.bag_push(bag, diag.Diagnostic{
+				span      = sp.SPAN_EMPTY,
+				source_id = sp.SOURCE_ID_NONE,
+				code      = diag.DIAG_T_CANNOT_FIND_LIB,
+				severity  = .Error,
+				tag       = "libs.not_found",
+				expected  = "lib.*.d.ts",
+				found     = key,
+				hint      = "invalid standard library name",
+			})
+		}
+		return false
+	}
 
 	if state, seen := visited[key]; seen {
 		// Cycle (VISIT_IN_PROGRESS) or already emitted (VISIT_DONE): skip cleanly without infinite recursion.
@@ -603,6 +632,9 @@ parse_pending_lib_units :: proc(
 		}
 		diag.bag_destroy(&slots[wi].diags)
 	}
+	if bag != nil {
+		diag.bag_sort_and_dedup(bag)
+	}
 	return any_err
 }
 
@@ -655,6 +687,10 @@ read_lib_file :: proc(
 	text: string,
 	ok: bool,
 ) {
+	if !_is_safe_lib_name(canonical_filename) {
+		return "", "", false
+	}
+
 	reader := c.reader
 	if reader == nil {
 		reader = tsconfig.default_os_file_reader

@@ -237,6 +237,24 @@ source_tree_lib_filename :: proc "contextless" (canonical: string) -> string {
 	return canonical
 }
 
+// Reject empty names, path separators (`/`, `\`), NUL bytes, and parent-directory traversal (`..`).
+@(private = "package", require_results)
+_is_safe_lib_name :: proc "contextless" (name: string) -> bool {
+	if len(name) == 0 || name == "." || name == ".." {
+		return false
+	}
+	for i in 0 ..< len(name) {
+		ch := name[i]
+		if ch == '/' || ch == '\\' || ch == 0 {
+			return false
+		}
+		if ch == '.' && i + 1 < len(name) && name[i + 1] == '.' {
+			return false
+		}
+	}
+	return true
+}
+
 // Scan `prog.comments` for `.Is_Triple_Slash` `/// <reference lib="..." />` directives,
 // returning a deduplicated slice of referenced lib names (canonicalized when recognized) in source order.
 @(require_results)
@@ -263,11 +281,14 @@ extract_reference_libs :: proc(
 			continue
 		}
 
-		// Canonicalize known lib names; preserve custom names (lowercased/cloned) for VFS tests.
+		// Canonicalize known lib names; preserve safe custom names for VFS tests and reject path traversal.
 		resolved: string
 		if canon, is_known := canonical_lib_filename(lib_ref); is_known {
 			resolved = canon
 		} else {
+			if !_is_safe_lib_name(lib_ref) {
+				continue
+			}
 			cloned, _ := arena.alloc_string(a, lib_ref)
 			resolved = cloned
 		}
@@ -352,6 +373,10 @@ extract_reference_libs_from_text :: proc(
 					if canon, is_known := canonical_lib_filename(lib_ref); is_known {
 						resolved = canon
 					} else {
+						if !_is_safe_lib_name(lib_ref) {
+							i = line_end
+							continue
+						}
 						cloned, _ := arena.alloc_string(a, lib_ref)
 						resolved = cloned
 					}

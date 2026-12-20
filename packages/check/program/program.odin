@@ -969,7 +969,11 @@ _load_files_internal :: proc(
 				bg_lib_task.opts = &p.options
 				bg_lib_task.alloc = allocator
 				bg_lib_thread = thread.create_and_start_with_data(&bg_lib_task, _bg_lib_preload_worker)
-				bg_lib_started = (bg_lib_thread != nil)
+				if bg_lib_thread != nil {
+					bg_lib_started = true
+				} else {
+					diag.bag_destroy(&bg_lib_task.diags)
+				}
 			}
 		}
 	}
@@ -2295,6 +2299,9 @@ _fs_hooks_as_file_reader :: proc(path: string, alloc: mem.Allocator, ud: rawptr)
 }
 
 @(private = "package")
+MAX_WALK_DEPTH :: 256
+
+@(private = "package")
 _walk_tsconfig_dir_portable :: proc(
 	a: ^arena.Arena,
 	cfg: ^tsconfig.Tsconfig,
@@ -2303,7 +2310,11 @@ _walk_tsconfig_dir_portable :: proc(
 	extra_exts: []string,
 	out: ^[dynamic]string,
 	scratch_alloc: mem.Allocator,
+	depth: int = 0,
 ) {
+	if depth >= MAX_WALK_DEPTH {
+		return
+	}
 	entries, err := os.read_all_directory_by_path(abs_dir, scratch_alloc)
 	if err != nil {
 		return
@@ -2337,8 +2348,8 @@ _walk_tsconfig_dir_portable :: proc(
 			if !cfg.has_exclude && tsconfig.is_default_excluded(name) {
 				continue
 			}
-			_walk_tsconfig_dir_portable(a, cfg, child_abs, child_rel, extra_exts, out, scratch_alloc)
-		} else if fi.type == .Regular || fi.type == .Symlink {
+			_walk_tsconfig_dir_portable(a, cfg, child_abs, child_rel, extra_exts, out, scratch_alloc, depth + 1)
+		} else if fi.type == .Regular || (fi.type == .Symlink && os.is_file(child_abs)) {
 			if tsconfig.tsconfig_matches_file_with_extensions(cfg, child_rel, extra_exts) {
 				_, _ = append(out, child_abs)
 			}

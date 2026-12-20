@@ -409,6 +409,10 @@ _check_template_literal :: proc(
 	defer if et_heap {
 		delete(expr_types, c.heap_alloc)
 	}
+	if len(expr_types) != len(e.expressions) {
+		c.oom = true
+		return ct.TYPE_STRING
+	}
 	for sub, i in e.expressions {
 		t := check_expr(c, file_id, sub)
 		expr_types[i] = t
@@ -438,6 +442,10 @@ _check_template_literal :: proc(
 	texts, texts_heap := _stack_or_heap_alloc(string, texts_stack[:], len(e.quasis), c.heap_alloc)
 	defer if texts_heap {
 		delete(texts, c.heap_alloc)
+	}
+	if len(texts) != len(e.quasis) {
+		c.oom = true
+		return ct.TYPE_STRING
 	}
 	for &q, i in e.quasis {
 		texts[i] = string(q.cooked)

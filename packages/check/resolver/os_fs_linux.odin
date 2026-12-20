@@ -103,10 +103,11 @@ _os_read_file :: proc(_: rawptr, path: string, a: ^arena.Arena) -> (string, bool
 			if total == 0 {
 				return "", true
 			}
-			dst, a_err := arena.alloc_slice(a, u8, total)
+			raw_dst, a_err := arena.alloc_bytes_raw(a, uint(total), 1)
 			if a_err != nil {
 				return "", false
 			}
+			dst := ([^]u8)(raw_dst)[:total]
 			copy(dst, buf[:total])
 			return string(dst), true
 		}
@@ -129,10 +130,11 @@ _os_read_file_large :: #force_no_inline proc(
 	st_err := linux.statx(fd, "", {.EMPTY_PATH}, {.SIZE}, &st)
 	if st_err == .NONE && st.size >= u64(len(initial)) && st.size <= u64(max(int)) {
 		size := int(st.size)
-		dst, a_err := arena.alloc_slice(a, u8, size)
+		raw_dst, a_err := arena.alloc_bytes_raw(a, uint(size), 1)
 		if a_err != nil {
 			return "", false
 		}
+		dst := ([^]u8)(raw_dst)[:size]
 		copy(dst, initial)
 		total := len(initial)
 		reached_eof := false

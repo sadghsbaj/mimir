@@ -72,9 +72,26 @@ _statx_follow_is_reg :: proc "contextless" (cpath: cstring) -> bool {
 	return err == .NONE && (st.mode & linux.S_IFMT) == linux.S_IFREG
 }
 
+@(private = "file")
+_Walk_Scratch :: struct {
+	dir_cstr_buf: [4096]u8,
+	dent_buf:     [16 * 1024]u8,
+	rel_buf:      [1024]u8,
+	abs_buf:      [4096]u8,
+}
+
+@(private = "file")
+_Walk_Work_Item :: struct {
+	abs_dir: string,
+	rel_dir: string,
+	depth:   int,
+}
+
 // Fast Linux directory discovery using `getdents64` + `d_type`, avoiding per-entry `statx` /
 // `readlink` syscalls for regular files and subdirectories while falling back to `statx` for
 // `DT_UNKNOWN` and `DT_LNK` entries to preserve exact OS and symlink semantics.
+// Uses a single heap-allocated scratch struct and an explicit iterative DFS worklist capped at
+// `MAX_WALK_DEPTH` so deep directory trees use O(1) stack space.
 @(private = "package")
 _walk_tsconfig_dir :: proc(
 	a: ^arena.Arena,
@@ -85,121 +102,154 @@ _walk_tsconfig_dir :: proc(
 	out: ^[dynamic]string,
 	scratch_alloc: mem.Allocator,
 ) {
-	dir_cstr_buf: [4096]u8 = ---
-	dir_cstr, cstr_ok := _copy_path_cstr(dir_cstr_buf[:], abs_dir)
-	if !cstr_ok {
-		_walk_tsconfig_dir_portable(a, cfg, abs_dir, rel_dir, extra_exts, out, scratch_alloc)
+	scratch, sc_err := new(_Walk_Scratch, scratch_alloc)
+	if sc_err != .None || scratch == nil {
 		return
 	}
+	defer free(scratch, scratch_alloc)
 
-	fd, open_err := linux.open(dir_cstr, {.DIRECTORY, .CLOEXEC})
-	if open_err != .NONE {
+	work, w_err := make([dynamic]_Walk_Work_Item, 0, 32, scratch_alloc)
+	if w_err != .None {
 		return
 	}
+	defer delete(work)
 
-	subdirs, sd_err := make([dynamic]string, 0, 8, scratch_alloc)
+	subdirs, sd_err := make([dynamic]string, 0, 32, scratch_alloc)
 	if sd_err != .None {
-		_ = linux.close(fd)
 		return
 	}
 	defer delete(subdirs)
 
-	dent_buf: [16 * 1024]u8 = ---
-	rel_buf: [1024]u8 = ---
-	abs_buf: [4096]u8 = ---
+	if _, app_err := append(&work, _Walk_Work_Item{
+		abs_dir = abs_dir,
+		rel_dir = rel_dir,
+		depth   = 0,
+	}); app_err != .None {
+		return
+	}
 
-	for {
-		written, gerr := linux.getdents(fd, dent_buf[:])
-		if gerr == .EINTR {
+	for len(work) > 0 {
+		item := pop(&work)
+		if item.depth >= MAX_WALK_DEPTH {
 			continue
 		}
-		if gerr != .NONE || written <= 0 {
-			break
+
+		dir_cstr, cstr_ok := _copy_path_cstr(scratch.dir_cstr_buf[:], item.abs_dir)
+		if !cstr_ok {
+			_walk_tsconfig_dir_portable(a, cfg, item.abs_dir, item.rel_dir, extra_exts, out, scratch_alloc, item.depth)
+			continue
 		}
 
-		offset := 0
-		for d in linux.dirent_iterate_buf(dent_buf[:written], &offset) {
-			name := linux.dirent_name(d)
-			if len(name) == 0 || name == "." || name == ".." {
+		fd, open_err := linux.open(dir_cstr, {.DIRECTORY, .CLOEXEC})
+		if open_err != .NONE {
+			continue
+		}
+
+		clear(&subdirs)
+
+		for {
+			written, gerr := linux.getdents(fd, scratch.dent_buf[:])
+			if gerr == .EINTR {
 				continue
 			}
+			if gerr != .NONE || written <= 0 {
+				break
+			}
 
-			is_dir := false
-			is_reg := false
-
-			#partial switch d.type {
-			case .DIR:
-				is_dir = true
-			case .REG:
-				is_reg = true
-			case .LNK:
-				if child_cstr, _, ok := _join_dir_entry_cstr(abs_buf[:], abs_dir, name); ok {
-					is_reg = _statx_follow_is_reg(child_cstr)
+			offset := 0
+			for d in linux.dirent_iterate_buf(scratch.dent_buf[:written], &offset) {
+				name := linux.dirent_name(d)
+				if len(name) == 0 || name == "." || name == ".." {
+					continue
 				}
-			case .UNKNOWN:
-				if child_cstr, _, ok := _join_dir_entry_cstr(abs_buf[:], abs_dir, name); ok {
-					st: linux.Statx = ---
-					if linux.statx(linux.AT_FDCWD, child_cstr, {.SYMLINK_NOFOLLOW}, {.TYPE}, &st) == .NONE {
-						switch st.mode & linux.S_IFMT {
-						case linux.S_IFDIR:
-							is_dir = true
-						case linux.S_IFREG:
-							is_reg = true
-						case linux.S_IFLNK:
-							is_reg = _statx_follow_is_reg(child_cstr)
+
+				is_dir := false
+				is_reg := false
+
+				#partial switch d.type {
+				case .DIR:
+					is_dir = true
+				case .REG:
+					is_reg = true
+				case .LNK:
+					if child_cstr, _, ok := _join_dir_entry_cstr(scratch.abs_buf[:], item.abs_dir, name); ok {
+						is_reg = _statx_follow_is_reg(child_cstr)
+					}
+				case .UNKNOWN:
+					if child_cstr, _, ok := _join_dir_entry_cstr(scratch.abs_buf[:], item.abs_dir, name); ok {
+						st: linux.Statx = ---
+						if linux.statx(linux.AT_FDCWD, child_cstr, {.SYMLINK_NOFOLLOW}, {.TYPE}, &st) == .NONE {
+							switch st.mode & linux.S_IFMT {
+							case linux.S_IFDIR:
+								is_dir = true
+							case linux.S_IFREG:
+								is_reg = true
+							case linux.S_IFLNK:
+								is_reg = _statx_follow_is_reg(child_cstr)
+							}
 						}
 					}
 				}
-			}
 
-			if is_dir {
-				if name == ".git" {
-					continue
-				}
-				if !cfg.has_exclude && tsconfig.is_default_excluded(name) {
-					continue
-				}
-				owned_name, name_err := arena.alloc_string(a, name)
-				if name_err == nil {
-					_, _ = append(&subdirs, owned_name)
-				}
-			} else if is_reg {
-				child_rel, rel_ok := _join_dir_entry_buf(rel_buf[:], rel_dir, name)
-				if !rel_ok {
-					if len(rel_dir) == 0 {
-						child_rel, _ = arena.alloc_string(a, name)
-					} else {
-						child_rel, _ = arena.alloc_concat(a, rel_dir, "/", name)
+				if is_dir {
+					if name == ".git" {
+						continue
 					}
-				}
-				if tsconfig.tsconfig_matches_file_with_extensions(cfg, child_rel, extra_exts) {
-					child_abs: string
-					if abs_joined, abs_ok := _join_dir_entry_buf(abs_buf[:], abs_dir, name); abs_ok {
-						child_abs, _ = arena.alloc_string(a, abs_joined)
-					} else {
-						child_abs = _join_norm_arena(a, abs_dir, name)
+					if !cfg.has_exclude && tsconfig.is_default_excluded(name) {
+						continue
 					}
-					_, _ = append(out, child_abs)
+					owned_name, name_err := arena.alloc_string(a, name)
+					if name_err == nil {
+						_, _ = append(&subdirs, owned_name)
+					}
+				} else if is_reg {
+					child_rel, rel_ok := _join_dir_entry_buf(scratch.rel_buf[:], item.rel_dir, name)
+					if !rel_ok {
+						if len(item.rel_dir) == 0 {
+							child_rel, _ = arena.alloc_string(a, name)
+						} else {
+							child_rel, _ = arena.alloc_concat(a, item.rel_dir, "/", name)
+						}
+					}
+					if tsconfig.tsconfig_matches_file_with_extensions(cfg, child_rel, extra_exts) {
+						child_abs: string
+						if abs_joined, abs_ok := _join_dir_entry_buf(scratch.abs_buf[:], item.abs_dir, name); abs_ok {
+							child_abs, _ = arena.alloc_string(a, abs_joined)
+						} else {
+							child_abs = _join_norm_arena(a, item.abs_dir, name)
+						}
+						_, _ = append(out, child_abs)
+					}
 				}
 			}
 		}
-	}
 
-	// Close directory descriptor BEFORE recursing to bound open FD count on deep trees.
-	_ = linux.close(fd)
+		// Close directory descriptor BEFORE descending to bound open FD count on deep trees.
+		_ = linux.close(fd)
 
-	if len(subdirs) > 1 {
-		slice.sort(subdirs[:])
-	}
-
-	for name in subdirs {
-		child_rel: string
-		if len(rel_dir) == 0 {
-			child_rel = name
-		} else {
-			child_rel, _ = arena.alloc_concat(a, rel_dir, "/", name)
+		if item.depth + 1 >= MAX_WALK_DEPTH || len(subdirs) == 0 {
+			continue
 		}
-		child_abs := _join_norm_arena(a, abs_dir, name)
-		_walk_tsconfig_dir(a, cfg, child_abs, child_rel, extra_exts, out, scratch_alloc)
+
+		if len(subdirs) > 1 {
+			slice.sort(subdirs[:])
+		}
+
+		// Push in reverse order so popping visits subdirectories in ascending lexicographical DFS order.
+		for i := len(subdirs) - 1; i >= 0; i -= 1 {
+			name := subdirs[i]
+			child_rel: string
+			if len(item.rel_dir) == 0 {
+				child_rel = name
+			} else {
+				child_rel, _ = arena.alloc_concat(a, item.rel_dir, "/", name)
+			}
+			child_abs := _join_norm_arena(a, item.abs_dir, name)
+			_, _ = append(&work, _Walk_Work_Item{
+				abs_dir = child_abs,
+				rel_dir = child_rel,
+				depth   = item.depth + 1,
+			})
+		}
 	}
 }

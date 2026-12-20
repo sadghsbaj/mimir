@@ -77,7 +77,7 @@ default_os_file_reader :: proc(
 			if total == 0 {
 				return "", true
 			}
-			dst, m_err := make([]u8, total, alloc)
+			dst, m_err := non_zero_make([]u8, total, alloc)
 			if m_err != .None {
 				return "", false
 			}
@@ -103,7 +103,7 @@ _read_file_large :: #force_no_inline proc(
 	st_err := linux.statx(fd, "", {.EMPTY_PATH}, {.SIZE}, &st)
 	if st_err == .NONE && st.size >= u64(len(initial)) && st.size <= u64(max(int)) {
 		size := int(st.size)
-		dst, m_err := make([]u8, size, alloc)
+		dst, m_err := non_zero_make([]u8, size, alloc)
 		if m_err != .None {
 			return "", false
 		}

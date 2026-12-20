@@ -1,5 +1,6 @@
 package checker
 
+import "core:fmt"
 import "core:log"
 import "core:strings"
 import "core:testing"
@@ -1038,5 +1039,68 @@ test_flow_advanced_edge_cases :: proc(t: ^testing.T) {
 		`)
 		defer check_memory_result_destroy(&res)
 		_flow_expect_code(t, &res, diag.DIAG_T_DEFINITE_ASSIGNMENT)
+	}
+}
+
+@(test)
+test_flow_mutated_symbols_heap_spill_sort_dedup :: proc(t: ^testing.T) {
+	// Generate > 32 mutated symbols (64 distinct symbols, each mutated twice in non-monotonic order)
+	// to exercise `_Mutated_Sym_Collector` heap spill, O(m log m) sort+dedup, and binary search lookup.
+	build_many_mutated :: proc(capture_check: string, allocator := context.allocator) -> string {
+		b: strings.Builder
+		strings.builder_init(&b, allocator)
+		strings.write_string(&b, "function manyMutated(cond: boolean, unmut: string | number): () => number {\n")
+		for i in 0 ..< 64 {
+			fmt.sbprintf(&b, "\tlet m%d: string | number = \"init\";\n", i)
+		}
+		// Mutate in reverse order and twice each to stress unsorted + duplicate heap collection.
+		for i := 63; i >= 0; i -= 1 {
+			fmt.sbprintf(&b, "\tif (cond) {{ m%d = %d; m%d = \"again\"; }}\n", i, i, i)
+		}
+		strings.write_string(&b, capture_check)
+		strings.write_string(&b, "}\n")
+		return strings.to_string(b)
+	}
+
+	// 1. Unmutated parameter `unmut` stays narrowed inside closure even when 64 other symbols are mutated.
+	{
+		src := build_many_mutated(`
+	if (typeof unmut === "string") {
+		return () => unmut.length;
+	}
+	return () => 0;
+`)
+		defer delete(src, context.allocator)
+		res := _flow_check(src)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_ok(t, &res)
+	}
+
+	// 2. First mutated symbol `m0` must NOT retain narrowing across closure boundary.
+	{
+		src := build_many_mutated(`
+	if (typeof m0 === "string") {
+		return () => m0.length;
+	}
+	return () => 0;
+`)
+		defer delete(src, context.allocator)
+		res := _flow_check(src)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
+	}
+
+	// 3. Last mutated symbol `m63` (well past inline 32 spill) must NOT retain narrowing across closure boundary.
+	{
+		src := build_many_mutated(`
+	if (typeof m63 === "string") {
+		return () => m63.length;
+	}
+	return () => 0;
+`)
+		defer delete(src, context.allocator)
+		res := _flow_check(src)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
 	}
 }

@@ -413,3 +413,138 @@ test_official_typescript_libs_real_world :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(private = "file")
+_Fail_After_Alloc :: struct {
+	backing:    mem.Allocator,
+	allow_left: int,
+}
+
+@(private = "file")
+_fail_after_alloc_proc :: proc(
+	allocator_data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	fa := (^_Fail_After_Alloc)(allocator_data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		if fa.allow_left <= 0 {
+			return nil, .Out_Of_Memory
+		}
+		fa.allow_left -= 1
+	}
+	return fa.backing.procedure(fa.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(test)
+test_cache_load_libs_oom_no_double_free :: proc(t: ^testing.T) {
+	// Sweep exact OOM points in `cache_load_libs` (including `visited` succeeding and `pending` failing)
+	// to ensure zero double-frees and zero leaks under both tracking allocator and ASan.
+	for allow in 0 ..= 3 {
+		fa := _Fail_After_Alloc{
+			backing    = context.allocator,
+			allow_left = 100, // allow cache_init to succeed first
+		}
+		f_alloc := mem.Allocator{
+			procedure = _fail_after_alloc_proc,
+			data      = &fa,
+		}
+
+		cache: Lib_Cache
+		testing.expect_value(t, cache_init(&cache, Lib_Cache_Options{
+			lib_dir = "/libs",
+		}, f_alloc), nil)
+		defer cache_destroy(&cache)
+
+		fa.allow_left = allow
+		roots := [1]string{"es5"}
+		set := cache_load_libs(&cache, roots[:], context.allocator)
+		defer lib_set_destroy(&set, context.allocator)
+		testing.expect(t, set.has_errors, "OOM during cache_load_libs sets has_errors")
+	}
+}
+
+@(test)
+test_lib_path_traversal_rejected :: proc(t: ^testing.T) {
+	vfs := Vfs{
+		entries = []Vfs_Entry{
+			{
+				path = "/secret.d.ts",
+				body = `declare const SECRET: string;`,
+			},
+			{
+				path = "/libs/../secret.d.ts",
+				body = `declare const SECRET_REL: string;`,
+			},
+			{
+				path = "/libs/..\\secret.d.ts",
+				body = `declare const SECRET_BS: string;`,
+			},
+			{
+				path = "/libs/sub/nested.d.ts",
+				body = `declare const NESTED: string;`,
+			},
+			{
+				path = "/libs/lib.es5.d.ts",
+				body = `
+					/// <reference lib="../secret.d.ts" />
+					/// <reference lib="..\\secret.d.ts" />
+					/// <reference lib="sub/nested.d.ts" />
+					/// <reference lib="sub\\nested.d.ts" />
+					/// <reference lib=".." />
+					interface Object { toString(): string; }
+				`,
+			},
+		},
+	}
+
+	cache: Lib_Cache
+	testing.expect_value(t, cache_init(&cache, Lib_Cache_Options{
+		lib_dir   = "/libs",
+		reader    = vfs_reader,
+		user_data = &vfs,
+	}, context.allocator), nil)
+	defer cache_destroy(&cache)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	// 1. Direct traversal attempts via `cache_load_lib` must be rejected before invoking reader.
+	bad_names := [?]string{
+		"../secret.d.ts",
+		"..\\secret.d.ts",
+		"sub/nested.d.ts",
+		"sub\\nested.d.ts",
+		"..",
+		".",
+		"foo..bar.d.ts",
+	}
+	for bad in bad_names {
+		u, ok := cache_load_lib(&cache, bad, &bag)
+		testing.expect(t, !ok && u == nil, "unsafe lib name must be rejected")
+	}
+	testing.expect_value(t, vfs.read_count, 0)
+	testing.expect_value(t, len(bag.items), len(bad_names))
+
+	// 2. Direct traversal via `cache_load_libs` must also fail before touching reader.
+	bad_set := cache_load_libs(&cache, bad_names[:], context.allocator, &bag)
+	defer lib_set_destroy(&bad_set, context.allocator)
+	testing.expect(t, bad_set.has_errors)
+	testing.expect_value(t, len(bad_set.units), 0)
+	testing.expect_value(t, vfs.read_count, 0)
+
+	// 3. Triple-slash `/// <reference lib="..." />` traversal directives inside a valid `.d.ts`
+	//    must be stripped and NEVER passed to the reader.
+	good_roots := [1]string{"es5"}
+	set := cache_load_libs(&cache, good_roots[:], context.allocator)
+	defer lib_set_destroy(&set, context.allocator)
+	testing.expect(t, !set.has_errors)
+	testing.expect_value(t, len(set.units), 1)
+	testing.expect_value(t, vfs.read_count, 1)
+	testing.expect_value(t, len(set.units[0].referenced_libs), 0)
+}

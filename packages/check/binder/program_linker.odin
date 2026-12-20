@@ -898,6 +898,20 @@ resolve_name :: proc "contextless" (
 	return SYMBOL_ID_NONE
 }
 
+@(private = "file")
+MAX_LINK_RESOLVE_DEPTH :: 64
+
+@(private = "file")
+MAX_LINK_RESOLVE_STEPS :: 512
+
+@(private = "file")
+_Resolve_State :: struct {
+	visited_files: [dynamic; 64]File_Id,
+	visited_syms:  [dynamic; 64]Symbol_Id,
+	depth:         int,
+	steps:         int,
+}
+
 // Resolve an exported symbol from `module_file_id` by name, including recursive `export *`
 // with cycle protection and ambiguity detection (emitting DIAG_T_AMBIGUOUS_EXPORT_STAR unless frozen or emit_diag == false).
 @(require_results)
@@ -907,8 +921,11 @@ resolve_module_export :: proc(
 	export_name: str.Atom,
 	emit_diag: bool = true,
 ) -> (sym_id: Symbol_Id, ambiguous: bool) {
-	visited: [dynamic; 64]File_Id
-	return _resolve_module_export_rec(pb, module_file_id, export_name, &visited, emit_diag && !pb.frozen)
+	if pb == nil {
+		return SYMBOL_ID_NONE, false
+	}
+	state: _Resolve_State
+	return _resolve_module_export_rec(pb, module_file_id, export_name, &state, emit_diag && !pb.frozen)
 }
 
 @(private = "file", require_results)
@@ -916,23 +933,31 @@ _resolve_module_export_rec :: proc(
 	pb: ^Program_Binder,
 	module_file_id: File_Id,
 	export_name: str.Atom,
-	visited: ^[dynamic; 64]File_Id,
+	state: ^_Resolve_State,
 	emit_ambiguity_diag: bool,
 ) -> (sym_id: Symbol_Id, ambiguous: bool) {
+	if state.depth >= MAX_LINK_RESOLVE_DEPTH || state.steps >= MAX_LINK_RESOLVE_STEPS {
+		return SYMBOL_ID_NONE, false
+	}
+	state.depth += 1
+	defer state.depth -= 1
+	state.steps += 1
+
 	f := get_file(pb, module_file_id)
 	if f == nil || f.module_symbol == SYMBOL_ID_NONE {
 		return SYMBOL_ID_NONE, false
 	}
 
-	for v in visited {
+	for v in state.visited_files {
 		if v == module_file_id {
 			return SYMBOL_ID_NONE, false
 		}
 	}
-	if len(visited) >= cap(visited) {
+	if len(state.visited_files) >= cap(state.visited_files) {
 		return SYMBOL_ID_NONE, false
 	}
-	append(visited, module_file_id)
+	append(&state.visited_files, module_file_id)
+	defer _ = pop(&state.visited_files)
 
 	// 1. Direct export on this module symbol.
 	mod_sym := get_symbol(pb, get_canonical_symbol(pb, f.module_symbol))
@@ -953,7 +978,7 @@ _resolve_module_export_rec :: proc(
 	for se in f.star_exports {
 		candidate := SYMBOL_ID_NONE
 		if target_file_id, has_edge := program_binder_get_module_edge(pb, module_file_id, se.specifier); has_edge {
-			sub_sym, sub_amb := _resolve_module_export_rec(pb, target_file_id, export_name, visited, false)
+			sub_sym, sub_amb := _resolve_module_export_rec(pb, target_file_id, export_name, state, false)
 			if sub_amb {
 				if emit_ambiguity_diag {
 					_emit_ambiguous_export_star(pb, f, se.span, export_name)
@@ -974,7 +999,7 @@ _resolve_module_export_rec :: proc(
 		}
 
 		// Compare resolved targets so diamond `export *` pointing to the same original binding is NOT ambiguous.
-		resolved_cand, res_ok := resolve_alias(pb, candidate)
+		resolved_cand, res_ok := _resolve_alias_rec(pb, candidate, state)
 		effective_cand := resolved_cand if res_ok else candidate
 		if found_raw == SYMBOL_ID_NONE {
 			found_raw = candidate
@@ -1013,11 +1038,35 @@ resolve_alias :: proc(pb: ^Program_Binder, sym_id: Symbol_Id) -> (Symbol_Id, boo
 	if pb == nil || sym_id == SYMBOL_ID_NONE {
 		return SYMBOL_ID_NONE, false
 	}
+	state: _Resolve_State
+	return _resolve_alias_rec(pb, sym_id, &state)
+}
+
+@(private = "file", require_results)
+_resolve_alias_rec :: proc(
+	pb: ^Program_Binder,
+	sym_id: Symbol_Id,
+	state: ^_Resolve_State,
+) -> (Symbol_Id, bool) {
+	if state.depth >= MAX_LINK_RESOLVE_DEPTH || state.steps >= MAX_LINK_RESOLVE_STEPS {
+		return SYMBOL_ID_NONE, false
+	}
+	state.depth += 1
+	defer state.depth -= 1
+
+	base_syms := len(state.visited_syms)
+	defer for len(state.visited_syms) > base_syms {
+		_ = pop(&state.visited_syms)
+	}
 
 	cur := get_canonical_symbol(pb, sym_id)
-	visited: [dynamic; 64]Symbol_Id
 
-	for _ in 0 ..< 64 {
+	for _ in 0 ..< MAX_LINK_RESOLVE_DEPTH {
+		if state.steps >= MAX_LINK_RESOLVE_STEPS {
+			return SYMBOL_ID_NONE, false
+		}
+		state.steps += 1
+
 		sym := get_symbol(pb, cur)
 		if sym == nil {
 			return SYMBOL_ID_NONE, false
@@ -1026,17 +1075,17 @@ resolve_alias :: proc(pb: ^Program_Binder, sym_id: Symbol_Id) -> (Symbol_Id, boo
 			return cur, true
 		}
 
-		for v in visited {
+		for v in state.visited_syms {
 			if v == cur {
 				return SYMBOL_ID_NONE, false
 			}
 		}
-		if len(visited) >= cap(visited) {
+		if len(state.visited_syms) >= cap(state.visited_syms) {
 			return SYMBOL_ID_NONE, false
 		}
-		append(&visited, cur)
+		append(&state.visited_syms, cur)
 
-		next := _resolve_alias_step(pb, sym)
+		next := _resolve_alias_step(pb, sym, state)
 		if next == SYMBOL_ID_NONE {
 			return SYMBOL_ID_NONE, false
 		}
@@ -1046,13 +1095,13 @@ resolve_alias :: proc(pb: ^Program_Binder, sym_id: Symbol_Id) -> (Symbol_Id, boo
 }
 
 @(private = "file", require_results)
-_resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol) -> Symbol_Id {
+_resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Resolve_State) -> Symbol_Id {
 	switch sym.alias_kind {
 	case .None:
 		return sym.id
 
 	case .Named_Import, .Default_Import, .Re_Export:
-		return _lookup_external_export(pb, sym.alias_file, sym.alias_specifier, sym.alias_export_name)
+		return _lookup_external_export(pb, sym.alias_file, sym.alias_specifier, sym.alias_export_name, state)
 
 	case .Namespace_Import, .Namespace_Export:
 		return _lookup_external_module_symbol(pb, sym.alias_file, sym.alias_specifier, false)
@@ -1094,7 +1143,7 @@ _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol) -> Symbol_I
 		return SYMBOL_ID_NONE
 
 	case .Entity_Import_Equals:
-		return _resolve_entity_import_equals(pb, sym)
+		return _resolve_entity_import_equals(pb, sym, state)
 	}
 	return SYMBOL_ID_NONE
 }
@@ -1105,9 +1154,10 @@ _lookup_external_export :: proc(
 	from_file: File_Id,
 	specifier: string,
 	export_name: str.Atom,
+	state: ^_Resolve_State,
 ) -> Symbol_Id {
 	if target_file_id, has_edge := program_binder_get_module_edge(pb, from_file, specifier); has_edge {
-		sym_id, amb := resolve_module_export(pb, target_file_id, export_name, emit_diag = false)
+		sym_id, amb := _resolve_module_export_rec(pb, target_file_id, export_name, state, false)
 		if amb {
 			return SYMBOL_ID_NONE
 		}
@@ -1166,7 +1216,7 @@ _lookup_external_module_symbol :: proc(
 }
 
 @(private = "file", require_results)
-_resolve_entity_import_equals :: proc(pb: ^Program_Binder, sym: ^Check_Symbol) -> Symbol_Id {
+_resolve_entity_import_equals :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Resolve_State) -> Symbol_Id {
 	if len(sym.declarations) == 0 {
 		return SYMBOL_ID_NONE
 	}
@@ -1190,7 +1240,7 @@ _resolve_entity_import_equals :: proc(pb: ^Program_Binder, sym: ^Check_Symbol) -
 		}
 		return resolve_name(pb, decl_ref.file, ie.id, atom, SYMBOL_ALL_MASK)
 	case ^ast.Ts_Qualified_Name:
-		return _resolve_qualified_entity(pb, decl_ref.file, ie.id, mr)
+		return _resolve_qualified_entity(pb, decl_ref.file, ie.id, mr, state)
 	case ^ast.Ts_External_Module_Reference:
 		return SYMBOL_ID_NONE
 	}
@@ -1203,10 +1253,15 @@ _resolve_qualified_entity :: proc(
 	file_id: File_Id,
 	context_node: syntax.Node_Id,
 	qn: ^ast.Ts_Qualified_Name,
+	state: ^_Resolve_State,
 ) -> Symbol_Id {
-	if qn == nil || qn.right == nil {
+	if qn == nil || qn.right == nil || state.depth >= MAX_LINK_RESOLVE_DEPTH || state.steps >= MAX_LINK_RESOLVE_STEPS {
 		return SYMBOL_ID_NONE
 	}
+	state.depth += 1
+	defer state.depth -= 1
+	state.steps += 1
+
 	left_sym := SYMBOL_ID_NONE
 	switch l in qn.left {
 	case ^ast.Ident_Ref:
@@ -1216,14 +1271,14 @@ _resolve_qualified_entity :: proc(
 			}
 		}
 	case ^ast.Ts_Qualified_Name:
-		left_sym = _resolve_qualified_entity(pb, file_id, context_node, l)
+		left_sym = _resolve_qualified_entity(pb, file_id, context_node, l, state)
 	case ^ast.This_Expr:
 		return SYMBOL_ID_NONE
 	}
 	if left_sym == SYMBOL_ID_NONE {
 		return SYMBOL_ID_NONE
 	}
-	if resolved, ok := resolve_alias(pb, left_sym); ok {
+	if resolved, ok := _resolve_alias_rec(pb, left_sym, state); ok {
 		left_sym = resolved
 	}
 	left_sym = get_canonical_symbol(pb, left_sym)

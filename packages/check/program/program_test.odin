@@ -1394,3 +1394,66 @@ export const c0: number = sharedFactor + __mockGlobal(0);
 	_, has_css := program_file_by_path(p, fmt.tprintf("%s/style.css", src))
 	testing.expect(t, !has_css)
 }
+
+@(test)
+test_walk_tsconfig_dir_symlink_parity_and_depth_cap :: proc(t: ^testing.T) {
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-prog-walk-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer delete(tmp_dir, context.allocator)
+	defer _ = os.remove_all(tmp_dir)
+
+	src := fmt.tprintf("%s/src", tmp_dir)
+	sub := fmt.tprintf("%s/src/sub", tmp_dir)
+	testing.expect_value(t, os.make_directory_all(sub), nil)
+
+	real_ts := fmt.tprintf("%s/real.ts", src)
+	testing.expect_value(t, os.write_entire_file(real_ts, "export const ok = 1;\n"), nil)
+	sub_ts := fmt.tprintf("%s/nested.ts", sub)
+	testing.expect_value(t, os.write_entire_file(sub_ts, "export const nested = 2;\n"), nil)
+
+	// Valid symlink to regular file -> MUST be discovered by both walkers.
+	testing.expect_value(t, os.symlink(real_ts, fmt.tprintf("%s/link_file.ts", src)), nil)
+	// Broken symlink with .ts extension -> MUST be skipped by both walkers.
+	testing.expect_value(t, os.symlink(fmt.tprintf("%s/does_not_exist.ts", src), fmt.tprintf("%s/broken.ts", src)), nil)
+	// Symlink to directory with .ts extension -> MUST be skipped by both walkers.
+	testing.expect_value(t, os.symlink(sub, fmt.tprintf("%s/dir_link.ts", src)), nil)
+
+	ts_arena: arena.Arena
+	testing.expect_value(t, arena.init(&ts_arena), nil)
+	defer arena.destroy(&ts_arena)
+
+	tc_path := fmt.tprintf("%s/tsconfig.json", tmp_dir)
+	testing.expect_value(t, os.write_entire_file(tc_path, `{"include":["src/**/*"]}`), nil)
+	ts_res := tsconfig.load_tsconfig(&ts_arena, tc_path, nil)
+	testing.expect(t, !ts_res.has_errors)
+
+	hits_native, err_n := make([dynamic]string, 0, 8, context.allocator)
+	testing.expect_value(t, err_n, nil)
+	defer delete(hits_native)
+	_walk_tsconfig_dir(&ts_arena, &ts_res.config, tmp_dir, "", nil, &hits_native, context.allocator)
+
+	hits_portable, err_p := make([dynamic]string, 0, 8, context.allocator)
+	testing.expect_value(t, err_p, nil)
+	defer delete(hits_portable)
+	_walk_tsconfig_dir_portable(&ts_arena, &ts_res.config, tmp_dir, "", nil, &hits_portable, context.allocator)
+
+	// Both native Linux and portable/macOS walkers must discover the exact same 3 files:
+	// real.ts, link_file.ts, sub/nested.ts (and NEVER broken.ts or dir_link.ts).
+	testing.expect_value(t, len(hits_native), 3)
+	testing.expect_value(t, len(hits_portable), 3)
+	for h in hits_native {
+		testing.expect(t, !strings.has_suffix(h, "broken.ts"), "native walker skips broken symlink")
+		testing.expect(t, !strings.has_suffix(h, "dir_link.ts"), "native walker skips dir symlink")
+	}
+	for h in hits_portable {
+		testing.expect(t, !strings.has_suffix(h, "broken.ts"), "portable walker skips broken symlink")
+		testing.expect(t, !strings.has_suffix(h, "dir_link.ts"), "portable walker skips dir symlink")
+	}
+
+	// Depth cap enforcement in portable walker.
+	hits_capped, err_c := make([dynamic]string, 0, 4, context.allocator)
+	testing.expect_value(t, err_c, nil)
+	defer delete(hits_capped)
+	_walk_tsconfig_dir_portable(&ts_arena, &ts_res.config, tmp_dir, "", nil, &hits_capped, context.allocator, MAX_WALK_DEPTH)
+	testing.expect_value(t, len(hits_capped), 0)
+}
