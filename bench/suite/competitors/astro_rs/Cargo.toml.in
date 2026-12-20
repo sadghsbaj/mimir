@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "astro-rs-driver"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+astro_codegen = { path = "ASTRO_RS_ROOT/crates/astro_codegen" }
+oxc_allocator = { git = "https://github.com/withastro/oxc", rev = "fda989c19c36a48628b480759c49b62e2a59892c" }
+oxc_ast = { git = "https://github.com/withastro/oxc", rev = "fda989c19c36a48628b480759c49b62e2a59892c" }
+oxc_parser = { git = "https://github.com/withastro/oxc", rev = "fda989c19c36a48628b480759c49b62e2a59892c", features = ["regular_expression", "astro"] }
+oxc_span = { git = "https://github.com/withastro/oxc", rev = "fda989c19c36a48628b480759c49b62e2a59892c" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
