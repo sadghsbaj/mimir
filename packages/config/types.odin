@@ -1,0 +1,134 @@
+#+vet explicit-allocators
+package mimir_config
+
+import "core:mem"
+import "mimir:arena"
+import "mimir:diag"
+import "mimir:source"
+import sp "mimir:span"
+
+// Canonical configuration filename and version-controlled project asset directory.
+CONFIG_FILENAME :: "mimir.toml"
+MIMIR_DIRNAME   :: ".mimir"
+
+// Source_Id assigned to the loaded mimir.toml Source_File and its diagnostics.
+CONFIG_SOURCE_ID :: sp.Source_Id(1)
+
+// Hard upper bounds to prevent unbounded memory consumption or oversubscription.
+MAX_CONFIG_FILE_BYTES :: 1024 * 1024 // 1 MiB DoS guard
+MAX_THREADS           :: 256
+
+// Configuration diagnostic codes partitioned in mimir:diag bucket X9100..=X9199.
+CONFIG_DIAG_CODE_MIN :: diag.Diag_Code(9100)
+CONFIG_DIAG_CODE_MAX :: diag.Diag_Code(9199)
+
+DIAG_X_CFG_NOT_FOUND          :: diag.Diag_Code(9101)
+DIAG_X_CFG_IO_ERROR           :: diag.Diag_Code(9102)
+DIAG_X_CFG_TOO_LARGE          :: diag.Diag_Code(9103)
+DIAG_X_CFG_UNKNOWN_SECTION    :: diag.Diag_Code(9104)
+DIAG_X_CFG_UNKNOWN_KEY        :: diag.Diag_Code(9105)
+DIAG_X_CFG_MISSING_SECTION    :: diag.Diag_Code(9106)
+DIAG_X_CFG_MISSING_KEY        :: diag.Diag_Code(9107)
+DIAG_X_CFG_TYPE_MISMATCH      :: diag.Diag_Code(9108)
+DIAG_X_CFG_VALUE_OUT_OF_RANGE :: diag.Diag_Code(9109)
+DIAG_X_CFG_INVALID_GLOB       :: diag.Diag_Code(9110)
+DIAG_X_CFG_INVALID_OVERRIDE   :: diag.Diag_Code(9111)
+DIAG_X_CFG_TEMPLATE_ERROR     :: diag.Diag_Code(9112)
+DIAG_X_CFG_ALREADY_EXISTS     :: diag.Diag_Code(9113)
+
+// Compile-time guarantee that every config diagnostic code stays strictly inside X9100..=X9199.
+#assert(DIAG_X_CFG_NOT_FOUND          >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_NOT_FOUND          <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_IO_ERROR           >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_IO_ERROR           <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_TOO_LARGE          >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_TOO_LARGE          <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_UNKNOWN_SECTION    >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_UNKNOWN_SECTION    <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_UNKNOWN_KEY        >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_UNKNOWN_KEY        <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_MISSING_SECTION    >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_MISSING_SECTION    <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_MISSING_KEY        >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_MISSING_KEY        <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_TYPE_MISMATCH      >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_TYPE_MISMATCH      <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_VALUE_OUT_OF_RANGE >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_VALUE_OUT_OF_RANGE <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_INVALID_GLOB       >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_INVALID_GLOB       <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_INVALID_OVERRIDE   >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_INVALID_OVERRIDE   <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_TEMPLATE_ERROR     >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_TEMPLATE_ERROR     <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_ALREADY_EXISTS     >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_ALREADY_EXISTS     <= CONFIG_DIAG_CODE_MAX)
+
+// Required [workspace] configuration section.
+Workspace_Config :: struct {
+	include:           []string,
+	ignore:            []string,
+	threads:           int,
+	respect_gitignore: bool,
+}
+
+// Optional [check] configuration section (opt-in per project).
+Check_Config :: struct {
+	tsconfig:           string,
+	lib_dir:            string,
+	svelte:             bool,
+	astro:              bool,
+	jsx:                bool,
+	skip_lib_check:     bool,
+	warnings_as_errors: bool,
+}
+
+// Per-file partial overrides for [check] fields inside [[overrides]].
+Check_Override :: struct {
+	has_svelte:             bool,
+	svelte:                 bool,
+	has_astro:              bool,
+	astro:                  bool,
+	has_jsx:                bool,
+	jsx:                    bool,
+	has_skip_lib_check:     bool,
+	skip_lib_check:         bool,
+	has_warnings_as_errors: bool,
+	warnings_as_errors:     bool,
+}
+
+// Single [[overrides]] rule matching file globs with optional tool override tables.
+Override_Rule :: struct {
+	files:     []string,
+	check:     Check_Override,
+	has_check: bool,
+}
+
+// Outcome of loading and validating a mimir.toml configuration.
+Load_Status :: enum u8 {
+	Ok        = 0,
+	Not_Found = 1,
+	IO_Error  = 2,
+	Too_Large = 3,
+	Invalid   = 4,
+}
+
+// Self-contained parsed & validated Mimir configuration owning its arena, source text, and diagnostics.
+Config :: struct {
+	config_path:   string,
+	project_root:  string,
+	workspace:     Workspace_Config,
+	has_workspace: bool,
+	check:         Check_Config,
+	has_check:     bool,
+	overrides:     []Override_Rule,
+	sf:            source.Source_File,
+	diags:         diag.Diag_Bag,
+	arena:         arena.Arena,
+	allocator:     mem.Allocator,
+	valid:         bool,
+}
+
+// Return true iff code lies within the config diagnostic code bucket (X9100..=X9199).
+@(require_results)
+is_config_diag_code :: #force_inline proc "contextless" (code: diag.Diag_Code) -> bool {
+	return code >= CONFIG_DIAG_CODE_MIN && code <= CONFIG_DIAG_CODE_MAX
+}
+
+// Release all memory owned by cfg (source file, diag bag, arena) and zero cfg.
+config_destroy :: proc(cfg: ^Config) {
+	if cfg == nil {
+		return
+	}
+	source.destroy(&cfg.sf)
+	diag.bag_destroy(&cfg.diags)
+	arena.destroy(&cfg.arena)
+	cfg^ = {}
+}

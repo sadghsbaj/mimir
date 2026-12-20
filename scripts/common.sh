@@ -75,6 +75,9 @@ discover_pkg_dirs() {
 	if [[ -d "packages" ]]; then
 		roots+=("packages")
 	fi
+	if [[ -d "cmd" ]]; then
+		roots+=("cmd")
+	fi
 	if [[ -d "examples" ]]; then
 		roots+=("examples")
 	fi
@@ -96,6 +99,9 @@ discover_test_dirs() {
 	local roots=()
 	if [[ -d "packages" ]]; then
 		roots+=("packages")
+	fi
+	if [[ -d "cmd" ]]; then
+		roots+=("cmd")
 	fi
 	if [[ -d "examples" ]]; then
 		roots+=("examples")

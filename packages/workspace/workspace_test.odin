@@ -1,0 +1,693 @@
+#+vet explicit-allocators
+package mimir_workspace
+
+import "core:os"
+import "core:strings"
+import "core:testing"
+import "core:time"
+
+// =============================================================================
+// Dialect Classification Tests
+// =============================================================================
+
+@(test)
+test_classify_path_all_dialects :: proc(t: ^testing.T) {
+	Case :: struct {
+		path: string,
+		kind: File_Kind,
+	}
+
+	cases := []Case{
+		{"index.js", .JS},
+		{"src/app.mjs", .MJS},
+		{"src/app.cjs", .CJS},
+		{"src/App.jsx", .JSX},
+		{"src/app.ts", .TS},
+		{"src/app.mts", .MTS},
+		{"src/app.cts", .CTS},
+		{"src/App.tsx", .TSX},
+		{"types/global.d.ts", .D_TS},
+		{"types/mod.d.mts", .D_TS},
+		{"types/cjs.d.cts", .D_TS},
+		{"src/state.svelte.ts", .TS},
+		{"src/state.svelte.js", .JS},
+		{"src/routes/+page.svelte", .Svelte},
+		{"src/pages/index.astro", .Astro},
+		{"styles/main.css", .CSS},
+		{"public/index.html", .HTML},
+		{"public/legacy.htm", .HTML},
+		{"package.json", .JSON},
+		{"tsconfig.jsonc", .JSONC},
+		{"ci.yaml", .YAML},
+		{"ci.yml", .YAML},
+		{"feed.xml", .XML},
+		{"README.md", .MD},
+		{"docs/guide.markdown", .MD},
+		{"Cargo.toml", .TOML},
+		// Case-insensitive ASCII matching.
+		{"SRC/INDEX.JS", .JS},
+		{"SRC/APP.TSX", .TSX},
+		{"TYPES/API.D.TS", .D_TS},
+		{"TYPES/API.D.MTS", .D_TS},
+		{"TYPES/API.D.CTS", .D_TS},
+		{"App.SvElTe", .Svelte},
+		{"Page.AsTrO", .Astro},
+		{"CONFIG.JSONC", .JSONC},
+		{"DATA.YaMl", .YAML},
+		{"DOC.MARKDOWN", .MD},
+		// Windows backslash separator.
+		{"src\\components\\Button.TSX", .TSX},
+		// Dotfiles and edge cases.
+		{"", .Unknown},
+		{"Makefile", .Unknown},
+		{"dir.ts/README", .Unknown},
+		{"foo.", .Unknown},
+		{".gitignore", .Unknown},
+		{".ts", .Unknown},
+		{".js", .Unknown},
+		{".d.ts", .Unknown},
+		{".eslintrc.json", .JSON},
+		{".hidden.d.ts", .D_TS},
+		{"archive.tar.gz", .Unknown},
+	}
+
+	for c in cases {
+		testing.expect_value(t, classify_path(c.path), c.kind)
+	}
+}
+
+@(test)
+test_file_kind_name_and_check_source :: proc(t: ^testing.T) {
+	testing.expect_value(t, file_kind_name(.Unknown), "unknown")
+	testing.expect_value(t, file_kind_name(.JS), "js")
+	testing.expect_value(t, file_kind_name(.MJS), "mjs")
+	testing.expect_value(t, file_kind_name(.CJS), "cjs")
+	testing.expect_value(t, file_kind_name(.JSX), "jsx")
+	testing.expect_value(t, file_kind_name(.TS), "ts")
+	testing.expect_value(t, file_kind_name(.MTS), "mts")
+	testing.expect_value(t, file_kind_name(.CTS), "cts")
+	testing.expect_value(t, file_kind_name(.TSX), "tsx")
+	testing.expect_value(t, file_kind_name(.D_TS), "d.ts")
+	testing.expect_value(t, file_kind_name(.Svelte), "svelte")
+	testing.expect_value(t, file_kind_name(.Astro), "astro")
+	testing.expect_value(t, file_kind_name(.CSS), "css")
+	testing.expect_value(t, file_kind_name(.HTML), "html")
+	testing.expect_value(t, file_kind_name(.JSON), "json")
+	testing.expect_value(t, file_kind_name(.JSONC), "jsonc")
+	testing.expect_value(t, file_kind_name(.YAML), "yaml")
+	testing.expect_value(t, file_kind_name(.XML), "xml")
+	testing.expect_value(t, file_kind_name(.MD), "md")
+	testing.expect_value(t, file_kind_name(.TOML), "toml")
+
+	// Check sources: JS/MJS/CJS/JSX/TS/MTS/CTS/TSX/D_TS/Svelte/Astro.
+	check_true := []File_Kind{.JS, .MJS, .CJS, .JSX, .TS, .MTS, .CTS, .TSX, .D_TS, .Svelte, .Astro}
+	for k in check_true {
+		testing.expect(t, file_kind_is_check_source(k), "expected check source")
+	}
+
+	check_false := []File_Kind{.Unknown, .CSS, .HTML, .JSON, .JSONC, .YAML, .XML, .MD, .TOML}
+	for k in check_false {
+		testing.expect(t, !file_kind_is_check_source(k), "expected non-check source")
+	}
+}
+
+// =============================================================================
+// Glob Validation, Matching, ReDoS & Glob_Set Tests
+// =============================================================================
+
+@(test)
+test_validate_glob :: proc(t: ^testing.T) {
+	valid_patterns := []string{
+		"src/**",
+		"**/*.test.ts",
+		"*.svelte",
+		"dist/**",
+		"src/*.{ts,tsx,js,jsx}",
+		"src/{a,b/{c,d}}/*.{ts,tsx}",
+		"foo{,.test}.ts",
+		"[a-z0-9_-].ts",
+		"[!0-9]*.js",
+		"[^a-f]?.ts",
+		"[-a].ts",
+		"[a-].ts",
+		"a,b.ts",
+		"src/\\[id\\]/+page.svelte",
+		"{a,{b,{c,{d,e}}}}", // depth == 4 (at limit)
+		"{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}", // 2^6 == 64 (at limit)
+	}
+	for pat in valid_patterns {
+		ok, reason := validate_glob(pat)
+		testing.expectf(t, ok, "expected valid glob '%s', got reason: %s", pat, reason)
+	}
+
+	invalid_patterns := []string{
+		"",
+		"src/\x00.ts",
+		"[a\x00z]",
+		"src/[abc.ts",
+		"[",
+		"[!",
+		"[]",
+		"[!]",
+		"[^]",
+		"[z-a]",
+		"[9-0]",
+		"{ts,tsx",
+		"src/{a,{b,c}",
+		"ts,tsx}",
+		"{a,b}}",
+		"{a,{b,{c,{d,{e,f}}}}}", // depth 5 > 4
+		"{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}", // 128 > 64
+		"trailing\\",
+	}
+	for pat in invalid_patterns {
+		ok, reason := validate_glob(pat)
+		testing.expectf(t, !ok, "expected invalid glob '%s' to be rejected", pat)
+		testing.expect(t, len(reason) > 0, "expected non-empty rejection reason")
+	}
+}
+
+@(test)
+test_glob_match_features :: proc(t: ^testing.T) {
+	// Single-segment `*` and `?`.
+	testing.expect(t, glob_match("*.svelte", "App.svelte"))
+	testing.expect(t, !glob_match("*.svelte", "src/App.svelte"))
+	testing.expect(t, glob_match("a?c.ts", "abc.ts"))
+	testing.expect(t, !glob_match("a?c.ts", "ac.ts"))
+	testing.expect(t, !glob_match("a?c.ts", "abbc.ts"))
+
+	// `**` across 0, 1, and many segments (anchored vs unanchored).
+	testing.expect(t, glob_match("src/**", "src/a.ts"))
+	testing.expect(t, glob_match("src/**", "src/a/b/c.ts"))
+	testing.expect(t, !glob_match("src/**", "other/src/a.ts"))
+
+	testing.expect(t, glob_match("**/*.test.ts", "app.test.ts"))
+	testing.expect(t, glob_match("**/*.test.ts", "src/app.test.ts"))
+	testing.expect(t, glob_match("**/*.test.ts", "a/b/c/app.test.ts"))
+	testing.expect(t, !glob_match("**/*.test.ts", "src/app.ts"))
+
+	testing.expect(t, glob_match("**/node_modules/**", "node_modules/pkg/index.js"))
+	testing.expect(t, glob_match("**/node_modules/**", "packages/web/node_modules/pkg/index.js"))
+	testing.expect(t, !glob_match("**/node_modules/**", "packages/web/src/index.js"))
+
+	// Character classes `[abc]`, `[a-z]`, `[!a-z]`, `[^0-9]`, literal hyphens.
+	testing.expect(t, glob_match("file[0-9].ts", "file7.ts"))
+	testing.expect(t, !glob_match("file[0-9].ts", "filea.ts"))
+	testing.expect(t, glob_match("file[!a-z].ts", "file9.ts"))
+	testing.expect(t, !glob_match("file[!a-z].ts", "filem.ts"))
+	testing.expect(t, glob_match("file[^0-9].ts", "filex.ts"))
+	testing.expect(t, !glob_match("file[^0-9].ts", "file0.ts"))
+	testing.expect(t, glob_match("[a-z0-9_-].ts", "-.ts"))
+	testing.expect(t, glob_match("[-a].ts", "-.ts"))
+
+	// Escaped literal brackets (SvelteKit routes).
+	testing.expect(t, glob_match("src/routes/\\[id\\]/+page.svelte", "src/routes/[id]/+page.svelte"))
+	testing.expect(t, !glob_match("src/routes/\\[id\\]/+page.svelte", "src/routes/i/+page.svelte"))
+
+	// Brace alternation `{a,b}`, empty alt, nested braces.
+	testing.expect(t, glob_match("src/*.{ts,tsx}", "src/app.ts"))
+	testing.expect(t, glob_match("src/*.{ts,tsx}", "src/App.tsx"))
+	testing.expect(t, !glob_match("src/*.{ts,tsx}", "src/app.js"))
+
+	testing.expect(t, glob_match("foo{,.test}.ts", "foo.ts"))
+	testing.expect(t, glob_match("foo{,.test}.ts", "foo.test.ts"))
+	testing.expect(t, !glob_match("foo{,.test}.ts", "foo.spec.ts"))
+
+	testing.expect(t, glob_match("src/{a,b/{c,d}}/*.{ts,tsx}", "src/a/x.ts"))
+	testing.expect(t, glob_match("src/{a,b/{c,d}}/*.{ts,tsx}", "src/b/c/y.tsx"))
+	testing.expect(t, glob_match("src/{a,b/{c,d}}/*.{ts,tsx}", "src/b/d/z.ts"))
+	testing.expect(t, !glob_match("src/{a,b/{c,d}}/*.{ts,tsx}", "src/b/e/z.ts"))
+
+	// Invalid patterns fail closed.
+	testing.expect(t, !glob_match("[unclosed", "a"))
+	testing.expect(t, !glob_match("", "a"))
+}
+
+@(test)
+test_glob_redos_resistance :: proc(t: ^testing.T) {
+	// Classic ReDoS stress: 1000 'a's against "*a*a*a*a*a*a*a*a*a*a*b".
+	a_buf: [1000]u8
+	for i in 0 ..< len(a_buf) {
+		a_buf[i] = 'a'
+	}
+	thousand_as := string(a_buf[:])
+
+	start := time.tick_now()
+	matched := glob_match("*a*a*a*a*a*a*a*a*a*a*b", thousand_as)
+	elapsed := time.tick_since(start)
+
+	testing.expect(t, !matched, "adversarial ReDoS string must not match")
+	testing.expect(t, elapsed < 50 * time.Millisecond, "glob_match took too long (suspected backtracking)")
+
+	// Segment-level `**` stress: 128 "a" segments against "**/a/**/a/**/a/**/a/**/b".
+	seg_b := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&seg_b)
+	for i in 0 ..< 128 {
+		if i > 0 {
+			strings.write_byte(&seg_b, '/')
+		}
+		strings.write_byte(&seg_b, 'a')
+	}
+	deep_as := strings.to_string(seg_b)
+
+	start2 := time.tick_now()
+	matched2 := glob_match("**/a/**/a/**/a/**/a/**/b", deep_as)
+	elapsed2 := time.tick_since(start2)
+
+	testing.expect(t, !matched2, "adversarial segment ReDoS path must not match")
+	testing.expect(t, elapsed2 < 50 * time.Millisecond, "segment glob_match took too long")
+}
+
+@(test)
+test_glob_set_and_pruning :: proc(t: ^testing.T) {
+	// Invalid glob rejected with zero leaks.
+	bad_gs, bad_ok := glob_set_init([]string{"src/**", "[bad"}, context.allocator)
+	testing.expect(t, !bad_ok)
+	glob_set_destroy(&bad_gs)
+
+	gs, ok := glob_set_init(
+		[]string{
+			"node_modules/**",
+			"**/dist/**",
+			".git/**",
+			"coverage/**/*",
+			"build/",
+			"vendor",
+			"out/*",
+			"**/*.test.{ts,tsx}",
+		},
+		context.allocator,
+	)
+	testing.expect(t, ok)
+	defer glob_set_destroy(&gs)
+
+	// Directory pruning checks.
+	testing.expect(t, glob_set_can_prune_dir(&gs, "node_modules"))
+	testing.expect(t, glob_set_can_prune_dir(&gs, "dist"))
+	testing.expect(t, glob_set_can_prune_dir(&gs, "packages/app/dist"))
+	testing.expect(t, glob_set_can_prune_dir(&gs, ".git"))
+	testing.expect(t, glob_set_can_prune_dir(&gs, "coverage"))
+	testing.expect(t, glob_set_can_prune_dir(&gs, "build"))
+	testing.expect(t, glob_set_can_prune_dir(&gs, "vendor"))
+
+	// Must NOT prune directories that only match specific files or shallow children.
+	testing.expect(t, !glob_set_can_prune_dir(&gs, "src"))
+	testing.expect(t, !glob_set_can_prune_dir(&gs, "out"))
+	testing.expect(t, !glob_set_can_prune_dir(&gs, "packages/app/src"))
+
+	// `dir_only` semantics (`build/`).
+	testing.expect(t, glob_set_matches(&gs, "build", true))
+	testing.expect(t, !glob_set_matches(&gs, "build", false))
+	testing.expect(t, glob_set_matches(&gs, "build/index.js", false))
+
+	// Brace-expanded file pattern (`**/*.test.{ts,tsx}`) and nested+sequential braces.
+	testing.expect(t, glob_set_matches(&gs, "src/app.test.ts", false))
+	testing.expect(t, glob_set_matches(&gs, "src/App.test.tsx", false))
+	testing.expect(t, !glob_set_matches(&gs, "src/app.ts", false))
+
+	nested_gs, nested_ok := glob_set_init([]string{"src/{a,b/{c,d}}/*.{ts,tsx}"}, context.allocator)
+	testing.expect(t, nested_ok)
+	defer glob_set_destroy(&nested_gs)
+	testing.expect(t, glob_set_matches(&nested_gs, "src/a/x.ts", false))
+	testing.expect(t, glob_set_matches(&nested_gs, "src/b/c/y.tsx", false))
+	testing.expect(t, glob_set_matches(&nested_gs, "src/b/d/z.ts", false))
+	testing.expect(t, !glob_set_matches(&nested_gs, "src/b/e/z.ts", false))
+}
+
+// =============================================================================
+// Gitignore Tests
+// =============================================================================
+
+@(test)
+test_gitignore_rules_and_nesting :: proc(t: ^testing.T) {
+	m, ok := gitignore_matcher_init(context.allocator)
+	testing.expect(t, ok)
+	defer gitignore_matcher_destroy(&m)
+
+	root_gi := "\xef\xbb\xbf# Comment line\r\n" +
+		"\r\n" +
+		"*.log   \r\n" +
+		"!important.log\n" +
+		"build/\n" +
+		"/root.txt\n" +
+		"\\#hash.txt\n" +
+		"\\!bang.txt\n" +
+		"space\\   \n" +
+		"*.gen.ts\n"
+
+	testing.expect(t, gitignore_push_level(&m, "", root_gi))
+
+	// Negation.
+	testing.expect(t, gitignore_is_ignored(&m, "debug.log", false))
+	testing.expect(t, gitignore_is_ignored(&m, "sub/debug.log", false))
+	testing.expect(t, !gitignore_is_ignored(&m, "important.log", false))
+	testing.expect(t, !gitignore_is_ignored(&m, "sub/important.log", false))
+
+	// Dir-only `build/`.
+	testing.expect(t, gitignore_is_ignored(&m, "build", true))
+	testing.expect(t, !gitignore_is_ignored(&m, "build", false))
+	testing.expect(t, gitignore_is_ignored(&m, "build/out.js", false))
+	testing.expect(t, gitignore_is_ignored(&m, "packages/a/build", true))
+	testing.expect(t, gitignore_is_ignored(&m, "packages/a/build/out.js", false))
+
+	// Anchored `/root.txt`.
+	testing.expect(t, gitignore_is_ignored(&m, "root.txt", false))
+	testing.expect(t, !gitignore_is_ignored(&m, "sub/root.txt", false))
+
+	// Escaped `#`, `!`, and trailing space.
+	testing.expect(t, gitignore_is_ignored(&m, "#hash.txt", false))
+	testing.expect(t, gitignore_is_ignored(&m, "!bang.txt", false))
+	testing.expect(t, gitignore_is_ignored(&m, "space ", false))
+	testing.expect(t, !gitignore_is_ignored(&m, "space", false))
+
+	// Nested `.gitignore` overriding parent rule inside `src/`.
+	testing.expect(t, gitignore_is_ignored(&m, "src/schema.gen.ts", false))
+	testing.expect(t, gitignore_push_level(&m, "src", "!schema.gen.ts\nlocal.tmp\n"))
+	testing.expect(t, !gitignore_is_ignored(&m, "src/schema.gen.ts", false))
+	testing.expect(t, gitignore_is_ignored(&m, "src/other.gen.ts", false))
+	testing.expect(t, gitignore_is_ignored(&m, "src/local.tmp", false))
+	// Out-of-scope sibling is unaffected by `src/.gitignore`.
+	testing.expect(t, !gitignore_is_ignored(&m, "lib/local.tmp", false))
+	testing.expect(t, gitignore_is_ignored(&m, "lib/schema.gen.ts", false))
+
+	// Popping `src/.gitignore` restores parent behavior cleanly.
+	gitignore_pop_level(&m)
+	testing.expect(t, gitignore_is_ignored(&m, "src/schema.gen.ts", false))
+	testing.expect(t, !gitignore_is_ignored(&m, "src/local.tmp", false))
+}
+
+@(test)
+test_gitignore_prune_safety_with_negation :: proc(t: ^testing.T) {
+	// Case 1: `dist/**` with NO negations -> safe to prune `dist`.
+	m1, ok1 := gitignore_matcher_init(context.allocator)
+	testing.expect(t, ok1)
+	defer gitignore_matcher_destroy(&m1)
+	testing.expect(t, gitignore_push_level(&m1, "", "dist/**\n"))
+	testing.expect(t, gitignore_can_prune_dir(&m1, "dist"))
+
+	// Case 2: `dist/**` WITH `!dist/public.d.ts` -> must NOT prune `dist` so child negation works!
+	m2, ok2 := gitignore_matcher_init(context.allocator)
+	testing.expect(t, ok2)
+	defer gitignore_matcher_destroy(&m2)
+	testing.expect(t, gitignore_push_level(&m2, "", "dist/**\n!dist/public.d.ts\n"))
+	testing.expect(t, !gitignore_can_prune_dir(&m2, "dist"))
+	testing.expect(t, gitignore_is_ignored_direct(&m2, "dist/bundle.js", false))
+	testing.expect(t, !gitignore_is_ignored_direct(&m2, "dist/public.d.ts", false))
+}
+
+// =============================================================================
+// Workspace Walker Integration Tests (Real Temp Directories)
+// =============================================================================
+
+@(private = "file")
+_make_temp_workspace :: proc(t: ^testing.T, prefix: string) -> string {
+	dir, err := os.make_directory_temp("", prefix, context.allocator)
+	testing.expectf(t, err == nil, "failed to create temp dir: %v", err)
+	return dir
+}
+
+@(private = "file")
+_write_temp_file :: proc(t: ^testing.T, root: string, rel: string, content: string) {
+	full, err := strings.concatenate([]string{root, "/", rel}, context.allocator)
+	testing.expect(t, err == .None)
+	defer delete(full, context.allocator)
+
+	// Ensure parent directory exists.
+	last_slash := -1
+	for i := len(full) - 1; i >= 0; i -= 1 {
+		if full[i] == '/' {
+			last_slash = i
+			break
+		}
+	}
+	if last_slash > 0 {
+		mk_err := os.make_directory_all(full[:last_slash])
+		testing.expectf(t, mk_err == nil || mk_err == .Exist, "make_directory_all(%s) failed: %v", full[:last_slash], mk_err)
+	}
+
+	w_err := os.write_entire_file(full, transmute([]u8)content)
+	testing.expectf(t, w_err == nil, "write_entire_file(%s) failed: %v", full, w_err)
+}
+
+@(test)
+test_walk_workspace_include_ignore_gitignore_and_order :: proc(t: ^testing.T) {
+	tmp := _make_temp_workspace(t, "mimir-ws-basic-")
+	defer {
+		_ = os.remove_all(tmp)
+		delete(tmp, context.allocator)
+	}
+
+	_write_temp_file(t, tmp, ".gitignore", "*.log\nignored_dir/\ndist/**\n!dist/keep.d.ts\n")
+	_write_temp_file(t, tmp, "src/.gitignore", "!override.log\n*.secret.ts\n")
+	_write_temp_file(t, tmp, "src/z.ts", "export const z = 1;\n")
+	_write_temp_file(t, tmp, "src/a.svelte", "<script>let x = 1;</script>\n")
+	_write_temp_file(t, tmp, "src/override.log", "kept by nested gitignore\n")
+	_write_temp_file(t, tmp, "src/app.log", "ignored by root gitignore\n")
+	_write_temp_file(t, tmp, "src/key.secret.ts", "ignored by nested gitignore\n")
+	_write_temp_file(t, tmp, "pages/index.astro", "---\n---\n<h1>Hi</h1>\n")
+	_write_temp_file(t, tmp, "dist/bundle.js", "ignored\n")
+	_write_temp_file(t, tmp, "dist/keep.d.ts", "export type Keep = string;\n")
+	_write_temp_file(t, tmp, "ignored_dir/hidden.ts", "ignored dir\n")
+	_write_temp_file(t, tmp, "node_modules/pkg/index.js", "ignored by opts.ignore\n")
+	_write_temp_file(t, tmp, "README.md", "# Hello\n")
+
+	// Place a symlink cycle INSIDE `node_modules/` to prove early dir pruning skips it
+	// without ever opening `node_modules/` (even with `follow_symlinks = true`)!
+	nm_loop, _ := strings.concatenate([]string{tmp, "/node_modules/loop"}, context.allocator)
+	defer delete(nm_loop, context.allocator)
+	_ = os.symlink(tmp, nm_loop)
+
+	// 1. Walk with `ignore: ["node_modules/**", ".gitignore", "**/.gitignore"]`, `respect_gitignore = true`.
+	res, err := walk_workspace(
+		Walk_Options{
+			root_dir          = tmp,
+			ignore            = []string{"node_modules/**", ".gitignore", "**/.gitignore"},
+			respect_gitignore = true,
+			follow_symlinks   = true,
+		},
+		context.allocator,
+	)
+	testing.expect_value(t, err, Walk_Error.None)
+	defer walk_result_destroy(&res)
+
+	// Early pruning prevented visiting `node_modules/loop`, so zero cycles encountered!
+	testing.expect_value(t, res.skipped_symlink_cycles, u32(0))
+	testing.expect_value(t, res.skipped_depth_limit, u32(0))
+
+	expected_rels := []string{
+		"README.md",
+		"dist/keep.d.ts",
+		"pages/index.astro",
+		"src/a.svelte",
+		"src/override.log",
+		"src/z.ts",
+	}
+	expected_kinds := []File_Kind{
+		.MD,
+		.D_TS,
+		.Astro,
+		.Svelte,
+		.Unknown,
+		.TS,
+	}
+
+	testing.expect_value(t, len(res.entries), len(expected_rels))
+	if len(res.entries) == len(expected_rels) {
+		for i in 0 ..< len(expected_rels) {
+			testing.expect_value(t, res.entries[i].rel_path, expected_rels[i])
+			testing.expect_value(t, res.entries[i].kind, expected_kinds[i])
+			testing.expect(t, strings.has_suffix(res.entries[i].abs_path, expected_rels[i]))
+		}
+	}
+
+	// 2. Walk with explicit `include` filter (`**/*.{ts,svelte,astro}`).
+	res2, err2 := walk_workspace(
+		Walk_Options{
+			root_dir          = tmp,
+			include           = []string{"**/*.{ts,svelte,astro}"},
+			ignore            = []string{"node_modules/**"},
+			respect_gitignore = true,
+		},
+		context.allocator,
+	)
+	testing.expect_value(t, err2, Walk_Error.None)
+	defer walk_result_destroy(&res2)
+
+	expected_inc := []string{
+		"dist/keep.d.ts",
+		"pages/index.astro",
+		"src/a.svelte",
+		"src/z.ts",
+	}
+	testing.expect_value(t, len(res2.entries), len(expected_inc))
+	if len(res2.entries) == len(expected_inc) {
+		for i in 0 ..< len(expected_inc) {
+			testing.expect_value(t, res2.entries[i].rel_path, expected_inc[i])
+		}
+	}
+}
+
+@(test)
+test_walk_workspace_symlink_cycles_and_dag :: proc(t: ^testing.T) {
+	tmp := _make_temp_workspace(t, "mimir-ws-sym-")
+	defer {
+		_ = os.remove_all(tmp)
+		delete(tmp, context.allocator)
+	}
+
+	_write_temp_file(t, tmp, "root.ts", "export const r = 1;\n")
+	_write_temp_file(t, tmp, "sub/child.ts", "export const c = 2;\n")
+	_write_temp_file(t, tmp, "shared/util.ts", "export const u = 3;\n")
+
+	// Create two cyclic symlinks: `sub/to_root -> <tmp>` and `sub/to_self -> <tmp>/sub`.
+	to_root, _ := strings.concatenate([]string{tmp, "/sub/to_root"}, context.allocator)
+	defer delete(to_root, context.allocator)
+	testing.expect(t, os.symlink(tmp, to_root) == nil)
+
+	sub_dir, _ := strings.concatenate([]string{tmp, "/sub"}, context.allocator)
+	defer delete(sub_dir, context.allocator)
+	to_self, _ := strings.concatenate([]string{tmp, "/sub/to_self"}, context.allocator)
+	defer delete(to_self, context.allocator)
+	testing.expect(t, os.symlink(sub_dir, to_self) == nil)
+
+	// Create a non-cyclic DAG symlink: `alias_shared -> <tmp>/shared`.
+	shared_dir, _ := strings.concatenate([]string{tmp, "/shared"}, context.allocator)
+	defer delete(shared_dir, context.allocator)
+	alias_shared, _ := strings.concatenate([]string{tmp, "/alias_shared"}, context.allocator)
+	defer delete(alias_shared, context.allocator)
+	testing.expect(t, os.symlink(shared_dir, alias_shared) == nil)
+
+	// Create a broken symlink (must be ignored safely under both modes).
+	broken_link, _ := strings.concatenate([]string{tmp, "/broken.ts"}, context.allocator)
+	defer delete(broken_link, context.allocator)
+	testing.expect(t, os.symlink("/tmp/mimir-nonexistent-symlink-target-99999", broken_link) == nil)
+
+	// Create a trailing-slash root path to verify clean path normalization (no `//`).
+	tmp_trailing, _ := strings.concatenate([]string{tmp, "/"}, context.allocator)
+	defer delete(tmp_trailing, context.allocator)
+
+	// 1. `follow_symlinks = false`: never follows dir symlinks, no cycles triggered.
+	res_nofollow, err1 := walk_workspace(
+		Walk_Options{
+			root_dir        = tmp_trailing,
+			follow_symlinks = false,
+		},
+		context.allocator,
+	)
+	testing.expect_value(t, err1, Walk_Error.None)
+	defer walk_result_destroy(&res_nofollow)
+
+	testing.expect_value(t, res_nofollow.skipped_symlink_cycles, u32(0))
+	expected_nofollow := []string{"root.ts", "shared/util.ts", "sub/child.ts"}
+	testing.expect_value(t, len(res_nofollow.entries), len(expected_nofollow))
+	if len(res_nofollow.entries) == len(expected_nofollow) {
+		for i in 0 ..< len(expected_nofollow) {
+			testing.expect_value(t, res_nofollow.entries[i].rel_path, expected_nofollow[i])
+			testing.expect(t, !strings.contains(res_nofollow.entries[i].abs_path, "//"))
+		}
+	}
+
+	// 2. `follow_symlinks = true`: follows non-cyclic DAG symlink, catches both ancestor cycles.
+	res_follow, err2 := walk_workspace(
+		Walk_Options{
+			root_dir        = tmp,
+			follow_symlinks = true,
+		},
+		context.allocator,
+	)
+	testing.expect_value(t, err2, Walk_Error.None)
+	defer walk_result_destroy(&res_follow)
+
+	testing.expect_value(t, res_follow.skipped_symlink_cycles, u32(2))
+	expected_follow := []string{"alias_shared/util.ts", "root.ts", "shared/util.ts", "sub/child.ts"}
+	testing.expect_value(t, len(res_follow.entries), len(expected_follow))
+	if len(res_follow.entries) == len(expected_follow) {
+		for i in 0 ..< len(expected_follow) {
+			testing.expect_value(t, res_follow.entries[i].rel_path, expected_follow[i])
+		}
+	}
+}
+
+@(test)
+test_walk_workspace_depth_limit :: proc(t: ^testing.T) {
+	tmp := _make_temp_workspace(t, "mimir-ws-depth-")
+	defer {
+		_ = os.remove_all(tmp)
+		delete(tmp, context.allocator)
+	}
+
+	_write_temp_file(t, tmp, "d0.ts", "0\n")
+	_write_temp_file(t, tmp, "a/d1.ts", "1\n")
+	_write_temp_file(t, tmp, "a/b/d2.ts", "2\n")
+	_write_temp_file(t, tmp, "a/b/c/d3.ts", "3\n")
+
+	res, err := walk_workspace(
+		Walk_Options{
+			root_dir  = tmp,
+			max_depth = 2,
+		},
+		context.allocator,
+	)
+	testing.expect_value(t, err, Walk_Error.None)
+	defer walk_result_destroy(&res)
+
+	testing.expect_value(t, res.skipped_depth_limit, u32(1))
+	expected := []string{"a/b/d2.ts", "a/d1.ts", "d0.ts"}
+	testing.expect_value(t, len(res.entries), len(expected))
+	if len(res.entries) == len(expected) {
+		for i in 0 ..< len(expected) {
+			testing.expect_value(t, res.entries[i].rel_path, expected[i])
+		}
+	}
+
+	// Reject out-of-range `max_depth`.
+	r_neg, err_neg := walk_workspace(Walk_Options{root_dir = tmp, max_depth = -1}, context.allocator)
+	testing.expect_value(t, err_neg, Walk_Error.Depth_Limit)
+	walk_result_destroy(&r_neg)
+
+	r_over, err_over := walk_workspace(Walk_Options{root_dir = tmp, max_depth = MAX_ALLOWED_WALK_DEPTH + 1}, context.allocator)
+	testing.expect_value(t, err_over, Walk_Error.Depth_Limit)
+	walk_result_destroy(&r_over)
+}
+
+@(test)
+test_walk_workspace_fail_fast_errors :: proc(t: ^testing.T) {
+	// Empty root.
+	r1, e1 := walk_workspace(Walk_Options{root_dir = ""}, context.allocator)
+	testing.expect_value(t, e1, Walk_Error.Invalid_Root)
+	walk_result_destroy(&r1)
+
+	// NUL byte in root.
+	r2, e2 := walk_workspace(Walk_Options{root_dir = "/tmp/\x00bad"}, context.allocator)
+	testing.expect_value(t, e2, Walk_Error.Invalid_Root)
+	walk_result_destroy(&r2)
+
+	// Non-existent root.
+	r3, e3 := walk_workspace(Walk_Options{root_dir = "/tmp/mimir-definitely-does-not-exist-999999"}, context.allocator)
+	testing.expect_value(t, e3, Walk_Error.Invalid_Root)
+	walk_result_destroy(&r3)
+
+	// File passed as root -> `.Not_Directory`.
+	tmp := _make_temp_workspace(t, "mimir-ws-err-")
+	defer {
+		_ = os.remove_all(tmp)
+		delete(tmp, context.allocator)
+	}
+	_write_temp_file(t, tmp, "single.ts", "export const x = 1;\n")
+	file_path, _ := strings.concatenate([]string{tmp, "/single.ts"}, context.allocator)
+	defer delete(file_path, context.allocator)
+
+	r4, e4 := walk_workspace(Walk_Options{root_dir = file_path}, context.allocator)
+	testing.expect_value(t, e4, Walk_Error.Not_Directory)
+	walk_result_destroy(&r4)
+
+	// Invalid glob in include -> `.Invalid_Glob`.
+	r5, e5 := walk_workspace(Walk_Options{root_dir = tmp, include = []string{"[unclosed"}}, context.allocator)
+	testing.expect_value(t, e5, Walk_Error.Invalid_Glob)
+	walk_result_destroy(&r5)
+
+	// Invalid glob in ignore -> `.Invalid_Glob`.
+	r6, e6 := walk_workspace(Walk_Options{root_dir = tmp, ignore = []string{"{a,b"}}, context.allocator)
+	testing.expect_value(t, e6, Walk_Error.Invalid_Glob)
+	walk_result_destroy(&r6)
+}
