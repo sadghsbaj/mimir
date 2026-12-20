@@ -30,6 +30,7 @@ Command_Id :: enum u8 {
 	Validate,
 	Init,
 	Schema,
+	Skill,
 	Version,
 	Help,
 }
@@ -45,7 +46,7 @@ Command_Meta :: struct {
 
 // Single source of truth for registered CLI commands (read-only, zero mutable globals).
 @(rodata)
-REGISTERED_COMMANDS := [6]Command_Meta{
+REGISTERED_COMMANDS := [7]Command_Meta{
 	{
 		id      = .Check,
 		name    = "check",
@@ -85,6 +86,15 @@ REGISTERED_COMMANDS := [6]Command_Meta{
 		details = "sections: workspace, check, overrides (omit for all)\n" +
 			"flags:\n" +
 			"  -h, --help  Show help\n",
+	},
+	{
+		id      = .Skill,
+		name    = "skill",
+		summary = "Install or update the Mimir agent skill in .agents/skills/mimir",
+		usage   = "mimir skill [sync] [--dir <path>]",
+		details = "flags:\n" +
+			"  --dir <path>  Override base skills directory (default: .agents/skills)\n" +
+			"  -h, --help    Show help\n",
 	},
 	{
 		id      = .Version,
@@ -230,6 +240,8 @@ _dispatch_command :: proc(
 		return _cmd_init(args, io_ctx, allocator)
 	case .Schema:
 		return _cmd_schema(args, io_ctx)
+	case .Skill:
+		return _cmd_skill(args, io_ctx, allocator)
 	case .Version:
 		return _cmd_version(args, io_ctx)
 	case .Help:
