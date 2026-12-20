@@ -906,31 +906,49 @@ _emit_container_rule :: proc(f: ^Formatter, r: ^css_ast.Container_Rule) {
 @(private = "file")
 _emit_scope_rule :: proc(f: ^Formatter, r: ^css_ast.Scope_Rule) {
 	ir.doc_text(&f.b, "@scope")
+	search_from := r.span.start + 6
 	if len(r.from_selectors) > 0 {
-		lparen := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], r.span.start, r.from_selectors[0].span.start, '(')
-		_, _ = emit_inline_comments_before(f, lparen, space_before = true, space_after = false)
-		ir.doc_text(&f.b, " (")
+		lparen := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], search_from, r.from_selectors[0].span.start, '(')
+		_, l_nl := emit_inline_comments_before(f, lparen, space_before = true, space_after = false)
+		ir.doc_text(&f.b, "(" if l_nl else " (")
 		after_from := r.from_selectors[len(r.from_selectors) - 1].span.end
 		rparen := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], after_from, r.block_span.start, ')')
 		emit_selector_list(f, r.from_selectors, rparen, wrap_in_parens = true)
 		ir.doc_text(&f.b, ")")
+		search_from = rparen + 1 if rparen < r.block_span.start else r.block_span.start
 	} else if sp.is_valid(r.prelude_span) {
 		raw_pre := trim_ascii_ws(slice_span(f.src, r.prelude_span))
 		if len(raw_pre) > 0 && raw_pre[0] == '(' {
-			ir.doc_text(&f.b, " ()")
+			lparen := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], search_from, r.block_span.start, '(')
+			_, l_nl := emit_inline_comments_before(f, lparen, space_before = true, space_after = false)
+			ir.doc_text(&f.b, "(" if l_nl else " (")
+			rparen := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], lparen + 1, r.block_span.start, ')')
+			_, _ = emit_inline_comments_before(f, rparen, space_before = false, space_after = false)
+			ir.doc_text(&f.b, ")")
+			search_from = rparen + 1 if rparen < r.block_span.start else r.block_span.start
 		}
 	}
 	if .Has_To_Limit in r.flags {
+		to_limit := r.to_selectors[0].span.start if len(r.to_selectors) > 0 else r.block_span.start
+		to_pos := find_keyword_outside_comments(f.src, f.comments[f.comment_idx:], search_from, to_limit, "to")
+		_, to_nl := emit_inline_comments_before(f, to_pos, space_before = true, space_after = false)
+		ir.doc_text(&f.b, "to" if to_nl else " to")
+		after_to_kw := to_pos + 2 if to_pos + 2 <= r.block_span.start else r.block_span.start
 		if len(r.to_selectors) > 0 {
-			lparen := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], r.span.start, r.to_selectors[0].span.start, '(')
-			_, _ = emit_inline_comments_before(f, lparen, space_before = true, space_after = false)
-			ir.doc_text(&f.b, " to (")
+			lparen := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], after_to_kw, r.to_selectors[0].span.start, '(')
+			_, l_nl := emit_inline_comments_before(f, lparen, space_before = true, space_after = false)
+			ir.doc_text(&f.b, "(" if l_nl else " (")
 			after_to := r.to_selectors[len(r.to_selectors) - 1].span.end
 			rparen := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], after_to, r.block_span.start, ')')
 			emit_selector_list(f, r.to_selectors, rparen, wrap_in_parens = true)
 			ir.doc_text(&f.b, ")")
 		} else {
-			ir.doc_text(&f.b, " to ()")
+			lparen := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], after_to_kw, r.block_span.start, '(')
+			_, l_nl := emit_inline_comments_before(f, lparen, space_before = true, space_after = false)
+			ir.doc_text(&f.b, "(" if l_nl else " (")
+			rparen := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], lparen + 1, r.block_span.start, ')')
+			_, _ = emit_inline_comments_before(f, rparen, space_before = false, space_after = false)
+			ir.doc_text(&f.b, ")")
 		}
 	}
 	emit_item_block(f, r.block_span, r.items)
@@ -1009,16 +1027,28 @@ _emit_import_rule :: proc(f: ^Formatter, r: ^css_ast.Import_Rule) {
 
 	ind := ir.doc_indent_begin(&f.b)
 	if r.has_layer {
+		layer_nl := false
 		if sp.is_valid(r.layer_span) {
-			_, _ = emit_inline_comments_before(f, r.layer_span.start, space_before = true, space_after = false)
+			_, layer_nl = emit_inline_comments_before(f, r.layer_span.start, space_before = true, space_after = false)
 			prev_clause_end = r.layer_span.end
 		}
-		ir.doc_space(&f.b)
+		if !layer_nl {
+			ir.doc_space(&f.b)
+		}
 		if .Anonymous_Layer in r.flags || len(r.layer_name) == 0 {
 			ir.doc_text(&f.b, "layer")
 		} else {
 			ir.doc_text(&f.b, "layer(")
-			ir.doc_text(&f.b, r.layer_name)
+			if sp.is_valid(r.layer_span) {
+				lparen := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], r.layer_span.start, r.layer_span.end, '(')
+				layer_close := r.layer_span.end - 1 if r.layer_span.end > r.layer_span.start else r.layer_span.end
+				name_pos := find_keyword_outside_comments(f.src, f.comments[f.comment_idx:], lparen + 1, layer_close, r.layer_name)
+				_, _ = emit_inline_comments_before(f, name_pos, space_before = false, space_after = true)
+				ir.doc_text(&f.b, r.layer_name)
+				_, _ = emit_inline_comments_before(f, layer_close, space_before = true, space_after = false)
+			} else {
+				ir.doc_text(&f.b, r.layer_name)
+			}
 			ir.doc_text(&f.b, ")")
 		}
 	}

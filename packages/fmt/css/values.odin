@@ -392,7 +392,14 @@ _emit_function_value :: proc(f: ^Formatter, fn: ^css_ast.Function_Value, parent_
 	}
 
 	emit_component_values(f, fn.args, inner_mode, wrap_commas = false)
-	_, _ = emit_inline_comments_before(f, close_pos, space_before = true, space_after = false)
+	had_tail_c, _ := emit_inline_comments_before(f, close_pos, space_before = true, space_after = false)
+	// Preserve CSS space-toggle fallback `var(--x, )` (distinct from empty fallback `var(--x,)`).
+	if !had_tail_c && _ends_with_comma(fn.args) {
+		after_comma := slice_range(f.src, fn.args[len(fn.args) - 1].span.end, close_pos)
+		if _has_ws_byte(after_comma) {
+			ir.doc_space(&f.b)
+		}
+	}
 	ir.doc_text(&f.b, ")")
 }
 
@@ -421,7 +428,7 @@ _emit_simple_block_value :: proc(f: ^Formatter, blk: ^css_ast.Simple_Block_Value
 		emit_component_values(f, blk.values, mode, wrap_commas = false)
 		if mode == .Custom_Prop && blk.delim == .Curly {
 			tail := slice_range(f.src, blk.values[len(blk.values) - 1].span.end, close_pos)
-			if len(tail) > 0 && (tail[0] == ' ' || tail[0] == '\t' || tail[0] == '\n') {
+			if len(tail) > 0 && (tail[0] == ' ' || tail[0] == '\t' || tail[0] == '\n' || tail[0] == '\r') {
 				ir.doc_space(&f.b)
 			}
 		}
@@ -449,6 +456,9 @@ _emit_if_function_value :: proc(f: ^Formatter, if_fn: ^css_ast.If_Function_Value
 			if len(br.test_values) > 0 {
 				_, _ = emit_inline_comments_before(f, br.test_values[0].span.start, space_before = false, space_after = true)
 				emit_component_values(f, br.test_values, .Query, wrap_commas = false)
+				colon_limit := br.result_values[0].span.start if len(br.result_values) > 0 else close_pos
+				colon_pos := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], br.test_values[len(br.test_values) - 1].span.end, colon_limit, ':')
+				_, _ = emit_inline_comments_before(f, colon_pos, space_before = true, space_after = false)
 			}
 			ir.doc_text(&f.b, ":")
 			if len(br.result_values) > 0 {
@@ -492,19 +502,38 @@ _emit_attr_function_value :: proc(f: ^Formatter, af: ^css_ast.Attr_Function_Valu
 		ir.doc_text(&f.b, slice_span(f.src, af.name_span))
 	}
 
+	after_name := af.name_span.end if sp.is_valid(af.name_span) else af.span.start + 5
 	if af.type_kind == .Type_Syntax {
-		ir.doc_text(&f.b, " type(")
+		type_limit := af.type_values[0].span.start if len(af.type_values) > 0 else close_pos
+		type_pos := find_keyword_outside_comments(f.src, f.comments[f.comment_idx:], after_name, type_limit, "type")
+		_, t_nl := emit_inline_comments_before(f, type_pos, space_before = true, space_after = false)
+		ir.doc_text(&f.b, "type(" if t_nl else " type(")
 		if len(af.type_values) > 0 {
 			emit_component_values(f, af.type_values, .Normal, wrap_commas = false)
 		}
+		rparen_limit := af.fallback[0].span.start if len(af.fallback) > 0 else close_pos
+		rparen_start := af.type_values[len(af.type_values) - 1].span.end if len(af.type_values) > 0 else type_pos
+		rparen_pos := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], rparen_start, rparen_limit, ')')
+		_, _ = emit_inline_comments_before(f, rparen_pos, space_before = true, space_after = false)
 		ir.doc_text(&f.b, ")")
+		after_name = rparen_pos + 1
 	} else if len(af.type_values) > 0 {
-		ir.doc_space(&f.b)
+		_, t_nl := emit_inline_comments_before(f, af.type_values[0].span.start, space_before = true, space_after = false)
+		if !t_nl {
+			ir.doc_space(&f.b)
+		}
 		emit_component_values(f, af.type_values, .Normal, wrap_commas = false)
+		after_name = af.type_values[len(af.type_values) - 1].span.end
 	}
 
 	if len(af.fallback) > 0 {
-		ir.doc_text(&f.b, ", ")
+		comma_pos := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], after_name, af.fallback[0].span.start, ',')
+		_, _ = emit_inline_comments_before(f, comma_pos, space_before = true, space_after = false)
+		ir.doc_text(&f.b, ",")
+		_, fb_nl := emit_inline_comments_before(f, af.fallback[0].span.start, space_before = true, space_after = false)
+		if !fb_nl {
+			ir.doc_space(&f.b)
+		}
 		fb_mode := Value_Emit_Mode.Custom_Prop if mode == .Custom_Prop else Value_Emit_Mode.Normal
 		emit_component_values(f, af.fallback, fb_mode, wrap_commas = false)
 	}
@@ -786,6 +815,18 @@ _ends_with_comma :: #force_inline proc "contextless" (values: []css_ast.Componen
 		return false
 	}
 	return _cv_is_comma(values[len(values) - 1])
+}
+
+@(private = "file", require_results)
+_has_ws_byte :: proc "contextless" (s: string) -> bool #no_bounds_check {
+	bytes := transmute([]u8)s
+	for i in 0 ..< len(bytes) {
+		c := bytes[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "package", require_results)
