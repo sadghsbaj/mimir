@@ -499,6 +499,26 @@ def resolve_ts_lib_dir(repo_root: Path, cache_dir: Path, explicit: str = "") -> 
     return None
 
 
+def _hash_source_tree(roots: list[Path], suffixes: tuple[str, ...]) -> str:
+    """Compute deterministic SHA-256 over all matching source files so doc/baseline edits skip rebuilds."""
+    h = hashlib.sha256()
+    paths: list[Path] = []
+    for root in roots:
+        if not root.exists():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            for fname in sorted(filenames):
+                if any(fname.endswith(suf) for suf in suffixes) and not fname.endswith("_test.odin"):
+                    paths.append(Path(dirpath) / fname)
+    for p in paths:
+        h.update(str(p.name).encode("utf-8"))
+        h.update(b"\x00")
+        h.update(p.read_bytes())
+        h.update(b"\x00")
+    return h.hexdigest()[:24]
+
+
 class DriverManager:
     """Lazily builds and caches all benchmark drivers into ~/.cache/mimir-bench/."""
 
@@ -548,13 +568,11 @@ class DriverManager:
         out_bin = bin_dir / "mimir-bench-driver"
         stamp_path = bin_dir / "mimir-bench-driver.stamp"
 
-        src_mtime = _newest_mtime([self.repo_root / "packages", driver_src], (".odin",))
-        stamp_value = f"{self.git_sha}:{int(self.git_dirty)}:{src_mtime:.3f}"
+        src_hash = _hash_source_tree([self.repo_root / "packages", driver_src], (".odin",))
+        stamp_value = f"odin:{src_hash}"
         cached_stamp = stamp_path.read_text(encoding="utf-8").strip() if stamp_path.is_file() else ""
 
-        need_build = not out_bin.is_file() or (
-            not self.no_build and (cached_stamp != stamp_value or out_bin.stat().st_mtime < src_mtime)
-        )
+        need_build = not out_bin.is_file() or (not self.no_build and cached_stamp != stamp_value)
         if need_build:
             _log(f"[build] mimir-bench-driver (-o:speed) -> {out_bin}")
             cmd = [
