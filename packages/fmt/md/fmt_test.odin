@@ -581,11 +581,11 @@ test_gfm_tables_alignment_and_utf8 :: proc(t: ^testing.T) {
 	defer delete(out, context.allocator)
 
 	expected := strings.concatenate({
-		"| Name |  Align   | Count | Notes  |\n",
-		"| :--- | :------: | ----: | ------ |\n",
-		"| café |    ok    |    42 | `a\\|b` |\n",
-		"| 日本語  | centered |  1000 | a \\| b |\n",
-		"| a    |    b     |     1 |        |\n",
+		"| Name   |  Align   | Count | Notes  |\n",
+		"| :----- | :------: | ----: | ------ |\n",
+		"| café   |    ok    |    42 | `a\\|b` |\n",
+		"| 日本語 | centered |  1000 | a \\| b |\n",
+		"| a      |    b     |     1 |        |\n",
 	}, context.allocator)
 	defer delete(expected, context.allocator)
 

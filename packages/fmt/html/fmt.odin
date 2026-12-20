@@ -344,7 +344,8 @@ emit_element :: proc(f: ^Formatter, elem: ^html.Element) {
 	}
 
 	// 4. Preformatted HTML elements (`<pre>`, `<textarea>`, `<xmp>`, `<listing>`, `<plaintext>`):
-	// NEVER reflow or re-indent inner content.
+	// NEVER reflow or re-indent inner content. HTML5 `<plaintext>` consumes all bytes to EOF
+	// and has no closing tag.
 	if elem.namespace == .Html && classify_html_tag(elem.lower_tag_name) == .Preformatted {
 		emit_open_tag(f, elem, tag_out, self_closing = false)
 		body_raw := span_slice(f.src, elem.body_span)
@@ -352,7 +353,9 @@ emit_element :: proc(f: ^Formatter, elem: ^html.Element) {
 			emit_verbatim_raw(f.b, body_raw)
 		}
 		mark_subtree_comments(f.b, elem.children)
-		emit_close_tag(f.b, tag_out)
+		if elem.lower_tag_name != "plaintext" {
+			emit_close_tag(f.b, tag_out)
+		}
 		return
 	}
 
@@ -537,7 +540,7 @@ emit_embedded_element :: proc(f: ^Formatter, elem: ^html.Element, tag_out: strin
 
 			ind := ir.doc_indent_begin(f.b)
 			ir.doc_hardline(f.b)
-			emit_indented_embedded_lines(f.b, trimmed)
+			emit_indented_embedded_lines(f.b, trimmed, lang)
 			ir.doc_indent_end(f.b, ind)
 			ir.doc_hardline(f.b)
 			mark_subtree_comments(f.b, elem.children)
@@ -590,34 +593,6 @@ detect_embedded_lang :: proc "contextless" (elem: ^html.Element) -> (lang: ir.Em
 		return .CSS, true
 	}
 	return .JS, false
-}
-
-@(private = "file")
-emit_indented_embedded_lines :: proc "contextless" (b: ^ir.Doc_Builder, s: string) #no_bounds_check {
-	pos := 0
-	n := len(s)
-	line_idx := 0
-	for pos <= n {
-		nl := pos
-		for nl < n && s[nl] != '\n' {
-			nl += 1
-		}
-		line_end := nl
-		if line_end > pos && s[line_end - 1] == '\r' {
-			line_end -= 1
-		}
-		if line_idx > 0 {
-			ir.doc_hardline(b)
-		}
-		if line_end > pos {
-			ir.doc_verbatim(b, s[pos:line_end])
-		}
-		line_idx += 1
-		if nl >= n {
-			break
-		}
-		pos = nl + 1
-	}
 }
 
 // =============================================================================
@@ -1115,21 +1090,56 @@ emit_quoted_attr_value :: proc "contextless" (b: ^ir.Doc_Builder, raw_val: strin
 	has_sgl := contains_byte(raw_val, '\'')
 
 	quote := "\""
+	quote_byte: u8 = '"'
 	if has_dbl && !has_sgl {
 		quote = "'"
+		quote_byte = '\''
 	} else if has_dbl && has_sgl && orig_quote == .Single {
 		quote = "'"
+		quote_byte = '\''
 	}
 
 	ir.doc_text(b, quote)
 	if len(raw_val) > 0 {
-		if contains_newline(raw_val) {
+		needs_escape := (quote_byte == '"' && has_dbl) || (quote_byte == '\'' && has_sgl)
+		if needs_escape {
+			emit_attr_value_escaped(b, raw_val, quote_byte)
+		} else if contains_newline(raw_val) {
 			emit_verbatim_raw(b, raw_val)
 		} else {
 			ir.doc_text(b, raw_val)
 		}
 	}
 	ir.doc_text(b, quote)
+}
+
+@(private = "file")
+emit_attr_value_escaped :: proc "contextless" (b: ^ir.Doc_Builder, raw_val: string, quote_byte: u8) #no_bounds_check {
+	esc := "&quot;" if quote_byte == '"' else "&#39;"
+	start := 0
+	n := len(raw_val)
+	for i := 0; i < n; i += 1 {
+		if raw_val[i] == quote_byte {
+			if i > start {
+				seg := raw_val[start:i]
+				if contains_newline(seg) {
+					emit_verbatim_raw(b, seg)
+				} else {
+					ir.doc_text(b, seg)
+				}
+			}
+			ir.doc_text(b, esc)
+			start = i + 1
+		}
+	}
+	if start < n {
+		seg := raw_val[start:n]
+		if contains_newline(seg) {
+			emit_verbatim_raw(b, seg)
+		} else {
+			ir.doc_text(b, seg)
+		}
+	}
 }
 
 @(private = "file")

@@ -314,3 +314,83 @@ test_unsupported_extension_and_arena_output :: proc(t: ^testing.T) {
 	testing.expect_value(t, r_arena.output, "const x = 1 + 2;\n")
 	testing.expect(t, r_arena.changed)
 }
+
+@(test)
+test_redteam_embedded_html_template_literal_and_multiline_comments :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	src := "<div>\n  <script>\n    const msg = `hello\nworld\n${foo(1+2)}`;\n    /* multi\n       line */\n    const x=1+2;\n  </script>\n  <style>\n    .box {\n      /* css line 1\n         css line 2 */\n      color:red;\n    }\n  </style>\n</div>\n"
+
+	out := _expect_idempotent(t, src, "page.html", ir.DEFAULT_FORMAT_OPTIONS, alloc)
+	defer delete(out, alloc)
+
+	testing.expect(t, strings.contains(out, "`hello\nworld\n${foo(1 + 2)}`"), "HTML embedded JS template literal must keep exact newlines and format interpolation")
+	testing.expect(t, strings.contains(out, "/* multi\n       line */"), "HTML embedded JS multi-line comment must not drift")
+	testing.expect(t, strings.contains(out, "/* css line 1\n         css line 2 */"), "HTML embedded CSS multi-line comment must not drift")
+	testing.expect(t, strings.contains(out, "color: red;"), "HTML embedded CSS declarations must be formatted")
+}
+
+@(test)
+test_redteam_embedded_svelte5_comments_quotes_and_multiline_style :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	src := "<script module lang=\"ts\">\nexport const BASE:number=10\n</script>\n<script lang=\"ts\">\nlet items=$state([{id:1,name:'a'}])\n</script>\n\n<SomeComponent attr=\"{obj ?? 'shorthand'}\" class=\"btn {active ? 'on' : 'off'}\" />\n\n{(/**/ 42)}\n\n{#each items as item (item.id)}\n  {@const a = item.id /* c1 */}\n  {@const b = (item.name) // c2\n  }\n  {@const c = (item.id /* c3 */) /* c4 */}\n  <p>{a} {b} {c}</p>\n{/each}\n\n<style>\n  div :global(strong) {\n    /* applies to <strong>,\n       inside <div> */\n    color:goldenrod;\n  }\n</style>\n"
+
+	out := _expect_idempotent(t, src, "App.svelte", ir.DEFAULT_FORMAT_OPTIONS, alloc)
+	defer delete(out, alloc)
+
+	testing.expect(t, strings.contains(out, "export const BASE: number = 10;"), "module script TS must be formatted")
+	testing.expect(t, strings.contains(out, `attr='{obj ?? "shorthand"}'`), "quoted attr expr must switch outer quotes to single on pass 1")
+	testing.expect(t, strings.contains(out, `class='btn {active ? "on" : "off"}'`), "mixed quoted attr expr must switch outer quotes on pass 1")
+	testing.expect(t, strings.contains(out, "{ /**/ 42 }"), "expression tag JS comment must be preserved")
+	testing.expect(t, strings.contains(out, "{@const a = item.id /* c1 */}"), "@const block comment must be preserved without stray semicolon")
+	testing.expect(t, strings.contains(out, "{@const b = item.name // c2\n  }"), "@const line comment must break before closing brace")
+	testing.expect(t, strings.contains(out, "{@const c = item.id /* c3 */ /* c4 */}"), "nested and trailing @const comments must both be preserved")
+	testing.expect(t, strings.contains(out, "/* applies to <strong>,\n       inside <div> */"), "Svelte <style> multi-line comment must not drift")
+	testing.expect(t, strings.contains(out, "color: goldenrod;"), "Svelte <style> CSS must be formatted")
+}
+
+@(test)
+test_redteam_embedded_astro_generics_directives_and_multiline_blocks :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	src := "---\nfunction id<T extends string>(x:T):T{return x}\nconst items:string[]=['a','b']\n---\n<><ul>{items.map((x)=><li>{id<string>(x)}</li>)}</ul><Card client:visible {...props} class:list={[\"a\",{b:true}]} /><div is:raw>{notJs}</div></>\n<script is:inline>\nconst t = `a\nb`;\nconst y=1+2\n</script>\n<style is:global>\n.x{\n/* g1\n   g2 */\ncolor:blue}\n</style>\n<style lang=\"scss\">$c: red; .b { &:hover { color: $c; } }</style>\n"
+
+	out := _expect_idempotent(t, src, "Page.astro", ir.DEFAULT_FORMAT_OPTIONS, alloc)
+	defer delete(out, alloc)
+
+	testing.expect(t, strings.contains(out, "function id<T extends string>(x: T): T {"), "Astro TSX frontmatter generics must be formatted")
+	testing.expect(t, strings.contains(out, "<div is:raw>{notJs}</div>"), "Astro is:raw must stay verbatim")
+	testing.expect(t, strings.contains(out, "`a\nb`;"), "Astro embedded script template literal must not gain indent")
+	testing.expect(t, strings.contains(out, "const y = 1 + 2;"), "Astro <script is:inline> JS must be formatted")
+	testing.expect(t, strings.contains(out, "/* g1\n   g2 */"), "Astro <style is:global> multi-line comment must not drift")
+	testing.expect(t, strings.contains(out, "color: blue;"), "Astro <style is:global> CSS must be formatted")
+	testing.expect(t, strings.contains(out, `<style lang="scss">$c: red; .b { &:hover { color: $c; } }</style>`), "Astro non-CSS <style lang=scss> must stay verbatim")
+}
+
+@(test)
+test_redteam_embedded_markdown_all_dialects_and_recursion_depth :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	src := "---\ntitle:   Full Embedded Test\ntags: [md,fmt]\n---\n\n#   Docs\n\n" +
+		"```ts\nconst a:number=1+2\n```\n\n" +
+		"```json\n{\"k\":1,\"v\":[2,3]}\n```\n\n" +
+		"```css\n.x{color:red}\n```\n\n" +
+		"```html\n<div><script>const s=`a\nb`;const n=1+2</script></div>\n```\n\n" +
+		"```svelte\n<Comp attr=\"{x ?? 'hi'}\" />\n<style>\ndiv {\n  /* s1\n     s2 */\n  color:blue\n}\n</style>\n```\n\n" +
+		"```astro\n---\nconst title:string='hi'\n---\n<h1>{title}</h1>\n```\n\n" +
+		"```toml\n[pkg]\nname='mimir'\n```\n\n" +
+		"```yaml\nkey:   value\n```\n\n" +
+		"```xml\n<root><item  id='1'>hi</item></root>\n```\n"
+
+	out := _expect_idempotent(t, src, "GUIDE.md", ir.DEFAULT_FORMAT_OPTIONS, alloc)
+	defer delete(out, alloc)
+
+	testing.expect(t, strings.contains(out, "title: Full Embedded Test"), "YAML frontmatter must be formatted")
+	testing.expect(t, strings.contains(out, "const a: number = 1 + 2;"), "TS fence must be formatted")
+	testing.expect(t, strings.contains(out, `"k": 1`), "JSON fence must be formatted")
+	testing.expect(t, strings.contains(out, "color: red;"), "CSS fence must be formatted")
+	testing.expect(t, strings.contains(out, "`a\nb`;"), "MD -> HTML -> JS template literal must not drift")
+	testing.expect(t, strings.contains(out, `attr='{x ?? "hi"}'`), "MD -> Svelte -> JS attr quotes must be idempotent")
+	testing.expect(t, strings.contains(out, "/* s1\n     s2 */"), "MD -> Svelte -> CSS multi-line comment must not drift")
+	testing.expect(t, strings.contains(out, `const title: string = "hi";`), "MD -> Astro -> TSX frontmatter must be formatted")
+	testing.expect(t, strings.contains(out, `name = 'mimir'`), "TOML fence must normalize spacing while preserving literal string")
+	testing.expect(t, strings.contains(out, "key: value"), "YAML fence must be formatted")
+	testing.expect(t, strings.contains(out, `<item id="1">hi</item>`), "XML fence must be formatted")
+}

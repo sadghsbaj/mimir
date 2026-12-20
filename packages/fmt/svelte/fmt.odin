@@ -587,7 +587,7 @@ emit_embedded_body :: proc(f: ^Formatter, lang: ir.Embedded_Lang, raw_body: stri
 
 	ind := ir.doc_indent_begin(f.b)
 	ir.doc_hardline(f.b)
-	emit_indented_embedded_lines(f.b, trimmed)
+	fhtml.emit_indented_embedded_lines(f.b, trimmed, lang)
 	ir.doc_indent_end(f.b, ind)
 	ir.doc_hardline(f.b)
 	return true
@@ -795,7 +795,8 @@ emit_element :: proc(f: ^Formatter, elem: ^svelte.Element) {
 	}
 
 	// 4. Preformatted HTML elements (`<pre>`, `<textarea>`, `<xmp>`, `<listing>`, `<plaintext>`):
-	// NEVER reflow or re-indent inner content.
+	// NEVER reflow or re-indent inner content. HTML5 `<plaintext>` consumes all bytes to EOF
+	// and has no closing tag.
 	if elem.namespace == .Html && fhtml.classify_html_tag(elem.lower_tag_name) == .Preformatted {
 		emit_open_tag_items(f, tag_out, elem.attrs, self_closing = false)
 		body_raw := span_slice(f.src, elem.body_span)
@@ -803,7 +804,9 @@ emit_element :: proc(f: ^Formatter, elem: ^svelte.Element) {
 			emit_verbatim_raw(f.b, body_raw)
 		}
 		mark_subtree_comments(f.b, elem.children)
-		emit_close_tag(f.b, tag_out)
+		if elem.lower_tag_name != "plaintext" {
+			emit_close_tag(f.b, tag_out)
+		}
 		return
 	}
 
@@ -1415,7 +1418,7 @@ emit_snippet_header :: proc(f: ^Formatter, blk: ^svelte.Snippet_Block) {
 
 	if f.embedded.proc_ != nil && (len(tp_raw) > 0 || len(params_raw) > 2) {
 		if formatted, ok := format_snippet_signature_via_hook(f, blk.name, tp_raw, params_raw); ok {
-			emit_indented_embedded_lines(f.b, formatted)
+			fhtml.emit_indented_embedded_lines(f.b, formatted, .TS if f.is_ts else .JS)
 			return
 		}
 	}
@@ -1468,58 +1471,78 @@ emit_inline_branch_body :: proc(f: ^Formatter, nodes: []svelte.Node) {
 
 @(private = "file")
 emit_expression_tag :: proc(f: ^Formatter, et: ^svelte.Expression_Tag) {
-	raw := fhtml.trim_html_ws(span_slice(f.src, et.expr_span))
+	raw := extract_brace_inner(f.src, et.header.span, "", et.expr_span)
 	formatted, from_hook := format_template_expr(f, raw)
-	ir.doc_text(f.b, "{")
+	emit_preformatted_expr_tag(f.b, formatted, from_hook)
+}
+
+@(private = "file")
+emit_preformatted_expr_tag :: proc "contextless" (b: ^ir.Doc_Builder, formatted: string, from_hook: bool) {
+	ir.doc_text(b, "{")
 	needs_lead_space := len(formatted) > 0 && formatted[0] == '/'
 	if needs_lead_space {
-		ir.doc_text(f.b, " ")
+		ir.doc_text(b, " ")
 	}
-	emit_expr_content(f.b, formatted, from_hook)
-	if needs_lead_space {
-		ir.doc_text(f.b, " ")
+	emit_expr_content(b, formatted, from_hook)
+	emit_expr_close_brace(b, formatted, needs_lead_space)
+}
+
+@(private = "file")
+emit_expr_close_brace :: proc "contextless" (b: ^ir.Doc_Builder, content: string, trailing_space_if_inline: bool) {
+	if ends_with_js_line_comment(content) {
+		ir.doc_hardline(b)
+		ir.doc_text(b, "}")
+		return
 	}
-	ir.doc_text(f.b, "}")
+	if trailing_space_if_inline {
+		ir.doc_text(b, " ")
+	}
+	ir.doc_text(b, "}")
 }
 
 @(private = "file")
 emit_html_tag :: proc(f: ^Formatter, ht: ^svelte.Html_Tag) {
+	raw := extract_brace_inner(f.src, ht.header.span, "@html", ht.expr_span)
+	formatted, from_hook := format_template_expr(f, raw)
 	ir.doc_text(f.b, "{@html ")
-	emit_formatted_expr_span(f, ht.expr_span)
-	ir.doc_text(f.b, "}")
+	emit_expr_content(f.b, formatted, from_hook)
+	emit_expr_close_brace(f.b, formatted, false)
 }
 
 @(private = "file")
 emit_const_tag :: proc(f: ^Formatter, ct: ^svelte.Const_Tag) {
-	decl_raw := fhtml.trim_html_ws(span_slice(f.src, ct.decl_span))
 	if ct.is_legacy_at_const {
+		decl_raw := extract_brace_inner(f.src, ct.header.span, "@const", ct.decl_span)
 		ir.doc_text(f.b, "{@const ")
 		formatted, from_hook := format_decl_via_hook(f, decl_raw, "const ")
 		emit_expr_content(f.b, formatted, from_hook)
-		ir.doc_text(f.b, "}")
+		emit_expr_close_brace(f.b, formatted, false)
 		return
 	}
 
+	decl_raw := extract_brace_inner(f.src, ct.header.span, "", ct.decl_span)
 	ir.doc_text(f.b, "{")
 	formatted, from_hook := format_decl_via_hook(f, decl_raw, "")
 	emit_expr_content(f.b, formatted, from_hook)
-	ir.doc_text(f.b, "}")
+	emit_expr_close_brace(f.b, formatted, false)
 }
 
 @(private = "file")
 emit_let_tag :: proc(f: ^Formatter, lt: ^svelte.Let_Tag) {
-	decl_raw := fhtml.trim_html_ws(span_slice(f.src, lt.decl_span))
+	decl_raw := extract_brace_inner(f.src, lt.header.span, "", lt.decl_span)
 	ir.doc_text(f.b, "{")
 	formatted, from_hook := format_decl_via_hook(f, decl_raw, "")
 	emit_expr_content(f.b, formatted, from_hook)
-	ir.doc_text(f.b, "}")
+	emit_expr_close_brace(f.b, formatted, false)
 }
 
 @(private = "file")
 emit_render_tag :: proc(f: ^Formatter, rt: ^svelte.Render_Tag) {
+	raw := extract_brace_inner(f.src, rt.header.span, "@render", rt.expr_span)
+	formatted, from_hook := format_template_expr(f, raw)
 	ir.doc_text(f.b, "{@render ")
-	emit_formatted_expr_span(f, rt.expr_span)
-	ir.doc_text(f.b, "}")
+	emit_expr_content(f.b, formatted, from_hook)
+	emit_expr_close_brace(f.b, formatted, false)
 }
 
 @(private = "file")
@@ -2227,15 +2250,19 @@ emit_attr_item :: proc(f: ^Formatter, item: svelte.Attr_Item) {
 		}
 	case ^svelte.Spread_Attr:
 		if a != nil {
+			raw := extract_brace_inner(f.src, a.span, "...", a.expr_span)
+			formatted, from_hook := format_template_expr(f, raw)
 			ir.doc_text(f.b, "{...")
-			emit_formatted_expr_span(f, a.expr_span)
-			ir.doc_text(f.b, "}")
+			emit_expr_content(f.b, formatted, from_hook)
+			emit_expr_close_brace(f.b, formatted, false)
 		}
 	case ^svelte.Attach_Tag:
 		if a != nil {
+			raw := extract_brace_inner(f.src, a.header.span, "@attach", a.expr_span)
+			formatted, from_hook := format_template_expr(f, raw)
 			ir.doc_text(f.b, "{@attach ")
-			emit_formatted_expr_span(f, a.expr_span)
-			ir.doc_text(f.b, "}")
+			emit_expr_content(f.b, formatted, from_hook)
+			emit_expr_close_brace(f.b, formatted, false)
 		}
 	}
 }
@@ -2269,15 +2296,35 @@ emit_attribute :: proc(f: ^Formatter, attr: ^svelte.Attribute) {
 }
 
 @(private = "file")
+Preformatted_Attr_Part :: struct {
+	text:      string,
+	from_hook: bool,
+	is_expr:   bool,
+}
+
+@(private = "file")
 emit_quoted_attr_parts :: proc(f: ^Formatter, parts: []svelte.Attribute_Part, orig_quote: svelte.Quote_Kind) {
 	b := f.b
 
+	// Pre-format all Expression_Tag parts BEFORE choosing outer quote delimiters so quote
+	// normalization inside JS expressions (`'foo'` -> `"foo"`) never collides with outer quotes
+	// or flips quote style on a second pass.
+	prepared, alloc_err := arena.alloc_slice(f.scratch, Preformatted_Attr_Part, len(parts))
+	if alloc_err != nil {
+		f.b.oom_hit = true
+		return
+	}
+
 	has_dbl := false
 	has_sgl := false
-	for part in parts {
+	for part, i in parts {
 		switch p in part {
 		case ^svelte.Text:
 			if p != nil {
+				prepared[i] = Preformatted_Attr_Part{
+					text    = p.raw,
+					is_expr = false,
+				}
 				if contains_byte(p.raw, '"') {
 					has_dbl = true
 				}
@@ -2287,11 +2334,17 @@ emit_quoted_attr_parts :: proc(f: ^Formatter, parts: []svelte.Attribute_Part, or
 			}
 		case ^svelte.Expression_Tag:
 			if p != nil {
-				raw := span_slice(f.src, p.expr_span)
-				if contains_byte(raw, '"') {
+				raw := extract_brace_inner(f.src, p.header.span, "", p.expr_span)
+				formatted, from_hook := format_template_expr(f, raw)
+				prepared[i] = Preformatted_Attr_Part{
+					text      = formatted,
+					from_hook = from_hook,
+					is_expr   = true,
+				}
+				if contains_byte(formatted, '"') {
 					has_dbl = true
 				}
-				if contains_byte(raw, '\'') {
+				if contains_byte(formatted, '\'') {
 					has_sgl = true
 				}
 			}
@@ -2299,30 +2352,59 @@ emit_quoted_attr_parts :: proc(f: ^Formatter, parts: []svelte.Attribute_Part, or
 	}
 
 	quote := "\""
+	quote_byte: u8 = '"'
 	if has_dbl && !has_sgl {
 		quote = "'"
+		quote_byte = '\''
 	} else if has_dbl && has_sgl && orig_quote == .Single {
 		quote = "'"
+		quote_byte = '\''
 	}
 
 	ir.doc_text(b, quote)
-	for part in parts {
-		switch p in part {
-		case ^svelte.Text:
-			if p != nil && len(p.raw) > 0 {
-				if contains_newline(p.raw) {
-					emit_verbatim_raw(b, p.raw)
-				} else {
-					ir.doc_text(b, p.raw)
-				}
-			}
-		case ^svelte.Expression_Tag:
-			if p != nil {
-				emit_expression_tag(f, p)
+	for p in prepared {
+		if p.is_expr {
+			emit_preformatted_expr_tag(b, p.text, p.from_hook)
+		} else if len(p.text) > 0 {
+			if contains_byte(p.text, quote_byte) {
+				emit_attr_text_escaped(b, p.text, quote_byte)
+			} else if contains_newline(p.text) {
+				emit_verbatim_raw(b, p.text)
+			} else {
+				ir.doc_text(b, p.text)
 			}
 		}
 	}
 	ir.doc_text(b, quote)
+}
+
+@(private = "file")
+emit_attr_text_escaped :: proc "contextless" (b: ^ir.Doc_Builder, s: string, quote_byte: u8) #no_bounds_check {
+	esc := "&quot;" if quote_byte == '"' else "&#39;"
+	start := 0
+	n := len(s)
+	for i := 0; i < n; i += 1 {
+		if s[i] == quote_byte {
+			if i > start {
+				seg := s[start:i]
+				if contains_newline(seg) {
+					emit_verbatim_raw(b, seg)
+				} else {
+					ir.doc_text(b, seg)
+				}
+			}
+			ir.doc_text(b, esc)
+			start = i + 1
+		}
+	}
+	if start < n {
+		seg := s[start:n]
+		if contains_newline(seg) {
+			emit_verbatim_raw(b, seg)
+		} else {
+			ir.doc_text(b, seg)
+		}
+	}
 }
 
 @(private = "file")
@@ -2350,11 +2432,11 @@ emit_directive :: proc(f: ^Formatter, dir: ^svelte.Directive) {
 		return
 	}
 
-	raw := fhtml.trim_html_ws(span_slice(f.src, dir.expr_span))
+	raw := extract_directive_expr_inner(f.src, dir.span, dir.expr_span)
 	formatted, from_hook := format_template_expr(f, raw)
 	ir.doc_text(b, "{")
 	emit_expr_content(b, formatted, from_hook)
-	ir.doc_text(b, "}")
+	emit_expr_close_brace(b, formatted, false)
 }
 
 @(private = "file", require_results)
@@ -2400,7 +2482,7 @@ emit_expr_content :: proc "contextless" (b: ^ir.Doc_Builder, content: string, fr
 		return
 	}
 	if from_hook {
-		emit_indented_embedded_lines(b, content)
+		fhtml.emit_indented_embedded_lines(b, content, .JS)
 	} else {
 		emit_verbatim_raw(b, content)
 	}
@@ -2434,7 +2516,7 @@ format_template_expr :: proc(f: ^Formatter, raw: string) -> (out: string, from_h
 	}
 
 	cleaned := fhtml.trim_html_ws(formatted)
-	cleaned = strip_single_trailing_semi(cleaned)
+	cleaned = strip_trailing_stmt_semi_arena(f.scratch, cleaned)
 	cleaned = fhtml.trim_html_ws(cleaned)
 	if has_matching_outer_parens(cleaned) {
 		cleaned = fhtml.trim_html_ws(cleaned[1:len(cleaned) - 1])
@@ -2480,7 +2562,7 @@ format_decl_via_hook :: proc(
 	}
 
 	cleaned := fhtml.trim_html_ws(formatted)
-	cleaned = strip_single_trailing_semi(cleaned)
+	cleaned = strip_trailing_stmt_semi_arena(f.scratch, cleaned)
 	cleaned = fhtml.trim_html_ws(cleaned)
 
 	if len(synthetic_prefix) > 0 {
@@ -2656,34 +2738,6 @@ emit_verbatim_raw :: proc "contextless" (b: ^ir.Doc_Builder, s: string) #no_boun
 	ir.doc_literal_line(b)
 	if first_nl + 1 < len(s) {
 		ir.doc_verbatim(b, s[first_nl + 1:])
-	}
-}
-
-@(private = "file")
-emit_indented_embedded_lines :: proc "contextless" (b: ^ir.Doc_Builder, s: string) #no_bounds_check {
-	pos := 0
-	n := len(s)
-	line_idx := 0
-	for pos <= n {
-		nl := pos
-		for nl < n && s[nl] != '\n' {
-			nl += 1
-		}
-		line_end := nl
-		if line_end > pos && s[line_end - 1] == '\r' {
-			line_end -= 1
-		}
-		if line_idx > 0 {
-			ir.doc_hardline(b)
-		}
-		if line_end > pos {
-			ir.doc_verbatim(b, s[pos:line_end])
-		}
-		line_idx += 1
-		if nl >= n {
-			break
-		}
-		pos = nl + 1
 	}
 }
 
@@ -3068,12 +3122,299 @@ is_bare_js_ident :: proc "contextless" (s: string) -> bool #no_bounds_check {
 	return true
 }
 
+// Extracts the full raw inner JS slice from a `{ ... }` tag span (optionally stripping a leading
+// tag keyword like `@const`, `@html`, `@render`, `@attach`, or `...`), preserving leading/trailing
+// JS comments that fall outside the AST node's `expr_span` / `decl_span`.
 @(private = "file", require_results)
-strip_single_trailing_semi :: proc "contextless" (s: string) -> string #no_bounds_check {
-	if len(s) > 0 && s[len(s) - 1] == ';' {
-		return s[:len(s) - 1]
+extract_brace_inner :: proc "contextless" (
+	src: string,
+	header_span: sp.Span,
+	tag_prefix: string,
+	fallback_span: sp.Span,
+) -> string #no_bounds_check {
+	full := span_slice(src, header_span)
+	if len(full) >= 2 && full[0] == '{' && full[len(full) - 1] == '}' {
+		inner := fhtml.trim_html_ws(full[1:len(full) - 1])
+		if len(tag_prefix) > 0 {
+			if has_prefix(inner, tag_prefix) {
+				return fhtml.trim_html_ws(inner[len(tag_prefix):])
+			}
+		} else {
+			return inner
+		}
 	}
-	return s
+	return fhtml.trim_html_ws(span_slice(src, fallback_span))
+}
+
+@(private = "file", require_results)
+extract_directive_expr_inner :: proc "contextless" (
+	src: string,
+	header_span: sp.Span,
+	fallback_span: sp.Span,
+) -> string #no_bounds_check {
+	full := span_slice(src, header_span)
+	if eq := index_byte(full, '='); eq >= 0 && eq + 1 < len(full) {
+		val := fhtml.trim_html_ws(full[eq + 1:])
+		if len(val) >= 2 && val[0] == '{' && val[len(val) - 1] == '}' {
+			return fhtml.trim_html_ws(val[1:len(val) - 1])
+		}
+	}
+	return fhtml.trim_html_ws(span_slice(src, fallback_span))
+}
+
+// Strips a single top-level trailing statement `;` even when followed by trailing JS comments
+// (e.g. `"const x = a; /* c */"` -> `"const x = a /* c */"`, `"42; // b"` -> `"42 // b"`).
+@(private = "file", require_results)
+strip_trailing_stmt_semi_arena :: proc "contextless" (a: ^arena.Arena, s: string) -> string #no_bounds_check {
+	n := len(s)
+	if n == 0 {
+		return s
+	}
+	if s[n - 1] == ';' {
+		return s[:n - 1]
+	}
+
+	last_top_semi := -1
+	depth := 0
+	quote: u8 = 0
+	in_block_comment := false
+	in_line_comment := false
+	tpl_brace_depth: [32]u32
+	tpl_depth := 0
+	in_tpl_text := false
+
+	i := 0
+	for i < n {
+		c := s[i]
+		if in_line_comment {
+			if c == '\n' {
+				in_line_comment = false
+			}
+			i += 1
+			continue
+		}
+		if in_block_comment {
+			if c == '*' && i + 1 < n && s[i + 1] == '/' {
+				in_block_comment = false
+				i += 2
+			} else {
+				i += 1
+			}
+			continue
+		}
+		if quote != 0 {
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			i += 1
+			continue
+		}
+		if in_tpl_text {
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if c == '`' {
+				in_tpl_text = false
+				if tpl_depth > 0 {
+					tpl_depth -= 1
+				}
+				i += 1
+				continue
+			}
+			if c == '$' && i + 1 < n && s[i + 1] == '{' {
+				in_tpl_text = false
+				if tpl_depth > 0 && tpl_depth <= len(tpl_brace_depth) {
+					tpl_brace_depth[tpl_depth - 1] = 1
+				}
+				depth += 1
+				i += 2
+				continue
+			}
+			i += 1
+			continue
+		}
+
+		if fhtml.is_html_ws_byte(c) {
+			i += 1
+			continue
+		}
+		if c == '/' && i + 1 < n {
+			if s[i + 1] == '*' {
+				in_block_comment = true
+				i += 2
+				continue
+			}
+			if s[i + 1] == '/' {
+				in_line_comment = true
+				i += 2
+				continue
+			}
+		}
+
+		if c == ';' && depth == 0 {
+			last_top_semi = i
+			i += 1
+			continue
+		}
+
+		// Any non-ws, non-comment token after a top-level `;` invalidates it as the trailing semi.
+		last_top_semi = -1
+
+		if c == '\'' || c == '"' {
+			quote = c
+			i += 1
+			continue
+		}
+		if c == '`' {
+			if tpl_depth < len(tpl_brace_depth) {
+				tpl_brace_depth[tpl_depth] = 0
+			}
+			tpl_depth += 1
+			in_tpl_text = true
+			i += 1
+			continue
+		}
+		if c == '(' || c == '[' || c == '{' {
+			if c == '{' && tpl_depth > 0 && tpl_depth <= len(tpl_brace_depth) {
+				tpl_brace_depth[tpl_depth - 1] += 1
+			}
+			depth += 1
+		} else if c == ')' || c == ']' || c == '}' {
+			if depth > 0 {
+				depth -= 1
+			}
+			if c == '}' && tpl_depth > 0 && tpl_depth <= len(tpl_brace_depth) && tpl_brace_depth[tpl_depth - 1] > 0 {
+				tpl_brace_depth[tpl_depth - 1] -= 1
+				if tpl_brace_depth[tpl_depth - 1] == 0 {
+					in_tpl_text = true
+				}
+			}
+		}
+		i += 1
+	}
+
+	if last_top_semi < 0 || a == nil {
+		return s
+	}
+	buf, err := arena.alloc_slice(a, u8, n - 1)
+	if err != nil {
+		return s
+	}
+	copy(buf[:last_top_semi], s[:last_top_semi])
+	copy(buf[last_top_semi:], s[last_top_semi + 1:])
+	return string(buf)
+}
+
+// Returns true iff `s` ends inside an unclosed JS `//` single-line comment (so a closing `}`
+// on the same line would be swallowed by the comment).
+@(private = "file", require_results)
+ends_with_js_line_comment :: proc "contextless" (s: string) -> bool #no_bounds_check {
+	n := len(s)
+	quote: u8 = 0
+	in_block_comment := false
+	in_line_comment := false
+	tpl_brace_depth: [32]u32
+	tpl_depth := 0
+	in_tpl_text := false
+
+	i := 0
+	for i < n {
+		c := s[i]
+		if in_line_comment {
+			if c == '\n' {
+				in_line_comment = false
+			}
+			i += 1
+			continue
+		}
+		if in_block_comment {
+			if c == '*' && i + 1 < n && s[i + 1] == '/' {
+				in_block_comment = false
+				i += 2
+			} else {
+				i += 1
+			}
+			continue
+		}
+		if quote != 0 {
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if c == quote || c == '\n' {
+				quote = 0
+			}
+			i += 1
+			continue
+		}
+		if in_tpl_text {
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if c == '`' {
+				in_tpl_text = false
+				if tpl_depth > 0 {
+					tpl_depth -= 1
+				}
+				i += 1
+				continue
+			}
+			if c == '$' && i + 1 < n && s[i + 1] == '{' {
+				in_tpl_text = false
+				if tpl_depth > 0 && tpl_depth <= len(tpl_brace_depth) {
+					tpl_brace_depth[tpl_depth - 1] = 1
+				}
+				i += 2
+				continue
+			}
+			i += 1
+			continue
+		}
+		if c == '/' && i + 1 < n {
+			if s[i + 1] == '*' {
+				in_block_comment = true
+				i += 2
+				continue
+			}
+			if s[i + 1] == '/' {
+				in_line_comment = true
+				i += 2
+				continue
+			}
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			i += 1
+			continue
+		}
+		if c == '`' {
+			if tpl_depth < len(tpl_brace_depth) {
+				tpl_brace_depth[tpl_depth] = 0
+			}
+			tpl_depth += 1
+			in_tpl_text = true
+			i += 1
+			continue
+		}
+		if tpl_depth > 0 && tpl_depth <= len(tpl_brace_depth) {
+			if c == '{' {
+				tpl_brace_depth[tpl_depth - 1] += 1
+			} else if c == '}' && tpl_brace_depth[tpl_depth - 1] > 0 {
+				tpl_brace_depth[tpl_depth - 1] -= 1
+				if tpl_brace_depth[tpl_depth - 1] == 0 {
+					in_tpl_text = true
+				}
+			}
+		}
+		i += 1
+	}
+	return in_line_comment
 }
 
 @(private = "file", require_results)

@@ -285,7 +285,7 @@ emit_frontmatter :: proc(f: ^Formatter, fm: ^astro.Frontmatter) {
 			ir.doc_text(b, "---")
 			ir.doc_hardline(b)
 			if !fhtml.is_all_html_ws(trimmed) {
-				emit_indented_embedded_lines(b, trimmed)
+				fhtml.emit_indented_embedded_lines(b, trimmed, .TSX)
 				ir.doc_hardline(b)
 			}
 			ir.doc_text(b, "---")
@@ -298,7 +298,7 @@ emit_frontmatter :: proc(f: ^Formatter, fm: ^astro.Frontmatter) {
 	ir.doc_text(b, "---")
 	ir.doc_hardline(b)
 	if !fhtml.is_all_html_ws(raw_trimmed) {
-		emit_indented_embedded_lines(b, raw_trimmed)
+		fhtml.emit_indented_embedded_lines(b, raw_trimmed, .TSX)
 		ir.doc_hardline(b)
 	}
 	ir.doc_text(b, "---")
@@ -785,7 +785,11 @@ emit_container_with_children :: proc(
 			}
 			ir.doc_group_end(f.b, ag)
 		}
-		ir.doc_softline(f.b)
+		if last_attr_is_line_tag_comment(attrs) {
+			ir.doc_hardline(f.b)
+		} else {
+			ir.doc_softline(f.b)
+		}
 		ir.doc_text(f.b, ">")
 
 		emit_inline_tokens(f, tokens)
@@ -924,7 +928,7 @@ emit_embedded_body :: proc(
 
 	ind := ir.doc_indent_begin(f.b)
 	ir.doc_hardline(f.b)
-	emit_indented_embedded_lines(f.b, trimmed)
+	fhtml.emit_indented_embedded_lines(f.b, trimmed, lang)
 	ir.doc_indent_end(f.b, ind)
 	ir.doc_hardline(f.b)
 	emit_close_tag(f.b, close_tag)
@@ -987,32 +991,15 @@ should_format_style_block :: proc "contextless" (blk: ^astro.Style_Block) -> boo
 	return true
 }
 
-@(private = "file")
-emit_indented_embedded_lines :: proc "contextless" (b: ^ir.Doc_Builder, s: string) #no_bounds_check {
-	pos := 0
-	n := len(s)
-	line_idx := 0
-	for pos <= n {
-		nl := pos
-		for nl < n && s[nl] != '\n' {
-			nl += 1
-		}
-		line_end := nl
-		if line_end > pos && s[line_end - 1] == '\r' {
-			line_end -= 1
-		}
-		if line_idx > 0 {
-			ir.doc_hardline(b)
-		}
-		if line_end > pos {
-			ir.doc_verbatim(b, s[pos:line_end])
-		}
-		line_idx += 1
-		if nl >= n {
-			break
-		}
-		pos = nl + 1
+@(private = "file", require_results)
+last_attr_is_line_tag_comment :: proc "contextless" (attrs: []astro.Attr_Item) -> bool {
+	if len(attrs) == 0 {
+		return false
 	}
+	if tc, ok := attrs[len(attrs) - 1].(^astro.Tag_Comment); ok && tc != nil && tc.is_line {
+		return true
+	}
+	return false
 }
 
 // =============================================================================
@@ -1713,21 +1700,56 @@ emit_quoted_attr_value :: proc "contextless" (b: ^ir.Doc_Builder, raw_val: strin
 	has_sgl := contains_byte(raw_val, '\'')
 
 	quote := "\""
+	quote_byte: u8 = '"'
 	if has_dbl && !has_sgl {
 		quote = "'"
+		quote_byte = '\''
 	} else if has_dbl && has_sgl && orig_quote == '\'' {
 		quote = "'"
+		quote_byte = '\''
 	}
 
 	ir.doc_text(b, quote)
 	if len(raw_val) > 0 {
-		if contains_newline(raw_val) {
+		needs_escape := (quote_byte == '"' && has_dbl) || (quote_byte == '\'' && has_sgl)
+		if needs_escape {
+			emit_attr_value_escaped(b, raw_val, quote_byte)
+		} else if contains_newline(raw_val) {
 			emit_verbatim_raw(b, raw_val)
 		} else {
 			ir.doc_text(b, raw_val)
 		}
 	}
 	ir.doc_text(b, quote)
+}
+
+@(private = "file")
+emit_attr_value_escaped :: proc "contextless" (b: ^ir.Doc_Builder, raw_val: string, quote_byte: u8) #no_bounds_check {
+	esc := "&quot;" if quote_byte == '"' else "&#39;"
+	start := 0
+	n := len(raw_val)
+	for i := 0; i < n; i += 1 {
+		if raw_val[i] == quote_byte {
+			if i > start {
+				seg := raw_val[start:i]
+				if contains_newline(seg) {
+					emit_verbatim_raw(b, seg)
+				} else {
+					ir.doc_text(b, seg)
+				}
+			}
+			ir.doc_text(b, esc)
+			start = i + 1
+		}
+	}
+	if start < n {
+		seg := raw_val[start:n]
+		if contains_newline(seg) {
+			emit_verbatim_raw(b, seg)
+		} else {
+			ir.doc_text(b, seg)
+		}
+	}
 }
 
 @(private = "file")

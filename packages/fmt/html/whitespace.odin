@@ -596,6 +596,307 @@ is_parent_edge_ws_sensitive :: proc "contextless" (
 }
 
 // =============================================================================
+// Lexer-Aware Indented Embedded Code Emission (Shared by HTML, Svelte, Astro)
+// =============================================================================
+
+// Emits formatted embedded code lines inside an indented Doc-IR block while preserving exact
+// line-start bytes (`doc_literal_line`) for newlines inside multi-line `/* ... */` block comments,
+// backslash-continued quoted strings, and JS/TS template-literal text (`` `...` ``), so embedded
+// formatting never corrupts runtime string values or drifts indentation across repeated passes.
+emit_indented_embedded_lines :: proc "contextless" (
+	b: ^ir.Doc_Builder,
+	s: string,
+	lang: ir.Embedded_Lang = .JS,
+) #no_bounds_check {
+	is_js := lang == .JS || lang == .TS || lang == .JSX || lang == .TSX
+	is_css := lang == .CSS
+	is_jsonc := lang == .JSONC
+
+	in_block_comment := false
+	in_line_comment := false
+	quote: u8 = 0
+	in_regex := false
+	in_regex_class := false
+	can_start_regex := true
+
+	tpl_brace_depth: [32]u32
+	tpl_depth := 0
+	in_tpl_text := false
+
+	pos := 0
+	n := len(s)
+	line_idx := 0
+	for pos <= n {
+		nl := pos
+		for nl < n && s[nl] != '\n' {
+			nl += 1
+		}
+		line_end := nl
+		if line_end > pos && s[line_end - 1] == '\r' {
+			line_end -= 1
+		}
+		if line_idx > 0 {
+			if in_block_comment || quote != 0 || in_tpl_text {
+				ir.doc_literal_line(b)
+			} else {
+				ir.doc_hardline(b)
+			}
+		}
+		if line_end > pos {
+			line := s[pos:line_end]
+			ir.doc_verbatim(b, line)
+
+			if is_js || is_css || is_jsonc {
+				_scan_embedded_line(
+					line,
+					is_js,
+					is_css,
+					&in_block_comment,
+					&in_line_comment,
+					&quote,
+					&in_regex,
+					&in_regex_class,
+					&can_start_regex,
+					&tpl_brace_depth,
+					&tpl_depth,
+					&in_tpl_text,
+				)
+			}
+		}
+
+		// Line comments and regex literals never cross newlines; quoted strings only cross
+		// newlines when the line ends with an odd number of trailing backslashes.
+		in_line_comment = false
+		in_regex = false
+		in_regex_class = false
+		if quote != 0 {
+			bs_count := 0
+			j := line_end
+			for j > pos && s[j - 1] == '\\' {
+				bs_count += 1
+				j -= 1
+			}
+			if (bs_count & 1) == 0 {
+				quote = 0
+			}
+		}
+
+		line_idx += 1
+		if nl >= n {
+			break
+		}
+		pos = nl + 1
+	}
+}
+
+@(private = "file")
+_scan_embedded_line :: proc "contextless" (
+	line: string,
+	is_js: bool,
+	is_css: bool,
+	in_block_comment: ^bool,
+	in_line_comment: ^bool,
+	quote: ^u8,
+	in_regex: ^bool,
+	in_regex_class: ^bool,
+	can_start_regex: ^bool,
+	tpl_brace_depth: ^[32]u32,
+	tpl_depth: ^int,
+	in_tpl_text: ^bool,
+) #no_bounds_check {
+	n := len(line)
+	i := 0
+	for i < n {
+		c := line[i]
+
+		if in_line_comment^ {
+			return
+		}
+
+		if in_block_comment^ {
+			if c == '*' && i + 1 < n && line[i + 1] == '/' {
+				in_block_comment^ = false
+				i += 2
+			} else {
+				i += 1
+			}
+			continue
+		}
+
+		if quote^ != 0 {
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if c == quote^ {
+				quote^ = 0
+				can_start_regex^ = false
+			}
+			i += 1
+			continue
+		}
+
+		if is_js && in_regex^ {
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if in_regex_class^ {
+				if c == ']' {
+					in_regex_class^ = false
+				}
+			} else if c == '[' {
+				in_regex_class^ = true
+			} else if c == '/' {
+				in_regex^ = false
+				can_start_regex^ = false
+			}
+			i += 1
+			continue
+		}
+
+		if is_js && in_tpl_text^ {
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if c == '`' {
+				in_tpl_text^ = false
+				if tpl_depth^ > 0 {
+					tpl_depth^ -= 1
+				}
+				can_start_regex^ = false
+				i += 1
+				continue
+			}
+			if c == '$' && i + 1 < n && line[i + 1] == '{' {
+				in_tpl_text^ = false
+				if tpl_depth^ > 0 && tpl_depth^ <= len(tpl_brace_depth^) {
+					tpl_brace_depth[tpl_depth^ - 1] = 1
+				}
+				can_start_regex^ = true
+				i += 2
+				continue
+			}
+			i += 1
+			continue
+		}
+
+		// Normal code state
+		if c == ' ' || c == '\t' {
+			i += 1
+			continue
+		}
+
+		if c == '/' && i + 1 < n {
+			next := line[i + 1]
+			if next == '*' {
+				in_block_comment^ = true
+				i += 2
+				continue
+			}
+			if !is_css && next == '/' {
+				in_line_comment^ = true
+				return
+			}
+		}
+
+		if c == '"' || ((is_js || is_css) && c == '\'') {
+			quote^ = c
+			i += 1
+			continue
+		}
+
+		if is_js && c == '`' {
+			if tpl_depth^ < len(tpl_brace_depth^) {
+				tpl_brace_depth[tpl_depth^] = 0
+			}
+			tpl_depth^ += 1
+			in_tpl_text^ = true
+			i += 1
+			continue
+		}
+
+		if is_js && c == '/' && can_start_regex^ {
+			in_regex^ = true
+			in_regex_class^ = false
+			i += 1
+			continue
+		}
+
+		if is_js && tpl_depth^ > 0 {
+			if c == '{' {
+				if tpl_depth^ <= len(tpl_brace_depth^) {
+					tpl_brace_depth[tpl_depth^ - 1] += 1
+				}
+				can_start_regex^ = true
+				i += 1
+				continue
+			}
+			if c == '}' {
+				if tpl_depth^ <= len(tpl_brace_depth^) && tpl_brace_depth[tpl_depth^ - 1] > 0 {
+					tpl_brace_depth[tpl_depth^ - 1] -= 1
+					if tpl_brace_depth[tpl_depth^ - 1] == 0 {
+						in_tpl_text^ = true
+						i += 1
+						continue
+					}
+				}
+				can_start_regex^ = true
+				i += 1
+				continue
+			}
+		}
+
+		if is_js {
+			if _is_js_ident_start(c) {
+				start := i
+				i += 1
+				for i < n && _is_js_ident_part(line[i]) {
+					i += 1
+				}
+				can_start_regex^ = _is_js_regex_prefix_keyword(line[start:i])
+				continue
+			}
+			if c >= '0' && c <= '9' {
+				i += 1
+				for i < n && (_is_js_ident_part(line[i]) || line[i] == '.') {
+					i += 1
+				}
+				can_start_regex^ = false
+				continue
+			}
+			switch c {
+			case ')', ']':
+				can_start_regex^ = false
+			case:
+				can_start_regex^ = true
+			}
+		}
+		i += 1
+	}
+}
+
+@(private = "file", require_results)
+_is_js_ident_start :: #force_inline proc "contextless" (c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80
+}
+
+@(private = "file", require_results)
+_is_js_ident_part :: #force_inline proc "contextless" (c: u8) -> bool {
+	return _is_js_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+@(private = "file", require_results)
+_is_js_regex_prefix_keyword :: proc "contextless" (word: string) -> bool {
+	switch word {
+	case "return", "case", "throw", "typeof", "void", "delete", "in", "instanceof", "new", "yield", "await", "of", "else", "do":
+		return true
+	}
+	return false
+}
+
+// =============================================================================
 // Internal Helpers
 // =============================================================================
 
