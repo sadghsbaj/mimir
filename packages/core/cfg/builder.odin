@@ -1,6 +1,8 @@
 #+vet explicit-allocators
 package cfg
 
+import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 import "mimir:syntax"
 
@@ -54,19 +56,92 @@ Builder :: struct {
 	allocator:        mem.Allocator,
 }
 
+@(private = "file", cold)
+_builder_assert_fail :: #force_no_inline proc "contextless" (msg: string) -> ! {
+	context = runtime.default_context()
+	panic(msg)
+}
+
+@(private = "file")
+_builder_assert :: #force_inline proc "contextless" (cond: bool, msg: string) {
+	when !ODIN_DISABLE_ASSERT {
+		if intrinsics.unlikely(!cond) {
+			_builder_assert_fail(msg)
+		}
+	}
+}
+
+@(private = "file", cold)
+_builder_grow_dyn :: #force_no_inline proc "contextless" (arr: ^[dynamic]$T, oom_msg: string) {
+	context = runtime.default_context()
+	new_cap := max(2 * cap(arr^) + 8, 8)
+	err := non_zero_reserve(arr, new_cap)
+	if err != nil {
+		panic(oom_msg)
+	}
+}
+
+@(private = "file")
+_builder_push :: #force_inline proc "contextless" (arr: ^[dynamic]$T, val: T, oom_msg: string) {
+	raw := (^runtime.Raw_Dynamic_Array)(arr)
+	n := raw.len
+	if intrinsics.unlikely(n >= raw.cap) {
+		_builder_grow_dyn(arr, oom_msg)
+	}
+	#no_bounds_check (([^]T)(raw.data))[n] = val
+	raw.len = n + 1
+}
+
+@(private = "file")
+_builder_pop :: #force_inline proc "contextless" (arr: ^[dynamic]$T) -> T {
+	raw := (^runtime.Raw_Dynamic_Array)(arr)
+	n := raw.len - 1
+	raw.len = n
+	#no_bounds_check return (([^]T)(raw.data))[n]
+}
+
 // Initialize b to build into g using allocator for builder stacks (g remains owned by caller).
 builder_init :: proc(b: ^Builder, g: ^Graph, allocator: mem.Allocator = context.allocator) {
+	builder_init_with_capacity(b, g, 0, 0, 0, 0, 0, allocator)
+}
+
+// Initialize b to build into g with pre-reserved capacities for its transient builder stacks.
+builder_init_with_capacity :: proc(
+	b: ^Builder,
+	g: ^Graph,
+	ctx_cap: int,
+	entry_cap: int,
+	error_cap: int,
+	fin_cap: int,
+	record_cap: int,
+	allocator: mem.Allocator = context.allocator,
+) {
 	assert(b != nil, "cfg.builder_init: nil builder")
 	assert(g != nil, "cfg.builder_init: nil graph")
 	b^ = Builder{
-		graph            = g,
-		current_block    = BLOCK_ID_NONE,
-		ctx_stack        = make([dynamic]Ctx, 0, 0, allocator),
-		ctx_entries      = make([dynamic]Ctx_Entry_Node, 0, 0, allocator),
-		error_path       = make([dynamic]Error_Harness, 0, 0, allocator),
-		finalizers       = make([dynamic]Block_Id, 0, 0, allocator),
-		ast_node_records = make([dynamic]syntax.Node_Id, 0, 0, allocator),
-		allocator        = allocator,
+		graph         = g,
+		current_block = BLOCK_ID_NONE,
+		allocator     = allocator,
+	}
+	b.ctx_stack.allocator = allocator
+	b.ctx_entries.allocator = allocator
+	b.error_path.allocator = allocator
+	b.finalizers.allocator = allocator
+	b.ast_node_records.allocator = allocator
+	if ctx_cap > 0 {
+		_ = non_zero_reserve(&b.ctx_stack, ctx_cap)
+	}
+	if entry_cap > 0 {
+		_ = non_zero_reserve(&b.ctx_entries, entry_cap)
+	}
+	if error_cap > 0 {
+		_ = non_zero_reserve(&b.error_path, error_cap)
+	}
+	if fin_cap > 0 {
+		_ = non_zero_reserve(&b.finalizers, fin_cap)
+	}
+	if record_cap > 0 {
+		_ = non_zero_reserve(&b.ast_node_records, record_cap)
 	}
 }
 
@@ -87,27 +162,31 @@ builder_destroy :: proc(b: ^Builder) {
 
 // Create a normal executable basic block, switch current_block to it, and wire active error harness + finalizer edges.
 @(require_results)
-new_basic_block_normal :: proc(
+new_basic_block_normal :: proc "contextless" (
 	b: ^Builder,
 	ast_node_id: syntax.Node_Id = syntax.NODE_ID_NONE,
 	flags: Block_Flags = {},
 ) -> Block_Id {
-	assert(b != nil && b.graph != nil, "cfg.new_basic_block_normal: uninitialized builder")
-	assert(len(b.error_path) > 0, "cfg.new_basic_block_normal: normal basic blocks require an active error harness")
+	_builder_assert(b != nil && b.graph != nil, "cfg.new_basic_block_normal: uninitialized builder")
+	_builder_assert(len(b.error_path) > 0, "cfg.new_basic_block_normal: normal basic blocks require an active error harness")
 
-	id := add_block(b.graph, ast_node_id, flags)
+	g := b.graph
+	id := add_block(g, ast_node_id, flags)
 	b.current_block = id
-	if block_id_is_none(b.graph.entry_block) {
-		b.graph.entry_block = id
+	if intrinsics.unlikely(block_id_is_none(g.entry_block)) {
+		g.entry_block = id
 	}
 
-	harness := b.error_path[len(b.error_path) - 1]
-	_ = add_edge(b.graph, id, harness.block, harness.kind)
+	#no_bounds_check {
+		harness := b.error_path[len(b.error_path) - 1]
+		_ = add_edge(g, id, harness.block, harness.kind)
 
-	if len(b.finalizers) > 0 {
-		fin := b.finalizers[len(b.finalizers) - 1]
-		if !block_id_is_none(fin) {
-			_ = add_edge(b.graph, id, fin, .Finalize)
+		fin_len := len(b.finalizers)
+		if fin_len > 0 {
+			fin := b.finalizers[fin_len - 1]
+			if !block_id_is_none(fin) {
+				_ = add_edge(g, id, fin, .Finalize)
+			}
 		}
 	}
 
@@ -116,7 +195,7 @@ new_basic_block_normal :: proc(
 
 // Create a function entry basic block with the Function_Entry flag set.
 @(require_results)
-new_basic_block_function :: proc(
+new_basic_block_function :: #force_inline proc "contextless" (
 	b: ^Builder,
 	ast_node_id: syntax.Node_Id = syntax.NODE_ID_NONE,
 ) -> Block_Id {
@@ -125,135 +204,133 @@ new_basic_block_function :: proc(
 
 // Create an error harness block and push it onto the exception unwinding stack.
 @(require_results)
-attach_error_harness :: proc(b: ^Builder, kind: Edge_Kind) -> Block_Id {
-	assert(b != nil && b.graph != nil, "cfg.attach_error_harness: uninitialized builder")
-	assert(edge_kind_is_error(kind), "cfg.attach_error_harness: kind must be Error_Explicit or Error_Implicit")
+attach_error_harness :: proc "contextless" (b: ^Builder, kind: Edge_Kind) -> Block_Id {
+	_builder_assert(b != nil && b.graph != nil, "cfg.attach_error_harness: uninitialized builder")
+	_builder_assert(edge_kind_is_error(kind), "cfg.attach_error_harness: kind must be Error_Explicit or Error_Implicit")
 
 	id := add_block(b.graph, syntax.NODE_ID_NONE, {.Error_Harness})
-	_, err := append(&b.error_path, Error_Harness{kind = kind, block = id})
-	assert(err == nil, "cfg.attach_error_harness: out of memory")
+	_builder_push(&b.error_path, Error_Harness{kind = kind, block = id}, "cfg.attach_error_harness: out of memory")
 	return id
 }
 
 // Pop the top error harness from the stack and verify it matches expect.
-release_error_harness :: proc(b: ^Builder, expect: Block_Id) {
-	assert(b != nil, "cfg.release_error_harness: nil builder")
-	assert(len(b.error_path) > 0, "cfg.release_error_harness: error harness stack is empty")
-	harness := pop(&b.error_path)
-	assert(harness.block == expect, "cfg.release_error_harness: mismatched harness block")
+release_error_harness :: proc "contextless" (b: ^Builder, expect: Block_Id) {
+	_builder_assert(b != nil, "cfg.release_error_harness: nil builder")
+	_builder_assert(len(b.error_path) > 0, "cfg.release_error_harness: error harness stack is empty")
+	harness := _builder_pop(&b.error_path)
+	_builder_assert(harness.block == expect, "cfg.release_error_harness: mismatched harness block")
 }
 
 // Create a finalizer block and push it onto the finalizer stack.
 @(require_results)
-attach_finalizer :: proc(b: ^Builder) -> Block_Id {
-	assert(b != nil && b.graph != nil, "cfg.attach_finalizer: uninitialized builder")
+attach_finalizer :: proc "contextless" (b: ^Builder) -> Block_Id {
+	_builder_assert(b != nil && b.graph != nil, "cfg.attach_finalizer: uninitialized builder")
 
 	id := add_block(b.graph, syntax.NODE_ID_NONE, {.Finalizer})
-	_, err := append(&b.finalizers, id)
-	assert(err == nil, "cfg.attach_finalizer: out of memory")
+	_builder_push(&b.finalizers, id, "cfg.attach_finalizer: out of memory")
 	return id
 }
 
 // Pop the top finalizer from the stack (no-op if empty) and verify it matches expect.
-release_finalizer :: proc(b: ^Builder, expect: Block_Id) {
-	assert(b != nil, "cfg.release_finalizer: nil builder")
+release_finalizer :: proc "contextless" (b: ^Builder, expect: Block_Id) {
+	_builder_assert(b != nil, "cfg.release_finalizer: nil builder")
 	if len(b.finalizers) == 0 {
 		return
 	}
-	fin := pop(&b.finalizers)
-	assert(fin == expect, "cfg.release_finalizer: mismatched finalizer block")
+	fin := _builder_pop(&b.finalizers)
+	_builder_assert(fin == expect, "cfg.release_finalizer: mismatched finalizer block")
 }
 
 // Push a BLOCK_ID_NONE sentinel isolating nested function finalizers from enclosing try/finally blocks.
-push_finalization_stack :: proc(b: ^Builder) {
-	assert(b != nil, "cfg.push_finalization_stack: nil builder")
-	_, err := append(&b.finalizers, BLOCK_ID_NONE)
-	assert(err == nil, "cfg.push_finalization_stack: out of memory")
+push_finalization_stack :: proc "contextless" (b: ^Builder) {
+	_builder_assert(b != nil, "cfg.push_finalization_stack: nil builder")
+	_builder_push(&b.finalizers, BLOCK_ID_NONE, "cfg.push_finalization_stack: out of memory")
 }
 
 // Pop the function-boundary sentinel pushed by push_finalization_stack.
-pop_finalization_stack :: proc(b: ^Builder) {
-	assert(b != nil, "cfg.pop_finalization_stack: nil builder")
-	assert(len(b.finalizers) > 0, "cfg.pop_finalization_stack: finalizer stack is empty")
-	fin := pop(&b.finalizers)
-	assert(block_id_is_none(fin), "cfg.pop_finalization_stack: expected function-boundary sentinel")
+pop_finalization_stack :: proc "contextless" (b: ^Builder) {
+	_builder_assert(b != nil, "cfg.pop_finalization_stack: nil builder")
+	_builder_assert(len(b.finalizers) > 0, "cfg.pop_finalization_stack: finalizer stack is empty")
+	fin := _builder_pop(&b.finalizers)
+	_builder_assert(block_id_is_none(fin), "cfg.pop_finalization_stack: expected function-boundary sentinel")
 }
 
 // Begin recording the first entered AST node ID for a condition or sub-expression.
-record_ast_nodes :: proc(b: ^Builder) {
-	assert(b != nil, "cfg.record_ast_nodes: nil builder")
-	_, err := append(&b.ast_node_records, syntax.NODE_ID_NONE)
-	assert(err == nil, "cfg.record_ast_nodes: out of memory")
+record_ast_nodes :: #force_inline proc "contextless" (b: ^Builder) {
+	_builder_assert(b != nil, "cfg.record_ast_nodes: nil builder")
+	_builder_push(&b.ast_node_records, syntax.NODE_ID_NONE, "cfg.record_ast_nodes: out of memory")
 }
 
 // Record node_id into the active recording slot if it has not yet been populated.
-record_ast_node :: proc(b: ^Builder, node_id: syntax.Node_Id) {
-	assert(b != nil, "cfg.record_ast_node: nil builder")
+record_ast_node :: #force_inline proc "contextless" (b: ^Builder, node_id: syntax.Node_Id) {
+	_builder_assert(b != nil, "cfg.record_ast_node: nil builder")
 	n := len(b.ast_node_records)
-	if n > 0 && syntax.node_id_is_none(b.ast_node_records[n - 1]) {
-		b.ast_node_records[n - 1] = node_id
+	if intrinsics.unlikely(n > 0) {
+		#no_bounds_check if syntax.node_id_is_none(b.ast_node_records[n - 1]) {
+			b.ast_node_records[n - 1] = node_id
+		}
 	}
 }
 
 // Pop and return the recorded AST node ID from the active recording slot.
 @(require_results)
-retrieve_recorded_ast_node :: proc(b: ^Builder) -> syntax.Node_Id {
-	assert(b != nil, "cfg.retrieve_recorded_ast_node: nil builder")
-	assert(len(b.ast_node_records) > 0, "cfg.retrieve_recorded_ast_node: no active recording slot")
-	return pop(&b.ast_node_records)
+retrieve_recorded_ast_node :: #force_inline proc "contextless" (b: ^Builder) -> syntax.Node_Id {
+	_builder_assert(b != nil, "cfg.retrieve_recorded_ast_node: nil builder")
+	_builder_assert(len(b.ast_node_records) > 0, "cfg.retrieve_recorded_ast_node: no active recording slot")
+	return _builder_pop(&b.ast_node_records)
 }
 
 // Append a Statement instruction to current_block.
-push_statement :: proc(b: ^Builder, node_id: syntax.Node_Id) {
-	assert(b != nil && b.graph != nil, "cfg.push_statement: uninitialized builder")
+push_statement :: #force_inline proc "contextless" (b: ^Builder, node_id: syntax.Node_Id) {
+	_builder_assert(b != nil && b.graph != nil, "cfg.push_statement: uninitialized builder")
 	_ = add_instruction(b.graph, b.current_block, .Statement, node_id)
 }
 
 // Append a Return_Value or Return_Implicit_Undefined instruction to current_block.
-push_return :: proc(b: ^Builder, has_value: bool, node_id: syntax.Node_Id = syntax.NODE_ID_NONE) {
-	assert(b != nil && b.graph != nil, "cfg.push_return: uninitialized builder")
+push_return :: #force_inline proc "contextless" (b: ^Builder, has_value: bool, node_id: syntax.Node_Id = syntax.NODE_ID_NONE) {
+	_builder_assert(b != nil && b.graph != nil, "cfg.push_return: uninitialized builder")
 	kind: Instruction_Kind = .Return_Value if has_value else .Return_Implicit_Undefined
 	_ = add_instruction(b.graph, b.current_block, kind, node_id)
 }
 
 // Append an Implicit_Return instruction to current_block.
-push_implicit_return :: proc(b: ^Builder) {
-	assert(b != nil && b.graph != nil, "cfg.push_implicit_return: uninitialized builder")
+push_implicit_return :: #force_inline proc "contextless" (b: ^Builder) {
+	_builder_assert(b != nil && b.graph != nil, "cfg.push_implicit_return: uninitialized builder")
 	_ = add_instruction(b.graph, b.current_block, .Implicit_Return, syntax.NODE_ID_NONE)
 }
 
 // Append a Condition instruction to the specified block.
-append_condition_to :: proc(
+append_condition_to :: #force_inline proc "contextless" (
 	b: ^Builder,
 	block: Block_Id,
 	node_id: syntax.Node_Id = syntax.NODE_ID_NONE,
 ) {
-	assert(b != nil && b.graph != nil, "cfg.append_condition_to: uninitialized builder")
+	_builder_assert(b != nil && b.graph != nil, "cfg.append_condition_to: uninitialized builder")
 	_ = add_instruction(b.graph, block, .Condition, node_id)
 }
 
 // Append an Iteration_Of (is_of == true) or Iteration_In (is_of == false) instruction to current_block.
-append_iteration :: proc(b: ^Builder, node_id: syntax.Node_Id, is_of: bool) {
-	assert(b != nil && b.graph != nil, "cfg.append_iteration: uninitialized builder")
+append_iteration :: #force_inline proc "contextless" (b: ^Builder, node_id: syntax.Node_Id, is_of: bool) {
+	_builder_assert(b != nil && b.graph != nil, "cfg.append_iteration: uninitialized builder")
 	kind: Instruction_Kind = .Iteration_Of if is_of else .Iteration_In
 	_ = add_instruction(b.graph, b.current_block, kind, node_id)
 }
 
 // Append a Throw instruction to current_block and transition to a fresh unreachable block.
-append_throw :: proc(b: ^Builder, node_id: syntax.Node_Id) {
-	assert(b != nil && b.graph != nil, "cfg.append_throw: uninitialized builder")
+append_throw :: proc "contextless" (b: ^Builder, node_id: syntax.Node_Id) {
+	_builder_assert(b != nil && b.graph != nil, "cfg.append_throw: uninitialized builder")
 	_ = add_instruction(b.graph, b.current_block, .Throw, node_id)
 	append_unreachable(b)
 }
 
 // Append a Break (or Break_Labeled) instruction, transition to an unreachable block, and register the break jump.
-append_break :: proc(
+append_break :: proc "contextless" (
 	b: ^Builder,
 	node_id: syntax.Node_Id,
 	label: string = "",
 	has_label: bool = false,
 ) {
-	assert(b != nil && b.graph != nil, "cfg.append_break: uninitialized builder")
+	_builder_assert(b != nil && b.graph != nil, "cfg.append_break: uninitialized builder")
 	kind: Instruction_Kind = .Break_Labeled if has_label else .Break
 	bb := b.current_block
 	_ = add_instruction(b.graph, bb, kind, node_id)
@@ -265,13 +342,13 @@ append_break :: proc(
 }
 
 // Append a Continue (or Continue_Labeled) instruction, transition to an unreachable block, and register the continue jump.
-append_continue :: proc(
+append_continue :: proc "contextless" (
 	b: ^Builder,
 	node_id: syntax.Node_Id,
 	label: string = "",
 	has_label: bool = false,
 ) {
-	assert(b != nil && b.graph != nil, "cfg.append_continue: uninitialized builder")
+	_builder_assert(b != nil && b.graph != nil, "cfg.append_continue: uninitialized builder")
 	kind: Instruction_Kind = .Continue_Labeled if has_label else .Continue
 	bb := b.current_block
 	_ = add_instruction(b.graph, bb, kind, node_id)
@@ -285,8 +362,8 @@ append_continue :: proc(
 }
 
 // Create a fresh normal block marked unreachable with an Unreachable instruction and edge from current_block.
-append_unreachable :: proc(b: ^Builder) {
-	assert(b != nil && b.graph != nil, "cfg.append_unreachable: uninitialized builder")
+append_unreachable :: proc "contextless" (b: ^Builder) {
+	_builder_assert(b != nil && b.graph != nil, "cfg.append_unreachable: uninitialized builder")
 	prev := b.current_block
 	next := new_basic_block_normal(b)
 	_ = add_instruction(b.graph, next, .Unreachable, syntax.NODE_ID_NONE)
@@ -295,14 +372,14 @@ append_unreachable :: proc(b: ^Builder) {
 }
 
 // Push a new jump-resolution context frame onto b.ctx_stack.
-ctx_new :: proc(
+ctx_new :: proc "contextless" (
 	b: ^Builder,
 	flags: Ctx_Flags,
 	label: string = "",
 	has_label: bool = false,
 ) {
-	assert(b != nil, "cfg.ctx_new: nil builder")
-	_, err := append(
+	_builder_assert(b != nil, "cfg.ctx_new: nil builder")
+	_builder_push(
 		&b.ctx_stack,
 		Ctx{
 			label        = label,
@@ -313,70 +390,74 @@ ctx_new :: proc(
 			flags        = flags,
 			has_label    = has_label,
 		},
+		"cfg.ctx_new: out of memory",
 	)
-	assert(err == nil, "cfg.ctx_new: out of memory")
 }
 
 // Record the break jump target on the matching breakable context frame.
-ctx_set_break_jmp :: proc(
+ctx_set_break_jmp :: proc "contextless" (
 	b: ^Builder,
 	target: Block_Id,
 	label: string = "",
 	has_label: bool = false,
 ) {
-	assert(b != nil, "cfg.ctx_set_break_jmp: nil builder")
+	_builder_assert(b != nil, "cfg.ctx_set_break_jmp: nil builder")
 	if idx, ok := find_ctx(b, .Break, label, has_label); ok {
-		assert(block_id_is_none(b.ctx_stack[idx].break_jmp), "cfg.ctx_set_break_jmp: break target already set")
-		b.ctx_stack[idx].break_jmp = target
+		#no_bounds_check {
+			_builder_assert(block_id_is_none(b.ctx_stack[idx].break_jmp), "cfg.ctx_set_break_jmp: break target already set")
+			b.ctx_stack[idx].break_jmp = target
+		}
 	}
 }
 
 // Record the continue jump target on the matching continuable context frame.
-ctx_set_continue_jmp :: proc(
+ctx_set_continue_jmp :: proc "contextless" (
 	b: ^Builder,
 	target: Block_Id,
 	label: string = "",
 	has_label: bool = false,
 ) {
-	assert(b != nil, "cfg.ctx_set_continue_jmp: nil builder")
+	_builder_assert(b != nil, "cfg.ctx_set_continue_jmp: nil builder")
 	if idx, ok := find_ctx(b, .Continue, label, has_label); ok {
-		assert(block_id_is_none(b.ctx_stack[idx].continue_jmp), "cfg.ctx_set_continue_jmp: continue target already set")
-		b.ctx_stack[idx].continue_jmp = target
+		#no_bounds_check {
+			_builder_assert(block_id_is_none(b.ctx_stack[idx].continue_jmp), "cfg.ctx_set_continue_jmp: continue target already set")
+			b.ctx_stack[idx].continue_jmp = target
+		}
 	}
 }
 
 // Pop the top context frame (if any) and emit Jump edges for its recorded break/continue entries.
-ctx_resolve :: proc(b: ^Builder) {
-	assert(b != nil, "cfg.ctx_resolve: nil builder")
+ctx_resolve :: proc "contextless" (b: ^Builder) {
+	_builder_assert(b != nil, "cfg.ctx_resolve: nil builder")
 	if len(b.ctx_stack) == 0 {
 		return
 	}
-	ctx := pop(&b.ctx_stack)
+	ctx := _builder_pop(&b.ctx_stack)
 	resolve_ctx(b, ctx)
 }
 
 // Pop the top context frame, assert its flags are a subset of expect, and emit its Jump edges.
-ctx_resolve_expect :: proc(b: ^Builder, expect: Ctx_Flags) {
-	assert(b != nil, "cfg.ctx_resolve_expect: nil builder")
-	assert(len(b.ctx_stack) > 0, "cfg.ctx_resolve_expect: empty ctx stack")
-	ctx := pop(&b.ctx_stack)
-	assert((ctx.flags - expect) == {}, "cfg.ctx_resolve_expect: unexpected ctx flags")
+ctx_resolve_expect :: proc "contextless" (b: ^Builder, expect: Ctx_Flags) {
+	_builder_assert(b != nil, "cfg.ctx_resolve_expect: nil builder")
+	_builder_assert(len(b.ctx_stack) > 0, "cfg.ctx_resolve_expect: empty ctx stack")
+	ctx := _builder_pop(&b.ctx_stack)
+	_builder_assert((ctx.flags - expect) == {}, "cfg.ctx_resolve_expect: unexpected ctx flags")
 	resolve_ctx(b, ctx)
 }
 
 // Pop and resolve the top context frame, propagating its continue_jmp to stacked outer labeled contexts.
-ctx_resolve_with_upper_label :: proc(b: ^Builder) {
-	assert(b != nil, "cfg.ctx_resolve_with_upper_label: nil builder")
+ctx_resolve_with_upper_label :: proc "contextless" (b: ^Builder) {
+	_builder_assert(b != nil, "cfg.ctx_resolve_with_upper_label: nil builder")
 	if len(b.ctx_stack) == 0 {
 		return
 	}
-	ctx := pop(&b.ctx_stack)
+	ctx := _builder_pop(&b.ctx_stack)
 	continue_jmp := ctx.continue_jmp
 	resolve_ctx(b, ctx)
 
 	if !block_id_is_none(continue_jmp) {
 		for i := len(b.ctx_stack) - 1; i >= 0; i -= 1 {
-			upper := &b.ctx_stack[i]
+			#no_bounds_check upper := &b.ctx_stack[i]
 			if !upper.has_label || !block_id_is_none(upper.continue_jmp) {
 				break
 			}
@@ -386,51 +467,54 @@ ctx_resolve_with_upper_label :: proc(b: ^Builder) {
 }
 
 @(private = "file")
-ctx_push_entry :: proc(b: ^Builder, ctx_idx: int, kind: Ctx_Flag, block: Block_Id) {
+ctx_push_entry :: proc "contextless" (b: ^Builder, ctx_idx: int, kind: Ctx_Flag, block: Block_Id) {
 	node_idx := u32(len(b.ctx_entries))
-	_, err := append(
+	_builder_push(
 		&b.ctx_entries,
 		Ctx_Entry_Node{
 			block = block,
 			next  = CTX_ENTRY_NONE,
 			kind  = kind,
 		},
+		"cfg.ctx_push_entry: out of memory",
 	)
-	assert(err == nil, "cfg.ctx_push_entry: out of memory")
 
-	ctx := &b.ctx_stack[ctx_idx]
-	if ctx.entries_tail == CTX_ENTRY_NONE {
-		ctx.entries_head = node_idx
-		ctx.entries_tail = node_idx
-	} else {
-		b.ctx_entries[ctx.entries_tail].next = node_idx
-		ctx.entries_tail = node_idx
+	#no_bounds_check {
+		ctx := &b.ctx_stack[ctx_idx]
+		if ctx.entries_tail == CTX_ENTRY_NONE {
+			ctx.entries_head = node_idx
+			ctx.entries_tail = node_idx
+		} else {
+			b.ctx_entries[ctx.entries_tail].next = node_idx
+			ctx.entries_tail = node_idx
+		}
 	}
 }
 
 @(private = "file")
-resolve_ctx :: proc(b: ^Builder, ctx: Ctx) {
-	has_break := !block_id_is_none(ctx.break_jmp)
-	has_continue := !block_id_is_none(ctx.continue_jmp)
-
-	if has_break || has_continue {
-		for idx := ctx.entries_head; idx != CTX_ENTRY_NONE; idx = b.ctx_entries[idx].next {
-			entry := b.ctx_entries[idx]
-			if entry.kind == .Break && has_break {
-				_ = add_edge(b.graph, entry.block, ctx.break_jmp, .Jump)
-			} else if entry.kind == .Continue && has_continue {
-				_ = add_edge(b.graph, entry.block, ctx.continue_jmp, .Jump)
+resolve_ctx :: proc "contextless" (b: ^Builder, ctx: Ctx) {
+	if ctx.entries_head != CTX_ENTRY_NONE {
+		has_break := !block_id_is_none(ctx.break_jmp)
+		has_continue := !block_id_is_none(ctx.continue_jmp)
+		if has_break || has_continue {
+			#no_bounds_check for idx := ctx.entries_head; idx != CTX_ENTRY_NONE; idx = b.ctx_entries[idx].next {
+				entry := b.ctx_entries[idx]
+				if entry.kind == .Break && has_break {
+					_ = add_edge(b.graph, entry.block, ctx.break_jmp, .Jump)
+				} else if entry.kind == .Continue && has_continue {
+					_ = add_edge(b.graph, entry.block, ctx.continue_jmp, .Jump)
+				}
 			}
 		}
 	}
 
 	if len(b.ctx_stack) == 0 {
-		clear(&b.ctx_entries)
+		((^runtime.Raw_Dynamic_Array)(&b.ctx_entries)).len = 0
 	}
 }
 
 @(private = "file")
-find_ctx :: proc(
+find_ctx :: proc "contextless" (
 	b: ^Builder,
 	flag: Ctx_Flag,
 	label: string,
@@ -439,7 +523,7 @@ find_ctx :: proc(
 	idx: int,
 	ok: bool,
 ) {
-	for i := len(b.ctx_stack) - 1; i >= 0; i -= 1 {
+	#no_bounds_check for i := len(b.ctx_stack) - 1; i >= 0; i -= 1 {
 		ctx := &b.ctx_stack[i]
 		if .Function in ctx.flags {
 			break
@@ -461,9 +545,9 @@ find_ctx :: proc(
 }
 
 @(private = "file")
-append_labeled_continue :: proc(b: ^Builder, label: string, source: Block_Id) {
+append_labeled_continue :: proc "contextless" (b: ^Builder, label: string, source: Block_Id) {
 	label_index := -1
-	for i := len(b.ctx_stack) - 1; i >= 0; i -= 1 {
+	#no_bounds_check for i := len(b.ctx_stack) - 1; i >= 0; i -= 1 {
 		ctx := &b.ctx_stack[i]
 		if .Function in ctx.flags {
 			break
@@ -478,7 +562,7 @@ append_labeled_continue :: proc(b: ^Builder, label: string, source: Block_Id) {
 	}
 
 	// Match Oxc: attach to the first unlabeled context immediately following the label stack if it allows continue.
-	for i := label_index + 1; i < len(b.ctx_stack); i += 1 {
+	#no_bounds_check for i := label_index + 1; i < len(b.ctx_stack); i += 1 {
 		ctx := &b.ctx_stack[i]
 		if !ctx.has_label {
 			if .Continue in ctx.flags {

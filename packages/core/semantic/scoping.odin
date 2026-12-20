@@ -2,6 +2,7 @@
 package semantic
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 import sp "mimir:span"
 import "mimir:str"
@@ -46,7 +47,6 @@ Reference_Entry :: struct {
 	symbol_id: syntax.Symbol_Id,
 	scope_id:  syntax.Scope_Id,
 	flags:     syntax.Reference_Flags,
-	_pad:      [3]u8,
 }
 
 #assert(size_of(Reference_Entry) == 16 && align_of(Reference_Entry) == 4)
@@ -168,8 +168,9 @@ _scope_binding_map_alloc_table :: proc(
 	return nil
 }
 
-@(private = "file", require_results)
-_scope_binding_map_grow :: #force_no_inline proc(m: ^Scope_Binding_Map) -> mem.Allocator_Error {
+@(private = "file", cold, require_results)
+_scope_binding_map_grow :: #force_no_inline proc "contextless" (m: ^Scope_Binding_Map) -> mem.Allocator_Error {
+	context = runtime.default_context()
 	if len(m.keys) == 0 {
 		return _scope_binding_map_alloc_table(m, SCOPE_BINDING_MIN_BITS)
 	}
@@ -247,7 +248,7 @@ scope_binding_map_get :: #force_inline proc "contextless" (
 }
 
 @(private)
-scope_binding_map_put :: #force_inline proc(
+scope_binding_map_put :: #force_inline proc "contextless" (
 	m: ^Scope_Binding_Map,
 	key: u64,
 	val: syntax.Symbol_Id,
@@ -281,7 +282,7 @@ scope_binding_map_put :: #force_inline proc(
 }
 
 @(private)
-scope_binding_map_put_if_absent :: #force_inline proc(
+scope_binding_map_put_if_absent :: #force_inline proc "contextless" (
 	m: ^Scope_Binding_Map,
 	key: u64,
 	val: syntax.Symbol_Id,
@@ -400,33 +401,31 @@ scoping_init_with_capacity :: proc(
 		return err
 	}
 
-	scopes, scopes_err := make(#soa[dynamic]Scope_Entry, 0, max(scope_cap, 0), allocator)
-	if scopes_err != nil {
-		scoping_destroy(s)
-		return scopes_err
+	s.scopes.allocator = allocator
+	if scope_cap > 0 {
+		if scopes_err := non_zero_reserve_soa(&s.scopes, scope_cap); scopes_err != nil {
+			scoping_destroy(s)
+			return scopes_err
+		}
 	}
-	s.scopes = scopes
 
-	symbols, symbols_err := make(#soa[dynamic]Symbol_Entry, 0, max(sym_cap, 0), allocator)
-	if symbols_err != nil {
-		scoping_destroy(s)
-		return symbols_err
+	s.symbols.allocator = allocator
+	if sym_cap > 0 {
+		if symbols_err := non_zero_reserve_soa(&s.symbols, sym_cap); symbols_err != nil {
+			scoping_destroy(s)
+			return symbols_err
+		}
 	}
-	s.symbols = symbols
 
-	redeclarations, redecl_err := make([dynamic]Redeclaration_Entry, 0, 0, allocator)
-	if redecl_err != nil {
-		scoping_destroy(s)
-		return redecl_err
-	}
-	s.redeclarations = redeclarations
+	s.redeclarations.allocator = allocator
 
-	references, refs_err := make(#soa[dynamic]Reference_Entry, 0, max(ref_cap, 0), allocator)
-	if refs_err != nil {
-		scoping_destroy(s)
-		return refs_err
+	s.references.allocator = allocator
+	if ref_cap > 0 {
+		if refs_err := non_zero_reserve_soa(&s.references, ref_cap); refs_err != nil {
+			scoping_destroy(s)
+			return refs_err
+		}
 	}
-	s.references = references
 
 	if bindings_err := scope_binding_map_init(&s.bindings, sym_cap, allocator); bindings_err != nil {
 		scoping_destroy(s)
@@ -495,9 +494,30 @@ scoping_atom_str :: #force_inline proc "contextless" (s: ^Scoping, atom: str.Ato
 // Mutators (Scopes, Symbols, Redeclarations, References, CSR Finalization)
 // =============================================================================
 
+@(private = "file", cold)
+_scoping_grow_scopes :: #force_no_inline proc "contextless" (s: ^Scoping) -> bool {
+	context = runtime.default_context()
+	new_cap := max(2 * cap(s.scopes) + 8, 16)
+	return non_zero_reserve_soa(&s.scopes, new_cap) == nil
+}
+
+@(private = "file", cold)
+_scoping_grow_symbols :: #force_no_inline proc "contextless" (s: ^Scoping) -> bool {
+	context = runtime.default_context()
+	new_cap := max(2 * cap(s.symbols) + 8, 16)
+	return non_zero_reserve_soa(&s.symbols, new_cap) == nil
+}
+
+@(private = "file", cold)
+_scoping_grow_references :: #force_no_inline proc "contextless" (s: ^Scoping) -> bool {
+	context = runtime.default_context()
+	new_cap := max(2 * cap(s.references) + 8, 32)
+	return non_zero_reserve_soa(&s.references, new_cap) == nil
+}
+
 // Create a new lexical scope, automatically inheriting `.Strict_Mode` from `parent_id`.
 @(require_results)
-scoping_add_scope :: proc(
+scoping_add_scope :: proc "contextless" (
 	s: ^Scoping,
 	parent_id: syntax.Scope_Id,
 	node_id: syntax.Node_Id,
@@ -505,21 +525,28 @@ scoping_add_scope :: proc(
 ) -> syntax.Scope_Id {
 	eff_flags := flags
 	if !syntax.scope_id_is_none(parent_id) && int(parent_id) < len(s.scopes) {
-		if .Strict_Mode in s.scopes.flags[parent_id] {
+		#no_bounds_check if .Strict_Mode in s.scopes.flags[parent_id] {
 			eff_flags |= {.Strict_Mode}
 		}
 	}
 
-	id := syntax.Scope_Id(len(s.scopes))
-	append_soa(
-		&s.scopes,
-		Scope_Entry{
-			parent_id = parent_id,
-			node_id   = node_id,
-			flags     = eff_flags,
-		},
-	)
-	return id
+	footer := runtime.raw_soa_footer(&s.scopes)
+	idx := footer.len
+	if intrinsics.unlikely(idx >= footer.cap) {
+		if !_scoping_grow_scopes(s) {
+			return syntax.SCOPE_ID_NONE
+		}
+	}
+	#no_bounds_check {
+		s.scopes[idx] = Scope_Entry{
+			parent_id     = parent_id,
+			node_id       = node_id,
+			flags         = eff_flags,
+			binding_count = 0,
+		}
+	}
+	footer.len = idx + 1
+	return syntax.Scope_Id(idx)
 }
 
 @(private)
@@ -544,7 +571,7 @@ _scoping_dec_binding_count :: #force_inline proc "contextless" (s: ^Scoping, sco
 
 // Create a symbol in `scope_id` and bind `bindings[{scope_id, name}] = sym_id`.
 @(require_results)
-scoping_add_binding :: proc(
+scoping_add_binding :: proc "contextless" (
 	s: ^Scoping,
 	scope_id: syntax.Scope_Id,
 	name: str.Atom,
@@ -552,10 +579,16 @@ scoping_add_binding :: proc(
 	decl_node_id: syntax.Node_Id,
 	flags: syntax.Symbol_Flags,
 ) -> syntax.Symbol_Id {
-	sym_id := syntax.Symbol_Id(len(s.symbols))
-	append_soa(
-		&s.symbols,
-		Symbol_Entry{
+	footer := runtime.raw_soa_footer(&s.symbols)
+	idx := footer.len
+	if intrinsics.unlikely(idx >= footer.cap) {
+		if !_scoping_grow_symbols(s) {
+			return syntax.SYMBOL_ID_NONE
+		}
+	}
+	sym_id := syntax.Symbol_Id(idx)
+	#no_bounds_check {
+		s.symbols[idx] = Symbol_Entry{
 			span                = span,
 			name                = name,
 			scope_id            = scope_id,
@@ -564,8 +597,9 @@ scoping_add_binding :: proc(
 			redecl_head         = syntax.REDECLARATION_ID_NONE,
 			ref_start           = 0,
 			ref_len             = 0,
-		},
-	)
+		}
+	}
+	footer.len = idx + 1
 	if inserted, err := scope_binding_map_put(&s.bindings, _pack_scope_atom(scope_id, name), sym_id); err == nil && inserted {
 		_scoping_inc_binding_count(s, scope_id)
 	}
@@ -575,7 +609,7 @@ scoping_add_binding :: proc(
 // Create a symbol in `scope_id`, inserting into `bindings` only if no binding for
 // `{scope_id, name}` already exists (preserving the existing primary binding).
 @(require_results)
-scoping_add_shadow_symbol :: proc(
+scoping_add_shadow_symbol :: proc "contextless" (
 	s: ^Scoping,
 	scope_id: syntax.Scope_Id,
 	name: str.Atom,
@@ -583,10 +617,16 @@ scoping_add_shadow_symbol :: proc(
 	decl_node_id: syntax.Node_Id,
 	flags: syntax.Symbol_Flags,
 ) -> syntax.Symbol_Id {
-	sym_id := syntax.Symbol_Id(len(s.symbols))
-	append_soa(
-		&s.symbols,
-		Symbol_Entry{
+	footer := runtime.raw_soa_footer(&s.symbols)
+	idx := footer.len
+	if intrinsics.unlikely(idx >= footer.cap) {
+		if !_scoping_grow_symbols(s) {
+			return syntax.SYMBOL_ID_NONE
+		}
+	}
+	sym_id := syntax.Symbol_Id(idx)
+	#no_bounds_check {
+		s.symbols[idx] = Symbol_Entry{
 			span                = span,
 			name                = name,
 			scope_id            = scope_id,
@@ -595,8 +635,9 @@ scoping_add_shadow_symbol :: proc(
 			redecl_head         = syntax.REDECLARATION_ID_NONE,
 			ref_start           = 0,
 			ref_len             = 0,
-		},
-	)
+		}
+	}
+	footer.len = idx + 1
 	if inserted, err := scope_binding_map_put_if_absent(&s.bindings, _pack_scope_atom(scope_id, name), sym_id); err == nil && inserted {
 		_scoping_inc_binding_count(s, scope_id)
 	}
@@ -666,23 +707,29 @@ scoping_add_redeclaration :: proc(
 
 // Create an unresolved identifier reference record in `scope_id`.
 @(require_results)
-scoping_add_reference :: proc(
+scoping_add_reference :: proc "contextless" (
 	s: ^Scoping,
 	node_id: syntax.Node_Id,
 	scope_id: syntax.Scope_Id,
 	flags: syntax.Reference_Flags,
 ) -> syntax.Reference_Id {
-	ref_id := syntax.Reference_Id(len(s.references))
-	append_soa(
-		&s.references,
-		Reference_Entry{
+	footer := runtime.raw_soa_footer(&s.references)
+	idx := footer.len
+	if intrinsics.unlikely(idx >= footer.cap) {
+		if !_scoping_grow_references(s) {
+			return syntax.REFERENCE_ID_NONE
+		}
+	}
+	#no_bounds_check {
+		s.references[idx] = Reference_Entry{
 			node_id   = node_id,
 			symbol_id = syntax.SYMBOL_ID_NONE,
 			scope_id  = scope_id,
 			flags     = flags,
-		},
-	)
-	return ref_id
+		}
+	}
+	footer.len = idx + 1
+	return syntax.Reference_Id(idx)
 }
 
 // Bind an existing reference `ref_id` to its resolved target symbol `sym_id`.

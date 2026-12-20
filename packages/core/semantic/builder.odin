@@ -2,6 +2,8 @@
 #+private
 package semantic
 
+import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 import "mimir:ast"
 import "mimir:cfg"
@@ -63,12 +65,109 @@ Semantic_Builder :: struct {
 	cfg_builder:               cfg.Builder,
 }
 
+// Lightweight stack-backed scratch allocator for transient CFG/label/ancestry stacks.
+// Serves small transient stacks from a stack buffer (0 persistent arena bytes, 0 context.allocator
+// calls) and falls back cleanly to the caller's allocator for unusually deep nesting.
+_Stack_Scratch_State :: struct {
+	buf:      []u8,
+	offset:   int,
+	fallback: mem.Allocator,
+}
+
+@(require_results)
+_stack_scratch_allocator :: proc "contextless" (s: ^_Stack_Scratch_State) -> mem.Allocator {
+	return mem.Allocator{
+		procedure = _stack_scratch_alloc_proc,
+		data      = s,
+	}
+}
+
+@(private = "file")
+_stack_scratch_alloc_proc :: proc(
+	allocator_data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]byte,
+	mem.Allocator_Error,
+) {
+	s := (^_Stack_Scratch_State)(allocator_data)
+	base := uintptr(raw_data(s.buf))
+	end := base + uintptr(len(s.buf))
+
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		if size <= 0 {
+			return nil, nil
+		}
+		eff_align := uintptr(max(alignment, 1))
+		cur_addr := base + uintptr(s.offset)
+		aligned_addr := (cur_addr + (eff_align - 1)) &~ (eff_align - 1)
+		next_offset := int(aligned_addr - base) + size
+		if intrinsics.likely(next_offset <= len(s.buf)) {
+			s.offset = next_offset
+			out := ([^]byte)(aligned_addr)[:size]
+			if mode == .Alloc {
+				mem.zero_slice(out)
+			}
+			return out, nil
+		}
+		return s.fallback.procedure(s.fallback.data, mode, size, alignment, nil, 0, loc)
+
+	case .Resize, .Resize_Non_Zeroed:
+		if old_memory == nil {
+			alloc_mode: mem.Allocator_Mode = .Alloc if mode == .Resize else .Alloc_Non_Zeroed
+			return _stack_scratch_alloc_proc(allocator_data, alloc_mode, size, alignment, nil, 0, loc)
+		}
+		ptr := uintptr(old_memory)
+		if ptr >= base && ptr < end {
+			if size <= old_size {
+				return ([^]byte)(old_memory)[:size], nil
+			}
+			new_bytes, err := _stack_scratch_alloc_proc(allocator_data, .Alloc_Non_Zeroed, size, alignment, nil, 0, loc)
+			if err != nil {
+				return nil, err
+			}
+			if old_size > 0 {
+				mem.copy_non_overlapping(raw_data(new_bytes), old_memory, old_size)
+			}
+			if mode == .Resize && size > old_size {
+				mem.zero_slice(new_bytes[old_size:])
+			}
+			return new_bytes, nil
+		}
+		return s.fallback.procedure(s.fallback.data, mode, size, alignment, old_memory, old_size, loc)
+
+	case .Free:
+		if old_memory == nil {
+			return nil, nil
+		}
+		ptr := uintptr(old_memory)
+		if ptr >= base && ptr < end {
+			return nil, nil
+		}
+		return s.fallback.procedure(s.fallback.data, .Free, 0, alignment, old_memory, old_size, loc)
+
+	case .Query_Features:
+		set := (^mem.Allocator_Mode_Set)(old_memory)
+		if set != nil {
+			set^ = {.Alloc, .Alloc_Non_Zeroed, .Free, .Resize, .Resize_Non_Zeroed, .Query_Features}
+		}
+		return nil, nil
+	}
+	return nil, .Mode_Not_Implemented
+}
+
 _builder_init :: proc(
 	b: ^Semantic_Builder,
 	prog: ^ast.Program,
 	bag: ^diag.Diag_Bag,
 	opts: Semantic_Options,
 	allocator: mem.Allocator,
+	scratch_allocator: mem.Allocator,
 ) {
 	b^ = {}
 	b.bag = bag
@@ -81,6 +180,7 @@ _builder_init :: proc(
 	is_module := .Is_Module in prog.flags
 	is_ts := source.descriptor_is_ts(prog.source_desc)
 	is_dts := source.descriptor_is_dts(prog.source_desc)
+	is_jsx := source.descriptor_is_jsx(prog.source_desc)
 
 	b.is_script = !is_module && !source.descriptor_is_commonjs(prog.source_desc)
 	b.check_syntax = !opts.skip_syntax_checks
@@ -101,8 +201,8 @@ _builder_init :: proc(
 
 	nc := int(prog.node_count)
 	scope_cap := max(nc / 16, 16)
-	sym_cap := max(nc / 10, 16)
-	ref_cap := max(nc / 5, 32)
+	sym_cap := max(nc / 8, 16) if is_ts else max(nc / 10, 16)
+	ref_cap := max(nc / 5, 32) if is_ts else max((nc * 9) / 40, 32)
 	interner_buckets := u32(max(nc / 8, 64))
 
 	_ = scoping_init_with_capacity(&b.sem.scoping, scope_cap, sym_cap, ref_cap, interner_buckets, allocator)
@@ -137,14 +237,25 @@ _builder_init :: proc(
 		b.sem.has_nodes = true
 	}
 	if b.build_cfg {
-		cfg.init_with_capacity(
-			&b.sem.cfg_graph,
-			max(nc / 12, 16),
-			max(nc / 6, 32),
-			max(nc / 8, 16),
-			allocator,
-		)
-		cfg.builder_init(&b.cfg_builder, &b.sem.cfg_graph, allocator)
+		block_cap, edge_cap, instr_cap: int
+		if !is_ts {
+			// JS/JSX has dense executable control-flow nodes (~22% blocks, ~48% edges, ~20% instrs).
+			block_cap = max(nc / 4, 16)
+			edge_cap = max(nc / 2, 32)
+			instr_cap = max((nc * 9) / 40, 16)
+		} else if is_jsx {
+			// TSX blends type annotations with JSX/JS control flow (~15% blocks, ~28% edges).
+			block_cap = max(nc / 6, 16)
+			edge_cap = max(nc / 3, 32)
+			instr_cap = max(nc / 10, 16)
+		} else {
+			// Pure TS has heavy non-executable type nodes (~6% blocks, ~10% edges, ~6% instrs).
+			block_cap = max(nc / 14, 16)
+			edge_cap = max(nc / 9, 32)
+			instr_cap = max(nc / 14, 16)
+		}
+		cfg.init_with_capacity(&b.sem.cfg_graph, block_cap, edge_cap, instr_cap, allocator)
+		cfg.builder_init_with_capacity(&b.cfg_builder, &b.sem.cfg_graph, 16, 32, 8, 8, 8, scratch_allocator)
 		b.sem.has_cfg = true
 	}
 	if b.build_class_table {
@@ -156,11 +267,12 @@ _builder_init :: proc(
 		b.sem.has_enum_data = true
 	}
 
-	ancestry_init(&b.ancestry, allocator)
-	b.unresolved_refs = make([dynamic]Pending_Unresolved, 0, ref_cap, allocator)
+	ancestry_init(&b.ancestry, scratch_allocator)
+	b.unresolved_refs.allocator = allocator
+	_ = non_zero_reserve(&b.unresolved_refs, ref_cap)
 	b.hoisting_vars = make(map[u64]syntax.Symbol_Id, 0, allocator)
 	b.module_instance_cache = make(map[rawptr]Module_Instance_State, 0, allocator)
-	_ = label_builder_init(&b.labels, allocator)
+	_ = label_builder_init(&b.labels, scratch_allocator)
 }
 
 _builder_cleanup_scratch :: proc(b: ^Semantic_Builder) {
@@ -265,11 +377,25 @@ _has_use_strict_directive :: proc "contextless" (directives: []^ast.Directive) -
 // Node / Scope Lifecycle
 // =============================================================================
 
-_enter_node :: #force_inline proc(b: ^Semantic_Builder, node: ast.Ast_Node, node_id: syntax.Node_Id) {
+@(private = "file")
+_enter_node_tracked :: #force_no_inline proc "contextless" (
+	b: ^Semantic_Builder,
+	node: ast.Ast_Node,
+	node_id: syntax.Node_Id,
+) {
 	if b.build_nodes {
 		parent_id := ancestry_current_node_id(&b.ancestry)
 		cfg_block := b.cfg_builder.current_block if b.build_cfg else cfg.BLOCK_ID_NONE
 		ast_nodes_push(&b.sem.nodes, node, node_id, parent_id, b.current_scope_id, cfg_block, {})
+	}
+	if b.build_cfg {
+		cfg.record_ast_node(&b.cfg_builder, node_id)
+	}
+}
+
+_enter_node :: #force_inline proc "contextless" (b: ^Semantic_Builder, node: ast.Ast_Node, node_id: syntax.Node_Id) {
+	if b.track_leaves {
+		_enter_node_tracked(b, node, node_id)
 	}
 	ancestry_push(
 		&b.ancestry,
@@ -279,9 +405,6 @@ _enter_node :: #force_inline proc(b: ^Semantic_Builder, node: ast.Ast_Node, node
 			scope_id = b.current_scope_id,
 		},
 	)
-	if b.build_cfg {
-		cfg.record_ast_node(&b.cfg_builder, node_id)
-	}
 }
 
 _leave_node :: #force_inline proc(b: ^Semantic_Builder, node: ast.Ast_Node) {
@@ -291,19 +414,18 @@ _leave_node :: #force_inline proc(b: ^Semantic_Builder, node: ast.Ast_Node) {
 	ancestry_pop(&b.ancestry)
 }
 
-_leave_node_no_check :: #force_inline proc(b: ^Semantic_Builder) {
+_leave_node_no_check :: #force_inline proc "contextless" (b: ^Semantic_Builder) {
 	ancestry_pop(&b.ancestry)
 }
 
-_visit_leaf_node :: #force_inline proc(b: ^Semantic_Builder, node: ast.Ast_Node, node_id: syntax.Node_Id) {
+_visit_leaf_node :: #force_inline proc "contextless" (b: ^Semantic_Builder, node: ast.Ast_Node, node_id: syntax.Node_Id) {
 	if b.track_leaves {
-		_enter_node(b, node, node_id)
-		ancestry_pop(&b.ancestry)
+		_enter_node_tracked(b, node, node_id)
 	}
 }
 
 @(require_results)
-_enter_scope :: proc(
+_enter_scope :: proc "contextless" (
 	b: ^Semantic_Builder,
 	node_id: syntax.Node_Id,
 	flags: syntax.Scope_Flags,
@@ -314,12 +436,12 @@ _enter_scope :: proc(
 	return scope_id
 }
 
-_leave_scope :: proc(b: ^Semantic_Builder) {
+_leave_scope :: proc "contextless" (b: ^Semantic_Builder) {
 	cur := b.current_scope_id
 	parent_id := scoping_scope_parent(&b.sem.scoping, cur)
 	if !syntax.scope_id_is_none(parent_id) {
 		if .Direct_Eval in scoping_scope_flags(&b.sem.scoping, cur) {
-			b.sem.scoping.scopes.flags[parent_id] |= {.Direct_Eval}
+			#no_bounds_check b.sem.scoping.scopes.flags[parent_id] |= {.Direct_Eval}
 		}
 		b.current_scope_id = parent_id
 	}
@@ -682,7 +804,7 @@ _resolve_references_for_current_scope :: proc(b: ^Semantic_Builder, start_idx: i
 		b.unresolved_refs[write] = entry
 		write += 1
 	}
-	resize(&b.unresolved_refs, write)
+	((^runtime.Raw_Dynamic_Array)(&b.unresolved_refs)).len = write
 }
 
 _resolve_all_references :: proc(b: ^Semantic_Builder) {
@@ -2131,15 +2253,18 @@ _visit_switch_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.Switch_Stmt) {
 	stmt.scope_id = _enter_scope(b, stmt.id, {})
 
 	disc_bb := cfg.BLOCK_ID_NONE
-	case_spans: [dynamic]_Switch_Case_Span
-	defer delete(case_spans)
+	inline_case_spans: [16]_Switch_Case_Span = ---
+	inline_case_len := 0
+	spill_case_spans: [dynamic]_Switch_Case_Span
+	defer delete(spill_case_spans)
 	have_default := false
 
 	if b.build_cfg {
 		disc_bb = b.cfg_builder.current_block
 		cfg.ctx_new(&b.cfg_builder, {.Break})
-		if len(stmt.cases) > 0 {
-			case_spans = make([dynamic]_Switch_Case_Span, 0, len(stmt.cases), b.allocator)
+		if len(stmt.cases) > len(inline_case_spans) {
+			spill_case_spans.allocator = b.allocator
+			_ = non_zero_reserve(&spill_case_spans, len(stmt.cases))
 		}
 	}
 
@@ -2157,19 +2282,29 @@ _visit_switch_stmt :: proc(b: ^Semantic_Builder, stmt: ^ast.Switch_Stmt) {
 			if is_def {
 				have_default = true
 			}
-			_, _ = append(
-				&case_spans,
-				_Switch_Case_Span{
-					start      = before_case,
-					body_start = body_start,
-					end        = b.cfg_builder.current_block,
-					is_default = is_def,
-				},
-			)
+			rec := _Switch_Case_Span{
+				start      = before_case,
+				body_start = body_start,
+				end        = b.cfg_builder.current_block,
+				is_default = is_def,
+			}
+			if cap(spill_case_spans) == 0 && inline_case_len < len(inline_case_spans) {
+				inline_case_spans[inline_case_len] = rec
+				inline_case_len += 1
+			} else {
+				if len(spill_case_spans) == 0 && inline_case_len > 0 {
+					spill_case_spans.allocator = b.allocator
+					_ = non_zero_reserve(&spill_case_spans, inline_case_len + 8)
+					_, _ = non_zero_append(&spill_case_spans, ..inline_case_spans[:inline_case_len])
+					inline_case_len = 0
+				}
+				_, _ = non_zero_append(&spill_case_spans, rec)
+			}
 		}
 	}
 
 	if b.build_cfg {
+		case_spans := spill_case_spans[:] if len(spill_case_spans) > 0 else inline_case_spans[:inline_case_len]
 		for i in 0 ..< len(case_spans) {
 			span := case_spans[i]
 			if i + 1 < len(case_spans) {

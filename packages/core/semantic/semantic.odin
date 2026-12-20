@@ -77,8 +77,13 @@ analyze :: proc(
 	}
 
 	alloc := arena.allocator(a)
+	scratch_buf: [4096]u8 = ---
+	scratch_state := _Stack_Scratch_State{
+		buf      = scratch_buf[:],
+		fallback = alloc,
+	}
 	b: Semantic_Builder
-	_builder_init(&b, prog, bag, opts, alloc)
+	_builder_init(&b, prog, bag, opts, alloc, _stack_scratch_allocator(&scratch_state))
 	defer _builder_cleanup_scratch(&b)
 
 	_visit_program(&b, prog)

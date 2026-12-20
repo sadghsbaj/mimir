@@ -1185,3 +1185,39 @@ test_audit_class_elements_arguments_and_overloads :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_cfg_scratch_spill_and_nodes_arena_reuse :: proc(t: ^testing.T) {
+	// Deeply nested labeled while/break exceeding both the 64-frame inline ancestry stack
+	// and the 4 KiB stack scratch buffer forces clean fallback allocation with zero leaks.
+	sb := strings.builder_make(0, 8192, context.allocator)
+	defer strings.builder_destroy(&sb)
+	depth :: 60
+	for i in 0 ..< depth {
+		strings.write_string(&sb, "L")
+		strings.write_int(&sb, i)
+		strings.write_string(&sb, ": while (c) { if (x) break L")
+		strings.write_int(&sb, i)
+		strings.write_string(&sb, "; ")
+	}
+	strings.write_string(&sb, "leaf();")
+	for _ in 0 ..< depth {
+		strings.write_string(&sb, " }")
+	}
+	src := strings.to_string(sb)
+
+	run: _Test_Run
+	_run_analyze(
+		t,
+		&run,
+		src,
+		source.descriptor_js(.Script),
+		Semantic_Options{build_nodes = true, build_cfg = true},
+	)
+	defer _run_destroy(&run)
+
+	testing.expect_value(t, run.parser_errs, 0)
+	testing.expect(t, !run.sem.has_errors)
+	testing.expect(t, cfg.block_count(&run.sem.semantic.cfg_graph) > u32(depth * 4))
+	testing.expect(t, ast_nodes_len(&run.sem.semantic.nodes) > u32(depth * 6))
+}

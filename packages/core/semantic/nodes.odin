@@ -2,6 +2,7 @@
 package semantic
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 import "mimir:ast"
 import "mimir:cfg"
@@ -18,7 +19,6 @@ Ast_Node_Entry :: struct {
 	scope_id:     syntax.Scope_Id,
 	cfg_block_id: cfg.Block_Id,
 	flags:        syntax.Node_Flags,
-	_pad:         [3]u8,
 }
 
 #assert(size_of(Ast_Node_Entry) == 32 && align_of(Ast_Node_Entry) == 8)
@@ -40,10 +40,11 @@ Ancestor_Frame :: struct {
 	scope_id: syntax.Scope_Id,
 }
 
-// Inline 64-frame ancestry stack (0 heap allocations for depth <= 64) with seamless arena spill.
+// Inline 64-frame ancestry stack (0 heap allocations for depth <= 64) with seamless spill.
 @(private)
 Ancestry_Stack :: struct {
-	inline_frames: [dynamic; 64]Ancestor_Frame,
+	inline_frames: [64]Ancestor_Frame,
+	inline_len:    int,
 	spill_frames:  [dynamic]Ancestor_Frame,
 	allocator:     mem.Allocator,
 }
@@ -60,15 +61,14 @@ ast_nodes_init :: proc(
 ) -> mem.Allocator_Error {
 	n^ = {}
 	n.allocator = allocator
+	n.entries.allocator = allocator
 
 	cap_hint := int(node_count)
-	entries, entries_err := make(#soa[dynamic]Ast_Node_Entry, 0, cap_hint, allocator)
-	if entries_err != nil {
-		return entries_err
-	}
-	n.entries = entries
-
 	if cap_hint > 0 {
+		if entries_err := non_zero_reserve_soa(&n.entries, cap_hint); entries_err != nil {
+			n^ = {}
+			return entries_err
+		}
 		id_map, map_err := non_zero_make([]u32, cap_hint, allocator)
 		if map_err != nil {
 			delete_soa(n.entries)
@@ -93,8 +93,15 @@ ast_nodes_destroy :: proc(n: ^Ast_Nodes) {
 	n^ = {}
 }
 
+@(private = "file", cold)
+_ast_nodes_grow_entries :: #force_no_inline proc "contextless" (n: ^Ast_Nodes) -> bool {
+	context = runtime.default_context()
+	new_cap := max(2 * cap(n.entries) + 8, 16)
+	return non_zero_reserve_soa(&n.entries, new_cap) == nil
+}
+
 @(private)
-ast_nodes_push :: #force_inline proc(
+ast_nodes_push :: #force_inline proc "contextless" (
 	n: ^Ast_Nodes,
 	node: ast.Ast_Node,
 	node_id: syntax.Node_Id,
@@ -107,7 +114,7 @@ ast_nodes_push :: #force_inline proc(
 }
 
 @(private)
-ast_nodes_push_kind :: #force_inline proc(
+ast_nodes_push_kind :: #force_inline proc "contextless" (
 	n: ^Ast_Nodes,
 	node: ast.Ast_Node,
 	kind: ast.Ast_Kind,
@@ -117,23 +124,26 @@ ast_nodes_push_kind :: #force_inline proc(
 	cfg_block_id: cfg.Block_Id,
 	flags: syntax.Node_Flags,
 ) {
-	idx := u32(len(n.entries))
-	_, err := append_soa(
-		&n.entries,
-		Ast_Node_Entry{
+	footer := runtime.raw_soa_footer(&n.entries)
+	idx := footer.len
+	if intrinsics.unlikely(idx >= footer.cap) {
+		if !_ast_nodes_grow_entries(n) {
+			return
+		}
+	}
+	#no_bounds_check {
+		n.entries[idx] = Ast_Node_Entry{
 			node         = node,
 			parent_id    = parent_id,
 			scope_id     = scope_id,
 			cfg_block_id = cfg_block_id,
 			flags        = flags,
-		},
-	)
-	if err != nil {
-		return
+		}
 	}
+	footer.len = idx + 1
 
 	if !syntax.node_id_is_none(node_id) && int(node_id) < len(n.id_to_index) {
-		n.id_to_index[node_id] = idx
+		#no_bounds_check n.id_to_index[node_id] = u32(idx)
 	}
 	if kind != .Invalid {
 		n.present_kinds += {kind}
@@ -151,7 +161,7 @@ _ast_nodes_index :: #force_inline proc "contextless" (
 	if n == nil || syntax.node_id_is_none(id) || int(id) >= len(n.id_to_index) {
 		return AST_NODE_INDEX_NONE, false
 	}
-	idx := n.id_to_index[id]
+	#no_bounds_check idx := n.id_to_index[id]
 	if idx == AST_NODE_INDEX_NONE || int(idx) >= len(n.entries) {
 		return AST_NODE_INDEX_NONE, false
 	}
@@ -180,7 +190,7 @@ ast_nodes_get :: #force_inline proc "contextless" (
 	if !ok {
 		return nil, false
 	}
-	return n.entries.node[idx], true
+	#no_bounds_check return n.entries.node[idx], true
 }
 
 // Return the parent Node_Id of node id, or NODE_ID_NONE if not found.
@@ -193,7 +203,7 @@ ast_nodes_parent_id :: #force_inline proc "contextless" (
 	if !ok {
 		return syntax.NODE_ID_NONE
 	}
-	return n.entries.parent_id[idx]
+	#no_bounds_check return n.entries.parent_id[idx]
 }
 
 // Return the lexical Scope_Id active at node id, or SCOPE_ID_NONE if not found.
@@ -206,7 +216,7 @@ ast_nodes_scope_id :: #force_inline proc "contextless" (
 	if !ok {
 		return syntax.SCOPE_ID_NONE
 	}
-	return n.entries.scope_id[idx]
+	#no_bounds_check return n.entries.scope_id[idx]
 }
 
 // Return the owning CFG Block_Id for node id, or BLOCK_ID_NONE if CFG is disabled or not found.
@@ -219,7 +229,7 @@ ast_nodes_cfg_block_id :: #force_inline proc "contextless" (
 	if !ok {
 		return cfg.BLOCK_ID_NONE
 	}
-	return n.entries.cfg_block_id[idx]
+	#no_bounds_check return n.entries.cfg_block_id[idx]
 }
 
 // Return the Node_Flags associated with node id, or {} if not found.
@@ -232,7 +242,7 @@ ast_nodes_flags :: #force_inline proc "contextless" (
 	if !ok {
 		return {}
 	}
-	return n.entries.flags[idx]
+	#no_bounds_check return n.entries.flags[idx]
 }
 
 // =============================================================================
@@ -240,10 +250,10 @@ ast_nodes_flags :: #force_inline proc "contextless" (
 // =============================================================================
 
 @(private)
-ancestry_init :: proc(s: ^Ancestry_Stack, allocator: mem.Allocator) {
-	s^ = Ancestry_Stack{
-		allocator = allocator,
-	}
+ancestry_init :: proc "contextless" (s: ^Ancestry_Stack, allocator: mem.Allocator) {
+	s.inline_len = 0
+	s.spill_frames = {}
+	s.allocator = allocator
 }
 
 @(private)
@@ -252,34 +262,44 @@ ancestry_destroy :: proc(s: ^Ancestry_Stack) {
 		return
 	}
 	delete(s.spill_frames)
-	s^ = {}
+	s.inline_len = 0
+	s.spill_frames = {}
+	s.allocator = {}
 }
 
-@(private)
-ancestry_push :: #force_inline proc(s: ^Ancestry_Stack, frame: Ancestor_Frame) {
-	if intrinsics.likely(len(s.spill_frames) == 0) {
-		if intrinsics.likely(append(&s.inline_frames, frame) > 0) {
-			return
-		}
-		if s.spill_frames.allocator.procedure == nil {
-			s.spill_frames = make([dynamic]Ancestor_Frame, 0, 32, s.allocator)
-		}
+@(private = "file", cold)
+_ancestry_push_spill :: #force_no_inline proc "contextless" (s: ^Ancestry_Stack, frame: Ancestor_Frame) {
+	context = runtime.default_context()
+	if s.spill_frames.allocator.procedure == nil {
+		s.spill_frames.allocator = s.allocator
+		_ = non_zero_reserve(&s.spill_frames, 32)
 	}
-	_, _ = append(&s.spill_frames, frame)
+	_, _ = non_zero_append(&s.spill_frames, frame)
 }
 
 @(private)
-ancestry_pop :: #force_inline proc(s: ^Ancestry_Stack) {
+ancestry_push :: #force_inline proc "contextless" (s: ^Ancestry_Stack, frame: Ancestor_Frame) {
+	n := s.inline_len
+	if intrinsics.likely(len(s.spill_frames) == 0 && n < len(s.inline_frames)) {
+		#no_bounds_check s.inline_frames[n] = frame
+		s.inline_len = n + 1
+		return
+	}
+	_ancestry_push_spill(s, frame)
+}
+
+@(private)
+ancestry_pop :: #force_inline proc "contextless" (s: ^Ancestry_Stack) {
 	if intrinsics.unlikely(len(s.spill_frames) > 0) {
-		_ = pop(&s.spill_frames)
-	} else if intrinsics.likely(len(s.inline_frames) > 0) {
-		_ = pop(&s.inline_frames)
+		((^runtime.Raw_Dynamic_Array)(&s.spill_frames)).len -= 1
+	} else if intrinsics.likely(s.inline_len > 0) {
+		s.inline_len -= 1
 	}
 }
 
 @(private, require_results)
 ancestry_len :: #force_inline proc "contextless" (s: ^Ancestry_Stack) -> int {
-	return len(s.inline_frames) + len(s.spill_frames)
+	return s.inline_len + len(s.spill_frames)
 }
 
 // Access ancestor frame by 0-based bottom-up stack index (0 = Program root, len-1 = current node).
@@ -294,13 +314,13 @@ ancestry_index :: #force_inline proc "contextless" (
 	if idx < 0 {
 		return {}, false
 	}
-	inline_n := len(s.inline_frames)
+	inline_n := s.inline_len
 	if idx < inline_n {
-		return s.inline_frames[idx], true
+		#no_bounds_check return s.inline_frames[idx], true
 	}
 	spill_idx := idx - inline_n
 	if spill_idx < len(s.spill_frames) {
-		return s.spill_frames[spill_idx], true
+		#no_bounds_check return s.spill_frames[spill_idx], true
 	}
 	return {}, false
 }
@@ -333,10 +353,14 @@ ancestry_parent :: #force_inline proc "contextless" (s: ^Ancestry_Stack) -> (Anc
 
 @(private, require_results)
 ancestry_current_node_id :: #force_inline proc "contextless" (s: ^Ancestry_Stack) -> syntax.Node_Id {
-	if f, ok := ancestry_current(s); ok {
-		return f.node_id
+	if intrinsics.likely(len(s.spill_frames) == 0) {
+		n := s.inline_len
+		if intrinsics.likely(n > 0) {
+			#no_bounds_check return s.inline_frames[n - 1].node_id
+		}
+		return syntax.NODE_ID_NONE
 	}
-	return syntax.NODE_ID_NONE
+	#no_bounds_check return s.spill_frames[len(s.spill_frames) - 1].node_id
 }
 
 @(private, require_results)
