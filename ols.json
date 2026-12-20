@@ -16,6 +16,10 @@
 		{
 			"name": "mimir_fmt",
 			"path": "packages/fmt"
+		},
+		{
+			"name": "mimir_lint",
+			"path": "packages/lint"
 		}
 	],
 	"enable_checker_on_change": true,
