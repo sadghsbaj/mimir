@@ -11,6 +11,27 @@ import sp "mimir:span"
 // Parse a BindingPattern: Object_Pattern, Array_Pattern, or Binding_Ident.
 @(require_results)
 parse_binding_pattern :: proc(p: ^Parser) -> ast.Binding_Pattern {
+	tok := p.cur_tok
+	if intrinsics.likely(tok.kind == .Ident && !lexer.token_is_escaped(tok)) {
+		if intrinsics.unlikely(p.depth >= p.max_depth) {
+			return _binding_pattern_depth_error(p)
+		}
+		tok_span := lexer.token_span(tok)
+		name := lexer.token_raw_unchecked(&p.lex, tok)
+		bump_any(p)
+		return alloc_binding_ident(p, tok_span, name)
+	}
+	return _parse_binding_pattern_slow(p)
+}
+
+@(private = "file", cold, require_results)
+_binding_pattern_depth_error :: #force_no_inline proc(p: ^Parser) -> ast.Binding_Pattern {
+	_ = enter_depth(p)
+	return make_invalid_binding(p, lexer.token_span(p.cur_tok), 0)
+}
+
+@(private = "file", require_results)
+_parse_binding_pattern_slow :: #force_no_inline proc(p: ^Parser) -> ast.Binding_Pattern {
 	if !enter_depth(p) {
 		return make_invalid_binding(p, lexer.token_span(p.cur_tok), 0)
 	}
@@ -23,22 +44,27 @@ parse_binding_pattern :: proc(p: ^Parser) -> ast.Binding_Pattern {
 		return parse_array_pattern(p)
 	case:
 		if is_binding_identifier(p, cur_kind(p)) || lexer.kind_is_identifier_name(cur_kind(p)) {
-			return parse_binding_identifier(p)
+			return _parse_binding_identifier_slow(p)
 		}
-		tok_span := lexer.token_span(p.cur_tok)
-		idx := _fail_or_error(
-			p,
-			diag.Diagnostic{
-				span     = tok_span,
-				code     = diag.DIAG_P_EXPECTED_TOKEN,
-				severity = .Error,
-				tag      = "expected_binding_pattern",
-				expected = "binding_pattern",
-				found    = token_display_name(p, p.cur_tok),
-			},
-		)
-		return make_invalid_binding(p, tok_span, idx)
+		return _binding_pattern_expected_error(p)
 	}
+}
+
+@(private = "file", cold, require_results)
+_binding_pattern_expected_error :: #force_no_inline proc(p: ^Parser) -> ast.Binding_Pattern {
+	tok_span := lexer.token_span(p.cur_tok)
+	idx := _fail_or_error(
+		p,
+		diag.Diagnostic{
+			span     = tok_span,
+			code     = diag.DIAG_P_EXPECTED_TOKEN,
+			severity = .Error,
+			tag      = "expected_binding_pattern",
+			expected = "binding_pattern",
+			found    = token_display_name(p, p.cur_tok),
+		},
+	)
+	return make_invalid_binding(p, tok_span, idx)
 }
 
 // Parse a BindingPattern with an optional `= AssignmentExpression` default initializer
@@ -70,6 +96,18 @@ parse_binding_pattern_with_default :: proc(p: ^Parser) -> ast.Binding_Pattern {
 @(require_results)
 parse_binding_identifier :: proc(p: ^Parser) -> ^ast.Binding_Ident {
 	tok := p.cur_tok
+	if intrinsics.likely(tok.kind == .Ident && !lexer.token_is_escaped(tok)) {
+		tok_span := lexer.token_span(tok)
+		name := lexer.token_raw_unchecked(&p.lex, tok)
+		bump_any(p)
+		return alloc_binding_ident(p, tok_span, name)
+	}
+	return _parse_binding_identifier_slow(p)
+}
+
+@(private = "file", require_results)
+_parse_binding_identifier_slow :: #force_no_inline proc(p: ^Parser) -> ^ast.Binding_Ident {
+	tok := p.cur_tok
 	tok_span := lexer.token_span(tok)
 
 	if !is_binding_identifier(p, tok.kind) {
@@ -83,13 +121,13 @@ parse_binding_identifier :: proc(p: ^Parser) -> ^ast.Binding_Ident {
 		p.state.encountered_await_identifier = true
 	}
 
-	name := cur_ident_str(p)
+	name := cur_plain_ident_str(p)
 	bump_any(p)
 	return alloc_binding_ident(p, tok_span, name)
 }
 
-@(private = "file", require_results)
-_validate_invalid_binding_identifier_token :: proc(
+@(private = "file", cold, require_results)
+_validate_invalid_binding_identifier_token :: #force_no_inline proc(
 	p: ^Parser,
 	tok: lexer.Token,
 	tok_span: sp.Span,
@@ -154,10 +192,13 @@ _validate_invalid_binding_identifier_token :: proc(
 
 // Parse an ObjectBindingPattern `{ a, b = 1, c: d, [e]: f = 2, ...rest }`.
 @(require_results)
-parse_object_pattern :: proc(p: ^Parser) -> ^ast.Object_Pattern {
+parse_object_pattern :: #force_no_inline proc(p: ^Parser) -> ^ast.Object_Pattern {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
-	_ = expect(p, .L_Curly)
+	if intrinsics.likely(expect(p, .L_Curly)) && at(p, .R_Curly) {
+		bump_any(p)
+		return alloc_node(p, ast.Object_Pattern{span = end_span(p, start)}, .Object_Pattern)
+	}
 
 	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
@@ -259,10 +300,13 @@ parse_object_pattern :: proc(p: ^Parser) -> ^ast.Object_Pattern {
 
 // Parse an ArrayBindingPattern `[a, , b = 1, ...rest]`.
 @(require_results)
-parse_array_pattern :: proc(p: ^Parser) -> ^ast.Array_Pattern {
+parse_array_pattern :: #force_no_inline proc(p: ^Parser) -> ^ast.Array_Pattern {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
-	_ = expect(p, .L_Brack)
+	if intrinsics.likely(expect(p, .L_Brack)) && at(p, .R_Brack) {
+		bump_any(p)
+		return alloc_node(p, ast.Array_Pattern{span = end_span(p, start)}, .Array_Pattern)
+	}
 
 	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
@@ -396,7 +440,207 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 	this_param: ^ast.Ts_This_Parameter,
 	params: ^ast.Formal_Parameters,
 ) {
+	if pre_parsed_first == nil {
+		// 0-parameter fast path `()`: zero Small_Buf init, zero context save/restore.
+		if at(p, .R_Paren) {
+			bump_any(p)
+			return nil, alloc_node(
+				p,
+				ast.Formal_Parameters{
+					span = end_span(p, start),
+					kind = kind,
+				},
+				.Formal_Parameters,
+			)
+		}
 
+		// Plain leading identifier fast path `(x)`, `(x: T)`, `(x = init)`, `(x, ...)`:
+		// An unescaped `.Ident` cannot be `...rest`, `@decorator`, TS `this`, or a TS modifier.
+		tok := p.cur_tok
+		if intrinsics.likely(tok.kind == .Ident && !lexer.token_is_escaped(tok) && p.depth < p.max_depth && !has_fatal_error(p)) {
+			pat_span := lexer.token_span(tok)
+			name := lexer.token_raw_unchecked(&p.lex, tok)
+			bump_any(p)
+			pat := alloc_binding_ident(p, pat_span, name)
+
+			// 1-parameter direct-arena fast path `(x)`: zero Small_Buf, zero context save/restore.
+			if at(p, .R_Paren) {
+				bump_any(p)
+				items := alloc_uninit_slice_1(p, ast.Formal_Parameter)
+				init_formal_parameter_slot(p, &items[0], pat_span, .None, {}, nil, pat, nil, nil)
+				return nil, alloc_node(
+					p,
+					ast.Formal_Parameters{
+						span  = end_span(p, start),
+						kind  = kind,
+						items = items,
+					},
+					.Formal_Parameters,
+				)
+			}
+
+			return _parse_formal_parameters_after_ident(
+				p,
+				start,
+				open_span,
+				kind,
+				allow_param_props,
+				allow_param_decs,
+				pat,
+			)
+		}
+	}
+
+	return _parse_formal_parameters_multi(
+		p,
+		start,
+		open_span,
+		kind,
+		allow_param_props,
+		allow_param_decs,
+		pre_parsed_first,
+	)
+}
+
+// Continue formal parameter list after a plain leading Binding_Ident `pat` when the next token is not `)`.
+// Handles 1-param `(x: T)` / `(x = init)` / `(x,)` directly in the arena (zero Small_Buf),
+// and transitions cleanly into `_parse_formal_parameters_multi` when a 2nd parameter follows.
+@(private = "file", require_results)
+_parse_formal_parameters_after_ident :: #force_no_inline proc(
+	p: ^Parser,
+	start: u32,
+	open_span: sp.Span,
+	kind: ast.Formal_Param_Kind,
+	allow_param_props: bool,
+	allow_param_decs: bool,
+	pat: ^ast.Binding_Ident,
+) -> (
+	this_param: ^ast.Ts_This_Parameter,
+	params: ^ast.Formal_Parameters,
+) {
+	param_start := pat.span.start
+	param_flags: ast.Param_Flags
+	type_ann: ast.Ts_Type
+	init: ast.Expr
+	ts := is_ts(p)
+
+	need_ctx := (ts && (at(p, .Question) || at(p, .Colon))) || at(p, .Eq)
+	prev_ctx: Context
+	if need_ctx {
+		prev_ctx = ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
+		if ts {
+			if eat(p, .Question) {
+				param_flags += {.Optional}
+			}
+			type_ann = parse_ts_type_annotation(p)
+		}
+		if !has_fatal_error(p) && eat(p, .Eq) {
+			if .Optional in param_flags {
+				_ = error_at(
+					p,
+					diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE,
+					pat.span,
+					"param_optional_and_initializer",
+				)
+			}
+			init = parse_assignment_expression_or_higher(p)
+		}
+		ctx_restore(p, prev_ctx)
+	}
+
+	param_span := end_span(p, param_start)
+	if intrinsics.unlikely(has_any_error(p)) {
+		param_span = span_enclosing(param_span, pat.span)
+		if type_ann != nil {
+			param_span = span_enclosing(param_span, ast.ts_type_span(type_ann))
+		}
+		if init != nil {
+			param_span = span_enclosing(param_span, ast.expr_span(init))
+		}
+	}
+
+	// Single parameter followed by `)` or `,)` or missing `)`: direct 1-element arena slice.
+	if at(p, .R_Paren) {
+		bump_any(p)
+		items := alloc_uninit_slice_1(p, ast.Formal_Parameter)
+		init_formal_parameter_slot(p, &items[0], param_span, .None, param_flags, nil, pat, type_ann, init)
+		params_span := end_span(p, start)
+		if intrinsics.unlikely(has_any_error(p)) {
+			params_span = span_enclosing(params_span, param_span)
+		}
+		return nil, alloc_node(
+			p,
+			ast.Formal_Parameters{
+				span  = params_span,
+				kind  = kind,
+				items = items,
+			},
+			.Formal_Parameters,
+		)
+	}
+
+	if eat(p, .Comma) {
+		if at(p, .R_Paren) {
+			bump_any(p)
+			items := alloc_uninit_slice_1(p, ast.Formal_Parameter)
+			init_formal_parameter_slot(p, &items[0], param_span, .None, param_flags, nil, pat, type_ann, init)
+			params_span := end_span(p, start)
+			if intrinsics.unlikely(has_any_error(p)) {
+				params_span = span_enclosing(params_span, param_span)
+			}
+			return nil, alloc_node(
+				p,
+				ast.Formal_Parameters{
+					span  = params_span,
+					kind  = kind,
+					items = items,
+				},
+				.Formal_Parameters,
+			)
+		}
+		// 2+ parameters: initialize first parameter slot (preserving exact Node_Id ordering) and continue.
+		first_param: ast.Formal_Parameter = ---
+		init_formal_parameter_slot(p, &first_param, param_span, .None, param_flags, nil, pat, type_ann, init)
+		return _parse_formal_parameters_multi(
+			p,
+			start,
+			open_span,
+			kind,
+			allow_param_props,
+			allow_param_decs,
+			&first_param,
+		)
+	}
+
+	// Missing `)` after single parameter.
+	_ = expect_closing(p, .R_Paren, open_span)
+	items := alloc_uninit_slice_1(p, ast.Formal_Parameter)
+	init_formal_parameter_slot(p, &items[0], param_span, .None, param_flags, nil, pat, type_ann, init)
+	params_span := span_enclosing(end_span(p, start), param_span)
+	return nil, alloc_node(
+		p,
+		ast.Formal_Parameters{
+			span  = params_span,
+			kind  = kind,
+			items = items,
+		},
+		.Formal_Parameters,
+	)
+}
+
+@(private = "file", require_results)
+_parse_formal_parameters_multi :: #force_no_inline proc(
+	p: ^Parser,
+	start: u32,
+	open_span: sp.Span,
+	kind: ast.Formal_Param_Kind,
+	allow_param_props: bool,
+	allow_param_decs: bool,
+	pre_parsed_first: ^ast.Formal_Parameter,
+) -> (
+	this_param: ^ast.Ts_This_Parameter,
+	params: ^ast.Formal_Parameters,
+) {
 	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
@@ -431,103 +675,14 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 	for !at(p, .R_Paren) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		param_start := cur_start(p)
 		param_decs: []^ast.Decorator
-		if ts && at(p, .At) {
-			dec_ctx := ctx_with(p, {}, {.Disallow_Await_Expr, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type})
-			param_decs = parse_decorators(p)
-			ctx_restore(p, dec_ctx)
-			if !allow_param_decs {
-				for dec in param_decs {
-					if dec != nil {
-						_ = error_at(p, diag.DIAG_T_INVALID_DECORATOR_TARGET, dec.span, "decorator_only_on_class_method_param")
-					}
-				}
-			}
+		if intrinsics.unlikely(ts && at(p, .At)) {
+			param_decs = _parse_formal_param_decorators(p, allow_param_decs)
 		}
 
-		if at(p, .Dot3) {
-			rest_start := cur_start(p)
-			bump_any(p)
-			arg := parse_binding_pattern(p)
-
-			if ts && at(p, .Question) {
-				_ = error_at(
-					p,
-					diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE,
-					lexer.token_span(p.cur_tok),
-					"rest_param_cannot_be_optional",
-				)
-				bump_any(p)
-			}
-
-			rest_type_ann: ast.Ts_Type
-			if ts {
-				rest_type_ann = parse_ts_type_annotation(p)
-			}
-
-			if at(p, .Eq) {
-				_ = error_at(
-					p,
-					diag.DIAG_P_INVALID_REST_TARGET,
-					lexer.token_span(p.cur_tok),
-					"rest_param_initializer",
-					hint = "remove_default_value",
-				)
-				bump_any(p)
-				_ = parse_assignment_expression_or_higher(p)
-			}
-
-			bre_span := span_enclosing(end_span(p, rest_start), ast.pattern_span(arg))
-			if rest_type_ann != nil {
-				// Binding_Rest_Element covers `...arg`, Formal_Parameter_Rest encloses both `bre` and `type_annotation`.
-				bre_span = span_enclosing(sp.from_bounds(rest_start, ast.pattern_span(arg).end), ast.pattern_span(arg))
-			}
-			bre := alloc_node(
-				p,
-				ast.Binding_Rest_Element{span = bre_span, argument = arg},
-				.Binding_Rest_Element,
-			)
-			rest_span := span_enclosing(end_span(p, param_start), bre.span)
-			for dec in param_decs {
-				if dec != nil {
-					rest_span = span_enclosing(rest_span, dec.span)
-				}
-			}
-			if rest_type_ann != nil {
-				rest_span = span_enclosing(rest_span, ast.ts_type_span(rest_type_ann))
-			}
-			rest = alloc_node(
-				p,
-				ast.Formal_Parameter_Rest{
-					span            = rest_span,
-					decorators      = param_decs,
-					rest            = bre,
-					type_annotation = rest_type_ann,
-				},
-				.Formal_Parameter_Rest,
-			)
-
-			if at(p, .Comma) {
-				comma_span := lexer.token_span(p.cur_tok)
-				bump_any(p)
-				if at(p, .R_Paren) {
-					// TypeScript allows trailing comma after `...rest` in ambient/signature contexts.
-					if !(ts && (ctx_has_ambient(p.ctx) || kind == .Signature)) {
-						_ = error_at(
-							p,
-							diag.DIAG_P_REST_TRAILING_COMMA,
-							comma_span,
-							"rest_trailing_comma",
-							hint = "remove_trailing_comma",
-						)
-					}
-					break
-				}
-				_ = error_at(
-					p,
-					diag.DIAG_P_SPREAD_LAST_ELEMENT,
-					rest.span,
-					"rest_must_be_last",
-				)
+		if intrinsics.unlikely(at(p, .Dot3)) {
+			should_continue: bool
+			rest, should_continue = _parse_formal_param_rest(p, param_start, param_decs, kind, ts)
+			if should_continue {
 				continue
 			}
 			break
@@ -537,57 +692,20 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 		param_flags: ast.Param_Flags
 		has_param_prop_mods := false
 
-		if ts {
-			mods := parse_modifiers(p, false, false)
+		if ts && is_modifier_token_kind(cur_kind(p)) {
+			mods: Modifiers = ---
+			parse_modifiers_into(p, &mods, false, false)
 			if mods.kinds != {} {
 				has_param_prop_mods = true
-				allowed_param_mods := Modifier_Kinds{.Public, .Private, .Protected, .Readonly, .Override}
-				if !allow_param_props {
-					for mk in Modifier_Kind {
-						if mk in mods.kinds {
-							_ = error_at(
-								p,
-								diag.DIAG_T_INVALID_PARAM_PROPERTY,
-								modifier_span(Modifier{start = mods.offsets[mk], kind = mk}),
-								"param_property_only_in_constructor",
-								found = MODIFIER_NAMES[mk],
-							)
-						}
-					}
-				} else {
-					verify_modifiers(p, &mods, allowed_param_mods, "invalid_param_property_modifier")
-					if !ctx_has_ambient(p.ctx) {
-						p.program_flags += {.Has_Non_Erasable_Ts}
-					}
-				}
-				accessibility = modifiers_accessibility(&mods)
-				if modifiers_contains(&mods, .Readonly) {
-					param_flags += {.Readonly}
-				}
-				if modifiers_contains(&mods, .Override) {
-					param_flags += {.Override}
-				}
+				accessibility, param_flags = _apply_formal_param_modifiers(p, &mods, allow_param_props)
 			}
 		}
 
 		pat := parse_binding_pattern(p)
-		if ts && allow_param_props && has_param_prop_mods {
-			if bi, is_bi := pat.(^ast.Binding_Ident); !is_bi || bi == nil {
-				_ = error_at(
-					p,
-					diag.DIAG_T_INVALID_PARAM_PROPERTY,
-					ast.pattern_span(pat),
-					"param_property_cannot_be_binding_pattern",
-				)
-			} else if bi.name == "constructor" {
-				_ = error_at(
-					p,
-					diag.DIAG_T_INVALID_PARAM_PROPERTY,
-					bi.span,
-					"constructor_cannot_be_param_property_name",
-				)
-			}
+		if intrinsics.unlikely(ts && allow_param_props && has_param_prop_mods) {
+			_validate_param_property_binding(p, pat)
 		}
+
 		type_ann: ast.Ts_Type
 		if ts {
 			if eat(p, .Question) {
@@ -609,18 +727,22 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 			init = parse_assignment_expression_or_higher(p)
 		}
 
-		param_span := span_enclosing(end_span(p, param_start), ast.pattern_span(pat))
-		for dec in param_decs {
-			if dec != nil {
-				param_span = span_enclosing(param_span, dec.span)
+		param_span := end_span(p, param_start)
+		if intrinsics.unlikely(has_any_error(p) || len(param_decs) > 0) {
+			param_span = span_enclosing(param_span, ast.pattern_span(pat))
+			for dec in param_decs {
+				if dec != nil {
+					param_span = span_enclosing(param_span, dec.span)
+				}
+			}
+			if type_ann != nil {
+				param_span = span_enclosing(param_span, ast.ts_type_span(type_ann))
+			}
+			if init != nil {
+				param_span = span_enclosing(param_span, ast.expr_span(init))
 			}
 		}
-		if type_ann != nil {
-			param_span = span_enclosing(param_span, ast.ts_type_span(type_ann))
-		}
-		if init != nil {
-			param_span = span_enclosing(param_span, ast.expr_span(init))
-		}
+
 		if slot := small_buf_push_slot(&items, p.a); slot != nil {
 			init_formal_parameter_slot(
 				p,
@@ -645,11 +767,13 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 	_ = expect_closing(p, .R_Paren, open_span)
 	params_span := end_span(p, start)
 	item_slice := small_buf_finish(p, &items)
-	if len(item_slice) > 0 {
-		params_span = span_enclosing(params_span, item_slice[len(item_slice) - 1].span)
-	}
-	if rest != nil {
-		params_span = span_enclosing(params_span, rest.span)
+	if intrinsics.unlikely(has_any_error(p)) {
+		if len(item_slice) > 0 {
+			params_span = span_enclosing(params_span, item_slice[len(item_slice) - 1].span)
+		}
+		if rest != nil {
+			params_span = span_enclosing(params_span, rest.span)
+		}
 	}
 	return this_param, alloc_node(
 		p,
@@ -661,6 +785,180 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 		},
 		.Formal_Parameters,
 	)
+}
+
+@(private = "file", cold, require_results)
+_parse_formal_param_decorators :: #force_no_inline proc(
+	p: ^Parser,
+	allow_param_decs: bool,
+) -> []^ast.Decorator {
+	dec_ctx := ctx_with(p, {}, {.Disallow_Await_Expr, .Disallow_Yield_Expr, .Disallow_Arrow_Return_Type})
+	param_decs := parse_decorators(p)
+	ctx_restore(p, dec_ctx)
+	if !allow_param_decs {
+		for dec in param_decs {
+			if dec != nil {
+				_ = error_at(p, diag.DIAG_T_INVALID_DECORATOR_TARGET, dec.span, "decorator_only_on_class_method_param")
+			}
+		}
+	}
+	return param_decs
+}
+
+@(private = "file", require_results)
+_parse_formal_param_rest :: #force_no_inline proc(
+	p: ^Parser,
+	param_start: u32,
+	param_decs: []^ast.Decorator,
+	kind: ast.Formal_Param_Kind,
+	ts: bool,
+) -> (
+	rest: ^ast.Formal_Parameter_Rest,
+	should_continue: bool,
+) {
+	rest_start := cur_start(p)
+	bump_any(p)
+	arg := parse_binding_pattern(p)
+
+	if ts && at(p, .Question) {
+		_ = error_at(
+			p,
+			diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE,
+			lexer.token_span(p.cur_tok),
+			"rest_param_cannot_be_optional",
+		)
+		bump_any(p)
+	}
+
+	rest_type_ann: ast.Ts_Type
+	if ts {
+		rest_type_ann = parse_ts_type_annotation(p)
+	}
+
+	if at(p, .Eq) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_REST_TARGET,
+			lexer.token_span(p.cur_tok),
+			"rest_param_initializer",
+			hint = "remove_default_value",
+		)
+		bump_any(p)
+		_ = parse_assignment_expression_or_higher(p)
+	}
+
+	bre_span := span_enclosing(end_span(p, rest_start), ast.pattern_span(arg))
+	if rest_type_ann != nil {
+		// Binding_Rest_Element covers `...arg`, Formal_Parameter_Rest encloses both `bre` and `type_annotation`.
+		bre_span = span_enclosing(sp.from_bounds(rest_start, ast.pattern_span(arg).end), ast.pattern_span(arg))
+	}
+	bre := alloc_node(
+		p,
+		ast.Binding_Rest_Element{span = bre_span, argument = arg},
+		.Binding_Rest_Element,
+	)
+	rest_span := span_enclosing(end_span(p, param_start), bre.span)
+	for dec in param_decs {
+		if dec != nil {
+			rest_span = span_enclosing(rest_span, dec.span)
+		}
+	}
+	if rest_type_ann != nil {
+		rest_span = span_enclosing(rest_span, ast.ts_type_span(rest_type_ann))
+	}
+	rest = alloc_node(
+		p,
+		ast.Formal_Parameter_Rest{
+			span            = rest_span,
+			decorators      = param_decs,
+			rest            = bre,
+			type_annotation = rest_type_ann,
+		},
+		.Formal_Parameter_Rest,
+	)
+
+	if at(p, .Comma) {
+		comma_span := lexer.token_span(p.cur_tok)
+		bump_any(p)
+		if at(p, .R_Paren) {
+			// TypeScript allows trailing comma after `...rest` in ambient/signature contexts.
+			if !(ts && (ctx_has_ambient(p.ctx) || kind == .Signature)) {
+				_ = error_at(
+					p,
+					diag.DIAG_P_REST_TRAILING_COMMA,
+					comma_span,
+					"rest_trailing_comma",
+					hint = "remove_trailing_comma",
+				)
+			}
+			return rest, false
+		}
+		_ = error_at(
+			p,
+			diag.DIAG_P_SPREAD_LAST_ELEMENT,
+			rest.span,
+			"rest_must_be_last",
+		)
+		return rest, true
+	}
+	return rest, false
+}
+
+@(private = "file", cold, require_results)
+_apply_formal_param_modifiers :: #force_no_inline proc(
+	p: ^Parser,
+	mods: ^Modifiers,
+	allow_param_props: bool,
+) -> (
+	accessibility: ast.Ts_Accessibility,
+	param_flags: ast.Param_Flags,
+) {
+	allowed_param_mods := Modifier_Kinds{.Public, .Private, .Protected, .Readonly, .Override}
+	if !allow_param_props {
+		for mk in Modifier_Kind {
+			if mk in mods.kinds {
+				_ = error_at(
+					p,
+					diag.DIAG_T_INVALID_PARAM_PROPERTY,
+					modifier_span(Modifier{start = mods.offsets[mk], kind = mk}),
+					"param_property_only_in_constructor",
+					found = MODIFIER_NAMES[mk],
+				)
+			}
+		}
+	} else {
+		verify_modifiers(p, mods, allowed_param_mods, "invalid_param_property_modifier")
+		if !ctx_has_ambient(p.ctx) {
+			p.program_flags += {.Has_Non_Erasable_Ts}
+		}
+	}
+	accessibility = modifiers_accessibility(mods)
+	if modifiers_contains(mods, .Readonly) {
+		param_flags += {.Readonly}
+	}
+	if modifiers_contains(mods, .Override) {
+		param_flags += {.Override}
+	}
+	return accessibility, param_flags
+}
+
+@(private = "file", cold)
+_validate_param_property_binding :: #force_no_inline proc(p: ^Parser, pat: ast.Binding_Pattern) {
+	if bi, is_bi := pat.(^ast.Binding_Ident); !is_bi || bi == nil {
+		_ = error_at(
+			p,
+			diag.DIAG_T_INVALID_PARAM_PROPERTY,
+			ast.pattern_span(pat),
+			"param_property_cannot_be_binding_pattern",
+		)
+	} else if bi.name == "constructor" {
+		_ = error_at(
+			p,
+			diag.DIAG_T_INVALID_PARAM_PROPERTY,
+			bi.span,
+			"constructor_cannot_be_param_property_name",
+		)
+	}
 }
 
 // --- File-private helpers ---
@@ -677,18 +975,10 @@ _parse_binding_property :: proc(p: ^Parser) -> ^ast.Binding_Property {
 			ident_flags += {.Has_Escapes}
 		}
 		key_span := lexer.token_span(key_tok)
-		key_name := cur_ident_str(p)
+		key_name := cur_plain_ident_str(p)
 		bump_any(p)
 
-		key_node := alloc_node(
-			p,
-			ast.Ident_Name{
-				span  = key_span,
-				flags = ident_flags,
-				name  = key_name,
-			},
-			.Ident_Name,
-		)
+		key_node := alloc_ident_name(p, key_span, ident_flags, key_name)
 
 		if eat(p, .Colon) {
 			val := parse_binding_pattern_with_default(p)
@@ -714,7 +1004,7 @@ _parse_binding_property :: proc(p: ^Parser) -> ^ast.Binding_Property {
 				p.state.mentions_await = true
 				p.state.encountered_await_identifier = true
 			}
-			binding := alloc_node(p, ast.Binding_Ident{span = key_span, name = key_name}, .Binding_Ident)
+			binding := alloc_binding_ident(p, key_span, key_name)
 			val: ast.Binding_Pattern = binding
 			if !has_fatal_error(p) && eat(p, .Eq) {
 				right := parse_assignment_expression_or_higher(p)
