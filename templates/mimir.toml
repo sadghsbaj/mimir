@@ -20,3 +20,12 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false

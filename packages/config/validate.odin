@@ -20,7 +20,7 @@ MAX_SUGGESTION_KEY_LEN :: 64
 
 @(private = "file")
 @(rodata)
-TOP_LEVEL_KEYS := [4]string{"workspace", "check", "fmt", "overrides"}
+TOP_LEVEL_KEYS := [5]string{"workspace", "check", "fmt", "lint", "overrides"}
 
 @(private = "file")
 @(rodata)
@@ -62,14 +62,37 @@ FMT_KEYS := [7]string{
 
 @(private = "file")
 @(rodata)
-OVERRIDE_ENTRY_KEYS := [3]string{"files", "check", "fmt"}
+LINT_KEYS := [8]string{
+	"type_aware",
+	"typos",
+	"unused",
+	"entry_points",
+	"ignore_words",
+	"plugins",
+	"warnings_as_errors",
+	"rules",
+}
 
-// Compile-time guarantee that enum ordinals match FMT_*_VALUES array indices.
+@(private = "file")
+@(rodata)
+LINT_OVERRIDE_KEYS := [4]string{
+	"type_aware",
+	"typos",
+	"warnings_as_errors",
+	"rules",
+}
+
+@(private = "file")
+@(rodata)
+OVERRIDE_ENTRY_KEYS := [4]string{"files", "check", "fmt", "lint"}
+
+// Compile-time guarantee that enum ordinals match FMT_*_VALUES and LINT_*_VALUES array indices.
 #assert(int(Fmt_Indent_Style.Space) == 0 && int(Fmt_Indent_Style.Tab) == 1)
 #assert(int(Fmt_Quote_Style.Double) == 0 && int(Fmt_Quote_Style.Single) == 1)
 #assert(int(Fmt_Semicolon_Style.Always) == 0 && int(Fmt_Semicolon_Style.As_Needed) == 1)
 #assert(int(Fmt_Trailing_Comma_Style.All) == 0 && int(Fmt_Trailing_Comma_Style.None) == 1)
 #assert(int(Fmt_Html_Whitespace.Css) == 0 && int(Fmt_Html_Whitespace.Strict) == 1 && int(Fmt_Html_Whitespace.Ignore) == 2)
+#assert(int(Lint_Rule_Severity.Off) == 0 && int(Lint_Rule_Severity.Warn) == 1 && int(Lint_Rule_Severity.Error) == 2)
 
 // Parse and strictly validate raw mimir.toml bytes.
 // Owns a copy of path and raw inside cfg.arena; caller must destroy cfg via config_destroy.
@@ -226,6 +249,22 @@ _validate_root :: proc(cfg: ^Config, root: ^toml.Table) {
 			cfg.has_fmt = true
 			_validate_fmt(cfg, entry.value.table)
 
+		case "lint":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [lint]",
+					_toml_kind_name(entry.value.kind),
+					"[lint] must be a TOML table",
+				)
+				continue
+			}
+			cfg.has_lint = true
+			_validate_lint(cfg, entry.value.table)
+
 		case "overrides":
 			if entry.value.kind != .Array {
 				_emit_error(
@@ -247,7 +286,7 @@ _validate_root :: proc(cfg: ^Config, root: ^toml.Table) {
 				DIAG_X_CFG_UNKNOWN_SECTION,
 				entry.key_span,
 				"config.unknown_section",
-				"workspace | check | fmt | overrides",
+				"workspace | check | fmt | lint | overrides",
 				entry.key,
 				TOP_LEVEL_KEYS[:],
 			)
@@ -608,6 +647,114 @@ _validate_fmt :: proc(cfg: ^Config, tbl: ^toml.Table) {
 }
 
 @(private = "file")
+_validate_lint :: proc(cfg: ^Config, tbl: ^toml.Table) {
+	seen_type_aware := false
+	seen_typos := false
+	seen_unused := false
+	seen_entry_points := false
+	seen_ignore_words := false
+	seen_plugins := false
+	seen_warnings_as_errors := false
+
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "type_aware":
+			seen_type_aware = true
+			if v, ok := _expect_bool(cfg, &entry.value, "lint.type_aware"); ok {
+				cfg.lint.type_aware = v
+			}
+
+		case "typos":
+			seen_typos = true
+			if v, ok := _expect_bool(cfg, &entry.value, "lint.typos"); ok {
+				cfg.lint.typos = v
+			}
+
+		case "unused":
+			seen_unused = true
+			if v, ok := _expect_bool(cfg, &entry.value, "lint.unused"); ok {
+				cfg.lint.unused = v
+			}
+
+		case "entry_points":
+			seen_entry_points = true
+			if globs, ok := _validate_glob_array(cfg, &entry.value, non_empty = false); ok {
+				cfg.lint.entry_points = globs
+			}
+
+		case "ignore_words":
+			seen_ignore_words = true
+			if words, ok := _validate_non_empty_string_array(cfg, &entry.value, "lint.ignore_words"); ok {
+				cfg.lint.ignore_words = words
+			}
+
+		case "plugins":
+			seen_plugins = true
+			if plugins, ok := _validate_plugin_path_array(cfg, &entry.value, "lint.plugins"); ok {
+				cfg.lint.plugins = plugins
+			}
+
+		case "warnings_as_errors":
+			seen_warnings_as_errors = true
+			if v, ok := _expect_bool(cfg, &entry.value, "lint.warnings_as_errors"); ok {
+				cfg.lint.warnings_as_errors = v
+			}
+
+		case "rules":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [lint.rules]",
+					_toml_kind_name(entry.value.kind),
+					"[lint.rules] must be a TOML table",
+				)
+				continue
+			}
+			if rules, ok := _validate_lint_rules(cfg, entry.value.table, "lint.rules"); ok {
+				cfg.lint.rules = rules
+			}
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"type_aware | typos | unused | entry_points | ignore_words | plugins | warnings_as_errors | rules",
+				entry.key,
+				LINT_KEYS[:],
+			)
+		}
+	}
+
+	section_span := _table_anchor_span(tbl)
+	if !seen_type_aware {
+		_emit_missing_key(cfg, section_span, "type_aware", "lint")
+	}
+	if !seen_typos {
+		_emit_missing_key(cfg, section_span, "typos", "lint")
+	}
+	if !seen_unused {
+		_emit_missing_key(cfg, section_span, "unused", "lint")
+	}
+	if !seen_entry_points {
+		_emit_missing_key(cfg, section_span, "entry_points", "lint")
+	}
+	if !seen_ignore_words {
+		_emit_missing_key(cfg, section_span, "ignore_words", "lint")
+	}
+	if !seen_plugins {
+		_emit_missing_key(cfg, section_span, "plugins", "lint")
+	}
+	if !seen_warnings_as_errors {
+		_emit_missing_key(cfg, section_span, "warnings_as_errors", "lint")
+	}
+}
+
+@(private = "file")
 _validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 	items := root_entry.value.array
 	if len(items) == 0 {
@@ -678,13 +825,29 @@ _validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 				rule.has_fmt = true
 				_validate_fmt_override(cfg, sub.value.table, &rule.fmt)
 
+			case "lint":
+				if sub.value.kind != .Table || sub.value.table == nil {
+					_emit_error(
+						cfg,
+						DIAG_X_CFG_TYPE_MISMATCH,
+						sub.value.span,
+						"config.type_mismatch",
+						"table",
+						_toml_kind_name(sub.value.kind),
+						"overrides.lint must be a table",
+					)
+					continue
+				}
+				rule.has_lint = true
+				_validate_lint_override(cfg, sub.value.table, &rule.lint)
+
 			case:
 				_emit_unknown_key(
 					cfg,
 					DIAG_X_CFG_UNKNOWN_KEY,
 					sub.key_span,
 					"config.unknown_key",
-					"files | check | fmt",
+					"files | check | fmt | lint",
 					sub.key,
 					OVERRIDE_ENTRY_KEYS[:],
 				)
@@ -864,6 +1027,352 @@ _validate_fmt_override :: proc(cfg: ^Config, tbl: ^toml.Table, dst: ^Fmt_Overrid
 			)
 		}
 	}
+}
+
+@(private = "file")
+_validate_lint_override :: proc(cfg: ^Config, tbl: ^toml.Table, dst: ^Lint_Override) {
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "type_aware":
+			if v, ok := _expect_bool(cfg, &entry.value, "overrides.lint.type_aware"); ok {
+				dst.has_type_aware = true
+				dst.type_aware = v
+			}
+
+		case "typos":
+			if v, ok := _expect_bool(cfg, &entry.value, "overrides.lint.typos"); ok {
+				dst.has_typos = true
+				dst.typos = v
+			}
+
+		case "warnings_as_errors":
+			if v, ok := _expect_bool(cfg, &entry.value, "overrides.lint.warnings_as_errors"); ok {
+				dst.has_warnings_as_errors = true
+				dst.warnings_as_errors = v
+			}
+
+		case "rules":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [overrides.lint.rules]",
+					_toml_kind_name(entry.value.kind),
+					"[overrides.lint.rules] must be a TOML table",
+				)
+				continue
+			}
+			if rules, ok := _validate_lint_rules(cfg, entry.value.table, "overrides.lint.rules"); ok {
+				dst.rules = rules
+			}
+
+		case "unused", "plugins", "entry_points", "ignore_words":
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_INVALID_OVERRIDE,
+				entry.key_span,
+				"config.invalid_override",
+				"type_aware | typos | warnings_as_errors | rules",
+				entry.key,
+				"key is project-wide and cannot be overridden per file",
+			)
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"type_aware | typos | warnings_as_errors | rules",
+				entry.key,
+				LINT_OVERRIDE_KEYS[:],
+			)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_validate_lint_rules :: proc(
+	cfg: ^Config,
+	tbl: ^toml.Table,
+	table_label: string,
+) -> (
+	[]Lint_Rule_Override,
+	bool,
+) {
+	if len(tbl.entries) == 0 {
+		return nil, true
+	}
+
+	out, alloc_err := arena.alloc_slice(&cfg.arena, Lint_Rule_Override, len(tbl.entries))
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return nil, false
+	}
+
+	all_ok := true
+	valid_n := 0
+	for &entry in tbl.entries {
+		name_ok := true
+		if len(entry.key) == 0 {
+			name_ok = false
+			all_ok = false
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+				entry.key_span,
+				"config.value_out_of_range",
+				"non-empty rule name",
+				"",
+				"lint rule name must be non-empty",
+			)
+		} else if _has_nul_byte(entry.key) {
+			name_ok = false
+			all_ok = false
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+				entry.key_span,
+				"config.value_out_of_range",
+				"valid rule name",
+				entry.key,
+				"NUL byte in lint rule name",
+			)
+		}
+
+		idx, sev_ok := _expect_enum(
+			cfg,
+			&entry.value,
+			table_label,
+			`"off"|"warn"|"error"`,
+			LINT_RULE_SEVERITY_VALUES[:],
+		)
+		if !sev_ok {
+			all_ok = false
+			continue
+		}
+		if !name_ok {
+			continue
+		}
+
+		out[valid_n] = Lint_Rule_Override{
+			name       = entry.key,
+			name_span  = entry.key_span,
+			value_span = entry.value.span,
+			severity   = Lint_Rule_Severity(idx),
+		}
+		valid_n += 1
+	}
+
+	return out[:valid_n], all_ok
+}
+
+@(private = "file", require_results)
+_validate_non_empty_string_array :: proc(
+	cfg: ^Config,
+	val: ^toml.Value,
+	field_label: string,
+) -> (
+	[]string,
+	bool,
+) {
+	if val.kind != .Array {
+		hint, _ := arena.alloc_concat(&cfg.arena, field_label, " must be an array of non-empty strings")
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"string[]",
+			_toml_kind_name(val.kind),
+			hint,
+		)
+		return nil, false
+	}
+
+	if len(val.array) == 0 {
+		return nil, true
+	}
+
+	out, alloc_err := arena.alloc_slice(&cfg.arena, string, len(val.array))
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return nil, false
+	}
+
+	all_ok := true
+	valid_n := 0
+	for &elem in val.array {
+		if elem.kind != .String {
+			all_ok = false
+			hint, _ := arena.alloc_concat(&cfg.arena, field_label, " elements must be strings")
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_TYPE_MISMATCH,
+				elem.span,
+				"config.type_mismatch",
+				"string",
+				_toml_kind_name(elem.kind),
+				hint,
+			)
+			continue
+		}
+		if len(elem.str_val) == 0 {
+			all_ok = false
+			hint, _ := arena.alloc_concat(&cfg.arena, field_label, " elements must be non-empty strings")
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+				elem.span,
+				"config.value_out_of_range",
+				"non-empty string",
+				"",
+				hint,
+			)
+			continue
+		}
+		if _has_nul_byte(elem.str_val) {
+			all_ok = false
+			hint, _ := arena.alloc_concat(&cfg.arena, field_label, " elements must not contain NUL bytes")
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+				elem.span,
+				"config.value_out_of_range",
+				"string without NUL",
+				elem.str_val,
+				hint,
+			)
+			continue
+		}
+		out[valid_n] = elem.str_val
+		valid_n += 1
+	}
+
+	return out[:valid_n], all_ok
+}
+
+@(private = "file", require_results)
+_validate_plugin_path_array :: proc(
+	cfg: ^Config,
+	val: ^toml.Value,
+	field_label: string,
+) -> (
+	[]string,
+	bool,
+) {
+	if val.kind != .Array {
+		hint, _ := arena.alloc_concat(&cfg.arena, field_label, " must be an array of relative .odin paths")
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"string[]",
+			_toml_kind_name(val.kind),
+			hint,
+		)
+		return nil, false
+	}
+
+	if len(val.array) == 0 {
+		return nil, true
+	}
+
+	out, alloc_err := arena.alloc_slice(&cfg.arena, string, len(val.array))
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return nil, false
+	}
+
+	all_ok := true
+	valid_n := 0
+	for &elem in val.array {
+		if elem.kind != .String {
+			all_ok = false
+			hint, _ := arena.alloc_concat(&cfg.arena, field_label, " elements must be strings")
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_TYPE_MISMATCH,
+				elem.span,
+				"config.type_mismatch",
+				"string (relative .odin path)",
+				_toml_kind_name(elem.kind),
+				hint,
+			)
+			continue
+		}
+		if path_ok, reason := _validate_plugin_path(elem.str_val); !path_ok {
+			all_ok = false
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_INVALID_PATH,
+				elem.span,
+				"config.invalid_path",
+				"relative .odin path",
+				elem.str_val,
+				reason,
+			)
+			continue
+		}
+		out[valid_n] = elem.str_val
+		valid_n += 1
+	}
+
+	return out[:valid_n], all_ok
+}
+
+@(private = "file", require_results)
+_has_nul_byte :: proc "contextless" (s: string) -> bool {
+	for i in 0 ..< len(s) {
+		if s[i] == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Validate a relative .odin custom lint plugin path.
+// Rejects: empty paths, NUL bytes, absolute paths (/, \, C:), '..' traversal segments, and non-.odin extensions.
+@(private, require_results)
+_validate_plugin_path :: proc "contextless" (path: string) -> (ok: bool, reason: string) {
+	n := len(path)
+	if n == 0 {
+		return false, "empty plugin path"
+	}
+	if _has_nul_byte(path) {
+		return false, "NUL byte in plugin path"
+	}
+	if path[0] == '/' || path[0] == '\\' {
+		return false, "plugin path must be relative, not absolute"
+	}
+	if n >= 2 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':' {
+		return false, "plugin path must be relative, not drive-qualified"
+	}
+
+	// Reject any '..' path traversal segment across both '/' and '\\' separators.
+	seg_start := 0
+	for i := 0; i <= n; i += 1 {
+		if i == n || path[i] == '/' || path[i] == '\\' {
+			seg_len := i - seg_start
+			if seg_len == 2 && path[seg_start] == '.' && path[seg_start + 1] == '.' {
+				return false, "plugin path must not contain '..' traversal segment"
+			}
+			seg_start = i + 1
+		}
+	}
+
+	SUFFIX :: ".odin"
+	if n < len(SUFFIX) || path[n - len(SUFFIX):] != SUFFIX {
+		return false, "plugin path must end with '.odin'"
+	}
+	if n == len(SUFFIX) || path[n - len(SUFFIX) - 1] == '/' || path[n - len(SUFFIX) - 1] == '\\' {
+		return false, "plugin path must include a filename before '.odin'"
+	}
+
+	return true, ""
 }
 
 // --- Value & Glob Helpers ---
