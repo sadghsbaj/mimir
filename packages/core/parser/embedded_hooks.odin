@@ -131,25 +131,33 @@ embedded_session_parse_expression_prefix :: proc(
 		}
 	}
 
-	// Re-entrant call from inside `host_primary_expr_hook`: lazily reuse a chained session
-	// in the same arena, falling back to stack-local Parser only if arena allocation fails.
-	if sess.in_use {
-		if sub := _embedded_session_acquire_nested(sess); sub != nil {
-			return embedded_session_parse_expression_prefix(
-				sub,
-				start_offset,
-				stop_set,
-				end_offset = end_offset,
-				allow_sequence = allow_sequence,
-				allow_await = allow_await,
-				disallow_ts_as = disallow_ts_as,
-			)
+	// Re-entrant call from inside `host_primary_expr_hook`: iteratively walk/extend
+	// the chained session list in the same arena so deep nesting stays O(1) stack frames
+	// per re-entry instead of O(D^2), falling back to stack-local Parser only on OOM.
+	active := sess
+	if active.in_use {
+		for active != nil && active.in_use {
+			active = _embedded_session_acquire_nested(active)
 		}
-		if end_offset > start_offset {
-			bounded := _make_sub_source_from_range(sess.host_sf, sp.from_bounds(start_offset, end_offset), sess.section_desc)
+		if active == nil {
+			if end_offset > start_offset {
+				bounded := _make_sub_source_from_range(sess.host_sf, sp.from_bounds(start_offset, end_offset), sess.section_desc)
+				return parse_expression_prefix(
+					sess.a,
+					&bounded,
+					start_offset,
+					stop_set,
+					sess.section_desc,
+					sess.bag,
+					sess.opts,
+					allow_sequence = allow_sequence,
+					allow_await = allow_await,
+					disallow_ts_as = disallow_ts_as,
+				)
+			}
 			return parse_expression_prefix(
 				sess.a,
-				&bounded,
+				sess.host_sf,
 				start_offset,
 				stop_set,
 				sess.section_desc,
@@ -160,24 +168,12 @@ embedded_session_parse_expression_prefix :: proc(
 				disallow_ts_as = disallow_ts_as,
 			)
 		}
-		return parse_expression_prefix(
-			sess.a,
-			sess.host_sf,
-			start_offset,
-			stop_set,
-			sess.section_desc,
-			sess.bag,
-			sess.opts,
-			allow_sequence = allow_sequence,
-			allow_await = allow_await,
-			disallow_ts_as = disallow_ts_as,
-		)
 	}
 
-	sess.in_use = true
-	defer sess.in_use = false
+	active.in_use = true
+	defer active.in_use = false
 
-	host_sf := sess.host_sf
+	host_sf := active.host_sf
 	host_base := host_sf.desc.base_offset if host_sf != nil else 0
 	host_text := host_sf.text if host_sf != nil else ""
 	text_len := u32(len(host_text))
@@ -199,15 +195,15 @@ embedded_session_parse_expression_prefix :: proc(
 	}
 
 	new_base := host_base + local_start
-	sess.sf.text = host_text[local_start:local_end]
-	sess.sf.desc.base_offset = new_base
+	active.sf.text = host_text[local_start:local_end]
+	active.sf.desc.base_offset = new_base
 
-	p := &sess.p
+	p := &active.p
 	p.prev_token_end = new_base
 	p.next_node_id = 1
 	p.depth = 0
 	p.base_offset = new_base
-	p.ctx = default_context(sess.sf.desc, sess.opts)
+	p.ctx = default_context(active.sf.desc, active.opts)
 	if allow_await {
 		p.ctx = (p.ctx | {.Await}) - {.Disallow_Await_Expr}
 	}
@@ -225,7 +221,7 @@ embedded_session_parse_expression_prefix :: proc(
 	p.shared_invalid_ts_type = nil
 	p.oom_hit = false
 	state_reset_reuse(&p.state)
-	lexer.reset_for_sub_source(&p.lex, &sess.sf, stop_set)
+	lexer.reset_for_sub_source(&p.lex, &active.sf, stop_set)
 
 	p.cur_tok = lexer.first_token_without_hashbang(&p.lex)
 
@@ -248,7 +244,7 @@ embedded_session_parse_expression_prefix :: proc(
 	end_off := _embedded_end_offset(p)
 
 	if p.oom_hit {
-		_rewind_fatal_diag(p, sess.opts)
+		_rewind_fatal_diag(p, active.opts)
 		return Prefix_Expr_Result{
 			expr            = nil,
 			end_offset      = end_off,
@@ -258,8 +254,8 @@ embedded_session_parse_expression_prefix :: proc(
 		}
 	}
 
-	if p.fatal_error_set && sess.opts.recovery_mode == .Fail_Fast {
-		_rewind_fatal_diag(p, sess.opts)
+	if p.fatal_error_set && active.opts.recovery_mode == .Fail_Fast {
+		_rewind_fatal_diag(p, active.opts)
 		diag_idx := _last_bag_idx(p.bag)
 		if p.shared_invalid_expr != nil {
 			p.shared_invalid_expr.diag_index = diag_idx
