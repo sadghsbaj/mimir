@@ -1,6 +1,11 @@
 # Local third-party reference code (root only)
 /references/
 /.worktrees/
+/bench/results/
+
+# Python cache
+__pycache__/
+*.py[cod]
 
 # Build artifacts
 build/
