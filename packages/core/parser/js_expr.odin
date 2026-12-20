@@ -3,6 +3,7 @@
 package parser
 
 import "base:intrinsics"
+import "base:runtime"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
@@ -12,7 +13,7 @@ import "mimir:str"
 import "mimir:syntax"
 
 // Push `d` as fatal in Fail_Fast mode or non-fatal in Sync_Statements mode, returning its diag index.
-_fail_or_error :: proc(p: ^Parser, d: diag.Diagnostic) -> u32 {
+_fail_or_error :: proc "contextless" (p: ^Parser, d: diag.Diagnostic) -> u32 {
 	if p.opts.recovery_mode == .Fail_Fast {
 		set_fatal_error(p, d)
 		return u32(p.fatal_diag_pos)
@@ -27,7 +28,7 @@ _fail_or_error :: proc(p: ^Parser, d: diag.Diagnostic) -> u32 {
 // Parse an ECMAScript Expression (AssignmentExpression or comma-separated Sequence_Expr).
 // Clears `.Decorator` context on entry.
 @(require_results)
-parse_expr :: proc(p: ^Parser) -> ast.Expr {
+parse_expr :: proc "contextless" (p: ^Parser) -> ast.Expr {
 	prev_ctx := ctx_with(p, {}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
@@ -40,7 +41,7 @@ parse_expr :: proc(p: ^Parser) -> ast.Expr {
 }
 
 @(require_results)
-parse_sequence_expr_rest :: #force_no_inline proc(p: ^Parser, start: u32, first: ast.Expr) -> ast.Expr {
+parse_sequence_expr_rest :: #force_no_inline proc "contextless" (p: ^Parser, start: u32, first: ast.Expr) -> ast.Expr {
 	exprs: Small_Buf(ast.Expr, 4) = ---
 	small_buf_init(&exprs)
 	small_buf_push(&exprs, first, p.a)
@@ -178,7 +179,7 @@ _PREC_TO_LOGICAL_OP := [3]syntax.Logical_Op{
 
 // Direct in-place uninit constructor for Logical_Expr (matches alloc_binary_expr).
 @(private = "file", require_results)
-_alloc_logical_expr :: #force_inline proc(
+_alloc_logical_expr :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	op: syntax.Logical_Op,
@@ -224,7 +225,7 @@ _BINARY_OP_LUT := [256]syntax.Binary_Op{
 }
 
 @(private = "file", require_results)
-_finish_simple_assign :: #force_no_inline proc(
+_finish_simple_assign :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	left: ast.Assign_Target,
 	start: u32,
@@ -264,7 +265,7 @@ _finish_simple_assign :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_simple_ident_arrow :: #force_no_inline proc(
+_parse_simple_ident_arrow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	name: string,
@@ -282,7 +283,7 @@ _parse_simple_ident_arrow :: #force_no_inline proc(
 // `.L_Paren` branch misprediction, and tail-chains back into `_finish_dot_member_chain` for
 // fluent `.map(...).filter(...).reduce(...)` calls in O(1) stack space.
 @(private = "file", require_results)
-_finish_direct_call :: #force_no_inline proc(
+_finish_direct_call :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	callee: ast.Expr,
 	start: u32,
@@ -312,7 +313,7 @@ _finish_direct_call :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_finish_assignment_from_primary :: #force_no_inline proc(
+_finish_assignment_from_primary :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	lhs_in: ast.Expr,
 	start: u32,
@@ -342,7 +343,7 @@ _finish_assignment_from_primary :: #force_no_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_finish_dot_escaped_member :: #force_no_inline proc(
+_finish_dot_escaped_member :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	lhs: ast.Expr,
 	start: u32,
@@ -356,7 +357,7 @@ _finish_dot_escaped_member :: #force_no_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_finish_dot_member_slow :: #force_no_inline proc(
+_finish_dot_member_slow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	lhs: ast.Expr,
 ) -> ast.Expr {
@@ -376,7 +377,7 @@ _finish_dot_member_slow :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_finish_dot_member_chain :: #force_no_inline proc(
+_finish_dot_member_chain :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	lhs_in: ast.Expr,
 	start: u32,
@@ -434,7 +435,7 @@ _finish_dot_member_chain :: #force_no_inline proc(
 
 // Parse AssignmentExpression (arrows, async arrows/calls, yield, conditional, binary, assignment).
 @(require_results)
-parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds_check {
+parse_assignment_expression_or_higher :: proc "contextless" (p: ^Parser) -> ast.Expr #no_bounds_check {
 	tok := p.cur_tok
 	start := tok.start
 
@@ -526,7 +527,7 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds
 }
 
 @(private = "file", require_results)
-_parse_assignment_expression_slow :: #force_no_inline proc(p: ^Parser, start: u32) -> ast.Expr {
+_parse_assignment_expression_slow :: #force_no_inline proc "contextless" (p: ^Parser, start: u32) -> ast.Expr {
 	if !enter_depth(p) {
 		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
 	}
@@ -591,7 +592,7 @@ _parse_assignment_expression_slow :: #force_no_inline proc(p: ^Parser, start: u3
 }
 
 @(require_results)
-try_parse_async_arrow_or_call :: #force_no_inline proc(p: ^Parser, start: u32) -> (ast.Expr, bool) {
+try_parse_async_arrow_or_call :: #force_no_inline proc "contextless" (p: ^Parser, start: u32) -> (ast.Expr, bool) {
 	next := peek_token(p)
 	if lexer.token_is_on_new_line(next) {
 		return nil, false
@@ -649,7 +650,7 @@ try_parse_async_arrow_or_call :: #force_no_inline proc(p: ^Parser, start: u32) -
 }
 
 @(private = "file", cold, require_results)
-_convert_assign_target_slow :: #force_no_inline proc(
+_convert_assign_target_slow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	lhs: ast.Expr,
 	op: syntax.Assignment_Op,
@@ -681,7 +682,7 @@ _convert_assign_target_slow :: #force_no_inline proc(
 }
 
 @(require_results)
-parse_assignment_after_binary :: proc(
+parse_assignment_after_binary :: proc "contextless" (
 	p: ^Parser,
 	lhs: ast.Expr,
 	lhs_start: u32,
@@ -752,7 +753,7 @@ parse_assignment_after_binary :: proc(
 
 // Parse the `? consequent : alternate` tail of a ConditionalExpression if `?` is present.
 @(require_results)
-parse_conditional_expression_rest :: #force_no_inline proc(p: ^Parser, lhs: ast.Expr, lhs_start: u32) -> ast.Expr {
+parse_conditional_expression_rest :: #force_no_inline proc "contextless" (p: ^Parser, lhs: ast.Expr, lhs_start: u32) -> ast.Expr {
 	if !eat(p, .Question) {
 		return lhs
 	}
@@ -789,7 +790,7 @@ parse_conditional_expression_rest :: #force_no_inline proc(p: ^Parser, lhs: ast.
 // =============================================================================
 
 @(require_results)
-parse_binary_expression_or_higher :: proc(
+parse_binary_expression_or_higher :: proc "contextless" (
 	p: ^Parser,
 	min_prec: syntax.Precedence,
 ) -> ast.Expr {
@@ -844,7 +845,7 @@ parse_binary_expression_or_higher :: proc(
 // Fast RHS operand parser called only from `parse_binary_expression_rest`:
 // handles plain identifier and decimal literal leaves without walking unary -> lhs -> primary.
 @(private = "file", require_results)
-_parse_binary_rhs :: #force_no_inline proc(
+_parse_binary_rhs :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	min_prec: syntax.Precedence,
 ) -> ast.Expr #no_bounds_check {
@@ -886,7 +887,7 @@ _parse_binary_rhs :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_binary_ts_as_or_satisfies :: #force_no_inline proc(
+_parse_binary_ts_as_or_satisfies :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	lhs_in: ast.Expr,
 	lhs_start: u32,
@@ -943,7 +944,7 @@ _parse_binary_ts_as_or_satisfies :: #force_no_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_check_escaped_binary_keyword :: #force_no_inline proc(p: ^Parser) -> bool {
+_check_escaped_binary_keyword :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
 	if lexer.token_is_on_new_line(p.cur_tok) {
 		return false
 	}
@@ -958,7 +959,7 @@ _check_escaped_binary_keyword :: #force_no_inline proc(p: ^Parser) -> bool {
 }
 
 @(private = "file", cold)
-_check_unary_exponentiation_lhs :: #force_no_inline proc(p: ^Parser, lhs: ast.Expr) {
+_check_unary_exponentiation_lhs :: #force_no_inline proc "contextless" (p: ^Parser, lhs: ast.Expr) {
 	operand := lhs
 	for {
 		#partial switch e in operand {
@@ -982,7 +983,7 @@ _check_unary_exponentiation_lhs :: #force_no_inline proc(p: ^Parser, lhs: ast.Ex
 }
 
 @(private = "file", cold)
-_check_mixed_coalesce_logical :: #force_no_inline proc(
+_check_mixed_coalesce_logical :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	node_span: sp.Span,
 	lhs: ast.Expr,
@@ -1015,7 +1016,7 @@ _check_mixed_coalesce_logical :: #force_no_inline proc(
 }
 
 @(require_results)
-parse_binary_expression_rest :: proc(
+parse_binary_expression_rest :: proc "contextless" (
 	p: ^Parser,
 	lhs_in: ast.Expr,
 	lhs_start: u32,
@@ -1103,7 +1104,7 @@ parse_binary_expression_rest :: proc(
 // =============================================================================
 
 @(require_results)
-parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
+parse_unary_expression_or_higher :: proc "contextless" (p: ^Parser) -> ast.Expr {
 	start := cur_start(p)
 	k := cur_kind(p)
 
@@ -1188,7 +1189,7 @@ parse_unary_expression_or_higher :: proc(p: ^Parser) -> ast.Expr {
 }
 
 @(require_results)
-parse_update_expression :: #force_inline proc(p: ^Parser) -> ast.Expr {
+parse_update_expression :: #force_inline proc "contextless" (p: ^Parser) -> ast.Expr {
 	if intrinsics.unlikely(at(p, .L_Angle)) && is_jsx(p) {
 		return parse_jsx_operand(p)
 	}
@@ -1198,7 +1199,7 @@ parse_update_expression :: #force_inline proc(p: ^Parser) -> ast.Expr {
 }
 
 @(require_results)
-parse_update_expression_postfix :: #force_inline proc(p: ^Parser, lhs: ast.Expr, start: u32) -> ast.Expr {
+parse_update_expression_postfix :: #force_inline proc "contextless" (p: ^Parser, lhs: ast.Expr, start: u32) -> ast.Expr {
 	k := cur_kind(p)
 	if intrinsics.unlikely(k == .Plus2 || k == .Minus2) {
 		return _parse_update_expression_postfix_slow(p, lhs, start)
@@ -1207,7 +1208,7 @@ parse_update_expression_postfix :: #force_inline proc(p: ^Parser, lhs: ast.Expr,
 }
 
 @(private = "file", require_results)
-_parse_update_expression_postfix_slow :: proc(p: ^Parser, lhs: ast.Expr, start: u32) -> ast.Expr {
+_parse_update_expression_postfix_slow :: proc "contextless" (p: ^Parser, lhs: ast.Expr, start: u32) -> ast.Expr {
 	if has_fatal_error(p) {
 		return lhs
 	}
@@ -1233,7 +1234,7 @@ _parse_update_expression_postfix_slow :: proc(p: ^Parser, lhs: ast.Expr, start: 
 // =============================================================================
 
 @(require_results)
-parse_lhs_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds_check {
+parse_lhs_expression_or_higher :: proc "contextless" (p: ^Parser) -> ast.Expr #no_bounds_check {
 	start := cur_start(p)
 	leading_pure := take_pure_comment(p)
 
@@ -1251,7 +1252,7 @@ parse_lhs_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds_check 
 }
 
 @(private = "file", require_results)
-_parse_lhs_dot_slow :: #force_no_inline proc(
+_parse_lhs_dot_slow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	lhs: ast.Expr,
 	lhs_start: u32,
@@ -1305,7 +1306,7 @@ _parse_lhs_dot_slow :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_lhs_optional_chain :: #force_no_inline proc(
+_parse_lhs_optional_chain :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	lhs_in: ast.Expr,
 	lhs_start: u32,
@@ -1467,7 +1468,7 @@ _parse_lhs_optional_chain :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_lhs_tagged_template :: #force_no_inline proc(
+_parse_lhs_tagged_template :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	lhs_in: ast.Expr,
 	lhs_start: u32,
@@ -1496,7 +1497,7 @@ _parse_lhs_tagged_template :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_lhs_ts_type_args :: #force_no_inline proc(
+_parse_lhs_ts_type_args :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	lhs_in: ast.Expr,
 	lhs_start: u32,
@@ -1568,7 +1569,7 @@ _parse_lhs_ts_type_args :: #force_no_inline proc(
 }
 
 @(require_results)
-parse_lhs_expression_rest :: proc(
+parse_lhs_expression_rest :: proc "contextless" (
 	p: ^Parser,
 	lhs_in: ast.Expr,
 	lhs_start: u32,
@@ -1686,7 +1687,7 @@ parse_lhs_expression_rest :: proc(
 }
 
 @(require_results)
-parse_call_arguments :: proc(p: ^Parser) -> []ast.Argument {
+parse_call_arguments :: proc "contextless" (p: ^Parser) -> []ast.Argument {
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Paren)
 
@@ -1721,7 +1722,7 @@ parse_call_arguments :: proc(p: ^Parser) -> []ast.Argument {
 }
 
 @(private = "file", require_results)
-_parse_call_arguments_rest :: #force_no_inline proc(
+_parse_call_arguments_rest :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	open_span: sp.Span,
 	prev_ctx: Context,
@@ -1774,7 +1775,7 @@ _parse_call_arguments_rest :: #force_no_inline proc(
 // =============================================================================
 
 @(private = "file", require_results)
-_parse_primary_super :: #force_no_inline proc(p: ^Parser, tok: lexer.Token) -> ast.Expr {
+_parse_primary_super :: #force_no_inline proc "contextless" (p: ^Parser, tok: lexer.Token) -> ast.Expr {
 	reject_escaped_keyword(p, tok)
 	bump_any(p)
 	sup_span := lexer.token_span(tok)
@@ -1793,52 +1794,73 @@ _parse_primary_super :: #force_no_inline proc(p: ^Parser, tok: lexer.Token) -> a
 }
 
 @(private = "file", require_results)
-_parse_primary_async :: #force_no_inline proc(p: ^Parser, start: u32, tok: lexer.Token) -> ast.Expr {
+_parse_primary_async :: #force_no_inline proc "contextless" (p: ^Parser, start: u32, tok: lexer.Token) -> ast.Expr {
 	if !lexer.token_is_escaped(tok) {
 		lex_cp := lex_checkpoint(p)
-		next := lexer.next_token(&p.lex)
+		next := lex_next_token(p)
 		if next.kind == .Function && !lexer.token_is_on_new_line(next) {
 			advance_to(p, next)
 			return parse_function(p, start, .Expression, true)
 		}
-		lexer.rewind(&p.lex, lex_cp)
+		lex_rewind(p, lex_cp)
 	}
 	return parse_identifier_reference(p)
 }
 
 @(private = "file", require_results)
-_parse_primary_l_angle :: #force_no_inline proc(p: ^Parser, tok: lexer.Token) -> ast.Expr {
+_parse_primary_l_angle :: #force_no_inline proc "contextless" (p: ^Parser, tok: lexer.Token) -> ast.Expr {
 	if is_jsx(p) && !is_ts(p) {
 		return parse_jsx_expression(p)
 	}
 	if p.opts.host_primary_expr_hook != nil {
-		host_lt_offset := lexer.token_span(tok).start
-		end_off, payload, ok := p.opts.host_primary_expr_hook(
-			p.opts.host_primary_expr_user_data,
-			host_lt_offset,
-		)
-		if ok && end_off > host_lt_offset {
-			max_host_end := p.base_offset + u32(len(p.lex.bytes))
-			clamped_end := min(end_off, max_host_end)
-			local_end := clamped_end - p.base_offset
-			lexer.seek_offset(&p.lex, local_end)
-			p.prev_token_end = clamped_end
-			p.cur_tok = lexer.next_token(&p.lex)
-			return alloc_node(
-				p,
-				ast.Host_Expr{
-					span    = sp.from_bounds(host_lt_offset, clamped_end),
-					payload = payload,
-				},
-				.Host_Expr,
-			)
+		if host_expr, ok := _invoke_host_primary_expr_hook_ctx(p, tok); ok {
+			return host_expr
 		}
 	}
 	return _parse_primary_fallback(p, tok)
 }
 
 @(private = "file", cold, require_results)
-_parse_primary_fallback :: #force_no_inline proc(p: ^Parser, tok: lexer.Token) -> ast.Expr {
+_invoke_host_primary_expr_hook_ctx :: #force_no_inline proc "contextless" (
+	p: ^Parser,
+	tok: lexer.Token,
+) -> (
+	ast.Expr,
+	bool,
+) {
+	host_lt_offset := lexer.token_span(tok).start
+	end_off: u32
+	payload: rawptr
+	ok: bool
+	{
+		context = runtime.default_context()
+		end_off, payload, ok = p.opts.host_primary_expr_hook(
+			p.opts.host_primary_expr_user_data,
+			host_lt_offset,
+		)
+	}
+	if ok && end_off > host_lt_offset {
+		max_host_end := p.base_offset + u32(len(p.lex.bytes))
+		clamped_end := min(end_off, max_host_end)
+		local_end := clamped_end - p.base_offset
+		lexer.seek_offset(&p.lex, local_end)
+		p.lex.trivia.previous_token = {}
+		p.prev_token_end = clamped_end
+		p.cur_tok = lex_next_token(p)
+		return alloc_node(
+			p,
+			ast.Host_Expr{
+				span    = sp.from_bounds(host_lt_offset, clamped_end),
+				payload = payload,
+			},
+			.Host_Expr,
+		), true
+	}
+	return nil, false
+}
+
+@(private = "file", cold, require_results)
+_parse_primary_fallback :: #force_no_inline proc "contextless" (p: ^Parser, tok: lexer.Token) -> ast.Expr {
 	if tok.kind == .Host_Stop {
 		// Preserve cur_tok at Host_Stop so embedded host scanners (Svelte/Vue/JSX) resume cleanly.
 		tok_span := lexer.token_span(tok)
@@ -1877,7 +1899,7 @@ _parse_primary_fallback :: #force_no_inline proc(p: ^Parser, tok: lexer.Token) -
 }
 
 @(require_results)
-parse_primary_expression :: proc(p: ^Parser) -> ast.Expr {
+parse_primary_expression :: proc "contextless" (p: ^Parser) -> ast.Expr {
 	tok := p.cur_tok
 	start := tok.start
 
@@ -1966,7 +1988,7 @@ parse_primary_expression :: proc(p: ^Parser) -> ast.Expr {
 }
 
 @(require_results)
-parse_identifier_name_parts :: #force_inline proc(
+parse_identifier_name_parts :: #force_inline proc "contextless" (
 	p: ^Parser,
 ) -> (
 	span: sp.Span,
@@ -1984,13 +2006,13 @@ parse_identifier_name_parts :: #force_inline proc(
 }
 
 @(require_results)
-parse_identifier_name :: #force_inline proc(p: ^Parser) -> ^ast.Ident_Name {
+parse_identifier_name :: #force_inline proc "contextless" (p: ^Parser) -> ^ast.Ident_Name {
 	span, flags, name := parse_identifier_name_parts(p)
 	return alloc_ident_name(p, span, flags, name)
 }
 
 @(require_results)
-parse_identifier_reference :: #force_inline proc(p: ^Parser) -> ^ast.Ident_Ref {
+parse_identifier_reference :: #force_inline proc "contextless" (p: ^Parser) -> ^ast.Ident_Ref {
 	tok := p.cur_tok
 	span := lexer.token_span(tok)
 	name := cur_ident_str(p)
@@ -2003,7 +2025,7 @@ parse_identifier_reference :: #force_inline proc(p: ^Parser) -> ^ast.Ident_Ref {
 }
 
 @(require_results)
-parse_private_identifier :: proc(p: ^Parser) -> ^ast.Private_Ident {
+parse_private_identifier :: proc "contextless" (p: ^Parser) -> ^ast.Private_Ident {
 	tok := p.cur_tok
 	span := lexer.token_span(tok)
 	name := cur_ident_str(p)
@@ -2016,7 +2038,7 @@ parse_private_identifier :: proc(p: ^Parser) -> ^ast.Private_Ident {
 }
 
 @(require_results)
-parse_numeric_literal :: proc(p: ^Parser) -> ^ast.Numeric_Literal #no_bounds_check {
+parse_numeric_literal :: proc "contextless" (p: ^Parser) -> ^ast.Numeric_Literal #no_bounds_check {
 	tok := p.cur_tok
 	span := lexer.token_span(tok)
 	raw := cur_src(p)
@@ -2042,7 +2064,7 @@ parse_numeric_literal :: proc(p: ^Parser) -> ^ast.Numeric_Literal #no_bounds_che
 }
 
 @(private = "file", require_results)
-_parse_numeric_literal_slow :: #force_no_inline proc(
+_parse_numeric_literal_slow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	tok: lexer.Token,
 	span: sp.Span,
@@ -2060,7 +2082,7 @@ _parse_numeric_literal_slow :: #force_no_inline proc(
 	#partial switch tok.kind {
 	case .Binary:
 		base = .Binary
-		val, _ = lexer.parse_int(raw, .Binary, has_sep)
+		val, _ = lex_parse_int(raw, .Binary, has_sep)
 	case .Octal:
 		if len(raw) >= 2 && (raw[1] == 'o' || raw[1] == 'O') {
 			base = .Octal
@@ -2068,16 +2090,16 @@ _parse_numeric_literal_slow :: #force_no_inline proc(
 			base = .Legacy_Octal
 			flags += {.Has_Leading_Zero}
 		}
-		val, _ = lexer.parse_int(raw, .Octal, has_sep)
+		val, _ = lex_parse_int(raw, .Octal, has_sep)
 	case .Hex:
 		base = .Hex
-		val, _ = lexer.parse_int(raw, .Hex, has_sep)
+		val, _ = lex_parse_int(raw, .Hex, has_sep)
 	case .Decimal:
 		base = .Decimal
 		if len(raw) > 1 && raw[0] == '0' {
 			flags += {.Has_Leading_Zero}
 		}
-		val, _ = lexer.parse_int(raw, .Decimal, has_sep)
+		val, _ = lex_parse_int(raw, .Decimal, has_sep)
 	case .Float:
 		base = .Decimal_Float
 		if len(raw) > 1 && raw[0] == '0' && raw[1] >= '0' && raw[1] <= '9' {
@@ -2086,14 +2108,14 @@ _parse_numeric_literal_slow :: #force_no_inline proc(
 		if lexer.token_has_exponent(tok) {
 			flags += {.Has_Exponent}
 		}
-		val, _ = lexer.parse_float(raw, has_sep, p.alloc)
+		val, _ = lex_parse_float(raw, has_sep, p.alloc)
 	case .Pos_Exp, .Neg_Exp:
 		base = .Decimal_Float
 		flags += {.Has_Exponent}
 		if len(raw) > 1 && raw[0] == '0' && raw[1] >= '0' && raw[1] <= '9' {
 			flags += {.Has_Leading_Zero}
 		}
-		val, _ = lexer.parse_float(raw, has_sep, p.alloc)
+		val, _ = lex_parse_float(raw, has_sep, p.alloc)
 	}
 
 	bump_any(p)
@@ -2101,7 +2123,7 @@ _parse_numeric_literal_slow :: #force_no_inline proc(
 }
 
 @(require_results)
-parse_bigint_literal :: proc(p: ^Parser) -> ^ast.BigInt_Literal {
+parse_bigint_literal :: proc "contextless" (p: ^Parser) -> ^ast.BigInt_Literal {
 	tok := p.cur_tok
 	span := lexer.token_span(tok)
 	raw := cur_src(p)
@@ -2121,7 +2143,7 @@ parse_bigint_literal :: proc(p: ^Parser) -> ^ast.BigInt_Literal {
 		base = .Hex
 	}
 
-	val, _ := lexer.parse_bigint_canonical(raw, tok.kind, p.alloc)
+	val, _ := lex_parse_bigint_canonical(raw, tok.kind, p.alloc)
 	bump_any(p)
 	return alloc_node(
 		p,
@@ -2137,7 +2159,7 @@ parse_bigint_literal :: proc(p: ^Parser) -> ^ast.BigInt_Literal {
 }
 
 @(require_results)
-parse_string_literal :: proc(p: ^Parser) -> ^ast.String_Literal {
+parse_string_literal :: proc "contextless" (p: ^Parser) -> ^ast.String_Literal {
 	tok := p.cur_tok
 	span := lexer.token_span(tok)
 	raw := cur_src(p)
@@ -2174,7 +2196,7 @@ parse_string_literal :: proc(p: ^Parser) -> ^ast.String_Literal {
 }
 
 @(require_results)
-parse_regexp_literal :: #force_no_inline proc(p: ^Parser) -> ^ast.RegExp_Literal {
+parse_regexp_literal :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.RegExp_Literal {
 	diag_before := len(p.bag.items) if p.bag != nil else 0
 	pattern, flags := read_regex(p)
 
@@ -2205,17 +2227,7 @@ parse_regexp_literal :: #force_no_inline proc(p: ^Parser) -> ^ast.RegExp_Literal
 	if !p.opts.skip_regex_validation &&
 		!(.Has_Invalid_Flags in lit_flags) &&
 		!(.Has_Invalid_Pattern in lit_flags) {
-		#assert(size_of(ast.RegExp_Flags) == size_of(regex.Flags))
-		if !regex.validate_pattern(
-			p.a,
-			pattern,
-			transmute(regex.Flags)flags,
-			regex.Parse_Options{
-				pattern_base_offset = span.start + 1,
-				source_id           = p.sf.id if p.sf != nil else sp.SOURCE_ID_NONE,
-			},
-			p.bag,
-		) {
+		if !_validate_regex_pattern_ctx(p, pattern, flags, span.start + 1) {
 			lit_flags += {.Has_Invalid_Pattern}
 		}
 	}
@@ -2235,8 +2247,29 @@ parse_regexp_literal :: #force_no_inline proc(p: ^Parser) -> ^ast.RegExp_Literal
 	)
 }
 
+@(private = "file", cold, require_results)
+_validate_regex_pattern_ctx :: #force_no_inline proc "contextless" (
+	p: ^Parser,
+	pattern: string,
+	flags: ast.RegExp_Flags,
+	pattern_base_offset: u32,
+) -> bool {
+	#assert(size_of(ast.RegExp_Flags) == size_of(regex.Flags))
+	context = runtime.default_context()
+	return regex.validate_pattern(
+		p.a,
+		pattern,
+		transmute(regex.Flags)flags,
+		regex.Parse_Options{
+			pattern_base_offset = pattern_base_offset,
+			source_id           = p.sf.id if p.sf != nil else sp.SOURCE_ID_NONE,
+		},
+		p.bag,
+	)
+}
+
 @(require_results)
-parse_template_literal :: #force_no_inline proc(p: ^Parser, tagged: bool) -> ^ast.Template_Literal {
+parse_template_literal :: #force_no_inline proc "contextless" (p: ^Parser, tagged: bool) -> ^ast.Template_Literal {
 	start := cur_start(p)
 
 	if at(p, .No_Sub_Template) {
@@ -2334,7 +2367,7 @@ parse_template_literal :: #force_no_inline proc(p: ^Parser, tagged: bool) -> ^as
 }
 
 @(require_results)
-parse_array_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Array_Expr {
+parse_array_expression :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Array_Expr {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if !enter_depth(p) {
@@ -2377,7 +2410,7 @@ parse_array_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Array_Expr {
 				comma_span := lexer.token_span(p.cur_tok)
 				bump_any(p)
 				if at(p, .R_Brack) {
-					p.state.trailing_commas[start] = comma_span
+					state_set_trailing_comma(&p.state, start, comma_span)
 					break
 				}
 				continue
@@ -2415,7 +2448,7 @@ parse_array_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Array_Expr {
 
 // Parse zero or more Stage 3 JS decorators (`@ident`, `@a.b`, `@a.b(args)`, `@(expr)`).
 @(require_results)
-parse_decorators :: #force_no_inline proc(p: ^Parser) -> []^ast.Decorator {
+parse_decorators :: #force_no_inline proc "contextless" (p: ^Parser) -> []^ast.Decorator {
 	if !at(p, .At) {
 		return nil
 	}
@@ -2489,7 +2522,7 @@ parse_decorators :: #force_no_inline proc(p: ^Parser) -> []^ast.Decorator {
 
 // Parse dynamic `import(specifier, options?)`, `import.source(...)`, or `import.defer(...)`.
 @(require_results)
-parse_import_expression :: proc(p: ^Parser, start: u32, phase: ast.Import_Phase) -> ast.Expr {
+parse_import_expression :: proc "contextless" (p: ^Parser, start: u32, phase: ast.Import_Phase) -> ast.Expr {
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Paren)
 
@@ -2594,7 +2627,7 @@ _is_cover_await_ident_delimiter :: #force_inline proc "contextless" (k: lexer.To
 }
 
 @(private = "file", require_results)
-_is_yield_expression :: proc(p: ^Parser) -> bool {
+_is_yield_expression :: proc "contextless" (p: ^Parser) -> bool {
 	if !at(p, .Yield) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
@@ -2620,7 +2653,7 @@ _is_yield_terminator :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 }
 
 @(private = "file", require_results)
-_parse_await_expression :: #force_no_inline proc(p: ^Parser, start: u32) -> (ast.Expr, bool) {
+_parse_await_expression :: #force_no_inline proc "contextless" (p: ^Parser, start: u32) -> (ast.Expr, bool) {
 	if !enter_depth(p) {
 		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0), true
 	}
@@ -2710,7 +2743,7 @@ _parse_await_expression :: #force_no_inline proc(p: ^Parser, start: u32) -> (ast
 }
 
 @(private = "file", require_results)
-_parse_v8_intrinsic :: #force_no_inline proc(p: ^Parser, start: u32) -> ast.Expr {
+_parse_v8_intrinsic :: #force_no_inline proc "contextless" (p: ^Parser, start: u32) -> ast.Expr {
 	bump_any(p) // consume `%`
 	name := parse_identifier_name(p)
 	args := parse_call_arguments(p)
@@ -2726,7 +2759,7 @@ _parse_v8_intrinsic :: #force_no_inline proc(p: ^Parser, start: u32) -> ast.Expr
 }
 
 @(private = "file", require_results)
-_parse_yield_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Yield_Expr {
+_parse_yield_expression :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Yield_Expr {
 	start := cur_start(p)
 	yield_span := lexer.token_span(p.cur_tok)
 	if !ctx_has_yield(p.ctx) {
@@ -2763,7 +2796,7 @@ _parse_yield_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Yield_Expr 
 }
 
 @(private = "file", require_results)
-_parse_new_or_new_target :: #force_no_inline proc(p: ^Parser, start: u32, pure: bool) -> ast.Expr {
+_parse_new_or_new_target :: #force_no_inline proc "contextless" (p: ^Parser, start: u32, pure: bool) -> ast.Expr {
 	bump_any(p) // consume `new`
 
 	if eat(p, .Dot) {
@@ -2847,7 +2880,7 @@ _parse_new_or_new_target :: #force_no_inline proc(p: ^Parser, start: u32, pure: 
 
 // Parse the MemberExpression / NewExpression callee of `new` (stops before `(`, disallows `?.`).
 @(private = "file", require_results)
-_parse_new_callee :: proc(p: ^Parser) -> (callee: ast.Expr, has_unparen_import: bool) {
+_parse_new_callee :: proc "contextless" (p: ^Parser) -> (callee: ast.Expr, has_unparen_import: bool) {
 	if !enter_depth(p) {
 		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0), false
 	}
@@ -3010,7 +3043,7 @@ _parse_new_callee :: proc(p: ^Parser) -> (callee: ast.Expr, has_unparen_import: 
 }
 
 @(private = "file", require_results)
-_finish_optional_chain :: proc(p: ^Parser, expr: ast.Expr, in_optional: bool) -> ast.Expr {
+_finish_optional_chain :: proc "contextless" (p: ^Parser, expr: ast.Expr, in_optional: bool) -> ast.Expr {
 	if !in_optional {
 		return expr
 	}
@@ -3040,7 +3073,7 @@ _finish_optional_chain :: proc(p: ^Parser, expr: ast.Expr, in_optional: bool) ->
 }
 
 @(private = "file", require_results)
-_parse_import_meta_or_expr :: #force_no_inline proc(p: ^Parser, start: u32) -> ast.Expr {
+_parse_import_meta_or_expr :: #force_no_inline proc "contextless" (p: ^Parser, start: u32) -> ast.Expr {
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // consume `import`
 
@@ -3105,7 +3138,7 @@ _parse_import_meta_or_expr :: #force_no_inline proc(p: ^Parser, start: u32) -> a
 }
 
 @(private = "file")
-_make_template_element_into :: #force_inline proc(
+_make_template_element_into :: #force_inline proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Template_Element,
 	tok: lexer.Token,
@@ -3129,7 +3162,7 @@ _make_template_element_into :: #force_inline proc(
 }
 
 @(private = "file", cold)
-_make_template_element_escaped :: #force_no_inline proc(
+_make_template_element_escaped :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Template_Element,
 	tok: lexer.Token,
@@ -3138,8 +3171,8 @@ _make_template_element_escaped :: #force_no_inline proc(
 	tagged: bool,
 ) {
 	flags := flags_in + {.Has_Escapes}
-	raw_str, _, _ := lexer.token_template_raw(&p.lex, tok, p.alloc)
-	cooked := lexer.token_template_cooked(&p.lex, tok)
+	raw_str, _, _ := lex_template_raw(p, tok)
+	cooked := lex_template_cooked(p, tok)
 	if !cooked.valid {
 		flags += {.Cooked_Invalid}
 		if !tagged {
@@ -3166,7 +3199,7 @@ _make_template_element_escaped :: #force_no_inline proc(
 }
 
 @(private = "file")
-_validate_decorator_expr :: proc(p: ^Parser, expr: ast.Expr) {
+_validate_decorator_expr :: proc "contextless" (p: ^Parser, expr: ast.Expr) {
 	#partial switch e in expr {
 	case ^ast.Ident_Ref:
 		return

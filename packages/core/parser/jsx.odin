@@ -20,7 +20,7 @@ _Jsx_Closing_Kind :: enum u8 {
 
 // Parse a JSX element or fragment starting at `<`.
 @(require_results)
-parse_jsx_expression :: proc(p: ^Parser) -> ast.Expr {
+parse_jsx_expression :: proc "contextless" (p: ^Parser) -> ast.Expr {
 	start := cur_start(p)
 	bump_any(p) // consume `<`
 	return parse_jsx_expression_after_l_angle(p, start)
@@ -28,7 +28,7 @@ parse_jsx_expression :: proc(p: ^Parser) -> ast.Expr {
 
 // Parse a JSX element or fragment after `<` has been consumed.
 @(require_results)
-parse_jsx_expression_after_l_angle :: proc(p: ^Parser, start: u32) -> ast.Expr {
+parse_jsx_expression_after_l_angle :: proc "contextless" (p: ^Parser, start: u32) -> ast.Expr {
 	k := cur_kind(p)
 	expr: ast.Expr
 	if k == .R_Angle {
@@ -48,7 +48,7 @@ parse_jsx_expression_after_l_angle :: proc(p: ^Parser, start: u32) -> ast.Expr {
 // In `.jsx`, JSX is a PrimaryExpression so member/call/subscript suffixes (`<C />.props`) parse.
 // In `.tsx`, JSX ends at its closing tag (`<C />.props` is a syntax error, matching TS & Oxc).
 @(require_results)
-parse_jsx_operand :: proc(p: ^Parser) -> ast.Expr {
+parse_jsx_operand :: proc "contextless" (p: ^Parser) -> ast.Expr {
 	if is_ts(p) {
 		return parse_jsx_expression(p)
 	}
@@ -65,7 +65,7 @@ parse_jsx_operand :: proc(p: ^Parser) -> ast.Expr {
 // Report a fatal error when a top-level JSX element/fragment is immediately followed by `<`
 // (unwrapped adjacent JSX elements, e.g. `<div /><span />` or `<div /> < 5`).
 @(private = "file")
-_check_adjacent_jsx_elements :: #force_inline proc(p: ^Parser) {
+_check_adjacent_jsx_elements :: #force_inline proc "contextless" (p: ^Parser) {
 	if at(p, .L_Angle) && !has_fatal_error(p) {
 		_ = _fail_or_error(
 			p,
@@ -89,7 +89,7 @@ _check_adjacent_jsx_elements :: #force_inline proc(p: ^Parser) {
 // / `<T extends U>` generic arrows; only checkpoints on rare `<const ...>`.
 // Returns `(expr, is_arrow)`.
 @(require_results)
-parse_jsx_expression_or_generic_arrow_function :: proc(
+parse_jsx_expression_or_generic_arrow_function :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	has_nse: bool,
@@ -178,7 +178,7 @@ parse_jsx_expression_or_generic_arrow_function :: proc(
 // Decide after `<Name` (cursor on token after `Name`) whether a TSX `<` begins a generic arrow
 // function's type parameters rather than a JSX element. Moves past `extends` when checking it.
 @(require_results)
-is_generic_arrow_after_jsx_name :: #force_inline proc(p: ^Parser) -> bool {
+is_generic_arrow_after_jsx_name :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 	#partial switch cur_kind(p) {
 	case .Comma, .Eq:
 		return true
@@ -199,7 +199,7 @@ is_generic_arrow_after_jsx_name :: #force_inline proc(p: ^Parser) -> bool {
 
 // Parse `<> children </>` after `<` has been consumed (cursor at `>`).
 @(require_results)
-parse_jsx_fragment :: proc(
+parse_jsx_fragment :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	in_jsx_child: bool,
@@ -256,7 +256,7 @@ parse_jsx_fragment :: proc(
 
 // Parse `<Name ... />` or `<Name ...>children</Name>` after `<` has been consumed.
 @(require_results)
-parse_jsx_element :: proc(
+parse_jsx_element :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	in_jsx_child: bool,
@@ -266,7 +266,7 @@ parse_jsx_element :: proc(
 }
 
 @(private = "file", cold, require_results)
-_jsx_element_depth_limit :: #force_no_inline proc(
+_jsx_element_depth_limit :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	name: ast.Jsx_Element_Name,
@@ -296,7 +296,7 @@ _jsx_element_name_eq_fast :: #force_inline proc "contextless" (
 }
 
 @(private = "file", cold)
-_verify_jsx_closing_tag_slow :: #force_no_inline proc(
+_verify_jsx_closing_tag_slow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	open_name: ast.Jsx_Element_Name,
 	close_name: ast.Jsx_Element_Name,
@@ -317,7 +317,7 @@ _verify_jsx_closing_tag_slow :: #force_no_inline proc(
 }
 
 @(private = "file", cold)
-_handle_jsx_non_element_close :: #force_no_inline proc(
+_handle_jsx_non_element_close :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	el: ^ast.Jsx_Element,
 	close_kind: _Jsx_Closing_Kind,
@@ -339,7 +339,7 @@ _handle_jsx_non_element_close :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_jsx_element_rest :: proc(
+_parse_jsx_element_rest :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	name: ast.Jsx_Element_Name,
@@ -390,7 +390,7 @@ _parse_jsx_element_rest :: proc(
 }
 
 @(private = "file")
-_parse_jsx_opening_element_into :: #force_inline proc(
+_parse_jsx_opening_element_into :: #force_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	name: ast.Jsx_Element_Name,
@@ -452,7 +452,7 @@ _parse_jsx_opening_element_into :: #force_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_try_parse_jsx_type_arguments :: #force_no_inline proc(p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
+_try_parse_jsx_type_arguments :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
 	cp := checkpoint(p)
 	args := parse_ts_type_arguments(p)
 	failed := args == nil || has_fatal_error(p)
@@ -469,19 +469,19 @@ _try_parse_jsx_type_arguments :: #force_no_inline proc(p: ^Parser) -> ^ast.Ts_Ty
 // --- JSX Element Names ---
 
 @(private = "file", cold, require_results)
-_parse_jsx_element_name_unexpected :: #force_no_inline proc(p: ^Parser) -> ast.Jsx_Element_Name {
+_parse_jsx_element_name_unexpected :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Jsx_Element_Name {
 	tok_span := lexer.token_span(p.cur_tok)
 	unexpected(p)
 	return ast.Jsx_Identifier{span = sp.empty_at(tok_span.start), name = ""}
 }
 
 @(private = "file", cold, require_results)
-_alloc_jsx_this_expr :: #force_no_inline proc(p: ^Parser, span: sp.Span) -> ^ast.This_Expr {
+_alloc_jsx_this_expr :: #force_no_inline proc "contextless" (p: ^Parser, span: sp.Span) -> ^ast.This_Expr {
 	return alloc_node(p, ast.This_Expr{span = span}, .This_Expr)
 }
 
 @(private = "file", cold, require_results)
-_parse_jsx_element_name_compound :: #force_no_inline proc(
+_parse_jsx_element_name_compound :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	name: string,
@@ -505,7 +505,7 @@ _parse_jsx_element_name_compound :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_jsx_element_name :: proc(p: ^Parser) -> ast.Jsx_Element_Name {
+_parse_jsx_element_name :: proc "contextless" (p: ^Parser) -> ast.Jsx_Element_Name {
 	k := cur_kind(p)
 	if intrinsics.unlikely(!lexer.kind_is_identifier_name(k)) {
 		return _parse_jsx_element_name_unexpected(p)
@@ -516,7 +516,7 @@ _parse_jsx_element_name :: proc(p: ^Parser) -> ast.Jsx_Element_Name {
 }
 
 @(private = "file", require_results)
-_parse_jsx_element_name_rest :: #force_inline proc(
+_parse_jsx_element_name_rest :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	name: string,
@@ -543,7 +543,7 @@ _parse_jsx_element_name_rest :: #force_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_jsx_member_expression :: proc(
+_parse_jsx_member_expression :: proc "contextless" (
 	p: ^Parser,
 	object_span: sp.Span,
 	object_name: string,
@@ -623,7 +623,7 @@ _parse_jsx_member_expression :: proc(
 // --- JSX Children & Closing Tag ---
 
 @(private = "file", require_results)
-_parse_jsx_children_and_closing_into :: proc(
+_parse_jsx_children_and_closing_into :: proc "contextless" (
 	p: ^Parser,
 	in_jsx_child: bool,
 	closing_out: ^ast.Jsx_Closing_Element,
@@ -794,7 +794,7 @@ _parse_jsx_children_and_closing_into :: proc(
 
 // Single no-inline multi-child loop owning the only Small_Buf(ast.Jsx_Child, 8) stack frame.
 @(private = "file", require_results)
-_parse_jsx_children_multi_into :: #force_no_inline proc(
+_parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	first: ^ast.Jsx_Child,
 	has_pending_l_angle: bool,
@@ -916,7 +916,7 @@ _parse_jsx_children_multi_into :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_jsx_closing_into :: proc(
+_parse_jsx_closing_into :: proc "contextless" (
 	p: ^Parser,
 	open_angle_start: u32,
 	in_jsx_child: bool,
@@ -961,7 +961,7 @@ _parse_jsx_closing_into :: proc(
 }
 
 @(private = "file", cold, require_results)
-_parse_jsx_closing_ident_slow_into :: #force_no_inline proc(
+_parse_jsx_closing_ident_slow_into :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	open_angle_start: u32,
 	in_jsx_child: bool,
@@ -987,7 +987,7 @@ _parse_jsx_closing_ident_slow_into :: #force_no_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_parse_jsx_closing_non_ident_into :: #force_no_inline proc(
+_parse_jsx_closing_non_ident_into :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	open_angle_start: u32,
 	in_jsx_child: bool,
@@ -1028,7 +1028,7 @@ _parse_jsx_closing_non_ident_into :: #force_no_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_parse_jsx_empty_expression_container :: #force_no_inline proc(
+_parse_jsx_empty_expression_container :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	in_jsx_child: bool,
@@ -1056,7 +1056,7 @@ _parse_jsx_empty_expression_container :: #force_no_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_parse_jsx_comma_expression_error :: #force_no_inline proc(
+_parse_jsx_comma_expression_error :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	expr_start: u32,
 	first: ast.Expr,
@@ -1073,7 +1073,7 @@ _parse_jsx_comma_expression_error :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_jsx_expression_container_fields :: proc(
+_parse_jsx_expression_container_fields :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	$IN_JSX_CHILD: bool,
@@ -1113,7 +1113,7 @@ _parse_jsx_expression_container_fields :: proc(
 }
 
 @(private = "file", require_results)
-_parse_jsx_spread_child :: proc(p: ^Parser, start: u32) -> ^ast.Jsx_Spread_Child {
+_parse_jsx_spread_child :: proc "contextless" (p: ^Parser, start: u32) -> ^ast.Jsx_Spread_Child {
 	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	expr := parse_expr(p)
 	ctx_restore(p, prev_ctx)
@@ -1131,7 +1131,7 @@ _parse_jsx_spread_child :: proc(p: ^Parser, start: u32) -> ^ast.Jsx_Spread_Child
 // --- JSX Attributes ---
 
 @(private = "file", require_results)
-_parse_jsx_attributes :: #force_no_inline proc(p: ^Parser) -> []ast.Jsx_Attribute_Item {
+_parse_jsx_attributes :: #force_no_inline proc "contextless" (p: ^Parser) -> []ast.Jsx_Attribute_Item {
 	// Fast path for 1-attribute elements (`className="x"`, `onClick={fn}`, `disabled`):
 	// parses directly into registers with ZERO Small_Buf on this frame; writes straight into
 	// a 1-element arena slice when `>` / `/` immediately follows. Multi-attribute elements
@@ -1254,7 +1254,7 @@ _parse_jsx_attributes :: #force_no_inline proc(p: ^Parser) -> []ast.Jsx_Attribut
 }
 
 @(private = "file", cold, require_results)
-_parse_jsx_attributes_slow_first_value :: #force_no_inline proc(
+_parse_jsx_attributes_slow_first_value :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	ident_span: sp.Span,
@@ -1276,7 +1276,7 @@ _parse_jsx_attributes_slow_first_value :: #force_no_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_parse_jsx_attributes_slow_first_namespaced :: #force_no_inline proc(
+_parse_jsx_attributes_slow_first_namespaced :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	ident_span: sp.Span,
@@ -1320,7 +1320,7 @@ _parse_jsx_attributes_slow_first_namespaced :: #force_no_inline proc(
 // stack frame, with plain-ident attributes (`="str"`, `={expr}`, boolean) inlined and all rare
 // paths (namespaced, spread `{...props}`, `=<El/>`, errors) outlined to cold helpers.
 @(private = "file", require_results)
-_parse_jsx_attributes_multi :: #force_no_inline proc(
+_parse_jsx_attributes_multi :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	first: ^ast.Jsx_Attribute_Item,
 ) -> []ast.Jsx_Attribute_Item {
@@ -1422,7 +1422,7 @@ _parse_jsx_attributes_multi :: #force_no_inline proc(
 }
 
 @(private = "file", cold)
-_parse_jsx_attr_slow_value_push :: #force_no_inline proc(
+_parse_jsx_attr_slow_value_push :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	attrs: ^Small_Buf(ast.Jsx_Attribute_Item, 4),
 	start: u32,
@@ -1448,7 +1448,7 @@ _parse_jsx_attr_slow_value_push :: #force_no_inline proc(
 }
 
 @(private = "file", cold)
-_parse_jsx_attr_namespaced_push :: #force_no_inline proc(
+_parse_jsx_attr_namespaced_push :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	attrs: ^Small_Buf(ast.Jsx_Attribute_Item, 4),
 	start: u32,
@@ -1493,7 +1493,7 @@ _parse_jsx_attr_namespaced_push :: #force_no_inline proc(
 }
 
 @(private = "file", cold)
-_parse_jsx_attr_non_ident_push :: #force_no_inline proc(
+_parse_jsx_attr_non_ident_push :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	attrs: ^Small_Buf(ast.Jsx_Attribute_Item, 4),
 ) {
@@ -1524,7 +1524,7 @@ _parse_jsx_attr_non_ident_push :: #force_no_inline proc(
 }
 
 @(private = "file", cold)
-_parse_jsx_attribute_error_into :: #force_no_inline proc(p: ^Parser, out: ^ast.Jsx_Attribute_Item) {
+_parse_jsx_attribute_error_into :: #force_no_inline proc "contextless" (p: ^Parser, out: ^ast.Jsx_Attribute_Item) {
 	start := cur_start(p)
 	tok_span := lexer.token_span(p.cur_tok)
 	unexpected(p)
@@ -1553,7 +1553,7 @@ _parse_jsx_attribute_error_into :: #force_no_inline proc(p: ^Parser, out: ^ast.J
 }
 
 @(private = "file", cold, require_results)
-_parse_jsx_spread_attribute :: #force_no_inline proc(p: ^Parser) -> ^ast.Jsx_Spread_Attribute {
+_parse_jsx_spread_attribute :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Jsx_Spread_Attribute {
 	start := cur_start(p)
 	bump_any(p) // consume `{`
 	_ = expect(p, .Dot3)
@@ -1576,7 +1576,7 @@ _parse_jsx_spread_attribute :: #force_no_inline proc(p: ^Parser) -> ^ast.Jsx_Spr
 }
 
 @(private = "file", cold)
-_parse_jsx_attribute_value_slow_into :: #force_no_inline proc(p: ^Parser, out: ^ast.Jsx_Attribute_Item) {
+_parse_jsx_attribute_value_slow_into :: #force_no_inline proc "contextless" (p: ^Parser, out: ^ast.Jsx_Attribute_Item) {
 	if cur_kind(p) == .L_Angle {
 		expr := parse_jsx_expression(p)
 		#partial switch e in expr {
@@ -1607,7 +1607,7 @@ _parse_jsx_attribute_value_slow_into :: #force_no_inline proc(p: ^Parser, out: ^
 }
 
 @(private = "file", cold)
-_parse_jsx_attribute_value_into :: #force_no_inline proc(p: ^Parser, out: ^ast.Jsx_Attribute_Item) {
+_parse_jsx_attribute_value_into :: #force_no_inline proc "contextless" (p: ^Parser, out: ^ast.Jsx_Attribute_Item) {
 	#partial switch cur_kind(p) {
 	case .Str:
 		tok := p.cur_tok
@@ -1642,7 +1642,7 @@ _parse_jsx_attribute_value_into :: #force_no_inline proc(p: ^Parser, out: ^ast.J
 // --- JSX Identifiers ---
 
 @(private = "file", cold)
-_emit_jsx_escaped_ident_error :: #force_no_inline proc(p: ^Parser, span: sp.Span, name: string) {
+_emit_jsx_escaped_ident_error :: #force_no_inline proc "contextless" (p: ^Parser, span: sp.Span, name: string) {
 	_ = error_at(
 		p,
 		diag.DIAG_P_JSX_ESCAPED_IDENT,
@@ -1653,7 +1653,7 @@ _emit_jsx_escaped_ident_error :: #force_no_inline proc(p: ^Parser, span: sp.Span
 }
 
 @(private = "file", require_results)
-_parse_jsx_identifier :: proc(p: ^Parser) -> (ident: ast.Jsx_Identifier, contains_dash: bool) {
+_parse_jsx_identifier :: proc "contextless" (p: ^Parser) -> (ident: ast.Jsx_Identifier, contains_dash: bool) {
 	if !lexer.kind_is_identifier_name(cur_kind(p)) {
 		tok_span := lexer.token_span(p.cur_tok)
 		unexpected(p)
@@ -1664,7 +1664,7 @@ _parse_jsx_identifier :: proc(p: ^Parser) -> (ident: ast.Jsx_Identifier, contain
 }
 
 @(private = "file", require_results)
-_bump_jsx_identifier_ident_name :: #force_inline proc(
+_bump_jsx_identifier_ident_name :: #force_inline proc "contextless" (
 	p: ^Parser,
 ) -> (
 	span: sp.Span,
@@ -1735,7 +1735,7 @@ _jsx_member_expr_eq :: proc "contextless" (
 }
 
 @(private = "file", cold)
-_emit_jsx_tag_mismatch :: proc(
+_emit_jsx_tag_mismatch :: proc "contextless" (
 	p: ^Parser,
 	opening_span: sp.Span,
 	closing_span: sp.Span,

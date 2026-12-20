@@ -31,7 +31,7 @@ last_diag_idx :: #force_inline proc "contextless" (p: ^Parser) -> u32 {
 }
 
 // Upgrade an Unambiguous top-level parse to ES Module semantics (enabling top-level await).
-mark_top_level_module_syntax :: proc(p: ^Parser) {
+mark_top_level_module_syntax :: proc "contextless" (p: ^Parser) {
 	if p.sf != nil && (p.sf.desc.module_kind == .Script || p.sf.desc.module_kind == .CommonJS) {
 		return
 	}
@@ -44,7 +44,7 @@ mark_top_level_module_syntax :: proc(p: ^Parser) {
 // --- Public (package-private) Track 3 Statement Entry Points ---
 
 @(require_results)
-parse_program_body :: proc(p: ^Parser) -> ([]^ast.Directive, []ast.Stmt) {
+parse_program_body :: proc "contextless" (p: ^Parser) -> ([]^ast.Directive, []ast.Stmt) {
 	return parse_directives_and_statements(p, true)
 }
 
@@ -57,7 +57,7 @@ _STMT_LIST_STOP_LUT := [256]bool{
 }
 
 @(require_results)
-parse_directives_and_statements :: proc(
+parse_directives_and_statements :: proc "contextless" (
 	p: ^Parser,
 	is_top_level: bool,
 ) -> (
@@ -104,7 +104,7 @@ parse_directives_and_statements :: proc(
 }
 
 @(private = "file", require_results)
-_parse_leading_directives :: #force_no_inline proc(
+_parse_leading_directives :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	is_top_level: bool,
 ) -> (
@@ -150,7 +150,7 @@ _parse_leading_directives :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_func_body_statements_multi :: #force_no_inline proc(
+_parse_func_body_statements_multi :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	first_stmt: ast.Stmt,
 	first_before_start: u32,
@@ -194,7 +194,7 @@ _parse_func_body_statements_multi :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_statements_loop :: #force_no_inline proc(
+_parse_statements_loop :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	is_top_level: bool,
 	check_ts_stmts: bool,
@@ -248,7 +248,7 @@ _parse_statements_loop :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_unambiguous_program_body :: #force_no_inline proc(
+_parse_unambiguous_program_body :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 ) -> (
 	[]^ast.Directive,
@@ -304,7 +304,7 @@ _parse_unambiguous_program_body :: #force_no_inline proc(
 				if have_cp {
 					stmt_cp.has_await_identifier = p.state.encountered_await_identifier
 					if stmt_cp.has_await_identifier || len(p.state.statement_checkpoints) > 0 {
-						_, _ = append(&p.state.statement_checkpoints, stmt_cp)
+						push_statement_checkpoint(p, stmt_cp)
 					}
 				}
 				small_buf_push(&stmts, ast.Stmt(expr_stmt), p.a)
@@ -316,7 +316,7 @@ _parse_unambiguous_program_body :: #force_no_inline proc(
 			if have_cp {
 				stmt_cp.has_await_identifier = p.state.encountered_await_identifier
 				if stmt_cp.has_await_identifier || len(p.state.statement_checkpoints) > 0 {
-					_, _ = append(&p.state.statement_checkpoints, stmt_cp)
+					push_statement_checkpoint(p, stmt_cp)
 					defer_ambient = true
 				}
 			}
@@ -344,12 +344,12 @@ _parse_unambiguous_program_body :: #force_no_inline proc(
 }
 
 @(require_results)
-parse_statement_list_item :: #force_inline proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
+parse_statement_list_item :: #force_inline proc "contextless" (p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 	return parse_statement(p, stmt_ctx)
 }
 
 @(private = "file", require_results)
-_parse_const_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
+_parse_const_statement :: #force_no_inline proc "contextless" (p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 	start := cur_start(p)
 	kw_tok := p.cur_tok
 	escaped := lexer.token_is_escaped(kw_tok)
@@ -381,7 +381,7 @@ _parse_const_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_
 }
 
 @(private = "file", require_results)
-_parse_async_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
+_parse_async_statement :: #force_no_inline proc "contextless" (p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 	if !lexer.token_is_escaped(p.cur_tok) {
 		next := peek_token(p)
 		if next.kind == .Function && !lexer.token_is_on_new_line(next) {
@@ -392,7 +392,7 @@ _parse_async_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_
 }
 
 @(private = "file", require_results)
-_parse_class_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
+_parse_class_statement :: #force_no_inline proc "contextless" (p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 	start := cur_start(p)
 	if intrinsics.unlikely(stmt_ctx_is_single_statement(stmt_ctx)) {
 		_ = error_at(
@@ -407,7 +407,7 @@ _parse_class_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_
 }
 
 @(private = "file", require_results)
-_parse_decorated_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
+_parse_decorated_statement :: #force_no_inline proc "contextless" (p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 	start := cur_start(p)
 	decorators := parse_decorators(p)
 	if at(p, .Export) {
@@ -448,7 +448,7 @@ _parse_decorated_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statem
 }
 
 @(private = "file", require_results)
-_parse_import_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
+_parse_import_statement :: #force_no_inline proc "contextless" (p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 	next := peek_token(p)
 	if next.kind == .Dot || next.kind == .L_Paren {
 		return _parse_expression_or_labeled_statement(p, stmt_ctx)
@@ -465,7 +465,7 @@ _parse_import_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement
 }
 
 @(private = "file", require_results)
-_parse_export_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
+_parse_export_statement :: #force_no_inline proc "contextless" (p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 	if stmt_ctx != .Program && !(is_ts(p) && (ctx_has_ambient(p.ctx) || p.state.in_ts_namespace_body)) {
 		_ = error_at(
 			p,
@@ -478,7 +478,7 @@ _parse_export_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement
 }
 
 @(private = "file", require_results)
-_parse_ts_keyword_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
+_parse_ts_keyword_statement :: #force_no_inline proc "contextless" (p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 	if !is_ts(p) {
 		return _parse_expression_or_labeled_statement(p, stmt_ctx)
 	}
@@ -614,7 +614,7 @@ _STMT_DISPATCH_LUT := [256]_Stmt_Dispatch{
 }
 
 @(require_results)
-parse_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt #no_bounds_check {
+parse_statement :: #force_no_inline proc "contextless" (p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt #no_bounds_check {
 	d := _STMT_DISPATCH_LUT[u8(cur_kind(p))]
 	if d == .Expr_Or_Labeled {
 		return _parse_expression_or_labeled_statement(p, stmt_ctx)
@@ -690,7 +690,7 @@ parse_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_Context
 }
 
 @(require_results)
-parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt #no_bounds_check {
+parse_block_statement :: proc "contextless" (p: ^Parser) -> ^ast.Block_Stmt #no_bounds_check {
 	if !enter_depth(p) {
 		return alloc_node(p, ast.Block_Stmt{span = sp.empty_at(p.prev_token_end)}, .Block_Stmt)
 	}
@@ -739,7 +739,7 @@ parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt #no_bounds_check {
 }
 
 @(private = "file", require_results)
-_finish_block_statement_multi :: #force_no_inline proc(
+_finish_block_statement_multi :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -796,7 +796,7 @@ _finish_block_statement_multi :: #force_no_inline proc(
 // --- Internal Statement Parsers ---
 
 @(private = "file", cold, require_results)
-_finish_labeled_statement :: #force_no_inline proc(
+_finish_labeled_statement :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	ident: ^ast.Ident_Ref,
@@ -821,7 +821,7 @@ _finish_labeled_statement :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_expression_or_labeled_statement :: #force_no_inline proc(
+_parse_expression_or_labeled_statement :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	stmt_ctx: Statement_Context,
 ) -> ast.Stmt {
@@ -851,7 +851,7 @@ _parse_expression_or_labeled_statement :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_function_declaration_stmt :: #force_no_inline proc(
+_parse_function_declaration_stmt :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	stmt_ctx: Statement_Context,
 	is_async: bool,
@@ -888,7 +888,7 @@ _parse_function_declaration_stmt :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_if_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+_parse_if_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Stmt {
 	if !enter_depth(p) {
 		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
 	}
@@ -932,7 +932,7 @@ _parse_if_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 }
 
 @(private = "file", require_results)
-_parse_do_while_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+_parse_do_while_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Stmt {
 	if !enter_depth(p) {
 		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
 	}
@@ -968,7 +968,7 @@ _parse_do_while_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 }
 
 @(private = "file", require_results)
-_parse_while_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+_parse_while_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Stmt {
 	if !enter_depth(p) {
 		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
 	}
@@ -1000,7 +1000,7 @@ _parse_while_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 }
 
 @(private = "file", require_results)
-_parse_for_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+_parse_for_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Stmt {
 	if !enter_depth(p) {
 		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
 	}
@@ -1269,7 +1269,7 @@ _parse_for_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 }
 
 @(private = "file", require_results)
-_finish_for_c_style :: proc(
+_finish_for_c_style :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -1314,17 +1314,17 @@ _finish_for_c_style :: proc(
 }
 
 @(private = "file", require_results)
-_is_for_using_declaration :: proc(p: ^Parser) -> bool {
+_is_for_using_declaration :: proc "contextless" (p: ^Parser) -> bool {
 	if !at(p, .Using) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
 	lex_cp := lex_checkpoint(p)
-	t1 := lexer.next_token(&p.lex)
+	t1 := lex_next_token(p)
 	ok := false
 	if !lexer.token_is_on_new_line(t1) &&
 		(is_binding_identifier(p, t1.kind) || t1.kind == .L_Curly) {
 		if t1.kind == .Of {
-			t2 := lexer.next_token(&p.lex)
+			t2 := lex_next_token(p)
 			// `for (using of of xs)` and `for (using of = 1;;)` are `using` decls;
 			// `for (using of xs)` is an identifier `using` in a `for..of` loop.
 			ok = t2.kind == .Of || t2.kind == .Eq
@@ -1332,12 +1332,12 @@ _is_for_using_declaration :: proc(p: ^Parser) -> bool {
 			ok = true
 		}
 	}
-	lexer.rewind(&p.lex, lex_cp)
+	lex_rewind(p, lex_cp)
 	return ok
 }
 
 @(private = "file")
-_validate_for_c_style_decl :: proc(p: ^Parser, decl: ^ast.Variable_Declaration) {
+_validate_for_c_style_decl :: proc "contextless" (p: ^Parser, decl: ^ast.Variable_Declaration) {
 	if decl == nil {
 		return
 	}
@@ -1364,7 +1364,7 @@ _validate_for_c_style_decl :: proc(p: ^Parser, decl: ^ast.Variable_Declaration) 
 }
 
 @(private = "file", require_results)
-_is_parenthesized_destructuring_expr :: proc(
+_is_parenthesized_destructuring_expr :: proc "contextless" (
 	p: ^Parser,
 	expr: ast.Expr,
 	started_with_paren: bool,
@@ -1394,7 +1394,7 @@ _is_parenthesized_destructuring_expr :: proc(
 }
 
 @(private = "file", require_results)
-_for_expr_to_assign_target :: proc(
+_for_expr_to_assign_target :: proc "contextless" (
 	p: ^Parser,
 	expr: ast.Expr,
 	started_with_paren: bool,
@@ -1417,7 +1417,7 @@ _for_expr_to_assign_target :: proc(
 }
 
 @(private = "file", require_results)
-_parse_continue_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Continue_Stmt {
+_parse_continue_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Continue_Stmt {
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Continue`
@@ -1437,7 +1437,7 @@ _parse_continue_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Continue_
 }
 
 @(private = "file", require_results)
-_parse_break_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Break_Stmt {
+_parse_break_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Break_Stmt {
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Break`
@@ -1457,7 +1457,7 @@ _parse_break_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Break_Stmt {
 }
 
 @(private = "file", require_results)
-_parse_return_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Return_Stmt {
+_parse_return_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Return_Stmt {
 	start := cur_start(p)
 	kw_span := lexer.token_span(p.cur_tok)
 	reject_escaped_keyword(p, p.cur_tok)
@@ -1489,7 +1489,7 @@ _parse_return_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Return_Stmt
 }
 
 @(private = "file", require_results)
-_parse_throw_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Throw_Stmt {
+_parse_throw_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Throw_Stmt {
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Throw`
@@ -1519,7 +1519,7 @@ _parse_throw_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Throw_Stmt {
 }
 
 @(private = "file", require_results)
-_parse_with_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+_parse_with_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Stmt {
 	if !enter_depth(p) {
 		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
 	}
@@ -1547,7 +1547,7 @@ _parse_with_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 }
 
 @(private = "file", require_results)
-_parse_switch_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+_parse_switch_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Stmt {
 	if !enter_depth(p) {
 		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
 	}
@@ -1683,7 +1683,7 @@ _parse_switch_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 }
 
 @(private = "file", require_results)
-_parse_try_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+_parse_try_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Stmt {
 	if !enter_depth(p) {
 		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
 	}
@@ -1764,7 +1764,7 @@ _parse_try_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 }
 
 @(private = "file", require_results)
-_parse_debugger_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Debugger_Stmt {
+_parse_debugger_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Debugger_Stmt {
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Debugger`
@@ -1775,7 +1775,7 @@ _parse_debugger_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Debugger_
 }
 
 @(private = "file", require_results)
-_parse_label_identifier :: proc(p: ^Parser) -> ^ast.Label_Ident {
+_parse_label_identifier :: proc "contextless" (p: ^Parser) -> ^ast.Label_Ident {
 	if is_identifier_reference(p, cur_kind(p)) {
 		if cur_kind(p) == .Await && !ctx_has_await(p.ctx) {
 			p.state.encountered_await_identifier = true
@@ -1826,7 +1826,7 @@ _enclose_stmt_slice :: proc "contextless" (base: sp.Span, stmts: []ast.Stmt) -> 
 // Guarantee forward progress in statement loops (prevents infinite loops on malformed input).
 // Returns true iff the enclosing statement loop should terminate immediately.
 @(require_results)
-check_no_progress :: #force_inline proc(
+check_no_progress :: #force_inline proc "contextless" (
 	p: ^Parser,
 	before_start: u32,
 	before_kind: lexer.Token_Kind,
@@ -1841,7 +1841,7 @@ check_no_progress :: #force_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_handle_no_progress_slow :: #force_no_inline proc(
+_handle_no_progress_slow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	before_start: u32,
 	stop_at_r_curly: bool,
@@ -1890,7 +1890,7 @@ _handle_no_progress_slow :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_check_no_progress_slow :: #force_no_inline proc(
+_check_no_progress_slow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	before_start: u32,
 	before_kind: lexer.Token_Kind,

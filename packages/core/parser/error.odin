@@ -2,13 +2,15 @@
 #+private
 package parser
 
+import "base:runtime"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
 import sp "mimir:span"
 
 // Push a diagnostic to p.bag, populating source_id and Host_Span_Adjusted flag, and return its index.
-error_push :: proc(p: ^Parser, d: diag.Diagnostic) -> u32 {
+@(cold)
+error_push :: #force_no_inline proc "contextless" (p: ^Parser, d: diag.Diagnostic) -> u32 {
 	out := d
 	if sp.source_id_is_none(out.source_id) || out.source_id == 0 {
 		out.source_id = p.sf.id if p.sf != nil else sp.SOURCE_ID_NONE
@@ -19,13 +21,15 @@ error_push :: proc(p: ^Parser, d: diag.Diagnostic) -> u32 {
 	if p.bag == nil {
 		return 0
 	}
+	context = runtime.default_context()
 	idx := u32(len(p.bag.items))
 	diag.bag_push(p.bag, out)
 	return idx
 }
 
 // Construct and push a parser Error diagnostic at span with structured AI-agent-first fields.
-error_at :: proc(
+@(cold)
+error_at :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	code: diag.Diag_Code,
 	span: sp.Span,
@@ -46,7 +50,8 @@ error_at :: proc(
 }
 
 // Emit d immediately in Script/CommonJS mode, defer under Unambiguous mode, or ignore in Module mode.
-error_on_script :: proc(p: ^Parser, d: diag.Diagnostic) {
+@(cold)
+error_on_script :: #force_no_inline proc "contextless" (p: ^Parser, d: diag.Diagnostic) {
 	if p.sf == nil {
 		_ = error_push(p, d)
 		return
@@ -61,6 +66,7 @@ error_on_script :: proc(p: ^Parser, d: diag.Diagnostic) {
 		if p.base_offset != 0 {
 			deferred.flags += {.Host_Span_Adjusted}
 		}
+		context = runtime.default_context()
 		_, _ = append(&p.state.deferred_script_errors, deferred)
 	case .Module:
 		// Valid in ES Module goal.
@@ -69,7 +75,8 @@ error_on_script :: proc(p: ^Parser, d: diag.Diagnostic) {
 
 // Emit d immediately in Module mode (or when module syntax was seen), defer under Unambiguous mode,
 // or ignore in Script/CommonJS mode.
-error_on_module :: proc(p: ^Parser, d: diag.Diagnostic) {
+@(cold)
+error_on_module :: #force_no_inline proc "contextless" (p: ^Parser, d: diag.Diagnostic) {
 	if p.sf == nil {
 		return
 	}
@@ -85,6 +92,7 @@ error_on_module :: proc(p: ^Parser, d: diag.Diagnostic) {
 			if p.base_offset != 0 {
 				deferred.flags += {.Host_Span_Adjusted}
 			}
+			context = runtime.default_context()
 			_, _ = append(&p.state.deferred_module_errors, deferred)
 		}
 	case .Script, .CommonJS:
@@ -93,7 +101,8 @@ error_on_module :: proc(p: ^Parser, d: diag.Diagnostic) {
 }
 
 // Record a fatal error (idempotent). In Fail_Fast mode, advances lexer to EOF for clean unwinding.
-set_fatal_error :: proc(p: ^Parser, d: diag.Diagnostic) {
+@(cold)
+set_fatal_error :: #force_no_inline proc "contextless" (p: ^Parser, d: diag.Diagnostic) {
 	if p.fatal_error_set {
 		return
 	}
@@ -142,7 +151,8 @@ has_fatal_error :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 }
 
 // Report an unexpected current token (detecting git merge conflict markers first).
-unexpected :: proc(p: ^Parser) {
+@(cold)
+unexpected :: #force_no_inline proc "contextless" (p: ^Parser) {
 	if _check_merge_conflict_marker(p) {
 		return
 	}
@@ -161,8 +171,8 @@ unexpected :: proc(p: ^Parser) {
 }
 
 // Advance to the next statement boundary in Sync_Statements mode; returns false if recovery is exhausted or EOF.
-@(require_results)
-sync_statement :: proc(p: ^Parser) -> bool {
+@(cold, require_results)
+sync_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
 	if p.opts.recovery_mode != .Sync_Statements || p.fatal_error_set {
 		return false
 	}
@@ -195,8 +205,8 @@ sync_statement :: proc(p: ^Parser) -> bool {
 }
 
 // Allocate an Invalid_Expr recovery placeholder (or reuse shared sentinel during Fail_Fast unwind).
-@(require_results)
-make_invalid_expr :: proc(p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Expr {
+@(cold, require_results)
+make_invalid_expr :: #force_no_inline proc "contextless" (p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Expr {
 	if p.fatal_error_set && p.opts.recovery_mode == .Fail_Fast {
 		if p.shared_invalid_expr == nil {
 			p.shared_invalid_expr = alloc_node(p, ast.Invalid_Expr{
@@ -213,8 +223,8 @@ make_invalid_expr :: proc(p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Expr 
 }
 
 // Allocate an Invalid_Stmt recovery placeholder (or reuse shared sentinel during Fail_Fast unwind).
-@(require_results)
-make_invalid_stmt :: proc(p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Stmt {
+@(cold, require_results)
+make_invalid_stmt :: #force_no_inline proc "contextless" (p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Stmt {
 	if p.fatal_error_set && p.opts.recovery_mode == .Fail_Fast {
 		if p.shared_invalid_stmt == nil {
 			p.shared_invalid_stmt = alloc_node(p, ast.Invalid_Stmt{
@@ -231,8 +241,8 @@ make_invalid_stmt :: proc(p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Stmt 
 }
 
 // Allocate an Invalid_Binding recovery placeholder (or reuse shared sentinel during Fail_Fast unwind).
-@(require_results)
-make_invalid_binding :: proc(p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Binding_Pattern {
+@(cold, require_results)
+make_invalid_binding :: #force_no_inline proc "contextless" (p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Binding_Pattern {
 	if p.fatal_error_set && p.opts.recovery_mode == .Fail_Fast {
 		if p.shared_invalid_binding == nil {
 			p.shared_invalid_binding = alloc_node(p, ast.Invalid_Binding{
@@ -249,8 +259,8 @@ make_invalid_binding :: proc(p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Bi
 }
 
 // Allocate an Invalid_Ts_Type recovery placeholder (or reuse shared sentinel during Fail_Fast unwind).
-@(require_results)
-make_invalid_ts_type :: proc(p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Ts_Type {
+@(cold, require_results)
+make_invalid_ts_type :: #force_no_inline proc "contextless" (p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Ts_Type {
 	if p.fatal_error_set && p.opts.recovery_mode == .Fail_Fast {
 		if p.shared_invalid_ts_type == nil {
 			p.shared_invalid_ts_type = alloc_node(p, ast.Invalid_Ts_Type{
@@ -267,11 +277,21 @@ make_invalid_ts_type :: proc(p: ^Parser, span: sp.Span, diag_idx: u32) -> ast.Ts
 }
 
 // Flush unconsumed cover initialized names and goal-dependent deferred diagnostics at end of parse.
-check_unfinished_errors :: proc(p: ^Parser) {
+check_unfinished_errors :: proc "contextless" (p: ^Parser) {
 	if p.fatal_error_set && p.opts.recovery_mode == .Fail_Fast {
 		return
 	}
+	if len(p.state.cover_initialized_name) == 0 &&
+	   len(p.state.deferred_script_errors) == 0 &&
+	   len(p.state.deferred_module_errors) == 0 &&
+	   len(lexer.lexer_deferred_module_errors(&p.lex)) == 0 {
+		return
+	}
+	_check_unfinished_errors_slow(p)
+}
 
+@(private = "file", cold)
+_check_unfinished_errors_slow :: #force_no_inline proc "contextless" (p: ^Parser) {
 	for _, entry in p.state.cover_initialized_name {
 		_ = error_at(
 			p,
@@ -292,8 +312,12 @@ check_unfinished_errors :: proc(p: ^Parser) {
 		for d in p.state.deferred_module_errors {
 			_ = error_push(p, d)
 		}
-		for d in lexer.lexer_deferred_module_errors(&p.lex) {
-			diag.bag_push(p.bag, d)
+		deferred := lexer.lexer_deferred_module_errors(&p.lex)
+		if len(deferred) > 0 {
+			context = runtime.default_context()
+			for d in deferred {
+				diag.bag_push(p.bag, d)
+			}
 		}
 	}
 }
@@ -313,7 +337,7 @@ _clamp_span :: proc "contextless" (p: ^Parser, s: sp.Span) -> sp.Span {
 }
 
 @(private = "file", require_results)
-_check_merge_conflict_marker :: proc(p: ^Parser) -> bool {
+_check_merge_conflict_marker :: proc "contextless" (p: ^Parser) -> bool {
 	if p.cur_tok.start < p.base_offset {
 		return false
 	}

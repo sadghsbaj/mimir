@@ -18,16 +18,23 @@ Type_Arg_Failure :: enum u8 {
 	Expression = 2,
 }
 
-Type_Arg_Failure_Key :: struct {
+// Packed 8-byte open-addressing slot for `Type_Argument_Lookahead.failed` (`rule == .None` marks empty).
+@(private = "file")
+_Failed_Slot :: struct {
 	offset: u32,
 	ctx:    Context,
+	rule:   Type_Arg_Failure,
+	_pad:   u8,
 }
 
 // Lazy 4-layer anti-quadratic lookahead cache for nested `<...>` disambiguation (allocated in p.a only on deep chains).
+// Uses arena-backed open-addressing tables (`0` = empty sentinel) so every insert/lookup is 100% contextless.
 Type_Argument_Lookahead :: struct {
 	scanned_until: u32,
-	unclosed:      map[u32]struct{},
-	failed:        map[Type_Arg_Failure_Key]Type_Arg_Failure,
+	unclosed:      []u32, // stores `offset + 1`; `0` = empty
+	unclosed_len:  int,
+	failed:        []_Failed_Slot, // `rule == .None` = empty
+	failed_len:    int,
 }
 
 @(private = "file")
@@ -39,7 +46,22 @@ _Lookahead_Group :: struct {
 // --- Cache helpers ---
 
 @(private = "file", require_results)
-_ensure_type_arg_lookahead :: proc(p: ^Parser) -> ^Type_Argument_Lookahead {
+_hash_u32 :: #force_inline proc "contextless" (v: u32) -> u32 {
+	x := v
+	x ~= x >> 16
+	x *= 0x7FEB352D
+	x ~= x >> 15
+	return x
+}
+
+@(private = "file", require_results)
+_hash_failed_key :: #force_inline proc "contextless" (offset: u32, ctx: Context) -> u32 {
+	k := (u64(offset) << 16) | u64(transmute(u16)ctx)
+	return u32((k * 0x9E3779B97F4A7C15) >> 32)
+}
+
+@(private = "file", require_results)
+_ensure_type_arg_lookahead :: proc "contextless" (p: ^Parser) -> ^Type_Argument_Lookahead {
 	if p.state.type_argument_lookahead != nil {
 		return p.state.type_argument_lookahead
 	}
@@ -49,22 +71,107 @@ _ensure_type_arg_lookahead :: proc(p: ^Parser) -> ^Type_Argument_Lookahead {
 		return nil
 	}
 	la^ = {}
-	la.unclosed.allocator = p.alloc
-	la.failed.allocator = p.alloc
 	p.state.type_argument_lookahead = la
 	return la
+}
+
+@(private = "file", cold)
+_unclosed_grow :: #force_no_inline proc "contextless" (p: ^Parser, la: ^Type_Argument_Lookahead) #no_bounds_check {
+	new_cap := max(len(la.unclosed) * 2, 32)
+	next, err := arena.alloc_slice(p.a, u32, new_cap)
+	if err != nil {
+		handle_oom(p)
+		return
+	}
+	mask := u32(new_cap - 1)
+	for entry in la.unclosed {
+		if entry == 0 {
+			continue
+		}
+		idx := _hash_u32(entry) & mask
+		for next[idx] != 0 {
+			idx = (idx + 1) & mask
+		}
+		next[idx] = entry
+	}
+	la.unclosed = next
+}
+
+@(private = "file")
+_unclosed_insert :: #force_inline proc "contextless" (
+	p: ^Parser,
+	la: ^Type_Argument_Lookahead,
+	offset: u32,
+) #no_bounds_check {
+	encoded := offset + 1
+	if encoded == 0 {
+		return
+	}
+	if la.unclosed_len * 2 >= len(la.unclosed) {
+		_unclosed_grow(p, la)
+		if len(la.unclosed) == 0 {
+			return
+		}
+	}
+	mask := u32(len(la.unclosed) - 1)
+	idx := _hash_u32(encoded) & mask
+	for {
+		cur := la.unclosed[idx]
+		if cur == encoded {
+			return
+		}
+		if cur == 0 {
+			la.unclosed[idx] = encoded
+			la.unclosed_len += 1
+			return
+		}
+		idx = (idx + 1) & mask
+	}
 }
 
 @(require_results)
 lookahead_cannot_close :: #force_inline proc "contextless" (
 	la: ^Type_Argument_Lookahead,
 	start: u32,
-) -> bool {
-	if la == nil {
+) -> bool #no_bounds_check {
+	if la == nil || la.unclosed_len == 0 {
 		return false
 	}
-	_, exists := la.unclosed[start]
-	return exists
+	encoded := start + 1
+	mask := u32(len(la.unclosed) - 1)
+	idx := _hash_u32(encoded) & mask
+	for {
+		cur := la.unclosed[idx]
+		if cur == encoded {
+			return true
+		}
+		if cur == 0 {
+			return false
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+@(private = "file", cold)
+_failed_grow :: #force_no_inline proc "contextless" (p: ^Parser, la: ^Type_Argument_Lookahead) #no_bounds_check {
+	new_cap := max(len(la.failed) * 2, 32)
+	next, err := arena.alloc_slice(p.a, _Failed_Slot, new_cap)
+	if err != nil {
+		handle_oom(p)
+		return
+	}
+	mask := u32(new_cap - 1)
+	for slot in la.failed {
+		if slot.rule == .None {
+			continue
+		}
+		idx := _hash_failed_key(slot.offset, slot.ctx) & mask
+		for next[idx].rule != .None {
+			idx = (idx + 1) & mask
+		}
+		next[idx] = slot
+	}
+	la.failed = next
 }
 
 @(require_results)
@@ -73,24 +180,31 @@ lookahead_has_failed :: #force_inline proc "contextless" (
 	start: u32,
 	ctx: Context,
 	rule: Type_Arg_Failure,
-) -> bool {
-	if la == nil {
+) -> bool #no_bounds_check {
+	if la == nil || la.failed_len == 0 {
 		return false
 	}
-	failure, exists := la.failed[Type_Arg_Failure_Key{offset = start, ctx = ctx}]
-	if !exists {
-		return false
+	mask := u32(len(la.failed) - 1)
+	idx := _hash_failed_key(start, ctx) & mask
+	for {
+		slot := la.failed[idx]
+		if slot.rule == .None {
+			return false
+		}
+		if slot.offset == start && slot.ctx == ctx {
+			return slot.rule == .Type || slot.rule == rule
+		}
+		idx = (idx + 1) & mask
 	}
-	return failure == .Type || failure == rule
 }
 
-record_type_argument_failure :: proc(
+record_type_argument_failure :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	ctx: Context,
 	rule: Type_Arg_Failure,
 	depth: u32,
-) {
+) #no_bounds_check {
 	la := p.state.type_argument_lookahead
 	if la == nil {
 		if depth < TYPE_ARG_FAILURE_CACHE_DEPTH {
@@ -101,11 +215,30 @@ record_type_argument_failure :: proc(
 			return
 		}
 	}
-	key := Type_Arg_Failure_Key{offset = start, ctx = ctx}
-	if rule == .Type {
-		la.failed[key] = .Type
-	} else if _, exists := la.failed[key]; !exists {
-		la.failed[key] = rule
+	if la.failed_len * 2 >= len(la.failed) {
+		_failed_grow(p, la)
+		if len(la.failed) == 0 {
+			return
+		}
+	}
+	mask := u32(len(la.failed) - 1)
+	idx := _hash_failed_key(start, ctx) & mask
+	for {
+		slot := &la.failed[idx]
+		if slot.rule == .None {
+			slot.offset = start
+			slot.ctx = ctx
+			slot.rule = rule
+			la.failed_len += 1
+			return
+		}
+		if slot.offset == start && slot.ctx == ctx {
+			if rule == .Type {
+				slot.rule = .Type
+			}
+			return
+		}
+		idx = (idx + 1) & mask
 	}
 }
 
@@ -114,7 +247,7 @@ record_type_argument_failure :: proc(
 // Return false iff the opening `<` / `<<` at cur_start(p) provably cannot close before its enclosing construct ends.
 // Marks every unclosed opening `<` encountered along the scan in `unclosed` in a single O(N) pass.
 @(require_results)
-speculative_type_arguments_can_close :: proc(p: ^Parser) -> bool {
+speculative_type_arguments_can_close :: proc "contextless" (p: ^Parser) -> bool {
 	start := cur_start(p)
 	if la := p.state.type_argument_lookahead; la != nil {
 		if lookahead_cannot_close(la, start) {
@@ -147,7 +280,7 @@ speculative_type_arguments_can_close :: proc(p: ^Parser) -> bool {
 	can_close := true
 
 	for {
-		tok := lexer.next_token(&p.lex)
+		tok := lex_next_token(p)
 		scanned_until = tok.start
 		if p.bag != nil && len(p.bag.items) != diag_len {
 			can_close = true
@@ -191,12 +324,12 @@ speculative_type_arguments_can_close :: proc(p: ^Parser) -> bool {
 				can_close = true
 				break
 			}
-			_drain_angles_into_unclosed(&angles, grp.first_angle, &la.unclosed)
+			_drain_angles_into_unclosed(p, &angles, grp.first_angle, la)
 			continue
 
 		case .Semicolon:
 			first_angle := _sb_last_first_angle(&groups)
-			_drain_angles_into_unclosed(&angles, first_angle, &la.unclosed)
+			_drain_angles_into_unclosed(p, &angles, first_angle, la)
 			if _sb_len(&groups) == 0 {
 				can_close = false
 				break
@@ -228,30 +361,30 @@ speculative_type_arguments_can_close :: proc(p: ^Parser) -> bool {
 		la.scanned_until = scanned_until
 	}
 	if !can_close {
-		_drain_angles_into_unclosed(&angles, 0, &la.unclosed)
+		_drain_angles_into_unclosed(p, &angles, 0, la)
 	}
-	lexer.rewind(&p.lex, lex_cp)
+	lex_rewind(p, lex_cp)
 	return can_close
 }
 
 // --- Layer 1: Zero-alloc token pre-filter ---
 
 @(require_results)
-can_start_type_arguments_in_expression :: proc(p: ^Parser) -> bool {
+can_start_type_arguments_in_expression :: proc "contextless" (p: ^Parser) -> bool {
 	lex_cp := lex_checkpoint(p)
-	first := lexer.next_token(&p.lex).kind
+	first := lex_next_token(p).kind
 	ok := false
 	if at(p, .Shift_Left) {
 		ok = _can_start_type_parameters_after(p, first)
 	} else {
 		ok = _can_start_type_argument_after(p, first)
 	}
-	lexer.rewind(&p.lex, lex_cp)
+	lex_rewind(p, lex_cp)
 	return ok
 }
 
 @(private = "file", require_results)
-_can_start_type_argument_after :: proc(p: ^Parser, first: lexer.Token_Kind) -> bool {
+_can_start_type_argument_after :: proc "contextless" (p: ^Parser, first: lexer.Token_Kind) -> bool {
 	is_name := false
 	#partial switch first {
 	case .Ident,
@@ -278,12 +411,12 @@ _can_start_type_argument_after :: proc(p: ^Parser, first: lexer.Token_Kind) -> b
 		return !is_reserved_type_argument_start(p, first)
 	}
 
-	next := lexer.next_token(&p.lex).kind
+	next := lex_next_token(p).kind
 	for is_name && next == .Dot {
-		if !lexer.kind_is_identifier_name(lexer.next_token(&p.lex).kind) {
+		if !lexer.kind_is_identifier_name(lex_next_token(p).kind) {
 			return false
 		}
-		next = lexer.next_token(&p.lex).kind
+		next = lex_next_token(p).kind
 	}
 
 	#partial switch next {
@@ -300,17 +433,17 @@ _can_start_type_argument_after :: proc(p: ^Parser, first: lexer.Token_Kind) -> b
 	     .Is:
 		return true
 	case .Question:
-		after_q := lexer.next_token(&p.lex).kind
+		after_q := lex_next_token(p).kind
 		return after_q == .R_Angle || after_q == .Comma || after_q == .Extends
 	}
 	return false
 }
 
 @(private = "file", require_results)
-_can_start_type_parameters_after :: proc(p: ^Parser, first: lexer.Token_Kind) -> bool {
+_can_start_type_parameters_after :: proc "contextless" (p: ^Parser, first: lexer.Token_Kind) -> bool {
 	#partial switch first {
 	case .Ident:
-		next := lexer.next_token(&p.lex).kind
+		next := lex_next_token(p).kind
 		return next == .Extends || next == .Eq || next == .Comma || next == .R_Angle
 	case .R_Angle:
 		return true
@@ -321,7 +454,7 @@ _can_start_type_parameters_after :: proc(p: ^Parser, first: lexer.Token_Kind) ->
 // --- Layer 4: Follow-token check & main speculative entry point ---
 
 @(require_results)
-can_follow_type_arguments_in_expr :: proc(p: ^Parser) -> bool {
+can_follow_type_arguments_in_expr :: proc "contextless" (p: ^Parser) -> bool {
 	#partial switch cur_kind(p) {
 	case .L_Paren, .No_Sub_Template, .Template_Head:
 		return true
@@ -338,7 +471,7 @@ can_follow_type_arguments_in_expr :: proc(p: ^Parser) -> bool {
 // Speculatively parse `<T, U>` type arguments in expression position (`foo<T>(x)`, `f<T>`).
 // Returns nil and rewinds cleanly if the `<` belongs to a relational/shift expression.
 @(require_results)
-try_parse_type_arguments_in_expression :: proc(p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
+try_parse_type_arguments_in_expression :: proc "contextless" (p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
 	if !at(p, .L_Angle) && !at(p, .Shift_Left) {
 		return nil
 	}
@@ -368,7 +501,7 @@ try_parse_type_arguments_in_expression :: proc(p: ^Parser) -> ^ast.Ts_Type_Param
 }
 
 @(private = "file", require_results)
-_parse_type_arguments_in_expression_worker :: proc(
+_parse_type_arguments_in_expression_worker :: proc "contextless" (
 	p: ^Parser,
 ) -> ^ast.Ts_Type_Parameter_Instantiation {
 	cp := checkpoint(p)
@@ -433,14 +566,15 @@ _sb_last_first_angle :: #force_inline proc "contextless" (b: ^Small_Buf(_Lookahe
 }
 
 @(private = "file")
-_drain_angles_into_unclosed :: proc(
+_drain_angles_into_unclosed :: proc "contextless" (
+	p: ^Parser,
 	b: ^Small_Buf(u32, $N),
 	from_idx: int,
-	unclosed: ^map[u32]struct{},
+	la: ^Type_Argument_Lookahead,
 ) {
 	s := small_buf_slice(b)
 	for i in from_idx ..< len(s) {
-		unclosed[s[i]] = {}
+		_unclosed_insert(p, la, s[i])
 	}
 	b.len = from_idx
 }
@@ -460,7 +594,7 @@ _is_binary_operator :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 }
 
 @(private = "file", require_results)
-_is_start_of_expression :: proc(p: ^Parser) -> bool {
+_is_start_of_expression :: proc "contextless" (p: ^Parser) -> bool {
 	if _is_start_of_lhs_expression(p) {
 		return true
 	}
@@ -478,7 +612,7 @@ _is_start_of_expression :: proc(p: ^Parser) -> bool {
 }
 
 @(private = "file", require_results)
-_is_start_of_lhs_expression :: proc(p: ^Parser) -> bool {
+_is_start_of_lhs_expression :: proc "contextless" (p: ^Parser) -> bool {
 	k := cur_kind(p)
 	if lexer.kind_is_literal(k) {
 		return true

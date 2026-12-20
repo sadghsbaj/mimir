@@ -291,7 +291,7 @@ is_modifier_token_kind :: #force_inline proc "contextless" (k: lexer.Token_Kind)
 // --- Parsing ---
 
 // Parse modifiers preceding a declaration statement into `out` (`out` may be uninitialized).
-eat_modifiers_before_declaration_into :: #force_inline proc(p: ^Parser, out: ^Modifiers) {
+eat_modifiers_before_declaration_into :: #force_inline proc "contextless" (p: ^Parser, out: ^Modifiers) {
 	out.kinds = {}
 	k := cur_kind(p)
 	if is_modifier_token_kind(k) && k != .Const {
@@ -301,13 +301,13 @@ eat_modifiers_before_declaration_into :: #force_inline proc(p: ^Parser, out: ^Mo
 
 // Parse modifiers preceding a declaration statement (`declare`, `abstract`, `async`, etc.; never consumes `const`).
 @(require_results)
-eat_modifiers_before_declaration :: #force_inline proc(p: ^Parser) -> (mods: Modifiers) {
+eat_modifiers_before_declaration :: #force_inline proc "contextless" (p: ^Parser) -> (mods: Modifiers) {
 	eat_modifiers_before_declaration_into(p, &mods)
 	return
 }
 
 @(private = "file")
-_eat_modifiers_before_declaration_slow :: #force_no_inline proc(p: ^Parser, out: ^Modifiers) #no_bounds_check {
+_eat_modifiers_before_declaration_slow :: #force_no_inline proc "contextless" (p: ^Parser, out: ^Modifiers) #no_bounds_check {
 	kinds := Modifier_Kinds{}
 	for {
 		tok := p.cur_tok
@@ -343,7 +343,7 @@ _eat_modifiers_before_declaration_slow :: #force_no_inline proc(p: ^Parser, out:
 }
 
 // Parse modifiers preceding a class member, parameter, or type parameter into `out` (`out` may be uninitialized).
-parse_modifiers_into :: #force_inline proc(
+parse_modifiers_into :: #force_inline proc "contextless" (
 	p: ^Parser,
 	out: ^Modifiers,
 	permit_const_as_modifier: bool,
@@ -357,7 +357,7 @@ parse_modifiers_into :: #force_inline proc(
 
 // Parse modifiers preceding a class member, parameter, or type parameter.
 @(require_results)
-parse_modifiers :: #force_inline proc(
+parse_modifiers :: #force_inline proc "contextless" (
 	p: ^Parser,
 	permit_const_as_modifier: bool,
 	stop_on_start_of_class_static_block: bool,
@@ -369,7 +369,7 @@ parse_modifiers :: #force_inline proc(
 }
 
 @(private = "file")
-_parse_modifiers_slow :: #force_no_inline proc(
+_parse_modifiers_slow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	out: ^Modifiers,
 	permit_const_as_modifier: bool,
@@ -425,7 +425,7 @@ _parse_modifiers_slow :: #force_no_inline proc(
 
 // Consume a single contextual modifier keyword (e.g. `get`, `set`, `readonly`) if followed by a valid target.
 @(require_results)
-parse_contextual_modifier :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+parse_contextual_modifier :: #force_inline proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) -> bool {
 	if !at(p, kind) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
@@ -433,7 +433,7 @@ parse_contextual_modifier :: #force_inline proc(p: ^Parser, kind: lexer.Token_Ki
 }
 
 // Emit DIAG_T_INVALID_MODIFIER in source order for every modifier in `mods` not permitted by `allowed`.
-verify_modifiers :: #force_inline proc(
+verify_modifiers :: #force_inline proc "contextless" (
 	p: ^Parser,
 	mods: ^Modifiers,
 	allowed: Modifier_Kinds,
@@ -475,18 +475,18 @@ _MODIFIER_PEEK_LUT := [128]i8{
 }
 
 @(private = "file", cold, require_results)
-_eat_modifier_before_declaration_checkpoint :: #force_no_inline proc(
+_eat_modifier_before_declaration_checkpoint :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	mk: Modifier_Kind,
 ) -> bool {
 	lex_cp := lex_checkpoint(p)
-	next := lexer.next_token(&p.lex)
+	next := lex_next_token(p)
 	can_follow := _can_follow_modifier(next.kind)
 	if mk != .Accessor && mk != .Static {
 		can_follow = can_follow && !lexer.token_is_on_new_line(next)
 	}
 	if !can_follow {
-		lexer.rewind(&p.lex, lex_cp)
+		lex_rewind(p, lex_cp)
 		return false
 	}
 	advance_to(p, next)
@@ -494,7 +494,7 @@ _eat_modifier_before_declaration_checkpoint :: #force_no_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_try_parse_modifier_checkpoint :: #force_no_inline proc(
+_try_parse_modifier_checkpoint :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	mk: Modifier_Kind,
 	seen: Modifier_Kinds,
@@ -503,20 +503,20 @@ _try_parse_modifier_checkpoint :: #force_no_inline proc(
 	if mk == .Static {
 		after_js_accessor := !is_ts(p) && (.Accessor in seen)
 		lex_cp := lex_checkpoint(p)
-		next := lexer.next_token(&p.lex)
+		next := lex_next_token(p)
 		if (stop_on_start_of_class_static_block && next.kind == .L_Curly) ||
 			(after_js_accessor && lexer.token_is_on_new_line(next)) ||
 			!_can_follow_modifier(next.kind) {
-			lexer.rewind(&p.lex, lex_cp)
+			lex_rewind(p, lex_cp)
 			return false
 		}
 		advance_to(p, next)
 		return true
 	}
 	lex_cp := lex_checkpoint(p)
-	next := lexer.next_token(&p.lex)
+	next := lex_next_token(p)
 	if lexer.token_is_on_new_line(next) || !_can_follow_modifier(next.kind) {
-		lexer.rewind(&p.lex, lex_cp)
+		lex_rewind(p, lex_cp)
 		return false
 	}
 	advance_to(p, next)
@@ -524,7 +524,7 @@ _try_parse_modifier_checkpoint :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_eat_if_next_can_follow_modifier :: proc(p: ^Parser) -> bool #no_bounds_check {
+_eat_if_next_can_follow_modifier :: proc "contextless" (p: ^Parser) -> bool #no_bounds_check {
 	k := cur_kind(p)
 	if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
 		cls := _MODIFIER_PEEK_LUT[b]
@@ -540,22 +540,22 @@ _eat_if_next_can_follow_modifier :: proc(p: ^Parser) -> bool #no_bounds_check {
 }
 
 @(private = "file", cold, require_results)
-_eat_if_next_can_follow_modifier_checkpoint :: #force_no_inline proc(
+_eat_if_next_can_follow_modifier_checkpoint :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	k: lexer.Token_Kind,
 ) -> bool {
 	lex_cp := lex_checkpoint(p)
-	next := lexer.next_token(&p.lex)
+	next := lex_next_token(p)
 	if k == .Get || k == .Set {
 		if !_can_follow_get_or_set_keyword(next.kind) {
-			lexer.rewind(&p.lex, lex_cp)
+			lex_rewind(p, lex_cp)
 			return false
 		}
 		advance_to(p, next)
 		return true
 	}
 	if lexer.token_is_on_new_line(next) || !_can_follow_modifier(next.kind) {
-		lexer.rewind(&p.lex, lex_cp)
+		lex_rewind(p, lex_cp)
 		return false
 	}
 	advance_to(p, next)
@@ -585,7 +585,7 @@ _can_follow_get_or_set_keyword :: #force_inline proc "contextless" (k: lexer.Tok
 }
 
 @(private = "file")
-_check_modifier :: #force_inline proc(p: ^Parser, existing: Modifier_Kinds, mod: Modifier) {
+_check_modifier :: #force_inline proc "contextless" (p: ^Parser, existing: Modifier_Kinds, mod: Modifier) {
 	illegal := ILLEGAL_PRECEDING_MODIFIERS[mod.kind]
 	if intrinsics.unlikely((existing & illegal) != {}) {
 		_illegal_modifier_error_cold(p, existing, mod)
@@ -593,7 +593,7 @@ _check_modifier :: #force_inline proc(p: ^Parser, existing: Modifier_Kinds, mod:
 }
 
 @(private = "file", cold)
-_illegal_modifier_error_cold :: proc(p: ^Parser, existing: Modifier_Kinds, mod: Modifier) {
+_illegal_modifier_error_cold :: proc "contextless" (p: ^Parser, existing: Modifier_Kinds, mod: Modifier) {
 	span := modifier_span(mod)
 	if mod.kind in MODIFIER_ACCESSIBILITY_KINDS {
 		if (existing & MODIFIER_ACCESSIBILITY_KINDS) != {} {
@@ -665,7 +665,7 @@ _illegal_modifier_error_cold :: proc(p: ^Parser, existing: Modifier_Kinds, mod: 
 }
 
 @(private = "file", cold)
-_verify_modifiers_cold :: proc(
+_verify_modifiers_cold :: proc "contextless" (
 	p: ^Parser,
 	mods: ^Modifiers,
 	allowed: Modifier_Kinds,

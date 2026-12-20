@@ -2,6 +2,8 @@
 #+private
 package parser
 
+import "base:intrinsics"
+import "base:runtime"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
@@ -40,24 +42,46 @@ statement_checkpoint :: proc "contextless" (p: ^Parser, stmt_index: int) -> Stat
 	}
 }
 
+// Append a top-level statement checkpoint (cold: only runs in Unambiguous mode after top-level `await`).
+@(cold)
+push_statement_checkpoint :: #force_no_inline proc "contextless" (p: ^Parser, cp: Statement_Checkpoint) {
+	context = runtime.default_context()
+	_, _ = append(&p.state.statement_checkpoints, cp)
+}
+
 // Toggle Context.Await and invalidate script/module-sensitive lookahead caches.
-set_await_context :: proc(p: ^Parser, val: bool) {
+set_await_context :: proc "contextless" (p: ^Parser, val: bool) {
 	if val {
 		p.ctx += {.Await}
 	} else {
 		p.ctx -= {.Await}
 	}
-	clear(&p.state.not_parenthesized_arrow)
+	if intrinsics.unlikely(len(p.state.not_parenthesized_arrow) > 0) {
+		_clear_not_parenthesized_arrow_ctx(&p.state)
+	}
 	p.state.type_argument_lookahead = nil
+}
+
+@(private = "file", cold)
+_clear_not_parenthesized_arrow_ctx :: #force_no_inline proc "contextless" (s: ^Parser_State) {
+	context = runtime.default_context()
+	clear(&s.not_parenthesized_arrow)
 }
 
 // Finalize Unambiguous top-level statements after at least one statement parsed `await` as an identifier.
 // Implements the 3-way goal resolution (Module syntax found / Script errors -> retry as Module / Pure Script).
-@(cold)
-finish_top_level_statements :: proc(p: ^Parser, stmts: ^Small_Buf(ast.Stmt, $N)) {
-	if len(p.state.statement_checkpoints) == 0 {
-		return
+finish_top_level_statements :: #force_inline proc "contextless" (p: ^Parser, stmts: ^Small_Buf(ast.Stmt, $N)) {
+	if intrinsics.unlikely(len(p.state.statement_checkpoints) > 0) {
+		_finish_top_level_statements_cold(p, stmts)
 	}
+}
+
+@(private = "file", cold)
+_finish_top_level_statements_cold :: #force_no_inline proc "contextless" (
+	p: ^Parser,
+	stmts: ^Small_Buf(ast.Stmt, $N),
+) {
+	context = runtime.default_context()
 
 	first_cp := p.state.statement_checkpoints[0]
 	clear(&p.state.statement_checkpoints)
@@ -380,10 +404,10 @@ _snapshot_first_parse :: proc(
 		}
 	}
 
-	if cp.parser_cp.cover_parenthesized_len < len(p.state.cover_parenthesized) {
+	if cp.parser_cp.cover_parenthesized_len < p.state.cover_parenthesized.len {
 		snap.cover_parenthesized_tail, _ = arena.alloc_slice_clone(
 			p.a,
-			p.state.cover_parenthesized[cp.parser_cp.cover_parenthesized_len:],
+			p.state.cover_parenthesized.data[cp.parser_cp.cover_parenthesized_len:p.state.cover_parenthesized.len],
 		)
 	}
 	if cp.parser_cp.parenthesized_targets_len < len(p.state.parenthesized_targets) {
@@ -484,8 +508,8 @@ _restore_first_parse :: proc(
 	for entry in snap.trailing_commas {
 		p.state.trailing_commas[entry.key] = entry.val
 	}
-	if len(snap.cover_parenthesized_tail) > 0 {
-		_, _ = append(&p.state.cover_parenthesized, ..snap.cover_parenthesized_tail)
+	for off in snap.cover_parenthesized_tail {
+		state_add_cover_parenthesized(p, off)
 	}
 	if len(snap.parenthesized_targets_tail) > 0 {
 		_, _ = append(&p.state.parenthesized_targets, ..snap.parenthesized_targets_tail)

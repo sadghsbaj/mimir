@@ -31,7 +31,7 @@ small_buf_init :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) {
 // (e.g. Jsx_Child, Jsx_Attribute_Item) can be constructed in place without stack-copy
 // store-to-load forwarding stalls. Returns nil only on arena OOM.
 @(require_results)
-small_buf_push_slot :: #force_inline proc(b: ^Small_Buf($T, $N), a: ^arena.Arena) -> ^T #no_bounds_check {
+small_buf_push_slot :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N), a: ^arena.Arena) -> ^T #no_bounds_check {
 	n := b.len
 	if intrinsics.likely(b.overflow_ptr == nil) {
 		if intrinsics.likely(n < N) {
@@ -48,7 +48,7 @@ small_buf_push_slot :: #force_inline proc(b: ^Small_Buf($T, $N), a: ^arena.Arena
 }
 
 @(private = "file", cold, require_results)
-_small_buf_spill_slot :: #force_no_inline proc(b: ^Small_Buf($T, $N), a: ^arena.Arena) -> ^T #no_bounds_check {
+_small_buf_spill_slot :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), a: ^arena.Arena) -> ^T #no_bounds_check {
 	new_cap := max(N * 2, 8)
 	buf, err := arena.alloc_slice(a, T, new_cap)
 	if err != nil {
@@ -63,7 +63,7 @@ _small_buf_spill_slot :: #force_no_inline proc(b: ^Small_Buf($T, $N), a: ^arena.
 }
 
 @(private = "file", cold, require_results)
-_small_buf_grow_slot :: #force_no_inline proc(b: ^Small_Buf($T, $N), a: ^arena.Arena) -> ^T #no_bounds_check {
+_small_buf_grow_slot :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), a: ^arena.Arena) -> ^T #no_bounds_check {
 	new_cap := max(b.overflow_cap * 2, 16)
 	buf, err := arena.alloc_slice(a, T, new_cap)
 	if err != nil {
@@ -77,7 +77,7 @@ _small_buf_grow_slot :: #force_no_inline proc(b: ^Small_Buf($T, $N), a: ^arena.A
 	return &buf[idx]
 }
 
-small_buf_push :: #force_inline proc(b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
+small_buf_push :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
 	n := b.len
 	if intrinsics.likely(b.overflow_ptr == nil) {
 		if intrinsics.likely(n < N) {
@@ -97,7 +97,7 @@ small_buf_push :: #force_inline proc(b: ^Small_Buf($T, $N), item: T, a: ^arena.A
 }
 
 @(private = "file", cold)
-_small_buf_spill :: #force_no_inline proc(b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
+_small_buf_spill :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
 	new_cap := max(N * 2, 8)
 	buf, err := arena.alloc_slice(a, T, new_cap)
 	if err != nil {
@@ -111,7 +111,7 @@ _small_buf_spill :: #force_no_inline proc(b: ^Small_Buf($T, $N), item: T, a: ^ar
 }
 
 @(private = "file", cold)
-_small_buf_grow :: #force_no_inline proc(b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
+_small_buf_grow :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
 	new_cap := max(b.overflow_cap * 2, 16)
 	buf, err := arena.alloc_slice(a, T, new_cap)
 	if err != nil {
@@ -135,7 +135,7 @@ small_buf_truncate :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N), n
 	}
 }
 
-small_buf_append_slice :: proc(b: ^Small_Buf($T, $N), items: []T, a: ^arena.Arena) {
+small_buf_append_slice :: proc "contextless" (b: ^Small_Buf($T, $N), items: []T, a: ^arena.Arena) {
 	for item in items {
 		small_buf_push(b, item, a)
 	}
@@ -150,7 +150,7 @@ small_buf_slice :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) -> [
 }
 
 @(require_results)
-small_buf_finish :: #force_inline proc(p: ^Parser, b: ^Small_Buf($T, $N)) -> []T #no_bounds_check {
+small_buf_finish :: #force_inline proc "contextless" (p: ^Parser, b: ^Small_Buf($T, $N)) -> []T #no_bounds_check {
 	n := b.len
 	if n == 0 {
 		return nil
@@ -189,7 +189,7 @@ _oom_unwind_sink: [32]u64
 
 // Record arena exhaustion (idempotent): marks p.oom_hit and emits fatal DIAG_X_ENGINE_OOM.
 @(cold)
-handle_oom :: #force_no_inline proc(p: ^Parser) {
+handle_oom :: #force_no_inline proc "contextless" (p: ^Parser) {
 	if !p.oom_hit {
 		p.oom_hit = true
 		set_fatal_error(p, diag.Diagnostic{
@@ -203,7 +203,7 @@ handle_oom :: #force_no_inline proc(p: ^Parser) {
 }
 
 @(private = "file", cold, require_results)
-_alloc_ast_slow :: #force_no_inline proc(p: ^Parser, size: uint, align: uint) -> rawptr {
+_alloc_ast_slow :: #force_no_inline proc "contextless" (p: ^Parser, size: uint, align: uint) -> rawptr {
 	buf, err := arena.alloc_bytes_raw(p.a, size, align)
 	if err == nil && buf != nil {
 		return buf
@@ -216,7 +216,7 @@ _alloc_ast_slow :: #force_no_inline proc(p: ^Parser, size: uint, align: uint) ->
 // block from all 300+ inlined AST allocation sites. On arena exhaustion, `_alloc_ast_slow` sets
 // `p.oom_hit` and returns `&_oom_unwind_sink[0]` (a thread-local writable unwind sink that never escapes).
 @(private = "file", require_results)
-_alloc_ast_uninit :: #force_inline proc(p: ^Parser, $T: typeid) -> ^T {
+_alloc_ast_uninit :: #force_inline proc "contextless" (p: ^Parser, $T: typeid) -> ^T {
 	#assert(size_of(T) <= size_of(_oom_unwind_sink))
 	#assert(align_of(T) <= align_of(type_of(_oom_unwind_sink)))
 	when arena.ASAN_ENABLED {
@@ -244,7 +244,7 @@ _alloc_ast_uninit :: #force_inline proc(p: ^Parser, $T: typeid) -> ^T {
 
 // Allocate a 1-element uninitialized slice in `p.a` on the single-branch bump fast-path.
 @(require_results)
-alloc_uninit_slice_1 :: #force_inline proc(p: ^Parser, $T: typeid) -> []T #no_bounds_check {
+alloc_uninit_slice_1 :: #force_inline proc "contextless" (p: ^Parser, $T: typeid) -> []T #no_bounds_check {
 	ptr := _alloc_ast_uninit(p, T)
 	return ([^]T)(ptr)[:1]
 }
@@ -253,7 +253,7 @@ alloc_uninit_slice_1 :: #force_inline proc(p: ^Parser, $T: typeid) -> []T #no_bo
 // INVARIANT: Every field MUST be assigned explicitly so `arena.reset()` dirty memory or
 // uninitialized `Small_Buf` stack slots can never leak stale state.
 
-init_variable_declarator_slot :: #force_inline proc(
+init_variable_declarator_slot :: #force_inline proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Variable_Declarator,
 	span: sp.Span,
@@ -273,7 +273,7 @@ init_variable_declarator_slot :: #force_inline proc(
 	p.present_kinds += {.Variable_Declarator}
 }
 
-init_formal_parameter_slot :: #force_inline proc(
+init_formal_parameter_slot :: #force_inline proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Formal_Parameter,
 	span: sp.Span,
@@ -295,7 +295,7 @@ init_formal_parameter_slot :: #force_inline proc(
 	p.present_kinds += {.Formal_Parameter}
 }
 
-init_template_element_slot :: #force_inline proc(
+init_template_element_slot :: #force_inline proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Template_Element,
 	span: sp.Span,
@@ -311,7 +311,7 @@ init_template_element_slot :: #force_inline proc(
 	p.present_kinds += {.Template_Element}
 }
 
-init_ts_type_parameter_slot :: #force_inline proc(
+init_ts_type_parameter_slot :: #force_inline proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Ts_Type_Parameter,
 	span: sp.Span,
@@ -329,7 +329,7 @@ init_ts_type_parameter_slot :: #force_inline proc(
 	p.present_kinds += {.Ts_Type_Parameter}
 }
 
-init_binding_property_ident_slot :: #force_inline proc(
+init_binding_property_ident_slot :: #force_inline proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Binding_Property,
 	span: sp.Span,
@@ -352,7 +352,7 @@ init_binding_property_ident_slot :: #force_inline proc(
 	p.present_kinds += {.Binding_Property, .Ident_Name}
 }
 
-init_binding_property_key_slot :: #force_inline proc(
+init_binding_property_key_slot :: #force_inline proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Binding_Property,
 	span: sp.Span,
@@ -371,7 +371,7 @@ init_binding_property_key_slot :: #force_inline proc(
 	p.present_kinds += {.Binding_Property}
 }
 
-init_binding_property_from_obj_prop_slot :: #force_inline proc(
+init_binding_property_from_obj_prop_slot :: #force_inline proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Binding_Property,
 	span: sp.Span,
@@ -394,7 +394,7 @@ init_binding_property_from_obj_prop_slot :: #force_inline proc(
 // and initialize all semantic ID fields (scope_id/symbol_id/reference_id/label_id/class_id) to *_ID_NONE.
 // On arena exhaustion, triggers handle_oom(p) and writes into p.oom_sink (never escapes parse).
 @(require_results)
-alloc_node :: #force_inline proc(p: ^Parser, val: $T, $KIND: ast.Ast_Kind) -> ^T {
+alloc_node :: #force_inline proc "contextless" (p: ^Parser, val: $T, $KIND: ast.Ast_Kind) -> ^T {
 	node := _alloc_ast_uninit(p, T)
 	node^ = val
 	node.id = next_id(p)
@@ -442,7 +442,7 @@ alloc_node :: #force_inline proc(p: ^Parser, val: $T, $KIND: ast.Ast_Kind) -> ^T
 // dirty memory can never leak stale state across parses.
 
 @(require_results)
-alloc_ident_ref :: #force_inline proc(p: ^Parser, span: sp.Span, name: string) -> ^ast.Ident_Ref {
+alloc_ident_ref :: #force_inline proc "contextless" (p: ^Parser, span: sp.Span, name: string) -> ^ast.Ident_Ref {
 	node := _alloc_ast_uninit(p, ast.Ident_Ref)
 	node.span = span
 	node.id = next_id(p)
@@ -453,7 +453,7 @@ alloc_ident_ref :: #force_inline proc(p: ^Parser, span: sp.Span, name: string) -
 }
 
 @(require_results)
-alloc_binding_ident :: #force_inline proc(p: ^Parser, span: sp.Span, name: string) -> ^ast.Binding_Ident {
+alloc_binding_ident :: #force_inline proc "contextless" (p: ^Parser, span: sp.Span, name: string) -> ^ast.Binding_Ident {
 	node := _alloc_ast_uninit(p, ast.Binding_Ident)
 	node.span = span
 	node.id = next_id(p)
@@ -464,7 +464,7 @@ alloc_binding_ident :: #force_inline proc(p: ^Parser, span: sp.Span, name: strin
 }
 
 @(require_results)
-alloc_ident_name :: #force_inline proc(
+alloc_ident_name :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	flags: ast.Ident_Flags,
@@ -480,7 +480,7 @@ alloc_ident_name :: #force_inline proc(
 }
 
 @(require_results)
-alloc_numeric_literal :: #force_inline proc(
+alloc_numeric_literal :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	base: ast.Numeric_Base,
@@ -501,7 +501,7 @@ alloc_numeric_literal :: #force_inline proc(
 }
 
 @(require_results)
-alloc_string_literal :: #force_inline proc(
+alloc_string_literal :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	flags: ast.String_Lit_Flags,
@@ -520,7 +520,7 @@ alloc_string_literal :: #force_inline proc(
 }
 
 @(require_results)
-alloc_binary_expr :: #force_inline proc(
+alloc_binary_expr :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	op: syntax.Binary_Op,
@@ -538,7 +538,7 @@ alloc_binary_expr :: #force_inline proc(
 }
 
 @(require_results)
-alloc_static_member_expr :: #force_inline proc(
+alloc_static_member_expr :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	optional: bool,
@@ -562,7 +562,7 @@ alloc_static_member_expr :: #force_inline proc(
 }
 
 @(require_results)
-alloc_call_expr :: #force_inline proc(
+alloc_call_expr :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	optional: bool,
@@ -585,7 +585,7 @@ alloc_call_expr :: #force_inline proc(
 }
 
 @(require_results)
-alloc_expr_stmt :: #force_inline proc(p: ^Parser, span: sp.Span, expression: ast.Expr) -> ^ast.Expr_Stmt {
+alloc_expr_stmt :: #force_inline proc "contextless" (p: ^Parser, span: sp.Span, expression: ast.Expr) -> ^ast.Expr_Stmt {
 	node := _alloc_ast_uninit(p, ast.Expr_Stmt)
 	node.span = span
 	node.id = next_id(p)
@@ -598,7 +598,7 @@ alloc_expr_stmt :: #force_inline proc(p: ^Parser, span: sp.Span, expression: ast
 // Allocate an uninitialized Jsx_Element directly in the arena so opening/closing/children
 // can be written in place with zero 72B/40B/144B stack-to-arena copies.
 @(require_results)
-alloc_jsx_element_slot :: #force_inline proc(p: ^Parser) -> ^ast.Jsx_Element {
+alloc_jsx_element_slot :: #force_inline proc "contextless" (p: ^Parser) -> ^ast.Jsx_Element {
 	raw := _alloc_ast_uninit(p, ast.Jsx_Element)
 	raw.id = next_id(p)
 	raw._pad = {}
@@ -607,7 +607,7 @@ alloc_jsx_element_slot :: #force_inline proc(p: ^Parser) -> ^ast.Jsx_Element {
 }
 
 @(require_results)
-alloc_jsx_element :: #force_inline proc(
+alloc_jsx_element :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	has_closing: bool,
@@ -628,7 +628,7 @@ alloc_jsx_element :: #force_inline proc(
 }
 
 @(require_results)
-alloc_ts_type_reference_ident :: #force_inline proc(
+alloc_ts_type_reference_ident :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	ident_span: sp.Span,
@@ -650,7 +650,7 @@ alloc_ts_type_reference_ident :: #force_inline proc(
 }
 
 @(require_results)
-alloc_ts_type_reference_qualified :: #force_inline proc(
+alloc_ts_type_reference_qualified :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	qualified: ^ast.Ts_Qualified_Name,
@@ -668,7 +668,7 @@ alloc_ts_type_reference_qualified :: #force_inline proc(
 }
 
 @(require_results)
-alloc_object_property_ident :: #force_inline proc(
+alloc_object_property_ident :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	kind: ast.Property_Kind,
@@ -694,7 +694,7 @@ alloc_object_property_ident :: #force_inline proc(
 }
 
 @(require_results)
-alloc_object_property_key :: #force_inline proc(
+alloc_object_property_key :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	kind: ast.Property_Kind,
@@ -715,7 +715,7 @@ alloc_object_property_key :: #force_inline proc(
 }
 
 @(require_results)
-alloc_ts_property_signature_ident :: #force_inline proc(
+alloc_ts_property_signature_ident :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	optional: bool,
@@ -742,7 +742,7 @@ alloc_ts_property_signature_ident :: #force_inline proc(
 }
 
 @(require_results)
-alloc_ts_property_signature_key :: #force_inline proc(
+alloc_ts_property_signature_key :: #force_inline proc "contextless" (
 	p: ^Parser,
 	span: sp.Span,
 	computed: bool,
@@ -766,7 +766,7 @@ alloc_ts_property_signature_key :: #force_inline proc(
 
 // Clone a temporary slice/buffer into a single exact-sized slice in p.a (returns nil if empty or OOM).
 @(require_results)
-alloc_slice_from_buf :: #force_inline proc(p: ^Parser, items: []$T) -> []T {
+alloc_slice_from_buf :: #force_inline proc "contextless" (p: ^Parser, items: []$T) -> []T {
 	if len(items) == 0 {
 		return nil
 	}
@@ -815,7 +815,7 @@ span_enclosing :: proc {
 
 // Convert collected lexer Trivia_Comments into arena-allocated []ast.Comment and update Program_Flags.
 @(require_results)
-to_ast_comments :: proc(p: ^Parser) -> []ast.Comment {
+to_ast_comments :: proc "contextless" (p: ^Parser) -> []ast.Comment {
 	src_comments := lexer.lexer_comments(&p.lex)
 	if len(src_comments) == 0 {
 		return nil

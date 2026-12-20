@@ -22,13 +22,13 @@ _can_start_ts_arrow_param :: #force_inline proc "contextless" (k: lexer.Token_Ki
 
 @(private = "file")
 _clear_cover_parenthesized_if_outer :: #force_inline proc "contextless" (p: ^Parser) {
-	if p.state.cover_depth == 0 && intrinsics.unlikely(len(p.state.cover_parenthesized) > 0) {
-		clear(&p.state.cover_parenthesized)
+	if p.state.cover_depth == 0 {
+		p.state.cover_parenthesized.len = 0
 	}
 }
 
 @(private = "file", require_results)
-_finish_paren_single_expr :: #force_inline proc(
+_finish_paren_single_expr :: #force_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	paren_end: u32,
@@ -38,9 +38,9 @@ _finish_paren_single_expr :: #force_inline proc(
 	paren_span := span_enclosing(sp.from_bounds(start, max(start, paren_end)), inner_span)
 
 	if p.state.cover_depth > 0 {
-		state_add_cover_parenthesized(&p.state, inner_span.start)
-	} else if intrinsics.unlikely(len(p.state.cover_parenthesized) > 0) {
-		clear(&p.state.cover_parenthesized)
+		state_add_cover_parenthesized(p, inner_span.start)
+	} else {
+		p.state.cover_parenthesized.len = 0
 	}
 
 	if !p.opts.omit_parens {
@@ -65,7 +65,7 @@ _finish_paren_single_expr :: #force_inline proc(
 // Disambiguates single-pass into Arrow_Function_Expr (when followed by `=>` on same line)
 // or Paren_Expr / Sequence_Expr (unwrapping Paren_Expr when opts.omit_parens is true).
 @(require_results)
-parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -> ast.Expr {
+parse_cover_paren_or_arrow :: #force_no_inline proc "contextless" (p: ^Parser, pure := false) -> ast.Expr {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if !enter_depth(p) {
@@ -301,7 +301,7 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 					ctx_restore(p, prev_ctx)
 
 					if have_ts_cp && (!at(p, .R_Paren) || has_fatal_error(p)) {
-						if _, not_arrow := p.state.not_parenthesized_arrow[start]; !not_arrow {
+						if !state_is_not_parenthesized_arrow(&p.state, start) {
 							cover_scratch_truncate(&p.state.cover_elements, base)
 							p.state.cover_depth -= 1
 							_clear_cover_parenthesized_if_outer(p)
@@ -364,7 +364,7 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 		// In TypeScript, if cover parsing hit a parameter-only construct (`({x}: T)`, `(...a: T[])`, `(this: T)`),
 		// rewind and try parsing as a typed arrow function.
 		if have_ts_cp && (!at(p, .R_Paren) || has_fatal_error(p)) {
-			if _, not_arrow := p.state.not_parenthesized_arrow[start]; !not_arrow {
+			if !state_is_not_parenthesized_arrow(&p.state, start) {
 				cover_scratch_truncate(&p.state.cover_elements, base)
 				p.state.cover_depth -= 1
 				_clear_cover_parenthesized_if_outer(p)
@@ -518,7 +518,7 @@ parse_cover_paren_or_arrow :: #force_no_inline proc(p: ^Parser, pure := false) -
 // Parse CoverCallExpressionAndAsyncArrowHead after `async` has been consumed and cur_tok is `(`.
 // Returns (expr, is_arrow=true) for `async (...) => ...`, or (Call_Expr, is_arrow=false) for `async(...)`.
 @(require_results)
-parse_cover_async_call_or_arrow :: #force_no_inline proc(
+parse_cover_async_call_or_arrow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	async_span: sp.Span,
@@ -603,7 +603,7 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 	ctx_restore(p, prev_ctx)
 
 	if ts && (!at(p, .R_Paren) || has_fatal_error(p)) {
-		if _, not_arrow := p.state.not_parenthesized_arrow[start]; !not_arrow {
+		if !state_is_not_parenthesized_arrow(&p.state, start) {
 			cover_scratch_truncate(&p.state.cover_elements, base)
 			p.state.cover_depth -= 1
 			_clear_cover_parenthesized_if_outer(p)
@@ -735,7 +735,7 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc(
 
 // Convert a parsed expression into an AssignmentTarget (destructuring Array/Object or Simple_Assign_Target).
 @(require_results)
-expr_to_assign_target :: proc(p: ^Parser, expr: ast.Expr) -> ast.Assign_Target {
+expr_to_assign_target :: proc "contextless" (p: ^Parser, expr: ast.Expr) -> ast.Assign_Target {
 	if !enter_depth(p) {
 		return alloc_node(p, ast.Invalid_Expr{span = ast.expr_span(expr)}, .Invalid_Expr)
 	}
@@ -767,7 +767,7 @@ expr_to_assign_target :: proc(p: ^Parser, expr: ast.Expr) -> ast.Assign_Target {
 // Convert a parsed expression into a Simple_Assign_Target (identifier, member access, or TS cast),
 // unwrapping Paren_Expr while rejecting parenthesized destructuring or Chain_Expr.
 @(require_results)
-expr_to_simple_assign_target :: proc(p: ^Parser, expr: ast.Expr) -> ast.Simple_Assign_Target {
+expr_to_simple_assign_target :: proc "contextless" (p: ^Parser, expr: ast.Expr) -> ast.Simple_Assign_Target {
 	outer_span := ast.expr_span(expr)
 	cur := expr
 	was_paren := false
@@ -860,7 +860,7 @@ _is_valid_ts_assign_inner :: proc "contextless" (expr: ast.Expr) -> bool {
 
 // Convert a cover-grammar expression into a Binding_Pattern (used for arrow parameters).
 @(require_results)
-cover_expr_to_binding_pattern :: proc(p: ^Parser, expr: ast.Expr) -> ast.Binding_Pattern {
+cover_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, expr: ast.Expr) -> ast.Binding_Pattern {
 	if !enter_depth(p) {
 		return make_invalid_binding(p, ast.expr_span(expr), 0)
 	}
@@ -938,7 +938,7 @@ cover_expr_to_binding_pattern :: proc(p: ^Parser, expr: ast.Expr) -> ast.Binding
 
 // Convert an already-converted Assign_Target (e.g. LHS of `[a] = 1` inside arrow params) into a Binding_Pattern.
 @(require_results)
-cover_assign_target_to_binding_pattern :: proc(
+cover_assign_target_to_binding_pattern :: proc "contextless" (
 	p: ^Parser,
 	target: ast.Assign_Target,
 ) -> ast.Binding_Pattern {
@@ -1102,7 +1102,7 @@ cover_assign_target_to_binding_pattern :: proc(
 // --- File-private helpers ---
 
 @(private = "file", require_results)
-_is_cover_param_list :: proc(p: ^Parser, elems: []Cover_Element) -> bool {
+_is_cover_param_list :: proc "contextless" (p: ^Parser, elems: []Cover_Element) -> bool {
 	for elem, i in elems {
 		switch elem.kind {
 		case .Ident, .Ident_With_Init:
@@ -1145,7 +1145,7 @@ _is_cover_param_list :: proc(p: ^Parser, elems: []Cover_Element) -> bool {
 }
 
 @(private = "file", require_results)
-_parse_cover_list :: proc(p: ^Parser) -> (has_trailing_comma: bool, trailing_comma_span: sp.Span, has_spread: bool) {
+_parse_cover_list :: proc "contextless" (p: ^Parser) -> (has_trailing_comma: bool, trailing_comma_span: sp.Span, has_spread: bool) {
 	trailing_comma_span = sp.SPAN_NONE
 
 	for !at(p, .R_Paren) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
@@ -1186,7 +1186,7 @@ _parse_cover_list :: proc(p: ^Parser) -> (has_trailing_comma: bool, trailing_com
 }
 
 @(private = "file", require_results)
-_parse_cover_element :: proc(p: ^Parser) -> Cover_Element {
+_parse_cover_element :: proc "contextless" (p: ^Parser) -> Cover_Element {
 	// Zero-lookahead fast path for identifiers: consume once and dispatch on the actual next token.
 	tok := p.cur_tok
 	if tok.kind == .Ident ||
@@ -1245,7 +1245,7 @@ _parse_cover_element :: proc(p: ^Parser) -> Cover_Element {
 }
 
 @(private = "file", require_results)
-_cover_element_to_expr :: proc(p: ^Parser, elem: Cover_Element) -> ast.Expr {
+_cover_element_to_expr :: proc "contextless" (p: ^Parser, elem: Cover_Element) -> ast.Expr {
 	switch elem.kind {
 	case .Ident:
 		return alloc_ident_ref(p, elem.ident_span, elem.ident_name)
@@ -1268,7 +1268,7 @@ _cover_element_to_expr :: proc(p: ^Parser, elem: Cover_Element) -> ast.Expr {
 }
 
 @(private = "file", require_results)
-_cover_elements_to_formal_params :: proc(
+_cover_elements_to_formal_params :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	end: u32,
@@ -1408,9 +1408,8 @@ _cover_elements_to_formal_params :: proc(
 }
 
 @(private = "file", require_results)
-_array_expr_to_assign_target :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.Array_Assign_Target {
-	if comma_span, has_tc := p.state.trailing_commas[arr.span.start]; has_tc {
-		delete_key(&p.state.trailing_commas, arr.span.start)
+_array_expr_to_assign_target :: proc "contextless" (p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.Array_Assign_Target {
+	if comma_span, has_tc := state_pop_trailing_comma(&p.state, arr.span.start); has_tc {
 		_ = error_at(
 			p,
 			diag.DIAG_P_REST_TRAILING_COMMA,
@@ -1471,7 +1470,7 @@ _array_expr_to_assign_target :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.A
 }
 
 @(private = "file", require_results)
-_expr_to_array_assign_target_elem :: proc(p: ^Parser, expr: ast.Expr) -> ast.Array_Assign_Target_Elem {
+_expr_to_array_assign_target_elem :: proc "contextless" (p: ^Parser, expr: ast.Expr) -> ast.Array_Assign_Target_Elem {
 	if asgn, is_asgn := expr.(^ast.Assignment_Expr); is_asgn && asgn != nil {
 		if asgn.op != .Assign {
 			_ = error_at(
@@ -1495,7 +1494,7 @@ _expr_to_array_assign_target_elem :: proc(p: ^Parser, expr: ast.Expr) -> ast.Arr
 }
 
 @(private = "file", require_results)
-_expr_to_assign_target_maybe_default :: proc(p: ^Parser, expr: ast.Expr) -> ast.Assign_Target_Maybe_Default {
+_expr_to_assign_target_maybe_default :: proc "contextless" (p: ^Parser, expr: ast.Expr) -> ast.Assign_Target_Maybe_Default {
 	if asgn, is_asgn := expr.(^ast.Assignment_Expr); is_asgn && asgn != nil {
 		if asgn.op != .Assign {
 			_ = error_at(
@@ -1519,9 +1518,8 @@ _expr_to_assign_target_maybe_default :: proc(p: ^Parser, expr: ast.Expr) -> ast.
 }
 
 @(private = "file", require_results)
-_object_expr_to_assign_target :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^ast.Object_Assign_Target {
-	if comma_span, has_tc := p.state.trailing_commas[obj.span.start]; has_tc {
-		delete_key(&p.state.trailing_commas, obj.span.start)
+_object_expr_to_assign_target :: proc "contextless" (p: ^Parser, obj: ^ast.Object_Expr) -> ^ast.Object_Assign_Target {
+	if comma_span, has_tc := state_pop_trailing_comma(&p.state, obj.span.start); has_tc {
 		_ = error_at(
 			p,
 			diag.DIAG_P_REST_TRAILING_COMMA,
@@ -1578,8 +1576,7 @@ _object_expr_to_assign_target :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^ast
 					ident_ref = alloc_node(p, ast.Ident_Ref{span = v.span}, .Ident_Ref)
 				}
 				init: ast.Expr = nil
-				if entry, has_init := p.state.cover_initialized_name[v.span.start]; has_init {
-					delete_key(&p.state.cover_initialized_name, v.span.start)
+				if entry, has_init := state_pop_cover_initialized_name(&p.state, v.span.start); has_init {
 					init = entry.initializer
 				}
 				node := alloc_node(
@@ -1621,9 +1618,8 @@ _object_expr_to_assign_target :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^ast
 }
 
 @(private = "file", require_results)
-_array_expr_to_binding_pattern :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.Array_Pattern {
-	if comma_span, has_tc := p.state.trailing_commas[arr.span.start]; has_tc {
-		delete_key(&p.state.trailing_commas, arr.span.start)
+_array_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.Array_Pattern {
+	if comma_span, has_tc := state_pop_trailing_comma(&p.state, arr.span.start); has_tc {
 		_ = error_at(
 			p,
 			diag.DIAG_P_REST_TRAILING_COMMA,
@@ -1685,9 +1681,8 @@ _array_expr_to_binding_pattern :: proc(p: ^Parser, arr: ^ast.Array_Expr) -> ^ast
 }
 
 @(private = "file", require_results)
-_object_expr_to_binding_pattern :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^ast.Object_Pattern {
-	if comma_span, has_tc := p.state.trailing_commas[obj.span.start]; has_tc {
-		delete_key(&p.state.trailing_commas, obj.span.start)
+_object_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, obj: ^ast.Object_Expr) -> ^ast.Object_Pattern {
+	if comma_span, has_tc := state_pop_trailing_comma(&p.state, obj.span.start); has_tc {
 		_ = error_at(
 			p,
 			diag.DIAG_P_REST_TRAILING_COMMA,
@@ -1744,8 +1739,7 @@ _object_expr_to_binding_pattern :: proc(p: ^Parser, obj: ^ast.Object_Expr) -> ^a
 				bi_name := ident_ref.name if ident_ref != nil else ""
 				bi := alloc_binding_ident(p, bi_span, bi_name)
 				val: ast.Binding_Pattern = bi
-				if entry, has_init := p.state.cover_initialized_name[v.span.start]; has_init {
-					delete_key(&p.state.cover_initialized_name, v.span.start)
+				if entry, has_init := state_pop_cover_initialized_name(&p.state, v.span.start); has_init {
 					val = alloc_node(
 						p,
 						ast.Assignment_Pattern{

@@ -5,13 +5,12 @@ package parser
 import "base:intrinsics"
 import "mimir:ast"
 import "mimir:diag"
-import "mimir:ecmascript"
 import "mimir:lexer"
 import sp "mimir:span"
 
 // Return true iff current `.Let` token initiates a lexical `let` declaration in stmt_ctx (Oxc/ECMA-262 parity).
 @(require_results)
-is_let_declaration :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> bool {
+is_let_declaration :: proc "contextless" (p: ^Parser, stmt_ctx: Statement_Context) -> bool {
 	if !at(p, .Let) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
@@ -35,7 +34,7 @@ is_let_declaration :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> bool {
 
 // Return true iff current `.Using` token initiates a `using` resource-management declaration.
 @(require_results)
-is_using_declaration :: proc(p: ^Parser) -> bool {
+is_using_declaration :: proc "contextless" (p: ^Parser) -> bool {
 	if !at(p, .Using) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
@@ -48,27 +47,27 @@ is_using_declaration :: proc(p: ^Parser) -> bool {
 
 // Return true iff current `.Await` token initiates an `await using` declaration (2-token lexer-only lookahead).
 @(require_results)
-is_await_using_declaration :: proc(p: ^Parser) -> bool {
+is_await_using_declaration :: proc "contextless" (p: ^Parser) -> bool {
 	if !at(p, .Await) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
 	lex_cp := lex_checkpoint(p)
-	t1 := lexer.next_token(&p.lex)
+	t1 := lex_next_token(p)
 	ok := false
 	if t1.kind == .Using && !lexer.token_is_escaped(t1) && !lexer.token_is_on_new_line(t1) {
-		t2 := lexer.next_token(&p.lex)
+		t2 := lex_next_token(p)
 		if !lexer.token_is_on_new_line(t2) &&
 			(is_binding_identifier(p, t2.kind) || t2.kind == .L_Curly) {
 			ok = true
 		}
 	}
-	lexer.rewind(&p.lex, lex_cp)
+	lex_rewind(p, lex_cp)
 	return ok
 }
 
 // Parse a `var`/`let`/`const`/`using`/`await using` statement, enforcing single-statement restrictions and ASI.
 @(require_results)
-parse_variable_statement :: proc(
+parse_variable_statement :: proc "contextless" (
 	p: ^Parser,
 	stmt_ctx: Statement_Context,
 ) -> ^ast.Variable_Declaration {
@@ -99,7 +98,7 @@ parse_variable_statement :: proc(
 }
 
 @(private = "file", cold)
-_validate_variable_statement_cold :: #force_no_inline proc(
+_validate_variable_statement_cold :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	kind: ast.Variable_Decl_Kind,
 	stmt_ctx: Statement_Context,
@@ -162,7 +161,7 @@ _validate_variable_statement_cold :: #force_no_inline proc(
 
 // Parse a variable/lexical/using declaration list (`is_for` defers initializer checks for `for..in`/`for..of`).
 @(require_results)
-parse_variable_declaration :: proc(
+parse_variable_declaration :: proc "contextless" (
 	p: ^Parser,
 	kind: ast.Variable_Decl_Kind,
 	is_for: bool,
@@ -183,7 +182,7 @@ parse_variable_declaration :: proc(
 
 // Same as `parse_variable_declaration` after the leading keyword (`var`/`let`/`const`/`using`/`await using`) has been consumed.
 @(require_results)
-parse_variable_declaration_after_keyword :: proc(
+parse_variable_declaration_after_keyword :: proc "contextless" (
 	p: ^Parser,
 	kind: ast.Variable_Decl_Kind,
 	is_for: bool,
@@ -223,7 +222,7 @@ parse_variable_declaration_after_keyword :: proc(
 }
 
 @(private = "file")
-_parse_variable_declarator_into :: #force_inline proc(
+_parse_variable_declarator_into :: #force_inline proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Variable_Declarator,
 	kind: ast.Variable_Decl_Kind,
@@ -278,7 +277,7 @@ _parse_variable_declarator_into :: #force_inline proc(
 }
 
 @(private = "file")
-_parse_variable_declarator_slow :: #force_no_inline proc(
+_parse_variable_declarator_slow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Variable_Declarator,
 	kind: ast.Variable_Decl_Kind,
@@ -295,7 +294,7 @@ _parse_variable_declarator_slow :: #force_no_inline proc(
 				_check_lexical_let_binding(bi, p)
 			}
 		} else {
-			ecmascript.bound_names_of_pattern(binding, _check_lexical_let_binding, p)
+			_check_lexical_let_binding_pattern(p, binding)
 		}
 	}
 
@@ -345,7 +344,7 @@ _parse_variable_declarator_slow :: #force_no_inline proc(
 }
 
 @(private = "file", cold)
-_var_using_in_ambient_error :: #force_no_inline proc(p: ^Parser, start: u32) {
+_var_using_in_ambient_error :: #force_no_inline proc "contextless" (p: ^Parser, start: u32) {
 	_ = error_at(
 		p,
 		diag.DIAG_T_INVALID_AMBIENT_CONTEXT,
@@ -355,7 +354,7 @@ _var_using_in_ambient_error :: #force_no_inline proc(p: ^Parser, start: u32) {
 }
 
 @(private = "file", cold, require_results)
-_parse_var_definite_and_type :: #force_no_inline proc(
+_parse_var_definite_and_type :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	pat_span: sp.Span,
 	ambient: bool,
@@ -380,7 +379,7 @@ _parse_var_definite_and_type :: #force_no_inline proc(
 }
 
 @(private = "file", cold)
-_check_ts_var_init_errors :: #force_no_inline proc(
+_check_ts_var_init_errors :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	kind: ast.Variable_Decl_Kind,
 	definite: bool,
@@ -397,7 +396,7 @@ _check_ts_var_init_errors :: #force_no_inline proc(
 }
 
 @(private = "file", cold)
-_missing_initializer_error :: #force_no_inline proc(p: ^Parser, pat_span: sp.Span) {
+_missing_initializer_error :: #force_no_inline proc "contextless" (p: ^Parser, pat_span: sp.Span) {
 	_ = error_at(
 		p,
 		diag.DIAG_P_MISSING_INITIALIZER,
@@ -425,7 +424,7 @@ _enclose_declarator_span :: #force_no_inline proc "contextless" (
 }
 
 @(private = "file", require_results)
-_parse_remaining_variable_declarators :: #force_no_inline proc(
+_parse_remaining_variable_declarators :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	first: ^ast.Variable_Declarator,
 	kind: ast.Variable_Decl_Kind,
@@ -459,7 +458,7 @@ _parse_remaining_variable_declarators :: #force_no_inline proc(
 // Parse a declaration following `export` (`var`/`let`/`const`/`function`/`async function`/`class` and TS decls).
 // Rejects `export using` / `export await using` and duplicate decorators before & after `export`.
 @(require_results)
-parse_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> ast.Decl {
+parse_declaration :: proc "contextless" (p: ^Parser, decorators: []^ast.Decorator) -> ast.Decl {
 	start := cur_start(p)
 	if intrinsics.unlikely(len(decorators) > 0 && decorators[0] != nil && decorators[0].span.start < start) {
 		start = decorators[0].span.start
@@ -487,7 +486,7 @@ parse_declaration :: proc(p: ^Parser, decorators: []^ast.Decorator) -> ast.Decl 
 }
 
 @(private = "file", cold, require_results)
-_parse_after_export_decorators :: #force_no_inline proc(
+_parse_after_export_decorators :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	decorators: []^ast.Decorator,
 	start: u32,
@@ -516,7 +515,7 @@ _parse_after_export_decorators :: #force_no_inline proc(
 
 // Parse any JS/TS declaration given pre-parsed modifiers and decorators.
 @(require_results)
-parse_declaration_with_modifiers :: proc(
+parse_declaration_with_modifiers :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	mods: ^Modifiers,
@@ -636,7 +635,7 @@ parse_declaration_with_modifiers :: proc(
 }
 
 @(private = "file", cold)
-_decorator_only_on_class_error :: #force_no_inline proc(p: ^Parser, decorators: []^ast.Decorator) {
+_decorator_only_on_class_error :: #force_no_inline proc "contextless" (p: ^Parser, decorators: []^ast.Decorator) {
 	_ = error_at(
 		p,
 		diag.DIAG_P_INVALID_DECORATOR,
@@ -647,7 +646,7 @@ _decorator_only_on_class_error :: #force_no_inline proc(p: ^Parser, decorators: 
 }
 
 @(private = "file", cold, require_results)
-_parse_declaration_at_decorator :: #force_no_inline proc(
+_parse_declaration_at_decorator :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	mods: ^Modifiers,
 	decorators: []^ast.Decorator,
@@ -689,7 +688,7 @@ _parse_declaration_at_decorator :: #force_no_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_parse_declaration_ts_import_equals :: #force_no_inline proc(
+_parse_declaration_ts_import_equals :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	mods: ^Modifiers,
@@ -707,7 +706,7 @@ _parse_declaration_ts_import_equals :: #force_no_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_parse_declaration_using_error :: #force_no_inline proc(p: ^Parser) -> ast.Decl {
+_parse_declaration_using_error :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Decl {
 	_ = error_at(
 		p,
 		diag.DIAG_P_INVALID_USING_DECL,
@@ -718,7 +717,7 @@ _parse_declaration_using_error :: #force_no_inline proc(p: ^Parser) -> ast.Decl 
 }
 
 @(private = "file", cold, require_results)
-_parse_declaration_await_using_error :: #force_no_inline proc(p: ^Parser) -> ast.Decl {
+_parse_declaration_await_using_error :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Decl {
 	_ = error_at(
 		p,
 		diag.DIAG_P_INVALID_USING_DECL,
@@ -729,7 +728,7 @@ _parse_declaration_await_using_error :: #force_no_inline proc(p: ^Parser) -> ast
 }
 
 @(private = "file", cold, require_results)
-_declaration_unexpected_error :: #force_no_inline proc(p: ^Parser) -> ast.Decl {
+_declaration_unexpected_error :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Decl {
 	unexpected(p)
 	return alloc_node(p, ast.Variable_Declaration{
 		span = sp.empty_at(p.prev_token_end),
@@ -737,11 +736,49 @@ _declaration_unexpected_error :: #force_no_inline proc(p: ^Parser) -> ast.Decl {
 }
 
 @(private = "file")
-_check_lexical_let_binding :: proc(ident: ^ast.Binding_Ident, user_data: rawptr) {
+_check_lexical_let_binding_pattern :: proc "contextless" (p: ^Parser, pat: ast.Binding_Pattern) {
+	switch v in pat {
+	case ^ast.Binding_Ident:
+		if v != nil && v.name == "let" {
+			_check_lexical_let_binding(v, p)
+		}
+	case ^ast.Object_Pattern:
+		if v == nil {
+			return
+		}
+		for &prop in v.properties {
+			_check_lexical_let_binding_pattern(p, prop.value)
+		}
+		if v.rest != nil {
+			_check_lexical_let_binding_pattern(p, v.rest.argument)
+		}
+	case ^ast.Array_Pattern:
+		if v == nil {
+			return
+		}
+		for el in v.elements {
+			switch e in el {
+			case ^ast.Elision:
+			case ast.Binding_Pattern:
+				_check_lexical_let_binding_pattern(p, e)
+			}
+		}
+		if v.rest != nil {
+			_check_lexical_let_binding_pattern(p, v.rest.argument)
+		}
+	case ^ast.Assignment_Pattern:
+		if v != nil {
+			_check_lexical_let_binding_pattern(p, v.left)
+		}
+	case ^ast.Invalid_Binding:
+	}
+}
+
+@(private = "file", cold)
+_check_lexical_let_binding :: #force_no_inline proc "contextless" (ident: ^ast.Binding_Ident, p: ^Parser) {
 	if ident == nil || ident.name != "let" {
 		return
 	}
-	p := (^Parser)(user_data)
 	_ = error_at(
 		p,
 		diag.DIAG_P_UNEXPECTED_IDENTIFIER,

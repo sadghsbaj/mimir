@@ -310,7 +310,7 @@ _advance_gap_before :: proc "contextless" (
 }
 
 @(private = "file")
-_visit_child :: proc(w: ^_Comment_Walker, frame: ^_Frame, child: ast.Ast_Node) {
+_visit_child :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, child: ast.Ast_Node) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -358,7 +358,7 @@ _visit_child :: proc(w: ^_Comment_Walker, frame: ^_Frame, child: ast.Ast_Node) {
 }
 
 @(private = "file")
-_visit_decorator_before_stmt :: proc(
+_visit_decorator_before_stmt :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	dec: ^ast.Decorator,
@@ -393,7 +393,7 @@ _visit_decorator_before_stmt :: proc(
 }
 
 @(private = "file")
-_visit_formal_parameters :: proc(
+_visit_formal_parameters :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	params: ^ast.Formal_Parameters,
@@ -879,7 +879,7 @@ _decorators_before_stmt :: proc "contextless" (stmt: ast.Stmt) -> []^ast.Decorat
 // =============================================================================
 
 @(private = "file")
-_visit_expr :: #force_inline proc(w: ^_Comment_Walker, frame: ^_Frame, e: ast.Expr) {
+_visit_expr :: #force_inline proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, e: ast.Expr) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -889,7 +889,7 @@ _visit_expr :: #force_inline proc(w: ^_Comment_Walker, frame: ^_Frame, e: ast.Ex
 }
 
 @(private = "file")
-_visit_stmt :: proc(w: ^_Comment_Walker, frame: ^_Frame, s: ast.Stmt) {
+_visit_stmt :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, s: ast.Stmt) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -911,7 +911,7 @@ _visit_stmt :: proc(w: ^_Comment_Walker, frame: ^_Frame, s: ast.Stmt) {
 }
 
 @(private = "file")
-_visit_stmts :: proc(w: ^_Comment_Walker, frame: ^_Frame, stmts: []ast.Stmt) {
+_visit_stmts :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, stmts: []ast.Stmt) {
 	for s in stmts {
 		if frame.cursor == frame.end {
 			break
@@ -921,7 +921,7 @@ _visit_stmts :: proc(w: ^_Comment_Walker, frame: ^_Frame, stmts: []ast.Stmt) {
 }
 
 @(private = "file")
-_visit_ts_type :: #force_inline proc(w: ^_Comment_Walker, frame: ^_Frame, t: ast.Ts_Type) {
+_visit_ts_type :: #force_inline proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, t: ast.Ts_Type) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -931,7 +931,7 @@ _visit_ts_type :: #force_inline proc(w: ^_Comment_Walker, frame: ^_Frame, t: ast
 }
 
 @(private = "file")
-_visit_binding_pattern :: #force_inline proc(
+_visit_binding_pattern :: #force_inline proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	p: ast.Binding_Pattern,
@@ -945,7 +945,7 @@ _visit_binding_pattern :: #force_inline proc(
 }
 
 @(private = "file")
-_visit_assign_target :: #force_inline proc(
+_visit_assign_target :: #force_inline proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	a: ast.Assign_Target,
@@ -959,7 +959,7 @@ _visit_assign_target :: #force_inline proc(
 }
 
 @(private = "file")
-_visit_property_key :: proc(w: ^_Comment_Walker, frame: ^_Frame, k: ast.Property_Key) {
+_visit_property_key :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, k: ast.Property_Key) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -981,7 +981,7 @@ _visit_property_key :: proc(w: ^_Comment_Walker, frame: ^_Frame, k: ast.Property
 }
 
 @(private = "file")
-_visit_argument :: proc(w: ^_Comment_Walker, frame: ^_Frame, a: ast.Argument) {
+_visit_argument :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, a: ast.Argument) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -995,7 +995,7 @@ _visit_argument :: proc(w: ^_Comment_Walker, frame: ^_Frame, a: ast.Argument) {
 }
 
 @(private = "file")
-_visit_array_elem :: proc(w: ^_Comment_Walker, frame: ^_Frame, e: ast.Array_Elem) {
+_visit_array_elem :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, e: ast.Array_Elem) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1013,7 +1013,7 @@ _visit_array_elem :: proc(w: ^_Comment_Walker, frame: ^_Frame, e: ast.Array_Elem
 }
 
 @(private = "file")
-_visit_for_init :: proc(w: ^_Comment_Walker, frame: ^_Frame, init: ast.For_Init) {
+_visit_for_init :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, init: ast.For_Init) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1028,7 +1028,7 @@ _visit_for_init :: proc(w: ^_Comment_Walker, frame: ^_Frame, init: ast.For_Init)
 }
 
 @(private = "file")
-_visit_for_left :: proc(w: ^_Comment_Walker, frame: ^_Frame, left: ast.For_Left) {
+_visit_for_left :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, left: ast.For_Left) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1060,7 +1060,7 @@ _export_default_decl_kind_to_node :: proc "contextless" (
 }
 
 @(private = "file")
-_visit_arrow_body :: proc(w: ^_Comment_Walker, frame: ^_Frame, b: ast.Arrow_Function_Body) {
+_visit_arrow_body :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, b: ast.Arrow_Function_Body) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1075,7 +1075,7 @@ _visit_arrow_body :: proc(w: ^_Comment_Walker, frame: ^_Frame, b: ast.Arrow_Func
 }
 
 @(private = "file")
-_visit_array_pattern_elem :: proc(
+_visit_array_pattern_elem :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	e: ast.Array_Pattern_Elem,
@@ -1094,7 +1094,7 @@ _visit_array_pattern_elem :: proc(
 }
 
 @(private = "file")
-_visit_assign_target_maybe_default :: proc(
+_visit_assign_target_maybe_default :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	t: ast.Assign_Target_Maybe_Default,
@@ -1113,7 +1113,7 @@ _visit_assign_target_maybe_default :: proc(
 }
 
 @(private = "file")
-_visit_array_assign_target_elem :: proc(
+_visit_array_assign_target_elem :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	e: ast.Array_Assign_Target_Elem,
@@ -1136,7 +1136,7 @@ _visit_array_assign_target_elem :: proc(
 }
 
 @(private = "file")
-_visit_ts_tuple_elem :: proc(w: ^_Comment_Walker, frame: ^_Frame, e: ast.Ts_Tuple_Elem) {
+_visit_ts_tuple_elem :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, e: ast.Ts_Tuple_Elem) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1158,7 +1158,7 @@ _visit_ts_tuple_elem :: proc(w: ^_Comment_Walker, frame: ^_Frame, e: ast.Ts_Tupl
 }
 
 @(private = "file")
-_visit_object_property_kind :: proc(
+_visit_object_property_kind :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	p: ast.Object_Property_Kind,
@@ -1200,7 +1200,7 @@ _chain_elem_to_node :: proc "contextless" (c: ast.Chain_Elem) -> ast.Ast_Node {
 }
 
 @(private = "file")
-_visit_assign_target_property :: proc(
+_visit_assign_target_property :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	p: ast.Assign_Target_Property,
@@ -1221,7 +1221,7 @@ _visit_assign_target_property :: proc(
 }
 
 @(private = "file")
-_visit_class_element :: proc(w: ^_Comment_Walker, frame: ^_Frame, c: ast.Class_Element) {
+_visit_class_element :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, c: ast.Class_Element) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1250,7 +1250,7 @@ _visit_class_element :: proc(w: ^_Comment_Walker, frame: ^_Frame, c: ast.Class_E
 }
 
 @(private = "file")
-_visit_module_export_name :: proc(w: ^_Comment_Walker, frame: ^_Frame, m: ast.Module_Export_Name) {
+_visit_module_export_name :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, m: ast.Module_Export_Name) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1271,7 +1271,7 @@ _visit_module_export_name :: proc(w: ^_Comment_Walker, frame: ^_Frame, m: ast.Mo
 }
 
 @(private = "file")
-_visit_import_decl_spec :: proc(w: ^_Comment_Walker, frame: ^_Frame, s: ast.Import_Decl_Spec) {
+_visit_import_decl_spec :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, s: ast.Import_Decl_Spec) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1292,7 +1292,7 @@ _visit_import_decl_spec :: proc(w: ^_Comment_Walker, frame: ^_Frame, s: ast.Impo
 }
 
 @(private = "file")
-_visit_import_attribute_key :: proc(
+_visit_import_attribute_key :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	k: ast.Import_Attribute_Key,
@@ -1313,7 +1313,7 @@ _visit_import_attribute_key :: proc(
 }
 
 @(private = "file")
-_visit_ts_signature :: proc(w: ^_Comment_Walker, frame: ^_Frame, s: ast.Ts_Signature) {
+_visit_ts_signature :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, s: ast.Ts_Signature) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1342,7 +1342,7 @@ _visit_ts_signature :: proc(w: ^_Comment_Walker, frame: ^_Frame, s: ast.Ts_Signa
 }
 
 @(private = "file")
-_visit_ts_type_name :: proc(w: ^_Comment_Walker, frame: ^_Frame, n: ast.Ts_Type_Name) {
+_visit_ts_type_name :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, n: ast.Ts_Type_Name) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1363,7 +1363,7 @@ _visit_ts_type_name :: proc(w: ^_Comment_Walker, frame: ^_Frame, n: ast.Ts_Type_
 }
 
 @(private = "file")
-_visit_ts_type_query_expr_name :: proc(
+_visit_ts_type_query_expr_name :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	n: ast.Ts_Type_Query_Expr_Name,
@@ -1392,7 +1392,7 @@ _visit_ts_type_query_expr_name :: proc(
 }
 
 @(private = "file")
-_visit_ts_import_type_qualifier :: proc(
+_visit_ts_import_type_qualifier :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	q: ast.Ts_Import_Type_Qualifier,
@@ -1413,7 +1413,7 @@ _visit_ts_import_type_qualifier :: proc(
 }
 
 @(private = "file")
-_visit_ts_type_predicate_name :: proc(
+_visit_ts_type_predicate_name :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	n: ast.Ts_Type_Predicate_Name,
@@ -1434,7 +1434,7 @@ _visit_ts_type_predicate_name :: proc(
 }
 
 @(private = "file")
-_visit_ts_literal :: proc(w: ^_Comment_Walker, frame: ^_Frame, l: ast.Ts_Literal) {
+_visit_ts_literal :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, l: ast.Ts_Literal) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1467,7 +1467,7 @@ _visit_ts_literal :: proc(w: ^_Comment_Walker, frame: ^_Frame, l: ast.Ts_Literal
 }
 
 @(private = "file")
-_visit_ts_enum_member_name :: proc(
+_visit_ts_enum_member_name :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	n: ast.Ts_Enum_Member_Name,
@@ -1492,7 +1492,7 @@ _visit_ts_enum_member_name :: proc(
 }
 
 @(private = "file")
-_visit_ts_module_decl_name :: proc(
+_visit_ts_module_decl_name :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	n: ast.Ts_Module_Decl_Name,
@@ -1517,7 +1517,7 @@ _visit_ts_module_decl_name :: proc(
 }
 
 @(private = "file")
-_visit_ts_module_decl_body :: proc(
+_visit_ts_module_decl_body :: proc "contextless" (
 	w: ^_Comment_Walker,
 	frame: ^_Frame,
 	b: ast.Ts_Module_Decl_Body,
@@ -1538,7 +1538,7 @@ _visit_ts_module_decl_body :: proc(
 }
 
 @(private = "file")
-_visit_ts_module_ref :: proc(w: ^_Comment_Walker, frame: ^_Frame, r: ast.Ts_Module_Ref) {
+_visit_ts_module_ref :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, r: ast.Ts_Module_Ref) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1580,7 +1580,7 @@ _left_spine_first_child :: #force_inline proc "contextless" (node: ast.Ast_Node)
 }
 
 @(private = "file")
-_walk_left_spine_rest :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_Node) {
+_walk_left_spine_rest :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_Node) {
 	if frame.cursor == frame.end {
 		return
 	}
@@ -1607,7 +1607,7 @@ _walk_left_spine_rest :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast
 }
 
 @(private = "file")
-_walk_left_spine :: proc(w: ^_Comment_Walker, root_frame: ^_Frame, root_node: ast.Ast_Node) {
+_walk_left_spine :: proc "contextless" (w: ^_Comment_Walker, root_frame: ^_Frame, root_node: ast.Ast_Node) {
 	pending: Small_Buf(_Frame, 8) = ---
 	small_buf_init(&pending)
 
@@ -1715,7 +1715,7 @@ _walk_left_spine :: proc(w: ^_Comment_Walker, root_frame: ^_Frame, root_node: as
 // =============================================================================
 
 @(private = "file")
-_walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_Node) {
+_walk_node_children :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_Node) {
 	if w.depth >= _MAX_WALK_DEPTH {
 		return
 	}
@@ -2695,7 +2695,7 @@ _walk_node_children :: proc(w: ^_Comment_Walker, frame: ^_Frame, node: ast.Ast_N
 }
 
 @(private = "file")
-_visit_jsx_element_name_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, name: ast.Jsx_Element_Name) {
+_visit_jsx_element_name_comment :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, name: ast.Jsx_Element_Name) {
 	switch x in name {
 	case ast.Jsx_Identifier:
 	case ^ast.Ident_Ref:
@@ -2718,7 +2718,7 @@ _visit_jsx_element_name_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, nam
 }
 
 @(private = "file")
-_visit_jsx_member_obj_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, obj: ast.Jsx_Member_Expression_Object) {
+_visit_jsx_member_obj_comment :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, obj: ast.Jsx_Member_Expression_Object) {
 	switch x in obj {
 	case ^ast.Ident_Ref:
 		if x != nil {
@@ -2736,7 +2736,7 @@ _visit_jsx_member_obj_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, obj: 
 }
 
 @(private = "file")
-_visit_jsx_attr_item_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, item: ast.Jsx_Attribute_Item) {
+_visit_jsx_attr_item_comment :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, item: ast.Jsx_Attribute_Item) {
 	if item.kind == .Spread {
 		if item.value.spread != nil {
 			_visit_child(w, frame, item.value.spread)
@@ -2767,7 +2767,7 @@ _visit_jsx_attr_item_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, item: 
 }
 
 @(private = "file")
-_visit_jsx_child_comment :: proc(w: ^_Comment_Walker, frame: ^_Frame, ch: ast.Jsx_Child) {
+_visit_jsx_child_comment :: proc "contextless" (w: ^_Comment_Walker, frame: ^_Frame, ch: ast.Jsx_Child) {
 	switch ch.kind {
 	case .Text:
 	case .Element:

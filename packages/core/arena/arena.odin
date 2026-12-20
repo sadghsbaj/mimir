@@ -65,7 +65,7 @@ Temp :: struct {
 
 // Initializes `a` with single-threaded VM bump allocation and optional ASan poisoning.
 @(require_results)
-init :: proc(a: ^Arena, opts: Arena_Options = {}) -> virtual.Allocator_Error {
+init :: proc "contextless" (a: ^Arena, opts: Arena_Options = {}) -> virtual.Allocator_Error {
 	a^ = {}
 	a.mode = opts.mode
 	a.advise_huge_pages = opts.advise_huge_pages
@@ -110,7 +110,7 @@ init :: proc(a: ^Arena, opts: Arena_Options = {}) -> virtual.Allocator_Error {
 
 // Returns a single-threaded `mem.Allocator` backed by `a`.
 @(require_results)
-allocator :: proc(a: ^Arena) -> mem.Allocator {
+allocator :: proc "contextless" (a: ^Arena) -> mem.Allocator {
 	return mem.Allocator{procedure = _allocator_proc, data = a}
 }
 
@@ -124,7 +124,7 @@ total_used :: #force_inline proc "contextless" (a: ^Arena) -> uint {
 }
 
 // Decommits unused pages past `max(keep, used)` on the current block; returns bytes decommitted.
-trim :: proc(a: ^Arena, keep: uint = 0) -> uint {
+trim :: proc "contextless" (a: ^Arena, keep: uint = 0) -> uint {
 	block := a.curr_block
 	if block == nil || a.temp_count > 0 {
 		return 0
@@ -157,7 +157,7 @@ trim :: proc(a: ^Arena, keep: uint = 0) -> uint {
 }
 
 // Resets `a` to 0 bytes used, trimming in-place to `trim_keep` if usage or commit exceeded `trim_threshold`.
-reset :: proc(a: ^Arena) {
+reset :: proc "contextless" (a: ^Arena) {
 	used_before := total_used(a)
 	committed_before := a.curr_block.committed if a.curr_block != nil else 0
 
@@ -176,7 +176,7 @@ reset :: proc(a: ^Arena) {
 }
 
 // Releases all virtual memory blocks owned by `a` and zeroes `a^`.
-destroy :: proc(a: ^Arena) {
+destroy :: proc "contextless" (a: ^Arena) {
 	when ASAN_ENABLED {
 		_asan_unpoison_all_blocks(a.curr_block)
 	}
@@ -255,7 +255,7 @@ temp_end :: proc(t: Temp) {
 
 // Allocates a zero-initialized `^T` directly from `a`.
 @(require_results)
-alloc :: #force_inline proc(a: ^Arena, $T: typeid) -> (ptr: ^T, err: virtual.Allocator_Error) {
+alloc :: #force_inline proc "contextless" (a: ^Arena, $T: typeid) -> (ptr: ^T, err: virtual.Allocator_Error) {
 	when size_of(T) == 0 {
 		return nil, nil
 	} else {
@@ -269,7 +269,7 @@ alloc :: #force_inline proc(a: ^Arena, $T: typeid) -> (ptr: ^T, err: virtual.All
 
 // Allocates a `^T` directly from `a` on the minimal bump fast-path.
 @(require_results)
-alloc_uninit :: #force_inline proc(a: ^Arena, $T: typeid) -> (ptr: ^T, err: virtual.Allocator_Error) {
+alloc_uninit :: #force_inline proc "contextless" (a: ^Arena, $T: typeid) -> (ptr: ^T, err: virtual.Allocator_Error) {
 	when size_of(T) == 0 {
 		return nil, nil
 	} else {
@@ -280,7 +280,7 @@ alloc_uninit :: #force_inline proc(a: ^Arena, $T: typeid) -> (ptr: ^T, err: virt
 
 // Allocates `size` uninitialized bytes aligned to `align` (used by cold parser slow paths).
 @(require_results)
-alloc_bytes_raw :: proc(
+alloc_bytes_raw :: proc "contextless" (
 	a: ^Arena,
 	size: uint,
 	align: uint,
@@ -294,7 +294,7 @@ alloc_bytes_raw :: proc(
 
 // Allocates a `^T` initialized with `val` directly from `a`.
 @(require_results)
-alloc_clone :: #force_inline proc(a: ^Arena, val: $T) -> (ptr: ^T, err: virtual.Allocator_Error) {
+alloc_clone :: #force_inline proc "contextless" (a: ^Arena, val: $T) -> (ptr: ^T, err: virtual.Allocator_Error) {
 	when size_of(T) == 0 {
 		return nil, nil
 	} else {
@@ -306,7 +306,7 @@ alloc_clone :: #force_inline proc(a: ^Arena, val: $T) -> (ptr: ^T, err: virtual.
 
 // Allocates a zero-initialized `[]T` of length `count` directly from `a`.
 @(require_results)
-alloc_slice :: #force_inline proc(
+alloc_slice :: #force_inline proc "contextless" (
 	a: ^Arena,
 	$T: typeid,
 	#any_int count: int,
@@ -337,7 +337,7 @@ alloc_slice :: #force_inline proc(
 
 // Allocates a 1-element `[]T` initialized with `val` directly from `a` via the constant-size bump fast-path.
 @(require_results)
-alloc_slice_1 :: #force_inline proc(
+alloc_slice_1 :: #force_inline proc "contextless" (
 	a: ^Arena,
 	val: $T,
 ) -> (
@@ -356,7 +356,7 @@ alloc_slice_1 :: #force_inline proc(
 
 // Allocates a `[]T` copy of `src` in `a` without location or small-type overflow overhead.
 @(require_results)
-alloc_slice_clone_fast :: #force_inline proc(
+alloc_slice_clone_fast :: #force_inline proc "contextless" (
 	a: ^Arena,
 	src: []$T,
 ) -> (
@@ -395,13 +395,13 @@ alloc_slice_clone_fast :: #force_inline proc(
 
 // Allocates a `[]T` copy of `src` in `a` (returns `nil, nil` for empty `src`).
 @(require_results)
-alloc_slice_clone :: #force_inline proc(a: ^Arena, src: []$T) -> (dst: []T, err: virtual.Allocator_Error) {
+alloc_slice_clone :: #force_inline proc "contextless" (a: ^Arena, src: []$T) -> (dst: []T, err: virtual.Allocator_Error) {
 	return alloc_slice_clone_fast(a, src)
 }
 
 // Copies `s` into `a` (returns `"", nil` for empty `s`).
 @(require_results)
-alloc_string :: proc(a: ^Arena, s: string) -> (res: string, err: virtual.Allocator_Error) {
+alloc_string :: proc "contextless" (a: ^Arena, s: string) -> (res: string, err: virtual.Allocator_Error) {
 	if len(s) == 0 {
 		return "", nil
 	}
@@ -412,7 +412,7 @@ alloc_string :: proc(a: ^Arena, s: string) -> (res: string, err: virtual.Allocat
 
 // Concatenates `parts` into a single arena-allocated string (returns `"", nil` if total length is 0).
 @(require_results)
-alloc_concat :: proc(a: ^Arena, parts: ..string) -> (res: string, err: virtual.Allocator_Error) {
+alloc_concat :: proc "contextless" (a: ^Arena, parts: ..string) -> (res: string, err: virtual.Allocator_Error) {
 	total: uint
 	for p in parts {
 		next, did_overflow := intrinsics.overflow_add(total, uint(len(p)))
@@ -446,7 +446,7 @@ _align_up :: #force_inline proc "contextless" (v, align: uint) -> uint {
 }
 
 @(private = "file", require_results)
-_alloc_ptr_const :: #force_inline proc(
+_alloc_ptr_const :: #force_inline proc "contextless" (
 	a: ^Arena,
 	$SIZE: uint,
 	$ALIGN: uint,
@@ -515,7 +515,7 @@ _bump_fast :: #force_inline proc "contextless" (
 }
 
 @(private = "file", require_results)
-_alloc_bytes :: #force_inline proc(
+_alloc_bytes :: #force_inline proc "contextless" (
 	a: ^Arena,
 	byte_size: uint,
 	alignment: uint,
@@ -531,7 +531,7 @@ _alloc_bytes :: #force_inline proc(
 }
 
 @(private = "file", require_results)
-_alloc_bytes_asan :: #force_no_inline proc(
+_alloc_bytes_asan :: #force_no_inline proc "contextless" (
 	a: ^Arena,
 	byte_size: uint,
 	alignment: uint,
@@ -734,7 +734,7 @@ _pop_curr_block :: proc "contextless" (a: ^Arena) {
 }
 
 @(private = "file")
-_free_all_unpoisoned :: proc(a: ^Arena) {
+_free_all_unpoisoned :: proc "contextless" (a: ^Arena) {
 	when ASAN_ENABLED {
 		_asan_unpoison_all_blocks(a.curr_block)
 	}
@@ -754,7 +754,7 @@ _free_all_unpoisoned :: proc(a: ^Arena) {
 }
 
 @(private = "file")
-_asan_unpoison_all_blocks :: proc(head: ^Block) {
+_asan_unpoison_all_blocks :: proc "contextless" (head: ^Block) {
 	for block := head; block != nil; block = block.prev {
 		if block.committed > 0 {
 			sanitizer.address_unpoison(block.base[:block.committed])
@@ -763,7 +763,7 @@ _asan_unpoison_all_blocks :: proc(head: ^Block) {
 }
 
 @(private = "file")
-_asan_sync_after_alloc :: proc(
+_asan_sync_after_alloc :: proc "contextless" (
 	a: ^Arena,
 	prev_block: ^Block,
 	prev_committed: uint,

@@ -3,6 +3,7 @@
 package parser
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 import "mimir:arena"
 import "mimir:ast"
@@ -45,7 +46,7 @@ module_builder_init :: proc "contextless" (b: ^Module_Record_Builder, alloc: mem
 }
 
 // Record an Import_Declaration in b.
-visit_import_declaration :: proc(
+visit_import_declaration :: #force_no_inline proc "contextless" (
 	b: ^Module_Record_Builder,
 	p: ^Parser,
 	decl: ^ast.Import_Declaration,
@@ -55,6 +56,7 @@ visit_import_declaration :: proc(
 	if p.opts.skip_module_record || decl == nil || decl.source == nil {
 		return
 	}
+	context = runtime.default_context()
 	if str.js_str_has_lone_surrogate(decl.source.value) {
 		return
 	}
@@ -134,7 +136,7 @@ visit_import_declaration :: proc(
 }
 
 // Record an Export_All_Declaration (`export * from "..."` or `export * as ns from "..."`).
-visit_export_all_declaration :: proc(
+visit_export_all_declaration :: #force_no_inline proc "contextless" (
 	b: ^Module_Record_Builder,
 	p: ^Parser,
 	decl: ^ast.Export_All_Declaration,
@@ -144,6 +146,7 @@ visit_export_all_declaration :: proc(
 	if p.opts.skip_module_record || decl == nil || decl.source == nil {
 		return
 	}
+	context = runtime.default_context()
 
 	has_exported := decl.exported != nil
 	exp_ns: syntax.Name_Span
@@ -191,7 +194,7 @@ visit_export_all_declaration :: proc(
 }
 
 // Record an Export_Default_Declaration (`export default ...`).
-visit_export_default_declaration :: proc(
+visit_export_default_declaration :: #force_no_inline proc "contextless" (
 	b: ^Module_Record_Builder,
 	p: ^Parser,
 	decl: ^ast.Export_Default_Declaration,
@@ -202,6 +205,7 @@ visit_export_default_declaration :: proc(
 	if p.opts.skip_module_record || decl == nil {
 		return
 	}
+	context = runtime.default_context()
 
 	local_kind := syntax.Export_Local_Name_Kind.Null
 	local_name: syntax.Name_Span
@@ -264,7 +268,7 @@ visit_export_default_declaration :: proc(
 }
 
 // Record an Export_Declaration (`export const/let/var/function/class ...`) with single-ident fast path.
-visit_export_declaration :: proc(
+visit_export_declaration :: #force_no_inline proc "contextless" (
 	b: ^Module_Record_Builder,
 	p: ^Parser,
 	decl: ^ast.Export_Declaration,
@@ -274,6 +278,7 @@ visit_export_declaration :: proc(
 	if p.opts.skip_module_record || decl == nil {
 		return
 	}
+	context = runtime.default_context()
 
 	_ensure_export_entries_cap(b, p)
 
@@ -341,7 +346,7 @@ visit_export_declaration :: proc(
 }
 
 // Record a local Export_Named_Declaration (`export { a, b as c }`).
-visit_export_named_declaration :: proc(
+visit_export_named_declaration :: #force_no_inline proc "contextless" (
 	b: ^Module_Record_Builder,
 	p: ^Parser,
 	decl: ^ast.Export_Named_Declaration,
@@ -351,6 +356,7 @@ visit_export_named_declaration :: proc(
 	if p.opts.skip_module_record || decl == nil {
 		return
 	}
+	context = runtime.default_context()
 
 	if len(decl.specifiers) > 0 {
 		_ensure_export_entries_cap(b, p)
@@ -376,7 +382,7 @@ visit_export_named_declaration :: proc(
 }
 
 // Record a re-exporting Export_From_Declaration (`export { a as b } from "mod"`).
-visit_export_from_declaration :: proc(
+visit_export_from_declaration :: #force_no_inline proc "contextless" (
 	b: ^Module_Record_Builder,
 	p: ^Parser,
 	decl: ^ast.Export_From_Declaration,
@@ -386,6 +392,7 @@ visit_export_from_declaration :: proc(
 	if p.opts.skip_module_record || decl == nil {
 		return
 	}
+	context = runtime.default_context()
 
 	if decl.source == nil || str.js_str_has_lone_surrogate(decl.source.value) {
 		for spec in decl.specifiers {
@@ -441,7 +448,7 @@ visit_export_from_declaration :: proc(
 }
 
 // Record a dynamic `import(expr)` call site.
-visit_import_expression :: proc(
+visit_import_expression :: #force_no_inline proc "contextless" (
 	b: ^Module_Record_Builder,
 	p: ^Parser,
 	e: ^ast.Import_Expr,
@@ -450,6 +457,7 @@ visit_import_expression :: proc(
 	if p.opts.skip_module_record || e == nil {
 		return
 	}
+	context = runtime.default_context()
 	spec: str.JS_String
 	is_static := false
 	if lit, ok := e.source.(^ast.String_Literal); ok && lit != nil {
@@ -465,17 +473,18 @@ visit_import_expression :: proc(
 }
 
 // Record an `import.meta` meta-property occurrence (marks file as having module syntax).
-visit_import_meta :: proc(b: ^Module_Record_Builder, p: ^Parser, span: sp.Span) {
+visit_import_meta :: #force_no_inline proc "contextless" (b: ^Module_Record_Builder, p: ^Parser, span: sp.Span) {
 	b.record.has_module_syntax = true
 	p.state.has_module_syntax = true
 	if p.opts.skip_module_record {
 		return
 	}
+	context = runtime.default_context()
 	_, _ = append(&b.record.import_metas, span)
 }
 
 // Record a TypeScript `import [type] X = require("...")` or `import X = A.B` declaration.
-visit_ts_import_equals_declaration :: proc(
+visit_ts_import_equals_declaration :: #force_no_inline proc "contextless" (
 	b: ^Module_Record_Builder,
 	p: ^Parser,
 	decl: ^ast.Ts_Import_Equals_Declaration,
@@ -500,6 +509,7 @@ visit_ts_import_equals_declaration :: proc(
 	if p.opts.skip_module_record {
 		return
 	}
+	context = runtime.default_context()
 	local_ns := syntax.Name_Span{}
 	if decl.name != nil {
 		local_ns = syntax.Name_Span{
@@ -526,7 +536,7 @@ visit_ts_import_equals_declaration :: proc(
 }
 
 // Record a TypeScript `export = expr;` assignment (marks file as module syntax).
-visit_ts_export_assignment :: proc(
+visit_ts_export_assignment :: proc "contextless" (
 	b: ^Module_Record_Builder,
 	p: ^Parser,
 	decl: ^ast.Ts_Export_Assignment,
@@ -542,7 +552,7 @@ visit_ts_export_assignment :: proc(
 }
 
 // Record a TypeScript `export as namespace Id;` UMD global export declaration.
-visit_ts_namespace_export_declaration :: proc(
+visit_ts_namespace_export_declaration :: proc "contextless" (
 	b: ^Module_Record_Builder,
 	p: ^Parser,
 	decl: ^ast.Ts_Namespace_Export_Declaration,

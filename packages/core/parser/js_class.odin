@@ -10,7 +10,7 @@ import sp "mimir:span"
 
 // Parse a class declaration (name required).
 @(require_results)
-parse_class_declaration :: #force_no_inline proc(
+parse_class_declaration :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	decorators: []^ast.Decorator,
@@ -21,7 +21,7 @@ parse_class_declaration :: #force_no_inline proc(
 
 // Parse a class declaration whose name is optional (used by `export default class {}`).
 @(require_results)
-parse_class_declaration_opt_name :: proc(
+parse_class_declaration_opt_name :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	decorators: []^ast.Decorator,
@@ -32,7 +32,7 @@ parse_class_declaration_opt_name :: proc(
 
 // Parse a TypeScript class declaration with parsed modifiers (`abstract`, `declare`).
 @(require_results)
-parse_class_declaration_with_modifiers :: proc(
+parse_class_declaration_with_modifiers :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	mods: ^Modifiers,
@@ -44,7 +44,7 @@ parse_class_declaration_with_modifiers :: proc(
 
 // Parse a class expression (name optional).
 @(require_results)
-parse_class_expression :: proc(
+parse_class_expression :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	decorators: []^ast.Decorator,
@@ -56,7 +56,7 @@ parse_class_expression :: proc(
 // --- Internal Class Implementation ---
 
 @(private = "file", require_results)
-_parse_class :: #force_no_inline proc(
+_parse_class :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	kind: ast.Class_Kind,
@@ -161,7 +161,7 @@ _parse_class :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_class_name_slow :: #force_no_inline proc(
+_parse_class_name_slow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	ts: bool,
 	allow_unnamed: bool,
@@ -186,7 +186,7 @@ _parse_class_name_slow :: #force_no_inline proc(
 }
 
 @(private = "file", cold)
-_recover_multiple_extends :: #force_no_inline proc(p: ^Parser) {
+_recover_multiple_extends :: #force_no_inline proc "contextless" (p: ^Parser) {
 	_ = error_at(
 		p,
 		diag.DIAG_P_INVALID_CLASS_ELEMENT,
@@ -200,7 +200,7 @@ _recover_multiple_extends :: #force_no_inline proc(p: ^Parser) {
 }
 
 @(private = "file", require_results)
-_parse_ts_class_heritage :: #force_no_inline proc(
+_parse_ts_class_heritage :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 ) -> (
 	super_class: ast.Expr,
@@ -293,7 +293,7 @@ split_unparenthesized_instantiation :: proc "contextless" (
 }
 
 @(private = "file", require_results)
-_parse_class_body :: #force_no_inline proc(p: ^Parser, class_is_abstract: bool) -> ^ast.Class_Body {
+_parse_class_body :: #force_no_inline proc "contextless" (p: ^Parser, class_is_abstract: bool) -> ^ast.Class_Body {
 	body_start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if !expect(p, .L_Curly) {
@@ -357,7 +357,7 @@ _parse_class_body :: #force_no_inline proc(p: ^Parser, class_is_abstract: bool) 
 }
 
 @(private = "file", cold, require_results)
-_recover_class_body_stall :: #force_no_inline proc(p: ^Parser, before_diag_len: int) -> bool {
+_recover_class_body_stall :: #force_no_inline proc "contextless" (p: ^Parser, before_diag_len: int) -> bool {
 	if has_fatal_error(p) || at(p, .R_Curly) || at(p, .Eof) || at(p, .Host_Stop) {
 		return false
 	}
@@ -397,7 +397,7 @@ _CLASS_MOD_PEEK_LUT := [128]i8{
 }
 
 @(private = "file", require_results)
-_parse_js_class_element :: #force_no_inline proc(
+_parse_js_class_element :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	has_constructor: ^bool,
 ) -> (
@@ -504,7 +504,7 @@ _parse_js_class_element :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_js_class_element_slow :: #force_no_inline proc(
+_parse_js_class_element_slow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	has_constructor: ^bool,
 ) -> (
@@ -562,9 +562,9 @@ _parse_js_class_element_slow :: #force_no_inline proc(
 		}
 		if !handled {
 			lex_cp := lex_checkpoint(p)
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			if next.kind == .L_Curly {
-				lexer.rewind(&p.lex, lex_cp)
+				lex_rewind(p, lex_cp)
 				if len(decorators) > 0 {
 					_ = error_at(
 						p,
@@ -579,7 +579,7 @@ _parse_js_class_element_slow :: #force_no_inline proc(
 				is_static = true
 				advance_to(p, next)
 			} else {
-				lexer.rewind(&p.lex, lex_cp)
+				lex_rewind(p, lex_cp)
 			}
 		}
 	}
@@ -600,12 +600,12 @@ _parse_js_class_element_slow :: #force_no_inline proc(
 		}
 		if !handled {
 			lex_cp := lex_checkpoint(p)
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			if !lexer.token_is_on_new_line(next) && !_is_class_modifier_terminator(next.kind) {
 				is_accessor = true
 				advance_to(p, next)
 			} else {
-				lexer.rewind(&p.lex, lex_cp)
+				lex_rewind(p, lex_cp)
 			}
 		}
 	}
@@ -630,12 +630,12 @@ _parse_js_class_element_slow :: #force_no_inline proc(
 			}
 			if !handled {
 				lex_cp := lex_checkpoint(p)
-				next := lexer.next_token(&p.lex)
+				next := lex_next_token(p)
 				if !lexer.token_is_on_new_line(next) && !_is_class_modifier_terminator(next.kind) {
 					is_async = true
 					advance_to(p, next)
 				} else {
-					lexer.rewind(&p.lex, lex_cp)
+					lex_rewind(p, lex_cp)
 				}
 			}
 		}
@@ -658,12 +658,12 @@ _parse_js_class_element_slow :: #force_no_inline proc(
 			}
 			if !handled {
 				lex_cp := lex_checkpoint(p)
-				next := lexer.next_token(&p.lex)
+				next := lex_next_token(p)
 				if !_is_class_modifier_terminator(next.kind) {
 					method_kind = .Get if at(p, .Get) else .Set
 					advance_to(p, next)
 				} else {
-					lexer.rewind(&p.lex, lex_cp)
+					lex_rewind(p, lex_cp)
 				}
 			}
 		}
@@ -829,7 +829,7 @@ _parse_js_class_element_slow :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_class_element :: #force_no_inline proc(
+_parse_ts_class_element :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	class_is_abstract: bool,
 	has_constructor: ^bool,
@@ -904,7 +904,7 @@ _parse_ts_class_element :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_class_element_slow :: #force_no_inline proc(
+_parse_ts_class_element_slow :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	class_is_abstract: bool,
 	has_constructor: ^bool,
@@ -1011,12 +1011,12 @@ _parse_ts_class_element_slow :: #force_no_inline proc(
 		}
 		if !handled {
 			lex_cp := lex_checkpoint(p)
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			if !_is_ts_class_modifier_terminator(next.kind) {
 				method_kind = .Get if at(p, .Get) else .Set
 				advance_to(p, next)
 			} else {
-				lexer.rewind(&p.lex, lex_cp)
+				lex_rewind(p, lex_cp)
 			}
 		}
 	}
@@ -1148,7 +1148,7 @@ _parse_ts_class_element_slow :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_accessor_property :: #force_no_inline proc(
+_parse_ts_accessor_property :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	elem_start: u32,
 	mods: ^Modifiers,
@@ -1220,7 +1220,7 @@ _is_ts_class_modifier_terminator :: #force_inline proc "contextless" (k: lexer.T
 }
 
 @(private = "file", require_results)
-_parse_static_block :: #force_no_inline proc(p: ^Parser, start: u32) -> ^ast.Static_Block {
+_parse_static_block :: #force_no_inline proc "contextless" (p: ^Parser, start: u32) -> ^ast.Static_Block {
 	bump_any(p) // `.Static`
 	open_span := lexer.token_span(p.cur_tok)
 	if !expect(p, .L_Curly) {
@@ -1290,7 +1290,7 @@ _parse_static_block :: #force_no_inline proc(p: ^Parser, start: u32) -> ^ast.Sta
 }
 
 @(private = "file", require_results)
-_parse_class_field_initializer :: proc(p: ^Parser) -> ast.Expr {
+_parse_class_field_initializer :: proc "contextless" (p: ^Parser) -> ast.Expr {
 	if !eat(p, .Eq) {
 		return nil
 	}

@@ -9,7 +9,7 @@ import "mimir:lexer"
 import sp "mimir:span"
 
 // Expect `=>`, reporting DIAG_P_ILLEGAL_NEWLINE if `=>` is preceded by a line terminator.
-expect_arrow :: proc(p: ^Parser) -> bool {
+expect_arrow :: proc "contextless" (p: ^Parser) -> bool {
 	if at(p, .Arrow) {
 		if lexer.token_is_on_new_line(p.cur_tok) {
 			_ = error_at(
@@ -28,7 +28,7 @@ expect_arrow :: proc(p: ^Parser) -> bool {
 
 // Parse a single-identifier arrow function (`x => body` or `async x => body`).
 @(require_results)
-parse_simple_arrow_function :: proc(
+parse_simple_arrow_function :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	ident_name: string,
@@ -64,7 +64,7 @@ parse_simple_arrow_function :: proc(
 
 // Parse `=> body` for an arrow function whose Formal_Parameters have already been parsed.
 @(require_results)
-parse_arrow_function_rest :: proc(
+parse_arrow_function_rest :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	params: ^ast.Formal_Parameters,
@@ -76,7 +76,7 @@ parse_arrow_function_rest :: proc(
 
 // Parse `=> body` for an arrow function with optional TS type parameters and return type annotation.
 @(require_results)
-parse_arrow_function_rest_ts :: proc(
+parse_arrow_function_rest_ts :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	type_params: ^ast.Ts_Type_Parameter_Declaration,
@@ -91,7 +91,7 @@ parse_arrow_function_rest_ts :: proc(
 }
 
 @(require_results)
-finish_arrow_function_expr :: proc(
+finish_arrow_function_expr :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	type_params: ^ast.Ts_Type_Parameter_Declaration,
@@ -137,7 +137,7 @@ finish_arrow_function_expr :: proc(
 // Speculatively parse a TypeScript generic arrow function `<T>(...)[: R] => body` (or `async <T>(...)[: R] => body`).
 // Returns (expr, true) on match, or rewinds cleanly and returns (nil, false).
 @(require_results)
-try_parse_generic_arrow_function :: #force_no_inline proc(
+try_parse_generic_arrow_function :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	is_async: bool,
@@ -215,7 +215,7 @@ try_parse_generic_arrow_function :: #force_no_inline proc(
 // Parse a generic arrow function `<T, ...>(...)[: R] => body` once committed (TSX disambiguation)
 // when `<` has already been consumed.
 @(require_results)
-parse_committed_generic_arrow_after_l_angle :: #force_no_inline proc(
+parse_committed_generic_arrow_after_l_angle :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -229,7 +229,7 @@ parse_committed_generic_arrow_after_l_angle :: #force_no_inline proc(
 // Parse a generic arrow function `<T, ...>(...)[: R] => body` once committed (TSX disambiguation)
 // when `<` and the first type parameter identifier `T` have already been consumed (cursor at `,`, `=`, or `extends`).
 @(require_results)
-parse_committed_generic_arrow_after_first_param :: #force_no_inline proc(
+parse_committed_generic_arrow_after_first_param :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -244,7 +244,7 @@ parse_committed_generic_arrow_after_first_param :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_finish_committed_generic_arrow :: proc(
+_finish_committed_generic_arrow :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	type_params: ^ast.Ts_Type_Parameter_Declaration,
@@ -285,7 +285,7 @@ _finish_committed_generic_arrow :: proc(
 // Speculatively parse a parenthesized TypeScript typed arrow function `(a: T, b?: U)[: R] => body`
 // or `async (a: T)[: R] => body`, memoizing failures in `not_parenthesized_arrow`.
 @(require_results)
-try_parse_ts_typed_arrow_function :: #force_no_inline proc(
+try_parse_ts_typed_arrow_function :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	is_async: bool,
@@ -294,7 +294,7 @@ try_parse_ts_typed_arrow_function :: #force_no_inline proc(
 	ast.Expr,
 	bool,
 ) {
-	if _, not_arrow := p.state.not_parenthesized_arrow[start]; not_arrow {
+	if state_is_not_parenthesized_arrow(&p.state, start) {
 		return nil, false
 	}
 	if !at(p, .L_Paren) {
@@ -307,14 +307,14 @@ try_parse_ts_typed_arrow_function :: #force_no_inline proc(
 	if expr, ok := _try_parse_ts_typed_arrow_after_lparen_impl(p, start, open_span, is_async, pure); ok {
 		return expr, true
 	}
-	p.state.not_parenthesized_arrow[start] = {}
+	state_mark_not_parenthesized_arrow(&p.state, start)
 	rewind(p, cp)
 	return nil, false
 }
 
 // Same as `try_parse_ts_typed_arrow_function` when `(` has already been consumed.
 @(require_results)
-try_parse_ts_typed_arrow_function_after_lparen :: #force_no_inline proc(
+try_parse_ts_typed_arrow_function_after_lparen :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -324,20 +324,20 @@ try_parse_ts_typed_arrow_function_after_lparen :: #force_no_inline proc(
 	ast.Expr,
 	bool,
 ) {
-	if _, not_arrow := p.state.not_parenthesized_arrow[start]; not_arrow {
+	if state_is_not_parenthesized_arrow(&p.state, start) {
 		return nil, false
 	}
 	cp := checkpoint(p)
 	if expr, ok := _try_parse_ts_typed_arrow_after_lparen_impl(p, start, open_span, is_async, pure); ok {
 		return expr, true
 	}
-	p.state.not_parenthesized_arrow[start] = {}
+	state_mark_not_parenthesized_arrow(&p.state, start)
 	rewind(p, cp)
 	return nil, false
 }
 
 @(private = "file", require_results)
-_try_parse_ts_typed_arrow_after_lparen_impl :: proc(
+_try_parse_ts_typed_arrow_after_lparen_impl :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -382,7 +382,7 @@ _try_parse_ts_typed_arrow_after_lparen_impl :: proc(
 // `(ident?: T, ...)[: R] => body` after `(` and the first `.Ident` have already been consumed.
 // Takes a checkpoint only at `:` / `?` and rewinds back there cleanly on failure.
 @(require_results)
-try_parse_ts_typed_arrow_after_first_ident :: #force_no_inline proc(
+try_parse_ts_typed_arrow_after_first_ident :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -393,7 +393,7 @@ try_parse_ts_typed_arrow_after_first_ident :: #force_no_inline proc(
 	ast.Expr,
 	bool,
 ) {
-	if _, not_arrow := p.state.not_parenthesized_arrow[start]; not_arrow {
+	if state_is_not_parenthesized_arrow(&p.state, start) {
 		return nil, false
 	}
 
@@ -466,7 +466,7 @@ try_parse_ts_typed_arrow_after_first_ident :: #force_no_inline proc(
 	ctx_restore(p, prev_ctx)
 
 	if has_fatal_error(p) {
-		p.state.not_parenthesized_arrow[start] = {}
+		state_mark_not_parenthesized_arrow(&p.state, start)
 		rewind(p, cp)
 		return nil, false
 	}
@@ -477,7 +477,7 @@ try_parse_ts_typed_arrow_after_first_ident :: #force_no_inline proc(
 	}
 
 	if has_fatal_error(p) || !at(p, .Arrow) || lexer.token_is_on_new_line(p.cur_tok) {
-		p.state.not_parenthesized_arrow[start] = {}
+		state_mark_not_parenthesized_arrow(&p.state, start)
 		rewind(p, cp)
 		return nil, false
 	}
@@ -488,7 +488,7 @@ try_parse_ts_typed_arrow_after_first_ident :: #force_no_inline proc(
 // Speculatively parse a TS typed arrow function `(first, rest...)[: R] => body` after `first,` has
 // already been parsed into `first_param` and cursor sits on the second parameter.
 @(require_results)
-try_parse_ts_typed_arrow_with_first_param :: #force_no_inline proc(
+try_parse_ts_typed_arrow_with_first_param :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -498,7 +498,7 @@ try_parse_ts_typed_arrow_with_first_param :: #force_no_inline proc(
 	ast.Expr,
 	bool,
 ) {
-	if _, not_arrow := p.state.not_parenthesized_arrow[start]; not_arrow {
+	if state_is_not_parenthesized_arrow(&p.state, start) {
 		return nil, false
 	}
 	cp := checkpoint(p)
@@ -517,7 +517,7 @@ try_parse_ts_typed_arrow_with_first_param :: #force_no_inline proc(
 	ctx_restore(p, prev_ctx)
 
 	if has_fatal_error(p) {
-		p.state.not_parenthesized_arrow[start] = {}
+		state_mark_not_parenthesized_arrow(&p.state, start)
 		rewind(p, cp)
 		return nil, false
 	}
@@ -528,7 +528,7 @@ try_parse_ts_typed_arrow_with_first_param :: #force_no_inline proc(
 	}
 
 	if has_fatal_error(p) || !at(p, .Arrow) || lexer.token_is_on_new_line(p.cur_tok) {
-		p.state.not_parenthesized_arrow[start] = {}
+		state_mark_not_parenthesized_arrow(&p.state, start)
 		rewind(p, cp)
 		return nil, false
 	}
@@ -539,7 +539,7 @@ try_parse_ts_typed_arrow_with_first_param :: #force_no_inline proc(
 // Parse the concise body of an arrow function: either a block Function_Body (`expression = false`)
 // or an AssignmentExpression (`expression = true`, preserving caller's `[In]` context).
 @(require_results)
-parse_arrow_function_body :: proc(p: ^Parser, is_async: bool) -> (ast.Arrow_Function_Body, bool) {
+parse_arrow_function_body :: proc "contextless" (p: ^Parser, is_async: bool) -> (ast.Arrow_Function_Body, bool) {
 	if !enter_depth(p) {
 		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0), true
 	}

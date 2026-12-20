@@ -10,7 +10,7 @@ import sp "mimir:span"
 
 // Parse a function declaration or expression starting at `start` (handles both consumed and unconsumed `async`).
 @(require_results)
-parse_function :: proc(
+parse_function :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	kind: ast.Function_Kind,
@@ -22,7 +22,7 @@ parse_function :: proc(
 
 // Parse a function declaration whose identifier is optional (used by `export default function() {}`).
 @(require_results)
-parse_function_opt_name :: proc(
+parse_function_opt_name :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	kind: ast.Function_Kind,
@@ -34,7 +34,7 @@ parse_function_opt_name :: proc(
 
 // Parse a TS function declaration with parsed leading modifiers (e.g. `declare function`, `declare async function`).
 @(require_results)
-parse_function_with_modifiers :: proc(
+parse_function_with_modifiers :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	kind: ast.Function_Kind,
@@ -47,7 +47,7 @@ parse_function_with_modifiers :: proc(
 
 // Parse a function body `{ directives... statements... }`, resetting cover_depth while inside.
 @(require_results)
-parse_function_body :: proc(p: ^Parser) -> ^ast.Function_Body {
+parse_function_body :: proc "contextless" (p: ^Parser) -> ^ast.Function_Body {
 	if !enter_depth(p) {
 		return alloc_node(p, ast.Function_Body{span = sp.empty_at(p.prev_token_end)}, .Function_Body)
 	}
@@ -88,7 +88,7 @@ parse_function_body :: proc(p: ^Parser) -> ^ast.Function_Body {
 
 // Parse an object or class method/getter/setter `(params) { body }`, validating getter/setter arity.
 @(require_results)
-parse_method :: proc(
+parse_method :: proc "contextless" (
 	p: ^Parser,
 	is_async: bool,
 	is_generator: bool,
@@ -222,7 +222,7 @@ parse_method :: proc(
 // --- Internal helpers ---
 
 @(private = "file", require_results)
-parse_function_impl :: proc(
+parse_function_impl :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	kind: ast.Function_Kind,
@@ -362,7 +362,7 @@ parse_function_impl :: proc(
 }
 
 @(private = "file", require_results)
-_parse_function_name :: proc(p: ^Parser, required: bool) -> ^ast.Binding_Ident {
+_parse_function_name :: proc "contextless" (p: ^Parser, required: bool) -> ^ast.Binding_Ident {
 	if at(p, .L_Paren) || (is_ts(p) && at(p, .L_Angle)) {
 		if required {
 			_ = error_at(

@@ -3,6 +3,7 @@
 package parser
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:strconv"
 import "mimir:ast"
 import "mimir:diag"
@@ -14,7 +15,7 @@ import "mimir:str"
 
 // Parse a TS declaration binding identifier (interface/type/enum/type-param), rejecting built-in keyword type names.
 @(require_results)
-parse_ts_type_binding_identifier :: proc(p: ^Parser, syntax_name: string) -> ^ast.Binding_Ident {
+parse_ts_type_binding_identifier :: proc "contextless" (p: ^Parser, syntax_name: string) -> ^ast.Binding_Ident {
 	k := cur_kind(p)
 	id := parse_binding_identifier(p)
 	if k != .Ident {
@@ -23,7 +24,7 @@ parse_ts_type_binding_identifier :: proc(p: ^Parser, syntax_name: string) -> ^as
 	return id
 }
 
-check_reserved_ts_type_name :: proc(
+check_reserved_ts_type_name :: proc "contextless" (
 	p: ^Parser,
 	kind: lexer.Token_Kind,
 	span: sp.Span,
@@ -108,7 +109,7 @@ _TS_DECL_IDENT_PEEK_LUT := [128]i8{
 
 // Return true iff the parser cursor is at the start of a TypeScript declaration statement.
 @(require_results)
-at_start_of_ts_declaration :: proc(p: ^Parser) -> bool #no_bounds_check {
+at_start_of_ts_declaration :: proc "contextless" (p: ^Parser) -> bool #no_bounds_check {
 	k := cur_kind(p)
 	#partial switch k {
 	case .Var, .Let, .Const, .Function, .Class, .Enum:
@@ -155,10 +156,10 @@ at_start_of_ts_declaration :: proc(p: ^Parser) -> bool #no_bounds_check {
 		case .Var, .Let, .Const, .Function, .Class, .Enum:
 			result = true
 		case .Interface, .Type:
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			result = !lexer.token_is_on_new_line(next) && is_binding_identifier(p, next.kind)
 		case .Module, .Namespace:
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			result = !lexer.token_is_on_new_line(next) && (is_binding_identifier(p, next.kind) || next.kind == .Str)
 		case .Abstract,
 		     .Accessor,
@@ -168,7 +169,7 @@ at_start_of_ts_declaration :: proc(p: ^Parser) -> bool #no_bounds_check {
 		     .Protected,
 		     .Public,
 		     .Readonly:
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			if lexer.token_is_on_new_line(next) {
 				result = false
 				break
@@ -176,15 +177,15 @@ at_start_of_ts_declaration :: proc(p: ^Parser) -> bool #no_bounds_check {
 			k = next.kind
 			continue
 		case .Global:
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			result = next.kind == .Ident || next.kind == .L_Curly || next.kind == .Export
 		case .Import:
-			next := lexer.next_token(&p.lex).kind
+			next := lex_next_token(p).kind
 			result = next == .Str || next == .Star || next == .L_Curly || lexer.kind_is_identifier(next)
 		case .Export:
-			next := lexer.next_token(&p.lex).kind
+			next := lex_next_token(p).kind
 			if next == .Type {
-				next = lexer.next_token(&p.lex).kind
+				next = lex_next_token(p).kind
 			}
 			if next == .Eq || next == .Star || next == .Default || next == .L_Curly || next == .At || next == .As {
 				result = true
@@ -193,20 +194,20 @@ at_start_of_ts_declaration :: proc(p: ^Parser) -> bool #no_bounds_check {
 			k = next
 			continue
 		case .Static:
-			k = lexer.next_token(&p.lex).kind
+			k = lex_next_token(p).kind
 			continue
 		case:
 			result = false
 		}
 		break
 	}
-	lexer.rewind(&p.lex, lex_cp)
+	lex_rewind(p, lex_cp)
 	return result
 }
 
 // Parse a TypeScript declaration statement (potentially prefixed with `declare`, `abstract`, `async`, decorators, etc.).
 @(require_results)
-parse_ts_declaration_statement :: proc(
+parse_ts_declaration_statement :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	stmt_ctx: Statement_Context,
@@ -251,7 +252,7 @@ parse_ts_declaration_statement :: proc(
 // --- Type Alias ---
 
 @(require_results)
-parse_ts_type_alias_declaration :: proc(
+parse_ts_type_alias_declaration :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	mods: ^Modifiers,
@@ -292,7 +293,7 @@ parse_ts_type_alias_declaration :: proc(
 // --- Interface ---
 
 @(require_results)
-parse_ts_interface_declaration :: proc(
+parse_ts_interface_declaration :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	mods: ^Modifiers,
@@ -345,7 +346,7 @@ parse_ts_interface_declaration :: proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_interface_extends_clause :: proc(p: ^Parser) -> []^ast.Ts_Interface_Heritage {
+_parse_ts_interface_extends_clause :: proc "contextless" (p: ^Parser) -> []^ast.Ts_Interface_Heritage {
 	extends_span := lexer.token_span(p.cur_tok)
 	bump_any(p) // consume `extends`
 
@@ -407,7 +408,7 @@ _parse_ts_interface_extends_clause :: proc(p: ^Parser) -> []^ast.Ts_Interface_He
 }
 
 @(private = "file", require_results)
-_parse_interface_heritage_expr :: proc(p: ^Parser, start: u32) -> ast.Expr {
+_parse_interface_heritage_expr :: proc "contextless" (p: ^Parser, start: u32) -> ast.Expr {
 	left: ast.Expr
 	if at(p, .This) {
 		tok_span := lexer.token_span(p.cur_tok)
@@ -437,14 +438,14 @@ _parse_interface_heritage_expr :: proc(p: ^Parser, start: u32) -> ast.Expr {
 }
 
 @(private = "file", require_results)
-_parse_invalid_interface_heritage_expr :: proc(p: ^Parser) -> ast.Expr {
+_parse_invalid_interface_heritage_expr :: proc "contextless" (p: ^Parser) -> ast.Expr {
 	expr := parse_assignment_expression_or_higher(p)
 	_ = error_at(p, diag.DIAG_T_INVALID_INTERFACE, ast.expr_span(expr), "invalid_interface_extends_expr")
 	return expr
 }
 
 @(private = "file", require_results)
-_parse_ts_interface_body :: proc(p: ^Parser) -> ^ast.Ts_Interface_Body {
+_parse_ts_interface_body :: proc "contextless" (p: ^Parser) -> ^ast.Ts_Interface_Body {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if !expect(p, .L_Curly) {
@@ -485,7 +486,7 @@ _parse_ts_interface_body :: proc(p: ^Parser) -> ^ast.Ts_Interface_Body {
 // --- Enum ---
 
 @(require_results)
-parse_ts_enum_declaration :: proc(
+parse_ts_enum_declaration :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	mods: ^Modifiers,
@@ -515,7 +516,7 @@ parse_ts_enum_declaration :: proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_enum_body :: proc(p: ^Parser) -> ^ast.Ts_Enum_Body {
+_parse_ts_enum_body :: proc "contextless" (p: ^Parser) -> ^ast.Ts_Enum_Body {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if !expect(p, .L_Curly) {
@@ -553,7 +554,7 @@ _parse_ts_enum_body :: proc(p: ^Parser) -> ^ast.Ts_Enum_Body {
 }
 
 @(private = "file", require_results)
-_parse_ts_enum_member :: proc(p: ^Parser) -> ^ast.Ts_Enum_Member {
+_parse_ts_enum_member :: proc "contextless" (p: ^Parser) -> ^ast.Ts_Enum_Member {
 	start := cur_start(p)
 	name, computed := _parse_ts_enum_member_name(p)
 
@@ -599,7 +600,7 @@ _parse_ts_enum_member :: proc(p: ^Parser) -> ^ast.Ts_Enum_Member {
 }
 
 @(private = "file", require_results)
-_parse_ts_enum_member_name :: proc(p: ^Parser) -> (ast.Ts_Enum_Member_Name, bool) {
+_parse_ts_enum_member_name :: proc "contextless" (p: ^Parser) -> (ast.Ts_Enum_Member_Name, bool) {
 	k := cur_kind(p)
 	#partial switch k {
 	case .Str:
@@ -680,7 +681,7 @@ _parse_ts_enum_member_name :: proc(p: ^Parser) -> (ast.Ts_Enum_Member_Name, bool
 }
 
 @(private = "file", require_results)
-_is_canonical_numeric_enum_string :: proc(s: string) -> bool {
+_is_canonical_numeric_enum_string :: proc "contextless" (s: string) -> bool {
 	if len(s) == 0 {
 		return false
 	}
@@ -688,6 +689,15 @@ _is_canonical_numeric_enum_string :: proc(s: string) -> bool {
 	if !(b0 == '-' || (b0 >= '0' && b0 <= '9')) {
 		return false
 	}
+	if s == "-0" {
+		return false
+	}
+	return _is_canonical_numeric_enum_string_ctx(s)
+}
+
+@(private = "file", cold, require_results)
+_is_canonical_numeric_enum_string_ctx :: #force_no_inline proc "contextless" (s: string) -> bool {
+	context = runtime.default_context()
 	val, ok := strconv.parse_f64(s)
 	if !ok {
 		return false
@@ -698,9 +708,6 @@ _is_canonical_numeric_enum_string :: proc(s: string) -> bool {
 	}
 	// Check exact canonical representation for integer/simple decimal forms (`0`, `-1`, `42`, `1.5`, etc.).
 	// Reject leading/trailing whitespace, leading zeros like "01", or "-0" (whose canonical JS string is "0").
-	if s == "-0" {
-		return false
-	}
 	buf: [64]u8
 	formatted := strconv.write_float(buf[:], val, 'g', -1, 64, {})
 	return formatted == s
@@ -709,7 +716,7 @@ _is_canonical_numeric_enum_string :: proc(s: string) -> bool {
 // --- Namespace / Module / Global ---
 
 @(require_results)
-parse_ts_module_declaration :: proc(
+parse_ts_module_declaration :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	mods: ^Modifiers,
@@ -738,7 +745,7 @@ parse_ts_module_declaration :: proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_external_module_declaration :: proc(
+_parse_ts_external_module_declaration :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	mods: ^Modifiers,
@@ -780,7 +787,7 @@ _parse_ts_external_module_declaration :: proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_module_declaration_attributes :: proc(p: ^Parser) -> ^ast.With_Clause {
+_parse_ts_module_declaration_attributes :: proc "contextless" (p: ^Parser) -> ^ast.With_Clause {
 	start := cur_start(p)
 	bump_any(p) // consume `with`
 	open_span := lexer.token_span(p.cur_tok)
@@ -861,7 +868,7 @@ _parse_ts_module_declaration_attributes :: proc(p: ^Parser) -> ^ast.With_Clause 
 }
 
 @(private = "file", require_results)
-_parse_ts_namespace_chain :: proc(
+_parse_ts_namespace_chain :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	kind: ast.Ts_Module_Decl_Kind,
@@ -912,7 +919,7 @@ _parse_ts_namespace_chain :: proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_global_declaration :: proc(
+_parse_ts_global_declaration :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	mods: ^Modifiers,
@@ -941,7 +948,7 @@ _parse_ts_global_declaration :: proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_module_block :: proc(p: ^Parser, in_ns_body: bool) -> ^ast.Ts_Module_Block {
+_parse_ts_module_block :: proc "contextless" (p: ^Parser, in_ns_body: bool) -> ^ast.Ts_Module_Block {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if !expect(p, .L_Curly) {
@@ -983,7 +990,7 @@ _parse_ts_module_block :: proc(p: ^Parser, in_ns_body: bool) -> ^ast.Ts_Module_B
 }
 
 // Inline validation for statements directly inside an internal namespace (`namespace N {}` / `module N {}`).
-check_namespace_body_statement :: proc(p: ^Parser, stmt: ast.Stmt) {
+check_namespace_body_statement :: proc "contextless" (p: ^Parser, stmt: ast.Stmt) {
 	#partial switch s in stmt {
 	case ^ast.Export_Default_Declaration:
 		if s != nil {
@@ -1027,7 +1034,7 @@ check_namespace_body_statement :: proc(p: ^Parser, stmt: ast.Stmt) {
 }
 
 // Report an ambient-context error once per ambient block when a non-declaration runtime statement appears.
-check_ambient_statement :: proc(p: ^Parser, stmt: ast.Stmt) {
+check_ambient_statement :: proc "contextless" (p: ^Parser, stmt: ast.Stmt) {
 	if !ctx_has_ambient(p.ctx) || p.state.reported_ambient_statement {
 		return
 	}
@@ -1109,7 +1116,7 @@ _stmt_instantiates_namespace :: proc "contextless" (stmt: ast.Stmt) -> bool {
 // --- Import Equals / Export Assignment / Namespace Export ---
 
 @(require_results)
-parse_ts_import_equals_declaration :: proc(
+parse_ts_import_equals_declaration :: proc "contextless" (
 	p: ^Parser,
 	import_kind: ast.Import_Or_Export_Kind,
 	identifier: ^ast.Binding_Ident,
@@ -1174,7 +1181,7 @@ parse_ts_import_equals_declaration :: proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_module_reference :: proc(p: ^Parser, start: u32) -> ast.Ts_Module_Ref {
+_parse_ts_module_reference :: proc "contextless" (p: ^Parser, start: u32) -> ast.Ts_Module_Ref {
 	_check_ts_module_ref_name(p)
 	if !lexer.kind_is_identifier_name(cur_kind(p)) {
 		tok_span := lexer.token_span(p.cur_tok)
@@ -1211,7 +1218,7 @@ _parse_ts_module_reference :: proc(p: ^Parser, start: u32) -> ast.Ts_Module_Ref 
 }
 
 @(private = "file")
-_check_ts_module_ref_name :: proc(p: ^Parser) {
+_check_ts_module_ref_name :: proc "contextless" (p: ^Parser) {
 	k := cur_kind(p)
 	if lexer.kind_is_reserved_keyword(k) && k != .Await && k != .Yield {
 		_ = error_at(
@@ -1225,7 +1232,7 @@ _check_ts_module_ref_name :: proc(p: ^Parser) {
 }
 
 @(require_results)
-parse_ts_export_assignment :: proc(p: ^Parser, start: u32) -> ^ast.Ts_Export_Assignment {
+parse_ts_export_assignment :: proc "contextless" (p: ^Parser, start: u32) -> ^ast.Ts_Export_Assignment {
 	_ = expect(p, .Eq)
 	prev := ctx_with(p, {.In})
 	expr := parse_assignment_expression_or_higher(p)
@@ -1245,7 +1252,7 @@ parse_ts_export_assignment :: proc(p: ^Parser, start: u32) -> ^ast.Ts_Export_Ass
 }
 
 @(require_results)
-parse_ts_namespace_export_declaration :: proc(p: ^Parser, start: u32) -> ^ast.Ts_Namespace_Export_Declaration {
+parse_ts_namespace_export_declaration :: proc "contextless" (p: ^Parser, start: u32) -> ^ast.Ts_Namespace_Export_Declaration {
 	_ = expect(p, .As)
 	_ = expect(p, .Namespace)
 	name: ^ast.Ident_Name
@@ -1269,7 +1276,7 @@ parse_ts_namespace_export_declaration :: proc(p: ^Parser, start: u32) -> ^ast.Ts
 
 // Parse `<Type>expr` legacy TypeScript angle-bracket type assertion (only when is_ts && !is_jsx).
 @(require_results)
-parse_ts_type_assertion :: proc(p: ^Parser) -> ast.Expr {
+parse_ts_type_assertion :: proc "contextless" (p: ^Parser) -> ast.Expr {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	_ = expect(p, .L_Angle)
@@ -1293,7 +1300,7 @@ parse_ts_type_assertion :: proc(p: ^Parser) -> ast.Expr {
 
 // Parse a leading `this[: Type]` parameter in functions, methods, and signatures.
 @(require_results)
-parse_ts_this_parameter :: proc(p: ^Parser) -> ^ast.Ts_This_Parameter {
+parse_ts_this_parameter :: proc "contextless" (p: ^Parser) -> ^ast.Ts_This_Parameter {
 	start := cur_start(p)
 	this_span := lexer.token_span(p.cur_tok)
 	bump_any(p) // consume `this`

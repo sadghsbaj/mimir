@@ -13,7 +13,7 @@ import "mimir:str"
 
 // Parse an optional `: Type` annotation. Returns nil in JS mode or if not at `:`.
 @(require_results)
-parse_ts_type_annotation :: #force_inline proc(p: ^Parser) -> ast.Ts_Type {
+parse_ts_type_annotation :: #force_inline proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	if is_ts(p) && at(p, .Colon) {
 		return _parse_ts_type_annotation_slow(p)
 	}
@@ -91,7 +91,7 @@ _TS_TYPE_ARG_STOP_LUT := [256]bool{
 
 // Allocate any of the 12 layout-identical 16B TS keyword AST nodes with a single arena bump.
 @(private = "file", require_results)
-_alloc_ts_keyword_type :: #force_inline proc(p: ^Parser, k: lexer.Token_Kind, span: sp.Span) -> ast.Ts_Type {
+_alloc_ts_keyword_type :: #force_inline proc "contextless" (p: ^Parser, k: lexer.Token_Kind, span: sp.Span) -> ast.Ts_Type {
 	raw := &alloc_uninit_slice_1(p, ast.Ts_String_Keyword)[0]
 	raw.span = span
 	raw.id = next_id(p)
@@ -138,14 +138,14 @@ _alloc_ts_keyword_type :: #force_inline proc(p: ^Parser, k: lexer.Token_Kind, sp
 }
 
 @(private = "file", require_results)
-_parse_ts_type_annotation_slow :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
+_parse_ts_type_annotation_slow :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	bump_any(p) // consume `:`
 	return parse_ts_type(p)
 }
 
 // Parse an optional `: ReturnType` annotation (supporting type predicates `x is T`, `this is T`, `asserts x [is T]`).
 @(require_results)
-parse_ts_return_type_annotation :: #force_inline proc(p: ^Parser) -> ast.Ts_Type {
+parse_ts_return_type_annotation :: #force_inline proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	if is_ts(p) && at(p, .Colon) {
 		return _parse_ts_return_type_annotation_slow(p)
 	}
@@ -153,12 +153,12 @@ parse_ts_return_type_annotation :: #force_inline proc(p: ^Parser) -> ast.Ts_Type
 }
 
 @(private = "file", require_results)
-_parse_ts_return_type_annotation_slow :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
+_parse_ts_return_type_annotation_slow :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	return _parse_return_type(p, .Colon)
 }
 
 @(private = "file", cold, require_results)
-_parse_ts_type_depth_exceeded :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
+_parse_ts_type_depth_exceeded :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	_ = enter_depth(p)
 	return make_invalid_ts_type(p, lexer.token_span(p.cur_tok), last_diag_idx(p))
 }
@@ -167,7 +167,7 @@ _parse_ts_type_depth_exceeded :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Typ
 // Keeps the hot 1-token leaf fast-paths (Ident and 12 TS keyword types) tiny and non-recursive;
 // all compound/recursive paths are outlined into `#force_no_inline` tail helpers.
 @(require_results)
-parse_ts_type :: proc(p: ^Parser) -> ast.Ts_Type #no_bounds_check {
+parse_ts_type :: proc "contextless" (p: ^Parser) -> ast.Ts_Type #no_bounds_check {
 	if intrinsics.unlikely(p.depth >= p.max_depth) {
 		return _parse_ts_type_depth_exceeded(p)
 	}
@@ -200,7 +200,7 @@ parse_ts_type :: proc(p: ^Parser) -> ast.Ts_Type #no_bounds_check {
 }
 
 @(private = "file", require_results)
-_parse_ts_type_from_ident_entry :: #force_no_inline proc(
+_parse_ts_type_from_ident_entry :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	ident_span: sp.Span,
 	name: string,
@@ -260,7 +260,7 @@ _parse_ts_type_from_ident_entry :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_type_from_ident_complex :: #force_no_inline proc(
+_parse_ts_type_from_ident_complex :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	ident_span: sp.Span,
 	name: string,
@@ -286,7 +286,7 @@ _parse_ts_type_from_ident_complex :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_type_from_keyword_entry :: #force_no_inline proc(
+_parse_ts_type_from_keyword_entry :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	k: lexer.Token_Kind,
 	span: sp.Span,
@@ -312,7 +312,7 @@ _parse_ts_type_from_keyword_entry :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_type_slow :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
+_parse_ts_type_slow :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	p.depth += 1
 	defer exit_depth(p)
 
@@ -332,7 +332,7 @@ _parse_ts_type_slow :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
 
 // Parse an optional `<T extends U = V, ...>` type parameter declaration (span covers `<...>`).
 @(require_results)
-parse_ts_type_parameters :: #force_inline proc(
+parse_ts_type_parameters :: #force_inline proc "contextless" (
 	p: ^Parser,
 	allow_variance: bool,
 	allow_const: bool,
@@ -346,7 +346,7 @@ parse_ts_type_parameters :: #force_inline proc(
 
 // Parse an optional `<T, ...>` type parameter declaration and report whether a trailing comma was present.
 @(require_results)
-parse_ts_type_parameters_with_trailing_comma :: proc(
+parse_ts_type_parameters_with_trailing_comma :: proc "contextless" (
 	p: ^Parser,
 	allow_variance: bool,
 	allow_const: bool,
@@ -365,7 +365,7 @@ parse_ts_type_parameters_with_trailing_comma :: proc(
 
 // Parse `<T, ...>` type parameter declaration after `<` has already been consumed.
 @(require_results)
-parse_ts_type_parameters_after_l_angle :: proc(
+parse_ts_type_parameters_after_l_angle :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -418,7 +418,7 @@ parse_ts_type_parameters_after_l_angle :: proc(
 }
 
 @(private = "file", require_results)
-_parse_remaining_ts_type_parameters :: #force_no_inline proc(
+_parse_remaining_ts_type_parameters :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	first: ^ast.Ts_Type_Parameter,
 	allow_variance: bool,
@@ -458,7 +458,7 @@ _parse_remaining_ts_type_parameters :: #force_no_inline proc(
 // Parse `<T, ...>` type parameter declaration after `<` and the first type parameter identifier `T`
 // have already been consumed (used by zero-checkpoint TSX generic arrow disambiguation).
 @(require_results)
-parse_ts_type_parameters_after_first_param :: proc(
+parse_ts_type_parameters_after_first_param :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -522,7 +522,7 @@ parse_ts_type_parameters_after_first_param :: proc(
 // Parse a bare comma-separated TypeScript type parameter list (`T extends Foo, U = Bar`)
 // without surrounding `<...>` delimiters until `.Eof` or `.Host_Stop`.
 @(require_results)
-parse_ts_type_parameter_list :: proc(
+parse_ts_type_parameter_list :: proc "contextless" (
 	p: ^Parser,
 	allow_variance: bool,
 	allow_const: bool,
@@ -555,7 +555,7 @@ parse_ts_type_parameter_list :: proc(
 
 // Parse an optional `<T, U>` type argument instantiation (used in heritage clauses, `typeof`, `import(...)`, etc.).
 @(require_results)
-parse_ts_type_arguments :: proc(p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
+parse_ts_type_arguments :: proc "contextless" (p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
 	k := cur_kind(p)
 	if k != .L_Angle && k != .Shift_Left && k != .Shift_Left_Eq {
 		return nil
@@ -569,7 +569,7 @@ parse_ts_type_arguments :: proc(p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiat
 
 // Parse `TypeName`: `Ident_Ref`, `This_Expr`, or dotted `Ts_Qualified_Name`.
 @(require_results)
-parse_ts_type_name :: proc(p: ^Parser) -> ast.Ts_Type_Name {
+parse_ts_type_name :: proc "contextless" (p: ^Parser) -> ast.Ts_Type_Name {
 	start := cur_start(p)
 	left: ast.Ts_Type_Name
 	if at(p, .This) {
@@ -593,7 +593,7 @@ parse_ts_type_name :: proc(p: ^Parser) -> ast.Ts_Type_Name {
 }
 
 @(require_results)
-parse_ts_qualified_type_name :: proc(
+parse_ts_qualified_type_name :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	left_in: ast.Ts_Type_Name,
@@ -629,7 +629,7 @@ parse_ts_qualified_type_name :: proc(
 // Parse a comma-separated list of type arguments after `<` has been consumed.
 // Uses zero-Small_Buf direct-arena fast-paths for 1-arg and 2-arg lists (~90%+ of TS generics).
 @(require_results)
-parse_ts_type_argument_list :: proc(
+parse_ts_type_argument_list :: proc "contextless" (
 	p: ^Parser,
 	open_span: sp.Span,
 ) -> (
@@ -675,7 +675,7 @@ parse_ts_type_argument_list :: proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_type_argument_list_rest :: #force_no_inline proc(
+_parse_ts_type_argument_list_rest :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	first: ast.Ts_Type,
 	second: ast.Ts_Type,
@@ -726,7 +726,7 @@ _parse_ts_type_argument_list_rest :: #force_no_inline proc(
 }
 
 @(require_results)
-finish_ts_type_arguments :: proc(
+finish_ts_type_arguments :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	params: []ast.Ts_Type,
@@ -789,7 +789,7 @@ _is_reserved_type_argument_start_slow :: #force_no_inline proc "contextless" (p:
 // Parse a single interface / type-literal member (call sig, construct sig, index sig, getter/setter/method sig, property sig).
 // Fast-paths the ~85%+ `[readonly] ident [?] : Type [;|,]` property signature without allocating `Modifiers` on the stack.
 @(require_results)
-parse_ts_type_member :: proc(p: ^Parser) -> ast.Ts_Signature {
+parse_ts_type_member :: proc "contextless" (p: ^Parser) -> ast.Ts_Signature {
 	tok := p.cur_tok
 	k := tok.kind
 	start := tok.start
@@ -818,7 +818,7 @@ parse_ts_type_member :: proc(p: ^Parser) -> ast.Ts_Signature {
 }
 
 @(private = "file", require_results)
-_finish_ident_type_member :: #force_inline proc(
+_finish_ident_type_member :: #force_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	ident_span: sp.Span,
@@ -850,7 +850,7 @@ _finish_ident_type_member :: #force_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_method_signature_after_ident :: #force_no_inline proc(
+_parse_method_signature_after_ident :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	key: ^ast.Ident_Name,
@@ -904,7 +904,7 @@ _can_follow_readonly_type_member :: #force_inline proc "contextless" (k: lexer.T
 }
 
 @(private = "file", require_results)
-_parse_ts_type_member_after_readonly :: #force_no_inline proc(
+_parse_ts_type_member_after_readonly :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	ro_tok: lexer.Token,
@@ -963,7 +963,7 @@ _parse_ts_type_member_after_readonly :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_ts_type_member_slow :: #force_no_inline proc(p: ^Parser, start: u32) -> ast.Ts_Signature {
+_parse_ts_type_member_slow :: #force_no_inline proc "contextless" (p: ^Parser, start: u32) -> ast.Ts_Signature {
 	k := cur_kind(p)
 
 	if k == .L_Paren || k == .L_Angle {
@@ -980,21 +980,21 @@ _parse_ts_type_member_slow :: #force_no_inline proc(p: ^Parser, start: u32) -> a
 				// Not `new(...)` or `new<...>(...)`; fall through to property/method named `new`.
 			} else {
 				lex_cp := lex_checkpoint(p)
-				next := lexer.next_token(&p.lex)
+				next := lex_next_token(p)
 				if next.kind == .L_Paren || next.kind == .L_Angle {
 					advance_to(p, next)
 					return _parse_signature_member(p, start, true)
 				}
-				lexer.rewind(&p.lex, lex_cp)
+				lex_rewind(p, lex_cp)
 			}
 		} else {
 			lex_cp := lex_checkpoint(p)
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			if next.kind == .L_Paren || next.kind == .L_Angle {
 				advance_to(p, next)
 				return _parse_signature_member(p, start, true)
 			}
-			lexer.rewind(&p.lex, lex_cp)
+			lex_rewind(p, lex_cp)
 		}
 	}
 
@@ -1019,7 +1019,7 @@ _parse_ts_type_member_slow :: #force_no_inline proc(p: ^Parser, start: u32) -> a
 
 // Look ahead without consuming to determine whether `[` starts an index signature `[k: string]: T`.
 @(require_results)
-is_ts_index_signature :: #force_inline proc(p: ^Parser) -> bool {
+is_ts_index_signature :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 	if !at(p, .L_Brack) {
 		return false
 	}
@@ -1027,7 +1027,7 @@ is_ts_index_signature :: #force_inline proc(p: ^Parser) -> bool {
 }
 
 @(private = "file", require_results)
-_is_ts_index_signature_slow :: #force_no_inline proc(p: ^Parser) -> bool {
+_is_ts_index_signature_slow :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
 	if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
 		if b == '\'' || b == '"' || (b >= '0' && b <= '9') || b == ']' || b == '[' || b == '{' || b == '(' || b == '`' {
 			return false
@@ -1035,13 +1035,13 @@ _is_ts_index_signature_slow :: #force_no_inline proc(p: ^Parser) -> bool {
 	}
 	lex_cp := lex_checkpoint(p)
 	is_idx := _is_unambiguously_index_signature(p)
-	lexer.rewind(&p.lex, lex_cp)
+	lex_rewind(p, lex_cp)
 	return is_idx
 }
 
 // Parse an index signature `[key: string]: Value;` (used in both interfaces/type literals and classes).
 @(require_results)
-parse_ts_index_signature :: proc(
+parse_ts_index_signature :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	mods: ^Modifiers,
@@ -1132,7 +1132,7 @@ parse_ts_index_signature :: proc(
 }
 
 // Consume `,` or `;` or ASI terminating a type member inside interfaces and type literals.
-parse_type_member_semicolon :: proc(p: ^Parser) {
+parse_type_member_semicolon :: proc "contextless" (p: ^Parser) {
 	if eat(p, .Comma) {
 		return
 	}
@@ -1141,7 +1141,7 @@ parse_type_member_semicolon :: proc(p: ^Parser) {
 
 // Parse a class `implements A, B<T>` heritage clause.
 @(require_results)
-parse_ts_implements_clause :: proc(p: ^Parser) -> []^ast.Ts_Class_Implements {
+parse_ts_implements_clause :: proc "contextless" (p: ^Parser) -> []^ast.Ts_Class_Implements {
 	_ = expect(p, .Implements)
 	items: Small_Buf(^ast.Ts_Class_Implements, 4) = ---
 	small_buf_init(&items)
@@ -1168,7 +1168,7 @@ parse_ts_implements_clause :: proc(p: ^Parser) -> []^ast.Ts_Class_Implements {
 // --- Internal Type Grammar Implementation ---
 
 @(private = "file", require_results)
-_parse_conditional_type :: #force_inline proc(p: ^Parser, start: u32, check_ty: ast.Ts_Type) -> ast.Ts_Type {
+_parse_conditional_type :: #force_inline proc "contextless" (p: ^Parser, start: u32, check_ty: ast.Ts_Type) -> ast.Ts_Type {
 	if intrinsics.unlikely(at(p, .Extends)) {
 		return _parse_conditional_type_slow(p, start, check_ty)
 	}
@@ -1176,7 +1176,7 @@ _parse_conditional_type :: #force_inline proc(p: ^Parser, start: u32, check_ty: 
 }
 
 @(private = "file", require_results)
-_parse_conditional_type_slow :: #force_no_inline proc(p: ^Parser, start: u32, check_ty: ast.Ts_Type) -> ast.Ts_Type {
+_parse_conditional_type_slow :: #force_no_inline proc "contextless" (p: ^Parser, start: u32, check_ty: ast.Ts_Type) -> ast.Ts_Type {
 	if ctx_has_disallow_conditional_types(p.ctx) ||
 		lexer.token_is_on_new_line(p.cur_tok) ||
 		!eat(p, .Extends) {
@@ -1212,7 +1212,7 @@ _parse_conditional_type_slow :: #force_no_inline proc(p: ^Parser, start: u32, ch
 }
 
 @(private = "file", require_results)
-_parse_function_or_constructor_type :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
+_parse_function_or_constructor_type :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	is_abstract := eat(p, .Abstract)
 	is_ctor := eat(p, .New)
@@ -1255,7 +1255,7 @@ _parse_function_or_constructor_type :: #force_no_inline proc(p: ^Parser) -> ast.
 }
 
 @(private = "file", require_results)
-_is_start_of_function_or_constructor_type :: #force_no_inline proc(p: ^Parser) -> bool {
+_is_start_of_function_or_constructor_type :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
 	#partial switch cur_kind(p) {
 	case .L_Angle, .New:
 		return true
@@ -1280,19 +1280,19 @@ _is_start_of_function_or_constructor_type :: #force_no_inline proc(p: ^Parser) -
 		// Fast lexer-only lookahead for common cases: `()`, `(...`, `(x: ...)`, `(x, ...)`, `(x?)`, `(x) =>`,
 		// plus quick rejection of object type literals `({ ok: true; ... })` before full binding-pattern rollback.
 		lex_cp := lex_checkpoint(p)
-		second := lexer.next_token(&p.lex).kind
+		second := lex_next_token(p).kind
 		decided := false
 		result := false
 		if second == .R_Paren || second == .Dot3 {
 			decided = true
 			result = true
 		} else if (is_binding_identifier(p, second) && !is_modifier_token_kind(second)) || second == .This {
-			third := lexer.next_token(&p.lex).kind
+			third := lex_next_token(p).kind
 			if third == .Colon || third == .Comma || third == .Question || third == .Eq {
 				decided = true
 				result = true
 			} else if third == .R_Paren {
-				fourth := lexer.next_token(&p.lex).kind
+				fourth := lex_next_token(p).kind
 				decided = true
 				result = fourth == .Arrow
 			} else {
@@ -1300,19 +1300,19 @@ _is_start_of_function_or_constructor_type :: #force_no_inline proc(p: ^Parser) -
 				result = false
 			}
 		} else if second == .L_Curly {
-			t1 := lexer.next_token(&p.lex).kind
+			t1 := lex_next_token(p).kind
 			if lexer.kind_is_identifier_name(t1) {
-				t2 := lexer.next_token(&p.lex).kind
+				t2 := lex_next_token(p).kind
 				if t2 != .Colon && t2 != .Comma && t2 != .R_Curly && t2 != .Eq {
 					decided = true
 					result = false
 				} else if t2 == .Colon {
-					t3 := lexer.next_token(&p.lex).kind
+					t3 := lex_next_token(p).kind
 					if !is_binding_identifier(p, t3) && t3 != .L_Curly && t3 != .L_Brack {
 						decided = true
 						result = false
 					} else if is_binding_identifier(p, t3) {
-						t4 := lexer.next_token(&p.lex).kind
+						t4 := lex_next_token(p).kind
 						if t4 != .Comma && t4 != .R_Curly && t4 != .Eq {
 							decided = true
 							result = false
@@ -1321,7 +1321,7 @@ _is_start_of_function_or_constructor_type :: #force_no_inline proc(p: ^Parser) -
 				}
 			}
 		}
-		lexer.rewind(&p.lex, lex_cp)
+		lex_rewind(p, lex_cp)
 		if decided {
 			return result
 		}
@@ -1345,7 +1345,7 @@ _is_start_of_function_or_constructor_type :: #force_no_inline proc(p: ^Parser) -
 }
 
 @(private = "file", require_results)
-_skip_parameter_start :: proc(p: ^Parser) -> bool {
+_skip_parameter_start :: proc "contextless" (p: ^Parser) -> bool {
 	if is_modifier_token_kind(cur_kind(p)) {
 		_ = parse_modifiers(p, false, false)
 	}
@@ -1364,7 +1364,7 @@ _skip_parameter_start :: proc(p: ^Parser) -> bool {
 }
 
 @(private = "file")
-_parse_ts_type_parameter_into :: proc(
+_parse_ts_type_parameter_into :: proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Ts_Type_Parameter,
 	allow_variance: bool,
@@ -1417,7 +1417,7 @@ _parse_ts_type_parameter_into :: proc(
 }
 
 @(private = "file", require_results)
-_parse_union_type_or_higher :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_union_type_or_higher :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	has_leading := eat(p, .Pipe)
 	first := _parse_intersection_type_or_higher(p)
@@ -1428,7 +1428,7 @@ _parse_union_type_or_higher :: proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_union_type_rest :: #force_no_inline proc(p: ^Parser, start: u32, first: ast.Ts_Type) -> ast.Ts_Type {
+_parse_union_type_rest :: #force_no_inline proc "contextless" (p: ^Parser, start: u32, first: ast.Ts_Type) -> ast.Ts_Type {
 	if !eat(p, .Pipe) {
 		slice := alloc_uninit_slice_1(p, ast.Ts_Type)
 		slice[0] = first
@@ -1466,7 +1466,7 @@ _parse_union_type_rest :: #force_no_inline proc(p: ^Parser, start: u32, first: a
 }
 
 @(private = "file", require_results)
-_parse_union_type_rest_many :: #force_no_inline proc(
+_parse_union_type_rest_many :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	first: ast.Ts_Type,
@@ -1495,7 +1495,7 @@ _parse_union_type_rest_many :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_intersection_type_or_higher :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_intersection_type_or_higher :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	has_leading := eat(p, .Amp)
 	first := _parse_type_operator_or_higher(p)
@@ -1506,7 +1506,7 @@ _parse_intersection_type_or_higher :: proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_intersection_type_rest :: #force_no_inline proc(p: ^Parser, start: u32, first: ast.Ts_Type) -> ast.Ts_Type {
+_parse_intersection_type_rest :: #force_no_inline proc "contextless" (p: ^Parser, start: u32, first: ast.Ts_Type) -> ast.Ts_Type {
 	if !eat(p, .Amp) {
 		slice := alloc_uninit_slice_1(p, ast.Ts_Type)
 		slice[0] = first
@@ -1544,7 +1544,7 @@ _parse_intersection_type_rest :: #force_no_inline proc(p: ^Parser, start: u32, f
 }
 
 @(private = "file", require_results)
-_parse_intersection_type_rest_many :: #force_no_inline proc(
+_parse_intersection_type_rest_many :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	first: ast.Ts_Type,
@@ -1573,7 +1573,7 @@ _parse_intersection_type_rest_many :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_type_operator_or_higher :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_type_operator_or_higher :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	tok := p.cur_tok
 	is_op_kw := tok.kind == .Keyof || tok.kind == .Unique || tok.kind == .Readonly || tok.kind == .Infer
 	if !is_op_kw || (lexer.token_is_escaped(tok) && peek_token(p).kind == .Dot) {
@@ -1612,7 +1612,7 @@ _parse_type_operator_or_higher :: proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_type_operator :: proc(p: ^Parser, op_span: sp.Span, op: ast.Ts_Type_Operator_Op) -> ast.Ts_Type {
+_parse_type_operator :: proc "contextless" (p: ^Parser, op_span: sp.Span, op: ast.Ts_Type_Operator_Op) -> ast.Ts_Type {
 	if !enter_depth(p) {
 		return make_invalid_ts_type(p, op_span, last_diag_idx(p))
 	}
@@ -1641,7 +1641,7 @@ _parse_type_operator :: proc(p: ^Parser, op_span: sp.Span, op: ast.Ts_Type_Opera
 }
 
 @(private = "file", require_results)
-_parse_infer_type :: proc(p: ^Parser, start: u32) -> ast.Ts_Type {
+_parse_infer_type :: proc "contextless" (p: ^Parser, start: u32) -> ast.Ts_Type {
 	param_start := cur_start(p)
 	name := parse_ts_type_binding_identifier(p, "type_parameter")
 	constraint := _parse_constraint_of_infer_type(p)
@@ -1664,7 +1664,7 @@ _parse_infer_type :: proc(p: ^Parser, start: u32) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_constraint_of_infer_type :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_constraint_of_infer_type :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	if !at(p, .Extends) {
 		return nil
 	}
@@ -1685,14 +1685,14 @@ _parse_constraint_of_infer_type :: proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_postfix_type_or_higher :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_postfix_type_or_higher :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	ty := _parse_non_array_type(p)
 	return _parse_postfix_type_rest(p, start, ty)
 }
 
 @(private = "file", require_results)
-_parse_postfix_type_rest :: #force_inline proc(p: ^Parser, start: u32, ty: ast.Ts_Type) -> ast.Ts_Type {
+_parse_postfix_type_rest :: #force_inline proc "contextless" (p: ^Parser, start: u32, ty: ast.Ts_Type) -> ast.Ts_Type {
 	k := cur_kind(p)
 	if intrinsics.unlikely(k == .L_Brack || k == .Bang || k == .Question) {
 		return _parse_postfix_type_rest_slow(p, start, ty)
@@ -1701,7 +1701,7 @@ _parse_postfix_type_rest :: #force_inline proc(p: ^Parser, start: u32, ty: ast.T
 }
 
 @(private = "file", require_results)
-_parse_postfix_type_rest_slow :: #force_no_inline proc(p: ^Parser, start: u32, ty_in: ast.Ts_Type) -> ast.Ts_Type {
+_parse_postfix_type_rest_slow :: #force_no_inline proc "contextless" (p: ^Parser, start: u32, ty_in: ast.Ts_Type) -> ast.Ts_Type {
 	ty := ty_in
 	for !lexer.token_is_on_new_line(p.cur_tok) && !has_fatal_error(p) {
 		k := cur_kind(p)
@@ -1757,7 +1757,7 @@ _parse_postfix_type_rest_slow :: #force_no_inline proc(p: ^Parser, start: u32, t
 }
 
 @(private = "file", require_results)
-_parse_postfix_jsdoc_type :: #force_no_inline proc(p: ^Parser, start: u32, ty: ast.Ts_Type) -> (ast.Ts_Type, bool) {
+_parse_postfix_jsdoc_type :: #force_no_inline proc "contextless" (p: ^Parser, start: u32, ty: ast.Ts_Type) -> (ast.Ts_Type, bool) {
 	if at(p, .Bang) {
 		bump_any(p)
 		span := enclose_span(end_span(p, start), ast.ts_type_span(ty))
@@ -1784,9 +1784,9 @@ _parse_postfix_jsdoc_type :: #force_no_inline proc(p: ^Parser, start: u32, ty: a
 		}
 	}
 	lex_cp := lex_checkpoint(p)
-	next := lexer.next_token(&p.lex)
+	next := lex_next_token(p)
 	if _is_start_of_type_tok(p, next.kind) {
-		lexer.rewind(&p.lex, lex_cp)
+		lex_rewind(p, lex_cp)
 		return ty, false
 	}
 	advance_to(p, next)
@@ -1799,7 +1799,7 @@ _parse_postfix_jsdoc_type :: #force_no_inline proc(p: ^Parser, start: u32, ty: a
 }
 
 @(private = "file", require_results)
-_parse_non_array_type :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_non_array_type :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	k := cur_kind(p)
 	#partial switch k {
 	case .Any,
@@ -1893,12 +1893,12 @@ _parse_non_array_type :: proc(p: ^Parser) -> ast.Ts_Type {
 		asserts_start := cur_start(p)
 		if !lexer.token_is_escaped(p.cur_tok) {
 			lex_cp := lex_checkpoint(p)
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			if !lexer.token_is_on_new_line(next) && lexer.kind_is_identifier_name(next.kind) {
 				advance_to(p, next)
 				return _parse_asserts_type_predicate(p, asserts_start)
 			}
-			lexer.rewind(&p.lex, lex_cp)
+			lex_rewind(p, lex_cp)
 		}
 		return _parse_type_reference(p)
 	}
@@ -1910,7 +1910,7 @@ _parse_non_array_type :: proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_keyword_type :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_keyword_type :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	tok := p.cur_tok
 	if intrinsics.unlikely(lexer.token_is_escaped(tok)) && peek_token(p).kind == .Dot {
 		return _parse_type_reference(p)
@@ -1920,7 +1920,7 @@ _parse_keyword_type :: proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_keyword_type_after_token :: proc(p: ^Parser, tok: lexer.Token) -> ast.Ts_Type {
+_parse_keyword_type_after_token :: proc "contextless" (p: ^Parser, tok: lexer.Token) -> ast.Ts_Type {
 	span := lexer.token_span(tok)
 	if intrinsics.unlikely(at(p, .Dot)) {
 		name := lexer.token_ident_str(&p.lex, tok)
@@ -1947,7 +1947,7 @@ _parse_keyword_type_after_token :: proc(p: ^Parser, tok: lexer.Token) -> ast.Ts_
 }
 
 @(private = "file", require_results)
-_parse_literal_type :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_literal_type :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	k := cur_kind(p)
 	lit: ast.Ts_Literal
@@ -1978,7 +1978,7 @@ _parse_literal_type :: proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_signed_literal_type :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_signed_literal_type :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	is_minus := at(p, .Minus)
 	bump_any(p) // consume `-` or `+`
@@ -2002,7 +2002,7 @@ _parse_signed_literal_type :: proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_template_literal_type :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
+_parse_template_literal_type :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	quasis: Small_Buf(ast.Template_Element, 4) = ---
 	small_buf_init(&quasis)
@@ -2079,7 +2079,7 @@ _parse_template_literal_type :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type
 }
 
 @(private = "file")
-_make_ts_template_element_into :: proc(
+_make_ts_template_element_into :: proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Template_Element,
 	tok: lexer.Token,
@@ -2108,8 +2108,8 @@ _make_ts_template_element_into :: proc(
 		return
 	}
 
-	raw_str, _, _ := lexer.token_template_raw(&p.lex, tok, p.alloc)
-	cooked := lexer.token_template_cooked(&p.lex, tok)
+	raw_str, _, _ := lex_template_raw(p, tok)
+	cooked := lex_template_cooked(p, tok)
 	flags += {.Has_Escapes}
 	if !cooked.valid {
 		flags += {.Cooked_Invalid}
@@ -2128,7 +2128,7 @@ _make_ts_template_element_into :: proc(
 }
 
 @(private = "file", require_results)
-_parse_type_query :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
+_parse_type_query :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	bump_any(p) // consume `typeof`
 
@@ -2163,7 +2163,7 @@ _parse_type_query :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_ts_import_type :: #force_no_inline proc(p: ^Parser) -> ^ast.Ts_Import_Type {
+_parse_ts_import_type :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Ts_Import_Type {
 	start := cur_start(p)
 	_ = expect(p, .Import)
 	open_span := lexer.token_span(p.cur_tok)
@@ -2216,7 +2216,7 @@ _parse_ts_import_type :: #force_no_inline proc(p: ^Parser) -> ^ast.Ts_Import_Typ
 }
 
 @(private = "file", require_results)
-_parse_ts_import_type_qualifier :: proc(p: ^Parser) -> ast.Ts_Import_Type_Qualifier {
+_parse_ts_import_type_qualifier :: proc "contextless" (p: ^Parser) -> ast.Ts_Import_Type_Qualifier {
 	start := cur_start(p)
 	first: ^ast.Ident_Name
 	if lexer.kind_is_identifier_name(cur_kind(p)) {
@@ -2247,7 +2247,7 @@ _parse_ts_import_type_qualifier :: proc(p: ^Parser) -> ast.Ts_Import_Type_Qualif
 }
 
 @(private = "file", require_results)
-_parse_ts_import_type_options :: proc(p: ^Parser) -> ^ast.Object_Expr {
+_parse_ts_import_type_options :: proc "contextless" (p: ^Parser) -> ^ast.Object_Expr {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if !expect(p, .L_Curly) {
@@ -2294,7 +2294,7 @@ _parse_ts_import_type_options :: proc(p: ^Parser) -> ^ast.Object_Expr {
 }
 
 @(private = "file", require_results)
-_parse_ts_import_type_attributes :: proc(p: ^Parser) -> ^ast.Object_Expr {
+_parse_ts_import_type_attributes :: proc "contextless" (p: ^Parser) -> ^ast.Object_Expr {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	bump_any(p) // consume `{`
@@ -2363,7 +2363,7 @@ _parse_ts_import_type_attributes :: proc(p: ^Parser) -> ^ast.Object_Expr {
 }
 
 @(private = "file", require_results)
-_is_start_of_mapped_type :: proc(p: ^Parser) -> bool {
+_is_start_of_mapped_type :: proc "contextless" (p: ^Parser) -> bool {
 	#partial switch cur_kind(p) {
 	case .Plus, .Minus:
 		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b &&
@@ -2378,10 +2378,10 @@ _is_start_of_mapped_type :: proc(p: ^Parser) -> bool {
 		}
 		lex_cp := lex_checkpoint(p)
 		ok :=
-			lexer.next_token(&p.lex).kind == .L_Brack &&
-			is_binding_identifier(p, lexer.next_token(&p.lex).kind) &&
-			lexer.next_token(&p.lex).kind == .In
-		lexer.rewind(&p.lex, lex_cp)
+			lex_next_token(p).kind == .L_Brack &&
+			is_binding_identifier(p, lex_next_token(p).kind) &&
+			lex_next_token(p).kind == .In
+		lex_rewind(p, lex_cp)
 		return ok
 	case .L_Brack:
 		if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b &&
@@ -2390,16 +2390,16 @@ _is_start_of_mapped_type :: proc(p: ^Parser) -> bool {
 		}
 		lex_cp := lex_checkpoint(p)
 		ok :=
-			is_binding_identifier(p, lexer.next_token(&p.lex).kind) &&
-			lexer.next_token(&p.lex).kind == .In
-		lexer.rewind(&p.lex, lex_cp)
+			is_binding_identifier(p, lex_next_token(p).kind) &&
+			lex_next_token(p).kind == .In
+		lex_rewind(p, lex_cp)
 		return ok
 	}
 	return false
 }
 
 @(private = "file", require_results)
-_parse_mapped_type :: #force_no_inline proc(p: ^Parser, open_span: sp.Span) -> ast.Ts_Type {
+_parse_mapped_type :: #force_no_inline proc "contextless" (p: ^Parser, open_span: sp.Span) -> ast.Ts_Type {
 	start := open_span.start
 	readonly_mod := ast.Ts_Mapped_Type_Modifier.None
 	if eat(p, .Readonly) {
@@ -2481,7 +2481,7 @@ _parse_mapped_type :: #force_no_inline proc(p: ^Parser, open_span: sp.Span) -> a
 }
 
 @(private = "file", require_results)
-_parse_type_literal_member_checked :: #force_inline proc(p: ^Parser) -> ast.Ts_Signature {
+_parse_type_literal_member_checked :: #force_inline proc "contextless" (p: ^Parser) -> ast.Ts_Signature {
 	before_start := cur_start(p)
 	before_kind := cur_kind(p)
 	sig := parse_ts_type_member(p)
@@ -2494,7 +2494,7 @@ _parse_type_literal_member_checked :: #force_inline proc(p: ^Parser) -> ast.Ts_S
 }
 
 @(private = "file", require_results)
-_parse_type_literal :: #force_no_inline proc(p: ^Parser, open_span: sp.Span) -> ast.Ts_Type {
+_parse_type_literal :: #force_no_inline proc "contextless" (p: ^Parser, open_span: sp.Span) -> ast.Ts_Type {
 	member_slice: []ast.Ts_Signature
 
 	if !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
@@ -2545,7 +2545,7 @@ _parse_type_literal :: #force_no_inline proc(p: ^Parser, open_span: sp.Span) -> 
 }
 
 @(private = "file", require_results)
-_parse_type_literal_rest :: #force_no_inline proc(
+_parse_type_literal_rest :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	m0: ast.Ts_Signature,
 	m1: ast.Ts_Signature,
@@ -2573,7 +2573,7 @@ _parse_type_literal_rest :: #force_no_inline proc(
 }
 
 @(private = "file")
-_check_tuple_elem_optional :: #force_inline proc(p: ^Parser, elem: ast.Ts_Tuple_Elem, has_seen_optional: ^bool) {
+_check_tuple_elem_optional :: #force_inline proc "contextless" (p: ^Parser, elem: ast.Ts_Tuple_Elem, has_seen_optional: ^bool) {
 	is_opt_or_rest := false
 	is_opt := false
 	#partial switch v in elem {
@@ -2597,7 +2597,7 @@ _check_tuple_elem_optional :: #force_inline proc(p: ^Parser, elem: ast.Ts_Tuple_
 }
 
 @(private = "file", require_results)
-_parse_tuple_type :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
+_parse_tuple_type :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	bump_any(p) // consume `[`
@@ -2654,7 +2654,7 @@ _parse_tuple_type :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_tuple_type_rest :: #force_no_inline proc(
+_parse_tuple_type_rest :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	e0: ast.Ts_Tuple_Elem,
 	e1: ast.Ts_Tuple_Elem,
@@ -2680,7 +2680,7 @@ _parse_tuple_type_rest :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_tuple_element :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Tuple_Elem {
+_parse_tuple_element :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Ts_Tuple_Elem {
 	start := cur_start(p)
 	is_rest := eat(p, .Dot3)
 
@@ -2803,7 +2803,7 @@ _parse_tuple_element :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Tuple_Elem {
 }
 
 @(private = "file", require_results)
-_convert_type_to_tuple_element :: proc(p: ^Parser, ty: ast.Ts_Type) -> ast.Ts_Tuple_Elem {
+_convert_type_to_tuple_element :: proc "contextless" (p: ^Parser, ty: ast.Ts_Type) -> ast.Ts_Tuple_Elem {
 	if jn, ok := ty.(^ast.Jsdoc_Nullable_Type); ok && jn != nil && jn.postfix {
 		return alloc_node(p, ast.Ts_Optional_Type{
 			span            = jn.span,
@@ -2814,7 +2814,7 @@ _convert_type_to_tuple_element :: proc(p: ^Parser, ty: ast.Ts_Type) -> ast.Ts_Tu
 }
 
 @(private = "file", require_results)
-_is_next_colon_or_question_colon :: proc(p: ^Parser) -> bool {
+_is_next_colon_or_question_colon :: proc "contextless" (p: ^Parser) -> bool {
 	if b, has_b := lexer.peek_next_non_hspace_ascii(&p.lex); has_b {
 		if b == ':' {
 			return true
@@ -2824,14 +2824,14 @@ _is_next_colon_or_question_colon :: proc(p: ^Parser) -> bool {
 		}
 	}
 	lex_cp := lex_checkpoint(p)
-	next := lexer.next_token(&p.lex).kind
-	ok := next == .Colon || (next == .Question && lexer.next_token(&p.lex).kind == .Colon)
-	lexer.rewind(&p.lex, lex_cp)
+	next := lex_next_token(p).kind
+	ok := next == .Colon || (next == .Question && lex_next_token(p).kind == .Colon)
+	lex_rewind(p, lex_cp)
 	return ok
 }
 
 @(private = "file", require_results)
-_parse_ts_type_from_identifier :: proc(p: ^Parser, ident_span: sp.Span, name: string) -> ast.Ts_Type #no_bounds_check {
+_parse_ts_type_from_identifier :: proc "contextless" (p: ^Parser, ident_span: sp.Span, name: string) -> ast.Ts_Type #no_bounds_check {
 	start := ident_span.start
 	k := cur_kind(p)
 	if intrinsics.likely(_LEAF_TS_TYPE_STOP_LUT[u8(k)]) {
@@ -2887,7 +2887,7 @@ _parse_ts_type_from_identifier :: proc(p: ^Parser, ident_span: sp.Span, name: st
 }
 
 @(private = "file", require_results)
-_parse_ts_type_after_postfix :: proc(p: ^Parser, start: u32, ty_in: ast.Ts_Type) -> ast.Ts_Type {
+_parse_ts_type_after_postfix :: proc "contextless" (p: ^Parser, start: u32, ty_in: ast.Ts_Type) -> ast.Ts_Type {
 	ty := ty_in
 	if at(p, .Amp) {
 		ty = _parse_intersection_type_rest(p, start, ty)
@@ -2899,7 +2899,7 @@ _parse_ts_type_after_postfix :: proc(p: ^Parser, start: u32, ty_in: ast.Ts_Type)
 }
 
 @(private = "file", require_results)
-_parse_parenthesized_type :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_parenthesized_type :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	bump_any(p) // consume `(`
@@ -2915,7 +2915,7 @@ _parse_parenthesized_type :: proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_type_reference :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_type_reference :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	if !at(p, .This) && !lexer.kind_is_identifier_name(cur_kind(p)) {
 		tok_span := lexer.token_span(p.cur_tok)
@@ -2942,7 +2942,7 @@ _parse_type_reference :: proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_type_reference_with_name :: proc(
+_parse_type_reference_with_name :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	tn: ast.Ts_Type_Name,
@@ -2962,7 +2962,7 @@ _parse_type_reference_with_name :: proc(
 }
 
 @(private = "file", require_results)
-_parse_type_arguments_of_type_reference :: proc(p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
+_parse_type_arguments_of_type_reference :: proc "contextless" (p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
 	if lexer.token_is_on_new_line(p.cur_tok) {
 		return nil
 	}
@@ -2995,7 +2995,7 @@ _parse_type_arguments_of_type_reference :: proc(p: ^Parser) -> ^ast.Ts_Type_Para
 }
 
 @(private = "file", require_results)
-_parse_type_arguments_worker :: proc(p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
+_parse_type_arguments_worker :: proc "contextless" (p: ^Parser) -> ^ast.Ts_Type_Parameter_Instantiation {
 	if !re_lex_ts_l_angle(p) {
 		return nil
 	}
@@ -3010,14 +3010,14 @@ _parse_type_arguments_worker :: proc(p: ^Parser) -> ^ast.Ts_Type_Parameter_Insta
 }
 
 @(private = "file", cold, require_results)
-_parse_type_argument_reserved_error :: #force_no_inline proc(p: ^Parser) -> ast.Ts_Type {
+_parse_type_argument_reserved_error :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	tok_span := lexer.token_span(p.cur_tok)
 	unexpected(p)
 	return make_invalid_ts_type(p, tok_span, last_diag_idx(p))
 }
 
 @(private = "file", require_results)
-_parse_type_argument :: #force_inline proc(p: ^Parser) -> ast.Ts_Type {
+_parse_type_argument :: #force_inline proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	if intrinsics.unlikely(is_reserved_type_argument_start(p, cur_kind(p))) {
 		return _parse_type_argument_reserved_error(p)
 	}
@@ -3025,7 +3025,7 @@ _parse_type_argument :: #force_inline proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_return_type :: proc(p: ^Parser, sep: lexer.Token_Kind) -> ast.Ts_Type {
+_parse_return_type :: proc "contextless" (p: ^Parser, sep: lexer.Token_Kind) -> ast.Ts_Type {
 	_ = expect(p, sep)
 	prev := ctx_with(p, {}, {.Disallow_Conditional_Types, .Await, .Yield})
 	defer ctx_restore(p, prev)
@@ -3033,7 +3033,7 @@ _parse_return_type :: proc(p: ^Parser, sep: lexer.Token_Kind) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_type_or_type_predicate :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_type_or_type_predicate :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	tok := p.cur_tok
 	pred_name: ast.Ts_Type_Predicate_Name
@@ -3123,7 +3123,7 @@ _parse_type_or_type_predicate :: proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_try_parse_type_predicate_prefix :: proc(p: ^Parser) -> ast.Ts_Type_Predicate_Name {
+_try_parse_type_predicate_prefix :: proc "contextless" (p: ^Parser) -> ast.Ts_Type_Predicate_Name {
 	if !lexer.kind_is_identifier_name(cur_kind(p)) {
 		return nil
 	}
@@ -3141,7 +3141,7 @@ _try_parse_type_predicate_prefix :: proc(p: ^Parser) -> ast.Ts_Type_Predicate_Na
 }
 
 @(private = "file", require_results)
-_parse_type_predicate_name :: proc(p: ^Parser) -> ast.Ts_Type_Predicate_Name {
+_parse_type_predicate_name :: proc "contextless" (p: ^Parser) -> ast.Ts_Type_Predicate_Name {
 	k := cur_kind(p)
 	if k == .This {
 		span := lexer.token_span(p.cur_tok)
@@ -3153,7 +3153,7 @@ _parse_type_predicate_name :: proc(p: ^Parser) -> ast.Ts_Type_Predicate_Name {
 }
 
 @(private = "file", require_results)
-_check_type_predicate_ident :: proc(
+_check_type_predicate_ident :: proc "contextless" (
 	p: ^Parser,
 	kind: lexer.Token_Kind,
 	ident: ^ast.Ident_Name,
@@ -3171,7 +3171,7 @@ _check_type_predicate_ident :: proc(
 }
 
 @(private = "file", require_results)
-_parse_this_type_predicate :: proc(p: ^Parser, start: u32, this_ty: ^ast.Ts_This_Type) -> ast.Ts_Type {
+_parse_this_type_predicate :: proc "contextless" (p: ^Parser, start: u32, this_ty: ^ast.Ts_This_Type) -> ast.Ts_Type {
 	bump_any(p) // consume `is`
 	ty := parse_ts_type(p)
 	span := span_enclosing(end_span(p, start), this_ty.span, ast.ts_type_span(ty))
@@ -3184,7 +3184,7 @@ _parse_this_type_predicate :: proc(p: ^Parser, start: u32, this_ty: ^ast.Ts_This
 }
 
 @(private = "file", require_results)
-_parse_asserts_type_predicate :: proc(p: ^Parser, asserts_start: u32) -> ast.Ts_Type {
+_parse_asserts_type_predicate :: proc "contextless" (p: ^Parser, asserts_start: u32) -> ast.Ts_Type {
 	param_name := _parse_type_predicate_name(p)
 	ann: ast.Ts_Type
 	if at(p, .Is) && !lexer.token_is_on_new_line(p.cur_tok) && !lexer.token_is_escaped(p.cur_tok) {
@@ -3204,7 +3204,7 @@ _parse_asserts_type_predicate :: proc(p: ^Parser, asserts_start: u32) -> ast.Ts_
 }
 
 @(private = "file", require_results)
-_parse_jsdoc_unknown_or_nullable_type :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_jsdoc_unknown_or_nullable_type :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	start := cur_start(p)
 	bump_any(p) // consume `?`
 	#partial switch cur_kind(p) {
@@ -3220,7 +3220,7 @@ _parse_jsdoc_unknown_or_nullable_type :: proc(p: ^Parser) -> ast.Ts_Type {
 }
 
 @(private = "file", require_results)
-_parse_jsdoc_non_nullable_type :: proc(p: ^Parser) -> ast.Ts_Type {
+_parse_jsdoc_non_nullable_type :: proc "contextless" (p: ^Parser) -> ast.Ts_Type {
 	if !enter_depth(p) {
 		return make_invalid_ts_type(p, lexer.token_span(p.cur_tok), last_diag_idx(p))
 	}
@@ -3239,7 +3239,7 @@ _parse_jsdoc_non_nullable_type :: proc(p: ^Parser) -> ast.Ts_Type {
 // --- Type Member Signature Helpers ---
 
 @(private = "file", require_results)
-_parse_signature_member :: proc(p: ^Parser, start: u32, is_ctor: bool) -> ast.Ts_Signature {
+_parse_signature_member :: proc "contextless" (p: ^Parser, start: u32, is_ctor: bool) -> ast.Ts_Signature {
 	type_params := parse_ts_type_parameters(p, false, true)
 	this_param, params := parse_formal_parameters_with_this(p, .Signature, false)
 	if is_ctor && this_param != nil {
@@ -3276,7 +3276,7 @@ _parse_signature_member :: proc(p: ^Parser, start: u32, is_ctor: bool) -> ast.Ts
 }
 
 @(private = "file", require_results)
-_parse_getter_setter_signature_member :: proc(
+_parse_getter_setter_signature_member :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	kind: ast.Ts_Method_Signature_Kind,
@@ -3332,7 +3332,7 @@ _parse_getter_setter_signature_member :: proc(
 }
 
 @(private = "file", require_results)
-_parse_property_or_method_signature :: proc(
+_parse_property_or_method_signature :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	mods: ^Modifiers,
@@ -3393,20 +3393,20 @@ _parse_property_or_method_signature :: proc(
 }
 
 @(private = "file", require_results)
-_is_unambiguously_index_signature :: proc(p: ^Parser) -> bool {
-	k := lexer.next_token(&p.lex).kind
+_is_unambiguously_index_signature :: proc "contextless" (p: ^Parser) -> bool {
+	k := lex_next_token(p).kind
 	if k == .Dot3 {
 		return true
 	}
 	if is_modifier_token_kind(k) {
-		k = lexer.next_token(&p.lex).kind
+		k = lex_next_token(p).kind
 		if is_binding_identifier(p, k) {
 			return true
 		}
 	} else if !is_binding_identifier(p, k) {
 		return false
 	} else {
-		k = lexer.next_token(&p.lex).kind
+		k = lex_next_token(p).kind
 	}
 	if k == .Colon || k == .Comma {
 		return true
@@ -3414,12 +3414,12 @@ _is_unambiguously_index_signature :: proc(p: ^Parser) -> bool {
 	if k != .Question {
 		return false
 	}
-	after_q := lexer.next_token(&p.lex).kind
+	after_q := lex_next_token(p).kind
 	return after_q == .Colon || after_q == .Comma || after_q == .R_Brack
 }
 
 @(private = "file", require_results)
-_parse_ts_index_signature_name :: proc(p: ^Parser) -> ^ast.Ts_Index_Signature_Name {
+_parse_ts_index_signature_name :: proc "contextless" (p: ^Parser) -> ^ast.Ts_Index_Signature_Name {
 	start := cur_start(p)
 	ident := parse_binding_identifier(p)
 	if at(p, .Question) {
@@ -3440,7 +3440,7 @@ _parse_ts_index_signature_name :: proc(p: ^Parser) -> ^ast.Ts_Index_Signature_Na
 }
 
 @(private = "file", require_results)
-_parse_ts_class_implement_item :: proc(p: ^Parser) -> ^ast.Ts_Class_Implements {
+_parse_ts_class_implement_item :: proc "contextless" (p: ^Parser) -> ^ast.Ts_Class_Implements {
 	start := cur_start(p)
 	k := cur_kind(p)
 	if !is_identifier_reference(p, k) {
@@ -3517,24 +3517,24 @@ _is_start_of_type_token :: proc "contextless" (k: lexer.Token_Kind) -> bool {
 }
 
 @(private = "file", require_results)
-_is_start_of_type :: #force_inline proc(p: ^Parser) -> bool {
+_is_start_of_type :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 	return _is_start_of_type_tok(p, cur_kind(p))
 }
 
 @(private = "file", require_results)
-_is_start_of_type_tok :: proc(p: ^Parser, k: lexer.Token_Kind) -> bool {
+_is_start_of_type_tok :: proc "contextless" (p: ^Parser, k: lexer.Token_Kind) -> bool {
 	#partial switch k {
 	case .Minus, .Plus:
 		return lexer.kind_is_number(peek_token(p).kind)
 	case .L_Paren:
 		lex_cp := lex_checkpoint(p)
-		defer lexer.rewind(&p.lex, lex_cp)
-		inner_k := lexer.next_token(&p.lex).kind
+		defer lex_rewind(p, lex_cp)
+		inner_k := lex_next_token(p).kind
 		for inner_k == .L_Paren {
-			inner_k = lexer.next_token(&p.lex).kind
+			inner_k = lex_next_token(p).kind
 		}
 		if inner_k == .Minus || inner_k == .Plus {
-			return lexer.kind_is_number(lexer.next_token(&p.lex).kind)
+			return lexer.kind_is_number(lex_next_token(p).kind)
 		}
 		return(
 			inner_k == .R_Paren ||

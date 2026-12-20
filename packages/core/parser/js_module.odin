@@ -12,7 +12,7 @@ import "mimir:str"
 // Parse an ES module `import` declaration (side-effect, default, namespace, named, phase imports,
 // `import type`, `import [type] X = ...`, and `with`/`assert` clause).
 @(require_results)
-parse_import_declaration :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+parse_import_declaration :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Stmt {
 	start := cur_start(p)
 	kw_span := lexer.token_span(p.cur_tok)
 	reject_escaped_keyword(p, p.cur_tok)
@@ -68,7 +68,7 @@ parse_import_declaration :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 		}
 		if !handled {
 			lex_cp := lex_checkpoint(p)
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			if next.kind == .L_Curly || next.kind == .Star {
 				import_kind = .Type
 				advance_to(p, next)
@@ -79,16 +79,16 @@ parse_import_declaration :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 				// `import type from from "mod"` -> type-only default import named `from`;
 				// `import type from "mod"` -> value default import named `type`.
 				lex_cp2 := lex_checkpoint(p)
-				is_type_from := lexer.next_token(&p.lex).kind == .From
+				is_type_from := lex_next_token(p).kind == .From
 				if is_type_from {
-					lexer.rewind(&p.lex, lex_cp2)
+					lex_rewind(p, lex_cp2)
 					import_kind = .Type
 					advance_to(p, next)
 				} else {
-					lexer.rewind(&p.lex, lex_cp)
+					lex_rewind(p, lex_cp)
 				}
 			} else {
-				lexer.rewind(&p.lex, lex_cp)
+				lex_rewind(p, lex_cp)
 			}
 		}
 	}
@@ -189,7 +189,7 @@ parse_import_declaration :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 
 // Parse an optional `with { ... }` or same-line `assert { ... }` import attributes clause.
 @(require_results)
-parse_with_clause :: proc(p: ^Parser) -> ^ast.With_Clause {
+parse_with_clause :: proc "contextless" (p: ^Parser) -> ^ast.With_Clause {
 	keyword: ast.With_Clause_Keyword
 	if at(p, .With) && !lexer.token_is_escaped(p.cur_tok) {
 		keyword = .With
@@ -314,7 +314,7 @@ parse_with_clause :: proc(p: ^Parser) -> ^ast.With_Clause {
 // Parse an ES module `export` declaration (`default`, `* [as] from`, `{ ... } [from]`,
 // TS `export =`, `export as namespace`, `export type`, or `<declaration>`).
 @(require_results)
-parse_export_declaration :: #force_no_inline proc(p: ^Parser, decorators: []^ast.Decorator) -> ast.Stmt {
+parse_export_declaration :: #force_no_inline proc "contextless" (p: ^Parser, decorators: []^ast.Decorator) -> ast.Stmt {
 	start := cur_start(p)
 	if intrinsics.unlikely(len(decorators) > 0) {
 		return _parse_decorated_export_declaration(p, start, decorators)
@@ -460,7 +460,7 @@ parse_export_declaration :: #force_no_inline proc(p: ^Parser, decorators: []^ast
 }
 
 @(private = "file", cold)
-_export_in_script_error :: #force_no_inline proc(p: ^Parser, kw_span: sp.Span) {
+_export_in_script_error :: #force_no_inline proc "contextless" (p: ^Parser, kw_span: sp.Span) {
 	_ = error_at(
 		p,
 		diag.DIAG_P_INVALID_IMPORT_EXPORT,
@@ -471,9 +471,9 @@ _export_in_script_error :: #force_no_inline proc(p: ^Parser, kw_span: sp.Span) {
 }
 
 @(private = "file", cold, require_results)
-_parse_export_type_slow :: #force_no_inline proc(p: ^Parser, start: u32) -> ast.Stmt {
+_parse_export_type_slow :: #force_no_inline proc "contextless" (p: ^Parser, start: u32) -> ast.Stmt {
 	lex_cp := lex_checkpoint(p)
-	next := lexer.next_token(&p.lex)
+	next := lex_next_token(p)
 	if next.kind == .L_Curly {
 		advance_to(p, next)
 		return _parse_export_named_or_from_declaration(p, start, nil, .Type)
@@ -482,7 +482,7 @@ _parse_export_type_slow :: #force_no_inline proc(p: ^Parser, start: u32) -> ast.
 		advance_to(p, next)
 		return _parse_export_all_declaration(p, start, nil, .Type)
 	}
-	lexer.rewind(&p.lex, lex_cp)
+	lex_rewind(p, lex_cp)
 	empty_mods := modifiers_empty()
 	decl: ast.Decl = parse_ts_type_alias_declaration(p, cur_start(p), &empty_mods)
 	span := end_span(p, start)
@@ -498,7 +498,7 @@ _parse_export_type_slow :: #force_no_inline proc(p: ^Parser, start: u32) -> ast.
 }
 
 @(private = "file", cold, require_results)
-_parse_decorated_export_declaration :: #force_no_inline proc(
+_parse_decorated_export_declaration :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	export_start: u32,
 	decorators: []^ast.Decorator,
@@ -529,7 +529,7 @@ _parse_decorated_export_declaration :: #force_no_inline proc(
 		}
 		if at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
 			lex_cp := lex_checkpoint(p)
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			if next.kind == .L_Curly {
 				advance_to(p, next)
 				return _parse_export_named_or_from_declaration(p, start, decorators, .Type)
@@ -538,7 +538,7 @@ _parse_decorated_export_declaration :: #force_no_inline proc(
 				advance_to(p, next)
 				return _parse_export_all_declaration(p, start, decorators, .Type)
 			}
-			lexer.rewind(&p.lex, lex_cp)
+			lex_rewind(p, lex_cp)
 		}
 	}
 
@@ -564,7 +564,7 @@ _parse_decorated_export_declaration :: #force_no_inline proc(
 
 // Parse a ModuleExportName (IdentifierName or, when allow_string is true, StringLiteral without lone surrogates).
 @(require_results)
-parse_module_export_name :: proc(p: ^Parser, allow_string: bool) -> ast.Module_Export_Name {
+parse_module_export_name :: proc "contextless" (p: ^Parser, allow_string: bool) -> ast.Module_Export_Name {
 	if allow_string && at(p, .Str) {
 		lit := parse_string_literal(p)
 		if str.js_str_has_lone_surrogate(lit.value) {
@@ -597,7 +597,7 @@ parse_module_export_name :: proc(p: ^Parser, allow_string: bool) -> ast.Module_E
 // --- Internal Module Helpers ---
 
 @(private = "file", require_results)
-_is_async_function_ahead :: proc(p: ^Parser) -> bool {
+_is_async_function_ahead :: proc "contextless" (p: ^Parser) -> bool {
 	if !at(p, .Async) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
@@ -606,26 +606,26 @@ _is_async_function_ahead :: proc(p: ^Parser) -> bool {
 }
 
 @(private = "file", require_results)
-_is_source_phase_import :: proc(p: ^Parser) -> bool {
+_is_source_phase_import :: proc "contextless" (p: ^Parser) -> bool {
 	if !at(p, .Source) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
 	lex_cp := lex_checkpoint(p)
-	t1 := lexer.next_token(&p.lex)
+	t1 := lex_next_token(p)
 	ok := false
 	if t1.kind == .From {
 		// `import source from from "mod"` -> phase import with binding `from`;
 		// `import source from "mod"` -> default import named `source`.
-		ok = lexer.next_token(&p.lex).kind == .From
+		ok = lex_next_token(p).kind == .From
 	} else if t1.kind != .Comma && is_binding_identifier(p, t1.kind) {
 		ok = true
 	}
-	lexer.rewind(&p.lex, lex_cp)
+	lex_rewind(p, lex_cp)
 	return ok
 }
 
 @(private = "file", require_results)
-_parse_import_namespace_specifier :: proc(p: ^Parser) -> ^ast.Import_Namespace_Specifier {
+_parse_import_namespace_specifier :: proc "contextless" (p: ^Parser) -> ^ast.Import_Namespace_Specifier {
 	ns_start := cur_start(p)
 	_ = expect(p, .Star)
 	_expect_contextual(p, .As)
@@ -637,7 +637,7 @@ _parse_import_namespace_specifier :: proc(p: ^Parser) -> ^ast.Import_Namespace_S
 }
 
 @(private = "file")
-_parse_named_import_specifiers :: proc(
+_parse_named_import_specifiers :: proc "contextless" (
 	p: ^Parser,
 	specs: ^Small_Buf(ast.Import_Decl_Spec, $N),
 	decl_import_kind: ast.Import_Or_Export_Kind,
@@ -676,15 +676,15 @@ _parse_named_import_specifiers :: proc(
 			}
 			if !handled {
 				lex_cp := lex_checkpoint(p)
-				next := lexer.next_token(&p.lex)
+				next := lex_next_token(p)
 				is_type_mod := false
 				if next.kind == .As && !lexer.token_is_escaped(next) {
 					lex_cp2 := lex_checkpoint(p)
-					t2 := lexer.next_token(&p.lex)
+					t2 := lex_next_token(p)
 					if t2.kind == .As && !lexer.token_is_escaped(t2) {
 						is_type_mod = true
 					}
-					lexer.rewind(&p.lex, lex_cp2)
+					lex_rewind(p, lex_cp2)
 				} else if next.kind == .Str || lexer.kind_is_identifier_name(next.kind) {
 					is_type_mod = true
 				}
@@ -700,7 +700,7 @@ _parse_named_import_specifiers :: proc(
 					spec_import_kind = .Type
 					advance_to(p, next)
 				} else {
-					lexer.rewind(&p.lex, lex_cp)
+					lex_rewind(p, lex_cp)
 				}
 			}
 		}
@@ -789,7 +789,7 @@ _parse_named_import_specifiers :: proc(
 }
 
 @(private = "file", require_results)
-_parse_export_default_declaration :: #force_no_inline proc(
+_parse_export_default_declaration :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	decorators: []^ast.Decorator,
@@ -901,7 +901,7 @@ _parse_export_default_declaration :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_export_all_declaration :: #force_no_inline proc(
+_parse_export_all_declaration :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	decorators: []^ast.Decorator,
@@ -947,7 +947,7 @@ _parse_export_all_declaration :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_export_named_or_from_declaration :: #force_no_inline proc(
+_parse_export_named_or_from_declaration :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	decorators: []^ast.Decorator,
@@ -1002,15 +1002,15 @@ _parse_export_named_or_from_declaration :: #force_no_inline proc(
 			}
 			if !handled {
 				lex_cp := lex_checkpoint(p)
-				next := lexer.next_token(&p.lex)
+				next := lex_next_token(p)
 				is_type_mod := false
 				if next.kind == .As && !lexer.token_is_escaped(next) {
 					lex_cp2 := lex_checkpoint(p)
-					t2 := lexer.next_token(&p.lex)
+					t2 := lex_next_token(p)
 					if t2.kind == .As && !lexer.token_is_escaped(t2) {
 						is_type_mod = true
 					}
-					lexer.rewind(&p.lex, lex_cp2)
+					lex_rewind(p, lex_cp2)
 				} else if next.kind == .Str || lexer.kind_is_identifier_name(next.kind) {
 					is_type_mod = true
 				}
@@ -1026,7 +1026,7 @@ _parse_export_named_or_from_declaration :: #force_no_inline proc(
 					spec_export_kind = .Type
 					advance_to(p, next)
 				} else {
-					lexer.rewind(&p.lex, lex_cp)
+					lex_rewind(p, lex_cp)
 				}
 			}
 		}
@@ -1158,7 +1158,7 @@ _parse_export_named_or_from_declaration :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_module_binding_ident :: proc(p: ^Parser) -> ^ast.Binding_Ident {
+_parse_module_binding_ident :: proc "contextless" (p: ^Parser) -> ^ast.Binding_Ident {
 	if is_binding_identifier(p, cur_kind(p)) || lexer.kind_is_identifier_name(cur_kind(p)) {
 		return parse_binding_identifier(p)
 	}
@@ -1176,7 +1176,7 @@ _parse_module_binding_ident :: proc(p: ^Parser) -> ^ast.Binding_Ident {
 }
 
 @(private = "file", require_results)
-_parse_module_specifier_string :: proc(p: ^Parser) -> ^ast.String_Literal {
+_parse_module_specifier_string :: proc "contextless" (p: ^Parser) -> ^ast.String_Literal {
 	if at(p, .Str) {
 		return parse_string_literal(p)
 	}
@@ -1194,7 +1194,7 @@ _parse_module_specifier_string :: proc(p: ^Parser) -> ^ast.String_Literal {
 }
 
 @(private = "file", require_results)
-_eat_contextual :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+_eat_contextual :: #force_inline proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) -> bool {
 	if at(p, kind) && !lexer.token_is_escaped(p.cur_tok) {
 		bump_any(p)
 		return true
@@ -1203,7 +1203,7 @@ _eat_contextual :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> boo
 }
 
 @(private = "file")
-_expect_contextual :: proc(p: ^Parser, kind: lexer.Token_Kind) {
+_expect_contextual :: proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) {
 	if at(p, kind) {
 		if lexer.token_is_escaped(p.cur_tok) {
 			_ = error_at(
@@ -1222,7 +1222,7 @@ _expect_contextual :: proc(p: ^Parser, kind: lexer.Token_Kind) {
 
 // Allocate a distinct AST node copy so shorthand `export { a }` never shares a Node_Id between `local` and `exported`.
 @(private = "file", require_results)
-_clone_module_export_name :: proc(p: ^Parser, n: ast.Module_Export_Name) -> ast.Module_Export_Name {
+_clone_module_export_name :: proc "contextless" (p: ^Parser, n: ast.Module_Export_Name) -> ast.Module_Export_Name {
 	switch v in n {
 	case ^ast.Ident_Name:
 		if v != nil {

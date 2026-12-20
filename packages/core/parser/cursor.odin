@@ -3,6 +3,8 @@
 package parser
 
 import "base:intrinsics"
+import "base:runtime"
+import "core:mem"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
@@ -80,17 +82,17 @@ cur_src :: #force_inline proc "contextless" (p: ^Parser) -> string {
 }
 
 @(require_results)
-cur_ident_str :: #force_inline proc(p: ^Parser) -> string {
+cur_ident_str :: #force_inline proc "contextless" (p: ^Parser) -> string {
 	return lexer.token_ident_str_unchecked(&p.lex, p.cur_tok)
 }
 
 @(require_results)
-cur_plain_ident_str :: #force_inline proc(p: ^Parser) -> string {
+cur_plain_ident_str :: #force_inline proc "contextless" (p: ^Parser) -> string {
 	return lexer.token_plain_ident_str_unchecked(&p.lex, p.cur_tok)
 }
 
 @(require_results)
-cur_string_val :: #force_inline proc(p: ^Parser) -> str.JS_String {
+cur_string_val :: #force_inline proc "contextless" (p: ^Parser) -> str.JS_String {
 	return lexer.token_string_value(&p.lex, p.cur_tok)
 }
 
@@ -102,14 +104,14 @@ at :: #force_inline proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) -> b
 // --- Cursor movement & expectations ---
 
 // Emit DIAG_P_ESCAPED_KEYWORD if tok contains Unicode escape sequences in a keyword position.
-reject_escaped_keyword :: #force_inline proc(p: ^Parser, tok: lexer.Token) {
+reject_escaped_keyword :: #force_inline proc "contextless" (p: ^Parser, tok: lexer.Token) {
 	if intrinsics.unlikely(lexer.token_is_escaped(tok)) {
 		_reject_escaped_keyword_cold(p, tok)
 	}
 }
 
 @(private = "file", cold)
-_reject_escaped_keyword_cold :: proc(p: ^Parser, tok: lexer.Token) {
+_reject_escaped_keyword_cold :: #force_no_inline proc "contextless" (p: ^Parser, tok: lexer.Token) {
 	_ = error_at(
 		p,
 		diag.DIAG_P_ESCAPED_KEYWORD,
@@ -120,22 +122,22 @@ _reject_escaped_keyword_cold :: proc(p: ^Parser, tok: lexer.Token) {
 }
 
 // Advance the cursor by one token in place (2-arg Token_Cursor, 64-bit span store).
-advance :: #force_inline proc(p: ^Parser) {
+advance :: #force_inline proc "contextless" (p: ^Parser) {
 	lexer.advance_token_into(&p.lex, (^lexer.Token_Cursor)(&p.cur_tok))
 }
 
 // Advance the cursor using IdentifierName fast path (skips PHF keyword probe when tokens aren't retained).
-advance_ident_name :: #force_inline proc(p: ^Parser) {
+advance_ident_name :: #force_inline proc "contextless" (p: ^Parser) {
 	lexer.advance_ident_name_token_into(&p.lex, (^lexer.Token_Cursor)(&p.cur_tok))
 }
 
 // Advance the cursor to the next JSX child token (does not skip whitespace/comments).
-advance_for_jsx_child :: #force_inline proc(p: ^Parser) {
+advance_for_jsx_child :: #force_inline proc "contextless" (p: ^Parser) {
 	lexer.advance_jsx_child_into(&p.lex, (^lexer.Token_Cursor)(&p.cur_tok))
 }
 
 // Expect `kind` and advance directly into JSX child lexing mode.
-expect_jsx_child :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+expect_jsx_child :: #force_inline proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) -> bool {
 	if intrinsics.likely(p.cur_tok.kind == kind) {
 		advance_for_jsx_child(p)
 		return true
@@ -144,7 +146,7 @@ expect_jsx_child :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bo
 }
 
 // Advance past `=` in a JSX attribute, lexing the attribute value (supports raw JSX strings).
-advance_for_jsx_attribute_value :: #force_inline proc(p: ^Parser) {
+advance_for_jsx_attribute_value :: #force_inline proc "contextless" (p: ^Parser) {
 	lexer.advance_jsx_attribute_value_into(&p.lex, (^lexer.Token_Cursor)(&p.cur_tok))
 }
 
@@ -155,9 +157,61 @@ lex_checkpoint :: #force_inline proc "contextless" (p: ^Parser) -> lexer.Lexer_C
 	return lexer.checkpoint(&p.lex)
 }
 
+// Speculatively lex the next token using contextless `advance_token_into` without overwriting `p.cur_tok`.
+// Precondition: `lex_checkpoint(p)` (or a prior `lex_next_token(p)`) has synced `p.lex.trivia.previous_token`.
+@(require_results)
+lex_next_token :: #force_inline proc "contextless" (p: ^Parser) -> lexer.Token {
+	tmp := lexer.Token_Cursor{tok = p.lex.trivia.previous_token}
+	lexer.advance_token_into(&p.lex, &tmp)
+	p.lex.trivia.previous_token = tmp.tok
+	return tmp.tok
+}
+
+// Contextless lexer rewind with fast-path field restore and cold shim fallback.
+lex_rewind :: #force_inline proc "contextless" (p: ^Parser, cp: lexer.Lexer_Checkpoint) {
+	l := &p.lex
+	l.pos = cp.pos
+	l.host_brace_depth = cp.host_brace_depth
+	l.pending = cp.pending
+	if intrinsics.likely(
+		l.fast_flags == {} &&
+		len(l.trivia.comments) == cp.trivia.comments_len &&
+		len(l.trivia.irregular_whitespaces) == cp.trivia.irregular_whitespaces_len &&
+		(l.bag == nil || len(l.bag.items) == cp.diag_len) &&
+		len(l.escaped_strings) == int(cp.escaped_strings_len) &&
+		len(l.escaped_templates) == int(cp.escaped_templates_len) &&
+		len(l.deferred_module_errors) == cp.deferred_module_errors_len &&
+		cp.trivia.annotation_comments.ends == {},
+	) {
+		l.trivia.token_comments_start = cp.trivia.token_comments_start
+		l.trivia.processed = cp.trivia.comments_len
+		l.trivia.previous_token = cp.trivia.previous_token
+		l.trivia.annotation_comments = cp.trivia.annotation_comments
+		return
+	}
+	_lex_rewind_ctx(p, cp)
+}
+
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
+@(private = "file", cold)
+_lex_rewind_ctx :: #force_no_inline proc "contextless" (p: ^Parser, cp: lexer.Lexer_Checkpoint) {
+	context = runtime.default_context()
+	lexer.rewind(&p.lex, cp)
+}
+
 // Continue lexing the current identifier/keyword token as a hyphenated JSX identifier if `-` follows.
 @(require_results)
-continue_lex_jsx_identifier :: #force_inline proc(p: ^Parser) -> bool {
+continue_lex_jsx_identifier :: #force_inline proc "contextless" (p: ^Parser) -> bool #no_bounds_check {
+	if intrinsics.likely(p.lex.pos >= u32(len(p.lex.bytes)) || raw_data(p.lex.bytes)[p.lex.pos] != '-') {
+		return false
+	}
+	return _continue_lex_jsx_identifier_ctx(p)
+}
+
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
+@(private = "file", cold, require_results)
+_continue_lex_jsx_identifier_ctx :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
+	context = runtime.default_context()
 	new_tok, contains_dash := lexer.continue_lex_jsx_identifier(&p.lex, p.cur_tok)
 	if contains_dash {
 		lexer.store_token(&p.cur_tok, new_tok)
@@ -174,21 +228,21 @@ advance_to :: #force_inline proc "contextless" (p: ^Parser, next_tok: lexer.Toke
 // Speculatively lex the next token; if its kind matches `expected_next`, commit it and return true.
 // Otherwise rewind the lexer cleanly and return false.
 @(require_results)
-eat_if_next :: #force_inline proc(p: ^Parser, expected_next: lexer.Token_Kind) -> bool {
+eat_if_next :: #force_inline proc "contextless" (p: ^Parser, expected_next: lexer.Token_Kind) -> bool {
 	lex_cp := lex_checkpoint(p)
-	next := lexer.next_token(&p.lex)
+	next := lex_next_token(p)
 	if next.kind == expected_next {
 		advance_to(p, next)
 		return true
 	}
-	lexer.rewind(&p.lex, lex_cp)
+	lex_rewind(p, lex_cp)
 	return false
 }
 
 // Consume current token if it matches `kind`; return true iff consumed.
 // Rejects Unicode-escaped tokens when `kind` is a keyword.
 @(require_results)
-eat :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+eat :: #force_inline proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) -> bool {
 	if p.cur_tok.kind == kind {
 		if intrinsics.unlikely(lexer.kind_is_any_keyword(kind) && lexer.token_is_escaped(p.cur_tok)) {
 			_reject_escaped_keyword_cold(p, p.cur_tok)
@@ -201,7 +255,7 @@ eat :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
 
 // Consume current token if it matches `kind` (ignoring whether it matched).
 // Rejects Unicode-escaped tokens when `kind` is a keyword.
-bump :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) {
+bump :: #force_inline proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) {
 	if p.cur_tok.kind == kind {
 		if intrinsics.unlikely(lexer.kind_is_any_keyword(kind) && lexer.token_is_escaped(p.cur_tok)) {
 			_reject_escaped_keyword_cold(p, p.cur_tok)
@@ -211,13 +265,13 @@ bump :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) {
 }
 
 // Unconditionally consume the current token.
-bump_any :: #force_inline proc(p: ^Parser) {
+bump_any :: #force_inline proc "contextless" (p: ^Parser) {
 	advance(p)
 }
 
 // Expect and consume `kind`, or emit DIAG_P_EXPECTED_TOKEN (fatal in Fail_Fast mode).
 // Rejects Unicode-escaped tokens when `kind` is a keyword.
-expect :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+expect :: #force_inline proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) -> bool {
 	if intrinsics.likely(p.cur_tok.kind == kind) {
 		if intrinsics.unlikely(lexer.kind_is_any_keyword(kind) && lexer.token_is_escaped(p.cur_tok)) {
 			_reject_escaped_keyword_cold(p, p.cur_tok)
@@ -229,7 +283,7 @@ expect :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
 }
 
 @(private = "file", cold)
-_expect_error :: proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+_expect_error :: #force_no_inline proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) -> bool {
 	d := diag.Diagnostic{
 		span     = lexer.token_span(p.cur_tok),
 		code     = diag.DIAG_P_EXPECTED_TOKEN,
@@ -247,7 +301,7 @@ _expect_error :: proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
 }
 
 // Expect `kind` without advancing, or emit DIAG_P_EXPECTED_TOKEN (fatal in Fail_Fast mode).
-expect_without_advance :: proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
+expect_without_advance :: proc "contextless" (p: ^Parser, kind: lexer.Token_Kind) -> bool {
 	if p.cur_tok.kind == kind {
 		return true
 	}
@@ -255,7 +309,7 @@ expect_without_advance :: proc(p: ^Parser, kind: lexer.Token_Kind) -> bool {
 }
 
 // Expect and consume closing delimiter `kind`, attaching an Opened_At label for `opening_span` on mismatch.
-expect_closing :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind, opening_span: sp.Span) -> bool {
+expect_closing :: #force_inline proc "contextless" (p: ^Parser, kind: lexer.Token_Kind, opening_span: sp.Span) -> bool {
 	if intrinsics.likely(p.cur_tok.kind == kind) {
 		advance(p)
 		return true
@@ -264,7 +318,11 @@ expect_closing :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind, opening
 }
 
 @(private = "file", cold)
-_expect_closing_error :: proc(p: ^Parser, kind: lexer.Token_Kind, opening_span: sp.Span) -> bool {
+_expect_closing_error :: #force_no_inline proc "contextless" (
+	p: ^Parser,
+	kind: lexer.Token_Kind,
+	opening_span: sp.Span,
+) -> bool {
 	labels, _ := arena.alloc_slice(p.a, diag.Diag_Label, 1)
 	if len(labels) == 1 {
 		labels[0] = diag.Diag_Label{
@@ -304,7 +362,7 @@ can_insert_semicolon :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 }
 
 // Consume `;` or apply Automatic Semicolon Insertion; emits DIAG_P_AUTO_SEMICOLON on failure.
-asi :: #force_inline proc(p: ^Parser) -> bool {
+asi :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 	if intrinsics.likely(p.cur_tok.kind == .Semicolon) {
 		advance(p)
 		return true
@@ -316,7 +374,7 @@ asi :: #force_inline proc(p: ^Parser) -> bool {
 }
 
 @(private = "file", cold)
-_asi_error :: proc(p: ^Parser) -> bool {
+_asi_error :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
 	d := diag.Diagnostic{
 		span     = lexer.token_span(p.cur_tok),
 		code     = diag.DIAG_P_AUTO_SEMICOLON,
@@ -336,10 +394,14 @@ _asi_error :: proc(p: ^Parser) -> bool {
 // --- Contextual re-lexing ---
 
 // Re-lex current `/` or `/=` token as a RegExp literal in place, returning (pattern, flags).
-@(require_results)
-read_regex :: proc(p: ^Parser) -> (pattern: string, flags: ast.RegExp_Flags) {
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
+@(cold, require_results)
+read_regex :: #force_no_inline proc "contextless" (p: ^Parser) -> (pattern: string, flags: ast.RegExp_Flags) {
 	p.lex.trivia.previous_token = p.cur_tok
-	p.cur_tok = lexer.next_regex(&p.lex, p.cur_tok.kind)
+	{
+		context = runtime.default_context()
+		p.cur_tok = lexer.next_regex(&p.lex, p.cur_tok.kind)
+	}
 	raw := lexer.token_raw(&p.lex, p.cur_tok)
 	if len(raw) >= 1 && p.lex.last_regex_pattern_end > p.cur_tok.start {
 		pat_end_rel := p.lex.last_regex_pattern_end - p.cur_tok.start
@@ -352,15 +414,19 @@ read_regex :: proc(p: ^Parser) -> (pattern: string, flags: ast.RegExp_Flags) {
 }
 
 // Re-lex current `}` closing a template `${...}` substitution into Template_Middle or Template_Tail.
-re_lex_template_substitution_tail :: proc(p: ^Parser) {
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
+re_lex_template_substitution_tail :: #force_no_inline proc "contextless" (p: ^Parser) {
 	p.lex.trivia.previous_token = p.cur_tok
+	context = runtime.default_context()
 	p.cur_tok = lexer.next_template_substitution_tail(&p.lex)
 }
 
 // Re-lex a single `>` into `>`, `>=`, `>>`, `>>=`, `>>>`, or `>>>=` and return the new Token_Kind.
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
 @(require_results)
-re_lex_right_angle :: proc(p: ^Parser) -> lexer.Token_Kind {
+re_lex_right_angle :: #force_no_inline proc "contextless" (p: ^Parser) -> lexer.Token_Kind {
 	p.lex.trivia.previous_token = p.cur_tok
+	context = runtime.default_context()
 	p.cur_tok = lexer.re_lex_right_angle(&p.lex)
 	return p.cur_tok.kind
 }
@@ -368,43 +434,191 @@ re_lex_right_angle :: proc(p: ^Parser) -> lexer.Token_Kind {
 // Split `<`, `<<` (offset=2), or `<<=` (offset=3) into a single `.L_Angle` for TS generics.
 // Returns true iff p.cur_tok is now `.L_Angle`.
 @(require_results)
-re_lex_ts_l_angle :: proc(p: ^Parser) -> bool {
-	#partial switch p.cur_tok.kind {
-	case .L_Angle:
-		return true
-	case .Shift_Left:
-		p.lex.trivia.previous_token = p.cur_tok
-		p.cur_tok = lexer.re_lex_as_typescript_l_angle(&p.lex, 2)
-		return true
-	case .Shift_Left_Eq:
-		p.lex.trivia.previous_token = p.cur_tok
-		p.cur_tok = lexer.re_lex_as_typescript_l_angle(&p.lex, 3)
+re_lex_ts_l_angle :: #force_inline proc "contextless" (p: ^Parser) -> bool {
+	if intrinsics.likely(p.cur_tok.kind == .L_Angle) {
 		return true
 	}
+	if p.cur_tok.kind == .Shift_Left || p.cur_tok.kind == .Shift_Left_Eq {
+		return _re_lex_ts_l_angle_ctx(p)
+	}
 	return false
+}
+
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
+@(private = "file", cold, require_results)
+_re_lex_ts_l_angle_ctx :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
+	offset: u32 = 2 if p.cur_tok.kind == .Shift_Left else 3
+	p.lex.trivia.previous_token = p.cur_tok
+	context = runtime.default_context()
+	p.cur_tok = lexer.re_lex_as_typescript_l_angle(&p.lex, offset)
+	return true
 }
 
 // Split `>`, `>>` (offset=2), `>>>`/`>>=` (offset=3), or `>>>=` (offset=4) into a single `.R_Angle`.
 // Returns true iff p.cur_tok is now `.R_Angle`.
 @(require_results)
-re_lex_ts_r_angle :: proc(p: ^Parser) -> bool {
-	#partial switch p.cur_tok.kind {
-	case .R_Angle:
-		return true
-	case .Shift_Right:
-		p.lex.trivia.previous_token = p.cur_tok
-		p.cur_tok = lexer.re_lex_as_typescript_r_angle(&p.lex, 2)
-		return true
-	case .Shift_Right3, .Shift_Right_Eq:
-		p.lex.trivia.previous_token = p.cur_tok
-		p.cur_tok = lexer.re_lex_as_typescript_r_angle(&p.lex, 3)
-		return true
-	case .Shift_Right3_Eq:
-		p.lex.trivia.previous_token = p.cur_tok
-		p.cur_tok = lexer.re_lex_as_typescript_r_angle(&p.lex, 4)
+re_lex_ts_r_angle :: #force_inline proc "contextless" (p: ^Parser) -> bool {
+	if intrinsics.likely(p.cur_tok.kind == .R_Angle) {
 		return true
 	}
+	#partial switch p.cur_tok.kind {
+	case .Shift_Right, .Shift_Right3, .Shift_Right_Eq, .Shift_Right3_Eq:
+		return _re_lex_ts_r_angle_ctx(p)
+	}
 	return false
+}
+
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
+@(private = "file", cold, require_results)
+_re_lex_ts_r_angle_ctx :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
+	offset: u32 = 2
+	#partial switch p.cur_tok.kind {
+	case .Shift_Right:
+		offset = 2
+	case .Shift_Right3, .Shift_Right_Eq:
+		offset = 3
+	case .Shift_Right3_Eq:
+		offset = 4
+	}
+	p.lex.trivia.previous_token = p.cur_tok
+	context = runtime.default_context()
+	p.cur_tok = lexer.re_lex_as_typescript_r_angle(&p.lex, offset)
+	return true
+}
+
+// Contextless numeric / template value shims (fast inline paths avoid runtime.default_context()).
+@(require_results)
+lex_parse_int :: #force_inline proc "contextless" (
+	raw: string,
+	kind: lexer.Token_Kind,
+	has_separator: bool,
+) -> (
+	f64,
+	bool,
+) #no_bounds_check {
+	if intrinsics.likely(kind == .Decimal && !has_separator && len(raw) > 0 && len(raw) <= 19) {
+		result: u64 = 0
+		for i in 0 ..< len(raw) {
+			d := raw[i] - '0'
+			if intrinsics.unlikely(d > 9) {
+				return 0, false
+			}
+			result = result * 10 + u64(d)
+		}
+		return f64(result), true
+	}
+	return _lex_parse_int_ctx(raw, kind, has_separator)
+}
+
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
+@(private = "file", cold, require_results)
+_lex_parse_int_ctx :: #force_no_inline proc "contextless" (
+	raw: string,
+	kind: lexer.Token_Kind,
+	has_separator: bool,
+) -> (
+	f64,
+	bool,
+) {
+	context = runtime.default_context()
+	return lexer.parse_int(raw, kind, has_separator)
+}
+
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
+@(cold, require_results)
+lex_parse_float :: #force_no_inline proc "contextless" (
+	raw: string,
+	has_separator: bool,
+	alloc: mem.Allocator,
+) -> (
+	f64,
+	bool,
+) {
+	context = runtime.default_context()
+	return lexer.parse_float(raw, has_separator, alloc)
+}
+
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
+@(cold, require_results)
+lex_parse_bigint_canonical :: #force_no_inline proc "contextless" (
+	raw: string,
+	kind: lexer.Token_Kind,
+	alloc: mem.Allocator,
+) -> (
+	string,
+	mem.Allocator_Error,
+) {
+	context = runtime.default_context()
+	return lexer.parse_bigint_canonical(raw, kind, alloc)
+}
+
+@(private = "file", require_results)
+_template_inner_raw :: #force_inline proc "contextless" (l: ^lexer.Lexer, tok: lexer.Token) -> string {
+	local_start := tok.start - l.base_offset
+	local_end := tok.end - l.base_offset
+	trail: u32 = 2 if (tok.kind == .Template_Head || tok.kind == .Template_Middle) else 1
+	if tok.start < l.base_offset ||
+		tok.end < tok.start ||
+		local_end - local_start < 1 + trail ||
+		uint(local_end) > uint(len(l.bytes)) {
+		return ""
+	}
+	#no_bounds_check return string(l.bytes[local_start + 1:local_end - trail])
+}
+
+@(require_results)
+lex_template_cooked :: #force_inline proc "contextless" (p: ^Parser, tok: lexer.Token) -> lexer.Template_Cooked {
+	if intrinsics.unlikely(lexer.token_is_escaped(tok)) {
+		return _lex_template_cooked_ctx(p, tok)
+	}
+	return lexer.Template_Cooked{
+		value              = str.JS_String(_template_inner_raw(&p.lex, tok)),
+		valid              = true,
+		has_lone_surrogate = false,
+	}
+}
+
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
+@(private = "file", cold, require_results)
+_lex_template_cooked_ctx :: #force_no_inline proc "contextless" (
+	p: ^Parser,
+	tok: lexer.Token,
+) -> lexer.Template_Cooked {
+	context = runtime.default_context()
+	return lexer.token_template_cooked(&p.lex, tok)
+}
+
+@(require_results)
+lex_template_raw :: #force_inline proc "contextless" (
+	p: ^Parser,
+	tok: lexer.Token,
+) -> (
+	raw: string,
+	owned: bool,
+	err: mem.Allocator_Error,
+) #no_bounds_check {
+	inner := _template_inner_raw(&p.lex, tok)
+	bytes := transmute([]u8)inner
+	for i in 0 ..< len(bytes) {
+		if intrinsics.unlikely(bytes[i] == '\r') {
+			return _lex_template_raw_ctx(p, tok)
+		}
+	}
+	return inner, false, .None
+}
+
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
+@(private = "file", cold, require_results)
+_lex_template_raw_ctx :: #force_no_inline proc "contextless" (
+	p: ^Parser,
+	tok: lexer.Token,
+) -> (
+	raw: string,
+	owned: bool,
+	err: mem.Allocator_Error,
+) {
+	context = runtime.default_context()
+	return lexer.token_template_raw(&p.lex, tok, p.alloc)
 }
 
 // --- Speculative lookahead & checkpoints ---
@@ -416,7 +630,7 @@ checkpoint :: proc "contextless" (p: ^Parser) -> Parser_Checkpoint {
 		lex_cp                     = lex_checkpoint(p),
 		cur_tok                    = p.cur_tok,
 		prev_token_end             = p.prev_token_end,
-		cover_parenthesized_len    = len(p.state.cover_parenthesized),
+		cover_parenthesized_len    = p.state.cover_parenthesized.len,
 		parenthesized_targets_len  = len(p.state.parenthesized_targets),
 		dynamic_imports_len        = 0 if p.opts.skip_module_record else len(p.module_builder.record.dynamic_imports),
 		import_metas_len           = 0 if p.opts.skip_module_record else len(p.module_builder.record.import_metas),
@@ -428,15 +642,33 @@ checkpoint :: proc "contextless" (p: ^Parser) -> Parser_Checkpoint {
 }
 
 // Roll back parser, lexer, diagnostics, cover state, and module expression records to cp.
-// Note: `lexer.rewind` rewinds the shared `p.lex.bag` (== `p.bag`) back to `cp.lex_cp.diag_len`.
-rewind :: proc(p: ^Parser, cp: Parser_Checkpoint) {
-	lexer.rewind(&p.lex, cp.lex_cp)
+// Note: `lex_rewind` rewinds the shared `p.lex.bag` (== `p.bag`) back to `cp.lex_cp.diag_len`.
+rewind :: proc "contextless" (p: ^Parser, cp: Parser_Checkpoint) {
+	lex_rewind(p, cp.lex_cp)
 	p.cur_tok = cp.cur_tok
 	lexer.rewrite_last_collected_token(&p.lex, p.cur_tok)
 	p.prev_token_end = cp.prev_token_end
-	if len(p.state.cover_parenthesized) > cp.cover_parenthesized_len {
-		resize(&p.state.cover_parenthesized, cp.cover_parenthesized_len)
+	if p.state.cover_parenthesized.len > cp.cover_parenthesized_len {
+		p.state.cover_parenthesized.len = cp.cover_parenthesized_len
 	}
+	if intrinsics.unlikely(
+		len(p.state.parenthesized_targets) > cp.parenthesized_targets_len ||
+		(!p.opts.skip_module_record &&
+			(len(p.module_builder.record.dynamic_imports) > cp.dynamic_imports_len ||
+				len(p.module_builder.record.import_metas) > cp.import_metas_len)) ||
+		len(p.state.deferred_script_errors) > cp.deferred_script_errors_len ||
+		len(p.state.deferred_module_errors) > cp.deferred_module_errors_len,
+	) {
+		_rewind_trim_dynamic_state_ctx(p, cp)
+	}
+	state_trim_maps_from(&p.state, cp.cur_tok.start)
+	p.state.has_module_syntax = cp.has_module_syntax
+	p.fatal_error_set = cp.fatal_error_set
+}
+
+@(private = "file", cold)
+_rewind_trim_dynamic_state_ctx :: #force_no_inline proc "contextless" (p: ^Parser, cp: Parser_Checkpoint) {
+	context = runtime.default_context()
 	if len(p.state.parenthesized_targets) > cp.parenthesized_targets_len {
 		resize(&p.state.parenthesized_targets, cp.parenthesized_targets_len)
 	}
@@ -454,30 +686,33 @@ rewind :: proc(p: ^Parser, cp: Parser_Checkpoint) {
 	if len(p.state.deferred_module_errors) > cp.deferred_module_errors_len {
 		resize(&p.state.deferred_module_errors, cp.deferred_module_errors_len)
 	}
-	state_trim_maps_from(&p.state, cp.cur_tok.start)
-	p.state.has_module_syntax = cp.has_module_syntax
-	p.fatal_error_set = cp.fatal_error_set
 }
 
 // Resume lexing from cp while retaining trivia collected since cp.
-resume :: proc(p: ^Parser, cp: Parser_Checkpoint) {
-	lexer.resume(&p.lex, cp.lex_cp)
+// TODO(wave5-merge): remove context shim once lexer proc is contextless
+resume :: #force_no_inline proc "contextless" (p: ^Parser, cp: Parser_Checkpoint) {
+	{
+		context = runtime.default_context()
+		lexer.resume(&p.lex, cp.lex_cp)
+	}
 	p.cur_tok = cp.cur_tok
 	p.prev_token_end = cp.prev_token_end
 }
 
 // Speculatively peek the next token after cur_tok without mutating parser/lexer state.
 @(require_results)
-peek_token :: proc(p: ^Parser) -> lexer.Token {
-	p.lex.trivia.previous_token = p.cur_tok
-	return lexer.peek_token(&p.lex)
+peek_token :: proc "contextless" (p: ^Parser) -> lexer.Token {
+	cp := lex_checkpoint(p)
+	tok := lex_next_token(p)
+	lex_rewind(p, cp)
+	return tok
 }
 
 // --- Recursion depth guard ---
 
 // Increment recursion depth; returns false and sets DIAG_P_DEPTH_LIMIT fatal error if max_depth is reached.
 @(require_results)
-enter_depth :: #force_inline proc(p: ^Parser) -> bool {
+enter_depth :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 	if intrinsics.unlikely(p.depth >= p.max_depth) {
 		_depth_limit_error(p)
 		return false
@@ -487,7 +722,7 @@ enter_depth :: #force_inline proc(p: ^Parser) -> bool {
 }
 
 @(private = "file", cold)
-_depth_limit_error :: proc(p: ^Parser) {
+_depth_limit_error :: #force_no_inline proc "contextless" (p: ^Parser) {
 	set_fatal_error(p, diag.Diagnostic{
 		span     = lexer.token_span(p.cur_tok),
 		code     = diag.DIAG_P_DEPTH_LIMIT,

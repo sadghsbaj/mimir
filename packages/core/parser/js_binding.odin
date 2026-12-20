@@ -10,7 +10,7 @@ import sp "mimir:span"
 
 // Parse a BindingPattern: Object_Pattern, Array_Pattern, or Binding_Ident.
 @(require_results)
-parse_binding_pattern :: proc(p: ^Parser) -> ast.Binding_Pattern {
+parse_binding_pattern :: proc "contextless" (p: ^Parser) -> ast.Binding_Pattern {
 	tok := p.cur_tok
 	if intrinsics.likely(tok.kind == .Ident && !lexer.token_is_escaped(tok)) {
 		if intrinsics.unlikely(p.depth >= p.max_depth) {
@@ -25,13 +25,13 @@ parse_binding_pattern :: proc(p: ^Parser) -> ast.Binding_Pattern {
 }
 
 @(private = "file", cold, require_results)
-_binding_pattern_depth_error :: #force_no_inline proc(p: ^Parser) -> ast.Binding_Pattern {
+_binding_pattern_depth_error :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Binding_Pattern {
 	_ = enter_depth(p)
 	return make_invalid_binding(p, lexer.token_span(p.cur_tok), 0)
 }
 
 @(private = "file", require_results)
-_parse_binding_pattern_slow :: #force_no_inline proc(p: ^Parser) -> ast.Binding_Pattern {
+_parse_binding_pattern_slow :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Binding_Pattern {
 	if !enter_depth(p) {
 		return make_invalid_binding(p, lexer.token_span(p.cur_tok), 0)
 	}
@@ -51,7 +51,7 @@ _parse_binding_pattern_slow :: #force_no_inline proc(p: ^Parser) -> ast.Binding_
 }
 
 @(private = "file", cold, require_results)
-_binding_pattern_expected_error :: #force_no_inline proc(p: ^Parser) -> ast.Binding_Pattern {
+_binding_pattern_expected_error :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Binding_Pattern {
 	tok_span := lexer.token_span(p.cur_tok)
 	idx := _fail_or_error(
 		p,
@@ -70,7 +70,7 @@ _binding_pattern_expected_error :: #force_no_inline proc(p: ^Parser) -> ast.Bind
 // Parse a BindingPattern with an optional `= AssignmentExpression` default initializer
 // (used inside Object_Pattern and Array_Pattern, producing Assignment_Pattern).
 @(require_results)
-parse_binding_pattern_with_default :: proc(p: ^Parser) -> ast.Binding_Pattern {
+parse_binding_pattern_with_default :: proc "contextless" (p: ^Parser) -> ast.Binding_Pattern {
 	start := cur_start(p)
 	pat := parse_binding_pattern(p)
 	if has_fatal_error(p) {
@@ -94,7 +94,7 @@ parse_binding_pattern_with_default :: proc(p: ^Parser) -> ast.Binding_Pattern {
 
 // Parse a BindingIdentifier, validating contextual await/yield and escaped reserved keywords.
 @(require_results)
-parse_binding_identifier :: proc(p: ^Parser) -> ^ast.Binding_Ident {
+parse_binding_identifier :: proc "contextless" (p: ^Parser) -> ^ast.Binding_Ident {
 	tok := p.cur_tok
 	if intrinsics.likely(tok.kind == .Ident && !lexer.token_is_escaped(tok)) {
 		tok_span := lexer.token_span(tok)
@@ -106,7 +106,7 @@ parse_binding_identifier :: proc(p: ^Parser) -> ^ast.Binding_Ident {
 }
 
 @(private = "file", require_results)
-_parse_binding_identifier_slow :: #force_no_inline proc(p: ^Parser) -> ^ast.Binding_Ident {
+_parse_binding_identifier_slow :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Binding_Ident {
 	tok := p.cur_tok
 	tok_span := lexer.token_span(tok)
 
@@ -127,7 +127,7 @@ _parse_binding_identifier_slow :: #force_no_inline proc(p: ^Parser) -> ^ast.Bind
 }
 
 @(private = "file", cold, require_results)
-_validate_invalid_binding_identifier_token :: #force_no_inline proc(
+_validate_invalid_binding_identifier_token :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	tok: lexer.Token,
 	tok_span: sp.Span,
@@ -192,7 +192,7 @@ _validate_invalid_binding_identifier_token :: #force_no_inline proc(
 
 // Parse an ObjectBindingPattern `{ a, b = 1, c: d, [e]: f = 2, ...rest }`.
 @(require_results)
-parse_object_pattern :: #force_no_inline proc(p: ^Parser) -> ^ast.Object_Pattern {
+parse_object_pattern :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Object_Pattern {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if intrinsics.likely(expect(p, .L_Curly)) {
@@ -245,7 +245,7 @@ parse_object_pattern :: #force_no_inline proc(p: ^Parser) -> ^ast.Object_Pattern
 }
 
 @(private = "file", require_results)
-_parse_object_pattern_rest :: #force_no_inline proc(
+_parse_object_pattern_rest :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 ) -> (
 	rest: ^ast.Binding_Rest_Element,
@@ -313,7 +313,7 @@ _parse_object_pattern_rest :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_object_pattern_multi :: #force_no_inline proc(
+_parse_object_pattern_multi :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -469,7 +469,7 @@ _parse_object_pattern_multi :: #force_no_inline proc(
 
 // Parse an ArrayBindingPattern `[a, , b = 1, ...rest]`.
 @(require_results)
-parse_array_pattern :: #force_no_inline proc(p: ^Parser) -> ^ast.Array_Pattern {
+parse_array_pattern :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Array_Pattern {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if intrinsics.likely(expect(p, .L_Brack)) && at(p, .R_Brack) {
@@ -572,7 +572,7 @@ parse_array_pattern :: #force_no_inline proc(p: ^Parser) -> ^ast.Array_Pattern {
 // Parse a FormalParameters list `(a, b = 1, { c } = obj, ...rest)`.
 // Top-level parameter default initializers populate Formal_Parameter.initializer (not Assignment_Pattern).
 @(require_results)
-parse_formal_parameters :: proc(p: ^Parser, kind: ast.Formal_Param_Kind) -> ^ast.Formal_Parameters {
+parse_formal_parameters :: proc "contextless" (p: ^Parser, kind: ast.Formal_Param_Kind) -> ^ast.Formal_Parameters {
 	_, params := parse_formal_parameters_with_this(p, kind, false)
 	return params
 }
@@ -580,7 +580,7 @@ parse_formal_parameters :: proc(p: ^Parser, kind: ast.Formal_Param_Kind) -> ^ast
 // Parse a FormalParameters list with optional TS leading `this: T` parameter, parameter properties,
 // parameter decorators, optional `?`, and `: Type` annotations.
 @(require_results)
-parse_formal_parameters_with_this :: proc(
+parse_formal_parameters_with_this :: proc "contextless" (
 	p: ^Parser,
 	kind: ast.Formal_Param_Kind,
 	allow_param_props: bool,
@@ -597,7 +597,7 @@ parse_formal_parameters_with_this :: proc(
 
 // Same as `parse_formal_parameters_with_this` when `(` has already been consumed.
 @(require_results)
-parse_formal_parameters_with_this_after_lparen :: proc(
+parse_formal_parameters_with_this_after_lparen :: proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -675,7 +675,7 @@ parse_formal_parameters_with_this_after_lparen :: proc(
 // Handles 1-param `(x: T)` / `(x = init)` / `(x,)` directly in the arena (zero Small_Buf),
 // and transitions cleanly into `_parse_formal_parameters_multi` when a 2nd parameter follows.
 @(private = "file", require_results)
-_parse_formal_parameters_after_ident :: #force_no_inline proc(
+_parse_formal_parameters_after_ident :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -798,7 +798,7 @@ _parse_formal_parameters_after_ident :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_formal_parameters_multi :: #force_no_inline proc(
+_parse_formal_parameters_multi :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -957,7 +957,7 @@ _parse_formal_parameters_multi :: #force_no_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_parse_formal_param_decorators :: #force_no_inline proc(
+_parse_formal_param_decorators :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	allow_param_decs: bool,
 ) -> []^ast.Decorator {
@@ -975,7 +975,7 @@ _parse_formal_param_decorators :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_formal_param_rest :: #force_no_inline proc(
+_parse_formal_param_rest :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	param_start: u32,
 	param_decs: []^ast.Decorator,
@@ -1074,7 +1074,7 @@ _parse_formal_param_rest :: #force_no_inline proc(
 }
 
 @(private = "file", cold, require_results)
-_apply_formal_param_modifiers :: #force_no_inline proc(
+_apply_formal_param_modifiers :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	mods: ^Modifiers,
 	allow_param_props: bool,
@@ -1112,7 +1112,7 @@ _apply_formal_param_modifiers :: #force_no_inline proc(
 }
 
 @(private = "file", cold)
-_validate_param_property_binding :: #force_no_inline proc(p: ^Parser, pat: ast.Binding_Pattern) {
+_validate_param_property_binding :: #force_no_inline proc "contextless" (p: ^Parser, pat: ast.Binding_Pattern) {
 	if bi, is_bi := pat.(^ast.Binding_Ident); !is_bi || bi == nil {
 		_ = error_at(
 			p,
@@ -1133,7 +1133,7 @@ _validate_param_property_binding :: #force_no_inline proc(p: ^Parser, pat: ast.B
 // --- File-private helpers ---
 
 @(private = "file")
-_finish_plain_ident_binding_property_slow_into :: #force_no_inline proc(
+_finish_plain_ident_binding_property_slow_into :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	slot: ^ast.Binding_Property,
 	key_span: sp.Span,
@@ -1175,7 +1175,7 @@ _finish_plain_ident_binding_property_slow_into :: #force_no_inline proc(
 }
 
 @(private = "file")
-_parse_binding_property_slow_into :: #force_no_inline proc(p: ^Parser, slot: ^ast.Binding_Property) {
+_parse_binding_property_slow_into :: #force_no_inline proc "contextless" (p: ^Parser, slot: ^ast.Binding_Property) {
 	prop_start := cur_start(p)
 	key_tok := p.cur_tok
 

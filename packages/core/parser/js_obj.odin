@@ -12,7 +12,7 @@ import sp "mimir:span"
 // Records CoverInitializedName (`{ c = 2 }`) and trailing comma after spread (`{ ...s, }`) in p.state
 // for deferred destructuring / cover-grammar validation.
 @(require_results)
-parse_object_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Object_Expr {
+parse_object_expression :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.Object_Expr {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
 	if intrinsics.unlikely(p.depth >= p.max_depth) {
@@ -28,13 +28,13 @@ parse_object_expression :: #force_no_inline proc(p: ^Parser) -> ^ast.Object_Expr
 }
 
 @(private = "file", cold, require_results)
-_object_expr_depth_error :: #force_no_inline proc(p: ^Parser, open_span: sp.Span) -> ^ast.Object_Expr {
+_object_expr_depth_error :: #force_no_inline proc "contextless" (p: ^Parser, open_span: sp.Span) -> ^ast.Object_Expr {
 	_ = enter_depth(p)
 	return alloc_node(p, ast.Object_Expr{span = open_span}, .Object_Expr)
 }
 
 @(private = "file", require_results)
-_parse_object_expression_non_empty :: #force_no_inline proc(
+_parse_object_expression_non_empty :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
 	open_span: sp.Span,
@@ -117,7 +117,7 @@ _parse_object_expression_non_empty :: #force_no_inline proc(
 // Parse a PropertyName: `[AssignmentExpression]`, StringLiteral, NumericLiteral, BigIntLiteral,
 // PrivateIdentifier (for class members; callers reject in object literals), or IdentifierName.
 @(require_results)
-parse_property_key :: proc(p: ^Parser) -> (key: ast.Property_Key, computed: bool) {
+parse_property_key :: proc "contextless" (p: ^Parser) -> (key: ast.Property_Key, computed: bool) {
 	tok := p.cur_tok
 	if intrinsics.likely(lexer.kind_is_identifier_name(tok.kind) && !lexer.token_is_escaped(tok)) {
 		span := lexer.token_span(tok)
@@ -129,7 +129,7 @@ parse_property_key :: proc(p: ^Parser) -> (key: ast.Property_Key, computed: bool
 }
 
 @(private = "file", require_results)
-_parse_property_key_slow :: #force_no_inline proc(p: ^Parser) -> (key: ast.Property_Key, computed: bool) {
+_parse_property_key_slow :: #force_no_inline proc "contextless" (p: ^Parser) -> (key: ast.Property_Key, computed: bool) {
 	#partial switch cur_kind(p) {
 	case .Str:
 		return parse_string_literal(p), false
@@ -156,7 +156,7 @@ _parse_property_key_slow :: #force_no_inline proc(p: ^Parser) -> (key: ast.Prope
 }
 
 @(private = "file", cold, require_results)
-_property_key_expected_error :: #force_no_inline proc(p: ^Parser) -> ast.Property_Key {
+_property_key_expected_error :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Property_Key {
 	tok_span := lexer.token_span(p.cur_tok)
 	idx := _fail_or_error(
 		p,
@@ -200,7 +200,7 @@ _OBJ_MOD_PEEK_LUT := [128]i8{
 }
 
 @(private = "file", require_results)
-_parse_object_spread :: #force_no_inline proc(
+_parse_object_spread :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	obj_start: u32,
 ) -> (
@@ -222,7 +222,7 @@ _parse_object_spread :: #force_no_inline proc(
 		comma_span := lexer.token_span(p.cur_tok)
 		bump_any(p)
 		if at(p, .R_Curly) {
-			p.state.trailing_commas[obj_start] = comma_span
+			state_set_trailing_comma(&p.state, obj_start, comma_span)
 			return spread, false
 		}
 		return spread, true
@@ -233,7 +233,7 @@ _parse_object_spread :: #force_no_inline proc(
 // Handle remaining forms after a plain unescaped `.Ident` property key when the next token
 // is not `:`, `,`, or `}`: method shorthand `foo() {}`, TS `foo<T>() {}`, or CoverInitializedName `foo = expr`.
 @(private = "file", require_results)
-_parse_object_ident_property_rest :: #force_no_inline proc(
+_parse_object_ident_property_rest :: #force_no_inline proc "contextless" (
 	p: ^Parser,
 	prop_start: u32,
 	key_span: sp.Span,
@@ -261,10 +261,10 @@ _parse_object_ident_property_rest :: #force_no_inline proc(
 		eq_span := lexer.token_span(p.cur_tok)
 		bump_any(p)
 		init_expr := parse_assignment_expression_or_higher(p)
-		p.state.cover_initialized_name[prop_start] = Cover_Initialized_Name{
+		state_set_cover_initialized_name(&p.state, prop_start, Cover_Initialized_Name{
 			span        = eq_span,
 			initializer = init_expr,
-		}
+		})
 		prop_span = span_enclosing(end_span(p, prop_start), key_span, ast.expr_span(init_expr))
 	}
 
@@ -282,7 +282,7 @@ _is_property_key_start :: #force_inline proc "contextless" (k: lexer.Token_Kind)
 }
 
 @(private = "file", require_results)
-_parse_object_property_slow :: #force_no_inline proc(p: ^Parser) -> ast.Object_Property_Kind #no_bounds_check {
+_parse_object_property_slow :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.Object_Property_Kind #no_bounds_check {
 	prop_start := cur_start(p)
 
 	// Generator method: `*foo() {}` or `*[expr]() {}`
@@ -324,12 +324,12 @@ _parse_object_property_slow :: #force_no_inline proc(p: ^Parser) -> ast.Object_P
 		}
 		if !handled {
 			lex_cp := lex_checkpoint(p)
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			if !lexer.token_is_on_new_line(next) && (next.kind == .Star || _is_property_key_start(next.kind)) {
 				advance_to(p, next)
 				is_async_method = true
 			} else {
-				lexer.rewind(&p.lex, lex_cp)
+				lex_rewind(p, lex_cp)
 			}
 		}
 		if is_async_method {
@@ -372,12 +372,12 @@ _parse_object_property_slow :: #force_no_inline proc(p: ^Parser) -> ast.Object_P
 		}
 		if !handled {
 			lex_cp := lex_checkpoint(p)
-			next := lexer.next_token(&p.lex)
+			next := lex_next_token(p)
 			if _is_property_key_start(next.kind) {
 				advance_to(p, next)
 				is_accessor_method = true
 			} else {
-				lexer.rewind(&p.lex, lex_cp)
+				lex_rewind(p, lex_cp)
 			}
 		}
 		if is_accessor_method {
@@ -494,10 +494,10 @@ _parse_object_property_slow :: #force_no_inline proc(p: ^Parser) -> ast.Object_P
 				eq_span := lexer.token_span(p.cur_tok)
 				bump_any(p)
 				init_expr := parse_assignment_expression_or_higher(p)
-				p.state.cover_initialized_name[prop_start] = Cover_Initialized_Name{
+				state_set_cover_initialized_name(&p.state, prop_start, Cover_Initialized_Name{
 					span        = eq_span,
 					initializer = init_expr,
-				}
+				})
 				prop_span = span_enclosing(end_span(p, prop_start), ident_key.span, ast.expr_span(init_expr))
 			}
 
@@ -528,7 +528,7 @@ _parse_object_property_slow :: #force_no_inline proc(p: ^Parser) -> ast.Object_P
 }
 
 @(private = "file")
-_reject_private_key_in_object :: proc(p: ^Parser, key: ast.Property_Key, computed: bool) {
+_reject_private_key_in_object :: proc "contextless" (p: ^Parser, key: ast.Property_Key, computed: bool) {
 	if !computed {
 		if priv, is_priv := key.(^ast.Private_Ident); is_priv && priv != nil {
 			_ = error_at(
