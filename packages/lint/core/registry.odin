@@ -1,0 +1,1097 @@
+#+vet explicit-allocators
+package lint_core
+
+import "core:io"
+import "core:strings"
+import "mimir:diag"
+import "mimir:source"
+import sp "mimir:span"
+
+// Canonical read-only metadata table for all 67 built-in rules.
+@(rodata)
+ALL_RULES := [Rule_Id]Rule_Meta {
+	// JS/TS Correctness (10001..=10016): all Error.
+	.No_Undef = {
+		id               = .No_Undef,
+		name             = "no-undef",
+		code             = u16(DIAG_X_LINT_NO_UNDEF),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow undeclared identifiers",
+	},
+	.No_Unreachable = {
+		id               = .No_Unreachable,
+		name             = "no-unreachable",
+		code             = u16(DIAG_X_LINT_NO_UNREACHABLE),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow unreachable statements after terminating control flow",
+	},
+	.No_Constant_Condition = {
+		id               = .No_Constant_Condition,
+		name             = "no-constant-condition",
+		code             = u16(DIAG_X_LINT_NO_CONSTANT_CONDITION),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow constant expressions in conditions",
+	},
+	.No_Compare_Neg_Zero = {
+		id               = .No_Compare_Neg_Zero,
+		name             = "no-compare-neg-zero",
+		code             = u16(DIAG_X_LINT_NO_COMPARE_NEG_ZERO),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .Suggestion,
+		summary          = "disallow comparing against -0",
+	},
+	.Use_Isnan = {
+		id               = .Use_Isnan,
+		name             = "use-isnan",
+		code             = u16(DIAG_X_LINT_USE_ISNAN),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "require Number.isNaN() instead of comparing with NaN",
+	},
+	.Valid_Typeof = {
+		id               = .Valid_Typeof,
+		name             = "valid-typeof",
+		code             = u16(DIAG_X_LINT_VALID_TYPEOF),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "enforce comparing typeof expressions against valid strings",
+	},
+	.No_Self_Assign = {
+		id               = .No_Self_Assign,
+		name             = "no-self-assign",
+		code             = u16(DIAG_X_LINT_NO_SELF_ASSIGN),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .Suggestion,
+		summary          = "disallow assignments where both sides are identical",
+	},
+	.No_Self_Compare = {
+		id               = .No_Self_Compare,
+		name             = "no-self-compare",
+		code             = u16(DIAG_X_LINT_NO_SELF_COMPARE),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow comparisons where both sides are identical",
+	},
+	.No_Dupe_Keys = {
+		id               = .No_Dupe_Keys,
+		name             = "no-dupe-keys",
+		code             = u16(DIAG_X_LINT_NO_DUPE_KEYS),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow duplicate keys in object literals",
+	},
+	.No_Dupe_Case = {
+		id               = .No_Dupe_Case,
+		name             = "no-dupe-case",
+		code             = u16(DIAG_X_LINT_NO_DUPE_CASE),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow duplicate case labels in switch statements",
+	},
+	.No_Fallthrough = {
+		id               = .No_Fallthrough,
+		name             = "no-fallthrough",
+		code             = u16(DIAG_X_LINT_NO_FALLTHROUGH),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow unintentional fallthrough of switch cases",
+	},
+	.No_Unsafe_Finally = {
+		id               = .No_Unsafe_Finally,
+		name             = "no-unsafe-finally",
+		code             = u16(DIAG_X_LINT_NO_UNSAFE_FINALLY),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow control flow statements in finally blocks",
+	},
+	.No_Unsafe_Negation = {
+		id               = .No_Unsafe_Negation,
+		name             = "no-unsafe-negation",
+		code             = u16(DIAG_X_LINT_NO_UNSAFE_NEGATION),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .Suggestion,
+		summary          = "disallow negating left operand of relational operators",
+	},
+	.No_Async_Promise_Executor = {
+		id               = .No_Async_Promise_Executor,
+		name             = "no-async-promise-executor",
+		code             = u16(DIAG_X_LINT_NO_ASYNC_PROMISE_EXECUTOR),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow using an async function as a Promise executor",
+	},
+	.No_Cond_Assign = {
+		id               = .No_Cond_Assign,
+		name             = "no-cond-assign",
+		code             = u16(DIAG_X_LINT_NO_COND_ASSIGN),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow assignment operators in conditional expressions",
+	},
+	.No_Empty_Character_Class = {
+		id               = .No_Empty_Character_Class,
+		name             = "no-empty-character-class",
+		code             = u16(DIAG_X_LINT_NO_EMPTY_CHARACTER_CLASS),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow empty character classes in regular expressions",
+	},
+
+	// Security (11001..=11008): all Error.
+	.Security_No_Eval = {
+		id               = .Security_No_Eval,
+		name             = "security/no-eval",
+		code             = u16(DIAG_X_LINT_SECURITY_NO_EVAL),
+		domain           = .JS,
+		category         = .Security,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow eval(), new Function(), and string timer evaluation",
+	},
+	.Security_No_Redos = {
+		id               = .Security_No_Redos,
+		name             = "security/no-redos",
+		code             = u16(DIAG_X_LINT_SECURITY_NO_REDOS),
+		domain           = .JS,
+		category         = .Security,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow regular expressions vulnerable to catastrophic backtracking",
+	},
+	.Security_No_Hardcoded_Secret = {
+		id               = .Security_No_Hardcoded_Secret,
+		name             = "security/no-hardcoded-secret",
+		code             = u16(DIAG_X_LINT_SECURITY_NO_HARDCODED_SECRET),
+		domain           = .JS,
+		category         = .Security,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow hardcoded API keys, tokens, and private secrets",
+	},
+	.Security_No_Inner_Html = {
+		id               = .Security_No_Inner_Html,
+		name             = "security/no-inner-html",
+		code             = u16(DIAG_X_LINT_SECURITY_NO_INNER_HTML),
+		domain           = .JS,
+		category         = .Security,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow unsanitized innerHTML, outerHTML, and document.write sinks",
+	},
+	.Security_No_Unsafe_Href = {
+		id               = .Security_No_Unsafe_Href,
+		name             = "security/no-unsafe-href",
+		code             = u16(DIAG_X_LINT_SECURITY_NO_UNSAFE_HREF),
+		domain           = .JS,
+		category         = .Security,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow javascript: and vbscript: URLs in href or src sinks",
+	},
+	.Security_No_Proto_Pollution = {
+		id               = .Security_No_Proto_Pollution,
+		name             = "security/no-proto-pollution",
+		code             = u16(DIAG_X_LINT_SECURITY_NO_PROTO_POLLUTION),
+		domain           = .JS,
+		category         = .Security,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow writes to __proto__, constructor.prototype, or prototype",
+	},
+	.Security_No_Shell_Injection = {
+		id               = .Security_No_Shell_Injection,
+		name             = "security/no-shell-injection",
+		code             = u16(DIAG_X_LINT_SECURITY_NO_SHELL_INJECTION),
+		domain           = .JS,
+		category         = .Security,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow dynamic command strings in child_process exec calls",
+	},
+	.Security_No_Target_Blank = {
+		id               = .Security_No_Target_Blank,
+		name             = "security/no-target-blank",
+		code             = u16(DIAG_X_LINT_SECURITY_NO_TARGET_BLANK),
+		domain           = .JS,
+		category         = .Security,
+		default_severity = .Error,
+		fixable          = .Safe,
+		summary          = "require rel=\"noopener noreferrer\" on target=\"_blank\" links",
+	},
+
+	// JS/TS Suspicious (12001..=12009).
+	.No_Unused_Vars = {
+		id               = .No_Unused_Vars,
+		name             = "no-unused-vars",
+		code             = u16(DIAG_X_LINT_NO_UNUSED_VARS),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow unused variables, parameters, and imports",
+	},
+	.No_Debugger = {
+		id               = .No_Debugger,
+		name             = "no-debugger",
+		code             = u16(DIAG_X_LINT_NO_DEBUGGER),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .Safe,
+		summary          = "disallow debugger statements",
+	},
+	.Eqeqeq = {
+		id               = .Eqeqeq,
+		name             = "eqeqeq",
+		code             = u16(DIAG_X_LINT_EQEQEQ),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .Suggestion,
+		summary          = "require === and !== instead of == and !=",
+	},
+	.No_Var = {
+		id               = .No_Var,
+		name             = "no-var",
+		code             = u16(DIAG_X_LINT_NO_VAR),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .Suggestion,
+		summary          = "require let or const instead of var",
+	},
+	.No_Empty = {
+		id               = .No_Empty,
+		name             = "no-empty",
+		code             = u16(DIAG_X_LINT_NO_EMPTY),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow empty block statements",
+	},
+	.No_Explicit_Any = {
+		id               = .No_Explicit_Any,
+		name             = "no-explicit-any",
+		code             = u16(DIAG_X_LINT_NO_EXPLICIT_ANY),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow explicit any type annotations",
+	},
+	.No_Unused_Labels = {
+		id               = .No_Unused_Labels,
+		name             = "no-unused-labels",
+		code             = u16(DIAG_X_LINT_NO_UNUSED_LABELS),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow unused statement labels",
+	},
+	.No_Shadow_Restricted_Names = {
+		id               = .No_Shadow_Restricted_Names,
+		name             = "no-shadow-restricted-names",
+		code             = u16(DIAG_X_LINT_NO_SHADOW_RESTRICTED_NAMES),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow shadowing restricted global names",
+	},
+	.No_Duplicate_Imports = {
+		id               = .No_Duplicate_Imports,
+		name             = "no-duplicate-imports",
+		code             = u16(DIAG_X_LINT_NO_DUPLICATE_IMPORTS),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow duplicate module imports",
+	},
+
+	// Suppression Meta (12998..=12999).
+	.Lint_Unknown_Suppression = {
+		id               = .Lint_Unknown_Suppression,
+		name             = "lint/unknown-suppression",
+		code             = u16(DIAG_X_LINT_UNKNOWN_SUPPRESSION),
+		domain           = .Meta,
+		category         = .Meta,
+		default_severity = .Warning,
+		fixable          = .Suggestion,
+		summary          = "disallow unknown rule names in suppression directives",
+	},
+	.Lint_Unused_Suppression = {
+		id               = .Lint_Unused_Suppression,
+		name             = "lint/unused-suppression",
+		code             = u16(DIAG_X_LINT_UNUSED_SUPPRESSION),
+		domain           = .Meta,
+		category         = .Meta,
+		default_severity = .Warning,
+		fixable          = .Safe,
+		summary          = "disallow suppression directives that do not suppress any diagnostic",
+	},
+
+	// Performance (13001..=13005): all Warning.
+	.Perf_No_Await_In_Loop = {
+		id               = .Perf_No_Await_In_Loop,
+		name             = "perf/no-await-in-loop",
+		code             = u16(DIAG_X_LINT_PERF_NO_AWAIT_IN_LOOP),
+		domain           = .JS,
+		category         = .Perf,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow await inside loops where Promise.all may batch work",
+	},
+	.Perf_No_Accumulating_Spread = {
+		id               = .Perf_No_Accumulating_Spread,
+		name             = "perf/no-accumulating-spread",
+		code             = u16(DIAG_X_LINT_PERF_NO_ACCUMULATING_SPREAD),
+		domain           = .JS,
+		category         = .Perf,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow quadratic spread accumulation inside reduce or loops",
+	},
+	.Perf_No_Regex_In_Loop = {
+		id               = .Perf_No_Regex_In_Loop,
+		name             = "perf/no-regex-in-loop",
+		code             = u16(DIAG_X_LINT_PERF_NO_REGEX_IN_LOOP),
+		domain           = .JS,
+		category         = .Perf,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow constructing new RegExp() inside loops",
+	},
+	.Perf_No_Delete = {
+		id               = .Perf_No_Delete,
+		name             = "perf/no-delete",
+		code             = u16(DIAG_X_LINT_PERF_NO_DELETE),
+		domain           = .JS,
+		category         = .Perf,
+		default_severity = .Warning,
+		fixable          = .Suggestion,
+		summary          = "disallow delete operator on object properties (deoptimizes hidden classes)",
+	},
+	.Perf_No_Sync_Fs_In_Async = {
+		id               = .Perf_No_Sync_Fs_In_Async,
+		name             = "perf/no-sync-fs-in-async",
+		code             = u16(DIAG_X_LINT_PERF_NO_SYNC_FS_IN_ASYNC),
+		domain           = .JS,
+		category         = .Perf,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow synchronous fs.*Sync calls inside async functions",
+	},
+
+	// Web (14001..=14602).
+	.Html_Require_Img_Alt = {
+		id               = .Html_Require_Img_Alt,
+		name             = "html/require-img-alt",
+		code             = u16(DIAG_X_LINT_HTML_REQUIRE_IMG_ALT),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "require alt attribute on img elements",
+	},
+	.Html_No_Duplicate_Id = {
+		id               = .Html_No_Duplicate_Id,
+		name             = "html/no-duplicate-id",
+		code             = u16(DIAG_X_LINT_HTML_NO_DUPLICATE_ID),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow duplicate id attribute values in HTML documents",
+	},
+	.Css_No_Duplicate_Declarations = {
+		id               = .Css_No_Duplicate_Declarations,
+		name             = "css/no-duplicate-declarations",
+		code             = u16(DIAG_X_LINT_CSS_NO_DUPLICATE_DECLARATIONS),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow duplicate CSS property declarations in the same block",
+	},
+	.Css_No_Empty_Block = {
+		id               = .Css_No_Empty_Block,
+		name             = "css/no-empty-block",
+		code             = u16(DIAG_X_LINT_CSS_NO_EMPTY_BLOCK),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .Safe,
+		summary          = "disallow empty CSS rule blocks",
+	},
+	.Css_No_Unknown_Property = {
+		id               = .Css_No_Unknown_Property,
+		name             = "css/no-unknown-property",
+		code             = u16(DIAG_X_LINT_CSS_NO_UNKNOWN_PROPERTY),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow unknown CSS property names",
+	},
+	.Svelte_Require_Each_Key = {
+		id               = .Svelte_Require_Each_Key,
+		name             = "svelte/require-each-key",
+		code             = u16(DIAG_X_LINT_SVELTE_REQUIRE_EACH_KEY),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "require key expression in Svelte {#each} blocks",
+	},
+	.Svelte_No_State_Mutated_In_Derived = {
+		id               = .Svelte_No_State_Mutated_In_Derived,
+		name             = "svelte/no-state-mutated-in-derived",
+		code             = u16(DIAG_X_LINT_SVELTE_NO_STATE_MUTATED_IN_DERIVED),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow mutating $state variables inside $derived computations",
+	},
+	.Svelte_No_Debug_Tag = {
+		id               = .Svelte_No_Debug_Tag,
+		name             = "svelte/no-debug-tag",
+		code             = u16(DIAG_X_LINT_SVELTE_NO_DEBUG_TAG),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .Safe,
+		summary          = "disallow {@debug} tags in Svelte templates",
+	},
+	.Astro_No_Unused_Define_Vars = {
+		id               = .Astro_No_Unused_Define_Vars,
+		name             = "astro/no-unused-define-vars",
+		code             = u16(DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow unused variables passed via Astro define:vars",
+	},
+	.Astro_No_Non_Serializable_Client_Prop = {
+		id               = .Astro_No_Non_Serializable_Client_Prop,
+		name             = "astro/no-non-serializable-client-prop",
+		code             = u16(DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow non-serializable props on Astro client:* island components",
+	},
+
+	// Type-Aware (15001..=15008).
+	.Ts_No_Floating_Promises = {
+		id               = .Ts_No_Floating_Promises,
+		name             = "ts/no-floating-promises",
+		code             = u16(DIAG_X_LINT_TS_NO_FLOATING_PROMISES),
+		domain           = .Type_Aware,
+		category         = .Type_Aware,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "require Promise-like statements to be awaited, returned, or handled",
+	},
+	.Ts_No_Misused_Promises = {
+		id               = .Ts_No_Misused_Promises,
+		name             = "ts/no-misused-promises",
+		code             = u16(DIAG_X_LINT_TS_NO_MISUSED_PROMISES),
+		domain           = .Type_Aware,
+		category         = .Type_Aware,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow Promises in conditional checks or void-returning callbacks",
+	},
+	.Ts_Await_Thenable = {
+		id               = .Ts_Await_Thenable,
+		name             = "ts/await-thenable",
+		code             = u16(DIAG_X_LINT_TS_AWAIT_THENABLE),
+		domain           = .Type_Aware,
+		category         = .Type_Aware,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow awaiting a value that is not a Thenable",
+	},
+	.Ts_No_Unnecessary_Condition = {
+		id               = .Ts_No_Unnecessary_Condition,
+		name             = "ts/no-unnecessary-condition",
+		code             = u16(DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION),
+		domain           = .Type_Aware,
+		category         = .Type_Aware,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow conditionals where types are always truthy or always falsy",
+	},
+	.Ts_Switch_Exhaustiveness = {
+		id               = .Ts_Switch_Exhaustiveness,
+		name             = "ts/switch-exhaustiveness",
+		code             = u16(DIAG_X_LINT_TS_SWITCH_EXHAUSTIVENESS),
+		domain           = .Type_Aware,
+		category         = .Type_Aware,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "require switch statements over union types to be exhaustive",
+	},
+	.Ts_No_Base_To_String = {
+		id               = .Ts_No_Base_To_String,
+		name             = "ts/no-base-to-string",
+		code             = u16(DIAG_X_LINT_TS_NO_BASE_TO_STRING),
+		domain           = .Type_Aware,
+		category         = .Type_Aware,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow stringifying objects that evaluate to [object Object]",
+	},
+	.Ts_Return_Await = {
+		id               = .Ts_Return_Await,
+		name             = "ts/return-await",
+		code             = u16(DIAG_X_LINT_TS_RETURN_AWAIT),
+		domain           = .Type_Aware,
+		category         = .Type_Aware,
+		default_severity = .Warning,
+		fixable          = .Safe,
+		summary          = "enforce consistent returning of awaited Promises in try/catch",
+	},
+	.Ts_No_Unnecessary_Type_Assertion = {
+		id               = .Ts_No_Unnecessary_Type_Assertion,
+		name             = "ts/no-unnecessary-type-assertion",
+		code             = u16(DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION),
+		domain           = .Type_Aware,
+		category         = .Type_Aware,
+		default_severity = .Warning,
+		fixable          = .Suggestion,
+		summary          = "disallow type assertions that do not change the expression type",
+	},
+
+	// Typos (16001).
+	.Typos_No_Misspelling = {
+		id               = .Typos_No_Misspelling,
+		name             = "typos/no-misspelling",
+		code             = u16(DIAG_X_LINT_TYPOS_NO_MISSPELLING),
+		domain           = .Typos,
+		category         = .Typos,
+		default_severity = .Warning,
+		fixable          = .Suggestion,
+		summary          = "flag common misspellings in identifiers, strings, and comments",
+	},
+
+	// Unused / Knip (17001..=17008).
+	.Unused_Files = {
+		id               = .Unused_Files,
+		name             = "unused/files",
+		code             = u16(DIAG_X_LINT_UNUSED_FILES),
+		domain           = .Unused,
+		category         = .Unused,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "report source files unreachable from project entry points",
+	},
+	.Unused_Exports = {
+		id               = .Unused_Exports,
+		name             = "unused/exports",
+		code             = u16(DIAG_X_LINT_UNUSED_EXPORTS),
+		domain           = .Unused,
+		category         = .Unused,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "report exported runtime symbols never imported by other modules",
+	},
+	.Unused_Types = {
+		id               = .Unused_Types,
+		name             = "unused/types",
+		code             = u16(DIAG_X_LINT_UNUSED_TYPES),
+		domain           = .Unused,
+		category         = .Unused,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "report exported types and interfaces never referenced externally",
+	},
+	.Unused_Dependencies = {
+		id               = .Unused_Dependencies,
+		name             = "unused/dependencies",
+		code             = u16(DIAG_X_LINT_UNUSED_DEPENDENCIES),
+		domain           = .Unused,
+		category         = .Unused,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "report package.json dependencies never imported in source",
+	},
+	.Unused_Unlisted_Dependencies = {
+		id               = .Unused_Unlisted_Dependencies,
+		name             = "unused/unlisted-dependencies",
+		code             = u16(DIAG_X_LINT_UNUSED_UNLISTED_DEPENDENCIES),
+		domain           = .Unused,
+		category         = .Unused,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "report imported packages missing from package.json dependencies",
+	},
+	.Unused_Binaries = {
+		id               = .Unused_Binaries,
+		name             = "unused/binaries",
+		code             = u16(DIAG_X_LINT_UNUSED_BINARIES),
+		domain           = .Unused,
+		category         = .Unused,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "report unlisted CLI binaries invoked in package.json scripts",
+	},
+	.Unused_Duplicate_Exports = {
+		id               = .Unused_Duplicate_Exports,
+		name             = "unused/duplicate-exports",
+		code             = u16(DIAG_X_LINT_UNUSED_DUPLICATE_EXPORTS),
+		domain           = .Unused,
+		category         = .Unused,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "report symbols exported multiple times from the same module",
+	},
+	.Unused_Unresolved_Imports = {
+		id               = .Unused_Unresolved_Imports,
+		name             = "unused/unresolved-imports",
+		code             = u16(DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS),
+		domain           = .Unused,
+		category         = .Unused,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "report module import specifiers that cannot be resolved",
+	},
+}
+
+// Look up a built-in rule by canonical kebab/scoped name.
+@(require_results)
+find_rule_by_name :: proc "contextless" (name: string) -> (Rule_Id, bool) {
+	n := len(name)
+	if n == 0 {
+		return Rule_Id(0), false
+	}
+	b0 := name[0]
+	for id in Rule_Id {
+		cand := ALL_RULES[id].name
+		if len(cand) == n && cand[0] == b0 && cand == name {
+			return id, true
+		}
+	}
+	return Rule_Id(0), false
+}
+
+// Look up a built-in rule by numeric diagnostic code.
+@(require_results)
+find_rule_by_code :: proc "contextless" (code: u16) -> (Rule_Id, bool) {
+	if code < LINT_CODE_MIN || code > u16(DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS) {
+		return Rule_Id(0), false
+	}
+	for id in Rule_Id {
+		if ALL_RULES[id].code == code {
+			return id, true
+		}
+	}
+	return Rule_Id(0), false
+}
+
+// Return true iff code is within the lint diagnostic range 10001..=18999.
+@(require_results)
+is_lint_code :: #force_inline proc "contextless" (code: u16) -> bool {
+	return code >= LINT_CODE_MIN && code <= LINT_CODE_MAX
+}
+
+// Return true iff code is within the plugin user-emit diagnostic range 18001..=18999.
+@(require_results)
+is_plugin_code :: #force_inline proc "contextless" (code: u16) -> bool {
+	return code >= PLUGIN_CODE_MIN && code <= PLUGIN_CODE_MAX
+}
+
+// Return true iff pattern is a valid exact rule name, "*", supported domain glob, or "plugin/<id>".
+@(require_results)
+is_valid_rule_pattern :: proc "contextless" (pattern: string) -> bool {
+	if len(pattern) == 0 {
+		return false
+	}
+	if pattern == "*" {
+		return true
+	}
+	if _, ok := find_rule_by_name(pattern); ok {
+		return true
+	}
+	switch pattern {
+	case "security/*",
+	     "ts/*",
+	     "html/*",
+	     "css/*",
+	     "svelte/*",
+	     "astro/*",
+	     "perf/*",
+	     "unused/*",
+	     "typos/*",
+	     "lint/*",
+	     "plugin/*":
+		return true
+	}
+	if str_has_prefix(pattern, "plugin/") && len(pattern) > len("plugin/") {
+		rest := pattern[len("plugin/"):]
+		for i in 0 ..< len(rest) {
+			c := rest[i]
+			valid :=
+				(c >= 'a' && c <= 'z') ||
+				(c >= 'A' && c <= 'Z') ||
+				(c >= '0' && c <= '9') ||
+				c == '-' ||
+				c == '_' ||
+				c == '/'
+			if !valid {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// Return true iff a diagnostic matches a validated rule pattern (empty pattern matches all lint codes).
+@(require_results)
+diag_matches_pattern :: proc "contextless" (d: ^diag.Diagnostic, pattern: string) -> bool {
+	if d == nil {
+		return false
+	}
+	raw := u16(d.code)
+	if !is_lint_code(raw) {
+		return false
+	}
+	if len(pattern) == 0 || pattern == "*" {
+		return true
+	}
+	if id, ok := find_rule_by_code(raw); ok {
+		return rule_name_matches_pattern(ALL_RULES[id].name, pattern)
+	}
+	if is_plugin_code(raw) {
+		if pattern == "plugin/*" {
+			return true
+		}
+		if str_has_prefix(pattern, "plugin/") {
+			if d.tag == pattern {
+				return true
+			}
+			if len(d.tag) > 0 && d.tag == pattern[len("plugin/"):] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Return true iff a canonical rule name matches an exact rule name, "*", or "<domain>/*" glob.
+@(require_results)
+rule_name_matches_pattern :: proc "contextless" (rule_name, pattern: string) -> bool {
+	if pattern == "*" || rule_name == pattern {
+		return true
+	}
+	if len(pattern) >= 2 && pattern[len(pattern) - 1] == '*' && pattern[len(pattern) - 2] == '/' {
+		prefix := pattern[:len(pattern) - 1]
+		return str_has_prefix(rule_name, prefix)
+	}
+	return false
+}
+
+// Map a validated rule pattern to its required Lint_Domain_Mask for unused-suppression checks.
+@(require_results)
+pattern_required_parts :: proc "contextless" (pattern: string) -> Lint_Domain_Mask {
+	if len(pattern) == 0 || pattern == "*" {
+		return LINT_PARTS_ALL
+	}
+	if id, ok := find_rule_by_name(pattern); ok {
+		return {rule_domain_part(ALL_RULES[id].domain)}
+	}
+	switch pattern {
+	case "ts/*":
+		return {.Type_Aware}
+	case "typos/*":
+		return {.Typos}
+	case "unused/*":
+		return {.Unused}
+	case "plugin/*":
+		return {.Plugins}
+	case "security/*", "perf/*", "html/*", "css/*", "svelte/*", "astro/*", "lint/*":
+		return {.Rules}
+	}
+	if str_has_prefix(pattern, "plugin/") {
+		return {.Plugins}
+	}
+	return {.Rules}
+}
+
+// Find the closest built-in rule name within max_dist edits using zero-allocation stack DP.
+@(require_results)
+closest_rule_name :: proc "contextless" (input: string, max_dist: int = 2) -> (string, bool) {
+	MAX_LEN :: 120
+	m := len(input)
+	if m == 0 || m > MAX_LEN || max_dist < 0 {
+		return "", false
+	}
+
+	best_name := ""
+	best_dist := max_dist + 1
+
+	prev: [MAX_LEN + 1]u8 = ---
+	curr: [MAX_LEN + 1]u8 = ---
+
+	for id in Rule_Id {
+		cand := ALL_RULES[id].name
+		n := len(cand)
+		if n > MAX_LEN {
+			continue
+		}
+		diff := m - n
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff >= best_dist {
+			continue
+		}
+
+		for j in 0 ..= n {
+			prev[j] = u8(j)
+		}
+
+		for i in 1 ..= m {
+			curr[0] = u8(i)
+			row_min := curr[0]
+			ci := input[i - 1]
+			for j in 1 ..= n {
+				cost := u8(0) if ci == cand[j - 1] else u8(1)
+				del_cost := prev[j] + 1
+				ins_cost := curr[j - 1] + 1
+				sub_cost := prev[j - 1] + cost
+				v := min(del_cost, min(ins_cost, sub_cost))
+				curr[j] = v
+				if v < row_min {
+					row_min = v
+				}
+			}
+			if int(row_min) >= best_dist {
+				curr[n] = u8(best_dist)
+				break
+			}
+			for j in 0 ..= n {
+				prev[j] = curr[j]
+			}
+		}
+
+		dist := int(prev[n])
+		if dist < best_dist {
+			best_dist = dist
+			best_name = cand
+			if best_dist == 0 {
+				break
+			}
+		}
+	}
+
+	if best_dist <= max_dist {
+		return best_name, true
+	}
+	return "", false
+}
+
+// Validate a built-in rule name; on failure, returns the closest rule suggestion if within edit distance 2.
+@(require_results)
+validate_rule_name :: proc "contextless" (name: string) -> (id: Rule_Id, closest_suggestion: string, ok: bool) {
+	if found_id, found := find_rule_by_name(name); found {
+		return found_id, "", true
+	}
+	suggestion, _ := closest_rule_name(name, 2)
+	return Rule_Id(0), suggestion, false
+}
+
+// Apply config/CLI severity overrides to cfg, emitting diagnostics with Levenshtein fixes for unknown patterns.
+apply_rule_overrides :: proc(
+	cfg: ^Rule_Config,
+	entries: []Rule_Override,
+	bag: ^diag.Diag_Bag = nil,
+	sf: ^source.Source_File = nil,
+) {
+	if cfg == nil {
+		return
+	}
+	source_id := sf.id if sf != nil else sp.SOURCE_ID_NONE
+	for entry in entries {
+		if entry.pattern == "*" {
+			for id in Rule_Id {
+				cfg.severities[id] = entry.severity
+			}
+			continue
+		}
+		if id, ok := find_rule_by_name(entry.pattern); ok {
+			cfg.severities[id] = entry.severity
+			continue
+		}
+		if is_valid_rule_pattern(entry.pattern) {
+			if strings.has_suffix(entry.pattern, "/*") {
+				prefix := entry.pattern[:len(entry.pattern) - 1]
+				for id in Rule_Id {
+					if strings.has_prefix(ALL_RULES[id].name, prefix) {
+						cfg.severities[id] = entry.severity
+					}
+				}
+			}
+			continue
+		}
+		if bag != nil {
+			suggestion, has_sugg := closest_rule_name(entry.pattern, 2)
+			d := diag.Diagnostic{
+				span      = entry.span,
+				source_id = source_id,
+				code      = DIAG_X_LINT_UNKNOWN_SUPPRESSION,
+				severity  = .Error,
+				tag       = "lint/unknown-rule",
+				found     = entry.pattern,
+				expected  = suggestion if has_sugg else "valid rule name or domain/*",
+				hint      = "replace with closest rule name" if has_sugg else "run 'mimir lint --list-rules' to view valid rules",
+			}
+			if has_sugg && sp.is_valid(entry.span) {
+				diag.diag_set_fix(&d, diag.Fix_Edit{span = entry.span, replacement = suggestion}, .Suggestion)
+			}
+			diag.bag_push(bag, d)
+		}
+	}
+}
+
+// Write a compact, AI-agent-friendly rule table: "code | rule | domain | default | fix | summary".
+@(require_results)
+write_rule_list :: proc(w: io.Writer) -> io.Error {
+	if _, err := io.write_string(w, "code | rule | domain | default | fix | summary\n"); err != .None {
+		return err
+	}
+	for id in Rule_Id {
+		meta := ALL_RULES[id]
+		if err := diag.code_write(w, diag.Diag_Code(meta.code)); err != .None {
+			return err
+		}
+		if _, err := io.write_string(w, " | "); err != .None {
+			return err
+		}
+		if _, err := io.write_string(w, meta.name); err != .None {
+			return err
+		}
+		if _, err := io.write_string(w, " | "); err != .None {
+			return err
+		}
+		if _, err := io.write_string(w, rule_domain_name(meta.domain)); err != .None {
+			return err
+		}
+		if _, err := io.write_string(w, " | "); err != .None {
+			return err
+		}
+		if _, err := io.write_string(w, rule_severity_name(meta.default_severity)); err != .None {
+			return err
+		}
+		if _, err := io.write_string(w, " | "); err != .None {
+			return err
+		}
+		if _, err := io.write_string(w, fix_capability_name(meta.fixable)); err != .None {
+			return err
+		}
+		if _, err := io.write_string(w, " | "); err != .None {
+			return err
+		}
+		if _, err := io.write_string(w, meta.summary); err != .None {
+			return err
+		}
+		if err := io.write_byte(w, '\n'); err != .None {
+			return err
+		}
+	}
+	return .None
+}
+
+@(private = "package")
+str_has_prefix :: #force_inline proc "contextless" (s, prefix: string) -> bool {
+	return len(s) >= len(prefix) && s[:len(prefix)] == prefix
+}
+
+// --- Internal formatting helpers ---
+
+@(private = "file")
+rule_domain_name :: #force_inline proc "contextless" (d: Rule_Domain) -> string {
+	switch d {
+	case .JS:
+		return "js"
+	case .Web:
+		return "web"
+	case .Type_Aware:
+		return "type-aware"
+	case .Typos:
+		return "typos"
+	case .Unused:
+		return "unused"
+	case .Meta:
+		return "meta"
+	}
+	return "js"
+}
+
+@(private = "file")
+rule_severity_name :: #force_inline proc "contextless" (s: Rule_Severity) -> string {
+	switch s {
+	case .Off:
+		return "off"
+	case .Warning:
+		return "warn"
+	case .Error:
+		return "error"
+	}
+	return "off"
+}
+
+@(private = "file")
+fix_capability_name :: #force_inline proc "contextless" (f: Fix_Capability) -> string {
+	switch f {
+	case .None:
+		return "none"
+	case .Safe:
+		return "safe"
+	case .Suggestion:
+		return "suggestion"
+	}
+	return "none"
+}
