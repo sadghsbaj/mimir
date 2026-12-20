@@ -76,19 +76,64 @@ _LEAF_EXPR_STOP_LUT := [256]bool{
 	u8(lexer.Token_Kind.Host_Stop) = true,
 }
 
-// Compile-time LUT of follow tokens that can continue a LeftHandSideExpression:
-// 1 = JS/TS continuation, 2 = TS-only continuation (!, <, <<).
+// Dense LeftHandSideExpression continuation action tags (0 = Exit, 1..=5 = JS/TS, 6..=7 = TS-only).
+@(private = "file")
+_Lhs_Action :: enum u8 {
+	Exit         = 0,
+	Dot          = 1,
+	L_Paren      = 2,
+	L_Brack      = 3,
+	Question_Dot = 4,
+	Template     = 5,
+	Bang         = 6,
+	L_Angle      = 7,
+}
+
+// Compile-time 256-byte LUT mapping follow Token_Kind to dense _Lhs_Action (replaces both
+// pre-check LUT and 74-wide sparse switch in `parse_lhs_expression_rest`).
 @(private = "file", rodata)
-_LHS_CONTINUE_LUT := [256]u8{
-	u8(lexer.Token_Kind.Dot)             = 1,
-	u8(lexer.Token_Kind.L_Brack)         = 1,
-	u8(lexer.Token_Kind.L_Paren)         = 1,
-	u8(lexer.Token_Kind.Question_Dot)    = 1,
-	u8(lexer.Token_Kind.No_Sub_Template) = 1,
-	u8(lexer.Token_Kind.Template_Head)   = 1,
-	u8(lexer.Token_Kind.Bang)            = 2,
-	u8(lexer.Token_Kind.L_Angle)         = 2,
-	u8(lexer.Token_Kind.Shift_Left)      = 2,
+_LHS_ACTION_LUT := [256]_Lhs_Action{
+	u8(lexer.Token_Kind.Dot)             = .Dot,
+	u8(lexer.Token_Kind.L_Paren)         = .L_Paren,
+	u8(lexer.Token_Kind.L_Brack)         = .L_Brack,
+	u8(lexer.Token_Kind.Question_Dot)    = .Question_Dot,
+	u8(lexer.Token_Kind.No_Sub_Template) = .Template,
+	u8(lexer.Token_Kind.Template_Head)   = .Template,
+	u8(lexer.Token_Kind.Bang)            = .Bang,
+	u8(lexer.Token_Kind.L_Angle)         = .L_Angle,
+	u8(lexer.Token_Kind.Shift_Left)      = .L_Angle,
+}
+
+#assert(u8(syntax.Precedence.Nullish_Coalescing) == 6)
+#assert(u8(syntax.Precedence.Logical_Or) == 7)
+#assert(u8(syntax.Precedence.Logical_And) == 8)
+
+// Branchless 3-byte LUT mapping logical precedence (6..=8) to syntax.Logical_Op.
+@(private = "file", rodata)
+_PREC_TO_LOGICAL_OP := [3]syntax.Logical_Op{
+	0 = .Coalesce, // Precedence.Nullish_Coalescing (6)
+	1 = .Or,       // Precedence.Logical_Or (7)
+	2 = .And,      // Precedence.Logical_And (8)
+}
+
+// Direct in-place uninit constructor for Logical_Expr (matches alloc_binary_expr).
+@(private = "file", require_results)
+_alloc_logical_expr :: #force_inline proc(
+	p: ^Parser,
+	span: sp.Span,
+	op: syntax.Logical_Op,
+	left, right: ast.Expr,
+) -> ^ast.Logical_Expr #no_bounds_check {
+	#assert(size_of(ast.Logical_Expr) == 48)
+	node := &alloc_uninit_slice_1(p, ast.Logical_Expr)[0]
+	node.span = span
+	node.id = next_id(p)
+	node.op = op
+	node._pad = {}
+	node.left = left
+	node.right = right
+	p.present_kinds += {.Logical_Expr}
+	return node
 }
 
 // Compile-time 256-byte LUT mapping binary operator Token_Kind (prec > .Logical_And) to syntax.Binary_Op.
@@ -200,8 +245,8 @@ _finish_assignment_from_primary :: #force_no_inline proc(
 			return lhs
 		}
 	}
-	lhs_flags := _LHS_CONTINUE_LUT[u8(k)]
-	if lhs_flags == 1 || (lhs_flags == 2 && is_ts(p)) {
+	lhs_action := _LHS_ACTION_LUT[u8(k)]
+	if lhs_action != .Exit && (lhs_action <= .Template || is_ts(p)) {
 		lhs = parse_lhs_expression_rest(p, lhs, start, false, false)
 	}
 	lhs = parse_update_expression_postfix(p, lhs, start)
@@ -217,34 +262,11 @@ _finish_assignment_from_primary :: #force_no_inline proc(
 	return parse_assignment_after_binary(p, lhs, start, false)
 }
 
-@(private = "file", require_results)
+@(private = "file", cold, require_results)
 _finish_dot_member_slow :: #force_no_inline proc(
 	p: ^Parser,
-	lhs_in: ast.Expr,
-	start: u32,
-) -> ast.Expr #no_bounds_check {
-	lhs := lhs_in
-	if at(p, .Private_Ident) {
-		field := parse_private_identifier(p)
-		pf := alloc_node(
-			p,
-			ast.Private_Field_Expr{
-				span     = span_enclosing(end_span(p, start), ast.expr_span(lhs), field.span),
-				optional = false,
-				object   = lhs,
-				field    = field,
-			},
-			.Private_Field_Expr,
-		)
-		after_k := cur_kind(p)
-		if _LEAF_EXPR_STOP_LUT[u8(after_k)] {
-			return pf
-		}
-		if after_k == .Eq {
-			return _finish_simple_assign(p, pf, start)
-		}
-		return _finish_assignment_from_primary(p, pf, start)
-	}
+	lhs: ast.Expr,
+) -> ast.Expr {
 	err_span := lexer.token_span(p.cur_tok)
 	_ = _fail_or_error(
 		p,
@@ -267,10 +289,10 @@ _finish_dot_member_chain :: #force_no_inline proc(
 	start: u32,
 ) -> ast.Expr #no_bounds_check {
 	lhs := lhs_in
-	member: ^ast.Static_Member_Expr
 	for cur_kind(p) == .Dot {
 		advance_ident_name(p)
-		if intrinsics.likely(lexer.kind_is_identifier_name(cur_kind(p))) {
+		k := cur_kind(p)
+		if intrinsics.likely(lexer.kind_is_identifier_name(k)) {
 			tok := p.cur_tok
 			p_span := lexer.token_span(tok)
 			p_name := cur_ident_str(p)
@@ -278,21 +300,39 @@ _finish_dot_member_chain :: #force_no_inline proc(
 			if intrinsics.unlikely(lexer.token_is_escaped(tok)) {
 				p_flags += {.Has_Escapes}
 			}
-			member = alloc_static_member_expr(p, sp.from_bounds(start, p_span.end), false, lhs, p_span, p_flags, p_name)
-			lhs = member
+			lhs = alloc_static_member_expr(p, sp.from_bounds(start, p_span.end), false, lhs, p_span, p_flags, p_name)
 			bump_any(p)
 			continue
 		}
-		return _finish_dot_member_slow(p, lhs, start)
+		if intrinsics.likely(k == .Private_Ident) {
+			field := parse_private_identifier(p)
+			lhs = alloc_node(
+				p,
+				ast.Private_Field_Expr{
+					span     = sp.from_bounds(start, field.span.end),
+					optional = false,
+					object   = lhs,
+					field    = field,
+				},
+				.Private_Field_Expr,
+			)
+			continue
+		}
+		return _finish_dot_member_slow(p, lhs)
 	}
 	after_k := cur_kind(p)
 	if _LEAF_EXPR_STOP_LUT[u8(after_k)] {
-		return member
+		return lhs
 	}
 	if after_k == .Eq {
-		return _finish_simple_assign(p, member, start)
+		if m, ok := lhs.(^ast.Static_Member_Expr); ok {
+			return _finish_simple_assign(p, m, start)
+		}
+		if pf, ok := lhs.(^ast.Private_Field_Expr); ok {
+			return _finish_simple_assign(p, pf, start)
+		}
 	}
-	return _finish_assignment_from_primary(p, member, start)
+	return _finish_assignment_from_primary(p, lhs, start)
 }
 
 // Parse AssignmentExpression (arrows, async arrows/calls, yield, conditional, binary, assignment).
@@ -690,9 +730,14 @@ parse_binary_expression_or_higher :: proc(
 	} else if prec <= min_prec && k != .Star2 && k != .R_Angle {
 		return lhs
 	}
-	lhs_paren :=
-		(k == .Star2 || k == .Question2 || (is_ts(p) && (k == .As || k == .Satisfies))) &&
-		_is_expr_parenthesized(lhs, start)
+	lhs_paren := false
+	if intrinsics.unlikely(k == .Star2 || k == .Question2 || (is_ts(p) && (k == .As || k == .Satisfies))) {
+		if k != .Question2 {
+			lhs_paren = _is_expr_parenthesized(lhs, start)
+		} else if _, is_log := lhs.(^ast.Logical_Expr); is_log {
+			lhs_paren = _is_expr_parenthesized(lhs, start)
+		}
+	}
 	return parse_binary_expression_rest(p, lhs, start, lhs_paren, min_prec)
 }
 
@@ -718,8 +763,8 @@ _parse_binary_rhs :: #force_no_inline proc(
 				return lhs
 			}
 			start := tok.start
-			lhs_flags := _LHS_CONTINUE_LUT[u8(k)]
-			if lhs_flags == 1 || (lhs_flags == 2 && is_ts(p)) {
+			lhs_action := _LHS_ACTION_LUT[u8(k)]
+			if lhs_action != .Exit && (lhs_action <= .Template || is_ts(p)) {
 				lhs = parse_lhs_expression_rest(p, lhs, start, false, false)
 			}
 			lhs = parse_update_expression_postfix(p, lhs, start)
@@ -854,8 +899,8 @@ _check_mixed_coalesce_logical :: #force_no_inline proc(
 			)
 		}
 	}
-	if !_is_expr_parenthesized(rhs, rhs_start) {
-		if r_log, ok := rhs.(^ast.Logical_Expr); ok && r_log != nil && (r_log.op == .Or || r_log.op == .And) {
+	if r_log, ok := rhs.(^ast.Logical_Expr); ok && r_log != nil && (r_log.op == .Or || r_log.op == .And) {
+		if !_is_expr_parenthesized(rhs, rhs_start) {
 			_ = error_at(
 				p,
 				diag.DIAG_P_MIXED_COALESCE,
@@ -933,25 +978,15 @@ parse_binary_expression_rest :: proc(
 			bin_op := _BINARY_OP_LUT[u8(kind)]
 			lhs = alloc_binary_expr(p, node_span, bin_op, lhs, rhs)
 		} else {
-			log_op: syntax.Logical_Op
-			if prec == .Logical_And {
-				log_op = .And
-			} else if prec == .Logical_Or {
-				log_op = .Or
-			} else {
-				log_op = .Coalesce
-				_check_mixed_coalesce_logical(p, node_span, lhs, rhs, lhs_paren, rhs_start)
+			log_op := _PREC_TO_LOGICAL_OP[u8(prec) - u8(syntax.Precedence.Nullish_Coalescing)]
+			if intrinsics.unlikely(prec == .Nullish_Coalescing) {
+				_, l_is_log := lhs.(^ast.Logical_Expr)
+				_, r_is_log := rhs.(^ast.Logical_Expr)
+				if intrinsics.unlikely(l_is_log || r_is_log) {
+					_check_mixed_coalesce_logical(p, node_span, lhs, rhs, lhs_paren, rhs_start)
+				}
 			}
-			lhs = alloc_node(
-				p,
-				ast.Logical_Expr{
-					span  = node_span,
-					op    = log_op,
-					left  = lhs,
-					right = rhs,
-				},
-				.Logical_Expr,
-			)
+			lhs = _alloc_logical_expr(p, node_span, log_op, lhs, rhs)
 		}
 
 		lhs_paren = false
@@ -1106,8 +1141,8 @@ parse_lhs_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds_check 
 	}
 
 	lhs := parse_primary_expression(p)
-	flags := _LHS_CONTINUE_LUT[u8(cur_kind(p))]
-	if flags == 0 || (flags == 2 && !is_ts(p)) {
+	action := _LHS_ACTION_LUT[u8(cur_kind(p))]
+	if action == .Exit || (action > .Template && !is_ts(p)) {
 		return lhs
 	}
 	return parse_lhs_expression_rest(p, lhs, start, false, leading_pure)
@@ -1437,13 +1472,19 @@ parse_lhs_expression_rest :: proc(
 	lhs_start: u32,
 	in_optional_in: bool,
 	leading_pure_in: bool,
-) -> ast.Expr {
+) -> ast.Expr #no_bounds_check {
 	lhs := lhs_in
 	in_optional := in_optional_in
 	leading_pure := leading_pure_in
 
-	for !has_fatal_error(p) {
-		#partial switch cur_kind(p) {
+	lhs_loop: for !has_fatal_error(p) {
+		action := _LHS_ACTION_LUT[u8(cur_kind(p))]
+		if action == .Exit {
+			break lhs_loop
+		}
+		switch action {
+		case .Exit:
+			unreachable()
 		case .Dot:
 			advance_ident_name(p)
 			if intrinsics.likely(lexer.kind_is_identifier_name(cur_kind(p))) {
@@ -1457,7 +1498,7 @@ parse_lhs_expression_rest :: proc(
 				cont: bool
 				lhs, cont = _parse_lhs_dot_slow(p, lhs, lhs_start)
 				if !cont {
-					return _finish_optional_chain(p, lhs, in_optional) if intrinsics.unlikely(in_optional) else lhs
+					break lhs_loop
 				}
 			}
 
@@ -1475,7 +1516,7 @@ parse_lhs_expression_rest :: proc(
 			if intrinsics.unlikely(ctx_has_decorator(p.ctx)) {
 				// Stage 3 decorators do not permit computed member access; `[` begins
 				// a computed class element name (e.g. `@dec [key]() {}`).
-				return _finish_optional_chain(p, lhs, in_optional) if intrinsics.unlikely(in_optional) else lhs
+				break lhs_loop
 			}
 			open_span := lexer.token_span(p.cur_tok)
 			bump_any(p)
@@ -1502,16 +1543,16 @@ parse_lhs_expression_rest :: proc(
 			cont: bool
 			lhs, in_optional, leading_pure, cont = _parse_lhs_optional_chain(p, lhs, lhs_start, leading_pure)
 			if !cont {
-				return _finish_optional_chain(p, lhs, in_optional) if intrinsics.unlikely(in_optional) else lhs
+				break lhs_loop
 			}
 
-		case .No_Sub_Template, .Template_Head:
+		case .Template:
 			lhs = _parse_lhs_tagged_template(p, lhs, lhs_start, in_optional)
 			in_optional = false
 
 		case .Bang:
 			if !is_ts(p) || lexer.token_is_on_new_line(p.cur_tok) {
-				return _finish_optional_chain(p, lhs, in_optional) if intrinsics.unlikely(in_optional) else lhs
+				break lhs_loop
 			}
 			bump_any(p) // consume `!`
 			nn_span := end_span(p, lhs_start)
@@ -1527,18 +1568,15 @@ parse_lhs_expression_rest :: proc(
 				.Ts_Non_Null_Expr,
 			)
 
-		case .L_Angle, .Shift_Left:
+		case .L_Angle:
 			if !is_ts(p) {
-				return _finish_optional_chain(p, lhs, in_optional) if intrinsics.unlikely(in_optional) else lhs
+				break lhs_loop
 			}
 			cont: bool
 			lhs, in_optional, leading_pure, cont = _parse_lhs_ts_type_args(p, lhs, lhs_start, in_optional, leading_pure)
 			if !cont {
-				return _finish_optional_chain(p, lhs, in_optional) if intrinsics.unlikely(in_optional) else lhs
+				break lhs_loop
 			}
-
-		case:
-			return _finish_optional_chain(p, lhs, in_optional) if intrinsics.unlikely(in_optional) else lhs
 		}
 	}
 
@@ -2103,19 +2141,23 @@ parse_template_literal :: #force_no_inline proc(p: ^Parser, tagged: bool) -> ^as
 		quasis := alloc_uninit_slice_1(p, ast.Template_Element)
 		_make_template_element_into(p, &quasis[0], p.cur_tok, true, tagged)
 		bump_any(p)
+		tpl_span := end_span(p, start)
+		if intrinsics.unlikely(has_any_error(p)) {
+			tpl_span = span_enclosing(tpl_span, quasis[0].span)
+		}
 		return alloc_node(
 			p,
 			ast.Template_Literal{
-				span   = span_enclosing(end_span(p, start), quasis[0].span),
+				span   = tpl_span,
 				quasis = quasis,
 			},
 			.Template_Literal,
 		)
 	}
 
-	quasis: Small_Buf(ast.Template_Element, 8) = ---
+	quasis: Small_Buf(ast.Template_Element, 4) = ---
 	small_buf_init(&quasis)
-	exprs: Small_Buf(ast.Expr, 8) = ---
+	exprs: Small_Buf(ast.Expr, 4) = ---
 	small_buf_init(&exprs)
 
 	if head_slot := small_buf_push_slot(&quasis, p.a); head_slot != nil {
@@ -2132,7 +2174,7 @@ parse_template_literal :: #force_no_inline proc(p: ^Parser, tagged: bool) -> ^as
 		expr := parse_expr(p)
 		small_buf_push(&exprs, expr, p.a)
 
-		if !at(p, .R_Curly) {
+		if intrinsics.unlikely(!at(p, .R_Curly)) {
 			_ = expect(p, .R_Curly)
 			if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
 				init_template_element_slot(p, tail_slot, sp.empty_at(p.prev_token_end), {.Tail}, "", "")
@@ -2143,22 +2185,18 @@ parse_template_literal :: #force_no_inline proc(p: ^Parser, tagged: bool) -> ^as
 		}
 
 		re_lex_template_substitution_tail(p)
-		if at(p, .Template_Tail) {
-			if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
-				_make_template_element_into(p, tail_slot, p.cur_tok, true, tagged)
+		k := cur_kind(p)
+		if intrinsics.likely(k == .Template_Tail || k == .Template_Middle) {
+			is_tail := k == .Template_Tail
+			if slot := small_buf_push_slot(&quasis, p.a); slot != nil {
+				_make_template_element_into(p, slot, p.cur_tok, is_tail, tagged)
 			} else {
 				handle_oom(p)
 			}
 			bump_any(p)
-			break
-		}
-		if at(p, .Template_Middle) {
-			if mid_slot := small_buf_push_slot(&quasis, p.a); mid_slot != nil {
-				_make_template_element_into(p, mid_slot, p.cur_tok, false, tagged)
-			} else {
-				handle_oom(p)
+			if is_tail {
+				break
 			}
-			bump_any(p)
 			continue
 		}
 
@@ -2174,11 +2212,13 @@ parse_template_literal :: #force_no_inline proc(p: ^Parser, tagged: bool) -> ^as
 	q_slice := small_buf_finish(p, &quasis)
 	e_slice := small_buf_finish(p, &exprs)
 	tpl_span := end_span(p, start)
-	if len(q_slice) > 0 {
-		tpl_span = span_enclosing(tpl_span, q_slice[len(q_slice) - 1].span)
-	}
-	if len(e_slice) > 0 {
-		tpl_span = span_enclosing(tpl_span, ast.expr_span(e_slice[len(e_slice) - 1]))
+	if intrinsics.unlikely(has_any_error(p)) {
+		if len(q_slice) > 0 {
+			tpl_span = span_enclosing(tpl_span, q_slice[len(q_slice) - 1].span)
+		}
+		if len(e_slice) > 0 {
+			tpl_span = span_enclosing(tpl_span, ast.expr_span(e_slice[len(e_slice) - 1]))
+		}
 	}
 	return alloc_node(
 		p,
@@ -2963,39 +3003,41 @@ _parse_import_meta_or_expr :: #force_no_inline proc(p: ^Parser, start: u32) -> a
 }
 
 @(private = "file")
-_make_template_element_into :: proc(
+_make_template_element_into :: #force_inline proc(
 	p: ^Parser,
 	slot: ^ast.Template_Element,
 	tok: lexer.Token,
 	is_tail: bool,
 	tagged: bool,
-) {
+) #no_bounds_check {
 	q_start := tok.start + 1
-	end_trim: u32 = 1 if (tok.kind == .No_Sub_Template || tok.kind == .Template_Tail) else 2
-	q_end := tok.end - end_trim if tok.end >= tok.start + 1 + end_trim else q_start
-	if q_end < q_start {
-		q_end = q_start
-	}
+	end_trim := u32(2) - u32(is_tail)
+	q_end := tok.end - end_trim if tok.end >= q_start + end_trim else q_start
 	q_span := sp.from_bounds(q_start, q_end)
-
-	flags: ast.Template_Element_Flags
-	if is_tail {
-		flags += {.Tail}
-	}
+	flags := ast.Template_Element_Flags{.Tail} if is_tail else ast.Template_Element_Flags{}
 
 	if intrinsics.likely(!lexer.token_is_escaped(tok)) {
 		base := p.lex.base_offset
-		raw_str := ""
-		if intrinsics.likely(q_start >= base && q_end >= q_start && uint(q_end - base) <= uint(len(p.lex.bytes))) {
-			#no_bounds_check raw_str = string(p.lex.bytes[q_start - base : q_end - base])
-		}
+		raw_str := string(p.lex.bytes[q_start - base : q_end - base])
 		init_template_element_slot(p, slot, q_span, flags, raw_str, str.JS_String(raw_str))
 		return
 	}
 
+	_make_template_element_escaped(p, slot, tok, q_span, flags, tagged)
+}
+
+@(private = "file", cold)
+_make_template_element_escaped :: #force_no_inline proc(
+	p: ^Parser,
+	slot: ^ast.Template_Element,
+	tok: lexer.Token,
+	q_span: sp.Span,
+	flags_in: ast.Template_Element_Flags,
+	tagged: bool,
+) {
+	flags := flags_in + {.Has_Escapes}
 	raw_str, _, _ := lexer.token_template_raw(&p.lex, tok, p.alloc)
 	cooked := lexer.token_template_cooked(&p.lex, tok)
-	flags += {.Has_Escapes}
 	if !cooked.valid {
 		flags += {.Cooked_Invalid}
 		if !tagged {

@@ -3,6 +3,7 @@
 package parser
 
 import "base:intrinsics"
+import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
@@ -80,17 +81,15 @@ parse_directives_and_statements :: proc(
 		}
 		state_clear_parenthesized_targets_from(&p.state, 0)
 		before_start := cur_start(p)
-		before_kind := cur_kind(p)
-		before_diag_len := len(p.bag.items) if p.bag != nil else 0
 		s0 := parse_statement(p, .Statement_List)
 
 		// 1-statement function body fast path: zero Small_Buf init/copy.
-		if at(p, .R_Curly) && intrinsics.likely((cur_start(p) != before_start || cur_kind(p) != before_kind) && !has_fatal_error(p)) {
+		if at(p, .R_Curly) && intrinsics.likely(cur_start(p) != before_start && !has_fatal_error(p)) {
 			body := alloc_uninit_slice_1(p, ast.Stmt)
 			#no_bounds_check body[0] = s0
 			return dirs, body
 		}
-		return dirs, _parse_func_body_statements_multi(p, s0, before_start, before_kind, before_diag_len)
+		return dirs, _parse_func_body_statements_multi(p, s0, before_start)
 	}
 
 	return dirs, _parse_statements_loop(p, is_top_level, check_ts_stmts, first_stmt, has_first)
@@ -147,28 +146,28 @@ _parse_func_body_statements_multi :: #force_no_inline proc(
 	p: ^Parser,
 	first_stmt: ast.Stmt,
 	first_before_start: u32,
-	first_before_kind: lexer.Token_Kind,
-	first_before_diag_len: int,
 ) -> []ast.Stmt {
 	stmts: Small_Buf(ast.Stmt, 8) = ---
 	small_buf_init(&stmts)
 	small_buf_push(&stmts, first_stmt, p.a)
 
-	if check_no_progress(p, first_before_start, first_before_kind, first_before_diag_len, true, &stmts) {
-		return small_buf_finish(p, &stmts)
+	if intrinsics.unlikely(cur_start(p) == first_before_start) {
+		if _handle_no_progress_slow(p, first_before_start, true, &stmts) {
+			return small_buf_finish(p, &stmts)
+		}
 	}
 
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		state_clear_parenthesized_targets_from(&p.state, 0)
 		before_start := cur_start(p)
-		before_kind := cur_kind(p)
-		before_diag_len := len(p.bag.items) if p.bag != nil else 0
 
 		stmt := parse_statement(p, .Statement_List)
 		small_buf_push(&stmts, stmt, p.a)
 
-		if check_no_progress(p, before_start, before_kind, before_diag_len, true, &stmts) {
-			break
+		if intrinsics.unlikely(cur_start(p) == before_start) {
+			if _handle_no_progress_slow(p, before_start, true, &stmts) {
+				break
+			}
 		}
 	}
 
@@ -185,6 +184,17 @@ _parse_statements_loop :: #force_no_inline proc(
 ) -> []ast.Stmt {
 	stmts: Small_Buf(ast.Stmt, 8) = ---
 	small_buf_init(&stmts)
+	if is_top_level && len(p.lex.bytes) > 0 {
+		init_cap := max(32, len(p.lex.bytes) / 256)
+		if raw, err := arena.alloc_bytes_raw(
+			p.a,
+			uint(init_cap) * size_of(ast.Stmt),
+			align_of(ast.Stmt),
+		); err == nil && raw != nil {
+			stmts.overflow_ptr = ([^]ast.Stmt)(raw)
+			stmts.overflow_cap = init_cap
+		}
+	}
 	if has_first {
 		small_buf_push(&stmts, first_stmt, p.a)
 	}
@@ -196,8 +206,6 @@ _parse_statements_loop :: #force_no_inline proc(
 		}
 		state_clear_parenthesized_targets_from(&p.state, 0)
 		before_start := cur_start(p)
-		before_kind := cur_kind(p)
-		before_diag_len := len(p.bag.items) if p.bag != nil else 0
 
 		stmt := parse_statement(p, stmt_ctx)
 		if intrinsics.unlikely(check_ts_stmts) {
@@ -210,8 +218,10 @@ _parse_statements_loop :: #force_no_inline proc(
 		}
 		small_buf_push(&stmts, stmt, p.a)
 
-		if check_no_progress(p, before_start, before_kind, before_diag_len, !is_top_level, &stmts) {
-			break
+		if intrinsics.unlikely(cur_start(p) == before_start) {
+			if _handle_no_progress_slow(p, before_start, !is_top_level, &stmts) {
+				break
+			}
 		}
 	}
 
@@ -516,14 +526,83 @@ _parse_ts_keyword_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: State
 	return _parse_expression_or_labeled_statement(p, stmt_ctx)
 }
 
-@(require_results)
-parse_statement :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
-	if !enter_depth(p) {
-		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
-	}
-	defer exit_depth(p)
+@(private = "file")
+_Stmt_Dispatch :: enum u8 {
+	Expr_Or_Labeled = 0,
+	Const           = 1,
+	Return          = 2,
+	If              = 3,
+	L_Curly         = 4,
+	Let             = 5,
+	For             = 6,
+	Var             = 7,
+	Semicolon       = 8,
+	Export          = 9,
+	Import          = 10,
+	Function        = 11,
+	Async           = 12,
+	Class           = 13,
+	Throw           = 14,
+	Try             = 15,
+	Switch          = 16,
+	While           = 17,
+	Break           = 18,
+	Continue        = 19,
+	Do              = 20,
+	At              = 21,
+	Using           = 22,
+	Await           = 23,
+	Ts_Keyword      = 24,
+	With            = 25,
+	Debugger        = 26,
+}
 
-	#partial switch cur_kind(p) {
+@(private = "file", rodata)
+_STMT_DISPATCH_LUT := [256]_Stmt_Dispatch{
+	u8(lexer.Token_Kind.Const)     = .Const,
+	u8(lexer.Token_Kind.Return)    = .Return,
+	u8(lexer.Token_Kind.If)        = .If,
+	u8(lexer.Token_Kind.L_Curly)   = .L_Curly,
+	u8(lexer.Token_Kind.Let)       = .Let,
+	u8(lexer.Token_Kind.For)       = .For,
+	u8(lexer.Token_Kind.Var)       = .Var,
+	u8(lexer.Token_Kind.Semicolon) = .Semicolon,
+	u8(lexer.Token_Kind.Export)    = .Export,
+	u8(lexer.Token_Kind.Import)    = .Import,
+	u8(lexer.Token_Kind.Function)  = .Function,
+	u8(lexer.Token_Kind.Async)     = .Async,
+	u8(lexer.Token_Kind.Class)     = .Class,
+	u8(lexer.Token_Kind.Throw)     = .Throw,
+	u8(lexer.Token_Kind.Try)       = .Try,
+	u8(lexer.Token_Kind.Switch)    = .Switch,
+	u8(lexer.Token_Kind.While)     = .While,
+	u8(lexer.Token_Kind.Break)     = .Break,
+	u8(lexer.Token_Kind.Continue)  = .Continue,
+	u8(lexer.Token_Kind.Do)        = .Do,
+	u8(lexer.Token_Kind.At)        = .At,
+	u8(lexer.Token_Kind.Using)     = .Using,
+	u8(lexer.Token_Kind.Await)     = .Await,
+	u8(lexer.Token_Kind.Interface) = .Ts_Keyword,
+	u8(lexer.Token_Kind.Type)      = .Ts_Keyword,
+	u8(lexer.Token_Kind.Enum)      = .Ts_Keyword,
+	u8(lexer.Token_Kind.Namespace) = .Ts_Keyword,
+	u8(lexer.Token_Kind.Module)    = .Ts_Keyword,
+	u8(lexer.Token_Kind.Global)    = .Ts_Keyword,
+	u8(lexer.Token_Kind.Declare)   = .Ts_Keyword,
+	u8(lexer.Token_Kind.Abstract)  = .Ts_Keyword,
+	u8(lexer.Token_Kind.With)      = .With,
+	u8(lexer.Token_Kind.Debugger)  = .Debugger,
+}
+
+@(require_results)
+parse_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt #no_bounds_check {
+	d := _STMT_DISPATCH_LUT[u8(cur_kind(p))]
+	if d == .Expr_Or_Labeled {
+		return _parse_expression_or_labeled_statement(p, stmt_ctx)
+	}
+	switch d {
+	case .Expr_Or_Labeled:
+		unreachable()
 	case .Const:
 		return _parse_const_statement(p, stmt_ctx)
 	case .Return:
@@ -581,15 +660,14 @@ parse_statement :: proc(p: ^Parser, stmt_ctx: Statement_Context) -> ast.Stmt {
 			return parse_variable_statement(p, stmt_ctx)
 		}
 		return _parse_expression_or_labeled_statement(p, stmt_ctx)
-	case .Interface, .Type, .Enum, .Namespace, .Module, .Global, .Declare, .Abstract:
+	case .Ts_Keyword:
 		return _parse_ts_keyword_statement(p, stmt_ctx)
 	case .With:
 		return _parse_with_statement(p)
 	case .Debugger:
 		return _parse_debugger_statement(p)
-	case:
-		return _parse_expression_or_labeled_statement(p, stmt_ctx)
 	}
+	unreachable()
 }
 
 @(require_results)
@@ -620,12 +698,10 @@ parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
 
 	state_clear_parenthesized_targets_from(&p.state, 0)
 	before_start := cur_start(p)
-	before_kind := cur_kind(p)
-	before_diag_len := len(p.bag.items) if p.bag != nil else 0
 	first_stmt := parse_statement(p, .Statement_List)
 
 	// 1-statement block fast path: `{ stmt; }` with zero Small_Buf init/copy.
-	if at(p, .R_Curly) && intrinsics.likely((cur_start(p) != before_start || cur_kind(p) != before_kind) && !has_fatal_error(p)) {
+	if at(p, .R_Curly) && intrinsics.likely(cur_start(p) != before_start && !has_fatal_error(p)) {
 		ctx_restore(p, prev_ctx)
 		bump_any(p)
 		body := alloc_uninit_slice_1(p, ast.Stmt)
@@ -640,7 +716,7 @@ parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
 		}, .Block_Stmt)
 	}
 
-	return _finish_block_statement_multi(p, start, open_span, prev_ctx, first_stmt, before_start, before_kind, before_diag_len)
+	return _finish_block_statement_multi(p, start, open_span, prev_ctx, first_stmt, before_start)
 }
 
 @(private = "file", require_results)
@@ -651,8 +727,6 @@ _finish_block_statement_multi :: #force_no_inline proc(
 	prev_ctx: Context,
 	first_stmt: ast.Stmt,
 	first_before_start: u32,
-	first_before_kind: lexer.Token_Kind,
-	first_before_diag_len: int,
 ) -> ^ast.Block_Stmt {
 	defer ctx_restore(p, prev_ctx)
 
@@ -660,18 +734,22 @@ _finish_block_statement_multi :: #force_no_inline proc(
 	small_buf_init(&stmts)
 	small_buf_push(&stmts, first_stmt, p.a)
 
-	if !check_no_progress(p, first_before_start, first_before_kind, first_before_diag_len, true, &stmts) {
+	stop_loop := false
+	if intrinsics.unlikely(cur_start(p) == first_before_start) {
+		stop_loop = _handle_no_progress_slow(p, first_before_start, true, &stmts)
+	}
+	if !stop_loop {
 		for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 			state_clear_parenthesized_targets_from(&p.state, 0)
 			before_start := cur_start(p)
-			before_kind := cur_kind(p)
-			before_diag_len := len(p.bag.items) if p.bag != nil else 0
 
 			stmt := parse_statement(p, .Statement_List)
 			small_buf_push(&stmts, stmt, p.a)
 
-			if check_no_progress(p, before_start, before_kind, before_diag_len, true, &stmts) {
-				break
+			if intrinsics.unlikely(cur_start(p) == before_start) {
+				if _handle_no_progress_slow(p, before_start, true, &stmts) {
+					break
+				}
 			}
 		}
 	}
@@ -695,7 +773,12 @@ _finish_labeled_statement :: #force_no_inline proc(
 	p: ^Parser,
 	start: u32,
 	ident: ^ast.Ident_Ref,
-) -> ^ast.Labeled_Stmt {
+) -> ast.Stmt {
+	if !enter_depth(p) {
+		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
+	}
+	defer exit_depth(p)
+
 	bump_any(p) // consume `:`
 	label := alloc_node(p, ast.Label_Ident{
 		span = ident.span,
@@ -778,7 +861,12 @@ _parse_function_declaration_stmt :: #force_no_inline proc(
 }
 
 @(private = "file", require_results)
-_parse_if_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.If_Stmt {
+_parse_if_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+	if !enter_depth(p) {
+		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
+	}
+	defer exit_depth(p)
+
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.If`
@@ -817,7 +905,12 @@ _parse_if_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.If_Stmt {
 }
 
 @(private = "file", require_results)
-_parse_do_while_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Do_While_Stmt {
+_parse_do_while_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+	if !enter_depth(p) {
+		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
+	}
+	defer exit_depth(p)
+
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Do`
@@ -848,7 +941,12 @@ _parse_do_while_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Do_While_
 }
 
 @(private = "file", require_results)
-_parse_while_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.While_Stmt {
+_parse_while_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+	if !enter_depth(p) {
+		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
+	}
+	defer exit_depth(p)
+
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.While`
@@ -876,6 +974,11 @@ _parse_while_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.While_Stmt {
 
 @(private = "file", require_results)
 _parse_for_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+	if !enter_depth(p) {
+		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
+	}
+	defer exit_depth(p)
+
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.For`
@@ -1389,7 +1492,12 @@ _parse_throw_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Throw_Stmt {
 }
 
 @(private = "file", require_results)
-_parse_with_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.With_Stmt {
+_parse_with_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+	if !enter_depth(p) {
+		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
+	}
+	defer exit_depth(p)
+
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.With`
@@ -1412,7 +1520,12 @@ _parse_with_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.With_Stmt {
 }
 
 @(private = "file", require_results)
-_parse_switch_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Switch_Stmt {
+_parse_switch_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+	if !enter_depth(p) {
+		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
+	}
+	defer exit_depth(p)
+
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Switch`
@@ -1487,8 +1600,6 @@ _parse_switch_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Switch_Stmt
 			!has_fatal_error(p) {
 			state_clear_parenthesized_targets_from(&p.state, 0)
 			before_start := cur_start(p)
-			before_kind := cur_kind(p)
-			before_diag_len := len(p.bag.items) if p.bag != nil else 0
 
 			if (at(p, .Using) && is_using_declaration(p)) ||
 				(at(p, .Await) && is_await_using_declaration(p)) {
@@ -1504,8 +1615,10 @@ _parse_switch_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Switch_Stmt
 			stmt := parse_statement_list_item(p, .Statement_List)
 			small_buf_push(&consequent, stmt, p.a)
 
-			if check_no_progress(p, before_start, before_kind, before_diag_len, true, &consequent) {
-				break
+			if intrinsics.unlikely(cur_start(p) == before_start) {
+				if _handle_no_progress_slow(p, before_start, true, &consequent) {
+					break
+				}
 			}
 		}
 
@@ -1543,7 +1656,12 @@ _parse_switch_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Switch_Stmt
 }
 
 @(private = "file", require_results)
-_parse_try_statement :: #force_no_inline proc(p: ^Parser) -> ^ast.Try_Stmt {
+_parse_try_statement :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
+	if !enter_depth(p) {
+		return make_invalid_stmt(p, sp.empty_at(p.prev_token_end), last_diag_idx(p))
+	}
+	defer exit_depth(p)
+
 	start := cur_start(p)
 	reject_escaped_keyword(p, p.cur_tok)
 	bump_any(p) // `.Try`
@@ -1693,6 +1811,55 @@ check_no_progress :: #force_inline proc(
 		return false
 	}
 	return _check_no_progress_slow(p, before_start, before_kind, before_diag_len, stop_at_r_curly, stmts)
+}
+
+@(private = "file", cold, require_results)
+_handle_no_progress_slow :: #force_no_inline proc(
+	p: ^Parser,
+	before_start: u32,
+	stop_at_r_curly: bool,
+	stmts: ^Small_Buf(ast.Stmt, $N),
+) -> bool {
+	if at(p, .Eof) || at(p, .Host_Stop) || has_fatal_error(p) {
+		return true
+	}
+	if stop_at_r_curly && at(p, .R_Curly) {
+		return true
+	}
+
+	has_diag_at_pos := false
+	if p.bag != nil && len(p.bag.items) > 0 {
+		last := p.bag.items[len(p.bag.items) - 1]
+		if last.span.start == before_start {
+			has_diag_at_pos = true
+		}
+	}
+	if !has_diag_at_pos {
+		unexpected(p)
+	}
+	if has_fatal_error(p) {
+		return true
+	}
+
+	if p.opts.recovery_mode == .Sync_Statements {
+		sync_start := cur_start(p)
+		synced := sync_statement(p)
+		if cur_start(p) == before_start {
+			if stop_at_r_curly && at(p, .R_Curly) {
+				return true
+			}
+			if at(p, .Eof) || at(p, .Host_Stop) {
+				return true
+			}
+			bump_any(p)
+		}
+		small_buf_push(stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p.a)
+		return !synced && has_fatal_error(p)
+	}
+
+	// Fail_Fast mode: ensure fatal error stops the loop cleanly.
+	unexpected(p)
+	return true
 }
 
 @(private = "file", require_results)
