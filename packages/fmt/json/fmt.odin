@@ -1,0 +1,1002 @@
+#+vet explicit-allocators
+package fmt_json
+
+import "core:mem"
+import "mimir:arena"
+import "mimir:diag"
+import "mimir:source"
+import sp "mimir:span"
+import ir "mimir_fmt:ir"
+import json "../../json"
+
+// Formats RFC 8259 JSON (`is_jsonc == false`) or JSONC (`is_jsonc == true`) using
+// `packages/json` and the shared Wadler-Lindig Doc-IR (`mimir_fmt:ir`).
+//
+// Allocation contract:
+// - If `out_arena != nil`, `res.output` is allocated in `out_arena`.
+// - If `out_arena == nil`, `res.output` is allocated on `alloc` (caller owns it).
+// - Strict JSON never emits trailing commas regardless of `opts.trailing_commas`.
+// - JSONC preserves 100% of `//` and `/* */` comments and emits no trailing commas
+//   for maximum compatibility across JSONC consumers.
+@(require_results)
+format_json :: proc(
+	src: string,
+	opts: ir.Format_Options = ir.DEFAULT_FORMAT_OPTIONS,
+	is_jsonc: bool = false,
+	out_arena: ^arena.Arena = nil,
+	diags: ^diag.Diag_Bag = nil,
+	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
+	alloc: mem.Allocator = context.allocator,
+) -> ir.Format_Result {
+	if out_arena == nil && alloc.procedure == nil {
+		_emit_fmt_error(
+			diags,
+			source_id,
+			sp.SPAN_EMPTY,
+			ir.DIAG_F_OOM,
+			"fmt.json.no_allocator",
+			"either out_arena or alloc must be non-nil",
+		)
+		return ir.Format_Result{ok = false}
+	}
+
+	norm_opts := ir.normalize_format_options(opts)
+
+	scratch: arena.Arena
+	if init_err := arena.init(&scratch, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 1 * mem.Megabyte,
+		commit_size  = 64 * mem.Kilobyte,
+	}); init_err != nil {
+		_emit_fmt_error(
+			diags,
+			source_id,
+			sp.SPAN_EMPTY,
+			ir.DIAG_F_OOM,
+			"fmt.json.oom",
+			"failed to initialize formatter scratch arena",
+		)
+		return ir.Format_Result{ok = false}
+	}
+	defer arena.destroy(&scratch)
+
+	sf, sf_err := source.from_string(source_id, "<json>", src, {})
+	if sf_err != nil {
+		_emit_fmt_error(
+			diags,
+			source_id,
+			sp.SPAN_EMPTY,
+			ir.DIAG_F_PARSE_ERROR,
+			"fmt.json.source_too_large",
+			"input exceeds maximum supported source length",
+		)
+		return ir.Format_Result{
+			ok                   = false,
+			skipped_syntax_error = true,
+		}
+	}
+
+	parse_bag: diag.Diag_Bag
+	parse_bag_ptr: ^diag.Diag_Bag = nil
+	if diags != nil {
+		if bag_err := diag.bag_init(&parse_bag, {}, arena.allocator(&scratch)); bag_err != .None {
+			_emit_fmt_error(
+				diags,
+				source_id,
+				sp.SPAN_EMPTY,
+				ir.DIAG_F_OOM,
+				"fmt.json.oom",
+				"failed to initialize diagnostic buffer",
+			)
+			return ir.Format_Result{ok = false}
+		}
+		parse_bag_ptr = &parse_bag
+	}
+
+	parse_opts := json.Parse_Options{
+		allow_comments        = is_jsonc,
+		allow_trailing_commas = is_jsonc,
+		retain_comments       = is_jsonc,
+		max_depth             = json.MAX_ALLOWED_DEPTH,
+	}
+
+	parse_res := json.parse(&scratch, &sf, parse_bag_ptr, parse_opts)
+	if parse_res.oom_hit {
+		if diags != nil && parse_bag_ptr != nil && diags.allocator.procedure != nil {
+			_ = diag.bag_merge_cloned(diags, parse_bag_ptr)
+		}
+		_emit_fmt_error(
+			diags,
+			source_id,
+			sp.SPAN_EMPTY,
+			ir.DIAG_F_OOM,
+			"fmt.json.oom",
+			"arena exhausted while parsing JSON",
+		)
+		return ir.Format_Result{ok = false}
+	}
+
+	if parse_res.has_errors || parse_res.doc == nil || !parse_res.doc.has_root {
+		if diags != nil && parse_bag_ptr != nil && diags.allocator.procedure != nil {
+			_ = diag.bag_merge_cloned(diags, parse_bag_ptr)
+		}
+		return ir.Format_Result{
+			ok                   = false,
+			skipped_syntax_error = true,
+		}
+	}
+
+	doc := parse_res.doc
+	comments_in := u32(len(doc.comments))
+
+	f := Formatter{
+		src      = src,
+		comments = doc.comments,
+		is_jsonc = is_jsonc,
+	}
+
+	// Estimate Doc-IR capacity proportional to input size to minimize builder reallocations.
+	est_cap := max(ir.DOC_DEFAULT_CAP, u32(min(len(src) / 2 + 32, 65536)))
+	if !ir.doc_builder_init(&f.b, &scratch, est_cap) {
+		_emit_fmt_error(
+			diags,
+			source_id,
+			sp.SPAN_EMPTY,
+			ir.DIAG_F_OOM,
+			"fmt.json.oom",
+			"failed to initialize Doc-IR builder",
+		)
+		return ir.Format_Result{
+			comments_in = comments_in,
+			ok          = false,
+		}
+	}
+
+	ignore_root := false
+	if is_jsonc && len(f.comments) > 0 {
+		ignore_root = _emit_root_leading_comments(&f, doc.root.span.start)
+	}
+
+	if ignore_root {
+		_emit_ignored_span(&f, doc.root.span)
+	} else {
+		_emit_value(&f, &doc.root)
+	}
+
+	if is_jsonc && f.comment_idx < len(f.comments) {
+		_emit_eof_comments(&f, doc.root.span.end)
+	}
+
+	if f.b.oom_hit {
+		_emit_fmt_error(
+			diags,
+			source_id,
+			sp.SPAN_EMPTY,
+			ir.DIAG_F_OOM,
+			"fmt.json.oom",
+			"arena exhausted while building Doc-IR",
+		)
+		return ir.Format_Result{
+			comments_in  = comments_in,
+			comments_out = f.b.comment_count,
+			ok           = false,
+		}
+	}
+
+	comments_out := f.b.comment_count
+	if comments_in != comments_out || f.comment_idx != len(f.comments) {
+		_emit_fmt_error(
+			diags,
+			source_id,
+			sp.SPAN_EMPTY,
+			ir.DIAG_F_COMMENT_LOSS,
+			"fmt.json.comment_loss",
+			"comment count mismatch between input and formatted output",
+		)
+		return ir.Format_Result{
+			comments_in  = comments_in,
+			comments_out = comments_out,
+			ok           = false,
+		}
+	}
+
+	print_scratch_alloc := alloc if alloc.procedure != nil else arena.allocator(&scratch)
+	output, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, print_scratch_alloc)
+	if !print_ok {
+		_emit_fmt_error(
+			diags,
+			source_id,
+			sp.SPAN_EMPTY,
+			ir.DIAG_F_OOM,
+			"fmt.json.oom",
+			"failed to print formatted JSON output",
+		)
+		return ir.Format_Result{
+			comments_in  = comments_in,
+			comments_out = comments_out,
+			ok           = false,
+		}
+	}
+
+	return ir.Format_Result{
+		output       = output,
+		comments_in  = comments_in,
+		comments_out = comments_out,
+		changed      = output != src,
+		ok           = true,
+	}
+}
+
+// =============================================================================
+// Internal Formatter State & Value Emission
+// =============================================================================
+
+@(private = "file")
+Formatter :: struct {
+	src:         string,
+	comments:    []json.Comment,
+	comment_idx: int,
+	b:           ir.Doc_Builder,
+	is_jsonc:    bool,
+}
+
+@(private = "file")
+_emit_value :: proc(f: ^Formatter, v: ^json.Value) {
+	if f.b.oom_hit {
+		return
+	}
+	switch v.kind {
+	case .Null, .Bool, .Int, .Float, .String:
+		ir.doc_text(&f.b, _slice(f.src, v.span))
+	case .Array:
+		_emit_array(f, v)
+	case .Object:
+		_emit_object(f, v)
+	}
+}
+
+@(private = "file")
+_emit_array :: proc(f: ^Formatter, v: ^json.Value) {
+	elems, _ := json.value_array(v)
+	count := len(elems)
+	if count == 0 {
+		_emit_empty_container(f, "[", "]", "[]", v.span)
+		return
+	}
+
+	close_pos := v.span.end - 1 if v.span.end > v.span.start else v.span.end
+	g := ir.doc_group_begin(&f.b)
+	ir.doc_text(&f.b, "[")
+
+	had_open_comment := false
+	open_comment_end := v.span.start + 1
+	if f.is_jsonc && f.comment_idx < len(f.comments) {
+		had_open_comment, open_comment_end = _emit_open_delim_trailing_comments(
+			f,
+			v.span.start + 1,
+			elems[0].span.start,
+		)
+	}
+
+	ind := ir.doc_indent_begin(&f.b)
+	if had_open_comment {
+		next_target := _next_target_start(f, elems[0].span.start)
+		if ir.has_blank_line_between(f.src, open_comment_end, next_target) {
+			ir.doc_empty_line(&f.b)
+		} else {
+			ir.doc_hardline(&f.b)
+		}
+	} else {
+		ir.doc_softline(&f.b)
+	}
+
+	for i in 0 ..< count {
+		elem := &elems[i]
+		ignore_elem := false
+		if f.is_jsonc && f.comment_idx < len(f.comments) {
+			ignore_elem = _emit_item_leading_comments(f, elem.span.start)
+		}
+
+		if ignore_elem {
+			_emit_ignored_span(f, elem.span)
+		} else {
+			_emit_value(f, elem)
+		}
+
+		if i + 1 < count {
+			_emit_between_items(f, elem.span.end, elems[i + 1].span.start)
+		} else if f.is_jsonc && f.comment_idx < len(f.comments) {
+			_emit_after_last_item(f, elem.span.end, close_pos)
+		}
+	}
+
+	ir.doc_indent_end(&f.b, ind)
+	ir.doc_softline(&f.b)
+	ir.doc_text(&f.b, "]")
+	ir.doc_group_end(&f.b, g)
+}
+
+@(private = "file")
+_emit_object :: proc(f: ^Formatter, v: ^json.Value) {
+	obj, ok := json.value_object(v)
+	if !ok || obj == nil || len(obj.members) == 0 {
+		_emit_empty_container(f, "{", "}", "{}", v.span)
+		return
+	}
+
+	members := obj.members
+	count := len(members)
+	close_pos := v.span.end - 1 if v.span.end > v.span.start else v.span.end
+
+	g := ir.doc_group_begin(&f.b)
+	ir.doc_text(&f.b, "{")
+
+	had_open_comment := false
+	open_comment_end := v.span.start + 1
+	if f.is_jsonc && f.comment_idx < len(f.comments) {
+		had_open_comment, open_comment_end = _emit_open_delim_trailing_comments(
+			f,
+			v.span.start + 1,
+			members[0].key_span.start,
+		)
+	}
+
+	ind := ir.doc_indent_begin(&f.b)
+	if had_open_comment {
+		next_target := _next_target_start(f, members[0].key_span.start)
+		if ir.has_blank_line_between(f.src, open_comment_end, next_target) {
+			ir.doc_empty_line(&f.b)
+		} else {
+			ir.doc_hardline(&f.b)
+		}
+	} else {
+		ir.doc_line(&f.b)
+	}
+
+	for i in 0 ..< count {
+		m := &members[i]
+		ignore_member := false
+		if f.is_jsonc && f.comment_idx < len(f.comments) {
+			ignore_member = _emit_item_leading_comments(f, m.key_span.start)
+		}
+
+		if ignore_member {
+			_emit_ignored_span(f, m.span)
+		} else {
+			_emit_member(f, m)
+		}
+
+		if i + 1 < count {
+			_emit_between_items(f, m.span.end, members[i + 1].key_span.start)
+		} else if f.is_jsonc && f.comment_idx < len(f.comments) {
+			_emit_after_last_item(f, m.span.end, close_pos)
+		}
+	}
+
+	ir.doc_indent_end(&f.b, ind)
+	ir.doc_line(&f.b)
+	ir.doc_text(&f.b, "}")
+	ir.doc_group_end(&f.b, g)
+}
+
+@(private = "file")
+_emit_member :: proc(f: ^Formatter, m: ^json.Member) {
+	ir.doc_text(&f.b, _slice(f.src, m.key_span))
+
+	val_start := m.value.span.start
+	if !f.is_jsonc || f.comment_idx >= len(f.comments) || f.comments[f.comment_idx].span.end > val_start {
+		ir.doc_text(&f.b, ": ")
+		_emit_value(f, &m.value)
+		return
+	}
+
+	// Slow path: JSONC comments appear between key and value.
+	colon_pos := _find_byte_outside_comments(
+		f.src,
+		f.comments[f.comment_idx:],
+		m.key_span.end,
+		val_start,
+		':',
+	)
+
+	prev_end := m.key_span.end
+	for f.comment_idx < len(f.comments) {
+		c := f.comments[f.comment_idx]
+		if c.span.end > colon_pos {
+			break
+		}
+		if c.kind != .Block ||
+		   _is_multiline_comment(f.src, c) ||
+		   _has_newline_between(f.src, prev_end, c.span.start) {
+			break
+		}
+		f.comment_idx += 1
+		ir.doc_space(&f.b)
+		_emit_comment(f, c)
+		prev_end = c.span.end
+	}
+
+	ir.doc_text(&f.b, ":")
+
+	if f.comment_idx >= len(f.comments) || f.comments[f.comment_idx].span.end > val_start {
+		ir.doc_space(&f.b)
+		_emit_value(f, &m.value)
+		return
+	}
+
+	// Advance anchor past ':' only when the next comment lies after ':'.
+	if f.comments[f.comment_idx].span.start > colon_pos {
+		prev_end = colon_pos + 1
+	}
+
+	// Check whether all remaining comments before value are single-line block comments on one line.
+	all_inline := !_has_newline_between(f.src, prev_end, val_start)
+	if all_inline {
+		for k := f.comment_idx; k < len(f.comments); k += 1 {
+			c := f.comments[k]
+			if c.span.end > val_start {
+				break
+			}
+			if c.kind != .Block || _is_multiline_comment(f.src, c) {
+				all_inline = false
+				break
+			}
+		}
+	}
+
+	ignore_val := false
+	if all_inline {
+		for f.comment_idx < len(f.comments) && f.comments[f.comment_idx].span.end <= val_start {
+			c := f.comments[f.comment_idx]
+			f.comment_idx += 1
+			ir.doc_space(&f.b)
+			_emit_comment(f, c)
+			if ir.has_ignore_directive(_slice(f.src, c.span)) {
+				ignore_val = true
+			}
+		}
+		ir.doc_space(&f.b)
+		if ignore_val {
+			_emit_ignored_span(f, m.value.span)
+		} else {
+			_emit_value(f, &m.value)
+		}
+		return
+	}
+
+	// Multi-line or line-comment path between ':' and value.
+	for f.comment_idx < len(f.comments) {
+		c := f.comments[f.comment_idx]
+		if c.span.end > val_start {
+			break
+		}
+		if _has_newline_between(f.src, prev_end, c.span.start) {
+			break
+		}
+		f.comment_idx += 1
+		ir.doc_space(&f.b)
+		_emit_comment(f, c)
+		if ir.has_ignore_directive(_slice(f.src, c.span)) {
+			ignore_val = true
+		}
+		prev_end = c.span.end
+		if c.kind == .Line || _is_multiline_comment(f.src, c) {
+			break
+		}
+	}
+
+	ind := ir.doc_indent_begin(&f.b)
+	for f.comment_idx < len(f.comments) && f.comments[f.comment_idx].span.end <= val_start {
+		c := f.comments[f.comment_idx]
+		f.comment_idx += 1
+		if ir.has_blank_line_between(f.src, prev_end, c.span.start) {
+			ir.doc_empty_line(&f.b)
+		} else {
+			ir.doc_hardline(&f.b)
+		}
+		_emit_comment(f, c)
+		if ir.has_ignore_directive(_slice(f.src, c.span)) {
+			ignore_val = true
+		}
+		prev_end = c.span.end
+	}
+
+	if ir.has_blank_line_between(f.src, prev_end, val_start) {
+		ir.doc_empty_line(&f.b)
+	} else {
+		ir.doc_hardline(&f.b)
+	}
+
+	if ignore_val {
+		_emit_ignored_span(f, m.value.span)
+	} else {
+		_emit_value(f, &m.value)
+	}
+	ir.doc_indent_end(&f.b, ind)
+}
+
+@(private = "file")
+_emit_empty_container :: proc(
+	f: ^Formatter,
+	open_tok: string,
+	close_tok: string,
+	empty_pair: string,
+	span: sp.Span,
+) {
+	if !f.is_jsonc || f.comment_idx >= len(f.comments) || f.comments[f.comment_idx].span.end > span.end {
+		ir.doc_text(&f.b, empty_pair)
+		return
+	}
+
+	ir.doc_text(&f.b, open_tok)
+	ind := ir.doc_indent_begin(&f.b)
+	ir.doc_hardline(&f.b)
+
+	first := true
+	prev_end := span.start + 1
+	for f.comment_idx < len(f.comments) && f.comments[f.comment_idx].span.end <= span.end {
+		c := f.comments[f.comment_idx]
+		f.comment_idx += 1
+		if !first {
+			if ir.has_blank_line_between(f.src, prev_end, c.span.start) {
+				ir.doc_empty_line(&f.b)
+			} else {
+				ir.doc_hardline(&f.b)
+			}
+		}
+		_emit_comment(f, c)
+		prev_end = c.span.end
+		first = false
+	}
+
+	ir.doc_indent_end(&f.b, ind)
+	ir.doc_hardline(&f.b)
+	ir.doc_text(&f.b, close_tok)
+}
+
+// =============================================================================
+// Comment & Gap Emission Helpers
+// =============================================================================
+
+@(private = "file", require_results)
+_emit_root_leading_comments :: proc(f: ^Formatter, root_start: u32) -> (ignore_root: bool) {
+	first := true
+	prev_end: u32 = 0
+	for f.comment_idx < len(f.comments) && f.comments[f.comment_idx].span.end <= root_start {
+		c := f.comments[f.comment_idx]
+		f.comment_idx += 1
+		if !first {
+			if ir.has_blank_line_between(f.src, prev_end, c.span.start) {
+				ir.doc_empty_line(&f.b)
+			} else {
+				ir.doc_hardline(&f.b)
+			}
+		}
+		_emit_comment(f, c)
+		if ir.has_ignore_directive(_slice(f.src, c.span)) {
+			ignore_root = true
+		}
+		prev_end = c.span.end
+		first = false
+	}
+
+	if !first {
+		if ir.has_blank_line_between(f.src, prev_end, root_start) {
+			ir.doc_empty_line(&f.b)
+		} else {
+			ir.doc_hardline(&f.b)
+		}
+	}
+	return ignore_root
+}
+
+@(private = "file")
+_emit_eof_comments :: proc(f: ^Formatter, root_end: u32) {
+	prev_end := root_end
+	same_line_allowed := true
+	for f.comment_idx < len(f.comments) {
+		c := f.comments[f.comment_idx]
+		f.comment_idx += 1
+		if same_line_allowed && !_has_newline_between(f.src, prev_end, c.span.start) {
+			ir.doc_space(&f.b)
+			_emit_comment(f, c)
+			if c.kind == .Line || _is_multiline_comment(f.src, c) {
+				same_line_allowed = false
+			}
+		} else {
+			same_line_allowed = false
+			if ir.has_blank_line_between(f.src, prev_end, c.span.start) {
+				ir.doc_empty_line(&f.b)
+			} else {
+				ir.doc_hardline(&f.b)
+			}
+			_emit_comment(f, c)
+		}
+		prev_end = c.span.end
+	}
+}
+
+@(private = "file", require_results)
+_emit_open_delim_trailing_comments :: proc(
+	f: ^Formatter,
+	open_end: u32,
+	first_item_start: u32,
+) -> (
+	had_comment: bool,
+	last_end: u32,
+) {
+	prev_end := open_end
+	for f.comment_idx < len(f.comments) {
+		c := f.comments[f.comment_idx]
+		if c.span.end > first_item_start {
+			break
+		}
+		if _has_newline_between(f.src, prev_end, c.span.start) {
+			break
+		}
+		raw := _slice(f.src, c.span)
+		if ir.has_ignore_directive(raw) {
+			break
+		}
+		if c.kind != .Line && !_has_newline_between(f.src, c.span.end, first_item_start) {
+			break
+		}
+		f.comment_idx += 1
+		if c.kind == .Line {
+			ls := ir.doc_line_suffix_begin(&f.b)
+			ir.doc_space(&f.b)
+			_emit_comment(f, c)
+			ir.doc_line_suffix_end(&f.b, ls)
+			ir.doc_expand_parent(&f.b)
+			return true, c.span.end
+		}
+		ir.doc_space(&f.b)
+		_emit_comment(f, c)
+		ir.doc_expand_parent(&f.b)
+		prev_end = c.span.end
+		had_comment = true
+	}
+	return had_comment, prev_end
+}
+
+@(private = "file", require_results)
+_emit_item_leading_comments :: proc(f: ^Formatter, item_start: u32) -> (ignore_item: bool) {
+	first := true
+	prev_end: u32 = 0
+	prev_was_line := false
+	prev_was_multiline := false
+
+	for f.comment_idx < len(f.comments) && f.comments[f.comment_idx].span.end <= item_start {
+		c := f.comments[f.comment_idx]
+		f.comment_idx += 1
+		if !first {
+			if ir.has_blank_line_between(f.src, prev_end, c.span.start) {
+				ir.doc_empty_line(&f.b)
+			} else if prev_was_line || prev_was_multiline || _has_newline_between(f.src, prev_end, c.span.start) {
+				ir.doc_hardline(&f.b)
+			} else {
+				ir.doc_space(&f.b)
+			}
+		}
+		_emit_comment(f, c)
+		if ir.has_ignore_directive(_slice(f.src, c.span)) {
+			ignore_item = true
+		}
+		prev_end = c.span.end
+		prev_was_line = (c.kind == .Line)
+		prev_was_multiline = _is_multiline_comment(f.src, c)
+		first = false
+	}
+
+	if !first {
+		if ir.has_blank_line_between(f.src, prev_end, item_start) {
+			ir.doc_empty_line(&f.b)
+		} else if prev_was_line || prev_was_multiline || _has_newline_between(f.src, prev_end, item_start) {
+			ir.doc_hardline(&f.b)
+		} else {
+			ir.doc_space(&f.b)
+		}
+	}
+	return ignore_item
+}
+
+@(private = "file")
+_emit_between_items :: proc(f: ^Formatter, cur_end: u32, next_start: u32) {
+	if !f.is_jsonc || f.comment_idx >= len(f.comments) || f.comments[f.comment_idx].span.end > next_start {
+		ir.doc_text(&f.b, ",")
+		if ir.has_blank_line_between(f.src, cur_end, next_start) {
+			ir.doc_empty_line(&f.b)
+		} else {
+			ir.doc_line(&f.b)
+		}
+		return
+	}
+
+	comma_pos := _find_byte_outside_comments(
+		f.src,
+		f.comments[f.comment_idx:],
+		cur_end,
+		next_start,
+		',',
+	)
+
+	// 1. Pre-comma inline single-line block comments on the same line as current item.
+	prev_end := cur_end
+	for f.comment_idx < len(f.comments) {
+		c := f.comments[f.comment_idx]
+		if c.span.end > comma_pos {
+			break
+		}
+		if c.kind != .Block ||
+		   _is_multiline_comment(f.src, c) ||
+		   _has_newline_between(f.src, prev_end, c.span.start) {
+			break
+		}
+		if ir.has_ignore_directive(_slice(f.src, c.span)) {
+			break
+		}
+		f.comment_idx += 1
+		ir.doc_space(&f.b)
+		_emit_comment(f, c)
+		prev_end = c.span.end
+	}
+
+	// 2. Emit separating comma.
+	ir.doc_text(&f.b, ",")
+
+	// 3. Same-line trailing comments attached to the current item.
+	had_trailing := false
+	for f.comment_idx < len(f.comments) {
+		c := f.comments[f.comment_idx]
+		if c.span.end > next_start {
+			break
+		}
+		if _has_newline_between(f.src, prev_end, c.span.start) {
+			break
+		}
+		raw := _slice(f.src, c.span)
+		if ir.has_ignore_directive(raw) {
+			break
+		}
+		if c.kind != .Line && !_has_newline_between(f.src, c.span.end, next_start) {
+			break
+		}
+		f.comment_idx += 1
+		if c.kind == .Line {
+			ls := ir.doc_line_suffix_begin(&f.b)
+			ir.doc_space(&f.b)
+			_emit_comment(f, c)
+			ir.doc_line_suffix_end(&f.b, ls)
+			prev_end = c.span.end
+			had_trailing = true
+			break
+		}
+		ir.doc_space(&f.b)
+		_emit_comment(f, c)
+		prev_end = c.span.end
+		had_trailing = true
+	}
+
+	// 4. Separator before next item (or before next item's leading comments).
+	has_next_leading := f.comment_idx < len(f.comments) && f.comments[f.comment_idx].span.end <= next_start
+	next_target := f.comments[f.comment_idx].span.start if has_next_leading else next_start
+
+	if ir.has_blank_line_between(f.src, prev_end, next_target) {
+		ir.doc_empty_line(&f.b)
+	} else if had_trailing {
+		ir.doc_hardline(&f.b)
+	} else if has_next_leading &&
+		(_has_newline_between(f.src, prev_end, next_target) ||
+			f.comments[f.comment_idx].kind == .Line ||
+			_is_multiline_comment(f.src, f.comments[f.comment_idx])) {
+		ir.doc_hardline(&f.b)
+	} else {
+		ir.doc_line(&f.b)
+	}
+}
+
+@(private = "file")
+_emit_after_last_item :: proc(f: ^Formatter, last_end: u32, close_pos: u32) {
+	prev_end := last_end
+
+	// 1. Same-line trailing comments on the final item.
+	for f.comment_idx < len(f.comments) {
+		c := f.comments[f.comment_idx]
+		if c.span.end > close_pos {
+			break
+		}
+		if _has_newline_between(f.src, prev_end, c.span.start) {
+			break
+		}
+		f.comment_idx += 1
+		if c.kind == .Line {
+			ls := ir.doc_line_suffix_begin(&f.b)
+			ir.doc_space(&f.b)
+			_emit_comment(f, c)
+			ir.doc_line_suffix_end(&f.b, ls)
+			ir.doc_expand_parent(&f.b)
+			prev_end = c.span.end
+			break
+		}
+		ir.doc_space(&f.b)
+		_emit_comment(f, c)
+		if _is_multiline_comment(f.src, c) || _has_newline_between(f.src, c.span.end, close_pos) {
+			ir.doc_expand_parent(&f.b)
+		}
+		prev_end = c.span.end
+	}
+
+	// 2. Remaining own-line comments inside the container before closing delimiter.
+	for f.comment_idx < len(f.comments) {
+		c := f.comments[f.comment_idx]
+		if c.span.end > close_pos {
+			break
+		}
+		f.comment_idx += 1
+		if ir.has_blank_line_between(f.src, prev_end, c.span.start) {
+			ir.doc_empty_line(&f.b)
+		} else {
+			ir.doc_hardline(&f.b)
+		}
+		_emit_comment(f, c)
+		prev_end = c.span.end
+	}
+}
+
+@(private = "file")
+_emit_ignored_span :: proc(f: ^Formatter, span: sp.Span) {
+	_emit_verbatim_normalized(f, _slice(f.src, span))
+	for f.comment_idx < len(f.comments) && f.comments[f.comment_idx].span.end <= span.end {
+		f.comment_idx += 1
+		ir.doc_comment_marker(&f.b)
+	}
+}
+
+@(private = "file")
+_emit_comment :: proc(f: ^Formatter, c: json.Comment) {
+	ir.doc_comment_marker(&f.b)
+	raw := _slice(f.src, c.span)
+	if c.kind == .Line {
+		ir.doc_text(&f.b, ir.trim_trailing_ws_line(raw))
+		return
+	}
+	if _is_multiline_comment(f.src, c) {
+		_emit_verbatim_normalized(f, raw)
+		return
+	}
+	ir.doc_text(&f.b, raw)
+}
+
+@(private = "file")
+_emit_verbatim_normalized :: proc(f: ^Formatter, s: string) {
+	if len(s) == 0 || f.b.oom_hit {
+		return
+	}
+	if !_has_cr(s) {
+		ir.doc_verbatim(&f.b, s)
+		return
+	}
+
+	// Slow path: normalize CRLF / bare CR to LF inside scratch arena.
+	buf, err := arena.alloc_slice(f.b.a, u8, len(s))
+	if err != nil {
+		f.b.oom_hit = true
+		return
+	}
+	bytes := transmute([]u8)s
+	w := 0
+	for i := 0; i < len(bytes); i += 1 {
+		b := bytes[i]
+		if b == '\r' {
+			if i + 1 < len(bytes) && bytes[i + 1] == '\n' {
+				continue
+			}
+			buf[w] = '\n'
+			w += 1
+		} else {
+			buf[w] = b
+			w += 1
+		}
+	}
+	ir.doc_verbatim(&f.b, string(buf[:w]))
+}
+
+// =============================================================================
+// Low-Level Utility Helpers
+// =============================================================================
+
+@(private = "file", require_results)
+_slice :: #force_inline proc "contextless" (src: string, span: sp.Span) -> string #no_bounds_check {
+	n := u32(len(src))
+	lo := min(span.start, n)
+	hi := min(span.end, n)
+	if lo >= hi {
+		return ""
+	}
+	return src[lo:hi]
+}
+
+@(private = "file", require_results)
+_has_newline_between :: #force_inline proc "contextless" (src: string, start_off, end_off: u32) -> bool {
+	return ir.count_newlines_between(src, start_off, end_off) > 0
+}
+
+@(private = "file", require_results)
+_is_multiline_comment :: #force_inline proc "contextless" (src: string, c: json.Comment) -> bool {
+	if c.kind == .Line {
+		return false
+	}
+	return ir.count_newlines_between(src, c.span.start, c.span.end) > 0
+}
+
+@(private = "file", require_results)
+_has_cr :: proc "contextless" (s: string) -> bool #no_bounds_check {
+	bytes := transmute([]u8)s
+	for i in 0 ..< len(bytes) {
+		if bytes[i] == '\r' {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_next_target_start :: #force_inline proc "contextless" (f: ^Formatter, fallback_start: u32) -> u32 {
+	if f.comment_idx < len(f.comments) && f.comments[f.comment_idx].span.end <= fallback_start {
+		return f.comments[f.comment_idx].span.start
+	}
+	return fallback_start
+}
+
+// Finds the first occurrence of `target` byte in `src[start_off:end_off]` outside any comment in `comments`.
+@(private = "file", require_results)
+_find_byte_outside_comments :: proc "contextless" (
+	src: string,
+	comments: []json.Comment,
+	start_off: u32,
+	end_off: u32,
+	target: u8,
+) -> u32 #no_bounds_check {
+	n := u32(len(src))
+	pos := min(start_off, n)
+	limit := min(end_off, n)
+	bytes := transmute([]u8)src
+	ci := 0
+
+	for pos < limit {
+		for ci < len(comments) && comments[ci].span.end <= pos {
+			ci += 1
+		}
+		if ci < len(comments) && comments[ci].span.start <= pos {
+			pos = min(comments[ci].span.end, limit)
+			continue
+		}
+		if bytes[pos] == target {
+			return pos
+		}
+		pos += 1
+	}
+	return limit
+}
+
+@(private = "file")
+_emit_fmt_error :: proc(
+	diags: ^diag.Diag_Bag,
+	source_id: sp.Source_Id,
+	span: sp.Span,
+	code: diag.Diag_Code,
+	tag: string,
+	hint: string,
+) {
+	if diags == nil {
+		return
+	}
+	diag.bag_push(diags, diag.Diagnostic{
+		span      = span,
+		source_id = source_id,
+		code      = code,
+		severity  = .Error,
+		tag       = tag,
+		hint      = hint,
+	})
+}

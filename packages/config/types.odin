@@ -18,6 +18,12 @@ CONFIG_SOURCE_ID :: sp.Source_Id(1)
 MAX_CONFIG_FILE_BYTES :: 1024 * 1024 // 1 MiB DoS guard
 MAX_THREADS           :: 256
 
+// Formatter numeric bounds.
+FMT_LINE_WIDTH_MIN   :: 40
+FMT_LINE_WIDTH_MAX   :: 200
+FMT_INDENT_WIDTH_MIN :: 1
+FMT_INDENT_WIDTH_MAX :: 8
+
 // Configuration diagnostic codes partitioned in mimir:diag bucket X9100..=X9199.
 CONFIG_DIAG_CODE_MIN :: diag.Diag_Code(9100)
 CONFIG_DIAG_CODE_MAX :: diag.Diag_Code(9199)
@@ -84,11 +90,73 @@ Check_Override :: struct {
 	warnings_as_errors:     bool,
 }
 
+// Formatter indentation character style.
+Fmt_Indent_Style :: enum u8 {
+	Space = 0,
+	Tab   = 1,
+}
+
+// Formatter preferred string quote style.
+Fmt_Quote_Style :: enum u8 {
+	Double = 0,
+	Single = 1,
+}
+
+// Formatter JS/TS statement semicolon policy.
+Fmt_Semicolon_Style :: enum u8 {
+	Always    = 0,
+	As_Needed = 1,
+}
+
+// Formatter multi-line trailing comma policy.
+Fmt_Trailing_Comma_Style :: enum u8 {
+	All  = 0,
+	None = 1,
+}
+
+// Formatter HTML/Svelte/Astro whitespace sensitivity mode.
+Fmt_Html_Whitespace :: enum u8 {
+	Css    = 0,
+	Strict = 1,
+	Ignore = 2,
+}
+
+// Optional [fmt] configuration section (opt-in per project).
+Fmt_Config :: struct {
+	line_width:      int,
+	indent_width:    int,
+	indent_style:    Fmt_Indent_Style,
+	quotes:          Fmt_Quote_Style,
+	semicolons:      Fmt_Semicolon_Style,
+	trailing_commas: Fmt_Trailing_Comma_Style,
+	html_whitespace: Fmt_Html_Whitespace,
+}
+
+// Per-file partial overrides for [fmt] fields inside [[overrides]].
+Fmt_Override :: struct {
+	line_width:          int,
+	indent_width:        int,
+	indent_style:        Fmt_Indent_Style,
+	quotes:              Fmt_Quote_Style,
+	semicolons:          Fmt_Semicolon_Style,
+	trailing_commas:     Fmt_Trailing_Comma_Style,
+	html_whitespace:     Fmt_Html_Whitespace,
+	has_line_width:      bool,
+	has_indent_width:    bool,
+	has_indent_style:    bool,
+	has_quotes:          bool,
+	has_semicolons:      bool,
+	has_trailing_commas: bool,
+	has_html_whitespace: bool,
+}
+
 // Single [[overrides]] rule matching file globs with optional tool override tables.
 Override_Rule :: struct {
 	files:     []string,
 	check:     Check_Override,
 	has_check: bool,
+	fmt:       Fmt_Override,
+	has_fmt:   bool,
 }
 
 // Outcome of loading and validating a mimir.toml configuration.
@@ -108,6 +176,8 @@ Config :: struct {
 	has_workspace: bool,
 	check:         Check_Config,
 	has_check:     bool,
+	fmt:           Fmt_Config,
+	has_fmt:       bool,
 	overrides:     []Override_Rule,
 	sf:            source.Source_File,
 	diags:         diag.Diag_Bag,

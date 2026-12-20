@@ -1,0 +1,174 @@
+#+vet explicit-allocators
+package fmt_astro
+
+import "core:mem"
+import "core:strings"
+import "core:testing"
+import "mimir:arena"
+import "mimir:source"
+import sp "mimir:span"
+import ir "mimir_fmt:ir"
+import astro "../../astro"
+
+@(private = "file")
+_rt_expect_valid_idempotent :: proc(
+	t: ^testing.T,
+	src: string,
+	opts: ir.Format_Options = ir.DEFAULT_FORMAT_OPTIONS,
+	hook: ir.Embedded_Hook = {},
+	alloc: mem.Allocator = context.allocator,
+) -> string {
+	r1 := format_astro(src, opts, hook, alloc = alloc)
+	testing.expect(t, r1.ok, "first Astro format pass must succeed")
+	testing.expect_value(t, r1.comments_out, r1.comments_in)
+	if !r1.ok {
+		return ""
+	}
+
+	pa: arena.Arena
+	testing.expect_value(t, arena.init(&pa, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 256 * mem.Kilobyte,
+	}), nil)
+	defer arena.destroy(&pa)
+	desc := source.Source_Descriptor{
+		language    = .TypeScript,
+		module_kind = .Module,
+		host        = .Astro,
+		extension   = .Astro,
+		features    = {.TypeScript, .Embedded_Script},
+	}
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "reparse.astro", r1.output, desc)
+	testing.expect_value(t, sf_err, nil)
+	pr := astro.parse(&pa, &sf, nil, astro.ASTRO_OPTIONS_DEFAULT)
+	testing.expect(t, !pr.has_errors && pr.doc != nil, "formatted Astro must re-parse cleanly")
+
+	r2 := format_astro(r1.output, opts, hook, alloc = alloc)
+	defer if len(r2.output) > 0 {
+		delete(r2.output, alloc)
+	}
+	testing.expect(t, r2.ok, "second Astro format pass must succeed")
+	testing.expect_value(t, r2.output, r1.output)
+	testing.expect(t, !r2.changed, "second Astro format pass must report changed == false")
+	return r1.output
+}
+
+@(test)
+test_redteam_astro_unquoted_both_quotes_and_hug_open_tag_comment :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Unquoted attribute containing both double and single quotes must escape colliding quotes.
+	src1 := `<span data-x=a"b'c>hi</span>`
+	out1 := _rt_expect_valid_idempotent(t, src1, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out1, alloc)
+	testing.expect_value(t, out1, "<span data-x=\"a&quot;b'c\">hi</span>\n")
+
+	// Inline bracket-hugging open tag ending with a bare `//` Tag_Comment must break before `>`.
+	src2 := "<span\n  class=\"a\"\n  // trailing line comment\n>hi</span>\n"
+	out2 := _rt_expect_valid_idempotent(t, src2, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out2, alloc)
+	testing.expect(t, strings.contains(out2, "// trailing line comment\n"), "line tag comment must break before '>'")
+}
+
+@(test)
+test_redteam_astro_directives_raw_fragments_inline_punct_and_ignore :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	src := `---
+---
+<>
+  <div is:raw>{notJs + <<<}</div>
+  <Card client:visible {...props} class:list={["a", { b: true }]} transition:name="hero" />
+  <ul>{items.map((x) => <li>{x}</li>)}</ul>
+  <p>See <a href="https://example.com/very/long/astro/documentation/url">{label}</a>.</p>
+  <!-- keep comment -->
+  <!-- mimir-fmt-ignore -->
+  <div   class='keep'>  untouched  </div>
+</>
+<script is:inline>const x = 1;</script>
+<style is:global>.a { color: red; }</style>
+<style lang="scss">$c: red; .b { &:hover { color: $c; } }</style>
+`
+
+	opts := ir.DEFAULT_FORMAT_OPTIONS
+	opts.line_width = 45
+	out := _rt_expect_valid_idempotent(t, src, opts, {}, alloc)
+	defer delete(out, alloc)
+
+	testing.expect(t, strings.has_prefix(out, "---\n---\n"), "empty frontmatter must normalize cleanly")
+	testing.expect(t, strings.contains(out, "<div is:raw>{notJs + <<<}</div>"), "is:raw content must stay verbatim")
+	testing.expect(t, strings.contains(out, "client:visible"), "client directive must be preserved")
+	testing.expect(t, strings.contains(out, "{...props}"), "spread attribute must be preserved")
+	testing.expect(t, strings.contains(out, ">{label}</a\n    >."), "inline anchor + punctuation must bracket-hug")
+	testing.expect(t, strings.contains(out, "<!-- keep comment -->"), "HTML comment must be preserved")
+	testing.expect(t, strings.contains(out, "<div   class='keep'>  untouched  </div>"), "mimir-fmt-ignore must stay verbatim")
+	testing.expect(t, strings.contains(out, "$c: red; .b { &:hover { color: $c; } }</style>"), "non-CSS <style lang=scss> body must stay verbatim")
+}
+
+@(test)
+test_redteam_astro_embedded_multiline_template_and_css_comment_no_drift :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	mock_hook := ir.Embedded_Hook{
+		proc_ = proc(
+			user_data: rawptr,
+			lang: ir.Embedded_Lang,
+			src: string,
+			opts: ir.Format_Options,
+			a: ^arena.Arena,
+		) -> (
+			string,
+			bool,
+		) {
+			_ = user_data
+			_ = opts
+			if lang == .TSX {
+				return strings.trim_space(src), true
+			}
+			if lang == .JS || lang == .TS {
+				start_tpl := strings.index(src, "`first")
+				end_tpl := strings.index(src, "`;")
+				start_cm := strings.index(src, "/* m1")
+				end_cm := strings.index(src, "*/")
+				if start_tpl < 0 || end_tpl < 0 || start_cm < 0 || end_cm < 0 {
+					return "", false
+				}
+				tpl := src[start_tpl:end_tpl + 2]
+				cm := src[start_cm:end_cm + 2]
+				parts := [4]string{"const s = ", tpl, "\n", cm}
+				total := 0
+				for p in parts { total += len(p) }
+				buf, err := arena.alloc_slice(a, u8, total)
+				if err != nil { return "", false }
+				pos := 0
+				for p in parts { copy(buf[pos:], p); pos += len(p) }
+				return string(buf), true
+			}
+			if lang == .CSS {
+				start_cm := strings.index(src, "/* s1")
+				end_cm := strings.index(src, "*/")
+				if start_cm < 0 || end_cm < 0 {
+					return "", false
+				}
+				cm := src[start_cm:end_cm + 2]
+				parts := [3]string{"main {\n  ", cm, "\n  color: red;\n}\n"}
+				total := 0
+				for p in parts { total += len(p) }
+				buf, err := arena.alloc_slice(a, u8, total)
+				if err != nil { return "", false }
+				pos := 0
+				for p in parts { copy(buf[pos:], p); pos += len(p) }
+				return string(buf), true
+			}
+			return "", false
+		},
+	}
+
+	src := "---\nconst tpl = `a\nb`;\n---\n<main>\n  <script>\nconst s = `first\nsecond`;\n/* m1\n   m2 */\n  </script>\n  <style>\nmain {\n  /* s1\n     s2 */\n  color: red;\n}\n  </style>\n</main>\n"
+	out := _rt_expect_valid_idempotent(t, src, ir.DEFAULT_FORMAT_OPTIONS, mock_hook, alloc)
+	defer delete(out, alloc)
+
+	testing.expect(t, strings.contains(out, "`first\nsecond`;"), "Astro embedded script template literal must not gain indent spaces")
+	testing.expect(t, strings.contains(out, "/* m1\n   m2 */"), "Astro embedded script block comment must not drift")
+	testing.expect(t, strings.contains(out, "/* s1\n     s2 */"), "Astro embedded style block comment must not drift")
+}

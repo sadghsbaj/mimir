@@ -20,7 +20,7 @@ MAX_SUGGESTION_KEY_LEN :: 64
 
 @(private = "file")
 @(rodata)
-TOP_LEVEL_KEYS := [3]string{"workspace", "check", "overrides"}
+TOP_LEVEL_KEYS := [4]string{"workspace", "check", "fmt", "overrides"}
 
 @(private = "file")
 @(rodata)
@@ -50,7 +50,26 @@ CHECK_OVERRIDE_KEYS := [5]string{
 
 @(private = "file")
 @(rodata)
-OVERRIDE_ENTRY_KEYS := [2]string{"files", "check"}
+FMT_KEYS := [7]string{
+	"line_width",
+	"indent_style",
+	"indent_width",
+	"quotes",
+	"semicolons",
+	"trailing_commas",
+	"html_whitespace",
+}
+
+@(private = "file")
+@(rodata)
+OVERRIDE_ENTRY_KEYS := [3]string{"files", "check", "fmt"}
+
+// Compile-time guarantee that enum ordinals match FMT_*_VALUES array indices.
+#assert(int(Fmt_Indent_Style.Space) == 0 && int(Fmt_Indent_Style.Tab) == 1)
+#assert(int(Fmt_Quote_Style.Double) == 0 && int(Fmt_Quote_Style.Single) == 1)
+#assert(int(Fmt_Semicolon_Style.Always) == 0 && int(Fmt_Semicolon_Style.As_Needed) == 1)
+#assert(int(Fmt_Trailing_Comma_Style.All) == 0 && int(Fmt_Trailing_Comma_Style.None) == 1)
+#assert(int(Fmt_Html_Whitespace.Css) == 0 && int(Fmt_Html_Whitespace.Strict) == 1 && int(Fmt_Html_Whitespace.Ignore) == 2)
 
 // Parse and strictly validate raw mimir.toml bytes.
 // Owns a copy of path and raw inside cfg.arena; caller must destroy cfg via config_destroy.
@@ -191,6 +210,22 @@ _validate_root :: proc(cfg: ^Config, root: ^toml.Table) {
 			cfg.has_check = true
 			_validate_check(cfg, entry.value.table)
 
+		case "fmt":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [fmt]",
+					_toml_kind_name(entry.value.kind),
+					"[fmt] must be a TOML table",
+				)
+				continue
+			}
+			cfg.has_fmt = true
+			_validate_fmt(cfg, entry.value.table)
+
 		case "overrides":
 			if entry.value.kind != .Array {
 				_emit_error(
@@ -212,7 +247,7 @@ _validate_root :: proc(cfg: ^Config, root: ^toml.Table) {
 				DIAG_X_CFG_UNKNOWN_SECTION,
 				entry.key_span,
 				"config.unknown_section",
-				"workspace | check | overrides",
+				"workspace | check | fmt | overrides",
 				entry.key,
 				TOP_LEVEL_KEYS[:],
 			)
@@ -434,6 +469,145 @@ _validate_check :: proc(cfg: ^Config, tbl: ^toml.Table) {
 }
 
 @(private = "file")
+_validate_fmt :: proc(cfg: ^Config, tbl: ^toml.Table) {
+	seen_line_width := false
+	seen_indent_style := false
+	seen_indent_width := false
+	seen_quotes := false
+	seen_semicolons := false
+	seen_trailing_commas := false
+	seen_html_whitespace := false
+
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "line_width":
+			seen_line_width = true
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				FMT_LINE_WIDTH_MIN,
+				FMT_LINE_WIDTH_MAX,
+				"fmt.line_width",
+				"int[40..200]",
+				"40..=200",
+				"fmt.line_width must be between 40 and 200",
+			); ok {
+				cfg.fmt.line_width = v
+			}
+
+		case "indent_style":
+			seen_indent_style = true
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"fmt.indent_style",
+				`"space"|"tab"`,
+				FMT_INDENT_STYLE_VALUES[:],
+			); ok {
+				cfg.fmt.indent_style = Fmt_Indent_Style(idx)
+			}
+
+		case "indent_width":
+			seen_indent_width = true
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				FMT_INDENT_WIDTH_MIN,
+				FMT_INDENT_WIDTH_MAX,
+				"fmt.indent_width",
+				"int[1..8]",
+				"1..=8",
+				"fmt.indent_width must be between 1 and 8",
+			); ok {
+				cfg.fmt.indent_width = v
+			}
+
+		case "quotes":
+			seen_quotes = true
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"fmt.quotes",
+				`"double"|"single"`,
+				FMT_QUOTES_VALUES[:],
+			); ok {
+				cfg.fmt.quotes = Fmt_Quote_Style(idx)
+			}
+
+		case "semicolons":
+			seen_semicolons = true
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"fmt.semicolons",
+				`"always"|"as_needed"`,
+				FMT_SEMICOLONS_VALUES[:],
+			); ok {
+				cfg.fmt.semicolons = Fmt_Semicolon_Style(idx)
+			}
+
+		case "trailing_commas":
+			seen_trailing_commas = true
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"fmt.trailing_commas",
+				`"all"|"none"`,
+				FMT_TRAILING_COMMAS_VALUES[:],
+			); ok {
+				cfg.fmt.trailing_commas = Fmt_Trailing_Comma_Style(idx)
+			}
+
+		case "html_whitespace":
+			seen_html_whitespace = true
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"fmt.html_whitespace",
+				`"css"|"strict"|"ignore"`,
+				FMT_HTML_WHITESPACE_VALUES[:],
+			); ok {
+				cfg.fmt.html_whitespace = Fmt_Html_Whitespace(idx)
+			}
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"line_width | indent_style | indent_width | quotes | semicolons | trailing_commas | html_whitespace",
+				entry.key,
+				FMT_KEYS[:],
+			)
+		}
+	}
+
+	section_span := _table_anchor_span(tbl)
+	if !seen_line_width {
+		_emit_missing_key(cfg, section_span, "line_width", "fmt")
+	}
+	if !seen_indent_style {
+		_emit_missing_key(cfg, section_span, "indent_style", "fmt")
+	}
+	if !seen_indent_width {
+		_emit_missing_key(cfg, section_span, "indent_width", "fmt")
+	}
+	if !seen_quotes {
+		_emit_missing_key(cfg, section_span, "quotes", "fmt")
+	}
+	if !seen_semicolons {
+		_emit_missing_key(cfg, section_span, "semicolons", "fmt")
+	}
+	if !seen_trailing_commas {
+		_emit_missing_key(cfg, section_span, "trailing_commas", "fmt")
+	}
+	if !seen_html_whitespace {
+		_emit_missing_key(cfg, section_span, "html_whitespace", "fmt")
+	}
+}
+
+@(private = "file")
 _validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 	items := root_entry.value.array
 	if len(items) == 0 {
@@ -488,13 +662,29 @@ _validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 				rule.has_check = true
 				_validate_check_override(cfg, sub.value.table, &rule.check)
 
+			case "fmt":
+				if sub.value.kind != .Table || sub.value.table == nil {
+					_emit_error(
+						cfg,
+						DIAG_X_CFG_TYPE_MISMATCH,
+						sub.value.span,
+						"config.type_mismatch",
+						"table",
+						_toml_kind_name(sub.value.kind),
+						"overrides.fmt must be a table",
+					)
+					continue
+				}
+				rule.has_fmt = true
+				_validate_fmt_override(cfg, sub.value.table, &rule.fmt)
+
 			case:
 				_emit_unknown_key(
 					cfg,
 					DIAG_X_CFG_UNKNOWN_KEY,
 					sub.key_span,
 					"config.unknown_key",
-					"files | check",
+					"files | check | fmt",
 					sub.key,
 					OVERRIDE_ENTRY_KEYS[:],
 				)
@@ -568,7 +758,216 @@ _validate_check_override :: proc(cfg: ^Config, tbl: ^toml.Table, dst: ^Check_Ove
 	}
 }
 
+@(private = "file")
+_validate_fmt_override :: proc(cfg: ^Config, tbl: ^toml.Table, dst: ^Fmt_Override) {
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "line_width":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				FMT_LINE_WIDTH_MIN,
+				FMT_LINE_WIDTH_MAX,
+				"overrides.fmt.line_width",
+				"int[40..200]",
+				"40..=200",
+				"overrides.fmt.line_width must be between 40 and 200",
+			); ok {
+				dst.has_line_width = true
+				dst.line_width = v
+			}
+
+		case "indent_style":
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"overrides.fmt.indent_style",
+				`"space"|"tab"`,
+				FMT_INDENT_STYLE_VALUES[:],
+			); ok {
+				dst.has_indent_style = true
+				dst.indent_style = Fmt_Indent_Style(idx)
+			}
+
+		case "indent_width":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				FMT_INDENT_WIDTH_MIN,
+				FMT_INDENT_WIDTH_MAX,
+				"overrides.fmt.indent_width",
+				"int[1..8]",
+				"1..=8",
+				"overrides.fmt.indent_width must be between 1 and 8",
+			); ok {
+				dst.has_indent_width = true
+				dst.indent_width = v
+			}
+
+		case "quotes":
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"overrides.fmt.quotes",
+				`"double"|"single"`,
+				FMT_QUOTES_VALUES[:],
+			); ok {
+				dst.has_quotes = true
+				dst.quotes = Fmt_Quote_Style(idx)
+			}
+
+		case "semicolons":
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"overrides.fmt.semicolons",
+				`"always"|"as_needed"`,
+				FMT_SEMICOLONS_VALUES[:],
+			); ok {
+				dst.has_semicolons = true
+				dst.semicolons = Fmt_Semicolon_Style(idx)
+			}
+
+		case "trailing_commas":
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"overrides.fmt.trailing_commas",
+				`"all"|"none"`,
+				FMT_TRAILING_COMMAS_VALUES[:],
+			); ok {
+				dst.has_trailing_commas = true
+				dst.trailing_commas = Fmt_Trailing_Comma_Style(idx)
+			}
+
+		case "html_whitespace":
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"overrides.fmt.html_whitespace",
+				`"css"|"strict"|"ignore"`,
+				FMT_HTML_WHITESPACE_VALUES[:],
+			); ok {
+				dst.has_html_whitespace = true
+				dst.html_whitespace = Fmt_Html_Whitespace(idx)
+			}
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"line_width | indent_style | indent_width | quotes | semicolons | trailing_commas | html_whitespace",
+				entry.key,
+				FMT_KEYS[:],
+			)
+		}
+	}
+}
+
 // --- Value & Glob Helpers ---
+
+@(private = "file", require_results)
+_expect_int_range :: proc(
+	cfg: ^Config,
+	val: ^toml.Value,
+	min_v: i64,
+	max_v: i64,
+	field_label: string,
+	type_expected: string,
+	range_expected: string,
+	range_hint: string,
+) -> (
+	int,
+	bool,
+) {
+	if val.kind != .Integer {
+		hint, _ := arena.alloc_concat(&cfg.arena, field_label, " must be an integer in ", range_expected)
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			type_expected,
+			_toml_kind_name(val.kind),
+			hint,
+		)
+		return 0, false
+	}
+	v := val.int_val
+	if v < min_v || v > max_v {
+		found_s := _format_i64_arena(cfg, v)
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			range_expected,
+			found_s,
+			range_hint,
+		)
+		return 0, false
+	}
+	return int(v), true
+}
+
+@(private = "file", require_results)
+_expect_enum :: proc(
+	cfg: ^Config,
+	val: ^toml.Value,
+	field_label: string,
+	expected_union: string,
+	candidates: []string,
+) -> (
+	int,
+	bool,
+) {
+	if val.kind != .String {
+		hint, _ := arena.alloc_concat(&cfg.arena, field_label, " must be one of ", expected_union)
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			expected_union,
+			_toml_kind_name(val.kind),
+			hint,
+		)
+		return -1, false
+	}
+	for cand, i in candidates {
+		if val.str_val == cand {
+			return i, true
+		}
+	}
+
+	d := diag.Diagnostic{
+		span      = val.span,
+		source_id = CONFIG_SOURCE_ID,
+		code      = DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+		severity  = .Error,
+		tag       = "config.value_out_of_range",
+		expected  = expected_union,
+		found     = val.str_val,
+	}
+
+	if suggestion, ok := _closest_key(val.str_val, candidates); ok {
+		quoted, _ := arena.alloc_concat(&cfg.arena, `"`, suggestion, `"`)
+		hint, _ := arena.alloc_concat(&cfg.arena, "Did you mean ", quoted, "?")
+		d.hint = hint
+		diag.diag_set_fix(&d, diag.Fix_Edit{
+			span        = val.span,
+			replacement = quoted,
+		}, .Suggestion)
+	} else {
+		hint, _ := arena.alloc_concat(&cfg.arena, field_label, " must be one of ", expected_union)
+		d.hint = hint
+	}
+
+	diag.bag_push(&cfg.diags, d)
+	return -1, false
+}
 
 @(private = "file", require_results)
 _expect_bool :: proc(cfg: ^Config, val: ^toml.Value, field_label: string) -> (bool, bool) {

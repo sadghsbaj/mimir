@@ -11,12 +11,14 @@ Field_Type :: enum u8 {
 	String       = 2,
 	String_Array = 3,
 	Glob_Array   = 4,
+	Enum         = 5,
 }
 
 // Declarative schema specification for a single field inside a mimir.toml section.
 Field_Spec :: struct {
 	name:              string,
 	desc:              string,
+	allowed:           []string,
 	min_val:           i64,
 	max_val:           i64,
 	kind:              Field_Type,
@@ -119,9 +121,93 @@ CHECK_FIELDS := [7]Field_Spec{
 	},
 }
 
+@(private = "package")
+@(rodata)
+FMT_INDENT_STYLE_VALUES := [2]string{"space", "tab"}
+
+@(private = "package")
+@(rodata)
+FMT_QUOTES_VALUES := [2]string{"double", "single"}
+
+@(private = "package")
+@(rodata)
+FMT_SEMICOLONS_VALUES := [2]string{"always", "as_needed"}
+
+@(private = "package")
+@(rodata)
+FMT_TRAILING_COMMAS_VALUES := [2]string{"all", "none"}
+
+@(private = "package")
+@(rodata)
+FMT_HTML_WHITESPACE_VALUES := [3]string{"css", "strict", "ignore"}
+
+@(private = "file")
+FMT_FIELDS := [7]Field_Spec{
+	{
+		name              = "line_width",
+		kind              = .Int,
+		required          = true,
+		allow_in_override = true,
+		has_range         = true,
+		min_val           = FMT_LINE_WIDTH_MIN,
+		max_val           = FMT_LINE_WIDTH_MAX,
+		desc              = "maximum line width before wrapping",
+	},
+	{
+		name              = "indent_style",
+		kind              = .Enum,
+		required          = true,
+		allow_in_override = true,
+		allowed           = FMT_INDENT_STYLE_VALUES[:],
+		desc              = "indentation character style",
+	},
+	{
+		name              = "indent_width",
+		kind              = .Int,
+		required          = true,
+		allow_in_override = true,
+		has_range         = true,
+		min_val           = FMT_INDENT_WIDTH_MIN,
+		max_val           = FMT_INDENT_WIDTH_MAX,
+		desc              = "spaces per indent level (or tab display width)",
+	},
+	{
+		name              = "quotes",
+		kind              = .Enum,
+		required          = true,
+		allow_in_override = true,
+		allowed           = FMT_QUOTES_VALUES[:],
+		desc              = "preferred string quote style",
+	},
+	{
+		name              = "semicolons",
+		kind              = .Enum,
+		required          = true,
+		allow_in_override = true,
+		allowed           = FMT_SEMICOLONS_VALUES[:],
+		desc              = "JS/TS statement semicolon policy",
+	},
+	{
+		name              = "trailing_commas",
+		kind              = .Enum,
+		required          = true,
+		allow_in_override = true,
+		allowed           = FMT_TRAILING_COMMAS_VALUES[:],
+		desc              = "multi-line trailing comma policy",
+	},
+	{
+		name              = "html_whitespace",
+		kind              = .Enum,
+		required          = true,
+		allow_in_override = true,
+		allowed           = FMT_HTML_WHITESPACE_VALUES[:],
+		desc              = "HTML/Svelte/Astro whitespace sensitivity mode",
+	},
+}
+
 // Single Source of Truth for registered mimir.toml sections.
-// Future tool sections (e.g. "fmt", "lint", "build", "test") register here.
-REGISTERED_SECTIONS := [2]Section_Spec{
+// Future tool sections (e.g. "lint", "build", "test") register here.
+REGISTERED_SECTIONS := [3]Section_Spec{
 	{
 		name              = "workspace",
 		required          = true,
@@ -135,6 +221,13 @@ REGISTERED_SECTIONS := [2]Section_Spec{
 		allow_in_override = true,
 		desc              = "TypeScript and framework typechecker",
 		fields            = CHECK_FIELDS[:],
+	},
+	{
+		name              = "fmt",
+		required          = false,
+		allow_in_override = true,
+		desc              = "Multi-language code formatter",
+		fields            = FMT_FIELDS[:],
 	},
 }
 
@@ -163,6 +256,8 @@ field_type_name :: proc "contextless" (kind: Field_Type) -> string {
 		return "string[]"
 	case .Glob_Array:
 		return "glob[]"
+	case .Enum:
+		return "enum"
 	}
 	return "unknown"
 }
@@ -240,13 +335,24 @@ _write_section_schema :: proc(w: io.Writer, spec: ^Section_Spec) -> io.Error {
 		_write_str(w, "  ") or_return
 		_write_str(w, f.name) or_return
 		_write_str(w, ": ") or_return
-		_write_str(w, field_type_name(f.kind)) or_return
-		if f.has_range {
-			_write_str(w, "[") or_return
-			_write_i64(w, f.min_val) or_return
-			_write_str(w, "..") or_return
-			_write_i64(w, f.max_val) or_return
-			_write_str(w, "]") or_return
+		if f.kind == .Enum && len(f.allowed) > 0 {
+			for val, idx in f.allowed {
+				if idx > 0 {
+					_write_str(w, "|") or_return
+				}
+				_write_str(w, "\"") or_return
+				_write_str(w, val) or_return
+				_write_str(w, "\"") or_return
+			}
+		} else {
+			_write_str(w, field_type_name(f.kind)) or_return
+			if f.has_range {
+				_write_str(w, "[") or_return
+				_write_i64(w, f.min_val) or_return
+				_write_str(w, "..") or_return
+				_write_i64(w, f.max_val) or_return
+				_write_str(w, "]") or_return
+			}
 		}
 		_write_str(w, " (") or_return
 		_write_str(w, "required" if f.required else "optional") or_return

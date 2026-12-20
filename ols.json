@@ -8,6 +8,14 @@
 		{
 			"name": "mimir_css",
 			"path": "packages/css"
+		},
+		{
+			"name": "mimir_check",
+			"path": "packages/check"
+		},
+		{
+			"name": "mimir_fmt",
+			"path": "packages/fmt"
 		}
 	],
 	"enable_checker_on_change": true,

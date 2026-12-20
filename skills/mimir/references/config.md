@@ -6,11 +6,11 @@
 - **Git boundary:** Stops **after** inspecting the directory containing a `.git` entry (directory or worktree/submodule file) or the filesystem root. Never walks above a `.git` boundary.
 - **Explicit override:** `--config <path>` skips discovery and loads `<path>` directly (resolved relative to `cwd` if relative).
 - **Size cap:** `mimir.toml` (and `init` templates) must be `<= 1048576` bytes (1 MiB); larger files fail with `X9103`.
-- **Fail-fast:** Missing `mimir.toml` exits `2`; syntax or schema errors exit `1` (`mimir validate` / `mimir check`) or `2` (invalid template in `mimir init`).
+- **Fail-fast:** Missing `mimir.toml` exits `2`; syntax or schema errors exit `1` (`mimir validate` / `mimir check` / `mimir fmt`) or `2` (invalid template in `mimir init`).
 
 ## 2. Strict Schema Reference
 
-Run `mimir schema [workspace|check|overrides]` anytime to inspect the active binary's exact schema.
+Run `mimir schema [workspace|check|fmt|overrides]` anytime to inspect the active binary's exact schema.
 
 ### `[workspace]` (required)
 
@@ -35,6 +35,20 @@ Required only when running `mimir check`.
 | `skip_lib_check` | `bool` | yes | yes | Skip type checking of `.d.ts` declaration files. |
 | `warnings_as_errors` | `bool` | yes | yes | Promote warnings to hard errors (exit `1`). |
 
+### `[fmt]` (optional, opt-in; overridable)
+
+Required only when running `mimir fmt`.
+
+| Key | Type | Required | Overridable | Description |
+|---|---|---|---|---|
+| `line_width` | `int[40..200]` | yes | yes | Maximum line width before wrapping. |
+| `indent_style` | `"space"\|"tab"` | yes | yes | Indentation character style (YAML always uses spaces). |
+| `indent_width` | `int[1..8]` | yes | yes | Spaces per indent level (or tab display width). |
+| `quotes` | `"double"\|"single"` | yes | yes | Preferred string quote style. |
+| `semicolons` | `"always"\|"as_needed"` | yes | yes | JS/TS statement semicolon policy. |
+| `trailing_commas` | `"all"\|"none"` | yes | yes | Multi-line trailing comma policy (strict JSON never emits trailing commas). |
+| `html_whitespace` | `"css"\|"strict"\|"ignore"` | yes | yes | HTML/Svelte/Astro whitespace sensitivity mode. |
+
 ### `[[overrides]]` (optional array of tables)
 
 Evaluated in declaration order against `/`-normalized project-root-relative paths; later matching rules win per overridden field.
@@ -43,6 +57,7 @@ Evaluated in declaration order against `/`-normalized project-root-relative path
 |---|---|---|---|
 | `files` | `glob[]` | yes (non-empty) | File globs this override applies to. |
 | `[overrides.check]` | table | no | Any subset of `svelte`, `astro`, `jsx`, `skip_lib_check`, `warnings_as_errors`. Setting `tsconfig` or `lib_dir` here fails with `X9111`. |
+| `[overrides.fmt]` | table | no | Any subset of `line_width`, `indent_style`, `indent_width`, `quotes`, `semicolons`, `trailing_commas`, `html_whitespace`. |
 
 ## 3. Glob & `.gitignore` Semantics
 
@@ -90,10 +105,24 @@ jsx = true
 skip_lib_check = true
 warnings_as_errors = false
 
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+
 [[overrides]]
 files = ["src/core/**"]
 [overrides.check]
 warnings_as_errors = true
+
+[[overrides]]
+files = ["**/*.md"]
+[overrides.fmt]
+line_width = 80
 ```
 
 ### Workspace-Walk Mode (`tsconfig = ""`)
@@ -132,12 +161,12 @@ TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9
 | `X9101` | `config.not_found` | `mimir.toml` not found (discovery or explicit `--config`). |
 | `X9102` | `config.io_error` | Failed to stat, read, or write config/template/directory. |
 | `X9103` | `config.too_large` | File exceeds 1 MiB (`1048576` bytes) limit. |
-| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `overrides`). |
-| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[[overrides]]`, or `[overrides.check]`. |
+| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `fmt`, `overrides`). |
+| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[[overrides]]`, `[overrides.check]`, or `[overrides.fmt]`. |
 | `X9106` | `config.missing_section` | Required `[workspace]` section missing. |
 | `X9107` | `config.missing_key` | Required key missing in a section or override entry. |
-| `X9108` | `config.type_mismatch` | Value has wrong TOML type (e.g. string instead of bool/int/table/array). |
-| `X9109` | `config.value_out_of_range` | Numeric value out of range (e.g. `workspace.threads` outside `0..=256`). |
+| `X9108` | `config.type_mismatch` | Value has wrong TOML type (e.g. string instead of bool/int/table/array) or invalid enum value. |
+| `X9109` | `config.value_out_of_range` | Numeric value out of range (e.g. `workspace.threads` outside `0..=256`, `fmt.line_width` outside `40..=200`, `fmt.indent_width` outside `1..=8`). |
 | `X9110` | `config.invalid_glob` | Malformed glob pattern in `include`, `ignore`, or `overrides.files`. |
 | `X9111` | `config.invalid_override` | Non-table override entry, empty `overrides.files`, or non-overridable key (`tsconfig`, `lib_dir`). |
 | `X9112` | `config.template_not_found` / `config.template_error` | Missing or invalid template path during `mimir init`. |

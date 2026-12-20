@@ -62,6 +62,7 @@ test_template_mimir_toml_valid :: proc(t: ^testing.T) {
 	testing.expect_value(t, cfg.diags.error_count, u32(0))
 	testing.expect(t, cfg.has_workspace, "template must include [workspace]")
 	testing.expect(t, cfg.has_check, "template must include [check]")
+	testing.expect(t, cfg.has_fmt, "template must include [fmt]")
 
 	testing.expect_value(t, len(cfg.workspace.include), 1)
 	if len(cfg.workspace.include) == 1 {
@@ -81,6 +82,14 @@ test_template_mimir_toml_valid :: proc(t: ^testing.T) {
 	testing.expect_value(t, cfg.check.jsx, true)
 	testing.expect_value(t, cfg.check.skip_lib_check, true)
 	testing.expect_value(t, cfg.check.warnings_as_errors, false)
+
+	testing.expect_value(t, cfg.fmt.line_width, 100)
+	testing.expect_value(t, cfg.fmt.indent_style, Fmt_Indent_Style.Space)
+	testing.expect_value(t, cfg.fmt.indent_width, 2)
+	testing.expect_value(t, cfg.fmt.quotes, Fmt_Quote_Style.Double)
+	testing.expect_value(t, cfg.fmt.semicolons, Fmt_Semicolon_Style.Always)
+	testing.expect_value(t, cfg.fmt.trailing_commas, Fmt_Trailing_Comma_Style.All)
+	testing.expect_value(t, cfg.fmt.html_whitespace, Fmt_Html_Whitespace.Css)
 	testing.expect(t, len(cfg.project_root) > 0, "load_config_file must set project_root")
 }
 
@@ -94,6 +103,7 @@ test_valid_workspace_only_opt_in :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.valid)
 	testing.expect(t, cfg.has_workspace)
 	testing.expect(t, !cfg.has_check, "[check] must be optional opt-in")
+	testing.expect(t, !cfg.has_fmt, "[fmt] must be optional opt-in")
 	testing.expect_value(t, len(cfg.overrides), 0)
 	testing.expect_value(t, cfg.workspace.threads, 0)
 	testing.expect_value(t, cfg.workspace.respect_gitignore, true)
@@ -737,6 +747,8 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, ws_found && ws_spec != nil && ws_spec.required && !ws_spec.allow_in_override)
 	chk_spec, chk_found := find_section_spec("check")
 	testing.expect(t, chk_found && chk_spec != nil && !chk_spec.required && chk_spec.allow_in_override)
+	fmt_spec, fmt_found := find_section_spec("fmt")
+	testing.expect(t, fmt_found && fmt_spec != nil && !fmt_spec.required && fmt_spec.allow_in_override)
 	_, missing_found := find_section_spec("nonexistent")
 	testing.expect(t, !missing_found)
 	testing.expect(t, is_config_diag_code(DIAG_X_CFG_NOT_FOUND))
@@ -752,8 +764,10 @@ test_write_schema :: proc(t: ^testing.T) {
 	all_text := strings.to_string(sb_all)
 	testing.expect(t, strings.contains(all_text, "[workspace]"))
 	testing.expect(t, strings.contains(all_text, "[check]"))
+	testing.expect(t, strings.contains(all_text, "[fmt]"))
 	testing.expect(t, strings.contains(all_text, "[[overrides]]"))
-	testing.expect(t, len(all_text) < 1400, "full schema must remain ultra-compact (< 400 tokens)")
+	testing.expect(t, strings.contains(all_text, "fmt: table (optional) - override fields from [fmt]"))
+	testing.expect(t, len(all_text) < 2200, "full schema must remain compact (< 600 tokens)")
 
 	// Single section "workspace".
 	sb_ws: strings.Builder
@@ -765,6 +779,7 @@ test_write_schema :: proc(t: ^testing.T) {
 	ws_text := strings.to_string(sb_ws)
 	testing.expect(t, strings.contains(ws_text, "[workspace]"))
 	testing.expect(t, !strings.contains(ws_text, "[check]"))
+	testing.expect(t, !strings.contains(ws_text, "[fmt]"))
 
 	// Single section "check".
 	sb_chk: strings.Builder
@@ -776,6 +791,26 @@ test_write_schema :: proc(t: ^testing.T) {
 	chk_text := strings.to_string(sb_chk)
 	testing.expect(t, strings.contains(chk_text, "[check]"))
 	testing.expect(t, !strings.contains(chk_text, "[workspace]"))
+	testing.expect(t, !strings.contains(chk_text, "[fmt]"))
+
+	// Single section "fmt".
+	sb_fmt: strings.Builder
+	strings.builder_init(&sb_fmt, alloc)
+	defer strings.builder_destroy(&sb_fmt)
+	ok_fmt, err_fmt := write_schema(strings.to_writer(&sb_fmt), "fmt")
+	testing.expect(t, ok_fmt)
+	testing.expect(t, err_fmt == .None)
+	fmt_text := strings.to_string(sb_fmt)
+	testing.expect(t, strings.contains(fmt_text, "[fmt] (optional, overridable) - Multi-language code formatter"))
+	testing.expect(t, strings.contains(fmt_text, "line_width: int[40..200] (required, override) - maximum line width before wrapping"))
+	testing.expect(t, strings.contains(fmt_text, `indent_style: "space"|"tab" (required, override) - indentation character style`))
+	testing.expect(t, strings.contains(fmt_text, "indent_width: int[1..8] (required, override) - spaces per indent level (or tab display width)"))
+	testing.expect(t, strings.contains(fmt_text, `quotes: "double"|"single" (required, override) - preferred string quote style`))
+	testing.expect(t, strings.contains(fmt_text, `semicolons: "always"|"as_needed" (required, override) - JS/TS statement semicolon policy`))
+	testing.expect(t, strings.contains(fmt_text, `trailing_commas: "all"|"none" (required, override) - multi-line trailing comma policy`))
+	testing.expect(t, strings.contains(fmt_text, `html_whitespace: "css"|"strict"|"ignore" (required, override) - HTML/Svelte/Astro whitespace sensitivity mode`))
+	testing.expect(t, !strings.contains(fmt_text, "[workspace]"))
+	testing.expect(t, !strings.contains(fmt_text, "[check]"))
 
 	// Single section "overrides".
 	sb_ovr: strings.Builder
@@ -784,7 +819,10 @@ test_write_schema :: proc(t: ^testing.T) {
 	ok_ovr, err_ovr := write_schema(strings.to_writer(&sb_ovr), "overrides")
 	testing.expect(t, ok_ovr)
 	testing.expect(t, err_ovr == .None)
-	testing.expect(t, strings.contains(strings.to_string(sb_ovr), "[[overrides]]"))
+	ovr_text := strings.to_string(sb_ovr)
+	testing.expect(t, strings.contains(ovr_text, "[[overrides]]"))
+	testing.expect(t, strings.contains(ovr_text, "check: table (optional) - override fields from [check]"))
+	testing.expect(t, strings.contains(ovr_text, "fmt: table (optional) - override fields from [fmt]"))
 
 	// Unknown section returns ok = false and writes nothing.
 	sb_unk: strings.Builder
@@ -794,4 +832,432 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, !ok_unk)
 	testing.expect(t, err_unk == .None)
 	testing.expect_value(t, len(strings.to_string(sb_unk)), 0)
+}
+
+@(test)
+test_fmt_opt_in_with_and_without_check :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. [workspace] + [fmt] without [check] (min boundaries + alternate enum variants).
+	src_no_check := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[fmt]
+line_width = 40
+indent_style = "tab"
+indent_width = 1
+quotes = "single"
+semicolons = "as_needed"
+trailing_commas = "none"
+html_whitespace = "strict"
+`
+	cfg1, st1 := parse_and_validate_bytes("mimir.toml", transmute([]u8)src_no_check, alloc)
+	defer config_destroy(&cfg1)
+	testing.expect_value(t, st1, Load_Status.Ok)
+	testing.expect(t, cfg1.valid)
+	testing.expect(t, cfg1.has_workspace)
+	testing.expect(t, !cfg1.has_check)
+	testing.expect(t, cfg1.has_fmt)
+	testing.expect_value(t, cfg1.fmt.line_width, 40)
+	testing.expect_value(t, cfg1.fmt.indent_style, Fmt_Indent_Style.Tab)
+	testing.expect_value(t, cfg1.fmt.indent_width, 1)
+	testing.expect_value(t, cfg1.fmt.quotes, Fmt_Quote_Style.Single)
+	testing.expect_value(t, cfg1.fmt.semicolons, Fmt_Semicolon_Style.As_Needed)
+	testing.expect_value(t, cfg1.fmt.trailing_commas, Fmt_Trailing_Comma_Style.None)
+	testing.expect_value(t, cfg1.fmt.html_whitespace, Fmt_Html_Whitespace.Strict)
+
+	// 2. [workspace] + [check] + [fmt] (max boundaries + html_whitespace = "ignore").
+	src_with_check := `[workspace]
+include = ["src/**"]
+ignore = []
+respect_gitignore = false
+threads = 4
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = false
+astro = false
+jsx = true
+skip_lib_check = true
+warnings_as_errors = false
+
+[fmt]
+line_width = 200
+indent_style = "space"
+indent_width = 8
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "ignore"
+`
+	cfg2, st2 := parse_and_validate_bytes("mimir.toml", transmute([]u8)src_with_check, alloc)
+	defer config_destroy(&cfg2)
+	testing.expect_value(t, st2, Load_Status.Ok)
+	testing.expect(t, cfg2.valid)
+	testing.expect(t, cfg2.has_workspace)
+	testing.expect(t, cfg2.has_check)
+	testing.expect(t, cfg2.has_fmt)
+	testing.expect_value(t, cfg2.fmt.line_width, 200)
+	testing.expect_value(t, cfg2.fmt.indent_style, Fmt_Indent_Style.Space)
+	testing.expect_value(t, cfg2.fmt.indent_width, 8)
+	testing.expect_value(t, cfg2.fmt.quotes, Fmt_Quote_Style.Double)
+	testing.expect_value(t, cfg2.fmt.semicolons, Fmt_Semicolon_Style.Always)
+	testing.expect_value(t, cfg2.fmt.trailing_commas, Fmt_Trailing_Comma_Style.All)
+	testing.expect_value(t, cfg2.fmt.html_whitespace, Fmt_Html_Whitespace.Ignore)
+}
+
+@(test)
+test_fmt_missing_keys_and_type_mismatches :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Empty [fmt] must report all 7 required keys missing.
+	empty_fmt := VALID_WORKSPACE_ONLY + "\n[fmt]\n"
+	cfg_missing, st_missing := parse_and_validate_bytes("mimir.toml", transmute([]u8)empty_fmt, alloc)
+	defer config_destroy(&cfg_missing)
+	testing.expect_value(t, st_missing, Load_Status.Invalid)
+	testing.expect(t, !cfg_missing.valid)
+	testing.expect_value(t, cfg_missing.diags.error_count, u32(7))
+
+	expected_keys := [7]string{
+		"line_width",
+		"indent_style",
+		"indent_width",
+		"quotes",
+		"semicolons",
+		"trailing_commas",
+		"html_whitespace",
+	}
+	seen_missing := [7]bool{}
+	for d in cfg_missing.diags.items {
+		testing.expect_value(t, d.code, DIAG_X_CFG_MISSING_KEY)
+		for key, idx in expected_keys {
+			if d.expected == key {
+				seen_missing[idx] = true
+			}
+		}
+	}
+	for ok_key, idx in seen_missing {
+		testing.expectf(t, ok_key, "expected missing key diagnostic for fmt.%s", expected_keys[idx])
+	}
+
+	// 2. Non-table top-level [fmt] -> DIAG_X_CFG_TYPE_MISMATCH.
+	non_table := "fmt = true\n\n" + VALID_WORKSPACE_ONLY
+	cfg_nt, st_nt := parse_and_validate_bytes("mimir.toml", transmute([]u8)non_table, alloc)
+	defer config_destroy(&cfg_nt)
+	testing.expect_value(t, st_nt, Load_Status.Invalid)
+	testing.expect_value(t, cfg_nt.diags.error_count, u32(1))
+	if len(cfg_nt.diags.items) == 1 {
+		testing.expect_value(t, cfg_nt.diags.items[0].code, DIAG_X_CFG_TYPE_MISMATCH)
+	}
+
+	// 3. Wrong types on all 7 [fmt] keys -> 7 DIAG_X_CFG_TYPE_MISMATCH.
+	bad_types := VALID_WORKSPACE_ONLY + `
+[fmt]
+line_width = "100"
+indent_style = 2
+indent_width = true
+quotes = 1
+semicolons = false
+trailing_commas = []
+html_whitespace = 0
+`
+	cfg_bt, st_bt := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_types, alloc)
+	defer config_destroy(&cfg_bt)
+	testing.expect_value(t, st_bt, Load_Status.Invalid)
+	testing.expect_value(t, cfg_bt.diags.error_count, u32(7))
+	for d in cfg_bt.diags.items {
+		testing.expect_value(t, d.code, DIAG_X_CFG_TYPE_MISMATCH)
+	}
+}
+
+@(test)
+test_fmt_bounds_unknown_keys_and_enum_levenshtein :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Out-of-range numeric bounds (below min & above max).
+	low_src := VALID_WORKSPACE_ONLY + `
+[fmt]
+line_width = 39
+indent_style = "space"
+indent_width = 0
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+`
+	cfg_low, st_low := parse_and_validate_bytes("mimir.toml", transmute([]u8)low_src, alloc)
+	defer config_destroy(&cfg_low)
+	testing.expect_value(t, st_low, Load_Status.Invalid)
+	testing.expect_value(t, cfg_low.diags.error_count, u32(2))
+	for d in cfg_low.diags.items {
+		testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+	}
+
+	hi_src := VALID_WORKSPACE_ONLY + `
+[fmt]
+line_width = 201
+indent_style = "space"
+indent_width = 9
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+`
+	cfg_hi, st_hi := parse_and_validate_bytes("mimir.toml", transmute([]u8)hi_src, alloc)
+	defer config_destroy(&cfg_hi)
+	testing.expect_value(t, st_hi, Load_Status.Invalid)
+	testing.expect_value(t, cfg_hi.diags.error_count, u32(2))
+	for d in cfg_hi.diags.items {
+		testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+	}
+
+	// 2. Unknown section typo [fnt], unknown [fmt] key typo + unrelated key, and invalid enums with/without Levenshtein fixes.
+	typo_src := VALID_WORKSPACE_ONLY + `
+[fnt]
+line_width = 80
+
+[fmt]
+line_width = 100
+line_widht = 80
+completely_unknown_key = 1
+indent_style = "spce"
+indent_width = 2
+quotes = "singel"
+semicolons = "alwayz"
+trailing_commas = "non"
+html_whitespace = "stric"
+`
+	cfg_typo, st_typo := parse_and_validate_bytes("mimir.toml", transmute([]u8)typo_src, alloc)
+	defer config_destroy(&cfg_typo)
+	testing.expect_value(t, st_typo, Load_Status.Invalid)
+	// 1 unknown section + 2 unknown keys + 5 invalid enums = 8 errors
+	testing.expect_value(t, cfg_typo.diags.error_count, u32(8))
+
+	saw_section := false
+	saw_key_fix := false
+	saw_key_nofix := false
+	saw_space_fix := false
+	saw_single_fix := false
+	saw_always_fix := false
+	saw_none_fix := false
+	saw_strict_fix := false
+
+	for &d in cfg_typo.diags.items {
+		sliced, slice_ok := source.slice(&cfg_typo.sf, d.span)
+		testing.expect(t, slice_ok)
+
+		switch d.found {
+		case "fnt":
+			saw_section = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_SECTION)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "fmt")
+
+		case "line_widht":
+			saw_key_fix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_KEY)
+			testing.expect_value(t, sliced, "line_widht")
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "line_width")
+
+		case "completely_unknown_key":
+			saw_key_nofix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_KEY)
+			testing.expect_value(t, diag.diag_fix_count(&d), 0)
+
+		case "spce":
+			saw_space_fix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, d.expected, `"space"|"tab"`)
+			testing.expect_value(t, sliced, `"spce"`)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			edits := diag.diag_fix_edits(&d)
+			testing.expect_value(t, edits[0].span, d.span)
+			testing.expect_value(t, edits[0].replacement, `"space"`)
+
+		case "singel":
+			saw_single_fix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, d.expected, `"double"|"single"`)
+			testing.expect_value(t, sliced, `"singel"`)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, `"single"`)
+
+		case "alwayz":
+			saw_always_fix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, d.expected, `"always"|"as_needed"`)
+			testing.expect_value(t, sliced, `"alwayz"`)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, `"always"`)
+
+		case "non":
+			saw_none_fix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, d.expected, `"all"|"none"`)
+			testing.expect_value(t, sliced, `"non"`)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, `"none"`)
+
+		case "stric":
+			saw_strict_fix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, d.expected, `"css"|"strict"|"ignore"`)
+			testing.expect_value(t, sliced, `"stric"`)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, `"strict"`)
+		}
+	}
+
+	testing.expect(t, saw_section)
+	testing.expect(t, saw_key_fix)
+	testing.expect(t, saw_key_nofix)
+	testing.expect(t, saw_space_fix)
+	testing.expect(t, saw_single_fix)
+	testing.expect(t, saw_always_fix)
+	testing.expect(t, saw_none_fix)
+	testing.expect(t, saw_strict_fix)
+
+	// 3. Invalid enum far from valid values -> no Fix_Edit emitted.
+	far_src := VALID_WORKSPACE_ONLY + `
+[fmt]
+line_width = 100
+indent_style = "completely_unrelated"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+`
+	cfg_far, st_far := parse_and_validate_bytes("mimir.toml", transmute([]u8)far_src, alloc)
+	defer config_destroy(&cfg_far)
+	testing.expect_value(t, st_far, Load_Status.Invalid)
+	testing.expect_value(t, cfg_far.diags.error_count, u32(1))
+	if len(cfg_far.diags.items) == 1 {
+		d := &cfg_far.diags.items[0]
+		testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+		testing.expect_value(t, d.expected, `"space"|"tab"`)
+		testing.expect_value(t, d.found, "completely_unrelated")
+		testing.expect_value(t, diag.diag_fix_count(d), 0)
+	}
+}
+
+@(test)
+test_overrides_fmt_validation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Valid partial [overrides.fmt] rules (including combined with [overrides.check]).
+	valid_src := VALID_WORKSPACE_ONLY + `
+[[overrides]]
+files = ["src/**/*.svelte"]
+[overrides.check]
+svelte = true
+[overrides.fmt]
+line_width = 120
+indent_style = "tab"
+quotes = "single"
+
+[[overrides]]
+files = ["src/generated/**"]
+[overrides.fmt]
+indent_width = 4
+semicolons = "as_needed"
+trailing_commas = "none"
+html_whitespace = "ignore"
+`
+	cfg_ok, st_ok := parse_and_validate_bytes("mimir.toml", transmute([]u8)valid_src, alloc)
+	defer config_destroy(&cfg_ok)
+	testing.expect_value(t, st_ok, Load_Status.Ok)
+	testing.expect(t, cfg_ok.valid)
+	testing.expect_value(t, len(cfg_ok.overrides), 2)
+	if len(cfg_ok.overrides) == 2 {
+		r0 := cfg_ok.overrides[0]
+		testing.expect(t, r0.has_check)
+		testing.expect(t, r0.has_fmt)
+		testing.expect(t, r0.fmt.has_line_width)
+		testing.expect_value(t, r0.fmt.line_width, 120)
+		testing.expect(t, r0.fmt.has_indent_style)
+		testing.expect_value(t, r0.fmt.indent_style, Fmt_Indent_Style.Tab)
+		testing.expect(t, !r0.fmt.has_indent_width)
+		testing.expect(t, r0.fmt.has_quotes)
+		testing.expect_value(t, r0.fmt.quotes, Fmt_Quote_Style.Single)
+		testing.expect(t, !r0.fmt.has_semicolons)
+		testing.expect(t, !r0.fmt.has_trailing_commas)
+		testing.expect(t, !r0.fmt.has_html_whitespace)
+
+		r1 := cfg_ok.overrides[1]
+		testing.expect(t, !r1.has_check)
+		testing.expect(t, r1.has_fmt)
+		testing.expect(t, !r1.fmt.has_line_width)
+		testing.expect(t, !r1.fmt.has_indent_style)
+		testing.expect(t, r1.fmt.has_indent_width)
+		testing.expect_value(t, r1.fmt.indent_width, 4)
+		testing.expect(t, !r1.fmt.has_quotes)
+		testing.expect(t, r1.fmt.has_semicolons)
+		testing.expect_value(t, r1.fmt.semicolons, Fmt_Semicolon_Style.As_Needed)
+		testing.expect(t, r1.fmt.has_trailing_commas)
+		testing.expect_value(t, r1.fmt.trailing_commas, Fmt_Trailing_Comma_Style.None)
+		testing.expect(t, r1.fmt.has_html_whitespace)
+		testing.expect_value(t, r1.fmt.html_whitespace, Fmt_Html_Whitespace.Ignore)
+	}
+
+	// 2. Invalid [overrides.fmt]: non-table, unknown override key typo, bad range, invalid enum with fix.
+	invalid_src := VALID_WORKSPACE_ONLY + `
+[[overrides]]
+files = ["src/a/**"]
+fmt = "nope"
+
+[[overrides]]
+files = ["src/b/**"]
+fnt = {}
+[overrides.fmt]
+quots = "single"
+line_width = 300
+indent_width = 0
+html_whitespace = "ignroe"
+`
+	cfg_bad, st_bad := parse_and_validate_bytes("mimir.toml", transmute([]u8)invalid_src, alloc)
+	defer config_destroy(&cfg_bad)
+	testing.expect_value(t, st_bad, Load_Status.Invalid)
+	testing.expect_value(t, cfg_bad.diags.error_count, u32(6))
+
+	saw_non_table := false
+	saw_fnt_fix := false
+	saw_quots_fix := false
+	saw_lw_oob := false
+	saw_iw_oob := false
+	saw_ignore_fix := false
+
+	for &d in cfg_bad.diags.items {
+		if d.code == DIAG_X_CFG_TYPE_MISMATCH && d.found == "string" {
+			saw_non_table = true
+		} else if d.code == DIAG_X_CFG_UNKNOWN_KEY && d.found == "fnt" {
+			saw_fnt_fix = true
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "fmt")
+		} else if d.code == DIAG_X_CFG_UNKNOWN_KEY && d.found == "quots" {
+			saw_quots_fix = true
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "quotes")
+		} else if d.code == DIAG_X_CFG_VALUE_OUT_OF_RANGE && d.found == "300" {
+			saw_lw_oob = true
+		} else if d.code == DIAG_X_CFG_VALUE_OUT_OF_RANGE && d.found == "0" {
+			saw_iw_oob = true
+		} else if d.code == DIAG_X_CFG_VALUE_OUT_OF_RANGE && d.found == "ignroe" {
+			saw_ignore_fix = true
+			testing.expect_value(t, d.expected, `"css"|"strict"|"ignore"`)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, `"ignore"`)
+		}
+	}
+
+	testing.expect(t, saw_non_table)
+	testing.expect(t, saw_fnt_fix)
+	testing.expect(t, saw_quots_fix)
+	testing.expect(t, saw_lw_oob)
+	testing.expect(t, saw_iw_oob)
+	testing.expect(t, saw_ignore_fix)
 }
