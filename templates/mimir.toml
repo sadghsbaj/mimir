@@ -1,0 +1,13 @@
+[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", "dist/**", "build/**"]
+respect_gitignore = true
+threads = 0
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = true
+astro = true
+jsx = true
+skip_lib_check = true
+warnings_as_errors = false

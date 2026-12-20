@@ -1,0 +1,994 @@
+#+vet explicit-allocators
+package mimir_config
+
+import "core:mem"
+import "core:strconv"
+import "mimir:arena"
+import "mimir:diag"
+import "mimir:source"
+import sp "mimir:span"
+import toml "../toml"
+
+@(private = "file")
+MAX_GLOB_BRACE_DEPTH :: 4
+
+@(private = "file")
+MAX_SUGGESTION_DIST :: 2
+
+@(private = "file")
+MAX_SUGGESTION_KEY_LEN :: 64
+
+@(private = "file")
+@(rodata)
+TOP_LEVEL_KEYS := [3]string{"workspace", "check", "overrides"}
+
+@(private = "file")
+@(rodata)
+WORKSPACE_KEYS := [4]string{"include", "ignore", "respect_gitignore", "threads"}
+
+@(private = "file")
+@(rodata)
+CHECK_KEYS := [7]string{
+	"tsconfig",
+	"lib_dir",
+	"svelte",
+	"astro",
+	"jsx",
+	"skip_lib_check",
+	"warnings_as_errors",
+}
+
+@(private = "file")
+@(rodata)
+CHECK_OVERRIDE_KEYS := [5]string{
+	"svelte",
+	"astro",
+	"jsx",
+	"skip_lib_check",
+	"warnings_as_errors",
+}
+
+@(private = "file")
+@(rodata)
+OVERRIDE_ENTRY_KEYS := [2]string{"files", "check"}
+
+// Parse and strictly validate raw mimir.toml bytes.
+// Owns a copy of path and raw inside cfg.arena; caller must destroy cfg via config_destroy.
+@(require_results)
+parse_and_validate_bytes :: proc(
+	path: string,
+	raw: []u8,
+	allocator: mem.Allocator = context.allocator,
+) -> (
+	Config,
+	Load_Status,
+) {
+	cfg: Config
+	cfg.allocator = allocator
+
+	if bag_err := diag.bag_init(&cfg.diags, {}, allocator); bag_err != .None {
+		return cfg, .IO_Error
+	}
+
+	if len(raw) > MAX_CONFIG_FILE_BYTES {
+		_emit_error(
+			&cfg,
+			DIAG_X_CFG_TOO_LARGE,
+			sp.SPAN_EMPTY,
+			"config.too_large",
+			"<= 1048576 bytes",
+			"file too large",
+			"mimir.toml exceeds 1 MiB size limit",
+			{.Fatal},
+		)
+		return cfg, .Too_Large
+	}
+
+	arena_opts := arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 256 * mem.Kilobyte,
+		commit_size  = 64 * mem.Kilobyte,
+	}
+	if a_err := arena.init(&cfg.arena, arena_opts); a_err != nil {
+		_emit_error(
+			&cfg,
+			diag.DIAG_X_ENGINE_OOM,
+			sp.SPAN_EMPTY,
+			"config.oom",
+			"",
+			"",
+			"failed to allocate config arena",
+			{.Fatal},
+		)
+		return cfg, .IO_Error
+	}
+
+	cloned_path, path_err := arena.alloc_string(&cfg.arena, path)
+	if path_err != nil {
+		_emit_oom(&cfg)
+		return cfg, .IO_Error
+	}
+	cloned_text, text_err := arena.alloc_string(&cfg.arena, string(raw))
+	if text_err != nil {
+		_emit_oom(&cfg)
+		return cfg, .IO_Error
+	}
+
+	cfg.config_path = cloned_path
+	sf, sf_err := source.from_string(CONFIG_SOURCE_ID, cloned_path, cloned_text, {})
+	if sf_err != nil {
+		_emit_error(
+			&cfg,
+			DIAG_X_CFG_TOO_LARGE,
+			sp.SPAN_EMPTY,
+			"config.too_large",
+			"<= 1048576 bytes",
+			"file too large",
+			"source text exceeds span limits",
+			{.Fatal},
+		)
+		return cfg, .Too_Large
+	}
+	cfg.sf = sf
+
+	parse_res := toml.parse(&cfg.arena, &cfg.sf, &cfg.diags)
+	if parse_res.oom_hit {
+		cfg.valid = false
+		return cfg, .IO_Error
+	}
+	if parse_res.has_errors || parse_res.doc == nil || parse_res.doc.root == nil {
+		cfg.valid = false
+		return cfg, .Invalid
+	}
+
+	_validate_root(&cfg, parse_res.doc.root)
+
+	cfg.valid = cfg.diags.error_count == 0
+	if cfg.valid {
+		return cfg, .Ok
+	}
+	return cfg, .Invalid
+}
+
+// --- Root & Section Validators ---
+
+@(private = "file")
+_validate_root :: proc(cfg: ^Config, root: ^toml.Table) {
+	saw_workspace := false
+
+	for &entry in root.entries {
+		switch entry.key {
+		case "workspace":
+			saw_workspace = true
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [workspace]",
+					_toml_kind_name(entry.value.kind),
+					"[workspace] must be a TOML table",
+				)
+				continue
+			}
+			cfg.has_workspace = true
+			_validate_workspace(cfg, entry.value.table)
+
+		case "check":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [check]",
+					_toml_kind_name(entry.value.kind),
+					"[check] must be a TOML table",
+				)
+				continue
+			}
+			cfg.has_check = true
+			_validate_check(cfg, entry.value.table)
+
+		case "overrides":
+			if entry.value.kind != .Array {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"array of tables [[overrides]]",
+					_toml_kind_name(entry.value.kind),
+					"overrides must be an array of tables ([[overrides]])",
+				)
+				continue
+			}
+			_validate_overrides(cfg, &entry)
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_SECTION,
+				entry.key_span,
+				"config.unknown_section",
+				"workspace | check | overrides",
+				entry.key,
+				TOP_LEVEL_KEYS[:],
+			)
+		}
+	}
+
+	if !saw_workspace {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_MISSING_SECTION,
+			sp.SPAN_EMPTY,
+			"config.missing_section",
+			"[workspace]",
+			"missing",
+			"add required [workspace] section to mimir.toml",
+		)
+	}
+}
+
+@(private = "file")
+_validate_workspace :: proc(cfg: ^Config, tbl: ^toml.Table) {
+	seen_include := false
+	seen_ignore := false
+	seen_respect_gitignore := false
+	seen_threads := false
+
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "include":
+			seen_include = true
+			if globs, ok := _validate_glob_array(cfg, &entry.value, non_empty = false); ok {
+				cfg.workspace.include = globs
+			}
+
+		case "ignore":
+			seen_ignore = true
+			if globs, ok := _validate_glob_array(cfg, &entry.value, non_empty = false); ok {
+				cfg.workspace.ignore = globs
+			}
+
+		case "respect_gitignore":
+			seen_respect_gitignore = true
+			if entry.value.kind != .Bool {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"bool",
+					_toml_kind_name(entry.value.kind),
+					"workspace.respect_gitignore must be a boolean",
+				)
+			} else {
+				cfg.workspace.respect_gitignore = entry.value.bool_val
+			}
+
+		case "threads":
+			seen_threads = true
+			if entry.value.kind != .Integer {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"int[0..256]",
+					_toml_kind_name(entry.value.kind),
+					"workspace.threads must be an integer in 0..=256",
+				)
+			} else {
+				v := entry.value.int_val
+				if v < 0 || v > MAX_THREADS {
+					found_s := _format_i64_arena(cfg, v)
+					_emit_error(
+						cfg,
+						DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+						entry.value.span,
+						"config.value_out_of_range",
+						"0..=256",
+						found_s,
+						"workspace.threads must be between 0 (auto) and 256",
+					)
+				} else {
+					cfg.workspace.threads = int(v)
+				}
+			}
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"include | ignore | respect_gitignore | threads",
+				entry.key,
+				WORKSPACE_KEYS[:],
+			)
+		}
+	}
+
+	section_span := _table_anchor_span(tbl)
+	if !seen_include {
+		_emit_missing_key(cfg, section_span, "include", "workspace")
+	}
+	if !seen_ignore {
+		_emit_missing_key(cfg, section_span, "ignore", "workspace")
+	}
+	if !seen_respect_gitignore {
+		_emit_missing_key(cfg, section_span, "respect_gitignore", "workspace")
+	}
+	if !seen_threads {
+		_emit_missing_key(cfg, section_span, "threads", "workspace")
+	}
+}
+
+@(private = "file")
+_validate_check :: proc(cfg: ^Config, tbl: ^toml.Table) {
+	seen_tsconfig := false
+	seen_svelte := false
+	seen_astro := false
+	seen_jsx := false
+	seen_skip_lib_check := false
+	seen_warnings_as_errors := false
+
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "tsconfig":
+			seen_tsconfig = true
+			if entry.value.kind != .String {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"string",
+					_toml_kind_name(entry.value.kind),
+					"check.tsconfig must be a string",
+				)
+			} else {
+				cfg.check.tsconfig = entry.value.str_val
+			}
+
+		case "lib_dir":
+			if entry.value.kind != .String {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"string",
+					_toml_kind_name(entry.value.kind),
+					"check.lib_dir must be a string",
+				)
+			} else {
+				cfg.check.lib_dir = entry.value.str_val
+			}
+
+		case "svelte":
+			seen_svelte = true
+			if v, ok := _expect_bool(cfg, &entry.value, "check.svelte"); ok {
+				cfg.check.svelte = v
+			}
+
+		case "astro":
+			seen_astro = true
+			if v, ok := _expect_bool(cfg, &entry.value, "check.astro"); ok {
+				cfg.check.astro = v
+			}
+
+		case "jsx":
+			seen_jsx = true
+			if v, ok := _expect_bool(cfg, &entry.value, "check.jsx"); ok {
+				cfg.check.jsx = v
+			}
+
+		case "skip_lib_check":
+			seen_skip_lib_check = true
+			if v, ok := _expect_bool(cfg, &entry.value, "check.skip_lib_check"); ok {
+				cfg.check.skip_lib_check = v
+			}
+
+		case "warnings_as_errors":
+			seen_warnings_as_errors = true
+			if v, ok := _expect_bool(cfg, &entry.value, "check.warnings_as_errors"); ok {
+				cfg.check.warnings_as_errors = v
+			}
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"tsconfig | lib_dir | svelte | astro | jsx | skip_lib_check | warnings_as_errors",
+				entry.key,
+				CHECK_KEYS[:],
+			)
+		}
+	}
+
+	section_span := _table_anchor_span(tbl)
+	if !seen_tsconfig {
+		_emit_missing_key(cfg, section_span, "tsconfig", "check")
+	}
+	if !seen_svelte {
+		_emit_missing_key(cfg, section_span, "svelte", "check")
+	}
+	if !seen_astro {
+		_emit_missing_key(cfg, section_span, "astro", "check")
+	}
+	if !seen_jsx {
+		_emit_missing_key(cfg, section_span, "jsx", "check")
+	}
+	if !seen_skip_lib_check {
+		_emit_missing_key(cfg, section_span, "skip_lib_check", "check")
+	}
+	if !seen_warnings_as_errors {
+		_emit_missing_key(cfg, section_span, "warnings_as_errors", "check")
+	}
+}
+
+@(private = "file")
+_validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
+	items := root_entry.value.array
+	if len(items) == 0 {
+		return
+	}
+
+	rules, alloc_err := arena.alloc_slice(&cfg.arena, Override_Rule, len(items))
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return
+	}
+
+	for &elem, i in items {
+		if elem.kind != .Table || elem.table == nil {
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_INVALID_OVERRIDE,
+				elem.span,
+				"config.invalid_override",
+				"table",
+				_toml_kind_name(elem.kind),
+				"each [[overrides]] element must be a table",
+			)
+			continue
+		}
+
+		tbl := elem.table
+		rule := &rules[i]
+		seen_files := false
+
+		for &sub in tbl.entries {
+			switch sub.key {
+			case "files":
+				seen_files = true
+				if globs, ok := _validate_glob_array(cfg, &sub.value, non_empty = true); ok {
+					rule.files = globs
+				}
+
+			case "check":
+				if sub.value.kind != .Table || sub.value.table == nil {
+					_emit_error(
+						cfg,
+						DIAG_X_CFG_TYPE_MISMATCH,
+						sub.value.span,
+						"config.type_mismatch",
+						"table",
+						_toml_kind_name(sub.value.kind),
+						"overrides.check must be a table",
+					)
+					continue
+				}
+				rule.has_check = true
+				_validate_check_override(cfg, sub.value.table, &rule.check)
+
+			case:
+				_emit_unknown_key(
+					cfg,
+					DIAG_X_CFG_UNKNOWN_KEY,
+					sub.key_span,
+					"config.unknown_key",
+					"files | check",
+					sub.key,
+					OVERRIDE_ENTRY_KEYS[:],
+				)
+			}
+		}
+
+		if !seen_files {
+			_emit_missing_key(cfg, _table_anchor_span(tbl), "files", "overrides")
+		}
+	}
+
+	cfg.overrides = rules
+}
+
+@(private = "file")
+_validate_check_override :: proc(cfg: ^Config, tbl: ^toml.Table, dst: ^Check_Override) {
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "svelte":
+			if v, ok := _expect_bool(cfg, &entry.value, "overrides.check.svelte"); ok {
+				dst.has_svelte = true
+				dst.svelte = v
+			}
+
+		case "astro":
+			if v, ok := _expect_bool(cfg, &entry.value, "overrides.check.astro"); ok {
+				dst.has_astro = true
+				dst.astro = v
+			}
+
+		case "jsx":
+			if v, ok := _expect_bool(cfg, &entry.value, "overrides.check.jsx"); ok {
+				dst.has_jsx = true
+				dst.jsx = v
+			}
+
+		case "skip_lib_check":
+			if v, ok := _expect_bool(cfg, &entry.value, "overrides.check.skip_lib_check"); ok {
+				dst.has_skip_lib_check = true
+				dst.skip_lib_check = v
+			}
+
+		case "warnings_as_errors":
+			if v, ok := _expect_bool(cfg, &entry.value, "overrides.check.warnings_as_errors"); ok {
+				dst.has_warnings_as_errors = true
+				dst.warnings_as_errors = v
+			}
+
+		case "tsconfig", "lib_dir":
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_INVALID_OVERRIDE,
+				entry.key_span,
+				"config.invalid_override",
+				"svelte | astro | jsx | skip_lib_check | warnings_as_errors",
+				entry.key,
+				"key is project-wide and cannot be overridden per file",
+			)
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"svelte | astro | jsx | skip_lib_check | warnings_as_errors",
+				entry.key,
+				CHECK_OVERRIDE_KEYS[:],
+			)
+		}
+	}
+}
+
+// --- Value & Glob Helpers ---
+
+@(private = "file", require_results)
+_expect_bool :: proc(cfg: ^Config, val: ^toml.Value, field_label: string) -> (bool, bool) {
+	if val.kind != .Bool {
+		hint, _ := arena.alloc_concat(&cfg.arena, field_label, " must be a boolean")
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"bool",
+			_toml_kind_name(val.kind),
+			hint,
+		)
+		return false, false
+	}
+	return val.bool_val, true
+}
+
+@(private = "file", require_results)
+_validate_glob_array :: proc(
+	cfg: ^Config,
+	val: ^toml.Value,
+	non_empty: bool,
+) -> (
+	[]string,
+	bool,
+) {
+	if val.kind != .Array {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"glob[]",
+			_toml_kind_name(val.kind),
+			"expected array of glob strings",
+		)
+		return nil, false
+	}
+
+	if non_empty && len(val.array) == 0 {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_INVALID_OVERRIDE,
+			val.span,
+			"config.invalid_override",
+			"non-empty glob[]",
+			"[]",
+			"override rule requires at least one file glob",
+		)
+		return nil, false
+	}
+
+	if len(val.array) == 0 {
+		return nil, true
+	}
+
+	out, alloc_err := arena.alloc_slice(&cfg.arena, string, len(val.array))
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return nil, false
+	}
+
+	all_ok := true
+	for &elem, i in val.array {
+		if elem.kind != .String {
+			all_ok = false
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_TYPE_MISMATCH,
+				elem.span,
+				"config.type_mismatch",
+				"string (glob)",
+				_toml_kind_name(elem.kind),
+				"glob array elements must be strings",
+			)
+			continue
+		}
+		if glob_ok, reason := _validate_glob_syntax(elem.str_val); !glob_ok {
+			all_ok = false
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_INVALID_GLOB,
+				elem.span,
+				"config.invalid_glob",
+				"valid glob pattern",
+				elem.str_val,
+				reason,
+			)
+			continue
+		}
+		out[i] = elem.str_val
+	}
+
+	return out, all_ok
+}
+
+// Self-contained lightweight glob syntax validator (keeps packages/config decoupled from packages/workspace).
+// Checks: non-empty, no NUL bytes, no dangling escape, balanced [...], valid char ranges (a-z, not z-a),
+// balanced {...} with max brace nesting depth 4.
+@(private, require_results)
+_validate_glob_syntax :: proc "contextless" (pattern: string) -> (ok: bool, reason: string) {
+	n := len(pattern)
+	if n == 0 {
+		return false, "empty glob pattern"
+	}
+
+	brace_depth := 0
+	in_class := false
+	class_count := 0
+	has_prev := false
+	expect_range_end := false
+	prev_char: u8 = 0
+
+	i := 0
+	for i < n {
+		c := pattern[i]
+		if c == 0 {
+			return false, "NUL byte in glob pattern"
+		}
+
+		if in_class {
+			if c == ']' && class_count == 0 {
+				return false, "empty character class '[]'"
+			}
+			if c == ']' {
+				in_class = false
+				class_count = 0
+				has_prev = false
+				expect_range_end = false
+				i += 1
+				continue
+			}
+			if class_count == 0 && !has_prev && (c == '!' || c == '^') {
+				// Leading negation inside character class does not count as a member char.
+				i += 1
+				continue
+			}
+
+			ch := c
+			is_escaped := false
+			if c == '\\' {
+				if i + 1 >= n {
+					return false, "dangling escape '\\'"
+				}
+				i += 1
+				ch = pattern[i]
+				if ch == 0 {
+					return false, "NUL byte in glob pattern"
+				}
+				is_escaped = true
+			}
+
+			if !is_escaped && ch == '-' && has_prev && !expect_range_end {
+				expect_range_end = true
+				i += 1
+				continue
+			}
+
+			if expect_range_end {
+				if prev_char > ch {
+					return false, "invalid character range in '[...]'"
+				}
+				expect_range_end = false
+				has_prev = false
+				class_count += 1
+				i += 1
+				continue
+			}
+
+			prev_char = ch
+			has_prev = true
+			class_count += 1
+			i += 1
+			continue
+		}
+
+		switch c {
+		case '\\':
+			if i + 1 >= n {
+				return false, "dangling escape '\\'"
+			}
+			i += 1
+			if pattern[i] == 0 {
+				return false, "NUL byte in glob pattern"
+			}
+		case '[':
+			in_class = true
+			class_count = 0
+			has_prev = false
+			expect_range_end = false
+		case ']':
+			return false, "unmatched ']'"
+		case '{':
+			brace_depth += 1
+			if brace_depth > MAX_GLOB_BRACE_DEPTH {
+				return false, "brace nesting exceeds max depth 4"
+			}
+		case '}':
+			if brace_depth == 0 {
+				return false, "unmatched '}'"
+			}
+			brace_depth -= 1
+		}
+		i += 1
+	}
+
+	if in_class {
+		return false, "unclosed character class '['"
+	}
+	if brace_depth != 0 {
+		return false, "unclosed brace '{'"
+	}
+	return true, ""
+}
+
+// --- Bounded Levenshtein Key Suggestion (0-alloc stack DP) ---
+
+@(private = "file", require_results)
+_ascii_lower :: #force_inline proc "contextless" (b: u8) -> u8 {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+@(private = "file", require_results)
+_levenshtein :: proc "contextless" (a, b: string, case_insensitive: bool) -> int {
+	na := len(a)
+	nb := len(b)
+	if na > MAX_SUGGESTION_KEY_LEN || nb > MAX_SUGGESTION_KEY_LEN {
+		return MAX_SUGGESTION_DIST + 1
+	}
+
+	prev: [MAX_SUGGESTION_KEY_LEN + 1]u8 = ---
+	curr: [MAX_SUGGESTION_KEY_LEN + 1]u8 = ---
+
+	for j in 0 ..= nb {
+		prev[j] = u8(j)
+	}
+
+	for i in 1 ..= na {
+		curr[0] = u8(i)
+		ca := _ascii_lower(a[i - 1]) if case_insensitive else a[i - 1]
+		for j in 1 ..= nb {
+			cb := _ascii_lower(b[j - 1]) if case_insensitive else b[j - 1]
+			cost: u8 = 0 if ca == cb else 1
+			del_cost := prev[j] + 1
+			ins_cost := curr[j - 1] + 1
+			sub_cost := prev[j - 1] + cost
+			m := del_cost
+			if ins_cost < m {
+				m = ins_cost
+			}
+			if sub_cost < m {
+				m = sub_cost
+			}
+			curr[j] = m
+		}
+		for j in 0 ..= nb {
+			prev[j] = curr[j]
+		}
+	}
+
+	return int(prev[nb])
+}
+
+// Find closest valid key within Levenshtein distance <= 2 (case-insensitive primary, exact-case tiebreak).
+@(private, require_results)
+_closest_key :: proc "contextless" (needle: string, candidates: []string) -> (best: string, ok: bool) {
+	if len(needle) == 0 || len(needle) > MAX_SUGGESTION_KEY_LEN {
+		return "", false
+	}
+
+	best_ci := MAX_SUGGESTION_DIST + 1
+	best_cs := MAX_SUGGESTION_KEY_LEN + 1
+
+	for cand in candidates {
+		if len(cand) == 0 || len(cand) > MAX_SUGGESTION_KEY_LEN {
+			continue
+		}
+		diff := len(needle) - len(cand)
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > MAX_SUGGESTION_DIST {
+			continue
+		}
+
+		ci := _levenshtein(needle, cand, case_insensitive = true)
+		if ci > MAX_SUGGESTION_DIST {
+			continue
+		}
+		cs := _levenshtein(needle, cand, case_insensitive = false)
+		if ci < best_ci || (ci == best_ci && cs < best_cs) {
+			best_ci = ci
+			best_cs = cs
+			best = cand
+			ok = true
+		}
+	}
+	return best, ok
+}
+
+// --- Diagnostic Emission Helpers ---
+
+@(private = "file", require_results)
+_table_anchor_span :: #force_inline proc "contextless" (tbl: ^toml.Table) -> sp.Span {
+	if !sp.is_none(tbl.header_span) {
+		return tbl.header_span
+	}
+	return tbl.span
+}
+
+@(private = "file", require_results)
+_toml_kind_name :: proc "contextless" (kind: toml.Value_Kind) -> string {
+	switch kind {
+	case .String:
+		return "string"
+	case .Integer:
+		return "int"
+	case .Float:
+		return "float"
+	case .Bool:
+		return "bool"
+	case .Offset_Date_Time, .Local_Date_Time, .Local_Date, .Local_Time:
+		return "datetime"
+	case .Array:
+		return "array"
+	case .Table:
+		return "table"
+	}
+	return "unknown"
+}
+
+@(private = "file", require_results)
+_format_i64_arena :: proc(cfg: ^Config, v: i64) -> string {
+	buf: [24]u8 = ---
+	s := strconv.write_int(buf[:], v, 10)
+	cloned, err := arena.alloc_string(&cfg.arena, s)
+	if err != nil {
+		return ""
+	}
+	return cloned
+}
+
+@(private = "file")
+_emit_error :: proc(
+	cfg: ^Config,
+	code: diag.Diag_Code,
+	span: sp.Span,
+	tag: string,
+	expected: string,
+	found: string,
+	hint: string,
+	flags: diag.Diag_Flags = {},
+) {
+	diag.bag_push(&cfg.diags, diag.Diagnostic{
+		span      = span,
+		source_id = CONFIG_SOURCE_ID,
+		code      = code,
+		severity  = .Error,
+		flags     = flags,
+		tag       = tag,
+		expected  = expected,
+		found     = found,
+		hint      = hint,
+	})
+}
+
+@(private = "file")
+_emit_missing_key :: proc(cfg: ^Config, span: sp.Span, key: string, section: string) {
+	found, _ := arena.alloc_concat(&cfg.arena, "missing in [", section, "]")
+	hint, _ := arena.alloc_concat(&cfg.arena, "add required key '", key, "' to [", section, "]")
+	_emit_error(cfg, DIAG_X_CFG_MISSING_KEY, span, "config.missing_key", key, found, hint)
+}
+
+@(private = "file")
+_emit_unknown_key :: proc(
+	cfg: ^Config,
+	code: diag.Diag_Code,
+	key_span: sp.Span,
+	tag: string,
+	expected: string,
+	found: string,
+	candidates: []string,
+) {
+	d := diag.Diagnostic{
+		span      = key_span,
+		source_id = CONFIG_SOURCE_ID,
+		code      = code,
+		severity  = .Error,
+		tag       = tag,
+		expected  = expected,
+		found     = found,
+	}
+
+	if suggestion, ok := _closest_key(found, candidates); ok {
+		hint, _ := arena.alloc_concat(&cfg.arena, "Did you mean \"", suggestion, "\"?")
+		d.hint = hint
+		diag.diag_set_fix(&d, diag.Fix_Edit{
+			span        = key_span,
+			replacement = suggestion,
+		}, .Suggestion)
+	}
+
+	diag.bag_push(&cfg.diags, d)
+}
+
+@(private = "file")
+_emit_oom :: proc(cfg: ^Config) {
+	_emit_error(
+		cfg,
+		diag.DIAG_X_ENGINE_OOM,
+		sp.SPAN_EMPTY,
+		"config.oom",
+		"",
+		"",
+		"out of memory while parsing mimir.toml",
+		{.Fatal},
+	)
+}
