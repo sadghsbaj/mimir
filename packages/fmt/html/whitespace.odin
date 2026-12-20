@@ -1,0 +1,621 @@
+#+vet explicit-allocators
+package fmt_html
+
+import "mimir:arena"
+import ir "mimir_fmt:ir"
+
+// CSS/HTML display classification for whitespace sensitivity and layout decisions.
+// Shared across HTML5, Svelte 5, and Astro formatters.
+Tag_Display :: enum u8 {
+	Block        = 0,
+	Inline       = 1,
+	Preformatted = 2,
+	Raw_Embedded = 3,
+	Void_Inline  = 4,
+	Void_Block   = 5,
+	Inline_Block = 6,
+}
+
+// Fast ASCII case-insensitive lookup classifying standard HTML5 tags.
+// Unknown / custom elements default to `.Inline` (safe in `.Css` mode — never breaks inline web components).
+@(require_results)
+classify_html_tag :: proc "contextless" (tag_name: string) -> Tag_Display #no_bounds_check {
+	n := len(tag_name)
+	if n == 0 || n > 10 {
+		return .Inline
+	}
+
+	buf: [10]u8 = ---
+	for i in 0 ..< n {
+		b := tag_name[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		buf[i] = b
+	}
+	lower := string(buf[:n])
+
+	switch n {
+	case 1:
+		switch lower[0] {
+		case 'p':
+			return .Block
+		case 'a', 'b', 'i', 'q', 's', 'u':
+			return .Inline
+		}
+	case 2:
+		switch lower[0] {
+		case 'b':
+			if lower[1] == 'r' {
+				return .Void_Inline
+			}
+		case 'h':
+			switch lower[1] {
+			case 'r':
+				return .Void_Block
+			case '1', '2', '3', '4', '5', '6':
+				return .Block
+			}
+		case 'd':
+			switch lower[1] {
+			case 'l', 't', 'd':
+				return .Block
+			}
+		case 'l':
+			if lower[1] == 'i' {
+				return .Block
+			}
+		case 'o':
+			if lower[1] == 'l' {
+				return .Block
+			}
+		case 't':
+			switch lower[1] {
+			case 'r', 'h', 'd':
+				return .Block
+			}
+		case 'u':
+			if lower[1] == 'l' {
+				return .Block
+			}
+		case 'e':
+			if lower[1] == 'm' {
+				return .Inline
+			}
+		case 'r':
+			switch lower[1] {
+			case 't', 'p':
+				return .Inline
+			}
+		}
+	case 3:
+		switch lower[0] {
+		case 'i':
+			if lower == "img" {
+				return .Void_Inline
+			}
+			if lower == "ins" {
+				return .Inline
+			}
+		case 'w':
+			if lower == "wbr" {
+				return .Void_Inline
+			}
+		case 'c':
+			if lower == "col" {
+				return .Void_Block
+			}
+		case 'p':
+			if lower == "pre" {
+				return .Preformatted
+			}
+		case 'x':
+			if lower == "xmp" {
+				return .Preformatted
+			}
+		case 'd':
+			if lower == "div" {
+				return .Block
+			}
+			if lower == "del" || lower == "dfn" {
+				return .Inline
+			}
+		case 'n':
+			if lower == "nav" {
+				return .Block
+			}
+		case 's':
+			if lower == "svg" {
+				return .Block
+			}
+			if lower == "sub" || lower == "sup" {
+				return .Inline
+			}
+		case 'm':
+			if lower == "map" {
+				return .Block
+			}
+		}
+	case 4:
+		switch lower[0] {
+		case 'm':
+			if lower == "meta" {
+				return .Void_Block
+			}
+			if lower == "main" || lower == "math" || lower == "menu" {
+				return .Block
+			}
+		case 'l':
+			if lower == "link" {
+				return .Void_Block
+			}
+		case 'b':
+			if lower == "base" {
+				return .Void_Block
+			}
+			if lower == "body" {
+				return .Block
+			}
+		case 'a':
+			if lower == "area" {
+				return .Void_Block
+			}
+		case 'h':
+			if lower == "html" || lower == "head" {
+				return .Block
+			}
+		case 'f':
+			if lower == "form" {
+				return .Block
+			}
+		}
+	case 5:
+		switch lower[0] {
+		case 'i':
+			if lower == "input" {
+				return .Void_Inline
+			}
+		case 'e':
+			if lower == "embed" {
+				return .Void_Inline
+			}
+		case 't':
+			if lower == "track" {
+				return .Void_Block
+			}
+			if lower == "table" || lower == "thead" || lower == "tbody" || lower == "tfoot" || lower == "title" {
+				return .Block
+			}
+		case 'p':
+			if lower == "param" {
+				return .Void_Block
+			}
+		case 's':
+			if lower == "style" {
+				return .Raw_Embedded
+			}
+		case 'a':
+			if lower == "aside" || lower == "audio" {
+				return .Block
+			}
+		case 'v':
+			if lower == "video" {
+				return .Block
+			}
+		case 'f':
+			if lower == "frame" {
+				return .Block
+			}
+		case 'm':
+			if lower == "meter" {
+				return .Inline_Block
+			}
+		}
+	case 6:
+		switch lower[0] {
+		case 's':
+			if lower == "script" {
+				return .Raw_Embedded
+			}
+			if lower == "source" {
+				return .Void_Block
+			}
+			if lower == "select" || lower == "search" {
+				return .Block
+			}
+		case 'h':
+			if lower == "header" || lower == "hgroup" {
+				return .Block
+			}
+		case 'f':
+			if lower == "footer" || lower == "figure" {
+				return .Block
+			}
+		case 'd':
+			if lower == "dialog" {
+				return .Block
+			}
+		case 'i':
+			if lower == "iframe" {
+				return .Block
+			}
+		case 'c':
+			if lower == "canvas" || lower == "center" {
+				return .Block
+			}
+		case 'o':
+			if lower == "option" {
+				return .Block
+			}
+			if lower == "output" || lower == "object" {
+				return .Inline_Block
+			}
+		case 'l':
+			if lower == "legend" {
+				return .Block
+			}
+		case 'b':
+			if lower == "button" {
+				return .Inline_Block
+			}
+		}
+	case 7:
+		switch lower[0] {
+		case 'l':
+			if lower == "listing" {
+				return .Preformatted
+			}
+		case 's':
+			if lower == "section" || lower == "summary" {
+				return .Block
+			}
+		case 'a':
+			if lower == "article" || lower == "address" {
+				return .Block
+			}
+		case 'c':
+			if lower == "caption" {
+				return .Block
+			}
+		case 'd':
+			if lower == "details" {
+				return .Block
+			}
+		case 'p':
+			if lower == "picture" {
+				return .Block
+			}
+		case 'n':
+			if lower == "noembed" {
+				return .Block
+			}
+		}
+	case 8:
+		switch lower[0] {
+		case 't':
+			if lower == "textarea" {
+				return .Preformatted
+			}
+			if lower == "template" {
+				return .Block
+			}
+		case 'c':
+			if lower == "colgroup" {
+				return .Block
+			}
+		case 'f':
+			if lower == "fieldset" || lower == "frameset" {
+				return .Block
+			}
+		case 'n':
+			if lower == "noscript" || lower == "noframes" {
+				return .Block
+			}
+		case 'o':
+			if lower == "optgroup" {
+				return .Block
+			}
+		case 'd':
+			if lower == "datalist" {
+				return .Block
+			}
+		case 'p':
+			if lower == "progress" {
+				return .Inline_Block
+			}
+		}
+	case 9:
+		if lower == "plaintext" {
+			return .Preformatted
+		}
+	case 10:
+		switch lower[0] {
+		case 'b':
+			if lower == "blockquote" {
+				return .Block
+			}
+		case 'f':
+			if lower == "figcaption" {
+				return .Block
+			}
+		}
+	}
+
+	return .Inline
+}
+
+// Returns true iff `tag_name` is one of the 14 HTML5 void elements (ASCII case-insensitive).
+@(require_results)
+is_html_void_tag :: #force_inline proc "contextless" (tag_name: string) -> bool {
+	d := classify_html_tag(tag_name)
+	return d == .Void_Inline || d == .Void_Block
+}
+
+// Returns true iff `tag_name`'s inner content is preformatted or raw embedded (`pre`, `textarea`, `script`, `style`, etc.).
+@(require_results)
+is_html_preformatted_tag :: #force_inline proc "contextless" (tag_name: string) -> bool {
+	d := classify_html_tag(tag_name)
+	return d == .Preformatted || d == .Raw_Embedded
+}
+
+// Returns true iff `tag_name` is an embedded raw-text language host (`script` or `style`).
+@(require_results)
+is_html_raw_embedded_tag :: #force_inline proc "contextless" (tag_name: string) -> bool {
+	return classify_html_tag(tag_name) == .Raw_Embedded
+}
+
+// Returns true iff `tag_name` is whitespace-sensitive under `mode`.
+// - Root document (`tag_name == ""`) -> false.
+// - Preformatted / Raw_Embedded (`pre`, `textarea`, `script`, `style`) -> always true.
+// - `.Strict` -> true for all elements.
+// - `.Ignore` -> false for non-preformatted elements.
+// - `.Css` -> true for `Inline` / `Inline_Block` / `Void_Inline`, false for `Block` / `Void_Block`.
+@(require_results)
+is_whitespace_sensitive_tag :: proc "contextless" (tag_name: string, mode: ir.Html_Whitespace_Mode) -> bool {
+	if len(tag_name) == 0 {
+		return false
+	}
+	d := classify_html_tag(tag_name)
+	if d == .Preformatted || d == .Raw_Embedded {
+		return true
+	}
+	switch mode {
+	case .Strict:
+		return true
+	case .Ignore:
+		return false
+	case .Css:
+		return d == .Inline || d == .Inline_Block || d == .Void_Inline
+	}
+	return true
+}
+
+// Returns true iff `tag_name` behaves as a block-level box on its *outer* boundary under `mode`
+// (i.e., whitespace immediately outside the element is collapsed by CSS/HTML rendering).
+// Differs from `!is_whitespace_sensitive_tag` for `pre`/`script`/`style` (outer Block, inner verbatim)
+// while `textarea` remains outer Inline_Block in `.Css` mode.
+@(require_results)
+is_outer_block_tag :: proc "contextless" (tag_name: string, mode: ir.Html_Whitespace_Mode) -> bool {
+	if len(tag_name) == 0 {
+		return false
+	}
+	switch mode {
+	case .Strict:
+		return false
+	case .Ignore:
+		return true
+	case .Css:
+		d := classify_html_tag(tag_name)
+		switch d {
+		case .Block, .Void_Block, .Raw_Embedded:
+			return true
+		case .Preformatted:
+			return !_ascii_eq_ignore_case(tag_name, "textarea")
+		case .Inline, .Inline_Block, .Void_Inline:
+			return false
+		}
+	}
+	return false
+}
+
+// =============================================================================
+// Whitespace & Inline Text Boundary Analysis Helpers
+// =============================================================================
+
+// Returns true iff `b` is a WHATWG HTML ASCII whitespace byte (' ', '\t', '\n', '\r', '\f').
+@(require_results)
+is_html_ws_byte :: #force_inline proc "contextless" (b: u8) -> bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+}
+
+// Returns true iff `s` starts with an HTML ASCII whitespace byte.
+@(require_results)
+has_leading_html_ws :: #force_inline proc "contextless" (s: string) -> bool #no_bounds_check {
+	return len(s) > 0 && is_html_ws_byte(s[0])
+}
+
+// Returns true iff `s` ends with an HTML ASCII whitespace byte.
+@(require_results)
+has_trailing_html_ws :: #force_inline proc "contextless" (s: string) -> bool #no_bounds_check {
+	return len(s) > 0 && is_html_ws_byte(s[len(s) - 1])
+}
+
+// Returns true iff `s` is empty or consists solely of HTML ASCII whitespace bytes.
+@(require_results)
+is_all_html_ws :: proc "contextless" (s: string) -> bool #no_bounds_check {
+	for i in 0 ..< len(s) {
+		if !is_html_ws_byte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Trims leading and trailing HTML ASCII whitespace from `s` zero-copy.
+@(require_results)
+trim_html_ws :: proc "contextless" (s: string) -> string #no_bounds_check {
+	lo := 0
+	hi := len(s)
+	for lo < hi && is_html_ws_byte(s[lo]) {
+		lo += 1
+	}
+	for hi > lo && is_html_ws_byte(s[hi - 1]) {
+		hi -= 1
+	}
+	return s[lo:hi]
+}
+
+// Scans the next non-whitespace word slice starting at or after `start` zero-copy.
+@(require_results)
+next_inline_word :: proc "contextless" (s: string, start: int) -> (word: string, next_pos: int, ok: bool) #no_bounds_check {
+	n := len(s)
+	i := start
+	for i < n && is_html_ws_byte(s[i]) {
+		i += 1
+	}
+	if i >= n {
+		return "", n, false
+	}
+	w_start := i
+	for i < n && !is_html_ws_byte(s[i]) {
+		i += 1
+	}
+	return s[w_start:i], i, true
+}
+
+// Splits inline text `s` into zero-copy word slices allocated in `a`, reporting leading and trailing
+// HTML ASCII whitespace presence. Preserves raw entity escapes and non-ASCII whitespace (e.g. U+00A0).
+@(require_results)
+collapse_inline_text_words :: proc "contextless" (
+	s: string,
+	a: ^arena.Arena,
+) -> (
+	words: []string,
+	has_leading_ws: bool,
+	has_trailing_ws: bool,
+	ok: bool,
+) #no_bounds_check {
+	if len(s) == 0 {
+		return nil, false, false, true
+	}
+	has_leading_ws = is_html_ws_byte(s[0])
+	has_trailing_ws = is_html_ws_byte(s[len(s) - 1])
+
+	count := 0
+	pos := 0
+	for {
+		_, next_pos, found := next_inline_word(s, pos)
+		if !found {
+			break
+		}
+		count += 1
+		pos = next_pos
+	}
+	if count == 0 {
+		return nil, has_leading_ws, has_trailing_ws, true
+	}
+	if a == nil {
+		return nil, has_leading_ws, has_trailing_ws, false
+	}
+
+	out, err := arena.alloc_slice(a, string, count)
+	if err != nil {
+		return nil, has_leading_ws, has_trailing_ws, false
+	}
+	idx := 0
+	pos = 0
+	for idx < count {
+		w, next_pos, found := next_inline_word(s, pos)
+		if !found {
+			break
+		}
+		out[idx] = w
+		idx += 1
+		pos = next_pos
+	}
+	return out, has_leading_ws, has_trailing_ws, true
+}
+
+// Returns true iff inserting a space or newline between adjacent siblings `left_tag` and `right_tag`
+// would introduce browser-visible whitespace where none existed in source.
+// Pass `""` for text nodes, expressions (`{expr}`), or other inline non-element tokens.
+@(require_results)
+is_dangling_ws_sensitive_boundary :: proc "contextless" (
+	left_tag: string,
+	right_tag: string,
+	has_ws_between: bool,
+	mode: ir.Html_Whitespace_Mode,
+) -> bool {
+	if has_ws_between {
+		return false
+	}
+	switch mode {
+	case .Ignore:
+		return false
+	case .Strict:
+		return true
+	case .Css:
+		left_inline := (len(left_tag) == 0) || !is_outer_block_tag(left_tag, .Css)
+		right_inline := (len(right_tag) == 0) || !is_outer_block_tag(right_tag, .Css)
+		return left_inline && right_inline
+	}
+	return true
+}
+
+// Returns true iff inserting whitespace between `parent_tag`'s inner edge (`>` or `</tag>`)
+// and an adjacent first/last `child_tag` would introduce browser-visible whitespace.
+// Pass `""` for `parent_tag` at the document root, and `""` for `child_tag` for text/expression children.
+@(require_results)
+is_parent_edge_ws_sensitive :: proc "contextless" (
+	parent_tag: string,
+	child_tag: string,
+	has_ws_at_edge: bool,
+	mode: ir.Html_Whitespace_Mode,
+) -> bool {
+	if len(parent_tag) == 0 {
+		return false
+	}
+	if is_html_preformatted_tag(parent_tag) {
+		return true
+	}
+	if has_ws_at_edge {
+		return false
+	}
+	switch mode {
+	case .Ignore:
+		return false
+	case .Strict:
+		return true
+	case .Css:
+		if !is_whitespace_sensitive_tag(parent_tag, .Css) {
+			return false
+		}
+		return (len(child_tag) == 0) || !is_outer_block_tag(child_tag, .Css)
+	}
+	return true
+}
+
+// =============================================================================
+// Internal Helpers
+// =============================================================================
+
+@(private = "file", require_results)
+_ascii_eq_ignore_case :: proc "contextless" (a, b: string) -> bool #no_bounds_check {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		ca := a[i]
+		cb := b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
