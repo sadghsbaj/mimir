@@ -115,11 +115,13 @@ KEYWORD_TABLE := [512]Keyword_Entry{
 	508 = {prefix = 0x00000074736E6F63, suffix_and_len = 0x05000000, kind = .Const},
 }
 
-// Zero-table first-byte + length-switched keyword matcher for pre-checked lengths `2 <= n <= 11`.
-// Eliminates the 8 KiB KEYWORD_TABLE L1d footprint and 64-bit multiply while using 8/16/32/64-bit
-// unaligned loads tailored to each length after dispatching on `ptr[0]`.
-@(private, require_results)
-_match_keyword_len_checked :: #force_inline proc "contextless" (ptr: [^]u8, n: uint) -> Token_Kind #no_bounds_check {
+// Zero-table first-byte + length-switched keyword matcher for lengths `2 <= n <= 11`.
+// Shared `#force_no_inline` leaf proc so hot lexer handlers stay compact in L1i.
+@(require_results)
+match_keyword_ptr :: #force_no_inline proc "contextless" (ptr: [^]u8, n: u32) -> Token_Kind #no_bounds_check {
+	if n < 2 || n > 11 {
+		return .Ident
+	}
 	when ODIN_ENDIAN == .Little {
 		switch ptr[0] {
 		case 'a':
@@ -307,14 +309,14 @@ _match_keyword_len_checked :: #force_inline proc "contextless" (ptr: [^]u8, n: u
 	} else {
 		prefix: u64
 		suffix: u32
-		for i in 0 ..< n {
+		for i in u32(0) ..< n {
 			if i < 8 {
 				prefix |= u64(ptr[i]) << (i * 8)
 			} else {
 				suffix |= u32(ptr[i]) << ((i - 8) * 8)
 			}
 		}
-		suffix_and_len := suffix | (u32(n) << 24)
+		suffix_and_len := suffix | (n << 24)
 		slot := keyword_hash_slot(prefix, suffix_and_len)
 		entry := KEYWORD_TABLE[slot]
 		if entry.prefix == prefix && entry.suffix_and_len == suffix_and_len {
@@ -324,15 +326,15 @@ _match_keyword_len_checked :: #force_inline proc "contextless" (ptr: [^]u8, n: u
 	}
 }
 
-// Classify an identifier byte slice as a keyword Token_Kind or .Ident via zero-table first-byte +
-// length-switched integer comparisons (zero 8 KiB L1d table pollution, zero 64-bit multiply).
+// Classify an identifier byte slice as a keyword Token_Kind or .Ident via a thin inline
+// length guard (`2 <= n <= 11`) dispatching to the shared `match_keyword_ptr` leaf proc.
 @(require_results)
 match_keyword :: #force_inline proc "contextless" (bytes: []u8) -> Token_Kind #no_bounds_check {
-	n := uint(len(bytes))
+	n := u32(len(bytes))
 	if n < 2 || n > 11 {
 		return .Ident
 	}
-	return _match_keyword_len_checked(raw_data(bytes), n)
+	return match_keyword_ptr(raw_data(bytes), n)
 }
 
 // Return the canonical source spelling of a keyword Token_Kind, or "" for non-keywords.

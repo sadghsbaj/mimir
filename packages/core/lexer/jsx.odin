@@ -2,6 +2,7 @@
 package lexer
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:simd"
 import "core:unicode/utf8"
 import "mimir:diag"
@@ -12,14 +13,31 @@ import "mimir:syntax"
 // Lex the next JSX child token without skipping whitespace or comments.
 // Emits `.L_Angle` (`<`), `.L_Curly` (`{`), `.JSX_Text` (with `.Jsx_Trivia_Ws` fused in one pass), or `.Eof`.
 // Reports DIAG_P_JSX_UNEXPECTED_TEXT_CHAR on unescaped `>` or `}` in JSX text.
-@(private = "file")
-_advance_jsx_child_slow_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Cursor) {
+@(private = "file", cold)
+_advance_jsx_child_slow_into :: #force_no_inline proc "contextless" (l: ^Lexer, out_cur: ^Token_Cursor) {
+	context = runtime.default_context()
 	l.trivia.previous_token = out_cur.tok
 	store_token(&out_cur.tok, _next_jsx_child_slow(l))
 }
 
+@(private = "file", cold)
+_advance_jsx_unexpected_char_into :: #force_no_inline proc "contextless" (
+	l: ^Lexer,
+	start: u32,
+	hit_pos: u32,
+	hit_byte: u8,
+	out_cur: ^Token_Cursor,
+) {
+	context = runtime.default_context()
+	l.pos = hit_pos
+	l.token_start = start
+	l.trivia.previous_token = out_cur.tok
+	kind := _unexpected_jsx_text_char(l, hit_pos, hit_byte)
+	store_token_parts(&out_cur.tok, start, hit_pos, kind)
+}
+
 @(private = "file")
-_advance_jsx_child_text_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, start: u32, n: u32, out_cur: ^Token_Cursor) #no_bounds_check {
+_advance_jsx_child_text_into :: #force_no_inline proc "contextless" (l: ^Lexer, raw: [^]u8, start: u32, n: u32, out_cur: ^Token_Cursor) #no_bounds_check {
 	b0 := raw[start]
 
 	// Fast-path A: formatted JSX indentation (`\n        <div` or `\n    {expr}`) — 1 SIMD op!
@@ -58,11 +76,7 @@ _advance_jsx_child_text_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, sta
 					store_token_parts(&out_cur.tok, start, pos, .JSX_Text)
 					return
 				}
-				l.pos = pos
-				l.token_start = start
-				l.trivia.previous_token = out_cur.tok
-				kind := _unexpected_jsx_text_char(l, pos, c)
-				store_token_parts(&out_cur.tok, start, pos, kind)
+				_advance_jsx_unexpected_char_into(l, start, pos, c, out_cur)
 				return
 			}
 			pos += 16
@@ -78,11 +92,7 @@ _advance_jsx_child_text_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, sta
 						store_token_parts(&out_cur.tok, start, pos, .JSX_Text)
 						return
 					}
-					l.pos = pos
-					l.token_start = start
-					l.trivia.previous_token = out_cur.tok
-					kind := _unexpected_jsx_text_char(l, pos, c)
-					store_token_parts(&out_cur.tok, start, pos, kind)
+					_advance_jsx_unexpected_char_into(l, start, pos, c, out_cur)
 					return
 				}
 				pos += 16
@@ -96,11 +106,7 @@ _advance_jsx_child_text_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, sta
 				return
 			}
 			if c == '>' || c == '}' {
-				l.pos = pos
-				l.token_start = start
-				l.trivia.previous_token = out_cur.tok
-				kind := _unexpected_jsx_text_char(l, pos, c)
-				store_token_parts(&out_cur.tok, start, pos, kind)
+				_advance_jsx_unexpected_char_into(l, start, pos, c, out_cur)
 				return
 			}
 			pos += 1
@@ -116,20 +122,17 @@ _advance_jsx_child_text_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, sta
 		store_token_parts(&out_cur.tok, start, n, .Eof)
 		return
 	}
-	l.pos = hit_pos
 	if intrinsics.likely(hit_byte == '<' || hit_byte == '{') {
+		l.pos = hit_pos
 		flags: Token_Flags = {.Jsx_Trivia_Ws} if is_trivia_ws else {}
 		store_token_parts(&out_cur.tok, start, hit_pos, .JSX_Text, flags)
 		return
 	}
-	l.token_start = start
-	l.trivia.previous_token = out_cur.tok
-	kind := _unexpected_jsx_text_char(l, hit_pos, hit_byte)
-	store_token_parts(&out_cur.tok, start, hit_pos, kind)
+	_advance_jsx_unexpected_char_into(l, start, hit_pos, hit_byte, out_cur)
 }
 
 // Void-return zero-push in-place JSX child advance (64-bit+32-bit stores).
-advance_jsx_child_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Cursor) #no_bounds_check {
+advance_jsx_child_into :: #force_no_inline proc "contextless" (l: ^Lexer, out_cur: ^Token_Cursor) #no_bounds_check {
 	out_cur.prev_end = out_cur.tok.end
 	if intrinsics.unlikely(l.fast_flags != {} || l.pending != {}) {
 		_advance_jsx_child_slow_into(l, out_cur)
@@ -159,14 +162,15 @@ advance_jsx_child_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Curso
 	_advance_jsx_child_text_into(l, raw, start, n, out_cur)
 }
 
-@(private = "file")
-_advance_jsx_attr_value_slow_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Cursor) {
+@(private = "file", cold)
+_advance_jsx_attr_value_slow_into :: #force_no_inline proc "contextless" (l: ^Lexer, out_cur: ^Token_Cursor) {
+	context = runtime.default_context()
 	l.trivia.previous_token = out_cur.tok
 	store_token(&out_cur.tok, next_jsx_attribute_value(l))
 }
 
 // Void-return zero-push in-place JSX attribute value advance (handles `="str"` in 1 SIMD op and `={expr}` in 3 instr).
-advance_jsx_attribute_value_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Cursor) #no_bounds_check {
+advance_jsx_attribute_value_into :: #force_no_inline proc "contextless" (l: ^Lexer, out_cur: ^Token_Cursor) #no_bounds_check {
 	out_cur.prev_end = out_cur.tok.end
 	if intrinsics.unlikely(l.fast_flags != {} || l.pending != {}) {
 		_advance_jsx_attr_value_slow_into(l, out_cur)
