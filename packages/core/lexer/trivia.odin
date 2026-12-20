@@ -171,7 +171,7 @@ trivia_rewind :: proc(tb: ^Trivia_Builder, cp: Trivia_Checkpoint) {
 }
 
 // Resume trivia state after cp while retaining comments already collected.
-trivia_resume :: proc(tb: ^Trivia_Builder, cp: Trivia_Checkpoint) {
+trivia_resume :: proc "contextless" (tb: ^Trivia_Builder, cp: Trivia_Checkpoint) {
 	tb.processed = len(tb.comments)
 	tb.previous_token = cp.previous_token
 	tb.annotation_comments = cp.annotation_comments
@@ -247,15 +247,21 @@ trivia_mark_no_side_effects_comments_applied :: proc "contextless" (
 }
 
 // Record an irregular whitespace span (host coordinates) unless skip_trivia is set.
-trivia_add_irregular_whitespace :: proc(tb: ^Trivia_Builder, host_start, host_end: u32) {
+trivia_add_irregular_whitespace :: proc "contextless" (tb: ^Trivia_Builder, host_start, host_end: u32) {
 	if tb.skip_trivia {
 		return
 	}
-	_, _ = append(&tb.irregular_whitespaces, span.from_bounds(host_start, host_end))
+	_push_irregular_whitespace(tb, span.from_bounds(host_start, host_end))
+}
+
+@(private = "file", cold)
+_push_irregular_whitespace :: #force_no_inline proc "contextless" (tb: ^Trivia_Builder, s: span.Span) {
+	context = runtime.default_context()
+	_, _ = append(&tb.irregular_whitespaces, s)
 }
 
 // Record a line comment (//, <!--, -->) with host coordinates and update pending attachment state.
-trivia_add_line_comment :: proc(
+trivia_add_line_comment :: proc "contextless" (
 	tb: ^Trivia_Builder,
 	host_start, host_end: u32,
 	base_offset: u32,
@@ -263,7 +269,7 @@ trivia_add_line_comment :: proc(
 	has_legal_tag: bool,
 	source_text: string,
 	pending: ^Pending_Flags,
-) {
+) #no_bounds_check {
 	if tb.skip_trivia {
 		pending^ += {.Saw_Newline, .Saw_Newline_For_Comment}
 		return
@@ -304,7 +310,7 @@ trivia_add_line_comment :: proc(
 }
 
 // Record a block comment (/* ... */) with host coordinates and update pending attachment state.
-trivia_add_block_comment :: proc(
+trivia_add_block_comment :: proc "contextless" (
 	tb: ^Trivia_Builder,
 	host_start, host_end: u32,
 	base_offset: u32,
@@ -312,7 +318,7 @@ trivia_add_block_comment :: proc(
 	has_legal_tag: bool,
 	source_text: string,
 	pending: ^Pending_Flags,
-) {
+) #no_bounds_check {
 	if tb.skip_trivia {
 		pending^ -= {.Saw_Newline_For_Comment}
 		return
@@ -452,7 +458,7 @@ COMMENT_BYTE_LUT := [256]u8{
 #assert(u8(Comment_Annotation.No_Side_Effects_Not_Applied) == u8(Comment_Annotation.No_Side_Effects) + 1)
 
 @(private = "file")
-_push_comment :: #force_inline proc(tb: ^Trivia_Builder, c: Trivia_Comment) #no_bounds_check {
+_push_comment :: #force_inline proc "contextless" (tb: ^Trivia_Builder, c: Trivia_Comment) #no_bounds_check {
 	raw := (^runtime.Raw_Dynamic_Array)(&tb.comments)
 	cur_len := raw.len
 	_set_annotation_flags(tb, c.annotation, cur_len)
@@ -465,7 +471,8 @@ _push_comment :: #force_inline proc(tb: ^Trivia_Builder, c: Trivia_Comment) #no_
 }
 
 @(private = "file", cold)
-_push_comment_grow :: #force_no_inline proc(tb: ^Trivia_Builder, c: Trivia_Comment) {
+_push_comment_grow :: #force_no_inline proc "contextless" (tb: ^Trivia_Builder, c: Trivia_Comment) {
+	context = runtime.default_context()
 	_, _ = non_zero_append(&tb.comments, c)
 }
 

@@ -2,11 +2,32 @@
 package lexer
 
 import "base:intrinsics"
-import "base:runtime"
 import "core:simd"
 import "core:unicode/utf8"
 import "mimir:diag"
 import "mimir:syntax"
+
+when ODIN_ARCH == .arm64 && ODIN_ENDIAN == .Little {
+	@(private = "file", require_results)
+	_jsx_simd_mask :: #force_inline proc "contextless" (v: simd.u8x16) -> u64 {
+		return transmute(u64)(#simd[8]u8)(simd.shr(transmute(simd.u16x8)v, simd.u16x8(4)))
+	}
+
+	@(private = "file", require_results)
+	_jsx_simd_first_lane :: #force_inline proc "contextless" (m: u64) -> u32 {
+		return u32(intrinsics.count_trailing_zeros(m) >> 2)
+	}
+} else {
+	@(private = "file", require_results)
+	_jsx_simd_mask :: #force_inline proc "contextless" (v: simd.u8x16) -> u32 {
+		return u32(transmute(u16)simd.extract_msbs(v))
+	}
+
+	@(private = "file", require_results)
+	_jsx_simd_first_lane :: #force_inline proc "contextless" (m: u32) -> u32 {
+		return u32(intrinsics.count_trailing_zeros(m))
+	}
+}
 
 // Stateless parser-driven JSX lexer transitions (zero modal fields on Lexer).
 
@@ -15,7 +36,6 @@ import "mimir:syntax"
 // Reports DIAG_P_JSX_UNEXPECTED_TEXT_CHAR on unescaped `>` or `}` in JSX text.
 @(private = "file", cold)
 _advance_jsx_child_slow_into :: #force_no_inline proc "contextless" (l: ^Lexer, out_cur: ^Token_Cursor) {
-	context = runtime.default_context()
 	l.trivia.previous_token = out_cur.tok
 	store_token(&out_cur.tok, _next_jsx_child_slow(l))
 }
@@ -28,7 +48,6 @@ _advance_jsx_unexpected_char_into :: #force_no_inline proc "contextless" (
 	hit_byte: u8,
 	out_cur: ^Token_Cursor,
 ) {
-	context = runtime.default_context()
 	l.pos = hit_pos
 	l.token_start = start
 	l.trivia.previous_token = out_cur.tok
@@ -36,18 +55,42 @@ _advance_jsx_unexpected_char_into :: #force_no_inline proc "contextless" (
 	store_token_parts(&out_cur.tok, start, hit_pos, kind)
 }
 
+@(private = "file", cold)
+_advance_jsx_child_text_fallback_into :: #force_no_inline proc "contextless" (
+	l: ^Lexer,
+	raw: [^]u8,
+	start: u32,
+	n: u32,
+	out_cur: ^Token_Cursor,
+) #no_bounds_check {
+	_ = raw
+	hit_pos, hit_byte, found, is_trivia_ws := _scan_jsx_child_end(l.bytes, start)
+	if intrinsics.unlikely(!found) {
+		l.pos = n
+		store_token_parts(&out_cur.tok, start, n, .Eof)
+		return
+	}
+	if intrinsics.likely(hit_byte == '<' || hit_byte == '{') {
+		l.pos = hit_pos
+		flags: Token_Flags = {.Jsx_Trivia_Ws} if is_trivia_ws else {}
+		store_token_parts(&out_cur.tok, start, hit_pos, .JSX_Text, flags)
+		return
+	}
+	_advance_jsx_unexpected_char_into(l, start, hit_pos, hit_byte, out_cur)
+}
+
 @(private = "file")
 _advance_jsx_child_text_into :: #force_no_inline proc "contextless" (l: ^Lexer, raw: [^]u8, start: u32, n: u32, out_cur: ^Token_Cursor) #no_bounds_check {
 	b0 := raw[start]
 
-	// Fast-path A: formatted JSX indentation (`\n        <div` or `\n    {expr}`) — 1 SIMD op!
+	// Fast-path A: formatted JSX indentation (`\n        <div` or `\n    {expr}`) — 1 SIMD op, zero-push leaf!
 	if b0 == '\n' {
 		pos := start + 1
 		if intrinsics.likely(pos + 16 <= n) {
 			v := intrinsics.unaligned_load((^simd.u8x16)(raw[pos:]))
-			m := transmute(u16)simd.extract_msbs(simd.lanes_ne(v, simd.u8x16(' ')))
+			m := _jsx_simd_mask(simd.lanes_ne(v, simd.u8x16(' ')))
 			if intrinsics.likely(m != 0) {
-				pos += u32(intrinsics.count_trailing_zeros(m))
+				pos += _jsx_simd_first_lane(m)
 				c := raw[pos]
 				if intrinsics.likely(c == '<' || c == '{') {
 					l.pos = pos
@@ -67,9 +110,9 @@ _advance_jsx_child_text_into :: #force_no_inline proc "contextless" (l: ^Lexer, 
 		if intrinsics.likely(pos + 16 <= n) {
 			v := intrinsics.unaligned_load((^simd.u8x16)(raw[pos:]))
 			hit_vec := simd.lanes_eq(v | v_two, v_ang) | simd.lanes_eq(v, v_lc) | simd.lanes_eq(v, v_rc)
-			m := transmute(u16)simd.extract_msbs(hit_vec)
+			m := _jsx_simd_mask(hit_vec)
 			if intrinsics.likely(m != 0) {
-				pos += u32(intrinsics.count_trailing_zeros(m))
+				pos += _jsx_simd_first_lane(m)
 				c := raw[pos]
 				if intrinsics.likely(c == '<' || c == '{') {
 					l.pos = pos
@@ -83,9 +126,9 @@ _advance_jsx_child_text_into :: #force_no_inline proc "contextless" (l: ^Lexer, 
 			for pos + 16 <= n {
 				v2 := intrinsics.unaligned_load((^simd.u8x16)(raw[pos:]))
 				hv2 := simd.lanes_eq(v2 | v_two, v_ang) | simd.lanes_eq(v2, v_lc) | simd.lanes_eq(v2, v_rc)
-				m2 := transmute(u16)simd.extract_msbs(hv2)
+				m2 := _jsx_simd_mask(hv2)
 				if m2 != 0 {
-					pos += u32(intrinsics.count_trailing_zeros(m2))
+					pos += _jsx_simd_first_lane(m2)
 					c := raw[pos]
 					if intrinsics.likely(c == '<' || c == '{') {
 						l.pos = pos
@@ -116,19 +159,7 @@ _advance_jsx_child_text_into :: #force_no_inline proc "contextless" (l: ^Lexer, 
 		return
 	}
 
-	hit_pos, hit_byte, found, is_trivia_ws := _scan_jsx_child_end(l.bytes, start)
-	if intrinsics.unlikely(!found) {
-		l.pos = n
-		store_token_parts(&out_cur.tok, start, n, .Eof)
-		return
-	}
-	if intrinsics.likely(hit_byte == '<' || hit_byte == '{') {
-		l.pos = hit_pos
-		flags: Token_Flags = {.Jsx_Trivia_Ws} if is_trivia_ws else {}
-		store_token_parts(&out_cur.tok, start, hit_pos, .JSX_Text, flags)
-		return
-	}
-	_advance_jsx_unexpected_char_into(l, start, hit_pos, hit_byte, out_cur)
+	_advance_jsx_child_text_fallback_into(l, raw, start, n, out_cur)
 }
 
 // Void-return zero-push in-place JSX child advance (64-bit+32-bit stores).
@@ -164,7 +195,6 @@ advance_jsx_child_into :: #force_no_inline proc "contextless" (l: ^Lexer, out_cu
 
 @(private = "file", cold)
 _advance_jsx_attr_value_slow_into :: #force_no_inline proc "contextless" (l: ^Lexer, out_cur: ^Token_Cursor) {
-	context = runtime.default_context()
 	l.trivia.previous_token = out_cur.tok
 	store_token(&out_cur.tok, next_jsx_attribute_value(l))
 }
@@ -197,9 +227,9 @@ advance_jsx_attribute_value_into :: #force_no_inline proc "contextless" (l: ^Lex
 		if intrinsics.likely(scan + 16 <= n) {
 			v_q := simd.u8x16(b)
 			v := intrinsics.unaligned_load((^simd.u8x16)(raw[scan:]))
-			m := transmute(u16)simd.extract_msbs(simd.lanes_eq(v, v_q))
+			m := _jsx_simd_mask(simd.lanes_eq(v, v_q))
 			if intrinsics.likely(m != 0) {
-				end := scan + u32(intrinsics.count_trailing_zeros(m)) + 1
+				end := scan + _jsx_simd_first_lane(m) + 1
 				l.pos = end
 				store_token_parts(&out_cur.tok, pos, end, .Str)
 				return
@@ -207,9 +237,9 @@ advance_jsx_attribute_value_into :: #force_no_inline proc "contextless" (l: ^Lex
 			scan += 16
 			for scan + 16 <= n {
 				v2 := intrinsics.unaligned_load((^simd.u8x16)(raw[scan:]))
-				m2 := transmute(u16)simd.extract_msbs(simd.lanes_eq(v2, v_q))
+				m2 := _jsx_simd_mask(simd.lanes_eq(v2, v_q))
 				if m2 != 0 {
-					end := scan + u32(intrinsics.count_trailing_zeros(m2)) + 1
+					end := scan + _jsx_simd_first_lane(m2) + 1
 					l.pos = end
 					store_token_parts(&out_cur.tok, pos, end, .Str)
 					return
@@ -241,7 +271,7 @@ advance_jsx_attribute_value_into :: #force_no_inline proc "contextless" (l: ^Lex
 }
 
 @(require_results)
-next_jsx_child :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
+next_jsx_child :: #force_no_inline proc "contextless" (l: ^Lexer) -> Token #no_bounds_check {
 	if intrinsics.unlikely(l.fast_flags != {} || l.pending != {}) {
 		return _next_jsx_child_slow(l)
 	}
@@ -272,7 +302,7 @@ next_jsx_child :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
 }
 
 @(private = "file", require_results)
-_next_jsx_child_text_fast :: #force_no_inline proc(l: ^Lexer, start: u32) -> Token #no_bounds_check {
+_next_jsx_child_text_fast :: #force_no_inline proc "contextless" (l: ^Lexer, start: u32) -> Token #no_bounds_check {
 	bytes := l.bytes
 	n := u32(len(bytes))
 	hit_pos, hit_byte, found, is_trivia_ws := _scan_jsx_child_end(bytes, start)
@@ -297,7 +327,7 @@ _next_jsx_child_text_fast :: #force_no_inline proc(l: ^Lexer, start: u32) -> Tok
 }
 
 @(private = "file", require_results)
-_next_jsx_child_slow :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_check {
+_next_jsx_child_slow :: #force_no_inline proc "contextless" (l: ^Lexer) -> Token #no_bounds_check {
 	_clear_annotations(l)
 	start := l.pos
 	bytes := l.bytes
@@ -357,7 +387,7 @@ _next_jsx_child_slow :: #force_no_inline proc(l: ^Lexer) -> Token #no_bounds_che
 // Skips normal whitespace/comments; if the next non-trivia byte is `"` or `'`, reads a raw
 // JSX string literal (no backslash escapes, raw newlines allowed); otherwise lexes a normal token.
 @(require_results)
-next_jsx_attribute_value :: proc(l: ^Lexer) -> Token #no_bounds_check {
+next_jsx_attribute_value :: proc "contextless" (l: ^Lexer) -> Token #no_bounds_check {
 	_clear_annotations(l)
 	pos := l.pos
 	bytes := l.bytes
@@ -413,7 +443,7 @@ next_jsx_attribute_value :: proc(l: ^Lexer) -> Token #no_bounds_check {
 // (no whitespace or comment between identifier parts, e.g. `data-test-id` or `<my-element>`).
 // Returns `(start_tok, false)` on the 99% fast path when the next byte is not `-`.
 @(require_results)
-continue_lex_jsx_identifier :: #force_inline proc(
+continue_lex_jsx_identifier :: #force_inline proc "contextless" (
 	l: ^Lexer,
 	start_tok: Token,
 ) -> (
@@ -501,7 +531,7 @@ JSX_TEXT_CLASS_LUT := [256]u8{
 }
 
 @(private = "file", cold, require_results)
-_unexpected_jsx_text_char :: proc(l: ^Lexer, hit_pos: u32, hit_byte: u8) -> Token_Kind {
+_unexpected_jsx_text_char :: proc "contextless" (l: ^Lexer, hit_pos: u32, hit_byte: u8) -> Token_Kind {
 	found_str := "}" if hit_byte == '}' else ">"
 	_emit_error(
 		l,
@@ -724,7 +754,7 @@ _scan_jsx_child_end_simd_ws :: #force_no_inline proc "contextless" (
 }
 
 @(private = "file", require_results)
-_read_next_jsx_attribute_value :: proc(l: ^Lexer) -> Token_Kind {
+_read_next_jsx_attribute_value :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 	bytes := l.bytes
 	n := u32(len(bytes))
 
@@ -775,7 +805,7 @@ _read_next_jsx_attribute_value :: proc(l: ^Lexer) -> Token_Kind {
 // Read a JSX attribute string literal delimited by `"` or `'`.
 // JSX strings have NO backslash escape sequences and permit raw line breaks inside quotes.
 @(private = "file", require_results)
-_read_jsx_string_literal :: proc(l: ^Lexer, delimiter: u8) -> Token_Kind {
+_read_jsx_string_literal :: proc "contextless" (l: ^Lexer, delimiter: u8) -> Token_Kind {
 	after_open := l.pos + 1
 	rel := _find_byte_simd(l.bytes[after_open:], delimiter)
 	if rel >= 0 {
@@ -789,7 +819,7 @@ _read_jsx_string_literal :: proc(l: ^Lexer, delimiter: u8) -> Token_Kind {
 }
 
 @(private = "file", require_results)
-_continue_lex_jsx_identifier_at_dash :: #force_no_inline proc(
+_continue_lex_jsx_identifier_at_dash :: #force_no_inline proc "contextless" (
 	l: ^Lexer,
 	start_tok: Token,
 ) -> Token #no_bounds_check {

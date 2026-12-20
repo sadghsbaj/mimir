@@ -115,9 +115,59 @@ KEYWORD_TABLE := [512]Keyword_Entry{
 	508 = {prefix = 0x00000074736E6F63, suffix_and_len = 0x05000000, kind = .Const},
 }
 
-// Compact (~120 B) branchless-lookup inline perfect-hash keyword matcher for lengths `2 <= n <= 11`.
-// Inlining PHF avoids both the 2.3 KiB jump-table I-cache bloat of first-byte switches and the
-// per-identifier call/push overhead, cutting JS branch-misses in half (-49%) vs switch dispatch.
+// Masks for 100% branchless 16-byte-guarded keyword loading (`0 <= length <= 11`).
+@(private = "file", rodata, align = 64)
+KEYWORD_PREFIX_MASK := [12]u64{
+	0  = 0x0000_0000_0000_0000,
+	1  = 0x0000_0000_0000_00FF,
+	2  = 0x0000_0000_0000_FFFF,
+	3  = 0x0000_0000_00FF_FFFF,
+	4  = 0x0000_0000_FFFF_FFFF,
+	5  = 0x0000_00FF_FFFF_FFFF,
+	6  = 0x0000_FFFF_FFFF_FFFF,
+	7  = 0x00FF_FFFF_FFFF_FFFF,
+	8  = 0xFFFF_FFFF_FFFF_FFFF,
+	9  = 0xFFFF_FFFF_FFFF_FFFF,
+	10 = 0xFFFF_FFFF_FFFF_FFFF,
+	11 = 0xFFFF_FFFF_FFFF_FFFF,
+}
+
+@(private = "file", rodata, align = 64)
+KEYWORD_SUFFIX_MASK := [12]u32{
+	0  = 0x0000_0000,
+	1  = 0x0000_0000,
+	2  = 0x0000_0000,
+	3  = 0x0000_0000,
+	4  = 0x0000_0000,
+	5  = 0x0000_0000,
+	6  = 0x0000_0000,
+	7  = 0x0000_0000,
+	8  = 0x0000_0000,
+	9  = 0x0000_00FF,
+	10 = 0x0000_FFFF,
+	11 = 0x00FF_FFFF,
+}
+
+// 100% branchless 16-byte-guarded perfect-hash keyword matcher.
+// Caller invariants: `2 <= length <= 11` and at least 12 readable bytes at `ptr[0..<12]`.
+@(require_results)
+match_keyword_ptr_padded16 :: #force_inline proc "contextless" (ptr: [^]u8, length: u32) -> Token_Kind #no_bounds_check {
+	when ODIN_ENDIAN == .Little {
+		prefix := intrinsics.unaligned_load((^u64)(ptr)) & KEYWORD_PREFIX_MASK[length]
+		suffix := intrinsics.unaligned_load((^u32)(ptr[8:])) & KEYWORD_SUFFIX_MASK[length]
+		suffix_and_len := suffix | (length << 24)
+		slot := keyword_hash_slot(prefix, suffix_and_len)
+		entry := &KEYWORD_TABLE[slot]
+		diff := (entry.prefix ~ prefix) | u64(entry.suffix_and_len ~ suffix_and_len)
+		k := entry.kind
+		return k if diff == 0 else .Ident
+	} else {
+		return match_keyword_ptr(ptr, length)
+	}
+}
+
+// Compact (~120 B) branchless-match inline perfect-hash keyword matcher for lengths `2 <= n <= 11`
+// without requiring 16 bytes of readable trailing padding (used near EOF and generic slice callers).
 @(require_results)
 match_keyword_ptr :: #force_inline proc "contextless" (ptr: [^]u8, n: u32) -> Token_Kind #no_bounds_check {
 	if n < 2 || n > 11 {
@@ -151,11 +201,10 @@ match_keyword_ptr :: #force_inline proc "contextless" (ptr: [^]u8, n: u32) -> To
 	}
 	suffix_and_len := suffix | (n << 24)
 	slot := keyword_hash_slot(prefix, suffix_and_len)
-	entry := KEYWORD_TABLE[slot]
-	if entry.prefix == prefix && entry.suffix_and_len == suffix_and_len {
-		return entry.kind
-	}
-	return .Ident
+	entry := &KEYWORD_TABLE[slot]
+	diff := (entry.prefix ~ prefix) | u64(entry.suffix_and_len ~ suffix_and_len)
+	k := entry.kind
+	return k if diff == 0 else .Ident
 }
 
 // Classify an identifier byte slice as a keyword Token_Kind or .Ident via O(1) PHF lookup.

@@ -2,6 +2,7 @@
 package lexer
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:simd"
 import "core:unicode/utf8"
 import "mimir:diag"
@@ -23,7 +24,7 @@ ASCII_ID_CONTINUE_LUT := [256]bool{
 // Re-tokenize a `/` (.Slash) or `/=` (.Slash_Eq) token as a RegularExpressionLiteral.
 // Stores parsed flags on l.last_regex_flags and closing '/' host offset on l.last_regex_pattern_end.
 @(require_results)
-next_regex :: proc(l: ^Lexer, prev_kind: Token_Kind) -> Token {
+next_regex :: proc "contextless" (l: ^Lexer, prev_kind: Token_Kind) -> Token {
 	back: u32 = 2 if prev_kind == .Slash_Eq else 1
 	l.token_start = l.pos - back
 	l.pos = l.token_start + 1
@@ -38,7 +39,7 @@ next_regex :: proc(l: ^Lexer, prev_kind: Token_Kind) -> Token {
 
 // Read a `#!` hashbang comment at byte 0 (caller verified bytes[0:2] == "#!").
 @(private, require_results)
-_read_hashbang :: proc(l: ^Lexer) -> Token_Kind {
+_read_hashbang :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 	l.pos += 2
 	for l.pos < u32(len(l.bytes)) {
 		b := l.bytes[l.pos]
@@ -125,7 +126,7 @@ _set_has_annotations_flag_branchless :: #force_inline proc "contextless" (l: ^Le
 
 // Skip a single-line comment (//, <!--, -->) starting from content position l.pos.
 @(private, require_results)
-_skip_single_line_comment :: proc(l: ^Lexer, kind: Comment_Kind) -> Token_Kind #no_bounds_check {
+_skip_single_line_comment :: proc "contextless" (l: ^Lexer, kind: Comment_Kind) -> Token_Kind #no_bounds_check {
 	_set_follows_comment(l)
 	bytes := l.bytes
 	n := len(bytes)
@@ -262,33 +263,104 @@ _skip_single_line_comment :: proc(l: ^Lexer, kind: Comment_Kind) -> Token_Kind #
 #assert(u8(Pending_Flag.On_New_Line) == 0)
 #assert(u8(Comment_Kind.Single_Line_Block) == 1 && u8(Comment_Kind.Multi_Line_Block) == 2)
 
-// Skip a block comment `/* ... */` starting from content position right after `/*`.
-// Single 16-byte SIMD loop with exact `*/` bitmask detection and zero inner branches.
-@(private, require_results)
-_skip_block_comment :: proc(l: ^Lexer) -> Token_Kind #no_bounds_check {
-	_set_follows_comment(l)
-	bytes := l.bytes
-	n := len(bytes)
-	raw := raw_data(bytes)
-	content_start := int(l.pos)
+// Check `@license` / `@preserve` at the exact `@` positions encoded in a 16-byte SIMD mask `at_m`.
+@(private = "file", cold, require_results)
+_scan_legal_tag_mask :: #force_no_inline proc "contextless" (
+	raw: [^]u8,
+	base: int,
+	end: int,
+	at_m_in: _Simd_Mask,
+) -> bool #no_bounds_check {
+	limit := end - 7
+	at_m := at_m_in
+	for at_m != 0 {
+		bit := intrinsics.count_trailing_zeros(at_m)
+		p := base + int(bit >> _SIMD_LANE_SHIFT)
+		if p < limit && _is_legal_tag_at(raw, p, end) {
+			return true
+		}
+		at_m = _simd_clear_lane(at_m, bit)
+	}
+	return false
+}
+
+// Multi-chunk (>= 16B) and EOF-tail block comment scanner with 32-byte (2x16B) unrolled SIMD loop.
+@(private = "file", require_results)
+_skip_block_comment_multi :: #force_no_inline proc "contextless" (
+	raw: [^]u8,
+	content_start, n: int,
+	has_chunk0: bool,
+	chunk0: simd.u8x16,
+	star_m0: _Simd_Mask,
+) -> (
+	close_slash: int,
+	has_line_break: bool,
+	has_at: bool,
+	has_e2: bool,
+) #no_bounds_check {
+	v_star := simd.u8x16('*')
+	v_slash := simd.u8x16('/')
+	v_lf := simd.u8x16('\n')
+	v_cr := simd.u8x16('\r')
+	v_at := simd.u8x16('@')
+	v_e2 := simd.u8x16(0xE2)
+
+	close_slash = -1
 	i := content_start
-	close_slash := -1
-	has_line_break := false
-	has_at := false
-	has_e2 := false
 
-	if i + 16 <= n {
-		v_star := simd.u8x16('*')
-		v_slash := simd.u8x16('/')
-		v_lf := simd.u8x16('\n')
-		v_cr := simd.u8x16('\r')
-		v_at := simd.u8x16('@')
-		v_e2 := simd.u8x16(0xE2)
+	if intrinsics.likely(has_chunk0) {
+		nl_acc := simd.lanes_eq(chunk0, v_lf) | simd.lanes_eq(chunk0, v_cr)
+		at_acc := simd.lanes_eq(chunk0, v_at)
+		e2_acc := simd.lanes_eq(chunk0, v_e2)
+		prev_star := star_m0 >> _SIMD_LAST_LANE_SHIFT
+		i = content_start + 16
 
-		nl_acc := simd.u8x16(0)
-		at_acc := simd.u8x16(0)
-		e2_acc := simd.u8x16(0)
-		prev_star: _Simd_Mask = 0
+		// 32-byte (2x16B) unrolled SIMD loop halves loop exit branch frequency on JSDoc / multi-line comments.
+		for i + 32 <= n {
+			c0 := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+			s0 := _simd_mask(simd.lanes_eq(c0, v_star))
+			sl0 := _simd_mask(simd.lanes_eq(c0, v_slash))
+			end0 := ((s0 << _SIMD_LANE_BITS) | prev_star) & sl0
+
+			c1 := intrinsics.unaligned_load((^simd.u8x16)(raw[i + 16:]))
+			s1 := _simd_mask(simd.lanes_eq(c1, v_star))
+			sl1 := _simd_mask(simd.lanes_eq(c1, v_slash))
+			end1 := ((s1 << _SIMD_LANE_BITS) | (s0 >> _SIMD_LAST_LANE_SHIFT)) & sl1
+
+			if (end0 | end1) != 0 {
+				if end0 != 0 {
+					bit := intrinsics.count_trailing_zeros(end0)
+					before := (_Simd_Mask(1) << bit) - 1
+					close_slash = i + int(bit >> _SIMD_LANE_SHIFT)
+					nl_m := _simd_mask(simd.lanes_eq(c0, v_lf) | simd.lanes_eq(c0, v_cr)) & before
+					at_m := _simd_mask(simd.lanes_eq(c0, v_at)) & before
+					e2_m := _simd_mask(simd.lanes_eq(c0, v_e2)) & before
+					has_line_break = (nl_m | _simd_any_mask(nl_acc)) != 0
+					has_at = (at_m | _simd_any_mask(at_acc)) != 0
+					has_e2 = (e2_m | _simd_any_mask(e2_acc)) != 0
+					return
+				}
+				nl_acc |= simd.lanes_eq(c0, v_lf) | simd.lanes_eq(c0, v_cr)
+				at_acc |= simd.lanes_eq(c0, v_at)
+				e2_acc |= simd.lanes_eq(c0, v_e2)
+				bit := intrinsics.count_trailing_zeros(end1)
+				before := (_Simd_Mask(1) << bit) - 1
+				close_slash = i + 16 + int(bit >> _SIMD_LANE_SHIFT)
+				nl_m := _simd_mask(simd.lanes_eq(c1, v_lf) | simd.lanes_eq(c1, v_cr)) & before
+				at_m := _simd_mask(simd.lanes_eq(c1, v_at)) & before
+				e2_m := _simd_mask(simd.lanes_eq(c1, v_e2)) & before
+				has_line_break = (nl_m | _simd_any_mask(nl_acc)) != 0
+				has_at = (at_m | _simd_any_mask(at_acc)) != 0
+				has_e2 = (e2_m | _simd_any_mask(e2_acc)) != 0
+				return
+			}
+
+			nl_acc |= simd.lanes_eq(c0, v_lf) | simd.lanes_eq(c0, v_cr) | simd.lanes_eq(c1, v_lf) | simd.lanes_eq(c1, v_cr)
+			at_acc |= simd.lanes_eq(c0, v_at) | simd.lanes_eq(c1, v_at)
+			e2_acc |= simd.lanes_eq(c0, v_e2) | simd.lanes_eq(c1, v_e2)
+			prev_star = s1 >> _SIMD_LAST_LANE_SHIFT
+			i += 32
+		}
 
 		for i + 16 <= n {
 			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
@@ -299,17 +371,14 @@ _skip_block_comment :: proc(l: ^Lexer) -> Token_Kind #no_bounds_check {
 				bit := intrinsics.count_trailing_zeros(end_m)
 				before := (_Simd_Mask(1) << bit) - 1
 				close_slash = i + int(bit >> _SIMD_LANE_SHIFT)
-
 				nl_m := _simd_mask(simd.lanes_eq(chunk, v_lf) | simd.lanes_eq(chunk, v_cr)) & before
 				at_m := _simd_mask(simd.lanes_eq(chunk, v_at)) & before
 				e2_m := _simd_mask(simd.lanes_eq(chunk, v_e2)) & before
-
 				has_line_break = (nl_m | _simd_any_mask(nl_acc)) != 0
 				has_at = (at_m | _simd_any_mask(at_acc)) != 0
 				has_e2 = (e2_m | _simd_any_mask(e2_acc)) != 0
-				break
+				return
 			}
-
 			nl_acc |= simd.lanes_eq(chunk, v_lf) | simd.lanes_eq(chunk, v_cr)
 			at_acc |= simd.lanes_eq(chunk, v_at)
 			e2_acc |= simd.lanes_eq(chunk, v_e2)
@@ -317,29 +386,78 @@ _skip_block_comment :: proc(l: ^Lexer) -> Token_Kind #no_bounds_check {
 			i += 16
 		}
 
-		if close_slash < 0 {
-			has_line_break = _simd_any(nl_acc)
-			has_at = _simd_any(at_acc)
-			has_e2 = _simd_any(e2_acc)
-		}
+		has_line_break = _simd_any(nl_acc)
+		has_at = _simd_any(at_acc)
+		has_e2 = _simd_any(e2_acc)
 	}
 
-	if intrinsics.unlikely(close_slash < 0) {
-		for i < n {
-			b := raw[i]
-			if b == '/' {
-				if i > content_start && raw[i - 1] == '*' {
-					close_slash = i
-					break
-				}
-			} else if b == '\n' || b == '\r' {
-				has_line_break = true
-			} else if b == '@' {
-				has_at = true
-			} else if b == 0xE2 {
-				has_e2 = true
+	for i < n {
+		b := raw[i]
+		if b == '/' {
+			if i > content_start && raw[i - 1] == '*' {
+				close_slash = i
+				break
 			}
-			i += 1
+		} else if b == '\n' || b == '\r' {
+			has_line_break = true
+		} else if b == '@' {
+			has_at = true
+		} else if b == 0xE2 {
+			has_e2 = true
+		}
+		i += 1
+	}
+	return
+}
+
+// Skip a block comment `/* ... */` starting from content position right after `/*`.
+// Peels the first 16-byte chunk for short inline comments (`/* @__PURE__ */`, `/* foo */`) with
+// zero loop/accumulator overhead and direct `@`-mask legal-tag checking; delegates multi-chunk
+// comments to the 32-byte unrolled SIMD loop in `_skip_block_comment_multi`.
+@(private, require_results)
+_skip_block_comment :: proc "contextless" (l: ^Lexer) -> Token_Kind #no_bounds_check {
+	_set_follows_comment(l)
+	bytes := l.bytes
+	n := len(bytes)
+	raw := raw_data(bytes)
+	content_start := int(l.pos)
+
+	close_slash := -1
+	has_line_break := false
+	has_e2 := false
+	has_legal_tag := false
+
+	if intrinsics.likely(content_start + 16 <= n) {
+		v_star := simd.u8x16('*')
+		v_slash := simd.u8x16('/')
+		chunk0 := intrinsics.unaligned_load((^simd.u8x16)(raw[content_start:]))
+		star_m0 := _simd_mask(simd.lanes_eq(chunk0, v_star))
+		slash_m0 := _simd_mask(simd.lanes_eq(chunk0, v_slash))
+		end_m0 := (star_m0 << _SIMD_LANE_BITS) & slash_m0
+
+		if end_m0 != 0 {
+			bit := intrinsics.count_trailing_zeros(end_m0)
+			before := (_Simd_Mask(1) << bit) - 1
+			close_slash = content_start + int(bit >> _SIMD_LANE_SHIFT)
+			has_line_break = (_simd_mask(simd.lanes_eq(chunk0, simd.u8x16('\n')) | simd.lanes_eq(chunk0, simd.u8x16('\r'))) & before) != 0
+			at_m := _simd_mask(simd.lanes_eq(chunk0, simd.u8x16('@'))) & before
+			has_e2 = (_simd_mask(simd.lanes_eq(chunk0, simd.u8x16(0xE2))) & before) != 0
+			content_end := close_slash - 1
+			if intrinsics.unlikely(at_m != 0 && !l.trivia.skip_trivia && content_end - content_start >= 8 && raw[content_start] != '!') {
+				has_legal_tag = _scan_legal_tag_mask(raw, content_start, content_end, at_m)
+			}
+		} else {
+			has_at: bool
+			close_slash, has_line_break, has_at, has_e2 = _skip_block_comment_multi(raw, content_start, n, true, chunk0, star_m0)
+			if intrinsics.unlikely(has_at && close_slash >= 0 && !l.trivia.skip_trivia && raw[content_start] != '!') {
+				has_legal_tag = _scan_legal_tag(raw, content_start, close_slash - 1)
+			}
+		}
+	} else {
+		has_at: bool
+		close_slash, has_line_break, has_at, has_e2 = _skip_block_comment_multi(raw, content_start, n, false, {}, 0)
+		if intrinsics.unlikely(has_at && close_slash >= 0 && !l.trivia.skip_trivia && content_start < close_slash - 1 && raw[content_start] != '!') {
+			has_legal_tag = _scan_legal_tag(raw, content_start, close_slash - 1)
 		}
 	}
 
@@ -355,11 +473,6 @@ _skip_block_comment :: proc(l: ^Lexer) -> Token_Kind #no_bounds_check {
 		l.pos = u32(n)
 		_emit_error(l, diag.DIAG_L_UNTERMINATED_COMMENT, "unterminated_comment", l.token_start, l.pos)
 		return .Eof
-	}
-
-	has_legal_tag := false
-	if has_at && !l.trivia.skip_trivia && content_start < content_end && raw[content_start] != '!' {
-		has_legal_tag = _scan_legal_tag(raw, content_start, content_end)
 	}
 
 	l.pos = u32(close_slash + 1)
@@ -380,7 +493,7 @@ _skip_block_comment :: proc(l: ^Lexer) -> Token_Kind #no_bounds_check {
 // --- Internal RegExp scanner ---
 
 @(private = "file", require_results)
-_read_regex :: proc(l: ^Lexer) -> (pattern_end: u32, flags: RegExp_Flags) {
+_read_regex :: proc "contextless" (l: ^Lexer) -> (pattern_end: u32, flags: RegExp_Flags) {
 	terminated := _read_regex_pattern(l)
 	if !terminated {
 		return l.pos, {}
@@ -443,7 +556,7 @@ _read_regex :: proc(l: ^Lexer) -> (pattern_end: u32, flags: RegExp_Flags) {
 }
 
 @(private = "file", require_results)
-_read_regex_pattern :: proc(l: ^Lexer) -> bool {
+_read_regex_pattern :: proc "contextless" (l: ^Lexer) -> bool {
 	bytes := l.bytes
 	n := len(bytes)
 	raw := raw_data(bytes)
@@ -559,7 +672,7 @@ _byte_to_regex_flag :: #force_inline proc "contextless" (b: u8) -> (RegExp_Flag,
 
 // Scan ASCII identifier starting at l.pos (caller guaranteed l.bytes[l.pos] is ASCII ID start).
 @(private, require_results)
-_read_ascii_ident :: proc(l: ^Lexer, $CHECK_KEYWORD: bool) -> Token_Kind {
+_read_ascii_ident :: proc "contextless" (l: ^Lexer, $CHECK_KEYWORD: bool) -> Token_Kind {
 	start := l.pos
 	l.pos = _scan_ascii_id_continue(l.bytes, start + 1)
 
@@ -582,13 +695,13 @@ _read_ascii_ident :: proc(l: ^Lexer, $CHECK_KEYWORD: bool) -> Token_Kind {
 
 // Scan an identifier beginning with `\` unicode escape (l.pos is on `\`).
 @(private, require_results)
-_read_ident_backslash :: proc(l: ^Lexer) -> Token_Kind {
+_read_ident_backslash :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 	return _read_ident_escape_tail(l, l.pos, true, false)
 }
 
 // Scan a `#private` identifier (caller already consumed `#`).
 @(private, require_results)
-_read_private_ident :: proc(l: ^Lexer) -> Token_Kind {
+_read_private_ident :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 	if l.pos >= u32(len(l.bytes)) {
 		_emit_error(l, diag.DIAG_L_UNEXPECTED_CHAR, "unexpected_eof_after_hash", l.token_start, l.pos)
 		return .Undetermined
@@ -640,7 +753,7 @@ _read_private_ident :: proc(l: ^Lexer) -> Token_Kind {
 
 // Handle a non-ASCII UTF-8 leading byte at l.pos (Unicode ident, whitespace, LS/PS, or error).
 @(private, require_results)
-_read_unicode_char :: proc(l: ^Lexer) -> Token_Kind {
+_read_unicode_char :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 	r, w := utf8.decode_rune(l.bytes[l.pos:])
 	if r == utf8.RUNE_ERROR && w == 1 {
 		l.pos += 1
@@ -741,7 +854,7 @@ _scan_ascii_id_continue_simd :: #force_no_inline proc "contextless" (
 }
 
 @(private = "file", require_results)
-_read_ident_unicode_tail :: proc(l: ^Lexer, name_start: u32, is_private: bool) -> Token_Kind {
+_read_ident_unicode_tail :: proc "contextless" (l: ^Lexer, name_start: u32, is_private: bool) -> Token_Kind {
 	r, w := utf8.decode_rune(l.bytes[l.pos:])
 	if !syntax.is_id_continue(r) {
 		if is_private {
@@ -755,7 +868,7 @@ _read_ident_unicode_tail :: proc(l: ^Lexer, name_start: u32, is_private: bool) -
 }
 
 @(private = "file", require_results)
-_read_ident_unicode_loop :: proc(l: ^Lexer, name_start: u32, is_private: bool) -> Token_Kind {
+_read_ident_unicode_loop :: proc "contextless" (l: ^Lexer, name_start: u32, is_private: bool) -> Token_Kind {
 	for l.pos < u32(len(l.bytes)) {
 		b := l.bytes[l.pos]
 		if b < 0x80 {
@@ -778,13 +891,14 @@ _read_ident_unicode_loop :: proc(l: ^Lexer, name_start: u32, is_private: bool) -
 	return .Private_Ident if is_private else .Ident
 }
 
-@(private = "file", require_results)
-_read_ident_escape_tail :: proc(
+@(private = "file", cold, require_results)
+_read_ident_escape_tail :: #force_no_inline proc "contextless" (
 	l: ^Lexer,
 	name_start: u32,
 	is_start_in: bool,
 	is_private: bool,
 ) -> Token_Kind {
+	context = runtime.default_context()
 	sb, sb_err := _ensure_str_builder(l)
 	if sb_err != .None {
 		l.pos = u32(len(l.bytes))
@@ -969,8 +1083,8 @@ _is_legal_tag_at :: #force_inline proc "contextless" (
 }
 
 // Fast SIMD scan for `@license` or `@preserve` inside comment content `[start, end)`.
-@(private = "file", require_results)
-_scan_legal_tag :: proc "contextless" (
+@(private = "file", cold, require_results)
+_scan_legal_tag :: #force_no_inline proc "contextless" (
 	raw: [^]u8,
 	start, end: int,
 ) -> bool #no_bounds_check {
@@ -980,13 +1094,13 @@ _scan_legal_tag :: proc "contextless" (
 	}
 	i := start
 	v_at := simd.u8x16('@')
-	for i + 16 <= limit {
+	for i + 16 <= end {
 		chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
 		m := _simd_mask(simd.lanes_eq(chunk, v_at))
 		for m != 0 {
 			bit := intrinsics.count_trailing_zeros(m)
 			p := i + int(bit >> _SIMD_LANE_SHIFT)
-			if _is_legal_tag_at(raw, p, end) {
+			if p < limit && _is_legal_tag_at(raw, p, end) {
 				return true
 			}
 			m = _simd_clear_lane(m, bit)

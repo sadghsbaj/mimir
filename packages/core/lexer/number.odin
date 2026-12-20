@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package lexer
 
+import "base:runtime"
 import "core:math"
 import "core:mem"
 import "core:strconv"
@@ -25,7 +26,7 @@ ENDS_DECIMAL_INTEGER := [256]bool{
 
 // Read a numeric literal starting with '0' (the leading '0' has already been consumed).
 @(private, require_results)
-_read_zero :: proc(l: ^Lexer) -> Token_Kind {
+_read_zero :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 	b, ok := _peek_byte(l)
 	if !ok {
 		return .Decimal
@@ -65,7 +66,7 @@ _read_zero :: proc(l: ^Lexer) -> Token_Kind {
 
 // Read a decimal numeric literal after its first non-zero digit ('1'..'9') has been consumed.
 @(private, require_results)
-_read_decimal :: proc(l: ^Lexer) -> Token_Kind {
+_read_decimal :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 	if !_read_decimal_digits_after_first_digit(l) {
 		return .Decimal
 	}
@@ -85,7 +86,7 @@ _read_decimal :: proc(l: ^Lexer) -> Token_Kind {
 // Continue a decimal literal from already-scanned digits bytes[start:end] where
 // raw[end] is guaranteed in-bounds, not an ASCII digit, and not in ENDS_DECIMAL_INTEGER.
 @(private, require_results)
-_read_decimal_from :: #force_no_inline proc(l: ^Lexer, start, end: u32) -> Token_Kind #no_bounds_check {
+_read_decimal_from :: #force_no_inline proc "contextless" (l: ^Lexer, start, end: u32) -> Token_Kind #no_bounds_check {
 	l.token_start = start
 	l.pos = end
 	b := raw_data(l.bytes)[end]
@@ -123,7 +124,7 @@ _read_decimal_from :: #force_no_inline proc(l: ^Lexer, start, end: u32) -> Token
 
 // Read a decimal float after `.` where caller already verified the next byte is an ASCII digit.
 @(private, require_results)
-_read_decimal_after_dot :: proc(l: ^Lexer) -> Token_Kind {
+_read_decimal_after_dot :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 	l.pos += 1
 	if !_read_decimal_digits_after_first_digit(l) {
 		return .Float
@@ -153,7 +154,7 @@ _matches_radix_digit :: #force_inline proc "contextless" (b: u8, $KIND: Token_Ki
 }
 
 @(private = "file", require_results)
-_read_non_decimal :: #force_inline proc(l: ^Lexer, $KIND: Token_Kind) -> Token_Kind #no_bounds_check {
+_read_non_decimal :: #force_inline proc "contextless" (l: ^Lexer, $KIND: Token_Kind) -> Token_Kind #no_bounds_check {
 	bytes := l.bytes
 	raw := raw_data(bytes)
 	n := u32(len(bytes))
@@ -215,7 +216,7 @@ _read_non_decimal :: #force_inline proc(l: ^Lexer, $KIND: Token_Kind) -> Token_K
 }
 
 @(private = "file", require_results)
-_read_legacy_octal :: proc(l: ^Lexer) -> Token_Kind #no_bounds_check {
+_read_legacy_octal :: proc "contextless" (l: ^Lexer) -> Token_Kind #no_bounds_check {
 	bytes := l.bytes
 	raw := raw_data(bytes)
 	n := u32(len(bytes))
@@ -264,7 +265,7 @@ _read_legacy_octal :: proc(l: ^Lexer) -> Token_Kind #no_bounds_check {
 }
 
 @(private = "file", require_results)
-_read_decimal_exponent :: proc(l: ^Lexer) -> Token_Kind {
+_read_decimal_exponent :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 	l.pending += {.Has_Exponent}
 	kind := Token_Kind.Pos_Exp
 	if b, ok := _peek_byte(l); ok {
@@ -280,7 +281,7 @@ _read_decimal_exponent :: proc(l: ^Lexer) -> Token_Kind {
 }
 
 @(private = "file")
-_read_decimal_digits :: proc(l: ^Lexer) {
+_read_decimal_digits :: proc "contextless" (l: ^Lexer) {
 	b, ok := _peek_byte(l)
 	if !ok || b < '0' || b > '9' {
 		if ok && b == '_' {
@@ -304,7 +305,7 @@ _read_decimal_digits :: proc(l: ^Lexer) {
 
 // Returns true if scanning finished cleanly without a separator error.
 @(private = "file", require_results)
-_read_decimal_digits_after_first_digit :: proc(l: ^Lexer) -> bool #no_bounds_check {
+_read_decimal_digits_after_first_digit :: proc "contextless" (l: ^Lexer) -> bool #no_bounds_check {
 	bytes := l.bytes
 	raw := raw_data(bytes)
 	n := u32(len(bytes))
@@ -338,7 +339,7 @@ _read_decimal_digits_after_first_digit :: proc(l: ^Lexer) -> bool #no_bounds_che
 }
 
 @(private = "file", require_results)
-_decimal_literal_after_decimal_point_after_digits :: proc(l: ^Lexer) -> Token_Kind {
+_decimal_literal_after_decimal_point_after_digits :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 	if b, ok := _peek_byte(l); ok && b >= '0' && b <= '9' {
 		l.pos += 1
 		if !_read_decimal_digits_after_first_digit(l) {
@@ -357,7 +358,7 @@ _decimal_literal_after_decimal_point_after_digits :: proc(l: ^Lexer) -> Token_Ki
 }
 
 @(private = "file", require_results)
-_optional_exponent :: proc(l: ^Lexer) -> (Token_Kind, bool) {
+_optional_exponent :: proc "contextless" (l: ^Lexer) -> (Token_Kind, bool) {
 	if b, ok := _peek_byte(l); ok && (b == 'e' || b == 'E') {
 		l.pos += 1
 		return _read_decimal_exponent(l), true
@@ -390,7 +391,7 @@ _skip_invalid_radix_digits :: proc "contextless" (l: ^Lexer, $KIND: Token_Kind) 
 }
 
 @(private = "file", require_results)
-_check_after_numeric_literal :: proc(l: ^Lexer, kind: Token_Kind) -> Token_Kind #no_bounds_check {
+_check_after_numeric_literal :: proc "contextless" (l: ^Lexer, kind: Token_Kind) -> Token_Kind #no_bounds_check {
 	pos := l.pos
 	n := u32(len(l.bytes))
 	if pos >= n {
@@ -442,7 +443,7 @@ _check_after_numeric_literal :: proc(l: ^Lexer, kind: Token_Kind) -> Token_Kind 
 // Parse an integer token raw text (Decimal, Binary, Octal including legacy octal, or Hex) into f64.
 // Uses fast u64 loops with single-rounding IEEE-754 55-bit + sticky-bit slow path for > u64::MAX.
 @(require_results)
-parse_int :: proc(raw: string, kind: Token_Kind, has_separator: bool) -> (f64, bool) {
+parse_int :: proc "contextless" (raw: string, kind: Token_Kind, has_separator: bool) -> (f64, bool) {
 	if len(raw) == 0 {
 		return 0, false
 	}
@@ -476,7 +477,7 @@ parse_int :: proc(raw: string, kind: Token_Kind, has_separator: bool) -> (f64, b
 // Parse a floating-point / exponential token raw text into f64.
 // Odin's core:strconv.parse_f64 handles `_` numeric separators natively with zero allocations.
 @(require_results)
-parse_float :: proc(raw: string, has_separator: bool, allocator: mem.Allocator) -> (f64, bool) {
+parse_float :: proc "contextless" (raw: string, has_separator: bool, allocator: mem.Allocator) -> (f64, bool) {
 	_ = has_separator
 	_ = allocator
 	if len(raw) == 0 {
@@ -698,7 +699,7 @@ _radix_digit_value :: #force_inline proc "contextless" (b: u8) -> u8 {
 }
 
 @(private = "file", require_results)
-_parse_decimal_int :: #force_inline proc(raw: string, has_separator: bool) -> (f64, bool) #no_bounds_check {
+_parse_decimal_int :: #force_inline proc "contextless" (raw: string, has_separator: bool) -> (f64, bool) #no_bounds_check {
 	MAX_FAST_DEC_LEN :: 19
 
 	if len(raw) <= MAX_FAST_DEC_LEN {
@@ -736,7 +737,7 @@ _parse_decimal_int :: #force_inline proc(raw: string, has_separator: bool) -> (f
 }
 
 @(private = "file", cold, require_results)
-_parse_decimal_int_slow :: #force_no_inline proc(raw: string, has_separator: bool) -> (f64, bool) #no_bounds_check {
+_parse_decimal_int_slow :: #force_no_inline proc "contextless" (raw: string, has_separator: bool) -> (f64, bool) #no_bounds_check {
 	MAX_FAST_DEC_LEN :: 19
 
 	// Strip leading zeros and separators into a 320-byte stack buffer (any > 309-digit decimal overflows f64).
@@ -787,7 +788,8 @@ _parse_decimal_int_slow :: #force_no_inline proc(raw: string, has_separator: boo
 
 // Parse an already-validated decimal float string using ECMAScript overflow semantics (+Inf is valid).
 @(private = "file", require_results)
-_parse_f64_ecma :: #force_inline proc(s: string) -> (f64, bool) {
+_parse_f64_ecma :: #force_no_inline proc "contextless" (s: string) -> (f64, bool) {
+	context = runtime.default_context()
 	nr: int
 	val, ok := strconv.parse_f64(s, &nr)
 	if ok {

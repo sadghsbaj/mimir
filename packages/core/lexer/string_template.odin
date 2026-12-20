@@ -2,6 +2,7 @@
 package lexer
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 import "core:simd"
 import "core:unicode/utf8"
@@ -21,7 +22,7 @@ Template_Cooked :: struct {
 
 // Re-tokenize a closing `}` token as Template_Middle (`}...${`) or Template_Tail (`}...``).
 @(require_results)
-next_template_substitution_tail :: proc(l: ^Lexer) -> Token {
+next_template_substitution_tail :: proc "contextless" (l: ^Lexer) -> Token {
 	l.token_start = l.pos - 1
 	kind := _read_template_literal(l, .Template_Middle, .Template_Tail)
 	return _finish_next_retokenized(l, kind)
@@ -61,7 +62,7 @@ _token_string_value_escaped :: proc "contextless" (l: ^Lexer, tok: Token) -> str
 
 // Return the decoded cooked value of a template token (No_Sub_Template, Template_Head, Middle, Tail).
 @(require_results)
-token_template_cooked :: proc(l: ^Lexer, tok: Token) -> Template_Cooked {
+token_template_cooked :: proc "contextless" (l: ^Lexer, tok: Token) -> Template_Cooked {
 	if .Escaped in tok.flags {
 		if l == nil {
 			return Template_Cooked{value = str.JS_String(""), valid = false}
@@ -82,7 +83,7 @@ token_template_cooked :: proc(l: ^Lexer, tok: Token) -> Template_Cooked {
 // Return the ECMAScript raw template value (with CRLF and lone CR normalized to LF).
 // Returns (raw, owned=false, .None) zero-copy when no '\r' is present; otherwise allocates on allocator.
 @(require_results)
-token_template_raw :: proc(
+token_template_raw :: proc "contextless" (
 	l: ^Lexer,
 	tok: Token,
 	allocator: mem.Allocator,
@@ -94,10 +95,23 @@ token_template_raw :: proc(
 	inner := _template_inner_raw(l, tok)
 	bytes := transmute([]u8)inner
 	first_cr := _find_byte_simd(bytes, '\r')
-	if first_cr < 0 {
+	if intrinsics.likely(first_cr < 0) {
 		return inner, false, .None
 	}
+	return _token_template_raw_normalize_cr(bytes, first_cr, allocator)
+}
 
+@(private = "file", cold, require_results)
+_token_template_raw_normalize_cr :: #force_no_inline proc "contextless" (
+	bytes: []u8,
+	first_cr: int,
+	allocator: mem.Allocator,
+) -> (
+	raw: string,
+	owned: bool,
+	err: mem.Allocator_Error,
+) {
+	context = runtime.default_context()
 	buf, alloc_err := non_zero_make([]u8, len(bytes), allocator)
 	if alloc_err != .None {
 		return "", false, alloc_err
@@ -141,7 +155,7 @@ token_template_raw :: proc(
 
 // Read a single- or double-quoted string literal (l.pos is on the opening quote).
 @(private, require_results)
-_read_string_literal :: #force_inline proc(l: ^Lexer, $QUOTE: u8) -> Token_Kind {
+_read_string_literal :: #force_inline proc "contextless" (l: ^Lexer, $QUOTE: u8) -> Token_Kind {
 	l.pos += 1
 	content_start := l.pos
 
@@ -555,8 +569,9 @@ _try_decode_escape_to_slab :: #force_inline proc "contextless" (
 	}
 }
 
-@(private = "file", require_results)
-_read_string_escaped :: #force_no_inline proc(l: ^Lexer, content_start: u32, $QUOTE: u8) -> Token_Kind {
+@(private = "file", cold, require_results)
+_read_string_escaped :: #force_no_inline proc "contextless" (l: ^Lexer, content_start: u32, $QUOTE: u8) -> Token_Kind {
+	context = runtime.default_context()
 	bytes := l.bytes
 	n := u32(len(bytes))
 
@@ -761,7 +776,7 @@ _read_string_escaped_slow :: #force_no_inline proc(
 
 // Read template literal after opening `` ` `` or `}`.
 @(private, require_results)
-_read_template_literal :: proc(l: ^Lexer, substitute, tail: Token_Kind) -> Token_Kind {
+_read_template_literal :: proc "contextless" (l: ^Lexer, substitute, tail: Token_Kind) -> Token_Kind {
 	content_start := l.pos
 
 	for {
@@ -916,14 +931,15 @@ _scan_template_special :: #force_inline proc "contextless" (
 	return u32(n), 0, false
 }
 
-@(private = "file", require_results)
-_read_template_escaped :: #force_no_inline proc(
+@(private = "file", cold, require_results)
+_read_template_escaped :: #force_no_inline proc "contextless" (
 	l: ^Lexer,
 	content_start: u32,
 	first_hit_pos: u32,
 	first_hit_byte: u8,
 	substitute, tail: Token_Kind,
 ) -> Token_Kind {
+	context = runtime.default_context()
 	bytes := l.bytes
 	n := u32(len(bytes))
 	prefix_len := int(first_hit_pos - content_start)
