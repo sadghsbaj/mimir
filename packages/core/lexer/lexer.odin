@@ -729,38 +729,18 @@ _next_token_lower_into :: #force_no_inline proc "contextless" (l: ^Lexer, raw: [
 	scan := pos + 1
 	end: u32
 	stop: u8
-	when ODIN_ARCH == .amd64 {
-		if intrinsics.likely(scan + 4 <= n) {
-			if c0 := raw[scan]; !ASCII_ID_CONTINUE_LUT[c0] {
-				end, stop = scan, c0
-			} else if c1 := raw[scan + 1]; !ASCII_ID_CONTINUE_LUT[c1] {
-				end, stop = scan + 1, c1
-			} else if c2 := raw[scan + 2]; !ASCII_ID_CONTINUE_LUT[c2] {
-				end, stop = scan + 2, c2
-			} else if c3 := raw[scan + 3]; !ASCII_ID_CONTINUE_LUT[c3] {
-				end, stop = scan + 3, c3
-			} else {
-				_finish_lower_long_into(l, pos, scan + 4, out_cur, {})
-				return
-			}
+	if intrinsics.likely(scan + 16 <= n) {
+		m := _simd_non_ident_mask(intrinsics.unaligned_load((^simd.u8x16)(raw[scan:])))
+		if intrinsics.likely(m != 0) {
+			end = scan + _simd_first_lane(m)
+			stop = raw[end]
 		} else {
-			_finish_lower_long_into(l, pos, scan, out_cur, {})
+			_finish_lower_long_into(l, pos, scan + 16, out_cur, {})
 			return
 		}
 	} else {
-		if intrinsics.likely(scan + 16 <= n) {
-			m := _simd_non_ident_mask(intrinsics.unaligned_load((^simd.u8x16)(raw[scan:])))
-			if intrinsics.likely(m != 0) {
-				end = scan + _simd_first_lane(m)
-				stop = raw[end]
-			} else {
-				_finish_lower_long_into(l, pos, scan + 16, out_cur, {})
-				return
-			}
-		} else {
-			_finish_lower_long_into(l, pos, scan, out_cur, {})
-			return
-		}
+		_finish_lower_long_into(l, pos, scan, out_cur, {})
+		return
 	}
 	if intrinsics.unlikely(stop >= 0x80 || stop == '\\') {
 		_advance_kwd_slow_into(l, pos, out_cur)
@@ -781,38 +761,18 @@ _next_token_upper_into :: #force_no_inline proc "contextless" (l: ^Lexer, raw: [
 	scan := pos + 1
 	end: u32
 	stop: u8
-	when ODIN_ARCH == .amd64 {
-		if intrinsics.likely(scan + 4 <= n) {
-			if c0 := raw[scan]; !ASCII_ID_CONTINUE_LUT[c0] {
-				end, stop = scan, c0
-			} else if c1 := raw[scan + 1]; !ASCII_ID_CONTINUE_LUT[c1] {
-				end, stop = scan + 1, c1
-			} else if c2 := raw[scan + 2]; !ASCII_ID_CONTINUE_LUT[c2] {
-				end, stop = scan + 2, c2
-			} else if c3 := raw[scan + 3]; !ASCII_ID_CONTINUE_LUT[c3] {
-				end, stop = scan + 3, c3
-			} else {
-				_finish_ident_long_into(l, pos, scan + 4, out_cur, {})
-				return
-			}
+	if intrinsics.likely(scan + 16 <= n) {
+		m := _simd_non_ident_mask(intrinsics.unaligned_load((^simd.u8x16)(raw[scan:])))
+		if intrinsics.likely(m != 0) {
+			end = scan + _simd_first_lane(m)
+			stop = raw[end]
 		} else {
-			_finish_ident_long_into(l, pos, scan, out_cur, {})
+			_finish_ident_long_into(l, pos, scan + 16, out_cur, {})
 			return
 		}
 	} else {
-		if intrinsics.likely(scan + 16 <= n) {
-			m := _simd_non_ident_mask(intrinsics.unaligned_load((^simd.u8x16)(raw[scan:])))
-			if intrinsics.likely(m != 0) {
-				end = scan + _simd_first_lane(m)
-				stop = raw[end]
-			} else {
-				_finish_ident_long_into(l, pos, scan + 16, out_cur, {})
-				return
-			}
-		} else {
-			_finish_ident_long_into(l, pos, scan, out_cur, {})
-			return
-		}
+		_finish_ident_long_into(l, pos, scan, out_cur, {})
+		return
 	}
 	if intrinsics.unlikely(stop >= 0x80 || stop == '\\') {
 		_advance_idt_slow_into(l, pos, out_cur)
@@ -842,54 +802,26 @@ _next_token_nl_into :: #force_no_inline proc "contextless" (l: ^Lexer, raw: [^]u
 		scan := next_pos + 1
 		end: u32
 		stop: u8
-		when ODIN_ARCH == .amd64 {
-			if intrinsics.likely(scan + 4 <= n) {
-				if c0 := raw[scan]; !ASCII_ID_CONTINUE_LUT[c0] {
-					end, stop = scan, c0
-				} else if c1 := raw[scan + 1]; !ASCII_ID_CONTINUE_LUT[c1] {
-					end, stop = scan + 1, c1
-				} else if c2 := raw[scan + 2]; !ASCII_ID_CONTINUE_LUT[c2] {
-					end, stop = scan + 2, c2
-				} else if c3 := raw[scan + 3]; !ASCII_ID_CONTINUE_LUT[c3] {
-					end, stop = scan + 3, c3
-				} else {
-					if tag == FAST_KW_LOWER {
-						_finish_lower_long_into(l, next_pos, scan + 4, out_cur, {.On_New_Line})
-					} else {
-						_finish_ident_long_into(l, next_pos, scan + 4, out_cur, {.On_New_Line})
-					}
-					return
-				}
+		if intrinsics.likely(scan + 16 <= n) {
+			m := _simd_non_ident_mask(intrinsics.unaligned_load((^simd.u8x16)(raw[scan:])))
+			if intrinsics.likely(m != 0) {
+				end = scan + _simd_first_lane(m)
+				stop = raw[end]
 			} else {
 				if tag == FAST_KW_LOWER {
-					_finish_lower_long_into(l, next_pos, scan, out_cur, {.On_New_Line})
+					_finish_lower_long_into(l, next_pos, scan + 16, out_cur, {.On_New_Line})
 				} else {
-					_finish_ident_long_into(l, next_pos, scan, out_cur, {.On_New_Line})
+					_finish_ident_long_into(l, next_pos, scan + 16, out_cur, {.On_New_Line})
 				}
 				return
 			}
 		} else {
-			if intrinsics.likely(scan + 16 <= n) {
-				m := _simd_non_ident_mask(intrinsics.unaligned_load((^simd.u8x16)(raw[scan:])))
-				if intrinsics.likely(m != 0) {
-					end = scan + _simd_first_lane(m)
-					stop = raw[end]
-				} else {
-					if tag == FAST_KW_LOWER {
-						_finish_lower_long_into(l, next_pos, scan + 16, out_cur, {.On_New_Line})
-					} else {
-						_finish_ident_long_into(l, next_pos, scan + 16, out_cur, {.On_New_Line})
-					}
-					return
-				}
+			if tag == FAST_KW_LOWER {
+				_finish_lower_long_into(l, next_pos, scan, out_cur, {.On_New_Line})
 			} else {
-				if tag == FAST_KW_LOWER {
-					_finish_lower_long_into(l, next_pos, scan, out_cur, {.On_New_Line})
-				} else {
-					_finish_ident_long_into(l, next_pos, scan, out_cur, {.On_New_Line})
-				}
-				return
+				_finish_ident_long_into(l, next_pos, scan, out_cur, {.On_New_Line})
 			}
+			return
 		}
 		if intrinsics.unlikely(stop >= 0x80 || stop == '\\') {
 			_advance_lin_slow_into(l, next_pos, out_cur)
@@ -945,38 +877,18 @@ _advance_ident_name_nl_into :: #force_no_inline proc "contextless" (l: ^Lexer, r
 		scan := next_pos + 1
 		end: u32
 		stop: u8
-		when ODIN_ARCH == .amd64 {
-			if intrinsics.likely(scan + 4 <= n) {
-				if c0 := raw[scan]; !ASCII_ID_CONTINUE_LUT[c0] {
-					end, stop = scan, c0
-				} else if c1 := raw[scan + 1]; !ASCII_ID_CONTINUE_LUT[c1] {
-					end, stop = scan + 1, c1
-				} else if c2 := raw[scan + 2]; !ASCII_ID_CONTINUE_LUT[c2] {
-					end, stop = scan + 2, c2
-				} else if c3 := raw[scan + 3]; !ASCII_ID_CONTINUE_LUT[c3] {
-					end, stop = scan + 3, c3
-				} else {
-					_finish_ident_long_into(l, next_pos, scan + 4, out_cur, {.On_New_Line})
-					return
-				}
+		if intrinsics.likely(scan + 16 <= n) {
+			m := _simd_non_ident_mask(intrinsics.unaligned_load((^simd.u8x16)(raw[scan:])))
+			if intrinsics.likely(m != 0) {
+				end = scan + _simd_first_lane(m)
+				stop = raw[end]
 			} else {
-				_finish_ident_long_into(l, next_pos, scan, out_cur, {.On_New_Line})
+				_finish_ident_long_into(l, next_pos, scan + 16, out_cur, {.On_New_Line})
 				return
 			}
 		} else {
-			if intrinsics.likely(scan + 16 <= n) {
-				m := _simd_non_ident_mask(intrinsics.unaligned_load((^simd.u8x16)(raw[scan:])))
-				if intrinsics.likely(m != 0) {
-					end = scan + _simd_first_lane(m)
-					stop = raw[end]
-				} else {
-					_finish_ident_long_into(l, next_pos, scan + 16, out_cur, {.On_New_Line})
-					return
-				}
-			} else {
-				_finish_ident_long_into(l, next_pos, scan, out_cur, {.On_New_Line})
-				return
-			}
+			_finish_ident_long_into(l, next_pos, scan, out_cur, {.On_New_Line})
+			return
 		}
 		if intrinsics.unlikely(stop >= 0x80 || stop == '\\') {
 			_advance_lin_slow_into(l, next_pos, out_cur)
@@ -1029,38 +941,18 @@ advance_ident_name_token_into :: #force_no_inline proc "contextless" (l: ^Lexer,
 		scan := pos + 1
 		end: u32
 		stop: u8
-		when ODIN_ARCH == .amd64 {
-			if intrinsics.likely(scan + 4 <= n) {
-				if c0 := raw[scan]; !ASCII_ID_CONTINUE_LUT[c0] {
-					end, stop = scan, c0
-				} else if c1 := raw[scan + 1]; !ASCII_ID_CONTINUE_LUT[c1] {
-					end, stop = scan + 1, c1
-				} else if c2 := raw[scan + 2]; !ASCII_ID_CONTINUE_LUT[c2] {
-					end, stop = scan + 2, c2
-				} else if c3 := raw[scan + 3]; !ASCII_ID_CONTINUE_LUT[c3] {
-					end, stop = scan + 3, c3
-				} else {
-					_finish_ident_long_into(l, pos, scan + 4, out_cur, {})
-					return
-				}
+		if intrinsics.likely(scan + 16 <= n) {
+			m := _simd_non_ident_mask(intrinsics.unaligned_load((^simd.u8x16)(raw[scan:])))
+			if intrinsics.likely(m != 0) {
+				end = scan + _simd_first_lane(m)
+				stop = raw[end]
 			} else {
-				_finish_ident_long_into(l, pos, scan, out_cur, {})
+				_finish_ident_long_into(l, pos, scan + 16, out_cur, {})
 				return
 			}
 		} else {
-			if intrinsics.likely(scan + 16 <= n) {
-				m := _simd_non_ident_mask(intrinsics.unaligned_load((^simd.u8x16)(raw[scan:])))
-				if intrinsics.likely(m != 0) {
-					end = scan + _simd_first_lane(m)
-					stop = raw[end]
-				} else {
-					_finish_ident_long_into(l, pos, scan + 16, out_cur, {})
-					return
-				}
-			} else {
-				_finish_ident_long_into(l, pos, scan, out_cur, {})
-				return
-			}
+			_finish_ident_long_into(l, pos, scan, out_cur, {})
+			return
 		}
 		if intrinsics.unlikely(stop >= 0x80 || stop == '\\') {
 			_advance_idt_slow_into(l, pos, out_cur)
