@@ -103,12 +103,13 @@ test_version_help_and_unknown_args :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(c.stdout, "validate"))
 		testing.expect(t, strings.contains(c.stdout, "init"))
 		testing.expect(t, strings.contains(c.stdout, "schema"))
+		testing.expect(t, strings.contains(c.stdout, "skill"))
 		testing.expect(t, strings.contains(c.stdout, "version"))
 		testing.expect_value(t, len(c.stderr), 0)
 	}
 
 	// Per-command help
-	for cmd in ([?]string{"check", "validate", "init", "schema", "version"}) {
+	for cmd in ([?]string{"check", "validate", "init", "schema", "skill", "version"}) {
 		c1 := _run_capture({"help", cmd}, ".", alloc)
 		defer _capture_destroy(&c1)
 		testing.expect_value(t, c1.code, Exit_Code.Ok)
@@ -816,5 +817,232 @@ warnings_as_errors = true
 		}
 		testing.expect(t, saw_a_warn, "src/warn_only/A.svelte must remain a warning")
 		testing.expect(t, saw_b_err, "src/strict/B.svelte must be promoted to an error by [[overrides]]")
+	}
+}
+
+@(test)
+test_skill_command :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Unit-check manifest relative-path sanitizer edge cases.
+	testing.expect(t, _is_safe_skill_rel_path("SKILL.md"))
+	testing.expect(t, _is_safe_skill_rel_path("references/config.md"))
+	testing.expect(t, _is_safe_skill_rel_path("references/sub/check.md"))
+	testing.expect(t, !_is_safe_skill_rel_path(""))
+	testing.expect(t, !_is_safe_skill_rel_path("/etc/passwd"))
+	testing.expect(t, !_is_safe_skill_rel_path("../other-skill/SKILL.md"))
+	testing.expect(t, !_is_safe_skill_rel_path("references/../custom-notes.md"))
+	testing.expect(t, !_is_safe_skill_rel_path("./SKILL.md"))
+	testing.expect(t, !_is_safe_skill_rel_path("references//config.md"))
+	testing.expect(t, !_is_safe_skill_rel_path("references/"))
+	testing.expect(t, !_is_safe_skill_rel_path("references\\old.md"))
+	testing.expect(t, !_is_safe_skill_rel_path("bad\x00name.md"))
+	testing.expect(t, !_is_safe_skill_rel_path("C:evil.md"))
+	testing.expect(t, !_is_safe_skill_rel_path(".mimir-skill-manifest"))
+
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-skill-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "empty_proj"}, alloc)
+	defer delete(proj, alloc)
+	testing.expect_value(t, os.make_directory(proj), nil)
+
+	// 1. Fresh `mimir skill` creates `.agents/skills/mimir/` from scratch even when `.agents/` does not exist.
+	{
+		c := _run_capture({"skill"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect_value(
+			t,
+			c.stdout,
+			"ok: synced mimir skill -> .agents/skills/mimir (3 files: 3 written, 0 unchanged, 0 removed)\n",
+		)
+
+		skill_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
+		defer delete(skill_md_path, alloc)
+		cfg_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "config.md"}, alloc)
+		defer delete(cfg_md_path, alloc)
+		chk_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "check.md"}, alloc)
+		defer delete(chk_md_path, alloc)
+		manifest_path, _ := os.join_path({proj, ".agents", "skills", "mimir", ".mimir-skill-manifest"}, alloc)
+		defer delete(manifest_path, alloc)
+
+		skill_bytes, r1 := os.read_entire_file(skill_md_path, alloc)
+		testing.expect_value(t, r1, nil)
+		defer delete(skill_bytes, alloc)
+		testing.expect_value(t, string(skill_bytes), EMBEDDED_SKILL_FILES[0].content)
+
+		cfg_bytes, r2 := os.read_entire_file(cfg_md_path, alloc)
+		testing.expect_value(t, r2, nil)
+		defer delete(cfg_bytes, alloc)
+		testing.expect_value(t, string(cfg_bytes), EMBEDDED_SKILL_FILES[1].content)
+
+		chk_bytes, r3 := os.read_entire_file(chk_md_path, alloc)
+		testing.expect_value(t, r3, nil)
+		defer delete(chk_bytes, alloc)
+		testing.expect_value(t, string(chk_bytes), EMBEDDED_SKILL_FILES[2].content)
+
+		mf_bytes, r4 := os.read_entire_file(manifest_path, alloc)
+		testing.expect_value(t, r4, nil)
+		defer delete(mf_bytes, alloc)
+		testing.expect_value(t, string(mf_bytes), "SKILL.md\nreferences/config.md\nreferences/check.md\n")
+	}
+
+	// 2. Second run (`mimir skill sync`) is idempotent: 0 written, 3 unchanged, 0 removed.
+	{
+		c := _run_capture({"skill", "sync"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect_value(
+			t,
+			c.stdout,
+			"ok: synced mimir skill -> .agents/skills/mimir (3 files: 0 written, 3 unchanged, 0 removed)\n",
+		)
+	}
+
+	// 3. Preserve sibling skills & custom untracked user files; remove stale managed files; reject tampered traversal.
+	sibling_content := "---\nname: other-skill\n---\nDO NOT TOUCH\n"
+	custom_content := "# user custom notes\nkeep forever\n"
+	_write_file(t, proj, {".agents", "skills", "other-skill", "SKILL.md"}, sibling_content, alloc)
+	_write_file(t, proj, {".agents", "skills", "mimir", "custom-notes.md"}, custom_content, alloc)
+	_write_file(t, proj, {".agents", "skills", "mimir", "references", "old.md"}, "obsolete doc\n", alloc)
+
+	// Tamper manifest: include legitimate stale file + dangerous traversal entries.
+	_write_file(
+		t,
+		proj,
+		{".agents", "skills", "mimir", ".mimir-skill-manifest"},
+		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
+		alloc,
+	)
+
+	{
+		c := _run_capture({"skill", "sync"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect_value(
+			t,
+			c.stdout,
+			"ok: synced mimir skill -> .agents/skills/mimir (3 files: 0 written, 3 unchanged, 1 removed)\n",
+		)
+
+		// Stale managed file MUST be removed.
+		old_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "old.md"}, alloc)
+		defer delete(old_path, alloc)
+		testing.expect(t, !os.exists(old_path), "stale managed file references/old.md must be removed")
+
+		// Sibling skill MUST remain byte-for-byte untouched.
+		sib_path, _ := os.join_path({proj, ".agents", "skills", "other-skill", "SKILL.md"}, alloc)
+		defer delete(sib_path, alloc)
+		sib_bytes, sib_err := os.read_entire_file(sib_path, alloc)
+		testing.expect_value(t, sib_err, nil)
+		defer delete(sib_bytes, alloc)
+		testing.expect_value(t, string(sib_bytes), sibling_content)
+
+		// Custom untracked file inside mimir/ MUST remain byte-for-byte untouched.
+		cust_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "custom-notes.md"}, alloc)
+		defer delete(cust_path, alloc)
+		cust_bytes, cust_err := os.read_entire_file(cust_path, alloc)
+		testing.expect_value(t, cust_err, nil)
+		defer delete(cust_bytes, alloc)
+		testing.expect_value(t, string(cust_bytes), custom_content)
+
+		// Manifest MUST be rewritten cleanly without stale or tampered entries.
+		mf_path, _ := os.join_path({proj, ".agents", "skills", "mimir", ".mimir-skill-manifest"}, alloc)
+		defer delete(mf_path, alloc)
+		mf_bytes, mf_err := os.read_entire_file(mf_path, alloc)
+		testing.expect_value(t, mf_err, nil)
+		defer delete(mf_bytes, alloc)
+		testing.expect_value(t, string(mf_bytes), "SKILL.md\nreferences/config.md\nreferences/check.md\n")
+	}
+
+	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 2 unchanged, 0 removed).
+	_write_file(t, proj, {".agents", "skills", "mimir", "SKILL.md"}, "# outdated old skill\n", alloc)
+	{
+		c := _run_capture({"skill", "sync"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(
+			t,
+			c.stdout,
+			"ok: synced mimir skill -> .agents/skills/mimir (3 files: 1 written, 2 unchanged, 0 removed)\n",
+		)
+
+		skill_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
+		defer delete(skill_md_path, alloc)
+		skill_bytes, r_err := os.read_entire_file(skill_md_path, alloc)
+		testing.expect_value(t, r_err, nil)
+		defer delete(skill_bytes, alloc)
+		testing.expect_value(t, string(skill_bytes), EMBEDDED_SKILL_FILES[0].content)
+	}
+
+	// 5. Custom base directory via `--dir .claude/skills` writes cleanly to `.claude/skills/mimir/`.
+	{
+		c := _run_capture({"skill", "--dir", ".claude/skills"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect_value(
+			t,
+			c.stdout,
+			"ok: synced mimir skill -> .claude/skills/mimir (3 files: 3 written, 0 unchanged, 0 removed)\n",
+		)
+
+		claude_skill, _ := os.join_path({proj, ".claude", "skills", "mimir", "SKILL.md"}, alloc)
+		defer delete(claude_skill, alloc)
+		testing.expect(t, os.is_file(claude_skill))
+
+		claude_chk, _ := os.join_path({proj, ".claude", "skills", "mimir", "references", "check.md"}, alloc)
+		defer delete(claude_chk, alloc)
+		testing.expect(t, os.is_file(claude_chk))
+	}
+	{
+		c := _run_capture({"skill", "sync", "--dir=.claude/skills/"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(
+			t,
+			c.stdout,
+			"ok: synced mimir skill -> .claude/skills/mimir (3 files: 0 written, 3 unchanged, 0 removed)\n",
+		)
+	}
+
+	// 6. Bad args fail fast with exit 2.
+	{
+		c1 := _run_capture({"skill", "bogus"}, proj, alloc)
+		defer _capture_destroy(&c1)
+		testing.expect_value(t, c1.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c1.stderr, "unknown subcommand"))
+
+		c2 := _run_capture({"skill", "sync", "extra"}, proj, alloc)
+		defer _capture_destroy(&c2)
+		testing.expect_value(t, c2.code, Exit_Code.Usage_Or_Config)
+
+		c3 := _run_capture({"skill", "--dir", ""}, proj, alloc)
+		defer _capture_destroy(&c3)
+		testing.expect_value(t, c3.code, Exit_Code.Usage_Or_Config)
+
+		c4 := _run_capture({"skill", "--dir"}, proj, alloc)
+		defer _capture_destroy(&c4)
+		testing.expect_value(t, c4.code, Exit_Code.Usage_Or_Config)
+
+		c5 := _run_capture({"skill", "--dir="}, proj, alloc)
+		defer _capture_destroy(&c5)
+		testing.expect_value(t, c5.code, Exit_Code.Usage_Or_Config)
+
+		c6 := _run_capture({"skill", "--dir", "bad\x00dir"}, proj, alloc)
+		defer _capture_destroy(&c6)
+		testing.expect_value(t, c6.code, Exit_Code.Usage_Or_Config)
+
+		c7 := _run_capture({"skill", "--unknown"}, proj, alloc)
+		defer _capture_destroy(&c7)
+		testing.expect_value(t, c7.code, Exit_Code.Usage_Or_Config)
 	}
 }

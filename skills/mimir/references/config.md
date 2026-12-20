@@ -1,0 +1,146 @@
+# Mimir Configuration Reference (`mimir.toml`)
+
+## 1. Discovery & Hard Limits
+
+- **Upward discovery:** Starting from `cwd`, walks parent directories looking for `mimir.toml`.
+- **Git boundary:** Stops **after** inspecting the directory containing a `.git` entry (directory or worktree/submodule file) or the filesystem root. Never walks above a `.git` boundary.
+- **Explicit override:** `--config <path>` skips discovery and loads `<path>` directly (resolved relative to `cwd` if relative).
+- **Size cap:** `mimir.toml` (and `init` templates) must be `<= 1048576` bytes (1 MiB); larger files fail with `X9103`.
+- **Fail-fast:** Missing `mimir.toml` exits `2`; syntax or schema errors exit `1` (`mimir validate` / `mimir check`) or `2` (invalid template in `mimir init`).
+
+## 2. Strict Schema Reference
+
+Run `mimir schema [workspace|check|overrides]` anytime to inspect the active binary's exact schema.
+
+### `[workspace]` (required)
+
+| Key | Type | Required | Description |
+|---|---|---|---|
+| `include` | `glob[]` | yes | Glob patterns of workspace files to include (`[]` = all non-ignored files). |
+| `ignore` | `glob[]` | yes | Glob patterns of paths/directories to exclude (`[]` allowed). |
+| `respect_gitignore` | `bool` | yes | Honor `.gitignore` hierarchy during workspace discovery. |
+| `threads` | `int[0..256]` | yes | Worker threads (`0 = auto`, max `256`). |
+
+### `[check]` (optional, opt-in; overridable)
+
+Required only when running `mimir check`.
+
+| Key | Type | Required | Overridable | Description |
+|---|---|---|---|---|
+| `tsconfig` | `string` | yes | no | Path to `tsconfig.json` relative to project root (`""` = workspace-walk mode). |
+| `lib_dir` | `string` | **no** | no | Optional custom TypeScript `lib.*.d.ts` directory (relative to project root or absolute). |
+| `svelte` | `bool` | yes | yes | Enable Svelte component checking (`.svelte`, `.svelte.ts`/`.svelte.js`). |
+| `astro` | `bool` | yes | yes | Enable Astro component checking (`.astro`). |
+| `jsx` | `bool` | yes | yes | Enable JSX/TSX checking (`.jsx`, `.tsx`). |
+| `skip_lib_check` | `bool` | yes | yes | Skip type checking of `.d.ts` declaration files. |
+| `warnings_as_errors` | `bool` | yes | yes | Promote warnings to hard errors (exit `1`). |
+
+### `[[overrides]]` (optional array of tables)
+
+Evaluated in declaration order against `/`-normalized project-root-relative paths; later matching rules win per overridden field.
+
+| Key | Type | Required | Description |
+|---|---|---|---|
+| `files` | `glob[]` | yes (non-empty) | File globs this override applies to. |
+| `[overrides.check]` | table | no | Any subset of `svelte`, `astro`, `jsx`, `skip_lib_check`, `warnings_as_errors`. Setting `tsconfig` or `lib_dir` here fails with `X9111`. |
+
+## 3. Glob & `.gitignore` Semantics
+
+### Glob Syntax (`include`, `ignore`, `overrides.files`)
+Non-backtracking (zero ReDoS) matching over `/`-normalized relative paths:
+- `*`: matches any characters within a single path segment (never `/`).
+- `**`: matches zero or more path segments (`dist/**`, `**/generated/**`).
+- `?`: matches any single character within a segment.
+- `\x`: escapes literal character `x`.
+- Character classes: `[abc]`, `[!abc]` / `[^abc]` (negated), `[a-z]` (ordered range `lo <= hi`, non-empty).
+- Brace alternation: `{a,b}` with **max nesting depth `4`** and **max `64` expansions**.
+- Invalid globs (empty, NUL byte, dangling `\`, unclosed `[` or `{`, unmatched `]` or `}`, inverted range `[z-a]`, depth `> 4`) fail validation with `X9110`.
+
+### `.gitignore` Rules (`respect_gitignore = true`)
+- Leading `#` comments and blank lines are ignored; unescaped trailing spaces are trimmed (`\ ` preserved).
+- Leading `!` negates a prior rule (per `gitignore(5)`, files inside an excluded directory stay excluded).
+- Trailing unescaped `/` matches directories only.
+- Leading or middle `/` anchors the pattern to that `.gitignore`'s directory; patterns with no `/` match the path basename at any depth.
+- Nested `.gitignore` files stack hierarchically (deeper rules override parent rules); `{` and `}` are literal in `.gitignore`.
+
+## 4. Working `mimir.toml` Examples
+
+### Workspace-Only (No `[check]`)
+```toml
+[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 0
+```
+
+### Standard TypeScript + Svelte/Astro with `[[overrides]]`
+```toml
+[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", "dist/**", "build/**"]
+respect_gitignore = true
+threads = 0
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = true
+astro = true
+jsx = true
+skip_lib_check = true
+warnings_as_errors = false
+
+[[overrides]]
+files = ["src/core/**"]
+[overrides.check]
+warnings_as_errors = true
+```
+
+### Workspace-Walk Mode (`tsconfig = ""`)
+```toml
+[workspace]
+include = ["src/**/*.{ts,tsx,svelte}"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 0
+
+[check]
+tsconfig = ""
+svelte = true
+astro = false
+jsx = true
+skip_lib_check = true
+warnings_as_errors = false
+```
+
+## 5. Central Template & `mimir init` Contract
+
+- **Template lookup order:**
+  1. Explicit `--template <path>` (resolved relative to `cwd` if relative).
+  2. `$XDG_CONFIG_HOME/mimir/mimir.toml` (if `XDG_CONFIG_HOME` is set and non-empty).
+  3. `$HOME/.config/mimir/mimir.toml` (if `HOME` is set and non-empty).
+- **Pre-copy validation:** Template bytes are parsed and strictly validated **before** writing anything. An invalid template exits `2` with diagnostics on `stderr` and creates neither `mimir.toml` nor `.mimir/`.
+- **Overwrite guard:** Refuses to overwrite an existing `./mimir.toml` unless `--force` is passed (exit `2`).
+- **Artifacts created:** Copies template verbatim to `./mimir.toml` and creates `./.mimir/` with **no `.gitignore` inside** (keep `.mimir/` tracked in git).
+
+## 6. Config Diagnostic Codes (`X9101..X9113`)
+
+TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9113`:
+
+| Code | Tag | Meaning |
+|---|---|---|
+| `X9101` | `config.not_found` | `mimir.toml` not found (discovery or explicit `--config`). |
+| `X9102` | `config.io_error` | Failed to stat, read, or write config/template/directory. |
+| `X9103` | `config.too_large` | File exceeds 1 MiB (`1048576` bytes) limit. |
+| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `overrides`). |
+| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[[overrides]]`, or `[overrides.check]`. |
+| `X9106` | `config.missing_section` | Required `[workspace]` section missing. |
+| `X9107` | `config.missing_key` | Required key missing in a section or override entry. |
+| `X9108` | `config.type_mismatch` | Value has wrong TOML type (e.g. string instead of bool/int/table/array). |
+| `X9109` | `config.value_out_of_range` | Numeric value out of range (e.g. `workspace.threads` outside `0..=256`). |
+| `X9110` | `config.invalid_glob` | Malformed glob pattern in `include`, `ignore`, or `overrides.files`. |
+| `X9111` | `config.invalid_override` | Non-table override entry, empty `overrides.files`, or non-overridable key (`tsconfig`, `lib_dir`). |
+| `X9112` | `config.template_not_found` / `config.template_error` | Missing or invalid template path during `mimir init`. |
+| `X9113` | `config.already_exists` | `./mimir.toml` already exists without `--force`. |
+
+**Typo suggestions (`X9104` / `X9105`):** Unknown section or key names within case-insensitive Levenshtein distance `<= 2` of a valid key emit `hint="Did you mean \"<key>\"?"` plus a suggestion `Fix_Edit` (`fix?=start..end:"<key>"` in compact mode; `"fix":{"k":"sug","e":[[start,end,"<key>"]]}` in `--json`).
