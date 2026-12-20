@@ -182,10 +182,10 @@ next_id :: #force_inline proc "contextless" (p: ^Parser) -> syntax.Node_Id {
 	return id
 }
 
-// Immutable 256-byte zeroed sink returned by alloc_node ONLY after p.oom_hit is set so in-flight
-// recursive frames can safely unwind without nil dereferences; never written to and never escapes parse.
-@(private = "file", rodata)
-_OOM_ZERO_SINK := [32]u64{}
+// Writable per-thread 256-byte unwind sink returned by `_alloc_ast_slow` ONLY after `p.oom_hit`
+// is set so in-flight recursive frames can safely unwind without nil checks; never escapes parse.
+@(private = "file", thread_local)
+_oom_unwind_sink: [32]u64
 
 // Record arena exhaustion (idempotent): marks p.oom_hit and emits fatal DIAG_X_ENGINE_OOM.
 @(cold)
@@ -202,57 +202,98 @@ handle_oom :: #force_no_inline proc(p: ^Parser) {
 	}
 }
 
-// Allocate an AST node in p.a, assign a dense Node_Id, record kind in present_kinds,
-// and initialize all semantic ID fields (scope_id/symbol_id/reference_id/label_id/class_id) to *_ID_NONE.
-// On arena exhaustion, triggers handle_oom(p) and returns the read-only zeroed unwind sink (which never escapes parse).
-@(require_results)
-alloc_node :: #force_inline proc(p: ^Parser, val: $T, $KIND: ast.Ast_Kind) -> ^T {
-	#assert(size_of(T) <= size_of(_OOM_ZERO_SINK))
-	#assert(align_of(T) <= align_of(type_of(_OOM_ZERO_SINK)))
-	node, _ := arena.alloc_uninit(p.a, T)
-	if intrinsics.likely(node != nil) {
-		node^ = val
-		node.id = next_id(p)
-		p.present_kinds += {KIND}
-		when T == ast.Program {
-			node.scope_id = syntax.SCOPE_ID_NONE
-		} else when T == ast.Ident_Ref {
-			node.reference_id = syntax.REFERENCE_ID_NONE
-		} else when T == ast.Binding_Ident {
-			node.symbol_id = syntax.SYMBOL_ID_NONE
-		} else when T == ast.Label_Ident {
-			node.label_id = syntax.LABEL_ID_NONE
-		} else when T == ast.Arrow_Function_Expr ||
-			T == ast.Block_Stmt ||
-			T == ast.For_Stmt ||
-			T == ast.For_In_Stmt ||
-			T == ast.For_Of_Stmt ||
-			T == ast.With_Stmt ||
-			T == ast.Switch_Stmt ||
-			T == ast.Catch_Clause ||
-			T == ast.Function_Node ||
-			T == ast.Static_Block ||
-			T == ast.Ts_Enum_Declaration ||
-			T == ast.Ts_Enum_Body ||
-			T == ast.Ts_Type_Alias_Declaration ||
-			T == ast.Ts_Interface_Declaration ||
-			T == ast.Ts_Module_Declaration ||
-			T == ast.Ts_Call_Signature_Declaration ||
-			T == ast.Ts_Method_Signature ||
-			T == ast.Ts_Construct_Signature_Declaration ||
-			T == ast.Ts_Conditional_Type ||
-			T == ast.Ts_Constructor_Type ||
-			T == ast.Ts_Function_Type ||
-			T == ast.Ts_Mapped_Type {
-			node.scope_id = syntax.SCOPE_ID_NONE
-		} else when T == ast.Class_Node {
-			node.scope_id = syntax.SCOPE_ID_NONE
-			node.class_id = syntax.CLASS_ID_NONE
-		}
-		return node
+@(private = "file", cold, require_results)
+_alloc_ast_slow :: #force_no_inline proc(p: ^Parser, size: uint, align: uint) -> rawptr {
+	buf, err := arena.alloc_bytes_raw(p.a, size, align)
+	if err == nil && buf != nil {
+		return buf
 	}
 	handle_oom(p)
-	return (^T)(&_OOM_ZERO_SINK[0])
+	return &_oom_unwind_sink[0]
+}
+
+// Single-branch AST bump allocator: eliminates the redundant `node != nil` branch and cold OOM
+// block from all 300+ inlined AST allocation sites. On arena exhaustion, `_alloc_ast_slow` sets
+// `p.oom_hit` and returns `&_oom_unwind_sink[0]` (a thread-local writable unwind sink that never escapes).
+@(private = "file", require_results)
+_alloc_ast_uninit :: #force_inline proc(p: ^Parser, $T: typeid) -> ^T {
+	#assert(size_of(T) <= size_of(_oom_unwind_sink))
+	#assert(align_of(T) <= align_of(type_of(_oom_unwind_sink)))
+	when arena.ASAN_ENABLED {
+		node, _ := arena.alloc_uninit(p.a, T)
+		if intrinsics.likely(node != nil) {
+			return node
+		}
+		handle_oom(p)
+		return (^T)(&_oom_unwind_sink[0])
+	} else {
+		BUMP_SIZE :: (size_of(T) + 7) &~ uint(7)
+		a := p.a
+		cur := a.cur
+		when align_of(T) > 8 {
+			cur = (cur + uintptr(align_of(T) - 1)) &~ uintptr(align_of(T) - 1)
+		}
+		next := cur + uintptr(BUMP_SIZE)
+		if intrinsics.likely(next <= a.end) {
+			a.cur = next
+			return (^T)(cur)
+		}
+		return (^T)(_alloc_ast_slow(p, size_of(T), align_of(T)))
+	}
+}
+
+// Allocate a 1-element uninitialized slice in `p.a` on the single-branch bump fast-path.
+@(require_results)
+alloc_uninit_slice_1 :: #force_inline proc(p: ^Parser, $T: typeid) -> []T #no_bounds_check {
+	ptr := _alloc_ast_uninit(p, T)
+	return ([^]T)(ptr)[:1]
+}
+
+// Allocate an AST node in p.a, assign a dense Node_Id, record kind in present_kinds,
+// and initialize all semantic ID fields (scope_id/symbol_id/reference_id/label_id/class_id) to *_ID_NONE.
+// On arena exhaustion, triggers handle_oom(p) and writes into p.oom_sink (never escapes parse).
+@(require_results)
+alloc_node :: #force_inline proc(p: ^Parser, val: $T, $KIND: ast.Ast_Kind) -> ^T {
+	node := _alloc_ast_uninit(p, T)
+	node^ = val
+	node.id = next_id(p)
+	p.present_kinds += {KIND}
+	when T == ast.Program {
+		node.scope_id = syntax.SCOPE_ID_NONE
+	} else when T == ast.Ident_Ref {
+		node.reference_id = syntax.REFERENCE_ID_NONE
+	} else when T == ast.Binding_Ident {
+		node.symbol_id = syntax.SYMBOL_ID_NONE
+	} else when T == ast.Label_Ident {
+		node.label_id = syntax.LABEL_ID_NONE
+	} else when T == ast.Arrow_Function_Expr ||
+		T == ast.Block_Stmt ||
+		T == ast.For_Stmt ||
+		T == ast.For_In_Stmt ||
+		T == ast.For_Of_Stmt ||
+		T == ast.With_Stmt ||
+		T == ast.Switch_Stmt ||
+		T == ast.Catch_Clause ||
+		T == ast.Function_Node ||
+		T == ast.Static_Block ||
+		T == ast.Ts_Enum_Declaration ||
+		T == ast.Ts_Enum_Body ||
+		T == ast.Ts_Type_Alias_Declaration ||
+		T == ast.Ts_Interface_Declaration ||
+		T == ast.Ts_Module_Declaration ||
+		T == ast.Ts_Call_Signature_Declaration ||
+		T == ast.Ts_Method_Signature ||
+		T == ast.Ts_Construct_Signature_Declaration ||
+		T == ast.Ts_Conditional_Type ||
+		T == ast.Ts_Constructor_Type ||
+		T == ast.Ts_Function_Type ||
+		T == ast.Ts_Mapped_Type {
+		node.scope_id = syntax.SCOPE_ID_NONE
+	} else when T == ast.Class_Node {
+		node.scope_id = syntax.SCOPE_ID_NONE
+		node.class_id = syntax.CLASS_ID_NONE
+	}
+	return node
 }
 
 // --- Direct in-place `alloc_uninit` constructors for top hot AST nodes ---
@@ -261,32 +302,24 @@ alloc_node :: #force_inline proc(p: ^Parser, val: $T, $KIND: ast.Ast_Kind) -> ^T
 
 @(require_results)
 alloc_ident_ref :: #force_inline proc(p: ^Parser, span: sp.Span, name: string) -> ^ast.Ident_Ref {
-	node, _ := arena.alloc_uninit(p.a, ast.Ident_Ref)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node.reference_id = syntax.REFERENCE_ID_NONE
-		node.name = name
-		p.present_kinds += {.Ident_Ref}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Ident_Ref)(&_OOM_ZERO_SINK[0])
+	node := _alloc_ast_uninit(p, ast.Ident_Ref)
+	node.span = span
+	node.id = next_id(p)
+	node.reference_id = syntax.REFERENCE_ID_NONE
+	node.name = name
+	p.present_kinds += {.Ident_Ref}
+	return node
 }
 
 @(require_results)
 alloc_binding_ident :: #force_inline proc(p: ^Parser, span: sp.Span, name: string) -> ^ast.Binding_Ident {
-	node, _ := arena.alloc_uninit(p.a, ast.Binding_Ident)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node.symbol_id = syntax.SYMBOL_ID_NONE
-		node.name = name
-		p.present_kinds += {.Binding_Ident}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Binding_Ident)(&_OOM_ZERO_SINK[0])
+	node := _alloc_ast_uninit(p, ast.Binding_Ident)
+	node.span = span
+	node.id = next_id(p)
+	node.symbol_id = syntax.SYMBOL_ID_NONE
+	node.name = name
+	p.present_kinds += {.Binding_Ident}
+	return node
 }
 
 @(require_results)
@@ -296,18 +329,14 @@ alloc_ident_name :: #force_inline proc(
 	flags: ast.Ident_Flags,
 	name: string,
 ) -> ^ast.Ident_Name {
-	node, _ := arena.alloc_uninit(p.a, ast.Ident_Name)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node.flags = flags
-		node._pad = {}
-		node.name = name
-		p.present_kinds += {.Ident_Name}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Ident_Name)(&_OOM_ZERO_SINK[0])
+	node := _alloc_ast_uninit(p, ast.Ident_Name)
+	node.span = span
+	node.id = next_id(p)
+	node.flags = flags
+	node._pad = {}
+	node.name = name
+	p.present_kinds += {.Ident_Name}
+	return node
 }
 
 @(require_results)
@@ -319,20 +348,16 @@ alloc_numeric_literal :: #force_inline proc(
 	value: f64,
 	raw: string,
 ) -> ^ast.Numeric_Literal {
-	node, _ := arena.alloc_uninit(p.a, ast.Numeric_Literal)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node.base = base
-		node.flags = flags
-		node._pad = 0
-		node.value = value
-		node.raw = raw
-		p.present_kinds += {.Numeric_Literal}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Numeric_Literal)(&_OOM_ZERO_SINK[0])
+	node := _alloc_ast_uninit(p, ast.Numeric_Literal)
+	node.span = span
+	node.id = next_id(p)
+	node.base = base
+	node.flags = flags
+	node._pad = 0
+	node.value = value
+	node.raw = raw
+	p.present_kinds += {.Numeric_Literal}
+	return node
 }
 
 @(require_results)
@@ -343,19 +368,15 @@ alloc_string_literal :: #force_inline proc(
 	value: str.JS_String,
 	raw: string,
 ) -> ^ast.String_Literal {
-	node, _ := arena.alloc_uninit(p.a, ast.String_Literal)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node.flags = flags
-		node._pad = {}
-		node.value = value
-		node.raw = raw
-		p.present_kinds += {.String_Literal}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.String_Literal)(&_OOM_ZERO_SINK[0])
+	node := _alloc_ast_uninit(p, ast.String_Literal)
+	node.span = span
+	node.id = next_id(p)
+	node.flags = flags
+	node._pad = {}
+	node.value = value
+	node.raw = raw
+	p.present_kinds += {.String_Literal}
+	return node
 }
 
 @(require_results)
@@ -365,19 +386,15 @@ alloc_binary_expr :: #force_inline proc(
 	op: syntax.Binary_Op,
 	left, right: ast.Expr,
 ) -> ^ast.Binary_Expr {
-	node, _ := arena.alloc_uninit(p.a, ast.Binary_Expr)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node.op = op
-		node._pad = {}
-		node.left = left
-		node.right = right
-		p.present_kinds += {.Binary_Expr}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Binary_Expr)(&_OOM_ZERO_SINK[0])
+	node := _alloc_ast_uninit(p, ast.Binary_Expr)
+	node.span = span
+	node.id = next_id(p)
+	node.op = op
+	node._pad = {}
+	node.left = left
+	node.right = right
+	p.present_kinds += {.Binary_Expr}
+	return node
 }
 
 @(require_results)
@@ -390,23 +407,19 @@ alloc_static_member_expr :: #force_inline proc(
 	prop_flags: ast.Ident_Flags,
 	prop_name: string,
 ) -> ^ast.Static_Member_Expr {
-	node, _ := arena.alloc_uninit(p.a, ast.Static_Member_Expr)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node.optional = optional
-		node._pad = {}
-		node.object = object
-		node.property.span = prop_span
-		node.property.id = next_id(p)
-		node.property.flags = prop_flags
-		node.property._pad = {}
-		node.property.name = prop_name
-		p.present_kinds += {.Static_Member_Expr, .Ident_Name}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Static_Member_Expr)(&_OOM_ZERO_SINK[0])
+	node := _alloc_ast_uninit(p, ast.Static_Member_Expr)
+	node.span = span
+	node.id = next_id(p)
+	node.optional = optional
+	node._pad = {}
+	node.object = object
+	node.property.span = prop_span
+	node.property.id = next_id(p)
+	node.property.flags = prop_flags
+	node.property._pad = {}
+	node.property.name = prop_name
+	p.present_kinds += {.Static_Member_Expr, .Ident_Name}
+	return node
 }
 
 @(require_results)
@@ -419,54 +432,39 @@ alloc_call_expr :: #force_inline proc(
 	type_arguments: ^ast.Ts_Type_Parameter_Instantiation,
 	arguments: []ast.Argument,
 ) -> ^ast.Call_Expr {
-	node, _ := arena.alloc_uninit(p.a, ast.Call_Expr)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node.optional = optional
-		node.pure = pure
-		node._pad = 0
-		node.callee = callee
-		node.type_arguments = type_arguments
-		node.arguments = arguments
-		p.present_kinds += {.Call_Expr}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Call_Expr)(&_OOM_ZERO_SINK[0])
+	node := _alloc_ast_uninit(p, ast.Call_Expr)
+	node.span = span
+	node.id = next_id(p)
+	node.optional = optional
+	node.pure = pure
+	node._pad = 0
+	node.callee = callee
+	node.type_arguments = type_arguments
+	node.arguments = arguments
+	p.present_kinds += {.Call_Expr}
+	return node
 }
 
 @(require_results)
 alloc_expr_stmt :: #force_inline proc(p: ^Parser, span: sp.Span, expression: ast.Expr) -> ^ast.Expr_Stmt {
-	node, _ := arena.alloc_uninit(p.a, ast.Expr_Stmt)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node._pad = 0
-		node.expression = expression
-		p.present_kinds += {.Expr_Stmt}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Expr_Stmt)(&_OOM_ZERO_SINK[0])
+	node := _alloc_ast_uninit(p, ast.Expr_Stmt)
+	node.span = span
+	node.id = next_id(p)
+	node._pad = 0
+	node.expression = expression
+	p.present_kinds += {.Expr_Stmt}
+	return node
 }
 
 // Allocate an uninitialized Jsx_Element directly in the arena so opening/closing/children
 // can be written in place with zero 72B/40B/144B stack-to-arena copies.
-// When `ok == false` (OOM), `node` is the read-only zero sink and MUST NOT be written to.
 @(require_results)
-alloc_jsx_element_slot :: #force_inline proc(p: ^Parser) -> (node: ^ast.Jsx_Element, ok: bool) {
-	#assert(size_of(ast.Jsx_Element) <= size_of(_OOM_ZERO_SINK))
-	#assert(align_of(ast.Jsx_Element) <= align_of(type_of(_OOM_ZERO_SINK)))
-	raw, _ := arena.alloc_uninit(p.a, ast.Jsx_Element)
-	if intrinsics.likely(raw != nil) {
-		raw.id = next_id(p)
-		raw._pad = {}
-		p.present_kinds += {.Jsx_Element}
-		return raw, true
-	}
-	handle_oom(p)
-	return (^ast.Jsx_Element)(&_OOM_ZERO_SINK[0]), false
+alloc_jsx_element_slot :: #force_inline proc(p: ^Parser) -> ^ast.Jsx_Element {
+	raw := _alloc_ast_uninit(p, ast.Jsx_Element)
+	raw.id = next_id(p)
+	raw._pad = {}
+	p.present_kinds += {.Jsx_Element}
+	return raw
 }
 
 @(require_results)
@@ -478,22 +476,16 @@ alloc_jsx_element :: #force_inline proc(
 	closing_element: ast.Jsx_Closing_Element,
 	children: []ast.Jsx_Child,
 ) -> ^ast.Jsx_Element {
-	#assert(size_of(ast.Jsx_Element) <= size_of(_OOM_ZERO_SINK))
-	#assert(align_of(ast.Jsx_Element) <= align_of(type_of(_OOM_ZERO_SINK)))
-	node, _ := arena.alloc_uninit(p.a, ast.Jsx_Element)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node.has_closing = has_closing
-		node._pad = {}
-		node.opening_element = opening_element
-		node.closing_element = closing_element
-		node.children = children
-		p.present_kinds += {.Jsx_Element}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Jsx_Element)(&_OOM_ZERO_SINK[0])
+	node := _alloc_ast_uninit(p, ast.Jsx_Element)
+	node.span = span
+	node.id = next_id(p)
+	node.has_closing = has_closing
+	node._pad = {}
+	node.opening_element = opening_element
+	node.closing_element = closing_element
+	node.children = children
+	p.present_kinds += {.Jsx_Element}
+	return node
 }
 
 @(require_results)
@@ -504,22 +496,18 @@ alloc_ts_type_reference_ident :: #force_inline proc(
 	name: string,
 	type_arguments: ^ast.Ts_Type_Parameter_Instantiation,
 ) -> ^ast.Ts_Type_Reference {
-	node, _ := arena.alloc_uninit(p.a, ast.Ts_Type_Reference)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node._pad = 0
-		node.ident.span = ident_span
-		node.ident.id = next_id(p)
-		node.ident.reference_id = syntax.REFERENCE_ID_NONE
-		node.ident.name = name
-		node.qualified = nil
-		node.type_arguments = type_arguments
-		p.present_kinds += {.Ts_Type_Reference, .Ident_Ref}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Ts_Type_Reference)(&_OOM_ZERO_SINK[0])
+	node := _alloc_ast_uninit(p, ast.Ts_Type_Reference)
+	node.span = span
+	node.id = next_id(p)
+	node._pad = 0
+	node.ident.span = ident_span
+	node.ident.id = next_id(p)
+	node.ident.reference_id = syntax.REFERENCE_ID_NONE
+	node.ident.name = name
+	node.qualified = nil
+	node.type_arguments = type_arguments
+	p.present_kinds += {.Ts_Type_Reference, .Ident_Ref}
+	return node
 }
 
 @(require_results)
@@ -529,19 +517,15 @@ alloc_ts_type_reference_qualified :: #force_inline proc(
 	qualified: ^ast.Ts_Qualified_Name,
 	type_arguments: ^ast.Ts_Type_Parameter_Instantiation,
 ) -> ^ast.Ts_Type_Reference {
-	node, _ := arena.alloc_uninit(p.a, ast.Ts_Type_Reference)
-	if intrinsics.likely(node != nil) {
-		node.span = span
-		node.id = next_id(p)
-		node._pad = 0
-		node.ident = {reference_id = syntax.REFERENCE_ID_NONE}
-		node.qualified = qualified
-		node.type_arguments = type_arguments
-		p.present_kinds += {.Ts_Type_Reference}
-		return node
-	}
-	handle_oom(p)
-	return (^ast.Ts_Type_Reference)(&_OOM_ZERO_SINK[0])
+	node := _alloc_ast_uninit(p, ast.Ts_Type_Reference)
+	node.span = span
+	node.id = next_id(p)
+	node._pad = 0
+	node.ident = {reference_id = syntax.REFERENCE_ID_NONE}
+	node.qualified = qualified
+	node.type_arguments = type_arguments
+	p.present_kinds += {.Ts_Type_Reference}
+	return node
 }
 
 // Clone a temporary slice/buffer into a single exact-sized slice in p.a (returns nil if empty or OOM).

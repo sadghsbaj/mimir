@@ -254,7 +254,7 @@ _snapshot_first_parse :: proc(
 		end_prev_token_end              = p.prev_token_end,
 		end_trivia_processed            = p.lex.trivia.processed,
 		end_trivia_token_comments_start = p.lex.trivia.token_comments_start,
-		end_trivia_previous_token       = p.lex.trivia.previous_token,
+		end_trivia_previous_token       = p.cur_tok,
 		end_trivia_annotation_comments  = p.lex.trivia.annotation_comments,
 		fatal_error_set                 = p.fatal_error_set,
 		fatal_diag                      = p.fatal_diag,

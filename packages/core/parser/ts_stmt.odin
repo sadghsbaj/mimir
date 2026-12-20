@@ -83,7 +83,7 @@ at_start_of_ts_declaration :: proc(p: ^Parser) -> bool {
 		return false
 	}
 
-	lex_cp := lexer.checkpoint(&p.lex)
+	lex_cp := lex_checkpoint(p)
 	result := false
 	for {
 		#partial switch k {

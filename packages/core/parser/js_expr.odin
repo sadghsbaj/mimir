@@ -1308,7 +1308,7 @@ parse_primary_expression :: proc(p: ^Parser) -> ast.Expr {
 
 	case .Async:
 		if !lexer.token_is_escaped(tok) {
-			lex_cp := lexer.checkpoint(&p.lex)
+			lex_cp := lex_checkpoint(p)
 			next := lexer.next_token(&p.lex)
 			if next.kind == .Function && !lexer.token_is_on_new_line(next) {
 				advance_to(p, next)

@@ -13,46 +13,227 @@ import "mimir:syntax"
 // Emits `.L_Angle` (`<`), `.L_Curly` (`{`), `.JSX_Text` (with `.Jsx_Trivia_Ws` fused in one pass), or `.Eof`.
 // Reports DIAG_P_JSX_UNEXPECTED_TEXT_CHAR on unescaped `>` or `}` in JSX text.
 @(private = "file")
-_advance_jsx_child_slow_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token) {
-	store_token(out_tok, _next_jsx_child_slow(l))
+_advance_jsx_child_slow_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Cursor) {
+	l.trivia.previous_token = out_cur.tok
+	store_token(&out_cur.tok, _next_jsx_child_slow(l))
 }
 
 @(private = "file")
-_advance_jsx_child_text_into :: #force_no_inline proc(l: ^Lexer, start: u32, out_tok: ^Token) {
-	store_token(out_tok, _next_jsx_child_text_fast(l, start))
+_advance_jsx_child_text_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, start: u32, n: u32, out_cur: ^Token_Cursor) #no_bounds_check {
+	b0 := raw[start]
+
+	// Fast-path A: formatted JSX indentation (`\n        <div` or `\n    {expr}`) — 1 SIMD op!
+	if b0 == '\n' {
+		pos := start + 1
+		if intrinsics.likely(pos + 16 <= n) {
+			v := intrinsics.unaligned_load((^simd.u8x16)(raw[pos:]))
+			m := transmute(u16)simd.extract_msbs(simd.lanes_ne(v, simd.u8x16(' ')))
+			if intrinsics.likely(m != 0) {
+				pos += u32(intrinsics.count_trailing_zeros(m))
+				c := raw[pos]
+				if intrinsics.likely(c == '<' || c == '{') {
+					l.pos = pos
+					store_token_parts(&out_cur.tok, start, pos, .JSX_Text, {.Jsx_Trivia_Ws})
+					return
+				}
+			}
+		}
+	} else if JSX_TEXT_CLASS_LUT[b0] == 0 {
+		// Fast-path B: plain non-whitespace ASCII text (e.g. `Hello World<`) — known only_ws == false!
+		// `(v | 0x02) == '>'` matches ONLY `'<'` (0x3C) and `'>'` (0x3E) with zero false positives.
+		pos := start + 1
+		v_ang := simd.u8x16('>')
+		v_two := simd.u8x16(0x02)
+		v_lc := simd.u8x16('{')
+		v_rc := simd.u8x16('}')
+		if intrinsics.likely(pos + 16 <= n) {
+			v := intrinsics.unaligned_load((^simd.u8x16)(raw[pos:]))
+			hit_vec := simd.lanes_eq(v | v_two, v_ang) | simd.lanes_eq(v, v_lc) | simd.lanes_eq(v, v_rc)
+			m := transmute(u16)simd.extract_msbs(hit_vec)
+			if intrinsics.likely(m != 0) {
+				pos += u32(intrinsics.count_trailing_zeros(m))
+				c := raw[pos]
+				if intrinsics.likely(c == '<' || c == '{') {
+					l.pos = pos
+					store_token_parts(&out_cur.tok, start, pos, .JSX_Text)
+					return
+				}
+				l.pos = pos
+				l.token_start = start
+				l.trivia.previous_token = out_cur.tok
+				kind := _unexpected_jsx_text_char(l, pos, c)
+				store_token_parts(&out_cur.tok, start, pos, kind)
+				return
+			}
+			pos += 16
+			for pos + 16 <= n {
+				v2 := intrinsics.unaligned_load((^simd.u8x16)(raw[pos:]))
+				hv2 := simd.lanes_eq(v2 | v_two, v_ang) | simd.lanes_eq(v2, v_lc) | simd.lanes_eq(v2, v_rc)
+				m2 := transmute(u16)simd.extract_msbs(hv2)
+				if m2 != 0 {
+					pos += u32(intrinsics.count_trailing_zeros(m2))
+					c := raw[pos]
+					if intrinsics.likely(c == '<' || c == '{') {
+						l.pos = pos
+						store_token_parts(&out_cur.tok, start, pos, .JSX_Text)
+						return
+					}
+					l.pos = pos
+					l.token_start = start
+					l.trivia.previous_token = out_cur.tok
+					kind := _unexpected_jsx_text_char(l, pos, c)
+					store_token_parts(&out_cur.tok, start, pos, kind)
+					return
+				}
+				pos += 16
+			}
+		}
+		for pos < n {
+			c := raw[pos]
+			if c == '<' || c == '{' {
+				l.pos = pos
+				store_token_parts(&out_cur.tok, start, pos, .JSX_Text)
+				return
+			}
+			if c == '>' || c == '}' {
+				l.pos = pos
+				l.token_start = start
+				l.trivia.previous_token = out_cur.tok
+				kind := _unexpected_jsx_text_char(l, pos, c)
+				store_token_parts(&out_cur.tok, start, pos, kind)
+				return
+			}
+			pos += 1
+		}
+		l.pos = n
+		store_token_parts(&out_cur.tok, start, n, .Eof)
+		return
+	}
+
+	hit_pos, hit_byte, found, is_trivia_ws := _scan_jsx_child_end(l.bytes, start)
+	if intrinsics.unlikely(!found) {
+		l.pos = n
+		store_token_parts(&out_cur.tok, start, n, .Eof)
+		return
+	}
+	l.pos = hit_pos
+	if intrinsics.likely(hit_byte == '<' || hit_byte == '{') {
+		flags: Token_Flags = {.Jsx_Trivia_Ws} if is_trivia_ws else {}
+		store_token_parts(&out_cur.tok, start, hit_pos, .JSX_Text, flags)
+		return
+	}
+	l.token_start = start
+	l.trivia.previous_token = out_cur.tok
+	kind := _unexpected_jsx_text_char(l, hit_pos, hit_byte)
+	store_token_parts(&out_cur.tok, start, hit_pos, kind)
 }
 
 // Void-return zero-push in-place JSX child advance (64-bit+32-bit stores).
-advance_jsx_child_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token, out_prev_end: ^u32) #no_bounds_check {
-	out_prev_end^ = out_tok.end
+advance_jsx_child_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Cursor) #no_bounds_check {
+	out_cur.prev_end = out_cur.tok.end
 	if intrinsics.unlikely(l.fast_flags != {} || l.pending != {}) {
-		_advance_jsx_child_slow_into(l, out_tok)
+		_advance_jsx_child_slow_into(l, out_cur)
 		return
 	}
 	start := l.pos
 	bytes := l.bytes
 	n := u32(len(bytes))
 	if intrinsics.unlikely(start >= n) {
-		store_token_parts(&l.trivia.previous_token, n, n, .Eof)
-		store_token_parts(out_tok, n, n, .Eof)
+		store_token_parts(&out_cur.tok, n, n, .Eof)
 		return
 	}
-	b := raw_data(bytes)[start]
+	raw := raw_data(bytes)
+	b := raw[start]
 	if b == '<' {
 		end := start + 1
 		l.pos = end
-		store_token_parts(&l.trivia.previous_token, start, end, .L_Angle)
-		store_token_parts(out_tok, start, end, .L_Angle)
+		store_token_parts(&out_cur.tok, start, end, .L_Angle)
 		return
 	}
 	if b == '{' {
 		end := start + 1
 		l.pos = end
-		store_token_parts(&l.trivia.previous_token, start, end, .L_Curly)
-		store_token_parts(out_tok, start, end, .L_Curly)
+		store_token_parts(&out_cur.tok, start, end, .L_Curly)
 		return
 	}
-	_advance_jsx_child_text_into(l, start, out_tok)
+	_advance_jsx_child_text_into(l, raw, start, n, out_cur)
+}
+
+@(private = "file")
+_advance_jsx_attr_value_slow_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Cursor) {
+	l.trivia.previous_token = out_cur.tok
+	store_token(&out_cur.tok, next_jsx_attribute_value(l))
+}
+
+// Void-return zero-push in-place JSX attribute value advance (handles `="str"` in 1 SIMD op and `={expr}` in 3 instr).
+advance_jsx_attribute_value_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Cursor) #no_bounds_check {
+	out_cur.prev_end = out_cur.tok.end
+	if intrinsics.unlikely(l.fast_flags != {} || l.pending != {}) {
+		_advance_jsx_attr_value_slow_into(l, out_cur)
+		return
+	}
+
+	pos := l.pos
+	bytes := l.bytes
+	n := u32(len(bytes))
+	if intrinsics.unlikely(pos + 2 > n) {
+		_advance_jsx_attr_value_slow_into(l, out_cur)
+		return
+	}
+
+	raw := raw_data(bytes)
+	b := raw[pos]
+	if b == ' ' {
+		pos += 1
+		b = raw[pos]
+	}
+
+	if b == '"' || b == '\'' {
+		scan := pos + 1
+		if intrinsics.likely(scan + 16 <= n) {
+			v_q := simd.u8x16(b)
+			v := intrinsics.unaligned_load((^simd.u8x16)(raw[scan:]))
+			m := transmute(u16)simd.extract_msbs(simd.lanes_eq(v, v_q))
+			if intrinsics.likely(m != 0) {
+				end := scan + u32(intrinsics.count_trailing_zeros(m)) + 1
+				l.pos = end
+				store_token_parts(&out_cur.tok, pos, end, .Str)
+				return
+			}
+			scan += 16
+			for scan + 16 <= n {
+				v2 := intrinsics.unaligned_load((^simd.u8x16)(raw[scan:]))
+				m2 := transmute(u16)simd.extract_msbs(simd.lanes_eq(v2, v_q))
+				if m2 != 0 {
+					end := scan + u32(intrinsics.count_trailing_zeros(m2)) + 1
+					l.pos = end
+					store_token_parts(&out_cur.tok, pos, end, .Str)
+					return
+				}
+				scan += 16
+			}
+		}
+		for scan < n {
+			if raw[scan] == b {
+				end := scan + 1
+				l.pos = end
+				store_token_parts(&out_cur.tok, pos, end, .Str)
+				return
+			}
+			scan += 1
+		}
+		_advance_jsx_attr_value_slow_into(l, out_cur)
+		return
+	}
+
+	if b == '{' {
+		end := pos + 1
+		l.pos = end
+		store_token_parts(&out_cur.tok, pos, end, .L_Curly)
+		return
+	}
+
+	_advance_jsx_attr_value_slow_into(l, out_cur)
 }
 
 @(require_results)
@@ -633,5 +814,8 @@ _continue_lex_jsx_identifier_at_dash :: #force_no_inline proc(
 		break
 	}
 	l.pos = pos
+	if intrinsics.likely(l.fast_flags == {} && l.pending == {}) {
+		return Token{start = start_tok.start, end = pos, flags = start_tok.flags, kind = .Ident}
+	}
 	return _finish_next_retokenized(l, .Ident)
 }

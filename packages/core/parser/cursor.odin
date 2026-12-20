@@ -119,19 +119,19 @@ _reject_escaped_keyword_cold :: proc(p: ^Parser, tok: lexer.Token) {
 	)
 }
 
-// Advance the cursor by one token in place (64-bit span store avoids x86 STLF stalls).
+// Advance the cursor by one token in place (2-arg Token_Cursor, 64-bit span store).
 advance :: #force_inline proc(p: ^Parser) {
-	lexer.advance_token_into(&p.lex, &p.cur_tok, &p.prev_token_end)
+	lexer.advance_token_into(&p.lex, (^lexer.Token_Cursor)(&p.cur_tok))
 }
 
 // Advance the cursor using IdentifierName fast path (skips PHF keyword probe when tokens aren't retained).
 advance_ident_name :: #force_inline proc(p: ^Parser) {
-	lexer.advance_ident_name_token_into(&p.lex, &p.cur_tok, &p.prev_token_end)
+	lexer.advance_ident_name_token_into(&p.lex, (^lexer.Token_Cursor)(&p.cur_tok))
 }
 
 // Advance the cursor to the next JSX child token (does not skip whitespace/comments).
 advance_for_jsx_child :: #force_inline proc(p: ^Parser) {
-	lexer.advance_jsx_child_into(&p.lex, &p.cur_tok, &p.prev_token_end)
+	lexer.advance_jsx_child_into(&p.lex, (^lexer.Token_Cursor)(&p.cur_tok))
 }
 
 // Expect `kind` and advance directly into JSX child lexing mode.
@@ -145,8 +145,14 @@ expect_jsx_child :: #force_inline proc(p: ^Parser, kind: lexer.Token_Kind) -> bo
 
 // Advance past `=` in a JSX attribute, lexing the attribute value (supports raw JSX strings).
 advance_for_jsx_attribute_value :: #force_inline proc(p: ^Parser) {
-	p.prev_token_end = p.cur_tok.end
-	lexer.store_token(&p.cur_tok, lexer.next_jsx_attribute_value(&p.lex))
+	lexer.advance_jsx_attribute_value_into(&p.lex, (^lexer.Token_Cursor)(&p.cur_tok))
+}
+
+// Capture a lexer-only checkpoint after syncing the lazily tracked `previous_token`.
+@(require_results)
+lex_checkpoint :: #force_inline proc "contextless" (p: ^Parser) -> lexer.Lexer_Checkpoint {
+	p.lex.trivia.previous_token = p.cur_tok
+	return lexer.checkpoint(&p.lex)
 }
 
 // Continue lexing the current identifier/keyword token as a hyphenated JSX identifier if `-` follows.
@@ -169,7 +175,7 @@ advance_to :: #force_inline proc "contextless" (p: ^Parser, next_tok: lexer.Toke
 // Otherwise rewind the lexer cleanly and return false.
 @(require_results)
 eat_if_next :: #force_inline proc(p: ^Parser, expected_next: lexer.Token_Kind) -> bool {
-	lex_cp := lexer.checkpoint(&p.lex)
+	lex_cp := lex_checkpoint(p)
 	next := lexer.next_token(&p.lex)
 	if next.kind == expected_next {
 		advance_to(p, next)
@@ -332,6 +338,7 @@ _asi_error :: proc(p: ^Parser) -> bool {
 // Re-lex current `/` or `/=` token as a RegExp literal in place, returning (pattern, flags).
 @(require_results)
 read_regex :: proc(p: ^Parser) -> (pattern: string, flags: ast.RegExp_Flags) {
+	p.lex.trivia.previous_token = p.cur_tok
 	p.cur_tok = lexer.next_regex(&p.lex, p.cur_tok.kind)
 	raw := lexer.token_raw(&p.lex, p.cur_tok)
 	if len(raw) >= 1 && p.lex.last_regex_pattern_end > p.cur_tok.start {
@@ -346,12 +353,14 @@ read_regex :: proc(p: ^Parser) -> (pattern: string, flags: ast.RegExp_Flags) {
 
 // Re-lex current `}` closing a template `${...}` substitution into Template_Middle or Template_Tail.
 re_lex_template_substitution_tail :: proc(p: ^Parser) {
+	p.lex.trivia.previous_token = p.cur_tok
 	p.cur_tok = lexer.next_template_substitution_tail(&p.lex)
 }
 
 // Re-lex a single `>` into `>`, `>=`, `>>`, `>>=`, `>>>`, or `>>>=` and return the new Token_Kind.
 @(require_results)
 re_lex_right_angle :: proc(p: ^Parser) -> lexer.Token_Kind {
+	p.lex.trivia.previous_token = p.cur_tok
 	p.cur_tok = lexer.re_lex_right_angle(&p.lex)
 	return p.cur_tok.kind
 }
@@ -364,9 +373,11 @@ re_lex_ts_l_angle :: proc(p: ^Parser) -> bool {
 	case .L_Angle:
 		return true
 	case .Shift_Left:
+		p.lex.trivia.previous_token = p.cur_tok
 		p.cur_tok = lexer.re_lex_as_typescript_l_angle(&p.lex, 2)
 		return true
 	case .Shift_Left_Eq:
+		p.lex.trivia.previous_token = p.cur_tok
 		p.cur_tok = lexer.re_lex_as_typescript_l_angle(&p.lex, 3)
 		return true
 	}
@@ -381,12 +392,15 @@ re_lex_ts_r_angle :: proc(p: ^Parser) -> bool {
 	case .R_Angle:
 		return true
 	case .Shift_Right:
+		p.lex.trivia.previous_token = p.cur_tok
 		p.cur_tok = lexer.re_lex_as_typescript_r_angle(&p.lex, 2)
 		return true
 	case .Shift_Right3, .Shift_Right_Eq:
+		p.lex.trivia.previous_token = p.cur_tok
 		p.cur_tok = lexer.re_lex_as_typescript_r_angle(&p.lex, 3)
 		return true
 	case .Shift_Right3_Eq:
+		p.lex.trivia.previous_token = p.cur_tok
 		p.cur_tok = lexer.re_lex_as_typescript_r_angle(&p.lex, 4)
 		return true
 	}
@@ -399,7 +413,7 @@ re_lex_ts_r_angle :: proc(p: ^Parser) -> bool {
 @(require_results)
 checkpoint :: proc "contextless" (p: ^Parser) -> Parser_Checkpoint {
 	return Parser_Checkpoint{
-		lex_cp                     = lexer.checkpoint(&p.lex),
+		lex_cp                     = lex_checkpoint(p),
 		cur_tok                    = p.cur_tok,
 		prev_token_end             = p.prev_token_end,
 		cover_parenthesized_len    = len(p.state.cover_parenthesized),
@@ -455,6 +469,7 @@ resume :: proc(p: ^Parser, cp: Parser_Checkpoint) {
 // Speculatively peek the next token after cur_tok without mutating parser/lexer state.
 @(require_results)
 peek_token :: proc(p: ^Parser) -> lexer.Token {
+	p.lex.trivia.previous_token = p.cur_tok
 	return lexer.peek_token(&p.lex)
 }
 

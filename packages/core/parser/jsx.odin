@@ -226,7 +226,9 @@ parse_jsx_fragment :: proc(
 	advance_for_jsx_child(p) // consume `>` and lex first JSX child
 	open_span := end_span(p, start)
 	closing_el: ast.Jsx_Closing_Element = ---
-	children, close_kind, close_frag_span := _parse_jsx_children_and_closing_into(p, in_jsx_child, &closing_el)
+	children: []ast.Jsx_Child
+	close_frag_span: sp.Span
+	close_kind := _parse_jsx_children_and_closing_into(p, in_jsx_child, &closing_el, &children, &close_frag_span)
 
 	close_span: sp.Span
 	switch close_kind {
@@ -286,20 +288,19 @@ _parse_jsx_element_rest :: proc(
 	}
 	defer exit_depth(p)
 
-	el, ok := alloc_jsx_element_slot(p)
-	if intrinsics.unlikely(!ok) {
-		return el
-	}
+	el := alloc_jsx_element_slot(p)
 
 	_parse_jsx_opening_element_into(p, start, name, in_jsx_child, &el.opening_element)
 
 	if !el.opening_element.self_closing && !has_fatal_error(p) {
-		parsed_children, close_kind, close_frag_span := _parse_jsx_children_and_closing_into(
+		close_frag_span: sp.Span
+		close_kind := _parse_jsx_children_and_closing_into(
 			p,
 			in_jsx_child,
 			&el.closing_element,
+			&el.children,
+			&close_frag_span,
 		)
-		el.children = parsed_children
 
 		if intrinsics.likely(close_kind == .Element) {
 			if !jsx_element_name_eq(el.opening_element.name, el.closing_element.name) {
@@ -562,11 +563,9 @@ _parse_jsx_children_and_closing_into :: proc(
 	p: ^Parser,
 	in_jsx_child: bool,
 	closing_out: ^ast.Jsx_Closing_Element,
-) -> (
-	[]ast.Jsx_Child,
-	_Jsx_Closing_Kind,
-	sp.Span,
-) {
+	out_children: ^[]ast.Jsx_Child,
+	out_frag_span: ^sp.Span,
+) -> _Jsx_Closing_Kind {
 	// Zero-child fast-exit (`</...>` immediately after `>`) before initializing Small_Buf.
 	if !has_fatal_error(p) && cur_kind(p) == .L_Angle {
 		first_start := cur_start(p)
@@ -574,8 +573,12 @@ _parse_jsx_children_and_closing_into :: proc(
 		first_k := cur_kind(p)
 		if first_k == .Slash {
 			advance_ident_name(p) // consume `/` and lex closing tag name (or `>`)
+			out_children^ = nil
 			close_kind, close_span := _parse_jsx_closing_into(p, first_start, in_jsx_child, closing_out)
-			return nil, close_kind, close_span
+			if close_kind == .Fragment {
+				out_frag_span^ = close_span
+			}
+			return close_kind
 		}
 		children: Small_Buf(ast.Jsx_Child, 8) = ---
 		small_buf_init(&children)
@@ -597,14 +600,15 @@ _parse_jsx_children_and_closing_into :: proc(
 			}
 		} else {
 			unexpected(p)
-			return nil, .None, sp.SPAN_NONE
+			out_children^ = nil
+			return .None
 		}
-		return _parse_jsx_children_loop_into(p, &children, in_jsx_child, closing_out)
+		return _parse_jsx_children_loop_into(p, &children, in_jsx_child, closing_out, out_children, out_frag_span)
 	}
 
 	children: Small_Buf(ast.Jsx_Child, 8) = ---
 	small_buf_init(&children)
-	return _parse_jsx_children_loop_into(p, &children, in_jsx_child, closing_out)
+	return _parse_jsx_children_loop_into(p, &children, in_jsx_child, closing_out, out_children, out_frag_span)
 }
 
 @(private = "file", require_results)
@@ -613,14 +617,13 @@ _parse_jsx_children_loop_into :: #force_inline proc(
 	children: ^Small_Buf(ast.Jsx_Child, 8),
 	in_jsx_child: bool,
 	closing_out: ^ast.Jsx_Closing_Element,
-) -> (
-	[]ast.Jsx_Child,
-	_Jsx_Closing_Kind,
-	sp.Span,
-) {
+	out_children: ^[]ast.Jsx_Child,
+	out_frag_span: ^sp.Span,
+) -> _Jsx_Closing_Kind {
 	for {
 		if has_fatal_error(p) {
-			return small_buf_finish(p, children), .None, sp.SPAN_NONE
+			out_children^ = small_buf_finish(p, children)
+			return .None
 		}
 
 		#partial switch cur_kind(p) {
@@ -647,10 +650,15 @@ _parse_jsx_children_loop_into :: #force_inline proc(
 			} else if k == .Slash {
 				advance_ident_name(p) // consume `/` and lex closing tag name (or `>`)
 				close_kind, close_span := _parse_jsx_closing_into(p, start, in_jsx_child, closing_out)
-				return small_buf_finish(p, children), close_kind, close_span
+				out_children^ = small_buf_finish(p, children)
+				if close_kind == .Fragment {
+					out_frag_span^ = close_span
+				}
+				return close_kind
 			} else {
 				unexpected(p)
-				return small_buf_finish(p, children), .None, sp.SPAN_NONE
+				out_children^ = small_buf_finish(p, children)
+				return .None
 			}
 
 		case .L_Curly:
@@ -688,7 +696,8 @@ _parse_jsx_children_loop_into :: #force_inline proc(
 
 		case:
 			unexpected(p)
-			return small_buf_finish(p, children), .None, sp.SPAN_NONE
+			out_children^ = small_buf_finish(p, children)
+			return .None
 		}
 	}
 }
@@ -808,10 +817,153 @@ _parse_jsx_spread_child :: proc(p: ^Parser, start: u32) -> ^ast.Jsx_Spread_Child
 // --- JSX Attributes ---
 
 @(private = "file", require_results)
-_parse_jsx_attributes :: proc(p: ^Parser) -> []ast.Jsx_Attribute_Item {
+_parse_jsx_attributes :: #force_no_inline proc(p: ^Parser) -> []ast.Jsx_Attribute_Item {
+	// Fast path for the most common 1-attribute case (`<div className="x">` or `<input disabled />`):
+	// parse a simple first attribute into registers; if the tag immediately closes (`>` / `/`),
+	// write directly into a 1-element arena slice with ZERO stack buffer copy or STLF stall.
+	if !has_fatal_error(p) && lexer.kind_is_identifier_name(cur_kind(p)) {
+		start := cur_start(p)
+		ident_span, ident_name, _ := _bump_jsx_identifier_ident_name(p)
+		after_name_k := cur_kind(p)
+		if intrinsics.likely(after_name_k == .Eq) {
+			advance_for_jsx_attribute_value(p)
+			if cur_kind(p) == .Str {
+				tok := p.cur_tok
+				val_span := lexer.token_span(tok)
+				raw := cur_src(p)
+				flags: ast.String_Lit_Flags
+				if len(raw) > 0 && raw[0] == '\'' {
+					flags += {.Single_Quote}
+				}
+				val: str.JS_String
+				if intrinsics.likely(len(raw) >= 2) {
+					#no_bounds_check val = str.JS_String(raw[1:len(raw) - 1])
+				}
+				advance_ident_name(p)
+				attr_span := end_span(p, start)
+				if intrinsics.unlikely(has_any_error(p)) {
+					attr_span = enclose_span(enclose_span(attr_span, ident_span), val_span)
+				}
+				nk := cur_kind(p)
+				if nk == .R_Angle || nk == .Slash || nk == .L_Angle || nk == .Eof || nk == .Host_Stop {
+					slot := alloc_uninit_slice_1(p, ast.Jsx_Attribute_Item)
+					slot[0].span = attr_span
+					slot[0].name.ident = ident_name
+					slot[0].value.str = val
+					slot[0].value_span = val_span
+					slot[0].kind = .String
+					slot[0].is_namespaced = false
+					slot[0].str_flags = flags
+					return slot
+				}
+				attrs: Small_Buf(ast.Jsx_Attribute_Item, 4) = ---
+				small_buf_init(&attrs)
+				if slot := small_buf_push_slot(&attrs, p.a); intrinsics.likely(slot != nil) {
+					slot.span = attr_span
+					slot.name.ident = ident_name
+					slot.value.str = val
+					slot.value_span = val_span
+					slot.kind = .String
+					slot.is_namespaced = false
+					slot.str_flags = flags
+				}
+				return _parse_jsx_attributes_loop(p, &attrs)
+			}
+			// Non-string attribute value (`={expr}` or `=<El/>`): push into Small_Buf and continue.
+			attrs: Small_Buf(ast.Jsx_Attribute_Item, 4) = ---
+			small_buf_init(&attrs)
+			if slot := small_buf_push_slot(&attrs, p.a); intrinsics.likely(slot != nil) {
+				slot.name.ident = ident_name
+				slot.is_namespaced = false
+				_parse_jsx_attribute_value_into(p, slot)
+				attr_span := end_span(p, start)
+				if intrinsics.unlikely(has_any_error(p)) {
+					attr_span = enclose_span(attr_span, ident_span)
+					if slot.kind != .Boolean && sp.is_valid(slot.value_span) {
+						attr_span = enclose_span(attr_span, slot.value_span)
+					}
+				}
+				slot.span = attr_span
+			}
+			return _parse_jsx_attributes_loop(p, &attrs)
+		} else if intrinsics.likely(after_name_k != .Colon) {
+			attr_span := end_span(p, start)
+			if intrinsics.unlikely(has_any_error(p)) {
+				attr_span = enclose_span(attr_span, ident_span)
+			}
+			if after_name_k == .R_Angle || after_name_k == .Slash || after_name_k == .L_Angle || after_name_k == .Eof || after_name_k == .Host_Stop {
+				slot := alloc_uninit_slice_1(p, ast.Jsx_Attribute_Item)
+				slot[0].span = attr_span
+				slot[0].name.ident = ident_name
+				slot[0].value.expr = nil
+				slot[0].value_span = sp.SPAN_NONE
+				slot[0].kind = .Boolean
+				slot[0].is_namespaced = false
+				slot[0].str_flags = {}
+				return slot
+			}
+			attrs: Small_Buf(ast.Jsx_Attribute_Item, 4) = ---
+			small_buf_init(&attrs)
+			if slot := small_buf_push_slot(&attrs, p.a); intrinsics.likely(slot != nil) {
+				slot.span = attr_span
+				slot.name.ident = ident_name
+				slot.value.expr = nil
+				slot.value_span = sp.SPAN_NONE
+				slot.kind = .Boolean
+				slot.is_namespaced = false
+				slot.str_flags = {}
+			}
+			return _parse_jsx_attributes_loop(p, &attrs)
+		} else {
+			// Rare namespaced first attribute (`xml:lang="en"`).
+			advance_ident_name(p)
+			prop, _ := _parse_jsx_identifier(p)
+			ns := alloc_node(
+				p,
+				ast.Jsx_Namespaced_Name{
+					span      = span_enclosing(end_span(p, start), ident_span, prop.span),
+					namespace = ast.Jsx_Identifier{span = ident_span, name = ident_name},
+					name      = prop,
+				},
+				.Jsx_Namespaced_Name,
+			)
+			attrs: Small_Buf(ast.Jsx_Attribute_Item, 4) = ---
+			small_buf_init(&attrs)
+			if slot := small_buf_push_slot(&attrs, p.a); intrinsics.likely(slot != nil) {
+				slot.name.namespaced = ns
+				slot.is_namespaced = true
+				if at(p, .Eq) {
+					advance_for_jsx_attribute_value(p)
+					_parse_jsx_attribute_value_into(p, slot)
+				} else {
+					slot.kind = .Boolean
+					slot.value.expr = nil
+					slot.value_span = sp.SPAN_NONE
+					slot.str_flags = {}
+				}
+				attr_span := end_span(p, start)
+				if intrinsics.unlikely(has_any_error(p)) {
+					attr_span = enclose_span(attr_span, ns.span)
+					if slot.kind != .Boolean && sp.is_valid(slot.value_span) {
+						attr_span = enclose_span(attr_span, slot.value_span)
+					}
+				}
+				slot.span = attr_span
+			}
+			return _parse_jsx_attributes_loop(p, &attrs)
+		}
+	}
+
 	attrs: Small_Buf(ast.Jsx_Attribute_Item, 4) = ---
 	small_buf_init(&attrs)
+	return _parse_jsx_attributes_loop(p, &attrs)
+}
 
+@(private = "file", require_results)
+_parse_jsx_attributes_loop :: #force_inline proc(
+	p: ^Parser,
+	attrs: ^Small_Buf(ast.Jsx_Attribute_Item, 4),
+) -> []ast.Jsx_Attribute_Item {
 	for !has_fatal_error(p) {
 		k := cur_kind(p)
 		if k == .L_Angle || k == .R_Angle || k == .Slash || k == .Eof || k == .Host_Stop {
@@ -819,7 +971,7 @@ _parse_jsx_attributes :: proc(p: ^Parser) -> []ast.Jsx_Attribute_Item {
 		}
 		if k == .L_Curly {
 			sp_attr := _parse_jsx_spread_attribute(p)
-			if slot := small_buf_push_slot(&attrs, p.a); intrinsics.likely(slot != nil) {
+			if slot := small_buf_push_slot(attrs, p.a); intrinsics.likely(slot != nil) {
 				slot.span = sp_attr.span
 				slot.value.spread = sp_attr
 				slot.value_span = sp.SPAN_NONE
@@ -829,7 +981,7 @@ _parse_jsx_attributes :: proc(p: ^Parser) -> []ast.Jsx_Attribute_Item {
 			}
 		} else {
 			prev_pos := cur_start(p)
-			if slot := small_buf_push_slot(&attrs, p.a); intrinsics.likely(slot != nil) {
+			if slot := small_buf_push_slot(attrs, p.a); intrinsics.likely(slot != nil) {
 				_parse_jsx_attribute_into(p, slot)
 			} else {
 				scratch: ast.Jsx_Attribute_Item = ---
@@ -842,7 +994,7 @@ _parse_jsx_attributes :: proc(p: ^Parser) -> []ast.Jsx_Attribute_Item {
 		}
 	}
 
-	return small_buf_finish(p, &attrs)
+	return small_buf_finish(p, attrs)
 }
 
 @(private = "file")

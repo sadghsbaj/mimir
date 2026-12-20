@@ -160,7 +160,7 @@ _parse_object_property :: proc(p: ^Parser) -> ast.Object_Property_Kind {
 
 	// Async method / async generator method: `async foo() {}` or `async *foo() {}`
 	if at(p, .Async) && !lexer.token_is_escaped(p.cur_tok) {
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		next := lexer.next_token(&p.lex)
 		if !lexer.token_is_on_new_line(next) && (next.kind == .Star || _is_property_key_start(next.kind)) {
 			advance_to(p, next)
@@ -189,7 +189,7 @@ _parse_object_property :: proc(p: ^Parser) -> ast.Object_Property_Kind {
 
 	// Getter / Setter method: `get foo() {}`, `set foo(v) {}` (line terminator allowed after get/set).
 	if (at(p, .Get) || at(p, .Set)) && !lexer.token_is_escaped(p.cur_tok) {
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		next := lexer.next_token(&p.lex)
 		if _is_property_key_start(next.kind) {
 			is_get := at(p, .Get)

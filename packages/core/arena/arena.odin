@@ -278,6 +278,20 @@ alloc_uninit :: #force_inline proc(a: ^Arena, $T: typeid) -> (ptr: ^T, err: virt
 	}
 }
 
+// Allocates `size` uninitialized bytes aligned to `align` (used by cold parser slow paths).
+@(require_results)
+alloc_bytes_raw :: proc(
+	a: ^Arena,
+	size: uint,
+	align: uint,
+) -> (
+	ptr: rawptr,
+	err: virtual.Allocator_Error,
+) {
+	buf := _alloc_bytes(a, size, align) or_return
+	return raw_data(buf), nil
+}
+
 // Allocates a `^T` initialized with `val` directly from `a`.
 @(require_results)
 alloc_clone :: #force_inline proc(a: ^Arena, val: $T) -> (ptr: ^T, err: virtual.Allocator_Error) {

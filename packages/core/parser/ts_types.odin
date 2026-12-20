@@ -525,7 +525,7 @@ parse_ts_type_member :: proc(p: ^Parser) -> ast.Ts_Signature {
 	}
 
 	if k == .New && !lexer.token_is_escaped(p.cur_tok) {
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		next := lexer.next_token(&p.lex)
 		if next.kind == .L_Paren || next.kind == .L_Angle {
 			advance_to(p, next)
@@ -558,7 +558,7 @@ is_ts_index_signature :: proc(p: ^Parser) -> bool {
 	if !at(p, .L_Brack) {
 		return false
 	}
-	lex_cp := lexer.checkpoint(&p.lex)
+	lex_cp := lex_checkpoint(p)
 	is_idx := _is_unambiguously_index_signature(p)
 	lexer.rewind(&p.lex, lex_cp)
 	return is_idx
@@ -788,7 +788,7 @@ _is_start_of_function_or_constructor_type :: #force_no_inline proc(p: ^Parser) -
 		return !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .New
 	case .L_Paren:
 		// Fast lexer-only lookahead for common cases: `()`, `(...`, `(x: ...)`, `(x, ...)`, `(x?)`, `(x) =>`.
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		second := lexer.next_token(&p.lex).kind
 		decided := false
 		result := false
@@ -1119,7 +1119,7 @@ _parse_postfix_type_rest_slow :: #force_no_inline proc(p: ^Parser, start: u32, t
 			}, .Jsdoc_Non_Nullable_Type)
 
 		case .Question:
-			lex_cp := lexer.checkpoint(&p.lex)
+			lex_cp := lex_checkpoint(p)
 			next := lexer.next_token(&p.lex)
 			if _is_start_of_type_tok(p, next.kind) {
 				lexer.rewind(&p.lex, lex_cp)
@@ -1258,7 +1258,7 @@ _parse_non_array_type :: proc(p: ^Parser) -> ast.Ts_Type {
 	case .Asserts:
 		asserts_start := cur_start(p)
 		if !lexer.token_is_escaped(p.cur_tok) {
-			lex_cp := lexer.checkpoint(&p.lex)
+			lex_cp := lex_checkpoint(p)
 			next := lexer.next_token(&p.lex)
 			if !lexer.token_is_on_new_line(next) && lexer.kind_is_identifier_name(next.kind) {
 				advance_to(p, next)
@@ -1732,7 +1732,7 @@ _is_start_of_mapped_type :: proc(p: ^Parser) -> bool {
 	case .Plus, .Minus:
 		return peek_token(p).kind == .Readonly
 	case .Readonly:
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		ok :=
 			lexer.next_token(&p.lex).kind == .L_Brack &&
 			is_binding_identifier(p, lexer.next_token(&p.lex).kind) &&
@@ -1740,7 +1740,7 @@ _is_start_of_mapped_type :: proc(p: ^Parser) -> bool {
 		lexer.rewind(&p.lex, lex_cp)
 		return ok
 	case .L_Brack:
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		ok :=
 			is_binding_identifier(p, lexer.next_token(&p.lex).kind) &&
 			lexer.next_token(&p.lex).kind == .In
@@ -2016,7 +2016,7 @@ _convert_type_to_tuple_element :: proc(p: ^Parser, ty: ast.Ts_Type) -> ast.Ts_Tu
 
 @(private = "file", require_results)
 _is_next_colon_or_question_colon :: proc(p: ^Parser) -> bool {
-	lex_cp := lexer.checkpoint(&p.lex)
+	lex_cp := lex_checkpoint(p)
 	next := lexer.next_token(&p.lex).kind
 	ok := next == .Colon || (next == .Question && lexer.next_token(&p.lex).kind == .Colon)
 	lexer.rewind(&p.lex, lex_cp)
@@ -2679,7 +2679,7 @@ _is_start_of_type_tok :: proc(p: ^Parser, k: lexer.Token_Kind) -> bool {
 	case .Minus, .Plus:
 		return lexer.kind_is_number(peek_token(p).kind)
 	case .L_Paren:
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		defer lexer.rewind(&p.lex, lex_cp)
 		inner_k := lexer.next_token(&p.lex).kind
 		for inner_k == .L_Paren {

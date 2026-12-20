@@ -360,7 +360,7 @@ _parse_class_element :: proc(
 	// `static` modifier or `static { ... }` static initialization block.
 	is_static := false
 	if at(p, .Static) && !lexer.token_is_escaped(p.cur_tok) {
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		next := lexer.next_token(&p.lex)
 		if next.kind == .L_Curly {
 			lexer.rewind(&p.lex, lex_cp)
@@ -385,7 +385,7 @@ _parse_class_element :: proc(
 	// `accessor` modifier (subject to `[no LineTerminator here]` ASI rule).
 	is_accessor := false
 	if at(p, .Accessor) && !lexer.token_is_escaped(p.cur_tok) {
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		next := lexer.next_token(&p.lex)
 		if !lexer.token_is_on_new_line(next) && !_is_class_modifier_terminator(next.kind) {
 			is_accessor = true
@@ -402,7 +402,7 @@ _parse_class_element :: proc(
 
 	if !is_accessor {
 		if at(p, .Async) && !lexer.token_is_escaped(p.cur_tok) {
-			lex_cp := lexer.checkpoint(&p.lex)
+			lex_cp := lex_checkpoint(p)
 			next := lexer.next_token(&p.lex)
 			if !lexer.token_is_on_new_line(next) && !_is_class_modifier_terminator(next.kind) {
 				is_async = true
@@ -417,7 +417,7 @@ _parse_class_element :: proc(
 		}
 
 		if !is_async && !is_generator && (at(p, .Get) || at(p, .Set)) && !lexer.token_is_escaped(p.cur_tok) {
-			lex_cp := lexer.checkpoint(&p.lex)
+			lex_cp := lex_checkpoint(p)
 			next := lexer.next_token(&p.lex)
 			if !_is_class_modifier_terminator(next.kind) {
 				method_kind = .Get if at(p, .Get) else .Set
@@ -642,7 +642,7 @@ _parse_ts_class_element :: proc(
 		}
 	}
 	if !is_async && !is_generator && (at(p, .Get) || at(p, .Set)) && !lexer.token_is_escaped(p.cur_tok) {
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		next := lexer.next_token(&p.lex)
 		if !_is_ts_class_modifier_terminator(next.kind) {
 			method_kind = .Get if at(p, .Get) else .Set

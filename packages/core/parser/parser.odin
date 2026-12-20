@@ -116,6 +116,7 @@ Parser :: struct {
 	oom_hit:                bool,
 }
 
+#assert(offset_of(Parser, cur_tok) == 0 && offset_of(Parser, prev_token_end) == 12)
 #assert(offset_of(Parser, present_kinds) == 64)
 
 // Parse sf as a full ECMAScript/TypeScript Program into arena a, pushing diagnostics to bag.

@@ -419,33 +419,70 @@ _scan_nl_ws_simd :: #force_inline proc "contextless" (
 	return pos
 }
 
+// Packed 16-byte parser cursor (current Token + previous token end) passed as a single pointer
+// to `advance_*_into` procedures so hot parser call sites avoid a 3rd register argument.
+Token_Cursor :: struct {
+	tok:      Token,
+	prev_end: u32,
+}
+#assert(size_of(Token_Cursor) == 16 && offset_of(Token_Cursor, tok) == 0 && offset_of(Token_Cursor, prev_end) == 12)
+
 @(private = "file")
-_advance_token_flagged_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token) {
-	store_token(out_tok, _next_token_flagged(l))
+_advance_token_flagged_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Cursor) {
+	l.trivia.previous_token = out_cur.tok
+	store_token(&out_cur.tok, _next_token_flagged(l))
 }
 
 @(private = "file")
-_advance_token_handler_into :: #force_no_inline proc(l: ^Lexer, pos: u32, b: u8, out_tok: ^Token) #no_bounds_check {
+_advance_token_eof_edge_into :: #force_no_inline proc(l: ^Lexer, pos: u32, n: u32, out_cur: ^Token_Cursor) #no_bounds_check {
+	l.trivia.previous_token = out_cur.tok
+	if pos >= n {
+		l.token_start = n
+		store_token_parts(&l.trivia.previous_token, n, n, .Eof)
+		store_token_parts(&out_cur.tok, n, n, .Eof)
+		return
+	}
+	b := raw_data(l.bytes)[pos]
+	if b == ' ' {
+		l.pos = n
+		l.token_start = n
+		store_token_parts(&l.trivia.previous_token, n, n, .Eof)
+		store_token_parts(&out_cur.tok, n, n, .Eof)
+		return
+	}
+	if single := SINGLE_BYTE_TOKENS[b]; single != .Eof {
+		l.pos = n
+		store_token_parts(&l.trivia.previous_token, pos, n, single)
+		store_token_parts(&out_cur.tok, pos, n, single)
+		return
+	}
 	l.pos = pos
-	store_token(out_tok, TOKEN_HANDLERS[b](l, pos))
+	store_token(&out_cur.tok, TOKEN_HANDLERS[b](l, pos))
 }
 
-// Void-return zero-push in-place parser advance: records `out_prev_end^ = out_tok.end` and writes
-// the next token directly into `out_tok` (and `l.trivia.previous_token`) using 64-bit+32-bit stores.
-advance_token_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token, out_prev_end: ^u32) #no_bounds_check {
-	out_prev_end^ = out_tok.end
+@(private = "file")
+_advance_token_handler_into :: #force_no_inline proc(l: ^Lexer, pos: u32, b: u8, out_cur: ^Token_Cursor) #no_bounds_check {
+	l.trivia.previous_token = out_cur.tok
+	l.pos = pos
+	store_token(&out_cur.tok, TOKEN_HANDLERS[b](l, pos))
+}
+
+// Void-return zero-push in-place parser advance: records `out_cur.prev_end = out_cur.tok.end`
+// and writes the next token directly into `out_cur.tok` using 64-bit+32-bit stores.
+// On the `l.fast_flags == {}` fast path, `l.trivia.previous_token` is lazily synced only when
+// entering slow/comment/re-lex/checkpoint paths (saving 2 stores per fast-path token).
+advance_token_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Cursor) #no_bounds_check {
+	out_cur.prev_end = out_cur.tok.end
 	if intrinsics.unlikely(l.fast_flags != {}) {
-		_advance_token_flagged_into(l, out_tok)
+		_advance_token_flagged_into(l, out_cur)
 		return
 	}
 
 	pos := l.pos
 	bytes := l.bytes
 	n := u32(len(bytes))
-	if intrinsics.unlikely(pos >= n) {
-		l.token_start = n
-		store_token_parts(&l.trivia.previous_token, n, n, .Eof)
-		store_token_parts(out_tok, n, n, .Eof)
+	if intrinsics.unlikely(pos + 2 > n) {
+		_advance_token_eof_edge_into(l, pos, n, out_cur)
 		return
 	}
 
@@ -453,36 +490,28 @@ advance_token_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token, out_prev
 	b := raw[pos]
 	if b == ' ' {
 		pos += 1
-		if intrinsics.unlikely(pos >= n) {
-			l.pos = n
-			l.token_start = n
-			store_token_parts(&l.trivia.previous_token, n, n, .Eof)
-			store_token_parts(out_tok, n, n, .Eof)
-			return
-		}
 		b = raw[pos]
 	}
 
 	if single := SINGLE_BYTE_TOKENS[b]; single != .Eof {
 		end := pos + 1
 		l.pos = end
-		store_token_parts(&l.trivia.previous_token, pos, end, single)
-		store_token_parts(out_tok, pos, end, single)
+		store_token_parts(&out_cur.tok, pos, end, single)
 		return
 	}
 
 	if b >= 'a' && b <= 'z' {
-		_next_token_lower_into(l, raw, pos, n, out_tok)
+		_next_token_lower_into(l, raw, pos, n, out_cur)
 		return
 	}
 
 	if b == '\n' || b == '\r' {
-		_next_token_nl_into(l, raw, pos, n, out_tok)
+		_next_token_nl_into(l, raw, pos, n, out_cur)
 		return
 	}
 
 	if (b >= 'A' && b <= 'Z') || b == '_' || b == '$' {
-		_next_token_upper_into(l, raw, pos, n, out_tok)
+		_next_token_upper_into(l, raw, pos, n, out_cur)
 		return
 	}
 
@@ -490,135 +519,161 @@ advance_token_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token, out_prev
 		end := pos + 1
 		if intrinsics.likely(end >= n || (raw[end] != '.' && (raw[end] < '0' || raw[end] > '9'))) {
 			l.pos = end
-			store_token_parts(&l.trivia.previous_token, pos, end, .Dot)
-			store_token_parts(out_tok, pos, end, .Dot)
+			store_token_parts(&out_cur.tok, pos, end, .Dot)
 			return
 		}
 	} else if b == '=' {
 		end := pos + 1
 		if intrinsics.likely(end >= n || (raw[end] != '=' && raw[end] != '>')) {
 			l.pos = end
-			store_token_parts(&l.trivia.previous_token, pos, end, .Eq)
-			store_token_parts(out_tok, pos, end, .Eq)
+			store_token_parts(&out_cur.tok, pos, end, .Eq)
 			return
 		}
 	}
 
-	_advance_token_handler_into(l, pos, b, out_tok)
+	_advance_token_handler_into(l, pos, b, out_cur)
 }
 
 @(private = "file")
-_next_token_lower_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, pos: u32, n: u32, out_tok: ^Token) #no_bounds_check {
+_next_token_lower_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, pos: u32, n: u32, out_cur: ^Token_Cursor) #no_bounds_check {
 	end := _scan_ident_end_simd(raw, pos + 1, n)
 	if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
-		store_token(out_tok, _th_kwd_slow(l, pos))
+		l.trivia.previous_token = out_cur.tok
+		store_token(&out_cur.tok, _th_kwd_slow(l, pos))
 		return
 	}
 	kind := match_keyword(raw[pos:end])
 	l.pos = end
-	store_token_parts(&l.trivia.previous_token, pos, end, kind)
-	store_token_parts(out_tok, pos, end, kind)
+	store_token_parts(&out_cur.tok, pos, end, kind)
 }
 
 @(private = "file")
-_next_token_upper_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, pos: u32, n: u32, out_tok: ^Token) #no_bounds_check {
+_next_token_upper_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, pos: u32, n: u32, out_cur: ^Token_Cursor) #no_bounds_check {
 	end := _scan_ident_end_simd(raw, pos + 1, n)
 	if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
-		store_token(out_tok, _th_idt_slow(l, pos))
+		l.trivia.previous_token = out_cur.tok
+		store_token(&out_cur.tok, _th_idt_slow(l, pos))
 		return
 	}
 	l.pos = end
-	store_token_parts(&l.trivia.previous_token, pos, end, .Ident)
-	store_token_parts(out_tok, pos, end, .Ident)
+	store_token_parts(&out_cur.tok, pos, end, .Ident)
 }
 
 @(private = "file")
-_next_token_nl_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, pos: u32, n: u32, out_tok: ^Token) #no_bounds_check {
+_next_token_nl_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, pos: u32, n: u32, out_cur: ^Token_Cursor) #no_bounds_check {
 	next_pos := _scan_nl_ws_simd(raw, pos + 1, n)
 	if intrinsics.unlikely(next_pos >= n) {
 		l.pos = n
-		store_token_parts(&l.trivia.previous_token, n, n, .Eof, {.On_New_Line})
-		store_token_parts(out_tok, n, n, .Eof, {.On_New_Line})
+		store_token_parts(&out_cur.tok, n, n, .Eof, {.On_New_Line})
 		return
 	}
 	nb := raw[next_pos]
 	if single_nl := SINGLE_BYTE_TOKENS[nb]; single_nl != .Eof {
 		end := next_pos + 1
 		l.pos = end
-		store_token_parts(&l.trivia.previous_token, next_pos, end, single_nl, {.On_New_Line})
-		store_token_parts(out_tok, next_pos, end, single_nl, {.On_New_Line})
+		store_token_parts(&out_cur.tok, next_pos, end, single_nl, {.On_New_Line})
 		return
 	}
 	if nb >= 'a' && nb <= 'z' {
 		end := _scan_ident_end_simd(raw, next_pos + 1, n)
 		if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
-			store_token(out_tok, _th_lin_slow(l, next_pos))
+			l.trivia.previous_token = out_cur.tok
+			store_token(&out_cur.tok, _th_lin_slow(l, next_pos))
 			return
 		}
 		kind := match_keyword(raw[next_pos:end])
 		l.pos = end
-		store_token_parts(&l.trivia.previous_token, next_pos, end, kind, {.On_New_Line})
-		store_token_parts(out_tok, next_pos, end, kind, {.On_New_Line})
+		store_token_parts(&out_cur.tok, next_pos, end, kind, {.On_New_Line})
 		return
 	}
 	if (nb >= 'A' && nb <= 'Z') || nb == '_' || nb == '$' {
 		end := _scan_ident_end_simd(raw, next_pos + 1, n)
 		if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
-			store_token(out_tok, _th_lin_slow(l, next_pos))
+			l.trivia.previous_token = out_cur.tok
+			store_token(&out_cur.tok, _th_lin_slow(l, next_pos))
 			return
 		}
 		l.pos = end
-		store_token_parts(&l.trivia.previous_token, next_pos, end, .Ident, {.On_New_Line})
-		store_token_parts(out_tok, next_pos, end, .Ident, {.On_New_Line})
+		store_token_parts(&out_cur.tok, next_pos, end, .Ident, {.On_New_Line})
 		return
 	}
 	if nb == '<' && (next_pos + 1 >= n || (raw[next_pos + 1] != '=' && raw[next_pos + 1] != '<' && raw[next_pos + 1] != '!')) {
 		end := next_pos + 1
 		l.pos = end
-		store_token_parts(&l.trivia.previous_token, next_pos, end, .L_Angle, {.On_New_Line})
-		store_token_parts(out_tok, next_pos, end, .L_Angle, {.On_New_Line})
+		store_token_parts(&out_cur.tok, next_pos, end, .L_Angle, {.On_New_Line})
 		return
 	}
 	if nb == '.' && (next_pos + 1 >= n || (raw[next_pos + 1] != '.' && (raw[next_pos + 1] < '0' || raw[next_pos + 1] > '9'))) {
 		end := next_pos + 1
 		l.pos = end
-		store_token_parts(&l.trivia.previous_token, next_pos, end, .Dot, {.On_New_Line})
-		store_token_parts(out_tok, next_pos, end, .Dot, {.On_New_Line})
+		store_token_parts(&out_cur.tok, next_pos, end, .Dot, {.On_New_Line})
 		return
 	}
-	store_token(out_tok, _th_lin_slow(l, next_pos))
+	l.trivia.previous_token = out_cur.tok
+	store_token(&out_cur.tok, _th_lin_slow(l, next_pos))
 }
 
 @(private = "file")
-_advance_ident_name_flagged_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token) {
-	store_token(out_tok, _next_ident_name_token_flagged(l))
+_advance_ident_name_flagged_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Cursor) {
+	l.trivia.previous_token = out_cur.tok
+	store_token(&out_cur.tok, _next_ident_name_token_flagged(l))
 }
 
 @(private = "file")
-_advance_ident_name_nl_into :: #force_no_inline proc(l: ^Lexer, pos: u32, out_tok: ^Token) {
-	store_token(out_tok, _next_ident_name_nl_fast(l, pos))
+_advance_ident_name_nl_into :: #force_no_inline proc(l: ^Lexer, raw: [^]u8, pos: u32, n: u32, out_cur: ^Token_Cursor) #no_bounds_check {
+	next_pos := _scan_nl_ws_simd(raw, pos + 1, n)
+	if intrinsics.unlikely(next_pos >= n) {
+		l.pos = n
+		store_token_parts(&out_cur.tok, n, n, .Eof, {.On_New_Line})
+		return
+	}
+	nb := raw[next_pos]
+	if (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') || nb == '_' || nb == '$' {
+		end := _scan_ident_end_simd(raw, next_pos + 1, n)
+		if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
+			l.trivia.previous_token = out_cur.tok
+			store_token(&out_cur.tok, _th_lin_slow(l, next_pos))
+			return
+		}
+		l.pos = end
+		store_token_parts(&out_cur.tok, next_pos, end, .Ident, {.On_New_Line})
+		return
+	}
+	if single_nl := SINGLE_BYTE_TOKENS[nb]; single_nl != .Eof {
+		end := next_pos + 1
+		l.pos = end
+		store_token_parts(&out_cur.tok, next_pos, end, single_nl, {.On_New_Line})
+		return
+	}
+	if nb == '/' && (next_pos + 1 >= n || (raw[next_pos + 1] != '/' && raw[next_pos + 1] != '*' && raw[next_pos + 1] != '=')) {
+		end := next_pos + 1
+		l.pos = end
+		store_token_parts(&out_cur.tok, next_pos, end, .Slash, {.On_New_Line})
+		return
+	}
+	l.trivia.previous_token = out_cur.tok
+	store_token(&out_cur.tok, _th_lin_slow(l, next_pos))
 }
 
 @(private = "file")
-_advance_ident_name_idt_slow_into :: #force_no_inline proc(l: ^Lexer, pos: u32, out_tok: ^Token) {
-	store_token(out_tok, _th_idt_slow(l, pos))
+_advance_ident_name_idt_slow_into :: #force_no_inline proc(l: ^Lexer, pos: u32, out_cur: ^Token_Cursor) {
+	l.trivia.previous_token = out_cur.tok
+	store_token(&out_cur.tok, _th_idt_slow(l, pos))
 }
 
 // Void-return zero-push in-place IdentifierName advance (property names after `.`, JSX tags/attributes).
-advance_ident_name_token_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Token, out_prev_end: ^u32) #no_bounds_check {
-	out_prev_end^ = out_tok.end
+advance_ident_name_token_into :: #force_no_inline proc(l: ^Lexer, out_cur: ^Token_Cursor) #no_bounds_check {
+	out_cur.prev_end = out_cur.tok.end
 	if intrinsics.unlikely(l.fast_flags != {}) {
-		_advance_ident_name_flagged_into(l, out_tok)
+		_advance_ident_name_flagged_into(l, out_cur)
 		return
 	}
 
 	pos := l.pos
 	bytes := l.bytes
 	n := u32(len(bytes))
-	if intrinsics.unlikely(pos >= n) {
-		l.token_start = n
-		store_token_parts(&l.trivia.previous_token, n, n, .Eof)
-		store_token_parts(out_tok, n, n, .Eof)
+	if intrinsics.unlikely(pos + 2 > n) {
+		_advance_token_eof_edge_into(l, pos, n, out_cur)
 		return
 	}
 
@@ -626,42 +681,53 @@ advance_ident_name_token_into :: #force_no_inline proc(l: ^Lexer, out_tok: ^Toke
 	b := raw[pos]
 	if b == ' ' {
 		pos += 1
-		if intrinsics.unlikely(pos >= n) {
-			l.pos = n
-			l.token_start = n
-			store_token_parts(&l.trivia.previous_token, n, n, .Eof)
-			store_token_parts(out_tok, n, n, .Eof)
-			return
-		}
 		b = raw[pos]
 	}
 
 	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' {
 		end := _scan_ident_end_simd(raw, pos + 1, n)
 		if intrinsics.unlikely(end < n && (raw[end] >= 0x80 || raw[end] == '\\')) {
-			_advance_ident_name_idt_slow_into(l, pos, out_tok)
+			_advance_ident_name_idt_slow_into(l, pos, out_cur)
 			return
 		}
 		l.pos = end
-		store_token_parts(&l.trivia.previous_token, pos, end, .Ident)
-		store_token_parts(out_tok, pos, end, .Ident)
+		store_token_parts(&out_cur.tok, pos, end, .Ident)
 		return
 	}
 
-	if single := SINGLE_BYTE_TOKENS[b]; single != .Eof {
+	// JSX attribute `=` (e.g. `className="btn"`), self-closing `/>`, and member `.` fast paths.
+	if b == '=' {
+		end := pos + 1
+		if intrinsics.likely(end >= n || (raw[end] != '=' && raw[end] != '>')) {
+			l.pos = end
+			store_token_parts(&out_cur.tok, pos, end, .Eq)
+			return
+		}
+	} else if single := SINGLE_BYTE_TOKENS[b]; single != .Eof {
 		end := pos + 1
 		l.pos = end
-		store_token_parts(&l.trivia.previous_token, pos, end, single)
-		store_token_parts(out_tok, pos, end, single)
+		store_token_parts(&out_cur.tok, pos, end, single)
 		return
+	} else if b == '\n' || b == '\r' {
+		_advance_ident_name_nl_into(l, raw, pos, n, out_cur)
+		return
+	} else if b == '/' {
+		end := pos + 1
+		if intrinsics.likely(end >= n || (raw[end] != '/' && raw[end] != '*' && raw[end] != '=')) {
+			l.pos = end
+			store_token_parts(&out_cur.tok, pos, end, .Slash)
+			return
+		}
+	} else if b == '.' {
+		end := pos + 1
+		if intrinsics.likely(end >= n || (raw[end] != '.' && (raw[end] < '0' || raw[end] > '9'))) {
+			l.pos = end
+			store_token_parts(&out_cur.tok, pos, end, .Dot)
+			return
+		}
 	}
 
-	if b == '\n' || b == '\r' {
-		_advance_ident_name_nl_into(l, pos, out_tok)
-		return
-	}
-
-	_advance_token_handler_into(l, pos, b, out_tok)
+	_advance_token_handler_into(l, pos, b, out_cur)
 }
 
 // Ultra-compact zero-push leaf fast path for standard parsing (`l.fast_flags == {}`: no

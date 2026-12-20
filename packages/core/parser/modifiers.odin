@@ -415,7 +415,7 @@ _eat_modifier_before_declaration :: proc(p: ^Parser) -> (Modifier, bool) #no_bou
 			return {}, false
 		}
 	}
-	lex_cp := lexer.checkpoint(&p.lex)
+	lex_cp := lex_checkpoint(p)
 	next := lexer.next_token(&p.lex)
 	can_follow := _can_follow_modifier(next.kind)
 	if k != .Accessor && k != .Static {
@@ -453,7 +453,7 @@ _try_parse_modifier :: proc(
 		if !permit_const_as_modifier {
 			return {}, false
 		}
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		next := lexer.next_token(&p.lex)
 		if lexer.token_is_on_new_line(next) || !_can_follow_modifier(next.kind) {
 			lexer.rewind(&p.lex, lex_cp)
@@ -467,7 +467,7 @@ _try_parse_modifier :: proc(
 			return {}, false
 		}
 		after_js_accessor := !is_ts(p) && (.Accessor in seen)
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		next := lexer.next_token(&p.lex)
 		if (stop_on_start_of_class_static_block && next.kind == .L_Curly) ||
 			(after_js_accessor && lexer.token_is_on_new_line(next)) ||
@@ -500,7 +500,7 @@ _eat_if_next_can_follow_modifier :: proc(p: ^Parser) -> bool #no_bounds_check {
 			return false
 		}
 	}
-	lex_cp := lexer.checkpoint(&p.lex)
+	lex_cp := lex_checkpoint(p)
 	next := lexer.next_token(&p.lex)
 	if k == .Get || k == .Set {
 		if !_can_follow_get_or_set_keyword(next.kind) {

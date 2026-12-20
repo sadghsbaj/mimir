@@ -125,7 +125,7 @@ speculative_type_arguments_can_close :: proc(p: ^Parser) -> bool {
 		}
 	}
 
-	lex_cp := lexer.checkpoint(&p.lex)
+	lex_cp := lex_checkpoint(p)
 	diag_len := len(p.bag.items) if p.bag != nil else 0
 
 	angles: Small_Buf(u32, 32) = ---
@@ -238,7 +238,7 @@ speculative_type_arguments_can_close :: proc(p: ^Parser) -> bool {
 
 @(require_results)
 can_start_type_arguments_in_expression :: proc(p: ^Parser) -> bool {
-	lex_cp := lexer.checkpoint(&p.lex)
+	lex_cp := lex_checkpoint(p)
 	first := lexer.next_token(&p.lex).kind
 	ok := false
 	if at(p, .Shift_Left) {

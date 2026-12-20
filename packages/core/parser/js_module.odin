@@ -55,7 +55,7 @@ parse_import_declaration :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 
 	// TypeScript `import type ...` disambiguation.
 	if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		next := lexer.next_token(&p.lex)
 		if next.kind == .L_Curly || next.kind == .Star {
 			import_kind = .Type
@@ -66,7 +66,7 @@ parse_import_declaration :: #force_no_inline proc(p: ^Parser) -> ast.Stmt {
 		} else if next.kind == .From {
 			// `import type from from "mod"` -> type-only default import named `from`;
 			// `import type from "mod"` -> value default import named `type`.
-			lex_cp2 := lexer.checkpoint(&p.lex)
+			lex_cp2 := lex_checkpoint(p)
 			is_type_from := lexer.next_token(&p.lex).kind == .From
 			if is_type_from {
 				lexer.rewind(&p.lex, lex_cp2)
@@ -338,7 +338,7 @@ parse_export_declaration :: #force_no_inline proc(p: ^Parser, decorators: []^ast
 
 	// TypeScript `export type { ... }` and `export type * [as ns] from "..."`.
 	if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-		lex_cp := lexer.checkpoint(&p.lex)
+		lex_cp := lex_checkpoint(p)
 		next := lexer.next_token(&p.lex)
 		if next.kind == .L_Curly {
 			advance_to(p, next)
@@ -425,7 +425,7 @@ _is_source_phase_import :: proc(p: ^Parser) -> bool {
 	if !at(p, .Source) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
-	lex_cp := lexer.checkpoint(&p.lex)
+	lex_cp := lex_checkpoint(p)
 	t1 := lexer.next_token(&p.lex)
 	ok := false
 	if t1.kind == .From {
@@ -471,11 +471,11 @@ _parse_named_import_specifiers :: proc(
 		//   3. `{ type X }` / `{ type X as Y }` / `{ type "str" as Y }` -> type-only specifier
 		//   4. `{ type as as X }` -> type-only specifier `as` aliased as `X`
 		if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-			lex_cp := lexer.checkpoint(&p.lex)
+			lex_cp := lex_checkpoint(p)
 			next := lexer.next_token(&p.lex)
 			is_type_mod := false
 			if next.kind == .As && !lexer.token_is_escaped(next) {
-				lex_cp2 := lexer.checkpoint(&p.lex)
+				lex_cp2 := lex_checkpoint(p)
 				t2 := lexer.next_token(&p.lex)
 				if t2.kind == .As && !lexer.token_is_escaped(t2) {
 					is_type_mod = true
@@ -774,11 +774,11 @@ _parse_export_named_or_from_declaration :: proc(
 		//   3. `{ type X }` / `{ type X as Y }` / `{ type "str" as Y }` -> type-only specifier
 		//   4. `{ type as as X }` -> type-only specifier `as` aliased as `X`
 		if ts && at(p, .Type) && !lexer.token_is_escaped(p.cur_tok) {
-			lex_cp := lexer.checkpoint(&p.lex)
+			lex_cp := lex_checkpoint(p)
 			next := lexer.next_token(&p.lex)
 			is_type_mod := false
 			if next.kind == .As && !lexer.token_is_escaped(next) {
-				lex_cp2 := lexer.checkpoint(&p.lex)
+				lex_cp2 := lex_checkpoint(p)
 				t2 := lexer.next_token(&p.lex)
 				if t2.kind == .As && !lexer.token_is_escaped(t2) {
 					is_type_mod = true

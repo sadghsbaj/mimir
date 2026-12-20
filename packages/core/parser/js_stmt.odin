@@ -905,7 +905,7 @@ _is_for_using_declaration :: proc(p: ^Parser) -> bool {
 	if !at(p, .Using) || lexer.token_is_escaped(p.cur_tok) {
 		return false
 	}
-	lex_cp := lexer.checkpoint(&p.lex)
+	lex_cp := lex_checkpoint(p)
 	t1 := lexer.next_token(&p.lex)
 	ok := false
 	if !lexer.token_is_on_new_line(t1) &&
