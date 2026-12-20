@@ -412,12 +412,7 @@ _parse_jsx_opening_element_into :: #force_inline proc "contextless" (
 		advance_for_jsx_child(p)
 	} else if k == .Slash {
 		self_closing = true
-		bump_any(p)
-		if intrinsics.likely(in_jsx_child) {
-			_ = expect_jsx_child(p, .R_Angle)
-		} else {
-			_ = expect(p, .R_Angle)
-		}
+		_consume_slash_r_angle(p, in_jsx_child)
 	} else {
 		if intrinsics.likely(k != .L_Angle && k != .Eof && k != .Host_Stop) {
 			attrs = _parse_jsx_attributes(p)
@@ -426,12 +421,7 @@ _parse_jsx_opening_element_into :: #force_inline proc "contextless" (
 			advance_for_jsx_child(p)
 		} else if cur_kind(p) == .Slash {
 			self_closing = true
-			bump_any(p)
-			if intrinsics.likely(in_jsx_child) {
-				_ = expect_jsx_child(p, .R_Angle)
-			} else {
-				_ = expect(p, .R_Angle)
-			}
+			_consume_slash_r_angle(p, in_jsx_child)
 		} else {
 			_ = expect_jsx_child(p, .R_Angle)
 		}
@@ -449,6 +439,53 @@ _parse_jsx_opening_element_into :: #force_inline proc "contextless" (
 	out.type_arguments = type_args
 	out.attributes = attrs
 	out.self_closing = self_closing
+}
+
+@(private = "file")
+_consume_slash_r_angle :: #force_inline proc "contextless" (p: ^Parser, in_jsx_child: bool) #no_bounds_check {
+	if intrinsics.likely(p.lex.fast_flags == {}) {
+		bytes := p.lex.bytes
+		pos := p.lex.pos
+		if intrinsics.likely(pos < u32(len(bytes)) && raw_data(bytes)[pos] == '>') {
+			gt_end := pos + 1
+			p.lex.pos = gt_end
+			lexer.store_token_parts(&p.cur_tok, pos, gt_end, .R_Angle)
+			if intrinsics.likely(in_jsx_child) {
+				advance_for_jsx_child(p)
+			} else {
+				bump_any(p)
+			}
+			return
+		}
+	}
+	bump_any(p)
+	if intrinsics.likely(in_jsx_child) {
+		_ = expect_jsx_child(p, .R_Angle)
+	} else {
+		_ = expect(p, .R_Angle)
+	}
+}
+
+@(private = "file", require_results)
+_try_consume_l_angle_slash_fast :: #force_inline proc "contextless" (p: ^Parser) -> bool #no_bounds_check {
+	if intrinsics.likely(p.lex.fast_flags == {}) {
+		bytes := p.lex.bytes
+		pos := p.lex.pos
+		n := u32(len(bytes))
+		if intrinsics.likely(pos < n) {
+			raw := raw_data(bytes)
+			if raw[pos] == '/' {
+				slash_end := pos + 1
+				if intrinsics.likely(slash_end >= n || (raw[slash_end] != '/' && raw[slash_end] != '*' && raw[slash_end] != '=')) {
+					p.lex.pos = slash_end
+					lexer.store_token_parts(&p.cur_tok, pos, slash_end, .Slash)
+					advance_ident_name(p)
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file", cold, require_results)
@@ -510,8 +547,8 @@ _parse_jsx_element_name :: proc "contextless" (p: ^Parser) -> ast.Jsx_Element_Na
 	if intrinsics.unlikely(!lexer.kind_is_identifier_name(k)) {
 		return _parse_jsx_element_name_unexpected(p)
 	}
-	is_this := k == .This
 	span, name, contains_dash := _bump_jsx_identifier_ident_name(p)
+	is_this := !contains_dash && (k == .This || (len(name) == 4 && name == "this"))
 	return _parse_jsx_element_name_rest(p, span, name, contains_dash, is_this)
 }
 
@@ -647,10 +684,17 @@ _parse_jsx_children_and_closing_into :: proc "contextless" (
 
 		if !only_trivia && !has_fatal_error(p) && cur_kind(p) == .L_Angle {
 			next_start := cur_start(p)
-			bump_any(p) // consume `<`
-			nk := cur_kind(p)
-			if intrinsics.likely(nk == .Slash) {
-				advance_ident_name(p) // consume `/` and lex closing tag name (or `>`)
+			is_closing := _try_consume_l_angle_slash_fast(p)
+			nk: lexer.Token_Kind
+			if !is_closing {
+				bump_any(p) // consume `<`
+				nk = cur_kind(p)
+				if nk == .Slash {
+					advance_ident_name(p) // consume `/` and lex closing tag name (or `>`)
+					is_closing = true
+				}
+			}
+			if intrinsics.likely(is_closing) {
 				slot := alloc_uninit_slice_1(p, ast.Jsx_Child)
 				slot[0].span = text_span
 				slot[0].payload.text = raw
@@ -719,10 +763,17 @@ _parse_jsx_children_and_closing_into :: proc "contextless" (
 		expr, ec_span := _parse_jsx_expression_container_fields(p, ec_start, true)
 		if !has_fatal_error(p) && cur_kind(p) == .L_Angle {
 			next_start := cur_start(p)
-			bump_any(p) // consume `<`
-			nk := cur_kind(p)
-			if intrinsics.likely(nk == .Slash) {
-				advance_ident_name(p) // consume `/` and lex closing tag name (or `>`)
+			is_closing := _try_consume_l_angle_slash_fast(p)
+			nk: lexer.Token_Kind
+			if !is_closing {
+				bump_any(p) // consume `<`
+				nk = cur_kind(p)
+				if nk == .Slash {
+					advance_ident_name(p) // consume `/` and lex closing tag name (or `>`)
+					is_closing = true
+				}
+			}
+			if intrinsics.likely(is_closing) {
 				slot := alloc_uninit_slice_1(p, ast.Jsx_Child)
 				slot[0].span = ec_span
 				slot[0].payload.expr = expr
@@ -767,6 +818,31 @@ _parse_jsx_children_and_closing_into :: proc "contextless" (
 	// Fast path 3: `<` — 0-child immediate closing tag (`</...>`) or nested child element/fragment.
 	if intrinsics.likely(k == .L_Angle) {
 		first_start := cur_start(p)
+		if _try_consume_l_angle_slash_fast(p) {
+			out_children^ = nil
+			return _parse_jsx_closing_into(p, first_start, in_jsx_child, closing_out, out_frag_span)
+		}
+		if intrinsics.likely(p.lex.fast_flags == {}) {
+			bytes := p.lex.bytes
+			pos := p.lex.pos
+			if intrinsics.likely(pos < u32(len(bytes))) {
+				#no_bounds_check nb := raw_data(bytes)[pos]
+				if (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') {
+					advance_ident_name(p)
+					return _parse_jsx_children_multi_into(
+						p,
+						nil,
+						true,
+						first_start,
+						cur_kind(p),
+						in_jsx_child,
+						closing_out,
+						out_children,
+						out_frag_span,
+					)
+				}
+			}
+		}
 		bump_any(p) // consume `<`
 		first_k := cur_kind(p)
 		if first_k == .Slash {
@@ -792,7 +868,7 @@ _parse_jsx_children_and_closing_into :: proc "contextless" (
 	return .None
 }
 
-// Single no-inline multi-child loop owning the only Small_Buf(ast.Jsx_Child, 8) stack frame.
+// Single no-inline multi-child loop owning the only Small_Buf(ast.Jsx_Child, 16) stack frame.
 @(private = "file", require_results)
 _parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 	p: ^Parser,
@@ -805,7 +881,7 @@ _parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 	out_children: ^[]ast.Jsx_Child,
 	out_frag_span: ^sp.Span,
 ) -> _Jsx_Closing_Kind {
-	children: Small_Buf(ast.Jsx_Child, 8) = ---
+	children: Small_Buf(ast.Jsx_Child, 16) = ---
 	small_buf_init(&children)
 	if first != nil {
 		children.inline_buf[0] = first^
@@ -857,6 +933,52 @@ _parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 
 		case .L_Angle:
 			start := cur_start(p)
+			if intrinsics.likely(p.lex.fast_flags == {}) {
+				bytes := p.lex.bytes
+				pos := p.lex.pos
+				n := u32(len(bytes))
+				if intrinsics.likely(pos < n) {
+					#no_bounds_check {
+						raw := raw_data(bytes)
+						nb := raw[pos]
+						if (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') {
+							advance_ident_name(p) // consume `<` and lex tag name skipping JS keyword PHF
+							elem := parse_jsx_element(p, start, true)
+							if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+								slot.span = elem.span
+								slot.payload.element = elem
+								slot.kind = .Element
+								slot.only_trivia = false
+							}
+							continue
+						}
+						if nb == '/' {
+							slash_end := pos + 1
+							if intrinsics.likely(slash_end >= n || (raw[slash_end] != '/' && raw[slash_end] != '*' && raw[slash_end] != '=')) {
+								p.lex.pos = slash_end
+								lexer.store_token_parts(&p.cur_tok, pos, slash_end, .Slash)
+								advance_ident_name(p) // consume `/` and lex closing tag name (or `>`)
+								close_kind := _parse_jsx_closing_into(p, start, in_jsx_child, closing_out, out_frag_span)
+								out_children^ = small_buf_finish(p, &children)
+								return close_kind
+							}
+						}
+						if nb == '>' {
+							gt_end := pos + 1
+							p.lex.pos = gt_end
+							lexer.store_token_parts(&p.cur_tok, pos, gt_end, .R_Angle)
+							frag := parse_jsx_fragment(p, start, true)
+							if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+								slot.span = frag.span
+								slot.payload.fragment = frag
+								slot.kind = .Fragment
+								slot.only_trivia = false
+							}
+							continue
+						}
+					}
+				}
+			}
 			bump_any(p) // consume `<`
 			k := cur_kind(p)
 			if lexer.kind_is_identifier_name(k) {
@@ -923,39 +1045,38 @@ _parse_jsx_closing_into :: proc "contextless" (
 	closing_out: ^ast.Jsx_Closing_Element,
 	out_frag_span: ^sp.Span,
 ) -> _Jsx_Closing_Kind {
-	// 95%+ hot path: simple closing tag `</div>` or `</ActionButton>` (cur_kind == .Ident
-	// immediately followed by `>` — bypasses `_parse_jsx_element_name` & `_parse_jsx_element_name_rest`).
+	// 95%+ hot path: fused `</Ident>` when fast_flags == {} and `>` immediately follows.
+	// Skips `advance_ident_name_token_into` for `>` and goes straight to the next child/token.
 	if intrinsics.likely(cur_kind(p) == .Ident) {
-		span, name, contains_dash := _bump_jsx_identifier_ident_name(p)
-		if intrinsics.likely(cur_kind(p) == .R_Angle) {
-			if intrinsics.likely(in_jsx_child) {
-				advance_for_jsx_child(p)
-			} else {
-				bump_any(p)
+		tok := p.cur_tok
+		if intrinsics.likely(p.lex.fast_flags == {} && !lexer.token_is_escaped(tok)) {
+			bytes := p.lex.bytes
+			pos := p.lex.pos
+			if intrinsics.likely(pos < u32(len(bytes))) {
+				#no_bounds_check if intrinsics.likely(raw_data(bytes)[pos] == '>') {
+					span := lexer.token_span(tok)
+					name := cur_src(p)
+					close_end := pos + 1
+					p.lex.pos = close_end
+					lexer.store_token_parts(&p.cur_tok, pos, close_end, .R_Angle)
+					if intrinsics.likely(in_jsx_child) {
+						advance_for_jsx_child(p)
+					} else {
+						bump_any(p)
+					}
+					closing_out.span = sp.from_bounds(open_angle_start, close_end)
+					if len(name) > 0 && i8(name[0]) < 'a' {
+						closing_out.name = alloc_ident_ref(p, span, name)
+					} else if intrinsics.unlikely(len(name) == 4 && name == "this") {
+						closing_out.name = _alloc_jsx_this_expr(p, span)
+					} else {
+						closing_out.name = ast.Jsx_Identifier{span = span, name = name}
+					}
+					return .Element
+				}
 			}
-			close_span := end_span(p, open_angle_start)
-			if intrinsics.unlikely(has_any_error(p)) {
-				close_span = enclose_span(close_span, span)
-			}
-			closing_out.span = close_span
-			if !contains_dash && len(name) > 0 && i8(name[0]) < 'a' {
-				closing_out.name = alloc_ident_ref(p, span, name)
-			} else if intrinsics.unlikely(!contains_dash && len(name) == 4 && name == "this") {
-				closing_out.name = _alloc_jsx_this_expr(p, span)
-			} else {
-				closing_out.name = ast.Jsx_Identifier{span = span, name = name}
-			}
-			return .Element
 		}
-		return _parse_jsx_closing_ident_slow_into(
-			p,
-			open_angle_start,
-			in_jsx_child,
-			closing_out,
-			span,
-			name,
-			contains_dash,
-		)
+		return _parse_jsx_closing_ident_slow_into(p, open_angle_start, in_jsx_child, closing_out)
 	}
 	return _parse_jsx_closing_non_ident_into(p, open_angle_start, in_jsx_child, closing_out, out_frag_span)
 }
@@ -966,10 +1087,8 @@ _parse_jsx_closing_ident_slow_into :: #force_no_inline proc "contextless" (
 	open_angle_start: u32,
 	in_jsx_child: bool,
 	closing_out: ^ast.Jsx_Closing_Element,
-	span: sp.Span,
-	name: string,
-	contains_dash: bool,
 ) -> _Jsx_Closing_Kind {
+	span, name, contains_dash := _bump_jsx_identifier_ident_name(p)
 	is_this := !contains_dash && len(name) == 4 && name == "this"
 	elem_name := _parse_jsx_element_name_rest(p, span, name, contains_dash, is_this)
 	if in_jsx_child {
@@ -1139,10 +1258,8 @@ _parse_jsx_attributes :: #force_no_inline proc "contextless" (p: ^Parser) -> []a
 	first: ast.Jsx_Attribute_Item = ---
 	if intrinsics.likely(!has_fatal_error(p) && lexer.kind_is_identifier_name(cur_kind(p))) {
 		start := cur_start(p)
-		ident_span, ident_name, _ := _bump_jsx_identifier_ident_name(p)
-		after_name_k := cur_kind(p)
-		if intrinsics.likely(after_name_k == .Eq) {
-			advance_for_jsx_attribute_value(p)
+		ident_span, ident_name, has_eq := _bump_jsx_attr_name_and_eat_eq(p)
+		if intrinsics.likely(has_eq) {
 			vk := cur_kind(p)
 			if vk == .Str {
 				tok := p.cur_tok
@@ -1221,6 +1338,7 @@ _parse_jsx_attributes :: #force_no_inline proc "contextless" (p: ^Parser) -> []a
 			// Rare first attribute value (`=<El/>`, `=<>...</>`, or syntax error after `=`).
 			return _parse_jsx_attributes_slow_first_value(p, start, ident_span, ident_name)
 		}
+		after_name_k := cur_kind(p)
 		if intrinsics.likely(after_name_k != .Colon) {
 			attr_span := end_span(p, start)
 			if intrinsics.unlikely(has_any_error(p)) {
@@ -1335,10 +1453,8 @@ _parse_jsx_attributes_multi :: #force_no_inline proc "contextless" (
 		k := cur_kind(p)
 		if intrinsics.likely(lexer.kind_is_identifier_name(k)) {
 			start := cur_start(p)
-			ident_span, ident_name, _ := _bump_jsx_identifier_ident_name(p)
-			after_k := cur_kind(p)
-			if intrinsics.likely(after_k == .Eq) {
-				advance_for_jsx_attribute_value(p)
+			ident_span, ident_name, has_eq := _bump_jsx_attr_name_and_eat_eq(p)
+			if intrinsics.likely(has_eq) {
 				vk := cur_kind(p)
 				if vk == .Str {
 					tok := p.cur_tok
@@ -1393,7 +1509,7 @@ _parse_jsx_attributes_multi :: #force_no_inline proc "contextless" (
 				} else {
 					_parse_jsx_attr_slow_value_push(p, &attrs, start, ident_span, ident_name)
 				}
-			} else if intrinsics.likely(after_k != .Colon) {
+			} else if intrinsics.likely(cur_kind(p) != .Colon) {
 				attr_span := end_span(p, start)
 				if intrinsics.unlikely(has_any_error(p)) {
 					attr_span = enclose_span(attr_span, ident_span)
@@ -1661,6 +1777,46 @@ _parse_jsx_identifier :: proc "contextless" (p: ^Parser) -> (ident: ast.Jsx_Iden
 	}
 	span, name, has_dash := _bump_jsx_identifier_ident_name(p)
 	return ast.Jsx_Identifier{span = span, name = name}, has_dash
+}
+
+@(private = "file", require_results)
+_bump_jsx_attr_name_and_eat_eq :: #force_inline proc "contextless" (
+	p: ^Parser,
+) -> (
+	span: sp.Span,
+	name: string,
+	has_eq: bool,
+) #no_bounds_check {
+	escaped := lexer.token_is_escaped(p.cur_tok)
+	_ = continue_lex_jsx_identifier(p)
+	span = lexer.token_span(p.cur_tok)
+	name = cur_src(p)
+	if intrinsics.unlikely(escaped) {
+		_emit_jsx_escaped_ident_error(p, span, name)
+	}
+	if intrinsics.likely(p.lex.fast_flags == {}) {
+		bytes := p.lex.bytes
+		pos := p.lex.pos
+		n := u32(len(bytes))
+		if intrinsics.likely(pos < n) {
+			raw := raw_data(bytes)
+			if intrinsics.likely(raw[pos] == '=') {
+				eq_end := pos + 1
+				if intrinsics.likely(eq_end >= n || (raw[eq_end] != '=' && raw[eq_end] != '>')) {
+					p.lex.pos = eq_end
+					lexer.store_token_parts(&p.cur_tok, pos, eq_end, .Eq)
+					advance_for_jsx_attribute_value(p)
+					return span, name, true
+				}
+			}
+		}
+	}
+	advance_ident_name(p)
+	if cur_kind(p) == .Eq {
+		advance_for_jsx_attribute_value(p)
+		return span, name, true
+	}
+	return span, name, false
 }
 
 @(private = "file", require_results)
