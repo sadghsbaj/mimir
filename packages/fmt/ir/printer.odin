@@ -88,6 +88,8 @@ Out_Buf :: struct {
 
 // Prints the Doc-IR in `b` iteratively using Wadler-Lindig layout.
 // Writes the final formatted string into `out_arena` (or `alloc` if `out_arena == nil`).
+// When `scratch_arena` is provided and distinct from the output target, temporary buffers
+// (stacks and `Out_Buf`) allocate from `scratch_arena` inside a `temp_begin`/`temp_end` scope.
 // Returns `("", false)` cleanly without panicking on OOM or invalid inputs.
 @(require_results)
 doc_print :: proc(
@@ -95,6 +97,7 @@ doc_print :: proc(
 	opts: Format_Options,
 	out_arena: ^arena.Arena,
 	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> (
 	output: string,
 	ok: bool,
@@ -105,9 +108,20 @@ doc_print :: proc(
 	if out_arena == nil && alloc.procedure == nil {
 		return "", false
 	}
+
+	use_temp_scratch := scratch_arena != nil &&
+		scratch_arena != out_arena &&
+		(out_arena != nil || alloc.data != rawptr(scratch_arena))
+	tmp: arena.Temp
 	scratch_alloc := alloc
-	if scratch_alloc.procedure == nil {
+	if use_temp_scratch {
+		tmp = arena.temp_begin(scratch_arena)
+		scratch_alloc = arena.allocator(scratch_arena)
+	} else if scratch_alloc.procedure == nil {
 		scratch_alloc = arena.allocator(out_arena)
+	}
+	defer if use_temp_scratch {
+		arena.temp_end(tmp)
 	}
 
 	cmds := doc_builder_commands(b)
@@ -127,7 +141,7 @@ doc_print :: proc(
 		cap   = PRINT_STACK_INLINE,
 		alloc = scratch_alloc,
 	}
-	defer if len(stack.heap_slice) > 0 {
+	defer if !use_temp_scratch && len(stack.heap_slice) > 0 {
 		delete(stack.heap_slice, stack.alloc)
 	}
 
@@ -138,7 +152,7 @@ doc_print :: proc(
 		cap   = PRINT_STACK_INLINE,
 		alloc = scratch_alloc,
 	}
-	defer if len(fit_stack.heap_slice) > 0 {
+	defer if !use_temp_scratch && len(fit_stack.heap_slice) > 0 {
 		delete(fit_stack.heap_slice, fit_stack.alloc)
 	}
 
@@ -149,14 +163,14 @@ doc_print :: proc(
 		cap   = SUFFIX_QUEUE_INLINE,
 		alloc = scratch_alloc,
 	}
-	defer if len(suffixes.heap_slice) > 0 {
+	defer if !use_temp_scratch && len(suffixes.heap_slice) > 0 {
 		delete(suffixes.heap_slice, suffixes.alloc)
 	}
 
 	// Dense O(1) group-id -> mode lookup table, allocated ONLY when explicit group_id references exist.
 	group_modes_inline: [GROUP_MODES_INLINE]u8 = ---
 	group_modes_heap: []u8
-	defer if len(group_modes_heap) > 0 {
+	defer if !use_temp_scratch && len(group_modes_heap) > 0 {
 		delete(group_modes_heap, scratch_alloc)
 	}
 	group_modes: []u8
@@ -183,7 +197,7 @@ doc_print :: proc(
 		cap   = OUT_BUF_INLINE,
 		alloc = scratch_alloc,
 	}
-	defer if len(out.heap_slice) > 0 {
+	defer if !use_temp_scratch && len(out.heap_slice) > 0 {
 		delete(out.heap_slice, out.alloc)
 	}
 

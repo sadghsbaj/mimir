@@ -531,6 +531,7 @@ _run_workload :: proc(
 	opts: ir.Format_Options,
 	out_arena: ^arena.Arena,
 	check_arena: ^arena.Arena,
+	scratch_arena: ^arena.Arena,
 	alloc: mem.Allocator,
 ) -> Workload_Result {
 	output_bytes := 0
@@ -540,6 +541,7 @@ _run_workload :: proc(
 	// Warmup + correctness + strict idempotency verification.
 	for w in 0 ..< WARMUP_ROUNDS {
 		arena.reset(out_arena)
+		arena.reset(scratch_arena)
 		bag: diag.Diag_Bag
 		_ = diag.bag_init(&bag, {}, arena.allocator(out_arena))
 
@@ -547,9 +549,10 @@ _run_workload :: proc(
 			spec.text,
 			spec.kind,
 			opts,
-			out_arena = out_arena,
-			diags     = &bag,
-			alloc     = alloc,
+			out_arena     = out_arena,
+			diags         = &bag,
+			alloc         = alloc,
+			scratch_arena = scratch_arena,
 		)
 		if !res.ok || len(res.output) == 0 || len(bag.items) != 0 {
 			fmt.eprintfln(
@@ -579,15 +582,17 @@ _run_workload :: proc(
 		if w == 0 {
 			output_bytes = len(res.output)
 			arena.reset(check_arena)
+			arena.reset(scratch_arena)
 			bag2: diag.Diag_Bag
 			_ = diag.bag_init(&bag2, {}, arena.allocator(check_arena))
 			res2 := mimir_fmt.format_source(
 				res.output,
 				spec.kind,
 				opts,
-				out_arena = check_arena,
-				diags     = &bag2,
-				alloc     = alloc,
+				out_arena     = check_arena,
+				diags         = &bag2,
+				alloc         = alloc,
+				scratch_arena = scratch_arena,
 			)
 			if !res2.ok || res2.output != res.output || res2.changed || len(bag2.items) != 0 {
 				fmt.eprintfln(
@@ -613,15 +618,17 @@ _run_workload :: proc(
 
 	for r in 0 ..< TIMED_ROUNDS {
 		arena.reset(out_arena)
+		arena.reset(scratch_arena)
 		t0 := time.tick_now()
 
 		res := mimir_fmt.format_source(
 			spec.text,
 			spec.kind,
 			opts,
-			out_arena = out_arena,
-			diags     = nil,
-			alloc     = alloc,
+			out_arena     = out_arena,
+			diags         = nil,
+			alloc         = alloc,
+			scratch_arena = scratch_arena,
 		)
 
 		dt_ms := time.duration_milliseconds(time.tick_since(t0))
@@ -711,6 +718,21 @@ main :: proc() {
 	}
 	defer arena.destroy(&check_arena)
 
+	scratch_arena: arena.Arena
+	if err := arena.init(
+		&scratch_arena,
+		arena.Arena_Options{
+			mode           = .Growing_VM,
+			reserve_size   = 64 * mem.Megabyte,
+			commit_size    = 8 * mem.Megabyte,
+			trim_threshold = 64 * mem.Megabyte,
+		},
+	); err != nil {
+		fmt.eprintfln("ERROR: arena.init(scratch_arena) failed: %v", err)
+		os.exit(1)
+	}
+	defer arena.destroy(&scratch_arena)
+
 	fmt.println("=====================================================================================================")
 	fmt.printfln(
 		"Mimir Unified Formatter Benchmark (-o:speed, line_width=%d, indent=%d spaces, %d warmup + %d rounds)",
@@ -739,7 +761,7 @@ main :: proc() {
 	log_sum_mb_s: f64 = 0.0
 
 	for w in workloads {
-		r := _run_workload(w, opts, &out_arena, &check_arena, alloc)
+		r := _run_workload(w, opts, &out_arena, &check_arena, &scratch_arena, alloc)
 		total_in_bytes += i64(r.input_bytes)
 		total_median_ms += r.median_ms
 		if r.median_mb_s > 0.0 {

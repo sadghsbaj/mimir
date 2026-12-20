@@ -797,6 +797,24 @@ _fmt_worker_entry :: proc(data: rawptr) {
 		return
 	}
 	defer arena.destroy(&scratch)
+
+	fmt_scratch: arena.Arena
+	if a_err := arena.init(&fmt_scratch, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 8 * mem.Megabyte,
+		commit_size  = 64 * mem.Kilobyte,
+	}); a_err != nil {
+		// Mark any remaining unclaimed files as internal OOM errors.
+		for {
+			idx := sync.atomic_add(&shared.next_idx, 1)
+			if idx >= len(shared.targets) {
+				break
+			}
+			shared.results[idx].status = .Internal_Err
+		}
+		return
+	}
+	defer arena.destroy(&fmt_scratch)
 	defer if !w.is_main_thread {
 		free_all(context.temp_allocator)
 	}
@@ -810,6 +828,7 @@ _fmt_worker_entry :: proc(data: rawptr) {
 		}
 
 		arena.reset(&scratch)
+		arena.reset(&fmt_scratch)
 		if !w.is_main_thread {
 			free_all(context.temp_allocator)
 		}
@@ -847,7 +866,7 @@ _fmt_worker_entry :: proc(data: rawptr) {
 		local_diags: diag.Diag_Bag
 		_ = diag.bag_init(&local_diags, diag.Bag_Options{unlimited = true}, scratch_alloc)
 
-		res := mimir_fmt.format_source(src, target.kind, file_opts, &scratch, &local_diags, sid, scratch_alloc)
+		res := mimir_fmt.format_source(src, target.kind, file_opts, &scratch, &local_diags, sid, scratch_alloc, &fmt_scratch)
 		if !res.ok {
 			if _worker_ensure_persist(w) {
 				p_alloc := arena.allocator(&w.persist_arena)

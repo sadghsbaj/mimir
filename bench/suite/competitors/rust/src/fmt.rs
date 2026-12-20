@@ -7,8 +7,21 @@ use biome_js_parser::JsParserOptions;
 use biome_languages::JsFileSource;
 use lightningcss::printer::PrinterOptions;
 use lightningcss::stylesheet::{ParserOptions, StyleSheet};
+use oxc_formatter::{
+    format_program as oxfmt_format_program, parse_for_format as oxfmt_parse_for_format,
+    JsFormatOptions as OxfmtJsFormatOptions, QuoteStyle as OxfmtQuoteStyle,
+    Semicolons as OxfmtSemicolons, TrailingCommas as OxfmtTrailingCommas,
+};
+use oxc_formatter_core::{
+    IndentStyle as OxfmtIndentStyle, IndentWidth as OxfmtIndentWidth, LineWidth as OxfmtLineWidth,
+};
+use oxfmt_allocator::Allocator as OxfmtAllocator;
+use oxfmt_parser::Source as OxfmtSource;
+use oxfmt_span::SourceType as OxfmtSourceType;
 
 use crate::metrics::{run_bench_with_state, BenchResult, RoundSummary};
+
+const MIB: f64 = 1024.0 * 1024.0;
 
 #[inline]
 fn output_observable(out: &str) -> usize {
@@ -40,6 +53,21 @@ fn biome_source_type_for(path: &Path, case: &str) -> JsFileSource {
     }
 }
 
+fn oxfmt_source_type_for(path: &Path, case: &str) -> OxfmtSourceType {
+    if let Ok(st) = OxfmtSourceType::from_path(path) {
+        return st;
+    }
+    if case.contains("_tsx") {
+        OxfmtSourceType::tsx()
+    } else if case.contains("_jsx") {
+        OxfmtSourceType::jsx()
+    } else if case.contains("_ts") {
+        OxfmtSourceType::ts()
+    } else {
+        OxfmtSourceType::mjs()
+    }
+}
+
 pub fn run_fmt(
     case: &str,
     fixture_path: &Path,
@@ -52,6 +80,7 @@ pub fn run_fmt(
 
     let competitor = match extra {
         Some("biome") => "biome",
+        Some("oxfmt") => "oxfmt",
         Some("lightningcss") => "lightningcss",
         Some("serde_json") => "serde_json",
         Some("toml") => "toml",
@@ -128,6 +157,77 @@ pub fn run_fmt(
                     sink: if is_last { st.sink } else { 0 },
                     diags: if is_last { st.diags } else { 0 },
                     arena_mib: 0.0,
+                },
+            );
+            Ok(result)
+        }
+        "oxfmt" => {
+            let source_type = oxfmt_source_type_for(fixture_path, case);
+            let options = OxfmtJsFormatOptions {
+                line_width: OxfmtLineWidth::try_from(100).unwrap(),
+                indent_style: OxfmtIndentStyle::Space,
+                indent_width: OxfmtIndentWidth::try_from(2).unwrap(),
+                quote_style: OxfmtQuoteStyle::Double,
+                jsx_quote_style: OxfmtQuoteStyle::Double,
+                semicolons: OxfmtSemicolons::Always,
+                trailing_commas: OxfmtTrailingCommas::All,
+                ..OxfmtJsFormatOptions::default()
+            };
+
+            struct OxfmtState {
+                alloc: OxfmtAllocator,
+                sink: usize,
+                diags: usize,
+            }
+
+            let mut state = OxfmtState {
+                alloc: OxfmtAllocator::default(),
+                sink: 0,
+                diags: 0,
+            };
+            let result = run_bench_with_state(
+                "oxfmt",
+                "oxfmt",
+                "fmt",
+                case,
+                bytes,
+                rounds,
+                &mut state,
+                |st| {
+                    st.alloc.reset();
+                },
+                |st| {
+                    let source = OxfmtSource::from_str(&src, source_type, &st.alloc);
+                    let ret = oxfmt_parse_for_format(source);
+                    let parse_errs = ret.diagnostics.len();
+                    if parse_errs > 0 {
+                        st.sink = 0;
+                        st.diags = parse_errs;
+                        return 0;
+                    }
+                    let formatted = oxfmt_format_program(&st.alloc, &ret.program, options.clone());
+                    match formatted.print() {
+                        Ok(printed) => {
+                            let code = printed.as_code();
+                            st.sink = code.len();
+                            st.diags = usize::from(code.is_empty());
+                            output_observable(code)
+                        }
+                        Err(_) => {
+                            st.sink = 0;
+                            st.diags = 1;
+                            0
+                        }
+                    }
+                },
+                |st, is_last| RoundSummary {
+                    sink: if is_last { st.sink } else { 0 },
+                    diags: if is_last { st.diags } else { 0 },
+                    arena_mib: if is_last {
+                        st.alloc.used_bytes() as f64 / MIB
+                    } else {
+                        0.0
+                    },
                 },
             );
             Ok(result)

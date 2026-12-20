@@ -6,8 +6,10 @@ import "core:strings"
 import "core:testing"
 import "mimir:arena"
 import "mimir:diag"
+import "mimir:source"
 import sp "mimir:span"
 import ir "mimir_fmt:ir"
+import fmt_js "mimir_fmt:js"
 import config "../config"
 import workspace "../workspace"
 
@@ -393,4 +395,263 @@ test_redteam_embedded_markdown_all_dialects_and_recursion_depth :: proc(t: ^test
 	testing.expect(t, strings.contains(out, `name = 'mimir'`), "TOML fence must normalize spacing while preserving literal string")
 	testing.expect(t, strings.contains(out, "key: value"), "YAML fence must be formatted")
 	testing.expect(t, strings.contains(out, `<item id="1">hi</item>`), "XML fence must be formatted")
+}
+
+@(test)
+test_scratch_arena_reuse_all_10_languages_and_embedded_stress :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	Case :: struct {
+		path: string,
+		src:  string,
+	}
+
+	cases := [13]Case{
+		{"app.js", "// js comment\nexport const sum=(a,b)=>{return a+b}\nconst arr=[1,2,3]\n"},
+		{"types.ts", "export interface User{id:string;name:string}\nexport const greet=(u:User):string=>`hi ${u.name}`\n"},
+		{"Card.tsx", "export const Card=({title}:{title:string})=><section className='card'><h2>{title}</h2></section>\n"},
+		{"styles.css", "/* header */\n@layer base{.card{display:grid;gap:8px;color:red}}\n"},
+		{
+			"page.html",
+			"<!doctype html><html><head><style>.box{color:red;padding:4px}</style><script type=\"application/json\">{\"ok\":true,\"items\":[1,2]}</script></head><body><!-- note --><div class=\"box\"><script>const x=1+2;console.log('hi',x)</script></div></body></html>\n",
+		},
+		{
+			"Widget.svelte",
+			"<script lang=\"ts\">let count:number=$state(0)\nconst dbl=$derived(count*2)</script>\n<button onclick={()=>count+=1}>{count+1} / {dbl*2}</button>\n<style>button{color:blue;padding:4px 8px}</style>\n",
+		},
+		{
+			"Layout.astro",
+			"---\ninterface Props{title:string}\nconst {title}=Astro.props as Props\n---\n<main><h1>{title}</h1></main>\n<script>const ready=true;console.log(ready)</script>\n<style>main{margin:0;padding:16px}</style>\n",
+		},
+		{"data.json", "{\"z\":1,\"nested\":{\"arr\":[1,2,3],\"ok\":true}}\n"},
+		{"tsconfig.jsonc", "{\n// compiler\n\"strict\":true,\n/* target */\n\"target\":\"ES2022\",\n}\n"},
+		{"mimir.toml", "# config\n[fmt]\nline_width=100\nindent_width=2\ntags=['a','b']\n"},
+		{"ci.yaml", "# pipeline\nname:   ci\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make test\n"},
+		{"pom.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- root -->\n<project><item id='1'>hello</item></project>\n"},
+		{
+			"README.md",
+			"---\ntitle:   Stress Doc\ntags: [a,b]\n---\n\n#   Title\n\n" +
+				"```ts\nconst a:number=1+2\n```\n\n" +
+				"```ts\nconst b:number=3+4\n```\n\n" +
+				"```json\n{\"k\":1,\"v\":[2,3]}\n```\n\n" +
+				"```css\n.x{color:red}\n```\n\n" +
+				"```css\n.y{color:blue}\n```\n\n" +
+				"```html\n<div><script type=\"application/json\">{\"nested\":true,\"n\":42}</script><script>const q=1+2</script><style>div{margin:0}</style></div>\n```\n\n" +
+				"```svelte\n<script lang=\"ts\">let n:number=1+2</script><p>{n+1}</p><style>p{color:green}</style>\n```\n",
+		},
+	}
+
+	// Capture fresh-arena golden outputs for exact comparison.
+	goldens: [len(cases)]string
+	defer {
+		for g in goldens {
+			if len(g) > 0 {
+				delete(g, alloc)
+			}
+		}
+	}
+	for c, i in cases {
+		r := format_path(c.src, c.path, ir.DEFAULT_FORMAT_OPTIONS, alloc = alloc)
+		testing.expectf(t, r.ok, "fresh format must succeed for %s", c.path)
+		goldens[i] = r.output
+	}
+
+	// Reusable scratch_arena + out_arena across multiple iterations (triggers dirty-memory reuse).
+	scratch_arena: arena.Arena
+	testing.expect_value(t, arena.init(&scratch_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 8 * mem.Megabyte,
+		commit_size  = 64 * mem.Kilobyte,
+	}), nil)
+	defer arena.destroy(&scratch_arena)
+
+	out_arena: arena.Arena
+	testing.expect_value(t, arena.init(&out_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 4 * mem.Megabyte,
+		commit_size  = 64 * mem.Kilobyte,
+	}), nil)
+	defer arena.destroy(&out_arena)
+
+	for iter in 0 ..< 4 {
+		// Alternate between resetting scratch_arena and relying purely on temp_begin/temp_end rollback.
+		if iter % 2 == 1 {
+			arena.reset(&scratch_arena)
+		}
+
+		for c, i in cases {
+			arena.reset(&out_arena)
+			bag: diag.Diag_Bag
+			testing.expect_value(t, diag.bag_init(&bag, {}, alloc), mem.Allocator_Error.None)
+			defer diag.bag_destroy(&bag)
+
+			r1 := format_path(
+				c.src,
+				c.path,
+				ir.DEFAULT_FORMAT_OPTIONS,
+				out_arena     = &out_arena,
+				diags         = &bag,
+				source_id     = sp.Source_Id(i + 1),
+				alloc         = alloc,
+				scratch_arena = &scratch_arena,
+			)
+			testing.expectf(t, r1.ok, "iter %d: format_path(%s) must succeed", iter, c.path)
+			testing.expectf(t, len(bag.items) == 0, "iter %d: format_path(%s) must emit 0 diagnostics", iter, c.path)
+			testing.expectf(t, r1.output == goldens[i], "iter %d: format_path(%s) output must match fresh-arena golden", iter, c.path)
+			testing.expect_value(t, arena.total_used(&scratch_arena), uint(0))
+
+			// Second pass for strict idempotency reusing the same scratch_arena (dirty memory).
+			out_copy, clone_err := strings.clone(r1.output, alloc)
+			testing.expect_value(t, clone_err, mem.Allocator_Error.None)
+			defer delete(out_copy, alloc)
+
+			arena.reset(&out_arena)
+			r2 := format_path(
+				out_copy,
+				c.path,
+				ir.DEFAULT_FORMAT_OPTIONS,
+				out_arena     = &out_arena,
+				diags         = &bag,
+				source_id     = sp.Source_Id(i + 1),
+				alloc         = alloc,
+				scratch_arena = &scratch_arena,
+			)
+			testing.expectf(t, r2.ok, "iter %d: pass 2 format_path(%s) must succeed", iter, c.path)
+			testing.expectf(t, !r2.changed, "iter %d: pass 2 format_path(%s) must be idempotent", iter, c.path)
+			testing.expectf(t, r2.output == out_copy, "iter %d: pass 2 format_path(%s) must be byte-exact", iter, c.path)
+			testing.expect_value(t, arena.total_used(&scratch_arena), uint(0))
+		}
+	}
+
+	// Syntax-error inputs with reused scratch_arena: diagnostics must be deep-cloned BEFORE temp_end.
+	bad_cases := [6]Case{
+		{"bad.ts", "const x = { a: 1, ;;;"},
+		{"bad.css", ".card { color: ;;; }}}"},
+		{"bad.json", "{\"a\": [1, 2,}"},
+		{"bad.toml", "[unclosed\nkey = = 1"},
+		{"bad.yaml", "a: [1, 2\nb: : :"},
+		{"bad.xml", "<root><unclosed></root>"},
+	}
+
+	for bc, idx in bad_cases {
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, alloc), mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag)
+
+		arena.reset(&out_arena)
+		r_bad := format_path(
+			bc.src,
+			bc.path,
+			ir.DEFAULT_FORMAT_OPTIONS,
+			out_arena     = &out_arena,
+			diags         = &bag,
+			source_id     = sp.Source_Id(idx + 1),
+			alloc         = alloc,
+			scratch_arena = &scratch_arena,
+		)
+		testing.expectf(t, !r_bad.ok && r_bad.skipped_syntax_error, "syntax error %s must be skipped cleanly", bc.path)
+		testing.expectf(t, len(bag.items) > 0, "syntax error %s must emit diagnostics", bc.path)
+		testing.expect_value(t, arena.total_used(&scratch_arena), uint(0))
+
+		// Overwrite scratch_arena memory by formatting a valid TS file, then inspect cloned diagnostics
+		// (ASan + content checks prove no diagnostic slice aliases scratch_arena).
+		arena.reset(&out_arena)
+		r_valid := format_path(
+			cases[1].src,
+			cases[1].path,
+			ir.DEFAULT_FORMAT_OPTIONS,
+			out_arena     = &out_arena,
+			alloc         = alloc,
+			scratch_arena = &scratch_arena,
+		)
+		testing.expect(t, r_valid.ok, "valid format after syntax error must succeed")
+		testing.expect_value(t, r_valid.output, goldens[1])
+
+		for d in bag.items {
+			testing.expect(t, len(d.tag) > 0 || len(d.hint) > 0, "cloned diagnostic text must remain valid after scratch reuse")
+		}
+	}
+}
+
+@(test)
+test_scratch_arena_aliasing_guards_and_heap_output :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	shared: arena.Arena
+	testing.expect_value(t, arena.init(&shared, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 2 * mem.Megabyte,
+		commit_size  = 64 * mem.Kilobyte,
+	}), nil)
+	defer arena.destroy(&shared)
+
+	// 1. Defensive guard: out_arena == scratch_arena must NEVER clobber res.output via temp_end.
+	r_alias := format_path(
+		"export const answer=40+2\n",
+		"alias.ts",
+		ir.DEFAULT_FORMAT_OPTIONS,
+		out_arena     = &shared,
+		alloc         = alloc,
+		scratch_arena = &shared,
+	)
+	testing.expect(t, r_alias.ok, "aliased out_arena == scratch_arena must succeed")
+	testing.expect_value(t, r_alias.output, "export const answer = 40 + 2;\n")
+
+	// 2. Defensive guard: diags backed by scratch_arena must NEVER clobber diagnostics via temp_end.
+	alias_bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&alias_bag, {}, arena.allocator(&shared)), mem.Allocator_Error.None)
+	r_err_alias := format_path(
+		"const x = { ;;;",
+		"broken.ts",
+		ir.DEFAULT_FORMAT_OPTIONS,
+		out_arena     = nil,
+		diags         = &alias_bag,
+		alloc         = alloc,
+		scratch_arena = &shared,
+	)
+	testing.expect(t, !r_err_alias.ok && r_err_alias.skipped_syntax_error)
+	testing.expect(t, len(alias_bag.items) > 0, "aliased diag bag must remain intact")
+	for d in alias_bag.items {
+		testing.expect(t, len(d.tag) > 0 || len(d.hint) > 0)
+	}
+
+	// 3. Heap output (out_arena == nil) with reusable scratch_arena: 0 leaks and 0 retained scratch bytes.
+	arena.reset(&shared)
+	r_heap := format_path(
+		".btn{color:red;padding:4px 8px}\n",
+		"heap.css",
+		ir.DEFAULT_FORMAT_OPTIONS,
+		out_arena     = nil,
+		alloc         = alloc,
+		scratch_arena = &shared,
+	)
+	defer if len(r_heap.output) > 0 {
+		delete(r_heap.output, alloc)
+	}
+	testing.expect(t, r_heap.ok, "heap output with reusable scratch_arena must succeed")
+	testing.expect(t, strings.contains(r_heap.output, "color: red;"))
+	testing.expect_value(t, arena.total_used(&shared), uint(0))
+
+	// 4. format_js_expr with reusable scratch_arena (both plain and comment-bearing expressions).
+	out_a: arena.Arena
+	testing.expect_value(t, arena.init(&out_a, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 512 * mem.Kilobyte,
+		commit_size  = 64 * mem.Kilobyte,
+	}), nil)
+	defer arena.destroy(&out_a)
+
+	desc_ts := source.descriptor_ts(.Module)
+	for iter in 0 ..< 3 {
+		arena.reset(&out_a)
+		e1, ok1 := fmt_js.format_js_expr("  a+b*c  ", desc_ts, ir.DEFAULT_FORMAT_OPTIONS, &out_a, alloc, &shared)
+		testing.expectf(t, ok1, "iter %d: format_js_expr plain must succeed", iter)
+		testing.expect_value(t, e1, "a + b * c")
+		testing.expect_value(t, arena.total_used(&shared), uint(0))
+
+		e2, ok2 := fmt_js.format_js_expr("items.filter(/* keep */ x=>x.ok)", desc_ts, ir.DEFAULT_FORMAT_OPTIONS, &out_a, alloc, &shared)
+		testing.expectf(t, ok2, "iter %d: format_js_expr with comment must succeed", iter)
+		testing.expect_value(t, e2, "items.filter(/* keep */ (x) => x.ok)")
+		testing.expect_value(t, arena.total_used(&shared), uint(0))
+	}
 }

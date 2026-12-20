@@ -36,8 +36,9 @@ format_css :: proc(
 	diags: ^diag.Diag_Bag = nil,
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> ir.Format_Result {
-	return format_css_with_dialects(src, opts, DEFAULT_CSS_DIALECTS, out_arena, diags, source_id, alloc)
+	return format_css_with_dialects(src, opts, DEFAULT_CSS_DIALECTS, out_arena, diags, source_id, alloc, scratch_arena)
 }
 
 // Formats CSS source with explicit `dialects` (e.g., adding `.Allow_Line_Comments` for `.pcss`).
@@ -50,6 +51,7 @@ format_css_with_dialects :: proc(
 	diags: ^diag.Diag_Bag = nil,
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		_emit_fmt_error(
@@ -65,23 +67,39 @@ format_css_with_dialects :: proc(
 
 	norm_opts := ir.normalize_format_options(opts)
 
-	scratch: arena.Arena
-	if init_err := arena.init(&scratch, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 2 * mem.Megabyte,
-		commit_size  = 64 * mem.Kilobyte,
-	}); init_err != nil {
-		_emit_fmt_error(
-			diags,
-			source_id,
-			sp.SPAN_EMPTY,
-			ir.DIAG_F_OOM,
-			"fmt.css.oom",
-			"failed to initialize formatter scratch arena",
-		)
-		return ir.Format_Result{ok = false}
+	local_scratch: arena.Arena
+	active_scratch: ^arena.Arena
+	tmp: arena.Temp
+	use_ext_scratch := scratch_arena != nil &&
+		scratch_arena != out_arena &&
+		(diags == nil || diags.allocator.data != rawptr(scratch_arena)) &&
+		(out_arena != nil || alloc.data != rawptr(scratch_arena))
+	if use_ext_scratch {
+		active_scratch = scratch_arena
+		tmp = arena.temp_begin(active_scratch)
+	} else {
+		if init_err := arena.init(&local_scratch, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = 2 * mem.Megabyte,
+			commit_size  = 64 * mem.Kilobyte,
+		}); init_err != nil {
+			_emit_fmt_error(
+				diags,
+				source_id,
+				sp.SPAN_EMPTY,
+				ir.DIAG_F_OOM,
+				"fmt.css.oom",
+				"failed to initialize formatter scratch arena",
+			)
+			return ir.Format_Result{ok = false}
+		}
+		active_scratch = &local_scratch
 	}
-	defer arena.destroy(&scratch)
+	defer if use_ext_scratch {
+		arena.temp_end(tmp)
+	} else {
+		arena.destroy(&local_scratch)
+	}
 
 	sf, sf_err := source.from_string(source_id, "<css>", src, {})
 	if sf_err != nil {
@@ -102,7 +120,7 @@ format_css_with_dialects :: proc(
 	parse_bag: diag.Diag_Bag
 	parse_bag_ptr: ^diag.Diag_Bag = nil
 	if diags != nil {
-		if bag_err := diag.bag_init(&parse_bag, {}, arena.allocator(&scratch)); bag_err != .None {
+		if bag_err := diag.bag_init(&parse_bag, {}, arena.allocator(active_scratch)); bag_err != .None {
 			_emit_fmt_error(
 				diags,
 				source_id,
@@ -124,7 +142,7 @@ format_css_with_dialects :: proc(
 		attach_comments = true,
 	}
 
-	parse_res := css_parser.parse(&scratch, &sf, parse_bag_ptr, parse_opts)
+	parse_res := css_parser.parse(active_scratch, &sf, parse_bag_ptr, parse_opts)
 	if parse_res.oom_hit {
 		if diags != nil && parse_bag_ptr != nil && diags.allocator.procedure != nil {
 			_ = diag.bag_merge_cloned(diags, parse_bag_ptr)
@@ -157,11 +175,11 @@ format_css_with_dialects :: proc(
 		src      = src,
 		opts     = norm_opts,
 		comments = sheet.comments,
-		a        = &scratch,
+		a        = active_scratch,
 	}
 
 	est_cap := max(ir.DOC_DEFAULT_CAP, u32(min(len(src) / 2 + 64, 65536)))
-	if !ir.doc_builder_init(&f.b, &scratch, est_cap) {
+	if !ir.doc_builder_init(&f.b, active_scratch, est_cap) {
 		_emit_fmt_error(
 			diags,
 			source_id,
@@ -211,8 +229,7 @@ format_css_with_dialects :: proc(
 		}
 	}
 
-	print_scratch_alloc := alloc if alloc.procedure != nil else arena.allocator(&scratch)
-	output, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, print_scratch_alloc)
+	output, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, alloc, active_scratch)
 	if !print_ok {
 		_emit_fmt_error(
 			diags,
