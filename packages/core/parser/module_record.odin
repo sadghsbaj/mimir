@@ -573,7 +573,8 @@ module_builder_build :: proc(
 @(private = "file")
 _ensure_export_entries_cap :: #force_inline proc(b: ^Module_Record_Builder, p: ^Parser) {
 	if intrinsics.unlikely(cap(b.export_entries) == 0) {
-		_ = non_zero_reserve(&b.export_entries, clamp(len(p.lex.bytes) / 512, 8, 512))
+		init_cap := clamp(len(p.lex.bytes) / 256, 8, 2048) if is_ts(p) else clamp(len(p.lex.bytes) / 512, 8, 512)
+		_ = non_zero_reserve(&b.export_entries, init_cap)
 	}
 }
 
@@ -651,27 +652,24 @@ _populate_exported_bindings :: proc(b: ^Module_Record_Builder, p: ^Parser) {
 
 	// TypeScript allows declaration merging of exported symbols (validated in semantic pass).
 	check_dups := !is_ts(p)
-	_ = reserve(&b.record.exported_bindings, total)
+	// Account for Odin's 75% map load factor so insertion never triggers a mid-loop grow + rehash.
+	_ = reserve(&b.record.exported_bindings, ((total - 1) * 4) / 3 + 2)
 
 	if !check_dups {
-		for &ee in b.export_entries {
+		// Reverse order with direct map assignment preserves first-span-wins (export_entries over
+		// skipped_exported_bindings) while using compiler-specialized map set instead of __dynamic_map_entry.
+		if intrinsics.unlikely(len(b.skipped_exported_bindings) > 0) {
+			for i := len(b.skipped_exported_bindings) - 1; i >= 0; i -= 1 {
+				sb := b.skipped_exported_bindings[i]
+				b.record.exported_bindings[string(sb.name)] = sb.span
+			}
+		}
+		for i := len(b.export_entries) - 1; i >= 0; i -= 1 {
+			ee := &b.export_entries[i]
 			if ee.export_kind != .Name {
 				continue
 			}
-			key := string(ee.export_name.name)
-			_, val_ptr, just_inserted, _ := map_entry(&b.record.exported_bindings, key)
-			if just_inserted && val_ptr != nil {
-				val_ptr^ = ee.export_name.span
-			}
-		}
-		if intrinsics.unlikely(len(b.skipped_exported_bindings) > 0) {
-			for sb in b.skipped_exported_bindings {
-				key := string(sb.name)
-				_, val_ptr, just_inserted, _ := map_entry(&b.record.exported_bindings, key)
-				if just_inserted && val_ptr != nil {
-					val_ptr^ = sb.span
-				}
-			}
+			b.record.exported_bindings[string(ee.export_name.name)] = ee.export_name.span
 		}
 		return
 	}
@@ -687,7 +685,7 @@ _populate_exported_bindings :: proc(b: ^Module_Record_Builder, p: ^Parser) {
 		}
 		if just_inserted {
 			val_ptr^ = ee.export_name.span
-		} else if check_dups && key != "default" {
+		} else if key != "default" {
 			_emit_duplicate_named_export(p, key, val_ptr^, ee.export_name.span)
 		}
 	}
@@ -701,7 +699,7 @@ _populate_exported_bindings :: proc(b: ^Module_Record_Builder, p: ^Parser) {
 			}
 			if just_inserted {
 				val_ptr^ = sb.span
-			} else if check_dups && key != "default" {
+			} else if key != "default" {
 				first_sp := val_ptr^
 				dup_sp := sb.span
 				if dup_sp.start < first_sp.start {
@@ -733,71 +731,66 @@ _resolve_export_entries :: proc(b: ^Module_Record_Builder) {
 	import_index: map[string]int
 	use_map := len(imports) > 8
 	if use_map {
-		import_index = make(map[string]int, len(imports) * 2, b.alloc)
-		for ie, i in imports {
-			key := string(ie.local_name.name)
-			_, val_ptr, just_inserted, _ := map_entry(&import_index, key)
-			if just_inserted && val_ptr != nil {
-				val_ptr^ = i
-			}
+		import_index = make(map[string]int, ((len(imports) - 1) * 4) / 3 + 2, b.alloc)
+		for i := len(imports) - 1; i >= 0; i -= 1 {
+			import_index[string(imports[i].local_name.name)] = i
 		}
 	}
 
 	// In-place compaction: local exports remain at b.export_entries[0..w], then stolen into local_export_entries.
 	w := 0
 	for i in 0 ..< n {
-		entry := b.export_entries[i]
+		entry := &b.export_entries[i]
 		if !entry.has_module_req {
 			if entry.local_kind == .Name && len(imports) > 0 {
-				ie: syntax.Import_Entry
-				found := false
+				ie: ^syntax.Import_Entry
 				if use_map {
 					if idx, ok := import_index[string(entry.local_name.name)]; ok {
-						ie = imports[idx]
-						found = true
+						ie = &imports[idx]
 					}
 				} else {
-					ie, found = _find_import_entry(imports, entry.local_name.name)
+					ie = _find_import_entry(imports, entry.local_name.name)
 				}
-				if found {
-					entry.statement_span = ie.statement_span
-					entry.module_request = ie.module_request
-					entry.has_module_req = true
+				if ie != nil {
+					indirect := entry^
+					indirect.statement_span = ie.statement_span
+					indirect.module_request = ie.module_request
+					indirect.has_module_req = true
 					switch ie.import_name.kind {
 					case .Name:
-						entry.import_kind = .Name
-						entry.import_name = ie.import_name.name
+						indirect.import_kind = .Name
+						indirect.import_name = ie.import_name.name
 					case .Default:
-						entry.import_kind = .Name
-						entry.import_name = syntax.Name_Span{
+						indirect.import_kind = .Name
+						indirect.import_name = syntax.Name_Span{
 							name = str.JS_String("default"),
 							span = ie.import_name.name.span,
 						}
 					case .Source:
-						entry.import_kind = .Source
-						entry.import_name = ie.import_name.name
+						indirect.import_kind = .Source
+						indirect.import_name = ie.import_name.name
 					case .Namespace_Object:
-						entry.import_kind = .All
-						entry.import_name = {}
+						indirect.import_kind = .All
+						indirect.import_name = {}
 					}
-					entry.local_kind = .Null
-					entry.local_name = {}
-					entry.is_type = entry.is_type || ie.is_type
-					_, _ = append(&b.record.indirect_export_entries, entry)
+					indirect.local_kind = .Null
+					indirect.local_name = {}
+					indirect.is_type = indirect.is_type || ie.is_type
+					_, _ = append(&b.record.indirect_export_entries, indirect)
 					continue
 				}
 			}
 			if w != i {
-				b.export_entries[w] = entry
+				b.export_entries[w] = entry^
 			}
 			w += 1
 			continue
 		}
 
 		if entry.import_kind == .All_But_Default {
-			_, _ = append(&b.record.star_export_entries, entry)
+			_, _ = append(&b.record.star_export_entries, entry^)
 		} else {
-			_, _ = append(&b.record.indirect_export_entries, entry)
+			_, _ = append(&b.record.indirect_export_entries, entry^)
 		}
 	}
 
@@ -812,16 +805,13 @@ _resolve_export_entries :: proc(b: ^Module_Record_Builder) {
 _find_import_entry :: proc "contextless" (
 	entries: []syntax.Import_Entry,
 	local_name: str.JS_String,
-) -> (
-	syntax.Import_Entry,
-	bool,
-) {
-	for ie in entries {
-		if ie.local_name.name == local_name {
-			return ie, true
+) -> ^syntax.Import_Entry {
+	for i in 0 ..< len(entries) {
+		if entries[i].local_name.name == local_name {
+			return &entries[i]
 		}
 	}
-	return {}, false
+	return nil
 }
 
 @(private = "file")
