@@ -105,7 +105,7 @@ Example:
 | `T3xxx` | `3001..3999` | TypeScript syntax (`T30xx`), typechecker (`T3101..T3160`), JSX typechecker (`T3161..T3175`) |
 | `R4xxx` | `4001..4999` | RegExp |
 | `H5xxx` | `5000..5999` | Host/SFC frameworks — Svelte 5 (`H5000..H5299`, scoped CSS `H5250..H5299`), Astro (`H5600..H5899`, directives `H5750..H5849`, scoped CSS `H5850..H5899`) |
-| `F6xxx` | `6000..6999` | Reserved (Formatter) |
+| `F6xxx` | `6000..6999` | Formatter (`F6001..F6006`) |
 | `M7xxx` | `7001..7999` | Markup/data formats — TOML (`M7001..M7299`), JSON/JSONC (`M7300..M7499`), Markdown (`M7500..M7649`), XML (`M7650..M7699`), HTML5 (`M7700..M7849`), YAML (`M7850..M7999`) |
 | `C8xxx` | `8001..8999` | Modern CSS |
 | `X9xxx` | `9000..65535` | Config (`X9101..X9113`), engine (`X9001`), custom/downstream rules (`X9000+`) |

@@ -19,14 +19,17 @@ Exit_Code :: enum int {
 
 // Explicit I/O and working-directory context passed to `run` (zero global state).
 Run_IO :: struct {
-	stdout: io.Writer,
-	stderr: io.Writer,
-	cwd:    string,
+	stdout:         io.Writer,
+	stderr:         io.Writer,
+	cwd:            string,
+	stdin_data:     string,
+	has_stdin_data: bool,
 }
 
-// Registered top-level CLI commands (add future fmt, lint, build, test commands here).
+// Registered top-level CLI commands (add future lint, build, test commands here).
 Command_Id :: enum u8 {
 	Check,
+	Fmt,
 	Validate,
 	Init,
 	Schema,
@@ -46,7 +49,7 @@ Command_Meta :: struct {
 
 // Single source of truth for registered CLI commands (read-only, zero mutable globals).
 @(rodata)
-REGISTERED_COMMANDS := [7]Command_Meta{
+REGISTERED_COMMANDS := [8]Command_Meta{
 	{
 		id      = .Check,
 		name    = "check",
@@ -57,6 +60,21 @@ REGISTERED_COMMANDS := [7]Command_Meta{
 			"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
 			"  --json           Output diagnostics as mimir:diag JSONL\n" +
 			"  -h, --help       Show help\n",
+	},
+	{
+		id      = .Fmt,
+		name    = "fmt",
+		summary = "Format JS/TS/Svelte/Astro/CSS/HTML/JSON/TOML/YAML/XML/MD files",
+		usage   = "mimir fmt [paths...] [--check] [--write] [--diff] [--stdin <filename>] [--config <path>] [--threads <N>] [--json]",
+		details = "flags:\n" +
+			"  --write             Format and overwrite changed files in place (default)\n" +
+			"  --check             Check formatting without modifying files (exit 1 if unformatted)\n" +
+			"  --diff              Print unified diff for unformatted files (exit 1 if unformatted)\n" +
+			"  --stdin <filename>  Read source from stdin using filename for dialect and overrides\n" +
+			"  --config <path>     Explicit path to mimir.toml\n" +
+			"  --threads <N>       Worker threads (0..256; 0 = auto)\n" +
+			"  --json              Output diagnostics as mimir:diag JSONL\n" +
+			"  -h, --help          Show help\n",
 	},
 	{
 		id      = .Validate,
@@ -83,7 +101,7 @@ REGISTERED_COMMANDS := [7]Command_Meta{
 		name    = "schema",
 		summary = "Print strict mimir.toml schema [section]",
 		usage   = "mimir schema [section]",
-		details = "sections: workspace, check, overrides (omit for all)\n" +
+		details = "sections: workspace, check, fmt, overrides (omit for all)\n" +
 			"flags:\n" +
 			"  -h, --help  Show help\n",
 	},
@@ -234,6 +252,8 @@ _dispatch_command :: proc(
 	switch id {
 	case .Check:
 		return _cmd_check(args, io_ctx, allocator)
+	case .Fmt:
+		return _cmd_fmt(args, io_ctx, allocator)
 	case .Validate:
 		return _cmd_validate(args, io_ctx, allocator)
 	case .Init:

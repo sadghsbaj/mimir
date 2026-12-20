@@ -36,6 +36,30 @@ _run_capture :: proc(
 	return cap
 }
 
+@(private = "file", require_results)
+_run_capture_stdin :: proc(
+	args: []string,
+	cwd: string,
+	stdin_data: string,
+	allocator: mem.Allocator,
+) -> _Run_Capture {
+	cap: _Run_Capture
+	strings.builder_init(&cap.out_sb, allocator)
+	strings.builder_init(&cap.err_sb, allocator)
+
+	io_ctx := Run_IO{
+		stdout         = strings.to_writer(&cap.out_sb),
+		stderr         = strings.to_writer(&cap.err_sb),
+		cwd            = cwd,
+		stdin_data     = stdin_data,
+		has_stdin_data = true,
+	}
+	cap.code = run(args, io_ctx, allocator)
+	cap.stdout = strings.to_string(cap.out_sb)
+	cap.stderr = strings.to_string(cap.err_sb)
+	return cap
+}
+
 @(private = "file")
 _capture_destroy :: proc(cap: ^_Run_Capture) {
 	strings.builder_destroy(&cap.out_sb)
@@ -100,6 +124,7 @@ test_version_help_and_unknown_args :: proc(t: ^testing.T) {
 		defer _capture_destroy(&c)
 		testing.expect_value(t, c.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c.stdout, "check"))
+		testing.expect(t, strings.contains(c.stdout, "fmt"))
 		testing.expect(t, strings.contains(c.stdout, "validate"))
 		testing.expect(t, strings.contains(c.stdout, "init"))
 		testing.expect(t, strings.contains(c.stdout, "schema"))
@@ -109,7 +134,7 @@ test_version_help_and_unknown_args :: proc(t: ^testing.T) {
 	}
 
 	// Per-command help
-	for cmd in ([?]string{"check", "validate", "init", "schema", "skill", "version"}) {
+	for cmd in ([?]string{"check", "fmt", "validate", "init", "schema", "skill", "version"}) {
 		c1 := _run_capture({"help", cmd}, ".", alloc)
 		defer _capture_destroy(&c1)
 		testing.expect_value(t, c1.code, Exit_Code.Ok)
@@ -195,8 +220,19 @@ test_schema_command :: proc(t: ^testing.T) {
 		testing.expect_value(t, c.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c.stdout, "[workspace]"))
 		testing.expect(t, strings.contains(c.stdout, "[check]"))
+		testing.expect(t, strings.contains(c.stdout, "[fmt]"))
 		testing.expect(t, strings.contains(c.stdout, "[[overrides]]"))
 		testing.expect_value(t, len(c.stderr), 0)
+	}
+
+	// Single section: fmt
+	{
+		c := _run_capture({"schema", "fmt"}, ".", alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "[fmt]"))
+		testing.expect(t, strings.contains(c.stdout, "line_width"))
+		testing.expect(t, !strings.contains(c.stdout, "[workspace]"))
 	}
 
 	// Single section: workspace
@@ -860,7 +896,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (3 files: 3 written, 0 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (4 files: 4 written, 0 unchanged, 0 removed)\n",
 		)
 
 		skill_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
@@ -869,6 +905,8 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(cfg_md_path, alloc)
 		chk_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "check.md"}, alloc)
 		defer delete(chk_md_path, alloc)
+		fmt_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "fmt.md"}, alloc)
+		defer delete(fmt_md_path, alloc)
 		manifest_path, _ := os.join_path({proj, ".agents", "skills", "mimir", ".mimir-skill-manifest"}, alloc)
 		defer delete(manifest_path, alloc)
 
@@ -887,13 +925,18 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(chk_bytes, alloc)
 		testing.expect_value(t, string(chk_bytes), EMBEDDED_SKILL_FILES[2].content)
 
-		mf_bytes, r4 := os.read_entire_file(manifest_path, alloc)
+		fmt_bytes, r4 := os.read_entire_file(fmt_md_path, alloc)
 		testing.expect_value(t, r4, nil)
+		defer delete(fmt_bytes, alloc)
+		testing.expect_value(t, string(fmt_bytes), EMBEDDED_SKILL_FILES[3].content)
+
+		mf_bytes, r5 := os.read_entire_file(manifest_path, alloc)
+		testing.expect_value(t, r5, nil)
 		defer delete(mf_bytes, alloc)
-		testing.expect_value(t, string(mf_bytes), "SKILL.md\nreferences/config.md\nreferences/check.md\n")
+		testing.expect_value(t, string(mf_bytes), "SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\n")
 	}
 
-	// 2. Second run (`mimir skill sync`) is idempotent: 0 written, 3 unchanged, 0 removed.
+	// 2. Second run (`mimir skill sync`) is idempotent: 0 written, 4 unchanged, 0 removed.
 	{
 		c := _run_capture({"skill", "sync"}, proj, alloc)
 		defer _capture_destroy(&c)
@@ -902,7 +945,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (3 files: 0 written, 3 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (4 files: 0 written, 4 unchanged, 0 removed)\n",
 		)
 	}
 
@@ -918,7 +961,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		t,
 		proj,
 		{".agents", "skills", "mimir", ".mimir-skill-manifest"},
-		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
+		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
 		alloc,
 	)
 
@@ -930,7 +973,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (3 files: 0 written, 3 unchanged, 1 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (4 files: 0 written, 4 unchanged, 1 removed)\n",
 		)
 
 		// Stale managed file MUST be removed.
@@ -960,10 +1003,10 @@ test_skill_command :: proc(t: ^testing.T) {
 		mf_bytes, mf_err := os.read_entire_file(mf_path, alloc)
 		testing.expect_value(t, mf_err, nil)
 		defer delete(mf_bytes, alloc)
-		testing.expect_value(t, string(mf_bytes), "SKILL.md\nreferences/config.md\nreferences/check.md\n")
+		testing.expect_value(t, string(mf_bytes), "SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\n")
 	}
 
-	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 2 unchanged, 0 removed).
+	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 3 unchanged, 0 removed).
 	_write_file(t, proj, {".agents", "skills", "mimir", "SKILL.md"}, "# outdated old skill\n", alloc)
 	{
 		c := _run_capture({"skill", "sync"}, proj, alloc)
@@ -972,7 +1015,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (3 files: 1 written, 2 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (4 files: 1 written, 3 unchanged, 0 removed)\n",
 		)
 
 		skill_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
@@ -992,7 +1035,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (3 files: 3 written, 0 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .claude/skills/mimir (4 files: 4 written, 0 unchanged, 0 removed)\n",
 		)
 
 		claude_skill, _ := os.join_path({proj, ".claude", "skills", "mimir", "SKILL.md"}, alloc)
@@ -1002,6 +1045,10 @@ test_skill_command :: proc(t: ^testing.T) {
 		claude_chk, _ := os.join_path({proj, ".claude", "skills", "mimir", "references", "check.md"}, alloc)
 		defer delete(claude_chk, alloc)
 		testing.expect(t, os.is_file(claude_chk))
+
+		claude_fmt, _ := os.join_path({proj, ".claude", "skills", "mimir", "references", "fmt.md"}, alloc)
+		defer delete(claude_fmt, alloc)
+		testing.expect(t, os.is_file(claude_fmt))
 	}
 	{
 		c := _run_capture({"skill", "sync", "--dir=.claude/skills/"}, proj, alloc)
@@ -1010,7 +1057,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (3 files: 0 written, 3 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .claude/skills/mimir (4 files: 0 written, 4 unchanged, 0 removed)\n",
 		)
 	}
 
@@ -1044,5 +1091,336 @@ test_skill_command :: proc(t: ^testing.T) {
 		c7 := _run_capture({"skill", "--unknown"}, proj, alloc)
 		defer _capture_destroy(&c7)
 		testing.expect_value(t, c7.code, Exit_Code.Usage_Or_Config)
+	}
+}
+
+@(private = "file")
+_TEST_FMT_CONFIG :: `[workspace]
+include = ["src/**", "docs/**"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 0
+
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+`
+
+@(test)
+test_fmt_flags_and_config_failures :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-fmt-err-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. Mutually exclusive flags & invalid flags -> exit 2.
+	{
+		c1 := _run_capture({"fmt", "--write", "--check"}, ".", alloc)
+		defer _capture_destroy(&c1)
+		testing.expect_value(t, c1.code, Exit_Code.Usage_Or_Config)
+
+		c2 := _run_capture({"fmt", "--write", "--diff"}, ".", alloc)
+		defer _capture_destroy(&c2)
+		testing.expect_value(t, c2.code, Exit_Code.Usage_Or_Config)
+
+		c3 := _run_capture({"fmt", "--check", "--diff"}, ".", alloc)
+		defer _capture_destroy(&c3)
+		testing.expect_value(t, c3.code, Exit_Code.Usage_Or_Config)
+
+		c4 := _run_capture({"fmt", "--stdin", "app.ts", "src/a.ts"}, ".", alloc)
+		defer _capture_destroy(&c4)
+		testing.expect_value(t, c4.code, Exit_Code.Usage_Or_Config)
+
+		c5 := _run_capture({"fmt", "--unknown"}, ".", alloc)
+		defer _capture_destroy(&c5)
+		testing.expect_value(t, c5.code, Exit_Code.Usage_Or_Config)
+
+		for bad in ([?]string{"-1", "257", "abc", ""}) {
+			ct := _run_capture({"fmt", "--threads", bad}, ".", alloc)
+			defer _capture_destroy(&ct)
+			testing.expect_value(t, ct.code, Exit_Code.Usage_Or_Config)
+		}
+	}
+
+	// 2. Missing mimir.toml (bounded by .git) -> exit 2.
+	no_cfg, _ := os.join_path({tmp_root, "no_cfg"}, alloc)
+	defer delete(no_cfg, alloc)
+	_write_file(t, no_cfg, {".git"}, "gitdir: /tmp/none\n", alloc)
+	{
+		c := _run_capture({"fmt"}, no_cfg, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "mimir.toml not found"))
+	}
+
+	// 3. mimir.toml without [fmt] -> exit 2.
+	no_fmt, _ := os.join_path({tmp_root, "no_fmt"}, alloc)
+	defer delete(no_fmt, alloc)
+	_write_file(t, no_fmt, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+`, alloc)
+	{
+		c := _run_capture({"fmt"}, no_fmt, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "[fmt]"))
+	}
+
+	// 4. Missing positional path & unsupported --stdin dialect -> exit 2.
+	proj, _ := os.join_path({tmp_root, "proj"}, alloc)
+	defer delete(proj, alloc)
+	_write_file(t, proj, {"mimir.toml"}, _TEST_FMT_CONFIG, alloc)
+	{
+		c1 := _run_capture({"fmt", "src/does_not_exist.ts"}, proj, alloc)
+		defer _capture_destroy(&c1)
+		testing.expect_value(t, c1.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c1.stderr, "path not found"))
+
+		c2 := _run_capture_stdin({"fmt", "--stdin", "notes.txt"}, proj, "hello\n", alloc)
+		defer _capture_destroy(&c2)
+		testing.expect_value(t, c2.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c2.stderr, "unsupported file dialect"))
+	}
+}
+
+@(test)
+test_fmt_multilang_workspace_write_check_diff :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-fmt-ws-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "proj"}, alloc)
+	defer delete(proj, alloc)
+	_write_file(t, proj, {"mimir.toml"}, _TEST_FMT_CONFIG, alloc)
+
+	// 8 multi-language unformatted files + 1 ignored file.
+	_write_file(t, proj, {"src", "app.ts"}, "export const x:number=1+2\n", alloc)
+	_write_file(t, proj, {"src", "Counter.svelte"}, "<script lang=\"ts\">let n:number=1+2</script><p>{n+1}</p><style>p{color:red}</style>\n", alloc)
+	_write_file(t, proj, {"src", "Page.astro"}, "---\nconst title:string='Hi'\n---\n<h1>{title}</h1><style>h1{color:blue}</style>\n", alloc)
+	_write_file(t, proj, {"src", "index.html"}, "<!doctype html><html><body><script>const a=1+2</script><style>body{margin:0}</style></body></html>\n", alloc)
+	_write_file(t, proj, {"src", "styles.css"}, ".btn{color:red;padding:4px 8px}\n", alloc)
+	_write_file(t, proj, {"src", "data.json"}, "{\"b\":2,\"a\":[1,2]}\n", alloc)
+	_write_file(t, proj, {"src", "cfg.toml"}, "[pkg]\nname='mimir'\n", alloc)
+	_write_file(t, proj, {"docs", "README.md"}, "#   Title\n\n```ts\nconst y:number=3+4\n```\n", alloc)
+	_write_file(t, proj, {"dist", "ignored.ts"}, "const ignored=1+2\n", alloc)
+
+	// 1. `--check` fails with exit 1 and F6006 diagnostics without modifying disk.
+	{
+		c := _run_capture({"fmt", "--check", "--threads", "2"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "E[F6006] fmt.not_formatted"))
+		testing.expect(t, strings.contains(c.stdout, "src/app.ts:"))
+		testing.expect(t, strings.contains(c.stdout, "src/Counter.svelte:"))
+		testing.expect(t, strings.contains(c.stdout, "src/Page.astro:"))
+		testing.expect(t, strings.contains(c.stdout, "docs/README.md:"))
+		testing.expect(t, !strings.contains(c.stdout, "dist/ignored.ts"), "ignored dir must not be formatted")
+		testing.expect_value(t, len(c.stderr), 0)
+	}
+
+	// 2. `--check --json` emits valid JSONL with F6006.
+	{
+		c := _run_capture({"fmt", "--check", "--json", "--threads", "2"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.has_prefix(c.stdout, `{"f":"docs/README.md"`), "JSONL output must be deterministically sorted")
+		testing.expect(t, strings.contains(c.stdout, `"c":"F6006"`))
+		testing.expect(t, strings.contains(c.stdout, `"t":"fmt.not_formatted"`))
+		testing.expect(t, strings.contains(c.stdout, `"s":"E"`))
+	}
+
+	// 3. `--diff` emits unified diff without modifying files.
+	{
+		c := _run_capture({"fmt", "--diff", "src/app.ts"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "--- a/src/app.ts\n"))
+		testing.expect(t, strings.contains(c.stdout, "+++ b/src/app.ts\n"))
+		testing.expect(t, strings.contains(c.stdout, "-export const x:number=1+2\n"))
+		testing.expect(t, strings.contains(c.stdout, "+export const x: number = 1 + 2;\n"))
+
+		app_path, _ := os.join_path({proj, "src", "app.ts"}, alloc)
+		defer delete(app_path, alloc)
+		raw, r_err := os.read_entire_file(app_path, alloc)
+		testing.expect_value(t, r_err, nil)
+		defer delete(raw, alloc)
+		testing.expect_value(t, string(raw), "export const x:number=1+2\n")
+	}
+
+	// 4. Default write mode formats all 8 files in parallel.
+	{
+		c := _run_capture({"fmt", "--threads", "4"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, c.stdout, "ok: formatted 8 files (8 changed, 0 unchanged)\n")
+		testing.expect_value(t, len(c.stderr), 0)
+
+		// Verify embedded formatting actually took place in .svelte and .md!
+		svelte_path, _ := os.join_path({proj, "src", "Counter.svelte"}, alloc)
+		defer delete(svelte_path, alloc)
+		s_raw, sr_err := os.read_entire_file(svelte_path, alloc)
+		testing.expect_value(t, sr_err, nil)
+		defer delete(s_raw, alloc)
+		testing.expect(t, strings.contains(string(s_raw), "let n: number = 1 + 2;"))
+		testing.expect(t, strings.contains(string(s_raw), "{n + 1}"))
+		testing.expect(t, strings.contains(string(s_raw), "color: red;"))
+
+		md_path, _ := os.join_path({proj, "docs", "README.md"}, alloc)
+		defer delete(md_path, alloc)
+		m_raw, mr_err := os.read_entire_file(md_path, alloc)
+		testing.expect_value(t, mr_err, nil)
+		defer delete(m_raw, alloc)
+		testing.expect(t, strings.contains(string(m_raw), "const y: number = 3 + 4;"))
+	}
+
+	// 5. Second write run skips all unchanged files (0 changed, 8 unchanged).
+	{
+		c := _run_capture({"fmt", "--write", "--threads", "4"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, c.stdout, "ok: formatted 8 files (0 changed, 8 unchanged)\n")
+	}
+
+	// 6. `--check`, `--check --json`, and `--diff` all pass with exit 0 now.
+	{
+		c1 := _run_capture({"fmt", "--check"}, proj, alloc)
+		defer _capture_destroy(&c1)
+		testing.expect_value(t, c1.code, Exit_Code.Ok)
+		testing.expect_value(t, c1.stdout, "ok: checked 8 files (all formatted)\n")
+
+		c2 := _run_capture({"fmt", "--check", "--json"}, proj, alloc)
+		defer _capture_destroy(&c2)
+		testing.expect_value(t, c2.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c2.stdout), 0)
+
+		c3 := _run_capture({"fmt", "--diff"}, proj, alloc)
+		defer _capture_destroy(&c3)
+		testing.expect_value(t, c3.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c3.stdout), 0)
+	}
+}
+
+@(test)
+test_fmt_stdin_overrides_and_syntax_safety :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-fmt-ovr-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "proj"}, alloc)
+	defer delete(proj, alloc)
+	_write_file(t, proj, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 2
+
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+
+[[overrides]]
+files = ["src/legacy/**"]
+[overrides.fmt]
+quotes = "single"
+semicolons = "as_needed"
+`, alloc)
+
+	// 1. `--stdin app.ts` formats to stdout (default, --check, --diff, and [[overrides]]).
+	{
+		c1 := _run_capture_stdin({"fmt", "--stdin", "app.ts"}, proj, "const s:string='hi'\n", alloc)
+		defer _capture_destroy(&c1)
+		testing.expect_value(t, c1.code, Exit_Code.Ok)
+		testing.expect_value(t, c1.stdout, "const s: string = \"hi\";\n")
+
+		// Override matches `src/legacy/mod.ts` -> single quotes + no semicolons.
+		c2 := _run_capture_stdin({"fmt", "--stdin", "src/legacy/mod.ts"}, proj, "const s:string=\"hi\";\n", alloc)
+		defer _capture_destroy(&c2)
+		testing.expect_value(t, c2.code, Exit_Code.Ok)
+		testing.expect_value(t, c2.stdout, "const s: string = 'hi'\n")
+
+		// `--stdin --check` unformatted -> exit 1 + F6006; already formatted -> exit 0.
+		c3 := _run_capture_stdin({"fmt", "--stdin", "app.ts", "--check"}, proj, "const x=1\n", alloc)
+		defer _capture_destroy(&c3)
+		testing.expect_value(t, c3.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c3.stdout, "E[F6006]"))
+
+		c4 := _run_capture_stdin({"fmt", "--stdin", "app.ts", "--check"}, proj, "const x = 1;\n", alloc)
+		defer _capture_destroy(&c4)
+		testing.expect_value(t, c4.code, Exit_Code.Ok)
+
+		// `--stdin --diff` unformatted -> exit 1 + unified diff.
+		c5 := _run_capture_stdin({"fmt", "--stdin", "app.ts", "--diff"}, proj, "const x=1\n", alloc)
+		defer _capture_destroy(&c5)
+		testing.expect_value(t, c5.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c5.stdout, "--- a/app.ts\n"))
+		testing.expect(t, strings.contains(c5.stdout, "+const x = 1;\n"))
+
+		// `--stdin` syntax error -> exit 1 + parse diagnostic.
+		c6 := _run_capture_stdin({"fmt", "--stdin", "broken.ts", "--json"}, proj, "const = ;\n", alloc)
+		defer _capture_destroy(&c6)
+		testing.expect_value(t, c6.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c6.stdout, `"f":"broken.ts"`))
+		testing.expect(t, strings.contains(c6.stdout, `"s":"E"`))
+	}
+
+	// 2. Per-glob `[overrides.fmt]` on disk + syntax-error file stays completely untouched!
+	broken_src := "export const = ; // broken\n"
+	_write_file(t, proj, {"src", "modern.ts"}, "export const a='hello'\n", alloc)
+	_write_file(t, proj, {"src", "legacy", "old.ts"}, "export const b=\"world\";\n", alloc)
+	_write_file(t, proj, {"src", "broken.ts"}, broken_src, alloc)
+
+	{
+		c := _run_capture({"fmt", "--threads", "2"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "src/broken.ts:"), "must report syntax error on broken.ts")
+
+		// Verify broken.ts was NOT modified on disk.
+		broken_path, _ := os.join_path({proj, "src", "broken.ts"}, alloc)
+		defer delete(broken_path, alloc)
+		b_raw, br_err := os.read_entire_file(broken_path, alloc)
+		testing.expect_value(t, br_err, nil)
+		defer delete(b_raw, alloc)
+		testing.expect_value(t, string(b_raw), broken_src)
+
+		// Verify modern.ts used base [fmt] (double quotes + semi).
+		modern_path, _ := os.join_path({proj, "src", "modern.ts"}, alloc)
+		defer delete(modern_path, alloc)
+		m_raw, mr_err := os.read_entire_file(modern_path, alloc)
+		testing.expect_value(t, mr_err, nil)
+		defer delete(m_raw, alloc)
+		testing.expect_value(t, string(m_raw), "export const a = \"hello\";\n")
+
+		// Verify legacy/old.ts used [overrides.fmt] (single quotes + no semi).
+		old_path, _ := os.join_path({proj, "src", "legacy", "old.ts"}, alloc)
+		defer delete(old_path, alloc)
+		o_raw, or_err := os.read_entire_file(old_path, alloc)
+		testing.expect_value(t, or_err, nil)
+		defer delete(o_raw, alloc)
+		testing.expect_value(t, string(o_raw), "export const b = 'world'\n")
 	}
 }

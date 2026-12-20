@@ -14,9 +14,9 @@ Embedded_Skill_File :: struct {
 }
 
 // Single source of truth for Mimir's embedded agent skill files.
-// Add future reference files (e.g. "references/fmt.md", "references/lint.md") here.
+// Add future reference files (e.g. "references/lint.md") here.
 @(rodata)
-EMBEDDED_SKILL_FILES := [3]Embedded_Skill_File{
+EMBEDDED_SKILL_FILES := [4]Embedded_Skill_File{
 	{
 		rel_path = "SKILL.md",
 		content  = #load("../../skills/mimir/SKILL.md", string),
@@ -28,6 +28,10 @@ EMBEDDED_SKILL_FILES := [3]Embedded_Skill_File{
 	{
 		rel_path = "references/check.md",
 		content  = #load("../../skills/mimir/references/check.md", string),
+	},
+	{
+		rel_path = "references/fmt.md",
+		content  = #load("../../skills/mimir/references/fmt.md", string),
 	},
 }
 
