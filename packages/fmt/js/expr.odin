@@ -111,6 +111,7 @@ _emit_expr_node :: proc "contextless" (f: ^Formatter, expr: ast.Expr) {
 
 	switch e in expr {
 	case ^ast.Invalid_Expr:
+		f.saw_invalid_node = true
 		ir.doc_text(&f.b, _slice(f, e.span))
 
 	case ^ast.Host_Expr:
@@ -138,7 +139,7 @@ _emit_expr_node :: proc "contextless" (f: ^Formatter, expr: ast.Expr) {
 		ir.doc_text(&f.b, raw)
 
 	case ^ast.Ident_Ref:
-		ir.doc_text(&f.b, e.name)
+		ir.doc_text(&f.b, _ident_text(f, e.span, e.name))
 
 	case ^ast.This_Expr:
 		ir.doc_text(&f.b, "this")
@@ -450,14 +451,14 @@ _emit_property_key :: proc "contextless" (f: ^Formatter, key: ast.Property_Key, 
 		if e, ok := ast.property_key_as_expr(key); ok {
 			_emit_expr_allow_assign(f, e)
 		} else if id, is_id := key.(^ast.Ident_Name); is_id && id != nil {
-			ir.doc_text(&f.b, id.name)
+			ir.doc_text(&f.b, _ident_text(f, id.span, id.name))
 		}
 		ir.doc_text(&f.b, "]")
 		return
 	}
 	if id, is_id := key.(^ast.Ident_Name); is_id && id != nil {
 		_ = _emit_leading_comments(f, rawptr(id), id.span.start, inline_only = true)
-		ir.doc_text(&f.b, id.name)
+		ir.doc_text(&f.b, _ident_text(f, id.span, id.name))
 		_ = _emit_trailing_comments(f, rawptr(id))
 		return
 	}
@@ -545,9 +546,29 @@ _emit_template_literal :: proc "contextless" (f: ^Formatter, tpl: ^ast.Template_
 	for i in 0 ..< n_q {
 		_emit_template_quasi(f, tpl.quasis[i].raw)
 		if i < n_e {
-			ir.doc_text(&f.b, "${")
-			_emit_expr(f, tpl.expressions[i])
-			ir.doc_text(&f.b, "}")
+			expr := tpl.expressions[i]
+			expr_span := ast.expr_span(expr)
+			interp_start := tpl.quasis[i].span.end
+			interp_end := tpl.quasis[i + 1].span.start if i + 1 < n_q else tpl.span.end
+			has_line_c := _has_line_comment_in_range(f, interp_start, interp_end)
+			if has_line_c {
+				g := ir.doc_group_begin(&f.b)
+				ir.doc_text(&f.b, "${")
+				ind := ir.doc_indent_begin(&f.b)
+				_, _, _ = _emit_comments_in_range(f, interp_start, expr_span.start, .Leading)
+				_emit_expr(f, expr)
+				_, _, _ = _emit_comments_in_range(f, expr_span.end, interp_end, .Trailing)
+				ir.doc_indent_end(&f.b, ind)
+				ir.doc_softline(&f.b)
+				ir.doc_text(&f.b, "}")
+				ir.doc_group_end(&f.b, g)
+			} else {
+				ir.doc_text(&f.b, "${")
+				_, _, _ = _emit_comments_in_range(f, interp_start, expr_span.start, .Inline)
+				_emit_expr(f, expr)
+				_, _, _ = _emit_comments_in_range(f, expr_span.end, interp_end, .Trailing)
+				ir.doc_text(&f.b, "}")
+			}
 		}
 	}
 	ir.doc_text(&f.b, "`")
@@ -556,7 +577,7 @@ _emit_template_literal :: proc "contextless" (f: ^Formatter, tpl: ^ast.Template_
 @(private = "file")
 _emit_tagged_template :: proc "contextless" (f: ^Formatter, tt: ^ast.Tagged_Template_Expr) {
 	inner_tag := _unwrap_parens_peek(tt.tag)
-	needs_paren := _expr_prec(inner_tag) < .Call || _is_chain_expr(inner_tag)
+	needs_paren := _expr_prec(inner_tag) < .Call || _is_chain_expr(inner_tag) || _is_jsx_expr(inner_tag)
 	_emit_child_expr(f, tt.tag, wrap_parens = needs_paren)
 	if tt.type_arguments != nil {
 		_emit_ts_type_parameter_instantiation(f, tt.type_arguments)
@@ -577,7 +598,7 @@ _emit_static_member :: proc "contextless" (f: ^Formatter, m: ^ast.Static_Member_
 		ir.doc_text(&f.b, ".")
 	}
 	_ = _emit_leading_comments(f, rawptr(&m.property), m.property.span.start, inline_only = true)
-	ir.doc_text(&f.b, m.property.name)
+	ir.doc_text(&f.b, _ident_text(f, m.property.span, m.property.name))
 	_ = _emit_trailing_comments(f, rawptr(&m.property))
 }
 
@@ -620,8 +641,14 @@ _member_object_needs_parens :: proc "contextless" (
 	if _expr_prec(inner_obj) < .Call {
 		return true
 	}
-	if _is_chain_expr(inner_obj) {
+	if _is_chain_expr(inner_obj) || _is_jsx_expr(inner_obj) {
 		return true
+	}
+	// `(f<T>)["x"]` and `(f<T>).x` require parens so `<T>` isn't re-parsed as `<` / `>` comparison or syntax error.
+	if !member_optional {
+		if _, is_inst := inner_obj.(^ast.Ts_Instantiation_Expr); is_inst {
+			return true
+		}
 	}
 	// `1.toString()` is a syntax error -> `(1).toString()`.
 	if is_static_dot && !member_optional {
@@ -664,7 +691,7 @@ _emit_single_call :: proc "contextless" (f: ^Formatter, call: ^ast.Call_Expr) {
 	inner_callee := _unwrap_parens_peek(call.callee)
 	_, is_fn := inner_callee.(^ast.Function_Node)
 	_, is_cls := inner_callee.(^ast.Class_Node)
-	needs_paren := _expr_prec(inner_callee) < .Call || _is_chain_expr(inner_callee) || is_fn || is_cls
+	needs_paren := _expr_prec(inner_callee) < .Call || _is_chain_expr(inner_callee) || is_fn || is_cls || _is_jsx_expr(inner_callee)
 	_emit_child_expr(f, call.callee, wrap_parens = needs_paren)
 	if call.optional {
 		ir.doc_text(&f.b, "?.")
@@ -737,7 +764,7 @@ _emit_member_call_chain :: proc "contextless" (f: ^Formatter, head: ^ast.Call_Ex
 		m := c.callee.(^ast.Static_Member_Expr)
 		ir.doc_softline(&f.b)
 		ir.doc_text(&f.b, ".")
-		ir.doc_text(&f.b, m.property.name)
+		ir.doc_text(&f.b, _ident_text(f, m.property.span, m.property.name))
 		if c.type_arguments != nil {
 			_emit_ts_type_parameter_instantiation(f, c.type_arguments)
 		}
@@ -756,7 +783,7 @@ _emit_member_call_chain :: proc "contextless" (f: ^Formatter, head: ^ast.Call_Ex
 _emit_new_expr :: proc "contextless" (f: ^Formatter, n: ^ast.New_Expr) {
 	ir.doc_text(&f.b, "new ")
 	inner_callee := _unwrap_parens_peek(n.callee)
-	needs_paren := _expr_prec(inner_callee) < .Member || _expr_contains_call_or_chain_in_member_spine(inner_callee)
+	needs_paren := _expr_prec(inner_callee) < .Member || _expr_contains_call_or_chain_in_member_spine(inner_callee) || _is_jsx_expr(inner_callee)
 	_emit_child_expr(f, n.callee, wrap_parens = needs_paren)
 	if n.type_arguments != nil {
 		_emit_ts_type_parameter_instantiation(f, n.type_arguments)
@@ -1190,6 +1217,15 @@ _is_chain_expr :: proc "contextless" (e: ast.Expr) -> bool {
 	return ok
 }
 
+@(private = "package", require_results)
+_is_jsx_expr :: proc "contextless" (e: ast.Expr) -> bool {
+	#partial switch _ in e {
+	case ^ast.Jsx_Element, ^ast.Jsx_Fragment:
+		return true
+	}
+	return false
+}
+
 @(private = "file", require_results)
 _expr_starts_with_plus :: proc "contextless" (e: ast.Expr) -> bool {
 	#partial switch x in e {
@@ -1441,16 +1477,16 @@ _expr_starts_with_asi_hazard :: proc "contextless" (expr: ast.Expr) -> bool {
 			}
 			switch t in x.argument {
 			case ^ast.Computed_Member_Expr:
-				cur = _unwrap_parens_peek(t.object)
+				cur = t
 			case ^ast.Static_Member_Expr:
-				cur = _unwrap_parens_peek(t.object)
+				cur = t
 			case ^ast.Private_Field_Expr:
-				cur = _unwrap_parens_peek(t.object)
+				cur = t
 			case ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion:
 				// Emitted parenthesized `(x as T)++`!
 				return true
 			case ^ast.Ts_Non_Null_Expr:
-				cur = _unwrap_parens_peek(t.expression)
+				cur = t
 			case ^ast.Ident_Ref, ^ast.Invalid_Expr:
 				return false
 			}
@@ -1461,28 +1497,28 @@ _expr_starts_with_asi_hazard :: proc "contextless" (expr: ast.Expr) -> bool {
 			case ^ast.Object_Assign_Target:
 				return true
 			case ^ast.Computed_Member_Expr:
-				cur = _unwrap_parens_peek(l.object)
+				cur = l
 			case ^ast.Static_Member_Expr:
-				cur = _unwrap_parens_peek(l.object)
+				cur = l
 			case ^ast.Private_Field_Expr:
-				cur = _unwrap_parens_peek(l.object)
-			case ^ast.Ts_As_Expr:
-				cur = _unwrap_parens_peek(l.expression)
-			case ^ast.Ts_Satisfies_Expr:
-				cur = _unwrap_parens_peek(l.expression)
-			case ^ast.Ts_Non_Null_Expr:
-				cur = _unwrap_parens_peek(l.expression)
-			case ^ast.Ts_Type_Assertion:
+				cur = l
+			case ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion:
+				// Emitted parenthesized `(x as T) = v`!
 				return true
+			case ^ast.Ts_Non_Null_Expr:
+				cur = l
 			case ^ast.Ident_Ref, ^ast.Invalid_Expr:
 				return false
 			}
 		case ^ast.Static_Member_Expr:
 			inner_obj := _unwrap_parens_peek(x.object)
-			if _expr_prec(inner_obj) < .Call || _is_chain_expr(inner_obj) {
+			if _expr_prec(inner_obj) < .Call || _is_chain_expr(inner_obj) || _is_jsx_expr(inner_obj) {
 				return true
 			}
 			if !x.optional {
+				if _, is_inst := inner_obj.(^ast.Ts_Instantiation_Expr); is_inst {
+					return true
+				}
 				if num, is_num := inner_obj.(^ast.Numeric_Literal); is_num && num != nil {
 					if _is_plain_decimal_int(num.raw) {
 						return true
@@ -1492,27 +1528,37 @@ _expr_starts_with_asi_hazard :: proc "contextless" (expr: ast.Expr) -> bool {
 			cur = inner_obj
 		case ^ast.Computed_Member_Expr:
 			inner_obj := _unwrap_parens_peek(x.object)
-			if _expr_prec(inner_obj) < .Call || _is_chain_expr(inner_obj) {
+			if _expr_prec(inner_obj) < .Call || _is_chain_expr(inner_obj) || _is_jsx_expr(inner_obj) {
 				return true
+			}
+			if !x.optional {
+				if _, is_inst := inner_obj.(^ast.Ts_Instantiation_Expr); is_inst {
+					return true
+				}
 			}
 			cur = inner_obj
 		case ^ast.Private_Field_Expr:
 			inner_obj := _unwrap_parens_peek(x.object)
-			if _expr_prec(inner_obj) < .Call || _is_chain_expr(inner_obj) {
+			if _expr_prec(inner_obj) < .Call || _is_chain_expr(inner_obj) || _is_jsx_expr(inner_obj) {
 				return true
+			}
+			if !x.optional {
+				if _, is_inst := inner_obj.(^ast.Ts_Instantiation_Expr); is_inst {
+					return true
+				}
 			}
 			cur = inner_obj
 		case ^ast.Call_Expr:
 			inner_c := _unwrap_parens_peek(x.callee)
 			_, is_fn := inner_c.(^ast.Function_Node)
 			_, is_cls := inner_c.(^ast.Class_Node)
-			if _expr_prec(inner_c) < .Call || _is_chain_expr(inner_c) || is_fn || is_cls {
+			if _expr_prec(inner_c) < .Call || _is_chain_expr(inner_c) || is_fn || is_cls || _is_jsx_expr(inner_c) {
 				return true
 			}
 			cur = inner_c
 		case ^ast.Tagged_Template_Expr:
 			inner_t := _unwrap_parens_peek(x.tag)
-			if _expr_prec(inner_t) < .Call || _is_chain_expr(inner_t) {
+			if _expr_prec(inner_t) < .Call || _is_chain_expr(inner_t) || _is_jsx_expr(inner_t) {
 				return true
 			}
 			cur = inner_t
@@ -1621,6 +1667,12 @@ _expr_contains_top_level_in :: proc "contextless" (expr: ast.Expr) -> bool {
 		return _expr_contains_top_level_in(e.expression)
 	case ^ast.Ts_Satisfies_Expr:
 		return _expr_contains_top_level_in(e.expression)
+	case ^ast.Ts_Type_Assertion:
+		return _expr_contains_top_level_in(e.expression)
+	case ^ast.Arrow_Function_Expr:
+		if body_expr, is_expr := e.body.(ast.Expr); is_expr {
+			return _expr_contains_top_level_in(body_expr)
+		}
 	}
 	return false
 }

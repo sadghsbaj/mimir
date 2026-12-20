@@ -71,13 +71,22 @@ _emit_directives_and_stmts :: proc "contextless" (
 		if ign_range || ign_lead {
 			_emit_ignored_node(f, dir.span)
 			prev_omitted_semi = f.opts.semicolons == .As_Needed
+			prev_end = _finalize_stmt_trailing(f, rawptr(dir), dir.span, false, 0)
 		} else {
+			has_detached, code_end, semi_pos := _detect_detached_semi(f, dir.span)
+			prev_limit := f.comment_emit_limit
+			if has_detached {
+				cut := _detached_same_line_end(f, code_end, semi_pos)
+				if cut < f.comment_emit_limit {
+					f.comment_emit_limit = cut
+				}
+			}
 			_emit_directive(f, dir)
+			f.comment_emit_limit = prev_limit
 			prev_omitted_semi = f.opts.semicolons == .As_Needed
+			prev_end = _finalize_stmt_trailing(f, rawptr(dir), dir.span, has_detached, code_end)
 		}
-		_emit_stmt_trailing_comments(f, rawptr(dir), dir.span.end)
 		has_output = true
-		prev_end = dir.span.end
 	}
 
 	for stmt in stmts {
@@ -101,7 +110,7 @@ _emit_directives_and_stmts :: proc "contextless" (
 				}
 				_, _, _ = _emit_comments_in_range(f, prev_end, stmt_span.start, .Leading)
 				_ = _emit_leading_comments(f, stmt_ptr, stmt_span.start)
-				_emit_stmt_trailing_comments(f, stmt_ptr, stmt_span.end)
+				_ = _emit_stmt_trailing_comments(f, stmt_ptr, stmt_span.end)
 				has_output = true
 				prev_end = stmt_span.end
 			}
@@ -128,14 +137,22 @@ _emit_directives_and_stmts :: proc "contextless" (
 		if ignored {
 			_emit_ignored_node(f, stmt_span)
 			prev_omitted_semi = f.opts.semicolons == .As_Needed && _stmt_ends_without_semi_in_as_needed(stmt)
+			prev_end = _finalize_stmt_trailing(f, stmt_ptr, stmt_span, false, 0)
 		} else {
+			has_detached, code_end, semi_pos := _detect_detached_semi(f, stmt_span)
+			prev_limit := f.comment_emit_limit
+			if has_detached {
+				cut := _detached_same_line_end(f, code_end, semi_pos)
+				if cut < f.comment_emit_limit {
+					f.comment_emit_limit = cut
+				}
+			}
 			_emit_stmt(f, stmt)
+			f.comment_emit_limit = prev_limit
 			prev_omitted_semi = f.opts.semicolons == .As_Needed && _stmt_ends_without_semi_in_as_needed(stmt)
+			prev_end = _finalize_stmt_trailing(f, stmt_ptr, stmt_span, has_detached, code_end)
 		}
-
-		_emit_stmt_trailing_comments(f, stmt_ptr, stmt_span.end)
 		has_output = true
-		prev_end = stmt_span.end
 	}
 
 	_ = container_end
@@ -164,6 +181,7 @@ _emit_stmt :: proc "contextless" (f: ^Formatter, stmt: ast.Stmt) {
 
 	switch s in stmt {
 	case ^ast.Invalid_Stmt:
+		f.saw_invalid_node = true
 		ir.doc_text(&f.b, _slice(f, s.span))
 
 	case ^ast.Block_Stmt:
@@ -422,7 +440,7 @@ _emit_sub_stmt :: proc "contextless" (f: ^Formatter, body: ast.Stmt, after_pos: 
 	_, _, _ = _emit_comments_in_range(f, after_pos, body_span.start, .Leading)
 	_ = _emit_leading_comments(f, ast.stmt_rawptr(body), body_span.start)
 	_emit_stmt(f, body)
-	_emit_stmt_trailing_comments(f, ast.stmt_rawptr(body), body_span.end)
+	_ = _emit_stmt_trailing_comments(f, ast.stmt_rawptr(body), body_span.end)
 	ir.doc_indent_end(&f.b, ind)
 }
 
@@ -499,18 +517,23 @@ _emit_for_stmt :: proc "contextless" (f: ^Formatter, s: ^ast.For_Stmt) {
 	ir.doc_softline(&f.b)
 
 	if s.init != nil {
+		prev_for_init := f.in_for_init
 		switch init in s.init {
 		case ^ast.Variable_Declaration:
+			f.in_for_init = true
 			_emit_variable_declaration(f, init, emit_semi = false)
 		case ast.Expr:
 			if _expr_contains_top_level_in(init) {
 				ir.doc_text(&f.b, "(")
+				f.in_for_init = false
 				_emit_expr(f, init)
 				ir.doc_text(&f.b, ")")
 			} else {
+				f.in_for_init = true
 				_emit_expr(f, init)
 			}
 		}
+		f.in_for_init = prev_for_init
 	}
 	ir.doc_text(&f.b, ";")
 	if s.test != nil {
@@ -645,7 +668,7 @@ _emit_switch_stmt :: proc "contextless" (f: ^Formatter, s: ^ast.Switch_Stmt) {
 			if blk, is_blk := c.consequent[0].(^ast.Block_Stmt); is_blk && blk != nil {
 				ir.doc_space(&f.b)
 				_emit_block_stmt(f, blk)
-				_emit_stmt_trailing_comments(f, rawptr(c), c.span.end)
+				_ = _emit_stmt_trailing_comments(f, rawptr(c), c.span.end)
 				prev_end = c.span.end
 				continue
 			}
@@ -658,7 +681,7 @@ _emit_switch_stmt :: proc "contextless" (f: ^Formatter, s: ^ast.Switch_Stmt) {
 			_ = c_prev
 			ir.doc_indent_end(&f.b, cind)
 		}
-		_emit_stmt_trailing_comments(f, rawptr(c), c.span.end)
+		_ = _emit_stmt_trailing_comments(f, rawptr(c), c.span.end)
 		prev_end = c.span.end
 	}
 
@@ -776,7 +799,14 @@ _emit_variable_declarator :: proc "contextless" (f: ^Formatter, decl: ^ast.Varia
 	}
 	if decl.init != nil {
 		ir.doc_text(&f.b, " = ")
-		_emit_expr_allow_assign(f, decl.init)
+		if f.in_for_init && _expr_contains_top_level_in(decl.init) {
+			prev_for_init := f.in_for_init
+			f.in_for_init = false
+			_emit_child_expr(f, decl.init, wrap_parens = true)
+			f.in_for_init = prev_for_init
+		} else {
+			_emit_expr_allow_assign(f, decl.init)
+		}
 	}
 	_ = _emit_trailing_comments(f, rawptr(decl))
 }
@@ -791,7 +821,7 @@ _emit_function :: proc "contextless" (f: ^Formatter, fn: ^ast.Function_Node, is_
 		return
 	}
 	if !is_method {
-		if (.Declare in fn.flags) || fn.kind == .TS_Declare_Function {
+		if .Declare in fn.flags {
 			ir.doc_text(&f.b, "declare ")
 		}
 		if .Async in fn.flags {
@@ -1000,6 +1030,9 @@ _decorator_expr_needs_parens :: proc "contextless" (e: ast.Expr) -> bool {
 	case ^ast.Ident_Ref:
 		return false
 	case ^ast.Static_Member_Expr:
+		if x.optional {
+			return true
+		}
 		return _decorator_member_chain_needs_parens(x.object)
 	case ^ast.Call_Expr:
 		if x.optional {
@@ -1012,7 +1045,7 @@ _decorator_expr_needs_parens :: proc "contextless" (e: ast.Expr) -> bool {
 
 @(private = "file", require_results)
 _decorator_member_chain_needs_parens :: proc "contextless" (e: ast.Expr) -> bool {
-	#partial switch x in e {
+	#partial switch x in _unwrap_parens_peek(e) {
 	case ^ast.Ident_Ref:
 		return false
 	case ^ast.Static_Member_Expr:
@@ -1106,10 +1139,12 @@ _emit_class_body :: proc "contextless" (f: ^Formatter, body: ^ast.Class_Body) {
 		ign_r, _, _ := _emit_comments_in_range(f, prev_end, elem_span.start, .Leading)
 		ign_l := _emit_leading_comments(f, elem_ptr, elem_span.start)
 
-		// ASI safety in class bodies: if next member starts with `[` or `*`, keep `;` on this property.
+		// ASI safety in class bodies: keep `;` if next member starts with `[` or `*`,
+		// or if this element is a bare property named like a contextual modifier (`static`, `get`, `async`, etc.).
 		force_semi := false
 		if f.opts.semicolons == .As_Needed && i + 1 < n {
-			force_semi = _class_element_starts_with_bracket_or_star(body.body[i + 1])
+			force_semi = _class_element_starts_with_bracket_or_star(body.body[i + 1]) ||
+				_class_element_is_bare_modifier_field(f, elem)
 		}
 
 		if ign_r || ign_l {
@@ -1118,7 +1153,7 @@ _emit_class_body :: proc "contextless" (f: ^Formatter, body: ^ast.Class_Body) {
 			_emit_class_element(f, elem, force_semi)
 		}
 
-		_emit_stmt_trailing_comments(f, elem_ptr, elem_span.end)
+		_ = _emit_stmt_trailing_comments(f, elem_ptr, elem_span.end)
 		prev_end = elem_span.end
 	}
 
@@ -1285,8 +1320,29 @@ _emit_class_element :: proc "contextless" (f: ^Formatter, elem: ast.Class_Elemen
 		}
 
 	case ^ast.Ts_Index_Signature:
-		_emit_ts_index_signature(f, e, force_semi)
+		_emit_ts_index_signature(f, e, force_semi || f.opts.semicolons == .Always)
 	}
+}
+
+@(private = "file", require_results)
+_class_element_is_bare_modifier_field :: proc "contextless" (f: ^Formatter, elem: ast.Class_Element) -> bool {
+	prop, ok := elem.(^ast.Property_Definition)
+	if !ok || prop == nil {
+		return false
+	}
+	if prop.value != nil || prop.type_annotation != nil || (.Computed in prop.flags) || (.Optional in prop.flags) || (.Definite in prop.flags) {
+		return false
+	}
+	id, is_id := prop.key.(^ast.Ident_Name)
+	if !is_id || id == nil {
+		return false
+	}
+	name := _ident_text(f, id.span, id.name)
+	switch name {
+	case "static", "accessor", "abstract", "declare", "override", "readonly", "public", "private", "protected", "get", "set", "async":
+		return true
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -1423,7 +1479,7 @@ _emit_import_declaration :: proc "contextless" (f: ^Formatter, imp: ^ast.Import_
 			if named.import_kind == .Type {
 				ir.doc_text(&f.b, "type ")
 			}
-			if _import_spec_is_shorthand(named) {
+			if _import_spec_is_shorthand(f, named) {
 				_emit_binding_ident(f, named.local)
 			} else {
 				_emit_module_export_name(f, named.imported)
@@ -1493,7 +1549,7 @@ _emit_export_declaration :: proc "contextless" (f: ^Formatter, exp: ^ast.Export_
 	// Handle `@dec export class C {}` where decorators precede `export`.
 	skip_cls_decs := false
 	if cls, is_cls := exp.declaration.(^ast.Class_Node); is_cls && cls != nil && len(cls.decorators) > 0 {
-		if cls.decorators[0].span.start < exp.span.start {
+		if cls.decorators[0].span.start <= exp.span.start {
 			for dec in cls.decorators {
 				_emit_decorator(f, dec, inline = false)
 			}
@@ -1581,7 +1637,7 @@ _emit_export_specifiers :: proc "contextless" (
 		if spec.export_kind == .Type {
 			ir.doc_text(&f.b, "type ")
 		}
-		if _export_spec_is_shorthand(spec) {
+		if _export_spec_is_shorthand(f, spec) {
 			_emit_module_export_name(f, spec.local)
 		} else {
 			_emit_module_export_name(f, spec.local)
@@ -1601,7 +1657,7 @@ _emit_export_specifiers :: proc "contextless" (
 _emit_export_default_declaration :: proc "contextless" (f: ^Formatter, exp: ^ast.Export_Default_Declaration) {
 	skip_cls_decs := false
 	if cls, is_cls := exp.declaration.(^ast.Class_Node); is_cls && cls != nil && len(cls.decorators) > 0 {
-		if cls.decorators[0].span.start < exp.span.start {
+		if cls.decorators[0].span.start <= exp.span.start {
 			for dec in cls.decorators {
 				_emit_decorator(f, dec, inline = false)
 			}
@@ -1653,24 +1709,25 @@ _emit_export_all_declaration :: proc "contextless" (f: ^Formatter, exp: ^ast.Exp
 _emit_module_export_name :: proc "contextless" (f: ^Formatter, m: ast.Module_Export_Name) {
 	switch x in m {
 	case ^ast.Ident_Name:
-		ir.doc_text(&f.b, x.name)
+		ir.doc_text(&f.b, _ident_text(f, x.span, x.name))
 	case ^ast.Ident_Ref:
-		ir.doc_text(&f.b, x.name)
+		ir.doc_text(&f.b, _ident_text(f, x.span, x.name))
 	case ^ast.String_Literal:
 		_emit_string_literal(f, x)
 	}
 }
 
 @(private = "file", require_results)
-_import_spec_is_shorthand :: proc "contextless" (spec: ^ast.Import_Specifier) -> bool {
+_import_spec_is_shorthand :: proc "contextless" (f: ^Formatter, spec: ^ast.Import_Specifier) -> bool {
 	if spec.local == nil {
 		return false
 	}
+	local_text := _ident_text(f, spec.local.span, spec.local.name)
 	switch imp in spec.imported {
 	case ^ast.Ident_Name:
-		return imp != nil && imp.name == spec.local.name
+		return imp != nil && _ident_text(f, imp.span, imp.name) == local_text
 	case ^ast.Ident_Ref:
-		return imp != nil && imp.name == spec.local.name
+		return imp != nil && _ident_text(f, imp.span, imp.name) == local_text
 	case ^ast.String_Literal:
 		return false
 	}
@@ -1678,27 +1735,27 @@ _import_spec_is_shorthand :: proc "contextless" (spec: ^ast.Import_Specifier) ->
 }
 
 @(private = "file", require_results)
-_export_spec_is_shorthand :: proc "contextless" (spec: ^ast.Export_Specifier) -> bool {
+_export_spec_is_shorthand :: proc "contextless" (f: ^Formatter, spec: ^ast.Export_Specifier) -> bool {
 	local_name: string
 	switch l in spec.local {
 	case ^ast.Ident_Name:
 		if l == nil {
 			return false
 		}
-		local_name = l.name
+		local_name = _ident_text(f, l.span, l.name)
 	case ^ast.Ident_Ref:
 		if l == nil {
 			return false
 		}
-		local_name = l.name
+		local_name = _ident_text(f, l.span, l.name)
 	case ^ast.String_Literal:
 		return false
 	}
 	switch e in spec.exported {
 	case ^ast.Ident_Name:
-		return e != nil && e.name == local_name
+		return e != nil && _ident_text(f, e.span, e.name) == local_name
 	case ^ast.Ident_Ref:
-		return e != nil && e.name == local_name
+		return e != nil && _ident_text(f, e.span, e.name) == local_name
 	case ^ast.String_Literal:
 		return false
 	}
@@ -1715,7 +1772,7 @@ _emit_binding_ident :: proc "contextless" (f: ^Formatter, id: ^ast.Binding_Ident
 		return
 	}
 	_ = _emit_leading_comments(f, rawptr(id), id.span.start, inline_only = true)
-	ir.doc_text(&f.b, id.name)
+	ir.doc_text(&f.b, _ident_text(f, id.span, id.name))
 	_ = _emit_trailing_comments(f, rawptr(id))
 }
 
@@ -1724,7 +1781,7 @@ _emit_label_ident :: proc "contextless" (f: ^Formatter, id: ^ast.Label_Ident) {
 	if id == nil {
 		return
 	}
-	ir.doc_text(&f.b, id.name)
+	ir.doc_text(&f.b, _ident_text(f, id.span, id.name))
 }
 
 @(private = "package")
@@ -1734,13 +1791,21 @@ _emit_binding_pattern :: proc "contextless" (f: ^Formatter, pat: ast.Binding_Pat
 	}
 	switch p in pat {
 	case ^ast.Invalid_Binding:
+		f.saw_invalid_node = true
 		ir.doc_text(&f.b, _slice(f, p.span))
 	case ^ast.Binding_Ident:
 		_emit_binding_ident(f, p)
 	case ^ast.Assignment_Pattern:
 		_emit_binding_pattern(f, p.left)
 		ir.doc_text(&f.b, " = ")
-		_emit_expr_allow_assign(f, p.right)
+		if f.in_for_init && _expr_contains_top_level_in(p.right) {
+			prev_for_init := f.in_for_init
+			f.in_for_init = false
+			_emit_child_expr(f, p.right, wrap_parens = true)
+			f.in_for_init = prev_for_init
+		} else {
+			_emit_expr_allow_assign(f, p.right)
+		}
 	case ^ast.Object_Pattern:
 		_emit_object_pattern(f, p)
 	case ^ast.Array_Pattern:
@@ -1850,6 +1915,7 @@ _emit_assign_target :: proc "contextless" (f: ^Formatter, target: ast.Assign_Tar
 	}
 	switch t in target {
 	case ^ast.Invalid_Expr:
+		f.saw_invalid_node = true
 		ir.doc_text(&f.b, _slice(f, t.span))
 	case ^ast.Ident_Ref:
 		_emit_expr(f, t)
@@ -1860,13 +1926,19 @@ _emit_assign_target :: proc "contextless" (f: ^Formatter, target: ast.Assign_Tar
 	case ^ast.Private_Field_Expr:
 		_emit_expr(f, t)
 	case ^ast.Ts_As_Expr:
+		ir.doc_text(&f.b, "(")
 		_emit_expr(f, t)
+		ir.doc_text(&f.b, ")")
 	case ^ast.Ts_Satisfies_Expr:
+		ir.doc_text(&f.b, "(")
 		_emit_expr(f, t)
+		ir.doc_text(&f.b, ")")
 	case ^ast.Ts_Non_Null_Expr:
 		_emit_expr(f, t)
 	case ^ast.Ts_Type_Assertion:
+		ir.doc_text(&f.b, "(")
 		_emit_expr(f, t)
+		ir.doc_text(&f.b, ")")
 	case ^ast.Array_Assign_Target:
 		_emit_array_assign_target(f, t)
 	case ^ast.Object_Assign_Target:
@@ -1881,6 +1953,7 @@ _emit_simple_assign_target :: proc "contextless" (f: ^Formatter, target: ast.Sim
 	}
 	switch t in target {
 	case ^ast.Invalid_Expr:
+		f.saw_invalid_node = true
 		ir.doc_text(&f.b, _slice(f, t.span))
 	case ^ast.Ident_Ref:
 		_emit_expr(f, t)
@@ -2258,6 +2331,121 @@ _find_keyword_in_range :: proc "contextless" (
 		pos += 1
 	}
 	return end_off
+}
+
+@(private = "file", require_results)
+_detect_detached_semi :: proc "contextless" (f: ^Formatter, stmt_span: sp.Span) -> (has_detached: bool, code_end: u32, semi_pos: u32) #no_bounds_check {
+	raw := _slice(f, stmt_span)
+	if len(raw) == 0 || raw[len(raw) - 1] != ';' || stmt_span.end <= stmt_span.start || stmt_span.start < f.base_offset {
+		return false, stmt_span.end, stmt_span.end
+	}
+	semi_pos = stmt_span.end - 1
+	p := semi_pos - f.base_offset
+	min_p := stmt_span.start - f.base_offset
+	bytes := transmute([]u8)f.src
+	for p > min_p {
+		c := bytes[p - 1]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			p -= 1
+			continue
+		}
+		abs_p := p + f.base_offset
+		hit_comment := false
+		if len(f.comments) > 0 {
+			ci := _lower_bound_comment(f.comments, abs_p)
+			for k := ci - 1; k >= 0; k -= 1 {
+				if f.comments[k].span.end == abs_p && f.comments[k].span.start >= stmt_span.start {
+					p = f.comments[k].span.start - f.base_offset
+					hit_comment = true
+					break
+				}
+				if f.comments[k].span.end < abs_p {
+					break
+				}
+			}
+		}
+		if !hit_comment {
+			break
+		}
+	}
+	code_end = p + f.base_offset
+	if _has_newline_between(f.src, f.base_offset, code_end, semi_pos) {
+		return true, code_end, semi_pos
+	}
+	return false, stmt_span.end, semi_pos
+}
+
+@(private = "file", require_results)
+_detached_same_line_end :: proc "contextless" (f: ^Formatter, code_end: u32, semi_pos: u32) -> u32 {
+	end_pos := code_end
+	if len(f.comments) == 0 {
+		return end_pos
+	}
+	idx := _lower_bound_comment(f.comments, code_end)
+	for i := idx; i < len(f.comments); i += 1 {
+		cm := f.comments[i]
+		if cm.span.start >= semi_pos {
+			break
+		}
+		if cm.span.end <= semi_pos {
+			if _has_newline_between(f.src, f.base_offset, end_pos, cm.span.start) {
+				break
+			}
+			end_pos = cm.span.end
+		}
+	}
+	return end_pos
+}
+
+@(private = "file", require_results)
+_finalize_stmt_trailing :: proc "contextless" (
+	f: ^Formatter,
+	stmt_ptr: rawptr,
+	stmt_span: sp.Span,
+	has_detached: bool,
+	code_end: u32,
+) -> u32 {
+	if has_detached {
+		semi_pos := stmt_span.end - 1
+		logical_end := code_end
+		if len(f.comments) > 0 {
+			idx := _lower_bound_comment(f.comments, code_end)
+			for i := idx; i < len(f.comments); i += 1 {
+				cm := f.comments[i]
+				if cm.span.start >= semi_pos {
+					break
+				}
+				if cm.span.end <= semi_pos {
+					if _has_newline_between(f.src, f.base_offset, logical_end, cm.span.start) {
+						break
+					}
+					if !f.emitted_comments[i] {
+						if cm.kind == .Line {
+							ls := ir.doc_line_suffix_begin(&f.b)
+							ir.doc_space(&f.b)
+							_ = _emit_comment_idx(f, u32(i))
+							ir.doc_line_suffix_end(&f.b, ls)
+							ir.doc_expand_parent(&f.b)
+						} else {
+							ir.doc_space(&f.b)
+							_ = _emit_comment_idx(f, u32(i))
+						}
+					}
+					logical_end = cm.span.end
+				}
+			}
+		}
+		// Only emit attached trailing comments that fall on or before `logical_end` (same line);
+		// comments on later lines before the detached `;` belong to the next statement.
+		prev_limit := f.comment_emit_limit
+		if logical_end < f.comment_emit_limit {
+			f.comment_emit_limit = logical_end
+		}
+		trailing_end := _emit_stmt_trailing_comments(f, stmt_ptr, logical_end)
+		f.comment_emit_limit = prev_limit
+		return max(logical_end, trailing_end)
+	}
+	return _emit_stmt_trailing_comments(f, stmt_ptr, stmt_span.end)
 }
 
 @(private = "file", require_results)

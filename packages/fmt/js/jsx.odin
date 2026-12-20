@@ -219,35 +219,30 @@ _emit_jsx_expr_container :: proc "contextless" (f: ^Formatter, expr: ast.Expr, c
 		return
 	}
 	expr_span := ast.expr_span(expr)
-	ir.doc_text(&f.b, "{")
-	_, _, _ = _emit_comments_in_range(f, container_span.start + 1, expr_span.start, .Leading)
-	_emit_expr(f, expr)
 	close_pos := container_span.end - 1 if container_span.end > container_span.start else container_span.end
-	if _has_unemitted_comment_in_range(f, expr_span.end, close_pos) {
-		_, _, _ = _emit_comments_in_range(f, expr_span.end, close_pos, .Trailing)
-		if _has_line_comment_in_range(f, expr_span.end, close_pos) {
-			ir.doc_hardline(&f.b)
+	has_line_c := _has_line_comment_in_range(f, container_span.start + 1, close_pos)
+	if has_line_c {
+		g := ir.doc_group_begin(&f.b)
+		ir.doc_text(&f.b, "{")
+		ind := ir.doc_indent_begin(&f.b)
+		_, _, _ = _emit_comments_in_range(f, container_span.start + 1, expr_span.start, .Leading)
+		_emit_expr_allow_assign(f, expr)
+		if _has_unemitted_comment_in_range(f, expr_span.end, close_pos) {
+			_, _, _ = _emit_comments_in_range(f, expr_span.end, close_pos, .Trailing)
 		}
-	}
-	ir.doc_text(&f.b, "}")
-}
-
-@(private = "file", require_results)
-_has_line_comment_in_range :: proc "contextless" (f: ^Formatter, start_off: u32, end_off: u32) -> bool {
-	if len(f.comments) == 0 || start_off >= end_off {
-		return false
-	}
-	idx := _lower_bound_comment(f.comments, start_off)
-	for i := idx; i < len(f.comments); i += 1 {
-		c := f.comments[i]
-		if c.span.start >= end_off {
-			break
+		ir.doc_indent_end(&f.b, ind)
+		ir.doc_softline(&f.b)
+		ir.doc_text(&f.b, "}")
+		ir.doc_group_end(&f.b, g)
+	} else {
+		ir.doc_text(&f.b, "{")
+		_, _, _ = _emit_comments_in_range(f, container_span.start + 1, expr_span.start, .Leading)
+		_emit_expr_allow_assign(f, expr)
+		if _has_unemitted_comment_in_range(f, expr_span.end, close_pos) {
+			_, _, _ = _emit_comments_in_range(f, expr_span.end, close_pos, .Trailing)
 		}
-		if c.span.end <= end_off && c.kind == .Line {
-			return true
-		}
+		ir.doc_text(&f.b, "}")
 	}
-	return false
 }
 
 // =============================================================================
@@ -401,7 +396,7 @@ _emit_jsx_non_text_child :: proc "contextless" (f: ^Formatter, ch: ast.Jsx_Child
 	case .Spread_Child:
 		if ch.payload.spread != nil {
 			ir.doc_text(&f.b, "{...")
-			_emit_expr(f, ch.payload.spread.expression)
+			_emit_expr_allow_assign(f, ch.payload.spread.expression)
 			ir.doc_text(&f.b, "}")
 		}
 	}

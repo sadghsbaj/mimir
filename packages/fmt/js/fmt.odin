@@ -99,7 +99,7 @@ format_js :: proc(
 	if parse_res.has_errors ||
 		parse_res.has_fatal_error ||
 		parse_res.program == nil ||
-		ast.has_invalid_nodes(parse_res.program) {
+		parse_bag.error_count > 0 {
 		if diags != nil && diags.allocator.procedure != nil {
 			_ = diag.bag_merge_cloned(diags, &parse_bag)
 		}
@@ -138,8 +138,9 @@ format_js :: proc(
 		comment_table    = &prog.comment_table,
 		emitted_comments = emitted_comments,
 		scratch          = &scratch,
-		is_ts            = source.descriptor_is_ts(desc),
-		is_jsx           = source.descriptor_is_jsx(desc),
+		is_ts              = source.descriptor_is_ts(desc),
+		is_jsx             = source.descriptor_is_jsx(desc),
+		comment_emit_limit = max(u32),
 	}
 
 	est_cap := max(ir.DOC_DEFAULT_CAP, u32(min(len(src) + 64, 131072)))
@@ -156,6 +157,13 @@ format_js :: proc(
 	}
 
 	_emit_program(&f, prog)
+
+	if f.saw_invalid_node {
+		return ir.Format_Result{
+			ok                   = false,
+			skipped_syntax_error = true,
+		}
+	}
 
 	if f.b.oom_hit {
 		_emit_fmt_error(
@@ -268,6 +276,7 @@ format_js_expr :: proc(
 	f.scratch = &scratch
 	f.is_ts = source.descriptor_is_ts(desc)
 	f.is_jsx = source.descriptor_is_jsx(desc)
+	f.comment_emit_limit = max(u32)
 
 	est_cap := max(ir.DOC_DEFAULT_CAP, u32(min(len(src) + 64, 32768)))
 	if !ir.doc_builder_init(&f.b, &scratch, est_cap) {
@@ -303,7 +312,7 @@ format_js_expr :: proc(
 		if parse_res.has_errors ||
 			parse_res.has_fatal_error ||
 			parse_res.program == nil ||
-			ast.has_invalid_nodes(parse_res.program) ||
+			parse_bag.error_count > 0 ||
 			len(parse_res.program.body) != 1 {
 			return "", false
 		}
@@ -356,7 +365,7 @@ format_js_expr :: proc(
 		_emit_expr(&f, expr_res.expr)
 	}
 
-	if f.b.oom_hit || comments_in != f.b.comment_count {
+	if f.saw_invalid_node || f.b.oom_hit || comments_in != f.b.comment_count {
 		return "", false
 	}
 
@@ -398,8 +407,11 @@ Formatter :: struct {
 	emitted_comments: []bool,
 	scratch:          ^arena.Arena,
 	b:                ir.Doc_Builder,
-	is_ts:            bool,
-	is_jsx:           bool,
+	comment_emit_limit: u32,
+	is_ts:              bool,
+	is_jsx:             bool,
+	in_for_init:        bool,
+	saw_invalid_node:   bool,
 }
 
 @(private = "package")
@@ -773,6 +785,9 @@ _node_has_multiline_leading_comment :: proc "contextless" (f: ^Formatter, node_p
 			if c.kind == .Line || (.Followed_By_Newline in c.flags) {
 				return true
 			}
+			if _has_newline_or_cr(_slice(f, c.span)) {
+				return true
+			}
 			if _has_newline_between(f.src, f.base_offset, c.span.end, node_start) {
 				return true
 			}
@@ -803,15 +818,26 @@ _emit_trailing_comments :: proc "contextless" (
 			continue
 		}
 		c := f.comments[ci]
+		if c.span.start >= f.comment_emit_limit {
+			continue
+		}
 		if c.kind == .Line {
 			if allow_line_suffix {
 				ls := ir.doc_line_suffix_begin(&f.b)
-				ir.doc_space(&f.b)
+				if had_line_comment || (.Preceded_By_Newline in c.flags) {
+					ir.doc_hardline(&f.b)
+				} else {
+					ir.doc_space(&f.b)
+				}
 				_ = _emit_comment_idx(f, ci)
 				ir.doc_line_suffix_end(&f.b, ls)
 				ir.doc_expand_parent(&f.b)
 			} else {
-				ir.doc_space(&f.b)
+				if had_line_comment || (.Preceded_By_Newline in c.flags) {
+					ir.doc_hardline(&f.b)
+				} else {
+					ir.doc_space(&f.b)
+				}
 				_ = _emit_comment_idx(f, ci)
 				ir.doc_hardline(&f.b)
 			}
@@ -831,14 +857,15 @@ _emit_trailing_comments :: proc "contextless" (
 
 // Emits attached `.Trailing` comments for a statement/declaration.
 // Line comments use `doc_line_suffix` (or standalone lines if preceded by newline).
+// Returns the end offset of the last emitted trailing comment (or `node_end` if none).
 @(private = "package")
-_emit_stmt_trailing_comments :: proc "contextless" (f: ^Formatter, node_ptr: rawptr, node_end: u32) {
+_emit_stmt_trailing_comments :: proc "contextless" (f: ^Formatter, node_ptr: rawptr, node_end: u32) -> u32 {
 	if node_ptr == nil || f.comment_table == nil || len(f.comments) == 0 {
-		return
+		return node_end
 	}
 	indices := ast.node_comments(f.comment_table, node_ptr, .Trailing)
 	if len(indices) == 0 {
-		return
+		return node_end
 	}
 	prev_end := node_end
 	for ci in indices {
@@ -846,6 +873,9 @@ _emit_stmt_trailing_comments :: proc "contextless" (f: ^Formatter, node_ptr: raw
 			continue
 		}
 		c := f.comments[ci]
+		if c.span.start >= f.comment_emit_limit {
+			continue
+		}
 		preceded_nl := (.Preceded_By_Newline in c.flags) || _has_newline_between(f.src, f.base_offset, prev_end, c.span.start)
 		if preceded_nl {
 			if _has_blank_line_between(f.src, f.base_offset, prev_end, c.span.start) {
@@ -866,6 +896,7 @@ _emit_stmt_trailing_comments :: proc "contextless" (f: ^Formatter, node_ptr: raw
 		}
 		prev_end = c.span.end
 	}
+	return prev_end
 }
 
 // Emits an ignored node's raw source verbatim and accounts for all comments inside `node_span`.
@@ -1160,6 +1191,35 @@ _lower_bound_comment :: proc "contextless" (comments: []ast.Comment, target_star
 // =============================================================================
 // Low-Level Source Slice & Text Utilities
 // =============================================================================
+
+// Returns raw source slice when an identifier contains Unicode escape sequences (e.g. `l\u0065t`, `\u0061s`),
+// preserving syntactic disambiguation from contextual/reserved keywords; fast-paths to `name` otherwise.
+@(private = "package", require_results)
+_ident_text :: #force_inline proc "contextless" (f: ^Formatter, span: sp.Span, name: string) -> string {
+	raw := _slice(f, span)
+	if len(raw) != len(name) && len(raw) > 0 && _contains_byte(raw, '\\') {
+		return raw
+	}
+	return name
+}
+
+@(private = "package", require_results)
+_has_line_comment_in_range :: proc "contextless" (f: ^Formatter, start_off: u32, end_off: u32) -> bool {
+	if len(f.comments) == 0 || start_off >= end_off {
+		return false
+	}
+	idx := _lower_bound_comment(f.comments, start_off)
+	for i := idx; i < len(f.comments); i += 1 {
+		c := f.comments[i]
+		if c.span.start >= end_off {
+			break
+		}
+		if c.span.end <= end_off && c.kind == .Line {
+			return true
+		}
+	}
+	return false
+}
 
 @(private = "package", require_results)
 _slice :: #force_inline proc "contextless" (f: ^Formatter, span: sp.Span) -> string #no_bounds_check {

@@ -97,7 +97,7 @@ _emit_ts_enum_body :: proc "contextless" (f: ^Formatter, body: ^ast.Ts_Enum_Body
 			ir.doc_text(&f.b, ",")
 		}
 
-		_emit_stmt_trailing_comments(f, rawptr(m), m.span.end)
+		_ = _emit_stmt_trailing_comments(f, rawptr(m), m.span.end)
 		prev_end = m.span.end
 	}
 
@@ -195,7 +195,7 @@ _emit_ts_interface_body :: proc "contextless" (f: ^Formatter, body: ^ast.Ts_Inte
 			_emit_ts_signature(f, sig, force_semi)
 		}
 
-		_emit_stmt_trailing_comments(f, sig_ptr, sig_span.end)
+		_ = _emit_stmt_trailing_comments(f, sig_ptr, sig_span.end)
 		prev_end = sig_span.end
 	}
 
@@ -435,7 +435,7 @@ _emit_ts_signature :: proc "contextless" (f: ^Formatter, sig: ast.Ts_Signature, 
 }
 
 @(private = "package")
-_emit_ts_index_signature :: proc "contextless" (f: ^Formatter, s: ^ast.Ts_Index_Signature, force_semi: bool) {
+_emit_ts_index_signature :: proc "contextless" (f: ^Formatter, s: ^ast.Ts_Index_Signature, emit_semi: bool) {
 	if s.static {
 		ir.doc_text(&f.b, "static ")
 	}
@@ -458,10 +458,8 @@ _emit_ts_index_signature :: proc "contextless" (f: ^Formatter, s: ^ast.Ts_Index_
 		ir.doc_text(&f.b, ": ")
 		_emit_ts_type(f, s.type_annotation)
 	}
-	if force_semi {
+	if emit_semi {
 		ir.doc_text(&f.b, ";")
-	} else {
-		_emit_semi(f)
 	}
 }
 
@@ -592,7 +590,7 @@ _emit_ts_type_assertion :: proc "contextless" (f: ^Formatter, e: ^ast.Ts_Type_As
 @(private = "package")
 _emit_ts_non_null_expr :: proc "contextless" (f: ^Formatter, e: ^ast.Ts_Non_Null_Expr) {
 	inner := _unwrap_parens_peek(e.expression)
-	needs_paren := _expr_prec(inner) < .Call || _is_chain_expr(inner)
+	needs_paren := _expr_prec(inner) < .Call || _is_chain_expr(inner) || _is_jsx_expr(inner)
 	_emit_child_expr(f, e.expression, wrap_parens = needs_paren)
 	ir.doc_text(&f.b, "!")
 }
@@ -600,7 +598,7 @@ _emit_ts_non_null_expr :: proc "contextless" (f: ^Formatter, e: ^ast.Ts_Non_Null
 @(private = "package")
 _emit_ts_instantiation_expr :: proc "contextless" (f: ^Formatter, e: ^ast.Ts_Instantiation_Expr) {
 	inner := _unwrap_parens_peek(e.expression)
-	needs_paren := _expr_prec(inner) < .Call || _is_chain_expr(inner)
+	needs_paren := _expr_prec(inner) < .Call || _is_chain_expr(inner) || _is_jsx_expr(inner)
 	_emit_child_expr(f, e.expression, wrap_parens = needs_paren)
 	_emit_ts_type_parameter_instantiation(f, e.type_arguments)
 }
@@ -672,6 +670,7 @@ _emit_ts_type_node :: proc "contextless" (f: ^Formatter, ty: ast.Ts_Type) {
 
 	switch t in ty {
 	case ^ast.Invalid_Ts_Type:
+		f.saw_invalid_node = true
 		ir.doc_text(&f.b, _slice(f, t.span))
 	case ^ast.Ts_Any_Keyword:
 		ir.doc_text(&f.b, "any")

@@ -231,6 +231,27 @@ _emit_attr_selector :: proc(f: ^Formatter, attr: ^css_ast.Attr_Selector) {
 	ir.doc_text(&f.b, slice_span(f.src, attr.name_span))
 
 	if attr.matcher != .None {
+		matcher_first: u8
+		switch attr.matcher {
+		case .None:
+		case .Exact:
+			matcher_first = '='
+		case .Includes:
+			matcher_first = '~'
+		case .Dash_Match:
+			matcher_first = '|'
+		case .Prefix:
+			matcher_first = '^'
+		case .Suffix:
+			matcher_first = '$'
+		case .Substring:
+			matcher_first = '*'
+		}
+		matcher_limit := attr.value_span.start if sp.is_valid(attr.value_span) else (attr.span.end - 1 if attr.span.end > attr.span.start else attr.span.end)
+		if matcher_first != 0 {
+			matcher_pos := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], attr.name_span.end, matcher_limit, matcher_first)
+			_, _ = emit_inline_comments_before(f, matcher_pos, space_before = true, space_after = true)
+		}
 		switch attr.matcher {
 		case .None:
 		case .Exact:
@@ -257,12 +278,16 @@ _emit_attr_selector :: proc(f: ^Formatter, attr: ^css_ast.Attr_Selector) {
 			}
 		}
 
-		switch attr.modifier {
-		case .None:
-		case .I:
-			ir.doc_text(&f.b, " i")
-		case .S:
-			ir.doc_text(&f.b, " s")
+		if attr.modifier != .None {
+			close_pos_m := attr.span.end - 1 if attr.span.end > attr.span.start else attr.span.end
+			mod_search_start := attr.value_span.end if sp.is_valid(attr.value_span) else attr.name_span.end
+			mod_kw := "i" if attr.modifier == .I else "s"
+			mod_pos := find_keyword_outside_comments(f.src, f.comments[f.comment_idx:], mod_search_start, close_pos_m, mod_kw)
+			_, mod_nl := emit_inline_comments_before(f, mod_pos, space_before = true, space_after = false)
+			if !mod_nl {
+				ir.doc_space(&f.b)
+			}
+			ir.doc_text(&f.b, mod_kw)
 		}
 	}
 
@@ -341,12 +366,20 @@ _emit_nth_selector :: proc(f: ^Formatter, nth: ^css_ast.Nth_Selector, close_pos:
 	if has_inner_comment {
 		raw_anb := trim_ascii_ws(slice_range(f.src, nth.span.start, anb_end))
 		emit_verbatim_normalized(f, raw_anb)
+		last_was_line := false
 		for f.comment_idx < len(f.comments) && f.comments[f.comment_idx].span.end <= anb_end {
+			last_was_line = f.comments[f.comment_idx].kind == .Line
 			f.comment_idx += 1
 			ir.doc_comment_marker(&f.b)
 		}
+		if last_was_line {
+			// A trailing `//` line comment inside An+B MUST terminate with a newline so `)` / `of` is not commented out.
+			ir.doc_hardline(&f.b)
+		}
 		if (.Has_Of in nth.flags) && len(nth.of_selectors) > 0 {
-			ir.doc_space(&f.b)
+			if !last_was_line {
+				ir.doc_space(&f.b)
+			}
 			emit_selector_list(f, nth.of_selectors, close_pos, wrap_in_parens = false)
 		}
 		return
