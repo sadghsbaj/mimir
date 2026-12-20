@@ -86,14 +86,27 @@ class TestSuitesRegistry(unittest.TestCase):
                 "fmt_jsx_500k",
                 "fmt_css_400k",
                 "fmt_json_400k",
+                "fmt_html_500k",
+                "fmt_md_500k",
                 "fmt_toml_400k",
             ],
         )
-        for js_fmt_case in suites.SUITE_BY_NAME["fmt"].cases[:4]:
+        expected_fmt_competitors = {
+            "fmt_js_500k": ("biome", "oxfmt"),
+            "fmt_ts_500k": ("biome", "oxfmt"),
+            "fmt_tsx_500k": ("biome", "oxfmt"),
+            "fmt_jsx_500k": ("biome", "oxfmt"),
+            "fmt_css_400k": ("biome", "lightningcss"),
+            "fmt_json_400k": ("biome", "serde_json"),
+            "fmt_html_500k": ("biome", "markup_fmt"),
+            "fmt_md_500k": ("dprint-md",),
+            "fmt_toml_400k": ("toml",),
+        }
+        for fmt_case in suites.SUITE_BY_NAME["fmt"].cases:
             self.assertEqual(
-                js_fmt_case.competitors,
-                ("biome", "oxfmt"),
-                f"fmt/{js_fmt_case.name} must benchmark both biome and oxfmt",
+                fmt_case.competitors,
+                expected_fmt_competitors[fmt_case.name],
+                f"fmt/{fmt_case.name} competitors mismatch",
             )
 
         # Multi-competitor Rust suites must pass competitor name as arg 5.

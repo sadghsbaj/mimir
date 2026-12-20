@@ -101,7 +101,7 @@ run_suite_fmt :: proc(
 	defer arena.destroy(&scratch_arena)
 
 	// Standardized formatting options matching competitors:
-	// line_width=100, indent_width=2, Space, Double, Always, All.
+	// line_width=100, indent_width=2, Space, Double, Always, All, html_whitespace=Css.
 	opts := ir.DEFAULT_FORMAT_OPTIONS
 
 	warmup := warmup_rounds_for(rounds)

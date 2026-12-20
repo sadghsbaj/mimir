@@ -320,7 +320,7 @@ SUITES: tuple[SuiteSpec, ...] = (
     ),
     SuiteSpec(
         name="fmt",
-        description="Multi-language formatting vs Biome & oxfmt (JS/TS/JSX/TSX), lightningcss (CSS), serde_json (JSON), and toml (TOML)",
+        description="Multi-language formatting vs Biome & oxfmt (JS/TS/JSX/TSX), Biome & lightningcss (CSS), Biome & serde_json (JSON), Biome & markup_fmt (HTML), dprint-md (Markdown), and toml (TOML)",
         driver="rust",
         mode="inproc",
         trials=3,
@@ -328,8 +328,10 @@ SUITES: tuple[SuiteSpec, ...] = (
         expected_diags=0,
         verify_sink=False,
         fairness_note=(
-            "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all. "
-            "JS/TS/JSX/TSX compare full Wadler-Lindig formatters (Mimir vs Biome and oxfmt (oxc_formatter)); "
+            "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. "
+            "JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); "
+            "Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks "
+            "in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); "
             "lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors)."
         ),
         cases=(
@@ -337,8 +339,10 @@ SUITES: tuple[SuiteSpec, ...] = (
             CaseSpec("fmt_ts_500k", "core/sample_500k.ts", ("biome", "oxfmt"), rounds=10, pass_competitor_arg=True),
             CaseSpec("fmt_tsx_500k", "core/sample_500k.tsx", ("biome", "oxfmt"), rounds=10, pass_competitor_arg=True),
             CaseSpec("fmt_jsx_500k", "core/sample_500k.jsx", ("biome", "oxfmt"), rounds=10, pass_competitor_arg=True),
-            CaseSpec("fmt_css_400k", "css/modern_400k.css", ("lightningcss",), rounds=10, pass_competitor_arg=True),
-            CaseSpec("fmt_json_400k", "json/api_objects_400k.json", ("serde_json",), rounds=15, pass_competitor_arg=True),
+            CaseSpec("fmt_css_400k", "css/modern_400k.css", ("biome", "lightningcss"), rounds=10, pass_competitor_arg=True),
+            CaseSpec("fmt_json_400k", "json/api_objects_400k.json", ("biome", "serde_json"), rounds=15, pass_competitor_arg=True),
+            CaseSpec("fmt_html_500k", "html/spa_500k.html", ("biome", "markup_fmt"), rounds=10, pass_competitor_arg=True),
+            CaseSpec("fmt_md_500k", "md/gfm_docs_500k.md", ("dprint-md",), rounds=10, pass_competitor_arg=True),
             CaseSpec("fmt_toml_400k", "toml/cargo_workspace_400k.toml", ("toml",), rounds=15, pass_competitor_arg=True),
         ),
     ),

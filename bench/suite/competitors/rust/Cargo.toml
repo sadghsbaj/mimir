@@ -11,11 +11,19 @@ oxc_parser = "0.163"
 oxc_semantic = { version = "0.163", features = ["cfg"] }
 oxc_span = "0.163"
 
-# Formatters (JS / TS / JSX / TSX — Biome & oxfmt Wadler-Lindig formatters)
+# Formatters (JS / TS / JSX / TSX / CSS / JSON / HTML / Markdown)
+biome_css_formatter = "0.7.3"
+biome_css_parser = "0.7.3"
 biome_formatter = "0.7.3"
+biome_html_formatter = "0.7.3"
+biome_html_parser = "0.7.3"
 biome_js_formatter = "0.7.3"
 biome_js_parser = "0.7.3"
+biome_json_formatter = "0.7.3"
+biome_json_parser = "0.7.3"
 biome_languages = "0.7.3"
+dprint-plugin-markdown = "0.31"
+markup_fmt = "0.28"
 oxc_formatter = { git = "https://github.com/oxc-project/oxc.git", rev = "7ec9766be44880e1ba2eb15ea70d03e15d98479e" }
 oxc_formatter_core = { git = "https://github.com/oxc-project/oxc.git", rev = "7ec9766be44880e1ba2eb15ea70d03e15d98479e" }
 oxfmt_allocator = { package = "oxc_allocator", git = "https://github.com/oxc-project/oxc.git", rev = "7ec9766be44880e1ba2eb15ea70d03e15d98479e" }
