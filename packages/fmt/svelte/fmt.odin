@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package fmt_svelte
 
+import "base:intrinsics"
 import "core:mem"
 import "mimir:arena"
 import "mimir:diag"
@@ -15,15 +16,27 @@ import svelte "../../svelte"
 MAX_FMT_DEPTH :: u32(512)
 
 @(private = "file")
+INLINE_TOK_SCRATCH_CAP :: 128
+
+@(private = "file")
+Inline_Tok_Scratch :: struct {
+	data: [^]Inline_Token,
+	len:  int,
+	cap:  int,
+}
+
+@(private = "file")
 Formatter :: struct {
 	b:               ^ir.Doc_Builder,
 	scratch:         ^arena.Arena,
 	src:             string,
 	opts:            ir.Format_Options,
 	embedded:        ir.Embedded_Hook,
+	tok_scratch:     Inline_Tok_Scratch,
 	depth:           u32,
 	indent_level:    u32,
 	is_ts:           bool,
+	at_line_start:   bool,
 	depth_limit_hit: bool,
 }
 
@@ -94,7 +107,8 @@ format_svelte :: proc(
 	scratch_arena: arena.Arena
 	if init_err := arena.init(&scratch_arena, arena.Arena_Options{
 		mode         = .Growing_VM,
-		reserve_size = 256 * 1024,
+		reserve_size = max(uint(len(src)) * 32, 2 * 1024 * 1024),
+		commit_size  = 64 * 1024,
 	}); init_err != nil {
 		emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.oom", "failed to initialize Svelte formatter scratch arena")
 		return ir.Format_Result{ok = false}
@@ -151,20 +165,27 @@ format_svelte :: proc(
 	doc := parse_res.doc
 	comments_in := count_comments_in_nodes(doc.children)
 
-	initial_cap := u32(max(256, int(doc.node_count) * 4))
+	initial_cap := u32(max(256, int(doc.node_count) * 8))
 	b: ir.Doc_Builder
 	if !ir.doc_builder_init(&b, &scratch_arena, initial_cap) {
 		emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.oom", "failed to initialize Doc-IR builder")
 		return ir.Format_Result{ok = false}
 	}
 
+	tok_buf: [INLINE_TOK_SCRATCH_CAP]Inline_Token = ---
 	f := Formatter{
-		b        = &b,
-		scratch  = &scratch_arena,
-		src      = src,
-		opts     = eff_opts,
-		embedded = embedded,
-		is_ts    = doc.is_ts,
+		b           = &b,
+		scratch     = &scratch_arena,
+		src         = src,
+		opts        = eff_opts,
+		embedded    = embedded,
+		tok_scratch = Inline_Tok_Scratch{
+			data = raw_data(tok_buf[:]),
+			len  = 0,
+			cap  = INLINE_TOK_SCRATCH_CAP,
+		},
+		is_ts         = doc.is_ts,
+		at_line_start = true,
 	}
 	emit_document(&f, doc)
 
@@ -599,14 +620,21 @@ emit_embedded_body :: proc(f: ^Formatter, lang: ir.Embedded_Lang, raw_body: stri
 
 @(private = "file")
 emit_fragment_nodes :: proc(f: ^Formatter, nodes: []svelte.Node, leading_hardline: bool) {
-	if len(nodes) == 0 || all_children_are_html_ws(nodes) {
+	if len(nodes) == 0 {
 		return
 	}
 
-	if can_use_pure_block_children(nodes, .Html, f.opts.html_whitespace) {
+	switch classify_children_layout(nodes, .Html, f.opts.html_whitespace) {
+	case .Ws_Only:
+		return
+	case .Pure_Block:
 		emit_block_children(f, nodes, leading_hardline)
 		return
+	case .Inline_Mixed:
 	}
+
+	tok_base := f.tok_scratch.len
+	defer f.tok_scratch.len = tok_base
 
 	tokens, _, _, ok := collect_inline_tokens(f, nodes)
 	if !ok {
@@ -665,7 +693,9 @@ emit_block_children :: proc(f: ^Formatter, children: []svelte.Node, leading_hard
 			continue
 		}
 
+		f.at_line_start = true
 		emit_node_block_or_inline(f, child, allow_inline_block = false)
+		f.at_line_start = false
 		has_emitted = true
 		prev_span = cur_span
 	}
@@ -822,6 +852,8 @@ emit_element :: proc(f: ^Formatter, elem: ^svelte.Element) {
 		elem.children,
 		elem.namespace,
 		e_sensitive,
+		elem.header.span,
+		elem.body_span,
 	)
 }
 
@@ -852,6 +884,8 @@ emit_component :: proc(f: ^Formatter, comp: ^svelte.Component) {
 		comp.children,
 		.Html,
 		e_sensitive,
+		comp.header.span,
+		sp.SPAN_NONE,
 	)
 }
 
@@ -892,6 +926,8 @@ emit_svelte_element :: proc(f: ^Formatter, se: ^svelte.Svelte_Element) {
 		se.children,
 		.Html,
 		e_sensitive,
+		se.header.span,
+		sp.SPAN_NONE,
 	)
 }
 
@@ -922,6 +958,8 @@ emit_slot_element :: proc(f: ^Formatter, sl: ^svelte.Slot_Element) {
 		sl.children,
 		.Html,
 		e_sensitive,
+		sl.header.span,
+		sp.SPAN_NONE,
 	)
 }
 
@@ -934,17 +972,36 @@ emit_container_tag :: proc(
 	children: []svelte.Node,
 	ns: svelte.Namespace,
 	e_sensitive: bool,
+	elem_span: sp.Span,
+	body_span: sp.Span,
 ) {
+	line_start := f.at_line_start
+	f.at_line_start = false
+
 	// 1. Empty element (zero children).
 	if len(children) == 0 {
-		emit_open_tag_items(f, tag_out, attrs, self_closing = false)
+		emit_open_tag_items(f, tag_out, attrs, self_closing = false, line_start = line_start, elem_span = elem_span, body_span = body_span)
 		emit_close_tag(f.b, tag_out)
 		return
 	}
 
-	// 2. Whitespace-only body.
-	if all_children_are_html_ws(children) {
-		emit_open_tag_items(f, tag_out, attrs, self_closing = false)
+	mode := f.opts.html_whitespace
+
+	// 1b. Fast path: single canonical text child on a block line that fits within `line_width`
+	// (e.g. `<p class="empty">No matching nodes for panel 0.</p>`). Emits 1 Doc_Cmd with zero
+	// groups/fills/fits() lookahead, guaranteed 100% byte-for-byte identical.
+	if line_start && len(children) == 1 && body_span != sp.SPAN_NONE {
+		if t, is_t := children[0].(^svelte.Text); is_t && t != nil {
+			if try_emit_flat_single_text_element(f, tag_out, attrs, t.raw, elem_span, body_span) {
+				return
+			}
+		}
+	}
+
+	// 2. Single-pass classification: whitespace-only vs pure block vs inline/mixed.
+	layout := classify_children_layout(children, ns, mode)
+	if layout == .Ws_Only {
+		emit_open_tag_items(f, tag_out, attrs, self_closing = false, line_start = line_start, elem_span = elem_span, body_span = body_span)
 		if e_sensitive {
 			ir.doc_space(f.b)
 		}
@@ -952,11 +1009,9 @@ emit_container_tag :: proc(
 		return
 	}
 
-	mode := f.opts.html_whitespace
-
 	// 3. Regime 1: Pure block / structural children inside a non-ws-sensitive container.
-	if !e_sensitive && can_use_pure_block_children(children, ns, mode) {
-		emit_open_tag_items(f, tag_out, attrs, self_closing = false)
+	if !e_sensitive && layout == .Pure_Block {
+		emit_open_tag_items(f, tag_out, attrs, self_closing = false, line_start = line_start, elem_span = elem_span, body_span = body_span)
 		ind := ir.doc_indent_begin(f.b)
 		f.indent_level += 1
 		emit_block_children(f, children, leading_hardline = true)
@@ -968,6 +1023,9 @@ emit_container_tag :: proc(
 	}
 
 	// 4. Regime 2: Inline / mixed / whitespace-sensitive content with `doc_fill` & Bracket-Hugging.
+	tok_base := f.tok_scratch.len
+	defer f.tok_scratch.len = tok_base
+
 	tokens, lead_ws, trail_ws, ok := collect_inline_tokens(f, children)
 	if !ok {
 		f.b.oom_hit = true
@@ -1007,8 +1065,7 @@ emit_container_tag :: proc(
 	}
 
 	if hug_open {
-		ir.doc_text(f.b, "<")
-		ir.doc_text(f.b, tag_out)
+		emit_open_tag_prefix(f.b, tag_out)
 		ind := ir.doc_indent_begin(f.b)
 		f.indent_level += 1
 		if len(attrs) > 0 {
@@ -1025,8 +1082,7 @@ emit_container_tag :: proc(
 		emit_inline_tokens(f, tokens)
 
 		if hug_close {
-			ir.doc_text(f.b, "</")
-			ir.doc_text(f.b, tag_out)
+			emit_close_tag_prefix(f.b, tag_out)
 			f.indent_level -= 1
 			ir.doc_indent_end(f.b, ind)
 			ir.doc_softline(f.b)
@@ -1042,7 +1098,7 @@ emit_container_tag :: proc(
 			emit_close_tag(f.b, tag_out)
 		}
 	} else {
-		emit_open_tag_items(f, tag_out, attrs, self_closing = false)
+		emit_open_tag_items(f, tag_out, attrs, self_closing = false, line_start = line_start, elem_span = elem_span, body_span = body_span)
 		ind := ir.doc_indent_begin(f.b)
 		f.indent_level += 1
 		if open_sep_is_space {
@@ -1054,8 +1110,7 @@ emit_container_tag :: proc(
 		emit_inline_tokens(f, tokens)
 
 		if hug_close {
-			ir.doc_text(f.b, "</")
-			ir.doc_text(f.b, tag_out)
+			emit_close_tag_prefix(f.b, tag_out)
 			f.indent_level -= 1
 			ir.doc_indent_end(f.b, ind)
 			ir.doc_softline(f.b)
@@ -1175,9 +1230,7 @@ emit_if_block :: proc(f: ^Formatter, blk: ^svelte.If_Block, allow_inline: bool) 
 		return
 	}
 
-	ir.doc_text(f.b, "{#if ")
-	emit_formatted_expr_span(f, blk.test_span)
-	ir.doc_text(f.b, "}")
+	emit_if_block_open_header(f, blk.header.span, blk.test_span)
 
 	emit_block_branch_body(f, blk.consequent)
 
@@ -1247,24 +1300,7 @@ emit_each_block :: proc(f: ^Formatter, blk: ^svelte.Each_Block, allow_inline: bo
 
 	inline_mode := allow_inline && can_emit_inline_each_block(blk)
 
-	ir.doc_text(f.b, "{#each ")
-	emit_formatted_expr_span(f, blk.expr_span)
-	if blk.has_binding {
-		ir.doc_text(f.b, " as ")
-		binding_raw := fhtml.trim_html_ws(span_slice(f.src, blk.binding_span))
-		emit_verbatim_or_text(f.b, binding_raw)
-	}
-	if blk.has_index {
-		ir.doc_text(f.b, ", ")
-		ir.doc_text(f.b, blk.index_name)
-	}
-	if blk.has_key {
-		ir.doc_text(f.b, " (")
-		key_raw := strip_outer_parens_slice(fhtml.trim_html_ws(span_slice(f.src, blk.key_span)))
-		emit_formatted_expr_raw(f, key_raw)
-		ir.doc_text(f.b, ")")
-	}
-	ir.doc_text(f.b, "}")
+	emit_each_block_open_header(f, blk)
 
 	if inline_mode {
 		emit_inline_branch_body(f, blk.body)
@@ -1449,6 +1485,9 @@ emit_inline_branch_body :: proc(f: ^Formatter, nodes: []svelte.Node) {
 	if len(nodes) == 0 {
 		return
 	}
+	tok_base := f.tok_scratch.len
+	defer f.tok_scratch.len = tok_base
+
 	tokens, lead_ws, trail_ws, ok := collect_inline_tokens(f, nodes)
 	if !ok {
 		f.b.oom_hit = true
@@ -1473,6 +1512,15 @@ emit_inline_branch_body :: proc(f: ^Formatter, nodes: []svelte.Node) {
 emit_expression_tag :: proc(f: ^Formatter, et: ^svelte.Expression_Tag) {
 	raw := extract_brace_inner(f.src, et.header.span, "", et.expr_span)
 	formatted, from_hook := format_template_expr(f, raw)
+	// Zero-copy single-Doc_Cmd fast path when `{expr}` is unchanged, single-line, and clean.
+	if !from_hook && len(formatted) > 0 && formatted[0] != '/' && !contains_newline(formatted) && !contains_double_slash(formatted) {
+		full := span_slice(f.src, et.header.span)
+		if len(full) == len(formatted) + 2 && full[0] == '{' && full[len(full) - 1] == '}' &&
+		   raw_data(formatted) == raw_data(full[1:]) {
+			ir.doc_text(f.b, full)
+			return
+		}
+	}
 	emit_preformatted_expr_tag(f.b, formatted, from_hook)
 }
 
@@ -1566,6 +1614,45 @@ emit_debug_tag :: proc(f: ^Formatter, dt: ^svelte.Debug_Tag) {
 // =============================================================================
 
 @(private = "file", require_results)
+_tok_scratch_push :: #force_inline proc "contextless" (
+	s: ^Inline_Tok_Scratch,
+	a: ^arena.Arena,
+	tok: Inline_Token,
+) -> bool #no_bounds_check {
+	n := s.len
+	if intrinsics.likely(n < s.cap) {
+		s.data[n] = tok
+		s.len = n + 1
+		return true
+	}
+	return _tok_scratch_push_grow(s, a, tok)
+}
+
+@(private = "file", cold, require_results)
+_tok_scratch_push_grow :: #force_no_inline proc "contextless" (
+	s: ^Inline_Tok_Scratch,
+	a: ^arena.Arena,
+	tok: Inline_Token,
+) -> bool {
+	if a == nil {
+		return false
+	}
+	new_cap := max(s.cap * 2, INLINE_TOK_SCRATCH_CAP * 2)
+	next_slice, err := arena.alloc_slice(a, Inline_Token, new_cap)
+	if err != nil {
+		return false
+	}
+	if s.len > 0 {
+		copy(next_slice[:s.len], s.data[:s.len])
+	}
+	next_slice[s.len] = tok
+	s.data = raw_data(next_slice)
+	s.cap = new_cap
+	s.len += 1
+	return true
+}
+
+@(private = "file", require_results)
 collect_inline_tokens :: proc(
 	f: ^Formatter,
 	children: []svelte.Node,
@@ -1576,51 +1663,16 @@ collect_inline_tokens :: proc(
 	ok: bool,
 ) {
 	mode := f.opts.html_whitespace
+	base := f.tok_scratch.len
+	s := &f.tok_scratch
+	a := f.scratch
 
-	// Pass 1: exact token count for single arena allocation.
-	tok_count := 0
-	for child in children {
-		#partial switch n in child {
-		case ^svelte.Text:
-			if n == nil || fhtml.is_all_html_ws(n.raw) {
-				continue
-			}
-			pos := 0
-			for {
-				_, next_pos, found := fhtml.next_inline_word(n.raw, pos)
-				if !found {
-					break
-				}
-				tok_count += 1
-				pos = next_pos
-			}
-		case:
-			if svelte.node_header(child) != nil {
-				tok_count += 1
-			}
-		}
-	}
-
-	if tok_count == 0 {
-		for child in children {
-			if t, is_t := child.(^svelte.Text); is_t && t != nil && len(t.raw) > 0 {
-				return nil, true, true, true
-			}
-		}
-		return nil, false, false, true
-	}
-
-	out, alloc_err := arena.alloc_slice(f.scratch, Inline_Token, tok_count)
-	if alloc_err != nil {
-		return nil, false, false, false
-	}
-
-	// Pass 2: populate normalized tokens and whitespace boundary metadata.
-	idx := 0
+	// Single-pass collection into stack-backed scratch buffer (zero per-element arena allocs).
 	pending_ws := false
 	pending_blank := false
 	pending_nl := false
 	ignore_next := false
+	saw_nonempty_text := false
 
 	for child in children {
 		#partial switch n in child {
@@ -1628,8 +1680,9 @@ collect_inline_tokens :: proc(
 			if n == nil || len(n.raw) == 0 {
 				continue
 			}
+			saw_nonempty_text = true
 			if fhtml.is_all_html_ws(n.raw) {
-				if idx == 0 {
+				if s.len == base {
 					lead_ws = true
 				}
 				pending_ws = true
@@ -1644,7 +1697,7 @@ collect_inline_tokens :: proc(
 			}
 
 			if fhtml.has_leading_html_ws(n.raw) {
-				if idx == 0 {
+				if s.len == base {
 					lead_ws = true
 				}
 				pending_ws = true
@@ -1671,7 +1724,7 @@ collect_inline_tokens :: proc(
 				ws_b := pending_ws if word_in_text == 0 else true
 				nl_b := pending_nl if word_in_text == 0 else false
 				bl_b := pending_blank if word_in_text == 0 else false
-				out[idx] = Inline_Token{
+				if !_tok_scratch_push(s, a, Inline_Token{
 					word           = w,
 					tag_name       = "",
 					span           = n.header.span,
@@ -1679,8 +1732,9 @@ collect_inline_tokens :: proc(
 					ws_before      = ws_b,
 					newline_before = nl_b,
 					blank_before   = bl_b,
+				}) {
+					return nil, false, false, false
 				}
-				idx += 1
 				word_in_text += 1
 				pos = next_pos
 			}
@@ -1711,7 +1765,7 @@ collect_inline_tokens :: proc(
 			}
 			is_blk := element_is_outer_block(n, mode)
 			tname := n.lower_tag_name if n.namespace == .Html else ("div" if is_blk else "span")
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = tname,
 				node            = n,
 				span            = n.header.span,
@@ -1721,8 +1775,9 @@ collect_inline_tokens :: proc(
 				blank_before    = pending_blank,
 				is_outer_block  = is_blk,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -1733,7 +1788,7 @@ collect_inline_tokens :: proc(
 				continue
 			}
 			is_blk := (mode == .Ignore)
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = n.name,
 				node            = n,
 				span            = n.header.span,
@@ -1743,8 +1798,9 @@ collect_inline_tokens :: proc(
 				blank_before    = pending_blank,
 				is_outer_block  = is_blk,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -1756,7 +1812,7 @@ collect_inline_tokens :: proc(
 			}
 			is_struct := is_structural_svelte_element(n.element_kind)
 			is_blk := (is_struct && mode != .Strict) || (mode == .Ignore)
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "div" if is_struct else "span",
 				node            = n,
 				span            = n.header.span,
@@ -1766,8 +1822,9 @@ collect_inline_tokens :: proc(
 				blank_before    = pending_blank,
 				is_outer_block  = is_blk,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -1778,7 +1835,7 @@ collect_inline_tokens :: proc(
 				continue
 			}
 			is_blk := (mode == .Ignore)
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "slot",
 				node            = n,
 				span            = n.header.span,
@@ -1788,8 +1845,9 @@ collect_inline_tokens :: proc(
 				blank_before    = pending_blank,
 				is_outer_block  = is_blk,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -1799,7 +1857,7 @@ collect_inline_tokens :: proc(
 			if n == nil {
 				continue
 			}
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name       = "",
 				node           = n,
 				span           = n.header.span,
@@ -1807,8 +1865,9 @@ collect_inline_tokens :: proc(
 				ws_before      = pending_ws,
 				newline_before = pending_nl,
 				blank_before   = pending_blank,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			if ir.has_ignore_directive(n.data) {
 				ignore_next = true
 			}
@@ -1820,7 +1879,7 @@ collect_inline_tokens :: proc(
 			if n == nil {
 				continue
 			}
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "",
 				node            = n,
 				span            = n.header.span,
@@ -1829,8 +1888,9 @@ collect_inline_tokens :: proc(
 				newline_before  = pending_nl,
 				blank_before    = pending_blank,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -1840,7 +1900,7 @@ collect_inline_tokens :: proc(
 			if n == nil {
 				continue
 			}
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "",
 				node            = n,
 				span            = n.header.span,
@@ -1849,8 +1909,9 @@ collect_inline_tokens :: proc(
 				newline_before  = pending_nl,
 				blank_before    = pending_blank,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -1860,7 +1921,7 @@ collect_inline_tokens :: proc(
 			if n == nil {
 				continue
 			}
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "div",
 				node            = n,
 				span            = n.header.span,
@@ -1870,8 +1931,9 @@ collect_inline_tokens :: proc(
 				blank_before    = pending_blank,
 				is_outer_block  = true,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -1881,7 +1943,7 @@ collect_inline_tokens :: proc(
 			if n == nil {
 				continue
 			}
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "div",
 				node            = n,
 				span            = n.header.span,
@@ -1891,8 +1953,9 @@ collect_inline_tokens :: proc(
 				blank_before    = pending_blank,
 				is_outer_block  = true,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -1902,7 +1965,7 @@ collect_inline_tokens :: proc(
 			if n == nil {
 				continue
 			}
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "",
 				node            = n,
 				span            = n.header.span,
@@ -1911,8 +1974,9 @@ collect_inline_tokens :: proc(
 				newline_before  = pending_nl,
 				blank_before    = pending_blank,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -1922,7 +1986,7 @@ collect_inline_tokens :: proc(
 			if n == nil {
 				continue
 			}
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "div",
 				node            = n,
 				span            = n.header.span,
@@ -1932,8 +1996,9 @@ collect_inline_tokens :: proc(
 				blank_before    = pending_blank,
 				is_outer_block  = true,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -1945,7 +2010,7 @@ collect_inline_tokens :: proc(
 			}
 			is_inline_if := can_emit_inline_if_block(n)
 			is_blk := !is_inline_if && mode != .Strict
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "div" if is_blk else "",
 				node            = n,
 				span            = n.header.span,
@@ -1955,8 +2020,9 @@ collect_inline_tokens :: proc(
 				blank_before    = pending_blank,
 				is_outer_block  = is_blk,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -1968,7 +2034,7 @@ collect_inline_tokens :: proc(
 			}
 			is_inline_each := can_emit_inline_each_block(n)
 			is_blk := !is_inline_each && mode != .Strict
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "div" if is_blk else "",
 				node            = n,
 				span            = n.header.span,
@@ -1978,8 +2044,9 @@ collect_inline_tokens :: proc(
 				blank_before    = pending_blank,
 				is_outer_block  = is_blk,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -1990,7 +2057,7 @@ collect_inline_tokens :: proc(
 				continue
 			}
 			is_blk := (mode != .Strict)
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "div" if is_blk else "",
 				node            = n,
 				span            = n.header.span,
@@ -2000,8 +2067,9 @@ collect_inline_tokens :: proc(
 				blank_before    = pending_blank,
 				is_outer_block  = is_blk,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -2012,7 +2080,7 @@ collect_inline_tokens :: proc(
 				continue
 			}
 			is_blk := (mode != .Strict)
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "div" if is_blk else "",
 				node            = n,
 				span            = n.header.span,
@@ -2022,8 +2090,9 @@ collect_inline_tokens :: proc(
 				blank_before    = pending_blank,
 				is_outer_block  = is_blk,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -2033,7 +2102,7 @@ collect_inline_tokens :: proc(
 			if n == nil {
 				continue
 			}
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "div",
 				node            = n,
 				span            = n.header.span,
@@ -2043,8 +2112,9 @@ collect_inline_tokens :: proc(
 				blank_before    = pending_blank,
 				is_outer_block  = true,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -2054,7 +2124,7 @@ collect_inline_tokens :: proc(
 			if n == nil {
 				continue
 			}
-			out[idx] = Inline_Token{
+			if !_tok_scratch_push(s, a, Inline_Token{
 				tag_name        = "",
 				node            = n,
 				span            = n.header.span,
@@ -2063,8 +2133,9 @@ collect_inline_tokens :: proc(
 				newline_before  = pending_nl,
 				blank_before    = pending_blank,
 				ignore_verbatim = ignore_next,
+			}) {
+				return nil, false, false, false
 			}
-			idx += 1
 			ignore_next = false
 			pending_ws = false
 			pending_nl = false
@@ -2072,8 +2143,15 @@ collect_inline_tokens :: proc(
 		}
 	}
 
+	if s.len == base {
+		if saw_nonempty_text {
+			return nil, true, true, true
+		}
+		return nil, false, false, true
+	}
+
 	trail_ws = pending_ws
-	return out[:idx], lead_ws, trail_ws, true
+	return s.data[base:s.len], lead_ws, trail_ws, true
 }
 
 @(private = "file")
@@ -2093,7 +2171,9 @@ emit_inline_tokens :: proc(f: ^Formatter, tokens: []Inline_Token) {
 					ir.doc_hardline(f.b)
 				}
 			}
+			f.at_line_start = true
 			emit_inline_token(f, &tokens[i])
+			f.at_line_start = false
 			i += 1
 			continue
 		}
@@ -2196,11 +2276,310 @@ emit_inline_token :: proc(f: ^Formatter, tok: ^Inline_Token) {
 // =============================================================================
 
 @(private = "file")
-emit_open_tag_items :: proc(f: ^Formatter, tag_out: string, attrs: []svelte.Attr_Item, self_closing: bool) {
+emit_if_block_open_header :: proc(f: ^Formatter, header_span: sp.Span, test_span: sp.Span) #no_bounds_check {
+	raw := fhtml.trim_html_ws(span_slice(f.src, test_span))
+	formatted, from_hook := format_template_expr(f, raw)
+	if !from_hook && len(formatted) > 0 && !contains_newline(formatted) &&
+	   header_span != sp.SPAN_NONE && test_span != sp.SPAN_NONE &&
+	   header_span.start + 5 == test_span.start &&
+	   int(test_span.end) < len(f.src) && f.src[test_span.end] == '}' {
+		hdr := f.src[header_span.start:test_span.end + 1]
+		if len(hdr) == len(formatted) + 6 &&
+		   raw_data(formatted) == raw_data(hdr[5:]) &&
+		   hdr[:5] == "{#if " {
+			ir.doc_text(f.b, hdr)
+			return
+		}
+	}
+	ir.doc_text(f.b, "{#if ")
+	emit_expr_content(f.b, formatted, from_hook)
+	ir.doc_text(f.b, "}")
+}
+
+@(private = "file")
+emit_each_block_open_header :: proc(f: ^Formatter, blk: ^svelte.Each_Block) #no_bounds_check {
+	expr_raw := fhtml.trim_html_ws(span_slice(f.src, blk.expr_span))
+	expr_fmt, expr_from_hook := format_template_expr(f, expr_raw)
+
+	key_fmt: string
+	key_from_hook := false
+	if blk.has_key {
+		key_raw := strip_outer_parens_slice(fhtml.trim_html_ws(span_slice(f.src, blk.key_span)))
+		key_fmt, key_from_hook = format_template_expr(f, key_raw)
+	}
+
+	// Fast path: emit entire canonical `{#each expr as binding, idx (key)}` as 1 zero-copy Doc_Cmd.
+	if !expr_from_hook && !key_from_hook &&
+	   len(expr_fmt) > 0 && !contains_newline(expr_fmt) && !contains_newline(key_fmt) &&
+	   blk.header.span != sp.SPAN_NONE && blk.expr_span != sp.SPAN_NONE &&
+	   blk.header.span.start + 7 == blk.expr_span.start {
+		last_end := blk.expr_span.end
+		if blk.has_key && blk.key_span != sp.SPAN_NONE {
+			last_end = blk.key_span.end
+		} else if blk.has_binding && blk.binding_span != sp.SPAN_NONE && !blk.has_index {
+			last_end = blk.binding_span.end
+		}
+		if int(last_end) < len(f.src) && f.src[last_end] == '}' {
+			hdr := f.src[blk.header.span.start:last_end + 1]
+			if _each_header_is_canonical(hdr, expr_fmt, blk, key_fmt, f.src) {
+				ir.doc_text(f.b, hdr)
+				return
+			}
+		}
+	}
+
+	ir.doc_text(f.b, "{#each ")
+	emit_expr_content(f.b, expr_fmt, expr_from_hook)
+	if blk.has_binding {
+		ir.doc_text(f.b, " as ")
+		binding_raw := fhtml.trim_html_ws(span_slice(f.src, blk.binding_span))
+		emit_verbatim_or_text(f.b, binding_raw)
+	}
+	if blk.has_index {
+		ir.doc_text(f.b, ", ")
+		ir.doc_text(f.b, blk.index_name)
+	}
+	if blk.has_key {
+		ir.doc_text(f.b, " (")
+		emit_expr_content(f.b, key_fmt, key_from_hook)
+		ir.doc_text(f.b, ")")
+	}
+	ir.doc_text(f.b, "}")
+}
+
+@(private = "file", require_results)
+_each_header_is_canonical :: proc "contextless" (
+	hdr: string,
+	expr_fmt: string,
+	blk: ^svelte.Each_Block,
+	key_fmt: string,
+	src: string,
+) -> bool #no_bounds_check {
+	if !has_prefix(hdr, "{#each ") {
+		return false
+	}
+	p := 7
+	if p + len(expr_fmt) > len(hdr) || hdr[p:p + len(expr_fmt)] != expr_fmt {
+		return false
+	}
+	p += len(expr_fmt)
+	if blk.has_binding {
+		binding_raw := fhtml.trim_html_ws(span_slice(src, blk.binding_span))
+		if contains_newline(binding_raw) {
+			return false
+		}
+		if p + 4 + len(binding_raw) > len(hdr) || hdr[p:p + 4] != " as " || hdr[p + 4:p + 4 + len(binding_raw)] != binding_raw {
+			return false
+		}
+		p += 4 + len(binding_raw)
+	}
+	if blk.has_index {
+		if p + 2 + len(blk.index_name) > len(hdr) || hdr[p:p + 2] != ", " || hdr[p + 2:p + 2 + len(blk.index_name)] != blk.index_name {
+			return false
+		}
+		p += 2 + len(blk.index_name)
+	}
+	if blk.has_key {
+		if p + 2 + len(key_fmt) + 1 > len(hdr) || hdr[p:p + 2] != " (" ||
+		   hdr[p + 2:p + 2 + len(key_fmt)] != key_fmt || hdr[p + 2 + len(key_fmt)] != ')' {
+			return false
+		}
+		p += 2 + len(key_fmt) + 1
+	}
+	return p + 1 == len(hdr) && hdr[p] == '}'
+}
+
+// Verifies whether `raw_open` in `f.src` is already byte-for-byte canonical for `<tag attrs>`
+// (or `<tag attrs />`), with zero embedded formatting changes and zero line breaks.
+@(private = "file", require_results)
+_open_tag_is_canonical_slice :: proc "contextless" (
+	f: ^Formatter,
+	raw_open: string,
+	tag_out: string,
+	attrs: []svelte.Attr_Item,
+	self_closing: bool,
+	avail_width: int,
+) -> bool #no_bounds_check {
+	n := len(raw_open)
+	if n == 0 || raw_open[0] != '<' || raw_open[n - 1] != '>' {
+		return false
+	}
+	if n > avail_width {
+		// Quick reject if byte length exceeds available columns (could only fit if multi-byte UTF-8).
+		if int(ir.doc_width_utf8(raw_open)) > avail_width {
+			return false
+		}
+	}
+	p := 1
+	if p + len(tag_out) > n || raw_open[p:p + len(tag_out)] != tag_out {
+		return false
+	}
+	p += len(tag_out)
+
+	for item in attrs {
+		if p >= n || raw_open[p] != ' ' {
+			return false
+		}
+		p += 1
+		attr, is_attr := item.(^svelte.Attribute)
+		if !is_attr || attr == nil {
+			return false
+		}
+		a_raw := span_slice(f.src, attr.span)
+		if len(a_raw) == 0 || p + len(a_raw) > n || raw_data(a_raw) != raw_data(raw_open[p:]) {
+			return false
+		}
+		if attr.is_shorthand {
+			if len(a_raw) != len(attr.name) + 2 || a_raw[0] != '{' || a_raw[len(a_raw) - 1] != '}' ||
+			   raw_data(attr.name) != raw_data(a_raw[1:]) {
+				return false
+			}
+		} else if !attr.has_value {
+			if len(a_raw) != len(attr.name) || raw_data(attr.name) != raw_data(a_raw) {
+				return false
+			}
+		} else if len(attr.parts) == 1 {
+			switch pt in attr.parts[0] {
+			case ^svelte.Text:
+				if pt == nil || attr.quote != .Double {
+					return false
+				}
+				val := pt.raw
+				for i in 0 ..< len(val) {
+					c := val[i]
+					if c == '"' || c == '\n' || c == '\r' {
+						return false
+					}
+				}
+				nlen := len(attr.name)
+				if len(a_raw) != nlen + len(val) + 3 ||
+				   raw_data(attr.name) != raw_data(a_raw) ||
+				   a_raw[nlen] != '=' || a_raw[nlen + 1] != '"' || a_raw[len(a_raw) - 1] != '"' ||
+				   (len(val) > 0 && raw_data(val) != raw_data(a_raw[nlen + 2:])) {
+					return false
+				}
+			case ^svelte.Expression_Tag:
+				if pt == nil || attr.quote != .None {
+					return false
+				}
+				nlen := len(attr.name)
+				if len(a_raw) < nlen + 4 ||
+				   raw_data(attr.name) != raw_data(a_raw) ||
+				   a_raw[nlen] != '=' || a_raw[nlen + 1] != '{' || a_raw[len(a_raw) - 1] != '}' {
+					return false
+				}
+				inner := a_raw[nlen + 2:len(a_raw) - 1]
+				if f.embedded.proc_ != nil {
+					if !is_canonical_simple_js_expr(inner, avail_width) {
+						return false
+					}
+				} else {
+					if len(inner) == 0 || inner[0] == '/' ||
+					   fhtml.has_leading_html_ws(inner) || fhtml.has_trailing_html_ws(inner) ||
+					   contains_newline(inner) || contains_double_slash(inner) {
+						return false
+					}
+				}
+			}
+		} else {
+			return false
+		}
+		p += len(a_raw)
+	}
+
+	if self_closing {
+		return p + 3 == n && raw_open[p] == ' ' && raw_open[p + 1] == '/' && raw_open[p + 2] == '>'
+	}
+	return p + 1 == n && raw_open[p] == '>'
+}
+
+// Fast path for a block-line leaf element with a single canonical text child fitting on one line
+// (e.g. `<p class="empty">No matching nodes for panel 0.</p>`). Emits 1 single Doc_Cmd!
+@(private = "file", require_results)
+try_emit_flat_single_text_element :: proc "contextless" (
+	f: ^Formatter,
+	tag_out: string,
+	attrs: []svelte.Attr_Item,
+	text_raw: string,
+	elem_span: sp.Span,
+	body_span: sp.Span,
+) -> bool #no_bounds_check {
+	if len(text_raw) == 0 || elem_span == sp.SPAN_NONE || body_span == sp.SPAN_NONE {
+		return false
+	}
+	if elem_span.start >= body_span.start || body_span.end >= elem_span.end {
+		return false
+	}
+	// Text must have no leading/trailing HTML whitespace, no control/tab/newline chars, and no repeated spaces.
+	if fhtml.is_html_ws_byte(text_raw[0]) || fhtml.is_html_ws_byte(text_raw[len(text_raw) - 1]) {
+		return false
+	}
+	prev_space := false
+	for i in 0 ..< len(text_raw) {
+		c := text_raw[i]
+		if c == ' ' {
+			if prev_space {
+				return false
+			}
+			prev_space = true
+		} else if c == '\n' || c == '\r' || c == '\t' || c == '\f' {
+			return false
+		} else {
+			prev_space = false
+		}
+	}
+
+	full := span_slice(f.src, elem_span)
+	indent_cols := int(f.indent_level) * int(f.opts.indent_width)
+	avail := int(f.opts.line_width) - indent_cols
+	if avail <= 0 {
+		return false
+	}
+	if len(full) > avail && int(ir.doc_width_utf8(full)) > avail {
+		return false
+	}
+
+	open_len := int(body_span.start - elem_span.start)
+	close_start := int(body_span.end - elem_span.start)
+	if open_len <= 0 || close_start <= open_len || close_start > len(full) {
+		return false
+	}
+	if close_start - open_len != len(text_raw) || raw_data(text_raw) != raw_data(full[open_len:]) {
+		return false
+	}
+	close_raw := full[close_start:]
+	if len(close_raw) != len(tag_out) + 3 || close_raw[0] != '<' || close_raw[1] != '/' ||
+	   close_raw[len(close_raw) - 1] != '>' || close_raw[2:len(close_raw) - 1] != tag_out {
+		return false
+	}
+	open_raw := full[:open_len]
+	if !_open_tag_is_canonical_slice(f, open_raw, tag_out, attrs, self_closing = false, avail_width = avail) {
+		return false
+	}
+
+	ir.doc_text(f.b, full)
+	return true
+}
+
+@(private = "file")
+emit_open_tag_items :: proc(
+	f: ^Formatter,
+	tag_out: string,
+	attrs: []svelte.Attr_Item,
+	self_closing: bool,
+	line_start: bool = false,
+	elem_span: sp.Span = sp.SPAN_NONE,
+	body_span: sp.Span = sp.SPAN_NONE,
+) {
 	b := f.b
 	if len(attrs) == 0 {
-		ir.doc_text(b, "<")
-		ir.doc_text(b, tag_out)
+		if !self_closing {
+			if full := common_open_tag_full(tag_out); len(full) > 0 {
+				ir.doc_text(b, full)
+				return
+			}
+		}
+		emit_open_tag_prefix(b, tag_out)
 		if self_closing {
 			ir.doc_text(b, " />")
 		} else {
@@ -2209,9 +2588,25 @@ emit_open_tag_items :: proc(f: ^Formatter, tag_out: string, attrs: []svelte.Attr
 		return
 	}
 
+	// Fast path: block-line open tag already canonical in `f.src` and fitting within `line_width`.
+	// Emits 1 zero-copy Doc_Cmd with zero doc_group/doc_indent/fits() overhead.
+	if line_start && elem_span != sp.SPAN_NONE {
+		open_end := elem_span.end if self_closing else body_span.start
+		if open_end > elem_span.start && int(open_end) <= len(f.src) {
+			indent_cols := int(f.indent_level) * int(f.opts.indent_width)
+			avail := int(f.opts.line_width) - indent_cols
+			if avail > 0 {
+				raw_open := f.src[elem_span.start:open_end]
+				if _open_tag_is_canonical_slice(f, raw_open, tag_out, attrs, self_closing, avail) {
+					ir.doc_text(b, raw_open)
+					return
+				}
+			}
+		}
+	}
+
 	g := ir.doc_group_begin(b)
-	ir.doc_text(b, "<")
-	ir.doc_text(b, tag_out)
+	emit_open_tag_prefix(b, tag_out)
 
 	ind := ir.doc_indent_begin(b)
 	for item in attrs {
@@ -2231,7 +2626,94 @@ emit_open_tag_items :: proc(f: ^Formatter, tag_out: string, attrs: []svelte.Attr
 }
 
 @(private = "file")
+emit_open_tag_prefix :: #force_inline proc "contextless" (b: ^ir.Doc_Builder, tag_out: string) {
+	switch tag_out {
+	case "div":     ir.doc_text(b, "<div");     return
+	case "span":    ir.doc_text(b, "<span");    return
+	case "p":       ir.doc_text(b, "<p");       return
+	case "li":      ir.doc_text(b, "<li");      return
+	case "ul":      ir.doc_text(b, "<ul");      return
+	case "section": ir.doc_text(b, "<section"); return
+	case "strong":  ir.doc_text(b, "<strong");  return
+	case "a":       ir.doc_text(b, "<a");       return
+	case "button":  ir.doc_text(b, "<button");  return
+	case "input":   ir.doc_text(b, "<input");   return
+	case "main":    ir.doc_text(b, "<main");    return
+	case "h1":      ir.doc_text(b, "<h1");      return
+	case "h2":      ir.doc_text(b, "<h2");      return
+	case "h3":      ir.doc_text(b, "<h3");      return
+	case "article": ir.doc_text(b, "<article"); return
+	case "header":  ir.doc_text(b, "<header");  return
+	case "footer":  ir.doc_text(b, "<footer");  return
+	case "script":  ir.doc_text(b, "<script");  return
+	case "style":   ir.doc_text(b, "<style");   return
+	}
+	ir.doc_text(b, "<")
+	ir.doc_text(b, tag_out)
+}
+
+@(private = "file", require_results)
+common_open_tag_full :: #force_inline proc "contextless" (tag_out: string) -> string {
+	switch tag_out {
+	case "div":     return "<div>"
+	case "span":    return "<span>"
+	case "p":       return "<p>"
+	case "li":      return "<li>"
+	case "ul":      return "<ul>"
+	case "section": return "<section>"
+	case "strong":  return "<strong>"
+	case "main":    return "<main>"
+	case "h1":      return "<h1>"
+	case "h2":      return "<h2>"
+	case "h3":      return "<h3>"
+	case "script":  return "<script>"
+	case "style":   return "<style>"
+	}
+	return ""
+}
+
+@(private = "file")
+emit_close_tag_prefix :: #force_inline proc "contextless" (b: ^ir.Doc_Builder, tag_out: string) {
+	switch tag_out {
+	case "div":     ir.doc_text(b, "</div");     return
+	case "span":    ir.doc_text(b, "</span");    return
+	case "p":       ir.doc_text(b, "</p");       return
+	case "li":      ir.doc_text(b, "</li");      return
+	case "ul":      ir.doc_text(b, "</ul");      return
+	case "section": ir.doc_text(b, "</section"); return
+	case "strong":  ir.doc_text(b, "</strong");  return
+	case "a":       ir.doc_text(b, "</a");       return
+	case "button":  ir.doc_text(b, "</button");  return
+	case "h1":      ir.doc_text(b, "</h1");      return
+	case "h2":      ir.doc_text(b, "</h2");      return
+	case "h3":      ir.doc_text(b, "</h3");      return
+	}
+	ir.doc_text(b, "</")
+	ir.doc_text(b, tag_out)
+}
+
+@(private = "file")
 emit_close_tag :: #force_inline proc "contextless" (b: ^ir.Doc_Builder, tag_out: string) {
+	switch tag_out {
+	case "div":     ir.doc_text(b, "</div>");     return
+	case "span":    ir.doc_text(b, "</span>");    return
+	case "p":       ir.doc_text(b, "</p>");       return
+	case "li":      ir.doc_text(b, "</li>");      return
+	case "ul":      ir.doc_text(b, "</ul>");      return
+	case "section": ir.doc_text(b, "</section>"); return
+	case "strong":  ir.doc_text(b, "</strong>");  return
+	case "a":       ir.doc_text(b, "</a>");       return
+	case "button":  ir.doc_text(b, "</button>");  return
+	case "main":    ir.doc_text(b, "</main>");    return
+	case "h1":      ir.doc_text(b, "</h1>");      return
+	case "h2":      ir.doc_text(b, "</h2>");      return
+	case "h3":      ir.doc_text(b, "</h3>");      return
+	case "article": ir.doc_text(b, "</article>"); return
+	case "header":  ir.doc_text(b, "</header>");  return
+	case "footer":  ir.doc_text(b, "</footer>");  return
+	case "script":  ir.doc_text(b, "</script>");  return
+	case "style":   ir.doc_text(b, "</style>");   return
+	}
 	ir.doc_text(b, "</")
 	ir.doc_text(b, tag_out)
 	ir.doc_text(b, ">")
@@ -2271,27 +2753,107 @@ emit_attr_item :: proc(f: ^Formatter, item: svelte.Attr_Item) {
 emit_attribute :: proc(f: ^Formatter, attr: ^svelte.Attribute) {
 	b := f.b
 	if attr.is_shorthand {
+		raw := span_slice(f.src, attr.span)
+		if len(raw) == len(attr.name) + 2 && raw[0] == '{' && raw[len(raw) - 1] == '}' &&
+		   raw_data(attr.name) == raw_data(raw[1:]) {
+			ir.doc_text(b, raw)
+			return
+		}
 		ir.doc_text(b, "{")
 		ir.doc_text(b, attr.name)
 		ir.doc_text(b, "}")
 		return
 	}
 
-	ir.doc_text(b, attr.name)
 	if !attr.has_value {
+		ir.doc_text(b, attr.name)
 		return
 	}
 
-	ir.doc_text(b, "=")
+	// Fast path 1: single static text value (`class="panel"`, `data-panel="0"`).
+	// Zero arena allocations; emits 1 zero-copy Doc_Cmd when already canonical `name="val"`.
+	if len(attr.parts) == 1 {
+		if t, is_t := attr.parts[0].(^svelte.Text); is_t && t != nil {
+			val := t.raw
+			has_dbl := false
+			has_sgl := false
+			has_nl := false
+			#no_bounds_check for i in 0 ..< len(val) {
+				c := val[i]
+				if c == '"' {
+					has_dbl = true
+				} else if c == '\'' {
+					has_sgl = true
+				} else if c == '\n' || c == '\r' {
+					has_nl = true
+				}
+			}
 
-	// Unquoted single expression: `attr={expr}`
-	if attr.quote == .None && len(attr.parts) == 1 {
-		if et, is_et := attr.parts[0].(^svelte.Expression_Tag); is_et && et != nil {
-			emit_expression_tag(f, et)
+			if !has_dbl && !has_nl && attr.quote == .Double {
+				raw := span_slice(f.src, attr.span)
+				nlen := len(attr.name)
+				if len(raw) == nlen + len(val) + 3 &&
+				   raw_data(attr.name) == raw_data(raw) &&
+				   raw[nlen] == '=' && raw[nlen + 1] == '"' && raw[len(raw) - 1] == '"' &&
+				   (len(val) == 0 || raw_data(val) == raw_data(raw[nlen + 2:])) {
+					ir.doc_text(b, raw)
+					return
+				}
+			}
+
+			quote := "\""
+			quote_byte: u8 = '"'
+			if has_dbl && !has_sgl {
+				quote = "'"
+				quote_byte = '\''
+			} else if has_dbl && has_sgl && attr.quote == .Single {
+				quote = "'"
+				quote_byte = '\''
+			}
+
+			ir.doc_text(b, attr.name)
+			ir.doc_text(b, "=")
+			ir.doc_text(b, quote)
+			if len(val) > 0 {
+				if (quote_byte == '"' && has_dbl) || (quote_byte == '\'' && has_sgl) {
+					emit_attr_text_escaped(b, val, quote_byte)
+				} else if has_nl {
+					emit_verbatim_raw(b, val)
+				} else {
+					ir.doc_text(b, val)
+				}
+			}
+			ir.doc_text(b, quote)
 			return
+		}
+
+		// Fast path 2: unquoted single expression `attr={expr}`.
+		if attr.quote == .None {
+			if et, is_et := attr.parts[0].(^svelte.Expression_Tag); is_et && et != nil {
+				raw_inner := extract_brace_inner(f.src, et.header.span, "", et.expr_span)
+				formatted, from_hook := format_template_expr(f, raw_inner)
+				if !from_hook && len(formatted) > 0 && formatted[0] != '/' &&
+				   !contains_newline(formatted) && !contains_double_slash(formatted) {
+					raw := span_slice(f.src, attr.span)
+					nlen := len(attr.name)
+					if len(raw) == nlen + len(formatted) + 3 &&
+					   raw_data(attr.name) == raw_data(raw) &&
+					   raw[nlen] == '=' && raw[nlen + 1] == '{' && raw[len(raw) - 1] == '}' &&
+					   raw_data(formatted) == raw_data(raw[nlen + 2:]) {
+						ir.doc_text(b, raw)
+						return
+					}
+				}
+				ir.doc_text(b, attr.name)
+				ir.doc_text(b, "=")
+				emit_preformatted_expr_tag(b, formatted, from_hook)
+				return
+			}
 		}
 	}
 
+	ir.doc_text(b, attr.name)
+	ir.doc_text(b, "=")
 	emit_quoted_attr_parts(f, attr.parts, attr.quote)
 }
 
@@ -2498,8 +3060,11 @@ format_template_expr :: proc(f: ^Formatter, raw: string) -> (out: string, from_h
 	if len(trimmed) == 0 || f.embedded.proc_ == nil {
 		return trimmed, false
 	}
-	// Fast path: bare single identifier (`count`, `$props`, `foo_1`) needs no external round-trip.
-	if is_bare_js_ident(trimmed) {
+	// Fast path: already-canonical simple JS expressions (`count`, `node.id`, `a?.b`,
+	// `!active`, `42`, `visible.length > 0`) are guaranteed byte-for-byte identical under
+	// `fmt_js`, avoiding per-expression embedded parser & arena creation overhead.
+	sub_opts := sub_opts_for_indent(f)
+	if is_canonical_simple_js_expr(trimmed, int(sub_opts.line_width)) {
 		return trimmed, false
 	}
 
@@ -2509,7 +3074,6 @@ format_template_expr :: proc(f: ^Formatter, raw: string) -> (out: string, from_h
 	}
 
 	lang: ir.Embedded_Lang = .TS if f.is_ts else .JS
-	sub_opts := sub_opts_for_indent(f)
 	formatted, ok := f.embedded.proc_(f.embedded.user_data, lang, wrapped, sub_opts, f.scratch)
 	if !ok {
 		return trimmed, false
@@ -2879,64 +3443,81 @@ branch_is_tight_inline :: proc "contextless" (nodes: []svelte.Node) -> bool {
 	return has_non_ws
 }
 
+@(private = "file")
+Children_Layout :: enum u8 {
+	Ws_Only = 0,
+	Pure_Block,
+	Inline_Mixed,
+}
+
 @(private = "file", require_results)
-can_use_pure_block_children :: proc "contextless" (
+classify_children_layout :: proc "contextless" (
 	children: []svelte.Node,
 	parent_ns: svelte.Namespace,
 	mode: ir.Html_Whitespace_Mode,
-) -> bool {
+) -> Children_Layout {
 	_ = parent_ns
-	if mode == .Strict {
-		return false
-	}
-
 	has_non_ws := false
+	all_block := (mode != .Strict)
+
 	for child in children {
 		#partial switch n in child {
 		case ^svelte.Text:
 			if n != nil && !fhtml.is_all_html_ws(n.raw) {
-				return false
+				return .Inline_Mixed
 			}
 		case ^svelte.Element:
 			if n == nil {
 				continue
 			}
-			if !element_is_outer_block(n, mode) {
-				return false
-			}
 			has_non_ws = true
+			if all_block && !element_is_outer_block(n, mode) {
+				all_block = false
+			}
 		case ^svelte.Svelte_Element:
 			if n == nil {
 				continue
 			}
-			if !is_structural_svelte_element(n.element_kind) && mode != .Ignore {
-				return false
-			}
 			has_non_ws = true
+			if all_block && !is_structural_svelte_element(n.element_kind) && mode != .Ignore {
+				all_block = false
+			}
 		case ^svelte.Component, ^svelte.Slot_Element:
-			if mode != .Ignore {
-				return false
-			}
 			has_non_ws = true
+			if mode != .Ignore {
+				all_block = false
+			}
 		case ^svelte.Comment, ^svelte.Const_Tag, ^svelte.Let_Tag, ^svelte.Debug_Tag,
 		     ^svelte.Await_Block, ^svelte.Key_Block, ^svelte.Snippet_Block,
 		     ^svelte.Script_Block, ^svelte.Style_Block:
 			has_non_ws = true
 		case ^svelte.If_Block:
-			if n != nil && can_emit_inline_if_block(n) {
-				return false
+			if n == nil {
+				continue
 			}
 			has_non_ws = true
+			if all_block && can_emit_inline_if_block(n) {
+				all_block = false
+			}
 		case ^svelte.Each_Block:
-			if n != nil && can_emit_inline_each_block(n) {
-				return false
+			if n == nil {
+				continue
 			}
 			has_non_ws = true
+			if all_block && can_emit_inline_each_block(n) {
+				all_block = false
+			}
 		case ^svelte.Expression_Tag, ^svelte.Html_Tag, ^svelte.Render_Tag, ^svelte.Bogus:
-			return false
+			return .Inline_Mixed
+		}
+		if has_non_ws && !all_block {
+			return .Inline_Mixed
 		}
 	}
-	return has_non_ws
+	if !has_non_ws {
+		return .Ws_Only
+	}
+	return .Pure_Block if all_block else .Inline_Mixed
 }
 
 @(private = "file", require_results)
@@ -3104,22 +3685,166 @@ span_slice :: #force_inline proc "contextless" (src: string, s: sp.Span) -> stri
 }
 
 @(private = "file", require_results)
-is_bare_js_ident :: proc "contextless" (s: string) -> bool #no_bounds_check {
+_is_js_ident_start :: #force_inline proc "contextless" (c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+@(private = "file", require_results)
+_is_js_ident_part :: #force_inline proc "contextless" (c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+}
+
+// Consumes a simple canonical JS atom starting at `pos`:
+// - Bare identifier or static/optional member chain (`count`, `node.id`, `a?.b`, `this.#x`)
+// - Simple logical negation on ident/member (`!active`, `!node.disabled`)
+// - Plain unsigned decimal integer (`0`, `42`)
+@(private = "file", require_results)
+_scan_simple_js_atom :: proc "contextless" (s: string, pos: int) -> (end: int, ok: bool) #no_bounds_check {
+	n := len(s)
+	if pos >= n {
+		return pos, false
+	}
+	i := pos
+	c0 := s[i]
+
+	// Plain unsigned decimal integer (`0` or `[1-9][0-9]*`).
+	if c0 >= '0' && c0 <= '9' {
+		if c0 == '0' {
+			if i + 1 < n && s[i + 1] >= '0' && s[i + 1] <= '9' {
+				return pos, false
+			}
+			return i + 1, true
+		}
+		i += 1
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i += 1
+		}
+		return i, true
+	}
+
+	// Optional single unary `!` before ident/member chain.
+	if c0 == '!' {
+		i += 1
+		if i >= n || !_is_js_ident_start(s[i]) {
+			return pos, false
+		}
+	} else if !_is_js_ident_start(c0) {
+		return pos, false
+	}
+
+	// Leading identifier segment.
+	i += 1
+	for i < n && _is_js_ident_part(s[i]) {
+		i += 1
+	}
+
+	// Zero or more `.ident`, `?.ident`, or `.#ident` member accesses.
+	for i < n {
+		if s[i] == '.' {
+			i += 1
+			if i < n && s[i] == '#' {
+				i += 1
+			}
+			if i >= n || !_is_js_ident_start(s[i]) {
+				return pos, false
+			}
+			i += 1
+			for i < n && _is_js_ident_part(s[i]) {
+				i += 1
+			}
+		} else if s[i] == '?' && i + 1 < n && s[i + 1] == '.' {
+			i += 2
+			if i < n && s[i] == '#' {
+				i += 1
+			}
+			if i >= n || !_is_js_ident_start(s[i]) {
+				return pos, false
+			}
+			i += 1
+			for i < n && _is_js_ident_part(s[i]) {
+				i += 1
+			}
+		} else {
+			break
+		}
+	}
+	return i, true
+}
+
+// Consumes one canonical binary/comparison/logical symbol operator at `pos`.
+@(private = "file", require_results)
+_scan_simple_js_binop :: proc "contextless" (s: string, pos: int) -> (end: int, ok: bool) #no_bounds_check {
+	n := len(s)
+	if pos >= n {
+		return pos, false
+	}
+	c0 := s[pos]
+	c1 := s[pos + 1] if pos + 1 < n else u8(0)
+	c2 := s[pos + 2] if pos + 2 < n else u8(0)
+
+	switch c0 {
+	case '=':
+		if c1 == '=' {
+			if c2 == '=' {
+				return pos + 3, true
+			}
+			return pos + 2, true
+		}
+	case '!':
+		if c1 == '=' {
+			if c2 == '=' {
+				return pos + 3, true
+			}
+			return pos + 2, true
+		}
+	case '<', '>':
+		if c1 == '=' {
+			return pos + 2, true
+		}
+		return pos + 1, true
+	case '+', '-', '*', '/', '%':
+		return pos + 1, true
+	case '&':
+		if c1 == '&' {
+			return pos + 2, true
+		}
+	case '|':
+		if c1 == '|' {
+			return pos + 2, true
+		}
+	case '?':
+		if c1 == '?' {
+			return pos + 2, true
+		}
+	}
+	return pos, false
+}
+
+// Returns true iff `s` is guaranteed to format byte-for-byte identically under `fmt_js`.
+@(private = "file", require_results)
+is_canonical_simple_js_expr :: proc "contextless" (s: string, avail_line_width: int) -> bool #no_bounds_check {
 	n := len(s)
 	if n == 0 {
 		return false
 	}
-	c0 := s[0]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '$') {
+	end1, ok1 := _scan_simple_js_atom(s, 0)
+	if !ok1 {
 		return false
 	}
-	for i in 1 ..< n {
-		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$') {
-			return false
-		}
+	if end1 == n {
+		return true
 	}
-	return true
+
+	// Single canonical `<atom> <op> <atom>` fitting comfortably on one line (`(s);` <= avail).
+	if n + 4 > avail_line_width || s[end1] != ' ' {
+		return false
+	}
+	op_end, op_ok := _scan_simple_js_binop(s, end1 + 1)
+	if !op_ok || op_end >= n || s[op_end] != ' ' {
+		return false
+	}
+	end2, ok2 := _scan_simple_js_atom(s, op_end + 1)
+	return ok2 && end2 == n
 }
 
 // Extracts the full raw inner JS slice from a `{ ... }` tag span (optionally stripping a leading
@@ -3173,6 +3898,15 @@ strip_trailing_stmt_semi_arena :: proc "contextless" (a: ^arena.Arena, s: string
 	if s[n - 1] == ';' {
 		return s[:n - 1]
 	}
+	if !contains_byte(s, ';') {
+		return s
+	}
+	return _strip_trailing_stmt_semi_slow(a, s)
+}
+
+@(private = "file", cold, require_results)
+_strip_trailing_stmt_semi_slow :: #force_no_inline proc "contextless" (a: ^arena.Arena, s: string) -> string #no_bounds_check {
+	n := len(s)
 
 	last_top_semi := -1
 	depth := 0
@@ -3310,10 +4044,29 @@ strip_trailing_stmt_semi_arena :: proc "contextless" (a: ^arena.Arena, s: string
 	return string(buf)
 }
 
+@(private = "file", require_results)
+contains_double_slash :: #force_inline proc "contextless" (s: string) -> bool #no_bounds_check {
+	n := len(s)
+	for i := 0; i + 1 < n; i += 1 {
+		if s[i] == '/' && s[i + 1] == '/' {
+			return true
+		}
+	}
+	return false
+}
+
 // Returns true iff `s` ends inside an unclosed JS `//` single-line comment (so a closing `}`
 // on the same line would be swallowed by the comment).
 @(private = "file", require_results)
-ends_with_js_line_comment :: proc "contextless" (s: string) -> bool #no_bounds_check {
+ends_with_js_line_comment :: #force_inline proc "contextless" (s: string) -> bool #no_bounds_check {
+	if !contains_double_slash(s) {
+		return false
+	}
+	return _ends_with_js_line_comment_slow(s)
+}
+
+@(private = "file", cold, require_results)
+_ends_with_js_line_comment_slow :: #force_no_inline proc "contextless" (s: string) -> bool #no_bounds_check {
 	n := len(s)
 	quote: u8 = 0
 	in_block_comment := false

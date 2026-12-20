@@ -1,6 +1,6 @@
 # Mimir Unified Benchmark Suite (`bench/suite/`)
 
-Cross-machine, interleaved A/B benchmark platform covering all 13 Mimir suites. Python 3 stdlib only; persistent caches live in `~/.cache/mimir-bench/`.
+Cross-machine, interleaved A/B benchmark platform covering all 14 Mimir suites. Python 3 stdlib only; persistent caches live in `~/.cache/mimir-bench/`.
 
 ## Quick Start
 
@@ -8,7 +8,7 @@ Cross-machine, interleaved A/B benchmark platform covering all 13 Mimir suites. 
 # 1. Verify toolchains, references, cache, and peer SSH
 make bench-doctor
 
-# 2. List all 13 suites and 51 cases
+# 2. List all 14 suites and 58 cases
 python3 bench/suite/runner.py list -v
 
 # 3. Run selected suite(s) locally
@@ -42,7 +42,7 @@ When the local working tree is dirty or HEAD differs from peer HEAD (or `--sync`
 
 | File | Role |
 | --- | --- |
-| `suites.py` | Declarative registry of all 13 suites, exact case names, competitors, trial counts, and fairness notes |
+| `suites.py` | Declarative registry of all 14 suites, exact case names, competitors, trial counts, and fairness notes |
 | `fixtures.py` | Deterministic corpus generator writing into `~/.cache/mimir-bench/fixtures/<sha256_prefix>/` with SHA-256 `manifest.json` |
 | `schema.py` | `DriverSample`, `TrialSummary`, `ComparisonRow`, `CombinedReport`, SSH JSON framing, and baseline diff gate |
 | `runner.py` | Lazy driver auto-builder, `os.wait4` cold-CLI & Peak RSS timer, interleaved A/B executor, parallel SSH orchestrator |
@@ -63,7 +63,7 @@ Invocations:
 - `tsgo`: `~/.cache/mimir-bench/bin/tsgo --project <tsconfig_path> --noEmit` (cold-CLI via `os.wait4`)
 - Node: `node bench/suite/competitors/node/run.mjs <suite> <case> <fixture_path> <rounds> [node_modules_dir]`
 
-## Suites (13)
+## Suites (14)
 
 | Suite | Competitor(s) | Mode | Cases |
 | --- | --- | --- | ---: |
@@ -80,6 +80,7 @@ Invocations:
 | `xml` | `roxmltree` | in-process | 4 |
 | `md` | `pulldown_cmark` | in-process | 4 |
 | `toml` | `toml` | in-process | 2 |
+| `fmt` | `biome`, `lightningcss`, `serde_json`, `toml` | in-process | 7 |
 
 ## Outputs & Gates
 

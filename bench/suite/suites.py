@@ -1,4 +1,4 @@
-"""Declarative registry of all 13 Mimir benchmark suites and their exact cases.
+"""Declarative registry of all 14 Mimir benchmark suites and their exact cases.
 
 Python 3 stdlib only. Shared by fixtures.py, runner.py, and test_runner.py.
 """
@@ -316,6 +316,30 @@ SUITES: tuple[SuiteSpec, ...] = (
         cases=(
             CaseSpec("parse_cargo_workspace_400k", "toml/cargo_workspace_400k.toml", ("toml",), rounds=15),
             CaseSpec("parse_nested_config_400k", "toml/nested_config_400k.toml", ("toml",), rounds=15),
+        ),
+    ),
+    SuiteSpec(
+        name="fmt",
+        description="Multi-language formatting vs Biome (JS/TS/JSX/TSX), lightningcss (CSS), serde_json (JSON), and toml (TOML)",
+        driver="rust",
+        mode="inproc",
+        trials=3,
+        warmup=0,
+        expected_diags=0,
+        verify_sink=False,
+        fairness_note=(
+            "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all. "
+            "JS/TS/JSX/TSX compare full Wadler-Lindig formatters (Mimir vs Biome); "
+            "lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors)."
+        ),
+        cases=(
+            CaseSpec("fmt_js_500k", "core/sample_500k.js", ("biome",), rounds=10, pass_competitor_arg=True),
+            CaseSpec("fmt_ts_500k", "core/sample_500k.ts", ("biome",), rounds=10, pass_competitor_arg=True),
+            CaseSpec("fmt_tsx_500k", "core/sample_500k.tsx", ("biome",), rounds=10, pass_competitor_arg=True),
+            CaseSpec("fmt_jsx_500k", "core/sample_500k.jsx", ("biome",), rounds=10, pass_competitor_arg=True),
+            CaseSpec("fmt_css_400k", "css/modern_400k.css", ("lightningcss",), rounds=10, pass_competitor_arg=True),
+            CaseSpec("fmt_json_400k", "json/api_objects_400k.json", ("serde_json",), rounds=15, pass_competitor_arg=True),
+            CaseSpec("fmt_toml_400k", "toml/cargo_workspace_400k.toml", ("toml",), rounds=15, pass_competitor_arg=True),
         ),
     ),
 )

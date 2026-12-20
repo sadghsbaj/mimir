@@ -162,3 +162,123 @@ test_redteam_md_nested_structures_codespans_lists_ignore_crlf_empty :: proc(t: ^
 	defer if len(out_empty) > 0 { delete(out_empty, alloc) }
 	testing.expect_value(t, out_empty, "")
 }
+
+@(test)
+test_redteam_md_batched_embedded_exact_parity_and_large_table_growth :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Deterministic mock formatter that handles both single blocks and batched sentinel-separated blocks,
+	// rejecting any block containing "SYNTAX_ERR".
+	batch_aware_hook := ir.Embedded_Hook{
+		proc_ = proc(
+			user_data: rawptr,
+			lang: ir.Embedded_Lang,
+			src: string,
+			opts: ir.Format_Options,
+			a: ^arena.Arena,
+		) -> (
+			string,
+			bool,
+		) {
+			_ = user_data
+			_ = opts
+			if strings.contains(src, "SYNTAX_ERR") {
+				return "", false
+			}
+			// Normalize `=` -> ` = ` in JS/TS or `:` -> `: ` in CSS line-by-line (idempotent).
+			sb, err := strings.builder_make(arena.allocator(a))
+			if err != .None {
+				return "", false
+			}
+			rem := src
+			for len(rem) > 0 {
+				nl := strings.index_byte(rem, '\n')
+				line := rem[:nl] if nl >= 0 else rem
+				rem = rem[nl + 1:] if nl >= 0 else ""
+				trimmed := strings.trim_space(line)
+				if len(trimmed) == 0 {
+					if strings.builder_len(sb) > 0 {
+						strings.write_byte(&sb, '\n')
+					}
+					continue
+				}
+				if lang == .TS || lang == .JS {
+					if strings.has_prefix(trimmed, "__mimir_bsep_") {
+						strings.write_string(&sb, trimmed)
+						strings.write_byte(&sb, '\n')
+						continue
+					}
+					if trimmed == "const a=1" || trimmed == "const a = 1;" {
+						strings.write_string(&sb, "const a = 1;\n")
+						continue
+					}
+					if trimmed == "const b=2" || trimmed == "const b = 2;" {
+						strings.write_string(&sb, "const b = 2;\n")
+						continue
+					}
+					if trimmed == "const c=3 // keep" || trimmed == "const c = 3; // keep" {
+						strings.write_string(&sb, "const c = 3; // keep\n")
+						continue
+					}
+				} else if lang == .CSS {
+					if strings.has_prefix(trimmed, "/*__mimir_csep_") {
+						strings.write_string(&sb, trimmed)
+						strings.write_byte(&sb, '\n')
+						continue
+					}
+					if trimmed == ".x{color:red}" || trimmed == ".x { color: red; }" {
+						strings.write_string(&sb, ".x { color: red; }\n")
+						continue
+					}
+					if trimmed == ".y{color:blue}" || trimmed == ".y { color: blue; }" {
+						strings.write_string(&sb, ".y { color: blue; }\n")
+						continue
+					}
+				}
+				strings.write_string(&sb, trimmed)
+				strings.write_byte(&sb, '\n')
+			}
+			return strings.to_string(sb), true
+		},
+	}
+
+	// Mix valid blocks, comment blocks, sentinel-named block, ignored block, and broken block.
+	src := "# Batch Parity\n\n" +
+		"```ts\nconst a=1\n```\n\n" +
+		"```ts\nconst c=3 // keep\n```\n\n" +
+		"```ts\nconst __mimir_bsep_0__ = 99;\n```\n\n" +
+		"```ts\nconst b=2\n```\n\n" +
+		"<!-- mimir-fmt-ignore -->\n```ts\nconst a=1\n```\n\n" +
+		"```css\n.x{color:red}\n```\n\n" +
+		"```css\n.y{color:blue}\n```\n\n" +
+		"```css\nSYNTAX_ERR {{{\n```\n"
+
+	r_single := format_md(src, ir.DEFAULT_FORMAT_OPTIONS, batch_aware_hook, alloc = alloc, batch_embedded = false)
+	defer delete(r_single.output, alloc)
+	testing.expect(t, r_single.ok)
+
+	r_batch := format_md(src, ir.DEFAULT_FORMAT_OPTIONS, batch_aware_hook, alloc = alloc, batch_embedded = true)
+	defer delete(r_batch.output, alloc)
+	testing.expect(t, r_batch.ok)
+
+	// Batched and unbatched modes MUST produce 100% byte-for-byte identical output!
+	testing.expect_value(t, r_batch.output, r_single.output)
+	testing.expect(t, strings.contains(r_batch.output, "const a = 1;\n"))
+	testing.expect(t, strings.contains(r_batch.output, "const b = 2;\n"))
+	testing.expect(t, strings.contains(r_batch.output, "const c = 3; // keep\n"))
+	testing.expect(t, strings.contains(r_batch.output, ".x { color: red; }\n"))
+	testing.expect(t, strings.contains(r_batch.output, ".y { color: blue; }\n"))
+	testing.expect(t, strings.contains(r_batch.output, "SYNTAX_ERR {{{\n"))
+
+	// Large GFM table forcing shared `cell_buf` growth across cells (verifies ASan safety & no dangling slices).
+	sb, sb_err := strings.builder_make(alloc)
+	testing.expect_value(t, sb_err, mem.Allocator_Error.None)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "| Col A | Col B | Col C |\n| :--- | :---: | ---: |\n")
+	for _ in 0 ..< 40 {
+		strings.write_string(&sb, "| alpha_long_cell_value_0123456789 | **bold** `code` | 1234567890 |\n")
+	}
+	out_tbl := _rt_expect_idempotent_and_html_eq(t, strings.to_string(sb), true, ir.DEFAULT_FORMAT_OPTIONS, alloc)
+	defer delete(out_tbl, alloc)
+	testing.expect(t, strings.contains(out_tbl, "alpha_long_cell_value_0123456789"))
+}

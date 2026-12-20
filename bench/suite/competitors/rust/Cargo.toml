@@ -11,6 +11,12 @@ oxc_parser = "0.163"
 oxc_semantic = { version = "0.163", features = ["cfg"] }
 oxc_span = "0.163"
 
+# Formatters (JS / TS / JSX / TSX — Biome Wadler-Lindig formatter)
+biome_formatter = "0.7.3"
+biome_js_formatter = "0.7.3"
+biome_js_parser = "0.7.3"
+biome_languages = "0.7.3"
+
 # CSS
 cssparser = "0.37"
 lightningcss = { version = "1.0.0-alpha.72", default-features = false }

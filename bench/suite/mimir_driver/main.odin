@@ -30,6 +30,8 @@ main :: proc() {
 		res = run_suite_web(suite, case_name, fixture_path, rounds, alloc)
 	case "json", "yaml", "xml", "md", "toml":
 		res = run_suite_data(suite, case_name, fixture_path, rounds, alloc)
+	case "fmt":
+		res = run_suite_fmt(case_name, fixture_path, rounds, alloc)
 	case:
 		fail("unknown suite %q", suite)
 	}

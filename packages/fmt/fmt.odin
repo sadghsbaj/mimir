@@ -18,6 +18,7 @@ import fmt_toml "mimir_fmt:toml"
 import fmt_xml "mimir_fmt:xml"
 import fmt_yaml "mimir_fmt:yaml"
 import config "../config"
+import json "../json"
 import workspace "../workspace"
 
 // Maximum recursion depth for embedded cross-language formatting (e.g. MD -> HTML -> JS).
@@ -48,8 +49,11 @@ _FORMATTABLE_KINDS :: bit_set[workspace.File_Kind; u32]{
 
 @(private = "file")
 _Embedded_Ctx :: struct {
-	depth: int,
-	alloc: mem.Allocator,
+	root:        ^_Embedded_Ctx,
+	depth:       int,
+	alloc:       mem.Allocator,
+	scratch:     arena.Arena,
+	has_scratch: bool,
 }
 
 // Returns true iff `kind` is one of the 19 supported formatter dialects.
@@ -149,6 +153,10 @@ format_source :: proc(
 		depth = 0,
 		alloc = alloc,
 	}
+	emb_ctx.root = &emb_ctx
+	defer if emb_ctx.has_scratch {
+		arena.destroy(&emb_ctx.scratch)
+	}
 	hook := ir.Embedded_Hook{
 		proc_     = _embedded_dispatch,
 		user_data = &emb_ctx,
@@ -221,7 +229,16 @@ _format_source_internal :: proc(
 		return fmt_xml.format_xml(src, norm_opts, out_arena, diags, source_id, alloc)
 
 	case .MD:
-		return fmt_md.format_md(src, norm_opts, hook, out_arena, diags, source_id, alloc)
+		return fmt_md.format_md(
+			src,
+			norm_opts,
+			hook,
+			out_arena,
+			diags,
+			source_id,
+			alloc,
+			batch_embedded = (hook.proc_ == _embedded_dispatch),
+		)
 
 	case .Unknown:
 		_emit_unsupported_dialect(diags, source_id)
@@ -251,7 +268,17 @@ _embedded_dispatch :: proc(
 		return "", false
 	}
 
+	root_ctx := parent_ctx.root if parent_ctx.root != nil else parent_ctx
+
+	// Fast arena-reusing path for embedded strict JSON (eliminates per-block VM syscalls).
+	if lang == .JSON && len(src) <= 64 * 1024 {
+		if out, handled, json_ok := _try_format_embedded_json(root_ctx, src, opts, a); handled {
+			return out, json_ok
+		}
+	}
+
 	child_ctx := _Embedded_Ctx{
+		root  = root_ctx,
 		depth = parent_ctx.depth + 1,
 		alloc = parent_ctx.alloc,
 	}
@@ -461,4 +488,349 @@ _map_html_whitespace :: #force_inline proc "contextless" (m: config.Fmt_Html_Whi
 		return .Ignore
 	}
 	return .Css
+}
+
+// =============================================================================
+// Reusable-Arena Fast Path for Embedded Strict JSON
+// =============================================================================
+
+@(private = "file", require_results)
+_try_format_embedded_json :: proc(
+	root_ctx: ^_Embedded_Ctx,
+	src: string,
+	opts: ir.Format_Options,
+	out_arena: ^arena.Arena,
+) -> (
+	output: string,
+	handled: bool,
+	ok: bool,
+) {
+	if root_ctx == nil || out_arena == nil {
+		return "", false, false
+	}
+	if !root_ctx.has_scratch {
+		if init_err := arena.init(&root_ctx.scratch, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = 1 * mem.Megabyte,
+			commit_size  = 64 * mem.Kilobyte,
+		}); init_err != nil {
+			return "", false, false
+		}
+		root_ctx.has_scratch = true
+	} else {
+		arena.reset(&root_ctx.scratch)
+	}
+
+	sf, sf_err := source.from_string(sp.SOURCE_ID_NONE, "<json>", src, {})
+	if sf_err != nil {
+		return "", true, false
+	}
+
+	parse_opts := json.Parse_Options{
+		allow_comments        = false,
+		allow_trailing_commas = false,
+		retain_comments       = false,
+		max_depth             = json.MAX_ALLOWED_DEPTH,
+	}
+	parse_res := json.parse(&root_ctx.scratch, &sf, nil, parse_opts)
+	if parse_res.oom_hit {
+		return "", false, false
+	}
+	if parse_res.has_errors || parse_res.doc == nil || !parse_res.doc.has_root {
+		return "", true, false
+	}
+
+	norm_opts := ir.normalize_format_options(opts)
+
+	// Direct flat single-line fast path: avoids 9+ KiB Doc_Builder + ir.doc_print stack setup
+	// when the entire JSON value has no blank lines and fits within `norm_opts.line_width`.
+	if flat_bytes, flat_ok := _measure_flat_strict_json(src, &parse_res.doc.root, int(norm_opts.line_width)); flat_ok {
+		buf, b_err := arena.alloc_slice(out_arena, u8, flat_bytes + 1)
+		if b_err == nil {
+			pos := 0
+			_write_flat_strict_json(buf, &pos, src, &parse_res.doc.root)
+			buf[pos] = '\n'
+			pos += 1
+			return string(buf[:pos]), true, true
+		}
+		return "", false, false
+	}
+
+	b: ir.Doc_Builder
+	est_cap := max(ir.DOC_DEFAULT_CAP, u32(min(len(src) / 2 + 32, 65536)))
+	if !ir.doc_builder_init(&b, &root_ctx.scratch, est_cap) {
+		return "", false, false
+	}
+
+	_emit_strict_json_value(&b, src, &parse_res.doc.root)
+	if b.oom_hit {
+		return "", false, false
+	}
+
+	out, print_ok := ir.doc_print(&b, norm_opts, out_arena, arena.allocator(&root_ctx.scratch))
+	if !print_ok {
+		return "", false, false
+	}
+	return out, true, true
+}
+
+// Measures byte length and column width of `v` printed flat on one line; returns `ok = false`
+// if any blank line exists between elements/members or if total display columns exceed `max_cols`.
+@(private = "file", require_results)
+_measure_flat_strict_json :: proc "contextless" (
+	src: string,
+	v: ^json.Value,
+	max_cols: int,
+) -> (
+	bytes: int,
+	ok: bool,
+) {
+	b, cols, fits := _measure_flat_json_rec(src, v, max_cols)
+	if !fits || cols > max_cols {
+		return 0, false
+	}
+	return b, true
+}
+
+@(private = "file", require_results)
+_measure_flat_json_rec :: proc "contextless" (
+	src: string,
+	v: ^json.Value,
+	rem_cols: int,
+) -> (
+	bytes: int,
+	cols: int,
+	ok: bool,
+) {
+	if rem_cols < 0 {
+		return 0, 0, false
+	}
+	switch v.kind {
+	case .Null, .Bool, .Int, .Float:
+		raw := _json_span_slice(src, v.span)
+		n := len(raw)
+		if n > rem_cols {
+			return 0, 0, false
+		}
+		return n, n, true
+	case .String:
+		raw := _json_span_slice(src, v.span)
+		w := int(ir.doc_width_utf8(raw))
+		if w > rem_cols {
+			return 0, 0, false
+		}
+		return len(raw), w, true
+	case .Array:
+		elems, _ := json.value_array(v)
+		count := len(elems)
+		if count == 0 {
+			return 2, 2, 2 <= rem_cols
+		}
+		tb := 2
+		tc := 2
+		if tc > rem_cols {
+			return 0, 0, false
+		}
+		for i in 0 ..< count {
+			if i > 0 {
+				if ir.has_blank_line_between(src, elems[i - 1].span.end, elems[i].span.start) {
+					return 0, 0, false
+				}
+				tb += 2
+				tc += 2
+				if tc > rem_cols {
+					return 0, 0, false
+				}
+			}
+			eb, ec, eok := _measure_flat_json_rec(src, &elems[i], rem_cols - tc)
+			if !eok {
+				return 0, 0, false
+			}
+			tb += eb
+			tc += ec
+		}
+		return tb, tc, tc <= rem_cols
+	case .Object:
+		obj, o_ok := json.value_object(v)
+		if !o_ok || obj == nil || len(obj.members) == 0 {
+			return 2, 2, 2 <= rem_cols
+		}
+		members := obj.members
+		count := len(members)
+		tb := 4 // "{ " + " }"
+		tc := 4
+		if tc > rem_cols {
+			return 0, 0, false
+		}
+		for i in 0 ..< count {
+			m := &members[i]
+			if i > 0 {
+				if ir.has_blank_line_between(src, members[i - 1].span.end, m.key_span.start) {
+					return 0, 0, false
+				}
+				tb += 2
+				tc += 2
+				if tc > rem_cols {
+					return 0, 0, false
+				}
+			}
+			kraw := _json_span_slice(src, m.key_span)
+			kw := int(ir.doc_width_utf8(kraw))
+			tb += len(kraw) + 2 // key + ": "
+			tc += kw + 2
+			if tc > rem_cols {
+				return 0, 0, false
+			}
+			vb, vc, vok := _measure_flat_json_rec(src, &m.value, rem_cols - tc)
+			if !vok {
+				return 0, 0, false
+			}
+			tb += vb
+			tc += vc
+		}
+		return tb, tc, tc <= rem_cols
+	}
+	return 0, 0, false
+}
+
+@(private = "file")
+_write_flat_strict_json :: proc "contextless" (
+	buf: []u8,
+	pos: ^int,
+	src: string,
+	v: ^json.Value,
+) #no_bounds_check {
+	switch v.kind {
+	case .Null, .Bool, .Int, .Float, .String:
+		raw := _json_span_slice(src, v.span)
+		copy(buf[pos^:], raw)
+		pos^ += len(raw)
+	case .Array:
+		elems, _ := json.value_array(v)
+		count := len(elems)
+		if count == 0 {
+			buf[pos^] = '['
+			buf[pos^ + 1] = ']'
+			pos^ += 2
+			return
+		}
+		buf[pos^] = '['
+		pos^ += 1
+		for i in 0 ..< count {
+			if i > 0 {
+				buf[pos^] = ','
+				buf[pos^ + 1] = ' '
+				pos^ += 2
+			}
+			_write_flat_strict_json(buf, pos, src, &elems[i])
+		}
+		buf[pos^] = ']'
+		pos^ += 1
+	case .Object:
+		obj, ok := json.value_object(v)
+		if !ok || obj == nil || len(obj.members) == 0 {
+			buf[pos^] = '{'
+			buf[pos^ + 1] = '}'
+			pos^ += 2
+			return
+		}
+		members := obj.members
+		count := len(members)
+		buf[pos^] = '{'
+		buf[pos^ + 1] = ' '
+		pos^ += 2
+		for i in 0 ..< count {
+			if i > 0 {
+				buf[pos^] = ','
+				buf[pos^ + 1] = ' '
+				pos^ += 2
+			}
+			m := &members[i]
+			kraw := _json_span_slice(src, m.key_span)
+			copy(buf[pos^:], kraw)
+			pos^ += len(kraw)
+			buf[pos^] = ':'
+			buf[pos^ + 1] = ' '
+			pos^ += 2
+			_write_flat_strict_json(buf, pos, src, &m.value)
+		}
+		buf[pos^] = ' '
+		buf[pos^ + 1] = '}'
+		pos^ += 2
+	}
+}
+
+@(private = "file")
+_emit_strict_json_value :: proc "contextless" (b: ^ir.Doc_Builder, src: string, v: ^json.Value) {
+	if b.oom_hit {
+		return
+	}
+	switch v.kind {
+	case .Null, .Bool, .Int, .Float, .String:
+		ir.doc_text(b, _json_span_slice(src, v.span))
+	case .Array:
+		elems, _ := json.value_array(v)
+		count := len(elems)
+		if count == 0 {
+			ir.doc_text(b, "[]")
+			return
+		}
+		g := ir.doc_group_begin(b)
+		ir.doc_text(b, "[")
+		ind := ir.doc_indent_begin(b)
+		ir.doc_softline(b)
+		for i in 0 ..< count {
+			_emit_strict_json_value(b, src, &elems[i])
+			if i + 1 < count {
+				ir.doc_text(b, ",")
+				if ir.has_blank_line_between(src, elems[i].span.end, elems[i + 1].span.start) {
+					ir.doc_empty_line(b)
+				} else {
+					ir.doc_line(b)
+				}
+			}
+		}
+		ir.doc_indent_end(b, ind)
+		ir.doc_softline(b)
+		ir.doc_text(b, "]")
+		ir.doc_group_end(b, g)
+	case .Object:
+		obj, ok := json.value_object(v)
+		if !ok || obj == nil || len(obj.members) == 0 {
+			ir.doc_text(b, "{}")
+			return
+		}
+		members := obj.members
+		count := len(members)
+		g := ir.doc_group_begin(b)
+		ir.doc_text(b, "{")
+		ind := ir.doc_indent_begin(b)
+		ir.doc_line(b)
+		for i in 0 ..< count {
+			m := &members[i]
+			ir.doc_text(b, _json_span_slice(src, m.key_span))
+			ir.doc_text(b, ": ")
+			_emit_strict_json_value(b, src, &m.value)
+			if i + 1 < count {
+				ir.doc_text(b, ",")
+				if ir.has_blank_line_between(src, m.span.end, members[i + 1].key_span.start) {
+					ir.doc_empty_line(b)
+				} else {
+					ir.doc_line(b)
+				}
+			}
+		}
+		ir.doc_indent_end(b, ind)
+		ir.doc_line(b)
+		ir.doc_text(b, "}")
+		ir.doc_group_end(b, g)
+	}
+}
+
+@(private = "file", require_results)
+_json_span_slice :: #force_inline proc "contextless" (src: string, s: sp.Span) -> string {
+	if s.start > s.end || int(s.end) > len(src) {
+		return ""
+	}
+	return src[s.start:s.end]
 }

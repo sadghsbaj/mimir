@@ -595,3 +595,94 @@ test_deep_nesting_200 :: proc(t: ^testing.T) {
 	deep_obj := strings.to_string(sb_obj)
 	_verify_roundtrip_and_idempotency(t, deep_obj, ir.DEFAULT_FORMAT_OPTIONS, false, "deep_obj_200")
 }
+
+@(test)
+test_direct_path_byte_for_byte_equivalence_with_doc_ir :: proc(t: ^testing.T) {
+	fixtures := [?]struct {
+		name: string,
+		src:  string,
+	}{
+		{"empty_obj", "{}"},
+		{"empty_arr", "[]"},
+		{"prim_null", "null"},
+		{"prim_str", `"café 🚀 日本語"`},
+		{"short_obj", `{"a":1,"b":2}`},
+		{"short_arr", `[1,2,3]`},
+		{"nested_empty", `[[],{},[{}],{"a":[],"b":{}}]`},
+		{"trailing_comma_boundary_arr", `{"a":[1,2,3,4,5,6,7,8,9,10,11],"b":[1,2,3,4,5,6,7,8,9,10,11]}`},
+		{"trailing_comma_boundary_obj", `{"first":{"x":12345,"y":67890,"z":"abcdef"},"last":{"x":12345,"y":67890,"z":"abcdef"}}`},
+		{"blank_lines_nested", "{\n  \"a\": 1,\n\n  \"b\": [\n    1,\n\n    2\n  ],\n  \"c\": {\"k\": [1, 2]}\n}\n"},
+		{"blank_lines_forces_outer_break", "{\"outer\": [{\"x\": 1,\n\n\"y\": 2}]}"},
+		{"utf8_width_boundary", "{\"αβγδεζηθικ\":\"🚀🎉🔥✨💡\",\"list\":[\"café\",\"über\",\"naïve\",\"日本語\"]}"} ,
+		{
+			"package_json",
+			`{"name":"@mimir/core","private":true,"scripts":{"build":"make build","test":"make test","verify":"make verify"},"keywords":["odin","compiler","formatter","linter","fast"],"dependencies":{}}`,
+		},
+		{
+			"api_record",
+			`{"apiVersion":"2026-12-01","status":"ok","items":[{"id":0,"name":"service-0","region":"eu-central-1","active":true,"score":98.75,"tags":["edge","tier-1","svc-0"],"limits":{"cpu":4,"memoryMb":2048,"retries":3}}],"meta":{"generator":"mimir-fmt-bench"}}`,
+		},
+	}
+
+	widths := [4]u16{40, 41, 42, 100}
+	styles := [2]ir.Indent_Style{.Space, .Tab}
+	indents := [2]u8{2, 4}
+
+	a := _make_arena(t)
+	defer arena.destroy(&a)
+	out_direct_arena := _make_arena(t)
+	defer arena.destroy(&out_direct_arena)
+	out_ir_arena := _make_arena(t)
+	defer arena.destroy(&out_ir_arena)
+
+	for fx in fixtures {
+		for w in widths {
+			for st in styles {
+				for iw in indents {
+					arena.reset(&a)
+					arena.reset(&out_direct_arena)
+					arena.reset(&out_ir_arena)
+
+					opts := ir.normalize_format_options(ir.Format_Options{
+						line_width   = w,
+						indent_width = iw,
+						indent_style = st,
+					})
+					pr := json.parse_string(&a, fx.src, nil, json.Parse_Options{max_depth = json.MAX_ALLOWED_DEPTH})
+					testing.expectf(t, !pr.has_errors && pr.doc != nil, "[%s] parse should succeed", fx.name)
+
+					direct_out, direct_ok := _format_pure_json_direct(
+						fx.src,
+						&pr.doc.root,
+						opts,
+						&out_direct_arena,
+						context.allocator,
+					)
+					ir_res := _format_via_doc_ir(
+						fx.src,
+						pr.doc,
+						opts,
+						false,
+						&a,
+						&out_ir_arena,
+						nil,
+						sp.SOURCE_ID_FIRST,
+						context.allocator,
+					)
+					testing.expectf(t, direct_ok && ir_res.ok, "[%s] both paths must succeed", fx.name)
+					testing.expectf(
+						t,
+						direct_out == ir_res.output,
+						"[%s w=%d st=%v iw=%d] direct path differs from Doc-IR!\n--- direct ---\n%s\n--- doc-ir ---\n%s",
+						fx.name,
+						w,
+						st,
+						iw,
+						direct_out,
+						ir_res.output,
+					)
+				}
+			}
+		}
+	}
+}

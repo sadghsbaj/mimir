@@ -77,8 +77,32 @@ count_newlines_between :: proc "contextless" (src: string, start_off: u32, end_o
 
 // Returns true when there is at least one blank line (>= 2 newlines) in `src[start_off:end_off]`.
 @(require_results)
-has_blank_line_between :: #force_inline proc "contextless" (src: string, start_off: u32, end_off: u32) -> bool {
-	return count_newlines_between(src, start_off, end_off) >= 2
+has_blank_line_between :: #force_inline proc "contextless" (src: string, start_off: u32, end_off: u32) -> bool #no_bounds_check {
+	n := u32(len(src))
+	s := min(start_off, n)
+	e := min(end_off, n)
+	if e < s + 2 {
+		return false
+	}
+	ptr := raw_data(src)
+	count: u32 = 0
+	for i := s; i < e; i += 1 {
+		c := ptr[i]
+		if c == '\n' {
+			count += 1
+			if count >= 2 {
+				return true
+			}
+		} else if c == '\r' {
+			if i + 1 >= e || ptr[i + 1] != '\n' {
+				count += 1
+				if count >= 2 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // Trims trailing ASCII horizontal whitespace (' ', '\t') and '\r' from a single line zero-copy.
