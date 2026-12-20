@@ -29,7 +29,7 @@ import suites  # noqa: E402
 
 
 class TestSuitesRegistry(unittest.TestCase):
-    def test_all_13_suites_present_with_exact_names(self) -> None:
+    def test_all_14_suites_present_with_exact_names(self) -> None:
         expected = (
             "core",
             "check",
@@ -44,9 +44,10 @@ class TestSuitesRegistry(unittest.TestCase):
             "xml",
             "md",
             "toml",
+            "fmt",
         )
         self.assertEqual(suites.SUITE_NAMES, expected)
-        self.assertEqual(len(suites.SUITES), 13)
+        self.assertEqual(len(suites.SUITES), 14)
 
     def test_exact_case_names_and_multi_competitor_contracts(self) -> None:
         core_cases = [c.name for c in suites.SUITE_BY_NAME["core"].cases]
@@ -75,8 +76,22 @@ class TestSuitesRegistry(unittest.TestCase):
         self.assertTrue(suites.SUITE_BY_NAME["core"].verify_sink)
         self.assertEqual(suites.SUITE_BY_NAME["core"].cases[-1].extra_kind, "physical_cores")
 
+        fmt_cases = [c.name for c in suites.SUITE_BY_NAME["fmt"].cases]
+        self.assertEqual(
+            fmt_cases,
+            [
+                "fmt_js_500k",
+                "fmt_ts_500k",
+                "fmt_tsx_500k",
+                "fmt_jsx_500k",
+                "fmt_css_400k",
+                "fmt_json_400k",
+                "fmt_toml_400k",
+            ],
+        )
+
         # Multi-competitor Rust suites must pass competitor name as arg 5.
-        for suite_name in ("css", "json", "yaml"):
+        for suite_name in ("css", "json", "yaml", "fmt"):
             for case in suites.SUITE_BY_NAME[suite_name].cases:
                 self.assertTrue(
                     case.pass_competitor_arg,
@@ -101,7 +116,7 @@ class TestSuitesRegistry(unittest.TestCase):
                 )
 
     def test_resolve_suites_and_filter_cases(self) -> None:
-        self.assertEqual(len(suites.resolve_suites("all")), 13)
+        self.assertEqual(len(suites.resolve_suites("all")), 14)
         subset = suites.resolve_suites("core,json,core")
         self.assertEqual([s.name for s in subset], ["core", "json"])
         with self.assertRaises(ValueError):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified, fair, bidirectional cross-machine benchmark runner for Mimir.
 
-Orchestrates all 13 benchmark suites across local and optional SSH peer hosts,
+Orchestrates all 14 benchmark suites across local and optional SSH peer hosts,
 lazily builds drivers into ~/.cache/mimir-bench/, runs interleaved A/B trials
 (in-process and cold-CLI via os.wait4), writes JSON + Markdown reports, and
 enforces baseline speed/RSS regression gates.
@@ -582,6 +582,7 @@ class DriverManager:
                 f"-collection:mimir={self.repo_root / 'packages' / 'core'}",
                 f"-collection:mimir_css={self.repo_root / 'packages' / 'css'}",
                 f"-collection:mimir_check={self.repo_root / 'packages' / 'check'}",
+                f"-collection:mimir_fmt={self.repo_root / 'packages' / 'fmt'}",
                 "-o:speed",
                 f"-out:{out_bin}",
             ]

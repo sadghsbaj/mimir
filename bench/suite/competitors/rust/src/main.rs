@@ -1,5 +1,6 @@
 mod core;
 mod data;
+mod fmt;
 mod metrics;
 mod web;
 
@@ -9,7 +10,7 @@ use std::process::ExitCode;
 
 fn usage() -> &'static str {
     "Usage: rust-competitor-driver <suite> <case> <fixture_path> <rounds> [competitor_or_workers]\n\
-     Suites: core, css, html, json, yaml, xml, md, toml"
+     Suites: core, css, html, json, yaml, xml, md, toml, fmt"
 }
 
 fn dispatch() -> Result<metrics::BenchResult, String> {
@@ -38,6 +39,7 @@ fn dispatch() -> Result<metrics::BenchResult, String> {
         "json" => data::run_json(case, fixture_path, rounds, extra),
         "yaml" => data::run_yaml(case, fixture_path, rounds, extra),
         "toml" => data::run_toml(case, fixture_path, rounds, extra),
+        "fmt" => fmt::run_fmt(case, fixture_path, rounds, extra),
         other => Err(format!("unknown suite '{other}'\n{}", usage())),
     }
 }

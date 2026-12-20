@@ -51,7 +51,7 @@ refs: ## Fetch/inspect pinned reference repos (REFS=check|all|--list|--status)
 bench-tsgo: ## Run cold-CLI Mimir vs tsgo benchmark (BENCH_ARGS="--files 100,500 --runs 5")
 	@./scripts/bench-vs-tsgo.sh $(BENCH_ARGS)
 
-bench-all: ## Run full unified 13-suite benchmark across configured hosts (HOSTS=both|local|peer)
+bench-all: ## Run full unified 14-suite benchmark across configured hosts (HOSTS=both|local|peer)
 	@python3 bench/suite/runner.py run --hosts $(HOSTS) $(BENCH_ARGS)
 
 bench-suite: ## Run selected benchmark suite(s) (SUITE=core,json HOSTS=both|local|peer)
