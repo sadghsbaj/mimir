@@ -29,6 +29,7 @@ format_yaml :: proc(
 	diags: ^diag.Diag_Bag = nil,
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		return ir.Format_Result{ok = false}
@@ -36,33 +37,46 @@ format_yaml :: proc(
 
 	eff_source_id := source_id if source_id != sp.SOURCE_ID_NONE else sp.SOURCE_ID_FIRST
 
-	work_arena: arena.Arena
-	if a_err := arena.init(&work_arena, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = max(uint(len(src)) * 8, WORK_ARENA_RESERVE),
-		commit_size  = WORK_ARENA_COMMIT,
-	}); a_err != nil {
-		_push_fmt_diag(diags, eff_source_id, sp.SPAN_EMPTY, ir.DIAG_F_OOM, "fmt.yaml.oom", "failed to initialize formatter arena")
-		return ir.Format_Result{ok = false}
+	local_work: arena.Arena
+	active_work: ^arena.Arena
+	tmp: arena.Temp
+	use_ext_scratch := scratch_arena != nil &&
+		scratch_arena != out_arena &&
+		(diags == nil || diags.allocator.data != rawptr(scratch_arena)) &&
+		(out_arena != nil || alloc.data != rawptr(scratch_arena))
+	if use_ext_scratch {
+		active_work = scratch_arena
+		tmp = arena.temp_begin(active_work)
+	} else {
+		if a_err := arena.init(&local_work, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = max(uint(len(src)) * 8, WORK_ARENA_RESERVE),
+			commit_size  = WORK_ARENA_COMMIT,
+		}); a_err != nil {
+			_push_fmt_diag(diags, eff_source_id, sp.SPAN_EMPTY, ir.DIAG_F_OOM, "fmt.yaml.oom", "failed to initialize formatter arena")
+			return ir.Format_Result{ok = false}
+		}
+		active_work = &local_work
 	}
-	defer arena.destroy(&work_arena)
+	defer if use_ext_scratch {
+		arena.temp_end(tmp)
+	} else {
+		arena.destroy(&local_work)
+	}
 
-	scratch_alloc := alloc if alloc.procedure != nil else arena.allocator(&work_arena)
+	work_alloc := arena.allocator(active_work)
 
 	parse_bag: diag.Diag_Bag
 	use_parse_bag := diags != nil
 	if use_parse_bag {
-		if b_err := diag.bag_init(&parse_bag, {}, scratch_alloc); b_err != .None {
+		if b_err := diag.bag_init(&parse_bag, {}, work_alloc); b_err != .None {
 			_push_fmt_diag(diags, eff_source_id, sp.SPAN_EMPTY, ir.DIAG_F_OOM, "fmt.yaml.oom", "failed to initialize diagnostic bag")
 			return ir.Format_Result{ok = false}
 		}
 	}
-	defer if use_parse_bag {
-		diag.bag_destroy(&parse_bag)
-	}
 
 	parse_res := yaml.parse_embedded(
-		&work_arena,
+		active_work,
 		src,
 		eff_source_id,
 		0,
@@ -109,10 +123,10 @@ format_yaml :: proc(
 	f.stream = stream
 	f.comments = stream.comments
 	f.opts = eff_opts
-	f.work_arena = &work_arena
+	f.work_arena = active_work
 
 	init_cap := max(u32(len(src) / 2), ir.DOC_DEFAULT_CAP)
-	if !ir.doc_builder_init(&f.b, &work_arena, init_cap) {
+	if !ir.doc_builder_init(&f.b, active_work, init_cap) {
 		_push_fmt_diag(diags, eff_source_id, sp.SPAN_EMPTY, ir.DIAG_F_OOM, "fmt.yaml.oom", "failed to initialize Doc_Builder")
 		return ir.Format_Result{comments_in = comments_in, ok = false}
 	}
@@ -145,7 +159,7 @@ format_yaml :: proc(
 		}
 	}
 
-	output, print_ok := ir.doc_print(&f.b, eff_opts, out_arena, scratch_alloc)
+	output, print_ok := ir.doc_print(&f.b, eff_opts, out_arena, alloc, active_work)
 	if !print_ok {
 		_push_fmt_diag(diags, eff_source_id, sp.SPAN_EMPTY, ir.DIAG_F_OOM, "fmt.yaml.oom", "failed to print YAML Doc-IR")
 		return ir.Format_Result{
@@ -157,10 +171,10 @@ format_yaml :: proc(
 
 	// Preserve extra trailing newlines for a trailing `|+` / `>+` block scalar at EOF.
 	if f.keep_eof_newlines > 0 {
-		ext, ext_ok := _append_eof_newlines(output, f.keep_eof_newlines, out_arena, scratch_alloc)
+		ext, ext_ok := _append_eof_newlines(output, f.keep_eof_newlines, out_arena, alloc)
 		if !ext_ok {
 			if out_arena == nil && len(output) > 0 {
-				delete(output, scratch_alloc)
+				delete(output, alloc)
 			}
 			_push_fmt_diag(diags, eff_source_id, sp.SPAN_EMPTY, ir.DIAG_F_OOM, "fmt.yaml.oom", "failed to append EOF newlines for keep block scalar")
 			return ir.Format_Result{

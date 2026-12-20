@@ -29,6 +29,7 @@ format_json :: proc(
 	diags: ^diag.Diag_Bag = nil,
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		_emit_fmt_error(
@@ -44,25 +45,41 @@ format_json :: proc(
 
 	norm_opts := ir.normalize_format_options(opts)
 
-	est_reserve := max(uint(1 * mem.Megabyte), uint(len(src)) * 6)
-	est_commit := min(est_reserve, max(uint(64 * mem.Kilobyte), uint(len(src)) * 5))
-	scratch: arena.Arena
-	if init_err := arena.init(&scratch, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = est_reserve,
-		commit_size  = est_commit,
-	}); init_err != nil {
-		_emit_fmt_error(
-			diags,
-			source_id,
-			sp.SPAN_EMPTY,
-			ir.DIAG_F_OOM,
-			"fmt.json.oom",
-			"failed to initialize formatter scratch arena",
-		)
-		return ir.Format_Result{ok = false}
+	local_scratch: arena.Arena
+	active_scratch: ^arena.Arena
+	tmp: arena.Temp
+	use_ext_scratch := scratch_arena != nil &&
+		scratch_arena != out_arena &&
+		(diags == nil || diags.allocator.data != rawptr(scratch_arena)) &&
+		(out_arena != nil || alloc.data != rawptr(scratch_arena))
+	if use_ext_scratch {
+		active_scratch = scratch_arena
+		tmp = arena.temp_begin(active_scratch)
+	} else {
+		est_reserve := max(uint(1 * mem.Megabyte), uint(len(src)) * 6)
+		est_commit := min(est_reserve, max(uint(64 * mem.Kilobyte), uint(len(src)) * 5))
+		if init_err := arena.init(&local_scratch, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = est_reserve,
+			commit_size  = est_commit,
+		}); init_err != nil {
+			_emit_fmt_error(
+				diags,
+				source_id,
+				sp.SPAN_EMPTY,
+				ir.DIAG_F_OOM,
+				"fmt.json.oom",
+				"failed to initialize formatter scratch arena",
+			)
+			return ir.Format_Result{ok = false}
+		}
+		active_scratch = &local_scratch
 	}
-	defer arena.destroy(&scratch)
+	defer if use_ext_scratch {
+		arena.temp_end(tmp)
+	} else {
+		arena.destroy(&local_scratch)
+	}
 
 	sf, sf_err := source.from_string(source_id, "<json>", src, {})
 	if sf_err != nil {
@@ -83,7 +100,7 @@ format_json :: proc(
 	parse_bag: diag.Diag_Bag
 	parse_bag_ptr: ^diag.Diag_Bag = nil
 	if diags != nil {
-		if bag_err := diag.bag_init(&parse_bag, {}, arena.allocator(&scratch)); bag_err != .None {
+		if bag_err := diag.bag_init(&parse_bag, {}, arena.allocator(active_scratch)); bag_err != .None {
 			_emit_fmt_error(
 				diags,
 				source_id,
@@ -104,7 +121,7 @@ format_json :: proc(
 		max_depth             = json.MAX_ALLOWED_DEPTH,
 	}
 
-	parse_res := json.parse(&scratch, &sf, parse_bag_ptr, parse_opts)
+	parse_res := json.parse(active_scratch, &sf, parse_bag_ptr, parse_opts)
 	if parse_res.oom_hit {
 		if diags != nil && parse_bag_ptr != nil && diags.allocator.procedure != nil {
 			_ = diag.bag_merge_cloned(diags, parse_bag_ptr)
@@ -137,13 +154,13 @@ format_json :: proc(
 	// with O(1) bounded flat-width lookahead, producing byte-for-byte identical output
 	// to the Doc-IR path without allocating Doc_Cmd arrays.
 	if comments_in == 0 {
-		direct_scratch_alloc := alloc if alloc.procedure != nil else arena.allocator(&scratch)
 		output, direct_ok := _format_pure_json_direct(
 			src,
 			&doc.root,
 			norm_opts,
 			out_arena,
-			direct_scratch_alloc,
+			alloc,
+			active_scratch,
 		)
 		if !direct_ok {
 			_emit_fmt_error(
@@ -170,7 +187,7 @@ format_json :: proc(
 		doc,
 		norm_opts,
 		is_jsonc,
-		&scratch,
+		active_scratch,
 		out_arena,
 		diags,
 		source_id,
@@ -263,8 +280,7 @@ _format_via_doc_ir :: proc(
 		}
 	}
 
-	print_scratch_alloc := alloc if alloc.procedure != nil else arena.allocator(scratch)
-	output, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, print_scratch_alloc)
+	output, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, alloc, scratch)
 	if !print_ok {
 		_emit_fmt_error(
 			diags,
@@ -333,29 +349,45 @@ _format_pure_json_direct :: proc(
 	root: ^json.Value,
 	opts: ir.Format_Options,
 	out_arena: ^arena.Arena,
-	scratch_alloc: mem.Allocator,
+	out_alloc: mem.Allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> (
 	output: string,
 	ok: bool,
 ) {
+	use_temp_scratch := scratch_arena != nil &&
+		scratch_arena != out_arena &&
+		(out_arena != nil || out_alloc.data != rawptr(scratch_arena))
+	tmp: arena.Temp
+	buf_alloc := out_alloc
+	if use_temp_scratch {
+		tmp = arena.temp_begin(scratch_arena)
+		buf_alloc = arena.allocator(scratch_arena)
+	} else if buf_alloc.procedure == nil {
+		buf_alloc = arena.allocator(out_arena)
+	}
+	defer if use_temp_scratch {
+		arena.temp_end(tmp)
+	}
+
 	inline_buf: [DIRECT_INLINE_CAP]u8 = ---
 	w := Direct_Writer{
 		data         = &inline_buf[0],
 		len          = 0,
 		cap          = DIRECT_INLINE_CAP,
 		src          = src,
-		alloc        = scratch_alloc,
+		alloc        = buf_alloc,
 		line_width   = i32(opts.line_width),
 		indent_width = u32(opts.indent_width),
 		indent_style = opts.indent_style,
 	}
-	defer if len(w.heap_slice) > 0 {
+	defer if !use_temp_scratch && len(w.heap_slice) > 0 {
 		delete(w.heap_slice, w.alloc)
 	}
 
 	est_cap := len(src) + (len(src) >> 1) + 256
 	if est_cap > DIRECT_INLINE_CAP {
-		pre_buf, pre_err := non_zero_make([]u8, est_cap, scratch_alloc)
+		pre_buf, pre_err := non_zero_make([]u8, est_cap, buf_alloc)
 		if pre_err == .None {
 			w.heap_slice = pre_buf
 			w.data = raw_data(pre_buf)
@@ -383,7 +415,7 @@ _format_pure_json_direct :: proc(
 		return res, true
 	}
 
-	dst, err := non_zero_make([]u8, len(final_bytes), scratch_alloc)
+	dst, err := non_zero_make([]u8, len(final_bytes), out_alloc)
 	if err != .None {
 		return "", false
 	}

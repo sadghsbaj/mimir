@@ -86,6 +86,20 @@ run_suite_fmt :: proc(
 	}
 	defer arena.destroy(&out_arena)
 
+	scratch_arena: arena.Arena
+	if err := arena.init(
+		&scratch_arena,
+		arena.Arena_Options{
+			mode           = .Growing_VM,
+			reserve_size   = 64 * mem.Megabyte,
+			commit_size    = 8 * mem.Megabyte,
+			trim_threshold = 64 * mem.Megabyte,
+		},
+	); err != nil {
+		fail("arena.init(scratch_arena) failed for fmt/%s: %v", case_name, err)
+	}
+	defer arena.destroy(&scratch_arena)
+
 	// Standardized formatting options matching competitors:
 	// line_width=100, indent_width=2, Space, Double, Always, All.
 	opts := ir.DEFAULT_FORMAT_OPTIONS
@@ -102,6 +116,7 @@ run_suite_fmt :: proc(
 
 	for i in 0 ..< total_runs {
 		arena.reset(&out_arena)
+		arena.reset(&scratch_arena)
 		t0 := time.tick_now()
 
 		bag: diag.Diag_Bag
@@ -110,9 +125,10 @@ run_suite_fmt :: proc(
 			text,
 			kind,
 			opts,
-			out_arena = &out_arena,
-			diags     = &bag,
-			alloc     = alloc,
+			out_arena     = &out_arena,
+			diags         = &bag,
+			alloc         = alloc,
+			scratch_arena = &scratch_arena,
 		)
 
 		dt_ms := time.duration_milliseconds(time.tick_since(t0))

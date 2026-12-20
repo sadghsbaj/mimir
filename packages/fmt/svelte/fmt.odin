@@ -97,6 +97,7 @@ format_svelte :: proc(
 	diags: ^diag.Diag_Bag = nil,
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		return ir.Format_Result{ok = false}
@@ -104,18 +105,34 @@ format_svelte :: proc(
 
 	eff_opts := ir.normalize_format_options(opts)
 
-	scratch_arena: arena.Arena
-	if init_err := arena.init(&scratch_arena, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = max(uint(len(src)) * 32, 2 * 1024 * 1024),
-		commit_size  = 64 * 1024,
-	}); init_err != nil {
-		emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.oom", "failed to initialize Svelte formatter scratch arena")
-		return ir.Format_Result{ok = false}
+	local_scratch: arena.Arena
+	active_scratch: ^arena.Arena
+	tmp: arena.Temp
+	use_ext_scratch := scratch_arena != nil &&
+		scratch_arena != out_arena &&
+		(diags == nil || diags.allocator.data != rawptr(scratch_arena)) &&
+		(out_arena != nil || alloc.data != rawptr(scratch_arena))
+	if use_ext_scratch {
+		active_scratch = scratch_arena
+		tmp = arena.temp_begin(active_scratch)
+	} else {
+		if init_err := arena.init(&local_scratch, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = max(uint(len(src)) * 32, 2 * 1024 * 1024),
+			commit_size  = 64 * 1024,
+		}); init_err != nil {
+			emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.oom", "failed to initialize Svelte formatter scratch arena")
+			return ir.Format_Result{ok = false}
+		}
+		active_scratch = &local_scratch
 	}
-	defer arena.destroy(&scratch_arena)
+	defer if use_ext_scratch {
+		arena.temp_end(tmp)
+	} else {
+		arena.destroy(&local_scratch)
+	}
 
-	scratch_alloc := arena.allocator(&scratch_arena)
+	scratch_alloc := arena.allocator(active_scratch)
 
 	sf, sf_err := source.from_string(source_id, "<svelte>", src, source.Source_Descriptor{
 		language    = .JavaScript,
@@ -142,9 +159,9 @@ format_svelte :: proc(
 		parse_bag_ptr = &parse_bag
 	}
 
-	// `parse_bag` is local and deep-cloned into `diags` before `scratch_arena` is destroyed.
-	scratch_ptr := (^arena.Arena)(rawptr(&scratch_arena))
-	parse_res := svelte.parse(scratch_ptr, &sf, parse_bag_ptr, svelte.SVELTE_OPTIONS_DEFAULT)
+	// `parse_bag` is local and deep-cloned into `diags` before `active_scratch` is rolled back/destroyed.
+	parse_scratch := (^arena.Arena)(rawptr(active_scratch))
+	parse_res := svelte.parse(parse_scratch, &sf, parse_bag_ptr, svelte.SVELTE_OPTIONS_DEFAULT)
 	if parse_res.oom_hit {
 		if diags != nil && parse_bag_ptr != nil {
 			_ = diag.bag_merge_cloned(diags, parse_bag_ptr)
@@ -167,7 +184,7 @@ format_svelte :: proc(
 
 	initial_cap := u32(max(256, int(doc.node_count) * 8))
 	b: ir.Doc_Builder
-	if !ir.doc_builder_init(&b, &scratch_arena, initial_cap) {
+	if !ir.doc_builder_init(&b, active_scratch, initial_cap) {
 		emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.oom", "failed to initialize Doc-IR builder")
 		return ir.Format_Result{ok = false}
 	}
@@ -175,7 +192,7 @@ format_svelte :: proc(
 	tok_buf: [INLINE_TOK_SCRATCH_CAP]Inline_Token = ---
 	f := Formatter{
 		b           = &b,
-		scratch     = &scratch_arena,
+		scratch     = active_scratch,
 		src         = src,
 		opts        = eff_opts,
 		embedded    = embedded,
@@ -215,8 +232,7 @@ format_svelte :: proc(
 		}
 	}
 
-	print_alloc := scratch_alloc if out_arena != nil else alloc
-	output, print_ok := ir.doc_print(&b, eff_opts, out_arena, print_alloc)
+	output, print_ok := ir.doc_print(&b, eff_opts, out_arena, alloc, active_scratch)
 	if !print_ok {
 		emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.oom", "failed to print Svelte Doc-IR")
 		return ir.Format_Result{

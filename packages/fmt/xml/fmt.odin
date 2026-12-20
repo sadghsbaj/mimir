@@ -32,6 +32,7 @@ format_xml :: proc(
 	diags: ^diag.Diag_Bag = nil,
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		return ir.Format_Result{ok = false}
@@ -39,17 +40,33 @@ format_xml :: proc(
 
 	eff_opts := ir.normalize_format_options(opts)
 
-	scratch_arena: arena.Arena
-	if init_err := arena.init(&scratch_arena, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 256 * 1024,
-	}); init_err != nil {
-		emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.oom", "failed to initialize XML formatter scratch arena")
-		return ir.Format_Result{ok = false}
+	local_scratch: arena.Arena
+	active_scratch: ^arena.Arena
+	tmp: arena.Temp
+	use_ext_scratch := scratch_arena != nil &&
+		scratch_arena != out_arena &&
+		(diags == nil || diags.allocator.data != rawptr(scratch_arena)) &&
+		(out_arena != nil || alloc.data != rawptr(scratch_arena))
+	if use_ext_scratch {
+		active_scratch = scratch_arena
+		tmp = arena.temp_begin(active_scratch)
+	} else {
+		if init_err := arena.init(&local_scratch, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = 256 * 1024,
+		}); init_err != nil {
+			emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.oom", "failed to initialize XML formatter scratch arena")
+			return ir.Format_Result{ok = false}
+		}
+		active_scratch = &local_scratch
 	}
-	defer arena.destroy(&scratch_arena)
+	defer if use_ext_scratch {
+		arena.temp_end(tmp)
+	} else {
+		arena.destroy(&local_scratch)
+	}
 
-	scratch_alloc := arena.allocator(&scratch_arena)
+	scratch_alloc := arena.allocator(active_scratch)
 
 	sf, sf_err := source.from_string(source_id, "<xml>", src, {})
 	if sf_err != nil {
@@ -70,7 +87,7 @@ format_xml :: proc(
 		parse_bag_ptr = &parse_bag
 	}
 
-	parse_res := xml.parse(&scratch_arena, &sf, parse_bag_ptr, xml.XML_OPTIONS_DEFAULT)
+	parse_res := xml.parse(active_scratch, &sf, parse_bag_ptr, xml.XML_OPTIONS_DEFAULT)
 	if parse_res.oom_hit {
 		if diags != nil && parse_bag_ptr != nil {
 			_ = diag.bag_merge_cloned(diags, parse_bag_ptr)
@@ -93,7 +110,7 @@ format_xml :: proc(
 
 	initial_cap := u32(max(256, int(doc.node_count) * 4))
 	b: ir.Doc_Builder
-	if !ir.doc_builder_init(&b, &scratch_arena, initial_cap) {
+	if !ir.doc_builder_init(&b, active_scratch, initial_cap) {
 		emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.oom", "failed to initialize Doc-IR builder")
 		return ir.Format_Result{ok = false}
 	}
@@ -130,8 +147,7 @@ format_xml :: proc(
 		}
 	}
 
-	print_alloc := scratch_alloc if out_arena != nil else alloc
-	output, print_ok := ir.doc_print(&b, eff_opts, out_arena, print_alloc)
+	output, print_ok := ir.doc_print(&b, eff_opts, out_arena, alloc, active_scratch)
 	if !print_ok {
 		emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.oom", "failed to print XML Doc-IR")
 		return ir.Format_Result{

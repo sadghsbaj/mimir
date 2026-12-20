@@ -25,6 +25,7 @@ format_toml :: proc(
 	diags: ^diag.Diag_Bag = nil,
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		_emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.toml.no_allocator", "no output allocator provided")
@@ -33,23 +34,36 @@ format_toml :: proc(
 
 	norm_opts := ir.normalize_format_options(opts)
 
-	// Per-call scratch arena for TOML AST, collected items, and Doc-IR commands.
-	work_arena: arena.Arena
-	init_reserve := max(uint(len(src)) * 8, uint(256 * 1024))
-	if err := arena.init(&work_arena, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = init_reserve,
-		commit_size  = 64 * 1024,
-	}); err != nil {
-		_emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.toml.oom", "failed to initialize formatter work arena")
-		return ir.Format_Result{ok = false}
+	// Per-call or caller-supplied scratch arena for TOML AST, collected items, and Doc-IR commands.
+	local_work: arena.Arena
+	active_work: ^arena.Arena
+	tmp: arena.Temp
+	use_ext_scratch := scratch_arena != nil &&
+		scratch_arena != out_arena &&
+		(diags == nil || diags.allocator.data != rawptr(scratch_arena)) &&
+		(out_arena != nil || alloc.data != rawptr(scratch_arena))
+	if use_ext_scratch {
+		active_work = scratch_arena
+		tmp = arena.temp_begin(active_work)
+	} else {
+		init_reserve := max(uint(len(src)) * 8, uint(256 * 1024))
+		if err := arena.init(&local_work, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = init_reserve,
+			commit_size  = 64 * 1024,
+		}); err != nil {
+			_emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.toml.oom", "failed to initialize formatter work arena")
+			return ir.Format_Result{ok = false}
+		}
+		active_work = &local_work
 	}
-	defer arena.destroy(&work_arena)
+	defer if use_ext_scratch {
+		arena.temp_end(tmp)
+	} else {
+		arena.destroy(&local_work)
+	}
 
-	scratch_alloc := alloc
-	if scratch_alloc.procedure == nil {
-		scratch_alloc = arena.allocator(&work_arena)
-	}
+	work_alloc := arena.allocator(active_work)
 
 	sf, sf_err := source.from_string(source_id, "<toml>", src, {})
 	if sf_err != nil {
@@ -63,13 +77,12 @@ format_toml :: proc(
 	parse_bag: diag.Diag_Bag
 	parse_bag_ptr: ^diag.Diag_Bag = nil
 	if diags != nil {
-		if bag_err := diag.bag_init(&parse_bag, {}, scratch_alloc); bag_err == .None {
+		if bag_err := diag.bag_init(&parse_bag, {}, work_alloc); bag_err == .None {
 			parse_bag_ptr = &parse_bag
 		}
 	}
-	defer diag.bag_destroy(&parse_bag)
 
-	parse_res := toml.parse(&work_arena, &sf, parse_bag_ptr, toml.Parse_Options{
+	parse_res := toml.parse(active_work, &sf, parse_bag_ptr, toml.Parse_Options{
 		retain_comments = true,
 	})
 
@@ -98,15 +111,15 @@ format_toml :: proc(
 	f: Formatter
 	f.src = src
 	f.opts = norm_opts
-	f.work_arena = &work_arena
-	f.work_alloc = arena.allocator(&work_arena)
+	f.work_arena = active_work
+	f.work_alloc = work_alloc
 	f.comments = doc.comments
 	f.bom_offset = 3 if sf.has_bom else 0
 	f.source_id = source_id
 	f.diags = diags
 
 	init_cmds := u32(max(len(src) / 4, int(ir.DOC_DEFAULT_CAP)))
-	if !ir.doc_builder_init(&f.b, &work_arena, init_cmds) {
+	if !ir.doc_builder_init(&f.b, active_work, init_cmds) {
 		_emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.toml.oom", "failed to initialize Doc-IR builder")
 		return ir.Format_Result{
 			comments_in = comments_in,
@@ -150,8 +163,7 @@ format_toml :: proc(
 		}
 	}
 
-	print_alloc := scratch_alloc if out_arena != nil else alloc
-	output, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, print_alloc)
+	output, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, alloc, active_work)
 	if !print_ok {
 		_emit_fmt_diag(diags, source_id, ir.DIAG_F_OOM, "fmt.toml.print_oom", "failed to print formatted TOML output")
 		return ir.Format_Result{
