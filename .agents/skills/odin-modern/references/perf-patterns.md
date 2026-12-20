@@ -99,6 +99,42 @@
   - **THP (`MADV_HUGEPAGE`):** Can increase RSS on small/short-lived CLI runs — keep opt-in and check RSS bounds on 100-file and 500-file workloads.
   - **Worker counts:** Do **not** assume one worker formula fits every pass (CPU-bound parsing scales differently from memory-bound checking). Always measure 1 / 2 / 4 / physical / logical workers on real multi-core hardware.
 
+### P8. `proc "contextless"` on Hot Call Graphs — Isolate `runtime.default_context()` Strictly to `@(cold)`
+- **Symptom:** Hidden `context: ^runtime.Context` argument spilled to stack on every recursive parser/lexer call, extra register pressure, larger stack frames, OR unexpected `__tls_get_addr` / 120 B frame setup inside `proc "contextless"` functions.
+- **Root cause:** Regular Odin `proc`s pass `context` on every call even when all allocations use explicit arena/allocator pointers. Conversely, writing `context = runtime.default_context()` inside a warm `proc "contextless"` function — or indexing a built-in Odin `map` (`m[k] = v`), which implicitly synthesizes `runtime.default_context()` — emits a `__tls_get_addr` TLS call and ~120 B stack setup on x86_64 (`mrs tpidr_el0` on ARM64).
+- **Pattern:**
+  - Make hot arena bump allocators, lexer advance loops, and recursive-descent parser call graphs `proc "contextless"`.
+  - Keep `context = runtime.default_context()` strictly inside `@(cold) #force_no_inline` error, OOM, slab-growth, or rare fallback procs.
+  - Replace warm built-in `map`s inside `proc "contextless"` (e.g., lookahead caches) with small arena-backed open-addressing tables.
+  - Audit x86_64 asm (`-target:linux_amd64 -o:speed -build-mode:asm`) to verify zero `__tls_get_addr` / `default_context` calls in hot functions.
+- **Caveats & when NOT to apply:**
+  - Always verify both ARM64 and x86_64 codegen: removing the hidden `context` arg can shift LLVM inlining thresholds and alter L1i layout; keep large cold handlers `#force_no_inline`.
+
+### P9. AST Layout Compaction: Flat All-Pointer Unions, Value-Inlined Slices & Inlined Common Keys
+- **Symptom:** Arena footprint 1.5–2× higher than Rust Oxc and high pointer-chase / allocation count on expression- and property-heavy JS/TS/JSX/TSX code.
+- **Root cause:** 24–32 B tagged unions containing mixed value/pointer variants, separate heap allocations for every 1-element slice (`[]Variable_Declarator`, `[]Formal_Parameter`, `[]Binding_Property`), and separately boxed 32 B `Ident_Name` nodes inside `Object_Property` / `Binding_Property` / `Ts_Property_Signature`.
+- **Pattern:**
+  - Use 16 B all-pointer primary unions (`Expr`, `Stmt`, `Ts_Type`, `Property_Key`, `Ts_Tuple_Elem`) with common-prefix header transmutes gated by a compile-time `MIMIR_SAFE_AST_HEADER` fallback switch (and test both modes).
+  - Value-inline dense element structs directly inside slices (`[]Variable_Declarator`, `[]Formal_Parameter`, `[]Template_Element`, `[]Ts_Type_Parameter`, `[]Binding_Property`, `[]Jsx_Attribute_Item`, `[]Jsx_Child`) with 0/1-item direct arena fast paths (`alloc_slice_1`).
+  - Inline common `ident_key: Ident_Name` directly in property structs (with `*_key()` accessors) to eliminate thousands of small heap allocations per file.
+  - Use a single-branch `_alloc_ast_uninit` fast path backed by a `@(private = "file", thread_local)` OOM sink so callers never emit per-site `if node != nil` branches.
+- **Caveats & when NOT to apply:**
+  - Value-inlining only pays off when elements are small and uniform; avoid bloating hot union sizes by embedding huge rare variants directly.
+  - Pin sizes/offsets with `#assert(size_of(...) == ...)` and verify `MIMIR_SAFE_AST_HEADER=true` plus ASan after every layout change.
+
+### P10. Branchless Keyword PHF, 1-Chunk SIMD Ident/Comment Scans & Lean Parser Frames
+- **Symptom:** High branch-miss rate and L1-icache misses in JS/TS/JSX lexers (`match_keyword`, ident scans, block comments) and large parser stack frames.
+- **Root cause:**
+  - Large first-byte switch/jump-table keyword matchers bloat `_next_token_*` to >7 KiB (spiking L1i misses) or double branch-misses via 25-way indirect jumps when out-of-line.
+  - Branchy `if entry.lo == lo && entry.hi_len == hi_len` compiles to a 50/50 `jne` mispredicting on every lowercase identifier/keyword mix.
+  - Multi-kilobyte parser functions with large `Small_Buf` locals or duplicate cold branches inflate stack frames and evict hot instructions from L1i.
+- **Pattern:**
+  - Keep an ultra-compact (~120 B) **inlined, branchless PHF** (`((entry.lo ~ lo) | u64(entry.hi_len ~ hi_len)) == 0` → `cmove`) with branchless 16 B-guarded `LO_MASK`/`HI_MASK` loads when `start + 16 <= n`.
+  - Use a unified 1-chunk 16 B SIMD scan for `[a-zA-Z0-9_$]` identifiers, `[ \t\r\n]` whitespace, and exact-`*/` block comments (NEON 4-bit nibble `shrn` on ARM64, `pmovmskb`+`tzcnt` on x86_64).
+  - Split hot fast paths (0/1-element lists, plain `.Ident` declarators, simple `<Tag attr="v">`) from `#force_no_inline` multi/slow helpers so hot frames stay ≤ 48–128 B, and use dense `@(rodata) [256]u8` dispatch LUTs for statements/LHS/leaf-stop checks.
+- **Caveats & when NOT to apply:**
+  - Never add a 4-byte scalar peel before 16 B SIMD ident scans on x86_64: realistic TS identifiers exceed 5 bytes and fall through to a non-inlined SIMD call, adding instructions and branch-misses.
+
 ---
 
 ## 3. Verified Non-Wins & Anti-Patterns (Do Not Repeat)
@@ -109,6 +145,10 @@
 | Passing `-no-bounds-check` globally to boost benchmark scores | Unfair comparison against bounds-checked references (Rust/Go) and measured delta on `check` CLI was <1%. | **Never** disable global bounds checks for benchmarks; use scoped `#no_bounds_check` only on small, provably bounds-safe inner scan loops. |
 | Benchmarking only on ARM64 (Pi 5) or only on synthetic fixtures | Architecture ratios differ significantly between 4C ARM64 and 6C/12T x86_64 (different IPC, cache, SMT, Go `GOMAXPROCS` scaling). Synthetic workloads can also hide small-file startup/per-file init costs. | Always benchmark on **both** Pi 5 and x86_64 when tuning hot paths, and include real-world multi-file / conformance corpora (e.g., 408 official `.astro` fixtures) alongside 512 KiB throughput workloads. |
 | Asymmetric reference benchmarks (e.g., comparing Mimir CSS+JS+HTML against a parser that skips CSS) | Misleads optimization priorities and invalidates comparisons. | Always match feature flags 1:1 with the reference tool in comparison harnesses, and clearly label any asymmetric E2E numbers. |
+| Speculative 32/64-token buffered pre-lexing in JS/JSX/TSX | Regressed all 4 workloads on x86_64 (JSX 833→432 MB/s, TSX 480→339 MB/s, JS 410→388 MB/s, TS 450→436 MB/s): JSX mode switches discarded pre-lexed tokens, doubled token memory writes, and bloated L1i via inlined `advance()`. | Keep direct on-demand `advance_*_into` token lexing (`#force_no_inline`); never speculatively pre-lex across context-sensitive modes (JSX, regex, templates). |
+| First-byte jump-table `match_keyword` (both inline and `#force_no_inline`) | Inline bloated `_next_token_*` to 7 KiB (4.37M TS L1i misses); out-of-line `#force_no_inline` doubled JS branch-misses (438K→861K, +71.6M cycles) via 25-way indirect jump + call overhead. | Use a compact (~120 B) branchless inlined PHF (`KEYWORD_TABLE`) instead. |
+| 4-byte scalar peel before 16 B SIMD identifier scan on x86_64 | Added +134M instructions and +194K branch-misses on TS because most TS identifiers are >5 bytes and fell through to a non-inlined SIMD helper. | Use a single unified 1-chunk 16 B SIMD scan directly on both ARM64 and x86_64. |
+| `context = runtime.default_context()` or built-in `map` mutation inside warm `proc "contextless"` functions | Emits a 120 B stack frame + `__tls_get_addr` call on x86_64 on every warm call. | Isolate `runtime.default_context()` strictly inside `@(cold) #force_no_inline` procs and use arena-backed open-addressing tables for warm caches. |
 
 ---
 
