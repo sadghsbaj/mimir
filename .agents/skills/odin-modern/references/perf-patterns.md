@@ -1,6 +1,6 @@
 # Odin & Mimir Empirically Verified Performance Patterns
 
-- **Verified Against:** `odin dev-2026-12` on ARM64 Linux (Raspberry Pi 5, 4C) and x86_64 Linux (Ryzen 5 7600, 6C/12T) across `packages/core`, `packages/check`, `packages/astro`, `packages/html`, `packages/css`, `packages/json`, `packages/xml`, `packages/yaml`.
+- **Verified Against:** `odin dev-2026-12` on ARM64 Linux (Raspberry Pi 5, 4C) and x86_64 Linux (Ryzen 5 7600, 6C/12T) across `packages/core`, `packages/check`, `packages/fmt`, `packages/astro`, `packages/html`, `packages/css`, `packages/json`, `packages/xml`, `packages/yaml`, `packages/md`, `packages/svelte`.
 - **Policy (Zero Folklore):** Every pattern below was verified by `perf`, `objdump`, and A/B benchmarks on real workloads and conformance corpora. Do **not** add speculative advice, unmeasured heuristics, or stale absolute throughput numbers here. Always record **Applicability & Caveats** alongside every pattern so later work never misapplies a shortcut.
 
 ---
@@ -8,7 +8,7 @@
 ## 1. Engineering Discipline: Day-1 Architecture Checklist & Profile-Guided Tuning
 
 1. **Day-1 Defaults (build right from line 1 — zero extra complexity, prevents expensive later rewrites):**
-   - **Memory & data layout:** Arena-backed AST/IR (`mimir:arena`), zero-copy source slices, descending-alignment struct field packing (`#assert(size_of(...))`), flat primary unions (`<= 16 B`), and value-inlined slices (`[]T` instead of `[]^T`) for small uniform elements.
+   - **Memory & data layout:** Arena-backed AST/IR (`mimir:arena`), reusable per-worker `scratch_arena: ^arena.Arena = nil` for multi-file passes (P11), zero-copy source slices, descending-alignment struct field packing (`#assert(size_of(...))`), flat primary unions (`<= 16 B`), and value-inlined slices (`[]T` instead of `[]^T`) for small uniform elements.
    - **Calling convention & cold isolation:** Design hot engine passes (arena bump, lexer, parser, IR emitter, lint/format hot loops) as `proc "contextless"` from day 1; isolate `runtime.default_context()`, error emission, OOM, and rare fallbacks into `@(cold) #force_no_inline` helpers so hot frames stay small and L1i-friendly.
    - **Common-case structure:** Provide simple 0/1-element fast paths, dense `@(rodata) [256]u8` dispatch LUTs over long `if/else` chains, stack-backed `Scratch($T)` buffers for recursive lists, `skip_module_record = true` for embedded parsers, and `Embedded_Session` reuse for embedded expressions.
 2. **Micro-optimizations ONLY after correctness gates pass (`perf` + `objdump` guided):**
@@ -136,6 +136,19 @@
   - Split hot fast paths (0/1-element lists, plain `.Ident` declarators, simple `<Tag attr="v">`) from `#force_no_inline` multi/slow helpers so hot frames stay ≤ 48–128 B, and use dense `@(rodata) [256]u8` dispatch LUTs for statements/LHS/leaf-stop checks.
 - **Caveats & when NOT to apply:**
   - Never add a 4-byte scalar peel before 16 B SIMD ident scans on x86_64: realistic TS identifiers exceed 5 bytes and fall through to a non-inlined SIMD call, adding instructions and branch-misses.
+
+### P11. Reusable Per-Worker `scratch_arena` (`temp_begin`/`temp_end` + Aliasing Guards)
+- **Symptom:** Fast user-space CPU execution (high IPC, low user cycles) paired with 50–60% kernel `sys` time and tens of thousands of `minor-faults` in multi-file CLI passes or repeated library invocations — especially pronounced on fast x86_64 CPUs (Zen 4) where CPU time drops 3× vs. ARM64 while per-call `mmap` + zero-page faults + `munmap` stays constant.
+- **Root cause:** Creating and destroying a fresh `arena.Growing_VM` (and/or freeing >128 KiB glibc output buffers) inside every per-file entry point (`format_*`, `lint_*`, `transform_*`) forces 4,000–7,000 kernel zero-page faults per 400–500 KiB file (`perf stat` on Ryzen 5 7600: `fmt_css_400k` spent 96.3 ms `sys` / 68,377 minor faults vs. 82.0 ms `user`; `fmt_tsx_500k` spent 140.3 ms `sys` / 112,603 minor faults vs. 104.7 ms `user`).
+- **Pattern:**
+  - Accept an optional `scratch_arena: ^arena.Arena = nil` on per-file engine entry points (and internal printer/IR passes), keeping `nil` as a safe self-contained default.
+  - Inside the entry point, guard against aliasing (`scratch_arena != nil && scratch_arena != out_arena && (diags == nil || diags.allocator.data != rawptr(scratch_arena)) && (out_arena != nil || alloc.data != rawptr(scratch_arena))`), then bracket temporary AST/IR/buffer work with `tmp := arena.temp_begin(scratch_arena)` and `defer arena.temp_end(tmp)` (never calling `arena.destroy` on a borrowed scratch arena).
+  - Always deep-clone any surviving diagnostics (`diag.bag_merge_cloned`) and copy/emit final outputs into `out_arena`/`alloc` **before** `arena.temp_end(tmp)`.
+  - For nested/recursive embedded calls (e.g. `MD -> HTML -> JS/CSS`), use `temp_begin`/`temp_end` or alternate scratch arenas so an inner pass never resets a live parent AST/IR.
+  - In multi-file CLI worker pools (`mimir fmt`, `mimir lint`, `mimir build`), initialize **one** `Growing_VM` `scratch_arena` per worker thread, call `arena.reset(&scratch)` between files (~1 ns, 0 syscalls, ~0 minor faults/file), and destroy it once on worker exit.
+- **Caveats & when NOT to apply:**
+  - **Dirty memory:** Reset/rewound scratch pages contain previous-file bytes. Any `alloc_uninit` struct allocated in a reused scratch arena MUST initialize every field on every path (see P4); always add a multi-iteration reuse + aliasing test under ASan (`make asan`) comparing outputs byte-for-byte against fresh arenas.
+  - Do **not** reset a shared arena while ASTs from earlier files must remain live across files (e.g., whole-program typechecking in `packages/check/program`, where ASTs outlive parsing).
 
 ---
 
