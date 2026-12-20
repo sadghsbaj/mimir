@@ -7,6 +7,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:testing"
+import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
@@ -1265,5 +1266,88 @@ test_redteam_dimension_overflow_bounds_and_relex :: proc(t: ^testing.T) {
 		testing.expect(t, ok4 && v4 == -350)
 		_, ok_bad := parse_css_number("12.")
 		testing.expect(t, !ok_bad)
+	}
+}
+
+@(test)
+test_css_lexer_tight_arena_oom_and_entity_bounds :: proc(t: ^testing.T) {
+	// 1. Direct bounds & correctness checks for match_html_quote_entity (int indexing, no u32 wrap).
+	{
+		check_ent :: proc(t: ^testing.T, s: string, pos: u32, exp_q: u8, exp_len: u32, exp_ok: bool) {
+			q, blen, ok := match_html_quote_entity(transmute([]u8)s, pos)
+			testing.expect_value(t, ok, exp_ok)
+			if exp_ok {
+				testing.expect_value(t, q, exp_q)
+				testing.expect_value(t, blen, exp_len)
+			}
+		}
+		check_ent(t, "&quot;abc", 0, '"', 6, true)
+		check_ent(t, "&APOS;abc", 0, '\'', 6, true)
+		check_ent(t, "&#34;", 0, '"', 5, true)
+		check_ent(t, "&#000039;", 0, '\'', 9, true)
+		check_ent(t, "&#x22;", 0, '"', 6, true)
+		check_ent(t, "&#X000027;", 0, '\'', 10, true)
+		check_ent(t, "&#x000", 0, 0, 0, false)
+		check_ent(t, "&#0000", 0, 0, 0, false)
+		check_ent(t, "&quot", 0, 0, 0, false)
+		check_ent(t, "", 0, 0, 0, false)
+		check_ent(t, "&quot;", 6, 0, 0, false)
+		check_ent(t, "&quot;", 999, 0, 0, false)
+	}
+
+	// 2. Tight Static_VM arena sweep for CSS lexer with arena-backed Diag_Bag and escape/entity-heavy CSS.
+	sb := strings.builder_make(0, 36 * 1024, context.allocator)
+	defer strings.builder_destroy(&sb)
+	chunk := ".a\\31 { content: \"unterminated\n background: url(bad url); attr: &quot;hello&quot; &#000034;x&#x0022;; /* unclosed "
+	for strings.builder_len(sb) < 32 * 1024 {
+		strings.write_string(&sb, chunk)
+		strings.write_string(&sb, "*/ }\n")
+	}
+	src := strings.to_string(sb)
+
+	arena_sizes := [4]uint{
+		4 * mem.Kilobyte,
+		8 * mem.Kilobyte,
+		16 * mem.Kilobyte,
+		32 * mem.Kilobyte,
+	}
+
+	for sz in arena_sizes {
+		fixed: arena.Arena
+		testing.expect(t, arena.init(&fixed, arena.Arena_Options{
+			mode         = .Static_VM,
+			reserve_size = sz,
+			commit_size  = sz,
+		}) == nil)
+		defer arena.destroy(&fixed)
+
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&fixed))
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+
+		l: Lexer
+		init_string(
+			&l,
+			src,
+			&bag,
+			Lexer_Options{source_opts = css_syntax.Css_Source_Options{embedding = .Inline_Declarations}},
+			allocator = arena.allocator(&fixed),
+		)
+		tok_count := 0
+		for {
+			tok := next_token(&l)
+			tok_count += 1
+			if tok.kind == .Eof {
+				break
+			}
+			testing.expect(t, tok_count < 100000, "lexer must terminate cleanly")
+		}
+		destroy(&l)
+
+		context.allocator = prev_alloc
+		testing.expect(t, tok_count > 10, "lexer must produce tokens")
+		testing.expectf(t, fixed.temp_count == 0, "Static_VM(%d) leaked arena temp scope", sz)
 	}
 }

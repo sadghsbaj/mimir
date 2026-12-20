@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package css_values
 
+import "core:mem"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
@@ -611,13 +612,11 @@ _match_math_fn_for_kind :: proc(
 	if !_is_math_fn_cv(cv) {
 		return false
 	}
-	tmp: arena.Arena
-	if arena.init(&tmp, arena.Arena_Options{mode = .Static_VM, reserve_size = 64 * 1024, commit_size = 16 * 1024}) != nil {
-		return false
-	}
-	defer arena.destroy(&tmp)
+	buf: [8192]u8 = ---
+	stack_arena: mem.Arena
+	mem.arena_init(&stack_arena, buf[:])
 
-	expr, ok := parse_math_expr(&tmp, cv, sf, nil)
+	expr, ok := _parse_math_expr_alloc(mem.arena_allocator(&stack_arena), cv, sf, nil)
 	if !ok {
 		return false
 	}

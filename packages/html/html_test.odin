@@ -923,3 +923,63 @@ test_redteam_p1_spec_edge_cases :: proc(t: ^testing.T) {
 		testing.expect(t, no_secs == nil)
 	}
 }
+
+@(test)
+test_html_tight_arena_oom_sweep :: proc(t: ^testing.T) {
+	// Build a ~32 KiB realistic HTML document (nested elements, entities, SVG, tables, scripts, styles, stray tags).
+	sb := strings.builder_make(0, 36 * 1024, context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "<!DOCTYPE html><html lang=\"en\"><head><title>OOM Sweep &amp; Test</title><style>.a { color: red; }</style></head><body>\n")
+	for i in 0 ..< 140 {
+		strings.write_string(&sb, `<section class="card" data-idx="`)
+		strings.write_int(&sb, i)
+		strings.write_string(&sb, `"><h2>Title &lt;`)
+		strings.write_int(&sb, i)
+		strings.write_string(&sb, `&gt;</h2><table><tr><td>A<td>B<tr><td>C<td>D</table><svg viewBox="0 0 10 10"><path d="M0 0L10 10"/></svg><p>Text &copy; 2026</span></section>`)
+	}
+	strings.write_string(&sb, "<script>const x = 1 + 2;</script></body></html>")
+	src := strings.to_string(sb)
+
+	// Sweep Static_VM fixed arenas from 4 KiB through 32 KiB under panic_allocator().
+	arena_sizes := [6]uint{
+		4 * mem.Kilobyte,
+		8 * mem.Kilobyte,
+		12 * mem.Kilobyte,
+		16 * mem.Kilobyte,
+		24 * mem.Kilobyte,
+		32 * mem.Kilobyte,
+	}
+
+	for sz in arena_sizes {
+		fixed: arena.Arena
+		testing.expectf(t, arena.init(&fixed, arena.Arena_Options{
+			mode         = .Static_VM,
+			reserve_size = sz,
+			commit_size  = sz,
+		}) == nil, "Static_VM(%d) init failed", sz)
+		defer arena.destroy(&fixed)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag)
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		res := parse_string(&fixed, src, &bag, HTML_OPTIONS_DEFAULT)
+		context.allocator = prev_alloc
+
+		testing.expectf(t, res.oom_hit, "HTML Static_VM(%d) must hit OOM", sz)
+		testing.expectf(t, res.has_errors, "HTML Static_VM(%d) must flag has_errors", sz)
+		testing.expectf(t, res.doc == nil, "HTML Static_VM(%d) must return nil doc on OOM", sz)
+		testing.expectf(t, fixed.temp_count == 0, "HTML Static_VM(%d) leaked temp scope", sz)
+
+		oom_diags := 0
+		for d in bag.items {
+			if d.code == diag.DIAG_X_ENGINE_OOM {
+				oom_diags += 1
+				testing.expectf(t, .Fatal in d.flags, "HTML Static_VM(%d) OOM diag must have .Fatal", sz)
+			}
+		}
+		testing.expectf(t, oom_diags >= 1, "HTML Static_VM(%d) expected >= 1 DIAG_X_ENGINE_OOM, got %d", sz, oom_diags)
+	}
+}

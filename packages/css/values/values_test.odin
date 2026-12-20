@@ -2,6 +2,7 @@ package css_values
 
 import "base:runtime"
 import "core:math"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "mimir:arena"
@@ -1527,5 +1528,86 @@ test_redteam_container_color_and_property_syntax :: proc(t: ^testing.T) {
 		_, ok := parse_css_type_values(&a, vals, &sf, &bag)
 		testing.expect(t, !ok, "'\"*\"' must be rejected and not double-stripped to universal *")
 		testing.expect(t, len(bag.items) >= 1 && bag.items[0].source_id == sf.id, "diagnostic must carry source_id from sf")
+	}
+}
+
+@(test)
+test_css_values_tight_arena_oom_sweep :: proc(t: ^testing.T) {
+	// Parse rich CSS declarations & rules into a generous arena so component values stay alive.
+	src := `
+		.a {
+			width: calc(10px + 20px * (3 + 4) - min(100%, 50vw, clamp(1rem, 2vw + 1px, 10rem)));
+			color: color-mix(in oklch, oklch(0.7 0.2 120 / 80%) 40%, rgb(from rebeccapurple r g b / 0.5));
+		}
+		@media screen and (min-width: 600px) and (max-width: 1200px) and (hover: hover) { .a { color: red; } }
+		@container sidebar (width >= 400px) and style(--theme: dark) { .a { color: blue; } }
+		@supports (display: grid) and (not (color: oklch(0.5 0.1 100))) { .a { display: grid; } }
+	`
+	src_arena, src_bag, sf, sheet_res := _parse_sheet(t, src)
+	defer arena.destroy(&src_arena)
+	defer diag.bag_destroy(&src_bag)
+	testing.expect(t, !sheet_res.has_errors && sheet_res.sheet != nil)
+
+	// Extract parsed Component_Values for math, color, media, container, supports.
+	style_rule := sheet_res.sheet.items[0].(^css_ast.Style_Rule)
+	math_vals := style_rule.items[0].(^css_ast.Declaration).values
+	color_vals := style_rule.items[1].(^css_ast.Declaration).values
+	media_rule := sheet_res.sheet.items[1].(^css_ast.Media_Rule)
+	container_rule := sheet_res.sheet.items[2].(^css_ast.Container_Rule)
+	supports_rule := sheet_res.sheet.items[3].(^css_ast.Supports_Rule)
+
+	// Build a long property syntax definition to force arena exhaustion at small Static_VM sizes.
+	sb := strings.builder_make(0, 8192, context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '"')
+	for i in 0 ..< 256 {
+		if i > 0 {
+			strings.write_string(&sb, " | ")
+		}
+		strings.write_string(&sb, "<length>")
+	}
+	strings.write_byte(&sb, '"')
+	big_syntax := strings.to_string(sb)
+
+	// Sweep Static_VM tight arenas (4..32 KiB) under panic_allocator() to guarantee zero crashes/leaks/implicit allocs.
+	arena_sizes := [4]uint{
+		4 * mem.Kilobyte,
+		8 * mem.Kilobyte,
+		16 * mem.Kilobyte,
+		32 * mem.Kilobyte,
+	}
+
+	for sz in arena_sizes {
+		fixed: arena.Arena
+		testing.expect(t, arena.init(&fixed, arena.Arena_Options{
+			mode         = .Static_VM,
+			reserve_size = sz,
+			commit_size  = sz,
+		}) == nil)
+		defer arena.destroy(&fixed)
+
+		bag: diag.Diag_Bag
+		testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == .None)
+		defer diag.bag_destroy(&bag)
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+
+		// Exhaust the tight arena repeatedly across all value parsers.
+		for _ in 0 ..< 128 {
+			_, _ = parse_math_expr(&fixed, math_vals[0], &sf, &bag)
+			_, _ = parse_color(&fixed, color_vals, &sf, &bag)
+			_, _ = parse_media_query_list(&fixed, media_rule.prelude, &sf, &bag)
+			_, _ = parse_container_rule(&fixed, container_rule, &sf, &bag)
+			_, _ = parse_supports_rule(&fixed, supports_rule, &sf, &bag)
+			syn, syn_ok := parse_property_syntax(&fixed, big_syntax)
+			if syn_ok {
+				// Also exercises stack-backed mem.Arena math validation with zero syscalls!
+				_ = validate_property_value(syn, math_vals, &sf)
+			}
+		}
+
+		context.allocator = prev_alloc
+		testing.expectf(t, fixed.temp_count == 0, "Static_VM(%d) leaked arena temp scope", sz)
 	}
 }

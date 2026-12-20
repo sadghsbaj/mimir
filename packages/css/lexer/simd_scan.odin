@@ -435,19 +435,20 @@ match_html_quote_entity :: proc "contextless" (
 	byte_len: u32,
 	ok: bool,
 ) #no_bounds_check {
-	n := u32(len(bytes))
-	if pos >= n || bytes[pos] != '&' {
+	n := len(bytes)
+	p := int(pos)
+	if p >= n || bytes[p] != '&' {
 		return 0, 0, false
 	}
-	rem := n - pos
+	rem := n - p
 	if rem < 5 {
 		return 0, 0, false
 	}
 
-	b1 := bytes[pos + 1]
+	b1 := bytes[p + 1]
 	if b1 == '#' {
 		// Numeric entities: &#34; &#39; &#x22; &#x27; (ASCII case-insensitive x, optional leading zeros).
-		i := pos + 2
+		i := p + 2
 		b2 := bytes[i]
 		if b2 == 'x' || b2 == 'X' {
 			i += 1
@@ -455,11 +456,15 @@ match_html_quote_entity :: proc "contextless" (
 				i += 1
 			}
 			if i + 2 < n && bytes[i + 2] == ';' {
+				span_len := (i + 3) - p
+				if span_len > int(max(u32)) {
+					return 0, 0, false
+				}
 				if bytes[i] == '2' && bytes[i + 1] == '2' {
-					return '"', (i + 3) - pos, true
+					return '"', u32(span_len), true
 				}
 				if bytes[i] == '2' && bytes[i + 1] == '7' {
-					return '\'', (i + 3) - pos, true
+					return '\'', u32(span_len), true
 				}
 			}
 			return 0, 0, false
@@ -468,22 +473,26 @@ match_html_quote_entity :: proc "contextless" (
 			i += 1
 		}
 		if i + 2 < n && bytes[i + 2] == ';' {
+			span_len := (i + 3) - p
+			if span_len > int(max(u32)) {
+				return 0, 0, false
+			}
 			if bytes[i] == '3' && bytes[i + 1] == '4' {
-				return '"', (i + 3) - pos, true
+				return '"', u32(span_len), true
 			}
 			if bytes[i] == '3' && bytes[i + 1] == '9' {
-				return '\'', (i + 3) - pos, true
+				return '\'', u32(span_len), true
 			}
 		}
 		return 0, 0, false
 	}
 
 	// Named entities: &quot; and &apos; (ASCII case-insensitive).
-	if rem >= 6 && bytes[pos + 5] == ';' {
+	if rem >= 6 && bytes[p + 5] == ';' {
 		c1 := b1 | 0x20
-		c2 := bytes[pos + 2] | 0x20
-		c3 := bytes[pos + 3] | 0x20
-		c4 := bytes[pos + 4] | 0x20
+		c2 := bytes[p + 2] | 0x20
+		c3 := bytes[p + 3] | 0x20
+		c4 := bytes[p + 4] | 0x20
 		if c1 == 'q' && c2 == 'u' && c3 == 'o' && c4 == 't' {
 			return '"', 6, true
 		}

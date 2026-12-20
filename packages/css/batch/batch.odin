@@ -131,9 +131,10 @@ _Atomic_Cursor :: struct #align(64) {
 
 @(private)
 _Shared_State :: struct {
-	files:  []Batch_File_Input,
-	opts:   Batch_Options,
-	cursor: _Atomic_Cursor,
+	files:        []Batch_File_Input,
+	opts:         Batch_Options,
+	worker_count: int,
+	cursor:       _Atomic_Cursor,
 }
 
 // Execute parallel CSS parsing (and optional semantic analysis) across files using per-worker
@@ -156,8 +157,9 @@ run_batch :: proc(
 	worker_count := _resolve_worker_count(opts.num_workers, len(files))
 
 	shared := _Shared_State{
-		files = files,
-		opts  = opts,
+		files        = files,
+		opts         = opts,
+		worker_count = worker_count,
 	}
 
 	slots, slots_err := make([]Worker_Slot, worker_count, allocator)
@@ -188,6 +190,7 @@ run_batch :: proc(
 		threads, threads_err := make([]^thread.Thread, spawn_count, allocator)
 		if threads_err != .None {
 			// Fallback cleanly to single-threaded execution on allocator failure.
+			shared.worker_count = 1
 			_worker_entry(&slots[0])
 			worker_count = 1
 		} else {
@@ -365,7 +368,13 @@ _worker_entry :: proc(data: rawptr) {
 	slot.out_arena_init = true
 
 	out_alloc := arena.allocator(&slot.out_arena)
-	slot.local_results.allocator = out_alloc
+	init_cap := max(n / max(shared.worker_count, 1) + 16, 16)
+	res_buf, res_err := make([dynamic]_Indexed_Result, 0, init_cap, out_alloc)
+	if res_err != .None {
+		slot.out_arena_failed = true
+		return
+	}
+	slot.local_results = res_buf
 	slot.local_diags.allocator = out_alloc
 
 	run_sem := shared.opts.run_semantic

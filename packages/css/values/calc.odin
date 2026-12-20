@@ -2,6 +2,7 @@
 package css_values
 
 import "core:math"
+import "core:mem"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
@@ -180,11 +181,27 @@ parse_math_expr :: proc(
 	if a == nil {
 		return nil, false
 	}
+	return _parse_math_expr_alloc(arena.allocator(a), cv, sf, bag)
+}
+
+@(private, require_results)
+_parse_math_expr_alloc :: proc(
+	alloc: mem.Allocator,
+	cv: css_ast.Component_Value,
+	sf: ^source.Source_File,
+	bag: ^diag.Diag_Bag = nil,
+) -> (
+	^Math_Expr,
+	bool,
+) {
+	if alloc.procedure == nil {
+		return nil, false
+	}
 	if cv.kind != .Function || cv.payload.func == nil {
 		_emit_diag(bag, sf, css_syntax.DIAG_C_INVALID_CALC, cv.span, "expected_math_function", expected = "<math-function>")
 		return nil, false
 	}
-	return _parse_math_function(a, cv.payload.func, sf, bag, allow_size_kw = false, depth = 0)
+	return _parse_math_function(alloc, cv.payload.func, sf, bag, allow_size_kw = false, depth = 0)
 }
 
 // Constant-fold a `Math_Expr` tree into a `Simplified_Value`.
@@ -201,7 +218,7 @@ simplify_math_expr :: proc "contextless" (expr: ^Math_Expr) -> (Simplified_Value
 Math_Cursor :: struct {
 	vals:          []css_ast.Component_Value,
 	pos:           int,
-	a:             ^arena.Arena,
+	alloc:         mem.Allocator,
 	sf:            ^source.Source_File,
 	bag:           ^diag.Diag_Bag,
 	allow_size_kw: bool,
@@ -210,7 +227,7 @@ Math_Cursor :: struct {
 
 @(private = "file", require_results)
 _parse_math_function :: proc(
-	a: ^arena.Arena,
+	alloc: mem.Allocator,
 	fn: ^css_ast.Function_Value,
 	sf: ^source.Source_File,
 	bag: ^diag.Diag_Bag,
@@ -232,25 +249,25 @@ _parse_math_function :: proc(
 	}
 
 	if fk == .Calc_Size {
-		return _parse_calc_size(a, fn, sf, bag, depth + 1)
+		return _parse_calc_size(alloc, fn, sf, bag, depth + 1)
 	}
 
 	if fk == .Calc {
-		inner, ok := _parse_calc_sum_slice(a, fn.args, sf, bag, allow_size_kw, depth + 1)
+		inner, ok := _parse_calc_sum_slice(alloc, fn.args, sf, bag, allow_size_kw, depth + 1)
 		if !ok {
 			return nil, false
 		}
-		args_slice, err := arena.alloc_slice(a, ^Math_Expr, 1)
+		args_slice, err := make([]^Math_Expr, 1, alloc)
 		if err != nil {
 			return nil, false
 		}
 		args_slice[0] = inner
-		node, node_err := arena.alloc_clone(a, Math_Expr{
+		node, node_err := new_clone(Math_Expr{
 			span      = fn.span,
 			kind      = .Func,
 			func_kind = .Calc,
 			args      = args_slice,
-		})
+		}, alloc)
 		if node_err != nil {
 			return nil, false
 		}
@@ -258,7 +275,7 @@ _parse_math_function :: proc(
 	}
 
 	if fk == .Round {
-		return _parse_round_func(a, fn, sf, bag, allow_size_kw, depth + 1)
+		return _parse_round_func(alloc, fn, sf, bag, allow_size_kw, depth + 1)
 	}
 
 	// Split comma-separated argument slices.
@@ -268,7 +285,7 @@ _parse_math_function :: proc(
 		return nil, false
 	}
 
-	parsed_args, err := arena.alloc_slice(a, ^Math_Expr, arg_count)
+	parsed_args, err := make([]^Math_Expr, arg_count, alloc)
 	if err != nil {
 		return nil, false
 	}
@@ -285,17 +302,17 @@ _parse_math_function :: proc(
 		// `clamp(none, val, max)` / `clamp(min, val, none)` allows `none` for min/max bounds.
 		if fk == .Clamp && (idx == 0 || idx == 2) && len(seg) == 1 && seg[0].kind == .Ident && css_syntax.ascii_ieq(_cv_ident_text(seg[0], sf), "none") {
 			c_val := Math_Constant.Neg_Infinity if idx == 0 else Math_Constant.Infinity
-			n_node, n_err := arena.alloc_clone(a, Math_Expr{
+			n_node, n_err := new_clone(Math_Expr{
 				span     = seg[0].span,
 				kind     = .Constant,
 				constant = c_val,
-			})
+			}, alloc)
 			if n_err != nil {
 				return nil, false
 			}
 			parsed_args[idx] = n_node
 		} else {
-			arg_expr, ok := _parse_calc_sum_slice(a, seg, sf, bag, allow_size_kw, depth + 1)
+			arg_expr, ok := _parse_calc_sum_slice(alloc, seg, sf, bag, allow_size_kw, depth + 1)
 			if !ok {
 				return nil, false
 			}
@@ -304,12 +321,12 @@ _parse_math_function :: proc(
 		idx += 1
 	}
 
-	node, node_err := arena.alloc_clone(a, Math_Expr{
+	node, node_err := new_clone(Math_Expr{
 		span      = fn.span,
 		kind      = .Func,
 		func_kind = fk,
 		args      = parsed_args,
-	})
+	}, alloc)
 	if node_err != nil {
 		return nil, false
 	}
@@ -318,7 +335,7 @@ _parse_math_function :: proc(
 
 @(private = "file", require_results)
 _parse_round_func :: proc(
-	a: ^arena.Arena,
+	alloc: mem.Allocator,
 	fn: ^css_ast.Function_Value,
 	sf: ^source.Source_File,
 	bag: ^diag.Diag_Bag,
@@ -372,25 +389,25 @@ _parse_round_func :: proc(
 		return nil, false
 	}
 
-	parsed_args, err := arena.alloc_slice(a, ^Math_Expr, expr_count)
+	parsed_args, err := make([]^Math_Expr, expr_count, alloc)
 	if err != nil {
 		return nil, false
 	}
 	for j in 0 ..< expr_count {
-		e, ok := _parse_calc_sum_slice(a, segs[val_start + j], sf, bag, allow_size_kw, depth + 1)
+		e, ok := _parse_calc_sum_slice(alloc, segs[val_start + j], sf, bag, allow_size_kw, depth + 1)
 		if !ok {
 			return nil, false
 		}
 		parsed_args[j] = e
 	}
 
-	node, node_err := arena.alloc_clone(a, Math_Expr{
+	node, node_err := new_clone(Math_Expr{
 		span           = fn.span,
 		kind           = .Func,
 		func_kind      = .Round,
 		round_strategy = strategy,
 		args           = parsed_args,
-	})
+	}, alloc)
 	if node_err != nil {
 		return nil, false
 	}
@@ -400,7 +417,7 @@ _parse_round_func :: proc(
 // Parse `calc-size(<calc-size-basis> [, <calc-sum>])` where `<calc-sum>` enables contextual `size` keyword.
 @(private = "file", require_results)
 _parse_calc_size :: proc(
-	a: ^arena.Arena,
+	alloc: mem.Allocator,
 	fn: ^css_ast.Function_Value,
 	sf: ^source.Source_File,
 	bag: ^diag.Diag_Bag,
@@ -446,7 +463,7 @@ _parse_calc_size :: proc(
 		}
 	} else {
 		ok_b: bool
-		basis_expr, ok_b = _parse_calc_sum_slice(a, basis_seg, sf, bag, allow_size_kw = false, depth = depth + 1)
+		basis_expr, ok_b = _parse_calc_sum_slice(alloc, basis_seg, sf, bag, allow_size_kw = false, depth = depth + 1)
 		if !ok_b {
 			return nil, false
 		}
@@ -455,20 +472,20 @@ _parse_calc_size :: proc(
 	calc_expr: ^Math_Expr
 	if arg_count == 2 {
 		ok_c: bool
-		calc_expr, ok_c = _parse_calc_sum_slice(a, segs[1], sf, bag, allow_size_kw = true, depth = depth + 1)
+		calc_expr, ok_c = _parse_calc_sum_slice(alloc, segs[1], sf, bag, allow_size_kw = true, depth = depth + 1)
 		if !ok_c {
 			return nil, false
 		}
 	}
 
-	node, err := arena.alloc_clone(a, Math_Expr{
+	node, err := new_clone(Math_Expr{
 		span      = fn.span,
 		kind      = .Calc_Size,
 		func_kind = .Calc_Size,
 		ident     = basis_ident,
 		left      = basis_expr,
 		right     = calc_expr,
-	})
+	}, alloc)
 	if err != nil {
 		return nil, false
 	}
@@ -525,7 +542,7 @@ _check_math_arity :: proc "contextless" (fk: Math_Func_Kind, n: int) -> bool {
 
 @(private = "file", require_results)
 _parse_calc_sum_slice :: proc(
-	a: ^arena.Arena,
+	alloc: mem.Allocator,
 	vals: []css_ast.Component_Value,
 	sf: ^source.Source_File,
 	bag: ^diag.Diag_Bag,
@@ -546,7 +563,7 @@ _parse_calc_sum_slice :: proc(
 	c := Math_Cursor{
 		vals          = vals,
 		pos           = 0,
-		a             = a,
+		alloc         = alloc,
 		sf            = sf,
 		bag           = bag,
 		allow_size_kw = allow_size_kw,
@@ -600,13 +617,13 @@ _parse_sum :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
 		if !rhs_ok {
 			return nil, false
 		}
-		node, err := arena.alloc_clone(c.a, Math_Expr{
+		node, err := new_clone(Math_Expr{
 			span  = sp.merge(lhs.span, rhs.span),
 			kind  = .Binary,
 			op    = op,
 			left  = lhs,
 			right = rhs,
-		})
+		}, c.alloc)
 		if err != nil {
 			return nil, false
 		}
@@ -642,13 +659,13 @@ _parse_product :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
 		if !rhs_ok {
 			return nil, false
 		}
-		node, err := arena.alloc_clone(c.a, Math_Expr{
+		node, err := new_clone(Math_Expr{
 			span  = sp.merge(lhs.span, rhs.span),
 			kind  = .Binary,
 			op    = op,
 			left  = lhs,
 			right = rhs,
-		})
+		}, c.alloc)
 		if err != nil {
 			return nil, false
 		}
@@ -692,11 +709,11 @@ _parse_value :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
 	if !negate {
 		return inner, true
 	}
-	node, err := arena.alloc_clone(c.a, Math_Expr{
+	node, err := new_clone(Math_Expr{
 		span = sp.merge(sign_start, inner.span),
 		kind = .Neg,
 		left = inner,
-	})
+	}, c.alloc)
 	if err != nil {
 		return nil, false
 	}
@@ -710,11 +727,11 @@ _parse_primary_value :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
 	#partial switch cv.kind {
 	case .Number:
 		c.pos += 1
-		node, err := arena.alloc_clone(c.a, Math_Expr{
+		node, err := new_clone(Math_Expr{
 			span  = cv.span,
 			kind  = .Number,
 			value = cv.payload.num,
-		})
+		}, c.alloc)
 		if err != nil {
 			return nil, false
 		}
@@ -722,11 +739,11 @@ _parse_primary_value :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
 
 	case .Percentage:
 		c.pos += 1
-		node, err := arena.alloc_clone(c.a, Math_Expr{
+		node, err := new_clone(Math_Expr{
 			span  = cv.span,
 			kind  = .Percentage,
 			value = cv.payload.num,
-		})
+		}, c.alloc)
 		if err != nil {
 			return nil, false
 		}
@@ -738,12 +755,12 @@ _parse_primary_value :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
 			_emit_diag(c.bag, c.sf, css_syntax.DIAG_C_INVALID_CALC, cv.span, "unknown_calc_unit", expected = "<dimension>")
 			return nil, false
 		}
-		node, err := arena.alloc_clone(c.a, Math_Expr{
+		node, err := new_clone(Math_Expr{
 			span  = cv.span,
 			kind  = .Dimension,
 			unit  = cv.unit,
 			value = cv.payload.num,
-		})
+		}, c.alloc)
 		if err != nil {
 			return nil, false
 		}
@@ -753,23 +770,23 @@ _parse_primary_value :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
 		c.pos += 1
 		ident := _cv_ident_text(cv, c.sf)
 		if c.allow_size_kw && css_syntax.ascii_ieq(ident, "size") {
-			node, err := arena.alloc_clone(c.a, Math_Expr{
+			node, err := new_clone(Math_Expr{
 				span  = cv.span,
 				kind  = .Size_Keyword,
 				ident = ident,
-			})
+			}, c.alloc)
 			if err != nil {
 				return nil, false
 			}
 			return node, true
 		}
 		if mc, ok_c := _lookup_math_constant(ident); ok_c {
-			node, err := arena.alloc_clone(c.a, Math_Expr{
+			node, err := new_clone(Math_Expr{
 				span     = cv.span,
 				kind     = .Constant,
 				constant = mc,
 				ident    = ident,
-			})
+			}, c.alloc)
 			if err != nil {
 				return nil, false
 			}
@@ -785,7 +802,7 @@ _parse_primary_value :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
 			_emit_diag(c.bag, c.sf, css_syntax.DIAG_C_INVALID_CALC, cv.span, "expected_paren_block", expected = "( <calc-sum> )")
 			return nil, false
 		}
-		return _parse_calc_sum_slice(c.a, blk.values, c.sf, c.bag, c.allow_size_kw, c.depth + 1)
+		return _parse_calc_sum_slice(c.alloc, blk.values, c.sf, c.bag, c.allow_size_kw, c.depth + 1)
 
 	case .Function:
 		c.pos += 1
@@ -795,7 +812,7 @@ _parse_primary_value :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
 			return nil, false
 		}
 		if _, is_math := lookup_math_func(fn.name); is_math {
-			return _parse_math_function(c.a, fn, c.sf, c.bag, c.allow_size_kw, c.depth + 1)
+			return _parse_math_function(c.alloc, fn, c.sf, c.bag, c.allow_size_kw, c.depth + 1)
 		}
 		// Dynamic runtime functions allowed inside math expressions: var(), env(), sibling-index(), sibling-count(), anchor-size(), custom `--fn()`.
 		if css_syntax.ascii_ieq(fn.name, "var") ||
@@ -805,11 +822,11 @@ _parse_primary_value :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
 			css_syntax.ascii_ieq(fn.name, "anchor-size") ||
 			css_syntax.ascii_ieq(fn.name, "random") ||
 			(.Is_Custom_Func in fn.flags) {
-			node, err := arena.alloc_clone(c.a, Math_Expr{
+			node, err := new_clone(Math_Expr{
 				span  = cv.span,
 				kind  = .Var_Ref,
 				ident = fn.name,
-			})
+			}, c.alloc)
 			if err != nil {
 				return nil, false
 			}
@@ -820,11 +837,11 @@ _parse_primary_value :: proc(c: ^Math_Cursor) -> (^Math_Expr, bool) {
 
 	case .Attr_Function, .If_Function:
 		c.pos += 1
-		node, err := arena.alloc_clone(c.a, Math_Expr{
+		node, err := new_clone(Math_Expr{
 			span  = cv.span,
 			kind  = .Var_Ref,
 			ident = "attr" if cv.kind == .Attr_Function else "if",
-		})
+		}, c.alloc)
 		if err != nil {
 			return nil, false
 		}

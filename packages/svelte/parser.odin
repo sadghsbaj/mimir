@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package mimir_svelte
 
+import "base:intrinsics"
 import "core:mem"
 import "core:unicode/utf8"
 import "mimir:arena"
@@ -34,6 +35,7 @@ Open_Entry :: struct {
 	lower_name: string,
 	known_tag:  html.Known_Tag,
 	namespace:  Namespace,
+	bucket:     u8,
 	is_comp:    bool,
 }
 
@@ -43,9 +45,57 @@ SEEN_ATTRS_INLINE_CAP :: 16
 @(private = "file")
 Seen_Attrs :: struct {
 	inline_buf: [SEEN_ATTRS_INLINE_CAP]string,
+	overflow:   ^map[string]struct{},
 	inline_len: int,
-	use_set:    bool,
-	set:        map[string]struct{},
+}
+
+@(private = "file")
+Scratch :: struct($T: typeid) {
+	data: [^]T,
+	len:  int,
+	cap:  int,
+}
+
+@(private = "file", require_results)
+scratch_push :: #force_inline proc(p: ^Parser, s: ^Scratch($T), val: T) -> bool #no_bounds_check {
+	n := s.len
+	if intrinsics.likely(n < s.cap) {
+		s.data[n] = val
+		s.len = n + 1
+		return true
+	}
+	return _scratch_push_grow(p, s, val)
+}
+
+@(private = "file", cold, require_results)
+_scratch_push_grow :: #force_no_inline proc(p: ^Parser, s: ^Scratch($T), val: T) -> bool #no_bounds_check {
+	new_cap := max(s.cap * 2, 32)
+	buf, err := arena.alloc_slice(p.a, T, new_cap)
+	if err != nil {
+		emit_oom(p)
+		return false
+	}
+	if s.len > 0 {
+		copy(buf[:s.len], s.data[:s.len])
+	}
+	s.data = raw_data(buf)
+	s.cap = new_cap
+	s.data[s.len] = val
+	s.len += 1
+	return true
+}
+
+@(private = "file")
+scratch_truncate :: #force_inline proc "contextless" (s: ^Scratch($T), new_len: int) {
+	s.len = new_len
+}
+
+@(private = "file", require_results)
+scratch_slice :: #force_inline proc "contextless" (s: ^Scratch($T), base: int) -> []T #no_bounds_check {
+	if s.len <= base {
+		return nil
+	}
+	return s.data[base:s.len]
 }
 
 @(private = "file")
@@ -70,10 +120,12 @@ Parser :: struct {
 	recovery_limit_emitted: bool,
 	depth_limit_emitted:    bool,
 	open_block_counts:      [5]u32,
-	open_stack:             [dynamic]Open_Entry,
-	node_scratch:           [dynamic]Node,
-	attr_scratch:           [dynamic]Attr_Item,
-	part_scratch:           [dynamic]Attribute_Part,
+	open_tag_buckets:       [128]u16,
+	open_stack:             Scratch(Open_Entry),
+	node_scratch:           Scratch(Node),
+	attr_scratch:           Scratch(Attr_Item),
+	part_scratch:           Scratch(Attribute_Part),
+	js_sess:                ^js_parser.Embedded_Session,
 	doc:                    ^Document,
 	extra_scripts:          [dynamic]^Script_Block,
 	extra_styles:           [dynamic]^Style_Block,
@@ -194,6 +246,11 @@ parse :: proc(
 		return Parse_Result{doc = nil, has_errors = true, oom_hit = true}
 	}
 
+	open_inline: [32]Open_Entry = ---
+	node_inline: [64]Node = ---
+	attr_inline: [16]Attr_Item = ---
+	part_inline: [16]Attribute_Part = ---
+
 	p := Parser{
 		a              = a,
 		alloc          = alloc,
@@ -208,12 +265,12 @@ parse :: proc(
 		max_recoveries = max_rec,
 		next_id        = 1,
 		is_ts          = (sf != nil && source.descriptor_is_ts(sf.desc)) || prescan_has_typescript(work_text),
+		open_stack     = Scratch(Open_Entry){data = raw_data(open_inline[:]), cap = len(open_inline)},
+		node_scratch   = Scratch(Node){data = raw_data(node_inline[:]), cap = len(node_inline)},
+		attr_scratch   = Scratch(Attr_Item){data = raw_data(attr_inline[:]), cap = len(attr_inline)},
+		part_scratch   = Scratch(Attribute_Part){data = raw_data(part_inline[:]), cap = len(part_inline)},
 		doc            = doc,
 	}
-	p.open_stack.allocator = alloc
-	p.node_scratch.allocator = alloc
-	p.attr_scratch.allocator = alloc
-	p.part_scratch.allocator = alloc
 	p.extra_scripts.allocator = alloc
 	p.extra_styles.allocator = alloc
 
@@ -359,15 +416,11 @@ alloc_struct :: proc(p: ^Parser, val: $T) -> ^T {
 }
 
 @(private = "file", require_results)
-append_node :: proc(p: ^Parser, list: ^[dynamic]Node, n: Node) -> bool {
-	if n == nil || p.oom_hit {
+append_node :: #force_inline proc(p: ^Parser, list: ^Scratch(Node), n: Node) -> bool {
+	if n == nil || intrinsics.unlikely(p.oom_hit) {
 		return !p.oom_hit
 	}
-	if _, err := append(list, n); err != nil {
-		emit_oom(p)
-		return false
-	}
-	return true
+	return scratch_push(p, list, n)
 }
 
 @(private = "file", require_results)
@@ -436,9 +489,59 @@ active_bag :: proc "contextless" (p: ^Parser) -> ^diag.Diag_Bag {
 	return nil if p.opts.loose else p.bag
 }
 
+@(private = "file", require_results)
+ensure_js_session :: #force_inline proc(p: ^Parser) -> ^js_parser.Embedded_Session {
+	if intrinsics.likely(p.js_sess != nil) {
+		return p.js_sess
+	}
+	return _init_js_session_slow(p)
+}
+
+@(private = "file", cold, require_results)
+_init_js_session_slow :: #force_no_inline proc(p: ^Parser) -> ^js_parser.Embedded_Session {
+	sess, err := arena.alloc_uninit(p.a, js_parser.Embedded_Session)
+	if err != nil {
+		emit_oom(p)
+		return nil
+	}
+	js_parser.embedded_session_init(sess, p.a, p.host_sf, js_section_desc(p), active_bag(p), js_parse_opts(p))
+	p.js_sess = sess
+	return sess
+}
+
 // =============================================================================
 // Open Stack & Closing-Tag / Block-Delimiter Inspection
 // =============================================================================
+
+@(private = "file", require_results)
+tag_hash_bucket_ci :: #force_inline proc "contextless" (name: string) -> u8 #no_bounds_check {
+	h := u32(2166136261)
+	for i in 0 ..< len(name) {
+		b := name[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 32
+		}
+		h = (h ~ u32(b)) * 16777619
+	}
+	return u8(h & 127)
+}
+
+@(private = "file", require_results)
+is_svelte_void_element_ci :: proc "contextless" (raw_tag: string) -> bool #no_bounds_check {
+	n := len(raw_tag)
+	if n == 0 || n > 10 {
+		return false
+	}
+	buf: [10]u8 = ---
+	for i in 0 ..< n {
+		b := raw_tag[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 32
+		}
+		buf[i] = b
+	}
+	return is_svelte_void_element(string(buf[:n]))
+}
 
 @(private = "file", require_results)
 _open_kind_block_idx :: #force_inline proc "contextless" (k: Open_Kind) -> (idx: int, is_block: bool) {
@@ -453,29 +556,39 @@ _open_kind_block_idx :: #force_inline proc "contextless" (k: Open_Kind) -> (idx:
 }
 
 @(private = "file", require_results)
-push_open :: proc(p: ^Parser, entry: Open_Entry) -> bool {
-	if _, err := append(&p.open_stack, entry); err != nil {
-		emit_oom(p)
+push_open :: #force_inline proc(p: ^Parser, entry: Open_Entry) -> bool #no_bounds_check {
+	e := entry
+	idx, is_block := _open_kind_block_idx(e.kind)
+	if !is_block {
+		name := e.lower_name if len(e.lower_name) > 0 else e.tag_name
+		e.bucket = tag_hash_bucket_ci(name)
+	}
+	if !scratch_push(p, &p.open_stack, e) {
 		return false
 	}
-	if idx, ok := _open_kind_block_idx(entry.kind); ok {
+	if is_block {
 		p.open_block_counts[idx] += 1
+	} else {
+		p.open_tag_buckets[e.bucket] += 1
 	}
 	return true
 }
 
 @(private = "file")
-pop_open :: proc(p: ^Parser) {
-	if len(p.open_stack) > 0 {
-		entry := pop(&p.open_stack)
+pop_open :: #force_inline proc "contextless" (p: ^Parser) #no_bounds_check {
+	if p.open_stack.len > 0 {
+		p.open_stack.len -= 1
+		entry := p.open_stack.data[p.open_stack.len]
 		if idx, ok := _open_kind_block_idx(entry.kind); ok {
 			p.open_block_counts[idx] -= 1
+		} else {
+			p.open_tag_buckets[entry.bucket] -= 1
 		}
 	}
 }
 
 @(private = "file", require_results)
-tag_names_match :: proc(open: Open_Entry, close_raw: string, close_lower: string) -> bool {
+tag_names_match :: proc(open: Open_Entry, close_raw: string) -> bool {
 	if open.kind == .Component {
 		return open.tag_name == close_raw
 	}
@@ -483,7 +596,7 @@ tag_names_match :: proc(open: Open_Entry, close_raw: string, close_lower: string
 		return open.tag_name == close_raw
 	}
 	if open.kind == .Slot_Element {
-		return close_lower == "slot"
+		return html.ascii_eq_ignore_case(close_raw, "slot")
 	}
 	if open.kind != .Element {
 		return false
@@ -506,20 +619,23 @@ tag_names_match :: proc(open: Open_Entry, close_raw: string, close_lower: string
 			return open.tag_name == close_raw
 		}
 	}
-	return open.lower_name == close_lower
+	return html.ascii_eq_ignore_case(open.lower_name, close_raw)
 }
 
 // Return index on `p.open_stack` of the nearest enclosing open element matching `close_raw`
 // without crossing a control-flow block boundary. Returns -1 if not found.
 @(private = "file", require_results)
-find_matching_open_element :: proc(p: ^Parser, close_raw: string, close_lower: string) -> int {
-	for i := len(p.open_stack) - 1; i >= 0; i -= 1 {
-		e := p.open_stack[i]
+find_matching_open_element :: proc(p: ^Parser, close_raw: string, bucket: u8) -> int #no_bounds_check {
+	if p.open_tag_buckets[bucket] == 0 {
+		return -1
+	}
+	for i := p.open_stack.len - 1; i >= 0; i -= 1 {
+		e := p.open_stack.data[i]
 		#partial switch e.kind {
 		case .If_Block, .Each_Block, .Await_Block, .Key_Block, .Snippet_Block:
 			return -1
 		}
-		if tag_names_match(e, close_raw, close_lower) {
+		if e.bucket == bucket && tag_names_match(e, close_raw) {
 			return i
 		}
 	}
@@ -639,12 +755,10 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 		return nil
 	}
 
-	mark := len(p.node_scratch)
-	defer if len(p.node_scratch) > mark {
-		resize(&p.node_scratch, mark)
-	}
+	mark := p.node_scratch.len
+	defer scratch_truncate(&p.node_scratch, mark)
 
-	for !sc_at_eof(&p.sc) && !p.oom_hit {
+	for !sc_at_eof(&p.sc) && !p.oom_hit && !p.recovery_limit_emitted {
 		loop_start := p.sc.pos
 		b := sc_peek(&p.sc)
 
@@ -661,33 +775,34 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 			// Closing tag `</...>`
 			if sc_starts_with(&p.sc, "</") {
 				if close_raw, has_name := peek_close_tag_name(&p.sc); has_name {
-					close_lower, oom := ascii_lower_in_arena(p.a, close_raw)
-					if oom {
-						emit_oom(p)
-						break
-					}
-					// If this closing tag matches an open ancestor element, stop fragment so parent consumes it!
-					if find_matching_open_element(p, close_raw, close_lower) >= 0 {
+					// O(1) hash-bucket filter rejects stray closing tags without scanning `open_stack` or allocating.
+					bucket := tag_hash_bucket_ci(close_raw)
+					if find_matching_open_element(p, close_raw, bucket) >= 0 {
 						break
 					}
 					// Otherwise check HTML implicit-close on end tag (e.g. `<p>text</div>`).
 					// Already covered if ancestor is on stack! If NOT on stack, this is a stray/mismatched closing tag.
 					end_start := p.sc.pos
 					consume_closing_tag(p)
-					if is_svelte_void_element(close_lower) {
+					end_span := sc_span(&p.sc, end_start, p.sc.pos)
+					if !check_recovery(p, end_span) {
+						p.sc.pos = p.sc.end
+						break
+					}
+					if is_svelte_void_element_ci(close_raw) {
 						emit_error(
 							p,
 							DIAG_H_SVELTE_VOID_ELEMENT_END_TAG,
-							sc_span(&p.sc, end_start, p.sc.pos),
+							end_span,
 							"svelte.void_element_end_tag",
 							"void element cannot have a closing tag",
 							found = close_raw,
 						)
-					} else if len(p.open_stack) > 0 {
+					} else if p.open_stack.len > 0 {
 						emit_error(
 							p,
 							DIAG_H_SVELTE_MISMATCHED_END_TAG,
-							sc_span(&p.sc, end_start, p.sc.pos),
+							end_span,
 							"svelte.mismatched_end_tag",
 							"closing tag does not match any open element",
 							found = close_raw,
@@ -696,7 +811,7 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 						emit_error(
 							p,
 							DIAG_H_SVELTE_STRAY_END_TAG,
-							sc_span(&p.sc, end_start, p.sc.pos),
+							end_span,
 							"svelte.stray_end_tag",
 							"unexpected stray closing tag",
 							found = close_raw,
@@ -710,7 +825,12 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 				// Bare `</` with no valid tag name: treat as stray bogus.
 				end_start := p.sc.pos
 				consume_closing_tag(p)
-				emit_error(p, DIAG_H_SVELTE_STRAY_END_TAG, sc_span(&p.sc, end_start, p.sc.pos), "svelte.stray_end_tag", "malformed closing tag")
+				end_span := sc_span(&p.sc, end_start, p.sc.pos)
+				if !check_recovery(p, end_span) {
+					p.sc.pos = p.sc.end
+					break
+				}
+				emit_error(p, DIAG_H_SVELTE_STRAY_END_TAG, end_span, "svelte.stray_end_tag", "malformed closing tag")
 				if !append_node(p, &p.node_scratch, make_bogus(p, end_start, p.sc.pos, DIAG_H_SVELTE_STRAY_END_TAG)) {
 					break
 				}
@@ -748,8 +868,8 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 			next_b := sc_peek(&p.sc, 1)
 			if html.is_ascii_alpha(next_b) || next_b == '$' || next_b == '_' || next_b >= 0x80 {
 				// Check HTML implicit closing on start tag (e.g. `<p>a<p>b`, `<li>a<li>b`) when top of stack is an HTML element.
-				if len(p.open_stack) > 0 {
-					top := p.open_stack[len(p.open_stack) - 1]
+				if p.open_stack.len > 0 {
+					top := p.open_stack.data[p.open_stack.len - 1]
 					if top.kind == .Element && top.namespace == .Html && top.known_tag != .Unknown {
 						next_tag := peek_open_tag_name(&p.sc)
 						if len(next_tag) > 0 {
@@ -816,10 +936,10 @@ parse_fragment :: proc(p: ^Parser, depth: u32, ns: Namespace) -> []Node {
 		}
 	}
 
-	if len(p.node_scratch) == mark {
+	if p.node_scratch.len == mark {
 		return nil
 	}
-	out, serr := arena.alloc_slice_clone_fast(p.a, p.node_scratch[mark:])
+	out, serr := arena.alloc_slice_clone_fast(p.a, scratch_slice(&p.node_scratch, mark))
 	if serr != nil {
 		emit_oom(p)
 		return nil
@@ -1039,7 +1159,7 @@ parse_element_or_special :: proc(p: ^Parser, depth: u32, ns: Namespace) -> Node 
 	}
 
 	// Top-level `<script>` and `<style>` blocks (depth == 0 and open_stack empty).
-	is_top_level := depth == 0 && len(p.open_stack) == 0
+	is_top_level := depth == 0 && p.open_stack.len == 0
 	if is_top_level && lower_name == "script" {
 		parse_top_level_script(p, open_start, open_name_span)
 		return nil
@@ -1451,12 +1571,7 @@ try_consume_matching_close :: proc(p: ^Parser, open: Open_Entry) -> (matched: bo
 	if !ok {
 		return false, sp.SPAN_NONE, sp.SPAN_NONE
 	}
-	close_lower, oom := ascii_lower_in_arena(p.a, close_raw)
-	if oom {
-		emit_oom(p)
-		return false, sp.SPAN_NONE, sp.SPAN_NONE
-	}
-	if !tag_names_match(open, close_raw, close_lower) {
+	if !tag_names_match(open, close_raw) {
 		return false, sp.SPAN_NONE, sp.SPAN_NONE
 	}
 
@@ -1488,13 +1603,11 @@ consume_closing_tag :: proc(p: ^Parser) {
 
 @(private = "file", require_results)
 parse_interpolated_rawtext :: proc(p: ^Parser, lower_tag: string) -> []Node {
-	mark := len(p.node_scratch)
-	defer if len(p.node_scratch) > mark {
-		resize(&p.node_scratch, mark)
-	}
+	mark := p.node_scratch.len
+	defer scratch_truncate(&p.node_scratch, mark)
 	tlen := len(lower_tag)
 
-	for !sc_at_eof(&p.sc) && !p.oom_hit {
+	for !sc_at_eof(&p.sc) && !p.oom_hit && !p.recovery_limit_emitted {
 		// Stop before matching `</lower_tag\s*>`.
 		if p.sc.pos + 2 + tlen <= p.sc.end && p.sc.src[p.sc.pos] == '<' && p.sc.src[p.sc.pos + 1] == '/' {
 			if html.ascii_eq_ignore_case(p.sc.src[p.sc.pos + 2:p.sc.pos + 2 + tlen], lower_tag) {
@@ -1562,10 +1675,10 @@ parse_interpolated_rawtext :: proc(p: ^Parser, lower_tag: string) -> []Node {
 		}
 	}
 
-	if len(p.node_scratch) == mark {
+	if p.node_scratch.len == mark {
 		return nil
 	}
-	out, serr := arena.alloc_slice_clone_fast(p.a, p.node_scratch[mark:])
+	out, serr := arena.alloc_slice_clone_fast(p.a, scratch_slice(&p.node_scratch, mark))
 	if serr != nil {
 		emit_oom(p)
 		return nil
@@ -1610,7 +1723,10 @@ parse_top_level_script :: proc(p: ^Parser, open_start: int, open_name_span: sp.S
 				lang = val
 				if html.ascii_eq_ignore_case(val, "ts") || html.ascii_eq_ignore_case(val, "typescript") {
 					is_ts = true
-					p.is_ts = true
+					if !p.is_ts {
+						p.is_ts = true
+						p.js_sess = nil
+					}
 				}
 			}
 		case "generics":
@@ -1808,14 +1924,27 @@ parse_top_level_style :: proc(p: ^Parser, open_start: int, open_name_span: sp.Sp
 
 @(private = "file", require_results)
 parse_tag_attrs :: proc(p: ^Parser, is_static_only: bool) -> (attrs: []Attr_Item, self_closing: bool, unclosed: bool) {
-	mark := len(p.attr_scratch)
-	defer if len(p.attr_scratch) > mark {
-		resize(&p.attr_scratch, mark)
+	// Zero-attribute fast-exit before touching `Seen_Attrs` or `p.attr_scratch`.
+	if !sc_at_eof(&p.sc) {
+		b0 := sc_peek(&p.sc)
+		if b0 == '>' {
+			p.sc.pos += 1
+			return nil, false, false
+		}
+		if b0 == '/' && sc_peek(&p.sc, 1) == '>' {
+			p.sc.pos += 2
+			return nil, true, false
+		}
 	}
 
-	seen_attrs: Seen_Attrs
+	mark := p.attr_scratch.len
+	defer scratch_truncate(&p.attr_scratch, mark)
 
-	for !sc_at_eof(&p.sc) && !p.oom_hit {
+	seen_attrs: Seen_Attrs = ---
+	seen_attrs.overflow = nil
+	seen_attrs.inline_len = 0
+
+	for !sc_at_eof(&p.sc) && !p.oom_hit && !p.recovery_limit_emitted {
 		loop_start := p.sc.pos
 		unterm, c_start := sc_skip_tag_ws_and_comments(&p.sc)
 		if unterm {
@@ -1893,8 +2022,7 @@ parse_tag_attrs :: proc(p: ^Parser, is_static_only: bool) -> (attrs: []Attr_Item
 
 			item := parse_curly_attr_item(p, &seen_attrs)
 			if item != nil {
-				if _, aerr := append(&p.attr_scratch, item); aerr != nil {
-					emit_oom(p)
+				if !scratch_push(p, &p.attr_scratch, item) {
 					break
 				}
 			}
@@ -1903,15 +2031,20 @@ parse_tag_attrs :: proc(p: ^Parser, is_static_only: bool) -> (attrs: []Attr_Item
 
 		// Unexpected lone `/`, stray punctuation, or NUL byte inside opening tag.
 		if b == '/' || b == '=' || b == '"' || b == '\'' || b == '}' || b == 0 {
-			emit_error(p, DIAG_H_SVELTE_INVALID_ATTR_NAME, sc_span(&p.sc, p.sc.pos, p.sc.pos + 1), "svelte.invalid_attr_name", "unexpected character in attribute list")
+			bad_span := sc_span(&p.sc, p.sc.pos, p.sc.pos + 1)
+			if !check_recovery(p, bad_span) {
+				unclosed = true
+				p.sc.pos = p.sc.end
+				break
+			}
+			emit_error(p, DIAG_H_SVELTE_INVALID_ATTR_NAME, bad_span, "svelte.invalid_attr_name", "unexpected character in attribute list")
 			p.sc.pos += 1
 			continue
 		}
 
 		item := parse_named_attr_or_directive(p, is_static_only, &seen_attrs)
 		if item != nil {
-			if _, aerr := append(&p.attr_scratch, item); aerr != nil {
-				emit_oom(p)
+			if !scratch_push(p, &p.attr_scratch, item) {
 				break
 			}
 		}
@@ -1922,10 +2055,10 @@ parse_tag_attrs :: proc(p: ^Parser, is_static_only: bool) -> (attrs: []Attr_Item
 		}
 	}
 
-	if len(p.attr_scratch) == mark {
+	if p.attr_scratch.len == mark {
 		return nil, self_closing, unclosed
 	}
-	out, serr := arena.alloc_slice_clone_fast(p.a, p.attr_scratch[mark:])
+	out, serr := arena.alloc_slice_clone_fast(p.a, scratch_slice(&p.attr_scratch, mark))
 	if serr != nil {
 		emit_oom(p)
 		return nil, self_closing, unclosed
@@ -2428,13 +2561,11 @@ parse_attr_value :: proc(
 		p.sc.pos += 1
 		content_start := p.sc.pos
 
-		mark := len(p.part_scratch)
-		defer if len(p.part_scratch) > mark {
-			resize(&p.part_scratch, mark)
-		}
+		mark := p.part_scratch.len
+		defer scratch_truncate(&p.part_scratch, mark)
 
 		closed := false
-		for !sc_at_eof(&p.sc) && !p.oom_hit {
+		for !sc_at_eof(&p.sc) && !p.oom_hit && !p.recovery_limit_emitted {
 			c := sc_peek(&p.sc)
 			if c == q {
 				p.sc.pos += 1
@@ -2455,8 +2586,7 @@ parse_attr_value :: proc(
 						expr_span = sp.SPAN_NONE,
 					}, .Expression_Tag)
 					if et != nil {
-						if _, aerr := append(&p.part_scratch, et); aerr != nil {
-							emit_oom(p)
+						if !scratch_push(p, &p.part_scratch, Attribute_Part(et)) {
 							break
 						}
 					}
@@ -2472,8 +2602,7 @@ parse_attr_value :: proc(
 					expr      = expr,
 				}, .Expression_Tag)
 				if et != nil {
-					if _, aerr := append(&p.part_scratch, et); aerr != nil {
-						emit_oom(p)
+					if !scratch_push(p, &p.part_scratch, Attribute_Part(et)) {
 						break
 					}
 				}
@@ -2508,8 +2637,7 @@ parse_attr_value :: proc(
 				value  = decoded,
 			}, .Text)
 			if tn != nil {
-				if _, aerr := append(&p.part_scratch, tn); aerr != nil {
-					emit_oom(p)
+				if !scratch_push(p, &p.part_scratch, Attribute_Part(tn)) {
 					break
 				}
 			}
@@ -2519,20 +2647,18 @@ parse_attr_value :: proc(
 			emit_error(p, DIAG_H_SVELTE_UNTERMINATED_ATTR, sc_span(&p.sc, vstart, p.sc.pos), "svelte.unterminated_attr", "unterminated quoted attribute value")
 		}
 		// Empty quoted string `""` produces a single empty Text part matching Svelte AST.
-		if len(p.part_scratch) == mark && !p.oom_hit {
+		if p.part_scratch.len == mark && !p.oom_hit {
 			tn := alloc_node(p, Text{
 				header = Node_Header{span = sc_span(&p.sc, content_start, content_start)},
 				raw    = "",
 				value  = "",
 			}, .Text)
 			if tn != nil {
-				if _, aerr := append(&p.part_scratch, tn); aerr != nil {
-					emit_oom(p)
-				}
+				_ = scratch_push(p, &p.part_scratch, Attribute_Part(tn))
 			}
 		}
-		if len(p.part_scratch) > mark {
-			sl, serr := arena.alloc_slice_clone_fast(p.a, p.part_scratch[mark:])
+		if p.part_scratch.len > mark {
+			sl, serr := arena.alloc_slice_clone_fast(p.a, scratch_slice(&p.part_scratch, mark))
 			if serr == nil {
 				parts = sl
 			} else {
@@ -2544,12 +2670,10 @@ parse_attr_value :: proc(
 
 	// 3. Unquoted attribute value (`a=foo`, `a=x{y}z`, `<div a=/>`).
 	vstart := p.sc.pos
-	mark := len(p.part_scratch)
-	defer if len(p.part_scratch) > mark {
-		resize(&p.part_scratch, mark)
-	}
+	mark := p.part_scratch.len
+	defer scratch_truncate(&p.part_scratch, mark)
 
-	for !sc_at_eof(&p.sc) && !p.oom_hit {
+	for !sc_at_eof(&p.sc) && !p.oom_hit && !p.recovery_limit_emitted {
 		c := sc_peek(&p.sc)
 		if html.is_html_whitespace(c) || c == '>' || c == '"' || c == '\'' || c == '=' || c == '<' || c == '`' {
 			break
@@ -2573,8 +2697,7 @@ parse_attr_value :: proc(
 				expr      = expr,
 			}, .Expression_Tag)
 			if et != nil {
-				if _, aerr := append(&p.part_scratch, et); aerr != nil {
-					emit_oom(p)
+				if !scratch_push(p, &p.part_scratch, Attribute_Part(et)) {
 					break
 				}
 			}
@@ -2614,15 +2737,14 @@ parse_attr_value :: proc(
 			value  = decoded,
 		}, .Text)
 		if tn != nil {
-			if _, aerr := append(&p.part_scratch, tn); aerr != nil {
-				emit_oom(p)
+			if !scratch_push(p, &p.part_scratch, Attribute_Part(tn)) {
 				break
 			}
 		}
 	}
 
-	if len(p.part_scratch) > mark {
-		sl, serr := arena.alloc_slice_clone_fast(p.a, p.part_scratch[mark:])
+	if p.part_scratch.len > mark {
+		sl, serr := arena.alloc_slice_clone_fast(p.a, scratch_slice(&p.part_scratch, mark))
 		if serr == nil {
 			parts = sl
 		} else {
@@ -2656,7 +2778,12 @@ parse_mustache :: proc(p: ^Parser, depth: u32, ns: Namespace) -> Node {
 	case ':':
 		rbrace, found := find_matching_rbrace(p.sc.src, p.sc.pos, p.sc.end)
 		p.sc.pos = rbrace + 1 if found else p.sc.end
-		emit_error(p, DIAG_H_SVELTE_UNEXPECTED_BLOCK_CLAUSE, sc_span(&p.sc, start, p.sc.pos), "svelte.unexpected_clause", "unexpected block continuation clause")
+		bspan := sc_span(&p.sc, start, p.sc.pos)
+		if !check_recovery(p, bspan) {
+			p.sc.pos = p.sc.end
+			return nil
+		}
+		emit_error(p, DIAG_H_SVELTE_UNEXPECTED_BLOCK_CLAUSE, bspan, "svelte.unexpected_clause", "unexpected block continuation clause")
 		return make_bogus(p, start, p.sc.pos, DIAG_H_SVELTE_UNEXPECTED_BLOCK_CLAUSE)
 	case '/':
 		// Distinguish `{/if}` (stray close) from `{/regex/.test(x)}` and `{// comment}` / `{/* comment */}`.
@@ -2668,7 +2795,12 @@ parse_mustache :: proc(p: ^Parser, depth: u32, ns: Namespace) -> Node {
 			if is_close {
 				rbrace, found := find_matching_rbrace(p.sc.src, p.sc.pos, p.sc.end)
 				p.sc.pos = rbrace + 1 if found else p.sc.end
-				emit_error(p, DIAG_H_SVELTE_STRAY_BLOCK_CLOSE, sc_span(&p.sc, start, p.sc.pos), "svelte.stray_block_close", "stray block closing tag with no matching opening block")
+				bspan := sc_span(&p.sc, start, p.sc.pos)
+				if !check_recovery(p, bspan) {
+					p.sc.pos = p.sc.end
+					return nil
+				}
+				emit_error(p, DIAG_H_SVELTE_STRAY_BLOCK_CLOSE, bspan, "svelte.stray_block_close", "stray block closing tag with no matching opening block")
 				return make_bogus(p, start, p.sc.pos, DIAG_H_SVELTE_STRAY_BLOCK_CLOSE)
 			}
 		}
@@ -3256,14 +3388,14 @@ parse_each_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> N
 		saved_bag_len := len(p.bag.items) if p.bag != nil else 0
 
 		// Step 1: Parse iterable expression with `disallow_ts_as = true` and `allow_sequence = false`.
-		eres := js_parser.parse_expression_prefix(
-			p.a,
-			p.host_sf,
+		sess := ensure_js_session(p)
+		if sess == nil {
+			return nil
+		}
+		eres := js_parser.embedded_session_parse_expression_prefix(
+			sess,
 			sc_host_offset(&p.sc, expr_start),
 			{.R_Curly},
-			js_section_desc(p),
-			active_bag(p),
-			js_parse_opts(p),
 			allow_sequence = false,
 			allow_await = p.opts.allow_async,
 			disallow_ts_as = true,
@@ -3405,14 +3537,14 @@ parse_each_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> N
 			p.sc.pos += 1
 			sc_skip_ws(&p.sc)
 			k_saved := len(p.bag.items) if p.bag != nil else 0
-			kres := js_parser.parse_expression_prefix(
-				p.a,
-				p.host_sf,
+			ksess := ensure_js_session(p)
+			if ksess == nil {
+				return nil
+			}
+			kres := js_parser.embedded_session_parse_expression_prefix(
+				ksess,
 				sc_host_offset(&p.sc, p.sc.pos),
 				{.R_Curly},
-				js_section_desc(p),
-				active_bag(p),
-				js_parse_opts(p),
 				allow_sequence = true,
 				allow_await = p.opts.allow_async,
 			)
@@ -3543,14 +3675,14 @@ parse_await_block :: proc(p: ^Parser, start: int, depth: u32, ns: Namespace) -> 
 	} else {
 		expr_start := p.sc.pos
 		saved_bag_len := len(p.bag.items) if p.bag != nil else 0
-		eres := js_parser.parse_expression_prefix(
-			p.a,
-			p.host_sf,
+		asess := ensure_js_session(p)
+		if asess == nil {
+			return nil
+		}
+		eres := js_parser.embedded_session_parse_expression_prefix(
+			asess,
 			sc_host_offset(&p.sc, expr_start),
 			{.R_Curly},
-			js_section_desc(p),
-			active_bag(p),
-			js_parse_opts(p),
 			allow_sequence = true,
 			allow_await = p.opts.allow_async,
 		)
@@ -4091,16 +4223,16 @@ parse_embedded_expr :: proc(
 		}
 	}
 
+	sess := ensure_js_session(p)
+	if sess == nil {
+		return nil, sc_span(&p.sc, expr_start, expr_start), false
+	}
 	saved_bag_len := len(p.bag.items) if p.bag != nil else 0
 
-	res := js_parser.parse_expression_prefix(
-		p.a,
-		p.host_sf,
+	res := js_parser.embedded_session_parse_expression_prefix(
+		sess,
 		sc_host_offset(&p.sc, expr_start),
 		{.R_Curly},
-		js_section_desc(p),
-		active_bag(p),
-		js_parse_opts(p),
 		allow_sequence = allow_sequence,
 		allow_await = p.opts.allow_async,
 	)
@@ -4136,7 +4268,11 @@ parse_embedded_expr :: proc(
 	}
 
 	// Recover to `}` without swallowing enclosing tag `>` or quoted attribute terminator.
-	_ = check_recovery(p, sc_span(&p.sc, expr_start, p.sc.pos))
+	err_end := p.sc.pos
+	if !check_recovery(p, sc_span(&p.sc, expr_start, err_end)) {
+		p.sc.pos = p.sc.end
+		return res.expr, sc_span(&p.sc, expr_start, err_end), false
+	}
 	stop_pos, found := recover_to_rbrace_or_stop(p.sc.src, p.sc.pos, p.sc.end, in_tag = in_tag, stop_quote = stop_quote)
 	if found {
 		p.sc.pos = stop_pos + 1
@@ -4414,37 +4550,67 @@ attrs_have_html_encoding :: proc "contextless" (attrs: []Attr_Item) -> bool {
 }
 
 @(private = "file", require_results)
-mark_attr_seen :: proc(p: ^Parser, seen: ^Seen_Attrs, lower_name: string) -> bool #no_bounds_check {
+mark_attr_seen :: #force_inline proc(p: ^Parser, seen: ^Seen_Attrs, lower_name: string) -> bool #no_bounds_check {
 	if len(lower_name) == 0 {
 		return false
 	}
-	if !seen.use_set {
-		for i in 0 ..< seen.inline_len {
+	if intrinsics.likely(seen.overflow == nil) {
+		n := seen.inline_len
+		if n == 0 {
+			seen.inline_buf[0] = lower_name
+			seen.inline_len = 1
+			return false
+		}
+		if n == 1 {
+			if seen.inline_buf[0] == lower_name {
+				return true
+			}
+			seen.inline_buf[1] = lower_name
+			seen.inline_len = 2
+			return false
+		}
+		for i in 0 ..< n {
 			if seen.inline_buf[i] == lower_name {
 				return true
 			}
 		}
-		if seen.inline_len < SEEN_ATTRS_INLINE_CAP {
-			seen.inline_buf[seen.inline_len] = lower_name
-			seen.inline_len += 1
+		if intrinsics.likely(n < SEEN_ATTRS_INLINE_CAP) {
+			seen.inline_buf[n] = lower_name
+			seen.inline_len = n + 1
 			return false
 		}
-		m, merr := make(map[string]struct{}, SEEN_ATTRS_INLINE_CAP * 2, p.alloc)
-		if merr != .None {
+		return _mark_attr_seen_overflow(p, seen, lower_name)
+	}
+	return _mark_attr_seen_map(p, seen.overflow, lower_name)
+}
+
+@(private = "file", cold, require_results)
+_mark_attr_seen_overflow :: #force_no_inline proc(p: ^Parser, seen: ^Seen_Attrs, lower_name: string) -> bool {
+	mp, aerr := arena.alloc(p.a, map[string]struct{})
+	if aerr != nil {
+		emit_oom(p)
+		return false
+	}
+	m, merr := make(map[string]struct{}, SEEN_ATTRS_INLINE_CAP * 2, p.alloc)
+	if merr != .None {
+		emit_oom(p)
+		return false
+	}
+	for i in 0 ..< seen.inline_len {
+		_, _, _, ierr := map_entry(&m, seen.inline_buf[i])
+		if ierr != .None {
 			emit_oom(p)
 			return false
 		}
-		seen.set = m
-		for i in 0 ..< seen.inline_len {
-			_, _, _, ierr := map_entry(&seen.set, seen.inline_buf[i])
-			if ierr != .None {
-				emit_oom(p)
-				return false
-			}
-		}
-		seen.use_set = true
 	}
-	_, _, just_inserted, aerr := map_entry(&seen.set, lower_name)
+	mp^ = m
+	seen.overflow = mp
+	return _mark_attr_seen_map(p, mp, lower_name)
+}
+
+@(private = "file", cold, require_results)
+_mark_attr_seen_map :: #force_no_inline proc(p: ^Parser, m: ^map[string]struct{}, lower_name: string) -> bool {
+	_, _, just_inserted, aerr := map_entry(m, lower_name)
 	if aerr != .None {
 		emit_oom(p)
 		return false
