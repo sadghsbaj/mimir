@@ -1345,7 +1345,7 @@ const {{
   accent = "#2563eb",
 }} = Astro.props;
 
-const activeItems = items.filter((it) => it.active);
+const activeItems: Item[] = items.filter((it: Item) => it.active);
 const maybeLead: Item | null = activeItems.length > 0 ? activeItems[0] : null;
 if (!title) return Astro.redirect("/404");
 
@@ -1366,7 +1366,7 @@ const totalCount = activeItems.length;
   <GenericList items={{activeItems}} format={{(it: Item) => formatScore(it)}} />
 
   <div class="notes">
-    {{activeItems.map((it) => (
+    {{activeItems.map((it: Item) => (
       <span class="item">{{it.label}}</span>
     ))}}
   </div>
