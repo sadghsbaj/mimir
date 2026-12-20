@@ -4,6 +4,7 @@ package fmt_md
 import "base:intrinsics"
 import "core:mem"
 import "core:strconv"
+import "core:unicode/utf8"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
@@ -734,7 +735,7 @@ _format_block :: proc(
 		_format_html_block(f, n)
 
 	case ^md.Thematic_Break:
-		if tb_after_tight_para {
+		if tb_after_tight_para || _w_on_dash_list_marker_line(&f.w) {
 			_w_write_str(&f.w, "***")
 		} else {
 			_w_write_str(&f.w, "---")
@@ -1288,7 +1289,7 @@ _format_table :: proc(f: ^Md_Fmt, tbl: ^md.Table) {
 			if f.oom_hit || f.depth_exceeded {
 				return
 			}
-			w := ir.doc_width_utf8(rendered)
+			w := _display_width_utf8(rendered)
 			cell_texts[idx] = rendered
 			cell_widths[idx] = w
 			if w > col_widths[c] {
@@ -1694,11 +1695,14 @@ _format_link_or_image :: proc(
 		_w_write_byte(&f.w, '!')
 	}
 	_w_write_byte(&f.w, '[')
+	child_start := f.w.buf.len
 	child_ctx := ctx^
 	child_ctx.in_link_label = true
 	child_ctx.line_start_ready = false
 	child_ctx.prev_emph_char = 0
 	_format_inlines(f, children, &child_ctx)
+	child_end := f.w.buf.len
+	emitted_children := string(f.w.buf.data[child_start:child_end]) if (f.w.buf.data != nil && child_end >= child_start) else ""
 	_w_write_byte(&f.w, ']')
 
 	switch kind {
@@ -1715,9 +1719,21 @@ _format_link_or_image :: proc(
 		_w_write_str(&f.w, label)
 		_w_write_byte(&f.w, ']')
 	case .Collapsed_Ref:
-		_w_write_str(&f.w, "[]")
+		if len(label) > 0 && !_md_labels_match(emitted_children, label) {
+			_w_write_byte(&f.w, '[')
+			_w_write_str(&f.w, label)
+			_w_write_byte(&f.w, ']')
+		} else {
+			_w_write_str(&f.w, "[]")
+		}
 	case .Shortcut_Ref:
-		// Label is already inside `[...]`.
+		// If backslash-escaping inside children changed the normalized label (e.g. `[foo*]` -> `[foo\*]`),
+		// upgrade to an explicit full reference link so the reference definition still matches.
+		if len(label) > 0 && !_md_labels_match(emitted_children, label) {
+			_w_write_byte(&f.w, '[')
+			_w_write_str(&f.w, label)
+			_w_write_byte(&f.w, ']')
+		}
 	}
 }
 
@@ -1871,6 +1887,28 @@ _format_text_node :: proc(
 
 	for i := 0; i < n; i += 1 {
 		c := s[i]
+
+		// 0. Preserve decoded control/whitespace entities that would alter block structure if emitted raw
+		// (e.g. `&#10;` splitting a paragraph or leading `&#9;` turning a paragraph into an indented code block).
+		if c == '\n' {
+			_w_write_str(&f.w, "&#10;")
+			continue
+		}
+		if c == '\r' {
+			_w_write_str(&f.w, "&#13;")
+			continue
+		}
+		if i == 0 && (ctx.line_start_ready || (ctx.in_heading && is_first)) {
+			if c == '\t' {
+				_w_write_str(&f.w, "&#9;")
+				continue
+			}
+			if c == ' ' {
+				_w_write_str(&f.w, "&#32;")
+				continue
+			}
+		}
+
 		need_escape := false
 
 		// 1. Line-start block-syntax disambiguation inside paragraphs.
@@ -2434,6 +2472,153 @@ _is_ascii_alnum :: #force_inline proc "contextless" (c: u8) -> bool {
 @(private = "file", require_results)
 _is_ascii_hex :: #force_inline proc "contextless" (c: u8) -> bool {
 	return _is_ascii_digit(c) || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+}
+
+@(private = "file", require_results)
+_w_on_dash_list_marker_line :: proc "contextless" (w: ^Md_Writer) -> bool {
+	if !w.at_line_start || w.prefix_len == 0 {
+		return false
+	}
+	has_dash := false
+	for i := w.prefix_len - 1; i >= 0; i -= 1 {
+		seg := _w_prefix_ptr(w, i)
+		piece := seg.first_line if !seg.used_first else seg.cont_line
+		if piece == "> " {
+			break
+		}
+		for j in 0 ..< len(piece) {
+			ch := piece[j]
+			if ch == ' ' || ch == '\t' {
+				continue
+			}
+			if ch == '-' {
+				has_dash = true
+			} else {
+				return false
+			}
+		}
+	}
+	return has_dash
+}
+
+// Compares two Markdown link labels under CommonMark §4.7 normalization (trimmed whitespace,
+// internal whitespace collapsed to a single space, ASCII case-folded).
+@(private = "file", require_results)
+_md_labels_match :: proc "contextless" (a, b: string) -> bool #no_bounds_check {
+	ia := 0
+	na := len(a)
+	for ia < na && _is_md_label_ws(a[ia]) {
+		ia += 1
+	}
+	for na > ia && _is_md_label_ws(a[na - 1]) {
+		na -= 1
+	}
+
+	ib := 0
+	nb := len(b)
+	for ib < nb && _is_md_label_ws(b[ib]) {
+		ib += 1
+	}
+	for nb > ib && _is_md_label_ws(b[nb - 1]) {
+		nb -= 1
+	}
+
+	for ia < na && ib < nb {
+		ws_a := _is_md_label_ws(a[ia])
+		ws_b := _is_md_label_ws(b[ib])
+		if ws_a || ws_b {
+			if ws_a != ws_b {
+				return false
+			}
+			for ia < na && _is_md_label_ws(a[ia]) {
+				ia += 1
+			}
+			for ib < nb && _is_md_label_ws(b[ib]) {
+				ib += 1
+			}
+			continue
+		}
+		ca := a[ia]
+		cb := b[ib]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+		ia += 1
+		ib += 1
+	}
+	return ia == na && ib == nb
+}
+
+@(private = "file", require_results)
+_is_md_label_ws :: #force_inline proc "contextless" (c: u8) -> bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// Computes terminal display column width for UTF-8 text (East Asian Wide / Fullwidth / Emoji = 2,
+// combining marks / variation selectors / ZWJ = 0, standard printable chars = 1).
+@(private = "file", require_results)
+_display_width_utf8 :: proc "contextless" (s: string) -> u32 #no_bounds_check {
+	width: u32 = 0
+	i := 0
+	n := len(s)
+	for i < n {
+		b := s[i]
+		if b < 0x80 {
+			if b >= 0x20 && b != 0x7F {
+				width += 1
+			}
+			i += 1
+			continue
+		}
+		r, size := utf8.decode_rune_in_string(s[i:])
+		if size <= 0 {
+			i += 1
+			continue
+		}
+		i += size
+		width += _rune_display_width(r)
+	}
+	return width
+}
+
+@(private = "file", require_results)
+_rune_display_width :: proc "contextless" (r: rune) -> u32 {
+	if r < 0x20 || (r >= 0x7F && r < 0xA0) {
+		return 0
+	}
+	// Combining marks, zero-width joiners, and variation selectors.
+	if (r >= 0x0300 && r <= 0x036F) ||
+	   (r >= 0x1AB0 && r <= 0x1AFF) ||
+	   (r >= 0x1DC0 && r <= 0x1DFF) ||
+	   (r >= 0x20D0 && r <= 0x20FF) ||
+	   (r >= 0xFE20 && r <= 0xFE2F) ||
+	   (r >= 0xFE00 && r <= 0xFE0F) ||
+	   (r >= 0xE0100 && r <= 0xE01EF) ||
+	   r == 0x200B || r == 0x200C || r == 0x200D || r == 0xFEFF {
+		return 0
+	}
+	// East Asian Wide / Fullwidth and Emoji pictographs.
+	if (r >= 0x1100 && r <= 0x115F) ||
+	   (r == 0x2329 || r == 0x232A) ||
+	   (r >= 0x2E80 && r <= 0x303E) ||
+	   (r >= 0x3040 && r <= 0xA4CF) ||
+	   (r >= 0xAC00 && r <= 0xD7A3) ||
+	   (r >= 0xF900 && r <= 0xFAFF) ||
+	   (r >= 0xFE10 && r <= 0xFE19) ||
+	   (r >= 0xFE30 && r <= 0xFE6F) ||
+	   (r >= 0xFF00 && r <= 0xFF60) ||
+	   (r >= 0xFFE0 && r <= 0xFFE6) ||
+	   (r >= 0x1F300 && r <= 0x1FAFF) ||
+	   (r >= 0x20000 && r <= 0x3FFFD) {
+		return 2
+	}
+	return 1
 }
 
 @(private = "file", require_results)
