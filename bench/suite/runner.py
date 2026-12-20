@@ -643,11 +643,28 @@ class DriverManager:
             return st
 
         crate_dir = self.repo_root / "bench" / "suite" / "competitors" / "astro_rs"
+        manifest_in = crate_dir / "Cargo.toml.in"
         manifest = crate_dir / "Cargo.toml"
+        work_manifest = manifest
         if not manifest.is_file():
-            st = DriverStatus(False, reason=f"skipped (astro_rs driver crate not present at {manifest})")
-            self._cache["astro_rs"] = st
-            return st
+            if not manifest_in.is_file():
+                st = DriverStatus(False, reason=f"skipped (astro_rs driver crate not present at {manifest_in})")
+                self._cache["astro_rs"] = st
+                return st
+            work_dir = self.cache_dir / "astro-rs-work"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            work_manifest = work_dir / "Cargo.toml"
+            rendered = manifest_in.read_text(encoding="utf-8").replace("ASTRO_RS_ROOT", str(ref_dir.resolve()))
+            if not work_manifest.is_file() or work_manifest.read_text(encoding="utf-8") != rendered:
+                work_manifest.write_text(rendered, encoding="utf-8")
+            src_link = work_dir / "src"
+            src_target = (crate_dir / "src").resolve()
+            if src_link.is_symlink():
+                if src_link.resolve() != src_target:
+                    src_link.unlink()
+                    src_link.symlink_to(src_target)
+            elif not src_link.exists():
+                src_link.symlink_to(src_target)
 
         cargo = find_tool("cargo")
         if not cargo:
@@ -657,7 +674,7 @@ class DriverManager:
 
         target_dir = self.cache_dir / "astro-rs-target"
         out_bin = target_dir / "release" / "astro-rs-driver"
-        src_mtime = _newest_mtime([crate_dir], (".rs", "Cargo.toml", "Cargo.lock"))
+        src_mtime = _newest_mtime([crate_dir], (".rs", "Cargo.toml", "Cargo.toml.in", "Cargo.lock"))
         need_build = not out_bin.is_file() or (not self.no_build and out_bin.stat().st_mtime < src_mtime)
 
         if need_build:
@@ -665,7 +682,7 @@ class DriverManager:
             env = self._build_env()
             env["CARGO_TARGET_DIR"] = str(target_dir)
             res = subprocess.run(
-                [cargo, "build", "--release", "--manifest-path", str(manifest)],
+                [cargo, "build", "--release", "--manifest-path", str(work_manifest)],
                 cwd=str(self.repo_root),
                 env=env,
                 stdout=subprocess.PIPE,
@@ -866,8 +883,9 @@ def _invoke_inproc_sample(
         sample = parse_driver_json_line(exec_res.stdout)
     except ValueError as exc:
         return None, str(exc)
-    # Prefer reported RSS when positive, falling back to or capping with exact os.wait4 RSS.
-    if exec_res.peak_rss_mib > sample.peak_rss_mib:
+    # Prefer self-reported /proc/self/status VmHWM when positive; Linux wait4 ru_maxrss
+    # inherits the parent Python process's HWM across fork()/posix_spawn().
+    if sample.peak_rss_mib <= 0.0 and exec_res.peak_rss_mib > 0.0:
         sample.peak_rss_mib = round(exec_res.peak_rss_mib, 3)
     return sample, ""
 
@@ -914,7 +932,8 @@ def _invoke_cold_cli_sample(
         elif exec_res.returncode != 0:
             return None, f"exit code {exec_res.returncode}: {combined[:300]}"
 
-    peak_rss = max(exec_res.peak_rss_mib, reported_rss)
+    # Prefer self-reported VmHWM when available (avoids Linux parent-fork ru_maxrss floor).
+    peak_rss = reported_rss if reported_rss > 0.0 else exec_res.peak_rss_mib
     mb_s = (reported_bytes / 1_000_000.0) / (exec_res.wall_ms / 1000.0) if exec_res.wall_ms > 0 and reported_bytes > 0 else 0.0
     sample = DriverSample(
         tool=tool,

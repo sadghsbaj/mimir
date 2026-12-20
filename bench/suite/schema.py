@@ -68,9 +68,9 @@ class DriverSample:
             max_ms=float(data["max_ms"]),
             mb_s=float(data["mb_s"]),
             peak_rss_mib=float(data["peak_rss_mib"]),
-            arena_mib=float(data.get("arena_mib", 0.0)),
-            diags=int(data.get("diags", 0)),
-            sink=int(data.get("sink", 0)),
+            arena_mib=float(data["arena_mib"]) if data.get("arena_mib") is not None else 0.0,
+            diags=int(data["diags"]) if data.get("diags") is not None else 0,
+            sink=int(data["sink"]) if data.get("sink") is not None else 0,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -171,9 +171,9 @@ class TrialSummary:
             max_ms=float(data.get("max_ms", 0.0)),
             mb_s=float(data.get("mb_s", 0.0)),
             peak_rss_mib=float(data.get("peak_rss_mib", 0.0)),
-            arena_mib=float(data.get("arena_mib", 0.0)),
-            diags=int(data.get("diags", 0)),
-            sink=int(data.get("sink", 0)),
+            arena_mib=float(data["arena_mib"]) if data.get("arena_mib") is not None else 0.0,
+            diags=int(data["diags"]) if data.get("diags") is not None else 0,
+            sink=int(data["sink"]) if data.get("sink") is not None else 0,
             trial_ms=[float(x) for x in data.get("trial_ms", [])],
             trial_rss_mib=[float(x) for x in data.get("trial_rss_mib", [])],
         )

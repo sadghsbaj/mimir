@@ -1260,9 +1260,11 @@ export function describeStatus(s: Status): string {
     _write_text(
         src_dir / "GenericList.astro",
         """---
-export interface Props<T extends { id: number }> {
-  items: T[];
-  format: (item: T) => string;
+import type { Item } from "./shared";
+
+export interface Props {
+  items: Item[];
+  format: (item: Item) => string;
   emptyLabel?: string;
 }
 
@@ -1271,7 +1273,7 @@ const { items, format, emptyLabel = "none" } = Astro.props;
 
 <ul class="list">
   {items.length > 0 ? (
-    items.map((item) => (
+    items.map((item: Item) => (
       <li class="row" data-id={item.id}>{format(item)}</li>
     ))
   ) : (
@@ -1353,7 +1355,7 @@ const totalCount = activeItems.length;
 
 <section class="card" data-comp={{COMP_ID_{i}}}>
   <header class="head">
-    <h2 transition:name="title-{i}" transition:animate="fade">{{title}} ({{summary}})</h2>
+    <h2 data-transition-name="title-{i}" data-transition-animate="fade">{{title}} ({{summary}})</h2>
     <span class="badge">{{totalCount}}</span>
   </header>
 
@@ -1361,7 +1363,7 @@ const totalCount = activeItems.length;
     <p class="focused">{{formatScore(maybeLead)}}</p>
   )}}
 
-  <GenericList items={{activeItems}} format={{(it) => formatScore(it)}} />
+  <GenericList items={{activeItems}} format={{(it: Item) => formatScore(it)}} />
 
   <div class="notes">
     {{activeItems.map((it) => (
