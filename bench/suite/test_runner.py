@@ -89,6 +89,12 @@ class TestSuitesRegistry(unittest.TestCase):
                 "fmt_toml_400k",
             ],
         )
+        for js_fmt_case in suites.SUITE_BY_NAME["fmt"].cases[:4]:
+            self.assertEqual(
+                js_fmt_case.competitors,
+                ("biome", "oxfmt"),
+                f"fmt/{js_fmt_case.name} must benchmark both biome and oxfmt",
+            )
 
         # Multi-competitor Rust suites must pass competitor name as arg 5.
         for suite_name in ("css", "json", "yaml", "fmt"):
