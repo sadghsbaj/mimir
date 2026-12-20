@@ -265,3 +265,95 @@ test_redteam_svelte_textarea_and_style_multiline_comment :: proc(t: ^testing.T) 
 	defer delete(out_st, alloc)
 	testing.expect(t, strings.contains(out_st, "/* applies to all <strong> elements,\n\t\t   that are inside <div> */"), "multi-line CSS block comment continuation must not drift")
 }
+
+@(test)
+test_redteam_svelte_expr_fast_path_flat_tags_and_scratch_spill :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Track which expressions actually hit the embedded hook.
+	Hook_Log :: struct {
+		called_unspaced: bool,
+		called_dotted:   bool,
+		called_quoted:   bool,
+		called_wide_bin: bool,
+	}
+	log_state: Hook_Log
+	spy_hook := ir.Embedded_Hook{
+		user_data = &log_state,
+		proc_ = proc(
+			user_data: rawptr,
+			lang: ir.Embedded_Lang,
+			src: string,
+			opts: ir.Format_Options,
+			a: ^arena.Arena,
+		) -> (
+			string,
+			bool,
+		) {
+			_ = lang
+			_ = opts
+			st := (^Hook_Log)(user_data)
+			trimmed := strings.trim_space(src)
+			if trimmed == "(x+1)" {
+				st.called_unspaced = true
+				out, err := arena.alloc_string(a, "(x + 1);\n")
+				return out, err == nil
+			}
+			if trimmed == "(node . id)" {
+				st.called_dotted = true
+				out, err := arena.alloc_string(a, "(node.id);\n")
+				return out, err == nil
+			}
+			if trimmed == "(a ?? 'fallback')" {
+				st.called_quoted = true
+				out, err := arena.alloc_string(a, "(a ?? \"fallback\");\n")
+				return out, err == nil
+			}
+			if trimmed == "(veryLongIdentifierName.nestedProp > anotherLongIdentifier)" ||
+			   strings.contains(trimmed, "veryLongIdentifierName.nestedProp >") {
+				st.called_wide_bin = true
+				out, err := arena.alloc_string(a, "(veryLongIdentifierName.nestedProp >\n  anotherLongIdentifier);\n")
+				return out, err == nil
+			}
+			out, err := arena.alloc_string(a, trimmed)
+			return out, err == nil
+		},
+	}
+
+	// 1. Canonical simple exprs bypass hook, while non-canonical / quoted / overflowing binops MUST hit hook.
+	src := `<section class="panel" data-active={node.active}>
+{#if visible.length > 0}
+<p>{x+1} {node . id} {node.name} {a?.b?.c} {!node.disabled} {a ?? 'fallback'}</p>
+<p>{veryLongIdentifierName.nestedProp > anotherLongIdentifier}</p>
+<p class="empty">Short flat leaf text here.</p>
+{/if}
+</section>
+`
+	narrow := ir.DEFAULT_FORMAT_OPTIONS
+	narrow.line_width = 40
+	out := _rt_expect_valid_idempotent(t, src, narrow, spy_hook, alloc)
+	defer delete(out, alloc)
+
+	testing.expect(t, log_state.called_unspaced, "unspaced binary expr must invoke embedded hook")
+	testing.expect(t, log_state.called_dotted, "spaced member chain must invoke embedded hook")
+	testing.expect(t, log_state.called_quoted, "single-quoted expr must invoke embedded hook")
+	testing.expect(t, log_state.called_wide_bin, "binary expr exceeding line_width must invoke embedded hook")
+	testing.expect(t, strings.contains(out, "{x + 1}"), "unspaced expr must be formatted")
+	testing.expect(t, strings.contains(out, "{node.id}"), "spaced member chain must be formatted")
+	testing.expect(t, strings.contains(out, `{a ?? "fallback"}`), "quoted expr must be formatted")
+	testing.expect(t, strings.contains(out, "<section\n"), "long open tag must still wrap at narrow line_width")
+	testing.expect(t, strings.contains(out, "<p class=\"empty\">\n"), "leaf <p> exceeding line_width must still wrap")
+
+	// 2. Inline token scratch spill (> 128 tokens) under ASan and idempotency.
+	sb, sb_err := strings.builder_make(alloc)
+	testing.expect_value(t, sb_err, mem.Allocator_Error.None)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "<p>")
+	for _ in 0 ..< 180 {
+		strings.write_string(&sb, "word ")
+	}
+	strings.write_string(&sb, "<span>tail</span></p>\n")
+	out_big := _rt_expect_valid_idempotent(t, strings.to_string(sb), ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_big, alloc)
+	testing.expect(t, strings.contains(out_big, "<span>tail</span>"), "spilled inline scratch must preserve all tokens")
+}
