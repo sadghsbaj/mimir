@@ -63,6 +63,7 @@ test_template_mimir_toml_valid :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.has_workspace, "template must include [workspace]")
 	testing.expect(t, cfg.has_check, "template must include [check]")
 	testing.expect(t, cfg.has_fmt, "template must include [fmt]")
+	testing.expect(t, cfg.has_lint, "template must include [lint]")
 
 	testing.expect_value(t, len(cfg.workspace.include), 1)
 	if len(cfg.workspace.include) == 1 {
@@ -90,6 +91,15 @@ test_template_mimir_toml_valid :: proc(t: ^testing.T) {
 	testing.expect_value(t, cfg.fmt.semicolons, Fmt_Semicolon_Style.Always)
 	testing.expect_value(t, cfg.fmt.trailing_commas, Fmt_Trailing_Comma_Style.All)
 	testing.expect_value(t, cfg.fmt.html_whitespace, Fmt_Html_Whitespace.Css)
+
+	testing.expect_value(t, cfg.lint.type_aware, true)
+	testing.expect_value(t, cfg.lint.typos, true)
+	testing.expect_value(t, cfg.lint.unused, true)
+	testing.expect_value(t, len(cfg.lint.entry_points), 0)
+	testing.expect_value(t, len(cfg.lint.ignore_words), 0)
+	testing.expect_value(t, len(cfg.lint.plugins), 0)
+	testing.expect_value(t, cfg.lint.warnings_as_errors, false)
+	testing.expect_value(t, len(cfg.lint.rules), 0)
 	testing.expect(t, len(cfg.project_root) > 0, "load_config_file must set project_root")
 }
 
@@ -104,6 +114,7 @@ test_valid_workspace_only_opt_in :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.has_workspace)
 	testing.expect(t, !cfg.has_check, "[check] must be optional opt-in")
 	testing.expect(t, !cfg.has_fmt, "[fmt] must be optional opt-in")
+	testing.expect(t, !cfg.has_lint, "[lint] must be optional opt-in")
 	testing.expect_value(t, len(cfg.overrides), 0)
 	testing.expect_value(t, cfg.workspace.threads, 0)
 	testing.expect_value(t, cfg.workspace.respect_gitignore, true)
@@ -749,9 +760,12 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, chk_found && chk_spec != nil && !chk_spec.required && chk_spec.allow_in_override)
 	fmt_spec, fmt_found := find_section_spec("fmt")
 	testing.expect(t, fmt_found && fmt_spec != nil && !fmt_spec.required && fmt_spec.allow_in_override)
+	lint_spec, lint_found := find_section_spec("lint")
+	testing.expect(t, lint_found && lint_spec != nil && !lint_spec.required && lint_spec.allow_in_override)
 	_, missing_found := find_section_spec("nonexistent")
 	testing.expect(t, !missing_found)
 	testing.expect(t, is_config_diag_code(DIAG_X_CFG_NOT_FOUND))
+	testing.expect(t, is_config_diag_code(DIAG_X_CFG_INVALID_PATH))
 	testing.expect(t, !is_config_diag_code(diag.DIAG_X_ENGINE_OOM))
 
 	// Full schema output.
@@ -765,9 +779,11 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(all_text, "[workspace]"))
 	testing.expect(t, strings.contains(all_text, "[check]"))
 	testing.expect(t, strings.contains(all_text, "[fmt]"))
+	testing.expect(t, strings.contains(all_text, "[lint]"))
 	testing.expect(t, strings.contains(all_text, "[[overrides]]"))
 	testing.expect(t, strings.contains(all_text, "fmt: table (optional) - override fields from [fmt]"))
-	testing.expect(t, len(all_text) < 2200, "full schema must remain compact (< 600 tokens)")
+	testing.expect(t, strings.contains(all_text, "lint: table (optional) - override fields from [lint]"))
+	testing.expect(t, len(all_text) < 2800, "full schema must remain compact (< 700 tokens)")
 
 	// Single section "workspace".
 	sb_ws: strings.Builder
@@ -780,6 +796,7 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(ws_text, "[workspace]"))
 	testing.expect(t, !strings.contains(ws_text, "[check]"))
 	testing.expect(t, !strings.contains(ws_text, "[fmt]"))
+	testing.expect(t, !strings.contains(ws_text, "[lint]"))
 
 	// Single section "check".
 	sb_chk: strings.Builder
@@ -792,6 +809,7 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(chk_text, "[check]"))
 	testing.expect(t, !strings.contains(chk_text, "[workspace]"))
 	testing.expect(t, !strings.contains(chk_text, "[fmt]"))
+	testing.expect(t, !strings.contains(chk_text, "[lint]"))
 
 	// Single section "fmt".
 	sb_fmt: strings.Builder
@@ -811,6 +829,28 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(fmt_text, `html_whitespace: "css"|"strict"|"ignore" (required, override) - HTML/Svelte/Astro whitespace sensitivity mode`))
 	testing.expect(t, !strings.contains(fmt_text, "[workspace]"))
 	testing.expect(t, !strings.contains(fmt_text, "[check]"))
+	testing.expect(t, !strings.contains(fmt_text, "[lint]"))
+
+	// Single section "lint".
+	sb_lint: strings.Builder
+	strings.builder_init(&sb_lint, alloc)
+	defer strings.builder_destroy(&sb_lint)
+	ok_lint, err_lint := write_schema(strings.to_writer(&sb_lint), "lint")
+	testing.expect(t, ok_lint)
+	testing.expect(t, err_lint == .None)
+	lint_text := strings.to_string(sb_lint)
+	testing.expect(t, strings.contains(lint_text, "[lint] (optional, overridable) - Strict-by-default multi-language linter"))
+	testing.expect(t, strings.contains(lint_text, "type_aware: bool (required, override)"))
+	testing.expect(t, strings.contains(lint_text, "typos: bool (required, override)"))
+	testing.expect(t, strings.contains(lint_text, "unused: bool (required)"))
+	testing.expect(t, strings.contains(lint_text, "entry_points: glob[] (required)"))
+	testing.expect(t, strings.contains(lint_text, "ignore_words: string[] (required)"))
+	testing.expect(t, strings.contains(lint_text, "plugins: string[] (required)"))
+	testing.expect(t, strings.contains(lint_text, "warnings_as_errors: bool (required, override)"))
+	testing.expect(t, strings.contains(lint_text, `rules: table<string, "off"|"warn"|"error"> (optional, override)`))
+	testing.expect(t, !strings.contains(lint_text, "[workspace]"))
+	testing.expect(t, !strings.contains(lint_text, "[check]"))
+	testing.expect(t, !strings.contains(lint_text, "[fmt]"))
 
 	// Single section "overrides".
 	sb_ovr: strings.Builder
@@ -823,6 +863,7 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(ovr_text, "[[overrides]]"))
 	testing.expect(t, strings.contains(ovr_text, "check: table (optional) - override fields from [check]"))
 	testing.expect(t, strings.contains(ovr_text, "fmt: table (optional) - override fields from [fmt]"))
+	testing.expect(t, strings.contains(ovr_text, "lint: table (optional) - override fields from [lint]"))
 
 	// Unknown section returns ok = false and writes nothing.
 	sb_unk: strings.Builder
@@ -1260,4 +1301,546 @@ html_whitespace = "ignroe"
 	testing.expect(t, saw_lw_oob)
 	testing.expect(t, saw_iw_oob)
 	testing.expect(t, saw_ignore_fix)
+}
+
+@(test)
+test_lint_valid_with_rules_and_spans :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	src := VALID_WORKSPACE_ONLY + `
+[lint]
+type_aware = true
+typos = true
+unused = false
+entry_points = ["src/index.ts", "src/routes/**/*.svelte"]
+ignore_words = ["mimir", "sveltekit"]
+plugins = [".mimir/plugins/no_console.odin", "scripts/foo..bar.odin"]
+warnings_as_errors = true
+
+[lint.rules]
+"no-explicit-any" = "off"
+"ts/no-floating-promises" = "warn"
+"perf/no-delete" = "error"
+`
+	cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+	defer config_destroy(&cfg)
+
+	testing.expect_value(t, st, Load_Status.Ok)
+	testing.expect(t, cfg.valid)
+	testing.expect_value(t, cfg.diags.error_count, u32(0))
+	testing.expect(t, cfg.has_workspace)
+	testing.expect(t, !cfg.has_check)
+	testing.expect(t, !cfg.has_fmt)
+	testing.expect(t, cfg.has_lint)
+
+	testing.expect_value(t, cfg.lint.type_aware, true)
+	testing.expect_value(t, cfg.lint.typos, true)
+	testing.expect_value(t, cfg.lint.unused, false)
+	testing.expect_value(t, cfg.lint.warnings_as_errors, true)
+
+	testing.expect_value(t, len(cfg.lint.entry_points), 2)
+	if len(cfg.lint.entry_points) == 2 {
+		testing.expect_value(t, cfg.lint.entry_points[0], "src/index.ts")
+		testing.expect_value(t, cfg.lint.entry_points[1], "src/routes/**/*.svelte")
+	}
+
+	testing.expect_value(t, len(cfg.lint.ignore_words), 2)
+	if len(cfg.lint.ignore_words) == 2 {
+		testing.expect_value(t, cfg.lint.ignore_words[0], "mimir")
+		testing.expect_value(t, cfg.lint.ignore_words[1], "sveltekit")
+	}
+
+	testing.expect_value(t, len(cfg.lint.plugins), 2)
+	if len(cfg.lint.plugins) == 2 {
+		testing.expect_value(t, cfg.lint.plugins[0], ".mimir/plugins/no_console.odin")
+		testing.expect_value(t, cfg.lint.plugins[1], "scripts/foo..bar.odin")
+	}
+
+	testing.expect_value(t, len(cfg.lint.rules), 3)
+	if len(cfg.lint.rules) == 3 {
+		r0 := cfg.lint.rules[0]
+		testing.expect_value(t, r0.name, "no-explicit-any")
+		testing.expect_value(t, r0.severity, Lint_Rule_Severity.Off)
+		k0, k0_ok := source.slice(&cfg.sf, r0.name_span)
+		v0, v0_ok := source.slice(&cfg.sf, r0.value_span)
+		testing.expect(t, k0_ok && v0_ok)
+		testing.expect_value(t, k0, `"no-explicit-any"`)
+		testing.expect_value(t, v0, `"off"`)
+
+		r1 := cfg.lint.rules[1]
+		testing.expect_value(t, r1.name, "ts/no-floating-promises")
+		testing.expect_value(t, r1.severity, Lint_Rule_Severity.Warn)
+		k1, k1_ok := source.slice(&cfg.sf, r1.name_span)
+		v1, v1_ok := source.slice(&cfg.sf, r1.value_span)
+		testing.expect(t, k1_ok && v1_ok)
+		testing.expect_value(t, k1, `"ts/no-floating-promises"`)
+		testing.expect_value(t, v1, `"warn"`)
+
+		r2 := cfg.lint.rules[2]
+		testing.expect_value(t, r2.name, "perf/no-delete")
+		testing.expect_value(t, r2.severity, Lint_Rule_Severity.Error)
+		k2, k2_ok := source.slice(&cfg.sf, r2.name_span)
+		v2, v2_ok := source.slice(&cfg.sf, r2.value_span)
+		testing.expect(t, k2_ok && v2_ok)
+		testing.expect_value(t, k2, `"perf/no-delete"`)
+		testing.expect_value(t, v2, `"error"`)
+	}
+
+	// Empty [lint.rules] and inline rules table both validate cleanly.
+	inline_src := VALID_WORKSPACE_ONLY + `
+[lint]
+type_aware = false
+typos = false
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+rules = { "no-eval" = "error" }
+`
+	cfg_in, st_in := parse_and_validate_bytes("mimir.toml", transmute([]u8)inline_src, alloc)
+	defer config_destroy(&cfg_in)
+	testing.expect_value(t, st_in, Load_Status.Ok)
+	testing.expect(t, cfg_in.valid)
+	testing.expect_value(t, len(cfg_in.lint.rules), 1)
+	if len(cfg_in.lint.rules) == 1 {
+		testing.expect_value(t, cfg_in.lint.rules[0].name, "no-eval")
+		testing.expect_value(t, cfg_in.lint.rules[0].severity, Lint_Rule_Severity.Error)
+	}
+}
+
+@(test)
+test_lint_missing_keys_and_type_mismatches :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Empty [lint] must report all 7 required keys missing (rules is optional).
+	empty_lint := VALID_WORKSPACE_ONLY + "\n[lint]\n"
+	cfg_missing, st_missing := parse_and_validate_bytes("mimir.toml", transmute([]u8)empty_lint, alloc)
+	defer config_destroy(&cfg_missing)
+	testing.expect_value(t, st_missing, Load_Status.Invalid)
+	testing.expect(t, !cfg_missing.valid)
+	testing.expect_value(t, cfg_missing.diags.error_count, u32(7))
+
+	expected_keys := [7]string{
+		"type_aware",
+		"typos",
+		"unused",
+		"entry_points",
+		"ignore_words",
+		"plugins",
+		"warnings_as_errors",
+	}
+	seen_missing := [7]bool{}
+	for d in cfg_missing.diags.items {
+		testing.expect_value(t, d.code, DIAG_X_CFG_MISSING_KEY)
+		for key, idx in expected_keys {
+			if d.expected == key {
+				seen_missing[idx] = true
+			}
+		}
+	}
+	for ok_key, idx in seen_missing {
+		testing.expectf(t, ok_key, "expected missing key diagnostic for lint.%s", expected_keys[idx])
+	}
+
+	// 2. Non-table top-level [lint] -> DIAG_X_CFG_TYPE_MISMATCH.
+	non_table := "lint = true\n\n" + VALID_WORKSPACE_ONLY
+	cfg_nt, st_nt := parse_and_validate_bytes("mimir.toml", transmute([]u8)non_table, alloc)
+	defer config_destroy(&cfg_nt)
+	testing.expect_value(t, st_nt, Load_Status.Invalid)
+	testing.expect_value(t, cfg_nt.diags.error_count, u32(1))
+	if len(cfg_nt.diags.items) == 1 {
+		testing.expect_value(t, cfg_nt.diags.items[0].code, DIAG_X_CFG_TYPE_MISMATCH)
+	}
+
+	// 3. Wrong types on all 7 required [lint] keys + non-table rules -> 8 DIAG_X_CFG_TYPE_MISMATCH.
+	bad_types := VALID_WORKSPACE_ONLY + `
+[lint]
+type_aware = "yes"
+typos = 1
+unused = []
+entry_points = "src/index.ts"
+ignore_words = "mimir"
+plugins = "plugin.odin"
+warnings_as_errors = 0
+rules = "off"
+`
+	cfg_bt, st_bt := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_types, alloc)
+	defer config_destroy(&cfg_bt)
+	testing.expect_value(t, st_bt, Load_Status.Invalid)
+	testing.expect_value(t, cfg_bt.diags.error_count, u32(8))
+	for d in cfg_bt.diags.items {
+		testing.expect_value(t, d.code, DIAG_X_CFG_TYPE_MISMATCH)
+	}
+
+	// 4. Wrong element types inside arrays and [lint.rules].
+	bad_elems := VALID_WORKSPACE_ONLY + `
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = [123]
+ignore_words = [false]
+plugins = [456]
+warnings_as_errors = false
+
+[lint.rules]
+"no-eval" = 2
+"no-alert" = true
+`
+	cfg_be, st_be := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_elems, alloc)
+	defer config_destroy(&cfg_be)
+	testing.expect_value(t, st_be, Load_Status.Invalid)
+	testing.expect_value(t, cfg_be.diags.error_count, u32(5))
+	for d in cfg_be.diags.items {
+		testing.expect_value(t, d.code, DIAG_X_CFG_TYPE_MISMATCH)
+	}
+}
+
+@(test)
+test_lint_unknown_keys_preset_and_rule_severity_levenshtein :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	src := VALID_WORKSPACE_ONLY + `
+[lnt]
+type_aware = true
+
+[lint]
+preset = "recommended"
+type_awar = true
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[lint.rules]
+"r1" = "err"
+"r2" = "wrn"
+"r3" = "of"
+"r4" = "WARN"
+"r5" = "warning"
+"r6" = "disabled"
+"" = "off"
+`
+	cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+	defer config_destroy(&cfg)
+	testing.expect_value(t, st, Load_Status.Invalid)
+	// 1 unknown section [lnt] + 2 unknown keys (preset, type_awar) + 6 bad severities + 1 empty rule name = 10 errors.
+	testing.expect_value(t, cfg.diags.error_count, u32(10))
+
+	saw_lnt := false
+	saw_preset := false
+	saw_type_awar := false
+	saw_err_fix := false
+	saw_wrn_fix := false
+	saw_of_fix := false
+	saw_upper_warn_fix := false
+	saw_warning_nofix := false
+	saw_disabled_nofix := false
+	saw_empty_name := false
+
+	for &d in cfg.diags.items {
+		sliced, slice_ok := source.slice(&cfg.sf, d.span)
+		testing.expect(t, slice_ok)
+
+		switch d.found {
+		case "lnt":
+			saw_lnt = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_SECTION)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "lint")
+
+		case "preset":
+			saw_preset = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_KEY)
+			testing.expect_value(t, diag.diag_fix_count(&d), 0)
+
+		case "type_awar":
+			saw_type_awar = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_KEY)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "type_aware")
+
+		case "err":
+			saw_err_fix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, d.expected, `"off"|"warn"|"error"`)
+			testing.expect_value(t, sliced, `"err"`)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			edits := diag.diag_fix_edits(&d)
+			testing.expect_value(t, edits[0].span, d.span)
+			testing.expect_value(t, edits[0].replacement, `"error"`)
+
+		case "wrn":
+			saw_wrn_fix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, sliced, `"wrn"`)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, `"warn"`)
+
+		case "of":
+			saw_of_fix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, sliced, `"of"`)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, `"off"`)
+
+		case "WARN":
+			saw_upper_warn_fix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, sliced, `"WARN"`)
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, `"warn"`)
+
+		case "warning":
+			saw_warning_nofix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, diag.diag_fix_count(&d), 0)
+
+		case "disabled":
+			saw_disabled_nofix = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, diag.diag_fix_count(&d), 0)
+
+		case "":
+			saw_empty_name = true
+			testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, d.expected, "non-empty rule name")
+		}
+	}
+
+	testing.expect(t, saw_lnt)
+	testing.expect(t, saw_preset)
+	testing.expect(t, saw_type_awar)
+	testing.expect(t, saw_err_fix)
+	testing.expect(t, saw_wrn_fix)
+	testing.expect(t, saw_of_fix)
+	testing.expect(t, saw_upper_warn_fix)
+	testing.expect(t, saw_warning_nofix)
+	testing.expect(t, saw_disabled_nofix)
+	testing.expect(t, saw_empty_name)
+}
+
+@(test)
+test_lint_plugin_paths_globs_and_ignore_words_validation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Direct plugin path validator edge cases.
+	valid_paths := [?]string{
+		"plugin.odin",
+		".mimir/plugins/no_console.odin",
+		"scripts/lint/my_rule.odin",
+		"a/foo..bar.odin",
+		"./local_rule.odin",
+	}
+	for p in valid_paths {
+		ok, reason := _validate_plugin_path(p)
+		testing.expectf(t, ok, "expected plugin path %q to be valid, got: %s", p, reason)
+	}
+
+	invalid_paths := [?]string{
+		"",
+		"/etc/x.odin",
+		`\etc\x.odin`,
+		`C:\plugins\x.odin`,
+		"c:x.odin",
+		"../x.odin",
+		".mimir/../../x.odin",
+		`a\..\x.odin`,
+		"a/b/..",
+		"plugin.so",
+		"plugin.js",
+		"plugin.ODIN",
+		".odin",
+		"dir/.odin",
+		"a\x00b.odin",
+	}
+	for p in invalid_paths {
+		ok, _ := _validate_plugin_path(p)
+		testing.expectf(t, !ok, "expected plugin path %q to be rejected", p)
+	}
+
+	// 2. End-to-end rejection in mimir.toml.
+	src := VALID_WORKSPACE_ONLY + `
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = ["", "[unclosed"]
+ignore_words = [""]
+plugins = ["/etc/x.odin", "../x.odin", ".mimir/../../x.odin", "plugin.so", "plugin.js", ""]
+warnings_as_errors = false
+`
+	cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+	defer config_destroy(&cfg)
+
+	testing.expect_value(t, st, Load_Status.Invalid)
+	// 2 invalid globs + 1 empty ignore_word + 6 invalid plugin paths = 9 errors.
+	testing.expect_value(t, cfg.diags.error_count, u32(9))
+
+	glob_errs := 0
+	word_errs := 0
+	path_errs := 0
+	for d in cfg.diags.items {
+		switch d.code {
+		case DIAG_X_CFG_INVALID_GLOB:
+			glob_errs += 1
+		case DIAG_X_CFG_VALUE_OUT_OF_RANGE:
+			word_errs += 1
+		case DIAG_X_CFG_INVALID_PATH:
+			path_errs += 1
+		}
+	}
+	testing.expect_value(t, glob_errs, 2)
+	testing.expect_value(t, word_errs, 1)
+	testing.expect_value(t, path_errs, 6)
+}
+
+@(test)
+test_overrides_lint_validation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Valid partial [overrides.lint] + [overrides.lint.rules] (combined with check & fmt).
+	valid_src := VALID_WORKSPACE_ONLY + `
+[[overrides]]
+files = ["src/legacy/**"]
+[overrides.check]
+svelte = false
+[overrides.fmt]
+line_width = 120
+[overrides.lint]
+type_aware = false
+typos = false
+warnings_as_errors = true
+[overrides.lint.rules]
+"no-explicit-any" = "off"
+"perf/no-await-in-loop" = "warn"
+
+[[overrides]]
+files = ["tests/**"]
+[overrides.lint]
+[overrides.lint.rules]
+"no-console" = "off"
+`
+	cfg_ok, st_ok := parse_and_validate_bytes("mimir.toml", transmute([]u8)valid_src, alloc)
+	defer config_destroy(&cfg_ok)
+
+	testing.expect_value(t, st_ok, Load_Status.Ok)
+	testing.expect(t, cfg_ok.valid)
+	testing.expect_value(t, len(cfg_ok.overrides), 2)
+	if len(cfg_ok.overrides) == 2 {
+		r0 := cfg_ok.overrides[0]
+		testing.expect(t, r0.has_check)
+		testing.expect(t, r0.has_fmt)
+		testing.expect(t, r0.has_lint)
+		testing.expect(t, r0.lint.has_type_aware)
+		testing.expect_value(t, r0.lint.type_aware, false)
+		testing.expect(t, r0.lint.has_typos)
+		testing.expect_value(t, r0.lint.typos, false)
+		testing.expect(t, r0.lint.has_warnings_as_errors)
+		testing.expect_value(t, r0.lint.warnings_as_errors, true)
+		testing.expect_value(t, len(r0.lint.rules), 2)
+		if len(r0.lint.rules) == 2 {
+			testing.expect_value(t, r0.lint.rules[0].name, "no-explicit-any")
+			testing.expect_value(t, r0.lint.rules[0].severity, Lint_Rule_Severity.Off)
+			testing.expect_value(t, r0.lint.rules[1].name, "perf/no-await-in-loop")
+			testing.expect_value(t, r0.lint.rules[1].severity, Lint_Rule_Severity.Warn)
+			k1, k1_ok := source.slice(&cfg_ok.sf, r0.lint.rules[1].name_span)
+			v1, v1_ok := source.slice(&cfg_ok.sf, r0.lint.rules[1].value_span)
+			testing.expect(t, k1_ok && v1_ok)
+			testing.expect_value(t, k1, `"perf/no-await-in-loop"`)
+			testing.expect_value(t, v1, `"warn"`)
+		}
+
+		r1 := cfg_ok.overrides[1]
+		testing.expect(t, !r1.has_check)
+		testing.expect(t, !r1.has_fmt)
+		testing.expect(t, r1.has_lint)
+		testing.expect(t, !r1.lint.has_type_aware)
+		testing.expect(t, !r1.lint.has_typos)
+		testing.expect(t, !r1.lint.has_warnings_as_errors)
+		testing.expect_value(t, len(r1.lint.rules), 1)
+		if len(r1.lint.rules) == 1 {
+			testing.expect_value(t, r1.lint.rules[0].name, "no-console")
+			testing.expect_value(t, r1.lint.rules[0].severity, Lint_Rule_Severity.Off)
+		}
+	}
+
+	// 2. Invalid [overrides.lint]: non-table, project-only keys (unused, plugins, entry_points, ignore_words),
+	//    unknown keys (typso, preset), unknown override section typo (lnt), invalid rule severity.
+	invalid_src := VALID_WORKSPACE_ONLY + `
+[[overrides]]
+files = ["src/a/**"]
+lint = "nope"
+
+[[overrides]]
+files = ["src/b/**"]
+lnt = {}
+[overrides.lint]
+unused = false
+plugins = []
+entry_points = []
+ignore_words = []
+typso = false
+preset = "recommended"
+[overrides.lint.rules]
+"no-eval" = "err"
+`
+	cfg_bad, st_bad := parse_and_validate_bytes("mimir.toml", transmute([]u8)invalid_src, alloc)
+	defer config_destroy(&cfg_bad)
+	testing.expect_value(t, st_bad, Load_Status.Invalid)
+	// 1 non-table + 1 lnt typo + 4 project-only keys + 2 unknown keys + 1 bad rule severity = 9 errors.
+	testing.expect_value(t, cfg_bad.diags.error_count, u32(9))
+
+	saw_non_table := false
+	saw_lnt_fix := false
+	saw_unused_rej := false
+	saw_plugins_rej := false
+	saw_entry_points_rej := false
+	saw_ignore_words_rej := false
+	saw_typso_fix := false
+	saw_preset_nofix := false
+	saw_err_fix := false
+
+	for &d in cfg_bad.diags.items {
+		if d.code == DIAG_X_CFG_TYPE_MISMATCH && d.found == "string" {
+			saw_non_table = true
+		} else if d.code == DIAG_X_CFG_UNKNOWN_KEY && d.found == "lnt" {
+			saw_lnt_fix = true
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "lint")
+		} else if d.code == DIAG_X_CFG_INVALID_OVERRIDE && d.found == "unused" {
+			saw_unused_rej = true
+		} else if d.code == DIAG_X_CFG_INVALID_OVERRIDE && d.found == "plugins" {
+			saw_plugins_rej = true
+		} else if d.code == DIAG_X_CFG_INVALID_OVERRIDE && d.found == "entry_points" {
+			saw_entry_points_rej = true
+		} else if d.code == DIAG_X_CFG_INVALID_OVERRIDE && d.found == "ignore_words" {
+			saw_ignore_words_rej = true
+		} else if d.code == DIAG_X_CFG_UNKNOWN_KEY && d.found == "typso" {
+			saw_typso_fix = true
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "typos")
+		} else if d.code == DIAG_X_CFG_UNKNOWN_KEY && d.found == "preset" {
+			saw_preset_nofix = true
+			testing.expect_value(t, diag.diag_fix_count(&d), 0)
+		} else if d.code == DIAG_X_CFG_VALUE_OUT_OF_RANGE && d.found == "err" {
+			saw_err_fix = true
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, `"error"`)
+		}
+	}
+
+	testing.expect(t, saw_non_table)
+	testing.expect(t, saw_lnt_fix)
+	testing.expect(t, saw_unused_rej)
+	testing.expect(t, saw_plugins_rej)
+	testing.expect(t, saw_entry_points_rej)
+	testing.expect(t, saw_ignore_words_rej)
+	testing.expect(t, saw_typso_fix)
+	testing.expect(t, saw_preset_nofix)
+	testing.expect(t, saw_err_fix)
 }
