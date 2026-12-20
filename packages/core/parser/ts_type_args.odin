@@ -263,9 +263,9 @@ speculative_type_arguments_can_close :: proc "contextless" (p: ^Parser) -> bool 
 
 	angles: Small_Buf(u32, 32) = ---
 	small_buf_init(&angles)
-	small_buf_push(&angles, start, p.a)
+	small_buf_push(&angles, start, p)
 	if cur_kind(p) == .Shift_Left || cur_kind(p) == .Shift_Left_Eq {
-		small_buf_push(&angles, start + 1, p.a)
+		small_buf_push(&angles, start + 1, p)
 	}
 
 	groups: Small_Buf(_Lookahead_Group, 16) = ---
@@ -297,9 +297,9 @@ speculative_type_arguments_can_close :: proc "contextless" (p: ^Parser) -> bool 
 				can_close = true
 				break
 			}
-			small_buf_push(&angles, tok.start, p.a)
+			small_buf_push(&angles, tok.start, p)
 			if tok.kind == .Shift_Left || tok.kind == .Shift_Left_Eq {
-				small_buf_push(&angles, tok.start + 1, p.a)
+				small_buf_push(&angles, tok.start + 1, p)
 			}
 			continue
 
@@ -307,7 +307,7 @@ speculative_type_arguments_can_close :: proc "contextless" (p: ^Parser) -> bool 
 			small_buf_push(&groups, _Lookahead_Group{
 				opening     = tok.kind,
 				first_angle = _sb_len(&angles),
-			}, p.a)
+			}, p)
 			continue
 
 		case .R_Paren, .R_Brack, .R_Curly:

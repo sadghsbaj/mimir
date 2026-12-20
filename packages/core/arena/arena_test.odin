@@ -790,3 +790,50 @@ test_alloc_slice_1_and_small_slice_clone_fast :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_growing_vm_oom_preserves_arena_state :: proc(t: ^testing.T) {
+	a: Arena
+	testing.expect_value(t, init(&a, Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 64 * mem.Kilobyte,
+	}), nil)
+	defer destroy(&a)
+
+	first, e1 := alloc_slice(&a, u64, 128)
+	testing.expect_value(t, e1, nil)
+	first[0] = 0xCAFE_BABE
+	first[127] = 0xDEAD_BEEF
+
+	used_before := total_used(&a)
+	block_before := a.curr_block
+	prev_used_before := a.prev_blocks_used
+	cur_before := a.cur
+	end_before := a.end
+
+	// Trigger _alloc_slow Growing_VM _block_alloc OOM repeatedly (impossible reserve size).
+	for _ in 0 ..< 3 {
+		ptr, err := alloc_bytes_raw(&a, max(uint) - 4096, 8)
+		testing.expect_value(t, err, mem.Allocator_Error.Out_Of_Memory)
+		testing.expect_value(t, ptr, nil)
+
+		// Arena invariants must remain completely intact (no double-counted prev_blocks_used or dangling block).
+		testing.expect_value(t, total_used(&a), used_before)
+		testing.expect_value(t, a.curr_block, block_before)
+		testing.expect_value(t, a.prev_blocks_used, prev_used_before)
+		testing.expect_value(t, a.cur, cur_before)
+		testing.expect_value(t, a.end, end_before)
+	}
+
+	// Subsequent normal allocations and chained growth must still succeed cleanly.
+	second, e2 := alloc_clone(&a, u64(0x1122_3344_5566_7788))
+	testing.expect_value(t, e2, nil)
+	testing.expect_value(t, second^, u64(0x1122_3344_5566_7788))
+	testing.expect_value(t, first[0], u64(0xCAFE_BABE))
+	testing.expect_value(t, first[127], u64(0xDEAD_BEEF))
+
+	chained, e3 := alloc_slice(&a, u8, 128 * mem.Kilobyte)
+	testing.expect_value(t, e3, nil)
+	testing.expect_value(t, len(chained), 128 * mem.Kilobyte)
+	testing.expect(t, a.curr_block != block_before, "expected chained block after valid large alloc")
+}

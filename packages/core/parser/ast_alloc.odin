@@ -29,29 +29,30 @@ small_buf_init :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N)) {
 
 // Reserve and return a pointer to the next uninitialized slot in `b` so large value items
 // (e.g. Jsx_Child, Jsx_Attribute_Item) can be constructed in place without stack-copy
-// store-to-load forwarding stalls. Returns nil only on arena OOM.
+// store-to-load forwarding stalls. Calls handle_oom(p) and returns nil on arena OOM.
 @(require_results)
-small_buf_push_slot :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N), a: ^arena.Arena) -> ^T #no_bounds_check {
+small_buf_push_slot :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N), p: ^Parser) -> ^T #no_bounds_check {
 	n := b.len
 	if intrinsics.likely(b.overflow_ptr == nil) {
 		if intrinsics.likely(n < N) {
 			b.len = n + 1
 			return &b.inline_buf[n]
 		}
-		return _small_buf_spill_slot(b, a)
+		return _small_buf_spill_slot(b, p)
 	}
 	if intrinsics.likely(n < b.overflow_cap) {
 		b.len = n + 1
 		return &b.overflow_ptr[n]
 	}
-	return _small_buf_grow_slot(b, a)
+	return _small_buf_grow_slot(b, p)
 }
 
 @(private = "file", cold, require_results)
-_small_buf_spill_slot :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), a: ^arena.Arena) -> ^T #no_bounds_check {
+_small_buf_spill_slot :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), p: ^Parser) -> ^T #no_bounds_check {
 	new_cap := max(N * 2, 8)
-	buf, err := arena.alloc_slice(a, T, new_cap)
+	buf, err := arena.alloc_slice(p.a, T, new_cap)
 	if err != nil {
+		handle_oom(p)
 		return nil
 	}
 	copy(buf[:b.len], b.inline_buf[:b.len])
@@ -63,10 +64,11 @@ _small_buf_spill_slot :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, 
 }
 
 @(private = "file", cold, require_results)
-_small_buf_grow_slot :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), a: ^arena.Arena) -> ^T #no_bounds_check {
+_small_buf_grow_slot :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), p: ^Parser) -> ^T #no_bounds_check {
 	new_cap := max(b.overflow_cap * 2, 16)
-	buf, err := arena.alloc_slice(a, T, new_cap)
+	buf, err := arena.alloc_slice(p.a, T, new_cap)
 	if err != nil {
+		handle_oom(p)
 		return nil
 	}
 	copy(buf[:b.len], b.overflow_ptr[:b.len])
@@ -77,7 +79,7 @@ _small_buf_grow_slot :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $
 	return &buf[idx]
 }
 
-small_buf_push :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
+small_buf_push :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N), item: T, p: ^Parser) #no_bounds_check {
 	n := b.len
 	if intrinsics.likely(b.overflow_ptr == nil) {
 		if intrinsics.likely(n < N) {
@@ -85,7 +87,7 @@ small_buf_push :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N), item:
 			b.len = n + 1
 			return
 		}
-		_small_buf_spill(b, item, a)
+		_small_buf_spill(b, item, p)
 		return
 	}
 	if intrinsics.likely(n < b.overflow_cap) {
@@ -93,11 +95,61 @@ small_buf_push :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N), item:
 		b.len = n + 1
 		return
 	}
-	_small_buf_grow(b, item, a)
+	_small_buf_grow(b, item, p)
 }
 
 @(private = "file", cold)
-_small_buf_spill :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
+_small_buf_spill :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), item: T, p: ^Parser) #no_bounds_check {
+	new_cap := max(N * 2, 8)
+	buf, err := arena.alloc_slice(p.a, T, new_cap)
+	if err != nil {
+		handle_oom(p)
+		return
+	}
+	copy(buf[:b.len], b.inline_buf[:b.len])
+	buf[b.len] = item
+	b.overflow_ptr = raw_data(buf)
+	b.overflow_cap = new_cap
+	b.len += 1
+}
+
+@(private = "file", cold)
+_small_buf_grow :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), item: T, p: ^Parser) #no_bounds_check {
+	new_cap := max(b.overflow_cap * 2, 16)
+	buf, err := arena.alloc_slice(p.a, T, new_cap)
+	if err != nil {
+		handle_oom(p)
+		return
+	}
+	copy(buf[:b.len], b.overflow_ptr[:b.len])
+	buf[b.len] = item
+	b.overflow_ptr = raw_data(buf)
+	b.overflow_cap = new_cap
+	b.len += 1
+}
+
+// Arena-only push for post-parse passes (e.g. comment attachment) without a Parser handle.
+small_buf_push_arena :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
+	n := b.len
+	if intrinsics.likely(b.overflow_ptr == nil) {
+		if intrinsics.likely(n < N) {
+			b.inline_buf[n] = item
+			b.len = n + 1
+			return
+		}
+		_small_buf_spill_arena(b, item, a)
+		return
+	}
+	if intrinsics.likely(n < b.overflow_cap) {
+		b.overflow_ptr[n] = item
+		b.len = n + 1
+		return
+	}
+	_small_buf_grow_arena(b, item, a)
+}
+
+@(private = "file", cold)
+_small_buf_spill_arena :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
 	new_cap := max(N * 2, 8)
 	buf, err := arena.alloc_slice(a, T, new_cap)
 	if err != nil {
@@ -111,7 +163,7 @@ _small_buf_spill :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), 
 }
 
 @(private = "file", cold)
-_small_buf_grow :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
+_small_buf_grow_arena :: #force_no_inline proc "contextless" (b: ^Small_Buf($T, $N), item: T, a: ^arena.Arena) #no_bounds_check {
 	new_cap := max(b.overflow_cap * 2, 16)
 	buf, err := arena.alloc_slice(a, T, new_cap)
 	if err != nil {
@@ -135,9 +187,9 @@ small_buf_truncate :: #force_inline proc "contextless" (b: ^Small_Buf($T, $N), n
 	}
 }
 
-small_buf_append_slice :: proc "contextless" (b: ^Small_Buf($T, $N), items: []T, a: ^arena.Arena) {
+small_buf_append_slice :: proc "contextless" (b: ^Small_Buf($T, $N), items: []T, p: ^Parser) {
 	for item in items {
-		small_buf_push(b, item, a)
+		small_buf_push(b, item, p)
 	}
 }
 

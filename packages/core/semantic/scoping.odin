@@ -357,12 +357,22 @@ scope_binding_map_delete :: proc "contextless" (m: ^Scope_Binding_Map, key: u64)
 	}
 }
 
+// O(1) tail/summary metadata for symbols with >= 2 declarations (stored lazily in Scoping.redecl_meta).
+@(private)
+_Redecl_Meta :: struct {
+	tail:               syntax.Redeclaration_Id,
+	prev:               syntax.Redeclaration_Id,
+	first_async_or_gen: syntax.Redeclaration_Id,
+	count:              u32,
+}
+
 // Data-oriented scope tree, symbol table, redeclaration chains, and CSR reference table.
 Scoping :: struct {
 	interner:                str.Interner,
 	scopes:                  #soa[dynamic]Scope_Entry,
 	symbols:                 #soa[dynamic]Symbol_Entry,
 	redeclarations:          [dynamic]Redeclaration_Entry,
+	redecl_meta:             map[syntax.Symbol_Id]_Redecl_Meta,
 	references:              #soa[dynamic]Reference_Entry,
 	bindings:                Scope_Binding_Map,
 	resolved_refs:           []syntax.Reference_Id,
@@ -418,6 +428,12 @@ scoping_init_with_capacity :: proc(
 	}
 
 	s.redeclarations.allocator = allocator
+	redecl_meta, redecl_meta_err := make(map[syntax.Symbol_Id]_Redecl_Meta, 0, allocator)
+	if redecl_meta_err != nil {
+		scoping_destroy(s)
+		return redecl_meta_err
+	}
+	s.redecl_meta = redecl_meta
 
 	s.references.allocator = allocator
 	if ref_cap > 0 {
@@ -464,6 +480,7 @@ scoping_destroy :: proc(s: ^Scoping) {
 	delete_soa(s.scopes)
 	delete_soa(s.symbols)
 	delete(s.redeclarations)
+	delete(s.redecl_meta)
 	delete_soa(s.references)
 	scope_binding_map_destroy(&s.bindings)
 	if len(s.resolved_refs) > 0 && s.allocator.procedure != nil {
@@ -644,7 +661,7 @@ scoping_add_shadow_symbol :: proc "contextless" (
 	return sym_id
 }
 
-// Record a merged or duplicate declaration on `sym_id`, preserving the original
+// Record a merged or duplicate declaration on `sym_id` in O(1), preserving the original
 // declaration at the head of the flat `redeclarations` chain and unioning `flags`.
 scoping_add_redeclaration :: proc(
 	s: ^Scoping,
@@ -665,32 +682,24 @@ scoping_add_redeclaration :: proc(
 			start = s.symbols.span.start[sym_id],
 			end   = s.symbols.span.end[sym_id],
 		}
-		append(
+		orig_flags := s.symbols.flags[sym_id]
+		if reserve_err := reserve(&s.redeclarations, len(s.redeclarations) + 2); reserve_err != nil {
+			s.symbols.flags[sym_id] |= flags
+			return
+		}
+		if _, err1 := append(
 			&s.redeclarations,
 			Redeclaration_Entry{
 				span                = orig_span,
 				declaration_node_id = s.symbols.declaration_node_id[sym_id],
-				flags               = s.symbols.flags[sym_id],
+				flags               = orig_flags,
 				next                = new_id,
 			},
-		)
-		append(
-			&s.redeclarations,
-			Redeclaration_Entry{
-				span                = span,
-				declaration_node_id = decl_node_id,
-				flags               = flags,
-				next                = syntax.REDECLARATION_ID_NONE,
-			},
-		)
-		s.symbols.redecl_head[sym_id] = orig_id
-	} else {
-		tail := head
-		for !syntax.redeclaration_id_is_none(s.redeclarations[tail].next) {
-			tail = s.redeclarations[tail].next
+		); err1 != nil {
+			s.symbols.flags[sym_id] |= flags
+			return
 		}
-		new_id := syntax.Redeclaration_Id(len(s.redeclarations))
-		append(
+		if _, err2 := append(
 			&s.redeclarations,
 			Redeclaration_Entry{
 				span                = span,
@@ -698,8 +707,64 @@ scoping_add_redeclaration :: proc(
 				flags               = flags,
 				next                = syntax.REDECLARATION_ID_NONE,
 			},
-		)
-		s.redeclarations[tail].next = new_id
+		); err2 != nil {
+			s.redeclarations[orig_id].next = syntax.REDECLARATION_ID_NONE
+			s.symbols.redecl_head[sym_id] = orig_id
+			s.symbols.flags[sym_id] |= flags
+			return
+		}
+		s.symbols.redecl_head[sym_id] = orig_id
+
+		first_async := syntax.REDECLARATION_ID_NONE
+		if .Async_Or_Generator_Function in orig_flags {
+			first_async = orig_id
+		} else if .Async_Or_Generator_Function in flags {
+			first_async = new_id
+		}
+		_, _ = map_insert(&s.redecl_meta, sym_id, _Redecl_Meta{
+			tail               = new_id,
+			prev               = orig_id,
+			first_async_or_gen = first_async,
+			count              = 2,
+		})
+	} else if int(head) < len(s.redeclarations) {
+		new_id := syntax.Redeclaration_Id(len(s.redeclarations))
+		if meta, has_meta := &s.redecl_meta[sym_id]; has_meta && int(meta.tail) < len(s.redeclarations) {
+			if _, err := append(
+				&s.redeclarations,
+				Redeclaration_Entry{
+					span                = span,
+					declaration_node_id = decl_node_id,
+					flags               = flags,
+					next                = syntax.REDECLARATION_ID_NONE,
+				},
+			); err != nil {
+				s.symbols.flags[sym_id] |= flags
+				return
+			}
+			s.redeclarations[meta.tail].next = new_id
+			meta.prev = meta.tail
+			meta.tail = new_id
+			if syntax.redeclaration_id_is_none(meta.first_async_or_gen) && (.Async_Or_Generator_Function in flags) {
+				meta.first_async_or_gen = new_id
+			}
+			meta.count += 1
+		} else {
+			// OOM fallback when redecl_meta map could not insert: insert right after head in O(1).
+			if _, err := append(
+				&s.redeclarations,
+				Redeclaration_Entry{
+					span                = span,
+					declaration_node_id = decl_node_id,
+					flags               = flags,
+					next                = s.redeclarations[head].next,
+				},
+			); err != nil {
+				s.symbols.flags[sym_id] |= flags
+				return
+			}
+			s.redeclarations[head].next = new_id
+		}
 	}
 
 	s.symbols.flags[sym_id] |= flags

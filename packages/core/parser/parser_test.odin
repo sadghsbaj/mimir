@@ -1732,3 +1732,89 @@ const arrowPat = ({ a, b = 2, [k]: c }) => a;
 		testing.expect(t, arr_pat.properties[2].key != nil && arr_pat.properties[2].computed && arr_pat.properties[2].ident_key.name == "", "arr_pat[2] computed")
 	}
 }
+
+@(test)
+test_top_level_await_skip_module_record_unambiguous :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// Exercises all 3 Unambiguous top-level `await` paths (A: module syntax discovered later,
+	// B: script error -> retry as module -> commit or restore, C: pure script) with
+	// `skip_module_record = true` where `p.module_builder` is intentionally uninitialized.
+	Case :: struct {
+		code:      string,
+		is_module: bool,
+		want_err:  bool,
+	}
+	cases := [?]Case{
+		// Path A: `await` identifier followed by module syntax -> rewind + reparse as Module.
+		{"await / 1; export const x = 1;", true, true},
+		{"const x = await; export { x };", true, true},
+		{"await; export {};", true, true},
+		// Path B (commit): `await 1;` fails as Script, succeeds when retried as Module.
+		{"await 1;", true, false},
+		{"const x = await fetch('u');", true, false},
+		// Path B (restore first parse): fails as Script AND fails as Module -> snapshots & restores.
+		{"await 1; const = ;", false, true},
+		// Path C (pure Script): valid Script with `await` as identifier, no module syntax.
+		{"var await = 1; await + 2;", false, false},
+	}
+
+	for tc, idx in cases {
+		arena.reset(&a)
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), .None)
+		sf, sf_err := source.from_string(sp.Source_Id(idx + 1), "tla.js", tc.code, source.descriptor_js(.Unambiguous))
+		testing.expect_value(t, sf_err, nil)
+
+		res := parse(&a, &sf, &bag, Parse_Options{skip_module_record = true})
+		testing.expectf(t, !res.has_module_record, "case %d: skip_module_record must leave has_module_record=false", idx)
+		testing.expectf(t, res.has_errors == tc.want_err, "case %d (%q): has_errors got %v, want %v", idx, tc.code, res.has_errors, tc.want_err)
+		if !tc.want_err && res.program != nil {
+			got_mod := .Is_Module in res.program.flags
+			testing.expectf(t, got_mod == tc.is_module, "case %d (%q): Is_Module got %v, want %v", idx, tc.code, got_mod, tc.is_module)
+		}
+	}
+}
+
+@(test)
+test_oom_unwind_sink_cover_and_small_buf_truncation :: proc(t: ^testing.T) {
+	// Sweep tight Static_VM sizes over cover-grammar destructuring arrows, destructuring assignments,
+	// and Small_Buf-spilling statement/array/parameter lists so OOM hits mid-conversion and mid-spill:
+	// must NEVER crash on aliased _oom_unwind_sink pointers and must NEVER silently truncate without error.
+	sb: strings.Builder
+	strings.builder_init(&sb, context.allocator)
+	defer strings.builder_destroy(&sb)
+
+	for i in 0 ..< 80 {
+		strings.write_string(&sb, "const f")
+		strings.write_int(&sb, i)
+		strings.write_string(&sb, " = ([a = 1, [b, c = 2], ...r1], {x, y: [z = 3], w = 4, ...r2}) => ([a, b, ...r1] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);\n")
+	}
+	src := strings.to_string(sb)
+
+	sizes := [?]uint{4096, 8192, 16384, 32768}
+	for sz in sizes {
+		tight: arena.Arena
+		testing.expect_value(
+			t,
+			arena.init(&tight, arena.Arena_Options{mode = .Static_VM, reserve_size = sz, commit_size = 4096}),
+			nil,
+		)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+
+		sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "oom_cover.js", src, source.descriptor_js(.Module))
+		res := parse(&tight, &sf, &bag)
+		testing.expectf(
+			t,
+			res.has_errors && res.has_fatal_error,
+			"tight arena (%dB) must report fatal OOM instead of silently truncating",
+			sz,
+		)
+
+		diag.bag_destroy(&bag)
+		arena.destroy(&tight)
+	}
+}

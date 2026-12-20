@@ -434,7 +434,7 @@ _parse_remaining_variable_declarators :: #force_no_inline proc "contextless" (
 ) -> []ast.Variable_Declarator {
 	decls: Small_Buf(ast.Variable_Declarator, 4) = ---
 	small_buf_init(&decls)
-	first_slot := small_buf_push_slot(&decls, p.a)
+	first_slot := small_buf_push_slot(&decls, p)
 	if intrinsics.unlikely(first_slot == nil) {
 		handle_oom(p)
 		return nil
@@ -442,7 +442,7 @@ _parse_remaining_variable_declarators :: #force_no_inline proc "contextless" (
 	first_slot^ = first^
 
 	for !has_fatal_error(p) {
-		slot := small_buf_push_slot(&decls, p.a)
+		slot := small_buf_push_slot(&decls, p)
 		if intrinsics.unlikely(slot == nil) {
 			handle_oom(p)
 			break

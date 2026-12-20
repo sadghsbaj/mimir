@@ -40,6 +40,9 @@ parse_pattern :: proc(
 	effective_pattern := "(?:)" if len(pattern) == 0 else pattern
 	reader: Reader = ---
 	reader_init_literal(&reader, effective_pattern, unicode_mode, a)
+	if reader.oom {
+		return Parse_Result{flags = flags, has_errors = true}
+	}
 
 	return parse_with_reader(a, &reader, flags, unicode_mode, unicode_sets_mode, opts, bag)
 }
@@ -241,29 +244,40 @@ Small_Buf :: struct($T: typeid) {
 }
 
 @(private = "file")
-small_buf_push :: #force_inline proc(b: ^Small_Buf($T), val: T, a: ^arena.Arena) {
+small_buf_push :: #force_inline proc(b: ^Small_Buf($T), val: T, p: ^Pattern_Parser) {
 	if !b.spilled {
 		if len(b.inline_items) < SMALL_BUF_CAP {
 			append(&b.inline_items, val)
 			return
 		}
-		b.heap_items = make([dynamic]T, 0, SMALL_BUF_CAP * 2, arena.allocator(a))
-		append(&b.heap_items, ..b.inline_items[:])
+		hb, make_err := make([dynamic]T, 0, SMALL_BUF_CAP * 2, arena.allocator(p.a))
+		if make_err != nil {
+			p.has_errors = true
+			return
+		}
+		if _, copy_err := append(&hb, ..b.inline_items[:]); copy_err != nil {
+			p.has_errors = true
+			return
+		}
+		b.heap_items = hb
 		b.spilled = true
 	}
-	append(&b.heap_items, val)
+	if _, err := append(&b.heap_items, val); err != nil {
+		p.has_errors = true
+	}
 }
 
 @(private = "file", require_results)
-small_buf_to_slice :: proc(b: ^Small_Buf($T), a: ^arena.Arena) -> []T {
+small_buf_to_slice :: proc(b: ^Small_Buf($T), p: ^Pattern_Parser) -> []T {
 	if b.spilled {
 		return b.heap_items[:]
 	}
 	if len(b.inline_items) == 0 {
 		return nil
 	}
-	res, err := arena.alloc_slice_clone(a, b.inline_items[:])
+	res, err := arena.alloc_slice_clone(p.a, b.inline_items[:])
 	if err != nil {
+		p.has_errors = true
 		return nil
 	}
 	return res
@@ -299,6 +313,10 @@ parse_with_reader :: proc(
 	opts: Parse_Options,
 	bag: ^diag.Diag_Bag,
 ) -> Parse_Result {
+	if r.oom {
+		return Parse_Result{flags = flags, has_errors = true}
+	}
+
 	p: Pattern_Parser = ---
 	p.a = a
 	p.r = r
@@ -319,7 +337,7 @@ parse_with_reader :: proc(
 
 	span_start := p.r.offset
 	disj, ok := parse_disjunction(&p)
-	if !ok {
+	if !ok || p.has_errors {
 		return Parse_Result{
 			flags                = flags,
 			num_capturing_groups = p.state.num_capturing_groups,
@@ -350,7 +368,7 @@ parse_with_reader :: proc(
 		span = make_span(&p, span_start, p.r.offset),
 		body = disj,
 	})
-	if alloc_err != nil {
+	if alloc_err != nil || p.has_errors {
 		return Parse_Result{
 			flags                = flags,
 			num_capturing_groups = p.state.num_capturing_groups,
@@ -474,7 +492,7 @@ parse_disjunction :: proc(p: ^Pattern_Parser) -> (Disjunction, bool) {
 		if !ok {
 			return {}, false
 		}
-		small_buf_push(&buf, alt, p.a)
+		small_buf_push(&buf, alt, p)
 		if !reader_eat(p.r, '|') {
 			break
 		}
@@ -482,7 +500,7 @@ parse_disjunction :: proc(p: ^Pattern_Parser) -> (Disjunction, bool) {
 
 	return Disjunction{
 		span = make_span(p, span_start, p.r.offset),
-		body = small_buf_to_slice(&buf, p.a),
+		body = small_buf_to_slice(&buf, p),
 	}, true
 }
 
@@ -499,12 +517,12 @@ parse_alternative :: proc(p: ^Pattern_Parser) -> (Alternative, bool) {
 		if !matched {
 			break
 		}
-		small_buf_push(&buf, term, p.a)
+		small_buf_push(&buf, term, p)
 	}
 
 	return Alternative{
 		span = make_span(p, span_start, p.r.offset),
-		body = small_buf_to_slice(&buf, p.a),
+		body = small_buf_to_slice(&buf, p),
 	}, true
 }
 
@@ -1339,7 +1357,7 @@ parse_nonempty_class_ranges :: proc(p: ^Pattern_Parser) -> (Class_Contents_Kind,
 			if !c_ok {
 				return .Union, nil, false
 			}
-			small_buf_push(&buf, content, p.a)
+			small_buf_push(&buf, content, p)
 			continue
 		}
 		dash_span := make_span(p, dash_start, p.r.offset)
@@ -1353,12 +1371,12 @@ parse_nonempty_class_ranges :: proc(p: ^Pattern_Parser) -> (Class_Contents_Kind,
 			if !c1_ok {
 				return .Union, nil, false
 			}
-			small_buf_push(&buf, c1, p.a)
+			small_buf_push(&buf, c1, p)
 			dash_node := alloc_node(p, Character{span = dash_span, value = '-', kind = .Symbol})
 			if dash_node == nil {
 				return .Union, nil, false
 			}
-			small_buf_push(&buf, Class_Content(dash_node), p.a)
+			small_buf_push(&buf, Class_Content(dash_node), p)
 			continue
 		}
 
@@ -1387,7 +1405,7 @@ parse_nonempty_class_ranges :: proc(p: ^Pattern_Parser) -> (Class_Contents_Kind,
 			if rng == nil {
 				return .Union, nil, false
 			}
-			small_buf_push(&buf, Class_Content(rng), p.a)
+			small_buf_push(&buf, Class_Content(rng), p)
 			continue
 		}
 
@@ -1410,20 +1428,20 @@ parse_nonempty_class_ranges :: proc(p: ^Pattern_Parser) -> (Class_Contents_Kind,
 		if !c1_ok {
 			return .Union, nil, false
 		}
-		small_buf_push(&buf, c1, p.a)
+		small_buf_push(&buf, c1, p)
 		dash_node := alloc_node(p, Character{span = dash_span, value = '-', kind = .Symbol})
 		if dash_node == nil {
 			return .Union, nil, false
 		}
-		small_buf_push(&buf, Class_Content(dash_node), p.a)
+		small_buf_push(&buf, Class_Content(dash_node), p)
 		c2, c2_ok := class_atom_to_content(p, atom_to)
 		if !c2_ok {
 			return .Union, nil, false
 		}
-		small_buf_push(&buf, c2, p.a)
+		small_buf_push(&buf, c2, p)
 	}
 
-	return .Union, small_buf_to_slice(&buf, p.a), true
+	return .Union, small_buf_to_slice(&buf, p), true
 }
 
 @(private = "file", require_results)
@@ -1598,7 +1616,7 @@ parse_class_set_union :: proc(
 	bool,
 ) {
 	buf: Small_Buf(Class_Content)
-	small_buf_push(&buf, first, p.a)
+	small_buf_push(&buf, first, p)
 
 	for {
 		elem, has_elem, ok := parse_class_set_range_or_operand(p)
@@ -1608,10 +1626,10 @@ parse_class_set_union :: proc(
 		if !has_elem {
 			break
 		}
-		small_buf_push(&buf, elem, p.a)
+		small_buf_push(&buf, elem, p)
 	}
 
-	return .Union, small_buf_to_slice(&buf, p.a), true
+	return .Union, small_buf_to_slice(&buf, p), true
 }
 
 @(private = "file", require_results)
@@ -1624,7 +1642,7 @@ parse_class_set_intersection :: proc(
 	bool,
 ) {
 	buf: Small_Buf(Class_Content)
-	small_buf_push(&buf, first, p.a)
+	small_buf_push(&buf, first, p)
 
 	for {
 		if cp, has := reader_peek(p.r); has && cp == ']' {
@@ -1650,7 +1668,7 @@ parse_class_set_intersection :: proc(
 				return .Intersection, nil, false
 			}
 			if has_elem {
-				small_buf_push(&buf, elem, p.a)
+				small_buf_push(&buf, elem, p)
 				continue
 			}
 		}
@@ -1669,7 +1687,7 @@ parse_class_set_intersection :: proc(
 		return .Intersection, nil, false
 	}
 
-	return .Intersection, small_buf_to_slice(&buf, p.a), true
+	return .Intersection, small_buf_to_slice(&buf, p), true
 }
 
 @(private = "file", require_results)
@@ -1682,7 +1700,7 @@ parse_class_set_subtraction :: proc(
 	bool,
 ) {
 	buf: Small_Buf(Class_Content)
-	small_buf_push(&buf, first, p.a)
+	small_buf_push(&buf, first, p)
 
 	for {
 		if cp, has := reader_peek(p.r); has && cp == ']' {
@@ -1694,7 +1712,7 @@ parse_class_set_subtraction :: proc(
 				return .Subtraction, nil, false
 			}
 			if has_elem {
-				small_buf_push(&buf, elem, p.a)
+				small_buf_push(&buf, elem, p)
 				continue
 			}
 		}
@@ -1713,7 +1731,7 @@ parse_class_set_subtraction :: proc(
 		return .Subtraction, nil, false
 	}
 
-	return .Subtraction, small_buf_to_slice(&buf, p.a), true
+	return .Subtraction, small_buf_to_slice(&buf, p), true
 }
 
 @(private = "file", require_results)
@@ -1909,13 +1927,13 @@ parse_class_string_disjunction_contents :: proc(p: ^Pattern_Parser) -> ([]Class_
 		if cs.strings {
 			strings = true
 		}
-		small_buf_push(&buf, cs, p.a)
+		small_buf_push(&buf, cs, p)
 		if !reader_eat(p.r, '|') {
 			break
 		}
 	}
 
-	return small_buf_to_slice(&buf, p.a), strings, true
+	return small_buf_to_slice(&buf, p), strings, true
 }
 
 @(private = "file", require_results)
@@ -1930,9 +1948,9 @@ parse_class_string :: proc(p: ^Pattern_Parser) -> (Class_String, bool) {
 		if !has {
 			break
 		}
-		small_buf_push(&buf, ch, p.a)
+		small_buf_push(&buf, ch, p)
 	}
-	body := small_buf_to_slice(&buf, p.a)
+	body := small_buf_to_slice(&buf, p)
 	// MayContainStrings is true iff empty or >= 2 characters.
 	return Class_String{
 		span    = make_span(p, span_start, p.r.offset),

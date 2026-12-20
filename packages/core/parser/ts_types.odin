@@ -429,7 +429,7 @@ _parse_remaining_ts_type_parameters :: #force_no_inline proc "contextless" (
 ) {
 	params: Small_Buf(ast.Ts_Type_Parameter, 4) = ---
 	small_buf_init(&params)
-	if first_slot := small_buf_push_slot(&params, p.a); first_slot != nil {
+	if first_slot := small_buf_push_slot(&params, p); first_slot != nil {
 		first_slot^ = first^
 	} else {
 		handle_oom(p)
@@ -437,7 +437,7 @@ _parse_remaining_ts_type_parameters :: #force_no_inline proc "contextless" (
 	}
 	has_trailing_comma := false
 	for !at(p, .R_Angle) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
-		slot := small_buf_push_slot(&params, p.a)
+		slot := small_buf_push_slot(&params, p)
 		if intrinsics.unlikely(slot == nil) {
 			handle_oom(p)
 			break
@@ -534,7 +534,7 @@ parse_ts_type_parameter_list :: proc "contextless" (
 	small_buf_init(&buf)
 
 	for !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
-		slot := small_buf_push_slot(&buf, p.a)
+		slot := small_buf_push_slot(&buf, p)
 		if intrinsics.unlikely(slot == nil) {
 			handle_oom(p)
 			break
@@ -702,12 +702,12 @@ _parse_ts_type_argument_list_rest :: #force_no_inline proc "contextless" (
 
 	buf: Small_Buf(ast.Ts_Type, 4) = ---
 	small_buf_init(&buf)
-	small_buf_push(&buf, first, p.a)
-	small_buf_push(&buf, second, p.a)
+	small_buf_push(&buf, first, p)
+	small_buf_push(&buf, second, p)
 
 	for !_TS_TYPE_ARG_STOP_LUT[u8(cur_kind(p))] && !has_fatal_error(p) {
 		ty := _parse_type_argument(p)
-		small_buf_push(&buf, ty, p.a)
+		small_buf_push(&buf, ty, p)
 
 		if at(p, .Comma) {
 			comma_pos := cur_start(p)
@@ -1056,7 +1056,7 @@ parse_ts_index_signature :: proc "contextless" (
 
 	if !at(p, .R_Brack) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		first := _parse_ts_index_signature_name(p)
-		small_buf_push(&params, first, p.a)
+		small_buf_push(&params, first, p)
 
 		for !at(p, .R_Brack) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 			if !at(p, .Comma) {
@@ -1070,7 +1070,7 @@ parse_ts_index_signature :: proc "contextless" (
 				break
 			}
 			extra := _parse_ts_index_signature_name(p)
-			small_buf_push(&params, extra, p.a)
+			small_buf_push(&params, extra, p)
 		}
 	}
 
@@ -1153,7 +1153,7 @@ parse_ts_implements_clause :: proc "contextless" (p: ^Parser) -> []^ast.Ts_Class
 
 	for !has_fatal_error(p) {
 		item := _parse_ts_class_implement_item(p)
-		small_buf_push(&items, item, p.a)
+		small_buf_push(&items, item, p)
 		if !eat(p, .Comma) {
 			break
 		}
@@ -1474,10 +1474,10 @@ _parse_union_type_rest_many :: #force_no_inline proc "contextless" (
 ) -> ast.Ts_Type {
 	buf: Small_Buf(ast.Ts_Type, 4) = ---
 	small_buf_init(&buf)
-	small_buf_push(&buf, first, p.a)
-	small_buf_push(&buf, second, p.a)
+	small_buf_push(&buf, first, p)
+	small_buf_push(&buf, second, p)
 	for eat(p, .Pipe) && !has_fatal_error(p) {
-		small_buf_push(&buf, _parse_intersection_type_or_higher(p), p.a)
+		small_buf_push(&buf, _parse_intersection_type_or_higher(p), p)
 	}
 	slice := small_buf_finish(p, &buf)
 	span := end_span(p, start)
@@ -1552,10 +1552,10 @@ _parse_intersection_type_rest_many :: #force_no_inline proc "contextless" (
 ) -> ast.Ts_Type {
 	buf: Small_Buf(ast.Ts_Type, 4) = ---
 	small_buf_init(&buf)
-	small_buf_push(&buf, first, p.a)
-	small_buf_push(&buf, second, p.a)
+	small_buf_push(&buf, first, p)
+	small_buf_push(&buf, second, p)
 	for eat(p, .Amp) && !has_fatal_error(p) {
-		small_buf_push(&buf, _parse_type_operator_or_higher(p), p.a)
+		small_buf_push(&buf, _parse_type_operator_or_higher(p), p)
 	}
 	slice := small_buf_finish(p, &buf)
 	span := end_span(p, start)
@@ -2009,7 +2009,7 @@ _parse_template_literal_type :: #force_no_inline proc "contextless" (p: ^Parser)
 	types: Small_Buf(ast.Ts_Type, 4) = ---
 	small_buf_init(&types)
 
-	if head_slot := small_buf_push_slot(&quasis, p.a); head_slot != nil {
+	if head_slot := small_buf_push_slot(&quasis, p); head_slot != nil {
 		_make_ts_template_element_into(p, head_slot, p.cur_tok, false)
 	} else {
 		handle_oom(p)
@@ -2018,11 +2018,11 @@ _parse_template_literal_type :: #force_no_inline proc "contextless" (p: ^Parser)
 
 	for !has_fatal_error(p) {
 		ty := parse_ts_type(p)
-		small_buf_push(&types, ty, p.a)
+		small_buf_push(&types, ty, p)
 
 		if !at(p, .R_Curly) {
 			_ = expect(p, .R_Curly)
-			if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
+			if tail_slot := small_buf_push_slot(&quasis, p); tail_slot != nil {
 				init_template_element_slot(p, tail_slot, sp.empty_at(p.prev_token_end), {.Tail}, "", "")
 			} else {
 				handle_oom(p)
@@ -2032,7 +2032,7 @@ _parse_template_literal_type :: #force_no_inline proc "contextless" (p: ^Parser)
 
 		re_lex_template_substitution_tail(p)
 		if at(p, .Template_Tail) {
-			if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
+			if tail_slot := small_buf_push_slot(&quasis, p); tail_slot != nil {
 				_make_ts_template_element_into(p, tail_slot, p.cur_tok, true)
 			} else {
 				handle_oom(p)
@@ -2041,7 +2041,7 @@ _parse_template_literal_type :: #force_no_inline proc "contextless" (p: ^Parser)
 			break
 		}
 		if at(p, .Template_Middle) {
-			if mid_slot := small_buf_push_slot(&quasis, p.a); mid_slot != nil {
+			if mid_slot := small_buf_push_slot(&quasis, p); mid_slot != nil {
 				_make_ts_template_element_into(p, mid_slot, p.cur_tok, false)
 			} else {
 				handle_oom(p)
@@ -2050,7 +2050,7 @@ _parse_template_literal_type :: #force_no_inline proc "contextless" (p: ^Parser)
 			continue
 		}
 
-		if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
+		if tail_slot := small_buf_push_slot(&quasis, p); tail_slot != nil {
 			init_template_element_slot(p, tail_slot, sp.empty_at(p.prev_token_end), {.Tail}, "", "")
 		} else {
 			handle_oom(p)
@@ -2341,7 +2341,7 @@ _parse_ts_import_type_attributes :: proc "contextless" (p: ^Parser) -> ^ast.Obje
 			key,
 			val,
 		)
-		small_buf_push(&props, ast.Object_Property_Kind(prop), p.a)
+		small_buf_push(&props, ast.Object_Property_Kind(prop), p)
 
 		if !eat(p, .Comma) {
 			break
@@ -2553,15 +2553,15 @@ _parse_type_literal_rest :: #force_no_inline proc "contextless" (
 ) -> []ast.Ts_Signature {
 	members: Small_Buf(ast.Ts_Signature, 8) = ---
 	small_buf_init(&members)
-	small_buf_push(&members, m0, p.a)
-	small_buf_push(&members, m1, p.a)
-	small_buf_push(&members, m2, p.a)
+	small_buf_push(&members, m0, p)
+	small_buf_push(&members, m1, p)
+	small_buf_push(&members, m2, p)
 
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		before_start := cur_start(p)
 		before_kind := cur_kind(p)
 		sig := parse_ts_type_member(p)
-		small_buf_push(&members, sig, p.a)
+		small_buf_push(&members, sig, p)
 		if cur_start(p) == before_start && cur_kind(p) == before_kind {
 			if has_fatal_error(p) || at(p, .R_Curly) || at(p, .Eof) || at(p, .Host_Stop) {
 				break
@@ -2663,15 +2663,15 @@ _parse_tuple_type_rest :: #force_no_inline proc "contextless" (
 ) -> []ast.Ts_Tuple_Elem {
 	elems: Small_Buf(ast.Ts_Tuple_Elem, 8) = ---
 	small_buf_init(&elems)
-	small_buf_push(&elems, e0, p.a)
-	small_buf_push(&elems, e1, p.a)
-	small_buf_push(&elems, e2, p.a)
+	small_buf_push(&elems, e0, p)
+	small_buf_push(&elems, e1, p)
+	small_buf_push(&elems, e2, p)
 
 	has_seen_optional := has_seen_optional_in
 	for !at(p, .R_Brack) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
 		elem := _parse_tuple_element(p)
 		_check_tuple_elem_optional(p, elem, &has_seen_optional)
-		small_buf_push(&elems, elem, p.a)
+		small_buf_push(&elems, elem, p)
 		if !eat(p, .Comma) {
 			break
 		}

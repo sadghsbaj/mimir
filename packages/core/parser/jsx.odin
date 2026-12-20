@@ -223,6 +223,18 @@ parse_jsx_fragment :: proc "contextless" (
 	children: []ast.Jsx_Child
 	close_frag_span: sp.Span
 	close_kind := _parse_jsx_children_and_closing_into(p, in_jsx_child, &closing_el, &children, &close_frag_span)
+	if intrinsics.unlikely(p.fatal_error_set) && p.oom_hit {
+		return alloc_node(
+			p,
+			ast.Jsx_Fragment{
+				span         = open_span,
+				opening_span = open_span,
+				closing_span = sp.empty_at(cur_start(p)),
+				children     = children,
+			},
+			.Jsx_Fragment,
+		)
+	}
 
 	close_span: sp.Span
 	switch close_kind {
@@ -351,6 +363,9 @@ _parse_jsx_element_rest :: proc "contextless" (
 	defer exit_depth(p)
 
 	el := alloc_jsx_element_slot(p)
+	if intrinsics.unlikely(p.fatal_error_set) && p.oom_hit {
+		return el
+	}
 
 	_parse_jsx_opening_element_into(p, start, name, in_jsx_child, &el.opening_element)
 
@@ -363,6 +378,9 @@ _parse_jsx_element_rest :: proc "contextless" (
 			&el.children,
 			&close_frag_span,
 		)
+		if intrinsics.unlikely(p.fatal_error_set) && p.oom_hit {
+			return el
+		}
 
 		if intrinsics.likely(close_kind == .Element) {
 			if intrinsics.unlikely(!_jsx_element_name_eq_fast(el.opening_element.name, el.closing_element.name)) {
@@ -379,7 +397,7 @@ _parse_jsx_element_rest :: proc "contextless" (
 	}
 
 	el_span := end_span(p, start)
-	if intrinsics.unlikely(has_any_error(p)) {
+	if intrinsics.unlikely(has_any_error(p)) && !p.oom_hit {
 		el_span = enclose_span(el_span, el.opening_element.span)
 		if el.has_closing {
 			el_span = enclose_span(el_span, el.closing_element.span)
@@ -428,7 +446,7 @@ _parse_jsx_opening_element_into :: #force_inline proc "contextless" (
 	}
 
 	open_span := end_span(p, start)
-	if intrinsics.unlikely(has_any_error(p)) {
+	if intrinsics.unlikely(has_any_error(p)) && !p.oom_hit {
 		open_span = enclose_span(open_span, ast.jsx_element_name_span(name))
 		if type_args != nil {
 			open_span = enclose_span(open_span, type_args.span)
@@ -598,7 +616,14 @@ _parse_jsx_member_expression :: proc "contextless" (
 	property: ast.Jsx_Identifier
 	has_property := false
 
+	entered: u32 = 0
+	defer p.depth -= entered
+
 	for at(p, .Dot) && !has_fatal_error(p) {
+		if !enter_depth(p) {
+			break
+		}
+		entered += 1
 		advance_ident_name(p)
 		if has_property {
 			object = alloc_node(
@@ -610,6 +635,9 @@ _parse_jsx_member_expression :: proc "contextless" (
 				},
 				.Jsx_Member_Expression,
 			)
+			if intrinsics.unlikely(p.oom_hit) {
+				break
+			}
 		}
 
 		ident, contains_dash := _parse_jsx_identifier(p)
@@ -625,10 +653,14 @@ _parse_jsx_member_expression :: proc "contextless" (
 					found    = ident.name,
 				},
 			)
+			err_span := end_span(p, start)
+			if !p.oom_hit {
+				err_span = span_enclosing(err_span, ast.jsx_member_expr_object_span(object), ident.span)
+			}
 			return alloc_node(
 				p,
 				ast.Jsx_Member_Expression{
-					span     = span_enclosing(end_span(p, start), ast.jsx_member_expr_object_span(object), ident.span),
+					span     = err_span,
 					object   = object,
 					property = ident,
 				},
@@ -640,16 +672,20 @@ _parse_jsx_member_expression :: proc "contextless" (
 		cur_span = span_enclosing(end_span(p, start), ast.jsx_member_expr_object_span(object), ident.span)
 	}
 
-	if !has_property {
+	if !has_property && !has_fatal_error(p) {
 		tok_span := lexer.token_span(p.cur_tok)
 		unexpected(p)
 		property = ast.Jsx_Identifier{span = sp.empty_at(tok_span.start), name = ""}
 	}
 
+	final_span := end_span(p, start)
+	if !p.oom_hit {
+		final_span = span_enclosing(final_span, ast.jsx_member_expr_object_span(object), property.span)
+	}
 	return alloc_node(
 		p,
 		ast.Jsx_Member_Expression{
-			span     = span_enclosing(end_span(p, start), ast.jsx_member_expr_object_span(object), property.span),
+			span     = final_span,
 			object   = object,
 			property = property,
 		},
@@ -891,7 +927,7 @@ _parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 	if has_pending_l_angle {
 		if intrinsics.likely(lexer.kind_is_identifier_name(pending_k)) {
 			elem := parse_jsx_element(p, pending_start, true)
-			if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+			if slot := small_buf_push_slot(&children, p); intrinsics.likely(slot != nil) {
 				slot.span = elem.span
 				slot.payload.element = elem
 				slot.kind = .Element
@@ -899,7 +935,7 @@ _parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 			}
 		} else if pending_k == .R_Angle {
 			frag := parse_jsx_fragment(p, pending_start, true)
-			if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+			if slot := small_buf_push_slot(&children, p); intrinsics.likely(slot != nil) {
 				slot.span = frag.span
 				slot.payload.fragment = frag
 				slot.kind = .Fragment
@@ -924,7 +960,7 @@ _parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 			raw := cur_src(p)
 			only_trivia := .Jsx_Trivia_Ws in p.cur_tok.flags
 			advance_for_jsx_child(p)
-			if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+			if slot := small_buf_push_slot(&children, p); intrinsics.likely(slot != nil) {
 				slot.span = span
 				slot.payload.text = raw
 				slot.kind = .Text
@@ -944,7 +980,7 @@ _parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 						if (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') {
 							advance_ident_name(p) // consume `<` and lex tag name skipping JS keyword PHF
 							elem := parse_jsx_element(p, start, true)
-							if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+							if slot := small_buf_push_slot(&children, p); intrinsics.likely(slot != nil) {
 								slot.span = elem.span
 								slot.payload.element = elem
 								slot.kind = .Element
@@ -968,7 +1004,7 @@ _parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 							p.lex.pos = gt_end
 							lexer.store_token_parts(&p.cur_tok, pos, gt_end, .R_Angle)
 							frag := parse_jsx_fragment(p, start, true)
-							if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+							if slot := small_buf_push_slot(&children, p); intrinsics.likely(slot != nil) {
 								slot.span = frag.span
 								slot.payload.fragment = frag
 								slot.kind = .Fragment
@@ -983,7 +1019,7 @@ _parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 			k := cur_kind(p)
 			if lexer.kind_is_identifier_name(k) {
 				elem := parse_jsx_element(p, start, true)
-				if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+				if slot := small_buf_push_slot(&children, p); intrinsics.likely(slot != nil) {
 					slot.span = elem.span
 					slot.payload.element = elem
 					slot.kind = .Element
@@ -996,7 +1032,7 @@ _parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 				return close_kind
 			} else if k == .R_Angle {
 				frag := parse_jsx_fragment(p, start, true)
-				if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+				if slot := small_buf_push_slot(&children, p); intrinsics.likely(slot != nil) {
 					slot.span = frag.span
 					slot.payload.fragment = frag
 					slot.kind = .Fragment
@@ -1013,7 +1049,7 @@ _parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 			bump_any(p) // consume `{`
 			if intrinsics.unlikely(eat(p, .Dot3)) {
 				sc := _parse_jsx_spread_child(p, start)
-				if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+				if slot := small_buf_push_slot(&children, p); intrinsics.likely(slot != nil) {
 					slot.span = sc.span
 					slot.payload.spread = sc
 					slot.kind = .Spread_Child
@@ -1021,7 +1057,7 @@ _parse_jsx_children_multi_into :: #force_no_inline proc "contextless" (
 				}
 			} else {
 				expr, ec_span := _parse_jsx_expression_container_fields(p, start, true)
-				if slot := small_buf_push_slot(&children, p.a); intrinsics.likely(slot != nil) {
+				if slot := small_buf_push_slot(&children, p); intrinsics.likely(slot != nil) {
 					slot.span = ec_span
 					slot.payload.expr = expr
 					slot.kind = .Expression_Container
@@ -1045,6 +1081,9 @@ _parse_jsx_closing_into :: proc "contextless" (
 	closing_out: ^ast.Jsx_Closing_Element,
 	out_frag_span: ^sp.Span,
 ) -> _Jsx_Closing_Kind {
+	if intrinsics.unlikely(p.fatal_error_set) && p.oom_hit {
+		return .None
+	}
 	// 95%+ hot path: fused `</Ident>` when fast_flags == {} and `>` immediately follows.
 	// Skips `advance_ident_name_token_into` for `>` and goes straight to the next child/token.
 	if intrinsics.likely(cur_kind(p) == .Ident) {
@@ -1097,8 +1136,11 @@ _parse_jsx_closing_ident_slow_into :: #force_no_inline proc "contextless" (
 		_ = expect(p, .R_Angle)
 	}
 	close_span := end_span(p, open_angle_start)
-	if intrinsics.unlikely(has_any_error(p)) {
+	if intrinsics.unlikely(has_any_error(p)) && !p.oom_hit {
 		close_span = enclose_span(close_span, ast.jsx_element_name_span(elem_name))
+	}
+	if intrinsics.unlikely(p.oom_hit) {
+		return .None
 	}
 	closing_out.span = close_span
 	closing_out.name = elem_name
@@ -1138,8 +1180,11 @@ _parse_jsx_closing_non_ident_into :: #force_no_inline proc "contextless" (
 		_ = expect(p, .R_Angle)
 	}
 	close_span := end_span(p, open_angle_start)
-	if intrinsics.unlikely(has_any_error(p)) {
+	if intrinsics.unlikely(has_any_error(p)) && !p.oom_hit {
 		close_span = enclose_span(close_span, ast.jsx_element_name_span(name))
+	}
+	if intrinsics.unlikely(p.oom_hit) {
+		return .None
 	}
 	closing_out.span = close_span
 	closing_out.name = name
@@ -1477,7 +1522,7 @@ _parse_jsx_attributes_multi :: #force_no_inline proc "contextless" (
 					if intrinsics.unlikely(has_any_error(p)) {
 						attr_span = enclose_span(enclose_span(attr_span, ident_span), val_span)
 					}
-					if slot := small_buf_push_slot(&attrs, p.a); intrinsics.likely(slot != nil) {
+					if slot := small_buf_push_slot(&attrs, p); intrinsics.likely(slot != nil) {
 						slot.span = attr_span
 						slot.name.ident = ident_name
 						slot.value.str = val
@@ -1497,7 +1542,7 @@ _parse_jsx_attributes_multi :: #force_no_inline proc "contextless" (
 							attr_span = enclose_span(attr_span, ec_span)
 						}
 					}
-					if slot := small_buf_push_slot(&attrs, p.a); intrinsics.likely(slot != nil) {
+					if slot := small_buf_push_slot(&attrs, p); intrinsics.likely(slot != nil) {
 						slot.span = attr_span
 						slot.name.ident = ident_name
 						slot.value.expr = expr
@@ -1514,7 +1559,7 @@ _parse_jsx_attributes_multi :: #force_no_inline proc "contextless" (
 				if intrinsics.unlikely(has_any_error(p)) {
 					attr_span = enclose_span(attr_span, ident_span)
 				}
-				if slot := small_buf_push_slot(&attrs, p.a); intrinsics.likely(slot != nil) {
+				if slot := small_buf_push_slot(&attrs, p); intrinsics.likely(slot != nil) {
 					slot.span = attr_span
 					slot.name.ident = ident_name
 					slot.value.expr = nil
@@ -1546,7 +1591,7 @@ _parse_jsx_attr_slow_value_push :: #force_no_inline proc "contextless" (
 	ident_name: string,
 ) {
 	scratch: ast.Jsx_Attribute_Item = ---
-	out := small_buf_push_slot(attrs, p.a)
+	out := small_buf_push_slot(attrs, p)
 	if out == nil {
 		out = &scratch
 	}
@@ -1583,7 +1628,7 @@ _parse_jsx_attr_namespaced_push :: #force_no_inline proc "contextless" (
 		.Jsx_Namespaced_Name,
 	)
 	scratch: ast.Jsx_Attribute_Item = ---
-	out := small_buf_push_slot(attrs, p.a)
+	out := small_buf_push_slot(attrs, p)
 	if out == nil {
 		out = &scratch
 	}
@@ -1615,7 +1660,7 @@ _parse_jsx_attr_non_ident_push :: #force_no_inline proc "contextless" (
 ) {
 	if cur_kind(p) == .L_Curly {
 		sp_attr := _parse_jsx_spread_attribute(p)
-		if slot := small_buf_push_slot(attrs, p.a); intrinsics.likely(slot != nil) {
+		if slot := small_buf_push_slot(attrs, p); intrinsics.likely(slot != nil) {
 			slot.span = sp_attr.span
 			slot.name.ident = ""
 			slot.value.spread = sp_attr
@@ -1627,7 +1672,7 @@ _parse_jsx_attr_non_ident_push :: #force_no_inline proc "contextless" (
 		return
 	}
 	prev_pos := cur_start(p)
-	if slot := small_buf_push_slot(attrs, p.a); intrinsics.likely(slot != nil) {
+	if slot := small_buf_push_slot(attrs, p); intrinsics.likely(slot != nil) {
 		_parse_jsx_attribute_error_into(p, slot)
 	} else {
 		scratch: ast.Jsx_Attribute_Item = ---
@@ -1870,24 +1915,33 @@ _jsx_member_expr_eq :: proc "contextless" (
 	lhs: ^ast.Jsx_Member_Expression,
 	rhs: ^ast.Jsx_Member_Expression,
 ) -> bool {
-	if lhs == nil || rhs == nil {
-		return false
+	a := lhs
+	b := rhs
+	for {
+		if a == nil || b == nil {
+			return false
+		}
+		if a.property.name != b.property.name {
+			return false
+		}
+		switch ao in a.object {
+		case ^ast.Ident_Ref:
+			bo, ok := b.object.(^ast.Ident_Ref)
+			return ok && ao != nil && bo != nil && ao.name == bo.name
+		case ^ast.Jsx_Member_Expression:
+			bo, ok := b.object.(^ast.Jsx_Member_Expression)
+			if !ok {
+				return false
+			}
+			a = ao
+			b = bo
+		case ^ast.This_Expr:
+			_, ok := b.object.(^ast.This_Expr)
+			return ok
+		case:
+			return false
+		}
 	}
-	if lhs.property.name != rhs.property.name {
-		return false
-	}
-	switch a in lhs.object {
-	case ^ast.Ident_Ref:
-		b, ok := rhs.object.(^ast.Ident_Ref)
-		return ok && a != nil && b != nil && a.name == b.name
-	case ^ast.Jsx_Member_Expression:
-		b, ok := rhs.object.(^ast.Jsx_Member_Expression)
-		return ok && _jsx_member_expr_eq(a, b)
-	case ^ast.This_Expr:
-		_, ok := rhs.object.(^ast.This_Expr)
-		return ok
-	}
-	return false
 }
 
 @(private = "file", cold)

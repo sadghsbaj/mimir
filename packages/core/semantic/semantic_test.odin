@@ -1220,4 +1220,153 @@ test_cfg_scratch_spill_and_nodes_arena_reuse :: proc(t: ^testing.T) {
 	testing.expect(t, !run.sem.has_errors)
 	testing.expect(t, cfg.block_count(&run.sem.semantic.cfg_graph) > u32(depth * 4))
 	testing.expect(t, ast_nodes_len(&run.sem.semantic.nodes) > u32(depth * 6))
+
+	// Reset the dirty arena and run a second parse + analyze with build_nodes + build_cfg
+	// to verify zero stale state across arena.reset().
+	arena.reset(&run.a)
+	second_bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&second_bag, {}, arena.allocator(&run.a)), nil)
+	sf2, sf2_err := source.from_string(sp.Source_Id(2), "reuse.js", "function f(x) { if (x) return 1; return 2; } f(3);", source.descriptor_js(.Script))
+	testing.expect_value(t, sf2_err, nil)
+	p2 := parser.parse(&run.a, &sf2, &second_bag)
+	testing.expect(t, !p2.has_errors && !p2.has_fatal_error && p2.program != nil)
+	s2 := analyze(&run.a, p2.program, &second_bag, Semantic_Options{build_nodes = true, build_cfg = true})
+	testing.expect(t, !s2.has_errors, "second analyze after arena.reset() must succeed cleanly")
+	testing.expect_value(t, scoping_scope_count(&s2.semantic.scoping), u32(2))
+	testing.expect_value(t, scoping_symbol_count(&s2.semantic.scoping), u32(2))
+	testing.expect(t, ast_nodes_len(&s2.semantic.nodes) > 0 && ast_nodes_len(&s2.semantic.nodes) < 32)
+	testing.expect(t, cfg.block_count(&s2.semantic.cfg_graph) > 0 && cfg.block_count(&s2.semantic.cfg_graph) < 32)
+	run.sem = s2
+}
+
+@(test)
+test_semantic_tight_arena_oom_safety :: proc(t: ^testing.T) {
+	// Parse a moderately sized program into a roomy arena, then run semantic.analyze into
+	// tight Static_VM arenas (4 KiB..16 KiB) to exercise _builder_init, scoping, nodes, and CFG OOM paths.
+	sb := strings.builder_make(0, 8192, context.allocator)
+	defer strings.builder_destroy(&sb)
+	for i in 0 ..< 80 {
+		fmt.sbprintf(&sb, "function fn_%d(a, b) {{ var v = a + b; if (v) {{ return v; }} return 0; }}\n", i)
+		fmt.sbprintf(&sb, "var dup = %d;\n", i)
+	}
+	src := strings.to_string(sb)
+
+	parse_arena: arena.Arena
+	testing.expect_value(t, arena.init(&parse_arena), nil)
+	defer arena.destroy(&parse_arena)
+	parse_bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&parse_bag, {}, arena.allocator(&parse_arena)), nil)
+	sf, sf_err := source.from_string(sp.Source_Id(1), "oom_sem.js", src, source.descriptor_js(.Script))
+	testing.expect_value(t, sf_err, nil)
+	pres := parser.parse(&parse_arena, &sf, &parse_bag)
+	testing.expect(t, !pres.has_errors && pres.program != nil)
+
+	for sz in ([?]uint{4096, 8192, 16384}) {
+		tight: arena.Arena
+		testing.expect_value(
+			t,
+			arena.init(&tight, arena.Arena_Options{mode = .Static_VM, reserve_size = sz, commit_size = 4096}),
+			nil,
+		)
+		sem_bag: diag.Diag_Bag
+		_ = diag.bag_init(&sem_bag, {}, context.allocator)
+
+		sres := analyze(
+			&tight,
+			pres.program,
+			&sem_bag,
+			Semantic_Options{build_nodes = true, build_cfg = true, eval_enums = true},
+		)
+		testing.expectf(t, sres.has_errors, "tight semantic arena (%dB) must report OOM cleanly without crashing", sz)
+
+		diag.bag_destroy(&sem_bag)
+		arena.destroy(&tight)
+	}
+}
+
+@(test)
+test_semantic_deep_left_recursive_and_dos_hardening :: proc(t: ^testing.T) {
+	// 1. 20k-node left-recursive Binary_Expr (`a + a + ...`) must not stack-overflow.
+	{
+		sb := strings.builder_make(0, 64 * 1024, context.allocator)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "var a = 1; var r = a")
+		for _ in 0 ..< 20_000 {
+			strings.write_string(&sb, "+a")
+		}
+		strings.write_byte(&sb, ';')
+
+		run: _Test_Run
+		_run_analyze(t, &run, strings.to_string(sb), source.descriptor_js(.Script))
+		defer _run_destroy(&run)
+		testing.expect_value(t, run.parser_errs, 0)
+		testing.expect(t, !run.sem.has_errors)
+	}
+
+	// 2. 10k-node mixed left-recursive Call_Expr + Static_Member_Expr (`f().a().a()...`) must not stack-overflow.
+	{
+		sb := strings.builder_make(0, 64 * 1024, context.allocator)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "function f() { return f; } f()")
+		for _ in 0 ..< 5_000 {
+			strings.write_string(&sb, ".a()")
+		}
+		strings.write_byte(&sb, ';')
+
+		run: _Test_Run
+		_run_analyze(t, &run, strings.to_string(sb), source.descriptor_js(.Script))
+		defer _run_destroy(&run)
+		testing.expect_value(t, run.parser_errs, 0)
+		testing.expect(t, !run.sem.has_errors)
+	}
+
+	// 3. 3k repeated `var x` redeclarations must complete in O(N) (no O(N^2) tail walk).
+	{
+		sb := strings.builder_make(0, 32 * 1024, context.allocator)
+		defer strings.builder_destroy(&sb)
+		for _ in 0 ..< 3_000 {
+			strings.write_string(&sb, "var x = 1;\n")
+		}
+
+		run: _Test_Run
+		_run_analyze(t, &run, strings.to_string(sb), source.descriptor_js(.Script))
+		defer _run_destroy(&run)
+		testing.expect_value(t, run.parser_errs, 0)
+		testing.expect(t, !run.sem.has_errors)
+	}
+
+	// 4. 2k interleaved nested class element & private ref additions must stay O(N) amortized.
+	{
+		tbl: Class_Table
+		testing.expect_value(t, class_table_init(&tbl, context.allocator), nil)
+		defer class_table_destroy(&tbl)
+
+		outer := class_table_enter_class(&tbl, syntax.Node_Id(1))
+		for i in 0 ..< 2_000 {
+			_ = class_table_add_element(&tbl, outer, Class_Element_Record{
+				name       = str.Atom(i + 1),
+				is_private = true,
+			})
+			class_table_add_private_ref(&tbl, outer, Private_Ident_Ref{
+				name    = str.Atom(i + 1),
+				node_id = syntax.Node_Id(i + 10),
+			})
+			inner := class_table_enter_class(&tbl, syntax.Node_Id(10_000 + i))
+			_ = class_table_add_element(&tbl, inner, Class_Element_Record{
+				name       = str.Atom(1),
+				is_private = true,
+			})
+			class_table_add_private_ref(&tbl, inner, Private_Ident_Ref{
+				name    = str.Atom(1),
+				node_id = syntax.Node_Id(20_000 + i),
+			})
+			class_table_leave_class(&tbl)
+		}
+		class_table_leave_class(&tbl)
+
+		testing.expect_value(t, len(class_table_elements(&tbl, outer)), 2_000)
+		testing.expect_value(t, len(class_table_private_refs(&tbl, outer)), 2_000)
+		testing.expect_value(t, class_table_elements(&tbl, outer)[0].name, str.Atom(1))
+		testing.expect_value(t, class_table_elements(&tbl, outer)[1999].name, str.Atom(2_000))
+	}
 }

@@ -17,6 +17,10 @@ Span_Match_Mode :: enum u8 {
 	Exclusive_End = 1, // start <= offset && offset < end
 }
 
+// Hard OS-stack recursion guard for non-spine nested traversal.
+@(private = "file")
+MAX_WALK_CALL_DEPTH :: 1024
+
 // Traversal state with zero-allocation 64-deep inline ancestor stack and dynamic overflow.
 Walk_Ctx :: struct {
 	user_data:          rawptr,
@@ -24,6 +28,7 @@ Walk_Ctx :: struct {
 	inline_ancestors:   [dynamic; 64]Ast_Node,
 	overflow_ancestors: [dynamic]Ast_Node,
 	depth:              int,
+	call_depth:         int,
 	stopped:            bool,
 }
 
@@ -34,6 +39,7 @@ walk_ctx_init :: proc(ctx: ^Walk_Ctx, allocator: mem.Allocator, user_data: rawpt
 	clear(&ctx.inline_ancestors)
 	ctx.overflow_ancestors = make([dynamic]Ast_Node, 0, 0, allocator)
 	ctx.depth = 0
+	ctx.call_depth = 0
 	ctx.stopped = false
 }
 
@@ -131,15 +137,12 @@ walk_stmt :: proc(stmt: Stmt, v: ^Visitor, ctx: ^Walk_Ctx) {
 }
 
 walk_expr :: proc(expr: Expr, v: ^Visitor, ctx: ^Walk_Ctx) {
-	if v == nil || ctx == nil {
-		return
-	}
-	node := expr_to_node(expr)
-	if node == nil {
+	if v == nil || ctx == nil || expr_rawptr(expr) == nil {
 		return
 	}
 	ctx.stopped = false
-	_visit_node(node, v, nil, ctx)
+	slot := expr
+	_visit_expr(&slot, v, nil, ctx)
 }
 
 walk_ts_type :: proc(t: Ts_Type, v: ^Visitor, ctx: ^Walk_Ctx) {
@@ -220,6 +223,7 @@ _Offset_Ctx :: struct {
 	best:          Ast_Node,
 	best_depth:    int,
 	depth:         int,
+	call_depth:    int,
 	stopped:       bool,
 	out_ancestors: ^[dynamic]Ast_Node,
 	walk_ctx:      ^Walk_Ctx,
@@ -247,6 +251,9 @@ _record_offset_ancestors :: proc(out: ^[dynamic]Ast_Node, wctx: ^Walk_Ctx) {
 
 @(private = "file")
 _enter_matched_offset_node :: proc(node: Ast_Node, ctx: ^_Offset_Ctx) {
+	if ctx.call_depth >= MAX_WALK_CALL_DEPTH {
+		return
+	}
 	depth := ctx.depth
 	if depth > ctx.best_depth {
 		ctx.best = node
@@ -259,7 +266,9 @@ _enter_matched_offset_node :: proc(node: Ast_Node, ctx: ^_Offset_Ctx) {
 		_push_ancestor(ctx.walk_ctx, node)
 	}
 	ctx.depth += 1
+	ctx.call_depth += 1
 	_walk_children(node, nil, nil, ctx)
+	ctx.call_depth -= 1
 	ctx.depth -= 1
 	if ctx.walk_ctx != nil {
 		_pop_ancestor(ctx.walk_ctx)
@@ -357,6 +366,7 @@ _node_at_offset_with_ancestors :: proc(
 		wctx.overflow_ancestors.allocator = out_ancestors.allocator
 	}
 	wctx.depth = 0
+	wctx.call_depth = 0
 	wctx.stopped = false
 	defer if has_alloc {
 		delete(wctx.overflow_ancestors)
@@ -451,7 +461,7 @@ _visit_node :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: ^$C
 		}
 		_enter_matched_offset_node(node, ctx)
 	} else {
-		if ctx.stopped || node_rawptr(node) == nil {
+		if ctx.stopped || node_rawptr(node) == nil || ctx.call_depth >= MAX_WALK_CALL_DEPTH {
 			return
 		}
 		matches := v.kind_filter == {} || (node_kind(node) in v.kind_filter)
@@ -465,7 +475,9 @@ _visit_node :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: ^$C
 		}
 		if ctrl == .Continue {
 			_push_ancestor(ctx, node)
+			ctx.call_depth += 1
 			_walk_children(node, v, tv, ctx)
+			ctx.call_depth -= 1
 			_pop_ancestor(ctx)
 		}
 		if !ctx.stopped && matches && v.leave_node != nil {
@@ -474,18 +486,320 @@ _visit_node :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: ^$C
 	}
 }
 
+// Return the left-recursive child `^Expr` slot for expression forms that parsers build iteratively
+// (which can legitimately reach 20k+ depth without hitting parser recursion limits).
+@(private = "file", require_results)
+_left_spine_child_slot :: #force_inline proc "contextless" (expr: Expr) -> ^Expr {
+	#partial switch e in expr {
+	case ^Binary_Expr:
+		return &e.left if e != nil else nil
+	case ^Logical_Expr:
+		return &e.left if e != nil else nil
+	case ^Static_Member_Expr:
+		return &e.object if e != nil else nil
+	case ^Computed_Member_Expr:
+		return &e.object if e != nil else nil
+	case ^Private_Field_Expr:
+		return &e.object if e != nil else nil
+	case ^Call_Expr:
+		return &e.callee if e != nil else nil
+	case ^Tagged_Template_Expr:
+		return &e.tag if e != nil else nil
+	case ^Paren_Expr:
+		return &e.expression if e != nil else nil
+	case ^Ts_As_Expr:
+		return &e.expression if e != nil else nil
+	case ^Ts_Satisfies_Expr:
+		return &e.expression if e != nil else nil
+	case ^Ts_Non_Null_Expr:
+		return &e.expression if e != nil else nil
+	case ^Ts_Instantiation_Expr:
+		return &e.expression if e != nil else nil
+	}
+	return nil
+}
+
+// Visit the non-left-spine children of a spine node after its left spine child has been traversed.
+@(private = "file")
+_walk_expr_spine_rest :: proc(node: Ast_Node, v: ^Visitor, tv: ^Traverse_Visitor, ctx: ^$C) {
+	#partial switch n in node {
+	case ^Binary_Expr:
+		_visit_expr(&n.right, v, tv, ctx)
+	case ^Logical_Expr:
+		_visit_expr(&n.right, v, tv, ctx)
+	case ^Static_Member_Expr:
+		_visit_node(&n.property, v, tv, ctx)
+	case ^Computed_Member_Expr:
+		_visit_expr(&n.expression, v, tv, ctx)
+	case ^Private_Field_Expr:
+		if n.field != nil {
+			_visit_node(n.field, v, tv, ctx)
+		}
+	case ^Call_Expr:
+		if n.type_arguments != nil {
+			_visit_node(n.type_arguments, v, tv, ctx)
+		}
+		when C == _Offset_Ctx {
+			for i in 0 ..< len(n.arguments) {
+				s := argument_span(n.arguments[i])
+				if sp.is_valid(s) {
+					if s.start > ctx.offset {
+						break
+					}
+					if _span_matches_offset(s, ctx.offset, ctx.match_mode) {
+						_visit_argument(&n.arguments[i], nil, nil, ctx)
+					}
+				}
+			}
+		} else {
+			for i in 0 ..< len(n.arguments) {
+				if ctx.stopped {
+					return
+				}
+				_visit_argument(&n.arguments[i], v, tv, ctx)
+			}
+		}
+	case ^Tagged_Template_Expr:
+		if n.type_arguments != nil {
+			_visit_node(n.type_arguments, v, tv, ctx)
+		}
+		if n.quasi != nil {
+			_visit_node(n.quasi, v, tv, ctx)
+		}
+	case ^Paren_Expr:
+	case ^Ts_As_Expr:
+		if n.type_annotation != nil {
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
+		}
+	case ^Ts_Satisfies_Expr:
+		if n.type_annotation != nil {
+			_visit_node(ts_type_to_node(n.type_annotation), v, tv, ctx)
+		}
+	case ^Ts_Non_Null_Expr:
+	case ^Ts_Instantiation_Expr:
+		if n.type_arguments != nil {
+			_visit_node(n.type_arguments, v, tv, ctx)
+		}
+	}
+}
+
+@(private = "file")
+_Expr_Spine_Frame :: struct {
+	slot:    ^Expr,
+	node:    Ast_Node,
+	matches: bool,
+}
+
+// Iterative left-spine traversal preventing OS stack overflow on deep left-recursive expression chains
+// (`a+a+a+...`, `a.b.c...`, `f()()()...`, `a.b().c()...`) while preserving exact callback/ancestor order.
+@(private = "file", cold)
+_visit_expr_spine :: #force_no_inline proc(slot: ^Expr, v: ^Visitor, tv: ^Traverse_Visitor, ctx: ^$C) {
+	inline_frames: [dynamic; 32]_Expr_Spine_Frame
+	spill_frames: [dynamic]_Expr_Spine_Frame
+	defer delete(spill_frames)
+
+	when C == _Offset_Ctx {
+		alloc := ctx.walk_ctx.allocator if (ctx.walk_ctx != nil && ctx.walk_ctx.allocator.procedure != nil) else context.allocator
+	} else {
+		alloc := ctx.allocator if ctx.allocator.procedure != nil else context.allocator
+	}
+
+	cur_slot := slot
+	for cur_slot != nil {
+		when C == _Offset_Ctx {
+			if expr_rawptr(cur_slot^) == nil {
+				break
+			}
+			if !_span_matches_offset(expr_span(cur_slot^), ctx.offset, ctx.match_mode) {
+				break
+			}
+			node := expr_to_node(cur_slot^)
+			depth := ctx.depth
+			if depth > ctx.best_depth {
+				ctx.best = node
+				ctx.best_depth = depth
+				if ctx.out_ancestors != nil {
+					_record_offset_ancestors(ctx.out_ancestors, ctx.walk_ctx)
+				}
+			}
+			if ctx.walk_ctx != nil {
+				_push_ancestor(ctx.walk_ctx, node)
+			}
+			ctx.depth += 1
+
+			next_slot := _left_spine_child_slot(cur_slot^)
+			if next_slot == nil {
+				ctx.call_depth += 1
+				_walk_children(node, nil, nil, ctx)
+				ctx.call_depth -= 1
+				ctx.depth -= 1
+				if ctx.walk_ctx != nil {
+					_pop_ancestor(ctx.walk_ctx)
+				}
+				break
+			}
+
+			frame := _Expr_Spine_Frame{slot = cur_slot, node = node}
+			pushed := false
+			if len(spill_frames) == 0 {
+				if append(&inline_frames, frame) > 0 {
+					pushed = true
+				} else {
+					sf, make_err := make([dynamic]_Expr_Spine_Frame, 0, 64, alloc)
+					if make_err == nil {
+						if _, e1 := append(&sf, ..inline_frames[:]); e1 == nil {
+							if _, e2 := append(&sf, frame); e2 == nil {
+								spill_frames = sf
+								pushed = true
+							}
+						}
+					}
+				}
+			} else {
+				if _, err := append(&spill_frames, frame); err == nil {
+					pushed = true
+				}
+			}
+			if !pushed {
+				ctx.depth -= 1
+				if ctx.walk_ctx != nil {
+					_pop_ancestor(ctx.walk_ctx)
+				}
+				break
+			}
+			cur_slot = next_slot
+		} else {
+			if ctx.stopped || expr_rawptr(cur_slot^) == nil {
+				break
+			}
+			if tv != nil && tv.enter_expr != nil {
+				ctrl := tv.enter_expr(ctx, cur_slot)
+				if ctrl == .Stop {
+					ctx.stopped = true
+					break
+				}
+				if expr_rawptr(cur_slot^) == nil {
+					break
+				}
+				if ctrl == .Skip_Children {
+					if tv.leave_expr != nil {
+						tv.leave_expr(ctx, cur_slot)
+					}
+					break
+				}
+			}
+
+			node := expr_to_node(cur_slot^)
+			if node_rawptr(node) == nil {
+				if !ctx.stopped && tv != nil && tv.leave_expr != nil {
+					tv.leave_expr(ctx, cur_slot)
+				}
+				break
+			}
+			matches := v.kind_filter == {} || (node_kind(node) in v.kind_filter)
+			ctrl := Walk_Control.Continue
+			if matches && v.enter_node != nil {
+				ctrl = v.enter_node(ctx, node)
+				if ctrl == .Stop {
+					ctx.stopped = true
+					break
+				}
+			}
+			if ctrl != .Continue {
+				if !ctx.stopped && matches && v.leave_node != nil {
+					v.leave_node(ctx, node)
+				}
+				if !ctx.stopped && tv != nil && tv.leave_expr != nil {
+					tv.leave_expr(ctx, cur_slot)
+				}
+				break
+			}
+
+			_push_ancestor(ctx, node)
+			next_slot := _left_spine_child_slot(cur_slot^)
+			if next_slot == nil {
+				ctx.call_depth += 1
+				_walk_children(node, v, tv, ctx)
+				ctx.call_depth -= 1
+				_pop_ancestor(ctx)
+				if !ctx.stopped && matches && v.leave_node != nil {
+					v.leave_node(ctx, node)
+				}
+				if !ctx.stopped && tv != nil && tv.leave_expr != nil {
+					tv.leave_expr(ctx, cur_slot)
+				}
+				break
+			}
+
+			frame := _Expr_Spine_Frame{slot = cur_slot, node = node, matches = matches}
+			pushed := false
+			if len(spill_frames) == 0 {
+				if append(&inline_frames, frame) > 0 {
+					pushed = true
+				} else {
+					sf, make_err := make([dynamic]_Expr_Spine_Frame, 0, 64, alloc)
+					if make_err == nil {
+						if _, e1 := append(&sf, ..inline_frames[:]); e1 == nil {
+							if _, e2 := append(&sf, frame); e2 == nil {
+								spill_frames = sf
+								pushed = true
+							}
+						}
+					}
+				}
+			} else {
+				if _, err := append(&spill_frames, frame); err == nil {
+					pushed = true
+				}
+			}
+			if !pushed {
+				_pop_ancestor(ctx)
+				break
+			}
+			cur_slot = next_slot
+		}
+	}
+
+	frames := spill_frames[:] if len(spill_frames) > 0 else inline_frames[:]
+	for i := len(frames) - 1; i >= 0; i -= 1 {
+		f := frames[i]
+		when C == _Offset_Ctx {
+			_walk_expr_spine_rest(f.node, nil, nil, ctx)
+			ctx.depth -= 1
+			if ctx.walk_ctx != nil {
+				_pop_ancestor(ctx.walk_ctx)
+			}
+		} else {
+			if !ctx.stopped {
+				_walk_expr_spine_rest(f.node, v, tv, ctx)
+			}
+			_pop_ancestor(ctx)
+			if !ctx.stopped && f.matches && v.leave_node != nil {
+				v.leave_node(ctx, f.node)
+			}
+			if !ctx.stopped && tv != nil && tv.leave_expr != nil {
+				tv.leave_expr(ctx, f.slot)
+			}
+		}
+	}
+}
+
 @(private = "file")
 _visit_expr :: proc(slot: ^Expr, v: ^Visitor, tv: ^Traverse_Visitor, ctx: ^$C) {
+	if slot == nil || expr_rawptr(slot^) == nil {
+		return
+	}
+	if first_left := _left_spine_child_slot(slot^); first_left != nil && _left_spine_child_slot(first_left^) != nil {
+		_visit_expr_spine(slot, v, tv, ctx)
+		return
+	}
 	when C == _Offset_Ctx {
-		if slot == nil || expr_rawptr(slot^) == nil {
-			return
-		}
 		if !_span_matches_offset(expr_span(slot^), ctx.offset, ctx.match_mode) {
 			return
 		}
 		_enter_matched_offset_node(expr_to_node(slot^), ctx)
 	} else {
-		if slot == nil || ctx.stopped || expr_rawptr(slot^) == nil {
+		if ctx.stopped {
 			return
 		}
 		if tv != nil && tv.enter_expr != nil {

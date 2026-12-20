@@ -1681,7 +1681,7 @@ _walk_left_spine :: proc "contextless" (w: ^_Comment_Walker, root_frame: ^_Frame
 			root_needs_rest = cur_frame.cursor < cur_frame.end
 			is_root = false
 		} else if cur_frame.cursor < cur_frame.end {
-			small_buf_push(&pending, cur_frame, w.a)
+			small_buf_push_arena(&pending, cur_frame, w.a)
 		}
 
 		cur_frame = _Frame{

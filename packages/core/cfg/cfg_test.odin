@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
+import "mimir:arena"
 import "mimir:syntax"
 
 @(test)
@@ -689,4 +690,43 @@ test_zero_implicit_context_allocator :: proc(t: ^testing.T) {
 	dot_err := format_dot(strings.to_writer(&sb), &g)
 	testing.expect_value(t, dot_err, nil)
 	testing.expect(t, len(strings.to_string(sb)) > 0)
+}
+
+@(test)
+test_cfg_tight_arena_oom_no_panic :: proc(t: ^testing.T) {
+	tight: arena.Arena
+	testing.expect_value(
+		t,
+		arena.init(&tight, arena.Arena_Options{mode = .Static_VM, reserve_size = 4096, commit_size = 4096}),
+		nil,
+	)
+	defer arena.destroy(&tight)
+
+	alloc := arena.allocator(&tight)
+	g: Graph
+	init(&g, alloc)
+
+	b: Builder
+	builder_init(&b, &g, alloc)
+
+	err_h := attach_error_harness(&b, .Error_Implicit)
+	saw_block_oom := false
+	for i in 0 ..< 500 {
+		bb := new_basic_block_normal(&b, syntax.Node_Id(i))
+		if block_id_is_none(bb) {
+			saw_block_oom = true
+			break
+		}
+		push_statement(&b, syntax.Node_Id(i))
+		ctx_new(&b, {.Break, .Continue})
+		append_break(&b, syntax.Node_Id(i))
+	}
+	// Unwinding builder stacks after OOM must not panic either.
+	for _ in 0 ..< 10 {
+		ctx_resolve_expect(&b, {.Break, .Continue})
+	}
+	release_error_harness(&b, err_h)
+
+	testing.expect(t, saw_block_oom || g.oom || b.oom, "expected tight 4 KiB Static_VM arena to hit CFG OOM cleanly")
+	testing.expect(t, g.oom || b.oom, "expected OOM flag recorded on Graph or Builder")
 }

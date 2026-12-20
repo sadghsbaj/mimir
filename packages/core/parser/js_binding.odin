@@ -331,7 +331,7 @@ _parse_object_pattern_multi :: #force_no_inline proc "contextless" (
 	continue_loop := true
 
 	if has_first {
-		if slot0 := small_buf_push_slot(&props, p.a); intrinsics.likely(slot0 != nil) {
+		if slot0 := small_buf_push_slot(&props, p); intrinsics.likely(slot0 != nil) {
 			if first_needs_finish {
 				if at(p, .Eq) && intrinsics.likely(!has_fatal_error(p)) {
 					bump_any(p) // consume `=`
@@ -374,7 +374,7 @@ _parse_object_pattern_multi :: #force_no_inline proc "contextless" (
 			key_span := lexer.token_span(tok)
 			key_name := lexer.token_raw_unchecked(&p.lex, tok)
 			bump_any(p)
-			slot := small_buf_push_slot(&props, p.a)
+			slot := small_buf_push_slot(&props, p)
 			if intrinsics.unlikely(slot == nil) {
 				handle_oom(p)
 				break
@@ -433,7 +433,7 @@ _parse_object_pattern_multi :: #force_no_inline proc "contextless" (
 			break
 		}
 
-		slot := small_buf_push_slot(&props, p.a)
+		slot := small_buf_push_slot(&props, p)
 		if intrinsics.unlikely(slot == nil) {
 			handle_oom(p)
 			break
@@ -489,7 +489,7 @@ parse_array_pattern :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.
 			elision_span := sp.empty_at(cur_start(p))
 			bump_any(p)
 			el := alloc_node(p, ast.Elision{span = elision_span}, .Elision)
-			small_buf_push(&elems, ast.Array_Pattern_Elem(el), p.a)
+			small_buf_push(&elems, ast.Array_Pattern_Elem(el), p)
 			continue
 		}
 
@@ -542,7 +542,7 @@ parse_array_pattern :: #force_no_inline proc "contextless" (p: ^Parser) -> ^ast.
 		}
 
 		elem := parse_binding_pattern_with_default(p)
-		small_buf_push(&elems, ast.Array_Pattern_Elem(elem), p.a)
+		small_buf_push(&elems, ast.Array_Pattern_Elem(elem), p)
 
 		if !eat(p, .Comma) {
 			break
@@ -816,7 +816,7 @@ _parse_formal_parameters_multi :: #force_no_inline proc "contextless" (
 	items: Small_Buf(ast.Formal_Parameter, 4) = ---
 	small_buf_init(&items)
 	if pre_parsed_first != nil {
-		if first_slot := small_buf_push_slot(&items, p.a); first_slot != nil {
+		if first_slot := small_buf_push_slot(&items, p); first_slot != nil {
 			first_slot^ = pre_parsed_first^
 		} else {
 			handle_oom(p)
@@ -912,7 +912,7 @@ _parse_formal_parameters_multi :: #force_no_inline proc "contextless" (
 			}
 		}
 
-		if slot := small_buf_push_slot(&items, p.a); slot != nil {
+		if slot := small_buf_push_slot(&items, p); slot != nil {
 			init_formal_parameter_slot(
 				p,
 				slot,

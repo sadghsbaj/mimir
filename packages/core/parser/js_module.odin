@@ -98,7 +98,7 @@ parse_import_declaration :: #force_no_inline proc "contextless" (p: ^Parser) -> 
 	if import_kind == .Value && at(p, .Defer) && !lexer.token_is_escaped(p.cur_tok) && eat_if_next(p, .Star) {
 		phase = .Defer
 		ns := _parse_import_namespace_specifier(p)
-		small_buf_push(&specs, ast.Import_Decl_Spec(ns), p.a)
+		small_buf_push(&specs, ast.Import_Decl_Spec(ns), p)
 	} else if import_kind == .Value && _is_source_phase_import(p) {
 		phase = .Source
 		bump_any(p) // `.Source`
@@ -107,7 +107,7 @@ parse_import_declaration :: #force_no_inline proc "contextless" (p: ^Parser) -> 
 			span  = local.span,
 			local = local,
 		}, .Import_Default_Specifier)
-		small_buf_push(&specs, ast.Import_Decl_Spec(def), p.a)
+		small_buf_push(&specs, ast.Import_Decl_Spec(def), p)
 	} else {
 		// Standard import clause:
 		//   DefaultBinding [, (* as ns | { ... })]
@@ -116,7 +116,7 @@ parse_import_declaration :: #force_no_inline proc "contextless" (p: ^Parser) -> 
 		//   { ... }
 		if at(p, .Star) {
 			ns := _parse_import_namespace_specifier(p)
-			small_buf_push(&specs, ast.Import_Decl_Spec(ns), p.a)
+			small_buf_push(&specs, ast.Import_Decl_Spec(ns), p)
 		} else if at(p, .L_Curly) {
 			_parse_named_import_specifiers(p, &specs, import_kind)
 		} else {
@@ -128,7 +128,7 @@ parse_import_declaration :: #force_no_inline proc "contextless" (p: ^Parser) -> 
 				span  = local.span,
 				local = local,
 			}, .Import_Default_Specifier)
-			small_buf_push(&specs, ast.Import_Decl_Spec(def), p.a)
+			small_buf_push(&specs, ast.Import_Decl_Spec(def), p)
 
 			if eat(p, .Comma) {
 				if import_kind == .Type {
@@ -141,7 +141,7 @@ parse_import_declaration :: #force_no_inline proc "contextless" (p: ^Parser) -> 
 				}
 				if at(p, .Star) {
 					ns := _parse_import_namespace_specifier(p)
-					small_buf_push(&specs, ast.Import_Decl_Spec(ns), p.a)
+					small_buf_push(&specs, ast.Import_Decl_Spec(ns), p)
 				} else if at(p, .L_Curly) {
 					_parse_named_import_specifiers(p, &specs, import_kind)
 				} else {
@@ -289,7 +289,7 @@ parse_with_clause :: proc "contextless" (p: ^Parser) -> ^ast.With_Clause {
 			key   = key,
 			value = val,
 		}, .Import_Attribute)
-		small_buf_push(&entries, entry, p.a)
+		small_buf_push(&entries, entry, p)
 
 		if !eat(p, .Comma) {
 			break
@@ -719,7 +719,7 @@ _parse_named_import_specifiers :: proc "contextless" (
 				imported    = imported,
 				local       = local,
 			}, .Import_Specifier)
-			small_buf_push(specs, ast.Import_Decl_Spec(spec), p.a)
+			small_buf_push(specs, ast.Import_Decl_Spec(spec), p)
 		} else if lexer.kind_is_identifier_name(cur_kind(p)) {
 			tok := cur_token(p)
 			name_str := cur_ident_str(p)
@@ -744,7 +744,7 @@ _parse_named_import_specifiers :: proc "contextless" (
 					imported    = imported,
 					local       = local,
 				}, .Import_Specifier)
-				small_buf_push(specs, ast.Import_Decl_Spec(spec), p.a)
+				small_buf_push(specs, ast.Import_Decl_Spec(spec), p)
 			} else {
 				if !is_binding_identifier(p, tok.kind) {
 					_ = error_at(
@@ -773,7 +773,7 @@ _parse_named_import_specifiers :: proc "contextless" (
 					imported    = imported,
 					local       = local,
 				}, .Import_Specifier)
-				small_buf_push(specs, ast.Import_Decl_Spec(spec), p.a)
+				small_buf_push(specs, ast.Import_Decl_Spec(spec), p)
 			}
 		} else {
 			unexpected(p)
@@ -1054,8 +1054,8 @@ _parse_export_named_or_from_declaration :: #force_no_inline proc "contextless" (
 			local       = local,
 			exported    = exported,
 		}, .Export_Specifier)
-		small_buf_push(&specs, spec, p.a)
-		small_buf_push(&local_tok_kinds, local_kind, p.a)
+		small_buf_push(&specs, spec, p)
+		small_buf_push(&local_tok_kinds, local_kind, p)
 
 		if !eat(p, .Comma) {
 			break

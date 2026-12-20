@@ -132,7 +132,7 @@ _parse_leading_directives :: #force_no_inline proc "contextless" (
 				expression = str_lit,
 				directive  = _directive_raw_text(str_lit.raw),
 			}, .Directive)
-			small_buf_push(&dir_buf, dir, p.a)
+			small_buf_push(&dir_buf, dir, p)
 			if intrinsics.unlikely(cur_start(p) == before_start && cur_kind(p) == before_kind) {
 				break
 			}
@@ -157,7 +157,7 @@ _parse_func_body_statements_multi :: #force_no_inline proc "contextless" (
 ) -> []ast.Stmt #no_bounds_check {
 	stmts: Small_Buf(ast.Stmt, 8) = ---
 	small_buf_init(&stmts)
-	small_buf_push(&stmts, first_stmt, p.a)
+	small_buf_push(&stmts, first_stmt, p)
 
 	// Caller already verified cur_kind(p) is NOT a stop token whenever progress was made and no
 	// fatal error occurred, so the hot path enters a post-tested loop directly (eliminating the
@@ -177,7 +177,7 @@ _parse_func_body_statements_multi :: #force_no_inline proc "contextless" (
 			before_start := cur_start(p)
 
 			stmt := parse_statement(p, .Statement_List)
-			small_buf_push(&stmts, stmt, p.a)
+			small_buf_push(&stmts, stmt, p)
 
 			if intrinsics.unlikely(cur_start(p) == before_start) {
 				if _handle_no_progress_slow(p, before_start, true, &stmts) {
@@ -215,7 +215,7 @@ _parse_statements_loop :: #force_no_inline proc "contextless" (
 		}
 	}
 	if has_first {
-		small_buf_push(&stmts, first_stmt, p.a)
+		small_buf_push(&stmts, first_stmt, p)
 	}
 	stmt_ctx := Statement_Context.Program if is_top_level else Statement_Context.Statement_List
 
@@ -235,7 +235,7 @@ _parse_statements_loop :: #force_no_inline proc "contextless" (
 				check_ambient_statement(p, stmt)
 			}
 		}
-		small_buf_push(&stmts, stmt, p.a)
+		small_buf_push(&stmts, stmt, p)
 
 		if intrinsics.unlikely(cur_start(p) == before_start) {
 			if _handle_no_progress_slow(p, before_start, !is_top_level, &stmts) {
@@ -297,7 +297,7 @@ _parse_unambiguous_program_body :: #force_no_inline proc "contextless" (
 					expression = str_lit,
 					directive  = _directive_raw_text(str_lit.raw),
 				}, .Directive)
-				small_buf_push(&dirs, dir, p.a)
+				small_buf_push(&dirs, dir, p)
 			} else {
 				expecting_directives = false
 				expr_stmt := alloc_expr_stmt(p, span, expr)
@@ -307,7 +307,7 @@ _parse_unambiguous_program_body :: #force_no_inline proc "contextless" (
 						push_statement_checkpoint(p, stmt_cp)
 					}
 				}
-				small_buf_push(&stmts, ast.Stmt(expr_stmt), p.a)
+				small_buf_push(&stmts, ast.Stmt(expr_stmt), p)
 			}
 		} else {
 			expecting_directives = false
@@ -328,7 +328,7 @@ _parse_unambiguous_program_body :: #force_no_inline proc "contextless" (
 					check_ambient_statement(p, stmt)
 				}
 			}
-			small_buf_push(&stmts, stmt, p.a)
+			small_buf_push(&stmts, stmt, p)
 		}
 
 		if check_no_progress(p, before_start, before_kind, before_diag_len, false, &stmts) {
@@ -751,7 +751,7 @@ _finish_block_statement_multi :: #force_no_inline proc "contextless" (
 
 	stmts: Small_Buf(ast.Stmt, 8) = ---
 	small_buf_init(&stmts)
-	small_buf_push(&stmts, first_stmt, p.a)
+	small_buf_push(&stmts, first_stmt, p)
 
 	enter_loop := true
 	if intrinsics.unlikely(cur_start(p) == first_before_start) {
@@ -768,7 +768,7 @@ _finish_block_statement_multi :: #force_no_inline proc "contextless" (
 			before_start := cur_start(p)
 
 			stmt := parse_statement(p, .Statement_List)
-			small_buf_push(&stmts, stmt, p.a)
+			small_buf_push(&stmts, stmt, p)
 
 			if intrinsics.unlikely(cur_start(p) == before_start) {
 				if _handle_no_progress_slow(p, before_start, true, &stmts) {
@@ -1640,7 +1640,7 @@ _parse_switch_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> a
 			}
 
 			stmt := parse_statement_list_item(p, .Statement_List)
-			small_buf_push(&consequent, stmt, p.a)
+			small_buf_push(&consequent, stmt, p)
 
 			if intrinsics.unlikely(cur_start(p) == before_start) {
 				if _handle_no_progress_slow(p, before_start, true, &consequent) {
@@ -1662,7 +1662,7 @@ _parse_switch_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> a
 			test       = test,
 			consequent = cons_slice,
 		}, .Switch_Case)
-		small_buf_push(&cases, sc, p.a)
+		small_buf_push(&cases, sc, p)
 	}
 
 	_ = expect_closing(p, .R_Curly, open_brace)
@@ -1880,7 +1880,7 @@ _handle_no_progress_slow :: #force_no_inline proc "contextless" (
 			}
 			bump_any(p)
 		}
-		small_buf_push(stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p.a)
+		small_buf_push(stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p)
 		return !synced && has_fatal_error(p)
 	}
 
@@ -1925,7 +1925,7 @@ _check_no_progress_slow :: #force_no_inline proc "contextless" (
 			}
 			bump_any(p)
 		}
-		small_buf_push(stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p.a)
+		small_buf_push(stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p)
 		return !synced && has_fatal_error(p)
 	}
 

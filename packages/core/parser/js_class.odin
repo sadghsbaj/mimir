@@ -329,7 +329,7 @@ _parse_class_body :: #force_no_inline proc "contextless" (p: ^Parser, class_is_a
 			elem, ok = _parse_js_class_element(p, &has_constructor)
 		}
 		if ok {
-			small_buf_push(&elements, elem, p.a)
+			small_buf_push(&elements, elem, p)
 		}
 
 		// Forward-progress guard inside class body.
@@ -1245,7 +1245,7 @@ _parse_static_block :: #force_no_inline proc "contextless" (p: ^Parser, start: u
 		before_diag_len := len(p.bag.items) if p.bag != nil else 0
 
 		stmt := parse_statement_list_item(p, .Statement_List)
-		small_buf_push(&stmts, stmt, p.a)
+		small_buf_push(&stmts, stmt, p)
 
 		if cur_start(p) == before_start && cur_kind(p) == before_kind {
 			if has_fatal_error(p) || at(p, .R_Curly) || at(p, .Eof) || at(p, .Host_Stop) {
@@ -1267,7 +1267,7 @@ _parse_static_block :: #force_no_inline proc "contextless" (p: ^Parser, start: u
 					}
 					bump_any(p)
 				}
-				small_buf_push(&stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p.a)
+				small_buf_push(&stmts, make_invalid_stmt(p, end_span(p, sync_start), last_diag_idx(p)), p)
 			} else {
 				unexpected(p)
 				break

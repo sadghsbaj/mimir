@@ -65,14 +65,14 @@ _parse_object_expression_non_empty :: #force_no_inline proc "contextless" (
 					prop_span = span_enclosing(prop_span, key_span, ast.expr_span(val))
 				}
 				prop := alloc_object_property_ident(p, prop_span, .Init, {}, key_span, {}, key_name, val)
-				small_buf_push(&props, ast.Object_Property_Kind(prop), p.a)
+				small_buf_push(&props, ast.Object_Property_Kind(prop), p)
 			} else if at(p, .Comma) || at(p, .R_Curly) {
 				val_ref := alloc_ident_ref(p, key_span, key_name)
 				prop := alloc_object_property_ident(p, key_span, .Init, {.Shorthand}, key_span, {}, key_name, val_ref)
-				small_buf_push(&props, ast.Object_Property_Kind(prop), p.a)
+				small_buf_push(&props, ast.Object_Property_Kind(prop), p)
 			} else {
 				prop := _parse_object_ident_property_rest(p, prop_start, key_span, key_name)
-				small_buf_push(&props, prop, p.a)
+				small_buf_push(&props, prop, p)
 			}
 
 			if !eat(p, .Comma) {
@@ -83,7 +83,7 @@ _parse_object_expression_non_empty :: #force_no_inline proc "contextless" (
 
 		if tok.kind == .Dot3 {
 			spread, should_continue := _parse_object_spread(p, start)
-			small_buf_push(&props, ast.Object_Property_Kind(spread), p.a)
+			small_buf_push(&props, ast.Object_Property_Kind(spread), p)
 			if !should_continue {
 				break
 			}
@@ -91,7 +91,7 @@ _parse_object_expression_non_empty :: #force_no_inline proc "contextless" (
 		}
 
 		prop := _parse_object_property_slow(p)
-		small_buf_push(&props, prop, p.a)
+		small_buf_push(&props, prop, p)
 
 		if !eat(p, .Comma) {
 			break

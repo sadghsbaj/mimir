@@ -12,6 +12,7 @@ Graph :: struct {
 	edges:        #soa[dynamic]Edge,
 	instructions: #soa[dynamic]Instruction,
 	entry_block:  Block_Id,
+	oom:          bool,
 	allocator:    mem.Allocator,
 }
 
@@ -30,34 +31,37 @@ _cfg_assert :: #force_inline proc "contextless" (cond: bool, msg: string) {
 	}
 }
 
-@(private = "file", cold)
-_grow_blocks :: #force_no_inline proc "contextless" (g: ^Graph) {
+@(private = "file", cold, require_results)
+_grow_blocks :: #force_no_inline proc "contextless" (g: ^Graph) -> bool {
 	context = runtime.default_context()
 	new_cap := max(2 * cap(g.blocks) + 8, 16)
-	err := non_zero_reserve_soa(&g.blocks, new_cap)
-	if err != nil {
-		panic("cfg.add_block: out of memory")
+	if non_zero_reserve_soa(&g.blocks, new_cap) != nil {
+		g.oom = true
+		return false
 	}
+	return true
 }
 
-@(private = "file", cold)
-_grow_edges :: #force_no_inline proc "contextless" (g: ^Graph) {
+@(private = "file", cold, require_results)
+_grow_edges :: #force_no_inline proc "contextless" (g: ^Graph) -> bool {
 	context = runtime.default_context()
 	new_cap := max(2 * cap(g.edges) + 8, 32)
-	err := non_zero_reserve_soa(&g.edges, new_cap)
-	if err != nil {
-		panic("cfg.add_edge: out of memory")
+	if non_zero_reserve_soa(&g.edges, new_cap) != nil {
+		g.oom = true
+		return false
 	}
+	return true
 }
 
-@(private = "file", cold)
-_grow_instructions :: #force_no_inline proc "contextless" (g: ^Graph) {
+@(private = "file", cold, require_results)
+_grow_instructions :: #force_no_inline proc "contextless" (g: ^Graph) -> bool {
 	context = runtime.default_context()
 	new_cap := max(2 * cap(g.instructions) + 8, 16)
-	err := non_zero_reserve_soa(&g.instructions, new_cap)
-	if err != nil {
-		panic("cfg.add_instruction: out of memory")
+	if non_zero_reserve_soa(&g.instructions, new_cap) != nil {
+		g.oom = true
+		return false
 	}
+	return true
 }
 
 // Initialize g on allocator with empty block, edge, and instruction tables.
@@ -103,6 +107,7 @@ reset :: proc "contextless" (g: ^Graph) {
 	runtime.raw_soa_footer(&g.edges).len = 0
 	runtime.raw_soa_footer(&g.instructions).len = 0
 	g.entry_block = BLOCK_ID_NONE
+	g.oom = false
 }
 
 // Release all backing memory owned by g and reset it to the empty sentinel state.
@@ -129,7 +134,9 @@ add_block :: proc "contextless" (
 	footer := runtime.raw_soa_footer(&g.blocks)
 	idx := footer.len
 	if intrinsics.unlikely(idx >= footer.cap) {
-		_grow_blocks(g)
+		if !_grow_blocks(g) {
+			return BLOCK_ID_NONE
+		}
 	}
 	#no_bounds_check {
 		g.blocks[idx] = Basic_Block{
@@ -157,8 +164,19 @@ add_edge :: proc "contextless" (
 	branch_node_id: syntax.Node_Id = syntax.NODE_ID_NONE,
 ) -> Edge_Id {
 	_cfg_assert(g != nil, "cfg.add_edge: nil graph")
+	if intrinsics.unlikely(block_id_is_none(from) || block_id_is_none(to)) {
+		return EDGE_ID_NONE
+	}
 	_cfg_assert(int(from) < len(g.blocks), "cfg.add_edge: source block out of bounds")
 	_cfg_assert(int(to) < len(g.blocks), "cfg.add_edge: target block out of bounds")
+
+	footer := runtime.raw_soa_footer(&g.edges)
+	idx := footer.len
+	if intrinsics.unlikely(idx >= footer.cap) {
+		if !_grow_edges(g) {
+			return EDGE_ID_NONE
+		}
+	}
 
 	// Oxc reachability propagation on edge insertion:
 	// 1. New_Function always starts a reachable subgraph.
@@ -176,11 +194,6 @@ add_edge :: proc "contextless" (
 		}
 	}
 
-	footer := runtime.raw_soa_footer(&g.edges)
-	idx := footer.len
-	if intrinsics.unlikely(idx >= footer.cap) {
-		_grow_edges(g)
-	}
 	edge_id := Edge_Id(idx)
 	#no_bounds_check {
 		g.edges[idx] = Edge{
@@ -210,12 +223,17 @@ add_instruction :: proc "contextless" (
 	node_id: syntax.Node_Id = syntax.NODE_ID_NONE,
 ) -> Instruction_Id {
 	_cfg_assert(g != nil, "cfg.add_instruction: nil graph")
+	if intrinsics.unlikely(block_id_is_none(block)) {
+		return INSTRUCTION_ID_NONE
+	}
 	_cfg_assert(int(block) < len(g.blocks), "cfg.add_instruction: block out of bounds")
 
 	footer := runtime.raw_soa_footer(&g.instructions)
 	idx := footer.len
 	if intrinsics.unlikely(idx >= footer.cap) {
-		_grow_instructions(g)
+		if !_grow_instructions(g) {
+			return INSTRUCTION_ID_NONE
+		}
 	}
 	instr_id := Instruction_Id(idx)
 	#no_bounds_check {
@@ -269,18 +287,27 @@ instruction_count :: #force_inline proc "contextless" (g: ^Graph) -> u32 {
 // Return true iff block id has the Unreachable flag set.
 @(require_results)
 block_is_unreachable :: #force_inline proc "contextless" (g: ^Graph, id: Block_Id) -> bool {
+	if intrinsics.unlikely(block_id_is_none(id)) {
+		return false
+	}
 	_cfg_assert(g != nil && int(id) < len(g.blocks), "cfg.block_is_unreachable: invalid block")
 	#no_bounds_check return .Unreachable in g.blocks.flags[id]
 }
 
 // Mark block id as unreachable.
 block_mark_unreachable :: #force_inline proc "contextless" (g: ^Graph, id: Block_Id) {
+	if intrinsics.unlikely(block_id_is_none(id)) {
+		return
+	}
 	_cfg_assert(g != nil && int(id) < len(g.blocks), "cfg.block_mark_unreachable: invalid block")
 	#no_bounds_check g.blocks.flags[id] += {.Unreachable}
 }
 
 // Mark block id as reachable (clear the Unreachable flag).
 block_mark_reachable :: #force_inline proc "contextless" (g: ^Graph, id: Block_Id) {
+	if intrinsics.unlikely(block_id_is_none(id)) {
+		return
+	}
 	_cfg_assert(g != nil && int(id) < len(g.blocks), "cfg.block_mark_reachable: invalid block")
 	#no_bounds_check g.blocks.flags[id] -= {.Unreachable}
 }
@@ -288,6 +315,9 @@ block_mark_reachable :: #force_inline proc "contextless" (g: ^Graph, id: Block_I
 // Return true iff any instruction in block id has kind .Unreachable.
 @(require_results)
 block_has_unreachable_instr :: proc "contextless" (g: ^Graph, id: Block_Id) -> bool {
+	if intrinsics.unlikely(block_id_is_none(id)) {
+		return false
+	}
 	_cfg_assert(g != nil && int(id) < len(g.blocks), "cfg.block_has_unreachable_instr: invalid block")
 	#no_bounds_check {
 		if g.blocks.instr_count[id] == 0 {

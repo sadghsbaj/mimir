@@ -44,10 +44,10 @@ parse_expr :: proc "contextless" (p: ^Parser) -> ast.Expr {
 parse_sequence_expr_rest :: #force_no_inline proc "contextless" (p: ^Parser, start: u32, first: ast.Expr) -> ast.Expr {
 	exprs: Small_Buf(ast.Expr, 4) = ---
 	small_buf_init(&exprs)
-	small_buf_push(&exprs, first, p.a)
+	small_buf_push(&exprs, first, p)
 
 	for eat(p, .Comma) && !has_fatal_error(p) {
-		small_buf_push(&exprs, parse_assignment_expression_or_higher(p), p.a)
+		small_buf_push(&exprs, parse_assignment_expression_or_higher(p), p)
 	}
 
 	slice := small_buf_finish(p, &exprs)
@@ -1735,7 +1735,7 @@ _parse_call_arguments_rest :: #force_no_inline proc "contextless" (
 	small_buf_init(&args)
 
 	if has_first {
-		small_buf_push(&args, first, p.a)
+		small_buf_push(&args, first, p)
 		if !eat(p, .Comma) {
 			_ = expect_closing(p, .R_Paren, open_span)
 			return small_buf_finish(p, &args)
@@ -1755,10 +1755,10 @@ _parse_call_arguments_rest :: #force_no_inline proc "contextless" (
 				},
 				.Spread_Element,
 			)
-			small_buf_push(&args, ast.Argument(spread), p.a)
+			small_buf_push(&args, ast.Argument(spread), p)
 		} else {
 			arg := parse_assignment_expression_or_higher(p)
-			small_buf_push(&args, ast.expr_to_argument(arg), p.a)
+			small_buf_push(&args, ast.expr_to_argument(arg), p)
 		}
 
 		if !eat(p, .Comma) {
@@ -2295,7 +2295,7 @@ parse_template_literal :: #force_no_inline proc "contextless" (p: ^Parser, tagge
 	exprs: Small_Buf(ast.Expr, 4) = ---
 	small_buf_init(&exprs)
 
-	if head_slot := small_buf_push_slot(&quasis, p.a); head_slot != nil {
+	if head_slot := small_buf_push_slot(&quasis, p); head_slot != nil {
 		_make_template_element_into(p, head_slot, p.cur_tok, false, tagged)
 	} else {
 		handle_oom(p)
@@ -2307,11 +2307,11 @@ parse_template_literal :: #force_no_inline proc "contextless" (p: ^Parser, tagge
 
 	for !has_fatal_error(p) {
 		expr := parse_expr(p)
-		small_buf_push(&exprs, expr, p.a)
+		small_buf_push(&exprs, expr, p)
 
 		if intrinsics.unlikely(!at(p, .R_Curly)) {
 			_ = expect(p, .R_Curly)
-			if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
+			if tail_slot := small_buf_push_slot(&quasis, p); tail_slot != nil {
 				init_template_element_slot(p, tail_slot, sp.empty_at(p.prev_token_end), {.Tail}, "", "")
 			} else {
 				handle_oom(p)
@@ -2323,7 +2323,7 @@ parse_template_literal :: #force_no_inline proc "contextless" (p: ^Parser, tagge
 		k := cur_kind(p)
 		if intrinsics.likely(k == .Template_Tail || k == .Template_Middle) {
 			is_tail := k == .Template_Tail
-			if slot := small_buf_push_slot(&quasis, p.a); slot != nil {
+			if slot := small_buf_push_slot(&quasis, p); slot != nil {
 				_make_template_element_into(p, slot, p.cur_tok, is_tail, tagged)
 			} else {
 				handle_oom(p)
@@ -2336,7 +2336,7 @@ parse_template_literal :: #force_no_inline proc "contextless" (p: ^Parser, tagge
 		}
 
 		// Unterminated template literal (lexer already reported DIAG_L_UNTERMINATED_TEMPLATE).
-		if tail_slot := small_buf_push_slot(&quasis, p.a); tail_slot != nil {
+		if tail_slot := small_buf_push_slot(&quasis, p); tail_slot != nil {
 			init_template_element_slot(p, tail_slot, sp.empty_at(p.prev_token_end), {.Tail}, "", "")
 		} else {
 			handle_oom(p)
@@ -2388,7 +2388,7 @@ parse_array_expression :: #force_no_inline proc "contextless" (p: ^Parser) -> ^a
 			el_span := sp.empty_at(cur_start(p))
 			bump_any(p)
 			el := alloc_node(p, ast.Elision{span = el_span}, .Elision)
-			small_buf_push(&elems, ast.Array_Elem(el), p.a)
+			small_buf_push(&elems, ast.Array_Elem(el), p)
 			continue
 		}
 
@@ -2404,7 +2404,7 @@ parse_array_expression :: #force_no_inline proc "contextless" (p: ^Parser) -> ^a
 				},
 				.Spread_Element,
 			)
-			small_buf_push(&elems, ast.Array_Elem(spread), p.a)
+			small_buf_push(&elems, ast.Array_Elem(spread), p)
 
 			if at(p, .Comma) {
 				comma_span := lexer.token_span(p.cur_tok)
@@ -2419,7 +2419,7 @@ parse_array_expression :: #force_no_inline proc "contextless" (p: ^Parser) -> ^a
 		}
 
 		el := parse_assignment_expression_or_higher(p)
-		small_buf_push(&elems, ast.expr_to_array_elem(el), p.a)
+		small_buf_push(&elems, ast.expr_to_array_elem(el), p)
 
 		if !eat(p, .Comma) {
 			break
@@ -2514,7 +2514,7 @@ parse_decorators :: #force_no_inline proc "contextless" (p: ^Parser) -> []^ast.D
 			},
 			.Decorator,
 		)
-		small_buf_push(&decs, dec, p.a)
+		small_buf_push(&decs, dec, p)
 	}
 
 	return small_buf_finish(p, &decs)

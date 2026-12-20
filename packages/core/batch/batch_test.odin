@@ -310,3 +310,50 @@ test_batch_10000_files_zero_leak_stress :: proc(t: ^testing.T) {
 	testing.expect(t, res.stats.total_scopes > u64(NUM_FILES * 2), "expected semantic scopes across 10k files")
 	testing.expect(t, res.stats.total_symbols > u64(NUM_FILES * 4), "expected semantic symbols across 10k files")
 }
+
+@(test)
+test_batch_tight_arena_oom_preserves_truncation :: proc(t: ^testing.T) {
+	// Build a file that exhausts a tight 4 KiB Static_VM worker arena so `file_bag` fails
+	// to push the fatal OOM diagnostic (len(file_bag.items) == 0 && file_bag.truncated == true).
+	// Batch must NOT drop the truncation flag when collecting diagnostics.
+	large_buf := make([]u8, 4096, context.allocator)
+	defer delete(large_buf, context.allocator)
+	// Fill with repeated `var x=1;\n` (9 bytes each -> ~455 statements, easily overflows 4 KiB arena).
+	pattern := "var x=1;\n"
+	pos := 0
+	for pos + len(pattern) <= len(large_buf) {
+		copy(large_buf[pos:], pattern)
+		pos += len(pattern)
+	}
+	src := string(large_buf[:pos])
+
+	inputs := [1]File_Input{
+		{
+			path      = "tight.js",
+			text      = src,
+			desc      = source.descriptor_js(.Script),
+			source_id = sp.Source_Id(1),
+		},
+	}
+
+	res := run(inputs[:], Batch_Options{
+		num_workers         = 1,
+		collect_diagnostics = true,
+		arena_opts          = arena.Arena_Options{
+			mode         = .Static_VM,
+			reserve_size = 4096,
+			commit_size  = 4096,
+		},
+	})
+	defer result_destroy(&res)
+
+	testing.expect_value(t, res.stats.files_processed, u64(1))
+	testing.expect_value(t, res.stats.error_files, u64(1))
+	testing.expect_value(t, res.stats.fatal_files, u64(1))
+	testing.expect(t, res.has_errors, "OOM file must set res.has_errors")
+	testing.expect(
+		t,
+		len(res.diagnostics.items) > 0 || res.diagnostics.truncated,
+		"tight-arena OOM must surface either a diagnostic or res.diagnostics.truncated",
+	)
+}

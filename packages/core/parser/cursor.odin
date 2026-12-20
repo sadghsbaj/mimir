@@ -510,6 +510,10 @@ checkpoint :: proc "contextless" (p: ^Parser) -> Parser_Checkpoint {
 // Roll back parser, lexer, diagnostics, cover state, and module expression records to cp.
 // Note: `lex_rewind` rewinds the shared `p.lex.bag` (== `p.bag`) back to `cp.lex_cp.diag_len`.
 rewind :: proc "contextless" (p: ^Parser, cp: Parser_Checkpoint) {
+	if intrinsics.unlikely(p.oom_hit) {
+		p.fatal_error_set = true
+		return
+	}
 	lex_rewind(p, cp.lex_cp)
 	p.cur_tok = cp.cur_tok
 	lexer.rewrite_last_collected_token(&p.lex, p.cur_tok)

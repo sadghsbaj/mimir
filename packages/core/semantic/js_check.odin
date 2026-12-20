@@ -24,8 +24,13 @@ _redecl_chain_first_last :: proc "contextless" (
 	count: int,
 ) {
 	head := scoping_symbol_redecl_head(s, sym_id)
-	if syntax.redeclaration_id_is_none(head) {
+	if syntax.redeclaration_id_is_none(head) || int(head) >= len(s.redeclarations) {
 		return
+	}
+	if meta, ok := s.redecl_meta[sym_id]; ok &&
+	   int(meta.prev) < len(s.redeclarations) &&
+	   int(meta.tail) < len(s.redeclarations) {
+		return s.redeclarations[head], s.redeclarations[meta.prev], s.redeclarations[meta.tail], int(meta.count)
 	}
 	cur := head
 	for !syntax.redeclaration_id_is_none(cur) && int(cur) < len(s.redeclarations) {
@@ -1101,10 +1106,28 @@ _check_function_redeclaration :: proc(b: ^Semantic_Builder, fn: ^ast.Function_No
 			if b.sem.is_ts {
 				return
 			}
-			// Walk all previous declarations (excluding last) to see if any was async/generator.
+			// O(1) check via redecl_meta for whether any previous declaration (excluding last) was async/generator.
+			if meta, has_meta := sc.redecl_meta[fn.name.symbol_id]; has_meta {
+				if !syntax.redeclaration_id_is_none(meta.first_async_or_gen) &&
+				   meta.first_async_or_gen != meta.tail &&
+				   int(meta.first_async_or_gen) < len(sc.redeclarations) {
+					entry := sc.redeclarations[meta.first_async_or_gen]
+					_emit_error(
+						b,
+						diag.DIAG_S_REDECLARATION,
+						fn.name.span,
+						"redeclaration",
+						found = fn.name.name,
+						prev_span = entry.span,
+					)
+					return
+				}
+				return
+			}
+			// Fallback walk when redecl_meta is absent.
 			cur := head
 			seen := 0
-			for !syntax.redeclaration_id_is_none(cur) && seen < count - 1 {
+			for !syntax.redeclaration_id_is_none(cur) && int(cur) < len(sc.redeclarations) && seen < count - 1 {
 				entry := sc.redeclarations[cur]
 				if .Async_Or_Generator_Function in entry.flags {
 					_emit_error(

@@ -27,6 +27,10 @@ Module_Instance_State :: enum u8 {
 	Const_Enum_Only  = 2,
 }
 
+// Hard OS-stack recursion cap for non-spine nested traversal in semantic analysis.
+@(private = "file")
+SEMANTIC_MAX_VISIT_DEPTH :: u32(1024)
+
 Semantic_Builder :: struct {
 	sem:                       Semantic,
 	bag:                       ^diag.Diag_Bag,
@@ -48,6 +52,7 @@ Semantic_Builder :: struct {
 	current_reference_flags:   syntax.Reference_Flags,
 	formal_parameter_excludes: syntax.Symbol_Flags,
 	ambient_depth:             u32,
+	visit_depth:               u32,
 	catch_body_scope_id:       syntax.Scope_Id,
 	atom_arguments:            str.Atom,
 	max_special_atom:          str.Atom,
@@ -161,6 +166,7 @@ _stack_scratch_alloc_proc :: proc(
 	return nil, .Mode_Not_Implemented
 }
 
+@(require_results)
 _builder_init :: proc(
 	b: ^Semantic_Builder,
 	prog: ^ast.Program,
@@ -168,7 +174,7 @@ _builder_init :: proc(
 	opts: Semantic_Options,
 	allocator: mem.Allocator,
 	scratch_allocator: mem.Allocator,
-) {
+) -> bool {
 	b^ = {}
 	b.bag = bag
 	b.opts = opts
@@ -205,7 +211,10 @@ _builder_init :: proc(
 	ref_cap := max(nc / 5, 32) if is_ts else max((nc * 9) / 40, 32)
 	interner_buckets := u32(max(nc / 8, 64))
 
-	_ = scoping_init_with_capacity(&b.sem.scoping, scope_cap, sym_cap, ref_cap, interner_buckets, allocator)
+	if err := scoping_init_with_capacity(&b.sem.scoping, scope_cap, sym_cap, ref_cap, interner_buckets, allocator); err != nil {
+		b.had_errors = true
+		return false
+	}
 	b.atom_arguments = str.ATOM_ARGUMENTS
 
 	// Seed strict-mode reserved words right after well-known atoms (Atom 1..21) so all
@@ -233,7 +242,10 @@ _builder_init :: proc(
 		(u32(1) << u32(str.ATOM_AWAIT))
 
 	if b.build_nodes {
-		_ = ast_nodes_init(&b.sem.nodes, prog.node_count, allocator)
+		if err := ast_nodes_init(&b.sem.nodes, prog.node_count, allocator); err != nil {
+			b.had_errors = true
+			return false
+		}
 		b.sem.has_nodes = true
 	}
 	if b.build_cfg {
@@ -259,20 +271,40 @@ _builder_init :: proc(
 		b.sem.has_cfg = true
 	}
 	if b.build_class_table {
-		_ = class_table_init(&b.sem.class_table, allocator)
+		if err := class_table_init(&b.sem.class_table, allocator); err != nil {
+			b.had_errors = true
+			return false
+		}
 		b.sem.has_class_table = true
 	}
 	if b.eval_enums {
-		_ = enum_data_init(&b.sem.enum_data, allocator)
+		if err := enum_data_init(&b.sem.enum_data, allocator); err != nil {
+			b.had_errors = true
+			return false
+		}
 		b.sem.has_enum_data = true
 	}
 
 	ancestry_init(&b.ancestry, scratch_allocator)
 	b.unresolved_refs.allocator = allocator
 	_ = non_zero_reserve(&b.unresolved_refs, ref_cap)
-	b.hoisting_vars = make(map[u64]syntax.Symbol_Id, 0, allocator)
-	b.module_instance_cache = make(map[rawptr]Module_Instance_State, 0, allocator)
-	_ = label_builder_init(&b.labels, scratch_allocator)
+	hoist_map, hoist_err := make(map[u64]syntax.Symbol_Id, 0, allocator)
+	if hoist_err != nil {
+		b.had_errors = true
+		return false
+	}
+	b.hoisting_vars = hoist_map
+	mod_map, mod_err := make(map[rawptr]Module_Instance_State, 0, allocator)
+	if mod_err != nil {
+		b.had_errors = true
+		return false
+	}
+	b.module_instance_cache = mod_map
+	if err := label_builder_init(&b.labels, scratch_allocator); err != nil {
+		b.had_errors = true
+		return false
+	}
+	return true
 }
 
 _builder_cleanup_scratch :: proc(b: ^Semantic_Builder) {
@@ -432,6 +464,10 @@ _enter_scope :: proc "contextless" (
 ) -> syntax.Scope_Id {
 	parent_id := b.current_scope_id
 	scope_id := scoping_add_scope(&b.sem.scoping, parent_id, node_id, flags)
+	if intrinsics.unlikely(syntax.scope_id_is_none(scope_id)) {
+		b.had_errors = true
+		return parent_id
+	}
 	b.current_scope_id = scope_id
 	return scope_id
 }
@@ -439,7 +475,7 @@ _enter_scope :: proc "contextless" (
 _leave_scope :: proc "contextless" (b: ^Semantic_Builder) {
 	cur := b.current_scope_id
 	parent_id := scoping_scope_parent(&b.sem.scoping, cur)
-	if !syntax.scope_id_is_none(parent_id) {
+	if !syntax.scope_id_is_none(parent_id) && int(parent_id) < len(b.sem.scoping.scopes) {
 		if .Direct_Eval in scoping_scope_flags(&b.sem.scoping, cur) {
 			#no_bounds_check b.sem.scoping.scopes.flags[parent_id] |= {.Direct_Eval}
 		}
@@ -456,7 +492,7 @@ _scope_is_descendant_of :: proc "contextless" (
 	cur := scoping_scope_parent(s, scope_id)
 	steps := 0
 	max_steps := int(scoping_scope_count(s))
-	for !syntax.scope_id_is_none(cur) && steps < max_steps {
+	for !syntax.scope_id_is_none(cur) && int(cur) < max_steps && steps < max_steps {
 		if cur == ancestor_id {
 			return true
 		}
@@ -642,6 +678,10 @@ _reference_identifier :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref) -> st
 	flags := _take_reference_flags(b)
 	ref_id := scoping_add_reference(&b.sem.scoping, ident.id, b.current_scope_id, flags)
 	ident.reference_id = ref_id
+	if intrinsics.unlikely(syntax.reference_id_is_none(ref_id)) {
+		b.had_errors = true
+		return str.ATOM_NONE
+	}
 
 	atom, err := scoping_intern(&b.sem.scoping, ident.name)
 	if err != nil {
@@ -664,6 +704,14 @@ _try_resolve_reference :: proc(
 	ref_id: syntax.Reference_Id,
 	sym_id: syntax.Symbol_Id,
 ) -> bool {
+	if intrinsics.unlikely(
+		syntax.reference_id_is_none(ref_id) ||
+		syntax.symbol_id_is_none(sym_id) ||
+		int(ref_id) >= len(b.sem.scoping.references) ||
+		int(sym_id) >= len(b.sem.scoping.symbols),
+	) {
+		return false
+	}
 	sym_flags := b.sem.scoping.symbols.flags[sym_id]
 	ref_flags := b.sem.scoping.references.flags[ref_id]
 
@@ -708,7 +756,7 @@ _walk_up_resolve_reference :: proc(
 	max_steps := len(s.scopes)
 	parents := s.scopes.parent_id
 	counts := s.scopes.binding_count
-	for !syntax.scope_id_is_none(cur) && steps < max_steps {
+	for !syntax.scope_id_is_none(cur) && int(cur) < max_steps && steps < max_steps {
 		if counts[cur] > 0 {
 			if sym_id, ok := scope_binding_map_get(&s.bindings, _pack_scope_atom(cur, entry.name)); ok {
 				if _try_resolve_reference(b, entry.ref_id, sym_id) {
@@ -742,7 +790,7 @@ _resolve_arguments_reference :: proc(
 	max_steps := len(s.scopes)
 	parents := s.scopes.parent_id
 	counts := s.scopes.binding_count
-	for !syntax.scope_id_is_none(cur) && steps < max_steps {
+	for !syntax.scope_id_is_none(cur) && int(cur) < max_steps && steps < max_steps {
 		if counts[cur] > 0 {
 			if sym_id, ok := scope_binding_map_get(&s.bindings, _pack_scope_atom(cur, entry.name)); ok {
 				if !(.Function_Expression in scoping_symbol_flags(s, sym_id)) {
@@ -947,7 +995,7 @@ _bind_variable_declarator :: proc(b: ^Semantic_Builder, decl: ^ast.Variable_Decl
 		cur := target_scope
 		steps := 0
 		max_steps := int(scoping_scope_count(&b.sem.scoping))
-		for !syntax.scope_id_is_none(cur) && steps < max_steps {
+		for !syntax.scope_id_is_none(cur) && int(cur) < max_steps && steps < max_steps {
 			if syntax.scope_flags_is_var(scoping_scope_flags(&b.sem.scoping, cur)) {
 				target_scope = cur
 				break
@@ -1077,12 +1125,14 @@ _bind_function :: proc(b: ^Semantic_Builder, fn: ^ast.Function_Node) {
 	if !is_decl {
 		if parent, ok := ancestry_parent(&b.ancestry); ok {
 			if omp, is_omp := parent.node.(^ast.Object_Method_Property); is_omp && omp != nil && omp.value == fn {
-				switch omp.kind {
-				case .Get:
-					b.sem.scoping.scopes.flags[b.current_scope_id] |= {.Get_Accessor}
-				case .Set:
-					b.sem.scoping.scopes.flags[b.current_scope_id] |= {.Set_Accessor}
-				case .Init:
+				if !syntax.scope_id_is_none(b.current_scope_id) && int(b.current_scope_id) < len(b.sem.scoping.scopes) {
+					switch omp.kind {
+					case .Get:
+						b.sem.scoping.scopes.flags[b.current_scope_id] |= {.Get_Accessor}
+					case .Set:
+						b.sem.scoping.scopes.flags[b.current_scope_id] |= {.Set_Accessor}
+					case .Init:
+					}
 				}
 			}
 		}
@@ -1154,7 +1204,7 @@ _bind_ts_type_param :: proc(b: ^Semantic_Builder, param: ^ast.Ts_Type_Parameter)
 			cur := b.current_scope_id
 			steps := 0
 			max_steps := int(scoping_scope_count(&b.sem.scoping))
-			for !syntax.scope_id_is_none(cur) && steps < max_steps {
+			for !syntax.scope_id_is_none(cur) && int(cur) < max_steps && steps < max_steps {
 				if .TS_Conditional in scoping_scope_flags(&b.sem.scoping, cur) {
 					target_scope = cur
 					break
@@ -1626,6 +1676,11 @@ _visit_stmt :: proc(b: ^Semantic_Builder, stmt: ast.Stmt) {
 	if stmt == nil {
 		return
 	}
+	if intrinsics.unlikely(b.visit_depth >= SEMANTIC_MAX_VISIT_DEPTH) {
+		return
+	}
+	b.visit_depth += 1
+	defer b.visit_depth -= 1
 	switch s in stmt {
 	case ^ast.Invalid_Stmt:
 		if s != nil {
@@ -3226,6 +3281,11 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 	if expr == nil {
 		return
 	}
+	if intrinsics.unlikely(b.visit_depth >= SEMANTIC_MAX_VISIT_DEPTH) {
+		return
+	}
+	b.visit_depth += 1
+	defer b.visit_depth -= 1
 	switch e in expr {
 	case ^ast.Invalid_Expr:
 		if e != nil {
@@ -3324,13 +3384,17 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 		_visit_template_literal(b, e)
 	case ^ast.Tagged_Template_Expr:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_visit_expr(b, e.tag)
-			if e.type_arguments != nil {
-				_visit_ts_type_param_inst(b, e.type_arguments)
+			if _expr_is_postfix_chain(e.tag) {
+				_visit_postfix_chain_iter(b, e)
+			} else {
+				_enter_node(b, e, e.id)
+				_visit_expr(b, e.tag)
+				if e.type_arguments != nil {
+					_visit_ts_type_param_inst(b, e.type_arguments)
+				}
+				_visit_template_literal(b, e.quasi)
+				_leave_node_no_check(b)
 			}
-			_visit_template_literal(b, e.quasi)
-			_leave_node_no_check(b)
 		}
 	case ^ast.Computed_Member_Expr:
 		_visit_member_expr(b, e)
@@ -3480,17 +3544,25 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 		}
 	case ^ast.Ts_As_Expr:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_visit_expr(b, e.expression)
-			_visit_ts_type(b, e.type_annotation)
-			_leave_node_no_check(b)
+			if _expr_is_postfix_chain(e.expression) {
+				_visit_postfix_chain_iter(b, e)
+			} else {
+				_enter_node(b, e, e.id)
+				_visit_expr(b, e.expression)
+				_visit_ts_type(b, e.type_annotation)
+				_leave_node_no_check(b)
+			}
 		}
 	case ^ast.Ts_Satisfies_Expr:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_visit_expr(b, e.expression)
-			_visit_ts_type(b, e.type_annotation)
-			_leave_node_no_check(b)
+			if _expr_is_postfix_chain(e.expression) {
+				_visit_postfix_chain_iter(b, e)
+			} else {
+				_enter_node(b, e, e.id)
+				_visit_expr(b, e.expression)
+				_visit_ts_type(b, e.type_annotation)
+				_leave_node_no_check(b)
+			}
 		}
 	case ^ast.Ts_Type_Assertion:
 		if e != nil {
@@ -3504,21 +3576,29 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 		}
 	case ^ast.Ts_Non_Null_Expr:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_visit_expr(b, e.expression)
-			_leave_node_no_check(b)
+			if _expr_is_postfix_chain(e.expression) {
+				_visit_postfix_chain_iter(b, e)
+			} else {
+				_enter_node(b, e, e.id)
+				_visit_expr(b, e.expression)
+				_leave_node_no_check(b)
+			}
 		}
 	case ^ast.Ts_Instantiation_Expr:
 		if e != nil {
-			_enter_node(b, e, e.id)
-			_visit_expr(b, e.expression)
-			if e.type_arguments != nil {
-				saved := b.current_reference_flags
-				b.current_reference_flags = {}
-				_visit_ts_type_param_inst(b, e.type_arguments)
-				b.current_reference_flags = saved
+			if _expr_is_postfix_chain(e.expression) {
+				_visit_postfix_chain_iter(b, e)
+			} else {
+				_enter_node(b, e, e.id)
+				_visit_expr(b, e.expression)
+				if e.type_arguments != nil {
+					saved := b.current_reference_flags
+					b.current_reference_flags = {}
+					_visit_ts_type_param_inst(b, e.type_arguments)
+					b.current_reference_flags = saved
+				}
+				_leave_node_no_check(b)
 			}
-			_leave_node_no_check(b)
 		}
 	case ^ast.Jsx_Element:
 		_visit_jsx_element(b, e)
@@ -3605,23 +3685,46 @@ _visit_jsx_member_expression :: proc(b: ^Semantic_Builder, mem: ^ast.Jsx_Member_
 	if mem == nil {
 		return
 	}
-	_enter_node(b, mem, mem.id)
-	switch obj in mem.object {
-	case ^ast.Ident_Ref:
-		if obj != nil {
-			saved := b.current_reference_flags
-			b.current_reference_flags = {.Read}
-			_visit_ident_ref(b, obj)
-			b.current_reference_flags = saved
-		}
-	case ^ast.Jsx_Member_Expression:
-		_visit_jsx_member_expression(b, obj)
-	case ^ast.This_Expr:
-		if obj != nil {
-			_visit_leaf_node(b, obj, obj.id)
+	depth := 0
+	cur := mem
+	for {
+		_enter_node(b, cur, cur.id)
+		depth += 1
+		switch obj in cur.object {
+		case ^ast.Ident_Ref:
+			if obj != nil {
+				saved := b.current_reference_flags
+				b.current_reference_flags = {.Read}
+				_visit_ident_ref(b, obj)
+				b.current_reference_flags = saved
+			}
+			for _ in 0 ..< depth {
+				_leave_node_no_check(b)
+			}
+			return
+		case ^ast.Jsx_Member_Expression:
+			if obj == nil {
+				for _ in 0 ..< depth {
+					_leave_node_no_check(b)
+				}
+				return
+			}
+			cur = obj
+		case ^ast.This_Expr:
+			if obj != nil {
+				_visit_leaf_node(b, obj, obj.id)
+			}
+			for _ in 0 ..< depth {
+				_leave_node_no_check(b)
+			}
+			return
+		case:
+			for _ in 0 ..< depth {
+				_leave_node_no_check(b)
+			}
+			return
 		}
 	}
-	_leave_node_no_check(b)
 }
 
 _visit_jsx_attribute_item :: proc(b: ^Semantic_Builder, item: ast.Jsx_Attribute_Item) {
@@ -3799,10 +3902,16 @@ _visit_call_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Call_Expr) {
 	if expr == nil {
 		return
 	}
+	if _expr_is_postfix_chain(expr.callee) {
+		_visit_postfix_chain_iter(b, expr)
+		return
+	}
 	_enter_node(b, expr, expr.id)
 	if !expr.optional {
 		if ident, is_ident := ast.expr_without_parens(expr.callee).(^ast.Ident_Ref); is_ident && ident != nil && ident.name == "eval" {
-			b.sem.scoping.scopes.flags[b.current_scope_id] |= {.Direct_Eval}
+			if !syntax.scope_id_is_none(b.current_scope_id) && int(b.current_scope_id) < len(b.sem.scoping.scopes) {
+				b.sem.scoping.scopes.flags[b.current_scope_id] |= {.Direct_Eval}
+			}
 		}
 	}
 	_visit_expr(b, expr.callee)
@@ -3898,40 +4007,45 @@ _visit_property_key :: proc(b: ^Semantic_Builder, key: ast.Property_Key) {
 }
 
 @(private = "file", require_results)
-_expr_as_member_expr :: #force_inline proc "contextless" (e: ast.Expr) -> (ast.Member_Expr, bool) {
-	#partial switch m in e {
+_expr_is_postfix_chain :: #force_inline proc "contextless" (e: ast.Expr) -> bool {
+	#partial switch x in e {
 	case ^ast.Static_Member_Expr:
-		if m != nil {
-			return m, true
-		}
+		return x != nil
 	case ^ast.Computed_Member_Expr:
-		if m != nil {
-			return m, true
-		}
+		return x != nil
 	case ^ast.Private_Field_Expr:
-		if m != nil {
-			return m, true
-		}
+		return x != nil
+	case ^ast.Call_Expr:
+		return x != nil
+	case ^ast.Tagged_Template_Expr:
+		return x != nil
+	case ^ast.Ts_As_Expr:
+		return x != nil
+	case ^ast.Ts_Satisfies_Expr:
+		return x != nil
+	case ^ast.Ts_Non_Null_Expr:
+		return x != nil
+	case ^ast.Ts_Instantiation_Expr:
+		return x != nil
 	}
-	return nil, false
+	return false
 }
 
 _visit_member_expr :: proc(b: ^Semantic_Builder, mem_expr: ast.Member_Expr) {
 	if mem_expr == nil {
 		return
 	}
-	if .Write in b.current_reference_flags {
-		b.current_reference_flags = {.Read, .Member_Write_Target}
-	} else {
-		b.current_reference_flags -= {.Write}
-	}
-
 	switch m in mem_expr {
 	case ^ast.Computed_Member_Expr:
 		if m != nil {
-			if _, obj_is_mem := _expr_as_member_expr(m.object); obj_is_mem {
-				_visit_member_expr_iter(b, mem_expr)
+			if _expr_is_postfix_chain(m.object) {
+				_visit_postfix_chain_iter(b, m)
 				return
+			}
+			if .Write in b.current_reference_flags {
+				b.current_reference_flags = {.Read, .Member_Write_Target}
+			} else {
+				b.current_reference_flags -= {.Write}
 			}
 			_enter_node(b, m, m.id)
 			_visit_expr(b, m.object)
@@ -3941,9 +4055,14 @@ _visit_member_expr :: proc(b: ^Semantic_Builder, mem_expr: ast.Member_Expr) {
 		}
 	case ^ast.Static_Member_Expr:
 		if m != nil {
-			if _, obj_is_mem := _expr_as_member_expr(m.object); obj_is_mem {
-				_visit_member_expr_iter(b, mem_expr)
+			if _expr_is_postfix_chain(m.object) {
+				_visit_postfix_chain_iter(b, m)
 				return
+			}
+			if .Write in b.current_reference_flags {
+				b.current_reference_flags = {.Read, .Member_Write_Target}
+			} else {
+				b.current_reference_flags -= {.Write}
 			}
 			_enter_node(b, m, m.id)
 			_visit_expr(b, m.object)
@@ -3952,9 +4071,14 @@ _visit_member_expr :: proc(b: ^Semantic_Builder, mem_expr: ast.Member_Expr) {
 		}
 	case ^ast.Private_Field_Expr:
 		if m != nil {
-			if _, obj_is_mem := _expr_as_member_expr(m.object); obj_is_mem {
-				_visit_member_expr_iter(b, mem_expr)
+			if _expr_is_postfix_chain(m.object) {
+				_visit_postfix_chain_iter(b, m)
 				return
+			}
+			if .Write in b.current_reference_flags {
+				b.current_reference_flags = {.Read, .Member_Write_Target}
+			} else {
+				b.current_reference_flags -= {.Write}
 			}
 			_enter_node(b, m, m.id)
 			_visit_expr(b, m.object)
@@ -3966,59 +4090,180 @@ _visit_member_expr :: proc(b: ^Semantic_Builder, mem_expr: ast.Member_Expr) {
 	b.current_reference_flags = {}
 }
 
-// Iterative left-spine traversal for deep `a.b.c[d]...` member expression chains.
-_visit_member_expr_iter :: proc(b: ^Semantic_Builder, root: ast.Member_Expr) {
-	inline_chain: [dynamic; 16]ast.Member_Expr
-	spill_chain: [dynamic]ast.Member_Expr
+// Iterative left-spine traversal for arbitrarily deep postfix/member/call/TS-cast chains
+// (`a.b.c...`, `f()()()...`, `a.b().c()...`, `x!!!!...`, `x as A as B...`) in O(1) call-stack depth.
+@(cold)
+_visit_postfix_chain_iter :: #force_no_inline proc(b: ^Semantic_Builder, root: ast.Expr) {
+	inline_chain: [dynamic; 16]ast.Expr
+	spill_chain: [dynamic]ast.Expr
 	defer delete(spill_chain)
 
-	cur_mem := root
-	base_expr: ast.Expr
-	for {
-		switch m in cur_mem {
+	cur := root
+	spine: for {
+		next_child: ast.Expr
+		#partial switch e in cur {
 		case ^ast.Computed_Member_Expr:
-			_enter_node(b, m, m.id)
-			base_expr = m.object
+			if e == nil {
+				break spine
+			}
+			if .Write in b.current_reference_flags {
+				b.current_reference_flags = {.Read, .Member_Write_Target}
+			} else {
+				b.current_reference_flags -= {.Write}
+			}
+			_enter_node(b, e, e.id)
+			next_child = e.object
 		case ^ast.Static_Member_Expr:
-			_enter_node(b, m, m.id)
-			base_expr = m.object
+			if e == nil {
+				break spine
+			}
+			if .Write in b.current_reference_flags {
+				b.current_reference_flags = {.Read, .Member_Write_Target}
+			} else {
+				b.current_reference_flags -= {.Write}
+			}
+			_enter_node(b, e, e.id)
+			next_child = e.object
 		case ^ast.Private_Field_Expr:
-			_enter_node(b, m, m.id)
-			base_expr = m.object
+			if e == nil {
+				break spine
+			}
+			if .Write in b.current_reference_flags {
+				b.current_reference_flags = {.Read, .Member_Write_Target}
+			} else {
+				b.current_reference_flags -= {.Write}
+			}
+			_enter_node(b, e, e.id)
+			next_child = e.object
+		case ^ast.Call_Expr:
+			if e == nil {
+				break spine
+			}
+			_enter_node(b, e, e.id)
+			if !e.optional {
+				if ident, is_ident := ast.expr_without_parens(e.callee).(^ast.Ident_Ref); is_ident && ident != nil && ident.name == "eval" {
+					if !syntax.scope_id_is_none(b.current_scope_id) && int(b.current_scope_id) < len(b.sem.scoping.scopes) {
+						b.sem.scoping.scopes.flags[b.current_scope_id] |= {.Direct_Eval}
+					}
+				}
+			}
+			next_child = e.callee
+		case ^ast.Tagged_Template_Expr:
+			if e == nil {
+				break spine
+			}
+			_enter_node(b, e, e.id)
+			next_child = e.tag
+		case ^ast.Ts_As_Expr:
+			if e == nil {
+				break spine
+			}
+			_enter_node(b, e, e.id)
+			next_child = e.expression
+		case ^ast.Ts_Satisfies_Expr:
+			if e == nil {
+				break spine
+			}
+			_enter_node(b, e, e.id)
+			next_child = e.expression
+		case ^ast.Ts_Non_Null_Expr:
+			if e == nil {
+				break spine
+			}
+			_enter_node(b, e, e.id)
+			next_child = e.expression
+		case ^ast.Ts_Instantiation_Expr:
+			if e == nil {
+				break spine
+			}
+			_enter_node(b, e, e.id)
+			next_child = e.expression
+		case:
+			break spine
 		}
+
+		pushed := false
 		if len(spill_chain) == 0 {
-			if append(&inline_chain, cur_mem) == 0 {
-				spill_chain = make([dynamic]ast.Member_Expr, 0, 64, b.allocator)
-				_, _ = append(&spill_chain, ..inline_chain[:])
-				_, _ = append(&spill_chain, cur_mem)
+			if append(&inline_chain, cur) > 0 {
+				pushed = true
+			} else {
+				sc, make_err := make([dynamic]ast.Expr, 0, 64, b.allocator)
+				if make_err == nil {
+					if _, e1 := append(&sc, ..inline_chain[:]); e1 == nil {
+						if _, e2 := append(&sc, cur); e2 == nil {
+							spill_chain = sc
+							pushed = true
+						}
+					}
+				}
 			}
 		} else {
-			_, _ = append(&spill_chain, cur_mem)
+			if _, err := append(&spill_chain, cur); err == nil {
+				pushed = true
+			}
 		}
-		next_mem, ok := _expr_as_member_expr(base_expr)
-		if !ok {
+		if !pushed {
+			_leave_node_no_check(b)
+			b.had_errors = true
+			cur = nil
 			break
 		}
-		cur_mem = next_mem
+
+		cur = next_child
+		if !_expr_is_postfix_chain(cur) {
+			break
+		}
 	}
 
-	_visit_expr(b, base_expr)
+	if cur != nil {
+		_visit_expr(b, cur)
+	}
 
 	chain := spill_chain[:] if len(spill_chain) > 0 else inline_chain[:]
 	for i := len(chain) - 1; i >= 0; i -= 1 {
-		switch m in chain[i] {
+		#partial switch e in chain[i] {
 		case ^ast.Computed_Member_Expr:
 			b.current_reference_flags -= {.Member_Write_Target}
-			_visit_expr(b, m.expression)
+			_visit_expr(b, e.expression)
 			_leave_node_no_check(b)
+			b.current_reference_flags = {}
 		case ^ast.Static_Member_Expr:
-			_visit_ident_name(b, &m.property)
+			_visit_ident_name(b, &e.property)
 			_leave_node_no_check(b)
+			b.current_reference_flags = {}
 		case ^ast.Private_Field_Expr:
-			_visit_private_ident(b, m.field)
+			_visit_private_ident(b, e.field)
+			_leave_node_no_check(b)
+			b.current_reference_flags = {}
+		case ^ast.Call_Expr:
+			if e.type_arguments != nil {
+				_visit_ts_type_param_inst(b, e.type_arguments)
+			}
+			_visit_arguments(b, e.arguments)
+			_leave_node_no_check(b)
+		case ^ast.Tagged_Template_Expr:
+			if e.type_arguments != nil {
+				_visit_ts_type_param_inst(b, e.type_arguments)
+			}
+			_visit_template_literal(b, e.quasi)
+			_leave_node_no_check(b)
+		case ^ast.Ts_As_Expr:
+			_visit_ts_type(b, e.type_annotation)
+			_leave_node_no_check(b)
+		case ^ast.Ts_Satisfies_Expr:
+			_visit_ts_type(b, e.type_annotation)
+			_leave_node_no_check(b)
+		case ^ast.Ts_Non_Null_Expr:
+			_leave_node_no_check(b)
+		case ^ast.Ts_Instantiation_Expr:
+			if e.type_arguments != nil {
+				saved := b.current_reference_flags
+				b.current_reference_flags = {}
+				_visit_ts_type_param_inst(b, e.type_arguments)
+				b.current_reference_flags = saved
+			}
 			_leave_node_no_check(b)
 		}
-		b.current_reference_flags = {}
 	}
 }
 

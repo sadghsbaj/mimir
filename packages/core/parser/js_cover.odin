@@ -492,13 +492,16 @@ parse_cover_paren_or_arrow :: #force_no_inline proc "contextless" (p: ^Parser, p
 		expr_buf: Small_Buf(ast.Expr, 4) = ---
 		small_buf_init(&expr_buf)
 		for elem in elems {
-			small_buf_push(&expr_buf, _cover_element_to_expr(p, elem), p.a)
+			small_buf_push(&expr_buf, _cover_element_to_expr(p, elem), p)
 		}
 		expr_slice := small_buf_finish(p, &expr_buf)
-		seq_span := span_enclosing(
-			ast.expr_span(expr_slice[0]),
-			ast.expr_span(expr_slice[len(expr_slice) - 1]),
-		)
+		seq_span := sp.from_bounds(start, max(start, paren_end))
+		if intrinsics.likely(len(expr_slice) > 0) {
+			seq_span = span_enclosing(
+				ast.expr_span(expr_slice[0]),
+				ast.expr_span(expr_slice[len(expr_slice) - 1]),
+			)
+		}
 		inner = alloc_node(
 			p,
 			ast.Sequence_Expr{
@@ -717,9 +720,9 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc "contextless" (
 				},
 				.Spread_Element,
 			)
-			small_buf_push(&arg_buf, ast.Argument(spread), p.a)
+			small_buf_push(&arg_buf, ast.Argument(spread), p)
 		} else {
-			small_buf_push(&arg_buf, ast.expr_to_argument(_cover_element_to_expr(p, elem)), p.a)
+			small_buf_push(&arg_buf, ast.expr_to_argument(_cover_element_to_expr(p, elem)), p)
 		}
 	}
 	args := small_buf_finish(p, &arg_buf)
@@ -736,6 +739,9 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc "contextless" (
 // Convert a parsed expression into an AssignmentTarget (destructuring Array/Object or Simple_Assign_Target).
 @(require_results)
 expr_to_assign_target :: proc "contextless" (p: ^Parser, expr: ast.Expr) -> ast.Assign_Target {
+	if intrinsics.unlikely(p.oom_hit) {
+		return alloc_node(p, ast.Invalid_Expr{}, .Invalid_Expr)
+	}
 	if !enter_depth(p) {
 		return alloc_node(p, ast.Invalid_Expr{span = ast.expr_span(expr)}, .Invalid_Expr)
 	}
@@ -768,6 +774,9 @@ expr_to_assign_target :: proc "contextless" (p: ^Parser, expr: ast.Expr) -> ast.
 // unwrapping Paren_Expr while rejecting parenthesized destructuring or Chain_Expr.
 @(require_results)
 expr_to_simple_assign_target :: proc "contextless" (p: ^Parser, expr: ast.Expr) -> ast.Simple_Assign_Target {
+	if intrinsics.unlikely(p.oom_hit) {
+		return alloc_node(p, ast.Invalid_Expr{}, .Invalid_Expr)
+	}
 	outer_span := ast.expr_span(expr)
 	cur := expr
 	was_paren := false
@@ -861,6 +870,9 @@ _is_valid_ts_assign_inner :: proc "contextless" (expr: ast.Expr) -> bool {
 // Convert a cover-grammar expression into a Binding_Pattern (used for arrow parameters).
 @(require_results)
 cover_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, expr: ast.Expr) -> ast.Binding_Pattern {
+	if intrinsics.unlikely(p.oom_hit) {
+		return make_invalid_binding(p, sp.SPAN_NONE, 0)
+	}
 	if !enter_depth(p) {
 		return make_invalid_binding(p, ast.expr_span(expr), 0)
 	}
@@ -942,6 +954,9 @@ cover_assign_target_to_binding_pattern :: proc "contextless" (
 	p: ^Parser,
 	target: ast.Assign_Target,
 ) -> ast.Binding_Pattern {
+	if intrinsics.unlikely(p.oom_hit) {
+		return make_invalid_binding(p, sp.SPAN_NONE, 0)
+	}
 	if !enter_depth(p) {
 		return make_invalid_binding(p, ast.assign_target_span(target), 0)
 	}
@@ -965,42 +980,59 @@ cover_assign_target_to_binding_pattern :: proc "contextless" (
 		}
 	case ^ast.Array_Assign_Target:
 		if t != nil {
+			t_span := t.span
+			t_rest := t.rest
 			elems: Small_Buf(ast.Array_Pattern_Elem, 4) = ---
-	small_buf_init(&elems)
+			small_buf_init(&elems)
 			for el in t.elements {
+				if intrinsics.unlikely(p.oom_hit) {
+					return make_invalid_binding(p, t_span, 0)
+				}
 				switch v in el {
 				case ^ast.Elision:
-					small_buf_push(&elems, ast.Array_Pattern_Elem(v), p.a)
+					small_buf_push(&elems, ast.Array_Pattern_Elem(v), p)
 				case ^ast.Assign_Target_With_Default:
+					v_span := v.span
+					v_init := v.init
 					left := cover_assign_target_to_binding_pattern(p, v.binding)
+					if intrinsics.unlikely(p.oom_hit) {
+						return make_invalid_binding(p, t_span, 0)
+					}
 					ap := alloc_node(
 						p,
 						ast.Assignment_Pattern{
-							span  = v.span,
+							span  = v_span,
 							left  = left,
-							right = v.init,
+							right = v_init,
 						},
 						.Assignment_Pattern,
 					)
-					small_buf_push(&elems, ast.Array_Pattern_Elem(ast.Binding_Pattern(ap)), p.a)
+					small_buf_push(&elems, ast.Array_Pattern_Elem(ast.Binding_Pattern(ap)), p)
 				case ast.Assign_Target:
 					bp := cover_assign_target_to_binding_pattern(p, v)
-					small_buf_push(&elems, ast.Array_Pattern_Elem(bp), p.a)
+					small_buf_push(&elems, ast.Array_Pattern_Elem(bp), p)
 				}
 			}
+			if intrinsics.unlikely(p.oom_hit) {
+				return make_invalid_binding(p, t_span, 0)
+			}
 			rest: ^ast.Binding_Rest_Element = nil
-			if t.rest != nil {
-				arg := cover_assign_target_to_binding_pattern(p, t.rest.target)
+			if t_rest != nil {
+				rest_span := t_rest.span
+				arg := cover_assign_target_to_binding_pattern(p, t_rest.target)
+				if intrinsics.unlikely(p.oom_hit) {
+					return make_invalid_binding(p, t_span, 0)
+				}
 				rest = alloc_node(
 					p,
-					ast.Binding_Rest_Element{span = t.rest.span, argument = arg},
+					ast.Binding_Rest_Element{span = rest_span, argument = arg},
 					.Binding_Rest_Element,
 				)
 			}
 			return alloc_node(
 				p,
 				ast.Array_Pattern{
-					span     = t.span,
+					span     = t_span,
 					elements = small_buf_finish(p, &elems),
 					rest     = rest,
 				},
@@ -1009,75 +1041,98 @@ cover_assign_target_to_binding_pattern :: proc "contextless" (
 		}
 	case ^ast.Object_Assign_Target:
 		if t != nil {
+			t_span := t.span
+			t_rest := t.rest
 			props: Small_Buf(ast.Binding_Property, 4) = ---
 			small_buf_init(&props)
 			for prop in t.properties {
+				if intrinsics.unlikely(p.oom_hit) {
+					return make_invalid_binding(p, t_span, 0)
+				}
 				switch v in prop {
 				case ^ast.Assign_Target_Property_Ident:
-					bi := alloc_binding_ident(p, v.binding.span, v.binding.name)
+					v_span := v.span
+					v_init := v.init
+					b_span := v.binding.span
+					b_name := v.binding.name
+					bi := alloc_binding_ident(p, b_span, b_name)
 					val: ast.Binding_Pattern = bi
-					if v.init != nil {
+					if v_init != nil {
 						val = alloc_node(
 							p,
 							ast.Assignment_Pattern{
-								span  = v.span,
+								span  = v_span,
 								left  = bi,
-								right = v.init,
+								right = v_init,
 							},
 							.Assignment_Pattern,
 						)
 					}
-					if slot := small_buf_push_slot(&props, p.a); intrinsics.likely(slot != nil) {
-						init_binding_property_ident_slot(p, slot, v.span, true, v.binding.span, {}, v.binding.name, val)
-					} else {
-						handle_oom(p)
+					if slot := small_buf_push_slot(&props, p); intrinsics.likely(slot != nil) {
+						init_binding_property_ident_slot(p, slot, v_span, true, b_span, {}, b_name, val)
 					}
 				case ^ast.Assign_Target_Property_Property:
+					v_span := v.span
+					v_computed := v.computed
+					v_name := v.name
 					val: ast.Binding_Pattern
 					switch b in v.binding {
 					case ^ast.Assign_Target_With_Default:
+						b_span := b.span
+						b_init := b.init
 						left := cover_assign_target_to_binding_pattern(p, b.binding)
+						if intrinsics.unlikely(p.oom_hit) {
+							return make_invalid_binding(p, t_span, 0)
+						}
 						val = alloc_node(
 							p,
 							ast.Assignment_Pattern{
-								span  = b.span,
+								span  = b_span,
 								left  = left,
-								right = b.init,
+								right = b_init,
 							},
 							.Assignment_Pattern,
 						)
 					case ast.Assign_Target:
 						val = cover_assign_target_to_binding_pattern(p, b)
 					}
-					if slot := small_buf_push_slot(&props, p.a); intrinsics.likely(slot != nil) {
-						init_binding_property_key_slot(p, slot, v.span, false, v.computed, v.name, val)
-					} else {
-						handle_oom(p)
+					if intrinsics.unlikely(p.oom_hit) {
+						return make_invalid_binding(p, t_span, 0)
+					}
+					if slot := small_buf_push_slot(&props, p); intrinsics.likely(slot != nil) {
+						init_binding_property_key_slot(p, slot, v_span, false, v_computed, v_name, val)
 					}
 				}
 			}
+			if intrinsics.unlikely(p.oom_hit) {
+				return make_invalid_binding(p, t_span, 0)
+			}
 			rest: ^ast.Binding_Rest_Element = nil
-			if t.rest != nil {
-				if _, is_ident := t.rest.target.(^ast.Ident_Ref); !is_ident {
+			if t_rest != nil {
+				rest_span := t_rest.span
+				if _, is_ident := t_rest.target.(^ast.Ident_Ref); !is_ident {
 					_ = error_at(
 						p,
 						diag.DIAG_P_INVALID_REST_TARGET,
-						t.rest.span,
+						rest_span,
 						"object_rest_must_be_identifier",
 						expected = "identifier",
 					)
 				}
-				arg := cover_assign_target_to_binding_pattern(p, t.rest.target)
+				arg := cover_assign_target_to_binding_pattern(p, t_rest.target)
+				if intrinsics.unlikely(p.oom_hit) {
+					return make_invalid_binding(p, t_span, 0)
+				}
 				rest = alloc_node(
 					p,
-					ast.Binding_Rest_Element{span = t.rest.span, argument = arg},
+					ast.Binding_Rest_Element{span = rest_span, argument = arg},
 					.Binding_Rest_Element,
 				)
 			}
 			return alloc_node(
 				p,
 				ast.Object_Pattern{
-					span       = t.span,
+					span       = t_span,
 					properties = small_buf_finish(p, &props),
 					rest       = rest,
 				},
@@ -1282,6 +1337,9 @@ _cover_elements_to_formal_params :: proc "contextless" (
 	rest: ^ast.Formal_Parameter_Rest = nil
 
 	for elem, idx in elems {
+		if intrinsics.unlikely(p.oom_hit) {
+			break
+		}
 		switch elem.kind {
 		case .Ident:
 			if is_async && elem.ident_name == "await" {
@@ -1295,7 +1353,7 @@ _cover_elements_to_formal_params :: proc "contextless" (
 				)
 			}
 			bi := alloc_binding_ident(p, elem.ident_span, elem.ident_name)
-			if slot := small_buf_push_slot(&items, p.a); slot != nil {
+			if slot := small_buf_push_slot(&items, p); slot != nil {
 				init_formal_parameter_slot(p, slot, elem.span, .None, {}, nil, bi, nil, nil)
 			} else {
 				handle_oom(p)
@@ -1313,7 +1371,7 @@ _cover_elements_to_formal_params :: proc "contextless" (
 				)
 			}
 			bi := alloc_binding_ident(p, elem.ident_span, elem.ident_name)
-			if slot := small_buf_push_slot(&items, p.a); slot != nil {
+			if slot := small_buf_push_slot(&items, p); slot != nil {
 				init_formal_parameter_slot(p, slot, elem.span, .None, {}, nil, bi, nil, elem.init)
 			} else {
 				handle_oom(p)
@@ -1332,14 +1390,14 @@ _cover_elements_to_formal_params :: proc "contextless" (
 					)
 				}
 				pat := cover_assign_target_to_binding_pattern(p, asgn.left)
-				if slot := small_buf_push_slot(&items, p.a); slot != nil {
+				if slot := small_buf_push_slot(&items, p); slot != nil {
 					init_formal_parameter_slot(p, slot, asgn.span, .None, {}, nil, pat, nil, asgn.right)
 				} else {
 					handle_oom(p)
 				}
 			} else {
 				pat := cover_expr_to_binding_pattern(p, elem.expr)
-				if slot := small_buf_push_slot(&items, p.a); slot != nil {
+				if slot := small_buf_push_slot(&items, p); slot != nil {
 					init_formal_parameter_slot(p, slot, span_enclosing(elem.span, ast.pattern_span(pat)), .None, {}, nil, pat, nil, nil)
 				} else {
 					handle_oom(p)
@@ -1409,7 +1467,11 @@ _cover_elements_to_formal_params :: proc "contextless" (
 
 @(private = "file", require_results)
 _array_expr_to_assign_target :: proc "contextless" (p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.Array_Assign_Target {
-	if comma_span, has_tc := state_pop_trailing_comma(&p.state, arr.span.start); has_tc {
+	if intrinsics.unlikely(p.oom_hit) {
+		return alloc_node(p, ast.Array_Assign_Target{}, .Array_Assign_Target)
+	}
+	arr_span := arr.span
+	if comma_span, has_tc := state_pop_trailing_comma(&p.state, arr_span.start); has_tc {
 		_ = error_at(
 			p,
 			diag.DIAG_P_REST_TRAILING_COMMA,
@@ -1424,14 +1486,18 @@ _array_expr_to_assign_target :: proc "contextless" (p: ^Parser, arr: ^ast.Array_
 	rest: ^ast.Assign_Target_Rest = nil
 
 	for el, idx in arr.elements {
+		if intrinsics.unlikely(p.oom_hit) {
+			break
+		}
 		if elision, is_el := el.(^ast.Elision); is_el {
-			small_buf_push(&elems, ast.Array_Assign_Target_Elem(elision), p.a)
+			small_buf_push(&elems, ast.Array_Assign_Target_Elem(elision), p)
 		} else if v, is_spread := el.(^ast.Spread_Element); is_spread {
+			v_span := v.span
 			if idx != len(arr.elements) - 1 {
 				_ = error_at(
 					p,
 					diag.DIAG_P_SPREAD_LAST_ELEMENT,
-					v.span,
+					v_span,
 					"rest_must_be_last",
 				)
 			}
@@ -1439,29 +1505,32 @@ _array_expr_to_assign_target :: proc "contextless" (p: ^Parser, arr: ^ast.Array_
 				_ = error_at(
 					p,
 					diag.DIAG_P_INVALID_REST_TARGET,
-					v.span,
+					v_span,
 					"rest_element_initializer",
 					hint = "remove_default_value",
 				)
 			}
 			target := expr_to_assign_target(p, v.argument)
+			if intrinsics.unlikely(p.oom_hit) {
+				break
+			}
 			rest = alloc_node(
 				p,
 				ast.Assign_Target_Rest{
-					span   = span_enclosing(v.span, ast.assign_target_span(target)),
+					span   = span_enclosing(v_span, ast.assign_target_span(target)),
 					target = target,
 				},
 				.Assign_Target_Rest,
 			)
 		} else if v, is_expr := ast.array_elem_as_expr(el); is_expr {
-			small_buf_push(&elems, _expr_to_array_assign_target_elem(p, v), p.a)
+			small_buf_push(&elems, _expr_to_array_assign_target_elem(p, v), p)
 		}
 	}
 
 	return alloc_node(
 		p,
 		ast.Array_Assign_Target{
-			span     = arr.span,
+			span     = arr_span,
 			elements = small_buf_finish(p, &elems),
 			rest     = rest,
 		},
@@ -1519,7 +1588,11 @@ _expr_to_assign_target_maybe_default :: proc "contextless" (p: ^Parser, expr: as
 
 @(private = "file", require_results)
 _object_expr_to_assign_target :: proc "contextless" (p: ^Parser, obj: ^ast.Object_Expr) -> ^ast.Object_Assign_Target {
-	if comma_span, has_tc := state_pop_trailing_comma(&p.state, obj.span.start); has_tc {
+	if intrinsics.unlikely(p.oom_hit) {
+		return alloc_node(p, ast.Object_Assign_Target{}, .Object_Assign_Target)
+	}
+	obj_span := obj.span
+	if comma_span, has_tc := state_pop_trailing_comma(&p.state, obj_span.start); has_tc {
 		_ = error_at(
 			p,
 			diag.DIAG_P_REST_TRAILING_COMMA,
@@ -1534,13 +1607,17 @@ _object_expr_to_assign_target :: proc "contextless" (p: ^Parser, obj: ^ast.Objec
 	rest: ^ast.Assign_Target_Rest = nil
 
 	for prop, idx in obj.properties {
+		if intrinsics.unlikely(p.oom_hit) {
+			break
+		}
 		switch v in prop {
 		case ^ast.Spread_Element:
+			v_span := v.span
 			if idx != len(obj.properties) - 1 {
 				_ = error_at(
 					p,
 					diag.DIAG_P_SPREAD_LAST_ELEMENT,
-					v.span,
+					v_span,
 					"rest_must_be_last",
 				)
 			}
@@ -1549,15 +1626,18 @@ _object_expr_to_assign_target :: proc "contextless" (p: ^Parser, obj: ^ast.Objec
 				_ = error_at(
 					p,
 					diag.DIAG_P_INVALID_REST_TARGET,
-					v.span,
+					v_span,
 					"invalid_object_rest_target",
 				)
 			}
 			target := simple_assign_target_to_assign_target(expr_to_simple_assign_target(p, v.argument))
+			if intrinsics.unlikely(p.oom_hit) {
+				break
+			}
 			rest = alloc_node(
 				p,
 				ast.Assign_Target_Rest{
-					span   = span_enclosing(v.span, ast.assign_target_span(target)),
+					span   = span_enclosing(v_span, ast.assign_target_span(target)),
 					target = target,
 				},
 				.Assign_Target_Rest,
@@ -1570,38 +1650,44 @@ _object_expr_to_assign_target :: proc "contextless" (p: ^Parser, obj: ^ast.Objec
 				"method_in_assign_target",
 			)
 		case ^ast.Object_Property:
+			v_span := v.span
 			if .Shorthand in v.flags {
 				ident_ref, _ := v.value.(^ast.Ident_Ref)
 				if ident_ref == nil {
-					ident_ref = alloc_node(p, ast.Ident_Ref{span = v.span}, .Ident_Ref)
+					ident_ref = alloc_node(p, ast.Ident_Ref{span = v_span}, .Ident_Ref)
 				}
 				init: ast.Expr = nil
-				if entry, has_init := state_pop_cover_initialized_name(&p.state, v.span.start); has_init {
+				if entry, has_init := state_pop_cover_initialized_name(&p.state, v_span.start); has_init {
 					init = entry.initializer
 				}
 				node := alloc_node(
 					p,
 					ast.Assign_Target_Property_Ident{
-						span    = v.span,
+						span    = v_span,
 						binding = ident_ref,
 						init    = init,
 					},
 					.Assign_Target_Property_Ident,
 				)
-				small_buf_push(&props, ast.Assign_Target_Property(node), p.a)
+				small_buf_push(&props, ast.Assign_Target_Property(node), p)
 			} else {
+				v_computed := .Computed in v.flags
+				v_key := ast.object_property_key(v)
 				binding := _expr_to_assign_target_maybe_default(p, v.value)
+				if intrinsics.unlikely(p.oom_hit) {
+					break
+				}
 				node := alloc_node(
 					p,
 					ast.Assign_Target_Property_Property{
-						span     = v.span,
-						computed = .Computed in v.flags,
-						name     = ast.object_property_key(v),
+						span     = v_span,
+						computed = v_computed,
+						name     = v_key,
 						binding  = binding,
 					},
 					.Assign_Target_Property_Property,
 				)
-				small_buf_push(&props, ast.Assign_Target_Property(node), p.a)
+				small_buf_push(&props, ast.Assign_Target_Property(node), p)
 			}
 		}
 	}
@@ -1609,7 +1695,7 @@ _object_expr_to_assign_target :: proc "contextless" (p: ^Parser, obj: ^ast.Objec
 	return alloc_node(
 		p,
 		ast.Object_Assign_Target{
-			span       = obj.span,
+			span       = obj_span,
 			properties = small_buf_finish(p, &props),
 			rest       = rest,
 		},
@@ -1619,7 +1705,11 @@ _object_expr_to_assign_target :: proc "contextless" (p: ^Parser, obj: ^ast.Objec
 
 @(private = "file", require_results)
 _array_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, arr: ^ast.Array_Expr) -> ^ast.Array_Pattern {
-	if comma_span, has_tc := state_pop_trailing_comma(&p.state, arr.span.start); has_tc {
+	if intrinsics.unlikely(p.oom_hit) {
+		return alloc_node(p, ast.Array_Pattern{}, .Array_Pattern)
+	}
+	arr_span := arr.span
+	if comma_span, has_tc := state_pop_trailing_comma(&p.state, arr_span.start); has_tc {
 		_ = error_at(
 			p,
 			diag.DIAG_P_REST_TRAILING_COMMA,
@@ -1634,14 +1724,18 @@ _array_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, arr: ^ast.Arra
 	rest: ^ast.Binding_Rest_Element = nil
 
 	for el, idx in arr.elements {
+		if intrinsics.unlikely(p.oom_hit) {
+			break
+		}
 		if elision, is_el := el.(^ast.Elision); is_el {
-			small_buf_push(&elems, ast.Array_Pattern_Elem(elision), p.a)
+			small_buf_push(&elems, ast.Array_Pattern_Elem(elision), p)
 		} else if v, is_spread := el.(^ast.Spread_Element); is_spread {
+			v_span := v.span
 			if idx != len(arr.elements) - 1 {
 				_ = error_at(
 					p,
 					diag.DIAG_P_SPREAD_LAST_ELEMENT,
-					v.span,
+					v_span,
 					"rest_must_be_last",
 				)
 			}
@@ -1649,30 +1743,33 @@ _array_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, arr: ^ast.Arra
 				_ = error_at(
 					p,
 					diag.DIAG_P_INVALID_REST_TARGET,
-					v.span,
+					v_span,
 					"rest_element_initializer",
 					hint = "remove_default_value",
 				)
 			}
 			arg := cover_expr_to_binding_pattern(p, v.argument)
+			if intrinsics.unlikely(p.oom_hit) {
+				break
+			}
 			rest = alloc_node(
 				p,
 				ast.Binding_Rest_Element{
-					span     = span_enclosing(v.span, ast.pattern_span(arg)),
+					span     = span_enclosing(v_span, ast.pattern_span(arg)),
 					argument = arg,
 				},
 				.Binding_Rest_Element,
 			)
 		} else if v, is_expr := ast.array_elem_as_expr(el); is_expr {
 			bp := cover_expr_to_binding_pattern(p, v)
-			small_buf_push(&elems, ast.Array_Pattern_Elem(bp), p.a)
+			small_buf_push(&elems, ast.Array_Pattern_Elem(bp), p)
 		}
 	}
 
 	return alloc_node(
 		p,
 		ast.Array_Pattern{
-			span     = arr.span,
+			span     = arr_span,
 			elements = small_buf_finish(p, &elems),
 			rest     = rest,
 		},
@@ -1682,7 +1779,11 @@ _array_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, arr: ^ast.Arra
 
 @(private = "file", require_results)
 _object_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, obj: ^ast.Object_Expr) -> ^ast.Object_Pattern {
-	if comma_span, has_tc := state_pop_trailing_comma(&p.state, obj.span.start); has_tc {
+	if intrinsics.unlikely(p.oom_hit) {
+		return alloc_node(p, ast.Object_Pattern{}, .Object_Pattern)
+	}
+	obj_span := obj.span
+	if comma_span, has_tc := state_pop_trailing_comma(&p.state, obj_span.start); has_tc {
 		_ = error_at(
 			p,
 			diag.DIAG_P_REST_TRAILING_COMMA,
@@ -1697,13 +1798,17 @@ _object_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, obj: ^ast.Obj
 	rest: ^ast.Binding_Rest_Element = nil
 
 	for prop, idx in obj.properties {
+		if intrinsics.unlikely(p.oom_hit) {
+			break
+		}
 		switch v in prop {
 		case ^ast.Spread_Element:
+			v_span := v.span
 			if idx != len(obj.properties) - 1 {
 				_ = error_at(
 					p,
 					diag.DIAG_P_SPREAD_LAST_ELEMENT,
-					v.span,
+					v_span,
 					"rest_must_be_last",
 				)
 			}
@@ -1711,16 +1816,19 @@ _object_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, obj: ^ast.Obj
 				_ = error_at(
 					p,
 					diag.DIAG_P_INVALID_REST_TARGET,
-					v.span,
+					v_span,
 					"object_rest_must_be_identifier",
 					expected = "identifier",
 				)
 			}
 			arg := cover_expr_to_binding_pattern(p, v.argument)
+			if intrinsics.unlikely(p.oom_hit) {
+				break
+			}
 			rest = alloc_node(
 				p,
 				ast.Binding_Rest_Element{
-					span     = span_enclosing(v.span, ast.pattern_span(arg)),
+					span     = span_enclosing(v_span, ast.pattern_span(arg)),
 					argument = arg,
 				},
 				.Binding_Rest_Element,
@@ -1733,34 +1841,38 @@ _object_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, obj: ^ast.Obj
 				"method_in_binding_pattern",
 			)
 		case ^ast.Object_Property:
+			v_span := v.span
 			if .Shorthand in v.flags {
 				ident_ref, _ := v.value.(^ast.Ident_Ref)
-				bi_span := ident_ref.span if ident_ref != nil else v.span
+				bi_span := ident_ref.span if ident_ref != nil else v_span
 				bi_name := ident_ref.name if ident_ref != nil else ""
 				bi := alloc_binding_ident(p, bi_span, bi_name)
 				val: ast.Binding_Pattern = bi
-				if entry, has_init := state_pop_cover_initialized_name(&p.state, v.span.start); has_init {
+				if entry, has_init := state_pop_cover_initialized_name(&p.state, v_span.start); has_init {
 					val = alloc_node(
 						p,
 						ast.Assignment_Pattern{
-							span  = v.span,
+							span  = v_span,
 							left  = bi,
 							right = entry.initializer,
 						},
 						.Assignment_Pattern,
 					)
 				}
-				if slot := small_buf_push_slot(&props, p.a); intrinsics.likely(slot != nil) {
-					init_binding_property_from_obj_prop_slot(p, slot, v.span, true, false, v, val)
-				} else {
-					handle_oom(p)
+				if intrinsics.unlikely(p.oom_hit) {
+					break
+				}
+				if slot := small_buf_push_slot(&props, p); intrinsics.likely(slot != nil) {
+					init_binding_property_from_obj_prop_slot(p, slot, v_span, true, false, v, val)
 				}
 			} else {
+				v_computed := .Computed in v.flags
 				val := cover_expr_to_binding_pattern(p, v.value)
-				if slot := small_buf_push_slot(&props, p.a); intrinsics.likely(slot != nil) {
-					init_binding_property_from_obj_prop_slot(p, slot, v.span, false, .Computed in v.flags, v, val)
-				} else {
-					handle_oom(p)
+				if intrinsics.unlikely(p.oom_hit) {
+					break
+				}
+				if slot := small_buf_push_slot(&props, p); intrinsics.likely(slot != nil) {
+					init_binding_property_from_obj_prop_slot(p, slot, v_span, false, v_computed, v, val)
 				}
 			}
 		}
@@ -1769,7 +1881,7 @@ _object_expr_to_binding_pattern :: proc "contextless" (p: ^Parser, obj: ^ast.Obj
 	return alloc_node(
 		p,
 		ast.Object_Pattern{
-			span       = obj.span,
+			span       = obj_span,
 			properties = small_buf_finish(p, &props),
 			rest       = rest,
 		},

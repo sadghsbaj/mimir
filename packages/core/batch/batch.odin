@@ -262,7 +262,9 @@ _worker_entry :: proc(data: rawptr) {
 		}
 
 		file_bag: diag.Diag_Bag
-		_ = diag.bag_init(&file_bag, {}, arena.allocator(&slot.file_arena))
+		if diag.bag_init(&file_bag, {}, arena.allocator(&slot.file_arena)) != .None {
+			file_bag.truncated = true
+		}
 
 		parse_res := parser.parse(&slot.file_arena, &sf, &file_bag, parse_opts)
 
@@ -293,8 +295,8 @@ _worker_entry :: proc(data: rawptr) {
 			cb(wid, idx, &sf, &parse_res, sem_ptr, &file_bag, ud)
 		}
 
-		// Clone escaping diagnostics into the worker's persistent diag_arena BEFORE arena.reset().
-		if collect_diags && len(file_bag.items) > 0 {
+		// Clone escaping diagnostics (or truncation state on tight-arena OOM) BEFORE arena.reset().
+		if collect_diags && (len(file_bag.items) > 0 || file_bag.truncated) {
 			_worker_collect_diags(slot, &file_bag)
 		}
 

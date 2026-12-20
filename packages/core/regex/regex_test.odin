@@ -1261,3 +1261,62 @@ test_validate_pattern_differential :: proc(t: ^testing.T) {
 		)
 	}
 }
+
+@(test)
+test_regex_oom_and_prepass_dos_hardening :: proc(t: ^testing.T) {
+	// 1. Tight Static_VM arena OOM in reader_buf_push (>256 chars) and small_buf_push/to_slice (>8 alts/terms)
+	// MUST report has_errors=true and never silently truncate the AST.
+	sb_long := strings.builder_make(0, 4096, context.allocator)
+	defer strings.builder_destroy(&sb_long)
+	for i in 0 ..< 400 {
+		if i > 0 {
+			strings.write_byte(&sb_long, '|')
+		}
+		strings.write_string(&sb_long, "ab")
+	}
+	long_alt := strings.to_string(sb_long)
+
+	for sz in ([?]uint{4096, 8192}) {
+		tight: arena.Arena
+		testing.expect_value(
+			t,
+			arena.init(&tight, arena.Arena_Options{mode = .Static_VM, reserve_size = sz, commit_size = 4096}),
+			nil,
+		)
+		res := parse_pattern(&tight, long_alt, {.Unicode})
+		testing.expectf(t, res.has_errors, "tight arena (%dB) must propagate regex OOM to has_errors", sz)
+		arena.destroy(&tight)
+	}
+
+	// 2. Prepass max_depth enforcement on deep groups + named groups (blocks O(N^2) alt_path blowup).
+	ar: arena.Arena
+	testing.expect_value(t, arena.init(&ar), nil)
+	defer arena.destroy(&ar)
+
+	sb_deep := strings.builder_make(0, 4096, context.allocator)
+	defer strings.builder_destroy(&sb_deep)
+	for _ in 0 ..< 600 {
+		strings.write_byte(&sb_deep, '(')
+	}
+	strings.write_string(&sb_deep, "(?<g>a)")
+	for _ in 0 ..< 600 {
+		strings.write_byte(&sb_deep, ')')
+	}
+	_ = must_fail_literal(t, &ar, strings.to_string(sb_deep), "u", diag.DIAG_R_DEPTH_LIMIT, {max_depth = 32})
+	arena.reset(&ar)
+
+	// 3. Large number of distinct named capture groups + backreferences (O(1) hash index, no O(N^2) scan).
+	sb_named := strings.builder_make(0, 32768, context.allocator)
+	defer strings.builder_destroy(&sb_named)
+	for i in 0 ..< 1500 {
+		strings.write_string(&sb_named, "(?<g")
+		strings.write_int(&sb_named, i)
+		strings.write_string(&sb_named, ">a)")
+	}
+	strings.write_string(&sb_named, "\\k<g1499>")
+	bag: diag.Diag_Bag
+	_ = diag.bag_init(&bag, {}, arena.allocator(&ar))
+	res_named := parse_pattern(&ar, strings.to_string(sb_named), {.Unicode}, {}, &bag)
+	testing.expect(t, !res_named.has_errors && res_named.pattern != nil, "1500 named groups + backref should parse cleanly")
+	testing.expect_value(t, res_named.num_capturing_groups, u32(1500))
+}

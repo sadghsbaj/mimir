@@ -32,7 +32,7 @@ statement_checkpoint :: proc "contextless" (p: ^Parser, stmt_index: int) -> Stat
 		parser_cp                        = checkpoint(p),
 		stmt_index                       = stmt_index,
 		lexer_deferred_module_errors_len = len(p.lex.deferred_module_errors),
-		ts_import_equals_len             = len(p.module_builder.record.ts_import_equals),
+		ts_import_equals_len             = 0 if p.opts.skip_module_record else len(p.module_builder.record.ts_import_equals),
 		program_flags                    = p.program_flags,
 		present_kinds                    = p.present_kinds,
 		next_node_id                     = p.next_node_id,
@@ -83,6 +83,11 @@ _finish_top_level_statements_cold :: #force_no_inline proc "contextless" (
 ) {
 	context = runtime.default_context()
 
+	if p.oom_hit {
+		clear(&p.state.statement_checkpoints)
+		return
+	}
+
 	first_cp := p.state.statement_checkpoints[0]
 	clear(&p.state.statement_checkpoints)
 
@@ -92,11 +97,15 @@ _finish_top_level_statements_cold :: #force_no_inline proc "contextless" (
 		_rewind_to_statement(p, first_cp, stmts)
 		set_await_context(p, true)
 		p.state.has_module_syntax = true
-		p.module_builder.record.has_module_syntax = true
+		if !p.opts.skip_module_record {
+			p.module_builder.record.has_module_syntax = true
+		}
 		_parse_remaining_top_level_statements(p, stmts)
 		// Preserve Module goal even if reparsing absorbed an `export` into a RegExp (e.g. `await /x; export {}; y/u`).
 		p.state.has_module_syntax = true
-		p.module_builder.record.has_module_syntax = true
+		if !p.opts.skip_module_record {
+			p.module_builder.record.has_module_syntax = true
+		}
 		return
 	}
 
@@ -193,7 +202,9 @@ _retry_as_module :: proc(
 	if p.state.has_module_syntax ||
 		(!_has_errors_since(p, first_cp) && !_has_any_deferred_module_errors(p)) {
 		p.state.has_module_syntax = true
-		p.module_builder.record.has_module_syntax = true
+		if !p.opts.skip_module_record {
+			p.module_builder.record.has_module_syntax = true
+		}
 		return
 	}
 
@@ -224,18 +235,20 @@ _rewind_to_statement :: proc(
 	p.state.reported_ambient_statement = cp.reported_ambient_statement
 
 	// `cp` was captured before any module syntax existed, so module declaration tables were empty.
-	b := &p.module_builder
-	b.record.has_module_syntax = false
-	b.record.has_ts_export_assignment = false
-	b.has_module_req_export = false
-	clear(&b.record.requested_modules)
-	clear(&b.record.import_entries)
-	clear(&b.record.exported_bindings)
-	clear(&b.export_entries)
-	clear(&b.skipped_exported_bindings)
-	clear(&b.skipped_default_exports)
-	if len(b.record.ts_import_equals) > cp.ts_import_equals_len {
-		resize(&b.record.ts_import_equals, cp.ts_import_equals_len)
+	if !p.opts.skip_module_record {
+		b := &p.module_builder
+		b.record.has_module_syntax = false
+		b.record.has_ts_export_assignment = false
+		b.has_module_req_export = false
+		clear(&b.record.requested_modules)
+		clear(&b.record.import_entries)
+		clear(&b.record.exported_bindings)
+		clear(&b.export_entries)
+		clear(&b.skipped_exported_bindings)
+		clear(&b.skipped_default_exports)
+		if len(b.record.ts_import_equals) > cp.ts_import_equals_len {
+			resize(&b.record.ts_import_equals, cp.ts_import_equals_len)
+		}
 	}
 }
 
@@ -256,7 +269,7 @@ _parse_remaining_top_level_statements :: proc(p: ^Parser, stmts: ^Small_Buf(ast.
 				check_ambient_statement(p, stmt)
 			}
 		}
-		small_buf_push(stmts, stmt, p.a)
+		small_buf_push(stmts, stmt, p)
 
 		if check_no_progress(p, before_start, before_kind, before_diag_len, false, stmts) {
 			break
@@ -417,24 +430,26 @@ _snapshot_first_parse :: proc(
 		)
 	}
 
-	b := &p.module_builder
-	if cp.parser_cp.dynamic_imports_len < len(b.record.dynamic_imports) {
-		snap.dynamic_imports_tail, _ = arena.alloc_slice_clone(
-			p.a,
-			b.record.dynamic_imports[cp.parser_cp.dynamic_imports_len:],
-		)
-	}
-	if cp.parser_cp.import_metas_len < len(b.record.import_metas) {
-		snap.import_metas_tail, _ = arena.alloc_slice_clone(
-			p.a,
-			b.record.import_metas[cp.parser_cp.import_metas_len:],
-		)
-	}
-	if cp.ts_import_equals_len < len(b.record.ts_import_equals) {
-		snap.ts_import_equals_tail, _ = arena.alloc_slice_clone(
-			p.a,
-			b.record.ts_import_equals[cp.ts_import_equals_len:],
-		)
+	if !p.opts.skip_module_record {
+		b := &p.module_builder
+		if cp.parser_cp.dynamic_imports_len < len(b.record.dynamic_imports) {
+			snap.dynamic_imports_tail, _ = arena.alloc_slice_clone(
+				p.a,
+				b.record.dynamic_imports[cp.parser_cp.dynamic_imports_len:],
+			)
+		}
+		if cp.parser_cp.import_metas_len < len(b.record.import_metas) {
+			snap.import_metas_tail, _ = arena.alloc_slice_clone(
+				p.a,
+				b.record.import_metas[cp.parser_cp.import_metas_len:],
+			)
+		}
+		if cp.ts_import_equals_len < len(b.record.ts_import_equals) {
+			snap.ts_import_equals_tail, _ = arena.alloc_slice_clone(
+				p.a,
+				b.record.ts_import_equals[cp.ts_import_equals_len:],
+			)
+		}
 	}
 
 	return snap
@@ -450,7 +465,7 @@ _restore_first_parse :: proc(
 	_rewind_to_statement(p, cp, stmts)
 	set_await_context(p, false)
 
-	small_buf_append_slice(stmts, snap.stmts_tail, p.a)
+	small_buf_append_slice(stmts, snap.stmts_tail, p)
 
 	if p.bag != nil && len(snap.diag_tail) > 0 {
 		for d in snap.diag_tail {
@@ -515,15 +530,17 @@ _restore_first_parse :: proc(
 		_, _ = append(&p.state.parenthesized_targets, ..snap.parenthesized_targets_tail)
 	}
 
-	b := &p.module_builder
-	if len(snap.dynamic_imports_tail) > 0 {
-		_, _ = append(&b.record.dynamic_imports, ..snap.dynamic_imports_tail)
-	}
-	if len(snap.import_metas_tail) > 0 {
-		_, _ = append(&b.record.import_metas, ..snap.import_metas_tail)
-	}
-	if len(snap.ts_import_equals_tail) > 0 {
-		_, _ = append(&b.record.ts_import_equals, ..snap.ts_import_equals_tail)
+	if !p.opts.skip_module_record {
+		b := &p.module_builder
+		if len(snap.dynamic_imports_tail) > 0 {
+			_, _ = append(&b.record.dynamic_imports, ..snap.dynamic_imports_tail)
+		}
+		if len(snap.import_metas_tail) > 0 {
+			_, _ = append(&b.record.import_metas, ..snap.import_metas_tail)
+		}
+		if len(snap.ts_import_equals_tail) > 0 {
+			_, _ = append(&b.record.ts_import_equals, ..snap.ts_import_equals_tail)
+		}
 	}
 
 	p.fatal_error_set = snap.fatal_error_set

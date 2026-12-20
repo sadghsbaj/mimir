@@ -606,12 +606,7 @@ _alloc_slow :: #force_no_inline proc "contextless" (
 		return nil, .Out_Of_Memory
 	}
 
-	// 3. Growing_VM: finalize current block and allocate a chained block.
-	if prev := a.curr_block; prev != nil {
-		prev.used = uint(a.cur - uintptr(prev.base))
-		a.prev_blocks_used += prev.used
-	}
-
+	// 3. Growing_VM: allocate and prepare a chained block before mutating arena state.
 	min_block := a.min_block_size if a.min_block_size > 0 else DEFAULT_GROWING_MIN_BLOCK
 	def_commit := a.default_commit_size
 	if def_commit == 0 {
@@ -621,17 +616,26 @@ _alloc_slow :: #force_no_inline proc "contextless" (
 	needed_reserve := max(needed_commit, min_block)
 
 	new_block := _block_alloc(needed_commit, needed_reserve, eff_align, a.advise_huge_pages) or_return
-	new_block.prev = a.curr_block
-	a.curr_block = new_block
 
 	pad := (eff_align - (uint(uintptr(new_block.base)) & (eff_align - 1))) & (eff_align - 1)
 	new_used, ov := intrinsics.overflow_add(pad, bumped_size)
 	if ov {
+		virtual.release(new_block, new_block.raw_size)
 		return nil, .Out_Of_Memory
 	}
 	if new_used > new_block.committed {
-		_commit_block_to(new_block, new_used, def_commit, a.advise_huge_pages) or_return
+		if commit_err := _commit_block_to(new_block, new_used, def_commit, a.advise_huge_pages); commit_err != nil {
+			virtual.release(new_block, new_block.raw_size)
+			return nil, commit_err
+		}
 	}
+
+	if prev := a.curr_block; prev != nil {
+		prev.used = uint(a.cur - uintptr(prev.base))
+		a.prev_blocks_used += prev.used
+	}
+	new_block.prev = a.curr_block
+	a.curr_block = new_block
 	a.cur = uintptr(new_block.base) + uintptr(new_used)
 	a.end = uintptr(new_block.base) + uintptr(new_block.committed)
 	return &new_block.base[pad], nil

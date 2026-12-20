@@ -1530,3 +1530,139 @@ test_inline_newline_and_multi_space_fast_paths :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, len(bag.items), 0)
 }
+
+@(test)
+test_eof_boundary_padded16_and_advance_into :: proc(t: ^testing.T) {
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	// 1. Direct exact-sized heap buffers (remaining = 0..18) for match_keyword_ptr_padded16 (must have >= 16B padded)
+	// and exact-sized unpadded Source_File buffers (len = 0..18) for advance_token_into,
+	// advance_ident_name_token_into, advance_jsx_child_into, and advance_jsx_attribute_value_into
+	// so ASan immediately flags any 16-byte SIMD over-read near EOF.
+	kw_samples := [?]struct {
+		text: string,
+		want: Token_Kind,
+	}{
+		{"a", .Ident},
+		{"in", .In},
+		{"as", .As},
+		{"for", .For},
+		{"let", .Let},
+		{"var", .Var},
+		{"this", .This},
+		{"from", .From},
+		{"async", .Async},
+		{"const", .Const},
+		{"return", .Return},
+		{"typeof", .Typeof},
+		{"default", .Default},
+		{"function", .Function},
+		{"interface", .Interface},
+		{"implements", .Implements},
+		{"constructor", .Constructor},
+		{"notAKeyword1234567", .Ident},
+	}
+
+	// Verify match_keyword_ptr_padded16 on exact 16-byte padded slices (zero OOB reads under ASan).
+	for sample in kw_samples {
+		if len(sample.text) <= 16 {
+			padded := make([]u8, 16, context.allocator)
+			copy(padded, sample.text)
+			got := match_keyword_ptr_padded16(raw_data(padded), u32(len(sample.text)))
+			testing.expectf(t, got == sample.want, "padded16(%q): got %v, want %v", sample.text, got, sample.want)
+			delete(padded, context.allocator)
+		}
+	}
+
+	// Sweep remaining byte lengths 0..18 across all 4 `advance_*_into` entrypoints on exact-sized heap slices.
+	eof_inputs := [?]string{
+		"",
+		"a",
+		"in",
+		"for",
+		"this",
+		"const",
+		"return",
+		"default",
+		"function",
+		"interface",
+		"implements",
+		"constructor",
+		"\nconst",
+		"\n   return",
+		"   foo",
+		"   \n   bar",
+		"a + b == c && d",
+		"0123456789abcdef",
+		"0123456789abcdefg",
+		"0123456789abcdefgh",
+	}
+
+	for raw in eof_inputs {
+		// Copy into exact-sized heap allocation so ASan places a redzone right at byte `len(raw)`.
+		buf := make([]u8, len(raw), context.allocator)
+		copy(buf, raw)
+		exact := string(buf)
+
+		sf := _make_sf(t, exact, source.descriptor_tsx(.Module))
+		l: Lexer
+		testing.expect_value(t, init(&l, &sf, &bag, {}, context.allocator), .None)
+		cur := Token_Cursor{tok = first_token(&l)}
+		for steps := 0; cur.tok.kind != .Eof && steps < 64; steps += 1 {
+			advance_token_into(&l, &cur)
+		}
+		testing.expect_value(t, cur.tok.kind, Token_Kind.Eof)
+		destroy(&l)
+
+		// Also exercise advance_ident_name_token_into right up to EOF.
+		l2: Lexer
+		testing.expect_value(t, init(&l2, &sf, &bag, {}, context.allocator), .None)
+		cur2 := Token_Cursor{tok = first_token(&l2)}
+		for steps := 0; cur2.tok.kind != .Eof && steps < 64; steps += 1 {
+			advance_ident_name_token_into(&l2, &cur2)
+		}
+		testing.expect_value(t, cur2.tok.kind, Token_Kind.Eof)
+		destroy(&l2)
+
+		delete(buf, context.allocator)
+	}
+
+	// Exercise JSX child & attribute value `advance_*_into` across exact lengths 0..18.
+	jsx_eof_inputs := [?]string{
+		"",
+		" ",
+		"\n",
+		"hi",
+		"   \n  ",
+		"hello world",
+		"0123456789abcdef",
+		"0123456789abcdefg",
+		"0123456789abcdefgh",
+		`"x"`,
+		`'hello'`,
+		`"0123456789abcdef"`,
+		`{a}`,
+	}
+	for raw in jsx_eof_inputs {
+		buf := make([]u8, len(raw), context.allocator)
+		copy(buf, raw)
+		exact := string(buf)
+		sf := _make_sf(t, exact, source.descriptor_tsx(.Module))
+
+		lj: Lexer
+		testing.expect_value(t, init(&lj, &sf, &bag, {}, context.allocator), .None)
+		cur_j: Token_Cursor
+		advance_jsx_child_into(&lj, &cur_j)
+		destroy(&lj)
+
+		la: Lexer
+		testing.expect_value(t, init(&la, &sf, &bag, {}, context.allocator), .None)
+		cur_a: Token_Cursor
+		advance_jsx_attribute_value_into(&la, &cur_a)
+		destroy(&la)
+
+		delete(buf, context.allocator)
+	}
+}

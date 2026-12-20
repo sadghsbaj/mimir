@@ -83,16 +83,38 @@ analyze :: proc(
 		fallback = alloc,
 	}
 	b: Semantic_Builder
-	_builder_init(&b, prog, bag, opts, alloc, _stack_scratch_allocator(&scratch_state))
+	if !_builder_init(&b, prog, bag, opts, alloc, _stack_scratch_allocator(&scratch_state)) {
+		_builder_cleanup_scratch(&b)
+		if bag != nil {
+			diag.bag_push(bag, diag.Diagnostic{
+				span      = prog.span,
+				source_id = prog.source_id,
+				code      = diag.DIAG_X_ENGINE_OOM,
+				severity  = .Error,
+				flags     = {.Fatal},
+				tag       = "engine_oom",
+			})
+		}
+		return Semantic_Result{
+			semantic   = b.sem,
+			has_errors = true,
+		}
+	}
 	defer _builder_cleanup_scratch(&b)
 
 	_visit_program(&b, prog)
+
+	if b.build_cfg && (b.sem.cfg_graph.oom || b.cfg_builder.oom) {
+		b.had_errors = true
+	}
 
 	// Finalize unused labels slice in arena.
 	if len(b.labels.unused_label_nodes) > 0 {
 		unused, err := arena.alloc_slice_clone(a, b.labels.unused_label_nodes[:])
 		if err == nil {
 			b.sem.unused_label_nodes = unused
+		} else {
+			b.had_errors = true
 		}
 	}
 

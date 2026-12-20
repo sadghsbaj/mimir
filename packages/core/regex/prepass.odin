@@ -24,13 +24,14 @@ Named_Group_Entry :: struct {
 
 // Pre-pass scan metadata collected before recursive-descent parsing.
 Prepass_State :: struct {
-	unicode_mode:          bool,
-	unicode_sets_mode:     bool,
-	named_capture_groups:  bool,
-	num_capturing_groups:  u32,
-	inline_groups:         [dynamic; PREPASS_INLINE_GROUPS]Named_Group_Entry,
-	heap_groups:           [dynamic]Named_Group_Entry,
-	groups_spilled:        bool,
+	unicode_mode:         bool,
+	unicode_sets_mode:    bool,
+	named_capture_groups: bool,
+	num_capturing_groups: u32,
+	inline_groups:        [dynamic; PREPASS_INLINE_GROUPS]Named_Group_Entry,
+	heap_groups:          [dynamic]Named_Group_Entry,
+	group_index:          map[string]int,
+	groups_spilled:       bool,
 }
 
 Unicode_Escape_Kind :: enum u8 {
@@ -49,8 +50,11 @@ prepass_groups_slice :: #force_inline proc "contextless" (s: ^Prepass_State) -> 
 
 @(require_results)
 prepass_has_group_name :: proc "contextless" (s: ^Prepass_State, name: string) -> bool {
-	groups := prepass_groups_slice(s)
-	for g in groups {
+	if s.groups_spilled {
+		_, ok := s.group_index[name]
+		return ok
+	}
+	for g in s.inline_groups {
 		if len(g.name) == len(name) && g.name == name {
 			return true
 		}
@@ -77,6 +81,7 @@ prepass_run :: proc(
 	s.num_capturing_groups = 0
 	clear(&s.inline_groups)
 	s.heap_groups = nil
+	s.group_index = nil
 	s.groups_spilled = false
 
 	// Fast path: provably no capturing groups if no literal `(` code point exists.
@@ -88,6 +93,7 @@ prepass_run :: proc(
 	saved := reader_checkpoint(r)
 	defer reader_rewind(r, saved)
 
+	max_depth := opts.max_depth if opts.max_depth > 0 else DEFAULT_MAX_DEPTH
 	tracker: Alternative_Tracker = ---
 	tracker_init(&tracker)
 
@@ -108,6 +114,10 @@ prepass_run :: proc(
 			// Unicode sets allow nested classes; their `|` string separators are not disjunctions.
 			if unicode_sets_mode || char_class_depth == 0 {
 				char_class_depth += 1
+				if unicode_sets_mode && tracker_depth(&tracker) + char_class_depth > max_depth {
+					_prepass_emit_depth_limit(opts, bag, r.offset, r.offset)
+					return false
+				}
 			}
 		} else if cp == ']' {
 			if char_class_depth > 0 {
@@ -120,7 +130,13 @@ prepass_run :: proc(
 		} else if char_class_depth == 0 && cp == '(' {
 			open_offset := r.offset
 			reader_advance(r)
-			tracker_enter_group(&tracker, a)
+			if tracker_depth(&tracker) >= max_depth {
+				_prepass_emit_depth_limit(opts, bag, open_offset, r.offset)
+				return false
+			}
+			if !tracker_enter_group(&tracker, a) {
+				return false
+			}
 
 			// Non-capturing groups, lookarounds, and ES2025 modifier groups do not capture.
 			if reader_eat2(r, '?', ':') ||
@@ -177,7 +193,10 @@ prepass_run :: proc(
 					}
 
 					entry_span := sp.from_bounds(opts.pattern_base_offset + span_start, opts.pattern_base_offset + span_end)
-					alt_path := tracker_snapshot_path(&tracker, a)
+					alt_path, path_ok := tracker_snapshot_path(&tracker, a)
+					if !path_ok {
+						return false
+					}
 
 					if existing := prepass_find_group_ptr(s, decoded_name); existing != nil {
 						if alternative_paths_can_participate(existing.alt_path, alt_path) {
@@ -209,11 +228,13 @@ prepass_run :: proc(
 						existing.span = entry_span
 						existing.alt_path = alt_path
 					} else {
-						prepass_push_group(s, Named_Group_Entry{
+						if !prepass_push_group(s, Named_Group_Entry{
 							name     = decoded_name,
 							span     = entry_span,
 							alt_path = alt_path,
-						}, a)
+						}, a) {
+							return false
+						}
 					}
 					continue
 				}
@@ -389,7 +410,9 @@ decode_capturing_group_name :: proc(
 		enc, w := utf8.encode_rune(rune(val))
 		expected_utf8_len += w
 		if needs_alloc {
-			append_bytes_inline(&buf, &heap_buf, &spilled, enc[:w], a)
+			if !append_bytes_inline(&buf, &heap_buf, &spilled, enc[:w], a) {
+				return "", false
+			}
 		}
 		idx = next
 	}
@@ -413,32 +436,54 @@ decode_capturing_group_name :: proc(
 }
 
 @(private = "file")
+_prepass_emit_depth_limit :: proc(opts: Parse_Options, bag: ^diag.Diag_Bag, start, end: u32) {
+	if bag == nil {
+		return
+	}
+	diag.bag_push(bag, diag.Diagnostic{
+		span      = sp.from_bounds(opts.pattern_base_offset + start, opts.pattern_base_offset + end),
+		source_id = opts.source_id,
+		code      = diag.DIAG_R_DEPTH_LIMIT,
+		severity  = .Error,
+		tag       = "depth_limit",
+		expected  = "shallower nesting",
+		found     = "excessive nesting",
+		hint      = "Regular expression nesting depth exceeded max_depth",
+	})
+}
+
+@(private = "file", require_results)
 append_bytes_inline :: proc(
 	inline_buf: ^[dynamic; 64]u8,
 	heap_buf: ^[dynamic]u8,
 	spilled: ^bool,
 	data: []u8,
 	a: ^arena.Arena,
-) {
+) -> bool {
 	if !spilled^ {
 		if len(inline_buf^) + len(data) <= cap(inline_buf^) {
 			append(inline_buf, ..data)
-			return
+			return true
 		}
-		heap_buf^ = make([dynamic]u8, 0, max(128, len(inline_buf^) + len(data)), arena.allocator(a))
-		append(heap_buf, ..inline_buf[:])
+		hb, make_err := make([dynamic]u8, 0, max(128, len(inline_buf^) + len(data)), arena.allocator(a))
+		if make_err != nil {
+			return false
+		}
+		if _, copy_err := append(&hb, ..inline_buf[:]); copy_err != nil {
+			return false
+		}
+		heap_buf^ = hb
 		spilled^ = true
 	}
-	append(heap_buf, ..data)
+	_, err := append(heap_buf, ..data)
+	return err == nil
 }
 
 @(private = "file", require_results)
 prepass_find_group_ptr :: proc "contextless" (s: ^Prepass_State, name: string) -> ^Named_Group_Entry {
 	if s.groups_spilled {
-		for &g in s.heap_groups {
-			if len(g.name) == len(name) && g.name == name {
-				return &g
-			}
+		if idx, ok := s.group_index[name]; ok && idx >= 0 && idx < len(s.heap_groups) {
+			return &s.heap_groups[idx]
 		}
 		return nil
 	}
@@ -450,25 +495,55 @@ prepass_find_group_ptr :: proc "contextless" (s: ^Prepass_State, name: string) -
 	return nil
 }
 
-@(private = "file")
-prepass_push_group :: proc(s: ^Prepass_State, entry: Named_Group_Entry, a: ^arena.Arena) {
+@(private = "file", require_results)
+prepass_push_group :: proc(s: ^Prepass_State, entry: Named_Group_Entry, a: ^arena.Arena) -> bool {
 	if !s.groups_spilled {
 		if len(s.inline_groups) < PREPASS_INLINE_GROUPS {
 			append(&s.inline_groups, entry)
-			return
+			return true
 		}
-		s.heap_groups = make([dynamic]Named_Group_Entry, 0, PREPASS_INLINE_GROUPS * 2, arena.allocator(a))
-		append(&s.heap_groups, ..s.inline_groups[:])
+		alloc := arena.allocator(a)
+		hb, make_err := make([dynamic]Named_Group_Entry, 0, PREPASS_INLINE_GROUPS * 2, alloc)
+		if make_err != nil {
+			return false
+		}
+		if _, copy_err := append(&hb, ..s.inline_groups[:]); copy_err != nil {
+			return false
+		}
+		idx_map, map_err := make(map[string]int, PREPASS_INLINE_GROUPS * 2, alloc)
+		if map_err != nil {
+			return false
+		}
+		for g, i in hb {
+			if _, put_err := map_insert(&idx_map, g.name, i); put_err != nil {
+				return false
+			}
+		}
+		s.heap_groups = hb
+		s.group_index = idx_map
 		s.groups_spilled = true
 	}
-	append(&s.heap_groups, entry)
+	idx := len(s.heap_groups)
+	if _, app_err := append(&s.heap_groups, entry); app_err != nil {
+		return false
+	}
+	if _, put_err := map_insert(&s.group_index, entry.name, idx); put_err != nil {
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+Tracker_Frame :: struct {
+	pos:             Alternative_Pos,
+	cached_snapshot: []Alternative_Pos,
 }
 
 @(private = "file")
 Alternative_Tracker :: struct {
 	next_disjunction_id: u32,
-	inline_stack:        [dynamic; PREPASS_INLINE_DEPTH]Alternative_Pos,
-	heap_stack:          [dynamic]Alternative_Pos,
+	inline_stack:        [dynamic; PREPASS_INLINE_DEPTH]Tracker_Frame,
+	heap_stack:          [dynamic]Tracker_Frame,
 	spilled:             bool,
 }
 
@@ -478,23 +553,38 @@ tracker_init :: proc "contextless" (t: ^Alternative_Tracker) {
 	clear(&t.inline_stack)
 	t.heap_stack = nil
 	t.spilled = false
-	append(&t.inline_stack, Alternative_Pos{disjunction_id = 0, alternative_idx = 0})
+	append(&t.inline_stack, Tracker_Frame{pos = Alternative_Pos{disjunction_id = 0, alternative_idx = 0}})
 }
 
-@(private = "file")
-tracker_enter_group :: proc(t: ^Alternative_Tracker, a: ^arena.Arena) {
-	pos := Alternative_Pos{disjunction_id = t.next_disjunction_id, alternative_idx = 0}
+@(private = "file", require_results)
+tracker_depth :: #force_inline proc "contextless" (t: ^Alternative_Tracker) -> u32 {
+	if t.spilled {
+		return u32(len(t.heap_stack))
+	}
+	return u32(len(t.inline_stack))
+}
+
+@(private = "file", require_results)
+tracker_enter_group :: proc(t: ^Alternative_Tracker, a: ^arena.Arena) -> bool {
+	frame := Tracker_Frame{pos = Alternative_Pos{disjunction_id = t.next_disjunction_id, alternative_idx = 0}}
 	t.next_disjunction_id += 1
 	if !t.spilled {
 		if len(t.inline_stack) < PREPASS_INLINE_DEPTH {
-			append(&t.inline_stack, pos)
-			return
+			append(&t.inline_stack, frame)
+			return true
 		}
-		t.heap_stack = make([dynamic]Alternative_Pos, 0, PREPASS_INLINE_DEPTH * 2, arena.allocator(a))
-		append(&t.heap_stack, ..t.inline_stack[:])
+		hs, make_err := make([dynamic]Tracker_Frame, 0, PREPASS_INLINE_DEPTH * 2, arena.allocator(a))
+		if make_err != nil {
+			return false
+		}
+		if _, copy_err := append(&hs, ..t.inline_stack[:]); copy_err != nil {
+			return false
+		}
+		t.heap_stack = hs
 		t.spilled = true
 	}
-	append(&t.heap_stack, pos)
+	_, err := append(&t.heap_stack, frame)
+	return err == nil
 }
 
 @(private = "file")
@@ -514,28 +604,40 @@ tracker_exit_group :: proc "contextless" (t: ^Alternative_Tracker) {
 tracker_mark_alternative :: proc "contextless" (t: ^Alternative_Tracker) {
 	if t.spilled {
 		if len(t.heap_stack) > 0 {
-			t.heap_stack[len(t.heap_stack) - 1].alternative_idx += 1
+			top := &t.heap_stack[len(t.heap_stack) - 1]
+			top.pos.alternative_idx += 1
+			top.cached_snapshot = nil
 		}
 		return
 	}
 	if len(t.inline_stack) > 0 {
-		t.inline_stack[len(t.inline_stack) - 1].alternative_idx += 1
+		top := &t.inline_stack[len(t.inline_stack) - 1]
+		top.pos.alternative_idx += 1
+		top.cached_snapshot = nil
 	}
 }
 
 @(private = "file", require_results)
-tracker_snapshot_path :: proc(t: ^Alternative_Tracker, a: ^arena.Arena) -> []Alternative_Pos {
+tracker_snapshot_path :: proc(t: ^Alternative_Tracker, a: ^arena.Arena) -> ([]Alternative_Pos, bool) {
 	full := t.heap_stack[:] if t.spilled else t.inline_stack[:]
 	if len(full) <= 1 {
-		return nil
+		return nil, true
 	}
 	// GroupSpecifier sits outside its own group's disjunction; capture enclosing alternatives only.
-	enclosing := full[:len(full) - 1]
-	cloned, err := arena.alloc_slice_clone(a, enclosing)
-	if err != nil {
-		return nil
+	parent := &full[len(full) - 2]
+	if parent.cached_snapshot != nil {
+		return parent.cached_snapshot, true
 	}
-	return cloned
+	enclosing_len := len(full) - 1
+	cloned, err := arena.alloc_slice(a, Alternative_Pos, enclosing_len)
+	if err != nil {
+		return nil, false
+	}
+	for i in 0 ..< enclosing_len {
+		cloned[i] = full[i].pos
+	}
+	parent.cached_snapshot = cloned
+	return cloned, true
 }
 
 @(private = "file", require_results)

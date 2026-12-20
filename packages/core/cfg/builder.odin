@@ -53,6 +53,7 @@ Builder :: struct {
 	error_path:       [dynamic]Error_Harness,
 	finalizers:       [dynamic]Block_Id, // BLOCK_ID_NONE marks a function-boundary sentinel.
 	ast_node_records: [dynamic]syntax.Node_Id,
+	oom:              bool,
 	allocator:        mem.Allocator,
 }
 
@@ -71,25 +72,29 @@ _builder_assert :: #force_inline proc "contextless" (cond: bool, msg: string) {
 	}
 }
 
-@(private = "file", cold)
-_builder_grow_dyn :: #force_no_inline proc "contextless" (arr: ^[dynamic]$T, oom_msg: string) {
+@(private = "file", cold, require_results)
+_builder_grow_dyn :: #force_no_inline proc "contextless" (b: ^Builder, arr: ^[dynamic]$T) -> bool {
 	context = runtime.default_context()
 	new_cap := max(2 * cap(arr^) + 8, 8)
-	err := non_zero_reserve(arr, new_cap)
-	if err != nil {
-		panic(oom_msg)
+	if non_zero_reserve(arr, new_cap) != nil {
+		b.oom = true
+		return false
 	}
+	return true
 }
 
 @(private = "file")
-_builder_push :: #force_inline proc "contextless" (arr: ^[dynamic]$T, val: T, oom_msg: string) {
+_builder_push :: #force_inline proc "contextless" (b: ^Builder, arr: ^[dynamic]$T, val: T) -> bool {
 	raw := (^runtime.Raw_Dynamic_Array)(arr)
 	n := raw.len
 	if intrinsics.unlikely(n >= raw.cap) {
-		_builder_grow_dyn(arr, oom_msg)
+		if !_builder_grow_dyn(b, arr) {
+			return false
+		}
 	}
 	#no_bounds_check (([^]T)(raw.data))[n] = val
 	raw.len = n + 1
+	return true
 }
 
 @(private = "file")
@@ -168,11 +173,21 @@ new_basic_block_normal :: proc "contextless" (
 	flags: Block_Flags = {},
 ) -> Block_Id {
 	_builder_assert(b != nil && b.graph != nil, "cfg.new_basic_block_normal: uninitialized builder")
-	_builder_assert(len(b.error_path) > 0, "cfg.new_basic_block_normal: normal basic blocks require an active error harness")
+	if intrinsics.unlikely(len(b.error_path) == 0) {
+		if b.oom || b.graph.oom {
+			b.current_block = BLOCK_ID_NONE
+			return BLOCK_ID_NONE
+		}
+		_builder_assert(false, "cfg.new_basic_block_normal: normal basic blocks require an active error harness")
+	}
 
 	g := b.graph
 	id := add_block(g, ast_node_id, flags)
 	b.current_block = id
+	if intrinsics.unlikely(block_id_is_none(id)) {
+		b.oom = true
+		return BLOCK_ID_NONE
+	}
 	if intrinsics.unlikely(block_id_is_none(g.entry_block)) {
 		g.entry_block = id
 	}
@@ -209,13 +224,25 @@ attach_error_harness :: proc "contextless" (b: ^Builder, kind: Edge_Kind) -> Blo
 	_builder_assert(edge_kind_is_error(kind), "cfg.attach_error_harness: kind must be Error_Explicit or Error_Implicit")
 
 	id := add_block(b.graph, syntax.NODE_ID_NONE, {.Error_Harness})
-	_builder_push(&b.error_path, Error_Harness{kind = kind, block = id}, "cfg.attach_error_harness: out of memory")
+	if intrinsics.unlikely(block_id_is_none(id)) {
+		b.oom = true
+		return BLOCK_ID_NONE
+	}
+	if !_builder_push(b, &b.error_path, Error_Harness{kind = kind, block = id}) {
+		return BLOCK_ID_NONE
+	}
 	return id
 }
 
 // Pop the top error harness from the stack and verify it matches expect.
 release_error_harness :: proc "contextless" (b: ^Builder, expect: Block_Id) {
 	_builder_assert(b != nil, "cfg.release_error_harness: nil builder")
+	if intrinsics.unlikely(b.oom || (b.graph != nil && b.graph.oom)) {
+		if len(b.error_path) > 0 && b.error_path[len(b.error_path) - 1].block == expect {
+			_ = _builder_pop(&b.error_path)
+		}
+		return
+	}
 	_builder_assert(len(b.error_path) > 0, "cfg.release_error_harness: error harness stack is empty")
 	harness := _builder_pop(&b.error_path)
 	_builder_assert(harness.block == expect, "cfg.release_error_harness: mismatched harness block")
@@ -227,7 +254,13 @@ attach_finalizer :: proc "contextless" (b: ^Builder) -> Block_Id {
 	_builder_assert(b != nil && b.graph != nil, "cfg.attach_finalizer: uninitialized builder")
 
 	id := add_block(b.graph, syntax.NODE_ID_NONE, {.Finalizer})
-	_builder_push(&b.finalizers, id, "cfg.attach_finalizer: out of memory")
+	if intrinsics.unlikely(block_id_is_none(id)) {
+		b.oom = true
+		return BLOCK_ID_NONE
+	}
+	if !_builder_push(b, &b.finalizers, id) {
+		return BLOCK_ID_NONE
+	}
 	return id
 }
 
@@ -237,6 +270,12 @@ release_finalizer :: proc "contextless" (b: ^Builder, expect: Block_Id) {
 	if len(b.finalizers) == 0 {
 		return
 	}
+	if intrinsics.unlikely(b.oom || (b.graph != nil && b.graph.oom)) {
+		if b.finalizers[len(b.finalizers) - 1] == expect {
+			_ = _builder_pop(&b.finalizers)
+		}
+		return
+	}
 	fin := _builder_pop(&b.finalizers)
 	_builder_assert(fin == expect, "cfg.release_finalizer: mismatched finalizer block")
 }
@@ -244,12 +283,18 @@ release_finalizer :: proc "contextless" (b: ^Builder, expect: Block_Id) {
 // Push a BLOCK_ID_NONE sentinel isolating nested function finalizers from enclosing try/finally blocks.
 push_finalization_stack :: proc "contextless" (b: ^Builder) {
 	_builder_assert(b != nil, "cfg.push_finalization_stack: nil builder")
-	_builder_push(&b.finalizers, BLOCK_ID_NONE, "cfg.push_finalization_stack: out of memory")
+	_ = _builder_push(b, &b.finalizers, BLOCK_ID_NONE)
 }
 
 // Pop the function-boundary sentinel pushed by push_finalization_stack.
 pop_finalization_stack :: proc "contextless" (b: ^Builder) {
 	_builder_assert(b != nil, "cfg.pop_finalization_stack: nil builder")
+	if intrinsics.unlikely(b.oom || (b.graph != nil && b.graph.oom)) {
+		if len(b.finalizers) > 0 && block_id_is_none(b.finalizers[len(b.finalizers) - 1]) {
+			_ = _builder_pop(&b.finalizers)
+		}
+		return
+	}
 	_builder_assert(len(b.finalizers) > 0, "cfg.pop_finalization_stack: finalizer stack is empty")
 	fin := _builder_pop(&b.finalizers)
 	_builder_assert(block_id_is_none(fin), "cfg.pop_finalization_stack: expected function-boundary sentinel")
@@ -258,7 +303,7 @@ pop_finalization_stack :: proc "contextless" (b: ^Builder) {
 // Begin recording the first entered AST node ID for a condition or sub-expression.
 record_ast_nodes :: #force_inline proc "contextless" (b: ^Builder) {
 	_builder_assert(b != nil, "cfg.record_ast_nodes: nil builder")
-	_builder_push(&b.ast_node_records, syntax.NODE_ID_NONE, "cfg.record_ast_nodes: out of memory")
+	_ = _builder_push(b, &b.ast_node_records, syntax.NODE_ID_NONE)
 }
 
 // Record node_id into the active recording slot if it has not yet been populated.
@@ -276,7 +321,12 @@ record_ast_node :: #force_inline proc "contextless" (b: ^Builder, node_id: synta
 @(require_results)
 retrieve_recorded_ast_node :: #force_inline proc "contextless" (b: ^Builder) -> syntax.Node_Id {
 	_builder_assert(b != nil, "cfg.retrieve_recorded_ast_node: nil builder")
-	_builder_assert(len(b.ast_node_records) > 0, "cfg.retrieve_recorded_ast_node: no active recording slot")
+	if intrinsics.unlikely(len(b.ast_node_records) == 0) {
+		if b.oom || (b.graph != nil && b.graph.oom) {
+			return syntax.NODE_ID_NONE
+		}
+		_builder_assert(false, "cfg.retrieve_recorded_ast_node: no active recording slot")
+	}
 	return _builder_pop(&b.ast_node_records)
 }
 
@@ -366,6 +416,9 @@ append_unreachable :: proc "contextless" (b: ^Builder) {
 	_builder_assert(b != nil && b.graph != nil, "cfg.append_unreachable: uninitialized builder")
 	prev := b.current_block
 	next := new_basic_block_normal(b)
+	if intrinsics.unlikely(block_id_is_none(next)) {
+		return
+	}
 	_ = add_instruction(b.graph, next, .Unreachable, syntax.NODE_ID_NONE)
 	block_mark_unreachable(b.graph, next)
 	_ = add_edge(b.graph, prev, next, .Unreachable)
@@ -379,7 +432,8 @@ ctx_new :: proc "contextless" (
 	has_label: bool = false,
 ) {
 	_builder_assert(b != nil, "cfg.ctx_new: nil builder")
-	_builder_push(
+	_ = _builder_push(
+		b,
 		&b.ctx_stack,
 		Ctx{
 			label        = label,
@@ -390,7 +444,6 @@ ctx_new :: proc "contextless" (
 			flags        = flags,
 			has_label    = has_label,
 		},
-		"cfg.ctx_new: out of memory",
 	)
 }
 
@@ -402,6 +455,9 @@ ctx_set_break_jmp :: proc "contextless" (
 	has_label: bool = false,
 ) {
 	_builder_assert(b != nil, "cfg.ctx_set_break_jmp: nil builder")
+	if intrinsics.unlikely(b.oom || (b.graph != nil && b.graph.oom)) {
+		return
+	}
 	if idx, ok := find_ctx(b, .Break, label, has_label); ok {
 		#no_bounds_check {
 			_builder_assert(block_id_is_none(b.ctx_stack[idx].break_jmp), "cfg.ctx_set_break_jmp: break target already set")
@@ -418,6 +474,9 @@ ctx_set_continue_jmp :: proc "contextless" (
 	has_label: bool = false,
 ) {
 	_builder_assert(b != nil, "cfg.ctx_set_continue_jmp: nil builder")
+	if intrinsics.unlikely(b.oom || (b.graph != nil && b.graph.oom)) {
+		return
+	}
 	if idx, ok := find_ctx(b, .Continue, label, has_label); ok {
 		#no_bounds_check {
 			_builder_assert(block_id_is_none(b.ctx_stack[idx].continue_jmp), "cfg.ctx_set_continue_jmp: continue target already set")
@@ -439,6 +498,13 @@ ctx_resolve :: proc "contextless" (b: ^Builder) {
 // Pop the top context frame, assert its flags are a subset of expect, and emit its Jump edges.
 ctx_resolve_expect :: proc "contextless" (b: ^Builder, expect: Ctx_Flags) {
 	_builder_assert(b != nil, "cfg.ctx_resolve_expect: nil builder")
+	if intrinsics.unlikely(b.oom || (b.graph != nil && b.graph.oom)) {
+		if len(b.ctx_stack) > 0 {
+			ctx := _builder_pop(&b.ctx_stack)
+			resolve_ctx(b, ctx)
+		}
+		return
+	}
 	_builder_assert(len(b.ctx_stack) > 0, "cfg.ctx_resolve_expect: empty ctx stack")
 	ctx := _builder_pop(&b.ctx_stack)
 	_builder_assert((ctx.flags - expect) == {}, "cfg.ctx_resolve_expect: unexpected ctx flags")
@@ -469,15 +535,17 @@ ctx_resolve_with_upper_label :: proc "contextless" (b: ^Builder) {
 @(private = "file")
 ctx_push_entry :: proc "contextless" (b: ^Builder, ctx_idx: int, kind: Ctx_Flag, block: Block_Id) {
 	node_idx := u32(len(b.ctx_entries))
-	_builder_push(
+	if !_builder_push(
+		b,
 		&b.ctx_entries,
 		Ctx_Entry_Node{
 			block = block,
 			next  = CTX_ENTRY_NONE,
 			kind  = kind,
 		},
-		"cfg.ctx_push_entry: out of memory",
-	)
+	) {
+		return
+	}
 
 	#no_bounds_check {
 		ctx := &b.ctx_stack[ctx_idx]

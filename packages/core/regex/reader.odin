@@ -38,6 +38,7 @@ Reader :: struct {
 	index:       int,
 	offset:      u32,
 	spilled:     bool,
+	oom:         bool,
 }
 
 // Surrogate pair utilities (ECMA-262 §11.1.3).
@@ -75,10 +76,11 @@ reader_init_literal :: proc(
 	r.index = 0
 	r.offset = 0
 	r.spilled = false
+	r.oom = false
 
 	pos := 0
 	n := len(source_text)
-	for pos < n {
+	for pos < n && !r.oom {
 		b := source_text[pos]
 		if b < 0x80 {
 			start := u32(pos)
@@ -118,6 +120,7 @@ reader_init_constructor :: proc(
 	r.index = 0
 	r.offset = 1 // skip opening quote/backtick
 	r.spilled = false
+	r.oom = false
 
 	if len(source_text) < 2 {
 		return false
@@ -133,7 +136,7 @@ reader_init_constructor :: proc(
 		return false
 	}
 
-	if !ok {
+	if !ok || r.oom {
 		return false
 	}
 
@@ -282,16 +285,29 @@ reader_remaining_units :: #force_inline proc "contextless" (r: ^Reader) -> []Cod
 
 @(private = "file")
 reader_buf_push :: #force_inline proc(r: ^Reader, item: Code_Point, a: ^arena.Arena) {
+	if r.oom {
+		return
+	}
 	if !r.spilled {
 		if len(r.inline_buf) < READER_INLINE_CAP {
 			append(&r.inline_buf, item)
 			return
 		}
-		r.heap_buf = make([dynamic]Code_Point, 0, READER_INLINE_CAP * 2, arena.allocator(a))
-		append(&r.heap_buf, ..r.inline_buf[:])
+		heap_buf, make_err := make([dynamic]Code_Point, 0, READER_INLINE_CAP * 2, arena.allocator(a))
+		if make_err != nil {
+			r.oom = true
+			return
+		}
+		if _, copy_err := append(&heap_buf, ..r.inline_buf[:]); copy_err != nil {
+			r.oom = true
+			return
+		}
+		r.heap_buf = heap_buf
 		r.spilled = true
 	}
-	append(&r.heap_buf, item)
+	if _, err := append(&r.heap_buf, item); err != nil {
+		r.oom = true
+	}
 }
 
 @(private = "file", require_results)
@@ -534,7 +550,7 @@ decode_string_literal :: proc(
 ) -> bool {
 	c := Raw_Cursor{text = source_text, pos = 1}
 
-	for {
+	for !r.oom {
 		if consume_js_line_continuation(&c) {
 			continue
 		}
@@ -642,6 +658,7 @@ decode_string_literal :: proc(
 
 		return false
 	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -653,7 +670,7 @@ decode_template_literal :: proc(
 ) -> bool {
 	c := Raw_Cursor{text = source_text, pos = 1}
 
-	for {
+	for !r.oom {
 		if consume_js_line_continuation(&c) {
 			continue
 		}
@@ -747,4 +764,5 @@ decode_template_literal :: proc(
 		// Any other escape (e.g. `\1`..`\9`) has no cooked value in untagged templates.
 		return false
 	}
+	return false
 }

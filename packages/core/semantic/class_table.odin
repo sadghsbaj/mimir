@@ -32,8 +32,10 @@ Class_Entry :: struct {
 	decl_node_id:    syntax.Node_Id,
 	elem_start:      u32,
 	elem_len:        u32,
+	elem_cap:        u32,
 	priv_ref_start:  u32,
 	priv_ref_len:    u32,
+	priv_ref_cap:    u32,
 	is_abstract:     bool,
 	has_super_class: bool,
 }
@@ -107,7 +109,7 @@ class_table_enter_class :: proc(
 ) -> syntax.Class_Id {
 	parent := class_table_current_class(tbl)
 	id := syntax.Class_Id(len(tbl.classes))
-	append(
+	if _, err := append(
 		&tbl.classes,
 		Class_Entry{
 			parent_class    = parent,
@@ -115,8 +117,13 @@ class_table_enter_class :: proc(
 			is_abstract     = is_abstract,
 			has_super_class = has_super_class,
 		},
-	)
-	append(&tbl.class_stack, id)
+	); err != nil {
+		return syntax.CLASS_ID_NONE
+	}
+	if _, err := append(&tbl.class_stack, id); err != nil {
+		_ = pop(&tbl.classes)
+		return syntax.CLASS_ID_NONE
+	}
 	return id
 }
 
@@ -136,8 +143,8 @@ class_table_current_class :: #force_inline proc "contextless" (tbl: ^Class_Table
 	return tbl.class_stack[len(tbl.class_stack) - 1]
 }
 
-// Append an element record to `class_id`, maintaining a contiguous per-class slice even
-// when nested classes interleave element additions. Returns the class-local `Class_Element_Id`.
+// Append an element record to `class_id` in O(1) amortized time, maintaining a contiguous
+// per-class slice even when nested classes interleave element additions.
 @(require_results)
 class_table_add_element :: proc(
 	tbl: ^Class_Table,
@@ -151,40 +158,52 @@ class_table_add_element :: proc(
 	entry := &tbl.classes[class_id]
 	elem_local_id := syntax.Class_Element_Id(entry.elem_len)
 
+	if entry.elem_len < entry.elem_cap {
+		idx := int(entry.elem_start) + int(entry.elem_len)
+		if idx < len(tbl.elements) {
+			tbl.elements[idx] = rec
+			entry.elem_len += 1
+			return elem_local_id
+		}
+	}
+
 	if entry.elem_len == 0 {
 		entry.elem_start = u32(len(tbl.elements))
 		if _, err := append(&tbl.elements, rec); err != nil {
 			return syntax.CLASS_ELEMENT_ID_NONE
 		}
 		entry.elem_len = 1
+		entry.elem_cap = 1
 		return elem_local_id
 	}
 
-	if entry.elem_start + entry.elem_len == u32(len(tbl.elements)) {
+	if entry.elem_start + entry.elem_cap == u32(len(tbl.elements)) {
 		if _, err := append(&tbl.elements, rec); err != nil {
 			return syntax.CLASS_ELEMENT_ID_NONE
 		}
 		entry.elem_len += 1
+		entry.elem_cap = entry.elem_len
 		return elem_local_id
 	}
 
-	// Interleaved nested class: relocate this class's contiguous slice to the tail so
-	// every class keeps a contiguous range and stable 0-based Class_Element_Id indices.
+	// Interleaved nested class: relocate with geometric 2x capacity so repeated interleaving is O(1) amortized.
 	old_start := int(entry.elem_start)
 	old_len := int(entry.elem_len)
+	new_cap := max(old_len * 2, 8)
 	cur_len := len(tbl.elements)
-	if err := resize(&tbl.elements, cur_len + old_len + 1); err != nil {
+	if err := resize(&tbl.elements, cur_len + new_cap); err != nil {
 		return syntax.CLASS_ELEMENT_ID_NONE
 	}
 	copy(tbl.elements[cur_len:cur_len + old_len], tbl.elements[old_start:old_start + old_len])
 	tbl.elements[cur_len + old_len] = rec
 	entry.elem_start = u32(cur_len)
 	entry.elem_len = u32(old_len + 1)
+	entry.elem_cap = u32(new_cap)
 	return elem_local_id
 }
 
-// Record a `#private` identifier reference owned by `class_id`, keeping each class's
-// private reference slice contiguous across interleaved nested classes.
+// Record a `#private` identifier reference owned by `class_id` in O(1) amortized time,
+// keeping each class's private reference slice contiguous across interleaved nested classes.
 class_table_add_private_ref :: proc(
 	tbl: ^Class_Table,
 	class_id: syntax.Class_Id,
@@ -195,27 +214,39 @@ class_table_add_private_ref :: proc(
 	}
 
 	entry := &tbl.classes[class_id]
+	if entry.priv_ref_len < entry.priv_ref_cap {
+		idx := int(entry.priv_ref_start) + int(entry.priv_ref_len)
+		if idx < len(tbl.private_refs) {
+			tbl.private_refs[idx] = ref
+			entry.priv_ref_len += 1
+			return
+		}
+	}
+
 	if entry.priv_ref_len == 0 {
 		entry.priv_ref_start = u32(len(tbl.private_refs))
 		if _, err := append(&tbl.private_refs, ref); err != nil {
 			return
 		}
 		entry.priv_ref_len = 1
+		entry.priv_ref_cap = 1
 		return
 	}
 
-	if entry.priv_ref_start + entry.priv_ref_len == u32(len(tbl.private_refs)) {
+	if entry.priv_ref_start + entry.priv_ref_cap == u32(len(tbl.private_refs)) {
 		if _, err := append(&tbl.private_refs, ref); err != nil {
 			return
 		}
 		entry.priv_ref_len += 1
+		entry.priv_ref_cap = entry.priv_ref_len
 		return
 	}
 
 	old_start := int(entry.priv_ref_start)
 	old_len := int(entry.priv_ref_len)
+	new_cap := max(old_len * 2, 8)
 	cur_len := len(tbl.private_refs)
-	if err := resize(&tbl.private_refs, cur_len + old_len + 1); err != nil {
+	if err := resize(&tbl.private_refs, cur_len + new_cap); err != nil {
 		return
 	}
 	copy(
@@ -225,6 +256,7 @@ class_table_add_private_ref :: proc(
 	tbl.private_refs[cur_len + old_len] = ref
 	entry.priv_ref_start = u32(cur_len)
 	entry.priv_ref_len = u32(old_len + 1)
+	entry.priv_ref_cap = u32(new_cap)
 }
 
 // Resolve a `#private` identifier starting at `start_class` and walking enclosing

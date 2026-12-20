@@ -1538,3 +1538,100 @@ test_jsx_inlined_spans_traverse_and_offset :: proc(t: ^testing.T) {
 	testing.expect_value(t, rewritten_child.kind, Jsx_Child_Kind.Expression_Container)
 	testing.expect_value(t, rewritten_child.payload.expr.(^Ident_Ref).name, "y2")
 }
+
+@(test)
+test_walk_traverse_and_offset_20k_left_recursive_spine :: proc(t: ^testing.T) {
+	N :: 20_000
+
+	// Build a 20,000-node left-recursive Binary_Expr spine: `((((leaf + r0) + r1) + ...))`.
+	bins := make([]Binary_Expr, N, context.allocator)
+	defer delete(bins, context.allocator)
+	rights := make([]Ident_Ref, N, context.allocator)
+	defer delete(rights, context.allocator)
+
+	leaf := Ident_Ref{span = sp.from_bounds(0, 1), id = syntax.Node_Id(1), name = "a"}
+	cur: Expr = &leaf
+	for i in 0 ..< N {
+		off := u32(2 + i * 2)
+		rights[i] = Ident_Ref{
+			span = sp.from_bounds(off, off + 1),
+			id   = syntax.Node_Id(2 + i * 2),
+			name = "b",
+		}
+		bins[i] = Binary_Expr{
+			span  = sp.from_bounds(0, off + 1),
+			id    = syntax.Node_Id(3 + i * 2),
+			op    = .Addition,
+			left  = cur,
+			right = &rights[i],
+		}
+		cur = &bins[i]
+	}
+
+	stmt := Expr_Stmt{span = bins[N - 1].span, id = syntax.Node_Id(N * 2 + 5), expression = cur}
+	body := [1]Stmt{&stmt}
+	prog := Program{
+		span          = stmt.span,
+		id            = syntax.NODE_ID_ROOT,
+		present_kinds = {.Program, .Expr_Stmt, .Binary_Expr, .Ident_Ref},
+		body          = body[:],
+	}
+
+	// 1. walk_program must visit all 20,000 Binary_Exprs + 20,001 Ident_Refs without stack overflow.
+	Counts :: struct {
+		enter_bin:   int,
+		leave_bin:   int,
+		enter_ident: int,
+		max_depth:   int,
+	}
+	counts: Counts
+	wctx: Walk_Ctx
+	walk_ctx_init(&wctx, context.allocator, &counts)
+	defer walk_ctx_destroy(&wctx)
+
+	v := Visitor{
+		enter_node = proc(c: ^Walk_Ctx, node: Ast_Node) -> Walk_Control {
+			st := (^Counts)(c.user_data)
+			if c.depth > st.max_depth {
+				st.max_depth = c.depth
+			}
+			#partial switch _ in node {
+			case ^Binary_Expr:
+				st.enter_bin += 1
+			case ^Ident_Ref:
+				st.enter_ident += 1
+			}
+			return .Continue
+		},
+		leave_node = proc(c: ^Walk_Ctx, node: Ast_Node) {
+			st := (^Counts)(c.user_data)
+			if _, ok := node.(^Binary_Expr); ok {
+				st.leave_bin += 1
+			}
+		},
+	}
+	walk_program(&prog, &v, &wctx)
+	testing.expect_value(t, counts.enter_bin, N)
+	testing.expect_value(t, counts.leave_bin, N)
+	testing.expect_value(t, counts.enter_ident, N + 1)
+	testing.expect_value(t, counts.max_depth, N + 2)
+
+	// 2. traverse_program must also complete cleanly over the 20k spine.
+	trav_count := 0
+	tctx: Walk_Ctx
+	walk_ctx_init(&tctx, context.allocator, &trav_count)
+	defer walk_ctx_destroy(&tctx)
+	tv := Traverse_Visitor{
+		enter_expr = proc(c: ^Walk_Ctx, slot: ^Expr) -> Walk_Control {
+			_ = slot
+			(^int)(c.user_data)^ += 1
+			return .Continue
+		},
+	}
+	traverse_program(&prog, &tv, &tctx)
+	testing.expect_value(t, trav_count, N * 2 + 1)
+
+	// 3. node_at_offset at byte 0 must descend all 20,000 levels to `leaf` without stack overflow.
+	found, ok := node_at_offset(&prog, 0, .Inclusive_End)
+	testing.expect(t, ok && node_rawptr(found) == rawptr(&leaf), "node_at_offset must reach deepest leaf")
+}

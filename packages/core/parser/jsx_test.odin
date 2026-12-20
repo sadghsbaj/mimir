@@ -550,3 +550,151 @@ test_jsx_depth_limit_and_oom_safety :: proc(t: ^testing.T) {
 	oom_res := parse(&tight, &sf, &oom_bag)
 	testing.expect(t, oom_res.has_errors && oom_res.has_fatal_error, "tight arena must trigger OOM cleanly")
 }
+
+@(test)
+test_jsx_member_expr_depth_limit_and_iterative_eq :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+	defer arena.destroy(&a)
+	bag: diag.Diag_Bag
+
+	// 1. Deep JSX member expression `<A.b.c... />` must enforce p.max_depth cleanly.
+	sb: strings.Builder
+	strings.builder_init(&sb, context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "<A")
+	for _ in 0 ..< 40 {
+		strings.write_string(&sb, ".b")
+	}
+	strings.write_string(&sb, " />")
+	deep_mem_src := strings.to_string(sb)
+
+	res, _ := _jsx_parse_single(
+		t,
+		&a,
+		&bag,
+		deep_mem_src,
+		source.descriptor_tsx(.Module),
+		Parse_Options{max_recursion_depth = 16},
+	)
+	testing.expect(t, res.has_errors && res.has_fatal_error, "deep JSX member chain must hit depth limit")
+	testing.expect(t, len(bag.items) > 0 && bag.items[0].code == diag.DIAG_P_DEPTH_LIMIT)
+
+	// 2. Iterative `_jsx_member_expr_eq` handles matching and mismatching deep chains without stack growth.
+	sb2: strings.Builder
+	strings.builder_init(&sb2, context.allocator)
+	defer strings.builder_destroy(&sb2)
+	strings.write_string(&sb2, "<Root")
+	for _ in 0 ..< 120 {
+		strings.write_string(&sb2, ".Sub")
+	}
+	strings.write_string(&sb2, ">ok</Root")
+	for _ in 0 ..< 120 {
+		strings.write_string(&sb2, ".Sub")
+	}
+	strings.write_string(&sb2, ">;")
+	arena.reset(&a)
+	res2, _ := _jsx_parse_single(t, &a, &bag, strings.to_string(sb2), source.descriptor_tsx(.Module))
+	testing.expect(t, !res2.has_errors && !res2.has_fatal_error, "matching 120-deep JSX member tag should parse cleanly")
+}
+
+@(test)
+test_jsx_fast_path_edge_cases_and_arena_reset_reuse :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+	defer arena.destroy(&a)
+
+	// Edge cases exercising 0e457d9 closing-tag, attribute, child, and Small_Buf spill fast paths.
+	valid_cases := [?]string{
+		`const x = <div/>;`,
+		`const x = <div />;`,
+		`const x = <div / >;`,
+		`const x = <div></div>;`,
+		`const x = <div> </div >;`,
+		`const x = <Comp>hello</Comp>;`,
+		`const x = <this>ok</this>;`,
+		`const x = <my-el>ok</my-el>;`,
+		`const x = <ns:tag xml:lang="en" />;`,
+		`const x = <div a="1"/>;`,
+		`const x = <div a='1' />;`,
+		`const x = <div a={x}/>;`,
+		`const x = <div disabled/>;`,
+		`const x = <div a="1" b='2' c={3} d e="5" f={6} />;`,
+		`const x = <div>{a}</div>;`,
+		`const x = <div>   
+  </div>;`,
+		`const x = <div>{/* comment */}</div>;`,
+		`const x = <div><a/><b/><c/><d/><e/><f/><g/><h/><i/><j/><k/><l/><m/><n/><o/><p/><q/><r/></div>;`,
+		`const x = <div></ /*c*/ div>;`,
+		`const x = <div></*c*/span>hi</span></div>;`,
+		`const x = <><span>1</span><span>2</span></>;`,
+	}
+	for src, idx in valid_cases {
+		arena.reset(&a)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+		sf, _ := source.from_string(sp.Source_Id(idx + 1), "edge.tsx", src, source.descriptor_tsx(.Module))
+		res := parse(&a, &sf, &bag)
+		testing.expectf(t, !res.has_errors && !res.has_fatal_error, "valid JSX edge case %d (%q) failed", idx, src)
+	}
+
+	// Ensure `==`, `=>`, `//`, `/=` do not falsely trigger fused `=` / `</` fast paths.
+	invalid_cases := [?]string{
+		`const x = <div a==1 />;`,
+		`const x = <div a=>1 />;`,
+		`const x = <div><//comment\n></div>;`,
+		`const x = <div></=1></div>;`,
+	}
+	for src, idx in invalid_cases {
+		arena.reset(&a)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+		sf, _ := source.from_string(sp.Source_Id(idx + 100), "bad.tsx", src, source.descriptor_tsx(.Module))
+		res := parse(&a, &sf, &bag)
+		testing.expectf(t, res.has_errors, "invalid JSX edge case %d (%q) must report error", idx, src)
+	}
+
+	// Dirty arena.reset() reuse test: populate arena with rich JSX, reset without zeroing, then
+	// parse a distinct JSX tree and verify every field has zero stale values.
+	arena.reset(&a)
+	{
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+		first_src := `const a = <Outer<number> ns:k='dirty' b={999} {...spread}>
+  <Child1 x="1" y="2" z="3" w="4" q="5" />
+  dirty text
+  {expr1}
+</Outer>;`
+		sf1, _ := source.from_string(sp.Source_Id(200), "first.tsx", first_src, source.descriptor_tsx(.Module))
+		res1 := parse(&a, &sf1, &bag)
+		testing.expect(t, !res1.has_errors && !res1.has_fatal_error)
+	}
+
+	arena.reset(&a)
+	{
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, arena.allocator(&a))
+		second_src := `const b = <div flag a="clean">{v}</div>;`
+		sf2, _ := source.from_string(sp.Source_Id(201), "second.tsx", second_src, source.descriptor_tsx(.Module))
+		res2 := parse(&a, &sf2, &bag)
+		testing.expect(t, !res2.has_errors && !res2.has_fatal_error)
+		vd := res2.program.body[0].(^ast.Variable_Declaration)
+		el := vd.declarations[0].init.(^ast.Jsx_Element)
+		testing.expect(t, el.has_closing, "expected closing tag after arena.reset()")
+		testing.expect(t, !el.opening_element.self_closing, "expected non-self-closing after arena.reset()")
+		testing.expect(t, el.opening_element.type_arguments == nil, "expected nil type_arguments after arena.reset()")
+		testing.expect_value(t, len(el.opening_element.attributes), 2)
+		a0 := el.opening_element.attributes[0]
+		testing.expect_value(t, a0.kind, ast.Jsx_Attr_Kind.Boolean)
+		testing.expect(t, !a0.is_namespaced && a0.str_flags == {} && a0.value_span == sp.SPAN_NONE && a0.name.ident == "flag")
+		a1 := el.opening_element.attributes[1]
+		testing.expect_value(t, a1.kind, ast.Jsx_Attr_Kind.String)
+		testing.expect(t, !a1.is_namespaced && a1.str_flags == {} && a1.name.ident == "a" && a1.value.str == "clean")
+		testing.expect_value(t, len(el.children), 1)
+		c0 := el.children[0]
+		testing.expect_value(t, c0.kind, ast.Jsx_Child_Kind.Expression_Container)
+		testing.expect(t, !c0.only_trivia)
+		id, ok := c0.payload.expr.(^ast.Ident_Ref)
+		testing.expect(t, ok && id != nil && id.name == "v")
+	}
+}
