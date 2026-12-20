@@ -1,0 +1,761 @@
+#+vet explicit-allocators
+package mimir_cli
+
+import "core:io"
+import "core:mem"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import "mimir:arena"
+import "mimir:diag"
+import "mimir:source"
+import sp "mimir:span"
+import astro_check "mimir_check:astro"
+import checker "mimir_check:checker"
+import program "mimir_check:program"
+import svelte_check "mimir_check:svelte"
+import tsconfig "mimir_check:tsconfig"
+import config "../config"
+import workspace "../workspace"
+
+// Handle `mimir check [paths...] [--config <path>] [--threads <N>] [--json]`.
+@(private = "package", require_results)
+_cmd_check :: proc(
+	args: []string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	explicit_cfg := ""
+	json_mode := false
+	has_threads_override := false
+	threads_override := 0
+	end_of_flags := false
+
+	pos_paths, pp_err := make([dynamic]string, 0, 8, allocator)
+	if pp_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(pos_paths)
+
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if !end_of_flags {
+			if arg == "--" {
+				end_of_flags = true
+				continue
+			}
+			if arg == "-h" || arg == "--help" {
+				_, err := write_command_help(io_ctx.stdout, "check")
+				return .IO_Error if err != .None else .Ok
+			}
+			if arg == "--json" {
+				json_mode = true
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty file path")
+					return .Usage_Or_Config
+				}
+				explicit_cfg = val
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--threads"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--threads' requires an integer in 0..256")
+					return .Usage_Or_Config
+				}
+				parsed_n, parse_ok := strconv.parse_int(val, 10)
+				if !parse_ok || parsed_n < 0 || parsed_n > config.MAX_THREADS {
+					_write_err_line(io_ctx.stderr, "error: invalid '--threads' value '", val, "' (expected integer 0..256)")
+					return .Usage_Or_Config
+				}
+				has_threads_override = true
+				threads_override = parsed_n
+				continue
+			}
+			if len(arg) > 0 && arg[0] == '-' {
+				_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "' for 'check'; run 'mimir help check'")
+				return .Usage_Or_Config
+			}
+		}
+
+		if _, app_err := append(&pos_paths, arg); app_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+	}
+
+	// 1. Discover and strictly validate mimir.toml (fail-fast if missing or invalid).
+	resolved_cfg, cfg_owned, cfg_res_ok := _resolve_path_from_dir(io_ctx.cwd, explicit_cfg, allocator)
+	if !cfg_res_ok {
+		_write_err_line(io_ctx.stderr, "error: failed to resolve config path")
+		return .IO_Error
+	}
+	defer if cfg_owned {
+		delete(resolved_cfg, allocator)
+	}
+
+	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
+	cfg, cfg_status := config.load_config_discover(start_dir, resolved_cfg, allocator)
+	defer config.config_destroy(&cfg)
+
+	switch cfg_status {
+	case .Not_Found:
+		_write_err_line(io_ctx.stderr, "error: mimir.toml not found; run 'mimir init' or pass '--config <path>'")
+		return .Usage_Or_Config
+	case .IO_Error:
+		_write_err_line(io_ctx.stderr, "error: failed to read configuration file")
+		if len(cfg.diags.items) > 0 {
+			_ = diag.format_bag_compact(io_ctx.stderr, &cfg.diags, &cfg.sf)
+		}
+		return .IO_Error
+	case .Too_Large, .Invalid:
+		fmt_err := diag.format_bag_jsonl(io_ctx.stdout, &cfg.diags, &cfg.sf) if json_mode else diag.format_bag_compact(io_ctx.stdout, &cfg.diags, &cfg.sf)
+		if fmt_err != .None {
+			return .IO_Error
+		}
+		return .Diag_Error
+	case .Ok:
+	}
+
+	if !cfg.has_check {
+		_write_err_line(io_ctx.stderr, "error: [check] section not configured in mimir.toml")
+		return .Usage_Or_Config
+	}
+
+	effective_threads := threads_override if has_threads_override else cfg.workspace.threads
+
+	// 2. Resolve TypeScript standard lib directory (explicit check.lib_dir > node_modules/typescript/lib > builtin prelude).
+	lib_dir := ""
+	lib_dir_owned := false
+	defer if lib_dir_owned {
+		delete(lib_dir, allocator)
+	}
+	if len(cfg.check.lib_dir) > 0 {
+		resolved_lib, owned, ok := _resolve_path_from_dir(cfg.project_root, cfg.check.lib_dir, allocator)
+		if !ok {
+			_write_err_line(io_ctx.stderr, "error: failed to resolve check.lib_dir")
+			return .IO_Error
+		}
+		lib_dir = resolved_lib
+		lib_dir_owned = owned
+		if !os.is_directory(lib_dir) {
+			_write_err_line(io_ctx.stderr, "error: check.lib_dir does not exist or is not a directory: '", lib_dir, "'")
+			return .Usage_Or_Config
+		}
+	} else if len(cfg.project_root) > 0 {
+		if nm_lib, join_err := os.join_path({cfg.project_root, "node_modules", "typescript", "lib"}, allocator); join_err == .None {
+			if os.is_directory(nm_lib) {
+				lib_dir = nm_lib
+				lib_dir_owned = true
+			} else {
+				delete(nm_lib, allocator)
+			}
+		}
+	}
+
+	// 3. Wire multi-host preprocessors, extensions, and embedded ambient preludes.
+	svelte_ctx := svelte_check.Svelte_Preprocess_Context{
+		check_svelte_runes = true,
+		check_unused_css   = true,
+		scratch_alloc      = allocator,
+	}
+	astro_ctx := astro_check.Astro_Preprocess_Context{
+		check_astro_directives = true,
+		check_unused_css       = true,
+		scratch_alloc          = allocator,
+	}
+
+	extra_exts_buf: [4]string
+	extra_exts_len := 0
+	ambient_buf: [4]program.Memory_File
+	ambient_len := 0
+	hooks_buf: [4]program.Preprocess_Hook
+	hooks_len := 0
+
+	if cfg.check.svelte {
+		extra_exts_buf[extra_exts_len] = ".svelte"
+		extra_exts_len += 1
+		hooks_buf[hooks_len] = svelte_check.svelte_preprocess_hook(&svelte_ctx)
+		hooks_len += 1
+		ambient_buf[ambient_len] = program.Memory_File{
+			path    = svelte_check.SVELTE5_PRELUDE_PATH,
+			content = svelte_check.SVELTE5_PRELUDE_DTS,
+		}
+		ambient_len += 1
+	}
+	if cfg.check.astro {
+		extra_exts_buf[extra_exts_len] = ".astro"
+		extra_exts_len += 1
+		hooks_buf[hooks_len] = astro_check.astro_preprocess_hook(&astro_ctx)
+		hooks_len += 1
+		ambient_buf[ambient_len] = program.Memory_File{
+			path    = astro_check.ASTRO_PRELUDE_PATH,
+			content = astro_check.ASTRO_PRELUDE_DTS,
+		}
+		ambient_len += 1
+	}
+
+	load_cfg := program.Load_Config{
+		base_dir                     = cfg.project_root,
+		lib_dir                      = lib_dir,
+		use_builtin_prelude          = len(lib_dir) == 0,
+		emit_unresolved_module_diags = true,
+		extra_source_extensions      = extra_exts_buf[:extra_exts_len],
+		extra_ambient_sources        = ambient_buf[:ambient_len],
+		preprocessors                = hooks_buf[:hooks_len],
+	}
+
+	// Normalize project_root once for relative-path override matching and compact display paths.
+	norm_root, norm_root_owned := _normalize_dir_slashes(cfg.project_root, allocator)
+	defer if norm_root_owned {
+		delete(norm_root, allocator)
+	}
+
+	// 4. Load Program via positional paths, tsconfig.json, or workspace walk.
+	prog: ^program.Program
+	defer if prog != nil {
+		program.program_destroy(prog)
+	}
+
+	if len(pos_paths) > 0 {
+		root_files, rf_err := make([dynamic]string, 0, len(pos_paths), allocator)
+		if rf_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		defer {
+			for p in root_files {
+				delete(p, allocator)
+			}
+			delete(root_files)
+		}
+
+		seen, seen_err := make(map[string]struct{}, max(16, len(pos_paths) * 2), allocator)
+		if seen_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		defer delete(seen)
+
+		for raw_arg in pos_paths {
+			resolved, owned, ok := _resolve_path_from_dir(io_ctx.cwd, raw_arg, allocator)
+			if !ok {
+				_write_err_line(io_ctx.stderr, "error: failed to resolve path '", raw_arg, "'")
+				return .IO_Error
+			}
+			defer if owned {
+				delete(resolved, allocator)
+			}
+
+			if !os.exists(resolved) {
+				_write_err_line(io_ctx.stderr, "error: path not found: '", raw_arg, "'")
+				return .Usage_Or_Config
+			}
+
+			if os.is_directory(resolved) {
+				wres, werr := workspace.walk_workspace(workspace.Walk_Options{
+					root_dir          = resolved,
+					ignore            = cfg.workspace.ignore,
+					respect_gitignore = cfg.workspace.respect_gitignore,
+				}, allocator)
+				if werr != .None {
+					_write_err_line(io_ctx.stderr, "error: failed to walk directory '", raw_arg, "'")
+					return .Usage_Or_Config if werr == .Invalid_Glob else .IO_Error
+				}
+				defer workspace.walk_result_destroy(&wres)
+
+				for entry in wres.entries {
+					rel_to_proj := _rel_or_orig_path(norm_root, entry.abs_path)
+					if !_is_checkable_kind(&cfg, rel_to_proj, entry.kind) {
+						continue
+					}
+					if _, dup := seen[entry.abs_path]; dup {
+						continue
+					}
+					cloned, c_err := strings.clone(entry.abs_path, allocator)
+					if c_err != .None {
+						_write_err_line(io_ctx.stderr, "error: out of memory")
+						return .IO_Error
+					}
+					seen[cloned] = {}
+					if _, a_err := append(&root_files, cloned); a_err != .None {
+						delete(cloned, allocator)
+						_write_err_line(io_ctx.stderr, "error: out of memory")
+						return .IO_Error
+					}
+				}
+			} else {
+				abs_p, abs_err := os.get_absolute_path(resolved, allocator)
+				if abs_err != nil {
+					_write_err_line(io_ctx.stderr, "error: failed to resolve absolute path for '", raw_arg, "'")
+					return .IO_Error
+				}
+				if _, dup := seen[abs_p]; dup {
+					delete(abs_p, allocator)
+					continue
+				}
+				seen[abs_p] = {}
+				if _, a_err := append(&root_files, abs_p); a_err != .None {
+					delete(abs_p, allocator)
+					_write_err_line(io_ctx.stderr, "error: out of memory")
+					return .IO_Error
+				}
+			}
+		}
+
+		if len(root_files) == 0 {
+			return _emit_zero_files_ok(io_ctx.stdout, json_mode)
+		}
+
+		// If tsconfig is configured and exists, apply its Compiler_Options (paths, strict, jsx, etc.).
+		ts_arena: arena.Arena
+		ts_arena_inited := false
+		defer if ts_arena_inited {
+			arena.destroy(&ts_arena)
+		}
+
+		loaded_tsconfig_opts := false
+		if len(cfg.check.tsconfig) > 0 {
+			ts_path, ts_owned, ts_ok := _resolve_path_from_dir(cfg.project_root, cfg.check.tsconfig, allocator)
+			defer if ts_owned {
+				delete(ts_path, allocator)
+			}
+			if ts_ok && os.is_file(ts_path) {
+				if arena.init(&ts_arena, arena.Arena_Options{
+					mode         = .Growing_VM,
+					reserve_size = 256 * mem.Kilobyte,
+				}) == nil {
+					ts_arena_inited = true
+					ts_res := tsconfig.load_tsconfig(&ts_arena, ts_path)
+					load_cfg.options = ts_res.config.options
+					if len(ts_res.config.config_dir) > 0 {
+						load_cfg.base_dir = ts_res.config.config_dir
+					}
+					loaded_tsconfig_opts = true
+				}
+			}
+		}
+		if !loaded_tsconfig_opts {
+			load_cfg.options = tsconfig.default_compiler_options()
+			if cfg.check.jsx {
+				load_cfg.options.jsx = .Preserve
+				load_cfg.options.present += {.Jsx}
+			}
+		}
+		load_cfg.options.skip_lib_check = cfg.check.skip_lib_check
+		load_cfg.options.present += {.Skip_Lib_Check}
+
+		prog, _ = program.program_load_files(root_files[:], load_cfg, allocator)
+	} else if len(cfg.check.tsconfig) > 0 {
+		ts_path, ts_owned, ts_ok := _resolve_path_from_dir(cfg.project_root, cfg.check.tsconfig, allocator)
+		if !ts_ok {
+			_write_err_line(io_ctx.stderr, "error: failed to resolve check.tsconfig path")
+			return .IO_Error
+		}
+		defer if ts_owned {
+			delete(ts_path, allocator)
+		}
+
+		if !os.is_file(ts_path) {
+			_write_err_line(io_ctx.stderr, "error: tsconfig not found: '", ts_path, "'")
+			return .Usage_Or_Config
+		}
+
+		// Merge only `skip_lib_check` onto tsconfig's Compiler_Options without clobbering other fields.
+		load_cfg.options.skip_lib_check = cfg.check.skip_lib_check
+		load_cfg.options.present = {.Skip_Lib_Check}
+
+		prog, _ = program.program_load_from_tsconfig(ts_path, load_cfg, allocator)
+	} else {
+		// Workspace-walk mode (`check.tsconfig == ""`).
+		wres, werr := workspace.walk_workspace(workspace.Walk_Options{
+			root_dir          = cfg.project_root,
+			include           = cfg.workspace.include,
+			ignore            = cfg.workspace.ignore,
+			respect_gitignore = cfg.workspace.respect_gitignore,
+		}, allocator)
+		if werr != .None {
+			_write_err_line(io_ctx.stderr, "error: failed to walk workspace root '", cfg.project_root, "'")
+			return .Usage_Or_Config if werr == .Invalid_Glob else .IO_Error
+		}
+		defer workspace.walk_result_destroy(&wres)
+
+		root_files, rf_err := make([dynamic]string, 0, len(wres.entries), allocator)
+		if rf_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		defer delete(root_files)
+
+		for entry in wres.entries {
+			if !_is_checkable_kind(&cfg, entry.rel_path, entry.kind) {
+				continue
+			}
+			if _, a_err := append(&root_files, entry.abs_path); a_err != .None {
+				_write_err_line(io_ctx.stderr, "error: out of memory")
+				return .IO_Error
+			}
+		}
+
+		if len(root_files) == 0 {
+			return _emit_zero_files_ok(io_ctx.stdout, json_mode)
+		}
+
+		load_cfg.options = tsconfig.default_compiler_options()
+		load_cfg.options.skip_lib_check = cfg.check.skip_lib_check
+		load_cfg.options.present += {.Skip_Lib_Check}
+		if cfg.check.jsx {
+			load_cfg.options.jsx = .Preserve
+			load_cfg.options.present += {.Jsx}
+		}
+
+		prog, _ = program.program_load_files(root_files[:], load_cfg, allocator)
+	}
+
+	if prog == nil {
+		_write_err_line(io_ctx.stderr, "error: failed to load program")
+		return .IO_Error
+	}
+
+	// 5. Run parallel typechecker (merges prog.diags + all worker diagnostics into raw_diags).
+	raw_diags: diag.Diag_Bag
+	if diag.bag_init(&raw_diags, diag.Bag_Options{unlimited = true}, allocator) != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer diag.bag_destroy(&raw_diags)
+
+	pool_opts := checker.DEFAULT_CHECK_POOL_OPTIONS
+	pool_opts.worker_count = effective_threads
+	_, stats := checker.check_program_parallel(prog, &raw_diags, pool_opts, allocator)
+
+	// Fast path: zero diagnostics across program load and typecheck.
+	if len(raw_diags.items) == 0 {
+		return _emit_ok_summary(io_ctx.stdout, stats.files_checked, json_mode)
+	}
+
+	// 6. Remap `.svelte` / `.astro` spans, evaluate per-file [[overrides]] (`warnings_as_errors`), and dedup.
+	sid_to_meta, sm_err := make(map[sp.Source_Id]int, max(16, len(prog.files)), allocator)
+	if sm_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(sid_to_meta)
+
+	for meta, idx in prog.files {
+		if meta.sf != nil && meta.sf.id != sp.SOURCE_ID_NONE {
+			sid_to_meta[meta.sf.id] = idx
+		}
+	}
+
+	final_diags: diag.Diag_Bag
+	if diag.bag_init(&final_diags, diag.Bag_Options{unlimited = true}, allocator) != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer diag.bag_destroy(&final_diags)
+	final_diags.owns_cloned_strings = true
+
+	for d in raw_diags.items {
+		cur := d
+		keep := true
+		if cfg.check.svelte {
+			cur, keep = svelte_check.svelte_remap_diag(prog, cur)
+			if !keep {
+				continue
+			}
+		}
+		if cfg.check.astro {
+			cur, keep = astro_check.astro_remap_diag(prog, cur)
+			if !keep {
+				continue
+			}
+		}
+
+		// Evaluate global [check].warnings_as_errors + matching [[overrides]] rules.
+		if cur.severity == .Warning {
+			rel_path := ""
+			if meta_idx, ok := sid_to_meta[cur.source_id]; ok {
+				rel_path = _rel_or_orig_path(norm_root, prog.files[meta_idx].path)
+			}
+			if _effective_warnings_as_errors(&cfg, rel_path) {
+				cur.severity = .Error
+			}
+		}
+
+		prev_len := len(final_diags.items)
+		diag.bag_push(&final_diags, cur)
+		if len(final_diags.items) > prev_len {
+			stored := &final_diags.items[len(final_diags.items) - 1]
+			for &lbl in stored.labels {
+				if lbl_idx, ok := sid_to_meta[lbl.source_id]; ok {
+					lbl_meta := prog.files[lbl_idx]
+					if cfg.check.svelte && lbl_meta.user_data_host == .Svelte {
+						if sfd, sfd_ok := svelte_check.svelte_file_data(prog, lbl_meta.file_id); sfd_ok {
+							if orig_lbl, mapped := svelte_check.span_map_to_original(&sfd.span_map, lbl.span); mapped {
+								lbl.span = orig_lbl
+							}
+						}
+					} else if cfg.check.astro && lbl_meta.user_data_host == .Astro {
+						if afd, afd_ok := astro_check.astro_file_data(prog, lbl_meta.file_id); afd_ok {
+							if orig_lbl, mapped := astro_check.span_map_to_original(&afd.span_map, lbl.span); mapped {
+								lbl.span = orig_lbl
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	diag.bag_sort_and_dedup(&final_diags)
+
+	if len(final_diags.items) == 0 {
+		return _emit_ok_summary(io_ctx.stdout, stats.files_checked, json_mode)
+	}
+
+	// 7. Build borrowed `[]source.Source_File` lookup slice with original host sources for exact file:line:col.
+	sources, src_ok := _build_diag_sources(prog, &final_diags, sid_to_meta, norm_root, cfg.check.svelte, cfg.check.astro, allocator)
+	if !src_ok {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(sources, allocator)
+
+	fmt_err := diag.format_bag_jsonl_multi(io_ctx.stdout, &final_diags, sources) if json_mode else diag.format_bag_compact_multi(io_ctx.stdout, &final_diags, sources)
+	if fmt_err != .None {
+		return .IO_Error
+	}
+
+	return .Diag_Error if final_diags.error_count > 0 else .Ok
+}
+
+// --- Internal Helpers ---
+
+@(private = "file", require_results)
+_emit_zero_files_ok :: proc(w: io.Writer, json_mode: bool) -> Exit_Code {
+	return _emit_ok_summary(w, 0, json_mode)
+}
+
+@(private = "file", require_results)
+_emit_ok_summary :: proc(w: io.Writer, files_checked: int, json_mode: bool) -> Exit_Code {
+	if json_mode {
+		return .Ok
+	}
+	num_buf: [24]u8 = ---
+	num_str := strconv.write_int(num_buf[:], i64(files_checked), 10)
+	if _write_str(w, "ok: checked ") != .None ||
+		_write_str(w, num_str) != .None ||
+		_write_str(w, " files (0 errors, 0 warnings)\n") != .None {
+		return .IO_Error
+	}
+	return .Ok
+}
+
+@(private = "file", require_results)
+_is_checkable_kind :: proc "contextless" (
+	cfg: ^config.Config,
+	rel_path: string,
+	kind: workspace.File_Kind,
+) -> bool {
+	#partial switch kind {
+	case .JS, .MJS, .CJS, .TS, .MTS, .CTS, .D_TS:
+		return true
+	case .JSX, .TSX:
+		eff := _effective_check_flags(cfg, rel_path)
+		return eff.jsx
+	case .Svelte:
+		eff := _effective_check_flags(cfg, rel_path)
+		return eff.svelte
+	case .Astro:
+		eff := _effective_check_flags(cfg, rel_path)
+		return eff.astro
+	}
+	return false
+}
+
+@(private = "file")
+_Effective_Check_Flags :: struct {
+	svelte:             bool,
+	astro:              bool,
+	jsx:                bool,
+	warnings_as_errors: bool,
+}
+
+@(private = "file", require_results)
+_effective_check_flags :: proc "contextless" (
+	cfg: ^config.Config,
+	rel_path: string,
+) -> _Effective_Check_Flags {
+	eff := _Effective_Check_Flags{
+		svelte             = cfg.check.svelte,
+		astro              = cfg.check.astro,
+		jsx                = cfg.check.jsx,
+		warnings_as_errors = cfg.check.warnings_as_errors,
+	}
+	if len(cfg.overrides) == 0 || len(rel_path) == 0 {
+		return eff
+	}
+	for rule in cfg.overrides {
+		if !rule.has_check {
+			continue
+		}
+		if !_override_matches_path(rule.files, rel_path) {
+			continue
+		}
+		if rule.check.has_svelte {
+			eff.svelte = rule.check.svelte
+		}
+		if rule.check.has_astro {
+			eff.astro = rule.check.astro
+		}
+		if rule.check.has_jsx {
+			eff.jsx = rule.check.jsx
+		}
+		if rule.check.has_warnings_as_errors {
+			eff.warnings_as_errors = rule.check.warnings_as_errors
+		}
+	}
+	return eff
+}
+
+@(private = "file", require_results)
+_effective_warnings_as_errors :: proc "contextless" (
+	cfg: ^config.Config,
+	rel_path: string,
+) -> bool {
+	return _effective_check_flags(cfg, rel_path).warnings_as_errors
+}
+
+@(private = "file", require_results)
+_override_matches_path :: proc "contextless" (globs: []string, rel_path: string) -> bool {
+	for pat in globs {
+		if workspace.glob_match(pat, rel_path) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_normalize_dir_slashes :: proc(dir: string, allocator: mem.Allocator) -> (norm: string, owned: bool) {
+	if len(dir) == 0 {
+		return "", false
+	}
+	has_backslash := false
+	for i in 0 ..< len(dir) {
+		if dir[i] == '\\' {
+			has_backslash = true
+			break
+		}
+	}
+	if !has_backslash {
+		end := len(dir)
+		for end > 1 && dir[end - 1] == '/' {
+			end -= 1
+		}
+		return dir[:end], false
+	}
+	buf, err := make([]u8, len(dir), allocator)
+	if err != .None {
+		return dir, false
+	}
+	for i in 0 ..< len(dir) {
+		buf[i] = '/' if dir[i] == '\\' else dir[i]
+	}
+	end := len(buf)
+	for end > 1 && buf[end - 1] == '/' {
+		end -= 1
+	}
+	return string(buf[:end]), true
+}
+
+@(private = "file", require_results)
+_rel_or_orig_path :: proc "contextless" (norm_root: string, path: string) -> string {
+	if len(norm_root) > 0 && norm_root != "/" && len(path) > len(norm_root) + 1 {
+		if path[:len(norm_root)] == norm_root && path[len(norm_root)] == '/' {
+			return path[len(norm_root) + 1:]
+		}
+	}
+	return path
+}
+
+@(private = "file", require_results)
+_build_diag_sources :: proc(
+	prog: ^program.Program,
+	bag: ^diag.Diag_Bag,
+	sid_to_meta: map[sp.Source_Id]int,
+	norm_root: string,
+	use_svelte: bool,
+	use_astro: bool,
+	allocator: mem.Allocator,
+) -> (
+	[]source.Source_File,
+	bool,
+) {
+	seen_sids, s_err := make(map[sp.Source_Id]struct{}, 16, allocator)
+	if s_err != .None {
+		return nil, false
+	}
+	defer delete(seen_sids)
+
+	for d in bag.items {
+		if d.source_id != sp.SOURCE_ID_NONE {
+			seen_sids[d.source_id] = {}
+		}
+		for lbl in d.labels {
+			if lbl.source_id != sp.SOURCE_ID_NONE {
+				seen_sids[lbl.source_id] = {}
+			}
+		}
+	}
+
+	if len(seen_sids) == 0 {
+		return nil, true
+	}
+
+	out, o_err := make([dynamic]source.Source_File, 0, len(seen_sids), allocator)
+	if o_err != .None {
+		return nil, false
+	}
+
+	for sid in seen_sids {
+		meta_idx, found := sid_to_meta[sid]
+		if !found {
+			continue
+		}
+		meta := prog.files[meta_idx]
+		if meta.sf == nil {
+			continue
+		}
+
+		orig_path := meta.sf.path
+		orig_text := meta.sf.text
+		if use_svelte && meta.user_data_host == .Svelte && meta.user_data != nil {
+			if spath, stext, ok := svelte_check.svelte_original_source(prog, sid); ok {
+				orig_path = spath
+				orig_text = stext
+			}
+		} else if use_astro && meta.user_data_host == .Astro && meta.user_data != nil {
+			if apath, atext, ok := astro_check.astro_original_source(prog, sid); ok {
+				orig_path = apath
+				orig_text = atext
+			}
+		}
+
+		disp_path := _rel_or_orig_path(norm_root, orig_path)
+		sf_view, sf_err := source.from_string(sid, disp_path, orig_text, meta.sf.desc)
+		if sf_err != nil {
+			continue
+		}
+		if _, app_err := append(&out, sf_view); app_err != .None {
+			delete(out)
+			return nil, false
+		}
+	}
+
+	return out[:], true
+}

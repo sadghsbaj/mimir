@@ -1,11 +1,28 @@
 .DEFAULT_GOAL := help
-.PHONY: check test asan bench refs bench-tsgo bench-all bench-suite bench-diff bench-doctor verify help
+.PHONY: build install check test asan bench refs bench-tsgo bench-all bench-suite bench-diff bench-doctor verify help
 
+PREFIX ?= $(HOME)/.local
+CONFIG_DIR ?= $(if $(XDG_CONFIG_HOME),$(XDG_CONFIG_HOME),$(HOME)/.config)/mimir
 PKG ?=
 REFS ?= check
 SUITE ?= all
 HOSTS ?= both
 BENCH_ARGS ?=
+
+build: ## Build release mimir CLI binary (bin/mimir)
+	@./scripts/build.sh
+
+install: build ## Install mimir binary to $(PREFIX)/bin and default template to $(CONFIG_DIR)
+	@install -d "$(PREFIX)/bin"
+	@install -m 755 bin/mimir "$(PREFIX)/bin/mimir"
+	@echo "[install] binary -> $(PREFIX)/bin/mimir"
+	@install -d "$(CONFIG_DIR)"
+	@if [ -e "$(CONFIG_DIR)/mimir.toml" ]; then \
+		echo "[install] template already exists at $(CONFIG_DIR)/mimir.toml (preserved)"; \
+	else \
+		install -m 644 templates/mimir.toml "$(CONFIG_DIR)/mimir.toml"; \
+		echo "[install] template -> $(CONFIG_DIR)/mimir.toml"; \
+	fi
 
 check: ## Strict odin check across packages/* (or PKG=<name>)
 	@PKG="$(PKG)" ./scripts/check.sh

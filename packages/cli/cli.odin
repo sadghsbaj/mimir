@@ -1,0 +1,370 @@
+#+vet explicit-allocators
+package mimir_cli
+
+import "core:io"
+import "core:mem"
+import "core:os"
+import "core:strings"
+
+// Semantic version of the Mimir CLI and engine.
+MIMIR_VERSION :: "0.1.0"
+
+// Deterministic process exit codes for Mimir CLI commands.
+Exit_Code :: enum int {
+	Ok              = 0,
+	Diag_Error      = 1,
+	Usage_Or_Config = 2,
+	IO_Error        = 3,
+}
+
+// Explicit I/O and working-directory context passed to `run` (zero global state).
+Run_IO :: struct {
+	stdout: io.Writer,
+	stderr: io.Writer,
+	cwd:    string,
+}
+
+// Registered top-level CLI commands (add future fmt, lint, build, test commands here).
+Command_Id :: enum u8 {
+	Check,
+	Validate,
+	Init,
+	Schema,
+	Version,
+	Help,
+}
+
+// Immutable metadata for a registered CLI command.
+Command_Meta :: struct {
+	id:      Command_Id,
+	name:    string,
+	summary: string,
+	usage:   string,
+	details: string,
+}
+
+// Single source of truth for registered CLI commands (read-only, zero mutable globals).
+@(rodata)
+REGISTERED_COMMANDS := [6]Command_Meta{
+	{
+		id      = .Check,
+		name    = "check",
+		summary = "Type-check TypeScript, Svelte, and Astro files",
+		usage   = "mimir check [paths...] [--config <path>] [--threads <N>] [--json]",
+		details = "flags:\n" +
+			"  --config <path>  Explicit path to mimir.toml\n" +
+			"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
+			"  --json           Output diagnostics as mimir:diag JSONL\n" +
+			"  -h, --help       Show help\n",
+	},
+	{
+		id      = .Validate,
+		name    = "validate",
+		summary = "Validate mimir.toml against strict schema",
+		usage   = "mimir validate [--config <path>] [--json]",
+		details = "flags:\n" +
+			"  --config <path>  Explicit path to mimir.toml\n" +
+			"  --json           Output diagnostics/result as JSONL\n" +
+			"  -h, --help       Show help\n",
+	},
+	{
+		id      = .Init,
+		name    = "init",
+		summary = "Initialize mimir.toml from template and create .mimir/",
+		usage   = "mimir init [--force] [--template <path>]",
+		details = "flags:\n" +
+			"  --force            Overwrite existing mimir.toml\n" +
+			"  --template <path>  Explicit template mimir.toml path\n" +
+			"  -h, --help         Show help\n",
+	},
+	{
+		id      = .Schema,
+		name    = "schema",
+		summary = "Print strict mimir.toml schema [section]",
+		usage   = "mimir schema [section]",
+		details = "sections: workspace, check, overrides (omit for all)\n" +
+			"flags:\n" +
+			"  -h, --help  Show help\n",
+	},
+	{
+		id      = .Version,
+		name    = "version",
+		summary = "Print version and target platform",
+		usage   = "mimir version",
+		details = "flags:\n" +
+			"  -h, --help  Show help\n",
+	},
+	{
+		id      = .Help,
+		name    = "help",
+		summary = "Print help for mimir or a command",
+		usage   = "mimir help [command]",
+		details = "",
+	},
+}
+
+// Dispatch Mimir CLI arguments against explicit I/O streams and working directory.
+// Pure with respect to `io_ctx` (never mutates global state or process cwd).
+@(require_results)
+run :: proc(
+	args: []string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator = context.allocator,
+) -> Exit_Code {
+	if len(args) == 0 {
+		_ = write_help(io_ctx.stderr)
+		return .Usage_Or_Config
+	}
+
+	first := args[0]
+	rest := args[1:]
+
+	if first == "-h" || first == "--help" {
+		if len(rest) > 0 {
+			_write_err_line(io_ctx.stderr, "error: unexpected argument '", rest[0], "' after '", first, "'")
+			return .Usage_Or_Config
+		}
+		if write_help(io_ctx.stdout) != .None {
+			return .IO_Error
+		}
+		return .Ok
+	}
+
+	if first == "-V" || first == "--version" {
+		if len(rest) > 0 {
+			_write_err_line(io_ctx.stderr, "error: unexpected argument '", rest[0], "' after '", first, "'")
+			return .Usage_Or_Config
+		}
+		if write_version(io_ctx.stdout) != .None {
+			return .IO_Error
+		}
+		return .Ok
+	}
+
+	if len(first) > 0 && first[0] == '-' {
+		_write_err_line(io_ctx.stderr, "error: unknown flag '", first, "'; run 'mimir help'")
+		return .Usage_Or_Config
+	}
+
+	meta, found := _find_command(first)
+	if !found {
+		_write_err_line(io_ctx.stderr, "error: unknown command '", first, "'; run 'mimir help'")
+		return .Usage_Or_Config
+	}
+
+	return _dispatch_command(meta.id, rest, io_ctx, allocator)
+}
+
+// Run the Mimir CLI against OS process stdout/stderr and current working directory.
+// Buffers output in memory and flushes once to os.stdout / os.stderr for minimal syscalls.
+@(require_results)
+run_process :: proc(
+	args: []string,
+	allocator: mem.Allocator = context.allocator,
+) -> Exit_Code {
+	cwd, cwd_err := os.get_working_directory(allocator)
+	cwd_owned := cwd_err == nil
+	if cwd_err != nil {
+		cwd = "."
+	}
+	defer if cwd_owned {
+		delete(cwd, allocator)
+	}
+
+	out_sb: strings.Builder
+	strings.builder_init(&out_sb, allocator)
+	defer strings.builder_destroy(&out_sb)
+
+	err_sb: strings.Builder
+	strings.builder_init(&err_sb, allocator)
+	defer strings.builder_destroy(&err_sb)
+
+	io_ctx := Run_IO{
+		stdout = strings.to_writer(&out_sb),
+		stderr = strings.to_writer(&err_sb),
+		cwd    = cwd,
+	}
+
+	code := run(args, io_ctx, allocator)
+
+	out_bytes := transmute([]u8)strings.to_string(out_sb)
+	if len(out_bytes) > 0 {
+		if !_write_all_file(os.stdout, out_bytes) && code == .Ok {
+			code = .IO_Error
+		}
+	}
+
+	err_bytes := transmute([]u8)strings.to_string(err_sb)
+	if len(err_bytes) > 0 {
+		_ = _write_all_file(os.stderr, err_bytes)
+	}
+
+	return code
+}
+
+// --- Package-Internal Command Dispatch & Shared Utilities ---
+
+@(private = "file", require_results)
+_find_command :: proc "contextless" (name: string) -> (Command_Meta, bool) {
+	for i in 0 ..< len(REGISTERED_COMMANDS) {
+		if REGISTERED_COMMANDS[i].name == name {
+			return REGISTERED_COMMANDS[i], true
+		}
+	}
+	return {}, false
+}
+
+@(private = "file", require_results)
+_dispatch_command :: proc(
+	id: Command_Id,
+	args: []string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	switch id {
+	case .Check:
+		return _cmd_check(args, io_ctx, allocator)
+	case .Validate:
+		return _cmd_validate(args, io_ctx, allocator)
+	case .Init:
+		return _cmd_init(args, io_ctx, allocator)
+	case .Schema:
+		return _cmd_schema(args, io_ctx)
+	case .Version:
+		return _cmd_version(args, io_ctx)
+	case .Help:
+		return _cmd_help(args, io_ctx)
+	}
+	return .Usage_Or_Config
+}
+
+@(private = "file", require_results)
+_write_all_file :: proc(f: ^os.File, data: []u8) -> bool {
+	if f == nil || len(data) == 0 {
+		return true
+	}
+	rem := data
+	for len(rem) > 0 {
+		n, err := os.write(f, rem)
+		if err != nil || n <= 0 {
+			return false
+		}
+		rem = rem[n:]
+	}
+	return true
+}
+
+@(private = "package", require_results)
+_write_str :: #force_inline proc(w: io.Writer, s: string) -> io.Error {
+	if len(s) == 0 {
+		return .None
+	}
+	_, err := io.write_string(w, s)
+	return err
+}
+
+@(private = "package")
+_write_err_line :: proc(w: io.Writer, parts: ..string) {
+	for p in parts {
+		if len(p) > 0 {
+			_, _ = io.write_string(w, p)
+		}
+	}
+	_, _ = io.write_string(w, "\n")
+}
+
+// Parse `--flag <val>` or `--flag=<val>` at `args[idx^]`.
+// Returns `(val, matched=true, ok=true)` on success, `("", true, false)` if value is missing/empty,
+// or `("", false, false)` if `args[idx^]` does not match `flag_name`.
+@(private = "package", require_results)
+_parse_flag_value :: proc(
+	args: []string,
+	idx: ^int,
+	flag_name: string,
+) -> (
+	val: string,
+	matched: bool,
+	ok: bool,
+) {
+	arg := args[idx^]
+	if arg == flag_name {
+		if idx^ + 1 >= len(args) || len(args[idx^ + 1]) == 0 {
+			return "", true, false
+		}
+		idx^ += 1
+		return args[idx^], true, true
+	}
+	if len(arg) > len(flag_name) && strings.has_prefix(arg, flag_name) && arg[len(flag_name)] == '=' {
+		v := arg[len(flag_name) + 1:]
+		if len(v) == 0 {
+			return "", true, false
+		}
+		return v, true, true
+	}
+	return "", false, false
+}
+
+// Resolve `path` relative to `base_dir` unless `path` is already absolute or `base_dir` is empty.
+@(private = "package", require_results)
+_resolve_path_from_dir :: proc(
+	base_dir: string,
+	path: string,
+	allocator: mem.Allocator,
+) -> (
+	resolved: string,
+	owned: bool,
+	ok: bool,
+) {
+	if len(path) == 0 {
+		return "", false, true
+	}
+	if len(base_dir) == 0 || os.is_absolute_path(path) {
+		return path, false, true
+	}
+	joined, err := os.join_path({base_dir, path}, allocator)
+	if err != .None {
+		return "", false, false
+	}
+	return joined, true, true
+}
+
+// Write a strict RFC 8259 JSON-quoted string to `w` (zero heap allocations).
+@(private = "package", require_results)
+_write_json_string :: proc(w: io.Writer, s: string) -> io.Error {
+	hex := "0123456789abcdef"
+	_write_str(w, `"`) or_return
+	start := 0
+	for i in 0 ..< len(s) {
+		b := s[i]
+		if b >= 0x20 && b != '"' && b != '\\' {
+			continue
+		}
+		if i > start {
+			_write_str(w, s[start:i]) or_return
+		}
+		switch b {
+		case '"':
+			_write_str(w, `\"`) or_return
+		case '\\':
+			_write_str(w, `\\`) or_return
+		case '\b':
+			_write_str(w, `\b`) or_return
+		case '\f':
+			_write_str(w, `\f`) or_return
+		case '\n':
+			_write_str(w, `\n`) or_return
+		case '\r':
+			_write_str(w, `\r`) or_return
+		case '\t':
+			_write_str(w, `\t`) or_return
+		case:
+			esc := [6]u8{'\\', 'u', '0', '0', hex[(b >> 4) & 0xF], hex[b & 0xF]}
+			_write_str(w, string(esc[:])) or_return
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		_write_str(w, s[start:]) or_return
+	}
+	return _write_str(w, `"`)
+}
