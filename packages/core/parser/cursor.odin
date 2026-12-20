@@ -167,53 +167,16 @@ lex_next_token :: #force_inline proc "contextless" (p: ^Parser) -> lexer.Token {
 	return tmp.tok
 }
 
-// Contextless lexer rewind with fast-path field restore and cold shim fallback.
+// Contextless lexer rewind delegating directly to contextless `lexer.rewind`.
 lex_rewind :: #force_inline proc "contextless" (p: ^Parser, cp: lexer.Lexer_Checkpoint) {
-	l := &p.lex
-	l.pos = cp.pos
-	l.host_brace_depth = cp.host_brace_depth
-	l.pending = cp.pending
-	if intrinsics.likely(
-		l.fast_flags == {} &&
-		len(l.trivia.comments) == cp.trivia.comments_len &&
-		len(l.trivia.irregular_whitespaces) == cp.trivia.irregular_whitespaces_len &&
-		(l.bag == nil || len(l.bag.items) == cp.diag_len) &&
-		len(l.escaped_strings) == int(cp.escaped_strings_len) &&
-		len(l.escaped_templates) == int(cp.escaped_templates_len) &&
-		len(l.deferred_module_errors) == cp.deferred_module_errors_len &&
-		cp.trivia.annotation_comments.ends == {},
-	) {
-		l.trivia.token_comments_start = cp.trivia.token_comments_start
-		l.trivia.processed = cp.trivia.comments_len
-		l.trivia.previous_token = cp.trivia.previous_token
-		l.trivia.annotation_comments = cp.trivia.annotation_comments
-		return
-	}
-	_lex_rewind_ctx(p, cp)
-}
-
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
-@(private = "file", cold)
-_lex_rewind_ctx :: #force_no_inline proc "contextless" (p: ^Parser, cp: lexer.Lexer_Checkpoint) {
-	context = runtime.default_context()
 	lexer.rewind(&p.lex, cp)
 }
 
 // Continue lexing the current identifier/keyword token as a hyphenated JSX identifier if `-` follows.
 @(require_results)
 continue_lex_jsx_identifier :: #force_inline proc "contextless" (p: ^Parser) -> bool #no_bounds_check {
-	if intrinsics.likely(p.lex.pos >= u32(len(p.lex.bytes)) || raw_data(p.lex.bytes)[p.lex.pos] != '-') {
-		return false
-	}
-	return _continue_lex_jsx_identifier_ctx(p)
-}
-
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
-@(private = "file", cold, require_results)
-_continue_lex_jsx_identifier_ctx :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
-	context = runtime.default_context()
 	new_tok, contains_dash := lexer.continue_lex_jsx_identifier(&p.lex, p.cur_tok)
-	if contains_dash {
+	if intrinsics.unlikely(contains_dash) {
 		lexer.store_token(&p.cur_tok, new_tok)
 	}
 	return contains_dash
@@ -394,14 +357,10 @@ _asi_error :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
 // --- Contextual re-lexing ---
 
 // Re-lex current `/` or `/=` token as a RegExp literal in place, returning (pattern, flags).
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
 @(cold, require_results)
 read_regex :: #force_no_inline proc "contextless" (p: ^Parser) -> (pattern: string, flags: ast.RegExp_Flags) {
 	p.lex.trivia.previous_token = p.cur_tok
-	{
-		context = runtime.default_context()
-		p.cur_tok = lexer.next_regex(&p.lex, p.cur_tok.kind)
-	}
+	p.cur_tok = lexer.next_regex(&p.lex, p.cur_tok.kind)
 	raw := lexer.token_raw(&p.lex, p.cur_tok)
 	if len(raw) >= 1 && p.lex.last_regex_pattern_end > p.cur_tok.start {
 		pat_end_rel := p.lex.last_regex_pattern_end - p.cur_tok.start
@@ -414,19 +373,15 @@ read_regex :: #force_no_inline proc "contextless" (p: ^Parser) -> (pattern: stri
 }
 
 // Re-lex current `}` closing a template `${...}` substitution into Template_Middle or Template_Tail.
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
 re_lex_template_substitution_tail :: #force_no_inline proc "contextless" (p: ^Parser) {
 	p.lex.trivia.previous_token = p.cur_tok
-	context = runtime.default_context()
 	p.cur_tok = lexer.next_template_substitution_tail(&p.lex)
 }
 
 // Re-lex a single `>` into `>`, `>=`, `>>`, `>>=`, `>>>`, or `>>>=` and return the new Token_Kind.
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
 @(require_results)
 re_lex_right_angle :: #force_no_inline proc "contextless" (p: ^Parser) -> lexer.Token_Kind {
 	p.lex.trivia.previous_token = p.cur_tok
-	context = runtime.default_context()
 	p.cur_tok = lexer.re_lex_right_angle(&p.lex)
 	return p.cur_tok.kind
 }
@@ -439,19 +394,12 @@ re_lex_ts_l_angle :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 		return true
 	}
 	if p.cur_tok.kind == .Shift_Left || p.cur_tok.kind == .Shift_Left_Eq {
-		return _re_lex_ts_l_angle_ctx(p)
+		offset: u32 = 2 if p.cur_tok.kind == .Shift_Left else 3
+		p.lex.trivia.previous_token = p.cur_tok
+		p.cur_tok = lexer.re_lex_as_typescript_l_angle(&p.lex, offset)
+		return true
 	}
 	return false
-}
-
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
-@(private = "file", cold, require_results)
-_re_lex_ts_l_angle_ctx :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
-	offset: u32 = 2 if p.cur_tok.kind == .Shift_Left else 3
-	p.lex.trivia.previous_token = p.cur_tok
-	context = runtime.default_context()
-	p.cur_tok = lexer.re_lex_as_typescript_l_angle(&p.lex, offset)
-	return true
 }
 
 // Split `>`, `>>` (offset=2), `>>>`/`>>=` (offset=3), or `>>>=` (offset=4) into a single `.R_Angle`.
@@ -463,14 +411,13 @@ re_lex_ts_r_angle :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 	}
 	#partial switch p.cur_tok.kind {
 	case .Shift_Right, .Shift_Right3, .Shift_Right_Eq, .Shift_Right3_Eq:
-		return _re_lex_ts_r_angle_ctx(p)
+		return _re_lex_ts_r_angle_slow(p)
 	}
 	return false
 }
 
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
 @(private = "file", cold, require_results)
-_re_lex_ts_r_angle_ctx :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
+_re_lex_ts_r_angle_slow :: #force_no_inline proc "contextless" (p: ^Parser) -> bool {
 	offset: u32 = 2
 	#partial switch p.cur_tok.kind {
 	case .Shift_Right:
@@ -481,12 +428,11 @@ _re_lex_ts_r_angle_ctx :: #force_no_inline proc "contextless" (p: ^Parser) -> bo
 		offset = 4
 	}
 	p.lex.trivia.previous_token = p.cur_tok
-	context = runtime.default_context()
 	p.cur_tok = lexer.re_lex_as_typescript_r_angle(&p.lex, offset)
 	return true
 }
 
-// Contextless numeric / template value shims (fast inline paths avoid runtime.default_context()).
+// Direct contextless numeric / template value helpers.
 @(require_results)
 lex_parse_int :: #force_inline proc "contextless" (
 	raw: string,
@@ -495,36 +441,10 @@ lex_parse_int :: #force_inline proc "contextless" (
 ) -> (
 	f64,
 	bool,
-) #no_bounds_check {
-	if intrinsics.likely(kind == .Decimal && !has_separator && len(raw) > 0 && len(raw) <= 19) {
-		result: u64 = 0
-		for i in 0 ..< len(raw) {
-			d := raw[i] - '0'
-			if intrinsics.unlikely(d > 9) {
-				return 0, false
-			}
-			result = result * 10 + u64(d)
-		}
-		return f64(result), true
-	}
-	return _lex_parse_int_ctx(raw, kind, has_separator)
-}
-
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
-@(private = "file", cold, require_results)
-_lex_parse_int_ctx :: #force_no_inline proc "contextless" (
-	raw: string,
-	kind: lexer.Token_Kind,
-	has_separator: bool,
-) -> (
-	f64,
-	bool,
 ) {
-	context = runtime.default_context()
 	return lexer.parse_int(raw, kind, has_separator)
 }
 
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
 @(cold, require_results)
 lex_parse_float :: #force_no_inline proc "contextless" (
 	raw: string,
@@ -534,11 +454,9 @@ lex_parse_float :: #force_no_inline proc "contextless" (
 	f64,
 	bool,
 ) {
-	context = runtime.default_context()
 	return lexer.parse_float(raw, has_separator, alloc)
 }
 
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
 @(cold, require_results)
 lex_parse_bigint_canonical :: #force_no_inline proc "contextless" (
 	raw: string,
@@ -552,39 +470,8 @@ lex_parse_bigint_canonical :: #force_no_inline proc "contextless" (
 	return lexer.parse_bigint_canonical(raw, kind, alloc)
 }
 
-@(private = "file", require_results)
-_template_inner_raw :: #force_inline proc "contextless" (l: ^lexer.Lexer, tok: lexer.Token) -> string {
-	local_start := tok.start - l.base_offset
-	local_end := tok.end - l.base_offset
-	trail: u32 = 2 if (tok.kind == .Template_Head || tok.kind == .Template_Middle) else 1
-	if tok.start < l.base_offset ||
-		tok.end < tok.start ||
-		local_end - local_start < 1 + trail ||
-		uint(local_end) > uint(len(l.bytes)) {
-		return ""
-	}
-	#no_bounds_check return string(l.bytes[local_start + 1:local_end - trail])
-}
-
 @(require_results)
 lex_template_cooked :: #force_inline proc "contextless" (p: ^Parser, tok: lexer.Token) -> lexer.Template_Cooked {
-	if intrinsics.unlikely(lexer.token_is_escaped(tok)) {
-		return _lex_template_cooked_ctx(p, tok)
-	}
-	return lexer.Template_Cooked{
-		value              = str.JS_String(_template_inner_raw(&p.lex, tok)),
-		valid              = true,
-		has_lone_surrogate = false,
-	}
-}
-
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
-@(private = "file", cold, require_results)
-_lex_template_cooked_ctx :: #force_no_inline proc "contextless" (
-	p: ^Parser,
-	tok: lexer.Token,
-) -> lexer.Template_Cooked {
-	context = runtime.default_context()
 	return lexer.token_template_cooked(&p.lex, tok)
 }
 
@@ -596,28 +483,7 @@ lex_template_raw :: #force_inline proc "contextless" (
 	raw: string,
 	owned: bool,
 	err: mem.Allocator_Error,
-) #no_bounds_check {
-	inner := _template_inner_raw(&p.lex, tok)
-	bytes := transmute([]u8)inner
-	for i in 0 ..< len(bytes) {
-		if intrinsics.unlikely(bytes[i] == '\r') {
-			return _lex_template_raw_ctx(p, tok)
-		}
-	}
-	return inner, false, .None
-}
-
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
-@(private = "file", cold, require_results)
-_lex_template_raw_ctx :: #force_no_inline proc "contextless" (
-	p: ^Parser,
-	tok: lexer.Token,
-) -> (
-	raw: string,
-	owned: bool,
-	err: mem.Allocator_Error,
 ) {
-	context = runtime.default_context()
 	return lexer.token_template_raw(&p.lex, tok, p.alloc)
 }
 
@@ -689,12 +555,8 @@ _rewind_trim_dynamic_state_ctx :: #force_no_inline proc "contextless" (p: ^Parse
 }
 
 // Resume lexing from cp while retaining trivia collected since cp.
-// TODO(wave5-merge): remove context shim once lexer proc is contextless
 resume :: #force_no_inline proc "contextless" (p: ^Parser, cp: Parser_Checkpoint) {
-	{
-		context = runtime.default_context()
-		lexer.resume(&p.lex, cp.lex_cp)
-	}
+	lexer.resume(&p.lex, cp.lex_cp)
 	p.cur_tok = cp.cur_tok
 	p.prev_token_end = cp.prev_token_end
 }
