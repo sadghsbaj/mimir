@@ -48,6 +48,14 @@ parse_program_body :: proc(p: ^Parser) -> ([]^ast.Directive, []ast.Stmt) {
 	return parse_directives_and_statements(p, true)
 }
 
+// Compile-time 256-byte LUT of tokens that terminate a braced statement list (`}`, EOF, Host_Stop).
+@(private = "file", rodata)
+_STMT_LIST_STOP_LUT := [256]bool{
+	u8(lexer.Token_Kind.R_Curly)   = true,
+	u8(lexer.Token_Kind.Eof)       = true,
+	u8(lexer.Token_Kind.Host_Stop) = true,
+}
+
 @(require_results)
 parse_directives_and_statements :: proc(
 	p: ^Parser,
@@ -55,7 +63,7 @@ parse_directives_and_statements :: proc(
 ) -> (
 	[]^ast.Directive,
 	[]ast.Stmt,
-) {
+) #no_bounds_check {
 	if is_top_level && p.sf != nil && p.sf.desc.module_kind == .Unambiguous {
 		return _parse_unambiguous_program_body(p)
 	}
@@ -76,7 +84,7 @@ parse_directives_and_statements :: proc(
 
 	// Fast path for non-top-level function/method/arrow bodies (no directives-turned-expr, no TS ambient/namespace checks).
 	if !is_top_level && !has_first && !check_ts_stmts {
-		if at(p, .R_Curly) || at(p, .Eof) || at(p, .Host_Stop) || has_fatal_error(p) {
+		if _STMT_LIST_STOP_LUT[u8(cur_kind(p))] || intrinsics.unlikely(has_fatal_error(p)) {
 			return dirs, nil
 		}
 		state_clear_parenthesized_targets_from(&p.state, 0)
@@ -84,9 +92,9 @@ parse_directives_and_statements :: proc(
 		s0 := parse_statement(p, .Statement_List)
 
 		// 1-statement function body fast path: zero Small_Buf init/copy.
-		if at(p, .R_Curly) && intrinsics.likely(cur_start(p) != before_start && !has_fatal_error(p)) {
+		if _STMT_LIST_STOP_LUT[u8(cur_kind(p))] && intrinsics.likely(cur_start(p) != before_start && !has_fatal_error(p)) {
 			body := alloc_uninit_slice_1(p, ast.Stmt)
-			#no_bounds_check body[0] = s0
+			body[0] = s0
 			return dirs, body
 		}
 		return dirs, _parse_func_body_statements_multi(p, s0, before_start)
@@ -146,26 +154,37 @@ _parse_func_body_statements_multi :: #force_no_inline proc(
 	p: ^Parser,
 	first_stmt: ast.Stmt,
 	first_before_start: u32,
-) -> []ast.Stmt {
+) -> []ast.Stmt #no_bounds_check {
 	stmts: Small_Buf(ast.Stmt, 8) = ---
 	small_buf_init(&stmts)
 	small_buf_push(&stmts, first_stmt, p.a)
 
+	// Caller already verified cur_kind(p) is NOT a stop token whenever progress was made and no
+	// fatal error occurred, so the hot path enters a post-tested loop directly (eliminating the
+	// redundant top-of-loop stop check on statement #2 and duplicate `small_buf_finish` expansion).
+	enter_loop := true
 	if intrinsics.unlikely(cur_start(p) == first_before_start) {
-		if _handle_no_progress_slow(p, first_before_start, true, &stmts) {
-			return small_buf_finish(p, &stmts)
-		}
+		enter_loop = !_handle_no_progress_slow(p, first_before_start, true, &stmts) &&
+			!_STMT_LIST_STOP_LUT[u8(cur_kind(p))] &&
+			!has_fatal_error(p)
+	} else if intrinsics.unlikely(has_fatal_error(p)) {
+		enter_loop = false
 	}
 
-	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
-		state_clear_parenthesized_targets_from(&p.state, 0)
-		before_start := cur_start(p)
+	if enter_loop {
+		for {
+			state_clear_parenthesized_targets_from(&p.state, 0)
+			before_start := cur_start(p)
 
-		stmt := parse_statement(p, .Statement_List)
-		small_buf_push(&stmts, stmt, p.a)
+			stmt := parse_statement(p, .Statement_List)
+			small_buf_push(&stmts, stmt, p.a)
 
-		if intrinsics.unlikely(cur_start(p) == before_start) {
-			if _handle_no_progress_slow(p, before_start, true, &stmts) {
+			if intrinsics.unlikely(cur_start(p) == before_start) {
+				if _handle_no_progress_slow(p, before_start, true, &stmts) {
+					break
+				}
+			}
+			if _STMT_LIST_STOP_LUT[u8(cur_kind(p))] || intrinsics.unlikely(has_fatal_error(p)) {
 				break
 			}
 		}
@@ -671,7 +690,7 @@ parse_statement :: #force_no_inline proc(p: ^Parser, stmt_ctx: Statement_Context
 }
 
 @(require_results)
-parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
+parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt #no_bounds_check {
 	if !enter_depth(p) {
 		return alloc_node(p, ast.Block_Stmt{span = sp.empty_at(p.prev_token_end)}, .Block_Stmt)
 	}
@@ -689,7 +708,7 @@ parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
 		return alloc_node(p, ast.Block_Stmt{span = end_span(p, start)}, .Block_Stmt)
 	}
 
-	if intrinsics.unlikely(at(p, .Eof) || at(p, .Host_Stop) || has_fatal_error(p)) {
+	if intrinsics.unlikely(_STMT_LIST_STOP_LUT[u8(cur_kind(p))] || has_fatal_error(p)) {
 		_ = expect_closing(p, .R_Curly, open_span)
 		return alloc_node(p, ast.Block_Stmt{span = end_span(p, start)}, .Block_Stmt)
 	}
@@ -705,7 +724,7 @@ parse_block_statement :: proc(p: ^Parser) -> ^ast.Block_Stmt {
 		ctx_restore(p, prev_ctx)
 		bump_any(p)
 		body := alloc_uninit_slice_1(p, ast.Stmt)
-		#no_bounds_check body[0] = first_stmt
+		body[0] = first_stmt
 		span := end_span(p, start)
 		if intrinsics.unlikely(has_any_error(p)) {
 			span = _enclose_stmt_slice(span, body)
@@ -727,19 +746,24 @@ _finish_block_statement_multi :: #force_no_inline proc(
 	prev_ctx: Context,
 	first_stmt: ast.Stmt,
 	first_before_start: u32,
-) -> ^ast.Block_Stmt {
+) -> ^ast.Block_Stmt #no_bounds_check {
 	defer ctx_restore(p, prev_ctx)
 
 	stmts: Small_Buf(ast.Stmt, 8) = ---
 	small_buf_init(&stmts)
 	small_buf_push(&stmts, first_stmt, p.a)
 
-	stop_loop := false
+	enter_loop := true
 	if intrinsics.unlikely(cur_start(p) == first_before_start) {
-		stop_loop = _handle_no_progress_slow(p, first_before_start, true, &stmts)
+		enter_loop = !_handle_no_progress_slow(p, first_before_start, true, &stmts) &&
+			!_STMT_LIST_STOP_LUT[u8(cur_kind(p))] &&
+			!has_fatal_error(p)
+	} else if intrinsics.unlikely(_STMT_LIST_STOP_LUT[u8(cur_kind(p))] || has_fatal_error(p)) {
+		enter_loop = false
 	}
-	if !stop_loop {
-		for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
+
+	if enter_loop {
+		for {
 			state_clear_parenthesized_targets_from(&p.state, 0)
 			before_start := cur_start(p)
 
@@ -750,6 +774,9 @@ _finish_block_statement_multi :: #force_no_inline proc(
 				if _handle_no_progress_slow(p, before_start, true, &stmts) {
 					break
 				}
+			}
+			if _STMT_LIST_STOP_LUT[u8(cur_kind(p))] || intrinsics.unlikely(has_fatal_error(p)) {
+				break
 			}
 		}
 	}

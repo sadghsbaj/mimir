@@ -62,6 +62,66 @@ parse_sequence_expr_rest :: #force_no_inline proc(p: ^Parser, start: u32, first:
 	)
 }
 
+// Compile-time 256-byte LUT classifying leading tokens of AssignmentExpression fast paths.
+@(private = "file")
+_Assign_Start_Kind :: enum u8 {
+	Slow = 0,
+	Str  = 1,
+	Num  = 2,
+	This = 3,
+	Bool = 4,
+	Null = 5,
+}
+
+@(private = "file", rodata)
+_ASSIGN_START_LUT := [256]_Assign_Start_Kind{
+	u8(lexer.Token_Kind.Str)     = .Str,
+	u8(lexer.Token_Kind.Decimal) = .Num,
+	u8(lexer.Token_Kind.Float)   = .Num,
+	u8(lexer.Token_Kind.Binary)  = .Num,
+	u8(lexer.Token_Kind.Octal)   = .Num,
+	u8(lexer.Token_Kind.Hex)     = .Num,
+	u8(lexer.Token_Kind.Pos_Exp) = .Num,
+	u8(lexer.Token_Kind.Neg_Exp) = .Num,
+	u8(lexer.Token_Kind.This)    = .This,
+	u8(lexer.Token_Kind.True)    = .Bool,
+	u8(lexer.Token_Kind.False)   = .Bool,
+	u8(lexer.Token_Kind.Null)    = .Null,
+}
+
+// Compile-time 256-byte LUT for tokens that continue after a binary expression (`=>`, `?`, assignment ops).
+@(private = "file", rodata)
+_AFTER_BINARY_LUT := [256]bool{
+	u8(lexer.Token_Kind.Arrow)           = true,
+	u8(lexer.Token_Kind.Question)        = true,
+	u8(lexer.Token_Kind.Eq)              = true,
+	u8(lexer.Token_Kind.Plus_Eq)         = true,
+	u8(lexer.Token_Kind.Minus_Eq)        = true,
+	u8(lexer.Token_Kind.Star_Eq)         = true,
+	u8(lexer.Token_Kind.Slash_Eq)        = true,
+	u8(lexer.Token_Kind.Percent_Eq)      = true,
+	u8(lexer.Token_Kind.Star2_Eq)        = true,
+	u8(lexer.Token_Kind.Shift_Left_Eq)   = true,
+	u8(lexer.Token_Kind.Shift_Right_Eq)  = true,
+	u8(lexer.Token_Kind.Shift_Right3_Eq) = true,
+	u8(lexer.Token_Kind.Pipe_Eq)         = true,
+	u8(lexer.Token_Kind.Caret_Eq)        = true,
+	u8(lexer.Token_Kind.Amp_Eq)          = true,
+	u8(lexer.Token_Kind.Pipe2_Eq)        = true,
+	u8(lexer.Token_Kind.Amp2_Eq)         = true,
+	u8(lexer.Token_Kind.Question2_Eq)    = true,
+}
+
+@(private = "file", cold, require_results)
+_enclose_expr_span_cold :: #force_no_inline proc "contextless" (base: sp.Span, e: ast.Expr) -> sp.Span {
+	return span_enclosing(base, ast.expr_span(e))
+}
+
+@(private = "file", cold, require_results)
+_enclose_binary_span_cold :: #force_no_inline proc "contextless" (base: sp.Span, lhs, rhs: ast.Expr) -> sp.Span {
+	return span_enclosing(base, ast.expr_span(lhs), ast.expr_span(rhs))
+}
+
 // Compile-time LUT of follow tokens that guarantee a primary leaf expression cannot continue
 // into member/call/template/postfix/binary/conditional/arrow/assignment expressions.
 @(private = "file", rodata)
@@ -217,6 +277,40 @@ _parse_simple_ident_arrow :: #force_no_inline proc(
 	return parse_simple_arrow_function(p, start, name, ident_span, false, false)
 }
 
+// Dedicated direct-call continuation for `foo(args)` and `obj.method(args)`:
+// keeps `_finish_dot_member_chain` and `_finish_assignment_from_primary` compact with zero
+// `.L_Paren` branch misprediction, and tail-chains back into `_finish_dot_member_chain` for
+// fluent `.map(...).filter(...).reduce(...)` calls in O(1) stack space.
+@(private = "file", require_results)
+_finish_direct_call :: #force_no_inline proc(
+	p: ^Parser,
+	callee: ast.Expr,
+	start: u32,
+) -> ast.Expr #no_bounds_check {
+	if intrinsics.unlikely(has_fatal_error(p)) {
+		return callee
+	}
+	if !enter_depth(p) {
+		return make_invalid_expr(p, lexer.token_span(p.cur_tok), 0)
+	}
+	call_pure := take_pure_comment(p)
+	args := parse_call_arguments(p)
+	exit_depth(p)
+	call_span := end_span(p, start)
+	if intrinsics.unlikely(has_any_error(p)) {
+		call_span = _enclose_expr_span_cold(call_span, callee)
+	}
+	call := ast.Expr(alloc_call_expr(p, call_span, false, call_pure, callee, nil, args))
+	k := cur_kind(p)
+	if intrinsics.likely(_LEAF_EXPR_STOP_LUT[u8(k)]) {
+		return call
+	}
+	if k == .Dot && intrinsics.likely(!has_fatal_error(p)) {
+		return _finish_dot_member_chain(p, call, start)
+	}
+	return _finish_assignment_from_primary(p, call, start)
+}
+
 @(private = "file", require_results)
 _finish_assignment_from_primary :: #force_no_inline proc(
 	p: ^Parser,
@@ -230,21 +324,6 @@ _finish_assignment_from_primary :: #force_no_inline proc(
 
 	lhs := lhs_in
 	k := cur_kind(p)
-	// Direct call fast path: handles `foo(args)` / `obj.method(args)` without entering
-	// `parse_lhs_expression_rest`, returning immediately when followed by a leaf delimiter.
-	if k == .L_Paren && intrinsics.likely(!has_fatal_error(p)) {
-		call_pure := take_pure_comment(p)
-		args := parse_call_arguments(p)
-		call_span := end_span(p, start)
-		if intrinsics.unlikely(has_any_error(p)) {
-			call_span = span_enclosing(call_span, ast.expr_span(lhs))
-		}
-		lhs = alloc_call_expr(p, call_span, false, call_pure, lhs, nil, args)
-		k = cur_kind(p)
-		if intrinsics.likely(_LEAF_EXPR_STOP_LUT[u8(k)]) {
-			return lhs
-		}
-	}
 	lhs_action := _LHS_ACTION_LUT[u8(k)]
 	if lhs_action != .Exit && (lhs_action <= .Template || is_ts(p)) {
 		lhs = parse_lhs_expression_rest(p, lhs, start, false, false)
@@ -256,10 +335,24 @@ _finish_assignment_from_primary :: #force_no_inline proc(
 		lhs = parse_binary_expression_rest(p, lhs, start, false, .Lowest)
 		k = cur_kind(p)
 	}
-	if k != .Arrow && k != .Question && !lexer.kind_is_assignment_op(k) {
+	if !_AFTER_BINARY_LUT[u8(k)] {
 		return lhs
 	}
 	return parse_assignment_after_binary(p, lhs, start, false)
+}
+
+@(private = "file", cold, require_results)
+_finish_dot_escaped_member :: #force_no_inline proc(
+	p: ^Parser,
+	lhs: ast.Expr,
+	start: u32,
+) -> ast.Expr {
+	tok := p.cur_tok
+	p_span := lexer.token_span(tok)
+	p_name := cur_ident_str(p)
+	out := alloc_static_member_expr(p, sp.from_bounds(start, p_span.end), false, lhs, p_span, {.Has_Escapes}, p_name)
+	bump_any(p)
+	return out
 }
 
 @(private = "file", cold, require_results)
@@ -289,22 +382,20 @@ _finish_dot_member_chain :: #force_no_inline proc(
 	start: u32,
 ) -> ast.Expr #no_bounds_check {
 	lhs := lhs_in
-	for cur_kind(p) == .Dot {
+	for {
 		advance_ident_name(p)
-		k := cur_kind(p)
+		tok := p.cur_tok
+		k := tok.kind
 		if intrinsics.likely(lexer.kind_is_identifier_name(k)) {
-			tok := p.cur_tok
-			p_span := lexer.token_span(tok)
-			p_name := cur_ident_str(p)
-			p_flags: ast.Ident_Flags
 			if intrinsics.unlikely(lexer.token_is_escaped(tok)) {
-				p_flags += {.Has_Escapes}
+				lhs = _finish_dot_escaped_member(p, lhs, start)
+			} else {
+				p_span := lexer.token_span(tok)
+				p_name := lexer.token_raw_unchecked(&p.lex, tok)
+				lhs = alloc_static_member_expr(p, sp.from_bounds(start, p_span.end), false, lhs, p_span, {}, p_name)
+				bump_any(p)
 			}
-			lhs = alloc_static_member_expr(p, sp.from_bounds(start, p_span.end), false, lhs, p_span, p_flags, p_name)
-			bump_any(p)
-			continue
-		}
-		if intrinsics.likely(k == .Private_Ident) {
+		} else if intrinsics.likely(k == .Private_Ident) {
 			field := parse_private_identifier(p)
 			lhs = alloc_node(
 				p,
@@ -316,13 +407,19 @@ _finish_dot_member_chain :: #force_no_inline proc(
 				},
 				.Private_Field_Expr,
 			)
-			continue
+		} else {
+			return _finish_dot_member_slow(p, lhs)
 		}
-		return _finish_dot_member_slow(p, lhs)
+		if cur_kind(p) != .Dot {
+			break
+		}
 	}
 	after_k := cur_kind(p)
 	if _LEAF_EXPR_STOP_LUT[u8(after_k)] {
 		return lhs
+	}
+	if after_k == .L_Paren {
+		return _finish_direct_call(p, lhs, start)
 	}
 	if after_k == .Eq {
 		if m, ok := lhs.(^ast.Static_Member_Expr); ok {
@@ -343,8 +440,7 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds
 
 	// 1-frame Leaf Ident/Literal/Member + Delimiter/Assign Early-Exit BEFORE enter_depth (leaves never recurse!).
 	if intrinsics.likely(!(.Has_Annotations in p.lex.fast_flags)) {
-		#partial switch tok.kind {
-		case .Ident:
+		if tok.kind == .Ident {
 			ident_span := lexer.token_span(tok)
 			name := cur_plain_ident_str(p)
 			bump_any(p)
@@ -352,17 +448,29 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds
 			if _LEAF_EXPR_STOP_LUT[u8(next_k)] {
 				return alloc_ident_ref(p, ident_span, name)
 			}
-			if next_k == .Dot {
-				return _finish_dot_member_chain(p, alloc_ident_ref(p, ident_span, name), start)
-			}
-			if next_k == .Eq {
-				return _finish_simple_assign(p, alloc_ident_ref(p, ident_span, name), start)
-			}
 			if intrinsics.unlikely(next_k == .Arrow) && !lexer.token_is_on_new_line(p.cur_tok) {
 				return _parse_simple_ident_arrow(p, start, name, ident_span)
 			}
-			return _finish_assignment_from_primary(p, alloc_ident_ref(p, ident_span, name), start)
+			ref := alloc_ident_ref(p, ident_span, name)
+			if next_k == .Dot {
+				return _finish_dot_member_chain(p, ref, start)
+			}
+			if next_k == .L_Paren {
+				return _finish_direct_call(p, ref, start)
+			}
+			if next_k == .Eq {
+				return _finish_simple_assign(p, ref, start)
+			}
+			return _finish_assignment_from_primary(p, ref, start)
+		}
 
+		start_kind := _ASSIGN_START_LUT[u8(tok.kind)]
+		if intrinsics.likely(start_kind == .Slow) {
+			return _parse_assignment_expression_slow(p, start)
+		}
+		switch start_kind {
+		case .Slow:
+			unreachable()
 		case .Str:
 			lit := parse_string_literal(p)
 			if intrinsics.likely(_LEAF_EXPR_STOP_LUT[u8(cur_kind(p))]) {
@@ -370,7 +478,7 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds
 			}
 			return _finish_assignment_from_primary(p, lit, start)
 
-		case .Decimal, .Float, .Binary, .Octal, .Hex, .Pos_Exp, .Neg_Exp:
+		case .Num:
 			lit := parse_numeric_literal(p)
 			if intrinsics.likely(_LEAF_EXPR_STOP_LUT[u8(cur_kind(p))]) {
 				return lit
@@ -390,19 +498,14 @@ parse_assignment_expression_or_higher :: proc(p: ^Parser) -> ast.Expr #no_bounds
 			}
 			return _finish_assignment_from_primary(p, node, start)
 
-		case .True:
+		case .Bool:
 			reject_escaped_keyword(p, tok)
 			bump_any(p)
-			node := alloc_node(p, ast.Boolean_Literal{span = lexer.token_span(tok), value = true}, .Boolean_Literal)
-			if intrinsics.likely(_LEAF_EXPR_STOP_LUT[u8(cur_kind(p))]) {
-				return node
-			}
-			return _finish_assignment_from_primary(p, node, start)
-
-		case .False:
-			reject_escaped_keyword(p, tok)
-			bump_any(p)
-			node := alloc_node(p, ast.Boolean_Literal{span = lexer.token_span(tok), value = false}, .Boolean_Literal)
+			node := alloc_node(
+				p,
+				ast.Boolean_Literal{span = lexer.token_span(tok), value = tok.kind == .True},
+				.Boolean_Literal,
+			)
 			if intrinsics.likely(_LEAF_EXPR_STOP_LUT[u8(cur_kind(p))]) {
 				return node
 			}
@@ -446,8 +549,7 @@ _parse_assignment_expression_slow :: #force_no_inline proc(p: ^Parser, start: u3
 					return expr
 				}
 				lhs := parse_binary_expression_rest(p, expr, start, false, .Lowest)
-				k := cur_kind(p)
-				if k != .Arrow && k != .Question && !lexer.kind_is_assignment_op(k) {
+				if !_AFTER_BINARY_LUT[u8(cur_kind(p))] {
 					return lhs
 				}
 				return parse_assignment_after_binary(p, lhs, start, false)
@@ -456,8 +558,7 @@ _parse_assignment_expression_slow :: #force_no_inline proc(p: ^Parser, start: u3
 			lhs := parse_jsx_operand(p)
 			lhs = parse_update_expression_postfix(p, lhs, start)
 			lhs = parse_binary_expression_rest(p, lhs, start, false, .Lowest)
-			k := cur_kind(p)
-			if k != .Arrow && k != .Question && !lexer.kind_is_assignment_op(k) {
+			if !_AFTER_BINARY_LUT[u8(cur_kind(p))] {
 				return lhs
 			}
 			return parse_assignment_after_binary(p, lhs, start, false)
@@ -482,8 +583,7 @@ _parse_assignment_expression_slow :: #force_no_inline proc(p: ^Parser, start: u3
 
 	nse_start, nse_end, has_nse := peek_no_side_effects_comment(p)
 	lhs := parse_binary_expression_or_higher(p, .Lowest)
-	k := cur_kind(p)
-	if k != .Arrow && k != .Question && !lexer.kind_is_assignment_op(k) {
+	if !_AFTER_BINARY_LUT[u8(cur_kind(p))] {
 		return lhs
 	}
 	lhs_parenthesized := _is_expr_parenthesized(lhs, start)
@@ -756,6 +856,8 @@ _parse_binary_rhs :: #force_no_inline proc(
 			bump_any(p)
 		} else if tok.kind == .Decimal {
 			lhs = parse_numeric_literal(p)
+		} else if tok.kind == .Str {
+			lhs = parse_string_literal(p)
 		}
 		if lhs != nil {
 			k := cur_kind(p)
@@ -971,7 +1073,7 @@ parse_binary_expression_rest :: proc(
 		rhs := _parse_binary_rhs(p, prec)
 		node_span := end_span(p, lhs_start)
 		if intrinsics.unlikely(has_any_error(p)) {
-			node_span = span_enclosing(node_span, ast.expr_span(lhs), ast.expr_span(rhs))
+			node_span = _enclose_binary_span_cold(node_span, lhs, rhs)
 		}
 
 		if intrinsics.likely(prec > .Logical_And) {

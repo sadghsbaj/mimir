@@ -245,6 +245,74 @@ parse_object_pattern :: #force_no_inline proc(p: ^Parser) -> ^ast.Object_Pattern
 }
 
 @(private = "file", require_results)
+_parse_object_pattern_rest :: #force_no_inline proc(
+	p: ^Parser,
+) -> (
+	rest: ^ast.Binding_Rest_Element,
+	should_continue: bool,
+) {
+	rest_start := cur_start(p)
+	bump_any(p) // consume `...`
+
+	arg: ast.Binding_Pattern
+	if at(p, .L_Curly) || at(p, .L_Brack) {
+		bad := parse_binding_pattern(p)
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_REST_TARGET,
+			ast.pattern_span(bad),
+			"object_rest_must_be_identifier",
+			expected = "identifier",
+		)
+		arg = bad
+	} else {
+		arg = parse_binding_pattern(p)
+	}
+
+	if at(p, .Eq) {
+		_ = error_at(
+			p,
+			diag.DIAG_P_INVALID_REST_TARGET,
+			lexer.token_span(p.cur_tok),
+			"rest_element_initializer",
+			hint = "remove_default_value",
+		)
+		bump_any(p)
+		_ = parse_assignment_expression_or_higher(p)
+	}
+
+	rest_span := span_enclosing(end_span(p, rest_start), ast.pattern_span(arg))
+	rest = alloc_node(
+		p,
+		ast.Binding_Rest_Element{span = rest_span, argument = arg},
+		.Binding_Rest_Element,
+	)
+
+	if at(p, .Comma) {
+		comma_span := lexer.token_span(p.cur_tok)
+		bump_any(p)
+		if at(p, .R_Curly) {
+			_ = error_at(
+				p,
+				diag.DIAG_P_REST_TRAILING_COMMA,
+				comma_span,
+				"rest_trailing_comma",
+				hint = "remove_trailing_comma",
+			)
+			return rest, false
+		}
+		_ = error_at(
+			p,
+			diag.DIAG_P_SPREAD_LAST_ELEMENT,
+			rest.span,
+			"rest_must_be_last",
+		)
+		return rest, true
+	}
+	return rest, false
+}
+
+@(private = "file", require_results)
 _parse_object_pattern_multi :: #force_no_inline proc(
 	p: ^Parser,
 	start: u32,
@@ -257,7 +325,7 @@ _parse_object_pattern_multi :: #force_no_inline proc(
 	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
 	defer ctx_restore(p, prev_ctx)
 
-	props: Small_Buf(ast.Binding_Property, 4) = ---
+	props: Small_Buf(ast.Binding_Property, 6) = ---
 	small_buf_init(&props)
 	rest: ^ast.Binding_Rest_Element = nil
 	continue_loop := true
@@ -265,7 +333,27 @@ _parse_object_pattern_multi :: #force_no_inline proc(
 	if has_first {
 		if slot0 := small_buf_push_slot(&props, p.a); intrinsics.likely(slot0 != nil) {
 			if first_needs_finish {
-				_finish_plain_ident_binding_property_into(p, slot0, first_key_span, first_key_name)
+				if at(p, .Eq) && intrinsics.likely(!has_fatal_error(p)) {
+					bump_any(p) // consume `=`
+					binding := alloc_binding_ident(p, first_key_span, first_key_name)
+					right := parse_assignment_expression_or_higher(p)
+					prop_span := end_span(p, first_key_span.start)
+					if intrinsics.unlikely(has_any_error(p)) {
+						prop_span = span_enclosing(prop_span, first_key_span, ast.expr_span(right))
+					}
+					asgn := alloc_node(
+						p,
+						ast.Assignment_Pattern{
+							span  = prop_span,
+							left  = binding,
+							right = right,
+						},
+						.Assignment_Pattern,
+					)
+					init_binding_property_ident_slot(p, slot0, prop_span, true, first_key_span, {}, first_key_name, asgn)
+				} else {
+					_finish_plain_ident_binding_property_slow_into(p, slot0, first_key_span, first_key_name)
+				}
 				continue_loop = eat(p, .Comma)
 			} else {
 				binding := alloc_binding_ident(p, first_key_span, first_key_name)
@@ -277,64 +365,69 @@ _parse_object_pattern_multi :: #force_no_inline proc(
 		}
 	}
 
-	for continue_loop && !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
-		if at(p, .Dot3) {
-			rest_start := cur_start(p)
+	for continue_loop && !has_fatal_error(p) {
+		tok := p.cur_tok
+		k := tok.kind
+		// Fast path for unescaped plain identifier properties (`{ title, items, disabled = false }`):
+		// avoids `_parse_binding_property_slow_into`, `parse_property_key`, and redundant comma re-checks.
+		if intrinsics.likely(k == .Ident && !lexer.token_is_escaped(tok)) {
+			key_span := lexer.token_span(tok)
+			key_name := lexer.token_raw_unchecked(&p.lex, tok)
 			bump_any(p)
-
-			arg: ast.Binding_Pattern
-			if at(p, .L_Curly) || at(p, .L_Brack) {
-				bad := parse_binding_pattern(p)
-				_ = error_at(
-					p,
-					diag.DIAG_P_INVALID_REST_TARGET,
-					ast.pattern_span(bad),
-					"object_rest_must_be_identifier",
-					expected = "identifier",
-				)
-				arg = bad
-			} else {
-				arg = parse_binding_pattern(p)
+			slot := small_buf_push_slot(&props, p.a)
+			if intrinsics.unlikely(slot == nil) {
+				handle_oom(p)
+				break
 			}
-
-			if at(p, .Eq) {
-				_ = error_at(
-					p,
-					diag.DIAG_P_INVALID_REST_TARGET,
-					lexer.token_span(p.cur_tok),
-					"rest_element_initializer",
-					hint = "remove_default_value",
-				)
-				bump_any(p)
-				_ = parse_assignment_expression_or_higher(p)
+			next_k := cur_kind(p)
+			if next_k == .Comma {
+				bump_any(p) // consume `,`
+				binding := alloc_binding_ident(p, key_span, key_name)
+				init_binding_property_ident_slot(p, slot, key_span, true, key_span, {}, key_name, binding)
+				continue
 			}
-
-			rest_span := span_enclosing(end_span(p, rest_start), ast.pattern_span(arg))
-			rest = alloc_node(
-				p,
-				ast.Binding_Rest_Element{span = rest_span, argument = arg},
-				.Binding_Rest_Element,
-			)
-
-			if at(p, .Comma) {
-				comma_span := lexer.token_span(p.cur_tok)
-				bump_any(p)
-				if at(p, .R_Curly) {
-					_ = error_at(
-						p,
-						diag.DIAG_P_REST_TRAILING_COMMA,
-						comma_span,
-						"rest_trailing_comma",
-						hint = "remove_trailing_comma",
-					)
+			if next_k == .R_Curly {
+				binding := alloc_binding_ident(p, key_span, key_name)
+				init_binding_property_ident_slot(p, slot, key_span, true, key_span, {}, key_name, binding)
+				break
+			}
+			if next_k == .Eq {
+				bump_any(p) // consume `=`
+				binding := alloc_binding_ident(p, key_span, key_name)
+				right := parse_assignment_expression_or_higher(p)
+				prop_span := end_span(p, key_span.start)
+				if intrinsics.unlikely(has_any_error(p)) {
+					prop_span = span_enclosing(prop_span, key_span, ast.expr_span(right))
+				}
+				asgn := alloc_node(
+					p,
+					ast.Assignment_Pattern{
+						span  = prop_span,
+						left  = binding,
+						right = right,
+					},
+					.Assignment_Pattern,
+				)
+				init_binding_property_ident_slot(p, slot, prop_span, true, key_span, {}, key_name, asgn)
+				if !eat(p, .Comma) {
 					break
 				}
-				_ = error_at(
-					p,
-					diag.DIAG_P_SPREAD_LAST_ELEMENT,
-					rest.span,
-					"rest_must_be_last",
-				)
+				continue
+			}
+			_finish_plain_ident_binding_property_slow_into(p, slot, key_span, key_name)
+			if !eat(p, .Comma) {
+				break
+			}
+			continue
+		}
+
+		if k == .R_Curly || k == .Eof || k == .Host_Stop {
+			break
+		}
+		if k == .Dot3 {
+			should_continue: bool
+			rest, should_continue = _parse_object_pattern_rest(p)
+			if should_continue {
 				continue
 			}
 			break
@@ -345,7 +438,7 @@ _parse_object_pattern_multi :: #force_no_inline proc(
 			handle_oom(p)
 			break
 		}
-		_parse_binding_property_into(p, slot)
+		_parse_binding_property_slow_into(p, slot)
 
 		if !eat(p, .Comma) {
 			break
@@ -355,11 +448,13 @@ _parse_object_pattern_multi :: #force_no_inline proc(
 	_ = expect_closing(p, .R_Curly, open_span)
 	pat_span := end_span(p, start)
 	prop_slice := small_buf_finish(p, &props)
-	if len(prop_slice) > 0 {
-		pat_span = span_enclosing(pat_span, prop_slice[len(prop_slice) - 1].span)
-	}
-	if rest != nil {
-		pat_span = span_enclosing(pat_span, rest.span)
+	if intrinsics.unlikely(has_any_error(p)) {
+		if len(prop_slice) > 0 {
+			pat_span = span_enclosing(pat_span, prop_slice[len(prop_slice) - 1].span)
+		}
+		if rest != nil {
+			pat_span = span_enclosing(pat_span, rest.span)
+		}
 	}
 	return alloc_node(
 		p,
@@ -1038,7 +1133,7 @@ _validate_param_property_binding :: #force_no_inline proc(p: ^Parser, pat: ast.B
 // --- File-private helpers ---
 
 @(private = "file")
-_finish_plain_ident_binding_property_into :: proc(
+_finish_plain_ident_binding_property_slow_into :: #force_no_inline proc(
 	p: ^Parser,
 	slot: ^ast.Binding_Property,
 	key_span: sp.Span,
@@ -1080,7 +1175,7 @@ _finish_plain_ident_binding_property_into :: proc(
 }
 
 @(private = "file")
-_parse_binding_property_into :: proc(p: ^Parser, slot: ^ast.Binding_Property) {
+_parse_binding_property_slow_into :: #force_no_inline proc(p: ^Parser, slot: ^ast.Binding_Property) {
 	prop_start := cur_start(p)
 	key_tok := p.cur_tok
 
