@@ -2,6 +2,7 @@
 package lexer
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 import "core:unicode/utf8"
 import "mimir:span"
@@ -272,22 +273,24 @@ trivia_add_line_comment :: proc(
 		span = span.from_bounds(host_start, host_end),
 		kind = kind,
 	}
-	cs := comment_content_span(c)
-	local_start := cs.start - base_offset
-	local_end := cs.end - base_offset
+	prefix_len: u32 = 2
+	if intrinsics.unlikely(kind != .Line) {
+		prefix_len = 4 if kind == .Html_Open else 3
+	}
+	local_start := min(host_start + prefix_len, host_end) - base_offset
+	local_end := host_end - base_offset
 	content_str := source_text[local_start:local_end]
 	content_bytes := transmute([]u8)content_str
 
 	c.annotation = comment_content(content_bytes, false, has_legal_tag, content_str)
 
-	flags: syntax.Comment_Flags = {.Followed_By_Newline}
-	if .Saw_Newline_For_Comment in pending^ {
-		flags += {.Preceded_By_Newline}
-	}
-	if kind == .Line && len(content_bytes) > 0 && content_bytes[0] == '/' {
-		flags += {.Is_Triple_Slash}
-	}
-	c.flags = flags
+	prec_nl := .Saw_Newline_For_Comment in pending^
+	is_triple := kind == .Line && len(content_bytes) > 0 && content_bytes[0] == '/'
+	flag_bits :=
+		(u8(1) << u8(syntax.Comment_Flag.Followed_By_Newline)) |
+		(u8(prec_nl) << u8(syntax.Comment_Flag.Preceded_By_Newline)) |
+		(u8(is_triple) << u8(syntax.Comment_Flag.Is_Triple_Slash))
+	c.flags = transmute(syntax.Comment_Flags)flag_bits
 
 	becomes_trailing := _should_be_treated_as_trailing_comment(tb, pending^) && !_should_stay_leading(c)
 	pending^ += {.Saw_Newline, .Saw_Newline_For_Comment}
@@ -319,22 +322,21 @@ trivia_add_block_comment :: proc(
 		span = span.from_bounds(host_start, host_end),
 		kind = kind,
 	}
-	cs := comment_content_span(c)
-	local_start := cs.start - base_offset
-	local_end := cs.end - base_offset
+	content_start := min(host_start + 2, host_end)
+	content_end := host_end - 2 if host_end >= content_start + 2 else content_start
+	local_start := content_start - base_offset
+	local_end := content_end - base_offset
 	content_str := source_text[local_start:local_end]
 	content_bytes := transmute([]u8)content_str
 
 	c.annotation = comment_content(content_bytes, true, has_legal_tag, content_str)
 
-	flags: syntax.Comment_Flags
-	if .Saw_Newline_For_Comment in pending^ {
-		flags += {.Preceded_By_Newline}
-	}
-	if c.annotation == .Jsdoc || c.annotation == .Jsdoc_Legal {
-		flags += {.Is_Jsdoc}
-	}
-	c.flags = flags
+	prec_nl := .Saw_Newline_For_Comment in pending^
+	is_jsdoc := (u8(c.annotation) - u8(Comment_Annotation.Jsdoc)) <= 1
+	flag_bits :=
+		(u8(is_jsdoc) << u8(syntax.Comment_Flag.Is_Jsdoc)) |
+		(u8(prec_nl) << u8(syntax.Comment_Flag.Preceded_By_Newline))
+	c.flags = transmute(syntax.Comment_Flags)flag_bits
 
 	pending^ -= {.Saw_Newline_For_Comment}
 
@@ -388,8 +390,8 @@ comment_content :: proc "contextless" (
 	}
 	if first == '*' && is_block {
 		all_stars := true
-		for b in bytes {
-			if b != '*' {
+		for i := 1; i < len(bytes); i += 1 {
+			if bytes[i] != '*' {
 				all_stars = false
 				break
 			}
@@ -401,7 +403,7 @@ comment_content :: proc "contextless" (
 	}
 
 	start := 0
-	for start < len(bytes) && _is_ascii_ws(bytes[start]) {
+	for start < len(bytes) && (COMMENT_BYTE_LUT[bytes[start]] & COMMENT_BYTE_WS) != 0 {
 		start += 1
 	}
 	if start >= len(bytes) {
@@ -409,7 +411,7 @@ comment_content :: proc "contextless" (
 	}
 
 	first_non_ws := bytes[start]
-	if ANNOTATION_START_TABLE[first_non_ws] {
+	if (COMMENT_BYTE_LUT[first_non_ws] & COMMENT_BYTE_ANN) != 0 {
 		if ann, matched := _annotation_content(bytes, start, content_str); matched {
 			return ann
 		}
@@ -420,47 +422,97 @@ comment_content :: proc "contextless" (
 
 // --- Internal helpers ---
 
-// 256-byte LUT marking bytes that can start a comment annotation (plus all non-ASCII >= 0x80).
+@(private = "file")
+COMMENT_BYTE_WS :: u8(1 << 0)
+
+@(private = "file")
+COMMENT_BYTE_ANN :: u8(1 << 1)
+
+// 256-byte LUT classifying ASCII comment trim whitespace and bytes that can start a comment annotation.
 @(private = "file", rodata)
-ANNOTATION_START_TABLE := [256]bool{
-	'@' = true,
-	'#' = true,
-	'w' = true,
-	't' = true,
-	'v' = true,
-	'c' = true,
-	'n' = true,
-	'i' = true,
-	0x80 ..= 0xFF = true,
+COMMENT_BYTE_LUT := [256]u8{
+	' '           = COMMENT_BYTE_WS,
+	'\t'          = COMMENT_BYTE_WS,
+	'\n'          = COMMENT_BYTE_WS,
+	'\r'          = COMMENT_BYTE_WS,
+	'\f'          = COMMENT_BYTE_WS,
+	'@'           = COMMENT_BYTE_ANN,
+	'#'           = COMMENT_BYTE_ANN,
+	'w'           = COMMENT_BYTE_ANN,
+	't'           = COMMENT_BYTE_ANN,
+	'v'           = COMMENT_BYTE_ANN,
+	'c'           = COMMENT_BYTE_ANN,
+	'n'           = COMMENT_BYTE_ANN,
+	'i'           = COMMENT_BYTE_ANN,
+	0x80 ..= 0xFF = COMMENT_BYTE_ANN,
+}
+
+#assert(u8(Comment_Annotation.Jsdoc_Legal) == u8(Comment_Annotation.Jsdoc) + 1)
+#assert(u8(Comment_Annotation.Pure_Not_Applied) == u8(Comment_Annotation.Pure) + 1)
+#assert(u8(Comment_Annotation.No_Side_Effects_Not_Applied) == u8(Comment_Annotation.No_Side_Effects) + 1)
+
+@(private = "file")
+_push_comment :: #force_inline proc(tb: ^Trivia_Builder, c: Trivia_Comment) #no_bounds_check {
+	raw := (^runtime.Raw_Dynamic_Array)(&tb.comments)
+	cur_len := raw.len
+	_set_annotation_flags(tb, c.annotation, cur_len)
+	if intrinsics.likely(cur_len < raw.cap) {
+		([^]Trivia_Comment)(raw.data)[cur_len] = c
+		raw.len = cur_len + 1
+		return
+	}
+	_push_comment_grow(tb, c)
+}
+
+@(private = "file", cold)
+_push_comment_grow :: #force_no_inline proc(tb: ^Trivia_Builder, c: Trivia_Comment) {
+	_, _ = non_zero_append(&tb.comments, c)
 }
 
 @(private = "file")
-_push_comment :: proc(tb: ^Trivia_Builder, c: Trivia_Comment) {
-	_set_annotation_flags(tb, c.annotation, len(tb.comments))
-	_, _ = append(&tb.comments, c)
-}
-
-@(private = "file")
-_set_annotation_flags :: proc "contextless" (
+_set_annotation_flags :: #force_inline proc "contextless" (
 	tb: ^Trivia_Builder,
 	ann: Comment_Annotation,
 	index: int,
 ) {
-	slot := -1
-	#partial switch ann {
-	case .Pure, .Pure_Not_Applied:
-		slot = 0
-	case .No_Side_Effects, .No_Side_Effects_Not_Applied:
-		slot = 1
-	case:
-		return
-	}
-
 	idx := u32(index)
-	if tb.annotation_comments.ends[slot] == 0 {
-		tb.annotation_comments.starts[slot] = idx
+	next := idx + 1
+	raw_ann := u8(ann)
+	is_pure := (raw_ann - u8(Comment_Annotation.Pure)) <= 1
+	is_nse := (raw_ann - u8(Comment_Annotation.No_Side_Effects)) <= 1
+
+	when ODIN_ENDIAN == .Little {
+		// Single 64-bit loads/stores prevent 4B+4B -> 8B Store-to-Load Forwarding stalls when
+		// callers immediately inspect `annotation_comments.ends != {}`.
+		ends_u64 := intrinsics.unaligned_load((^u64)(&tb.annotation_comments.ends))
+		starts_u64 := intrinsics.unaligned_load((^u64)(&tb.annotation_comments.starts))
+		e0 := u32(ends_u64)
+		e1 := u32(ends_u64 >> 32)
+		s0 := u32(starts_u64)
+		s1 := u32(starts_u64 >> 32)
+
+		set_s0 := (u32(is_pure) & u32(e0 == 0)) != 0
+		set_s1 := (u32(is_nse) & u32(e1 == 0)) != 0
+
+		new_e0 := next if is_pure else e0
+		new_e1 := next if is_nse else e1
+		new_s0 := idx if set_s0 else s0
+		new_s1 := idx if set_s1 else s1
+
+		intrinsics.unaligned_store((^u64)(&tb.annotation_comments.ends), u64(new_e0) | (u64(new_e1) << 32))
+		intrinsics.unaligned_store((^u64)(&tb.annotation_comments.starts), u64(new_s0) | (u64(new_s1) << 32))
+	} else {
+		e0 := tb.annotation_comments.ends[0]
+		e1 := tb.annotation_comments.ends[1]
+		s0 := tb.annotation_comments.starts[0]
+		s1 := tb.annotation_comments.starts[1]
+
+		set_s0 := (u32(is_pure) & u32(e0 == 0)) != 0
+		set_s1 := (u32(is_nse) & u32(e1 == 0)) != 0
+
+		tb.annotation_comments.ends = {next if is_pure else e0, next if is_nse else e1}
+		tb.annotation_comments.starts = {idx if set_s0 else s0, idx if set_s1 else s1}
 	}
-	tb.annotation_comments.ends[slot] = idx + 1
 }
 
 @(private = "file")
@@ -594,24 +646,25 @@ _should_be_treated_as_trailing_comment :: #force_inline proc "contextless" (
 	return k != .Eq && k != .L_Paren && k != .Colon
 }
 
+@(private = "file")
+_STAY_LEADING_MASK :: u32(
+	(1 << u8(Comment_Annotation.Legal)) |
+	(1 << u8(Comment_Annotation.Jsdoc_Legal)) |
+	(1 << u8(Comment_Annotation.Pure)) |
+	(1 << u8(Comment_Annotation.Pure_Not_Applied)) |
+	(1 << u8(Comment_Annotation.No_Side_Effects)) |
+	(1 << u8(Comment_Annotation.No_Side_Effects_Not_Applied)) |
+	(1 << u8(Comment_Annotation.Property_Key)),
+)
+
 @(private = "file", require_results)
 _should_stay_leading :: #force_inline proc "contextless" (c: Trivia_Comment) -> bool {
-	#partial switch c.annotation {
-	case .Legal,
-	     .Jsdoc_Legal,
-	     .Pure,
-	     .Pure_Not_Applied,
-	     .No_Side_Effects,
-	     .No_Side_Effects_Not_Applied,
-	     .Property_Key:
-		return true
-	}
-	return false
+	return ((u32(1) << u32(c.annotation)) & _STAY_LEADING_MASK) != 0
 }
 
 @(private = "file", require_results)
 _is_ascii_ws :: #force_inline proc "contextless" (b: u8) -> bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+	return (COMMENT_BYTE_LUT[b] & COMMENT_BYTE_WS) != 0
 }
 
 @(private = "file", require_results)
