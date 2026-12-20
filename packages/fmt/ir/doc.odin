@@ -75,6 +75,7 @@ Doc_Builder :: struct {
 	a:                    ^arena.Arena,
 	cmds:                 []Doc_Cmd,
 	open_groups_overflow: []u32,
+	text_bytes:           u64,
 	len:                  u32,
 	cap:                  u32,
 	next_group_id:        u32,
@@ -82,6 +83,7 @@ Doc_Builder :: struct {
 	open_groups_len:      u32,
 	expand_floor:         u32,
 	oom_hit:              bool,
+	has_group_id_ref:     bool,
 	open_groups_inline:   [DOC_OPEN_GROUPS_INLINE]u32,
 }
 
@@ -92,8 +94,18 @@ doc_builder_init :: proc "contextless" (
 	a: ^arena.Arena,
 	initial_cap: u32 = DOC_DEFAULT_CAP,
 ) -> bool {
-	b^ = {}
 	b.a = a
+	b.cmds = nil
+	b.open_groups_overflow = nil
+	b.text_bytes = 0
+	b.len = 0
+	b.cap = 0
+	b.next_group_id = 0
+	b.comment_count = 0
+	b.open_groups_len = 0
+	b.expand_floor = 0
+	b.oom_hit = false
+	b.has_group_id_ref = false
 	if a == nil {
 		b.oom_hit = true
 		return false
@@ -118,12 +130,14 @@ doc_builder_init :: proc "contextless" (
 
 // Resets logical builder state while keeping allocated backing buffers for reuse on the same arena.
 doc_builder_reset :: proc "contextless" (b: ^Doc_Builder) {
+	b.text_bytes = 0
 	b.len = 0
 	b.next_group_id = 0
 	b.comment_count = 0
 	b.open_groups_len = 0
 	b.expand_floor = 0
 	b.oom_hit = (b.a == nil)
+	b.has_group_id_ref = false
 }
 
 // Returns the emitted command slice.
@@ -142,42 +156,62 @@ doc_next_group_id :: #force_inline proc "contextless" (b: ^Doc_Builder) -> u32 {
 	return b.next_group_id
 }
 
-// Computes UTF-8 display width (codepoint count) with a fast ASCII loop.
+// Computes UTF-8 display width (codepoint count) with an 8-byte SWAR ASCII fast path.
 @(require_results)
 doc_width_utf8 :: proc "contextless" (s: string) -> u32 #no_bounds_check {
 	n := len(s)
 	if n == 0 {
 		return 0
 	}
-	bytes := transmute([]u8)s
+	ptr := raw_data(s)
 	i := 0
-	for i < n {
-		if bytes[i] >= 0x80 {
+	for i + 8 <= n {
+		word := intrinsics.unaligned_load((^u64)(ptr[i:]))
+		if (word & 0x8080808080808080) != 0 {
 			break
 		}
-		i += 1
+		i += 8
 	}
-	if i == n {
-		return u32(n)
+	if i + 4 <= n {
+		word4 := intrinsics.unaligned_load((^u32)(ptr[i:]))
+		if (word4 & 0x80808080) == 0 {
+			i += 4
+		}
 	}
-	width := u32(i)
 	for i < n {
-		if (bytes[i] & 0xC0) != 0x80 {
-			width += 1
+		if ptr[i] >= 0x80 {
+			width := u32(i)
+			for i < n {
+				if (ptr[i] & 0xC0) != 0x80 {
+					width += 1
+				}
+				i += 1
+			}
+			return width
 		}
 		i += 1
 	}
-	return width
+	return u32(n)
 }
 
 // Emits single-line text borrowing `s` zero-copy.
-doc_text :: #force_inline proc "contextless" (b: ^Doc_Builder, s: string) {
-	if len(s) == 0 {
+doc_text :: #force_inline proc "contextless" (b: ^Doc_Builder, s: string) #no_bounds_check {
+	n := len(s)
+	if n == 0 {
 		return
 	}
+	w: u32
+	if n == 1 && raw_data(s)[0] < 0x80 {
+		w = 1
+	} else if n == 2 && (raw_data(s)[0] | raw_data(s)[1]) < 0x80 {
+		w = 2
+	} else {
+		w = doc_width_utf8(s)
+	}
+	b.text_bytes += u64(n)
 	_ = _doc_push(b, Doc_Cmd{
 		text  = s,
-		aux_a = doc_width_utf8(s),
+		aux_a = w,
 		kind  = .Text,
 	})
 }
@@ -196,6 +230,7 @@ doc_text_owned :: proc "contextless" (b: ^Doc_Builder, s: string) {
 		b.oom_hit = true
 		return
 	}
+	b.text_bytes += u64(len(cloned))
 	_ = _doc_push(b, Doc_Cmd{
 		text  = cloned,
 		aux_a = doc_width_utf8(cloned),
@@ -211,6 +246,7 @@ doc_verbatim :: proc "contextless" (b: ^Doc_Builder, s: string) {
 	has_nl := _has_newline(s)
 	flags := DOC_FLAG_MULTILINE if has_nl else u8(0)
 	width := u32(0) if has_nl else doc_width_utf8(s)
+	b.text_bytes += u64(len(s))
 	_ = _doc_push(b, Doc_Cmd{
 		text  = s,
 		aux_a = width,
@@ -386,6 +422,9 @@ doc_align_end :: proc "contextless" (b: ^Doc_Builder, m: Doc_Mark) {
 @(require_results)
 doc_if_break_begin :: proc "contextless" (b: ^Doc_Builder, group_id: u32 = 0) -> Doc_If_Break {
 	prev_floor := b.expand_floor
+	if group_id != 0 {
+		b.has_group_id_ref = true
+	}
 	idx := _doc_push(b, Doc_Cmd{
 		aux_a = 0,
 		aux_b = group_id,

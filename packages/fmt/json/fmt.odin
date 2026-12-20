@@ -1,6 +1,8 @@
 #+vet explicit-allocators
 package fmt_json
 
+import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 import "mimir:arena"
 import "mimir:diag"
@@ -42,11 +44,13 @@ format_json :: proc(
 
 	norm_opts := ir.normalize_format_options(opts)
 
+	est_reserve := max(uint(1 * mem.Megabyte), uint(len(src)) * 6)
+	est_commit := min(est_reserve, max(uint(64 * mem.Kilobyte), uint(len(src)) * 5))
 	scratch: arena.Arena
 	if init_err := arena.init(&scratch, arena.Arena_Options{
 		mode         = .Growing_VM,
-		reserve_size = 1 * mem.Megabyte,
-		commit_size  = 64 * mem.Kilobyte,
+		reserve_size = est_reserve,
+		commit_size  = est_commit,
 	}); init_err != nil {
 		_emit_fmt_error(
 			diags,
@@ -129,6 +133,65 @@ format_json :: proc(
 	doc := parse_res.doc
 	comments_in := u32(len(doc.comments))
 
+	// Fast path: comment-free JSON / JSONC formats directly into a pre-sized buffer
+	// with O(1) bounded flat-width lookahead, producing byte-for-byte identical output
+	// to the Doc-IR path without allocating Doc_Cmd arrays.
+	if comments_in == 0 {
+		direct_scratch_alloc := alloc if alloc.procedure != nil else arena.allocator(&scratch)
+		output, direct_ok := _format_pure_json_direct(
+			src,
+			&doc.root,
+			norm_opts,
+			out_arena,
+			direct_scratch_alloc,
+		)
+		if !direct_ok {
+			_emit_fmt_error(
+				diags,
+				source_id,
+				sp.SPAN_EMPTY,
+				ir.DIAG_F_OOM,
+				"fmt.json.oom",
+				"failed to print formatted JSON output",
+			)
+			return ir.Format_Result{ok = false}
+		}
+		return ir.Format_Result{
+			output       = output,
+			comments_in  = 0,
+			comments_out = 0,
+			changed      = output != src,
+			ok           = true,
+		}
+	}
+
+	return _format_via_doc_ir(
+		src,
+		doc,
+		norm_opts,
+		is_jsonc,
+		&scratch,
+		out_arena,
+		diags,
+		source_id,
+		alloc,
+	)
+}
+
+@(private = "package", require_results)
+_format_via_doc_ir :: proc(
+	src: string,
+	doc: ^json.Document,
+	norm_opts: ir.Format_Options,
+	is_jsonc: bool,
+	scratch: ^arena.Arena,
+	out_arena: ^arena.Arena,
+	diags: ^diag.Diag_Bag,
+	source_id: sp.Source_Id,
+	alloc: mem.Allocator,
+) -> ir.Format_Result {
+	comments_in := u32(len(doc.comments))
+
 	f := Formatter{
 		src      = src,
 		comments = doc.comments,
@@ -137,7 +200,7 @@ format_json :: proc(
 
 	// Estimate Doc-IR capacity proportional to input size to minimize builder reallocations.
 	est_cap := max(ir.DOC_DEFAULT_CAP, u32(min(len(src) / 2 + 32, 65536)))
-	if !ir.doc_builder_init(&f.b, &scratch, est_cap) {
+	if !ir.doc_builder_init(&f.b, scratch, est_cap) {
 		_emit_fmt_error(
 			diags,
 			source_id,
@@ -200,7 +263,7 @@ format_json :: proc(
 		}
 	}
 
-	print_scratch_alloc := alloc if alloc.procedure != nil else arena.allocator(&scratch)
+	print_scratch_alloc := alloc if alloc.procedure != nil else arena.allocator(scratch)
 	output, print_ok := ir.doc_print(&f.b, norm_opts, out_arena, print_scratch_alloc)
 	if !print_ok {
 		_emit_fmt_error(
@@ -225,6 +288,658 @@ format_json :: proc(
 		changed      = output != src,
 		ok           = true,
 	}
+}
+
+// =============================================================================
+// Direct Pure-JSON Pretty-Printer (Comment-Free Fast Path)
+// =============================================================================
+
+@(private = "file")
+DIRECT_INLINE_CAP :: 512
+
+@(private = "file", rodata)
+JSON_SPACES_64 := [64]u8{
+	' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
+	' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
+	' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
+	' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
+}
+
+@(private = "file", rodata)
+JSON_TABS_64 := [64]u8{
+	'\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t',
+	'\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t',
+	'\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t',
+	'\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t', '\t',
+}
+
+@(private = "file")
+Direct_Writer :: struct {
+	data:         [^]u8,
+	len:          int,
+	cap:          int,
+	src:          string,
+	heap_slice:   []u8,
+	alloc:        mem.Allocator,
+	line_width:   i32,
+	indent_width: u32,
+	indent_style: ir.Indent_Style,
+	oom_hit:      bool,
+}
+
+@(private = "package", require_results)
+_format_pure_json_direct :: proc(
+	src: string,
+	root: ^json.Value,
+	opts: ir.Format_Options,
+	out_arena: ^arena.Arena,
+	scratch_alloc: mem.Allocator,
+) -> (
+	output: string,
+	ok: bool,
+) {
+	inline_buf: [DIRECT_INLINE_CAP]u8 = ---
+	w := Direct_Writer{
+		data         = &inline_buf[0],
+		len          = 0,
+		cap          = DIRECT_INLINE_CAP,
+		src          = src,
+		alloc        = scratch_alloc,
+		line_width   = i32(opts.line_width),
+		indent_width = u32(opts.indent_width),
+		indent_style = opts.indent_style,
+	}
+	defer if len(w.heap_slice) > 0 {
+		delete(w.heap_slice, w.alloc)
+	}
+
+	est_cap := len(src) + (len(src) >> 1) + 256
+	if est_cap > DIRECT_INLINE_CAP {
+		pre_buf, pre_err := non_zero_make([]u8, est_cap, scratch_alloc)
+		if pre_err == .None {
+			w.heap_slice = pre_buf
+			w.data = raw_data(pre_buf)
+			w.cap = len(pre_buf)
+		}
+	}
+
+	_dw_write_value(&w, root, 0, 0, false)
+	if w.len > 0 {
+		_dw_byte(&w, '\n')
+	}
+	if w.oom_hit {
+		return "", false
+	}
+	if w.len == 0 {
+		return "", true
+	}
+
+	final_bytes := w.data[:w.len]
+	if out_arena != nil {
+		res, err := arena.alloc_string(out_arena, string(final_bytes))
+		if err != nil {
+			return "", false
+		}
+		return res, true
+	}
+
+	dst, err := non_zero_make([]u8, len(final_bytes), scratch_alloc)
+	if err != .None {
+		return "", false
+	}
+	mem.copy_non_overlapping(raw_data(dst), raw_data(final_bytes), len(final_bytes))
+	return string(dst), true
+}
+
+// Bounded O(line_width) lookahead checking whether `v` fits on one line within `rem` columns
+// without any intentional blank lines inside `v` or its descendants.
+@(private = "file", require_results)
+_dw_flat_fits :: proc "contextless" (src: string, v: ^json.Value, rem_in: i32) -> (rem_out: i32, fits: bool) #no_bounds_check {
+	rem := rem_in
+	if rem < 0 {
+		return -1, false
+	}
+	switch v.kind {
+	case .Null, .Bool, .Int, .Float:
+		rem -= i32(v.span.end - v.span.start)
+		return rem, rem >= 0
+
+	case .String:
+		raw := _slice(src, v.span)
+		if len(raw) > int(rem) * 4 {
+			return -1, false
+		}
+		rem -= i32(ir.doc_width_utf8(raw))
+		return rem, rem >= 0
+
+	case .Array:
+		elems, _ := json.value_array(v)
+		count := len(elems)
+		if count == 0 {
+			rem -= 2
+			return rem, rem >= 0
+		}
+		// Minimum flat width of an array with `count` elements is 3*count (1+1 brackets, 2*(count-1) seps, >=count chars).
+		if count > int(rem) || rem < 3 * i32(count) {
+			return -1, false
+		}
+		rem -= 2
+		for i in 0 ..< count {
+			if i > 0 {
+				prev_end := elems[i - 1].span.end
+				cur_start := elems[i].span.start
+				if cur_start >= prev_end + 3 && ir.has_blank_line_between(src, prev_end, cur_start) {
+					return -1, false
+				}
+				rem -= 2
+				if rem < 0 {
+					return -1, false
+				}
+			}
+			ok: bool
+			rem, ok = _dw_flat_fits(src, &elems[i], rem)
+			if !ok {
+				return -1, false
+			}
+		}
+		return rem, true
+
+	case .Object:
+		obj, ok_obj := json.value_object(v)
+		if !ok_obj || obj == nil || len(obj.members) == 0 {
+			rem -= 2
+			return rem, rem >= 0
+		}
+		members := obj.members
+		count := len(members)
+		// Minimum flat width of an object with `count` members is 2 + 7*count.
+		if count > int(rem) || rem < 2 + 7 * i32(count) {
+			return -1, false
+		}
+		rem -= 4 // "{ " and " }"
+		for i in 0 ..< count {
+			if i > 0 {
+				prev_end := members[i - 1].span.end
+				cur_start := members[i].key_span.start
+				if cur_start >= prev_end + 3 && ir.has_blank_line_between(src, prev_end, cur_start) {
+					return -1, false
+				}
+				rem -= 2
+			}
+			key_raw := _slice(src, members[i].key_span)
+			if len(key_raw) > int(rem) * 4 {
+				return -1, false
+			}
+			rem -= i32(ir.doc_width_utf8(key_raw)) + 2
+			if rem < 0 {
+				return -1, false
+			}
+			ok: bool
+			rem, ok = _dw_flat_fits(src, &members[i].value, rem)
+			if !ok {
+				return -1, false
+			}
+		}
+		return rem, true
+	}
+	return -1, false
+}
+
+@(private = "file")
+_dw_write_flat :: proc "contextless" (w: ^Direct_Writer, v: ^json.Value) #no_bounds_check {
+	switch v.kind {
+	case .Null, .Bool, .Int, .Float, .String:
+		_dw_str(w, _slice(w.src, v.span))
+
+	case .Array:
+		elems, _ := json.value_array(v)
+		count := len(elems)
+		if count == 0 {
+			_dw_2bytes(w, '[', ']')
+			return
+		}
+		_dw_byte(w, '[')
+		for i in 0 ..< count {
+			if i > 0 {
+				_dw_2bytes(w, ',', ' ')
+			}
+			elem := &elems[i]
+			#partial switch elem.kind {
+			case .Null, .Bool, .Int, .Float, .String:
+				_dw_str(w, _slice(w.src, elem.span))
+			case:
+				_dw_write_flat(w, elem)
+			}
+		}
+		_dw_byte(w, ']')
+
+	case .Object:
+		obj, ok := json.value_object(v)
+		if !ok || obj == nil || len(obj.members) == 0 {
+			_dw_2bytes(w, '{', '}')
+			return
+		}
+		members := obj.members
+		count := len(members)
+		_dw_2bytes(w, '{', ' ')
+		for i in 0 ..< count {
+			if i > 0 {
+				_dw_2bytes(w, ',', ' ')
+			}
+			m := &members[i]
+			_dw_str(w, _slice(w.src, m.key_span))
+			_dw_2bytes(w, ':', ' ')
+			val := &m.value
+			#partial switch val.kind {
+			case .Null, .Bool, .Int, .Float, .String:
+				_dw_str(w, _slice(w.src, val.span))
+			case:
+				_dw_write_flat(w, val)
+			}
+		}
+		_dw_2bytes(w, ' ', '}')
+	}
+}
+
+@(private = "file")
+_dw_write_value :: proc "contextless" (
+	w: ^Direct_Writer,
+	v: ^json.Value,
+	depth: u32,
+	col: i32,
+	has_comma: bool,
+) #no_bounds_check {
+	if intrinsics.unlikely(w.oom_hit) {
+		return
+	}
+	switch v.kind {
+	case .Null, .Bool, .Int, .Float, .String:
+		_dw_str(w, _slice(w.src, v.span))
+
+	case .Array:
+		elems, _ := json.value_array(v)
+		count := len(elems)
+		if count == 0 {
+			_dw_2bytes(w, '[', ']')
+			return
+		}
+		budget := w.line_width - col - (1 if has_comma else 0)
+		if _, fits := _dw_flat_fits(w.src, v, budget); fits {
+			_dw_write_flat(w, v)
+			return
+		}
+
+		_dw_byte(w, '[')
+		child_depth := depth + 1
+		child_col := i32(child_depth * w.indent_width)
+		_dw_nl_indent(w, child_depth)
+
+		for i in 0 ..< count {
+			elem := &elems[i]
+			elem_has_comma := i + 1 < count
+			#partial switch elem.kind {
+			case .Null, .Bool, .Int, .Float, .String:
+				_dw_str(w, _slice(w.src, elem.span))
+			case:
+				_dw_write_value(w, elem, child_depth, child_col, elem_has_comma)
+			}
+			if elem_has_comma {
+				next_start := elems[i + 1].span.start
+				if intrinsics.unlikely(next_start >= elem.span.end + 3 && ir.has_blank_line_between(w.src, elem.span.end, next_start)) {
+					_dw_comma_nl2_indent(w, child_depth)
+				} else {
+					_dw_comma_nl_indent(w, child_depth)
+				}
+			}
+		}
+
+		_dw_nl_indent(w, depth)
+		_dw_byte(w, ']')
+
+	case .Object:
+		obj, ok := json.value_object(v)
+		if !ok || obj == nil || len(obj.members) == 0 {
+			_dw_2bytes(w, '{', '}')
+			return
+		}
+		members := obj.members
+		count := len(members)
+		budget := w.line_width - col - (1 if has_comma else 0)
+		if _, fits := _dw_flat_fits(w.src, v, budget); fits {
+			_dw_write_flat(w, v)
+			return
+		}
+
+		_dw_byte(w, '{')
+		child_depth := depth + 1
+		base_col := i32(child_depth * w.indent_width)
+		child_spaces := int(child_depth * w.indent_width)
+		use_space_indent := (w.indent_style == .Space)
+		_dw_nl_indent(w, child_depth)
+
+		for i in 0 ..< count {
+			m := &members[i]
+			key_raw := _slice(w.src, m.key_span)
+			val := &m.value
+			member_has_comma := i + 1 < count
+			#partial switch val.kind {
+			case .Null, .Bool, .Int, .Float, .String:
+				val_raw := _slice(w.src, val.span)
+				has_blank := member_has_comma &&
+					members[i + 1].key_span.start >= m.span.end + 3 &&
+					ir.has_blank_line_between(w.src, m.span.end, members[i + 1].key_span.start)
+				if intrinsics.likely(use_space_indent && !has_blank) {
+					key_len := len(key_raw)
+					val_len := len(val_raw)
+					sep_len := (2 + child_spaces) if member_has_comma else 0
+					need := key_len + 2 + val_len + sep_len
+					n := w.len
+					new_len := n + need
+					if intrinsics.unlikely(new_len > w.cap) {
+						if !_dw_grow(w, new_len) {
+							return
+						}
+					}
+					dst := w.data[n:]
+					_dw_copy_bytes(dst, raw_data(key_raw), key_len)
+					pos := key_len
+					dst[pos] = ':'
+					dst[pos + 1] = ' '
+					pos += 2
+					_dw_copy_bytes(dst[pos:], raw_data(val_raw), val_len)
+					pos += val_len
+					if member_has_comma {
+						dst[pos] = ','
+						dst[pos + 1] = '\n'
+						if child_spaces > 0 {
+							_dw_fill_spaces(dst[pos + 2:], child_spaces)
+						}
+					}
+					w.len = new_len
+					continue
+				}
+				_dw_str(w, key_raw)
+				_dw_2bytes(w, ':', ' ')
+				_dw_str(w, val_raw)
+				if member_has_comma {
+					if has_blank {
+						_dw_comma_nl2_indent(w, child_depth)
+					} else {
+						_dw_comma_nl_indent(w, child_depth)
+					}
+				}
+				continue
+			case:
+				_dw_str(w, key_raw)
+				_dw_2bytes(w, ':', ' ')
+				key_w := w.line_width + 1 if len(key_raw) > int(w.line_width) * 4 else i32(ir.doc_width_utf8(key_raw))
+				_dw_write_value(w, val, child_depth, base_col + key_w + 2, member_has_comma)
+			}
+			if member_has_comma {
+				next_start := members[i + 1].key_span.start
+				if intrinsics.unlikely(next_start >= m.span.end + 3 && ir.has_blank_line_between(w.src, m.span.end, next_start)) {
+					_dw_comma_nl2_indent(w, child_depth)
+				} else {
+					_dw_comma_nl_indent(w, child_depth)
+				}
+			}
+		}
+
+		_dw_nl_indent(w, depth)
+		_dw_byte(w, '}')
+	}
+}
+
+@(private = "file", cold, require_results)
+_dw_grow :: #force_no_inline proc "contextless" (w: ^Direct_Writer, min_cap: int) -> bool #no_bounds_check {
+	context = runtime.default_context()
+	if w.oom_hit || min_cap <= 0 {
+		w.oom_hit = true
+		return false
+	}
+	doubled, ov := intrinsics.overflow_mul(w.cap, 2)
+	target_cap := min_cap if ov else max(min_cap, doubled)
+	new_slice, err := non_zero_make([]u8, target_cap, w.alloc)
+	if err != .None {
+		if target_cap > min_cap {
+			new_slice, err = non_zero_make([]u8, min_cap, w.alloc)
+		}
+		if err != .None {
+			w.oom_hit = true
+			return false
+		}
+	}
+	if w.len > 0 {
+		mem.copy_non_overlapping(raw_data(new_slice), w.data, w.len)
+	}
+	if len(w.heap_slice) > 0 {
+		delete(w.heap_slice, w.alloc)
+	}
+	w.heap_slice = new_slice
+	w.data = raw_data(new_slice)
+	w.cap = len(new_slice)
+	return true
+}
+
+@(private = "file")
+_dw_byte :: #force_inline proc "contextless" (w: ^Direct_Writer, c: u8) #no_bounds_check {
+	n := w.len
+	if intrinsics.unlikely(n >= w.cap) {
+		if !_dw_grow(w, n + 1) {
+			return
+		}
+	}
+	w.data[n] = c
+	w.len = n + 1
+}
+
+@(private = "file")
+_dw_2bytes :: #force_inline proc "contextless" (w: ^Direct_Writer, a, b: u8) #no_bounds_check {
+	n := w.len
+	new_len := n + 2
+	if intrinsics.unlikely(new_len > w.cap) {
+		if !_dw_grow(w, new_len) {
+			return
+		}
+	}
+	w.data[n] = a
+	w.data[n + 1] = b
+	w.len = new_len
+}
+
+@(private = "file")
+_dw_copy_bytes :: #force_inline proc "contextless" (dst_in, src_in: [^]u8, n: int) #no_bounds_check {
+	if intrinsics.likely(n <= 32) {
+		dst := dst_in
+		src := src_in
+		rem := n
+		for rem >= 8 {
+			intrinsics.unaligned_store((^u64)(dst), intrinsics.unaligned_load((^u64)(src)))
+			dst = dst[8:]
+			src = src[8:]
+			rem -= 8
+		}
+		if rem >= 4 {
+			intrinsics.unaligned_store((^u32)(dst), intrinsics.unaligned_load((^u32)(src)))
+			dst = dst[4:]
+			src = src[4:]
+			rem -= 4
+		}
+		if rem >= 2 {
+			intrinsics.unaligned_store((^u16)(dst), intrinsics.unaligned_load((^u16)(src)))
+			dst = dst[2:]
+			src = src[2:]
+			rem -= 2
+		}
+		if rem == 1 {
+			dst[0] = src[0]
+		}
+		return
+	}
+	mem.copy_non_overlapping(dst_in, src_in, n)
+}
+
+@(private = "file")
+_dw_str :: #force_inline proc "contextless" (w: ^Direct_Writer, s: string) #no_bounds_check {
+	slen := len(s)
+	if intrinsics.unlikely(slen == 0) {
+		return
+	}
+	n := w.len
+	new_len := n + slen
+	if intrinsics.unlikely(new_len > w.cap) {
+		if !_dw_grow(w, new_len) {
+			return
+		}
+	}
+	_dw_copy_bytes(w.data[n:], raw_data(s), slen)
+	w.len = new_len
+}
+
+@(private = "file")
+_dw_fill_spaces :: #force_inline proc "contextless" (dst_in: [^]u8, count: int) #no_bounds_check {
+	dst := dst_in
+	rem := count
+	if intrinsics.likely(rem <= 64) {
+		for rem >= 8 {
+			intrinsics.unaligned_store((^u64)(dst), 0x2020202020202020)
+			dst = dst[8:]
+			rem -= 8
+		}
+		if rem >= 4 {
+			intrinsics.unaligned_store((^u32)(dst), 0x20202020)
+			dst = dst[4:]
+			rem -= 4
+		}
+		if rem >= 2 {
+			intrinsics.unaligned_store((^u16)(dst), 0x2020)
+			dst = dst[2:]
+			rem -= 2
+		}
+		if rem == 1 {
+			dst[0] = ' '
+		}
+		return
+	}
+	_dw_fill_chunked(dst, &JSON_SPACES_64[0], count)
+}
+
+@(private = "file", cold)
+_dw_fill_chunked :: #force_no_inline proc "contextless" (dst_in: [^]u8, chunk64: ^u8, count: int) #no_bounds_check {
+	dst := dst_in
+	rem := count
+	for rem >= 64 {
+		mem.copy_non_overlapping(dst, chunk64, 64)
+		dst = dst[64:]
+		rem -= 64
+	}
+	if rem > 0 {
+		mem.copy_non_overlapping(dst, chunk64, rem)
+	}
+}
+
+@(private = "file")
+_dw_nl_indent :: #force_inline proc "contextless" (w: ^Direct_Writer, depth: u32) #no_bounds_check {
+	if intrinsics.likely(w.indent_style == .Space) {
+		spaces := int(depth * w.indent_width)
+		n := w.len
+		new_len := n + 1 + spaces
+		if intrinsics.unlikely(new_len > w.cap) {
+			if !_dw_grow(w, new_len) {
+				return
+			}
+		}
+		w.data[n] = '\n'
+		if spaces > 0 {
+			_dw_fill_spaces(w.data[n + 1:], spaces)
+		}
+		w.len = new_len
+		return
+	}
+	_dw_prefix_tabs(w, '\n', 0, 1, int(depth))
+}
+
+@(private = "file")
+_dw_comma_nl_indent :: #force_inline proc "contextless" (w: ^Direct_Writer, depth: u32) #no_bounds_check {
+	if intrinsics.likely(w.indent_style == .Space) {
+		spaces := int(depth * w.indent_width)
+		n := w.len
+		new_len := n + 2 + spaces
+		if intrinsics.unlikely(new_len > w.cap) {
+			if !_dw_grow(w, new_len) {
+				return
+			}
+		}
+		w.data[n] = ','
+		w.data[n + 1] = '\n'
+		if spaces > 0 {
+			_dw_fill_spaces(w.data[n + 2:], spaces)
+		}
+		w.len = new_len
+		return
+	}
+	_dw_prefix_tabs(w, ',', '\n', 2, int(depth))
+}
+
+@(private = "file", cold)
+_dw_comma_nl2_indent :: #force_no_inline proc "contextless" (w: ^Direct_Writer, depth: u32) #no_bounds_check {
+	if w.indent_style == .Space {
+		spaces := int(depth * w.indent_width)
+		n := w.len
+		new_len := n + 3 + spaces
+		if new_len > w.cap {
+			if !_dw_grow(w, new_len) {
+				return
+			}
+		}
+		w.data[n] = ','
+		w.data[n + 1] = '\n'
+		w.data[n + 2] = '\n'
+		if spaces > 0 {
+			_dw_fill_spaces(w.data[n + 3:], spaces)
+		}
+		w.len = new_len
+		return
+	}
+	n := w.len
+	tabs := int(depth)
+	new_len := n + 3 + tabs
+	if new_len > w.cap {
+		if !_dw_grow(w, new_len) {
+			return
+		}
+	}
+	w.data[n] = ','
+	w.data[n + 1] = '\n'
+	w.data[n + 2] = '\n'
+	if tabs > 0 {
+		_dw_fill_chunked(w.data[n + 3:], &JSON_TABS_64[0], tabs)
+	}
+	w.len = new_len
+}
+
+@(private = "file", cold)
+_dw_prefix_tabs :: #force_no_inline proc "contextless" (
+	w: ^Direct_Writer,
+	b0, b1: u8,
+	prefix_len: int,
+	tabs: int,
+) #no_bounds_check {
+	n := w.len
+	new_len := n + prefix_len + tabs
+	if new_len > w.cap {
+		if !_dw_grow(w, new_len) {
+			return
+		}
+	}
+	w.data[n] = b0
+	if prefix_len == 2 {
+		w.data[n + 1] = b1
+	}
+	if tabs > 0 {
+		_dw_fill_chunked(w.data[n + prefix_len:], &JSON_TABS_64[0], tabs)
+	}
+	w.len = new_len
 }
 
 // =============================================================================
