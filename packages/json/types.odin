@@ -115,12 +115,13 @@ Member :: struct {
 
 #assert(size_of(Member) == 56 && align_of(Member) == 8)
 
-// Ordered JSON object preserving source-order members plus an optional open-addressing FNV-1a
+// Ordered JSON object preserving source-order members plus an optional seeded open-addressing
 // lookup index (built when len(members) >= 16, last-write-wins).
 Object :: struct {
-	members: []Member,
-	_index:  []u32,
-	span:    sp.Span,
+	members:    []Member,
+	_index:     []u32,
+	span:       sp.Span,
+	_hash_seed: u64,
 }
 
 // Discriminant for retained JSONC comments.

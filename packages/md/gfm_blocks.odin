@@ -393,8 +393,19 @@ is_pipe_escaped :: proc "contextless" (s: string, pipe_idx: int) -> bool {
 	return (bs & 1) == 1
 }
 
+@(private = "file")
+TABLE_BACKTICK_CACHE_MAX :: 128
+
+// Per-row failed-backtick cache (mirrors inlines.odin) preventing O(N^1.5)/O(N^2)
+// rescanning on unclosed backtick runs inside GFM table rows.
+@(private = "file")
+Table_Backtick_Cache :: struct {
+	failed:       [2]u64, // 128-bit bitset for run lengths < TABLE_BACKTICK_CACHE_MAX
+	failed_large: int,    // minimum length >= TABLE_BACKTICK_CACHE_MAX already known absent
+}
+
 // Find matching closing backtick run of exact length `tick_len` starting at `start` within `s[:end]`.
-// Returns (index_after_closing_backticks, found).
+// Returns (index_after_closing_backticks, max_seen_run, found).
 @(private = "file", require_results)
 find_matching_backticks_in_row :: proc "contextless" (
 	s: string,
@@ -403,24 +414,29 @@ find_matching_backticks_in_row :: proc "contextless" (
 	tick_len: int,
 ) -> (
 	after_close: int,
+	max_seen_run: int,
 	found: bool,
 ) {
 	cur := start
 	for cur < end {
 		bt := simd_find_byte(s, cur, end, '`')
 		if bt >= end {
-			return 0, false
+			return 0, max_seen_run, false
 		}
 		run_end := bt
 		for run_end < end && s[run_end] == '`' {
 			run_end += 1
 		}
-		if run_end - bt == tick_len {
-			return run_end, true
+		run_len := run_end - bt
+		if run_len > max_seen_run {
+			max_seen_run = run_len
+		}
+		if run_len == tick_len {
+			return run_end, max_seen_run, true
 		}
 		cur = run_end
 	}
-	return 0, false
+	return 0, max_seen_run, false
 }
 
 // Trim outer whitespace and optional leading / unescaped trailing pipe from a table row string.
@@ -446,8 +462,14 @@ table_row_inner_bounds :: proc "contextless" (row: string) -> (inner_start: int,
 
 // Advance from `pos` to the next unescaped cell-splitting '|' within `row[pos:end]`,
 // respecting escaped `\|` and matched inline backtick code spans.
+// Uses per-row `bt_cache` so failed backtick run lengths are never rescanned.
 @(private = "file", require_results)
-find_next_table_pipe :: proc "contextless" (row: string, pos: int, end: int) -> int {
+find_next_table_pipe :: proc "contextless" (
+	row: string,
+	pos: int,
+	end: int,
+	bt_cache: ^Table_Backtick_Cache,
+) -> int {
 	i := pos
 	for i < end {
 		c := row[i]
@@ -466,9 +488,32 @@ find_next_table_pipe :: proc "contextless" (row: string, pos: int, end: int) -> 
 				run_end += 1
 			}
 			tick_len := run_end - i
-			if after, ok := find_matching_backticks_in_row(row, run_end, end, tick_len); ok {
+			if tick_len < TABLE_BACKTICK_CACHE_MAX {
+				word := tick_len >> 6
+				bit := u64(1) << u64(tick_len & 63)
+				if (bt_cache.failed[word] & bit) != 0 {
+					i = run_end
+					continue
+				}
+				if after, _, ok := find_matching_backticks_in_row(row, run_end, end, tick_len); ok {
+					i = after
+					continue
+				}
+				bt_cache.failed[word] |= bit
+				i = run_end
+				continue
+			}
+			if bt_cache.failed_large > 0 && tick_len >= bt_cache.failed_large {
+				i = run_end
+				continue
+			}
+			if after, max_seen, ok := find_matching_backticks_in_row(row, run_end, end, tick_len); ok {
 				i = after
 				continue
+			} else {
+				if bt_cache.failed_large == 0 || max_seen + 1 < bt_cache.failed_large {
+					bt_cache.failed_large = max(max_seen + 1, TABLE_BACKTICK_CACHE_MAX)
+				}
 			}
 			i = run_end
 			continue
@@ -499,10 +544,11 @@ count_table_row_cells :: proc "contextless" (row: string) -> int {
 		}
 		return 1 if pipes >= 2 else 0
 	}
+	bt_cache: Table_Backtick_Cache
 	count := 1
 	pos := a
 	for pos < b {
-		pipe := find_next_table_pipe(row, pos, b)
+		pipe := find_next_table_pipe(row, pos, b, &bt_cache)
 		if pipe >= b {
 			break
 		}
@@ -606,6 +652,7 @@ materialize_table_row :: proc(
 
 	row_text := ch.text
 	a, b := table_row_inner_bounds(row_text)
+	bt_cache: Table_Backtick_Cache
 	pos := a
 	col := 0
 
@@ -616,7 +663,7 @@ materialize_table_row :: proc(
 		has_more := false
 
 		if a < b && pos <= b {
-			pipe := find_next_table_pipe(row_text, pos, b)
+			pipe := find_next_table_pipe(row_text, pos, b, &bt_cache)
 			cell_raw_start = pos
 			cell_raw_end = pipe
 			if pipe < b {

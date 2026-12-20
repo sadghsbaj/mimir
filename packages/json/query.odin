@@ -1,20 +1,42 @@
 #+vet explicit-allocators
 package mimir_json
 
+import "base:intrinsics"
 import sp "mimir:span"
 
-// Threshold at or above which an Object builds its open-addressing FNV-1a lookup index.
+// Threshold at or above which an Object builds its seeded open-addressing lookup index.
 @(private)
 OBJECT_INDEX_THRESHOLD :: 16
 
+@(private = "file")
+g_hash_seed_counter: u64 = 0
+
+// Splitmix64 finalizer for strong avalanche and collision-resistant seeded hashing.
 @(private, require_results)
-fnv1a_64 :: proc "contextless" (s: string) -> u64 {
-	h: u64 = 0xcbf29ce484222325
+mix_u64 :: #force_inline proc "contextless" (x: u64) -> u64 {
+	z := x
+	z ~= z >> 30
+	z *= 0xbf58476d1ce4e5b9
+	z ~= z >> 27
+	z *= 0x94d049bb133111eb
+	z ~= z >> 31
+	return z
+}
+
+@(private, require_results)
+make_hash_seed :: #force_inline proc "contextless" (ptr_addr: uintptr, src_len: int) -> u64 {
+	seq := intrinsics.atomic_add_explicit(&g_hash_seed_counter, 1, .Relaxed)
+	return mix_u64((u64(ptr_addr) ~ (u64(src_len) << 32) ~ (seq * 0x9e3779b97f4a7c15)) | 1)
+}
+
+@(private, require_results)
+hash_string_seeded :: proc "contextless" (s: string, seed: u64) -> u64 #no_bounds_check {
+	h: u64 = 0xcbf29ce484222325 ~ seed
 	for i in 0 ..< len(s) {
 		h ~= u64(s[i])
 		h *= 0x100000001b3
 	}
-	return h
+	return mix_u64(h)
 }
 
 // Return the decoded string of v, or ("", false) if v == nil or v.kind != .String.
@@ -116,7 +138,7 @@ object_find_index :: proc "contextless" (obj: ^Object, key: string) -> (int, boo
 	}
 	if len(obj._index) > 0 {
 		mask := u32(len(obj._index) - 1)
-		slot := u32(fnv1a_64(key)) & mask
+		slot := u32(hash_string_seeded(key, obj._hash_seed)) & mask
 		for {
 			v := obj._index[slot]
 			if v == 0 {

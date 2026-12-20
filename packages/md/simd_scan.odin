@@ -246,3 +246,39 @@ simd_find_byte :: proc "contextless" (src: string, start, end: int, target: u8) 
 	}
 	return end
 }
+
+// Scan forward in `src[start:end]` for the next GFM extended autolink trigger byte ('.', ':', '@')
+// using 16-byte portable SIMD vectors. Returns the byte index of the trigger, or `end` if none.
+@(require_results)
+simd_find_autolink_trigger :: proc "contextless" (src: string, start, end: int) -> int #no_bounds_check {
+	i := start
+	if i >= end {
+		return end
+	}
+	raw := raw_data(src)
+	if i + 16 <= end {
+		v_dot   := simd.u8x16('.')
+		v_colon := simd.u8x16(':')
+		v_at    := simd.u8x16('@')
+		for i + 16 <= end {
+			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+			hit :=
+				simd.lanes_eq(chunk, v_dot) |
+				simd.lanes_eq(chunk, v_colon) |
+				simd.lanes_eq(chunk, v_at)
+			mask := transmute(u16)simd.extract_msbs(hit)
+			if mask != 0 {
+				return i + int(intrinsics.count_trailing_zeros(mask))
+			}
+			i += 16
+		}
+	}
+	for i < end {
+		b := raw[i]
+		if b == '.' || b == ':' || b == '@' {
+			return i
+		}
+		i += 1
+	}
+	return end
+}

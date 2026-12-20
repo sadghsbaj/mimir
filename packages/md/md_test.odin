@@ -45,6 +45,7 @@ test_ast_headers_and_diag_codes :: proc(t: ^testing.T) {
 	testing.expect_value(t, is_md_diag_code(MD_DIAG_CODE_MIN), true)
 	testing.expect_value(t, is_md_diag_code(DIAG_M_MD_DEPTH_LIMIT), true)
 	testing.expect_value(t, is_md_diag_code(MD_DIAG_CODE_MAX), true)
+	testing.expect_value(t, is_md_diag_code(diag.Diag_Code(7650)), false)
 	testing.expect_value(t, is_md_diag_code(diag.Diag_Code(7700)), false)
 
 	// Nil & typed-nil safety on O(1) Raw_Ptr_Union accessors.

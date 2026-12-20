@@ -167,6 +167,7 @@ Parser :: struct {
 	elem_stage_len:        u32,
 	member_stage:          []Member,
 	member_stage_len:      u32,
+	hash_seed:             u64,
 	depth:                 u32,
 	max_depth:             u32,
 	allow_trailing_commas: bool,
@@ -192,6 +193,7 @@ parser_init :: proc(
 	p.max_depth = min(req_depth, MAX_ALLOWED_DEPTH)
 	p.allow_trailing_commas = opts.allow_trailing_commas
 	p.reject_duplicate_keys = opts.reject_duplicate_keys
+	p.hash_seed = make_hash_seed(uintptr(p) ~ uintptr(a), len(src))
 	lexer_init(&p.lex, a, src, source_id, base_offset, bag, opts)
 }
 
@@ -596,6 +598,7 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 
 	heap_members: []Member
 	dup_index: []u32
+	obj_seed: u64 = mix_u64(p.hash_seed ~ (u64(start) * 0x9e3779b97f4a7c15)) if p.reject_duplicate_keys else 0
 	count: u32 = 0
 	on_heap := false
 	flags: Value_Flags = {}
@@ -712,7 +715,7 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 		// Optional strict duplicate-key check with .Prev_Decl secondary label.
 		if p.reject_duplicate_keys && key_ok && count > 0 {
 			cur_members := heap_members[:count] if on_heap else stage_data[base : base + count]
-			if prev_idx, dup := find_member_index(cur_members, dup_index, key); dup {
+			if prev_idx, dup := find_member_index(cur_members, dup_index, obj_seed, key); dup {
 				lexer_emit_error_with_label(
 					&p.lex,
 					DIAG_M_JSON_DUPLICATE_KEY,
@@ -738,14 +741,14 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 				if p.reject_duplicate_keys && count >= OBJECT_INDEX_THRESHOLD {
 					cur_slice := stage_data[base : base + count]
 					if len(dup_index) == 0 || int(count) * 2 > len(dup_index) {
-						idx_buf, ok_idx := build_object_index(p.lex.a, cur_slice)
+						idx_buf, ok_idx := build_object_index(p.lex.a, cur_slice, obj_seed)
 						if !ok_idx {
 							lexer_emit_oom(&p.lex)
 							return {}, false
 						}
 						dup_index = idx_buf
 					} else {
-						index_insert_last_wins(dup_index, cur_slice, count - 1)
+						index_insert_last_wins(dup_index, cur_slice, count - 1, obj_seed)
 					}
 				}
 			} else {
@@ -765,14 +768,14 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 				p.member_stage_len = base
 				if p.reject_duplicate_keys && count >= OBJECT_INDEX_THRESHOLD {
 					if len(dup_index) == 0 || int(count) * 2 > len(dup_index) {
-						idx_buf, ok_idx := build_object_index(p.lex.a, heap_members[:count])
+						idx_buf, ok_idx := build_object_index(p.lex.a, heap_members[:count], obj_seed)
 						if !ok_idx {
 							lexer_emit_oom(&p.lex)
 							return {}, false
 						}
 						dup_index = idx_buf
 					} else {
-						index_insert_last_wins(dup_index, heap_members[:count], count - 1)
+						index_insert_last_wins(dup_index, heap_members[:count], count - 1, obj_seed)
 					}
 				}
 			}
@@ -790,14 +793,14 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 			count += 1
 			if p.reject_duplicate_keys && count >= OBJECT_INDEX_THRESHOLD {
 				if len(dup_index) == 0 || int(count) * 2 > len(dup_index) {
-					idx_buf, ok_idx := build_object_index(p.lex.a, heap_members[:count])
+					idx_buf, ok_idx := build_object_index(p.lex.a, heap_members[:count], obj_seed)
 					if !ok_idx {
 						lexer_emit_oom(&p.lex)
 						return {}, false
 					}
 					dup_index = idx_buf
 				} else {
-					index_insert_last_wins(dup_index, heap_members[:count], count - 1)
+					index_insert_last_wins(dup_index, heap_members[:count], count - 1, obj_seed)
 				}
 			}
 		}
@@ -928,7 +931,8 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 
 	obj_index := dup_index
 	if len(members) >= OBJECT_INDEX_THRESHOLD && len(obj_index) == 0 {
-		idx_buf, ok_idx := build_object_index(p.lex.a, members)
+		obj_seed = mix_u64(p.hash_seed ~ (u64(start) * 0x9e3779b97f4a7c15))
+		idx_buf, ok_idx := build_object_index(p.lex.a, members, obj_seed)
 		if !ok_idx {
 			lexer_emit_oom(&p.lex)
 			return {}, false
@@ -938,9 +942,10 @@ parse_object :: proc(p: ^Parser) -> (Value, bool) #no_bounds_check {
 
 	obj_span := lexer_span(&p.lex, start, p.lex.pos)
 	obj, err := arena.alloc_clone(p.lex.a, Object{
-		members = members,
-		_index  = obj_index,
-		span    = obj_span,
+		members    = members,
+		_index     = obj_index,
+		span       = obj_span,
+		_hash_seed = obj_seed,
 	})
 	if err != nil {
 		lexer_emit_oom(&p.lex)
@@ -970,10 +975,10 @@ next_pow2 :: #force_inline proc "contextless" (v: int) -> int {
 }
 
 @(private = "file")
-index_insert_last_wins :: proc "contextless" (index: []u32, members: []Member, idx: u32) #no_bounds_check {
+index_insert_last_wins :: proc "contextless" (index: []u32, members: []Member, idx: u32, seed: u64) #no_bounds_check {
 	mask := u32(len(index) - 1)
 	key := members[idx].key
-	slot := u32(fnv1a_64(key)) & mask
+	slot := u32(hash_string_seeded(key, seed)) & mask
 	for {
 		v := index[slot]
 		if v == 0 || members[v - 1].key == key {
@@ -985,23 +990,23 @@ index_insert_last_wins :: proc "contextless" (index: []u32, members: []Member, i
 }
 
 @(private = "file", require_results)
-build_object_index :: proc(a: ^arena.Arena, members: []Member) -> ([]u32, bool) {
+build_object_index :: proc(a: ^arena.Arena, members: []Member, seed: u64) -> ([]u32, bool) {
 	cap := next_pow2(len(members) * 2)
 	index, err := arena.alloc_slice(a, u32, cap)
 	if err != nil {
 		return nil, false
 	}
 	for i in 0 ..< len(members) {
-		index_insert_last_wins(index, members, u32(i))
+		index_insert_last_wins(index, members, u32(i), seed)
 	}
 	return index, true
 }
 
 @(private = "file", require_results)
-find_member_index :: proc "contextless" (members: []Member, index: []u32, key: string) -> (int, bool) #no_bounds_check {
+find_member_index :: proc "contextless" (members: []Member, index: []u32, seed: u64, key: string) -> (int, bool) #no_bounds_check {
 	if len(index) > 0 {
 		mask := u32(len(index) - 1)
-		slot := u32(fnv1a_64(key)) & mask
+		slot := u32(hash_string_seeded(key, seed)) & mask
 		for {
 			v := index[slot]
 			if v == 0 {

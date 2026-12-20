@@ -7,6 +7,7 @@ import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
@@ -1035,4 +1036,92 @@ test_unicode_escape_span_clamp_and_escaped_invalid_utf8_key :: proc(t: ^testing.
 		testing.expect_value(t, key_valid, true)
 		testing.expect_value(t, root.members[0].key, "")
 	}
+}
+
+@(test)
+test_seeded_object_hash_randomization_and_high_key_count :: proc(t: ^testing.T) {
+	a: arena.Arena
+	init_err := arena.init(&a, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 8 * mem.Megabyte,
+		commit_size  = 256 * mem.Kilobyte,
+	})
+	testing.expect_value(t, init_err, nil)
+	defer arena.destroy(&a)
+
+	// Build a high-key-count JSON object (5,000 keys).
+	KEY_COUNT :: 5_000
+	sb := strings.builder_make(0, KEY_COUNT * 24, context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '{')
+	for i in 0 ..< KEY_COUNT {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		fmt.sbprintf(&sb, `"key_%05d":%d`, i, i)
+	}
+	strings.write_byte(&sb, '}')
+	src := strings.to_string(sb)
+
+	// 1. Parse twice on the exact same reset arena and verify distinct non-zero hash seeds.
+	t0 := time.tick_now()
+	res1 := parse_string(&a, src)
+	parse_elapsed := time.tick_since(t0)
+	testing.expect_value(t, res1.has_errors, false)
+	testing.expect_value(t, res1.oom_hit, false)
+	obj1, ok1 := value_object(&res1.doc.root)
+	testing.expect_value(t, ok1, true)
+	testing.expect_value(t, len(obj1.members), KEY_COUNT)
+	testing.expect(t, len(obj1._index) >= KEY_COUNT * 2)
+	seed1 := obj1._hash_seed
+	testing.expect(t, seed1 != 0)
+
+	limit := 400 * time.Millisecond when (.Address in ODIN_SANITIZER_FLAGS) else 100 * time.Millisecond
+	testing.expectf(t, parse_elapsed < limit, "high-key-count JSON object parse too slow: %v (limit %v)", parse_elapsed, limit)
+
+	// Query every key via seeded hash index.
+	key_buf: [32]u8
+	for i in 0 ..< KEY_COUNT {
+		k := fmt.bprintf(key_buf[:], "key_%05d", i)
+		val, fok := object_get_int(obj1, k)
+		testing.expect_value(t, fok, true)
+		testing.expect_value(t, val, i64(i))
+	}
+	testing.expect_value(t, object_has_key(obj1, "key_nonexistent"), false)
+
+	arena.reset(&a)
+	res2 := parse_string(&a, src)
+	testing.expect_value(t, res2.has_errors, false)
+	obj2, ok2 := value_object(&res2.doc.root)
+	testing.expect_value(t, ok2, true)
+	seed2 := obj2._hash_seed
+	testing.expect(t, seed2 != 0)
+	testing.expectf(t, seed1 != seed2, "expected distinct hash seeds across parses, both were 0x%016x", seed1)
+	testing.expect(t, hash_string_seeded("key_00001", seed1) != hash_string_seeded("key_00001", seed2))
+
+	// 2. Verify strict duplicate-key detection uses seeded hashing cleanly at high key count.
+	strings.pop_byte(&sb) // remove '}'
+	strings.write_string(&sb, `,"key_02500":99999}`)
+	dup_src := strings.to_string(sb)
+
+	arena.reset(&a)
+	bag := make_test_bag(t, &a)
+	opts := Parse_Options{reject_duplicate_keys = true}
+	t1 := time.tick_now()
+	res3 := parse_string(&a, dup_src, &bag, opts)
+	dup_elapsed := time.tick_since(t1)
+
+	testing.expect_value(t, res3.has_errors, true)
+	testing.expect_value(t, res3.oom_hit, false)
+	expect_has_code(t, &bag, DIAG_M_JSON_DUPLICATE_KEY)
+	testing.expectf(t, dup_elapsed < limit, "reject_duplicate_keys high-key-count parse too slow: %v (limit %v)", dup_elapsed, limit)
+
+	obj3, ok3 := value_object(&res3.doc.root)
+	testing.expect_value(t, ok3, true)
+	testing.expect(t, obj3._hash_seed != 0)
+	testing.expect(t, obj3._hash_seed != seed2)
+	// Last-write-wins lookup on duplicate key still resolves cleanly.
+	v_dup, v_dup_ok := object_get_int(obj3, "key_02500")
+	testing.expect_value(t, v_dup_ok, true)
+	testing.expect_value(t, v_dup, i64(99999))
 }

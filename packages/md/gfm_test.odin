@@ -1,9 +1,11 @@
 package mimir_md
 
 import "base:runtime"
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "mimir:arena"
 import js_ast "mimir:ast"
 import "mimir:diag"
@@ -910,4 +912,257 @@ test_cross_engine_handoff_toml_ts_css :: proc(t: ^testing.T) {
 	dp_full_host, dpf_ok := source.slice(&host_sf, decl_pad.span)
 	testing.expect_value(t, dpf_ok, true)
 	testing.expect_value(t, dp_full_host, "padding: 1rem;")
+}
+
+// =============================================================================
+// 10. P1 GFM / HTML Quadratic DoS & Escaping Regression Tests
+// =============================================================================
+
+@(test)
+test_gfm_dos_trailing_parens_and_www_rescan :: proc(t: ^testing.T) {
+	a := make_gfm_arena(t)
+	defer arena.destroy(&a)
+	buf_a := make_gfm_arena(t)
+	defer arena.destroy(&buf_a)
+	ba := arena.allocator(&buf_a)
+	opts := Parse_Options{dialects = {.Autolinks}}
+
+	limit := 200 * time.Millisecond when (.Address in ODIN_SANITIZER_FLAGS) else 40 * time.Millisecond
+	parse_limit := 400 * time.Millisecond when (.Address in ODIN_SANITIZER_FLAGS) else 100 * time.Millisecond
+
+	// P0-1: "http://a.b/" + ")" * 50_000 must trim trailing parens in O(N), not O(N^2).
+	{
+		sb, _ := strings.builder_make_len_cap(0, 50_032, ba)
+		strings.write_string(&sb, "http://a.b/")
+		for _ in 0 ..< 50_000 {
+			strings.write_byte(&sb, ')')
+		}
+		input := strings.to_string(sb)
+
+		arena.reset(&a)
+		t0 := time.tick_now()
+		res := parse_string(&a, input, nil, opts)
+		elapsed := time.tick_since(t0)
+
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		testing.expectf(t, elapsed < limit, "P0-1 trailing parens DoS regression: took %v (limit %v)", elapsed, limit)
+
+		als, al_err := find_autolinks(res.doc, arena.allocator(&a))
+		testing.expect_value(t, al_err, mem.Allocator_Error.None)
+		testing.expect_value(t, len(als), 1)
+		testing.expect_value(t, als[0].dest, "http://a.b/")
+	}
+
+	// P0-1 correctness with one balanced paren + 50,000 trailing unmatched parens.
+	{
+		arena.reset(&buf_a)
+		sb, _ := strings.builder_make_len_cap(0, 50_032, ba)
+		strings.write_string(&sb, "http://a.b/x(y")
+		for _ in 0 ..< 50_000 {
+			strings.write_byte(&sb, ')')
+		}
+		input := strings.to_string(sb)
+
+		arena.reset(&a)
+		t0 := time.tick_now()
+		res := parse_string(&a, input, nil, opts)
+		elapsed := time.tick_since(t0)
+
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		testing.expectf(t, elapsed < limit, "P0-1 balanced+trailing parens DoS regression: took %v (limit %v)", elapsed, limit)
+
+		als, al_err := find_autolinks(res.doc, arena.allocator(&a))
+		testing.expect_value(t, al_err, mem.Allocator_Error.None)
+		testing.expect_value(t, len(als), 1)
+		testing.expect_value(t, als[0].dest, "http://a.b/x(y)")
+	}
+
+	// P0-2: "_www." * 10_000 + "a_b" must scan in O(N), not O(N^2).
+	{
+		arena.reset(&buf_a)
+		sb, _ := strings.builder_make_len_cap(0, 50_016, ba)
+		for _ in 0 ..< 10_000 {
+			strings.write_string(&sb, "_www.")
+		}
+		strings.write_string(&sb, "a_b")
+		input := strings.to_string(sb)
+
+		// Direct autolink scan itself must be sub-5ms (O(N), zero rescanning).
+		scan_limit := 50 * time.Millisecond when (.Address in ODIN_SANITIZER_FLAGS) else 5 * time.Millisecond
+		ts := time.tick_now()
+		_, _, _, found := find_next_gfm_autolink(input, 0)
+		scan_elapsed := time.tick_since(ts)
+		testing.expect_value(t, found, false)
+		testing.expectf(t, scan_elapsed < scan_limit, "P0-2 find_next_gfm_autolink DoS regression: took %v (limit %v)", scan_elapsed, scan_limit)
+
+		// End-to-end parse_string (includes 10k '_' emphasis delimiter tokens in debug build).
+		arena.reset(&a)
+		t0 := time.tick_now()
+		res := parse_string(&a, input, nil, opts)
+		elapsed := time.tick_since(t0)
+
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		testing.expectf(t, elapsed < parse_limit, "P0-2 _www. rescan DoS regression: took %v (limit %v)", elapsed, parse_limit)
+
+		als, al_err := find_autolinks(res.doc, arena.allocator(&a))
+		testing.expect_value(t, al_err, mem.Allocator_Error.None)
+		testing.expect_value(t, len(als), 0)
+	}
+
+	// P0-2 correctness: valid www. after empty segment (`..`) must STILL match!
+	expect_html(
+		t,
+		&a,
+		"www.._www.example.com and www.a.._www.example.com and _www.a_www.._www.example.com\n",
+		"<p>www.._<a href=\"http://www.example.com\">www.example.com</a> and www.a.._<a href=\"http://www.example.com\">www.example.com</a> and _www.a_www.._<a href=\"http://www.example.com\">www.example.com</a></p>\n",
+		opts,
+	)
+}
+
+@(test)
+test_gfm_dos_footnotes_and_table_backticks :: proc(t: ^testing.T) {
+	a: arena.Arena
+	init_err := arena.init(&a, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 16 * mem.Megabyte,
+		commit_size  = 256 * mem.Kilobyte,
+	})
+	testing.expect_value(t, init_err, nil)
+	defer arena.destroy(&a)
+
+	buf_a: arena.Arena
+	buf_err := arena.init(&buf_a, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 8 * mem.Megabyte,
+		commit_size  = 256 * mem.Kilobyte,
+	})
+	testing.expect_value(t, buf_err, nil)
+	defer arena.destroy(&buf_a)
+	ba := arena.allocator(&buf_a)
+
+	// P0-3: 5,000 unique footnotes must render HTML in O(N) via hash index, not O(N^2) linear scan.
+	{
+		FN_COUNT :: 5_000
+		sb, _ := strings.builder_make_len_cap(0, FN_COUNT * 28, ba)
+		for i in 0 ..< FN_COUNT {
+			fmt.sbprintf(&sb, "[^f%d] ", i)
+		}
+		strings.write_string(&sb, "[^f0]\n\n")
+		for i in 0 ..< FN_COUNT {
+			fmt.sbprintf(&sb, "[^f%d]: note %d\n", i, i)
+		}
+		input := strings.to_string(sb)
+
+		arena.reset(&a)
+		opts := Parse_Options{dialects = {.Footnotes}}
+		res := parse_string(&a, input, nil, opts)
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		testing.expect_value(t, len(res.doc.footnote_defs), FN_COUNT)
+
+		render_limit := 500 * time.Millisecond when (.Address in ODIN_SANITIZER_FLAGS) else 150 * time.Millisecond
+		t0 := time.tick_now()
+		html, herr := render_html(res.doc, arena.allocator(&a))
+		elapsed := time.tick_since(t0)
+
+		testing.expect_value(t, herr, mem.Allocator_Error.None)
+		testing.expectf(t, elapsed < render_limit, "P0-3 5k footnotes render_html DoS regression: took %v (limit %v)", elapsed, render_limit)
+		testing.expect(t, strings.contains(html, `<a href="#f0">1</a>`))
+		testing.expect(t, strings.contains(html, `<a href="#f4999">5000</a>`))
+		testing.expect(t, strings.contains(html, `id="f4999"><sup class="footnote-definition-label">5000</sup>`))
+	}
+
+	// P0-4: Unclosed backticks inside GFM table row must scan in O(N), not O(N^1.5)/O(N^2).
+	{
+		arena.reset(&buf_a)
+		sb, _ := strings.builder_make_len_cap(0, 40_000, ba)
+		strings.write_string(&sb, "| h1 | h2 |\n| --- | --- |\n| ")
+		for _ in 0 ..< 10_000 {
+			strings.write_string(&sb, "`a ")
+		}
+		strings.write_string(&sb, " | end |\n")
+		input := strings.to_string(sb)
+
+		arena.reset(&a)
+		opts := Parse_Options{dialects = {.Tables}}
+		table_limit := 100 * time.Millisecond when (.Address in ODIN_SANITIZER_FLAGS) else 15 * time.Millisecond
+		t0 := time.tick_now()
+		res := parse_string(&a, input, nil, opts)
+		elapsed := time.tick_since(t0)
+
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		testing.expectf(t, elapsed < table_limit, "P0-4 unclosed table backticks DoS regression: took %v (limit %v)", elapsed, table_limit)
+		testing.expect_value(t, len(res.doc.blocks), 1)
+		tbl, ok := res.doc.blocks[0].(^Table)
+		testing.expect_value(t, ok, true)
+		testing.expect_value(t, len(tbl.rows), 2)
+		testing.expect_value(t, len(tbl.rows[1].cells), 2)
+	}
+
+	// P0-4 variant: alternating unclosed backtick run lengths (1, 2, 3, 4) across a table row.
+	{
+		arena.reset(&buf_a)
+		sb, _ := strings.builder_make_len_cap(0, 40_000, ba)
+		strings.write_string(&sb, "| h1 | h2 |\n| --- | --- |\n| ")
+		for _ in 0 ..< 2_000 {
+			strings.write_string(&sb, "` `` ``` ```` x ")
+		}
+		strings.write_string(&sb, "| ok |\n")
+		input := strings.to_string(sb)
+
+		arena.reset(&a)
+		opts := Parse_Options{dialects = {.Tables}}
+		table_limit := 100 * time.Millisecond when (.Address in ODIN_SANITIZER_FLAGS) else 15 * time.Millisecond
+		t0 := time.tick_now()
+		res := parse_string(&a, input, nil, opts)
+		elapsed := time.tick_since(t0)
+
+		testing.expect(t, res.doc != nil && !res.oom_hit)
+		testing.expectf(t, elapsed < table_limit, "P0-4 alternating table backticks DoS regression: took %v (limit %v)", elapsed, table_limit)
+		tbl, ok := res.doc.blocks[0].(^Table)
+		testing.expect_value(t, ok, true)
+		testing.expect_value(t, len(tbl.rows), 2)
+	}
+}
+
+@(test)
+test_html_simd_escape_and_href_lut_boundaries :: proc(t: ^testing.T) {
+	a := make_gfm_arena(t)
+	defer arena.destroy(&a)
+
+	// Verify 256-byte HREF_SAFE_LUT matches CommonMark safe char set for every byte 0..=255.
+	for bi in 0 ..< 256 {
+		b := u8(bi)
+		expected := is_ascii_alnum(b)
+		if !expected {
+			switch b {
+			case '-', '_', '.', '!', '~', '*', '\'', '(', ')', ';', '/', '?', ':', '@', '=', '+', '$', ',', '#':
+				expected = true
+			}
+		}
+		testing.expectf(t, is_href_safe(b) == expected, "HREF_SAFE_LUT mismatch for byte 0x%02x", b)
+	}
+
+	// Verify SIMD HTML escaping across 16-byte chunk boundaries and growth on heavy expansion.
+	arena.reset(&a)
+	sb, _ := strings.builder_make_len_cap(0, 1024, arena.allocator(&a))
+	for _ in 0 ..< 400 {
+		strings.write_byte(&sb, '"')
+	}
+	res := parse_string(&a, strings.to_string(sb))
+	testing.expect(t, res.doc != nil && !res.oom_hit)
+	// Use heap allocator (context.allocator) to also verify leak-free growth & teardown!
+	html, herr := render_html(res.doc, context.allocator)
+	testing.expect_value(t, herr, mem.Allocator_Error.None)
+	defer delete(html, context.allocator)
+	testing.expect_value(t, len(html), 3 + 400 * 6 + 5) // "<p>" + 400*"&quot;" + "</p>\n"
+	testing.expect(t, strings.has_prefix(html, "<p>&quot;&quot;"))
+	testing.expect(t, strings.has_suffix(html, "&quot;</p>\n"))
+
+	// Empty document with heap allocator must not leak!
+	arena.reset(&a)
+	empty_res := parse_string(&a, "")
+	empty_html, eherr := render_html(empty_res.doc, context.allocator)
+	testing.expect_value(t, eherr, mem.Allocator_Error.None)
+	testing.expect_value(t, empty_html, "")
+	delete(empty_html, context.allocator)
 }

@@ -4,9 +4,9 @@ package mimir_md
 import "mimir:diag"
 import sp "mimir:span"
 
-// Markdown diagnostic codes partitioned in mimir:diag bucket M7500..=M7699.
+// Markdown diagnostic codes partitioned in mimir:diag bucket M7500..=M7649.
 MD_DIAG_CODE_MIN :: diag.Diag_Code(7500)
-MD_DIAG_CODE_MAX :: diag.Diag_Code(7699)
+MD_DIAG_CODE_MAX :: diag.Diag_Code(7649)
 
 DIAG_M_MD_DEPTH_LIMIT          :: diag.Diag_Code(7500)
 DIAG_M_MD_REF_EXPANSION_LIMIT  :: diag.Diag_Code(7501)
@@ -19,7 +19,18 @@ DIAG_M_MD_LINK_PAREN_DEPTH     :: diag.Diag_Code(7507)
 DIAG_M_MD_UNCLOSED_FRONTMATTER :: diag.Diag_Code(7508)
 DIAG_M_MD_INVALID_FRONTMATTER  :: diag.Diag_Code(7509)
 
-// Return true iff code lies within the Markdown diagnostic code bucket (M7500..=M7699).
+#assert(DIAG_M_MD_DEPTH_LIMIT >= MD_DIAG_CODE_MIN && DIAG_M_MD_DEPTH_LIMIT <= MD_DIAG_CODE_MAX)
+#assert(DIAG_M_MD_REF_EXPANSION_LIMIT >= MD_DIAG_CODE_MIN && DIAG_M_MD_REF_EXPANSION_LIMIT <= MD_DIAG_CODE_MAX)
+#assert(DIAG_M_MD_UNCLOSED_FENCE >= MD_DIAG_CODE_MIN && DIAG_M_MD_UNCLOSED_FENCE <= MD_DIAG_CODE_MAX)
+#assert(DIAG_M_MD_DUPLICATE_LINK_REF >= MD_DIAG_CODE_MIN && DIAG_M_MD_DUPLICATE_LINK_REF <= MD_DIAG_CODE_MAX)
+#assert(DIAG_M_MD_UNDEFINED_LINK_REF >= MD_DIAG_CODE_MIN && DIAG_M_MD_UNDEFINED_LINK_REF <= MD_DIAG_CODE_MAX)
+#assert(DIAG_M_MD_FILE_TOO_LARGE >= MD_DIAG_CODE_MIN && DIAG_M_MD_FILE_TOO_LARGE <= MD_DIAG_CODE_MAX)
+#assert(DIAG_M_MD_INVALID_UTF8 >= MD_DIAG_CODE_MIN && DIAG_M_MD_INVALID_UTF8 <= MD_DIAG_CODE_MAX)
+#assert(DIAG_M_MD_LINK_PAREN_DEPTH >= MD_DIAG_CODE_MIN && DIAG_M_MD_LINK_PAREN_DEPTH <= MD_DIAG_CODE_MAX)
+#assert(DIAG_M_MD_UNCLOSED_FRONTMATTER >= MD_DIAG_CODE_MIN && DIAG_M_MD_UNCLOSED_FRONTMATTER <= MD_DIAG_CODE_MAX)
+#assert(DIAG_M_MD_INVALID_FRONTMATTER >= MD_DIAG_CODE_MIN && DIAG_M_MD_INVALID_FRONTMATTER <= MD_DIAG_CODE_MAX)
+
+// Return true iff code lies within the Markdown diagnostic code bucket (M7500..=M7649).
 @(require_results)
 is_md_diag_code :: #force_inline proc "contextless" (code: diag.Diag_Code) -> bool {
 	return code >= MD_DIAG_CODE_MIN && code <= MD_DIAG_CODE_MAX
