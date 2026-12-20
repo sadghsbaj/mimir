@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: build install check test asan bench refs bench-tsgo bench-all bench-suite bench-diff bench-doctor verify help
+.PHONY: build install install-template check test asan bench refs bench-tsgo bench-all bench-suite bench-diff bench-doctor verify help
 
 PREFIX ?= $(HOME)/.local
 CONFIG_DIR ?= $(if $(XDG_CONFIG_HOME),$(XDG_CONFIG_HOME),$(HOME)/.config)/mimir
@@ -18,11 +18,20 @@ install: build ## Install mimir binary to $(PREFIX)/bin and default template to 
 	@echo "[install] binary -> $(PREFIX)/bin/mimir"
 	@install -d "$(CONFIG_DIR)"
 	@if [ -e "$(CONFIG_DIR)/mimir.toml" ]; then \
-		echo "[install] template already exists at $(CONFIG_DIR)/mimir.toml (preserved)"; \
+		if cmp -s templates/mimir.toml "$(CONFIG_DIR)/mimir.toml"; then \
+			echo "[install] template up to date at $(CONFIG_DIR)/mimir.toml"; \
+		else \
+			echo "[install] template preserved at $(CONFIG_DIR)/mimir.toml (differs from templates/mimir.toml; run 'make install-template' to overwrite)"; \
+		fi; \
 	else \
 		install -m 644 templates/mimir.toml "$(CONFIG_DIR)/mimir.toml"; \
 		echo "[install] template -> $(CONFIG_DIR)/mimir.toml"; \
 	fi
+
+install-template: ## Overwrite $(CONFIG_DIR)/mimir.toml with repo templates/mimir.toml
+	@install -d "$(CONFIG_DIR)"
+	@install -m 644 templates/mimir.toml "$(CONFIG_DIR)/mimir.toml"
+	@echo "[install-template] template -> $(CONFIG_DIR)/mimir.toml"
 
 check: ## Strict odin check across packages/* (or PKG=<name>)
 	@PKG="$(PKG)" ./scripts/check.sh
@@ -59,4 +68,4 @@ verify: check test asan ## Run full verification gate (check + test + asan)
 help: ## Show available targets
 	@echo "mimir build & quality gates (optional: PKG=<name>, REFS=<group|--list>, SUITE=<csv>, HOSTS=<both|local|peer>, BENCH_ARGS=<flags>)"
 	@echo ""
-	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  %-17s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
