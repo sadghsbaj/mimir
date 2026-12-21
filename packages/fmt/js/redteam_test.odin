@@ -372,3 +372,99 @@ test_redteam_comments_ts_decorators_and_edge_cases :: proc(t: ^testing.T) {
 		testing.expect(t, len(d_a) > 400, "deep nesting formatted")
 	}
 }
+
+@(test)
+test_redteam_lhs_parens_assign_update_and_for_let :: proc(t: ^testing.T) {
+	js_script := source.descriptor_js(.Script)
+	js_mod := source.descriptor_js(.Module)
+	ts_mod := source.descriptor_ts(.Module)
+	alloc := context.allocator
+
+	// Round-trip invariant: every case must format cleanly, re-parse with 0 syntax errors,
+	// and be strictly 2-pass idempotent under both `.Always` and `.As_Needed`.
+	Case :: struct {
+		label: string,
+		src:   string,
+		desc:  source.Source_Descriptor,
+	}
+	cases := [?]Case{
+		{"obj_member_assign", "({ a: 1 }).a = 2;\n", js_mod},
+		{"obj_computed_assign", "({ a: 1 })[\"a\"] = 2;\n", js_mod},
+		{"obj_member_postfix_update", "({ a: 1 }).a++;\n", js_mod},
+		{"obj_computed_postfix_update", "({ a: 1 })[\"a\"]--;\n", js_mod},
+		{"arrow_obj_member_postfix_update", "const f = () => ({ a: 1 }).a++;\n", js_mod},
+		{"arrow_obj_member_assign", "const f = () => ({ a: 1 }).a = 2;\n", js_mod},
+		{"fn_member_assign", "(function(){}).x = 1;\n", js_mod},
+		{"fn_member_postfix_update", "(function(){}).x++;\n", js_mod},
+		{"class_member_assign", "(class{}).x = 1;\n", js_mod},
+		{"class_member_postfix_update", "(class{}).x++;\n", js_mod},
+		{"ts_obj_non_null_assign", "({ a: 1 })!.a = 2;\n", ts_mod},
+		{"ts_obj_non_null_update", "({ a: 1 })!.a++;\n", ts_mod},
+		{"let_computed_chain_assign", "(let)[0].a = 1;\n", js_script},
+		{"let_computed_chain_update", "(let)[0].a++;\n", js_script},
+		{"for_of_let_ident", "for ((let) of arr) {}\n", js_script},
+		{"for_of_let_member", "for ((let).a of arr) {}\n", js_script},
+		{"for_of_let_computed", "for ((let)[0] of arr) {}\n", js_script},
+		{"for_await_of_let_member", "async function g() {\n  for await ((let).a of arr) {}\n}\n", js_script},
+		{"for_in_let_computed", "for ((let)[0] in obj) {}\n", js_script},
+		{"for_in_let_ident", "for ((let) in obj) {}\n", js_script},
+		{"for_in_let_computed_member", "for ((let)[0].a in obj) {}\n", js_script},
+		{"for_of_object_destructure", "for ({ a } of arr) {}\n", js_mod},
+		{"for_of_async_ident", "for ((async) of arr) {}\n", js_mod},
+		{"for_of_async_member", "for (async.a of arr) {}\n", js_mod},
+		{"for_init_let_computed_assign", "for ((let)[0] = 1; ; ) {}\n", js_script},
+		{"for_init_let_computed_update", "for ((let)[0]++; ; ) {}\n", js_script},
+	}
+
+	for c in cases {
+		out_a, out_n := _rt_check_both_semi_modes(t, c.src, c.desc, c.label)
+		defer delete(out_a, alloc)
+		defer delete(out_n, alloc)
+	}
+}
+
+@(test)
+test_redteam_member_call_chain_comment_matrix :: proc(t: ^testing.T) {
+	js := source.descriptor_js(.Module)
+	alloc := context.allocator
+
+	// Comment-placement matrix across every position of a chained method call:
+	// MUST preserve 100% of comments (0 DIAG_F_COMMENT_LOSS), re-parse cleanly, and stay idempotent.
+	cases := [?]struct {
+		label: string,
+		src:   string,
+	}{
+		{"head_before_prop", "a.b()./* keep */c();\n"},
+		{"mid_before_prop", "a./* keep */b().c();\n"},
+		{"head_after_prop", "a.b().c/* keep */();\n"},
+		{"mid_after_prop", "a.b/* keep */().c();\n"},
+		{"mid_after_call", "a.b()/* keep */.c();\n"},
+		{"head_after_call", "a.b().c()/* keep */;\n"},
+		{"deep_chain_mid_prop_comment", "a.b().c()./* keep */d().e();\n"},
+		{"deep_chain_mid_call_comment", "a.b().c().d()/* keep */.e().f();\n"},
+		{"multi_comments_in_chain", "a./* c1 */b()/* c2 */./* c3 */c/* c4 */();\n"},
+		{"line_comment_before_head_prop", "a.b()\n  // keep\n  .c();\n"},
+		{"line_comment_before_mid_prop", "a\n  // keep\n  .b()\n  .c();\n"},
+		{"line_comment_after_head_prop", "a.b().c // keep\n  ();\n"},
+	}
+
+	for c in cases {
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, alloc)
+		defer diag.bag_destroy(&bag)
+
+		res := format_js(c.src, js, ir.DEFAULT_FORMAT_OPTIONS, nil, &bag, sp.SOURCE_ID_NONE, alloc)
+		defer if len(res.output) > 0 {
+			delete(res.output, alloc)
+		}
+		testing.expectf(t, res.ok, "[%s] format_js must succeed", c.label)
+		testing.expect_value(t, bag.error_count, u32(0))
+		testing.expect_value(t, res.comments_out, res.comments_in)
+
+		out_a, out_n := _rt_check_both_semi_modes(t, c.src, js, c.label)
+		defer delete(out_a, alloc)
+		defer delete(out_n, alloc)
+		testing.expectf(t, strings.contains(out_a, "/* ") || strings.contains(out_a, "// "),
+			"[%s] comment must remain in output: %s", c.label, out_a)
+	}
+}

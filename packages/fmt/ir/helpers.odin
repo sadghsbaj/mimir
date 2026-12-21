@@ -7,16 +7,63 @@ import "core:mem"
 @(private = "file")
 IGNORE_DIRECTIVE_TOKEN :: "mimir-fmt-ignore"
 @(private = "file")
+LINT_DISABLE_NEXT_LINE_TOKEN :: "mimir-lint-disable-next-line"
+@(private = "file")
+LINT_DISABLE_LINE_TOKEN :: "mimir-lint-disable-line"
+@(private = "file")
+LINT_DISABLE_FILE_TOKEN :: "mimir-lint-disable-file"
+@(private = "file")
+LINT_DISABLE_TOKEN :: "mimir-lint-disable"
+@(private = "file")
+LINT_ENABLE_TOKEN :: "mimir-lint-enable"
+@(private = "file")
 DIFF_CONTEXT_LINES :: 3
 @(private = "file")
 DIFF_MYERS_MAX_D :: 512
+
+// Classification of `mimir-lint-*` suppression directives inside comments.
+Lint_Directive_Kind :: enum u8 {
+	None              = 0,
+	Disable_Next_Line = 1,
+	Disable_Line      = 2,
+	Range_Or_File     = 3, // `mimir-lint-disable`, `mimir-lint-enable`, `mimir-lint-disable-file`
+}
 
 // Detects `mimir-fmt-ignore` as a standalone token bounded by non-alnum/'-'/'_'.
 // Supports raw text as well as `//`, `/* ... */`, `<!-- ... -->`, and `#` comments.
 @(require_results)
 has_ignore_directive :: proc "contextless" (comment_text: string) -> bool #no_bounds_check {
 	s := _strip_comment_delimiters(comment_text)
-	needle := IGNORE_DIRECTIVE_TOKEN
+	return _has_directive_token(s, IGNORE_DIRECTIVE_TOKEN)
+}
+
+// Classifies whether `comment_text` contains a `mimir-lint-*` suppression directive.
+// Supports raw text as well as `//`, `/* ... */`, `{/* ... */}`, `<!-- ... -->`, and `#` comments.
+@(require_results)
+classify_lint_directive :: proc "contextless" (comment_text: string) -> Lint_Directive_Kind #no_bounds_check {
+	if len(comment_text) < len(LINT_ENABLE_TOKEN) {
+		return .None
+	}
+	s := _strip_comment_delimiters(comment_text)
+	if len(s) < len(LINT_ENABLE_TOKEN) {
+		return .None
+	}
+	if _has_directive_token(s, LINT_DISABLE_NEXT_LINE_TOKEN) {
+		return .Disable_Next_Line
+	}
+	if _has_directive_token(s, LINT_DISABLE_LINE_TOKEN) {
+		return .Disable_Line
+	}
+	if _has_directive_token(s, LINT_DISABLE_FILE_TOKEN) ||
+	   _has_directive_token(s, LINT_DISABLE_TOKEN) ||
+	   _has_directive_token(s, LINT_ENABLE_TOKEN) {
+		return .Range_Or_File
+	}
+	return .None
+}
+
+@(private = "file", require_results)
+_has_directive_token :: proc "contextless" (s: string, needle: string) -> bool #no_bounds_check {
 	n := len(s)
 	m := len(needle)
 	if n < m {
@@ -295,6 +342,19 @@ _strip_comment_delimiters :: proc "contextless" (s: string) -> string #no_bounds
 	}
 	trimmed := s[lo:hi]
 	n := len(trimmed)
+	if n >= 2 && trimmed[0] == '{' && trimmed[n - 1] == '}' {
+		inner := trimmed[1:n - 1]
+		ilo := 0
+		ihi := len(inner)
+		for ilo < ihi && (inner[ilo] == ' ' || inner[ilo] == '\t' || inner[ilo] == '\r' || inner[ilo] == '\n') {
+			ilo += 1
+		}
+		for ihi > ilo && (inner[ihi - 1] == ' ' || inner[ihi - 1] == '\t' || inner[ihi - 1] == '\r' || inner[ihi - 1] == '\n') {
+			ihi -= 1
+		}
+		trimmed = inner[ilo:ihi]
+		n = len(trimmed)
+	}
 	if n >= 2 && trimmed[0] == '/' && trimmed[1] == '/' {
 		return trimmed[2:]
 	}

@@ -755,6 +755,26 @@ _plan_array_insert :: proc(
 		if anchor < 0 {
 			// Insert right after '[' (past any same-line comment on the '[' line).
 			pos := _advance_to_eol_before_limit(src, arr_open + 1, arr_close)
+			if len(elems) > 0 && int(elems[0].span.start) < pos {
+				// `elems[0]` sits on the same line as `[` (e.g. `properties = ["margin-top",\n ...]`).
+				// Insert BEFORE `elems[0].span.start` and break `elems[0]` onto its own indented line
+				// so prepended shorthands always precede existing longhands.
+				prep_sb: strings.Builder
+				strings.builder_init(&prep_sb, s_alloc)
+				strings.write_string(&prep_sb, block_text)
+				strings.write_string(&prep_sb, nl)
+				strings.write_string(&prep_sb, indent)
+				_, err := append(inserts, _Text_Insert{
+					offset = int(elems[0].span.start),
+					seq    = seq^,
+					text   = strings.to_string(prep_sb),
+				})
+				if err != .None {
+					return false
+				}
+				seq^ += 1
+				return true
+			}
 			_, err := append(inserts, _Text_Insert{offset = pos, seq = seq^, text = block_text})
 			if err != .None {
 				return false

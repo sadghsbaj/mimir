@@ -172,3 +172,165 @@ test_redteam_astro_embedded_multiline_template_and_css_comment_no_drift :: proc(
 	testing.expect(t, strings.contains(out, "/* m1\n   m2 */"), "Astro embedded script block comment must not drift")
 	testing.expect(t, strings.contains(out, "/* s1\n     s2 */"), "Astro embedded style block comment must not drift")
 }
+
+@(test)
+test_redteam_astro_embedded_js_regex_after_ctrl_paren_no_desync :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Regression [Fmt #2]: JS regex immediately after `)` in `if`/`while` inside Astro `<script>`
+	// must NOT corrupt subsequent multi-line template strings or drift indentation.
+	mock_hook := ir.Embedded_Hook{
+		proc_ = proc(
+			user_data: rawptr,
+			lang: ir.Embedded_Lang,
+			src: string,
+			opts: ir.Format_Options,
+			a: ^arena.Arena,
+		) -> (
+			string,
+			bool,
+		) {
+			_ = user_data
+			_ = opts
+			if lang != .JS && lang != .TS {
+				return "", false
+			}
+			start_tpl := strings.index(src, "`first")
+			end_tpl := strings.index(src, "`;")
+			if start_tpl < 0 || end_tpl < 0 {
+				return "", false
+			}
+			tpl := src[start_tpl:end_tpl + 2]
+			prefix := "if (ok) /`/.test(x);\nconst s = "
+			suffix := "\nif (ok) /`/.test(y);\nconst z = 1;\n"
+			total := len(prefix) + len(tpl) + len(suffix)
+			buf, err := arena.alloc_slice(a, u8, total)
+			if err != nil {
+				return "", false
+			}
+			copy(buf[:len(prefix)], prefix)
+			copy(buf[len(prefix):len(prefix) + len(tpl)], tpl)
+			copy(buf[len(prefix) + len(tpl):], suffix)
+			return string(buf), true
+		},
+	}
+
+	src := "<main>\n  <script>\nif (ok) /`/.test(x);\nconst s = `first\nsecond`;\nif (ok) /`/.test(y);\nconst z = 1;\n  </script>\n</main>\n"
+	out := _rt_expect_valid_idempotent(t, src, ir.DEFAULT_FORMAT_OPTIONS, mock_hook, alloc)
+	defer delete(out, alloc)
+
+	testing.expect(t, strings.contains(out, "    if (ok) /`/.test(x);\n"), "if-header regex line must be indented")
+	testing.expect(t, strings.contains(out, "    const s = `first\nsecond`;\n"), "Astro <script> multiline template must stay exact")
+	testing.expect(t, strings.contains(out, "    if (ok) /`/.test(y);\n"), "second if-header regex line must be indented")
+	testing.expect(t, strings.contains(out, "    const z = 1;\n"), "code after template must stay properly indented")
+}
+
+@(test)
+test_redteam_astro_lint_disable_directives_preserve_line_breaks :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Regression [E2E-2]: Both `{/* mimir-lint-disable-next-line ... */}` JSX comment expressions
+	// AND `<!-- mimir-lint-disable-next-line ... -->` HTML comments (plus `disable-line`)
+	// MUST preserve line boundaries without collapsing or over-suppressing subsequent siblings.
+	src_jsx_comment := `<div>
+  {/* mimir-lint-disable-next-line astro/no-set-html-directive */}
+  <Fragment set:html={raw} />
+  <img src="/b.png" />
+</div>
+`
+	src_html_comment := `<div>
+  <!-- mimir-lint-disable-next-line html/require-img-alt -->
+  <img src="/a.png" />
+  <img src="/b.png" />
+</div>
+`
+	src_disable_line := `<div>
+  <img src="/0.png" />
+  <Fragment set:html={raw} /> {/* mimir-lint-disable-line astro/no-set-html-directive */}
+  <img src="/2.png" />
+</div>
+`
+
+	for mode in ([3]ir.Html_Whitespace_Mode{.Css, .Strict, .Ignore}) {
+		opts := ir.DEFAULT_FORMAT_OPTIONS
+		opts.html_whitespace = mode
+
+		out1 := _rt_expect_valid_idempotent(t, src_jsx_comment, opts, {}, alloc)
+		defer delete(out1, alloc)
+		testing.expect(t, strings.contains(out1, "{/* mimir-lint-disable-next-line astro/no-set-html-directive */}\n  <Fragment set:html={raw} />\n  <img src=\"/b.png\" />\n"),
+			"Astro {/* disable-next-line */} must not collapse or over-suppress")
+
+		out2 := _rt_expect_valid_idempotent(t, src_html_comment, opts, {}, alloc)
+		defer delete(out2, alloc)
+		testing.expect(t, strings.contains(out2, "<!-- mimir-lint-disable-next-line html/require-img-alt -->\n  <img src=\"/a.png\" />\n  <img src=\"/b.png\" />\n"),
+			"Astro <!-- disable-next-line --> must not collapse or over-suppress")
+
+		out3 := _rt_expect_valid_idempotent(t, src_disable_line, opts, {}, alloc)
+		defer delete(out3, alloc)
+		testing.expect(t, strings.contains(out3, "<img src=\"/0.png\" />\n  <Fragment set:html={raw} /> {/* mimir-lint-disable-line astro/no-set-html-directive */}\n  <img src=\"/2.png\" />\n"),
+			"Astro disable-line must keep line boundaries intact")
+	}
+
+	// Regression [BLOCKER 2 & 3]: multi-token long `.Disable_Line` row (>80 cols),
+	// trailing comment on same line as `disable-next-line`, leading `disable-line`,
+	// inline `<p>`, and consecutive `<Fragment set:html={...} />` siblings.
+	src_long_dl := `<div>
+  {/* mimir-lint-disable-line html/require-img-alt */} hello <img src="/very/long/path/to/some/image/that/exceeds/eighty/columns.png" />
+  <img src="/b.png" />
+</div>
+`
+	src_note_nl := `<div>
+  {/* mimir-lint-disable-next-line astro/no-set-html-directive */} {/* note */}
+  <Fragment set:html={x} />
+  <Fragment set:html={y} />
+</div>
+`
+	src_lead_dl := `<div>
+  <!-- mimir-lint-disable-line html/require-img-alt --> <img src="/a.png" />
+  <img src="/b.png" />
+</div>
+`
+	src_p_nl := `<p>text
+<!-- mimir-lint-disable-next-line html/require-img-alt -->
+<img src="/a.png" />
+<img src="/b.png" /></p>
+`
+	src_two_frags := `<div>
+  {/* mimir-lint-disable-next-line astro/no-set-html-directive */}
+  <Fragment set:html={x} />
+  <Fragment set:html={y} />
+</div>
+`
+
+	for mode in ([3]ir.Html_Whitespace_Mode{.Css, .Strict, .Ignore}) {
+		opts := ir.DEFAULT_FORMAT_OPTIONS
+		opts.html_whitespace = mode
+
+		o_long := _rt_expect_valid_idempotent(t, src_long_dl, opts, {}, alloc)
+		defer delete(o_long, alloc)
+		testing.expect(t, strings.contains(o_long, "{/* mimir-lint-disable-line html/require-img-alt */} hello <img"),
+			"Astro long multi-token disable-line row must keep <img starting on the same line as directive")
+		testing.expect(t, strings.contains(o_long, "/>\n  <img src=\"/b.png\" />\n"),
+			"Astro next-line sibling after long disable-line must stay separate")
+
+		o_note := _rt_expect_valid_idempotent(t, src_note_nl, opts, {}, alloc)
+		defer delete(o_note, alloc)
+		testing.expect(t, strings.contains(o_note, "{/* mimir-lint-disable-next-line astro/no-set-html-directive */} {/* note */}\n  <Fragment set:html={x} />\n  <Fragment set:html={y} />\n"),
+			"Astro trailing comment on disable-next-line row must not steal target")
+
+		o_lead := _rt_expect_valid_idempotent(t, src_lead_dl, opts, {}, alloc)
+		defer delete(o_lead, alloc)
+		testing.expect(t, strings.contains(o_lead, "<!-- mimir-lint-disable-line html/require-img-alt --> <img src=\"/a.png\" />\n  <img src=\"/b.png\" />\n"),
+			"Astro leading disable-line must stay glued to its target")
+
+		o_p := _rt_expect_valid_idempotent(t, src_p_nl, opts, {}, alloc)
+		defer delete(o_p, alloc)
+		testing.expect(t, strings.contains(o_p, "<!-- mimir-lint-disable-next-line html/require-img-alt -->\n  <img src=\"/a.png\" />\n  <img src=\"/b.png\" />"),
+			"Astro inline <p> disable-next-line must preserve all line breaks")
+
+		o_frags := _rt_expect_valid_idempotent(t, src_two_frags, opts, {}, alloc)
+		defer delete(o_frags, alloc)
+		testing.expect(t, strings.contains(o_frags, "{/* mimir-lint-disable-next-line astro/no-set-html-directive */}\n  <Fragment set:html={x} />\n  <Fragment set:html={y} />\n"),
+			"Astro consecutive <Fragment> siblings must stay on separate lines")
+	}
+}

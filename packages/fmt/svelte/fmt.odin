@@ -70,16 +70,19 @@ Inline_Tok_Kind :: enum u8 {
 
 @(private = "file")
 Inline_Token :: struct {
-	word:            string,
-	tag_name:        string,
-	node:            svelte.Node,
-	span:            sp.Span,
-	kind:            Inline_Tok_Kind,
-	ws_before:       bool,
-	blank_before:    bool,
-	newline_before:  bool,
-	is_outer_block:  bool,
-	ignore_verbatim: bool,
+	word:                   string,
+	tag_name:               string,
+	node:                   svelte.Node,
+	span:                   sp.Span,
+	kind:                   Inline_Tok_Kind,
+	lint_directive:         ir.Lint_Directive_Kind,
+	ws_before:              bool,
+	blank_before:           bool,
+	newline_before:         bool,
+	is_outer_block:         bool,
+	ignore_verbatim:        bool,
+	force_break_before:     bool,
+	keep_with_prev_on_line: bool,
 }
 
 @(private = "file")
@@ -725,8 +728,10 @@ emit_block_children :: proc(f: ^Formatter, children: []svelte.Node, leading_hard
 	has_emitted := false
 	prev_span := sp.SPAN_NONE
 	ignore_next := false
+	in_disable_line_row := false
+	in_disable_next_line_row := false
 
-	for child in children {
+	for child, ci in children {
 		if f.depth_limit_hit || f.b.oom_hit {
 			return
 		}
@@ -735,14 +740,56 @@ emit_block_children :: proc(f: ^Formatter, children: []svelte.Node, leading_hard
 		}
 
 		cur_span := svelte.node_span(child)
+		cur_dir: ir.Lint_Directive_Kind = .None
+		if cm, is_cm := child.(^svelte.Comment); is_cm && cm != nil {
+			cur_dir = ir.classify_lint_directive(cm.data)
+		}
+		same_line_as_prev := has_emitted && ir.count_newlines_between(f.src, prev_span.end, cur_span.start) == 0
+		if !same_line_as_prev {
+			in_disable_line_row = false
+			in_disable_next_line_row = false
+		}
+
+		row_has_trailing_disable_line := false
+		if same_line_as_prev && !in_disable_line_row && cur_dir != .Disable_Line {
+			scan_end := cur_span.end
+			for j := ci + 1; j < len(children); j += 1 {
+				nc := children[j]
+				if is_ws_only_text(nc) {
+					continue
+				}
+				nspan := svelte.node_span(nc)
+				if ir.count_newlines_between(f.src, scan_end, nspan.start) > 0 {
+					break
+				}
+				if ncm, is_ncm := nc.(^svelte.Comment); is_ncm && ncm != nil &&
+				   ir.classify_lint_directive(ncm.data) == .Disable_Line {
+					row_has_trailing_disable_line = true
+					break
+				}
+				scan_end = nspan.end
+			}
+		}
+
+		keep_same_line := same_line_as_prev &&
+			(cur_dir == .Disable_Line || in_disable_line_row || in_disable_next_line_row || row_has_trailing_disable_line)
+
 		if !has_emitted {
 			if leading_hardline {
 				ir.doc_hardline(f.b)
 			}
+		} else if keep_same_line {
+			ir.doc_space(f.b)
 		} else if ir.has_blank_line_between(f.src, prev_span.end, cur_span.start) {
 			ir.doc_empty_line(f.b)
 		} else {
 			ir.doc_hardline(f.b)
+		}
+
+		if cur_dir == .Disable_Line {
+			in_disable_line_row = true
+		} else if cur_dir == .Disable_Next_Line {
+			in_disable_next_line_row = true
 		}
 
 		if cm, is_cm := child.(^svelte.Comment); is_cm && cm != nil {
@@ -1117,10 +1164,13 @@ emit_container_tag :: proc(
 	last_tok := tokens[len(tokens) - 1]
 
 	has_block_child := false
+	has_lint_dir := false
 	for tok in tokens {
 		if tok.is_outer_block {
 			has_block_child = true
-			break
+		}
+		if tok.lint_directive != .None {
+			has_lint_dir = true
 		}
 	}
 
@@ -1150,7 +1200,7 @@ emit_container_tag :: proc(
 	child_parent_in_prose := e_sensitive && !my_standalone
 
 	eg: ir.Doc_Group
-	if has_block_child && !hug_open && !hug_close {
+	if (has_block_child || (has_lint_dir && (lead_nl || trail_nl))) && !hug_open && !hug_close {
 		eg = ir.doc_hard_group_begin(f.b)
 	} else {
 		eg = ir.doc_group_begin(f.b)
@@ -1944,6 +1994,7 @@ collect_inline_tokens :: proc(
 				node           = n,
 				span           = n.header.span,
 				kind           = .Comment,
+				lint_directive = ir.classify_lint_directive(n.data),
 				ws_before      = pending_ws,
 				newline_before = pending_nl_count >= 1,
 				blank_before   = pending_nl_count >= 2,
@@ -2221,7 +2272,81 @@ collect_inline_tokens :: proc(
 
 	trail_ws = pending_ws
 	trail_nl = pending_nl_count >= 1
-	return s.data[base:s.len], lead_ws, lead_nl, trail_ws, trail_nl, true
+	res_tokens := s.data[base:s.len]
+	mark_lint_directive_breaks(res_tokens)
+	return res_tokens, lead_ws, lead_nl, trail_ws, trail_nl, true
+}
+
+@(private = "file")
+mark_lint_directive_breaks :: proc "contextless" (tokens: []Inline_Token) {
+	pending_next_line := false
+	in_suppressed_line := false
+	in_disable_line_row := false
+	pending_range_after := false
+
+	for i in 0 ..< len(tokens) {
+		tok := &tokens[i]
+		dir := tok.lint_directive
+
+		if pending_next_line {
+			if tok.newline_before {
+				tok.force_break_before = true
+				pending_next_line = false
+				if dir != .Disable_Next_Line {
+					in_suppressed_line = true
+				}
+			} else {
+				tok.keep_with_prev_on_line = true
+			}
+		} else if pending_range_after {
+			if tok.newline_before {
+				tok.force_break_before = true
+				pending_range_after = false
+			}
+		} else if in_disable_line_row {
+			if tok.newline_before {
+				tok.force_break_before = true
+				in_disable_line_row = false
+				in_suppressed_line = false
+			} else {
+				tok.keep_with_prev_on_line = true
+			}
+		} else if in_suppressed_line {
+			if tok.newline_before {
+				tok.force_break_before = true
+				in_suppressed_line = false
+			}
+		}
+
+		switch dir {
+		case .None:
+		case .Disable_Next_Line:
+			if i > 0 && tok.newline_before {
+				tok.force_break_before = true
+			}
+			pending_next_line = true
+			in_suppressed_line = false
+			in_disable_line_row = false
+		case .Disable_Line:
+			row_start := i
+			for row_start > 0 && !tokens[row_start].newline_before {
+				row_start -= 1
+			}
+			if row_start > 0 && tokens[row_start].newline_before {
+				tokens[row_start].force_break_before = true
+			}
+			for k in row_start + 1 ..= i {
+				tokens[k].keep_with_prev_on_line = true
+			}
+			in_disable_line_row = true
+			in_suppressed_line = true
+		case .Range_Or_File:
+			if i > 0 && tok.newline_before {
+				tok.force_break_before = true
+			}
+			pending_range_after = true
+		}
+	}
 }
 
 @(private = "file", require_results)
@@ -2241,7 +2366,7 @@ is_inline_prose_tok :: #force_inline proc "contextless" (kind: Inline_Tok_Kind) 
 token_is_standalone_inline :: proc "contextless" (tokens: []Inline_Token, idx: int) -> bool {
 	if idx > 0 {
 		left := &tokens[idx - 1]
-		if !left.is_outer_block {
+		if !left.is_outer_block && !tokens[idx].force_break_before {
 			if is_inline_prose_tok(left.kind) || !tokens[idx].newline_before {
 				return false
 			}
@@ -2249,7 +2374,7 @@ token_is_standalone_inline :: proc "contextless" (tokens: []Inline_Token, idx: i
 	}
 	if idx + 1 < len(tokens) {
 		right := &tokens[idx + 1]
-		if !right.is_outer_block {
+		if !right.is_outer_block && !right.force_break_before {
 			if is_inline_prose_tok(right.kind) || !right.newline_before {
 				return false
 			}
@@ -2269,7 +2394,11 @@ emit_inline_tokens :: proc(f: ^Formatter, tokens: []Inline_Token, parent_in_pros
 
 		if tokens[i].is_outer_block {
 			if i > 0 {
-				if tokens[i].blank_before {
+				if tokens[i].keep_with_prev_on_line {
+					if tokens[i].ws_before {
+						ir.doc_space(f.b)
+					}
+				} else if tokens[i].blank_before {
 					ir.doc_empty_line(f.b)
 				} else {
 					ir.doc_hardline(f.b)
@@ -2284,10 +2413,13 @@ emit_inline_tokens :: proc(f: ^Formatter, tokens: []Inline_Token, parent_in_pros
 		}
 
 		// Find contiguous inline run up to next outer block token, blank-line sibling break,
-		// or ignore-comment / render newline break.
+		// lint suppression directive boundary, or ignore-comment / render newline break.
 		run_start := i
 		run_end := i + 1
 		for run_end < n && !tokens[run_end].is_outer_block {
+			if tokens[run_end].force_break_before && (tokens[run_end].ws_before || f.opts.html_whitespace == .Ignore) {
+				break
+			}
 			if tokens[run_end].ignore_verbatim && tokens[run_end].ws_before && tokens[run_end].newline_before {
 				break
 			}
@@ -2302,7 +2434,11 @@ emit_inline_tokens :: proc(f: ^Formatter, tokens: []Inline_Token, parent_in_pros
 		}
 
 		if run_start > 0 {
-			if tokens[run_start].blank_before {
+			if tokens[run_start].keep_with_prev_on_line {
+				if tokens[run_start].ws_before {
+					ir.doc_space(f.b)
+				}
+			} else if tokens[run_start].blank_before {
 				ir.doc_empty_line(f.b)
 			} else {
 				ir.doc_hardline(f.b)
@@ -2345,7 +2481,11 @@ emit_inline_run_fill :: proc(
 
 		if item_idx > 0 {
 			sep := ir.doc_fill_item_begin(f.b)
-			if run[j].ws_before {
+			if run[j].keep_with_prev_on_line {
+				if run[j].ws_before {
+					ir.doc_space(f.b)
+				}
+			} else if run[j].ws_before {
 				ir.doc_line(f.b)
 			} else {
 				ir.doc_softline(f.b)
@@ -4007,7 +4147,7 @@ extract_directive_expr_inner :: proc "contextless" (
 
 // Strips a single top-level trailing statement `;` even when followed by trailing JS comments
 // (e.g. `"const x = a; /* c */"` -> `"const x = a /* c */"`, `"42; // b"` -> `"42 // b"`).
-@(private = "file", require_results)
+@(private = "package", require_results)
 strip_trailing_stmt_semi_arena :: proc "contextless" (a: ^arena.Arena, s: string) -> string #no_bounds_check {
 	n := len(s)
 	if n == 0 {
@@ -4025,129 +4165,33 @@ strip_trailing_stmt_semi_arena :: proc "contextless" (a: ^arena.Arena, s: string
 @(private = "file", cold, require_results)
 _strip_trailing_stmt_semi_slow :: #force_no_inline proc "contextless" (a: ^arena.Arena, s: string) -> string #no_bounds_check {
 	n := len(s)
-
+	st := fhtml.js_lex_init()
 	last_top_semi := -1
 	depth := 0
-	quote: u8 = 0
-	in_block_comment := false
-	in_line_comment := false
-	tpl_brace_depth: [32]u32
-	tpl_depth := 0
-	in_tpl_text := false
-
-	i := 0
-	for i < n {
-		c := s[i]
-		if in_line_comment {
-			if c == '\n' {
-				in_line_comment = false
-			}
-			i += 1
-			continue
+	pos := 0
+	for {
+		k, tok_pos, next := fhtml.js_lex_next(&st, s, pos)
+		if k == .EOF {
+			break
 		}
-		if in_block_comment {
-			if c == '*' && i + 1 < n && s[i + 1] == '/' {
-				in_block_comment = false
-				i += 2
-			} else {
-				i += 1
-			}
-			continue
-		}
-		if quote != 0 {
-			if c == '\\' {
-				i += 2
+		pos = next
+		if k == .Punct {
+			c := s[tok_pos]
+			if c == ';' && depth == 0 && st.tpl_depth == 0 {
+				last_top_semi = tok_pos
 				continue
 			}
-			if c == quote {
-				quote = 0
-			}
-			i += 1
-			continue
-		}
-		if in_tpl_text {
-			if c == '\\' {
-				i += 2
-				continue
-			}
-			if c == '`' {
-				in_tpl_text = false
-				if tpl_depth > 0 {
-					tpl_depth -= 1
-				}
-				i += 1
-				continue
-			}
-			if c == '$' && i + 1 < n && s[i + 1] == '{' {
-				in_tpl_text = false
-				if tpl_depth > 0 && tpl_depth <= len(tpl_brace_depth) {
-					tpl_brace_depth[tpl_depth - 1] = 1
-				}
+			last_top_semi = -1
+			if c == '(' || c == '[' || c == '{' {
 				depth += 1
-				i += 2
-				continue
-			}
-			i += 1
-			continue
-		}
-
-		if fhtml.is_html_ws_byte(c) {
-			i += 1
-			continue
-		}
-		if c == '/' && i + 1 < n {
-			if s[i + 1] == '*' {
-				in_block_comment = true
-				i += 2
-				continue
-			}
-			if s[i + 1] == '/' {
-				in_line_comment = true
-				i += 2
-				continue
-			}
-		}
-
-		if c == ';' && depth == 0 {
-			last_top_semi = i
-			i += 1
-			continue
-		}
-
-		// Any non-ws, non-comment token after a top-level `;` invalidates it as the trailing semi.
-		last_top_semi = -1
-
-		if c == '\'' || c == '"' {
-			quote = c
-			i += 1
-			continue
-		}
-		if c == '`' {
-			if tpl_depth < len(tpl_brace_depth) {
-				tpl_brace_depth[tpl_depth] = 0
-			}
-			tpl_depth += 1
-			in_tpl_text = true
-			i += 1
-			continue
-		}
-		if c == '(' || c == '[' || c == '{' {
-			if c == '{' && tpl_depth > 0 && tpl_depth <= len(tpl_brace_depth) {
-				tpl_brace_depth[tpl_depth - 1] += 1
-			}
-			depth += 1
-		} else if c == ')' || c == ']' || c == '}' {
-			if depth > 0 {
-				depth -= 1
-			}
-			if c == '}' && tpl_depth > 0 && tpl_depth <= len(tpl_brace_depth) && tpl_brace_depth[tpl_depth - 1] > 0 {
-				tpl_brace_depth[tpl_depth - 1] -= 1
-				if tpl_brace_depth[tpl_depth - 1] == 0 {
-					in_tpl_text = true
+			} else if c == ')' || c == ']' || c == '}' {
+				if depth > 0 {
+					depth -= 1
 				}
 			}
+		} else {
+			last_top_semi = -1
 		}
-		i += 1
 	}
 
 	if last_top_semi < 0 || a == nil {
@@ -4175,7 +4219,7 @@ contains_double_slash :: #force_inline proc "contextless" (s: string) -> bool #n
 
 // Returns true iff `s` ends inside an unclosed JS `//` single-line comment (so a closing `}`
 // on the same line would be swallowed by the comment).
-@(private = "file", require_results)
+@(private = "package", require_results)
 ends_with_js_line_comment :: #force_inline proc "contextless" (s: string) -> bool #no_bounds_check {
 	if !contains_double_slash(s) {
 		return false
@@ -4185,107 +4229,16 @@ ends_with_js_line_comment :: #force_inline proc "contextless" (s: string) -> boo
 
 @(private = "file", cold, require_results)
 _ends_with_js_line_comment_slow :: #force_no_inline proc "contextless" (s: string) -> bool #no_bounds_check {
-	n := len(s)
-	quote: u8 = 0
-	in_block_comment := false
-	in_line_comment := false
-	tpl_brace_depth: [32]u32
-	tpl_depth := 0
-	in_tpl_text := false
-
-	i := 0
-	for i < n {
-		c := s[i]
-		if in_line_comment {
-			if c == '\n' {
-				in_line_comment = false
-			}
-			i += 1
-			continue
+	st := fhtml.js_lex_init()
+	pos := 0
+	for {
+		k, _, next := fhtml.js_lex_next(&st, s, pos)
+		if k == .EOF {
+			break
 		}
-		if in_block_comment {
-			if c == '*' && i + 1 < n && s[i + 1] == '/' {
-				in_block_comment = false
-				i += 2
-			} else {
-				i += 1
-			}
-			continue
-		}
-		if quote != 0 {
-			if c == '\\' {
-				i += 2
-				continue
-			}
-			if c == quote || c == '\n' {
-				quote = 0
-			}
-			i += 1
-			continue
-		}
-		if in_tpl_text {
-			if c == '\\' {
-				i += 2
-				continue
-			}
-			if c == '`' {
-				in_tpl_text = false
-				if tpl_depth > 0 {
-					tpl_depth -= 1
-				}
-				i += 1
-				continue
-			}
-			if c == '$' && i + 1 < n && s[i + 1] == '{' {
-				in_tpl_text = false
-				if tpl_depth > 0 && tpl_depth <= len(tpl_brace_depth) {
-					tpl_brace_depth[tpl_depth - 1] = 1
-				}
-				i += 2
-				continue
-			}
-			i += 1
-			continue
-		}
-		if c == '/' && i + 1 < n {
-			if s[i + 1] == '*' {
-				in_block_comment = true
-				i += 2
-				continue
-			}
-			if s[i + 1] == '/' {
-				in_line_comment = true
-				i += 2
-				continue
-			}
-		}
-		if c == '\'' || c == '"' {
-			quote = c
-			i += 1
-			continue
-		}
-		if c == '`' {
-			if tpl_depth < len(tpl_brace_depth) {
-				tpl_brace_depth[tpl_depth] = 0
-			}
-			tpl_depth += 1
-			in_tpl_text = true
-			i += 1
-			continue
-		}
-		if tpl_depth > 0 && tpl_depth <= len(tpl_brace_depth) {
-			if c == '{' {
-				tpl_brace_depth[tpl_depth - 1] += 1
-			} else if c == '}' && tpl_brace_depth[tpl_depth - 1] > 0 {
-				tpl_brace_depth[tpl_depth - 1] -= 1
-				if tpl_brace_depth[tpl_depth - 1] == 0 {
-					in_tpl_text = true
-				}
-			}
-		}
-		i += 1
+		pos = next
 	}
-	return in_line_comment
+	return st.in_line_comment
 }
 
 @(private = "file", require_results)
@@ -4297,164 +4250,83 @@ strip_outer_parens_slice :: proc "contextless" (s: string) -> string #no_bounds_
 }
 
 // Returns true iff `s` starts with '(' and ends with the exact matching ')' at `len(s) - 1`,
-// skipping JS string literals, template literals, and comments.
-@(private = "file", require_results)
+// skipping JS string literals, template literals, regex literals, and comments.
+@(private = "package", require_results)
 has_matching_outer_parens :: proc "contextless" (s: string) -> bool #no_bounds_check {
 	n := len(s)
 	if n < 2 || s[0] != '(' || s[n - 1] != ')' {
 		return false
 	}
+	st := fhtml.js_lex_init()
 	depth := 0
-	i := 0
-	for i < n {
-		c := s[i]
-		if c == '\'' || c == '"' || c == '`' {
-			i = skip_js_string_or_template(s, i)
-			continue
+	pos := 0
+	for {
+		k, tok_pos, next := fhtml.js_lex_next(&st, s, pos)
+		if k == .EOF {
+			break
 		}
-		if c == '/' && i + 1 < n {
-			if s[i + 1] == '/' {
-				i += 2
-				for i < n && s[i] != '\n' {
-					i += 1
+		pos = next
+		if k == .Punct {
+			c := s[tok_pos]
+			if c == '(' {
+				depth += 1
+			} else if c == ')' {
+				depth -= 1
+				if depth == 0 {
+					return tok_pos == n - 1
 				}
-				continue
-			}
-			if s[i + 1] == '*' {
-				i += 2
-				for i + 1 < n && !(s[i] == '*' && s[i + 1] == '/') {
-					i += 1
+				if depth < 0 {
+					return false
 				}
-				i = min(i + 2, n)
-				continue
 			}
 		}
-		if c == '(' {
-			depth += 1
-		} else if c == ')' {
-			depth -= 1
-			if depth == 0 {
-				return i == n - 1
-			}
-			if depth < 0 {
-				return false
-			}
-		}
-		i += 1
 	}
 	return false
 }
 
-// Verifies balanced `{}` / `()` / `[]` delimiters in JS/TS snippet `s` (respecting strings/comments).
-@(private = "file", require_results)
+// Verifies balanced `{}` / `()` / `[]` delimiters in JS/TS snippet `s`
+// (respecting strings, template literals, regex literals, and comments).
+@(private = "package", require_results)
 has_balanced_js_delims :: proc "contextless" (s: string) -> bool #no_bounds_check {
-	n := len(s)
+	st := fhtml.js_lex_init()
 	braces := 0
 	parens := 0
 	brackets := 0
-	i := 0
-	for i < n {
-		c := s[i]
-		if c == '\'' || c == '"' || c == '`' {
-			i = skip_js_string_or_template(s, i)
-			continue
+	pos := 0
+	for {
+		k, tok_pos, next := fhtml.js_lex_next(&st, s, pos)
+		if k == .EOF {
+			break
 		}
-		if c == '/' && i + 1 < n {
-			if s[i + 1] == '/' {
-				i += 2
-				for i < n && s[i] != '\n' {
-					i += 1
+		pos = next
+		if k == .Punct {
+			switch s[tok_pos] {
+			case '{':
+				braces += 1
+			case '}':
+				braces -= 1
+				if braces < 0 {
+					return false
 				}
-				continue
-			}
-			if s[i + 1] == '*' {
-				i += 2
-				for i + 1 < n && !(s[i] == '*' && s[i + 1] == '/') {
-					i += 1
+			case '(':
+				parens += 1
+			case ')':
+				parens -= 1
+				if parens < 0 {
+					return false
 				}
-				i = min(i + 2, n)
-				continue
+			case '[':
+				brackets += 1
+			case ']':
+				brackets -= 1
+				if brackets < 0 {
+					return false
+				}
 			}
 		}
-		switch c {
-		case '{':
-			braces += 1
-		case '}':
-			braces -= 1
-			if braces < 0 {
-				return false
-			}
-		case '(':
-			parens += 1
-		case ')':
-			parens -= 1
-			if parens < 0 {
-				return false
-			}
-		case '[':
-			brackets += 1
-		case ']':
-			brackets -= 1
-			if brackets < 0 {
-				return false
-			}
-		}
-		i += 1
 	}
-	return braces == 0 && parens == 0 && brackets == 0
-}
-
-@(private = "file", require_results)
-skip_js_string_or_template :: proc "contextless" (s: string, start: int) -> int #no_bounds_check {
-	n := len(s)
-	quote := s[start]
-	i := start + 1
-	if quote != '`' {
-		for i < n {
-			c := s[i]
-			if c == '\\' {
-				i += 2
-				continue
-			}
-			if c == quote {
-				return i + 1
-			}
-			i += 1
-		}
-		return n
-	}
-
-	// Template literal with nested `${ ... }` expressions.
-	for i < n {
-		c := s[i]
-		if c == '\\' {
-			i += 2
-			continue
-		}
-		if c == '`' {
-			return i + 1
-		}
-		if c == '$' && i + 1 < n && s[i + 1] == '{' {
-			i += 2
-			depth := 1
-			for i < n && depth > 0 {
-				tc := s[i]
-				if tc == '\'' || tc == '"' || tc == '`' {
-					i = skip_js_string_or_template(s, i)
-					continue
-				}
-				if tc == '{' {
-					depth += 1
-				} else if tc == '}' {
-					depth -= 1
-				}
-				i += 1
-			}
-			continue
-		}
-		i += 1
-	}
-	return n
+	return braces == 0 && parens == 0 && brackets == 0 &&
+		st.quote == 0 && !st.in_block_comment && !st.in_regex && !st.in_tpl_text && st.tpl_depth == 0
 }
 
 @(private = "file", require_results)

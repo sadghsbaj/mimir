@@ -44,16 +44,19 @@ Inline_Tok_Kind :: enum u8 {
 
 @(private = "file")
 Inline_Token :: struct {
-	word:            string,
-	tag_name:        string,
-	node:            html.Node,
-	span:            sp.Span,
-	kind:            Inline_Tok_Kind,
-	ws_before:       bool,
-	blank_before:    bool,
-	newline_before:  bool,
-	is_outer_block:  bool,
-	ignore_verbatim: bool,
+	word:                   string,
+	tag_name:               string,
+	node:                   html.Node,
+	span:                   sp.Span,
+	kind:                   Inline_Tok_Kind,
+	lint_directive:         ir.Lint_Directive_Kind,
+	ws_before:              bool,
+	blank_before:           bool,
+	newline_before:         bool,
+	is_outer_block:         bool,
+	ignore_verbatim:        bool,
+	force_break_before:     bool,
+	keep_with_prev_on_line: bool,
 }
 
 // Formats an HTML5 document or fragment using `mimir_fmt:ir` and `packages/html`.
@@ -245,8 +248,10 @@ emit_block_children :: proc(f: ^Formatter, children: []html.Node, leading_hardli
 	has_emitted := false
 	prev_span := sp.SPAN_NONE
 	ignore_next := false
+	in_disable_line_row := false
+	in_disable_next_line_row := false
 
-	for child in children {
+	for child, ci in children {
 		if f.depth_limit_hit || f.b.oom_hit {
 			return
 		}
@@ -255,14 +260,57 @@ emit_block_children :: proc(f: ^Formatter, children: []html.Node, leading_hardli
 		}
 
 		cur_span := html.node_span(child)
+		cur_dir: ir.Lint_Directive_Kind = .None
+		if cm, is_cm := child.(^html.Comment); is_cm && cm != nil {
+			cur_dir = ir.classify_lint_directive(cm.data)
+		}
+		same_line_as_prev := has_emitted && ir.count_newlines_between(f.src, prev_span.end, cur_span.start) == 0
+		if !same_line_as_prev {
+			in_disable_line_row = false
+			in_disable_next_line_row = false
+		}
+
+		// Also keep same-line siblings preceding a trailing `mimir-lint-disable-line` on that row.
+		row_has_trailing_disable_line := false
+		if same_line_as_prev && !in_disable_line_row && cur_dir != .Disable_Line {
+			scan_end := cur_span.end
+			for j := ci + 1; j < len(children); j += 1 {
+				nc := children[j]
+				if nt, is_t := nc.(^html.Text); is_t && (nt == nil || is_all_html_ws(nt.raw)) {
+					continue
+				}
+				nspan := html.node_span(nc)
+				if ir.count_newlines_between(f.src, scan_end, nspan.start) > 0 {
+					break
+				}
+				if ncm, is_ncm := nc.(^html.Comment); is_ncm && ncm != nil &&
+				   ir.classify_lint_directive(ncm.data) == .Disable_Line {
+					row_has_trailing_disable_line = true
+					break
+				}
+				scan_end = nspan.end
+			}
+		}
+
+		keep_same_line := same_line_as_prev &&
+			(cur_dir == .Disable_Line || in_disable_line_row || in_disable_next_line_row || row_has_trailing_disable_line)
+
 		if !has_emitted {
 			if leading_hardline {
 				ir.doc_hardline(f.b)
 			}
+		} else if keep_same_line {
+			ir.doc_space(f.b)
 		} else if ir.has_blank_line_between(f.src, prev_span.end, cur_span.start) {
 			ir.doc_empty_line(f.b)
 		} else {
 			ir.doc_hardline(f.b)
+		}
+
+		if cur_dir == .Disable_Line {
+			in_disable_line_row = true
+		} else if cur_dir == .Disable_Next_Line {
+			in_disable_next_line_row = true
 		}
 
 		#partial switch n in child {
@@ -441,10 +489,13 @@ emit_element :: proc(f: ^Formatter, elem: ^html.Element) {
 	last_tok := tokens[len(tokens) - 1]
 
 	has_block_child := false
+	has_lint_dir := false
 	for tok in tokens {
 		if tok.is_outer_block {
 			has_block_child = true
-			break
+		}
+		if tok.lint_directive != .None {
+			has_lint_dir = true
 		}
 	}
 
@@ -479,7 +530,7 @@ emit_element :: proc(f: ^Formatter, elem: ^html.Element) {
 	child_parent_in_prose := e_sensitive && !my_standalone
 
 	eg: ir.Doc_Group
-	if has_block_child && !e_sensitive {
+	if (has_block_child && !e_sensitive) || (has_lint_dir && (lead_nl || trail_nl) && !hug_open && !hug_close) {
 		eg = ir.doc_hard_group_begin(f.b)
 	} else {
 		eg = ir.doc_group_begin(f.b)
@@ -879,6 +930,7 @@ collect_inline_tokens :: proc(
 				node           = n,
 				span           = n.header.span,
 				kind           = .Comment,
+				lint_directive = ir.classify_lint_directive(n.data),
 				ws_before      = pending_ws,
 				newline_before = pending_nl_count >= 1,
 				blank_before   = pending_nl_count >= 2,
@@ -985,7 +1037,80 @@ collect_inline_tokens :: proc(
 
 	trail_ws = pending_ws
 	trail_nl = pending_nl_count >= 1
+	mark_lint_directive_breaks(out[:idx])
 	return out[:idx], lead_ws, lead_nl, trail_ws, trail_nl, true
+}
+
+@(private = "file")
+mark_lint_directive_breaks :: proc "contextless" (tokens: []Inline_Token) {
+	pending_next_line := false
+	in_suppressed_line := false
+	in_disable_line_row := false
+	pending_range_after := false
+
+	for i in 0 ..< len(tokens) {
+		tok := &tokens[i]
+		dir := tok.lint_directive
+
+		if pending_next_line {
+			if tok.newline_before {
+				tok.force_break_before = true
+				pending_next_line = false
+				if dir != .Disable_Next_Line {
+					in_suppressed_line = true
+				}
+			} else {
+				tok.keep_with_prev_on_line = true
+			}
+		} else if pending_range_after {
+			if tok.newline_before {
+				tok.force_break_before = true
+				pending_range_after = false
+			}
+		} else if in_disable_line_row {
+			if tok.newline_before {
+				tok.force_break_before = true
+				in_disable_line_row = false
+				in_suppressed_line = false
+			} else {
+				tok.keep_with_prev_on_line = true
+			}
+		} else if in_suppressed_line {
+			if tok.newline_before {
+				tok.force_break_before = true
+				in_suppressed_line = false
+			}
+		}
+
+		switch dir {
+		case .None:
+		case .Disable_Next_Line:
+			if i > 0 && tok.newline_before {
+				tok.force_break_before = true
+			}
+			pending_next_line = true
+			in_suppressed_line = false
+			in_disable_line_row = false
+		case .Disable_Line:
+			row_start := i
+			for row_start > 0 && !tokens[row_start].newline_before {
+				row_start -= 1
+			}
+			if row_start > 0 && tokens[row_start].newline_before {
+				tokens[row_start].force_break_before = true
+			}
+			for k in row_start + 1 ..= i {
+				tokens[k].keep_with_prev_on_line = true
+			}
+			in_disable_line_row = true
+			in_suppressed_line = true
+		case .Range_Or_File:
+			if i > 0 && tok.newline_before {
+				tok.force_break_before = true
+			}
+			pending_range_after = true
+		}
+	}
 }
 
 @(private = "file", require_results)
@@ -1003,7 +1128,7 @@ is_inline_prose_tok :: #force_inline proc "contextless" (kind: Inline_Tok_Kind) 
 token_is_standalone_inline :: proc "contextless" (tokens: []Inline_Token, idx: int) -> bool {
 	if idx > 0 {
 		left := &tokens[idx - 1]
-		if !left.is_outer_block {
+		if !left.is_outer_block && !tokens[idx].force_break_before {
 			if is_inline_prose_tok(left.kind) || !tokens[idx].newline_before {
 				return false
 			}
@@ -1011,7 +1136,7 @@ token_is_standalone_inline :: proc "contextless" (tokens: []Inline_Token, idx: i
 	}
 	if idx + 1 < len(tokens) {
 		right := &tokens[idx + 1]
-		if !right.is_outer_block {
+		if !right.is_outer_block && !right.force_break_before {
 			if is_inline_prose_tok(right.kind) || !right.newline_before {
 				return false
 			}
@@ -1031,7 +1156,11 @@ emit_inline_tokens :: proc(f: ^Formatter, tokens: []Inline_Token, parent_in_pros
 
 		if tokens[i].is_outer_block {
 			if i > 0 {
-				if tokens[i].blank_before {
+				if tokens[i].keep_with_prev_on_line {
+					if tokens[i].ws_before {
+						ir.doc_space(f.b)
+					}
+				} else if tokens[i].blank_before {
 					ir.doc_empty_line(f.b)
 				} else {
 					ir.doc_hardline(f.b)
@@ -1044,10 +1173,13 @@ emit_inline_tokens :: proc(f: ^Formatter, tokens: []Inline_Token, parent_in_pros
 		}
 
 		// Find contiguous inline run up to next outer block token, blank-line sibling break,
-		// or ignore-comment newline break.
+		// lint suppression directive boundary, or ignore-comment newline break.
 		run_start := i
 		run_end := i + 1
 		for run_end < n && !tokens[run_end].is_outer_block {
+			if tokens[run_end].force_break_before && (tokens[run_end].ws_before || f.opts.html_whitespace == .Ignore) {
+				break
+			}
 			if tokens[run_end].ignore_verbatim && tokens[run_end].ws_before && tokens[run_end].newline_before {
 				break
 			}
@@ -1058,7 +1190,11 @@ emit_inline_tokens :: proc(f: ^Formatter, tokens: []Inline_Token, parent_in_pros
 		}
 
 		if run_start > 0 {
-			if tokens[run_start].blank_before {
+			if tokens[run_start].keep_with_prev_on_line {
+				if tokens[run_start].ws_before {
+					ir.doc_space(f.b)
+				}
+			} else if tokens[run_start].blank_before {
 				ir.doc_empty_line(f.b)
 			} else {
 				ir.doc_hardline(f.b)
@@ -1103,7 +1239,11 @@ emit_inline_run_fill :: proc(
 		// Separator item between consecutive glued fill items.
 		if item_idx > 0 {
 			sep := ir.doc_fill_item_begin(f.b)
-			if run[j].ws_before {
+			if run[j].keep_with_prev_on_line {
+				if run[j].ws_before {
+					ir.doc_space(f.b)
+				}
+			} else if run[j].ws_before {
 				ir.doc_line(f.b)
 			} else {
 				ir.doc_softline(f.b)

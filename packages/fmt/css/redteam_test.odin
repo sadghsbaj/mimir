@@ -215,3 +215,39 @@ test_redteam_strings_urls_encodings_and_depth :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(out, "color: red;"), "deep CSS nesting formatted")
 	}
 }
+
+@(test)
+test_redteam_css_keyframe_named_range_inline_comments :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Regression [Fmt #5]: comments directly abutting or spaced before the percentage in
+	// `@keyframes` named range selectors (`entry /* c */0%`, `entry /* c */ 0%`) must never
+	// bleed `*/` into the percentage slice or lose/move comments.
+	src := `@keyframes fade {
+  entry /* c */0% {
+    opacity: 0;
+  }
+  entry /* c2 */ 25.5% {
+    opacity: 0.25;
+  }
+  exit /* a */ /* b */100% {
+    opacity: 1;
+  }
+  entry-crossing /* neg */-10% {
+    opacity: 0.5;
+  }
+  contain /* sci */5e1% {
+    opacity: 0.75;
+  }
+}
+`
+	out := _rt_css_check(t, src, "keyframe_named_range_inline_comments")
+	defer delete(out, alloc)
+
+	testing.expect(t, strings.contains(out, "entry /* c */ 0% {"), "adjacent comment before 0% preserved cleanly")
+	testing.expect(t, strings.contains(out, "entry /* c2 */ 25.5% {"), "spaced comment before 25.5% preserved cleanly")
+	testing.expect(t, strings.contains(out, "exit /* a */ /* b */ 100% {"), "multiple comments before 100% preserved cleanly")
+	testing.expect(t, strings.contains(out, "entry-crossing /* neg */ -10% {"), "hyphenated range name + negative pct preserved")
+	testing.expect(t, strings.contains(out, "contain /* sci */ 5e1% {"), "scientific-notation pct preserved")
+	testing.expect(t, !strings.contains(out, "*/0%"), "comment closing delimiter must never bleed into percentage")
+}
