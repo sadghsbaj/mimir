@@ -2786,10 +2786,57 @@ _get_instance_type_of_ctor :: proc(c: ^Checker, ctor_t: ct.Type_Id) -> ct.Type_I
 		}
 		ret_len := 0
 		for sid in sigs {
-			if sig := ct.store_signature(&c.store, sid); sig != nil && sig.return_type != ct.TYPE_NONE && ret_len < len(ret_buf) {
-				ret_buf[ret_len] = sig.return_type
-				ret_len += 1
+			sig := ct.store_signature(&c.store, sid)
+			if sig == nil || sig.return_type == ct.TYPE_NONE || ret_len >= len(ret_buf) {
+				continue
 			}
+			ret_t := sig.return_type
+			if len(sig.type_params) > 0 {
+				tp_stack: [8]ct.Type_Id = ---
+				tps, tp_heap := _stack_or_heap_copy(sig.type_params, tp_stack[:], c.heap_alloc)
+				defer if tp_heap {
+					delete(tps, c.heap_alloc)
+				}
+				any_stack: [8]ct.Type_Id = ---
+				any_args, any_heap := _stack_or_heap_alloc(ct.Type_Id, any_stack[:], len(tps), c.heap_alloc)
+				defer if any_heap {
+					delete(any_args, c.heap_alloc)
+				}
+				if len(tps) > 0 && len(any_args) == len(tps) {
+					for i in 0 ..< len(any_args) {
+						any_args[i] = ct.TYPE_ANY
+					}
+					if mapper, m_err := ct.make_array_mapper(&c.store, tps, any_args); m_err == nil && mapper != ct.MAPPER_ID_NONE {
+						wrapped_class := false
+						if ct.store_kind(&c.store, ret_t) == .Object {
+							rh := ct.store_header(&c.store, ret_t)
+							if rh != nil && (.Class in rh.object_flags) && (.Reference not_in rh.object_flags) {
+								if ro := ct.store_object(&c.store, ret_t); ro != nil && len(ro.type_params) > 0 {
+									if len(ro.type_params) == len(any_args) {
+										ret_t, _ = ct.make_type_reference(&c.store, ret_t, any_args)
+										wrapped_class = true
+									} else {
+										inst_args, ia_err := make([]ct.Type_Id, len(ro.type_params), c.heap_alloc)
+										if ia_err == nil {
+											defer delete(inst_args, c.heap_alloc)
+											for tp, i in ro.type_params {
+												inst_args[i] = instantiate_type(c, tp, mapper)
+											}
+											ret_t, _ = ct.make_type_reference(&c.store, ret_t, inst_args)
+											wrapped_class = true
+										}
+									}
+								}
+							}
+						}
+						if !wrapped_class {
+							ret_t = instantiate_type(c, ret_t, mapper)
+						}
+					}
+				}
+			}
+			ret_buf[ret_len] = ret_t
+			ret_len += 1
 		}
 		if ret_len > 0 {
 			u, _ := ct.make_union(&c.store, ret_buf[:ret_len])

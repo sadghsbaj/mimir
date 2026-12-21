@@ -828,6 +828,9 @@ _relate_objects :: proc(
 	s_arr_elem, s_arr_ro, s_is_arr := get_array_element_type(c, source)
 	t_arr_elem, t_arr_ro, t_is_arr := get_array_element_type(c, target)
 	if s_is_arr && t_is_arr {
+		if kind == .Identity && s_arr_ro != t_arr_ro {
+			return .False
+		}
 		if s_arr_ro && !t_arr_ro && kind != .Comparable {
 			return .False
 		}
@@ -1087,7 +1090,7 @@ _relate_object_members :: proc(
 		for j in 0 ..< s_idx_count {
 			s_idx := ct.store_object(&c.store, source).index_infos[j]
 			if s_idx.key_type == t_idx.key_type ||
-				(s_idx.key_type == ct.TYPE_STRING && t_idx.key_type == ct.TYPE_NUMBER) {
+				(s_idx.key_type == ct.TYPE_STRING && (t_idx.key_type == ct.TYPE_NUMBER || ct.store_kind(&c.store, t_idx.key_type) == .Template_Literal)) {
 				has_matching_src_idx = true
 				r := _relate_types(c, s_idx.value_type, t_idx.value_type, kind, false)
 				if r == .False {
@@ -1107,10 +1110,17 @@ _relate_object_members :: proc(
 			return .False
 		}
 
+		t_idx_flags := ct.store_flags(&c.store, t_idx.key_type)
 		s_prop_count := len(ct.store_object(&c.store, source).props)
 		for j in 0 ..< s_prop_count {
 			sp_info := ct.store_object(&c.store, source).props[j]
+			if (.ES_Symbol in t_idx_flags) || (.Unique_ES_Symbol in t_idx_flags) {
+				continue
+			}
 			if t_idx.key_type == ct.TYPE_NUMBER && !_is_numeric_prop_name(atom_str(c, sp_info.name)) {
+				continue
+			}
+			if (.Template_Literal in t_idx_flags) && !_string_matches_template_literal(c, atom_str(c, sp_info.name), t_idx.key_type) {
 				continue
 			}
 			prop_val_t := sp_info.type_id
@@ -1208,7 +1218,12 @@ _relate_signatures :: proc(
 	s := ssig^
 	t := tsig^
 
-	// Alpha-rename matching generic signature type parameters (`<K1>(x: K1)` vs `<K2>(x: K2)`).
+	// Alpha-rename matching generic signature type parameters (`<K1>(x: K1)` vs `<K2>(x: K2)`),
+	// or instantiate generic source signature against target when type-parameter counts differ
+	// (e.g. assigning `<T>(x: T) => T` to `(x: number) => number`).
+	if kind == .Identity && len(s.type_params) != len(t.type_params) {
+		return .False
+	}
 	if len(s.type_params) > 0 && len(s.type_params) == len(t.type_params) {
 		same_tps := true
 		for i in 0 ..< len(s.type_params) {
@@ -1238,6 +1253,16 @@ _relate_signatures :: proc(
 					}
 				}
 			}
+		}
+	} else if len(s.type_params) > 0 && len(s.type_params) != len(t.type_params) {
+		inst_s_id, inst_ok := instantiate_generic_sig_for_target(c, src_sig_id, &t, true, true)
+		if !inst_ok {
+			return .False
+		}
+		if inst_s := ct.store_signature(&c.store, inst_s_id); inst_s != nil {
+			s = inst_s^
+		} else {
+			return .False
 		}
 	}
 
@@ -2061,86 +2086,166 @@ _relate_type_level :: proc(
 	return .False
 }
 
+@(private = "file")
+_TPL_MATCH_MAX_STEPS :: 8192
+
+@(private = "file")
+_TPL_MATCH_MAX_MEMO_STATES :: 65536
+
+@(private = "file")
+_Tpl_Match_Ctx :: struct {
+	full_text:   string,
+	texts:       []string,
+	types:       []ct.Type_Id,
+	failed_bits: []u64,
+	stride:      int,
+	steps:       int,
+}
+
 @(private = "file", require_results)
 _string_matches_template_literal :: proc(c: ^Checker, text: string, tpl_id: ct.Type_Id) -> bool {
 	tpl := ct.store_template_literal(&c.store, tpl_id)
 	if tpl == nil || len(tpl.texts) == 0 {
 		return false
 	}
-	texts, e1 := make([]string, len(tpl.texts), c.heap_alloc)
-	types, e2 := make([]ct.Type_Id, len(tpl.types), c.heap_alloc)
-	if e1 != nil || e2 != nil {
-		delete(texts, c.heap_alloc)
-		delete(types, c.heap_alloc)
+	texts_stack: [8]string = ---
+	types_stack: [8]ct.Type_Id = ---
+	texts, texts_heap := _stack_or_heap_copy(tpl.texts, texts_stack[:], c.heap_alloc)
+	types, types_heap := _stack_or_heap_copy(tpl.types, types_stack[:], c.heap_alloc)
+	defer {
+		if texts_heap {
+			delete(texts, c.heap_alloc)
+		}
+		if types_heap {
+			delete(types, c.heap_alloc)
+		}
+	}
+	if len(texts) != len(tpl.texts) || len(types) != len(tpl.types) {
 		return false
 	}
-	defer {
-		delete(texts, c.heap_alloc)
-		delete(types, c.heap_alloc)
+
+	stride := len(text) + 1
+	total_states := len(types) * stride
+	bits_stack: [64]u64
+	failed_bits: []u64
+	bits_heap := false
+	if total_states > 0 && total_states <= _TPL_MATCH_MAX_MEMO_STATES {
+		words := (total_states + 63) / 64
+		if words <= len(bits_stack) {
+			failed_bits = bits_stack[:words]
+		} else {
+			if buf, err := make([]u64, words, c.heap_alloc); err == nil {
+				failed_bits = buf
+				bits_heap = true
+			}
+		}
 	}
-	copy(texts, tpl.texts)
-	copy(types, tpl.types)
-	return _match_string_to_template_segments(c, text, texts, types, 0, 0)
+	defer if bits_heap {
+		delete(failed_bits, c.heap_alloc)
+	}
+
+	m := _Tpl_Match_Ctx{
+		full_text   = text,
+		texts       = texts,
+		types       = types,
+		failed_bits = failed_bits,
+		stride      = stride,
+		steps       = 0,
+	}
+	return _match_string_to_template_segments(c, &m, 0, 0, 0)
 }
 
 @(private = "file", require_results)
 _match_string_to_template_segments :: proc(
 	c: ^Checker,
-	rem: string,
-	texts: []string,
-	types: []ct.Type_Id,
+	m: ^_Tpl_Match_Ctx,
 	idx: int,
+	offset: int,
 	depth: int,
 ) -> bool {
-	if depth >= 32 {
+	if depth >= 32 || m.steps >= _TPL_MATCH_MAX_STEPS {
 		return false
 	}
-	if idx >= len(types) {
-		return rem == texts[idx]
+	m.steps += 1
+
+	if idx >= len(m.types) {
+		return m.full_text[offset:] == m.texts[idx]
 	}
-	prefix := texts[idx]
+
+	bit_idx := idx * m.stride + offset
+	memo_ok := len(m.failed_bits) > 0 && bit_idx >= 0 && (bit_idx / 64) < len(m.failed_bits)
+	if memo_ok {
+		if (m.failed_bits[bit_idx / 64] & (u64(1) << u64(bit_idx & 63))) != 0 {
+			return false
+		}
+	}
+
+	rem := m.full_text[offset:]
+	prefix := m.texts[idx]
 	if !strings.has_prefix(rem, prefix) {
+		if memo_ok {
+			m.failed_bits[bit_idx / 64] |= u64(1) << u64(bit_idx & 63)
+		}
 		return false
 	}
-	after_pre := rem[len(prefix):]
-	hole := types[idx]
-	next_sep := texts[idx + 1]
+	after_off := offset + len(prefix)
+	after_pre := m.full_text[after_off:]
+	hole := m.types[idx]
+	next_sep := m.texts[idx + 1]
 
 	// Last placeholder: strip trailing suffix and validate the entire middle slice.
-	if idx == len(types) - 1 {
+	if idx == len(m.types) - 1 {
 		if !strings.has_suffix(after_pre, next_sep) {
+			if memo_ok {
+				m.failed_bits[bit_idx / 64] |= u64(1) << u64(bit_idx & 63)
+			}
 			return false
 		}
 		piece := after_pre[:len(after_pre) - len(next_sep)]
-		return _string_matches_template_hole(c, piece, hole)
+		if _string_matches_template_hole(c, piece, hole) {
+			return true
+		}
+		if memo_ok {
+			m.failed_bits[bit_idx / 64] |= u64(1) << u64(bit_idx & 63)
+		}
+		return false
 	}
 
-	// Non-empty separator: try each occurrence of `next_sep` (backtracking on failure).
+	// Non-empty separator: try each occurrence of `next_sep` (memoized backtracking on failure).
 	if len(next_sep) > 0 {
 		search_from := 0
-		for search_from <= len(after_pre) {
+		for search_from <= len(after_pre) && m.steps < _TPL_MATCH_MAX_STEPS {
 			rel := strings.index(after_pre[search_from:], next_sep)
 			if rel < 0 {
 				break
 			}
 			split := search_from + rel
 			if _string_matches_template_hole(c, after_pre[:split], hole) {
-				if _match_string_to_template_segments(c, after_pre[split:], texts, types, idx + 1, depth + 1) {
+				if _match_string_to_template_segments(c, m, idx + 1, after_off + split, depth + 1) {
 					return true
 				}
 			}
 			search_from = split + 1
 		}
+		if memo_ok {
+			m.failed_bits[bit_idx / 64] |= u64(1) << u64(bit_idx & 63)
+		}
 		return false
 	}
 
-	// Adjacent placeholders with empty separator: try splits bounded to string length.
+	// Adjacent placeholders with empty separator: try splits bounded to string length, memoizing failed states.
 	for split in 0 ..= len(after_pre) {
+		if m.steps >= _TPL_MATCH_MAX_STEPS {
+			break
+		}
 		if _string_matches_template_hole(c, after_pre[:split], hole) {
-			if _match_string_to_template_segments(c, after_pre[split:], texts, types, idx + 1, depth + 1) {
+			if _match_string_to_template_segments(c, m, idx + 1, after_off + split, depth + 1) {
 				return true
 			}
 		}
+	}
+	if memo_ok {
+		m.failed_bits[bit_idx / 64] |= u64(1) << u64(bit_idx & 63)
 	}
 	return false
 }

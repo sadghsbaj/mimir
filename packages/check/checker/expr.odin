@@ -361,7 +361,7 @@ _check_ident_ref :: proc(
 			emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_ONLY_VALUE, "type_only_import_as_value", "value", ref.name)
 			return ct.TYPE_ERROR
 		}
-		if target_sym, ok := binder.resolve_alias(c.pb, sym_id); ok {
+		if target_sym, ok := _resolve_alias(c, sym_id); ok {
 			ts := binder.get_symbol(c.pb, target_sym)
 			if ts != nil && (ts.flags & binder.SYMBOL_VALUE_MASK) == {} {
 				emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_ONLY_VALUE, "type_only_as_value", "value", ref.name)

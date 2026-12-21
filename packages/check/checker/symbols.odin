@@ -17,6 +17,13 @@ import ct "mimir_check:types"
 // =============================================================================
 
 // Compute (and cache) the value-side type of `sym_id` (variables, functions,
+// Resolve an alias symbol respecting `esModuleInterop` / `allowSyntheticDefaultImports`.
+@(private = "package", require_results)
+_resolve_alias :: #force_inline proc(c: ^Checker, sym_id: binder.Symbol_Id) -> (binder.Symbol_Id, bool) {
+	allow_synth := c.opts.es_module_interop || c.opts.allow_synthetic_default_imports
+	return binder.resolve_alias(c.pb, sym_id, allow_synth)
+}
+
 // class constructors, enum objects, namespaces, modules, aliases).
 @(require_results)
 get_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_Id {
@@ -39,7 +46,7 @@ get_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_
 
 	// Follow import / export / `import x = ...` aliases transparently.
 	if .Alias in sym.flags && sym.alias_kind != .None {
-		if target_sym, ok := binder.resolve_alias(c.pb, sym_id); ok && target_sym != sym_id {
+		if target_sym, ok := _resolve_alias(c, sym_id); ok && target_sym != sym_id {
 			t := get_type_of_symbol(c, target_sym)
 			c.symbol_types[sym_id] = t
 			return t
@@ -96,7 +103,7 @@ get_declared_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 	}
 
 	if .Alias in sym.flags && sym.alias_kind != .None {
-		if target_sym, ok := binder.resolve_alias(c.pb, sym_id); ok && target_sym != sym_id {
+		if target_sym, ok := _resolve_alias(c, sym_id); ok && target_sym != sym_id {
 			t := get_declared_type_of_symbol(c, target_sym)
 			c.declared_types[sym_id] = t
 			return t
@@ -1053,7 +1060,7 @@ _resolve_heritage_expr_as_type :: proc(
 ) -> ct.Type_Id {
 	// Fast path: identifier or member chain referencing a named interface/class symbol.
 	if base_sym := _resolve_heritage_symbol(c, file_id, context_node, expr); base_sym != binder.SYMBOL_ID_NONE {
-		if resolved, ok := binder.resolve_alias(c.pb, base_sym); ok {
+		if resolved, ok := _resolve_alias(c, base_sym); ok {
 			base_sym = resolved
 		}
 		base_sym = binder.get_canonical_symbol(c.pb, base_sym)
@@ -1127,7 +1134,7 @@ _resolve_heritage_symbol :: proc(
 		if left_sym == binder.SYMBOL_ID_NONE {
 			return binder.SYMBOL_ID_NONE
 		}
-		if resolved, ok := binder.resolve_alias(c.pb, left_sym); ok {
+		if resolved, ok := _resolve_alias(c, left_sym); ok {
 			left_sym = resolved
 		}
 		ls := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, left_sym))
@@ -2178,7 +2185,7 @@ _populate_exports_into_object :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: b
 	entries := binder.symbol_table_pool_entries(&c.pb.tables, tbl_id)
 	for e in entries {
 		esym_id := binder.get_canonical_symbol(c.pb, e.sym)
-		if resolved, ok := binder.resolve_alias(c.pb, esym_id); ok {
+		if resolved, ok := _resolve_alias(c, esym_id); ok {
 			esym_id = resolved
 		}
 		esym := binder.get_symbol(c.pb, esym_id)
@@ -2242,7 +2249,7 @@ _populate_star_exports_into_object :: proc(
 					continue
 				}
 				esym_id := binder.get_canonical_symbol(c.pb, e.sym)
-				if resolved, rok := binder.resolve_alias(c.pb, esym_id); rok {
+				if resolved, rok := _resolve_alias(c, esym_id); rok {
 					esym_id = resolved
 				}
 				esym := binder.get_symbol(c.pb, esym_id)
@@ -3328,6 +3335,16 @@ _resolve_wildcard_ambient_alias :: proc(
 		if mod != nil && mod.exports != binder.SYMBOL_TABLE_ID_NONE && sym.alias_export_name != str.ATOM_NONE {
 			if exp_id, found := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, sym.alias_export_name); found {
 				return binder.get_canonical_symbol(c.pb, exp_id), true
+			}
+			if sym.alias_kind == .Default_Import && (c.opts.es_module_interop || c.opts.allow_synthetic_default_imports) {
+				if eq_atom, eq_ok := lookup_pb_atom(c, "export="); eq_ok {
+					if eq_sym, eq_found := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, eq_atom); eq_found {
+						if resolved, r_ok := _resolve_alias(c, eq_sym); r_ok {
+							return resolved, true
+						}
+						return binder.get_canonical_symbol(c.pb, eq_sym), true
+					}
+				}
 			}
 		}
 	}

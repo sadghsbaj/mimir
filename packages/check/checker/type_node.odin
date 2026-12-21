@@ -9,6 +9,7 @@ import sp "mimir:span"
 import "mimir:str"
 import "mimir:syntax"
 import binder "mimir_check:binder"
+import program "mimir_check:program"
 import ct "mimir_check:types"
 
 // =============================================================================
@@ -191,7 +192,7 @@ get_type_from_type_node :: proc(
 		return _get_or_make_type_param(c, file_id, n.type_parameter)
 
 	case ^ast.Ts_Import_Type:
-		return _type_from_import_type(c, file_id, n)
+		return _type_from_import_type(c, file_id, n, false)
 
 	case ^ast.Ts_Type_Predicate:
 		return ct.TYPE_BOOLEAN
@@ -879,7 +880,7 @@ _type_from_type_reference :: proc(
 	}
 
 	// Follow import / re-export aliases.
-	if resolved, r_ok := binder.resolve_alias(c.pb, sym_id); r_ok {
+	if resolved, r_ok := _resolve_alias(c, sym_id); r_ok {
 		sym_id = resolved
 	}
 	sym_id = binder.get_canonical_symbol(c.pb, sym_id)
@@ -1177,7 +1178,7 @@ _resolve_type_name :: proc(
 		if !l_ok || left_sym == binder.SYMBOL_ID_NONE {
 			return binder.SYMBOL_ID_NONE, false
 		}
-		if resolved, r_ok := binder.resolve_alias(c.pb, left_sym); r_ok {
+		if resolved, r_ok := _resolve_alias(c, left_sym); r_ok {
 			left_sym = resolved
 		}
 		left_sym = binder.get_canonical_symbol(c.pb, left_sym)
@@ -1236,7 +1237,7 @@ _type_from_type_query :: proc(
 		return c.cur_this_type if c.cur_this_type != ct.TYPE_NONE else ct.TYPE_ANY
 
 	case ^ast.Ts_Import_Type:
-		return _type_from_import_type(c, file_id, q)
+		return _type_from_import_type(c, file_id, q, true)
 	}
 	return ct.TYPE_ERROR
 }
@@ -1470,6 +1471,7 @@ _type_from_import_type :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	n: ^ast.Ts_Import_Type,
+	is_typeof: bool,
 ) -> ct.Type_Id {
 	if n == nil || n.source == nil {
 		return ct.TYPE_ERROR
@@ -1484,16 +1486,26 @@ _type_from_import_type :: proc(
 		}
 	} else {
 		amb_mod = binder.get_ambient_module(c.pb, spec)
+		if amb_mod == binder.SYMBOL_ID_NONE && c.prog != nil {
+			if _, matched_sym, ok := program.program_match_ambient_module(c.prog, spec); ok {
+				amb_mod = matched_sym
+			}
+		}
 		if amb_mod == binder.SYMBOL_ID_NONE {
 			return ct.TYPE_ANY
 		}
 	}
 
 	if n.qualifier == nil {
-		if has_edge {
+		if has_edge && amb_mod == binder.SYMBOL_ID_NONE {
 			tf := binder.get_file(c.pb, target_file)
-			if tf != nil && tf.module_symbol != binder.SYMBOL_ID_NONE {
-				return get_type_of_symbol(c, tf.module_symbol)
+			if tf != nil {
+				if tf.export_assignment != binder.SYMBOL_ID_NONE {
+					return get_type_of_symbol(c, tf.export_assignment)
+				}
+				if tf.module_symbol != binder.SYMBOL_ID_NONE {
+					return get_type_of_symbol(c, tf.module_symbol)
+				}
 			}
 		}
 		if amb_mod != binder.SYMBOL_ID_NONE {
@@ -1510,15 +1522,24 @@ _type_from_import_type :: proc(
 		q_sym = _resolve_import_type_qualifier(c, binder.FILE_ID_NONE, amb_mod, n.qualifier)
 	}
 	if q_sym == binder.SYMBOL_ID_NONE {
+		if is_typeof {
+			if val_t, ok := _resolve_import_type_typeof_value(c, target_file if (has_edge && amb_mod == binder.SYMBOL_ID_NONE) else binder.FILE_ID_NONE, amb_mod, n.qualifier); ok {
+				return val_t
+			}
+		}
 		return ct.TYPE_ERROR
 	}
-	if resolved, ok := binder.resolve_alias(c.pb, q_sym); ok {
+	if resolved, ok := _resolve_alias(c, q_sym); ok {
 		q_sym = resolved
 	}
 	q_sym = binder.get_canonical_symbol(c.pb, q_sym)
 	sym := binder.get_symbol(c.pb, q_sym)
 	if sym == nil {
 		return ct.TYPE_ERROR
+	}
+
+	if is_typeof {
+		return get_type_of_symbol(c, q_sym)
 	}
 
 	if .Type_Alias in sym.flags {
@@ -1625,7 +1646,7 @@ _resolve_import_type_qualifier :: proc(
 		if left_sym == binder.SYMBOL_ID_NONE {
 			return binder.SYMBOL_ID_NONE
 		}
-		if resolved, ok := binder.resolve_alias(c.pb, left_sym); ok {
+		if resolved, ok := _resolve_alias(c, left_sym); ok {
 			left_sym = resolved
 		}
 		ls := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, left_sym))
@@ -1641,6 +1662,41 @@ _resolve_import_type_qualifier :: proc(
 		}
 	}
 	return binder.SYMBOL_ID_NONE
+}
+
+// Value-side property fallback for `typeof import("./mod").obj.prop` where `obj` is an exported
+// value (not a namespace/module) and `.prop` accesses a property on its value type.
+@(private = "file", require_results)
+_resolve_import_type_typeof_value :: proc(
+	c: ^Checker,
+	target_file: binder.File_Id,
+	amb_mod: binder.Symbol_Id,
+	q: ast.Ts_Import_Type_Qualifier,
+) -> (ct.Type_Id, bool) {
+	switch v in q {
+	case ^ast.Ident_Name:
+		sym := _resolve_import_type_qualifier(c, target_file, amb_mod, q)
+		if sym == binder.SYMBOL_ID_NONE {
+			return ct.TYPE_ERROR, false
+		}
+		if resolved, ok := _resolve_alias(c, sym); ok {
+			sym = resolved
+		}
+		return get_type_of_symbol(c, binder.get_canonical_symbol(c.pb, sym)), true
+	case ^ast.Ts_Import_Type_Qualified_Name:
+		if v == nil || v.right == nil {
+			return ct.TYPE_ERROR, false
+		}
+		left_t, ok := _resolve_import_type_typeof_value(c, target_file, amb_mod, v.left)
+		if !ok || left_t == ct.TYPE_NONE || left_t == ct.TYPE_ERROR {
+			return ct.TYPE_ERROR, false
+		}
+		prop_atom := intern_str(c, v.right.name)
+		if prop, found := get_property_of_type(c, left_t, prop_atom); found {
+			return prop.type_id, true
+		}
+	}
+	return ct.TYPE_ERROR, false
 }
 
 // =============================================================================

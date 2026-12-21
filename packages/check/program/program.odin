@@ -368,7 +368,7 @@ program_load_from_tsconfig :: proc(
 	// 1. Explicit `files` entries always come first in declared order.
 	if ts_res.config.has_files {
 		for f in ts_res.config.files {
-			full := _join_norm_arena(&ts_arena, config_dir, f)
+			full := _resolve_root_path(&ts_arena, config_dir, f)
 			if _, dup := seen_roots[full]; !dup {
 				seen_roots[full] = {}
 				_, _ = append(&discovered, full)
@@ -1401,6 +1401,12 @@ _load_files_internal :: proc(
 			}
 		}
 
+		// 2b. Collect `import("./mod").Type` / `typeof import("./mod").val` specifiers
+		//     (fast-path gated by `present_kinds`: zero overhead when absent).
+		if .Ts_Import_Type in parsed_prog.present_kinds {
+			_collect_import_type_reqs(parsed_prog, &file_reqs, allocator)
+		}
+
 		// Sort module requests deterministically by source span before resolving & enqueuing.
 		if len(file_reqs) > 1 {
 			slice.sort_by(file_reqs[:], _mod_req_less)
@@ -2374,7 +2380,7 @@ _walk_tsconfig_dir_portable :: proc(
 			if name == ".git" {
 				continue
 			}
-			if !cfg.has_exclude && tsconfig.is_default_excluded(name) {
+			if tsconfig.tsconfig_is_dir_excluded(cfg, child_rel) {
 				continue
 			}
 			_walk_tsconfig_dir_portable(a, cfg, child_abs, child_rel, extra_exts, out, scratch_alloc, depth + 1)
@@ -2439,6 +2445,40 @@ _fs_read_file :: proc(fs: resolver.FS_Hooks, path: string, a: ^arena.Arena) -> (
 		return "", false
 	}
 	return fs.read_file(fs.user_data, path, a)
+}
+
+@(private = "file")
+_collect_import_type_reqs :: proc(
+	prog: ^ast.Program,
+	file_reqs: ^[dynamic]_File_Mod_Req,
+	allocator: mem.Allocator,
+) {
+	if prog == nil || file_reqs == nil {
+		return
+	}
+	walk_ctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&walk_ctx, allocator, file_reqs)
+	defer ast.walk_ctx_destroy(&walk_ctx)
+
+	visitor := ast.Visitor{
+		kind_filter = {.Ts_Import_Type},
+		enter_node  = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			it, ok := node.(^ast.Ts_Import_Type)
+			if !ok || it == nil || it.source == nil || len(it.source.value) == 0 {
+				return .Continue
+			}
+			reqs := (^[dynamic]_File_Mod_Req)(ctx.user_data)
+			spec := string(it.source.value)
+			req_span := it.source.span if sp.is_valid(it.source.span) else it.span
+			_, _ = append(reqs, _File_Mod_Req{
+				specifier   = spec,
+				span        = req_span,
+				import_kind = .Type_Import,
+			})
+			return .Continue
+		},
+	}
+	ast.walk_program(prog, &visitor, &walk_ctx)
 }
 
 @(private = "file", require_results)

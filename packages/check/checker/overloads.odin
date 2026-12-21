@@ -258,7 +258,11 @@ _check_signature_call :: proc(
 			} else {
 				mapper, _ := ct.make_array_mapper(&c.store, tparams, targs)
 				sig_id = instantiate_signature(c, sig_id_in, mapper, true)
-				sig = ct.store_signature(&c.store, sig_id)^
+				if inst_sig := ct.store_signature(&c.store, sig_id); inst_sig != nil {
+					sig = inst_sig^
+				} else {
+					return ct.TYPE_ERROR, false
+				}
 			}
 		} else {
 			inferred, inf_ok := infer_call_type_arguments(c, file_id, sig_id_in, tparams, &sig, args, call_ctx, !report)
@@ -291,7 +295,11 @@ _check_signature_call :: proc(
 					}
 				}
 				sig_id = instantiate_signature(c, sig_id_in, mapper, true)
-				sig = ct.store_signature(&c.store, sig_id)^
+				if inst_sig := ct.store_signature(&c.store, sig_id); inst_sig != nil {
+					sig = inst_sig^
+				} else {
+					return ct.TYPE_ERROR, false
+				}
 				// Clear speculative node_type cache entries inside arguments so Step 3/4 re-checks
 				// all sub-expressions cleanly with final inferred contextual types and emits exact diagnostics!
 				_invalidate_all_arg_caches(c, file_id, args)
@@ -308,21 +316,29 @@ _check_signature_call :: proc(
 	// so literal mismatches (e.g. `"click"` vs `"keydown"`) fail fast without probing callbacks!
 	if !report {
 		param_idx := 0
+		has_unbounded_spread := false
 		for arg in args {
-			param_t, has_param := _sig_param_type_at(c, &sig, param_idx)
-			if !has_param {
-				param_t = ct.TYPE_NONE
-			}
 			if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 				if a != nil {
 					st := check_expr(c, file_id, a.argument)
-					if arr_el, _, is_arr := get_array_element_type(c, st); is_arr && has_param {
-						if !_arg_matches_param(c, arr_el, param_t, rel_kind) {
-							return sig.return_type, false
-						}
+					sp_ok, sp_unbounded := _check_spread_arg(
+						c, file_id, call_span, a.span, st, &sig, &param_idx, rel_kind, false, nil,
+					)
+					if sp_unbounded {
+						has_unbounded_spread = true
+					}
+					if !sp_ok {
+						return sig.return_type, false
 					}
 				}
 			} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
+				param_t, has_param := _sig_param_type_at(c, &sig, param_idx)
+				if !has_param {
+					if !has_unbounded_spread && !sig.has_rest {
+						return sig.return_type, false
+					}
+					param_t = ct.TYPE_NONE
+				}
 				if !_is_context_sensitive_expr(a) {
 					arg_const := _sig_arg_is_const_context(c, &orig_sig, param_idx)
 					save_const := c.in_const_context
@@ -338,29 +354,37 @@ _check_signature_call :: proc(
 				param_idx += 1
 			}
 		}
+		if has_spread && !has_unbounded_spread {
+			if param_idx < int(sig.min_arg_count) || (!sig.has_rest && param_idx > len(sig.params)) {
+				return sig.return_type, false
+			}
+		}
 	}
 
 	// 4. Full argument checking with contextual parameter types.
 	all_ok := true
 	param_idx := 0
+	has_unbounded_spread := false
+	emitted_arity_err := false
 	for arg in args {
-		param_t, has_param := _sig_param_type_at(c, &sig, param_idx)
-		if !has_param {
-			param_t = ct.TYPE_NONE
-		}
 		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			if a != nil {
 				st := check_expr(c, file_id, a.argument)
-				if arr_el, _, is_arr := get_array_element_type(c, st); is_arr && has_param {
-					if !_arg_matches_param(c, arr_el, param_t, rel_kind) {
-						all_ok = false
-						if report {
-							_ = check_type_assignable_to(c, arr_el, param_t, file_id, a.span, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
-						}
-					}
+				sp_ok, sp_unbounded := _check_spread_arg(
+					c, file_id, call_span, a.span, st, &sig, &param_idx, rel_kind, report, &emitted_arity_err,
+				)
+				if sp_unbounded {
+					has_unbounded_spread = true
+				}
+				if !sp_ok {
+					all_ok = false
 				}
 			}
 		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
+			param_t, has_param := _sig_param_type_at(c, &sig, param_idx)
+			if !has_param {
+				param_t = ct.TYPE_NONE
+			}
 			if !report && !_is_context_sensitive_expr(a) {
 				// Already checked in fast pre-pass above.
 				param_idx += 1
@@ -381,8 +405,23 @@ _check_signature_call :: proc(
 				} else if !_arg_matches_param(c, at, param_t, rel_kind) {
 					all_ok = false
 				}
+			} else if has_spread && !has_unbounded_spread && !sig.has_rest {
+				all_ok = false
+				if report && !emitted_arity_err {
+					emit_diag(c, file_id, call_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
+					emitted_arity_err = true
+				}
 			}
 			param_idx += 1
+		}
+	}
+
+	if has_spread && !has_unbounded_spread {
+		if param_idx < int(sig.min_arg_count) || (!sig.has_rest && param_idx > len(sig.params)) {
+			all_ok = false
+			if report && !emitted_arity_err {
+				emit_diag(c, file_id, call_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
+			}
 		}
 	}
 
@@ -406,6 +445,125 @@ _check_signature_call :: proc(
 	}
 
 	return ret_t, all_ok
+}
+
+@(private = "file", require_results)
+_check_spread_arg :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	call_span: sp.Span,
+	spread_span: sp.Span,
+	spread_type: ct.Type_Id,
+	sig: ^ct.Signature,
+	param_idx: ^int,
+	rel_kind: Relation_Kind,
+	report: bool,
+	emitted_arity_err: ^bool,
+) -> (ok: bool, is_unbounded: bool) {
+	ok = true
+	if ct.store_kind(&c.store, spread_type) == .Tuple {
+		tup := ct.store_tuple(&c.store, spread_type)
+		if tup == nil {
+			return true, false
+		}
+		te_stack: [16]ct.Type_Id = ---
+		tf_stack: [16]ct.Tuple_Elem_Flags = ---
+		te_snap, te_heap := _stack_or_heap_copy(tup.elem_types, te_stack[:], c.heap_alloc)
+		tf_snap, tf_heap := _stack_or_heap_copy(tup.elem_flags, tf_stack[:], c.heap_alloc)
+		defer {
+			if te_heap {
+				delete(te_snap, c.heap_alloc)
+			}
+			if tf_heap {
+				delete(tf_snap, c.heap_alloc)
+			}
+		}
+
+		for te, ti in te_snap {
+			tf := tf_snap[ti] if ti < len(tf_snap) else ct.Tuple_Elem_Flags{.Required}
+			param_t, has_param := _sig_param_type_at(c, sig, param_idx^)
+			if .Rest in tf {
+				is_unbounded = true
+				if has_param {
+					if report {
+						if !check_type_assignable_to(c, te, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
+							ok = false
+						}
+					} else if !_arg_matches_param(c, te, param_t, rel_kind) {
+						return false, true
+					}
+				}
+				continue
+			}
+			if .Variadic in tf {
+				is_unbounded = true
+				if arr_el, _, is_arr := get_array_element_type(c, te); is_arr && has_param {
+					if report {
+						if !check_type_assignable_to(c, arr_el, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
+							ok = false
+						}
+					} else if !_arg_matches_param(c, arr_el, param_t, rel_kind) {
+						return false, true
+					}
+				}
+				continue
+			}
+
+			// Fixed tuple element (Required or Optional): validate against current `param_idx` and advance.
+			if !has_param {
+				ok = false
+				if !report {
+					return false, is_unbounded
+				}
+				if emitted_arity_err != nil && !emitted_arity_err^ {
+					emit_diag(c, file_id, call_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
+					emitted_arity_err^ = true
+				}
+				param_idx^ += 1
+				continue
+			}
+			eff_te := te
+			if (.Optional in tf) && c.opts.strict_null_checks {
+				eff_te, _ = ct.make_union2(&c.store, te, ct.TYPE_UNDEFINED)
+			}
+			if report {
+				if !check_type_assignable_to(c, eff_te, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
+					ok = false
+				}
+			} else if !_arg_matches_param(c, eff_te, param_t, rel_kind) {
+				return false, is_unbounded
+			}
+			param_idx^ += 1
+		}
+		return ok, is_unbounded
+	}
+
+	// Non-tuple spread (array or iterable): unbounded element stream against current/rest param.
+	is_unbounded = true
+	param_t, has_param := _sig_param_type_at(c, sig, param_idx^)
+	if !has_param {
+		return true, true
+	}
+	if arr_el, _, is_arr := get_array_element_type(c, spread_type); is_arr {
+		if report {
+			if !check_type_assignable_to(c, arr_el, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
+				ok = false
+			}
+		} else if !_arg_matches_param(c, arr_el, param_t, rel_kind) {
+			return false, true
+		}
+	} else if spread_type != ct.TYPE_ANY && spread_type != ct.TYPE_ERROR {
+		if iter_el, is_iter := get_iterable_element_type(c, spread_type); is_iter {
+			if report {
+				if !check_type_assignable_to(c, iter_el, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
+					ok = false
+				}
+			} else if !_arg_matches_param(c, iter_el, param_t, rel_kind) {
+				return false, true
+			}
+		}
+	}
+	return ok, true
 }
 
 @(private = "file", require_results)

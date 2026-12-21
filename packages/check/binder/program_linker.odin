@@ -938,10 +938,11 @@ MAX_LINK_RESOLVE_STEPS :: 512
 
 @(private = "file")
 _Resolve_State :: struct {
-	visited_files: [dynamic; 64]File_Id,
-	visited_syms:  [dynamic; 64]Symbol_Id,
-	depth:         int,
-	steps:         int,
+	visited_files:           [dynamic; 64]File_Id,
+	visited_syms:            [dynamic; 64]Symbol_Id,
+	depth:                   int,
+	steps:                   int,
+	allow_synthetic_default: bool,
 }
 
 // Resolve an exported symbol from `module_file_id` by name, including recursive `export *`
@@ -1065,12 +1066,20 @@ _emit_ambiguous_export_star :: proc(pb: ^Program_Binder, f: ^File_Bind_Result, s
 
 // Resolve an import / re-export / `export =` / `import x = ...` alias chain to its
 // canonical non-alias target symbol with full cycle detection.
+// When `allow_synthetic_default` is true (esModuleInterop / allowSyntheticDefaultImports),
+// default imports fall back to `export =` when no explicit `"default"` export exists.
 @(require_results)
-resolve_alias :: proc(pb: ^Program_Binder, sym_id: Symbol_Id) -> (Symbol_Id, bool) {
+resolve_alias :: proc(
+	pb: ^Program_Binder,
+	sym_id: Symbol_Id,
+	allow_synthetic_default: bool = false,
+) -> (Symbol_Id, bool) {
 	if pb == nil || sym_id == SYMBOL_ID_NONE {
 		return SYMBOL_ID_NONE, false
 	}
-	state: _Resolve_State
+	state := _Resolve_State{
+		allow_synthetic_default = allow_synthetic_default,
+	}
 	return _resolve_alias_rec(pb, sym_id, &state)
 }
 
@@ -1132,8 +1141,11 @@ _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Re
 	case .None:
 		return sym.id
 
-	case .Named_Import, .Default_Import, .Re_Export:
-		return _lookup_external_export(pb, sym.alias_file, sym.alias_specifier, sym.alias_export_name, state)
+	case .Named_Import, .Re_Export:
+		return _lookup_external_export(pb, sym.alias_file, sym.alias_specifier, sym.alias_export_name, state, false)
+
+	case .Default_Import:
+		return _lookup_external_export(pb, sym.alias_file, sym.alias_specifier, sym.alias_export_name, state, state.allow_synthetic_default)
 
 	case .Namespace_Import, .Namespace_Export:
 		return _lookup_external_module_symbol(pb, sym.alias_file, sym.alias_specifier, false)
@@ -1145,6 +1157,38 @@ _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Re
 		f := get_file(pb, sym.alias_file)
 		if f == nil || f.program == nil {
 			return SYMBOL_ID_NONE
+		}
+		// For `export =` inside ambient modules (`declare module "x" { ... export = foo; }`),
+		// walk enclosing node_locals scopes first (e.g. Ts_Module_Block), then parent module exports.
+		if sym.alias_kind == .Export_Assignment {
+			if len(sym.declarations) > 0 {
+				cur_node := sym.declarations[0].node
+				for steps := 0; steps < 64 && cur_node != syntax.NODE_ID_NONE && int(cur_node) < len(f.parents); steps += 1 {
+					parent_node := f.parents[cur_node]
+					if parent_node == syntax.NODE_ID_NONE || int(parent_node) >= len(f.node_locals) {
+						break
+					}
+					if locals := f.node_locals[parent_node]; locals != SYMBOL_TABLE_ID_NONE {
+						if found, ok := symbol_table_pool_get(&pb.tables, locals, sym.alias_export_name); ok {
+							canon := get_canonical_symbol(pb, found)
+							if canon != sym.id {
+								return canon
+							}
+						}
+					}
+					cur_node = parent_node
+				}
+			}
+			if sym.parent != SYMBOL_ID_NONE {
+				if pmod := get_symbol(pb, get_canonical_symbol(pb, sym.parent)); pmod != nil && pmod.exports != SYMBOL_TABLE_ID_NONE {
+					if found, ok := symbol_table_pool_get(&pb.tables, pmod.exports, sym.alias_export_name); ok {
+						canon := get_canonical_symbol(pb, found)
+						if canon != sym.id {
+							return canon
+						}
+					}
+				}
+			}
 		}
 		// Check top-level file locals first (avoids self-looping on the export alias itself).
 		if locals := f.node_locals[f.program.id]; locals != SYMBOL_TABLE_ID_NONE {
@@ -1187,6 +1231,7 @@ _lookup_external_export :: proc(
 	specifier: string,
 	export_name: str.Atom,
 	state: ^_Resolve_State,
+	fallback_export_assignment: bool,
 ) -> Symbol_Id {
 	if target_file_id, has_edge := program_binder_get_module_edge(pb, from_file, specifier); has_edge {
 		sym_id, amb := _resolve_module_export_rec(pb, target_file_id, export_name, state, false)
@@ -1196,17 +1241,29 @@ _lookup_external_export :: proc(
 		if sym_id != SYMBOL_ID_NONE {
 			return sym_id
 		}
-		// If the resolved file is an ambient `.d.ts` script (no `module_symbol` or `export =`,
-		// e.g. `node_modules/svelte/types/index.d.ts` declaring `declare module 'svelte'`),
-		// fall through to `get_ambient_module(pb, specifier)`.
-		if tf := get_file(pb, target_file_id); tf != nil && (tf.module_symbol != SYMBOL_ID_NONE || tf.export_assignment != SYMBOL_ID_NONE) {
-			return SYMBOL_ID_NONE
+		if tf := get_file(pb, target_file_id); tf != nil {
+			if fallback_export_assignment && tf.export_assignment != SYMBOL_ID_NONE {
+				return get_canonical_symbol(pb, tf.export_assignment)
+			}
+			// If the resolved file is an ambient `.d.ts` script (no `module_symbol` or `export =`,
+			// e.g. `node_modules/svelte/types/index.d.ts` declaring `declare module 'svelte'`),
+			// fall through to `get_ambient_module(pb, specifier)`.
+			if tf.module_symbol != SYMBOL_ID_NONE || tf.export_assignment != SYMBOL_ID_NONE {
+				return SYMBOL_ID_NONE
+			}
 		}
 	}
 	if amb_mod := get_ambient_module(pb, specifier); amb_mod != SYMBOL_ID_NONE {
 		if mod := get_symbol(pb, amb_mod); mod != nil && mod.exports != SYMBOL_TABLE_ID_NONE {
 			if exp_id, ok := symbol_table_pool_get(&pb.tables, mod.exports, export_name); ok {
 				return get_canonical_symbol(pb, exp_id)
+			}
+			if fallback_export_assignment {
+				if eq_atom, ok := str.interner_lookup(&pb.interner, "export="); ok {
+					if eq_sym, found := symbol_table_pool_get(&pb.tables, mod.exports, eq_atom); found {
+						return get_canonical_symbol(pb, eq_sym)
+					}
+				}
 			}
 		}
 	}

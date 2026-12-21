@@ -105,6 +105,14 @@ is_default_excluded :: proc "contextless" (path: string) -> bool {
 // - Directory patterns (no wildcards and no recognized file extension, or trailing `/`) implicitly match `/**/*`
 @(require_results)
 glob_match :: proc "contextless" (pattern: string, path: string) -> bool {
+	return glob_match_with_base("", pattern, path)
+}
+
+// Config-directory-aware variant of `glob_match` that cleanly reconciles absolute patterns
+// (from `${configDir}` or inherited `extends` configs in another directory), parent-relative
+// `..` patterns, and project-relative paths against `base_dir`.
+@(require_results)
+glob_match_with_base :: proc "contextless" (base_dir: string, pattern: string, path: string) -> bool {
 	if len(pattern) == 0 || len(path) == 0 {
 		return false
 	}
@@ -114,17 +122,13 @@ glob_match :: proc "contextless" (pattern: string, path: string) -> bool {
 	pat_segs: [MAX_SEGS]string = ---
 	path_segs: [MAX_SEGS]string = ---
 
-	pn, pat_had_trailing_slash := split_norm_segments(pattern, pat_segs[:])
-	sn, _ := split_norm_segments(path, path_segs[:])
+	pn, pat_is_abs, implicit_dir := resolve_pattern_segments(base_dir, pattern, pat_segs[:])
+	sn, path_is_abs := resolve_path_segments(base_dir, path, path_segs[:])
 
-	if pn == 0 || sn == 0 {
+	if pn == 0 || sn == 0 || pat_is_abs != path_is_abs {
 		return false
 	}
 
-	// Implicit `/**/*` expansion for directory patterns:
-	// - Pattern ended with `/` or `\`, OR
-	// - Pattern has no wildcard (`*`, `?`) and last segment does not look like a file with an extension.
-	implicit_dir := pat_had_trailing_slash || (!pattern_has_wildcard(pat_segs[:pn]) && !segment_has_file_ext(pat_segs[pn - 1]))
 	if implicit_dir {
 		if pn + 2 <= MAX_SEGS {
 			pat_segs[pn] = "**"
@@ -137,6 +141,24 @@ glob_match :: proc "contextless" (pattern: string, path: string) -> bool {
 	}
 
 	return match_segments(pat_segs[:pn], path_segs[:sn])
+}
+
+// Return true iff every possible file inside project-relative directory `rel_dir` is excluded
+// by `cfg` (safe to prune during directory traversal without skipping any non-excluded files).
+@(require_results)
+tsconfig_is_dir_excluded :: proc "contextless" (cfg: ^Tsconfig, rel_dir: string) -> bool {
+	if cfg == nil || len(rel_dir) == 0 {
+		return false
+	}
+	if !cfg.has_exclude {
+		return is_default_excluded(rel_dir)
+	}
+	for ex in cfg.exclude {
+		if exclude_pattern_prunes_dir(cfg.config_dir, ex, rel_dir) {
+			return true
+		}
+	}
+	return false
 }
 
 // Evaluate whether a project-relative `rel_path` is included by `cfg` under TypeScript's
@@ -162,7 +184,7 @@ tsconfig_matches_file_with_extensions :: proc "contextless" (
 	// 1. Explicit `files` entries always match regardless of `exclude`.
 	if cfg.has_files {
 		for f in cfg.files {
-			if paths_equal_normalized(f, rel_path) {
+			if paths_equal_with_base(cfg.config_dir, f, rel_path) {
 				return true
 			}
 		}
@@ -184,7 +206,7 @@ tsconfig_matches_file_with_extensions :: proc "contextless" (
 	// 3. Check exclusions (`exclude` overrides default excludes when present).
 	if cfg.has_exclude {
 		for ex in cfg.exclude {
-			if glob_match(ex, rel_path) {
+			if glob_match_with_base(cfg.config_dir, ex, rel_path) {
 				return false
 			}
 		}
@@ -199,7 +221,7 @@ tsconfig_matches_file_with_extensions :: proc "contextless" (
 		return true
 	}
 	for inc in cfg.include {
-		if glob_match(inc, rel_path) {
+		if glob_match_with_base(cfg.config_dir, inc, rel_path) {
 			return true
 		}
 	}
@@ -245,11 +267,37 @@ ends_with_fold :: proc "contextless" (s, suffix: string) -> bool {
 	return ascii_eq_fold(s[len(s) - len(suffix):], suffix)
 }
 
-// Split path into clean segments (stripping `.` and empty segments; keeping `..` when needed).
+// Return true iff `s` is an absolute path (leading `/` or `\`, or Windows drive `C:/`).
 @(private = "file", require_results)
-split_norm_segments :: proc "contextless" (s: string, out: []string) -> (count: int, trailing_slash: bool) {
+is_abs_glob_path :: proc "contextless" (s: string) -> bool {
 	if len(s) == 0 {
-		return 0, false
+		return false
+	}
+	if is_path_sep(s[0]) {
+		return true
+	}
+	if len(s) >= 3 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && is_path_sep(s[2]) {
+		return true
+	}
+	return false
+}
+
+// Push normalized segments of `s` onto `out[0:cur_count]`, collapsing `.` and resolving `..`
+// against preceding non-`..`, non-wildcard segments (ignoring `..` past root when `is_abs`).
+@(private = "file", require_results)
+push_norm_segments :: proc "contextless" (
+	s: string,
+	out: []string,
+	cur_count: int,
+	is_abs: bool,
+) -> (
+	count: int,
+	trailing_slash: bool,
+	last_raw_seg: string,
+) {
+	count = cur_count
+	if len(s) == 0 {
+		return count, false, ""
 	}
 	trailing_slash = is_path_sep(s[len(s) - 1])
 	n := len(s)
@@ -266,7 +314,19 @@ split_norm_segments :: proc "contextless" (s: string, out: []string) -> (count: 
 			i += 1
 		}
 		seg := s[start:i]
+		last_raw_seg = seg
 		if seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if count > 0 && out[count - 1] != ".." && !seg_has_wildcard(out[count - 1]) {
+				count -= 1
+			} else if !is_abs {
+				if count < len(out) {
+					out[count] = ".."
+					count += 1
+				}
+			}
 			continue
 		}
 		if count < len(out) {
@@ -274,19 +334,140 @@ split_norm_segments :: proc "contextless" (s: string, out: []string) -> (count: 
 			count += 1
 		}
 	}
-	return count, trailing_slash
+	return count, trailing_slash, last_raw_seg
 }
 
 @(private = "file", require_results)
-pattern_has_wildcard :: proc "contextless" (segs: []string) -> bool {
-	for seg in segs {
-		for i in 0 ..< len(seg) {
-			if seg[i] == '*' || seg[i] == '?' {
-				return true
-			}
+seg_has_wildcard :: proc "contextless" (seg: string) -> bool {
+	for i in 0 ..< len(seg) {
+		if seg[i] == '*' || seg[i] == '?' {
+			return true
 		}
 	}
 	return false
+}
+
+// Resolve `raw_path` against `base_dir` into normalized segments in `out`.
+@(private = "file", require_results)
+resolve_path_segments :: proc "contextless" (
+	base_dir: string,
+	raw_path: string,
+	out: []string,
+) -> (
+	count: int,
+	is_abs: bool,
+) {
+	if is_abs_glob_path(raw_path) {
+		c, _, _ := push_norm_segments(raw_path, out, 0, true)
+		return c, true
+	}
+	if len(base_dir) > 0 && base_dir != "." {
+		is_abs = is_abs_glob_path(base_dir)
+		bc, _, _ := push_norm_segments(base_dir, out, 0, is_abs)
+		c, _, _ := push_norm_segments(raw_path, out, bc, is_abs)
+		return c, is_abs
+	}
+	c, _, _ := push_norm_segments(raw_path, out, 0, false)
+	return c, false
+}
+
+// Resolve glob `pattern` against `base_dir` into normalized segments in `out`, and determine
+// whether the pattern implicitly targets a directory subtree (`/**/*`).
+@(private = "file", require_results)
+resolve_pattern_segments :: proc "contextless" (
+	base_dir: string,
+	pattern: string,
+	out: []string,
+) -> (
+	count: int,
+	is_abs: bool,
+	implicit_dir: bool,
+) {
+	raw_has_wild := false
+	for i in 0 ..< len(pattern) {
+		if pattern[i] == '*' || pattern[i] == '?' {
+			raw_has_wild = true
+			break
+		}
+	}
+
+	trailing_slash := false
+	last_raw_seg := ""
+	if is_abs_glob_path(pattern) {
+		is_abs = true
+		count, trailing_slash, last_raw_seg = push_norm_segments(pattern, out, 0, true)
+	} else if len(base_dir) > 0 && base_dir != "." {
+		is_abs = is_abs_glob_path(base_dir)
+		bc, _, _ := push_norm_segments(base_dir, out, 0, is_abs)
+		count, trailing_slash, last_raw_seg = push_norm_segments(pattern, out, bc, is_abs)
+	} else {
+		is_abs = false
+		count, trailing_slash, last_raw_seg = push_norm_segments(pattern, out, 0, false)
+	}
+
+	if count == 0 {
+		return 0, is_abs, false
+	}
+
+	// Implicit `/**/*` expansion for directory patterns:
+	// - Pattern ended with `/` or `\`, OR
+	// - Pattern ended with `.` or `..` (always directory), OR
+	// - Pattern equals `base_dir` (e.g. expanded from `${configDir}`), OR
+	// - Pattern has no wildcard (`*`, `?`) and its last segment does not look like a file with an extension.
+	if trailing_slash || last_raw_seg == "." || last_raw_seg == ".." {
+		implicit_dir = true
+	} else if !raw_has_wild {
+		if len(base_dir) > 0 && paths_equal_with_base("", pattern, base_dir) {
+			implicit_dir = true
+		} else {
+			implicit_dir = !segment_has_file_ext(out[count - 1])
+		}
+	}
+
+	return count, is_abs, implicit_dir
+}
+
+// Return true iff `pattern` unconditionally excludes every descendant inside directory `rel_dir`.
+@(private = "file", require_results)
+exclude_pattern_prunes_dir :: proc "contextless" (base_dir: string, pattern: string, rel_dir: string) -> bool {
+	if len(pattern) == 0 || len(rel_dir) == 0 {
+		return false
+	}
+	MAX_SEGS :: 64
+	pat_segs: [MAX_SEGS]string = ---
+	dir_segs: [MAX_SEGS]string = ---
+
+	pn, pat_is_abs, implicit_dir := resolve_pattern_segments(base_dir, pattern, pat_segs[:])
+	dn, dir_is_abs := resolve_path_segments(base_dir, rel_dir, dir_segs[:])
+	if pn == 0 || dn == 0 || pat_is_abs != dir_is_abs {
+		return false
+	}
+
+	if implicit_dir {
+		if pn + 2 <= MAX_SEGS {
+			pat_segs[pn] = "**"
+			pat_segs[pn + 1] = "*"
+			pn += 2
+		} else if pn < MAX_SEGS {
+			pat_segs[pn] = "**"
+			pn += 1
+		}
+	}
+
+	// Only patterns ending in `/**` or `/**/*` guarantee excluding the entire directory subtree.
+	prefix_n := -1
+	if pn >= 2 && pat_segs[pn - 2] == "**" && pat_segs[pn - 1] == "*" {
+		prefix_n = pn - 2
+	} else if pn >= 1 && pat_segs[pn - 1] == "**" {
+		prefix_n = pn - 1
+	} else {
+		return false
+	}
+
+	if prefix_n == 0 {
+		return true
+	}
+	return match_segments(pat_segs[:prefix_n], dir_segs[:dn])
 }
 
 // Return true iff segment looks like a filename with an extension (e.g. "index.ts", "foo.d.ts", "pkg.json"),
@@ -366,15 +547,15 @@ match_single_segment :: proc "contextless" (pat: string, seg: string) -> bool {
 	return pi == len(pat)
 }
 
-// Compare two paths ignoring leading `./` and slash direction.
+// Compare two paths normalized against `base_dir`, ignoring `./`, `..`, and slash direction.
 @(private = "file", require_results)
-paths_equal_normalized :: proc "contextless" (a, b: string) -> bool {
+paths_equal_with_base :: proc "contextless" (base_dir, a, b: string) -> bool {
 	MAX_SEGS :: 64
 	sa: [MAX_SEGS]string = ---
 	sb: [MAX_SEGS]string = ---
-	na, _ := split_norm_segments(a, sa[:])
-	nb, _ := split_norm_segments(b, sb[:])
-	if na != nb {
+	na, abs_a := resolve_path_segments(base_dir, a, sa[:])
+	nb, abs_b := resolve_path_segments(base_dir, b, sb[:])
+	if na != nb || abs_a != abs_b {
 		return false
 	}
 	for i in 0 ..< na {

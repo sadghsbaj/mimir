@@ -963,3 +963,147 @@ test_solution_tsconfig_references_discovery_cycles_and_dirs :: proc(t: ^testing.
 		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.reference_not_found"))
 	}
 }
+
+@(test)
+test_config_dir_inherited_extends_matching_and_pkg_extends :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// 1. SvelteKit pattern: root extends `.svelte-kit/tsconfig.json` with parent-relative include/exclude.
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/app/tsconfig.json",
+					body = `{ "extends": "./.svelte-kit/tsconfig.json" }`,
+				},
+				{
+					path = "/app/.svelte-kit/tsconfig.json",
+					body = `{
+						"compilerOptions": { "strict": true },
+						"include": [
+							"ambient.d.ts",
+							"../src/**/*.ts",
+							"../src/**/*.svelte"
+						],
+						"exclude": [
+							"../node_modules/**",
+							"../src/service-worker.ts"
+						]
+					}`,
+				},
+			},
+		}
+		res := load_tsconfig(&a, "/app/tsconfig.json", nil, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, !res.has_errors)
+		extra := [1]string{".svelte"}
+		testing.expect(t, tsconfig_matches_file_with_extensions(&res.config, "src/App.svelte", extra[:]))
+		testing.expect(t, tsconfig_matches_file_with_extensions(&res.config, "src/routes/+page.ts", extra[:]))
+		testing.expect(t, tsconfig_matches_file_with_extensions(&res.config, ".svelte-kit/ambient.d.ts", extra[:]))
+		testing.expect(t, !tsconfig_matches_file_with_extensions(&res.config, "node_modules/pkg/index.ts", extra[:]))
+		testing.expect(t, !tsconfig_matches_file_with_extensions(&res.config, "src/service-worker.ts", extra[:]))
+		testing.expect(t, !tsconfig_matches_file_with_extensions(&res.config, "other/foo.ts", extra[:]))
+		// Directory pruning under explicit inherited excludes:
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "node_modules"))
+		testing.expect(t, !tsconfig_is_dir_excluded(&res.config, "src"))
+		testing.expect(t, !tsconfig_is_dir_excluded(&res.config, ".svelte-kit"))
+	}
+
+	// 2. Monorepo `${configDir}` + parent-relative `..` include/exclude/files.
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/repo/tsconfig.base.json",
+					body = `{
+						"files": ["${configDir}/env.d.ts"],
+						"include": ["${configDir}/src/**/*", "shared/**/*.ts"],
+						"exclude": ["${configDir}/dist", "${configDir}/**/*.spec.ts", "node_modules/**"]
+					}`,
+				},
+				{
+					path = "/repo/packages/web/tsconfig.json",
+					body = `{ "extends": "../../tsconfig.base.json" }`,
+				},
+			},
+		}
+		res := load_tsconfig(&a, "/repo/packages/web/tsconfig.json", nil, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, tsconfig_matches_file(&res.config, "env.d.ts"))
+		testing.expect(t, tsconfig_matches_file(&res.config, "src/index.ts"))
+		testing.expect(t, tsconfig_matches_file(&res.config, "../../shared/util.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "src/index.spec.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "dist/bundle.ts"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "dist"))
+		testing.expect(t, !tsconfig_is_dir_excluded(&res.config, "src"))
+	}
+
+	// 3. `probe_extends_target` resolving `package.json` `"exports"` (exact, conditional, wildcard) and `"main"`.
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/pkg-proj/node_modules/@acme/tsconfig/package.json",
+					body = `{
+						"name": "@acme/tsconfig",
+						"exports": {
+							".": { "default": "./configs/base.json" },
+							"./strict": "./configs/strict.json",
+							"./presets/*": "./configs/preset-*.json"
+						}
+					}`,
+				},
+				{
+					path = "/pkg-proj/node_modules/@acme/tsconfig/configs/base.json",
+					body = `{ "compilerOptions": { "noImplicitOverride": true } }`,
+				},
+				{
+					path = "/pkg-proj/node_modules/@acme/tsconfig/configs/strict.json",
+					body = `{ "compilerOptions": { "noUncheckedIndexedAccess": true } }`,
+				},
+				{
+					path = "/pkg-proj/node_modules/@acme/tsconfig/configs/preset-web.json",
+					body = `{ "compilerOptions": { "exactOptionalPropertyTypes": true } }`,
+				},
+				{
+					path = "/pkg-proj/node_modules/legacy-cfg/package.json",
+					body = `{
+						"name": "legacy-cfg",
+						"main": "./lib/tsconfig.main.json"
+					}`,
+				},
+				{
+					path = "/pkg-proj/node_modules/legacy-cfg/lib/tsconfig.main.json",
+					body = `{ "compilerOptions": { "allowJs": true } }`,
+				},
+				{
+					path = "/pkg-proj/tsconfig.json",
+					body = `{
+						"extends": [
+							"@acme/tsconfig",
+							"@acme/tsconfig/strict",
+							"@acme/tsconfig/presets/web",
+							"legacy-cfg"
+						]
+					}`,
+				},
+			},
+		}
+		res := load_tsconfig(&a, "/pkg-proj/tsconfig.json", nil, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, res.config.options.no_implicit_override)
+		testing.expect(t, res.config.options.no_unchecked_indexed_access)
+		testing.expect(t, res.config.options.exact_optional_property_types)
+		testing.expect(t, res.config.options.allow_js)
+	}
+}

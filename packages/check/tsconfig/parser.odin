@@ -548,8 +548,13 @@ probe_extends_target :: proc(
 		if p, t, hit := try_read_config_candidates(ctx, base); hit {
 			return p, t, true
 		}
+		if p, t, hit := try_read_package_json_extends(ctx, base, ""); hit {
+			return p, t, true
+		}
 		return "", "", false
 	}
+
+	pkg_name, subpath := split_package_specifier(spec)
 
 	// Bare package specifier: walk ancestor directories searching `<dir>/node_modules/<spec>`.
 	cur_dir := layer_dir
@@ -559,6 +564,12 @@ probe_extends_target :: proc(
 		if p, t, hit := try_read_config_candidates(ctx, cand); hit {
 			return p, t, true
 		}
+		if len(pkg_name) > 0 {
+			pkg_dir := join_and_norm_arena(ctx.a, nm_base, pkg_name)
+			if p, t, hit := try_read_package_json_extends(ctx, pkg_dir, subpath); hit {
+				return p, t, true
+			}
+		}
 		parent := path_dir_arena(ctx.a, cur_dir)
 		if parent == cur_dir || len(cur_dir) == 0 {
 			break
@@ -566,6 +577,225 @@ probe_extends_target :: proc(
 		cur_dir = parent
 	}
 	return "", "", false
+}
+
+// Split a bare package specifier into `(pkg_name, subpath)` handling scoped (`@scope/pkg/sub`)
+// and unscoped (`pkg/sub`) specifiers.
+@(private = "file", require_results)
+split_package_specifier :: proc "contextless" (spec: string) -> (pkg_name: string, subpath: string) {
+	if len(spec) == 0 {
+		return "", ""
+	}
+	if spec[0] == '@' {
+		first_slash := -1
+		for i in 1 ..< len(spec) {
+			if spec[i] == '/' || spec[i] == '\\' {
+				first_slash = i
+				break
+			}
+		}
+		if first_slash < 0 || first_slash + 1 >= len(spec) {
+			return "", ""
+		}
+		second_slash := -1
+		for i in first_slash + 1 ..< len(spec) {
+			if spec[i] == '/' || spec[i] == '\\' {
+				second_slash = i
+				break
+			}
+		}
+		if second_slash < 0 {
+			return spec, ""
+		}
+		return spec[:second_slash], spec[second_slash + 1:]
+	}
+	for i in 0 ..< len(spec) {
+		if spec[i] == '/' || spec[i] == '\\' {
+			return spec[:i], spec[i + 1:]
+		}
+	}
+	return spec, ""
+}
+
+// Probe `<pkg_dir>/package.json` `"exports"` and `"main"` fields to resolve a tsconfig `extends` target.
+@(private = "file", require_results)
+try_read_package_json_extends :: proc(
+	ctx: ^Loader_Ctx,
+	pkg_dir: string,
+	subpath: string,
+) -> (
+	resolved_path: string,
+	text: string,
+	ok: bool,
+) {
+	pkg_json_path := join_and_norm_arena(ctx.a, pkg_dir, "package.json")
+	alloc := arena.allocator(ctx.a)
+	pkg_data, hit := ctx.reader(pkg_json_path, alloc, ctx.user_data)
+	if !hit || len(pkg_data) == 0 {
+		return "", "", false
+	}
+
+	sf, sf_err := source.from_string(sp.SOURCE_ID_NONE, pkg_json_path, pkg_data, {})
+	if sf_err != nil {
+		return "", "", false
+	}
+	res := json.parse(ctx.a, &sf, nil, json.JSON_OPTIONS_JSONC)
+	if res.has_errors || res.doc == nil || !res.doc.has_root {
+		return "", "", false
+	}
+	root_obj, is_obj := json.value_object(&res.doc.root)
+	if !is_obj {
+		return "", "", false
+	}
+
+	// 1. Check `"exports"` (supports string, condition object, subpath map, and `*` wildcard patterns).
+	if exp_m, has_exp := json.object_get(root_obj, "exports"); has_exp {
+		if target, ok_exp := resolve_pkg_exports_target(ctx.a, &exp_m.value, subpath); ok_exp && len(target) > 0 {
+			target_abs := target if is_abs_path(target) else join_and_norm_arena(ctx.a, pkg_dir, target)
+			if p, t, r_hit := try_read_config_candidates(ctx, target_abs); r_hit {
+				return p, t, true
+			}
+		}
+	}
+
+	// 2. Fallback to `"main"` when extending the package root (`subpath == ""`).
+	if len(subpath) == 0 {
+		if main_m, has_main := json.object_get(root_obj, "main"); has_main {
+			if main_s, is_s := json.value_string(&main_m.value); is_s && len(main_s) > 0 {
+				target_abs := main_s if is_abs_path(main_s) else join_and_norm_arena(ctx.a, pkg_dir, main_s)
+				if p, t, r_hit := try_read_config_candidates(ctx, target_abs); r_hit {
+					return p, t, true
+				}
+			}
+		}
+	}
+
+	return "", "", false
+}
+
+@(private = "file", require_results)
+resolve_pkg_exports_target :: proc(
+	a: ^arena.Arena,
+	exports_val: ^json.Value,
+	subpath: string,
+) -> (string, bool) {
+	if exports_val == nil {
+		return "", false
+	}
+
+	// Shorthand `"exports": "./tsconfig.json"` applies only to package root (`subpath == ""`).
+	if s, is_s := json.value_string(exports_val); is_s {
+		if len(subpath) == 0 {
+			return s, true
+		}
+		return "", false
+	}
+
+	obj, is_obj := json.value_object(exports_val)
+	if !is_obj || len(obj.members) == 0 {
+		return "", false
+	}
+
+	// Detect whether this object is a subpath map (keys start with `.`) or a condition map.
+	has_subpath_keys := false
+	for &m in obj.members {
+		if len(m.key) > 0 && m.key[0] == '.' {
+			has_subpath_keys = true
+			break
+		}
+	}
+
+	if !has_subpath_keys {
+		if len(subpath) == 0 {
+			return resolve_exports_condition_value(exports_val, 0)
+		}
+		return "", false
+	}
+
+	req_key: string
+	if len(subpath) == 0 {
+		req_key = "."
+	} else {
+		req_key, _ = arena.alloc_concat(a, "./", subpath)
+	}
+
+	// 1. Exact subpath match.
+	if m, found := json.object_get(obj, req_key); found {
+		return resolve_exports_condition_value(&m.value, 0)
+	}
+
+	// 2. Wildcard subpath pattern match (e.g. `"./tsconfigs/*": "./tsconfigs/*.json"`),
+	// selecting the longest matching prefix.
+	best_prefix_len := -1
+	best_target := ""
+	best_capture := ""
+	for &m in obj.members {
+		star_idx := strings.index_byte(m.key, '*')
+		if star_idx < 0 {
+			continue
+		}
+		pre := m.key[:star_idx]
+		suf := m.key[star_idx + 1:]
+		if len(req_key) < len(pre) + len(suf) {
+			continue
+		}
+		if !strings.has_prefix(req_key, pre) || !strings.has_suffix(req_key, suf) {
+			continue
+		}
+		if len(pre) > best_prefix_len {
+			if raw_t, ok := resolve_exports_condition_value(&m.value, 0); ok && len(raw_t) > 0 {
+				best_prefix_len = len(pre)
+				best_target = raw_t
+				best_capture = req_key[len(pre):len(req_key) - len(suf)]
+			}
+		}
+	}
+
+	if best_prefix_len >= 0 {
+		if strings.index_byte(best_target, '*') >= 0 {
+			replaced, _ := strings.replace_all(best_target, "*", best_capture, arena.allocator(a))
+			return replaced, true
+		}
+		return best_target, true
+	}
+
+	return "", false
+}
+
+@(private = "file", rodata)
+EXPORTS_COND_PRIORITY := [5]string{"default", "import", "require", "node", "types"}
+
+@(private = "file", require_results)
+resolve_exports_condition_value :: proc(val: ^json.Value, depth: int) -> (string, bool) {
+	if val == nil || depth >= 8 {
+		return "", false
+	}
+	if s, is_s := json.value_string(val); is_s {
+		return s, len(s) > 0
+	}
+	if arr, is_arr := json.value_array(val); is_arr {
+		for &elem in arr {
+			if s, ok := resolve_exports_condition_value(&elem, depth + 1); ok {
+				return s, true
+			}
+		}
+		return "", false
+	}
+	if obj, is_obj := json.value_object(val); is_obj {
+		for cond in EXPORTS_COND_PRIORITY {
+			if m, found := json.object_get(obj, cond); found {
+				if s, ok := resolve_exports_condition_value(&m.value, depth + 1); ok {
+					return s, true
+				}
+			}
+		}
+		for &m in obj.members {
+			if s, ok := resolve_exports_condition_value(&m.value, depth + 1); ok {
+				return s, true
+			}
+		}
+	}
+	return "", false
 }
 
 @(private = "file", require_results)

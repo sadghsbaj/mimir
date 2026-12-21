@@ -155,6 +155,7 @@ interface String {
 	replace(searchValue: string | RegExp, replaceValue: string): string;
 	replace(searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string;
 	replaceAll(searchValue: string | RegExp, replaceValue: string): string;
+	replaceAll(searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string;
 	search(regexp: string | RegExp): number;
 	toLowerCase(): string;
 	toUpperCase(): string;
@@ -394,6 +395,15 @@ interface ConcatArray<T> {
 	slice(start?: number, end?: number): T[];
 }
 
+interface TemplateStringsArray extends ReadonlyArray<string> {
+	readonly raw: readonly string[];
+}
+
+type FlatArray<Arr, Depth extends number> =
+	Depth extends 0 ? Arr :
+	Arr extends ReadonlyArray<infer InnerArr> ? FlatArray<InnerArr, [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20][Depth]> :
+	Arr;
+
 interface ReadonlyArray<T> {
 	readonly length: number;
 	readonly [n: number]: T;
@@ -415,9 +425,13 @@ interface ReadonlyArray<T> {
 	reduce(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T): T;
 	reduce(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T, initialValue: T): T;
 	reduce<U>(callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: readonly T[]) => U, initialValue: U): U;
+	reduceRight(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T): T;
+	reduceRight(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T, initialValue: T): T;
+	reduceRight<U>(callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: readonly T[]) => U, initialValue: U): U;
 	find<S extends T>(predicate: (value: T, index: number, obj: readonly T[]) => value is S, thisArg?: any): S | undefined;
 	find(predicate: (value: T, index: number, obj: readonly T[]) => unknown, thisArg?: any): T | undefined;
 	findIndex(predicate: (value: T, index: number, obj: readonly T[]) => unknown, thisArg?: any): number;
+	flat<D extends number = 1>(depth?: D): FlatArray<T, D>[];
 	flatMap<U>(callback: (value: T, index: number, array: readonly T[]) => U | readonly U[], thisArg?: any): U[];
 	at(index: number): T | undefined;
 	entries(): IterableIterator<[number, T]>;
@@ -455,9 +469,13 @@ interface Array<T> {
 	reduce(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T): T;
 	reduce(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T, initialValue: T): T;
 	reduce<U>(callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U, initialValue: U): U;
+	reduceRight(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T): T;
+	reduceRight(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T, initialValue: T): T;
+	reduceRight<U>(callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U, initialValue: U): U;
 	find<S extends T>(predicate: (value: T, index: number, obj: T[]) => value is S, thisArg?: any): S | undefined;
 	find(predicate: (value: T, index: number, obj: T[]) => unknown, thisArg?: any): T | undefined;
 	findIndex(predicate: (value: T, index: number, obj: T[]) => unknown, thisArg?: any): number;
+	flat<D extends number = 1>(depth?: D): FlatArray<T, D>[];
 	flatMap<U>(callback: (value: T, index: number, array: T[]) => U | readonly U[], thisArg?: any): U[];
 	fill(value: T, start?: number, end?: number): this;
 	at(index: number): T | undefined;
@@ -657,6 +675,12 @@ declare function parseInt(string: string, radix?: number): number;
 declare function parseFloat(string: string): number;
 declare function isNaN(number: number): boolean;
 declare function isFinite(number: number): boolean;
+declare function encodeURI(uri: string): string;
+declare function decodeURI(encodedURI: string): string;
+declare function encodeURIComponent(uriComponent: string | number | boolean): string;
+declare function decodeURIComponent(encodedURIComponent: string): string;
+declare function atob(data: string): string;
+declare function btoa(data: string): string;
 declare var NaN: number;
 declare var Infinity: number;
 declare var undefined: undefined;
@@ -681,10 +705,41 @@ declare var Headers: {
 	new (init?: Headers | string[][] | Record<string, string>): Headers;
 };
 
+interface Blob {
+	readonly size: number;
+	readonly type: string;
+	text(): Promise<string>;
+	slice(start?: number, end?: number, contentType?: string): Blob;
+}
+declare var Blob: {
+	prototype: Blob;
+	new (blobParts?: (string | Blob)[], options?: { type?: string }): Blob;
+};
+
+type FormDataEntryValue = string | Blob;
+
+interface FormData {
+	append(name: string, value: string | Blob, fileName?: string): void;
+	delete(name: string): void;
+	get(name: string): FormDataEntryValue | null;
+	getAll(name: string): FormDataEntryValue[];
+	has(name: string): boolean;
+	set(name: string, value: string | Blob, fileName?: string): void;
+	forEach(callbackfn: (value: FormDataEntryValue, key: string, parent: FormData) => void, thisArg?: any): void;
+	entries(): IterableIterator<[string, FormDataEntryValue]>;
+	keys(): IterableIterator<string>;
+	values(): IterableIterator<FormDataEntryValue>;
+	[Symbol.iterator](): IterableIterator<[string, FormDataEntryValue]>;
+}
+declare var FormData: {
+	prototype: FormData;
+	new (form?: HTMLElement): FormData;
+};
+
 interface RequestInit {
 	method?: string;
 	headers?: Headers | string[][] | Record<string, string>;
-	body?: string | null;
+	body?: string | FormData | Blob | URLSearchParams | null;
 	mode?: string;
 	credentials?: string;
 	signal?: AbortSignal | null;
@@ -693,7 +748,24 @@ interface RequestInit {
 interface AbortSignal extends EventTarget {
 	readonly aborted: boolean;
 	readonly reason: any;
+	onabort: ((this: AbortSignal, ev: Event) => any) | null;
+	throwIfAborted(): void;
 }
+declare var AbortSignal: {
+	prototype: AbortSignal;
+	new (): AbortSignal;
+	abort(reason?: any): AbortSignal;
+	timeout(milliseconds: number): AbortSignal;
+};
+
+interface AbortController {
+	readonly signal: AbortSignal;
+	abort(reason?: any): void;
+}
+declare var AbortController: {
+	prototype: AbortController;
+	new (): AbortController;
+};
 
 interface Request {
 	readonly method: string;
@@ -791,6 +863,18 @@ declare var Event: {
 	new (type: string, eventInitDict?: EventInit): Event;
 };
 
+interface CustomEventInit<T = any> extends EventInit {
+	detail?: T;
+}
+
+interface CustomEvent<T = any> extends Event {
+	readonly detail: T;
+}
+declare var CustomEvent: {
+	prototype: CustomEvent;
+	new <T>(type: string, eventInitDict?: CustomEventInit<T>): CustomEvent<T>;
+};
+
 interface EventListener {
 	(evt: Event): void;
 }
@@ -823,6 +907,76 @@ interface NodeList {
 	[Symbol.iterator](): IterableIterator<Node>;
 }
 
+interface NodeListOf<TNode extends Node> extends NodeList {
+	readonly length: number;
+	readonly [index: number]: TNode;
+	item(index: number): TNode;
+	forEach(callbackfn: (value: TNode, key: number, parent: NodeListOf<TNode>) => void, thisArg?: any): void;
+	entries(): IterableIterator<[number, TNode]>;
+	keys(): IterableIterator<number>;
+	values(): IterableIterator<TNode>;
+	[Symbol.iterator](): IterableIterator<TNode>;
+}
+
+interface DOMRectReadOnly {
+	readonly bottom: number;
+	readonly height: number;
+	readonly left: number;
+	readonly right: number;
+	readonly top: number;
+	readonly width: number;
+	readonly x: number;
+	readonly y: number;
+	toJSON(): any;
+}
+
+interface DOMRect extends DOMRectReadOnly {
+	height: number;
+	width: number;
+	x: number;
+	y: number;
+}
+declare var DOMRect: {
+	prototype: DOMRect;
+	new (x?: number, y?: number, width?: number, height?: number): DOMRect;
+};
+
+interface CSSStyleDeclaration {
+	cssText: string;
+	readonly length: number;
+	getPropertyValue(property: string): string;
+	removeProperty(property: string): string;
+	setProperty(property: string, value: string | null, priority?: string): void;
+	item(index: number): string;
+	readonly [index: number]: string;
+	color: string;
+	backgroundColor: string;
+	display: string;
+	opacity: string;
+	visibility: string;
+	width: string;
+	height: string;
+	transform: string;
+	transition: string;
+	position: string;
+	top: string;
+	right: string;
+	bottom: string;
+	left: string;
+	zIndex: string;
+	pointerEvents: string;
+	cursor: string;
+	overflow: string;
+	margin: string;
+	padding: string;
+	fontSize: string;
+	fontWeight: string;
+}
+declare var CSSStyleDeclaration: {
+	prototype: CSSStyleDeclaration;
+	new (): CSSStyleDeclaration;
+};
+
 interface Node extends EventTarget {
 	readonly childNodes: NodeList;
 	readonly firstChild: Node | null;
@@ -843,8 +997,8 @@ declare var Node: {
 };
 
 interface DocumentFragment extends Node {
-	querySelector(selectors: string): Element | null;
-	querySelectorAll(selectors: string): NodeList;
+	querySelector<E extends Element = Element>(selectors: string): E | null;
+	querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
 }
 declare var DocumentFragment: {
 	prototype: DocumentFragment;
@@ -906,9 +1060,10 @@ interface Element extends Node {
 	toggleAttribute(qualifiedName: string, force?: boolean): boolean;
 	matches(selectors: string): boolean;
 	closest<E extends Element = Element>(selectors: string): E | null;
+	getBoundingClientRect(): DOMRect;
 	remove(): void;
-	querySelector(selectors: string): Element | null;
-	querySelectorAll(selectors: string): NodeList;
+	querySelector<E extends Element = Element>(selectors: string): E | null;
+	querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
 }
 declare var Element: {
 	prototype: Element;
@@ -917,6 +1072,7 @@ declare var Element: {
 
 interface HTMLElement extends Element {
 	readonly dataset: DOMStringMap;
+	readonly style: CSSStyleDeclaration;
 	dir: string;
 	hidden: boolean;
 	innerText: string;
@@ -1016,8 +1172,8 @@ interface Document extends Node {
 	createElement(tagName: string): HTMLElement;
 	createTextNode(data: string): Node;
 	getElementById(elementId: string): HTMLElement | null;
-	querySelector(selectors: string): Element | null;
-	querySelectorAll(selectors: string): NodeList;
+	querySelector<E extends Element = Element>(selectors: string): E | null;
+	querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
 }
 declare var Document: {
 	prototype: Document;

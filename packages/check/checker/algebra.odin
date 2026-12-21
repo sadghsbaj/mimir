@@ -1506,7 +1506,7 @@ _try_prepare_tail_alias_step :: proc(
 	if !found || sym_id == binder.SYMBOL_ID_NONE {
 		return {}, ct.MAPPER_ID_NONE, false
 	}
-	if resolved, r_ok := binder.resolve_alias(c.pb, sym_id); r_ok {
+	if resolved, r_ok := _resolve_alias(c, sym_id); r_ok {
 		sym_id = resolved
 	}
 	sym_id = binder.get_canonical_symbol(c.pb, sym_id)

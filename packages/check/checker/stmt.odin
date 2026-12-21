@@ -388,21 +388,23 @@ _bind_pattern_types :: proc(
 			iter_elem = ct.TYPE_ERROR
 		}
 
-		tup := ct.store_tuple(&c.store, eff_src)
+		is_tup := ct.store_kind(&c.store, eff_src) == .Tuple
 		for raw_el, idx in p.elements {
 			switch el in raw_el {
 			case ^ast.Elision:
 				continue
 			case ast.Binding_Pattern:
 				el_t := iter_elem
-				if tup != nil {
-					if te, _, ok := _tuple_elem_type_at_index(c, tup, idx); ok {
-						el_t = te
-					} else {
-						if report_errors {
-							emit_diag(c, file_id, ast.pattern_span(el), diag.DIAG_T_INVALID_INDEX, "tuple_destructure_oob", type_string(c, eff_src), "")
+				if is_tup {
+					if cur_tup := ct.store_tuple(&c.store, eff_src); cur_tup != nil {
+						if te, _, ok := _tuple_elem_type_at_index(c, cur_tup, idx); ok {
+							el_t = te
+						} else {
+							if report_errors {
+								emit_diag(c, file_id, ast.pattern_span(el), diag.DIAG_T_INVALID_INDEX, "tuple_destructure_oob", type_string(c, eff_src), "")
+							}
+							el_t = ct.TYPE_UNDEFINED
 						}
-						el_t = ct.TYPE_UNDEFINED
 					}
 				}
 				_bind_pattern_types(c, file_id, el, el_t, is_const, report_errors)
@@ -410,10 +412,82 @@ _bind_pattern_types :: proc(
 		}
 
 		if p.rest != nil {
-			rest_t := make_array_type(c, iter_elem, false)
+			rest_t := _build_tuple_or_array_rest_type(c, eff_src, iter_elem, len(p.elements))
 			_bind_pattern_types(c, file_id, p.rest.argument, rest_t, is_const, report_errors)
 		}
 	}
+}
+
+@(private = "file", require_results)
+_build_tuple_or_array_rest_type :: proc(
+	c: ^Checker,
+	eff_src: ct.Type_Id,
+	iter_elem: ct.Type_Id,
+	start_idx: int,
+) -> ct.Type_Id {
+	if ct.store_kind(&c.store, eff_src) != .Tuple {
+		return make_array_type(c, iter_elem, false)
+	}
+	tup := ct.store_tuple(&c.store, eff_src)
+	if tup == nil {
+		return make_array_type(c, iter_elem, false)
+	}
+	is_ro := tup.is_readonly
+	n := len(tup.elem_types)
+
+	// Check whether any `.Rest` or `.Variadic` element appears before `start_idx`.
+	for i in 0 ..< min(start_idx, n) {
+		ef := tup.elem_flags[i] if i < len(tup.elem_flags) else ct.Tuple_Elem_Flags{.Required}
+		if .Rest in ef {
+			if i == n - 1 {
+				return make_array_type(c, tup.elem_types[i], is_ro)
+			}
+			return make_array_type(c, iter_elem, is_ro)
+		}
+		if .Variadic in ef {
+			return make_array_type(c, iter_elem, is_ro)
+		}
+	}
+
+	if start_idx >= n {
+		return eval_tuple_type(c, nil, nil, nil, is_ro)
+	}
+
+	// Copy tail elements/flags/names out of `c.store.tuples` before `eval_tuple_type` mutates store.
+	tail_len := n - start_idx
+	elem_stack: [16]ct.Type_Id = ---
+	flag_stack: [16]ct.Tuple_Elem_Flags = ---
+	name_stack: [16]str.Atom = ---
+
+	tail_elems, elems_heap := _stack_or_heap_copy(tup.elem_types[start_idx:n], elem_stack[:], c.heap_alloc)
+	defer if elems_heap {
+		delete(tail_elems, c.heap_alloc)
+	}
+
+	tail_flags: []ct.Tuple_Elem_Flags
+	flags_heap := false
+	if start_idx < len(tup.elem_flags) {
+		end_f := min(n, len(tup.elem_flags))
+		tail_flags, flags_heap = _stack_or_heap_copy(tup.elem_flags[start_idx:end_f], flag_stack[:], c.heap_alloc)
+	}
+	defer if flags_heap {
+		delete(tail_flags, c.heap_alloc)
+	}
+
+	tail_names: []str.Atom
+	names_heap := false
+	if len(tup.elem_names) > start_idx {
+		end_nm := min(n, len(tup.elem_names))
+		tail_names, names_heap = _stack_or_heap_copy(tup.elem_names[start_idx:end_nm], name_stack[:], c.heap_alloc)
+	}
+	defer if names_heap {
+		delete(tail_names, c.heap_alloc)
+	}
+
+	if len(tail_elems) != tail_len {
+		return make_array_type(c, iter_elem, is_ro)
+	}
+	return eval_tuple_type(c, tail_elems, tail_flags, tail_names, is_ro)
 }
 
 @(private = "file", require_results)
@@ -585,15 +659,17 @@ _check_return_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.Return_
 		return
 	}
 	if expected != ct.TYPE_NONE {
+		check_t := unwrap_awaited_type(c, arg_t) if c.in_async else arg_t
 		if expected == ct.TYPE_VOID {
-			// In TS, `return undefined` is allowed in `void` functions; returning non-undefined/non-void is an error.
-			af := ct.store_flags(&c.store, arg_t)
-			if (af & ct.Type_Flags{.Void, .Undefined, .Any, .Never, .Error_Flag}) == {} {
-				emit_assign_error(c, file_id, ast.expr_span(s.argument), diag.DIAG_T_TYPE_NOT_ASSIGNABLE, arg_t, expected, "return_type_mismatch")
+			// In TS, `return undefined` (and in `async` functions `return Promise<void | undefined>`)
+			// is allowed in `void` functions; returning non-undefined/non-void is an error.
+			af := ct.store_flags(&c.store, check_t)
+			if (af & ct.Type_Flags{.Void, .Undefined, .Any, .Never, .Error_Flag}) == {} &&
+				!is_type_assignable_to(c, check_t, expected) {
+				emit_assign_error(c, file_id, ast.expr_span(s.argument), diag.DIAG_T_TYPE_NOT_ASSIGNABLE, check_t, expected, "return_type_mismatch")
 			}
 			return
 		}
-		check_t := unwrap_awaited_type(c, arg_t) if c.in_async else arg_t
 		_ = check_type_assignable_to(c, check_t, expected, file_id, ast.expr_span(s.argument))
 	}
 }
@@ -870,7 +946,7 @@ _resolve_implements_clause :: proc(
 		emit_diag(c, file_id, impl.span, diag.DIAG_T_CANNOT_FIND_NAME, "cannot_find_implements_target")
 		return ct.TYPE_ERROR
 	}
-	if resolved, r_ok := binder.resolve_alias(c.pb, sym_id); r_ok {
+	if resolved, r_ok := _resolve_alias(c, sym_id); r_ok {
 		sym_id = resolved
 	}
 	base_t := get_declared_type_of_symbol(c, sym_id)
@@ -1119,12 +1195,21 @@ _check_import_declaration :: proc(c: ^Checker, file_id: binder.File_Id, imp: ^as
 			if s == nil {
 				continue
 			}
-			if has_edge {
-				tf := binder.get_file(c.pb, target_file)
-				// Allow default import if target has `export =` under allowSyntheticDefaultImports/esModuleInterop.
-				if tf != nil && tf.export_assignment != binder.SYMBOL_ID_NONE &&
-					(c.opts.allow_synthetic_default_imports || c.opts.es_module_interop) {
-					continue
+			if c.opts.allow_synthetic_default_imports || c.opts.es_module_interop {
+				if has_edge {
+					tf := binder.get_file(c.pb, target_file)
+					// Allow default import if target has `export =` under allowSyntheticDefaultImports/esModuleInterop.
+					if tf != nil && tf.export_assignment != binder.SYMBOL_ID_NONE {
+						continue
+					}
+				} else if amb_mod != binder.SYMBOL_ID_NONE {
+					if eq_atom, ok := lookup_pb_atom(c, "export="); ok {
+						if mod := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, amb_mod)); mod != nil && mod.exports != binder.SYMBOL_TABLE_ID_NONE {
+							if _, found := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, eq_atom); found {
+								continue
+							}
+						}
+					}
 				}
 			}
 			_verify_module_has_export(c, file_id, s.span, target_file, has_edge, amb_mod, spec, "default")

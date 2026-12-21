@@ -195,7 +195,15 @@ _walk_tsconfig_dir :: proc(
 					if name == ".git" {
 						continue
 					}
-					if !cfg.has_exclude && tsconfig.is_default_excluded(name) {
+					child_rel, rel_ok := _join_dir_entry_buf(scratch.rel_buf[:], item.rel_dir, name)
+					if !rel_ok {
+						if len(item.rel_dir) == 0 {
+							child_rel, _ = arena.alloc_string(a, name)
+						} else {
+							child_rel, _ = arena.alloc_concat(a, item.rel_dir, "/", name)
+						}
+					}
+					if tsconfig.tsconfig_is_dir_excluded(cfg, child_rel) {
 						continue
 					}
 					owned_name, name_err := arena.alloc_string(a, name)

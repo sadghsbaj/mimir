@@ -418,7 +418,7 @@ check_program :: proc(
 	}
 
 	local_bag: diag.Diag_Bag
-	if err := diag.bag_init(&local_bag, {}, allocator); err != .None {
+	if err := diag.bag_init(&local_bag, diag.Bag_Options{unlimited = true}, allocator); err != .None {
 		return false
 	}
 	defer diag.bag_destroy(&local_bag)
@@ -479,7 +479,7 @@ check_memory_files :: proc(
 	res.checker = chk
 
 	local_bag: diag.Diag_Bag
-	if d_err := diag.bag_init(&local_bag, {}, allocator); d_err != .None {
+	if d_err := diag.bag_init(&local_bag, diag.Bag_Options{unlimited = true}, allocator); d_err != .None {
 		return res
 	}
 	defer diag.bag_destroy(&local_bag)

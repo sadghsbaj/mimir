@@ -1516,3 +1516,139 @@ test_solution_tsconfig_multi_project_discovery_and_load :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, total_roots, 3)
 }
+
+@(test)
+test_sveltekit_inherited_extends_and_config_dir_walk_discovery :: proc(t: ^testing.T) {
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-prog-sk-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer delete(tmp_dir, context.allocator)
+	defer _ = os.remove_all(tmp_dir)
+
+	sk_dir := fmt.tprintf("%s/.svelte-kit", tmp_dir)
+	src_dir := fmt.tprintf("%s/src", tmp_dir)
+	nm_dir := fmt.tprintf("%s/node_modules/some-pkg", tmp_dir)
+	testing.expect_value(t, os.make_directory_all(sk_dir), nil)
+	testing.expect_value(t, os.make_directory_all(src_dir), nil)
+	testing.expect_value(t, os.make_directory_all(nm_dir), nil)
+
+	root_tc := fmt.tprintf("%s/tsconfig.json", tmp_dir)
+	sk_tc := fmt.tprintf("%s/tsconfig.json", sk_dir)
+	testing.expect_value(t, os.write_entire_file(root_tc, `{ "extends": "./.svelte-kit/tsconfig.json" }`), nil)
+	testing.expect_value(t, os.write_entire_file(sk_tc, `{
+  "compilerOptions": { "strict": true },
+  "include": ["ambient.d.ts", "../src/**/*.ts", "../src/**/*.svelte"],
+  "exclude": ["../node_modules/**", "../src/service-worker.ts"]
+}`), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/ambient.d.ts", sk_dir), "declare const __SK__: boolean;\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/App.svelte", src_dir), "<script lang=\"ts\">export const n = 1;</script>\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/main.ts", src_dir), "export const x = 1;\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/service-worker.ts", src_dir), "export const sw = 1;\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/index.ts", nm_dir), "export const nm = 1;\n"), nil)
+
+	ts_arena: arena.Arena
+	testing.expect_value(t, arena.init(&ts_arena), nil)
+	defer arena.destroy(&ts_arena)
+
+	ts_res := tsconfig.load_tsconfig(&ts_arena, root_tc, nil)
+	testing.expect(t, !ts_res.has_errors)
+
+	extra_exts := [1]string{".svelte"}
+
+	hits_native, err_n := make([dynamic]string, 0, 8, context.allocator)
+	testing.expect_value(t, err_n, nil)
+	defer delete(hits_native)
+	_walk_tsconfig_dir(&ts_arena, &ts_res.config, tmp_dir, "", extra_exts[:], &hits_native, context.allocator)
+
+	hits_portable, err_p := make([dynamic]string, 0, 8, context.allocator)
+	testing.expect_value(t, err_p, nil)
+	defer delete(hits_portable)
+	_walk_tsconfig_dir_portable(&ts_arena, &ts_res.config, tmp_dir, "", extra_exts[:], &hits_portable, context.allocator)
+
+	// Must discover ambient.d.ts, App.svelte, main.ts (exact 3) and exclude node_modules + service-worker.ts!
+	testing.expect_value(t, len(hits_native), 3)
+	testing.expect_value(t, len(hits_portable), 3)
+	for h in hits_native {
+		testing.expect(t, !strings.contains(h, "node_modules"))
+		testing.expect(t, !strings.has_suffix(h, "service-worker.ts"))
+	}
+	for h in hits_portable {
+		testing.expect(t, !strings.contains(h, "node_modules"))
+		testing.expect(t, !strings.has_suffix(h, "service-worker.ts"))
+	}
+
+	// Also verify `${configDir}/src/**/*` + `${configDir}/dist` end-to-end via `program_load_from_tsconfig`.
+	cd_dir, cd_err := os.make_directory_temp("", "mimir-prog-cfgdir-*", context.allocator)
+	testing.expect_value(t, cd_err, nil)
+	defer delete(cd_dir, context.allocator)
+	defer _ = os.remove_all(cd_dir)
+
+	testing.expect_value(t, os.make_directory_all(fmt.tprintf("%s/src", cd_dir)), nil)
+	testing.expect_value(t, os.make_directory_all(fmt.tprintf("%s/dist", cd_dir)), nil)
+	cd_tc := fmt.tprintf("%s/tsconfig.json", cd_dir)
+	testing.expect_value(t, os.write_entire_file(cd_tc, `{
+  "include": ["${configDir}/src/**/*"],
+  "exclude": ["${configDir}/dist"]
+}`), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/src/app.ts", cd_dir), "export const ok = 1;\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/dist/app.ts", cd_dir), "export const ignored = 2;\n"), nil)
+
+	prog, ok := program_load_from_tsconfig(cd_tc, default_load_config(), context.allocator)
+	defer program_destroy(prog)
+	testing.expect(t, prog != nil && ok)
+	testing.expect_value(t, len(program_root_files(prog)), 1)
+}
+
+@(test)
+test_ts_import_type_discovery_and_missing_module :: proc(t: ^testing.T) {
+	// 1. Discovers module referenced ONLY via `import("./user").User` and wires module edge.
+	{
+		files := []Memory_File{
+			{
+				path    = "/proj/main.ts",
+				content = `
+					type U = import("./user").User;
+					type V = typeof import("./user").VERSION;
+					export const x: U | null = null;
+					export const v: V | null = null;
+				`,
+			},
+			{
+				path    = "/proj/user.ts",
+				content = `
+					export interface User { id: number; name: string; }
+					export const VERSION = "1.2.3";
+				`,
+			},
+		}
+		prog, ok := program_load_memory(files, []string{"/proj/main.ts"}, default_load_config(), context.allocator)
+		defer program_destroy(prog)
+		testing.expect(t, prog != nil && ok)
+		main_meta, has_main := program_file_by_path(prog, "/proj/main.ts")
+		user_meta, has_user := program_file_by_path(prog, "/proj/user.ts")
+		testing.expect(t, has_main && has_user)
+		edge_fid, has_edge := binder.program_binder_get_module_edge(&prog.pb, main_meta.file_id, "./user")
+		testing.expect(t, has_edge)
+		testing.expect_value(t, edge_fid, user_meta.file_id)
+	}
+
+	// 2. Missing `import("./missing").Foo` emits unresolved module diagnostic.
+	{
+		files := []Memory_File{
+			{
+				path    = "/proj/main.ts",
+				content = `type M = import("./missing").Foo; export const m: M | null = null;`,
+			},
+		}
+		prog, ok := program_load_memory(files, []string{"/proj/main.ts"}, default_load_config(), context.allocator)
+		defer program_destroy(prog)
+		testing.expect(t, prog != nil && !ok)
+		found_unres := false
+		for d in prog.diags.items {
+			if d.code == diag.DIAG_T_CANNOT_FIND_MODULE {
+				found_unres = true
+				break
+			}
+		}
+		testing.expect(t, found_unres, "missing import() type target must emit module-not-found diagnostic")
+	}
+}

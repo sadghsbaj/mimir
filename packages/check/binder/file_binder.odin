@@ -2826,7 +2826,11 @@ _bind_export_assignment :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_
 			sym_id = _new_symbol(b, exp_eq_atom, {.Export_Value}, b.container_sym, Node_Ref{file = b.file_id, node = decl.id})
 		}
 	}
-	b.export_assignment = sym_id
+	// Only record top-level file `export =` on `b.export_assignment` (NOT `export =` inside
+	// ambient `declare module "..." { export = foo; }` blocks, which live in the module's exports table).
+	if b.container_sym == SYMBOL_ID_NONE || b.container_sym == b.module_symbol {
+		b.export_assignment = sym_id
+	}
 	_set_node_symbol(b, decl.id, sym_id)
 }
 

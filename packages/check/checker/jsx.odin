@@ -353,7 +353,7 @@ _resolve_jsx_namespace :: proc(
 	if jsx_pb, ok := lookup_pb_atom(c, "JSX"); ok {
 		if gsym, found := binder.symbol_table_pool_get(&c.pb.tables, c.pb.globals, jsx_pb); found {
 			canon := binder.get_canonical_symbol(c.pb, gsym)
-			if resolved, r_ok := binder.resolve_alias(c.pb, canon); r_ok {
+			if resolved, r_ok := _resolve_alias(c, canon); r_ok {
 				return binder.get_canonical_symbol(c.pb, resolved)
 			}
 			return canon
@@ -383,7 +383,7 @@ _lookup_export_symbol :: proc(
 		return binder.SYMBOL_ID_NONE
 	}
 	container_sym := binder.get_canonical_symbol(c.pb, container_sym_in)
-	if resolved, ok := binder.resolve_alias(c.pb, container_sym); ok {
+	if resolved, ok := _resolve_alias(c, container_sym); ok {
 		container_sym = binder.get_canonical_symbol(c.pb, resolved)
 	}
 	cs := binder.get_symbol(c.pb, container_sym)
@@ -396,7 +396,7 @@ _lookup_export_symbol :: proc(
 	}
 	if mem_id, found := binder.symbol_table_pool_get(&c.pb.tables, cs.exports, pb_atom); found {
 		mem_canon := binder.get_canonical_symbol(c.pb, mem_id)
-		if r_mem, r_ok := binder.resolve_alias(c.pb, mem_canon); r_ok {
+		if r_mem, r_ok := _resolve_alias(c, mem_canon); r_ok {
 			mem_canon = binder.get_canonical_symbol(c.pb, r_mem)
 		}
 		if ms := binder.get_symbol(c.pb, mem_canon); ms != nil && (ms.flags & allowed_flags) != {} {
