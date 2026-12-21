@@ -949,8 +949,12 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 			return
 		}
 		_check_security_call(l, e)
-		_check_sync_fs_in_async(l, e)
-		_check_regex_in_loop(l, e.callee, e.arguments, e.span)
+		if l.in_async_fn {
+			_check_sync_fs_in_async(l, e)
+		}
+		if l.loop_depth > 0 {
+			_check_regex_in_loop(l, e.callee, e.arguments, e.span)
+		}
 		_check_static_regexp_ctor_rules(l, e.callee, e.arguments, e.span)
 		_visit_expr(l, e.callee, false)
 		if e.type_arguments != nil {
@@ -958,12 +962,13 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 		}
 		// Track `.reduce((acc, item) => ...)` accumulator name for `perf/no-accumulating-spread`.
 		acc_name, is_reduce := _detect_reduce_acc_name(e)
-		if is_reduce && (.Perf_No_Accumulating_Spread in l.enabled) && len(l.reduce_stack) < cap(l.reduce_stack) {
-			append(&l.reduce_stack, _Reduce_Frame{acc_name = acc_name, fn_depth = l.fn_depth})
+		if is_reduce && (.Perf_No_Accumulating_Spread in l.enabled) && l.reduce_len < len(l.reduce_stack) {
+			#no_bounds_check l.reduce_stack[l.reduce_len] = _Reduce_Frame{acc_name = acc_name, fn_depth = l.fn_depth}
+			l.reduce_len += 1
 			if arg0, ok0 := ast.argument_as_expr(e.arguments[0]); ok0 {
 				_visit_expr(l, arg0, false)
 			}
-			_ = pop(&l.reduce_stack)
+			l.reduce_len -= 1
 			for arg in e.arguments[1:] {
 				_visit_argument(l, arg)
 			}
@@ -978,7 +983,9 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 		}
 		_check_async_promise_executor(l, e)
 		_check_no_eval_new(l, e)
-		_check_regex_in_loop(l, e.callee, e.arguments, e.span)
+		if l.loop_depth > 0 {
+			_check_regex_in_loop(l, e.callee, e.arguments, e.span)
+		}
 		_check_static_regexp_ctor_rules(l, e.callee, e.arguments, e.span)
 		_visit_expr(l, e.callee, false)
 		if e.type_arguments != nil {
@@ -1031,7 +1038,9 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 		}
 		_check_no_self_assign(l, e)
 		_check_security_assignment(l, e)
-		_check_loop_accumulating_spread(l, e)
+		if l.loop_depth > 0 {
+			_check_loop_accumulating_spread(l, e)
+		}
 		_visit_assign_target(l, e.left)
 		_visit_expr(l, e.right, false)
 	case ^ast.Sequence_Expr:

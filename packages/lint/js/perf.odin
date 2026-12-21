@@ -71,14 +71,14 @@ _detect_reduce_acc_name :: proc "contextless" (call: ^ast.Call_Expr) -> (string,
 // Flag `...acc` inside an object or array literal within `.reduce((acc, x) => ({ ...acc, ... }))`.
 @(private = "package")
 _check_reduce_accumulating_spread :: proc(l: ^_Linter, spread: ^ast.Spread_Element) {
-	if !(.Perf_No_Accumulating_Spread in l.enabled) || spread == nil || len(l.reduce_stack) == 0 {
+	if l.reduce_len == 0 || !(.Perf_No_Accumulating_Spread in l.enabled) || spread == nil {
 		return
 	}
 	id, ok := ast.expr_without_parens(spread.argument).(^ast.Ident_Ref)
 	if !ok || id == nil {
 		return
 	}
-	for i := len(l.reduce_stack) - 1; i >= 0; i -= 1 {
+	for i := l.reduce_len - 1; i >= 0; i -= 1 {
 		if l.reduce_stack[i].acc_name == id.name {
 			_emit_diag(
 				l,

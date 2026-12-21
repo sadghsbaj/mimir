@@ -107,6 +107,9 @@ lint_program :: proc(
 	is_dts := source.descriptor_is_dts(prog.source_desc)
 	is_jsx := opts.is_jsx || source.descriptor_is_jsx(prog.source_desc)
 
+	ctrl_buf: [128]_Control_Frame = ---
+	reduce_buf: [16]_Reduce_Frame = ---
+
 	l := _Linter{
 		prog           = prog,
 		sem            = active_sem,
@@ -124,6 +127,8 @@ lint_program :: proc(
 		is_dts         = is_dts,
 		is_jsx         = is_jsx,
 		direct_push    = bag.owns_cloned_strings,
+		ctrl_stack     = &ctrl_buf,
+		reduce_stack   = &reduce_buf,
 		declared_globs   = make([dynamic]string, 0, 0, work_alloc),
 		cp_exec_ids      = make([dynamic]string, 0, 0, work_alloc),
 		cp_spawn_ids     = make([dynamic]string, 0, 0, work_alloc),
@@ -370,10 +375,14 @@ _Control_Kind :: enum u8 {
 
 @(private = "package")
 _Control_Frame :: struct {
-	label_name: string,
-	label_span: sp.Span,
-	kind:       _Control_Kind,
-	label_used: bool,
+	label_name:         string,
+	label_span:         sp.Span,
+	prev_loop_depth:    u16,
+	prev_finally_depth: u16,
+	prev_label_depth:   u16,
+	kind:               _Control_Kind,
+	label_used:         bool,
+	prev_in_async:      bool,
 }
 
 // Reduce accumulator frame tracked for `perf/no-accumulating-spread`.
@@ -409,10 +418,16 @@ _Linter :: struct {
 	fn_depth:       int,
 	in_expr_stmt:   bool,
 	in_stmt_list:   bool,
+	in_async_fn:    bool,
+	loop_depth:     u16,
+	finally_depth:  u16,
+	label_depth:    u16,
 
-	// Inline stacks (zero heap alloc for typical nesting depths).
-	ctrl_stack:     [dynamic; 128]_Control_Frame,
-	reduce_stack:   [dynamic; 16]_Reduce_Frame,
+	// Uninitialized stack-backed control/reduce stacks (zero 4.5 KiB memset, zero runtime append calls).
+	ctrl_stack:     ^[128]_Control_Frame,
+	ctrl_len:       int,
+	reduce_stack:   ^[16]_Reduce_Frame,
+	reduce_len:     int,
 
 	// Symbol exemption bitset indexed by Symbol_Id (for `no-unused-vars`).
 	exempt_symbols: []bool,
@@ -475,45 +490,74 @@ _static_string_expr :: proc "contextless" (e: ast.Expr) -> (string, bool) {
 
 // Return true iff currently inside a loop without crossing a function boundary.
 @(private = "package", require_results)
-_in_loop :: proc "contextless" (l: ^_Linter) -> bool {
-	for i := len(l.ctrl_stack) - 1; i >= 0; i -= 1 {
-		#partial switch l.ctrl_stack[i].kind {
-		case .Loop:
-			return true
-		case .Function_Sync, .Function_Async:
-			return false
-		}
-	}
-	return false
+_in_loop :: #force_inline proc "contextless" (l: ^_Linter) -> bool {
+	return l.loop_depth > 0
 }
 
 // Return true iff the innermost enclosing function is `async`.
 @(private = "package", require_results)
-_in_async_fn :: proc "contextless" (l: ^_Linter) -> bool {
-	for i := len(l.ctrl_stack) - 1; i >= 0; i -= 1 {
-		#partial switch l.ctrl_stack[i].kind {
-		case .Function_Async:
-			return true
-		case .Function_Sync:
-			return false
-		}
-	}
-	return false
+_in_async_fn :: #force_inline proc "contextless" (l: ^_Linter) -> bool {
+	return l.in_async_fn
 }
 
 @(private = "package")
-_push_ctrl :: #force_inline proc(l: ^_Linter, frame: _Control_Frame) -> bool {
-	if len(l.ctrl_stack) < cap(l.ctrl_stack) {
-		append(&l.ctrl_stack, frame)
-		return true
+_push_ctrl :: #force_inline proc "contextless" (l: ^_Linter, frame: _Control_Frame) -> bool {
+	if l.ctrl_len >= len(l.ctrl_stack) {
+		return false
 	}
-	return false
+	f := frame
+	switch f.kind {
+	case .Loop:
+		l.loop_depth += 1
+	case .Finally:
+		l.finally_depth += 1
+	case .Label:
+		l.label_depth += 1
+	case .Function_Sync:
+		f.prev_loop_depth = l.loop_depth
+		f.prev_finally_depth = l.finally_depth
+		f.prev_label_depth = l.label_depth
+		f.prev_in_async = l.in_async_fn
+		l.loop_depth = 0
+		l.finally_depth = 0
+		l.label_depth = 0
+		l.in_async_fn = false
+	case .Function_Async:
+		f.prev_loop_depth = l.loop_depth
+		f.prev_finally_depth = l.finally_depth
+		f.prev_label_depth = l.label_depth
+		f.prev_in_async = l.in_async_fn
+		l.loop_depth = 0
+		l.finally_depth = 0
+		l.label_depth = 0
+		l.in_async_fn = true
+	case .Switch:
+	}
+	#no_bounds_check l.ctrl_stack[l.ctrl_len] = f
+	l.ctrl_len += 1
+	return true
 }
 
 @(private = "package")
-_pop_ctrl :: #force_inline proc(l: ^_Linter, pushed: bool) {
-	if pushed && len(l.ctrl_stack) > 0 {
-		_ = pop(&l.ctrl_stack)
+_pop_ctrl :: #force_inline proc "contextless" (l: ^_Linter, pushed: bool) {
+	if !pushed || l.ctrl_len <= 0 {
+		return
+	}
+	l.ctrl_len -= 1
+	#no_bounds_check f := l.ctrl_stack[l.ctrl_len]
+	switch f.kind {
+	case .Loop:
+		l.loop_depth -= 1
+	case .Finally:
+		l.finally_depth -= 1
+	case .Label:
+		l.label_depth -= 1
+	case .Function_Sync, .Function_Async:
+		l.loop_depth = f.prev_loop_depth
+		l.finally_depth = f.prev_finally_depth
+		l.label_depth = f.prev_label_depth
+		l.in_async_fn = f.prev_in_async
+	case .Switch:
 	}
 }
 

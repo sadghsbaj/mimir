@@ -809,3 +809,13 @@ test_redteam_zero_fp_and_scanner_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, bag.items[0].expected, "receive")
 	}
 }
+
+@(test)
+test_bloom_filter_covers_all_typo_dict_entries :: proc(t: ^testing.T) {
+	for entry in TYPO_DICT {
+		testing.expect(t, _typo_bloom_may_contain(entry.wrong), "Bloom filter missed TYPO_DICT entry")
+		corr, ok := lookup_typo(entry.wrong)
+		testing.expect(t, ok, "lookup_typo failed for TYPO_DICT entry")
+		testing.expect_value(t, corr, entry.right)
+	}
+}

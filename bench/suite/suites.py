@@ -1,4 +1,4 @@
-"""Declarative registry of all 14 Mimir benchmark suites and their exact cases.
+"""Declarative registry of all 15 Mimir benchmark suites and their exact cases.
 
 Python 3 stdlib only. Shared by fixtures.py, runner.py, and test_runner.py.
 """
@@ -344,6 +344,32 @@ SUITES: tuple[SuiteSpec, ...] = (
             CaseSpec("fmt_html_500k", "html/spa_500k.html", ("biome", "markup_fmt"), rounds=10, pass_competitor_arg=True),
             CaseSpec("fmt_md_500k", "md/gfm_docs_500k.md", ("dprint-md",), rounds=10, pass_competitor_arg=True),
             CaseSpec("fmt_toml_400k", "toml/cargo_workspace_400k.toml", ("toml",), rounds=15, pass_competitor_arg=True),
+        ),
+    ),
+    SuiteSpec(
+        name="lint",
+        description="Multi-language linting vs Biome & oxlint (JS/TS/JSX/TSX), Biome (CSS), and typos (code-aware spellcheck)",
+        driver="rust",
+        mode="inproc",
+        trials=3,
+        warmup=0,
+        expected_diags=None,
+        verify_sink=False,
+        fairness_note=(
+            "JS/TS/JSX/TSX: Mimir runs all 38 built-in rules (lint_js.lint_source) + inline suppression check "
+            "(lint_core.apply_suppressions) with reusable scratch_arena; Biome runs recommended lint rules "
+            "(biome_js_analyze); oxlint runs default correctness rules (oxc_linter ConfigStoreBuilder::default()). "
+            "CSS: Mimir runs lint_web.lint_css_source + inline suppressions vs Biome recommended CSS lint rules "
+            "(biome_css_analyze). Typos: Mimir runs dialect-aware lint_typos.lint_typos vs Rust typos + typos-dict."
+        ),
+        cases=(
+            CaseSpec("lint_js_500k", "core/sample_500k.js", ("biome", "oxlint"), rounds=10, pass_competitor_arg=True),
+            CaseSpec("lint_ts_500k", "core/sample_500k.ts", ("biome", "oxlint"), rounds=10, pass_competitor_arg=True),
+            CaseSpec("lint_tsx_500k", "core/sample_500k.tsx", ("biome", "oxlint"), rounds=10, pass_competitor_arg=True),
+            CaseSpec("lint_jsx_500k", "core/sample_500k.jsx", ("biome", "oxlint"), rounds=10, pass_competitor_arg=True),
+            CaseSpec("lint_css_400k", "css/modern_400k.css", ("biome",), rounds=15, pass_competitor_arg=True),
+            CaseSpec("lint_typos_ts_500k", "core/sample_500k.ts", ("typos",), rounds=15, pass_competitor_arg=True),
+            CaseSpec("lint_typos_md_500k", "md/gfm_docs_500k.md", ("typos",), rounds=15, pass_competitor_arg=True),
         ),
     ),
 )

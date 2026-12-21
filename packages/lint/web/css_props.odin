@@ -12,13 +12,21 @@ package lint_web
 // Return true iff `name` is a known standard CSS property (ASCII case-insensitive).
 @(require_results)
 is_known_css_property :: proc "contextless" (name: string) -> bool {
-	return _binary_search_lower_table(KNOWN_CSS_PROPERTIES[:], name)
+	if len(name) == 0 {
+		return false
+	}
+	#no_bounds_check c0 := u32(ascii_lower(name[0])) - 'a'
+	if c0 >= 26 {
+		return false
+	}
+	#no_bounds_check r := _CSS_PROP_LETTER_INDEX[c0]
+	return _binary_search_lower_range(KNOWN_CSS_PROPERTIES[:], int(r.start), int(r.end), name)
 }
 
 // Return true iff `name` is a known standard CSS at-rule descriptor (ASCII case-insensitive).
 @(require_results)
 is_known_css_descriptor :: proc "contextless" (name: string) -> bool {
-	return _binary_search_lower_table(KNOWN_CSS_DESCRIPTORS[:], name)
+	return _binary_search_lower_range(KNOWN_CSS_DESCRIPTORS[:], 0, len(KNOWN_CSS_DESCRIPTORS), name)
 }
 
 // Return true iff `name` starts with a standard CSS vendor prefix (ASCII case-insensitive).
@@ -35,16 +43,54 @@ is_vendor_prefixed_css_name :: proc "contextless" (name: string) -> bool {
 		ascii_has_iprefix(name, "-khtml-")
 }
 
+@(private = "file")
+_Prop_Range :: struct {
+	start: u16,
+	end:   u16,
+}
+
+@(private = "file", rodata)
+_CSS_PROP_LETTER_INDEX := [26]_Prop_Range{
+	{0, 26}, {26, 123}, {123, 190}, {190, 195}, {195, 198}, {198, 258},
+	{258, 279}, {279, 287}, {287, 311}, {311, 315}, {315, 316}, {316, 331},
+	{331, 395}, {395, 400}, {400, 441}, {441, 479}, {479, 480}, {480, 499},
+	{499, 592}, {592, 653}, {653, 656}, {656, 675}, {675, 691}, {691, 692},
+	{692, 693}, {693, 695},
+}
+
 @(private = "file", require_results)
-_binary_search_lower_table :: proc "contextless" (table: []string, input: string) -> bool {
-	if len(input) == 0 {
+_binary_search_lower_range :: proc "contextless" (table: []string, lo_init, hi_init: int, input: string) -> bool {
+	if len(input) == 0 || lo_init >= hi_init {
 		return false
 	}
-	lo := 0
-	hi := len(table)
+	// Fast check: 99.9%+ of CSS properties are already lowercase ASCII -> use direct byte compare.
+	has_upper := false
+	for i in 0 ..< len(input) {
+		#no_bounds_check b := input[i]
+		if b >= 'A' && b <= 'Z' {
+			has_upper = true
+			break
+		}
+	}
+	lo := lo_init
+	hi := hi_init
+	if !has_upper {
+		for lo < hi {
+			mid := int(uint(lo + hi) >> 1)
+			#no_bounds_check if table[mid] < input {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < hi_init {
+			#no_bounds_check return table[lo] == input
+		}
+		return false
+	}
 	for lo < hi {
-		mid := lo + (hi - lo) / 2
-		cmp := _ascii_icmp_lower_key(input, table[mid])
+		mid := int(uint(lo + hi) >> 1)
+		#no_bounds_check cmp := _ascii_icmp_lower_key(input, table[mid])
 		if cmp == 0 {
 			return true
 		}
@@ -61,8 +107,8 @@ _binary_search_lower_table :: proc "contextless" (table: []string, input: string
 _ascii_icmp_lower_key :: proc "contextless" (input, lower_key: string) -> int {
 	n := min(len(input), len(lower_key))
 	for i in 0 ..< n {
-		a := ascii_lower(input[i])
-		b := lower_key[i]
+		#no_bounds_check a := ascii_lower(input[i])
+		#no_bounds_check b := lower_key[i]
 		if a != b {
 			return -1 if a < b else 1
 		}

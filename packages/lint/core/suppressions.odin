@@ -1,7 +1,8 @@
 #+vet explicit-allocators
 package lint_core
 
-import "core:strings"
+import "base:intrinsics"
+import "core:simd"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
@@ -65,7 +66,7 @@ apply_suppressions :: proc(
 	scratch_arena: ^arena.Arena = nil,
 	alloc := context.allocator,
 ) -> Suppression_Result {
-	if strings.index(src, "mimir-lint-disable") < 0 && strings.index(src, "mimir-lint-enable") < 0 {
+	if !_has_suppression_prefix(src) {
 		return {}
 	}
 
@@ -894,4 +895,74 @@ recount_bag :: proc "contextless" (b: ^diag.Diag_Bag) {
 	}
 	b.error_count = errs
 	b.warning_count = warns
+}
+
+@(private = "file", require_results)
+_simd_any_u8x16 :: #force_inline proc "contextless" (v: simd.u8x16) -> bool {
+	when ODIN_ARCH == .arm64 {
+		return simd.reduce_max(v) != 0
+	} else {
+		return transmute(u16)simd.extract_msbs(v) != 0
+	}
+}
+
+// Single-pass SIMD pre-filter: returns true iff `src` contains "mimir-lint-disable" or "mimir-lint-enable".
+// Checks the rare 2-byte pair (`src[i] == 'm' && src[i + 5] == '-'`) 16 bytes at a time, skipping
+// clean files with zero heap allocations and near memory-bandwidth speed.
+@(private = "file", require_results)
+_has_suppression_prefix :: proc "contextless" (src: string) -> bool {
+	MIN_LEN :: len("mimir-lint-enable") // 17 bytes
+	n := len(src)
+	if n < MIN_LEN {
+		return false
+	}
+
+	raw := raw_data(src)
+	limit := n - MIN_LEN + 1 // last valid start index
+	i := 0
+
+	v_m := simd.u8x16('m')
+	v_dash := simd.u8x16('-')
+
+	// SIMD loop: each iteration checks 16 start positions [i ..< i+16].
+	// Reads up to i + 15 + 5 = i + 20, which is strictly < n whenever i + 21 <= n.
+	for i + 21 <= n {
+		c0 := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+		c5 := intrinsics.unaligned_load((^simd.u8x16)(raw[i + 5:]))
+		both := simd.lanes_eq(c0, v_m) & simd.lanes_eq(c5, v_dash)
+		if _simd_any_u8x16(both) {
+			end_k := min(i + 16, limit)
+			for k := i; k < end_k; k += 1 {
+				#no_bounds_check if src[k] == 'm' && src[k + 5] == '-' {
+					if _match_mimir_lint_directive_at(src, k) {
+						return true
+					}
+				}
+			}
+		}
+		i += 16
+	}
+
+	// Scalar tail for remaining valid start positions.
+	for i < limit {
+		#no_bounds_check if src[i] == 'm' && src[i + 5] == '-' {
+			if _match_mimir_lint_directive_at(src, i) {
+				return true
+			}
+		}
+		i += 1
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_match_mimir_lint_directive_at :: #force_inline proc "contextless" (src: string, i: int) -> bool {
+	if i + 11 > len(src) {
+		return false
+	}
+	if src[i:i + 11] != "mimir-lint-" {
+		return false
+	}
+	rest := src[i + 11:]
+	return (len(rest) >= 7 && rest[:7] == "disable") || (len(rest) >= 6 && rest[:6] == "enable")
 }

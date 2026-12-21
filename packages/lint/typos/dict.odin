@@ -20,12 +20,15 @@ MAX_TYPO_LEN :: 16
 TYPO_DICT_COUNT :: 5638
 
 // Look up a lowercase ASCII word in the curated typo dictionary.
-// Rejects non-typos in O(1) via length and 26x26 2-byte prefix bucketing,
-// then binary searches the small matching bucket with zero heap allocation.
+// Rejects ~97.5% of non-typos in O(1) via an 8 KiB L1-resident Bloom filter, then uses
+// 26x26 2-byte prefix bucketing and single-comparison binary search with zero allocation.
 @(require_results)
 lookup_typo :: proc "contextless" (word_lower: string) -> (correction: string, found: bool) {
 	n := len(word_lower)
 	if n < MIN_TYPO_LEN || n > MAX_TYPO_LEN {
+		return "", false
+	}
+	if !_typo_bloom_may_contain(word_lower) {
 		return "", false
 	}
 	#no_bounds_check c0 := u32(word_lower[0]) - 'a'
@@ -41,14 +44,16 @@ lookup_typo :: proc "contextless" (word_lower: string) -> (correction: string, f
 	}
 	for lo < hi {
 		mid := int(uint(lo + hi) >> 1)
-		#no_bounds_check entry := TYPO_DICT[mid]
-		if entry.wrong == word_lower {
-			return entry.right, true
-		}
-		if entry.wrong < word_lower {
+		#no_bounds_check if TYPO_DICT[mid].wrong < word_lower {
 			lo = mid + 1
 		} else {
 			hi = mid
+		}
+	}
+	if lo < int(r.end) {
+		#no_bounds_check entry := TYPO_DICT[lo]
+		if entry.wrong == word_lower {
+			return entry.right, true
 		}
 	}
 	return "", false

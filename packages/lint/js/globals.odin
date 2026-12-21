@@ -312,10 +312,73 @@ SYNC_FS_METHODS := [?]string{
 	"writeFileSync",
 }
 
+@(private = "file")
+_Global_Range :: struct {
+	start: u16,
+	end:   u16,
+}
+
+@(private = "file", rodata)
+_BUILTIN_GLOBAL_INDEX := [128]_Global_Range{
+	'$' = {0, 7},
+	'A' = {7, 17},
+	'B' = {17, 26},
+	'C' = {26, 39},
+	'D' = {39, 53},
+	'E' = {53, 60},
+	'F' = {60, 70},
+	'H' = {70, 96},
+	'I' = {96, 107},
+	'J' = {107, 108},
+	'K' = {108, 109},
+	'L' = {109, 110},
+	'M' = {110, 118},
+	'N' = {118, 124},
+	'O' = {124, 126},
+	'P' = {126, 135},
+	'R' = {135, 147},
+	'S' = {147, 162},
+	'T' = {162, 170},
+	'U' = {170, 178},
+	'W' = {178, 188},
+	'X' = {188, 190},
+	'_' = {190, 192},
+	'a' = {192, 198},
+	'b' = {198, 201},
+	'c' = {201, 212},
+	'd' = {212, 218},
+	'e' = {218, 224},
+	'f' = {224, 226},
+	'g' = {226, 229},
+	'h' = {229, 230},
+	'i' = {230, 237},
+	'j' = {237, 238},
+	'l' = {238, 240},
+	'm' = {240, 242},
+	'n' = {242, 243},
+	'o' = {243, 247},
+	'p' = {247, 255},
+	'q' = {255, 256},
+	'r' = {256, 261},
+	's' = {261, 271},
+	't' = {271, 273},
+	'u' = {273, 275},
+	'v' = {275, 276},
+	'w' = {276, 277},
+}
+
 // Return true iff name is a standard ES2025 / Web / Node / Bun / Deno / Framework / Test global.
 @(require_results)
 is_builtin_global :: proc "contextless" (name: string) -> bool {
-	return _binary_search_sorted(BUILTIN_GLOBALS[:], name)
+	if len(name) == 0 {
+		return false
+	}
+	#no_bounds_check c0 := name[0]
+	if c0 >= 128 {
+		return false
+	}
+	#no_bounds_check r := _BUILTIN_GLOBAL_INDEX[c0]
+	return _binary_search_sorted_range(BUILTIN_GLOBALS[:], int(r.start), int(r.end), name)
 }
 
 // Return true iff name is a synchronous Node.js FS or crypto method flagged by `perf/no-sync-fs-in-async`.
@@ -324,7 +387,7 @@ is_sync_fs_method :: proc "contextless" (name: string) -> bool {
 	if len(name) < 6 || name[len(name) - 4:] != "Sync" {
 		return false
 	}
-	return _binary_search_sorted(SYNC_FS_METHODS[:], name)
+	return _binary_search_sorted_range(SYNC_FS_METHODS[:], 0, len(SYNC_FS_METHODS), name)
 }
 
 // Return true iff name is a restricted ECMAScript global name (`no-shadow-restricted-names`).
@@ -348,19 +411,22 @@ is_valid_typeof_str :: proc "contextless" (s: string) -> bool {
 }
 
 @(private = "file", require_results)
-_binary_search_sorted :: proc "contextless" (table: []string, target: string) -> bool {
-	lo := 0
-	hi := len(table)
+_binary_search_sorted_range :: proc "contextless" (table: []string, lo_init, hi_init: int, target: string) -> bool {
+	lo := lo_init
+	hi := hi_init
+	if lo >= hi {
+		return false
+	}
 	for lo < hi {
-		mid := lo + (hi - lo) / 2
-		cand := table[mid]
-		if cand < target {
+		mid := int(uint(lo + hi) >> 1)
+		#no_bounds_check if table[mid] < target {
 			lo = mid + 1
-		} else if cand > target {
-			hi = mid
 		} else {
-			return true
+			hi = mid
 		}
+	}
+	if lo < hi_init {
+		#no_bounds_check return table[lo] == target
 	}
 	return false
 }

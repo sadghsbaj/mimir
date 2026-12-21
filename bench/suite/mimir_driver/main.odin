@@ -32,6 +32,8 @@ main :: proc() {
 		res = run_suite_data(suite, case_name, fixture_path, rounds, alloc)
 	case "fmt":
 		res = run_suite_fmt(case_name, fixture_path, rounds, alloc)
+	case "lint":
+		res = run_suite_lint(case_name, fixture_path, rounds, alloc)
 	case:
 		fail("unknown suite %q", suite)
 	}

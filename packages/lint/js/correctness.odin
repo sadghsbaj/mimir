@@ -1106,7 +1106,8 @@ _check_no_dupe_keys :: proc(l: ^_Linter, obj: ^ast.Object_Expr) {
 		return
 	}
 
-	inline_seen: [dynamic; 16]_Seen_Key
+	inline_seen: [16]_Seen_Key = ---
+	inline_len := 0
 	overflow_seen: [dynamic]_Seen_Key
 	use_overflow := false
 
@@ -1146,7 +1147,7 @@ _check_no_dupe_keys :: proc(l: ^_Linter, obj: ^ast.Object_Expr) {
 			continue
 		}
 
-		seen_slice := overflow_seen[:] if use_overflow else inline_seen[:]
+		seen_slice := overflow_seen[:] if use_overflow else inline_seen[:inline_len]
 		is_dupe := false
 		for entry in seen_slice {
 			if entry.name != key_name {
@@ -1172,11 +1173,12 @@ _check_no_dupe_keys :: proc(l: ^_Linter, obj: ^ast.Object_Expr) {
 		} else {
 			entry := _Seen_Key{name = key_name, kind = prop_kind}
 			if !use_overflow {
-				if len(inline_seen) < cap(inline_seen) {
-					append(&inline_seen, entry)
+				if inline_len < len(inline_seen) {
+					#no_bounds_check inline_seen[inline_len] = entry
+					inline_len += 1
 				} else {
-					overflow_seen = make([dynamic]_Seen_Key, len(inline_seen), max(len(obj.properties), 32), l.work_alloc)
-					copy(overflow_seen[:], inline_seen[:])
+					overflow_seen = make([dynamic]_Seen_Key, inline_len, max(len(obj.properties), 32), l.work_alloc)
+					copy(overflow_seen[:], inline_seen[:inline_len])
 					_, _ = append(&overflow_seen, entry)
 					use_overflow = true
 				}
@@ -1366,10 +1368,10 @@ _comment_is_fallthrough :: proc "contextless" (text: string) -> bool {
 
 @(private = "package")
 _check_unsafe_finally_return_or_throw :: proc(l: ^_Linter, span: sp.Span, kind_str: string) {
-	if !(.No_Unsafe_Finally in l.enabled) {
+	if l.finally_depth == 0 || !(.No_Unsafe_Finally in l.enabled) {
 		return
 	}
-	for i := len(l.ctrl_stack) - 1; i >= 0; i -= 1 {
+	for i := l.ctrl_len - 1; i >= 0; i -= 1 {
 		#partial switch l.ctrl_stack[i].kind {
 		case .Function_Sync, .Function_Async:
 			return
@@ -1393,11 +1395,11 @@ _check_unsafe_finally_break_or_continue :: proc(
 	label: ^ast.Label_Ident,
 	is_break: bool,
 ) {
-	if !(.No_Unsafe_Finally in l.enabled) {
+	if l.finally_depth == 0 || !(.No_Unsafe_Finally in l.enabled) {
 		return
 	}
 	has_label := label != nil && len(label.name) > 0
-	for i := len(l.ctrl_stack) - 1; i >= 0; i -= 1 {
+	for i := l.ctrl_len - 1; i >= 0; i -= 1 {
 		frame := &l.ctrl_stack[i]
 		switch frame.kind {
 		case .Function_Sync, .Function_Async:

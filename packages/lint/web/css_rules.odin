@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package lint_web
 
+import "core:mem"
 import "core:strings"
 import "mimir:diag"
 import sp "mimir:span"
@@ -47,13 +48,12 @@ _lint_css_block_items :: proc(
 	check_dupes := lint_core.rule_enabled(ctx.rules, .Css_No_Duplicate_Declarations)
 	check_unknown := lint_core.rule_enabled(ctx.rules, .Css_No_Unknown_Property)
 
-	// Track direct declarations in this block using a small inline buffer with dynamic overflow.
+	// Track direct declarations in this block using a small inline buffer with cold overflow pointer.
 	seen_inline: [32]^css_ast.Declaration = ---
 	seen_inline_len := 0
-	seen_overflow: [dynamic]^css_ast.Declaration
-	seen_overflow_inited := false
-	defer if seen_overflow_inited {
-		delete(seen_overflow)
+	seen_overflow: ^[dynamic]^css_ast.Declaration = nil
+	defer if seen_overflow != nil && !ctx.use_scratch {
+		_free_seen_overflow(seen_overflow, ctx.tmp_alloc)
 	}
 
 	for item in items {
@@ -76,7 +76,6 @@ _lint_css_block_items :: proc(
 					seen_inline[:],
 					&seen_inline_len,
 					&seen_overflow,
-					&seen_overflow_inited,
 				)
 			}
 
@@ -338,10 +337,9 @@ _lint_css_decl_slice :: proc(
 
 	seen_inline: [32]^css_ast.Declaration = ---
 	seen_inline_len := 0
-	seen_overflow: [dynamic]^css_ast.Declaration
-	seen_overflow_inited := false
-	defer if seen_overflow_inited {
-		delete(seen_overflow)
+	seen_overflow: ^[dynamic]^css_ast.Declaration = nil
+	defer if seen_overflow != nil && !ctx.use_scratch {
+		_free_seen_overflow(seen_overflow, ctx.tmp_alloc)
 	}
 
 	for d in decls {
@@ -362,7 +360,6 @@ _lint_css_decl_slice :: proc(
 				seen_inline[:],
 				&seen_inline_len,
 				&seen_overflow,
-				&seen_overflow_inited,
 			)
 		}
 	}
@@ -478,6 +475,36 @@ _check_unknown_property :: proc(
 // Rule: css/no-duplicate-declarations (X14201) + Progressive-Enhancement Guards
 // =============================================================================
 
+@(private = "file", cold)
+_free_seen_overflow :: #force_no_inline proc(ov: ^[dynamic]^css_ast.Declaration, alloc: mem.Allocator) {
+	delete(ov^)
+	free(ov, alloc)
+}
+
+@(private = "file", cold)
+_push_seen_overflow :: #force_no_inline proc(
+	ctx: ^Web_Ctx,
+	seen_overflow: ^^[dynamic]^css_ast.Declaration,
+	cur: ^css_ast.Declaration,
+) {
+	if seen_overflow^ == nil {
+		ov, err := new([dynamic]^css_ast.Declaration, ctx.tmp_alloc)
+		if err != .None {
+			return
+		}
+		buf, berr := make([dynamic]^css_ast.Declaration, 0, 16, ctx.tmp_alloc)
+		if berr != .None {
+			if !ctx.use_scratch {
+				free(ov, ctx.tmp_alloc)
+			}
+			return
+		}
+		ov^ = buf
+		seen_overflow^ = ov
+	}
+	_, _ = append(seen_overflow^, cur)
+}
+
 @(private = "file")
 _check_dup_decl :: proc(
 	ctx: ^Web_Ctx,
@@ -485,45 +512,46 @@ _check_dup_decl :: proc(
 	rule_ctx: CSS_Rule_Context,
 	seen_inline: []^css_ast.Declaration,
 	seen_inline_len: ^int,
-	seen_overflow: ^[dynamic]^css_ast.Declaration,
-	seen_overflow_inited: ^bool,
+	seen_overflow: ^^[dynamic]^css_ast.Declaration,
 ) {
-	is_custom := (.Is_Custom_Property in cur.flags) || strings.has_prefix(cur.name, "--")
+	cur_name := cur.name
+	cur_len := len(cur_name)
+	is_custom := (.Is_Custom_Property in cur.flags) || (cur_len >= 2 && cur_name[0] == '-' && cur_name[1] == '-')
 
 	// Find the most recent prior declaration with the same property name.
 	prev: ^css_ast.Declaration = nil
-	for i := seen_inline_len^ - 1; i >= 0; i -= 1 {
-		cand := seen_inline[i]
-		if _decl_name_eq(cand.name, cur.name, is_custom) {
-			prev = cand
-			break
+	if cur_len > 0 {
+		#no_bounds_check c0_lo := ascii_lower(cur_name[0])
+		for i := seen_inline_len^ - 1; i >= 0; i -= 1 {
+			#no_bounds_check cand := seen_inline[i]
+			if len(cand.name) == cur_len {
+				#no_bounds_check if ascii_lower(cand.name[0]) == c0_lo && _decl_name_eq(cand.name, cur_name, is_custom) {
+					prev = cand
+					break
+				}
+			}
 		}
-	}
-	if seen_overflow_inited^ {
-		for i := len(seen_overflow^) - 1; i >= 0; i -= 1 {
-			cand := seen_overflow^[i]
-			if _decl_name_eq(cand.name, cur.name, is_custom) {
-				prev = cand
-				break
+		if seen_overflow^ != nil {
+			ov := seen_overflow^^
+			for i := len(ov) - 1; i >= 0; i -= 1 {
+				#no_bounds_check cand := ov[i]
+				if len(cand.name) == cur_len {
+					#no_bounds_check if ascii_lower(cand.name[0]) == c0_lo && _decl_name_eq(cand.name, cur_name, is_custom) {
+						prev = cand
+						break
+					}
+				}
 			}
 		}
 	}
 
 	// Record cur for subsequent declarations in this block.
-	if seen_inline_len^ < len(seen_inline) {
-		seen_inline[seen_inline_len^] = cur
-		seen_inline_len^ += 1
+	n_inline := seen_inline_len^
+	if n_inline < len(seen_inline) {
+		#no_bounds_check seen_inline[n_inline] = cur
+		seen_inline_len^ = n_inline + 1
 	} else {
-		if !seen_overflow_inited^ {
-			buf, err := make([dynamic]^css_ast.Declaration, 0, 16, ctx.tmp_alloc)
-			if err == .None {
-				seen_overflow^ = buf
-				seen_overflow_inited^ = true
-			}
-		}
-		if seen_overflow_inited^ {
-			_, _ = append(seen_overflow, cur)
-		}
+		_push_seen_overflow(ctx, seen_overflow, cur)
 	}
 
 	if prev == nil {

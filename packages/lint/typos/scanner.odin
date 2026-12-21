@@ -1,6 +1,9 @@
 #+vet explicit-allocators
 package lint_typos
 
+import "base:intrinsics"
+import "core:simd"
+
 // Maximum line length scanned; longer lines are treated as minified/generated code and skipped.
 MAX_TYPOS_LINE_LEN :: 500
 
@@ -85,6 +88,15 @@ _scan_dialect :: proc(s: ^_Scanner, dialect: Source_Dialect) {
 	}
 }
 
+@(private = "file")
+_typos_simd_any :: #force_inline proc "contextless" (v: simd.u8x16) -> bool {
+	when ODIN_ARCH == .arm64 {
+		return simd.reduce_max(v) != 0
+	} else {
+		return transmute(u16)simd.extract_msbs(v) != 0
+	}
+}
+
 // --- Cached O(1) minified-line detector (> 500 bytes) ---
 
 @(private = "file")
@@ -161,6 +173,7 @@ _check_identifier_run :: proc(s: ^_Scanner, id_start, id_end: int, fix_mode: _Fi
 		}
 
 		w_start := i
+		is_all_lower := false
 		if (f & _CF_UPPER) != 0 {
 			// Uppercase start: either TitleCase (`Lenght`), ALL_UPPER (`LENGHT`),
 			// or Acronym + TitleCase (`XMLHttp`, `HTMLDocuemnt`).
@@ -196,7 +209,8 @@ _check_identifier_run :: proc(s: ^_Scanner, id_start, id_end: int, fix_mode: _Fi
 				}
 			}
 		} else {
-			// Lowercase start: consume all contiguous lowercase letters.
+			// Lowercase start: consume all contiguous lowercase letters (zero-copy lookup).
+			is_all_lower = true
 			i += 1
 			for i < id_end {
 				#no_bounds_check fi := _CHAR_FLAGS[src[i]]
@@ -212,11 +226,16 @@ _check_identifier_run :: proc(s: ^_Scanner, id_start, id_end: int, fix_mode: _Fi
 			continue
 		}
 
-		// Fast ASCII lowercase fold (every byte in [w_start, i) is guaranteed A-Z or a-z).
-		for k in 0 ..< w_len {
-			#no_bounds_check lower_buf[k] = src[w_start + k] | 0x20
+		word_lower: string
+		if is_all_lower {
+			word_lower = src[w_start:i]
+		} else {
+			// Fast ASCII lowercase fold (every byte in [w_start, i) is guaranteed A-Z or a-z).
+			for k in 0 ..< w_len {
+				#no_bounds_check lower_buf[k] = src[w_start + k] | 0x20
+			}
+			word_lower = string(lower_buf[:w_len])
 		}
-		word_lower := string(lower_buf[:w_len])
 		if correction, found := lookup_typo(word_lower); found {
 			_emit_typo(s, w_start, i, id_start, id_end, correction, fix_mode)
 			if s.stopped {
@@ -241,16 +260,24 @@ _scan_text_range :: proc(
 	}
 	src := s.src
 	i := start
+	lower_buf: [32]u8 = ---
+
+	// Ensure initial line bounds are populated once before entering the byte loop.
+	if _is_line_too_long(s, i) {
+		i = min(end, s.line_end)
+	}
 
 	for i < end {
+		if i >= s.line_end {
+			if _is_line_too_long(s, i) {
+				i = min(end, s.line_end)
+				continue
+			}
+		}
 		#no_bounds_check b := src[i]
 
 		if b == '\n' {
 			i += 1
-			continue
-		}
-		if _is_line_too_long(s, i) {
-			i = min(end, s.line_end)
 			continue
 		}
 
@@ -296,6 +323,64 @@ _scan_text_range :: proc(
 		if (f & (_CF_ALPHA | _CF_DIGIT | _CF_IDENT)) == 0 {
 			i += 1
 			continue
+		}
+
+		// Fast single-pass path for plain prose words (`[a-z]+` or TitleCase `[A-Z][a-z]+`)
+		// terminated by whitespace or URL-stop punctuation (cannot be URL, email, UUID, or hash).
+		if (f & _CF_ALPHA) != 0 {
+			j := i + 1
+			for j < end {
+				#no_bounds_check fj := _CHAR_FLAGS[src[j]]
+				if (fj & _CF_LOWER) == 0 {
+					break
+				}
+				j += 1
+			}
+			w_len := j - i
+			if w_len < 16 {
+				clean_end := j == end
+				if !clean_end {
+					#no_bounds_check next_b := src[j]
+					if next_b < 0x80 {
+						#no_bounds_check next_f := _CHAR_FLAGS[next_b]
+						if (next_f & _CF_URL_STOP) != 0 {
+							clean_end = true
+						} else if (next_b == '.' || next_b == ':' || next_b == '!' || next_b == '?') {
+							// Punctuation followed by EOF or whitespace/URL-stop (e.g. "word." or "Note:")
+							if j + 1 == end {
+								clean_end = true
+							} else {
+								#no_bounds_check after_b := src[j + 1]
+								if after_b < 0x80 && (_CHAR_FLAGS[after_b] & _CF_URL_STOP) != 0 {
+									clean_end = true
+								}
+							}
+						}
+					}
+				}
+				if clean_end {
+					if w_len >= MIN_TYPO_LEN {
+						word_lower: string
+						if (f & _CF_LOWER) != 0 {
+							word_lower = src[i:j]
+						} else {
+							#no_bounds_check lower_buf[0] = b | 0x20
+							for k in 1 ..< w_len {
+								#no_bounds_check lower_buf[k] = src[i + k]
+							}
+							word_lower = string(lower_buf[:w_len])
+						}
+						if correction, found := lookup_typo(word_lower); found {
+							_emit_typo(s, i, j, i, j, correction, fix_mode)
+							if s.stopped {
+								return
+							}
+						}
+					}
+					i = j
+					continue
+				}
+			}
 		}
 
 		// Known URL schemes (http://, https://, ftp://, mailto:, file://, ws://, wss://, data:, www.)
@@ -783,6 +868,12 @@ _scan_js_ts :: proc(s: ^_Scanner, start, end: int, is_jsx: bool) {
 		// Whitespace preserves import specifier state and regex_allowed.
 		if (_CHAR_FLAGS[b] & _CF_SPACE) != 0 {
 			i += 1
+			for i < end {
+				#no_bounds_check if (_CHAR_FLAGS[src[i]] & _CF_SPACE) == 0 {
+					break
+				}
+				i += 1
+			}
 			continue
 		}
 
@@ -966,10 +1057,15 @@ _scan_js_ts :: proc(s: ^_Scanner, start, end: int, is_jsx: bool) {
 
 			id_start := i
 			touched_non_ascii := false
+			all_lower := (_CHAR_FLAGS[b] & _CF_LOWER) != 0
 			i += 1
 			for i < end {
 				#no_bounds_check c := src[i]
-				if (_CHAR_FLAGS[c] & _CF_IDENT) != 0 {
+				#no_bounds_check cf := _CHAR_FLAGS[c]
+				if (cf & _CF_LOWER) != 0 {
+					i += 1
+				} else if (cf & _CF_IDENT) != 0 {
+					all_lower = false
 					i += 1
 				} else if c >= 0x80 && !_is_utf8_punct(src, i, end) {
 					touched_non_ascii = true
@@ -981,27 +1077,38 @@ _scan_js_ts :: proc(s: ^_Scanner, start, end: int, is_jsx: bool) {
 
 			if !touched_non_ascii {
 				ident := src[id_start:i]
-				switch ident {
-				case "import":
-					imp_state = .Import
-					regex_allowed = false
-				case "from":
-					imp_state = .From
-					regex_allowed = false
-				case "require":
-					imp_state = .Require
-					regex_allowed = false
-				case "resolve":
-					if imp_state == .Require_Dot {
-						imp_state = .Require_Resolve
-					} else {
+				if all_lower {
+					switch ident {
+					case "import":
+						imp_state = .Import
+						regex_allowed = false
+					case "from":
+						imp_state = .From
+						regex_allowed = false
+					case "require":
+						imp_state = .Require
+						regex_allowed = false
+					case "resolve":
+						if imp_state == .Require_Dot {
+							imp_state = .Require_Resolve
+						} else {
+							imp_state = .None
+						}
+						regex_allowed = false
+					case "return", "throw", "case", "in", "of", "typeof", "void", "delete", "new", "yield", "await", "else", "do":
 						imp_state = .None
+						regex_allowed = true
+					case:
+						imp_state = .None
+						regex_allowed = false
+						id_len := i - id_start
+						if id_len >= MIN_TYPO_LEN && id_len <= MAX_TYPO_LEN && !_is_line_too_long(s, id_start) {
+							if correction, found := lookup_typo(ident); found {
+								_emit_typo(s, id_start, i, id_start, i, correction, .Suggestion)
+							}
+						}
 					}
-					regex_allowed = false
-				case "return", "throw", "case", "in", "of", "typeof", "void", "delete", "new", "yield", "await", "else", "do":
-					imp_state = .None
-					regex_allowed = true
-				case:
+				} else {
 					imp_state = .None
 					regex_allowed = false
 					if !_is_hash_or_base64(ident) {
@@ -1746,6 +1853,33 @@ _scan_markdown :: proc(s: ^_Scanner) {
 			}
 
 			at_line_start = false
+		}
+
+		// SIMD fast-skip over plain prose bytes in Markdown until a special delimiter
+		// (`\n`, `\`, `` ` ``, `]`, `<`) is reached.
+		if i + 16 <= n {
+			raw := raw_data(src)
+			v_lf := simd.u8x16('\n')
+			v_bs := simd.u8x16('\\')
+			v_bt := simd.u8x16('`')
+			v_rb := simd.u8x16(']')
+			v_lt := simd.u8x16('<')
+			for i + 16 <= n {
+				chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+				hits :=
+					simd.lanes_eq(chunk, v_lf) |
+					simd.lanes_eq(chunk, v_bs) |
+					simd.lanes_eq(chunk, v_bt) |
+					simd.lanes_eq(chunk, v_rb) |
+					simd.lanes_eq(chunk, v_lt)
+				if _typos_simd_any(hits) {
+					break
+				}
+				i += 16
+			}
+			if i >= n {
+				break
+			}
 		}
 
 		#no_bounds_check b := src[i]

@@ -583,6 +583,7 @@ class DriverManager:
                 f"-collection:mimir_css={self.repo_root / 'packages' / 'css'}",
                 f"-collection:mimir_check={self.repo_root / 'packages' / 'check'}",
                 f"-collection:mimir_fmt={self.repo_root / 'packages' / 'fmt'}",
+                f"-collection:mimir_lint={self.repo_root / 'packages' / 'lint'}",
                 "-o:speed",
                 f"-out:{out_bin}",
             ]
@@ -632,6 +633,9 @@ class DriverManager:
             _log(f"[build] rust-competitor-driver (--release) -> {out_bin}")
             env = self._build_env()
             env["CARGO_TARGET_DIR"] = str(target_dir)
+            ram_gib = detect_ram_gib()
+            if ram_gib > 0.0 and ram_gib <= 12.0 and "CARGO_BUILD_JOBS" not in env:
+                env["CARGO_BUILD_JOBS"] = "1"
             res = subprocess.run(
                 [cargo, "build", "--release", "--manifest-path", str(manifest)],
                 cwd=str(self.repo_root),
@@ -700,6 +704,9 @@ class DriverManager:
             _log(f"[build] astro-rs-driver (--release) -> {out_bin}")
             env = self._build_env()
             env["CARGO_TARGET_DIR"] = str(target_dir)
+            ram_gib = detect_ram_gib()
+            if ram_gib > 0.0 and ram_gib <= 12.0 and "CARGO_BUILD_JOBS" not in env:
+                env["CARGO_BUILD_JOBS"] = "1"
             res = subprocess.run(
                 [cargo, "build", "--release", "--manifest-path", str(work_manifest)],
                 cwd=str(self.repo_root),

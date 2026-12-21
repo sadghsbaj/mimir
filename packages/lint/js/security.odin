@@ -240,16 +240,23 @@ _check_no_redos :: proc(
 	if !(.Security_No_Redos in l.enabled) || len(pattern) < 3 {
 		return
 	}
-	// Fast skip: no quantifiers possible without `*`, `+`, or `{`.
+	// Fast skip: ReDoS requires an unbounded quantifier (`*`, `+`, `{`) wrapping a group (`(`)
+	// with either an inner quantifier or overlapping alternation. Patterns without both cannot
+	// trigger `_disjunction_has_redos`, avoiding regex AST parsing on simple character-class regexes.
 	has_quant := false
+	has_group := false
 	for i in 0 ..< len(pattern) {
-		b := pattern[i]
+		#no_bounds_check b := pattern[i]
 		if b == '+' || b == '*' || b == '{' {
 			has_quant = true
+		} else if b == '(' {
+			has_group = true
+		}
+		if has_quant && has_group {
 			break
 		}
 	}
-	if !has_quant {
+	if !has_quant || !has_group {
 		return
 	}
 
@@ -1036,14 +1043,15 @@ _check_string_provider_secret :: proc(l: ^_Linter, value: string, span: sp.Span)
 // Check secret-named JS variable / assignment / object property / class field against Tier 2 rules.
 @(private = "package")
 _check_named_secret_assignment :: proc(l: ^_Linter, key_name: string, val_expr: ast.Expr) {
-	if !(.Security_No_Hardcoded_Secret in l.enabled) || val_expr == nil || len(key_name) == 0 {
+	if !(.Security_No_Hardcoded_Secret in l.enabled) || val_expr == nil || len(key_name) < 6 {
+		return
+	}
+	// Fast exit: 95%+ of variable/property initializers are not string literals >= 16 bytes.
+	val_str, ok := _static_string_expr(val_expr)
+	if !ok || len(val_str) < 16 {
 		return
 	}
 	if !_is_secret_key_name(key_name) {
-		return
-	}
-	val_str, ok := _static_string_expr(val_expr)
-	if !ok {
 		return
 	}
 	// Avoid double-reporting if Tier 1 provider prefix already matches this literal (visited in AST).
@@ -1062,10 +1070,48 @@ _check_named_secret_assignment :: proc(l: ^_Linter, key_name: string, val_expr: 
 	}
 }
 
+// Fast 1-byte trigger table for Tier 1 provider secret prefixes:
+// sk_live_, rk_live_, ghp_/gho_/ghu_/ghs_/github_pat_, AKIA/ASIA/AIza, xox[baprs]-, SG., -----BEGIN
+@(private = "file", rodata)
+_SECRET_T1_START := [256]u8{
+	's' = 1,
+	'r' = 1,
+	'g' = 1,
+	'A' = 1,
+	'x' = 1,
+	'S' = 1,
+	'-' = 1,
+}
+
 @(private = "file", require_results)
 _find_provider_secret_in_str :: proc "contextless" (s: string) -> (idx: int, label: string, ok: bool) {
 	n := len(s)
-	for i := 0; i < n; i += 1 {
+	if n < 12 {
+		return 0, "", false
+	}
+	// Any valid Tier 1 secret is at least 15 bytes long (`xoxb-...`), keep margin `n - 11` safe.
+	limit := n - 11
+	for i := 0; i < limit; i += 1 {
+		#no_bounds_check b := s[i]
+		#no_bounds_check if _SECRET_T1_START[b] == 0 {
+			continue
+		}
+		// Quick 2nd-byte filter rejects ~99.5% of trigger-byte hits before calling full matcher.
+		#no_bounds_check b1 := s[i + 1]
+		switch b {
+		case 's', 'r':
+			if b1 != 'k' { continue }
+		case 'g':
+			if b1 != 'h' && b1 != 'i' { continue }
+		case 'A':
+			if b1 != 'K' && b1 != 'S' && b1 != 'I' { continue }
+		case 'x':
+			if b1 != 'o' { continue }
+		case 'S':
+			if b1 != 'G' { continue }
+		case '-':
+			if b1 != '-' { continue }
+		}
 		if _, lbl, matched := _match_provider_secret_at(s, i); matched {
 			return i, lbl, true
 		}

@@ -333,10 +333,10 @@ _check_no_explicit_any :: proc(l: ^_Linter, any_node: ^ast.Ts_Any_Keyword) {
 
 @(private = "package")
 _mark_label_used :: proc "contextless" (l: ^_Linter, label: ^ast.Label_Ident) {
-	if label == nil || len(label.name) == 0 {
+	if l.label_depth == 0 || label == nil || len(label.name) == 0 {
 		return
 	}
-	for i := len(l.ctrl_stack) - 1; i >= 0; i -= 1 {
+	for i := l.ctrl_len - 1; i >= 0; i -= 1 {
 		frame := &l.ctrl_stack[i]
 		#partial switch frame.kind {
 		case .Function_Sync, .Function_Async:
@@ -352,10 +352,11 @@ _mark_label_used :: proc "contextless" (l: ^_Linter, label: ^ast.Label_Ident) {
 
 @(private = "package")
 _leave_label_check_unused :: proc(l: ^_Linter, pushed: bool) {
-	if !pushed || len(l.ctrl_stack) == 0 {
+	if !pushed || l.ctrl_len == 0 {
 		return
 	}
-	frame := pop(&l.ctrl_stack)
+	frame := l.ctrl_stack[l.ctrl_len - 1]
+	_pop_ctrl(l, true)
 	if !(.No_Unused_Labels in l.enabled) || frame.label_used {
 		return
 	}
@@ -485,7 +486,8 @@ _check_duplicate_imports_in_stmts :: proc(l: ^_Linter, stmts: []ast.Stmt) {
 		return
 	}
 
-	inline_seen: [dynamic; 16]_Seen_Import
+	inline_seen: [16]_Seen_Import = ---
+	inline_len := 0
 	overflow_seen: [dynamic]_Seen_Import
 	use_overflow := false
 
@@ -501,7 +503,7 @@ _check_duplicate_imports_in_stmts :: proc(l: ^_Linter, stmts: []ast.Stmt) {
 		is_type := imp.import_kind == .Type
 		has_def, has_ns, has_named, is_side := _classify_import_shape(imp)
 
-		seen_slice := overflow_seen[:] if use_overflow else inline_seen[:]
+		seen_slice := overflow_seen[:] if use_overflow else inline_seen[:inline_len]
 		found_idx := -1
 		for entry, idx in seen_slice {
 			if entry.specifier == mod_spec {
@@ -563,11 +565,12 @@ _check_duplicate_imports_in_stmts :: proc(l: ^_Linter, stmts: []ast.Stmt) {
 				seen_type_default = is_type && has_def,
 			}
 			if !use_overflow {
-				if len(inline_seen) < cap(inline_seen) {
-					append(&inline_seen, new_entry)
+				if inline_len < len(inline_seen) {
+					#no_bounds_check inline_seen[inline_len] = new_entry
+					inline_len += 1
 				} else {
-					overflow_seen = make([dynamic]_Seen_Import, len(inline_seen), 32, l.work_alloc)
-					copy(overflow_seen[:], inline_seen[:])
+					overflow_seen = make([dynamic]_Seen_Import, inline_len, 32, l.work_alloc)
+					copy(overflow_seen[:], inline_seen[:inline_len])
 					_, _ = append(&overflow_seen, new_entry)
 					use_overflow = true
 				}
