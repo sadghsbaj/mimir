@@ -34,6 +34,7 @@ Command_Id :: enum u8 {
 	Lint,
 	Verify,
 	Map,
+	Refactor,
 	Config,
 	Validate,
 	Init,
@@ -54,7 +55,7 @@ Command_Meta :: struct {
 
 // Single source of truth for registered CLI commands (read-only, zero mutable globals).
 @(rodata)
-REGISTERED_COMMANDS := [12]Command_Meta{
+REGISTERED_COMMANDS := [13]Command_Meta{
 	{
 		id      = .Check,
 		name    = "check",
@@ -146,6 +147,22 @@ REGISTERED_COMMANDS := [12]Command_Meta{
 			"  --json           Output strict RFC 8259 JSONL\n" +
 			"  --no-sync        Require existing index; exit 1 if missing\n" +
 			"  -h, --help       Show help\n",
+	},
+	{
+		id      = .Refactor,
+		name    = "refactor",
+		summary = "AST-exact, syntax-verified atomic multi-file refactorings",
+		usage   = "mimir refactor <move> [args] [flags]",
+		details = "subcommands:\n" +
+			"  move <src> <dst> [--dry-run] [--no-verify] [--config <path>] [--threads <N>] [--json]\n" +
+			"                      Move file and rewrite outgoing & incoming imports atomically\n" +
+			"flags:\n" +
+			"  --dry-run           Preview changes and unified diffs without writing to disk\n" +
+			"  --no-verify         Skip in-memory pre-write re-parse verification\n" +
+			"  --config <path>     Explicit path to mimir.toml\n" +
+			"  --threads <N>       Worker threads (0..256; 0 = auto)\n" +
+			"  --json              Output strict RFC 8259 JSONL\n" +
+			"  -h, --help          Show help\n",
 	},
 	{
 		id      = .Config,
@@ -347,6 +364,8 @@ _dispatch_command :: proc(
 		return _cmd_verify(args, io_ctx, allocator)
 	case .Map:
 		return _cmd_map(args, io_ctx, allocator)
+	case .Refactor:
+		return _cmd_refactor(args, io_ctx, allocator)
 	case .Config:
 		return _cmd_config(args, io_ctx, allocator)
 	case .Validate:

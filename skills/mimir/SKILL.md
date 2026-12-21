@@ -5,12 +5,13 @@ description: >-
   Mimir's TypeScript/JavaScript/JSX/TSX/Svelte/Astro typechecker, Mimir's
   19-dialect code formatter, Mimir's strict-by-default linter (97 built-in rules,
   type-aware `ts/*`, Knip `unused/*`, `arch/*` cycles/boundaries, `typos`), native Odin lint plugins
-  (`.mimir/plugins/*.odin`), and Mimir's auto-synced SQLite codebase map
-  (`mimir map`). Use whenever initializing, configuring, validating, checking,
-  formatting, linting, querying codebase symbols/refs/callers/impact/SQL, or
+  (`.mimir/plugins/*.odin`), Mimir's auto-synced SQLite codebase map
+  (`mimir map`), and Mimir's AST-exact atomic refactoring (`mimir refactor`).
+  Use whenever initializing, configuring, validating, checking, formatting,
+  linting, refactoring, querying codebase symbols/refs/callers/impact/SQL, or
   writing plugins for `mimir`, `mimir.toml`, `mimir check`, `mimir fmt`,
-  `mimir lint`, `mimir verify`, `mimir map`, `mimir config`, `mimir validate`, `mimir init`, `mimir schema`, or
-  `mimir skill`.
+  `mimir lint`, `mimir verify`, `mimir map`, `mimir refactor`, `mimir config`,
+  `mimir validate`, `mimir init`, `mimir schema`, or `mimir skill`.
 ---
 
 # Mimir CLI & Configuration Runbook
@@ -24,7 +25,7 @@ description: >-
   - Default `stdout`: ultra-compact single-line diagnostics, symbol/graph listings, or `ok: ...` summary.
   - Optional `--json`: strict RFC 8259 minified JSONL on `stdout` (`mimir check --json`, `mimir lint --json`, and clean `mimir fmt --check --json` emit empty `stdout` on 0 diagnostics; `mimir validate --json` emits `{"ok":true,"config":"..."}` on valid config).
   - CLI usage errors, missing config/section, plugin setup errors, ambiguous `map` target disambiguation lists, and I/O errors always write to `stderr`.
-- **Implemented scope only:** Only `check`, `fmt`, `lint`, `verify`, `map`, `config`, `validate`, `init`, `schema`, `skill`, `version`, and `help` exist. Do not invent or assume unimplemented commands or config sections (`build`, `test`).
+- **Implemented scope only:** Only `check`, `fmt`, `lint`, `verify`, `map`, `refactor`, `config`, `validate`, `init`, `schema`, `skill`, `version`, and `help` exist. Do not invent or assume unimplemented commands or config sections (`build`, `test`).
 
 ## 2. Commands & Exit Codes
 
@@ -40,6 +41,7 @@ description: >-
 | `mimir lint [paths...] [--fix\|--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--no-arch] [--list-rules] [--config <path>] [--threads <N>] [--json]` | Strict-by-default multi-language linter (97 built-in rules, type-aware `ts/*`, Knip `unused/*`, `arch/*`, `typos`, native Odin plugins). |
 | `mimir verify [paths...] [--fix\|--fix-unsafe] [--changed] [--base <ref>] [--no-fmt] [--no-check] [--no-lint] [--config <path>] [--threads <N>] [--json]` | Unified `fmt` + `check` + `lint` pipeline with deduplicated diagnostics, ordered `--fix` (`lint --fix` -> `fmt --write` -> re-verify), and `--changed` git + `mimir map` blast-radius scoping (auto-escalates on config/manifest changes). |
 | `mimir map [path\|outline\|show\|find\|refs\|callers\|impact\|sql\|status\|rebuild] [args] [flags]` | Auto-synced SQLite codebase map: architecture overview, file outlines, symbol code slices (`show --with-types --budget`), ranked FTS5 symbol search, exact/heuristic refs, call graphs, blast-radius impact, and sandboxed read-only SQL. |
+| `mimir refactor move <src> <dst> [--dry-run] [--no-verify] [--config <path>] [--threads <N>] [--json]` | AST-exact atomic file move across JS/TS/JSX/TSX/Svelte/Astro/CSS: rewrites outgoing & incoming imports, barrels, NodeNext extensions, CSS `@import`s, and `tsconfig.paths` aliases with pre-write parse verification and rollback. |
 | `mimir skill [sync] [--dir <path>] [--no-odin]` | Install or update this embedded skill in `<dir>/mimir` (default `<dir>`: `.agents/skills`); also provisions `odin-modern` when no user Odin skill exists (disable with `--no-odin`). Never touches sibling skills or untracked user files. |
 | `mimir version` / `-V` / `--version` | Print `mimir <version> (<os>/<arch>)`. |
 | `mimir help [command]` / `-h` / `--help` | Print top-level or per-command usage and flags. |
@@ -122,6 +124,13 @@ mimir map status                             # Non-mutating index health & stale
 mimir map rebuild                            # Force atomic cold rebuild of .mimir/cache/index.v1.sqlite
 ```
 
+### Refactoring Files Safely (`mimir refactor`)
+```bash
+mimir refactor move src/lib/tasks.ts src/domain/tasks/core.ts --dry-run  # Preview unified diff without disk writes
+mimir refactor move src/lib/tasks.ts src/domain/tasks/core.ts            # Move file + rewrite all outgoing & incoming imports atomically
+mimir refactor move src/styles/tokens.css src/theme/tokens.css --json    # Move CSS + rewrite CSS/Svelte/Astro @import with JSONL output
+```
+
 ### Upgrading `mimir.toml` Safely Across Mimir Versions
 ```bash
 mimir config status [--json]                  # Check template status (up_to_date|clean_outdated|modified_by_user|unmanaged) & counts
@@ -144,6 +153,7 @@ mimir skill sync --dir .claude/skills # Syncs into custom skills directory
 
 - [Configuration & Schema Reference](./references/config.md): `mimir.toml` discovery, complete field schema (`[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[lint.rules]`, `[map]`, `[[overrides]]`, `[[boundaries]]`), glob and `.gitignore` rules, working examples, `mimir init` template contract, `X9101..X9114` config diagnostics.
 - [Codebase Map Reference](./references/map.md): `mimir map` auto-sync-on-read cache contract, all 9 commands (`[path]` overview (default), `outline`, `find`, `refs`, `callers`, `impact`, `sql`, `status`, `rebuild`), target syntax (`file:line[:col]`, `file#qualname`, `symbol`), `exact` vs `heuristic`, `caveats`, full SQLite schema, sandbox limits, and SQL recipes.
+- [Refactoring Reference](./references/refactor.md): `mimir refactor move` safety guarantees, AST-exact multi-host import/CSS/`tsconfig.paths` rewriting, pre-write syntax verification, atomic rollback, caveat warnings, compact/JSONL output, and exit codes.
 - [Typechecker & Diagnostics Reference](./references/check.md): `mimir check` target-resolution modes, TS stdlib lookup order, Svelte/Astro/JSX multi-host checking & overrides, exact compact and JSONL diagnostic formats, code domain prefixes.
 - [Formatter Reference](./references/fmt.md): `mimir fmt` modes/flags (`--write`, `--check`, `--diff`, `--stdin`), all 19 dialects, recursive embedded formatting, HTML whitespace modes, `mimir-fmt-ignore`, syntax-error safety, `F6001..F6006` diagnostics.
 - [Linter Reference](./references/lint.md): `mimir lint` flags/exit codes, strict-by-default zero-preset model, format coverage matrix, all 97 built-in rules (`X10001..X17502`, `X12998..X12999`), Knip/arch/typos/type-aware contracts, and inline suppression syntax.
