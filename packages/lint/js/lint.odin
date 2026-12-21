@@ -19,10 +19,21 @@ JS_Lint_Options :: struct {
 	extra_globals:       []string,               // e.g., Astro, Svelte runes, define:vars names
 	template_used_names: []string,               // top-level bindings referenced by host templates
 	base_offset:         u32,                    // added to emitted spans/fixes for embedded scripts
+	scope_start:         syntax.Scope_Id,        // inclusive lower bound for scope-scoped checks (0 -> root)
+	scope_end:           syntax.Scope_Id,        // exclusive upper bound for scope-scoped checks (0 -> all scopes)
 	is_embedded:         bool,                   // skips top-level no-unused-vars and Svelte `$:` label
 	is_svelte_component: bool,                   // enables .svelte-only script rules (no-document-query, $$slots)
 	is_ts:               bool,
 	is_jsx:              bool,
+}
+
+// Return true iff any enabled JS/TS (or Svelte-component) lint rule requires semantic analysis.
+@(require_results)
+needs_semantic :: proc "contextless" (
+	cfg: ^lint_core.Rule_Config,
+	is_svelte_component := false,
+) -> bool {
+	return _mask_needs_semantic(_compute_js_enabled_mask(cfg), is_svelte_component)
 }
 
 // Lint a pre-parsed JS/TS/JSX/TSX Program using a single-pass AST visitor plus semantic checks.
@@ -82,13 +93,7 @@ lint_program :: proc(
 	work_alloc := arena.allocator(active_arena)
 
 	// Build semantic model lazily ONLY when sem == nil and a semantic-dependent rule is enabled.
-	need_sem :=
-		(.No_Undef in enabled_mask) ||
-		(.No_Unused_Vars in enabled_mask) ||
-		(.Prefer_Const in enabled_mask) ||
-		(.No_Console in enabled_mask) ||
-		(.Throw_New_Error in enabled_mask) ||
-		(opts.is_svelte_component && ((.Svelte_No_Document_Query in enabled_mask) || (.Svelte_No_Legacy_Slots in enabled_mask)))
+	need_sem := _mask_needs_semantic(enabled_mask, opts.is_svelte_component)
 	active_sem := sem
 	local_sem: semantic.Semantic
 	if active_sem == nil && need_sem {
@@ -392,6 +397,19 @@ _compute_js_enabled_mask :: proc "contextless" (cfg: ^lint_core.Rule_Config) -> 
 		}
 	}
 	return mask
+}
+
+@(private = "file", require_results)
+_mask_needs_semantic :: #force_inline proc "contextless" (
+	enabled_mask: _JS_Rule_Mask,
+	is_svelte_component: bool,
+) -> bool {
+	return (.No_Undef in enabled_mask) ||
+		(.No_Unused_Vars in enabled_mask) ||
+		(.Prefer_Const in enabled_mask) ||
+		(.No_Console in enabled_mask) ||
+		(.Throw_New_Error in enabled_mask) ||
+		(is_svelte_component && ((.Svelte_No_Document_Query in enabled_mask) || (.Svelte_No_Legacy_Slots in enabled_mask)))
 }
 
 // Control-flow context frame tracked during single-pass AST traversal.

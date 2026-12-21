@@ -13,8 +13,10 @@ import "mimir:ast"
 import "mimir:diag"
 import "mimir:lexer"
 import "mimir:parser"
+import "mimir:semantic"
 import "mimir:source"
 import sp "mimir:span"
+import "mimir:syntax"
 import astro_check "mimir_check:astro"
 import program "mimir_check:program"
 import resolver "mimir_check:resolver"
@@ -624,11 +626,7 @@ _lint_file_source_with_arena :: proc(
 			// Lint embedded instance, module, and any extra <script> blocks using the already-parsed ASTs.
 			// Note: svelte.parse parses scripts via parser.parse_section, so AST node spans are ALREADY
 			// in host coordinates (prog.source_desc.base_offset == body_span.start) -> pass base_offset = 0.
-			_lint_svelte_script_block(parse_res.doc.instance_script, src, &sf, &rules_local, &work_bag, work_arena, alloc)
-			_lint_svelte_script_block(parse_res.doc.module_script, src, &sf, &rules_local, &work_bag, work_arena, alloc)
-			for extra in parse_res.doc.extra_scripts {
-				_lint_svelte_script_block(extra, src, &sf, &rules_local, &work_bag, work_arena, alloc)
-			}
+			_lint_svelte_scripts(parse_res.doc, src, &sf, &rules_local, &work_bag, work_arena, alloc)
 		}
 
 	case .Astro:
@@ -660,12 +658,17 @@ _lint_file_source_with_arena :: proc(
 			}
 
 			// Lint inline/processed <script> blocks (injecting any define:vars names as extra_globals).
+			// Bundled modules (`Processed_Module`), `<script type="module">` (`Module_JS`), and IIFE-wrapped
+			// `<script define:vars>` are isolated scopes with no template access, so top-level unused vars
+			// are flagged (`is_embedded = false`). Classic global `<script is:inline>` without `define:vars`
+			// stays `is_embedded = true` so global handlers (e.g. `onclick="..."`) do not false-positive.
 			for sc in parse_res.doc.scripts {
 				if sc == nil || sc.program == nil {
 					continue
 				}
 				dv_globals := _extract_astro_define_vars_names(work_arena, sc.attrs)
 				is_ts := sc.script_kind == .Processed_Module || sc.has_define_vars
+				is_classic_inline := sc.script_kind == .Inline_JS && !sc.has_define_vars
 				lint_js.lint_program(
 					sc.program,
 					nil,
@@ -675,7 +678,7 @@ _lint_file_source_with_arena :: proc(
 						rules         = &rules_local,
 						extra_globals = dv_globals,
 						base_offset   = 0,
-						is_embedded   = true,
+						is_embedded   = is_classic_inline,
 						is_ts         = is_ts,
 					},
 					&work_bag,
@@ -1925,6 +1928,237 @@ _TS_RULE_IDS := [8]lint_core.Rule_Id{
 }
 
 @(private = "file")
+_Svelte_Lint_Sem_Hook :: struct {
+	mod_blk:    ^svelte.Script_Block,
+	inst_blk:   ^svelte.Script_Block,
+	inst_prog:  ^ast.Program,
+	inst_scope: syntax.Scope_Id,
+}
+
+@(private = "file")
+_svelte_lint_sem_on_enter_root :: proc(ctx: ^semantic.Dialect_Ctx, _: ^ast.Program) {
+	st := (^_Svelte_Lint_Sem_Hook)(ctx.user_data)
+	if st != nil && st.mod_blk != nil && st.mod_blk.generics != nil {
+		semantic.dialect_visit_extra_params(ctx, nil, st.mod_blk.generics)
+	}
+}
+
+@(private = "file")
+_svelte_lint_sem_on_exit_root :: proc(ctx: ^semantic.Dialect_Ctx, _: ^ast.Program) {
+	st := (^_Svelte_Lint_Sem_Hook)(ctx.user_data)
+	if st == nil || st.inst_prog == nil {
+		return
+	}
+	// Include .Top so `var` inside <script> hoists to instance scope rather than leaking into module Scope_Id(0).
+	inst_scope := semantic.dialect_push_scope(ctx, st.inst_prog.id, {.Top, .Script_Setup, .Strict_Mode})
+	st.inst_scope = inst_scope
+	st.inst_prog.scope_id = inst_scope
+	if st.inst_blk != nil && st.inst_blk.generics != nil {
+		semantic.dialect_visit_extra_params(ctx, nil, st.inst_blk.generics)
+	}
+	semantic.dialect_visit_extra_stmts(ctx, st.inst_prog.body)
+	semantic.dialect_pop_scope(ctx)
+}
+
+@(private = "file")
+_lint_svelte_scripts :: proc(
+	doc: ^svelte.Document,
+	host_src: string,
+	sf: ^source.Source_File,
+	rules: ^lint_core.Rule_Config,
+	bag: ^diag.Diag_Bag,
+	work_arena: ^arena.Arena,
+	alloc: mem.Allocator,
+) {
+	mod_blk := doc.module_script
+	inst_blk := doc.instance_script
+	has_mod := mod_blk != nil && mod_blk.parsed && mod_blk.parse.program != nil
+	has_inst := inst_blk != nil && inst_blk.parsed && inst_blk.parse.program != nil
+
+	if has_mod && has_inst && lint_js.needs_semantic(rules, true) {
+		mod_prog := mod_blk.parse.program
+		inst_prog := inst_blk.parse.program
+
+		// Ensure TypeScript semantic analysis is enabled when <script lang="ts"> pairs with a JS <script module>.
+		saved_mod_desc := mod_prog.source_desc
+		if inst_blk.is_ts && !mod_blk.is_ts {
+			mod_prog.source_desc.language = .TypeScript
+			mod_prog.source_desc.features += {.TypeScript}
+		}
+
+		hook_state := _Svelte_Lint_Sem_Hook{
+			mod_blk    = mod_blk,
+			inst_blk   = inst_blk,
+			inst_prog  = inst_prog,
+			inst_scope = syntax.SCOPE_ID_NONE,
+		}
+		hooks := semantic.Dialect_Hooks{
+			user_data     = &hook_state,
+			on_enter_root = _svelte_lint_sem_on_enter_root,
+			on_exit_root  = _svelte_lint_sem_on_exit_root,
+		}
+		sem_res := semantic.analyze(
+			work_arena,
+			mod_prog,
+			nil,
+			semantic.Semantic_Options{
+				skip_syntax_checks = true,
+				skip_class_table   = true,
+				dialect_hooks      = &hooks,
+			},
+		)
+		mod_prog.source_desc = saved_mod_desc
+
+		if !syntax.scope_id_is_none(hook_state.inst_scope) {
+			total_scopes := syntax.Scope_Id(semantic.scoping_scope_count(&sem_res.semantic.scoping))
+			inst_globals := _svelte_instance_extra_globals(work_arena, mod_prog)
+			_lint_svelte_script_block(
+				inst_blk,
+				host_src,
+				sf,
+				rules,
+				bag,
+				work_arena,
+				alloc,
+				sem           = &sem_res.semantic,
+				extra_globals = inst_globals,
+				scope_start   = hook_state.inst_scope,
+				scope_end     = total_scopes,
+			)
+			_lint_svelte_script_block(
+				mod_blk,
+				host_src,
+				sf,
+				rules,
+				bag,
+				work_arena,
+				alloc,
+				sem           = &sem_res.semantic,
+				extra_globals = SVELTE_EXTRA_GLOBALS[:],
+				scope_start   = syntax.SCOPE_ID_ROOT,
+				scope_end     = hook_state.inst_scope,
+			)
+		} else {
+			_lint_svelte_script_block(inst_blk, host_src, sf, rules, bag, work_arena, alloc)
+			_lint_svelte_script_block(mod_blk, host_src, sf, rules, bag, work_arena, alloc)
+		}
+	} else {
+		_lint_svelte_script_block(inst_blk, host_src, sf, rules, bag, work_arena, alloc)
+		_lint_svelte_script_block(mod_blk, host_src, sf, rules, bag, work_arena, alloc)
+	}
+
+	for extra in doc.extra_scripts {
+		_lint_svelte_script_block(extra, host_src, sf, rules, bag, work_arena, alloc)
+	}
+}
+
+@(private = "file", require_results)
+_svelte_instance_extra_globals :: proc(
+	work_arena: ^arena.Arena,
+	mod_prog: ^ast.Program,
+) -> []string {
+	if mod_prog == nil || (.Ts_Module_Declaration not_in mod_prog.present_kinds) {
+		return SVELTE_EXTRA_GLOBALS[:]
+	}
+	has_global_block := false
+	for stmt in mod_prog.body {
+		if m, ok := stmt.(^ast.Ts_Module_Declaration); ok && m != nil && m.kind == .Global {
+			has_global_block = true
+			break
+		}
+	}
+	if !has_global_block {
+		return SVELTE_EXTRA_GLOBALS[:]
+	}
+
+	names, err := make([dynamic]string, 0, len(SVELTE_EXTRA_GLOBALS) + 4, arena.allocator(work_arena))
+	if err != .None {
+		return SVELTE_EXTRA_GLOBALS[:]
+	}
+	_, _ = append(&names, ..SVELTE_EXTRA_GLOBALS[:])
+	for stmt in mod_prog.body {
+		if m, ok := stmt.(^ast.Ts_Module_Declaration); ok && m != nil && m.kind == .Global {
+			_collect_module_declare_global_names(&names, m)
+		}
+	}
+	return names[:]
+}
+
+@(private = "file")
+_collect_module_declare_global_names :: proc(dst: ^[dynamic]string, mod: ^ast.Ts_Module_Declaration) {
+	if mod == nil {
+		return
+	}
+	blk, ok := mod.body.(^ast.Ts_Module_Block)
+	if !ok || blk == nil {
+		return
+	}
+	for stmt in blk.body {
+		#partial switch s in stmt {
+		case ^ast.Variable_Declaration:
+			if s != nil {
+				for &vd in s.declarations {
+					_collect_binding_pattern_names(dst, vd.binding)
+				}
+			}
+		case ^ast.Function_Node:
+			if s != nil && s.name != nil {
+				_, _ = append(dst, s.name.name)
+			}
+		case ^ast.Class_Node:
+			if s != nil && s.name != nil {
+				_, _ = append(dst, s.name.name)
+			}
+		case ^ast.Ts_Enum_Declaration:
+			if s != nil && s.name != nil {
+				_, _ = append(dst, s.name.name)
+			}
+		case ^ast.Ts_Module_Declaration:
+			if s != nil {
+				if id, is_id := s.name.(^ast.Binding_Ident); is_id && id != nil {
+					_, _ = append(dst, id.name)
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+_collect_binding_pattern_names :: proc(dst: ^[dynamic]string, pat: ast.Binding_Pattern) {
+	switch p in pat {
+	case ^ast.Binding_Ident:
+		if p != nil {
+			_, _ = append(dst, p.name)
+		}
+	case ^ast.Object_Pattern:
+		if p != nil {
+			for &prop in p.properties {
+				_collect_binding_pattern_names(dst, prop.value)
+			}
+			if p.rest != nil {
+				_collect_binding_pattern_names(dst, p.rest.argument)
+			}
+		}
+	case ^ast.Array_Pattern:
+		if p != nil {
+			for elem in p.elements {
+				if bp, ok := elem.(ast.Binding_Pattern); ok {
+					_collect_binding_pattern_names(dst, bp)
+				}
+			}
+			if p.rest != nil {
+				_collect_binding_pattern_names(dst, p.rest.argument)
+			}
+		}
+	case ^ast.Assignment_Pattern:
+		if p != nil {
+			_collect_binding_pattern_names(dst, p.left)
+		}
+	case ^ast.Invalid_Binding:
+	}
+}
+
+@(private = "file")
 _lint_svelte_script_block :: proc(
 	blk: ^svelte.Script_Block,
 	host_src: string,
@@ -1933,20 +2167,27 @@ _lint_svelte_script_block :: proc(
 	bag: ^diag.Diag_Bag,
 	work_arena: ^arena.Arena,
 	alloc: mem.Allocator,
+	sem: ^semantic.Semantic = nil,
+	extra_globals: []string = nil,
+	scope_start: syntax.Scope_Id = syntax.SCOPE_ID_ROOT,
+	scope_end: syntax.Scope_Id = syntax.Scope_Id(0),
 ) {
 	if blk == nil || !blk.parsed || blk.parse.program == nil {
 		return
 	}
+	eff_globals := extra_globals if extra_globals != nil else SVELTE_EXTRA_GLOBALS[:]
 	body_src := _slice_span_safe(host_src, blk.body_span, sf.desc.base_offset)
 	lint_js.lint_program(
 		blk.parse.program,
-		nil,
+		sem,
 		body_src,
 		sf,
 		lint_js.JS_Lint_Options{
 			rules               = rules,
-			extra_globals       = SVELTE_EXTRA_GLOBALS[:],
+			extra_globals       = eff_globals,
 			base_offset         = 0,
+			scope_start         = scope_start,
+			scope_end           = scope_end,
 			is_embedded         = true,
 			is_svelte_component = true,
 			is_ts               = blk.is_ts,

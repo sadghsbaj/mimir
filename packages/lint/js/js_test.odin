@@ -3,6 +3,7 @@ package lint_js
 
 import "core:testing"
 import "mimir:arena"
+import "mimir:ast"
 import "mimir:diag"
 import "mimir:parser"
 import "mimir:semantic"
@@ -1746,5 +1747,96 @@ function inner() {
 		bag_sv := _run_lint(t, src, source.descriptor_ts(.Module), {rules = &cfg, is_svelte_component = true})
 		defer diag.bag_destroy(&bag_sv)
 		testing.expect_value(t, _count_code(&bag_sv, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_SLOTS), 1)
+	}
+}
+
+@(test)
+test_needs_semantic_and_host_global_guard :: proc(t: ^testing.T) {
+	// 1. needs_semantic() returns false when only non-semantic rules are active,
+	//    and true for semantic-dependent JS or Svelte-component rules.
+	{
+		empty_cfg: lint_core.Rule_Config
+		testing.expect_value(t, needs_semantic(&empty_cfg, false), false)
+		testing.expect_value(t, needs_semantic(&empty_cfg, true), false)
+
+		dbg_cfg := _only_rule_cfg(.No_Debugger)
+		testing.expect_value(t, needs_semantic(&dbg_cfg, false), false)
+		testing.expect_value(t, needs_semantic(&dbg_cfg, true), false)
+
+		undef_cfg := _only_rule_cfg(.No_Undef)
+		testing.expect_value(t, needs_semantic(&undef_cfg, false), true)
+
+		slots_cfg := _only_rule_cfg(.Svelte_No_Legacy_Slots)
+		testing.expect_value(t, needs_semantic(&slots_cfg, false), false)
+		testing.expect_value(t, needs_semantic(&slots_cfg, true), true)
+
+		doc_cfg := _only_rule_cfg(.Svelte_No_Document_Query)
+		testing.expect_value(t, needs_semantic(&doc_cfg, false), false)
+		testing.expect_value(t, needs_semantic(&doc_cfg, true), true)
+	}
+
+	// 2. Defensive `.Host_Global` guard: synthetic host-global symbols MUST NOT suppress
+	//    `no-console`, `throw-new-error`, `svelte/no-document-query`, or `svelte/no-legacy-slots`.
+	{
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a, {mode = .Growing_VM}), nil)
+		defer arena.destroy(&a)
+
+		src := `
+console.log("hi");
+document.querySelector(".x");
+const s = Boolean($$slots.default);
+void s;
+export function boom(): never {
+	throw Error("bad");
+}
+`
+		desc := source.descriptor_ts(.Module)
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "Comp.svelte", src, desc)
+		testing.expect_value(t, sf_err, nil)
+
+		pr := parser.parse(&a, &sf, nil, {skip_module_record = true})
+		testing.expect(t, pr.program != nil)
+
+		inject_host_globals :: proc(ctx: ^semantic.Dialect_Ctx, prog: ^ast.Program) {
+			span := sp.empty_at(prog.span.start)
+			for name in ([4]string{"console", "document", "Error", "$$slots"}) {
+				_ = semantic.dialect_declare_synthetic_symbol(ctx, name, span, {.Const_Variable, .Host_Global})
+			}
+		}
+		hooks := semantic.Dialect_Hooks{
+			on_enter_root = inject_host_globals,
+		}
+		sem_res := semantic.analyze(&a, pr.program, nil, {
+			skip_syntax_checks = true,
+			skip_class_table   = true,
+			dialect_hooks      = &hooks,
+		})
+
+		cfg := lint_core.default_rule_config()
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		lint_program(
+			pr.program,
+			&sem_res.semantic,
+			src,
+			&sf,
+			JS_Lint_Options{
+				rules               = &cfg,
+				is_embedded         = true,
+				is_svelte_component = true,
+				is_ts               = true,
+			},
+			&bag,
+			&a,
+			context.allocator,
+		)
+
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_CONSOLE), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_THROW_NEW_ERROR), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_DOCUMENT_QUERY), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_SLOTS), 1)
 	}
 }
