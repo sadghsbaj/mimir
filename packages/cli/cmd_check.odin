@@ -12,6 +12,7 @@ import "mimir:source"
 import sp "mimir:span"
 import astro_check "mimir_check:astro"
 import checker "mimir_check:checker"
+import libs "mimir_check:libs"
 import program "mimir_check:program"
 import svelte_check "mimir_check:svelte"
 import tsconfig "mimir_check:tsconfig"
@@ -364,11 +365,62 @@ _cmd_check :: proc(
 			return .Usage_Or_Config
 		}
 
+		abs_ts_path, abs_err := os.get_absolute_path(ts_path, allocator)
+		if abs_err != nil {
+			_write_err_line(io_ctx.stderr, "error: failed to resolve absolute tsconfig path")
+			return .IO_Error
+		}
+		defer delete(abs_ts_path, allocator)
+
+		// Discover referenced project tsconfigs (handles solution-style `"files": []` + `"references"`).
+		ts_arena: arena.Arena
+		if a_err := arena.init(&ts_arena, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = 256 * mem.Kilobyte,
+		}); a_err != nil {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		defer arena.destroy(&ts_arena)
+
+		ts_diag_bag: diag.Diag_Bag
+		if d_err := diag.bag_init(&ts_diag_bag, diag.Bag_Options{unlimited = true}, allocator); d_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		defer diag.bag_destroy(&ts_diag_bag)
+
+		project_configs, ts_has_errors := tsconfig.collect_project_tsconfigs(
+			&ts_arena,
+			abs_ts_path,
+			&ts_diag_bag,
+			{},
+			allocator,
+		)
+
 		// Merge only `skip_lib_check` onto tsconfig's Compiler_Options without clobbering other fields.
 		load_cfg.options.skip_lib_check = cfg.check.skip_lib_check
 		load_cfg.options.present = {.Skip_Lib_Check}
 
-		prog, _ = program.program_load_from_tsconfig(ts_path, load_cfg, allocator)
+		if len(project_configs) == 1 && !ts_has_errors {
+			// Fast single-project path (including a solution tsconfig with a single concrete reference).
+			single_cfg := load_cfg
+			single_cfg.base_dir = ""
+			prog, _ = program.program_load_from_tsconfig(project_configs[0], single_cfg, allocator)
+		} else {
+			return _run_multi_project_check(
+				project_configs,
+				abs_ts_path,
+				&ts_diag_bag,
+				&cfg,
+				load_cfg,
+				norm_root,
+				effective_threads,
+				json_mode,
+				io_ctx,
+				allocator,
+			)
+		}
 	} else {
 		// Workspace-walk mode (`check.tsconfig == ""`).
 		wres, werr := workspace.walk_workspace(workspace.Walk_Options{
@@ -758,4 +810,337 @@ _build_diag_sources :: proc(
 	}
 
 	return out[:], true
+}
+
+@(private = "file")
+_Multi_Project_State :: struct {
+	diag_arena:         arena.Arena,
+	final_diags:        diag.Diag_Bag,
+	path_to_global_sid: map[string]sp.Source_Id,
+	global_sources:     [dynamic]source.Source_File,
+	seen_checked_files: map[string]struct{},
+	next_sid:           u32,
+	norm_root:          string,
+	use_svelte:         bool,
+	use_astro:          bool,
+}
+
+@(private = "file", require_results)
+_intern_global_source :: proc(
+	st: ^_Multi_Project_State,
+	orig_path: string,
+	orig_text: string,
+	desc: source.Source_Descriptor,
+) -> (sp.Source_Id, bool) {
+	if existing, ok := st.path_to_global_sid[orig_path]; ok {
+		return existing, true
+	}
+	sid := sp.Source_Id(st.next_sid)
+	st.next_sid += 1
+
+	key_path, k_err := arena.alloc_string(&st.diag_arena, orig_path)
+	if k_err != nil {
+		return sp.SOURCE_ID_NONE, false
+	}
+	disp_path := _rel_or_orig_path(st.norm_root, key_path)
+	cloned_text, t_err := arena.alloc_string(&st.diag_arena, orig_text)
+	if t_err != nil {
+		return sp.SOURCE_ID_NONE, false
+	}
+
+	sf_view, sf_err := source.from_string(sid, disp_path, cloned_text, desc)
+	if sf_err != nil {
+		return sp.SOURCE_ID_NONE, false
+	}
+	if _, app_err := append(&st.global_sources, sf_view); app_err != .None {
+		return sp.SOURCE_ID_NONE, false
+	}
+	st.path_to_global_sid[key_path] = sid
+	return sid, true
+}
+
+@(private = "file", require_results)
+_resolve_subprog_global_sid :: proc(
+	st: ^_Multi_Project_State,
+	prog: ^program.Program,
+	sid_to_meta: map[sp.Source_Id]int,
+	local_sid: sp.Source_Id,
+) -> (sp.Source_Id, bool) {
+	if local_sid == sp.SOURCE_ID_NONE {
+		return sp.SOURCE_ID_NONE, true
+	}
+	meta_idx, found := sid_to_meta[local_sid]
+	if !found {
+		return sp.SOURCE_ID_NONE, true
+	}
+	meta := prog.files[meta_idx]
+	if meta.sf == nil {
+		return sp.SOURCE_ID_NONE, true
+	}
+
+	orig_path := meta.sf.path
+	orig_text := meta.sf.text
+	if st.use_svelte && meta.user_data_host == .Svelte && meta.user_data != nil {
+		if spath, stext, ok := svelte_check.svelte_original_source(prog, local_sid); ok {
+			orig_path = spath
+			orig_text = stext
+		}
+	} else if st.use_astro && meta.user_data_host == .Astro && meta.user_data != nil {
+		if apath, atext, ok := astro_check.astro_original_source(prog, local_sid); ok {
+			orig_path = apath
+			orig_text = atext
+		}
+	}
+	return _intern_global_source(st, orig_path, orig_text, meta.sf.desc)
+}
+
+@(private = "file", require_results)
+_check_one_referenced_project :: proc(
+	st: ^_Multi_Project_State,
+	sub_ts_path: string,
+	cfg: ^config.Config,
+	base_load_cfg: program.Load_Config,
+	shared_lib_cache: ^libs.Lib_Cache,
+	pool_opts: checker.Check_Pool_Options,
+	allocator: mem.Allocator,
+) -> bool {
+	sub_load_cfg := base_load_cfg
+	sub_load_cfg.base_dir = ""
+	sub_load_cfg.options.skip_lib_check = cfg.check.skip_lib_check
+	sub_load_cfg.options.present = {.Skip_Lib_Check}
+	if shared_lib_cache != nil {
+		sub_load_cfg.lib_cache = shared_lib_cache
+	}
+
+	sub_prog, _ := program.program_load_from_tsconfig(sub_ts_path, sub_load_cfg, allocator)
+	if sub_prog == nil {
+		return false
+	}
+	defer program.program_destroy(sub_prog)
+
+	// Record every unique checkable file in this referenced project for accurate summary count.
+	for meta in sub_prog.files {
+		if meta.kind == .Lib || meta.prog == nil {
+			continue
+		}
+		if sub_prog.options.skip_lib_check && (meta.is_declaration_file || meta.is_external_lib) {
+			continue
+		}
+		if _, seen := st.seen_checked_files[meta.path]; !seen {
+			if key, k_err := arena.alloc_string(&st.diag_arena, meta.path); k_err == nil {
+				st.seen_checked_files[key] = {}
+			}
+		}
+	}
+
+	sub_raw_diags: diag.Diag_Bag
+	if diag.bag_init(&sub_raw_diags, diag.Bag_Options{unlimited = true}, allocator) != .None {
+		return false
+	}
+	defer diag.bag_destroy(&sub_raw_diags)
+
+	_, _ = checker.check_program_parallel(sub_prog, &sub_raw_diags, pool_opts, allocator)
+	if len(sub_raw_diags.items) == 0 {
+		return true
+	}
+
+	sid_to_meta, sm_err := make(map[sp.Source_Id]int, max(16, len(sub_prog.files)), allocator)
+	if sm_err != .None {
+		return false
+	}
+	defer delete(sid_to_meta)
+
+	for meta, idx in sub_prog.files {
+		if meta.sf != nil && meta.sf.id != sp.SOURCE_ID_NONE {
+			sid_to_meta[meta.sf.id] = idx
+		}
+	}
+
+	for d in sub_raw_diags.items {
+		cur := d
+		keep := true
+		if cfg.check.svelte {
+			cur, keep = svelte_check.svelte_remap_diag(sub_prog, cur)
+			if !keep {
+				continue
+			}
+		}
+		if cfg.check.astro {
+			cur, keep = astro_check.astro_remap_diag(sub_prog, cur)
+			if !keep {
+				continue
+			}
+		}
+
+		if cur.severity == .Warning {
+			rel_path := ""
+			if meta_idx, ok := sid_to_meta[cur.source_id]; ok {
+				rel_path = _rel_or_orig_path(st.norm_root, sub_prog.files[meta_idx].path)
+			}
+			if _effective_warnings_as_errors(cfg, rel_path) {
+				cur.severity = .Error
+			}
+		}
+
+		global_sid, gs_ok := _resolve_subprog_global_sid(st, sub_prog, sid_to_meta, cur.source_id)
+		if !gs_ok {
+			return false
+		}
+		cur.source_id = global_sid
+
+		prev_len := len(st.final_diags.items)
+		diag.bag_push(&st.final_diags, cur)
+		if len(st.final_diags.items) > prev_len {
+			stored := &st.final_diags.items[len(st.final_diags.items) - 1]
+			for &lbl in stored.labels {
+				orig_lbl_sid := lbl.source_id
+				if lbl_idx, ok := sid_to_meta[orig_lbl_sid]; ok {
+					lbl_meta := sub_prog.files[lbl_idx]
+					if cfg.check.svelte && lbl_meta.user_data_host == .Svelte {
+						if sfd, sfd_ok := svelte_check.svelte_file_data(sub_prog, lbl_meta.file_id); sfd_ok {
+							if orig_lbl, mapped := svelte_check.span_map_to_original(&sfd.span_map, lbl.span); mapped {
+								lbl.span = orig_lbl
+							}
+						}
+					} else if cfg.check.astro && lbl_meta.user_data_host == .Astro {
+						if afd, afd_ok := astro_check.astro_file_data(sub_prog, lbl_meta.file_id); afd_ok {
+							if orig_lbl, mapped := astro_check.span_map_to_original(&afd.span_map, lbl.span); mapped {
+								lbl.span = orig_lbl
+							}
+						}
+					}
+				}
+				lbl_global_sid, lgs_ok := _resolve_subprog_global_sid(st, sub_prog, sid_to_meta, orig_lbl_sid)
+				if !lgs_ok {
+					return false
+				}
+				lbl.source_id = lbl_global_sid
+			}
+		}
+	}
+
+	return true
+}
+
+@(private = "file", require_results)
+_run_multi_project_check :: proc(
+	project_configs: []string,
+	root_ts_path: string,
+	ts_diag_bag: ^diag.Diag_Bag,
+	cfg: ^config.Config,
+	base_load_cfg: program.Load_Config,
+	norm_root: string,
+	effective_threads: int,
+	json_mode: bool,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	st := _Multi_Project_State{
+		next_sid   = u32(sp.SOURCE_ID_FIRST),
+		norm_root  = norm_root,
+		use_svelte = cfg.check.svelte,
+		use_astro  = cfg.check.astro,
+	}
+	if a_err := arena.init(&st.diag_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 512 * mem.Kilobyte,
+	}); a_err != nil {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer arena.destroy(&st.diag_arena)
+
+	if diag.bag_init(&st.final_diags, diag.Bag_Options{unlimited = true}, allocator) != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer diag.bag_destroy(&st.final_diags)
+	st.final_diags.owns_cloned_strings = true
+
+	pm, pm_err := make(map[string]sp.Source_Id, 16, allocator)
+	if pm_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	st.path_to_global_sid = pm
+	defer delete(st.path_to_global_sid)
+
+	gs, gs_err := make([dynamic]source.Source_File, 0, 16, allocator)
+	if gs_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	st.global_sources = gs
+	defer delete(st.global_sources)
+
+	sc, sc_err := make(map[string]struct{}, 32, allocator)
+	if sc_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	st.seen_checked_files = sc
+	defer delete(st.seen_checked_files)
+
+	// Record tsconfig discovery errors (e.g. missing project reference target or empty-project root error).
+	// Concrete child tsconfig errors are reported with exact file/line/col by `program_load_from_tsconfig`.
+	if ts_diag_bag != nil && len(ts_diag_bag.items) > 0 {
+		root_text_bytes, _ := os.read_entire_file(root_ts_path, allocator)
+		defer delete(root_text_bytes, allocator)
+		root_sid := sp.SOURCE_ID_NONE
+		for d in ts_diag_bag.items {
+			is_discovery_err := len(project_configs) == 0 ||
+				d.tag == "tsconfig.reference_not_found" ||
+				d.tag == "tsconfig.references_depth_limit" ||
+				d.tag == "tsconfig.file_not_found"
+			if !is_discovery_err {
+				continue
+			}
+			if root_sid == sp.SOURCE_ID_NONE {
+				rs_ok: bool
+				root_sid, rs_ok = _intern_global_source(&st, root_ts_path, string(root_text_bytes), {})
+				if !rs_ok {
+					_write_err_line(io_ctx.stderr, "error: out of memory")
+					return .IO_Error
+				}
+			}
+			cur := d
+			cur.source_id = root_sid
+			diag.bag_push(&st.final_diags, cur)
+		}
+	}
+
+	// Share one Lib_Cache across all referenced projects to avoid re-parsing lib.*.d.ts.
+	shared_lib_cache: libs.Lib_Cache
+	shared_cache_ptr: ^libs.Lib_Cache = nil
+	if len(project_configs) > 1 && (len(base_load_cfg.lib_dir) > 0 || base_load_cfg.use_builtin_prelude) {
+		if libs.cache_init(&shared_lib_cache, libs.Lib_Cache_Options{lib_dir = base_load_cfg.lib_dir}, allocator) == nil {
+			shared_cache_ptr = &shared_lib_cache
+		}
+	}
+	defer if shared_cache_ptr != nil {
+		libs.cache_destroy(shared_cache_ptr)
+	}
+
+	pool_opts := checker.DEFAULT_CHECK_POOL_OPTIONS
+	pool_opts.worker_count = effective_threads
+
+	for sub_ts_path in project_configs {
+		if !_check_one_referenced_project(&st, sub_ts_path, cfg, base_load_cfg, shared_cache_ptr, pool_opts, allocator) {
+			_write_err_line(io_ctx.stderr, "error: failed to load referenced tsconfig project: '", sub_ts_path, "'")
+			return .IO_Error
+		}
+	}
+
+	diag.bag_sort_and_dedup(&st.final_diags)
+
+	if len(st.final_diags.items) == 0 {
+		return _emit_ok_summary(io_ctx.stdout, len(st.seen_checked_files), json_mode)
+	}
+
+	fmt_err := diag.format_bag_jsonl_multi(io_ctx.stdout, &st.final_diags, st.global_sources[:]) if json_mode else diag.format_bag_compact_multi(io_ctx.stdout, &st.final_diags, st.global_sources[:])
+	if fmt_err != .None {
+		return .IO_Error
+	}
+
+	return .Diag_Error if st.final_diags.error_count > 0 else .Ok
 }

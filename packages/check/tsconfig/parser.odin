@@ -124,6 +124,207 @@ parse_tsconfig_source :: proc(
 	}
 }
 
+// Return true iff `cfg` is a solution-style tsconfig (`"files": []`, no `"include"`, and
+// at least one project reference) that owns zero source files of its own.
+@(require_results)
+tsconfig_is_solution_only :: proc "contextless" (cfg: ^Tsconfig) -> bool {
+	if cfg == nil {
+		return false
+	}
+	return len(cfg.references) > 0 && cfg.has_files && len(cfg.files) == 0 && !cfg.has_include
+}
+
+// Resolve a single project reference `ref_path` relative to `config_dir` (handling both explicit
+// `.json` config files and directory paths resolving to `<dir>/tsconfig.json`).
+@(require_results)
+resolve_reference_path :: proc(
+	a: ^arena.Arena,
+	config_dir: string,
+	ref_path: string,
+	opts: Load_Options = {},
+) -> (
+	resolved_path: string,
+	ok: bool,
+) {
+	if a == nil || len(ref_path) == 0 {
+		return "", false
+	}
+	resolved, _, found := _read_reference_candidate(a, config_dir, ref_path, opts)
+	return resolved, found
+}
+
+// Recursively discover all runnable project tsconfig paths reachable from `root_path` via
+// `"references": [{ "path": "..." }]`, with cycle detection and deduplication.
+//
+// Contract:
+// - Pure solution-style tsconfigs (`"files": []`, no `"include"`, non-empty `"references"`) are
+//   expanded into their referenced project tsconfigs and omitted from the returned slice.
+// - Tsconfigs that have BOTH own source files AND `"references"` are included alongside their
+//   referenced projects.
+// - Returned `configs` slice and its strings are allocated in `a`.
+@(require_results)
+collect_project_tsconfigs :: proc(
+	a: ^arena.Arena,
+	root_path: string,
+	bag: ^diag.Diag_Bag = nil,
+	opts: Load_Options = {},
+	scratch_alloc: mem.Allocator = context.allocator,
+) -> (
+	configs: []string,
+	has_errors: bool,
+) {
+	if a == nil || len(root_path) == 0 {
+		return nil, true
+	}
+
+	visited, v_err := make(map[string]struct{}, 16, scratch_alloc)
+	if v_err != .None {
+		return nil, true
+	}
+	defer delete(visited)
+
+	out, o_err := make([dynamic]string, 0, 8, scratch_alloc)
+	if o_err != .None {
+		return nil, true
+	}
+	defer delete(out)
+
+	reader := opts.reader
+	if reader == nil {
+		reader = default_os_file_reader
+	}
+	norm_root := norm_path_arena(a, root_path)
+	root_text, read_ok := reader(norm_root, arena.allocator(a), opts.user_data)
+	if !read_ok && norm_root != root_path {
+		root_text, read_ok = reader(root_path, arena.allocator(a), opts.user_data)
+	}
+	if !read_ok {
+		emit_error(
+			bag,
+			sp.SOURCE_ID_FIRST,
+			sp.SPAN_EMPTY,
+			"tsconfig.file_not_found",
+			"tsconfig.json",
+			norm_root,
+			"failed to read tsconfig file",
+		)
+		return nil, true
+	}
+
+	_collect_project_rec(a, norm_root, root_text, bag, opts, &visited, &out, &has_errors, 0)
+
+	if len(out) == 0 {
+		return nil, has_errors
+	}
+	final_slice, s_err := arena.alloc_slice_clone(a, out[:])
+	if s_err != nil {
+		return nil, true
+	}
+	return final_slice, has_errors
+}
+
+@(private = "file")
+_collect_project_rec :: proc(
+	a: ^arena.Arena,
+	norm_path: string,
+	text: string,
+	bag: ^diag.Diag_Bag,
+	opts: Load_Options,
+	visited: ^map[string]struct{},
+	out: ^[dynamic]string,
+	has_errors: ^bool,
+	depth: u32,
+) {
+	if _, seen := visited^[norm_path]; seen {
+		return
+	}
+	visited^[norm_path] = {}
+
+	if depth > MAX_EXTENDS_DEPTH {
+		has_errors^ = true
+		emit_error(
+			bag,
+			sp.SOURCE_ID_FIRST,
+			sp.SPAN_EMPTY,
+			"tsconfig.references_depth_limit",
+			"bounded project references graph",
+			norm_path,
+			"tsconfig project references exceeded maximum depth",
+		)
+		return
+	}
+
+	res := parse_tsconfig_source(a, norm_path, text, bag, opts)
+	if res.has_errors {
+		has_errors^ = true
+	}
+
+	if !tsconfig_is_solution_only(&res.config) {
+		_, _ = append(out, norm_path)
+	}
+
+	for ref_path in res.config.references {
+		ref_resolved, ref_text, ok := _read_reference_candidate(a, res.config.config_dir, ref_path, opts)
+		if !ok {
+			has_errors^ = true
+			emit_error(
+				bag,
+				sp.SOURCE_ID_FIRST,
+				sp.SPAN_EMPTY,
+				"tsconfig.reference_not_found",
+				"resolvable project reference tsconfig",
+				ref_path,
+				"could not find referenced tsconfig file",
+			)
+			continue
+		}
+		if _, seen := visited^[ref_resolved]; seen {
+			continue
+		}
+		_collect_project_rec(a, ref_resolved, ref_text, bag, opts, visited, out, has_errors, depth + 1)
+	}
+}
+
+@(private = "file", require_results)
+_read_reference_candidate :: proc(
+	a: ^arena.Arena,
+	config_dir: string,
+	ref_path: string,
+	opts: Load_Options,
+) -> (
+	resolved_path: string,
+	text: string,
+	ok: bool,
+) {
+	reader := opts.reader
+	if reader == nil {
+		reader = default_os_file_reader
+	}
+	alloc := arena.allocator(a)
+	base := norm_path_arena(a, ref_path) if is_abs_path(ref_path) else join_and_norm_arena(a, config_dir, ref_path)
+
+	// 1. Exact tsconfig file path (e.g. `./tsconfig.app.json`).
+	if data, hit := reader(base, alloc, opts.user_data); hit {
+		return base, data, true
+	}
+
+	// 2. Directory containing `tsconfig.json` (e.g. `./packages/core` -> `./packages/core/tsconfig.json`).
+	dir_cfg := join_and_norm_arena(a, base, "tsconfig.json")
+	if data, hit := reader(dir_cfg, alloc, opts.user_data); hit {
+		return dir_cfg, data, true
+	}
+
+	// 3. Fallback `.json` suffix when omitted (e.g. `./tsconfig.app` -> `./tsconfig.app.json`).
+	if !ends_with_fold_str(base, ".json") {
+		with_json, _ := arena.alloc_concat(a, base, ".json")
+		if data, hit := reader(with_json, alloc, opts.user_data); hit {
+			return with_json, data, true
+		}
+	}
+
+	return base, "", false
+}
+
 // --- Internal Loader State & Recursive Layer Resolution ---
 
 @(private = "file")

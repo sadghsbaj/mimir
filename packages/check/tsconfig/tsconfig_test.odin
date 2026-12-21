@@ -830,3 +830,136 @@ test_default_os_file_reader_boundaries :: proc(t: ^testing.T) {
 		testing.expect(t, !ok_dir)
 	}
 }
+
+@(test)
+test_solution_tsconfig_references_discovery_cycles_and_dirs :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// 1. Standard create-vite solution-style tsconfig (`"files": []` + `"references"`).
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/vite/tsconfig.json",
+					body = `{
+						"files": [],
+						"references": [
+							{ "path": "./tsconfig.app.json" },
+							{ "path": "./tsconfig.node.json" }
+						]
+					}`,
+				},
+				{
+					path = "/vite/tsconfig.app.json",
+					body = `{ "include": ["src/**/*"] }`,
+				},
+				{
+					path = "/vite/tsconfig.node.json",
+					body = `{ "include": ["vite.config.ts"] }`,
+				},
+			},
+		}
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		configs, has_err := collect_project_tsconfigs(&a, "/vite/tsconfig.json", &bag, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		}, context.allocator)
+		testing.expect(t, !has_err)
+		testing.expect_value(t, len(bag.items), 0)
+		testing.expect_value(t, len(configs), 2)
+		testing.expect_value(t, configs[0], "/vite/tsconfig.app.json")
+		testing.expect_value(t, configs[1], "/vite/tsconfig.node.json")
+	}
+
+	// 2. Directory reference + root with own files + diamond/cycle guard!
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/mono/tsconfig.json",
+					body = `{
+						"include": ["src/**/*"],
+						"references": [
+							{ "path": "./packages/a" },
+							{ "path": "./packages/b" }
+						]
+					}`,
+				},
+				{
+					path = "/mono/packages/a/tsconfig.json",
+					body = `{
+						"include": ["src/**/*"],
+						"references": [
+							{ "path": "../shared" },
+							{ "path": "../.." }
+						]
+					}`,
+				},
+				{
+					path = "/mono/packages/b/tsconfig.json",
+					body = `{
+						"include": ["src/**/*"],
+						"references": [
+							{ "path": "../shared" }
+						]
+					}`,
+				},
+				{
+					path = "/mono/packages/shared/tsconfig.json",
+					body = `{
+						"include": ["index.ts"],
+						"references": [
+							{ "path": "../a" }
+						]
+					}`,
+				},
+			},
+		}
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		configs, has_err := collect_project_tsconfigs(&a, "/mono/tsconfig.json", &bag, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		}, context.allocator)
+		testing.expect(t, !has_err)
+		testing.expect_value(t, len(bag.items), 0)
+		testing.expect_value(t, len(configs), 4)
+		testing.expect_value(t, configs[0], "/mono/tsconfig.json")
+		testing.expect_value(t, configs[1], "/mono/packages/a/tsconfig.json")
+		testing.expect_value(t, configs[2], "/mono/packages/shared/tsconfig.json")
+		testing.expect_value(t, configs[3], "/mono/packages/b/tsconfig.json")
+	}
+
+	// 3. Missing reference target reports `tsconfig.reference_not_found`.
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/bad/tsconfig.json",
+					body = `{
+						"files": [],
+						"references": [{ "path": "./tsconfig.missing.json" }]
+					}`,
+				},
+			},
+		}
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		configs, has_err := collect_project_tsconfigs(&a, "/bad/tsconfig.json", &bag, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		}, context.allocator)
+		testing.expect(t, has_err)
+		testing.expect_value(t, len(configs), 0)
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.reference_not_found"))
+	}
+}

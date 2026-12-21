@@ -1004,6 +1004,18 @@ _resolve_and_check_type_args_buf :: proc(
 				continue
 			}
 			inst_constraint := instantiate_type(c, tp.constraint, mapper)
+			// In `Foo<infer U>`, an unconstrained `infer U` pattern variable inherits `Foo`'s
+			// concrete type-parameter constraint instead of triggering a constraint error!
+			if ta_node != nil && i < len(ta_node.params) {
+				if _, is_infer := ta_node.params[i].(^ast.Ts_Infer_Type); is_infer {
+					if infer_tp := ct.store_type_param(&c.store, args[i]); infer_tp != nil && infer_tp.constraint == ct.TYPE_NONE {
+						if inst_constraint != ct.TYPE_NONE && inst_constraint != args[i] && !could_contain_type_variables(c, inst_constraint) {
+							infer_tp.constraint = inst_constraint
+						}
+						continue
+					}
+				}
+			}
 			if !is_type_assignable_to(c, args[i], inst_constraint) {
 				arg_span := ast.ts_type_span(ta_node.params[i])
 				emit_assign_error(c, file_id, arg_span, diag.DIAG_T_TYPE_ARG_CONSTRAINT, args[i], inst_constraint, "type_arg_constraint")

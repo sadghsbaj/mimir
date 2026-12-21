@@ -712,6 +712,25 @@ source_id_for_file :: #force_inline proc "contextless" (c: ^Checker, file_id: bi
 	return f.sf.id
 }
 
+// Return true iff diagnostics emitted for `file_id` should be suppressed
+// (all standard lib files, plus declaration files / external libs under `skipLibCheck`).
+@(private = "package", require_results)
+_should_suppress_diags_for_file :: proc "contextless" (c: ^Checker, file_id: binder.File_Id) -> bool {
+	if c == nil || c.prog == nil || file_id == binder.FILE_ID_NONE {
+		return false
+	}
+	if int(file_id) < len(c.prog.files) {
+		meta := c.prog.files[file_id]
+		if meta.kind == .Lib {
+			return true
+		}
+		if c.opts.skip_lib_check && (meta.is_declaration_file || meta.is_external_lib) {
+			return true
+		}
+	}
+	return false
+}
+
 @(private = "package")
 emit_diag :: proc(
 	c: ^Checker,
@@ -724,7 +743,7 @@ emit_diag :: proc(
 	hint: string = "",
 	severity: diag.Severity = .Error,
 ) {
-	if c == nil || c.diags == nil {
+	if c == nil || c.diags == nil || _should_suppress_diags_for_file(c, file_id) {
 		return
 	}
 	diag.bag_push(c.diags, diag.Diagnostic{
@@ -750,7 +769,7 @@ emit_assign_error :: proc(
 	tag: string = "type_not_assignable",
 	hint: string = "",
 ) {
-	if c == nil || c.diags == nil {
+	if c == nil || c.diags == nil || _should_suppress_diags_for_file(c, file_id) {
 		return
 	}
 	exp_str := type_string(c, target)

@@ -622,31 +622,39 @@ _create_interface_shell :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Ty
 		ct.store_object(&c.store, obj_id).this_type = this_tp
 	}
 
-	// Resolve type parameters from first declaration that has them, and unify type-param symbols
-	// across ALL merged declarations (e.g. lib.es5.d.ts + lib.es2015.d.ts + declare global/module).
+	// Resolve type parameters from the merged declaration with the largest arity (handles merged
+	// generic interfaces where a later declaration adds defaulted type parameters, e.g. `Foo<A>`
+	// merged with `Foo<A, B = undefined>`), and unify type-param symbols across ALL declarations.
+	best_tp_decl: ^ast.Ts_Type_Parameter_Declaration = nil
+	best_tp_file := binder.FILE_ID_NONE
+	best_tp_len := 0
 	for ref in sym.declarations {
 		f := binder.get_file(c.pb, ref.file)
 		if f == nil || int(ref.node) >= len(f.nodes) {
 			continue
 		}
 		if iface, ok := f.nodes[ref.node].(^ast.Ts_Interface_Declaration); ok && iface != nil {
-			if iface.type_parameters != nil && len(iface.type_parameters.params) > 0 {
-				save_diags := c.diags
-				if _should_suppress_diags_for_file(c, ref.file) {
-					c.diags = nil
-				}
-				tparams := _resolve_type_param_list(c, ref.file, iface.type_parameters)
-				c.diags = save_diags
-				defer delete(tparams, c.heap_alloc)
-				if len(tparams) > 0 {
-					tp_copy, _ := make([]ct.Type_Id, len(tparams), c.store.alloc)
-					copy(tp_copy, tparams)
-					ct.store_object(&c.store, obj_id).type_params = tp_copy
-					ct.store_header(&c.store, obj_id).object_flags += {.Is_Generic_Object_Type}
-					_unify_merged_type_params(c, sym, tp_copy)
-				}
-				break
+			if iface.type_parameters != nil && len(iface.type_parameters.params) > best_tp_len {
+				best_tp_decl = iface.type_parameters
+				best_tp_file = ref.file
+				best_tp_len = len(iface.type_parameters.params)
 			}
+		}
+	}
+	if best_tp_decl != nil {
+		save_diags := c.diags
+		if _should_suppress_diags_for_file(c, best_tp_file) {
+			c.diags = nil
+		}
+		tparams := _resolve_type_param_list(c, best_tp_file, best_tp_decl)
+		c.diags = save_diags
+		defer delete(tparams, c.heap_alloc)
+		if len(tparams) > 0 {
+			tp_copy, _ := make([]ct.Type_Id, len(tparams), c.store.alloc)
+			copy(tp_copy, tparams)
+			ct.store_object(&c.store, obj_id).type_params = tp_copy
+			ct.store_header(&c.store, obj_id).object_flags += {.Is_Generic_Object_Type}
+			_unify_merged_type_params(c, sym, tp_copy)
 		}
 	}
 	return obj_id
@@ -3166,25 +3174,6 @@ _resolve_wildcard_ambient_alias :: proc(
 		}
 	}
 	return binder.SYMBOL_ID_NONE, false
-}
-
-// Return true iff diagnostics emitted while lazily resolving symbols inside `file_id`
-// should be suppressed (all standard lib files, plus `.d.ts` files under `skipLibCheck`).
-@(private = "file", require_results)
-_should_suppress_diags_for_file :: proc "contextless" (c: ^Checker, file_id: binder.File_Id) -> bool {
-	if c == nil || c.prog == nil || file_id == binder.FILE_ID_NONE {
-		return false
-	}
-	if int(file_id) < len(c.prog.files) {
-		meta := c.prog.files[file_id]
-		if meta.kind == .Lib {
-			return true
-		}
-		if c.opts.skip_lib_check && (meta.is_declaration_file || meta.is_external_lib) {
-			return true
-		}
-	}
-	return false
 }
 
 // Rebind method-level generic type parameters whose constraint or default references an outer
