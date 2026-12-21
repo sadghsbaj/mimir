@@ -562,7 +562,7 @@ _check_unnecessary_as_expr :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_As_Expr) {
 
 // Part (b2): `<T>expr` where `expr` already has type identical to `T`.
 @(private = "package")
-_check_unnecessary_type_assertion :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_Type_Assertion) {
+_check_unnecessary_type_assertion :: proc(ctx: ^_Lint_Ctx, wctx: ^ast.Walk_Ctx, e: ^ast.Ts_Type_Assertion) {
 	if e == nil || e.expression == nil || e.type_annotation == nil {
 		return
 	}
@@ -575,6 +575,38 @@ _check_unnecessary_type_assertion :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_Type_Asser
 	if has_fix && ctx.sf != nil && _has_comment_in_range(ctx.sf.text, e.span.start, inner_span.start) {
 		has_fix = false
 	}
+
+	// If removing `<T>` would expose `{...}` / `function` / `class` / `let[` at statement start
+	// or `{...}` as an arrow body, wrap the inner expression in `(` ... `)` atomically.
+	if has_fix && _prefix_deletion_needs_parens(wctx, e, e.expression) {
+		if inner_span.start < e.span.end {
+			edits := [2]diag.Fix_Edit{
+				{span = sp.from_bounds(e.span.start, inner_span.start), replacement = "("},
+				{span = sp.empty_at(e.span.end), replacement = ")"},
+			}
+			_emit_rule_diag_multi(
+				ctx,
+				.Ts_No_Unnecessary_Type_Assertion,
+				e.span,
+				"expression without redundant type assertion",
+				"redundant angle-bracket type assertion",
+				"expression already has the asserted type; remove the type assertion",
+				edits[:],
+				.Safe,
+			)
+		} else {
+			_emit_rule_diag(
+				ctx,
+				.Ts_No_Unnecessary_Type_Assertion,
+				e.span,
+				"expression without redundant type assertion",
+				"redundant angle-bracket type assertion",
+				"expression already has the asserted type; remove the type assertion",
+			)
+		}
+		return
+	}
+
 	// Prevent token/operator pasting on `return<number>n` -> `return n`, `a-<number>-x` -> `a -x`, etc.
 	repl := _deletion_replacement(ctx.sf.text, e.span.start, inner_span.start) if (has_fix && ctx.sf != nil) else ""
 	fix_edit := diag.Fix_Edit{

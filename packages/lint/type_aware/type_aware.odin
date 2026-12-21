@@ -549,7 +549,7 @@ _enter_node :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control
 
 	case ^ast.Await_Expr:
 		if n != nil && ctx.en_await_thenable {
-			_check_await_thenable(ctx, n)
+			_check_await_thenable(ctx, wctx, n)
 		}
 
 	case ^ast.Return_Stmt:
@@ -594,7 +594,7 @@ _enter_node :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control
 
 	case ^ast.Ts_Type_Assertion:
 		if n != nil && ctx.en_unnecessary_assert {
-			_check_unnecessary_type_assertion(ctx, n)
+			_check_unnecessary_type_assertion(ctx, wctx, n)
 		}
 	}
 
@@ -718,16 +718,18 @@ _emit_rule_diag_edits :: proc(
 		hint      = hint,
 	}
 
-	if len(edits) > 0 {
-		inline_buf: [8]diag.Fix_Edit = ---
-		heap_buf: []diag.Fix_Edit
-		defer if len(heap_buf) > 0 {
-			delete(heap_buf, ctx.work_alloc)
-		}
+	// Hoist edit buffers and defer to procedure scope so they stay live across `diag.bag_push`.
+	inline_buf: [8]diag.Fix_Edit = ---
+	heap_buf: []diag.Fix_Edit
+	defer if len(heap_buf) > 0 {
+		delete(heap_buf, ctx.work_alloc)
+	}
 
+	if len(edits) > 0 {
 		dst: []diag.Fix_Edit
 		if len(edits) <= len(inline_buf) {
-			// Safe: `local_bag.owns_cloned_strings` synchronously deep-clones `dst` inside `bag_push`.
+			// Safe: `inline_buf` lives until procedure return and `local_bag.owns_cloned_strings`
+			// synchronously deep-clones `dst` inside `bag_push`.
 			dst = ([^]diag.Fix_Edit)(rawptr(&inline_buf[0]))[:len(edits)]
 		} else {
 			alloc_buf, alloc_err := make([]diag.Fix_Edit, len(edits), ctx.work_alloc)
@@ -747,7 +749,6 @@ _emit_rule_diag_edits :: proc(
 				edits_ok = _validate_plain_fix_edits(edits, dst)
 			}
 			if edits_ok {
-				// Safe: `local_bag.owns_cloned_strings` synchronously deep-clones `dst` on `bag_push`.
 				diag.diag_set_fixes(&d, dst, fix_safety)
 			}
 		}
@@ -980,19 +981,20 @@ _is_closure_mutated_ident :: proc(ctx: ^_Lint_Ctx, id: ^ast.Ident_Ref) -> bool {
 }
 
 // =============================================================================
-// Shared Autofix Token-Fusion & Comment-Safety Helpers
+// Shared Autofix Token-Fusion, Statement-Ambiguity & Comment-Safety Helpers
 // =============================================================================
 
 @(private = "package", require_results)
 _is_word_byte :: #force_inline proc "contextless" (b: u8) -> bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 0x80
 }
 
 // Return true iff deleting the span between `prev` and `next` would fuse adjacent tokens or
-// operators into a different lexical token (`return`+`n`, `+`+`+`, `-`+`-`, `/`+`/`, `/`+`*`, `<`+`!`).
+// operators into a different lexical token (`return`+`n`, `return`+`π`, `return`+`\uXXXX`,
+// `+`+`+`, `-`+`-`, `/`+`/`, `/`+`*`, `<`+`!`, `<`+`<`).
 @(private = "package", require_results)
 _needs_space_between :: #force_inline proc "contextless" (prev, next: u8) -> bool {
-	if _is_word_byte(prev) && _is_word_byte(next) {
+	if _is_word_byte(prev) && (_is_word_byte(next) || next == '\\') {
 		return true
 	}
 	switch prev {
@@ -1003,7 +1005,7 @@ _needs_space_between :: #force_inline proc "contextless" (prev, next: u8) -> boo
 	case '/':
 		return next == '/' || next == '*'
 	case '<':
-		return next == '!'
+		return next == '!' || next == '<'
 	}
 	return false
 }
@@ -1019,17 +1021,265 @@ _deletion_replacement :: #force_inline proc "contextless" (src: string, del_star
 	return ""
 }
 
-// Return true iff `[start, end)` in `src` contains a `//` or `/*` comment outside string literals.
+// Return true iff deleting a prefix (`<T>` / `await`) from `current_node` with inner operand
+// `inner` would expose an unparenthesized `{...}`, `function`, `class`, or `let[` at statement
+// start or `{...}` as an expression-bodied arrow function body.
+@(private = "package", require_results)
+_prefix_deletion_needs_parens :: proc "contextless" (
+	wctx: ^ast.Walk_Ctx,
+	current_node: ast.Ast_Node,
+	inner: ast.Expr,
+) -> bool {
+	if wctx == nil || inner == nil {
+		return false
+	}
+
+	is_obj_start := false
+	is_stmt_only_danger := false
+
+	cur := inner
+	for _ in 0 ..< 64 {
+		if cur == nil {
+			break
+		}
+		#partial switch e in cur {
+		case ^ast.Paren_Expr:
+			return false
+		case ^ast.Object_Expr:
+			is_obj_start = true
+			cur = nil
+		case ^ast.Function_Node, ^ast.Class_Node:
+			is_stmt_only_danger = true
+			cur = nil
+		case ^ast.Computed_Member_Expr:
+			if e != nil {
+				if id, ok := e.object.(^ast.Ident_Ref); ok && id != nil && id.name == "let" {
+					is_stmt_only_danger = true
+					cur = nil
+				} else {
+					cur = e.object
+				}
+			} else {
+				cur = nil
+			}
+		case ^ast.Static_Member_Expr:
+			cur = e.object if e != nil else nil
+		case ^ast.Private_Field_Expr:
+			cur = e.object if e != nil else nil
+		case ^ast.Call_Expr:
+			cur = e.callee if e != nil else nil
+		case ^ast.Tagged_Template_Expr:
+			cur = e.tag if e != nil else nil
+		case ^ast.Ts_Non_Null_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Ts_As_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Ts_Satisfies_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Ts_Instantiation_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Chain_Expr:
+			if e != nil {
+				switch ce in e.expression {
+				case ^ast.Call_Expr:
+					cur = ce
+				case ^ast.Ts_Non_Null_Expr:
+					cur = ce
+				case ^ast.Computed_Member_Expr:
+					cur = ce
+				case ^ast.Static_Member_Expr:
+					cur = ce
+				case ^ast.Private_Field_Expr:
+					cur = ce
+				}
+			} else {
+				cur = nil
+			}
+		case ^ast.Update_Expr:
+			if e != nil && !e.prefix {
+				#partial switch arg in e.argument {
+				case ^ast.Ident_Ref:
+					cur = arg
+				case ^ast.Static_Member_Expr:
+					cur = arg
+				case ^ast.Computed_Member_Expr:
+					cur = arg
+				case ^ast.Private_Field_Expr:
+					cur = arg
+				case:
+					cur = nil
+				}
+			} else {
+				cur = nil
+			}
+		case ^ast.Binary_Expr:
+			cur = e.left if e != nil else nil
+		case ^ast.Logical_Expr:
+			cur = e.left if e != nil else nil
+		case ^ast.Conditional_Expr:
+			cur = e.test if e != nil else nil
+		case ^ast.Sequence_Expr:
+			cur = e.expressions[0] if (e != nil && len(e.expressions) > 0) else nil
+		case ^ast.Assignment_Expr:
+			if e != nil {
+				#partial switch lhs in e.left {
+				case ^ast.Ident_Ref:
+					cur = lhs
+				case ^ast.Static_Member_Expr:
+					cur = lhs
+				case ^ast.Computed_Member_Expr:
+					cur = lhs
+				case ^ast.Private_Field_Expr:
+					cur = lhs
+				case:
+					cur = nil
+				}
+			} else {
+				cur = nil
+			}
+		case:
+			cur = nil
+		}
+	}
+
+	if !is_obj_start && !is_stmt_only_danger {
+		return false
+	}
+
+	child_ptr := ast.node_rawptr(current_node)
+	for depth in 0 ..< 64 {
+		anc, ok := ast.walk_ctx_ancestor(wctx, depth)
+		if !ok {
+			return false
+		}
+		#partial switch p in anc {
+		case ^ast.Expr_Stmt:
+			return p != nil && ast.expr_rawptr(p.expression) == child_ptr
+		case ^ast.Arrow_Function_Expr:
+			if p != nil {
+				if body_e, is_expr := p.body.(ast.Expr); is_expr && ast.expr_rawptr(body_e) == child_ptr {
+					return is_obj_start
+				}
+			}
+			return false
+		case ^ast.Binary_Expr:
+			if p == nil || ast.expr_rawptr(p.left) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Logical_Expr:
+			if p == nil || ast.expr_rawptr(p.left) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Conditional_Expr:
+			if p == nil || ast.expr_rawptr(p.test) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Sequence_Expr:
+			if p == nil || len(p.expressions) == 0 || ast.expr_rawptr(p.expressions[0]) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Ts_As_Expr:
+			if p == nil || ast.expr_rawptr(p.expression) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Ts_Satisfies_Expr:
+			if p == nil || ast.expr_rawptr(p.expression) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Ts_Non_Null_Expr:
+			if p == nil || ast.expr_rawptr(p.expression) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Static_Member_Expr:
+			if p == nil || ast.expr_rawptr(p.object) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Computed_Member_Expr:
+			if p == nil || ast.expr_rawptr(p.object) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Call_Expr:
+			if p == nil || ast.expr_rawptr(p.callee) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Chain_Expr:
+			if p == nil {
+				return false
+			}
+			ce_ptr: rawptr
+			switch ce in p.expression {
+			case ^ast.Call_Expr:
+				ce_ptr = rawptr(ce)
+			case ^ast.Ts_Non_Null_Expr:
+				ce_ptr = rawptr(ce)
+			case ^ast.Computed_Member_Expr:
+				ce_ptr = rawptr(ce)
+			case ^ast.Static_Member_Expr:
+				ce_ptr = rawptr(ce)
+			case ^ast.Private_Field_Expr:
+				ce_ptr = rawptr(ce)
+			}
+			if ce_ptr != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+// Return true iff `[start, end)` in `src` contains a `//` or `/*` comment outside string/template
+// literal text (still detecting comments inside template literal `${ ... }` interpolations).
 @(private = "package", require_results)
 _has_comment_in_range :: proc "contextless" (src: string, start, end: u32) -> bool {
 	if start >= end || int(end) > len(src) {
 		return false
 	}
+	tmpl_braces: [16]int
+	tmpl_depth := 0
+	in_tmpl_text := false
+
 	i := int(start)
 	limit := int(end)
 	for i < limit {
+		if in_tmpl_text {
+			b := src[i]
+			if b == '\\' {
+				i += 2
+				continue
+			}
+			if b == '`' {
+				in_tmpl_text = false
+				i += 1
+				continue
+			}
+			if b == '$' && i + 1 < limit && src[i + 1] == '{' {
+				if tmpl_depth < len(tmpl_braces) {
+					tmpl_braces[tmpl_depth] = 0
+					tmpl_depth += 1
+				}
+				in_tmpl_text = false
+				i += 2
+				continue
+			}
+			i += 1
+			continue
+		}
+
 		b := src[i]
-		if b == '"' || b == '\'' || b == '`' {
+		if b == '"' || b == '\'' {
 			quote := b
 			i += 1
 			for i < limit {
@@ -1043,6 +1293,26 @@ _has_comment_in_range :: proc "contextless" (src: string, start, end: u32) -> bo
 				}
 				i += 1
 			}
+			continue
+		}
+		if b == '`' {
+			in_tmpl_text = true
+			i += 1
+			continue
+		}
+		if b == '{' && tmpl_depth > 0 {
+			tmpl_braces[tmpl_depth - 1] += 1
+			i += 1
+			continue
+		}
+		if b == '}' && tmpl_depth > 0 {
+			if tmpl_braces[tmpl_depth - 1] > 0 {
+				tmpl_braces[tmpl_depth - 1] -= 1
+			} else {
+				tmpl_depth -= 1
+				in_tmpl_text = true
+			}
+			i += 1
 			continue
 		}
 		if b == '/' && i + 1 < limit {
@@ -1166,11 +1436,16 @@ _remap_fix_edit_svelte :: proc "contextless" (
 		return {}, false
 	}
 	e := entries[idx]
-	// Reject ambiguous zero-width insertion sitting on the seam between two disjoint host regions.
+	// Reject ambiguous zero-width insertion sitting on a seam after a disjoint or non-1:1 entry.
 	if ed.span.start == ed.span.end && idx > 0 && ed.span.start == e.gen_start {
 		prev := entries[idx - 1]
-		if prev.gen_end == ed.span.start && prev.orig_end != e.orig_start {
-			return {}, false
+		if prev.gen_end == ed.span.start {
+			if prev.orig_end != e.orig_start ||
+				prev.gen_end <= prev.gen_start ||
+				prev.orig_end <= prev.orig_start ||
+				(prev.gen_end - prev.gen_start) != (prev.orig_end - prev.orig_start) {
+				return {}, false
+			}
 		}
 	}
 	if e.gen_end <= e.gen_start || e.orig_end <= e.orig_start {
@@ -1221,11 +1496,16 @@ _remap_fix_edit_astro :: proc "contextless" (
 		return {}, false
 	}
 	e := entries[idx]
-	// Reject ambiguous zero-width insertion sitting on the seam between two disjoint host regions.
+	// Reject ambiguous zero-width insertion sitting on a seam after a disjoint or non-1:1 entry.
 	if ed.span.start == ed.span.end && idx > 0 && ed.span.start == e.gen_start {
 		prev := entries[idx - 1]
-		if prev.gen_end == ed.span.start && prev.orig_end != e.orig_start {
-			return {}, false
+		if prev.gen_end == ed.span.start {
+			if prev.orig_end != e.orig_start ||
+				prev.gen_end <= prev.gen_start ||
+				prev.orig_end <= prev.orig_start ||
+				(prev.gen_end - prev.gen_start) != (prev.orig_end - prev.orig_start) {
+				return {}, false
+			}
 		}
 	}
 	if e.gen_end <= e.gen_start || e.orig_end <= e.orig_start {
@@ -1246,7 +1526,7 @@ _remap_fix_edit_astro :: proc "contextless" (
 }
 
 // Atomically remap all edits of a Svelte fix; returns false if any edit fails strict 1:1
-// remapping or violates host-coordinate ordering.
+// remapping, spans multiple/non-1:1 entries, overlaps an ignore range, or violates ordering.
 @(private = "package", require_results)
 _remap_fix_edits_svelte :: proc "contextless" (
 	sm: ^svelte_check.Span_Map,
@@ -1255,6 +1535,20 @@ _remap_fix_edits_svelte :: proc "contextless" (
 ) -> bool {
 	if len(edits) == 0 || len(out_buf) < len(edits) {
 		return false
+	}
+	if len(edits) > 1 {
+		for ed, i in edits {
+			if !sp.is_valid(ed.span) {
+				return false
+			}
+			if i > 0 && !_ordered_pair_ok(edits[i - 1].span, ed.span) {
+				return false
+			}
+		}
+		enclosing := sp.from_bounds(edits[0].span.start, edits[len(edits) - 1].span.end)
+		if _, enc_ok := _remap_fix_edit_svelte(sm, diag.Fix_Edit{span = enclosing}); !enc_ok {
+			return false
+		}
 	}
 	for ed, i in edits {
 		remapped, ok := _remap_fix_edit_svelte(sm, ed)
@@ -1270,7 +1564,7 @@ _remap_fix_edits_svelte :: proc "contextless" (
 }
 
 // Atomically remap all edits of an Astro fix; returns false if any edit fails strict 1:1
-// remapping or violates host-coordinate ordering.
+// remapping, spans multiple/non-1:1 entries, overlaps an ignore range, or violates ordering.
 @(private = "package", require_results)
 _remap_fix_edits_astro :: proc "contextless" (
 	sm: ^astro_check.Span_Map,
@@ -1279,6 +1573,20 @@ _remap_fix_edits_astro :: proc "contextless" (
 ) -> bool {
 	if len(edits) == 0 || len(out_buf) < len(edits) {
 		return false
+	}
+	if len(edits) > 1 {
+		for ed, i in edits {
+			if !sp.is_valid(ed.span) {
+				return false
+			}
+			if i > 0 && !_ordered_pair_ok(edits[i - 1].span, ed.span) {
+				return false
+			}
+		}
+		enclosing := sp.from_bounds(edits[0].span.start, edits[len(edits) - 1].span.end)
+		if _, enc_ok := _remap_fix_edit_astro(sm, diag.Fix_Edit{span = enclosing}); !enc_ok {
+			return false
+		}
 	}
 	for ed, i in edits {
 		remapped, ok := _remap_fix_edit_astro(sm, ed)

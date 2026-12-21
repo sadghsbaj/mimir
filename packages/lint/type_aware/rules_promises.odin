@@ -388,7 +388,7 @@ _arg_returns_promise :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -> bool {
 // =============================================================================
 
 @(private = "package")
-_check_await_thenable :: proc(ctx: ^_Lint_Ctx, aw: ^ast.Await_Expr) {
+_check_await_thenable :: proc(ctx: ^_Lint_Ctx, wctx: ^ast.Walk_Ctx, aw: ^ast.Await_Expr) {
 	if aw == nil || aw.argument == nil {
 		return
 	}
@@ -413,6 +413,38 @@ _check_await_thenable :: proc(ctx: ^_Lint_Ctx, aw: ^ast.Await_Expr) {
 	if has_fix && ctx.sf != nil && _has_comment_in_range(ctx.sf.text, aw.span.start, arg_span.start) {
 		has_fix = false
 	}
+
+	// If removing `await` would expose `{...}` / `function` / `class` / `let[` at statement start
+	// or `{...}` as an arrow body, wrap the inner expression in `(` ... `)` atomically.
+	if has_fix && _prefix_deletion_needs_parens(wctx, aw, aw.argument) {
+		if arg_span.start < aw.span.end {
+			edits := [2]diag.Fix_Edit{
+				{span = sp.from_bounds(aw.span.start, arg_span.start), replacement = "("},
+				{span = sp.empty_at(aw.span.end), replacement = ")"},
+			}
+			_emit_rule_diag_multi(
+				ctx,
+				.Ts_Await_Thenable,
+				aw.span,
+				"Promise or Thenable",
+				found_str,
+				"remove redundant 'await' on non-Thenable value",
+				edits[:],
+				.Suggestion,
+			)
+		} else {
+			_emit_rule_diag(
+				ctx,
+				.Ts_Await_Thenable,
+				aw.span,
+				"Promise or Thenable",
+				found_str,
+				"remove redundant 'await' on non-Thenable value",
+			)
+		}
+		return
+	}
+
 	repl := _deletion_replacement(ctx.sf.text, aw.span.start, arg_span.start) if (has_fix && ctx.sf != nil) else ""
 	fix_edit := diag.Fix_Edit{
 		span        = sp.from_bounds(aw.span.start, arg_span.start),

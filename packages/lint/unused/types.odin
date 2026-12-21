@@ -141,6 +141,13 @@ Import_Ref_Kind :: enum u8 {
 }
 
 @(private = "package")
+Glob_Import_Call :: struct {
+	positives: []string,
+	negatives: []string,
+	span:      sp.Span,
+}
+
+@(private = "package")
 Import_Ref :: struct {
 	specifier:            string,
 	imported_name:        string,
@@ -151,7 +158,6 @@ Import_Ref :: struct {
 	kind:                 Import_Ref_Kind,
 	is_type:              bool,
 	ns_escaped:           bool,
-	is_glob:              bool,
 	resolved_via_baseurl: bool,
 }
 
@@ -180,6 +186,7 @@ File_Module_Info :: struct {
 	rel_path:            string,
 	pkg_rel_path:        string,
 	imports:             []Import_Ref,
+	glob_calls:          []Glob_Import_Call,
 	exports:             []Export_Decl,
 	duplicate_exports:   []Duplicate_Export_Info,
 	export_used:         []bool,

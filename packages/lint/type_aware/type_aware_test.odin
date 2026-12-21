@@ -1531,3 +1531,193 @@ function keepUrlFix(u: Endpoint) {
 		_expect_1pass_fix(t, src, &rules, .Safe_Only, expected[:], "string literal with // in type assertion", alloc)
 	}
 }
+
+@(test)
+test_redteam_blockers_multi_edit_lifetime_and_host_seams :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// BLOCKER 1: ASan lifetime verification for both inline (`len(edits) <= 8`) and heap (`len(edits) > 8`) paths
+	// in `_emit_rule_diag_multi` (previously suffered block-scoped defer UAF & stack-use-after-scope!).
+	{
+		rules := _only_rule(.Ts_No_Floating_Promises)
+		local_bag: diag.Diag_Bag
+		_ = diag.bag_init(&local_bag, diag.Bag_Options{unlimited = true}, alloc)
+		local_bag.owns_cloned_strings = true
+		defer diag.bag_destroy(&local_bag)
+
+		ctx := _Lint_Ctx{
+			rules      = &rules,
+			bag        = &local_bag,
+			work_alloc = alloc,
+		}
+
+		// Inline path (2 edits <= 8).
+		inline_edits := [2]diag.Fix_Edit{
+			{span = sp.empty_at(0), replacement = "void ("},
+			{span = sp.empty_at(10), replacement = ")"},
+		}
+		_emit_rule_diag_multi(&ctx, .Ts_No_Floating_Promises, sp.from_bounds(0, 10), "exp", "found", "hint", inline_edits[:], .Suggestion)
+
+		// Heap path (10 edits > 8).
+		heap_edits: [10]diag.Fix_Edit
+		for i in 0 ..< 10 {
+			off := u32(i * 4)
+			heap_edits[i] = diag.Fix_Edit{span = sp.from_bounds(off, off + 2), replacement = "ok"}
+		}
+		_emit_rule_diag_multi(&ctx, .Ts_No_Floating_Promises, sp.from_bounds(0, 40), "exp", "found", "hint", heap_edits[:], .Suggestion)
+
+		testing.expect_value(t, len(local_bag.items), 2)
+		testing.expect_value(t, len(diag.diag_fix_edits(&local_bag.items[0])), 2)
+		testing.expect_value(t, len(diag.diag_fix_edits(&local_bag.items[1])), 10)
+		testing.expect_value(t, diag.diag_fix_edits(&local_bag.items[1])[9].span, sp.from_bounds(36, 38))
+		testing.expect_value(t, diag.diag_fix_edits(&local_bag.items[1])[9].replacement, "ok")
+	}
+
+	// BLOCKER 2: Multi-edit wrap across 2 disjoint 1:1 entries with glue/gap, enclosing span overlapping
+	// Ignore_Range, and zero-width seam after a non-1:1 entry MUST ALL be rejected (Svelte & Astro)!
+	{
+		s_entries := [?]svelte_check.Span_Map_Entry{
+			// Two 1:1 entries separated by synthetic glue [20, 30).
+			{gen_start = 10, gen_end = 20, orig_start = 100, orig_end = 110},
+			{gen_start = 30, gen_end = 40, orig_start = 120, orig_end = 130},
+			// Non-1:1 entry [50, 70) -> [200, 205) immediately followed by 1:1 [70, 90) -> [205, 225) with matching orig_end == orig_start!
+			{gen_start = 50, gen_end = 70, orig_start = 200, orig_end = 205},
+			{gen_start = 70, gen_end = 90, orig_start = 205, orig_end = 225},
+			// Single 1:1 entry [100, 150) -> [300, 350) with an Ignore_Range [120, 125) inside it.
+			{gen_start = 100, gen_end = 150, orig_start = 300, orig_end = 350},
+		}
+		s_ignores := [?]svelte_check.Ignore_Range{
+			{gen_start = 120, gen_end = 125},
+		}
+		sm := svelte_check.Span_Map{entries = s_entries[:], ignore_ranges = s_ignores[:]}
+		out_buf: [2]diag.Fix_Edit
+
+		// 2a. Multi-edit wrap spanning 2 disjoint 1:1 entries across glue [12, 38): MUST REJECT!
+		cross_glue := [2]diag.Fix_Edit{
+			{span = sp.empty_at(12), replacement = "void ("},
+			{span = sp.empty_at(38), replacement = ")"},
+		}
+		testing.expect(t, !_remap_fix_edits_svelte(&sm, cross_glue[:], out_buf[:]), "svelte: multi-edit across disjoint 1:1 entries with glue must be rejected")
+
+		// 2b. Multi-edit wrap inside single 1:1 entry whose enclosing span [105, 140) crosses Ignore_Range [120, 125): MUST REJECT!
+		cross_ignore := [2]diag.Fix_Edit{
+			{span = sp.empty_at(105), replacement = "await ("},
+			{span = sp.empty_at(140), replacement = ")"},
+		}
+		testing.expect(t, !_remap_fix_edits_svelte(&sm, cross_ignore[:], out_buf[:]), "svelte: multi-edit enclosing ignore range must be rejected")
+
+		// 2c. Zero-width edit sitting on seam [70, 70) right after non-1:1 entry [50, 70)->[200, 205): MUST REJECT!
+		_, ok_seam := _remap_fix_edit_svelte(&sm, diag.Fix_Edit{span = sp.empty_at(70), replacement = "void "})
+		testing.expect(t, !ok_seam, "svelte: zero-width edit on seam after non-1:1 entry must be rejected")
+	}
+
+	{
+		a_entries := [?]astro_check.Span_Map_Entry{
+			{gen_start = 10, gen_end = 20, orig_start = 100, orig_end = 110},
+			{gen_start = 30, gen_end = 40, orig_start = 120, orig_end = 130},
+			{gen_start = 50, gen_end = 70, orig_start = 200, orig_end = 205},
+			{gen_start = 70, gen_end = 90, orig_start = 205, orig_end = 225},
+			{gen_start = 100, gen_end = 150, orig_start = 300, orig_end = 350},
+		}
+		a_ignores := [?]astro_check.Ignore_Range{
+			{gen_start = 120, gen_end = 125},
+		}
+		am := astro_check.Span_Map{entries = a_entries[:], ignore_ranges = a_ignores[:]}
+		out_buf: [2]diag.Fix_Edit
+
+		cross_glue := [2]diag.Fix_Edit{
+			{span = sp.empty_at(12), replacement = "void ("},
+			{span = sp.empty_at(38), replacement = ")"},
+		}
+		testing.expect(t, !_remap_fix_edits_astro(&am, cross_glue[:], out_buf[:]), "astro: multi-edit across disjoint 1:1 entries with glue must be rejected")
+
+		cross_ignore := [2]diag.Fix_Edit{
+			{span = sp.empty_at(105), replacement = "await ("},
+			{span = sp.empty_at(140), replacement = ")"},
+		}
+		testing.expect(t, !_remap_fix_edits_astro(&am, cross_ignore[:], out_buf[:]), "astro: multi-edit enclosing ignore range must be rejected")
+
+		_, ok_seam := _remap_fix_edit_astro(&am, diag.Fix_Edit{span = sp.empty_at(70), replacement = "void "})
+		testing.expect(t, !ok_seam, "astro: zero-width edit on seam after non-1:1 entry must be rejected")
+	}
+}
+
+@(test)
+test_redteam_statement_start_arrow_body_unicode_and_template_comments :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// BLOCKER 3: Statement-start & expression-bodied arrow deletion safety (`<T>` and `await`).
+	{
+		rules := _only_rule(.Ts_No_Unnecessary_Type_Assertion)
+		src := `
+const f = () => <number>{ a: 1 }.a;
+<number>{ a: 1, b: 2 }.a;
+<number>function(): number { return 1; }();
+<string>class { static k = "v"; }.k;
+const g = () => <number>({ a: 1 }.a);
+void [f, g];
+`
+		expected := [?]string{
+			"const f = () => ({ a: 1 }.a);",
+			"({ a: 1, b: 2 }.a);",
+			"(function(): number { return 1; }());",
+			`(class { static k = "v"; }.k);`,
+			"const g = () => ({ a: 1 }.a);",
+		}
+		_expect_1pass_fix(t, src, &rules, .Safe_Only, expected[:], "type-assertion statement-start & arrow-body parens", alloc)
+	}
+
+	{
+		rules := _only_rule(.Ts_Await_Thenable)
+		src := `
+const f = async () => await { a: 1 };
+async function stmtForms() {
+	await { a: 1, b: 2 };
+	await function() {};
+	await class {};
+}
+void [f, stmtForms];
+`
+		expected := [?]string{
+			"const f = async () => ({ a: 1 });",
+			"({ a: 1, b: 2 });",
+			"(function() {});",
+			"(class {});",
+		}
+		_expect_1pass_fix(t, src, &rules, .Include_Suggestions, expected[:], "await-thenable statement-start & arrow-body parens", alloc)
+	}
+
+	// MINOR 1: `<` + `<` operator fusion (`a<await<number>b` -> `a< <number>b`), Unicode word bytes (`return<number>π;`, `π!in obj`).
+	{
+		testing.expect(t, _needs_space_between('<', '<'))
+		testing.expect(t, _needs_space_between('n', '\\'))
+		testing.expect(t, _needs_space_between('n', 0xCF))
+		testing.expect(t, _needs_space_between(0x80, 'i'))
+
+		rules_aw := _only_rule(.Ts_Await_Thenable)
+		src_lt := `async function f(a: number, b: number) { return a<await<number>b; }`
+		expected_lt := [?]string{"return a< <number>b;"}
+		_expect_1pass_fix(t, src_lt, &rules_aw, .Include_Suggestions, expected_lt[:], "await-thenable < < fusion", alloc)
+
+		rules_ta := _only_rule(.Ts_No_Unnecessary_Type_Assertion)
+		src_uni := "function f(π: number, s: string, obj: Record<string, number>) { const k = s!in obj; if (k) { return<number>π; } return 0; }\n"
+		expected_uni := [?]string{"const k = s in obj;", "return π;"}
+		_expect_1pass_fix(t, src_uni, &rules_ta, .Safe_Only, expected_uni[:], "unicode word-byte token fusion", alloc)
+	}
+
+	// MINOR 2: Comments inside template literal type interpolations `${/* keep */ ...}` MUST be preserved!
+	{
+		rules := _only_rule(.Ts_No_Unnecessary_Type_Assertion)
+		src_keep := "type T = `a${string}`;\nfunction f(v: T) { return v as `a${/* keep */ string}`; }\n"
+		bag := _lint_ts(src_keep, &rules, alloc)
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 1)
+		_, has_fix := diag.diag_fix_safety(&bag.items[0])
+		testing.expect(t, !has_fix, "comment inside template literal ${/* keep */} interpolation must skip autofix")
+
+		// Template literal text containing `//` (URL, NOT a comment) MUST still autofix!
+		src_url := "type U = `https://example.com/${string}`;\nfunction f(v: U) { return v as `https://example.com/${string}`; }\n"
+		expected_url := [?]string{"return v;"}
+		_expect_1pass_fix(t, src_url, &rules, .Safe_Only, expected_url[:], "template literal URL without comments still autofixes", alloc)
+	}
+}
