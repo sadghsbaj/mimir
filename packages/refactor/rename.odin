@@ -68,23 +68,43 @@ run_rename :: proc(
 	}
 	defer delete(abs_root, alloc)
 
-	db_path, db_ok := _rename_resolve_map_db_path(abs_root, opts, alloc)
+	db_path, lock_path, db_ok := _rename_resolve_map_paths(abs_root, opts, alloc)
 	if !db_ok {
 		res.error_detail = _rename_arena_clone(&res.arena_mem, "failed to resolve map index database path")
 		return res, .Invalid_Options
 	}
 	defer delete(db_path, alloc)
+	defer delete(lock_path, alloc)
 
-	// 3. Ensure `mimir_map` SQLite index is freshly synced.
+	// 3. Ensure `mimir_map` SQLite index is freshly synced (B1: refuse stale/read-only cache!).
 	map_opts := mimir_map.Map_Options{
 		project_root = abs_root,
 		cfg          = opts.cfg,
 		cache_dir    = opts.cache_dir,
 		threads      = opts.threads,
 	}
-	if _, sync_err := mimir_map.sync_workspace(map_opts, alloc); sync_err != .None {
+	sync_res, sync_err := mimir_map.sync_workspace(map_opts, alloc)
+	if sync_err != .None {
 		res.error_detail = _rename_arena_clone(&res.arena_mem, "failed to synchronize codebase map index")
 		return res, .Index_Error
+	}
+	if sync_res.readonly_immutable || sync_res.caveats.readonly_immutable {
+		res.error_detail = _rename_arena_clone(&res.arena_mem, "workspace map index is read-only/immutable and cannot be synced; refusing stale rename")
+		return res, .Index_Error
+	}
+	// Verify cache lock is actually writable (catches read-only `.mimir/cache` where `sync_workspace`
+	// silently fell back to read-only open with `immutable=false`!).
+	if lk, lk_ok := sqlite.lock_open(lock_path, alloc); !lk_ok {
+		res.error_detail = _rename_arena_clone(&res.arena_mem, "workspace map cache directory is read-only; refusing rename against potentially stale index")
+		return res, .Index_Error
+	} else {
+		sqlite.lock_close(&lk)
+	}
+	if sync_res.fast_path {
+		if st, st_err := mimir_map.status_workspace(map_opts, alloc); st_err != .None || !st.exists || !st.schema_ok || st.stale {
+			res.error_detail = _rename_arena_clone(&res.arena_mem, "workspace map index is stale and could not be updated; refusing rename")
+			return res, .Index_Error
+		}
 	}
 
 	// 4. Open map SQLite DB read-only for symbol resolution & reference/re-export graph queries.
@@ -141,7 +161,7 @@ run_rename :: proc(
 
 	// 9. Collect ALL affected files (def file + exact ref files + transitive barrel re-export/import graph)
 	//    and ALL unverified heuristic refs (reported transparently, NEVER blindly modified).
-	tasks, tasks_ok := _rename_collect_affected_files(&db, &res.arena_mem, &scratch, abs_root, &canonical)
+	tasks, tasks_ok := _rename_collect_affected_files(&db, &res.arena_mem, &scratch, abs_root, &canonical, alloc)
 	if !tasks_ok {
 		res.error_detail = _rename_arena_clone(&res.arena_mem, "failed to query affected files from codebase map")
 		return res, .Index_Error
@@ -170,6 +190,11 @@ run_rename :: proc(
 		delete(file_bytes, alloc)
 
 		outcome := _rename_plan_file_edits(&res.arena_mem, &scratch, &task, &canonical, opts.new_name, old_src)
+		// B5: Actionable refusal for unsupported constructs discovered at AST level (e.g. Svelte 4 `export let`).
+		if len(outcome.unsupported_reason) > 0 {
+			res.error_detail = _rename_arena_clone(&res.arena_mem, outcome.unsupported_reason)
+			return res, .Unsupported_Kind
+		}
 		if len(outcome.collisions) > 0 {
 			res.collisions = outcome.collisions
 			first := outcome.collisions[0]
@@ -183,6 +208,17 @@ run_rename :: proc(
 				first.reason,
 			)
 			return res, .Scope_Collision
+		}
+
+		// B4: Refuse editing files with pre-existing syntax errors unless `--no-verify` is passed!
+		if !opts.no_verify && outcome.old_parse_errs > 0 {
+			res.error_detail = _rename_arena_fmt(
+				&res.arena_mem,
+				"refusing to rename in '%s': file contains %d pre-existing syntax error(s) (pass --no-verify to override)",
+				task.rel_path,
+				outcome.old_parse_errs,
+			)
+			return res, .Verification_Failed
 		}
 
 		if len(outcome.edits) == 0 {
@@ -205,15 +241,15 @@ run_rename :: proc(
 		}
 
 		// Mandatory in-memory pre-write verification (unless `--no-verify`):
-		// Re-parse modified file buffer with Mimir's real parser and assert ZERO new syntax errors!
+		// Re-parse modified file buffer with Mimir's real parser + semantic early-syntax checks and assert ZERO errors!
 		if !opts.no_verify {
-			new_errs := _rename_count_parse_errors(&scratch, task.abs_path, new_src, task.file_kind)
-			if new_errs > outcome.old_parse_errs {
+			new_errs := _rename_verify_modified_buffer(&scratch, task.abs_path, new_src, task.file_kind)
+			if new_errs > 0 {
 				res.error_detail = _rename_arena_fmt(
 					&res.arena_mem,
-					"pre-write verification failed for '%s': rename introduced %d syntax error(s); aborted with 0 bytes written",
+					"pre-write verification failed for '%s': modified buffer has %d syntax/semantic error(s); aborted with 0 bytes written",
 					task.rel_path,
-					new_errs - outcome.old_parse_errs,
+					new_errs,
 				)
 				return res, .Verification_Failed
 			}
@@ -306,6 +342,38 @@ _rename_resolve_target :: proc(
 		rows := _rename_read_sym_rows(&stmt, scratch, salloc)
 		if len(rows) == 0 {
 			return {}, nil, .Not_Found
+		}
+		// B8b: Disambiguate when multiple distinct symbols share the same short name in one file
+		// (e.g. `class A { foo() {} }` and `class B { foo() {} }` targeted via `file.ts#foo`!),
+		// while still allowing TypeScript declaration merging (`interface Merged` + `const Merged`,
+		// which share the exact same `qualname` in the same file!).
+		if len(rows) > 1 {
+			exact_qual_cnt := 0
+			exact_qual_idx := 0
+			for r, i in rows {
+				if r.qualname == q_raw {
+					if exact_qual_cnt == 0 {
+						exact_qual_idx = i
+					}
+					exact_qual_cnt += 1
+				}
+			}
+			if exact_qual_cnt >= 1 {
+				return _rename_load_canonical_sym(db, out_arena, rows[exact_qual_idx].id, rows[exact_qual_idx].canonical_symbol_id)
+			}
+			// Check if all rows resolve to the same canonical target (e.g. export_alias + declaration).
+			first_cid := rows[0].canonical_symbol_id if rows[0].canonical_symbol_id > 0 else rows[0].id
+			all_same_canonical := true
+			for i in 1 ..< len(rows) {
+				cid := rows[i].canonical_symbol_id if rows[i].canonical_symbol_id > 0 else rows[i].id
+				if cid != first_cid {
+					all_same_canonical = false
+					break
+				}
+			}
+			if !all_same_canonical {
+				return {}, _rename_rows_to_candidates(out_arena, rows), .Ambiguous_Target
+			}
 		}
 		return _rename_load_canonical_sym(db, out_arena, rows[0].id, rows[0].canonical_symbol_id)
 	}
@@ -537,6 +605,7 @@ _rename_collect_affected_files :: proc(
 	scratch: ^arena.Arena,
 	abs_root: string,
 	canonical: ^_Rename_Canonical_Sym,
+	alloc: mem.Allocator,
 ) -> (
 	tasks: []_Rename_File_Task,
 	ok: bool,
@@ -591,17 +660,24 @@ _rename_collect_affected_files :: proc(
 		return nil, false
 	}
 
-	// 2. Exact ref files (`refs.dst_symbol_id == canonical.id AND refs.confidence == 'exact'`).
+	// 2. Exact ref files (`refs.dst_symbol_id == canonical.id` OR merged TS sibling declarations
+	//    sharing `(file_id, qualname)` with `confidence == 'exact'`).
 	{
 		stmt, _, rc := sqlite.prepare(
 			db,
-			"SELECT DISTINCT src_file_id FROM refs WHERE dst_symbol_id = ? AND confidence = 'exact';",
+			`SELECT DISTINCT r.src_file_id
+			FROM refs r
+			JOIN symbols s ON s.id = r.dst_symbol_id
+			WHERE r.confidence = 'exact'
+			  AND (r.dst_symbol_id = ? OR (s.file_id = ? AND s.qualname = ?));`,
 		)
 		if rc != .OK {
 			return nil, false
 		}
 		defer _ = sqlite.finalize(&stmt)
 		_ = sqlite.bind_int64(&stmt, 1, canonical.id)
+		_ = sqlite.bind_int64(&stmt, 2, canonical.file_id)
+		_ = sqlite.bind_text(&stmt, 3, canonical.qualname)
 		for sqlite.step(&stmt) == .ROW {
 			fid := sqlite.column_int64(&stmt, 0)
 			_, _ = ensure_task(db, out_arena, abs_root, fid, fid == canonical.file_id, &task_idx_by_fid, &task_list)
@@ -615,19 +691,24 @@ _rename_collect_affected_files :: proc(
 		canonical.parent_kind == "class"
 
 	BFS_Item :: struct {
-		file_id:     i64,
-		export_name: string,
+		file_id:         i64,
+		export_name:     string,
+		is_container_ns: bool,
 	}
 	queue := make([dynamic]BFS_Item, 0, 16, salloc)
 	visited := make(map[string]struct{}, 32, salloc)
 
-	if canonical.kind == "enummem" && len(canonical.parent_name) > 0 {
-		// For enum members, discover files importing the parent enum so `Enum.OldMember` gets renamed!
-		_, _ = append(&queue, BFS_Item{file_id = canonical.file_id, export_name = canonical.parent_name})
-	} else if !is_class_member && canonical.kind != "cssvar" && !canonical.is_default {
-		// Only propagate unaliased named exports (`export_name == canonical.name`).
-		// When aliased in the defining file (`export { localB as pubB }`), the external export name
-		// `pubB` is preserved by `export { newName as pubB }` so importers of `pubB` stay intact!
+	if (canonical.kind == "enummem" || canonical.parent_kind == "ns") && len(canonical.parent_name) > 0 {
+		// B9d: For enum & TS namespace members, discover files importing the parent container
+		// so `Enum.OldMember` / `Namespace.oldHelper()` get renamed without renaming the container!
+		_, _ = append(&queue, BFS_Item{
+			file_id         = canonical.file_id,
+			export_name     = canonical.parent_name,
+			is_container_ns = true,
+		})
+	} else if !is_class_member && canonical.kind != "cssvar" {
+		// B7b: Check BOTH direct named export AND same-file `export { foo }` alias even when `is_default` is true
+		// (e.g. `export default function foo() {} export { foo };`)!
 		if len(canonical.export_name) > 0 && canonical.export_name == canonical.name && canonical.export_name != "default" {
 			_, _ = append(&queue, BFS_Item{file_id = canonical.file_id, export_name = canonical.export_name})
 		} else {
@@ -667,7 +748,7 @@ _rename_collect_affected_files :: proc(
 			cur := queue[head]
 			head += 1
 
-			vkey := _rename_arena_fmt(scratch, "%d:%s", cur.file_id, cur.export_name)
+			vkey := _rename_arena_fmt(scratch, "%d:%s:%d", cur.file_id, cur.export_name, 1 if cur.is_container_ns else 0)
 			if _, seen := visited[vkey]; seen {
 				continue
 			}
@@ -687,20 +768,26 @@ _rename_collect_affected_files :: proc(
 
 				switch ekind {
 				case "import", "import_type":
-					if iname == cur.export_name || iname == "*" {
+					if iname == cur.export_name || (!cur.is_container_ns && iname == "*") {
 						tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list)
 						if tok {
 							_append_unique_import_site(&task_list[tidx].import_sites, _Rename_Import_Site{
-								specifier     = spec,
-								imported_name = iname,
-								line          = eline,
-								is_namespace  = iname == "*",
+								specifier       = spec,
+								imported_name   = iname,
+								line            = eline,
+								is_namespace    = iname == "*",
+								is_container_ns = cur.is_container_ns,
 							})
 						}
 					}
 
 				case "reexport_named":
 					if iname == cur.export_name {
+						if cur.is_container_ns {
+							// Parent enum/namespace re-exported: propagate under `ename` as container without editing barrel!
+							_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = ename, is_container_ns = true})
+							continue
+						}
 						tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list)
 						if tok {
 							_append_unique_reexport_site(&task_list[tidx].reexport_sites, _Rename_Reexport_Site{
@@ -709,17 +796,33 @@ _rename_collect_affected_files :: proc(
 								exported_name = ename,
 								line          = eline,
 							})
-						}
-						// Propagate downstream ONLY if not aliased to a different external name!
-						// (`export { foo } from "./a"` propagates; `export { foo as alias } from "./a"` keeps `alias` stable!)
-						if ename == cur.export_name {
-							_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = ename})
+							// B7c: Propagate downstream ONLY if this barrel's exported name actually changes!
+							// Direct `export { foo } from "./a"` or unaliased `import { foo }; export { foo };` propagates;
+							// indirect `import { foo as localFoo }; export { localFoo as foo };` preserves `"foo"`!
+							if ename == cur.export_name {
+								should_prop := true
+								if b_bytes, b_err := os.read_entire_file(task_list[tidx].abs_path, alloc); b_err == nil {
+									should_prop = _rename_reexport_propagates_export_name(
+										scratch,
+										task_list[tidx].abs_path,
+										task_list[tidx].file_kind,
+										string(b_bytes),
+										spec,
+										iname,
+										ename,
+									)
+									delete(b_bytes, alloc)
+								}
+								if should_prop {
+									_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = ename})
+								}
+							}
 						}
 					}
 
 				case "reexport_all":
 					// `export * from "./a"` needs no textual edit itself, but transparently re-exports `cur.export_name`!
-					_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = cur.export_name})
+					_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = cur.export_name, is_container_ns = cur.is_container_ns})
 				}
 			}
 		}
@@ -736,7 +839,10 @@ _rename_collect_affected_files :: proc(
 @(private = "file")
 _append_unique_import_site :: proc(list: ^[dynamic]_Rename_Import_Site, site: _Rename_Import_Site) {
 	for ex in list {
-		if ex.specifier == site.specifier && ex.imported_name == site.imported_name && ex.is_namespace == site.is_namespace {
+		if ex.specifier == site.specifier &&
+		   ex.imported_name == site.imported_name &&
+		   ex.is_namespace == site.is_namespace &&
+		   ex.is_container_ns == site.is_container_ns {
 			return
 		}
 	}
@@ -846,11 +952,32 @@ _rename_commit_files_atomic :: proc(
 
 	for f, i in files {
 		if !_rename_atomic_replace_one(f.abs_path, f.new_source, perms[i], pid, i, alloc) {
-			// Roll back all previously committed files from in-memory backups!
+			// M2: Roll back all previously committed files and track rollback success/failure accurately!
+			rolled_back := 0
+			rollback_failed := 0
 			for j := committed - 1; j >= 0; j -= 1 {
-				_ = _rename_atomic_replace_one(files[j].abs_path, files[j].old_source, perms[j], pid, 100_000 + j, alloc)
+				if _rename_atomic_replace_one(files[j].abs_path, files[j].old_source, perms[j], pid, 100_000 + j, alloc) {
+					rolled_back += 1
+				} else {
+					rollback_failed += 1
+				}
 			}
-			err_detail^ = _rename_arena_fmt(out_arena, "failed atomic write for '%s'; rolled back %d file(s)", f.rel_path, committed)
+			if rollback_failed > 0 {
+				err_detail^ = _rename_arena_fmt(
+					out_arena,
+					"failed atomic write for '%s'; rolled back %d file(s), %d rollback(s) failed",
+					f.rel_path,
+					rolled_back,
+					rollback_failed,
+				)
+			} else {
+				err_detail^ = _rename_arena_fmt(
+					out_arena,
+					"failed atomic write for '%s'; rolled back %d file(s)",
+					f.rel_path,
+					rolled_back,
+				)
+			}
 			return .Write_Error
 		}
 		committed += 1
@@ -935,11 +1062,11 @@ _rename_abs_root :: proc(raw_root: string, alloc: mem.Allocator) -> (string, boo
 }
 
 @(private = "file", require_results)
-_rename_resolve_map_db_path :: proc(
+_rename_resolve_map_paths :: proc(
 	abs_root: string,
 	opts: Rename_Options,
 	alloc: mem.Allocator,
-) -> (string, bool) {
+) -> (db_path: string, lock_path: string, ok: bool) {
 	def_map := config.default_map_config()
 	raw_cache := opts.cache_dir
 	if len(raw_cache) == 0 && opts.cfg != nil && len(opts.cfg.map_cfg.cache_dir) > 0 {
@@ -950,15 +1077,20 @@ _rename_resolve_map_db_path :: proc(
 	}
 	norm_cache, nc_ok := _rename_norm_rel_path(raw_cache, alloc)
 	if !nc_ok || len(norm_cache) == 0 {
-		return "", false
+		return "", "", false
 	}
 	defer delete(norm_cache, alloc)
 
-	joined, j_err := os.join_path({abs_root, norm_cache, mimir_map.MAP_DB_FILENAME}, alloc)
-	if j_err != nil {
-		return "", false
+	db_joined, db_err := os.join_path({abs_root, norm_cache, mimir_map.MAP_DB_FILENAME}, alloc)
+	if db_err != nil {
+		return "", "", false
 	}
-	return joined, true
+	lk_joined, lk_err := os.join_path({abs_root, norm_cache, mimir_map.MAP_LOCK_FILENAME}, alloc)
+	if lk_err != nil {
+		delete(db_joined, alloc)
+		return "", "", false
+	}
+	return db_joined, lk_joined, true
 }
 
 @(private = "file", require_results)

@@ -239,3 +239,92 @@ test_cli_refactor_rename_ambiguous_collision_invalid_and_css :: proc(t: ^testing
 	defer delete(got_css, context.allocator)
 	testing.expect_value(t, got_css, ":root { --accent: #111; }\n.x { color: var(--accent); }\n")
 }
+
+// =============================================================================
+// Red-Team B2/B3: Symlink Escape, Path Escape, NUL Byte, Unknown/Typo Flags, Subdir CWD
+// =============================================================================
+
+@(test)
+test_cli_refactor_rename_security_and_flag_hardening :: proc(t: ^testing.T) {
+	root := _rename_cli_make_ws(t, "sec")
+	defer _rename_cli_cleanup_ws(root)
+
+	outside := _rename_cli_make_ws(t, "outside")
+	defer _rename_cli_cleanup_ws(outside)
+
+	orig_a := "export function foo() { return 1; }\n"
+	orig_css := ":root { --brand: #111; }\n.x { color: var(--brand); }\n"
+	_rename_cli_write_file(t, root, "src/a.ts", orig_a)
+	_rename_cli_write_file(t, root, "src/tokens.css", orig_css)
+	_rename_cli_write_file(t, outside, "secret.ts", "export function secret() { return 1; }\n")
+
+	// Create symlink inside `root/src/escape.ts` -> `outside/secret.ts`!
+	outside_secret, jerr1 := os.join_path({outside, "secret.ts"}, context.allocator)
+	testing.expect_value(t, jerr1, nil)
+	defer delete(outside_secret, context.allocator)
+	link_path, jerr2 := os.join_path({root, "src/escape.ts"}, context.allocator)
+	testing.expect_value(t, jerr2, nil)
+	defer delete(link_path, context.allocator)
+	testing.expect_value(t, os.symlink(outside_secret, link_path), nil)
+
+	// 1. Symlink escape (`src/escape.ts#secret`) -> exit 2!
+	c1, o1, e1 := _run_rename_cli(root, {"src/escape.ts#secret", "leaked"})
+	defer delete(o1, context.allocator)
+	defer delete(e1, context.allocator)
+	testing.expect_value(t, c1, Exit_Code.Usage_Or_Config)
+	testing.expect(t, strings.contains(e1, "escapes project root"), "expected symlink escape error")
+
+	// 2. Relative `../outside.ts#foo` escape -> exit 2!
+	c2, o2, e2 := _run_rename_cli(root, {"../outside.ts#foo", "bar"})
+	defer delete(o2, context.allocator)
+	defer delete(e2, context.allocator)
+	testing.expect_value(t, c2, Exit_Code.Usage_Or_Config)
+	testing.expect(t, strings.contains(e2, "escapes project root"), "expected path escape error")
+
+	// 3. NUL byte in CLI arg -> exit 2!
+	c3, o3, e3 := _run_rename_cli(root, {"src/a.ts\x00#foo", "bar"})
+	defer delete(o3, context.allocator)
+	defer delete(e3, context.allocator)
+	testing.expect_value(t, c3, Exit_Code.Usage_Or_Config)
+	testing.expect(t, strings.contains(e3, "NUL"), "expected NUL byte rejection")
+
+	// 4. Unknown / typo flags (`--bogus`, `src/tokens.css#--brand --dryrun`) -> exit 2, 0 bytes written (B3)!
+	c4, o4, e4 := _run_rename_cli(root, {"--bogus", "foo"})
+	defer delete(o4, context.allocator)
+	defer delete(e4, context.allocator)
+	testing.expect_value(t, c4, Exit_Code.Usage_Or_Config)
+	testing.expect(t, strings.contains(e4, "unknown flag"), "expected unknown flag error for --bogus")
+
+	c5, o5, e5 := _run_rename_cli(root, {"src/tokens.css#--brand", "--dryrun"})
+	defer delete(o5, context.allocator)
+	defer delete(e5, context.allocator)
+	testing.expect_value(t, c5, Exit_Code.Usage_Or_Config)
+	testing.expect(t, strings.contains(e5, "unknown flag"), "expected unknown flag error for --dryrun typo")
+
+	still_css := _rename_cli_read_file(t, root, "src/tokens.css")
+	defer delete(still_css, context.allocator)
+	testing.expect_value(t, still_css, orig_css)
+
+	// 5. Explicit `--` separator works for bare CSS custom property target (`-- --brand --accent`)!
+	c6, o6, e6 := _run_rename_cli(root, {"--", "--brand", "--accent"})
+	defer delete(o6, context.allocator)
+	defer delete(e6, context.allocator)
+	testing.expect_value(t, c6, Exit_Code.Ok)
+
+	got_css := _rename_cli_read_file(t, root, "src/tokens.css")
+	defer delete(got_css, context.allocator)
+	testing.expect_value(t, got_css, ":root { --accent: #111; }\n.x { color: var(--accent); }\n")
+
+	// 6. Subdir `cwd` (`root/src`) with project-root-relative target `src/a.ts#foo` -> exit 0!
+	sub_cwd, jerr3 := os.join_path({root, "src"}, context.allocator)
+	testing.expect_value(t, jerr3, nil)
+	defer delete(sub_cwd, context.allocator)
+	c7, o7, e7 := _run_rename_cli(sub_cwd, {"src/a.ts#foo", "bar"})
+	defer delete(o7, context.allocator)
+	defer delete(e7, context.allocator)
+	testing.expect_value(t, c7, Exit_Code.Ok)
+
+	got_a := _rename_cli_read_file(t, root, "src/a.ts")
+	defer delete(got_a, context.allocator)
+	testing.expect_value(t, got_a, "export function bar() { return 1; }\n")
+}

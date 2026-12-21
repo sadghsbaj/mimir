@@ -655,3 +655,414 @@ test_rename_jsx_astro_shorthand_local_exports_and_file_line_col :: proc(t: ^test
 	defer delete(got_da, context.allocator)
 	testing.expect_value(t, got_da, "const bag = { val: 5 };\nlet { val: amount = 1 } = bag;\n({ val: amount } = { val: 9 });\nexport const out = amount;\n")
 }
+
+// =============================================================================
+// 9. Red-Team B1/B4/M2: Read-Only Cache Refusal, Atomic Rollback, Pre-Existing Syntax Error
+// =============================================================================
+
+@(test)
+test_rename_readonly_cache_rollback_and_syntax_error_refusal :: proc(t: ^testing.T) {
+	// 9a. Read-only `.mimir/cache` (0555 dir + 0444 lock/db) -> refuse stale rename with `.Index_Error` (B1)!
+	{
+		root := _make_temp_ws(t, "rocache")
+		cache_dir, jerr := os.join_path({root, ".mimir/cache"}, context.allocator)
+		testing.expect_value(t, jerr, nil)
+		db_p, derr1 := os.join_path({cache_dir, "index.v1.sqlite"}, context.allocator)
+		testing.expect_value(t, derr1, nil)
+		lk_p, lerr1 := os.join_path({cache_dir, "index.v1.lock"}, context.allocator)
+		testing.expect_value(t, lerr1, nil)
+		defer {
+			_ = os.change_mode(cache_dir, os.perm_number(0o755))
+			_ = os.change_mode(db_p, os.perm_number(0o644))
+			_ = os.change_mode(lk_p, os.perm_number(0o644))
+			delete(lk_p, context.allocator)
+			delete(db_p, context.allocator)
+			delete(cache_dir, context.allocator)
+			_cleanup_temp_ws(root)
+		}
+
+		orig := "export function ping() { return 1; }\n"
+		_write_ws_file(t, root, "src/a.ts", orig)
+
+		// Initial sync via dry-run populates `.mimir/cache`.
+		dres, derr := run_rename(Rename_Options{
+			project_root = root,
+			cache_dir    = ".mimir/cache",
+			target       = "src/a.ts#ping",
+			new_name     = "pong",
+			dry_run      = true,
+		}, context.allocator)
+		rename_result_destroy(&dres)
+		testing.expect_value(t, derr, Rename_Error.None)
+
+		// Make cache dir and its DB/lock read-only (0555/0444) AND add a new importer file so the cache is stale!
+		_write_ws_file(t, root, "src/b.ts", "import { ping } from \"./a\";\nexport const y = ping();\n")
+		testing.expect_value(t, os.change_mode(db_p, os.perm_number(0o444)), nil)
+		testing.expect_value(t, os.change_mode(lk_p, os.perm_number(0o444)), nil)
+		testing.expect_value(t, os.change_mode(cache_dir, os.perm_number(0o555)), nil)
+
+		rres, rerr := run_rename(Rename_Options{
+			project_root = root,
+			cache_dir    = ".mimir/cache",
+			target       = "src/a.ts#ping",
+			new_name     = "pong",
+		}, context.allocator)
+		defer rename_result_destroy(&rres)
+		testing.expect_value(t, rerr, Rename_Error.Index_Error)
+
+		got := _read_ws_file(t, root, "src/a.ts")
+		defer delete(got, context.allocator)
+		testing.expect_value(t, got, orig)
+	}
+
+	// 9b. Atomic multi-file rollback when file #2 fails to write (M2)!
+	{
+		root := _make_temp_ws(t, "rollback")
+		sub2, jerr := os.join_path({root, "src/zz_locked"}, context.allocator)
+		testing.expect_value(t, jerr, nil)
+		defer {
+			_ = os.change_mode(sub2, os.perm_number(0o755))
+			delete(sub2, context.allocator)
+			_cleanup_temp_ws(root)
+		}
+
+		orig_a := "export function alpha() { return 1; }\n"
+		orig_b := "import { alpha } from \"../a\";\nexport const x = alpha();\n"
+		_write_ws_file(t, root, "src/a.ts", orig_a)
+		_write_ws_file(t, root, "src/zz_locked/b.ts", orig_b)
+
+		// Lock directory of file #2 (`src/zz_locked`) so creating its atomic temp file fails
+		// AFTER file #1 (`src/a.ts`) has already been atomically committed!
+		testing.expect_value(t, os.change_mode(sub2, os.perm_number(0o555)), nil)
+
+		res, err := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/a.ts#alpha",
+			new_name     = "beta",
+		}, context.allocator)
+		defer rename_result_destroy(&res)
+		testing.expect_value(t, err, Rename_Error.Write_Error)
+		testing.expect(t, strings.contains(res.error_detail, "rolled back 1 file(s)"), "expected accurate rollback count")
+
+		// Verify file #1 (`src/a.ts`) was rolled back to its EXACT original bytes!
+		got_a := _read_ws_file(t, root, "src/a.ts")
+		defer delete(got_a, context.allocator)
+		testing.expect_value(t, got_a, orig_a)
+	}
+
+	// 9c. Pre-existing syntax error refusal (B4): 0 bytes written unless `--no-verify`!
+	{
+		root := _make_temp_ws(t, "broken")
+		defer _cleanup_temp_ws(root)
+
+		orig_broken := "export function okFn() { return 1; }\nconst broken = (;\n"
+		_write_ws_file(t, root, "src/broken.ts", orig_broken)
+
+		res, err := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/broken.ts#okFn",
+			new_name     = "betterFn",
+		}, context.allocator)
+		defer rename_result_destroy(&res)
+		testing.expect_value(t, err, Rename_Error.Verification_Failed)
+
+		still := _read_ws_file(t, root, "src/broken.ts")
+		defer delete(still, context.allocator)
+		testing.expect_value(t, still, orig_broken)
+	}
+}
+
+// =============================================================================
+// 10. Red-Team B7: Non-Shorthand, Alias No-False-Collision, Indirect Barrels,
+//     Default+Named Export, Duplicate Export Collision, Type Imports & TS Merging
+// =============================================================================
+
+@(test)
+test_rename_non_shorthand_indirect_barrels_default_named_and_ts_merge :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "b7")
+	defer _cleanup_temp_ws(root)
+
+	// Non-shorthand `{ foo: foo }`, `const { a: foo } = obj`, `const { foo: localAlias } = obj`
+	_write_ws_file(t, root, "src/nonshort.ts", "const foo = 1;\nexport const o = { foo: foo };\nconst bag = { a: 2, foo: 3 };\nconst { a: boundA, foo: localAlias } = bag;\nexport const s = boundA + localAlias;\n")
+
+	// `import { old as alias }` where `newName` ALREADY exists locally -> NO false collision!
+	_write_ws_file(t, root, "src/src_mod.ts", "export function oldFn() { return 1; }\n")
+	_write_ws_file(t, root, "src/alias_ok.ts", "import { oldFn as keepLocal } from \"./src_mod\";\nconst newFn = 99;\nexport const v = keepLocal() + newFn;\n")
+
+	// Indirect barrel (`import { oldFn as localFoo }; export { localFoo as oldFn };` and `export { localFoo as bar };`)
+	_write_ws_file(t, root, "src/ind_barrel.ts", "import { oldFn as localFoo } from \"./src_mod\";\nexport { localFoo as oldFn, localFoo as bar };\n")
+	orig_ind_cons := "import { oldFn, bar } from \"./ind_barrel\";\nexport const res = oldFn() + bar();\n"
+	_write_ws_file(t, root, "src/ind_cons.ts", orig_ind_cons)
+
+	// `export default function dual() {} export { dual };` (B7b)
+	_write_ws_file(t, root, "src/dual.ts", "export default function dual() { return 1; }\nexport { dual };\n")
+	_write_ws_file(t, root, "src/dual_use.ts", "import myDef, { dual } from \"./dual\";\nexport const d = myDef() + dual();\n")
+
+	// Duplicate export collision: `export { dupA, other as dupB }` (B7a)
+	orig_dupexp := "const dupA = 1;\nconst other = 2;\nexport { dupA, other as dupB };\n"
+	_write_ws_file(t, root, "src/dupexp.ts", orig_dupexp)
+
+	// `import type { Foo }` / `export type { Foo }` + TS declaration merging (`interface Merged` + `const Merged`)
+	_write_ws_file(t, root, "src/merged.ts", "interface Merged { x: number }\nconst Merged = { x: 1 };\nexport { Merged };\n")
+	_write_ws_file(t, root, "src/merged_use.ts", "import type { Merged } from \"./merged\";\nexport type { Merged };\nexport const fn = (m: Merged) => m.x;\n")
+
+	// 10a. `{ foo: foo }` -> `{ foo: bar }` (key preserved, value renamed)
+	r1, e1 := run_rename(Rename_Options{project_root = root, target = "src/nonshort.ts#foo", new_name = "bar"}, context.allocator)
+	defer rename_result_destroy(&r1)
+	testing.expect_value(t, e1, Rename_Error.None)
+
+	// Rename `boundA` (`const { a: boundA }`) and `localAlias` (`const { foo: localAlias }`)
+	r1b, e1b := run_rename(Rename_Options{project_root = root, target = "src/nonshort.ts#boundA", new_name = "renamedA"}, context.allocator)
+	defer rename_result_destroy(&r1b)
+	testing.expect_value(t, e1b, Rename_Error.None)
+
+	r1c, e1c := run_rename(Rename_Options{project_root = root, target = "src/nonshort.ts#localAlias", new_name = "renamedAlias"}, context.allocator)
+	defer rename_result_destroy(&r1c)
+	testing.expect_value(t, e1c, Rename_Error.None)
+
+	got_ns := _read_ws_file(t, root, "src/nonshort.ts")
+	defer delete(got_ns, context.allocator)
+	testing.expect_value(t, got_ns, "const bar = 1;\nexport const o = { foo: bar };\nconst bag = { a: 2, foo: 3 };\nconst { a: renamedA, foo: renamedAlias } = bag;\nexport const s = renamedA + renamedAlias;\n")
+
+	// 10b. `oldFn -> newFn`: NO false collision in `alias_ok.ts` AND indirect aliased barrel keeps `ind_cons.ts` intact (B7c)!
+	r2, e2 := run_rename(Rename_Options{project_root = root, target = "src/src_mod.ts#oldFn", new_name = "newFn"}, context.allocator)
+	defer rename_result_destroy(&r2)
+	testing.expect_value(t, e2, Rename_Error.None)
+
+	got_alias_ok := _read_ws_file(t, root, "src/alias_ok.ts")
+	defer delete(got_alias_ok, context.allocator)
+	testing.expect_value(t, got_alias_ok, "import { newFn as keepLocal } from \"./src_mod\";\nconst newFn = 99;\nexport const v = keepLocal() + newFn;\n")
+
+	got_ind_barrel := _read_ws_file(t, root, "src/ind_barrel.ts")
+	defer delete(got_ind_barrel, context.allocator)
+	testing.expect_value(t, got_ind_barrel, "import { newFn as localFoo } from \"./src_mod\";\nexport { localFoo as oldFn, localFoo as bar };\n")
+
+	got_ind_cons := _read_ws_file(t, root, "src/ind_cons.ts")
+	defer delete(got_ind_cons, context.allocator)
+	testing.expect_value(t, got_ind_cons, orig_ind_cons)
+
+	// 10c. `export default function dual() {} export { dual };` -> propagates named `dual` to `dual_use.ts` while preserving `myDef` (B7b)!
+	r3, e3 := run_rename(Rename_Options{project_root = root, target = "src/dual.ts#dual", new_name = "twin"}, context.allocator)
+	defer rename_result_destroy(&r3)
+	testing.expect_value(t, e3, Rename_Error.None)
+
+	got_dual_use := _read_ws_file(t, root, "src/dual_use.ts")
+	defer delete(got_dual_use, context.allocator)
+	testing.expect_value(t, got_dual_use, "import myDef, { twin } from \"./dual\";\nexport const d = myDef() + twin();\n")
+
+	// 10d. Duplicate export collision `export { dupA, other as dupB }` -> `.Scope_Collision` (B7a)!
+	r4, e4 := run_rename(Rename_Options{project_root = root, target = "src/dupexp.ts#dupA", new_name = "dupB"}, context.allocator)
+	defer rename_result_destroy(&r4)
+	testing.expect_value(t, e4, Rename_Error.Scope_Collision)
+	still_dup := _read_ws_file(t, root, "src/dupexp.ts")
+	defer delete(still_dup, context.allocator)
+	testing.expect_value(t, still_dup, orig_dupexp)
+
+	// 10e. `import type { Merged }` / `export type { Merged }` + TS declaration merging!
+	r5, e5 := run_rename(Rename_Options{project_root = root, target = "src/merged.ts#Merged", new_name = "Combined"}, context.allocator)
+	defer rename_result_destroy(&r5)
+	testing.expect_value(t, e5, Rename_Error.None)
+
+	got_merged := _read_ws_file(t, root, "src/merged.ts")
+	defer delete(got_merged, context.allocator)
+	testing.expect_value(t, got_merged, "interface Combined { x: number }\nconst Combined = { x: 1 };\nexport { Combined };\n")
+
+	got_merged_use := _read_ws_file(t, root, "src/merged_use.ts")
+	defer delete(got_merged_use, context.allocator)
+	testing.expect_value(t, got_merged_use, "import type { Combined } from \"./merged\";\nexport type { Combined };\nexport const fn = (m: Combined) => m.x;\n")
+}
+
+// =============================================================================
+// 11. Red-Team B5/B6: Svelte `<script module>`, `$store`, `export let`, Directives & Shadowing
+// =============================================================================
+
+@(test)
+test_rename_svelte_module_store_export_let_directives_and_shadowing :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "sveltert")
+	defer _cleanup_temp_ws(root)
+
+	// 11a. Svelte `<script module>` export used in `<script>`, template, and external `.ts`!
+	_write_ws_file(t, root, "src/Shared.svelte", "<script module lang=\"ts\">\nexport function fmtNum(n: number) { return String(n); }\n</script>\n<script lang=\"ts\">\nconst label = fmtNum(1);\n</script>\n<p>{fmtNum(2)} {label}</p>\n")
+	_write_ws_file(t, root, "src/ext_use.ts", "import { fmtNum } from \"./Shared.svelte\";\nexport const s = fmtNum(3);\n")
+
+	// 11b. Svelte `$store` (`$count` -> `$total`)
+	_write_ws_file(t, root, "src/Counter.svelte", "<script lang=\"ts\">\nconst count = { subscribe: (fn: (v: number) => void) => { fn(1); return () => {}; } };\nconst doubled = $count * 2;\n</script>\n<span>{$count} {doubled}</span>\n")
+
+	// 11c. Svelte 4 `export let legacyProp` -> refused with `.Unsupported_Kind` (B5)!
+	orig_legacy := "<script lang=\"ts\">\nexport let legacyProp = 1;\n</script>\n<p>{legacyProp}</p>\n"
+	_write_ws_file(t, root, "src/Legacy.svelte", orig_legacy)
+
+	// 11d. Directives (`use:action={arg}`, `transition:fadeFn={opts}`, `style:color|important`) + shadowed template blocks!
+	_write_ws_file(t, root, "src/Dirs.svelte", "<script lang=\"ts\">\nfunction action(el: HTMLElement, arg: number) { return { destroy() {} }; }\nfunction fadeFn(el: HTMLElement, opts: { duration: number }) { return {}; }\nconst color = \"red\";\nconst active = true;\nconst items = [true, false];\n</script>\n<div use:action={1} transition:fadeFn={{ duration: 100 }} style:color|important class:active>\n{#each items as active}<span class:active />{/each}\n{#if true}{@const active = false}<i class:active />{/if}\n</div>\n")
+
+	// 11a test
+	r1, e1 := run_rename(Rename_Options{project_root = root, target = "src/Shared.svelte#fmtNum", new_name = "formatNumber"}, context.allocator)
+	defer rename_result_destroy(&r1)
+	testing.expect_value(t, e1, Rename_Error.None)
+
+	got_shared := _read_ws_file(t, root, "src/Shared.svelte")
+	defer delete(got_shared, context.allocator)
+	testing.expect_value(t, got_shared, "<script module lang=\"ts\">\nexport function formatNumber(n: number) { return String(n); }\n</script>\n<script lang=\"ts\">\nconst label = formatNumber(1);\n</script>\n<p>{formatNumber(2)} {label}</p>\n")
+
+	got_ext := _read_ws_file(t, root, "src/ext_use.ts")
+	defer delete(got_ext, context.allocator)
+	testing.expect_value(t, got_ext, "import { formatNumber } from \"./Shared.svelte\";\nexport const s = formatNumber(3);\n")
+
+	// 11b test: `$count` -> `$total`
+	r2, e2 := run_rename(Rename_Options{project_root = root, target = "src/Counter.svelte#count", new_name = "total"}, context.allocator)
+	defer rename_result_destroy(&r2)
+	testing.expect_value(t, e2, Rename_Error.None)
+
+	got_cnt := _read_ws_file(t, root, "src/Counter.svelte")
+	defer delete(got_cnt, context.allocator)
+	testing.expect_value(t, got_cnt, "<script lang=\"ts\">\nconst total = { subscribe: (fn: (v: number) => void) => { fn(1); return () => {}; } };\nconst doubled = $total * 2;\n</script>\n<span>{$total} {doubled}</span>\n")
+
+	// 11c test: Svelte 4 `export let` refused cleanly (0 bytes modified)!
+	r3, e3 := run_rename(Rename_Options{project_root = root, target = "src/Legacy.svelte#legacyProp", new_name = "newProp"}, context.allocator)
+	defer rename_result_destroy(&r3)
+	testing.expect_value(t, e3, Rename_Error.Unsupported_Kind)
+	still_leg := _read_ws_file(t, root, "src/Legacy.svelte")
+	defer delete(still_leg, context.allocator)
+	testing.expect_value(t, still_leg, orig_legacy)
+
+	// 11d tests: `use:action={1}`, `transition:fadeFn={...}`, `style:color|important`, shadowed `class:active`!
+	r4a, e4a := run_rename(Rename_Options{project_root = root, target = "src/Dirs.svelte#action", new_name = "enhance"}, context.allocator)
+	defer rename_result_destroy(&r4a)
+	testing.expect_value(t, e4a, Rename_Error.None)
+
+	r4b, e4b := run_rename(Rename_Options{project_root = root, target = "src/Dirs.svelte#fadeFn", new_name = "dissolve"}, context.allocator)
+	defer rename_result_destroy(&r4b)
+	testing.expect_value(t, e4b, Rename_Error.None)
+
+	r4c, e4c := run_rename(Rename_Options{project_root = root, target = "src/Dirs.svelte#color", new_name = "tint"}, context.allocator)
+	defer rename_result_destroy(&r4c)
+	testing.expect_value(t, e4c, Rename_Error.None)
+
+	r4d, e4d := run_rename(Rename_Options{project_root = root, target = "src/Dirs.svelte#active", new_name = "isOn"}, context.allocator)
+	defer rename_result_destroy(&r4d)
+	testing.expect_value(t, e4d, Rename_Error.None)
+
+	got_dirs := _read_ws_file(t, root, "src/Dirs.svelte")
+	defer delete(got_dirs, context.allocator)
+	testing.expect_value(
+		t,
+		got_dirs,
+		"<script lang=\"ts\">\nfunction enhance(el: HTMLElement, arg: number) { return { destroy() {} }; }\nfunction dissolve(el: HTMLElement, opts: { duration: number }) { return {}; }\nconst tint = \"red\";\nconst isOn = true;\nconst items = [true, false];\n</script>\n<div use:enhance={1} transition:dissolve={{ duration: 100 }} style:color|important={tint} class:active={isOn}>\n{#each items as active}<span class:active />{/each}\n{#if true}{@const active = false}<i class:active />{/if}\n</div>\n",
+	)
+}
+
+// =============================================================================
+// 12. Red-Team B8a/M3: Astro Frontmatter vs Client `<script>` Isolation & `<UI.OldBtn />`
+// =============================================================================
+
+@(test)
+test_rename_astro_script_isolation_and_member_component_tag :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "astrort")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(t, root, "src/ui.ts", "export function OldBtn() { return null; }\n")
+	_write_ws_file(t, root, "src/Home.astro", "---\nimport * as UI from \"./ui\";\nconst title = \"server\";\n---\n<h1>{title}</h1>\n<UI.OldBtn>Click</UI.OldBtn>\n<script>\nconst title = \"client\";\nconsole.log(title);\n</script>\n")
+
+	// 12a. Renaming frontmatter `title` MUST NOT touch unrelated client `<script>const title = "client"` (B8a)!
+	r1, e1 := run_rename(Rename_Options{project_root = root, target = "src/Home.astro:3:7", new_name = "heading"}, context.allocator)
+	defer rename_result_destroy(&r1)
+	testing.expect_value(t, e1, Rename_Error.None)
+
+	// 12b. Renaming `ui.ts#OldBtn` -> `NewBtn` updates Astro `<UI.OldBtn>Click</UI.OldBtn>` (M3)!
+	r2, e2 := run_rename(Rename_Options{project_root = root, target = "src/ui.ts#OldBtn", new_name = "NewBtn"}, context.allocator)
+	defer rename_result_destroy(&r2)
+	testing.expect_value(t, e2, Rename_Error.None)
+
+	got_home := _read_ws_file(t, root, "src/Home.astro")
+	defer delete(got_home, context.allocator)
+	testing.expect_value(
+		t,
+		got_home,
+		"---\nimport * as UI from \"./ui\";\nconst heading = \"server\";\n---\n<h1>{heading}</h1>\n<UI.NewBtn>Click</UI.NewBtn>\n<script>\nconst title = \"client\";\nconsole.log(title);\n</script>\n",
+	)
+}
+
+// =============================================================================
+// 13. Red-Team B8b/B9/M4: Catch, Var-Hoist, Intra-Enum, Static Class, Namespace,
+//     File#Name Ambiguity, and CSS External `var(--accent)` Collision
+// =============================================================================
+
+@(test)
+test_rename_catch_var_hoist_enum_static_ns_file_ambig_and_css_var_coll :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "b9rt")
+	defer _cleanup_temp_ws(root)
+
+	// Catch param collision (`try {} catch (bar) { const foo = () => 1; }`)
+	_write_ws_file(t, root, "src/catch_col.ts", "export function run() {\n\ttry {} catch (bar) {\n\t\tconst foo = () => 1;\n\t\treturn foo();\n\t}\n}\n")
+
+	// Hoisted `var` collision (`function f() { { let bar = 2; var foo = () => 1; } }`)
+	_write_ws_file(t, root, "src/var_hoist.ts", "export function f() {\n\t{\n\t\tlet bar = 2;\n\t\tvar foo = () => 1;\n\t\treturn foo() + bar;\n\t}\n}\n")
+
+	// Intra-enum `Default = Active`
+	_write_ws_file(t, root, "src/status.ts", "export enum Status {\n\tActive = 1,\n\tDefault = Active,\n}\nexport const s = Status.Active;\n")
+
+	// Static vs instance class member separation
+	_write_ws_file(t, root, "src/counter.ts", "export class Counter {\n\tstatic count = 1;\n\tcount = 2;\n\tstatic inc() { return this.count; }\n\tget() { return this.count; }\n}\n")
+
+	// TS namespace exported member (`Outer.helper()` across files)
+	_write_ws_file(t, root, "src/ns.ts", "export namespace Outer {\n\texport function helper() { return 1; }\n\texport const v = helper();\n}\nexport const r = Outer.helper();\n")
+	_write_ws_file(t, root, "src/ns_use.ts", "import { Outer } from \"./ns\";\nexport const x = Outer.helper();\n")
+
+	// `file.ts#foo` ambiguity across two classes in one file
+	_write_ws_file(t, root, "src/ambig_file.ts", "export class A {\n\tfoo() { return 1; }\n}\nexport class B {\n\tfoo() { return 2; }\n}\n")
+
+	// CSS external `var(--accent)` collision (M4)
+	orig_css := ":root { --brand: red; }\n.x { color: var(--brand); border-color: var(--accent); }\n"
+	_write_ws_file(t, root, "src/ext_var.css", orig_css)
+
+	// 13a. Catch param collision
+	r1, e1 := run_rename(Rename_Options{project_root = root, target = "src/catch_col.ts#run.foo", new_name = "bar"}, context.allocator)
+	defer rename_result_destroy(&r1)
+	testing.expect_value(t, e1, Rename_Error.Scope_Collision)
+
+	// 13b. Hoisted `var` collision
+	r2, e2 := run_rename(Rename_Options{project_root = root, target = "src/var_hoist.ts#f.foo", new_name = "bar"}, context.allocator)
+	defer rename_result_destroy(&r2)
+	testing.expect_value(t, e2, Rename_Error.Scope_Collision)
+
+	// 13c. Intra-enum `Default = Active`
+	r3, e3 := run_rename(Rename_Options{project_root = root, target = "src/status.ts#Status.Active", new_name = "Enabled"}, context.allocator)
+	defer rename_result_destroy(&r3)
+	testing.expect_value(t, e3, Rename_Error.None)
+	got_st := _read_ws_file(t, root, "src/status.ts")
+	defer delete(got_st, context.allocator)
+	testing.expect_value(t, got_st, "export enum Status {\n\tEnabled = 1,\n\tDefault = Enabled,\n}\nexport const s = Status.Enabled;\n")
+
+	// 13d. Static vs instance class member separation (rename `static count` on line 2 -> `total`, instance `count` untouched!)
+	r4, e4 := run_rename(Rename_Options{project_root = root, target = "src/counter.ts:2:9", new_name = "total"}, context.allocator)
+	defer rename_result_destroy(&r4)
+	testing.expect_value(t, e4, Rename_Error.None)
+	got_ctr := _read_ws_file(t, root, "src/counter.ts")
+	defer delete(got_ctr, context.allocator)
+	testing.expect_value(t, got_ctr, "export class Counter {\n\tstatic total = 1;\n\tcount = 2;\n\tstatic inc() { return this.total; }\n\tget() { return this.count; }\n}\n")
+
+	// 13e. TS namespace member (`Outer.helper()` across both files!)
+	r5, e5 := run_rename(Rename_Options{project_root = root, target = "src/ns.ts#Outer.helper", new_name = "assist"}, context.allocator)
+	defer rename_result_destroy(&r5)
+	testing.expect_value(t, e5, Rename_Error.None)
+	got_ns := _read_ws_file(t, root, "src/ns.ts")
+	defer delete(got_ns, context.allocator)
+	testing.expect_value(t, got_ns, "export namespace Outer {\n\texport function assist() { return 1; }\n\texport const v = assist();\n}\nexport const r = Outer.assist();\n")
+	got_ns_use := _read_ws_file(t, root, "src/ns_use.ts")
+	defer delete(got_ns_use, context.allocator)
+	testing.expect_value(t, got_ns_use, "import { Outer } from \"./ns\";\nexport const x = Outer.assist();\n")
+
+	// 13f. `file#foo` ambiguity across two classes -> `.Ambiguous_Target` with 2 candidates (B8b)!
+	r6, e6 := run_rename(Rename_Options{project_root = root, target = "src/ambig_file.ts#foo", new_name = "bar"}, context.allocator)
+	defer rename_result_destroy(&r6)
+	testing.expect_value(t, e6, Rename_Error.Ambiguous_Target)
+	testing.expect_value(t, len(r6.candidates), 2)
+
+	// 13g. CSS external `var(--accent)` collision (M4)!
+	r7, e7 := run_rename(Rename_Options{project_root = root, target = "src/ext_var.css#--brand", new_name = "--accent"}, context.allocator)
+	defer rename_result_destroy(&r7)
+	testing.expect_value(t, e7, Rename_Error.Scope_Collision)
+	still_css := _read_ws_file(t, root, "src/ext_var.css")
+	defer delete(still_css, context.allocator)
+	testing.expect_value(t, still_css, orig_css)
+}

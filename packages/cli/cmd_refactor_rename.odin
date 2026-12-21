@@ -4,9 +4,9 @@ package mimir_cli
 import "core:fmt"
 import "core:io"
 import "core:mem"
-import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:unicode/utf8"
 import "mimir:diag"
 import fmt_ir "mimir_fmt:ir"
 import config "../config"
@@ -48,6 +48,14 @@ _cmd_refactor_rename :: proc(
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
+	// B2: Reject NUL bytes in any CLI argument upfront!
+	for arg in args {
+		if _str_has_nul(arg) {
+			_write_err_line(io_ctx.stderr, "error: argument contains invalid NUL byte")
+			return .Usage_Or_Config
+		}
+	}
+
 	parsed, help_req, parse_code := _parse_rename_cli_args(args, io_ctx)
 	if parse_code != .Ok {
 		return parse_code
@@ -92,8 +100,8 @@ _cmd_refactor_rename :: proc(
 	case .Ok:
 	}
 
-	// 2. Normalize target file path relative to `cfg.project_root` (symlink/escape safe).
-	norm_target, norm_owned, norm_escaped, norm_ok := _rename_normalize_cli_target(
+	// 2. Normalize target file path relative to `cfg.project_root` (symlink/escape safe via `_normalize_path_within_root`!).
+	norm_target, norm_owned, norm_status, norm_ok := _rename_normalize_cli_target(
 		parsed.target,
 		start_dir,
 		cfg.project_root,
@@ -106,8 +114,12 @@ _cmd_refactor_rename :: proc(
 	defer if norm_owned {
 		delete(norm_target, allocator)
 	}
-	if norm_escaped {
+	if norm_status == .Escaped {
 		_write_err_line(io_ctx.stderr, "error: target path '", parsed.target, "' escapes project root")
+		return .Usage_Or_Config
+	}
+	if norm_status == .Invalid_Root_File {
+		_write_err_line(io_ctx.stderr, "error: invalid target '", parsed.target, "': file part must refer to a file, not the project root")
 		return .Usage_Or_Config
 	}
 
@@ -206,13 +218,21 @@ _parse_rename_cli_args :: proc(
 				continue
 			}
 
-			// Allow CSS custom property arguments like `--brand` / `--accent` as positionals
-			// when a positional slot is still open (and reject unknown flags once 2 positionals exist
-			// or for single-dash unknown flags).
+			// B3: Strictly reject unknown flags (including typos like `--dryrun` / `--bogus`)!
+			// Never accept leading `-` at `pos_count == 0` before `--`.
+			// At `pos_count == 1`, ONLY allow CSS `--custom-prop` newName without `--` when the target
+			// explicitly references a CSS custom property (`#--`) AND the argument does not look like a flag typo.
 			if len(arg) > 0 && arg[0] == '-' {
-				is_css_var_positional := len(arg) >= 3 && arg[1] == '-' && pos_count < 2 &&
-					(pos_count == 1 || (i + 1 < len(args)))
-				if !is_css_var_positional {
+				is_css_var_new_name := pos_count == 1 &&
+					strings.contains(out.target, "#--") &&
+					len(arg) >= 3 && arg[0] == '-' && arg[1] == '-' &&
+					!strings.has_prefix(arg, "--dry") &&
+					!strings.has_prefix(arg, "--no-") &&
+					!strings.has_prefix(arg, "--json") &&
+					!strings.has_prefix(arg, "--config") &&
+					!strings.has_prefix(arg, "--thread") &&
+					!strings.has_prefix(arg, "--help")
+				if !is_css_var_new_name {
 					_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "'; run 'mimir refactor rename --help'")
 					return {}, false, .Usage_Or_Config
 				}
@@ -240,8 +260,15 @@ _parse_rename_cli_args :: proc(
 }
 
 // =============================================================================
-// Target Path Normalization (Self-Contained, Project-Root Scoped)
+// Target Path Normalization (Symlink-Safe, Project-Root Confined via `cmd_map`)
 // =============================================================================
+
+@(private = "file")
+_Rename_Target_Norm_Status :: enum u8 {
+	Ok = 0,
+	Escaped,
+	Invalid_Root_File,
+}
 
 @(private = "file", require_results)
 _rename_normalize_cli_target :: proc(
@@ -252,7 +279,7 @@ _rename_normalize_cli_target :: proc(
 ) -> (
 	norm: string,
 	owned: bool,
-	escaped: bool,
+	status: _Rename_Target_Norm_Status,
 	ok: bool,
 ) {
 	// Form 1: `file#qualname` (skip JS private member syntax like `Class.#secret`!).
@@ -260,41 +287,47 @@ _rename_normalize_cli_target :: proc(
 		file_part := raw_target[:hash_idx]
 		if !_rename_looks_like_private_qual_prefix(file_part) {
 			qual_part := raw_target[hash_idx:]
-			rel, esc, r_ok := _rename_rel_within_root(file_part, cwd, project_root, alloc)
+			rel, esc, r_ok := _normalize_path_within_root(file_part, cwd, project_root, alloc)
 			if !r_ok {
-				return "", false, false, false
+				return "", false, .Ok, false
 			}
 			if esc {
-				return "", false, true, true
+				return "", false, .Escaped, true
+			}
+			if len(rel) == 0 {
+				return "", false, .Invalid_Root_File, true
 			}
 			defer delete(rel, alloc)
 			joined, j_err := strings.concatenate({rel, qual_part}, alloc)
 			if j_err != .None {
-				return "", false, false, false
+				return "", false, .Ok, false
 			}
-			return joined, true, false, true
+			return joined, true, .Ok, true
 		}
 	}
 
 	// Form 2: `file:line` or `file:line:col`.
 	if file_part, loc_suffix, is_loc := _rename_split_file_loc(raw_target); is_loc {
-		rel, esc, r_ok := _rename_rel_within_root(file_part, cwd, project_root, alloc)
+		rel, esc, r_ok := _normalize_path_within_root(file_part, cwd, project_root, alloc)
 		if !r_ok {
-			return "", false, false, false
+			return "", false, .Ok, false
 		}
 		if esc {
-			return "", false, true, true
+			return "", false, .Escaped, true
+		}
+		if len(rel) == 0 {
+			return "", false, .Invalid_Root_File, true
 		}
 		defer delete(rel, alloc)
 		joined, j_err := strings.concatenate({rel, loc_suffix}, alloc)
 		if j_err != .None {
-			return "", false, false, false
+			return "", false, .Ok, false
 		}
-		return joined, true, false, true
+		return joined, true, .Ok, true
 	}
 
 	// Form 3: Bare symbol name.
-	return raw_target, false, false, true
+	return raw_target, false, .Ok, true
 }
 
 @(private = "file", require_results)
@@ -349,69 +382,6 @@ _rename_is_pos_digits :: proc "contextless" (s: string) -> bool {
 		}
 	}
 	return nonzero
-}
-
-@(private = "file", require_results)
-_rename_rel_within_root :: proc(
-	raw_path: string,
-	cwd: string,
-	project_root: string,
-	alloc: mem.Allocator,
-) -> (
-	rel: string,
-	escaped: bool,
-	ok: bool,
-) {
-	abs_root, r_err := os.get_absolute_path(project_root, alloc)
-	if r_err != nil {
-		return "", false, false
-	}
-	defer delete(abs_root, alloc)
-
-	root_clean := strings.trim_right(abs_root, "/")
-	if len(root_clean) == 0 {
-		root_clean = "/"
-	}
-
-	cand: string
-	cand_owned := false
-	if os.is_absolute_path(raw_path) {
-		cand = raw_path
-	} else {
-		joined, j_err := os.join_path({cwd, raw_path}, alloc)
-		if j_err != nil {
-			return "", false, false
-		}
-		cand = joined
-		cand_owned = true
-	}
-	defer if cand_owned {
-		delete(cand, alloc)
-	}
-
-	abs_cand, c_err := os.get_absolute_path(cand, alloc)
-	if c_err != nil {
-		return "", false, false
-	}
-	defer delete(abs_cand, alloc)
-
-	cand_clean := strings.trim_right(abs_cand, "/")
-	if len(cand_clean) == 0 {
-		cand_clean = "/"
-	}
-
-	if cand_clean == root_clean {
-		return "", true, true
-	}
-	if root_clean == "/" {
-		cloned, cl_err := strings.clone(cand_clean[1:], alloc)
-		return cloned, false, cl_err == .None
-	}
-	if !strings.has_prefix(cand_clean, root_clean) || len(cand_clean) <= len(root_clean) || cand_clean[len(root_clean)] != '/' {
-		return "", true, true
-	}
-	cloned, cl_err := strings.clone(cand_clean[len(root_clean) + 1:], alloc)
-	return cloned, false, cl_err == .None
 }
 
 // =============================================================================
@@ -493,20 +463,25 @@ _report_rename_error :: proc(
 }
 
 @(private = "file", require_results)
+_write_i64 :: proc(w: io.Writer, v: i64) -> io.Error {
+	buf: [32]u8 = ---
+	return _write_str(w, strconv.write_int(buf[:], v, 10))
+}
+
+@(private = "file", require_results)
 _write_rename_compact :: proc(
 	w: io.Writer,
 	res: ^refactor.Rename_Result,
 	allocator: mem.Allocator,
 ) -> io.Error {
 	if res.no_op {
-		_ = fmt.wprintf(
-			w,
-			"no-op: %s#%s already has name '%s'\n",
-			res.target_path,
-			res.target_qualname,
-			res.new_name,
-		)
-		return .None
+		_write_str(w, "no-op: ") or_return
+		_write_str(w, res.target_path) or_return
+		_write_str(w, "#") or_return
+		_write_str(w, res.target_qualname) or_return
+		_write_str(w, " already has name '") or_return
+		_write_str(w, res.new_name) or_return
+		return _write_str(w, "'\n")
 	}
 
 	total_edits := 0
@@ -514,28 +489,50 @@ _write_rename_compact :: proc(
 		total_edits += len(f.edits)
 	}
 
-	tag := " [dry-run]" if res.dry_run else ""
-	_ = fmt.wprintf(
-		w,
-		"rename: %s:%d [%s] %s -> %s (%d files, %d edits)%s\n",
-		res.target_path,
-		res.target_line,
-		res.target_kind,
-		res.old_name,
-		res.new_name,
-		len(res.files),
-		total_edits,
-		tag,
-	)
+	_write_str(w, "rename: ") or_return
+	_write_str(w, res.target_path) or_return
+	_write_str(w, ":") or_return
+	_write_i64(w, res.target_line) or_return
+	_write_str(w, " [") or_return
+	_write_str(w, res.target_kind) or_return
+	_write_str(w, "] ") or_return
+	_write_str(w, res.old_name) or_return
+	_write_str(w, " -> ") or_return
+	_write_str(w, res.new_name) or_return
+	_write_str(w, " (") or_return
+	_write_i64(w, i64(len(res.files))) or_return
+	_write_str(w, " files, ") or_return
+	_write_i64(w, i64(total_edits)) or_return
+	_write_str(w, " edits)") or_return
+	if res.dry_run {
+		_write_str(w, " [dry-run]") or_return
+	}
+	_write_str(w, "\n") or_return
 
 	for f in res.files {
-		_ = fmt.wprintf(w, "  %s (%d edits)\n", f.rel_path, len(f.edits))
+		_write_str(w, "  ") or_return
+		_write_str(w, f.rel_path) or_return
+		_write_str(w, " (") or_return
+		_write_i64(w, i64(len(f.edits))) or_return
+		_write_str(w, " edits)\n") or_return
 	}
 
 	if len(res.skipped_heuristic) > 0 {
-		_ = fmt.wprintf(w, "skipped_heuristic: (%d unverified, not modified)\n", len(res.skipped_heuristic))
+		_write_str(w, "skipped_heuristic: (") or_return
+		_write_i64(w, i64(len(res.skipped_heuristic))) or_return
+		_write_str(w, " unverified, not modified)\n") or_return
 		for h in res.skipped_heuristic {
-			_ = fmt.wprintf(w, "  %s:%d:%d [%s] in %s\n", h.rel_path, h.line, h.col, h.kind, h.from)
+			_write_str(w, "  ") or_return
+			_write_str(w, h.rel_path) or_return
+			_write_str(w, ":") or_return
+			_write_i64(w, h.line) or_return
+			_write_str(w, ":") or_return
+			_write_i64(w, h.col) or_return
+			_write_str(w, " [") or_return
+			_write_str(w, h.kind) or_return
+			_write_str(w, "] in ") or_return
+			_write_str(w, h.from) or_return
+			_write_str(w, "\n") or_return
 		}
 	}
 
@@ -563,16 +560,16 @@ _write_rename_jsonl :: proc(w: io.Writer, res: ^refactor.Rename_Result) -> io.Er
 	_write_json_target_pair(w, res.target_path, res.target_qualname) or_return
 	_write_str(w, `,"kind":`) or_return
 	_write_json_string(w, res.target_kind) or_return
-	_ = fmt.wprintf(w, `,"line":%d,"old_name":`, res.target_line)
+	_write_str(w, `,"line":`) or_return
+	_write_i64(w, res.target_line) or_return
+	_write_str(w, `,"old_name":`) or_return
 	_write_json_string(w, res.old_name) or_return
 	_write_str(w, `,"new_name":`) or_return
 	_write_json_string(w, res.new_name) or_return
-	_ = fmt.wprintf(
-		w,
-		`,"dry_run":%s,"no_op":%s`,
-		"true" if res.dry_run else "false",
-		"true" if res.no_op else "false",
-	)
+	_write_str(w, `,"dry_run":`) or_return
+	_write_str(w, "true" if res.dry_run else "false") or_return
+	_write_str(w, `,"no_op":`) or_return
+	_write_str(w, "true" if res.no_op else "false") or_return
 	_write_str(w, "}\n") or_return
 
 	// 2. Per-edit records.
@@ -580,7 +577,11 @@ _write_rename_jsonl :: proc(w: io.Writer, res: ^refactor.Rename_Result) -> io.Er
 		for e in f.edits {
 			_write_str(w, `{"type":"edit","path":`) or_return
 			_write_json_string(w, f.rel_path) or_return
-			_ = fmt.wprintf(w, `,"line":%d,"col":%d,"old":`, e.line, e.col)
+			_write_str(w, `,"line":`) or_return
+			_write_i64(w, i64(e.line)) or_return
+			_write_str(w, `,"col":`) or_return
+			_write_i64(w, i64(e.col)) or_return
+			_write_str(w, `,"old":`) or_return
 			_write_json_string(w, e.old_text) or_return
 			_write_str(w, `,"new":`) or_return
 			_write_json_string(w, e.new_text) or_return
@@ -592,7 +593,11 @@ _write_rename_jsonl :: proc(w: io.Writer, res: ^refactor.Rename_Result) -> io.Er
 	for h in res.skipped_heuristic {
 		_write_str(w, `{"type":"skipped_heuristic","path":`) or_return
 		_write_json_string(w, h.rel_path) or_return
-		_ = fmt.wprintf(w, `,"line":%d,"col":%d,"kind":`, h.line, h.col)
+		_write_str(w, `,"line":`) or_return
+		_write_i64(w, h.line) or_return
+		_write_str(w, `,"col":`) or_return
+		_write_i64(w, h.col) or_return
+		_write_str(w, `,"kind":`) or_return
 		_write_json_string(w, h.kind) or_return
 		_write_str(w, `,"from":`) or_return
 		_write_json_string(w, h.from) or_return
@@ -600,24 +605,24 @@ _write_rename_jsonl :: proc(w: io.Writer, res: ^refactor.Rename_Result) -> io.Er
 	}
 
 	// 4. Summary record.
-	_write_str(w, `{"type":"refactor_summary","command":"rename",`) or_return
-	_ = fmt.wprintf(
-		w,
-		`"files_modified":%d,"edits":%d,"skipped_heuristic":%d,"verified":%s,"dry_run":%s,"no_op":%s`,
-		len(res.files),
-		total_edits,
-		len(res.skipped_heuristic),
-		"true" if res.verified else "false",
-		"true" if res.dry_run else "false",
-		"true" if res.no_op else "false",
-	)
+	_write_str(w, `{"type":"refactor_summary","command":"rename","files_modified":`) or_return
+	_write_i64(w, i64(len(res.files))) or_return
+	_write_str(w, `,"edits":`) or_return
+	_write_i64(w, i64(total_edits)) or_return
+	_write_str(w, `,"skipped_heuristic":`) or_return
+	_write_i64(w, i64(len(res.skipped_heuristic))) or_return
+	_write_str(w, `,"verified":`) or_return
+	_write_str(w, "true" if res.verified else "false") or_return
+	_write_str(w, `,"dry_run":`) or_return
+	_write_str(w, "true" if res.dry_run else "false") or_return
+	_write_str(w, `,"no_op":`) or_return
+	_write_str(w, "true" if res.no_op else "false") or_return
 	return _write_str(w, "}\n")
 }
 
 @(private = "file", require_results)
 _write_json_target_pair :: proc(w: io.Writer, rel_path: string, qualname: string) -> io.Error {
 	// Combine `rel_path` + `#` + `qualname` inside one RFC 8259 JSON string without allocating.
-	// Use a small stack buffer when possible, else fall back cleanly.
 	if len(rel_path) + 1 + len(qualname) <= 512 {
 		buf: [512]u8 = ---
 		copy(buf[:len(rel_path)], rel_path)
@@ -625,7 +630,6 @@ _write_json_target_pair :: proc(w: io.Writer, rel_path: string, qualname: string
 		copy(buf[len(rel_path) + 1:len(rel_path) + 1 + len(qualname)], qualname)
 		return _write_json_string(w, string(buf[:len(rel_path) + 1 + len(qualname)]))
 	}
-	// Fallback: quote separately by writing raw escaped characters.
 	_write_str(w, `"`) or_return
 	_write_json_string_inner(w, rel_path) or_return
 	_write_str(w, `#`) or_return
@@ -633,16 +637,45 @@ _write_json_target_pair :: proc(w: io.Writer, rel_path: string, qualname: string
 	return _write_str(w, `"`)
 }
 
+// M1: Strict RFC 8259 inner string escaper matching `_write_json_string` (UTF-8 `\uFFFD` + `\b`/`\f`).
 @(private = "file", require_results)
 _write_json_string_inner :: proc(w: io.Writer, s: string) -> io.Error {
 	hex := "0123456789abcdef"
-	for i in 0 ..< len(s) {
+	start := 0
+	i := 0
+	n := len(s)
+	for i < n {
 		b := s[i]
+		if b >= 0x20 && b < 0x80 && b != '"' && b != '\\' {
+			i += 1
+			continue
+		}
+		if b >= 0x80 {
+			r, size := utf8.decode_rune_in_string(s[i:])
+			if r == utf8.RUNE_ERROR && size == 1 {
+				if i > start {
+					_write_str(w, s[start:i]) or_return
+				}
+				_write_str(w, `\uFFFD`) or_return
+				i += 1
+				start = i
+			} else {
+				i += size
+			}
+			continue
+		}
+		if i > start {
+			_write_str(w, s[start:i]) or_return
+		}
 		switch b {
 		case '"':
 			_write_str(w, `\"`) or_return
 		case '\\':
 			_write_str(w, `\\`) or_return
+		case '\b':
+			_write_str(w, `\b`) or_return
+		case '\f':
+			_write_str(w, `\f`) or_return
 		case '\n':
 			_write_str(w, `\n`) or_return
 		case '\r':
@@ -650,14 +683,14 @@ _write_json_string_inner :: proc(w: io.Writer, s: string) -> io.Error {
 		case '\t':
 			_write_str(w, `\t`) or_return
 		case:
-			if b < 0x20 {
-				esc := [6]u8{'\\', 'u', '0', '0', hex[(b >> 4) & 0xF], hex[b & 0xF]}
-				_write_str(w, string(esc[:])) or_return
-			} else {
-				buf := [1]u8{b}
-				_write_str(w, string(buf[:])) or_return
-			}
+			esc := [6]u8{'\\', 'u', '0', '0', hex[(b >> 4) & 0xF], hex[b & 0xF]}
+			_write_str(w, string(esc[:])) or_return
 		}
+		i += 1
+		start = i
+	}
+	if start < n {
+		_write_str(w, s[start:]) or_return
 	}
 	return .None
 }
