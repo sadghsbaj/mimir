@@ -1102,3 +1102,121 @@ test_redteam_real_knip_fixtures :: proc(t: ^testing.T) {
 		testing.expect(t, res.workspaces_found >= 4)
 	}
 }
+
+// =============================================================================
+// 17. Solution `tsconfig.json` Project References (create-vite svelte-ts + JSONC + Array Extends)
+// =============================================================================
+
+@(test)
+test_tsconfig_references_create_vite_and_array_extends :: proc(t: ^testing.T) {
+	dir := _make_temp_project(t, "tsconfig_refs_vite")
+	defer _cleanup_temp_project(dir)
+
+	_write_project_file(t, dir, "package.json", `{
+		"name": "vite-svelte-ts-app",
+		"private": true,
+		"scripts": {
+			"dev": "vite",
+			"build": "vite build"
+		},
+		"dependencies": {
+			"svelte": "^5.0.0"
+		},
+		"devDependencies": {
+			"@tsconfig/svelte": "^5.0.4",
+			"@acme/extra-tsconfig": "^1.0.0",
+			"@types/node": "^22.0.0",
+			"typescript": "^5.7.0",
+			"vite": "^6.0.0",
+			"vitest": "^2.1.0",
+			"genuinely-unused-dep": "^1.0.0"
+		}
+	}`)
+
+	// Solution-style root tsconfig.json (exact create-vite pattern + directory reference).
+	_write_project_file(t, dir, "tsconfig.json", `{
+		"files": [],
+		"references": [
+			{ "path": "./tsconfig.app.json" },
+			{ "path": "./tsconfig.node.json" },
+			{ "path": "./sub" }
+		]
+	}`)
+
+	// JSONC with comments, trailing commas, TS 5.0 array extends, vite/client types, and paths alias.
+	_write_project_file(t, dir, "tsconfig.app.json", `{
+		// Svelte + local base config
+		"extends": [
+			"@tsconfig/svelte/tsconfig.json",
+			"./tsconfig.local.json",
+		],
+		"compilerOptions": {
+			/* Vite client ambient types */
+			"types": ["vite/client",],
+			"paths": {
+				"$app-alias/*": ["./src/*"],
+			},
+		},
+	}`)
+
+	// Local extended tsconfig extending another npm config package.
+	_write_project_file(t, dir, "tsconfig.local.json", `{
+		"extends": "@acme/extra-tsconfig/base.json",
+	}`)
+
+	// JSONC node config referencing `node` types -> marks `@types/node` as used.
+	_write_project_file(t, dir, "tsconfig.node.json", `{
+		// Node build tooling types
+		"compilerOptions": {
+			"types": ["node"],
+		},
+	}`)
+
+	// Directory reference `sub/tsconfig.json` with a cycle back to root `../tsconfig.json` (must terminate!).
+	_write_project_file(t, dir, "sub/tsconfig.json", `{
+		"compilerOptions": {
+			"types": ["vitest/globals"],
+		},
+		"references": [
+			{ "path": "../tsconfig.json" },
+		],
+	}`)
+
+	_write_project_file(t, dir, "src/main.ts", `
+		import App from "./App.svelte";
+		import { greet } from "$app-alias/helper";
+		console.log(App, greet("vite"));
+	`)
+
+	_write_project_file(t, dir, "src/App.svelte", `<script lang="ts">
+	let name = $state("world");
+</script>
+<h1>Hello {name}</h1>
+`)
+
+	_write_project_file(t, dir, "src/helper.ts", `
+		export function greet(name: string): string {
+			return name;
+		}
+	`)
+
+	res := analyze_unused(Unused_Options{root_dir = dir})
+	defer unused_result_destroy(&res)
+
+	testing.expect(t, !res.oom_hit)
+	// Referenced tsconfig deps MUST NOT be flagged as unused/dependencies (X17004).
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@tsconfig/svelte"), "@tsconfig/svelte from tsconfig.app.json must NOT be flagged")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@acme/extra-tsconfig"), "@acme/extra-tsconfig from local extends must NOT be flagged")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@types/node"), "@types/node from tsconfig.node.json types must NOT be flagged")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "vite"), "vite must NOT be flagged")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "vitest"), "vitest from sub/tsconfig.json directory ref must NOT be flagged")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "typescript"), "typescript must NOT be flagged")
+
+	// Genuinely unused dependency MUST still be caught!
+	testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "genuinely-unused-dep", "package.json"), "genuinely-unused-dep must be flagged")
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES), 1)
+
+	// Path alias `$app-alias/helper` from referenced `tsconfig.app.json` MUST resolve cleanly!
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
+}

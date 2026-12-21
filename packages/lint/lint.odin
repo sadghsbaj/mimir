@@ -1249,6 +1249,99 @@ _lint_worker_entry :: proc(data: rawptr) {
 }
 
 @(private = "file")
+_MAX_TS_FIX_PASSES :: 3
+
+@(private = "file")
+_TA_Overlay_FS :: struct {
+	base:          resolver.FS_Hooks,
+	files:         []Workspace_File_Result,
+	abs_to_target: ^map[string]int,
+}
+
+@(private = "file")
+_ta_overlay_file_exists :: proc(ud: rawptr, path: string) -> bool {
+	ctx := (^_TA_Overlay_FS)(ud)
+	return ctx.base.file_exists(ctx.base.user_data, path)
+}
+
+@(private = "file")
+_ta_overlay_dir_exists :: proc(ud: rawptr, path: string) -> bool {
+	ctx := (^_TA_Overlay_FS)(ud)
+	return ctx.base.dir_exists(ctx.base.user_data, path)
+}
+
+@(private = "file")
+_ta_overlay_read_file :: proc(ud: rawptr, path: string, a: ^arena.Arena) -> (string, bool) {
+	ctx := (^_TA_Overlay_FS)(ud)
+	if a != nil && ctx.abs_to_target != nil {
+		tmp := arena.temp_begin(a)
+		norm := resolver.normalize_path(a, path)
+		tidx, found := ctx.abs_to_target^[norm]
+		arena.temp_end(tmp)
+		if found && tidx >= 0 && tidx < len(ctx.files) && !ctx.files[tidx].has_io_error {
+			if len(ctx.files[tidx].source_text) == 0 {
+				return "", true
+			}
+			if cloned, err := arena.alloc_string(a, ctx.files[tidx].source_text); err == nil {
+				return cloned, true
+			}
+			return "", false
+		}
+	}
+	return ctx.base.read_file(ctx.base.user_data, path, a)
+}
+
+@(private = "file")
+_ta_overlay_realpath :: proc(ud: rawptr, path: string, a: ^arena.Arena) -> (string, bool) {
+	ctx := (^_TA_Overlay_FS)(ud)
+	return ctx.base.realpath(ctx.base.user_data, path, a)
+}
+
+@(private = "file")
+_Routed_TA_Diag :: struct {
+	tidx:     int,
+	orig_idx: int,
+	d:        diag.Diagnostic,
+}
+
+@(private = "file", require_results)
+_has_constant_cond_diag_at :: proc "contextless" (bag: ^diag.Diag_Bag, span: sp.Span) -> bool {
+	if bag == nil {
+		return false
+	}
+	for &item in bag.items {
+		if item.code == lint_core.DIAG_X_LINT_NO_CONSTANT_CONDITION && item.span == span {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_resolve_tsconfig_ref_path :: proc(a: ^arena.Arena, cfg_dir: string, ref: string) -> (string, bool) {
+	if len(ref) == 0 {
+		return "", false
+	}
+	cand := ref if (ref[0] == '/' || ref[0] == '\\') else resolver.join_path(a, cfg_dir, ref)
+	if os.is_directory(cand) {
+		sub := resolver.join_path(a, cand, "tsconfig.json")
+		if os.is_file(sub) {
+			return sub, true
+		}
+		return "", false
+	}
+	if os.is_file(cand) {
+		return cand, true
+	}
+	if !strings.has_suffix(cand, ".json") {
+		if with_json, err := arena.alloc_concat(a, cand, ".json"); err == nil && os.is_file(with_json) {
+			return with_json, true
+		}
+	}
+	return "", false
+}
+
+@(private = "file")
 _run_type_aware_pass :: proc(
 	opts: ^Workspace_Lint_Options,
 	files: []Workspace_File_Result,
@@ -1269,6 +1362,10 @@ _run_type_aware_pass :: proc(
 	has_svelte := opts.use_svelte
 	has_astro := opts.use_astro
 	has_jsx := opts.use_jsx
+
+	// Track whether EVERY target running `ts/no-unnecessary-condition` also runs `no-constant-condition`.
+	any_unnecessary_cond := false
+	all_unnecessary_cond_have_const_cond := true
 
 	for &t, idx in opts.targets {
 		if files[idx].has_io_error {
@@ -1291,6 +1388,12 @@ _run_type_aware_pass :: proc(
 		if !file_has_ts_rule {
 			continue
 		}
+		if lint_core.rule_enabled(&t.opts.rules, .Ts_No_Unnecessary_Condition) {
+			any_unnecessary_cond = true
+			if (.Rules not_in t.opts.parts) || !lint_core.rule_enabled(&t.opts.rules, .No_Constant_Condition) {
+				all_unnecessary_cond_have_const_cond = false
+			}
+		}
 		if t.dialect == .Svelte {
 			has_svelte = true
 		} else if t.dialect == .Astro {
@@ -1303,6 +1406,10 @@ _run_type_aware_pass :: proc(
 
 	if !any_ts_rule || len(root_files) == 0 {
 		return
+	}
+
+	if any_unnecessary_cond && all_unnecessary_cond_have_const_cond {
+		union_rules.severities[.No_Constant_Condition] = .Error
 	}
 
 	// Resolve TypeScript lib directory if not explicitly provided.
@@ -1363,8 +1470,22 @@ _run_type_aware_pass :: proc(
 		ambient_len += 1
 	}
 
+	abs_map_local := abs_to_target
+	overlay_fs := _TA_Overlay_FS{
+		base          = resolver.os_fs_hooks(),
+		files         = files,
+		abs_to_target = &abs_map_local,
+	}
+
 	load_cfg := program.Load_Config{
 		base_dir                     = opts.project_root,
+		fs                           = resolver.FS_Hooks{
+			user_data   = &overlay_fs,
+			file_exists = _ta_overlay_file_exists,
+			dir_exists  = _ta_overlay_dir_exists,
+			read_file   = _ta_overlay_read_file,
+			realpath    = _ta_overlay_realpath,
+		},
 		lib_dir                      = lib_dir,
 		use_builtin_prelude          = len(lib_dir) == 0,
 		emit_unresolved_module_diags = false,
@@ -1408,84 +1529,275 @@ _run_type_aware_pass :: proc(
 			if len(ts_res.config.config_dir) > 0 {
 				load_cfg.base_dir = ts_res.config.config_dir
 			}
+			// Solution-style tsconfig (e.g. `create-vite` `{ "files": [], "references": [...] }`
+			// with no root compilerOptions): inherit compilerOptions from the first referenced config.
+			if ts_res.config.has_files && len(ts_res.config.files) == 0 && len(ts_res.config.references) > 0 && ts_res.config.options.present == {} {
+				cfg_dir := ts_res.config.config_dir if len(ts_res.config.config_dir) > 0 else opts.project_root
+				for ref in ts_res.config.references {
+					if ref_path, ok := _resolve_tsconfig_ref_path(&ts_arena, cfg_dir, ref); ok {
+						ref_res := tsconfig.load_tsconfig(&ts_arena, ref_path)
+						if ref_res.config.options.present != {} {
+							load_cfg.options = ref_res.config.options
+							if len(ref_res.config.config_dir) > 0 {
+								load_cfg.base_dir = ref_res.config.config_dir
+							}
+							break
+						}
+					}
+				}
+			}
 			loaded_ts = true
 		}
 	}
 	if !loaded_ts {
 		load_cfg.options = tsconfig.default_compiler_options()
-		if has_jsx {
-			load_cfg.options.jsx = .Preserve
-			load_cfg.options.present += {.Jsx}
-		}
+	}
+	if has_jsx && .Jsx not_in load_cfg.options.present {
+		load_cfg.options.jsx = .Preserve
+		load_cfg.options.present += {.Jsx}
 	}
 	load_cfg.options.skip_lib_check = opts.skip_lib_check
 	load_cfg.options.present += {.Skip_Lib_Check}
 
-	prog, _ := program.program_load_files(root_files[:], load_cfg, alloc)
-	if prog == nil {
-		return
-	}
-	defer program.program_destroy(prog)
+	max_passes := _MAX_TS_FIX_PASSES if opts.fix_mode != .None else 1
 
-	ta_bag: diag.Diag_Bag
-	if diag.bag_init(&ta_bag, diag.Bag_Options{unlimited = true}, alloc) != .None {
-		return
-	}
-	defer diag.bag_destroy(&ta_bag)
-	ta_bag.owns_cloned_strings = true
-
-	lint_type_aware.lint_checked_program(
-		prog,
-		lint_type_aware.Type_Aware_Options{rules = &union_rules},
-		&ta_bag,
-		scratch,
-		alloc,
-	)
-
-	if len(ta_bag.items) == 0 {
-		return
-	}
-
-	// Map program Source_Id -> target index via normalized file path.
-	sid_to_target, st_err := make(map[sp.Source_Id]int, max(16, len(prog.files)), alloc)
-	if st_err != .None {
-		return
-	}
-	defer delete(sid_to_target)
-
-	for meta in prog.files {
-		if meta.sf == nil || meta.sf.id == sp.SOURCE_ID_NONE {
-			continue
+	for pass in 0 ..< max_passes {
+		prog, _ := program.program_load_files(root_files[:], load_cfg, alloc)
+		if prog == nil {
+			return
 		}
-		norm_p := _normalize_path_slashes_alloc(meta.path, scratch, alloc)
-		if tidx, found := abs_to_target[norm_p]; found {
-			sid_to_target[meta.sf.id] = tidx
-		}
-		if len(norm_p) > 0 {
-			delete(norm_p, alloc)
-		}
-	}
+		defer program.program_destroy(prog)
 
-	// Route each type-aware diagnostic into its target file bag, applying per-file rule overrides.
-	for d in ta_bag.items {
-		tidx, found := sid_to_target[d.source_id]
-		if !found {
-			continue
+		ta_bag: diag.Diag_Bag
+		if diag.bag_init(&ta_bag, diag.Bag_Options{unlimited = true}, alloc) != .None {
+			return
 		}
-		target := &opts.targets[tidx]
-		if .Type_Aware not_in target.opts.parts {
-			continue
+		defer diag.bag_destroy(&ta_bag)
+		ta_bag.owns_cloned_strings = true
+
+		lint_type_aware.lint_checked_program(
+			prog,
+			lint_type_aware.Type_Aware_Options{rules = &union_rules},
+			&ta_bag,
+			scratch,
+			alloc,
+		)
+
+		if len(ta_bag.items) == 0 {
+			return
 		}
-		cur := d
-		if rule_id, ok := lint_core.find_rule_by_code(u16(cur.code)); ok {
-			sev, enabled := lint_core.to_diag_severity(lint_core.rule_severity(&target.opts.rules, rule_id))
-			if !enabled {
+
+		// Map program Source_Id -> target index via normalized file path.
+		sid_to_target, st_err := make(map[sp.Source_Id]int, max(16, len(prog.files)), alloc)
+		if st_err != .None {
+			return
+		}
+		defer delete(sid_to_target)
+
+		for meta in prog.files {
+			if meta.sf == nil || meta.sf.id == sp.SOURCE_ID_NONE {
 				continue
 			}
-			cur.severity = sev
+			norm_p := _normalize_path_slashes_alloc(meta.path, scratch, alloc)
+			if tidx, found := abs_to_target[norm_p]; found {
+				sid_to_target[meta.sf.id] = tidx
+			}
+			if len(norm_p) > 0 {
+				delete(norm_p, alloc)
+			}
 		}
-		cur.source_id = files[tidx].source_id
-		diag.bag_push(&files[tidx].diags, cur)
+
+		// Route each type-aware diagnostic to its target file, applying per-file rule overrides.
+		routed, r_err := make([dynamic]_Routed_TA_Diag, 0, len(ta_bag.items), alloc)
+		if r_err != .None {
+			return
+		}
+		defer delete(routed)
+
+		for d, didx in ta_bag.items {
+			tidx, found := sid_to_target[d.source_id]
+			if !found || files[tidx].has_io_error {
+				continue
+			}
+			target := &opts.targets[tidx]
+			if .Type_Aware not_in target.opts.parts {
+				continue
+			}
+			cur := d
+			if rule_id, ok := lint_core.find_rule_by_code(u16(cur.code)); ok {
+				sev, enabled := lint_core.to_diag_severity(lint_core.rule_severity(&target.opts.rules, rule_id))
+				if !enabled {
+					continue
+				}
+				cur.severity = sev
+			}
+			// Mixed per-file dedup: skip X15004 when X10003 (`no-constant-condition`) already
+			// reported the exact same condition span on this target file.
+			if cur.code == lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION &&
+			   (.Rules in target.opts.parts) &&
+			   lint_core.rule_enabled(&target.opts.rules, .No_Constant_Condition) &&
+			   _has_constant_cond_diag_at(&files[tidx].diags, cur.span) {
+				continue
+			}
+			cur.source_id = files[tidx].source_id
+			_, _ = append(&routed, _Routed_TA_Diag{
+				tidx     = tidx,
+				orig_idx = didx,
+				d        = cur,
+			})
+		}
+
+		if len(routed) == 0 {
+			return
+		}
+
+		// When auto-fix is enabled (and not on the final convergence pass), filter suppressed
+		// `ts/*` diagnostics per target and apply applicable `ts/*` edits with syntax guarding.
+		any_fixed := false
+		if opts.fix_mode != .None && pass + 1 < max_passes {
+			if len(routed) > 1 {
+				slice.sort_by(routed[:], proc(a, b: _Routed_TA_Diag) -> bool {
+					if a.tidx != b.tidx {
+						return a.tidx < b.tidx
+					}
+					return a.orig_idx < b.orig_idx
+				})
+			}
+
+			// Shallow temporary bag (strings remain owned by `ta_bag`) reused across targets.
+			check_bag: diag.Diag_Bag
+			if diag.bag_init(&check_bag, diag.Bag_Options{unlimited = true}, alloc) == .None {
+				defer diag.bag_destroy(&check_bag)
+
+				i := 0
+				for i < len(routed) {
+					tidx := routed[i].tidx
+					run_end := i + 1
+					for run_end < len(routed) && routed[run_end].tidx == tidx {
+						run_end += 1
+					}
+
+					slot := &files[tidx]
+					target := &opts.targets[tidx]
+
+					diag.bag_reset(&check_bag)
+					for j in i ..< run_end {
+						diag.bag_push(&check_bag, routed[j].d)
+					}
+
+					// Filter suppressed `ts/*` diagnostics before collecting fixes (without emitting
+					// X12998/X12999 here — Step D performs unified cross-domain suppression reporting).
+					if sf, sf_err := source.from_string(slot.source_id, slot.rel_path, slot.source_text, {}); sf_err == nil {
+						sup_rules := target.opts.rules
+						sup_rules.severities[.Lint_Unknown_Suppression] = .Off
+						sup_rules.severities[.Lint_Unused_Suppression] = .Off
+						if scratch != nil {
+							arena.reset(scratch)
+						}
+						_ = lint_core.apply_suppressions(
+							slot.source_text,
+							&sf,
+							&check_bag,
+							{.Type_Aware},
+							&sup_rules,
+							scratch,
+							alloc,
+						)
+					}
+
+					edits := lint_core.collect_applicable_edits(
+						check_bag.items[:],
+						opts.fix_mode,
+						alloc,
+						u32(len(slot.source_text)),
+					)
+					if len(edits) > 0 {
+						edit_count := len(edits)
+						next_src, edit_err := source.apply_edits(slot.source_text, edits, alloc)
+						delete(edits, alloc)
+
+						if edit_err == nil && next_src != slot.source_text {
+							recheck_bag: diag.Diag_Bag
+							if diag.bag_init(&recheck_bag, diag.Bag_Options{unlimited = true}, alloc) == .None {
+								recheck_bag.owns_cloned_strings = true
+
+								file_opts := target.opts
+								file_opts.defer_suppressions = true
+								if scratch != nil {
+									arena.reset(scratch)
+								}
+								new_syntax_errors := lint_file_source(
+									next_src,
+									target.rel_path,
+									target.dialect,
+									file_opts,
+									opts.plugin_host,
+									&recheck_bag,
+									scratch,
+									alloc,
+									slot.source_id,
+								)
+
+								if new_syntax_errors > slot.syntax_errors {
+									// Rollback on syntax regression.
+									diag.bag_destroy(&recheck_bag)
+									if len(next_src) > 0 {
+										delete(next_src, alloc)
+									}
+								} else {
+									write_ok := true
+									if opts.write_fixes {
+										if w_err := os.write_entire_file(target.abs_path, next_src); w_err != nil {
+											write_ok = false
+											diag.bag_destroy(&recheck_bag)
+											if len(next_src) > 0 {
+												delete(next_src, alloc)
+											}
+											slot.has_io_error = true
+											slot.write_err, _ = strings.clone(os.error_string(w_err), alloc)
+										}
+									}
+									if write_ok {
+										if len(slot.source_text) > 0 {
+											delete(slot.source_text, alloc)
+										}
+										slot.source_text = next_src
+										diag.bag_destroy(&slot.diags)
+										slot.diags = recheck_bag
+										slot.syntax_errors = new_syntax_errors
+										slot.fixed = true
+										slot.edits_applied += edit_count
+										any_fixed = true
+									}
+								}
+							} else if len(next_src) > 0 {
+								delete(next_src, alloc)
+							}
+						} else if edit_err == nil && len(next_src) > 0 {
+							delete(next_src, alloc)
+						}
+					}
+
+					i = run_end
+				}
+			}
+		}
+
+		if any_fixed {
+			// Re-run type-aware check on updated files so remaining diagnostics have exact spans
+			// and any chained `ts/*` fixes converge cleanly.
+			continue
+		}
+
+		// Finalize: push unfiltered routed `ts/*` diagnostics so Step D's unified suppression pass
+		// marks cross-domain suppression comments as used (zero false X12999).
+		for r in routed {
+			if files[r.tidx].has_io_error {
+				continue
+			}
+			diag.bag_push(&files[r.tidx].diags, r.d)
+		}
+		return
 	}
 }
 

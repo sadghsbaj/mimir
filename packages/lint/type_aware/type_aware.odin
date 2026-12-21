@@ -208,6 +208,7 @@ _Lint_Ctx :: struct {
 	en_base_to_string:     bool,
 	en_return_await:       bool,
 	en_unnecessary_assert: bool,
+	en_no_constant_cond:   bool,
 }
 
 @(private = "package", require_results)
@@ -290,6 +291,7 @@ _lint_single_file :: proc(
 		en_base_to_string     = lint_core.rule_enabled(rules, .Ts_No_Base_To_String),
 		en_return_await       = lint_core.rule_enabled(rules, .Ts_Return_Await),
 		en_unnecessary_assert = lint_core.rule_enabled(rules, .Ts_No_Unnecessary_Type_Assertion),
+		en_no_constant_cond   = lint_core.rule_enabled(rules, .No_Constant_Condition),
 	}
 	defer if ctx.has_overflow {
 		delete(ctx.fn_overflow)
@@ -508,7 +510,7 @@ _enter_node :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control
 					_check_misused_promise_cond(ctx, n.left)
 				}
 				if ctx.en_unnecessary_cond {
-					_check_unnecessary_cond_expr(ctx, n.left, false)
+					_check_unnecessary_cond_expr(ctx, n.left, false, is_logical_lhs = true)
 				}
 			} else if n.op == .Coalesce {
 				if ctx.en_unnecessary_cond {
