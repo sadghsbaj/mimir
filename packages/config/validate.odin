@@ -1082,6 +1082,7 @@ _validate_boundaries :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 					&sub.value,
 					non_empty = true,
 					empty_hint = "boundaries.from requires at least one glob pattern",
+					empty_tag = "config.invalid_boundary",
 				); ok {
 					rule.from = globs
 				}
@@ -1093,6 +1094,7 @@ _validate_boundaries :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 					&sub.value,
 					non_empty = true,
 					empty_hint = "boundaries.deny must contain at least one glob pattern",
+					empty_tag = "config.invalid_boundary",
 				); ok {
 					rule.deny = globs
 				}
@@ -1104,6 +1106,7 @@ _validate_boundaries :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 					&sub.value,
 					non_empty = true,
 					empty_hint = "boundaries.allow must contain at least one glob pattern",
+					empty_tag = "config.invalid_boundary",
 				); ok {
 					rule.allow = globs
 				}
@@ -2024,6 +2027,7 @@ _validate_glob_array :: proc(
 	val: ^toml.Value,
 	non_empty: bool,
 	empty_hint: string = "override rule requires at least one file glob",
+	empty_tag: string = "config.invalid_override",
 ) -> (
 	[]string,
 	bool,
@@ -2046,7 +2050,7 @@ _validate_glob_array :: proc(
 			cfg,
 			DIAG_X_CFG_INVALID_OVERRIDE,
 			val.span,
-			"config.invalid_override",
+			empty_tag,
 			"non-empty glob[]",
 			"[]",
 			empty_hint,

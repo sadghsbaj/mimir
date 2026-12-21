@@ -3394,13 +3394,53 @@ allow = ["src/domain/**", "src/shared/**"]
 		testing.expect(t, len(cfg.diags.items) >= 1)
 		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_MISSING_KEY)
 	}
-	// 2b. Empty `from = []` -> X9111.
+	// 2b. Empty `from = []` -> X9111 with tag `config.invalid_boundary` (M6).
 	{
 		bad := VALID_WORKSPACE_ONLY + "\n[[boundaries]]\nfrom = []\ndeny = [\"src/db/**\"]\n"
 		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad, alloc)
 		defer config_destroy(&cfg)
 		testing.expect_value(t, st, Load_Status.Invalid)
 		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_INVALID_OVERRIDE)
+		testing.expect_value(t, cfg.diags.items[0].tag, "config.invalid_boundary")
+	}
+	// 2b2. Empty `name = ""`, empty `deny = []`, empty `allow = []`, non-table element `boundaries = ["bad"]`.
+	{
+		bad_name := VALID_WORKSPACE_ONLY + "\n[[boundaries]]\nname = \"\"\nfrom = [\"src/ui/**\"]\ndeny = [\"src/db/**\"]\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_name, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+	}
+	{
+		bad_deny := VALID_WORKSPACE_ONLY + "\n[[boundaries]]\nfrom = [\"src/ui/**\"]\ndeny = []\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_deny, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_INVALID_OVERRIDE)
+		testing.expect_value(t, cfg.diags.items[0].tag, "config.invalid_boundary")
+	}
+	{
+		bad_allow := VALID_WORKSPACE_ONLY + "\n[[boundaries]]\nfrom = [\"src/ui/**\"]\nallow = []\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_allow, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_INVALID_OVERRIDE)
+		testing.expect_value(t, cfg.diags.items[0].tag, "config.invalid_boundary")
+	}
+	{
+		bad_elem := "boundaries = [\"bad\"]\n" + VALID_WORKSPACE_ONLY
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_elem, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_INVALID_OVERRIDE)
+		testing.expect_value(t, cfg.diags.items[0].tag, "config.invalid_boundary")
+
+		// Also verify `compute_config_diff` flags non-table array element via `has_schema_errors` (M2).
+		emb := default_mimir_config_template()
+		d_bad := compute_config_diff(bad_elem, emb, {}, alloc)
+		defer config_diff_destroy(&d_bad)
+		testing.expect(t, d_bad.has_schema_errors, "non-table boundaries element must set has_schema_errors")
+		testing.expect(t, config_diff_has_actionable(&d_bad))
 	}
 	// 2c. Missing BOTH `deny` and `allow` -> X9107.
 	{
@@ -3512,5 +3552,43 @@ allow = ["src/domain/**", "src/shared/**"]
 		d2 := compute_config_diff(m.merged, emb, {}, alloc)
 		defer config_diff_destroy(&d2)
 		testing.expect(t, !config_diff_has_actionable(&d2))
+	}
+
+	// 5. `merge_config_with_template` with BOTH `[[boundaries]]` AND `[[overrides]]` (with comments above both):
+	//    missing sections are inserted strictly before the EARLIEST array-of-tables block, preserving both verbatim!
+	{
+		emb := default_mimir_config_template()
+		proj_both :=
+			"[workspace]\n" +
+			"include = [\"src/**\"]\n" +
+			"ignore = [\".git/**\", \"node_modules/**\", \"dist/**\", \"build/**\"]\n" +
+			"respect_gitignore = true\n" +
+			"threads = 0\n" +
+			"\n" +
+			"# Boundary comment\n" +
+			"[[boundaries]]\n" +
+			"name = \"ui-no-db\"\n" +
+			"from = [\"src/ui/**\"]\n" +
+			"deny = [\"src/db/**\"]\n" +
+			"\n" +
+			"# Overrides comment\n" +
+			"[[overrides]]\n" +
+			"files = [\"**/*.test.ts\"]\n" +
+			"[overrides.fmt]\n" +
+			"line_width = 80\n"
+
+		m := merge_config_with_template("mimir.toml", proj_both, emb, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		testing.expect_value(t, m.status, Config_Merge_Status.Ok)
+		testing.expect(t, m.validated_cfg.valid)
+		testing.expect_value(t, len(m.validated_cfg.boundaries), 1)
+		testing.expect_value(t, len(m.validated_cfg.overrides), 1)
+		testing.expect(t, strings.contains(m.merged, "# Boundary comment\n[[boundaries]]"))
+		testing.expect(t, strings.contains(m.merged, "# Overrides comment\n[[overrides]]"))
+
+		idx_map := strings.index(m.merged, "[map]")
+		idx_bd := strings.index(m.merged, "# Boundary comment\n[[boundaries]]")
+		idx_ov := strings.index(m.merged, "# Overrides comment\n[[overrides]]")
+		testing.expect(t, idx_map >= 0 && idx_bd > idx_map && idx_ov > idx_bd)
 	}
 }

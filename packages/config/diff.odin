@@ -537,6 +537,7 @@ _diff_overrides :: proc(
 ) {
 	for &elem, i in ov_array {
 		if elem.kind != .Table || elem.table == nil {
+			diff.has_schema_errors = true
 			continue
 		}
 		tbl := elem.table
@@ -619,6 +620,7 @@ _diff_boundaries :: proc(
 ) {
 	for &elem, i in bd_array {
 		if elem.kind != .Table || elem.table == nil {
+			diff.has_schema_errors = true
 			continue
 		}
 		tbl := elem.table

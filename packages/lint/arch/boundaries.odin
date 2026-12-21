@@ -24,7 +24,6 @@ _Compiled_Boundary :: struct {
 @(private = "file")
 _Boundary_Dedup_Key :: struct {
 	file_idx: int,
-	rule_idx: int,
 	dst_idx:  int,
 	start:    u32,
 	end:      u32,
@@ -35,6 +34,8 @@ _Boundary_Dedup_Key :: struct {
 //
 // Semantics:
 //   - A rule applies to `src_rel` when `src_rel` matches any glob in `rule.from`.
+//   - Rules are evaluated in declaration order; the first violating rule emits a diagnostic for
+//     that import edge (keeping `boundary_hits` consistent with downstream span deduplication).
 //   - If `rule.ignore_type_only && edge.is_type_only`: edge is skipped.
 //   - If `len(rule.deny) > 0` and `dst_rel` matches `rule.deny`: violation (takes precedence over `allow`/`from`).
 //   - Else if `len(rule.allow) > 0` and `dst_rel` matches NEITHER `rule.allow` NOR `rule.from`
@@ -48,6 +49,7 @@ check_boundaries :: proc(
 	severity: diag.Severity,
 	diags: ^[dynamic]Arch_Diagnostic,
 	boundary_hits: ^u32,
+	oom_hit: ^bool,
 ) {
 	files := graph.files
 	if len(files) == 0 || len(boundaries) == 0 {
@@ -59,6 +61,7 @@ check_boundaries :: proc(
 	// 1. Pre-compile every boundary rule's glob sets once on `scratch` (non-backtracking, zero ReDoS).
 	compiled, c_err := make([]_Compiled_Boundary, len(boundaries), scratch_alloc)
 	if c_err != .None {
+		oom_hit^ = true
 		return
 	}
 
@@ -71,11 +74,12 @@ check_boundaries :: proc(
 		} else {
 			idx_buf: [24]u8 = ---
 			idx_s := strconv.write_int(idx_buf[:], i64(bi), 10)
-			if lbl, lerr := arena.alloc_concat(scratch, "boundaries[", idx_s, "]"); lerr == nil {
-				cb.label = lbl
-			} else {
-				cb.label = "boundaries"
+			lbl, lerr := arena.alloc_concat(scratch, "boundaries[", idx_s, "]")
+			if lerr != nil {
+				oom_hit^ = true
+				return
 			}
+			cb.label = lbl
 		}
 
 		from_set, from_ok := workspace.glob_set_init(b.from, scratch_alloc)
@@ -107,8 +111,12 @@ check_boundaries :: proc(
 	}
 
 	// 2. Evaluate edges against all matching boundary rules in declaration order.
-	matched_rules, _ := make([dynamic]int, 0, len(boundaries), scratch_alloc)
-	seen := make(map[_Boundary_Dedup_Key]struct{}, 32, scratch_alloc)
+	matched_rules, mr_err := make([dynamic]int, 0, len(boundaries), scratch_alloc)
+	seen, seen_err := make(map[_Boundary_Dedup_Key]struct{}, 32, scratch_alloc)
+	if mr_err != .None || seen_err != .None {
+		oom_hit^ = true
+		return
+	}
 
 	for &src_f, src_idx in files {
 		if len(src_f.edges) == 0 {
@@ -122,7 +130,10 @@ check_boundaries :: proc(
 				continue
 			}
 			if workspace.glob_set_matches(&cb.from_set, src_f.rel_path) {
-				_, _ = append(&matched_rules, ri)
+				if _, err := append(&matched_rules, ri); err != .None {
+					oom_hit^ = true
+					return
+				}
 			}
 		}
 		if len(matched_rules) == 0 {
@@ -161,43 +172,55 @@ check_boundaries :: proc(
 
 				dkey := _Boundary_Dedup_Key{
 					file_idx = src_idx,
-					rule_idx = ri,
 					dst_idx  = dst_idx,
 					start    = e.span.start,
 					end      = e.span.end,
 				}
 				if dkey in seen {
-					continue
+					break
 				}
 				seen[dkey] = {}
 
 				owned_path, perr := arena.alloc_string(out_arena, src_f.abs_path)
 				found_s, ferr := arena.alloc_concat(out_arena, src_f.rel_path, " -> ", dst_rel)
 				if perr != nil || ferr != nil {
-					continue
+					oom_hit^ = true
+					return
 				}
 
 				expected_s := ""
 				hint_s := ""
 				if violated_deny {
-					expected_s, _ = arena.alloc_concat(out_arena, "not matching boundary '", cb.label, "' deny")
-					hint_s, _ = arena.alloc_concat(
+					exp_s, e1 := arena.alloc_concat(out_arena, "not matching boundary '", cb.label, "' deny")
+					h_s, e2 := arena.alloc_concat(
 						out_arena,
 						"import violates boundary '",
 						cb.label,
 						"' (denied target); refactor or move shared code",
 					)
+					if e1 != nil || e2 != nil {
+						oom_hit^ = true
+						return
+					}
+					expected_s = exp_s
+					hint_s = h_s
 				} else {
-					expected_s, _ = arena.alloc_concat(out_arena, "matching boundary '", cb.label, "' allow")
-					hint_s, _ = arena.alloc_concat(
+					exp_s, e1 := arena.alloc_concat(out_arena, "matching boundary '", cb.label, "' allow")
+					h_s, e2 := arena.alloc_concat(
 						out_arena,
 						"import violates boundary '",
 						cb.label,
 						"' (outside allow list); refactor or update [[boundaries]]",
 					)
+					if e1 != nil || e2 != nil {
+						oom_hit^ = true
+						return
+					}
+					expected_s = exp_s
+					hint_s = h_s
 				}
 
-				_, _ = append(diags, Arch_Diagnostic{
+				if _, err := append(diags, Arch_Diagnostic{
 					file_path = owned_path,
 					diag      = diag.Diagnostic{
 						span     = e.span,
@@ -208,8 +231,12 @@ check_boundaries :: proc(
 						found    = found_s,
 						hint     = hint_s,
 					},
-				})
+				}); err != .None {
+					oom_hit^ = true
+					return
+				}
 				boundary_hits^ += 1
+				break
 			}
 		}
 	}

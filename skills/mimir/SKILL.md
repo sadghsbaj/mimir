@@ -62,10 +62,11 @@ mimir validate                # Verify strict schema compliance (exit 0)
 
 ### Discovering Exact Schema Before Editing `mimir.toml`
 ```bash
-mimir schema                  # Full schema: [workspace], [check], [fmt], [lint], [map], [[overrides]]
+mimir schema                  # Full schema: [workspace], [check], [fmt], [lint], [map], [[overrides]], [[boundaries]]
 mimir schema lint             # Single section schema
 mimir schema map              # Optional [map] section schema
 mimir schema overrides        # Override table rules
+mimir schema boundaries       # Declarative module import boundary rules
 ```
 
 ### Checking & Fixing Diagnostics
@@ -131,7 +132,7 @@ mimir skill sync --dir .claude/skills # Syncs into custom skills directory
 
 ## 4. Detailed References
 
-- [Configuration & Schema Reference](./references/config.md): `mimir.toml` discovery, complete field schema (`[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[lint.rules]`, `[map]`, `[[overrides]]`), glob and `.gitignore` rules, working examples, `mimir init` template contract, `X9101..X9114` config diagnostics.
+- [Configuration & Schema Reference](./references/config.md): `mimir.toml` discovery, complete field schema (`[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[lint.rules]`, `[map]`, `[[overrides]]`, `[[boundaries]]`), glob and `.gitignore` rules, working examples, `mimir init` template contract, `X9101..X9114` config diagnostics.
 - [Codebase Map Reference](./references/map.md): `mimir map` auto-sync-on-read cache contract, all 9 commands (`[path]` overview (default), `outline`, `find`, `refs`, `callers`, `impact`, `sql`, `status`, `rebuild`), target syntax (`file:line[:col]`, `file#qualname`, `symbol`), `exact` vs `heuristic`, `caveats`, full SQLite schema, sandbox limits, and SQL recipes.
 - [Typechecker & Diagnostics Reference](./references/check.md): `mimir check` target-resolution modes, TS stdlib lookup order, Svelte/Astro/JSX multi-host checking & overrides, exact compact and JSONL diagnostic formats, code domain prefixes.
 - [Formatter Reference](./references/fmt.md): `mimir fmt` modes/flags (`--write`, `--check`, `--diff`, `--stdin`), all 19 dialects, recursive embedded formatting, HTML whitespace modes, `mimir-fmt-ignore`, syntax-error safety, `F6001..F6006` diagnostics.

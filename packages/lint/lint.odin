@@ -1118,7 +1118,7 @@ lint_workspace :: proc(
 					ef.source_text,
 					&sf,
 					&ef.diags,
-					opts.parts,
+					opts.parts & {.Unused, .Arch},
 					&rules_local,
 					scratch_ptr,
 					alloc,

@@ -68,11 +68,11 @@ analyze_arch :: proc(
 	}
 
 	if run_cycles {
-		detect_runtime_cycles(graph, &res._arena, scratch, cycles_sev, &diags, &res.cycles_found)
+		detect_runtime_cycles(graph, &res._arena, scratch, cycles_sev, &diags, &res.cycles_found, &res.oom_hit)
 	}
 
-	if run_boundaries {
-		check_boundaries(graph, opts.boundaries, &res._arena, scratch, boundary_sev, &diags, &res.boundary_hits)
+	if run_boundaries && !res.oom_hit {
+		check_boundaries(graph, opts.boundaries, &res._arena, scratch, boundary_sev, &diags, &res.boundary_hits, &res.oom_hit)
 	}
 
 	// Deterministic ordering by `(file_path, span.start, span.end, code, found)`.

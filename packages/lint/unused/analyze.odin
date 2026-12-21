@@ -66,11 +66,11 @@ analyze_unused :: proc(
 		return res
 	}
 
-	// P11 reusable scratch arena with aliasing guard against `res._arena`.
+	// P11 reusable scratch arena with aliasing guard against `res._arena` and `out_graph._arena`.
 	owned_scratch: arena.Arena
 	scratch := scratch_arena
 	owns_scratch := false
-	if scratch == nil || scratch == &res._arena {
+	if scratch == nil || scratch == &res._arena || (out_graph != nil && scratch == &out_graph._arena) {
 		if s_err := arena.init(&owned_scratch, {
 			mode         = .Growing_VM,
 			reserve_size = 4 * mem.Megabyte,
@@ -292,8 +292,21 @@ build_project_graph :: proc(
 	}
 	g.root_dir = root_dir
 
-	all_rel_paths, source_files := _collect_project_files(scratch, scratch, root_dir, opts)
-	pkgs, ws_ok := discover_workspaces(scratch, scratch, root_dir, all_rel_paths)
+	// Long-lived arena for `source_files`, `pkgs`, and extracted `imports` — strictly disjoint
+	// from `scratch` so `temp_begin`/`temp_end` inside manifest/tsconfig/file extractors never
+	// rewind or ASan-poison live workspace metadata.
+	info_arena: arena.Arena
+	if i_err := arena.init(&info_arena, {
+		mode         = .Growing_VM,
+		reserve_size = 2 * mem.Megabyte,
+	}); i_err != nil {
+		g.oom_hit = true
+		return g
+	}
+	defer arena.destroy(&info_arena)
+
+	all_rel_paths, source_files := _collect_project_files(&info_arena, scratch, root_dir, opts)
+	pkgs, ws_ok := discover_workspaces(&info_arena, scratch, root_dir, all_rel_paths)
 	if !ws_ok || len(pkgs) == 0 {
 		g.oom_hit = true
 		return g
@@ -318,17 +331,6 @@ build_project_graph :: proc(
 		}
 		preparsed_by_abs[norm] = &pf
 	}
-
-	// Extract imports into a temporary arena so `scratch` can be rewound per file via `extract_file_module_info`.
-	info_arena: arena.Arena
-	if i_err := arena.init(&info_arena, {
-		mode         = .Growing_VM,
-		reserve_size = 2 * mem.Megabyte,
-	}); i_err != nil {
-		g.oom_hit = true
-		return g
-	}
-	defer arena.destroy(&info_arena)
 
 	for &f in source_files {
 		pf := preparsed_by_abs[f.abs_path]

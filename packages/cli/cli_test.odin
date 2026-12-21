@@ -4893,4 +4893,58 @@ test_cli_schema_boundaries_and_lint_arch_guardrails :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(c.stdout, "X17501"))
 		testing.expect(t, !strings.contains(c.stdout, "X17502"))
 	}
+
+	// 2c. CLI subset path filtering: `mimir lint src/ui/Card.svelte` flags boundary violation
+	//     without leaking the unrelated cycle in `src/a.ts`!
+	{
+		c := _run_capture({"lint", "src/ui/Card.svelte"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "X17502"))
+		testing.expect(t, strings.contains(c.stdout, "src/ui/Card.svelte -> src/db/client.ts"))
+		testing.expect(t, !strings.contains(c.stdout, "X17501"))
+	}
+
+	// 2d. Combined `unused = true` + `arch` shared single-parse run with `package.json` + `tsconfig.json`!
+	_write_file(t, tmp_root, {"package.json"}, `{"name":"cli-arch-unused","main":"src/a.ts"}` + "\n", alloc)
+	_write_file(t, tmp_root, {"tsconfig.json"}, `{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"]}}}` + "\n", alloc)
+	_write_file(t, tmp_root, {"src", "orphan.ts"}, "export const dead: number = 1;\n", alloc)
+	_write_file(t, tmp_root, {"mimir.toml"},
+		"[workspace]\n" +
+		"include = [\"src/**\"]\n" +
+		"ignore = [\".git/**\", \"node_modules/**\"]\n" +
+		"respect_gitignore = false\n" +
+		"threads = 1\n\n" +
+		"[lint]\n" +
+		"type_aware = false\n" +
+		"typos = false\n" +
+		"unused = true\n" +
+		"entry_points = [\"src/a.ts\", \"src/ui/Card.svelte\"]\n" +
+		"ignore_words = []\n" +
+		"plugins = []\n" +
+		"warnings_as_errors = false\n\n" +
+		"[[boundaries]]\n" +
+		"name = \"ui-no-db\"\n" +
+		"from = [\"src/ui/**\"]\n" +
+		"deny = [\"src/db/**\"]\n",
+		alloc,
+	)
+	{
+		c := _run_capture({"lint", "--only", "unused,arch"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "X17001")) // unused/files on orphan.ts
+		testing.expect(t, strings.contains(c.stdout, "X17501")) // arch/no-cycles on src/a.ts
+		testing.expect(t, strings.contains(c.stdout, "X17502")) // arch/no-boundary-violation on Card.svelte
+	}
+
+	// 2e. `--no-unused --no-arch` skips both whole-project graph passes cleanly -> exit 0!
+	{
+		c := _run_capture({"lint", "--no-unused", "--no-arch"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, !strings.contains(c.stdout, "X17001"))
+		testing.expect(t, !strings.contains(c.stdout, "X17501"))
+		testing.expect(t, !strings.contains(c.stdout, "X17502"))
+	}
 }
