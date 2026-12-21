@@ -1568,6 +1568,353 @@ export function makeBox<T extends BaseItem = DefaultItem>(val: T) {
 	}
 }
 
+// =============================================================================
+// Test 15: True Non-Mutating `Map_Options.no_sync`
+// =============================================================================
+
+@(test)
+test_no_sync_strict_non_mutating :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-nosync-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/a.ts", `export function beforeEdit(): number { return 1; }`)
+
+	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", context.allocator)
+	defer delete(cache_dir, context.allocator)
+	db_path, _ := _join_path_alloc(root, ".mimir/cache/index.v1.sqlite", context.allocator)
+	defer delete(db_path, context.allocator)
+	lock_path, _ := _join_path_alloc(root, ".mimir/cache/index.v1.lock", context.allocator)
+	defer delete(lock_path, context.allocator)
+
+	// 1. When DB is missing: `no_sync = true` MUST return `.Index_Missing` and NEVER create cache dir/DB/lockfile!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_overview(
+			strings.to_writer(&b),
+			Map_Options{project_root = root, no_sync = true},
+			Overview_Options{format = .Compact},
+			context.allocator,
+		)
+		testing.expect_value(t, err, Map_Error.Index_Missing)
+		testing.expect(t, !os.exists(cache_dir), "no_sync must not create cache dir")
+		testing.expect(t, !os.exists(db_path), "no_sync must not create DB")
+		testing.expect(t, !os.exists(lock_path), "no_sync must not create lockfile")
+	}
+
+	// 2. Build index normally, then edit file on disk + change config (`include_locals = true`).
+	res1, serr1 := sync_workspace(Map_Options{project_root = root}, context.allocator)
+	testing.expect_value(t, serr1, Map_Error.None)
+	gen_before := res1.generation
+
+	_write_project_file(t, root, "src/a.ts", `export function afterEdit(): number { return 2; }`, 1)
+
+	// 3. `no_sync = true` must succeed without bumping `meta.generation` or indexing `afterEdit`!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_outline(
+			strings.to_writer(&b),
+			Map_Options{project_root = root, no_sync = true, include_locals = true, has_include_locals = true},
+			Outline_Options{target = "src/a.ts", format = .Compact},
+			context.allocator,
+		)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "beforeEdit"), "no_sync must read existing DB snapshot")
+		testing.expect(t, !strings.contains(out, "afterEdit"), "no_sync must not sync modified disk file")
+	}
+
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		gen_after, ok_g := _read_meta_i64(&db, "generation")
+		testing.expect(t, ok_g)
+		testing.expect_value(t, gen_after, gen_before)
+	}
+}
+
+// =============================================================================
+// Test 16: Native SQL Filters BEFORE `LIMIT ?` (overview, outline, refs)
+// =============================================================================
+
+@(test)
+test_native_sql_filters_before_limit :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-sqlfilt-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/top.ts", `
+export class BigClass {
+	m1() { return 1; }
+	m2() { return 2; }
+	m3() { return 3; }
+	m4() { return 4; }
+}
+export function nextTopFn(): number { return 9; }
+`)
+	_write_project_file(t, root, "src/deep/nested/sub.ts", `export const deepVal = 1;`)
+	_write_project_file(t, root, "src/styles/app.css", `
+.hero {
+	color: red;
+}
+`)
+	// Refs target & callers: alphabetically earlier file has a `.Read` ref; later file in `src/z_dir` has a `.Call` ref!
+	_write_project_file(t, root, "src/a_first.ts", `
+import { nextTopFn } from "./top";
+export const refOnly = nextTopFn;
+`)
+	_write_project_file(t, root, "src/z_dir/caller.ts", `
+import { nextTopFn } from "../top";
+export function runCall(): number {
+	return nextTopFn();
+}
+`)
+
+	opts := Map_Options{project_root = root}
+	_, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+
+	// 1. `overview --lang css`: summary + dirs reflect ONLY CSS files!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_overview(strings.to_writer(&b), opts, Overview_Options{lang = "css", format = .Json}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, `"files":1`), "overview --lang css must count only 1 css file")
+		testing.expect(t, strings.contains(out, "src/styles"))
+		testing.expect(t, !strings.contains(out, "src/deep/nested"))
+		_assert_valid_jsonl(t, out)
+	}
+
+	// 2. `overview --depth 1`: `dirs` includes `"src"` (depth 1), excludes `"src/deep/nested"` (depth 3) and `"src/styles"` (depth 2)!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_overview(strings.to_writer(&b), opts, Overview_Options{depth = 1, format = .Json}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, `{"type":"dir","path":"src"`))
+		testing.expect(t, !strings.contains(out, `{"type":"dir","path":"src/styles"`), "depth=1 must exclude depth-2 dir")
+		testing.expect(t, !strings.contains(out, `{"type":"dir","path":"src/deep/nested"`), "depth=1 must exclude depth-3 dir")
+		_assert_valid_jsonl(t, out)
+	}
+
+	// 3. `outline --depth 1 --limit 2` on `src/top.ts`: `BigClass` has 4 methods (depth 2),
+	//    yet depth=1 MUST filter BEFORE LIMIT 2 so BOTH `BigClass` and `nextTopFn` appear!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_outline(strings.to_writer(&b), opts, Outline_Options{
+			target = "src/top.ts",
+			depth  = 1,
+			limit  = 2,
+			format = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "BigClass"))
+		testing.expect(t, strings.contains(out, "nextTopFn"), "depth=1 must filter before LIMIT 2 so nextTopFn is not crowded out by BigClass methods")
+		testing.expect(t, !strings.contains(out, "BigClass.m1"), "depth=1 must exclude depth-2 class methods")
+	}
+
+	// 4. `outline --depth 1` on CSS: `.hero` selector is depth 1 and MUST be included!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_outline(strings.to_writer(&b), opts, Outline_Options{
+			target = "src/styles/app.css",
+			depth  = 1,
+			format = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b), ".hero"), "CSS .hero must be depth 1")
+	}
+
+	// 5. `refs --kind call --in src/z_dir --limit 1` when `src/a_first.ts` (`read`) sorts earlier!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_refs(strings.to_writer(&b), opts, Refs_Options{
+			target  = "nextTopFn",
+			kind    = "call",
+			in_path = "src/z_dir",
+			limit   = 1,
+			format  = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "src/z_dir/caller.ts"), "kind/in_path filters must apply BEFORE LIMIT 1")
+		testing.expect(t, !strings.contains(out, "src/a_first.ts"))
+	}
+}
+
+// =============================================================================
+// Test 17: `Impact_Options.runtime_only`, Shared Compact Limit, & Read-Only 0555 Cache Dir
+// =============================================================================
+
+@(test)
+test_impact_runtime_only_shared_limit_and_readonly_0555 :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-imprt-*")
+	defer {
+		// Ensure permissions are restored before cleanup.
+		if cd, ok := _join_path_alloc(root, ".mimir/cache", context.allocator); ok {
+			_ = os.change_mode(cd, os.perm(0o755))
+			delete(cd, context.allocator)
+		}
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	// 4-file chain: A <-(runtime)- B <-(import type)- C <-(runtime)- D
+	_write_project_file(t, root, "src/a.ts", `export function fnA(): number { return 1; }`)
+	_write_project_file(t, root, "src/b.ts", `
+import { fnA } from "./a";
+export interface TypeB { val: number; }
+export function fnB(): number { return fnA(); }
+`)
+	_write_project_file(t, root, "src/c.ts", `
+import type { TypeB } from "./b";
+export function fnC(x: TypeB): number { return x.val; }
+`)
+	_write_project_file(t, root, "src/d.ts", `
+import { fnC } from "./c";
+export function fnD(): number { return fnC({ val: 1 }); }
+`)
+
+	opts := Map_Options{project_root = root}
+	_, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+
+	// 1. Default impact (runtime + type-only): includes B, C, and D!
+	//    AND with `limit = 1` in compact mode, total listed items across direct+transitive MUST be 1 (NOT 2)!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_impact(strings.to_writer(&b), opts, Impact_Options{
+			target = "src/a.ts",
+			limit  = 1,
+			format = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "direct=1 transitive=2"), "full graph reaches B (direct) + C,D (transitive)")
+		testing.expect(t, strings.contains(out, "src/b.ts"))
+		testing.expect(t, !strings.contains(out, "transitive:\n"), "shared limit=1 must not emit transitive section after 1 direct item")
+	}
+
+	// 2. Make `.mimir/cache` read-only (`chmod 0555`) and run `impact --runtime-only`!
+	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", context.allocator)
+	defer delete(cache_dir, context.allocator)
+	_ = os.change_mode(cache_dir, os.perm(0o555))
+	defer _ = os.change_mode(cache_dir, os.perm(0o755))
+
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_impact(strings.to_writer(&b), opts, Impact_Options{
+			target       = "src/a.ts",
+			runtime_only = true,
+			format       = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "src/b.ts"), "runtime-only impact must include B")
+		testing.expect(t, !strings.contains(out, "src/c.ts"), "runtime-only impact must exclude type-only importer C")
+		testing.expect(t, !strings.contains(out, "src/d.ts"), "runtime-only impact must transitively exclude D behind type-only edge")
+	}
+}
+
+// =============================================================================
+// Test 18: Non-Rebuilding `Outline_Options.include_locals = true`
+// =============================================================================
+
+@(test)
+test_outline_include_locals_without_rebuild :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-locals-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/work.ts", `
+export function compute(x: number): number {
+	const localTemp = x * 2;
+	let localAcc = localTemp + 1;
+	return localAcc;
+}
+`)
+
+	// Sync with `include_locals = false` (default).
+	opts := Map_Options{project_root = root, include_locals = false, has_include_locals = true}
+	res1, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+	gen_before := res1.generation
+
+	// Outline without `include_locals`: local variables are NOT included.
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_outline(strings.to_writer(&b), opts, Outline_Options{
+			target = "src/work.ts",
+			format = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "compute"))
+		testing.expect(t, !strings.contains(out, "localTemp"))
+	}
+
+	// Outline WITH `Outline_Options.include_locals = true` (Compact + JSONL):
+	// MUST include `localTemp` & `localAcc` AND MUST NOT bump `meta.generation` or rebuild DB!
+	for fmt_mode in ([?]Output_Format{.Compact, .Json}) {
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_outline(strings.to_writer(&b), opts, Outline_Options{
+			target         = "src/work.ts",
+			include_locals = true,
+			format         = fmt_mode,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "compute"))
+		testing.expect(t, strings.contains(out, "localTemp"), "on-the-fly include_locals must include localTemp")
+		testing.expect(t, strings.contains(out, "localAcc"), "on-the-fly include_locals must include localAcc")
+		if fmt_mode == .Json {
+			_assert_valid_jsonl(t, out)
+		}
+	}
+
+	// Verify DB generation was NOT bumped and DB still has `include_locals = 0`!
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		gen_after, ok_g := _read_meta_i64(&db, "generation")
+		testing.expect(t, ok_g)
+		testing.expect_value(t, gen_after, gen_before)
+		inc_loc, ok_l := _read_meta_i64(&db, "include_locals")
+		testing.expect(t, ok_l)
+		testing.expect_value(t, inc_loc, i64(0))
+	}
+}
+
 // Keep `io` referenced cleanly.
 @(private = "file")
 _unused_io_check :: proc(w: io.Writer) {

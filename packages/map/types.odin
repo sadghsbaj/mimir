@@ -48,6 +48,8 @@ Map_Error :: enum u8 {
 	Walk_Error,
 	Lock_Error,
 	DB_Error,
+	Index_Missing,
+	Schema_Invalid,
 	SQL_Denied,
 	SQL_Timeout,
 	SQL_Error,
@@ -325,6 +327,7 @@ Map_Options :: struct {
 	has_include_locals:    bool,
 	respect_gitignore:     bool,
 	has_respect_gitignore: bool,
+	no_sync:               bool,
 }
 
 // Precision/completeness caveats reported alongside every map result.
@@ -378,16 +381,20 @@ Status_Result :: struct {
 
 Overview_Options :: struct {
 	path:   string,
+	lang:   string,
+	depth:  int,
 	limit:  int,
 	format: Output_Format,
 }
 
 Outline_Options :: struct {
-	target:        string,
-	kind:          string,
-	exported_only: bool,
-	limit:         int,
-	format:        Output_Format,
+	target:         string,
+	kind:           string,
+	exported_only:  bool,
+	include_locals: bool,
+	depth:          int,
+	limit:          int,
+	format:         Output_Format,
 }
 
 Find_Options :: struct {
@@ -402,6 +409,8 @@ Find_Options :: struct {
 
 Refs_Options :: struct {
 	target:            string,
+	kind:              string,
+	in_path:           string,
 	include_heuristic: bool,
 	limit:             int,
 	format:            Output_Format,
@@ -417,10 +426,11 @@ Callers_Options :: struct {
 }
 
 Impact_Options :: struct {
-	target: string,
-	depth:  int,
-	limit:  int,
-	format: Output_Format,
+	target:       string,
+	runtime_only: bool,
+	depth:        int,
+	limit:        int,
+	format:       Output_Format,
 }
 
 Sql_Options :: struct {

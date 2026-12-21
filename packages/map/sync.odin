@@ -422,6 +422,63 @@ _open_synced_session :: proc(
 		_session_close(&sess)
 	}
 
+	// Strictly non-mutating `--no-sync` path: NEVER creates cache dir, lockfile, or DB,
+	// NEVER rebuilds, and NEVER writes to disk even when workspace files or config changed!
+	if opts.no_sync && !force_rebuild {
+		if !os.exists(eo.db_path) {
+			return {}, .Index_Missing
+		}
+		// Acquire LOCK_SH ONLY if the sentinel lockfile already exists (NEVER create it!).
+		if os.exists(eo.lock_path) {
+			if lk, lk_ok := sqlite.lock_open(eo.lock_path, alloc); lk_ok {
+				if sqlite.lock_shared(&lk) {
+					sess.lock = lk
+					sess.has_lock = true
+				} else {
+					sqlite.lock_close(&lk)
+				}
+			}
+		}
+		db, rc, imm := _open_readonly_with_fallback(eo.db_path, false, alloc)
+		if rc != .OK {
+			if sqlite.primary_result_code(rc) == .NOTADB || sqlite.primary_result_code(rc) == .CORRUPT {
+				return {}, .Schema_Invalid
+			}
+			return {}, .DB_Error
+		}
+		uv, uv_ok := _read_user_version(&db)
+		if !uv_ok || uv != SCHEMA_VERSION {
+			_ = sqlite.close(&db)
+			return {}, .Schema_Invalid
+		}
+		// Verify core table exists and is readable.
+		chk_stmt, _, chk_rc := sqlite.prepare(&db, "SELECT COUNT(*) FROM files;")
+		if chk_rc != .OK {
+			_ = sqlite.close(&db)
+			return {}, .Schema_Invalid
+		}
+		chk_step := sqlite.step(&chk_stmt)
+		total_f := sqlite.column_int64(&chk_stmt, 0) if chk_step == .ROW else i64(0)
+		_ = sqlite.finalize(&chk_stmt)
+		if chk_step != .ROW {
+			_ = sqlite.close(&db)
+			return {}, .Schema_Invalid
+		}
+
+		sess.db = db
+		sess.sync_res = Sync_Result{
+			total_files        = total_f,
+			unchanged_files    = total_f,
+			fast_path          = true,
+			readonly_immutable = imm,
+			caveats            = _read_caveats(&sess.db, imm),
+			elapsed_ms         = i64(time.duration_milliseconds(time.tick_since(t0))),
+		}
+		sess.sync_res.generation, _ = _read_meta_i64(&sess.db, "generation")
+		success = true
+		return sess, .None
+	}
+
 	// Always walk full `project_root` (B6) with `collect_stat = true` and `skip_rel_dirs = {cache_dir_rel}`.
 	skip_dirs := [1]string{eo.cache_dir_rel}
 	walk_res, walk_err := workspace.walk_workspace(workspace.Walk_Options{
@@ -1157,6 +1214,7 @@ _populate_cold_db :: proc(
 	if !_write_meta_i64(db, "schema_version", SCHEMA_VERSION) ||
 	   !_write_meta_i64(db, "generation", 1) ||
 	   !_write_meta_u64(db, "config_hash", eo.config_hash) ||
+	   !_write_meta_i64(db, "include_locals", 1 if eo.include_locals else 0) ||
 	   !_write_meta_i64(db, "ambiguous_reexports", amb_cnt) {
 		return false
 	}
