@@ -19,6 +19,13 @@ import tsconfig "mimir_check:tsconfig"
 import config "../config"
 import workspace "../workspace"
 
+@(private = "package")
+_Check_Run_Stats :: struct {
+	files_checked: int,
+	error_count:   int,
+	warning_count: int,
+}
+
 // Handle `mimir check [paths...] [--config <path>] [--threads <N>] [--json]`.
 @(private = "package", require_results)
 _cmd_check :: proc(
@@ -126,6 +133,31 @@ _cmd_check :: proc(
 		return .Usage_Or_Config
 	}
 
+	return _run_check_with_config(
+		&cfg,
+		pos_paths[:],
+		json_mode,
+		has_threads_override,
+		threads_override,
+		nil,
+		nil,
+		io_ctx,
+		allocator,
+	)
+}
+
+@(private = "package", require_results)
+_run_check_with_config :: proc(
+	cfg: ^config.Config,
+	pos_paths: []string,
+	json_mode: bool,
+	has_threads_override: bool,
+	threads_override: int,
+	collector: ^_Verify_Diag_Collector,
+	stats_out: ^_Check_Run_Stats,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
 	effective_threads := threads_override if has_threads_override else cfg.workspace.threads
 
 	// 2. Resolve TypeScript standard lib directory (explicit check.lib_dir > node_modules/typescript/lib > builtin prelude).
@@ -271,7 +303,7 @@ _cmd_check :: proc(
 
 				for entry in wres.entries {
 					rel_to_proj := _rel_or_orig_path(norm_root, entry.abs_path)
-					if !_is_checkable_kind(&cfg, rel_to_proj, entry.kind) {
+					if !_is_checkable_kind(cfg, rel_to_proj, entry.kind) {
 						continue
 					}
 					if _, dup := seen[entry.abs_path]; dup {
@@ -309,6 +341,9 @@ _cmd_check :: proc(
 		}
 
 		if len(root_files) == 0 {
+			if collector != nil {
+				return .Ok
+			}
 			return _emit_zero_files_ok(io_ctx.stdout, json_mode)
 		}
 
@@ -322,22 +357,28 @@ _cmd_check :: proc(
 		loaded_tsconfig_opts := false
 		if len(cfg.check.tsconfig) > 0 {
 			ts_path, ts_owned, ts_ok := _resolve_path_from_dir(cfg.project_root, cfg.check.tsconfig, allocator)
+			if !ts_ok {
+				_write_err_line(io_ctx.stderr, "error: failed to resolve check.tsconfig path")
+				return .IO_Error
+			}
 			defer if ts_owned {
 				delete(ts_path, allocator)
 			}
-			if ts_ok && os.is_file(ts_path) {
-				if arena.init(&ts_arena, arena.Arena_Options{
-					mode         = .Growing_VM,
-					reserve_size = 256 * mem.Kilobyte,
-				}) == nil {
-					ts_arena_inited = true
-					ts_res := tsconfig.load_tsconfig(&ts_arena, ts_path)
-					load_cfg.options = ts_res.config.options
-					if len(ts_res.config.config_dir) > 0 {
-						load_cfg.base_dir = ts_res.config.config_dir
-					}
-					loaded_tsconfig_opts = true
+			if !os.is_file(ts_path) {
+				_write_err_line(io_ctx.stderr, "error: tsconfig not found: '", ts_path, "'")
+				return .Usage_Or_Config
+			}
+			if arena.init(&ts_arena, arena.Arena_Options{
+				mode         = .Growing_VM,
+				reserve_size = 256 * mem.Kilobyte,
+			}) == nil {
+				ts_arena_inited = true
+				ts_res := tsconfig.load_tsconfig(&ts_arena, ts_path)
+				load_cfg.options = ts_res.config.options
+				if len(ts_res.config.config_dir) > 0 {
+					load_cfg.base_dir = ts_res.config.config_dir
 				}
+				loaded_tsconfig_opts = true
 			}
 		}
 		if !loaded_tsconfig_opts {
@@ -413,11 +454,13 @@ _cmd_check :: proc(
 				project_configs,
 				abs_ts_path,
 				&ts_diag_bag,
-				&cfg,
+				cfg,
 				load_cfg,
 				norm_root,
 				effective_threads,
 				json_mode,
+				collector,
+				stats_out,
 				io_ctx,
 				allocator,
 			)
@@ -444,7 +487,7 @@ _cmd_check :: proc(
 		defer delete(root_files)
 
 		for entry in wres.entries {
-			if !_is_checkable_kind(&cfg, entry.rel_path, entry.kind) {
+			if !_is_checkable_kind(cfg, entry.rel_path, entry.kind) {
 				continue
 			}
 			if _, a_err := append(&root_files, entry.abs_path); a_err != .None {
@@ -454,6 +497,9 @@ _cmd_check :: proc(
 		}
 
 		if len(root_files) == 0 {
+			if collector != nil {
+				return .Ok
+			}
 			return _emit_zero_files_ok(io_ctx.stdout, json_mode)
 		}
 
@@ -487,6 +533,12 @@ _cmd_check :: proc(
 
 	// Fast path: zero diagnostics across program load and typecheck.
 	if len(raw_diags.items) == 0 {
+		if stats_out != nil {
+			stats_out.files_checked = stats.files_checked
+		}
+		if collector != nil {
+			return .Ok
+		}
 		return _emit_ok_summary(io_ctx.stdout, stats.files_checked, json_mode)
 	}
 
@@ -534,7 +586,7 @@ _cmd_check :: proc(
 			if meta_idx, ok := sid_to_meta[cur.source_id]; ok {
 				rel_path = _rel_or_orig_path(norm_root, prog.files[meta_idx].path)
 			}
-			if _effective_warnings_as_errors(&cfg, rel_path) {
+			if _effective_warnings_as_errors(cfg, rel_path) {
 				cur.severity = .Error
 			}
 		}
@@ -566,7 +618,16 @@ _cmd_check :: proc(
 
 	diag.bag_sort_and_dedup(&final_diags)
 
+	if stats_out != nil {
+		stats_out.files_checked = stats.files_checked
+		stats_out.error_count = int(final_diags.error_count)
+		stats_out.warning_count = int(final_diags.warning_count)
+	}
+
 	if len(final_diags.items) == 0 {
+		if collector != nil {
+			return .Ok
+		}
 		return _emit_ok_summary(io_ctx.stdout, stats.files_checked, json_mode)
 	}
 
@@ -577,6 +638,14 @@ _cmd_check :: proc(
 		return .IO_Error
 	}
 	defer delete(sources, allocator)
+
+	if collector != nil {
+		if !_verify_collector_push_bag_multi(collector, .Check, &final_diags, sources, allocator) {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		return .Diag_Error if final_diags.error_count > 0 else .Ok
+	}
 
 	fmt_err := diag.format_bag_jsonl_multi(io_ctx.stdout, &final_diags, sources) if json_mode else diag.format_bag_compact_multi(io_ctx.stdout, &final_diags, sources)
 	if fmt_err != .None {
@@ -608,7 +677,7 @@ _emit_ok_summary :: proc(w: io.Writer, files_checked: int, json_mode: bool) -> E
 	return .Ok
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _is_checkable_kind :: proc "contextless" (
 	cfg: ^config.Config,
 	rel_path: string,
@@ -1033,6 +1102,8 @@ _run_multi_project_check :: proc(
 	norm_root: string,
 	effective_threads: int,
 	json_mode: bool,
+	collector: ^_Verify_Diag_Collector,
+	stats_out: ^_Check_Run_Stats,
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
@@ -1134,8 +1205,25 @@ _run_multi_project_check :: proc(
 
 	diag.bag_sort_and_dedup(&st.final_diags)
 
+	if stats_out != nil {
+		stats_out.files_checked = len(st.seen_checked_files)
+		stats_out.error_count = int(st.final_diags.error_count)
+		stats_out.warning_count = int(st.final_diags.warning_count)
+	}
+
 	if len(st.final_diags.items) == 0 {
+		if collector != nil {
+			return .Ok
+		}
 		return _emit_ok_summary(io_ctx.stdout, len(st.seen_checked_files), json_mode)
+	}
+
+	if collector != nil {
+		if !_verify_collector_push_bag_multi(collector, .Check, &st.final_diags, st.global_sources[:], allocator) {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		return .Diag_Error if st.final_diags.error_count > 0 else .Ok
 	}
 
 	fmt_err := diag.format_bag_jsonl_multi(io_ctx.stdout, &st.final_diags, st.global_sources[:]) if json_mode else diag.format_bag_compact_multi(io_ctx.stdout, &st.final_diags, st.global_sources[:])

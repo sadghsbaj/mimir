@@ -990,7 +990,7 @@ _is_valid_map_lang :: proc "contextless" (s: string) -> bool {
 	return false
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _str_has_nul :: proc "contextless" (s: string) -> bool {
 	for i in 0 ..< len(s) {
 		if s[i] == 0 {
@@ -1289,7 +1289,7 @@ _path_exists_or_symlink :: proc(p: string, alloc: mem.Allocator) -> bool {
 	return os.exists(p)
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _normalize_path_within_root :: proc(
 	raw_path: string,
 	cwd: string,
