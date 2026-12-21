@@ -1661,11 +1661,9 @@ _check_throw_new_error :: proc(l: ^_Linter, stmt: ^ast.Throw_Stmt) {
 		if c == nil || !is_builtin_error_ctor(c.name) {
 			return
 		}
-		// FP GUARD: Skip if locally shadowed by a custom variable/function in scope.
-		if l.sem != nil && !syntax.reference_id_is_none(c.reference_id) {
-			if !syntax.symbol_id_is_none(semantic.scoping_reference_symbol(&l.sem.scoping, c.reference_id)) {
-				return
-			}
+		// FP GUARD: Skip if locally shadowed by a custom variable/function in scope (ignoring synthetic host globals).
+		if _is_locally_bound_ident(l, c) {
+			return
 		}
 		ctor_name = c.name
 	case ^ast.Static_Member_Expr:

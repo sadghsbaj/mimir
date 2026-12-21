@@ -17,10 +17,27 @@ _check_unused_vars :: proc(l: ^_Linter) {
 		return
 	}
 	sc := &l.sem.scoping
+	total_scopes := semantic.scoping_scope_count(sc)
+	scope_start := l.opts.scope_start
+	if syntax.scope_id_is_none(scope_start) {
+		scope_start = syntax.SCOPE_ID_ROOT
+	}
+	scope_end := l.opts.scope_end
+	if scope_end == syntax.Scope_Id(0) || syntax.scope_id_is_none(scope_end) {
+		scope_end = syntax.Scope_Id(total_scopes)
+	}
+	top_scope := scope_start
+
 	sym_count := int(semantic.scoping_symbol_count(sc))
 	for i in 0 ..< sym_count {
 		sym_id := syntax.Symbol_Id(i)
 		if i < len(l.exempt_symbols) && l.exempt_symbols[i] {
+			continue
+		}
+
+		// Scope-range filter for shared semantic models (e.g. Svelte <script module> + <script>).
+		scope_id := semantic.scoping_symbol_scope(sc, sym_id)
+		if syntax.scope_id_is_none(scope_id) || scope_id < scope_start || scope_id >= scope_end {
 			continue
 		}
 
@@ -36,8 +53,7 @@ _check_unused_vars :: proc(l: ^_Linter) {
 		}
 
 		// Top-level scope FP guards for embedded scripts (Svelte/Astro) and template_used_names.
-		scope_id := semantic.scoping_symbol_scope(sc, sym_id)
-		if scope_id == syntax.Scope_Id(0) {
+		if scope_id == top_scope {
 			if l.opts.is_embedded {
 				continue
 			}
@@ -842,11 +858,9 @@ _check_no_console :: proc(l: ^_Linter, call: ^ast.Call_Expr) {
 		if o == nil || o.name != "console" {
 			return
 		}
-		// FP GUARD: Skip locally shadowed `console` variable.
-		if l.sem != nil && !syntax.reference_id_is_none(o.reference_id) {
-			if !syntax.symbol_id_is_none(semantic.scoping_reference_symbol(&l.sem.scoping, o.reference_id)) {
-				return
-			}
+		// FP GUARD: Skip locally shadowed `console` variable (ignoring synthetic host globals).
+		if _is_locally_bound_ident(l, o) {
+			return
 		}
 	case ^ast.Static_Member_Expr:
 		if o == nil || o.property.name != "console" {
@@ -1299,12 +1313,16 @@ _check_svelte_legacy_slots_ident :: proc(l: ^_Linter, ident: ^ast.Ident_Ref) {
 	)
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _is_locally_bound_ident :: #force_inline proc "contextless" (l: ^_Linter, ident: ^ast.Ident_Ref) -> bool {
 	if l.sem == nil || ident == nil || syntax.reference_id_is_none(ident.reference_id) {
 		return false
 	}
-	return !syntax.symbol_id_is_none(semantic.scoping_reference_symbol(&l.sem.scoping, ident.reference_id))
+	sym_id := semantic.scoping_reference_symbol(&l.sem.scoping, ident.reference_id)
+	if syntax.symbol_id_is_none(sym_id) {
+		return false
+	}
+	return .Host_Global not_in semantic.scoping_symbol_flags(&l.sem.scoping, sym_id)
 }
 
 @(private = "file", require_results)
