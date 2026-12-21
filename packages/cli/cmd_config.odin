@@ -144,11 +144,16 @@ _cmd_config_status :: proc(
 
 	diff := config.compute_config_diff(
 		loaded.proj_content,
-		loaded.tpl_content,
+		loaded.tpl.content,
 		config.Config_Diff_Options{is_known_lint_rule = lint_core.is_valid_rule_pattern},
 		allocator,
 	)
 	defer config.config_diff_destroy(&diff)
+
+	if diff.oom_hit {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
 
 	proj_cfg, val_st := config.parse_and_validate_bytes(loaded.cfg_path, transmute([]u8)loaded.proj_content, allocator)
 	defer config.config_destroy(&proj_cfg)
@@ -237,15 +242,37 @@ _cmd_config_diff :: proc(
 
 	diff := config.compute_config_diff(
 		loaded.proj_content,
-		loaded.tpl_content,
+		loaded.tpl.content,
 		config.Config_Diff_Options{is_known_lint_rule = lint_core.is_valid_rule_pattern},
 		allocator,
 	)
 	defer config.config_diff_destroy(&diff)
 
+	if diff.oom_hit {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+
+	proj_cfg, val_st := config.parse_and_validate_bytes(loaded.cfg_path, transmute([]u8)loaded.proj_content, allocator)
+	defer config.config_destroy(&proj_cfg)
+
+	rule_bag: diag.Diag_Bag
+	rule_bag_ready := diag.bag_init(&rule_bag, diag.Bag_Options{unlimited = true}, allocator) == .None
+	defer if rule_bag_ready {
+		diag.bag_destroy(&rule_bag)
+	}
+
+	rules_valid := true
+	if val_st == .Ok && proj_cfg.valid && (proj_cfg.has_lint || len(proj_cfg.overrides) > 0) {
+		if !rule_bag_ready {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		rules_valid = mimir_lint.validate_config_rules(&proj_cfg, &rule_bag)
+	}
+	is_valid := val_st == .Ok && proj_cfg.valid && rules_valid
+
 	if diff.project_parse_error {
-		proj_cfg, _ := config.parse_and_validate_bytes(loaded.cfg_path, transmute([]u8)loaded.proj_content, allocator)
-		defer config.config_destroy(&proj_cfg)
 		fmt_err := diag.format_bag_jsonl(io_ctx.stdout, &proj_cfg.diags, &proj_cfg.sf) if json_mode else diag.format_bag_compact(io_ctx.stdout, &proj_cfg.diags, &proj_cfg.sf)
 		if fmt_err != .None {
 			return .IO_Error
@@ -256,16 +283,43 @@ _cmd_config_diff :: proc(
 	status_str := config.managed_template_status_name(diff.template_status)
 
 	if json_mode {
-		if _write_config_diff_json(io_ctx.stdout, loaded.cfg_path, status_str, &diff) != .None {
+		if _write_config_diff_json(io_ctx.stdout, loaded.cfg_path, status_str, is_valid, &diff) != .None {
 			return .IO_Error
 		}
+		if !is_valid {
+			if len(proj_cfg.diags.items) > 0 {
+				if diag.format_bag_jsonl(io_ctx.stdout, &proj_cfg.diags, &proj_cfg.sf) != .None {
+					return .IO_Error
+				}
+			}
+			if rule_bag_ready && len(rule_bag.items) > 0 {
+				if diag.format_bag_jsonl(io_ctx.stdout, &rule_bag, &proj_cfg.sf) != .None {
+					return .IO_Error
+				}
+			}
+		}
 	} else {
-		if _write_config_diff_compact(io_ctx.stdout, loaded.cfg_path, status_str, &diff) != .None {
+		if _write_config_diff_compact(io_ctx.stdout, loaded.cfg_path, status_str, is_valid, &diff) != .None {
 			return .IO_Error
+		}
+		if !is_valid {
+			if _write_str(io_ctx.stdout, "validation_errors:\n") != .None {
+				return .IO_Error
+			}
+			if len(proj_cfg.diags.items) > 0 {
+				if diag.format_bag_compact(io_ctx.stdout, &proj_cfg.diags, &proj_cfg.sf) != .None {
+					return .IO_Error
+				}
+			}
+			if rule_bag_ready && len(rule_bag.items) > 0 {
+				if diag.format_bag_compact(io_ctx.stdout, &rule_bag, &proj_cfg.sf) != .None {
+					return .IO_Error
+				}
+			}
 		}
 	}
 
-	if config.config_diff_has_actionable(&diff) {
+	if !is_valid || config.config_diff_has_actionable(&diff) {
 		return .Diag_Error
 	}
 	return .Ok
@@ -380,7 +434,7 @@ _run_config_sync_reset :: proc(
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
-	stamped, s_err := config.stamp_managed_template(loaded.tpl_content, allocator)
+	stamped, s_err := config.stamp_managed_template(loaded.tpl.content, allocator)
 	if s_err != .None {
 		_write_err_line(io_ctx.stderr, "error: out of memory")
 		return .IO_Error
@@ -460,7 +514,7 @@ _run_config_sync_default :: proc(
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
-	tpl_status := config.inspect_managed_template(loaded.proj_content, loaded.tpl_content)
+	tpl_status := config.inspect_managed_template(loaded.proj_content, loaded.tpl.content)
 	status_str := config.managed_template_status_name(tpl_status)
 
 	switch tpl_status {
@@ -479,7 +533,7 @@ _run_config_sync_default :: proc(
 		return .Ok
 
 	case .Clean_Outdated:
-		stamped, s_err := config.stamp_managed_template(loaded.tpl_content, allocator)
+		stamped, s_err := config.stamp_managed_template(loaded.tpl.content, allocator)
 		if s_err != .None {
 			_write_err_line(io_ctx.stderr, "error: out of memory")
 			return .IO_Error
@@ -562,7 +616,7 @@ _run_config_sync_merge :: proc(
 	mres := config.merge_config_with_template(
 		loaded.cfg_path,
 		loaded.proj_content,
-		loaded.tpl_content,
+		loaded.tpl.content,
 		config.Config_Merge_Options{required_only = required_only},
 		allocator,
 	)
@@ -677,8 +731,7 @@ _run_config_sync_merge :: proc(
 _Loaded_Config_Pair :: struct {
 	cfg_path:     string,
 	proj_content: string,
-	tpl_content:  string,
-	tpl_owned:    bool,
+	tpl:          config.Resolved_Template,
 	allocator:    mem.Allocator,
 }
 
@@ -694,10 +747,8 @@ _loaded_config_pair_destroy :: proc(p: ^_Loaded_Config_Pair) {
 		if len(p.proj_content) > 0 {
 			delete(p.proj_content, p.allocator)
 		}
-		if p.tpl_owned && len(p.tpl_content) > 0 {
-			delete(p.tpl_content, p.allocator)
-		}
 	}
+	config.resolved_template_destroy(&p.tpl)
 	p^ = {}
 }
 
@@ -801,8 +852,9 @@ _load_config_and_template :: proc(
 		delete(resolved_tpl, allocator)
 	}
 
-	tpl_content, tpl_owned, tpl_st, tpl_err := config.resolve_mimir_config_template(resolved_tpl, allocator)
-	switch tpl_st {
+	tpl_res := config.resolve_mimir_config_template(resolved_tpl, allocator)
+	pair.tpl = tpl_res
+	switch tpl_res.status {
 	case .Not_Found:
 		_write_err_line(io_ctx.stderr, "error: template not found at '", explicit_tpl, "'")
 		return {}, .Usage_Or_Config
@@ -810,16 +862,14 @@ _load_config_and_template :: proc(
 		_write_err_line(io_ctx.stderr, "error: template '", explicit_tpl, "' exceeds 1 MiB size limit")
 		return {}, .Usage_Or_Config
 	case .IO_Error:
-		_write_err_line(io_ctx.stderr, "error: failed to read template '", explicit_tpl, "': ", tpl_err)
+		_write_err_line(io_ctx.stderr, "error: failed to read template '", explicit_tpl, "': ", tpl_res.err_detail)
 		return {}, .Usage_Or_Config
 	case .Ok:
 	}
-	pair.tpl_content = tpl_content
-	pair.tpl_owned = tpl_owned
 
-	// Strictly validate canonical template before diffing or syncing.
-	tpl_label := explicit_tpl if len(explicit_tpl) > 0 else "<canonical-template>"
-	tpl_cfg, tpl_val_st := config.parse_and_validate_bytes(tpl_label, transmute([]u8)tpl_content, allocator)
+	// Strictly validate canonical template (schema + lint rule registry) before diffing or syncing.
+	tpl_label := pair.tpl.source_label
+	tpl_cfg, tpl_val_st := config.parse_and_validate_bytes(tpl_label, transmute([]u8)pair.tpl.content, allocator)
 	defer config.config_destroy(&tpl_cfg)
 	if tpl_val_st != .Ok || !tpl_cfg.valid {
 		_write_err_line(io_ctx.stderr, "error: template '", tpl_label, "' failed strict validation:")
@@ -828,26 +878,120 @@ _load_config_and_template :: proc(
 		}
 		return {}, .Usage_Or_Config
 	}
+	if tpl_cfg.has_lint || len(tpl_cfg.overrides) > 0 {
+		tpl_rule_bag: diag.Diag_Bag
+		if diag.bag_init(&tpl_rule_bag, diag.Bag_Options{unlimited = true}, allocator) != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return {}, .IO_Error
+		}
+		defer diag.bag_destroy(&tpl_rule_bag)
+
+		if !mimir_lint.validate_config_rules(&tpl_cfg, &tpl_rule_bag) {
+			_write_err_line(io_ctx.stderr, "error: template '", tpl_label, "' contains invalid lint rule override(s):")
+			_ = diag.format_bag_compact(io_ctx.stderr, &tpl_rule_bag, &tpl_cfg.sf)
+			return {}, .Usage_Or_Config
+		}
+	}
 
 	ok_ret = true
 	return pair, .Ok
 }
 
+@(private = "file")
+_CONFIG_MAX_SYMLINK_HOPS :: 40
+
+// Resolve symlink chain up to _CONFIG_MAX_SYMLINK_HOPS so atomic rename updates the symlink target
+// rather than clobbering the symlink itself. Caller deletes returned path when owned == true.
+@(private = "file", require_results)
+_resolve_symlink_target :: proc(
+	path: string,
+	allocator: mem.Allocator,
+) -> (
+	resolved: string,
+	owned: bool,
+	err: os.Error,
+) {
+	cur := path
+	cur_owned := false
+
+	for hops := 0; hops < _CONFIG_MAX_SYMLINK_HOPS; hops += 1 {
+		fi, st_err := os.stat_do_not_follow_links(cur, allocator)
+		if st_err != nil {
+			if st_err == .Not_Exist {
+				return cur, cur_owned, nil
+			}
+			if cur_owned {
+				delete(cur, allocator)
+			}
+			return "", false, st_err
+		}
+		is_link := fi.type == .Symlink
+		os.file_info_delete(fi, allocator)
+		if !is_link {
+			return cur, cur_owned, nil
+		}
+
+		target, rl_err := os.read_link(cur, allocator)
+		if rl_err != nil {
+			if cur_owned {
+				delete(cur, allocator)
+			}
+			return "", false, rl_err
+		}
+
+		next := target
+		if !os.is_absolute_path(target) {
+			parent := os.dir(cur)
+			if len(parent) > 0 {
+				joined, j_err := os.join_path({parent, target}, allocator)
+				delete(target, allocator)
+				if j_err != .None {
+					if cur_owned {
+						delete(cur, allocator)
+					}
+					return "", false, .Unknown
+				}
+				next = joined
+			}
+		}
+
+		if cur_owned {
+			delete(cur, allocator)
+		}
+		cur = next
+		cur_owned = true
+	}
+
+	if cur_owned {
+		delete(cur, allocator)
+	}
+	return "", false, .Unknown
+}
+
 // Atomically write `content` to `dst_path` using a sibling temporary file + os.rename.
-// Preserves existing file permissions when `dst_path` already exists.
+// Resolves symlinks first so symlinked mimir.toml files keep their symlink and update the target.
+// Preserves existing file permissions and cleans up temp files on any failure (including OOM).
 @(private = "file", require_results)
 _atomic_write_file :: proc(
 	dst_path: string,
 	content: string,
 	allocator: mem.Allocator,
 ) -> os.Error {
+	real_dst, dst_owned, link_err := _resolve_symlink_target(dst_path, allocator)
+	if link_err != nil {
+		return link_err
+	}
+	defer if dst_owned {
+		delete(real_dst, allocator)
+	}
+
 	perm := os.Permissions_Read_All + {.Write_User}
-	if fi, st_err := os.stat(dst_path, allocator); st_err == nil {
+	if fi, st_err := os.stat(real_dst, allocator); st_err == nil {
 		perm = fi.mode
 		os.file_info_delete(fi, allocator)
 	}
 
-	parent := os.dir(dst_path)
+	parent := os.dir(real_dst)
 	if len(parent) == 0 {
 		parent = "."
 	}
@@ -855,13 +999,14 @@ _atomic_write_file :: proc(
 	tmp_file, create_err := os.create_temp_file(parent, ".mimir-toml-sync-*.tmp")
 	if create_err != nil {
 		// Fallback to direct write if sibling temp creation is disallowed.
-		return os.write_entire_file(dst_path, content, perm)
+		return os.write_entire_file(real_dst, content, perm)
 	}
 
 	tmp_path, clone_err := strings.clone(os.name(tmp_file), allocator)
 	if clone_err != .None {
+		_ = os.remove(os.name(tmp_file))
 		_ = os.close(tmp_file)
-		return os.write_entire_file(dst_path, content, perm)
+		return os.write_entire_file(real_dst, content, perm)
 	}
 	defer delete(tmp_path, allocator)
 
@@ -875,7 +1020,7 @@ _atomic_write_file :: proc(
 		return close_err if close_err != nil else .Unknown
 	}
 
-	if ren_err := os.rename(tmp_path, dst_path); ren_err != nil {
+	if ren_err := os.rename(tmp_path, real_dst); ren_err != nil {
 		_ = os.remove(tmp_path)
 		return ren_err
 	}
@@ -980,12 +1125,15 @@ _write_config_diff_compact :: proc(
 	w: io.Writer,
 	cfg_path: string,
 	status_str: string,
+	is_valid: bool,
 	diff: ^config.Config_Diff,
 ) -> io.Error {
 	_write_str(w, "config: ") or_return
 	_write_str(w, cfg_path) or_return
 	_write_str(w, " (status=") or_return
 	_write_str(w, status_str) or_return
+	_write_str(w, ", valid=") or_return
+	_write_str(w, "true" if is_valid else "false") or_return
 	_write_str(w, ", missing_required=") or_return
 	_write_int_str(w, diff.missing_required_count) or_return
 	_write_str(w, ", missing_optional=") or_return
@@ -1089,7 +1237,7 @@ _write_config_diff_compact :: proc(
 		}
 	}
 
-	if !config.config_diff_has_actionable(diff) {
+	if is_valid && !config.config_diff_has_actionable(diff) {
 		_write_str(w, "ok: no actionable config differences\n") or_return
 	}
 	return .None
@@ -1100,6 +1248,7 @@ _write_config_diff_json :: proc(
 	w: io.Writer,
 	cfg_path: string,
 	status_str: string,
+	is_valid: bool,
 	diff: ^config.Config_Diff,
 ) -> io.Error {
 	// Line 1: status summary record.
@@ -1107,6 +1256,8 @@ _write_config_diff_json :: proc(
 	_write_json_string(w, cfg_path) or_return
 	_write_str(w, `,"status":`) or_return
 	_write_json_string(w, status_str) or_return
+	_write_str(w, `,"valid":`) or_return
+	_write_str(w, "true" if is_valid else "false") or_return
 	_write_str(w, `,"missing_required":`) or_return
 	_write_int_str(w, diff.missing_required_count) or_return
 	_write_str(w, `,"missing_optional":`) or_return

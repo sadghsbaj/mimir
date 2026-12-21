@@ -27,9 +27,10 @@ Config_Merge_Options :: struct {
 
 // Single added key or section recorded by merge_config_with_template.
 Config_Merge_Addition :: struct {
-	section:    string, // static schema section name
-	key:        string, // static schema key name, or "" when is_section == true
+	section:    string, // static schema section name (or "lint.rules")
+	key:        string, // static schema key name, or owned rule name when key_owned == true
 	is_section: bool,
+	key_owned:  bool,
 }
 
 // Output of merge_config_with_template; caller must destroy via config_merge_result_destroy.
@@ -53,6 +54,11 @@ config_merge_result_destroy :: proc(res: ^Config_Merge_Result) {
 			delete(res.merged, res.allocator)
 		}
 		if res.additions != nil {
+			for a in res.additions {
+				if a.key_owned && len(a.key) > 0 {
+					delete(a.key, res.allocator)
+				}
+			}
 			delete(res.additions, res.allocator)
 		}
 	}
@@ -63,6 +69,9 @@ config_merge_result_destroy :: proc(res: ^Config_Merge_Result) {
 // Perform a strictly additive, comment-preserving merge of missing schema/template keys and
 // sections into project_content without modifying, reordering, or deleting ANY existing user
 // values, comments, blank lines, or [[overrides]] blocks.
+//
+// Handles all TOML v1.0.0 table forms (.Standard, .Implicit_Super, .Implicit_Dotted, .Inline)
+// as well as template [lint.rules] entries, UTF-8 BOM, CRLF, and managed SHA-256 headers.
 //
 // Runs strict in-memory validation via parse_and_validate_bytes BEFORE returning .Ok:
 // if validation fails, returns .Validation_Failed with exact diagnostics in res.validated_cfg
@@ -92,7 +101,11 @@ merge_config_with_template :: proc(
 	defer arena.destroy(&parse_arena)
 
 	proj_res := toml.parse_string(&parse_arena, project_content)
-	if proj_res.has_errors || proj_res.oom_hit || proj_res.doc == nil || proj_res.doc.root == nil {
+	if proj_res.oom_hit {
+		res.status = .OOM
+		return res
+	}
+	if proj_res.has_errors || proj_res.doc == nil || proj_res.doc.root == nil {
 		cfg, _ := parse_and_validate_bytes(config_path, transmute([]u8)project_content, allocator)
 		res.validated_cfg = cfg
 		res.status = .Project_Parse_Error
@@ -100,7 +113,11 @@ merge_config_with_template :: proc(
 	}
 
 	tpl_res := toml.parse_string(&parse_arena, template_content)
-	if tpl_res.has_errors || tpl_res.oom_hit || tpl_res.doc == nil || tpl_res.doc.root == nil {
+	if tpl_res.oom_hit {
+		res.status = .OOM
+		return res
+	}
+	if tpl_res.has_errors || tpl_res.doc == nil || tpl_res.doc.root == nil {
 		res.status = .Template_Parse_Error
 		return res
 	}
@@ -108,12 +125,7 @@ merge_config_with_template :: proc(
 	proj_root := proj_res.doc.root
 	tpl_root := tpl_res.doc.root
 	nl := _detect_newline(project_content)
-
-	_Text_Insert :: struct {
-		offset: int,
-		order:  int,
-		text:   string,
-	}
+	bom_end := _bom_prefix_len(project_content)
 
 	inserts, ins_err := make([dynamic]_Text_Insert, 0, 8, allocator)
 	if ins_err != .None {
@@ -134,7 +146,17 @@ merge_config_with_template :: proc(
 		res.status = .OOM
 		return res
 	}
-	defer delete(additions)
+	additions_ownership_transferred := false
+	defer {
+		if !additions_ownership_transferred {
+			for a in additions {
+				if a.key_owned && len(a.key) > 0 {
+					delete(a.key, allocator)
+				}
+			}
+		}
+		delete(additions)
+	}
 
 	missing_sections, ms_err := make([dynamic]string, 0, 4, allocator)
 	if ms_err != .None {
@@ -151,6 +173,7 @@ merge_config_with_template :: proc(
 	}
 
 	order_seq := 0
+	eof_key_insert_ends_nl := false
 
 	// 1. Inspect every registered schema section in canonical order.
 	for i in 0 ..< len(REGISTERED_SECTIONS) {
@@ -171,6 +194,7 @@ merge_config_with_template :: proc(
 				tpl_tbl,
 				spec,
 				nl,
+				!opts.required_only,
 				allocator,
 			)
 			if !blk_ok {
@@ -199,8 +223,10 @@ merge_config_with_template :: proc(
 			continue
 		}
 
-		// Handle implicit super-table (e.g. user wrote `[lint.rules]` without `[lint]`).
-		if proj_tbl.kind == .Implicit_Super || sp.is_none(proj_tbl.header_span) {
+		// Dispatch explicitly on proj_tbl.kind so we NEVER generate invalid TOML (M7204/M7207).
+		switch proj_tbl.kind {
+		case .Implicit_Super:
+			// E.g. user wrote `[lint.rules]` without `[lint]`: emitting `[lint]` header is valid TOML.
 			sb: strings.Builder
 			strings.builder_init(&sb, allocator)
 			added_here := 0
@@ -223,9 +249,8 @@ merge_config_with_template :: proc(
 				strings.write_string(&sb, nl)
 				_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
 				if _, a_err := append(&additions, Config_Merge_Addition{
-					section    = spec.name,
-					key        = field.name,
-					is_section = false,
+					section = spec.name,
+					key     = field.name,
 				}); a_err != .None {
 					strings.builder_destroy(&sb)
 					res.status = .OOM
@@ -244,76 +269,243 @@ merge_config_with_template :: proc(
 			} else {
 				strings.builder_destroy(&sb)
 			}
-			continue
-		}
 
-		// Standard existing [section]: collect missing keys to append at the exact end of this section's body.
-		sb: strings.Builder
-		strings.builder_init(&sb, allocator)
-		added_here := 0
+		case .Implicit_Dotted:
+			// E.g. `fmt.line_width = 80` in root scope: MUST emit dotted assignments (`fmt.<key> = <val>`),
+			// inserted after the last dotted entry of this table strictly before the first `[header]`.
+			insert_pos := _find_dotted_table_insert_offset(project_content, proj_root, proj_tbl)
+			needs_leading_nl := insert_pos == len(project_content) && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
 
-		insert_pos := _find_existing_section_insert_offset(project_content, proj_root, proj_tbl)
-		needs_leading_nl := insert_pos == len(project_content) && (insert_pos > 0 && project_content[insert_pos - 1] != '\n')
-
-		for &field in spec.fields {
-			if field.kind == .Table {
-				continue
-			}
-			if toml.table_has_key(proj_tbl, field.name) {
-				continue
-			}
-			in_tpl := has_tpl && toml.table_has_key(tpl_tbl, field.name)
-			if !field.required && (opts.required_only || !in_tpl) {
-				continue
-			}
-
-			if added_here == 0 && needs_leading_nl {
+			sb: strings.Builder
+			strings.builder_init(&sb, allocator)
+			added_here := 0
+			for &field in spec.fields {
+				if field.kind == .Table {
+					continue
+				}
+				if toml.table_has_key(proj_tbl, field.name) {
+					continue
+				}
+				in_tpl := has_tpl && toml.table_has_key(tpl_tbl, field.name)
+				if !field.required && (opts.required_only || !in_tpl) {
+					continue
+				}
+				if added_here == 0 && needs_leading_nl {
+					strings.write_string(&sb, nl)
+				}
+				strings.write_string(&sb, spec.name)
+				strings.write_byte(&sb, '.')
+				_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
 				strings.write_string(&sb, nl)
+				if _, a_err := append(&additions, Config_Merge_Addition{
+					section = spec.name,
+					key     = field.name,
+				}); a_err != .None {
+					strings.builder_destroy(&sb)
+					res.status = .OOM
+					return res
+				}
+				res.added_keys += 1
+				added_here += 1
 			}
-			_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
-			strings.write_string(&sb, nl)
-
-			if _, a_err := append(&additions, Config_Merge_Addition{
-				section    = spec.name,
-				key        = field.name,
-				is_section = false,
-			}); a_err != .None {
+			if added_here > 0 {
+				if insert_pos == len(project_content) {
+					eof_key_insert_ends_nl = true
+				}
+				if _, a_err := append(&inserts, _Text_Insert{
+					offset = insert_pos,
+					order  = order_seq,
+					text   = strings.to_string(sb),
+				}); a_err != .None {
+					strings.builder_destroy(&sb)
+					res.status = .OOM
+					return res
+				}
+				order_seq += 1
+			} else {
 				strings.builder_destroy(&sb)
-				res.status = .OOM
-				return res
 			}
-			res.added_keys += 1
-			added_here += 1
+
+		case .Inline:
+			// E.g. `workspace = { include = ["src/**"], ... }`: inline tables are immutable in TOML v1.0.0,
+			// so insert single-line `key = val` pairs directly inside `{ ... }` before closing `}`.
+			close_pos, has_close := _find_inline_table_insert_offset(project_content, proj_tbl)
+			if has_close {
+				sb: strings.Builder
+				strings.builder_init(&sb, allocator)
+				added_here := 0
+				has_existing := len(proj_tbl.entries) > 0
+
+				for &field in spec.fields {
+					if field.kind == .Table {
+						continue
+					}
+					if toml.table_has_key(proj_tbl, field.name) {
+						continue
+					}
+					in_tpl := has_tpl && toml.table_has_key(tpl_tbl, field.name)
+					if !field.required && (opts.required_only || !in_tpl) {
+						continue
+					}
+					if added_here > 0 || has_existing {
+						strings.write_string(&sb, ", ")
+					} else {
+						strings.write_byte(&sb, ' ')
+					}
+					_append_inline_key_assignment(&sb, tpl_tbl, spec.name, field.name)
+					if _, a_err := append(&additions, Config_Merge_Addition{
+						section = spec.name,
+						key     = field.name,
+					}); a_err != .None {
+						strings.builder_destroy(&sb)
+						res.status = .OOM
+						return res
+					}
+					res.added_keys += 1
+					added_here += 1
+				}
+
+				// If lint is an inline table and template has [lint.rules] and project lacks rules,
+				// add `rules = { ... }` inside the same inline table so TOML remains strictly valid.
+				if spec.name == "lint" && !opts.required_only && has_tpl {
+					if tpl_rules, has_tpl_rules := toml.table_get_table(tpl_tbl, "rules"); has_tpl_rules && len(tpl_rules.entries) > 0 {
+						if !toml.table_has_key(proj_tbl, "rules") {
+							if added_here > 0 || has_existing {
+								strings.write_string(&sb, ", ")
+							} else {
+								strings.write_byte(&sb, ' ')
+							}
+							if !_append_inline_rules_assignment(&sb, tpl_rules, &additions, &res.added_keys, allocator) {
+								strings.builder_destroy(&sb)
+								res.status = .OOM
+								return res
+							}
+							added_here += 1
+						}
+					}
+				}
+
+				if added_here > 0 {
+					if !has_existing {
+						strings.write_byte(&sb, ' ')
+					}
+					if _, a_err := append(&inserts, _Text_Insert{
+						offset = close_pos,
+						order  = order_seq,
+						text   = strings.to_string(sb),
+					}); a_err != .None {
+						strings.builder_destroy(&sb)
+						res.status = .OOM
+						return res
+					}
+					order_seq += 1
+				} else {
+					strings.builder_destroy(&sb)
+				}
+			}
+
+		case .Standard, .Root, .Array_Element:
+			// Standard existing `[section]`: append missing keys at the exact end of this section's body.
+			if sp.is_none(proj_tbl.header_span) {
+				continue
+			}
+			insert_pos := _find_existing_section_insert_offset(project_content, proj_root, proj_tbl)
+			needs_leading_nl := insert_pos == len(project_content) && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+
+			sb: strings.Builder
+			strings.builder_init(&sb, allocator)
+			added_here := 0
+
+			for &field in spec.fields {
+				if field.kind == .Table {
+					continue
+				}
+				if toml.table_has_key(proj_tbl, field.name) {
+					continue
+				}
+				in_tpl := has_tpl && toml.table_has_key(tpl_tbl, field.name)
+				if !field.required && (opts.required_only || !in_tpl) {
+					continue
+				}
+
+				if added_here == 0 && needs_leading_nl {
+					strings.write_string(&sb, nl)
+				}
+				_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
+				strings.write_string(&sb, nl)
+
+				if _, a_err := append(&additions, Config_Merge_Addition{
+					section = spec.name,
+					key     = field.name,
+				}); a_err != .None {
+					strings.builder_destroy(&sb)
+					res.status = .OOM
+					return res
+				}
+				res.added_keys += 1
+				added_here += 1
+			}
+
+			if added_here > 0 {
+				if insert_pos == len(project_content) {
+					eof_key_insert_ends_nl = true
+				}
+				if _, a_err := append(&inserts, _Text_Insert{
+					offset = insert_pos,
+					order  = order_seq,
+					text   = strings.to_string(sb),
+				}); a_err != .None {
+					strings.builder_destroy(&sb)
+					res.status = .OOM
+					return res
+				}
+				order_seq += 1
+			} else {
+				strings.builder_destroy(&sb)
+			}
 		}
 
-		if added_here > 0 {
-			ins_text := strings.to_string(sb)
-			if _, a_err := append(&inserts, _Text_Insert{
-				offset = insert_pos,
-				order  = order_seq,
-				text   = ins_text,
-			}); a_err != .None {
-				strings.builder_destroy(&sb)
-				res.status = .OOM
-				return res
+		// Sync missing optional [lint.rules] entries when project has [lint] (non-inline) and template has [lint.rules].
+		if spec.name == "lint" && !opts.required_only && has_tpl && proj_tbl.kind != .Inline {
+			if tpl_rules, has_tpl_rules := toml.table_get_table(tpl_tbl, "rules"); has_tpl_rules && len(tpl_rules.entries) > 0 {
+				ok_rules := _merge_missing_lint_rules(
+					project_content,
+					template_content,
+					proj_root,
+					proj_tbl,
+					tpl_rules,
+					nl,
+					bom_end,
+					&inserts,
+					&missing_sections,
+					&additions,
+					&res.added_keys,
+					&order_seq,
+					&eof_key_insert_ends_nl,
+					allocator,
+				)
+				if !ok_rules {
+					res.status = .OOM
+					return res
+				}
 			}
-			order_seq += 1
-		} else {
-			strings.builder_destroy(&sb)
 		}
 	}
 
 	// 2. Place any completely missing sections cleanly before the first [[overrides]] block (or at EOF).
 	if len(missing_sections) > 0 {
-		ov_pos, has_ov := _find_first_overrides_insert_offset(project_content, proj_root)
+		ov_pos, has_ov := _find_first_overrides_insert_offset(project_content, proj_root, bom_end)
 		sec_offset := ov_pos if has_ov else len(project_content)
 
 		sb: strings.Builder
 		strings.builder_init(&sb, allocator)
 
-		if sec_offset > 0 {
-			// Ensure exactly one blank line precedes the newly inserted section(s).
+		if sec_offset > bom_end {
 			trailing_nls := _count_trailing_newlines(project_content[:sec_offset])
+			if sec_offset == len(project_content) && eof_key_insert_ends_nl && trailing_nls == 0 {
+				// An earlier key insert at EOF already emitted a trailing newline; add just 1 nl for a single blank line.
+				trailing_nls = 1
+			}
 			if trailing_nls == 0 {
 				strings.write_string(&sb, nl)
 				strings.write_string(&sb, nl)
@@ -331,7 +523,6 @@ merge_config_with_template :: proc(
 		}
 
 		if has_ov {
-			// Ensure a clean blank line separates the inserted section(s) from the following [[overrides]] block.
 			strings.write_string(&sb, nl)
 			strings.write_string(&sb, nl)
 		} else {
@@ -407,6 +598,7 @@ merge_config_with_template :: proc(
 	if sl_err == .None {
 		copy(add_slice, additions[:])
 		res.additions = add_slice
+		additions_ownership_transferred = true
 	}
 
 	if st != .Ok || !cfg.valid {
@@ -443,7 +635,7 @@ _Diff_Op :: struct {
 }
 
 // Write a deterministic standard unified diff (`--- a/<path>`, `+++ b/<path>`, `@@ ... @@`)
-// with 3 lines of context. Writes nothing when old_text == new_text.
+// with 3 lines of context. Writes nothing when old_text == new_text or when all line ops are equal.
 @(require_results)
 write_config_unified_diff :: proc(
 	w: io.Writer,
@@ -514,6 +706,18 @@ write_config_unified_diff :: proc(
 		})
 	}
 
+	// Do not emit empty diff headers when every line op is equal (e.g. CRLF-only differences).
+	has_change := false
+	for op in ops {
+		if op.kind != .Equal {
+			has_change = true
+			break
+		}
+	}
+	if !has_change {
+		return .None
+	}
+
 	_diff_write_str(w, "--- a/") or_return
 	_diff_write_str(w, path) or_return
 	io.write_byte(w, '\n') or_return
@@ -562,6 +766,14 @@ write_config_unified_diff :: proc(
 // =============================================================================
 // Internal Merge & Offset Helpers
 // =============================================================================
+
+@(private = "file", require_results)
+_bom_prefix_len :: proc "contextless" (s: string) -> int {
+	if len(s) >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF {
+		return 3
+	}
+	return 0
+}
 
 @(private = "file", require_results)
 _detect_newline :: proc "contextless" (s: string) -> string {
@@ -621,15 +833,299 @@ _append_key_assignment_line :: proc(
 	key: string,
 	nl: string,
 ) {
-	if raw_line, ok := _extract_template_entry_line(tpl_src, tpl_tbl, key); ok {
-		_write_normalized_newlines(sb, raw_line, nl)
-		return
+	if tpl_tbl != nil && tpl_tbl.kind == .Standard {
+		if raw_line, ok := _extract_template_entry_line(tpl_src, tpl_tbl, key); ok {
+			_write_normalized_newlines(sb, raw_line, nl)
+			return
+		}
+	}
+	if tpl_tbl != nil {
+		if entry, found := toml.table_get(tpl_tbl, key); found {
+			_write_toml_key(sb, key)
+			strings.write_string(sb, " = ")
+			_write_toml_value(sb, &entry.value)
+			return
+		}
 	}
 	strings.write_string(sb, key)
 	strings.write_string(sb, " = ")
 	if def, ok := _schema_default_toml(section, key); ok {
 		strings.write_string(sb, def)
 	}
+}
+
+// Single-line `key = val` serializer safe for insertion inside TOML inline tables `{ ... }`.
+@(private = "file")
+_append_inline_key_assignment :: proc(
+	sb: ^strings.Builder,
+	tpl_tbl: ^toml.Table,
+	section: string,
+	key: string,
+) {
+	_write_toml_key(sb, key)
+	strings.write_string(sb, " = ")
+	if tpl_tbl != nil {
+		if entry, found := toml.table_get(tpl_tbl, key); found {
+			_write_toml_value(sb, &entry.value)
+			return
+		}
+	}
+	if def, ok := _schema_default_toml(section, key); ok {
+		strings.write_string(sb, def)
+	}
+}
+
+@(private = "file", require_results)
+_append_inline_rules_assignment :: proc(
+	sb: ^strings.Builder,
+	tpl_rules: ^toml.Table,
+	additions: ^[dynamic]Config_Merge_Addition,
+	added_keys: ^int,
+	allocator: mem.Allocator,
+) -> bool {
+	n := len(tpl_rules.entries)
+	indices, err := make([]int, n, allocator)
+	if err != .None {
+		return false
+	}
+	defer delete(indices, allocator)
+	for i in 0 ..< n {
+		indices[i] = i
+	}
+	_sort_entry_indices(tpl_rules, indices)
+
+	strings.write_string(sb, "rules = { ")
+	for idx, i in indices {
+		if i > 0 {
+			strings.write_string(sb, ", ")
+		}
+		re := &tpl_rules.entries[idx]
+		_write_toml_key(sb, re.key)
+		strings.write_string(sb, " = ")
+		_write_toml_value(sb, &re.value)
+
+		cloned_key, c_err := strings.clone(re.key, allocator)
+		if c_err != .None {
+			return false
+		}
+		if _, a_err := append(additions, Config_Merge_Addition{
+			section   = "lint.rules",
+			key       = cloned_key,
+			key_owned = true,
+		}); a_err != .None {
+			delete(cloned_key, allocator)
+			return false
+		}
+		added_keys^ += 1
+	}
+	strings.write_string(sb, " }")
+	return true
+}
+
+@(private = "file", require_results)
+_merge_missing_lint_rules :: proc(
+	project_content: string,
+	template_content: string,
+	proj_root: ^toml.Table,
+	proj_lint: ^toml.Table,
+	tpl_rules: ^toml.Table,
+	nl: string,
+	bom_end: int,
+	inserts: ^[dynamic]_Text_Insert,
+	missing_sections: ^[dynamic]string,
+	additions: ^[dynamic]Config_Merge_Addition,
+	added_keys: ^int,
+	order_seq: ^int,
+	eof_key_insert_ends_nl: ^bool,
+	allocator: mem.Allocator,
+) -> bool {
+	proj_rules, has_proj_rules := toml.table_get_table(proj_lint, "rules")
+	_, has_proj_rules_any := toml.table_get(proj_lint, "rules")
+	if has_proj_rules_any && !has_proj_rules {
+		// Non-table `rules` entry in [lint] (type error); let strict validator report it.
+		return true
+	}
+
+	missing_idx, m_err := make([dynamic]int, 0, len(tpl_rules.entries), allocator)
+	if m_err != .None {
+		return false
+	}
+	defer delete(missing_idx)
+
+	for &re, i in tpl_rules.entries {
+		if !has_proj_rules || !toml.table_has_key(proj_rules, re.key) {
+			if _, a_err := append(&missing_idx, i); a_err != .None {
+				return false
+			}
+		}
+	}
+	if len(missing_idx) == 0 {
+		return true
+	}
+	_sort_entry_indices(tpl_rules, missing_idx[:])
+
+	// Record additions first (owned clones of rule keys).
+	for idx in missing_idx {
+		re := &tpl_rules.entries[idx]
+		cloned_key, c_err := strings.clone(re.key, allocator)
+		if c_err != .None {
+			return false
+		}
+		if _, a_err := append(additions, Config_Merge_Addition{
+			section   = "lint.rules",
+			key       = cloned_key,
+			key_owned = true,
+		}); a_err != .None {
+			delete(cloned_key, allocator)
+			return false
+		}
+		added_keys^ += 1
+	}
+
+	if !has_proj_rules {
+		// Emit a new `[lint.rules]` block into missing_sections.
+		sb: strings.Builder
+		strings.builder_init(&sb, allocator)
+		strings.write_string(&sb, "[lint.rules]")
+		for idx in missing_idx {
+			re := &tpl_rules.entries[idx]
+			strings.write_string(&sb, nl)
+			_append_rule_entry_line(&sb, template_content, tpl_rules, re, nl)
+		}
+		if _, a_err := append(missing_sections, strings.to_string(sb)); a_err != .None {
+			strings.builder_destroy(&sb)
+			return false
+		}
+		return true
+	}
+
+	switch proj_rules.kind {
+	case .Inline:
+		close_pos, has_close := _find_inline_table_insert_offset(project_content, proj_rules)
+		if !has_close {
+			return true
+		}
+		sb: strings.Builder
+		strings.builder_init(&sb, allocator)
+		has_existing := len(proj_rules.entries) > 0
+		for idx, i in missing_idx {
+			if i > 0 || has_existing {
+				strings.write_string(&sb, ", ")
+			} else {
+				strings.write_byte(&sb, ' ')
+			}
+			re := &tpl_rules.entries[idx]
+			_write_toml_key(&sb, re.key)
+			strings.write_string(&sb, " = ")
+			_write_toml_value(&sb, &re.value)
+		}
+		if !has_existing {
+			strings.write_byte(&sb, ' ')
+		}
+		if _, a_err := append(inserts, _Text_Insert{
+			offset = close_pos,
+			order  = order_seq^,
+			text   = strings.to_string(sb),
+		}); a_err != .None {
+			strings.builder_destroy(&sb)
+			return false
+		}
+		order_seq^ += 1
+		return true
+
+	case .Implicit_Dotted:
+		insert_pos := _find_dotted_table_insert_offset(project_content, proj_root, proj_rules)
+		needs_leading_nl := insert_pos == len(project_content) && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+		prefix := "lint.rules." if proj_lint.kind == .Implicit_Dotted else "rules."
+
+		sb: strings.Builder
+		strings.builder_init(&sb, allocator)
+		if needs_leading_nl {
+			strings.write_string(&sb, nl)
+		}
+		for idx in missing_idx {
+			re := &tpl_rules.entries[idx]
+			strings.write_string(&sb, prefix)
+			_write_toml_key(&sb, re.key)
+			strings.write_string(&sb, " = ")
+			_write_toml_value(&sb, &re.value)
+			strings.write_string(&sb, nl)
+		}
+		if insert_pos == len(project_content) {
+			eof_key_insert_ends_nl^ = true
+		}
+		if _, a_err := append(inserts, _Text_Insert{
+			offset = insert_pos,
+			order  = order_seq^,
+			text   = strings.to_string(sb),
+		}); a_err != .None {
+			strings.builder_destroy(&sb)
+			return false
+		}
+		order_seq^ += 1
+		return true
+
+	case .Standard, .Implicit_Super, .Root, .Array_Element:
+		if sp.is_none(proj_rules.header_span) {
+			return true
+		}
+		insert_pos := _find_existing_section_insert_offset(project_content, proj_root, proj_rules)
+		needs_leading_nl := insert_pos == len(project_content) && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+
+		sb: strings.Builder
+		strings.builder_init(&sb, allocator)
+		if needs_leading_nl {
+			strings.write_string(&sb, nl)
+		}
+		for idx in missing_idx {
+			re := &tpl_rules.entries[idx]
+			_append_rule_entry_line(&sb, template_content, tpl_rules, re, nl)
+			strings.write_string(&sb, nl)
+		}
+		if insert_pos == len(project_content) {
+			eof_key_insert_ends_nl^ = true
+		}
+		if _, a_err := append(inserts, _Text_Insert{
+			offset = insert_pos,
+			order  = order_seq^,
+			text   = strings.to_string(sb),
+		}); a_err != .None {
+			strings.builder_destroy(&sb)
+			return false
+		}
+		order_seq^ += 1
+		return true
+	}
+
+	return true
+}
+
+@(private = "file")
+_Text_Insert :: struct {
+	offset: int,
+	order:  int,
+	text:   string,
+}
+
+@(private = "file")
+_append_rule_entry_line :: proc(
+	sb: ^strings.Builder,
+	tpl_src: string,
+	tpl_rules: ^toml.Table,
+	re: ^toml.Entry,
+	nl: string,
+) {
+	if tpl_rules.kind == .Standard && !sp.is_none(re.span) {
+		start := int(re.span.start)
+		end := int(re.span.end)
+		if start >= 0 && end >= start && end <= len(tpl_src) {
+			_write_normalized_newlines(sb, tpl_src[start:end], nl)
+			return
+		}
+	}
+	_write_toml_key(sb, re.key)
+	strings.write_string(sb, " = ")
+	_write_toml_value(sb, &re.value)
 }
 
 @(private = "file", require_results)
@@ -639,6 +1135,7 @@ _build_missing_section_block :: proc(
 	tpl_tbl: ^toml.Table,
 	spec: ^Section_Spec,
 	nl: string,
+	include_optional_subtables: bool,
 	allocator: mem.Allocator,
 ) -> (
 	string,
@@ -649,31 +1146,71 @@ _build_missing_section_block :: proc(
 		return "", false
 	}
 
-	if tpl_tbl != nil {
+	wrote_main := false
+	if tpl_tbl != nil && tpl_tbl.kind == .Standard {
 		if raw_blk, ok := _extract_template_section_block(tpl_src, tpl_root, tpl_tbl); ok {
 			_write_normalized_newlines(&sb, raw_blk, nl)
-			return strings.to_string(sb), true
+			wrote_main = true
 		}
 	}
 
-	// Fallback: synthesize canonical section from schema.odin defaults.
-	strings.write_byte(&sb, '[')
-	strings.write_string(&sb, spec.name)
-	strings.write_byte(&sb, ']')
-	for &f in spec.fields {
-		if f.kind == .Table {
-			continue
-		}
-		if !f.required && spec.name != "map" {
-			continue
-		}
-		if def, ok := _schema_default_toml(spec.name, f.name); ok {
-			strings.write_string(&sb, nl)
-			strings.write_string(&sb, f.name)
-			strings.write_string(&sb, " = ")
-			strings.write_string(&sb, def)
+	if !wrote_main {
+		// Synthesize canonical [section] using parsed template entries first (if tpl_tbl is non-standard
+		// such as dotted or inline), falling back to schema.odin defaults for required keys.
+		strings.write_byte(&sb, '[')
+		strings.write_string(&sb, spec.name)
+		strings.write_byte(&sb, ']')
+		for &f in spec.fields {
+			if f.kind == .Table {
+				continue
+			}
+			if tpl_tbl != nil {
+				if entry, found := toml.table_get(tpl_tbl, f.name); found {
+					strings.write_string(&sb, nl)
+					_write_toml_key(&sb, f.name)
+					strings.write_string(&sb, " = ")
+					_write_toml_value(&sb, &entry.value)
+					continue
+				}
+			}
+			if !f.required && spec.name != "map" {
+				continue
+			}
+			if def, ok := _schema_default_toml(spec.name, f.name); ok {
+				strings.write_string(&sb, nl)
+				strings.write_string(&sb, f.name)
+				strings.write_string(&sb, " = ")
+				strings.write_string(&sb, def)
+			}
 		}
 	}
+
+	// If inserting `[lint]` and template also defines `[lint.rules]`, include it right below `[lint]`.
+	if spec.name == "lint" && include_optional_subtables && tpl_tbl != nil {
+		if tpl_rules, has_rules := toml.table_get_table(tpl_tbl, "rules"); has_rules && len(tpl_rules.entries) > 0 {
+			n := len(tpl_rules.entries)
+			indices, err := make([]int, n, allocator)
+			if err != .None {
+				strings.builder_destroy(&sb)
+				return "", false
+			}
+			defer delete(indices, allocator)
+			for i in 0 ..< n {
+				indices[i] = i
+			}
+			_sort_entry_indices(tpl_rules, indices)
+
+			strings.write_string(&sb, nl)
+			strings.write_string(&sb, nl)
+			strings.write_string(&sb, "[lint.rules]")
+			for idx in indices {
+				re := &tpl_rules.entries[idx]
+				strings.write_string(&sb, nl)
+				_append_rule_entry_line(&sb, tpl_src, tpl_rules, re, nl)
+			}
+		}
+	}
+
 	return strings.to_string(sb), true
 }
 
@@ -705,12 +1242,66 @@ _find_existing_section_insert_offset :: proc(
 	return _line_full_end(src, last_end)
 }
 
+// Find the exact byte offset immediately after the last dotted entry of an `.Implicit_Dotted` table
+// (staying strictly before the next `[table]` header following the table's span start).
+@(private = "file", require_results)
+_find_dotted_table_insert_offset :: proc(
+	src: string,
+	root: ^toml.Table,
+	tbl: ^toml.Table,
+) -> int {
+	anchor_start := int(tbl.span.start) if !sp.is_none(tbl.span) else 0
+	next_hdr := _find_next_table_header_pos(root, anchor_start, len(src))
+
+	last_end := anchor_start
+	for &e in tbl.entries {
+		if e.value.kind == .Table && e.value.table != nil &&
+		   (e.value.table.kind == .Standard || e.value.table.kind == .Implicit_Super) {
+			continue
+		}
+		if !sp.is_none(e.span) {
+			e_end := int(e.span.end)
+			if e_end > last_end && e_end <= next_hdr {
+				last_end = e_end
+			}
+		}
+	}
+	return _line_full_end(src, last_end)
+}
+
+// Find the exact byte offset immediately before the closing `}` (skipping trailing inline spaces/tabs)
+// of an `.Inline` TOML table `{ ... }`.
+@(private = "file", require_results)
+_find_inline_table_insert_offset :: proc(
+	src: string,
+	tbl: ^toml.Table,
+) -> (
+	offset: int,
+	ok: bool,
+) {
+	if tbl == nil || sp.is_none(tbl.span) {
+		return 0, false
+	}
+	end := int(tbl.span.end)
+	start := int(tbl.span.start)
+	if start < 0 || end <= start + 1 || end > len(src) || src[end - 1] != '}' {
+		return 0, false
+	}
+	pos := end - 1
+	for pos > start + 1 && (src[pos - 1] == ' ' || src[pos - 1] == '\t') {
+		pos -= 1
+	}
+	return pos, true
+}
+
 // Find the exact byte offset right before the first `[[overrides]]` block (keeping any directly
-// attached `# ...` comment lines immediately preceding `[[overrides]]` attached to it).
+// attached `# ...` comment lines immediately preceding `[[overrides]]` attached to it, while
+// strictly respecting any leading UTF-8 BOM and never detaching line-1 `# mimir-template-sha256:`).
 @(private = "file", require_results)
 _find_first_overrides_insert_offset :: proc(
 	src: string,
 	root: ^toml.Table,
+	bom_end: int,
 ) -> (
 	offset: int,
 	found: bool,
@@ -735,24 +1326,27 @@ _find_first_overrides_insert_offset :: proc(
 		return len(src), false
 	}
 
-	// Move to the beginning of the `[[overrides]]` line.
-	line_start := min_pos
-	for line_start > 0 && src[line_start - 1] != '\n' {
+	// Move to the beginning of the `[[overrides]]` line without walking into a leading UTF-8 BOM.
+	line_start := max(min_pos, bom_end)
+	for line_start > bom_end && src[line_start - 1] != '\n' {
 		line_start -= 1
 	}
 
 	// Walk backward over immediately attached comment lines (`# ...`) directly above `[[overrides]]`.
 	attach := line_start
-	for attach > 0 {
+	for attach > bom_end {
 		prev_end := attach - 1 // points at '\n'
-		if prev_end > 0 && src[prev_end - 1] == '\r' {
+		if prev_end > bom_end && src[prev_end - 1] == '\r' {
 			prev_end -= 1
 		}
 		prev_start := prev_end
-		for prev_start > 0 && src[prev_start - 1] != '\n' {
+		for prev_start > bom_end && src[prev_start - 1] != '\n' {
 			prev_start -= 1
 		}
-		// Inspect first non-whitespace byte on previous line.
+		// Never steal a line-1 managed SHA-256 header into the overrides comment block.
+		if prev_start == bom_end && strings.has_prefix(src[prev_start:prev_end], MANAGED_TEMPLATE_HASH_PREFIX) {
+			break
+		}
 		p := prev_start
 		for p < prev_end && (src[p] == ' ' || src[p] == '\t') {
 			p += 1
@@ -879,7 +1473,6 @@ _diff_middle_lcs :: proc(
 		return true
 	}
 
-	// Guard DP table size for pathological huge files.
 	if i64(m + 1) * i64(n + 1) > _DIFF_MAX_DP_CELLS {
 		for i in 0 ..< m {
 			if _, err := append(ops, _Diff_Op{kind = .Delete, old_idx = old_base + i}); err != .None {

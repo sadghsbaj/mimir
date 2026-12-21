@@ -58,8 +58,10 @@ Config_Diff :: struct {
 	missing_optional_count: int,
 	unknown_count:          int,
 	customized_count:       int,
+	has_schema_errors:      bool, // true when structural type errors exist (e.g. non-table section, non-array overrides)
 	project_parse_error:    bool,
 	template_parse_error:   bool,
+	oom_hit:                bool,
 	arena:                  arena.Arena,
 	allocator:              mem.Allocator,
 }
@@ -73,13 +75,13 @@ config_diff_destroy :: proc(diff: ^Config_Diff) {
 	diff^ = {}
 }
 
-// Return true iff diff contains any actionable difference (missing_required, missing_optional, or unknown).
+// Return true iff diff contains any actionable difference or structural schema error.
 @(require_results)
 config_diff_has_actionable :: proc "contextless" (diff: ^Config_Diff) -> bool {
 	if diff == nil {
 		return false
 	}
-	return diff.missing_required_count > 0 || diff.missing_optional_count > 0 || diff.unknown_count > 0
+	return diff.missing_required_count > 0 || diff.missing_optional_count > 0 || diff.unknown_count > 0 || diff.has_schema_errors
 }
 
 // Parse both project_content and template_content with Mimir's TOML parser and classify every
@@ -106,26 +108,34 @@ compute_config_diff :: proc(
 		commit_size  = 64 * mem.Kilobyte,
 	}
 	if arena.init(&diff.arena, arena_opts) != nil {
-		diff.project_parse_error = true
+		diff.oom_hit = true
 		return diff
 	}
 
 	// Parse both documents into temporary scratch arenas so diff.arena holds only final output strings.
 	parse_arena: arena.Arena
 	if arena.init(&parse_arena, arena_opts) != nil {
-		diff.project_parse_error = true
+		diff.oom_hit = true
 		return diff
 	}
 	defer arena.destroy(&parse_arena)
 
 	proj_res := toml.parse_string(&parse_arena, project_content)
-	if proj_res.has_errors || proj_res.oom_hit || proj_res.doc == nil || proj_res.doc.root == nil {
+	if proj_res.oom_hit {
+		diff.oom_hit = true
+		return diff
+	}
+	if proj_res.has_errors || proj_res.doc == nil || proj_res.doc.root == nil {
 		diff.project_parse_error = true
 		return diff
 	}
 
 	tpl_res := toml.parse_string(&parse_arena, template_content)
-	if tpl_res.has_errors || tpl_res.oom_hit || tpl_res.doc == nil || tpl_res.doc.root == nil {
+	if tpl_res.oom_hit {
+		diff.oom_hit = true
+		return diff
+	}
+	if tpl_res.has_errors || tpl_res.doc == nil || tpl_res.doc.root == nil {
 		diff.template_parse_error = true
 		return diff
 	}
@@ -135,7 +145,7 @@ compute_config_diff :: proc(
 
 	items, items_err := make([dynamic]Config_Diff_Item, 0, 32, allocator)
 	if items_err != .None {
-		diff.project_parse_error = true
+		diff.oom_hit = true
 		return diff
 	}
 	defer delete(items)
@@ -174,6 +184,8 @@ compute_config_diff :: proc(
 		}
 
 		if !has_proj {
+			// Known section key exists in project root but is NOT a TOML table (e.g. `fmt = "bad"`).
+			diff.has_schema_errors = true
 			continue
 		}
 
@@ -231,17 +243,13 @@ compute_config_diff :: proc(
 				}
 			} else {
 				// Valid schema key present in project but absent from template (e.g. check.lib_dir or [map] keys).
+				// Keep default_val empty so callers do not print a misleading "(template: ...)" suffix.
 				cur_str := _format_toml_value_arena(&diff.arena, &proj_entry.value, allocator)
-				def_str := ""
-				if schema_def, has_def := _schema_default_toml(spec.name, field.name); has_def {
-					def_str = schema_def
-				}
 				_push_diff_item(&diff, &items, Config_Diff_Item{
 					category    = .Customized,
 					section     = spec.name,
 					key         = field.name,
 					current_val = cur_str,
-					default_val = def_str,
 				})
 			}
 		}
@@ -251,8 +259,12 @@ compute_config_diff :: proc(
 	}
 
 	// 2. [[overrides]] entries (always informational Customized; also check unknown override keys/rules).
-	if ov_entry, has_ov := toml.table_get(proj_root, "overrides"); has_ov && ov_entry.value.kind == .Array {
-		_diff_overrides(&diff, &items, ov_entry.value.array, opts, allocator)
+	if ov_entry, has_ov := toml.table_get(proj_root, "overrides"); has_ov {
+		if ov_entry.value.kind != .Array {
+			diff.has_schema_errors = true
+		} else {
+			_diff_overrides(&diff, &items, ov_entry.value.array, opts, allocator)
+		}
 	}
 
 	// 3. Unknown / deprecated top-level sections & keys (sorted lexicographically).
@@ -261,10 +273,12 @@ compute_config_diff :: proc(
 	// Copy finalized items slice into diff.arena.
 	if len(items) > 0 {
 		out_slice, sl_err := arena.alloc_slice(&diff.arena, Config_Diff_Item, len(items))
-		if sl_err == nil {
-			copy(out_slice, items[:])
-			diff.items = out_slice
+		if sl_err != nil {
+			diff.oom_hit = true
+			return diff
 		}
+		copy(out_slice, items[:])
+		diff.items = out_slice
 	}
 
 	return diff
@@ -398,6 +412,16 @@ _collect_unknown_root_entries :: proc(
 	}
 }
 
+@(private = "file", require_results)
+_field_allowed_in_override :: proc "contextless" (fields: []Field_Spec, name: string) -> bool {
+	for &f in fields {
+		if f.name == name {
+			return f.allow_in_override
+		}
+	}
+	return false
+}
+
 @(private = "file")
 _diff_lint_rules_table :: proc(
 	diff: ^Config_Diff,
@@ -408,6 +432,11 @@ _diff_lint_rules_table :: proc(
 	opts: Config_Diff_Options,
 	allocator: mem.Allocator,
 ) {
+	if rules_entry, has_rules_any := toml.table_get(proj_parent, "rules"); has_rules_any {
+		if rules_entry.value.kind != .Table || rules_entry.value.table == nil {
+			diff.has_schema_errors = true
+		}
+	}
 	proj_rules, has_proj := toml.table_get_table(proj_parent, "rules")
 	tpl_rules, has_tpl := toml.table_get_table(tpl_parent, "rules")
 
@@ -588,7 +617,7 @@ _collect_unknown_override_tool_keys :: proc(
 	defer delete(unknown_indices)
 
 	for &entry, idx in tbl.entries {
-		if !_field_exists_in_spec(known_fields, entry.key) {
+		if !_field_allowed_in_override(known_fields, entry.key) {
 			_, _ = append(&unknown_indices, idx)
 		}
 	}
@@ -645,7 +674,7 @@ _collect_unknown_override_lint_rules :: proc(
 	}
 }
 
-@(private = "file")
+@(private = "package")
 _sort_entry_indices :: proc(tbl: ^toml.Table, indices: []int) {
 	if len(indices) <= 1 {
 		return
@@ -1018,7 +1047,7 @@ _format_toml_value_arena :: proc(
 	return _clone_str_arena(a, strings.to_string(sb))
 }
 
-@(private = "file")
+@(private = "package")
 _write_toml_value :: proc(sb: ^strings.Builder, v: ^toml.Value) {
 	if v == nil {
 		return
@@ -1074,7 +1103,7 @@ _write_toml_value :: proc(sb: ^strings.Builder, v: ^toml.Value) {
 	}
 }
 
-@(private = "file")
+@(private = "package")
 _write_toml_key :: proc(sb: ^strings.Builder, key: string) {
 	bare := len(key) > 0
 	for i in 0 ..< len(key) {

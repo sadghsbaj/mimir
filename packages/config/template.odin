@@ -110,51 +110,114 @@ Template_Load_Status :: enum u8 {
 	IO_Error  = 3,
 }
 
-// Resolve canonical mimir.toml template content:
+// Resolved canonical mimir.toml template content along with its true source path/label.
+// Caller must destroy via resolved_template_destroy.
+Resolved_Template :: struct {
+	content:       string,
+	source_label:  string, // explicit path, central ~/.config/mimir/mimir.toml path, or "<embedded:templates/mimir.toml>"
+	content_owned: bool,
+	label_owned:   bool,
+	status:        Template_Load_Status,
+	err_detail:    string,
+	allocator:     mem.Allocator,
+}
+
+// Release all memory owned by rt and zero rt.
+resolved_template_destroy :: proc(rt: ^Resolved_Template) {
+	if rt == nil {
+		return
+	}
+	if rt.allocator.procedure != nil {
+		if rt.content_owned && len(rt.content) > 0 {
+			delete(rt.content, rt.allocator)
+		}
+		if rt.label_owned && len(rt.source_label) > 0 {
+			delete(rt.source_label, rt.allocator)
+		}
+	}
+	rt^ = {}
+}
+
+// Resolve canonical mimir.toml template content and its real source label:
 //   - If explicit_template_path != "", read that exact file (failing if missing/dir/oversized/unreadable).
-//   - Otherwise load from $XDG_CONFIG_HOME/mimir/mimir.toml or $HOME/.config/mimir/mimir.toml via
-//     load_central_template("mimir.toml", default_mimir_config_template(), allocator),
-//     falling back cleanly to the compile-time embedded templates/mimir.toml.
-// Caller must delete(content, allocator) when owned == true.
+//   - Otherwise check $XDG_CONFIG_HOME/mimir/mimir.toml or $HOME/.config/mimir/mimir.toml, returning
+//     its actual path as source_label if readable and within size limits.
+//   - Otherwise fall back cleanly to the compile-time embedded templates/mimir.toml.
+// Caller must destroy returned Resolved_Template via resolved_template_destroy.
 @(require_results)
 resolve_mimir_config_template :: proc(
 	explicit_template_path: string = "",
 	allocator: mem.Allocator = context.allocator,
-) -> (
-	content: string,
-	owned: bool,
-	status: Template_Load_Status,
-	err_detail: string,
-) {
+) -> Resolved_Template {
+	rt := Resolved_Template{allocator = allocator}
+
 	if len(explicit_template_path) == 0 {
-		tpl, is_owned := load_central_template(CONFIG_FILENAME, default_mimir_config_template(), allocator)
-		return tpl, is_owned, .Ok, ""
+		if central_path, has_central := default_template_path(allocator); has_central {
+			fi, stat_err := os.stat(central_path, allocator)
+			if stat_err == nil {
+				ftype := fi.type
+				fsize := fi.size
+				os.file_info_delete(fi, allocator)
+				if ftype != .Directory && fsize <= MAX_CONFIG_FILE_BYTES {
+					if raw, read_err := os.read_entire_file(central_path, allocator); read_err == nil {
+						rt.content = string(raw)
+						rt.content_owned = true
+						rt.source_label = central_path
+						rt.label_owned = true
+						rt.status = .Ok
+						return rt
+					}
+				}
+			}
+			delete(central_path, allocator)
+		}
+		rt.content = default_mimir_config_template()
+		rt.source_label = "<embedded:templates/mimir.toml>"
+		rt.status = .Ok
+		return rt
 	}
+
+	rt.source_label = explicit_template_path
 
 	fi, stat_err := os.stat(explicit_template_path, allocator)
 	if stat_err != nil {
 		if stat_err == .Not_Exist {
-			return "", false, .Not_Found, "template file not found"
+			rt.status = .Not_Found
+			rt.err_detail = "template file not found"
+			return rt
 		}
-		return "", false, .IO_Error, os.error_string(stat_err)
+		rt.status = .IO_Error
+		rt.err_detail = os.error_string(stat_err)
+		return rt
 	}
 	defer os.file_info_delete(fi, allocator)
 
 	if fi.type == .Directory {
-		return "", false, .IO_Error, "template path points to a directory"
+		rt.status = .IO_Error
+		rt.err_detail = "template path points to a directory"
+		return rt
 	}
 	if fi.size > MAX_CONFIG_FILE_BYTES {
-		return "", false, .Too_Large, "template mimir.toml exceeds 1 MiB size limit"
+		rt.status = .Too_Large
+		rt.err_detail = "template mimir.toml exceeds 1 MiB size limit"
+		return rt
 	}
 
 	raw, read_err := os.read_entire_file(explicit_template_path, allocator)
 	if read_err != nil {
 		if read_err == .Not_Exist {
-			return "", false, .Not_Found, "template file not found"
+			rt.status = .Not_Found
+			rt.err_detail = "template file not found"
+			return rt
 		}
-		return "", false, .IO_Error, os.error_string(read_err)
+		rt.status = .IO_Error
+		rt.err_detail = os.error_string(read_err)
+		return rt
 	}
-	return string(raw), true, .Ok, ""
+	rt.content = string(raw)
+	rt.content_owned = true
+	rt.status = .Ok
+	return rt
 }
 
 // Sync status of a project-local Mimir-managed template compared against the latest repo template.
