@@ -12,6 +12,7 @@ import fmt_astro "mimir_fmt:astro"
 import fmt_html "mimir_fmt:html"
 import ir "mimir_fmt:ir"
 import fmt_js "mimir_fmt:js"
+import fmt_md "mimir_fmt:md"
 import fmt_order "mimir_fmt:order"
 import fmt_svelte "mimir_fmt:svelte"
 import config "../config"
@@ -858,4 +859,102 @@ test_resolve_order_paths_overrides :: proc(t: ^testing.T) {
 	c3, i3 := resolve_order_paths(base, "src/custom/theme.css", overrides[:])
 	testing.expect_value(t, c3, ".mimir/fmt/custom-css.toml")
 	testing.expect_value(t, i3, ".mimir/fmt/import-order.toml")
+}
+
+@(test)
+test_md_js_batch_vs_standalone_asi_differential :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Regression [Fmt #4]: Multi-block Markdown JS/TS/TSX batching MUST produce byte-for-byte
+	// identical output to standalone formatting under BOTH `semicolons = .Always` and `.As_Needed`.
+	// Specifically tests ASI-hazard block starts (`<Button />`, `[1, 2]`, `(a + b)`) and
+	// directive-prologue blocks (`"use strict"`, `'use client'`).
+	src := "# Differential Batch Parity\n\n" +
+		"```tsx\nconst x=1\n```\n\n" +
+		"```tsx\n<Button  label=\"hi\" />\n```\n\n" +
+		"```tsx\n[1,2,3].forEach(fn)\n```\n\n" +
+		"```tsx\n(a+b).toString()\n```\n\n" +
+		"```ts\n\"use strict\";\nconst a=1\n```\n\n" +
+		"```ts\n'use client';\nconst b=2\n```\n\n" +
+		"```ts\nconst c=3\n```\n\n" +
+		"```ts\n[4,5].map((n)=>n*2)\n```\n"
+
+	real_js_hook := ir.Embedded_Hook{
+		proc_ = proc(
+			user_data: rawptr,
+			lang: ir.Embedded_Lang,
+			code: string,
+			opts: ir.Format_Options,
+			a: ^arena.Arena,
+		) -> (
+			string,
+			bool,
+		) {
+			_ = user_data
+			desc: source.Source_Descriptor
+			#partial switch lang {
+			case .JS:
+				desc = source.descriptor_js(.Module)
+			case .TS:
+				desc = source.descriptor_ts(.Module)
+			case .JSX:
+				desc = source.descriptor_jsx(.Module)
+			case .TSX:
+				desc = source.descriptor_tsx(.Module)
+			case:
+				return "", false
+			}
+			res := fmt_js.format_js(code, desc, opts, out_arena = a, alloc = {})
+			return res.output, res.ok && !res.skipped_syntax_error
+		},
+	}
+
+	for semi_mode in ([2]ir.Semicolon_Style{.Always, .As_Needed}) {
+		opts := ir.DEFAULT_FORMAT_OPTIONS
+		opts.semicolons = semi_mode
+		opts.quotes = .Single
+
+		r_batch := fmt_md.format_md(src, opts, real_js_hook, alloc = alloc, batch_embedded = true)
+		defer delete(r_batch.output, alloc)
+		testing.expect(t, r_batch.ok, "batched markdown format must succeed")
+
+		r_single := fmt_md.format_md(src, opts, real_js_hook, alloc = alloc, batch_embedded = false)
+		defer delete(r_single.output, alloc)
+		testing.expect(t, r_single.ok, "standalone markdown format must succeed")
+
+		testing.expect_value(t, r_batch.output, r_single.output)
+		testing.expect(t, !strings.contains(r_batch.output, ";<Button"), "must never emit spurious ;<Button")
+		testing.expect(t, !strings.contains(r_batch.output, ";[1, 2, 3]"), "must never emit spurious ;[1, 2, 3]")
+		testing.expect(t, !strings.contains(r_batch.output, ";(a + b)"), "must never emit spurious ;(a + b)")
+		testing.expect(t, !strings.contains(r_batch.output, ";[4, 5]"), "must never emit spurious ;[4, 5]")
+
+		// 2-pass idempotency via top-level `format_path`.
+		out_idem := _expect_idempotent(t, src, "doc.md", opts, alloc)
+		defer delete(out_idem, alloc)
+		testing.expect_value(t, out_idem, r_single.output)
+	}
+}
+
+@(test)
+test_e2e_embedded_js_regex_and_svelte_regex_idempotency :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Full end-to-end tests with real `fmt_js` embedded hook across HTML, Svelte, and Astro
+	// verifying [Fmt #2] (regex after `)` in control headers) and [Fmt #9] (Svelte regex expressions).
+	html_src := "<div>\n  <script>\n    if (ok) /`/.test(x);\n    while (ok) /[/*]/.test(x);\n    const s = `line1\nline2`;\n    const n = (a + b) / 2;\n  </script>\n</div>\n"
+	html_out := _expect_idempotent(t, html_src, "page.html", ir.DEFAULT_FORMAT_OPTIONS, alloc)
+	defer delete(html_out, alloc)
+	testing.expect(t, strings.contains(html_out, "    const s = `line1\nline2`;\n"), "HTML embedded script template preserved")
+
+	svelte_src := "<script>\n  if (ok) /`/.test(x);\n  while (ok) /[/*]/.test(x);\n  const s = `line1\nline2`;\n</script>\n\n<p>{/[//]/.test(s)}</p>\n<p>{/foo\"/.test(s) ? 'a' : 'b'}</p>\n"
+	svelte_out := _expect_idempotent(t, svelte_src, "Comp.svelte", ir.DEFAULT_FORMAT_OPTIONS, alloc)
+	defer delete(svelte_out, alloc)
+	testing.expect(t, strings.contains(svelte_out, "  const s = `line1\nline2`;\n"), "Svelte embedded script template preserved")
+	testing.expect(t, strings.contains(svelte_out, "<p>{ /[//]/.test(s) }</p>\n"), "Svelte regex [//] formatted cleanly")
+	testing.expect(t, strings.contains(svelte_out, "<p>{ /foo\"/.test(s) ? \"a\" : \"b\" }</p>\n"), "Svelte regex quote formatted cleanly")
+
+	astro_src := "<main>\n  <script>\n    if (ok) /`/.test(x);\n    const s = `line1\nline2`;\n    if (ok) /`/.test(y);\n  </script>\n</main>\n"
+	astro_out := _expect_idempotent(t, astro_src, "Page.astro", ir.DEFAULT_FORMAT_OPTIONS, alloc)
+	defer delete(astro_out, alloc)
+	testing.expect(t, strings.contains(astro_out, "    const s = `line1\nline2`;\n"), "Astro embedded script template preserved")
 }

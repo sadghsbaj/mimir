@@ -203,9 +203,11 @@ test_redteam_md_batched_embedded_exact_parity_and_large_table_growth :: proc(t: 
 					continue
 				}
 				if lang == .TS || lang == .JS {
-					if strings.has_prefix(trimmed, "__mimir_bsep_") {
-						strings.write_string(&sb, trimmed)
-						strings.write_byte(&sb, '\n')
+					if strings.has_prefix(trimmed, "{ __mimir_bsep_") && strings.has_suffix(trimmed, "; }") {
+						inner := trimmed[2:len(trimmed) - 2]
+						strings.write_string(&sb, "{\n  ")
+						strings.write_string(&sb, inner)
+						strings.write_string(&sb, "\n}\n")
 						continue
 					}
 					if trimmed == "const a=1" || trimmed == "const a = 1;" {

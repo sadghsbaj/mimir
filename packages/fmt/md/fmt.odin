@@ -3059,7 +3059,7 @@ _is_js_batch_eligible :: proc "contextless" (body: string) -> bool #no_bounds_ch
 		return false
 	}
 	trimmed := _trim_ws(body)
-	if len(trimmed) == 0 || trimmed[len(trimmed) - 1] == '\\' {
+	if len(trimmed) == 0 || trimmed[len(trimmed) - 1] == '\\' || trimmed[0] == '"' || trimmed[0] == '\'' {
 		return false
 	}
 	if _contains_substr(trimmed, "__mimir_bsep_") ||
@@ -3203,12 +3203,13 @@ _run_js_batch_chunk :: proc(
 		return
 	}
 
-	// Build combined source separated by unique top-level sentinel statements.
+	// Build combined source separated by unique top-level Block_Stmt sentinels so `fmt_js`
+	// always resets `prev_omitted_semi = false` under `semicolons = "as-needed"`.
 	total_len := 0
 	for idx, ci in chunk_indices {
 		total_len += len(entries[idx].cb.body)
 		if ci + 1 < k {
-			total_len += 28 // "\n\n__mimir_bsep_XX__;\n\n"
+			total_len += 32 // "\n\n{ __mimir_bsep_XX__; }\n\n"
 		}
 	}
 
@@ -3221,9 +3222,9 @@ _run_js_batch_chunk :: proc(
 	for idx, ci in chunk_indices {
 		_buf_write_str(&buf, entries[idx].cb.body)
 		if ci + 1 < k {
-			_buf_write_str(&buf, "\n\n__mimir_bsep_")
+			_buf_write_str(&buf, "\n\n{ __mimir_bsep_")
 			_buf_write_str(&buf, strconv.write_int(num_buf[:], i64(ci), 10))
-			_buf_write_str(&buf, "__;\n\n")
+			_buf_write_str(&buf, "__; }\n\n")
 		}
 	}
 	if buf.oom_hit {
@@ -3235,7 +3236,10 @@ _run_js_batch_chunk :: proc(
 		return
 	}
 
-	// Split strictly on sentinel lines at col 0 (`__mimir_bsep_<i>__` with optional `;`).
+	// Split strictly on formatted 3-line sentinel blocks at col 0:
+	//   {
+	//     __mimir_bsep_<i>__[;]
+	//   }
 	pieces, p_err := arena.alloc_slice(f.work_arena, string, k)
 	if p_err != nil {
 		return
@@ -3255,16 +3259,16 @@ _run_js_batch_chunk :: proc(
 		plen += 2
 		marker := string(prefix_buf[:plen])
 
-		line_start, line_end, found := _find_sentinel_line(formatted, pos, marker, allow_semi = true)
+		block_start, block_end, found := _find_js_block_sentinel(formatted, pos, marker)
 		if !found {
 			return
 		}
-		piece := _normalize_batch_piece(formatted[pos:line_start])
+		piece := _normalize_batch_piece(formatted[pos:block_start])
 		if len(piece) == 0 {
 			return
 		}
 		pieces[ci] = piece
-		pos = line_end
+		pos = block_end
 	}
 	last_piece := _normalize_batch_piece(formatted[pos:fn])
 	if len(last_piece) == 0 {
@@ -3360,6 +3364,65 @@ _run_css_batch_chunk :: proc(
 		entries[idx].formatted = pieces[ci]
 		entries[idx].has_res = true
 	}
+}
+
+@(private = "file", require_results)
+_find_js_block_sentinel :: proc "contextless" (
+	s: string,
+	from: int,
+	marker: string,
+) -> (
+	block_start: int,
+	block_end: int,
+	ok: bool,
+) #no_bounds_check {
+	n := len(s)
+	mlen := len(marker)
+	p := from
+	for p < n {
+		eol1 := p
+		for eol1 < n && s[eol1] != '\n' {
+			eol1 += 1
+		}
+		end1 := eol1 - 1 if (eol1 > p && s[eol1 - 1] == '\r') else eol1
+		next1 := eol1 + 1 if eol1 < n else n
+
+		// Line 1 must be exact `{` at column 0.
+		if end1 - p == 1 && s[p] == '{' && next1 < n {
+			eol2 := next1
+			for eol2 < n && s[eol2] != '\n' {
+				eol2 += 1
+			}
+			end2 := eol2 - 1 if (eol2 > next1 && s[eol2 - 1] == '\r') else eol2
+			next2 := eol2 + 1 if eol2 < n else n
+
+			// Line 2 must be indented `<ws><marker>[;]`.
+			m_start := next1
+			for m_start < end2 && (s[m_start] == ' ' || s[m_start] == '\t') {
+				m_start += 1
+			}
+			rem := end2 - m_start
+			line2_ok := m_start > next1 &&
+				((rem == mlen && s[m_start:m_start + mlen] == marker) ||
+				 (rem == mlen + 1 && s[m_start + mlen] == ';' && s[m_start:m_start + mlen] == marker))
+
+			if line2_ok && next2 < n {
+				eol3 := next2
+				for eol3 < n && s[eol3] != '\n' {
+					eol3 += 1
+				}
+				end3 := eol3 - 1 if (eol3 > next2 && s[eol3 - 1] == '\r') else eol3
+				next3 := eol3 + 1 if eol3 < n else n
+
+				// Line 3 must be exact `}` at column 0.
+				if end3 - next2 == 1 && s[next2] == '}' {
+					return p, next3, true
+				}
+			}
+		}
+		p = next1
+	}
+	return 0, 0, false
 }
 
 @(private = "file", require_results)

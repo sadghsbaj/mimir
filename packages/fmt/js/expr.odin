@@ -742,8 +742,11 @@ _emit_member_call_chain :: proc "contextless" (f: ^Formatter, head: ^ast.Call_Ex
 		if !is_m || m == nil || m.optional {
 			break
 		}
-		// If any intermediate node has attached comments, fall back to standard recursive emission.
-		if count > 0 && (_node_has_any_unemitted_comments(f, rawptr(c)) || _node_has_any_unemitted_comments(f, rawptr(m))) {
+		// If any link has attached comments on `m` or `&m.property` (or intermediate `c`),
+		// fall back to standard recursive emission so comments are never dropped.
+		if _node_has_any_unemitted_comments(f, rawptr(m)) ||
+		   _node_has_any_unemitted_comments(f, rawptr(&m.property)) ||
+		   (count > 0 && _node_has_any_unemitted_comments(f, rawptr(c))) {
 			break
 		}
 		links[count] = c
@@ -1722,10 +1725,36 @@ _starts_with_object_brace :: proc "contextless" (e: ast.Expr) -> bool {
 		case ^ast.Object_Expr:
 			return true
 		case ^ast.Assignment_Expr:
-			if _, is_obj := x.left.(^ast.Object_Assign_Target); is_obj {
+			switch l in x.left {
+			case ^ast.Object_Assign_Target:
 				return true
+			case ^ast.Static_Member_Expr:
+				cur = l
+			case ^ast.Computed_Member_Expr:
+				cur = l
+			case ^ast.Private_Field_Expr:
+				cur = l
+			case ^ast.Ts_Non_Null_Expr:
+				cur = l
+			case ^ast.Array_Assign_Target, ^ast.Ident_Ref, ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion, ^ast.Invalid_Expr:
+				return false
 			}
-			return false
+		case ^ast.Update_Expr:
+			if x.prefix {
+				return false
+			}
+			switch t in x.argument {
+			case ^ast.Static_Member_Expr:
+				cur = t
+			case ^ast.Computed_Member_Expr:
+				cur = t
+			case ^ast.Private_Field_Expr:
+				cur = t
+			case ^ast.Ts_Non_Null_Expr:
+				cur = t
+			case ^ast.Ident_Ref, ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion, ^ast.Invalid_Expr:
+				return false
+			}
 		case ^ast.Static_Member_Expr:
 			cur = _unwrap_parens_peek(x.object)
 		case ^ast.Computed_Member_Expr:
@@ -1844,12 +1873,36 @@ _expr_needs_parens_in_expr_stmt :: proc "contextless" (expr: ast.Expr) -> bool {
 			}
 			cur = _unwrap_parens_peek(x.test)
 		case ^ast.Assignment_Expr:
-			if m, is_m := x.left.(^ast.Computed_Member_Expr); is_m && m != nil {
-				if id, is_id := _unwrap_parens_peek(m.object).(^ast.Ident_Ref); is_id && id != nil && id.name == "let" {
-					return true
-				}
+			switch l in x.left {
+			case ^ast.Object_Assign_Target:
+				return true
+			case ^ast.Static_Member_Expr:
+				cur = l
+			case ^ast.Computed_Member_Expr:
+				cur = l
+			case ^ast.Private_Field_Expr:
+				cur = l
+			case ^ast.Ts_Non_Null_Expr:
+				cur = l
+			case ^ast.Array_Assign_Target, ^ast.Ident_Ref, ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion, ^ast.Invalid_Expr:
+				return false
 			}
-			return false
+		case ^ast.Update_Expr:
+			if x.prefix {
+				return false
+			}
+			switch t in x.argument {
+			case ^ast.Static_Member_Expr:
+				cur = t
+			case ^ast.Computed_Member_Expr:
+				cur = t
+			case ^ast.Private_Field_Expr:
+				cur = t
+			case ^ast.Ts_Non_Null_Expr:
+				cur = t
+			case ^ast.Ident_Ref, ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion, ^ast.Invalid_Expr:
+				return false
+			}
 		case ^ast.Sequence_Expr:
 			if len(x.expressions) == 0 {
 				return false
@@ -1879,6 +1932,190 @@ _expr_needs_parens_in_expr_stmt :: proc "contextless" (expr: ast.Expr) -> bool {
 		case:
 			return false
 		}
+	}
+	return false
+}
+
+// Returns true iff emitting `expr` starts with `let[` (forbidden at the start of `for` init
+// expressions and `for-in` LHS targets per ECMA-262 `[lookahead ∉ { let [ }]`).
+@(private = "package", require_results)
+_expr_starts_with_let_bracket :: proc "contextless" (expr: ast.Expr) -> bool {
+	cur := _unwrap_parens_peek(expr)
+	for cur != nil {
+		#partial switch x in cur {
+		case ^ast.Computed_Member_Expr:
+			if id, is_id := _unwrap_parens_peek(x.object).(^ast.Ident_Ref); is_id && id != nil && id.name == "let" {
+				return true
+			}
+			cur = _unwrap_parens_peek(x.object)
+		case ^ast.Static_Member_Expr:
+			cur = _unwrap_parens_peek(x.object)
+		case ^ast.Private_Field_Expr:
+			cur = _unwrap_parens_peek(x.object)
+		case ^ast.Call_Expr:
+			inner_c := _unwrap_parens_peek(x.callee)
+			_, is_fn := inner_c.(^ast.Function_Node)
+			_, is_cls := inner_c.(^ast.Class_Node)
+			if is_fn || is_cls {
+				return false
+			}
+			cur = inner_c
+		case ^ast.Tagged_Template_Expr:
+			cur = _unwrap_parens_peek(x.tag)
+		case ^ast.Binary_Expr:
+			if _binary_left_needs_parens(_unwrap_parens_peek(x.left), x.op, syntax.binary_op_precedence(x.op)) {
+				return false
+			}
+			cur = _unwrap_parens_peek(x.left)
+		case ^ast.Logical_Expr:
+			if _logical_child_needs_parens(_unwrap_parens_peek(x.left), x.op, syntax.logical_op_precedence(x.op), false) {
+				return false
+			}
+			cur = _unwrap_parens_peek(x.left)
+		case ^ast.Conditional_Expr:
+			if _expr_prec(_unwrap_parens_peek(x.test)) <= .Conditional {
+				return false
+			}
+			cur = _unwrap_parens_peek(x.test)
+		case ^ast.Assignment_Expr:
+			switch l in x.left {
+			case ^ast.Static_Member_Expr:
+				cur = l
+			case ^ast.Computed_Member_Expr:
+				cur = l
+			case ^ast.Private_Field_Expr:
+				cur = l
+			case ^ast.Ts_Non_Null_Expr:
+				cur = l
+			case ^ast.Object_Assign_Target, ^ast.Array_Assign_Target, ^ast.Ident_Ref, ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion, ^ast.Invalid_Expr:
+				return false
+			}
+		case ^ast.Update_Expr:
+			if x.prefix {
+				return false
+			}
+			switch t in x.argument {
+			case ^ast.Static_Member_Expr:
+				cur = t
+			case ^ast.Computed_Member_Expr:
+				cur = t
+			case ^ast.Private_Field_Expr:
+				cur = t
+			case ^ast.Ts_Non_Null_Expr:
+				cur = t
+			case ^ast.Ident_Ref, ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion, ^ast.Invalid_Expr:
+				return false
+			}
+		case ^ast.Sequence_Expr:
+			if len(x.expressions) == 0 {
+				return false
+			}
+			cur = _unwrap_parens_peek(x.expressions[0])
+		case ^ast.Ts_As_Expr:
+			cur = _unwrap_parens_peek(x.expression)
+		case ^ast.Ts_Satisfies_Expr:
+			cur = _unwrap_parens_peek(x.expression)
+		case ^ast.Ts_Non_Null_Expr:
+			cur = _unwrap_parens_peek(x.expression)
+		case ^ast.Ts_Instantiation_Expr:
+			cur = _unwrap_parens_peek(x.expression)
+		case ^ast.Chain_Expr:
+			switch ce in x.expression {
+			case ^ast.Call_Expr:
+				cur = _unwrap_parens_peek(ce.callee)
+			case ^ast.Static_Member_Expr:
+				cur = _unwrap_parens_peek(ce.object)
+			case ^ast.Computed_Member_Expr:
+				cur = _unwrap_parens_peek(ce.object)
+			case ^ast.Private_Field_Expr:
+				cur = _unwrap_parens_peek(ce.object)
+			case ^ast.Ts_Non_Null_Expr:
+				cur = _unwrap_parens_peek(ce.expression)
+			}
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+// Returns true iff emitting `target` starts with identifier `let` (forbidden as `for-of` LHS
+// per ECMA-262 `[lookahead != let]`).
+@(private = "package", require_results)
+_assign_target_starts_with_let :: proc "contextless" (target: ast.Assign_Target) -> bool {
+	cur: ast.Expr
+	switch l in target {
+	case ^ast.Ident_Ref:
+		return l != nil && l.name == "let"
+	case ^ast.Static_Member_Expr:
+		cur = l
+	case ^ast.Computed_Member_Expr:
+		cur = l
+	case ^ast.Private_Field_Expr:
+		cur = l
+	case ^ast.Ts_Non_Null_Expr:
+		cur = l
+	case ^ast.Object_Assign_Target, ^ast.Array_Assign_Target, ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion, ^ast.Invalid_Expr:
+		return false
+	}
+	for cur != nil {
+		#partial switch x in cur {
+		case ^ast.Ident_Ref:
+			return x.name == "let"
+		case ^ast.Static_Member_Expr:
+			cur = _unwrap_parens_peek(x.object)
+		case ^ast.Computed_Member_Expr:
+			cur = _unwrap_parens_peek(x.object)
+		case ^ast.Private_Field_Expr:
+			cur = _unwrap_parens_peek(x.object)
+		case ^ast.Call_Expr:
+			inner_c := _unwrap_parens_peek(x.callee)
+			_, is_fn := inner_c.(^ast.Function_Node)
+			_, is_cls := inner_c.(^ast.Class_Node)
+			if is_fn || is_cls {
+				return false
+			}
+			cur = inner_c
+		case ^ast.Tagged_Template_Expr:
+			cur = _unwrap_parens_peek(x.tag)
+		case ^ast.Ts_Non_Null_Expr:
+			cur = _unwrap_parens_peek(x.expression)
+		case ^ast.Ts_Instantiation_Expr:
+			cur = _unwrap_parens_peek(x.expression)
+		case ^ast.Chain_Expr:
+			switch ce in x.expression {
+			case ^ast.Call_Expr:
+				cur = _unwrap_parens_peek(ce.callee)
+			case ^ast.Static_Member_Expr:
+				cur = _unwrap_parens_peek(ce.object)
+			case ^ast.Computed_Member_Expr:
+				cur = _unwrap_parens_peek(ce.object)
+			case ^ast.Private_Field_Expr:
+				cur = _unwrap_parens_peek(ce.object)
+			case ^ast.Ts_Non_Null_Expr:
+				cur = _unwrap_parens_peek(ce.expression)
+			}
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+// Returns true iff emitting `target` starts with `let[` (forbidden as `for-in` LHS).
+@(private = "package", require_results)
+_assign_target_starts_with_let_bracket :: proc "contextless" (target: ast.Assign_Target) -> bool {
+	switch l in target {
+	case ^ast.Static_Member_Expr:
+		return _expr_starts_with_let_bracket(l)
+	case ^ast.Computed_Member_Expr:
+		return _expr_starts_with_let_bracket(l)
+	case ^ast.Private_Field_Expr:
+		return _expr_starts_with_let_bracket(l)
+	case ^ast.Ts_Non_Null_Expr:
+		return _expr_starts_with_let_bracket(l)
+	case ^ast.Ident_Ref, ^ast.Object_Assign_Target, ^ast.Array_Assign_Target, ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion, ^ast.Invalid_Expr:
+		return false
 	}
 	return false
 }

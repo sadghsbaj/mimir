@@ -496,6 +496,19 @@ test_helpers_ignore_directive_and_newlines :: proc(t: ^testing.T) {
 	testing.expect(t, !has_ignore_directive("// prettier-ignore"), "other tool")
 	testing.expect(t, !has_ignore_directive(""), "empty")
 
+	// Lint suppression directive classification.
+	testing.expect_value(t, classify_lint_directive("<!-- mimir-lint-disable-next-line html/require-img-alt -->"), Lint_Directive_Kind.Disable_Next_Line)
+	testing.expect_value(t, classify_lint_directive("{/* mimir-lint-disable-next-line astro/no-set-html-directive */}"), Lint_Directive_Kind.Disable_Next_Line)
+	testing.expect_value(t, classify_lint_directive("/* mimir-lint-disable-next-line no-eval -- reason */"), Lint_Directive_Kind.Disable_Next_Line)
+	testing.expect_value(t, classify_lint_directive("<!-- mimir-lint-disable-line html/require-img-alt -->"), Lint_Directive_Kind.Disable_Line)
+	testing.expect_value(t, classify_lint_directive("{/* mimir-lint-disable-line */}"), Lint_Directive_Kind.Disable_Line)
+	testing.expect_value(t, classify_lint_directive("<!-- mimir-lint-disable html/require-img-alt -->"), Lint_Directive_Kind.Range_Or_File)
+	testing.expect_value(t, classify_lint_directive("<!-- mimir-lint-enable html/require-img-alt -->"), Lint_Directive_Kind.Range_Or_File)
+	testing.expect_value(t, classify_lint_directive("<!-- mimir-lint-disable-file -->"), Lint_Directive_Kind.Range_Or_File)
+	testing.expect_value(t, classify_lint_directive("<!-- not-mimir-lint-disable-next-line -->"), Lint_Directive_Kind.None)
+	testing.expect_value(t, classify_lint_directive("<!-- regular comment -->"), Lint_Directive_Kind.None)
+	testing.expect_value(t, classify_lint_directive(""), Lint_Directive_Kind.None)
+
 	// Newline & blank-line helpers.
 	// Byte layout: 0:'a' 1:'\n' 2:'b' 3:'\n' 4:'\n' 5:'c' 6:'\r' 7:'\n' 8:'\r' 9:'\n' 10:'d' 11:'\r' 12:'e'
 	src := "a\nb\n\nc\r\n\r\nd\re"

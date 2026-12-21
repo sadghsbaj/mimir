@@ -548,14 +548,19 @@ emit_keyframe_selector_list :: proc(f: ^Formatter, sels: []css_ast.Keyframe_Sele
 @(private = "file")
 _emit_keyframe_named_range :: proc(f: ^Formatter, ks: css_ast.Keyframe_Selector) {
 	raw := slice_span(f.src, ks.span)
-	// Find the trailing percentage slice in `entry 0%` / `scroll 50%` so exact formatting is preserved.
+	// Scan backward ONLY over valid CSS percentage bytes (`[0-9.+eE-]*%`) so adjacent inline
+	// comments like `entry /* c */0%` never bleed into the percentage slice.
 	pct_start := len(raw)
-	for pct_start > 0 {
-		c := raw[pct_start - 1]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-			break
-		}
+	if pct_start > 0 && raw[pct_start - 1] == '%' {
 		pct_start -= 1
+		for pct_start > 0 {
+			c := raw[pct_start - 1]
+			if (c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-' || c == 'e' || c == 'E' {
+				pct_start -= 1
+			} else {
+				break
+			}
+		}
 	}
 
 	range_kw: string
@@ -581,7 +586,13 @@ _emit_keyframe_named_range :: proc(f: ^Formatter, ks: css_ast.Keyframe_Selector)
 
 	ir.doc_text(&f.b, range_kw)
 	if pct_start < len(raw) {
-		ir.doc_space(&f.b)
+		pct_start_offset := ks.span.start + u32(pct_start)
+		_, ended_nl := emit_inline_comments_before(f, pct_start_offset, space_before = true, space_after = false)
+		if !ended_nl {
+			ir.doc_space(&f.b)
+		}
 		ir.doc_text(&f.b, raw[pct_start:])
+	} else {
+		_, _ = emit_inline_comments_before(f, ks.span.end, space_before = true, space_after = false)
 	}
 }

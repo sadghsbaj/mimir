@@ -222,3 +222,123 @@ test_redteam_html_embedded_multiline_template_and_block_comment_no_drift :: proc
 	testing.expect(t, strings.contains(out, "/* c1\n   c2 */"), "JS block comment continuation must not drift")
 	testing.expect(t, strings.contains(out, "/* css1\n     css2 */"), "CSS block comment continuation must not drift")
 }
+
+@(test)
+test_redteam_html_embedded_js_regex_after_ctrl_paren_no_desync :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Regression [Fmt #2]: JS regex literals immediately after `)` closing `if`/`while`/`for`/`with`
+	// headers (`if (ok) /`/.test(x);`, `while (ok) /[/*]/.test(x);`) must NOT flip `in_tpl_text`
+	// or `in_block_comment` and corrupt subsequent runtime multi-line template strings or drift indentation.
+	js_body := "if (ok) /`/.test(x);\nwhile (ok) /[/*]/.test(x);\nfor (let i = 0; i < 1; i++) /`/.test(x);\nwith (obj) /[/*]/.test(x);\nconst tpl = `line1\nline2\nline3`;\nconst after = (a + b) / 2;\n"
+
+	mock_hook := ir.Embedded_Hook{
+		proc_ = proc(
+			user_data: rawptr,
+			lang: ir.Embedded_Lang,
+			src: string,
+			opts: ir.Format_Options,
+			a: ^arena.Arena,
+		) -> (
+			string,
+			bool,
+		) {
+			_ = user_data
+			_ = opts
+			if lang != .JS {
+				return "", false
+			}
+			// Preserve the runtime template-literal body verbatim from `src` while canonicalizing
+			// code lines to col 0 (mirroring real `fmt_js`).
+			start_tpl := strings.index(src, "`line1")
+			end_tpl := strings.index(src, "`;")
+			if start_tpl < 0 || end_tpl < 0 {
+				return "", false
+			}
+			tpl := src[start_tpl:end_tpl + 2]
+			prefix := "if (ok) /`/.test(x);\nwhile (ok) /[/*]/.test(x);\nfor (let i = 0; i < 1; i++) /`/.test(x);\nwith (obj) /[/*]/.test(x);\nconst tpl = "
+			suffix := "\nconst after = (a + b) / 2;\n"
+			total := len(prefix) + len(tpl) + len(suffix)
+			buf, err := arena.alloc_slice(a, u8, total)
+			if err != nil {
+				return "", false
+			}
+			copy(buf[:len(prefix)], prefix)
+			copy(buf[len(prefix):len(prefix) + len(tpl)], tpl)
+			copy(buf[len(prefix) + len(tpl):], suffix)
+			return string(buf), true
+		},
+	}
+
+	src := strings.concatenate({"<div>\n  <script>\n", js_body, "  </script>\n</div>\n"}, alloc)
+	defer delete(src, alloc)
+
+	out := _rt_expect_valid_idempotent(t, src, ir.DEFAULT_FORMAT_OPTIONS, mock_hook, alloc)
+	defer delete(out, alloc)
+
+	testing.expect(t, strings.contains(out, "    if (ok) /`/.test(x);\n"), "if-header regex line must be indented")
+	testing.expect(t, strings.contains(out, "    while (ok) /[/*]/.test(x);\n"), "while-header regex line must be indented")
+	testing.expect(t, strings.contains(out, "    const tpl = `line1\nline2\nline3`;\n"), "runtime multiline template must stay byte-exact without added indent")
+	testing.expect(t, strings.contains(out, "    const after = (a + b) / 2;\n"), "post-template code line must stay properly indented")
+}
+
+@(test)
+test_redteam_html_lint_disable_directives_preserve_line_breaks :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Regression [E2E-2]: `mimir-lint-disable-next-line` and `mimir-lint-disable-line` comments
+	// MUST preserve line boundaries across all whitespace modes:
+	// 1) Never collapse the directive onto the same line as the target sibling.
+	// 2) Never pull a third sibling from line 3 onto the suppressed line 2 (no over-suppression).
+	// 3) Strictly 2-pass idempotent.
+	src_next_line := `<div>
+  <!-- mimir-lint-disable-next-line html/require-img-alt -->
+  <img src="/a.png" />
+  <img src="/b.png" />
+</div>
+`
+	src_with_before := `<div>
+  <img src="/0.png" />
+  <!-- mimir-lint-disable-next-line html/require-img-alt -->
+  <img src="/1.png" />
+  <img src="/2.png" />
+</div>
+`
+	src_disable_line := `<div>
+  <img src="/0.png" />
+  <img src="/1.png" /> <!-- mimir-lint-disable-line html/require-img-alt -->
+  <img src="/2.png" />
+</div>
+`
+	src_inline_parent := `<span>
+  <!-- mimir-lint-disable-next-line html/require-img-alt -->
+  <img src="/a.png" />
+  <img src="/b.png" />
+</span>
+`
+
+	for mode in ([3]ir.Html_Whitespace_Mode{.Css, .Strict, .Ignore}) {
+		opts := ir.DEFAULT_FORMAT_OPTIONS
+		opts.html_whitespace = mode
+
+		out1 := _rt_expect_valid_idempotent(t, src_next_line, opts, {}, alloc)
+		defer delete(out1, alloc)
+		testing.expect(t, strings.contains(out1, "<!-- mimir-lint-disable-next-line html/require-img-alt -->\n  <img src=\"/a.png\" />\n  <img src=\"/b.png\" />\n"),
+			"disable-next-line must not collapse or over-suppress")
+
+		out2 := _rt_expect_valid_idempotent(t, src_with_before, opts, {}, alloc)
+		defer delete(out2, alloc)
+		testing.expect(t, strings.contains(out2, "<img src=\"/0.png\" />\n  <!-- mimir-lint-disable-next-line html/require-img-alt -->\n  <img src=\"/1.png\" />\n  <img src=\"/2.png\" />\n"),
+			"preceding and following siblings must stay on separate lines")
+
+		out3 := _rt_expect_valid_idempotent(t, src_disable_line, opts, {}, alloc)
+		defer delete(out3, alloc)
+		testing.expect(t, strings.contains(out3, "<img src=\"/0.png\" />\n  <img src=\"/1.png\" /> <!-- mimir-lint-disable-line html/require-img-alt -->\n  <img src=\"/2.png\" />\n"),
+			"disable-line must keep its target on the same line without pulling previous or next siblings")
+
+		out4 := _rt_expect_valid_idempotent(t, src_inline_parent, opts, {}, alloc)
+		defer delete(out4, alloc)
+		testing.expect(t, strings.contains(out4, "<!-- mimir-lint-disable-next-line html/require-img-alt -->\n  <img src=\"/a.png\" />\n  <img src=\"/b.png\" />\n"),
+			"disable-next-line inside inline parent must preserve line breaks")
+	}
+}

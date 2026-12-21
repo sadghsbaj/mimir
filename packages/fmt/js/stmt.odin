@@ -583,7 +583,7 @@ _emit_for_stmt :: proc "contextless" (f: ^Formatter, s: ^ast.For_Stmt) {
 			f.in_for_init = true
 			_emit_variable_declaration(f, init, emit_semi = false)
 		case ast.Expr:
-			if _expr_contains_top_level_in(init) {
+			if _expr_contains_top_level_in(init) || _expr_starts_with_let_bracket(init) {
 				ir.doc_text(&f.b, "(")
 				f.in_for_init = false
 				_emit_expr(f, init)
@@ -650,11 +650,21 @@ _emit_for_left :: proc "contextless" (f: ^Formatter, left: ast.For_Left, is_for_
 	case ^ast.Variable_Declaration:
 		_emit_variable_declaration(f, l, emit_semi = false)
 	case ast.Assign_Target:
+		needs_paren := false
 		if is_for_of {
 			if id, is_id := l.(^ast.Ident_Ref); is_id && id != nil && id.name == "async" {
-				ir.doc_text(&f.b, "(async)")
-				return
+				needs_paren = true
+			} else if _assign_target_starts_with_let(l) {
+				needs_paren = true
 			}
+		} else {
+			needs_paren = _assign_target_starts_with_let_bracket(l)
+		}
+		if needs_paren {
+			ir.doc_text(&f.b, "(")
+			_emit_assign_target(f, l)
+			ir.doc_text(&f.b, ")")
+			return
 		}
 		_emit_assign_target(f, l)
 	}

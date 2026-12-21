@@ -653,6 +653,381 @@ classify_inner_edge_sep :: proc "contextless" (
 }
 
 // =============================================================================
+// Lightweight Contextless JS/TS Lexical State Machine (Shared by HTML/Svelte/Astro)
+// =============================================================================
+
+Js_Ctrl_Kind :: enum u8 {
+	None        = 0,
+	Ctrl_Header = 1, // `if`, `while`, `for await`, `with` (next `(` opens a statement-header paren)
+	For_Keyword = 2, // `for` (next `await` transitions to `.Ctrl_Header`; next `(` is a statement-header paren)
+}
+
+Js_Step_Kind :: enum u8 {
+	EOF   = 0,
+	Punct = 1, // Single code-level punctuation byte at `tok_pos`
+	Token = 2, // Non-ws, non-comment code token (ident, number, string, regex, template, `++`/`--`, `...`)
+}
+
+Js_Lex_State :: struct {
+	tpl_brace_depth:  [32]u32,
+	paren_ctrl_mask:  u64, // bit `d` == 1 iff paren at depth `d` opened a control-flow header
+	tpl_depth:        int,
+	paren_depth:      int,
+	quote:            u8,
+	in_block_comment: bool,
+	in_line_comment:  bool,
+	in_regex:         bool,
+	in_regex_class:   bool,
+	in_tpl_text:      bool,
+	can_start_regex:  bool,
+	after_dot:        bool,
+	pending_ctrl:     Js_Ctrl_Kind,
+}
+
+@(require_results)
+js_lex_init :: #force_inline proc "contextless" () -> Js_Lex_State {
+	return Js_Lex_State{can_start_regex = true}
+}
+
+// Advances one code-level step through JS/TS source `s` starting at `pos`, accurately tracking
+// comments (`//`, `/* */`), strings (`'`, `"`), nested template literals (`` `...${...}...` ``),
+// regex literals (`/pattern/flags` with `[...]` character classes), and control-flow header
+// parentheses (`if (...) /re/`, `while (...) /re/`, `for (...) /re/`, `for await (...) /re/`,
+// `with (...) /re/`).
+@(require_results)
+js_lex_next :: proc "contextless" (
+	st: ^Js_Lex_State,
+	s: string,
+	pos: int,
+) -> (
+	kind: Js_Step_Kind,
+	tok_pos: int,
+	next_pos: int,
+) #no_bounds_check {
+	n := len(s)
+	i := pos
+	for i < n {
+		c := s[i]
+
+		if st.in_line_comment {
+			if c == '\n' {
+				st.in_line_comment = false
+			}
+			i += 1
+			continue
+		}
+
+		if st.in_block_comment {
+			if c == '*' && i + 1 < n && s[i + 1] == '/' {
+				st.in_block_comment = false
+				i += 2
+			} else {
+				i += 1
+			}
+			continue
+		}
+
+		if st.quote != 0 {
+			start := i
+			for i < n {
+				qc := s[i]
+				if qc == '\\' {
+					if i + 1 < n && s[i + 1] == '\r' && i + 2 < n && s[i + 2] == '\n' {
+						i += 3
+					} else {
+						i += 2
+					}
+					continue
+				}
+				if qc == st.quote {
+					st.quote = 0
+					st.can_start_regex = false
+					st.pending_ctrl = .None
+					st.after_dot = false
+					return .Token, start, i + 1
+				}
+				if qc == '\n' || qc == '\r' {
+					st.quote = 0
+					st.can_start_regex = false
+					st.pending_ctrl = .None
+					st.after_dot = false
+					return .Token, start, i + 1
+				}
+				i += 1
+			}
+			return .EOF, n, n
+		}
+
+		if st.in_regex {
+			start := i
+			for i < n {
+				rc := s[i]
+				if rc == '\\' {
+					i += 2
+					continue
+				}
+				if rc == '\n' || rc == '\r' {
+					st.in_regex = false
+					st.in_regex_class = false
+					st.can_start_regex = false
+					st.pending_ctrl = .None
+					st.after_dot = false
+					return .Token, start, i + 1
+				}
+				if st.in_regex_class {
+					if rc == ']' {
+						st.in_regex_class = false
+					}
+				} else if rc == '[' {
+					st.in_regex_class = true
+				} else if rc == '/' {
+					st.in_regex = false
+					st.in_regex_class = false
+					st.can_start_regex = false
+					st.pending_ctrl = .None
+					st.after_dot = false
+					i += 1
+					for i < n && _is_js_ident_part(s[i]) {
+						i += 1
+					}
+					return .Token, start, i
+				}
+				i += 1
+			}
+			return .EOF, n, n
+		}
+
+		if st.in_tpl_text {
+			start := i
+			for i < n {
+				tc := s[i]
+				if tc == '\\' {
+					i += 2
+					continue
+				}
+				if tc == '`' {
+					st.in_tpl_text = false
+					if st.tpl_depth > 0 {
+						st.tpl_depth -= 1
+					}
+					st.can_start_regex = false
+					st.pending_ctrl = .None
+					st.after_dot = false
+					return .Token, start, i + 1
+				}
+				if tc == '$' && i + 1 < n && s[i + 1] == '{' {
+					st.in_tpl_text = false
+					if st.tpl_depth > 0 && st.tpl_depth <= len(st.tpl_brace_depth) {
+						st.tpl_brace_depth[st.tpl_depth - 1] = 1
+					}
+					st.can_start_regex = true
+					st.pending_ctrl = .None
+					st.after_dot = false
+					return .Token, start, i + 2
+				}
+				i += 1
+			}
+			return .EOF, n, n
+		}
+
+		// Normal code state: skip whitespace without perturbing `can_start_regex` / `pending_ctrl` / `after_dot`.
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			i += 1
+			continue
+		}
+
+		// Comments do not perturb `can_start_regex` / `pending_ctrl` / `after_dot`.
+		if c == '/' && i + 1 < n {
+			next := s[i + 1]
+			if next == '*' {
+				st.in_block_comment = true
+				i += 2
+				continue
+			}
+			if next == '/' {
+				st.in_line_comment = true
+				i += 2
+				continue
+			}
+		}
+
+		if c == '"' || c == '\'' {
+			st.quote = c
+			i += 1
+			continue
+		}
+
+		if c == '`' {
+			if st.tpl_depth < len(st.tpl_brace_depth) {
+				st.tpl_brace_depth[st.tpl_depth] = 0
+			}
+			st.tpl_depth += 1
+			st.in_tpl_text = true
+			i += 1
+			continue
+		}
+
+		if c == '/' && st.can_start_regex {
+			st.in_regex = true
+			st.in_regex_class = false
+			i += 1
+			continue
+		}
+
+		if _is_js_ident_start(c) {
+			start := i
+			i += 1
+			for i < n && _is_js_ident_part(s[i]) {
+				i += 1
+			}
+			word := s[start:i]
+			if st.after_dot {
+				st.after_dot = false
+				st.pending_ctrl = .None
+				st.can_start_regex = false
+			} else {
+				switch word {
+				case "for":
+					st.pending_ctrl = .For_Keyword
+					st.can_start_regex = false
+				case "if", "while", "with":
+					st.pending_ctrl = .Ctrl_Header
+					st.can_start_regex = false
+				case "await":
+					if st.pending_ctrl == .For_Keyword {
+						st.pending_ctrl = .Ctrl_Header
+					} else {
+						st.pending_ctrl = .None
+					}
+					st.can_start_regex = true
+				case:
+					st.pending_ctrl = .None
+					st.can_start_regex = _is_js_regex_prefix_keyword(word)
+				}
+			}
+			return .Token, start, i
+		}
+
+		if c >= '0' && c <= '9' {
+			start := i
+			i += 1
+			for i < n && (_is_js_ident_part(s[i]) || s[i] == '.') {
+				i += 1
+			}
+			st.after_dot = false
+			st.pending_ctrl = .None
+			st.can_start_regex = false
+			return .Token, start, i
+		}
+
+		if (c == '+' && i + 1 < n && s[i + 1] == '+') || (c == '-' && i + 1 < n && s[i + 1] == '-') {
+			// Postfix `++`/`--` keeps `can_start_regex == false`; prefix keeps `true`.
+			st.after_dot = false
+			st.pending_ctrl = .None
+			return .Token, i, i + 2
+		}
+
+		if c == '.' {
+			if i + 2 < n && s[i + 1] == '.' && s[i + 2] == '.' {
+				st.after_dot = false
+				st.pending_ctrl = .None
+				st.can_start_regex = true
+				return .Token, i, i + 3
+			}
+			st.after_dot = true
+			st.pending_ctrl = .None
+			st.can_start_regex = false
+			return .Punct, i, i + 1
+		}
+
+		if c == '(' {
+			is_ctrl := st.pending_ctrl != .None
+			if st.paren_depth < 64 {
+				bit := u64(1) << u32(st.paren_depth)
+				if is_ctrl {
+					st.paren_ctrl_mask |= bit
+				} else {
+					st.paren_ctrl_mask &~= bit
+				}
+			}
+			st.paren_depth += 1
+			st.after_dot = false
+			st.pending_ctrl = .None
+			st.can_start_regex = true
+			return .Punct, i, i + 1
+		}
+
+		if c == ')' {
+			is_ctrl := false
+			if st.paren_depth > 0 {
+				st.paren_depth -= 1
+				if st.paren_depth < 64 {
+					is_ctrl = (st.paren_ctrl_mask & (u64(1) << u32(st.paren_depth))) != 0
+				}
+			}
+			st.after_dot = false
+			st.pending_ctrl = .None
+			st.can_start_regex = is_ctrl
+			return .Punct, i, i + 1
+		}
+
+		if c == '{' {
+			if st.tpl_depth > 0 && st.tpl_depth <= len(st.tpl_brace_depth) {
+				st.tpl_brace_depth[st.tpl_depth - 1] += 1
+			}
+			st.after_dot = false
+			st.pending_ctrl = .None
+			st.can_start_regex = true
+			return .Punct, i, i + 1
+		}
+
+		if c == '}' {
+			if st.tpl_depth > 0 && st.tpl_depth <= len(st.tpl_brace_depth) && st.tpl_brace_depth[st.tpl_depth - 1] > 0 {
+				st.tpl_brace_depth[st.tpl_depth - 1] -= 1
+				if st.tpl_brace_depth[st.tpl_depth - 1] == 0 {
+					st.in_tpl_text = true
+					i += 1
+					continue
+				}
+			}
+			st.after_dot = false
+			st.pending_ctrl = .None
+			st.can_start_regex = true
+			return .Punct, i, i + 1
+		}
+
+		st.after_dot = false
+		st.pending_ctrl = .None
+		if c == ']' {
+			st.can_start_regex = false
+		} else {
+			st.can_start_regex = true
+		}
+		return .Punct, i, i + 1
+	}
+	return .EOF, n, n
+}
+
+// Finalizes end-of-line lexical state when scanning JS/TS line-by-line: line comments and regex
+// literals never cross newlines, while quoted strings cross only on odd trailing backslashes.
+js_lex_end_of_line :: proc "contextless" (st: ^Js_Lex_State, line: string) #no_bounds_check {
+	st.in_line_comment = false
+	st.in_regex = false
+	st.in_regex_class = false
+	if st.quote != 0 {
+		bs_count := 0
+		j := len(line)
+		for j > 0 && line[j - 1] == '\\' {
+			bs_count += 1
+			j -= 1
+		}
+		if (bs_count & 1) == 0 {
+			st.quote = 0
+		}
+	}
+}
+
+// =============================================================================
 // Lexer-Aware Indented Embedded Code Emission (Shared by HTML, Svelte, Astro)
 // =============================================================================
 
@@ -669,16 +1044,9 @@ emit_indented_embedded_lines :: proc "contextless" (
 	is_css := lang == .CSS
 	is_jsonc := lang == .JSONC
 
+	js_st := js_lex_init()
 	in_block_comment := false
-	in_line_comment := false
 	quote: u8 = 0
-	in_regex := false
-	in_regex_class := false
-	can_start_regex := true
-
-	tpl_brace_depth: [32]u32
-	tpl_depth := 0
-	in_tpl_text := false
 
 	pos := 0
 	n := len(s)
@@ -693,7 +1061,9 @@ emit_indented_embedded_lines :: proc "contextless" (
 			line_end -= 1
 		}
 		if line_idx > 0 {
-			if in_block_comment || quote != 0 || in_tpl_text {
+			preserve_line_start :=
+				(js_st.in_block_comment || js_st.quote != 0 || js_st.in_tpl_text) if is_js else (in_block_comment || quote != 0)
+			if preserve_line_start {
 				ir.doc_literal_line(b)
 			} else {
 				ir.doc_hardline(b)
@@ -703,30 +1073,23 @@ emit_indented_embedded_lines :: proc "contextless" (
 			line := s[pos:line_end]
 			ir.doc_verbatim(b, line)
 
-			if is_js || is_css || is_jsonc {
-				_scan_embedded_line(
-					line,
-					is_js,
-					is_css,
-					&in_block_comment,
-					&in_line_comment,
-					&quote,
-					&in_regex,
-					&in_regex_class,
-					&can_start_regex,
-					&tpl_brace_depth,
-					&tpl_depth,
-					&in_tpl_text,
-				)
+			if is_js {
+				lp := 0
+				for {
+					k, _, next := js_lex_next(&js_st, line, lp)
+					if k == .EOF {
+						break
+					}
+					lp = next
+				}
+			} else if is_css || is_jsonc {
+				_scan_non_js_embedded_line(line, is_css, &in_block_comment, &quote)
 			}
 		}
 
-		// Line comments and regex literals never cross newlines; quoted strings only cross
-		// newlines when the line ends with an odd number of trailing backslashes.
-		in_line_comment = false
-		in_regex = false
-		in_regex_class = false
-		if quote != 0 {
+		if is_js {
+			js_lex_end_of_line(&js_st, s[pos:line_end])
+		} else if quote != 0 {
 			bs_count := 0
 			j := line_end
 			for j > pos && s[j - 1] == '\\' {
@@ -747,28 +1110,16 @@ emit_indented_embedded_lines :: proc "contextless" (
 }
 
 @(private = "file")
-_scan_embedded_line :: proc "contextless" (
+_scan_non_js_embedded_line :: proc "contextless" (
 	line: string,
-	is_js: bool,
 	is_css: bool,
 	in_block_comment: ^bool,
-	in_line_comment: ^bool,
 	quote: ^u8,
-	in_regex: ^bool,
-	in_regex_class: ^bool,
-	can_start_regex: ^bool,
-	tpl_brace_depth: ^[32]u32,
-	tpl_depth: ^int,
-	in_tpl_text: ^bool,
 ) #no_bounds_check {
 	n := len(line)
 	i := 0
 	for i < n {
 		c := line[i]
-
-		if in_line_comment^ {
-			return
-		}
 
 		if in_block_comment^ {
 			if c == '*' && i + 1 < n && line[i + 1] == '/' {
@@ -787,60 +1138,7 @@ _scan_embedded_line :: proc "contextless" (
 			}
 			if c == quote^ {
 				quote^ = 0
-				can_start_regex^ = false
 			}
-			i += 1
-			continue
-		}
-
-		if is_js && in_regex^ {
-			if c == '\\' {
-				i += 2
-				continue
-			}
-			if in_regex_class^ {
-				if c == ']' {
-					in_regex_class^ = false
-				}
-			} else if c == '[' {
-				in_regex_class^ = true
-			} else if c == '/' {
-				in_regex^ = false
-				can_start_regex^ = false
-			}
-			i += 1
-			continue
-		}
-
-		if is_js && in_tpl_text^ {
-			if c == '\\' {
-				i += 2
-				continue
-			}
-			if c == '`' {
-				in_tpl_text^ = false
-				if tpl_depth^ > 0 {
-					tpl_depth^ -= 1
-				}
-				can_start_regex^ = false
-				i += 1
-				continue
-			}
-			if c == '$' && i + 1 < n && line[i + 1] == '{' {
-				in_tpl_text^ = false
-				if tpl_depth^ > 0 && tpl_depth^ <= len(tpl_brace_depth^) {
-					tpl_brace_depth[tpl_depth^ - 1] = 1
-				}
-				can_start_regex^ = true
-				i += 2
-				continue
-			}
-			i += 1
-			continue
-		}
-
-		// Normal code state
-		if c == ' ' || c == '\t' {
 			i += 1
 			continue
 		}
@@ -853,83 +1151,16 @@ _scan_embedded_line :: proc "contextless" (
 				continue
 			}
 			if !is_css && next == '/' {
-				in_line_comment^ = true
 				return
 			}
 		}
 
-		if c == '"' || ((is_js || is_css) && c == '\'') {
+		if c == '"' || (is_css && c == '\'') {
 			quote^ = c
 			i += 1
 			continue
 		}
 
-		if is_js && c == '`' {
-			if tpl_depth^ < len(tpl_brace_depth^) {
-				tpl_brace_depth[tpl_depth^] = 0
-			}
-			tpl_depth^ += 1
-			in_tpl_text^ = true
-			i += 1
-			continue
-		}
-
-		if is_js && c == '/' && can_start_regex^ {
-			in_regex^ = true
-			in_regex_class^ = false
-			i += 1
-			continue
-		}
-
-		if is_js && tpl_depth^ > 0 {
-			if c == '{' {
-				if tpl_depth^ <= len(tpl_brace_depth^) {
-					tpl_brace_depth[tpl_depth^ - 1] += 1
-				}
-				can_start_regex^ = true
-				i += 1
-				continue
-			}
-			if c == '}' {
-				if tpl_depth^ <= len(tpl_brace_depth^) && tpl_brace_depth[tpl_depth^ - 1] > 0 {
-					tpl_brace_depth[tpl_depth^ - 1] -= 1
-					if tpl_brace_depth[tpl_depth^ - 1] == 0 {
-						in_tpl_text^ = true
-						i += 1
-						continue
-					}
-				}
-				can_start_regex^ = true
-				i += 1
-				continue
-			}
-		}
-
-		if is_js {
-			if _is_js_ident_start(c) {
-				start := i
-				i += 1
-				for i < n && _is_js_ident_part(line[i]) {
-					i += 1
-				}
-				can_start_regex^ = _is_js_regex_prefix_keyword(line[start:i])
-				continue
-			}
-			if c >= '0' && c <= '9' {
-				i += 1
-				for i < n && (_is_js_ident_part(line[i]) || line[i] == '.') {
-					i += 1
-				}
-				can_start_regex^ = false
-				continue
-			}
-			switch c {
-			case ')', ']':
-				can_start_regex^ = false
-			case:
-				can_start_regex^ = true
-			}
-		}
 		i += 1
 	}
 }
@@ -947,7 +1178,7 @@ _is_js_ident_part :: #force_inline proc "contextless" (c: u8) -> bool {
 @(private = "file", require_results)
 _is_js_regex_prefix_keyword :: proc "contextless" (word: string) -> bool {
 	switch word {
-	case "return", "case", "throw", "typeof", "void", "delete", "in", "instanceof", "new", "yield", "await", "of", "else", "do":
+	case "return", "case", "throw", "typeof", "void", "delete", "in", "instanceof", "new", "yield", "await", "of", "else", "do", "default":
 		return true
 	}
 	return false

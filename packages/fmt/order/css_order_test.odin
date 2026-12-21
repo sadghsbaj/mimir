@@ -432,3 +432,62 @@ test_scratch_arena_reuse :: proc(t: ^testing.T) {
 		source.destroy(&sf)
 	}
 }
+
+@(test)
+test_merge_anchor_neg1_same_line_first_elem :: proc(t: ^testing.T) {
+	// Regression [Fmt #8]: when `is_multiline && anchor < 0` and `elems[0]` sits on the SAME line
+	// as `[` (e.g. `properties = ["margin-top",\n  "margin-bottom",\n]`), prepended shorthands
+	// (`margin`) MUST be inserted BEFORE `elems[0]` (breaking `elems[0]` onto its own line) so
+	// shorthands strictly precede longhands and the merged TOML re-parses with 0 errors.
+	cases := [2]string{
+		`unspecified = "bottom"
+
+[[group]]
+name = "box"
+properties = ["margin-top",
+  "margin-bottom",
+]
+`,
+		`unspecified = "bottom"
+
+[[group]]
+name = "box"
+properties = [ "margin-top",
+  "margin-bottom",
+]
+`,
+	}
+
+	for src in cases {
+		cfg, bag, sf, ok := parse_css_order("same-line-first.toml", src, context.allocator)
+		defer css_order_destroy(&cfg)
+		defer diag.bag_destroy(&bag)
+		defer source.destroy(&sf)
+		testing.expect(t, ok, "initial config must parse")
+
+		diff := compute_css_order_diff(&cfg, context.allocator)
+		defer css_order_diff_destroy(&diff)
+
+		merged, added, merge_ok := merge_missing_css_props(src, &cfg, &diff, context.allocator)
+		defer delete(merged, context.allocator)
+		testing.expect(t, merge_ok, "merge must succeed")
+		testing.expect(t, added > 0, "missing properties must be added")
+
+		idx_margin := strings.index(merged, `"margin"`)
+		idx_margin_top := strings.index(merged, `"margin-top"`)
+		testing.expect(t, idx_margin >= 0 && idx_margin_top >= 0 && idx_margin < idx_margin_top,
+			"shorthand `margin` must strictly precede `margin-top`")
+
+		m_cfg, m_bag, m_sf, m_ok := parse_css_order("same-line-first.toml", merged, context.allocator)
+		defer css_order_destroy(&m_cfg)
+		defer diag.bag_destroy(&m_bag)
+		defer source.destroy(&m_sf)
+		testing.expect(t, m_ok, "merged config must re-parse with 0 errors")
+		testing.expect_value(t, m_bag.error_count, u32(0))
+		testing.expect_value(t, m_cfg.total_listed, u16(css_props.CSS_PROP_COUNT))
+
+		after_diff := compute_css_order_diff(&m_cfg, context.allocator)
+		defer css_order_diff_destroy(&after_diff)
+		testing.expect_value(t, len(after_diff.missing), 0)
+	}
+}
