@@ -2130,7 +2130,7 @@ test_lint_list_rules_standalone :: proc(t: ^testing.T) {
 		delete(tmp_root, alloc)
 	}
 
-	// Works in an empty directory WITHOUT mimir.toml and prints all 89 built-in rules.
+	// Works in an empty directory WITHOUT mimir.toml and prints all 95 built-in rules.
 	c := _run_capture({"lint", "--list-rules"}, tmp_root, alloc)
 	defer _capture_destroy(&c)
 	testing.expect_value(t, c.code, Exit_Code.Ok)
@@ -2142,14 +2142,20 @@ test_lint_list_rules_standalone :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(c.stdout, "X14404 | svelte/no-class-directive"))
 	testing.expect(t, strings.contains(c.stdout, "X14405 | svelte/no-use-action"))
 	testing.expect(t, strings.contains(c.stdout, "X14417 | svelte/no-legacy-options"))
+	testing.expect(t, strings.contains(c.stdout, "X14603 | astro/no-deprecated-astro-glob"))
+	testing.expect(t, strings.contains(c.stdout, "X14604 | astro/no-deprecated-view-transitions"))
+	testing.expect(t, strings.contains(c.stdout, "X14605 | astro/no-deprecated-zod-import"))
+	testing.expect(t, strings.contains(c.stdout, "X14606 | astro/no-deprecated-entry-render"))
+	testing.expect(t, strings.contains(c.stdout, "X14607 | astro/no-set-html-directive"))
+	testing.expect(t, strings.contains(c.stdout, "X14608 | astro/no-conflict-set-directives"))
 	testing.expect(t, strings.contains(c.stdout, "X15001 | ts/no-floating-promises"))
 	testing.expect(t, strings.contains(c.stdout, "X16001 | typos/no-misspelling"))
 	testing.expect(t, strings.contains(c.stdout, "X17008 | unused/unresolved-imports"))
 
-	// 1 header line + 89 rule lines = 90 lines total.
+	// 1 header line + 95 rule lines = 96 lines total.
 	lines := strings.split(strings.trim_right(c.stdout, "\n"), "\n", alloc)
 	defer delete(lines, alloc)
-	testing.expect_value(t, len(lines), 90)
+	testing.expect_value(t, len(lines), 96)
 }
 
 @(test)

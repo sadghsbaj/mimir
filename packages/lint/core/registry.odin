@@ -7,7 +7,7 @@ import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
 
-// Canonical read-only metadata table for all 89 built-in rules.
+// Canonical read-only metadata table for all 95 built-in rules.
 @(rodata)
 ALL_RULES := [Rule_Id]Rule_Meta {
 	// JS/TS Correctness (10001..=10018): all Error.
@@ -500,7 +500,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		summary          = "disallow synchronous fs.*Sync calls inside async functions",
 	},
 
-	// Web (14001..=14602).
+	// Web (14001..=14608).
 	.Html_Require_Img_Alt = {
 		id               = .Html_Require_Img_Alt,
 		name             = "html/require-img-alt",
@@ -740,6 +740,66 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		default_severity = .Error,
 		fixable          = .None,
 		summary          = "disallow non-serializable props on Astro client:* island components",
+	},
+	.Astro_No_Deprecated_Astro_Glob = {
+		id               = .Astro_No_Deprecated_Astro_Glob,
+		name             = "astro/no-deprecated-astro-glob",
+		code             = u16(DIAG_X_LINT_ASTRO_NO_DEPRECATED_ASTRO_GLOB),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow removed Astro.glob() in favor of import.meta.glob() or Content Layer glob()",
+	},
+	.Astro_No_Deprecated_View_Transitions = {
+		id               = .Astro_No_Deprecated_View_Transitions,
+		name             = "astro/no-deprecated-view-transitions",
+		code             = u16(DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .Safe,
+		summary          = "disallow deprecated ViewTransitions import from astro:transitions in favor of ClientRouter",
+	},
+	.Astro_No_Deprecated_Zod_Import = {
+		id               = .Astro_No_Deprecated_Zod_Import,
+		name             = "astro/no-deprecated-zod-import",
+		code             = u16(DIAG_X_LINT_ASTRO_NO_DEPRECATED_ZOD_IMPORT),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .Safe,
+		summary          = "disallow deprecated z import from astro:content or astro:schema in favor of astro/zod",
+	},
+	.Astro_No_Deprecated_Entry_Render = {
+		id               = .Astro_No_Deprecated_Entry_Render,
+		name             = "astro/no-deprecated-entry-render",
+		code             = u16(DIAG_X_LINT_ASTRO_NO_DEPRECATED_ENTRY_RENDER),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow removed entry.render() in favor of render(entry) from astro:content",
+	},
+	.Astro_No_Set_Html_Directive = {
+		id               = .Astro_No_Set_Html_Directive,
+		name             = "astro/no-set-html-directive",
+		code             = u16(DIAG_X_LINT_ASTRO_NO_SET_HTML_DIRECTIVE),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow set:html directive in Astro templates to prevent XSS",
+	},
+	.Astro_No_Conflict_Set_Directives = {
+		id               = .Astro_No_Conflict_Set_Directives,
+		name             = "astro/no-conflict-set-directives",
+		code             = u16(DIAG_X_LINT_ASTRO_NO_CONFLICT_SET_DIRECTIVES),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow conflicting set:html and set:text directives or children on tags using set:*",
 	},
 
 	// Type-Aware (15001..=15008).

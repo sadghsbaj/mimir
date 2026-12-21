@@ -14,7 +14,7 @@ mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] 
   - `--no-type-aware`: disable `ts/*` type-aware rules for this run (overrides `lint.type_aware`).
   - `--no-typos`: disable `typos/no-misspelling` for this run (overrides `lint.typos`).
   - `--no-unused`: disable project-wide `unused/*` (Knip) analysis for this run (overrides `lint.unused`).
-  - `--list-rules`: print compact `code | rule | domain | default | fix | summary` table of all 75 built-in rules to `stdout` and exit `0`.
+  - `--list-rules`: print compact `code | rule | domain | default | fix | summary` table of all 95 built-in rules to `stdout` and exit `0`.
   - `--config <path>`: explicit `mimir.toml` path (skips upward discovery).
   - `--threads <N>`: override `workspace.threads` (`0..=256`, `0 = auto`).
   - `--json`: emit strict RFC 8259 minified JSONL diagnostics on `stdout` (identical schema to `mimir check --json`; empty `stdout` on 0 diagnostics).
@@ -29,7 +29,7 @@ mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] 
 
 ## 2. Strict-by-Default Philosophy (Zero Presets)
 
-- **All 75 built-in rules are active by default** at their canonical severity (`error` or `warn`). There is **no** `preset`, `extends`, or `recommended` key.
+- **All 95 built-in rules are active by default** at their canonical severity (`error` or `warn`). There is **no** `preset`, `extends`, or `recommended` key.
 - Adjust or disable rules explicitly under `[lint.rules]` or per-glob under `[[overrides]]` `[overrides.lint.rules]` using `"off"`, `"warn"`, or `"error"`.
 - **Supported rule keys:** exact rule name (`"no-explicit-any"`), `"*"`, domain globs (`"security/*"`, `"ts/*"`, `"html/*"`, `"css/*"`, `"svelte/*"`, `"astro/*"`, `"perf/*"`, `"unused/*"`, `"typos/*"`, `"lint/*"`, `"plugin/*"`), or `"plugin/<name>"`. Unknown keys fail with `lint/unknown-rule` and a closest-match suggestion (Levenshtein distance `<= 2`).
 
@@ -71,7 +71,7 @@ typos = false
 - **Typos (`typos/no-misspelling`):** Case-preserving misspelling checks on identifiers, string literals, comments, and markup text. Whitelist project/domain terms in `[lint].ignore_words`.
 - **Plugins (`plugin/*`):** Native compiled Odin shared libraries under `.mimir/plugins/*.odin`; see [Native Odin Plugins Reference](./plugins.md).
 
-## 4. Complete Built-In Rule Catalog (89 Rules)
+## 4. Complete Built-In Rule Catalog (95 Rules)
 
 ### JS/TS Correctness (`X10001..X10018`)
 
@@ -141,7 +141,7 @@ typos = false
 | `X13004` | `perf/no-delete` | `warn` | `suggestion` | Disallow `delete` operator on object properties (deoptimizes hidden classes). |
 | `X13005` | `perf/no-sync-fs-in-async` | `warn` | `none` | Disallow synchronous `fs.*Sync` calls inside `async` functions. |
 
-### Web — HTML5, CSS, Svelte 5, Astro (`X14001..X14602`)
+### Web — HTML5, CSS, Svelte 5, Astro (`X14001..X14608`)
 
 | Code | Rule | Default | Fix | Summary |
 |---|---|---|---|---|
@@ -169,6 +169,12 @@ typos = false
 | `X14417` | `svelte/no-legacy-options` | `warn` | `none` | Disallow deprecated `<svelte:options>` attributes (`accessors`, `immutable`, `runes={false}`). |
 | `X14601` | `astro/no-unused-define-vars` | `warn` | `none` | Disallow unused variables passed via Astro `define:vars`. |
 | `X14602` | `astro/no-non-serializable-client-prop` | `error` | `none` | Disallow non-serializable props on Astro `client:*` island components. |
+| `X14603` | `astro/no-deprecated-astro-glob` | `warn` | `none` | Disallow removed `Astro.glob()` in favor of `import.meta.glob()` or Content Layer `glob()`. |
+| `X14604` | `astro/no-deprecated-view-transitions` | `warn` | `safe` | Disallow deprecated `ViewTransitions` import from `astro:transitions` in favor of `ClientRouter`. |
+| `X14605` | `astro/no-deprecated-zod-import` | `warn` | `safe` | Disallow deprecated `z` import from `astro:content` or `astro:schema` in favor of `astro/zod`. |
+| `X14606` | `astro/no-deprecated-entry-render` | `warn` | `none` | Disallow removed `entry.render()` in favor of `render(entry)` from `astro:content`. |
+| `X14607` | `astro/no-set-html-directive` | `error` | `none` | Disallow `set:html` directive in Astro templates to prevent XSS. |
+| `X14608` | `astro/no-conflict-set-directives` | `error` | `none` | Disallow conflicting `set:html` and `set:text` directives or children on tags using `set:*`. |
 
 ### Type-Aware TypeScript (`X15001..X15008`)
 

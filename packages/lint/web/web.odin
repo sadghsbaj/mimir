@@ -615,6 +615,56 @@ emit_rule :: #force_no_inline proc(
 	emit_diag(ctx, d)
 }
 
+// Emit a standard built-in rule diagnostic with a multi-edit fix (shifted into host coordinates).
+@(private = "package", cold)
+emit_rule_multi_fix :: #force_no_inline proc(
+	ctx: ^Web_Ctx,
+	rule_id: lint_core.Rule_Id,
+	s: sp.Span,
+	edits: []diag.Fix_Edit,
+	found: string = "",
+	expected: string = "",
+	hint: string = "",
+	fix_safety: diag.Fix_Safety = .Safe,
+) {
+	sev, enabled := rule_check(ctx, rule_id)
+	if !enabled || ctx.stopped {
+		return
+	}
+
+	meta := lint_core.ALL_RULES[rule_id]
+	d := diag.Diagnostic{
+		span      = emit_span(ctx, s),
+		source_id = ctx.source_id,
+		code      = diag.Diag_Code(meta.code),
+		severity  = sev,
+		tag       = meta.name,
+		expected  = expected,
+		found     = found,
+		hint      = hint,
+	}
+
+	shifted: []diag.Fix_Edit
+	defer if len(shifted) > 0 {
+		delete(shifted, ctx.tmp_alloc)
+	}
+	if len(edits) > 0 {
+		buf, alloc_err := make([]diag.Fix_Edit, len(edits), ctx.tmp_alloc)
+		if alloc_err == .None {
+			shifted = buf
+			for ed, i in edits {
+				shifted[i] = diag.Fix_Edit{
+					span        = emit_span(ctx, ed.span),
+					replacement = ed.replacement,
+				}
+			}
+			diag.diag_set_fixes(&d, shifted, fix_safety)
+		}
+	}
+
+	emit_diag(ctx, d)
+}
+
 // =============================================================================
 // Shared ASCII Helpers (Zero Allocation, Contextless)
 // =============================================================================

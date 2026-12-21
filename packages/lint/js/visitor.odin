@@ -347,6 +347,7 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 		}
 		_check_prefer_node_protocol_lit(l, s.source)
 		_check_svelte_legacy_context(l, s)
+		_check_astro_import(l, s)
 		for spec in s.specifiers {
 			switch sp_item in spec {
 			case ^ast.Import_Specifier:
@@ -983,6 +984,8 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 		_check_invalid_remove_event_listener(l, e)
 		_check_no_console(l, e)
 		_check_svelte_document_query(l, e)
+		_check_astro_glob(l, e)
+		_check_astro_entry_render(l, e)
 		_check_prefer_node_protocol_require(l, e)
 		if l.in_async_fn {
 			_check_sync_fs_in_async(l, e)
@@ -991,9 +994,23 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 			_check_regex_in_loop(l, e.callee, e.arguments, e.span)
 		}
 		_check_static_regexp_ctor_rules(l, e.callee, e.arguments, e.span)
-		_visit_expr(l, e.callee, false)
+		track_astro_render := l.opts.is_astro_frontmatter && (.Astro_No_Deprecated_Entry_Render in l.enabled)
+		if track_astro_render {
+			prev_await_call := l.astro_await_render_call
+			if chained := _promise_chain_target_call(e.callee); chained != nil {
+				l.astro_await_render_call = chained
+			}
+			_visit_expr(l, e.callee, false)
+			l.astro_await_render_call = prev_await_call
+		} else {
+			_visit_expr(l, e.callee, false)
+		}
 		if e.type_arguments != nil {
 			_visit_ts_type_args(l, e.type_arguments)
+		}
+		is_promise_comb := track_astro_render && _is_promise_combinator_callee(e.callee)
+		if is_promise_comb {
+			l.astro_promise_depth += 1
 		}
 		// Track `.reduce((acc, item) => ...)` accumulator name for `perf/no-accumulating-spread`.
 		acc_name, is_reduce := _detect_reduce_acc_name(e)
@@ -1011,6 +1028,9 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 			for arg in e.arguments {
 				_visit_argument(l, arg)
 			}
+		}
+		if is_promise_comb {
+			l.astro_promise_depth -= 1
 		}
 	case ^ast.New_Expr:
 		if e == nil {
@@ -1087,7 +1107,14 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 	case ^ast.Await_Expr:
 		if e != nil {
 			_check_await_in_loop(l, e)
-			_visit_expr(l, e.argument, false)
+			if l.opts.is_astro_frontmatter && (.Astro_No_Deprecated_Entry_Render in l.enabled) {
+				prev_await_call := l.astro_await_render_call
+				l.astro_await_render_call = _unwrap_direct_call_expr(e.argument)
+				_visit_expr(l, e.argument, false)
+				l.astro_await_render_call = prev_await_call
+			} else {
+				_visit_expr(l, e.argument, false)
+			}
 		}
 	case ^ast.Chain_Expr:
 		if e != nil {
