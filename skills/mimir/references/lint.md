@@ -71,7 +71,7 @@ typos = false
 - **Typos (`typos/no-misspelling`):** Case-preserving misspelling checks on identifiers, string literals, comments, and markup text. Whitelist project/domain terms in `[lint].ignore_words`.
 - **Plugins (`plugin/*`):** Native compiled Odin shared libraries under `.mimir/plugins/*.odin`; see [Native Odin Plugins Reference](./plugins.md).
 
-## 4. Complete Built-In Rule Catalog (75 Rules)
+## 4. Complete Built-In Rule Catalog (89 Rules)
 
 ### JS/TS Correctness (`X10001..X10018`)
 
@@ -153,6 +153,20 @@ typos = false
 | `X14401` | `svelte/require-each-key` | `warn` | `none` | Require key expression in Svelte `{#each}` blocks. |
 | `X14402` | `svelte/no-state-mutated-in-derived` | `error` | `none` | Disallow mutating `$state` variables inside `$derived` computations. |
 | `X14403` | `svelte/no-debug-tag` | `warn` | `safe` | Disallow `{@debug}` tags in Svelte templates. |
+| `X14404` | `svelte/no-class-directive` | `warn` | `none` | Disallow deprecated `class:` directive; use `class` with object/array syntax. |
+| `X14405` | `svelte/no-use-action` | `warn` | `none` | Disallow deprecated `use:action` directive; use Svelte 5 `{@attach ...}` attachments. |
+| `X14406` | `svelte/no-legacy-context` | `warn` | `none` | Disallow `getContext`/`setContext`/`hasContext` imports from `"svelte"`; use `createContext`. |
+| `X14407` | `svelte/no-document-query` | `warn` | `none` | Disallow direct `document.querySelector*`/`getElement*` queries inside `.svelte` components; use `bind:this` or `{@attach}`. |
+| `X14408` | `svelte/no-const-tag` | `warn` | `none` | Disallow legacy `{@const ...}` tag; use `{let x = $derived(...)}` or `{const x = ...}`. |
+| `X14409` | `svelte/no-reactive-template-const` | `error` | `none` | Disallow `$derived`/`$state` runes inside `{const ...}` template tags; use `{let ...}`. |
+| `X14410` | `svelte/require-rune-in-template-let` | `error` | `none` | Require `$derived`/`$state` runes in `{let ...}` template tags (or use `{const ...}` for static values). |
+| `X14411` | `svelte/no-event-directive` | `warn` | `none` | Disallow deprecated `on:*` directives; use `on<event>` attributes, callback props, or `on` from `"svelte/events"`. |
+| `X14412` | `svelte/no-let-directive` | `warn` | `none` | Disallow deprecated `let:*` directives; use `{#snippet name(param)}` parameters. |
+| `X14413` | `svelte/no-script-context-module` | `warn` | `safe` | Disallow deprecated `<script context="module">`; use `<script module>`. |
+| `X14414` | `svelte/no-legacy-slots` | `warn` | `none` | Disallow legacy `<slot>`, `slot="..."`, `<svelte:fragment>`, and `$$slots`; use `{#snippet}` and `{@render}`. |
+| `X14415` | `svelte/no-svelte-component` | `warn` | `none` | Disallow deprecated `<svelte:component>`; render dynamic components directly (`<Comp />`). |
+| `X14416` | `svelte/no-svelte-self` | `warn` | `none` | Disallow deprecated `<svelte:self>`; import the component itself instead. |
+| `X14417` | `svelte/no-legacy-options` | `warn` | `none` | Disallow deprecated `<svelte:options>` attributes (`accessors`, `immutable`, `runes={false}`). |
 | `X14601` | `astro/no-unused-define-vars` | `warn` | `none` | Disallow unused variables passed via Astro `define:vars`. |
 | `X14602` | `astro/no-non-serializable-client-prop` | `error` | `none` | Disallow non-serializable props on Astro `client:*` island components. |
 

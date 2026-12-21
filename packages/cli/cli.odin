@@ -94,7 +94,7 @@ REGISTERED_COMMANDS := [9]Command_Meta{
 			"  --no-type-aware  Disable type-aware ts/* rules\n" +
 			"  --no-typos       Disable typos/no-misspelling\n" +
 			"  --no-unused      Disable project-wide unused/* (Knip) analysis\n" +
-			"  --list-rules     Print all 75 built-in rules and exit 0\n" +
+			"  --list-rules     Print all 89 built-in rules and exit 0\n" +
 			"  --config <path>  Explicit path to mimir.toml\n" +
 			"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
 			"  --json           Output diagnostics as mimir:diag JSONL\n" +
