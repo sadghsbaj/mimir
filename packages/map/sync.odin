@@ -286,22 +286,8 @@ status_workspace :: proc(opts: Map_Options, alloc: mem.Allocator) -> (Status_Res
 	res.exists = true
 	res.db_size_bytes = db_st.size_bytes
 
-	// Walk project_root (always full root, B6) skipping cache_dir_rel.
-	skip_dirs := [1]string{eo.cache_dir_rel}
-	walk_res, walk_err := workspace.walk_workspace(workspace.Walk_Options{
-		root_dir          = eo.project_root,
-		project_root      = eo.project_root,
-		include           = eo.include,
-		ignore            = eo.ignore,
-		skip_rel_dirs     = skip_dirs[:],
-		respect_gitignore = eo.respect_gitignore,
-		collect_stat      = true,
-	}, alloc)
-	if walk_err != .None {
-		return res, .Walk_Error
-	}
-	defer workspace.walk_result_destroy(&walk_res)
-
+	// Open and validate DB schema BEFORE walking the workspace so invalid/corrupt DBs
+	// return immediately without scanning all workspace files.
 	db, rc, _ := _open_readonly_with_fallback(eo.db_path, false, alloc)
 	if rc != .OK {
 		res.schema_ok = false
@@ -317,6 +303,22 @@ status_workspace :: proc(opts: Map_Options, alloc: mem.Allocator) -> (Status_Res
 		return res, .None
 	}
 	res.schema_ok = true
+
+	// Walk project_root (always full root, B6) skipping cache_dir_rel.
+	skip_dirs := [1]string{eo.cache_dir_rel}
+	walk_res, walk_err := workspace.walk_workspace(workspace.Walk_Options{
+		root_dir          = eo.project_root,
+		project_root      = eo.project_root,
+		include           = eo.include,
+		ignore            = eo.ignore,
+		skip_rel_dirs     = skip_dirs[:],
+		respect_gitignore = eo.respect_gitignore,
+		collect_stat      = true,
+	}, alloc)
+	if walk_err != .None {
+		return res, .Walk_Error
+	}
+	defer workspace.walk_result_destroy(&walk_res)
 
 	meta_cfg_hash, has_cfg := _read_meta_u64(&db, "config_hash")
 	if !has_cfg || meta_cfg_hash != eo.config_hash {
@@ -348,8 +350,20 @@ status_workspace :: proc(opts: Map_Options, alloc: mem.Allocator) -> (Status_Res
 
 	db_files := _load_db_file_stats(&db, &work_arena)
 	diff := _compute_file_diff(&work_arena, walk_res.entries, db_files, time.now()._nsec)
+
+	// Verify content hashes for candidate modified files (e.g. files inside the 2s racy-stat
+	// window or no-op `touch`) so clean workspaces never report spurious `stale: true`!
+	actual_modified := i64(0)
+	for wi in diff.modified {
+		ent := walk_res.entries[wi]
+		row := db_files[ent.rel_path]
+		if !_verify_entry_matches_db_row(ent, row, eo.max_file_size, alloc) {
+			actual_modified += 1
+		}
+	}
+
 	res.added_count = i64(len(diff.added))
-	res.modified_count = i64(len(diff.modified))
+	res.modified_count = actual_modified
 	res.deleted_count = i64(len(diff.deleted))
 
 	if res.added_count > 0 || res.modified_count > 0 || res.deleted_count > 0 || res.manifests_changed || res.config_changed {
@@ -364,15 +378,16 @@ status_workspace :: proc(opts: Map_Options, alloc: mem.Allocator) -> (Status_Res
 
 @(private = "package")
 _DB_File_Row :: struct {
-	id:           i64,
-	rel_path:     string,
-	size_bytes:   i64,
-	mtime_ns:     i64,
-	ctime_ns:     i64,
-	dev:          u64,
-	ino:          u64,
-	content_hash: u64,
-	export_hash:  u64,
+	id:             i64,
+	rel_path:       string,
+	skipped_reason: string,
+	size_bytes:     i64,
+	mtime_ns:       i64,
+	ctime_ns:       i64,
+	dev:            u64,
+	ino:            u64,
+	content_hash:   u64,
+	export_hash:    u64,
 }
 
 @(private = "package")
@@ -385,19 +400,21 @@ _File_Diff :: struct {
 
 @(private = "file")
 _Extract_Job :: struct {
-	walk_idx:       int,
-	existing_id:    i64, // 0 if newly added
-	old_hash:       u64,
-	old_export:     u64,
-	abs_path:       string,
-	rel_path:       string,
-	file_kind:      workspace.File_Kind,
+	walk_idx:           int,
+	existing_id:        i64, // 0 if newly added
+	old_hash:           u64,
+	old_export:         u64,
+	old_skipped_reason: string,
+	old_stat:           File_Stat,
+	abs_path:           string,
+	rel_path:           string,
+	file_kind:          workspace.File_Kind,
 	// Output fields populated by worker (distinct per job, zero contention!):
-	stat_only:      bool,
-	skipped_vanish: bool,
-	new_stat:       File_Stat,
-	extracted:      Extracted_File,
-	out_arena:      arena.Arena,
+	stat_only:          bool,
+	skipped_vanish:     bool,
+	new_stat:           File_Stat,
+	extracted:          Extracted_File,
+	out_arena:          arena.Arena,
 }
 
 @(private = "package", require_results)
@@ -650,6 +667,25 @@ _open_synced_session :: proc(
 	db_files := _load_db_file_stats(&ro_db, &work_arena)
 	manifests_changed := _manifests_differ(&ro_db, env.manifests, &scratch)
 	diff := _compute_file_diff(&work_arena, walk_res.entries, db_files, time.now()._nsec)
+
+	// If every candidate in `diff.modified` was ONLY flagged due to the 2s racy-stat window
+	// (identical stat tuple) and its content hash still matches DB, stay on the zero-write
+	// READONLY fast path with zero WAL writes and zero `meta.generation` churn!
+	if len(diff.added) == 0 && len(diff.deleted) == 0 && !manifests_changed && len(diff.modified) > 0 {
+		all_racy_clean := true
+		for wi in diff.modified {
+			ent := walk_res.entries[wi]
+			row := db_files[ent.rel_path]
+			if !_entry_stat_matches_db_row(ent, row) || !_verify_entry_matches_db_row(ent, row, eo.max_file_size, alloc) {
+				all_racy_clean = false
+				break
+			}
+		}
+		if all_racy_clean {
+			diff.unchanged += i64(len(diff.modified))
+			clear(&diff.modified)
+		}
+	}
 
 	if len(diff.added) == 0 && len(diff.modified) == 0 && len(diff.deleted) == 0 && !manifests_changed {
 		// CLEAN FAST PATH! Zero writes, stays open in pure READONLY mode!
@@ -959,6 +995,10 @@ _extract_one_job :: proc(
 
 	if skip == .Too_Large || skip == .Binary {
 		reason := "large" if skip == .Too_Large else "binary"
+		if job.existing_id > 0 && job.old_skipped_reason == reason && st.size_bytes == job.old_stat.size_bytes {
+			job.stat_only = true
+			return
+		}
 		job.extracted = Extracted_File{
 			rel_path       = _clone_arena_str(&job.out_arena, job.rel_path),
 			abs_path       = _clone_arena_str(&job.out_arena, job.abs_path),
@@ -981,7 +1021,7 @@ _extract_one_job :: proc(
 	content_hash := _xxh3_64_bytes(data)
 
 	// Content-hash fast skip (e.g. `touch` or clock skew on existing unchanged file)!
-	if job.existing_id > 0 && content_hash == job.old_hash {
+	if job.existing_id > 0 && len(job.old_skipped_reason) == 0 && content_hash == job.old_hash {
 		job.stat_only = true
 		return
 	}
@@ -1215,7 +1255,8 @@ _populate_cold_db :: proc(
 	   !_write_meta_i64(db, "generation", 1) ||
 	   !_write_meta_u64(db, "config_hash", eo.config_hash) ||
 	   !_write_meta_i64(db, "include_locals", 1 if eo.include_locals else 0) ||
-	   !_write_meta_i64(db, "ambiguous_reexports", amb_cnt) {
+	   !_write_meta_i64(db, "ambiguous_reexports", amb_cnt) ||
+	   !_write_cached_caveats(db) {
 		return false
 	}
 	return true
@@ -1262,13 +1303,22 @@ _incremental_sync_tx :: proc(
 		ent := walk_entries[wi]
 		row := initial_db_files[ent.rel_path]
 		jobs[ji] = _Extract_Job{
-			walk_idx    = wi,
-			existing_id = row.id,
-			old_hash    = row.content_hash,
-			old_export  = row.export_hash,
-			abs_path    = ent.abs_path,
-			rel_path    = ent.rel_path,
-			file_kind   = ent.kind,
+			walk_idx           = wi,
+			existing_id        = row.id,
+			old_hash           = row.content_hash,
+			old_export         = row.export_hash,
+			old_skipped_reason = row.skipped_reason,
+			old_stat = File_Stat{
+				ok         = true,
+				size_bytes = row.size_bytes,
+				mtime_ns   = row.mtime_ns,
+				ctime_ns   = row.ctime_ns,
+				dev        = row.dev,
+				ino        = row.ino,
+			},
+			abs_path  = ent.abs_path,
+			rel_path  = ent.rel_path,
+			file_kind = ent.kind,
 		}
 		ji += 1
 	}
@@ -1397,6 +1447,14 @@ _incremental_sync_tx :: proc(
 			for wi in live_diff.modified {
 				ent := walk_entries[wi]
 				row := live_files[ent.rel_path]
+				row_stat := File_Stat{
+					ok         = true,
+					size_bytes = row.size_bytes,
+					mtime_ns   = row.mtime_ns,
+					ctime_ns   = row.ctime_ns,
+					dev        = row.dev,
+					ino        = row.ino,
+				}
 				if old_idx, has_old := old_by_rel[ent.rel_path]; has_old {
 					old_j := &jobs[old_idx]
 					if !old_j.stat_only && !old_j.skipped_vanish {
@@ -1405,29 +1463,35 @@ _incremental_sync_tx :: proc(
 						next_jobs[nji].existing_id = row.id
 						next_jobs[nji].old_hash = row.content_hash
 						next_jobs[nji].old_export = row.export_hash
+						next_jobs[nji].old_skipped_reason = row.skipped_reason
+						next_jobs[nji].old_stat = row_stat
 						old_j.out_arena = {}
 						nji += 1
 						continue
 					}
-					if old_j.stat_only && old_j.old_hash == row.content_hash {
+					if old_j.stat_only && old_j.old_hash == row.content_hash && old_j.old_skipped_reason == row.skipped_reason {
 						next_jobs[nji] = old_j^
 						next_jobs[nji].walk_idx = wi
 						next_jobs[nji].existing_id = row.id
 						next_jobs[nji].old_hash = row.content_hash
 						next_jobs[nji].old_export = row.export_hash
+						next_jobs[nji].old_skipped_reason = row.skipped_reason
+						next_jobs[nji].old_stat = row_stat
 						old_j.out_arena = {}
 						nji += 1
 						continue
 					}
 				}
 				next_jobs[nji] = _Extract_Job{
-					walk_idx    = wi,
-					existing_id = row.id,
-					old_hash    = row.content_hash,
-					old_export  = row.export_hash,
-					abs_path    = ent.abs_path,
-					rel_path    = ent.rel_path,
-					file_kind   = ent.kind,
+					walk_idx           = wi,
+					existing_id        = row.id,
+					old_hash           = row.content_hash,
+					old_export         = row.export_hash,
+					old_skipped_reason = row.skipped_reason,
+					old_stat           = row_stat,
+					abs_path           = ent.abs_path,
+					rel_path           = ent.rel_path,
+					file_kind          = ent.kind,
 				}
 				_, _ = append(&reextract_indices, nji)
 				nji += 1
@@ -1465,7 +1529,7 @@ _incremental_sync_tx :: proc(
 			jobs,
 			deleted_ids,
 			manifests_changed,
-			cur_gen + 1,
+			cur_gen,
 			i64(len(walk_entries)),
 			unchanged_count,
 			alloc,
@@ -1495,7 +1559,7 @@ _apply_incremental_tx_body :: proc(
 	jobs: []_Extract_Job,
 	deleted_ids: []i64,
 	manifests_changed: bool,
-	new_gen: i64,
+	cur_gen: i64,
 	total_walk_files: i64,
 	initial_unchanged: i64,
 	alloc: mem.Allocator,
@@ -1512,25 +1576,76 @@ _apply_incremental_tx_body :: proc(
 	updated_file_ids := make(map[i64]struct{}, 16, salloc)
 	export_changed_ids := make(map[i64]struct{}, 16, salloc)
 
-	// 1. Delete removed files (cascades symbols/edges/refs/fts_symbols; edges targeting deleted
-	//    files get `dst_file_id = NULL` via `ON DELETE SET NULL`!).
-	del_stmt, _, drc := sqlite.prepare(db, "DELETE FROM files WHERE id = ?;")
-	if drc != .OK {
-		return {}, false
-	}
-	defer _ = sqlite.finalize(&del_stmt)
-
+	// 1. Collect ALL file IDs to delete (explicitly deleted + vanished previously-indexed files)
+	//    BEFORE deleting them so we can discover affected incoming edges, glob owners, and
+	//    reverse-edge barrel dependents in O(incoming_edges) via `idx_edges_dst_file`!
+	to_delete_set := make(map[i64]struct{}, len(deleted_ids) + 4, salloc)
 	for fid in deleted_ids {
-		_ = sqlite.reset(&del_stmt)
-		_ = sqlite.bind_int64(&del_stmt, 1, fid)
-		if sqlite.step(&del_stmt) == .DONE && sqlite.changes(db) > 0 {
-			deleted_count += 1
+		if fid > 0 {
+			to_delete_set[fid] = {}
+		}
+	}
+	for &job in jobs {
+		if job.skipped_vanish && job.existing_id > 0 {
+			to_delete_set[job.existing_id] = {}
 		}
 	}
 
-	// 2. Apply stat-only updates (content_hash unchanged -> zero re-parse!), delete previously
-	//    indexed files that vanished between walk and read (M14), and upsert file rows for all
-	//    added/updated files FIRST so `file_id_by_abs` includes every live file!
+	orphaned_edge_ids := make([dynamic]i64, 0, 16, salloc)
+	affected_glob_srcs := make(map[i64]struct{}, 8, salloc)
+	deleted_closure := make(map[i64]struct{}, 16, salloc)
+
+	if len(to_delete_set) > 0 && !manifests_changed {
+		in_stmt, _, in_rc := sqlite.prepare(db, "SELECT id, src_file_id, kind FROM edges WHERE dst_file_id = ?;")
+		if in_rc != .OK {
+			return {}, false
+		}
+		for fid in to_delete_set {
+			_ = sqlite.reset(&in_stmt)
+			_ = sqlite.bind_int64(&in_stmt, 1, fid)
+			for sqlite.step(&in_stmt) == .ROW {
+				eid := sqlite.column_int64(&in_stmt, 0)
+				sfid := sqlite.column_int64(&in_stmt, 1)
+				if sfid in to_delete_set {
+					continue
+				}
+				k := sqlite.column_text(&in_stmt, 2)
+				if k == "glob_import" {
+					affected_glob_srcs[sfid] = {}
+				} else {
+					_, _ = append(&orphaned_edge_ids, eid)
+				}
+			}
+		}
+		_ = sqlite.finalize(&in_stmt)
+
+		_expand_reverse_edge_closure(db, scratch, to_delete_set, &deleted_closure)
+		for fid in to_delete_set {
+			delete_key(&deleted_closure, fid)
+		}
+	}
+
+	// Execute file deletions (cascades symbols/edges/refs/fts_symbols; edges targeting deleted
+	// files get `dst_file_id = NULL` via `ON DELETE SET NULL`).
+	if len(to_delete_set) > 0 {
+		del_stmt, _, drc := sqlite.prepare(db, "DELETE FROM files WHERE id = ?;")
+		if drc != .OK {
+			return {}, false
+		}
+		defer _ = sqlite.finalize(&del_stmt)
+
+		for fid in to_delete_set {
+			_ = sqlite.reset(&del_stmt)
+			_ = sqlite.bind_int64(&del_stmt, 1, fid)
+			if sqlite.step(&del_stmt) == .DONE && sqlite.changes(db) > 0 {
+				deleted_count += 1
+			}
+		}
+	}
+
+	// 2. Apply stat-only updates (content_hash unchanged -> zero re-parse and NO generation bump
+	//    when there are no semantic changes!), and upsert file rows for all added/updated files
+	//    FIRST so `file_id_by_abs` includes every live file!
 	stat_stmt, _, s_rc := sqlite.prepare(db, "UPDATE files SET size_bytes = ?, mtime_ns = ?, ctime_ns = ?, dev = ?, ino = ? WHERE id = ?;")
 	if s_rc != .OK {
 		return {}, false
@@ -1540,24 +1655,25 @@ _apply_incremental_tx_body :: proc(
 	job_file_ids := make([]i64, len(jobs), salloc)
 	for &job, ji in jobs {
 		if job.skipped_vanish {
-			if job.existing_id > 0 {
-				_ = sqlite.reset(&del_stmt)
-				_ = sqlite.bind_int64(&del_stmt, 1, job.existing_id)
-				if sqlite.step(&del_stmt) == .DONE && sqlite.changes(db) > 0 {
-					deleted_count += 1
-				}
-			}
 			continue
 		}
 		if job.stat_only {
-			_ = sqlite.reset(&stat_stmt)
-			_ = sqlite.bind_int64(&stat_stmt, 1, job.new_stat.size_bytes)
-			_ = sqlite.bind_int64(&stat_stmt, 2, job.new_stat.mtime_ns)
-			_ = sqlite.bind_int64(&stat_stmt, 3, job.new_stat.ctime_ns)
-			_ = sqlite.bind_int64(&stat_stmt, 4, i64(job.new_stat.dev))
-			_ = sqlite.bind_int64(&stat_stmt, 5, i64(job.new_stat.ino))
-			_ = sqlite.bind_int64(&stat_stmt, 6, job.existing_id)
-			_ = sqlite.step(&stat_stmt)
+			stat_changed := !job.old_stat.ok ||
+				job.new_stat.size_bytes != job.old_stat.size_bytes ||
+				job.new_stat.mtime_ns != job.old_stat.mtime_ns ||
+				job.new_stat.ctime_ns != job.old_stat.ctime_ns ||
+				job.new_stat.dev != job.old_stat.dev ||
+				job.new_stat.ino != job.old_stat.ino
+			if stat_changed {
+				_ = sqlite.reset(&stat_stmt)
+				_ = sqlite.bind_int64(&stat_stmt, 1, job.new_stat.size_bytes)
+				_ = sqlite.bind_int64(&stat_stmt, 2, job.new_stat.mtime_ns)
+				_ = sqlite.bind_int64(&stat_stmt, 3, job.new_stat.ctime_ns)
+				_ = sqlite.bind_int64(&stat_stmt, 4, i64(job.new_stat.dev))
+				_ = sqlite.bind_int64(&stat_stmt, 5, i64(job.new_stat.ino))
+				_ = sqlite.bind_int64(&stat_stmt, 6, job.existing_id)
+				_ = sqlite.step(&stat_stmt)
+			}
 			stat_only_count += 1
 			continue
 		}
@@ -1583,10 +1699,26 @@ _apply_incremental_tx_body :: proc(
 		}
 	}
 
-	// Build complete live `file_id_by_abs` and `all_file_entries` from DB.
-	file_id_by_abs := make(map[string]i64, 64, salloc)
-	all_file_entries := make([dynamic]_DB_File_Path_Entry, 0, 64, salloc)
-	{
+	// Fast no-op exit: if zero files were added/updated/deleted and manifests did not change
+	// (e.g. no-op `touch` or racy-window content-identical re-check), do NOT bump `meta.generation`
+	// and do NOT scan the `files` table!
+	did_semantic_change := added_count > 0 || updated_count > 0 || deleted_count > 0 || manifests_changed
+	if !did_semantic_change {
+		return Sync_Result{
+			total_files     = total_walk_files,
+			unchanged_files = initial_unchanged + stat_only_count,
+			generation      = cur_gen,
+		}, true
+	}
+
+	new_gen := cur_gen + 1
+
+	// Build complete live `file_id_by_abs` and `all_file_entries` from DB ONLY when needed for
+	// resolving edges, expanding globs, or refreshing entry/test flags (skipped on leaf deletes!).
+	need_file_table := manifests_changed || added_count > 0 || updated_count > 0 || len(orphaned_edge_ids) > 0 || len(affected_glob_srcs) > 0
+	file_id_by_abs := make(map[string]i64, 64 if need_file_table else 0, salloc)
+	all_file_entries := make([dynamic]_DB_File_Path_Entry, 0, 64 if need_file_table else 0, salloc)
+	if need_file_table {
 		q_stmt, _, qrc := sqlite.prepare(db, "SELECT id, rel_path FROM files;")
 		if qrc != .OK {
 			return {}, false
@@ -1623,25 +1755,40 @@ _apply_incremental_tx_body :: proc(
 	// 4. Red-Team B2/B3/B6: Incremental Edge Consistency!
 	// - If manifests changed: re-resolve ALL non-glob edges, re-expand `glob_import` edges,
 	//   & refresh `is_entry`/`is_test` on all files.
-	// - If files added/deleted: re-resolve `dst_file_id IS NULL` edges + edges whose target dir
-	//   (or target parent dir) is in `added_dirs` (stem shadowing!), and re-expand `glob_import` edges.
+	// - If files added: re-resolve `dst_file_id IS NULL` edges (includes any edges orphaned by
+	//   deletions in the same tx) + edges whose target dir/parent dir is in `added_dirs`, and
+	//   re-expand `glob_import` edges.
+	// - If ONLY files deleted (`added_count == 0`): re-resolve ONLY `orphaned_edge_ids` that
+	//   pointed to deleted files, and re-expand ONLY `affected_glob_srcs` — O(affected) instead
+	//   of scanning all edges!
 	reresolved_src_files := make(map[i64]struct{}, 16, salloc)
 	if manifests_changed {
 		if !_reresolve_db_edges(db, scratch, eo, env, file_id_by_abs, true, added_dirs, &reresolved_src_files) {
 			return {}, false
 		}
-		if !_reexpand_glob_edges(db, scratch, eo, env, all_file_entries[:], added_file_ids, updated_file_ids, &reresolved_src_files, alloc) {
+		if !_reexpand_glob_edges(db, scratch, eo, env, all_file_entries[:], added_file_ids, updated_file_ids, nil, &reresolved_src_files, alloc) {
 			return {}, false
 		}
 		if !_refresh_entry_test_flags(db, scratch, eo, env, all_file_entries[:]) {
 			return {}, false
 		}
-	} else if added_count > 0 || deleted_count > 0 {
+	} else if added_count > 0 {
 		if !_reresolve_db_edges(db, scratch, eo, env, file_id_by_abs, false, added_dirs, &reresolved_src_files) {
 			return {}, false
 		}
-		if !_reexpand_glob_edges(db, scratch, eo, env, all_file_entries[:], added_file_ids, updated_file_ids, &reresolved_src_files, alloc) {
+		if !_reexpand_glob_edges(db, scratch, eo, env, all_file_entries[:], added_file_ids, updated_file_ids, nil, &reresolved_src_files, alloc) {
 			return {}, false
+		}
+	} else if deleted_count > 0 {
+		if len(orphaned_edge_ids) > 0 {
+			if !_reresolve_specific_edges(db, scratch, eo, env, file_id_by_abs, orphaned_edge_ids[:], &reresolved_src_files) {
+				return {}, false
+			}
+		}
+		if len(affected_glob_srcs) > 0 {
+			if !_reexpand_glob_edges(db, scratch, eo, env, all_file_entries[:], added_file_ids, updated_file_ids, &affected_glob_srcs, &reresolved_src_files, alloc) {
+				return {}, false
+			}
 		}
 	}
 
@@ -1656,30 +1803,38 @@ _apply_incremental_tx_body :: proc(
 	for fid in reresolved_src_files {
 		relink_files[fid] = {}
 	}
+	for fid in deleted_closure {
+		relink_files[fid] = {}
+	}
 
-	if manifests_changed || deleted_count > 0 {
-		// Re-link all cross-file refs cleanly when manifests or deletions shifted graph topology.
+	if manifests_changed {
+		// Re-link all cross-file refs cleanly when manifests shifted resolution rules globally.
 		amb_cnt, ok := _relink_canonical_and_refs(db, scratch, relink_files, true)
 		if !ok {
 			return {}, false
 		}
 		_ = _write_meta_i64(db, "ambiguous_reexports", amb_cnt)
-	} else if len(export_changed_ids) > 0 || len(relink_files) > 0 {
+	} else {
 		if len(export_changed_ids) > 0 {
 			_expand_reverse_edge_closure(db, scratch, export_changed_ids, &relink_files)
 		}
 		prev_amb, _ := _read_meta_i64(db, "ambiguous_reexports")
-		amb_cnt, ok := _relink_canonical_and_refs(db, scratch, relink_files, false, prev_amb > 0)
-		if !ok {
-			return {}, false
+		if len(relink_files) > 0 || (deleted_count > 0 && prev_amb > 0) {
+			amb_cnt, ok := _relink_canonical_and_refs(db, scratch, relink_files, false, prev_amb > 0)
+			if !ok {
+				return {}, false
+			}
+			_ = _write_meta_i64(db, "ambiguous_reexports", amb_cnt)
 		}
-		_ = _write_meta_i64(db, "ambiguous_reexports", amb_cnt)
 	}
 
 	if manifests_changed {
 		if !_replace_manifests_table(db, env.manifests) {
 			return {}, false
 		}
+	}
+	if !_write_cached_caveats(db) {
+		return {}, false
 	}
 	if !_write_meta_i64(db, "generation", new_gen) {
 		return {}, false
@@ -2168,9 +2323,76 @@ _reresolve_db_edges :: proc(
 	return true
 }
 
+// Targeted edge re-resolution for a specific set of edge IDs (e.g. edges orphaned by file
+// deletion when no files were added) — O(len(edge_ids)) via primary key lookups!
+@(private = "file", require_results)
+_reresolve_specific_edges :: proc(
+	db: ^sqlite.DB,
+	scratch: ^arena.Arena,
+	eo: ^_Effective_Opts,
+	env: ^Workspace_Graph_Env,
+	file_id_by_abs: map[string]i64,
+	edge_ids: []i64,
+	out_changed_srcs: ^map[i64]struct{},
+) -> bool {
+	if len(edge_ids) == 0 {
+		return true
+	}
+	qstmt, _, qrc := sqlite.prepare(
+		db,
+		`SELECT e.src_file_id, f.rel_path, COALESCE(e.dst_file_id, 0), e.target_kind, e.specifier
+		FROM edges e JOIN files f ON f.id = e.src_file_id WHERE e.id = ?;`,
+	)
+	if qrc != .OK {
+		return false
+	}
+	defer _ = sqlite.finalize(&qstmt)
+
+	ustmt, _, urc := sqlite.prepare(db, "UPDATE edges SET dst_file_id = ?, target_kind = ? WHERE id = ?;")
+	if urc != .OK {
+		return false
+	}
+	defer _ = sqlite.finalize(&ustmt)
+
+	for eid in edge_ids {
+		_ = sqlite.reset(&qstmt)
+		_ = sqlite.bind_int64(&qstmt, 1, eid)
+		if sqlite.step(&qstmt) != .ROW {
+			continue
+		}
+		sfid := sqlite.column_int64(&qstmt, 0)
+		src_rel := _clone_arena_str(scratch, sqlite.column_text(&qstmt, 1))
+		old_dst := sqlite.column_int64(&qstmt, 2)
+		old_tkind := _clone_arena_str(scratch, sqlite.column_text(&qstmt, 3))
+		specifier := _clone_arena_str(scratch, sqlite.column_text(&qstmt, 4))
+		is_dyn := old_tkind == "dynamic"
+
+		src_abs, aerr := arena.alloc_concat(scratch, eo.project_root, "/", src_rel)
+		if aerr != nil {
+			continue
+		}
+		new_dst, new_tkind := _resolve_edge_target(scratch, env, src_abs, src_rel, specifier, is_dyn, file_id_by_abs)
+		new_tkind_str := target_kind_name(new_tkind)
+		if new_dst == old_dst && new_tkind_str == old_tkind {
+			continue
+		}
+		_ = sqlite.reset(&ustmt)
+		if new_dst > 0 {
+			_ = sqlite.bind_int64(&ustmt, 1, new_dst)
+		} else {
+			_ = sqlite.bind_null(&ustmt, 1)
+		}
+		_ = sqlite.bind_text(&ustmt, 2, new_tkind_str)
+		_ = sqlite.bind_int64(&ustmt, 3, eid)
+		_ = sqlite.step(&ustmt)
+		out_changed_srcs^[sfid] = {}
+	}
+	return true
+}
+
 // Red-Team B2: Re-expands `glob_import` edges (positive + negative patterns) for every
-// glob-owning file not already re-extracted in this transaction, cleanly adding newly matched
-// files and removing deleted targets without turning them into `unresolved`!
+// glob-owning file (or ONLY `only_srcs` when non-nil) not already re-extracted in this
+// transaction, cleanly adding newly matched files and removing deleted targets!
 @(private = "file", require_results)
 _reexpand_glob_edges :: proc(
 	db: ^sqlite.DB,
@@ -2180,6 +2402,7 @@ _reexpand_glob_edges :: proc(
 	all_files: []_DB_File_Path_Entry,
 	added_file_ids: map[i64]struct{},
 	updated_file_ids: map[i64]struct{},
+	only_srcs: ^map[i64]struct{},
 	out_changed_srcs: ^map[i64]struct{},
 	heap_alloc: mem.Allocator,
 ) -> bool {
@@ -2190,7 +2413,26 @@ _reexpand_glob_edges :: proc(
 		rel_path: string,
 	}
 	owners := make([dynamic]Glob_Owner, 0, 8, salloc)
-	{
+	if only_srcs != nil {
+		qstmt, _, qrc := sqlite.prepare(db, "SELECT rel_path FROM files WHERE id = ?;")
+		if qrc != .OK {
+			return false
+		}
+		for fid in only_srcs^ {
+			if (fid in added_file_ids) || (fid in updated_file_ids) {
+				continue
+			}
+			_ = sqlite.reset(&qstmt)
+			_ = sqlite.bind_int64(&qstmt, 1, fid)
+			if sqlite.step(&qstmt) == .ROW {
+				_, _ = append(&owners, Glob_Owner{
+					file_id  = fid,
+					rel_path = _clone_arena_str(scratch, sqlite.column_text(&qstmt, 0)),
+				})
+			}
+		}
+		_ = sqlite.finalize(&qstmt)
+	} else {
 		qstmt, _, qrc := sqlite.prepare(
 			db,
 			"SELECT DISTINCT e.src_file_id, f.rel_path FROM edges e JOIN files f ON f.id = e.src_file_id WHERE e.kind = 'glob_import';",
@@ -2390,7 +2632,7 @@ _expand_reverse_edge_closure :: proc(
 @(private = "package", require_results)
 _load_db_file_stats :: proc(db: ^sqlite.DB, a: ^arena.Arena) -> map[string]_DB_File_Row {
 	out := make(map[string]_DB_File_Row, 64, arena.allocator(a))
-	stmt, _, rc := sqlite.prepare(db, "SELECT id, rel_path, size_bytes, mtime_ns, ctime_ns, dev, ino, content_hash, export_hash FROM files;")
+	stmt, _, rc := sqlite.prepare(db, "SELECT id, rel_path, size_bytes, mtime_ns, ctime_ns, dev, ino, content_hash, export_hash, skipped_reason FROM files;")
 	if rc != .OK {
 		return out
 	}
@@ -2399,18 +2641,53 @@ _load_db_file_stats :: proc(db: ^sqlite.DB, a: ^arena.Arena) -> map[string]_DB_F
 	for sqlite.step(&stmt) == .ROW {
 		rel := _clone_arena_str(a, sqlite.column_text(&stmt, 1))
 		out[rel] = _DB_File_Row{
-			id           = sqlite.column_int64(&stmt, 0),
-			rel_path     = rel,
-			size_bytes   = sqlite.column_int64(&stmt, 2),
-			mtime_ns     = sqlite.column_int64(&stmt, 3),
-			ctime_ns     = sqlite.column_int64(&stmt, 4),
-			dev          = u64(sqlite.column_int64(&stmt, 5)),
-			ino          = u64(sqlite.column_int64(&stmt, 6)),
-			content_hash = u64(sqlite.column_int64(&stmt, 7)),
-			export_hash  = u64(sqlite.column_int64(&stmt, 8)),
+			id             = sqlite.column_int64(&stmt, 0),
+			rel_path       = rel,
+			skipped_reason = _clone_arena_str(a, sqlite.column_text(&stmt, 9)),
+			size_bytes     = sqlite.column_int64(&stmt, 2),
+			mtime_ns       = sqlite.column_int64(&stmt, 3),
+			ctime_ns       = sqlite.column_int64(&stmt, 4),
+			dev            = u64(sqlite.column_int64(&stmt, 5)),
+			ino            = u64(sqlite.column_int64(&stmt, 6)),
+			content_hash   = u64(sqlite.column_int64(&stmt, 7)),
+			export_hash    = u64(sqlite.column_int64(&stmt, 8)),
 		}
 	}
 	return out
+}
+
+@(private = "file", require_results)
+_entry_stat_matches_db_row :: #force_inline proc "contextless" (ent: workspace.Walk_Entry, row: _DB_File_Row) -> bool {
+	return ent.has_stat &&
+		row.mtime_ns != 0 &&
+		row.size_bytes == ent.size_bytes &&
+		row.mtime_ns == ent.mtime_ns &&
+		row.ctime_ns == ent.ctime_ns &&
+		row.dev == ent.dev &&
+		row.ino == ent.ino
+}
+
+@(private = "file", require_results)
+_verify_entry_matches_db_row :: proc(
+	ent: workspace.Walk_Entry,
+	row: _DB_File_Row,
+	max_file_size: i64,
+	alloc: mem.Allocator,
+) -> bool {
+	data, st, _, skip := _read_file_verified(ent.abs_path, max_file_size, alloc)
+	#partial switch skip {
+	case .None:
+		defer delete(data, alloc)
+		if len(row.skipped_reason) != 0 {
+			return false
+		}
+		return _xxh3_64_bytes(data) == row.content_hash
+	case .Too_Large:
+		return row.skipped_reason == "large" && st.size_bytes == row.size_bytes
+	case .Binary:
+		return row.skipped_reason == "binary" && st.size_bytes == row.size_bytes
+	}
+	return false
 }
 
 @(private = "package", require_results)
@@ -2591,16 +2868,129 @@ _query_count :: proc(db: ^sqlite.DB, sql: string) -> i64 {
 	return sqlite.column_int64(&stmt, 0)
 }
 
+// Recomputes exact caveat counters inside the active write transaction and caches them in
+// `meta` so all read queries (`find`, `outline`, `refs`, `status`, etc.) read caveats in O(1)!
+@(private = "file", require_results)
+_write_cached_caveats :: proc(db: ^sqlite.DB) -> bool {
+	parse_errors := i64(0)
+	skipped_large := i64(0)
+	skipped_binary := i64(0)
+	{
+		stmt, _, rc := sqlite.prepare(
+			db,
+			`SELECT COALESCE(SUM(parse_errors), 0),
+				COALESCE(SUM(CASE WHEN skipped_reason = 'large' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN skipped_reason = 'binary' THEN 1 ELSE 0 END), 0)
+			FROM files;`,
+		)
+		if rc != .OK {
+			return false
+		}
+		defer _ = sqlite.finalize(&stmt)
+		if sqlite.step(&stmt) == .ROW {
+			parse_errors = sqlite.column_int64(&stmt, 0)
+			skipped_large = sqlite.column_int64(&stmt, 1)
+			skipped_binary = sqlite.column_int64(&stmt, 2)
+		}
+	}
+
+	unresolved_edges := i64(0)
+	dynamic_imports := i64(0)
+	{
+		// Both `'unresolved'` and `'dynamic'` edges always have `dst_file_id IS NULL`, so this
+		// query uses `idx_edges_unresolved` instead of scanning resolved workspace edges!
+		stmt, _, rc := sqlite.prepare(
+			db,
+			`SELECT COALESCE(SUM(CASE WHEN target_kind = 'unresolved' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN target_kind = 'dynamic' THEN 1 ELSE 0 END), 0)
+			FROM edges WHERE dst_file_id IS NULL;`,
+		)
+		if rc != .OK {
+			return false
+		}
+		defer _ = sqlite.finalize(&stmt)
+		if sqlite.step(&stmt) == .ROW {
+			unresolved_edges = sqlite.column_int64(&stmt, 0)
+			dynamic_imports = sqlite.column_int64(&stmt, 1)
+		}
+	}
+
+	return _write_meta_i64(db, "caveat_parse_errors", parse_errors) &&
+		_write_meta_i64(db, "caveat_unresolved_edges", unresolved_edges) &&
+		_write_meta_i64(db, "caveat_dynamic_imports", dynamic_imports) &&
+		_write_meta_i64(db, "caveat_skipped_large", skipped_large) &&
+		_write_meta_i64(db, "caveat_skipped_binary", skipped_binary)
+}
+
 @(private = "package", require_results)
 _read_caveats :: proc(db: ^sqlite.DB, readonly_immutable: bool) -> Caveats {
 	c := Caveats{
-		parse_errors       = _query_count(db, "SELECT COALESCE(SUM(parse_errors), 0) FROM files;"),
-		unresolved_edges   = _query_count(db, "SELECT COUNT(*) FROM edges WHERE target_kind = 'unresolved';"),
-		dynamic_imports    = _query_count(db, "SELECT COUNT(*) FROM edges WHERE target_kind = 'dynamic';"),
-		skipped_large      = _query_count(db, "SELECT COUNT(*) FROM files WHERE skipped_reason = 'large';"),
-		skipped_binary     = _query_count(db, "SELECT COUNT(*) FROM files WHERE skipped_reason = 'binary';"),
 		readonly_immutable = readonly_immutable,
 	}
-	c.ambiguous_reexports, _ = _read_meta_i64(db, "ambiguous_reexports")
+	has_parse := false
+	has_unres := false
+	has_dyn := false
+	has_large := false
+	has_bin := false
+
+	{
+		stmt, _, rc := sqlite.prepare(
+			db,
+			`SELECT key, value FROM meta WHERE key IN (
+				'caveat_parse_errors',
+				'caveat_unresolved_edges',
+				'caveat_dynamic_imports',
+				'caveat_skipped_large',
+				'caveat_skipped_binary',
+				'ambiguous_reexports'
+			);`,
+		)
+		if rc == .OK {
+			defer _ = sqlite.finalize(&stmt)
+			for sqlite.step(&stmt) == .ROW {
+				k := sqlite.column_text(&stmt, 0)
+				v, ok := strconv.parse_i64(sqlite.column_text(&stmt, 1))
+				if !ok {
+					continue
+				}
+				switch k {
+				case "caveat_parse_errors":
+					c.parse_errors = v
+					has_parse = true
+				case "caveat_unresolved_edges":
+					c.unresolved_edges = v
+					has_unres = true
+				case "caveat_dynamic_imports":
+					c.dynamic_imports = v
+					has_dyn = true
+				case "caveat_skipped_large":
+					c.skipped_large = v
+					has_large = true
+				case "caveat_skipped_binary":
+					c.skipped_binary = v
+					has_bin = true
+				case "ambiguous_reexports":
+					c.ambiguous_reexports = v
+				}
+			}
+		}
+	}
+
+	// Fallback to SQL aggregates only for older DBs missing cached caveat meta keys.
+	if !has_parse {
+		c.parse_errors = _query_count(db, "SELECT COALESCE(SUM(parse_errors), 0) FROM files;")
+	}
+	if !has_unres {
+		c.unresolved_edges = _query_count(db, "SELECT COUNT(*) FROM edges WHERE target_kind = 'unresolved';")
+	}
+	if !has_dyn {
+		c.dynamic_imports = _query_count(db, "SELECT COUNT(*) FROM edges WHERE target_kind = 'dynamic';")
+	}
+	if !has_large {
+		c.skipped_large = _query_count(db, "SELECT COUNT(*) FROM files WHERE skipped_reason = 'large';")
+	}
+	if !has_bin {
+		c.skipped_binary = _query_count(db, "SELECT COUNT(*) FROM files WHERE skipped_reason = 'binary';")
+	}
 	return c
 }

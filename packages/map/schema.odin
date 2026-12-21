@@ -136,6 +136,7 @@ CREATE INDEX idx_symbols_parent ON symbols(parent_id) WHERE parent_id IS NOT NUL
 CREATE INDEX idx_edges_src_file ON edges(src_file_id);
 CREATE INDEX idx_edges_dst_file ON edges(dst_file_id) WHERE dst_file_id IS NOT NULL;
 CREATE INDEX idx_edges_unresolved ON edges(src_file_id) WHERE dst_file_id IS NULL;
+CREATE INDEX idx_edges_glob ON edges(src_file_id) WHERE kind = 'glob_import';
 
 CREATE INDEX idx_refs_src_symbol ON refs(src_symbol_id) WHERE src_symbol_id IS NOT NULL;
 CREATE INDEX idx_refs_dst_symbol ON refs(dst_symbol_id, confidence) WHERE dst_symbol_id IS NOT NULL;

@@ -659,25 +659,10 @@ _extract_css_sheet_into :: proc(
 		})
 	}
 
-	// 1. `@import` edges and top-level `.class` / `#id` selectors.
-	for item in sheet.items {
-		#partial switch it in item {
-		case ^css_ast.Import_Rule:
-			if it != nil && len(it.url) > 0 {
-				sl, sc, _, _ := _span_to_1based(sf, it.url_span if sp.is_valid(it.url_span) else it.span)
-				_, _ = append(&st.edges, Extracted_Edge{
-					kind      = .Css_Import,
-					specifier = it.url,
-					line      = sl,
-					col       = sc,
-				})
-			}
-		case ^css_ast.Style_Rule:
-			if it != nil {
-				_extract_css_rule_selectors(st, sf, it, region)
-			}
-		}
-	}
+	// 1. Walk stylesheet and all nested block at-rules (`@layer`, `@media`, `@container`,
+	//    `@supports`, `@scope`, `@starting-style`, nested rules, etc.) for `@import` edges
+	//    and AST-verified `.class` / `#id` selectors.
+	_walk_css_block_items(st, sf, sheet.items, region, 0)
 
 	// 2. Semantic analysis for `--custom-props`, `var(--x)`, `@keyframes`, `@layer`.
 	sres := css_semantic.analyze(st.scratch, sheet, sf, nil, {})
@@ -804,66 +789,174 @@ _extract_css_sheet_into :: proc(
 }
 
 @(private = "file")
+_walk_css_block_items :: proc(
+	st: ^_JS_Extract_State,
+	sf: ^source.Source_File,
+	items: []css_ast.Block_Item,
+	region: string,
+	depth: int,
+) {
+	if depth > css_ast.MAX_WALK_DEPTH {
+		return
+	}
+	for item in items {
+		#partial switch it in item {
+		case ^css_ast.Import_Rule:
+			if it != nil && len(it.url) > 0 {
+				sl, sc, _, _ := _span_to_1based(sf, it.url_span if sp.is_valid(it.url_span) else it.span)
+				_, _ = append(&st.edges, Extracted_Edge{
+					kind      = .Css_Import,
+					specifier = it.url,
+					line      = sl,
+					col       = sc,
+				})
+			}
+		case ^css_ast.Style_Rule:
+			if it != nil {
+				_extract_css_rule_selectors(st, sf, it, region)
+				if len(it.items) > 0 {
+					_walk_css_block_items(st, sf, it.items, region, depth + 1)
+				}
+			}
+		case ^css_ast.Layer_Block_Rule:
+			if it != nil && len(it.items) > 0 {
+				_walk_css_block_items(st, sf, it.items, region, depth + 1)
+			}
+		case ^css_ast.Media_Rule:
+			if it != nil && len(it.items) > 0 {
+				_walk_css_block_items(st, sf, it.items, region, depth + 1)
+			}
+		case ^css_ast.Supports_Rule:
+			if it != nil && len(it.items) > 0 {
+				_walk_css_block_items(st, sf, it.items, region, depth + 1)
+			}
+		case ^css_ast.Container_Rule:
+			if it != nil && len(it.items) > 0 {
+				_walk_css_block_items(st, sf, it.items, region, depth + 1)
+			}
+		case ^css_ast.Scope_Rule:
+			if it != nil && len(it.items) > 0 {
+				_walk_css_block_items(st, sf, it.items, region, depth + 1)
+			}
+		case ^css_ast.Starting_Style_Rule:
+			if it != nil && len(it.items) > 0 {
+				_walk_css_block_items(st, sf, it.items, region, depth + 1)
+			}
+		case ^css_ast.Document_Rule:
+			if it != nil && len(it.items) > 0 {
+				_walk_css_block_items(st, sf, it.items, region, depth + 1)
+			}
+		case ^css_ast.Tailwind_At_Rule:
+			if it != nil && len(it.items) > 0 {
+				_walk_css_block_items(st, sf, it.items, region, depth + 1)
+			}
+		case ^css_ast.Unknown_At_Rule:
+			if it != nil && len(it.items) > 0 {
+				_walk_css_block_items(st, sf, it.items, region, depth + 1)
+			}
+		case ^css_ast.Page_Rule:
+			if it != nil && len(it.items) > 0 {
+				_walk_css_block_items(st, sf, it.items, region, depth + 1)
+			}
+		case ^css_ast.Function_Rule:
+			if it != nil && len(it.items) > 0 {
+				_walk_css_block_items(st, sf, it.items, region, depth + 1)
+			}
+		}
+	}
+}
+
+@(private = "file")
 _extract_css_rule_selectors :: proc(
 	st: ^_JS_Extract_State,
 	sf: ^source.Source_File,
 	rule: ^css_ast.Style_Rule,
 	region: string,
 ) {
-	if rule == nil {
+	if rule == nil || len(rule.selectors) == 0 {
 		return
 	}
-	raw, ok := source.slice(sf, rule.span)
-	if !ok || len(raw) == 0 {
-		return
-	}
-	cut := len(raw)
-	for i in 0 ..< len(raw) {
-		if raw[i] == '{' {
-			cut = i
-			break
-		}
-	}
-	prelude := strings.trim_space(raw[:cut])
-	if len(prelude) == 0 {
-		return
-	}
-	// Extract top-level `.class` and `#id` selector tokens.
 	sl, sc, el, ec := _span_to_1based(sf, rule.span)
-	i := 0
-	for i < len(prelude) {
-		ch := prelude[i]
-		if ch == '.' || ch == '#' {
-			start := i
-			i += 1
-			for i < len(prelude) {
-				c := prelude[i]
-				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
-					i += 1
-				} else {
-					break
+	seen := make(map[string]struct{}, 4, arena.allocator(st.scratch))
+	_extract_css_complex_selectors(st, rule.selectors, rule.span, sl, sc, el, ec, region, &seen, 0)
+}
+
+@(private = "file")
+_extract_css_complex_selectors :: proc(
+	st: ^_JS_Extract_State,
+	selectors: []css_ast.Complex_Selector,
+	rule_span: sp.Span,
+	sl, sc, el, ec: u32,
+	region: string,
+	seen: ^map[string]struct{},
+	depth: int,
+) {
+	if depth > 64 {
+		return
+	}
+	for &complex in selectors {
+		for &comp in complex.compounds {
+			for sub in comp.sub_selectors {
+				#partial switch s in sub {
+				case ^css_ast.Class_Selector:
+					if s != nil && len(s.name) > 0 {
+						if sel, err := arena.alloc_concat(st.scratch, ".", s.name); err == nil {
+							if sel not_in seen^ {
+								seen^[sel] = {}
+								_ = _emit_symbol(st, region, "selector", "", sel, sel, Extracted_Symbol{
+									name       = sel,
+									qualname   = sel,
+									kind       = .Selector,
+									visibility = .Internal,
+									ns         = .Value,
+									parent_idx = INDEX_NONE,
+									start_line = sl,
+									start_col  = sc,
+									end_line   = el,
+									end_col    = ec,
+									byte_start = rule_span.start,
+									byte_end   = rule_span.end,
+								})
+							}
+						}
+					}
+				case ^css_ast.Id_Selector:
+					if s != nil && len(s.name) > 0 {
+						if sel, err := arena.alloc_concat(st.scratch, "#", s.name); err == nil {
+							if sel not_in seen^ {
+								seen^[sel] = {}
+								_ = _emit_symbol(st, region, "selector", "", sel, sel, Extracted_Symbol{
+									name       = sel,
+									qualname   = sel,
+									kind       = .Selector,
+									visibility = .Internal,
+									ns         = .Value,
+									parent_idx = INDEX_NONE,
+									start_line = sl,
+									start_col  = sc,
+									end_line   = el,
+									end_col    = ec,
+									byte_start = rule_span.start,
+									byte_end   = rule_span.end,
+								})
+							}
+						}
+					}
+				case ^css_ast.Pseudo_Class_Selector:
+					if s != nil {
+						if s.arg.form == .Selector_List {
+							_extract_css_complex_selectors(st, s.arg.data.selectors, rule_span, sl, sc, el, ec, region, seen, depth + 1)
+						} else if s.arg.form == .Nth && s.arg.data.nth != nil {
+							_extract_css_complex_selectors(st, s.arg.data.nth.of_selectors, rule_span, sl, sc, el, ec, region, seen, depth + 1)
+						}
+					}
+				case ^css_ast.Pseudo_Element_Selector:
+					if s != nil && s.arg.form == .Selector_List {
+						_extract_css_complex_selectors(st, s.arg.data.selectors, rule_span, sl, sc, el, ec, region, seen, depth + 1)
+					}
 				}
 			}
-			if i > start + 1 {
-				sel := prelude[start:i]
-				_ = _emit_symbol(st, region, "selector", "", sel, sel, Extracted_Symbol{
-					name       = sel,
-					qualname   = sel,
-					kind       = .Selector,
-					visibility = .Internal,
-					ns         = .Value,
-					parent_idx = INDEX_NONE,
-					start_line = sl,
-					start_col  = sc,
-					end_line   = el,
-					end_col    = ec,
-					byte_start = rule.span.start,
-					byte_end   = rule.span.end,
-				})
-			}
-			continue
 		}
-		i += 1
 	}
 }
 

@@ -53,7 +53,7 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 | `mimir map callers <target>` | `--direction in\|out` (def `in`), `--depth <N>` (`1..10`, def `2`), `--include-heuristic`, `--limit <N>` (`1..10000`, def `100`) | Cycle-safe BFS call/reference graph (`in` = callers of `<target>`, `out` = callees of `<target>`). Exact-only by default. |
 | `mimir map impact <file\|symbol>` | `--depth <N>` (`1..32`, def `10`), `--runtime-only`, `--limit <N>` (`1..10000`, def `200`) | Reverse dependency BFS listing direct dependents, transitive dependents, affected entry points, and affected tests. `--runtime-only` excludes `import type` (`is_type_only = 1`) edges. |
 | `mimir map sql "<SELECT ...>"` | `--format compact\|tsv\|json` (def `compact`), `--limit <N>` (`1..10000`, def `200`), `--timeout-ms <N>` (`1..60000`, def `3000`) | Execute a single read-only SQL/FTS5 query in a hardened SQLite sandbox (`--json` is equivalent to `--format json`). |
-| `mimir map status` | shared flags | Non-mutating health/staleness report: state (`missing`/`clean`/`stale`), generation, counts, `delta=+added/~mod/-del`, DB size, caveats. |
+| `mimir map status` | shared flags | Non-mutating health/staleness report: text shows `state` (`missing`/`clean`/`stale`), generation, counts, `delta=+added/~mod/-del`, DB size, caveats; `--json` emits `exists`, `schema_ok`, `stale`, `config_changed`, `manifests_changed`, `generation`, `files`, `symbols`, `edges`, `refs`, `added`, `modified`, `deleted`, `db_size_bytes` (plus `caveats`). |
 | `mimir map rebuild` | shared flags (except `--no-sync`) | Atomic full cold rebuild of `<cache_dir>/index.v1.sqlite` (replaces DB atomically under exclusive lock). |
 
 ### Exit Codes
@@ -110,7 +110,7 @@ Every `overview`, `refs`, `callers`, `impact`, `status`, and `rebuild` output re
 `mimir map sql` opens a dedicated read-only connection hardened with:
 - `PRAGMA query_only = ON`, `PRAGMA temp_store = MEMORY`, `DEFENSIVE = ON`, `TRUSTED_SCHEMA = OFF`, `ENABLE_TRIGGER = OFF`, `ENABLE_VIEW = OFF`.
 - Strict authorizer: allows only a single `SELECT` / `WITH RECURSIVE` / FTS5 `MATCH` query. Rejects `INSERT`, `UPDATE`, `DELETE`, DDL, `ATTACH`, `DETACH`, `PRAGMA`, transactions, `load_extension`, and trailing statements (`; ...`) with exit `1`.
-- Hard caps: `LENGTH = 1 MiB` (blocks `zeroblob`/`printf` memory bombs), `SQL_LENGTH = 64 KiB`, `COLUMN = 64`, `EXPR_DEPTH = 100`, `COMPOUND_SELECT = 16`, `VDBE_OP = 25000`, `LIKE_PATTERN_LENGTH = 256`, `ATTACHED = 0`, progress-handler deadline (`--timeout-ms`, default `3000 ms`), and row cap (`--limit`, default `200`).
+- Hard caps: `LENGTH = 1 MiB` (blocks `zeroblob`/`printf` memory bombs), `SQL_LENGTH = 64 KiB`, `COLUMN = 64`, `EXPR_DEPTH = 100`, `COMPOUND_SELECT = 16`, `VDBE_OP = 25000`, `LIKE_PATTERN_LENGTH = 50`, `ATTACHED = 0`, progress-handler deadline (`--timeout-ms`, default `3000 ms`), and row cap (`--limit`, default `200`).
 
 ### Ready-to-Use SQL Recipes
 ```bash

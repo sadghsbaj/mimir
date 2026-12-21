@@ -459,21 +459,9 @@ _cmd_map :: proc(
 			format     = sql_fmt,
 		}, allocator)
 	case .Status:
-		if parsed.no_sync {
-			st, st_err := mimir_map.status_workspace(map_opts, allocator)
-			if st_err != .None {
-				map_err = st_err
-			} else if !st.exists {
-				map_err = .Index_Missing
-			} else if !st.schema_ok {
-				map_err = .Schema_Invalid
-			}
-		}
-		if map_err == .None {
-			map_err = mimir_map.run_status(buf_w, map_opts, mimir_map.Status_Options{
-				format = out_fmt,
-			}, allocator)
-		}
+		map_err = mimir_map.run_status(buf_w, map_opts, mimir_map.Status_Options{
+			format = out_fmt,
+		}, allocator)
 	case .Rebuild:
 		map_err = mimir_map.run_rebuild(buf_w, map_opts, mimir_map.Rebuild_Options{
 			format = out_fmt,

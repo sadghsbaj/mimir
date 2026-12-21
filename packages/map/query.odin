@@ -1994,6 +1994,14 @@ run_status :: proc(
 	if err != .None {
 		return err
 	}
+	if opts.no_sync {
+		if !st.exists {
+			return .Index_Missing
+		}
+		if !st.schema_ok {
+			return .Schema_Invalid
+		}
+	}
 
 	if sopts.format == .Json {
 		_ = fmt.wprintf(

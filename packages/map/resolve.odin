@@ -356,7 +356,7 @@ _discover_workspace_env :: proc(
 					}
 				}
 			}
-		} else if _str_has_prefix(base, "tsconfig") && _str_has_suffix(base, ".json") {
+		} else if (_str_has_prefix(base, "tsconfig") || _str_has_prefix(base, "jsconfig")) && _str_has_suffix(base, ".json") {
 			_record_manifest_if_exists(out_arena, &manifests_dyn, &seen_manifests, root_dir, ent.rel_path, "tsconfig", heap_alloc)
 		}
 	}
@@ -473,8 +473,9 @@ _load_pkg_info :: proc(
 		_parse_pkg_json_for_map(out_arena, scratch, pj_path, &pkg)
 	}
 
-	tc_path, tc_err := arena.alloc_concat(scratch, dir, "/tsconfig.json")
-	if tc_err == nil && os.exists(tc_path) {
+	// Walk upward from `dir` to `root_dir` for the nearest `tsconfig.json` / `jsconfig.json`
+	// without stopping at intermediate `package.json` boundaries (matches TypeScript/Vite/esbuild).
+	if tc_path, found := _find_nearest_tsconfig_upward(scratch, dir, root_dir); found {
 		_load_tsconfig_chain_for_map(out_arena, scratch, root_dir, tc_path, &pkg, manifests, seen_manifests, heap_alloc)
 	}
 
@@ -482,6 +483,49 @@ _load_pkg_info :: proc(
 		pkg.tsconfig_base_dir = pkg.dir
 	}
 	return pkg
+}
+
+@(private = "file", require_results)
+_find_nearest_tsconfig_upward :: proc(scratch: ^arena.Arena, start_dir: string, root_dir: string) -> (string, bool) {
+	cur := _trim_trailing_slash(start_dir)
+	if len(cur) == 0 && len(start_dir) > 0 && start_dir[0] == '/' {
+		cur = "/"
+	}
+	norm_root := _trim_trailing_slash(root_dir)
+	if len(norm_root) == 0 && len(root_dir) > 0 && root_dir[0] == '/' {
+		norm_root = "/"
+	}
+	for _ in 0 ..< 64 {
+		if len(cur) == 0 {
+			break
+		}
+		for name in ([?]string{"tsconfig.json", "jsconfig.json"}) {
+			cand := resolver.join_path(scratch, cur, name)
+			if os.exists(cand) && !os.is_directory(cand) {
+				return cand, true
+			}
+		}
+		if cur == norm_root {
+			break
+		}
+		parent := _trim_trailing_slash(resolver.dirname(cur))
+		if len(parent) == 0 && len(cur) > 1 && cur[0] == '/' {
+			parent = "/"
+		}
+		if len(parent) == 0 || parent == cur {
+			break
+		}
+		if len(norm_root) > 0 && norm_root != "/" {
+			if len(parent) < len(norm_root) {
+				break
+			}
+			if parent != norm_root && !(_str_has_prefix(parent, norm_root) && parent[len(norm_root)] == '/') {
+				break
+			}
+		}
+		cur = parent
+	}
+	return "", false
 }
 
 @(private = "file")

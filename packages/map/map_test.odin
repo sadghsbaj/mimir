@@ -1915,6 +1915,397 @@ export function compute(x: number): number {
 	}
 }
 
+// =============================================================================
+// Test 19: Monorepo Root `tsconfig.json` `paths` Discovery Past Subpackage `package.json`
+// =============================================================================
+
+@(test)
+test_monorepo_root_tsconfig_past_subpackage_package_json :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-mono-ts-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "package.json", `{
+  "name": "mono-root",
+  "private": true,
+  "workspaces": ["packages/*"]
+}`)
+	_write_project_file(t, root, "tsconfig.json", `{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@core/*": ["packages/core/src/*"]
+    }
+  }
+}`)
+	_write_project_file(t, root, "packages/core/package.json", `{"name": "@acme/core"}`)
+	_write_project_file(t, root, "packages/core/src/math.ts", `export function addNums(a: number, b: number): number { return a + b; }`)
+	// Subpackage has its own `package.json` WITHOUT a local `tsconfig.json`!
+	_write_project_file(t, root, "packages/web/package.json", `{"name": "@acme/web"}`)
+	_write_project_file(t, root, "packages/web/src/app.ts", `
+import { addNums } from "@core/math";
+export const sum = addNums(2, 3);
+`)
+
+	opts := Map_Options{project_root = root}
+	res1, err1 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err1, Map_Error.None)
+	testing.expect_value(t, res1.caveats.unresolved_edges, i64(0))
+
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+
+		ws_edge, _ := _query_single_i64(t, &db, `
+			SELECT COUNT(*) FROM edges e
+			JOIN files sf ON sf.id = e.src_file_id
+			JOIN files df ON df.id = e.dst_file_id
+			WHERE sf.rel_path = 'packages/web/src/app.ts'
+			  AND df.rel_path = 'packages/core/src/math.ts'
+			  AND e.specifier = '@core/math'
+			  AND e.target_kind = 'workspace_file';
+		`)
+		testing.expect_value(t, ws_edge, i64(1))
+
+		exact_ref, _ := _query_single_i64(t, &db, `
+			SELECT COUNT(*) FROM refs r
+			JOIN files sf ON sf.id = r.src_file_id
+			JOIN symbols ds ON ds.id = r.dst_symbol_id
+			WHERE sf.rel_path = 'packages/web/src/app.ts'
+			  AND ds.name = 'addNums'
+			  AND r.confidence = 'exact';
+		`)
+		testing.expect_value(t, exact_ref, i64(1))
+
+		// Root `tsconfig.json` MUST be recorded once in `manifests` with no duplicates.
+		tc_manifests, _ := _query_single_i64(t, &db, `SELECT COUNT(*) FROM manifests WHERE rel_path = 'tsconfig.json';`)
+		testing.expect_value(t, tc_manifests, i64(1))
+	}
+
+	// Also verify `paths` WITHOUT `baseUrl` (TS 4.1+ relative-to-tsconfig paths rebasing)!
+	_write_project_file(t, root, "tsconfig.json", `{
+  "compilerOptions": {
+    "paths": {
+      "@core/*": ["./packages/core/src/*"]
+    }
+  }
+}`, 2)
+	res2, err2 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err2, Map_Error.None)
+	testing.expect_value(t, res2.caveats.unresolved_edges, i64(0))
+
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		ws_edge, _ := _query_single_i64(t, &db, `
+			SELECT COUNT(*) FROM edges e
+			JOIN files sf ON sf.id = e.src_file_id
+			JOIN files df ON df.id = e.dst_file_id
+			WHERE sf.rel_path = 'packages/web/src/app.ts'
+			  AND df.rel_path = 'packages/core/src/math.ts'
+			  AND e.target_kind = 'workspace_file';
+		`)
+		testing.expect_value(t, ws_edge, i64(1))
+	}
+}
+
+// =============================================================================
+// Test 20: CSS Nested At-Rules (`@layer`, `@media`, `@container`, `@supports`, `@scope`)
+//          & Quoted Attribute Selector No-Leak (`a[href="https://example.com"]`)
+// =============================================================================
+
+@(test)
+test_css_nested_at_rules_and_attr_selector_no_leak :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-css-ast-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/styles.css", `
+@layer base {
+	:root {
+		--brand: #112233;
+	}
+	.layered-hero {
+		color: var(--brand);
+	}
+}
+@media (min-width: 600px) {
+	.resp {
+		display: flex;
+	}
+}
+@container (min-width: 400px) {
+	.card-box {
+		padding: 1rem;
+	}
+}
+@supports (display: grid) {
+	.grid-wrap {
+		display: grid;
+	}
+}
+@scope (.scope-root) {
+	.scoped-item {
+		opacity: 1;
+	}
+}
+a[href="https://example.com"] {
+	text-decoration: underline;
+}
+a.ext-link[href='https://foo.bar#frag'] {
+	font-weight: bold;
+}
+`)
+
+	opts := Map_Options{project_root = root}
+	res, err := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err, Map_Error.None)
+	testing.expect_value(t, res.caveats.parse_errors, i64(0))
+
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+
+		stmt, _, rc := sqlite.prepare(&db, "SELECT COUNT(*) FROM symbols WHERE kind = 'selector' AND name = ?;")
+		testing.expect_value(t, rc, sqlite.Result_Code.OK)
+		defer _ = sqlite.finalize(&stmt)
+
+		for want in ([?]string{".layered-hero", ".resp", ".card-box", ".grid-wrap", ".scoped-item", ".ext-link"}) {
+			_ = sqlite.reset(&stmt)
+			_ = sqlite.bind_text(&stmt, 1, want)
+			testing.expect_value(t, sqlite.step(&stmt), sqlite.Result_Code.ROW)
+			testing.expectf(t, sqlite.column_int64(&stmt, 0) == 1, "expected CSS selector %s to be extracted", want)
+		}
+
+		for bogus in ([?]string{".com", ".bar", "#frag"}) {
+			_ = sqlite.reset(&stmt)
+			_ = sqlite.bind_text(&stmt, 1, bogus)
+			testing.expect_value(t, sqlite.step(&stmt), sqlite.Result_Code.ROW)
+			testing.expectf(t, sqlite.column_int64(&stmt, 0) == 0, "bogus selector %s leaked from attribute string!", bogus)
+		}
+
+		brand_var, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM symbols WHERE kind = 'cssvar' AND name = '--brand';")
+		testing.expect_value(t, brand_var, i64(1))
+	}
+
+	b: strings.Builder
+	strings.builder_init(&b, context.allocator)
+	defer strings.builder_destroy(&b)
+	oerr := run_outline(strings.to_writer(&b), opts, Outline_Options{
+		target = "src/styles.css",
+		format = .Compact,
+	}, context.allocator)
+	testing.expect_value(t, oerr, Map_Error.None)
+	out := strings.to_string(b)
+	testing.expect(t, strings.contains(out, ".layered-hero"))
+	testing.expect(t, strings.contains(out, ".resp"))
+	testing.expect(t, !strings.contains(out, ".com"))
+}
+
+// =============================================================================
+// Test 21: Zero Spurious `stale: true` & Zero `meta.generation` Churn in 2s Racy Window / Touch
+// =============================================================================
+
+@(test)
+test_racy_stat_window_and_noop_touch_no_churn :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-racy-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	// Write files with `backdate_secs = 0` so mtimes are RIGHT NOW (inside the 2s racy window!).
+	_write_project_file(t, root, "src/fresh.ts", `export function freshFn(): number { const x = 1; return x; }`, 0)
+	_write_project_file(t, root, "src/other.ts", `import { freshFn } from "./fresh"; export const v = freshFn();`, 0)
+
+	opts := Map_Options{project_root = root}
+	res1, err1 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err1, Map_Error.None)
+	testing.expect_value(t, res1.generation, i64(1))
+
+	// 1. Immediately (<100ms, inside 2s racy window): `status_workspace` MUST report clean!
+	st1, serr1 := status_workspace(opts, context.allocator)
+	testing.expect_value(t, serr1, Map_Error.None)
+	testing.expect(t, st1.exists)
+	testing.expect(t, st1.schema_ok)
+	testing.expect(t, !st1.stale, "freshly synced files in 2s racy window must NOT report stale=true")
+	testing.expect_value(t, st1.modified_count, i64(0))
+	testing.expect_value(t, st1.added_count, i64(0))
+	testing.expect_value(t, st1.deleted_count, i64(0))
+
+	// 2. Immediately running `find`, `outline --locals`, and `sync_workspace` MUST NOT bump generation!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_find(strings.to_writer(&b), opts, Find_Options{query = "freshFn"}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b), "freshFn"))
+	}
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_outline(strings.to_writer(&b), opts, Outline_Options{target = "src/fresh.ts", include_locals = true}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b), "freshFn"))
+	}
+	res2, err2 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err2, Map_Error.None)
+	testing.expect(t, res2.fast_path, "racy-window unchanged sync must take zero-write fast path")
+	testing.expect_value(t, res2.generation, i64(1))
+
+	// 3. No-op `touch` (bump mtime WITHOUT changing content): status stays clean AND sync does NOT bump generation!
+	fresh_abs, ok_j := _join_path_alloc(root, "src/fresh.ts", context.allocator)
+	testing.expect(t, ok_j)
+	defer delete(fresh_abs, context.allocator)
+	touched := time.Time{_nsec = time.now()._nsec - 5_000_000_000}
+	testing.expect_value(t, os.change_times(fresh_abs, touched, touched), nil)
+
+	st2, serr2 := status_workspace(opts, context.allocator)
+	testing.expect_value(t, serr2, Map_Error.None)
+	testing.expect(t, !st2.stale, "no-op touch with identical content must NOT report stale=true")
+	testing.expect_value(t, st2.modified_count, i64(0))
+
+	res3, err3 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err3, Map_Error.None)
+	testing.expect_value(t, res3.generation, i64(1))
+
+	// 4. Genuine content edit (same byte length, still inside 2s racy window) MUST be detected!
+	_write_project_file(t, root, "src/fresh.ts", `export function freshFn(): number { const x = 2; return x; }`, 0)
+	st3, serr3 := status_workspace(opts, context.allocator)
+	testing.expect_value(t, serr3, Map_Error.None)
+	testing.expect(t, st3.stale, "real content change inside racy window MUST report stale=true")
+	testing.expect_value(t, st3.modified_count, i64(1))
+
+	res4, err4 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err4, Map_Error.None)
+	testing.expect_value(t, res4.generation, i64(2))
+	testing.expect_value(t, res4.updated_files, i64(1))
+}
+
+// =============================================================================
+// Test 22: O(1) Cached Caveats in `meta` & Targeted 1-File Delete Exactness
+// =============================================================================
+
+@(test)
+test_cached_caveats_accuracy_and_targeted_delete :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-caveats-del-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/lib.ts", `export function helper(): number { return 1; }`)
+	_write_project_file(t, root, "src/importer.ts", `import { helper } from "./lib"; export const r = helper();`)
+	_write_project_file(t, root, "src/leaf.ts", `export const leafVal = 42;`)
+	_write_project_file(t, root, "src/glob_owner.ts", `export const mods = import.meta.glob("./plugins/*.ts");`)
+	_write_project_file(t, root, "src/plugins/p1.ts", `export const p1 = true;`)
+
+	opts := Map_Options{project_root = root}
+	res1, err1 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err1, Map_Error.None)
+	testing.expect_value(t, res1.caveats.parse_errors, i64(0))
+	testing.expect_value(t, res1.caveats.unresolved_edges, i64(0))
+	testing.expect_value(t, res1.caveats.dynamic_imports, i64(0))
+
+	// Verify cached caveat meta keys exist right after cold build.
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		for k in ([?]string{"caveat_parse_errors", "caveat_unresolved_edges", "caveat_dynamic_imports", "caveat_skipped_large", "caveat_skipped_binary"}) {
+			v, ok := _read_meta_i64(&db, k)
+			testing.expectf(t, ok && v == 0, "expected meta key %s == 0", k)
+		}
+	}
+
+	// 1. Add syntax error + unresolved import + dynamic import in one new file.
+	_write_project_file(t, root, "src/broken.ts", `
+import { missing } from "./does-not-exist";
+export async function loadDyn(p: string) { return import(p); }
+export const bad = (;
+`, 5)
+	res2, err2 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err2, Map_Error.None)
+	testing.expect(t, res2.caveats.parse_errors > 0, "parse_errors caveat must increment")
+	testing.expect_value(t, res2.caveats.unresolved_edges, i64(1))
+	testing.expect_value(t, res2.caveats.dynamic_imports, i64(1))
+
+	// Verify `--no-sync` query reads exact cached caveats from `meta`.
+	{
+		no_sync_opts := opts
+		no_sync_opts.no_sync = true
+		sess, serr := _open_synced_session(no_sync_opts, false, context.allocator)
+		testing.expect_value(t, serr, Map_Error.None)
+		defer _session_close(&sess)
+		testing.expect(t, sess.sync_res.caveats.parse_errors > 0)
+		testing.expect_value(t, sess.sync_res.caveats.unresolved_edges, i64(1))
+		testing.expect_value(t, sess.sync_res.caveats.dynamic_imports, i64(1))
+	}
+
+	// 2. Fix syntax error, remove dynamic import, and point import to `./lib`.
+	_write_project_file(t, root, "src/broken.ts", `
+import { helper } from "./lib";
+export const fixed = helper();
+`, 4)
+	res3, err3 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err3, Map_Error.None)
+	testing.expect_value(t, res3.caveats.parse_errors, i64(0))
+	testing.expect_value(t, res3.caveats.unresolved_edges, i64(0))
+	testing.expect_value(t, res3.caveats.dynamic_imports, i64(0))
+
+	// 3. 1-file LEAF delete (`src/leaf.ts` has zero importers): fast targeted delete keeps everything exact!
+	_remove_project_file(t, root, "src/leaf.ts")
+	res4, err4 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err4, Map_Error.None)
+	testing.expect_value(t, res4.deleted_files, i64(1))
+	testing.expect_value(t, res4.caveats.unresolved_edges, i64(0))
+
+	// 4. 1-file IMPORTED-FILE delete (`src/lib.ts` imported by both `src/importer.ts` and `src/broken.ts`):
+	//    Both importers' edges MUST transition to `unresolved` AND `caveat_unresolved_edges` MUST become 2!
+	_remove_project_file(t, root, "src/lib.ts")
+	res5, err5 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err5, Map_Error.None)
+	testing.expect_value(t, res5.deleted_files, i64(1))
+	testing.expect_value(t, res5.caveats.unresolved_edges, i64(2))
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		meta_unres, ok_u := _read_meta_i64(&db, "caveat_unresolved_edges")
+		testing.expect(t, ok_u)
+		testing.expect_value(t, meta_unres, i64(2))
+		sql_unres, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM edges WHERE target_kind = 'unresolved';")
+		testing.expect_value(t, sql_unres, i64(2))
+	}
+
+	// 5. 1-file GLOB-TARGET delete (`src/plugins/p1.ts`): `glob_owner.ts` re-expands cleanly without unresolved!
+	_remove_project_file(t, root, "src/plugins/p1.ts")
+	res6, err6 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err6, Map_Error.None)
+	testing.expect_value(t, res6.deleted_files, i64(1))
+	testing.expect_value(t, res6.caveats.unresolved_edges, i64(2))
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		glob_virt, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM edges WHERE kind = 'glob_import' AND target_kind = 'virtual' AND dst_file_id IS NULL;")
+		testing.expect_value(t, glob_virt, i64(1))
+	}
+
+	// 6. Legacy DB fallback: deleting cached `caveat_unresolved_edges` from `meta` falls back cleanly!
+	{
+		db_p, _ := _join_path_alloc(root, ".mimir/cache/index.v1.sqlite", context.allocator)
+		defer delete(db_p, context.allocator)
+		rw_db, rwc := sqlite.open(db_p, sqlite.Open_Flags{.Read_Write, .No_Follow, .Ex_Res_Code}, context.allocator)
+		testing.expect_value(t, rwc, sqlite.Result_Code.OK)
+		testing.expect_value(t, sqlite.exec(&rw_db, "DELETE FROM meta WHERE key = 'caveat_unresolved_edges';", context.allocator), sqlite.Result_Code.OK)
+		cav := _read_caveats(&rw_db, false)
+		testing.expect_value(t, cav.unresolved_edges, i64(2))
+		_ = sqlite.close(&rw_db)
+	}
+}
+
 // Keep `io` referenced cleanly.
 @(private = "file")
 _unused_io_check :: proc(w: io.Writer) {

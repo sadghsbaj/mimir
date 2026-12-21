@@ -4009,3 +4009,48 @@ export function brandNewAfterNoSync(): number {
 		testing.expect_value(t, c_ext_esc.code, Exit_Code.Usage_Or_Config)
 	}
 }
+
+@(test)
+test_cli_map_fresh_status_and_no_sync :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	proj, tmp_err := os.make_directory_temp("", "mimir-cli-map-fresh-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(proj)
+		delete(proj, alloc)
+	}
+
+	_write_file(t, proj, {"mimir.toml"}, "[workspace]\ninclude = [\"src/**/*\"]\nignore = [\".git/**\", \"node_modules/**\"]\nrespect_gitignore = true\nthreads = 1\n", alloc)
+	_write_file(t, proj, {"src", "fresh.ts"}, "export function greetUser(name: string): string { return name; }\n", alloc)
+
+	// 1. Cold build via `mimir map` with brand-new fresh mtimes (inside 2s racy window!).
+	c_map := _run_capture({"map"}, proj, alloc)
+	defer _capture_destroy(&c_map)
+	testing.expectf(t, c_map.code == .Ok, "mimir map failed: stderr=%s", c_map.stderr)
+
+	// 2. Immediately run `mimir map status --json` -> MUST report `stale: false`, `modified: 0`, `generation: 1`!
+	c_st := _run_capture({"map", "status", "--json"}, proj, alloc)
+	defer _capture_destroy(&c_st)
+	testing.expect_value(t, c_st.code, Exit_Code.Ok)
+	testing.expect(t, strings.contains(c_st.stdout, `"stale":false`), "immediate status after mimir map must report stale:false")
+	testing.expect(t, strings.contains(c_st.stdout, `"modified":0`), "immediate status after mimir map must report modified:0")
+	testing.expect(t, strings.contains(c_st.stdout, `"generation":1`))
+
+	// 3. Immediately run `mimir map status --no-sync --json` -> single-pass clean check!
+	c_st_ns := _run_capture({"map", "status", "--no-sync", "--json"}, proj, alloc)
+	defer _capture_destroy(&c_st_ns)
+	testing.expect_value(t, c_st_ns.code, Exit_Code.Ok)
+	testing.expect(t, strings.contains(c_st_ns.stdout, `"stale":false`))
+	testing.expect(t, strings.contains(c_st_ns.stdout, `"generation":1`))
+
+	// 4. Immediately run `mimir map find greetUser` -> MUST NOT bump generation!
+	c_find := _run_capture({"map", "find", "greetUser"}, proj, alloc)
+	defer _capture_destroy(&c_find)
+	testing.expect_value(t, c_find.code, Exit_Code.Ok)
+	testing.expect(t, strings.contains(c_find.stdout, "greetUser"))
+
+	c_st2 := _run_capture({"map", "status", "--json"}, proj, alloc)
+	defer _capture_destroy(&c_st2)
+	testing.expect_value(t, c_st2.code, Exit_Code.Ok)
+	testing.expect(t, strings.contains(c_st2.stdout, `"generation":1`), "find in racy window must not churn generation")
+}
