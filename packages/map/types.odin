@@ -85,6 +85,7 @@ Symbol_Kind :: enum u8 {
 	Key,
 	Section,
 	Reexport,
+	Export_Alias,
 }
 
 Visibility :: enum u8 {
@@ -185,9 +186,10 @@ SYMBOL_KIND_NAMES := [Symbol_Kind]string{
 	.Selector    = "selector",
 	.Heading     = "heading",
 	.Element_Id  = "element_id",
-	.Key         = "key",
-	.Section     = "section",
-	.Reexport    = "reexport",
+	.Key          = "key",
+	.Section      = "section",
+	.Reexport     = "reexport",
+	.Export_Alias = "export_alias",
 }
 
 @(rodata)
@@ -450,6 +452,7 @@ Extracted_Symbol :: struct {
 	reexport_target_name: string,
 	parent_idx:           u32,
 	reexport_edge_idx:    u32,
+	local_canonical_idx:  u32,
 	start_line:           u32,
 	start_col:            u32,
 	end_line:             u32,
@@ -460,6 +463,7 @@ Extracted_Symbol :: struct {
 	visibility:           Visibility,
 	ns:                   Target_Namespace,
 	has_export:           bool,
+	has_local_canonical:  bool,
 	is_async:             bool,
 	is_default:           bool,
 }

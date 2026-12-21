@@ -68,7 +68,7 @@ run_overview :: proc(
 	// Directories summary.
 	{
 		sql := `SELECT dir_path, COUNT(*) AS cnt, COALESCE(SUM(line_count), 0) AS lines
-			FROM files WHERE (? = '' OR rel_path = ? OR rel_path LIKE ?)
+			FROM files WHERE (? = '' OR rel_path = ? OR rel_path LIKE ? ESCAPE '\')
 			GROUP BY dir_path ORDER BY cnt DESC, dir_path ASC LIMIT ?;`
 		stmt, _, rc := sqlite.prepare(db, sql)
 		if rc == .OK {
@@ -100,7 +100,7 @@ run_overview :: proc(
 	// Entry points.
 	{
 		sql := `SELECT rel_path, language, is_test FROM files
-			WHERE is_entry = 1 AND (? = '' OR rel_path = ? OR rel_path LIKE ?)
+			WHERE is_entry = 1 AND (? = '' OR rel_path = ? OR rel_path LIKE ? ESCAPE '\')
 			ORDER BY is_test ASC, rel_path ASC LIMIT ?;`
 		stmt, _, rc := sqlite.prepare(db, sql)
 		if rc == .OK {
@@ -132,13 +132,25 @@ run_overview :: proc(
 		}
 	}
 
-	// Architectural hubs (in-degree / out-degree).
+	// Architectural hubs (in-degree / out-degree via GROUP BY aggregates, M15).
 	{
-		sql := `SELECT f.rel_path,
-				(SELECT COUNT(DISTINCT e1.src_file_id) FROM edges e1 WHERE e1.dst_file_id = f.id) AS in_deg,
-				(SELECT COUNT(DISTINCT e2.dst_file_id) FROM edges e2 WHERE e2.src_file_id = f.id AND e2.dst_file_id IS NOT NULL) AS out_deg
+		sql := `WITH
+				in_deg_t AS (
+					SELECT dst_file_id AS fid, COUNT(DISTINCT src_file_id) AS cnt
+					FROM edges WHERE dst_file_id IS NOT NULL
+					GROUP BY dst_file_id
+				),
+				out_deg_t AS (
+					SELECT src_file_id AS fid, COUNT(DISTINCT dst_file_id) AS cnt
+					FROM edges WHERE dst_file_id IS NOT NULL
+					GROUP BY src_file_id
+				)
+			SELECT f.rel_path, COALESCE(i.cnt, 0) AS in_deg, COALESCE(o.cnt, 0) AS out_deg
 			FROM files f
-			WHERE (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+			LEFT JOIN in_deg_t i ON i.fid = f.id
+			LEFT JOIN out_deg_t o ON o.fid = f.id
+			WHERE (i.cnt IS NOT NULL OR o.cnt IS NOT NULL)
+			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 			ORDER BY in_deg DESC, out_deg DESC, f.rel_path ASC LIMIT ?;`
 		stmt, _, rc := sqlite.prepare(db, sql)
 		if rc == .OK {
@@ -170,13 +182,20 @@ run_overview :: proc(
 		}
 	}
 
-	// Top exported symbols (ranked by incoming exact ref count).
+	// Top exported symbols (ranked by incoming exact ref count via GROUP BY aggregate, M15).
 	{
-		sql := `SELECT f.rel_path, s.qualname, s.kind, s.start_line,
-				(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact') AS ref_cnt
-			FROM symbols s JOIN files f ON f.id = s.file_id
-			WHERE s.export_name IS NOT NULL AND s.kind != 'reexport'
-			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+		sql := `WITH ref_counts AS (
+				SELECT dst_symbol_id AS sid, COUNT(*) AS cnt
+				FROM refs
+				WHERE dst_symbol_id IS NOT NULL AND confidence = 'exact'
+				GROUP BY dst_symbol_id
+			)
+			SELECT f.rel_path, s.qualname, s.kind, s.start_line, COALESCE(rc.cnt, 0) AS ref_cnt
+			FROM symbols s
+			JOIN files f ON f.id = s.file_id
+			LEFT JOIN ref_counts rc ON rc.sid = s.id
+			WHERE s.export_name IS NOT NULL AND s.kind NOT IN ('reexport', 'export_alias')
+			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 			ORDER BY ref_cnt DESC, f.rel_path ASC, s.start_line ASC LIMIT ?;`
 		stmt, _, rc := sqlite.prepare(db, sql)
 		if rc == .OK {
@@ -257,7 +276,7 @@ run_outline :: proc(
 	sql := `SELECT f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
 		FROM symbols s JOIN files f ON f.id = s.file_id
 		WHERE s.kind != 'module'
-		  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+		  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 		  AND (? = 0 OR s.export_name IS NOT NULL)
 		  AND (? = '' OR s.kind = ?)
 		ORDER BY f.rel_path ASC, s.start_line ASC, s.start_col ASC LIMIT ?;`
@@ -404,7 +423,7 @@ run_find :: proc(
 		WHERE s.kind != 'module' AND (s.name = ? OR s.qualname = ?)
 		  AND (? = '' OR s.kind = ?)
 		  AND (? = 0 OR s.export_name IS NOT NULL)
-		  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+		  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 		ORDER BY f.rel_path ASC, s.start_line ASC LIMIT ?;`,
 		fopts.query, fopts.query, fopts.kind, fopts.exported_only, in_norm, in_like,
 	)
@@ -418,30 +437,31 @@ run_find :: proc(
 			WHERE s.kind != 'module' AND s.name = ? COLLATE NOCASE
 			  AND (? = '' OR s.kind = ?)
 			  AND (? = 0 OR s.export_name IS NOT NULL)
-			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 			ORDER BY f.rel_path ASC, s.start_line ASC LIMIT ?;`,
 			fopts.query, "", fopts.kind, fopts.exported_only, in_norm, in_like,
 		)
 	}
 
 	if !fopts.exact && len(hits) < limit {
-		// Tier 3: Prefix match (`name LIKE 'query%' COLLATE NOCASE`).
-		prefix_pat, _ := arena.alloc_concat(&work, fopts.query, "%")
+		// Tier 3: Prefix match (`name COLLATE NOCASE LIKE 'escaped%' ESCAPE '\'`).
+		esc_q := _escape_like_literal_arena(&work, fopts.query)
+		prefix_pat, _ := arena.alloc_concat(&work, esc_q, "%")
 		_collect_find_tier(
 			db, &work, &seen, &hits, limit, "prefix",
 			`SELECT s.id, f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
 			FROM symbols s JOIN files f ON f.id = s.file_id
-			WHERE s.kind != 'module' AND s.name LIKE ? COLLATE NOCASE
+			WHERE s.kind != 'module' AND s.name COLLATE NOCASE LIKE ? ESCAPE '\'
 			  AND (? = '' OR s.kind = ?)
 			  AND (? = 0 OR s.export_name IS NOT NULL)
-			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 			ORDER BY LENGTH(s.name) ASC, f.rel_path ASC, s.start_line ASC LIMIT ?;`,
 			prefix_pat, "", fopts.kind, fopts.exported_only, in_norm, in_like,
 		)
 	}
 
 	if !fopts.exact && len(hits) < limit {
-		// Tier 4: Safe FTS5 BM25 via `compile_fts5_query` (Red-Team B8!), falling back to `LIKE`.
+		// Tier 4: Safe FTS5 BM25 via `compile_fts5_query` (Red-Team B8!), falling back to escaped `LIKE`.
 		fts_q, fts_ok := compile_fts5_query(fopts.query, alloc)
 		defer if len(fts_q) > 0 {
 			delete(fts_q, alloc)
@@ -456,20 +476,21 @@ run_find :: proc(
 				WHERE fts.search_tokens MATCH ? AND s.kind != 'module'
 				  AND (? = '' OR s.kind = ?)
 				  AND (? = 0 OR s.export_name IS NOT NULL)
-				  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+				  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 				ORDER BY bm25(fts_symbols) ASC, f.rel_path ASC, s.start_line ASC LIMIT ?;`,
 				fts_q, "", fopts.kind, fopts.exported_only, in_norm, in_like,
 			)
 		} else if len(fopts.query) > 0 {
-			like_q, _ := arena.alloc_concat(&work, "%", fopts.query, "%")
+			esc_q := _escape_like_literal_arena(&work, fopts.query)
+			like_q, _ := arena.alloc_concat(&work, "%", esc_q, "%")
 			_collect_find_tier(
 				db, &work, &seen, &hits, limit, "like",
 				`SELECT s.id, f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
 				FROM symbols s JOIN files f ON f.id = s.file_id
-				WHERE s.kind != 'module' AND s.name LIKE ? COLLATE NOCASE
+				WHERE s.kind != 'module' AND s.name COLLATE NOCASE LIKE ? ESCAPE '\'
 				  AND (? = '' OR s.kind = ?)
 				  AND (? = 0 OR s.export_name IS NOT NULL)
-				  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+				  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 				ORDER BY f.rel_path ASC, s.start_line ASC LIMIT ?;`,
 				like_q, "", fopts.kind, fopts.exported_only, in_norm, in_like,
 			)
@@ -568,7 +589,7 @@ _collect_find_tier :: proc(
 // Target Resolution (`file:line[:col]`, `file#qualname`, bare `symbol` + disambiguation)
 // =============================================================================
 
-@(private = "file")
+@(private = "package")
 _Resolved_Symbol :: struct {
 	id:                  i64,
 	canonical_symbol_id: i64,
@@ -641,6 +662,7 @@ _resolve_symbol_target :: proc(
 			WHERE f.rel_path = ? AND s.kind != 'module'
 			  AND s.start_line <= ? AND s.end_line >= ?
 			  AND (? = 0 OR s.start_line < ? OR s.start_col <= ?)
+			  AND (? = 0 OR s.end_line > ? OR (s.end_line = ? AND s.end_col >= ?))
 			ORDER BY (s.end_line - s.start_line) ASC, (s.byte_end - s.byte_start) ASC LIMIT 1;`,
 		)
 		if rc != .OK {
@@ -653,6 +675,10 @@ _resolve_symbol_target :: proc(
 		_ = sqlite.bind_int64(&stmt, 4, col_num)
 		_ = sqlite.bind_int64(&stmt, 5, line_num)
 		_ = sqlite.bind_int64(&stmt, 6, col_num)
+		_ = sqlite.bind_int64(&stmt, 7, col_num)
+		_ = sqlite.bind_int64(&stmt, 8, line_num)
+		_ = sqlite.bind_int64(&stmt, 9, line_num)
+		_ = sqlite.bind_int64(&stmt, 10, col_num)
 		cands := _read_resolved_symbols(&stmt, work, walloc)
 		if len(cands) == 0 {
 			return {}, nil, .Not_Found
@@ -660,12 +686,12 @@ _resolve_symbol_target :: proc(
 		return _follow_canonical_symbol(db, work, cands[0]), nil, .None
 	}
 
-	// Form 3: Bare `symbol` (prefer non-reexport exact qualname/name match; disambiguate if >1!).
+	// Form 3: Bare `symbol` (prefer non-reexport/non-alias exact qualname/name match; disambiguate if >1!).
 	stmt, _, rc := sqlite.prepare(
 		db,
 		`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.start_line
 		FROM symbols s JOIN files f ON f.id = s.file_id
-		WHERE s.kind != 'module' AND s.kind != 'reexport' AND (s.qualname = ? OR s.name = ?)
+		WHERE s.kind NOT IN ('module', 'reexport', 'export_alias') AND (s.qualname = ? OR s.name = ?)
 		ORDER BY (s.qualname = ?) DESC, (s.export_name IS NOT NULL) DESC, f.rel_path ASC, s.start_line ASC LIMIT 16;`,
 	)
 	if rc != .OK {
@@ -678,7 +704,28 @@ _resolve_symbol_target :: proc(
 
 	cands := _read_resolved_symbols(&stmt, work, walloc)
 	if len(cands) == 0 {
-		return {}, nil, .Not_Found
+		// Fallback: allow resolving an `export_alias` or `reexport` name to its canonical target.
+		astmt, _, arc := sqlite.prepare(
+			db,
+			`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.start_line
+			FROM symbols s JOIN files f ON f.id = s.file_id
+			WHERE s.kind IN ('export_alias', 'reexport') AND (s.qualname = ? OR s.name = ?)
+			ORDER BY (s.kind = 'export_alias') DESC, f.rel_path ASC, s.start_line ASC LIMIT 16;`,
+		)
+		if arc != .OK {
+			return {}, nil, .DB_Error
+		}
+		defer _ = sqlite.finalize(&astmt)
+		_ = sqlite.bind_text(&astmt, 1, raw_target)
+		_ = sqlite.bind_text(&astmt, 2, raw_target)
+		acands := _read_resolved_symbols(&astmt, work, walloc)
+		if len(acands) == 0 {
+			return {}, nil, .Not_Found
+		}
+		if len(acands) == 1 {
+			return _follow_canonical_symbol(db, work, acands[0]), nil, .None
+		}
+		return {}, acands, .Ambiguous_Target
 	}
 	if len(cands) == 1 {
 		return cands[0], nil, .None
@@ -794,16 +841,16 @@ _parse_pos_i64 :: proc "contextless" (s: string) -> (i64, bool) {
 	return val, val > 0
 }
 
-@(private = "file")
+@(private = "package")
 _write_ambiguous_candidates :: proc(w: io.Writer, cands: []_Resolved_Symbol, format: Output_Format) {
 	if format == .Json {
 		for c in cands {
 			_, _ = io.write_string(w, `{"type":"disambiguate","target":`)
-			// Emit `path#qualname` for copy-pasteable disambiguation.
+			// Emit JSON-escaped `path#qualname` for copy-pasteable disambiguation (Red-Team B6!).
 			_ = io.write_byte(w, '"')
-			_, _ = io.write_string(w, c.rel_path)
+			_ = _write_json_string_content(w, c.rel_path)
 			_ = io.write_byte(w, '#')
-			_, _ = io.write_string(w, c.qualname)
+			_ = _write_json_string_content(w, c.qualname)
 			_, _ = io.write_string(w, `","kind":`)
 			_ = _write_json_string(w, c.kind)
 			_ = fmt.wprintf(w, `,"line":%d}` + "\n", c.start_line)
@@ -1589,8 +1636,10 @@ run_sql :: proc(
 					_ = fmt.wprintf(w, "%d", sqlite.column_int64(&stmt, ci))
 				case .Float:
 					_ = _write_json_f64(w, sqlite.column_double(&stmt, ci))
-				case .Text, .Blob:
+				case .Text:
 					_ = _write_json_string(w, sqlite.column_text(&stmt, ci))
+				case .Blob:
+					_ = _write_json_blob_hex(w, sqlite.column_blob(&stmt, ci))
 				}
 			}
 			_, _ = io.write_string(w, "}\n")
@@ -1606,8 +1655,10 @@ run_sql :: proc(
 					_ = fmt.wprintf(w, "%d", sqlite.column_int64(&stmt, ci))
 				case .Float:
 					_ = fmt.wprintf(w, "%g", sqlite.column_double(&stmt, ci))
-				case .Text, .Blob:
+				case .Text:
 					_write_tsv_cell(w, sqlite.column_text(&stmt, ci))
+				case .Blob:
+					_write_tsv_blob_hex(w, sqlite.column_blob(&stmt, ci))
 				}
 			}
 			_ = io.write_byte(w, '\n')
@@ -1704,18 +1755,52 @@ run_rebuild :: proc(
 // Query Internal Helpers
 // =============================================================================
 
+// Escapes `\`, `_`, and `%` for SQL `LIKE ... ESCAPE '\'` patterns (Red-Team M10).
+@(private = "file", require_results)
+_escape_like_literal_arena :: proc(a: ^arena.Arena, s: string) -> string {
+	if len(s) == 0 {
+		return ""
+	}
+	b: strings.Builder
+	strings.builder_init_len_cap(&b, 0, len(s) + 8, arena.allocator(a))
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		if ch == '\\' || ch == '%' || ch == '_' {
+			_ = strings.write_byte(&b, '\\')
+		}
+		_ = strings.write_byte(&b, ch)
+	}
+	return strings.to_string(b)
+}
+
 @(private = "file", require_results)
 _make_path_prefix_like :: proc(norm_prefix: string, alloc: mem.Allocator) -> (string, bool) {
 	if len(norm_prefix) == 0 {
 		return "", true
 	}
-	buf, err := make([]u8, len(norm_prefix) + 2, alloc)
+	extra := 0
+	for i in 0 ..< len(norm_prefix) {
+		ch := norm_prefix[i]
+		if ch == '\\' || ch == '%' || ch == '_' {
+			extra += 1
+		}
+	}
+	buf, err := make([]u8, len(norm_prefix) + extra + 2, alloc)
 	if err != .None {
 		return "", false
 	}
-	copy(buf[:len(norm_prefix)], norm_prefix)
-	buf[len(norm_prefix)] = '/'
-	buf[len(norm_prefix) + 1] = '%'
+	w := 0
+	for i in 0 ..< len(norm_prefix) {
+		ch := norm_prefix[i]
+		if ch == '\\' || ch == '%' || ch == '_' {
+			buf[w] = '\\'
+			w += 1
+		}
+		buf[w] = ch
+		w += 1
+	}
+	buf[w] = '/'
+	buf[w + 1] = '%'
 	return string(buf), true
 }
 
@@ -1732,7 +1817,7 @@ _count_filtered :: proc(
 		return _query_count(db, base_sql)
 	}
 	_ = col_name
-	stmt, _, rc := sqlite.prepare(db, "SELECT COUNT(*) FROM files WHERE rel_path = ? OR rel_path LIKE ?;")
+	stmt, _, rc := sqlite.prepare(db, `SELECT COUNT(*) FROM files WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\';`)
 	if rc != .OK {
 		return 0
 	}
@@ -1757,7 +1842,7 @@ _count_filtered_join :: proc(
 		return _query_count(db, base_sql)
 	}
 	buf: [256]u8 = ---
-	full := fmt.bprintf(buf[:], "%s AND (f.rel_path = ? OR f.rel_path LIKE ?);", base_sql)
+	full := fmt.bprintf(buf[:], `%s AND (f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\');`, base_sql)
 	stmt, _, rc := sqlite.prepare(db, full)
 	if rc != .OK {
 		return 0

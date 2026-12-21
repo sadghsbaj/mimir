@@ -317,7 +317,38 @@ test_hardened_readonly_sql_sandbox :: proc(t: ^testing.T) {
 	// Confirm hardened limits were applied.
 	testing.expect_value(t, get_limit(&ro_db, .Length), HARDENED_LIMIT_LENGTH)
 	testing.expect_value(t, get_limit(&ro_db, .SQL_Length), HARDENED_LIMIT_SQL_LENGTH)
+	testing.expect_value(t, get_limit(&ro_db, .Like_Pattern_Length), HARDENED_LIMIT_LIKE_PATTERN_LENGTH)
+	testing.expect_value(t, HARDENED_LIMIT_LIKE_PATTERN_LENGTH, i32(50))
 	testing.expect_value(t, get_limit(&ro_db, .Attached), HARDENED_LIMIT_ATTACHED)
+
+	// 0. Oversized LIKE pattern (>50 chars) -> rejected cleanly by hardened LIKE limit (M16).
+	{
+		budget.ticks = 0
+		long_like_sql := "SELECT 'x' LIKE 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'" // 51 chars
+		stmt, _, rc := prepare(&ro_db, long_like_sql)
+		testing.expect_value(t, rc, Result_Code.OK)
+		step_rc := primary_result_code(step(&stmt))
+		testing.expect(t, step_rc == .ERROR || step_rc == .TOOBIG, "LIKE pattern >50 chars must be rejected")
+		_ = finalize(&stmt)
+	}
+
+	// 0b. Valid BLOB read via column_blob returns exact raw bytes without UTF-8 mangling.
+	{
+		budget.ticks = 0
+		stmt, _, rc := prepare(&ro_db, "SELECT X'fffe0042'")
+		testing.expect_value(t, rc, Result_Code.OK)
+		testing.expect_value(t, step(&stmt), Result_Code.ROW)
+		testing.expect_value(t, column_type(&stmt, 0), Column_Type.Blob)
+		blob := column_blob(&stmt, 0)
+		testing.expect_value(t, len(blob), 4)
+		if len(blob) == 4 {
+			testing.expect_value(t, blob[0], u8(0xff))
+			testing.expect_value(t, blob[1], u8(0xfe))
+			testing.expect_value(t, blob[2], u8(0x00))
+			testing.expect_value(t, blob[3], u8(0x42))
+		}
+		_ = finalize(&stmt)
+	}
 
 	// 1. zeroblob(1000000000) -> rejected with TOOBIG by SQLITE_LIMIT_LENGTH (1 MiB).
 	{

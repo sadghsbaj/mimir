@@ -325,7 +325,7 @@ _discover_workspace_env :: proc(
 	_record_manifest_if_exists(out_arena, &manifests_dyn, &seen_manifests, root_dir, "pnpm-workspace.yaml", "pnpm_workspace", heap_alloc)
 
 	pkgs_dyn := make([dynamic]Workspace_Pkg_Info, 0, 8, out_alloc)
-	root_pkg := _load_pkg_info(out_arena, scratch, root_dir, "", true, &manifests_dyn, &seen_manifests, heap_alloc)
+	root_pkg := _load_pkg_info(out_arena, scratch, root_dir, root_dir, "", true, &manifests_dyn, &seen_manifests, heap_alloc)
 
 	ws_globs := make([dynamic]string, 0, 8, scratch_alloc)
 	for g in root_pkg.workspace_globs {
@@ -351,7 +351,7 @@ _discover_workspace_env :: proc(
 				if len(rel_d) > 0 && (len(ws_globs) == 0 || _matches_any_ws_glob(ws_globs[:], rel_d)) {
 					if abs_d, cerr := arena.alloc_concat(out_arena, root_dir, "/", rel_d); cerr == nil && (abs_d not_in seen_pkg_dirs) {
 						seen_pkg_dirs[abs_d] = {}
-						child_pkg := _load_pkg_info(out_arena, scratch, abs_d, _clone_arena_str(out_arena, rel_d), false, &manifests_dyn, &seen_manifests, heap_alloc)
+						child_pkg := _load_pkg_info(out_arena, scratch, root_dir, abs_d, _clone_arena_str(out_arena, rel_d), false, &manifests_dyn, &seen_manifests, heap_alloc)
 						_, _ = append(&pkgs_dyn, child_pkg)
 					}
 				}
@@ -453,6 +453,7 @@ _record_manifest_if_exists :: proc(
 _load_pkg_info :: proc(
 	out_arena: ^arena.Arena,
 	scratch: ^arena.Arena,
+	root_dir: string,
 	dir: string,
 	rel_dir: string,
 	is_root: bool,
@@ -468,13 +469,13 @@ _load_pkg_info :: proc(
 
 	pj_path, pj_err := arena.alloc_concat(scratch, dir, "/package.json")
 	if pj_err == nil && os.exists(pj_path) {
-		_record_manifest_if_exists(out_arena, manifests, seen_manifests, dir if is_root else "", pj_path, "package_json", heap_alloc)
+		_record_manifest_if_exists(out_arena, manifests, seen_manifests, root_dir, pj_path, "package_json", heap_alloc)
 		_parse_pkg_json_for_map(out_arena, scratch, pj_path, &pkg)
 	}
 
 	tc_path, tc_err := arena.alloc_concat(scratch, dir, "/tsconfig.json")
 	if tc_err == nil && os.exists(tc_path) {
-		_load_tsconfig_chain_for_map(out_arena, scratch, tc_path, &pkg, manifests, seen_manifests, heap_alloc)
+		_load_tsconfig_chain_for_map(out_arena, scratch, root_dir, tc_path, &pkg, manifests, seen_manifests, heap_alloc)
 	}
 
 	if !pkg.has_tsconfig_base_url || len(pkg.tsconfig_base_dir) == 0 {
@@ -681,6 +682,7 @@ _read_pnpm_globs :: proc(out_arena: ^arena.Arena, scratch: ^arena.Arena, pnpm_pa
 _Tsconfig_Map_Accum :: struct {
 	out_arena:      ^arena.Arena,
 	scratch:        ^arena.Arena,
+	root_dir:       string,
 	pkg:            ^Workspace_Pkg_Info,
 	manifests:      ^[dynamic]Manifest_Record,
 	seen_manifests: ^map[string]struct{},
@@ -694,6 +696,7 @@ _Tsconfig_Map_Accum :: struct {
 _load_tsconfig_chain_for_map :: proc(
 	out_arena: ^arena.Arena,
 	scratch: ^arena.Arena,
+	root_dir: string,
 	tc_path: string,
 	pkg: ^Workspace_Pkg_Info,
 	manifests: ^[dynamic]Manifest_Record,
@@ -706,6 +709,7 @@ _load_tsconfig_chain_for_map :: proc(
 	acc := _Tsconfig_Map_Accum{
 		out_arena      = out_arena,
 		scratch        = scratch,
+		root_dir       = root_dir,
 		pkg            = pkg,
 		manifests      = manifests,
 		seen_manifests = seen_manifests,
@@ -748,8 +752,8 @@ _visit_tsconfig_for_map :: proc(acc: ^_Tsconfig_Map_Accum, raw_path: string, dep
 	}
 	acc.visited[resolved] = {}
 
-	// Track every transitive `tsconfig*.json` file in `manifests` (Red-Team B6)!
-	_record_manifest_if_exists(acc.out_arena, acc.manifests, acc.seen_manifests, acc.pkg.dir, resolved, "tsconfig", acc.heap_alloc)
+	// Track every transitive `tsconfig*.json` file in `manifests` using workspace `root_dir` (Red-Team B6/M13)!
+	_record_manifest_if_exists(acc.out_arena, acc.manifests, acc.seen_manifests, acc.root_dir, resolved, "tsconfig", acc.heap_alloc)
 
 	cfg_dir := resolver.dirname(resolved)
 	scratch_alloc := arena.allocator(acc.scratch)
@@ -997,7 +1001,9 @@ _resolve_edge_target :: proc(
 	}
 
 	// `tsconfig.json` `paths` alias check (MUST run before bare npm package classification!)
-	if _matches_tsconfig_path_rules(pkg.tsconfig_paths, clean_spec) {
+	// Catch-all `"*"` rules (e.g. `"*": ["types/*"]`) resolve local files if present, then fall
+	// through to `baseUrl` / workspace / `.External_Pkg` instead of marking npm packages `.Unresolved`!
+	if matched_any, matched_specific := _classify_tsconfig_path_match(pkg.tsconfig_paths, clean_spec); matched_any {
 		rm := resolver.resolve_module(res_inst, src_abs_path, clean_spec, .ESM_Import)
 		if resolver.resolved_is_found(rm) && len(rm.resolved_path) > 0 {
 			if fid, ok := file_id_by_abs[rm.resolved_path]; ok {
@@ -1006,21 +1012,31 @@ _resolve_edge_target :: proc(
 			return 0, .Asset
 		}
 		base := pkg.tsconfig_base_dir if len(pkg.tsconfig_base_dir) > 0 else pkg.dir
-		for rule in pkg.tsconfig_paths {
-			if matched, ok := _match_star(scratch, rule.pattern, clean_spec); ok {
-				for tgt in rule.targets {
-					mapped := _subst_star(scratch, tgt, matched)
-					cand := resolver.join_path(scratch, base, mapped)
-					if fid, found := _probe_file_id_with_exts(scratch, cand, file_id_by_abs); found {
-						return fid, .Workspace_File
-					}
-					if os.exists(cand) && !os.is_directory(cand) {
-						return 0, .Asset
+		// Probe specific rules first, then catch-all `"*"` rules.
+		for pass in 0 ..< 2 {
+			want_catchall := pass == 1
+			for rule in pkg.tsconfig_paths {
+				is_catchall := rule.pattern == "*"
+				if is_catchall != want_catchall {
+					continue
+				}
+				if matched, ok := _match_star(scratch, rule.pattern, clean_spec); ok {
+					for tgt in rule.targets {
+						mapped := _subst_star(scratch, tgt, matched)
+						cand := resolver.join_path(scratch, base, mapped)
+						if fid, found := _probe_file_id_with_exts(scratch, cand, file_id_by_abs); found {
+							return fid, .Workspace_File
+						}
+						if os.exists(cand) && !os.is_directory(cand) {
+							return 0, .Asset
+						}
 					}
 				}
 			}
 		}
-		return 0, .Unresolved
+		if matched_specific {
+			return 0, .Unresolved
+		}
 	}
 
 	// `tsconfig.json` `baseUrl` implicit relative lookup
@@ -1233,10 +1249,12 @@ _classify_file_entry :: proc(
 
 @(private = "file")
 _Export_Sym_Entry :: struct {
-	sym_id:      i64,
-	export_name: string,
-	ns:          Target_Namespace,
-	is_reexport: bool,
+	sym_id:           i64,
+	canonical_sym_id: i64,
+	export_name:      string,
+	ns:               Target_Namespace,
+	is_reexport:      bool,
+	is_export_alias:  bool,
 }
 
 @(private = "file")
@@ -1300,6 +1318,9 @@ _resolve_canonical_export :: proc(
 	if syms, has_s := tbl.exports_by_file[file_id]; has_s {
 		for s in syms {
 			if !s.is_reexport && s.export_name == export_name && _ns_compatible(s.ns, want_ns) {
+				if s.is_export_alias && s.canonical_sym_id > 0 {
+					return s.canonical_sym_id, false
+				}
 				return s.sym_id, false
 			}
 		}
@@ -1364,13 +1385,18 @@ _resolve_canonical_export :: proc(
 
 // Re-links `symbols.canonical_symbol_id` and cross-file `refs.dst_symbol_id` for all files
 // in `target_file_ids` (or ALL files if `link_all == true`) inside the active SQLite transaction.
-// Returns count of ambiguous multi-star re-export collisions encountered.
+// When `!link_all`, uses indexed per-file lookups (`idx_symbols_file_id` and `idx_refs_src_file`)
+// to avoid full-table scans on 10k-file repos.
+// When `recount_global_ambiguous` is true and `!link_all`, recomputes the exact global count
+// of ambiguous multi-star collisions across unresolved reexports/refs so resolved conflicts
+// clear back to 0 cleanly.
 @(private = "package", require_results)
 _relink_canonical_and_refs :: proc(
 	db: ^sqlite.DB,
 	scratch: ^arena.Arena,
 	target_file_ids: map[i64]struct{},
 	link_all: bool,
+	recount_global_ambiguous: bool = false,
 ) -> (ambiguous_reexports: i64, ok: bool) {
 	tmp := arena.temp_begin(scratch)
 	defer arena.temp_end(tmp)
@@ -1383,7 +1409,7 @@ _relink_canonical_and_refs :: proc(
 
 	// Load all exported symbols into RAM table.
 	{
-		stmt, _, rc := sqlite.prepare(db, "SELECT id, file_id, export_name, ns, kind FROM symbols WHERE export_name IS NOT NULL;")
+		stmt, _, rc := sqlite.prepare(db, "SELECT id, file_id, export_name, ns, kind, COALESCE(canonical_symbol_id, 0) FROM symbols WHERE export_name IS NOT NULL;")
 		if rc != .OK {
 			return 0, false
 		}
@@ -1394,7 +1420,10 @@ _relink_canonical_and_refs :: proc(
 			fid := sqlite.column_int64(&stmt, 1)
 			ename := _clone_arena_str(scratch, sqlite.column_text(&stmt, 2))
 			ns := parse_target_ns(sqlite.column_text(&stmt, 3))
-			is_reexp := sqlite.column_text(&stmt, 4) == "reexport"
+			kind_str := sqlite.column_text(&stmt, 4)
+			is_reexp := kind_str == "reexport"
+			is_alias := kind_str == "export_alias"
+			cid := sqlite.column_int64(&stmt, 5)
 
 			_, list_ptr, inserted, _ := map_entry(&tbl.exports_by_file, fid)
 			if list_ptr != nil {
@@ -1402,10 +1431,12 @@ _relink_canonical_and_refs :: proc(
 					list_ptr^ = make([dynamic]_Export_Sym_Entry, 0, 8, alloc)
 				}
 				_, _ = append(list_ptr, _Export_Sym_Entry{
-					sym_id      = sid,
-					export_name = ename,
-					ns          = ns,
-					is_reexport = is_reexp,
+					sym_id           = sid,
+					canonical_sym_id = cid,
+					export_name      = ename,
+					ns               = ns,
+					is_reexport      = is_reexp,
+					is_export_alias  = is_alias,
 				})
 			}
 		}
@@ -1454,23 +1485,39 @@ _relink_canonical_and_refs :: proc(
 			ns:          Target_Namespace,
 		}
 		reexp_rows := make([dynamic]Reexp_Sym_Row, 0, 32, alloc)
-		q_stmt, _, q_rc := sqlite.prepare(db, "SELECT id, file_id, export_name, ns FROM symbols WHERE kind = 'reexport' AND export_name IS NOT NULL;")
-		if q_rc != .OK {
-			return 0, false
-		}
-		for sqlite.step(&q_stmt) == .ROW {
-			fid := sqlite.column_int64(&q_stmt, 1)
-			if !link_all && (fid not_in target_file_ids) {
-				continue
+		if link_all {
+			q_stmt, _, q_rc := sqlite.prepare(db, "SELECT id, file_id, export_name, ns FROM symbols WHERE kind = 'reexport' AND export_name IS NOT NULL;")
+			if q_rc != .OK {
+				return 0, false
 			}
-			_, _ = append(&reexp_rows, Reexp_Sym_Row{
-				sym_id      = sqlite.column_int64(&q_stmt, 0),
-				file_id     = fid,
-				export_name = _clone_arena_str(scratch, sqlite.column_text(&q_stmt, 2)),
-				ns          = parse_target_ns(sqlite.column_text(&q_stmt, 3)),
-			})
+			for sqlite.step(&q_stmt) == .ROW {
+				_, _ = append(&reexp_rows, Reexp_Sym_Row{
+					sym_id      = sqlite.column_int64(&q_stmt, 0),
+					file_id     = sqlite.column_int64(&q_stmt, 1),
+					export_name = _clone_arena_str(scratch, sqlite.column_text(&q_stmt, 2)),
+					ns          = parse_target_ns(sqlite.column_text(&q_stmt, 3)),
+				})
+			}
+			_ = sqlite.finalize(&q_stmt)
+		} else {
+			q_stmt, _, q_rc := sqlite.prepare(db, "SELECT id, file_id, export_name, ns FROM symbols WHERE file_id = ? AND kind = 'reexport' AND export_name IS NOT NULL;")
+			if q_rc != .OK {
+				return 0, false
+			}
+			for fid in target_file_ids {
+				_ = sqlite.reset(&q_stmt)
+				_ = sqlite.bind_int64(&q_stmt, 1, fid)
+				for sqlite.step(&q_stmt) == .ROW {
+					_, _ = append(&reexp_rows, Reexp_Sym_Row{
+						sym_id      = sqlite.column_int64(&q_stmt, 0),
+						file_id     = sqlite.column_int64(&q_stmt, 1),
+						export_name = _clone_arena_str(scratch, sqlite.column_text(&q_stmt, 2)),
+						ns          = parse_target_ns(sqlite.column_text(&q_stmt, 3)),
+					})
+				}
+			}
+			_ = sqlite.finalize(&q_stmt)
 		}
-		_ = sqlite.finalize(&q_stmt)
 
 		upd_stmt, _, u_rc := sqlite.prepare(db, "UPDATE symbols SET canonical_symbol_id = ? WHERE id = ?;")
 		if u_rc != .OK {
@@ -1506,27 +1553,47 @@ _relink_canonical_and_refs :: proc(
 			target_ns:   Target_Namespace,
 		}
 		ref_rows := make([dynamic]Ref_Link_Row, 0, 128, alloc)
-		q_stmt, _, q_rc := sqlite.prepare(
-			db,
-			"SELECT r.id, r.src_file_id, COALESCE(e.dst_file_id, 0), r.target_name, r.target_ns FROM refs r JOIN edges e ON e.id = r.edge_id WHERE r.edge_id IS NOT NULL;",
-		)
-		if q_rc != .OK {
-			return 0, false
-		}
-		for sqlite.step(&q_stmt) == .ROW {
-			sfid := sqlite.column_int64(&q_stmt, 1)
-			if !link_all && (sfid not_in target_file_ids) {
-				continue
+		if link_all {
+			q_stmt, _, q_rc := sqlite.prepare(
+				db,
+				"SELECT r.id, r.src_file_id, COALESCE(e.dst_file_id, 0), r.target_name, r.target_ns FROM refs r JOIN edges e ON e.id = r.edge_id WHERE r.edge_id IS NOT NULL;",
+			)
+			if q_rc != .OK {
+				return 0, false
 			}
-			_, _ = append(&ref_rows, Ref_Link_Row{
-				ref_id      = sqlite.column_int64(&q_stmt, 0),
-				src_file_id = sfid,
-				dst_file_id = sqlite.column_int64(&q_stmt, 2),
-				target_name = _clone_arena_str(scratch, sqlite.column_text(&q_stmt, 3)),
-				target_ns   = parse_target_ns(sqlite.column_text(&q_stmt, 4)),
-			})
+			for sqlite.step(&q_stmt) == .ROW {
+				_, _ = append(&ref_rows, Ref_Link_Row{
+					ref_id      = sqlite.column_int64(&q_stmt, 0),
+					src_file_id = sqlite.column_int64(&q_stmt, 1),
+					dst_file_id = sqlite.column_int64(&q_stmt, 2),
+					target_name = _clone_arena_str(scratch, sqlite.column_text(&q_stmt, 3)),
+					target_ns   = parse_target_ns(sqlite.column_text(&q_stmt, 4)),
+				})
+			}
+			_ = sqlite.finalize(&q_stmt)
+		} else {
+			q_stmt, _, q_rc := sqlite.prepare(
+				db,
+				"SELECT r.id, r.src_file_id, COALESCE(e.dst_file_id, 0), r.target_name, r.target_ns FROM refs r JOIN edges e ON e.id = r.edge_id WHERE r.src_file_id = ? AND r.edge_id IS NOT NULL;",
+			)
+			if q_rc != .OK {
+				return 0, false
+			}
+			for fid in target_file_ids {
+				_ = sqlite.reset(&q_stmt)
+				_ = sqlite.bind_int64(&q_stmt, 1, fid)
+				for sqlite.step(&q_stmt) == .ROW {
+					_, _ = append(&ref_rows, Ref_Link_Row{
+						ref_id      = sqlite.column_int64(&q_stmt, 0),
+						src_file_id = sqlite.column_int64(&q_stmt, 1),
+						dst_file_id = sqlite.column_int64(&q_stmt, 2),
+						target_name = _clone_arena_str(scratch, sqlite.column_text(&q_stmt, 3)),
+						target_ns   = parse_target_ns(sqlite.column_text(&q_stmt, 4)),
+					})
+				}
+			}
+			_ = sqlite.finalize(&q_stmt)
 		}
-		_ = sqlite.finalize(&q_stmt)
 
 		upd_stmt, _, u_rc := sqlite.prepare(db, "UPDATE refs SET dst_symbol_id = ? WHERE id = ?;")
 		if u_rc != .OK {
@@ -1561,7 +1628,67 @@ _relink_canonical_and_refs :: proc(
 		}
 	}
 
+	if !link_all && recount_global_ambiguous {
+		return _count_global_ambiguous_reexports(&tbl, db, scratch), true
+	}
+
 	return tbl.ambiguous_count, true
+}
+
+// Recomputes exact global ambiguous multi-star re-export count across only unresolved
+// re-export symbols and unresolved cross-file refs so resolved conflicts clear cleanly.
+@(private = "file", require_results)
+_count_global_ambiguous_reexports :: proc(
+	tbl: ^_Barrel_Table,
+	db: ^sqlite.DB,
+	scratch: ^arena.Arena,
+) -> i64 {
+	alloc := arena.allocator(scratch)
+	visited := make(map[_Barrel_Visit_Key]struct{}, 16, alloc)
+	total := i64(0)
+
+	{
+		stmt, _, rc := sqlite.prepare(
+			db,
+			"SELECT file_id, export_name, ns FROM symbols WHERE kind = 'reexport' AND export_name IS NOT NULL AND canonical_symbol_id IS NULL;",
+		)
+		if rc == .OK {
+			defer _ = sqlite.finalize(&stmt)
+			for sqlite.step(&stmt) == .ROW {
+				fid := sqlite.column_int64(&stmt, 0)
+				ename := sqlite.column_text(&stmt, 1)
+				ns := parse_target_ns(sqlite.column_text(&stmt, 2))
+				clear(&visited)
+				if _, amb := _resolve_canonical_export(tbl, fid, ename, ns, 0, &visited); amb {
+					total += 1
+				}
+			}
+		}
+	}
+
+	{
+		stmt, _, rc := sqlite.prepare(
+			db,
+			"SELECT e.dst_file_id, r.target_name, r.target_ns FROM refs r JOIN edges e ON e.id = r.edge_id WHERE r.edge_id IS NOT NULL AND r.dst_symbol_id IS NULL AND e.dst_file_id IS NOT NULL;",
+		)
+		if rc == .OK {
+			defer _ = sqlite.finalize(&stmt)
+			for sqlite.step(&stmt) == .ROW {
+				dfid := sqlite.column_int64(&stmt, 0)
+				tname := sqlite.column_text(&stmt, 1)
+				tns := parse_target_ns(sqlite.column_text(&stmt, 2))
+				if len(tname) == 0 {
+					continue
+				}
+				clear(&visited)
+				if _, amb := _resolve_canonical_export(tbl, dfid, tname, tns, 0, &visited); amb {
+					total += 1
+				}
+			}
+		}
+	}
+
+	return total
 }
 
 // =============================================================================
@@ -1712,7 +1839,7 @@ _resolve_ws_pkg_target :: proc(
 }
 
 @(private = "file", require_results)
-_matches_tsconfig_path_rules :: proc "contextless" (rules: []resolver.Path_Rule, spec: string) -> bool {
+_classify_tsconfig_path_match :: proc "contextless" (rules: []resolver.Path_Rule, spec: string) -> (matched_any: bool, matched_specific: bool) {
 	for rule in rules {
 		pat := rule.pattern
 		star := -1
@@ -1722,19 +1849,22 @@ _matches_tsconfig_path_rules :: proc "contextless" (rules: []resolver.Path_Rule,
 				break
 			}
 		}
+		hit := false
 		if star < 0 {
-			if spec == pat {
-				return true
-			}
+			hit = spec == pat
 		} else {
 			prefix := pat[:star]
 			suffix := pat[star + 1:]
-			if len(spec) >= len(prefix) + len(suffix) && _str_has_prefix(spec, prefix) && _str_has_suffix(spec, suffix) {
-				return true
+			hit = len(spec) >= len(prefix) + len(suffix) && _str_has_prefix(spec, prefix) && _str_has_suffix(spec, suffix)
+		}
+		if hit {
+			matched_any = true
+			if pat != "*" {
+				matched_specific = true
 			}
 		}
 	}
-	return false
+	return matched_any, matched_specific
 }
 
 @(private = "file", require_results)

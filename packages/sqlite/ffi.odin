@@ -96,6 +96,7 @@ foreign sqlite3 {
 	sqlite3_column_name :: proc(stmt: ^Raw_Stmt, col: c.int) -> cstring ---
 	sqlite3_column_type :: proc(stmt: ^Raw_Stmt, col: c.int) -> c.int ---
 	sqlite3_column_text :: proc(stmt: ^Raw_Stmt, col: c.int) -> [^]u8 ---
+	sqlite3_column_blob :: proc(stmt: ^Raw_Stmt, col: c.int) -> [^]u8 ---
 	sqlite3_column_bytes :: proc(stmt: ^Raw_Stmt, col: c.int) -> c.int ---
 	sqlite3_column_int64 :: proc(stmt: ^Raw_Stmt, col: c.int) -> i64 ---
 	sqlite3_column_double :: proc(stmt: ^Raw_Stmt, col: c.int) -> f64 ---

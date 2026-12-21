@@ -213,6 +213,10 @@ _read_file_verified :: proc(
 		st_after := _posix_to_stat(&raw_after) if posix.stat(cpath, &raw_after) == .OK else File_Stat{}
 		matched := _stats_equal(st_before, st_after) && i64(len(buf)) == st_before.size_bytes
 		if matched {
+			if len(buf) == 0 {
+				delete(buf)
+				return nil, st_before, false, .None
+			}
 			return buf[:], st_before, false, .None
 		}
 		if attempt == 0 {
@@ -222,6 +226,10 @@ _read_file_verified :: proc(
 		st_before.size_bytes = i64(len(buf))
 		st_before.mtime_ns = 0
 		st_before.ctime_ns = 0
+		if len(buf) == 0 {
+			delete(buf)
+			return nil, st_before, true, .None
+		}
 		return buf[:], st_before, true, .None
 	}
 
