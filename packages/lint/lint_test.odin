@@ -9,6 +9,7 @@ import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
 import lint_core "mimir_lint:core"
+import config "../config"
 
 // =============================================================================
 // Test Helpers
@@ -617,4 +618,46 @@ test_redteam_crlf_autofix_empty_invalid_utf8_and_filtered_unused :: proc(t: ^tes
 
 	// `filter_unused_to_targets = true` must NOT leak `package.json` or `src/orphan.ts` into `extra_files`!
 	testing.expect_value(t, len(res.extra_files), 0)
+}
+
+@(test)
+test_resolve_file_options_plugin_rule_overrides :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	toml_src := `[workspace]
+include = ["src/**"]
+ignore = []
+respect_gitignore = true
+threads = 1
+
+[lint]
+type_aware = false
+typos = false
+unused = false
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[lint.rules]
+"plugin/no-todo" = "error"
+
+[[overrides]]
+files = ["src/legacy/**"]
+[overrides.lint.rules]
+"plugin/no-todo" = "off"
+`
+	cfg, status := config.parse_and_validate_bytes("mimir.toml", transmute([]u8)toml_src, alloc)
+	defer config.config_destroy(&cfg)
+	testing.expect_value(t, status, config.Load_Status.Ok)
+
+	base := base_rule_config_from_config(&cfg)
+	app_opts := resolve_file_options(&cfg, &base, "src/app.ts", lint_core.LINT_PARTS_ALL)
+	testing.expect_value(t, int(app_opts.plugin_rules.count), 1)
+	testing.expect_value(t, app_opts.plugin_rules.items[0].pattern, "plugin/no-todo")
+	testing.expect_value(t, app_opts.plugin_rules.items[0].severity, lint_core.Rule_Severity.Error)
+
+	legacy_opts := resolve_file_options(&cfg, &base, "src/legacy/old.ts", lint_core.LINT_PARTS_ALL)
+	testing.expect_value(t, int(legacy_opts.plugin_rules.count), 2)
+	testing.expect_value(t, legacy_opts.plugin_rules.items[1].pattern, "plugin/no-todo")
+	testing.expect_value(t, legacy_opts.plugin_rules.items[1].severity, lint_core.Rule_Severity.Off)
 }

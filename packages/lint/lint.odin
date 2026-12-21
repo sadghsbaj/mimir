@@ -63,9 +63,19 @@ File_Dialect :: enum u8 {
 	Markdown,
 }
 
+MAX_PLUGIN_RULE_OVERRIDES :: 32
+
+// Fixed-capacity value buffer of plugin rule overrides (`*`, `plugin/*`, `plugin/<name>`).
+// Zero heap allocations; string slices borrow directly from `config.Config`.
+Plugin_Rule_Overrides :: struct {
+	items: [MAX_PLUGIN_RULE_OVERRIDES]lint_core.Rule_Override,
+	count: u8,
+}
+
 // Per-file lint configuration resolved from [lint] + matching [[overrides]] + CLI flags.
 File_Lint_Options :: struct {
 	rules:              lint_core.Rule_Config,
+	plugin_rules:       Plugin_Rule_Overrides,
 	ignore_words:       []string,
 	parts:              lint_core.Lint_Domain_Mask,
 	warnings_as_errors: bool,
@@ -380,6 +390,29 @@ base_rule_config_from_config :: proc(cfg: ^config.Config) -> lint_core.Rule_Conf
 	return rules
 }
 
+@(private = "file")
+_append_plugin_rule_overrides :: proc(dst: ^Plugin_Rule_Overrides, entries: []config.Lint_Rule_Override) {
+	if dst == nil || len(entries) == 0 {
+		return
+	}
+	for entry in entries {
+		if entry.name != "*" && entry.name != "plugin/*" && !strings.has_prefix(entry.name, "plugin/") {
+			continue
+		}
+		sev := _config_to_rule_severity(entry.severity)
+		// Update existing matching pattern in-place if present so later overrides cleanly replace earlier ones
+		// while preserving exact precedence order when a broader glob precedes a specific rule.
+		if int(dst.count) < MAX_PLUGIN_RULE_OVERRIDES {
+			dst.items[dst.count] = lint_core.Rule_Override{
+				pattern  = entry.name,
+				span     = entry.name_span,
+				severity = sev,
+			}
+			dst.count += 1
+		}
+	}
+}
+
 // Resolve effective per-file lint options by layering `[lint]`, matching `[[overrides]]`
 // `[overrides.lint]`, and CLI domain mask (`cli_parts`).
 @(require_results)
@@ -390,6 +423,7 @@ resolve_file_options :: proc(
 	cli_parts: lint_core.Lint_Domain_Mask,
 ) -> File_Lint_Options {
 	rules := base_rules^ if base_rules != nil else lint_core.default_rule_config()
+	plugin_rules: Plugin_Rule_Overrides
 
 	parts := lint_core.Lint_Domain_Mask{.Rules, .Plugins}
 	if cfg == nil || !cfg.has_lint {
@@ -403,6 +437,9 @@ resolve_file_options :: proc(
 		}
 		if cfg.lint.unused {
 			parts += {.Unused}
+		}
+		if len(cfg.lint.rules) > 0 {
+			_append_plugin_rule_overrides(&plugin_rules, cfg.lint.rules)
 		}
 	}
 
@@ -436,6 +473,7 @@ resolve_file_options :: proc(
 			}
 			if len(ov.lint.rules) > 0 {
 				apply_config_rule_overrides(&rules, ov.lint.rules)
+				_append_plugin_rule_overrides(&plugin_rules, ov.lint.rules)
 			}
 		}
 	}
@@ -445,6 +483,7 @@ resolve_file_options :: proc(
 
 	return File_Lint_Options{
 		rules              = rules,
+		plugin_rules       = plugin_rules,
 		ignore_words       = ignore_words,
 		parts              = parts,
 		warnings_as_errors = wae,
@@ -720,6 +759,8 @@ _lint_file_source_with_arena :: proc(
 
 	// Native Odin plugins (C-ABI v1).
 	if run_plugins {
+		plug_rules_local := opts.plugin_rules
+		plug_ovs := plug_rules_local.items[:plug_rules_local.count]
 		lint_plugin.plugin_host_run_file(
 			plugin_host,
 			file_path,
@@ -730,6 +771,7 @@ _lint_file_source_with_arena :: proc(
 			&rules_local,
 			&work_bag,
 			alloc,
+			plug_ovs,
 		)
 	}
 

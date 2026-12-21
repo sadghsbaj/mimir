@@ -285,6 +285,7 @@ plugin_host_run_file :: proc(
 	rules: ^lint_core.Rule_Config,
 	bag: ^diag.Diag_Bag,
 	alloc := context.allocator,
+	plugin_overrides: []lint_core.Rule_Override = nil,
 ) {
 	_ = rules
 	if host == nil || bag == nil || len(host.plugins) == 0 {
@@ -313,13 +314,14 @@ plugin_host_run_file :: proc(
 	}
 
 	emit_ctx := _Emit_Context{
-		odin_ctx        = context,
-		alloc           = alloc,
-		source_id       = sf.id if sf != nil else sp.SOURCE_ID_NONE,
-		base_offset     = sf.desc.base_offset if sf != nil else u32(0),
-		src_len         = u32(min(uint(len(src)), uint(max(u32)))),
-		max_diagnostics = bag.max_diagnostics,
-		unlimited       = bag.unlimited,
+		odin_ctx         = context,
+		alloc            = alloc,
+		plugin_overrides = plugin_overrides,
+		source_id        = sf.id if sf != nil else sp.SOURCE_ID_NONE,
+		base_offset      = sf.desc.base_offset if sf != nil else u32(0),
+		src_len          = u32(min(uint(len(src)), uint(max(u32)))),
+		max_diagnostics  = bag.max_diagnostics,
+		unlimited        = bag.unlimited,
 	}
 	defer if emit_ctx.tmp_bag_inited {
 		diag.bag_destroy(&emit_ctx.tmp_bag)
@@ -345,10 +347,11 @@ plugin_host_run_file :: proc(
 
 @(private = "file")
 _Emit_Context :: struct {
-	odin_ctx:        runtime.Context,
-	tmp_bag:         diag.Diag_Bag,
-	alloc:           mem.Allocator,
-	plugin_name:     string,
+	odin_ctx:         runtime.Context,
+	tmp_bag:          diag.Diag_Bag,
+	alloc:            mem.Allocator,
+	plugin_overrides: []lint_core.Rule_Override,
+	plugin_name:      string,
 	source_id:       sp.Source_Id,
 	base_offset:     u32,
 	src_len:         u32,
@@ -438,6 +441,27 @@ _plugin_emit_trampoline :: proc "c" (host_ctx: rawptr, raw_diag: ^Mimir_Plugin_D
 				tag = tag_heap
 			} else {
 				tag = "plugin/custom"
+			}
+		}
+	}
+
+	if len(ctx.plugin_overrides) > 0 {
+		matched_override := false
+		ov_sev := lint_core.Rule_Severity.Warning
+		for ov in ctx.plugin_overrides {
+			if ov.pattern == "*" || ov.pattern == "plugin/*" || ov.pattern == tag {
+				matched_override = true
+				ov_sev = ov.severity
+			}
+		}
+		if matched_override {
+			switch ov_sev {
+			case .Off:
+				return
+			case .Warning:
+				sev = .Warning
+			case .Error:
+				sev = .Error
 			}
 		}
 	}

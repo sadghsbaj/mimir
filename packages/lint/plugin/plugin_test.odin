@@ -1097,3 +1097,66 @@ test_redteam_duplicate_registration_nested_paths_and_concurrent_build :: proc(t:
 	}
 }
 
+@(test)
+test_plugin_rule_severity_overrides :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, cache_dir := _make_temp_workspace(t)
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+		delete(cache_dir, alloc)
+	}
+
+	plug_dir, _ := os.join_path({root, ".mimir", "plugins"}, alloc)
+	defer delete(plug_dir, alloc)
+	testing.expect(t, os.make_directory_all(plug_dir) == nil)
+
+	rule_file, _ := os.join_path({plug_dir, "no_foo.odin"}, alloc)
+	defer delete(rule_file, alloc)
+	testing.expect(t, os.write_entire_file(rule_file, _NO_FOO_PLUGIN_SRC) == nil)
+
+	reg := [1]string{".mimir/plugins/no_foo.odin"}
+	opts := default_plugin_host_options(root, reg[:])
+	opts.cache_dir = cache_dir
+
+	errs := make([dynamic]Plugin_Load_Error, 0, 2, alloc)
+	defer plugin_load_errors_destroy(&errs, alloc)
+
+	host, loaded := plugin_host_load(opts, &errs, alloc)
+	testing.expect(t, loaded)
+	defer plugin_host_destroy(&host)
+
+	src := "const x = FORBIDDEN_TOKEN;\n"
+	sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "app.js", src, source.descriptor_js())
+	rules := lint_core.default_rule_config()
+
+	// 1. `"plugin/no-foo" = .Off` suppresses plugin diagnostic.
+	{
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{unlimited = true}, alloc)
+		bag.owns_cloned_strings = true
+		defer diag.bag_destroy(&bag)
+		ovs := [1]lint_core.Rule_Override{{pattern = "plugin/no-foo", severity = .Off}}
+		plugin_host_run_file(&host, "app.js", src, MIMIR_DIALECT_JS, nil, &sf, &rules, &bag, alloc, ovs[:])
+		testing.expect_value(t, len(bag.items), 0)
+	}
+
+	// 2. `"plugin/*" = .Off` followed by `"plugin/no-foo" = .Error` re-enables as Error.
+	{
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{unlimited = true}, alloc)
+		bag.owns_cloned_strings = true
+		defer diag.bag_destroy(&bag)
+		ovs := [2]lint_core.Rule_Override{
+			{pattern = "plugin/*", severity = .Off},
+			{pattern = "plugin/no-foo", severity = .Error},
+		}
+		plugin_host_run_file(&host, "app.js", src, MIMIR_DIALECT_JS, nil, &sf, &rules, &bag, alloc, ovs[:])
+		testing.expect_value(t, len(bag.items), 1)
+		if len(bag.items) == 1 {
+			testing.expect_value(t, bag.items[0].severity, diag.Severity.Error)
+			testing.expect_value(t, bag.items[0].tag, "plugin/no-foo")
+		}
+	}
+}
+
