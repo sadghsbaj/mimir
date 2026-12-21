@@ -704,3 +704,115 @@ const cssCommentOnly = "red";
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 4)
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS), 3)
 }
+
+@(test)
+test_redteam_regressions_css_svelte_astro :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	// 1. CSS: modern W3C properties, Tailwind @plugin options, unknown at-rule descriptors,
+	//    and @font-face distinct src fallbacks (while catching exact src duplicates & nested bad props).
+	css_src := `.modern {
+  frame-sizing: auto;
+  column-height: 10em;
+  masonry-direction: row;
+  overflow-clip-margin-block: 4px;
+  text-decoration-trim: auto;
+}
+view-transition {
+  navigation: auto;
+}
+@plugin "@tailwindcss/forms" {
+  strategy: "class";
+  className: wysiwyg;
+}
+@custom-at-rule {
+  custom-descriptor: 1;
+  .nested-bad { colr: red; }
+}
+@font-face {
+  font-family: "Legacy";
+  src: url("legacy.eot");
+  src: url("legacy.woff2");
+}
+@font-face {
+  font-family: "ExactDup";
+  src: url("dup.woff2");
+  src: url("dup.woff2");
+}`
+	lint_css_source(css_src, nil, {}, &bag, nil, alloc)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_UNKNOWN_PROPERTY), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_DUPLICATE_DECLARATIONS), 1)
+
+	// 2. Svelte 5: mutually exclusive {#if}/{:else}, {#await}/{:then}/{:catch}, {#each}/{:else} IDs
+	//    must not false-positive, while outer-sibling duplicates (before or after) MUST still trigger.
+	diag.bag_reset(&bag)
+	svelte_ids_src := `{#if open}
+  <div id="modal">Open</div>
+{:else}
+  <div id="modal">Closed</div>
+{/if}
+{#await promise}
+  <span id="status">Loading</span>
+{:then val}
+  <span id="status">{val}</span>
+{:catch err}
+  <span id="status">{err}</span>
+{/await}
+{#each items as item (item.id)}
+  <p id="list-box">{item.name}</p>
+{:else}
+  <p id="list-box">Empty</p>
+{/each}
+<div id="modal">Conflicts with branch above</div>`
+	lint_svelte_source(svelte_ids_src, nil, {}, &bag, nil, alloc)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_NO_DUPLICATE_ID), 1)
+
+	// 3. Svelte 5: deferred closures inside $derived/$derived.by must NOT false-positive,
+	//    while synchronous IIFEs and array callbacks (.map/.forEach) MUST still be flagged.
+	diag.bag_reset(&bag)
+	svelte_derived_src := `<script>
+  let count = $state(0);
+  let items = $state([1, 2, 3]);
+
+  // Valid deferred closures (not executed during derived evaluation):
+  const onClick = $derived(() => { count += 1; });
+  const actions = $derived({
+    inc: () => { count += 1; },
+    reset() { count = 0; },
+  });
+  const factory = $derived.by(() => {
+    return () => { count += 1; };
+  });
+
+  // Invalid synchronous mutations (IIFE & .map callback):
+  const badIife = $derived((() => { count += 1; return 1; })());
+  const badMap = $derived(items.map((x) => { count += 1; return x * 2; }));
+</script>`
+	lint_svelte_source(svelte_derived_src, nil, {}, &bag, nil, alloc)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_STATE_MUTATED_IN_DERIVED), 2)
+
+	// 4. Astro: sibling <style> blocks, CSS-escaped var names, inline style attrs, and is:global exports.
+	diag.bag_reset(&bag)
+	astro_vars_src := `---
+const foreground = "red";
+const accent = "blue";
+const globalColor = "green";
+const deadVar = "purple";
+---
+<div style="color: var(--accent)">Hi</div>
+<style define:vars={{ foreground, accent, deadVar }}></style>
+<style is:global define:vars={{ globalColor }}></style>
+<style>
+  .card { color: var(--fore\67 round); }
+</style>`
+	lint_astro_source(astro_vars_src, nil, {}, &bag, nil, alloc)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS), 1)
+	d_ast, ok_ast := _find_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS)
+	testing.expect(t, ok_ast, "expected only deadVar to be flagged")
+	if ok_ast {
+		testing.expect_value(t, d_ast.found, "deadVar")
+	}
+}

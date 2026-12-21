@@ -72,6 +72,7 @@ _lint_css_block_items :: proc(
 				_check_dup_decl(
 					ctx,
 					n,
+					rule_ctx,
 					seen_inline[:],
 					&seen_inline_len,
 					&seen_overflow,
@@ -295,12 +296,16 @@ _lint_css_block_items :: proc(
 
 		case ^css_ast.Tailwind_At_Rule:
 			if n != nil && n.has_block && len(n.items) > 0 {
-				_lint_css_block_items(ctx, n.items, .Normal_Style, depth + 1)
+				// Tailwind v4 `@plugin "..." { option: value; }` holds arbitrary plugin config options, not CSS properties.
+				sub_ctx := CSS_Rule_Context.Open_Feature_Block if ascii_ieq(n.name, "plugin") else CSS_Rule_Context.Normal_Style
+				_lint_css_block_items(ctx, n.items, sub_ctx, depth + 1)
 			}
 
 		case ^css_ast.Unknown_At_Rule:
 			if n != nil && n.has_block && len(n.items) > 0 {
-				_lint_css_block_items(ctx, n.items, .Normal_Style, depth + 1)
+				// Direct declarations inside unknown/custom at-rules may be custom descriptors;
+				// nested style rules inside them still switch back to .Normal_Style.
+				_lint_css_block_items(ctx, n.items, .Open_Feature_Block, depth + 1)
 			}
 
 		case ^css_ast.Layer_Statement_Rule,
@@ -353,6 +358,7 @@ _lint_css_decl_slice :: proc(
 			_check_dup_decl(
 				ctx,
 				d,
+				rule_ctx,
 				seen_inline[:],
 				&seen_inline_len,
 				&seen_overflow,
@@ -476,6 +482,7 @@ _check_unknown_property :: proc(
 _check_dup_decl :: proc(
 	ctx: ^Web_Ctx,
 	cur: ^css_ast.Declaration,
+	rule_ctx: CSS_Rule_Context,
 	seen_inline: []^css_ast.Declaration,
 	seen_inline_len: ^int,
 	seen_overflow: ^[dynamic]^css_ast.Declaration,
@@ -525,6 +532,10 @@ _check_dup_decl :: proc(
 
 	// Exact duplicate values are NEVER progressive-enhancement fallbacks.
 	if !_decl_values_equal(ctx, prev, cur) {
+		// FP GUARD: `@font-face` commonly lists multiple distinct `src` descriptors for legacy browser fallback.
+		if rule_ctx == .Descriptor_At_Rule && ascii_ieq(cur.name, "src") {
+			return
+		}
 		// Check progressive-enhancement fallback FP guards.
 		if _is_progressive_enhancement_fallback(ctx, prev, cur) {
 			return
