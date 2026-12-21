@@ -14,7 +14,7 @@ mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] 
   - `--no-type-aware`: disable `ts/*` type-aware rules for this run (overrides `lint.type_aware`).
   - `--no-typos`: disable `typos/no-misspelling` for this run (overrides `lint.typos`).
   - `--no-unused`: disable project-wide `unused/*` (Knip) analysis for this run (overrides `lint.unused`).
-  - `--list-rules`: print compact `code | rule | domain | default | fix | summary` table of all 67 built-in rules to `stdout` and exit `0`.
+  - `--list-rules`: print compact `code | rule | domain | default | fix | summary` table of all 75 built-in rules to `stdout` and exit `0`.
   - `--config <path>`: explicit `mimir.toml` path (skips upward discovery).
   - `--threads <N>`: override `workspace.threads` (`0..=256`, `0 = auto`).
   - `--json`: emit strict RFC 8259 minified JSONL diagnostics on `stdout` (identical schema to `mimir check --json`; empty `stdout` on 0 diagnostics).
@@ -29,7 +29,7 @@ mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] 
 
 ## 2. Strict-by-Default Philosophy (Zero Presets)
 
-- **All 67 built-in rules are active by default** at their canonical severity (`error` or `warn`). There is **no** `preset`, `extends`, or `recommended` key.
+- **All 75 built-in rules are active by default** at their canonical severity (`error` or `warn`). There is **no** `preset`, `extends`, or `recommended` key.
 - Adjust or disable rules explicitly under `[lint.rules]` or per-glob under `[[overrides]]` `[overrides.lint.rules]` using `"off"`, `"warn"`, or `"error"`.
 - **Supported rule keys:** exact rule name (`"no-explicit-any"`), `"*"`, domain globs (`"security/*"`, `"ts/*"`, `"html/*"`, `"css/*"`, `"svelte/*"`, `"astro/*"`, `"perf/*"`, `"unused/*"`, `"typos/*"`, `"lint/*"`, `"plugin/*"`), or `"plugin/<name>"`. Unknown keys fail with `lint/unknown-rule` and a closest-match suggestion (Levenshtein distance `<= 2`).
 
@@ -60,7 +60,7 @@ typos = false
 
 | Formats | Active Rules & Subsystems |
 |---|---|
-| **JS / TS / JSX / TSX** (`.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`) | 38 built-in JS/TS rules (correctness, security, suspicious, perf) + 8 type-aware `ts/*` rules + `unused/*` (Knip) + `typos/no-misspelling` + plugins. |
+| **JS / TS / JSX / TSX** (`.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`) | 46 built-in JS/TS rules (correctness, security, suspicious, perf) + 8 type-aware `ts/*` rules + `unused/*` (Knip) + `typos/no-misspelling` + plugins. |
 | **Svelte 5 & Astro** (`.svelte`, `.svelte.ts`/`.svelte.js`, `.astro`) | Embedded `<script>` / frontmatter JS/TS + type-aware `ts/*` + embedded `<style>` CSS + Web/Svelte/Astro rules + `unused/*` + `typos/no-misspelling` + plugins. |
 | **HTML5 & CSS** (`.html`, `.htm`, `.css`) | Web HTML/CSS rules + markup `security/*` rules (`no-unsafe-href`, `no-target-blank`) + CSS `@import` in `unused/*` + `typos/no-misspelling` + plugins. |
 | **JSON / JSONC / TOML / YAML / XML / Markdown** (`.json`, `.jsonc`, `.toml`, `.yaml`, `.yml`, `.xml`, `.md`, `.markdown`) | Syntax & duplicate-key validation + `typos/no-misspelling` + `security/no-hardcoded-secret` + plugins (no style bloat). |
@@ -71,9 +71,9 @@ typos = false
 - **Typos (`typos/no-misspelling`):** Case-preserving misspelling checks on identifiers, string literals, comments, and markup text. Whitelist project/domain terms in `[lint].ignore_words`.
 - **Plugins (`plugin/*`):** Native compiled Odin shared libraries under `.mimir/plugins/*.odin`; see [Native Odin Plugins Reference](./plugins.md).
 
-## 4. Complete Built-In Rule Catalog (67 Rules)
+## 4. Complete Built-In Rule Catalog (75 Rules)
 
-### JS/TS Correctness (`X10001..X10016`)
+### JS/TS Correctness (`X10001..X10018`)
 
 | Code | Rule | Default | Fix | Summary |
 |---|---|---|---|---|
@@ -93,6 +93,8 @@ typos = false
 | `X10014` | `no-async-promise-executor` | `error` | `none` | Disallow using an async function as a Promise executor. |
 | `X10015` | `no-cond-assign` | `error` | `none` | Disallow assignment operators in conditional expressions. |
 | `X10016` | `no-empty-character-class` | `error` | `none` | Disallow empty character classes in regular expressions. |
+| `X10017` | `no-invalid-remove-event-listener` | `error` | `none` | Disallow inline functions or `.bind()` calls in `removeEventListener()`. |
+| `X10018` | `throw-new-error` | `error` | `safe` | Require `new` when throwing built-in Error constructors (`Error`, `TypeError`, etc.). |
 
 ### Security (`X11001..X11008`)
 
@@ -107,19 +109,25 @@ typos = false
 | `X11007` | `security/no-shell-injection` | `error` | `none` | Disallow dynamic command strings in `child_process` exec calls. |
 | `X11008` | `security/no-target-blank` | `error` | `safe` | Require `rel="noopener noreferrer"` on `target="_blank"` links. |
 
-### JS/TS Suspicious (`X12001..X12009`) & Suppression Meta (`X12998..X12999`)
+### JS/TS Suspicious (`X12001..X12015`) & Suppression Meta (`X12998..X12999`)
 
 | Code | Rule | Default | Fix | Summary |
 |---|---|---|---|---|
 | `X12001` | `no-unused-vars` | `warn` | `none` | Disallow unused variables, parameters, and imports. |
 | `X12002` | `no-debugger` | `warn` | `safe` | Disallow `debugger` statements. |
-| `X12003` | `eqeqeq` | `warn` | `safe` | Require `===` and `!==` instead of `==` and `!=`. |
+| `X12003` | `eqeqeq` | `warn` | `safe` / `suggestion` | Require `===` and `!==` instead of `==` and `!=` (`safe` only for `typeof`/same-primitive-literal; `suggestion` for general `==`/`!=`). |
 | `X12004` | `no-var` | `warn` | `suggestion` | Require `let` or `const` instead of `var`. |
 | `X12005` | `no-empty` | `warn` | `none` | Disallow empty block statements. |
 | `X12006` | `no-explicit-any` | `warn` | `suggestion` | Disallow explicit `any` type annotations. |
 | `X12007` | `no-unused-labels` | `warn` | `none` | Disallow unused statement labels. |
 | `X12008` | `no-shadow-restricted-names` | `error` | `none` | Disallow shadowing restricted global names. |
 | `X12009` | `no-duplicate-imports` | `warn` | `none` | Disallow duplicate module imports. |
+| `X12010` | `no-non-null-assertion` | `warn` | `none` | Disallow non-null assertions (`!`) in TypeScript. |
+| `X12011` | `prefer-const` | `warn` | `safe` | Require `const` for `let` bindings that are never reassigned (skips uninitialized `let`, ambient `declare let`, and Svelte 5 runes). |
+| `X12012` | `no-console` | `warn` | `none` | Disallow `console.log`/`debug`/`info`/`trace`/`dir`/`table`/`time`/`timeEnd` (allows `console.warn` and `console.error`). |
+| `X12013` | `explicit-function-return-type` | `warn` | `none` | Require explicit return types on named functions, class methods, and untyped top-level/exported arrow/function variables in TypeScript. |
+| `X12014` | `prefer-node-protocol` | `warn` | `safe` | Require the `node:` protocol prefix for Node.js built-in module imports. |
+| `X12015` | `no-useless-promise-resolve-reject` | `warn` | `none` | Disallow returning `Promise.resolve()` or `Promise.reject()` inside `async` functions. |
 | `X12998` | `lint/unknown-suppression` | `warn` | `suggestion` | Disallow unknown rule names in suppression directives. |
 | `X12999` | `lint/unused-suppression` | `warn` | `safe` | Disallow suppression directives that do not suppress any diagnostic. |
 
@@ -158,14 +166,14 @@ typos = false
 | `X15004` | `ts/no-unnecessary-condition` | `warn` | `none` | Disallow conditionals where types are always truthy or always falsy. |
 | `X15005` | `ts/switch-exhaustiveness` | `error` | `none` | Require `switch` statements over union types to be exhaustive. |
 | `X15006` | `ts/no-base-to-string` | `error` | `none` | Disallow stringifying objects that evaluate to `[object Object]`. |
-| `X15007` | `ts/return-await` | `warn` | `safe` | Enforce consistent returning of awaited Promises in `try`/`catch`. |
+| `X15007` | `ts/return-await` | `warn` | `safe` / `suggestion` | Enforce consistent returning of awaited Promises in `try`/`catch` (`safe` when removing redundant `return await` outside `try`; `suggestion` when inserting `await` inside `try`/`catch`). |
 | `X15008` | `ts/no-unnecessary-type-assertion` | `warn` | `safe` | Disallow type assertions that do not change the expression type. |
 
 ### Typos (`X16001`)
 
 | Code | Rule | Default | Fix | Summary |
 |---|---|---|---|---|
-| `X16001` | `typos/no-misspelling` | `warn` | `suggestion` | Flag common misspellings in identifiers, strings, and comments. |
+| `X16001` | `typos/no-misspelling` | `warn` | `safe` / `suggestion` / `none` | Flag common misspellings (`safe` in comments and markup prose; `suggestion` in identifiers; `none` in string literals). |
 
 ### Unused / Knip (`X17001..X17008`)
 

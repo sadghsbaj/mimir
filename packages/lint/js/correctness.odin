@@ -1561,3 +1561,140 @@ _pattern_has_empty_char_class :: proc "contextless" (pattern: string) -> bool {
 	}
 	return false
 }
+
+// =============================================================================
+// Rule 17: `no-invalid-remove-event-listener` (X10017)
+// =============================================================================
+
+@(private = "package")
+_check_invalid_remove_event_listener :: proc(l: ^_Linter, call: ^ast.Call_Expr) {
+	if !(.No_Invalid_Remove_Event_Listener in l.enabled) || call == nil || len(call.arguments) < 2 {
+		return
+	}
+	callee := ast.expr_without_parens(call.callee)
+	is_remove := false
+	#partial switch c in callee {
+	case ^ast.Static_Member_Expr:
+		is_remove = c != nil && c.property.name == "removeEventListener"
+	case ^ast.Computed_Member_Expr:
+		if c != nil {
+			if name, ok := _static_string_expr(c.expression); ok && name == "removeEventListener" {
+				is_remove = true
+			}
+		}
+	case ^ast.Ident_Ref:
+		is_remove = c != nil && c.name == "removeEventListener"
+	}
+	if !is_remove {
+		return
+	}
+
+	arg1, is_expr := ast.argument_as_expr(call.arguments[1])
+	if !is_expr {
+		return
+	}
+	cb := ast.expr_without_parens(arg1)
+	found_desc := ""
+	#partial switch f in cb {
+	case ^ast.Arrow_Function_Expr:
+		if f != nil {
+			found_desc = "inline arrow function"
+		}
+	case ^ast.Function_Node:
+		if f != nil {
+			found_desc = "inline function expression"
+		}
+	case ^ast.Call_Expr:
+		if f != nil && _is_bind_call(f) {
+			found_desc = ".bind() call"
+		}
+	}
+	if len(found_desc) == 0 {
+		return
+	}
+
+	_emit_diag(
+		l,
+		.No_Invalid_Remove_Event_Listener,
+		ast.expr_span(arg1),
+		expected = "stored listener function reference",
+		found    = found_desc,
+		hint     = "removeEventListener() with a fresh function or .bind() reference never matches the registered listener",
+	)
+}
+
+@(private = "file", require_results)
+_is_bind_call :: proc "contextless" (call: ^ast.Call_Expr) -> bool {
+	callee := ast.expr_without_parens(call.callee)
+	#partial switch c in callee {
+	case ^ast.Static_Member_Expr:
+		return c != nil && c.property.name == "bind"
+	case ^ast.Computed_Member_Expr:
+		if c != nil {
+			if name, ok := _static_string_expr(c.expression); ok {
+				return name == "bind"
+			}
+		}
+	}
+	return false
+}
+
+// =============================================================================
+// Rule 18: `throw-new-error` (X10018)
+// =============================================================================
+
+@(private = "package")
+_check_throw_new_error :: proc(l: ^_Linter, stmt: ^ast.Throw_Stmt) {
+	if !(.Throw_New_Error in l.enabled) || stmt == nil || stmt.argument == nil {
+		return
+	}
+	arg := ast.expr_without_parens(stmt.argument)
+	call, ok := arg.(^ast.Call_Expr)
+	if !ok || call == nil || call.optional {
+		return
+	}
+
+	ctor_name := ""
+	callee_u := ast.expr_without_parens(call.callee)
+	#partial switch c in callee_u {
+	case ^ast.Ident_Ref:
+		if c == nil || !is_builtin_error_ctor(c.name) {
+			return
+		}
+		// FP GUARD: Skip if locally shadowed by a custom variable/function in scope.
+		if l.sem != nil && !syntax.reference_id_is_none(c.reference_id) {
+			if !syntax.symbol_id_is_none(semantic.scoping_reference_symbol(&l.sem.scoping, c.reference_id)) {
+				return
+			}
+		}
+		ctor_name = c.name
+	case ^ast.Static_Member_Expr:
+		if c == nil || c.optional || !is_builtin_error_ctor(c.property.name) {
+			return
+		}
+		obj, is_id := ast.expr_without_parens(c.object).(^ast.Ident_Ref)
+		if !is_id || obj == nil || obj.name != "globalThis" {
+			return
+		}
+		ctor_name = c.property.name
+	case:
+		return
+	}
+
+	callee_span := ast.expr_span(call.callee)
+	has_fix := sp.is_valid(callee_span)
+	fix_span := sp.empty_at(callee_span.start) if has_fix else sp.SPAN_NONE
+
+	_emit_diag(
+		l,
+		.Throw_New_Error,
+		call.span,
+		expected        = "new Error(...)",
+		found           = ctor_name,
+		hint            = "use the new operator when throwing a built-in Error constructor",
+		has_fix         = has_fix,
+		fix_span        = fix_span,
+		fix_replacement = "new ",
+		fix_safety      = .Safe,
+	)
+}

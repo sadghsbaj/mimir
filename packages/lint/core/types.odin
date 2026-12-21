@@ -10,23 +10,25 @@ LINT_CODE_MAX   :: u16(18999)
 PLUGIN_CODE_MIN :: u16(18001)
 PLUGIN_CODE_MAX :: u16(18999)
 
-// JS/TS Correctness (10001..=10016).
-DIAG_X_LINT_NO_UNDEF                  :: diag.Diag_Code(10001)
-DIAG_X_LINT_NO_UNREACHABLE            :: diag.Diag_Code(10002)
-DIAG_X_LINT_NO_CONSTANT_CONDITION     :: diag.Diag_Code(10003)
-DIAG_X_LINT_NO_COMPARE_NEG_ZERO       :: diag.Diag_Code(10004)
-DIAG_X_LINT_USE_ISNAN                 :: diag.Diag_Code(10005)
-DIAG_X_LINT_VALID_TYPEOF              :: diag.Diag_Code(10006)
-DIAG_X_LINT_NO_SELF_ASSIGN            :: diag.Diag_Code(10007)
-DIAG_X_LINT_NO_SELF_COMPARE           :: diag.Diag_Code(10008)
-DIAG_X_LINT_NO_DUPE_KEYS              :: diag.Diag_Code(10009)
-DIAG_X_LINT_NO_DUPE_CASE              :: diag.Diag_Code(10010)
-DIAG_X_LINT_NO_FALLTHROUGH            :: diag.Diag_Code(10011)
-DIAG_X_LINT_NO_UNSAFE_FINALLY         :: diag.Diag_Code(10012)
-DIAG_X_LINT_NO_UNSAFE_NEGATION        :: diag.Diag_Code(10013)
-DIAG_X_LINT_NO_ASYNC_PROMISE_EXECUTOR :: diag.Diag_Code(10014)
-DIAG_X_LINT_NO_COND_ASSIGN            :: diag.Diag_Code(10015)
-DIAG_X_LINT_NO_EMPTY_CHARACTER_CLASS  :: diag.Diag_Code(10016)
+// JS/TS Correctness (10001..=10018).
+DIAG_X_LINT_NO_UNDEF                         :: diag.Diag_Code(10001)
+DIAG_X_LINT_NO_UNREACHABLE                   :: diag.Diag_Code(10002)
+DIAG_X_LINT_NO_CONSTANT_CONDITION            :: diag.Diag_Code(10003)
+DIAG_X_LINT_NO_COMPARE_NEG_ZERO              :: diag.Diag_Code(10004)
+DIAG_X_LINT_USE_ISNAN                        :: diag.Diag_Code(10005)
+DIAG_X_LINT_VALID_TYPEOF                     :: diag.Diag_Code(10006)
+DIAG_X_LINT_NO_SELF_ASSIGN                   :: diag.Diag_Code(10007)
+DIAG_X_LINT_NO_SELF_COMPARE                  :: diag.Diag_Code(10008)
+DIAG_X_LINT_NO_DUPE_KEYS                     :: diag.Diag_Code(10009)
+DIAG_X_LINT_NO_DUPE_CASE                     :: diag.Diag_Code(10010)
+DIAG_X_LINT_NO_FALLTHROUGH                   :: diag.Diag_Code(10011)
+DIAG_X_LINT_NO_UNSAFE_FINALLY                :: diag.Diag_Code(10012)
+DIAG_X_LINT_NO_UNSAFE_NEGATION               :: diag.Diag_Code(10013)
+DIAG_X_LINT_NO_ASYNC_PROMISE_EXECUTOR        :: diag.Diag_Code(10014)
+DIAG_X_LINT_NO_COND_ASSIGN                   :: diag.Diag_Code(10015)
+DIAG_X_LINT_NO_EMPTY_CHARACTER_CLASS         :: diag.Diag_Code(10016)
+DIAG_X_LINT_NO_INVALID_REMOVE_EVENT_LISTENER :: diag.Diag_Code(10017)
+DIAG_X_LINT_THROW_NEW_ERROR                  :: diag.Diag_Code(10018)
 
 // Security (11001..=11008).
 DIAG_X_LINT_SECURITY_NO_EVAL             :: diag.Diag_Code(11001)
@@ -38,18 +40,24 @@ DIAG_X_LINT_SECURITY_NO_PROTO_POLLUTION  :: diag.Diag_Code(11006)
 DIAG_X_LINT_SECURITY_NO_SHELL_INJECTION  :: diag.Diag_Code(11007)
 DIAG_X_LINT_SECURITY_NO_TARGET_BLANK     :: diag.Diag_Code(11008)
 
-// JS/TS Suspicious (12001..=12009) and suppression meta (12998..=12999).
-DIAG_X_LINT_NO_UNUSED_VARS             :: diag.Diag_Code(12001)
-DIAG_X_LINT_NO_DEBUGGER                :: diag.Diag_Code(12002)
-DIAG_X_LINT_EQEQEQ                     :: diag.Diag_Code(12003)
-DIAG_X_LINT_NO_VAR                     :: diag.Diag_Code(12004)
-DIAG_X_LINT_NO_EMPTY                   :: diag.Diag_Code(12005)
-DIAG_X_LINT_NO_EXPLICIT_ANY            :: diag.Diag_Code(12006)
-DIAG_X_LINT_NO_UNUSED_LABELS           :: diag.Diag_Code(12007)
-DIAG_X_LINT_NO_SHADOW_RESTRICTED_NAMES :: diag.Diag_Code(12008)
-DIAG_X_LINT_NO_DUPLICATE_IMPORTS       :: diag.Diag_Code(12009)
-DIAG_X_LINT_UNKNOWN_SUPPRESSION        :: diag.Diag_Code(12998)
-DIAG_X_LINT_UNUSED_SUPPRESSION         :: diag.Diag_Code(12999)
+// JS/TS Suspicious (12001..=12015) and suppression meta (12998..=12999).
+DIAG_X_LINT_NO_UNUSED_VARS                   :: diag.Diag_Code(12001)
+DIAG_X_LINT_NO_DEBUGGER                      :: diag.Diag_Code(12002)
+DIAG_X_LINT_EQEQEQ                           :: diag.Diag_Code(12003)
+DIAG_X_LINT_NO_VAR                           :: diag.Diag_Code(12004)
+DIAG_X_LINT_NO_EMPTY                         :: diag.Diag_Code(12005)
+DIAG_X_LINT_NO_EXPLICIT_ANY                  :: diag.Diag_Code(12006)
+DIAG_X_LINT_NO_UNUSED_LABELS                 :: diag.Diag_Code(12007)
+DIAG_X_LINT_NO_SHADOW_RESTRICTED_NAMES       :: diag.Diag_Code(12008)
+DIAG_X_LINT_NO_DUPLICATE_IMPORTS             :: diag.Diag_Code(12009)
+DIAG_X_LINT_NO_NON_NULL_ASSERTION            :: diag.Diag_Code(12010)
+DIAG_X_LINT_PREFER_CONST                     :: diag.Diag_Code(12011)
+DIAG_X_LINT_NO_CONSOLE                       :: diag.Diag_Code(12012)
+DIAG_X_LINT_EXPLICIT_FUNCTION_RETURN_TYPE    :: diag.Diag_Code(12013)
+DIAG_X_LINT_PREFER_NODE_PROTOCOL             :: diag.Diag_Code(12014)
+DIAG_X_LINT_NO_USELESS_PROMISE_RESOLVE_REJECT :: diag.Diag_Code(12015)
+DIAG_X_LINT_UNKNOWN_SUPPRESSION              :: diag.Diag_Code(12998)
+DIAG_X_LINT_UNUSED_SUPPRESSION               :: diag.Diag_Code(12999)
 
 // Performance (13001..=13005).
 DIAG_X_LINT_PERF_NO_AWAIT_IN_LOOP       :: diag.Diag_Code(13001)
@@ -120,7 +128,9 @@ DIAG_X_LINT_PLUGIN_MAX          :: diag.Diag_Code(18999)
 #assert(u16(DIAG_X_LINT_NO_UNSAFE_NEGATION) < u16(DIAG_X_LINT_NO_ASYNC_PROMISE_EXECUTOR))
 #assert(u16(DIAG_X_LINT_NO_ASYNC_PROMISE_EXECUTOR) < u16(DIAG_X_LINT_NO_COND_ASSIGN))
 #assert(u16(DIAG_X_LINT_NO_COND_ASSIGN) < u16(DIAG_X_LINT_NO_EMPTY_CHARACTER_CLASS))
-#assert(u16(DIAG_X_LINT_NO_EMPTY_CHARACTER_CLASS) < u16(DIAG_X_LINT_SECURITY_NO_EVAL))
+#assert(u16(DIAG_X_LINT_NO_EMPTY_CHARACTER_CLASS) < u16(DIAG_X_LINT_NO_INVALID_REMOVE_EVENT_LISTENER))
+#assert(u16(DIAG_X_LINT_NO_INVALID_REMOVE_EVENT_LISTENER) < u16(DIAG_X_LINT_THROW_NEW_ERROR))
+#assert(u16(DIAG_X_LINT_THROW_NEW_ERROR) < u16(DIAG_X_LINT_SECURITY_NO_EVAL))
 #assert(u16(DIAG_X_LINT_SECURITY_NO_EVAL) < u16(DIAG_X_LINT_SECURITY_NO_REDOS))
 #assert(u16(DIAG_X_LINT_SECURITY_NO_REDOS) < u16(DIAG_X_LINT_SECURITY_NO_HARDCODED_SECRET))
 #assert(u16(DIAG_X_LINT_SECURITY_NO_HARDCODED_SECRET) < u16(DIAG_X_LINT_SECURITY_NO_INNER_HTML))
@@ -137,7 +147,13 @@ DIAG_X_LINT_PLUGIN_MAX          :: diag.Diag_Code(18999)
 #assert(u16(DIAG_X_LINT_NO_EXPLICIT_ANY) < u16(DIAG_X_LINT_NO_UNUSED_LABELS))
 #assert(u16(DIAG_X_LINT_NO_UNUSED_LABELS) < u16(DIAG_X_LINT_NO_SHADOW_RESTRICTED_NAMES))
 #assert(u16(DIAG_X_LINT_NO_SHADOW_RESTRICTED_NAMES) < u16(DIAG_X_LINT_NO_DUPLICATE_IMPORTS))
-#assert(u16(DIAG_X_LINT_NO_DUPLICATE_IMPORTS) < u16(DIAG_X_LINT_UNKNOWN_SUPPRESSION))
+#assert(u16(DIAG_X_LINT_NO_DUPLICATE_IMPORTS) < u16(DIAG_X_LINT_NO_NON_NULL_ASSERTION))
+#assert(u16(DIAG_X_LINT_NO_NON_NULL_ASSERTION) < u16(DIAG_X_LINT_PREFER_CONST))
+#assert(u16(DIAG_X_LINT_PREFER_CONST) < u16(DIAG_X_LINT_NO_CONSOLE))
+#assert(u16(DIAG_X_LINT_NO_CONSOLE) < u16(DIAG_X_LINT_EXPLICIT_FUNCTION_RETURN_TYPE))
+#assert(u16(DIAG_X_LINT_EXPLICIT_FUNCTION_RETURN_TYPE) < u16(DIAG_X_LINT_PREFER_NODE_PROTOCOL))
+#assert(u16(DIAG_X_LINT_PREFER_NODE_PROTOCOL) < u16(DIAG_X_LINT_NO_USELESS_PROMISE_RESOLVE_REJECT))
+#assert(u16(DIAG_X_LINT_NO_USELESS_PROMISE_RESOLVE_REJECT) < u16(DIAG_X_LINT_UNKNOWN_SUPPRESSION))
 #assert(u16(DIAG_X_LINT_UNKNOWN_SUPPRESSION) < u16(DIAG_X_LINT_UNUSED_SUPPRESSION))
 #assert(u16(DIAG_X_LINT_UNUSED_SUPPRESSION) < u16(DIAG_X_LINT_PERF_NO_AWAIT_IN_LOOP))
 #assert(u16(DIAG_X_LINT_PERF_NO_AWAIT_IN_LOOP) < u16(DIAG_X_LINT_PERF_NO_ACCUMULATING_SPREAD))
@@ -182,9 +198,9 @@ DIAG_X_LINT_PLUGIN_MAX          :: diag.Diag_Code(18999)
 #assert(u16(DIAG_X_LINT_PLUGIN_DEFAULT) < u16(DIAG_X_LINT_PLUGIN_MAX))
 #assert(u16(DIAG_X_LINT_PLUGIN_MAX) == LINT_CODE_MAX)
 
-// Dense identifier for all 67 configurable built-in lint rules (65 domain rules + 2 suppression meta rules).
+// Dense identifier for all 75 configurable built-in lint rules (73 domain rules + 2 suppression meta rules).
 Rule_Id :: enum u16 {
-	// JS/TS Correctness (16).
+	// JS/TS Correctness (18).
 	No_Undef,
 	No_Unreachable,
 	No_Constant_Condition,
@@ -201,6 +217,8 @@ Rule_Id :: enum u16 {
 	No_Async_Promise_Executor,
 	No_Cond_Assign,
 	No_Empty_Character_Class,
+	No_Invalid_Remove_Event_Listener,
+	Throw_New_Error,
 
 	// Security (8).
 	Security_No_Eval,
@@ -212,7 +230,7 @@ Rule_Id :: enum u16 {
 	Security_No_Shell_Injection,
 	Security_No_Target_Blank,
 
-	// JS/TS Suspicious (9).
+	// JS/TS Suspicious (15).
 	No_Unused_Vars,
 	No_Debugger,
 	Eqeqeq,
@@ -222,6 +240,12 @@ Rule_Id :: enum u16 {
 	No_Unused_Labels,
 	No_Shadow_Restricted_Names,
 	No_Duplicate_Imports,
+	No_Non_Null_Assertion,
+	Prefer_Const,
+	No_Console,
+	Explicit_Function_Return_Type,
+	Prefer_Node_Protocol,
+	No_Useless_Promise_Resolve_Reject,
 
 	// Suppression Meta (2).
 	Lint_Unknown_Suppression,
@@ -270,7 +294,7 @@ Rule_Id :: enum u16 {
 	Unused_Unresolved_Imports,
 }
 
-#assert(len(Rule_Id) == 67)
+#assert(len(Rule_Id) == 75)
 
 Rule_Domain :: enum u8 {
 	JS,

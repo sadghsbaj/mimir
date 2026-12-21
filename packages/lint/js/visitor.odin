@@ -101,7 +101,7 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 		}
 		switch init in s.init {
 		case ^ast.Variable_Declaration:
-			_visit_var_decl(l, init)
+			_visit_var_decl(l, init, false, false)
 		case ast.Expr:
 			_visit_expr(l, init, false)
 		}
@@ -122,7 +122,7 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 		}
 		switch left in s.left {
 		case ^ast.Variable_Declaration:
-			_visit_var_decl(l, left)
+			_visit_var_decl(l, left, true, false)
 		case ast.Assign_Target:
 			_visit_assign_target(l, left)
 		}
@@ -136,7 +136,7 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 		}
 		switch left in s.left {
 		case ^ast.Variable_Declaration:
-			_visit_var_decl(l, left)
+			_visit_var_decl(l, left, true, false)
 		case ast.Assign_Target:
 			_visit_assign_target(l, left)
 		}
@@ -162,6 +162,9 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 		}
 		_check_unsafe_finally_return_or_throw(l, s.span, "return")
 		if s.argument != nil {
+			if l.in_async_fn {
+				_check_useless_promise_resolve_reject(l, s.argument)
+			}
 			_visit_expr(l, s.argument, false)
 		}
 	case ^ast.Throw_Stmt:
@@ -169,6 +172,7 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 			return
 		}
 		_check_unsafe_finally_return_or_throw(l, s.span, "throw")
+		_check_throw_new_error(l, s)
 		_visit_expr(l, s.argument, false)
 	case ^ast.With_Stmt:
 		if s == nil {
@@ -242,7 +246,7 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 	case ^ast.Debugger_Stmt:
 		_check_no_debugger(l, s, is_in_list)
 	case ^ast.Variable_Declaration:
-		_visit_var_decl(l, s)
+		_visit_var_decl(l, s, false, false)
 	case ^ast.Function_Node:
 		_visit_function(l, s)
 	case ^ast.Class_Node:
@@ -333,11 +337,15 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 	case ^ast.Ts_Import_Equals_Declaration:
 		if s != nil {
 			_check_shadow_restricted_ident(l, s.name)
+			if ext, ok := s.module_reference.(^ast.Ts_External_Module_Reference); ok && ext != nil {
+				_check_prefer_node_protocol_lit(l, ext.expression)
+			}
 		}
 	case ^ast.Import_Declaration:
 		if s == nil {
 			return
 		}
+		_check_prefer_node_protocol_lit(l, s.source)
 		for spec in s.specifiers {
 			switch sp_item in spec {
 			case ^ast.Import_Specifier:
@@ -362,7 +370,7 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 		_mark_decl_exempt(l, s.declaration)
 		switch d in s.declaration {
 		case ^ast.Variable_Declaration:
-			_visit_var_decl(l, d)
+			_visit_var_decl(l, d, false, true)
 		case ^ast.Function_Node:
 			_visit_function(l, d)
 		case ^ast.Class_Node:
@@ -390,7 +398,15 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 				_check_no_undef(l, id, false)
 			}
 		}
-	case ^ast.Export_From_Declaration, ^ast.Export_All_Declaration, ^ast.Ts_Namespace_Export_Declaration:
+	case ^ast.Export_From_Declaration:
+		if s != nil {
+			_check_prefer_node_protocol_lit(l, s.source)
+		}
+	case ^ast.Export_All_Declaration:
+		if s != nil {
+			_check_prefer_node_protocol_lit(l, s.source)
+		}
+	case ^ast.Ts_Namespace_Export_Declaration:
 		return
 	case ^ast.Export_Default_Declaration:
 		if s == nil {
@@ -423,7 +439,12 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 }
 
 @(private = "file")
-_visit_var_decl :: proc(l: ^_Linter, decl: ^ast.Variable_Declaration) {
+_visit_var_decl :: proc(
+	l: ^_Linter,
+	decl: ^ast.Variable_Declaration,
+	is_for_in_or_of: bool,
+	is_exported: bool,
+) {
 	if decl == nil || l.stopped {
 		return
 	}
@@ -431,6 +452,8 @@ _visit_var_decl :: proc(l: ^_Linter, decl: ^ast.Variable_Declaration) {
 		l.ambient_depth += 1
 	}
 	_check_no_var(l, decl)
+	_check_prefer_const(l, decl, is_for_in_or_of, is_exported)
+	_check_explicit_var_fn_return_type(l, decl, is_for_in_or_of)
 	for &vd in decl.declarations {
 		if l.ambient_depth > 0 {
 			_mark_pattern_exempt(l, vd.binding)
@@ -467,6 +490,7 @@ _visit_function :: proc(l: ^_Linter, fn: ^ast.Function_Node) {
 		_mark_type_params_exempt(l, fn.type_parameters)
 	}
 	_check_shadow_restricted_ident(l, fn.name)
+	_check_explicit_fn_decl_return_type(l, fn)
 	_visit_ts_type_params(l, fn.type_parameters)
 	if fn.this_param != nil && fn.this_param.type_annotation != nil {
 		_visit_ts_type(l, fn.this_param.type_annotation)
@@ -507,6 +531,9 @@ _visit_arrow :: proc(l: ^_Linter, arrow: ^ast.Arrow_Function_Expr) {
 			_visit_stmt_list(l, body.statements)
 		}
 	case ast.Expr:
+		if l.in_async_fn {
+			_check_useless_promise_resolve_reject(l, body)
+		}
 		_visit_expr(l, body, false)
 	}
 	l.fn_depth -= 1
@@ -608,6 +635,7 @@ _visit_class :: proc(l: ^_Linter, cls: ^ast.Class_Node) {
 					}
 				}
 				if el.value != nil {
+					_check_explicit_method_return_type(l, el)
 					if (.Abstract in el.flags) || el.value.body == nil {
 						_mark_params_exempt(l, el.value.params)
 						_mark_type_params_exempt(l, el.value.type_parameters)
@@ -754,6 +782,7 @@ _visit_assign_target :: proc(l: ^_Linter, target: ast.Assign_Target) {
 		}
 	case ^ast.Ts_Non_Null_Expr:
 		if t != nil {
+			_check_no_non_null_assertion(l, t)
 			_visit_expr(l, t.expression, false)
 		}
 	case ^ast.Ts_Type_Assertion:
@@ -949,6 +978,9 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 			return
 		}
 		_check_security_call(l, e)
+		_check_invalid_remove_event_listener(l, e)
+		_check_no_console(l, e)
+		_check_prefer_node_protocol_require(l, e)
 		if l.in_async_fn {
 			_check_sync_fs_in_async(l, e)
 		}
@@ -1080,6 +1112,7 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 		}
 	case ^ast.Import_Expr:
 		if e != nil {
+			_check_prefer_node_protocol_expr(l, e.source)
 			_visit_expr(l, e.source, false)
 			if e.options != nil {
 				_visit_expr(l, e.options, false)
@@ -1108,6 +1141,7 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 		}
 	case ^ast.Ts_Non_Null_Expr:
 		if e != nil {
+			_check_no_non_null_assertion(l, e)
 			_visit_expr(l, e.expression, false)
 		}
 	case ^ast.Ts_Instantiation_Expr:
@@ -1215,6 +1249,7 @@ _visit_simple_assign_target :: proc(l: ^_Linter, target: ast.Simple_Assign_Targe
 		}
 	case ^ast.Ts_Non_Null_Expr:
 		if t != nil {
+			_check_no_non_null_assertion(l, t)
 			_visit_expr(l, t.expression, false)
 		}
 	case ^ast.Ts_Type_Assertion:
