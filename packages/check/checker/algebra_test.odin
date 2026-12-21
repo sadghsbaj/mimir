@@ -2,6 +2,7 @@ package checker
 
 import "core:log"
 import "core:os"
+import "core:strings"
 import "core:testing"
 import "mimir:diag"
 import binder "mimir_check:binder"
@@ -72,7 +73,6 @@ _find_ts_lib_dir :: proc() -> (dir: string, owned: bool, ok: bool) {
 	candidates := [?]string{
 		"references/typescript/src/lib",
 		"../../../references/typescript/src/lib",
-		"/home/Schaefer/lab/fast-lint/references/typescript/src/lib",
 	}
 	for c in candidates {
 		if os.is_dir(c) {
@@ -85,6 +85,17 @@ _find_ts_lib_dir :: proc() -> (dir: string, owned: bool, ok: bool) {
 			return env_dir, true, true
 		}
 		delete(env_dir, context.allocator)
+	}
+	env_refs, refs_found := os.lookup_env("MIMIR_REFERENCES_DIR", context.allocator)
+	if refs_found {
+		defer delete(env_refs, context.allocator)
+		if len(env_refs) > 0 {
+			joined, _ := strings.concatenate({env_refs, "/typescript/src/lib"}, context.allocator)
+			if os.is_dir(joined) {
+				return joined, true, true
+			}
+			delete(joined, context.allocator)
+		}
 	}
 	return "", false, false
 }

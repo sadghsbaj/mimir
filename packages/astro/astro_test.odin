@@ -892,12 +892,21 @@ const x = 1;
 			if rerr == nil {
 				path = alt
 			} else {
-				wt_alt, _ := strings.concatenate({"/home/Schaefer/lab/fast-lint/", rel_path}, arena.allocator(&env.a))
-				data, rerr = os.read_entire_file(wt_alt, arena.allocator(&env.a))
+				env_refs, has_env := os.lookup_env("MIMIR_REFERENCES_DIR", context.allocator)
+				defer if has_env {
+					delete(env_refs, context.allocator)
+				}
+				if has_env && len(env_refs) > 0 {
+					trimmed := strings.trim_prefix(rel_path, "references/")
+					env_alt, _ := strings.concatenate({env_refs, "/", trimmed}, arena.allocator(&env.a))
+					data, rerr = os.read_entire_file(env_alt, arena.allocator(&env.a))
+					if rerr == nil {
+						path = env_alt
+					}
+				}
 				if rerr != nil {
 					continue
 				}
-				path = wt_alt
 			}
 		}
 		parsed_fixtures += 1

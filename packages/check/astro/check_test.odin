@@ -747,13 +747,31 @@ const bad: number = "not_num";
 test_e2e_astro_prelude_merges_with_official_ts_libs :: proc(t: ^testing.T) {
 	candidate_lib_dirs := [2]string{
 		"references/typescript/src/lib",
-		"/home/Schaefer/lab/fast-lint/references/typescript/src/lib",
+		"../../../references/typescript/src/lib",
 	}
 	lib_dir := ""
+	lib_dir_owned := false
+	defer if lib_dir_owned {
+		delete(lib_dir, context.allocator)
+	}
 	for d in candidate_lib_dirs {
 		if os.exists(d) {
 			lib_dir = d
 			break
+		}
+	}
+	if len(lib_dir) == 0 {
+		if env_refs, has_env := os.lookup_env("MIMIR_REFERENCES_DIR", context.allocator); has_env {
+			defer delete(env_refs, context.allocator)
+			if len(env_refs) > 0 {
+				env_path, _ := strings.concatenate({env_refs, "/typescript/src/lib"}, context.allocator)
+				if os.exists(env_path) {
+					lib_dir = env_path
+					lib_dir_owned = true
+				} else {
+					delete(env_path, context.allocator)
+				}
+			}
 		}
 	}
 	if len(lib_dir) == 0 {

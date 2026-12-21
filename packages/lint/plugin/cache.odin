@@ -317,11 +317,16 @@ _resolve_odin_exe :: proc(odin_exe: string, alloc: mem.Allocator) -> string {
 		return found
 	}
 
-	when ODIN_OS == .Linux {
-		FALLBACK :: "/home/Schaefer/.local/bin/odin"
-		if os.is_file(FALLBACK) {
-			cloned, _ := strings.clone(FALLBACK, alloc)
-			return cloned
+	when ODIN_OS != .Windows {
+		if home, ok := os.lookup_env("HOME", alloc); ok {
+			defer delete(home, alloc)
+			if len(home) > 0 {
+				candidate, _ := strings.concatenate({home, "/.local/bin/odin"}, alloc)
+				if os.is_file(candidate) {
+					return candidate
+				}
+				delete(candidate, alloc)
+			}
 		}
 	}
 

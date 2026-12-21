@@ -430,16 +430,34 @@ const count = 5;
 
 @(test)
 test_lower_official_astro_compiler_rs_corpus_sweep :: proc(t: ^testing.T) {
-	// Support both main repo and git worktree paths.
+	// Support running from repo root, package dir, or MIMIR_REFERENCES_DIR.
 	candidate_roots := [2]string{
 		"references/astro-compiler-rs",
-		"/home/Schaefer/lab/fast-lint/references/astro-compiler-rs",
+		"../../../references/astro-compiler-rs",
 	}
 	corpus_root := ""
+	corpus_root_owned := false
+	defer if corpus_root_owned {
+		delete(corpus_root, context.allocator)
+	}
 	for r in candidate_roots {
 		if os.exists(r) {
 			corpus_root = r
 			break
+		}
+	}
+	if len(corpus_root) == 0 {
+		if env_refs, has_env := os.lookup_env("MIMIR_REFERENCES_DIR", context.allocator); has_env {
+			defer delete(env_refs, context.allocator)
+			if len(env_refs) > 0 {
+				env_path, _ := strings.concatenate({env_refs, "/astro-compiler-rs"}, context.allocator)
+				if os.exists(env_path) {
+					corpus_root = env_path
+					corpus_root_owned = true
+				} else {
+					delete(env_path, context.allocator)
+				}
+			}
 		}
 	}
 	if len(corpus_root) == 0 {

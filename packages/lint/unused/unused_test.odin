@@ -1000,8 +1000,36 @@ export interface Props { title?: string }
 
 @(test)
 test_redteam_real_knip_fixtures :: proc(t: ^testing.T) {
-	knip_fixtures := "/home/Schaefer/lab/fast-lint/references/knip/packages/knip/fixtures"
-	if !os.is_directory(knip_fixtures) {
+	candidate_dirs := [2]string{
+		"references/knip/packages/knip/fixtures",
+		"../../../references/knip/packages/knip/fixtures",
+	}
+	knip_fixtures := ""
+	knip_fixtures_owned := false
+	defer if knip_fixtures_owned {
+		delete(knip_fixtures, context.allocator)
+	}
+	for d in candidate_dirs {
+		if os.is_directory(d) {
+			knip_fixtures = d
+			break
+		}
+	}
+	if len(knip_fixtures) == 0 {
+		if env_refs, has_env := os.lookup_env("MIMIR_REFERENCES_DIR", context.allocator); has_env {
+			defer delete(env_refs, context.allocator)
+			if len(env_refs) > 0 {
+				env_path, _ := strings.concatenate({env_refs, "/knip/packages/knip/fixtures"}, context.allocator)
+				if os.is_directory(env_path) {
+					knip_fixtures = env_path
+					knip_fixtures_owned = true
+				} else {
+					delete(env_path, context.allocator)
+				}
+			}
+		}
+	}
+	if len(knip_fixtures) == 0 {
 		return
 	}
 

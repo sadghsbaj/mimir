@@ -14,39 +14,21 @@
 | **Fedora 43** (`fedora`) | Ryzen 5 7600 (6P/12L x86_64, 30.5 GiB RAM) | `/home/colin/Main/01_programming/01_projects/01_current_projects/mimir` | `/home/colin/.local/bin/mimir`, `/home/colin/.config/mimir/` |
 | **Pi 5** (`pi5` / `raspiserver`) | ARM64 Linux (4C/4L, 7.8 GiB RAM) | **New:** `/home/Schaefer/apps/mimir` *(migrating from `/home/Schaefer/lab/fast-lint`)* | `/home/Schaefer/.local/bin/mimir`, `/home/Schaefer/.config/mimir/` |
 
-### Exact Places Referencing `/home/Schaefer/lab/fast-lint` (Action Items After Migration)
+### Migration Status (`/home/Schaefer/lab/fast-lint` -> `/home/Schaefer/apps/mimir`)
 
-1. **Fedora benchmark peer config (outside Git — MUST update for cross-machine benchmarks):**
-   - File on Fedora: `~/.config/mimir/bench-hosts.json` (currently has `"repo": "/home/Schaefer/lab/fast-lint"`).
-   - Update on Fedora:
-     ```bash
-     python3 bench/suite/runner.py init-host \
-       --self-id ryzen5-7600-x86_64 \
-       --peer-id pi5-arm64 \
-       --peer-ssh pi5 \
-       --peer-repo /home/Schaefer/apps/mimir
-     ```
-   - Pi 5's `~/.config/mimir/bench-hosts.json` already points to Fedora's correct path (`/home/colin/Main/01_programming/01_projects/01_current_projects/mimir`) and needs no change.
-   - Verify with `make bench-doctor` on both hosts.
+1. **Fedora benchmark peer config (`~/.config/mimir/bench-hosts.json`):**
+   - **DONE** — updated on Fedora to `"repo": "/home/Schaefer/apps/mimir"`.
+   - Pi 5's `~/.config/mimir/bench-hosts.json` already points to Fedora's correct path (`/home/colin/Main/01_programming/01_projects/01_current_projects/mimir`).
+   - After cloning on Pi 5 into `/home/Schaefer/apps/mimir`, verify with `make bench-doctor` on both hosts.
 
-2. **7 Odin test files with hardcoded worktree fallback paths to `references/` (inside Git):**
-   - `packages/astro/astro_test.odin:895`
-   - `packages/astro/fuzz_test.odin:305`
-   - `packages/check/astro/check_test.odin:750`
-   - `packages/check/astro/lower_test.odin:436`
-   - `packages/check/binder/binder_test.odin:782`
-   - `packages/check/checker/algebra_test.odin:75`
-   - `packages/lint/unused/unused_test.odin:1003`
-   - *Recommended cleanup:* Replace `/home/Schaefer/lab/fast-lint/...` fallbacks with portable `MIMIR_REFERENCES_DIR` env lookup + relative `references/...` / repo-root discovery (no user-specific absolute paths).
+2. **Codebase path portability (all hardcoded `/home/Schaefer/...` paths removed):**
+   - **DONE** — all 7 test files (`astro_test`, `fuzz_test`, `check/astro/{check,lower}_test`, `binder_test`, `algebra_test`, `unused_test`) now use portable relative paths + `MIMIR_REFERENCES_DIR` (and `MIMIR_TS_LIB_DIR`).
+   - **DONE** — `packages/lint/plugin/cache.odin` and `scripts/common.sh` now fall back to `$HOME/.local/bin/odin` instead of `/home/Schaefer/.local/bin/odin`.
 
-3. **2 Odin compiler fallback paths (harmless if `odin` is in `PATH`, worth making `$HOME`-relative):**
-   - `packages/lint/plugin/cache.odin:321` (`FALLBACK :: "/home/Schaefer/.local/bin/odin"`)
-   - `scripts/common.sh:14-17` (`/home/Schaefer/.local/bin/odin`)
-
-4. **Gitignored `references/` directory (for benchmarks & optional conformance tests):**
+3. **Gitignored `references/` directory (for benchmarks & optional conformance tests):**
    - Not tracked in Git (`.gitignore`). After cloning into `~/apps/mimir`, either move/copy `references/` from the old checkout or re-fetch via `make refs REFS=all`.
 
-5. **Path-independent items (require NO changes):**
+4. **Path-independent items (require NO changes):**
    - `~/.local/bin/mimir` and `~/.config/mimir/{mimir.toml,fmt/css-order.toml,fmt/import-order.toml}`
    - `~/.cache/mimir-bench/` (benchmark fixtures, compiled competitor drivers, and tar-sync work dir)
    - `Makefile`, `scripts/build.sh`, `scripts/check.sh`, `scripts/test.sh`, `scripts/asan.sh` (all relative to repo root).
@@ -124,8 +106,9 @@
 ## 4. Backlog & Future Roadmap (Not Yet Built)
 
 ### Immediate Post-Migration Hygiene (Small, High Value)
-- [ ] Update Fedora `~/.config/mimir/bench-hosts.json` to `/home/Schaefer/apps/mimir` and verify `make bench-doctor`.
-- [ ] Replace the 7 hardcoded `/home/Schaefer/lab/fast-lint/...` test fallback paths and 2 `/home/Schaefer/.local/bin/odin` fallbacks with portable relative / `$HOME` / `MIMIR_REFERENCES_DIR` lookup.
+- [x] Update Fedora `~/.config/mimir/bench-hosts.json` to `/home/Schaefer/apps/mimir`.
+- [x] Replace the 7 hardcoded `/home/Schaefer/lab/fast-lint/...` test fallback paths and 2 `/home/Schaefer/.local/bin/odin` fallbacks with portable relative / `$HOME` / `MIMIR_REFERENCES_DIR` lookup.
+- [ ] Clone repo into `/home/Schaefer/apps/mimir` on Pi 5, move/refetch `references/`, and verify `make bench-doctor` on both hosts.
 - [ ] Re-run real-world validation on the Svelte 5 test project for `mimir check` (`e2c5b99`) and `mimir fmt` (`cb0c31c`).
 - [ ] Refresh per-host benchmark baselines (`bench/baselines/*.json`) after the recent `check`, `fmt`, and `lint` upgrades.
 

@@ -11,10 +11,10 @@ if [[ -n "${ODIN:-}" ]]; then
 	fi
 elif command -v odin >/dev/null 2>&1; then
 	ODIN="$(command -v odin)"
-elif [[ -x "/home/Schaefer/.local/bin/odin" ]]; then
-	ODIN="/home/Schaefer/.local/bin/odin"
+elif [[ -n "${HOME:-}" && -x "${HOME}/.local/bin/odin" ]]; then
+	ODIN="${HOME}/.local/bin/odin"
 else
-	echo "error: odin compiler not found in PATH or /home/Schaefer/.local/bin/odin" >&2
+	echo "error: odin compiler not found in PATH or ${HOME:-~}/.local/bin/odin" >&2
 	exit 1
 fi
 export ODIN

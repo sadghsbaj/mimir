@@ -3,6 +3,7 @@ package binder
 import "core:log"
 import "core:mem"
 import "core:os"
+import "core:strings"
 import "core:testing"
 import "mimir:arena"
 import "mimir:ast"
@@ -776,22 +777,35 @@ test_multi_file_linking_aliases_augmentations_and_cycles :: proc(t: ^testing.T) 
 // =============================================================================
 
 @(private = "file")
-find_ts_ref_root :: proc() -> (string, bool) {
+find_ts_ref_root :: proc() -> (dir: string, owned: bool, ok: bool) {
 	candidates := [?]string{
 		"references/typescript/src",
-		"/home/Schaefer/lab/fast-lint/references/typescript/src",
+		"../../../references/typescript/src",
 	}
 	for c in candidates {
 		if os.exists(c) {
-			return c, true
+			return c, false, true
 		}
 	}
-	return "", false
+	if env_refs, has_env := os.lookup_env("MIMIR_REFERENCES_DIR", context.allocator); has_env {
+		defer delete(env_refs, context.allocator)
+		if len(env_refs) > 0 {
+			joined, _ := strings.concatenate({env_refs, "/typescript/src"}, context.allocator)
+			if os.exists(joined) {
+				return joined, true, true
+			}
+			delete(joined, context.allocator)
+		}
+	}
+	return "", false, false
 }
 
 @(test)
 test_real_world_typescript_libs_and_types :: proc(t: ^testing.T) {
-	ref_root, found := find_ts_ref_root()
+	ref_root, ref_root_owned, found := find_ts_ref_root()
+	defer if ref_root_owned {
+		delete(ref_root, context.allocator)
+	}
 	if !found {
 		log.info("references/typescript/src not found on disk; skipping real-world stress test")
 		return
