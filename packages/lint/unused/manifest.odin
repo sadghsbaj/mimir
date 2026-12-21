@@ -1,0 +1,659 @@
+#+vet explicit-allocators
+package lint_unused
+
+import "core:os"
+import "core:slice"
+import "mimir:arena"
+import "mimir:source"
+import sp "mimir:span"
+import "mimir_check:resolver"
+import "mimir_check:tsconfig"
+import json "../../json"
+import workspace "../../workspace"
+import yaml "../../yaml"
+
+// Discover root and monorepo workspace packages, parsing their `package.json`,
+// `pnpm-workspace.yaml`, and `tsconfig.json` manifests into `out_arena`.
+@(private = "package", require_results)
+discover_workspaces :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	root_dir: string,
+	all_rel_paths: []string,
+) -> ([]Workspace_Pkg, bool) {
+	alloc := arena.allocator(out_arena)
+	pkgs, mk_err := make([dynamic]Workspace_Pkg, 0, 8, alloc)
+	if mk_err != nil {
+		return nil, false
+	}
+
+	// 1. Parse root Workspace_Pkg.
+	root_pkg := _load_workspace_pkg(out_arena, scratch, root_dir, "", true)
+
+	// 2. Gather workspace glob patterns from root `package.json` and `pnpm-workspace.yaml`.
+	tmp := arena.temp_begin(scratch)
+	tmp_alloc := arena.allocator(scratch)
+	ws_globs, _ := make([dynamic]string, 0, 8, tmp_alloc)
+	for g in root_pkg.workspace_globs {
+		_, _ = append(&ws_globs, g)
+	}
+	pnpm_path, p_err := arena.alloc_concat(scratch, root_dir, "/pnpm-workspace.yaml")
+	if p_err == nil {
+		_collect_pnpm_workspace_globs(out_arena, scratch, pnpm_path, &ws_globs)
+	}
+
+	_, _ = append(&pkgs, root_pkg)
+
+	// 3. Expand workspace package directories when monorepo globs are present.
+	if len(ws_globs) > 0 {
+		seen_dirs := make(map[string]struct{}, 16, tmp_alloc)
+		seen_dirs[root_dir] = {}
+
+		// Candidate child package directories discovered from walked `package.json` paths
+		// AND from walking immediate directories matched by simple `dir/*` workspace globs.
+		cand_rel_dirs, _ := make([dynamic]string, 0, 16, tmp_alloc)
+		_collect_candidate_pkg_dirs(scratch, root_dir, all_rel_paths, ws_globs[:], &cand_rel_dirs)
+
+		if len(cand_rel_dirs) > 1 {
+			slice.sort(cand_rel_dirs[:])
+		}
+
+		for rel_d in cand_rel_dirs {
+			if !_matches_workspace_globs(ws_globs[:], rel_d) {
+				continue
+			}
+			abs_d, c_err := arena.alloc_concat(out_arena, root_dir, "/", rel_d)
+			if c_err != nil {
+				continue
+			}
+			if abs_d in seen_dirs {
+				continue
+			}
+			pkg_json, pj_err := arena.alloc_concat(scratch, abs_d, "/package.json")
+			if pj_err != nil || !os.exists(pkg_json) {
+				continue
+			}
+			seen_dirs[abs_d] = {}
+			owned_rel, r_err := arena.alloc_string(out_arena, rel_d)
+			if r_err != nil {
+				continue
+			}
+			child_pkg := _load_workspace_pkg(out_arena, scratch, abs_d, owned_rel, false)
+			_, _ = append(&pkgs, child_pkg)
+		}
+	}
+
+	arena.temp_end(tmp)
+	return pkgs[:], true
+}
+
+// Parse a single `Workspace_Pkg` from `<dir>/package.json` and `<dir>/tsconfig.json`.
+@(private = "file", require_results)
+_load_workspace_pkg :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	dir: string,
+	rel_dir: string,
+	is_root: bool,
+) -> Workspace_Pkg {
+	pkg := Workspace_Pkg{
+		dir     = dir,
+		rel_dir = rel_dir,
+		is_root = is_root,
+	}
+
+	pkg_json_path, pj_err := arena.alloc_concat(out_arena, dir, "/package.json")
+	if pj_err == nil && os.exists(pkg_json_path) {
+		pkg.pkg_json_path = pkg_json_path
+		pkg.has_pkg_json = true
+		_parse_package_json(out_arena, scratch, pkg_json_path, &pkg)
+	}
+
+	tsconfig_path, tc_err := arena.alloc_concat(scratch, dir, "/tsconfig.json")
+	if tc_err == nil && os.exists(tsconfig_path) {
+		pkg.has_tsconfig = true
+		_load_workspace_tsconfig(out_arena, scratch, tsconfig_path, &pkg)
+	}
+
+	// Infer declared framework dependencies (used for entry-point discovery, NOT implicit dep usage).
+	for dep in pkg.deps {
+		switch dep.name {
+		case "svelte":
+			pkg.has_svelte_dep = true
+		case "@sveltejs/kit":
+			pkg.has_svelte_dep = true
+			pkg.has_sveltekit_dep = true
+		case "astro":
+			pkg.has_astro_dep = true
+		}
+	}
+
+	return pkg
+}
+
+// Parse `package.json` via `mimir_json` into `pkg` with exact byte spans.
+@(private = "file")
+_parse_package_json :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	pkg_json_path: string,
+	pkg: ^Workspace_Pkg,
+) {
+	tmp := arena.temp_begin(scratch)
+	defer arena.temp_end(tmp)
+
+	raw_bytes, read_err := os.read_entire_file(pkg_json_path, arena.allocator(scratch))
+	if read_err != nil || len(raw_bytes) == 0 {
+		return
+	}
+	text := string(raw_bytes)
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, pkg_json_path, text, {})
+	if sf_err != nil {
+		return
+	}
+
+	res := json.parse(scratch, &sf, nil, json.JSON_OPTIONS_JSONC)
+	if res.doc == nil || !res.doc.has_root {
+		return
+	}
+	root_obj, ok := json.value_object(&res.doc.root)
+	if !ok || root_obj == nil {
+		return
+	}
+
+	out_alloc := arena.allocator(out_arena)
+
+	if name, has_name := json.object_get_string(root_obj, "name"); has_name && len(name) > 0 {
+		if cloned, cerr := arena.alloc_string(out_arena, name); cerr == nil {
+			pkg.name = cloned
+		}
+	}
+
+	// Collect dependencies from all 4 sections with exact key spans.
+	deps, _ := make([dynamic]Dep_Entry, 0, 16, out_alloc)
+	_collect_dep_section(out_arena, root_obj, "dependencies", .Dependencies, &deps)
+	_collect_dep_section(out_arena, root_obj, "devDependencies", .Dev_Dependencies, &deps)
+	_collect_dep_section(out_arena, root_obj, "peerDependencies", .Peer_Dependencies, &deps)
+	_collect_dep_section(out_arena, root_obj, "optionalDependencies", .Optional_Dependencies, &deps)
+	pkg.deps = deps[:]
+
+	// Collect scripts with exact key & value spans.
+	if scripts_obj, has_scripts := json.object_get_object(root_obj, "scripts"); has_scripts && scripts_obj != nil {
+		scripts, _ := make([dynamic]Script_Entry, 0, len(scripts_obj.members), out_alloc)
+		for &m in scripts_obj.members {
+			if cmd, is_str := json.value_string(&m.value); is_str {
+				k_str, k_err := arena.alloc_string(out_arena, m.key)
+				v_str, v_err := arena.alloc_string(out_arena, cmd)
+				if k_err == nil && v_err == nil {
+					_, _ = append(&scripts, Script_Entry{
+						name       = k_str,
+						command    = v_str,
+						key_span   = m.key_span,
+						value_span = m.value.span,
+					})
+				}
+			}
+		}
+		pkg.scripts = scripts[:]
+	}
+
+	// Collect entry point specifiers (`main`, `module`, `types`, `typings`, `svelte`, `browser`, `bin`, `exports`).
+	entries, _ := make([dynamic]string, 0, 8, out_alloc)
+	_collect_string_field(out_arena, root_obj, "main", &entries)
+	_collect_string_field(out_arena, root_obj, "module", &entries)
+	_collect_string_field(out_arena, root_obj, "types", &entries)
+	_collect_string_field(out_arena, root_obj, "typings", &entries)
+	_collect_string_field(out_arena, root_obj, "svelte", &entries)
+	_collect_string_field(out_arena, root_obj, "browser", &entries)
+
+	if bin_member, has_bin := json.object_get(root_obj, "bin"); has_bin && bin_member != nil {
+		_collect_json_string_leaves(out_arena, &bin_member.value, &entries, 0)
+	}
+	if exp_member, has_exp := json.object_get(root_obj, "exports"); has_exp && exp_member != nil {
+		_collect_json_string_leaves(out_arena, &exp_member.value, &entries, 0)
+	}
+	pkg.entry_specs = entries[:]
+
+	// Collect `#imports` subpath imports.
+	if imp_obj, has_imp := json.object_get_object(root_obj, "imports"); has_imp && imp_obj != nil {
+		subpaths, _ := make([dynamic]Subpath_Import, 0, len(imp_obj.members), out_alloc)
+		for &m in imp_obj.members {
+			if !str_has_prefix(m.key, "#") {
+				continue
+			}
+			pat, p_err := arena.alloc_string(out_arena, m.key)
+			if p_err != nil {
+				continue
+			}
+			targets, _ := make([dynamic]string, 0, 4, out_alloc)
+			_collect_json_string_leaves(out_arena, &m.value, &targets, 0)
+			_, _ = append(&subpaths, Subpath_Import{
+				pattern = pat,
+				targets = targets[:],
+				span    = m.key_span,
+			})
+		}
+		pkg.subpath_imports = subpaths[:]
+	}
+
+	// Collect `workspaces` globs (array or `{ "packages": [...] }`).
+	if ws_member, has_ws := json.object_get(root_obj, "workspaces"); has_ws && ws_member != nil {
+		ws_list, _ := make([dynamic]string, 0, 4, out_alloc)
+		if arr, is_arr := json.value_array(&ws_member.value); is_arr {
+			for &item in arr {
+				if s, ok_s := json.value_string(&item); ok_s && len(s) > 0 {
+					if cloned, cerr := arena.alloc_string(out_arena, _trim_trailing_slash(s)); cerr == nil {
+						_, _ = append(&ws_list, cloned)
+					}
+				}
+			}
+		} else if obj, is_obj := json.value_object(&ws_member.value); is_obj && obj != nil {
+			if arr2, has_p := json.object_get_array(obj, "packages"); has_p {
+				for &item in arr2 {
+					if s, ok_s := json.value_string(&item); ok_s && len(s) > 0 {
+						if cloned, cerr := arena.alloc_string(out_arena, _trim_trailing_slash(s)); cerr == nil {
+							_, _ = append(&ws_list, cloned)
+						}
+					}
+				}
+			}
+		}
+		pkg.workspace_globs = ws_list[:]
+	}
+}
+
+@(private = "file")
+_collect_dep_section :: proc(
+	out_arena: ^arena.Arena,
+	root_obj: ^json.Object,
+	field: string,
+	section: Dep_Section,
+	out: ^[dynamic]Dep_Entry,
+) {
+	sec_obj, ok := json.object_get_object(root_obj, field)
+	if !ok || sec_obj == nil {
+		return
+	}
+	for &m in sec_obj.members {
+		if len(m.key) == 0 {
+			continue
+		}
+		name, n_err := arena.alloc_string(out_arena, m.key)
+		if n_err != nil {
+			continue
+		}
+		ver := ""
+		if v, is_str := json.value_string(&m.value); is_str {
+			if vc, v_err := arena.alloc_string(out_arena, v); v_err == nil {
+				ver = vc
+			}
+		}
+		_, _ = append(out, Dep_Entry{
+			name    = name,
+			version = ver,
+			span    = m.key_span,
+			section = section,
+		})
+	}
+}
+
+@(private = "file")
+_collect_string_field :: proc(
+	out_arena: ^arena.Arena,
+	root_obj: ^json.Object,
+	field: string,
+	out: ^[dynamic]string,
+) {
+	if val, ok := json.object_get_string(root_obj, field); ok && len(val) > 0 {
+		if cloned, cerr := arena.alloc_string(out_arena, val); cerr == nil {
+			_, _ = append(out, cloned)
+		}
+	}
+}
+
+@(private = "file")
+_collect_json_string_leaves :: proc(
+	out_arena: ^arena.Arena,
+	v: ^json.Value,
+	out: ^[dynamic]string,
+	depth: int,
+) {
+	if v == nil || depth > 16 {
+		return
+	}
+	#partial switch v.kind {
+	case .String:
+		if s, ok := json.value_string(v); ok && len(s) > 0 {
+			if cloned, cerr := arena.alloc_string(out_arena, s); cerr == nil {
+				_, _ = append(out, cloned)
+			}
+		}
+	case .Array:
+		if arr, ok := json.value_array(v); ok {
+			for &item in arr {
+				_collect_json_string_leaves(out_arena, &item, out, depth + 1)
+			}
+		}
+	case .Object:
+		if obj, ok := json.value_object(v); ok && obj != nil {
+			for &m in obj.members {
+				_collect_json_string_leaves(out_arena, &m.value, out, depth + 1)
+			}
+		}
+	}
+}
+
+// Parse `pnpm-workspace.yaml` via `mimir_yaml` and append `packages:` globs.
+@(private = "file")
+_collect_pnpm_workspace_globs :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	pnpm_path: string,
+	ws_globs: ^[dynamic]string,
+) {
+	if !os.exists(pnpm_path) {
+		return
+	}
+	tmp := arena.temp_begin(scratch)
+	defer arena.temp_end(tmp)
+
+	raw_bytes, read_err := os.read_entire_file(pnpm_path, arena.allocator(scratch))
+	if read_err != nil || len(raw_bytes) == 0 {
+		return
+	}
+	res := yaml.parse_string(scratch, string(raw_bytes))
+	if res.doc == nil || !res.doc.has_root {
+		return
+	}
+	root_map, ok := yaml.value_map(&res.doc.root)
+	if !ok || root_map == nil {
+		return
+	}
+	seq, has_pkgs := yaml.map_get_seq(root_map, "packages")
+	if !has_pkgs {
+		return
+	}
+	for &item in seq {
+		if s, ok_s := yaml.value_string(&item); ok_s && len(s) > 0 {
+			if cloned, cerr := arena.alloc_string(out_arena, _trim_trailing_slash(s)); cerr == nil {
+				_, _ = append(ws_globs, cloned)
+			}
+		}
+	}
+}
+
+// Load `tsconfig.json` via `mimir_check:tsconfig` and also capture raw `extends` specifiers.
+@(private = "file")
+_load_workspace_tsconfig :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	tsconfig_path: string,
+	pkg: ^Workspace_Pkg,
+) {
+	tmp := arena.temp_begin(scratch)
+	defer arena.temp_end(tmp)
+
+	// Parse raw `extends` from JSONC so extended npm config packages are marked used.
+	if raw_bytes, rerr := os.read_entire_file(tsconfig_path, arena.allocator(scratch)); rerr == nil && len(raw_bytes) > 0 {
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, tsconfig_path, string(raw_bytes), {})
+		if sf_err == nil {
+			jres := json.parse(scratch, &sf, nil, json.JSON_OPTIONS_JSONC)
+			if jres.doc != nil && jres.doc.has_root {
+				if obj, ok := json.value_object(&jres.doc.root); ok && obj != nil {
+					if ext_m, has_ext := json.object_get(obj, "extends"); has_ext && ext_m != nil {
+						exts, _ := make([dynamic]string, 0, 2, arena.allocator(out_arena))
+						_collect_json_string_leaves(out_arena, &ext_m.value, &exts, 0)
+						pkg.tsconfig_extends = exts[:]
+					}
+				}
+			}
+		}
+	}
+
+	res := tsconfig.load_tsconfig(scratch, tsconfig_path)
+	cfg := &res.config
+	out_alloc := arena.allocator(out_arena)
+
+	if len(cfg.options.base_url) > 0 {
+		if str_has_prefix(cfg.options.base_url, "/") {
+			if cloned, cerr := arena.alloc_string(out_arena, cfg.options.base_url); cerr == nil {
+				pkg.tsconfig_base_dir = cloned
+			}
+		} else {
+			pkg.tsconfig_base_dir = resolver.join_path(out_arena, pkg.dir, cfg.options.base_url)
+		}
+	} else {
+		pkg.tsconfig_base_dir = pkg.dir
+	}
+
+	if len(cfg.options.paths) > 0 {
+		rules, r_err := arena.alloc_slice(out_arena, resolver.Path_Rule, len(cfg.options.paths))
+		if r_err == nil {
+			for p, idx in cfg.options.paths {
+				pat, _ := arena.alloc_string(out_arena, p.pattern)
+				targets, t_err := arena.alloc_slice(out_arena, string, len(p.targets))
+				if t_err == nil {
+					for tgt, ti in p.targets {
+						targets[ti], _ = arena.alloc_string(out_arena, tgt)
+					}
+				}
+				rules[idx] = resolver.Path_Rule{
+					pattern = pat,
+					targets = targets,
+				}
+			}
+			pkg.tsconfig_paths = rules
+		}
+	}
+
+	if len(cfg.options.types) > 0 {
+		types_list, t_err := make([dynamic]string, 0, len(cfg.options.types), out_alloc)
+		if t_err == nil {
+			for t in cfg.options.types {
+				if cloned, cerr := arena.alloc_string(out_arena, t); cerr == nil {
+					_, _ = append(&types_list, cloned)
+				}
+			}
+			pkg.tsconfig_types = types_list[:]
+		}
+	}
+
+	if len(cfg.options.jsx_import_source) > 0 {
+		if cloned, cerr := arena.alloc_string(out_arena, cfg.options.jsx_import_source); cerr == nil {
+			pkg.tsconfig_jsx_import_src = cloned
+		}
+	}
+}
+
+// Read `bin` binary names from `node_modules/<pkg>/package.json` if installed on disk.
+@(private = "package", require_results)
+read_installed_pkg_bins :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	start_dir: string,
+	root_dir: string,
+	pkg_name: string,
+) -> []string {
+	use_temp := scratch != nil && scratch != out_arena
+	tmp: arena.Temp
+	if use_temp {
+		tmp = arena.temp_begin(scratch)
+	}
+	defer if use_temp {
+		arena.temp_end(tmp)
+	}
+
+	// Walk from `start_dir` up to `root_dir` looking for `node_modules/<pkg_name>/package.json`.
+	cur := start_dir
+	for _ in 0 ..< 16 {
+		cand, c_err := arena.alloc_concat(scratch, cur, "/node_modules/", pkg_name, "/package.json")
+		if c_err == nil && os.exists(cand) {
+			raw_bytes, rerr := os.read_entire_file(cand, arena.allocator(scratch))
+			if rerr != nil || len(raw_bytes) == 0 {
+				return nil
+			}
+			sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, cand, string(raw_bytes), {})
+			if sf_err != nil {
+				return nil
+			}
+			res := json.parse(scratch, &sf, nil, json.JSON_OPTIONS_JSONC)
+			if res.doc == nil || !res.doc.has_root {
+				return nil
+			}
+			obj, ok := json.value_object(&res.doc.root)
+			if !ok || obj == nil {
+				return nil
+			}
+			bin_m, has_bin := json.object_get(obj, "bin")
+			if !has_bin || bin_m == nil {
+				return nil
+			}
+			bins, _ := make([dynamic]string, 0, 4, arena.allocator(out_arena))
+			if _, is_str := json.value_string(&bin_m.value); is_str {
+				// String `bin` defaults binary name to unscoped package name.
+				unscoped := _unscoped_pkg_name(pkg_name)
+				if cloned, cerr := arena.alloc_string(out_arena, unscoped); cerr == nil {
+					_, _ = append(&bins, cloned)
+				}
+			} else if bin_obj, is_obj := json.value_object(&bin_m.value); is_obj && bin_obj != nil {
+				for &m in bin_obj.members {
+					if cloned, cerr := arena.alloc_string(out_arena, m.key); cerr == nil {
+						_, _ = append(&bins, cloned)
+					}
+				}
+			}
+			return bins[:]
+		}
+		if cur == root_dir || len(cur) <= 1 {
+			break
+		}
+		parent := resolver.dirname(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return nil
+}
+
+@(private = "file")
+_collect_candidate_pkg_dirs :: proc(
+	scratch: ^arena.Arena,
+	root_dir: string,
+	all_rel_paths: []string,
+	ws_globs: []string,
+	out: ^[dynamic]string,
+) {
+	alloc := arena.allocator(scratch)
+	seen := make(map[string]struct{}, 16, alloc)
+
+	// 1. Any directory containing a walked `package.json` file.
+	for rel in all_rel_paths {
+		if str_has_suffix(rel, "/package.json") {
+			d := rel[:len(rel) - len("/package.json")]
+			if len(d) > 0 && d not_in seen {
+				seen[d] = {}
+				_, _ = append(out, d)
+			}
+		}
+	}
+
+	// 2. Also probe direct subdirectories for patterns like `packages/*` or literal `packages/foo`
+	// in case the caller supplied an explicit `opts.files` list without `package.json` entries.
+	for raw_g in ws_globs {
+		if len(raw_g) == 0 || raw_g[0] == '!' {
+			continue
+		}
+		g := _trim_leading_dot_slash(_trim_trailing_slash(raw_g))
+		if len(g) == 0 {
+			continue
+		}
+		if !str_has_suffix(g, "/*") && !_has_glob_char(g) {
+			if g not_in seen {
+				seen[g] = {}
+				_, _ = append(out, g)
+			}
+			continue
+		}
+		if str_has_suffix(g, "/*") {
+			parent_rel := g[:len(g) - 2]
+			if !_has_glob_char(parent_rel) && len(parent_rel) > 0 {
+				parent_abs, p_err := arena.alloc_concat(scratch, root_dir, "/", parent_rel)
+				if p_err == nil {
+					if entries, rd_err := os.read_all_directory_by_path(parent_abs, alloc); rd_err == nil {
+						for ent in entries {
+							if ent.type != .Directory {
+								continue
+							}
+							rel_d, j_err := arena.alloc_concat(scratch, parent_rel, "/", ent.name)
+							if j_err == nil && rel_d not_in seen {
+								seen[rel_d] = {}
+								_, _ = append(out, rel_d)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_matches_workspace_globs :: proc "contextless" (globs: []string, rel_dir: string) -> bool {
+	matched := false
+	for raw_g in globs {
+		if len(raw_g) == 0 {
+			continue
+		}
+		negated := raw_g[0] == '!'
+		pat := raw_g[1:] if negated else raw_g
+		pat = _trim_leading_dot_slash(_trim_trailing_slash(pat))
+		if len(pat) == 0 {
+			continue
+		}
+		if workspace.glob_match(pat, rel_dir) {
+			matched = !negated
+		}
+	}
+	return matched
+}
+
+@(private = "file", require_results)
+_unscoped_pkg_name :: proc "contextless" (pkg: string) -> string {
+	if len(pkg) > 0 && pkg[0] == '@' {
+		for i in 1 ..< len(pkg) {
+			if pkg[i] == '/' && i + 1 < len(pkg) {
+				return pkg[i + 1:]
+			}
+		}
+	}
+	return pkg
+}
+
+@(private = "file", require_results)
+_trim_trailing_slash :: proc "contextless" (s: string) -> string {
+	end := len(s)
+	for end > 0 && (s[end - 1] == '/' || s[end - 1] == '\\') {
+		end -= 1
+	}
+	return s[:end]
+}
+
+@(private = "file", require_results)
+_trim_leading_dot_slash :: proc "contextless" (s: string) -> string {
+	if str_has_prefix(s, "./") {
+		return s[2:]
+	}
+	return s
+}
+
+@(private = "file", require_results)
+_has_glob_char :: proc "contextless" (s: string) -> bool {
+	for i in 0 ..< len(s) {
+		switch s[i] {
+		case '*', '?', '[', '{':
+			return true
+		}
+	}
+	return false
+}
