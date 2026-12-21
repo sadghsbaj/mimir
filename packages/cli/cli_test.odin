@@ -4244,20 +4244,19 @@ test_cli_config_status_diff_and_sync_e2e :: proc(t: ^testing.T) {
 		delete(tmp_root, alloc)
 	}
 
+	// Template v2 is the canonical default template (includes explicit `[map]` defaults);
+	// Template v1 simulates an older pre-`[map]` template so we test real v1 -> v2 upgrades!
+	tpl_v2 := config.default_mimir_config_template()
+	map_pos := strings.index(tpl_v2, "\n[map]")
+	testing.expect(t, map_pos > 0, "default template must include [map]")
+	tpl_v1 := tpl_v2[:map_pos]
+
 	tpl_v1_path, _ := os.join_path({tmp_root, "tpl_v1.toml"}, alloc)
 	defer delete(tpl_v1_path, alloc)
-	tpl_v1 := config.default_mimir_config_template()
 	testing.expect_value(t, os.write_entire_file(tpl_v1_path, tpl_v1), nil)
 
-	// Template v2 adds optional [map] section.
 	tpl_v2_path, _ := os.join_path({tmp_root, "tpl_v2.toml"}, alloc)
 	defer delete(tpl_v2_path, alloc)
-	tpl_v2, cat_err := strings.concatenate({
-		tpl_v1,
-		"\n\n[map]\ncache_dir = \".mimir/cache\"\ninclude_locals = false\nmax_file_size = 4194304\ntest_patterns = [\"**/*.test.*\", \"**/*.spec.*\", \"**/__tests__/**\"]\nentry_points = []\n",
-	}, alloc)
-	testing.expect_value(t, cat_err, mem.Allocator_Error.None)
-	defer delete(tpl_v2, alloc)
 	testing.expect_value(t, os.write_entire_file(tpl_v2_path, tpl_v2), nil)
 
 	proj, _ := os.join_path({tmp_root, "proj"}, alloc)

@@ -31,3 +31,10 @@ entry_points = []
 ignore_words = []
 plugins = []
 warnings_as_errors = false
+
+[map]
+cache_dir = ".mimir/cache"
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]
+entry_points = []

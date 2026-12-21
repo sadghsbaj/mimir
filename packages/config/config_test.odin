@@ -66,7 +66,7 @@ test_template_mimir_toml_valid :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.has_check, "template must include [check]")
 	testing.expect(t, cfg.has_fmt, "template must include [fmt]")
 	testing.expect(t, cfg.has_lint, "template must include [lint]")
-	testing.expect(t, !cfg.has_map, "template omits optional [map] and stays valid")
+	testing.expect(t, cfg.has_map, "template must include explicit [map] defaults")
 	testing.expect_value(t, cfg.map_cfg.cache_dir, DEFAULT_MAP_CACHE_DIR)
 	testing.expect_value(t, cfg.map_cfg.include_locals, false)
 	testing.expect_value(t, cfg.map_cfg.max_file_size, DEFAULT_MAP_MAX_FILE_SIZE)
@@ -2705,12 +2705,8 @@ test_config_diff_all_four_categories :: proc(t: ^testing.T) {
 	}
 
 	// 2. Rich diff exercising all 4 categories + [[overrides]] + custom lint rule validator.
-	tpl_with_map, cat_err := strings.concatenate({
-		emb,
-		"\n\n[map]\ncache_dir = \".mimir/cache\"\ninclude_locals = false\nmax_file_size = 4194304\ntest_patterns = [\"**/*.test.*\", \"**/*.spec.*\", \"**/__tests__/**\"]\nentry_points = []\n",
-	}, alloc)
-	testing.expect_value(t, cat_err, mem.Allocator_Error.None)
-	defer delete(tpl_with_map, alloc)
+	// Canonical `templates/mimir.toml` already includes `[map]`.
+	tpl_with_map := emb
 
 	proj := `
 [workspace]
@@ -2846,12 +2842,8 @@ test_config_merge_preserves_comments_values_and_overrides :: proc(t: ^testing.T)
 	alloc := context.allocator
 
 	emb := default_mimir_config_template()
-	tpl_with_map, cat_err := strings.concatenate({
-		emb,
-		"\n\n[map]\ncache_dir = \".mimir/cache\"\ninclude_locals = false\nmax_file_size = 4194304\ntest_patterns = [\"**/*.test.*\", \"**/*.spec.*\", \"**/__tests__/**\"]\nentry_points = []\n",
-	}, alloc)
-	testing.expect_value(t, cat_err, mem.Allocator_Error.None)
-	defer delete(tpl_with_map, alloc)
+	// Canonical `templates/mimir.toml` already includes `[map]`.
+	tpl_with_map := emb
 
 	// User-modified file with stale SHA-256 header, comments, inline comments, [lint.rules], and [[overrides]].
 	user_cfg := "# mimir-template-sha256: 0000000000000000000000000000000000000000000000000000000000000000\n" +
@@ -3129,12 +3121,7 @@ threads = 0
 	// 6. CRLF + no trailing newline + empty `[fmt]` + multi-line array with inline comments + non-standard section order:
 	//    also verifies M5 (no triple newline when EOF key insert and missing section both land at EOF!).
 	{
-		tpl_with_map, cat_err := strings.concatenate({
-			emb,
-			"\n\n[map]\ncache_dir = \".mimir/cache\"\ninclude_locals = false\n",
-		}, alloc)
-		testing.expect_value(t, cat_err, mem.Allocator_Error.None)
-		defer delete(tpl_with_map, alloc)
+		tpl_with_map := emb
 
 		no_nl_crlf := "[lint]\r\n" +
 			"type_aware = true\r\n" +

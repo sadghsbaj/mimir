@@ -66,9 +66,9 @@ Required only when running `mimir lint` (except `--list-rules`). Strict-by-defau
 | `warnings_as_errors` | `bool` | yes | yes | Promote lint warnings to hard errors (exit `1`). |
 | `rules` | `table<string, "off"\|"warn"\|"error">` | **no** | yes | Optional `[lint.rules]` per-rule or domain-glob severity overrides (e.g. `"no-explicit-any" = "off"`, `"perf/*" = "error"`). |
 
-### `[map]` (optional; not overridable)
+### `[map]` (optional in schema; included explicitly in default `templates/mimir.toml`; not overridable)
 
-Optional configuration for `mimir map`. Unlike `[check]`/`[fmt]`/`[lint]`, `mimir map` works out-of-the-box with `[workspace]` alone; every key inside `[map]` is also optional and falls back to its canonical default when omitted.
+Configuration for `mimir map`. Included explicitly with its canonical defaults in `mimir init` / `templates/mimir.toml` for transparency (and easily added to existing projects via `mimir config sync --merge`), while remaining modular/optional in the schema (`mimir map` still works out-of-the-box with `[workspace]` alone, and every key inside `[map]` falls back to its canonical default when omitted).
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
