@@ -406,13 +406,15 @@ _astro_preprocess_file :: proc(
 		return program.Preprocess_File_Result{desc = astro_desc, handled = true, failed = true}
 	}
 
-	// Bail out on fatal `.astro` structural parse errors to avoid cascading synthetic TS noise
+	// Bail out ONLY on fatal `.astro` structural parse errors to avoid cascading synthetic TS noise
 	// (such as JS parser errors emitted while scanning unclosed frontmatter past markup).
+	// Embedded JS/TS syntax errors inside properly closed frontmatter/scripts carry `.Fatal` from
+	// Fail_Fast mode and MUST NOT trigger this bailout (they must be preserved alongside template errors).
 	if diags != nil {
 		fatal_idx := -1
 		for idx := diag_before; idx < len(diags.items); idx += 1 {
 			d := diags.items[idx]
-			if .Fatal in d.flags || _is_fatal_astro_parse_code(d.code) {
+			if _is_fatal_astro_parse_code(d.code) || (astro.is_astro_diag_code(d.code) && .Fatal in d.flags) {
 				fatal_idx = idx
 				break
 			}
@@ -446,6 +448,25 @@ _astro_preprocess_file :: proc(
 			resize(&diags.items, w)
 			if !diags.unlimited && diags.max_diagnostics > 0 && u32(w) < diags.max_diagnostics {
 				diags.truncated = false
+			}
+			// Register `Astro_File_Data` with an empty virtual TS buffer (instead of `failed = true`)
+			// so `prog.files` keeps the original `.astro` path & raw text for exact filename/line:col
+			// formatting on fatal Astro diagnostics (e.g. unclosed/missing frontmatter) without any
+			// cascading synthetic TS errors.
+			if afd, afd_err := arena.alloc_clone(worker_arena, Astro_File_Data{
+				raw_text = raw_text,
+				doc      = pres.doc,
+			}); afd_err == nil && afd != nil {
+				ts_desc := source.descriptor_ts(.Module)
+				ts_desc.host = .Astro
+				ts_desc.extension = .Astro
+				return program.Preprocess_File_Result{
+					virtual_text = "",
+					desc         = ts_desc,
+					user_data    = afd,
+					handled      = true,
+					failed       = false,
+				}
 			}
 			return program.Preprocess_File_Result{desc = astro_desc, handled = true, failed = true}
 		}
@@ -557,8 +578,9 @@ _remap_single_astro_diag :: proc "contextless" (
 	remapped: diag.Diagnostic,
 	keep: bool,
 ) {
-	// Native Astro parse/semantic/CSS diagnostics (H5600..H5899) already use `.astro` offsets.
-	if astro.is_astro_diag_code(d.code) {
+	// Native Astro parse/semantic/CSS diagnostics (H5600..H5899) and embedded JS/TS/CSS
+	// parse diagnostics emitted during `astro.parse` (`.Host_Span_Adjusted`) already use `.astro` offsets.
+	if astro.is_astro_diag_code(d.code) || .Host_Span_Adjusted in d.flags {
 		return d, true
 	}
 
@@ -632,7 +654,8 @@ _remap_and_filter_diags :: proc(
 
 		prev_len := len(out_diags.items)
 		diag.bag_push(out_diags, remapped)
-		if len(out_diags.items) > prev_len {
+		already_host_span := astro.is_astro_diag_code(d.code) || .Host_Span_Adjusted in d.flags
+		if !already_host_span && len(out_diags.items) > prev_len {
 			stored := &out_diags.items[len(out_diags.items) - 1]
 			for &lbl in stored.labels {
 				if lbl_afd, ok := sid_map[lbl.source_id]; ok && lbl_afd != nil {

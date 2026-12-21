@@ -1517,3 +1517,427 @@ test_e2e_bug2_clsx_class_reports_unused_css_selector :: proc(t: ^testing.T) {
 	testing.expect_value(t, unused_count, 1)
 	testing.expect(t, saw_orphan, "H5250 svelte.css_unused_selector must fire specifically on .orphan-unused-selector")
 }
+
+@(test)
+test_e2e_generic_component_bindable_props :: proc(t: ^testing.T) {
+	child_src := `<script lang="ts" generics="T extends { id: string }">
+	interface Props {
+		items: T[];
+		selectedId?: string;
+		open?: boolean;
+	}
+	let { items, selectedId = $bindable(""), open = $bindable(false) }: Props = $props();
+</script>
+{#each items as item}
+	<button onclick={() => { selectedId = item.id; open = true; }}>{item.id}</button>
+{/each}
+`
+
+	// 1. Valid `bind:selectedId` and `bind:open` on generic component pass with 0 errors.
+	parent_ok := `<script lang="ts">
+	import GenericChild from "./GenericChild.svelte";
+	let id = $state("");
+	let isOpen = $state(false);
+</script>
+<GenericChild items={[{ id: "1" }]} bind:selectedId={id} bind:open={isOpen} />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/gb/GenericChild.svelte", content = child_src},
+			{path = "/gb/Parent.svelte", content = parent_ok},
+		}
+		roots := [1]string{"/gb/Parent.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag on generic bindable ok: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "bind:<bindable> on generic Svelte 5 component must pass")
+	}
+
+	// 2. Non-bindable `bind:items` on the SAME generic component MUST still fail.
+	parent_bad_bind := `<script lang="ts">
+	import GenericChild from "./GenericChild.svelte";
+	let list = $state([{ id: "1" }]);
+</script>
+<GenericChild bind:items={list} />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/gb/GenericChild.svelte", content = child_src},
+			{path = "/gb/ParentBadBind.svelte", content = parent_bad_bind},
+		}
+		roots := [1]string{"/gb/ParentBadBind.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "bind:nonBindable on generic component must fail")
+		saw_bind := false
+		for d in res.diags.items {
+			if d.severity == .Error && d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE {
+				_, orig, ok := svelte_original_source(res.prog, d.source_id)
+				if ok && strings.contains(_diag_slice(orig, d.span), "bind:items") {
+					saw_bind = true
+				}
+			}
+		}
+		testing.expect(t, saw_bind, "bind:items error must point to bind:items")
+	}
+
+	// 3. Type mismatch on a valid `$bindable` prop on a generic component MUST fail.
+	parent_bad_type := `<script lang="ts">
+	import GenericChild from "./GenericChild.svelte";
+	let badId = $state(123);
+</script>
+<GenericChild items={[{ id: "1" }]} bind:selectedId={badId} />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/gb/GenericChild.svelte", content = child_src},
+			{path = "/gb/ParentBadType.svelte", content = parent_bad_type},
+		}
+		roots := [1]string{"/gb/ParentBadType.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "wrong type on generic bind:selectedId must fail")
+	}
+}
+
+@(test)
+test_e2e_generic_exported_props_helpers_iterable_each_and_self :: proc(t: ^testing.T) {
+	// 1. `export interface Props` + local helper interfaces/type aliases (both plain & T-dependent)
+	//    + `export type Props = ...` inside generic Svelte components.
+	grid_src := `<script lang="ts" generics="T extends { id: string }">
+	export type SortDir = "asc" | "desc";
+	interface Column<U> { key: keyof U; label: string; }
+	type ItemCallback = (item: T) => void;
+	export interface Props {
+		items: T[];
+		columns: Column<T>[];
+		dir?: SortDir;
+		onSelect?: ItemCallback;
+	}
+	let { items, columns, dir = "asc", onSelect }: Props = $props();
+</script>
+<div>{dir} {columns.length}</div>
+{#each items as item}
+	<button onclick={() => onSelect?.(item)}>{item.id}</button>
+{/each}
+`
+	alias_src := `<script lang="ts" generics="T extends { id: string }">
+	interface BaseConfig { title: string; }
+	export type Props = BaseConfig & { items: T[] };
+	let { title, items }: Props = $props();
+</script>
+<h1>{title}</h1>
+{#each items as item}<span>{item.id}</span>{/each}
+`
+	parent_ok := `<script lang="ts">
+	import Grid from "./Grid.svelte";
+	import AliasList from "./AliasList.svelte";
+	interface User { id: string; name: string; }
+	const users: User[] = [{ id: "1", name: "Ada" }];
+	function handleUser(u: User) { void u.name; }
+</script>
+<Grid items={users} columns={[{ key: "name", label: "Name" }]} dir="desc" onSelect={handleUser} />
+<AliasList title="Users" items={users} />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/gh/Grid.svelte", content = grid_src},
+			{path = "/gh/AliasList.svelte", content = alias_src},
+			{path = "/gh/Parent.svelte", content = parent_ok},
+		}
+		roots := [1]string{"/gh/Parent.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				path, _, _ := svelte_original_source(res.prog, d.source_id)
+				testing.expect(t, false, fmt.tprintf("unexpected diag in generic exported Props+helpers: file=%s code=%v tag=%s exp=%q found=%q", path, d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "generic export interface/type Props with local helper types must pass")
+	}
+
+	// 2. `{#each}` over `Iterable<T>` (positive + negative type inference proof).
+	iter_ok := `<script lang="ts">
+	interface Item { id: number; name: string; }
+	let { items }: { items: Iterable<Item> } = $props();
+	function takeNum(n: number) { void n; }
+	function takeStr(s: string) { void s; }
+</script>
+{#each items as item}
+	<p>{takeNum(item.id)} {takeStr(item.name)}</p>
+{/each}
+`
+	{
+		files := [1]program.Memory_File{{path = "/it/IterOk.svelte", content = iter_ok}}
+		roots := [1]string{"/it/IterOk.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in Iterable #each: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "{#each} over Iterable<Item> must typecheck cleanly")
+	}
+
+	iter_bad := `<script lang="ts">
+	interface Item { id: number; name: string; }
+	let { items }: { items: Iterable<Item> } = $props();
+	function takeNum(n: number) { void n; }
+</script>
+{#each items as item}
+	<p>{takeNum(item.name)}</p>
+{/each}
+`
+	{
+		files := [1]program.Memory_File{{path = "/it/IterBad.svelte", content = iter_bad}}
+		roots := [1]string{"/it/IterBad.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "{#each} over Iterable<Item> must infer Item and reject item.name as number")
+	}
+
+	// 3. `<svelte:self>` lowers attributes & directives (valid passes, invalid errors at exact spans).
+	self_ok := `<script lang="ts">
+	export let count: number;
+	let val = "ok";
+	function onStep() {}
+</script>
+{#if count > 0}
+	<svelte:self count={count - 1} on:step={onStep} bind:value={val} />
+{/if}
+`
+	{
+		files := [1]program.Memory_File{{path = "/sf/SelfOk.svelte", content = self_ok}}
+		roots := [1]string{"/sf/SelfOk.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, res.ok && !res.has_errors, "valid <svelte:self> attrs must pass cleanly")
+	}
+
+	self_bad := `<script lang="ts">
+	export let count: number;
+</script>
+{#if count > 0}
+	<svelte:self count={missingVar} {...missingSpread} on:step={missingFn} bind:value={missingBind} />
+{/if}
+`
+	{
+		files := [1]program.Memory_File{{path = "/sf/SelfBad.svelte", content = self_bad}}
+		roots := [1]string{"/sf/SelfBad.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "<svelte:self> with undefined attr/directive expressions must fail")
+		saw_var, saw_spread, saw_fn, saw_bind := false, false, false, false
+		for d in res.diags.items {
+			_, orig, ok := svelte_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			switch _diag_slice(orig, d.span) {
+			case "missingVar":
+				saw_var = true
+			case "missingSpread":
+				saw_spread = true
+			case "missingFn":
+				saw_fn = true
+			case "missingBind":
+				saw_bind = true
+			}
+		}
+		testing.expect(t, saw_var, "<svelte:self> attr expr missingVar must be reported")
+		testing.expect(t, saw_spread, "<svelte:self> spread missingSpread must be reported")
+		testing.expect(t, saw_fn, "<svelte:self> on: directive missingFn must be reported")
+		testing.expect(t, saw_bind, "<svelte:self> bind: directive missingBind must be reported")
+	}
+}
+
+@(test)
+test_e2e_redteam_generic_props_edge_cases_string_each_and_self_directives :: proc(t: ^testing.T) {
+	// 1. Generic Svelte component with BOTH `$bindable()` AND `export function reset()`,
+	//    plus aliased/quoted `$bindable()` props.
+	gen_both := `<script lang="ts" generics="T extends { id: string }">
+	interface Props {
+		items: T[];
+		selectedId?: string;
+		"data-val"?: string;
+	}
+	let { items, selectedId = $bindable(""), "data-val": dataVal = $bindable("init") }: Props = $props();
+	export function reset(): void {
+		selectedId = "";
+		dataVal = "init";
+	}
+</script>
+<div>{items.length} {selectedId} {dataVal}</div>
+`
+	gen_both_parent := `<script lang="ts">
+	import GenBoth from "./GenBoth.svelte";
+	let id = $state("a");
+	let dv = $state("b");
+	let inst: { reset(): void } | undefined = $state();
+</script>
+<GenBoth items={[{ id: "1" }]} bind:selectedId={id} bind:data-val={dv} bind:this={inst} />
+<button onclick={() => inst?.reset()}>Reset</button>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/rtb/GenBoth.svelte", content = gen_both},
+			{path = "/rtb/Parent.svelte", content = gen_both_parent},
+		}
+		roots := [1]string{"/rtb/Parent.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				path, _, _ := svelte_original_source(res.prog, d.source_id)
+				testing.expect(t, false, fmt.tprintf("unexpected diag in gen_both: file=%s code=%v tag=%s exp=%q found=%q", path, d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "generic component with $bindable + quoted $bindable + export function reset() must pass")
+	}
+
+	// 2. Mutually recursive local helpers A <-> B inside generic component.
+	mut_rec := `<script lang="ts" generics="T extends { id: string }">
+	interface NodeA { item: T; child?: NodeB; }
+	interface NodeB { item: T; parent?: NodeA; }
+	interface Props { root: NodeA; }
+	let { root }: Props = $props();
+</script>
+<div>{root.item.id} {root.child?.item.id}</div>
+`
+	{
+		files := [1]program.Memory_File{{path = "/rtb/MutRec.svelte", content = mut_rec}}
+		roots := [1]string{"/rtb/MutRec.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in mut_rec: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "mutually recursive T-dependent helpers A <-> B must pass cleanly")
+	}
+
+	// 3. Un-hoistable helpers (`interface Box<U> { val: U; item: T }` AND `typeof localVal`) must
+	//    abort hoisting cleanly with ZERO TS2304 (including transitive `Props -> Wrapper -> Box<U>`).
+	unhoist_generic_helper := `<script lang="ts" generics="T extends { id: string }">
+	interface Box<U> { val: U; item: T; }
+	interface Wrapper { boxed: Box<number>; }
+	interface Props { wrapped: Wrapper; }
+	let { wrapped }: Props = $props();
+</script>
+<div>{wrapped.boxed.val} {wrapped.boxed.item.id}</div>
+`
+	unhoist_typeof_direct := `<script lang="ts" generics="T">
+	const cfg = { limit: 10 };
+	interface Props { items: T[]; config: typeof cfg; }
+	let { items, config }: Props = $props();
+</script>
+<div>{items.length} {config.limit}</div>
+`
+	unhoist_typeof_helper := `<script lang="ts" generics="T">
+	const defaults = { dense: true };
+	type DefaultCfg = typeof defaults;
+	interface Props { items: T[]; cfg?: DefaultCfg; }
+	let { items, cfg }: Props = $props();
+</script>
+<div>{items.length} {cfg?.dense}</div>
+`
+	for src in ([3]string{unhoist_generic_helper, unhoist_typeof_direct, unhoist_typeof_helper}) {
+		files := [1]program.Memory_File{{path = "/rtb/Unhoist.svelte", content = src}}
+		roots := [1]string{"/rtb/Unhoist.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in unhoistable generic props: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "un-hoistable generic Props helpers (Box<U> / typeof local) must abort hoisting cleanly with 0 TS2304")
+	}
+
+	// 4. `{#each "abc" as ch}` and `{#each str as ch}` must typecheck with `ch: string`.
+	each_str := `<script lang="ts">
+	let str: string = $state("hello");
+	function takeStr(s: string) { void s; }
+</script>
+{#each "abc" as ch}<span>{takeStr(ch)}</span>{/each}
+{#each str as ch}<span>{takeStr(ch)}</span>{/each}
+`
+	{
+		files := [1]program.Memory_File{{path = "/rtb/EachStr.svelte", content = each_str}}
+		roots := [1]string{"/rtb/EachStr.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in string #each: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "{#each} over string literal and string var must pass cleanly")
+	}
+
+	// 5. `<svelte:self {@attach fn} bind:this={ref} bind:v={get, set} />` (valid passes, invalid errors).
+	self_adv_ok := `<script lang="ts">
+	let { depth }: { depth: number } = $props();
+	let ref: any = undefined;
+	let cur = "ok";
+	function attachFn(el: Element) { void el; }
+	function getV(): string { return cur; }
+	function setV(v: string): void { cur = v; }
+</script>
+{#if depth > 0}
+	<svelte:self depth={depth - 1} {@attach attachFn} bind:this={ref} bind:v={getV, setV} />
+{/if}
+`
+	{
+		files := [1]program.Memory_File{{path = "/rtb/SelfAdvOk.svelte", content = self_adv_ok}}
+		roots := [1]string{"/rtb/SelfAdvOk.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in SelfAdvOk: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "valid <svelte:self {@attach} bind:this bind:v={get,set}> must pass")
+	}
+
+	self_adv_bad := `<script lang="ts">
+	let { depth }: { depth: number } = $props();
+</script>
+{#if depth > 0}
+	<svelte:self depth={depth - 1} {@attach missingAttach} bind:this={missingRef} bind:v={missingGet, missingSet} />
+{/if}
+`
+	{
+		files := [1]program.Memory_File{{path = "/rtb/SelfAdvBad.svelte", content = self_adv_bad}}
+		roots := [1]string{"/rtb/SelfAdvBad.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags))
+		saw_att, saw_ref, saw_get, saw_set := false, false, false, false
+		for d in res.diags.items {
+			_, orig, ok := svelte_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			switch _diag_slice(orig, d.span) {
+			case "missingAttach":
+				saw_att = true
+			case "missingRef":
+				saw_ref = true
+			case "missingGet":
+				saw_get = true
+			case "missingSet":
+				saw_set = true
+			}
+		}
+		testing.expect(t, saw_att && saw_ref && saw_get && saw_set, "all 4 missing refs in <svelte:self> directives must be reported")
+	}
+}

@@ -1150,6 +1150,18 @@ declare module "astro:content" {
 	export function render(entry: CollectionEntry<any>): Promise<RenderResult>;
 	export function reference(collection: string): any;
 	export const z: any;
+	export namespace z {
+		export type infer<T = any> = any;
+		export type input<T = any> = any;
+		export type output<T = any> = any;
+		export type ZodType<Output = any, Def = any, Input = Output> = any;
+		export type ZodTypeAny = any;
+		export type ZodSchema<Output = any, Def = any, Input = Output> = any;
+		export type ZodObject<T = any> = any;
+		export type ZodRawShape = Record<string, any>;
+		export type ZodError<T = any> = Error & { issues: any[]; errors: any[] };
+		export type ZodIssue = { code: string; path: (string | number)[]; message: string };
+	}
 }
 
 declare module "astro:actions" {
@@ -1337,6 +1349,170 @@ declare module "astro:config/client" {
 
 declare module "astro:schema" {
 	export const z: any;
+	export namespace z {
+		export type infer<T = any> = any;
+		export type input<T = any> = any;
+		export type output<T = any> = any;
+		export type ZodType<Output = any, Def = any, Input = Output> = any;
+		export type ZodTypeAny = any;
+		export type ZodSchema<Output = any, Def = any, Input = Output> = any;
+		export type ZodObject<T = any> = any;
+		export type ZodRawShape = Record<string, any>;
+		export type ZodError<T = any> = Error & { issues: any[]; errors: any[] };
+		export type ZodIssue = { code: string; path: (string | number)[]; message: string };
+	}
+}
+
+declare module "astro/zod" {
+	export const z: any;
+	export namespace z {
+		export type infer<T = any> = any;
+		export type input<T = any> = any;
+		export type output<T = any> = any;
+		export type ZodType<Output = any, Def = any, Input = Output> = any;
+		export type ZodTypeAny = any;
+		export type ZodSchema<Output = any, Def = any, Input = Output> = any;
+		export type ZodObject<T = any> = any;
+		export type ZodRawShape = Record<string, any>;
+		export type ZodError<T = any> = Error & { issues: any[]; errors: any[] };
+		export type ZodIssue = { code: string; path: (string | number)[]; message: string };
+	}
+	export type ZodType<Output = any, Def = any, Input = Output> = any;
+	export type ZodTypeAny = any;
+	export type ZodSchema<Output = any, Def = any, Input = Output> = any;
+	export type ZodObject<T = any> = any;
+	export type ZodRawShape = Record<string, any>;
+	export type ZodError<T = any> = Error & { issues: any[]; errors: any[] };
+	export type ZodIssue = { code: string; path: (string | number)[]; message: string };
+	export type SafeParseSuccess<Output = any> = { success: true; data: Output; error?: never };
+	export type SafeParseError<Input = any> = { success: false; error: ZodError<Input>; data?: never };
+	export type SafeParseReturnType<Input = any, Output = Input> =
+		| SafeParseSuccess<Output>
+		| SafeParseError<Input>;
+	export type infer<T = any> = any;
+	export type input<T = any> = any;
+	export type output<T = any> = any;
+
+	export const string: (...args: any[]) => any;
+	export const number: (...args: any[]) => any;
+	export const bigint: (...args: any[]) => any;
+	export const boolean: (...args: any[]) => any;
+	export const date: (...args: any[]) => any;
+	export const symbol: (...args: any[]) => any;
+	export const any: (...args: any[]) => any;
+	export const unknown: (...args: any[]) => any;
+	export const never: (...args: any[]) => any;
+	export const literal: (...args: any[]) => any;
+	export const array: (...args: any[]) => any;
+	export const object: (...args: any[]) => any;
+	export const strictObject: (...args: any[]) => any;
+	export const looseObject: (...args: any[]) => any;
+	export const union: (...args: any[]) => any;
+	export const discriminatedUnion: (...args: any[]) => any;
+	export const intersection: (...args: any[]) => any;
+	export const tuple: (...args: any[]) => any;
+	export const record: (...args: any[]) => any;
+	export const map: (...args: any[]) => any;
+	export const set: (...args: any[]) => any;
+	export const lazy: (...args: any[]) => any;
+	export const promise: (...args: any[]) => any;
+	export const custom: (...args: any[]) => any;
+	export const coerce: any;
+	export const preprocess: (...args: any[]) => any;
+	export const nullable: (...args: any[]) => any;
+	export const optional: (...args: any[]) => any;
+	export const nativeEnum: (...args: any[]) => any;
+	export const pipe: (...args: any[]) => any;
+	export const transform: (...args: any[]) => any;
+	export const refine: (...args: any[]) => any;
+	export const superRefine: (...args: any[]) => any;
+	export const email: (...args: any[]) => any;
+	export const url: (...args: any[]) => any;
+	export const uuid: (...args: any[]) => any;
+	export const iso: any;
+	export const treeifyError: (...args: any[]) => any;
+	export const flattenError: (...args: any[]) => any;
+	export const prettifyError: (...args: any[]) => any;
+	export default z;
+}
+
+declare module "astro/loaders" {
+	export interface GlobOptions {
+		pattern: string | string[];
+		base?: string | URL;
+		generateId?: (options: {
+			entry: string;
+			base: URL;
+			data: Record<string, unknown>;
+		}) => string;
+		retainBody?: boolean;
+	}
+
+	export interface FileOptions {
+		parser?: (
+			text: string,
+		) => Record<string, Record<string, unknown>> | Array<Record<string, unknown>>;
+	}
+
+	export interface LoaderContext {
+		collection: string;
+		store: any;
+		meta: any;
+		logger: any;
+		config: any;
+		parseData: <T extends Record<string, unknown>>(props: {
+			id: string;
+			data: T;
+			filePath?: string;
+		}) => Promise<T>;
+		renderMarkdown?: (markdown: string) => Promise<any>;
+		generateDigest: (data: Record<string, unknown> | string) => string;
+		watcher?: any;
+		refreshContextData?: Record<string, unknown>;
+	}
+
+	export interface Loader {
+		name: string;
+		load: (context: LoaderContext) => Promise<void>;
+		schema?: any;
+	}
+
+	export interface LiveLoader<
+		TData extends Record<string, unknown> = Record<string, unknown>,
+		TEntryFilter extends Record<string, unknown> = never,
+		TCollectionFilter extends Record<string, unknown> = never,
+		TError extends Error = Error,
+	> {
+		name: string;
+		loadCollection: (context: {
+			filter?: TCollectionFilter;
+		}) => Promise<
+			| {
+					entries: Array<{
+						id: string;
+						data: TData;
+						rendered?: { html: string };
+						cacheHint?: any;
+					}>;
+			  }
+			| { error: TError }
+		>;
+		loadEntry: (context: {
+			filter: TEntryFilter | { id: string };
+		}) => Promise<
+			| {
+					id: string;
+					data: TData;
+					rendered?: { html: string };
+					cacheHint?: any;
+			  }
+			| { error: TError }
+			| undefined
+		>;
+	}
+
+	export function glob(options: GlobOptions): Loader;
+	export function file(fileName: string, options?: FileOptions): Loader;
 }
 
 declare module "astro:static-paths" {

@@ -446,6 +446,78 @@ _skip_js_regex :: proc "contextless" (src: string, start, end: int) -> int #no_b
 	return end
 }
 
+// Return true iff a `)` at `rparen_pos` closes a control-flow header (`if (...)`, `while (...)`,
+// `for (...)`, `with (...)`) so a following `/` begins a regex literal rather than division.
+@(private = "file", require_results)
+_rparen_allows_regex :: proc "contextless" (src: string, region_start: int, rparen_pos: int) -> bool #no_bounds_check {
+	raw := raw_data(src)
+	depth := 1
+	k := rparen_pos - 1
+	for k >= region_start {
+		c := raw[k]
+		if c == '\'' || c == '"' {
+			// Skip backward over simple quoted string literal (respecting backslash escapes).
+			quote := c
+			k -= 1
+			for k >= region_start {
+				if raw[k] == quote {
+					bs := 0
+					p := k - 1
+					for p >= region_start && raw[p] == '\\' {
+						bs += 1
+						p -= 1
+					}
+					if (bs & 1) == 0 {
+						break
+					}
+				}
+				k -= 1
+			}
+			k -= 1
+			continue
+		}
+		if c == ')' {
+			depth += 1
+		} else if c == '(' {
+			depth -= 1
+			if depth == 0 {
+				break
+			}
+		}
+		k -= 1
+	}
+	if depth != 0 || k <= region_start {
+		return false
+	}
+
+	// Inspect the identifier immediately preceding the matching `(`.
+	p := k - 1
+	for p >= region_start && html.is_html_whitespace(raw[p]) {
+		p -= 1
+	}
+	if p < region_start || !(html.is_ascii_alnum(raw[p]) || raw[p] == '_' || raw[p] == '$') {
+		return false
+	}
+	ident_end := p + 1
+	for p > region_start && (html.is_ascii_alnum(raw[p - 1]) || raw[p - 1] == '_' || raw[p - 1] == '$') {
+		p -= 1
+	}
+	kw := src[p:ident_end]
+	if kw != "if" && kw != "while" && kw != "for" && kw != "with" {
+		return false
+	}
+
+	// Reject member calls like `obj.if(...) / 2` or `obj.for(...) / 2`.
+	q := p - 1
+	for q >= region_start && html.is_html_whitespace(raw[q]) {
+		q -= 1
+	}
+	if q >= region_start && raw[q] == '.' {
+		return false
+	}
+	return true
+}
+
 // Determine whether a `/` at `slash_pos` starts a JS regex literal vs division operator
 // by inspecting only the single token immediately preceding `slash_pos` (lazy backward check).
 @(private = "file", require_results)
@@ -478,7 +550,9 @@ _backward_allows_regex :: proc "contextless" (
 		}
 		b := raw[j]
 		switch b {
-		case ')', ']', '}':
+		case ')':
+			return _rparen_allows_regex(src, region_start, j)
+		case ']', '}':
 			return false
 		case '+':
 			return !(j > region_start && raw[j - 1] == '+')
@@ -640,12 +714,45 @@ scan_frontmatter_body :: proc "contextless" (src: string, start, end: int) -> Fr
 				i += 1
 			}
 			if i - dash_start == 3 {
-				return Frontmatter_Scan_Result{
-					content_start = start,
-					content_end   = dash_start,
-					close_start   = dash_start,
-					close_end     = i,
-					has_close     = true,
+				// Closing `---` fence must occupy its own line:
+				// (1) all bytes from start-of-line to `dash_start` are horizontal whitespace (' ' / '\t')
+				// (2) all bytes from `dash_start + 3` to `\n`/`\r`/EOF are horizontal whitespace (' ' / '\t')
+				bol_ok := true
+				k := dash_start - 1
+				for k >= 0 {
+					c := raw[k]
+					if c == '\n' || c == '\r' {
+						break
+					}
+					if c != ' ' && c != '\t' {
+						bol_ok = false
+						break
+					}
+					k -= 1
+				}
+				if bol_ok {
+					eol_ok := true
+					j := i
+					for j < end {
+						c := raw[j]
+						if c == '\n' || c == '\r' {
+							break
+						}
+						if c != ' ' && c != '\t' {
+							eol_ok = false
+							break
+						}
+						j += 1
+					}
+					if eol_ok {
+						return Frontmatter_Scan_Result{
+							content_start = start,
+							content_end   = dash_start,
+							close_start   = dash_start,
+							close_end     = i,
+							has_close     = true,
+						}
+					}
 				}
 			}
 			continue

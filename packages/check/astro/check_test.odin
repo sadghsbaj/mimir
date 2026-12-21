@@ -5,6 +5,7 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import "mimir:diag"
+import "mimir:source"
 import sp "mimir:span"
 import astro "../../astro"
 import checker "mimir_check:checker"
@@ -1914,5 +1915,531 @@ void badShadow;
 		}
 		testing.expect_value(t, plain_errs, 0)
 		testing.expect(t, shadow_bad_arg, "shadowed __mimir_astro_comp(2, 999) in frontmatter must check normally as user function")
+	}
+}
+
+@(test)
+test_e2e_frontmatter_syntax_error_preserves_diags_filename_and_locs :: proc(t: ^testing.T) {
+	// 1. Exact repro: frontmatter syntax error + unclosed template tags -> BOTH P1001 and H5652
+	//    must be preserved with the exact original `.astro` filename and non-zero line/col!
+	src := "---\nconst x = (\n---\n<div><span>{x}"
+	files := [1]program.Memory_File{
+		{path = "/app/Broken.astro", content = src},
+	}
+	roots := [1]string{"/app/Broken.astro"}
+	res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+	defer astro_check_result_destroy(&res)
+
+	testing.expect(t, !res.ok && res.has_errors, "broken frontmatter + template must report errors")
+	testing.expect(t, _has_diag_code(&res.diags, diag.DIAG_P_UNEXPECTED_TOKEN), "frontmatter P1001 syntax error must NOT be dropped")
+	testing.expect(t, _has_diag_code(&res.diags, astro.DIAG_H_ASTRO_UNCLOSED_ELEMENT), "template H5652 unclosed element error must be preserved")
+
+	// Build borrowed Source_File table exactly like CLI `cmd_check` and verify formatted compact + JSONL outputs.
+	sources := make([dynamic]source.Source_File, 0, 2, context.allocator)
+	defer delete(sources)
+	seen_sids := make(map[sp.Source_Id]struct{}, 4, context.allocator)
+	defer delete(seen_sids)
+
+	for d in res.diags.items {
+		orig_path, orig_text, ok := astro_original_source(res.prog, d.source_id)
+		testing.expectf(t, ok, "astro_original_source must resolve source_id=%v for code=%v", d.source_id, d.code)
+		testing.expect_value(t, orig_path, "/app/Broken.astro")
+		if _, exists := seen_sids[d.source_id]; !exists {
+			seen_sids[d.source_id] = {}
+			sf_view, sf_err := source.from_string(d.source_id, orig_path, orig_text, source.descriptor_ts(.Module))
+			testing.expect_value(t, sf_err, nil)
+			append(&sources, sf_view)
+		}
+	}
+
+	compact_sb: strings.Builder
+	strings.builder_init(&compact_sb, context.allocator)
+	defer strings.builder_destroy(&compact_sb)
+	testing.expect_value(t, diag.format_bag_compact_multi(strings.to_writer(&compact_sb), &res.diags, sources[:]), nil)
+	compact_out := strings.to_string(compact_sb)
+	testing.expect(t, strings.contains(compact_out, "/app/Broken.astro:"), "compact output must include original .astro path")
+	testing.expect(t, strings.contains(compact_out, "P1001"), "compact output must include P1001")
+	testing.expect(t, strings.contains(compact_out, "H5652"), "compact output must include H5652")
+	testing.expect(t, !strings.contains(compact_out, ":0:0"), "compact output must not emit 0:0 location")
+
+	jsonl_sb: strings.Builder
+	strings.builder_init(&jsonl_sb, context.allocator)
+	defer strings.builder_destroy(&jsonl_sb)
+	testing.expect_value(t, diag.format_bag_jsonl_multi(strings.to_writer(&jsonl_sb), &res.diags, sources[:]), nil)
+	jsonl_out := strings.to_string(jsonl_sb)
+	testing.expect(t, strings.contains(jsonl_out, "\"f\":\"/app/Broken.astro\""), "jsonl must contain original filename")
+	testing.expect(t, !strings.contains(jsonl_out, "\"f\":\"\""), "jsonl must not contain empty filename")
+	testing.expect(t, !strings.contains(jsonl_out, "[0,0,0,0]"), "jsonl must not contain [0,0,0,0] loc")
+
+	// 2. Mid-frontmatter syntax error must be reported cleanly without duplicate P1001s.
+	mid_src := "---\nconst x = (1 + );\n---\n<p>ok</p>\n"
+	{
+		mfiles := [1]program.Memory_File{{path = "/app/MidErr.astro", content = mid_src}}
+		mroots := [1]string{"/app/MidErr.astro"}
+		mres := check_astro_memory(mfiles[:], mroots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&mres)
+
+		testing.expect(t, !mres.ok)
+		p1001_count := 0
+		for d in mres.diags.items {
+			if d.code == diag.DIAG_P_UNEXPECTED_TOKEN {
+				p1001_count += 1
+				p, _, ok := astro_original_source(mres.prog, d.source_id)
+				testing.expect(t, ok && p == "/app/MidErr.astro")
+			}
+		}
+		testing.expect_value(t, p1001_count, 1)
+	}
+}
+
+@(test)
+test_e2e_prelude_astro_zod_and_astro_loaders :: proc(t: ^testing.T) {
+	// Modern Astro 5 `src/content.config.ts` using `astro:content`, `astro/loaders`, and `astro/zod`
+	// must typecheck with 0 errors without `node_modules`.
+	content_cfg := `import { defineCollection } from "astro:content";
+import { glob, file, type Loader } from "astro/loaders";
+import { z, string, object, type ZodType } from "astro/zod";
+
+const blogSchema = z.object({
+	title: z.string(),
+	pubDate: z.coerce.date(),
+	tags: z.array(z.string()).optional(),
+});
+
+type BlogData = z.infer<typeof blogSchema>;
+const helperSchema: ZodType<string> = string();
+const inlineObj = object({ a: helperSchema });
+void inlineObj;
+
+const blogLoader: Loader = glob({ pattern: "**/*.md", base: "./src/data/blog" });
+const blog = defineCollection({
+	loader: blogLoader,
+	schema: blogSchema,
+});
+
+const authors = defineCollection({
+	loader: file("src/data/authors.json"),
+	schema: z.object({ name: z.string() }),
+});
+
+export const collections = { blog, authors };
+export type { BlogData };
+`
+	{
+		files := [1]program.Memory_File{{path = "/c5/src/content.config.ts", content = content_cfg}}
+		roots := [1]string{"/c5/src/content.config.ts"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in astro 5 content.config.ts: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "Astro 5 content.config.ts with astro/zod and astro/loaders must pass")
+	}
+
+	// Negative case: invalid `glob(...)` argument missing required `pattern` must fail.
+	bad_cfg := `import { glob } from "astro/loaders";
+export const bad = glob({ base: "./src/data" });
+`
+	{
+		files := [1]program.Memory_File{{path = "/c5/src/bad.config.ts", content = bad_cfg}}
+		roots := [1]string{"/c5/src/bad.config.ts"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "glob() missing required pattern must fail")
+	}
+}
+
+@(test)
+test_e2e_dependent_generic_props_browser_globals_and_aliased_script_types :: proc(t: ^testing.T) {
+	// 1. Dependent generic `Props<T extends Record<string, unknown>, K extends keyof T = keyof T>`
+	//    must check cleanly inside the component AND enforce `key: K` at call sites.
+	dep_comp := `---
+interface Props<T extends Record<string, unknown>, K extends keyof T = keyof T> {
+	data: T;
+	key: K;
+}
+const { data, key } = Astro.props;
+---
+<span>{String(data[key])}</span>
+`
+	caller_ok := `---
+import DepTable from "./DepTable.astro";
+---
+<DepTable data={{ id: 1, title: "Hello" }} key="title" />
+`
+	caller_bad := `---
+import DepTable from "./DepTable.astro";
+---
+<DepTable data={{ id: 1, title: "Hello" }} key="nonexistent" />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/dg/DepTable.astro", content = dep_comp},
+			{path = "/dg/Ok.astro", content = caller_ok},
+		}
+		roots := [1]string{"/dg/Ok.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in dependent generic Props: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "dependent generic Props<T, K extends keyof T = keyof T> must pass with 0 errors")
+	}
+	{
+		files := [?]program.Memory_File{
+			{path = "/dg/DepTable.astro", content = dep_comp},
+			{path = "/dg/Bad.astro", content = caller_bad},
+		}
+		roots := [1]string{"/dg/Bad.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "invalid key for dependent generic Props must fail")
+	}
+
+	// 2. Frontmatter `const document = await getEntry(...)` does NOT shadow browser `document` in client `<script>`,
+	//    while non-global `secret` IS still shadowed.
+	glob_ok := `---
+import { getEntry } from "astro:content";
+const document = await getEntry("docs", "intro");
+const history = ["v1", "v2"];
+const location = "/docs/intro";
+const secret = "server-only";
+void secret;
+---
+<article>{document?.id} {history.length} {location}</article>
+<script>
+	const el = document.querySelector("article");
+	window.history.back();
+	history.forward();
+	console.log(location.href, el);
+</script>
+`
+	{
+		files := [1]program.Memory_File{{path = "/bg/Page.astro", content = glob_ok}}
+		roots := [1]string{"/bg/Page.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in browser global script test: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "frontmatter `const document` must not break browser `document.querySelector` in client <script>")
+	}
+
+	glob_secret_leak := `---
+const document = { id: "1" };
+const secret = "server-only";
+---
+<p>{document.id}</p>
+<script>
+	console.log(document.title, secret);
+</script>
+`
+	{
+		files := [1]program.Memory_File{{path = "/bg/Leak.astro", content = glob_secret_leak}}
+		roots := [1]string{"/bg/Leak.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "non-global frontmatter `secret` must still fail in client <script>")
+		saw_secret := false
+		saw_document := false
+		for d in res.diags.items {
+			_, orig, ok := astro_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			snip := _diag_slice(orig, d.span)
+			if snip == "secret" {
+				saw_secret = true
+			}
+			if snip == "document" {
+				saw_document = true
+			}
+		}
+		testing.expect(t, saw_secret, "secret must be flagged in client <script>")
+		testing.expect(t, !saw_document, "browser global document must NOT be flagged")
+	}
+
+	// 3. Aliased hoisted `<script>` import preserves BOTH value and type-side bindings for classes,
+	//    enums, value-syntax interfaces, and pure values colliding with frontmatter!
+	chart_ts := `export class Chart {
+	draw(): number {
+		return 42;
+	}
+}
+export enum Theme {
+	Light = "light",
+	Dark = "dark",
+}
+export interface ChartOpts {
+	width: number;
+}
+export function makeLabel(n: number): string {
+	return String(n);
+}
+`
+	chart_ok := `---
+const Chart = "frontmatter-chart";
+const Theme = "frontmatter-theme";
+const ChartOpts = "frontmatter-opts";
+const makeLabel = "frontmatter-fn";
+---
+<div>{Chart} {Theme} {ChartOpts} {makeLabel}</div>
+<script>
+	import { Chart, Theme, ChartOpts, makeLabel } from "./chart";
+	const c: Chart = new Chart();
+	const n: number = c.draw();
+	const th: Theme = Theme.Light;
+	const o: ChartOpts = { width: n };
+	const lbl: string = makeLabel(o.width);
+	console.log(th, lbl);
+</script>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/al/chart.ts", content = chart_ts},
+			{path = "/al/Ok.astro", content = chart_ok},
+		}
+		roots := [1]string{"/al/Ok.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in aliased script class/enum import: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "aliased hoisted <script> class/enum/interface/fn imports colliding with frontmatter must pass")
+	}
+
+	// Negative case: `const bad: Chart = "not a chart";` MUST fail (proving `type Chart` is real class type, not `any`).
+	chart_bad := `---
+const Chart = "frontmatter-chart";
+---
+<div>{Chart}</div>
+<script>
+	import { Chart } from "./chart";
+	const bad: Chart = "not a chart";
+	void bad;
+</script>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/al/chart.ts", content = chart_ts},
+			{path = "/al/Bad.astro", content = chart_bad},
+		}
+		roots := [1]string{"/al/Bad.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "assigning string to aliased imported class type Chart must fail")
+	}
+}
+
+@(test)
+test_e2e_redteam_unclosed_fm_filename_aliased_generic_ns_value_only_and_double_document :: proc(t: ^testing.T) {
+	// 1. Unclosed frontmatter (`---\nconst x = 1\n`) MUST preserve exact original filename & non-zero line:col!
+	{
+		src := "---\nconst x = 1\n"
+		files := [1]program.Memory_File{{path = "/rt/Unclosed.astro", content = src}}
+		roots := [1]string{"/rt/Unclosed.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors)
+		testing.expect(t, _has_diag_code(&res.diags, astro.DIAG_H_ASTRO_UNCLOSED_FRONTMATTER), "must report H5602")
+		testing.expect(t, !_has_any_ts_error(&res.diags), "must not emit cascading TS errors on unclosed frontmatter")
+
+		sources := make([dynamic]source.Source_File, 0, 1, context.allocator)
+		defer delete(sources)
+		for d in res.diags.items {
+			p, txt, ok := astro_original_source(res.prog, d.source_id)
+			testing.expect(t, ok, "astro_original_source must resolve unclosed frontmatter source_id")
+			testing.expect_value(t, p, "/rt/Unclosed.astro")
+			sf_view, sf_err := source.from_string(d.source_id, p, txt, source.descriptor_ts(.Module))
+			testing.expect_value(t, sf_err, nil)
+			append(&sources, sf_view)
+		}
+		jsb: strings.Builder
+		strings.builder_init(&jsb, context.allocator)
+		defer strings.builder_destroy(&jsb)
+		testing.expect_value(t, diag.format_bag_jsonl_multi(strings.to_writer(&jsb), &res.diags, sources[:]), nil)
+		jout := strings.to_string(jsb)
+		testing.expect(t, strings.contains(jout, "\"f\":\"/rt/Unclosed.astro\""), "unclosed frontmatter jsonl must contain filename")
+		testing.expect(t, !strings.contains(jout, "\"f\":\"\""), "unclosed frontmatter jsonl must not contain empty filename")
+		testing.expect(t, !strings.contains(jout, "[0,0,0,0]"), "unclosed frontmatter jsonl must not emit [0,0,0,0]")
+	}
+
+	// 2. ONLY frontmatter syntax error, ONLY template error, and empty `.astro` file.
+	{
+		fm_only := "---\nconst x = (\n---\n<p>ok</p>\n"
+		files := [1]program.Memory_File{{path = "/rt/FmOnly.astro", content = fm_only}}
+		roots := [1]string{"/rt/FmOnly.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_diag_code(&res.diags, diag.DIAG_P_UNEXPECTED_TOKEN))
+		for d in res.diags.items {
+			p, _, ok := astro_original_source(res.prog, d.source_id)
+			testing.expect(t, ok && p == "/rt/FmOnly.astro")
+		}
+	}
+	{
+		tpl_only := "<div><span>ok"
+		files := [1]program.Memory_File{{path = "/rt/TplOnly.astro", content = tpl_only}}
+		roots := [1]string{"/rt/TplOnly.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_diag_code(&res.diags, astro.DIAG_H_ASTRO_UNCLOSED_ELEMENT))
+		for d in res.diags.items {
+			p, _, ok := astro_original_source(res.prog, d.source_id)
+			testing.expect(t, ok && p == "/rt/TplOnly.astro")
+		}
+	}
+	{
+		files := [1]program.Memory_File{{path = "/rt/Empty.astro", content = ""}}
+		roots := [1]string{"/rt/Empty.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, res.ok && len(res.diags.items) == 0, "empty .astro file must pass with 0 diags")
+	}
+
+	// 3. BLOCKER 2 matrix: colliding generic class `Box<T>`, colliding namespace import `import * as ns`,
+	//    and colliding value-only import misused as type (must emit TS2749 `value_only_type`)!
+	box_ts := `export class Box<T> {
+	value: T;
+	constructor(v: T) {
+		this.value = v;
+	}
+}
+export interface Foo {
+	count: number;
+}
+export function make(): Foo {
+	return { count: 1 };
+}
+export function makeLabel(n: number): string {
+	return String(n);
+}
+`
+	// 3a: Valid colliding generic class + namespace import -> 0 errors.
+	gen_ns_ok := `---
+const Box = "fm-box";
+const ns = "fm-ns";
+---
+<div>{Box} {ns}</div>
+<script>
+	import { Box } from "./box";
+	import * as ns from "./box";
+	const b: Box<number> = new Box(1);
+	const n: number = b.value;
+	const x: ns.Foo = ns.make();
+	console.log(n, x.count);
+</script>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/rt2/box.ts", content = box_ts},
+			{path = "/rt2/Ok.astro", content = gen_ns_ok},
+		}
+		roots := [1]string{"/rt2/Ok.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in colliding generic Box<T> + ns.Foo: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "colliding generic Box<number> and namespace ns.Foo must pass with 0 errors")
+	}
+
+	// 3b: Invalid generic class argument `const bad: Box<number> = new Box("str");` -> MUST fail!
+	gen_bad := `---
+const Box = "fm-box";
+---
+<div>{Box}</div>
+<script>
+	import { Box } from "./box";
+	const bad: Box<number> = new Box("str");
+	void bad;
+</script>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/rt2/box.ts", content = box_ts},
+			{path = "/rt2/BadGen.astro", content = gen_bad},
+		}
+		roots := [1]string{"/rt2/BadGen.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "Box<number> = new Box(\"str\") must fail")
+	}
+
+	// 3c: Colliding namespace type mismatch + colliding value-only function call typecheck.
+	ns_and_fn_bad := `---
+const ns = "fm-ns";
+const makeLabel = "fm-fn";
+---
+<div>{ns} {makeLabel}</div>
+<script>
+	import * as ns from "./box";
+	import { makeLabel } from "./box";
+	const badNs: ns.Foo = { count: "wrong" };
+	const badCall: string = makeLabel("wrong");
+	void badNs;
+	void badCall;
+</script>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/rt2/box.ts", content = box_ts},
+			{path = "/rt2/NsFnBad.astro", content = ns_and_fn_bad},
+		}
+		roots := [1]string{"/rt2/NsFnBad.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "mismatched ns.Foo and makeLabel(\"wrong\") must fail")
+		saw_ns_err := false
+		saw_fn_err := false
+		for d in res.diags.items {
+			_, orig, ok := astro_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			snip := _diag_slice(orig, d.span)
+			if strings.contains(snip, "count") || strings.contains(snip, "badNs") || strings.contains(snip, "wrong") {
+				if d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE {
+					saw_fn_err = true
+				} else {
+					saw_ns_err = true
+				}
+			}
+		}
+		testing.expect(t, saw_ns_err && saw_fn_err, "both ns.Foo mismatch and makeLabel(\"wrong\") arg mismatch must be reported")
+	}
+
+	// 4. `const document = ...` in BOTH frontmatter AND client `<script>` -> 0 TS2451 redeclaration errors!
+	both_doc := `---
+const document = { slug: "intro" };
+---
+<p>{document.slug}</p>
+<script>
+	const document = { local: true };
+	console.log(document.local);
+</script>
+`
+	{
+		files := [1]program.Memory_File{{path = "/rt2/BothDoc.astro", content = both_doc}}
+		roots := [1]string{"/rt2/BothDoc.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag when const document in both fm and script: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "const document in both frontmatter and <script> must produce 0 TS2451 errors")
 	}
 }

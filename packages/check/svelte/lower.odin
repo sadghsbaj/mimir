@@ -2,6 +2,7 @@
 package svelte_check
 
 import "core:mem"
+import "core:slice"
 import "mimir:arena"
 import "mimir:ast"
 import sp "mimir:span"
@@ -89,6 +90,12 @@ lower_svelte_to_ts :: proc(
 	legacy_props := make([dynamic]_Legacy_Prop, 0, 8, scratch_alloc)
 	defer delete(legacy_props)
 
+	hoisted_stmts := make([dynamic]ast.Stmt, 0, 4, scratch_alloc)
+	defer delete(hoisted_stmts)
+
+	hoisted_helpers := make([dynamic]_Hoisted_Generic_Helper, 0, 4, scratch_alloc)
+	defer delete(hoisted_helpers)
+
 	meta := _Script_Meta{
 		is_runes_mode   = is_runes_mode,
 		props_type_span = sp.SPAN_NONE,
@@ -96,6 +103,8 @@ lower_svelte_to_ts :: proc(
 		bindables       = &bindables,
 		untyped_props   = &untyped_props,
 		legacy_props    = &legacy_props,
+		hoisted_stmts   = &hoisted_stmts,
+		hoisted_helpers = &hoisted_helpers,
 	}
 
 	// 1. Top-level `<script module>` body (emitted verbatim at module scope).
@@ -128,6 +137,15 @@ lower_svelte_to_ts :: proc(
 		_emit_byte(&e, '>')
 	}
 	_emit_str(&e, "() {\n")
+	for h in meta.hoisted_helpers^ {
+		_emit_str(&e, "type ")
+		_emit_str(&e, h.orig_name)
+		_emit_str(&e, " = __MimirGenericHelper")
+		_emit_u32(&e, h.id)
+		_emit_byte(&e, '<')
+		_emit_generic_param_names(&e, inst.generics.params)
+		_emit_str(&e, ">;\n")
+	}
 	if meta.has_hoisted_generic_props && len(meta.hoisted_props_name) > 0 {
 		_emit_str(&e, "type ")
 		_emit_str(&e, meta.hoisted_props_name)
@@ -180,26 +198,43 @@ lower_svelte_to_ts :: proc(
 		}
 	}
 
-	// 8. Return component descriptor `{ props, exports, bindings }` from `__mimir_render`.
-	_emit_str(&e, "return { props: {} as ")
-	_emit_props_type(&e, &meta)
-	_emit_str(&e, ", exports: {")
-	for exp, idx in meta.exports^ {
-		if idx > 0 {
-			_emit_str(&e, ", ")
+	// 8. Return component descriptor from `__mimir_render`.
+	//    For generic components, return the exports object directly so `ReturnType<typeof __mimir_render>`
+	//    resolves cleanly without an unreduced `["exports"]` indexed-access over generic `Props<T>`.
+	if has_generics {
+		_emit_str(&e, "void ({} as ")
+		_emit_props_type(&e, &meta)
+		_emit_str(&e, ");\nreturn {")
+		for exp, idx in meta.exports^ {
+			if idx > 0 {
+				_emit_str(&e, ", ")
+			}
+			_emit_prop_key(&e, exp.exported, exp.span)
+			_emit_str(&e, ": ")
+			_emit_mapped_str(&e, exp.local, exp.span)
 		}
-		_emit_prop_key(&e, exp.exported, exp.span)
-		_emit_str(&e, ": ")
-		_emit_mapped_str(&e, exp.local, exp.span)
-	}
-	_emit_str(&e, "}, bindings: __mimir_svelte_bindings(")
-	for b, idx in meta.bindables^ {
-		if idx > 0 {
-			_emit_str(&e, ", ")
+		_emit_str(&e, "};\n}\n")
+	} else {
+		_emit_str(&e, "return { props: {} as ")
+		_emit_props_type(&e, &meta)
+		_emit_str(&e, ", exports: {")
+		for exp, idx in meta.exports^ {
+			if idx > 0 {
+				_emit_str(&e, ", ")
+			}
+			_emit_prop_key(&e, exp.exported, exp.span)
+			_emit_str(&e, ": ")
+			_emit_mapped_str(&e, exp.local, exp.span)
 		}
-		_emit_js_string_lit_mapped(&e, b.name, b.span)
+		_emit_str(&e, "}, bindings: __mimir_svelte_bindings(")
+		for b, idx in meta.bindables^ {
+			if idx > 0 {
+				_emit_str(&e, ", ")
+			}
+			_emit_js_string_lit_mapped(&e, b.name, b.span)
+		}
+		_emit_str(&e, ") };\n}\n")
 	}
-	_emit_str(&e, ") };\n}\n")
 
 	// 9. Default component export (generic or non-generic).
 	if has_generics {
@@ -294,18 +329,26 @@ _Legacy_Prop :: struct {
 }
 
 @(private = "file")
+_Hoisted_Generic_Helper :: struct {
+	orig_name: string,
+	id:        u32,
+}
+
+@(private = "file")
 _Script_Meta :: struct {
-	is_runes_mode:             bool,
-	has_props_rune:            bool,
-	has_rest_props:            bool,
-	has_hoisted_generic_props: bool,
-	hoisted_props_name:        string,
-	hoisted_props_stmt:        ast.Stmt,
-	props_type_span:           sp.Span,
-	exports:                   ^[dynamic]_Export_Item,
-	bindables:                 ^[dynamic]_Bindable_Item,
-	untyped_props:             ^[dynamic]_Untyped_Prop,
-	legacy_props:              ^[dynamic]_Legacy_Prop,
+	is_runes_mode:              bool,
+	has_props_rune:             bool,
+	has_rest_props:             bool,
+	has_hoisted_generic_props:  bool,
+	generic_props_hoist_aborted: bool,
+	hoisted_props_name:         string,
+	props_type_span:            sp.Span,
+	exports:                    ^[dynamic]_Export_Item,
+	bindables:                  ^[dynamic]_Bindable_Item,
+	untyped_props:              ^[dynamic]_Untyped_Prop,
+	legacy_props:               ^[dynamic]_Legacy_Prop,
+	hoisted_stmts:              ^[dynamic]ast.Stmt,
+	hoisted_helpers:            ^[dynamic]_Hoisted_Generic_Helper,
 }
 
 @(private = "file", require_results)
@@ -730,8 +773,12 @@ _lower_instance_stmt :: proc(e: ^_Emitter, stmt: ast.Stmt, meta: ^_Script_Meta) 
 	if stmt == nil || _is_hoisted_module_stmt(stmt) {
 		return
 	}
-	if meta.has_hoisted_generic_props && stmt == meta.hoisted_props_stmt {
-		return
+	if meta.hoisted_stmts != nil {
+		for hs in meta.hoisted_stmts^ {
+			if stmt == hs {
+				return
+			}
+		}
 	}
 
 	#partial switch s in stmt {
@@ -1150,12 +1197,367 @@ _emit_generic_param_names :: proc(e: ^_Emitter, params: []ast.Ts_Type_Parameter)
 	}
 }
 
+@(private = "file", require_results)
+_unwrap_local_type_decl :: proc "contextless" (
+	stmt: ast.Stmt,
+) -> (
+	iface: ^ast.Ts_Interface_Declaration,
+	alias: ^ast.Ts_Type_Alias_Declaration,
+	name: string,
+) {
+	inner := stmt
+	if exp, is_exp := stmt.(^ast.Export_Declaration); is_exp && exp != nil {
+		inner = ast.decl_to_stmt(exp.declaration)
+	}
+	#partial switch s in inner {
+	case ^ast.Ts_Interface_Declaration:
+		if s != nil && s.name != nil && len(s.name.name) > 0 {
+			return s, nil, s.name.name
+		}
+	case ^ast.Ts_Type_Alias_Declaration:
+		if s != nil && s.name != nil && len(s.name.name) > 0 {
+			return nil, s, s.name.name
+		}
+	}
+	return nil, nil, ""
+}
+
+@(private = "file", require_results)
+_qualified_root_ident :: proc "contextless" (q: ^ast.Ts_Qualified_Name) -> string {
+	cur := q
+	for cur != nil {
+		#partial switch l in cur.left {
+		case ^ast.Ident_Ref:
+			return l.name if l != nil else ""
+		case ^ast.Ts_Qualified_Name:
+			cur = l
+		case:
+			return ""
+		}
+	}
+	return ""
+}
+
+@(private = "file", require_results)
+_expr_root_ident :: proc "contextless" (expr: ast.Expr) -> string {
+	cur := expr
+	for cur != nil {
+		#partial switch x in cur {
+		case ^ast.Ident_Ref:
+			return x.name if x != nil else ""
+		case ^ast.Static_Member_Expr:
+			cur = x.object if x != nil else nil
+		case ^ast.Paren_Expr:
+			cur = x.expression if x != nil else nil
+		case:
+			return ""
+		}
+	}
+	return ""
+}
+
+@(private = "file", require_results)
+_type_query_root_ident :: proc "contextless" (q: ast.Ts_Type_Query_Expr_Name) -> string {
+	#partial switch x in q {
+	case ^ast.Ident_Ref:
+		return x.name if x != nil else ""
+	case ^ast.Ts_Qualified_Name:
+		return _qualified_root_ident(x)
+	}
+	return ""
+}
+
+@(private = "file")
+_Local_Type_Decl :: struct {
+	stmt:          ast.Stmt,
+	iface:         ^ast.Ts_Interface_Declaration,
+	alias:         ^ast.Ts_Type_Alias_Declaration,
+	name:          string,
+	needed:        bool,
+	uses_generics: bool,
+	blocked:       bool,
+	has_helper_id: bool,
+	helper_id:     u32,
+}
+
+@(private = "file")
+_Generic_Ref_Subst :: struct {
+	span:      sp.Span,
+	helper_id: u32,
+}
+
+@(private = "file")
+_collect_type_decl_refs :: proc(
+	stmt: ast.Stmt,
+	out_type_refs: ^[dynamic]string,
+	out_typeof_refs: ^[dynamic]string,
+	alloc: mem.Allocator,
+) -> (oom_hit: bool) {
+	Scan :: struct {
+		type_refs:   ^[dynamic]string,
+		typeof_refs: ^[dynamic]string,
+		oom_hit:     bool,
+	}
+	scan := Scan{type_refs = out_type_refs, typeof_refs = out_typeof_refs}
+	wctx: ast.Walk_Ctx
+	wctx.user_data = &scan
+	wctx.allocator = alloc
+
+	v := ast.Visitor{
+		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			s := (^Scan)(ctx.user_data)
+			#partial switch n in node {
+			case ^ast.Ts_Type_Reference:
+				if n == nil {
+					return .Continue
+				}
+				rname := _qualified_root_ident(n.qualified) if n.qualified != nil else n.ident.name
+				if len(rname) > 0 {
+					if _, err := append(s.type_refs, rname); err != nil {
+						s.oom_hit = true
+						return .Stop
+					}
+				}
+			case ^ast.Ts_Interface_Heritage:
+				if n == nil {
+					return .Continue
+				}
+				rname := _expr_root_ident(n.expression)
+				if len(rname) > 0 {
+					if _, err := append(s.type_refs, rname); err != nil {
+						s.oom_hit = true
+						return .Stop
+					}
+				}
+			case ^ast.Ts_Type_Query:
+				if n == nil {
+					return .Continue
+				}
+				rname := _type_query_root_ident(n.expr_name)
+				if len(rname) > 0 {
+					if _, err := append(s.typeof_refs, rname); err != nil {
+						s.oom_hit = true
+						return .Stop
+					}
+				}
+			}
+			return .Continue
+		},
+	}
+	ast.walk_stmt(stmt, &v, &wctx)
+	return scan.oom_hit
+}
+
+@(private = "file")
+_collect_local_value_names :: proc(prog: ^ast.Program, out: ^map[string]struct{}) {
+	if prog == nil || out == nil {
+		return
+	}
+	for stmt in prog.body {
+		if _is_hoisted_module_stmt(stmt) {
+			continue
+		}
+		inner := stmt
+		if exp, is_exp := stmt.(^ast.Export_Declaration); is_exp && exp != nil {
+			inner = ast.decl_to_stmt(exp.declaration)
+		}
+		#partial switch s in inner {
+		case ^ast.Variable_Declaration:
+			if s != nil {
+				for &d in s.declarations {
+					_collect_binding_names(d.binding, out)
+				}
+			}
+		case ^ast.Function_Node:
+			if s != nil && s.name != nil && len(s.name.name) > 0 {
+				out^[s.name.name] = {}
+			}
+		case ^ast.Class_Node:
+			if s != nil && s.name != nil && len(s.name.name) > 0 {
+				out^[s.name.name] = {}
+			}
+		case ^ast.Ts_Enum_Declaration:
+			if s != nil && s.name != nil && len(s.name.name) > 0 {
+				out^[s.name.name] = {}
+			}
+		}
+	}
+}
+
+@(private = "file")
+_collect_binding_names :: proc(pat: ast.Binding_Pattern, out: ^map[string]struct{}, depth: u32 = 0) {
+	if pat == nil || out == nil || depth > 64 {
+		return
+	}
+	#partial switch p in pat {
+	case ^ast.Binding_Ident:
+		if p != nil && len(p.name) > 0 {
+			out^[p.name] = {}
+		}
+	case ^ast.Assignment_Pattern:
+		if p != nil {
+			_collect_binding_names(p.left, out, depth + 1)
+		}
+	case ^ast.Object_Pattern:
+		if p != nil {
+			for &prop in p.properties {
+				_collect_binding_names(prop.value, out, depth + 1)
+			}
+			if p.rest != nil {
+				_collect_binding_names(p.rest.argument, out, depth + 1)
+			}
+		}
+	case ^ast.Array_Pattern:
+		if p != nil {
+			for elem in p.elements {
+				if bp, ok := elem.(ast.Binding_Pattern); ok {
+					_collect_binding_names(bp, out, depth + 1)
+				}
+			}
+			if p.rest != nil {
+				_collect_binding_names(p.rest.argument, out, depth + 1)
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_tparams_contain :: proc "contextless" (tparams: ^ast.Ts_Type_Parameter_Declaration, name: string) -> bool {
+	if tparams == nil || len(name) == 0 {
+		return false
+	}
+	for &tp in tparams.params {
+		if tp.name != nil && tp.name.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_emit_span_with_generic_helper_subst :: proc(
+	e: ^_Emitter,
+	root_stmt: ast.Stmt,
+	span: sp.Span,
+	params: []ast.Ts_Type_Parameter,
+	helpers: []_Hoisted_Generic_Helper,
+) {
+	if len(helpers) == 0 {
+		_emit_verbatim_span(e, span)
+		return
+	}
+
+	substs, serr := make([dynamic]_Generic_Ref_Subst, 0, 4, e.scratch_alloc)
+	if serr != .None {
+		e.oom_hit = true
+		return
+	}
+	defer delete(substs)
+
+	Scan :: struct {
+		helpers: []_Hoisted_Generic_Helper,
+		span:    sp.Span,
+		out:     ^[dynamic]_Generic_Ref_Subst,
+		oom_hit: bool,
+	}
+	scan := Scan{helpers = helpers, span = span, out = &substs}
+	wctx: ast.Walk_Ctx
+	wctx.user_data = &scan
+	wctx.allocator = e.scratch_alloc
+
+	v := ast.Visitor{
+		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			s := (^Scan)(ctx.user_data)
+			#partial switch n in node {
+			case ^ast.Ts_Type_Reference:
+				if n == nil || n.qualified != nil || n.type_arguments != nil {
+					return .Continue
+				}
+				ispan := n.ident.span
+				if !sp.is_valid(ispan) || ispan.start < s.span.start || ispan.end > s.span.end {
+					return .Continue
+				}
+				for h in s.helpers {
+					if h.orig_name == n.ident.name {
+						if _, err := append(s.out, _Generic_Ref_Subst{span = ispan, helper_id = h.id}); err != nil {
+							s.oom_hit = true
+							return .Stop
+						}
+						break
+					}
+				}
+			case ^ast.Ts_Interface_Heritage:
+				if n == nil || n.type_arguments != nil {
+					return .Continue
+				}
+				if id, ok := n.expression.(^ast.Ident_Ref); ok && id != nil {
+					ispan := id.span
+					if sp.is_valid(ispan) && ispan.start >= s.span.start && ispan.end <= s.span.end {
+						for h in s.helpers {
+							if h.orig_name == id.name {
+								if _, err := append(s.out, _Generic_Ref_Subst{span = ispan, helper_id = h.id}); err != nil {
+									s.oom_hit = true
+									return .Stop
+								}
+								break
+							}
+						}
+					}
+				}
+			}
+			return .Continue
+		},
+	}
+	ast.walk_stmt(root_stmt, &v, &wctx)
+	if scan.oom_hit {
+		e.oom_hit = true
+		return
+	}
+
+	if len(substs) == 0 {
+		_emit_verbatim_span(e, span)
+		return
+	}
+	if len(substs) > 1 {
+		slice.sort_by(substs[:], proc(a, b: _Generic_Ref_Subst) -> bool {
+			return a.span.start < b.span.start
+		})
+	}
+
+	cursor := span.start
+	for sub in substs {
+		if sub.span.start < cursor || sub.span.end > span.end {
+			continue
+		}
+		if sub.span.start > cursor {
+			_emit_verbatim_span(e, sp.from_bounds(cursor, sub.span.start))
+		}
+		gs := _cur_gen_pos(e)
+		_emit_str(e, "__MimirGenericHelper")
+		_emit_u32(e, sub.helper_id)
+		_emit_byte(e, '<')
+		_emit_generic_param_names(e, params)
+		_emit_byte(e, '>')
+		ge := _cur_gen_pos(e)
+		_push_map_entry(e, gs, ge, sub.span.start, sub.span.end)
+		cursor = sub.span.end
+	}
+	if cursor < span.end {
+		_emit_verbatim_span(e, sp.from_bounds(cursor, span.end))
+	}
+}
+
 @(private = "file")
 _hoist_generic_props_decl :: proc(e: ^_Emitter, inst: ^svelte.Script_Block, meta: ^_Script_Meta) {
-	// Locate `$props()` explicit type reference name (e.g. `let { ... }: Props = $props()`).
+	// 1. Locate `$props()` explicit type reference name (e.g. `let { ... }: Props = $props()`
+	//    or `let props = $props() as Props`).
 	props_ref_name := ""
 	for stmt in inst.parse.program.body {
-		vd, is_vd := stmt.(^ast.Variable_Declaration)
+		inner := stmt
+		if exp, is_exp := stmt.(^ast.Export_Declaration); is_exp && exp != nil {
+			inner = ast.decl_to_stmt(exp.declaration)
+		}
+		vd, is_vd := inner.(^ast.Variable_Declaration)
 		if !is_vd || vd == nil {
 			continue
 		}
@@ -1163,8 +1565,14 @@ _hoist_generic_props_decl :: proc(e: ^_Emitter, inst: ^svelte.Script_Block, meta
 			if !_is_call_to_ident(decl.init, "$props") {
 				continue
 			}
-			if decl.type_annotation != nil {
-				if tref, ok := decl.type_annotation.(^ast.Ts_Type_Reference); ok && tref != nil && tref.type_arguments == nil && tref.qualified == nil {
+			ta := decl.type_annotation
+			if ta == nil {
+				if as_e, is_as := ast.expr_without_parens(decl.init).(^ast.Ts_As_Expr); is_as && as_e != nil {
+					ta = as_e.type_annotation
+				}
+			}
+			if ta != nil {
+				if tref, ok := ta.(^ast.Ts_Type_Reference); ok && tref != nil && tref.type_arguments == nil && tref.qualified == nil {
 					props_ref_name = tref.ident.name
 					break
 				}
@@ -1178,45 +1586,338 @@ _hoist_generic_props_decl :: proc(e: ^_Emitter, inst: ^svelte.Script_Block, meta
 		return
 	}
 
-	// Find matching local non-generic `interface Props` or `type Props = ...` in instance script.
-	for stmt in inst.parse.program.body {
-		#partial switch s in stmt {
-		case ^ast.Ts_Interface_Declaration:
-			if s == nil || s.name == nil || s.name.name != props_ref_name || s.type_parameters != nil || s.body == nil {
-				continue
-			}
-			_emit_str(e, "interface __MimirGenericProps<")
-			_emit_verbatim_span(e, inst.generics_span)
-			_emit_byte(e, '>')
-			if s.name.span.end < s.body.span.start {
-				_emit_verbatim_span(e, sp.from_bounds(s.name.span.end, s.body.span.start))
-			} else {
-				_emit_byte(e, ' ')
-			}
-			_emit_verbatim_span(e, s.body.span)
-			_emit_byte(e, '\n')
-			meta.has_hoisted_generic_props = true
-			meta.hoisted_props_name = props_ref_name
-			meta.hoisted_props_stmt = stmt
-			return
+	// 2. Find matching local non-generic `interface Props` or `type Props = ...` (including `export`ed).
+	props_stmt: ast.Stmt
+	props_iface: ^ast.Ts_Interface_Declaration
+	props_alias: ^ast.Ts_Type_Alias_Declaration
+	local_decls, ld_err := make([dynamic]_Local_Type_Decl, 0, 8, e.scratch_alloc)
+	if ld_err != .None {
+		e.oom_hit = true
+		return
+	}
+	defer delete(local_decls)
 
-		case ^ast.Ts_Type_Alias_Declaration:
-			if s == nil || s.name == nil || s.name.name != props_ref_name || s.type_parameters != nil {
+	for stmt in inst.parse.program.body {
+		iface, alias, dname := _unwrap_local_type_decl(stmt)
+		if len(dname) == 0 {
+			continue
+		}
+		if props_stmt == nil && dname == props_ref_name {
+			if iface != nil && iface.type_parameters == nil && iface.body != nil {
+				props_stmt = stmt
+				props_iface = iface
 				continue
 			}
-			rhs_span := ast.ts_type_span(s.type_annotation)
-			if sp.is_empty(rhs_span) {
+			if alias != nil && alias.type_parameters == nil && !sp.is_empty(ast.ts_type_span(alias.type_annotation)) {
+				props_stmt = stmt
+				props_alias = alias
 				continue
 			}
-			_emit_str(e, "type __MimirGenericProps<")
-			_emit_verbatim_span(e, inst.generics_span)
-			_emit_str(e, "> = ")
-			_emit_verbatim_span(e, rhs_span)
-			_emit_str(e, ";\n")
-			meta.has_hoisted_generic_props = true
-			meta.hoisted_props_name = props_ref_name
-			meta.hoisted_props_stmt = stmt
+		}
+		if _, aerr := append(&local_decls, _Local_Type_Decl{
+			stmt  = stmt,
+			iface = iface,
+			alias = alias,
+			name  = dname,
+		}); aerr != nil {
+			e.oom_hit = true
 			return
+		}
+	}
+	if props_stmt == nil {
+		return
+	}
+
+	// 3. Always validate `Props` against script-local `typeof` references and collect transitively
+	//    referenced local helper interfaces/type aliases so hoisting never produces out-of-scope TS2304.
+	ref_scratch, rs_err := make([dynamic]string, 0, 16, e.scratch_alloc)
+	if rs_err != .None {
+		e.oom_hit = true
+		return
+	}
+	defer delete(ref_scratch)
+
+	typeof_scratch, ts_err := make([dynamic]string, 0, 4, e.scratch_alloc)
+	if ts_err != .None {
+		e.oom_hit = true
+		return
+	}
+	defer delete(typeof_scratch)
+
+	local_vals, lv_err := make(map[string]struct{}, 16, e.scratch_alloc)
+	if lv_err != .None {
+		e.oom_hit = true
+		return
+	}
+	defer delete(local_vals)
+	_collect_local_value_names(inst.parse.program, &local_vals)
+
+	// Seed from `Props` AST and check whether `Props` directly references a script-local `typeof`.
+	props_inner := ast.Stmt(props_iface) if props_iface != nil else ast.Stmt(props_alias)
+	if _collect_type_decl_refs(props_inner, &ref_scratch, &typeof_scratch, e.scratch_alloc) {
+		e.oom_hit = true
+		return
+	}
+	for tname in typeof_scratch {
+		if _, is_local := local_vals[tname]; is_local {
+			meta.generic_props_hoist_aborted = true
+			return
+		}
+	}
+
+	if len(local_decls) > 0 {
+		for rname in ref_scratch {
+			for &ld in local_decls {
+				if ld.name == rname {
+					ld.needed = true
+				}
+			}
+		}
+
+		// Fixed-point transitive closure over local helper declarations.
+		changed := true
+		for changed {
+			changed = false
+			for &ld in local_decls {
+				if !ld.needed {
+					continue
+				}
+				clear(&ref_scratch)
+				clear(&typeof_scratch)
+				inner := ast.Stmt(ld.iface) if ld.iface != nil else ast.Stmt(ld.alias)
+				if _collect_type_decl_refs(inner, &ref_scratch, &typeof_scratch, e.scratch_alloc) {
+					e.oom_hit = true
+					return
+				}
+				for rname in ref_scratch {
+					for &other in local_decls {
+						if other.name == rname && !other.needed {
+							other.needed = true
+							changed = true
+						}
+					}
+				}
+			}
+		}
+
+		// Classify each needed helper: `blocked` (local `typeof` or generic helper using outer component generics)
+		// vs `uses_generics` (direct + transitive).
+		for &ld in local_decls {
+			if !ld.needed {
+				continue
+			}
+			clear(&ref_scratch)
+			clear(&typeof_scratch)
+			inner := ast.Stmt(ld.iface) if ld.iface != nil else ast.Stmt(ld.alias)
+			own_tparams := ld.iface.type_parameters if ld.iface != nil else ld.alias.type_parameters
+			if _collect_type_decl_refs(inner, &ref_scratch, &typeof_scratch, e.scratch_alloc) {
+				e.oom_hit = true
+				return
+			}
+			for tname in typeof_scratch {
+				if _, is_local := local_vals[tname]; is_local {
+					ld.blocked = true
+					break
+				}
+			}
+			for rname in ref_scratch {
+				if _tparams_contain(own_tparams, rname) {
+					continue
+				}
+				if _tparams_contain(inst.generics, rname) {
+					ld.uses_generics = true
+					break
+				}
+			}
+			if ld.uses_generics && own_tparams != nil {
+				ld.blocked = true
+			}
+		}
+
+		// Propagate `uses_generics` and `blocked` transitively across needed helpers.
+		// If a generic helper (`own_tparams != nil`) transitively acquires `uses_generics`,
+		// mark it `blocked` immediately inside this fixed-point loop so its dependents also become blocked.
+		prop_changed := true
+		for prop_changed {
+			prop_changed = false
+			for &ld in local_decls {
+				if !ld.needed {
+					continue
+				}
+				clear(&ref_scratch)
+				clear(&typeof_scratch)
+				inner := ast.Stmt(ld.iface) if ld.iface != nil else ast.Stmt(ld.alias)
+				own_tparams := ld.iface.type_parameters if ld.iface != nil else ld.alias.type_parameters
+				if _collect_type_decl_refs(inner, &ref_scratch, &typeof_scratch, e.scratch_alloc) {
+					e.oom_hit = true
+					return
+				}
+				for rname in ref_scratch {
+					for &other in local_decls {
+						if other.name != rname || !other.needed {
+							continue
+						}
+						if other.blocked && !ld.blocked {
+							ld.blocked = true
+							prop_changed = true
+						}
+						if other.uses_generics && !ld.uses_generics {
+							ld.uses_generics = true
+							prop_changed = true
+							if own_tparams != nil && !ld.blocked {
+								ld.blocked = true
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// All-or-nothing hoisting: if ANY needed helper is un-hoistable, abort hoisting `Props`
+		// and all helpers cleanly so no partial hoist can emit out-of-scope TS2304!
+		for &ld in local_decls {
+			if ld.needed && ld.blocked {
+				meta.generic_props_hoist_aborted = true
+				return
+			}
+		}
+
+		// Assign helper IDs to generic-dependent non-generic helpers before emitting so mutual/forward refs work.
+		next_hid := u32(0)
+		for &ld in local_decls {
+			if !ld.needed || !ld.uses_generics {
+				continue
+			}
+			ld.has_helper_id = true
+			ld.helper_id = next_hid
+			next_hid += 1
+			if _, aerr := append(meta.hoisted_helpers, _Hoisted_Generic_Helper{
+				orig_name = ld.name,
+				id        = ld.helper_id,
+			}); aerr != nil {
+				e.oom_hit = true
+				return
+			}
+		}
+
+		// Emit hoisted helper declarations in original order before `__MimirGenericProps`.
+		for &ld in local_decls {
+			if !ld.needed {
+				continue
+			}
+			if !ld.uses_generics {
+				// Self-contained helper: hoist inner declaration verbatim (stripping `export`).
+				inner := ast.Stmt(ld.iface) if ld.iface != nil else ast.Stmt(ld.alias)
+				_emit_stmt_verbatim(e, inner)
+				if _, aerr := append(meta.hoisted_stmts, ld.stmt); aerr != nil {
+					e.oom_hit = true
+					return
+				}
+				continue
+			}
+			if ld.iface != nil && ld.iface.body != nil {
+				_emit_str(e, "interface __MimirGenericHelper")
+				_emit_u32(e, ld.helper_id)
+				_emit_byte(e, '<')
+				_emit_verbatim_span(e, inst.generics_span)
+				_emit_byte(e, '>')
+				if ld.iface.name.span.end < ld.iface.body.span.start {
+					_emit_span_with_generic_helper_subst(
+						e,
+						ast.Stmt(ld.iface),
+						sp.from_bounds(ld.iface.name.span.end, ld.iface.body.span.start),
+						inst.generics.params,
+						meta.hoisted_helpers^[:],
+					)
+				} else {
+					_emit_byte(e, ' ')
+				}
+				_emit_span_with_generic_helper_subst(
+					e,
+					ast.Stmt(ld.iface),
+					ld.iface.body.span,
+					inst.generics.params,
+					meta.hoisted_helpers^[:],
+				)
+				_emit_byte(e, '\n')
+				if _, aerr := append(meta.hoisted_stmts, ld.stmt); aerr != nil {
+					e.oom_hit = true
+					return
+				}
+			} else if ld.alias != nil {
+				rhs_span := ast.ts_type_span(ld.alias.type_annotation)
+				if !sp.is_empty(rhs_span) {
+					_emit_str(e, "type __MimirGenericHelper")
+					_emit_u32(e, ld.helper_id)
+					_emit_byte(e, '<')
+					_emit_verbatim_span(e, inst.generics_span)
+					_emit_str(e, "> = ")
+					_emit_span_with_generic_helper_subst(
+						e,
+						ast.Stmt(ld.alias),
+						rhs_span,
+						inst.generics.params,
+						meta.hoisted_helpers^[:],
+					)
+					_emit_str(e, ";\n")
+					if _, aerr := append(meta.hoisted_stmts, ld.stmt); aerr != nil {
+						e.oom_hit = true
+						return
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Emit hoisted `__MimirGenericProps<Generics>`.
+	if props_iface != nil {
+		_emit_str(e, "interface __MimirGenericProps<")
+		_emit_verbatim_span(e, inst.generics_span)
+		_emit_byte(e, '>')
+		if props_iface.name.span.end < props_iface.body.span.start {
+			_emit_span_with_generic_helper_subst(
+				e,
+				ast.Stmt(props_iface),
+				sp.from_bounds(props_iface.name.span.end, props_iface.body.span.start),
+				inst.generics.params,
+				meta.hoisted_helpers^[:],
+			)
+		} else {
+			_emit_byte(e, ' ')
+		}
+		_emit_span_with_generic_helper_subst(
+			e,
+			ast.Stmt(props_iface),
+			props_iface.body.span,
+			inst.generics.params,
+			meta.hoisted_helpers^[:],
+		)
+		_emit_byte(e, '\n')
+		meta.has_hoisted_generic_props = true
+		meta.hoisted_props_name = props_ref_name
+		if _, aerr := append(meta.hoisted_stmts, props_stmt); aerr != nil {
+			e.oom_hit = true
+		}
+		return
+	}
+
+	if props_alias != nil {
+		rhs_span := ast.ts_type_span(props_alias.type_annotation)
+		_emit_str(e, "type __MimirGenericProps<")
+		_emit_verbatim_span(e, inst.generics_span)
+		_emit_str(e, "> = ")
+		_emit_span_with_generic_helper_subst(
+			e,
+			ast.Stmt(props_alias),
+			rhs_span,
+			inst.generics.params,
+			meta.hoisted_helpers^[:],
+		)
+		_emit_str(e, ";\n")
+		meta.has_hoisted_generic_props = true
+		meta.hoisted_props_name = props_ref_name
+		if _, aerr := append(meta.hoisted_stmts, props_stmt); aerr != nil {
+			e.oom_hit = true
 		}
 	}
 }
@@ -1231,12 +1932,29 @@ _emit_generic_component_export :: proc(e: ^_Emitter, inst: ^svelte.Script_Block,
 		_emit_str(e, "__MimirGenericProps<")
 		_emit_generic_param_names(e, params)
 		_emit_byte(e, '>')
+	} else if meta.generic_props_hoist_aborted {
+		_emit_str(e, "Record<string, any>")
 	} else if !sp.is_empty(meta.props_type_span) {
 		_emit_verbatim_span(e, meta.props_type_span)
 	} else {
 		_emit_props_type(e, meta)
 	}
-	_emit_str(e, "): ReturnType<typeof __mimir_render>[\"exports\"];\n\treadonly __checkBinding?: (name: ReturnType<typeof __mimir_render>[\"bindings\"]) => void;\n};\nexport default __mimir_component;\n")
+	if len(meta.exports^) == 0 {
+		_emit_str(e, "): {};\n\treadonly __checkBinding?: (name: ")
+	} else {
+		_emit_str(e, "): ReturnType<typeof __mimir_render>;\n\treadonly __checkBinding?: (name: ")
+	}
+	if len(meta.bindables^) == 0 {
+		_emit_str(e, "never")
+	} else {
+		for b, idx in meta.bindables^ {
+			if idx > 0 {
+				_emit_str(e, " | ")
+			}
+			_emit_js_string_lit_mapped(e, b.name, b.span)
+		}
+	}
+	_emit_str(e, ") => void;\n};\nexport default __mimir_component;\n")
 }
 
 // =============================================================================
@@ -2403,6 +3121,99 @@ _lower_svelte_element :: proc(e: ^_Emitter, n: ^svelte.Svelte_Element, depth: u3
 		}
 	case .Self:
 		_emit_str(e, "{\n")
+		for item in n.attrs {
+			switch a in item {
+			case ^svelte.Attribute:
+				if a == nil {
+					continue
+				}
+				if a.is_shorthand {
+					if _is_valid_js_ident(a.name) && !sp.is_empty(a.name_span) {
+						_emit_str(e, "void (")
+						_emit_verbatim_span(e, a.name_span)
+						_emit_str(e, ");\n")
+					}
+				} else if a.has_value {
+					_emit_str(e, "void (")
+					_emit_attr_value(e, a)
+					_emit_str(e, ");\n")
+				}
+			case ^svelte.Spread_Attr:
+				if a != nil && !sp.is_empty(a.expr_span) {
+					_emit_str(e, "void (")
+					_emit_verbatim_span(e, a.expr_span)
+					_emit_str(e, ");\n")
+				}
+			case ^svelte.Directive:
+				if a == nil {
+					continue
+				}
+				switch a.kind {
+				case .Bind:
+					if a.name == "this" {
+						if _emit_bind_target(e, a) {
+							_emit_str(e, " = __mimir_svelte_any();\n")
+						}
+					} else {
+						_emit_str(e, "void (")
+						_emit_bind_value_expr(e, a)
+						_emit_str(e, ");\n")
+						if !_is_get_set_bind(a) {
+							_emit_ignored_bind_widening(e, a)
+						}
+					}
+				case .On:
+					if a.has_value && !sp.is_empty(a.expr_span) {
+						_emit_str(e, "void (")
+						_emit_verbatim_span(e, a.expr_span)
+						_emit_str(e, ");\n")
+					}
+				case .Let:
+					_emit_let_directive(e, a)
+				case .Class:
+					if a.has_value && !sp.is_empty(a.expr_span) {
+						_emit_str(e, "void (")
+						_emit_verbatim_span(e, a.expr_span)
+						_emit_str(e, ");\n")
+					} else if a.is_shorthand && _is_valid_js_ident(a.name) {
+						_emit_str(e, "void (")
+						_emit_mapped_str(e, a.name, a.name_span)
+						_emit_str(e, ");\n")
+					}
+				case .Style:
+					if len(a.parts) > 0 {
+						_emit_str(e, "__mimir_svelte_style_val(")
+						_emit_parts_value(e, a.parts, .Double, a.expr_span)
+						_emit_str(e, ");\n")
+					} else if a.has_value && !sp.is_empty(a.expr_span) {
+						_emit_str(e, "__mimir_svelte_style_val(")
+						_emit_verbatim_span(e, a.expr_span)
+						_emit_str(e, ");\n")
+					} else if a.is_shorthand && _is_valid_js_ident(a.name) {
+						_emit_str(e, "__mimir_svelte_style_val(")
+						_emit_mapped_str(e, a.name, a.name_span)
+						_emit_str(e, ");\n")
+					}
+				case .Use, .Transition, .In, .Out, .Animate:
+					if len(a.name) > 0 {
+						_emit_str(e, "void (")
+						_emit_mapped_str(e, a.name, a.name_span)
+						_emit_str(e, ");\n")
+					}
+					if a.has_value && !sp.is_empty(a.expr_span) {
+						_emit_str(e, "void (")
+						_emit_verbatim_span(e, a.expr_span)
+						_emit_str(e, ");\n")
+					}
+				}
+			case ^svelte.Attach_Tag:
+				if a != nil && !sp.is_empty(a.expr_span) {
+					_emit_str(e, "void (")
+					_emit_verbatim_span(e, a.expr_span)
+					_emit_str(e, ");\n")
+				}
+			}
+		}
 		_lower_fragment(e, n.children, depth + 1)
 		_emit_str(e, "}\n")
 	case .Unknown:

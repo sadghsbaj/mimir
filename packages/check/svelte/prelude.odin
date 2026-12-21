@@ -323,6 +323,7 @@ declare function __mimir_svelte_ensure_array<T>(arr: {
 declare function __mimir_svelte_ensure_array<T>(arr: {
 	next(): IteratorResult<T, any>;
 }): T[];
+declare function __mimir_svelte_ensure_array<T>(arr: Iterable<T> & object): T[];
 declare function __mimir_svelte_ensure_array(arr: { readonly length: number }): undefined[];
 declare function __mimir_svelte_store_get<T>(store: {
 	subscribe(run: (value: T) => void, invalidate?: () => void): () => void;
