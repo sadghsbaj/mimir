@@ -20,6 +20,22 @@
 		{
 			"name": "mimir_lint",
 			"path": "packages/lint"
+		},
+		{
+			"name": "mimir_sqlite",
+			"path": "packages/sqlite"
+		},
+		{
+			"name": "mimir_map",
+			"path": "packages/map"
+		},
+		{
+			"name": "mimir_test",
+			"path": "packages/test"
+		},
+		{
+			"name": "mimir_browser",
+			"path": "packages/browser"
 		}
 	],
 	"enable_checker_on_change": true,
