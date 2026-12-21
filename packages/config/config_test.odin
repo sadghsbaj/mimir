@@ -694,7 +694,7 @@ test_init_project_workflow :: proc(t: ^testing.T) {
 	defer delete(proj_ok, alloc)
 	testing.expect_value(t, os.make_directory(proj_ok), nil)
 
-	// 1. Fresh init copies template verbatim and creates .mimir/ with NO .gitignore inside.
+	// 1. Fresh init writes SHA-256 stamped template and creates .mimir/ with NO .gitignore inside.
 	r1 := init_project(proj_ok, tpl_v1, force = false, allocator = alloc)
 	defer init_result_destroy(&r1)
 	testing.expect_value(t, r1.status, Init_Status.Ok)
@@ -704,7 +704,12 @@ test_init_project_workflow :: proc(t: ^testing.T) {
 	copied_bytes, read_err := os.read_entire_file(r1.config_path, alloc)
 	testing.expect_value(t, read_err, nil)
 	defer delete(copied_bytes, alloc)
-	testing.expect_value(t, string(copied_bytes), tpl_v1_content)
+	{
+		_, body, has_hdr := strip_managed_template_header(string(copied_bytes))
+		testing.expect(t, has_hdr, "init_project must stamp mimir.toml with SHA-256 header")
+		testing.expect_value(t, body, tpl_v1_content)
+		testing.expect_value(t, inspect_managed_template(string(copied_bytes), tpl_v1_content), Managed_Template_Status.Up_To_Date)
+	}
 
 	mimir_gitignore, _ := os.join_path({r1.mimir_dir, ".gitignore"}, alloc)
 	defer delete(mimir_gitignore, alloc)
@@ -716,15 +721,20 @@ test_init_project_workflow :: proc(t: ^testing.T) {
 	testing.expect_value(t, r2.status, Init_Status.Config_Already_Exists)
 	after_r2, _ := os.read_entire_file(r1.config_path, alloc)
 	defer delete(after_r2, alloc)
-	testing.expect_value(t, string(after_r2), tpl_v1_content)
+	testing.expect_value(t, string(after_r2), string(copied_bytes))
 
-	// 3. Re-init with force=true overwrites verbatim.
+	// 3. Re-init with force=true overwrites with newly stamped template.
 	r3 := init_project(proj_ok, tpl_v2, force = true, allocator = alloc)
 	defer init_result_destroy(&r3)
 	testing.expect_value(t, r3.status, Init_Status.Ok)
 	after_r3, _ := os.read_entire_file(r3.config_path, alloc)
 	defer delete(after_r3, alloc)
-	testing.expect_value(t, string(after_r3), VALID_FULL_CONFIG)
+	{
+		_, body, has_hdr := strip_managed_template_header(string(after_r3))
+		testing.expect(t, has_hdr)
+		testing.expect_value(t, body, VALID_FULL_CONFIG)
+		testing.expect_value(t, inspect_managed_template(string(after_r3), VALID_FULL_CONFIG), Managed_Template_Status.Up_To_Date)
+	}
 
 	// 4. Missing template fails fast without touching target dir.
 	proj_missing, _ := os.join_path({tmp_root, "proj_missing"}, alloc)
@@ -2584,5 +2594,446 @@ include_locals = true
 			testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_INVALID_OVERRIDE)
 			testing.expect_value(t, cfg.diags.items[0].found, "map")
 		}
+	}
+}
+
+@(test)
+test_config_template_resolve_and_four_states :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Embedded canonical template is non-empty and passes strict validation.
+	emb := default_mimir_config_template()
+	testing.expect(t, len(emb) > 0)
+	{
+		cfg, st := parse_and_validate_bytes("templates/mimir.toml", transmute([]u8)emb, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+	}
+
+	// 2. resolve_mimir_config_template with empty path succeeds (central or embedded fallback).
+	{
+		tpl, owned, st, _ := resolve_mimir_config_template("", alloc)
+		defer if owned {
+			delete(tpl, alloc)
+		}
+		testing.expect_value(t, st, Template_Load_Status.Ok)
+		testing.expect(t, len(tpl) > 0)
+	}
+
+	// 3. resolve_mimir_config_template with explicit path, missing path, and directory.
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cfg-tpl-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	custom_tpl, _ := os.join_path({tmp_root, "custom.toml"}, alloc)
+	defer delete(custom_tpl, alloc)
+	testing.expect_value(t, os.write_entire_file(custom_tpl, VALID_WORKSPACE_ONLY), nil)
+
+	{
+		tpl, owned, st, _ := resolve_mimir_config_template(custom_tpl, alloc)
+		defer if owned {
+			delete(tpl, alloc)
+		}
+		testing.expect_value(t, st, Template_Load_Status.Ok)
+		testing.expect(t, owned)
+		testing.expect_value(t, tpl, VALID_WORKSPACE_ONLY)
+	}
+	{
+		missing_p, _ := os.join_path({tmp_root, "does-not-exist.toml"}, alloc)
+		defer delete(missing_p, alloc)
+		_, owned, st, _ := resolve_mimir_config_template(missing_p, alloc)
+		testing.expect(t, !owned)
+		testing.expect_value(t, st, Template_Load_Status.Not_Found)
+	}
+	{
+		_, owned, st, _ := resolve_mimir_config_template(tmp_root, alloc)
+		testing.expect(t, !owned)
+		testing.expect_value(t, st, Template_Load_Status.IO_Error)
+	}
+
+	// 4. All 4 template sync states including legacy files without hash header.
+	tpl_v1 := VALID_WORKSPACE_ONLY
+	tpl_v2 := emb
+
+	stamped_v1, err1 := stamp_managed_template(tpl_v1, alloc)
+	testing.expect_value(t, err1, mem.Allocator_Error.None)
+	defer delete(stamped_v1, alloc)
+
+	stamped_v2, err2 := stamp_managed_template(tpl_v2, alloc)
+	testing.expect_value(t, err2, mem.Allocator_Error.None)
+	defer delete(stamped_v2, alloc)
+
+	modified_v2, err3 := strings.concatenate({stamped_v2, "\n# user edit\n"}, alloc)
+	testing.expect_value(t, err3, mem.Allocator_Error.None)
+	defer delete(modified_v2, alloc)
+
+	testing.expect_value(t, inspect_managed_template(stamped_v2, tpl_v2), Managed_Template_Status.Up_To_Date)
+	testing.expect_value(t, inspect_managed_template(tpl_v2, tpl_v2), Managed_Template_Status.Up_To_Date)
+	testing.expect_value(t, inspect_managed_template(stamped_v1, tpl_v2), Managed_Template_Status.Clean_Outdated)
+	testing.expect_value(t, inspect_managed_template(modified_v2, tpl_v2), Managed_Template_Status.Modified_By_User)
+	testing.expect_value(t, inspect_managed_template(tpl_v1, tpl_v2), Managed_Template_Status.Unmanaged)
+
+	testing.expect_value(t, managed_template_status_name(.Up_To_Date), "up_to_date")
+	testing.expect_value(t, managed_template_status_name(.Clean_Outdated), "clean_outdated")
+	testing.expect_value(t, managed_template_status_name(.Modified_By_User), "modified_by_user")
+	testing.expect_value(t, managed_template_status_name(.Unmanaged), "unmanaged")
+}
+
+@(test)
+test_config_diff_all_four_categories :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Canonical template vs itself (stamped) -> 0 diffs in all 4 categories!
+	emb := default_mimir_config_template()
+	stamped_emb, s_err := stamp_managed_template(emb, alloc)
+	testing.expect_value(t, s_err, mem.Allocator_Error.None)
+	defer delete(stamped_emb, alloc)
+	{
+		d := compute_config_diff(stamped_emb, emb, {}, alloc)
+		defer config_diff_destroy(&d)
+		testing.expect_value(t, d.template_status, Managed_Template_Status.Up_To_Date)
+		testing.expect_value(t, d.missing_required_count, 0)
+		testing.expect_value(t, d.missing_optional_count, 0)
+		testing.expect_value(t, d.unknown_count, 0)
+		testing.expect_value(t, d.customized_count, 0)
+		testing.expect(t, !config_diff_has_actionable(&d))
+		testing.expect_value(t, len(d.items), 0)
+	}
+
+	// 2. Rich diff exercising all 4 categories + [[overrides]] + custom lint rule validator.
+	tpl_with_map, cat_err := strings.concatenate({
+		emb,
+		"\n\n[map]\ncache_dir = \".mimir/cache\"\ninclude_locals = false\nmax_file_size = 4194304\ntest_patterns = [\"**/*.test.*\", \"**/*.spec.*\", \"**/__tests__/**\"]\nentry_points = []\n",
+	}, alloc)
+	testing.expect_value(t, cat_err, mem.Allocator_Error.None)
+	defer delete(tpl_with_map, alloc)
+
+	proj := `
+[workspace]
+include = ["src/**", "packages/**"]
+ignore = [".git/**", "node_modules/**", "dist/**", "build/**"]
+respect_gitignore = true
+
+[fmt]
+line_width = 120
+indent_style = "space"
+indent_width = 2
+quotes = "single"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+import_order = ".mimir/fmt/import-order.toml"
+old_removed_opt = 42
+
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[lint.rules]
+"no-explicit-any" = "off"
+"bogus/nonexistent-rule" = "error"
+
+[[overrides]]
+files = ["**/*.test.ts"]
+[overrides.fmt]
+line_width = 80
+
+[legacy_section]
+foo = "bar"
+`
+
+	rule_checker :: proc "contextless" (name: string) -> bool {
+		return name == "no-explicit-any"
+	}
+
+	d := compute_config_diff(proj, tpl_with_map, Config_Diff_Options{is_known_lint_rule = rule_checker}, alloc)
+	defer config_diff_destroy(&d)
+
+	testing.expect(t, !d.project_parse_error)
+	testing.expect(t, !d.template_parse_error)
+	testing.expect_value(t, d.template_status, Managed_Template_Status.Unmanaged)
+	testing.expect(t, config_diff_has_actionable(&d))
+
+	// Missing_Required: workspace.threads, fmt.css_order (2)
+	testing.expect_value(t, d.missing_required_count, 2)
+	// Missing_Optional: [check], [map] (2)
+	testing.expect_value(t, d.missing_optional_count, 2)
+	// Unknown_Or_Deprecated: fmt.old_removed_opt, lint.rules.bogus/nonexistent-rule, [legacy_section] (3)
+	testing.expect_value(t, d.unknown_count, 3)
+	// Customized: workspace.include, fmt.line_width, fmt.quotes, lint.rules.no-explicit-any, overrides[0] (5)
+	testing.expect_value(t, d.customized_count, 5)
+
+	// Verify deterministic ordering: workspace -> check -> fmt -> lint -> map -> overrides -> legacy_section.
+	saw_ws_threads := false
+	saw_fmt_css_order := false
+	saw_missing_check := false
+	saw_missing_map := false
+	saw_unknown_fmt := false
+	saw_unknown_rule := false
+	saw_unknown_sec := false
+	saw_custom_override := false
+	last_order := -1
+	for it in d.items {
+		sec_rank := 99
+		switch it.section {
+		case "workspace":
+			sec_rank = 0
+		case "check":
+			sec_rank = 1
+		case "fmt":
+			sec_rank = 2
+		case "lint", "lint.rules":
+			sec_rank = 3
+		case "map":
+			sec_rank = 4
+		case "overrides":
+			sec_rank = 5
+		case "legacy_section":
+			sec_rank = 6
+		}
+		testing.expectf(t, sec_rank >= last_order, "expected deterministic schema section ordering, got %s after rank %d", it.section, last_order)
+		last_order = sec_rank
+
+		if it.category == .Missing_Required && it.section == "workspace" && it.key == "threads" {
+			saw_ws_threads = true
+			testing.expect_value(t, it.default_val, "0")
+		}
+		if it.category == .Missing_Required && it.section == "fmt" && it.key == "css_order" {
+			saw_fmt_css_order = true
+			testing.expect_value(t, it.default_val, `".mimir/fmt/css-order.toml"`)
+		}
+		if it.category == .Missing_Optional && it.section == "check" && it.is_section {
+			saw_missing_check = true
+		}
+		if it.category == .Missing_Optional && it.section == "map" && it.is_section {
+			saw_missing_map = true
+		}
+		if it.category == .Unknown_Or_Deprecated && it.section == "fmt" && it.key == "old_removed_opt" {
+			saw_unknown_fmt = true
+		}
+		if it.category == .Unknown_Or_Deprecated && it.section == "lint.rules" && it.key == "bogus/nonexistent-rule" {
+			saw_unknown_rule = true
+		}
+		if it.category == .Unknown_Or_Deprecated && it.section == "legacy_section" && it.is_section {
+			saw_unknown_sec = true
+		}
+		if it.category == .Customized && it.section == "overrides" && it.key == "[0]" {
+			saw_custom_override = true
+			testing.expect_value(t, it.current_val, `["**/*.test.ts"]`)
+		}
+	}
+	testing.expect(t, saw_ws_threads)
+	testing.expect(t, saw_fmt_css_order)
+	testing.expect(t, saw_missing_check)
+	testing.expect(t, saw_missing_map)
+	testing.expect(t, saw_unknown_fmt)
+	testing.expect(t, saw_unknown_rule)
+	testing.expect(t, saw_unknown_sec)
+	testing.expect(t, saw_custom_override)
+}
+
+@(test)
+test_config_merge_preserves_comments_values_and_overrides :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	emb := default_mimir_config_template()
+	tpl_with_map, cat_err := strings.concatenate({
+		emb,
+		"\n\n[map]\ncache_dir = \".mimir/cache\"\ninclude_locals = false\nmax_file_size = 4194304\ntest_patterns = [\"**/*.test.*\", \"**/*.spec.*\", \"**/__tests__/**\"]\nentry_points = []\n",
+	}, alloc)
+	testing.expect_value(t, cat_err, mem.Allocator_Error.None)
+	defer delete(tpl_with_map, alloc)
+
+	// User-modified file with stale SHA-256 header, comments, inline comments, [lint.rules], and [[overrides]].
+	user_cfg := "# mimir-template-sha256: 0000000000000000000000000000000000000000000000000000000000000000\n" +
+		"# Top project header comment\n" +
+		"[workspace]\n" +
+		"include = [\"src/**\", \"app/**\"] # keep app!\n" +
+		"ignore = [\".git/**\", \"node_modules/**\"]\n" +
+		"respect_gitignore = true # gitignore enabled\n" +
+		"\n" +
+		"# Formatter preferences\n" +
+		"[fmt]\n" +
+		"line_width = 120 # custom wide lines\n" +
+		"indent_style = \"space\"\n" +
+		"indent_width = 4\n" +
+		"quotes = \"single\"\n" +
+		"semicolons = \"as_needed\"\n" +
+		"trailing_commas = \"none\"\n" +
+		"html_whitespace = \"strict\"\n" +
+		"import_order = \"\" # disabled intentionally\n" +
+		"\n" +
+		"[lint]\n" +
+		"type_aware = true\n" +
+		"typos = false\n" +
+		"unused = true\n" +
+		"entry_points = [\"src/main.ts\"]\n" +
+		"ignore_words = [\"sveltekit\"]\n" +
+		"plugins = []\n" +
+		"# comment right before lint.rules\n" +
+		"\n" +
+		"[lint.rules]\n" +
+		"\"no-explicit-any\" = \"warn\"\n" +
+		"\n" +
+		"# Custom test overrides (must stay attached to overrides!)\n" +
+		"[[overrides]]\n" +
+		"files = [\"**/*.test.ts\"]\n" +
+		"[overrides.fmt]\n" +
+		"line_width = 80\n"
+
+	// 1. `--required-only` merge: ONLY inserts missing required keys (`workspace.threads`, `fmt.css_order`, `lint.warnings_as_errors`).
+	//    NEVER inserts optional `[check]` or `[map]`, and preserves ALL comments, values, and `[[overrides]]`.
+	{
+		mres := merge_config_with_template("mimir.toml", user_cfg, tpl_with_map, Config_Merge_Options{required_only = true}, alloc)
+		defer config_merge_result_destroy(&mres)
+
+		testing.expect_value(t, mres.status, Config_Merge_Status.Ok)
+		testing.expect_value(t, mres.added_keys, 3)
+		testing.expect_value(t, mres.added_sections, 0)
+		testing.expect(t, mres.validated_cfg.valid)
+		testing.expect_value(t, mres.validated_cfg.fmt.line_width, 120)
+		testing.expect_value(t, mres.validated_cfg.fmt.indent_width, 4)
+		testing.expect_value(t, mres.validated_cfg.fmt.quotes, Fmt_Quote_Style.Single)
+		testing.expect_value(t, mres.validated_cfg.fmt.import_order, "")
+		testing.expect_value(t, mres.validated_cfg.fmt.css_order, ".mimir/fmt/css-order.toml")
+		testing.expect_value(t, mres.validated_cfg.workspace.threads, 0)
+		testing.expect_value(t, mres.validated_cfg.lint.warnings_as_errors, false)
+		testing.expect(t, !mres.validated_cfg.has_check, "--required-only must NOT add optional [check]")
+		testing.expect(t, !mres.validated_cfg.has_map, "--required-only must NOT add optional [map]")
+
+		// Verify comments, inline comments, and overrides preserved verbatim.
+		testing.expect(t, strings.contains(mres.merged, "# Top project header comment"))
+		testing.expect(t, strings.contains(mres.merged, `include = ["src/**", "app/**"] # keep app!`))
+		testing.expect(t, strings.contains(mres.merged, "line_width = 120 # custom wide lines"))
+		testing.expect(t, strings.contains(mres.merged, "# comment right before lint.rules"))
+		testing.expect(t, strings.contains(mres.merged, "# Custom test overrides (must stay attached to overrides!)"))
+
+		// Verify `warnings_as_errors = false` was inserted BEFORE `[lint.rules]`.
+		wae_idx := strings.index(mres.merged, "warnings_as_errors = false")
+		rules_idx := strings.index(mres.merged, "[lint.rules]")
+		testing.expect(t, wae_idx >= 0 && rules_idx > wae_idx, "lint.warnings_as_errors must be inserted before [lint.rules]")
+
+		// Header must NOT be forged to look clean.
+		testing.expect_value(t, inspect_managed_template(mres.merged, tpl_with_map), Managed_Template_Status.Modified_By_User)
+
+		// Idempotency: second --required-only merge is a strict no-op!
+		mres2 := merge_config_with_template("mimir.toml", mres.merged, tpl_with_map, Config_Merge_Options{required_only = true}, alloc)
+		defer config_merge_result_destroy(&mres2)
+		testing.expect_value(t, mres2.status, Config_Merge_Status.No_Changes)
+		testing.expect_value(t, mres2.added_keys, 0)
+		testing.expect_value(t, mres2.added_sections, 0)
+	}
+
+	// 2. Full additive merge: inserts missing keys AND missing `[check]` + `[map]` BEFORE `# Custom test overrides` + `[[overrides]]`.
+	{
+		mres := merge_config_with_template("mimir.toml", user_cfg, tpl_with_map, Config_Merge_Options{required_only = false}, alloc)
+		defer config_merge_result_destroy(&mres)
+
+		testing.expect_value(t, mres.status, Config_Merge_Status.Ok)
+		testing.expect_value(t, mres.added_keys, 3)
+		testing.expect_value(t, mres.added_sections, 2)
+		testing.expect(t, mres.validated_cfg.valid)
+		testing.expect(t, mres.validated_cfg.has_check)
+		testing.expect(t, mres.validated_cfg.has_map)
+		testing.expect_value(t, len(mres.validated_cfg.overrides), 1)
+		testing.expect_value(t, mres.validated_cfg.fmt.line_width, 120)
+
+		// Verify inserted sections appear BEFORE the attached overrides comment and `[[overrides]]`.
+		check_idx := strings.index(mres.merged, "[check]")
+		map_idx := strings.index(mres.merged, "[map]")
+		ov_comment_idx := strings.index(mres.merged, "# Custom test overrides")
+		ov_idx := strings.index(mres.merged, "[[overrides]]")
+		testing.expect(t, check_idx >= 0 && map_idx > check_idx && ov_comment_idx > map_idx && ov_idx > ov_comment_idx)
+
+		// Idempotency: second full merge is a strict no-op!
+		mres2 := merge_config_with_template("mimir.toml", mres.merged, tpl_with_map, Config_Merge_Options{required_only = false}, alloc)
+		defer config_merge_result_destroy(&mres2)
+		testing.expect_value(t, mres2.status, Config_Merge_Status.No_Changes)
+		testing.expect_value(t, mres2.added_keys, 0)
+		testing.expect_value(t, mres2.added_sections, 0)
+	}
+}
+
+@(test)
+test_config_merge_prewrite_validation_and_unified_diff :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	emb := default_mimir_config_template()
+
+	// 1. Config with an unknown key fails strict pre-write validation with X9105.
+	{
+		bad_cfg := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+unknown_legacy_flag = true
+`
+		mres := merge_config_with_template("mimir.toml", bad_cfg, emb, Config_Merge_Options{required_only = true}, alloc)
+		defer config_merge_result_destroy(&mres)
+		testing.expect_value(t, mres.status, Config_Merge_Status.Validation_Failed)
+		testing.expect(t, !mres.validated_cfg.valid)
+		testing.expect(t, mres.validated_cfg.diags.error_count > 0)
+		saw_unknown := false
+		for d in mres.validated_cfg.diags.items {
+			if d.code == DIAG_X_CFG_UNKNOWN_KEY {
+				saw_unknown = true
+			}
+		}
+		testing.expect(t, saw_unknown)
+	}
+
+	// 2. Broken TOML syntax returns .Project_Parse_Error cleanly.
+	{
+		broken := "[workspace\ninclude = [\n"
+		mres := merge_config_with_template("mimir.toml", broken, emb, {}, alloc)
+		defer config_merge_result_destroy(&mres)
+		testing.expect_value(t, mres.status, Config_Merge_Status.Project_Parse_Error)
+		testing.expect(t, mres.validated_cfg.diags.error_count > 0)
+	}
+
+	// 3. Missing required [workspace] is synthesized/inserted even under --required-only.
+	{
+		no_ws := `[[overrides]]
+files = ["**/*.test.ts"]
+[overrides.fmt]
+line_width = 80
+`
+		mres := merge_config_with_template("mimir.toml", no_ws, emb, Config_Merge_Options{required_only = true}, alloc)
+		defer config_merge_result_destroy(&mres)
+		testing.expect_value(t, mres.status, Config_Merge_Status.Ok)
+		testing.expect_value(t, mres.added_sections, 1)
+		testing.expect(t, mres.validated_cfg.valid)
+		testing.expect(t, mres.validated_cfg.has_workspace)
+		testing.expect_value(t, len(mres.validated_cfg.overrides), 1)
+		testing.expect(t, strings.index(mres.merged, "[workspace]") < strings.index(mres.merged, "[[overrides]]"))
+	}
+
+	// 4. Unified diff preview helper: empty on equal strings, standard hunks on diff.
+	{
+		sb: strings.Builder
+		strings.builder_init(&sb, alloc)
+		defer strings.builder_destroy(&sb)
+
+		err_eq := write_config_unified_diff(strings.to_writer(&sb), "mimir.toml", VALID_WORKSPACE_ONLY, VALID_WORKSPACE_ONLY, alloc)
+		testing.expect_value(t, err_eq, io.Error.None)
+		testing.expect_value(t, strings.to_string(sb), "")
+
+		old_s := "[workspace]\ninclude = [\"src/**\"]\nignore = [\".git/**\"]\nrespect_gitignore = true\n"
+		new_s := "[workspace]\ninclude = [\"src/**\"]\nignore = [\".git/**\"]\nrespect_gitignore = true\nthreads = 0\n"
+		err_diff := write_config_unified_diff(strings.to_writer(&sb), "mimir.toml", old_s, new_s, alloc)
+		testing.expect_value(t, err_diff, io.Error.None)
+		out := strings.to_string(sb)
+		testing.expect(t, strings.contains(out, "--- a/mimir.toml\n"))
+		testing.expect(t, strings.contains(out, "+++ b/mimir.toml\n"))
+		testing.expect(t, strings.contains(out, "@@ "))
+		testing.expect(t, strings.contains(out, "+threads = 0\n"))
 	}
 }

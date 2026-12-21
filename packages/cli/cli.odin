@@ -33,6 +33,7 @@ Command_Id :: enum u8 {
 	Fmt,
 	Lint,
 	Map,
+	Config,
 	Validate,
 	Init,
 	Schema,
@@ -52,7 +53,7 @@ Command_Meta :: struct {
 
 // Single source of truth for registered CLI commands (read-only, zero mutable globals).
 @(rodata)
-REGISTERED_COMMANDS := [10]Command_Meta{
+REGISTERED_COMMANDS := [11]Command_Meta{
 	{
 		id      = .Check,
 		name    = "check",
@@ -124,6 +125,21 @@ REGISTERED_COMMANDS := [10]Command_Meta{
 			"  --json           Output strict RFC 8259 JSONL\n" +
 			"  --no-sync        Require existing index; exit 1 if missing\n" +
 			"  -h, --help       Show help\n",
+	},
+	{
+		id      = .Config,
+		name    = "config",
+		summary = "Inspect, diff, and safely sync mimir.toml with canonical template",
+		usage   = "mimir config <status|diff|sync> [flags]",
+		details = "subcommands:\n" +
+			"  status [--config <path>] [--template <path>] [--json]\n" +
+			"                      Report template sync status, validity, and diff counts\n" +
+			"  diff [--config <path>] [--template <path>] [--json]\n" +
+			"                      Show 4-category structural diff against canonical template/schema\n" +
+			"  sync [--merge] [--required-only] [--dry-run] [--reset] [--config <path>] [--template <path>] [--json]\n" +
+			"                      Upgrade clean templates 1:1, additively --merge missing keys, or --reset\n" +
+			"flags:\n" +
+			"  -h, --help          Show help (also 'mimir config <subcommand> --help')\n",
 	},
 	{
 		id      = .Validate,
@@ -308,6 +324,8 @@ _dispatch_command :: proc(
 		return _cmd_lint(args, io_ctx, allocator)
 	case .Map:
 		return _cmd_map(args, io_ctx, allocator)
+	case .Config:
+		return _cmd_config(args, io_ctx, allocator)
 	case .Validate:
 		return _cmd_validate(args, io_ctx, allocator)
 	case .Init:
@@ -324,7 +342,7 @@ _dispatch_command :: proc(
 	return .Usage_Or_Config
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _write_all_file :: proc(f: ^os.File, data: []u8) -> bool {
 	if f == nil || len(data) == 0 {
 		return true

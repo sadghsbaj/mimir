@@ -9,7 +9,7 @@ description: >-
   (`mimir map`). Use whenever initializing, configuring, validating, checking,
   formatting, linting, querying codebase symbols/refs/callers/impact/SQL, or
   writing plugins for `mimir`, `mimir.toml`, `mimir check`, `mimir fmt`,
-  `mimir lint`, `mimir map`, `mimir validate`, `mimir init`, `mimir schema`, or
+  `mimir lint`, `mimir map`, `mimir config`, `mimir validate`, `mimir init`, `mimir schema`, or
   `mimir skill`.
 ---
 
@@ -24,13 +24,14 @@ description: >-
   - Default `stdout`: ultra-compact single-line diagnostics, symbol/graph listings, or `ok: ...` summary.
   - Optional `--json`: strict RFC 8259 minified JSONL on `stdout` (`mimir check --json`, `mimir lint --json`, and clean `mimir fmt --check --json` emit empty `stdout` on 0 diagnostics; `mimir validate --json` emits `{"ok":true,"config":"..."}` on valid config).
   - CLI usage errors, missing config/section, plugin setup errors, ambiguous `map` target disambiguation lists, and I/O errors always write to `stderr`.
-- **Implemented scope only:** Only `check`, `fmt`, `lint`, `map`, `validate`, `init`, `schema`, `skill`, `version`, and `help` exist. Do not invent or assume unimplemented commands or config sections (`build`, `test`).
+- **Implemented scope only:** Only `check`, `fmt`, `lint`, `map`, `config`, `validate`, `init`, `schema`, `skill`, `version`, and `help` exist. Do not invent or assume unimplemented commands or config sections (`build`, `test`).
 
 ## 2. Commands & Exit Codes
 
 | Command | Summary |
 |---|---|
-| `mimir init [--force] [--template <path>]` | Validate template, copy verbatim to `./mimir.toml`, create `.mimir/{plugins,fmt,lint}/` + stamped `.mimir/fmt/{css,import}-order.toml`. |
+| `mimir init [--force] [--template <path>]` | Validate template, write SHA-256 stamped `./mimir.toml`, create `.mimir/{plugins,fmt,lint}/` + stamped `.mimir/fmt/{css,import}-order.toml`. |
+| `mimir config <status\|diff\|sync> [flags]` | Inspect template sync status (`status`), 4-category structural diff (`diff`), or safely upgrade/additively `--merge`/`--reset` `mimir.toml` (`sync`). |
 | `mimir validate [--config <path>] [--json]` | Strictly validate `mimir.toml` and linked order files (never walks workspace or loads TS libs). |
 | `mimir schema [section]` | Print strict `mimir.toml` schema (`workspace`, `check`, `fmt`, `lint`, `map`, `overrides`, or omit for all). |
 | `mimir check [paths...] [--config <path>] [--threads <N>] [--json]` | Type-check JS/TS/JSX/TSX/Svelte/Astro (`--threads`: `0..=256`, `0 = auto`; use `--` before paths starting with `-`). |
@@ -108,6 +109,17 @@ mimir map impact src/core.ts --runtime-only  # Blast radius: direct/transitive d
 mimir map sql "SELECT rel_path, line_count FROM files ORDER BY line_count DESC LIMIT 10"
 mimir map status                             # Non-mutating index health & staleness check
 mimir map rebuild                            # Force atomic cold rebuild of .mimir/cache/index.v1.sqlite
+```
+
+### Upgrading `mimir.toml` Safely Across Mimir Versions
+```bash
+mimir config status [--json]                  # Check template status (up_to_date|clean_outdated|modified_by_user|unmanaged) & counts
+mimir config diff [--json]                    # 4-category diff: missing_required, missing_optional, unknown_or_deprecated, customized
+mimir config sync                             # Safe 1:1 upgrade ONLY if clean_outdated (refuses modified/unmanaged)
+mimir config sync --merge --dry-run           # Preview unified diff of additive, comment-preserving merge
+mimir config sync --merge --required-only     # Insert ONLY missing required keys (skip optional sections/keys)
+mimir config sync --merge                     # Additively insert missing keys/sections (strictly pre-validated; preserves overrides/comments)
+mimir config sync --reset [--dry-run]         # Explicitly overwrite mimir.toml with latest stamped canonical template
 ```
 
 ### Updating Skill After Upgrading `mimir`

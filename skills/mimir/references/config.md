@@ -202,13 +202,31 @@ warnings_as_errors = false
 - **Pre-copy validation:** Template bytes are parsed and strictly validated **before** writing anything. An invalid template exits `2` with diagnostics on `stderr` and creates neither `mimir.toml` nor `.mimir/`.
 - **Overwrite guard:** Refuses to overwrite an existing `./mimir.toml` unless `--force` is passed (exit `2`). Existing `.mimir/fmt/*.toml` files are also preserved unless `--force` is passed.
 - **Artifacts created:**
-  - `./mimir.toml` (copied verbatim from central/explicit template)
+  - `./mimir.toml` (validated and stamped with `# mimir-template-sha256: <hex>` so `mimir config status`/`sync` detect clean 1:1 upgrades)
   - `./.mimir/` with **no `.gitignore` inside** (keep `.mimir/` tracked in git) and subdirectories:
     - `.mimir/plugins/` — native Odin lint plugins
     - `.mimir/fmt/` — `css-order.toml` and `import-order.toml` sourced from `$XDG_CONFIG_HOME/mimir/fmt/` (or `$HOME/.config/mimir/fmt/`) with fallback to embedded canonical templates, stamped with `# mimir-template-sha256: <hex>`
     - `.mimir/lint/` — project lint assets
 
-## 6. Config Diagnostic Codes (`X9101..X9114`, `X9201`)
+## 6. Inspecting & Upgrading `mimir.toml` (`mimir config`)
+
+Template resolution order for `mimir config`: explicit `--template <path>` -> `$XDG_CONFIG_HOME/mimir/mimir.toml` / `$HOME/.config/mimir/mimir.toml` -> compile-time embedded `templates/mimir.toml` (zero dependency on `make install`).
+
+- **`mimir config status [--config <path>] [--template <path>] [--json]`:**
+  - Reports managed template state (`up_to_date`, `clean_outdated`, `modified_by_user`, `unmanaged`), strict validity (`valid`), and counts (`missing_required`, `missing_optional`, `unknown`, `customized`).
+  - Exits `0` when valid with `missing_required == 0 && unknown == 0`; exits `1` otherwise; exits `2` on usage/missing file.
+- **`mimir config diff [--config <path>] [--template <path>] [--json]`:**
+  - Semantically diffs `mimir.toml` against the canonical template + `schema.odin` into 4 deterministic categories: `missing_required`, `missing_optional`, `unknown_or_deprecated`, and `customized` (informational, including `[[overrides]]`).
+  - `--json` emits strict RFC 8259 JSONL (`type:"status"` followed by `type:"diff"` records).
+  - Exits `0` when `missing_required == 0 && missing_optional == 0 && unknown == 0`; exits `1` when actionable differences exist; exits `2` on usage/missing file.
+- **`mimir config sync [--merge] [--required-only] [--dry-run] [--reset] [--config <path>] [--template <path>] [--json]`:**
+  - Default (no `--merge`, no `--reset`): `up_to_date` exits `0`; `clean_outdated` performs a clean 1:1 stamped upgrade; `modified_by_user`/`unmanaged` refuses to overwrite (exit `1`).
+  - `--merge`: strictly additive, comment-preserving targeted insertion using parsed TOML byte spans. Never modifies, reorders, or deletes existing values, comments, blank lines, or `[[overrides]]` (inserts missing sections before the first `[[overrides]]`). Runs strict in-memory validation before touching disk; refuses to write on validation errors (exit `1`).
+  - `--required-only` (requires `--merge`): inserts only `missing_required` keys (and `[workspace]` if missing); skips optional sections/keys.
+  - `--dry-run`: prints unified diff preview (or JSONL with `"diff"`) without writing to disk.
+  - `--reset` (mutually exclusive with `--merge`/`--required-only`): explicitly overwrites `mimir.toml` with the latest stamped canonical template.
+
+## 7. Config Diagnostic Codes (`X9101..X9114`, `X9201`)
 
 TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9114`:
 
