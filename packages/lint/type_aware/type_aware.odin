@@ -643,6 +643,41 @@ _emit_rule_diag :: #force_no_inline proc(
 	fix_edit: diag.Fix_Edit = {},
 	fix_safety: diag.Fix_Safety = .Safe,
 ) {
+	if has_fix {
+		single := [1]diag.Fix_Edit{fix_edit}
+		_emit_rule_diag_edits(ctx, rule_id, span, expected, found, hint, single[:], fix_safety)
+	} else {
+		_emit_rule_diag_edits(ctx, rule_id, span, expected, found, hint, nil, fix_safety)
+	}
+}
+
+@(private = "package")
+@(cold)
+_emit_rule_diag_multi :: #force_no_inline proc(
+	ctx: ^_Lint_Ctx,
+	rule_id: lint_core.Rule_Id,
+	span: sp.Span,
+	expected: string,
+	found: string,
+	hint: string,
+	edits: []diag.Fix_Edit,
+	fix_safety: diag.Fix_Safety = .Safe,
+) {
+	_emit_rule_diag_edits(ctx, rule_id, span, expected, found, hint, edits, fix_safety)
+}
+
+@(private = "file")
+@(cold)
+_emit_rule_diag_edits :: proc(
+	ctx: ^_Lint_Ctx,
+	rule_id: lint_core.Rule_Id,
+	span: sp.Span,
+	expected: string,
+	found: string,
+	hint: string,
+	edits: []diag.Fix_Edit,
+	fix_safety: diag.Fix_Safety,
+) {
 	sev, ok := lint_core.to_diag_severity(lint_core.rule_severity(ctx.rules, rule_id))
 	if !ok {
 		return
@@ -650,10 +685,8 @@ _emit_rule_diag :: #force_no_inline proc(
 	meta := lint_core.ALL_RULES[rule_id]
 
 	out_span := span
-	out_has_fix := has_fix
-	out_fix := fix_edit
 
-	// Remap virtual TypeScript spans back to original `.svelte` / `.astro` host coordinates.
+	// Remap virtual TypeScript diagnostic span back to original `.svelte` / `.astro` host coordinates.
 	if ctx.svelte_data != nil {
 		if svelte_check.span_map_is_ignored(&ctx.svelte_data.span_map, span) {
 			return
@@ -663,14 +696,6 @@ _emit_rule_diag :: #force_no_inline proc(
 			return
 		}
 		out_span = mapped
-		if out_has_fix {
-			remapped_edit, edit_ok := _remap_fix_edit_svelte(&ctx.svelte_data.span_map, out_fix)
-			if edit_ok {
-				out_fix = remapped_edit
-			} else {
-				out_has_fix = false
-			}
-		}
 	} else if ctx.astro_data != nil {
 		if astro_check.span_map_is_ignored(&ctx.astro_data.span_map, span) {
 			return
@@ -680,14 +705,6 @@ _emit_rule_diag :: #force_no_inline proc(
 			return
 		}
 		out_span = mapped
-		if out_has_fix {
-			remapped_edit, edit_ok := _remap_fix_edit_astro(&ctx.astro_data.span_map, out_fix)
-			if edit_ok {
-				out_fix = remapped_edit
-			} else {
-				out_has_fix = false
-			}
-		}
 	}
 
 	d := diag.Diagnostic{
@@ -700,9 +717,42 @@ _emit_rule_diag :: #force_no_inline proc(
 		found     = found,
 		hint      = hint,
 	}
-	if out_has_fix {
-		diag.diag_set_fix(&d, out_fix, fix_safety)
+
+	if len(edits) > 0 {
+		inline_buf: [8]diag.Fix_Edit = ---
+		heap_buf: []diag.Fix_Edit
+		defer if len(heap_buf) > 0 {
+			delete(heap_buf, ctx.work_alloc)
+		}
+
+		dst: []diag.Fix_Edit
+		if len(edits) <= len(inline_buf) {
+			// Safe: `local_bag.owns_cloned_strings` synchronously deep-clones `dst` inside `bag_push`.
+			dst = ([^]diag.Fix_Edit)(rawptr(&inline_buf[0]))[:len(edits)]
+		} else {
+			alloc_buf, alloc_err := make([]diag.Fix_Edit, len(edits), ctx.work_alloc)
+			if alloc_err == .None {
+				heap_buf = alloc_buf
+				dst = alloc_buf
+			}
+		}
+
+		if len(dst) == len(edits) {
+			edits_ok := false
+			if ctx.svelte_data != nil {
+				edits_ok = _remap_fix_edits_svelte(&ctx.svelte_data.span_map, edits, dst)
+			} else if ctx.astro_data != nil {
+				edits_ok = _remap_fix_edits_astro(&ctx.astro_data.span_map, edits, dst)
+			} else {
+				edits_ok = _validate_plain_fix_edits(edits, dst)
+			}
+			if edits_ok {
+				// Safe: `local_bag.owns_cloned_strings` synchronously deep-clones `dst` on `bag_push`.
+				diag.diag_set_fixes(&d, dst, fix_safety)
+			}
+		}
 	}
+
 	diag.bag_push(ctx.bag, d)
 }
 
@@ -929,32 +979,316 @@ _is_closure_mutated_ident :: proc(ctx: ^_Lint_Ctx, id: ^ast.Ident_Ref) -> bool {
 	return false
 }
 
+// =============================================================================
+// Shared Autofix Token-Fusion & Comment-Safety Helpers
+// =============================================================================
+
+@(private = "package", require_results)
+_is_word_byte :: #force_inline proc "contextless" (b: u8) -> bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+// Return true iff deleting the span between `prev` and `next` would fuse adjacent tokens or
+// operators into a different lexical token (`return`+`n`, `+`+`+`, `-`+`-`, `/`+`/`, `/`+`*`, `<`+`!`).
+@(private = "package", require_results)
+_needs_space_between :: #force_inline proc "contextless" (prev, next: u8) -> bool {
+	if _is_word_byte(prev) && _is_word_byte(next) {
+		return true
+	}
+	switch prev {
+	case '+':
+		return next == '+'
+	case '-':
+		return next == '-'
+	case '/':
+		return next == '/' || next == '*'
+	case '<':
+		return next == '!'
+	}
+	return false
+}
+
+// Return `" "` when deleting `[del_start, del_end)` in `src` would fuse bordering tokens, else `""`.
+@(private = "package", require_results)
+_deletion_replacement :: #force_inline proc "contextless" (src: string, del_start, del_end: u32) -> string {
+	if del_start > 0 && int(del_end) < len(src) {
+		if _needs_space_between(src[del_start - 1], src[del_end]) {
+			return " "
+		}
+	}
+	return ""
+}
+
+// Return true iff `[start, end)` in `src` contains a `//` or `/*` comment outside string literals.
+@(private = "package", require_results)
+_has_comment_in_range :: proc "contextless" (src: string, start, end: u32) -> bool {
+	if start >= end || int(end) > len(src) {
+		return false
+	}
+	i := int(start)
+	limit := int(end)
+	for i < limit {
+		b := src[i]
+		if b == '"' || b == '\'' || b == '`' {
+			quote := b
+			i += 1
+			for i < limit {
+				if src[i] == '\\' {
+					i += 2
+					continue
+				}
+				if src[i] == quote {
+					i += 1
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		if b == '/' && i + 1 < limit {
+			next := src[i + 1]
+			if next == '/' || next == '*' {
+				return true
+			}
+		}
+		i += 1
+	}
+	return false
+}
+
+// =============================================================================
+// Strict 1:1 Single-Entry Host Span Remapping for Svelte / Astro Autofixes
+// =============================================================================
+
 @(private = "file", require_results)
+_ordered_pair_ok :: #force_inline proc "contextless" (prev, cur: sp.Span) -> bool {
+	if prev.end > cur.start {
+		return false
+	}
+	if prev.start == prev.end && cur.start == cur.end && prev.start == cur.start {
+		return false
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_validate_plain_fix_edits :: proc "contextless" (
+	edits: []diag.Fix_Edit,
+	out_buf: []diag.Fix_Edit,
+) -> bool {
+	if len(edits) == 0 || len(out_buf) < len(edits) {
+		return false
+	}
+	for ed, i in edits {
+		if !sp.is_valid(ed.span) {
+			return false
+		}
+		out_buf[i] = ed
+		if i > 0 && !_ordered_pair_ok(out_buf[i - 1].span, out_buf[i].span) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_overlaps_svelte_ignore :: proc "contextless" (sm: ^svelte_check.Span_Map, gen_span: sp.Span) -> bool {
+	if svelte_check.span_map_is_ignored(sm, gen_span) {
+		return true
+	}
+	if gen_span.start == gen_span.end || len(sm.ignore_ranges) == 0 {
+		return false
+	}
+	ranges := sm.ignore_ranges
+	lo := 0
+	hi := len(ranges)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if ranges[mid].gen_end <= gen_span.start {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(ranges) && ranges[lo].gen_start < gen_span.end
+}
+
+@(private = "file", require_results)
+_overlaps_astro_ignore :: proc "contextless" (sm: ^astro_check.Span_Map, gen_span: sp.Span) -> bool {
+	if astro_check.span_map_is_ignored(sm, gen_span) {
+		return true
+	}
+	if gen_span.start == gen_span.end || len(sm.ignore_ranges) == 0 {
+		return false
+	}
+	ranges := sm.ignore_ranges
+	lo := 0
+	hi := len(ranges)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if ranges[mid].gen_end <= gen_span.start {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(ranges) && ranges[lo].gen_start < gen_span.end
+}
+
+// Remap a single edit strictly within ONE 1:1 verbatim Svelte `Span_Map_Entry`.
+// Rejects non-1:1 entries, cross-entry edits, synthetic-glue overlaps, and ignored spans.
+@(private = "package", require_results)
 _remap_fix_edit_svelte :: proc "contextless" (
 	sm: ^svelte_check.Span_Map,
 	ed: diag.Fix_Edit,
 ) -> (diag.Fix_Edit, bool) {
-	if svelte_check.span_map_is_ignored(sm, ed.span) {
+	if sm == nil || len(sm.entries) == 0 || !sp.is_valid(ed.span) {
 		return {}, false
 	}
-	orig, ok := svelte_check.span_map_to_original(sm, ed.span)
-	if !ok || (orig.end - orig.start) != (ed.span.end - ed.span.start) {
+	if _overlaps_svelte_ignore(sm, ed.span) {
 		return {}, false
 	}
+
+	entries := sm.entries
+	lo := 0
+	hi := len(entries)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if entries[mid].gen_start <= ed.span.start {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	idx := lo - 1
+	if idx < 0 {
+		return {}, false
+	}
+	e := entries[idx]
+	// Reject ambiguous zero-width insertion sitting on the seam between two disjoint host regions.
+	if ed.span.start == ed.span.end && idx > 0 && ed.span.start == e.gen_start {
+		prev := entries[idx - 1]
+		if prev.gen_end == ed.span.start && prev.orig_end != e.orig_start {
+			return {}, false
+		}
+	}
+	if e.gen_end <= e.gen_start || e.orig_end <= e.orig_start {
+		return {}, false
+	}
+	if e.gen_start > ed.span.start || ed.span.end > e.gen_end {
+		return {}, false
+	}
+	if (e.gen_end - e.gen_start) != (e.orig_end - e.orig_start) {
+		return {}, false
+	}
+
+	orig := sp.from_bounds(
+		e.orig_start + (ed.span.start - e.gen_start),
+		e.orig_start + (ed.span.end - e.gen_start),
+	)
 	return diag.Fix_Edit{span = orig, replacement = ed.replacement}, true
 }
 
-@(private = "file", require_results)
+// Remap a single edit strictly within ONE 1:1 verbatim Astro `Span_Map_Entry`.
+// Rejects non-1:1 entries, cross-entry edits, synthetic-glue overlaps, and ignored spans.
+@(private = "package", require_results)
 _remap_fix_edit_astro :: proc "contextless" (
 	sm: ^astro_check.Span_Map,
 	ed: diag.Fix_Edit,
 ) -> (diag.Fix_Edit, bool) {
-	if astro_check.span_map_is_ignored(sm, ed.span) {
+	if sm == nil || len(sm.entries) == 0 || !sp.is_valid(ed.span) {
 		return {}, false
 	}
-	orig, ok := astro_check.span_map_to_original(sm, ed.span)
-	if !ok || (orig.end - orig.start) != (ed.span.end - ed.span.start) {
+	if _overlaps_astro_ignore(sm, ed.span) {
 		return {}, false
 	}
+
+	entries := sm.entries
+	lo := 0
+	hi := len(entries)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if entries[mid].gen_start <= ed.span.start {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	idx := lo - 1
+	if idx < 0 {
+		return {}, false
+	}
+	e := entries[idx]
+	// Reject ambiguous zero-width insertion sitting on the seam between two disjoint host regions.
+	if ed.span.start == ed.span.end && idx > 0 && ed.span.start == e.gen_start {
+		prev := entries[idx - 1]
+		if prev.gen_end == ed.span.start && prev.orig_end != e.orig_start {
+			return {}, false
+		}
+	}
+	if e.gen_end <= e.gen_start || e.orig_end <= e.orig_start {
+		return {}, false
+	}
+	if e.gen_start > ed.span.start || ed.span.end > e.gen_end {
+		return {}, false
+	}
+	if (e.gen_end - e.gen_start) != (e.orig_end - e.orig_start) {
+		return {}, false
+	}
+
+	orig := sp.from_bounds(
+		e.orig_start + (ed.span.start - e.gen_start),
+		e.orig_start + (ed.span.end - e.gen_start),
+	)
 	return diag.Fix_Edit{span = orig, replacement = ed.replacement}, true
+}
+
+// Atomically remap all edits of a Svelte fix; returns false if any edit fails strict 1:1
+// remapping or violates host-coordinate ordering.
+@(private = "package", require_results)
+_remap_fix_edits_svelte :: proc "contextless" (
+	sm: ^svelte_check.Span_Map,
+	edits: []diag.Fix_Edit,
+	out_buf: []diag.Fix_Edit,
+) -> bool {
+	if len(edits) == 0 || len(out_buf) < len(edits) {
+		return false
+	}
+	for ed, i in edits {
+		remapped, ok := _remap_fix_edit_svelte(sm, ed)
+		if !ok {
+			return false
+		}
+		out_buf[i] = remapped
+		if i > 0 && !_ordered_pair_ok(out_buf[i - 1].span, out_buf[i].span) {
+			return false
+		}
+	}
+	return true
+}
+
+// Atomically remap all edits of an Astro fix; returns false if any edit fails strict 1:1
+// remapping or violates host-coordinate ordering.
+@(private = "package", require_results)
+_remap_fix_edits_astro :: proc "contextless" (
+	sm: ^astro_check.Span_Map,
+	edits: []diag.Fix_Edit,
+	out_buf: []diag.Fix_Edit,
+) -> bool {
+	if len(edits) == 0 || len(out_buf) < len(edits) {
+		return false
+	}
+	for ed, i in edits {
+		remapped, ok := _remap_fix_edit_astro(sm, ed)
+		if !ok {
+			return false
+		}
+		out_buf[i] = remapped
+		if i > 0 && !_ordered_pair_ok(out_buf[i - 1].span, out_buf[i].span) {
+			return false
+		}
+	}
+	return true
 }

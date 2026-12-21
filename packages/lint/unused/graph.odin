@@ -91,7 +91,7 @@ build_and_propagate_graph :: proc(
 
 			// Vite `import.meta.glob(...)` pattern edge expansion.
 			if imp.is_glob {
-				_expand_glob_import(scratch, fi, f.abs_path, imp.specifier, files, &out.glob_edges)
+				_expand_glob_import(scratch, fi, f.abs_path, pkg.dir, imp.specifier, files, &out.glob_edges)
 				continue
 			}
 
@@ -785,6 +785,7 @@ _expand_glob_import :: proc(
 	scratch: ^arena.Arena,
 	src_idx: int,
 	containing_file: string,
+	pkg_dir: string,
 	pattern: string,
 	files: []File_Module_Info,
 	glob_edges: ^map[int][dynamic]int,
@@ -792,8 +793,13 @@ _expand_glob_import :: proc(
 	if len(pattern) == 0 || pattern[0] == '!' {
 		return
 	}
-	dir := resolver.dirname(containing_file)
-	full_pat := resolver.join_path(scratch, dir, pattern)
+	full_pat: string
+	if pattern[0] == '/' {
+		full_pat = resolver.join_path(scratch, pkg_dir, pattern[1:])
+	} else {
+		dir := resolver.dirname(containing_file)
+		full_pat = resolver.join_path(scratch, dir, pattern)
+	}
 	for &f, fi in files {
 		if fi == src_idx {
 			continue

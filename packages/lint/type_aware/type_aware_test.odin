@@ -6,7 +6,9 @@ import "core:strings"
 import "core:testing"
 import "mimir:arena"
 import "mimir:diag"
+import "mimir:parser"
 import "mimir:source"
+import sp "mimir:span"
 import astro_check "mimir_check:astro"
 import program "mimir_check:program"
 import svelte_check "mimir_check:svelte"
@@ -1032,4 +1034,500 @@ function testLiteralsAndTyped(obj: { a: number }) {
 	bag_only := _lint_ts(src, &only_unnecessary, alloc)
 	defer diag.bag_destroy(&bag_only)
 	testing.expect_value(t, _count_code(&bag_only, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 7)
+}
+
+// =============================================================================
+// Systemic Autofix Precedence, 1-Pass Convergence, Strict Span Map, & Safety Tests
+// =============================================================================
+
+@(private = "file")
+_expect_ts_parses_cleanly :: proc(t: ^testing.T, src: string, label: string, alloc: mem.Allocator) {
+	ar: arena.Arena
+	_ = arena.init(&ar, arena.Arena_Options{mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte})
+	defer arena.destroy(&ar)
+
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "/roundtrip.ts", src, source.descriptor_ts(.Module))
+	testing.expect(t, sf_err == nil, label)
+	if sf_err != nil {
+		return
+	}
+	pbag: diag.Diag_Bag
+	_ = diag.bag_init(&pbag, diag.Bag_Options{unlimited = true}, alloc)
+	defer diag.bag_destroy(&pbag)
+
+	_ = parser.parse(&ar, &sf, &pbag)
+	testing.expect_value(t, len(pbag.items), 0)
+}
+
+@(private = "file")
+_expect_1pass_fix :: proc(
+	t: ^testing.T,
+	src: string,
+	rules: ^lint_core.Rule_Config,
+	mode: lint_core.Fix_Mode,
+	expected_snippets: []string,
+	label: string,
+	alloc: mem.Allocator,
+) {
+	bag1 := _lint_ts(src, rules, alloc)
+	defer diag.bag_destroy(&bag1)
+	testing.expect(t, len(bag1.items) > 0, label)
+
+	fixed, changed := _apply_fixes(src, &bag1, mode, alloc)
+	defer if changed {
+		delete(fixed, alloc)
+	}
+	testing.expect(t, changed, label)
+
+	_expect_ts_parses_cleanly(t, fixed, label, alloc)
+	for snippet in expected_snippets {
+		testing.expect(t, strings.contains(fixed, snippet), label)
+	}
+
+	// Re-lint fixed output: MUST converge in 1 pass with 0 remaining diagnostics!
+	bag2 := _lint_ts(fixed, rules, alloc)
+	defer diag.bag_destroy(&bag2)
+	testing.expect_value(t, len(bag2.items), 0)
+}
+
+@(test)
+test_autofix_precedence_wrapping_and_1pass_convergence :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. ts/no-floating-promises in sync functions: `void (...)` wrapping for lower-precedence exprs.
+	{
+		rules := _only_rule(.Ts_No_Floating_Promises)
+		sync_src := `
+async function fetchA(): Promise<string> { return "a"; }
+async function fetchB(): Promise<string> { return "b"; }
+function syncCaller(ready: boolean, maybe: Promise<string> | undefined, val: unknown) {
+	ready && fetchA();
+	maybe || fetchA();
+	maybe ?? fetchA();
+	ready ? fetchA() : fetchB();
+	1, ready && fetchA();
+	(ready && fetchA());
+	val as Promise<string>;
+}
+`
+		// Verify 2-edit multi-fix ordering invariant on every wrapped expression.
+		check_bag := _lint_ts(sync_src, &rules, alloc)
+		defer diag.bag_destroy(&check_bag)
+		testing.expect_value(t, _count_code(&check_bag, lint_core.DIAG_X_LINT_TS_NO_FLOATING_PROMISES), 7)
+		for &d in check_bag.items {
+			edits := diag.diag_fix_edits(&d)
+			testing.expect(t, len(edits) >= 1)
+			for i in 1 ..< len(edits) {
+				testing.expect(t, edits[i - 1].span.end <= edits[i].span.start)
+			}
+		}
+
+		expected := [?]string{
+			"void (ready && fetchA());",
+			"void (maybe || fetchA());",
+			"void (maybe ?? fetchA());",
+			"void (ready ? fetchA() : fetchB());",
+			"1, void (ready && fetchA());",
+			"\tvoid (ready && fetchA());",
+			"void (val as Promise<string>);",
+		}
+		_expect_1pass_fix(t, sync_src, &rules, .Include_Suggestions, expected[:], "sync floating promises precedence", alloc)
+	}
+
+	// 2. ts/no-floating-promises in async functions: `await (...)` wrapping & 1-pass convergence (no `await await`).
+	{
+		rules := _only_rule(.Ts_No_Floating_Promises)
+		async_src := `
+async function fetchA(): Promise<string> { return "a"; }
+async function fetchB(): Promise<string> { return "b"; }
+async function asyncCaller(ready: boolean, maybe: Promise<string> | undefined) {
+	ready && fetchA();
+	maybe || fetchA();
+	maybe ?? fetchA();
+	ready ? fetchA() : fetchB();
+	1, ready && fetchA();
+	(ready && fetchA());
+}
+`
+		expected := [?]string{
+			"await (ready && fetchA());",
+			"await (maybe || fetchA());",
+			"await (maybe ?? fetchA());",
+			"await (ready ? fetchA() : fetchB());",
+			"1, await (ready && fetchA());",
+		}
+		_expect_1pass_fix(t, async_src, &rules, .Include_Suggestions, expected[:], "async floating promises precedence", alloc)
+	}
+
+	// 3. ts/return-await inside `try`: `return await (...)` wrapping for &&, ||, ??, ?:, assignment, sequence, and minified return(p).
+	{
+		rules := _only_rule(.Ts_Return_Await)
+		try_src := `
+async function fetchA(): Promise<string> { return "a"; }
+async function fetchB(): Promise<string> { return "b"; }
+function touch(): void {}
+
+async function inTryLogicalAnd(ready: boolean) {
+	try {
+		return ready && fetchA();
+	} catch {
+		return false;
+	}
+}
+async function inTryLogicalOr(maybe: Promise<string> | undefined) {
+	try {
+		return maybe || fetchA();
+	} catch {
+		return "";
+	}
+}
+async function inTryNullish(maybe: Promise<string> | undefined) {
+	try {
+		return maybe ?? fetchA();
+	} catch {
+		return "";
+	}
+}
+async function inTryConditional(ready: boolean) {
+	try {
+		return ready ? fetchA() : fetchB();
+	} catch {
+		return "";
+	}
+}
+async function inTryAssignment() {
+	let p: Promise<string>;
+	try {
+		return p = fetchA();
+	} catch {
+		return "";
+	}
+}
+async function inTrySequence() {
+	try {
+		return touch(), fetchA();
+	} catch {
+		return "";
+	}
+}
+async function inTryAlreadyParen(ready: boolean) {
+	try {
+		return (ready && fetchA());
+	} catch {
+		return false;
+	}
+}
+async function inTryMinifiedParen() {
+	try {
+		return(fetchA());
+	} catch {
+		return "";
+	}
+}
+`
+		expected := [?]string{
+			"return await (ready && fetchA());",
+			"return await (maybe || fetchA());",
+			"return await (maybe ?? fetchA());",
+			"return await (ready ? fetchA() : fetchB());",
+			"return await (p = fetchA());",
+			"return await (touch(), fetchA());",
+			"return await (ready && fetchA());",
+			"return await (fetchA());",
+		}
+		_expect_1pass_fix(t, try_src, &rules, .Include_Suggestions, expected[:], "return-await try precedence", alloc)
+	}
+}
+
+@(test)
+test_strict_1to1_span_remapping_svelte_and_astro :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// --- Svelte Span_Map unit tests ---
+	{
+		entries := [?]svelte_check.Span_Map_Entry{
+			// [10, 30) -> [50, 55): NON-1:1 entry (gen_len=20, orig_len=5).
+			{gen_start = 10, gen_end = 30, orig_start = 50, orig_end = 55},
+			// [40, 45) -> [100, 105) and [50, 55) -> [115, 120): two 1:1 entries with synthetic glue [45, 50).
+			{gen_start = 40, gen_end = 45, orig_start = 100, orig_end = 105},
+			{gen_start = 50, gen_end = 55, orig_start = 115, orig_end = 120},
+			// [60, 70) -> [200, 210) and [70, 80) -> [300, 310): adjacent 1:1 entries mapping to disjoint orig spans.
+			{gen_start = 60, gen_end = 70, orig_start = 200, orig_end = 210},
+			{gen_start = 70, gen_end = 80, orig_start = 300, orig_end = 310},
+			// [100, 140) -> [400, 440): genuine verbatim 1:1 script block (with an ignored sub-range [130, 136)).
+			{gen_start = 100, gen_end = 140, orig_start = 400, orig_end = 440},
+		}
+		ignores := [?]svelte_check.Ignore_Range{
+			{gen_start = 130, gen_end = 136},
+		}
+		sm := svelte_check.Span_Map{
+			entries       = entries[:],
+			ignore_ranges = ignores[:],
+		}
+
+		// (a) Non-1:1 entry where edit_len == orig_len (5 == 5): MUST REJECT!
+		_, ok_a := _remap_fix_edit_svelte(&sm, diag.Fix_Edit{span = sp.from_bounds(10, 15), replacement = "x"})
+		testing.expect(t, !ok_a, "svelte: non-1:1 entry with edit_len == orig_len must be rejected")
+
+		// (b) Synthetic-glue overlap spanning 2 entries where orig_span_len == edit_len (20 == 20): MUST REJECT!
+		_, ok_b := _remap_fix_edit_svelte(&sm, diag.Fix_Edit{span = sp.from_bounds(35, 55), replacement = "x"})
+		testing.expect(t, !ok_b, "svelte: synthetic-glue multi-entry overlap must be rejected")
+
+		// (c) Edit crossing entry boundary [65, 75): MUST REJECT!
+		_, ok_c := _remap_fix_edit_svelte(&sm, diag.Fix_Edit{span = sp.from_bounds(65, 75), replacement = "x"})
+		testing.expect(t, !ok_c, "svelte: edit crossing entry boundary must be rejected")
+
+		// (d) Ignored span (both fully contained [130, 134) and partially overlapping [125, 132)): MUST REJECT!
+		_, ok_d1 := _remap_fix_edit_svelte(&sm, diag.Fix_Edit{span = sp.from_bounds(130, 134), replacement = ""})
+		testing.expect(t, !ok_d1, "svelte: ignored span must be rejected")
+		_, ok_d2 := _remap_fix_edit_svelte(&sm, diag.Fix_Edit{span = sp.from_bounds(125, 132), replacement = ""})
+		testing.expect(t, !ok_d2, "svelte: span overlapping ignore range must be rejected")
+
+		// (e) Genuine 1:1 verbatim script edit [105, 112) -> [405, 412): MUST SUCCEED accurately!
+		mapped_e, ok_e := _remap_fix_edit_svelte(&sm, diag.Fix_Edit{span = sp.from_bounds(105, 112), replacement = "void "})
+		testing.expect(t, ok_e, "svelte: genuine 1:1 verbatim edit must succeed")
+		testing.expect_value(t, mapped_e.span, sp.from_bounds(405, 412))
+		testing.expect_value(t, mapped_e.replacement, "void ")
+
+		// (f) Atomic multi-edit validation: reject entire group if ANY edit fails or violates host ordering.
+		bad_multi_fail := [2]diag.Fix_Edit{
+			{span = sp.empty_at(105), replacement = "await ("},
+			{span = sp.empty_at(132), replacement = ")"}, // inside ignore range!
+		}
+		out_buf: [2]diag.Fix_Edit
+		testing.expect(t, !_remap_fix_edits_svelte(&sm, bad_multi_fail[:], out_buf[:]), "svelte: partial failure must drop entire multi-edit")
+
+		// Out-of-order host coordinates: gen [40, 40) -> orig 100, gen [60, 60) -> orig 200 vs reversed entries:
+		rev_entries := [?]svelte_check.Span_Map_Entry{
+			{gen_start = 10, gen_end = 20, orig_start = 200, orig_end = 210},
+			{gen_start = 30, gen_end = 40, orig_start = 100, orig_end = 110},
+		}
+		rev_sm := svelte_check.Span_Map{entries = rev_entries[:]}
+		bad_order := [2]diag.Fix_Edit{
+			{span = sp.empty_at(12), replacement = "await ("},
+			{span = sp.empty_at(32), replacement = ")"},
+		}
+		testing.expect(t, !_remap_fix_edits_svelte(&rev_sm, bad_order[:], out_buf[:]), "svelte: host-order inversion must drop entire multi-edit")
+
+		// Valid multi-edit inside genuine 1:1 script block [105, 120) -> [405, 420).
+		good_multi := [2]diag.Fix_Edit{
+			{span = sp.empty_at(105), replacement = "await ("},
+			{span = sp.empty_at(120), replacement = ")"},
+		}
+		testing.expect(t, _remap_fix_edits_svelte(&sm, good_multi[:], out_buf[:]), "svelte: valid 1:1 multi-edit must succeed")
+		testing.expect_value(t, out_buf[0].span, sp.empty_at(405))
+		testing.expect_value(t, out_buf[1].span, sp.empty_at(420))
+	}
+
+	// --- Astro Span_Map unit tests ---
+	{
+		entries := [?]astro_check.Span_Map_Entry{
+			{gen_start = 10, gen_end = 30, orig_start = 50, orig_end = 55},
+			{gen_start = 40, gen_end = 45, orig_start = 100, orig_end = 105},
+			{gen_start = 50, gen_end = 55, orig_start = 115, orig_end = 120},
+			{gen_start = 60, gen_end = 70, orig_start = 200, orig_end = 210},
+			{gen_start = 70, gen_end = 80, orig_start = 300, orig_end = 310},
+			{gen_start = 100, gen_end = 140, orig_start = 400, orig_end = 440},
+		}
+		ignores := [?]astro_check.Ignore_Range{
+			{gen_start = 130, gen_end = 136},
+		}
+		sm := astro_check.Span_Map{
+			entries       = entries[:],
+			ignore_ranges = ignores[:],
+		}
+
+		_, ok_a := _remap_fix_edit_astro(&sm, diag.Fix_Edit{span = sp.from_bounds(10, 15), replacement = "x"})
+		testing.expect(t, !ok_a, "astro: non-1:1 entry with edit_len == orig_len must be rejected")
+
+		_, ok_b := _remap_fix_edit_astro(&sm, diag.Fix_Edit{span = sp.from_bounds(35, 55), replacement = "x"})
+		testing.expect(t, !ok_b, "astro: synthetic-glue multi-entry overlap must be rejected")
+
+		_, ok_c := _remap_fix_edit_astro(&sm, diag.Fix_Edit{span = sp.from_bounds(65, 75), replacement = "x"})
+		testing.expect(t, !ok_c, "astro: edit crossing entry boundary must be rejected")
+
+		_, ok_d := _remap_fix_edit_astro(&sm, diag.Fix_Edit{span = sp.from_bounds(130, 134), replacement = ""})
+		testing.expect(t, !ok_d, "astro: ignored span must be rejected")
+
+		mapped_e, ok_e := _remap_fix_edit_astro(&sm, diag.Fix_Edit{span = sp.from_bounds(105, 112), replacement = "void "})
+		testing.expect(t, ok_e, "astro: genuine 1:1 verbatim edit must succeed")
+		testing.expect_value(t, mapped_e.span, sp.from_bounds(405, 412))
+
+		out_buf: [2]diag.Fix_Edit
+		good_multi := [2]diag.Fix_Edit{
+			{span = sp.empty_at(105), replacement = "void ("},
+			{span = sp.empty_at(120), replacement = ")"},
+		}
+		testing.expect(t, _remap_fix_edits_astro(&sm, good_multi[:], out_buf[:]), "astro: valid 1:1 multi-edit must succeed")
+		testing.expect_value(t, out_buf[0].span, sp.empty_at(405))
+		testing.expect_value(t, out_buf[1].span, sp.empty_at(420))
+	}
+
+	// --- End-to-end Svelte 5 multi-edit autofix test (`ready && saveItem()` -> `void (ready && saveItem())`) ---
+	{
+		svelte_src := `<script lang="ts">
+async function saveItem(): Promise<void> {}
+const ready = true;
+ready && saveItem();
+</script>
+<p>ok</p>
+`
+		files := [1]program.Memory_File{{path = "/app/Wrap.svelte", content = svelte_src}}
+		roots := [1]string{"/app/Wrap.svelte"}
+		pre_ctx := svelte_check.Svelte_Preprocess_Context{
+			check_svelte_runes = true,
+			check_unused_css   = false,
+			scratch_alloc      = alloc,
+		}
+		hooks := [1]program.Preprocess_Hook{svelte_check.svelte_preprocess_hook(&pre_ctx)}
+		exts := [1]string{".svelte"}
+
+		cfg := program.default_load_config()
+		cfg.base_dir = "/app"
+		cfg.extra_source_extensions = exts[:]
+		cfg.preprocessors = hooks[:]
+
+		prog, _ := program.program_load_memory(files[:], roots[:], cfg, alloc)
+		testing.expect(t, prog != nil)
+		if prog != nil {
+			defer program.program_destroy(prog)
+			rules := _only_rule(.Ts_No_Floating_Promises)
+			bag: diag.Diag_Bag
+			_ = diag.bag_init(&bag, diag.Bag_Options{unlimited = true}, alloc)
+			defer diag.bag_destroy(&bag)
+
+			lint_checked_program(prog, Type_Aware_Options{rules = &rules}, &bag, nil, alloc)
+			testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_FLOATING_PROMISES), 1)
+			fixed, changed := _apply_fixes(svelte_src, &bag, .Include_Suggestions, alloc)
+			defer if changed {
+				delete(fixed, alloc)
+			}
+			testing.expect(t, changed)
+			testing.expect(t, strings.contains(fixed, "void (ready && saveItem());"))
+		}
+	}
+}
+
+@(test)
+test_token_fusion_and_comment_preservation_autofixes :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Direct unit checks on `_needs_space_between`.
+	testing.expect(t, _needs_space_between('n', 'n'))
+	testing.expect(t, _needs_space_between('+', '+'))
+	testing.expect(t, _needs_space_between('-', '-'))
+	testing.expect(t, _needs_space_between('/', '/'))
+	testing.expect(t, _needs_space_between('/', '*'))
+	testing.expect(t, _needs_space_between('<', '!'))
+	testing.expect(t, !_needs_space_between(' ', 'a'))
+	testing.expect(t, !_needs_space_between('(', '-'))
+	testing.expect(t, !_needs_space_between('+', '-'))
+
+	// 1. Operator & word token fusion in `ts/no-unnecessary-type-assertion`.
+	{
+		rules := _only_rule(.Ts_No_Unnecessary_Type_Assertion)
+		src := `function f(a: number, x: number, s: string, obj: Record<string, number>) {
+	const v1 = a-<number>-x;
+	const v2 = a+<number>+x;
+	const v3 = s!in obj;
+	if (v3) { return<number>v1 + v2; }
+	return 0;
+}
+`
+		expected := [?]string{
+			"const v1 = a- -x;",
+			"const v2 = a+ +x;",
+			"const v3 = s in obj;",
+			"return v1 + v2;",
+		}
+		_expect_1pass_fix(t, src, &rules, .Safe_Only, expected[:], "type-assertion token fusion", alloc)
+	}
+
+	// 2. Operator fusion in `ts/await-thenable`: `a-await-b` -> `a- -b`, `a+await+b` -> `a+ +b`, `a/await/foo/.source.length` -> `a/ /foo/.source.length`.
+	{
+		rules := _only_rule(.Ts_Await_Thenable)
+		src := `async function f(a: number, b: number) {
+	const v1 = a-await-b;
+	const v2 = a+await+b;
+	const v3 = a/await/foo/.source.length;
+	return v1 + v2 + v3;
+}
+`
+		expected := [?]string{
+			"const v1 = a- -b;",
+			"const v2 = a+ +b;",
+			"const v3 = a/ /foo/.source.length;",
+		}
+		_expect_1pass_fix(t, src, &rules, .Include_Suggestions, expected[:], "await-thenable operator fusion", alloc)
+	}
+
+	// 3. Comment eating guards: diagnostic MUST still fire, but autofix MUST be skipped!
+	{
+		rules := _only_rule(.Ts_Return_Await)
+		src := `
+async function getP(): Promise<number> { return 1; }
+async function keepBlockComment() {
+	return await /* keep */ getP();
+}
+async function keepLineComment() {
+	return await // keep
+		getP();
+}
+`
+		bag := _lint_ts(src, &rules, alloc)
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_RETURN_AWAIT), 2)
+		for &d in bag.items {
+			_, has_fix := diag.diag_fix_safety(&d)
+			testing.expect(t, !has_fix, "return-await must skip autofix when comment lies inside deleted span")
+		}
+	}
+
+	{
+		rules := _only_rule(.Ts_Await_Thenable)
+		src := `
+async function keepAwaitComment() {
+	return await /* keep */ 42;
+}
+`
+		bag := _lint_ts(src, &rules, alloc)
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 1)
+		_, has_fix := diag.diag_fix_safety(&bag.items[0])
+		testing.expect(t, !has_fix, "await-thenable must skip autofix when comment lies inside deleted span")
+	}
+
+	{
+		rules := _only_rule(.Ts_No_Unnecessary_Type_Assertion)
+		src := `
+function keepAssertComments(x: number) {
+	const a = x /* keep */ as number;
+	const b = x as /* keep */ number;
+	const c = x /* keep */ !;
+	const d = <number> /* keep */ x;
+	const e = </* keep */ number> x;
+	return [a, b, c, d, e];
+}
+`
+		bag := _lint_ts(src, &rules, alloc)
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 5)
+		for &d in bag.items {
+			_, has_fix := diag.diag_fix_safety(&d)
+			testing.expect(t, !has_fix, "no-unnecessary-type-assertion must skip autofix when comment lies inside deleted span")
+		}
+	}
+
+	// 4. String literal containing `//` inside redundant `as` assertion MUST still autofix (not falsely treated as comment)!
+	{
+		rules := _only_rule(.Ts_No_Unnecessary_Type_Assertion)
+		src := `
+type Endpoint = "https://example.com";
+function keepUrlFix(u: Endpoint) {
+	return u as "https://example.com";
+}
+`
+		expected := [?]string{"return u;"}
+		_expect_1pass_fix(t, src, &rules, .Safe_Only, expected[:], "string literal with // in type assertion", alloc)
+	}
 }

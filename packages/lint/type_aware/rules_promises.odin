@@ -49,11 +49,56 @@ _check_floating_expr :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) {
 	}
 
 	expr_span := ast.expr_span(raw_expr)
-	insert_span := sp.from_bounds(expr_span.start, expr_span.start)
 	in_async := _in_async_fn(ctx)
-	fix_text := "await " if in_async else "void "
 	hint := "add 'await ' or 'void ' before the Promise expression, or attach '.catch()'" if in_async else "add 'void ' before the Promise expression, or attach '.catch()'"
+	need_lead_space :=
+		ctx.sf != nil &&
+		sp.is_valid(expr_span) &&
+		expr_span.start > 0 &&
+		int(expr_span.start) <= len(ctx.sf.text) &&
+		_is_word_byte(ctx.sf.text[expr_span.start - 1])
 
+	if _needs_unary_parens(raw_expr) {
+		open_repl: string
+		if in_async {
+			open_repl = " await (" if need_lead_space else "await ("
+		} else {
+			open_repl = " void (" if need_lead_space else "void ("
+		}
+		if sp.is_valid(expr_span) && expr_span.start < expr_span.end {
+			edits := [2]diag.Fix_Edit{
+				{span = sp.empty_at(expr_span.start), replacement = open_repl},
+				{span = sp.empty_at(expr_span.end), replacement = ")"},
+			}
+			_emit_rule_diag_multi(
+				ctx,
+				.Ts_No_Floating_Promises,
+				expr_span,
+				"awaited, returned, or void-marked Promise",
+				"floating Promise",
+				hint,
+				edits[:],
+				.Suggestion,
+			)
+		} else {
+			_emit_rule_diag(
+				ctx,
+				.Ts_No_Floating_Promises,
+				expr_span,
+				"awaited, returned, or void-marked Promise",
+				"floating Promise",
+				hint,
+			)
+		}
+		return
+	}
+
+	fix_text: string
+	if in_async {
+		fix_text = " await " if need_lead_space else "await "
+	} else {
+		fix_text = " void " if need_lead_space else "void "
+	}
 	_emit_rule_diag(
 		ctx,
 		.Ts_No_Floating_Promises,
@@ -61,10 +106,36 @@ _check_floating_expr :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) {
 		"awaited, returned, or void-marked Promise",
 		"floating Promise",
 		hint,
-		has_fix = true,
-		fix_edit = diag.Fix_Edit{span = insert_span, replacement = fix_text},
+		has_fix = sp.is_valid(expr_span),
+		fix_edit = diag.Fix_Edit{span = sp.empty_at(expr_span.start), replacement = fix_text},
 		fix_safety = .Suggestion,
 	)
+}
+
+// Return true iff prefixing `raw_expr` with a unary operator (`await` / `void`) would alter
+// operator precedence or produce invalid syntax without wrapping parentheses.
+@(private = "file", require_results)
+_needs_unary_parens :: proc "contextless" (raw_expr: ast.Expr) -> bool {
+	if raw_expr == nil {
+		return false
+	}
+	if _, is_paren := raw_expr.(^ast.Paren_Expr); is_paren {
+		return false
+	}
+	#partial switch _ in raw_expr {
+	case ^ast.Logical_Expr,
+	     ^ast.Conditional_Expr,
+	     ^ast.Binary_Expr,
+	     ^ast.Private_In_Expr,
+	     ^ast.Assignment_Expr,
+	     ^ast.Sequence_Expr,
+	     ^ast.Yield_Expr,
+	     ^ast.Arrow_Function_Expr,
+	     ^ast.Ts_As_Expr,
+	     ^ast.Ts_Satisfies_Expr:
+		return true
+	}
+	return false
 }
 
 // Return true iff `expr` syntactically awaits, discards (`void`), stores (assignment), or
@@ -339,9 +410,13 @@ _check_await_thenable :: proc(ctx: ^_Lint_Ctx, aw: ^ast.Await_Expr) {
 	found_str := checker.type_string(ctx.chk, arg_t)
 	arg_span := ast.expr_span(aw.argument)
 	has_fix := sp.is_valid(aw.span) && sp.is_valid(arg_span) && aw.span.start < arg_span.start
+	if has_fix && ctx.sf != nil && _has_comment_in_range(ctx.sf.text, aw.span.start, arg_span.start) {
+		has_fix = false
+	}
+	repl := _deletion_replacement(ctx.sf.text, aw.span.start, arg_span.start) if (has_fix && ctx.sf != nil) else ""
 	fix_edit := diag.Fix_Edit{
 		span        = sp.from_bounds(aw.span.start, arg_span.start),
-		replacement = "",
+		replacement = repl,
 	}
 
 	_emit_rule_diag(
@@ -384,9 +459,13 @@ _check_return_await :: proc(ctx: ^_Lint_Ctx, ret: ^ast.Return_Stmt) {
 		// Outside try: `return await expr` adds an unnecessary microtask tick.
 		arg_span := ast.expr_span(aw.argument)
 		has_fix := sp.is_valid(aw.span) && sp.is_valid(arg_span) && aw.span.start < arg_span.start
+		if has_fix && ctx.sf != nil && _has_comment_in_range(ctx.sf.text, aw.span.start, arg_span.start) {
+			has_fix = false
+		}
+		repl := _deletion_replacement(ctx.sf.text, aw.span.start, arg_span.start) if (has_fix && ctx.sf != nil) else ""
 		fix_edit := diag.Fix_Edit{
 			span        = sp.from_bounds(aw.span.start, arg_span.start),
-			replacement = "",
+			replacement = repl,
 		}
 		_emit_rule_diag(
 			ctx,
@@ -416,11 +495,44 @@ _check_return_await :: proc(ctx: ^_Lint_Ctx, ret: ^ast.Return_Stmt) {
 	}
 
 	arg_span := ast.expr_span(ret.argument)
-	has_fix := sp.is_valid(arg_span)
-	fix_edit := diag.Fix_Edit{
-		span        = sp.from_bounds(arg_span.start, arg_span.start),
-		replacement = "await ",
+	need_lead_space :=
+		ctx.sf != nil &&
+		sp.is_valid(arg_span) &&
+		arg_span.start > 0 &&
+		int(arg_span.start) <= len(ctx.sf.text) &&
+		_is_word_byte(ctx.sf.text[arg_span.start - 1])
+
+	if _needs_unary_parens(ret.argument) {
+		if sp.is_valid(arg_span) && arg_span.start < arg_span.end {
+			open_repl := " await (" if need_lead_space else "await ("
+			edits := [2]diag.Fix_Edit{
+				{span = sp.empty_at(arg_span.start), replacement = open_repl},
+				{span = sp.empty_at(arg_span.end), replacement = ")"},
+			}
+			_emit_rule_diag_multi(
+				ctx,
+				.Ts_Return_Await,
+				ret.span,
+				"return await <promise> inside try block",
+				"bare return of Promise inside try block",
+				"returning an unawaited Promise inside try skips catch/finally; add 'await '",
+				edits[:],
+				.Suggestion,
+			)
+		} else {
+			_emit_rule_diag(
+				ctx,
+				.Ts_Return_Await,
+				ret.span,
+				"return await <promise> inside try block",
+				"bare return of Promise inside try block",
+				"returning an unawaited Promise inside try skips catch/finally; add 'await '",
+			)
+		}
+		return
 	}
+
+	prefix_repl := " await " if need_lead_space else "await "
 	_emit_rule_diag(
 		ctx,
 		.Ts_Return_Await,
@@ -428,8 +540,8 @@ _check_return_await :: proc(ctx: ^_Lint_Ctx, ret: ^ast.Return_Stmt) {
 		"return await <promise> inside try block",
 		"bare return of Promise inside try block",
 		"returning an unawaited Promise inside try skips catch/finally; add 'await '",
-		has_fix = has_fix,
-		fix_edit = fix_edit,
+		has_fix = sp.is_valid(arg_span),
+		fix_edit = diag.Fix_Edit{span = sp.empty_at(arg_span.start), replacement = prefix_repl},
 		fix_safety = .Suggestion,
 	)
 }

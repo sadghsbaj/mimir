@@ -32,9 +32,10 @@ _Extract_Ctx :: struct {
 	ns_import_map:    map[string]int,
 	// Per-namespace accessed member sets (parallel to `imports` via index map).
 	ns_members_map:   map[int][dynamic]string,
-	has_module_syntax: bool,
-	is_astro_file:     bool,
+	has_module_syntax:  bool,
+	is_astro_file:      bool,
 	is_svelte_instance: bool,
+	astro_depth:        u32,
 }
 
 @(private = "file")
@@ -736,24 +737,30 @@ _record_local_export :: proc(
 // AST Walk: Dynamic Imports, require(), import.meta.glob(), Ts_Import_Type & Namespace Usage
 // =============================================================================
 
+@(private = "file", require_results)
+_js_ref_kind_filter :: proc "contextless" (ctx: ^_Extract_Ctx) -> ast.Ast_Kind_Set {
+	filter := ast.Ast_Kind_Set{.Import_Expr, .Call_Expr, .Ts_Import_Type}
+	if len(ctx.ns_import_map) > 0 {
+		filter += {.Ident_Ref}
+	}
+	if ctx.is_astro_file {
+		filter += {.Host_Expr}
+	}
+	return filter
+}
+
 @(private = "file")
 _walk_js_program_refs :: proc(ctx: ^_Extract_Ctx, prog: ^ast.Program) {
 	if prog == nil {
 		return
 	}
-	has_ns := len(ctx.ns_import_map) > 0
 
 	wctx: ast.Walk_Ctx
 	ast.walk_ctx_init(&wctx, arena.allocator(ctx.scratch), ctx)
 	defer ast.walk_ctx_destroy(&wctx)
 
-	filter := ast.Ast_Kind_Set{.Import_Expr, .Call_Expr, .Ts_Import_Type}
-	if has_ns {
-		filter += {.Ident_Ref}
-	}
-
 	v := ast.Visitor{
-		kind_filter = filter,
+		kind_filter = _js_ref_kind_filter(ctx),
 		enter_node  = _js_ref_enter,
 	}
 	ast.walk_program(prog, &v, &wctx)
@@ -764,22 +771,33 @@ _walk_js_expr_refs :: proc(ctx: ^_Extract_Ctx, expr: ast.Expr) {
 	if expr == nil {
 		return
 	}
-	has_ns := len(ctx.ns_import_map) > 0
 
 	wctx: ast.Walk_Ctx
 	ast.walk_ctx_init(&wctx, arena.allocator(ctx.scratch), ctx)
 	defer ast.walk_ctx_destroy(&wctx)
 
-	filter := ast.Ast_Kind_Set{.Import_Expr, .Call_Expr, .Ts_Import_Type}
-	if has_ns {
-		filter += {.Ident_Ref}
-	}
-
 	v := ast.Visitor{
-		kind_filter = filter,
+		kind_filter = _js_ref_kind_filter(ctx),
 		enter_node  = _js_ref_enter,
 	}
 	ast.walk_expr(expr, &v, &wctx)
+}
+
+@(private = "file")
+_walk_js_node_refs :: proc(ctx: ^_Extract_Ctx, node: ast.Ast_Node) {
+	if node == nil {
+		return
+	}
+
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, arena.allocator(ctx.scratch), ctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := ast.Visitor{
+		kind_filter = _js_ref_kind_filter(ctx),
+		enter_node  = _js_ref_enter,
+	}
+	ast.walk_node(node, &v, &wctx)
 }
 
 @(private = "file")
@@ -830,6 +848,13 @@ _js_ref_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Contr
 		if n != nil && len(ctx.ns_import_map) > 0 {
 			if ns_idx, is_ns := ctx.ns_import_map[n.name]; is_ns {
 				_classify_ns_ident_usage(ctx, wctx, n, ns_idx)
+			}
+		}
+
+	case ^ast.Host_Expr:
+		if n != nil && ctx.is_astro_file {
+			if child, ok := astro.host_expr_to_node(n); ok {
+				_walk_astro_node(ctx, child, ctx.astro_depth + 1)
 			}
 		}
 	}
@@ -1120,6 +1145,22 @@ _svelte_template_enter :: proc(v: ^svelte.Visitor, node: svelte.Node, depth: u32
 		if n != nil {
 			_walk_js_expr_refs(ctx, n.expr)
 		}
+	case ^svelte.Const_Tag:
+		if n != nil && n.decl != nil {
+			_walk_js_node_refs(ctx, n.decl)
+		}
+	case ^svelte.Let_Tag:
+		if n != nil && n.decl != nil {
+			_walk_js_node_refs(ctx, n.decl)
+		}
+	case ^svelte.Slot_Element:
+		if n != nil {
+			_scan_svelte_attrs(ctx, n.attrs)
+		}
+	case ^svelte.Snippet_Block:
+		if n != nil && n.params != nil {
+			_walk_js_node_refs(ctx, n.params)
+		}
 	}
 	return .Continue
 }
@@ -1195,20 +1236,31 @@ _extract_from_astro_doc :: proc(ctx: ^_Extract_Ctx, doc: ^astro.Document) {
 		}
 	}
 
-	// 4. Walk Astro template for `<Comp />`, `<ns.Comp />`, and `{expr}` namespace usages.
-	v := astro.Visitor{
-		user_data = ctx,
-		enter     = _astro_template_enter,
-	}
-	astro.walk_document(doc, &v)
+	// 4. Walk Astro template for `<Comp />`, `<ns.Comp />`, and `{expr}` (including nested `Host_Expr` markup).
+	_walk_astro_node(ctx, doc, 0)
 }
 
 @(private = "file")
-_astro_template_enter :: proc(v: ^astro.Visitor, node: astro.Node, depth: u32) -> astro.Walk_Action {
-	_ = depth
-	ctx := (^_Extract_Ctx)(v.user_data)
+_walk_astro_slice :: proc(ctx: ^_Extract_Ctx, nodes: []astro.Node, depth: u32) {
+	for child in nodes {
+		_walk_astro_node(ctx, child, depth)
+	}
+}
+
+@(private = "file")
+_walk_astro_node :: proc(ctx: ^_Extract_Ctx, node: astro.Node, depth: u32) {
+	if node == nil || depth > astro.MAX_HARD_DEPTH {
+		return
+	}
+	save_depth := ctx.astro_depth
+	ctx.astro_depth = depth
+	defer ctx.astro_depth = save_depth
 
 	#partial switch n in node {
+	case ^astro.Document:
+		if n != nil {
+			_walk_astro_slice(ctx, n.children, depth + 1)
+		}
 	case ^astro.Component:
 		if n != nil {
 			if n.is_member_expr {
@@ -1219,21 +1271,40 @@ _astro_template_enter :: proc(v: ^astro.Visitor, node: astro.Node, depth: u32) -
 				}
 			}
 			_scan_astro_attrs(ctx, n.attrs)
+			_walk_astro_slice(ctx, n.children, depth + 1)
 		}
 	case ^astro.Element:
 		if n != nil {
 			_scan_astro_attrs(ctx, n.attrs)
+			_walk_astro_slice(ctx, n.children, depth + 1)
+		}
+	case ^astro.Fragment:
+		if n != nil {
+			_walk_astro_slice(ctx, n.children, depth + 1)
 		}
 	case ^astro.Slot:
+		if n != nil {
+			_scan_astro_attrs(ctx, n.attrs)
+			_walk_astro_slice(ctx, n.children, depth + 1)
+		}
+	case ^astro.Script_Block:
+		if n != nil {
+			_scan_astro_attrs(ctx, n.attrs)
+		}
+	case ^astro.Style_Block:
 		if n != nil {
 			_scan_astro_attrs(ctx, n.attrs)
 		}
 	case ^astro.Expression:
 		if n != nil {
-			_walk_js_expr_refs(ctx, n.expr)
+			if len(n.implicit_children) > 0 {
+				_walk_astro_slice(ctx, n.implicit_children, depth + 1)
+			}
+			if n.expr != nil {
+				_walk_js_expr_refs(ctx, n.expr)
+			}
 		}
 	}
-	return .Continue
 }
 
 @(private = "file")
