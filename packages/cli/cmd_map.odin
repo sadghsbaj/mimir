@@ -1,18 +1,14 @@
 #+vet explicit-allocators
 package mimir_cli
 
-import "core:fmt"
-import "core:io"
 import "core:mem"
 import "core:os"
-import "core:slice"
 import "core:strconv"
 import "core:strings"
-import "mimir:arena"
 import "mimir:diag"
 import mimir_map "mimir_map:."
-import sqlite "mimir_sqlite:."
 import config "../config"
+import workspace "../workspace"
 
 // =============================================================================
 // Subcommand Classification & Per-Subcommand Help Texts
@@ -47,6 +43,9 @@ _MAP_DEPTH_MAX_IMPACT :: 32
 _MAP_SQL_TIMEOUT_MAX_MS :: 60_000
 
 @(private = "file")
+_MAX_SYMLINK_HOPS :: 40
+
+@(private = "file")
 @(rodata)
 _MAP_SUBCMD_HELP := [_Map_Subcmd]string{
 	.Overview = "usage: mimir map [path] [--depth <N>] [--limit <N>] [--lang <lang>] [--config <path>] [--threads <N>] [--json] [--no-sync]\n" +
@@ -54,24 +53,24 @@ _MAP_SUBCMD_HELP := [_Map_Subcmd]string{
 		"flags:\n" +
 		"  --depth <N>      Max directory depth in dirs list (1..64)\n" +
 		"  --limit <N>      Max rows per section (1..10000; default 20)\n" +
-		"  --lang <lang>    Filter entry points by language (e.g. ts, js, svelte, astro, css)\n" +
+		"  --lang <lang>    Filter overview by language (js, ts, tsx, d.ts, svelte, astro, css, ...)\n" +
 		"  --config <path>  Explicit path to mimir.toml\n" +
 		"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
 		"  --json           Output strict RFC 8259 JSONL\n" +
-		"  --no-sync        Require existing index; exit 1 if missing\n" +
+		"  --no-sync        Query existing index without syncing; exit 1 if missing\n" +
 		"  -h, --help       Show help\n",
 	.Outline = "usage: mimir map outline <file|dir> [--exported] [--locals] [--kind <kind>] [--depth <N>] [--limit <N>] [--config <path>] [--threads <N>] [--json] [--no-sync]\n" +
 		"List symbols, signatures, line ranges, and doc summaries for a file or directory.\n" +
 		"flags:\n" +
 		"  --exported       Only show exported symbols\n" +
-		"  --locals         Include non-callable block-local variables\n" +
+		"  --locals         Include non-callable block-local variables (non-rebuilding)\n" +
 		"  --kind <kind>    Filter by symbol kind (fn, class, method, iface, type, const, prop, ...)\n" +
-		"  --depth <N>      Max symbol nesting depth (1..64)\n" +
+		"  --depth <N>      Max symbol parent nesting depth (1..64)\n" +
 		"  --limit <N>      Max symbols returned (1..10000; default 500)\n" +
 		"  --config <path>  Explicit path to mimir.toml\n" +
 		"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
 		"  --json           Output strict RFC 8259 JSONL\n" +
-		"  --no-sync        Require existing index; exit 1 if missing\n" +
+		"  --no-sync        Query existing index without syncing; exit 1 if missing\n" +
 		"  -h, --help       Show help\n",
 	.Find = "usage: mimir map find <query> [--kind <kind>] [--exported] [--in <path>] [--exact] [--limit <N>] [--config <path>] [--threads <N>] [--json] [--no-sync]\n" +
 		"Ranked symbol search (exact -> nocase -> prefix -> FTS5 BM25).\n" +
@@ -84,7 +83,7 @@ _MAP_SUBCMD_HELP := [_Map_Subcmd]string{
 		"  --config <path>  Explicit path to mimir.toml\n" +
 		"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
 		"  --json           Output strict RFC 8259 JSONL\n" +
-		"  --no-sync        Require existing index; exit 1 if missing\n" +
+		"  --no-sync        Query existing index without syncing; exit 1 if missing\n" +
 		"  -h, --help       Show help\n",
 	.Refs = "usage: mimir map refs <target> [--kind <ref_kind>] [--exact-only|--all] [--in <path>] [--limit <N>] [--config <path>] [--threads <N>] [--json] [--no-sync]\n" +
 		"Find incoming references to <target> (`file:line[:col]`, `file#qualname`, or bare `symbol`).\n" +
@@ -97,7 +96,7 @@ _MAP_SUBCMD_HELP := [_Map_Subcmd]string{
 		"  --config <path>  Explicit path to mimir.toml\n" +
 		"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
 		"  --json           Output strict RFC 8259 JSONL\n" +
-		"  --no-sync        Require existing index; exit 1 if missing\n" +
+		"  --no-sync        Query existing index without syncing; exit 1 if missing\n" +
 		"  -h, --help       Show help\n",
 	.Callers = "usage: mimir map callers <target> [--direction in|out] [--depth <N>] [--include-heuristic] [--limit <N>] [--config <path>] [--threads <N>] [--json] [--no-sync]\n" +
 		"Traverse cycle-safe incoming callers or outgoing callees for <target>.\n" +
@@ -109,7 +108,7 @@ _MAP_SUBCMD_HELP := [_Map_Subcmd]string{
 		"  --config <path>      Explicit path to mimir.toml\n" +
 		"  --threads <N>        Worker threads (0..256; 0 = auto)\n" +
 		"  --json               Output strict RFC 8259 JSONL\n" +
-		"  --no-sync            Require existing index; exit 1 if missing\n" +
+		"  --no-sync            Query existing index without syncing; exit 1 if missing\n" +
 		"  -h, --help           Show help\n",
 	.Impact = "usage: mimir map impact <file|symbol> [--depth <N>] [--runtime-only] [--limit <N>] [--config <path>] [--threads <N>] [--json] [--no-sync]\n" +
 		"Compute direct/transitive reverse dependents, affected entry points, and affected tests.\n" +
@@ -120,7 +119,7 @@ _MAP_SUBCMD_HELP := [_Map_Subcmd]string{
 		"  --config <path>  Explicit path to mimir.toml\n" +
 		"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
 		"  --json           Output strict RFC 8259 JSONL\n" +
-		"  --no-sync        Require existing index; exit 1 if missing\n" +
+		"  --no-sync        Query existing index without syncing; exit 1 if missing\n" +
 		"  -h, --help       Show help\n",
 	.Sql = "usage: mimir map sql \"<SELECT ...>\" [--format compact|tsv|json] [--limit <N>] [--timeout-ms <N>] [--config <path>] [--threads <N>] [--json] [--no-sync]\n" +
 		"Run a single sandboxed read-only SQL/FTS5 query against the map index.\n" +
@@ -131,7 +130,7 @@ _MAP_SUBCMD_HELP := [_Map_Subcmd]string{
 		"  --config <path>    Explicit path to mimir.toml\n" +
 		"  --threads <N>      Worker threads (0..256; 0 = auto)\n" +
 		"  --json             Alias for --format json\n" +
-		"  --no-sync          Require existing index; exit 1 if missing\n" +
+		"  --no-sync          Query existing index without syncing; exit 1 if missing\n" +
 		"  -h, --help         Show help\n",
 	.Status = "usage: mimir map status [--config <path>] [--threads <N>] [--json] [--no-sync]\n" +
 		"Inspect index existence, schema, generation, counts, and staleness without modifying disk.\n" +
@@ -193,6 +192,14 @@ _cmd_map :: proc(
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
+	// Reject NUL bytes in any CLI argument upfront (Red-Team B5).
+	for arg in args {
+		if _str_has_nul(arg) {
+			_write_err_line(io_ctx.stderr, "error: argument must not contain NUL bytes")
+			return .Usage_Or_Config
+		}
+	}
+
 	// Top-level `mimir map -h` / `mimir map --help` prints full `map` command help.
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
 		if len(args) > 1 {
@@ -280,18 +287,15 @@ _cmd_map :: proc(
 	case .Ok:
 	}
 
-	// 2. Build Map_Options from loaded config + CLI overrides.
+	// 2. Build Map_Options from loaded config + CLI overrides (native `no_sync`; never rebuild on `outline --locals`!).
 	map_opts := mimir_map.Map_Options{
 		project_root = cfg.project_root,
 		cfg          = &cfg,
 		threads      = parsed.threads_override if parsed.has_threads_override else cfg.workspace.threads,
-	}
-	if parsed.locals {
-		map_opts.include_locals = true
-		map_opts.has_include_locals = true
+		no_sync      = parsed.no_sync,
 	}
 
-	// 3. Normalize path/target arguments relative to cfg.project_root (rejecting escapes with exit 2!).
+	// 3. Canonicalize and validate path/target arguments relative to canonical `cfg.project_root` (symlink-safe!).
 	norm_pos := ""
 	norm_pos_owned := false
 	defer if norm_pos_owned {
@@ -307,7 +311,7 @@ _cmd_map :: proc(
 	if len(parsed.in_path) > 0 {
 		rel, escaped, ok := _normalize_path_within_root(parsed.in_path, start_dir, cfg.project_root, allocator)
 		if !ok {
-			_write_err_line(io_ctx.stderr, "error: out of memory")
+			_write_err_line(io_ctx.stderr, "error: failed to resolve path '", parsed.in_path, "'")
 			return .IO_Error
 		}
 		if escaped {
@@ -323,7 +327,7 @@ _cmd_map :: proc(
 		if parsed.has_positional {
 			rel, escaped, ok := _normalize_path_within_root(parsed.positional, start_dir, cfg.project_root, allocator)
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: out of memory")
+				_write_err_line(io_ctx.stderr, "error: failed to resolve path '", parsed.positional, "'")
 				return .IO_Error
 			}
 			if escaped {
@@ -335,13 +339,17 @@ _cmd_map :: proc(
 		}
 	case .Refs, .Callers:
 		if parsed.has_positional {
-			nt, owned, escaped, ok := _normalize_target_within_root(parsed.positional, start_dir, cfg.project_root, false, allocator)
+			nt, owned, t_status, ok := _normalize_target_within_root(parsed.positional, start_dir, cfg.project_root, false, allocator)
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: out of memory")
+				_write_err_line(io_ctx.stderr, "error: failed to resolve target '", parsed.positional, "'")
 				return .IO_Error
 			}
-			if escaped {
+			if t_status == .Escaped {
 				_write_err_line(io_ctx.stderr, "error: target path '", parsed.positional, "' escapes project root")
+				return .Usage_Or_Config
+			}
+			if t_status == .Invalid_Root_File {
+				_write_err_line(io_ctx.stderr, "error: invalid target '", parsed.positional, "': file part must refer to a file, not the project root")
 				return .Usage_Or_Config
 			}
 			norm_pos = nt
@@ -349,13 +357,17 @@ _cmd_map :: proc(
 		}
 	case .Impact:
 		if parsed.has_positional {
-			nt, owned, escaped, ok := _normalize_target_within_root(parsed.positional, start_dir, cfg.project_root, true, allocator)
+			nt, owned, t_status, ok := _normalize_target_within_root(parsed.positional, start_dir, cfg.project_root, true, allocator)
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: out of memory")
+				_write_err_line(io_ctx.stderr, "error: failed to resolve target '", parsed.positional, "'")
 				return .IO_Error
 			}
-			if escaped {
+			if t_status == .Escaped {
 				_write_err_line(io_ctx.stderr, "error: target path '", parsed.positional, "' escapes project root")
+				return .Usage_Or_Config
+			}
+			if t_status == .Invalid_Root_File {
+				_write_err_line(io_ctx.stderr, "error: invalid target '", parsed.positional, "': file part must refer to a file, not the project root")
 				return .Usage_Or_Config
 			}
 			norm_pos = nt
@@ -365,23 +377,7 @@ _cmd_map :: proc(
 		norm_pos = parsed.positional
 	}
 
-	// 4. Enforce `--no-sync` cleanly (never create or initialize a missing DB; exit 1 if missing/invalid).
-	if parsed.no_sync {
-		st, st_err := mimir_map.status_workspace(map_opts, allocator)
-		if st_err != .None {
-			return _report_map_error(st_err, "", "", io_ctx)
-		}
-		if !st.exists {
-			_write_err_line(io_ctx.stderr, "error: map index not found; run 'mimir map' without '--no-sync' to build it")
-			return .Diag_Error
-		}
-		if !st.schema_ok {
-			_write_err_line(io_ctx.stderr, "error: map index schema is invalid or incompatible; run 'mimir map rebuild'")
-			return .Diag_Error
-		}
-	}
-
-	// 5. Execute subcommand into memory buffer so errors/disambiguation route cleanly to stderr!
+	// 4. Execute subcommand into memory buffer so errors/disambiguation route cleanly to stderr.
 	out_sb: strings.Builder
 	strings.builder_init(&out_sb, allocator)
 	defer strings.builder_destroy(&out_sb)
@@ -394,16 +390,20 @@ _cmd_map :: proc(
 	case .Overview:
 		map_err = mimir_map.run_overview(buf_w, map_opts, mimir_map.Overview_Options{
 			path   = norm_pos,
+			lang   = parsed.lang,
+			depth  = parsed.depth,
 			limit  = parsed.limit,
 			format = out_fmt,
 		}, allocator)
 	case .Outline:
 		map_err = mimir_map.run_outline(buf_w, map_opts, mimir_map.Outline_Options{
-			target        = norm_pos,
-			kind          = parsed.kind,
-			exported_only = parsed.exported_only,
-			limit         = parsed.limit,
-			format        = out_fmt,
+			target         = norm_pos,
+			kind           = parsed.kind,
+			exported_only  = parsed.exported_only,
+			include_locals = parsed.locals,
+			depth          = parsed.depth,
+			limit          = parsed.limit,
+			format         = out_fmt,
 		}, allocator)
 	case .Find:
 		map_err = mimir_map.run_find(buf_w, map_opts, mimir_map.Find_Options{
@@ -416,13 +416,14 @@ _cmd_map :: proc(
 			format        = out_fmt,
 		}, allocator)
 	case .Refs:
-		// Default includes both exact & clearly separated heuristic sections; `--exact-only` hides heuristic.
 		include_heur := !parsed.exact_only
 		if parsed.all_refs {
 			include_heur = true
 		}
 		map_err = mimir_map.run_refs(buf_w, map_opts, mimir_map.Refs_Options{
 			target            = norm_pos,
+			kind              = parsed.kind,
+			in_path           = norm_in,
 			include_heuristic = include_heur,
 			limit             = parsed.limit,
 			format            = out_fmt,
@@ -437,21 +438,13 @@ _cmd_map :: proc(
 			format            = out_fmt,
 		}, allocator)
 	case .Impact:
-		if parsed.runtime_only {
-			map_err = _run_impact_runtime_only(buf_w, map_opts, mimir_map.Impact_Options{
-				target = norm_pos,
-				depth  = parsed.depth,
-				limit  = parsed.limit,
-				format = out_fmt,
-			}, parsed.no_sync, allocator)
-		} else {
-			map_err = mimir_map.run_impact(buf_w, map_opts, mimir_map.Impact_Options{
-				target = norm_pos,
-				depth  = parsed.depth,
-				limit  = parsed.limit,
-				format = out_fmt,
-			}, allocator)
-		}
+		map_err = mimir_map.run_impact(buf_w, map_opts, mimir_map.Impact_Options{
+			target       = norm_pos,
+			runtime_only = parsed.runtime_only,
+			depth        = parsed.depth,
+			limit        = parsed.limit,
+			format       = out_fmt,
+		}, allocator)
 	case .Sql:
 		sql_fmt := mimir_map.Output_Format.Compact
 		if parsed.has_sql_format {
@@ -466,9 +459,21 @@ _cmd_map :: proc(
 			format     = sql_fmt,
 		}, allocator)
 	case .Status:
-		map_err = mimir_map.run_status(buf_w, map_opts, mimir_map.Status_Options{
-			format = out_fmt,
-		}, allocator)
+		if parsed.no_sync {
+			st, st_err := mimir_map.status_workspace(map_opts, allocator)
+			if st_err != .None {
+				map_err = st_err
+			} else if !st.exists {
+				map_err = .Index_Missing
+			} else if !st.schema_ok {
+				map_err = .Schema_Invalid
+			}
+		}
+		if map_err == .None {
+			map_err = mimir_map.run_status(buf_w, map_opts, mimir_map.Status_Options{
+				format = out_fmt,
+			}, allocator)
+		}
 	case .Rebuild:
 		map_err = mimir_map.run_rebuild(buf_w, map_opts, mimir_map.Rebuild_Options{
 			format = out_fmt,
@@ -480,32 +485,7 @@ _cmd_map :: proc(
 		return _report_map_error(map_err, parsed.positional, raw_out, io_ctx)
 	}
 
-	// 6. Apply optional CLI-level post-filters cleanly (--depth/--lang on overview, --depth on outline, --kind/--in on refs).
-	final_out := raw_out
-	filtered_sb: strings.Builder
-	has_filtered := false
-	defer if has_filtered {
-		strings.builder_destroy(&filtered_sb)
-	}
-
-	if parsed.subcmd == .Overview && (parsed.has_depth || len(parsed.lang) > 0) {
-		strings.builder_init(&filtered_sb, allocator)
-		has_filtered = true
-		_filter_overview_output(&filtered_sb, raw_out, parsed.has_depth, parsed.depth, parsed.lang, parsed.json_mode)
-		final_out = strings.to_string(filtered_sb)
-	} else if parsed.subcmd == .Outline && parsed.has_depth {
-		strings.builder_init(&filtered_sb, allocator)
-		has_filtered = true
-		_filter_outline_depth(&filtered_sb, raw_out, parsed.depth, parsed.json_mode)
-		final_out = strings.to_string(filtered_sb)
-	} else if parsed.subcmd == .Refs && (len(parsed.kind) > 0 || len(norm_in) > 0) {
-		strings.builder_init(&filtered_sb, allocator)
-		has_filtered = true
-		_filter_refs_output(&filtered_sb, raw_out, parsed.kind, norm_in, parsed.json_mode)
-		final_out = strings.to_string(filtered_sb)
-	}
-
-	if _write_str(io_ctx.stdout, final_out) != .None {
+	if _write_str(io_ctx.stdout, raw_out) != .None {
 		return .IO_Error
 	}
 	return .Ok
@@ -526,6 +506,7 @@ _parse_map_args :: proc(
 	code: Exit_Code,
 ) {
 	out.subcmd = subcmd
+	label := _map_subcmd_label(subcmd)
 	end_of_flags := false
 
 	for i := 0; i < len(args); i += 1 {
@@ -536,6 +517,10 @@ _parse_map_args :: proc(
 				continue
 			}
 			if arg == "-h" || arg == "--help" {
+				if i + 1 < len(args) {
+					_write_err_line(io_ctx.stderr, "error: unexpected argument '", args[i + 1], "' after '", arg, "'")
+					return {}, false, .Usage_Or_Config
+				}
 				return out, true, .Ok
 			}
 
@@ -611,7 +596,16 @@ _parse_map_args :: proc(
 				}
 				if val, matched, ok := _parse_flag_value(args, &i, "--lang"); matched {
 					if !ok {
-						_write_err_line(io_ctx.stderr, "error: '--lang' requires a non-empty language name")
+						_write_err_line(io_ctx.stderr, "error: '--lang' requires a valid language name")
+						return {}, false, .Usage_Or_Config
+					}
+					if !_is_valid_map_lang(val) {
+						_write_err_line(
+							io_ctx.stderr,
+							"error: invalid '--lang' value '",
+							val,
+							"' (valid: js, mjs, cjs, jsx, ts, mts, cts, tsx, d.ts, svelte, astro, css, html, json, jsonc, yaml, xml, md, toml)",
+						)
 						return {}, false, .Usage_Or_Config
 					}
 					out.lang = val
@@ -628,7 +622,16 @@ _parse_map_args :: proc(
 				}
 				if val, matched, ok := _parse_flag_value(args, &i, "--kind"); matched {
 					if !ok {
-						_write_err_line(io_ctx.stderr, "error: '--kind' requires a non-empty symbol kind")
+						_write_err_line(io_ctx.stderr, "error: '--kind' requires a valid symbol kind")
+						return {}, false, .Usage_Or_Config
+					}
+					if !_is_valid_symbol_kind(val) {
+						_write_err_line(
+							io_ctx.stderr,
+							"error: invalid '--kind' value '",
+							val,
+							"' (valid: fn, class, ctor, method, get, set, prop, var, const, type, iface, enum, enummem, ns, component, snippet, cssvar, keyframe, layer, selector, heading, element_id, key, section, reexport, export_alias, module)",
+						)
 						return {}, false, .Usage_Or_Config
 					}
 					out.kind = val
@@ -659,7 +662,16 @@ _parse_map_args :: proc(
 				}
 				if val, matched, ok := _parse_flag_value(args, &i, "--kind"); matched {
 					if !ok {
-						_write_err_line(io_ctx.stderr, "error: '--kind' requires a non-empty symbol kind")
+						_write_err_line(io_ctx.stderr, "error: '--kind' requires a valid symbol kind")
+						return {}, false, .Usage_Or_Config
+					}
+					if !_is_valid_symbol_kind(val) {
+						_write_err_line(
+							io_ctx.stderr,
+							"error: invalid '--kind' value '",
+							val,
+							"' (valid: fn, class, ctor, method, get, set, prop, var, const, type, iface, enum, enummem, ns, component, snippet, cssvar, keyframe, layer, selector, heading, element_id, key, section, reexport, export_alias, module)",
+						)
 						return {}, false, .Usage_Or_Config
 					}
 					out.kind = val
@@ -684,7 +696,16 @@ _parse_map_args :: proc(
 				}
 				if val, matched, ok := _parse_flag_value(args, &i, "--kind"); matched {
 					if !ok {
-						_write_err_line(io_ctx.stderr, "error: '--kind' requires a non-empty reference kind")
+						_write_err_line(io_ctx.stderr, "error: '--kind' requires a valid reference kind")
+						return {}, false, .Usage_Or_Config
+					}
+					if !_is_valid_ref_kind(val) {
+						_write_err_line(
+							io_ctx.stderr,
+							"error: invalid '--kind' value '",
+							val,
+							"' (valid: call, read, write, type, value_as_type, extends, implements, new, jsx_tag, component_tag, export_ref, css_var_ref)",
+						)
 						return {}, false, .Usage_Or_Config
 					}
 					out.kind = val
@@ -789,18 +810,18 @@ _parse_map_args :: proc(
 			}
 
 			if len(arg) > 0 && arg[0] == '-' {
-				_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "' for 'map ", _map_subcmd_name(subcmd), "'; run 'mimir map ", _map_subcmd_name(subcmd), " --help'")
+				_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "' for '", label, "'; run 'mimir ", label, " --help'")
 				return {}, false, .Usage_Or_Config
 			}
 		}
 
 		// Positional argument validation.
 		if subcmd == .Status || subcmd == .Rebuild {
-			_write_err_line(io_ctx.stderr, "error: unexpected argument '", arg, "' for 'map ", _map_subcmd_name(subcmd), "'")
+			_write_err_line(io_ctx.stderr, "error: unexpected argument '", arg, "' for '", label, "'")
 			return {}, false, .Usage_Or_Config
 		}
 		if out.has_positional {
-			_write_err_line(io_ctx.stderr, "error: unexpected extra argument '", arg, "' for 'map ", _map_subcmd_name(subcmd), "'")
+			_write_err_line(io_ctx.stderr, "error: unexpected extra argument '", arg, "' for '", label, "'")
 			return {}, false, .Usage_Or_Config
 		}
 		out.positional = arg
@@ -855,28 +876,80 @@ _parse_map_args :: proc(
 }
 
 @(private = "file", require_results)
-_map_subcmd_name :: proc "contextless" (s: _Map_Subcmd) -> string {
+_map_subcmd_label :: proc "contextless" (s: _Map_Subcmd) -> string {
 	switch s {
 	case .Overview:
-		return "overview"
+		return "map"
 	case .Outline:
-		return "outline"
+		return "map outline"
 	case .Find:
-		return "find"
+		return "map find"
 	case .Refs:
-		return "refs"
+		return "map refs"
 	case .Callers:
-		return "callers"
+		return "map callers"
 	case .Impact:
-		return "impact"
+		return "map impact"
 	case .Sql:
-		return "sql"
+		return "map sql"
 	case .Status:
-		return "status"
+		return "map status"
 	case .Rebuild:
-		return "rebuild"
+		return "map rebuild"
 	}
-	return ""
+	return "map"
+}
+
+@(private = "file", require_results)
+_is_valid_symbol_kind :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	for k in mimir_map.Symbol_Kind {
+		if mimir_map.symbol_kind_name(k) == s {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_valid_ref_kind :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	for k in mimir_map.Ref_Kind {
+		if mimir_map.ref_kind_name(k) == s {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_valid_map_lang :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	for k in workspace.File_Kind {
+		if k == .Unknown {
+			continue
+		}
+		if workspace.file_kind_name(k) == s {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_str_has_nul :: proc "contextless" (s: string) -> bool {
+	for i in 0 ..< len(s) {
+		if s[i] == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // =============================================================================
@@ -906,6 +979,12 @@ _report_map_error :: proc(
 		} else {
 			_write_err_line(io_ctx.stderr, "error: target not found")
 		}
+		return .Diag_Error
+	case .Index_Missing:
+		_write_err_line(io_ctx.stderr, "error: map index not found; run 'mimir map' without '--no-sync' to build it")
+		return .Diag_Error
+	case .Schema_Invalid:
+		_write_err_line(io_ctx.stderr, "error: map index schema is invalid or incompatible; run 'mimir map rebuild'")
 		return .Diag_Error
 	case .SQL_Denied:
 		_write_err_line(io_ctx.stderr, "error: SQL query denied by read-only sandbox (only single read-only SELECT/FTS5 statements are permitted)")
@@ -939,71 +1018,43 @@ _report_map_error :: proc(
 }
 
 // =============================================================================
-// Path & Target Normalization Relative to `project_root` (Escape-Guarded!)
+// Symlink-Safe Path & Target Normalization Relative to Canonical `project_root`
 // =============================================================================
 
+@(private = "file")
+_Target_Norm_Status :: enum u8 {
+	Ok = 0,
+	Escaped,
+	Invalid_Root_File,
+}
+
 @(private = "file", require_results)
-_clean_abs_path :: proc(raw: string, alloc: mem.Allocator) -> (string, bool) {
-	if len(raw) == 0 {
-		return "", true
-	}
-
-	// Normalize separators to `/`.
-	norm, n_err := make([]u8, len(raw), alloc)
-	if n_err != .None {
-		return "", false
-	}
-	defer delete(norm, alloc)
-	for i in 0 ..< len(raw) {
-		norm[i] = '/' if raw[i] == '\\' else raw[i]
-	}
-	s := string(norm)
-
-	prefix := ""
-	rest := s
-	if len(s) >= 2 && s[1] == ':' {
-		prefix = s[:2]
-		rest = s[2:]
-	}
-	has_leading_slash := len(rest) > 0 && rest[0] == '/'
-
-	segs, s_err := make([dynamic]string, 0, 16, alloc)
-	if s_err != .None {
-		return "", false
-	}
-	defer delete(segs)
-
+_split_path_segments :: proc(s: string, out: ^[dynamic]string) -> bool {
 	pos := 0
-	for pos < len(rest) {
-		for pos < len(rest) && rest[pos] == '/' {
+	for pos < len(s) {
+		for pos < len(s) && (s[pos] == '/' || s[pos] == '\\') {
 			pos += 1
 		}
-		if pos >= len(rest) {
+		if pos >= len(s) {
 			break
 		}
 		start := pos
-		for pos < len(rest) && rest[pos] != '/' {
+		for pos < len(s) && s[pos] != '/' && s[pos] != '\\' {
 			pos += 1
 		}
-		seg := rest[start:pos]
-		if seg == "." {
-			continue
-		}
-		if seg == ".." {
-			if len(segs) > 0 {
-				pop(&segs)
-			}
-			continue
-		}
-		if _, a_err := append(&segs, seg); a_err != .None {
-			return "", false
+		if _, err := append(out, s[start:pos]); err != .None {
+			return false
 		}
 	}
+	return true
+}
 
+@(private = "file", require_results)
+_join_canon_path :: proc(drive: string, has_leading_slash: bool, segs: []string, alloc: mem.Allocator) -> (string, bool) {
 	b: strings.Builder
 	strings.builder_init(&b, alloc)
-	if len(prefix) > 0 {
-		strings.write_string(&b, prefix)
+	if len(drive) > 0 {
+		strings.write_string(&b, drive)
 	}
 	if has_leading_slash {
 		strings.write_byte(&b, '/')
@@ -1015,6 +1066,129 @@ _clean_abs_path :: proc(raw: string, alloc: mem.Allocator) -> (string, bool) {
 		strings.write_string(&b, seg)
 	}
 	return strings.to_string(b), true
+}
+
+// Resolves all symlinks along an absolute path (including dangling symlinks and nonexistent leaves
+// beneath symlinked ancestors) using pure `core:os` APIs. Protects against symlink loops.
+@(private = "file", require_results)
+_canonicalize_abs_path :: proc(raw_abs: string, alloc: mem.Allocator) -> (string, bool) {
+	if len(raw_abs) == 0 {
+		return "", true
+	}
+
+	drive := ""
+	rest := raw_abs
+	if len(raw_abs) >= 2 && raw_abs[1] == ':' {
+		drive = raw_abs[:2]
+		rest = raw_abs[2:]
+	}
+	has_leading_slash := len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\')
+
+	resolved_segs, rs_err := make([dynamic]string, 0, 16, alloc)
+	if rs_err != .None {
+		return "", false
+	}
+	defer delete(resolved_segs)
+
+	pending, p_err := make([dynamic]string, 0, 16, alloc)
+	if p_err != .None {
+		return "", false
+	}
+	defer delete(pending)
+
+	// Keep allocated symlink target strings alive until canonicalization completes.
+	owned_bufs, ob_err := make([dynamic]string, 0, 4, alloc)
+	if ob_err != .None {
+		return "", false
+	}
+	defer {
+		for s in owned_bufs {
+			delete(s, alloc)
+		}
+		delete(owned_bufs)
+	}
+
+	if !_split_path_segments(rest, &pending) {
+		return "", false
+	}
+
+	hops := 0
+	for len(pending) > 0 {
+		seg := pending[0]
+		ordered_remove(&pending, 0)
+
+		if len(seg) == 0 || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(resolved_segs) > 0 {
+				pop(&resolved_segs)
+			}
+			continue
+		}
+
+		if _, a_err := append(&resolved_segs, seg); a_err != .None {
+			return "", false
+		}
+		cand, j_ok := _join_canon_path(drive, has_leading_slash, resolved_segs[:], alloc)
+		if !j_ok {
+			return "", false
+		}
+
+		fi, st_err := os.stat_do_not_follow_links(cand, alloc)
+		if st_err == nil {
+			is_sym := fi.type == .Symlink
+			os.file_info_delete(fi, alloc)
+			if is_sym {
+				hops += 1
+				if hops > _MAX_SYMLINK_HOPS {
+					delete(cand, alloc)
+					return "", false
+				}
+				link_target, rl_err := os.read_link(cand, alloc)
+				delete(cand, alloc)
+				if rl_err != nil {
+					return "", false
+				}
+				if _, o_err := append(&owned_bufs, link_target); o_err != .None {
+					delete(link_target, alloc)
+					return "", false
+				}
+
+				// Pop symlink segment itself before expanding its target.
+				pop(&resolved_segs)
+
+				link_rest := link_target
+				if os.is_absolute_path(link_target) {
+					clear(&resolved_segs)
+					if len(link_target) >= 2 && link_target[1] == ':' {
+						drive = link_target[:2]
+						link_rest = link_target[2:]
+					}
+					has_leading_slash = len(link_rest) > 0 && (link_rest[0] == '/' || link_rest[0] == '\\')
+				}
+
+				// Prepend symlink target segments ahead of remaining `pending` segments.
+				link_segs, ls_err := make([dynamic]string, 0, 8, alloc)
+				if ls_err != .None {
+					return "", false
+				}
+				defer delete(link_segs)
+				if !_split_path_segments(link_rest, &link_segs) {
+					return "", false
+				}
+				for idx := len(link_segs) - 1; idx >= 0; idx -= 1 {
+					if !inject_at(&pending, 0, link_segs[idx]) {
+						return "", false
+					}
+				}
+				continue
+			}
+		}
+		delete(cand, alloc)
+	}
+
+	return _join_canon_path(drive, has_leading_slash, resolved_segs[:], alloc)
 }
 
 @(private = "file", require_results)
@@ -1032,20 +1206,20 @@ _starts_with_dot_rel :: proc "contextless" (p: string) -> bool {
 }
 
 @(private = "file", require_results)
-_rel_from_clean_root :: proc(clean_cand: string, clean_root: string, alloc: mem.Allocator) -> (rel: string, inside: bool, ok: bool) {
-	if clean_cand == clean_root {
+_rel_from_canon_root :: proc(canon_cand: string, canon_root: string, alloc: mem.Allocator) -> (rel: string, inside: bool, ok: bool) {
+	if canon_cand == canon_root {
 		return "", true, true
 	}
-	if len(clean_cand) > len(clean_root) && strings.has_prefix(clean_cand, clean_root) {
-		if clean_root == "/" {
-			cloned, cerr := strings.clone(clean_cand[1:], alloc)
+	if len(canon_cand) > len(canon_root) && strings.has_prefix(canon_cand, canon_root) {
+		if canon_root == "/" {
+			cloned, cerr := strings.clone(canon_cand[1:], alloc)
 			if cerr != .None {
 				return "", false, false
 			}
 			return cloned, true, true
 		}
-		if clean_cand[len(clean_root)] == '/' {
-			cloned, cerr := strings.clone(clean_cand[len(clean_root) + 1:], alloc)
+		if canon_cand[len(canon_root)] == '/' {
+			cloned, cerr := strings.clone(canon_cand[len(canon_root) + 1:], alloc)
 			if cerr != .None {
 				return "", false, false
 			}
@@ -1053,6 +1227,15 @@ _rel_from_clean_root :: proc(clean_cand: string, clean_root: string, alloc: mem.
 		}
 	}
 	return "", false, true
+}
+
+@(private = "file", require_results)
+_path_exists_or_symlink :: proc(p: string, alloc: mem.Allocator) -> bool {
+	if fi, err := os.stat_do_not_follow_links(p, alloc); err == nil {
+		os.file_info_delete(fi, alloc)
+		return true
+	}
+	return os.exists(p)
 }
 
 @(private = "file", require_results)
@@ -1075,30 +1258,30 @@ _normalize_path_within_root :: proc(
 		return "", false, false
 	}
 	defer delete(abs_root_raw, alloc)
-	clean_root, cr_ok := _clean_abs_path(abs_root_raw, alloc)
+	canon_root, cr_ok := _canonicalize_abs_path(abs_root_raw, alloc)
 	if !cr_ok {
 		return "", false, false
 	}
-	defer delete(clean_root, alloc)
+	defer delete(canon_root, alloc)
 
 	abs_cwd_raw, c_err := os.get_absolute_path(cwd, alloc)
 	if c_err != nil {
 		return "", false, false
 	}
 	defer delete(abs_cwd_raw, alloc)
-	clean_cwd, cc_ok := _clean_abs_path(abs_cwd_raw, alloc)
+	canon_cwd, cc_ok := _canonicalize_abs_path(abs_cwd_raw, alloc)
 	if !cc_ok {
 		return "", false, false
 	}
-	defer delete(clean_cwd, alloc)
+	defer delete(canon_cwd, alloc)
 
 	if os.is_absolute_path(raw_path) {
-		clean_cand, ca_ok := _clean_abs_path(raw_path, alloc)
+		canon_cand, ca_ok := _canonicalize_abs_path(raw_path, alloc)
 		if !ca_ok {
 			return "", false, false
 		}
-		defer delete(clean_cand, alloc)
-		out_rel, inside, r_ok := _rel_from_clean_root(clean_cand, clean_root, alloc)
+		defer delete(canon_cand, alloc)
+		out_rel, inside, r_ok := _rel_from_canon_root(canon_cand, canon_root, alloc)
 		if !r_ok {
 			return "", false, false
 		}
@@ -1108,20 +1291,22 @@ _normalize_path_within_root :: proc(
 		return out_rel, false, true
 	}
 
-	// Try resolving relative to `cwd` first.
-	cwd_joined, cj_err := os.join_path({clean_cwd, raw_path}, alloc)
+	// Try resolving relative to canonical `cwd` first (handles symlinked `cwd` AND symlinks inside `cwd`).
+	cwd_joined, cj_err := os.join_path({canon_cwd, raw_path}, alloc)
 	if cj_err != .None {
 		return "", false, false
 	}
 	defer delete(cwd_joined, alloc)
-	clean_cwd_cand, ccc_ok := _clean_abs_path(cwd_joined, alloc)
+
+	cwd_exists := _path_exists_or_symlink(cwd_joined, alloc)
+	canon_cwd_cand, ccc_ok := _canonicalize_abs_path(cwd_joined, alloc)
 	if !ccc_ok {
 		return "", false, false
 	}
-	defer delete(clean_cwd_cand, alloc)
+	defer delete(canon_cwd_cand, alloc)
 
-	if os.exists(clean_cwd_cand) {
-		out_rel, inside, r_ok := _rel_from_clean_root(clean_cwd_cand, clean_root, alloc)
+	if cwd_exists {
+		out_rel, inside, r_ok := _rel_from_canon_root(canon_cwd_cand, canon_root, alloc)
 		if !r_ok {
 			return "", false, false
 		}
@@ -1132,30 +1317,31 @@ _normalize_path_within_root :: proc(
 	}
 
 	// If `cwd` is nested inside `project_root` and the user passed a project-root-relative path
-	// (not starting with `.` or `..`), allow matching against `project_root` if it exists there!
-	if clean_cwd != clean_root && !_starts_with_dot_rel(raw_path) {
-		root_joined, rj_err := os.join_path({clean_root, raw_path}, alloc)
+	// (not starting with `.` or `..`), allow matching against `canon_root` if it exists there!
+	if canon_cwd != canon_root && !_starts_with_dot_rel(raw_path) {
+		root_joined, rj_err := os.join_path({canon_root, raw_path}, alloc)
 		if rj_err == .None {
 			defer delete(root_joined, alloc)
-			clean_root_cand, crc_ok := _clean_abs_path(root_joined, alloc)
-			if crc_ok {
-				defer delete(clean_root_cand, alloc)
-				if os.exists(clean_root_cand) {
-					out_rel, inside, r_ok := _rel_from_clean_root(clean_root_cand, clean_root, alloc)
-					if !r_ok {
-						return "", false, false
-					}
-					if !inside {
-						return "", true, true
-					}
-					return out_rel, false, true
+			if _path_exists_or_symlink(root_joined, alloc) {
+				canon_root_cand, crc_ok := _canonicalize_abs_path(root_joined, alloc)
+				if !crc_ok {
+					return "", false, false
 				}
+				defer delete(canon_root_cand, alloc)
+				out_rel, inside, r_ok := _rel_from_canon_root(canon_root_cand, canon_root, alloc)
+				if !r_ok {
+					return "", false, false
+				}
+				if !inside {
+					return "", true, true
+				}
+				return out_rel, false, true
 			}
 		}
 	}
 
-	// Fall back to `cwd`-relative lexical resolution (catches `../../outside` even if nonexistent!).
-	out_rel, inside, r_ok := _rel_from_clean_root(clean_cwd_cand, clean_root, alloc)
+	// Fall back to canonicalized `cwd`-relative resolution (catches `../../outside` & dangling symlinks!).
+	out_rel, inside, r_ok := _rel_from_canon_root(canon_cwd_cand, canon_root, alloc)
 	if !r_ok {
 		return "", false, false
 	}
@@ -1212,6 +1398,22 @@ _split_target_file_loc :: proc "contextless" (raw: string) -> (file_part: string
 	return raw[:last_colon], raw[last_colon:], true
 }
 
+// Returns true iff `file_part` before `#` looks like a JS private field receiver (e.g. `Counter.` in `Counter.#secret`)
+// rather than a relative/absolute path (`"."`, `".."`, `"./"`, `"a/."`).
+@(private = "file", require_results)
+_is_js_private_field_prefix :: proc "contextless" (file_part: string) -> bool {
+	n := len(file_part)
+	if n < 2 || file_part[n - 1] != '.' {
+		return false
+	}
+	// `".."`, `"a/."`, `"a/.."`, `"a\\."` are paths, not JS class qualifiers.
+	prev := file_part[n - 2]
+	if prev == '.' || prev == '/' || prev == '\\' {
+		return false
+	}
+	return true
+}
+
 @(private = "file", require_results)
 _normalize_target_within_root :: proc(
 	raw_target: string,
@@ -1222,47 +1424,51 @@ _normalize_target_within_root :: proc(
 ) -> (
 	norm: string,
 	owned: bool,
-	escaped: bool,
+	status: _Target_Norm_Status,
 	ok: bool,
 ) {
-	// Form 1: `file#qualname`
+	// Form 1: `file#qualname` (guard against JS private fields like `Counter.#secret`!).
 	if hash_idx := strings.index_byte(raw_target, '#'); hash_idx > 0 && hash_idx + 1 < len(raw_target) {
 		file_part := raw_target[:hash_idx]
-		qual_part := raw_target[hash_idx:]
-		rel, esc, r_ok := _normalize_path_within_root(file_part, cwd, project_root, alloc)
-		if !r_ok {
-			return "", false, false, false
+		if !_is_js_private_field_prefix(file_part) {
+			qual_part := raw_target[hash_idx:]
+			rel, esc, r_ok := _normalize_path_within_root(file_part, cwd, project_root, alloc)
+			if !r_ok {
+				return "", false, .Ok, false
+			}
+			if esc {
+				return "", false, .Escaped, true
+			}
+			if len(rel) == 0 {
+				return "", false, .Invalid_Root_File, true
+			}
+			defer delete(rel, alloc)
+			joined, j_err := strings.concatenate({rel, qual_part}, alloc)
+			if j_err != .None {
+				return "", false, .Ok, false
+			}
+			return joined, true, .Ok, true
 		}
-		if esc {
-			return "", false, true, true
-		}
-		defer if len(rel) > 0 {
-			delete(rel, alloc)
-		}
-		joined, j_err := strings.concatenate({rel, qual_part}, alloc)
-		if j_err != .None {
-			return "", false, false, false
-		}
-		return joined, true, false, true
 	}
 
 	// Form 2: `file:line` or `file:line:col`
 	if file_part, loc_suffix, is_loc := _split_target_file_loc(raw_target); is_loc {
 		rel, esc, r_ok := _normalize_path_within_root(file_part, cwd, project_root, alloc)
 		if !r_ok {
-			return "", false, false, false
+			return "", false, .Ok, false
 		}
 		if esc {
-			return "", false, true, true
+			return "", false, .Escaped, true
 		}
-		defer if len(rel) > 0 {
-			delete(rel, alloc)
+		if len(rel) == 0 {
+			return "", false, .Invalid_Root_File, true
 		}
+		defer delete(rel, alloc)
 		joined, j_err := strings.concatenate({rel, loc_suffix}, alloc)
 		if j_err != .None {
-			return "", false, false, false
+			return "", false, .Ok, false
 		}
-		return joined, true, false, true
+		return joined, true, .Ok, true
 	}
 
 	// Form 3: Bare file path (for `impact`) or bare symbol name.
@@ -1273,861 +1479,30 @@ _normalize_target_within_root :: proc(
 		if looks_like_path {
 			rel, esc, r_ok := _normalize_path_within_root(raw_target, cwd, project_root, alloc)
 			if !r_ok {
-				return "", false, false, false
+				return "", false, .Ok, false
 			}
 			if esc {
-				return "", false, true, true
+				return "", false, .Escaped, true
 			}
-			return rel, len(rel) > 0, false, true
+			return rel, len(rel) > 0, .Ok, true
 		}
-		// Check if a bare filename exists in `cwd` (e.g. `mimir map impact math.ts` from `cwd=src`).
+		// Check if a bare filename (or symlink!) exists in `cwd` (e.g. `mimir map impact math.ts` from `cwd=src`).
 		cwd_file, cf_err := os.join_path({cwd, raw_target}, alloc)
 		if cf_err == .None {
-			exists_here := os.is_file(cwd_file)
+			exists_here := _path_exists_or_symlink(cwd_file, alloc)
 			delete(cwd_file, alloc)
 			if exists_here {
 				rel, esc, r_ok := _normalize_path_within_root(raw_target, cwd, project_root, alloc)
 				if !r_ok {
-					return "", false, false, false
+					return "", false, .Ok, false
 				}
 				if esc {
-					return "", false, true, true
+					return "", false, .Escaped, true
 				}
-				return rel, len(rel) > 0, false, true
+				return rel, len(rel) > 0, .Ok, true
 			}
 		}
 	}
 
-	return raw_target, false, false, true
-}
-
-// =============================================================================
-// CLI-Level Output Post-Filters (`--depth`, `--lang`, `refs --kind`/`--in`)
-// =============================================================================
-
-@(private = "file", require_results)
-_rel_path_depth :: proc "contextless" (dir_path: string) -> int {
-	if len(dir_path) == 0 || dir_path == "." {
-		return 0
-	}
-	d := 1
-	for i in 0 ..< len(dir_path) {
-		if dir_path[i] == '/' {
-			d += 1
-		}
-	}
-	return d
-}
-
-@(private = "file", require_results)
-_qualname_depth :: proc "contextless" (qn: string) -> int {
-	if len(qn) == 0 {
-		return 0
-	}
-	d := 1
-	for i in 0 ..< len(qn) {
-		if qn[i] == '.' {
-			d += 1
-		}
-	}
-	return d
-}
-
-@(private = "file", require_results)
-_path_matches_prefix :: proc "contextless" (rel_path: string, prefix: string) -> bool {
-	if len(prefix) == 0 {
-		return true
-	}
-	if rel_path == prefix {
-		return true
-	}
-	return len(rel_path) > len(prefix) && rel_path[:len(prefix)] == prefix && rel_path[len(prefix)] == '/'
-}
-
-// Extract a simple JSON string field value `"<key>":"<val>"` from a minified JSONL line.
-@(private = "file", require_results)
-_extract_json_str_field :: proc "contextless" (line: string, field_prefix: string) -> (string, bool) {
-	idx := strings.index(line, field_prefix)
-	if idx < 0 {
-		return "", false
-	}
-	start := idx + len(field_prefix)
-	i := start
-	for i < len(line) {
-		if line[i] == '\\' && i + 1 < len(line) {
-			i += 2
-			continue
-		}
-		if line[i] == '"' {
-			return line[start:i], true
-		}
-		i += 1
-	}
-	return "", false
-}
-
-@(private = "file")
-_filter_overview_output :: proc(
-	dst: ^strings.Builder,
-	raw: string,
-	has_depth: bool,
-	max_depth: int,
-	lang_filter: string,
-	json_mode: bool,
-) {
-	if json_mode {
-		pos := 0
-		for pos < len(raw) {
-			end := pos
-			for end < len(raw) && raw[end] != '\n' {
-				end += 1
-			}
-			line := raw[pos:end]
-			pos = end + 1
-			if len(line) == 0 {
-				continue
-			}
-			keep := true
-			if has_depth && strings.has_prefix(line, `{"type":"dir",`) {
-				if p, ok := _extract_json_str_field(line, `"path":"`); ok {
-					keep = _rel_path_depth(p) <= max_depth
-				}
-			} else if len(lang_filter) > 0 && strings.has_prefix(line, `{"type":"entry",`) {
-				if l, ok := _extract_json_str_field(line, `"language":"`); ok {
-					keep = l == lang_filter
-				}
-			}
-			if keep {
-				strings.write_string(dst, line)
-				strings.write_byte(dst, '\n')
-			}
-		}
-		return
-	}
-
-	section := ""
-	pending_header := ""
-	pos := 0
-	for pos < len(raw) {
-		end := pos
-		for end < len(raw) && raw[end] != '\n' {
-			end += 1
-		}
-		line := raw[pos:end]
-		pos = end + 1
-
-		if line == "dirs:" || line == "entries:" || line == "hubs:" || line == "exports:" {
-			section = line
-			pending_header = line
-			continue
-		}
-		if !strings.has_prefix(line, "  ") {
-			section = ""
-			pending_header = ""
-			strings.write_string(dst, line)
-			strings.write_byte(dst, '\n')
-			continue
-		}
-
-		keep := true
-		body := line[2:]
-		if section == "dirs:" && has_depth {
-			sp_idx := strings.index_byte(body, ' ')
-			dir_p := body[:sp_idx] if sp_idx > 0 else body
-			keep = _rel_path_depth(dir_p) <= max_depth
-		} else if section == "entries:" && len(lang_filter) > 0 {
-			lp := strings.index(body, " (")
-			if lp >= 0 {
-				rest := body[lp + 2:]
-				rp := strings.index_byte(rest, ')')
-				if rp >= 0 {
-					keep = rest[:rp] == lang_filter
-				}
-			}
-		}
-
-		if keep {
-			if len(pending_header) > 0 {
-				strings.write_string(dst, pending_header)
-				strings.write_byte(dst, '\n')
-				pending_header = ""
-			}
-			strings.write_string(dst, line)
-			strings.write_byte(dst, '\n')
-		}
-	}
-}
-
-@(private = "file")
-_filter_outline_depth :: proc(
-	dst: ^strings.Builder,
-	raw: string,
-	max_depth: int,
-	json_mode: bool,
-) {
-	if json_mode {
-		pos := 0
-		for pos < len(raw) {
-			end := pos
-			for end < len(raw) && raw[end] != '\n' {
-				end += 1
-			}
-			line := raw[pos:end]
-			pos = end + 1
-			if len(line) == 0 {
-				continue
-			}
-			keep := true
-			if qn, ok := _extract_json_str_field(line, `"qualname":"`); ok {
-				keep = _qualname_depth(qn) <= max_depth
-			}
-			if keep {
-				strings.write_string(dst, line)
-				strings.write_byte(dst, '\n')
-			}
-		}
-		return
-	}
-
-	pending_file := ""
-	pos := 0
-	for pos < len(raw) {
-		end := pos
-		for end < len(raw) && raw[end] != '\n' {
-			end += 1
-		}
-		line := raw[pos:end]
-		pos = end + 1
-		if !strings.has_prefix(line, "  ") {
-			pending_file = line
-			continue
-		}
-		// Compact format: `  L1-L5 [exported fn] Qual.Name :: sig`
-		keep := true
-		rb := strings.index(line, "] ")
-		if rb >= 0 {
-			rest := line[rb + 2:]
-			sp := strings.index_byte(rest, ' ')
-			qn := rest[:sp] if sp > 0 else rest
-			keep = _qualname_depth(qn) <= max_depth
-		}
-		if keep {
-			if len(pending_file) > 0 {
-				strings.write_string(dst, pending_file)
-				strings.write_byte(dst, '\n')
-				pending_file = ""
-			}
-			strings.write_string(dst, line)
-			strings.write_byte(dst, '\n')
-		}
-	}
-}
-
-@(private = "file")
-_filter_refs_output :: proc(
-	dst: ^strings.Builder,
-	raw: string,
-	kind_filter: string,
-	in_prefix: string,
-	json_mode: bool,
-) {
-	if json_mode {
-		pos := 0
-		for pos < len(raw) {
-			end := pos
-			for end < len(raw) && raw[end] != '\n' {
-				end += 1
-			}
-			line := raw[pos:end]
-			pos = end + 1
-			if len(line) == 0 {
-				continue
-			}
-			if !strings.has_prefix(line, `{"type":"ref",`) {
-				strings.write_string(dst, line)
-				strings.write_byte(dst, '\n')
-				continue
-			}
-			keep := true
-			if len(in_prefix) > 0 {
-				if p, ok := _extract_json_str_field(line, `"path":"`); ok {
-					keep = _path_matches_prefix(p, in_prefix)
-				}
-			}
-			if keep && len(kind_filter) > 0 {
-				if k, ok := _extract_json_str_field(line, `"kind":"`); ok {
-					keep = k == kind_filter
-				}
-			}
-			if keep {
-				strings.write_string(dst, line)
-				strings.write_byte(dst, '\n')
-			}
-		}
-		return
-	}
-
-	pending_section := ""
-	pos := 0
-	for pos < len(raw) {
-		end := pos
-		for end < len(raw) && raw[end] != '\n' {
-			end += 1
-		}
-		line := raw[pos:end]
-		pos = end + 1
-
-		if line == "exact:" || line == "heuristic:" {
-			pending_section = line
-			continue
-		}
-		if !strings.has_prefix(line, "  ") {
-			pending_section = ""
-			strings.write_string(dst, line)
-			strings.write_byte(dst, '\n')
-			continue
-		}
-
-		// Compact format: `  <rel_path>:<line>:<col> [<kind>] in <src_q>`
-		body := line[2:]
-		keep := true
-		if len(in_prefix) > 0 {
-			if c_idx := strings.index_byte(body, ':'); c_idx > 0 {
-				keep = _path_matches_prefix(body[:c_idx], in_prefix)
-			}
-		}
-		if keep && len(kind_filter) > 0 {
-			lb := strings.index(body, " [")
-			if lb >= 0 {
-				rest := body[lb + 2:]
-				rb := strings.index_byte(rest, ']')
-				if rb >= 0 {
-					keep = rest[:rb] == kind_filter
-				}
-			}
-		}
-		if keep {
-			if len(pending_section) > 0 {
-				strings.write_string(dst, pending_section)
-				strings.write_byte(dst, '\n')
-				pending_section = ""
-			}
-			strings.write_string(dst, line)
-			strings.write_byte(dst, '\n')
-		}
-	}
-}
-
-// =============================================================================
-// Runtime-Only Impact Query (`mimir map impact <file|symbol> --runtime-only`)
-// =============================================================================
-
-@(private = "file")
-_RT_Resolved_Sym :: struct {
-	id:                  i64,
-	canonical_symbol_id: i64,
-	file_id:             i64,
-	rel_path:            string,
-	qualname:            string,
-	kind:                string,
-	start_line:          i64,
-}
-
-@(private = "file", require_results)
-_run_impact_runtime_only :: proc(
-	w: io.Writer,
-	opts: mimir_map.Map_Options,
-	iopts: mimir_map.Impact_Options,
-	no_sync: bool,
-	alloc: mem.Allocator,
-) -> mimir_map.Map_Error {
-	caveats: mimir_map.Caveats
-	if !no_sync {
-		sres, serr := mimir_map.sync_workspace(opts, alloc)
-		if serr != .None {
-			return serr
-		}
-		caveats = sres.caveats
-	} else {
-		st, serr := mimir_map.status_workspace(opts, alloc)
-		if serr != .None {
-			return serr
-		}
-		caveats = st.caveats
-	}
-
-	cache_dir := config.DEFAULT_MAP_CACHE_DIR
-	if len(opts.cache_dir) > 0 {
-		cache_dir = opts.cache_dir
-	} else if opts.cfg != nil && len(opts.cfg.map_cfg.cache_dir) > 0 {
-		cache_dir = opts.cfg.map_cfg.cache_dir
-	}
-
-	db_path, dp_err := os.join_path({opts.project_root, cache_dir, mimir_map.MAP_DB_FILENAME}, alloc)
-	if dp_err != .None {
-		return .OOM
-	}
-	defer delete(db_path, alloc)
-
-	db, rc := sqlite.open(db_path, sqlite.Open_Flags{.Read_Only, .No_Follow, .Ex_Res_Code}, alloc)
-	if rc != .OK {
-		return .DB_Error
-	}
-	defer _ = sqlite.close(&db)
-	_ = sqlite.busy_timeout(&db, 5000)
-
-	max_depth := clamp(iopts.depth if iopts.depth > 0 else 10, 1, 32)
-	limit := iopts.limit if iopts.limit > 0 else mimir_map.DEFAULT_IMPACT_LIMIT
-
-	work: arena.Arena
-	if aerr := arena.init(&work, {mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte}); aerr != nil {
-		return .OOM
-	}
-	defer arena.destroy(&work)
-	walloc := arena.allocator(&work)
-
-	seed_file_id := i64(0)
-	seed_label := ""
-	seed_kind := "file"
-
-	if len(iopts.target) > 0 {
-		fstmt, _, frc := sqlite.prepare(&db, "SELECT id, rel_path FROM files WHERE rel_path = ?;")
-		if frc == .OK {
-			_ = sqlite.bind_text(&fstmt, 1, iopts.target)
-			if sqlite.step(&fstmt) == .ROW {
-				seed_file_id = sqlite.column_int64(&fstmt, 0)
-				seed_label, _ = arena.alloc_string(&work, sqlite.column_text(&fstmt, 1))
-			}
-			_ = sqlite.finalize(&fstmt)
-		}
-	}
-
-	if seed_file_id == 0 {
-		sym, cands, sym_err := _rt_resolve_symbol(&db, &work, iopts.target)
-		if sym_err == .Ambiguous_Target {
-			if iopts.format == .Json {
-				for c in cands {
-					_, _ = io.write_string(w, `{"type":"disambiguate","target":`)
-					_ = io.write_byte(w, '"')
-					_, _ = io.write_string(w, c.rel_path)
-					_ = io.write_byte(w, '#')
-					_, _ = io.write_string(w, c.qualname)
-					_, _ = io.write_string(w, `","kind":`)
-					_ = _write_json_string(w, c.kind)
-					_ = fmt.wprintf(w, `,"line":%d}` + "\n", c.start_line)
-				}
-			} else {
-				_, _ = io.write_string(w, "ambiguous target; specify one of:\n")
-				for c in cands {
-					_ = fmt.wprintf(w, "  %s#%s (%s L%d)\n", c.rel_path, c.qualname, c.kind, c.start_line)
-				}
-			}
-			return .Ambiguous_Target
-		}
-		if sym_err != .None {
-			return sym_err
-		}
-		seed_file_id = sym.file_id
-		seed_kind = "symbol"
-		seed_label, _ = arena.alloc_concat(&work, sym.rel_path, "#", sym.qualname)
-	}
-
-	File_Meta :: struct {
-		id:       i64,
-		rel_path: string,
-		is_entry: bool,
-		is_test:  bool,
-	}
-	meta_by_id := make(map[i64]File_Meta, 64, walloc)
-	{
-		stmt, _, prc := sqlite.prepare(&db, "SELECT id, rel_path, is_entry, is_test FROM files;")
-		if prc != .OK {
-			return .DB_Error
-		}
-		defer _ = sqlite.finalize(&stmt)
-		for sqlite.step(&stmt) == .ROW {
-			fid := sqlite.column_int64(&stmt, 0)
-			rp, _ := arena.alloc_string(&work, sqlite.column_text(&stmt, 1))
-			meta_by_id[fid] = File_Meta{
-				id       = fid,
-				rel_path = rp,
-				is_entry = sqlite.column_int64(&stmt, 2) != 0,
-				is_test  = sqlite.column_int64(&stmt, 3) != 0,
-			}
-		}
-	}
-
-	// Runtime-only reverse adjacency: exclude `is_type_only = 1` and `kind = 'import_type'`!
-	rev_adj := make(map[i64][dynamic]i64, 64, walloc)
-	{
-		stmt, _, prc := sqlite.prepare(
-			&db,
-			"SELECT DISTINCT src_file_id, dst_file_id FROM edges WHERE dst_file_id IS NOT NULL AND is_type_only = 0 AND kind != 'import_type';",
-		)
-		if prc != .OK {
-			return .DB_Error
-		}
-		defer _ = sqlite.finalize(&stmt)
-		for sqlite.step(&stmt) == .ROW {
-			sfid := sqlite.column_int64(&stmt, 0)
-			dfid := sqlite.column_int64(&stmt, 1)
-			_, list_ptr, ins, _ := map_entry(&rev_adj, dfid)
-			if list_ptr != nil {
-				if ins {
-					list_ptr^ = make([dynamic]i64, 0, 4, walloc)
-				}
-				_, _ = append(list_ptr, sfid)
-			}
-		}
-	}
-
-	Impact_Item :: struct {
-		rel_path: string,
-		depth:    int,
-		is_entry: bool,
-		is_test:  bool,
-	}
-
-	visited := make(map[i64]struct{}, 64, walloc)
-	visited[seed_file_id] = {}
-	Queue_Item :: struct {
-		fid:   i64,
-		depth: int,
-	}
-	queue := make([dynamic]Queue_Item, 0, 64, walloc)
-	_, _ = append(&queue, Queue_Item{fid = seed_file_id, depth = 0})
-
-	direct := make([dynamic]Impact_Item, 0, 16, walloc)
-	transitive := make([dynamic]Impact_Item, 0, 32, walloc)
-	entries := make([dynamic]string, 0, 16, walloc)
-	tests := make([dynamic]string, 0, 16, walloc)
-
-	if sm, has_sm := meta_by_id[seed_file_id]; has_sm {
-		if sm.is_test {
-			_, _ = append(&tests, sm.rel_path)
-		} else if sm.is_entry {
-			_, _ = append(&entries, sm.rel_path)
-		}
-	}
-
-	head := 0
-	for head < len(queue) {
-		cur := queue[head]
-		head += 1
-		if cur.depth >= max_depth {
-			continue
-		}
-		if srcs, ok := rev_adj[cur.fid]; ok {
-			for sfid in srcs {
-				if sfid in visited {
-					continue
-				}
-				visited[sfid] = {}
-				d := cur.depth + 1
-				_, _ = append(&queue, Queue_Item{fid = sfid, depth = d})
-				if fm, has_fm := meta_by_id[sfid]; has_fm {
-					item := Impact_Item{
-						rel_path = fm.rel_path,
-						depth    = d,
-						is_entry = fm.is_entry,
-						is_test  = fm.is_test,
-					}
-					if d == 1 {
-						_, _ = append(&direct, item)
-					} else {
-						_, _ = append(&transitive, item)
-					}
-					if fm.is_test {
-						_, _ = append(&tests, fm.rel_path)
-					} else if fm.is_entry {
-						_, _ = append(&entries, fm.rel_path)
-					}
-				}
-			}
-		}
-	}
-
-	slice.sort_by(direct[:], proc(a, b: Impact_Item) -> bool { return a.rel_path < b.rel_path })
-	slice.sort_by(transitive[:], proc(a, b: Impact_Item) -> bool {
-		if a.depth != b.depth {
-			return a.depth < b.depth
-		}
-		return a.rel_path < b.rel_path
-	})
-	slice.sort(entries[:])
-	slice.sort(tests[:])
-
-	if iopts.format == .Json {
-		_, _ = io.write_string(w, `{"type":"impact_target","kind":`)
-		_ = _write_json_string(w, seed_kind)
-		_, _ = io.write_string(w, `,"target":`)
-		_ = _write_json_string(w, seed_label)
-		_ = fmt.wprintf(w, `,"direct_count":%d,"transitive_count":%d,"affected_entries":%d,"affected_tests":%d}` + "\n",
-			len(direct), len(transitive), len(entries), len(tests))
-		shown := 0
-		for &it in direct {
-			if shown >= limit {
-				break
-			}
-			_, _ = io.write_string(w, `{"type":"direct","path":`)
-			_ = _write_json_string(w, it.rel_path)
-			_ = fmt.wprintf(w, `,"depth":%d,"is_entry":%s,"is_test":%s}` + "\n",
-				it.depth, "true" if it.is_entry else "false", "true" if it.is_test else "false")
-			shown += 1
-		}
-		for &it in transitive {
-			if shown >= limit {
-				break
-			}
-			_, _ = io.write_string(w, `{"type":"transitive","path":`)
-			_ = _write_json_string(w, it.rel_path)
-			_ = fmt.wprintf(w, `,"depth":%d,"is_entry":%s,"is_test":%s}` + "\n",
-				it.depth, "true" if it.is_entry else "false", "true" if it.is_test else "false")
-			shown += 1
-		}
-		for ep in entries {
-			_, _ = io.write_string(w, `{"type":"affected_entry","path":`)
-			_ = _write_json_string(w, ep)
-			_, _ = io.write_string(w, "}\n")
-		}
-		for tp in tests {
-			_, _ = io.write_string(w, `{"type":"affected_test","path":`)
-			_ = _write_json_string(w, tp)
-			_, _ = io.write_string(w, "}\n")
-		}
-		_ = fmt.wprintf(
-			w,
-			`{{"type":"caveats","parse_errors":%d,"unresolved_edges":%d,"dynamic_imports":%d,"ambiguous_reexports":%d,"skipped_large":%d,"skipped_binary":%d,"readonly_immutable":%s}}` + "\n",
-			caveats.parse_errors, caveats.unresolved_edges, caveats.dynamic_imports,
-			caveats.ambiguous_reexports, caveats.skipped_large, caveats.skipped_binary,
-			"true" if caveats.readonly_immutable else "false",
-		)
-	} else {
-		_ = fmt.wprintf(w, "impact (%s): %s (direct=%d transitive=%d entries=%d tests=%d)\n",
-			seed_kind, seed_label, len(direct), len(transitive), len(entries), len(tests))
-		if len(direct) > 0 {
-			_, _ = io.write_string(w, "direct:\n")
-			for it, i in direct {
-				if i >= limit {
-					break
-				}
-				_ = fmt.wprintf(w, "  %s\n", it.rel_path)
-			}
-		}
-		if len(transitive) > 0 {
-			_, _ = io.write_string(w, "transitive:\n")
-			for it, i in transitive {
-				if i >= limit {
-					break
-				}
-				_ = fmt.wprintf(w, "  [d=%d] %s\n", it.depth, it.rel_path)
-			}
-		}
-		if len(entries) > 0 {
-			_, _ = io.write_string(w, "affected_entries:\n")
-			for ep in entries {
-				_ = fmt.wprintf(w, "  %s\n", ep)
-			}
-		}
-		if len(tests) > 0 {
-			_, _ = io.write_string(w, "affected_tests:\n")
-			for tp in tests {
-				_ = fmt.wprintf(w, "  %s\n", tp)
-			}
-		}
-		if caveats.parse_errors > 0 || caveats.unresolved_edges > 0 || caveats.dynamic_imports > 0 ||
-		   caveats.ambiguous_reexports > 0 || caveats.skipped_large > 0 || caveats.skipped_binary > 0 ||
-		   caveats.readonly_immutable {
-			_, _ = io.write_string(w, "caveats:")
-			if caveats.parse_errors > 0 {
-				_ = fmt.wprintf(w, " parse_errors=%d", caveats.parse_errors)
-			}
-			if caveats.unresolved_edges > 0 {
-				_ = fmt.wprintf(w, " unresolved_edges=%d", caveats.unresolved_edges)
-			}
-			if caveats.dynamic_imports > 0 {
-				_ = fmt.wprintf(w, " dynamic_imports=%d", caveats.dynamic_imports)
-			}
-			if caveats.ambiguous_reexports > 0 {
-				_ = fmt.wprintf(w, " ambiguous_reexports=%d", caveats.ambiguous_reexports)
-			}
-			if caveats.skipped_large > 0 {
-				_ = fmt.wprintf(w, " skipped_large=%d", caveats.skipped_large)
-			}
-			if caveats.skipped_binary > 0 {
-				_ = fmt.wprintf(w, " skipped_binary=%d", caveats.skipped_binary)
-			}
-			if caveats.readonly_immutable {
-				_, _ = io.write_string(w, " readonly_immutable=true")
-			}
-			_ = io.write_byte(w, '\n')
-		}
-	}
-
-	return .None
-}
-
-@(private = "file", require_results)
-_rt_resolve_symbol :: proc(
-	db: ^sqlite.DB,
-	work: ^arena.Arena,
-	raw_target: string,
-) -> (
-	sym: _RT_Resolved_Sym,
-	candidates: []_RT_Resolved_Sym,
-	err: mimir_map.Map_Error,
-) {
-	if len(raw_target) == 0 {
-		return {}, nil, .Not_Found
-	}
-	walloc := arena.allocator(work)
-
-	if hash_idx := strings.index_byte(raw_target, '#'); hash_idx > 0 && hash_idx + 1 < len(raw_target) {
-		f_norm := raw_target[:hash_idx]
-		q_raw := raw_target[hash_idx + 1:]
-		stmt, _, rc := sqlite.prepare(
-			db,
-			`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.qualname, s.kind, s.start_line
-			FROM symbols s JOIN files f ON f.id = s.file_id
-			WHERE f.rel_path = ? AND (s.qualname = ? OR s.name = ?)
-			ORDER BY (s.qualname = ?) DESC, s.start_line ASC;`,
-		)
-		if rc != .OK {
-			return {}, nil, .DB_Error
-		}
-		defer _ = sqlite.finalize(&stmt)
-		_ = sqlite.bind_text(&stmt, 1, f_norm)
-		_ = sqlite.bind_text(&stmt, 2, q_raw)
-		_ = sqlite.bind_text(&stmt, 3, q_raw)
-		_ = sqlite.bind_text(&stmt, 4, q_raw)
-		cands := _rt_read_syms(&stmt, work, walloc)
-		if len(cands) == 0 {
-			return {}, nil, .Not_Found
-		}
-		return _rt_follow_canonical(db, work, cands[0]), nil, .None
-	}
-
-	if file_part, loc_suffix, is_loc := _split_target_file_loc(raw_target); is_loc {
-		// Parse `:line` or `:line:col`
-		line_num := i64(0)
-		col_num := i64(0)
-		body := loc_suffix[1:]
-		if c2 := strings.index_byte(body, ':'); c2 > 0 {
-			line_num, _ = _parse_pos_int_suffix(body[:c2])
-			col_num, _ = _parse_pos_int_suffix(body[c2 + 1:])
-		} else {
-			line_num, _ = _parse_pos_int_suffix(body)
-		}
-		stmt, _, rc := sqlite.prepare(
-			db,
-			`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.qualname, s.kind, s.start_line
-			FROM symbols s JOIN files f ON f.id = s.file_id
-			WHERE f.rel_path = ? AND s.kind != 'module'
-			  AND s.start_line <= ? AND s.end_line >= ?
-			  AND (? = 0 OR s.start_line < ? OR s.start_col <= ?)
-			ORDER BY (s.end_line - s.start_line) ASC, (s.byte_end - s.byte_start) ASC LIMIT 1;`,
-		)
-		if rc != .OK {
-			return {}, nil, .DB_Error
-		}
-		defer _ = sqlite.finalize(&stmt)
-		_ = sqlite.bind_text(&stmt, 1, file_part)
-		_ = sqlite.bind_int64(&stmt, 2, line_num)
-		_ = sqlite.bind_int64(&stmt, 3, line_num)
-		_ = sqlite.bind_int64(&stmt, 4, col_num)
-		_ = sqlite.bind_int64(&stmt, 5, line_num)
-		_ = sqlite.bind_int64(&stmt, 6, col_num)
-		cands := _rt_read_syms(&stmt, work, walloc)
-		if len(cands) == 0 {
-			return {}, nil, .Not_Found
-		}
-		return _rt_follow_canonical(db, work, cands[0]), nil, .None
-	}
-
-	stmt, _, rc := sqlite.prepare(
-		db,
-		`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.qualname, s.kind, s.start_line
-		FROM symbols s JOIN files f ON f.id = s.file_id
-		WHERE s.kind != 'module' AND s.kind != 'reexport' AND (s.qualname = ? OR s.name = ?)
-		ORDER BY (s.qualname = ?) DESC, (s.export_name IS NOT NULL) DESC, f.rel_path ASC, s.start_line ASC LIMIT 16;`,
-	)
-	if rc != .OK {
-		return {}, nil, .DB_Error
-	}
-	defer _ = sqlite.finalize(&stmt)
-	_ = sqlite.bind_text(&stmt, 1, raw_target)
-	_ = sqlite.bind_text(&stmt, 2, raw_target)
-	_ = sqlite.bind_text(&stmt, 3, raw_target)
-
-	cands := _rt_read_syms(&stmt, work, walloc)
-	if len(cands) == 0 {
-		return {}, nil, .Not_Found
-	}
-	if len(cands) == 1 {
-		return cands[0], nil, .None
-	}
-	exact_qual_cnt := 0
-	exact_qual_idx := 0
-	for c, i in cands {
-		if c.qualname == raw_target {
-			exact_qual_cnt += 1
-			exact_qual_idx = i
-		}
-	}
-	if exact_qual_cnt == 1 {
-		return cands[exact_qual_idx], nil, .None
-	}
-	return {}, cands, .Ambiguous_Target
-}
-
-@(private = "file", require_results)
-_rt_read_syms :: proc(stmt: ^sqlite.Stmt, work: ^arena.Arena, alloc: mem.Allocator) -> []_RT_Resolved_Sym {
-	out := make([dynamic]_RT_Resolved_Sym, 0, 8, alloc)
-	for sqlite.step(stmt) == .ROW {
-		rp, _ := arena.alloc_string(work, sqlite.column_text(stmt, 3))
-		qn, _ := arena.alloc_string(work, sqlite.column_text(stmt, 4))
-		k, _ := arena.alloc_string(work, sqlite.column_text(stmt, 5))
-		_, _ = append(&out, _RT_Resolved_Sym{
-			id                  = sqlite.column_int64(stmt, 0),
-			canonical_symbol_id = sqlite.column_int64(stmt, 1),
-			file_id             = sqlite.column_int64(stmt, 2),
-			rel_path            = rp,
-			qualname            = qn,
-			kind                = k,
-			start_line          = sqlite.column_int64(stmt, 6),
-		})
-	}
-	return out[:]
-}
-
-@(private = "file", require_results)
-_rt_follow_canonical :: proc(db: ^sqlite.DB, work: ^arena.Arena, sym: _RT_Resolved_Sym) -> _RT_Resolved_Sym {
-	if sym.canonical_symbol_id <= 0 {
-		return sym
-	}
-	stmt, _, rc := sqlite.prepare(
-		db,
-		`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.qualname, s.kind, s.start_line
-		FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.id = ?;`,
-	)
-	if rc != .OK {
-		return sym
-	}
-	defer _ = sqlite.finalize(&stmt)
-	_ = sqlite.bind_int64(&stmt, 1, sym.canonical_symbol_id)
-	if sqlite.step(&stmt) == .ROW {
-		rp, _ := arena.alloc_string(work, sqlite.column_text(&stmt, 3))
-		qn, _ := arena.alloc_string(work, sqlite.column_text(&stmt, 4))
-		k, _ := arena.alloc_string(work, sqlite.column_text(&stmt, 5))
-		return _RT_Resolved_Sym{
-			id                  = sqlite.column_int64(&stmt, 0),
-			canonical_symbol_id = sqlite.column_int64(&stmt, 1),
-			file_id             = sqlite.column_int64(&stmt, 2),
-			rel_path            = rp,
-			qualname            = qn,
-			kind                = k,
-			start_line          = sqlite.column_int64(&stmt, 6),
-		}
-	}
-	return sym
+	return raw_target, false, .Ok, true
 }

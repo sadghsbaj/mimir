@@ -28,7 +28,7 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
   - **Cold rebuild:** Automatic on missing DB, schema version mismatch, or `[map]`/`[workspace]` config hash change; force anytime with `mimir map rebuild`.
   - **Read-only mounts:** Falls back to `immutable=1` read-only mode when an existing clean index cannot be written (reported via `caveats: readonly_immutable=true`).
   - **`mimir map status`:** Strictly non-mutating — never creates `.mimir/cache/`, lockfile, or SQLite DB.
-  - **`--no-sync`:** Fails with exit `1` if the index is missing or schema-incompatible (never creates or initializes a missing index). Cannot be combined with `rebuild` (exit `2`).
+  - **`--no-sync`:** Strictly non-mutating — never writes DB, lockfile, or `.gitignore`. Queries the existing snapshot as-is without re-syncing stale edits, and exits `1` if the index is missing or schema-incompatible. Cannot be combined with `rebuild` (exit `2`).
 
 ## 3. Subcommands & Flags
 
@@ -46,10 +46,10 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 
 | Command | Flags | Purpose |
 |---|---|---|
-| `mimir map [path]` | `--depth <N>` (`1..64`), `--limit <N>` (`1..10000`, def `20`), `--lang <lang>` | Workspace/subtree overview: counts, dirs, entry points, architectural hubs (`in`/`out` degree), top exported symbols by exact ref count. |
-| `mimir map outline <file\|dir>` | `--exported`, `--locals`, `--kind <kind>`, `--depth <N>` (`1..64`), `--limit <N>` (`1..10000`, def `500`) | File/directory symbol outline with `L<start>-L<end>`, visibility, kind, qualname, compact signature, and first-line doc comment. `--locals` includes non-callable block-local vars. |
+| `mimir map [path]` | `--depth <N>` (`1..64`), `--limit <N>` (`1..10000`, def `20`), `--lang <lang>` | Default workspace/subtree overview: counts, dirs, entry points, architectural hubs (`in`/`out` degree), top exported symbols by exact ref count. `--lang` filters all sections consistently by dialect (`js`, `mjs`, `cjs`, `jsx`, `ts`, `mts`, `cts`, `tsx`, `d.ts`, `svelte`, `astro`, `css`, `html`, `json`, `jsonc`, `yaml`, `xml`, `md`, `toml`) in SQL before `LIMIT`; `--depth` limits `dirs:` directory depth in SQL before `LIMIT`. |
+| `mimir map outline <file\|dir>` | `--exported`, `--locals`, `--kind <kind>`, `--depth <N>` (`1..64`), `--limit <N>` (`1..10000`, def `500`) | File/directory symbol outline with `L<start>-L<end>`, visibility, kind, qualname, compact signature, and first-line doc comment. `--locals` extracts non-callable block-local vars on the fly without rebuilding the workspace DB; `--depth` filters `parent_id` nesting depth in SQL before `LIMIT` (CSS `.hero` is depth 1). |
 | `mimir map find <query>` | `--kind <kind>`, `--exported`, `--in <path>`, `--exact`, `--limit <N>` (`1..10000`, def `50`) | Ranked 4-tier symbol search: `exact` -> `nocase` -> `prefix` -> safe FTS5 BM25 (camelCase/snake_case/kebab-case aware; falls back to `LIKE`). |
-| `mimir map refs <target>` | `--kind <ref_kind>`, `--exact-only`, `--all`, `--in <path>`, `--limit <N>` (`1..10000`, def `100`) | Incoming references to `<target>`, clearly separated into `exact:` and `heuristic:`. `--exact-only` hides heuristic matches; `--all` includes both (cannot combine `--exact-only` + `--all`). |
+| `mimir map refs <target>` | `--kind <ref_kind>`, `--exact-only`, `--all`, `--in <path>`, `--limit <N>` (`1..10000`, def `100`) | Incoming references to `<target>`, clearly separated into `exact:` and `heuristic:`. `--kind` and `--in` filter in SQL before `LIMIT`. `--exact-only` hides heuristic matches; `--all` includes both (cannot combine `--exact-only` + `--all`). |
 | `mimir map callers <target>` | `--direction in\|out` (def `in`), `--depth <N>` (`1..10`, def `2`), `--include-heuristic`, `--limit <N>` (`1..10000`, def `100`) | Cycle-safe BFS call/reference graph (`in` = callers of `<target>`, `out` = callees of `<target>`). Exact-only by default. |
 | `mimir map impact <file\|symbol>` | `--depth <N>` (`1..32`, def `10`), `--runtime-only`, `--limit <N>` (`1..10000`, def `200`) | Reverse dependency BFS listing direct dependents, transitive dependents, affected entry points, and affected tests. `--runtime-only` excludes `import type` (`is_type_only = 1`) edges. |
 | `mimir map sql "<SELECT ...>"` | `--format compact\|tsv\|json` (def `compact`), `--limit <N>` (`1..10000`, def `200`), `--timeout-ms <N>` (`1..60000`, def `3000`) | Execute a single read-only SQL/FTS5 query in a hardened SQLite sandbox (`--json` is equivalent to `--format json`). |
@@ -92,7 +92,7 @@ Every `overview`, `refs`, `callers`, `impact`, `status`, and `rebuild` output re
 - `readonly_immutable`: Index opened in read-only `immutable=1` fallback mode.
 
 ### Symbol & Reference Kinds
-- **Symbol `kind` values:** `module`, `fn`, `class`, `ctor`, `method`, `get`, `set`, `prop`, `var`, `const`, `type`, `iface`, `enum`, `enummem`, `ns`, `component`, `snippet`, `cssvar`, `keyframe`, `layer`, `selector`, `heading`, `element_id`, `key`, `section`, `reexport`.
+- **Symbol `kind` values:** `module`, `fn`, `class`, `ctor`, `method`, `get`, `set`, `prop`, `var`, `const`, `type`, `iface`, `enum`, `enummem`, `ns`, `component`, `snippet`, `cssvar`, `keyframe`, `layer`, `selector`, `heading`, `element_id`, `key`, `section`, `reexport`, `export_alias`.
 - **Ref `kind` values:** `call`, `read`, `write`, `type`, `value_as_type`, `extends`, `implements`, `new`, `jsx_tag`, `component_tag`, `export_ref`, `css_var_ref`.
 
 ## 5. SQLite Schema & Sandboxed `mimir map sql`

@@ -6,6 +6,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "core:unicode/utf8"
 import "mimir:arena"
 import "mimir:source"
@@ -91,6 +92,30 @@ _write_file :: proc(t: ^testing.T, dir: string, rel_parts: []string, content: st
 		testing.expect_value(t, os.make_directory_all(parent), nil)
 	}
 	testing.expect_value(t, os.write_entire_file(full, content), nil)
+}
+
+@(private = "file")
+_write_file_backdated :: proc(t: ^testing.T, dir: string, rel_parts: []string, content: string, backdate_secs: i64, alloc: mem.Allocator) {
+	parts, p_err := make([]string, len(rel_parts) + 1, alloc)
+	testing.expect_value(t, p_err, mem.Allocator_Error.None)
+	defer delete(parts, alloc)
+	parts[0] = dir
+	for i in 0 ..< len(rel_parts) {
+		parts[i + 1] = rel_parts[i]
+	}
+	full, j_err := os.join_path(parts, alloc)
+	testing.expect_value(t, j_err, mem.Allocator_Error.None)
+	defer delete(full, alloc)
+
+	parent := os.dir(full)
+	if len(parent) > 0 && !os.is_directory(parent) {
+		testing.expect_value(t, os.make_directory_all(parent), nil)
+	}
+	testing.expect_value(t, os.write_entire_file(full, content), nil)
+	if backdate_secs > 0 {
+		past := time.Time{_nsec = time.now()._nsec - backdate_secs * 1_000_000_000}
+		_ = os.change_times(full, past, past)
+	}
 }
 
 @(private = "file", require_results)
@@ -3567,5 +3592,420 @@ entry_points = ["src/entry.ts"]
 		custom_db, _ := os.join_path({proj_cfg, ".mimir", "custom-cache", "index.v1.sqlite"}, alloc)
 		defer delete(custom_db, alloc)
 		testing.expect(t, os.is_file(custom_db), "custom [map].cache_dir must be honored")
+	}
+}
+
+@(test)
+test_cli_map_redteam_audit_fixes_and_gaps :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-map-rt-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "repo"}, alloc)
+	defer delete(proj, alloc)
+	outside, _ := os.join_path({tmp_root, "outside"}, alloc)
+	defer delete(outside, alloc)
+
+	_write_file(t, outside, {"secret.ts"}, "export function secret(): number { return 99; }\n", alloc)
+
+	_write_file_backdated(t, proj, {"mimir.toml"}, `[workspace]
+include = ["**/*"]
+ignore = [".git/**", "node_modules/**"]
+respect_gitignore = true
+threads = 1
+`, 10, alloc)
+
+	// --- Fixture for Gap 2 (Filter-Before-LIMIT) ---
+	// 3 files in deep dir so it sorts FIRST by file count DESC, plus a root-level dir `top/` (depth 1).
+	_write_file_backdated(t, proj, {"a_deep", "sub1", "sub2", "d1.ts"}, "export const d1 = 1;\n", 10, alloc)
+	_write_file_backdated(t, proj, {"a_deep", "sub1", "sub2", "d2.ts"}, "export const d2 = 2;\n", 10, alloc)
+	_write_file_backdated(t, proj, {"a_deep", "sub1", "sub2", "d3.ts"}, "export const d3 = 3;\n", 10, alloc)
+	_write_file_backdated(t, proj, {"top", "one.ts"}, "export const topOne = 1;\n", 10, alloc)
+	_write_file_backdated(t, proj, {"z_svelte", "OnlySvelte.svelte"}, "<script lang=\"ts\">\n\tlet { count = 0 } = $props();\n</script>\n<p>{count}</p>\n", 10, alloc)
+	_write_file_backdated(t, proj, {"src", "a_class.ts"}, `export class OuterBox {
+	methodOne(): number { return 1; }
+	methodTwo(): number { return 2; }
+	methodThree(): number { return 3; }
+}
+export function topLevelFn(): number {
+	const blockLocalOnly = 42;
+	return blockLocalOnly;
+}
+`, 10, alloc)
+	_write_file_backdated(t, proj, {"src", "styles", "s1.css"}, `.hero { color: red; }
+`, 10, alloc)
+	// Duplicate Markdown headings containing `"` to test Ambiguous_Target JSONL escaping (Gap 6)!
+	_write_file_backdated(t, proj, {"docs", "a.md"}, "# Quote \"x\" Title\n", 10, alloc)
+	_write_file_backdated(t, proj, {"docs", "b.md"}, "# Quote \"x\" Title\n", 10, alloc)
+
+	// Target for refs filter-before-LIMIT + heuristic callers/refs.
+	_write_file_backdated(t, proj, {"src", "target.ts"}, `export function sharedFn(): number {
+	const localInShared = 7;
+	return localInShared;
+}
+`, 10, alloc)
+	_write_file_backdated(t, proj, {"src", "aaa_read.ts"}, `import { sharedFn } from "./target";
+export const fnRef = sharedFn;
+`, 10, alloc)
+	_write_file_backdated(t, proj, {"src", "zzz_call.ts"}, `import { sharedFn } from "./target";
+export function zzzCaller(): number {
+	return sharedFn();
+}
+export function heurCaller(dynObj: any): number {
+	return dynObj.sharedFn();
+}
+`, 10, alloc)
+
+	// --- Fixture for Gap 3 (Transitive 4-file --runtime-only chain) ---
+	_write_file_backdated(t, proj, {"src", "chain", "a.ts"}, `export function baseA(): number {
+	const chainLocal = 10;
+	return chainLocal;
+}
+`, 10, alloc)
+	_write_file_backdated(t, proj, {"src", "chain", "b.ts"}, `import { baseA } from "./a";
+export interface BType { n: number; }
+export function useA(): number {
+	return baseA();
+}
+`, 10, alloc)
+	_write_file_backdated(t, proj, {"src", "chain", "c.ts"}, `import type { BType } from "./b";
+export function makeC(x: BType): number {
+	return x.n;
+}
+`, 10, alloc)
+	_write_file_backdated(t, proj, {"src", "chain", "d.ts"}, `import { makeC } from "./c";
+export const runD = makeC({ n: 1 });
+`, 10, alloc)
+
+	// --- Fixture for Gap 4 (real directory literally named `find`) ---
+	_write_file_backdated(t, proj, {"find", "item.ts"}, "export const inFindDir = true;\n", 10, alloc)
+
+	// Initial index build.
+	{
+		c := _run_capture({"map"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "initial map failed: stderr=%s", c.stderr)
+	}
+
+	db_path, _ := os.join_path({proj, ".mimir", "cache", "index.v1.sqlite"}, alloc)
+	defer delete(db_path, alloc)
+	cache_dir, _ := os.join_path({proj, ".mimir", "cache"}, alloc)
+	defer delete(cache_dir, alloc)
+
+	// =========================================================================
+	// GAP 2: Filter-before-LIMIT tests (overview --lang/--depth, outline --depth, CSS .hero, refs --in/--kind)
+	// =========================================================================
+	{
+		c_lang := _run_capture({"map", "--lang", "svelte", "--limit", "1"}, proj, alloc)
+		defer _capture_destroy(&c_lang)
+		testing.expect_value(t, c_lang.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_lang.stdout, "z_svelte"), "overview --lang svelte --limit 1 must filter before LIMIT")
+		testing.expect(t, !strings.contains(c_lang.stdout, "a_deep"))
+
+		c_dep := _run_capture({"map", "--depth", "1", "--limit", "1"}, proj, alloc)
+		defer _capture_destroy(&c_dep)
+		testing.expect_value(t, c_dep.code, Exit_Code.Ok)
+		testing.expect(t, !strings.contains(c_dep.stdout, "a_deep/sub1/sub2"), "overview --depth 1 must exclude depth-3 dirs")
+		testing.expect(t, strings.contains(c_dep.stdout, "dirs:"), "overview --depth 1 --limit 1 must still return a depth-1 dir")
+
+		c_od := _run_capture({"map", "outline", "src/a_class.ts", "--depth", "1", "--limit", "2"}, proj, alloc)
+		defer _capture_destroy(&c_od)
+		testing.expect_value(t, c_od.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_od.stdout, "OuterBox"))
+		testing.expect(t, strings.contains(c_od.stdout, "topLevelFn"), "outline --depth 1 --limit 2 must filter child methods before LIMIT")
+		testing.expect(t, !strings.contains(c_od.stdout, "methodOne"))
+
+		c_css := _run_capture({"map", "outline", "src/styles/s1.css", "--depth", "1"}, proj, alloc)
+		defer _capture_destroy(&c_css)
+		testing.expect_value(t, c_css.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_css.stdout, ".hero"), "CSS .hero selector must be depth 1 via parent_id")
+
+		c_rin := _run_capture({"map", "refs", "src/target.ts#sharedFn", "--in", "src/zzz_call.ts", "--exact-only", "--limit", "1"}, proj, alloc)
+		defer _capture_destroy(&c_rin)
+		testing.expect_value(t, c_rin.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_rin.stdout, "src/zzz_call.ts"), "refs --in --limit 1 must filter before LIMIT")
+		testing.expect(t, !strings.contains(c_rin.stdout, "src/aaa_read.ts"))
+
+		c_rk := _run_capture({"map", "refs", "src/target.ts#sharedFn", "--kind", "call", "--exact-only", "--limit", "1"}, proj, alloc)
+		defer _capture_destroy(&c_rk)
+		testing.expect_value(t, c_rk.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_rk.stdout, "src/zzz_call.ts"), "refs --kind call --limit 1 must filter before LIMIT")
+		testing.expect(t, !strings.contains(c_rk.stdout, "src/aaa_read.ts"))
+	}
+
+	// =========================================================================
+	// GAP 6: Ambiguous_Target JSONL escaping (`Quote "x" Title` in two MD files)
+	// =========================================================================
+	{
+		c_amb := _run_capture({"map", "refs", `Quote "x" Title`, "--json"}, proj, alloc)
+		defer _capture_destroy(&c_amb)
+		testing.expect_value(t, c_amb.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, len(c_amb.stdout), 0)
+		_expect_strict_jsonl(t, c_amb.stderr, 2)
+		testing.expect(t, strings.contains(c_amb.stderr, `"type":"disambiguate"`))
+		testing.expect(t, strings.contains(c_amb.stderr, `Quote \"x\" Title`))
+	}
+
+	// =========================================================================
+	// GAP 8: Directory outline, callers --include-heuristic, refs --all, non-rebuilding outline --locals
+	// =========================================================================
+	{
+		st_before := _run_capture({"map", "status", "--json"}, proj, alloc)
+		defer _capture_destroy(&st_before)
+		testing.expect_value(t, st_before.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(st_before.stdout, `"generation":1`))
+
+		// Directory outline
+		c_dir := _run_capture({"map", "outline", "src/chain"}, proj, alloc)
+		defer _capture_destroy(&c_dir)
+		testing.expect_value(t, c_dir.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_dir.stdout, "src/chain/a.ts"))
+		testing.expect(t, strings.contains(c_dir.stdout, "src/chain/b.ts"))
+		testing.expect(t, strings.contains(c_dir.stdout, "baseA"))
+		testing.expect(t, strings.contains(c_dir.stdout, "useA"))
+
+		// `outline --locals` returns block-local variable AND does NOT bump DB generation!
+		c_loc := _run_capture({"map", "outline", "src/chain/a.ts", "--locals"}, proj, alloc)
+		defer _capture_destroy(&c_loc)
+		testing.expect_value(t, c_loc.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_loc.stdout, "chainLocal"))
+
+		st_after_loc := _run_capture({"map", "status", "--json"}, proj, alloc)
+		defer _capture_destroy(&st_after_loc)
+		testing.expect_value(t, st_after_loc.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(st_after_loc.stdout, `"generation":1`), "outline --locals must NOT rebuild DB or bump generation")
+
+		// `refs --all` includes both exact & heuristic sections!
+		c_rall := _run_capture({"map", "refs", "src/target.ts#sharedFn", "--all"}, proj, alloc)
+		defer _capture_destroy(&c_rall)
+		testing.expect_value(t, c_rall.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_rall.stdout, "exact:"))
+		testing.expect(t, strings.contains(c_rall.stdout, "heuristic:"))
+		testing.expect(t, strings.contains(c_rall.stdout, "heurCaller"))
+
+		// `callers --include-heuristic` reaches `heurCaller`!
+		c_ch := _run_capture({"map", "callers", "src/target.ts#sharedFn", "--include-heuristic", "--depth", "2"}, proj, alloc)
+		defer _capture_destroy(&c_ch)
+		testing.expect_value(t, c_ch.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_ch.stdout, "zzzCaller"))
+		testing.expect(t, strings.contains(c_ch.stdout, "heurCaller"))
+	}
+
+	// =========================================================================
+	// GAP 3: Transitive 4-file `--runtime-only` chain + `chmod 0555` read-only cache dir
+	// =========================================================================
+	{
+		c_full := _run_capture({"map", "impact", "src/chain/a.ts"}, proj, alloc)
+		defer _capture_destroy(&c_full)
+		testing.expect_value(t, c_full.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_full.stdout, "src/chain/b.ts"))
+		testing.expect(t, strings.contains(c_full.stdout, "src/chain/c.ts"))
+		testing.expect(t, strings.contains(c_full.stdout, "src/chain/d.ts"))
+
+		c_rt := _run_capture({"map", "impact", "src/chain/a.ts", "--runtime-only"}, proj, alloc)
+		defer _capture_destroy(&c_rt)
+		testing.expect_value(t, c_rt.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_rt.stdout, "src/chain/b.ts"))
+		testing.expect(t, !strings.contains(c_rt.stdout, "src/chain/c.ts"), "--runtime-only must block type-only hop b->c")
+		testing.expect(t, !strings.contains(c_rt.stdout, "src/chain/d.ts"), "--runtime-only must block transitive hop beyond type-only edge")
+
+		c_rt_sym := _run_capture({"map", "impact", "src/chain/a.ts#baseA", "--runtime-only"}, proj, alloc)
+		defer _capture_destroy(&c_rt_sym)
+		testing.expect_value(t, c_rt_sym.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_rt_sym.stdout, "src/chain/b.ts"))
+		testing.expect(t, !strings.contains(c_rt_sym.stdout, "src/chain/c.ts"))
+
+		c_rt_loc := _run_capture({"map", "impact", "src/chain/a.ts:1:17", "--runtime-only"}, proj, alloc)
+		defer _capture_destroy(&c_rt_loc)
+		testing.expect_value(t, c_rt_loc.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_rt_loc.stdout, "src/chain/b.ts"))
+		testing.expect(t, !strings.contains(c_rt_loc.stdout, "src/chain/d.ts"))
+
+		// `chmod 0555` on `.mimir/cache` -> `impact --runtime-only` still succeeds cleanly via RO/immutable fallback!
+		testing.expect_value(t, os.change_mode(cache_dir, os.perm_number(0o555)), nil)
+		defer {
+			_ = os.change_mode(cache_dir, os.perm_number(0o755))
+		}
+		c_ro := _run_capture({"map", "impact", "src/chain/a.ts", "--runtime-only"}, proj, alloc)
+		defer _capture_destroy(&c_ro)
+		testing.expectf(t, c_ro.code == .Ok, "impact --runtime-only on 0555 cache dir must succeed, stderr=%s", c_ro.stderr)
+		testing.expect(t, strings.contains(c_ro.stdout, "src/chain/b.ts"))
+		testing.expect(t, !strings.contains(c_ro.stdout, "src/chain/c.ts"))
+
+		// Restore write permissions for subsequent tests.
+		testing.expect_value(t, os.change_mode(cache_dir, os.perm_number(0o755)), nil)
+	}
+
+	// =========================================================================
+	// GAP 1: True non-mutating `--no-sync` test (edit file, assert DB generation & mtime unchanged, new symbol NOT indexed)
+	// =========================================================================
+	{
+		mtime_before, mt_err1 := os.modification_time_by_path(db_path)
+		testing.expect_value(t, mt_err1, nil)
+
+		_write_file(t, proj, {"src", "target.ts"}, `export function sharedFn(): number {
+	const localInShared = 7;
+	return localInShared;
+}
+export function brandNewAfterNoSync(): number {
+	return 12345;
+}
+`, alloc)
+
+		c_ns_find := _run_capture({"map", "find", "brandNewAfterNoSync", "--no-sync"}, proj, alloc)
+		defer _capture_destroy(&c_ns_find)
+		testing.expect_value(t, c_ns_find.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c_ns_find.stdout), 0)
+
+		c_ns_out := _run_capture({"map", "outline", "src/target.ts", "--no-sync"}, proj, alloc)
+		defer _capture_destroy(&c_ns_out)
+		testing.expect_value(t, c_ns_out.code, Exit_Code.Ok)
+		testing.expect(t, !strings.contains(c_ns_out.stdout, "brandNewAfterNoSync"))
+
+		c_ns_refs := _run_capture({"map", "refs", "src/target.ts#sharedFn", "--no-sync"}, proj, alloc)
+		defer _capture_destroy(&c_ns_refs)
+		testing.expect_value(t, c_ns_refs.code, Exit_Code.Ok)
+
+		c_ns_sql := _run_capture({"map", "sql", "SELECT name FROM symbols WHERE name = 'brandNewAfterNoSync'", "--no-sync"}, proj, alloc)
+		defer _capture_destroy(&c_ns_sql)
+		testing.expect_value(t, c_ns_sql.code, Exit_Code.Ok)
+		testing.expect(t, !strings.contains(c_ns_sql.stdout, "brandNewAfterNoSync"))
+
+		st_ns := _run_capture({"map", "status", "--json"}, proj, alloc)
+		defer _capture_destroy(&st_ns)
+		testing.expect_value(t, st_ns.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(st_ns.stdout, `"generation":1`), "--no-sync must NOT bump generation")
+		testing.expect(t, strings.contains(st_ns.stdout, `"stale":true`), "index must remain stale after --no-sync reads")
+
+		mtime_after, mt_err2 := os.modification_time_by_path(db_path)
+		testing.expect_value(t, mt_err2, nil)
+		testing.expect_value(t, mtime_after._nsec, mtime_before._nsec)
+
+		// Now normal query (without `--no-sync`) syncs the edit!
+		c_synced := _run_capture({"map", "find", "brandNewAfterNoSync"}, proj, alloc)
+		defer _capture_destroy(&c_synced)
+		testing.expect_value(t, c_synced.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_synced.stdout, "brandNewAfterNoSync"))
+	}
+
+	// =========================================================================
+	// GAP 5: Symlink escape rejection (exit 2), symlinked `cwd` support (exit 0), NUL-byte guard (exit 2)
+	// =========================================================================
+	{
+		esc_dir_link, _ := os.join_path({proj, "src", "escape_dir"}, alloc)
+		defer delete(esc_dir_link, alloc)
+		testing.expect_value(t, os.symlink(outside, esc_dir_link), nil)
+
+		esc_file_link, _ := os.join_path({proj, "src", "escape_file.ts"}, alloc)
+		defer delete(esc_file_link, alloc)
+		testing.expect_value(t, os.symlink("../../outside/secret.ts", esc_file_link), nil)
+
+		for inv in ([?][]string{
+			{"map", "src/escape_dir"},
+			{"map", "outline", "src/escape_file.ts"},
+			{"map", "refs", "src/escape_file.ts#secret"},
+			{"map", "callers", "src/escape_file.ts:1"},
+			{"map", "impact", "src/escape_file.ts"},
+			{"map", "find", "secret", "--in", "src/escape_dir"},
+			{"map", "outline", "src/a\x00.ts"},
+			{"map", "--config", "bad\x00.toml"},
+		}) {
+			ce := _run_capture(inv, proj, alloc)
+			defer _capture_destroy(&ce)
+			testing.expectf(t, ce.code == .Usage_Or_Config, "expected exit 2 for escape/NUL %v, got %v (stderr=%s)", inv, ce.code, ce.stderr)
+		}
+
+		// Symlinked `cwd` pointing into `project_root` MUST succeed cleanly!
+		repo_link, _ := os.join_path({tmp_root, "repo-link"}, alloc)
+		defer delete(repo_link, alloc)
+		testing.expect_value(t, os.symlink(proj, repo_link), nil)
+
+		sym_src_cwd, _ := os.join_path({repo_link, "src"}, alloc)
+		defer delete(sym_src_cwd, alloc)
+		cfg_real, _ := os.join_path({proj, "mimir.toml"}, alloc)
+		defer delete(cfg_real, alloc)
+
+		c_sym1 := _run_capture({"map", "outline", "target.ts", "--config", cfg_real}, sym_src_cwd, alloc)
+		defer _capture_destroy(&c_sym1)
+		testing.expectf(t, c_sym1.code == .Ok, "symlinked cwd with real --config failed: stderr=%s", c_sym1.stderr)
+		testing.expect(t, strings.contains(c_sym1.stdout, "sharedFn"))
+
+		c_sym2 := _run_capture({"map", "."}, sym_src_cwd, alloc)
+		defer _capture_destroy(&c_sym2)
+		testing.expectf(t, c_sym2.code == .Ok, "symlinked cwd map . failed: stderr=%s", c_sym2.stderr)
+		testing.expect(t, strings.contains(c_sym2.stdout, "src"))
+	}
+
+	// =========================================================================
+	// GAP 4 & GAP 7: Strict validation (`--kind`, `--lang`, bounds, `--help extra`, `map -- find`, external `--config`)
+	// =========================================================================
+	{
+		// `mimir map -- find` targets real directory named `find`!
+		c_find_dir := _run_capture({"map", "--", "find"}, proj, alloc)
+		defer _capture_destroy(&c_find_dir)
+		testing.expectf(t, c_find_dir.code == .Ok, "map -- find failed: stderr=%s", c_find_dir.stderr)
+		testing.expect(t, strings.contains(c_find_dir.stdout, "inFindDir"))
+
+		// Unknown flag on overview says `for 'map'` (NEVER `map overview`)!
+		c_unk := _run_capture({"map", "--bogus"}, proj, alloc)
+		defer _capture_destroy(&c_unk)
+		testing.expect_value(t, c_unk.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_unk.stderr, "for 'map'"))
+		testing.expect(t, strings.contains(c_unk.stderr, "mimir map --help"))
+		testing.expect(t, !strings.contains(c_unk.stderr, "map overview"))
+
+		// Invalid `--kind`, `--lang`, numeric bounds, duplicate positionals, `--help extra`, `.#foo`
+		for inv in ([?][]string{
+			{"map", "outline", "src/target.ts", "--kind", "function"},
+			{"map", "outline", "src/target.ts", "--kind", "bogus"},
+			{"map", "find", "sharedFn", "--kind", "function"},
+			{"map", "find", "sharedFn", "--kind", "--json"},
+			{"map", "refs", "sharedFn", "--kind", "bogus"},
+			{"map", "--lang", "typescript"},
+			{"map", "--lang", "bogus"},
+			{"map", "--limit", "-1"},
+			{"map", "--limit", "99999999999999999999999"},
+			{"map", "--depth", "0"},
+			{"map", "--depth", "-1"},
+			{"map", "src", "top"},
+			{"map", "outline", "src/target.ts", "src/a_class.ts"},
+			{"map", "find", "a", "b"},
+			{"map", "refs", "a", "b"},
+			{"map", "--help", "extra"},
+			{"map", "outline", "--help", "extra"},
+			{"map", "find", "-h", "extra"},
+			{"map", "refs", ".#sharedFn"},
+			{"map", "refs", ".:1"},
+		}) {
+			cb := _run_capture(inv, proj, alloc)
+			defer _capture_destroy(&cb)
+			testing.expectf(t, cb.code == .Usage_Or_Config, "expected exit 2 for %v, got %v (stderr=%s)", inv, cb.code, cb.stderr)
+		}
+
+		// JS private field `Counter.#secret` MUST NOT be rejected as a path escape (not exit 2 -> Not_Found exit 1)!
+		c_priv := _run_capture({"map", "refs", "Counter.#secret"}, proj, alloc)
+		defer _capture_destroy(&c_priv)
+		testing.expect_value(t, c_priv.code, Exit_Code.Diag_Error)
+
+		// Gap 7: Explicit `--config` from `cwd` outside `project_root`!
+		cfg_abs, _ := os.join_path({proj, "mimir.toml"}, alloc)
+		defer delete(cfg_abs, alloc)
+
+		c_ext1 := _run_capture({"map", "--config", cfg_abs}, outside, alloc)
+		defer _capture_destroy(&c_ext1)
+		testing.expectf(t, c_ext1.code == .Ok, "map with external --config failed: stderr=%s", c_ext1.stderr)
+
+		c_ext2 := _run_capture({"map", "outline", "src/target.ts", "--config", cfg_abs}, outside, alloc)
+		defer _capture_destroy(&c_ext2)
+		testing.expectf(t, c_ext2.code == .Ok, "map outline with external --config failed: stderr=%s", c_ext2.stderr)
+		testing.expect(t, strings.contains(c_ext2.stdout, "sharedFn"))
+
+		c_ext_esc := _run_capture({"map", ".", "--config", cfg_abs}, outside, alloc)
+		defer _capture_destroy(&c_ext_esc)
+		testing.expect_value(t, c_ext_esc.code, Exit_Code.Usage_Or_Config)
 	}
 }
