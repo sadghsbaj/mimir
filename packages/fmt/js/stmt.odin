@@ -32,6 +32,7 @@ _emit_program :: proc "contextless" (f: ^Formatter, prog: ^ast.Program) {
 		prev_end,
 		prog.span.end,
 		has_output,
+		sort_imports = f.import_order != nil,
 	)
 
 	// Emit any remaining comments (including EOF comments or comments in an empty file).
@@ -46,6 +47,7 @@ _emit_directives_and_stmts :: proc "contextless" (
 	initial_prev_end: u32,
 	container_end: u32,
 	initial_has_output: bool,
+	sort_imports: bool = false,
 ) -> (
 	has_output: bool,
 	prev_end: u32,
@@ -89,8 +91,32 @@ _emit_directives_and_stmts :: proc "contextless" (
 		has_output = true
 	}
 
-	for stmt in stmts {
-		if stmt == nil || f.b.oom_hit {
+	for stmt_idx := 0; stmt_idx < len(stmts); {
+		if f.b.oom_hit {
+			break
+		}
+
+		if sort_imports {
+			run_end := _detect_import_run(f, stmts, stmt_idx, prev_end)
+			if run_end - stmt_idx >= 2 {
+				has_output, prev_end = _emit_import_run(
+					f,
+					stmts,
+					stmt_idx,
+					run_end,
+					prev_end,
+					container_end,
+					has_output,
+				)
+				prev_omitted_semi = f.opts.semicolons == .As_Needed
+				stmt_idx = run_end
+				continue
+			}
+		}
+
+		stmt := stmts[stmt_idx]
+		stmt_idx += 1
+		if stmt == nil {
 			continue
 		}
 		stmt_ptr := ast.stmt_rawptr(stmt)
@@ -1387,7 +1413,7 @@ _class_element_starts_with_bracket_or_star :: proc "contextless" (elem: ast.Clas
 // ES Modules (import / export)
 // =============================================================================
 
-@(private = "file")
+@(private = "package")
 _emit_import_declaration :: proc "contextless" (f: ^Formatter, imp: ^ast.Import_Declaration) {
 	ir.doc_text(&f.b, "import")
 	if imp.import_kind == .Type {
@@ -1461,39 +1487,41 @@ _emit_import_declaration :: proc "contextless" (f: ^Formatter, imp: ^ast.Import_
 		if emitted_part {
 			ir.doc_text(&f.b, ", ")
 		}
-		g := ir.doc_group_begin(&f.b)
-		ir.doc_text(&f.b, "{")
-		ind := ir.doc_indent_begin(&f.b)
-		ir.doc_line(&f.b)
-		first := true
-		for spec in imp.specifiers {
-			named, ok := spec.(^ast.Import_Specifier)
-			if !ok || named == nil {
-				continue
+		if !_try_emit_sorted_named_specifiers(f, imp, named_count) {
+			g := ir.doc_group_begin(&f.b)
+			ir.doc_text(&f.b, "{")
+			ind := ir.doc_indent_begin(&f.b)
+			ir.doc_line(&f.b)
+			first := true
+			for spec in imp.specifiers {
+				named, ok := spec.(^ast.Import_Specifier)
+				if !ok || named == nil {
+					continue
+				}
+				if !first {
+					ir.doc_text(&f.b, ",")
+					ir.doc_line(&f.b)
+				}
+				_ = _emit_leading_comments(f, rawptr(named), named.span.start)
+				if named.import_kind == .Type {
+					ir.doc_text(&f.b, "type ")
+				}
+				if _import_spec_is_shorthand(f, named) {
+					_emit_binding_ident(f, named.local)
+				} else {
+					_emit_module_export_name(f, named.imported)
+					ir.doc_text(&f.b, " as ")
+					_emit_binding_ident(f, named.local)
+				}
+				_ = _emit_trailing_comments(f, rawptr(named))
+				first = false
 			}
-			if !first {
-				ir.doc_text(&f.b, ",")
-				ir.doc_line(&f.b)
-			}
-			_ = _emit_leading_comments(f, rawptr(named), named.span.start)
-			if named.import_kind == .Type {
-				ir.doc_text(&f.b, "type ")
-			}
-			if _import_spec_is_shorthand(f, named) {
-				_emit_binding_ident(f, named.local)
-			} else {
-				_emit_module_export_name(f, named.imported)
-				ir.doc_text(&f.b, " as ")
-				_emit_binding_ident(f, named.local)
-			}
-			_ = _emit_trailing_comments(f, rawptr(named))
-			first = false
+			_emit_trailing_comma(f, g.id)
+			ir.doc_indent_end(&f.b, ind)
+			ir.doc_line(&f.b)
+			ir.doc_text(&f.b, "}")
+			ir.doc_group_end(&f.b, g)
 		}
-		_emit_trailing_comma(f, g.id)
-		ir.doc_indent_end(&f.b, ind)
-		ir.doc_line(&f.b)
-		ir.doc_text(&f.b, "}")
-		ir.doc_group_end(&f.b, g)
 	}
 
 	ir.doc_text(&f.b, " from ")
@@ -1705,7 +1733,7 @@ _emit_export_all_declaration :: proc "contextless" (f: ^Formatter, exp: ^ast.Exp
 	_emit_semi(f)
 }
 
-@(private = "file")
+@(private = "package")
 _emit_module_export_name :: proc "contextless" (f: ^Formatter, m: ast.Module_Export_Name) {
 	switch x in m {
 	case ^ast.Ident_Name:
@@ -1717,7 +1745,7 @@ _emit_module_export_name :: proc "contextless" (f: ^Formatter, m: ast.Module_Exp
 	}
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _import_spec_is_shorthand :: proc "contextless" (f: ^Formatter, spec: ^ast.Import_Specifier) -> bool {
 	if spec.local == nil {
 		return false
@@ -2188,7 +2216,7 @@ _stmt_needs_leading_semi :: proc "contextless" (f: ^Formatter, stmt: ast.Stmt, i
 	return _expr_starts_with_asi_hazard(inner)
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _stmt_effective_span :: proc "contextless" (stmt: ast.Stmt) -> sp.Span {
 	span := ast.stmt_span(stmt)
 	#partial switch s in stmt {
@@ -2333,7 +2361,7 @@ _find_keyword_in_range :: proc "contextless" (
 	return end_off
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _detect_detached_semi :: proc "contextless" (f: ^Formatter, stmt_span: sp.Span) -> (has_detached: bool, code_end: u32, semi_pos: u32) #no_bounds_check {
 	raw := _slice(f, stmt_span)
 	if len(raw) == 0 || raw[len(raw) - 1] != ';' || stmt_span.end <= stmt_span.start || stmt_span.start < f.base_offset {
@@ -2375,7 +2403,7 @@ _detect_detached_semi :: proc "contextless" (f: ^Formatter, stmt_span: sp.Span) 
 	return false, stmt_span.end, semi_pos
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _detached_same_line_end :: proc "contextless" (f: ^Formatter, code_end: u32, semi_pos: u32) -> u32 {
 	end_pos := code_end
 	if len(f.comments) == 0 {

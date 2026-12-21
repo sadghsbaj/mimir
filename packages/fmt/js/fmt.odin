@@ -11,6 +11,33 @@ import "mimir:source"
 import sp "mimir:span"
 import ir "mimir_fmt:ir"
 
+// JS/TS/JSX/TSX formatter options extending the shared Doc-IR `ir.Format_Options`
+// with optional explicit import-order sorting (`import_order == nil` disables sorting with zero overhead).
+Js_Format_Options :: struct {
+	using format: ir.Format_Options,
+	import_order: ^Import_Order_Config,
+}
+
+DEFAULT_JS_FORMAT_OPTIONS :: Js_Format_Options{
+	format       = ir.DEFAULT_FORMAT_OPTIONS,
+	import_order = nil,
+}
+
+// Formats JavaScript, TypeScript, JSX, or TSX source using `Js_Format_Options`.
+@(require_results)
+format_js_with_options :: proc(
+	src: string,
+	desc: source.Source_Descriptor,
+	opts: Js_Format_Options = DEFAULT_JS_FORMAT_OPTIONS,
+	out_arena: ^arena.Arena = nil,
+	diags: ^diag.Diag_Bag = nil,
+	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
+	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
+) -> ir.Format_Result {
+	return format_js(src, desc, opts.format, out_arena, diags, source_id, alloc, scratch_arena, opts.import_order)
+}
+
 // Formats JavaScript, TypeScript, JSX, or TSX source according to `desc` and `opts`.
 //
 // Allocation contract:
@@ -28,6 +55,7 @@ format_js :: proc(
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
 	scratch_arena: ^arena.Arena = nil,
+	import_order: ^Import_Order_Config = nil,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		_emit_fmt_error(
@@ -147,14 +175,15 @@ format_js :: proc(
 	}
 
 	f := Formatter{
-		src              = src,
-		base_offset      = sf.desc.base_offset,
-		opts             = norm_opts,
-		prog             = prog,
-		comments         = prog.comments,
-		comment_table    = &prog.comment_table,
-		emitted_comments = emitted_comments,
-		scratch          = active_scratch,
+		src                = src,
+		base_offset        = sf.desc.base_offset,
+		opts               = norm_opts,
+		import_order       = import_order,
+		prog               = prog,
+		comments           = prog.comments,
+		comment_table      = &prog.comment_table,
+		emitted_comments   = emitted_comments,
+		scratch            = active_scratch,
 		is_ts              = source.descriptor_is_ts(desc),
 		is_jsx             = source.descriptor_is_jsx(desc),
 		comment_emit_limit = max(u32),
@@ -429,15 +458,16 @@ format_js_expr :: proc(
 
 @(private = "package")
 Formatter :: struct {
-	src:              string,
-	base_offset:      u32,
-	opts:             ir.Format_Options,
-	prog:             ^ast.Program,
-	comments:         []ast.Comment,
-	comment_table:    ^ast.Comment_Table,
-	emitted_comments: []bool,
-	scratch:          ^arena.Arena,
-	b:                ir.Doc_Builder,
+	src:                string,
+	base_offset:        u32,
+	opts:               ir.Format_Options,
+	import_order:       ^Import_Order_Config,
+	prog:               ^ast.Program,
+	comments:           []ast.Comment,
+	comment_table:      ^ast.Comment_Table,
+	emitted_comments:   []bool,
+	scratch:            ^arena.Arena,
+	b:                  ir.Doc_Builder,
 	comment_emit_limit: u32,
 	is_ts:              bool,
 	is_jsx:             bool,
