@@ -20,6 +20,7 @@ JS_Lint_Options :: struct {
 	template_used_names: []string,               // top-level bindings referenced by host templates
 	base_offset:         u32,                    // added to emitted spans/fixes for embedded scripts
 	is_embedded:         bool,                   // skips top-level no-unused-vars and Svelte `$:` label
+	is_svelte_component: bool,                   // enables .svelte-only script rules (no-document-query, $$slots)
 	is_ts:               bool,
 	is_jsx:              bool,
 }
@@ -86,7 +87,8 @@ lint_program :: proc(
 		(.No_Unused_Vars in enabled_mask) ||
 		(.Prefer_Const in enabled_mask) ||
 		(.No_Console in enabled_mask) ||
-		(.Throw_New_Error in enabled_mask)
+		(.Throw_New_Error in enabled_mask) ||
+		(opts.is_svelte_component && ((.Svelte_No_Document_Query in enabled_mask) || (.Svelte_No_Legacy_Slots in enabled_mask)))
 	active_sem := sem
 	local_sem: semantic.Semantic
 	if active_sem == nil && need_sem {
@@ -264,7 +266,7 @@ lint_source :: proc(
 // Internal Linter State & Rule Mask
 // =============================================================================
 
-// Dense bit_set covering all 46 JS/TS/JSX/TSX rules for O(1) per-node dispatch.
+// Dense bit_set covering all 49 JS/TS/JSX/TSX (+ Svelte-in-JS) rules for O(1) per-node dispatch.
 @(private = "package")
 _JS_Rule :: enum u8 {
 	// Correctness (18)
@@ -317,6 +319,10 @@ _JS_Rule :: enum u8 {
 	Perf_No_Regex_In_Loop,
 	Perf_No_Delete,
 	Perf_No_Sync_Fs_In_Async,
+	// Svelte-in-JS (3)
+	Svelte_No_Legacy_Context,
+	Svelte_No_Document_Query,
+	Svelte_No_Legacy_Slots,
 }
 
 #assert(len(_JS_Rule) <= 64)
@@ -372,6 +378,9 @@ _JS_RULE_TO_CORE := [_JS_Rule]lint_core.Rule_Id{
 	.Perf_No_Regex_In_Loop             = .Perf_No_Regex_In_Loop,
 	.Perf_No_Delete                    = .Perf_No_Delete,
 	.Perf_No_Sync_Fs_In_Async          = .Perf_No_Sync_Fs_In_Async,
+	.Svelte_No_Legacy_Context          = .Svelte_No_Legacy_Context,
+	.Svelte_No_Document_Query          = .Svelte_No_Document_Query,
+	.Svelte_No_Legacy_Slots            = .Svelte_No_Legacy_Slots,
 }
 
 @(private = "file", require_results)

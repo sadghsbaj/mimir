@@ -1670,3 +1670,81 @@ async function normalAsync() {
 	defer diag.bag_destroy(&bag2)
 	testing.expect_value(t, _count_code(&bag2, lint_core.DIAG_X_LINT_NO_USELESS_PROMISE_RESOLVE_REJECT), 0)
 }
+
+@(test)
+test_svelte_legacy_context_document_query_and_slots :: proc(t: ^testing.T) {
+	// 1. svelte/no-legacy-context (X14406): active in standalone TS/JS AND Svelte scripts.
+	{
+		cfg := _only_rule_cfg(.Svelte_No_Legacy_Context)
+		bad := `
+import { getContext, setContext, hasContext, untrack } from "svelte";
+import { getContext as getCtx } from "svelte";
+`
+		bag := _run_lint(t, bad, source.descriptor_ts(.Module), {rules = &cfg})
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_CONTEXT), 4)
+
+		clean := `
+import { createContext, untrack, tick } from "svelte";
+import { getContext, setContext, hasContext } from "./local-context";
+import { getContext as gc } from "svelte/internal";
+`
+		bag_ok := _run_lint(t, clean, source.descriptor_ts(.Module), {rules = &cfg})
+		defer diag.bag_destroy(&bag_ok)
+		testing.expect_value(t, _count_code(&bag_ok, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_CONTEXT), 0)
+	}
+
+	// 2. svelte/no-document-query (X14407): ONLY active when is_svelte_component == true!
+	{
+		cfg := _only_rule_cfg(.Svelte_No_Document_Query)
+		main_ts := `
+import { mount } from "svelte";
+mount(App, { target: document.getElementById("app")! });
+document.querySelector(".root");
+`
+		// FP GUARD: standalone src/main.ts (is_svelte_component = false) MUST produce 0 diagnostics!
+		bag_ts := _run_lint(t, main_ts, source.descriptor_ts(.Module), {rules = &cfg, is_svelte_component = false})
+		defer diag.bag_destroy(&bag_ts)
+		testing.expect_value(t, _count_code(&bag_ts, lint_core.DIAG_X_LINT_SVELTE_NO_DOCUMENT_QUERY), 0)
+
+		// Inside a .svelte component script (is_svelte_component = true): all 5 DOM query methods flagged!
+		svelte_script := `
+document.querySelector(".a");
+document.querySelectorAll(".b");
+document.getElementById("c");
+document.getElementsByClassName("d");
+document.getElementsByTagName("div");
+window.document.querySelector(".w");
+globalThis.document.getElementById("g");
+document["querySelector"](".comp");
+// Allowed: element-scoped query + locally shadowed document.
+el.querySelector(".ok");
+function f(document: Document) {
+	return document.getElementById("shadowed");
+}
+`
+		bag_sv := _run_lint(t, svelte_script, source.descriptor_ts(.Module), {rules = &cfg, is_svelte_component = true})
+		defer diag.bag_destroy(&bag_sv)
+		testing.expect_value(t, _count_code(&bag_sv, lint_core.DIAG_X_LINT_SVELTE_NO_DOCUMENT_QUERY), 8)
+	}
+
+	// 3. svelte/no-legacy-slots (X14414) $$slots in <script>: ONLY active when is_svelte_component == true!
+	{
+		cfg := _only_rule_cfg(.Svelte_No_Legacy_Slots)
+		src := `
+const hasHeader = Boolean($$slots.header);
+const okProp = obj.$$slots;
+function inner() {
+	const $$slots = { header: true };
+	return $$slots.header;
+}
+`
+		bag_ts := _run_lint(t, src, source.descriptor_ts(.Module), {rules = &cfg, is_svelte_component = false})
+		defer diag.bag_destroy(&bag_ts)
+		testing.expect_value(t, _count_code(&bag_ts, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_SLOTS), 0)
+
+		bag_sv := _run_lint(t, src, source.descriptor_ts(.Module), {rules = &cfg, is_svelte_component = true})
+		defer diag.bag_destroy(&bag_sv)
+		testing.expect_value(t, _count_code(&bag_sv, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_SLOTS), 1)
+	}
+}

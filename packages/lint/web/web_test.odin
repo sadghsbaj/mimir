@@ -816,3 +816,116 @@ const deadVar = "purple";
 		testing.expect_value(t, d_ast.found, "deadVar")
 	}
 }
+
+@(test)
+test_svelte5_deprecation_and_template_decl_rules :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	// 1. Positive suite: trigger every template / <script> tag Svelte 5 rule (X14404..=X14417 except JS-only X14406).
+	bad_src := `<script lang="ts" context="module">
+  export const VERSION = 1;
+</script>
+<svelte:options accessors immutable runes={false} />
+<svelte:window on:keydown={onKey} />
+<div class:active={isActive} class:selected use:tooltip={opts} on:click={handleClick}>
+  {#if $$slots.header}
+    <slot name="header" />
+  {/if}
+  <slot>fallback</slot>
+  <button onclick={() => document.getElementById('app')}>go</button>
+  <button onclick={() => window.document.querySelector('.box')}>q1</button>
+  <button onclick={() => globalThis.document.querySelectorAll('li')}>q2</button>
+  <button onclick={() => document.getElementsByClassName('c')}>q3</button>
+  <button onclick={() => document.getElementsByTagName('div')}>q4</button>
+</div>
+<Card let:item>
+  <div slot="header">{item}</div>
+  <svelte:fragment slot="footer">Footer</svelte:fragment>
+</Card>
+<svelte:component this={DynamicComp} />
+<svelte:self count={count - 1} />
+{#if show}
+  {@const legacy = count * 2}
+  {const badDerived = $derived(count * 2)}
+  {const badDerivedBy = $derived.by(() => count + 1)}
+  {const badState = $state(0)}
+  {const badRaw = $state.raw<number[]>([])}
+  {const badCast = ($derived(count) as number)}
+  {let badPlain = count * 2}
+  {let badUninit}
+  <p>{legacy}{badDerived}{badDerivedBy}{badState}{badRaw}{badCast}{badPlain}{badUninit}</p>
+{/if}`
+
+	lint_svelte_source(bad_src, nil, {}, &bag, nil, alloc)
+
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_CLASS_DIRECTIVE), 2)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_USE_ACTION), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_DOCUMENT_QUERY), 5)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_CONST_TAG), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_REACTIVE_TEMPLATE_CONST), 5)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_REQUIRE_RUNE_IN_TEMPLATE_LET), 2)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_EVENT_DIRECTIVE), 2)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_LET_DIRECTIVE), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_SCRIPT_CONTEXT_MODULE), 1)
+	// Legacy slots: $$slots (1) + <slot name="header"> (1) + <slot> (1) + <div slot="header"> (1) + <svelte:fragment> (1) = 5 (no double-report on svelte:fragment slot="footer"!).
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_SLOTS), 5)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_SVELTE_COMPONENT), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_SVELTE_SELF), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_OPTIONS), 3)
+
+	// Verify Error defaults on X14409 & X14410.
+	if d, ok := _find_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_REACTIVE_TEMPLATE_CONST); ok {
+		testing.expect_value(t, d.severity, diag.Severity.Error)
+	}
+	if d, ok := _find_code(&bag, lint_core.DIAG_X_LINT_SVELTE_REQUIRE_RUNE_IN_TEMPLATE_LET); ok {
+		testing.expect_value(t, d.severity, diag.Severity.Error)
+	}
+
+	// 2. Verify .Safe auto-fix on <script lang="ts" context="module"> -> <script lang="ts" module>.
+	ctx_src := "<script lang=\"ts\" context=\"module\">\n  export const A = 1;\n</script>\n<p>ok</p>\n"
+	diag.bag_reset(&bag)
+	lint_svelte_source(ctx_src, nil, {}, &bag, nil, alloc)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_SCRIPT_CONTEXT_MODULE), 1)
+	edits := lint_core.collect_applicable_edits(bag.items[:], .Safe_Only, alloc, u32(len(ctx_src)))
+	defer if edits != nil { delete(edits, alloc) }
+	testing.expect_value(t, len(edits), 1)
+	fixed, apply_err := source.apply_edits(ctx_src, edits, alloc)
+	testing.expect_value(t, apply_err, nil)
+	defer delete(fixed, alloc)
+	testing.expect_value(t, fixed, "<script lang=\"ts\" module>\n  export const A = 1;\n</script>\n<p>ok</p>\n")
+
+	// 3. Negative / FP-guard suite: modern Svelte 5.56+ idioms + DSD <slot> + native Web Component slot="..." + shadowed document!
+	clean_src := `<script lang="ts" module>
+  export const VERSION = 2;
+</script>
+<svelte:options runes={true} namespace="html" css="injected" customElement="my-widget" />
+<svelte:window onkeydown={onKey} />
+<svelte:element this={tagName}>dynamic tag</svelte:element>
+<div class={["btn", { active: isActive }]} {@attach tooltip(opts)} onclick={() => container.querySelector('.ok')}>
+  <button onclick={(document) => document.getElementById('shadowed')}>ok</button>
+  {#snippet header(title)}
+    <h1>{title}</h1>
+  {/snippet}
+  {@render header("Hi")}
+  <DynamicComp />
+  <Self count={count - 1} />
+  <template shadowrootmode="open"><slot /></template>
+  <my-card><span slot="title">Native Web Component slot</span></my-card>
+  {#if show}
+    {const staticVal = 1}
+    {const computedStatic = format(item)}
+    {let derivedVal = $derived(count * 2)}
+    {let derivedByVal = $derived.by(() => count + 1)}
+    {let stateVal = $state(0)}
+    {let rawVal = $state.raw<number[]>([])}
+    {let castVal = ($derived(count) as number)}
+    <p>{staticVal}{computedStatic}{derivedVal}{derivedByVal}{stateVal}{rawVal}{castVal}</p>
+  {/if}
+</div>`
+	diag.bag_reset(&bag)
+	lint_svelte_source(clean_src, nil, {}, &bag, nil, alloc)
+	testing.expect_value(t, len(bag.items), 0)
+}
