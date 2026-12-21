@@ -1082,4 +1082,45 @@ test_astro_frontmatter_closing_fence_line_invariants :: proc(t: ^testing.T) {
 		sr := scan_frontmatter_body(raw_scan, 3, len(raw_scan))
 		testing.expect(t, !sr.has_close, "closing --- on the same line as opening --- must not match")
 	}
+
+	// 7. BOM + empty frontmatter `---\n---\n<p/>`, comments on fence line (`/* c */ ---`, `--- /* c */`),
+	//    and `---` inside regex/string/block comment.
+	{
+		arena.reset(&env.a)
+		_ = diag.bag_init(&env.bag, {}, arena.allocator(&env.a))
+		res := parse_string(&env.a, "\xEF\xBB\xBF---\n---\n<p/>", &env.bag)
+		testing.expect_value(t, res.has_errors, false)
+		testing.expect(t, res.doc != nil && res.doc.frontmatter != nil && res.doc.frontmatter.has_close_fence)
+		ps, _ := find_elements(res.doc, arena.allocator(&env.a), "p")
+		testing.expect_value(t, len(ps), 1)
+	}
+	{
+		raw_scan := "---\n/* c */ ---\n--- /* c */\nconst r = /---/;\nconst s = \"---\";\n/* --- */\n---\n<div/>"
+		sr := scan_frontmatter_body(raw_scan, 3, len(raw_scan))
+		testing.expect(t, sr.has_close, "must find real closing ---")
+		body := raw_scan[sr.content_start:sr.content_end]
+		testing.expect(t, strings.contains(body, "/* c */ ---"), "comment before --- must not close")
+		testing.expect(t, strings.contains(body, "--- /* c */"), "comment after --- must not close")
+		testing.expect(t, strings.contains(body, "/---/"), "regex --- must not close")
+		testing.expect(t, strings.contains(body, "\"---\""), "string --- must not close")
+	}
+
+	// 8. `<script>` close-tag scanning after control-flow header regex (`if (ok) /`/.test(x);` & `if (ok) /<\/script>/.test(x);`).
+	{
+		cases := [?]string{
+			"<script>if (ok) /`/.test(x);</script><p>after</p>",
+			"<script>if (ok) /<\\/script>/.test(x);</script><p>after</p>",
+			"<script>while (cond) /`/.test(x);</script><p>after</p>",
+			"<script>for (let i = 0; i < 1; i++) /`/.test(x);</script><p>after</p>",
+		}
+		for src in cases {
+			arena.reset(&env.a)
+			_ = diag.bag_init(&env.bag, {}, arena.allocator(&env.a))
+			res := parse_string(&env.a, src, &env.bag)
+			testing.expectf(t, !res.has_errors && len(env.bag.items) == 0, "control-flow regex inside <script> must parse cleanly: %s", src)
+			testing.expect_value(t, len(res.doc.scripts), 1)
+			ps, _ := find_elements(res.doc, arena.allocator(&env.a), "p")
+			testing.expect_value(t, len(ps), 1)
+		}
+	}
 }

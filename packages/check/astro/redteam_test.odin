@@ -125,7 +125,7 @@ test_redteam_02_fatal_frontmatter_in_cloned_bag :: proc(t: ^testing.T) {
 	// (`DIAG_H_ASTRO_UNCLOSED_FRONTMATTER`) AND secondary embedded JS parse errors!
 	bad_src := "---\nconst a: = ;\nconst b = { ;\n<div>unclosed frontmatter</div>\n"
 	pres := hook.proc_(hook.user_data, "/app/Broken.astro", bad_src, sp.Source_Id(2), &ar, &bag)
-	testing.expect(t, pres.handled && pres.failed, "fatal frontmatter error must bail out with handled=true, failed=true")
+	testing.expect(t, pres.handled && !pres.failed && pres.virtual_text == "" && pres.user_data != nil, "fatal frontmatter error must register empty virtual TS with Astro_File_Data so filename/line:col are preserved")
 
 	// Verify: pre-existing warning survived, Astro fatal diag survived, secondary JS errors were dropped.
 	saw_preexisting := false

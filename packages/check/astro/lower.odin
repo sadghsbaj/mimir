@@ -62,20 +62,28 @@ lower_astro_to_ts :: proc(
 	}
 	defer delete(host_scratch)
 
+	deferred_scripts, dserr := make([dynamic]_Deferred_Script, 0, 0, scratch_alloc)
+	if dserr != .None {
+		return Lower_Result{oom_hit = true}
+	}
+	defer delete(deferred_scripts)
+
 	e := _Emitter{
-		scratch_alloc = scratch_alloc,
-		raw_text      = raw_text,
-		base_offset   = doc.span.start,
-		buf           = buf,
-		entries       = entries,
-		ignore_ranges = ignore_ranges,
-		host_scratch  = host_scratch,
+		scratch_alloc    = scratch_alloc,
+		raw_text         = raw_text,
+		base_offset      = doc.span.start,
+		buf              = buf,
+		entries          = entries,
+		ignore_ranges    = ignore_ranges,
+		host_scratch     = host_scratch,
+		deferred_scripts = deferred_scripts,
 	}
 	defer {
 		buf = e.buf
 		entries = e.entries
 		ignore_ranges = e.ignore_ranges
 		host_scratch = e.host_scratch
+		deferred_scripts = e.deferred_scripts
 	}
 
 	// 1. Analyze frontmatter AST for Props, generic Props<T>, getStaticPaths, top-level returns,
@@ -226,6 +234,17 @@ lower_astro_to_ts :: proc(
 		_emit_str(&e, "const __mimir_astro_template = async () => {\n")
 		_lower_nodes_stmt(&e, doc.children, 0)
 		_emit_str(&e, "};\nvoid __mimir_astro_template;\n")
+
+		// 9. Emit deferred `<script>` namespaces for scripts with aliased colliding imports,
+		//    using first-class TS `import X = __mimir_si...;` entity aliases inside a module-level
+		//    namespace so generic classes/interfaces (`Box<T>`), namespace imports (`ns.Foo`), and
+		//    value-only TS2749 diagnostics all work with 100% fidelity.
+		for ds in e.deferred_scripts {
+			if e.oom_hit {
+				break
+			}
+			_emit_deferred_script_namespace(&e, ds)
+		}
 	}
 
 	if e.oom_hit {
@@ -301,6 +320,16 @@ _Frontmatter_Meta :: struct {
 }
 
 @(private = "file")
+_Deferred_Script :: struct {
+	sb:         ^astro.Script_Block,
+	plan:       ^_Script_Plan,
+	ns_id:      u32,
+	dv_id:      u32,
+	has_dv_var: bool,
+	dv_dir:     ^astro.Directive,
+}
+
+@(private = "file")
 _Emitter :: struct {
 	scratch_alloc:    mem.Allocator,
 	raw_text:         string,
@@ -309,6 +338,7 @@ _Emitter :: struct {
 	entries:          [dynamic]Span_Map_Entry,
 	ignore_ranges:    [dynamic]Ignore_Range,
 	host_scratch:     [dynamic]^js_ast.Host_Expr,
+	deferred_scripts: [dynamic]_Deferred_Script,
 	fm_value_names:   []string,
 	script_plans:     []_Script_Plan,
 	script_index_map: ^map[^astro.Script_Block]int,
@@ -2121,6 +2151,79 @@ _lower_script_block_stmt :: proc(e: ^_Emitter, sb: ^astro.Script_Block, depth: u
 		return
 	}
 
+	plan: ^_Script_Plan
+	if e.script_index_map != nil {
+		if sidx, ok := e.script_index_map^[sb]; ok && sidx >= 0 && sidx < len(e.script_plans) {
+			plan = &e.script_plans[sidx]
+		}
+	}
+
+	// If this script has colliding hoisted imports (`len(plan.aliases) > 0`), defer its body
+	// to a module-level `namespace __mimir_sc<id>` so we can use real TS entity aliases
+	// (`import X = __mimir_si...;` / `import type X = __mimir_si...;`), preserving generic
+	// classes/interfaces (`Box<T>`), namespace imports (`ns.Foo`), and value-only TS2749!
+	if plan != nil && len(plan.aliases) > 0 {
+		ns_id := _next_tmp(e)
+		if has_dv_var {
+			_emit_str(e, "void __mimir_sc")
+			_emit_u32(e, ns_id)
+			_emit_str(e, ".__run(__mimir_dv")
+			_emit_u32(e, dv_id)
+			_emit_str(e, ");\n")
+		}
+		if _, derr := append(&e.deferred_scripts, _Deferred_Script{
+			sb         = sb,
+			plan       = plan,
+			ns_id      = ns_id,
+			dv_id      = dv_id,
+			has_dv_var = has_dv_var,
+			dv_dir     = dv_dir,
+		}); derr != nil {
+			e.oom_hit = true
+		}
+		return
+	}
+
+	_emit_script_body_iife(e, sb, plan, has_dv_var, dv_id, dv_dir, emit_as_run_export = false)
+}
+
+@(private = "file")
+_emit_deferred_script_namespace :: proc(e: ^_Emitter, ds: _Deferred_Script) {
+	if ds.sb == nil || ds.plan == nil || e.oom_hit {
+		return
+	}
+	_emit_str(e, "namespace __mimir_sc")
+	_emit_u32(e, ds.ns_id)
+	_emit_str(e, " {\n")
+
+	ig := _begin_ignore(e)
+	for al in ds.plan.aliases {
+		if al.is_type {
+			_emit_str(e, "import type ")
+		} else {
+			_emit_str(e, "import ")
+		}
+		_emit_str(e, al.local_name)
+		_emit_str(e, " = ")
+		_emit_script_alias_ident(e, al.sidx, al.alias_id)
+		_emit_str(e, ";\n")
+	}
+	_end_ignore(e, ig)
+
+	_emit_script_body_iife(e, ds.sb, ds.plan, ds.has_dv_var, ds.dv_id, ds.dv_dir, emit_as_run_export = ds.has_dv_var)
+	_emit_str(e, "}\n")
+}
+
+@(private = "file")
+_emit_script_body_iife :: proc(
+	e: ^_Emitter,
+	sb: ^astro.Script_Block,
+	plan: ^_Script_Plan,
+	has_dv_var: bool,
+	dv_id: u32,
+	dv_dir: ^astro.Directive,
+	emit_as_run_export: bool,
+) {
 	// Extract `define:vars` keys from Object_Expr literal so client script gets exact frontmatter types!
 	dv_keys := make([dynamic]_Define_Var_Key, 0, 4, e.scratch_alloc)
 	defer delete(dv_keys)
@@ -2130,16 +2233,17 @@ _lower_script_block_stmt :: proc(e: ^_Emitter, sb: ^astro.Script_Block, depth: u
 		_extract_define_vars_keys(dv_dir.expr, &dv_keys, &dv_key_set)
 	}
 
-	plan: ^_Script_Plan
-	if e.script_index_map != nil {
-		if sidx, ok := e.script_index_map^[sb]; ok && sidx >= 0 && sidx < len(e.script_plans) {
-			plan = &e.script_plans[sidx]
-		}
-	}
-
 	// 3. Emit isolated script IIFE (async for ES module scripts to allow top-level await).
 	is_async := sb.script_kind == .Processed_Module || sb.script_kind == .Module_JS
-	if is_async {
+	if emit_as_run_export {
+		if is_async {
+			_emit_str(e, "export const __run = async (__mimir_dv")
+		} else {
+			_emit_str(e, "export const __run = (__mimir_dv")
+		}
+		_emit_u32(e, dv_id)
+		_emit_str(e, ": Record<string, any>) => {\n")
+	} else if is_async {
 		_emit_str(e, "void (async () => {\n")
 	} else {
 		_emit_str(e, "void (() => {\n")
@@ -2204,34 +2308,7 @@ _lower_script_block_stmt :: proc(e: ^_Emitter, sb: ^astro.Script_Block, depth: u
 		_end_ignore(e, ig)
 	}
 
-	// 3c. Re-bind any aliased hoisted script imports (preserving BOTH value and type-side bindings
-	//     for dual value+type imports such as classes, enums, and value-syntax type imports).
-	if plan != nil && len(plan.aliases) > 0 {
-		ig := _begin_ignore(e)
-		for al in plan.aliases {
-			if al.is_type {
-				_emit_str(e, "type ")
-				_emit_str(e, al.local_name)
-				_emit_str(e, " = ")
-				_emit_script_alias_ident(e, al.sidx, al.alias_id)
-				_emit_str(e, ";\n")
-			} else {
-				_emit_str(e, "const ")
-				_emit_str(e, al.local_name)
-				_emit_str(e, " = ")
-				_emit_script_alias_ident(e, al.sidx, al.alias_id)
-				_emit_str(e, ";\n")
-				_emit_str(e, "type ")
-				_emit_str(e, al.local_name)
-				_emit_str(e, " = ")
-				_emit_script_alias_ident(e, al.sidx, al.alias_id)
-				_emit_str(e, ";\n")
-			}
-		}
-		_end_ignore(e, ig)
-	}
-
-	// 3d. Emit `<script>` statements (skipping hoisted imports and stripping top-level `export`).
+	// 3c. Emit `<script>` statements (skipping hoisted imports and stripping top-level `export`).
 	for stmt in sb.program.body {
 		if e.oom_hit {
 			break
@@ -2261,7 +2338,11 @@ _lower_script_block_stmt :: proc(e: ^_Emitter, sb: ^astro.Script_Block, depth: u
 		}
 	}
 
-	_emit_str(e, "})();\n")
+	if emit_as_run_export {
+		_emit_str(e, "};\n")
+	} else {
+		_emit_str(e, "})();\n")
+	}
 }
 
 @(private = "file", require_results)

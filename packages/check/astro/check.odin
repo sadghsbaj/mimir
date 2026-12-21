@@ -449,6 +449,25 @@ _astro_preprocess_file :: proc(
 			if !diags.unlimited && diags.max_diagnostics > 0 && u32(w) < diags.max_diagnostics {
 				diags.truncated = false
 			}
+			// Register `Astro_File_Data` with an empty virtual TS buffer (instead of `failed = true`)
+			// so `prog.files` keeps the original `.astro` path & raw text for exact filename/line:col
+			// formatting on fatal Astro diagnostics (e.g. unclosed/missing frontmatter) without any
+			// cascading synthetic TS errors.
+			if afd, afd_err := arena.alloc_clone(worker_arena, Astro_File_Data{
+				raw_text = raw_text,
+				doc      = pres.doc,
+			}); afd_err == nil && afd != nil {
+				ts_desc := source.descriptor_ts(.Module)
+				ts_desc.host = .Astro
+				ts_desc.extension = .Astro
+				return program.Preprocess_File_Result{
+					virtual_text = "",
+					desc         = ts_desc,
+					user_data    = afd,
+					handled      = true,
+					failed       = false,
+				}
+			}
 			return program.Preprocess_File_Result{desc = astro_desc, handled = true, failed = true}
 		}
 	}
@@ -635,7 +654,8 @@ _remap_and_filter_diags :: proc(
 
 		prev_len := len(out_diags.items)
 		diag.bag_push(out_diags, remapped)
-		if len(out_diags.items) > prev_len {
+		already_host_span := astro.is_astro_diag_code(d.code) || .Host_Span_Adjusted in d.flags
+		if !already_host_span && len(out_diags.items) > prev_len {
 			stored := &out_diags.items[len(out_diags.items) - 1]
 			for &lbl in stored.labels {
 				if lbl_afd, ok := sid_map[lbl.source_id]; ok && lbl_afd != nil {

@@ -611,7 +611,7 @@ const secret = "server-only";
 	testing.expect(t, !strings.contains(low_glob.ts_text, "let location: never;"), "must not shadow browser location")
 	testing.expect(t, strings.contains(low_glob.ts_text, "let secret: never;"), "server-only frontmatter local must still be shadowed")
 
-	// 3. Colliding hoisted `<script>` value import must emit BOTH `const` and `type` re-bindings.
+	// 3. Colliding hoisted `<script>` value import must emit a deferred `namespace` with TS `import X = __mimir_si...;`.
 	src_alias := `---
 const Chart = "server-chart";
 ---
@@ -623,6 +623,6 @@ const Chart = "server-chart";
 </script>
 `
 	low_alias := _lower_and_verify(t, &a, src_alias, "ChartCard.astro")
-	testing.expect(t, strings.contains(low_alias.ts_text, "const Chart = __mimir_si0_"), "value binding re-emitted")
-	testing.expect(t, strings.contains(low_alias.ts_text, "type Chart = __mimir_si0_"), "companion type binding re-emitted")
+	testing.expect(t, strings.contains(low_alias.ts_text, "namespace __mimir_sc"), "colliding script deferred to namespace")
+	testing.expect(t, strings.contains(low_alias.ts_text, "import Chart = __mimir_si0_"), "entity import alias re-emitted")
 }
