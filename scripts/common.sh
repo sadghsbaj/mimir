@@ -24,12 +24,25 @@ export MIMIR_CSS_DIR="packages/css"
 export MIMIR_CHECK_DIR="packages/check"
 export MIMIR_FMT_DIR="packages/fmt"
 export MIMIR_LINT_DIR="packages/lint"
+export MIMIR_SQLITE_DIR="packages/sqlite"
 export MIMIR_COLLECTION="-collection:mimir=packages/core"
-export MIMIR_COLLECTIONS="-collection:mimir=packages/core -collection:mimir_css=packages/css -collection:mimir_check=packages/check -collection:mimir_fmt=packages/fmt -collection:mimir_lint=packages/lint"
+export MIMIR_COLLECTIONS="-collection:mimir=packages/core -collection:mimir_css=packages/css -collection:mimir_check=packages/check -collection:mimir_fmt=packages/fmt -collection:mimir_lint=packages/lint -collection:mimir_sqlite=packages/sqlite"
 export STRICT_VET_FLAGS="-vet -vet-using-param -vet-tabs -vet-uninitialized -vet-nil-deref -vet-atomic-access -strict-style -disallow-do -warnings-as-errors"
 
 read -r -a MIMIR_COLLECTIONS_ARRAY <<< "$MIMIR_COLLECTIONS"
 read -r -a STRICT_VET_FLAGS_ARRAY <<< "$STRICT_VET_FLAGS"
+
+ensure_sqlite_for_dirs() {
+	local dir
+	for dir in "$@"; do
+		case "$dir" in
+			packages/sqlite|packages/sqlite/*|packages/map|packages/map/*|packages/cli|packages/cli/*|cmd|cmd/*)
+				"$REPO_ROOT/scripts/ensure-sqlite.sh"
+				return 0
+				;;
+		esac
+	done
+}
 
 _normalize_pkg_dir() {
 	local root="$1"

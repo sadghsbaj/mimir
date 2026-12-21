@@ -10,6 +10,7 @@ __pycache__/
 # Build artifacts
 build/
 bin/
+packages/sqlite/lib/
 *.o
 *.a
 *.so

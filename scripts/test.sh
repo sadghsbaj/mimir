@@ -19,6 +19,12 @@ fi
 
 mapfile -t dirs <<< "$raw_dirs"
 
+if [[ -z "$PKG" ]]; then
+	"$REPO_ROOT/scripts/ensure-sqlite.sh"
+else
+	ensure_sqlite_for_dirs "${dirs[@]}"
+fi
+
 for dir in "${dirs[@]}"; do
 	echo "[test] $dir"
 	"$ODIN" test "$dir" \
