@@ -810,10 +810,11 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(all_text, "[lint]"))
 	testing.expect(t, strings.contains(all_text, "[map]"))
 	testing.expect(t, strings.contains(all_text, "[[overrides]]"))
+	testing.expect(t, strings.contains(all_text, "[[boundaries]]"))
 	testing.expect(t, strings.contains(all_text, "fmt: table (optional) - override fields from [fmt]"))
 	testing.expect(t, strings.contains(all_text, "lint: table (optional) - override fields from [lint]"))
 	testing.expect(t, !strings.contains(all_text, "map: table (optional) - override fields from [map]"))
-	testing.expect(t, len(all_text) < 3500, "full schema must remain compact (< 900 tokens)")
+	testing.expect(t, len(all_text) < 4000, "full schema must remain compact (< 1000 tokens)")
 
 	// Single section "workspace".
 	sb_ws: strings.Builder
@@ -3326,6 +3327,190 @@ plugins = [".mimir/plugins/a.odin"]
 		d2 := compute_config_diff(m1.merged, tpl_with_rules, {}, alloc)
 		defer config_diff_destroy(&d2)
 		testing.expect_value(t, d2.missing_optional_count, 0)
+		testing.expect(t, !config_diff_has_actionable(&d2))
+	}
+}
+
+@(test)
+test_boundaries_validation_schema_diff_and_sync :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Valid [[boundaries]]: deny-only (default ignore_type_only=true), allow-only, both + ignore_type_only=false, unnamed.
+	valid_toml := `
+[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+respect_gitignore = true
+threads = 0
+
+[[boundaries]]
+name = "ui-no-db"
+from = ["src/ui/**"]
+deny = ["src/db/**"]
+
+[[boundaries]]
+name = "domain-allow"
+from = ["src/domain/**"]
+allow = ["src/shared/**"]
+deny = ["src/domain/internal/**"]
+ignore_type_only = false
+
+[[boundaries]]
+from = ["src/api/**"]
+allow = ["src/domain/**", "src/shared/**"]
+`
+	{
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)valid_toml, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect_value(t, len(cfg.boundaries), 3)
+
+		testing.expect_value(t, cfg.boundaries[0].name, "ui-no-db")
+		testing.expect_value(t, len(cfg.boundaries[0].from), 1)
+		testing.expect_value(t, cfg.boundaries[0].from[0], "src/ui/**")
+		testing.expect_value(t, len(cfg.boundaries[0].deny), 1)
+		testing.expect_value(t, cfg.boundaries[0].deny[0], "src/db/**")
+		testing.expect_value(t, len(cfg.boundaries[0].allow), 0)
+		testing.expect_value(t, cfg.boundaries[0].ignore_type_only, true)
+
+		testing.expect_value(t, cfg.boundaries[1].name, "domain-allow")
+		testing.expect_value(t, len(cfg.boundaries[1].allow), 1)
+		testing.expect_value(t, len(cfg.boundaries[1].deny), 1)
+		testing.expect_value(t, cfg.boundaries[1].ignore_type_only, false)
+
+		testing.expect_value(t, cfg.boundaries[2].name, "")
+		testing.expect_value(t, len(cfg.boundaries[2].allow), 2)
+		testing.expect_value(t, cfg.boundaries[2].ignore_type_only, true)
+	}
+
+	// 2. Invalid [[boundaries]] cases.
+	// 2a. Missing `from` -> X9107.
+	{
+		bad := VALID_WORKSPACE_ONLY + "\n[[boundaries]]\ndeny = [\"src/db/**\"]\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect(t, len(cfg.diags.items) >= 1)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_MISSING_KEY)
+	}
+	// 2b. Empty `from = []` -> X9111.
+	{
+		bad := VALID_WORKSPACE_ONLY + "\n[[boundaries]]\nfrom = []\ndeny = [\"src/db/**\"]\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_INVALID_OVERRIDE)
+	}
+	// 2c. Missing BOTH `deny` and `allow` -> X9107.
+	{
+		bad := VALID_WORKSPACE_ONLY + "\n[[boundaries]]\nname = \"empty-rule\"\nfrom = [\"src/ui/**\"]\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_MISSING_KEY)
+	}
+	// 2d. Invalid glob in `deny` -> X9110.
+	{
+		bad := VALID_WORKSPACE_ONLY + "\n[[boundaries]]\nfrom = [\"src/ui/**\"]\ndeny = [\"src/[z-a]/**\"]\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_INVALID_GLOB)
+	}
+	// 2e. Unknown key inside `[[boundaries]]` -> X9105 with typo suggestion.
+	{
+		bad := VALID_WORKSPACE_ONLY + "\n[[boundaries]]\nfrom = [\"src/ui/**\"]\ndeny = [\"src/db/**\"]\ndeny_all = true\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_UNKNOWN_KEY)
+	}
+	// 2f. `boundaries` inside `[[overrides]]` rejected with X9111.
+	{
+		bad := VALID_WORKSPACE_ONLY + "\n[[overrides]]\nfiles = [\"src/**\"]\n[overrides.boundaries]\nfrom = [\"src/**\"]\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_INVALID_OVERRIDE)
+	}
+	// 2g. Non-array `boundaries = 123` -> X9108.
+	{
+		bad := "boundaries = 123\n" + VALID_WORKSPACE_ONLY
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_TYPE_MISMATCH)
+	}
+
+	// 3. Schema writer supports `boundaries` filter AND full schema includes `[[boundaries]]`.
+	{
+		sb: strings.Builder
+		strings.builder_init(&sb, alloc)
+		defer strings.builder_destroy(&sb)
+
+		ok, err := write_schema(strings.to_writer(&sb), "boundaries")
+		testing.expect(t, ok)
+		testing.expect_value(t, err, io.Error.None)
+		out := strings.to_string(sb)
+		testing.expect(t, strings.contains(out, "[[boundaries]]"))
+		testing.expect(t, strings.contains(out, "ignore_type_only"))
+
+		sb_all: strings.Builder
+		strings.builder_init(&sb_all, alloc)
+		defer strings.builder_destroy(&sb_all)
+		ok_all, err_all := write_schema(strings.to_writer(&sb_all), "")
+		testing.expect(t, ok_all)
+		testing.expect_value(t, err_all, io.Error.None)
+		testing.expect(t, strings.contains(strings.to_string(sb_all), "[[boundaries]]"))
+	}
+
+	// 4. `compute_config_diff` & `merge_config_with_template` treat `[[boundaries]]` as Customized,
+	//    insert missing sections strictly BEFORE `[[boundaries]]`, and preserve comments + boundaries verbatim!
+	{
+		emb := default_mimir_config_template()
+		proj_with_boundaries :=
+			"[workspace]\n" +
+			"include = [\"src/**\"]\n" +
+			"ignore = [\".git/**\", \"node_modules/**\", \"dist/**\", \"build/**\"]\n" +
+			"respect_gitignore = true\n" +
+			"threads = 0\n" +
+			"\n" +
+			"# Architecture boundary rules (keep intact!)\n" +
+			"[[boundaries]]\n" +
+			"name = \"ui-no-db\"\n" +
+			"from = [\"src/ui/**\"]\n" +
+			"deny = [\"src/db/**\"]\n"
+
+		d := compute_config_diff(proj_with_boundaries, emb, {}, alloc)
+		defer config_diff_destroy(&d)
+		testing.expect_value(t, d.unknown_count, 0)
+		testing.expect(t, d.customized_count >= 1)
+		saw_bd_custom := false
+		for it in d.items {
+			if it.category == .Customized && it.section == "boundaries" && it.key == "[0]" {
+				saw_bd_custom = true
+				testing.expect_value(t, it.current_val, `["src/ui/**"]`)
+			}
+		}
+		testing.expect(t, saw_bd_custom, "[[boundaries]] must be reported under .Customized")
+
+		m := merge_config_with_template("mimir.toml", proj_with_boundaries, emb, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		testing.expect_value(t, m.status, Config_Merge_Status.Ok)
+		testing.expect(t, m.validated_cfg.valid)
+		testing.expect_value(t, len(m.validated_cfg.boundaries), 1)
+		testing.expect_value(t, m.validated_cfg.boundaries[0].name, "ui-no-db")
+		testing.expect(t, strings.contains(m.merged, "# Architecture boundary rules (keep intact!)\n[[boundaries]]"))
+
+		// Inserted `[lint]` and `[map]` sections must appear BEFORE `[[boundaries]]`!
+		idx_lint := strings.index(m.merged, "[lint]")
+		idx_bd := strings.index(m.merged, "[[boundaries]]")
+		testing.expect(t, idx_lint >= 0 && idx_bd >= 0 && idx_lint < idx_bd, "missing sections must be inserted before [[boundaries]]")
+
+		// Second merge is a clean no-op with 0 actionable diffs.
+		d2 := compute_config_diff(m.merged, emb, {}, alloc)
+		defer config_diff_destroy(&d2)
 		testing.expect(t, !config_diff_has_actionable(&d2))
 	}
 }

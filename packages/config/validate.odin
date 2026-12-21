@@ -20,7 +20,7 @@ MAX_SUGGESTION_KEY_LEN :: 64
 
 @(private = "file")
 @(rodata)
-TOP_LEVEL_KEYS := [6]string{"workspace", "check", "fmt", "lint", "map", "overrides"}
+TOP_LEVEL_KEYS := [7]string{"workspace", "check", "fmt", "lint", "map", "overrides", "boundaries"}
 
 @(private = "file")
 @(rodata)
@@ -97,6 +97,10 @@ MAP_KEYS := [5]string{
 @(private = "file")
 @(rodata)
 OVERRIDE_ENTRY_KEYS := [4]string{"files", "check", "fmt", "lint"}
+
+@(private = "file")
+@(rodata)
+BOUNDARY_ENTRY_KEYS := [5]string{"name", "from", "deny", "allow", "ignore_type_only"}
 
 // Compile-time guarantee that enum ordinals match FMT_*_VALUES and LINT_*_VALUES array indices.
 #assert(int(Fmt_Indent_Style.Space) == 0 && int(Fmt_Indent_Style.Tab) == 1)
@@ -309,13 +313,28 @@ _validate_root :: proc(cfg: ^Config, root: ^toml.Table) {
 			}
 			_validate_overrides(cfg, &entry)
 
+		case "boundaries":
+			if entry.value.kind != .Array {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"array of tables [[boundaries]]",
+					_toml_kind_name(entry.value.kind),
+					"boundaries must be an array of tables ([[boundaries]])",
+				)
+				continue
+			}
+			_validate_boundaries(cfg, &entry)
+
 		case:
 			_emit_unknown_key(
 				cfg,
 				DIAG_X_CFG_UNKNOWN_SECTION,
 				entry.key_span,
 				"config.unknown_section",
-				"workspace | check | fmt | lint | map | overrides",
+				"workspace | check | fmt | lint | map | overrides | boundaries",
 				entry.key,
 				TOP_LEVEL_KEYS[:],
 			)
@@ -953,6 +972,17 @@ _validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 					"section [map] is project-wide and cannot be overridden per file",
 				)
 
+			case "boundaries":
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_INVALID_OVERRIDE,
+					sub.key_span,
+					"config.invalid_override",
+					"files | check | fmt | lint",
+					sub.key,
+					"[[boundaries]] is project-wide and cannot be overridden per file",
+				)
+
 			case:
 				_emit_unknown_key(
 					cfg,
@@ -972,6 +1002,148 @@ _validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 	}
 
 	cfg.overrides = rules
+}
+
+@(private = "file")
+_validate_boundaries :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
+	items := root_entry.value.array
+	if len(items) == 0 {
+		return
+	}
+
+	rules, alloc_err := arena.alloc_slice(&cfg.arena, Boundary_Rule, len(items))
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return
+	}
+
+	for &elem, i in items {
+		if elem.kind != .Table || elem.table == nil {
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_INVALID_OVERRIDE,
+				elem.span,
+				"config.invalid_boundary",
+				"table",
+				_toml_kind_name(elem.kind),
+				"each [[boundaries]] element must be a table",
+			)
+			continue
+		}
+
+		tbl := elem.table
+		rule := &rules[i]
+		rule.ignore_type_only = true
+		seen_from := false
+		seen_deny := false
+		seen_allow := false
+
+		for &sub in tbl.entries {
+			switch sub.key {
+			case "name":
+				if sub.value.kind != .String {
+					_emit_error(
+						cfg,
+						DIAG_X_CFG_TYPE_MISMATCH,
+						sub.value.span,
+						"config.type_mismatch",
+						"string",
+						_toml_kind_name(sub.value.kind),
+						"boundaries.name must be a non-empty string",
+					)
+				} else if len(sub.value.str_val) == 0 {
+					_emit_error(
+						cfg,
+						DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+						sub.value.span,
+						"config.value_out_of_range",
+						"non-empty string",
+						"",
+						"boundaries.name must be non-empty",
+					)
+				} else if _has_nul_byte(sub.value.str_val) {
+					_emit_error(
+						cfg,
+						DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+						sub.value.span,
+						"config.value_out_of_range",
+						"string without NUL",
+						sub.value.str_val,
+						"boundaries.name must not contain NUL bytes",
+					)
+				} else {
+					rule.name = sub.value.str_val
+				}
+
+			case "from":
+				seen_from = true
+				if globs, ok := _validate_glob_array(
+					cfg,
+					&sub.value,
+					non_empty = true,
+					empty_hint = "boundaries.from requires at least one glob pattern",
+				); ok {
+					rule.from = globs
+				}
+
+			case "deny":
+				seen_deny = true
+				if globs, ok := _validate_glob_array(
+					cfg,
+					&sub.value,
+					non_empty = true,
+					empty_hint = "boundaries.deny must contain at least one glob pattern",
+				); ok {
+					rule.deny = globs
+				}
+
+			case "allow":
+				seen_allow = true
+				if globs, ok := _validate_glob_array(
+					cfg,
+					&sub.value,
+					non_empty = true,
+					empty_hint = "boundaries.allow must contain at least one glob pattern",
+				); ok {
+					rule.allow = globs
+				}
+
+			case "ignore_type_only":
+				if v, ok := _expect_bool(cfg, &sub.value, "boundaries.ignore_type_only"); ok {
+					rule.ignore_type_only = v
+				}
+
+			case:
+				_emit_unknown_key(
+					cfg,
+					DIAG_X_CFG_UNKNOWN_KEY,
+					sub.key_span,
+					"config.unknown_key",
+					"name | from | deny | allow | ignore_type_only",
+					sub.key,
+					BOUNDARY_ENTRY_KEYS[:],
+				)
+			}
+		}
+
+		anchor := _table_anchor_span(tbl)
+		if !seen_from {
+			_emit_missing_key(cfg, anchor, "from", "boundaries")
+		}
+		if !seen_deny && !seen_allow {
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_MISSING_KEY,
+				anchor,
+				"config.missing_key",
+				"deny | allow",
+				"missing in [boundaries]",
+				"specify at least one of 'deny' or 'allow' in [[boundaries]]",
+			)
+		}
+	}
+
+	cfg.boundaries = rules
 }
 
 @(private = "file")
@@ -1851,6 +2023,7 @@ _validate_glob_array :: proc(
 	cfg: ^Config,
 	val: ^toml.Value,
 	non_empty: bool,
+	empty_hint: string = "override rule requires at least one file glob",
 ) -> (
 	[]string,
 	bool,
@@ -1876,7 +2049,7 @@ _validate_glob_array :: proc(
 			"config.invalid_override",
 			"non-empty glob[]",
 			"[]",
-			"override rule requires at least one file glob",
+			empty_hint,
 		)
 		return nil, false
 	}

@@ -1220,6 +1220,14 @@ _write_config_diff_compact :: proc(
 						_write_str(w, it.current_val) or_return
 					}
 					_write_str(w, "\n") or_return
+				} else if it.section == "boundaries" {
+					_write_str(w, "boundaries") or_return
+					_write_str(w, it.key) or_return
+					if len(it.current_val) > 0 {
+						_write_str(w, " from=") or_return
+						_write_str(w, it.current_val) or_return
+					}
+					_write_str(w, "\n") or_return
 				} else {
 					_write_str(w, it.section) or_return
 					_write_str(w, ".") or_return

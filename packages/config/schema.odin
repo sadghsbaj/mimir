@@ -393,12 +393,17 @@ field_type_name :: proc "contextless" (kind: Field_Type) -> string {
 }
 
 // Write compact, deterministic AI-first mimir.toml schema to w.
-// If section_filter != "" and does not match a registered section or "overrides", writes nothing and returns (false, .None).
+// If section_filter != "" and does not match a registered section, "overrides", or "boundaries",
+// writes nothing and returns (false, .None).
 @(require_results)
 write_schema :: proc(w: io.Writer, section_filter: string = "") -> (ok: bool, io_err: io.Error) {
 	if section_filter != "" {
 		if section_filter == "overrides" {
 			err := _write_overrides_schema(w)
+			return true, err
+		}
+		if section_filter == "boundaries" {
+			err := _write_boundaries_schema(w)
 			return true, err
 		}
 		spec, found := find_section_spec(section_filter)
@@ -428,6 +433,12 @@ write_schema :: proc(w: io.Writer, section_filter: string = "") -> (ok: bool, io
 		return true, err
 	}
 	if err := _write_overrides_schema(w); err != .None {
+		return true, err
+	}
+	if err := _write_str(w, "\n"); err != .None {
+		return true, err
+	}
+	if err := _write_boundaries_schema(w); err != .None {
 		return true, err
 	}
 	return true, .None
@@ -525,5 +536,16 @@ _write_overrides_schema :: proc(w: io.Writer) -> io.Error {
 		_write_str(w, spec.name) or_return
 		_write_str(w, "]\n") or_return
 	}
+	return .None
+}
+
+@(private = "file", require_results)
+_write_boundaries_schema :: proc(w: io.Writer) -> io.Error {
+	_write_str(w, "[[boundaries]] (optional) - Module import boundaries\n") or_return
+	_write_str(w, "  name: string (optional, non-empty) - diagnostic label\n") or_return
+	_write_str(w, "  from: glob[] (required, non-empty) - source file globs\n") or_return
+	_write_str(w, "  deny: glob[] (optional, non-empty) - denied targets (need deny|allow)\n") or_return
+	_write_str(w, "  allow: glob[] (optional, non-empty) - allowed targets (from allowed)\n") or_return
+	_write_str(w, "  ignore_type_only: bool (optional) - skip import type (default true)\n") or_return
 	return .None
 }

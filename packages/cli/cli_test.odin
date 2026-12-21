@@ -2187,7 +2187,7 @@ test_lint_list_rules_standalone :: proc(t: ^testing.T) {
 		delete(tmp_root, alloc)
 	}
 
-	// Works in an empty directory WITHOUT mimir.toml and prints all 95 built-in rules.
+	// Works in an empty directory WITHOUT mimir.toml and prints all 97 built-in rules.
 	c := _run_capture({"lint", "--list-rules"}, tmp_root, alloc)
 	defer _capture_destroy(&c)
 	testing.expect_value(t, c.code, Exit_Code.Ok)
@@ -2208,11 +2208,13 @@ test_lint_list_rules_standalone :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(c.stdout, "X15001 | ts/no-floating-promises"))
 	testing.expect(t, strings.contains(c.stdout, "X16001 | typos/no-misspelling"))
 	testing.expect(t, strings.contains(c.stdout, "X17008 | unused/unresolved-imports"))
+	testing.expect(t, strings.contains(c.stdout, "X17501 | arch/no-cycles"))
+	testing.expect(t, strings.contains(c.stdout, "X17502 | arch/no-boundary-violation"))
 
-	// 1 header line + 95 rule lines = 96 lines total.
+	// 1 header line + 97 rule lines = 98 lines total.
 	lines := strings.split(strings.trim_right(c.stdout, "\n"), "\n", alloc)
 	defer delete(lines, alloc)
-	testing.expect_value(t, len(lines), 96)
+	testing.expect_value(t, len(lines), 98)
 }
 
 @(test)
@@ -4823,5 +4825,72 @@ respect_gitignore = true
 		testing.expect(t, strings.contains(c_ov.stdout, "unknown_or_deprecated:"))
 		testing.expect(t, strings.contains(c_ov.stdout, "overrides.check.tsconfig"))
 		testing.expect(t, strings.contains(c_ov.stdout, "overrides.lint.unused"))
+	}
+}
+
+@(test)
+test_cli_schema_boundaries_and_lint_arch_guardrails :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-arch-e2e-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. `mimir schema boundaries` works standalone and documents `[[boundaries]]`.
+	{
+		c := _run_capture({"schema", "boundaries"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "[[boundaries]]"))
+		testing.expect(t, strings.contains(c.stdout, "ignore_type_only"))
+	}
+
+	// 2. Full project with `lint.unused = false`, runtime cycle + boundary violation + type-only import.
+	_write_file(t, tmp_root, {"mimir.toml"},
+		"[workspace]\n" +
+		"include = [\"src/**\"]\n" +
+		"ignore = [\".git/**\", \"node_modules/**\"]\n" +
+		"respect_gitignore = false\n" +
+		"threads = 1\n\n" +
+		"[lint]\n" +
+		"type_aware = false\n" +
+		"typos = false\n" +
+		"unused = false\n" +
+		"entry_points = []\n" +
+		"ignore_words = []\n" +
+		"plugins = []\n" +
+		"warnings_as_errors = false\n\n" +
+		"[[boundaries]]\n" +
+		"name = \"ui-no-db\"\n" +
+		"from = [\"src/ui/**\"]\n" +
+		"deny = [\"src/db/**\"]\n",
+		alloc,
+	)
+	_write_file(t, tmp_root, {"src", "a.ts"}, "import { b } from \"./b\";\nexport const a: number = b + 1;\n", alloc)
+	_write_file(t, tmp_root, {"src", "b.ts"}, "import { a } from \"./a\";\nexport const b: number = a + 1;\n", alloc)
+	_write_file(t, tmp_root, {"src", "ui", "Card.svelte"}, "<script lang=\"ts\">\n  import { query } from \"../db/client\";\n  const x = query();\n</script>\n<p>{x}</p>\n", alloc)
+	_write_file(t, tmp_root, {"src", "db", "client.ts"}, "export function query(): number { return 1; }\n", alloc)
+
+	// 2a. `mimir lint --only arch` catches both X17501 and X17502 even when `lint.unused = false`.
+	{
+		c := _run_capture({"lint", "--only", "arch"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "X17501"))
+		testing.expect(t, strings.contains(c.stdout, "src/a.ts -> src/b.ts -> src/a.ts"))
+		testing.expect(t, strings.contains(c.stdout, "X17502"))
+		testing.expect(t, strings.contains(c.stdout, "ui-no-db"))
+		testing.expect(t, strings.contains(c.stdout, "src/ui/Card.svelte -> src/db/client.ts"))
+	}
+
+	// 2b. `mimir lint --no-arch` skips arch checks -> exit 0!
+	{
+		c := _run_capture({"lint", "--no-arch"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, !strings.contains(c.stdout, "X17501"))
+		testing.expect(t, !strings.contains(c.stdout, "X17502"))
 	}
 }

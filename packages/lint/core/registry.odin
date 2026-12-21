@@ -7,7 +7,7 @@ import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
 
-// Canonical read-only metadata table for all 95 built-in rules.
+// Canonical read-only metadata table for all 97 built-in rules.
 @(rodata)
 ALL_RULES := [Rule_Id]Rule_Meta {
 	// JS/TS Correctness (10001..=10018): all Error.
@@ -977,6 +977,28 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		fixable          = .None,
 		summary          = "report module import specifiers that cannot be resolved",
 	},
+
+	// Architecture Guardrails (17501..=17502).
+	.Arch_No_Cycles = {
+		id               = .Arch_No_Cycles,
+		name             = "arch/no-cycles",
+		code             = u16(DIAG_X_LINT_ARCH_NO_CYCLES),
+		domain           = .Arch,
+		category         = .Arch,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow circular runtime module dependencies",
+	},
+	.Arch_No_Boundary_Violation = {
+		id               = .Arch_No_Boundary_Violation,
+		name             = "arch/no-boundary-violation",
+		code             = u16(DIAG_X_LINT_ARCH_NO_BOUNDARY_VIOLATION),
+		domain           = .Arch,
+		category         = .Arch,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "enforce declarative [[boundaries]] module import rules",
+	},
 }
 
 // Look up a built-in rule by canonical kebab/scoped name.
@@ -999,7 +1021,7 @@ find_rule_by_name :: proc "contextless" (name: string) -> (Rule_Id, bool) {
 // Look up a built-in rule by numeric diagnostic code.
 @(require_results)
 find_rule_by_code :: proc "contextless" (code: u16) -> (Rule_Id, bool) {
-	if code < LINT_CODE_MIN || code > u16(DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS) {
+	if code < LINT_CODE_MIN || code > u16(DIAG_X_LINT_ARCH_NO_BOUNDARY_VIOLATION) {
 		return Rule_Id(0), false
 	}
 	for id in Rule_Id {
@@ -1043,6 +1065,7 @@ is_valid_rule_pattern :: proc "contextless" (pattern: string) -> bool {
 	     "astro/*",
 	     "perf/*",
 	     "unused/*",
+	     "arch/*",
 	     "typos/*",
 	     "lint/*",
 	     "plugin/*":
@@ -1129,6 +1152,8 @@ pattern_required_parts :: proc "contextless" (pattern: string) -> Lint_Domain_Ma
 		return {.Typos}
 	case "unused/*":
 		return {.Unused}
+	case "arch/*":
+		return {.Arch}
 	case "plugin/*":
 		return {.Plugins}
 	case "security/*", "perf/*", "html/*", "css/*", "svelte/*", "astro/*", "lint/*":
@@ -1344,6 +1369,8 @@ rule_domain_name :: #force_inline proc "contextless" (d: Rule_Domain) -> string 
 		return "typos"
 	case .Unused:
 		return "unused"
+	case .Arch:
+		return "arch"
 	case .Meta:
 		return "meta"
 	}

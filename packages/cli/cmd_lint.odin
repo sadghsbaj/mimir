@@ -17,7 +17,7 @@ import mimir_lint "../lint"
 import workspace "../workspace"
 
 // Handle `mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware]
-// [--no-typos] [--no-unused] [--list-rules] [--config <path>] [--threads <N>] [--json]`.
+// [--no-typos] [--no-unused] [--no-arch] [--list-rules] [--config <path>] [--threads <N>] [--json]`.
 @(private = "package", require_results)
 _cmd_lint :: proc(
 	args: []string,
@@ -33,6 +33,7 @@ _cmd_lint :: proc(
 	no_type_aware := false
 	no_typos := false
 	no_unused := false
+	no_arch := false
 	json_mode := false
 	has_threads_override := false
 	threads_override := 0
@@ -80,18 +81,22 @@ _cmd_lint :: proc(
 				no_unused = true
 				continue
 			}
+			if arg == "--no-arch" {
+				no_arch = true
+				continue
+			}
 			if arg == "--json" {
 				json_mode = true
 				continue
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--only"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--only' requires a comma-separated list of parts (rules, type-aware, typos, unused, plugins)")
+					_write_err_line(io_ctx.stderr, "error: '--only' requires a comma-separated list of parts (rules, type-aware, typos, unused, arch, plugins)")
 					return .Usage_Or_Config
 				}
 				parsed_parts, bad_part, parse_ok := _parse_only_parts(val)
 				if !parse_ok {
-					_write_err_line(io_ctx.stderr, "error: unknown '--only' part '", bad_part, "' (valid: rules, type-aware, typos, unused, plugins)")
+					_write_err_line(io_ctx.stderr, "error: unknown '--only' part '", bad_part, "' (valid: rules, type-aware, typos, unused, arch, plugins)")
 					return .Usage_Or_Config
 				}
 				if has_only {
@@ -240,6 +245,9 @@ _cmd_lint :: proc(
 	if no_unused {
 		cli_parts -= {.Unused}
 	}
+	if no_arch {
+		cli_parts -= {.Arch}
+	}
 
 	base_rules := mimir_lint.base_rule_config_from_config(&cfg)
 	effective_threads := threads_override if has_threads_override else cfg.workspace.threads
@@ -276,7 +284,7 @@ _cmd_lint :: proc(
 	defer delete(targets)
 
 	// Workspace-level active parts (enable Type_Aware if base or any target override enables it).
-	ws_parts := lint_core.Lint_Domain_Mask{.Rules, .Plugins}
+	ws_parts := lint_core.Lint_Domain_Mask{.Rules, .Arch, .Plugins}
 	if cfg.lint.type_aware {
 		ws_parts += {.Type_Aware}
 	}
@@ -291,7 +299,7 @@ _cmd_lint :: proc(
 	}
 	ws_parts &= cli_parts
 
-	if len(targets) == 0 && (.Unused not_in ws_parts || len(pos_paths) > 0) {
+	if len(targets) == 0 && ((.Unused not_in ws_parts && .Arch not_in ws_parts) || len(pos_paths) > 0) {
 		return _emit_lint_ok_summary(io_ctx.stdout, 0, 0, 0, json_mode)
 	}
 
@@ -330,6 +338,7 @@ _cmd_lint :: proc(
 			lib_dir            = lib_dir,
 			entry_points       = cfg.lint.entry_points,
 			ignore             = cfg.workspace.ignore,
+			boundaries         = cfg.boundaries,
 			base_rules         = base_rules,
 			parts              = ws_parts,
 			fix_mode           = fix_mode,
@@ -510,6 +519,8 @@ _parse_only_parts :: proc "contextless" (raw: string) -> (mask: lint_core.Lint_D
 			mask += {.Typos}
 		case "unused":
 			mask += {.Unused}
+		case "arch":
+			mask += {.Arch}
 		case "plugins":
 			mask += {.Plugins}
 		case:

@@ -267,6 +267,15 @@ compute_config_diff :: proc(
 		}
 	}
 
+	// 2b. [[boundaries]] entries (always informational Customized; also check unknown boundary keys).
+	if bd_entry, has_bd := toml.table_get(proj_root, "boundaries"); has_bd {
+		if bd_entry.value.kind != .Array {
+			diff.has_schema_errors = true
+		} else {
+			_diff_boundaries(&diff, &items, bd_entry.value.array, allocator)
+		}
+	}
+
 	// 3. Unknown / deprecated top-level sections & keys (sorted lexicographically).
 	_collect_unknown_root_entries(&diff, &items, proj_root, allocator)
 
@@ -380,7 +389,7 @@ _collect_unknown_root_entries :: proc(
 	defer delete(unknown_indices)
 
 	for &entry, idx in root.entries {
-		if entry.key == "overrides" {
+		if entry.key == "overrides" || entry.key == "boundaries" {
 			continue
 		}
 		if _, found := find_section_spec(entry.key); found {
@@ -592,6 +601,70 @@ _diff_overrides :: proc(
 					_push_diff_item(diff, items, Config_Diff_Item{
 						category    = .Unknown_Or_Deprecated,
 						section     = "overrides",
+						key         = owned_k,
+						current_val = cur_str,
+					})
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+_diff_boundaries :: proc(
+	diff: ^Config_Diff,
+	items: ^[dynamic]Config_Diff_Item,
+	bd_array: []toml.Value,
+	allocator: mem.Allocator,
+) {
+	for &elem, i in bd_array {
+		if elem.kind != .Table || elem.table == nil {
+			continue
+		}
+		tbl := elem.table
+
+		// Emit informational Customized entry for each [[boundaries]] rule.
+		idx_buf: [24]u8 = ---
+		idx_str := strconv.write_int(idx_buf[:], i64(i), 10)
+		key_sb: strings.Builder
+		strings.builder_init(&key_sb, allocator)
+		strings.write_byte(&key_sb, '[')
+		strings.write_string(&key_sb, idx_str)
+		strings.write_byte(&key_sb, ']')
+		owned_bd_key := _clone_str_arena(&diff.arena, strings.to_string(key_sb))
+		strings.builder_destroy(&key_sb)
+
+		from_val_str := ""
+		if from_entry, has_from := toml.table_get(tbl, "from"); has_from {
+			from_val_str = _format_toml_value_arena(&diff.arena, &from_entry.value, allocator)
+		}
+		_push_diff_item(diff, items, Config_Diff_Item{
+			category    = .Customized,
+			section     = "boundaries",
+			key         = owned_bd_key,
+			current_val = from_val_str,
+		})
+
+		// Detect unknown keys inside [[boundaries]].
+		unknown_sub, u_err := make([dynamic]int, 0, 4, allocator)
+		if u_err == .None {
+			defer delete(unknown_sub)
+			for &sub, si in tbl.entries {
+				switch sub.key {
+				case "name", "from", "deny", "allow", "ignore_type_only":
+				case:
+					_, _ = append(&unknown_sub, si)
+				}
+			}
+			if len(unknown_sub) > 0 {
+				_sort_entry_indices(tbl, unknown_sub[:])
+				for si in unknown_sub {
+					sub := &tbl.entries[si]
+					owned_k := _clone_str_arena(&diff.arena, sub.key)
+					cur_str := _format_toml_value_arena(&diff.arena, &sub.value, allocator)
+					_push_diff_item(diff, items, Config_Diff_Item{
+						category    = .Unknown_Or_Deprecated,
+						section     = "boundaries",
 						key         = owned_k,
 						current_val = cur_str,
 					})

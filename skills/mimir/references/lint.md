@@ -3,18 +3,19 @@
 ## 1. Preconditions, Flags & Exit Codes
 
 ```bash
-mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--list-rules] [--config <path>] [--threads <N>] [--json]
+mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--no-arch] [--list-rules] [--config <path>] [--threads <N>] [--json]
 ```
 
 - Requires a valid `mimir.toml` containing a `[lint]` section (missing config or missing `[lint]` exits `2` on `stderr`). `--list-rules` works without `mimir.toml`.
 - **Execution & auto-fix flags:**
   - `--fix`: applies `.Safe` fixes in place using a bounded multi-pass convergence loop (up to 10 passes) with atomic multi-edit validation, XXH3 cycle detection, and syntax non-regression rollback. Never applies `.Suggestion` or `.Dangerous` edits.
   - `--fix-unsafe`: applies `.Safe` and `.Suggestion` fixes in place (never `.Dangerous`), using the same multi-pass cycle and syntax-regression guards.
-  - `--only <parts>`: run only the comma-separated subset of subsystems from `rules`, `type-aware`, `typos`, `unused`, `plugins`.
+  - `--only <parts>`: run only the comma-separated subset of subsystems from `rules`, `type-aware`, `typos`, `unused`, `arch`, `plugins`.
   - `--no-type-aware`: disable `ts/*` type-aware rules for this run (overrides `lint.type_aware`).
   - `--no-typos`: disable `typos/no-misspelling` for this run (overrides `lint.typos`).
   - `--no-unused`: disable project-wide `unused/*` (Knip) analysis for this run (overrides `lint.unused`).
-  - `--list-rules`: print compact `code | rule | domain | default | fix | summary` table of all 95 built-in rules to `stdout` and exit `0`.
+  - `--no-arch`: disable project-wide `arch/*` cycle and boundary guardrails for this run.
+  - `--list-rules`: print compact `code | rule | domain | default | fix | summary` table of all 97 built-in rules to `stdout` and exit `0`.
   - `--config <path>`: explicit `mimir.toml` path (skips upward discovery).
   - `--threads <N>`: override `workspace.threads` (`0..=256`, `0 = auto`).
   - `--json`: emit strict RFC 8259 minified JSONL diagnostics on `stdout` (identical schema to `mimir check --json`; empty `stdout` on 0 diagnostics).
@@ -29,9 +30,9 @@ mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] 
 
 ## 2. Strict-by-Default Philosophy (Zero Presets)
 
-- **All 95 built-in rules are active by default** at their canonical severity (`error` or `warn`). There is **no** `preset`, `extends`, or `recommended` key.
+- **All 97 built-in rules are active by default** at their canonical severity (`error` or `warn`). There is **no** `preset`, `extends`, or `recommended` key.
 - Adjust or disable rules explicitly under `[lint.rules]` or per-glob under `[[overrides]]` `[overrides.lint.rules]` using `"off"`, `"warn"`, or `"error"`.
-- **Supported rule keys:** exact rule name (`"no-explicit-any"`), `"*"`, domain globs (`"security/*"`, `"ts/*"`, `"html/*"`, `"css/*"`, `"svelte/*"`, `"astro/*"`, `"perf/*"`, `"unused/*"`, `"typos/*"`, `"lint/*"`, `"plugin/*"`), or `"plugin/<name>"`. Unknown keys fail with `lint/unknown-rule` and a closest-match suggestion (Levenshtein distance `<= 2`).
+- **Supported rule keys:** exact rule name (`"no-explicit-any"`), `"*"`, domain globs (`"security/*"`, `"ts/*"`, `"html/*"`, `"css/*"`, `"svelte/*"`, `"astro/*"`, `"perf/*"`, `"unused/*"`, `"arch/*"`, `"typos/*"`, `"lint/*"`, `"plugin/*"`), or `"plugin/<name>"`. Unknown keys fail with `lint/unknown-rule` and a closest-match suggestion (Levenshtein distance `<= 2`).
 
 ```toml
 [lint]
@@ -68,10 +69,11 @@ typos = false
 ### Subsystem Contracts
 - **Type-aware (`ts/*`):** Powered by Mimir's native TypeScript typechecker. Works **with or without** a `[check]` section: when `[check]` is omitted, Mimir typechecks the discovered TS/JSX/TSX/Svelte/Astro files directly (auto-enabling Svelte/Astro/JSX from file extensions); when `[check]` is present, it also inherits `[check].tsconfig`, `skip_lib_check`, and framework flags.
 - **Unused / Knip (`unused/*`):** Project-wide module and dependency reachability across single packages and monorepo workspaces (`package.json`, `pnpm-workspace.yaml`, `tsconfig.json`, CSS `@import`, Svelte/Astro imports). When explicit `[paths...]` are passed to `mimir lint`, Knip still analyzes the full project graph (preventing false unused positives from omitted importers) and filters emitted diagnostics to the requested target paths. Automatic entry points include `package.json` (`main`, `module`, `types`, `typings`, `svelte`, `browser`, `bin`, `exports`, and local scripts referenced in `scripts`), root `*.config.*`, `*.test.*`/`*.spec.*`, SvelteKit (`src/routes/**/+*`, `src/hooks.*`, `src/params/*`, `src/service-worker.*`), Astro (`src/pages/**`, `src/middleware.*`, `src/content/config.*`, `src/content.config.*`, `src/actions/index.*`), and default root entries (`index.*`, `src/index.*`, `src/main.*` when `entry_points = []`). Declare extra entries via `[lint].entry_points`.
+- **Architecture Guardrails (`arch/*`):** Shares the exact same single-parse resolved project module graph as `unused/*` (and runs independently even when `[lint].unused = false`). `arch/no-cycles` (`X17501`) uses iterative Tarjan SCC (`O(V + E)`) over runtime edges only (`import type` back-edges produce zero false positives) and reports one deterministic canonical shortest cycle per SCC starting at the lexicographically smallest relative path. `arch/no-boundary-violation` (`X17502`) enforces declarative top-level `[[boundaries]]` rules in `mimir.toml`.
 - **Typos (`typos/no-misspelling`):** Case-preserving misspelling checks on identifiers, string literals, comments, and markup text. Whitelist project/domain terms in `[lint].ignore_words`.
 - **Plugins (`plugin/*`):** Native compiled Odin shared libraries under `.mimir/plugins/*.odin`; see [Native Odin Plugins Reference](./plugins.md).
 
-## 4. Complete Built-In Rule Catalog (95 Rules)
+## 4. Complete Built-In Rule Catalog (97 Rules)
 
 ### JS/TS Correctness (`X10001..X10018`)
 
@@ -208,6 +210,13 @@ typos = false
 | `X17007` | `unused/duplicate-exports` | `warn` | `none` | Report symbols exported multiple times from the same module. |
 | `X17008` | `unused/unresolved-imports` | `error` | `none` | Report module import specifiers that cannot be resolved. |
 
+### Architecture Guardrails (`X17501..X17502`)
+
+| Code | Rule | Default | Fix | Summary |
+|---|---|---|---|---|
+| `X17501` | `arch/no-cycles` | `error` | `none` | Disallow circular runtime module dependencies (skips `import type` back-edges; Tarjan SCC `O(V + E)`). |
+| `X17502` | `arch/no-boundary-violation` | `error` | `none` | Enforce declarative `[[boundaries]]` module import rules in `mimir.toml`. |
+
 ## 5. Inline Suppressions
 
 Supported in `// ...`, `/* ... */`, and `<!-- ... -->` comments (string and template literal contents are ignored). All 5 directive forms accept an optional comma- or space-separated rule list (omit or use `*` for all lint rules) and an optional `-- reason` suffix:
@@ -225,7 +234,7 @@ void initLegacy();
 <!-- mimir-lint-disable-file html/require-img-alt -- generated email template -->
 ```
 
-- **Allowed patterns:** exact rule name (`no-undef`), `*`, domain globs (`security/*`, `ts/*`, `html/*`, `css/*`, `svelte/*`, `astro/*`, `perf/*`, `unused/*`, `typos/*`, `lint/*`, `plugin/*`), or `plugin/<name>`.
+- **Allowed patterns:** exact rule name (`no-undef`), `*`, domain globs (`security/*`, `ts/*`, `html/*`, `css/*`, `svelte/*`, `astro/*`, `perf/*`, `unused/*`, `arch/*`, `typos/*`, `lint/*`, `plugin/*`), or `plugin/<name>`.
 - **Scope boundary:** Suppressions apply **only** to lint diagnostics (`X10001..X18999`). They **never** suppress lexer (`L*`), parser (`P*`), semantic (`S*`), typechecker (`T*`), framework host (`H*`), formatter (`F*`), markup (`M*`), or CSS (`C*`) diagnostics.
 - **Self-checking directives:**
   - Unrecognized rule names emit `X12998` (`lint/unknown-suppression`) with a `.Suggestion` fix when a valid rule name is within edit distance `<= 2`.

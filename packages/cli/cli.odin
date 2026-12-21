@@ -88,16 +88,17 @@ REGISTERED_COMMANDS := [11]Command_Meta{
 	{
 		id      = .Lint,
 		name    = "lint",
-		summary = "Lint JS/TS/Svelte/Astro/HTML/CSS/data files (rules, type-aware, typos, unused, plugins)",
-		usage   = "mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--list-rules] [--config <path>] [--threads <N>] [--json]",
+		summary = "Lint JS/TS/Svelte/Astro/HTML/CSS/data files (rules, type-aware, typos, unused, arch, plugins)",
+		usage   = "mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--no-arch] [--list-rules] [--config <path>] [--threads <N>] [--json]",
 		details = "flags:\n" +
 			"  --fix            Apply safe auto-fixes in place\n" +
 			"  --fix-unsafe     Apply safe and suggestion auto-fixes in place\n" +
-			"  --only <parts>   Run subset of: rules,type-aware,typos,unused,plugins\n" +
+			"  --only <parts>   Run subset of: rules,type-aware,typos,unused,arch,plugins\n" +
 			"  --no-type-aware  Disable type-aware ts/* rules\n" +
 			"  --no-typos       Disable typos/no-misspelling\n" +
 			"  --no-unused      Disable project-wide unused/* (Knip) analysis\n" +
-			"  --list-rules     Print all 95 built-in rules and exit 0\n" +
+			"  --no-arch        Disable project-wide arch/* cycle and boundary checks\n" +
+			"  --list-rules     Print all 97 built-in rules and exit 0\n" +
 			"  --config <path>  Explicit path to mimir.toml\n" +
 			"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
 			"  --json           Output diagnostics as mimir:diag JSONL\n" +
@@ -166,7 +167,7 @@ REGISTERED_COMMANDS := [11]Command_Meta{
 		name    = "schema",
 		summary = "Print strict mimir.toml schema [section]",
 		usage   = "mimir schema [section]",
-		details = "sections: workspace, check, fmt, lint, map, overrides (omit for all)\n" +
+		details = "sections: workspace, check, fmt, lint, map, overrides, boundaries (omit for all)\n" +
 			"flags:\n" +
 			"  -h, --help  Show help\n",
 	},

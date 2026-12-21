@@ -36,19 +36,25 @@ DEFAULT_WALK_IGNORES := [?]string{
 
 // Run whole-project Knip unused-code analysis (all 8 `unused/*` diagnostic classes: X17001..=X17008).
 // Accepts an optional reusable P11 `scratch_arena` for temporary parsing/graph state.
+// When `out_graph != nil`, also populates `out_graph^` with the resolved `Project_Graph` from the
+// same single parse & resolution pass (zero duplicate file parsing for downstream `arch/*` passes).
 // Release the returned `Unused_Result` with `unused_result_destroy`.
 @(require_results)
 analyze_unused :: proc(
 	opts: Unused_Options,
 	scratch_arena: ^arena.Arena = nil,
+	out_graph: ^Project_Graph = nil,
 ) -> Unused_Result {
 	res: Unused_Result
 	if len(opts.root_dir) == 0 {
 		return res
 	}
 
-	// Quick exit if all 8 `unused/*` rules are disabled.
+	// Quick exit if all 8 `unused/*` rules are disabled (still populate `out_graph` if requested).
 	if !_any_unused_rule_enabled(opts.rules) {
+		if out_graph != nil {
+			out_graph^ = build_project_graph(opts, scratch_arena)
+		}
 		return res
 	}
 
@@ -174,6 +180,9 @@ analyze_unused :: proc(
 
 	// 8. Build module graph, run reachability BFS, and propagate demand-driven export usages.
 	graph_out := build_and_propagate_graph(scratch, pkgs, source_files, file_index_by_abs)
+	if out_graph != nil {
+		_export_project_graph(out_graph, root_dir, source_files, scratch)
+	}
 
 	// 9. Emit all 8 diagnostic classes respecting `opts.rules` severities.
 	diags, _ := make([dynamic]Unused_Diagnostic, 0, 32, out_alloc)
@@ -227,6 +236,228 @@ analyze_unused :: proc(
 
 	res.diagnostics = diags[:]
 	return res
+}
+
+// Build a standalone resolved `Project_Graph` without running Knip entry-point or export-usage analysis.
+// Used by `arch/*` guardrails when `unused/*` is disabled. Release with `project_graph_destroy`.
+@(require_results)
+build_project_graph :: proc(
+	opts: Unused_Options,
+	scratch_arena: ^arena.Arena = nil,
+) -> Project_Graph {
+	g: Project_Graph
+	if len(opts.root_dir) == 0 {
+		return g
+	}
+
+	if a_err := arena.init(&g._arena, {
+		mode         = .Growing_VM,
+		reserve_size = 2 * mem.Megabyte,
+	}); a_err != nil {
+		g.oom_hit = true
+		return g
+	}
+
+	// P11 reusable scratch arena with aliasing guard against `g._arena`.
+	owned_scratch: arena.Arena
+	scratch := scratch_arena
+	owns_scratch := false
+	if scratch == nil || scratch == &g._arena {
+		if s_err := arena.init(&owned_scratch, {
+			mode         = .Growing_VM,
+			reserve_size = 4 * mem.Megabyte,
+		}); s_err != nil {
+			g.oom_hit = true
+			return g
+		}
+		scratch = &owned_scratch
+		owns_scratch = true
+	}
+	defer if owns_scratch {
+		arena.destroy(&owned_scratch)
+	}
+
+	scratch_tmp := arena.temp_begin(scratch)
+	defer arena.temp_end(scratch_tmp)
+
+	scratch_alloc := arena.allocator(scratch)
+
+	abs_root_raw, abs_err := os.get_absolute_path(opts.root_dir, scratch_alloc)
+	if abs_err != nil || len(abs_root_raw) == 0 {
+		return g
+	}
+	root_dir := resolver.normalize_path(&g._arena, abs_root_raw)
+	for len(root_dir) > 1 && root_dir[len(root_dir) - 1] == '/' {
+		root_dir = root_dir[:len(root_dir) - 1]
+	}
+	g.root_dir = root_dir
+
+	all_rel_paths, source_files := _collect_project_files(scratch, scratch, root_dir, opts)
+	pkgs, ws_ok := discover_workspaces(scratch, scratch, root_dir, all_rel_paths)
+	if !ws_ok || len(pkgs) == 0 {
+		g.oom_hit = true
+		return g
+	}
+
+	file_index_by_abs := make(map[string]int, len(source_files) * 2 + 8, scratch_alloc)
+	for &f, fi in source_files {
+		pi := _find_owning_workspace(pkgs, f.abs_path)
+		f.pkg_idx = pi
+		f.pkg_rel_path = _compute_pkg_rel_path(pkgs[pi].dir, f.abs_path)
+		file_index_by_abs[f.abs_path] = fi
+	}
+
+	preparsed_by_abs := make(map[string]^Preparsed_File, len(opts.preparsed_files) + 4, scratch_alloc)
+	for &pf in opts.preparsed_files {
+		if len(pf.path) == 0 {
+			continue
+		}
+		norm := resolver.normalize_path(scratch, pf.path)
+		if !str_has_prefix(norm, "/") {
+			norm = resolver.join_path(scratch, root_dir, norm)
+		}
+		preparsed_by_abs[norm] = &pf
+	}
+
+	// Extract imports into a temporary arena so `scratch` can be rewound per file via `extract_file_module_info`.
+	info_arena: arena.Arena
+	if i_err := arena.init(&info_arena, {
+		mode         = .Growing_VM,
+		reserve_size = 2 * mem.Megabyte,
+	}); i_err != nil {
+		g.oom_hit = true
+		return g
+	}
+	defer arena.destroy(&info_arena)
+
+	for &f in source_files {
+		pf := preparsed_by_abs[f.abs_path]
+		extract_file_module_info(&info_arena, scratch, &f, pf)
+	}
+
+	_ = build_and_propagate_graph(scratch, pkgs, source_files, file_index_by_abs, resolve_only = true)
+	_populate_project_graph_into(&g, root_dir, source_files, scratch)
+	return g
+}
+
+@(private = "file")
+_Edge_Dedup_Key :: struct {
+	target_file: int,
+	start:       u32,
+	end:         u32,
+}
+
+@(private = "file")
+_export_project_graph :: proc(
+	dst: ^Project_Graph,
+	root_dir: string,
+	source_files: []File_Module_Info,
+	scratch: ^arena.Arena,
+) {
+	if dst == nil {
+		return
+	}
+	if a_err := arena.init(&dst._arena, {
+		mode         = .Growing_VM,
+		reserve_size = 2 * mem.Megabyte,
+	}); a_err != nil {
+		dst.oom_hit = true
+		return
+	}
+	if r, rerr := arena.alloc_string(&dst._arena, root_dir); rerr == nil {
+		dst.root_dir = r
+	} else {
+		dst.oom_hit = true
+		return
+	}
+	_populate_project_graph_into(dst, dst.root_dir, source_files, scratch)
+}
+
+@(private = "file")
+_populate_project_graph_into :: proc(
+	dst: ^Project_Graph,
+	root_dir: string,
+	source_files: []File_Module_Info,
+	scratch: ^arena.Arena,
+) {
+	dst.root_dir = root_dir
+	n := len(source_files)
+	if n == 0 {
+		return
+	}
+
+	gfiles, ferr := arena.alloc_slice(&dst._arena, Graph_File, n)
+	if ferr != nil {
+		dst.oom_hit = true
+		return
+	}
+
+	scratch_alloc := arena.allocator(scratch)
+	tmp_edges, _ := make([dynamic]Graph_Edge, 0, 16, scratch_alloc)
+	edge_map := make(map[_Edge_Dedup_Key]int, 16, scratch_alloc)
+
+	for &f, fi in source_files {
+		owned_abs, aerr := arena.alloc_string(&dst._arena, f.abs_path)
+		owned_rel, rerr := arena.alloc_string(&dst._arena, f.rel_path)
+		if aerr != nil || rerr != nil {
+			dst.oom_hit = true
+			return
+		}
+
+		clear(&tmp_edges)
+		clear(&edge_map)
+
+		for &imp in f.imports {
+			tgt := imp.target_file
+			if tgt < 0 || tgt >= n {
+				continue
+			}
+			key := _Edge_Dedup_Key{
+				target_file = tgt,
+				start       = imp.span.start,
+				end         = imp.span.end,
+			}
+			if eidx, exists := edge_map[key]; exists {
+				// If ANY specifier on this import statement is a runtime import, the edge is runtime.
+				if !imp.is_type {
+					tmp_edges[eidx].is_type_only = false
+				}
+				continue
+			}
+			owned_spec := ""
+			if len(imp.specifier) > 0 {
+				if sp_s, serr := arena.alloc_string(&dst._arena, imp.specifier); serr == nil {
+					owned_spec = sp_s
+				}
+			}
+			edge_map[key] = len(tmp_edges)
+			_, _ = append(&tmp_edges, Graph_Edge{
+				target_file  = tgt,
+				specifier    = owned_spec,
+				span         = imp.span,
+				is_type_only = imp.is_type,
+			})
+		}
+
+		var_edges: []Graph_Edge
+		if len(tmp_edges) > 0 {
+			if es, eerr := arena.alloc_slice(&dst._arena, Graph_Edge, len(tmp_edges)); eerr == nil {
+				copy(es, tmp_edges[:])
+				var_edges = es
+			} else {
+				dst.oom_hit = true
+				return
+			}
+		}
+
+		gfiles[fi] = Graph_File{
+			abs_path = owned_abs,
+			rel_path = owned_rel,
+			edges    = var_edges,
+		}
+	}
+
+	dst.files = gfiles
 }
 
 // =============================================================================

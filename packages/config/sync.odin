@@ -1294,8 +1294,8 @@ _find_inline_table_insert_offset :: proc(
 	return pos, true
 }
 
-// Find the exact byte offset right before the first `[[overrides]]` block (keeping any directly
-// attached `# ...` comment lines immediately preceding `[[overrides]]` attached to it, while
+// Find the exact byte offset right before the first `[[overrides]]` or `[[boundaries]]` block
+// (keeping any directly attached `# ...` comment lines immediately preceding it attached, while
 // strictly respecting any leading UTF-8 BOM and never detaching line-1 `# mimir-template-sha256:`).
 @(private = "file", require_results)
 _find_first_overrides_insert_offset :: proc(
@@ -1306,19 +1306,21 @@ _find_first_overrides_insert_offset :: proc(
 	offset: int,
 	found: bool,
 ) {
-	ov_entry, ok := toml.table_get(root, "overrides")
-	if !ok || ov_entry.value.kind != .Array || len(ov_entry.value.array) == 0 {
-		return len(src), false
-	}
-
 	min_pos := len(src)
 	has_pos := false
-	for &elem in ov_entry.value.array {
-		if elem.kind == .Table && elem.table != nil && !sp.is_none(elem.table.header_span) {
-			p := int(elem.table.header_span.start)
-			if !has_pos || p < min_pos {
-				min_pos = p
-				has_pos = true
+
+	for arr_key in ([2]string{"overrides", "boundaries"}) {
+		arr_entry, ok := toml.table_get(root, arr_key)
+		if !ok || arr_entry.value.kind != .Array || len(arr_entry.value.array) == 0 {
+			continue
+		}
+		for &elem in arr_entry.value.array {
+			if elem.kind == .Table && elem.table != nil && !sp.is_none(elem.table.header_span) {
+				p := int(elem.table.header_span.start)
+				if !has_pos || p < min_pos {
+					min_pos = p
+					has_pos = true
+				}
 			}
 		}
 	}
