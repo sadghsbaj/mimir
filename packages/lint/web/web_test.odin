@@ -1,0 +1,706 @@
+#+vet explicit-allocators
+package lint_web
+
+import "core:testing"
+import "mimir:arena"
+import "mimir:diag"
+import "mimir:source"
+import sp "mimir:span"
+import css_parser "mimir_css:parser"
+import lint_core "mimir_lint:core"
+
+@(private = "file")
+_count_code :: proc(bag: ^diag.Diag_Bag, code: diag.Diag_Code) -> int {
+	n := 0
+	for d in bag.items {
+		if d.code == code {
+			n += 1
+		}
+	}
+	return n
+}
+
+@(private = "file")
+_find_code :: proc(bag: ^diag.Diag_Bag, code: diag.Diag_Code) -> (^diag.Diagnostic, bool) {
+	for &d in bag.items {
+		if d.code == code {
+			return &d, true
+		}
+	}
+	return nil, false
+}
+
+// =============================================================================
+// 1. CSS Property & Descriptor Table Invariants
+// =============================================================================
+
+@(test)
+test_css_property_table_invariants :: proc(t: ^testing.T) {
+	testing.expect(t, len(KNOWN_CSS_PROPERTIES) >= 550, "expected >= 550 standard CSS properties")
+	for i in 0 ..< len(KNOWN_CSS_PROPERTIES) {
+		prop := KNOWN_CSS_PROPERTIES[i]
+		testing.expect(t, len(prop) > 0, "empty property entry")
+		for j in 0 ..< len(prop) {
+			c := prop[j]
+			testing.expect(t, !(c >= 'A' && c <= 'Z'), "CSS property table entry must be lowercase")
+		}
+		if i > 0 {
+			prev := KNOWN_CSS_PROPERTIES[i - 1]
+			testing.expect(t, prev < prop, "KNOWN_CSS_PROPERTIES must be strictly ascending with zero duplicates")
+		}
+	}
+
+	for i in 0 ..< len(KNOWN_CSS_DESCRIPTORS) {
+		desc := KNOWN_CSS_DESCRIPTORS[i]
+		testing.expect(t, len(desc) > 0, "empty descriptor entry")
+		for j in 0 ..< len(desc) {
+			c := desc[j]
+			testing.expect(t, !(c >= 'A' && c <= 'Z'), "CSS descriptor table entry must be lowercase")
+		}
+		if i > 0 {
+			prev := KNOWN_CSS_DESCRIPTORS[i - 1]
+			testing.expect(t, prev < desc, "KNOWN_CSS_DESCRIPTORS must be strictly ascending with zero duplicates")
+		}
+	}
+
+	// Spot-check modern CSS4, Anchor, Container, View Transition, Scroll-Driven, and SVG properties.
+	modern_props := [?]string{
+		"container-type",
+		"container-name",
+		"anchor-name",
+		"position-anchor",
+		"position-area",
+		"position-try-fallbacks",
+		"view-transition-name",
+		"view-transition-class",
+		"animation-timeline",
+		"scroll-timeline-name",
+		"text-wrap",
+		"text-box-trim",
+		"field-sizing",
+		"interpolate-size",
+		"overlay",
+		"d",
+		"fill",
+		"stroke",
+		"stroke-width",
+		"paint-order",
+		"COLOR",
+	}
+	for p in modern_props {
+		testing.expect(t, is_known_css_property(p), "expected known CSS property")
+	}
+	testing.expect(t, !is_known_css_property("colr"), "misspelled property must not match")
+	testing.expect(t, !is_known_css_property("not-a-real-prop"), "unknown property must not match")
+}
+
+// =============================================================================
+// 2. HTML5 Rules + Shared Markup Security Rules
+// =============================================================================
+
+@(test)
+test_html_require_img_alt :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	src := `<!doctype html>
+<html>
+  <body>
+    <img src="hero.png">
+    <img src="ok.png" alt="Hero banner">
+    <img src="decorative.png" alt="">
+    <img src="hidden.png" aria-hidden="true">
+    <img src="pres.png" role="presentation">
+    <img src="none.png" role="none">
+  </body>
+</html>`
+	lint_html_source(src, nil, {}, &bag, nil, alloc)
+
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_REQUIRE_IMG_ALT), 1)
+	d, ok := _find_code(&bag, lint_core.DIAG_X_LINT_HTML_REQUIRE_IMG_ALT)
+	testing.expect(t, ok, "expected html/require-img-alt diagnostic")
+	if ok {
+		testing.expect_value(t, d.tag, "html/require-img-alt")
+		testing.expect_value(t, src[d.span.start:d.span.end], `<img src="hero.png">`)
+	}
+}
+
+@(test)
+test_html_no_duplicate_id :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	src := `<div id="app"></div>
+<section id="app"></section>
+<span id=""></span>
+<span id=""></span>
+<p id="item-{i}"></p>
+<p id="item-{i}"></p>
+<footer id="unique"></footer>`
+	lint_html_source(src, nil, {}, &bag, nil, alloc)
+
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_NO_DUPLICATE_ID), 1)
+	d, ok := _find_code(&bag, lint_core.DIAG_X_LINT_HTML_NO_DUPLICATE_ID)
+	testing.expect(t, ok, "expected html/no-duplicate-id diagnostic")
+	if ok {
+		testing.expect_value(t, d.tag, "html/no-duplicate-id")
+		testing.expect_value(t, d.severity, diag.Severity.Error)
+		testing.expect_value(t, len(d.labels), 1)
+		if len(d.labels) == 1 {
+			testing.expect_value(t, d.labels[0].kind, diag.Label_Kind.Prev_Decl)
+			testing.expect_value(t, src[d.labels[0].span.start:d.labels[0].span.end], `id="app"`)
+		}
+	}
+}
+
+@(test)
+test_html_security_unsafe_href_and_target_blank :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	src := `<a href="  JaVaScRiPt:alert(1)">bad1</a>
+<a href="vbscript:msgbox(1)">bad2</a>
+<iframe src="data:text/html,<script>alert(1)</script>"></iframe>
+<form action="javascript:void(0)"><button formaction="javascript:x()"></button></form>
+<a href="https://example.com" target="_blank">unsafe blank</a>
+<a href="https://example.com" target="_blank" rel="noopener">safe1</a>
+<a href="https://example.com" target="_blank" rel="external noreferrer">safe2</a>
+<a href="https://example.com" target="_blank" rel="external">missing token</a>`
+	lint_html_source(src, nil, {}, &bag, nil, alloc)
+
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_UNSAFE_HREF), 5)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_TARGET_BLANK), 2)
+
+	// Verify .Safe auto-fix on target="_blank" without rel, and NO fix when rel already exists.
+	safe_fix_count := 0
+	no_fix_count := 0
+	for &d in bag.items {
+		if d.code == lint_core.DIAG_X_LINT_SECURITY_NO_TARGET_BLANK {
+			safety, has_fix := diag.diag_fix_safety(&d)
+			if has_fix {
+				testing.expect_value(t, safety, diag.Fix_Safety.Safe)
+				safe_fix_count += 1
+			} else {
+				no_fix_count += 1
+			}
+		}
+	}
+	testing.expect_value(t, safe_fix_count, 1)
+	testing.expect_value(t, no_fix_count, 1)
+
+	// Verify applying the .Safe fix produces valid markup with rel="noopener noreferrer".
+	single_src := `<a href="https://example.com" target="_blank">go</a>`
+	bag2: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag2, {}, alloc), nil)
+	defer diag.bag_destroy(&bag2)
+
+	lint_html_source(single_src, nil, {}, &bag2, nil, alloc)
+	edits := lint_core.collect_applicable_edits(bag2.items[:], .Safe_Only, alloc, u32(len(single_src)))
+	defer if edits != nil { delete(edits, alloc) }
+	testing.expect_value(t, len(edits), 1)
+	fixed, apply_err := source.apply_edits(single_src, edits, alloc)
+	testing.expect_value(t, apply_err, nil)
+	defer delete(fixed, alloc)
+	testing.expect_value(t, fixed, `<a href="https://example.com" target="_blank" rel="noopener noreferrer">go</a>`)
+}
+
+// =============================================================================
+// 3. CSS Rules (Duplicate Declarations, Empty Blocks, Unknown Properties)
+// =============================================================================
+
+@(test)
+test_css_duplicate_declarations_and_fallback_fp_guards :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	// Intentional progressive-enhancement fallbacks MUST produce zero diagnostics.
+	fallbacks := `.hero {
+  height: 100vh;
+  height: 100dvh;
+  background: #ffffff;
+  background: linear-gradient(to bottom, #fff, #000);
+  color: rgb(255 0 0);
+  color: oklch(0.6 0.2 30);
+  display: -webkit-box;
+  display: flex;
+  position: -webkit-sticky;
+  position: sticky;
+  width: -moz-fit-content;
+  width: fit-content;
+  padding: 16px;
+  padding: env(safe-area-inset-top);
+  font-size: 16px;
+  font-size: clamp(14px, 2vw, 20px);
+  border-color: #333;
+  border-color: var(--border);
+  --Theme: light;
+  --theme: dark;
+}`
+	lint_css_source(fallbacks, nil, {}, &bag, nil, alloc)
+	testing.expect_value(t, len(bag.items), 0)
+
+	// Real accidental duplicates MUST be flagged.
+	diag.bag_reset(&bag)
+	dupes := `.bad {
+  color: red;
+  color: blue;
+  margin: 4px;
+  margin: 8px;
+  padding-top: 10px;
+  padding-top: 20px;
+  height: 100dvh;
+  height: 100dvh;
+}`
+	lint_css_source(dupes, nil, {}, &bag, nil, alloc)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_DUPLICATE_DECLARATIONS), 4)
+	d, ok := _find_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_DUPLICATE_DECLARATIONS)
+	testing.expect(t, ok, "expected duplicate declaration diag")
+	if ok {
+		testing.expect_value(t, len(d.labels), 1)
+	}
+}
+
+@(test)
+test_css_no_empty_block :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	src := `.empty {}
+.commented { /* intentionally empty */ }
+@media (min-width: 600px) {}
+@supports (display: grid) {}
+@layer reset;
+@layer utilities {}
+.nonempty { color: red; }`
+	lint_css_source(src, nil, {}, &bag, nil, alloc)
+
+	// .empty, @media, @supports, @layer utilities -> 4 empty blocks.
+	// .commented (comment FP guard) and @layer reset; (statement, not block) -> allowed!
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_EMPTY_BLOCK), 4)
+	d, ok := _find_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_EMPTY_BLOCK)
+	testing.expect(t, ok, "expected css/no-empty-block diag")
+	if ok {
+		safety, has_fix := diag.diag_fix_safety(d)
+		testing.expect(t, has_fix, "expected .Safe auto-fix on css/no-empty-block")
+		testing.expect_value(t, safety, diag.Fix_Safety.Safe)
+	}
+}
+
+@(test)
+test_css_no_unknown_property :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	src := `.card {
+  color: red;
+  --custom-token: 42px;
+  -webkit-line-clamp: 3;
+  -moz-osx-font-smoothing: grayscale;
+  container-type: inline-size;
+  anchor-name: --my-anchor;
+  view-transition-name: card;
+  text-wrap: balance;
+  colr: blue;
+  fake-prop: 1px;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("/inter.woff2") format("woff2");
+  font-display: swap;
+  unicode-range: U+0000-00FF;
+  size-adjust: 100%;
+  ascent-override: 90%;
+  descent-override: 20%;
+  line-gap-override: 0%;
+}
+@property --angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+@counter-style thumbs {
+  system: cyclic;
+  symbols: "+";
+  suffix: " ";
+  fallback: disc;
+  speak-as: bullets;
+}
+@page {
+  size: A4;
+  marks: crop;
+  bleed: 6pt;
+  margin: 1cm;
+}
+@supports (totally-future-prop: 1) {
+  .ok { display: grid; }
+}`
+	lint_css_source(src, nil, {}, &bag, nil, alloc)
+
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_UNKNOWN_PROPERTY), 2)
+	testing.expect_value(t, len(bag.items), 2)
+}
+
+@(test)
+test_css_base_offset_shifting :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	// Standalone CSS parsed at offset 0, linted with base_offset = 100.
+	css_src := `.a { colr: red; }`
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a, {mode = .Growing_VM}), nil)
+	defer arena.destroy(&a)
+
+	sf := source.Source_File{text = css_src, id = sp.Source_Id(1)}
+	res := css_parser.parse(&a, &sf, nil)
+	testing.expect(t, res.sheet != nil, "expected CSS stylesheet")
+
+	lint_css(res.sheet, css_src, &sf, Web_Lint_Options{base_offset = 100}, &bag, nil, alloc)
+	d, ok := _find_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_UNKNOWN_PROPERTY)
+	testing.expect(t, ok, "expected unknown property diagnostic")
+	if ok {
+		// "colr" is at bytes [5, 9) in css_src -> shifted to [105, 109).
+		testing.expect_value(t, d.span.start, u32(105))
+		testing.expect_value(t, d.span.end, u32(109))
+	}
+}
+
+// =============================================================================
+// 4. Svelte 5 Rules + Shared Markup Security + Embedded <style>
+// =============================================================================
+
+@(test)
+test_svelte_rules_and_debug_autofix :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	src := `<script>
+  let count = $state(0);
+  let items = $state([1, 2, 3]);
+  let obj = $state({ a: 1 });
+  let raw = $state.raw(10);
+
+  // BAD: direct mutations of $state inside $derived and $derived.by
+  const bad1 = $derived(count++);
+  const bad2 = $derived.by(() => {
+    items.push(4);
+    obj.a = 2;
+    raw += 1;
+    return count;
+  });
+
+  // GOOD: local variable mutation, shadowed local variable, and non-mutating copy sort
+  const good1 = $derived.by(() => {
+    let acc = 0;
+    acc++;
+    return acc + count;
+  });
+  const good2 = $derived.by(() => {
+    let count = 5;
+    count += 1;
+    return count;
+  });
+  const good3 = $derived.by(() => {
+    return [...items].sort();
+  });
+  const good4 = $derived(items.slice().reverse());
+</script>
+
+{#each items as item}
+  <p>{item}</p>
+{/each}
+
+{#each items as item (item)}
+  <p id="item-{item}">{item}</p>
+{/each}
+
+{@debug count}
+{@html raw}
+<img src="x.png" />
+<img {...props} />
+<a href="javascript:alert(1)" target="_blank">bad</a>
+
+<style>
+  .box { colr: red; }
+</style>`
+
+	lint_svelte_source(src, nil, {}, &bag, nil, alloc)
+
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_REQUIRE_EACH_KEY), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_STATE_MUTATED_IN_DERIVED), 4)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_DEBUG_TAG), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_INNER_HTML), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_REQUIRE_IMG_ALT), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_UNSAFE_HREF), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_TARGET_BLANK), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_UNKNOWN_PROPERTY), 1)
+
+	// Verify embedded <style> span points to exact "colr" slice in the host Svelte source!
+	css_diag, css_ok := _find_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_UNKNOWN_PROPERTY)
+	testing.expect(t, css_ok, "expected CSS diagnostic from Svelte <style>")
+	if css_ok {
+		testing.expect_value(t, src[css_diag.span.start:css_diag.span.end], "colr")
+	}
+
+	// Verify {@debug count} .Safe auto-fix deletes the exact tag!
+	dbg_diag, dbg_ok := _find_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_DEBUG_TAG)
+	testing.expect(t, dbg_ok, "expected svelte/no-debug-tag diag")
+	if dbg_ok {
+		safety, has_fix := diag.diag_fix_safety(dbg_diag)
+		testing.expect(t, has_fix, "expected .Safe fix on {@debug}")
+		testing.expect_value(t, safety, diag.Fix_Safety.Safe)
+		edits := diag.diag_fix_edits(dbg_diag)
+		testing.expect_value(t, len(edits), 1)
+		if len(edits) == 1 {
+			testing.expect_value(t, src[edits[0].span.start:edits[0].span.end], "{@debug count}")
+			testing.expect_value(t, edits[0].replacement, "")
+		}
+	}
+}
+
+// =============================================================================
+// 5. Astro Rules + Shared Markup Security + Embedded <style>
+// =============================================================================
+
+@(test)
+test_astro_unused_define_vars :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	src := `---
+const usedVar = "hello";
+const unusedVar = "bye";
+const primary = "#00f";
+const unusedColor = "#f00";
+---
+<div class="box">Hi</div>
+
+<script define:vars={{ usedVar, unusedVar }}>
+  console.log(usedVar);
+</script>
+
+<style define:vars={{ primary, unusedColor }}>
+  .box {
+    color: var(--primary);
+  }
+</style>`
+
+	lint_astro_source(src, nil, {}, &bag, nil, alloc)
+
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS), 2)
+	found_unused_js := false
+	found_unused_css := false
+	for d in bag.items {
+		if d.code == lint_core.DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS {
+			if d.found == "unusedVar" {
+				found_unused_js = true
+			} else if d.found == "unusedColor" {
+				found_unused_css = true
+			}
+		}
+	}
+	testing.expect(t, found_unused_js, "expected unusedVar flagged in <script define:vars>")
+	testing.expect(t, found_unused_css, "expected unusedColor flagged in <style define:vars>")
+}
+
+@(test)
+test_astro_non_serializable_client_props_and_security :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	src := `---
+import Widget from "./Widget.astro";
+import Island from "./Island.tsx";
+const rawHtml = "<b>hi</b>";
+const props = { alt: "x" };
+---
+<!-- Static Astro component (no client:*): functions & Maps ARE allowed! -->
+<Widget onClick={() => console.log("ok")} data={new Map()} sym={Symbol("ok")} />
+
+<!-- Hydrated client:* islands: non-serializable props MUST be flagged! -->
+<Island
+  client:load
+  title="ok"
+  count={42}
+  onClick={() => {}}
+  handler={function() {}}
+  sym={Symbol("id")}
+  cache={new Map()}
+  tags={new Set()}
+  wm={new WeakMap()}
+  ws={new WeakSet()}
+  wr={new WeakRef({})}
+  ctor={class {}}
+/>
+
+<div set:html={rawHtml}></div>
+<img src="a.png" />
+<img {...props} />
+<a href="javascript:alert(1)" target="_blank">x</a>
+
+<style>
+  .empty {}
+</style>`
+
+	lint_astro_source(src, nil, {}, &bag, nil, alloc)
+
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 9)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_INNER_HTML), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_REQUIRE_IMG_ALT), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_UNSAFE_HREF), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_TARGET_BLANK), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_EMPTY_BLOCK), 1)
+
+	// Verify embedded <style> diagnostic span matches exact `{}` in host Astro source!
+	css_diag, css_ok := _find_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_EMPTY_BLOCK)
+	testing.expect(t, css_ok, "expected css/no-empty-block from Astro <style>")
+	if css_ok {
+		testing.expect_value(t, src[css_diag.span.start:css_diag.span.end], "{}")
+	}
+}
+
+// =============================================================================
+// 6. Reusable scratch_arena (P11) + Rule Config Overrides + Memory Safety
+// =============================================================================
+
+@(test)
+test_reusable_scratch_arena_and_rule_config :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	scratch: arena.Arena
+	testing.expect_value(t, arena.init(&scratch, {mode = .Growing_VM}), nil)
+	defer arena.destroy(&scratch)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	// Run all 4 source linters repeatedly with the same scratch_arena and verify zero leaks / dirty-state bugs.
+	for _ in 0 ..< 4 {
+		diag.bag_reset(&bag)
+		lint_html_source(`<img src="x.png"><div id="a"></div><div id="a"></div>`, nil, {}, &bag, &scratch, alloc)
+		testing.expect_value(t, len(bag.items), 2)
+
+		diag.bag_reset(&bag)
+		lint_css_source(`.x { colr: red; } .y {}`, nil, {}, &bag, &scratch, alloc)
+		testing.expect_value(t, len(bag.items), 2)
+
+		diag.bag_reset(&bag)
+		lint_svelte_source(`{@debug x}<style>.z { badprop: 1; }</style>`, nil, {}, &bag, &scratch, alloc)
+		testing.expect_value(t, len(bag.items), 2)
+
+		diag.bag_reset(&bag)
+		lint_astro_source(`<div set:html={x}></div><style>.w {}</style>`, nil, {}, &bag, &scratch, alloc)
+		testing.expect_value(t, len(bag.items), 2)
+	}
+
+	// Verify scratch arena rewound completely after temp_end.
+	testing.expect_value(t, arena.total_used(&scratch), uint(0))
+
+	// Verify disabling a rule via Rule_Config suppresses its diagnostic.
+	cfg := lint_core.default_rule_config()
+	cfg.severities[.Html_Require_Img_Alt] = .Off
+	diag.bag_reset(&bag)
+	lint_html_source(`<img src="x.png">`, nil, Web_Lint_Options{rules = &cfg}, &bag, &scratch, alloc)
+	testing.expect_value(t, len(bag.items), 0)
+}
+
+@(test)
+test_edge_cases_security_and_svelte_ts_and_astro_directives :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	// HTML edge cases: entity-obfuscated javascript: URL, SVG xlink:href, <area target="_blank">,
+	// triple duplicate id (2nd and 3rd both point to 1st).
+	html_src := `<a href="java&#x09;script:alert(1)">obfuscated</a>
+<svg><a xlink:href="javascript:void(0)"></a></svg>
+<map><area href="https://example.com" TARGET="_BLANK" /></map>
+<div id="dup"></div><p id="dup"></p><span id="dup"></span>`
+	lint_html_source(html_src, nil, {}, &bag, nil, alloc)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_UNSAFE_HREF), 2)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_TARGET_BLANK), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_NO_DUPLICATE_ID), 2)
+
+	// Svelte TS runes edge cases: Map/Set mutators, delete, local array push allowed, dynamic id skipped.
+	diag.bag_reset(&bag)
+	svelte_src := `<script lang="ts">
+  let map = $state<Map<string, number>>(new Map());
+  let list = $state<number[]>([]);
+  let rec = $state<{ a?: number }>({});
+
+  const bad = $derived.by(() => {
+    map.set("k", 1);
+    map.delete("k");
+    map.clear();
+    list.splice(0, 1);
+    list.sort();
+    delete rec.a;
+    return 0;
+  });
+
+  const ok = $derived.by(() => {
+    const tmp: number[] = [];
+    tmp.push(1);
+    tmp.sort();
+    return tmp.length;
+  });
+</script>
+<div id={dynamicId}></div>
+<div id={dynamicId}></div>`
+	lint_svelte_source(svelte_src, nil, {}, &bag, nil, alloc)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_STATE_MUTATED_IN_DERIVED), 6)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_NO_DUPLICATE_ID), 0)
+
+	// Astro edge cases: comments/strings/member-access do not count as define:vars uses,
+	// shorthand object property DOES count, all client:* directives checked, serializable props allowed.
+	diag.bag_reset(&bag)
+	astro_src := `---
+import Island from "./Island.tsx";
+const usedShort = 1;
+const onlyComment = 2;
+const onlyMember = 3;
+const cssCommentOnly = "red";
+---
+<div id={` + "`item-${usedShort}`" + `}></div>
+<div id={` + "`item-${usedShort}`" + `}></div>
+<Island client:idle ok={new Date()} cfg={{ cb: () => {} }} />
+<Island client:visible fn={() => 1} />
+<Island client:media="(max-width: 600px)" s={Symbol("a")} />
+<Island client:only="react" m={new Map()} />
+
+<script define:vars={{ usedShort, onlyComment, onlyMember }}>
+  // onlyComment
+  const obj = { usedShort };
+  console.log("onlyComment", obj.onlyMember);
+</script>
+
+<style define:vars={{ cssCommentOnly }}>
+  /* var(--cssCommentOnly) */
+  .a { color: blue; }
+</style>`
+	lint_astro_source(astro_src, nil, {}, &bag, nil, alloc)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_NO_DUPLICATE_ID), 0)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 4)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS), 3)
+}
