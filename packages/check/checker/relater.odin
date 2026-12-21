@@ -127,8 +127,19 @@ check_type_assignable_to :: proc(
 	if _relate_entry(c, source, target, .Assignable, true) != .False {
 		return true
 	}
+	_emit_assign_mismatch(c, source, target, c.relater.mismatch, file_id, span, diag_code)
+	return false
+}
 
-	m := c.relater.mismatch
+@(private = "package")
+_emit_assign_mismatch :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	m: Mismatch_Info,
+	file_id: binder.File_Id,
+	span: sp.Span,
+	diag_code: diag.Diag_Code = diag.DIAG_T_TYPE_NOT_ASSIGNABLE,
+) {
 	if m.has_mismatch && m.excess_prop {
 		prop_str := atom_str(c, m.prop_name)
 		emit_diag(
@@ -141,7 +152,7 @@ check_type_assignable_to :: proc(
 			prop_str,
 			"object literal may only specify known properties",
 		)
-		return false
+		return
 	}
 	if m.has_mismatch && m.weak_type {
 		emit_assign_error(
@@ -154,12 +165,13 @@ check_type_assignable_to :: proc(
 			"weak_type_no_common_props",
 			"type has no properties in common with weak target type",
 		)
-		return false
+		return
 	}
 
 	hint := ""
 	if m.has_mismatch {
-		path_str := _fmt_mismatch_path(c, &m)
+		m_copy := m
+		path_str := _fmt_mismatch_path(c, &m_copy)
 		if m.missing_prop && len(path_str) > 0 {
 			hint = _fmt_arena_pair(c, "missing property: ", path_str)
 		} else if m.private_mismatch && len(path_str) > 0 {
@@ -175,14 +187,13 @@ check_type_assignable_to :: proc(
 		tag = "class_implements_mismatch"
 	}
 	emit_assign_error(c, file_id, span, diag_code, source, target, tag, hint)
-	return false
 }
 
 // =============================================================================
 // Core Relater Dispatch
 // =============================================================================
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _relate_entry :: proc(
 	c: ^Checker,
 	source, target: ct.Type_Id,
@@ -192,6 +203,9 @@ _relate_entry :: proc(
 	// Fast path before touching relater stacks (re-entrant safe).
 	if len(c.relater.source_stack) == 0 {
 		if simple := is_simple_type_related_to(c, source, target, kind); simple != .Unknown {
+			if simple == .False && report {
+				c.relater.mismatch = {}
+			}
 			return simple
 		}
 		c.relater.mismatch = {}

@@ -376,7 +376,7 @@ const accent = "#059669";
 	low := _lower_and_verify(t, &a, src, "Page.astro")
 	testing.expect(t, strings.contains(low.ts_text, "__mimir_astro_directive_client_visible({ rootMargin: \"100px\" });"))
 	testing.expect(t, strings.contains(low.ts_text, "__mimir_astro_slot_attr(\"header\");"))
-	testing.expect(t, strings.contains(low.ts_text, "Card({title, count: 3, empty: (void 0), tpl: `hi ${title}`});"))
+	testing.expect(t, strings.contains(low.ts_text, "__mimir_astro_comp(Card, {title, count: 3, empty: (void 0), tpl: `hi ${title}`});"))
 	testing.expect(t, strings.contains(low.ts_text, "@ts-expect-error"))
 	testing.expect(t, strings.contains(low.ts_text, "__mimir_astro_directive_define_vars({ accent });"))
 	testing.expect(t, !strings.contains(low.ts_text, "not_an_expr"), "is:raw children must not be lowered as JS")
@@ -422,6 +422,38 @@ const count = 5;
 	testing.expect(t, strings.contains(low.ts_text, "const count = __mimir_dv"), "define:vars key re-bound with frontmatter type")
 	testing.expect(t, !strings.contains(low.ts_text, "schema.org"), "JSON script skipped")
 	testing.expect(t, !strings.contains(low.ts_text, "not even valid JS"), "is:raw script skipped")
+}
+
+// =============================================================================
+// 7b. Multi-Host Island Lowering (`__mimir_astro_comp`, Children, Directives)
+// =============================================================================
+
+@(test)
+test_lower_island_components_stmt_and_expr_mode :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	src := `---
+import CounterIsland from "../components/CounterIsland.svelte";
+import PanelIsland from "../components/PanelIsland.svelte";
+const show = true;
+---
+<CounterIsland client:load initialCount={3} label="Clicks" transition:name="ctr" slot="main" />
+<PanelIsland client:visible title="Box">
+	<p>Slot child</p>
+</PanelIsland>
+{show && <CounterIsland client:idle initialCount={7} />}
+`
+	low := _lower_and_verify(t, &a, src, "src/pages/islands.astro")
+	testing.expect(t, strings.contains(low.ts_text, "__mimir_astro_comp(CounterIsland, {initialCount: 3, label: \"Clicks\"});"))
+	testing.expect(t, strings.contains(low.ts_text, "__mimir_astro_comp(PanelIsland, {title: \"Box\"}, true);"))
+	testing.expect(t, strings.contains(low.ts_text, "__mimir_astro_comp(CounterIsland, {initialCount: 7})"))
+	testing.expect(t, strings.contains(low.ts_text, "__mimir_astro_directive_client_load(true);"))
+	testing.expect(t, strings.contains(low.ts_text, "__mimir_astro_directive_transition_name(\"ctr\");"))
+	testing.expect(t, strings.contains(low.ts_text, "__mimir_astro_slot_attr(\"main\");"))
+	_expect_roundtrip(t, &low, src, "CounterIsland", "CounterIsland")
+	_expect_roundtrip(t, &low, src, "initialCount", "initialCount")
 }
 
 // =============================================================================

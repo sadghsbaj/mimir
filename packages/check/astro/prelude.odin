@@ -1432,6 +1432,8 @@ declare interface __MimirAstroElement {
 
 declare const __mimir_astro_el_val: __MimirAstroElement;
 
+declare function __mimir_astro_comp(comp: any, props: any, hasChildren?: boolean): __MimirAstroElement;
+
 declare function __mimir_astro_el<K extends keyof astroHTML.JSX.DefinedIntrinsicElements>(
 	tag: K,
 	attrs?: astroHTML.JSX.DefinedIntrinsicElements[K],

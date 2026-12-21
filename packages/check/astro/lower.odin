@@ -1845,13 +1845,15 @@ _lower_component_stmt :: proc(e: ^_Emitter, n: ^astro.Component, depth: u32) {
 	//    and Astro built-in `slot="..."` attribute.
 	_emit_post_attrs_stmt(e, n.attrs, check_slot_attr = true, depth = depth)
 
-	// 2. Direct component call `Comp({ ... })` preserving generic inference, missing required prop
-	//    checks, and excess property checks.
+	// 2. Multi-host component call `__mimir_astro_comp(Comp, { ... })` supporting Astro, TSX/React/
+	//    Preact/Solid (0-arg, 1-arg, class), and Svelte 5 `(internals, props)` islands with full
+	//    generic inference, missing required prop checks, and pinpoint excess/type diagnostics.
 	seen := _Seen_Keys{}
 	defer _seen_keys_destroy(&seen)
 
+	_emit_str(e, "__mimir_astro_comp(")
 	_emit_mapped_str(e, n.name, n.name_span)
-	_emit_byte(e, '(')
+	_emit_str(e, ", ")
 	props_gen_start := _cur_gen_pos(e)
 	entries_before := len(e.entries)
 	_emit_byte(e, '{')
@@ -1906,11 +1908,41 @@ _lower_component_stmt :: proc(e: ^_Emitter, n: ^astro.Component, depth: u32) {
 	if len(e.entries) == entries_before && !sp.is_empty(n.name_span) {
 		_push_map_entry(e, props_gen_start, _cur_gen_pos(e), n.name_span.start, n.name_span.end)
 	}
+	if !n.is_raw && _has_semantic_children(n.children) {
+		_emit_str(e, ", true")
+	}
 	_emit_str(e, ");\n")
 
 	if !n.is_raw {
 		_lower_nodes_stmt(e, n.children, depth + 1)
 	}
+}
+
+@(private = "file", require_results)
+_has_semantic_children :: proc "contextless" (children: []astro.Node) -> bool {
+	for ch in children {
+		if ch == nil {
+			continue
+		}
+		#partial switch n in ch {
+		case ^astro.Text:
+			if n != nil {
+				for i in 0 ..< len(n.raw) {
+					b := n.raw[i]
+					if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != '\f' {
+						return true
+					}
+				}
+			}
+		case ^astro.Expression:
+			if n != nil && !n.is_empty && (!n.is_comment_only || len(n.implicit_children) > 0) {
+				return true
+			}
+		case ^astro.Element, ^astro.Component, ^astro.Fragment, ^astro.Slot:
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file")
@@ -2698,8 +2730,9 @@ _emit_component_call_expr :: proc(e: ^_Emitter, n: ^astro.Component, depth: u32)
 	seen := _Seen_Keys{}
 	defer _seen_keys_destroy(&seen)
 
+	_emit_str(e, "__mimir_astro_comp(")
 	_emit_mapped_str(e, n.name, n.name_span)
-	_emit_byte(e, '(')
+	_emit_str(e, ", ")
 	props_gen_start := _cur_gen_pos(e)
 	entries_before := len(e.entries)
 	_emit_byte(e, '{')
@@ -2753,6 +2786,9 @@ _emit_component_call_expr :: proc(e: ^_Emitter, n: ^astro.Component, depth: u32)
 	_emit_byte(e, '}')
 	if len(e.entries) == entries_before && !sp.is_empty(n.name_span) {
 		_push_map_entry(e, props_gen_start, _cur_gen_pos(e), n.name_span.start, n.name_span.end)
+	}
+	if !n.is_raw && _has_semantic_children(n.children) {
+		_emit_str(e, ", true")
 	}
 	_emit_byte(e, ')')
 	_emit_post_attrs_comma_expr(e, n.attrs, check_slot_attr = true, depth = depth)
