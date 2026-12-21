@@ -16,6 +16,10 @@ _MAX_GITIGNORE_FILE_BYTES :: 4 * 1024 * 1024
 
 Walk_Options :: struct {
 	root_dir:          string,
+	// Optional ancestor project root; when set and an ancestor of `root_dir`,
+	// emitted `rel_path`, `include`/`ignore` globs, and ancestor `.gitignore`
+	// files are anchored to `project_root` (falls back to `root_dir` if unrelated).
+	project_root:      string,
 	include:           []string,
 	ignore:            []string,
 	respect_gitignore: bool,
@@ -60,6 +64,9 @@ walk_workspace :: proc(
 	Walk_Error,
 ) {
 	if len(opts.root_dir) == 0 || _string_has_nul(opts.root_dir) {
+		return {}, .Invalid_Root
+	}
+	if len(opts.project_root) > 0 && _string_has_nul(opts.project_root) {
 		return {}, .Invalid_Root
 	}
 
@@ -130,6 +137,27 @@ walk_workspace :: proc(
 		return {}, .OOM
 	}
 
+	proj_abs := ""
+	rel_prefix := ""
+	if len(opts.project_root) > 0 {
+		proj_raw, proj_err := os.get_absolute_path(opts.project_root, allocator)
+		if proj_err != nil {
+			if _, is_alloc_err := proj_err.(runtime.Allocator_Error); is_alloc_err {
+				return {}, .OOM
+			}
+		} else {
+			defer delete(proj_raw, allocator)
+			proj_norm, pnorm_ok := _normalize_root_abs(&res._arena, proj_raw)
+			if !pnorm_ok {
+				return {}, .OOM
+			}
+			if pfx, is_anc := _compute_ancestor_rel_prefix(proj_norm, root_abs); is_anc {
+				proj_abs = proj_norm
+				rel_prefix = pfx
+			}
+		}
+	}
+
 	gi_matcher: Gitignore_Matcher
 	if opts.respect_gitignore {
 		gi_ok: bool
@@ -172,7 +200,13 @@ walk_workspace :: proc(
 		entries = ctx.entries
 	}
 
-	_walk_dir_tree(&ctx, root_abs)
+	pruned := false
+	if len(rel_prefix) > 0 {
+		pruned = _seed_ancestor_context(&ctx, proj_abs, rel_prefix)
+	}
+	if !pruned && !ctx.oom {
+		_walk_dir_tree(&ctx, root_abs, rel_prefix)
+	}
 
 	if ctx.oom {
 		return {}, .OOM
@@ -337,6 +371,173 @@ _join_abs_arena :: proc(a: ^arena.Arena, abs_dir: string, name: string) -> (stri
 	return s, err == nil
 }
 
+@(private = "package", require_results)
+_load_gitignore_portable :: proc(ctx: ^_Walk_Context, abs_dir: string, rel_dir: string) -> (pushed: bool) {
+	gi_path, path_err := _join_temp_path(abs_dir, ".gitignore", ctx.scratch_alloc)
+	if path_err != .None {
+		ctx.oom = true
+		return false
+	}
+	defer delete(gi_path, ctx.scratch_alloc)
+
+	fi, st_err := os.stat(gi_path, ctx.scratch_alloc)
+	if st_err != nil {
+		if _, is_oom := st_err.(runtime.Allocator_Error); is_oom {
+			ctx.oom = true
+		}
+		return false
+	}
+	is_reg := fi.type == .Regular
+	size := fi.size
+	os.file_info_delete(fi, ctx.scratch_alloc)
+	if !is_reg || size <= 0 || size > _MAX_GITIGNORE_FILE_BYTES {
+		return false
+	}
+
+	data, read_err := os.read_entire_file(gi_path, ctx.scratch_alloc)
+	if read_err != nil {
+		if _, is_oom := read_err.(runtime.Allocator_Error); is_oom {
+			ctx.oom = true
+		}
+		return false
+	}
+	defer delete(data, ctx.scratch_alloc)
+
+	if !gitignore_push_level(&ctx.gitignore, rel_dir, string(data)) {
+		ctx.oom = true
+		return false
+	}
+	return true
+}
+
+@(private = "package", require_results)
+_join_temp_path :: proc(dir: string, name: string, alloc: mem.Allocator) -> (res: string, err: runtime.Allocator_Error) {
+	has_sep := len(dir) > 0 && dir[len(dir) - 1] == '/'
+	total := len(dir) + len(name) + (0 if has_sep else 1)
+	buf := make([]u8, total, alloc) or_return
+	copy(buf[:len(dir)], dir)
+	off := len(dir)
+	if !has_sep {
+		buf[off] = '/'
+		off += 1
+	}
+	copy(buf[off:], name)
+	return string(buf), .None
+}
+
+@(private = "file", require_results)
+_paths_equal_platform :: #force_inline proc "contextless" (a: string, b: string) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	when ODIN_OS == .Windows {
+		for i in 0 ..< len(a) {
+			ca := a[i]
+			cb := b[i]
+			if ca >= 'A' && ca <= 'Z' {
+				ca += 'a' - 'A'
+			}
+			if cb >= 'A' && cb <= 'Z' {
+				cb += 'a' - 'A'
+			}
+			if ca != cb {
+				return false
+			}
+		}
+		return true
+	} else {
+		return a == b
+	}
+}
+
+@(private = "file", require_results)
+_compute_ancestor_rel_prefix :: proc "contextless" (
+	proj_abs: string,
+	root_abs: string,
+) -> (
+	rel_prefix: string,
+	is_ancestor: bool,
+) {
+	if len(proj_abs) == 0 || len(root_abs) == 0 {
+		return "", false
+	}
+	if _paths_equal_platform(proj_abs, root_abs) {
+		return "", true
+	}
+	if proj_abs == "/" {
+		if len(root_abs) > 1 && root_abs[0] == '/' {
+			return root_abs[1:], true
+		}
+		return "", false
+	}
+	when ODIN_OS == .Windows {
+		if len(proj_abs) == 3 && proj_abs[1] == ':' && proj_abs[2] == '/' {
+			if len(root_abs) > 3 && _paths_equal_platform(root_abs[:3], proj_abs) {
+				return root_abs[3:], true
+			}
+			return "", false
+		}
+	}
+	if len(root_abs) > len(proj_abs) + 1 &&
+		_paths_equal_platform(root_abs[:len(proj_abs)], proj_abs) &&
+		root_abs[len(proj_abs)] == '/' {
+		return root_abs[len(proj_abs) + 1:], true
+	}
+	return "", false
+}
+
+@(private = "file", require_results)
+_seed_ancestor_context :: proc(
+	ctx: ^_Walk_Context,
+	proj_abs: string,
+	rel_prefix: string,
+) -> (
+	pruned: bool,
+) {
+	if len(rel_prefix) == 0 {
+		return false
+	}
+
+	if ctx.respect_gitignore {
+		_ = _load_gitignore_portable(ctx, proj_abs, "")
+		if ctx.oom {
+			return false
+		}
+	}
+
+	pos := 0
+	for pos < len(rel_prefix) {
+		slash := pos
+		for slash < len(rel_prefix) && rel_prefix[slash] != '/' {
+			slash += 1
+		}
+		seg_rel := rel_prefix[:slash]
+		if _should_prune_dir(ctx, seg_rel) {
+			return true
+		}
+
+		if slash < len(rel_prefix) {
+			if ctx.respect_gitignore {
+				seg_abs, join_err := _join_temp_path(proj_abs, seg_rel, ctx.scratch_alloc)
+				if join_err != .None {
+					ctx.oom = true
+					return false
+				}
+				_ = _load_gitignore_portable(ctx, seg_abs, seg_rel)
+				delete(seg_abs, ctx.scratch_alloc)
+				if ctx.oom {
+					return false
+				}
+			}
+			pos = slash + 1
+		} else {
+			break
+		}
+	}
+
+	return false
+}
+
 @(private = "file", require_results)
 _string_has_nul :: proc "contextless" (s: string) -> bool {
 	for i in 0 ..< len(s) {
@@ -361,6 +562,11 @@ _normalize_root_abs :: proc(a: ^arena.Arena, raw: string) -> (string, bool) {
 	}
 	end := len(buf)
 	for end > 1 && buf[end - 1] == '/' {
+		when ODIN_OS == .Windows {
+			if end == 3 && buf[1] == ':' {
+				break
+			}
+		}
 		end -= 1
 	}
 	return string(buf[:end]), true

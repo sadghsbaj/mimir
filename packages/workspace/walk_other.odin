@@ -2,14 +2,12 @@
 #+vet explicit-allocators
 package mimir_workspace
 
-import "base:runtime"
-import "core:mem"
 import "core:os"
 import "core:slice"
 import "mimir:arena"
 
 @(private = "package")
-_walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string) {
+_walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: string) {
 	work, w_err := make([dynamic]_Walk_Frame, 0, 32, ctx.scratch_alloc)
 	if w_err != .None {
 		ctx.oom = true
@@ -34,7 +32,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string) {
 
 	if _, app_err := append(&work, _Walk_Frame{
 		abs_dir = root_abs,
-		rel_dir = "",
+		rel_dir = initial_rel_dir,
 		dev_ino = root_dev_ino,
 		depth   = 0,
 	}); app_err != .None {
@@ -234,52 +232,4 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string) {
 			}
 		}
 	}
-}
-
-@(private = "file", require_results)
-_load_gitignore_portable :: proc(ctx: ^_Walk_Context, abs_dir: string, rel_dir: string) -> (pushed: bool) {
-	gi_path, path_err := _join_temp_path(abs_dir, ".gitignore", ctx.scratch_alloc)
-	if path_err != .None {
-		ctx.oom = true
-		return false
-	}
-	defer delete(gi_path, ctx.scratch_alloc)
-
-	fi, st_err := os.stat(gi_path, ctx.scratch_alloc)
-	if st_err != nil {
-		return false
-	}
-	is_reg := fi.type == .Regular
-	size := fi.size
-	os.file_info_delete(fi, ctx.scratch_alloc)
-	if !is_reg || size <= 0 || size > _MAX_GITIGNORE_FILE_BYTES {
-		return false
-	}
-
-	data, read_err := os.read_entire_file(gi_path, ctx.scratch_alloc)
-	if read_err != nil {
-		return false
-	}
-	defer delete(data, ctx.scratch_alloc)
-
-	if !gitignore_push_level(&ctx.gitignore, rel_dir, string(data)) {
-		ctx.oom = true
-		return false
-	}
-	return true
-}
-
-@(private = "file", require_results)
-_join_temp_path :: proc(dir: string, name: string, alloc: mem.Allocator) -> (res: string, err: runtime.Allocator_Error) {
-	has_sep := len(dir) > 0 && dir[len(dir) - 1] == '/'
-	total := len(dir) + len(name) + (0 if has_sep else 1)
-	buf := make([]u8, total, alloc) or_return
-	copy(buf[:len(dir)], dir)
-	off := len(dir)
-	if !has_sep {
-		buf[off] = '/'
-		off += 1
-	}
-	copy(buf[off:], name)
-	return string(buf), .None
 }

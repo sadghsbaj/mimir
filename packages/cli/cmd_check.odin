@@ -259,6 +259,7 @@ _cmd_check :: proc(
 			if os.is_directory(resolved) {
 				wres, werr := workspace.walk_workspace(workspace.Walk_Options{
 					root_dir          = resolved,
+					project_root      = cfg.project_root,
 					ignore            = cfg.workspace.ignore,
 					respect_gitignore = cfg.workspace.respect_gitignore,
 				}, allocator)

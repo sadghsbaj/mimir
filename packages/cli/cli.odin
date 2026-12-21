@@ -5,6 +5,7 @@ import "core:io"
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:unicode/utf8"
 
 // Semantic version of the Mimir CLI and engine.
 MIMIR_VERSION :: "0.1.0"
@@ -388,14 +389,32 @@ _resolve_path_from_dir :: proc(
 }
 
 // Write a strict RFC 8259 JSON-quoted string to `w` (zero heap allocations).
+// Validates non-ASCII bytes as UTF-8 and replaces any invalid byte with `\uFFFD`.
 @(private = "package", require_results)
 _write_json_string :: proc(w: io.Writer, s: string) -> io.Error {
 	hex := "0123456789abcdef"
 	_write_str(w, `"`) or_return
 	start := 0
-	for i in 0 ..< len(s) {
+	i := 0
+	n := len(s)
+	for i < n {
 		b := s[i]
-		if b >= 0x20 && b != '"' && b != '\\' {
+		if b >= 0x20 && b < 0x80 && b != '"' && b != '\\' {
+			i += 1
+			continue
+		}
+		if b >= 0x80 {
+			r, size := utf8.decode_rune_in_string(s[i:])
+			if r == utf8.RUNE_ERROR && size == 1 {
+				if i > start {
+					_write_str(w, s[start:i]) or_return
+				}
+				_write_str(w, `\uFFFD`) or_return
+				i += 1
+				start = i
+			} else {
+				i += size
+			}
 			continue
 		}
 		if i > start {
@@ -420,9 +439,10 @@ _write_json_string :: proc(w: io.Writer, s: string) -> io.Error {
 			esc := [6]u8{'\\', 'u', '0', '0', hex[(b >> 4) & 0xF], hex[b & 0xF]}
 			_write_str(w, string(esc[:])) or_return
 		}
-		start = i + 1
+		i += 1
+		start = i
 	}
-	if start < len(s) {
+	if start < n {
 		_write_str(w, s[start:]) or_return
 	}
 	return _write_str(w, `"`)

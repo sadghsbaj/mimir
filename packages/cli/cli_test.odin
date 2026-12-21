@@ -6,6 +6,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
+import "core:unicode/utf8"
 import "mimir:arena"
 import "mimir:source"
 import sp "mimir:span"
@@ -2711,4 +2712,356 @@ warnings_as_errors = false
 	testing.expect_value(t, c.code, Exit_Code.Diag_Error)
 	testing.expect(t, strings.contains(c.stdout, "vite.config.ts:1:"))
 	testing.expect(t, strings.contains(c.stdout, "T3131"))
+}
+
+@(test)
+test_write_json_string_invalid_utf8_escaping :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	Case :: struct {
+		input:    string,
+		expected: string,
+	}
+
+	invalid_ff_bytes := [?]u8{'a', '/', 0xFF, '/', 'b', 0xFE, '.', 't', 's'}
+	trunc_2_bytes := [?]u8{'p', 0xC3}
+	trunc_3_bytes := [?]u8{'p', 0xE2, 0x82, 'x'}
+	trunc_4_bytes := [?]u8{0xF0, 0x9F, 0x9A}
+	overlong_bytes := [?]u8{0xC0, 0xAF}
+	over_max_bytes := [?]u8{0xF4, 0x90, 0x80, 0x80}
+	adj_ctrl_bytes := [?]u8{'"', 0xFF, '\n', 0xC0, '"'}
+	surrogate_bytes := [?]u8{0xED, 0xA0, 0x80}
+	valid_fffd_bytes := [?]u8{0xEF, 0xBF, 0xBD}
+	valid_fffd_quoted := [?]u8{'"', 0xEF, 0xBF, 0xBD, '"'}
+
+	cases := []Case{
+		{"", `""`},
+		{"src/app.ts", `"src/app.ts"`},
+		{"a\"b\\c\nd\re\tf\bg\fh\x00\x1f", `"a\"b\\c\nd\re\tf\bg\fh\u0000\u001f"`},
+		{"café/日本語/🚀", `"café/日本語/🚀"`},
+		{string(valid_fffd_bytes[:]), string(valid_fffd_quoted[:])},
+		{string(invalid_ff_bytes[:]), `"a/\uFFFD/b\uFFFD.ts"`},
+		{string(trunc_2_bytes[:]), `"p\uFFFD"`},
+		{string(trunc_3_bytes[:]), `"p\uFFFD\uFFFDx"`},
+		{string(trunc_4_bytes[:]), `"\uFFFD\uFFFD\uFFFD"`},
+		{string(overlong_bytes[:]), `"\uFFFD\uFFFD"`},
+		{string(over_max_bytes[:]), `"\uFFFD\uFFFD\uFFFD\uFFFD"`},
+		{string(adj_ctrl_bytes[:]), `"\"\uFFFD\n\uFFFD\""`},
+		{string(surrogate_bytes[:]), `"\uFFFD\uFFFD\uFFFD"`},
+	}
+
+	j_arena: arena.Arena
+	testing.expect_value(t, arena.init(&j_arena, {mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+	defer arena.destroy(&j_arena)
+
+	for tc in cases {
+		sb: strings.Builder
+		strings.builder_init(&sb, alloc)
+		defer strings.builder_destroy(&sb)
+
+		err := _write_json_string(strings.to_writer(&sb), tc.input)
+		testing.expect_value(t, err, nil)
+		got := strings.to_string(sb)
+		testing.expect_value(t, got, tc.expected)
+		testing.expect(t, utf8.valid_string(got), "JSON string output must always be valid UTF-8")
+
+		arena.reset(&j_arena)
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "test.json", got, {})
+		testing.expect_value(t, sf_err, nil)
+		jres := json.parse(&j_arena, &sf, nil, json.JSON_OPTIONS_STRICT)
+		testing.expect(t, jres.doc != nil && jres.doc.has_root, "every escaped string must parse strictly as RFC 8259 JSON")
+	}
+}
+
+@(test)
+test_cli_config_exit_code_contract_all_commands :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-exit-contract-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. Invalid `mimir.toml` -> ALL 4 commands (`validate`, `check`, `fmt`, `lint`) MUST return Exit_Code.Diag_Error (1).
+	invalid_dir, _ := os.join_path({tmp_root, "invalid"}, alloc)
+	defer delete(invalid_dir, alloc)
+	_write_file(t, invalid_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = []
+respect_gitignore = true
+threads = 999
+`, alloc)
+
+	for cmd in ([?]string{"validate", "check", "fmt", "lint"}) {
+		c_txt := _run_capture({cmd}, invalid_dir, alloc)
+		defer _capture_destroy(&c_txt)
+		testing.expectf(t, c_txt.code == .Diag_Error, "%s on invalid mimir.toml must exit 1 (Diag_Error), got %v", cmd, c_txt.code)
+		testing.expectf(t, strings.contains(c_txt.stdout, "X9109"), "%s must emit X9109 diagnostic on stdout", cmd)
+
+		c_json := _run_capture({cmd, "--json"}, invalid_dir, alloc)
+		defer _capture_destroy(&c_json)
+		testing.expectf(t, c_json.code == .Diag_Error, "%s --json on invalid mimir.toml must exit 1 (Diag_Error), got %v", cmd, c_json.code)
+		testing.expectf(t, strings.contains(c_json.stdout, `"c":"X9109"`), "%s --json must emit X9109 JSONL", cmd)
+	}
+
+	// 2. Missing `mimir.toml` (bounded by `.git`) -> ALL 4 commands MUST return Exit_Code.Usage_Or_Config (2).
+	missing_dir, _ := os.join_path({tmp_root, "missing"}, alloc)
+	defer delete(missing_dir, alloc)
+	_write_file(t, missing_dir, {".git"}, "gitdir: /tmp/none\n", alloc)
+
+	for cmd in ([?]string{"validate", "check", "fmt", "lint"}) {
+		c := _run_capture({cmd}, missing_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Usage_Or_Config, "%s on missing mimir.toml must exit 2 (Usage_Or_Config), got %v", cmd, c.code)
+		testing.expectf(t, strings.contains(c.stderr, "mimir.toml not found"), "%s must report missing mimir.toml on stderr", cmd)
+	}
+}
+
+@(test)
+test_cli_subdirectory_walk_gitignore_ignore_and_overrides :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-subdir-walk-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "proj"}, alloc)
+	defer delete(proj, alloc)
+
+	_write_file(t, proj, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "src/sub/gen/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = ""
+svelte = true
+astro = false
+jsx = false
+skip_lib_check = true
+warnings_as_errors = false
+
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+css_order = ""
+import_order = ""
+
+[lint]
+type_aware = false
+typos = false
+unused = false
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[[overrides]]
+files = ["src/sub/legacy/**"]
+[overrides.fmt]
+semicolons = "as_needed"
+[overrides.lint.rules]
+"no-explicit-any" = "off"
+[overrides.check]
+warnings_as_errors = true
+`, alloc)
+
+	// Confirm test mimir.toml itself is strictly valid.
+	{
+		c_val := _run_capture({"validate"}, proj, alloc)
+		defer _capture_destroy(&c_val)
+		testing.expectf(t, c_val.code == .Ok, "test mimir.toml invalid: stdout=%s stderr=%s", c_val.stdout, c_val.stderr)
+	}
+
+	// Root `.gitignore` + intermediate `src/.gitignore`.
+	_write_file(t, proj, {".gitignore"}, "*.ignored.ts\nsrc/sub/gi_dir/\n", alloc)
+	_write_file(t, proj, {"src", ".gitignore"}, "sub/mid_ignored.ts\n", alloc)
+
+	// Clean file in `src/sub/`.
+	_write_file(t, proj, {"src", "sub", "good.ts"}, "export const good: number = 1;\n", alloc)
+
+	// Legacy file governed by `[[overrides]]` (`semicolons = "as_needed"`, `no-explicit-any = "off"`).
+	_write_file(t, proj, {"src", "sub", "legacy", "old.ts"}, "export const legacy = (x: any): unknown => x\n", alloc)
+
+	// Files that MUST be ignored (contain unformatted syntax, lint errors, AND type errors!).
+	broken := "export const   bad : number = \"wrong\";\ndebugger;\n"
+	_write_file(t, proj, {"src", "sub", "bad.ignored.ts"}, broken, alloc)
+	_write_file(t, proj, {"src", "sub", "gi_dir", "bad.ts"}, broken, alloc)
+	_write_file(t, proj, {"src", "sub", "mid_ignored.ts"}, broken, alloc)
+	_write_file(t, proj, {"src", "sub", "gen", "auto.ts"}, broken, alloc)
+
+	src_cwd, _ := os.join_path({proj, "src"}, alloc)
+	defer delete(src_cwd, alloc)
+	sub_cwd, _ := os.join_path({proj, "src", "sub"}, alloc)
+	defer delete(sub_cwd, alloc)
+
+	// 1. `fmt --check` MUST pass identically on root, `src`, `src/`, `src/sub`, `cwd=src` with `sub`, and `cwd=src/sub` with `.`.
+	//    (Proves root `.gitignore`, `src/.gitignore`, root-anchored `ignore = ["src/sub/gen/**"]`,
+	//    AND `[[overrides]]` `files = ["src/sub/legacy/**"]` `semicolons = "as_needed"` all work identically!)
+	{
+		c_root := _run_capture({"fmt", "--check"}, proj, alloc)
+		defer _capture_destroy(&c_root)
+		testing.expect_value(t, c_root.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_root.stdout, "ok: checked 2 files"))
+
+		c_src := _run_capture({"fmt", "--check", "src"}, proj, alloc)
+		defer _capture_destroy(&c_src)
+		testing.expect_value(t, c_src.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_src.stdout, "ok: checked 2 files"))
+
+		c_src_slash := _run_capture({"fmt", "--check", "src/"}, proj, alloc)
+		defer _capture_destroy(&c_src_slash)
+		testing.expect_value(t, c_src_slash.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_src_slash.stdout, "ok: checked 2 files"))
+
+		c_sub := _run_capture({"fmt", "--check", "src/sub"}, proj, alloc)
+		defer _capture_destroy(&c_sub)
+		testing.expect_value(t, c_sub.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_sub.stdout, "ok: checked 2 files"))
+
+		c_nested := _run_capture({"fmt", "--check", "sub"}, src_cwd, alloc)
+		defer _capture_destroy(&c_nested)
+		testing.expect_value(t, c_nested.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_nested.stdout, "ok: checked 2 files"))
+
+		c_dot := _run_capture({"fmt", "--check", "."}, sub_cwd, alloc)
+		defer _capture_destroy(&c_dot)
+		testing.expect_value(t, c_dot.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_dot.stdout, "ok: checked 2 files"))
+	}
+
+	// 2. `lint --only rules` MUST pass identically on root, `src`, `src/`, `src/sub`, `cwd=src` with `sub`, and `cwd=src/sub` with `.`.
+	//    (Ignored files with `debugger;` are skipped; `src/sub/legacy/old.ts` override disables `no-explicit-any`.)
+	{
+		c_root := _run_capture({"lint", "--only", "rules"}, proj, alloc)
+		defer _capture_destroy(&c_root)
+		testing.expect_value(t, c_root.code, Exit_Code.Ok)
+		testing.expectf(t, strings.contains(c_root.stdout, "ok: linted 2 files"), "unexpected lint root stdout: %s", c_root.stdout)
+
+		c_src := _run_capture({"lint", "--only", "rules", "src"}, proj, alloc)
+		defer _capture_destroy(&c_src)
+		testing.expect_value(t, c_src.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_src.stdout, "ok: linted 2 files"))
+
+		c_src_slash := _run_capture({"lint", "--only", "rules", "src/"}, proj, alloc)
+		defer _capture_destroy(&c_src_slash)
+		testing.expect_value(t, c_src_slash.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_src_slash.stdout, "ok: linted 2 files"))
+
+		c_sub := _run_capture({"lint", "--only", "rules", "src/sub"}, proj, alloc)
+		defer _capture_destroy(&c_sub)
+		testing.expect_value(t, c_sub.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_sub.stdout, "ok: linted 2 files"))
+
+		c_nested := _run_capture({"lint", "--only", "rules", "sub"}, src_cwd, alloc)
+		defer _capture_destroy(&c_nested)
+		testing.expect_value(t, c_nested.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_nested.stdout, "ok: linted 2 files"))
+
+		c_dot := _run_capture({"lint", "--only", "rules", "."}, sub_cwd, alloc)
+		defer _capture_destroy(&c_dot)
+		testing.expect_value(t, c_dot.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_dot.stdout, "ok: linted 2 files"))
+	}
+
+	// 3. `check` MUST pass identically on root, `src`, `src/`, `src/sub`, `cwd=src` with `sub`, and `cwd=src/sub` with `.`.
+	{
+		c_root := _run_capture({"check"}, proj, alloc)
+		defer _capture_destroy(&c_root)
+		testing.expect_value(t, c_root.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_root.stdout, "ok: checked 2 files"))
+
+		c_src := _run_capture({"check", "src"}, proj, alloc)
+		defer _capture_destroy(&c_src)
+		testing.expect_value(t, c_src.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_src.stdout, "ok: checked 2 files"))
+
+		c_src_slash := _run_capture({"check", "src/"}, proj, alloc)
+		defer _capture_destroy(&c_src_slash)
+		testing.expect_value(t, c_src_slash.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_src_slash.stdout, "ok: checked 2 files"))
+
+		c_sub := _run_capture({"check", "src/sub"}, proj, alloc)
+		defer _capture_destroy(&c_sub)
+		testing.expect_value(t, c_sub.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_sub.stdout, "ok: checked 2 files"))
+
+		c_nested := _run_capture({"check", "sub"}, src_cwd, alloc)
+		defer _capture_destroy(&c_nested)
+		testing.expect_value(t, c_nested.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_nested.stdout, "ok: checked 2 files"))
+
+		c_dot := _run_capture({"check", "."}, sub_cwd, alloc)
+		defer _capture_destroy(&c_dot)
+		testing.expect_value(t, c_dot.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_dot.stdout, "ok: checked 2 files"))
+	}
+
+	// 4. Directly targeting an ignored directory (`src/sub/gen`) prunes to 0 files across `fmt`, `lint`, and `check`.
+	{
+		c_fmt := _run_capture({"fmt", "--check", "src/sub/gen"}, proj, alloc)
+		defer _capture_destroy(&c_fmt)
+		testing.expect_value(t, c_fmt.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_fmt.stdout, "ok: checked 0 files"))
+
+		c_lint := _run_capture({"lint", "--only", "rules", "src/sub/gen"}, proj, alloc)
+		defer _capture_destroy(&c_lint)
+		testing.expect_value(t, c_lint.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_lint.stdout, "ok: linted 0 files"))
+
+		c_chk := _run_capture({"check", "src/sub/gen"}, proj, alloc)
+		defer _capture_destroy(&c_chk)
+		testing.expect_value(t, c_chk.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_chk.stdout, "ok: checked 0 files"))
+	}
+
+	// 5. External target directory outside `project_root` (with explicit `--config`) walks cleanly without false ancestor matching.
+	ext_dir, _ := os.join_path({tmp_root, "external_pkg"}, alloc)
+	defer delete(ext_dir, alloc)
+	_write_file(t, ext_dir, {"ext.ts"}, "export const ext: number = 42;\n", alloc)
+	cfg_abs, _ := os.join_path({proj, "mimir.toml"}, alloc)
+	defer delete(cfg_abs, alloc)
+	{
+		c_fmt := _run_capture({"fmt", "--check", "--config", cfg_abs, ext_dir}, proj, alloc)
+		defer _capture_destroy(&c_fmt)
+		testing.expect_value(t, c_fmt.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_fmt.stdout, "ok: checked 1 files"))
+
+		c_lint := _run_capture({"lint", "--only", "rules", "--config", cfg_abs, ext_dir}, proj, alloc)
+		defer _capture_destroy(&c_lint)
+		testing.expect_value(t, c_lint.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_lint.stdout, "ok: linted 1 files"))
+
+		c_chk := _run_capture({"check", "--config", cfg_abs, ext_dir}, proj, alloc)
+		defer _capture_destroy(&c_chk)
+		testing.expect_value(t, c_chk.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_chk.stdout, "ok: checked 1 files"))
+	}
+
+	// 6. Add a Svelte file with unused-CSS warning inside `src/sub/legacy/` to verify `[overrides.check] warnings_as_errors = true`
+	//    triggers identically on root, `src`, AND `src/sub`.
+	_write_file(t, proj, {"src", "sub", "legacy", "Warn.svelte"}, "<p>hi</p>\n<style>.never-used { color: red; }</style>\n", alloc)
+	{
+		c_root := _run_capture({"check"}, proj, alloc)
+		defer _capture_destroy(&c_root)
+		testing.expect_value(t, c_root.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_root.stdout, "src/sub/legacy/Warn.svelte"))
+		testing.expect(t, strings.contains(c_root.stdout, "E[H5250]"))
+
+		c_sub := _run_capture({"check", "src/sub"}, proj, alloc)
+		defer _capture_destroy(&c_sub)
+		testing.expect_value(t, c_sub.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_sub.stdout, "src/sub/legacy/Warn.svelte"))
+		testing.expect(t, strings.contains(c_sub.stdout, "E[H5250]"))
+		testing.expect_value(t, c_sub.stdout, c_root.stdout)
+	}
 }
