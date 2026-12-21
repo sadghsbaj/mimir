@@ -1,0 +1,204 @@
+# Mimir Linter Reference (`mimir lint`)
+
+## 1. Preconditions, Flags & Exit Codes
+
+```bash
+mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--list-rules] [--config <path>] [--threads <N>] [--json]
+```
+
+- Requires a valid `mimir.toml` containing a `[lint]` section (missing config or missing `[lint]` exits `2` on `stderr`). `--list-rules` works without `mimir.toml`.
+- **Execution & auto-fix flags:**
+  - `--fix`: applies `.Safe` fixes in place using a bounded multi-pass convergence loop (up to 10 passes) with atomic multi-edit validation, XXH3 cycle detection, and syntax non-regression rollback. Never applies `.Suggestion` or `.Dangerous` edits.
+  - `--fix-unsafe`: applies `.Safe` and `.Suggestion` fixes in place (never `.Dangerous`), using the same multi-pass cycle and syntax-regression guards.
+  - `--only <parts>`: run only the comma-separated subset of subsystems from `rules`, `type-aware`, `typos`, `unused`, `plugins`.
+  - `--no-type-aware`: disable `ts/*` type-aware rules for this run (overrides `lint.type_aware`).
+  - `--no-typos`: disable `typos/no-misspelling` for this run (overrides `lint.typos`).
+  - `--no-unused`: disable project-wide `unused/*` (Knip) analysis for this run (overrides `lint.unused`).
+  - `--list-rules`: print compact `code | rule | domain | default | fix | summary` table of all 67 built-in rules to `stdout` and exit `0`.
+  - `--config <path>`: explicit `mimir.toml` path (skips upward discovery).
+  - `--threads <N>`: override `workspace.threads` (`0..=256`, `0 = auto`).
+  - `--json`: emit strict RFC 8259 minified JSONL diagnostics on `stdout` (identical schema to `mimir check --json`; empty `stdout` on 0 diagnostics).
+  - `--`: ends flag parsing so subsequent positional paths starting with `-` are treated as file paths.
+
+| Exit Code | Meaning |
+|---|---|
+| `0` | Clean (no lint errors; warnings only when `warnings_as_errors = false`), or `--list-rules`. |
+| `1` | Lint errors found (or warnings promoted when `warnings_as_errors = true`), or invalid/oversized `mimir.toml`. |
+| `2` | CLI usage error, missing `mimir.toml` or `[lint]` section, missing positional path, or plugin setup failure (`X17101..X17106`, including unregistered `.mimir/plugins/*.odin`). |
+| `3` | Filesystem I/O error or internal OOM. |
+
+## 2. Strict-by-Default Philosophy (Zero Presets)
+
+- **All 67 built-in rules are active by default** at their canonical severity (`error` or `warn`). There is **no** `preset`, `extends`, or `recommended` key.
+- Adjust or disable rules explicitly under `[lint.rules]` or per-glob under `[[overrides]]` `[overrides.lint.rules]` using `"off"`, `"warn"`, or `"error"`.
+- **Supported rule keys:** exact rule name (`"no-explicit-any"`), `"*"`, domain globs (`"security/*"`, `"ts/*"`, `"html/*"`, `"css/*"`, `"svelte/*"`, `"astro/*"`, `"perf/*"`, `"unused/*"`, `"typos/*"`, `"lint/*"`, `"plugin/*"`), or `"plugin/<name>"`. Unknown keys fail with `lint/unknown-rule` and a closest-match suggestion (Levenshtein distance `<= 2`).
+
+```toml
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = ["scripts/release.ts"]
+ignore_words = ["mimir", "sveltekit"]
+plugins = [".mimir/plugins/no_todo_comment.odin"]
+warnings_as_errors = false
+
+[lint.rules]
+"no-explicit-any" = "off"
+"perf/*" = "error"
+
+[[overrides]]
+files = ["**/*.test.ts", "**/*.spec.ts"]
+[overrides.lint]
+typos = false
+[overrides.lint.rules]
+"no-unused-vars" = "off"
+"ts/no-floating-promises" = "warn"
+```
+
+## 3. Format Coverage Matrix & Subsystems
+
+| Formats | Active Rules & Subsystems |
+|---|---|
+| **JS / TS / JSX / TSX** (`.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`) | 38 built-in JS/TS rules (correctness, security, suspicious, perf) + 8 type-aware `ts/*` rules + `unused/*` (Knip) + `typos/no-misspelling` + plugins. |
+| **Svelte 5 & Astro** (`.svelte`, `.svelte.ts`/`.svelte.js`, `.astro`) | Embedded `<script>` / frontmatter JS/TS + type-aware `ts/*` + embedded `<style>` CSS + Web/Svelte/Astro rules + `unused/*` + `typos/no-misspelling` + plugins. |
+| **HTML5 & CSS** (`.html`, `.htm`, `.css`) | Web HTML/CSS rules + markup `security/*` rules (`no-unsafe-href`, `no-target-blank`) + CSS `@import` in `unused/*` + `typos/no-misspelling` + plugins. |
+| **JSON / JSONC / TOML / YAML / XML / Markdown** (`.json`, `.jsonc`, `.toml`, `.yaml`, `.yml`, `.xml`, `.md`, `.markdown`) | Syntax & duplicate-key validation + `typos/no-misspelling` + `security/no-hardcoded-secret` + plugins (no style bloat). |
+
+### Subsystem Contracts
+- **Type-aware (`ts/*`):** Powered by Mimir's native TypeScript typechecker (uses `[check].tsconfig` when configured). Runs on JS/TS/JSX/TSX and lowered Svelte `<script>` / Astro frontmatter blocks.
+- **Unused / Knip (`unused/*`):** Project-wide module and dependency reachability across single packages and monorepo workspaces (`package.json`, `pnpm-workspace.yaml`, `tsconfig.json`, CSS `@import`, Svelte/Astro imports). Automatic entry points include `package.json` (`main`, `module`, `types`, `typings`, `svelte`, `browser`, `bin`, `exports`, and local scripts referenced in `scripts`), root `*.config.*`, `*.test.*`/`*.spec.*`, SvelteKit (`src/routes/**/+*`, `src/hooks.*`, `src/params/*`, `src/service-worker.*`), Astro (`src/pages/**`, `src/middleware.*`, `src/content/config.*`, `src/content.config.*`, `src/actions/index.*`), and default root entries (`index.*`, `src/index.*`, `src/main.*` when `entry_points = []`). Declare extra entries via `[lint].entry_points`.
+- **Typos (`typos/no-misspelling`):** Case-preserving misspelling checks on identifiers, string literals, comments, and markup text. Whitelist project/domain terms in `[lint].ignore_words`.
+- **Plugins (`plugin/*`):** Native compiled Odin shared libraries under `.mimir/plugins/*.odin`; see [Native Odin Plugins Reference](./plugins.md).
+
+## 4. Complete Built-In Rule Catalog (67 Rules)
+
+### JS/TS Correctness (`X10001..X10016`)
+
+| Code | Rule | Default | Fix | Summary |
+|---|---|---|---|---|
+| `X10001` | `no-undef` | `error` | `none` | Disallow undeclared identifiers. |
+| `X10002` | `no-unreachable` | `error` | `none` | Disallow unreachable statements after terminating control flow. |
+| `X10003` | `no-constant-condition` | `error` | `none` | Disallow constant expressions in conditions. |
+| `X10004` | `no-compare-neg-zero` | `error` | `suggestion` | Disallow comparing against `-0`. |
+| `X10005` | `use-isnan` | `error` | `none` | Require `Number.isNaN()` instead of comparing with `NaN`. |
+| `X10006` | `valid-typeof` | `error` | `none` | Enforce comparing `typeof` expressions against valid strings. |
+| `X10007` | `no-self-assign` | `error` | `suggestion` | Disallow assignments where both sides are identical. |
+| `X10008` | `no-self-compare` | `error` | `none` | Disallow comparisons where both sides are identical. |
+| `X10009` | `no-dupe-keys` | `error` | `none` | Disallow duplicate keys in object literals. |
+| `X10010` | `no-dupe-case` | `error` | `none` | Disallow duplicate case labels in switch statements. |
+| `X10011` | `no-fallthrough` | `error` | `none` | Disallow unintentional fallthrough of switch cases. |
+| `X10012` | `no-unsafe-finally` | `error` | `none` | Disallow control flow statements in `finally` blocks. |
+| `X10013` | `no-unsafe-negation` | `error` | `suggestion` | Disallow negating left operand of relational operators. |
+| `X10014` | `no-async-promise-executor` | `error` | `none` | Disallow using an async function as a Promise executor. |
+| `X10015` | `no-cond-assign` | `error` | `none` | Disallow assignment operators in conditional expressions. |
+| `X10016` | `no-empty-character-class` | `error` | `none` | Disallow empty character classes in regular expressions. |
+
+### Security (`X11001..X11008`)
+
+| Code | Rule | Default | Fix | Summary |
+|---|---|---|---|---|
+| `X11001` | `security/no-eval` | `error` | `none` | Disallow `eval()`, `new Function()`, and string timer evaluation. |
+| `X11002` | `security/no-redos` | `error` | `none` | Disallow regular expressions vulnerable to catastrophic backtracking. |
+| `X11003` | `security/no-hardcoded-secret` | `error` | `none` | Disallow hardcoded API keys, tokens, and private secrets. |
+| `X11004` | `security/no-inner-html` | `error` | `none` | Disallow unsanitized `innerHTML`, `outerHTML`, and `document.write` sinks. |
+| `X11005` | `security/no-unsafe-href` | `error` | `none` | Disallow `javascript:` and `vbscript:` URLs in `href` or `src` sinks. |
+| `X11006` | `security/no-proto-pollution` | `error` | `none` | Disallow writes to `__proto__`, `constructor.prototype`, or `prototype`. |
+| `X11007` | `security/no-shell-injection` | `error` | `none` | Disallow dynamic command strings in `child_process` exec calls. |
+| `X11008` | `security/no-target-blank` | `error` | `safe` | Require `rel="noopener noreferrer"` on `target="_blank"` links. |
+
+### JS/TS Suspicious (`X12001..X12009`) & Suppression Meta (`X12998..X12999`)
+
+| Code | Rule | Default | Fix | Summary |
+|---|---|---|---|---|
+| `X12001` | `no-unused-vars` | `warn` | `none` | Disallow unused variables, parameters, and imports. |
+| `X12002` | `no-debugger` | `warn` | `safe` | Disallow `debugger` statements. |
+| `X12003` | `eqeqeq` | `warn` | `suggestion` | Require `===` and `!==` instead of `==` and `!=`. |
+| `X12004` | `no-var` | `warn` | `suggestion` | Require `let` or `const` instead of `var`. |
+| `X12005` | `no-empty` | `warn` | `none` | Disallow empty block statements. |
+| `X12006` | `no-explicit-any` | `warn` | `none` | Disallow explicit `any` type annotations. |
+| `X12007` | `no-unused-labels` | `warn` | `none` | Disallow unused statement labels. |
+| `X12008` | `no-shadow-restricted-names` | `error` | `none` | Disallow shadowing restricted global names. |
+| `X12009` | `no-duplicate-imports` | `warn` | `none` | Disallow duplicate module imports. |
+| `X12998` | `lint/unknown-suppression` | `warn` | `suggestion` | Disallow unknown rule names in suppression directives. |
+| `X12999` | `lint/unused-suppression` | `warn` | `safe` | Disallow suppression directives that do not suppress any diagnostic. |
+
+### Performance (`X13001..X13005`)
+
+| Code | Rule | Default | Fix | Summary |
+|---|---|---|---|---|
+| `X13001` | `perf/no-await-in-loop` | `warn` | `none` | Disallow `await` inside loops where `Promise.all` may batch work. |
+| `X13002` | `perf/no-accumulating-spread` | `warn` | `none` | Disallow quadratic spread accumulation inside `reduce` or loops. |
+| `X13003` | `perf/no-regex-in-loop` | `warn` | `none` | Disallow constructing `new RegExp()` inside loops. |
+| `X13004` | `perf/no-delete` | `warn` | `suggestion` | Disallow `delete` operator on object properties (deoptimizes hidden classes). |
+| `X13005` | `perf/no-sync-fs-in-async` | `warn` | `none` | Disallow synchronous `fs.*Sync` calls inside `async` functions. |
+
+### Web — HTML5, CSS, Svelte 5, Astro (`X14001..X14602`)
+
+| Code | Rule | Default | Fix | Summary |
+|---|---|---|---|---|
+| `X14001` | `html/require-img-alt` | `warn` | `none` | Require `alt` attribute on `img` elements. |
+| `X14002` | `html/no-duplicate-id` | `error` | `none` | Disallow duplicate `id` attribute values in HTML documents. |
+| `X14201` | `css/no-duplicate-declarations` | `warn` | `none` | Disallow duplicate CSS property declarations in the same block. |
+| `X14202` | `css/no-empty-block` | `warn` | `safe` | Disallow empty CSS rule blocks. |
+| `X14203` | `css/no-unknown-property` | `warn` | `none` | Disallow unknown CSS property names. |
+| `X14401` | `svelte/require-each-key` | `warn` | `none` | Require key expression in Svelte `{#each}` blocks. |
+| `X14402` | `svelte/no-state-mutated-in-derived` | `error` | `none` | Disallow mutating `$state` variables inside `$derived` computations. |
+| `X14403` | `svelte/no-debug-tag` | `warn` | `safe` | Disallow `{@debug}` tags in Svelte templates. |
+| `X14601` | `astro/no-unused-define-vars` | `warn` | `none` | Disallow unused variables passed via Astro `define:vars`. |
+| `X14602` | `astro/no-non-serializable-client-prop` | `error` | `none` | Disallow non-serializable props on Astro `client:*` island components. |
+
+### Type-Aware TypeScript (`X15001..X15008`)
+
+| Code | Rule | Default | Fix | Summary |
+|---|---|---|---|---|
+| `X15001` | `ts/no-floating-promises` | `error` | `none` | Require Promise-like statements to be awaited, returned, or handled. |
+| `X15002` | `ts/no-misused-promises` | `error` | `none` | Disallow Promises in conditional checks or void-returning callbacks. |
+| `X15003` | `ts/await-thenable` | `error` | `none` | Disallow awaiting a value that is not a Thenable. |
+| `X15004` | `ts/no-unnecessary-condition` | `warn` | `none` | Disallow conditionals where types are always truthy or always falsy. |
+| `X15005` | `ts/switch-exhaustiveness` | `error` | `none` | Require `switch` statements over union types to be exhaustive. |
+| `X15006` | `ts/no-base-to-string` | `error` | `none` | Disallow stringifying objects that evaluate to `[object Object]`. |
+| `X15007` | `ts/return-await` | `warn` | `safe` | Enforce consistent returning of awaited Promises in `try`/`catch`. |
+| `X15008` | `ts/no-unnecessary-type-assertion` | `warn` | `suggestion` | Disallow type assertions that do not change the expression type. |
+
+### Typos (`X16001`)
+
+| Code | Rule | Default | Fix | Summary |
+|---|---|---|---|---|
+| `X16001` | `typos/no-misspelling` | `warn` | `suggestion` | Flag common misspellings in identifiers, strings, and comments. |
+
+### Unused / Knip (`X17001..X17008`)
+
+| Code | Rule | Default | Fix | Summary |
+|---|---|---|---|---|
+| `X17001` | `unused/files` | `warn` | `none` | Report source files unreachable from project entry points. |
+| `X17002` | `unused/exports` | `warn` | `none` | Report exported runtime symbols never imported by other modules. |
+| `X17003` | `unused/types` | `warn` | `none` | Report exported types and interfaces never referenced externally. |
+| `X17004` | `unused/dependencies` | `warn` | `none` | Report `package.json` dependencies never imported in source. |
+| `X17005` | `unused/unlisted-dependencies` | `error` | `none` | Report imported packages missing from `package.json` dependencies. |
+| `X17006` | `unused/binaries` | `warn` | `none` | Report unlisted CLI binaries invoked in `package.json` scripts. |
+| `X17007` | `unused/duplicate-exports` | `warn` | `none` | Report symbols exported multiple times from the same module. |
+| `X17008` | `unused/unresolved-imports` | `error` | `none` | Report module import specifiers that cannot be resolved. |
+
+## 5. Inline Suppressions
+
+Supported in `// ...`, `/* ... */`, and `<!-- ... -->` comments (string and template literal contents are ignored). All 5 directive forms accept an optional comma- or space-separated rule list (omit or use `*` for all lint rules) and an optional `-- reason` suffix:
+
+```ts
+// mimir-lint-disable-next-line no-explicit-any -- external SDK payload
+export function handle(raw: any) {}
+
+const x = 1 == 1; // mimir-lint-disable-line eqeqeq, no-self-compare -- intentional test
+
+/* mimir-lint-disable security/*, ts/no-floating-promises -- legacy bootstrap */
+void initLegacy();
+/* mimir-lint-enable security/*, ts/no-floating-promises */
+
+<!-- mimir-lint-disable-file html/require-img-alt -- generated email template -->
+```
+
+- **Allowed patterns:** exact rule name (`no-undef`), `*`, domain globs (`security/*`, `ts/*`, `html/*`, `css/*`, `svelte/*`, `astro/*`, `perf/*`, `unused/*`, `typos/*`, `lint/*`, `plugin/*`), or `plugin/<name>`.
+- **Scope boundary:** Suppressions apply **only** to lint diagnostics (`X10001..X18999`). They **never** suppress lexer (`L*`), parser (`P*`), semantic (`S*`), typechecker (`T*`), framework host (`H*`), formatter (`F*`), markup (`M*`), or CSS (`C*`) diagnostics.
+- **Self-checking directives:**
+  - Unrecognized rule names emit `X12998` (`lint/unknown-suppression`) with a `.Suggestion` fix when a valid rule name is within edit distance `<= 2`.
+  - Directives that suppress no diagnostics emit `X12999` (`lint/unused-suppression`) with a `.Safe` fix (removed automatically by `mimir lint --fix`). Unused-suppression checks are automatically skipped for domains disabled via `--only` or `--no-*`.
