@@ -1153,3 +1153,60 @@ test_reentrant_heritage_merge_transitive_propagation :: proc(t: ^testing.T) {
 	defer check_memory_result_destroy(&res)
 	_expect_no_errors(t, &res)
 }
+
+@(test)
+test_builtin_dom_prelude_storage_dataset_and_window :: proc(t: ^testing.T) {
+	// Positive: built-in DOM fallback prelude covers Storage (sessionStorage / localStorage),
+	// HTMLElement.dataset (DOMStringMap), classList (DOMTokenList), Location, History, Navigator.
+	{
+		res := _check_single(`
+			const s1: string | null = window.sessionStorage.getItem("k");
+			sessionStorage.setItem("k", "v");
+			sessionStorage.removeItem("k");
+			const sk: string | null = sessionStorage.key(0);
+			const slen: number = sessionStorage.length;
+			sessionStorage.clear();
+
+			const l1: string | null = window.localStorage.getItem("k");
+			localStorage.setItem("k", "v");
+
+			declare const el: HTMLElement;
+			const st: string | undefined = el.dataset.state;
+			const foo: string | undefined = el.dataset["foo"];
+			el.dataset.theme = "dark";
+			const rootTheme: string | undefined = document.documentElement.dataset.theme;
+			const hasDark: boolean = document.body.classList.toggle("dark");
+			const card: Element | null = el.closest(".card");
+			const isMatch: boolean = el.matches(".active");
+
+			const href: string = window.location.href;
+			const path: string = location.pathname;
+			window.history.pushState(null, "", "/next");
+			history.back();
+			const ua: string = window.navigator.userAgent;
+			const online: boolean = navigator.onLine;
+			const prefersDark: boolean = window.matchMedia("(prefers-color-scheme: dark)").matches;
+
+			void [s1, sk, slen, l1, st, foo, rootTheme, hasDark, card, isMatch, href, path, ua, online, prefersDark];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Negative: signatures are strictly typed (not `any`), catching nullability, arg types, and readonly.
+	{
+		res := _check_single(`
+			const mustBeStr: string = window.sessionStorage.getItem("k");
+			sessionStorage.setItem(123, "v");
+			declare const el: HTMLElement;
+			const dsMustBeStr: string = el.dataset.state;
+			el.dataset = {};
+			void [mustBeStr, dsMustBeStr];
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 2)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_ARG_NOT_ASSIGNABLE), 1)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_READONLY_ASSIGN), 1)
+		testing.expect_value(t, len(res.diags.items), 4)
+	}
+}

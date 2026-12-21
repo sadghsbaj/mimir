@@ -232,3 +232,275 @@ test_css_match_never_scoped_and_large_budget :: proc(t: ^testing.T) {
 	testing.expect_value(t, mres.matched_count, u32(1))
 	testing.expect_value(t, len(mres.unused), 1)
 }
+
+@(test)
+test_css_match_class_list_exact_repro_and_accumulation :: proc(t: ^testing.T) {
+	// Exact repro: `class:list={["card", { active: isActive }]}` must NOT silence H5850 for unused selectors!
+	{
+		src := `---
+const isActive = true;
+---
+<div class:list={["card", { active: isActive }]}>Hello</div>
+<style>
+	.card { padding: 1rem; }
+	.active { font-weight: bold; }
+	.unused-selector-with-class-list { color: red; }
+</style>`
+		ar: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &ar, &bag, src)
+		defer arena.destroy(&ar)
+
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expect_value(t, res.matched_count, u32(2))
+		testing.expect_value(t, len(res.unused), 1)
+		testing.expect_value(t, _bag_count_code(&bag, DIAG_H_ASTRO_CSS_UNUSED_SELECTOR), 1)
+		if len(res.unused) == 1 {
+			testing.expect_value(t, res.unused[0].canonical, ".unused-selector-with-class-list")
+		}
+	}
+
+	// Multiple `class` + `class:list` attributes accumulate cleanly while still flagging `.orphan`.
+	{
+		src := `---
+const cond = true;
+const flag = false;
+---
+<div class="base" class:list={[{ active: cond }, cond && "extra", flag ? "a" : "b", null || "fb", undefined ?? "def"]}></div>
+<style>
+	.base { display: block; }
+	.active { color: blue; }
+	.extra { margin: 0; }
+	.a { opacity: 1; }
+	.b { opacity: 0.5; }
+	.fb { padding: 2px; }
+	.def { gap: 4px; }
+	.orphan { display: none; }
+</style>`
+		ar: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &ar, &bag, src)
+		defer arena.destroy(&ar)
+
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expect_value(t, res.matched_count, u32(7))
+		testing.expect_value(t, len(res.unused), 1)
+		testing.expect_value(t, _bag_count_code(&bag, DIAG_H_ASTRO_CSS_UNUSED_SELECTOR), 1)
+	}
+}
+
+@(test)
+test_css_match_class_list_set_nested_objects_and_ts_wrappers :: proc(t: ^testing.T) {
+	// `new Set([...])`, nested arrays, elisions, spread array literal, shorthand `{ active }`,
+	// multi-token keys, computed literal/conditional keys, static false/true values, TS `as const`/`satisfies`.
+	src := `---
+const active = true;
+const cond = false;
+const flag = true;
+---
+<div class:list={[
+	new Set(["s1", "s2", { s3: cond }]),
+	new Set(),
+	["nested", , ...["spread-a", "spread-b"]],
+	{ active, "foo bar": cond, ["c1"]: cond, [flag ? "c2" : "c3"]: true, off: false, on: true },
+	("paren" as const),
+	("sat" satisfies string),
+	(0, "seq"),
+	42,
+	0,
+	null,
+	undefined,
+	false,
+	true,
+	void 0,
+	!cond,
+]}></div>
+<style>
+	.s1, .s2, .s3 { display: flex; }
+	.nested { color: red; }
+	.spread-a { color: green; }
+	.spread-b { color: blue; }
+	.active { font-weight: bold; }
+	.foo.bar { gap: 4px; }
+	.c1, .c2, .c3 { border: 1px solid; }
+	.on { opacity: 1; }
+	.paren { margin: 0; }
+	.sat { padding: 0; }
+	.seq { top: 0; }
+	.off { display: none; }
+	.never-used { visibility: hidden; }
+</style>`
+
+	ar: arena.Arena
+	bag: diag.Diag_Bag
+	res := _run_css_match(t, &ar, &bag, src)
+	defer arena.destroy(&ar)
+
+	testing.expect_value(t, res.oom_hit, false)
+	// `.off` (static `false`) and `.never-used` are both unused!
+	testing.expect_value(t, len(res.unused), 2)
+	testing.expect_value(t, _bag_count_code(&bag, DIAG_H_ASTRO_CSS_UNUSED_SELECTOR), 2)
+}
+
+@(test)
+test_css_match_class_expr_templates_and_opaque_escape_hatches :: proc(t: ^testing.T) {
+	// Static `class={expr}` and whitespace-isolated template literals resolve precisely.
+	{
+		src := `---
+const cond = true;
+const flag = false;
+---
+<div class={flag ? "yes" : "no"}></div>
+<span class=` + "`tpl-base ${cond ? 'tpl-cond' : ''}`" + `></span>
+<p class:list={[` + "`list-tpl ${cond && 'list-opt'}`" + `]}></p>
+<style>
+	.yes { color: green; }
+	.no { color: red; }
+	.tpl-base.tpl-cond { font-weight: bold; }
+	.list-tpl.list-opt { text-decoration: underline; }
+	.unused-expr-class { display: none; }
+</style>`
+		ar: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &ar, &bag, src)
+		defer arena.destroy(&ar)
+
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expect_value(t, res.matched_count, u32(4))
+		testing.expect_value(t, len(res.unused), 1)
+		testing.expect_value(t, _bag_count_code(&bag, DIAG_H_ASTRO_CSS_UNUSED_SELECTOR), 1)
+	}
+
+	// Every opaque escape hatch MUST stay conservative (zero false positives).
+	opaque_cases := [?]string{
+		`<div class:list={[dynVar]}></div>`,
+		`<div class:list={cls}></div>`,
+		`<div class:list={getClasses()}></div>`,
+		`<div class:list={{ ...obj }}></div>`,
+		`<div class:list={{ [dynKey]: true }}></div>`,
+		`<div class:list={[...dynArr]}></div>`,
+		`<div class:list={[new Set(dynItems)]}></div>`,
+		`<div class:list={[` + "`btn-${x}`" + `]}></div>`,
+		`<div class={dynVar}></div>`,
+		`<div class=` + "`btn-${x}`" + `></div>`,
+		`<div class=` + "`${a}${b}`" + `></div>`,
+	}
+	for el_markup in opaque_cases {
+		src := strings.concatenate({
+			el_markup,
+			`<style>.arbitrary-dynamic-class { color: purple; }</style>`,
+		}, context.allocator)
+		defer delete(src, context.allocator)
+
+		ar: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &ar, &bag, src)
+		defer arena.destroy(&ar)
+
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expectf(t, len(res.unused) == 0, "opaque case %s should not flag unused", el_markup)
+	}
+}
+
+@(test)
+test_css_match_class_list_not_and_attr_selectors :: proc(t: ^testing.T) {
+	src := `---
+const isActive = true;
+---
+<div class:list={["card", { active: isActive, pinned: true }]}></div>
+<style>
+	div:not(.active) { opacity: 0.8; }
+	div:not(.card) { display: none; }
+	div:not(.pinned) { visibility: hidden; }
+	[class] { box-sizing: border-box; }
+	[class~="card"] { padding: 8px; }
+	[class~="active"] { color: blue; }
+	[class~="ACTIVE" i] { border-color: blue; }
+	[class~="orphan"] { color: red; }
+	div:not([class=""]) { margin: 4px; }
+	[class^="ca"] { line-height: 1.4; }
+</style>`
+
+	ar: arena.Arena
+	bag: diag.Diag_Bag
+	res := _run_css_match(t, &ar, &bag, src)
+	defer arena.destroy(&ar)
+
+	testing.expect_value(t, res.oom_hit, false)
+	// Unused: `div:not(.card)`, `div:not(.pinned)`, `[class~="orphan"]` (3 total).
+	// Matched: `div:not(.active)`, `[class]`, `[class~="card"]`, `[class~="active"]`,
+	//          `[class~="ACTIVE" i]`, `div:not([class=""])`, `[class^="ca"]` (7 total).
+	testing.expect_value(t, res.matched_count, u32(7))
+	testing.expect_value(t, len(res.unused), 3)
+	testing.expect_value(t, _bag_count_code(&bag, DIAG_H_ASTRO_CSS_UNUSED_SELECTOR), 3)
+}
+
+@(test)
+test_css_match_class_list_depth_guard_spill_and_panic_alloc :: proc(t: ^testing.T) {
+	ar: arena.Arena
+	testing.expect_value(t, arena.init(&ar, arena.Arena_Options{mode = .Growing_VM, reserve_size = 4 * mem.Megabyte}), nil)
+	defer arena.destroy(&ar)
+
+	// 1. >32 nested arrays hits MAX_CLASS_EXPR_DEPTH gracefully (conservative opaque, zero crash, zero implicit alloc).
+	deep_b: strings.Builder
+	strings.builder_init_len_cap(&deep_b, 0, 512, arena.allocator(&ar))
+	strings.write_string(&deep_b, `<div class:list={`)
+	for _ in 0 ..< 40 {
+		strings.write_byte(&deep_b, '[')
+	}
+	strings.write_string(&deep_b, `"deep"`)
+	for _ in 0 ..< 40 {
+		strings.write_byte(&deep_b, ']')
+	}
+	strings.write_string(&deep_b, `}></div><style>.deep { color: red; } .anything { color: blue; }</style>`)
+	deep_src := strings.to_string(deep_b)
+
+	// 2. >16 classes triggers cold arena spill cleanly under `runtime.panic_allocator()`.
+	spill_b: strings.Builder
+	strings.builder_init_len_cap(&spill_b, 0, 1024, arena.allocator(&ar))
+	strings.write_string(&spill_b, `<div class:list={[`)
+	for i in 0 ..< 20 {
+		if i > 0 {
+			strings.write_string(&spill_b, ", ")
+		}
+		strings.write_string(&spill_b, `"c`)
+		strings.write_int(&spill_b, i)
+		strings.write_byte(&spill_b, '"')
+	}
+	strings.write_string(&spill_b, `, { `)
+	for i in 0 ..< 20 {
+		if i > 0 {
+			strings.write_string(&spill_b, ", ")
+		}
+		strings.write_string(&spill_b, `d`)
+		strings.write_int(&spill_b, i)
+		strings.write_string(&spill_b, `: cond`)
+	}
+	strings.write_string(&spill_b, ` }]}></div><style>.c0, .c19, .d0, .d19 { color: green; } .not-in-list { color: red; }</style>`)
+	spill_src := strings.to_string(spill_b)
+
+	desc, _ := source.descriptor_from_path("guard.astro")
+	deep_sf := source.Source_File{id = sp.Source_Id(0), path = "deep.astro", text = deep_src, desc = desc}
+	spill_sf := source.Source_File{id = sp.Source_Id(1), path = "spill.astro", text = spill_src, desc = desc}
+
+	prev_alloc := context.allocator
+	context.allocator = runtime.panic_allocator()
+	defer context.allocator = prev_alloc
+
+	// Deep >32 nesting: degrades conservatively to opaque -> 0 unused.
+	deep_pres := parse(&ar, &deep_sf, nil, ASTRO_OPTIONS_DEFAULT)
+	testing.expect(t, deep_pres.doc != nil && !deep_pres.oom_hit)
+	deep_cres := css_semantic.analyze(&ar, deep_pres.doc.styles[0].stylesheet, &deep_sf, nil)
+	deep_mres := match_scoped_css(&ar, deep_pres.doc, deep_pres.doc.styles[0], deep_cres.sem, nil)
+	testing.expect_value(t, deep_mres.oom_hit, false)
+	testing.expect_value(t, len(deep_mres.unused), 0)
+
+	// >16 static + >16 conditional spill: matches all 4 used selectors and flags `.not-in-list`.
+	spill_pres := parse(&ar, &spill_sf, nil, ASTRO_OPTIONS_DEFAULT)
+	testing.expect(t, spill_pres.doc != nil && !spill_pres.oom_hit)
+	spill_cres := css_semantic.analyze(&ar, spill_pres.doc.styles[0].stylesheet, &spill_sf, nil)
+	spill_mres := match_scoped_css(&ar, spill_pres.doc, spill_pres.doc.styles[0], spill_cres.sem, nil)
+	testing.expect_value(t, spill_mres.oom_hit, false)
+	testing.expect_value(t, spill_mres.matched_count, u32(4))
+	testing.expect_value(t, len(spill_mres.unused), 1)
+}
