@@ -470,7 +470,7 @@ function myAttach(el: Element) {
 	testing.expect(t, strings.contains(low.ts_text, "let acc = doubled + tripled;"), "{let} lowered")
 	testing.expect(t, strings.contains(low.ts_text, "void (htmlStr);"), "{@html} lowered")
 	testing.expect(t, strings.contains(low.ts_text, "void (doubled, acc);"), "{@debug} lowered")
-	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_attach(myAttach, __mimir_e"), "{@attach} lowered")
+	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_attach(__mimir_e"), "{@attach} lowered")
 
 	_expect_roundtrip(t, &low, src, "doubled = n * 2", "doubled = n * 2")
 	_expect_roundtrip(t, &low, src, "const tripled = n * 3", "const tripled = n * 3")
@@ -595,7 +595,7 @@ function tooltip(node: HTMLElement, text?: string) {
 	testing.expect(t, strings.contains(low.ts_text, "\"aria-label\": \"User name\""), "hyphenated attr quoted")
 	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_style_val(color);"), "shorthand style: lowered")
 	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_style_val(\"14px\");"), "static style: lowered")
-	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_action(tooltip, __mimir_e"), "use:action lowered")
+	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_action_param(__mimir_e"), "use:action lowered")
 	testing.expect(t, strings.contains(low.ts_text, "inputEl = __mimir_e"), "bind:this on element lowered")
 	testing.expect(t, strings.contains(low.ts_text, "DynComp(__mimir_svelte_internals, {"), "svelte:component lowered")
 	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_el(\"svelte:boundary\""), "svelte:boundary lowered")

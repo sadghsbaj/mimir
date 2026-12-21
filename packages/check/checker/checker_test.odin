@@ -975,3 +975,82 @@ test_generic_class_constraint_and_merged_interface_defaults :: proc(t: ^testing.
 	defer check_memory_result_destroy(&res)
 	_expect_no_errors(t, &res)
 }
+
+@(test)
+test_indexed_access_subtyping_dom_event_map_and_record_any :: proc(t: ^testing.T) {
+	// 1. lib.dom.d.ts EventMap pattern: HTMLElement <: Element and HTMLInputElement <: Element,
+	//    while Element is NOT assignable to HTMLElement.
+	{
+		res := _check_single(`
+			interface BaseMap { a: { x: number }; }
+			interface SubMap extends BaseMap { b: { y: string }; }
+			interface BaseEl {
+				tag: string;
+				addEventListener<K extends keyof BaseMap>(type: K, fn: (this: BaseEl, ev: BaseMap[K]) => any): void;
+			}
+			interface SubEl extends BaseEl {
+				hidden: boolean;
+				addEventListener<K extends keyof SubMap>(type: K, fn: (this: SubEl, ev: SubMap[K]) => any): void;
+			}
+			interface InputEl extends SubEl {
+				value: string;
+				addEventListener<K extends keyof SubMap>(type: K, fn: (this: InputEl, ev: SubMap[K]) => any): void;
+			}
+
+			declare const sub: SubEl;
+			declare const inp: InputEl;
+			const e1: BaseEl = sub;
+			const e2: BaseEl = inp;
+			const e3: SubEl = inp;
+			void e1;
+			void e2;
+			void e3;
+
+			// Interface satisfies Record<string, any> (TS spec), and nested union-in-intersection excess check works!
+			interface MyProps { title?: string; }
+			declare const mp: MyProps;
+			const r1: Record<string, any> = mp;
+			type Opts = ({ target: BaseEl } | { renderer: string; target: number }) & { intro?: boolean };
+			const o1: Opts = { target: sub };
+			const o2: Opts = { renderer: "custom", target: 1, intro: true };
+			void r1;
+			void o1;
+			void o2;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Negative checks: BaseEl -> SubEl fails; interface -> Record<string, unknown> fails;
+	//    unknown excess property on `(A | B) & C` fails.
+	{
+		res := _check_single(`
+			interface BaseEl { tag: string; }
+			interface SubEl extends BaseEl { hidden: boolean; }
+			declare const base: BaseEl;
+			const badSub: SubEl = base;
+			void badSub;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+	}
+	{
+		res := _check_single(`
+			interface MyProps { title?: string; }
+			declare const mp: MyProps;
+			const badRec: Record<string, unknown> = mp;
+			void badRec;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+	}
+	{
+		res := _check_single(`
+			type Opts = ({ target: string } | { renderer: string; target: number }) & { intro?: boolean };
+			const badOpts: Opts = { target: "#app", bogus: 123 };
+			void badOpts;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+	}
+}

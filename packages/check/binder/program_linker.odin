@@ -518,11 +518,34 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 		}
 	}
 
-	// Pass 3: Non-augmentation ambient module declarations (`declare module "spec" {}` in scripts/.d.ts).
+	// Pass 3a: Non-augmentation ambient module declarations from real project / node_modules files.
 	for i in 0 ..< len(pb.files) {
 		f := &pb.files[i]
+		if _is_builtin_virtual_prelude_file(f) {
+			continue
+		}
 		for entry in f.ambient_modules {
 			if entry.is_augmentation {
+				continue
+			}
+			if err := _register_ambient_module(pb, entry.specifier, entry.symbol_id); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Pass 3b: Built-in virtual fallback preludes (`<mimir-*>`, e.g. Svelte/Astro preludes)
+	// only register ambient modules not already provided by an installed real package.
+	for i in 0 ..< len(pb.files) {
+		f := &pb.files[i]
+		if !_is_builtin_virtual_prelude_file(f) {
+			continue
+		}
+		for entry in f.ambient_modules {
+			if entry.is_augmentation {
+				continue
+			}
+			if existing := get_ambient_module(pb, entry.specifier); existing != SYMBOL_ID_NONE {
 				continue
 			}
 			if err := _register_ambient_module(pb, entry.specifier, entry.symbol_id); err != nil {
@@ -557,6 +580,15 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 
 	pb.linked = true
 	return nil
+}
+
+@(private = "file", require_results)
+_is_builtin_virtual_prelude_file :: proc "contextless" (f: ^File_Bind_Result) -> bool {
+	if f == nil || f.sf == nil {
+		return false
+	}
+	p := f.sf.path
+	return len(p) >= 7 && p[:7] == "<mimir-"
 }
 
 @(private = "file", require_results)

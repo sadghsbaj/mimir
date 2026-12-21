@@ -303,7 +303,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		category         = .Suspicious,
 		default_severity = .Warning,
 		fixable          = .Safe,
-		summary          = "require === and !== instead of == and !=",
+		summary          = "require === and !== instead of == and != (safe for typeof/same literals; suggestion otherwise)",
 	},
 	.No_Var = {
 		id               = .No_Var,
@@ -671,7 +671,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		category         = .Type_Aware,
 		default_severity = .Warning,
 		fixable          = .Safe,
-		summary          = "enforce consistent returning of awaited Promises in try/catch",
+		summary          = "enforce consistent return await (safe outside try; suggestion in try/catch)",
 	},
 	.Ts_No_Unnecessary_Type_Assertion = {
 		id               = .Ts_No_Unnecessary_Type_Assertion,

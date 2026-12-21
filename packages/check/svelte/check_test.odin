@@ -979,3 +979,498 @@ export default app;
 	}
 	testing.expect(t, res_alias.ok && !res_alias.has_errors, "Svelte 5.62 type-alias MountOptions with skip_lib_check=true must pass cleanly")
 }
+
+@(test)
+test_e2e_svelte_562_mount_exact_conditional_and_es_module :: proc(t: ^testing.T) {
+	pkg_json := `{
+  "name": "svelte",
+  "version": "5.62.0",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": { "types": "./types/index.d.ts" }
+  }
+}`
+	// Exact Svelte 5.62 ES-module `.d.ts` shape (top-level `export` declarations, NOT `declare module 'svelte'`,
+	// with exact `MountDOMOptions`, `MountRenderer`, `MountRendererTarget`, `MountRendererAnchor`,
+	// `MountOptions<Props, Renderer = undefined>`, and `export function mount`).
+	svelte_dts := `export interface ComponentInternals {
+	[key: string]: any;
+}
+export interface ComponentConstructorOptions<Props extends Record<string, any> = Record<string, any>> {
+	target: Element | Document | ShadowRoot;
+	anchor?: Element;
+	props?: Props;
+	context?: Map<any, any>;
+	hydrate?: boolean;
+	intro?: boolean;
+	$$inline?: boolean;
+}
+export class SvelteComponent<
+	Props extends Record<string, any> = Record<string, any>,
+	Events extends Record<string, any> = any,
+	Slots extends Record<string, any> = any
+> {
+	[prop: string]: any;
+	constructor(options: ComponentConstructorOptions<Props>);
+	$destroy(): void;
+	$on<K extends Extract<keyof Events, string>>(
+		type: K,
+		callback: ((e: Events[K]) => void) | null | undefined
+	): () => void;
+	$set(props: Partial<Props>): void;
+	$$prop_def: Props;
+	$$events_def: Events;
+	$$slot_def: Slots;
+}
+export type ComponentType<Component extends SvelteComponent = SvelteComponent> = new (
+	options: ComponentConstructorOptions<
+		Component extends SvelteComponent<infer Props> ? Props : never
+	>
+) => Component;
+export interface Component<
+	Props extends Record<string, any> = {},
+	Exports extends Record<string, any> = {},
+	Bindings extends keyof Props | '' = string
+> {
+	(this: void, internals: ComponentInternals, props: Props): {
+		$set?: any;
+		$on?: any;
+	} & Exports;
+	element?: typeof HTMLElement;
+	z_$$bindings?: Bindings;
+}
+export interface MountDOMOptions {
+	target: Document | Element | ShadowRoot;
+	anchor?: Node;
+}
+export interface MountRenderer<TNode = any> {
+	createElement(type: string): TNode;
+}
+export type MountRendererTarget<R> = R extends MountRenderer<infer T> ? T : never;
+export type MountRendererAnchor<R> = R extends MountRenderer<infer T> ? T : never;
+export type MountOptions<
+	Props extends Record<string, any> = Record<string, any>,
+	Renderer = undefined
+> = (Renderer extends undefined
+	? MountDOMOptions
+	: Renderer extends MountRenderer
+		? {
+				renderer: Renderer;
+				target: MountRendererTarget<Renderer>;
+				anchor?: MountRendererAnchor<Renderer>;
+			}
+		: MountDOMOptions) & {
+	events?: Record<string, (e: any) => any>;
+	context?: Map<any, any>;
+	intro?: boolean;
+	transformError?: (error: unknown) => unknown | Promise<unknown>;
+} & ({} extends Props ? { props?: Props } : { props: Props });
+
+export function mount<
+	Props extends Record<string, any>,
+	Exports extends Record<string, any>,
+	Renderer = undefined
+>(
+	component: ComponentType<SvelteComponent<Props>> | Component<Props, Exports, any>,
+	options: MountOptions<Props, Renderer>
+): Exports;
+`
+	app_no_props := `<script lang="ts">
+	let count = $state(0);
+</script>
+<button onclick={() => (count += 1)}>{count}</button>
+`
+	app_opt_props := `<script lang="ts">
+	interface Props {
+		title?: string;
+	}
+	let { title = "hi" }: Props = $props();
+	export function reset(): void {}
+</script>
+<h1>{title}</h1>
+`
+	app_req_props := `<script lang="ts">
+	let { title }: { title: string } = $props();
+</script>
+<h1>{title}</h1>
+`
+	main_ts := `import { mount } from "svelte";
+import App from "./App.svelte";
+import OptApp from "./OptApp.svelte";
+import ReqApp from "./ReqApp.svelte";
+
+const target = document.getElementById("app");
+if (!target) {
+	throw new Error("Missing #app mount element");
+}
+
+const app = mount(App, { target });
+const optApp = mount(OptApp, { target });
+const reqApp = mount(ReqApp, { target, props: { title: "hi" } });
+export { app, optApp, reqApp };
+`
+	files := [?]program.Memory_File{
+		{path = "/ws/node_modules/svelte/package.json", content = pkg_json},
+		{path = "/ws/node_modules/svelte/types/index.d.ts", content = svelte_dts},
+		{path = "/ws/src/App.svelte", content = app_no_props},
+		{path = "/ws/src/OptApp.svelte", content = app_opt_props},
+		{path = "/ws/src/ReqApp.svelte", content = app_req_props},
+		{path = "/ws/src/main.ts", content = main_ts},
+	}
+	roots := [4]string{"/ws/src/main.ts", "/ws/src/App.svelte", "/ws/src/OptApp.svelte", "/ws/src/ReqApp.svelte"}
+
+	for skip in ([2]bool{false, true}) {
+		opts := default_svelte_check_options()
+		opts.load.options.skip_lib_check = skip
+		res := check_svelte_memory(files[:], roots[:], opts, context.allocator)
+		defer svelte_check_result_destroy(&res)
+
+		if !res.ok {
+			for d in res.diags.items {
+				path, _, _ := svelte_original_source(res.prog, d.source_id)
+				testing.expect(t, false, fmt.tprintf("exact 5.62 skip_lib_check=%v diag: file=%s code=%v tag=%s expected=%q found=%q hint=%q", skip, path, d.code, d.tag, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expectf(t, res.ok && !res.has_errors, "exact Svelte 5.62 mount failed with skip_lib_check=%v", skip)
+	}
+
+	// Also test the exact Svelte 5.62 ambient-module `.d.ts` shape (`declare module 'svelte' { ... }`,
+	// which is what `node_modules/svelte/types/index.d.ts` actually ships and merges with `SVELTE5_PRELUDE_DTS`!).
+	svelte_ambient_dts := strings.concatenate({"declare module 'svelte' {\n", svelte_dts, "\n}\n"}, context.allocator)
+	defer delete(svelte_ambient_dts, context.allocator)
+
+	files_amb := files
+	files_amb[1].content = svelte_ambient_dts
+	for skip in ([2]bool{false, true}) {
+		opts := default_svelte_check_options()
+		opts.load.options.skip_lib_check = skip
+		res := check_svelte_memory(files_amb[:], roots[:], opts, context.allocator)
+		defer svelte_check_result_destroy(&res)
+
+		if !res.ok {
+			for d in res.diags.items {
+				path, _, _ := svelte_original_source(res.prog, d.source_id)
+				testing.expect(t, false, fmt.tprintf("exact 5.62 ambient skip_lib_check=%v diag: file=%s code=%v tag=%s expected=%q found=%q hint=%q", skip, path, d.code, d.tag, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expectf(t, res.ok && !res.has_errors, "exact Svelte 5.62 ambient mount failed with skip_lib_check=%v", skip)
+	}
+
+	// Negative case: missing required `props` on `ReqApp` MUST fail cleanly!
+	// Also test: 2 overloads of `mount` + unshadowed conditional `type MountOptions` + non-runes App (`Record<string, any>`)!
+	app_no_runes := `<script lang="ts">
+	const label = "hello";
+</script>
+<p>{label}</p>
+`
+	svelte_2overloads := strings.concatenate({
+		svelte_dts,
+		`
+export function mount<
+	Props extends Record<string, any>,
+	Exports extends Record<string, any>,
+	Renderer = undefined
+>(
+	component: Component<Props, Exports, any>,
+	options: MountOptions<Props, Renderer>
+): Exports;
+`,
+	}, context.allocator)
+	defer delete(svelte_2overloads, context.allocator)
+
+	main_2ov := `import { mount } from "svelte";
+import App from "./App.svelte";
+import NoRunes from "./NoRunes.svelte";
+import OptApp from "./OptApp.svelte";
+import ReqApp from "./ReqApp.svelte";
+
+const target = document.getElementById("app");
+if (!target) {
+	throw new Error("Missing #app mount element");
+}
+
+const a1 = mount(App, { target });
+const a2 = mount(NoRunes, { target });
+const a3 = mount(OptApp, { target });
+const a4 = mount(ReqApp, { target, props: { title: "hi" } });
+export { a1, a2, a3, a4 };
+`
+	files_2ov := [?]program.Memory_File{
+		{path = "/ws/node_modules/svelte/package.json", content = pkg_json},
+		{path = "/ws/node_modules/svelte/types/index.d.ts", content = svelte_2overloads},
+		{path = "/ws/src/App.svelte", content = app_no_props},
+		{path = "/ws/src/NoRunes.svelte", content = app_no_runes},
+		{path = "/ws/src/OptApp.svelte", content = app_opt_props},
+		{path = "/ws/src/ReqApp.svelte", content = app_req_props},
+		{path = "/ws/src/main.ts", content = main_2ov},
+	}
+	roots_2ov := [5]string{"/ws/src/main.ts", "/ws/src/App.svelte", "/ws/src/NoRunes.svelte", "/ws/src/OptApp.svelte", "/ws/src/ReqApp.svelte"}
+	opts_2ov := default_svelte_check_options()
+	opts_2ov.load.options.skip_lib_check = true
+	res_2ov := check_svelte_memory(files_2ov[:], roots_2ov[:], opts_2ov, context.allocator)
+	defer svelte_check_result_destroy(&res_2ov)
+	if !res_2ov.ok {
+		for d in res_2ov.diags.items {
+			path, _, _ := svelte_original_source(res_2ov.prog, d.source_id)
+			testing.expect(t, false, fmt.tprintf("2-overload conditional MountOptions diag: file=%s code=%v tag=%s expected=%q found=%q hint=%q", path, d.code, d.tag, d.expected, d.found, d.hint))
+		}
+	}
+	testing.expect(t, res_2ov.ok && !res_2ov.has_errors, "2-overload conditional MountOptions must pass")
+	main_bad := `import { mount } from "svelte";
+import ReqApp from "./ReqApp.svelte";
+
+const target = document.getElementById("app");
+if (!target) {
+	throw new Error("Missing #app mount element");
+}
+
+const bad = mount(ReqApp, { target });
+export { bad };
+`
+	files_bad := [?]program.Memory_File{
+		{path = "/ws/node_modules/svelte/package.json", content = pkg_json},
+		{path = "/ws/node_modules/svelte/types/index.d.ts", content = svelte_dts},
+		{path = "/ws/src/ReqApp.svelte", content = app_req_props},
+		{path = "/ws/src/main.ts", content = main_bad},
+	}
+	roots_bad := [2]string{"/ws/src/main.ts", "/ws/src/ReqApp.svelte"}
+	opts_bad := default_svelte_check_options()
+	opts_bad.load.options.skip_lib_check = true
+	res_bad := check_svelte_memory(files_bad[:], roots_bad[:], opts_bad, context.allocator)
+	defer svelte_check_result_destroy(&res_bad)
+	testing.expect(t, res_bad.has_errors, "mount(ReqApp, { target }) missing required props must report a type error")
+}
+
+@(test)
+test_e2e_svelte_action_and_attach_tag_typed :: proc(t: ^testing.T) {
+	ok_src := `<script lang="ts">
+	function autofocus(node: HTMLInputElement): void {
+		node.focus();
+		node.select();
+	}
+	function genericAction(node: HTMLElement): void {
+		node.focus();
+	}
+	function withParam(node: HTMLInputElement, n: number): void {
+		void node.value;
+		void n;
+	}
+</script>
+<input class="edit-input" type="text" use:autofocus />
+<input use:genericAction />
+<input use:withParam={42} />
+<input {@attach (node: HTMLInputElement) => { node.select(); }} />
+<input {@attach (node) => { node.select(); }} />
+`
+	files_ok := [1]program.Memory_File{{path = "/ws/src/TaskItem.svelte", content = ok_src}}
+	roots_ok := [1]string{"/ws/src/TaskItem.svelte"}
+	res_ok := check_svelte_memory(files_ok[:], roots_ok[:], default_svelte_check_options(), context.allocator)
+	defer svelte_check_result_destroy(&res_ok)
+	if !res_ok.ok {
+		for d in res_ok.diags.items {
+			testing.expect(t, false, fmt.tprintf("use:action/@attach ok_src diag: code=%v tag=%s expected=%q found=%q hint=%q", d.code, d.tag, d.expected, d.found, d.hint))
+		}
+	}
+	testing.expect(t, res_ok.ok && !res_ok.has_errors, "tag-typed use:action and {@attach} on <input> must pass with 0 errors")
+
+	bad_action_src := `<script lang="ts">
+	function autofocus(node: HTMLInputElement): void {
+		node.select();
+	}
+</script>
+<div use:autofocus />
+`
+	files_bad_act := [1]program.Memory_File{{path = "/ws/src/BadAction.svelte", content = bad_action_src}}
+	roots_bad_act := [1]string{"/ws/src/BadAction.svelte"}
+	res_bad_act := check_svelte_memory(files_bad_act[:], roots_bad_act[:], default_svelte_check_options(), context.allocator)
+	defer svelte_check_result_destroy(&res_bad_act)
+	testing.expect(t, _has_diag_code(&res_bad_act.diags, diag.DIAG_T_ARG_NOT_ASSIGNABLE), "<div use:autofocus /> expecting HTMLInputElement must emit T3132")
+
+	bad_attach_src := `<script lang="ts">
+</script>
+<div {@attach (node: HTMLInputElement) => { node.select(); }} />
+`
+	files_bad_att := [1]program.Memory_File{{path = "/ws/src/BadAttach.svelte", content = bad_attach_src}}
+	roots_bad_att := [1]string{"/ws/src/BadAttach.svelte"}
+	res_bad_att := check_svelte_memory(files_bad_att[:], roots_bad_att[:], default_svelte_check_options(), context.allocator)
+	defer svelte_check_result_destroy(&res_bad_att)
+	testing.expect(t, _has_diag_code(&res_bad_att.diags, diag.DIAG_T_ARG_NOT_ASSIGNABLE), "<div {@attach (node: HTMLInputElement) => ...} /> must emit T3132")
+}
+
+@(test)
+test_e2e_real_lib_dom_event_map_mount_and_action :: proc(t: ^testing.T) {
+	// Exact lib.dom.d.ts pattern: Element / HTMLElement / HTMLInputElement override
+	// generic `addEventListener<K extends keyof *EventMap>(type: K, listener: (this: *, ev: *EventMap[K]) => any)`.
+	dom_override_dts := `
+interface ElementEventMap {
+	fullscreenchange: Event;
+	fullscreenerror: Event;
+}
+interface GlobalEventHandlersEventMap {
+	click: MouseEvent;
+	keydown: KeyboardEvent;
+}
+interface HTMLElementEventMap extends ElementEventMap, GlobalEventHandlersEventMap {}
+interface AddEventListenerOptions {
+	capture?: boolean;
+	once?: boolean;
+	passive?: boolean;
+}
+interface EventListener {
+	(evt: Event): void;
+}
+interface EventListenerObject {
+	handleEvent(object: Event): void;
+}
+type EventListenerOrEventListenerObject = EventListener | EventListenerObject;
+
+interface Element {
+	addEventListener<K extends keyof ElementEventMap>(
+		type: K,
+		listener: (this: Element, ev: ElementEventMap[K]) => any,
+		options?: boolean | AddEventListenerOptions,
+	): void;
+	addEventListener(
+		type: string,
+		listener: EventListenerOrEventListenerObject,
+		options?: boolean | AddEventListenerOptions,
+	): void;
+}
+interface HTMLElement {
+	addEventListener<K extends keyof HTMLElementEventMap>(
+		type: K,
+		listener: (this: HTMLElement, ev: HTMLElementEventMap[K]) => any,
+		options?: boolean | AddEventListenerOptions,
+	): void;
+	addEventListener(
+		type: string,
+		listener: EventListenerOrEventListenerObject,
+		options?: boolean | AddEventListenerOptions,
+	): void;
+}
+interface HTMLInputElement {
+	select(): void;
+	addEventListener<K extends keyof HTMLElementEventMap>(
+		type: K,
+		listener: (this: HTMLInputElement, ev: HTMLElementEventMap[K]) => any,
+		options?: boolean | AddEventListenerOptions,
+	): void;
+	addEventListener(
+		type: string,
+		listener: EventListenerOrEventListenerObject,
+		options?: boolean | AddEventListenerOptions,
+	): void;
+}
+`
+	pkg_json := `{
+  "name": "svelte",
+  "version": "5.62.0",
+  "types": "./types/index.d.ts",
+  "exports": { ".": { "types": "./types/index.d.ts" } }
+}`
+	svelte_dts := `declare module 'svelte' {
+	export interface ComponentInternals { [key: string]: any; }
+	export interface ComponentConstructorOptions<Props extends Record<string, any> = Record<string, any>> {
+		target: Element | Document | ShadowRoot;
+		props?: Props;
+	}
+	export class SvelteComponent<
+		Props extends Record<string, any> = Record<string, any>,
+		Events extends Record<string, any> = any,
+		Slots extends Record<string, any> = any
+	> {
+		[prop: string]: any;
+		constructor(options: ComponentConstructorOptions<Props>);
+		$set(props: Partial<Props>): void;
+	}
+	export type ComponentType<Component extends SvelteComponent = SvelteComponent> = new (
+		options: ComponentConstructorOptions<Component extends SvelteComponent<infer Props> ? Props : never>
+	) => Component;
+	export interface Component<
+		Props extends Record<string, any> = {},
+		Exports extends Record<string, any> = {},
+		Bindings extends keyof Props | '' = string
+	> {
+		(this: void, internals: ComponentInternals, props: Props): { $set?: any; $on?: any } & Exports;
+		element?: typeof HTMLElement;
+		z_$$bindings?: Bindings;
+	}
+	export interface MountDOMOptions {
+		target: Document | Element | ShadowRoot;
+		anchor?: Node;
+	}
+	export interface MountRenderer<TNode = any> {
+		createElement(type: string): TNode;
+	}
+	export type MountRendererTarget<R> = R extends MountRenderer<infer T> ? T : never;
+	export type MountRendererAnchor<R> = R extends MountRenderer<infer T> ? T : never;
+	export type MountOptions<
+		Props extends Record<string, any> = Record<string, any>,
+		Renderer = undefined
+	> = (Renderer extends undefined
+		? MountDOMOptions
+		: Renderer extends MountRenderer
+			? {
+				renderer: Renderer;
+				target: MountRendererTarget<Renderer>;
+				anchor?: MountRendererAnchor<Renderer>;
+			}
+			: MountDOMOptions) & {
+		events?: Record<string, (e: any) => any>;
+		context?: Map<any, any>;
+		intro?: boolean;
+		transformError?: (error: unknown) => unknown | Promise<unknown>;
+	} & ({} extends Props ? { props?: Props } : { props: Props });
+	export function mount<
+		Props extends Record<string, any>,
+		Exports extends Record<string, any>,
+		Renderer = undefined
+	>(
+		component: ComponentType<SvelteComponent<Props>> | Component<Props, Exports, any>,
+		options: MountOptions<Props, Renderer>
+	): Exports;
+}
+`
+	app_svelte := `<script lang="ts">
+	function autofocus(node: HTMLInputElement): void {
+		node.focus();
+		node.select();
+	}
+	let count = $state(0);
+</script>
+<input class="edit-input" type="text" use:autofocus />
+<button onclick={() => (count += 1)}>{count}</button>
+`
+	main_ts := `import { mount } from "svelte";
+import App from "./App.svelte";
+
+const target = document.getElementById("app");
+if (!target) {
+	throw new Error("Missing #app mount element");
+}
+
+const app = mount(App, { target });
+export default app;
+`
+	files := [?]program.Memory_File{
+		{path = "/ws/node_modules/svelte/package.json", content = pkg_json},
+		{path = "/ws/node_modules/svelte/types/index.d.ts", content = svelte_dts},
+		{path = "/ws/src/dom.d.ts", content = dom_override_dts},
+		{path = "/ws/src/App.svelte", content = app_svelte},
+		{path = "/ws/src/main.ts", content = main_ts},
+	}
+	roots := [3]string{"/ws/src/dom.d.ts", "/ws/src/main.ts", "/ws/src/App.svelte"}
+	for skip in ([2]bool{false, true}) {
+		opts := default_svelte_check_options()
+		opts.load.options.skip_lib_check = skip
+		res := check_svelte_memory(files[:], roots[:], opts, context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				path, _, _ := svelte_original_source(res.prog, d.source_id)
+				testing.expect(t, false, fmt.tprintf("real_lib_dom skip_lib_check=%v diag: file=%s code=%v tag=%s expected=%q found=%q", skip, path, d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expectf(t, res.ok && !res.has_errors, "real lib.dom.d.ts EventMap hierarchy with mount() and use:autofocus must pass (skip_lib_check=%v)", skip)
+	}
+}

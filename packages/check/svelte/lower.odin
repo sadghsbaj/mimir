@@ -2273,11 +2273,16 @@ _lower_element :: proc(
 
 			case .Use:
 				if len(a.name) > 0 {
-					_emit_str(e, "__mimir_svelte_action(")
-					_emit_mapped_str(e, a.name, a.name_span)
-					_emit_str(e, ", __mimir_e")
+					has_param := a.has_value && !sp.is_empty(a.expr_span)
+					if has_param {
+						_emit_str(e, "__mimir_svelte_action_param(__mimir_e")
+					} else {
+						_emit_str(e, "__mimir_svelte_action(__mimir_e")
+					}
 					_emit_u32(e, eid)
-					if a.has_value && !sp.is_empty(a.expr_span) {
+					_emit_str(e, ", ")
+					_emit_mapped_str(e, a.name, a.name_span)
+					if has_param {
 						_emit_str(e, ", ")
 						_emit_verbatim_span(e, a.expr_span)
 					}
@@ -2330,10 +2335,10 @@ _lower_element :: proc(
 
 		case ^svelte.Attach_Tag:
 			if a != nil && !sp.is_empty(a.expr_span) {
-				_emit_str(e, "__mimir_svelte_attach(")
-				_emit_verbatim_span(e, a.expr_span)
-				_emit_str(e, ", __mimir_e")
+				_emit_str(e, "__mimir_svelte_attach(__mimir_e")
 				_emit_u32(e, eid)
+				_emit_str(e, ", ")
+				_emit_verbatim_span(e, a.expr_span)
 				_emit_str(e, ");\n")
 			}
 		}

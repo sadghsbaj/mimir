@@ -1078,12 +1078,12 @@ _relate_object_members :: proc(
 			}
 		}
 
-		// For anonymous / object-literal / type-alias sources (or when checking named props against index sig),
-		// verify every property whose key matches `t_idx.key_type`.
-		// Note: in TS, interfaces without an explicit index signature do NOT implicitly satisfy an index signature
-		// unless they are anonymous/object-literal/type-literal types!
+		// For anonymous / object-literal / type-alias sources (or when target index value is `any`,
+		// e.g. `Record<string, any>`), verify every property whose key matches `t_idx.key_type`.
+		// Note: in TS, interfaces without an explicit index signature satisfy `{ [k: string]: any }`
+		// (`Record<string, any>`), but do NOT implicitly satisfy stricter index value types (`unknown`, `number`, ...).
 		s_obj_flags := ct.store_object_flags(&c.store, source)
-		is_implicit_indexable := (.Anonymous in s_obj_flags) || (.Object_Literal in s_obj_flags)
+		is_implicit_indexable := (.Anonymous in s_obj_flags) || (.Object_Literal in s_obj_flags) || t_idx.value_type == ct.TYPE_ANY
 		if !has_matching_src_idx && !is_implicit_indexable {
 			return .False
 		}
@@ -2002,7 +2002,24 @@ _relate_type_level :: proc(
 		}
 	}
 
-	// 7. Indexed_Access: simplify to base constraint when source is `T[K]`.
+	// 7. Indexed_Access: structural `S[K1]` <: `T[K2]` (when S <: T and K1 <: K2, e.g.
+	//    `HTMLElementEventMap[K]` <: `ElementEventMap[K]` in lib.dom.d.ts `addEventListener`),
+	//    then simplify source `T[K]` to its base constraint.
+	if sk == .Indexed_Access && tk == .Indexed_Access {
+		sia := ct.store_indexed_access(&c.store, source)
+		tia := ct.store_indexed_access(&c.store, target)
+		if sia != nil && tia != nil {
+			s_obj, s_idx := sia.object_type, sia.index_type
+			t_obj, t_idx := tia.object_type, tia.index_type
+			r_obj := _relate_types(c, s_obj, t_obj, kind, false)
+			if r_obj != .False {
+				r_idx := _relate_types(c, s_idx, t_idx, kind, false)
+				if r_idx != .False {
+					return ct.ternary_and(r_obj, r_idx)
+				}
+			}
+		}
+	}
 	if sk == .Indexed_Access {
 		ia := ct.store_indexed_access(&c.store, source)
 		if ia != nil {
@@ -2340,6 +2357,138 @@ _find_excess_property :: proc(
 }
 
 @(private = "file", require_results)
+_target_member_allows_any_prop :: proc(
+	c: ^Checker,
+	tm_in: ct.Type_Id,
+	is_jsx_attrs: bool,
+	depth: int,
+) -> bool {
+	if depth >= 8 || tm_in == ct.TYPE_NONE {
+		return false
+	}
+	tm := tm_in
+	if ct.store_kind(&c.store, tm) == .Mapped {
+		if resolved := resolve_mapped_type(c, tm); resolved != ct.TYPE_NONE {
+			tm = resolved
+		}
+	} else if ct.store_kind(&c.store, tm) == .Conditional {
+		if resolved := eval_conditional_type(c, tm); resolved != ct.TYPE_NONE {
+			tm = resolved
+		}
+	}
+	tf := ct.store_flags(&c.store, tm)
+	if (tf & ct.Type_Flags{.Any, .Unknown, .Non_Primitive, .Error_Flag}) != {} {
+		return true
+	}
+	if !is_jsx_attrs && tm == ct.TYPE_EMPTY_OBJECT {
+		return true
+	}
+	#partial switch ct.store_kind(&c.store, tm) {
+	case .Object:
+		ensure_object_members_resolved(c, tm)
+		tobj := ct.store_object(&c.store, tm)
+		if tobj != nil {
+			if _, has_str := _find_index_value_type(tobj, ct.TYPE_STRING); has_str {
+				return true
+			}
+			if !is_jsx_attrs && len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
+				return true
+			}
+		}
+	case .Union:
+		if u := ct.store_union(&c.store, tm); u != nil {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				if _target_member_allows_any_prop(c, m, is_jsx_attrs, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, tm); inter != nil {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				if _target_member_allows_any_prop(c, m, is_jsx_attrs, depth + 1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_target_member_has_prop :: proc(
+	c: ^Checker,
+	tm_in: ct.Type_Id,
+	prop_name: str.Atom,
+	depth: int,
+) -> bool {
+	if depth >= 8 || tm_in == ct.TYPE_NONE {
+		return false
+	}
+	tm := tm_in
+	if ct.store_kind(&c.store, tm) == .Mapped {
+		if resolved := resolve_mapped_type(c, tm); resolved != ct.TYPE_NONE {
+			tm = resolved
+		}
+	} else if ct.store_kind(&c.store, tm) == .Conditional {
+		if resolved := eval_conditional_type(c, tm); resolved != ct.TYPE_NONE {
+			tm = resolved
+		}
+	}
+	#partial switch ct.store_kind(&c.store, tm) {
+	case .Object:
+		ensure_object_members_resolved(c, tm)
+		tobj := ct.store_object(&c.store, tm)
+		if tobj == nil {
+			return false
+		}
+		if _, ok := ct.object_find_prop(tobj, prop_name); ok {
+			return true
+		}
+		if _, has_num := _find_index_value_type(tobj, ct.TYPE_NUMBER); has_num && _is_numeric_prop_name(atom_str(c, prop_name)) {
+			return true
+		}
+	case .Union:
+		if u := ct.store_union(&c.store, tm); u != nil {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				if _target_member_has_prop(c, m, prop_name, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, tm); inter != nil {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				if _target_member_has_prop(c, m, prop_name, depth + 1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _find_excess_property_in_union :: proc(
 	c: ^Checker,
 	source: ct.Type_Id,
@@ -2349,24 +2498,8 @@ _find_excess_property_in_union :: proc(
 	is_jsx_attrs := .Jsx_Attributes in ct.store_object_flags(&c.store, source)
 	// First check if any target member is any/unknown/empty-object/non-primitive/string-indexed.
 	for tm in target_members {
-		tf := ct.store_flags(&c.store, tm)
-		if (tf & ct.Type_Flags{.Any, .Unknown, .Non_Primitive, .Error_Flag}) != {} {
+		if _target_member_allows_any_prop(c, tm, is_jsx_attrs, 0) {
 			return str.ATOM_NONE, false
-		}
-		if !is_jsx_attrs && tm == ct.TYPE_EMPTY_OBJECT {
-			return str.ATOM_NONE, false
-		}
-		if ct.store_kind(&c.store, tm) == .Object {
-			ensure_object_members_resolved(c, tm)
-			tobj := ct.store_object(&c.store, tm)
-			if tobj != nil {
-				if _, has_str := _find_index_value_type(tobj, ct.TYPE_STRING); has_str {
-					return str.ATOM_NONE, false
-				}
-				if !is_jsx_attrs && len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
-					return str.ATOM_NONE, false
-				}
-			}
 		}
 	}
 
@@ -2378,18 +2511,7 @@ _find_excess_property_in_union :: proc(
 		}
 		known_somewhere := false
 		for tm in target_members {
-			if ct.store_kind(&c.store, tm) != .Object {
-				continue
-			}
-			tobj := ct.store_object(&c.store, tm)
-			if tobj == nil {
-				continue
-			}
-			if _, ok := ct.object_find_prop(tobj, p.name); ok {
-				known_somewhere = true
-				break
-			}
-			if _, has_num := _find_index_value_type(tobj, ct.TYPE_NUMBER); has_num && _is_numeric_prop_name(atom_str(c, p.name)) {
+			if _target_member_has_prop(c, tm, p.name, 0) {
 				known_somewhere = true
 				break
 			}
