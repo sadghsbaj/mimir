@@ -86,14 +86,13 @@ build_and_propagate_graph :: proc(
 		pkg := &pkgs[pi]
 		res_inst := &resolvers[pi]
 
+		// Vite `import.meta.glob(...)` calls (grouped positive + negated patterns per call).
+		for &gc in f.glob_calls {
+			_expand_glob_call(scratch, fi, f.abs_path, pkg.dir, &gc, files, &out.glob_edges)
+		}
+
 		for &imp in f.imports {
 			imp.target_file = -1
-
-			// Vite `import.meta.glob(...)` pattern edge expansion.
-			if imp.is_glob {
-				_expand_glob_import(scratch, fi, f.abs_path, imp.specifier, files, &out.glob_edges)
-				continue
-			}
 
 			raw_spec := imp.specifier
 			if len(raw_spec) == 0 {
@@ -252,7 +251,7 @@ build_and_propagate_graph :: proc(
 		}
 		pkg := &pkgs[pi]
 		for &imp in f.imports {
-			if imp.is_glob || imp.resolved_via_baseurl || len(imp.specifier) == 0 {
+			if imp.resolved_via_baseurl || len(imp.specifier) == 0 {
 				continue
 			}
 			if is_node_builtin(imp.specifier) {
@@ -780,32 +779,89 @@ _probe_file_with_exts :: proc(
 	return -1, false
 }
 
+@(private = "file", require_results)
+_resolve_glob_pattern :: proc(
+	scratch: ^arena.Arena,
+	containing_file: string,
+	pkg_dir: string,
+	pattern: string,
+) -> string {
+	if len(pattern) == 0 {
+		return ""
+	}
+	if pattern[0] == '/' {
+		rest := pattern
+		for len(rest) > 0 && rest[0] == '/' {
+			rest = rest[1:]
+		}
+		return resolver.join_path(scratch, pkg_dir, rest)
+	}
+	dir := resolver.dirname(containing_file)
+	return resolver.join_path(scratch, dir, pattern)
+}
+
 @(private = "file")
-_expand_glob_import :: proc(
+_expand_glob_call :: proc(
 	scratch: ^arena.Arena,
 	src_idx: int,
 	containing_file: string,
-	pattern: string,
+	pkg_dir: string,
+	gc: ^Glob_Import_Call,
 	files: []File_Module_Info,
 	glob_edges: ^map[int][dynamic]int,
 ) {
-	if len(pattern) == 0 || pattern[0] == '!' {
+	if gc == nil || len(gc.positives) == 0 {
 		return
 	}
-	dir := resolver.dirname(containing_file)
-	full_pat := resolver.join_path(scratch, dir, pattern)
+	alloc := arena.allocator(scratch)
+	pos_pats, perr := make([]string, len(gc.positives), alloc)
+	if perr != .None {
+		return
+	}
+	for p, i in gc.positives {
+		pos_pats[i] = _resolve_glob_pattern(scratch, containing_file, pkg_dir, p)
+	}
+
+	neg_pats: []string
+	if len(gc.negatives) > 0 {
+		if np, nerr := make([]string, len(gc.negatives), alloc); nerr == .None {
+			neg_pats = np
+			for n, i in gc.negatives {
+				neg_pats[i] = _resolve_glob_pattern(scratch, containing_file, pkg_dir, n)
+			}
+		}
+	}
+
 	for &f, fi in files {
 		if fi == src_idx {
 			continue
 		}
-		if workspace.glob_match(full_pat, f.abs_path) {
-			_, list_ptr, just_inserted, _ := map_entry(glob_edges, src_idx)
-			if list_ptr != nil {
-				if just_inserted {
-					list_ptr^ = make([dynamic]int, 0, 4, arena.allocator(scratch))
-				}
-				_, _ = append(list_ptr, fi)
+		matched_pos := false
+		for pp in pos_pats {
+			if len(pp) > 0 && workspace.glob_match(pp, f.abs_path) {
+				matched_pos = true
+				break
 			}
+		}
+		if !matched_pos {
+			continue
+		}
+		excluded := false
+		for np in neg_pats {
+			if len(np) > 0 && workspace.glob_match(np, f.abs_path) {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
+			continue
+		}
+		_, list_ptr, just_inserted, _ := map_entry(glob_edges, src_idx)
+		if list_ptr != nil {
+			if just_inserted {
+				list_ptr^ = make([dynamic]int, 0, 4, alloc)
+			}
+			_, _ = append(list_ptr, fi)
 		}
 	}
 }

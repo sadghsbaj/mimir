@@ -20,6 +20,7 @@ _Extract_Ctx :: struct {
 	scratch:          ^arena.Arena,
 	text:             string,
 	imports:          [dynamic]Import_Ref,
+	glob_calls:       [dynamic]Glob_Import_Call,
 	exports:          [dynamic]Export_Decl,
 	dups:             [dynamic]Duplicate_Export_Info,
 	// Local binding -> first export info (for X17007 duplicate-export detection).
@@ -32,9 +33,10 @@ _Extract_Ctx :: struct {
 	ns_import_map:    map[string]int,
 	// Per-namespace accessed member sets (parallel to `imports` via index map).
 	ns_members_map:   map[int][dynamic]string,
-	has_module_syntax: bool,
-	is_astro_file:     bool,
+	has_module_syntax:  bool,
+	is_astro_file:      bool,
 	is_svelte_instance: bool,
+	astro_depth:        u32,
 }
 
 @(private = "file")
@@ -76,6 +78,7 @@ extract_file_module_info :: proc(
 		scratch          = scratch,
 		text             = text,
 		imports          = make([dynamic]Import_Ref, 0, 8, scratch_alloc),
+		glob_calls       = make([dynamic]Glob_Import_Call, 0, 2, scratch_alloc),
 		exports          = make([dynamic]Export_Decl, 0, 8, scratch_alloc),
 		dups             = make([dynamic]Duplicate_Export_Info, 0, 2, scratch_alloc),
 		seen_local_exps   = make(map[string]_First_Export, 8, scratch_alloc),
@@ -157,6 +160,33 @@ extract_file_module_info :: proc(
 				out_imps[idx] = cloned
 			}
 			info.imports = out_imps
+		}
+	}
+
+	if len(ctx.glob_calls) > 0 {
+		out_globs, gerr := arena.alloc_slice(out_arena, Glob_Import_Call, len(ctx.glob_calls))
+		if gerr == nil {
+			for gc, idx in ctx.glob_calls {
+				cloned := Glob_Import_Call{span = gc.span}
+				if len(gc.positives) > 0 {
+					if ps, perr := arena.alloc_slice(out_arena, string, len(gc.positives)); perr == nil {
+						for p, pi in gc.positives {
+							ps[pi] = _clone_str(out_arena, p)
+						}
+						cloned.positives = ps
+					}
+				}
+				if len(gc.negatives) > 0 {
+					if ns, nerr := arena.alloc_slice(out_arena, string, len(gc.negatives)); nerr == nil {
+						for n, ni in gc.negatives {
+							ns[ni] = _clone_str(out_arena, n)
+						}
+						cloned.negatives = ns
+					}
+				}
+				out_globs[idx] = cloned
+			}
+			info.glob_calls = out_globs
 		}
 	}
 
@@ -736,24 +766,30 @@ _record_local_export :: proc(
 // AST Walk: Dynamic Imports, require(), import.meta.glob(), Ts_Import_Type & Namespace Usage
 // =============================================================================
 
+@(private = "file", require_results)
+_js_ref_kind_filter :: proc "contextless" (ctx: ^_Extract_Ctx) -> ast.Ast_Kind_Set {
+	filter := ast.Ast_Kind_Set{.Import_Expr, .Call_Expr, .Ts_Import_Type}
+	if len(ctx.ns_import_map) > 0 {
+		filter += {.Ident_Ref}
+	}
+	if ctx.is_astro_file {
+		filter += {.Host_Expr}
+	}
+	return filter
+}
+
 @(private = "file")
 _walk_js_program_refs :: proc(ctx: ^_Extract_Ctx, prog: ^ast.Program) {
 	if prog == nil {
 		return
 	}
-	has_ns := len(ctx.ns_import_map) > 0
 
 	wctx: ast.Walk_Ctx
 	ast.walk_ctx_init(&wctx, arena.allocator(ctx.scratch), ctx)
 	defer ast.walk_ctx_destroy(&wctx)
 
-	filter := ast.Ast_Kind_Set{.Import_Expr, .Call_Expr, .Ts_Import_Type}
-	if has_ns {
-		filter += {.Ident_Ref}
-	}
-
 	v := ast.Visitor{
-		kind_filter = filter,
+		kind_filter = _js_ref_kind_filter(ctx),
 		enter_node  = _js_ref_enter,
 	}
 	ast.walk_program(prog, &v, &wctx)
@@ -764,22 +800,33 @@ _walk_js_expr_refs :: proc(ctx: ^_Extract_Ctx, expr: ast.Expr) {
 	if expr == nil {
 		return
 	}
-	has_ns := len(ctx.ns_import_map) > 0
 
 	wctx: ast.Walk_Ctx
 	ast.walk_ctx_init(&wctx, arena.allocator(ctx.scratch), ctx)
 	defer ast.walk_ctx_destroy(&wctx)
 
-	filter := ast.Ast_Kind_Set{.Import_Expr, .Call_Expr, .Ts_Import_Type}
-	if has_ns {
-		filter += {.Ident_Ref}
-	}
-
 	v := ast.Visitor{
-		kind_filter = filter,
+		kind_filter = _js_ref_kind_filter(ctx),
 		enter_node  = _js_ref_enter,
 	}
 	ast.walk_expr(expr, &v, &wctx)
+}
+
+@(private = "file")
+_walk_js_node_refs :: proc(ctx: ^_Extract_Ctx, node: ast.Ast_Node) {
+	if node == nil {
+		return
+	}
+
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, arena.allocator(ctx.scratch), ctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := ast.Visitor{
+		kind_filter = _js_ref_kind_filter(ctx),
+		enter_node  = _js_ref_enter,
+	}
+	ast.walk_node(node, &v, &wctx)
 }
 
 @(private = "file")
@@ -832,6 +879,13 @@ _js_ref_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Contr
 				_classify_ns_ident_usage(ctx, wctx, n, ns_idx)
 			}
 		}
+
+	case ^ast.Host_Expr:
+		if n != nil && ctx.is_astro_file {
+			if child, ok := astro.host_expr_to_node(n); ok {
+				_walk_astro_node(ctx, child, ctx.astro_depth + 1)
+			}
+		}
 	}
 
 	return .Continue
@@ -872,22 +926,36 @@ _check_special_call :: proc(ctx: ^_Extract_Ctx, call: ^ast.Call_Expr) {
 		if _, is_meta := mem.object.(^ast.Import_Meta); is_meta && (mem.property.name == "glob" || mem.property.name == "globEager") {
 			arg0 := call.arguments[0]
 			if spec_val, spec_span, ok := _static_string_expr(arg0); ok {
-				_, _ = append(&ctx.imports, Import_Ref{
-					specifier = spec_val,
-					span      = spec_span,
-					kind      = .Side_Effect,
-					is_glob   = true,
-				})
-			} else if arr, is_arr := arg0.(^ast.Array_Expr); is_arr && arr != nil {
-				for elem in arr.elements {
-					if spec_val2, spec_span2, ok2 := _static_string_expr(elem); ok2 {
-						_, _ = append(&ctx.imports, Import_Ref{
-							specifier = spec_val2,
-							span      = spec_span2,
-							kind      = .Side_Effect,
-							is_glob   = true,
+				if len(spec_val) > 0 && spec_val[0] != '!' {
+					if pos_slice, perr := arena.alloc_slice(ctx.scratch, string, 1); perr == nil {
+						pos_slice[0] = spec_val
+						_, _ = append(&ctx.glob_calls, Glob_Import_Call{
+							positives = pos_slice,
+							span      = spec_span,
 						})
 					}
+				}
+			} else if arr, is_arr := arg0.(^ast.Array_Expr); is_arr && arr != nil {
+				scratch_alloc := arena.allocator(ctx.scratch)
+				pos := make([dynamic]string, 0, len(arr.elements), scratch_alloc)
+				neg := make([dynamic]string, 0, 2, scratch_alloc)
+				for elem in arr.elements {
+					if spec_val2, _, ok2 := _static_string_expr(elem); ok2 && len(spec_val2) > 0 {
+						if spec_val2[0] == '!' {
+							if len(spec_val2) > 1 {
+								_, _ = append(&neg, spec_val2[1:])
+							}
+						} else {
+							_, _ = append(&pos, spec_val2)
+						}
+					}
+				}
+				if len(pos) > 0 {
+					_, _ = append(&ctx.glob_calls, Glob_Import_Call{
+						positives = pos[:],
+						negatives = neg[:],
+						span      = arr.span,
+					})
 				}
 			}
 		}
@@ -1120,6 +1188,22 @@ _svelte_template_enter :: proc(v: ^svelte.Visitor, node: svelte.Node, depth: u32
 		if n != nil {
 			_walk_js_expr_refs(ctx, n.expr)
 		}
+	case ^svelte.Const_Tag:
+		if n != nil && n.decl != nil {
+			_walk_js_node_refs(ctx, n.decl)
+		}
+	case ^svelte.Let_Tag:
+		if n != nil && n.decl != nil {
+			_walk_js_node_refs(ctx, n.decl)
+		}
+	case ^svelte.Slot_Element:
+		if n != nil {
+			_scan_svelte_attrs(ctx, n.attrs)
+		}
+	case ^svelte.Snippet_Block:
+		if n != nil && n.params != nil {
+			_walk_js_node_refs(ctx, n.params)
+		}
 	}
 	return .Continue
 }
@@ -1139,15 +1223,18 @@ _scan_svelte_attrs :: proc(ctx: ^_Extract_Ctx, attrs: []svelte.Attr_Item) {
 		case ^svelte.Directive:
 			if a != nil {
 				_walk_js_expr_refs(ctx, a.expr)
+				for part in a.parts {
+					if et, ok := part.(^svelte.Expression_Tag); ok && et != nil {
+						_walk_js_expr_refs(ctx, et.expr)
+					}
+				}
 			}
 		case ^svelte.Spread_Attr:
 			if a != nil {
 				_walk_js_expr_refs(ctx, a.expr)
 			}
 		case ^svelte.Attach_Tag:
-			if a != nil {
-				_walk_js_expr_refs(ctx, a.expr)
-			}
+			// Visited directly by `svelte.walk_document` via `_svelte_template_enter`.
 		}
 	}
 }
@@ -1195,20 +1282,31 @@ _extract_from_astro_doc :: proc(ctx: ^_Extract_Ctx, doc: ^astro.Document) {
 		}
 	}
 
-	// 4. Walk Astro template for `<Comp />`, `<ns.Comp />`, and `{expr}` namespace usages.
-	v := astro.Visitor{
-		user_data = ctx,
-		enter     = _astro_template_enter,
-	}
-	astro.walk_document(doc, &v)
+	// 4. Walk Astro template for `<Comp />`, `<ns.Comp />`, and `{expr}` (including nested `Host_Expr` markup).
+	_walk_astro_node(ctx, doc, 0)
 }
 
 @(private = "file")
-_astro_template_enter :: proc(v: ^astro.Visitor, node: astro.Node, depth: u32) -> astro.Walk_Action {
-	_ = depth
-	ctx := (^_Extract_Ctx)(v.user_data)
+_walk_astro_slice :: proc(ctx: ^_Extract_Ctx, nodes: []astro.Node, depth: u32) {
+	for child in nodes {
+		_walk_astro_node(ctx, child, depth)
+	}
+}
+
+@(private = "file")
+_walk_astro_node :: proc(ctx: ^_Extract_Ctx, node: astro.Node, depth: u32) {
+	if node == nil || depth > astro.MAX_HARD_DEPTH {
+		return
+	}
+	save_depth := ctx.astro_depth
+	ctx.astro_depth = depth
+	defer ctx.astro_depth = save_depth
 
 	#partial switch n in node {
+	case ^astro.Document:
+		if n != nil {
+			_walk_astro_slice(ctx, n.children, depth + 1)
+		}
 	case ^astro.Component:
 		if n != nil {
 			if n.is_member_expr {
@@ -1219,21 +1317,40 @@ _astro_template_enter :: proc(v: ^astro.Visitor, node: astro.Node, depth: u32) -
 				}
 			}
 			_scan_astro_attrs(ctx, n.attrs)
+			_walk_astro_slice(ctx, n.children, depth + 1)
 		}
 	case ^astro.Element:
 		if n != nil {
 			_scan_astro_attrs(ctx, n.attrs)
+			_walk_astro_slice(ctx, n.children, depth + 1)
+		}
+	case ^astro.Fragment:
+		if n != nil {
+			_walk_astro_slice(ctx, n.children, depth + 1)
 		}
 	case ^astro.Slot:
+		if n != nil {
+			_scan_astro_attrs(ctx, n.attrs)
+			_walk_astro_slice(ctx, n.children, depth + 1)
+		}
+	case ^astro.Script_Block:
+		if n != nil {
+			_scan_astro_attrs(ctx, n.attrs)
+		}
+	case ^astro.Style_Block:
 		if n != nil {
 			_scan_astro_attrs(ctx, n.attrs)
 		}
 	case ^astro.Expression:
 		if n != nil {
-			_walk_js_expr_refs(ctx, n.expr)
+			if len(n.implicit_children) > 0 {
+				_walk_astro_slice(ctx, n.implicit_children, depth + 1)
+			}
+			if n.expr != nil {
+				_walk_js_expr_refs(ctx, n.expr)
+			}
 		}
 	}
-	return .Continue
 }
 
 @(private = "file")

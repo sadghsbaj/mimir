@@ -506,9 +506,13 @@ _check_unnecessary_non_null :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_Non_Null_Expr) {
 	inner_span := ast.expr_span(e.expression)
 	_, is_num_lit := ast.expr_without_parens(e.expression).(^ast.Numeric_Literal)
 	has_fix := !is_num_lit && sp.is_valid(e.span) && sp.is_valid(inner_span) && inner_span.end < e.span.end
+	if has_fix && ctx.sf != nil && _has_comment_in_range(ctx.sf.text, inner_span.end, e.span.end) {
+		has_fix = false
+	}
+	repl := _deletion_replacement(ctx.sf.text, inner_span.end, e.span.end) if (has_fix && ctx.sf != nil) else ""
 	fix_edit := diag.Fix_Edit{
 		span        = sp.from_bounds(inner_span.end, e.span.end),
-		replacement = "",
+		replacement = repl,
 	}
 	_emit_rule_diag(
 		ctx,
@@ -535,9 +539,13 @@ _check_unnecessary_as_expr :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_As_Expr) {
 
 	inner_span := ast.expr_span(e.expression)
 	has_fix := sp.is_valid(e.span) && sp.is_valid(inner_span) && inner_span.end < e.span.end
+	if has_fix && ctx.sf != nil && _has_comment_in_range(ctx.sf.text, inner_span.end, e.span.end) {
+		has_fix = false
+	}
+	repl := _deletion_replacement(ctx.sf.text, inner_span.end, e.span.end) if (has_fix && ctx.sf != nil) else ""
 	fix_edit := diag.Fix_Edit{
 		span        = sp.from_bounds(inner_span.end, e.span.end),
-		replacement = "",
+		replacement = repl,
 	}
 	_emit_rule_diag(
 		ctx,
@@ -554,7 +562,7 @@ _check_unnecessary_as_expr :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_As_Expr) {
 
 // Part (b2): `<T>expr` where `expr` already has type identical to `T`.
 @(private = "package")
-_check_unnecessary_type_assertion :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_Type_Assertion) {
+_check_unnecessary_type_assertion :: proc(ctx: ^_Lint_Ctx, wctx: ^ast.Walk_Ctx, e: ^ast.Ts_Type_Assertion) {
 	if e == nil || e.expression == nil || e.type_annotation == nil {
 		return
 	}
@@ -564,13 +572,43 @@ _check_unnecessary_type_assertion :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_Type_Asser
 
 	inner_span := ast.expr_span(e.expression)
 	has_fix := sp.is_valid(e.span) && sp.is_valid(inner_span) && e.span.start < inner_span.start
-	repl := ""
-	// Prevent token pasting on `return<number>n` -> `return n` (not `returnn`).
-	if has_fix && ctx.sf != nil && e.span.start > 0 && int(inner_span.start) < len(ctx.sf.text) {
-		if _is_word_byte(ctx.sf.text[e.span.start - 1]) && _is_word_byte(ctx.sf.text[inner_span.start]) {
-			repl = " "
-		}
+	if has_fix && ctx.sf != nil && _has_comment_in_range(ctx.sf.text, e.span.start, inner_span.start) {
+		has_fix = false
 	}
+
+	// If removing `<T>` would expose `{...}` / `function` / `class` / `let[` at statement start
+	// or `{...}` as an arrow body, wrap the inner expression in `(` ... `)` atomically.
+	if has_fix && _prefix_deletion_needs_parens(wctx, e, e.expression) {
+		if inner_span.start < e.span.end {
+			edits := [2]diag.Fix_Edit{
+				{span = sp.from_bounds(e.span.start, inner_span.start), replacement = "("},
+				{span = sp.empty_at(e.span.end), replacement = ")"},
+			}
+			_emit_rule_diag_multi(
+				ctx,
+				.Ts_No_Unnecessary_Type_Assertion,
+				e.span,
+				"expression without redundant type assertion",
+				"redundant angle-bracket type assertion",
+				"expression already has the asserted type; remove the type assertion",
+				edits[:],
+				.Safe,
+			)
+		} else {
+			_emit_rule_diag(
+				ctx,
+				.Ts_No_Unnecessary_Type_Assertion,
+				e.span,
+				"expression without redundant type assertion",
+				"redundant angle-bracket type assertion",
+				"expression already has the asserted type; remove the type assertion",
+			)
+		}
+		return
+	}
+
+	// Prevent token/operator pasting on `return<number>n` -> `return n`, `a-<number>-x` -> `a -x`, etc.
+	repl := _deletion_replacement(ctx.sf.text, e.span.start, inner_span.start) if (has_fix && ctx.sf != nil) else ""
 	fix_edit := diag.Fix_Edit{
 		span        = sp.from_bounds(e.span.start, inner_span.start),
 		replacement = repl,
@@ -657,11 +695,6 @@ _is_redundant_assertion_types :: proc(
 	defer ctx.chk.diags = save_diags
 
 	return checker.is_type_identical_to(ctx.chk, expr_reg, target_reg)
-}
-
-@(private = "file", require_results)
-_is_word_byte :: #force_inline proc "contextless" (b: u8) -> bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
 }
 
 @(private = "file", require_results)

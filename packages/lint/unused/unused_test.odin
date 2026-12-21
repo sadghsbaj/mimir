@@ -1248,3 +1248,322 @@ test_tsconfig_references_create_vite_and_array_extends :: proc(t: ^testing.T) {
 	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
 	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
 }
+
+// =============================================================================
+// 18. Svelte 5 ({@const}/{const}/{let}/<slot>/Snippet Defaults), Astro Host_Expr,
+//     & Vite Root-Relative `import.meta.glob('/src/...')`
+// =============================================================================
+
+@(test)
+test_svelte5_const_let_slot_and_snippet_default_refs :: proc(t: ^testing.T) {
+	dir := _make_temp_project(t, "svelte5_template_tags")
+	defer _cleanup_temp_project(dir)
+
+	_write_project_file(t, dir, "package.json", `{
+		"name": "svelte5-tags-app",
+		"private": true,
+		"dependencies": { "svelte": "^5.56.0" }
+	}`)
+
+	_write_project_file(t, dir, "src/main.ts", `
+		import App from "./App.svelte";
+		console.log(App);
+	`)
+
+	_write_project_file(t, dir, "src/helpers.ts", `
+		export function fromAtConst(n: number): number { return n + 1; }
+		export function fromSvelte5Const(): string { return "const"; }
+		export function fromSvelte5Let(): string { return "let"; }
+		export function fromSlotAttr(): string { return "slot"; }
+		export function fromSnippetDefault(): string { return "default"; }
+		export function genuinelyUnused(): void {}
+	`)
+
+	_write_project_file(t, dir, "src/App.svelte", `<script lang="ts">
+	import * as helpers from "./helpers";
+	const items = [1, 2];
+</script>
+
+{#each items as item}
+	{@const doubled = helpers.fromAtConst(item)}
+	<p>{doubled}</p>
+{/each}
+
+{const cVal = helpers.fromSvelte5Const()}
+{let lVal = helpers.fromSvelte5Let()}
+<p>{cVal} {lVal}</p>
+
+<slot value={helpers.fromSlotAttr()} />
+
+{#snippet badge(label = helpers.fromSnippetDefault())}
+	<span>{label}</span>
+{/snippet}
+
+{@render badge()}
+`)
+
+	res := analyze_unused(Unused_Options{root_dir = dir})
+	defer unused_result_destroy(&res)
+
+	testing.expect(t, !res.oom_hit)
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+
+	// Every namespace member referenced in {@const}, {const}, {let}, <slot>, and snippet defaults MUST be marked used!
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "fromAtConst"), "fromAtConst must be used")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "fromSvelte5Const"), "fromSvelte5Const must be used")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "fromSvelte5Let"), "fromSvelte5Let must be used")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "fromSlotAttr"), "fromSlotAttr must be used")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "fromSnippetDefault"), "fromSnippetDefault must be used")
+
+	// Genuinely unused export MUST still be caught (proving namespace did NOT falsely escape)!
+	testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "genuinelyUnused", "helpers.ts"), "genuinelyUnused must be flagged")
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS), 1)
+}
+
+@(test)
+test_astro_host_expr_conditional_and_map_refs :: proc(t: ^testing.T) {
+	dir := _make_temp_project(t, "astro_host_expr_refs")
+	defer _cleanup_temp_project(dir)
+
+	_write_project_file(t, dir, "package.json", `{
+		"name": "astro-host-expr-app",
+		"private": true,
+		"dependencies": { "astro": "^5.0.0" }
+	}`)
+
+	_write_project_file(t, dir, "src/icons.ts", `
+		export const Star = "star";
+		export const UnusedIcon = "unused";
+	`)
+
+	_write_project_file(t, dir, "src/utils.ts", `
+		export function fmt(x: string): string { return x.toUpperCase(); }
+		export function unusedFmt(x: string): string { return x; }
+	`)
+
+	_write_project_file(t, dir, "src/lazy.ts", `
+		export const loaded = true;
+	`)
+
+	_write_project_file(t, dir, "src/components/Card.astro", `---
+export interface Props {
+	data: unknown;
+}
+const { data } = Astro.props;
+---
+<article>{String(data)}</article>
+`)
+
+	_write_project_file(t, dir, "src/pages/index.astro", `---
+import * as Icons from "../icons";
+import * as utils from "../utils";
+import Card from "../components/Card.astro";
+const show = true;
+const items = ["alpha", "beta"];
+---
+<main>
+	{show && <Icons.Star />}
+	{items.map((x) => <Card data={utils.fmt(x)} />)}
+	{show && <Card data={import("../lazy")} />}
+</main>
+`)
+
+	res := analyze_unused(Unused_Options{root_dir = dir})
+	defer unused_result_destroy(&res)
+
+	testing.expect(t, !res.oom_hit)
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+
+	// Namespace members inside Astro Host_Expr (`{show && <Icons.Star />}` and `{items.map(x => <Card data={utils.fmt(x)} />)}`) MUST be used!
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "Star"), "Icons.Star must be marked used")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "fmt"), "utils.fmt must be marked used")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "lazy.ts"), "lazy.ts dynamically imported inside Host_Expr must be reachable")
+
+	// Unused exports in the same namespaces MUST still be flagged (proving targeted member tracking)!
+	testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "UnusedIcon", "icons.ts"), "UnusedIcon must be flagged")
+	testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "unusedFmt", "utils.ts"), "unusedFmt must be flagged")
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS), 2)
+}
+
+@(test)
+test_vite_root_relative_import_meta_glob :: proc(t: ^testing.T) {
+	dir := _make_temp_project(t, "vite_root_rel_glob")
+	defer _cleanup_temp_project(dir)
+
+	_write_project_file(t, dir, "package.json", `{
+		"name": "vite-glob-app",
+		"private": true,
+		"devDependencies": { "vite": "^6.0.0" }
+	}`)
+
+	_write_project_file(t, dir, "src/main.ts", `
+		import { loadWidgets } from "./deep/loader";
+		const modules = import.meta.glob('/src/modules/*.ts');
+		console.log(modules, loadWidgets());
+	`)
+
+	// Nested caller using root-relative glob: MUST resolve against pkg_dir, NOT dirname(containing_file)!
+	_write_project_file(t, dir, "src/deep/loader.ts", `
+		export function loadWidgets() {
+			return import.meta.glob('/src/widgets/*.ts');
+		}
+	`)
+
+	_write_project_file(t, dir, "src/modules/alpha.ts", `export const alpha = 1;`)
+	_write_project_file(t, dir, "src/modules/beta.ts", `export const beta = 2;`)
+	_write_project_file(t, dir, "src/widgets/gauge.ts", `export const gauge = 3;`)
+	_write_project_file(t, dir, "src/other/orphan.ts", `export const orphan = 4;`)
+
+	res := analyze_unused(Unused_Options{root_dir = dir})
+	defer unused_result_destroy(&res)
+
+	testing.expect(t, !res.oom_hit)
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS), 0)
+
+	// Matched root-relative glob files MUST be reachable and NOT flagged!
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "alpha.ts"), "alpha.ts must be matched by /src/modules/*.ts")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "beta.ts"), "beta.ts must be matched by /src/modules/*.ts")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "gauge.ts"), "gauge.ts must be matched by /src/widgets/*.ts from nested caller")
+
+	// Unmatched file MUST still be caught as unused/files!
+	testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "orphan.ts"), "orphan.ts must be flagged as unused")
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 1)
+}
+
+@(test)
+test_vite_negated_glob_nested_astro_host_expr_and_svelte_directive_parts :: proc(t: ^testing.T) {
+	// 1. Vite negated `import.meta.glob`: root-relative `['/src/modules/**/*.ts', '!/src/modules/**/*.fixture.ts']`
+	//    AND relative `['./items/**/*.ts', '!./items/**/*.mock.ts']` + per-call scoping verification.
+	{
+		dir := _make_temp_project(t, "vite_negated_glob")
+		defer _cleanup_temp_project(dir)
+
+		_write_project_file(t, dir, "package.json", `{
+			"name": "vite-negated-glob-app",
+			"private": true,
+			"devDependencies": { "vite": "^6.0.0" }
+		}`)
+
+		_write_project_file(t, dir, "src/main.ts", `
+			import { loadItems } from "./sub/loader";
+			const mods = import.meta.glob(['/src/modules/**/*.ts', '!/src/modules/**/*.fixture.ts']);
+			const explicitFixture = import.meta.glob('///src/modules/included.fixture.ts');
+			console.log(mods, explicitFixture, loadItems());
+		`)
+
+		_write_project_file(t, dir, "src/sub/loader.ts", `
+			export function loadItems() {
+				return import.meta.glob(['./items/**/*.ts', '!./items/**/*.mock.ts']);
+			}
+		`)
+
+		_write_project_file(t, dir, "src/modules/keep.ts", `export const keep = 1;`)
+		_write_project_file(t, dir, "src/modules/nested/excluded.fixture.ts", `export const skipRoot = 2;`)
+		_write_project_file(t, dir, "src/modules/included.fixture.ts", `export const keepExplicit = 5;`)
+		_write_project_file(t, dir, "src/sub/items/item.ts", `export const item = 3;`)
+		_write_project_file(t, dir, "src/sub/items/deep/excluded.mock.ts", `export const skipRel = 4;`)
+
+		res := analyze_unused(Unused_Options{root_dir = dir})
+		defer unused_result_destroy(&res)
+
+		testing.expect(t, !res.oom_hit)
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "keep.ts"), "keep.ts must be matched")
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "item.ts"), "item.ts must be matched")
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "included.fixture.ts"), "second independent glob call must still match included.fixture.ts")
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "excluded.fixture.ts"), "negated root-relative excluded.fixture.ts must be excluded and flagged unused")
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "excluded.mock.ts"), "negated relative excluded.mock.ts must be excluded and flagged unused")
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 2)
+	}
+
+	// 2. Multi-level nested Astro `Host_Expr`: `<A prop={<div>{<B x={utils.f()} />}</div>} />`
+	{
+		dir := _make_temp_project(t, "astro_nested_host_expr")
+		defer _cleanup_temp_project(dir)
+
+		_write_project_file(t, dir, "package.json", `{
+			"name": "astro-nested-host-app",
+			"private": true,
+			"dependencies": { "astro": "^5.0.0" }
+		}`)
+
+		_write_project_file(t, dir, "src/utils.ts", `
+			export function f(): string { return "nested"; }
+			export function unusedF(): string { return "dead"; }
+		`)
+
+		_write_project_file(t, dir, "src/components/A.astro", `---
+export interface Props { prop: unknown; }
+const { prop } = Astro.props;
+---
+<section>{prop}</section>
+`)
+
+		_write_project_file(t, dir, "src/components/B.astro", `---
+export interface Props { x: string; }
+const { x } = Astro.props;
+---
+<span>{x}</span>
+`)
+
+		_write_project_file(t, dir, "src/pages/index.astro", `---
+import A from "../components/A.astro";
+import B from "../components/B.astro";
+import * as utils from "../utils";
+---
+<A prop={<div>{<B x={utils.f()} />}</div>} />
+`)
+
+		res := analyze_unused(Unused_Options{root_dir = dir})
+		defer unused_result_destroy(&res)
+
+		testing.expect(t, !res.oom_hit)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "f"), "utils.f inside nested Host_Expr must be marked used")
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "unusedF", "utils.ts"), "utils.unusedF must still be flagged")
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS), 1)
+	}
+
+	// 3. Svelte `{let x = $derived(helpers.fn())}` + `style:color="rgb({helpers.getRgb()})"` (`Directive.parts`)
+	{
+		dir := _make_temp_project(t, "svelte_derived_and_directive_parts")
+		defer _cleanup_temp_project(dir)
+
+		_write_project_file(t, dir, "package.json", `{
+			"name": "svelte-directive-parts-app",
+			"private": true,
+			"dependencies": { "svelte": "^5.56.0" }
+		}`)
+
+		_write_project_file(t, dir, "src/main.ts", `
+			import App from "./App.svelte";
+			console.log(App);
+		`)
+
+		_write_project_file(t, dir, "src/helpers.ts", `
+			export function fn(): number { return 42; }
+			export function getRgb(): string { return "255, 0, 0"; }
+			export function deadExport(): void {}
+		`)
+
+		_write_project_file(t, dir, "src/App.svelte", `<script lang="ts">
+	import * as helpers from "./helpers";
+</script>
+
+{let x = $derived(helpers.fn())}
+<div style:color="rgb({helpers.getRgb()})">{x}</div>
+`)
+
+		res := analyze_unused(Unused_Options{root_dir = dir})
+		defer unused_result_destroy(&res)
+
+		testing.expect(t, !res.oom_hit)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "fn"), "helpers.fn inside {let x = $derived(...)} must be used")
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "getRgb"), "helpers.getRgb inside style:color Directive.parts must be used")
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "deadExport", "helpers.ts"), "deadExport must still be flagged")
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS), 1)
+	}
+}
