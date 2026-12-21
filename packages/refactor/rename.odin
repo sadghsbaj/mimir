@@ -68,11 +68,12 @@ run_rename :: proc(
 	}
 	defer delete(abs_root, alloc)
 
-	db_path, lock_path, db_ok := _rename_resolve_map_paths(abs_root, opts, alloc)
+	cache_dir_abs, db_path, lock_path, db_ok := _rename_resolve_map_paths(abs_root, opts, alloc)
 	if !db_ok {
 		res.error_detail = _rename_arena_clone(&res.arena_mem, "failed to resolve map index database path")
 		return res, .Invalid_Options
 	}
+	defer delete(cache_dir_abs, alloc)
 	defer delete(db_path, alloc)
 	defer delete(lock_path, alloc)
 
@@ -92,8 +93,12 @@ run_rename :: proc(
 		res.error_detail = _rename_arena_clone(&res.arena_mem, "workspace map index is read-only/immutable and cannot be synced; refusing stale rename")
 		return res, .Index_Error
 	}
-	// Verify cache lock is actually writable (catches read-only `.mimir/cache` where `sync_workspace`
-	// silently fell back to read-only open with `immutable=false`!).
+	// Explicitly verify cache directory itself AND lockfile are writable (catches `chmod 0555 .mimir/cache`
+	// even when pre-existing 0644 DB/lock files already exist inside it!).
+	if !_rename_cache_dir_is_writable(cache_dir_abs, alloc) {
+		res.error_detail = _rename_arena_clone(&res.arena_mem, "workspace map cache directory is read-only; refusing rename against potentially stale index")
+		return res, .Index_Error
+	}
 	if lk, lk_ok := sqlite.lock_open(lock_path, alloc); !lk_ok {
 		res.error_detail = _rename_arena_clone(&res.arena_mem, "workspace map cache directory is read-only; refusing rename against potentially stale index")
 		return res, .Index_Error
@@ -119,7 +124,7 @@ run_rename :: proc(
 	}
 
 	// 5. Resolve `<target>` (`file#qualname`, `file:line[:col]`, or bare `symbol`) + follow `canonical_symbol_id`.
-	canonical, cands, resolve_err := _rename_resolve_target(&db, &res.arena_mem, &scratch, opts.target, alloc)
+	canonical, cands, resolve_err := _rename_resolve_target(&db, &res.arena_mem, &scratch, abs_root, opts.target, alloc)
 	if resolve_err == .Ambiguous_Target {
 		res.candidates = cands
 		res.error_detail = _rename_arena_clone(&res.arena_mem, "ambiguous symbol target")
@@ -167,8 +172,11 @@ run_rename :: proc(
 		return res, .Index_Error
 	}
 
-	heuristics := _rename_collect_heuristic_refs(&db, &res.arena_mem, &canonical)
-	res.skipped_heuristic = heuristics
+	// Only query global cross-file heuristic refs for exported symbols, members, and CSS custom props —
+	// never pollute non-exported local bindings with unrelated `obj.prop` heuristic matches.
+	if _rename_should_collect_heuristics(&db, &canonical) {
+		res.skipped_heuristic = _rename_collect_heuristic_refs(&db, &res.arena_mem, &canonical)
+	}
 
 	// Done with SQLite DB — close before disk reads & writes.
 	_ = sqlite.close(&db)
@@ -268,6 +276,12 @@ run_rename :: proc(
 	res.files = planned_files[:]
 	res.verified = !opts.no_verify
 
+	// For cross-file CSS `--custom-prop` renames across explicit `@import` edges, remove exact-rewritten
+	// occurrences from `skipped_heuristic` while keeping truly unrelated non-importing stylesheets!
+	if canonical.kind == "cssvar" && len(res.skipped_heuristic) > 0 && len(res.files) > 0 {
+		res.skipped_heuristic = _rename_filter_rewritten_heuristics(&res.arena_mem, res.skipped_heuristic, res.files)
+	}
+
 	// 11. Dry-run returns full plan + unified-diff inputs with 0 bytes written to disk!
 	if opts.dry_run || len(res.files) == 0 {
 		return res, .None
@@ -302,6 +316,7 @@ _rename_resolve_target :: proc(
 	db: ^sqlite.DB,
 	out_arena: ^arena.Arena,
 	scratch: ^arena.Arena,
+	abs_root: string,
 	raw_target: string,
 	alloc: mem.Allocator,
 ) -> (
@@ -378,7 +393,8 @@ _rename_resolve_target :: proc(
 		return _rename_load_canonical_sym(db, out_arena, rows[0].id, rows[0].canonical_symbol_id)
 	}
 
-	// Form 2: `file:line` or `file:line:col`.
+	// Form 2: `file:line` or `file:line:col` (compiler-grade AST + semantic resolution;
+	// NEVER hijacks an enclosing function when targeting a local variable or non-binding token!).
 	if file_part, line_num, col_num, has_loc := _rename_parse_file_line_col(raw_target); has_loc {
 		f_norm, ok := _rename_norm_rel_path(file_part, alloc)
 		if !ok {
@@ -387,37 +403,7 @@ _rename_resolve_target :: proc(
 		defer if len(f_norm) > 0 {
 			delete(f_norm, alloc)
 		}
-
-		stmt, _, rc := sqlite.prepare(
-			db,
-			`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.start_line
-			FROM symbols s JOIN files f ON f.id = s.file_id
-			WHERE f.rel_path = ? AND s.kind != 'module'
-			  AND s.start_line <= ? AND s.end_line >= ?
-			  AND (? = 0 OR s.start_line < ? OR s.start_col <= ?)
-			  AND (? = 0 OR s.end_line > ? OR (s.end_line = ? AND s.end_col >= ?))
-			ORDER BY (s.end_line - s.start_line) ASC, (s.byte_end - s.byte_start) ASC LIMIT 1;`,
-		)
-		if rc != .OK {
-			return {}, nil, .Index_Error
-		}
-		defer _ = sqlite.finalize(&stmt)
-		_ = sqlite.bind_text(&stmt, 1, f_norm)
-		_ = sqlite.bind_int64(&stmt, 2, line_num)
-		_ = sqlite.bind_int64(&stmt, 3, line_num)
-		_ = sqlite.bind_int64(&stmt, 4, col_num)
-		_ = sqlite.bind_int64(&stmt, 5, line_num)
-		_ = sqlite.bind_int64(&stmt, 6, col_num)
-		_ = sqlite.bind_int64(&stmt, 7, col_num)
-		_ = sqlite.bind_int64(&stmt, 8, line_num)
-		_ = sqlite.bind_int64(&stmt, 9, line_num)
-		_ = sqlite.bind_int64(&stmt, 10, col_num)
-
-		rows := _rename_read_sym_rows(&stmt, scratch, salloc)
-		if len(rows) == 0 {
-			return {}, nil, .Not_Found
-		}
-		return _rename_load_canonical_sym(db, out_arena, rows[0].id, rows[0].canonical_symbol_id)
+		return _rename_resolve_file_loc_target(db, out_arena, scratch, abs_root, f_norm, line_num, col_num, alloc)
 	}
 
 	// Form 3: Bare `symbol` (prefer non-module/non-reexport/non-alias; disambiguate cleanly if > 1).
@@ -660,7 +646,61 @@ _rename_collect_affected_files :: proc(
 		return nil, false
 	}
 
-	// 2. Exact ref files (`refs.dst_symbol_id == canonical.id` OR merged TS sibling declarations
+	// File-local synthetic binding (resolved via AST at `file:line[:col]` under `include_locals = false`):
+	// strictly scoped to its single defining file!
+	if canonical.is_local_only {
+		return task_list[:], true
+	}
+
+	// 2. CSS custom property cross-file propagation across explicit transitive `@import` edges (`css_import`)!
+	if canonical.kind == "cssvar" {
+		css_queue := make([dynamic]i64, 0, 16, salloc)
+		css_visited := make(map[i64]struct{}, 32, salloc)
+		_, _ = append(&css_queue, canonical.file_id)
+		css_visited[canonical.file_id] = {}
+
+		cstmt, _, crc := sqlite.prepare(
+			db,
+			`SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id = ? AND kind = 'css_import';`,
+		)
+		if crc != .OK {
+			return nil, false
+		}
+		defer _ = sqlite.finalize(&cstmt)
+
+		chead := 0
+		for chead < len(css_queue) && chead < 4096 {
+			cur_fid := css_queue[chead]
+			chead += 1
+
+			_ = sqlite.reset(&cstmt)
+			_ = sqlite.clear_bindings(&cstmt)
+			_ = sqlite.bind_int64(&cstmt, 1, cur_fid)
+
+			for sqlite.step(&cstmt) == .ROW {
+				src_fid := sqlite.column_int64(&cstmt, 0)
+				if _, seen := css_visited[src_fid]; seen {
+					continue
+				}
+				css_visited[src_fid] = {}
+				_, _ = append(&css_queue, src_fid)
+
+				if tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list); tok {
+					fk := task_list[tidx].file_kind
+					if fk == .CSS || fk == .Svelte || fk == .Astro {
+						task_list[tidx].is_css_importer = true
+					}
+				}
+			}
+		}
+
+		slice.sort_by(task_list[:], proc(a, b: _Rename_File_Task) -> bool {
+			return a.rel_path < b.rel_path
+		})
+		return task_list[:], true
+	}
+
+	// 2b. Exact ref files (`refs.dst_symbol_id == canonical.id` OR merged TS sibling declarations
 	//    sharing `(file_id, qualname)` with `confidence == 'exact'`).
 	{
 		stmt, _, rc := sqlite.prepare(
@@ -1066,7 +1106,7 @@ _rename_resolve_map_paths :: proc(
 	abs_root: string,
 	opts: Rename_Options,
 	alloc: mem.Allocator,
-) -> (db_path: string, lock_path: string, ok: bool) {
+) -> (cache_dir_abs: string, db_path: string, lock_path: string, ok: bool) {
 	def_map := config.default_map_config()
 	raw_cache := opts.cache_dir
 	if len(raw_cache) == 0 && opts.cfg != nil && len(opts.cfg.map_cfg.cache_dir) > 0 {
@@ -1077,20 +1117,317 @@ _rename_resolve_map_paths :: proc(
 	}
 	norm_cache, nc_ok := _rename_norm_rel_path(raw_cache, alloc)
 	if !nc_ok || len(norm_cache) == 0 {
-		return "", "", false
+		return "", "", "", false
 	}
 	defer delete(norm_cache, alloc)
 
-	db_joined, db_err := os.join_path({abs_root, norm_cache, mimir_map.MAP_DB_FILENAME}, alloc)
+	cdir_joined, cdir_err := os.join_path({abs_root, norm_cache}, alloc)
+	if cdir_err != nil {
+		return "", "", "", false
+	}
+	db_joined, db_err := os.join_path({cdir_joined, mimir_map.MAP_DB_FILENAME}, alloc)
 	if db_err != nil {
-		return "", "", false
+		delete(cdir_joined, alloc)
+		return "", "", "", false
 	}
-	lk_joined, lk_err := os.join_path({abs_root, norm_cache, mimir_map.MAP_LOCK_FILENAME}, alloc)
+	lk_joined, lk_err := os.join_path({cdir_joined, mimir_map.MAP_LOCK_FILENAME}, alloc)
 	if lk_err != nil {
+		delete(cdir_joined, alloc)
 		delete(db_joined, alloc)
-		return "", "", false
+		return "", "", "", false
 	}
-	return db_joined, lk_joined, true
+	return cdir_joined, db_joined, lk_joined, true
+}
+
+@(private = "file", require_results)
+_rename_cache_dir_is_writable :: proc(cache_dir_abs: string, alloc: mem.Allocator) -> bool {
+	if len(cache_dir_abs) == 0 || !os.is_directory(cache_dir_abs) {
+		return false
+	}
+	probe_name := fmt.aprintf(".mimir-rename-wprobe.%d.tmp", os.get_pid(), allocator = alloc)
+	defer delete(probe_name, alloc)
+	probe_path, j_err := os.join_path({cache_dir_abs, probe_name}, alloc)
+	if j_err != nil {
+		return false
+	}
+	defer delete(probe_path, alloc)
+
+	f, o_err := os.open(probe_path, os.O_CREATE | os.O_EXCL | os.O_WRONLY, os.Permissions_Read_All + {.Write_User})
+	if o_err != nil {
+		return false
+	}
+	_ = os.close(f)
+	_ = os.remove(probe_path)
+	return true
+}
+
+@(private = "file", require_results)
+_rename_should_collect_heuristics :: proc(db: ^sqlite.DB, canonical: ^_Rename_Canonical_Sym) -> bool {
+	if canonical.is_local_only {
+		return false
+	}
+	if canonical.kind == "cssvar" || canonical.kind == "component" {
+		return true
+	}
+	// Class/enum/namespace/interface members can be accessed via `obj.member` in other files.
+	switch canonical.kind {
+	case "method", "get", "set", "prop", "enummem":
+		return true
+	}
+	if len(canonical.parent_name) > 0 {
+		switch canonical.parent_kind {
+		case "class", "enum", "ns", "iface":
+			return true
+		}
+	}
+	// Exported symbols may have dynamic/heuristic cross-file property references.
+	if len(canonical.export_name) > 0 || canonical.is_default {
+		return true
+	}
+	// Check same-file `export { localSym }` alias pointing to this canonical symbol.
+	if canonical.id > 0 {
+		stmt, _, rc := sqlite.prepare(
+			db,
+			`SELECT 1 FROM symbols WHERE file_id = ? AND canonical_symbol_id = ? AND export_name IS NOT NULL AND export_name != '' LIMIT 1;`,
+		)
+		if rc == .OK {
+			defer _ = sqlite.finalize(&stmt)
+			_ = sqlite.bind_int64(&stmt, 1, canonical.file_id)
+			_ = sqlite.bind_int64(&stmt, 2, canonical.id)
+			if sqlite.step(&stmt) == .ROW {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_rename_filter_rewritten_heuristics :: proc(
+	out_arena: ^arena.Arena,
+	heuristics: []Rename_Skipped_Heuristic,
+	planned_files: []Rename_File_Plan,
+) -> []Rename_Skipped_Heuristic {
+	out_alloc := arena.allocator(out_arena)
+	kept := make([dynamic]Rename_Skipped_Heuristic, 0, len(heuristics), out_alloc)
+	for h in heuristics {
+		rewritten := false
+		for &pf in planned_files {
+			if pf.rel_path != h.rel_path {
+				continue
+			}
+			for ed in pf.edits {
+				if i64(ed.line) == h.line {
+					rewritten = true
+					break
+				}
+			}
+			if rewritten {
+				break
+			}
+		}
+		if !rewritten {
+			_, _ = append(&kept, h)
+		}
+	}
+	return kept[:]
+}
+
+@(private = "file", require_results)
+_rename_lookup_file_id :: proc(db: ^sqlite.DB, rel_path: string) -> (i64, bool) {
+	stmt, _, rc := sqlite.prepare(db, "SELECT id FROM files WHERE rel_path = ?;")
+	if rc != .OK {
+		return 0, false
+	}
+	defer _ = sqlite.finalize(&stmt)
+	_ = sqlite.bind_text(&stmt, 1, rel_path)
+	if sqlite.step(&stmt) != .ROW {
+		return 0, false
+	}
+	return sqlite.column_int64(&stmt, 0), true
+}
+
+@(private = "file", require_results)
+_rename_resolve_file_loc_target :: proc(
+	db: ^sqlite.DB,
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	abs_root: string,
+	f_norm: string,
+	line_num: i64,
+	col_num: i64,
+	alloc: mem.Allocator,
+) -> (
+	canonical: _Rename_Canonical_Sym,
+	candidates: []Rename_Candidate,
+	err: Rename_Error,
+) {
+	salloc := arena.allocator(scratch)
+	file_id, f_ok := _rename_lookup_file_id(db, f_norm)
+	if !f_ok {
+		return {}, nil, .Not_Found
+	}
+
+	file_kind := workspace.classify_path(f_norm)
+	is_ast_supported := _rename_is_js_ts_kind(file_kind) || file_kind == .Svelte || file_kind == .Astro || file_kind == .CSS
+
+	// When `col_num == 0` (`file:line`), check DB symbols whose declaration starts on `line_num` first
+	// so `file:1` on `export function foo(a, b) {` resolves cleanly to `foo` instead of parameter `a`.
+	if col_num == 0 {
+		stmt, _, rc := sqlite.prepare(
+			db,
+			`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.start_line
+			FROM symbols s JOIN files f ON f.id = s.file_id
+			WHERE f.id = ? AND s.kind != 'module' AND s.start_line = ?
+			ORDER BY s.start_col ASC, (s.byte_end - s.byte_start) DESC;`,
+		)
+		if rc != .OK {
+			return {}, nil, .Index_Error
+		}
+		defer _ = sqlite.finalize(&stmt)
+		_ = sqlite.bind_int64(&stmt, 1, file_id)
+		_ = sqlite.bind_int64(&stmt, 2, line_num)
+
+		rows := _rename_read_sym_rows(&stmt, scratch, salloc)
+		if len(rows) == 1 {
+			return _rename_load_canonical_sym(db, out_arena, rows[0].id, rows[0].canonical_symbol_id)
+		}
+		if len(rows) > 1 {
+			first_cid := rows[0].canonical_symbol_id if rows[0].canonical_symbol_id > 0 else rows[0].id
+			all_same := true
+			for i in 1 ..< len(rows) {
+				cid := rows[i].canonical_symbol_id if rows[i].canonical_symbol_id > 0 else rows[i].id
+				if cid != first_cid {
+					all_same = false
+					break
+				}
+			}
+			if all_same {
+				return _rename_load_canonical_sym(db, out_arena, rows[0].id, rows[0].canonical_symbol_id)
+			}
+			return {}, _rename_rows_to_candidates(out_arena, rows), .Ambiguous_Target
+		}
+		if !is_ast_supported {
+			return {}, nil, .Not_Found
+		}
+	}
+
+	if !is_ast_supported {
+		// Non-code indexed files (e.g. `.md` headings): only match symbols starting on `line_num`
+		// with exact column range on that line so unsupported kinds still report `.Unsupported_Kind`.
+		stmt, _, rc := sqlite.prepare(
+			db,
+			`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.start_line
+			FROM symbols s JOIN files f ON f.id = s.file_id
+			WHERE f.id = ? AND s.kind != 'module'
+			  AND s.start_line = ? AND s.start_col <= ?
+			  AND (s.end_line > ? OR s.end_col >= ?)
+			ORDER BY (s.byte_end - s.byte_start) ASC LIMIT 1;`,
+		)
+		if rc != .OK {
+			return {}, nil, .Index_Error
+		}
+		defer _ = sqlite.finalize(&stmt)
+		_ = sqlite.bind_int64(&stmt, 1, file_id)
+		_ = sqlite.bind_int64(&stmt, 2, line_num)
+		_ = sqlite.bind_int64(&stmt, 3, col_num)
+		_ = sqlite.bind_int64(&stmt, 4, line_num)
+		_ = sqlite.bind_int64(&stmt, 5, col_num)
+
+		rows := _rename_read_sym_rows(&stmt, scratch, salloc)
+		if len(rows) == 0 {
+			return {}, nil, .Not_Found
+		}
+		return _rename_load_canonical_sym(db, out_arena, rows[0].id, rows[0].canonical_symbol_id)
+	}
+
+	// Parse the target file directly with Mimir's real AST + semantic analyzer!
+	abs_path, ap_ok := _rename_join_arena_path(scratch, abs_root, f_norm)
+	if !ap_ok {
+		return {}, nil, .OOM
+	}
+	raw_bytes, r_err := os.read_entire_file(abs_path, alloc)
+	if r_err != nil {
+		return {}, nil, .IO_Error
+	}
+	defer delete(raw_bytes, alloc)
+
+	hits := _rename_find_loc_targets(out_arena, scratch, abs_path, file_kind, string(raw_bytes), line_num, col_num)
+	if len(hits) == 0 {
+		return {}, nil, .Not_Found
+	}
+	if len(hits) > 1 {
+		out_alloc := arena.allocator(out_arena)
+		cands, cerr := make([]Rename_Candidate, len(hits), out_alloc)
+		if cerr != .None {
+			return {}, nil, .OOM
+		}
+		rel_cloned := _rename_arena_clone(out_arena, f_norm)
+		for h, i in hits {
+			cands[i] = Rename_Candidate{
+				rel_path = rel_cloned,
+				qualname = _rename_arena_clone(out_arena, h.name),
+				kind     = h.kind,
+				line     = h.start_line,
+			}
+		}
+		return {}, cands, .Ambiguous_Target
+	}
+
+	hit := hits[0]
+
+	// Match against an indexed DB symbol ONLY if its name equals `hit.name` AND its byte range
+	// encloses `hit.span` while staying strictly within `hit.outer_decl_span` (NEVER matching an
+	// enclosing function/class!).
+	stmt, _, rc := sqlite.prepare(
+		db,
+		`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.start_line
+		FROM symbols s JOIN files f ON f.id = s.file_id
+		WHERE f.id = ? AND s.kind != 'module' AND s.name = ?
+		  AND s.byte_start >= ? AND s.byte_start <= ?
+		  AND s.byte_end >= ? AND s.byte_end <= ?
+		ORDER BY (s.byte_end - s.byte_start) ASC LIMIT 1;`,
+	)
+	if rc != .OK {
+		return {}, nil, .Index_Error
+	}
+	defer _ = sqlite.finalize(&stmt)
+	_ = sqlite.bind_int64(&stmt, 1, file_id)
+	_ = sqlite.bind_text(&stmt, 2, hit.name)
+	_ = sqlite.bind_int64(&stmt, 3, i64(hit.outer_decl_span.start))
+	_ = sqlite.bind_int64(&stmt, 4, i64(hit.span.start))
+	_ = sqlite.bind_int64(&stmt, 5, i64(hit.span.end))
+	_ = sqlite.bind_int64(&stmt, 6, i64(hit.outer_decl_span.end))
+
+	rows := _rename_read_sym_rows(&stmt, scratch, salloc)
+	if len(rows) > 0 {
+		return _rename_load_canonical_sym(db, out_arena, rows[0].id, rows[0].canonical_symbol_id)
+	}
+
+	// Not in `mimir_map` (e.g. local `const`/`let`/destructuring/param/local `function` under
+	// default `include_locals = false`) -> synthesize a file-local canonical symbol!
+	if hit.is_member {
+		return {}, nil, .Not_Found
+	}
+	cloned_name := _rename_arena_clone(out_arena, hit.name)
+	canonical = _Rename_Canonical_Sym{
+		id            = 0,
+		file_id       = file_id,
+		rel_path      = _rename_arena_clone(out_arena, f_norm),
+		name          = cloned_name,
+		qualname      = cloned_name,
+		kind          = hit.kind,
+		export_name   = "",
+		start_line    = hit.start_line,
+		start_col     = hit.start_col,
+		end_line      = hit.end_line,
+		end_col       = hit.end_col,
+		byte_start    = hit.span.start,
+		byte_end      = hit.span.end,
+		is_default    = false,
+		is_local_only = true,
+	}
+	return canonical, nil, .None
 }
 
 @(private = "file", require_results)

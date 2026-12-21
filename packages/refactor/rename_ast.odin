@@ -26,23 +26,37 @@ import workspace "../workspace"
 
 @(private = "package")
 _Rename_Canonical_Sym :: struct {
-	id:          i64,
-	file_id:     i64,
-	rel_path:    string,
-	name:        string,
-	qualname:    string,
-	kind:        string,
-	export_name: string,
-	parent_id:   i64,
-	parent_name: string,
-	parent_kind: string,
-	start_line:  i64,
-	start_col:   i64,
-	end_line:    i64,
-	end_col:     i64,
-	byte_start:  u32,
-	byte_end:    u32,
-	is_default:  bool,
+	id:            i64,
+	file_id:       i64,
+	rel_path:      string,
+	name:          string,
+	qualname:      string,
+	kind:          string,
+	export_name:   string,
+	parent_id:     i64,
+	parent_name:   string,
+	parent_kind:   string,
+	start_line:    i64,
+	start_col:     i64,
+	end_line:      i64,
+	end_col:       i64,
+	byte_start:    u32,
+	byte_end:      u32,
+	is_default:    bool,
+	is_local_only: bool,
+}
+
+@(private = "package")
+_Rename_Loc_Hit :: struct {
+	name:            string,
+	kind:            string,
+	span:            sp.Span,
+	outer_decl_span: sp.Span,
+	start_line:      i64,
+	start_col:       i64,
+	end_line:        i64,
+	end_col:         i64,
+	is_member:       bool,
 }
 
 @(private = "package")
@@ -64,13 +78,14 @@ _Rename_Reexport_Site :: struct {
 
 @(private = "package")
 _Rename_File_Task :: struct {
-	file_id:        i64,
-	rel_path:       string,
-	abs_path:       string,
-	file_kind:      workspace.File_Kind,
-	is_def_file:    bool,
-	import_sites:   [dynamic]_Rename_Import_Site,
-	reexport_sites: [dynamic]_Rename_Reexport_Site,
+	file_id:         i64,
+	rel_path:        string,
+	abs_path:        string,
+	file_kind:       workspace.File_Kind,
+	is_def_file:     bool,
+	is_css_importer: bool,
+	import_sites:    [dynamic]_Rename_Import_Site,
+	reexport_sites:  [dynamic]_Rename_Reexport_Site,
 }
 
 @(private = "package")
@@ -375,7 +390,7 @@ _rename_plan_file_edits :: proc(
 
 	// Mode 1: CSS custom property (`--var`).
 	if canonical.kind == "cssvar" {
-		if task.is_def_file {
+		if task.is_def_file || task.is_css_importer {
 			old_errs = _rename_plan_css_var_file(out_arena, scratch, task, canonical, new_name, src_text, &edits, &collisions)
 		}
 		return _Rename_File_Plan_Outcome{
@@ -449,68 +464,135 @@ _rename_plan_css_var_file :: proc(
 	}
 	_ = source.line_index_ensure(&sf, salloc)
 
+	sheets := make([dynamic]^css_ast.Stylesheet, 0, 4, salloc)
+	old_errs := u32(0)
+
 	#partial switch task.file_kind {
 	case .CSS:
 		bag: diag.Diag_Bag
 		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
 		cres := css_parser.parse(scratch, &sf, &bag, {})
-		old_errs := _count_bag_errors(&bag, cres.has_errors)
+		old_errs = _count_bag_errors(&bag, cres.has_errors)
 		if cres.sheet != nil {
-			_rename_plan_css_var_in_sheet(out_arena, scratch, &sf, task.rel_path, cres.sheet, canonical.name, new_name, edits, collisions)
+			_, _ = append(&sheets, cres.sheet)
 		}
-		return old_errs
 
 	case .Svelte:
 		bag: diag.Diag_Bag
 		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
 		sres := svelte.parse(scratch, &sf, &bag, svelte.SVELTE_OPTIONS_DEFAULT)
-		old_errs := _rename_svelte_doc_parse_errors(&bag, sres)
+		old_errs = _rename_svelte_doc_parse_errors(&bag, sres)
 		if sres.doc != nil {
 			if sres.doc.style != nil && sres.doc.style.parse.sheet != nil {
-				_rename_plan_css_var_in_sheet(out_arena, scratch, &sf, task.rel_path, sres.doc.style.parse.sheet, canonical.name, new_name, edits, collisions)
+				_, _ = append(&sheets, sres.doc.style.parse.sheet)
 			}
 			for st in sres.doc.extra_styles {
 				if st != nil && st.parse.sheet != nil {
-					_rename_plan_css_var_in_sheet(out_arena, scratch, &sf, task.rel_path, st.parse.sheet, canonical.name, new_name, edits, collisions)
+					_, _ = append(&sheets, st.parse.sheet)
 				}
 			}
 		}
-		return old_errs
 
 	case .Astro:
 		bag: diag.Diag_Bag
 		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
 		ares := astro.parse(scratch, &sf, &bag, astro.ASTRO_OPTIONS_DEFAULT)
-		old_errs := _count_bag_errors(&bag, ares.has_errors)
+		old_errs = _count_bag_errors(&bag, ares.has_errors)
 		if ares.doc != nil {
 			for st in ares.doc.styles {
 				if st != nil && st.stylesheet != nil {
-					_rename_plan_css_var_in_sheet(out_arena, scratch, &sf, task.rel_path, st.stylesheet, canonical.name, new_name, edits, collisions)
+					_, _ = append(&sheets, st.stylesheet)
 				}
 			}
 		}
+	}
+
+	if len(sheets) == 0 {
 		return old_errs
 	}
-	return 0
+
+	// Analyze all stylesheets once so importing files can check local redeclaration across all <style> blocks.
+	sems := make([dynamic]^css_semantic.Semantic_Model, 0, len(sheets), salloc)
+	for sheet in sheets {
+		sres := css_semantic.analyze(scratch, sheet, &sf, nil, {})
+		_, _ = append(&sems, sres.sem)
+	}
+
+	if !task.is_def_file {
+		// Importing file (`@import` consumer): skip rewriting entirely if ANY stylesheet in this file
+		// locally redeclares `canonical.name` (custom prop declaration or `@property`).
+		for sem in sems {
+			if sem != nil && _css_sem_declares_prop(sem, canonical.name) {
+				return old_errs
+			}
+		}
+	}
+
+	for sheet, idx in sheets {
+		sem := sems[idx]
+		if sem == nil {
+			continue
+		}
+		_rename_plan_css_var_in_sheet(
+			out_arena,
+			&sf,
+			task.rel_path,
+			sheet,
+			sem,
+			task.is_def_file,
+			canonical.name,
+			new_name,
+			edits,
+			collisions,
+		)
+		if len(collisions) > 0 {
+			return old_errs
+		}
+	}
+	return old_errs
+}
+
+@(private = "file", require_results)
+_css_sem_declares_prop :: proc(sem: ^css_semantic.Semantic_Model, prop_name: string) -> bool {
+	for i in 0 ..< len(sem.custom_props) {
+		if css_semantic.atom_str(sem, sem.custom_props.atom[i]) == prop_name {
+			return true
+		}
+	}
+	for &ap in sem.at_properties {
+		if ap.name == prop_name {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file")
 _rename_plan_css_var_in_sheet :: proc(
 	out_arena: ^arena.Arena,
-	scratch: ^arena.Arena,
 	sf: ^source.Source_File,
 	rel_path: string,
 	sheet: ^css_ast.Stylesheet,
+	sem: ^css_semantic.Semantic_Model,
+	is_def_file: bool,
 	old_name: string,
 	new_name: string,
 	edits: ^[dynamic]_Rename_Raw_Edit,
 	collisions: ^[dynamic]Rename_Collision,
 ) {
-	sres := css_semantic.analyze(scratch, sheet, sf, nil, {})
-	if sres.sem == nil {
-		return
+	if !is_def_file {
+		// Consumer stylesheet: only check collisions and emit edits if `var(--old)` is actually referenced.
+		has_old_ref := false
+		for i in 0 ..< len(sem.var_refs) {
+			if css_semantic.atom_str(sem, sem.var_refs.atom[i]) == old_name {
+				has_old_ref = true
+				break
+			}
+		}
+		if !has_old_ref {
+			return
+		}
 	}
-	sem := sres.sem
 
 	// Collision check: refuse if `new_name` is already declared in this stylesheet.
 	for i in 0 ..< len(sem.custom_props) {
@@ -561,21 +643,23 @@ _rename_plan_css_var_in_sheet :: proc(
 		}
 	}
 
-	// 1. All custom property declarations `--old: ...`
-	for i in 0 ..< len(sem.custom_props) {
-		name := css_semantic.atom_str(sem, sem.custom_props.atom[i])
-		if name != old_name {
-			continue
+	if is_def_file {
+		// 1. All custom property declarations `--old: ...`
+		for i in 0 ..< len(sem.custom_props) {
+			name := css_semantic.atom_str(sem, sem.custom_props.atom[i])
+			if name != old_name {
+				continue
+			}
+			pspan := sp.Span{
+				start = sem.custom_props.span.start[i],
+				end   = sem.custom_props.span.end[i],
+			}
+			_emit_span_edit(edits, sf, pspan, new_name)
 		}
-		pspan := sp.Span{
-			start = sem.custom_props.span.start[i],
-			end   = sem.custom_props.span.end[i],
-		}
-		_emit_span_edit(edits, sf, pspan, new_name)
-	}
 
-	// 2. All `@property --old { ... }` registrations
-	_walk_css_at_properties_for_rename(sf, sheet.items, old_name, new_name, edits, 0)
+		// 2. All `@property --old { ... }` registrations
+		_walk_css_at_properties_for_rename(sf, sheet.items, old_name, new_name, edits, 0)
+	}
 
 	// 3. All `var(--old)` references in this stylesheet
 	for i in 0 ..< len(sem.var_refs) {
@@ -3848,4 +3932,719 @@ _rename_apply_edits_in_memory :: proc(
 	}
 
 	return string(buf[:w]), fe_slice, true
+}
+
+// =============================================================================
+// Compiler-Grade AST + Semantic Location Target Resolver (`file:line[:col]`)
+// =============================================================================
+
+// Parse the target file directly with Mimir's real parser + semantic analyzer and locate
+// every renameable declaration/binding identifier at `(line_1based, col_1based)`.
+// - When `col_1based > 0`: matches ONLY an exact identifier span covering `(line, col)`!
+// - When `col_1based == 0`: matches declaration/binding identifiers starting on `line_1based`.
+// - Never matches whitespace, comments, keywords, or non-declaration `Ident_Ref` expressions.
+@(private = "package", require_results)
+_rename_find_loc_targets :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	abs_path: string,
+	file_kind: workspace.File_Kind,
+	src_text: string,
+	line_1based: i64,
+	col_1based: i64,
+) -> []_Rename_Loc_Hit {
+	if line_1based <= 0 || len(src_text) == 0 {
+		return nil
+	}
+
+	tmp := arena.temp_begin(scratch)
+	defer arena.temp_end(tmp)
+	salloc := arena.allocator(scratch)
+	out_alloc := arena.allocator(out_arena)
+
+	has_col := col_1based > 0
+	target_line := u32(line_1based)
+	hits := make([dynamic]_Rename_Loc_Hit, 0, 4, out_alloc)
+
+	if _rename_is_js_ts_kind(file_kind) {
+		desc := _rename_source_descriptor_for_kind(file_kind)
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, abs_path, src_text, desc)
+		if sf_err != nil {
+			return nil
+		}
+		_ = source.line_index_ensure(&sf, salloc)
+
+		target_off := u32(0)
+		if has_col {
+			off, ok := source.line_col_to_offset(&sf, u32(line_1based - 1), u32(col_1based - 1), .Utf8)
+			if !ok {
+				return nil
+			}
+			target_off = off
+		}
+
+		pres := parser.parse(scratch, &sf, nil, parser.Parse_Options{
+			recovery_mode      = .Sync_Statements,
+			skip_module_record = true,
+		})
+		if pres.program == nil {
+			return nil
+		}
+		sem_res := semantic.analyze(scratch, pres.program, nil, semantic.Semantic_Options{
+			skip_syntax_checks = true,
+		})
+		_loc_collect_js_node(out_arena, scratch, &sf, pres.program, &sem_res.semantic, has_col, target_off, target_line, &hits)
+		return hits[:]
+	}
+
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, abs_path, src_text, {})
+	if sf_err != nil {
+		return nil
+	}
+	_ = source.line_index_ensure(&sf, salloc)
+
+	target_off := u32(0)
+	if has_col {
+		off, ok := source.line_col_to_offset(&sf, u32(line_1based - 1), u32(col_1based - 1), .Utf8)
+		if !ok {
+			return nil
+		}
+		target_off = off
+	}
+
+	#partial switch file_kind {
+	case .Svelte:
+		sres := svelte.parse(scratch, &sf, nil, svelte.SVELTE_OPTIONS_DEFAULT)
+		if sres.doc == nil {
+			return nil
+		}
+		doc := sres.doc
+		sem_res := svelte.analyze(scratch, doc, &sf, nil, svelte.Semantic_Options{
+			check_runes      = false,
+			check_unused_css = false,
+		})
+		js_sem: ^semantic.Semantic
+		if sem_res.model != nil {
+			js_sem = sem_res.model.js
+		}
+		if js_sem != nil {
+			if doc.module_script != nil && doc.module_script.parse.program != nil {
+				_loc_collect_js_node(out_arena, scratch, &sf, doc.module_script.parse.program, js_sem, has_col, target_off, target_line, &hits)
+			}
+			if doc.instance_script != nil && doc.instance_script.parse.program != nil {
+				_loc_collect_js_node(out_arena, scratch, &sf, doc.instance_script.parse.program, js_sem, has_col, target_off, target_line, &hits)
+			}
+			for es in doc.extra_scripts {
+				if es != nil && es.parse.program != nil {
+					_loc_collect_js_node(out_arena, scratch, &sf, es.parse.program, js_sem, has_col, target_off, target_line, &hits)
+				}
+			}
+		}
+
+		// Inspect Svelte template declarations (`{#snippet}`, `{@const}`, `{#each}`, `{#await}`).
+		Svelte_Loc_Ctx :: struct {
+			out_arena:   ^arena.Arena,
+			scratch:     ^arena.Arena,
+			sf:          ^source.Source_File,
+			js_sem:      ^semantic.Semantic,
+			has_col:     bool,
+			target_off:  u32,
+			target_line: u32,
+			hits:        ^[dynamic]_Rename_Loc_Hit,
+		}
+		slctx := Svelte_Loc_Ctx{
+			out_arena   = out_arena,
+			scratch     = scratch,
+			sf          = &sf,
+			js_sem      = js_sem,
+			has_col     = has_col,
+			target_off  = target_off,
+			target_line = target_line,
+			hits        = &hits,
+		}
+		sv := svelte.Visitor{
+			user_data = &slctx,
+			enter = proc(v: ^svelte.Visitor, node: svelte.Node, depth: u32) -> svelte.Walk_Action {
+				_ = depth
+				c := (^Svelte_Loc_Ctx)(v.user_data)
+				#partial switch n in node {
+				case ^svelte.Snippet_Block:
+					if n != nil {
+						if len(n.name) > 0 && _loc_span_matches(c.sf, n.name_span, c.has_col, c.target_off, c.target_line) {
+							_loc_emit_hit(c.out_arena, c.sf, c.hits, n.name, "snippet", n.name_span, n.span, false)
+						}
+						if c.js_sem != nil && n.params != nil {
+							_loc_collect_js_node(c.out_arena, c.scratch, c.sf, n.params, c.js_sem, c.has_col, c.target_off, c.target_line, c.hits)
+						}
+					}
+				case ^svelte.Const_Tag:
+					if n != nil && c.js_sem != nil && n.decl != nil {
+						_loc_collect_js_node(c.out_arena, c.scratch, c.sf, n.decl, c.js_sem, c.has_col, c.target_off, c.target_line, c.hits)
+					}
+				case ^svelte.Let_Tag:
+					if n != nil && c.js_sem != nil && n.decl != nil {
+						_loc_collect_js_node(c.out_arena, c.scratch, c.sf, n.decl, c.js_sem, c.has_col, c.target_off, c.target_line, c.hits)
+					}
+				case ^svelte.Each_Block:
+					if n != nil && c.js_sem != nil && n.binding != nil {
+						_loc_collect_js_binding(c.out_arena, c.scratch, c.sf, n.binding, c.js_sem, c.has_col, c.target_off, c.target_line, c.hits)
+					}
+				case ^svelte.Await_Block:
+					if n != nil && c.js_sem != nil {
+						if n.value_pattern != nil {
+							_loc_collect_js_binding(c.out_arena, c.scratch, c.sf, n.value_pattern, c.js_sem, c.has_col, c.target_off, c.target_line, c.hits)
+						}
+						if n.error_pattern != nil {
+							_loc_collect_js_binding(c.out_arena, c.scratch, c.sf, n.error_pattern, c.js_sem, c.has_col, c.target_off, c.target_line, c.hits)
+						}
+					}
+				}
+				return .Continue
+			},
+		}
+		svelte.walk_document(doc, &sv)
+
+		if doc.style != nil && doc.style.parse.sheet != nil {
+			_loc_collect_css_sheet(out_arena, scratch, &sf, doc.style.parse.sheet, has_col, target_off, target_line, &hits)
+		}
+		for st in doc.extra_styles {
+			if st != nil && st.parse.sheet != nil {
+				_loc_collect_css_sheet(out_arena, scratch, &sf, st.parse.sheet, has_col, target_off, target_line, &hits)
+			}
+		}
+
+	case .Astro:
+		ares := astro.parse(scratch, &sf, nil, astro.ASTRO_OPTIONS_DEFAULT)
+		if ares.doc == nil {
+			return nil
+		}
+		doc := ares.doc
+		sem_res := astro.analyze(scratch, doc, &sf, nil, astro.Semantic_Options{
+			check_directives = false,
+			check_unused_css = false,
+		})
+		if doc.frontmatter != nil && doc.frontmatter.program != nil && sem_res.model != nil && sem_res.model.frontmatter_has_sem && sem_res.model.frontmatter_sem != nil {
+			_loc_collect_js_node(out_arena, scratch, &sf, doc.frontmatter.program, sem_res.model.frontmatter_sem, has_col, target_off, target_line, &hits)
+		}
+		for sb, idx in doc.scripts {
+			if sb == nil || sb.program == nil {
+				continue
+			}
+			var_sem: ^semantic.Semantic
+			if sem_res.model != nil && idx < len(sem_res.model.script_sems) && sem_res.model.script_sems[idx] != nil {
+				var_sem = sem_res.model.script_sems[idx]
+			} else {
+				sr := semantic.analyze(scratch, sb.program, nil, semantic.Semantic_Options{skip_syntax_checks = true})
+				if sp_ptr, perr := arena.alloc_clone(scratch, sr.semantic); perr == nil {
+					var_sem = sp_ptr
+				}
+			}
+			if var_sem != nil {
+				_loc_collect_js_node(out_arena, scratch, &sf, sb.program, var_sem, has_col, target_off, target_line, &hits)
+			}
+		}
+		for st in doc.styles {
+			if st != nil && st.stylesheet != nil {
+				_loc_collect_css_sheet(out_arena, scratch, &sf, st.stylesheet, has_col, target_off, target_line, &hits)
+			}
+		}
+
+	case .CSS:
+		cres := css_parser.parse(scratch, &sf, nil, {})
+		if cres.sheet != nil {
+			_loc_collect_css_sheet(out_arena, scratch, &sf, cres.sheet, has_col, target_off, target_line, &hits)
+		}
+	}
+
+	return hits[:]
+}
+
+@(private = "file")
+_Loc_JS_Walk_Ctx :: struct {
+	out_arena:      ^arena.Arena,
+	sf:             ^source.Source_File,
+	sem:            ^semantic.Semantic,
+	has_col:        bool,
+	target_off:     u32,
+	target_line:    u32,
+	export_stack:   [dynamic]sp.Span,
+	var_decl_stack: [dynamic]sp.Span,
+	hits:           ^[dynamic]_Rename_Loc_Hit,
+}
+
+@(private = "file")
+_loc_collect_js_node :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	sf: ^source.Source_File,
+	root: ast.Ast_Node,
+	sem: ^semantic.Semantic,
+	has_col: bool,
+	target_off: u32,
+	target_line: u32,
+	hits: ^[dynamic]_Rename_Loc_Hit,
+) {
+	if ast.node_rawptr(root) == nil || sem == nil {
+		return
+	}
+	salloc := arena.allocator(scratch)
+	lctx := _Loc_JS_Walk_Ctx{
+		out_arena      = out_arena,
+		sf             = sf,
+		sem            = sem,
+		has_col        = has_col,
+		target_off     = target_off,
+		target_line    = target_line,
+		export_stack   = make([dynamic]sp.Span, 0, 8, salloc),
+		var_decl_stack = make([dynamic]sp.Span, 0, 8, salloc),
+		hits           = hits,
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, salloc, &lctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := _make_loc_js_visitor()
+	ast.walk_node(root, &v, &wctx)
+}
+
+@(private = "file")
+_loc_collect_js_binding :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	sf: ^source.Source_File,
+	pat: ast.Binding_Pattern,
+	sem: ^semantic.Semantic,
+	has_col: bool,
+	target_off: u32,
+	target_line: u32,
+	hits: ^[dynamic]_Rename_Loc_Hit,
+) {
+	if pat == nil || sem == nil {
+		return
+	}
+	salloc := arena.allocator(scratch)
+	lctx := _Loc_JS_Walk_Ctx{
+		out_arena      = out_arena,
+		sf             = sf,
+		sem            = sem,
+		has_col        = has_col,
+		target_off     = target_off,
+		target_line    = target_line,
+		export_stack   = make([dynamic]sp.Span, 0, 4, salloc),
+		var_decl_stack = make([dynamic]sp.Span, 0, 4, salloc),
+		hits           = hits,
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, salloc, &lctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := _make_loc_js_visitor()
+	ast.walk_binding_pattern(pat, &v, &wctx)
+}
+
+@(private = "file", require_results)
+_loc_top_valid_enclosing :: proc "contextless" (stack: []sp.Span, inner: sp.Span) -> sp.Span {
+	if len(stack) == 0 {
+		return sp.SPAN_NONE
+	}
+	top := stack[len(stack) - 1]
+	if sp.is_valid(top) && top.start <= inner.start && inner.end <= top.end {
+		return top
+	}
+	return sp.SPAN_NONE
+}
+
+@(private = "file", require_results)
+_loc_span_matches :: proc(sf: ^source.Source_File, span: sp.Span, has_col: bool, target_off: u32, target_line: u32) -> bool {
+	if !sp.is_valid(span) {
+		return false
+	}
+	if has_col {
+		return span.start <= target_off && target_off < span.end
+	}
+	ln, _ := _span_start_line_col(sf, span)
+	return ln == target_line
+}
+
+@(private = "file")
+_loc_emit_hit :: proc(
+	out_arena: ^arena.Arena,
+	sf: ^source.Source_File,
+	hits: ^[dynamic]_Rename_Loc_Hit,
+	name: string,
+	kind: string,
+	span: sp.Span,
+	outer_decl_span: sp.Span,
+	is_member: bool,
+) {
+	if len(name) == 0 || !sp.is_valid(span) {
+		return
+	}
+	for ex in hits {
+		if ex.span == span {
+			return
+		}
+	}
+	sl, sc := _span_start_line_col(sf, span)
+	el_loc := source.offset_to_line_col(sf, span.end)
+	el := el_loc.line + 1
+	ec := el_loc.col_utf8 + 1
+
+	eff_outer := outer_decl_span if (sp.is_valid(outer_decl_span) && outer_decl_span.start <= span.start && span.end <= outer_decl_span.end) else span
+	cloned_name, err := arena.alloc_string(out_arena, name)
+	if err != nil {
+		return
+	}
+	_, _ = append(hits, _Rename_Loc_Hit{
+		name            = cloned_name,
+		kind            = kind,
+		span            = span,
+		outer_decl_span = eff_outer,
+		start_line      = i64(sl),
+		start_col       = i64(sc),
+		end_line        = i64(el),
+		end_col         = i64(ec),
+		is_member       = is_member,
+	})
+}
+
+@(private = "file", require_results)
+_loc_kind_from_symbol_flags :: proc "contextless" (flags: syntax.Symbol_Flags) -> string {
+	if .Function in flags {
+		return "fn"
+	}
+	if .Class in flags {
+		return "class"
+	}
+	if .Interface in flags {
+		return "iface"
+	}
+	if .Type_Alias in flags {
+		return "type"
+	}
+	if .Regular_Enum in flags || .Const_Enum in flags {
+		return "enum"
+	}
+	if .Value_Module in flags || .Namespace_Module in flags {
+		return "ns"
+	}
+	if .Const_Variable in flags {
+		return "const"
+	}
+	return "var"
+}
+
+@(private = "file", require_results)
+_loc_private_member_span :: proc "contextless" (sf: ^source.Source_File, k_span: sp.Span) -> sp.Span {
+	if sf != nil && sp.is_valid(k_span) && k_span.start > 0 && k_span.start <= u32(len(sf.text)) {
+		if k_span.start < k_span.end && sf.text[k_span.start] != '#' && sf.text[k_span.start - 1] == '#' {
+			return sp.from_bounds(k_span.start - 1, k_span.end)
+		}
+	}
+	return k_span
+}
+
+@(private = "file", require_results)
+_make_loc_js_visitor :: proc "contextless" () -> ast.Visitor {
+	return ast.Visitor{
+		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			lc := (^_Loc_JS_Walk_Ctx)(ctx.user_data)
+
+			#partial switch n in node {
+			// Skip import/re-export clauses so import specifiers are never turned into broken local-only renames.
+			case ^ast.Import_Declaration, ^ast.Export_From_Declaration:
+				return .Skip_Children
+
+			case ^ast.Export_Declaration:
+				exp_sp := n.span if n != nil else sp.SPAN_NONE
+				_, _ = append(&lc.export_stack, exp_sp)
+
+			case ^ast.Export_Default_Declaration:
+				exp_sp := n.span if n != nil else sp.SPAN_NONE
+				_, _ = append(&lc.export_stack, exp_sp)
+
+			case ^ast.Variable_Declaration:
+				vd_sp := n.span if n != nil else sp.SPAN_NONE
+				if exp_sp := _loc_top_valid_enclosing(lc.export_stack[:], vd_sp); sp.is_valid(exp_sp) {
+					vd_sp = exp_sp
+				}
+				_, _ = append(&lc.var_decl_stack, vd_sp)
+
+			case ^ast.Function_Node:
+				if n != nil && n.name != nil && !syntax.symbol_id_is_none(n.name.symbol_id) {
+					if _loc_span_matches(lc.sf, n.name.span, lc.has_col, lc.target_off, lc.target_line) {
+						outer := _loc_top_valid_enclosing(lc.export_stack[:], n.span)
+						if !sp.is_valid(outer) {
+							outer = n.span
+						}
+						_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, n.name.name, "fn", n.name.span, outer, false)
+					}
+				}
+				_, _ = append(&lc.export_stack, sp.SPAN_NONE)
+				_, _ = append(&lc.var_decl_stack, sp.SPAN_NONE)
+
+			case ^ast.Class_Node:
+				if n != nil && n.name != nil && !syntax.symbol_id_is_none(n.name.symbol_id) {
+					if _loc_span_matches(lc.sf, n.name.span, lc.has_col, lc.target_off, lc.target_line) {
+						outer := _loc_top_valid_enclosing(lc.export_stack[:], n.span)
+						if !sp.is_valid(outer) {
+							outer = n.span
+						}
+						_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, n.name.name, "class", n.name.span, outer, false)
+					}
+				}
+				_, _ = append(&lc.export_stack, sp.SPAN_NONE)
+				_, _ = append(&lc.var_decl_stack, sp.SPAN_NONE)
+
+			case ^ast.Ts_Interface_Declaration:
+				if n != nil && n.name != nil && !syntax.symbol_id_is_none(n.name.symbol_id) {
+					if _loc_span_matches(lc.sf, n.name.span, lc.has_col, lc.target_off, lc.target_line) {
+						outer := _loc_top_valid_enclosing(lc.export_stack[:], n.span)
+						if !sp.is_valid(outer) {
+							outer = n.span
+						}
+						_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, n.name.name, "iface", n.name.span, outer, false)
+					}
+				}
+				_, _ = append(&lc.export_stack, sp.SPAN_NONE)
+				_, _ = append(&lc.var_decl_stack, sp.SPAN_NONE)
+
+			case ^ast.Ts_Type_Alias_Declaration:
+				if n != nil && n.name != nil && !syntax.symbol_id_is_none(n.name.symbol_id) {
+					if _loc_span_matches(lc.sf, n.name.span, lc.has_col, lc.target_off, lc.target_line) {
+						outer := _loc_top_valid_enclosing(lc.export_stack[:], n.span)
+						if !sp.is_valid(outer) {
+							outer = n.span
+						}
+						_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, n.name.name, "type", n.name.span, outer, false)
+					}
+				}
+				_, _ = append(&lc.export_stack, sp.SPAN_NONE)
+				_, _ = append(&lc.var_decl_stack, sp.SPAN_NONE)
+
+			case ^ast.Ts_Enum_Declaration:
+				if n != nil && n.name != nil && !syntax.symbol_id_is_none(n.name.symbol_id) {
+					if _loc_span_matches(lc.sf, n.name.span, lc.has_col, lc.target_off, lc.target_line) {
+						outer := _loc_top_valid_enclosing(lc.export_stack[:], n.span)
+						if !sp.is_valid(outer) {
+							outer = n.span
+						}
+						_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, n.name.name, "enum", n.name.span, outer, false)
+					}
+				}
+				_, _ = append(&lc.export_stack, sp.SPAN_NONE)
+				_, _ = append(&lc.var_decl_stack, sp.SPAN_NONE)
+
+			case ^ast.Ts_Module_Declaration:
+				if n != nil {
+					if bi, ok := n.name.(^ast.Binding_Ident); ok && bi != nil && !syntax.symbol_id_is_none(bi.symbol_id) {
+						if _loc_span_matches(lc.sf, bi.span, lc.has_col, lc.target_off, lc.target_line) {
+							outer := _loc_top_valid_enclosing(lc.export_stack[:], n.span)
+							if !sp.is_valid(outer) {
+								outer = n.span
+							}
+							_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, bi.name, "ns", bi.span, outer, false)
+						}
+					}
+				}
+				_, _ = append(&lc.export_stack, sp.SPAN_NONE)
+				_, _ = append(&lc.var_decl_stack, sp.SPAN_NONE)
+
+			case ^ast.Arrow_Function_Expr, ^ast.Static_Block:
+				_, _ = append(&lc.export_stack, sp.SPAN_NONE)
+				_, _ = append(&lc.var_decl_stack, sp.SPAN_NONE)
+
+			case ^ast.Method_Definition:
+				if n != nil {
+					k_name, k_span, is_priv, _, elem_span, ok := _class_member_key_info(n)
+					if ok {
+						eff_span := _loc_private_member_span(lc.sf, k_span) if is_priv else k_span
+						if _loc_span_matches(lc.sf, eff_span, lc.has_col, lc.target_off, lc.target_line) {
+							mkind := "method"
+							if n.kind == .Get {
+								mkind = "get"
+							} else if n.kind == .Set {
+								mkind = "set"
+							}
+							eff_name := k_name
+							if is_priv {
+								if prefixed, perr := arena.alloc_concat(lc.out_arena, "#", k_name); perr == nil {
+									eff_name = prefixed
+								}
+							}
+							_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, eff_name, mkind, eff_span, elem_span, true)
+						}
+					}
+				}
+				_, _ = append(&lc.export_stack, sp.SPAN_NONE)
+				_, _ = append(&lc.var_decl_stack, sp.SPAN_NONE)
+
+			case ^ast.Property_Definition:
+				if n != nil {
+					k_name, k_span, is_priv, _, elem_span, ok := _class_member_key_info(n)
+					if ok {
+						eff_span := _loc_private_member_span(lc.sf, k_span) if is_priv else k_span
+						if _loc_span_matches(lc.sf, eff_span, lc.has_col, lc.target_off, lc.target_line) {
+							eff_name := k_name
+							if is_priv {
+								if prefixed, perr := arena.alloc_concat(lc.out_arena, "#", k_name); perr == nil {
+									eff_name = prefixed
+								}
+							}
+							_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, eff_name, "prop", eff_span, elem_span, true)
+						}
+					}
+				}
+				_, _ = append(&lc.export_stack, sp.SPAN_NONE)
+				_, _ = append(&lc.var_decl_stack, sp.SPAN_NONE)
+
+			case ^ast.Accessor_Property:
+				if n != nil {
+					k_name, k_span, is_priv, _, elem_span, ok := _class_member_key_info(n)
+					if ok {
+						eff_span := _loc_private_member_span(lc.sf, k_span) if is_priv else k_span
+						if _loc_span_matches(lc.sf, eff_span, lc.has_col, lc.target_off, lc.target_line) {
+							eff_name := k_name
+							if is_priv {
+								if prefixed, perr := arena.alloc_concat(lc.out_arena, "#", k_name); perr == nil {
+									eff_name = prefixed
+								}
+							}
+							_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, eff_name, "prop", eff_span, elem_span, true)
+						}
+					}
+				}
+				_, _ = append(&lc.export_stack, sp.SPAN_NONE)
+				_, _ = append(&lc.var_decl_stack, sp.SPAN_NONE)
+
+			case ^ast.Ts_Enum_Member:
+				if n != nil {
+					if id, ok := n.name.(^ast.Ident_Name); ok && id != nil && len(id.name) > 0 {
+						if _loc_span_matches(lc.sf, id.span, lc.has_col, lc.target_off, lc.target_line) {
+							_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, id.name, "enummem", id.span, n.span, true)
+						}
+					}
+				}
+
+			case ^ast.Binding_Ident:
+				if n != nil && len(n.name) > 0 && !syntax.symbol_id_is_none(n.symbol_id) {
+					if _loc_span_matches(lc.sf, n.span, lc.has_col, lc.target_off, lc.target_line) {
+						outer := _loc_top_valid_enclosing(lc.var_decl_stack[:], n.span)
+						if !sp.is_valid(outer) {
+							outer = n.span
+						}
+						flags := semantic.scoping_symbol_flags(&lc.sem.scoping, n.symbol_id)
+						kind := _loc_kind_from_symbol_flags(flags)
+						_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, n.name, kind, n.span, outer, false)
+					}
+				}
+			}
+			return .Continue
+		},
+		leave_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) {
+			lc := (^_Loc_JS_Walk_Ctx)(ctx.user_data)
+			#partial switch _ in node {
+			case ^ast.Export_Declaration, ^ast.Export_Default_Declaration:
+				if len(lc.export_stack) > 0 {
+					_ = pop(&lc.export_stack)
+				}
+			case ^ast.Variable_Declaration:
+				if len(lc.var_decl_stack) > 0 {
+					_ = pop(&lc.var_decl_stack)
+				}
+			case ^ast.Function_Node,
+			     ^ast.Class_Node,
+			     ^ast.Ts_Interface_Declaration,
+			     ^ast.Ts_Type_Alias_Declaration,
+			     ^ast.Ts_Enum_Declaration,
+			     ^ast.Ts_Module_Declaration,
+			     ^ast.Arrow_Function_Expr,
+			     ^ast.Static_Block,
+			     ^ast.Method_Definition,
+			     ^ast.Property_Definition,
+			     ^ast.Accessor_Property:
+				if len(lc.export_stack) > 0 {
+					_ = pop(&lc.export_stack)
+				}
+				if len(lc.var_decl_stack) > 0 {
+					_ = pop(&lc.var_decl_stack)
+				}
+			}
+		},
+	}
+}
+
+@(private = "file")
+_loc_collect_css_sheet :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	sf: ^source.Source_File,
+	sheet: ^css_ast.Stylesheet,
+	has_col: bool,
+	target_off: u32,
+	target_line: u32,
+	hits: ^[dynamic]_Rename_Loc_Hit,
+) {
+	if sheet == nil {
+		return
+	}
+	sres := css_semantic.analyze(scratch, sheet, sf, nil, {})
+	if sres.sem != nil {
+		sem := sres.sem
+		for i in 0 ..< len(sem.custom_props) {
+			name := css_semantic.atom_str(sem, sem.custom_props.atom[i])
+			pspan := sp.Span{
+				start = sem.custom_props.span.start[i],
+				end   = sem.custom_props.span.end[i],
+			}
+			if _loc_span_matches(sf, pspan, has_col, target_off, target_line) {
+				_loc_emit_hit(out_arena, sf, hits, name, "cssvar", pspan, pspan, false)
+			}
+		}
+	}
+	_loc_walk_css_at_properties(out_arena, sf, sheet.items, has_col, target_off, target_line, hits, 0)
+}
+
+@(private = "file")
+_loc_walk_css_at_properties :: proc(
+	out_arena: ^arena.Arena,
+	sf: ^source.Source_File,
+	items: []css_ast.Block_Item,
+	has_col: bool,
+	target_off: u32,
+	target_line: u32,
+	hits: ^[dynamic]_Rename_Loc_Hit,
+	depth: int,
+) {
+	if depth > 64 {
+		return
+	}
+	for item in items {
+		#partial switch n in item {
+		case ^css_ast.Property_Rule:
+			if n != nil && len(n.name) > 0 && _loc_span_matches(sf, n.name_span, has_col, target_off, target_line) {
+				_loc_emit_hit(out_arena, sf, hits, n.name, "cssvar", n.name_span, n.span, false)
+			}
+		case ^css_ast.Layer_Block_Rule:
+			if n != nil {
+				_loc_walk_css_at_properties(out_arena, sf, n.items, has_col, target_off, target_line, hits, depth + 1)
+			}
+		case ^css_ast.Media_Rule:
+			if n != nil {
+				_loc_walk_css_at_properties(out_arena, sf, n.items, has_col, target_off, target_line, hits, depth + 1)
+			}
+		case ^css_ast.Supports_Rule:
+			if n != nil {
+				_loc_walk_css_at_properties(out_arena, sf, n.items, has_col, target_off, target_line, hits, depth + 1)
+			}
+		case ^css_ast.Container_Rule:
+			if n != nil {
+				_loc_walk_css_at_properties(out_arena, sf, n.items, has_col, target_off, target_line, hits, depth + 1)
+			}
+		case ^css_ast.Scope_Rule:
+			if n != nil {
+				_loc_walk_css_at_properties(out_arena, sf, n.items, has_col, target_off, target_line, hits, depth + 1)
+			}
+		}
+	}
 }

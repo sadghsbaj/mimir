@@ -36,6 +36,12 @@ _current_pid :: proc "contextless" () -> i64 {
 }
 
 @(private = "package", require_results)
+_dir_is_writable :: proc(path: string, alloc: mem.Allocator) -> bool {
+	_ = alloc
+	return os.is_directory(path)
+}
+
+@(private = "package", require_results)
 _stat_path :: proc(path: string, alloc: mem.Allocator) -> File_Stat {
 	fi, err := os.stat(path, alloc)
 	if err != nil {

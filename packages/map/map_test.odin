@@ -3793,6 +3793,63 @@ test_show_redteam_utf8_crlf_callers_barrels_outline_and_symlink_nosync :: proc(t
 	}
 }
 
+// =============================================================================
+// Test 32: `0555` Cache Dir with 0-Byte `-wal` (No `-shm`) & `readonly_immutable` Caveat
+// =============================================================================
+
+@(test)
+test_readonly_0555_zero_byte_wal_immutable_and_caveat :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-0555-wal-*")
+	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", context.allocator)
+	defer {
+		_ = os.change_mode(cache_dir, os.perm(0o755))
+		delete(cache_dir, context.allocator)
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/app.ts", "export function greet(name: string) {\n\treturn `hi ${name}`;\n}\n")
+
+	// 1. Initial writable sync populates `.mimir/cache/index.v1.sqlite`.
+	opts := Map_Options{project_root = root}
+	s1, e1 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, e1, Map_Error.None)
+	testing.expect(t, !s1.readonly_immutable)
+	testing.expect(t, !s1.caveats.readonly_immutable)
+
+	// 2. Remove `-shm` (if any), ensure a 0-byte `-wal` exists, and make ONLY cache_dir `0555`
+	//    (keeping `index.v1.sqlite` and `index.v1.lock` at `0644`).
+	wal_path, _ := _join_path_alloc(cache_dir, "index.v1.sqlite-wal", context.allocator)
+	defer delete(wal_path, context.allocator)
+	shm_path, _ := _join_path_alloc(cache_dir, "index.v1.sqlite-shm", context.allocator)
+	defer delete(shm_path, context.allocator)
+	_ = os.remove(shm_path)
+	testing.expect_value(t, os.write_entire_file(wal_path, ""), nil)
+	testing.expect_value(t, os.change_mode(cache_dir, os.perm(0o555)), nil)
+
+	// 3. Auto-sync (`no_sync = false`) falls back cleanly via `immutable=1` with `caveats.readonly_immutable == true`!
+	s2, e2 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, e2, Map_Error.None)
+	testing.expect(t, s2.readonly_immutable, "0555 cache dir fallback must set Sync_Result.readonly_immutable = true")
+	testing.expect(t, s2.caveats.readonly_immutable, "0555 cache dir fallback must set caveats.readonly_immutable = true")
+
+	// 4. `--no-sync` also opens cleanly via `immutable=1` with 0-byte `-wal` and no `-shm`!
+	s3, e3 := sync_workspace(Map_Options{project_root = root, no_sync = true}, context.allocator)
+	testing.expect_value(t, e3, Map_Error.None)
+	testing.expect(t, s3.readonly_immutable, "0-byte -wal with 0555 dir must open via immutable=1")
+	testing.expect(t, s3.caveats.readonly_immutable, "immutable=1 open must report caveats.readonly_immutable = true")
+
+	// 5. `run_show` works cleanly against the `0555` + 0-byte `-wal` cache!
+	b: strings.Builder
+	strings.builder_init(&b, context.allocator)
+	defer strings.builder_destroy(&b)
+	testing.expect_value(t, run_show(strings.to_writer(&b), opts, Show_Options{
+		target = "src/app.ts#greet",
+		format = .Compact,
+	}, context.allocator), Map_Error.None)
+	testing.expect(t, strings.contains(strings.to_string(b), "=== src/app.ts:1-3 [exported fn] greet ==="))
+}
+
 // Keep `io` referenced cleanly.
 @(private = "file")
 _unused_io_check :: proc(w: io.Writer) {

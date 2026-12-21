@@ -1071,3 +1071,44 @@ warnings_as_errors = false
 	}
 }
 
+@(test)
+test_move_import_meta_glob_ts_cast_warning :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	proj, terr := os.make_directory_temp("", "mimir-move-globcast-*", alloc)
+	testing.expect_value(t, terr, nil)
+	defer {
+		_ = os.remove_all(proj)
+		delete(proj, alloc)
+	}
+
+	_write_test_file(t, proj, {"src", "lib", "util.ts"}, "export const U = 1;\n")
+	_write_test_file(
+		t,
+		proj,
+		{"src", "loader.ts"},
+		"type GlobMeta = { glob: (pat: string) => Record<string, unknown> };\nexport const mods = (import.meta as GlobMeta).glob(\"./lib/*.ts\");\n",
+	)
+
+	cfg := _make_workspace_cfg(t, proj, _BASIC_MIMIR_TOML)
+	defer config.config_destroy(&cfg)
+	res, err := refactor_move(Move_Options{
+		project_root = proj,
+		cwd          = proj,
+		src          = "src/lib/util.ts",
+		dst          = "src/core/util.ts",
+		cfg          = &cfg,
+		dry_run      = true,
+		threads      = 1,
+	}, alloc)
+	defer move_result_destroy(&res)
+	testing.expect_value(t, err, Refactor_Error.None)
+
+	has_glob_warn := false
+	for w in res.warnings {
+		if w.code == "import_meta_glob" && w.path == "src/loader.ts" {
+			has_glob_warn = true
+		}
+	}
+	testing.expect(t, has_glob_warn, "expected import_meta_glob warning for `(import.meta as GlobMeta).glob(...)`")
+}
+

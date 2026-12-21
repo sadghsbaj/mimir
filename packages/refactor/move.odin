@@ -1206,7 +1206,7 @@ _walk_workspace_for_move :: proc(
 			raw_b, r_err, _ := _read_file_bounded(ent.abs_path, alloc)
 			if r_err == .None {
 				txt := string(raw_b)
-				if strings.contains(txt, "import.meta.glob") {
+				if strings.contains(txt, "import.meta") && (strings.contains(txt, ".glob") || strings.contains(txt, ".globEager")) {
 					gc, gc_err := strings.clone(ent.rel_path, alloc)
 					if gc_err != .None {
 						delete(raw_b, alloc)
@@ -3730,11 +3730,11 @@ _walk_prog_for_globs :: proc(scratch: ^arena.Arena, prog: ^ast.Program, gdata: ^
 			if !is_call || call == nil || len(call.arguments) == 0 {
 				return .Continue
 			}
-			mem_expr, is_mem := call.callee.(^ast.Static_Member_Expr)
+			mem_expr, is_mem := _unwrap_ts_cast_expr(call.callee).(^ast.Static_Member_Expr)
 			if !is_mem || mem_expr == nil {
 				return .Continue
 			}
-			if _, is_meta := mem_expr.object.(^ast.Import_Meta); !is_meta {
+			if _, is_meta := _unwrap_ts_cast_expr(mem_expr.object).(^ast.Import_Meta); !is_meta {
 				return .Continue
 			}
 			if mem_expr.property.name != "glob" && mem_expr.property.name != "globEager" {
@@ -3799,6 +3799,43 @@ _walk_prog_for_globs :: proc(scratch: ^arena.Arena, prog: ^ast.Program, gdata: ^
 		},
 	}
 	ast.walk_program(prog, &v, &wctx)
+}
+
+@(private = "file", require_results)
+_unwrap_ts_cast_expr :: proc "contextless" (expr: ast.Expr) -> ast.Expr {
+	cur := expr
+	for _ in 0 ..< 16 {
+		#partial switch e in cur {
+		case ^ast.Paren_Expr:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case ^ast.Ts_As_Expr:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case ^ast.Ts_Satisfies_Expr:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case ^ast.Ts_Type_Assertion:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case ^ast.Ts_Non_Null_Expr:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case:
+			return cur
+		}
+	}
+	return cur
 }
 
 @(private = "file", require_results)

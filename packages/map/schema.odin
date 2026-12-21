@@ -205,5 +205,5 @@ ensure_cache_dir_and_gitignore :: proc(cache_dir: string, alloc: mem.Allocator) 
 			}
 		}
 	}
-	return true
+	return _dir_is_writable(cache_dir, alloc)
 }

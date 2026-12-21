@@ -1066,3 +1066,220 @@ test_rename_catch_var_hoist_enum_static_ns_file_ambig_and_css_var_coll :: proc(t
 	defer delete(still_css, context.allocator)
 	testing.expect_value(t, still_css, orig_css)
 }
+
+// =============================================================================
+// 14. QA Regression Suite: Local `file:line:col` (`include_locals = false`),
+//     Cross-File CSS `@import` Var Rename, Zero Noisy Heuristics, `0555` Cache
+// =============================================================================
+
+@(test)
+test_rename_qa_local_file_line_col_css_import_heuristics_and_ro_cache :: proc(t: ^testing.T) {
+	// 14a. Default `include_locals = false`: `file:line:col` on local bindings NEVER hijacks enclosing function!
+	{
+		root := _make_temp_ws(t, "qalocal")
+		defer _cleanup_temp_ws(root)
+
+		_write_ws_file(
+			t,
+			root,
+			"src/fmt.ts",
+			"export function defaultFormat(meta: { owner?: string }) {\n\tconst { owner = \"anon\" } = meta;\n\treturn `${owner}`;\n}\n",
+		)
+		_write_ws_file(
+			t,
+			root,
+			"src/other.ts",
+			"export const readOwner = (item: { owner: string }) => item.owner;\n",
+		)
+		orig_calc := "export function calc() {\n\tconst target = 1;\n\tconst existing = 2;\n\ttry {\n\t\treturn target + existing;\n\t} catch (err) {\n\t\tconst localVal = 3;\n\t\treturn localVal;\n\t}\n}\n"
+		_write_ws_file(t, root, "src/calc.ts", orig_calc)
+
+		// 14a-1: Rename destructured local `owner` (line 2, col 10 -> `\tconst { owner = ...`) -> `assignee`:
+		// MUST expand shorthand, leave `defaultFormat` 100% untouched, AND emit 0 noisy `skipped_heuristic`!
+		r1, e1 := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/fmt.ts:2:10",
+			new_name     = "assignee",
+		}, context.allocator)
+		defer rename_result_destroy(&r1)
+		testing.expect_value(t, e1, Rename_Error.None)
+		testing.expect_value(t, r1.old_name, "owner")
+		testing.expect_value(t, len(r1.skipped_heuristic), 0)
+
+		got_fmt := _read_ws_file(t, root, "src/fmt.ts")
+		defer delete(got_fmt, context.allocator)
+		testing.expect_value(
+			t,
+			got_fmt,
+			"export function defaultFormat(meta: { owner?: string }) {\n\tconst { owner: assignee = \"anon\" } = meta;\n\treturn `${assignee}`;\n}\n",
+		)
+
+		// 14a-2: Colliding local `const target = 1;` -> `existing` refuses with `.Scope_Collision` (NEVER renames `calc`!).
+		r2, e2 := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/calc.ts:2:8",
+			new_name     = "existing",
+		}, context.allocator)
+		defer rename_result_destroy(&r2)
+		testing.expect_value(t, e2, Rename_Error.Scope_Collision)
+
+		// 14a-3: Local `const localVal = 3;` inside `catch (err)` -> `err` refuses with `.Scope_Collision` (NEVER renames `calc`!).
+		r3, e3 := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/calc.ts:7:9",
+			new_name     = "err",
+		}, context.allocator)
+		defer rename_result_destroy(&r3)
+		testing.expect_value(t, e3, Rename_Error.Scope_Collision)
+
+		// 14a-4: Whitespace / `return` statement inside `function calc()` returns `.Not_Found` (NEVER renames `calc`!).
+		r4a, e4a := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/calc.ts:5:3", // `return` keyword
+			new_name     = "renamed",
+		}, context.allocator)
+		defer rename_result_destroy(&r4a)
+		testing.expect_value(t, e4a, Rename_Error.Not_Found)
+
+		r4b, e4b := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/calc.ts:5:1", // leading tab whitespace
+			new_name     = "renamed",
+		}, context.allocator)
+		defer rename_result_destroy(&r4b)
+		testing.expect_value(t, e4b, Rename_Error.Not_Found)
+
+		still_calc := _read_ws_file(t, root, "src/calc.ts")
+		defer delete(still_calc, context.allocator)
+		testing.expect_value(t, still_calc, orig_calc)
+	}
+
+	// 14b. Cross-file CSS `--brand` -> `--accent` across explicit `@import` edges (`.css` + `.svelte` `<style>`)
+	// while skipping local redeclarer + reporting non-`@import`-ing stylesheet in `skipped_heuristic`!
+	{
+		root := _make_temp_ws(t, "qacssimp")
+		defer _cleanup_temp_ws(root)
+
+		_write_ws_file(t, root, "src/theme/tokens.css", ":root {\n\t--brand: #0055ff;\n}\n.tok { color: var(--brand); }\n")
+		_write_ws_file(t, root, "src/styles/app.css", "@import \"../theme/tokens.css\";\n.btn { background: var(--brand); }\n")
+		_write_ws_file(t, root, "src/components/Badge.svelte", "<span class=\"badge\">Hi</span>\n<style>\n@import \"../theme/tokens.css\";\n.badge { border-color: var(--brand); }\n</style>\n")
+		orig_override := "@import \"../theme/tokens.css\";\n.ov { --brand: #00ff00; color: var(--brand); }\n"
+		_write_ws_file(t, root, "src/styles/override.css", orig_override)
+		orig_other := ".other { color: var(--brand); }\n"
+		_write_ws_file(t, root, "src/styles/other.css", orig_other)
+
+		res, err := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/theme/tokens.css#--brand",
+			new_name     = "--accent",
+		}, context.allocator)
+		defer rename_result_destroy(&res)
+		testing.expect_value(t, err, Rename_Error.None)
+
+		got_tok := _read_ws_file(t, root, "src/theme/tokens.css")
+		defer delete(got_tok, context.allocator)
+		testing.expect_value(t, got_tok, ":root {\n\t--accent: #0055ff;\n}\n.tok { color: var(--accent); }\n")
+
+		got_app := _read_ws_file(t, root, "src/styles/app.css")
+		defer delete(got_app, context.allocator)
+		testing.expect_value(t, got_app, "@import \"../theme/tokens.css\";\n.btn { background: var(--accent); }\n")
+
+		got_badge := _read_ws_file(t, root, "src/components/Badge.svelte")
+		defer delete(got_badge, context.allocator)
+		testing.expect_value(t, got_badge, "<span class=\"badge\">Hi</span>\n<style>\n@import \"../theme/tokens.css\";\n.badge { border-color: var(--accent); }\n</style>\n")
+
+		got_override := _read_ws_file(t, root, "src/styles/override.css")
+		defer delete(got_override, context.allocator)
+		testing.expect_value(t, got_override, orig_override)
+
+		got_other := _read_ws_file(t, root, "src/styles/other.css")
+		defer delete(got_other, context.allocator)
+		testing.expect_value(t, got_other, orig_other)
+
+		// `app.css` and `Badge.svelte` were exact-rewritten so they MUST NOT appear in `skipped_heuristic`;
+		// `other.css` (unrelated, no `@import`) MUST appear in `skipped_heuristic`!
+		has_other := false
+		for h in res.skipped_heuristic {
+			testing.expect(t, h.rel_path != "src/styles/app.css", "rewritten app.css must be removed from skipped_heuristic")
+			testing.expect(t, h.rel_path != "src/components/Badge.svelte", "rewritten Badge.svelte must be removed from skipped_heuristic")
+			if h.rel_path == "src/styles/other.css" {
+				has_other = true
+			}
+		}
+		testing.expect(t, has_other, "unrelated non-importing other.css must remain in skipped_heuristic")
+
+		// Collision check across `@import`: importing stylesheet referencing `var(--primary)` blocks rename `--accent` -> `--primary`!
+		_write_ws_file(t, root, "src/styles/conflict.css", "@import \"../theme/tokens.css\";\n.c { color: var(--accent); background: var(--primary); }\n")
+		rc, ec := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/theme/tokens.css#--accent",
+			new_name     = "--primary",
+		}, context.allocator)
+		defer rename_result_destroy(&rc)
+		testing.expect_value(t, ec, Rename_Error.Scope_Collision)
+	}
+
+	// 14c. Non-exported local `const title` in Astro frontmatter emits ZERO noisy `skipped_heuristic` for unrelated `item.title`!
+	{
+		root := _make_temp_ws(t, "qanoisy")
+		defer _cleanup_temp_ws(root)
+
+		_write_ws_file(t, root, "src/Page.astro", "---\nconst title = \"Hello\";\n---\n<h1>{title}</h1>\n")
+		_write_ws_file(t, root, "src/items.ts", "export const getTitle = (item: { title: string }) => item.title;\n")
+
+		res, err := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/Page.astro:2:7",
+			new_name     = "heading",
+		}, context.allocator)
+		defer rename_result_destroy(&res)
+		testing.expect_value(t, err, Rename_Error.None)
+		testing.expect_value(t, len(res.skipped_heuristic), 0)
+
+		got_page := _read_ws_file(t, root, "src/Page.astro")
+		defer delete(got_page, context.allocator)
+		testing.expect_value(t, got_page, "---\nconst heading = \"Hello\";\n---\n<h1>{heading}</h1>\n")
+	}
+
+	// 14d. `chmod 0555 .mimir/cache` ONLY (keeping pre-existing `0644` DB/lock files inside it) refuses rename cleanly!
+	{
+		root := _make_temp_ws(t, "qa0555")
+		cache_dir, jerr := os.join_path({root, ".mimir/cache"}, context.allocator)
+		testing.expect_value(t, jerr, nil)
+		defer {
+			_ = os.change_mode(cache_dir, os.perm_number(0o755))
+			delete(cache_dir, context.allocator)
+			_cleanup_temp_ws(root)
+		}
+
+		orig := "export function ping() { return 1; }\n"
+		_write_ws_file(t, root, "src/a.ts", orig)
+
+		// Populate `.mimir/cache` with standard 0644 DB/lock files via dry-run.
+		dres, derr := run_rename(Rename_Options{
+			project_root = root,
+			cache_dir    = ".mimir/cache",
+			target       = "src/a.ts#ping",
+			new_name     = "pong",
+			dry_run      = true,
+		}, context.allocator)
+		rename_result_destroy(&dres)
+		testing.expect_value(t, derr, Rename_Error.None)
+
+		// Lock ONLY the directory to 0555 (DB and lock files remain 0644!).
+		testing.expect_value(t, os.change_mode(cache_dir, os.perm_number(0o555)), nil)
+
+		rres, rerr := run_rename(Rename_Options{
+			project_root = root,
+			cache_dir    = ".mimir/cache",
+			target       = "src/a.ts#ping",
+			new_name     = "pong",
+		}, context.allocator)
+		defer rename_result_destroy(&rres)
+		testing.expect_value(t, rerr, Rename_Error.Index_Error)
+
+		still := _read_ws_file(t, root, "src/a.ts")
+		defer delete(still, context.allocator)
+		testing.expect_value(t, still, orig)
+	}
+}

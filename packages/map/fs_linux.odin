@@ -76,6 +76,26 @@ _current_pid :: proc "contextless" () -> i64 {
 }
 
 @(private = "package", require_results)
+_dir_is_writable :: proc(path: string, alloc: mem.Allocator) -> bool {
+	stack_buf: [4096]u8 = ---
+	cpath, heap_buf, ok := _to_cstr(path, stack_buf[:], alloc)
+	if !ok {
+		return false
+	}
+	defer if len(heap_buf) > 0 {
+		delete(heap_buf, alloc)
+	}
+
+	for {
+		err := linux.faccessat(linux.AT_FDCWD, cpath, linux.W_OK)
+		if err == .EINTR {
+			continue
+		}
+		return err == .NONE
+	}
+}
+
+@(private = "package", require_results)
 _stat_path :: proc(path: string, alloc: mem.Allocator) -> File_Stat {
 	stack_buf: [4096]u8 = ---
 	cpath, heap_buf, ok := _to_cstr(path, stack_buf[:], alloc)

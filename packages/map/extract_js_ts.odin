@@ -3078,9 +3078,9 @@ _check_special_call_edges :: proc(ctx: ^_JS_Prog_Ctx, call: ^ast.Call_Expr) {
 		return
 	}
 
-	// `import.meta.glob("..." | ["...", "!..."])`
-	if mem, is_mem := call.callee.(^ast.Static_Member_Expr); is_mem && mem != nil {
-		if _, is_meta := mem.object.(^ast.Import_Meta); is_meta && (mem.property.name == "glob" || mem.property.name == "globEager") {
+	// `import.meta.glob("..." | ["...", "!..."])` (including TS casts like `(import.meta as GlobMeta).glob(...)`)
+	if mem, is_mem := _unwrap_meta_casts(call.callee).(^ast.Static_Member_Expr); is_mem && mem != nil {
+		if _, is_meta := _unwrap_meta_casts(mem.object).(^ast.Import_Meta); is_meta && (mem.property.name == "glob" || mem.property.name == "globEager") {
 			if arg0, ok := ast.argument_as_expr(call.arguments[0]); ok {
 				scratch_alloc := arena.allocator(ctx.st.scratch)
 				pos := make([dynamic]string, 0, 4, scratch_alloc)
@@ -3118,6 +3118,43 @@ _check_special_call_edges :: proc(ctx: ^_JS_Prog_Ctx, call: ^ast.Call_Expr) {
 			}
 		}
 	}
+}
+
+@(private = "file", require_results)
+_unwrap_meta_casts :: proc "contextless" (expr: ast.Expr) -> ast.Expr {
+	cur := expr
+	for _ in 0 ..< 16 {
+		#partial switch e in cur {
+		case ^ast.Paren_Expr:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case ^ast.Ts_As_Expr:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case ^ast.Ts_Satisfies_Expr:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case ^ast.Ts_Type_Assertion:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case ^ast.Ts_Non_Null_Expr:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case:
+			return cur
+		}
+	}
+	return cur
 }
 
 // =============================================================================

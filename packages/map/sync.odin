@@ -288,7 +288,7 @@ status_workspace :: proc(opts: Map_Options, alloc: mem.Allocator) -> (Status_Res
 
 	// Open and validate DB schema BEFORE walking the workspace so invalid/corrupt DBs
 	// return immediately without scanning all workspace files.
-	db, rc, _ := _open_readonly_with_fallback(eo.db_path, false, alloc)
+	db, rc, imm := _open_readonly_with_fallback(eo.db_path, false, alloc)
 	if rc != .OK {
 		res.schema_ok = false
 		res.stale = true
@@ -331,7 +331,7 @@ status_workspace :: proc(opts: Map_Options, alloc: mem.Allocator) -> (Status_Res
 	res.indexed_symbols = _query_count(&db, "SELECT COUNT(*) FROM symbols WHERE kind != 'module';")
 	res.indexed_edges = _query_count(&db, "SELECT COUNT(*) FROM edges;")
 	res.indexed_refs = _query_count(&db, "SELECT COUNT(*) FROM refs;")
-	res.caveats = _read_caveats(&db, false)
+	res.caveats = _read_caveats(&db, imm)
 
 	// Diff walked files against DB stat records in RAM.
 	work_arena: arena.Arena
@@ -518,7 +518,7 @@ _open_synced_session :: proc(
 		if force_rebuild {
 			return {}, .Lock_Error
 		}
-		db, rc, imm := _open_readonly_with_fallback(eo.db_path, false, alloc)
+		db, rc, _ := _open_readonly_with_fallback(eo.db_path, false, alloc)
 		if rc != .OK {
 			return {}, .DB_Error
 		}
@@ -527,8 +527,8 @@ _open_synced_session :: proc(
 			total_files        = _query_count(&sess.db, "SELECT COUNT(*) FROM files;"),
 			unchanged_files    = _query_count(&sess.db, "SELECT COUNT(*) FROM files;"),
 			fast_path          = true,
-			readonly_immutable = imm,
-			caveats            = _read_caveats(&sess.db, imm),
+			readonly_immutable = true,
+			caveats            = _read_caveats(&sess.db, true),
 			elapsed_ms         = i64(time.duration_milliseconds(time.tick_since(t0))),
 		}
 		sess.sync_res.generation, _ = _read_meta_i64(&sess.db, "generation")
@@ -541,15 +541,15 @@ _open_synced_session :: proc(
 	if !lk_ok {
 		// Read-only fallback if cache dir exists with DB but lock cannot be opened RW.
 		if !force_rebuild {
-			db, rc, imm := _open_readonly_with_fallback(eo.db_path, false, alloc)
+			db, rc, _ := _open_readonly_with_fallback(eo.db_path, false, alloc)
 			if rc == .OK {
 				sess.db = db
 				sess.sync_res = Sync_Result{
 					total_files        = _query_count(&sess.db, "SELECT COUNT(*) FROM files;"),
 					unchanged_files    = _query_count(&sess.db, "SELECT COUNT(*) FROM files;"),
 					fast_path          = true,
-					readonly_immutable = imm,
-					caveats            = _read_caveats(&sess.db, imm),
+					readonly_immutable = true,
+					caveats            = _read_caveats(&sess.db, true),
 					elapsed_ms         = i64(time.duration_milliseconds(time.tick_since(t0))),
 				}
 				sess.sync_res.generation, _ = _read_meta_i64(&sess.db, "generation")
@@ -813,9 +813,11 @@ _open_readonly_with_fallback :: proc(
 		break
 	}
 
-	// Case 2: Read-only directory / cannot create `-shm` (`READONLY_CANTINIT` / `READONLY_DIRECTORY`)
+	// Case 2: Read-only directory / cannot create `-shm` (`READONLY_CANTINIT` / `READONLY_DIRECTORY` / `CANTOPEN` / `IOERR_SHMOPEN`)
 	// -> Fallback to `file:<encoded>?immutable=1` ONLY when `-wal` is absent or 0-byte!
-	if rc == .READONLY_CANTINIT || rc == .READONLY_DIRECTORY || rc == .READONLY_RECOVERY || sqlite.primary_result_code(rc) == .READONLY {
+	prim := sqlite.primary_result_code(rc)
+	if rc == .READONLY_CANTINIT || rc == .READONLY_DIRECTORY || rc == .READONLY_RECOVERY ||
+	   prim == .READONLY || prim == .CANTOPEN || prim == .IOERR || prim == .PERM {
 		wal_path, wok := _concat2(db_path, "-wal", alloc)
 		if wok {
 			defer delete(wal_path, alloc)
@@ -827,7 +829,15 @@ _open_readonly_with_fallback :: proc(
 					imm_flags := sqlite.Open_Flags{.Read_Only, .Uri, .No_Follow, .Ex_Res_Code}
 					imm_db, imm_rc := sqlite.open(uri, imm_flags, alloc)
 					if imm_rc == .OK {
-						return imm_db, .OK, true
+						chk_stmt, _, chk_prc := sqlite.prepare(&imm_db, "PRAGMA user_version;")
+						if chk_prc == .OK {
+							chk_src := sqlite.step(&chk_stmt)
+							_ = sqlite.finalize(&chk_stmt)
+							if chk_src == .ROW || chk_src == .DONE {
+								return imm_db, .OK, true
+							}
+						}
+						_ = sqlite.close(&imm_db)
 					}
 				}
 			}
