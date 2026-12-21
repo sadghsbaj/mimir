@@ -1,0 +1,130 @@
+#+vet explicit-allocators
+package mimir_map
+
+import "core:fmt"
+import "core:io"
+import "core:math"
+import "core:strings"
+
+// Writes a strict RFC 8259 JSON-escaped quoted string directly to `w`.
+// Escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, and all control bytes `< 0x20` as `\u00XX`.
+@(private = "package")
+_write_json_string :: proc(w: io.Writer, s: string) -> io.Error {
+	hex := "0123456789abcdef"
+	io.write_byte(w, '"') or_return
+	seg_start := 0
+	for i := 0; i < len(s); i += 1 {
+		b := s[i]
+		esc := ""
+		switch b {
+		case '"':
+			esc = `\"`
+		case '\\':
+			esc = `\\`
+		case '\b':
+			esc = `\b`
+		case '\f':
+			esc = `\f`
+		case '\n':
+			esc = `\n`
+		case '\r':
+			esc = `\r`
+		case '\t':
+			esc = `\t`
+		case:
+			if b < 0x20 {
+				if i > seg_start {
+					_, _ = io.write_string(w, s[seg_start:i])
+				}
+				buf := [6]u8{'\\', 'u', '0', '0', hex[(b >> 4) & 0xf], hex[b & 0xf]}
+				_, _ = io.write(w, buf[:])
+				seg_start = i + 1
+				continue
+			}
+			continue
+		}
+		if i > seg_start {
+			_, _ = io.write_string(w, s[seg_start:i])
+		}
+		_, _ = io.write_string(w, esc)
+		seg_start = i + 1
+	}
+	if seg_start < len(s) {
+		_, _ = io.write_string(w, s[seg_start:])
+	}
+	return io.write_byte(w, '"')
+}
+
+@(private = "package")
+_write_json_f64 :: proc(w: io.Writer, v: f64) -> io.Error {
+	if math.is_nan(v) || math.is_inf(v) {
+		_, err := io.write_string(w, "null")
+		return err
+	}
+	_ = fmt.wprintf(w, "%g", v)
+	return .None
+}
+
+@(private = "package")
+_write_caveats_compact :: proc(w: io.Writer, c: Caveats) {
+	if c.parse_errors == 0 && c.unresolved_edges == 0 && c.dynamic_imports == 0 &&
+	   c.ambiguous_reexports == 0 && c.skipped_large == 0 && c.skipped_binary == 0 &&
+	   !c.readonly_immutable {
+		return
+	}
+	_, _ = io.write_string(w, "caveats:")
+	if c.parse_errors > 0 {
+		_ = fmt.wprintf(w, " parse_errors=%d", c.parse_errors)
+	}
+	if c.unresolved_edges > 0 {
+		_ = fmt.wprintf(w, " unresolved_edges=%d", c.unresolved_edges)
+	}
+	if c.dynamic_imports > 0 {
+		_ = fmt.wprintf(w, " dynamic_imports=%d", c.dynamic_imports)
+	}
+	if c.ambiguous_reexports > 0 {
+		_ = fmt.wprintf(w, " ambiguous_reexports=%d", c.ambiguous_reexports)
+	}
+	if c.skipped_large > 0 {
+		_ = fmt.wprintf(w, " skipped_large=%d", c.skipped_large)
+	}
+	if c.skipped_binary > 0 {
+		_ = fmt.wprintf(w, " skipped_binary=%d", c.skipped_binary)
+	}
+	if c.readonly_immutable {
+		_, _ = io.write_string(w, " readonly_immutable=true")
+	}
+	_ = io.write_byte(w, '\n')
+}
+
+@(private = "package")
+_write_caveats_jsonl :: proc(w: io.Writer, c: Caveats) {
+	_ = fmt.wprintf(
+		w,
+		`{{"type":"caveats","parse_errors":%d,"unresolved_edges":%d,"dynamic_imports":%d,"ambiguous_reexports":%d,"skipped_large":%d,"skipped_binary":%d,"readonly_immutable":%s}}` + "\n",
+		c.parse_errors,
+		c.unresolved_edges,
+		c.dynamic_imports,
+		c.ambiguous_reexports,
+		c.skipped_large,
+		c.skipped_binary,
+		"true" if c.readonly_immutable else "false",
+	)
+}
+
+@(private = "package")
+_write_tsv_cell :: proc(w: io.Writer, s: string) {
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		if ch == '\t' || ch == '\n' || ch == '\r' {
+			_ = io.write_byte(w, ' ')
+		} else {
+			_ = io.write_byte(w, ch)
+		}
+	}
+}
+
+@(private = "package")
+_trim_single_line :: proc(s: string) -> string {
+	return strings.trim_space(s)
+}
