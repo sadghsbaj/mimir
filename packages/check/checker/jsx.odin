@@ -293,7 +293,7 @@ _check_jsx_preconditions :: proc(
 	}
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _get_file_meta :: proc "contextless" (c: ^Checker, file_id: binder.File_Id) -> ^program.Program_File_Meta {
 	if c == nil || c.prog == nil || file_id == binder.FILE_ID_NONE {
 		return nil
@@ -310,7 +310,7 @@ _get_file_meta :: proc "contextless" (c: ^Checker, file_id: binder.File_Id) -> ^
 //    (when `react-jsx` / `react-jsxdev` / `jsxImportSource` / `@jsxImportSource` is active).
 // 2. Active factory root namespace (`@jsx` pragma -> `jsxFactory` -> `"React"`), looking up `.JSX`.
 // 3. Global `JSX` namespace (`pb.globals["JSX"]`).
-@(private = "file", require_results)
+@(private = "package", require_results)
 _resolve_jsx_namespace :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
@@ -415,7 +415,7 @@ _get_jsx_symbol :: proc(
 	return _lookup_export_symbol(c, ns_sym, name_atom, binder.SYMBOL_TYPE_MASK | {.Alias})
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _get_jsx_type :: proc(
 	c: ^Checker,
 	ns_sym: binder.Symbol_Id,

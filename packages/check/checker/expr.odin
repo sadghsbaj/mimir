@@ -998,7 +998,7 @@ _check_computed_member :: proc(
 	return res_t
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _unwrap_nullish_for_access :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
@@ -1227,6 +1227,13 @@ _check_call_expr :: proc(
 	// Special case: `super(...)` call inside a derived class constructor.
 	if _, is_super := e.callee.(^ast.Super_Expr); is_super {
 		return _check_super_call(c, file_id, e)
+	}
+
+	// Special case: Astro lowered component invocation `__mimir_astro_comp(Comp, { ... }, hasChildren?)`.
+	if ident, is_ident := e.callee.(^ast.Ident_Ref); is_ident && ident != nil &&
+		ident.name == "__mimir_astro_comp" && (len(e.arguments) == 2 || len(e.arguments) == 3) &&
+		_is_ambient_astro_comp_call(c, file_id, ident) {
+		return _check_astro_component_call(c, file_id, e)
 	}
 
 	callee_t := check_expr(c, file_id, e.callee)

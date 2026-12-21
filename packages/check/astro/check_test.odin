@@ -627,35 +627,17 @@ import Counter from "./Counter.svelte";
 
 const item: Product = { id: 1, name: "Widget" };
 const label: string = item.name;
-void Counter;
 ---
 <main>
 	<h1>{label}</h1>
 	<Counter product={item} initial={1} client:load />
 </main>
 `
-	// Note: Svelte components export `(internals: unknown, props: Props) => Exports` (2 args),
-	// whereas Astro's `<Counter ... />` calls `Counter({ ... })` (1 arg) — in this multi-host test,
-	// we check a clean Astro page + a clean Svelte component + a shared TS module in the SAME Program
-	// using `svelte_check.check_svelte_memory` + `astro_preprocess_hook` + merged ambient preludes!
-	astro_page_clean := `---
-import type { Product } from "./shared";
-
-interface Props {
-	product: Product;
-}
-const { product } = Astro.props;
----
-<section>
-	<h1>{product.name} (#{product.id})</h1>
-</section>
-`
-	_ = page_astro
 
 	files := [?]program.Memory_File{
 		{path = "/mix/shared.ts", content = shared_ts},
 		{path = "/mix/Counter.svelte", content = counter_svelte},
-		{path = "/mix/ProductPage.astro", content = astro_page_clean},
+		{path = "/mix/ProductPage.astro", content = page_astro},
 	}
 	roots := [3]string{
 		"/mix/shared.ts",
@@ -881,4 +863,1056 @@ const {{ item }} = Astro.props;
 
 	// Avoid unused import warning for `checker` if not referenced directly.
 	_ = checker.DEFAULT_CHECK_POOL_OPTIONS
+}
+
+// =============================================================================
+// 12. Multi-Host Svelte 5 Islands in `.astro` (Valid, Invalid, Missing, Excess, Zero-Prop, Generic, External, Mixed TSX)
+// =============================================================================
+
+@(private = "file")
+_check_astro_with_svelte_memory :: proc(
+	files: []program.Memory_File,
+	root_paths: []string,
+	jsx_mode := false,
+) -> Astro_Check_Result {
+	svelte_ctx := svelte_check.Svelte_Preprocess_Context{
+		check_svelte_runes = true,
+		check_unused_css   = true,
+		scratch_alloc      = context.allocator,
+	}
+	hooks := [1]program.Preprocess_Hook{svelte_check.svelte_preprocess_hook(&svelte_ctx)}
+	exts := [2]string{".astro", ".svelte"}
+	amb := [1]program.Memory_File{
+		{path = svelte_check.SVELTE5_PRELUDE_PATH, content = svelte_check.SVELTE5_PRELUDE_DTS},
+	}
+
+	opts := default_astro_check_options()
+	opts.load.extra_source_extensions = exts[:]
+	opts.load.extra_ambient_sources = amb[:]
+	opts.load.preprocessors = hooks[:]
+	if jsx_mode {
+		opts.load.options.jsx = .Preserve
+		opts.load.options.present += {.Jsx}
+	}
+
+	return check_astro_memory(files, root_paths, opts, context.allocator)
+}
+
+@(test)
+test_e2e_svelte5_islands_in_astro_props_validation :: proc(t: ^testing.T) {
+	counter_svelte := `<script lang="ts">
+	interface Props {
+		initialCount: number;
+		label?: string;
+	}
+	let { initialCount, label = "Count" }: Props = $props();
+	let count = $state(initialCount);
+</script>
+<button onclick={() => { count += 1; }}>{label}: {count}</button>
+`
+	badge_svelte := `<script lang="ts">
+	const tag = $state("Live");
+</script>
+<span>{tag}</span>
+`
+	slot_panel_svelte := `<script lang="ts">
+	import type { Snippet } from "svelte";
+	interface Props {
+		title: string;
+		children: Snippet;
+		subtitle?: Snippet;
+	}
+	let { title, children, subtitle }: Props = $props();
+</script>
+<section>
+	<h2>{title}</h2>
+	{@render children()}
+	{#if subtitle}{@render subtitle()}{/if}
+</section>
+`
+	generic_list_svelte := `<script lang="ts" generics="T extends { id: number }">
+	interface Props {
+		items: T[];
+		format: (item: T) => string;
+	}
+	let { items, format }: Props = $props();
+</script>
+<ul>
+	{#each items as it (it.id)}
+		<li>{format(it)}</li>
+	{/each}
+</ul>
+`
+
+	// 1. Valid Svelte 5 islands: typed props, optional defaults, zero-prop, snippets/children,
+	//    generic Svelte 5 component, directives (`client:*`, `transition:*`, `slot`), AND expr-mode island.
+	valid_astro := `---
+import CounterIsland from "./CounterIsland.svelte";
+import Badge from "./Badge.svelte";
+import SlotPanel from "./SlotPanel.svelte";
+import GenericList from "./GenericList.svelte";
+
+interface User { id: number; name: string; }
+const users: User[] = [{ id: 1, name: "Ada" }];
+const show = true;
+---
+<main>
+	<CounterIsland client:load initialCount={3} label="Clicks" transition:name="counter" slot="primary" />
+	<CounterIsland client:idle initialCount={0} />
+	<Badge client:visible />
+	<SlotPanel client:media="(max-width: 768px)" title="Box">
+		<p>Projected slot content</p>
+	</SlotPanel>
+	<GenericList client:load items={users} format={(u) => u.name.toUpperCase()} />
+	{show && <CounterIsland client:load initialCount={5} label="Conditional" />}
+</main>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/isl/CounterIsland.svelte", content = counter_svelte},
+			{path = "/isl/Badge.svelte", content = badge_svelte},
+			{path = "/isl/SlotPanel.svelte", content = slot_panel_svelte},
+			{path = "/isl/GenericList.svelte", content = generic_list_svelte},
+			{path = "/isl/islands.astro", content = valid_astro},
+		}
+		roots := [1]string{"/isl/islands.astro"}
+		res := _check_astro_with_svelte_memory(files[:], roots[:])
+		defer astro_check_result_destroy(&res)
+
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in valid Svelte 5 island test: code=%v tag=%s span=%v..%v expected=%q found=%q hint=%q", d.code, d.tag, d.span.start, d.span.end, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "valid Svelte 5 islands in .astro must produce 0 diagnostics")
+		testing.expect_value(t, len(res.diags.items), 0)
+	}
+
+	// 2. Invalid prop type (`initialCount="three"`): must emit T3132 mapped to `initialCount`, NEVER T3133!
+	invalid_prop_astro := `---
+import CounterIsland from "./CounterIsland.svelte";
+const show = true;
+---
+<CounterIsland client:load initialCount="three" label="Clicks" />
+{show && <CounterIsland client:load initialCount="bad_expr" />}
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/isl/CounterIsland.svelte", content = counter_svelte},
+			{path = "/isl/bad_prop.astro", content = invalid_prop_astro},
+		}
+		roots := [1]string{"/isl/bad_prop.astro"}
+		res := _check_astro_with_svelte_memory(files[:], roots[:])
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors, "invalid Svelte island prop type must fail")
+		testing.expect(t, !_has_diag_code(&res.diags, diag.DIAG_T_ARG_COUNT_MISMATCH), "must NEVER emit T3133 arg_count_mismatch on Svelte 5 island")
+		testing.expect(t, _has_diag_code(&res.diags, diag.DIAG_T_ARG_NOT_ASSIGNABLE), "must emit T3132 arg_not_assignable on invalid prop type")
+
+		count_on_initial := 0
+		for d in res.diags.items {
+			if d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE {
+				_, orig, ok := astro_original_source(res.prog, d.source_id)
+				if ok && _diag_slice(orig, d.span) == "initialCount" {
+					count_on_initial += 1
+				}
+			}
+		}
+		testing.expect_value(t, count_on_initial, 2)
+	}
+
+	// 3. Missing required prop (`initialCount` missing, plus self-closing `<SlotPanel title="Hi" />` missing `children`):
+	//    must emit T3132 with missing property hint, NEVER T3133!
+	missing_prop_astro := `---
+import CounterIsland from "./CounterIsland.svelte";
+import SlotPanel from "./SlotPanel.svelte";
+---
+<CounterIsland client:load label="Clicks" />
+<SlotPanel client:load title="No Children" />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/isl/CounterIsland.svelte", content = counter_svelte},
+			{path = "/isl/SlotPanel.svelte", content = slot_panel_svelte},
+			{path = "/isl/missing_prop.astro", content = missing_prop_astro},
+		}
+		roots := [1]string{"/isl/missing_prop.astro"}
+		res := _check_astro_with_svelte_memory(files[:], roots[:])
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors, "missing required Svelte island prop must fail")
+		testing.expect(t, !_has_diag_code(&res.diags, diag.DIAG_T_ARG_COUNT_MISMATCH), "must NEVER emit T3133 on missing prop")
+
+		saw_missing_initial := false
+		saw_missing_children := false
+		for d in res.diags.items {
+			if d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE {
+				_, orig, ok := astro_original_source(res.prog, d.source_id)
+				snip := _diag_slice(orig, d.span) if ok else ""
+				if snip == "CounterIsland" && strings.contains(d.hint, "initialCount") {
+					saw_missing_initial = true
+				}
+				if snip == "SlotPanel" && strings.contains(d.hint, "children") {
+					saw_missing_children = true
+				}
+			}
+		}
+		if !saw_missing_initial || !saw_missing_children {
+			for d in res.diags.items {
+				_, orig, ok := astro_original_source(res.prog, d.source_id)
+				snip := _diag_slice(orig, d.span) if ok else ""
+				testing.expect(t, false, fmt.tprintf("missing_prop diag: code=%v tag=%s snip=%q expected=%q found=%q hint=%q", d.code, d.tag, snip, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, saw_missing_initial, "missing initialCount must report on CounterIsland with missing-property hint")
+		testing.expect(t, saw_missing_children, "self-closing SlotPanel without children must report missing children")
+	}
+
+	// 4. Excess / unknown prop on Svelte 5 island AND zero-prop Svelte 5 island + generic constraint violation.
+	excess_and_generic_astro := `---
+import CounterIsland from "./CounterIsland.svelte";
+import Badge from "./Badge.svelte";
+import GenericList from "./GenericList.svelte";
+const badItems = [{ id: "wrong" }];
+---
+<CounterIsland client:load initialCount={3} unknownProp={1} />
+<Badge client:visible extraProp={true} />
+<GenericList client:load items={badItems} format={(u) => String(u.id)} />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/isl/CounterIsland.svelte", content = counter_svelte},
+			{path = "/isl/Badge.svelte", content = badge_svelte},
+			{path = "/isl/GenericList.svelte", content = generic_list_svelte},
+			{path = "/isl/excess.astro", content = excess_and_generic_astro},
+		}
+		roots := [1]string{"/isl/excess.astro"}
+		res := _check_astro_with_svelte_memory(files[:], roots[:])
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors)
+		testing.expect(t, !_has_diag_code(&res.diags, diag.DIAG_T_ARG_COUNT_MISMATCH), "must NEVER emit T3133")
+
+		saw_unknown := false
+		saw_badge_extra := false
+		saw_generic_bad := false
+		for d in res.diags.items {
+			if d.severity != .Error {
+				continue
+			}
+			_, orig, ok := astro_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			snip := _diag_slice(orig, d.span)
+			if d.code == diag.DIAG_T_EXCESS_PROPERTY && snip == "unknownProp" {
+				saw_unknown = true
+			}
+			if snip == "extraProp" {
+				saw_badge_extra = true
+			}
+			if d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE && snip == "items" {
+				saw_generic_bad = true
+			}
+		}
+		testing.expect(t, saw_unknown, "unknownProp on CounterIsland must report DIAG_T_EXCESS_PROPERTY on unknownProp")
+		testing.expect(t, saw_badge_extra, "extraProp on zero-prop Badge must report error on extraProp")
+		testing.expect(t, saw_generic_bad, "GenericList constraint violation must report T3132 on items")
+	}
+}
+
+@(test)
+test_e2e_external_svelte562_component_type_in_astro :: proc(t: ^testing.T) {
+	// Real Svelte 5.62 `Component<Props, Exports, Bindings>` signature (`(this: void, internals: ComponentInternals, props: Props): Exports`).
+	svelte562_dts := `declare module "svelte-562-types" {
+	export interface ComponentInternals {
+		[key: string]: any;
+	}
+	export interface Component<
+		Props extends Record<string, any> = {},
+		Exports extends Record<string, any> = {},
+		Bindings extends keyof Props | "" = string,
+	> {
+		(this: void, internals: ComponentInternals, props: Props): Exports;
+		element?: typeof HTMLElement;
+		z_$$bindings?: Bindings;
+	}
+}
+`
+	ext_lib_ts := `import type { Component } from "svelte-562-types";
+
+export interface MeterProps {
+	value: number;
+	max?: number;
+}
+
+export declare const ExternalMeter: Component<MeterProps>;
+export declare const ExternalStaticBadge: Component<{}>;
+export declare const RawTwoParamSvelte: ($$anchor: unknown, $$props: { count: number }) => void;
+`
+	ok_astro := `---
+import { ExternalMeter, ExternalStaticBadge, RawTwoParamSvelte } from "./ext_lib";
+---
+<ExternalMeter client:load value={42} max={100} />
+<ExternalMeter client:idle value={10} />
+<ExternalStaticBadge client:visible />
+<RawTwoParamSvelte client:load count={7} />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/ext/svelte562.d.ts", content = svelte562_dts},
+			{path = "/ext/ext_lib.ts", content = ext_lib_ts},
+			{path = "/ext/ok.astro", content = ok_astro},
+		}
+		roots := [2]string{"/ext/svelte562.d.ts", "/ext/ok.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in external Svelte 5.62 ok test: code=%v tag=%s expected=%q found=%q hint=%q", d.code, d.tag, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "external Svelte 5.62 Component<Props> islands must pass cleanly")
+	}
+
+	bad_astro := `---
+import { ExternalMeter, ExternalStaticBadge, RawTwoParamSvelte } from "./ext_lib";
+---
+<ExternalMeter client:load value="not-a-number" />
+<ExternalMeter client:load max={100} />
+<ExternalMeter client:load value={10} bogus={true} />
+<ExternalStaticBadge client:visible nope={1} />
+<RawTwoParamSvelte client:load count="bad" />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/ext/svelte562.d.ts", content = svelte562_dts},
+			{path = "/ext/ext_lib.ts", content = ext_lib_ts},
+			{path = "/ext/bad.astro", content = bad_astro},
+		}
+		roots := [2]string{"/ext/svelte562.d.ts", "/ext/bad.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors)
+		testing.expect(t, !_has_diag_code(&res.diags, diag.DIAG_T_ARG_COUNT_MISMATCH), "external Svelte 5.62 Component must NEVER emit T3133")
+
+		saw_bad_value := false
+		saw_missing_value := false
+		saw_bogus := false
+		saw_static_nope := false
+		saw_raw_count := false
+		for d in res.diags.items {
+			if d.severity != .Error {
+				continue
+			}
+			_, orig, ok := astro_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			snip := _diag_slice(orig, d.span)
+			if d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE && snip == "value" {
+				saw_bad_value = true
+			}
+			if d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE && snip == "ExternalMeter" && strings.contains(d.hint, "value") {
+				saw_missing_value = true
+			}
+			if d.code == diag.DIAG_T_EXCESS_PROPERTY && snip == "bogus" {
+				saw_bogus = true
+			}
+			if d.code == diag.DIAG_T_EXCESS_PROPERTY && snip == "nope" {
+				saw_static_nope = true
+			}
+			if d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE && snip == "count" {
+				saw_raw_count = true
+			}
+		}
+		if !saw_bad_value || !saw_missing_value || !saw_bogus || !saw_static_nope || !saw_raw_count {
+			for d in res.diags.items {
+				_, orig, ok := astro_original_source(res.prog, d.source_id)
+				snip := _diag_slice(orig, d.span) if ok else ""
+				testing.expect(t, false, fmt.tprintf("ext562 bad diag: code=%v tag=%s snip=%q expected=%q found=%q hint=%q", d.code, d.tag, snip, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, saw_bad_value, "ExternalMeter value=\"not-a-number\" must report T3132 on value")
+		testing.expect(t, saw_missing_value, "ExternalMeter missing value must report T3132 on ExternalMeter")
+		testing.expect(t, saw_bogus, "ExternalMeter bogus={true} must report T3138 on bogus")
+		testing.expect(t, saw_static_nope, "ExternalStaticBadge nope={1} must report T3138 on nope")
+		testing.expect(t, saw_raw_count, "RawTwoParamSvelte count=\"bad\" must report T3132 on count")
+	}
+}
+
+@(test)
+test_e2e_mixed_astro_tsx_and_svelte_islands_page :: proc(t: ^testing.T) {
+	jsx_dts := `declare namespace JSX {
+	interface Element {}
+	interface IntrinsicElements {
+		[elemName: string]: any;
+	}
+}
+`
+	react_island_tsx := `export interface ReactCounterProps {
+	initial: number;
+	title?: string;
+}
+
+export function ReactCounter(props: ReactCounterProps): JSX.Element {
+	return <button>{props.title ?? "Count"}: {props.initial}</button>;
+}
+
+export function ZeroArgTag(): JSX.Element {
+	return <span>Static</span>;
+}
+
+export const LegacyCtxButton: (props: { label: string }, context?: any) => JSX.Element =
+	(props) => <button>{props.label}</button>;
+
+export class ClassWidget {
+	props: { size: number };
+	constructor(props: { size: number }) {
+		this.props = props;
+	}
+}
+`
+	svelte_island := `<script lang="ts">
+	interface Props {
+		initialCount: number;
+		label?: string;
+	}
+	let { initialCount, label = "Clicks" }: Props = $props();
+</script>
+<button>{label}: {initialCount}</button>
+`
+	card_astro := `---
+export interface Props {
+	heading: string;
+}
+const { heading } = Astro.props;
+---
+<section><h2>{heading}</h2><slot /></section>
+`
+	mixed_ok := `---
+import Card from "./Card.astro";
+import SvelteCounter from "./SvelteCounter.svelte";
+import { ReactCounter, ZeroArgTag, LegacyCtxButton, ClassWidget } from "./ReactIslands";
+---
+<Card heading="Islands">
+	<ReactCounter client:load initial={1} title="React" slot="react" transition:name="rc" />
+	<ZeroArgTag client:visible />
+	<LegacyCtxButton client:idle label="Click" />
+	<ClassWidget client:only="react" size={16} />
+	<SvelteCounter client:load initialCount={3} label="Svelte" transition:persist />
+</Card>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/mixed/jsx.d.ts", content = jsx_dts},
+			{path = "/mixed/Card.astro", content = card_astro},
+			{path = "/mixed/SvelteCounter.svelte", content = svelte_island},
+			{path = "/mixed/ReactIslands.tsx", content = react_island_tsx},
+			{path = "/mixed/page.astro", content = mixed_ok},
+		}
+		roots := [2]string{"/mixed/jsx.d.ts", "/mixed/page.astro"}
+		res := _check_astro_with_svelte_memory(files[:], roots[:], jsx_mode = true)
+		defer astro_check_result_destroy(&res)
+
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in mixed TSX+Svelte+Astro ok test: code=%v tag=%s expected=%q found=%q hint=%q", d.code, d.tag, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "mixed .astro + .tsx (1-arg, 0-arg, FC, class) + .svelte page must pass with 0 errors")
+	}
+
+	mixed_bad := `---
+import Card from "./Card.astro";
+import SvelteCounter from "./SvelteCounter.svelte";
+import { ReactCounter, ZeroArgTag, LegacyCtxButton, ClassWidget } from "./ReactIslands";
+---
+<Card heading={123} />
+<ReactCounter client:load initial="one" />
+<ZeroArgTag client:visible strayProp={1} />
+<LegacyCtxButton client:idle label={99} />
+<ClassWidget client:load size="large" />
+<SvelteCounter client:load initialCount="three" label="Svelte" />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/mixed/jsx.d.ts", content = jsx_dts},
+			{path = "/mixed/Card.astro", content = card_astro},
+			{path = "/mixed/SvelteCounter.svelte", content = svelte_island},
+			{path = "/mixed/ReactIslands.tsx", content = react_island_tsx},
+			{path = "/mixed/bad_page.astro", content = mixed_bad},
+		}
+		roots := [2]string{"/mixed/jsx.d.ts", "/mixed/bad_page.astro"}
+		res := _check_astro_with_svelte_memory(files[:], roots[:], jsx_mode = true)
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors)
+		testing.expect(t, !_has_diag_code(&res.diags, diag.DIAG_T_ARG_COUNT_MISMATCH), "mixed page must NEVER emit T3133")
+
+		saw_heading := false
+		saw_react_initial := false
+		saw_zero_stray := false
+		saw_legacy_label := false
+		saw_class_size := false
+		saw_svelte_initial := false
+		for d in res.diags.items {
+			if d.severity != .Error {
+				continue
+			}
+			_, orig, ok := astro_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			snip := _diag_slice(orig, d.span)
+			switch snip {
+			case "heading":
+				saw_heading = d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE
+			case "initial":
+				saw_react_initial = d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE
+			case "strayProp":
+				saw_zero_stray = d.code == diag.DIAG_T_EXCESS_PROPERTY
+			case "label":
+				saw_legacy_label = d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE
+			case "size":
+				saw_class_size = d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE
+			case "initialCount":
+				saw_svelte_initial = d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE
+			}
+		}
+		testing.expect(t, saw_heading, "Astro Card heading={123} must fail with T3132 on heading")
+		testing.expect(t, saw_react_initial, "ReactCounter initial=\"one\" must fail with T3132 on initial")
+		testing.expect(t, saw_zero_stray, "ZeroArgTag strayProp={1} must fail with T3138 on strayProp")
+		testing.expect(t, saw_legacy_label, "LegacyCtxButton label={99} must fail with T3132 on label")
+		testing.expect(t, saw_class_size, "ClassWidget size=\"large\" must fail with T3132 on size")
+		testing.expect(t, saw_svelte_initial, "SvelteCounter initialCount=\"three\" must fail with T3132 on initialCount")
+	}
+}
+
+// =============================================================================
+// 13. Red-Team Hardening Suite: Arity, Nullish, Dynamic Tags, Spreads, Generic TSX, Slots, Unions & Shadowing
+// =============================================================================
+
+@(test)
+test_e2e_redteam_non_component_multi_arg_and_special_types :: proc(t: ^testing.T) {
+	// 1. Non-component 2-arg functions and 2-arg class constructors MUST all be rejected (never silently drop params).
+	multi_arg_bad := `---
+function NotAComp(a: string, b: number) { return a + String(b); }
+function TwoArgs(a: { x: number }, b: number) { return a.x + b; }
+function Pair(internals: number, props: { x: number }) { return internals + props.x; }
+function Merge(target: string, props: { x: number }) { return target + String(props.x); }
+class NeedsTwo {
+	constructor(a: { x: number }, b: string) { void a; void b; }
+}
+---
+<NotAComp />
+<TwoArgs x={1} />
+<Pair x={1} />
+<Merge x={1} />
+<NeedsTwo x={1} />
+`
+	{
+		files := [1]program.Memory_File{{path = "/rt/multi_arg.astro", content = multi_arg_bad}}
+		roots := [1]string{"/rt/multi_arg.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors, "non-Svelte-5 multi-arg functions/constructors must fail")
+
+		saw := [5]bool{}
+		names := [5]string{"NotAComp", "TwoArgs", "Pair", "Merge", "NeedsTwo"}
+		for d in res.diags.items {
+			if d.code != diag.DIAG_T_ARG_COUNT_MISMATCH {
+				continue
+			}
+			_, orig, ok := astro_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			snip := _diag_slice(orig, d.span)
+			for name, i in names {
+				if snip == name {
+					saw[i] = true
+				}
+			}
+		}
+		for name, i in names {
+			testing.expectf(t, saw[i], "expected DIAG_T_ARG_COUNT_MISMATCH on %s", name)
+		}
+	}
+
+	// 2. Non-callable & special types: number, unknown, any, never, null (single diag!), undefined (single diag!), Comp | undefined.
+	special_astro := `---
+declare const BadNum: number;
+declare const UnkComp: unknown;
+declare const AnyComp: any;
+declare const NeverComp: never;
+declare const NullComp: null;
+declare const UndefComp: undefined;
+declare const OptComp: ((props: { x: number }) => any) | undefined;
+---
+<BadNum />
+<UnkComp />
+<AnyComp anything={123} />
+<NeverComp />
+<NullComp />
+<UndefComp />
+<OptComp x={1} />
+`
+	{
+		files := [1]program.Memory_File{{path = "/rt/special.astro", content = special_astro}}
+		roots := [1]string{"/rt/special.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors)
+		bad_num_errs := 0
+		unk_errs := 0
+		any_errs := 0
+		never_errs := 0
+		null_errs := 0
+		undef_errs := 0
+		opt_errs := 0
+		for d in res.diags.items {
+			if d.severity != .Error {
+				continue
+			}
+			_, orig, ok := astro_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			switch _diag_slice(orig, d.span) {
+			case "BadNum":
+				bad_num_errs += 1
+			case "UnkComp":
+				unk_errs += 1
+			case "AnyComp":
+				any_errs += 1
+			case "NeverComp":
+				never_errs += 1
+			case "NullComp":
+				null_errs += 1
+			case "UndefComp":
+				undef_errs += 1
+			case "OptComp":
+				opt_errs += 1
+			}
+		}
+		testing.expect_value(t, bad_num_errs, 1)
+		testing.expect_value(t, unk_errs, 1)
+		testing.expect_value(t, any_errs, 0)
+		testing.expect_value(t, never_errs, 1)
+		testing.expect_value(t, null_errs, 1)
+		testing.expect_value(t, undef_errs, 1)
+		testing.expect_value(t, opt_errs, 1)
+	}
+}
+
+@(test)
+test_e2e_redteam_dynamic_tags_and_union_components :: proc(t: ^testing.T) {
+	svelte_comp := `<script lang="ts">
+	interface Props { count: number; }
+	let { count }: Props = $props();
+</script>
+<span>{count}</span>
+`
+	// 1. Dynamic HTML tags (ternary, string literal union, string, template literal `h${1 | 2}`) + `"a" | typeof MyComp`.
+	dyn_ok := `---
+import MySvelte from "./MySvelte.svelte";
+const cond = true;
+const TernaryTag = cond ? "a" : "div";
+const HeadingUnion: "h1" | "h2" = "h1";
+const StrTag: string = "section";
+type HeadingLevel = ` + "`h${1 | 2}`" + `;
+const TplTag: HeadingLevel = "h2";
+declare const DynOrSvelte: "a" | typeof MySvelte;
+declare const LegacyOrSvelte: ((props: { title: string }, ctx?: any) => any) | typeof MySvelte;
+---
+<TernaryTag href="/" />
+<HeadingUnion>Hi</HeadingUnion>
+<StrTag id="x" />
+<TplTag>Title</TplTag>
+<DynOrSvelte count={42} />
+<LegacyOrSvelte title="ok" count={7} />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/dyn/MySvelte.svelte", content = svelte_comp},
+			{path = "/dyn/ok.astro", content = dyn_ok},
+		}
+		roots := [1]string{"/dyn/ok.astro"}
+		res := _check_astro_with_svelte_memory(files[:], roots[:])
+		defer astro_check_result_destroy(&res)
+
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in dynamic tag / union ok test: code=%v tag=%s expected=%q found=%q hint=%q", d.code, d.tag, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "dynamic HTML tags & valid component unions must pass cleanly")
+	}
+
+	// 2. `"a" | typeof MySvelte` MUST still enforce `MySvelte` props, and `LegacyFC | SvelteComp` MUST enforce both!
+	dyn_bad := `---
+import MySvelte from "./MySvelte.svelte";
+declare const DynOrSvelte: "a" | typeof MySvelte;
+declare const LegacyOrSvelte: ((props: { title: string }, ctx?: any) => any) | typeof MySvelte;
+---
+<DynOrSvelte count="wrong" />
+<DynOrSvelte />
+<LegacyOrSvelte title="only_title" />
+<LegacyOrSvelte title="ok" count="wrong_count" />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/dyn/MySvelte.svelte", content = svelte_comp},
+			{path = "/dyn/bad.astro", content = dyn_bad},
+		}
+		roots := [1]string{"/dyn/bad.astro"}
+		res := _check_astro_with_svelte_memory(files[:], roots[:])
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors)
+		testing.expect(t, !_has_diag_code(&res.diags, diag.DIAG_T_ARG_COUNT_MISMATCH))
+
+		saw_dyn_bad_count := false
+		saw_dyn_missing := false
+		saw_union_missing := false
+		saw_union_bad_count := false
+		for d in res.diags.items {
+			if d.code != diag.DIAG_T_ARG_NOT_ASSIGNABLE {
+				continue
+			}
+			_, orig, ok := astro_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			snip := _diag_slice(orig, d.span)
+			if snip == "count" && d.found == "string" {
+				saw_dyn_bad_count = true
+			}
+			if snip == "DynOrSvelte" && strings.contains(d.hint, "count") {
+				saw_dyn_missing = true
+			}
+			if snip == "LegacyOrSvelte" && strings.contains(d.hint, "count") {
+				saw_union_missing = true
+			}
+			if snip == "count" && strings.contains(d.hint, "count") {
+				saw_union_bad_count = true
+			}
+		}
+		testing.expect(t, saw_dyn_bad_count, "\"a\" | typeof MySvelte must still check wrong count prop type")
+		testing.expect(t, saw_dyn_missing, "\"a\" | typeof MySvelte must still check missing count prop")
+		testing.expect(t, saw_union_missing, "LegacyFC | SvelteComp must require count from SvelteComp")
+		testing.expect(t, saw_union_bad_count || saw_dyn_bad_count, "LegacyFC | SvelteComp must reject wrong count type")
+	}
+}
+
+@(test)
+test_e2e_redteam_spreads_generic_tsx_and_directives :: proc(t: ^testing.T) {
+	jsx_dts := `declare namespace JSX {
+	interface Element {}
+	interface IntrinsicElements {
+		[elemName: string]: any;
+	}
+}
+`
+	generic_tsx := `export function GenericTsx<T>(props: {
+	items: T[];
+	renderItem: (item: T) => string;
+}): JSX.Element {
+	return <div>{props.items.map(props.renderItem)}</div>;
+}
+`
+	svelte_counter := `<script lang="ts">
+	interface Props {
+		initialCount: number;
+		label?: string;
+		disabled?: boolean;
+	}
+	let { initialCount, label = "Count", disabled = false }: Props = $props();
+</script>
+<button {disabled}>{label}: {initialCount}</button>
+`
+	// 1. Valid spreads, generic TSX callback inference, boolean shorthand, hyphenated attrs, directives, member callee.
+	ok_astro := `---
+import Counter from "./Counter.svelte";
+import { GenericTsx } from "./GenericTsx";
+const fullProps = { initialCount: 3, label: "All" };
+const partial = { initialCount: 5 };
+const UI = { Counter };
+---
+<Counter client:load {...fullProps} />
+<Counter client:load {...partial} label="Completed" />
+<Counter client:only="svelte" initialCount={1} disabled data-testid="btn" aria-label="Toggle" class:list={["a", "b"]} set:html={"<b>ok</b>"} />
+<UI.Counter client:load initialCount={9} />
+<GenericTsx client:load items={[1, 2, 3]} renderItem={(x) => x.toFixed()} />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/sp/jsx.d.ts", content = jsx_dts},
+			{path = "/sp/GenericTsx.tsx", content = generic_tsx},
+			{path = "/sp/Counter.svelte", content = svelte_counter},
+			{path = "/sp/ok.astro", content = ok_astro},
+		}
+		roots := [2]string{"/sp/jsx.d.ts", "/sp/ok.astro"}
+		res := _check_astro_with_svelte_memory(files[:], roots[:], jsx_mode = true)
+		defer astro_check_result_destroy(&res)
+
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in spreads/generic-tsx ok test: code=%v tag=%s expected=%q found=%q hint=%q", d.code, d.tag, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors)
+	}
+
+	// 2. Bad spreads (including override blame!), bad member callee, and generic TSX callback body error.
+	bad_astro := `---
+import Counter from "./Counter.svelte";
+import { GenericTsx } from "./GenericTsx";
+const badSpread = { initialCount: "oops" };
+const missingSpread = { label: "only" };
+const partial = { initialCount: 5 };
+const UI = { Counter };
+---
+<Counter client:load {...badSpread} />
+<Counter client:load {...missingSpread} />
+<Counter client:load initialCount={1} {...badSpread} />
+<Counter client:load {...partial} label={999} />
+<UI.Counter client:load initialCount="bad_member" />
+<GenericTsx client:load items={[1, 2]} renderItem={(x) => x.nonExistent()} />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/sp/jsx.d.ts", content = jsx_dts},
+			{path = "/sp/GenericTsx.tsx", content = generic_tsx},
+			{path = "/sp/Counter.svelte", content = svelte_counter},
+			{path = "/sp/bad.astro", content = bad_astro},
+		}
+		roots := [2]string{"/sp/jsx.d.ts", "/sp/bad.astro"}
+		res := _check_astro_with_svelte_memory(files[:], roots[:], jsx_mode = true)
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors)
+		testing.expect(t, !_has_diag_code(&res.diags, diag.DIAG_T_ARG_COUNT_MISMATCH))
+
+		bad_spread_blames := 0
+		misblamed_valid_initial := false
+		saw_missing_spread := false
+		saw_label_after_spread := false
+		saw_member_bad := false
+		saw_generic_cb_err := false
+		for d in res.diags.items {
+			if d.severity != .Error {
+				continue
+			}
+			_, orig, ok := astro_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			snip := _diag_slice(orig, d.span)
+			if strings.contains(snip, "badSpread") {
+				bad_spread_blames += 1
+			}
+			if snip == "initialCount" {
+				// Only `UI.Counter`'s `initialCount="bad_member"` should be blamed, NOT `initialCount={1}` before `{...badSpread}`!
+				line_ctx := orig[d.span.start:min(int(d.span.end) + 15, len(orig))]
+				if strings.contains(line_ctx, "bad_member") {
+					saw_member_bad = true
+				} else if strings.contains(line_ctx, "{1}") {
+					misblamed_valid_initial = true
+				}
+			}
+			if snip == "Counter" && strings.contains(d.hint, "initialCount") {
+				saw_missing_spread = true
+			}
+			if snip == "label" && d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE {
+				saw_label_after_spread = true
+			}
+			if snip == "nonExistent" && d.code == diag.DIAG_T_PROPERTY_NOT_EXIST {
+				saw_generic_cb_err = true
+			}
+		}
+		testing.expect(t, bad_spread_blames >= 2, "both {...badSpread} lines must blame badSpread")
+		testing.expect(t, !misblamed_valid_initial, "initialCount={1} before {...badSpread} must NOT be misblamed")
+		testing.expect(t, saw_missing_spread, "{...missingSpread} must report missing initialCount on Counter")
+		testing.expect(t, saw_label_after_spread, "label={999} after {...partial} must blame label")
+		testing.expect(t, saw_member_bad, "UI.Counter initialCount=\"bad_member\" must blame initialCount")
+		testing.expect(t, saw_generic_cb_err, "GenericTsx callback x.nonExistent() must report property_not_exist")
+	}
+}
+
+@(test)
+test_e2e_redteam_children_slots_and_shadowing :: proc(t: ^testing.T) {
+	opt_slot_svelte := `<script lang="ts">
+	import type { Snippet } from "svelte";
+	interface Props { title: string; children?: Snippet; }
+	let { title, children }: Props = $props();
+</script>
+<div>{title}{#if children}{@render children()}{/if}</div>
+`
+	req_slot_svelte := `<script lang="ts">
+	import type { Snippet } from "svelte";
+	interface Props { title: string; children: Snippet; }
+	let { title, children }: Props = $props();
+</script>
+<div>{title}{@render children()}</div>
+`
+	param_slot_svelte := `<script lang="ts">
+	import type { Snippet } from "svelte";
+	interface Props { children: Snippet<[user: { name: string }]>; }
+	let { children }: Props = $props();
+</script>
+<div>{@render children({ name: "Ada" })}</div>
+`
+	union_slot_ts := `import type { Snippet } from "svelte";
+export type UnionSlotProps =
+	| { kind: "slot"; children: Snippet }
+	| { kind: "empty" };
+export declare const UnionSlot: (internals: unknown, props: UnionSlotProps) => {};
+export declare const NumChildComp: (props: { children: number }) => any;
+export declare const FnChildComp: (props: { children: (x: number) => string }) => any;
+`
+
+	// 1. Valid optional `children?: Snippet` (with and without children) + valid union props.
+	slots_ok := `---
+import OptSlot from "./OptSlot.svelte";
+import { UnionSlot } from "./union_slot";
+---
+<OptSlot client:load title="No body" />
+<OptSlot client:load title="With body"><p>Hello</p></OptSlot>
+<UnionSlot client:load kind="slot"><p>Slot body</p></UnionSlot>
+<UnionSlot client:load kind="empty" />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/sl/OptSlot.svelte", content = opt_slot_svelte},
+			{path = "/sl/union_slot.ts", content = union_slot_ts},
+			{path = "/sl/ok.astro", content = slots_ok},
+		}
+		roots := [1]string{"/sl/ok.astro"}
+		res := _check_astro_with_svelte_memory(files[:], roots[:])
+		defer astro_check_result_destroy(&res)
+
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in valid slots test: code=%v tag=%s expected=%q found=%q hint=%q", d.code, d.tag, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors)
+	}
+
+	// 2. Incompatible children types (number, (x: number) => string, Snippet<[User]>) + non-default-slot bodies
+	//    (comment-only, whitespace-only, comment-only <Fragment>, named slot only) + union missing slot MUST ALL FAIL!
+	slots_bad := `---
+import ReqSlot from "./ReqSlot.svelte";
+import ParamSlot from "./ParamSlot.svelte";
+import { UnionSlot, NumChildComp, FnChildComp } from "./union_slot";
+---
+<NumChildComp><p>Hi</p></NumChildComp>
+<FnChildComp><p>Hi</p></FnChildComp>
+<ParamSlot client:load><p>Cannot pass param</p></ParamSlot>
+<UnionSlot client:load kind="slot" />
+<ReqSlot client:load title="Whitespace">   </ReqSlot>
+<ReqSlot client:load title="Comment"><!-- only comment --></ReqSlot>
+<ReqSlot client:load title="FragComment"><Fragment><!-- only comment --></Fragment></ReqSlot>
+<ReqSlot client:load title="NamedOnly"><span slot="subtitle">Sub</span></ReqSlot>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/sl/ReqSlot.svelte", content = req_slot_svelte},
+			{path = "/sl/ParamSlot.svelte", content = param_slot_svelte},
+			{path = "/sl/union_slot.ts", content = union_slot_ts},
+			{path = "/sl/bad.astro", content = slots_bad},
+		}
+		roots := [1]string{"/sl/bad.astro"}
+		res := _check_astro_with_svelte_memory(files[:], roots[:])
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors)
+
+		saw_num := false
+		saw_fn := false
+		saw_param := false
+		saw_union := false
+		req_slot_missing_count := 0
+		for d in res.diags.items {
+			if d.severity != .Error {
+				continue
+			}
+			_, orig, ok := astro_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			switch _diag_slice(orig, d.span) {
+			case "NumChildComp":
+				saw_num = true
+			case "FnChildComp":
+				saw_fn = true
+			case "ParamSlot":
+				saw_param = true
+			case "UnionSlot":
+				saw_union = true
+			case "ReqSlot":
+				if strings.contains(d.hint, "children") {
+					req_slot_missing_count += 1
+				}
+			}
+		}
+		testing.expect(t, saw_num, "NumChildComp (children: number) must reject Astro slot children")
+		testing.expect(t, saw_fn, "FnChildComp (children: (x: number) => string) must reject Astro slot children")
+		testing.expect(t, saw_param, "ParamSlot (children: Snippet<[User]>) must reject 0-arg Astro slot children")
+		testing.expect(t, saw_union, "UnionSlot kind=\"slot\" without children must fail")
+		testing.expect_value(t, req_slot_missing_count, 4)
+	}
+
+	// 3. Non-Astro `.ts` file AND `.astro` frontmatter defining their own `__mimir_astro_comp(a: number, b: string): number`
+	//    must NOT be hijacked by the Astro component intrinsic!
+	plain_ts := `export function __mimir_astro_comp(a: number, b: string): number {
+	return a + b.length;
+}
+export const okNum: number = __mimir_astro_comp(1, "hello");
+`
+	shadow_astro := `---
+function __mimir_astro_comp(a: number, b: string): number {
+	return a + b.length;
+}
+const n: number = __mimir_astro_comp(2, "ok");
+const badShadow: number = __mimir_astro_comp(2, 999);
+void n;
+void badShadow;
+---
+<p>{n}</p>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/sh/plain.ts", content = plain_ts},
+			{path = "/sh/shadow.astro", content = shadow_astro},
+		}
+		roots := [2]string{"/sh/plain.ts", "/sh/shadow.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+
+		plain_errs := 0
+		shadow_bad_arg := false
+		for d in res.diags.items {
+			if d.severity != .Error {
+				continue
+			}
+			p, orig, ok := astro_original_source(res.prog, d.source_id)
+			if !ok {
+				continue
+			}
+			if p == "/sh/plain.ts" {
+				plain_errs += 1
+			} else if p == "/sh/shadow.astro" && _diag_slice(orig, d.span) == "999" {
+				shadow_bad_arg = d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE
+			}
+		}
+		testing.expect_value(t, plain_errs, 0)
+		testing.expect(t, shadow_bad_arg, "shadowed __mimir_astro_comp(2, 999) in frontmatter must check normally as user function")
+	}
 }
