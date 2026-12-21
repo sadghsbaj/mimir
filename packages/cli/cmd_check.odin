@@ -357,22 +357,28 @@ _run_check_with_config :: proc(
 		loaded_tsconfig_opts := false
 		if len(cfg.check.tsconfig) > 0 {
 			ts_path, ts_owned, ts_ok := _resolve_path_from_dir(cfg.project_root, cfg.check.tsconfig, allocator)
+			if !ts_ok {
+				_write_err_line(io_ctx.stderr, "error: failed to resolve check.tsconfig path")
+				return .IO_Error
+			}
 			defer if ts_owned {
 				delete(ts_path, allocator)
 			}
-			if ts_ok && os.is_file(ts_path) {
-				if arena.init(&ts_arena, arena.Arena_Options{
-					mode         = .Growing_VM,
-					reserve_size = 256 * mem.Kilobyte,
-				}) == nil {
-					ts_arena_inited = true
-					ts_res := tsconfig.load_tsconfig(&ts_arena, ts_path)
-					load_cfg.options = ts_res.config.options
-					if len(ts_res.config.config_dir) > 0 {
-						load_cfg.base_dir = ts_res.config.config_dir
-					}
-					loaded_tsconfig_opts = true
+			if !os.is_file(ts_path) {
+				_write_err_line(io_ctx.stderr, "error: tsconfig not found: '", ts_path, "'")
+				return .Usage_Or_Config
+			}
+			if arena.init(&ts_arena, arena.Arena_Options{
+				mode         = .Growing_VM,
+				reserve_size = 256 * mem.Kilobyte,
+			}) == nil {
+				ts_arena_inited = true
+				ts_res := tsconfig.load_tsconfig(&ts_arena, ts_path)
+				load_cfg.options = ts_res.config.options
+				if len(ts_res.config.config_dir) > 0 {
+					load_cfg.base_dir = ts_res.config.config_dir
 				}
+				loaded_tsconfig_opts = true
 			}
 		}
 		if !loaded_tsconfig_opts {

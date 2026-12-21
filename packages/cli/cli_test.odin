@@ -9,6 +9,7 @@ import "core:testing"
 import "core:time"
 import "core:unicode/utf8"
 import "mimir:arena"
+import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
 import config "../config"
@@ -5428,5 +5429,560 @@ test_verify_changed_git_blast_radius_and_escalation :: proc(t: ^testing.T) {
 		testing.expect_value(t, scope_val, "full")
 		testing.expect_value(t, esc_val, true)
 		testing.expect_value(t, un_skip, false)
+	}
+}
+
+@(test)
+test_verify_monorepo_subdir_and_diff_relative :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, mk_err := os.make_directory_temp("", "mimir-verify-mono-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_run_git_cmd(t, tmp_dir, {"git", "init", "-q"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.email", "test@mimir.dev"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.name", "Mimir Test"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "commit.gpgsign", "false"}, alloc)
+	// Enable `diff.relative = true` to verify `--no-relative` immune behavior!
+	_run_git_cmd(t, tmp_dir, {"git", "config", "diff.relative", "true"}, alloc)
+
+	web_dir, _ := os.join_path({tmp_dir, "apps", "web"}, alloc)
+	defer delete(web_dir, alloc)
+
+	_write_file(t, web_dir, {"mimir.toml"}, _verify_test_mimir_toml(true), alloc)
+	_write_file(t, web_dir, {"tsconfig.json"}, `{"compilerOptions":{"strict":true}}` + "\n", alloc)
+	_write_file(t, web_dir, {"src", "lib", "math.ts"}, "export function add(a: number, b: number): number {\n  return a + b;\n}\n", alloc)
+	_write_file(t, web_dir, {"src", "app.ts"}, "import { add } from \"./lib/math\";\n\nexport const total: number = add(1, 2);\n", alloc)
+	_write_file(t, web_dir, {"src", "unrelated.ts"}, "export const broken: number = \"bad\";\n", alloc)
+	_write_file(t, tmp_dir, {"packages", "other", "foo.ts"}, "export const other = 1;\n", alloc)
+
+	_run_git_cmd(t, tmp_dir, {"git", "add", "."}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "init monorepo"}, alloc)
+
+	// 1. Sibling change outside `apps/web/` -> 0 files changed inside `apps/web/`, exit 0!
+	_write_file(t, tmp_dir, {"packages", "other", "foo.ts"}, "export const other = 2;\n", alloc)
+	{
+		c := _run_capture({"verify", "--changed"}, web_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "expected sibling-only change ok, got %v out=%s err=%s", c.code, c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, "0 files"))
+	}
+
+	// 2. Change inside `apps/web/src/lib/math.ts` committed + verified via `--base HEAD~1` under `diff.relative = true`.
+	_write_file(t, web_dir, {"src", "lib", "math.ts"}, "export function add(a: number, b: number): string {\n  return String(a + b);\n}\n", alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "add", "."}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "break web math"}, alloc)
+
+	{
+		c := _run_capture({"verify", "--changed", "--base", "HEAD~1", "--json"}, web_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c.stdout, 2)
+		testing.expect(t, strings.contains(c.stdout, "src/app.ts"))
+		testing.expect(t, !strings.contains(c.stdout, "src/unrelated.ts"))
+	}
+}
+
+@(test)
+test_verify_changed_deleted_and_renamed_files :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, mk_err := os.make_directory_temp("", "mimir-verify-delren-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_run_git_cmd(t, tmp_dir, {"git", "init", "-q"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.email", "test@mimir.dev"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.name", "Mimir Test"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "commit.gpgsign", "false"}, alloc)
+
+	_write_file(t, tmp_dir, {"mimir.toml"}, _verify_test_mimir_toml(false), alloc)
+	_write_file(t, tmp_dir, {"tsconfig.json"}, `{"compilerOptions":{"strict":true}}` + "\n", alloc)
+	_write_file(t, tmp_dir, {"src", "lib", "math.ts"}, "export function add(a: number, b: number): number {\n  return a + b;\n}\n", alloc)
+	_write_file(t, tmp_dir, {"src", "app.ts"}, "import { add } from \"./lib/math\";\n\nexport const total: number = add(1, 2);\n", alloc)
+
+	_run_git_cmd(t, tmp_dir, {"git", "add", "."}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "initial"}, alloc)
+
+	// 1. Deleted file (`git rm`) in working tree -> escalates and catches T3102 in src/app.ts!
+	_run_git_cmd(t, tmp_dir, {"git", "rm", "-q", "src/lib/math.ts"}, alloc)
+	{
+		c := _run_capture({"verify", "--changed"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "escalated=true (reason: deleted/renamed file)"))
+		testing.expect(t, strings.contains(c.stdout, "src/app.ts"))
+		testing.expect(t, strings.contains(c.stdout, "T3102"))
+	}
+
+	// Commit deletion and verify `--changed --base HEAD~1` ALSO escalates and catches T3102!
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "delete math"}, alloc)
+	{
+		c := _run_capture({"verify", "--changed", "--base", "HEAD~1", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c.stdout, 2)
+		testing.expect(t, strings.contains(c.stdout, `"escalated":true`))
+		testing.expect(t, strings.contains(c.stdout, "T3102"))
+	}
+
+	// Restore math.ts and commit.
+	_write_file(t, tmp_dir, {"src", "lib", "math.ts"}, "export function add(a: number, b: number): number {\n  return a + b;\n}\n", alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "add", "src/lib/math.ts"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "restore math"}, alloc)
+
+	// 2. Renamed file (`git mv`) -> escalates (both staged AND committed under `--base HEAD~1` via `--no-renames`)!
+	_run_git_cmd(t, tmp_dir, {"git", "mv", "src/lib/math.ts", "src/lib/calc.ts"}, alloc)
+	{
+		c := _run_capture({"verify", "--changed"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "escalated=true (reason: deleted/renamed file)"))
+		testing.expect(t, strings.contains(c.stdout, "T3102"))
+	}
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "rename math to calc"}, alloc)
+	{
+		c := _run_capture({"verify", "--changed", "--base", "HEAD~1", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c.stdout, 2)
+		testing.expect(t, strings.contains(c.stdout, `"escalated":true`))
+		testing.expect(t, strings.contains(c.stdout, "T3102"))
+	}
+}
+
+@(test)
+test_verify_unborn_head_and_invalid_base :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, mk_err := os.make_directory_temp("", "mimir-verify-unborn-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_run_git_cmd(t, tmp_dir, {"git", "init", "-q"}, alloc)
+	_write_file(t, tmp_dir, {"mimir.toml"}, _verify_test_mimir_toml(false), alloc)
+	_write_file(t, tmp_dir, {"tsconfig.json"}, `{"compilerOptions":{"strict":true}}` + "\n", alloc)
+	_write_file(t, tmp_dir, {"src", "a.ts"}, "export const bad: number = \"broken\";\n", alloc)
+
+	// Unborn HEAD (0 commits) with untracked files -> works cleanly and catches error!
+	{
+		c := _run_capture({"verify", "--changed"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "T3131"))
+	}
+
+	// Nonexistent --base ref -> exit 2 with clear stderr error!
+	{
+		c := _run_capture({"verify", "--changed", "--base", "nonexistent_branch_xyz"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "git diff"))
+	}
+}
+
+@(test)
+test_verify_readonly_map_cache_escalation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, mk_err := os.make_directory_temp("", "mimir-verify-ro-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_run_git_cmd(t, tmp_dir, {"git", "init", "-q"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.email", "test@mimir.dev"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.name", "Mimir Test"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "commit.gpgsign", "false"}, alloc)
+
+	_write_file(t, tmp_dir, {"mimir.toml"}, _verify_test_mimir_toml(true), alloc)
+	_write_file(t, tmp_dir, {"tsconfig.json"}, `{"compilerOptions":{"strict":true}}` + "\n", alloc)
+	_write_file(t, tmp_dir, {"src", "lib", "math.ts"}, "export function add(a: number, b: number): number {\n  return a + b;\n}\n", alloc)
+	_write_file(t, tmp_dir, {"src", "app.ts"}, "import { add } from \"./lib/math\";\n\nexport const total: number = add(1, 2);\n", alloc)
+	_write_file(t, tmp_dir, {"src", "unrelated.ts"}, "export const broken: number = \"bad\";\n", alloc)
+
+	_run_git_cmd(t, tmp_dir, {"git", "add", "."}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "init"}, alloc)
+
+	cache_dir, _ := os.join_path({tmp_dir, ".mimir", "cache"}, alloc)
+	defer delete(cache_dir, alloc)
+	testing.expect_value(t, os.make_directory_all(cache_dir), nil)
+	defer _ = os.change_mode(cache_dir, os.perm(0o755))
+
+	// Edit a source file so blast-radius lookup runs.
+	_write_file(t, tmp_dir, {"src", "lib", "math.ts"}, "export function add(a: number, b: number): number {\n  return a + b + 0;\n}\n", alloc)
+
+	// 1. Cold read-only `.mimir/cache` (0555) -> escalates cleanly to full instead of exit 3!
+	testing.expect_value(t, os.change_mode(cache_dir, os.perm(0o555)), nil)
+	{
+		c := _run_capture({"verify", "--changed", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c.stdout, 2)
+		testing.expect(t, strings.contains(c.stderr, "escalating verify to full workspace"))
+		testing.expect(t, strings.contains(c.stdout, `"scope":"full"`))
+		testing.expect(t, strings.contains(c.stdout, `"escalated":true`))
+		testing.expect(t, strings.contains(c.stdout, "src/unrelated.ts"))
+	}
+
+	// 2. Pre-populated read-only `.mimir/cache` -> warm index, lock down cache dir + sqlite file, then verify!
+	testing.expect_value(t, os.change_mode(cache_dir, os.perm(0o755)), nil)
+	{
+		c_warm := _run_capture({"map", "status"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_warm)
+		c_build := _run_capture({"map", "rebuild"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_build)
+		testing.expect_value(t, c_build.code, Exit_Code.Ok)
+	}
+	db_path, _ := os.join_path({cache_dir, "index.v1.sqlite"}, alloc)
+	defer delete(db_path, alloc)
+	defer _ = os.change_mode(db_path, os.perm(0o644))
+	_ = os.change_mode(db_path, os.perm(0o444))
+	testing.expect_value(t, os.change_mode(cache_dir, os.perm(0o555)), nil)
+
+	// Edit a source file AFTER locking down the pre-populated cache so the DB is stale & read-only!
+	_write_file(t, tmp_dir, {"src", "lib", "math.ts"}, "export function add(a: number, b: number): number {\n  return a + b + 1;\n}\n", alloc)
+
+	{
+		c := _run_capture({"verify", "--changed"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stderr, "escalating verify to full workspace"))
+		testing.expect(t, strings.contains(c.stdout, "escalated=true (reason: map cache unavailable/read-only)"))
+		testing.expect(t, strings.contains(c.stdout, "src/unrelated.ts"))
+	}
+}
+
+@(test)
+test_verify_non_ts_changed_fmt_errors_and_special_filenames :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, mk_err := os.make_directory_temp("", "mimir-verify-nonts-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_run_git_cmd(t, tmp_dir, {"git", "init", "-q"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.email", "test@mimir.dev"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.name", "Mimir Test"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "commit.gpgsign", "false"}, alloc)
+
+	_write_file(t, tmp_dir, {"mimir.toml"}, _verify_test_mimir_toml(false), alloc)
+	_write_file(t, tmp_dir, {"tsconfig.json"}, `{"compilerOptions":{"strict":true}}` + "\n", alloc)
+	_write_file(t, tmp_dir, {"src", "styles.css"}, ".card {\n  color: red;\n}\n", alloc)
+	_write_file(t, tmp_dir, {"src", "ok.ts"}, "export const ok: number = 1;\n", alloc)
+
+	_run_git_cmd(t, tmp_dir, {"git", "add", "."}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "init"}, alloc)
+
+	// 1. Only `src/styles.css` changed with `[check]` enabled -> `check` skips cleanly (exit 0)!
+	_write_file(t, tmp_dir, {"src", "styles.css"}, ".card {\n  color: blue;\n}\n", alloc)
+	{
+		c := _run_capture({"verify", "--changed", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "expected CSS-only --changed ok, got %v out=%s err=%s", c.code, c.stdout, c.stderr)
+		_expect_valid_jsonl(t, c.stdout, 1)
+		testing.expect(t, strings.contains(c.stdout, `"ok":true`))
+	}
+
+	// 2. Broken JSON under `--no-check --no-lint --json` reports `"fmt_errors":1` (M3!).
+	_write_file(t, tmp_dir, {"src", "broken.json"}, "{invalid\n", alloc)
+	{
+		c := _run_capture({"verify", "--no-check", "--no-lint", "--json", "src/broken.json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c.stdout, 2)
+		testing.expect(t, strings.contains(c.stdout, `"ok":false`))
+		testing.expect(t, strings.contains(c.stdout, `"fmt_unformatted":0`))
+		testing.expect(t, strings.contains(c.stdout, `"fmt_errors":1`))
+	}
+	broken_path, _ := os.join_path({tmp_dir, "src", "broken.json"}, alloc)
+	defer delete(broken_path, alloc)
+	_ = os.remove(broken_path)
+
+	// 3. Filenames with spaces, quotes, and UTF-8 under `--changed --json`.
+	_write_file(t, tmp_dir, {"src", `hello "world" café.ts`}, "export const greeting: string = \"hi\";\n", alloc)
+	{
+		c := _run_capture({"verify", "--changed", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "expected special filename ok, got %v out=%s err=%s", c.code, c.stdout, c.stderr)
+		_expect_valid_jsonl(t, c.stdout, 1)
+	}
+}
+
+@(test)
+test_verify_fix_variants_and_warnings_as_errors :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, mk_err := os.make_directory_temp("", "mimir-verify-fixvar-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_write_file(t, tmp_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+	_write_file(t, tmp_dir, {"mimir.toml"}, _verify_test_mimir_toml(false), alloc)
+	_write_file(t, tmp_dir, {"tsconfig.json"}, `{"compilerOptions":{"strict":true}}` + "\n", alloc)
+
+	// 1. `--fix-unsafe` fixes `.Suggestion` rule (`no-var` -> `let` -> `const`) + formats!
+	_write_file(t, tmp_dir, {"src", "unsafe.ts"}, "export function g():number{var x=1;return x}\n", alloc)
+	{
+		c := _run_capture({"verify", "--fix-unsafe", "--json", "src/unsafe.ts"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "expected --fix-unsafe ok, got %v out=%s err=%s", c.code, c.stdout, c.stderr)
+		_expect_valid_jsonl(t, c.stdout, 1)
+		p, _ := os.join_path({tmp_dir, "src", "unsafe.ts"}, alloc)
+		defer delete(p, alloc)
+		disk, _ := os.read_entire_file(p, alloc)
+		defer delete(disk, alloc)
+		testing.expect(t, !strings.contains(string(disk), "var x"))
+		testing.expect(t, strings.contains(string(disk), "const x = 1;"))
+	}
+
+	// 2. `--fix --no-lint` formats WITHOUT applying lint fix (`let` stays `let`).
+	_write_file(t, tmp_dir, {"src", "nolint.ts"}, "export function h():number{let x=1;return x}\n", alloc)
+	{
+		c := _run_capture({"verify", "--fix", "--no-lint", "src/nolint.ts"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		p, _ := os.join_path({tmp_dir, "src", "nolint.ts"}, alloc)
+		defer delete(p, alloc)
+		disk, _ := os.read_entire_file(p, alloc)
+		defer delete(disk, alloc)
+		testing.expect(t, strings.contains(string(disk), "let x = 1;"))
+	}
+
+	// 3. `--fix --no-fmt` applies lint fix WITHOUT formatting!
+	_write_file(t, tmp_dir, {"src", "nofmt.ts"}, "export function k():number{let y=2;return y}\n", alloc)
+	{
+		c := _run_capture({"verify", "--fix", "--no-fmt", "src/nofmt.ts"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		p, _ := os.join_path({tmp_dir, "src", "nofmt.ts"}, alloc)
+		defer delete(p, alloc)
+		disk, _ := os.read_entire_file(p, alloc)
+		defer delete(disk, alloc)
+		testing.expect(t, strings.contains(string(disk), "const y=2"))
+	}
+
+	// 4. Warnings-only with `warnings_as_errors = false` -> exit 0, `ok:true`, `lint_warnings:1`.
+	_write_file(t, tmp_dir, {"src", "warn.ts"}, "export function w(): number {\n  let x = 1;\n  return x;\n}\n", alloc)
+	{
+		c := _run_capture({"verify", "--json", "src/warn.ts"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		_expect_valid_jsonl(t, c.stdout, 2)
+		testing.expect(t, strings.contains(c.stdout, `"ok":true`))
+		testing.expect(t, strings.contains(c.stdout, `"lint_warnings":1`))
+		testing.expect(t, strings.contains(c.stdout, `"lint_errors":0`))
+	}
+
+	// 5. `warnings_as_errors = true` in `[lint]` -> same warning exits 1, `ok:false`, `lint_errors:1`!
+	wae_lint_cfg, _ := strings.replace_all(_verify_test_mimir_toml(false), "warnings_as_errors = false", "warnings_as_errors = true", alloc)
+	defer delete(wae_lint_cfg, alloc)
+	_write_file(t, tmp_dir, {"mimir.toml"}, wae_lint_cfg, alloc)
+	{
+		c := _run_capture({"verify", "--json", "src/warn.ts"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c.stdout, 2)
+		testing.expect(t, strings.contains(c.stdout, `"ok":false`))
+		testing.expect(t, strings.contains(c.stdout, `"lint_errors":1`))
+	}
+
+	// 6. `warnings_as_errors = true` in `[check]` (Svelte unused CSS `H5250`) -> exits 1, `check_errors:1`!
+	svelte_cfg := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = true
+astro = false
+jsx = false
+skip_lib_check = true
+warnings_as_errors = true
+`
+	_write_file(t, tmp_dir, {"mimir.toml"}, svelte_cfg, alloc)
+	_write_file(t, tmp_dir, {"src", "Comp.svelte"}, "<p>hi</p>\n<style>.unused { color: red; }</style>\n", alloc)
+	{
+		c := _run_capture({"verify", "--json", "src/Comp.svelte"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c.stdout, 2)
+		testing.expect(t, strings.contains(c.stdout, "H5250"))
+		testing.expect(t, strings.contains(c.stdout, `"ok":false`))
+		testing.expect(t, strings.contains(c.stdout, `"check_errors":1`))
+	}
+}
+
+@(test)
+test_verify_prevalidation_no_disk_mutation_and_negative_dedup :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, mk_err := os.make_directory_temp("", "mimir-verify-preval-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_write_file(t, tmp_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+	orig_src := "export function f():number{let x=1;return x}\n"
+	_write_file(t, tmp_dir, {"src", "app.ts"}, orig_src, alloc)
+	app_path, _ := os.join_path({tmp_dir, "src", "app.ts"}, alloc)
+	defer delete(app_path, alloc)
+
+	// 1. Missing `css-order.toml` with `mimir verify --fix` -> exit 2 AND ZERO disk mutation!
+	bad_css_order_cfg, _ := strings.replace_all(_verify_test_mimir_toml(false), `css_order = ""`, `css_order = ".mimir/fmt/missing-css-order.toml"`, alloc)
+	defer delete(bad_css_order_cfg, alloc)
+	_write_file(t, tmp_dir, {"mimir.toml"}, bad_css_order_cfg, alloc)
+	_write_file(t, tmp_dir, {"tsconfig.json"}, `{"compilerOptions":{"strict":true}}` + "\n", alloc)
+	{
+		c := _run_capture({"verify", "--fix"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		disk, _ := os.read_entire_file(app_path, alloc)
+		defer delete(disk, alloc)
+		testing.expect_value(t, string(disk), orig_src)
+	}
+
+	// 2. Missing `tsconfig.json` in scoped mode (`mimir verify --fix src/app.ts` AND `mimir check src/app.ts`) -> exit 2 & ZERO disk mutation!
+	_write_file(t, tmp_dir, {"mimir.toml"}, _verify_test_mimir_toml(false), alloc)
+	ts_path, _ := os.join_path({tmp_dir, "tsconfig.json"}, alloc)
+	defer delete(ts_path, alloc)
+	_ = os.remove(ts_path)
+	{
+		c_v := _run_capture({"verify", "--fix", "src/app.ts"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_v)
+		testing.expect_value(t, c_v.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_v.stderr, "tsconfig not found"))
+		disk, _ := os.read_entire_file(app_path, alloc)
+		defer delete(disk, alloc)
+		testing.expect_value(t, string(disk), orig_src)
+
+		c_c := _run_capture({"check", "src/app.ts"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_c)
+		testing.expect_value(t, c_c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_c.stderr, "tsconfig not found"))
+	}
+
+	// 3. Negative dedup tests:
+	//    (a) Same-line lint error + type error BOTH survive.
+	//    (b) Svelte H5250 semantic warning + parse error on same line BOTH survive.
+	//    (c) JS parse error on line 1 + CSS parse error on line 1 BOTH survive.
+	//    (d) Distinct diagnostics sharing (file, line, col, code) with different tags BOTH survive.
+	{
+		collector: _Verify_Diag_Collector
+		testing.expect(t, _verify_collector_init(&collector, false, alloc))
+		defer _verify_collector_destroy(&collector)
+
+		sf_ts, _ := source.from_string(sp.SOURCE_ID_FIRST, "src/both.ts", "const x: number = \"a\";\n", {})
+		d_type := diag.Diagnostic{
+			span      = sp.from_bounds(6, 7),
+			source_id = sp.SOURCE_ID_FIRST,
+			code      = diag.DIAG_T_TYPE_NOT_ASSIGNABLE,
+			severity  = .Error,
+			tag       = "type_not_assignable",
+		}
+		d_lint := diag.Diagnostic{
+			span      = sp.from_bounds(6, 7),
+			source_id = sp.SOURCE_ID_FIRST,
+			code      = diag.Diag_Code(10018),
+			severity  = .Error,
+			tag       = "throw-new-error",
+		}
+		testing.expect(t, _verify_collector_push_diag(&collector, .Check, &d_type, &sf_ts, nil, alloc))
+		testing.expect(t, _verify_collector_push_diag(&collector, .Lint, &d_lint, &sf_ts, nil, alloc))
+
+		// Svelte H5250 semantic warning + H5003 parse error on same line 1 -> BOTH survive!
+		sf_sv, _ := source.from_string(sp.Source_Id(2), "src/Comp.svelte", "<style>.x{}</style>\n", {})
+		d_sv_parse := diag.Diagnostic{
+			span      = sp.from_bounds(0, 1),
+			source_id = sp.Source_Id(2),
+			code      = diag.Diag_Code(5003),
+			severity  = .Error,
+			tag       = "svelte.unclosed_tag",
+		}
+		d_sv_sem := diag.Diagnostic{
+			span      = sp.from_bounds(7, 9),
+			source_id = sp.Source_Id(2),
+			code      = diag.Diag_Code(5250),
+			severity  = .Warning,
+			tag       = "svelte.unused_css_selector",
+		}
+		testing.expect(t, _verify_collector_push_diag(&collector, .Fmt, &d_sv_parse, &sf_sv, nil, alloc))
+		testing.expect(t, _verify_collector_push_diag(&collector, .Check, &d_sv_sem, &sf_sv, nil, alloc))
+
+		// JS parse error (P1001) + CSS parse error (C8200) on line 1 of same file -> different domains, BOTH survive!
+		d_js_p := diag.Diagnostic{
+			span      = sp.from_bounds(0, 1),
+			source_id = sp.Source_Id(2),
+			code      = diag.DIAG_P_UNEXPECTED_TOKEN,
+			severity  = .Error,
+			tag       = "unexpected_token",
+		}
+		d_css_p := diag.Diagnostic{
+			span      = sp.from_bounds(0, 1),
+			source_id = sp.Source_Id(2),
+			code      = diag.Diag_Code(8200),
+			severity  = .Error,
+			tag       = "css.unexpected_token",
+		}
+		testing.expect(t, _verify_collector_push_diag(&collector, .Check, &d_js_p, &sf_sv, nil, alloc))
+		testing.expect(t, _verify_collector_push_diag(&collector, .Fmt, &d_css_p, &sf_sv, nil, alloc))
+
+		// Two plugins sharing X18001 at exact same (file, line, col) with different tags -> BOTH survive!
+		d_p1 := diag.Diagnostic{
+			span      = sp.from_bounds(0, 1),
+			source_id = sp.SOURCE_ID_FIRST,
+			code      = diag.Diag_Code(18001),
+			severity  = .Error,
+			tag       = "plugin/alpha",
+		}
+		d_p2 := diag.Diagnostic{
+			span      = sp.from_bounds(0, 1),
+			source_id = sp.SOURCE_ID_FIRST,
+			code      = diag.Diag_Code(18001),
+			severity  = .Error,
+			tag       = "plugin/beta",
+		}
+		testing.expect(t, _verify_collector_push_diag(&collector, .Lint, &d_p1, &sf_ts, nil, alloc))
+		testing.expect(t, _verify_collector_push_diag(&collector, .Lint, &d_p2, &sf_ts, nil, alloc))
+
+		sb: strings.Builder
+		strings.builder_init(&sb, alloc)
+		defer strings.builder_destroy(&sb)
+		summary := _Verify_Summary{scope = .Full}
+		ec := _verify_dedup_and_emit(&collector, &summary, strings.to_writer(&sb), false, alloc)
+		testing.expect_value(t, ec, Exit_Code.Ok)
+		out := strings.to_string(sb)
+		testing.expect(t, strings.contains(out, "type_not_assignable"))
+		testing.expect(t, strings.contains(out, "throw-new-error"))
+		testing.expect(t, strings.contains(out, "svelte.unclosed_tag"))
+		testing.expect(t, strings.contains(out, "svelte.unused_css_selector"))
+		testing.expect(t, strings.contains(out, "unexpected_token"))
+		testing.expect(t, strings.contains(out, "css.unexpected_token"))
+		testing.expect(t, strings.contains(out, "plugin/alpha"))
+		testing.expect(t, strings.contains(out, "plugin/beta"))
+		testing.expect_value(t, summary.total_errors, 7)
+		testing.expect_value(t, summary.total_warnings, 1)
 	}
 }

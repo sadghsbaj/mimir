@@ -13,9 +13,10 @@ import "mimir:source"
 import sp "mimir:span"
 import ir "mimir_fmt:ir"
 import lint_core "mimir_lint:core"
+import lint_plugin "mimir_lint:plugin"
 import mimir_map "mimir_map:."
 import config "../config"
-import json "../json"
+import mimir_lint "../lint"
 import workspace "../workspace"
 
 // =============================================================================
@@ -55,40 +56,61 @@ _Verify_Scope :: enum u8 {
 }
 
 @(private = "file")
+_Verify_Escalation_Reason :: enum u8 {
+	None = 0,
+	Config_Or_Manifest,
+	Deleted_Or_Renamed,
+	Map_Unavailable,
+}
+
+@(private = "file")
+_Verify_Parse_Domain :: enum u8 {
+	None    = 0,
+	JS_TS   = 1,
+	Host    = 2,
+	CSS     = 3,
+	Data    = 4,
+	Generic = 5,
+}
+
+@(private = "package")
 _Verify_Summary :: struct {
-	ok:              bool,
-	scope:           _Verify_Scope,
-	escalated:       bool,
-	zero_changed:    bool,
-	changed_files:   int,
-	impacted_files:  int,
-	fmt_unformatted: int,
-	fmt_errors:      int,
-	check_errors:    int,
-	lint_errors:     int,
-	lint_warnings:   int,
-	total_errors:    int,
-	total_warnings:  int,
-	fixed_lint:      int,
-	fixed_fmt:       int,
-	unused_skipped:  bool,
+	ok:                bool,
+	scope:             _Verify_Scope,
+	escalated:         bool,
+	escalation_reason: _Verify_Escalation_Reason,
+	zero_changed:      bool,
+	changed_files:     int,
+	impacted_files:    int,
+	fmt_unformatted:   int,
+	fmt_errors:        int,
+	check_errors:      int,
+	lint_errors:       int,
+	lint_warnings:     int,
+	total_errors:      int,
+	total_warnings:    int,
+	fixed_lint:        int,
+	fixed_fmt:         int,
+	unused_skipped:    bool,
 }
 
 @(private = "file")
 _Verify_Exact_Key :: struct {
-	file: string,
-	line: u32,
-	col:  u32,
-	code: diag.Diag_Code,
+	file:     string,
+	line:     u32,
+	col:      u32,
+	code:     diag.Diag_Code,
+	rendered: string,
 }
 
 @(private = "file")
-_Verify_File_Line_Key :: struct {
-	file: string,
-	line: u32,
+_Verify_File_Line_Domain_Key :: struct {
+	file:   string,
+	line:   u32,
+	domain: _Verify_Parse_Domain,
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _verify_collector_init :: proc(
 	c: ^_Verify_Diag_Collector,
 	json_mode: bool,
@@ -110,7 +132,7 @@ _verify_collector_init :: proc(
 	return true
 }
 
-@(private = "file")
+@(private = "package")
 _verify_collector_destroy :: proc(c: ^_Verify_Diag_Collector) {
 	delete(c.items)
 	arena.destroy(&c.text_arena)
@@ -434,6 +456,12 @@ _cmd_verify :: proc(
 		return .Usage_Or_Config
 	}
 
+	// Pre-validate all enabled sub-phase configurations (fmt order files, check tsconfig/lib_dir,
+	// lint rules/plugins) BEFORE Phase 1 `--fix` writes any files to disk!
+	if pre_code := _prevalidate_verify_phases(&cfg, run_fmt, run_check, run_lint, json_mode, io_ctx, allocator); pre_code != .Ok {
+		return pre_code
+	}
+
 	effective_threads := threads_override if has_threads_override else cfg.workspace.threads
 
 	// 2. Resolve verification scope (Full / Changed + blast-radius / Explicit Paths).
@@ -475,6 +503,7 @@ _cmd_verify :: proc(
 		summary.changed_files = changed_res.changed_files
 		summary.impacted_files = changed_res.impacted_files
 		summary.escalated = changed_res.escalated
+		summary.escalation_reason = changed_res.escalation_reason
 
 		if changed_res.escalated {
 			summary.scope = .Full
@@ -725,14 +754,111 @@ _cmd_verify :: proc(
 }
 
 // =============================================================================
+// Sub-Phase Pre-Validation (Fail-Fast Before Any `--fix` Writes to Disk)
+// =============================================================================
+
+@(private = "file", require_results)
+_prevalidate_verify_phases :: proc(
+	cfg: ^config.Config,
+	run_fmt: bool,
+	run_check: bool,
+	run_lint: bool,
+	json_mode: bool,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	if run_fmt {
+		order_reg, order_code := _load_and_validate_fmt_orders(
+			cfg,
+			io_ctx,
+			json_mode,
+			emit_notices = false,
+			allocator = allocator,
+		)
+		_fmt_order_registry_destroy(&order_reg)
+		if order_code != .Ok {
+			return order_code
+		}
+	}
+
+	if run_check {
+		if len(cfg.check.tsconfig) > 0 {
+			ts_path, ts_owned, ts_ok := _resolve_path_from_dir(cfg.project_root, cfg.check.tsconfig, allocator)
+			if !ts_ok {
+				_write_err_line(io_ctx.stderr, "error: failed to resolve check.tsconfig path")
+				return .IO_Error
+			}
+			defer if ts_owned {
+				delete(ts_path, allocator)
+			}
+			if !os.is_file(ts_path) {
+				_write_err_line(io_ctx.stderr, "error: tsconfig not found: '", ts_path, "'")
+				return .Usage_Or_Config
+			}
+		}
+		if len(cfg.check.lib_dir) > 0 {
+			lib_path, lib_owned, lib_ok := _resolve_path_from_dir(cfg.project_root, cfg.check.lib_dir, allocator)
+			if !lib_ok {
+				_write_err_line(io_ctx.stderr, "error: failed to resolve check.lib_dir")
+				return .IO_Error
+			}
+			defer if lib_owned {
+				delete(lib_path, allocator)
+			}
+			if !os.is_directory(lib_path) {
+				_write_err_line(io_ctx.stderr, "error: check.lib_dir does not exist or is not a directory: '", lib_path, "'")
+				return .Usage_Or_Config
+			}
+		}
+	}
+
+	if run_lint {
+		rule_bag: diag.Diag_Bag
+		if diag.bag_init(&rule_bag, diag.Bag_Options{unlimited = true}, allocator) != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		defer diag.bag_destroy(&rule_bag)
+
+		if !mimir_lint.validate_config_rules(cfg, &rule_bag) {
+			fmt_err := diag.format_bag_jsonl(io_ctx.stdout, &rule_bag, &cfg.sf) if json_mode else diag.format_bag_compact(io_ctx.stdout, &rule_bag, &cfg.sf)
+			if fmt_err != .None {
+				return .IO_Error
+			}
+			return .Usage_Or_Config
+		}
+
+		plug_errs, pe_err := make([dynamic]lint_plugin.Plugin_Load_Error, 0, 4, allocator)
+		if pe_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		defer lint_plugin.plugin_load_errors_destroy(&plug_errs, allocator)
+
+		plug_opts := lint_plugin.default_plugin_host_options(cfg.project_root, cfg.lint.plugins)
+		plugin_host, plug_ok := lint_plugin.plugin_host_load(plug_opts, &plug_errs, allocator)
+		lint_plugin.plugin_host_destroy(&plugin_host)
+		if !plug_ok {
+			if _render_plugin_load_errors(plug_errs[:], io_ctx, json_mode) != .None {
+				return .IO_Error
+			}
+			return .Usage_Or_Config
+		}
+	}
+
+	return .Ok
+}
+
+// =============================================================================
 // Git `--changed` + `mimir map` Blast-Radius Scoping
 // =============================================================================
 
 @(private = "file")
 _Changed_Scope_Result :: struct {
-	changed_files:  int,
-	impacted_files: int,
-	escalated:      bool,
+	changed_files:     int,
+	impacted_files:    int,
+	escalated:         bool,
+	escalation_reason: _Verify_Escalation_Reason,
 }
 
 @(private = "file", require_results)
@@ -804,7 +930,9 @@ _resolve_changed_scope :: proc(
 		return {}, .IO_Error
 	}
 
-	// 3. Optionally collect committed changes in `<base>...HEAD` via `git diff --name-only -z`.
+	// 3. Optionally collect committed changes in `<base>...HEAD` via `git diff`.
+	// Always pass `--no-relative` (immune to `git config diff.relative true` in monorepos)
+	// and `--no-renames` (always emits old paths of committed renames so deletions escalate cleanly).
 	diff_stdout: []u8
 	diff_stderr: []u8
 	defer delete(diff_stdout, allocator)
@@ -820,7 +948,7 @@ _resolve_changed_scope :: proc(
 
 		d_state, d_out, d_err_bytes, d_err := os.process_exec(os.Process_Desc{
 			working_dir = cfg.project_root,
-			command     = []string{"git", "diff", "--name-only", "-z", diff_range, "--"},
+			command     = []string{"git", "diff", "--no-relative", "--no-renames", "--name-only", "-z", diff_range, "--"},
 		}, allocator)
 		diff_stdout = d_out
 		diff_stderr = d_err_bytes
@@ -914,9 +1042,10 @@ _resolve_changed_scope :: proc(
 		}
 		seen_all[owned_rel] = {}
 
-		// Safety escalation checked BEFORE include/ignore filters so config/manifest edits always escalate.
-		if _is_escalation_file(owned_rel) {
+		// Safety escalation checked BEFORE include/ignore filters so config/manifest/plugin edits always escalate.
+		if _is_escalation_file(cfg, owned_rel) {
 			res.escalated = true
+			res.escalation_reason = .Config_Or_Manifest
 		}
 
 		if workspace.glob_set_matches(&ignore_set, owned_rel, false) {
@@ -934,6 +1063,12 @@ _resolve_changed_scope :: proc(
 		is_existing_file := os.is_file(abs_candidate)
 		delete(abs_candidate, allocator)
 		if !is_existing_file {
+			// A workspace-included file was deleted or renamed away: escalate to full workspace
+			// so broken importers are ALWAYS caught even on a cold `.mimir/cache`.
+			res.escalated = true
+			if res.escalation_reason == .None {
+				res.escalation_reason = .Deleted_Or_Renamed
+			}
 			continue
 		}
 
@@ -954,145 +1089,99 @@ _resolve_changed_scope :: proc(
 		return res, .Ok
 	}
 
-	// 5. Expand reverse dependents (blast radius) via `mimir map` (`run_impact`).
-	impacted_set, is_err := make(map[string]struct{}, 32, allocator)
-	if is_err != .None {
-		_write_err_line(io_ctx.stderr, "error: out of memory")
-		return {}, .IO_Error
-	}
-	defer delete(impacted_set)
-
-	impacted_rels, ir_err := make([dynamic]string, 0, 16, allocator)
-	if ir_err != .None {
-		_write_err_line(io_ctx.stderr, "error: out of memory")
-		return {}, .IO_Error
-	}
-	defer delete(impacted_rels)
-
+	// 5. Expand reverse dependents (blast radius) in ONE synced session via `mimir_map.collect_impacted_files`.
 	map_opts := mimir_map.Map_Options{
 		project_root = cfg.project_root,
 		cfg          = cfg,
 		threads      = effective_threads,
 	}
 
-	impact_sb: strings.Builder
-	strings.builder_init(&impact_sb, allocator)
-	defer strings.builder_destroy(&impact_sb)
+	raw_impacted, readonly_stale, map_err := mimir_map.collect_impacted_files(
+		map_opts,
+		changed_rels[:],
+		10,
+		allocator,
+	)
+	defer {
+		for s in raw_impacted {
+			delete(s, allocator)
+		}
+		delete(raw_impacted, allocator)
+	}
 
-	json_arena: arena.Arena
-	if ja_err := arena.init(&json_arena, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 128 * mem.Kilobyte,
-	}); ja_err != nil {
+	if map_err == .DB_Error || map_err == .Lock_Error || map_err == .Schema_Invalid || readonly_stale {
+		_write_err_line(
+			io_ctx.stderr,
+			"warning: mimir map cache unavailable or read-only; escalating verify to full workspace",
+		)
+		res.escalated = true
+		res.escalation_reason = .Map_Unavailable
+		return res, .Ok
+	}
+	if map_err != .None {
+		_write_err_line(io_ctx.stderr, "error: failed to compute blast radius via mimir map")
+		return {}, .IO_Error
+	}
+
+	impacted_set, is_err := make(map[string]struct{}, max(16, len(raw_impacted) * 2), allocator)
+	if is_err != .None {
 		_write_err_line(io_ctx.stderr, "error: out of memory")
 		return {}, .IO_Error
 	}
-	defer arena.destroy(&json_arena)
+	defer delete(impacted_set)
 
-	for rel in changed_rels {
-		strings.builder_reset(&impact_sb)
-		map_err := mimir_map.run_impact(
-			strings.to_writer(&impact_sb),
-			map_opts,
-			mimir_map.Impact_Options{
-				target = rel,
-				depth  = 10,
-				limit  = 10_000,
-				format = .Json,
-			},
-			allocator,
-		)
-		if map_err == .Not_Found {
-			// File is not indexed by mimir map (e.g. non-code file); skip impact lookup.
+	impacted_rels, ir_err := make([dynamic]string, 0, len(raw_impacted), allocator)
+	if ir_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return {}, .IO_Error
+	}
+	defer delete(impacted_rels)
+
+	for imp_path in raw_impacted {
+		if len(imp_path) == 0 {
 			continue
 		}
-		if map_err != .None {
-			_write_err_line(io_ctx.stderr, "error: failed to compute blast radius via mimir map for '", rel, "'")
+		norm_imp, imp_escaped, imp_ok := _normalize_path_within_root(imp_path, cfg.project_root, cfg.project_root, allocator)
+		if !imp_ok {
+			_write_err_line(io_ctx.stderr, "error: failed to resolve impacted path '", imp_path, "'")
 			return {}, .IO_Error
 		}
+		defer if len(norm_imp) > 0 {
+			delete(norm_imp, allocator)
+		}
+		if imp_escaped || len(norm_imp) == 0 {
+			continue
+		}
+		if _, in_changed := changed_set[norm_imp]; in_changed {
+			continue
+		}
+		if _, in_imp := impacted_set[norm_imp]; in_imp {
+			continue
+		}
+		if workspace.glob_set_matches(&ignore_set, norm_imp, false) {
+			continue
+		}
 
-		raw_jsonl := strings.to_string(impact_sb)
-		line_start := 0
-		for idx := 0; idx <= len(raw_jsonl); idx += 1 {
-			if idx < len(raw_jsonl) && raw_jsonl[idx] != '\n' {
-				continue
-			}
-			line := raw_jsonl[line_start:idx]
-			line_start = idx + 1
-			if len(line) == 0 {
-				continue
-			}
-			if line[len(line) - 1] == '\r' {
-				line = line[:len(line) - 1]
-			}
-			if len(line) == 0 {
-				continue
-			}
+		abs_imp, ai_err := os.join_path({cfg.project_root, norm_imp}, allocator)
+		if ai_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return {}, .IO_Error
+		}
+		imp_exists := os.is_file(abs_imp)
+		delete(abs_imp, allocator)
+		if !imp_exists {
+			continue
+		}
 
-			arena.reset(&json_arena)
-			sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "impact.jsonl", line, {})
-			if sf_err != nil {
-				continue
-			}
-			parsed := json.parse(&json_arena, &sf)
-			if parsed.has_errors || parsed.doc == nil || !parsed.doc.has_root {
-				continue
-			}
-			obj, obj_ok := json.value_object(&parsed.doc.root)
-			if !obj_ok {
-				continue
-			}
-			row_type, type_ok := json.object_get_string(obj, "type")
-			if !type_ok || (row_type != "direct" && row_type != "transitive") {
-				continue
-			}
-			imp_path, path_ok := json.object_get_string(obj, "path")
-			if !path_ok || len(imp_path) == 0 {
-				continue
-			}
-
-			norm_imp, imp_escaped, imp_ok := _normalize_path_within_root(imp_path, cfg.project_root, cfg.project_root, allocator)
-			if !imp_ok {
-				_write_err_line(io_ctx.stderr, "error: failed to resolve impacted path '", imp_path, "'")
-				return {}, .IO_Error
-			}
-			defer if len(norm_imp) > 0 {
-				delete(norm_imp, allocator)
-			}
-			if imp_escaped || len(norm_imp) == 0 {
-				continue
-			}
-			if _, in_changed := changed_set[norm_imp]; in_changed {
-				continue
-			}
-			if _, in_imp := impacted_set[norm_imp]; in_imp {
-				continue
-			}
-			if workspace.glob_set_matches(&ignore_set, norm_imp, false) {
-				continue
-			}
-
-			abs_imp, ai_err := os.join_path({cfg.project_root, norm_imp}, allocator)
-			if ai_err != .None {
-				_write_err_line(io_ctx.stderr, "error: out of memory")
-				return {}, .IO_Error
-			}
-			imp_exists := os.is_file(abs_imp)
-			delete(abs_imp, allocator)
-			if !imp_exists {
-				continue
-			}
-
-			owned_imp, oi_err := arena.alloc_string(scope_arena, norm_imp)
-			if oi_err != nil {
-				_write_err_line(io_ctx.stderr, "error: out of memory")
-				return {}, .IO_Error
-			}
-			impacted_set[owned_imp] = {}
-			if _, a_err := append(&impacted_rels, owned_imp); a_err != .None {
-				_write_err_line(io_ctx.stderr, "error: out of memory")
-				return {}, .IO_Error
-			}
+		owned_imp, oi_err := arena.alloc_string(scope_arena, norm_imp)
+		if oi_err != nil {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return {}, .IO_Error
+		}
+		impacted_set[owned_imp] = {}
+		if _, a_err := append(&impacted_rels, owned_imp); a_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return {}, .IO_Error
 		}
 	}
 
@@ -1153,7 +1242,6 @@ _parse_git_status_porcelain_z :: proc(
 	n := len(data)
 	i := 0
 	for i < n {
-		// Find NUL terminator for the current entry.
 		end := i
 		for end < n && data[end] != 0 {
 			end += 1
@@ -1215,14 +1303,69 @@ _parse_nul_delimited_paths :: proc(
 	return true
 }
 
+@(private = "file", require_results)
+_cfg_rel_path_matches :: proc "contextless" (cfg_path: string, rel_path: string) -> bool {
+	if len(cfg_path) == 0 || len(rel_path) == 0 {
+		return false
+	}
+	start := 0
+	for start + 1 < len(cfg_path) && cfg_path[start] == '.' && (cfg_path[start + 1] == '/' || cfg_path[start + 1] == '\\') {
+		start += 2
+	}
+	trimmed := cfg_path[start:]
+	if len(trimmed) != len(rel_path) {
+		return false
+	}
+	for i in 0 ..< len(trimmed) {
+		c := '/' if trimmed[i] == '\\' else trimmed[i]
+		if c != rel_path[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // Returns true when changing `rel_path` requires full-workspace verification safety escalation.
 @(private = "file", require_results)
-_is_escalation_file :: proc(rel_path: string) -> bool {
+_is_escalation_file :: proc(cfg: ^config.Config, rel_path: string) -> bool {
 	if len(rel_path) == 0 {
 		return false
 	}
 	if strings.has_prefix(rel_path, ".mimir/fmt/") && strings.has_suffix(rel_path, ".toml") {
 		return true
+	}
+	if strings.has_prefix(rel_path, ".mimir/plugins/") && strings.has_suffix(rel_path, ".odin") {
+		return true
+	}
+
+	if cfg != nil {
+		if cfg.has_check && _cfg_rel_path_matches(cfg.check.tsconfig, rel_path) {
+			return true
+		}
+		if cfg.has_fmt {
+			if _cfg_rel_path_matches(cfg.fmt.css_order, rel_path) ||
+			   _cfg_rel_path_matches(cfg.fmt.import_order, rel_path) {
+				return true
+			}
+		}
+		if cfg.has_lint {
+			for p in cfg.lint.plugins {
+				if _cfg_rel_path_matches(p, rel_path) {
+					return true
+				}
+			}
+		}
+		for ov in cfg.overrides {
+			if !ov.has_fmt {
+				continue
+			}
+			if ov.fmt.has_css_order && _cfg_rel_path_matches(ov.fmt.css_order, rel_path) {
+				return true
+			}
+			if ov.fmt.has_import_order && _cfg_rel_path_matches(ov.fmt.import_order, rel_path) {
+				return true
+			}
+		}
 	}
 
 	base := rel_path
@@ -1249,33 +1392,44 @@ _is_escalation_file :: proc(rel_path: string) -> bool {
 // Diagnostic Deduplication & Output Rendering
 // =============================================================================
 
+// Classify parser-only diagnostic codes into their language domain so cross-phase
+// parse deduplication NEVER suppresses semantic diagnostics (e.g. H5250, H5750+, C8600+)
+// and NEVER collides across distinct embedded languages on the same line (e.g. JS vs CSS).
 @(private = "file", require_results)
-_is_parse_error_code :: proc "contextless" (code: diag.Diag_Code) -> bool {
+_parse_error_domain :: proc "contextless" (code: diag.Diag_Code) -> _Verify_Parse_Domain {
 	raw := u16(code)
 	if raw == 0 {
-		return false
+		return .None
 	}
-	// L0001..L0999 (lexer) and P1001..P1999 (JS/TS/JSX parser).
+	// L0001..L0999 (JS/TS lexer) and P1001..P1999 (JS/TS/JSX parser).
 	if raw < 2000 {
-		return true
+		return .JS_TS
 	}
 	// T3001..T3099 (TS syntax parser errors; excludes T3101+ typechecker errors).
 	if raw >= 3000 && raw < 3100 {
-		return true
+		return .JS_TS
 	}
-	// H5000..H5999 (HTML/Svelte/Astro parser errors).
-	if raw >= 5000 && raw < 6000 {
-		return true
+	// H5000..H5149 (Svelte parse; excludes H5150..H5299 runes & unused-CSS semantic warnings).
+	if raw >= 5000 && raw < 5150 {
+		return .Host
 	}
-	// F6001 (formatter parse error; excludes F6006 not-formatted).
+	// H5600..H5749 (Astro parse; excludes H5750..H5899 directive & unused-CSS semantic warnings).
+	if raw >= 5600 && raw < 5750 {
+		return .Host
+	}
+	// F6001 (formatter generic parse fallback; excludes F6006 not-formatted).
 	if code == ir.DIAG_F_PARSE_ERROR {
-		return true
+		return .Generic
 	}
-	// M7000..M7999 (markup/data parser errors) and C8000..C8999 (CSS parser errors).
-	if raw >= 7000 && raw < 9000 {
-		return true
+	// M7000..M7999 (JSON/TOML/YAML/XML/MD/HTML parser errors).
+	if raw >= 7000 && raw < 8000 {
+		return .Data
 	}
-	return false
+	// C8001..C8299 (CSS lexer/parser errors; excludes C8600..C8899 semantic diagnostics).
+	if raw >= 8001 && raw < 8300 {
+		return .CSS
+	}
+	return .None
 }
 
 @(private = "file", require_results)
@@ -1291,7 +1445,7 @@ _parse_phase_priority :: proc "contextless" (p: _Verify_Phase) -> u8 {
 	return 0
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _verify_dedup_and_emit :: proc(
 	collector: ^_Verify_Diag_Collector,
 	summary: ^_Verify_Summary,
@@ -1301,9 +1455,9 @@ _verify_dedup_and_emit :: proc(
 ) -> Exit_Code {
 	n := len(collector.items)
 	if n > 0 {
-		// Pass 1: Determine highest-priority phase per (file, line) for parse errors,
-		// and detect files with concrete (line > 0) parse errors.
-		best_parse_phase, bp_err := make(map[_Verify_File_Line_Key]_Verify_Phase, max(16, n), allocator)
+		// Pass 1: Determine highest-priority phase per (file, line, domain) for parse errors,
+		// and detect files with concrete (line > 0, non-generic) parse errors.
+		best_parse_phase, bp_err := make(map[_Verify_File_Line_Domain_Key]_Verify_Phase, max(16, n), allocator)
 		if bp_err != .None {
 			return .IO_Error
 		}
@@ -1316,18 +1470,23 @@ _verify_dedup_and_emit :: proc(
 		defer delete(concrete_parse_files)
 
 		for &item in collector.items {
-			if !_is_parse_error_code(item.code) {
+			dom := _parse_error_domain(item.code)
+			if dom == .None || dom == .Generic {
 				continue
 			}
 			if item.line > 0 {
 				concrete_parse_files[item.file] = {}
-				fl_key := _Verify_File_Line_Key{file = item.file, line = item.line}
-				if prev, exists := best_parse_phase[fl_key]; exists {
+				fld_key := _Verify_File_Line_Domain_Key{
+					file   = item.file,
+					line   = item.line,
+					domain = dom,
+				}
+				if prev, exists := best_parse_phase[fld_key]; exists {
 					if _parse_phase_priority(item.phase) > _parse_phase_priority(prev) {
-						best_parse_phase[fl_key] = item.phase
+						best_parse_phase[fld_key] = item.phase
 					}
 				} else {
-					best_parse_phase[fl_key] = item.phase
+					best_parse_phase[fld_key] = item.phase
 				}
 			}
 		}
@@ -1340,24 +1499,28 @@ _verify_dedup_and_emit :: proc(
 		defer delete(seen_exact)
 
 		for &item in collector.items {
-			if _is_parse_error_code(item.code) {
-				if item.line == 0 && item.code == ir.DIAG_F_PARSE_ERROR {
-					if _, has_concrete := concrete_parse_files[item.file]; has_concrete {
-						continue
-					}
-				} else if item.line > 0 {
-					fl_key := _Verify_File_Line_Key{file = item.file, line = item.line}
-					if best_p, ok := best_parse_phase[fl_key]; ok && best_p != item.phase {
-						continue
-					}
+			dom := _parse_error_domain(item.code)
+			if dom == .Generic {
+				if _, has_concrete := concrete_parse_files[item.file]; has_concrete {
+					continue
+				}
+			} else if dom != .None && item.line > 0 {
+				fld_key := _Verify_File_Line_Domain_Key{
+					file   = item.file,
+					line   = item.line,
+					domain = dom,
+				}
+				if best_p, ok := best_parse_phase[fld_key]; ok && best_p != item.phase {
+					continue
 				}
 			}
 
 			exact_key := _Verify_Exact_Key{
-				file = item.file,
-				line = item.line,
-				col  = item.col,
-				code = item.code,
+				file     = item.file,
+				line     = item.line,
+				col      = item.col,
+				code     = item.code,
+				rendered = item.rendered,
 			}
 			if _, dup := seen_exact[exact_key]; dup {
 				continue
@@ -1401,6 +1564,20 @@ _verify_dedup_and_emit :: proc(
 }
 
 @(private = "file", require_results)
+_escalation_reason_text :: proc "contextless" (r: _Verify_Escalation_Reason) -> string {
+	switch r {
+	case .Config_Or_Manifest:
+		return "config/manifest changed"
+	case .Deleted_Or_Renamed:
+		return "deleted/renamed file"
+	case .Map_Unavailable:
+		return "map cache unavailable/read-only"
+	case .None:
+	}
+	return "config/manifest changed"
+}
+
+@(private = "file", require_results)
 _write_verify_summary :: proc(
 	w: io.Writer,
 	s: ^_Verify_Summary,
@@ -1431,6 +1608,8 @@ _write_verify_summary :: proc(
 		_write_str(w, strconv.write_int(num_buf[:], i64(s.impacted_files), 10)) or_return
 		_write_str(w, `,"fmt_unformatted":`) or_return
 		_write_str(w, strconv.write_int(num_buf[:], i64(s.fmt_unformatted), 10)) or_return
+		_write_str(w, `,"fmt_errors":`) or_return
+		_write_str(w, strconv.write_int(num_buf[:], i64(s.fmt_errors), 10)) or_return
 		_write_str(w, `,"check_errors":`) or_return
 		_write_str(w, strconv.write_int(num_buf[:], i64(s.check_errors), 10)) or_return
 		_write_str(w, `,"lint_errors":`) or_return
@@ -1466,7 +1645,9 @@ _write_verify_summary :: proc(
 		_write_str(w, " impacted)") or_return
 	}
 	if s.escalated {
-		_write_str(w, ", escalated=true (reason: config/manifest changed)") or_return
+		_write_str(w, ", escalated=true (reason: ") or_return
+		_write_str(w, _escalation_reason_text(s.escalation_reason)) or_return
+		_write_str(w, ")") or_return
 	}
 
 	_write_str(w, ", fmt=") or_return
