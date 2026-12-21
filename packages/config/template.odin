@@ -13,10 +13,19 @@ import sp "mimir:span"
 MANAGED_TEMPLATE_HASH_PREFIX :: "# mimir-template-sha256: "
 
 @(private = "file")
+_DEFAULT_MIMIR_CONFIG_TEMPLATE :: #load("../../templates/mimir.toml", string)
+
+@(private = "file")
 _DEFAULT_CSS_ORDER_TEMPLATE :: #load("../../templates/fmt/css-order.toml", string)
 
 @(private = "file")
 _DEFAULT_IMPORT_ORDER_TEMPLATE :: #load("../../templates/fmt/import-order.toml", string)
+
+// Return the compile-time embedded canonical mimir.toml template (`templates/mimir.toml`).
+@(require_results)
+default_mimir_config_template :: proc "contextless" () -> string {
+	return _DEFAULT_MIMIR_CONFIG_TEMPLATE
+}
 
 // Return the compile-time embedded canonical CSS property order template (`templates/fmt/css-order.toml`).
 @(require_results)
@@ -93,12 +102,146 @@ load_central_template :: proc(
 	return string(raw), true
 }
 
+// Outcome of resolving a canonical mimir.toml template via resolve_mimir_config_template.
+Template_Load_Status :: enum u8 {
+	Ok        = 0,
+	Not_Found = 1,
+	Too_Large = 2,
+	IO_Error  = 3,
+}
+
+// Resolved canonical mimir.toml template content along with its true source path/label.
+// Caller must destroy via resolved_template_destroy.
+Resolved_Template :: struct {
+	content:       string,
+	source_label:  string, // explicit path, central ~/.config/mimir/mimir.toml path, or "<embedded:templates/mimir.toml>"
+	content_owned: bool,
+	label_owned:   bool,
+	status:        Template_Load_Status,
+	err_detail:    string,
+	allocator:     mem.Allocator,
+}
+
+// Release all memory owned by rt and zero rt.
+resolved_template_destroy :: proc(rt: ^Resolved_Template) {
+	if rt == nil {
+		return
+	}
+	if rt.allocator.procedure != nil {
+		if rt.content_owned && len(rt.content) > 0 {
+			delete(rt.content, rt.allocator)
+		}
+		if rt.label_owned && len(rt.source_label) > 0 {
+			delete(rt.source_label, rt.allocator)
+		}
+	}
+	rt^ = {}
+}
+
+// Resolve canonical mimir.toml template content and its real source label:
+//   - If explicit_template_path != "", read that exact file (failing if missing/dir/oversized/unreadable).
+//   - Otherwise check $XDG_CONFIG_HOME/mimir/mimir.toml or $HOME/.config/mimir/mimir.toml, returning
+//     its actual path as source_label if readable and within size limits.
+//   - Otherwise fall back cleanly to the compile-time embedded templates/mimir.toml.
+// Caller must destroy returned Resolved_Template via resolved_template_destroy.
+@(require_results)
+resolve_mimir_config_template :: proc(
+	explicit_template_path: string = "",
+	allocator: mem.Allocator = context.allocator,
+) -> Resolved_Template {
+	rt := Resolved_Template{allocator = allocator}
+
+	if len(explicit_template_path) == 0 {
+		if central_path, has_central := default_template_path(allocator); has_central {
+			fi, stat_err := os.stat(central_path, allocator)
+			if stat_err == nil {
+				ftype := fi.type
+				fsize := fi.size
+				os.file_info_delete(fi, allocator)
+				if ftype != .Directory && fsize <= MAX_CONFIG_FILE_BYTES {
+					if raw, read_err := os.read_entire_file(central_path, allocator); read_err == nil {
+						rt.content = string(raw)
+						rt.content_owned = true
+						rt.source_label = central_path
+						rt.label_owned = true
+						rt.status = .Ok
+						return rt
+					}
+				}
+			}
+			delete(central_path, allocator)
+		}
+		rt.content = default_mimir_config_template()
+		rt.source_label = "<embedded:templates/mimir.toml>"
+		rt.status = .Ok
+		return rt
+	}
+
+	rt.source_label = explicit_template_path
+
+	fi, stat_err := os.stat(explicit_template_path, allocator)
+	if stat_err != nil {
+		if stat_err == .Not_Exist {
+			rt.status = .Not_Found
+			rt.err_detail = "template file not found"
+			return rt
+		}
+		rt.status = .IO_Error
+		rt.err_detail = os.error_string(stat_err)
+		return rt
+	}
+	defer os.file_info_delete(fi, allocator)
+
+	if fi.type == .Directory {
+		rt.status = .IO_Error
+		rt.err_detail = "template path points to a directory"
+		return rt
+	}
+	if fi.size > MAX_CONFIG_FILE_BYTES {
+		rt.status = .Too_Large
+		rt.err_detail = "template mimir.toml exceeds 1 MiB size limit"
+		return rt
+	}
+
+	raw, read_err := os.read_entire_file(explicit_template_path, allocator)
+	if read_err != nil {
+		if read_err == .Not_Exist {
+			rt.status = .Not_Found
+			rt.err_detail = "template file not found"
+			return rt
+		}
+		rt.status = .IO_Error
+		rt.err_detail = os.error_string(read_err)
+		return rt
+	}
+	rt.content = string(raw)
+	rt.content_owned = true
+	rt.status = .Ok
+	return rt
+}
+
 // Sync status of a project-local Mimir-managed template compared against the latest repo template.
 Managed_Template_Status :: enum u8 {
 	Up_To_Date       = 0,
 	Clean_Outdated   = 1,
 	Modified_By_User = 2,
 	Unmanaged        = 3,
+}
+
+// Return canonical snake_case name for Managed_Template_Status.
+@(require_results)
+managed_template_status_name :: proc "contextless" (s: Managed_Template_Status) -> string {
+	switch s {
+	case .Up_To_Date:
+		return "up_to_date"
+	case .Clean_Outdated:
+		return "clean_outdated"
+	case .Modified_By_User:
+		return "modified_by_user"
+	case .Unmanaged:
+		return "unmanaged"
+	}
+	return "unmanaged"
 }
 
 // Outcome of initializing a project via init_project.
@@ -171,9 +314,9 @@ default_template_path :: proc(allocator: mem.Allocator = context.allocator) -> (
 	return "", false
 }
 
-// Initialize a Mimir project in target_dir by validating template_path and copying it verbatim
-// to <target_dir>/mimir.toml, then creating <target_dir>/.mimir (with NO .gitignore inside).
-// Caller must destroy the returned Init_Result via init_result_destroy.
+// Initialize a Mimir project in target_dir by validating template_path and writing it stamped
+// with `# mimir-template-sha256: <hex>` to <target_dir>/mimir.toml, then creating <target_dir>/.mimir
+// (with NO .gitignore inside). Caller must destroy the returned Init_Result via init_result_destroy.
 @(require_results)
 init_project :: proc(
 	target_dir: string,
@@ -348,8 +491,26 @@ init_project :: proc(
 		return res
 	}
 
-	// 4. Copy template bytes verbatim to <target_dir>/mimir.toml.
-	if write_err := os.write_entire_file(res.config_path, raw); write_err != nil {
+	// 4. Stamp template with managed SHA-256 header (idempotent) and write to <target_dir>/mimir.toml.
+	stamped, stamp_err := stamp_managed_template(string(raw), allocator)
+	if stamp_err != .None {
+		diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
+			span      = sp.SPAN_EMPTY,
+			source_id = CONFIG_SOURCE_ID,
+			code      = diag.DIAG_X_ENGINE_OOM,
+			severity  = .Error,
+			flags     = {.Fatal},
+			tag       = "config.oom",
+			expected  = "stamped mimir.toml",
+			found     = "out of memory",
+			hint      = "failed to allocate stamped mimir.toml buffer",
+		})
+		res.status = .IO_Error
+		return res
+	}
+	defer delete(stamped, allocator)
+
+	if write_err := os.write_entire_file(res.config_path, stamped); write_err != nil {
 		diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
 			span      = sp.SPAN_EMPTY,
 			source_id = CONFIG_SOURCE_ID,

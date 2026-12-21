@@ -11,6 +11,7 @@ import "core:unicode/utf8"
 import "mimir:arena"
 import "mimir:source"
 import sp "mimir:span"
+import config "../config"
 import json "../json"
 
 @(private = "file")
@@ -347,7 +348,7 @@ test_init_command :: proc(t: ^testing.T) {
 	defer delete(proj_ok, alloc)
 	testing.expect_value(t, os.make_directory(proj_ok), nil)
 
-	// 1. Fresh init copies template verbatim and creates .mimir/ with NO .gitignore.
+	// 1. Fresh init writes SHA-256 stamped template and creates .mimir/ with NO .gitignore.
 	{
 		c := _run_capture({"init", "--template", tpl_abs}, proj_ok, alloc)
 		defer _capture_destroy(&c)
@@ -361,7 +362,10 @@ test_init_command :: proc(t: ^testing.T) {
 		copied, r_err := os.read_entire_file(cfg_file, alloc)
 		testing.expect_value(t, r_err, nil)
 		defer delete(copied, alloc)
-		testing.expect_value(t, string(copied), string(tpl_bytes))
+		_, body, has_hdr := config.strip_managed_template_header(string(copied))
+		testing.expect(t, has_hdr, "mimir init must stamp mimir.toml with managed SHA-256 header")
+		testing.expect_value(t, body, string(tpl_bytes))
+		testing.expect_value(t, config.inspect_managed_template(string(copied), string(tpl_bytes)), config.Managed_Template_Status.Up_To_Date)
 
 		mimir_dir, _ := os.join_path({proj_ok, ".mimir"}, alloc)
 		defer delete(mimir_dir, alloc)
@@ -380,7 +384,7 @@ test_init_command :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(c.stderr, "--force"))
 	}
 
-	// 3. Re-init with --force overwrites verbatim.
+	// 3. Re-init with --force overwrites with newly stamped template.
 	custom_tpl_content := "# custom\n[workspace]\ninclude = [\"src/**\"]\nignore = [\".git/**\"]\nrespect_gitignore = true\nthreads = 2\n"
 	custom_tpl, _ := os.join_path({tmp_root, "custom.toml"}, alloc)
 	defer delete(custom_tpl, alloc)
@@ -395,7 +399,10 @@ test_init_command :: proc(t: ^testing.T) {
 		copied, r_err := os.read_entire_file(cfg_file, alloc)
 		testing.expect_value(t, r_err, nil)
 		defer delete(copied, alloc)
-		testing.expect_value(t, string(copied), custom_tpl_content)
+		_, body, has_hdr := config.strip_managed_template_header(string(copied))
+		testing.expect(t, has_hdr)
+		testing.expect_value(t, body, custom_tpl_content)
+		testing.expect_value(t, config.inspect_managed_template(string(copied), custom_tpl_content), config.Managed_Template_Status.Up_To_Date)
 	}
 
 	// 4. Missing template -> exit 2, mentions make install and --template.
@@ -4105,4 +4112,717 @@ test_cli_map_truncation_and_status_symbol_parity :: proc(t: ^testing.T) {
 	testing.expect_value(t, c_st.code, Exit_Code.Ok)
 	_expect_strict_jsonl(t, c_st.stdout, 1)
 	testing.expectf(t, strings.contains(c_st.stdout, `"symbols":4`), "expected status symbols=4 (matching overview), got:\n%s", c_st.stdout)
+}
+
+@(private = "file")
+_expect_valid_jsonl :: proc(t: ^testing.T, output: string, expected_min_lines: int) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a, arena.Arena_Options{mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte}), nil)
+	defer arena.destroy(&a)
+
+	count := 0
+	rem := output
+	for len(rem) > 0 {
+		nl_idx := strings.index_byte(rem, '\n')
+		line: string
+		if nl_idx >= 0 {
+			line = rem[:nl_idx]
+			rem = rem[nl_idx + 1:]
+		} else {
+			line = rem
+			rem = ""
+		}
+		if len(line) == 0 {
+			continue
+		}
+		res := json.parse_string(&a, line)
+		testing.expectf(t, !res.has_errors && res.doc != nil, "invalid RFC 8259 JSONL line: %s", line)
+		count += 1
+	}
+	testing.expectf(t, count >= expected_min_lines, "expected >= %d JSONL lines, got %d", expected_min_lines, count)
+}
+
+@(test)
+test_cli_config_help_and_usage_errors :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-cfg-help-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. Help texts: `mimir help config`, `mimir config --help`, and per-subcommand `--help`.
+	{
+		c := _run_capture({"help", "config"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "mimir config <status|diff|sync>"))
+		testing.expect(t, strings.contains(c.stdout, "status"))
+		testing.expect(t, strings.contains(c.stdout, "diff"))
+		testing.expect(t, strings.contains(c.stdout, "sync"))
+	}
+	for sub in ([?]string{"", "status", "diff", "sync"}) {
+		args: [3]string
+		n := 0
+		args[n] = "config"
+		n += 1
+		if len(sub) > 0 {
+			args[n] = sub
+			n += 1
+		}
+		args[n] = "--help"
+		n += 1
+		c := _run_capture(args[:n], tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "usage: mimir config"))
+	}
+
+	// 2. Missing/unknown subcommand -> exit 2.
+	{
+		c := _run_capture({"config"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	}
+	{
+		c := _run_capture({"config", "bogus"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	}
+
+	// 3. Mutually exclusive / dependent sync flags -> exit 2.
+	{
+		c := _run_capture({"config", "sync", "--reset", "--merge"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "--reset"))
+	}
+	{
+		c := _run_capture({"config", "sync", "--reset", "--required-only"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	}
+	{
+		c := _run_capture({"config", "sync", "--required-only"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "--merge"))
+	}
+
+	// 4. Missing mimir.toml -> exit 2 (mark .git so discovery stops inside tmp_root).
+	_write_file(t, tmp_root, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+	{
+		c := _run_capture({"config", "status"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	}
+
+	// 5. Missing or invalid explicit `--template` -> exit 2.
+	_write_file(t, tmp_root, {"mimir.toml"}, config.default_mimir_config_template(), alloc)
+	{
+		c := _run_capture({"config", "diff", "--template", "no-such-template.toml"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	}
+	_write_file(t, tmp_root, {"bad-tpl.toml"}, "[workspace]\nbogus_key = 1\n", alloc)
+	{
+		c := _run_capture({"config", "diff", "--template", "bad-tpl.toml"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "failed strict validation"))
+	}
+}
+
+@(test)
+test_cli_config_status_diff_and_sync_e2e :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-cfg-e2e-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	tpl_v1_path, _ := os.join_path({tmp_root, "tpl_v1.toml"}, alloc)
+	defer delete(tpl_v1_path, alloc)
+	tpl_v1 := config.default_mimir_config_template()
+	testing.expect_value(t, os.write_entire_file(tpl_v1_path, tpl_v1), nil)
+
+	// Template v2 adds optional [map] section.
+	tpl_v2_path, _ := os.join_path({tmp_root, "tpl_v2.toml"}, alloc)
+	defer delete(tpl_v2_path, alloc)
+	tpl_v2, cat_err := strings.concatenate({
+		tpl_v1,
+		"\n\n[map]\ncache_dir = \".mimir/cache\"\ninclude_locals = false\nmax_file_size = 4194304\ntest_patterns = [\"**/*.test.*\", \"**/*.spec.*\", \"**/__tests__/**\"]\nentry_points = []\n",
+	}, alloc)
+	testing.expect_value(t, cat_err, mem.Allocator_Error.None)
+	defer delete(tpl_v2, alloc)
+	testing.expect_value(t, os.write_entire_file(tpl_v2_path, tpl_v2), nil)
+
+	proj, _ := os.join_path({tmp_root, "proj"}, alloc)
+	defer delete(proj, alloc)
+	testing.expect_value(t, os.make_directory(proj), nil)
+	_write_file(t, proj, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+
+	// 1. Fresh `mimir init --template tpl_v1` -> `status` is immediately `up_to_date` (exit 0), `diff` exits 0, `sync` exits 0!
+	{
+		c_init := _run_capture({"init", "--template", tpl_v1_path}, proj, alloc)
+		defer _capture_destroy(&c_init)
+		testing.expect_value(t, c_init.code, Exit_Code.Ok)
+
+		c_st := _run_capture({"config", "status", "--template", tpl_v1_path}, proj, alloc)
+		defer _capture_destroy(&c_st)
+		testing.expect_value(t, c_st.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_st.stdout, "status=up_to_date"))
+		testing.expect(t, strings.contains(c_st.stdout, "valid=true"))
+
+		c_st_json := _run_capture({"config", "status", "--template", tpl_v1_path, "--json"}, proj, alloc)
+		defer _capture_destroy(&c_st_json)
+		testing.expect_value(t, c_st_json.code, Exit_Code.Ok)
+		_expect_valid_jsonl(t, c_st_json.stdout, 1)
+		testing.expect(t, strings.contains(c_st_json.stdout, `"status":"up_to_date"`))
+		testing.expect(t, strings.contains(c_st_json.stdout, `"valid":true`))
+
+		c_diff := _run_capture({"config", "diff", "--template", tpl_v1_path}, proj, alloc)
+		defer _capture_destroy(&c_diff)
+		testing.expect_value(t, c_diff.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_diff.stdout, "no actionable config differences"))
+
+		c_sync := _run_capture({"config", "sync", "--template", tpl_v1_path}, proj, alloc)
+		defer _capture_destroy(&c_sync)
+		testing.expect_value(t, c_sync.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_sync.stdout, "already up to date"))
+	}
+
+	cfg_file, _ := os.join_path({proj, "mimir.toml"}, alloc)
+	defer delete(cfg_file, alloc)
+
+	// 2. Compare clean v1 project against v2 template -> `clean_outdated`, `--dry-run` non-mutating, `sync` upgrades 1:1!
+	{
+		before_bytes, b_err := os.read_entire_file(cfg_file, alloc)
+		testing.expect_value(t, b_err, nil)
+		defer delete(before_bytes, alloc)
+
+		c_st := _run_capture({"config", "status", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_st)
+		testing.expect_value(t, c_st.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_st.stdout, "status=clean_outdated"))
+		testing.expect(t, strings.contains(c_st.stdout, "missing_optional=1"))
+
+		c_dry := _run_capture({"config", "sync", "--dry-run", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_dry)
+		testing.expect_value(t, c_dry.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_dry.stdout, "--- a/mimir.toml"))
+		testing.expect(t, strings.contains(c_dry.stdout, "+[map]"))
+
+		after_dry, ad_err := os.read_entire_file(cfg_file, alloc)
+		testing.expect_value(t, ad_err, nil)
+		defer delete(after_dry, alloc)
+		testing.expect_value(t, string(after_dry), string(before_bytes))
+
+		c_up := _run_capture({"config", "sync", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_up)
+		testing.expect_value(t, c_up.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_up.stdout, "1:1 template upgrade"))
+
+		c_st2 := _run_capture({"config", "status", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_st2)
+		testing.expect_value(t, c_st2.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_st2.stdout, "status=up_to_date"))
+	}
+
+	// 3. User-modified config with missing required key, missing optional [map], custom comments & [[overrides]]:
+	//    - default `sync` REFUSES (exit 1)
+	//    - `diff` + `diff --json` emits valid RFC 8259 JSONL with all categories
+	//    - `--merge --dry-run` prints unified diff without modifying disk
+	//    - `--merge --required-only` adds ONLY required keys, preserves comments & overrides, passes `validate`
+	//    - `--merge` adds `[map]` before `[[overrides]]`, passes `validate`, and second `--merge` is a no-op!
+	custom_cfg := "# mimir-template-sha256: 0000000000000000000000000000000000000000000000000000000000000000\n" +
+		"# Project-owned header comment\n" +
+		"[workspace]\n" +
+		"include = [\"src/**\", \"lib/**\"] # custom include\n" +
+		"ignore = [\".git/**\", \"node_modules/**\", \"dist/**\", \"build/**\"]\n" +
+		"respect_gitignore = true\n" +
+		"\n" +
+		"[check]\n" +
+		"tsconfig = \"tsconfig.json\"\n" +
+		"svelte = true\n" +
+		"astro = false\n" +
+		"jsx = true\n" +
+		"skip_lib_check = true\n" +
+		"warnings_as_errors = false\n" +
+		"\n" +
+		"[fmt]\n" +
+		"line_width = 120 # user custom width\n" +
+		"indent_style = \"space\"\n" +
+		"indent_width = 2\n" +
+		"quotes = \"single\"\n" +
+		"semicolons = \"always\"\n" +
+		"trailing_commas = \"all\"\n" +
+		"html_whitespace = \"css\"\n" +
+		"import_order = \".mimir/fmt/import-order.toml\"\n" +
+		"\n" +
+		"[lint]\n" +
+		"type_aware = true\n" +
+		"typos = true\n" +
+		"unused = true\n" +
+		"entry_points = []\n" +
+		"ignore_words = []\n" +
+		"plugins = []\n" +
+		"warnings_as_errors = false\n" +
+		"\n" +
+		"# Keep this override comment!\n" +
+		"[[overrides]]\n" +
+		"files = [\"**/*.test.ts\"]\n" +
+		"[overrides.fmt]\n" +
+		"line_width = 80\n"
+
+	testing.expect_value(t, os.write_entire_file(cfg_file, custom_cfg), nil)
+
+	// 3a. Default `sync` refuses modified file (exit 1) and does not touch disk.
+	{
+		c_ref := _run_capture({"config", "sync", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_ref)
+		testing.expect_value(t, c_ref.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_ref.stderr, "mimir config diff"))
+		testing.expect(t, strings.contains(c_ref.stderr, "--merge"))
+		testing.expect(t, strings.contains(c_ref.stderr, "--reset"))
+
+		c_ref_json := _run_capture({"config", "sync", "--json", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_ref_json)
+		testing.expect_value(t, c_ref_json.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c_ref_json.stdout, 1)
+		testing.expect(t, strings.contains(c_ref_json.stdout, `"action":"refused"`))
+
+		disk_bytes, r_err := os.read_entire_file(cfg_file, alloc)
+		testing.expect_value(t, r_err, nil)
+		defer delete(disk_bytes, alloc)
+		testing.expect_value(t, string(disk_bytes), custom_cfg)
+	}
+
+	// 3b. `config diff` compact + strict RFC 8259 `--json` exits 1 and classifies all items cleanly.
+	{
+		c_d := _run_capture({"config", "diff", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_d)
+		testing.expect_value(t, c_d.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_d.stdout, "missing_required:"))
+		testing.expect(t, strings.contains(c_d.stdout, "workspace.threads"))
+		testing.expect(t, strings.contains(c_d.stdout, "fmt.css_order"))
+		testing.expect(t, strings.contains(c_d.stdout, "missing_optional:"))
+		testing.expect(t, strings.contains(c_d.stdout, "[map]"))
+		testing.expect(t, strings.contains(c_d.stdout, "customized:"))
+
+		c_dj := _run_capture({"config", "diff", "--json", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_dj)
+		testing.expect_value(t, c_dj.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c_dj.stdout, 5)
+		testing.expect(t, strings.contains(c_dj.stdout, `"category":"missing_required"`))
+		testing.expect(t, strings.contains(c_dj.stdout, `"category":"missing_optional"`))
+		testing.expect(t, strings.contains(c_dj.stdout, `"category":"customized"`))
+	}
+
+	// 3c. `--merge --dry-run` previews unified diff without modifying disk.
+	{
+		c_md := _run_capture({"config", "sync", "--merge", "--dry-run", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_md)
+		testing.expect_value(t, c_md.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_md.stdout, "--- a/mimir.toml"))
+		testing.expect(t, strings.contains(c_md.stdout, "+threads = 0"))
+		testing.expect(t, strings.contains(c_md.stdout, "+[map]"))
+
+		c_mdj := _run_capture({"config", "sync", "--merge", "--dry-run", "--json", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_mdj)
+		testing.expect_value(t, c_mdj.code, Exit_Code.Ok)
+		_expect_valid_jsonl(t, c_mdj.stdout, 1)
+		testing.expect(t, strings.contains(c_mdj.stdout, `"dry_run":true`))
+		testing.expect(t, strings.contains(c_mdj.stdout, `"diff":`))
+
+		disk_bytes, r_err := os.read_entire_file(cfg_file, alloc)
+		testing.expect_value(t, r_err, nil)
+		defer delete(disk_bytes, alloc)
+		testing.expect_value(t, string(disk_bytes), custom_cfg)
+	}
+
+	// 3d. `--merge --required-only` writes ONLY missing required keys, skips [map], passes `mimir validate`!
+	{
+		c_req := _run_capture({"config", "sync", "--merge", "--required-only", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_req)
+		testing.expect_value(t, c_req.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_req.stdout, "2 key(s) and 0 section(s)"))
+
+		disk_bytes, r_err := os.read_entire_file(cfg_file, alloc)
+		testing.expect_value(t, r_err, nil)
+		defer delete(disk_bytes, alloc)
+		txt := string(disk_bytes)
+		testing.expect(t, strings.contains(txt, "threads = 0"))
+		testing.expect(t, strings.contains(txt, `css_order = ".mimir/fmt/css-order.toml"`))
+		testing.expect(t, !strings.contains(txt, "[map]"), "--required-only must skip optional [map]")
+		testing.expect(t, strings.contains(txt, "# Project-owned header comment"))
+		testing.expect(t, strings.contains(txt, "line_width = 120 # user custom width"))
+		testing.expect(t, strings.contains(txt, "# Keep this override comment!"))
+
+		c_val := _run_capture({"validate"}, proj, alloc)
+		defer _capture_destroy(&c_val)
+		testing.expectf(t, c_val.code == .Ok, "mimir validate failed after --merge --required-only: out=%s err=%s", c_val.stdout, c_val.stderr)
+	}
+
+	// 3e. Full `--merge` now adds `[map]` before `[[overrides]]`, passes `mimir validate`, and second `--merge` is a no-op!
+	{
+		c_full := _run_capture({"config", "sync", "--merge", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_full)
+		testing.expect_value(t, c_full.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_full.stdout, "0 key(s) and 1 section(s)"))
+
+		after_full, r_err := os.read_entire_file(cfg_file, alloc)
+		testing.expect_value(t, r_err, nil)
+		defer delete(after_full, alloc)
+		txt := string(after_full)
+		testing.expect(t, strings.contains(txt, "[map]"))
+		testing.expect(t, strings.index(txt, "[map]") < strings.index(txt, "# Keep this override comment!"))
+
+		c_val := _run_capture({"validate"}, proj, alloc)
+		defer _capture_destroy(&c_val)
+		testing.expect_value(t, c_val.code, Exit_Code.Ok)
+
+		c_noop := _run_capture({"config", "sync", "--merge", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_noop)
+		testing.expect_value(t, c_noop.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_noop.stdout, "no missing keys or sections"))
+	}
+
+	// 4. `--merge` refuses to touch disk when config has unknown key or unknown lint rule.
+	{
+		broken_rule_cfg, br_err := strings.concatenate({tpl_v1, "\n\n[lint.rules]\n\"bogus/does-not-exist\" = \"error\"\n"}, alloc)
+		testing.expect_value(t, br_err, mem.Allocator_Error.None)
+		defer delete(broken_rule_cfg, alloc)
+		testing.expect_value(t, os.write_entire_file(cfg_file, broken_rule_cfg), nil)
+
+		c_st := _run_capture({"config", "status", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_st)
+		testing.expect_value(t, c_st.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_st.stdout, "unknown=1"))
+
+		c_bad := _run_capture({"config", "sync", "--merge", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_bad)
+		testing.expect_value(t, c_bad.code, Exit_Code.Diag_Error)
+
+		disk_after, r_err := os.read_entire_file(cfg_file, alloc)
+		testing.expect_value(t, r_err, nil)
+		defer delete(disk_after, alloc)
+		testing.expect_value(t, string(disk_after), broken_rule_cfg)
+	}
+
+	// 5. `--reset --dry-run` previews without writing, and `--reset` restores clean stamped `up_to_date` template.
+	{
+		before_reset, _ := os.read_entire_file(cfg_file, alloc)
+		defer delete(before_reset, alloc)
+
+		c_rd := _run_capture({"config", "sync", "--reset", "--dry-run", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_rd)
+		testing.expect_value(t, c_rd.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_rd.stdout, "dry-run: would reset"))
+
+		still_before, _ := os.read_entire_file(cfg_file, alloc)
+		defer delete(still_before, alloc)
+		testing.expect_value(t, string(still_before), string(before_reset))
+
+		c_res := _run_capture({"config", "sync", "--reset", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_res)
+		testing.expect_value(t, c_res.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_res.stdout, "reset:"))
+
+		c_st := _run_capture({"config", "status", "--template", tpl_v2_path}, proj, alloc)
+		defer _capture_destroy(&c_st)
+		testing.expect_value(t, c_st.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_st.stdout, "status=up_to_date"))
+	}
+}
+
+@(test)
+test_cli_config_redteam_hardening_and_edge_cases :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-cfg-rt-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	tpl_base := config.default_mimir_config_template()
+	tpl_path, _ := os.join_path({tmp_root, "tpl.toml"}, alloc)
+	defer delete(tpl_path, alloc)
+	testing.expect_value(t, os.write_entire_file(tpl_path, tpl_base), nil)
+
+	// 1. Nested subdirectory `cwd` discovery (`proj/src/sub`) & explicit `--config <path>` across status/diff/sync.
+	{
+		proj, _ := os.join_path({tmp_root, "nested_proj"}, alloc)
+		defer delete(proj, alloc)
+		sub_dir, _ := os.join_path({proj, "src", "sub"}, alloc)
+		defer delete(sub_dir, alloc)
+		testing.expect_value(t, os.make_directory_all(sub_dir), nil)
+		_write_file(t, proj, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+
+		partial_cfg := `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", "dist/**", "build/**"]
+respect_gitignore = true
+`
+		_write_file(t, proj, {"mimir.toml"}, partial_cfg, alloc)
+
+		c_st := _run_capture({"config", "status", "--template", tpl_path}, sub_dir, alloc)
+		defer _capture_destroy(&c_st)
+		testing.expect_value(t, c_st.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_st.stdout, "missing_required=1"))
+
+		c_diff := _run_capture({"config", "diff", "--template", tpl_path}, sub_dir, alloc)
+		defer _capture_destroy(&c_diff)
+		testing.expect_value(t, c_diff.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_diff.stdout, "workspace.threads"))
+
+		c_sync := _run_capture({"config", "sync", "--merge", "--required-only", "--template", tpl_path}, sub_dir, alloc)
+		defer _capture_destroy(&c_sync)
+		testing.expect_value(t, c_sync.code, Exit_Code.Ok)
+
+		// Explicit `--config` from a totally unrelated directory.
+		other_dir, _ := os.join_path({tmp_root, "other"}, alloc)
+		defer delete(other_dir, alloc)
+		testing.expect_value(t, os.make_directory(other_dir), nil)
+		explicit_cfg_path, _ := os.join_path({proj, "mimir.toml"}, alloc)
+		defer delete(explicit_cfg_path, alloc)
+
+		c_exp_st := _run_capture({"config", "status", "--config", explicit_cfg_path, "--template", tpl_path}, other_dir, alloc)
+		defer _capture_destroy(&c_exp_st)
+		testing.expect_value(t, c_exp_st.code, Exit_Code.Ok)
+
+		c_exp_sync := _run_capture({"config", "sync", "--merge", "--config", explicit_cfg_path, "--template", tpl_path}, other_dir, alloc)
+		defer _capture_destroy(&c_exp_sync)
+		testing.expect_value(t, c_exp_sync.code, Exit_Code.Ok)
+
+		c_exp_diff := _run_capture({"config", "diff", "--config", explicit_cfg_path, "--template", tpl_path}, other_dir, alloc)
+		defer _capture_destroy(&c_exp_diff)
+		testing.expect_value(t, c_exp_diff.code, Exit_Code.Ok)
+	}
+
+	// 2. CLI flag & argument edge cases across status/diff/sync -> exit 2.
+	for sub in ([?]string{"status", "diff", "sync"}) {
+		bad_cases := [5][3]string{
+			{"config", sub, "--config"},
+			{"config", sub, "--template"},
+			{"config", sub, "--config="},
+			{"config", sub, "--unknown-flag"},
+			{"config", sub, "stray-positional"},
+		}
+		for &bc in bad_cases {
+			c := _run_capture(bc[:], tmp_root, alloc)
+			defer _capture_destroy(&c)
+			testing.expectf(t, c.code == .Usage_Or_Config, "expected exit 2 for %v, got %v", bc, c.code)
+		}
+	}
+
+	// 3. Semantically invalid mimir.toml -> `config diff` MUST exit 1 (both compact & `--json`)!
+	{
+		sem_dir, _ := os.join_path({tmp_root, "sem_invalid"}, alloc)
+		defer delete(sem_dir, alloc)
+		testing.expect_value(t, os.make_directory(sem_dir), nil)
+		_write_file(t, sem_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+
+		invalid_cases := [5]string{
+			"fmt = \"bad\"\n[workspace]\ninclude = [\"src/**\"]\nignore = []\nrespect_gitignore = true\nthreads = 0\n",
+			"[workspace]\ninclude = [\"src/**\"]\nignore = []\nrespect_gitignore = true\nthreads = 0\n\n[fmt]\nline_width = 99999\nindent_style = \"space\"\nindent_width = 2\nquotes = \"double\"\nsemicolons = \"always\"\ntrailing_commas = \"all\"\nhtml_whitespace = \"css\"\nimport_order = \"\"\ncss_order = \"\"\n",
+			"[workspace]\ninclude = [\"src/**\"]\nignore = []\nrespect_gitignore = true\nthreads = 0\n\n[fmt]\nline_width = 100\nindent_style = \"space\"\nindent_width = 2\nquotes = \"invalid\"\nsemicolons = \"always\"\ntrailing_commas = \"all\"\nhtml_whitespace = \"css\"\nimport_order = \"\"\ncss_order = \"\"\n",
+			"overrides = 123\n[workspace]\ninclude = [\"src/**\"]\nignore = []\nrespect_gitignore = true\nthreads = 0\n",
+			"[workspace]\ninclude = [\"src/**\"]\nignore = []\nrespect_gitignore = true\nthreads = 0\n\n[lint]\ntype_aware = true\ntypos = true\nunused = true\nentry_points = []\nignore_words = []\nplugins = []\nwarnings_as_errors = false\nrules = 123\n",
+		}
+		for src, idx in invalid_cases {
+			_write_file(t, sem_dir, {"mimir.toml"}, src, alloc)
+
+			c_d := _run_capture({"config", "diff", "--template", tpl_path}, sem_dir, alloc)
+			defer _capture_destroy(&c_d)
+			testing.expectf(t, c_d.code == .Diag_Error, "case %d: expected diff exit 1 on invalid config", idx)
+			testing.expect(t, strings.contains(c_d.stdout, "valid=false"))
+
+			c_dj := _run_capture({"config", "diff", "--json", "--template", tpl_path}, sem_dir, alloc)
+			defer _capture_destroy(&c_dj)
+			testing.expectf(t, c_dj.code == .Diag_Error, "case %d: expected diff --json exit 1 on invalid config", idx)
+			_expect_valid_jsonl(t, c_dj.stdout, 1)
+			testing.expect(t, strings.contains(c_dj.stdout, `"valid":false`))
+		}
+	}
+
+	// 4. Oversized mimir.toml (> 1 MiB) -> exit 1 (`.Diag_Error`), never OOMs.
+	{
+		big_dir, _ := os.join_path({tmp_root, "big_cfg"}, alloc)
+		defer delete(big_dir, alloc)
+		testing.expect_value(t, os.make_directory(big_dir), nil)
+		_write_file(t, big_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+
+		big_buf, b_err := make([]u8, config.MAX_CONFIG_FILE_BYTES + 128, alloc)
+		testing.expect_value(t, b_err, mem.Allocator_Error.None)
+		defer delete(big_buf, alloc)
+		for &b in big_buf {
+			b = '#'
+		}
+		big_path, _ := os.join_path({big_dir, "mimir.toml"}, alloc)
+		defer delete(big_path, alloc)
+		testing.expect_value(t, os.write_entire_file(big_path, big_buf), nil)
+
+		c_big := _run_capture({"config", "status", "--template", tpl_path}, big_dir, alloc)
+		defer _capture_destroy(&c_big)
+		testing.expect_value(t, c_big.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_big.stderr, "1 MiB"))
+	}
+
+	// 5. Template with invalid lint rule is rejected by `--reset --template` (exit 2) without touching disk!
+	{
+		bad_tpl_dir, _ := os.join_path({tmp_root, "bad_tpl_rule"}, alloc)
+		defer delete(bad_tpl_dir, alloc)
+		testing.expect_value(t, os.make_directory(bad_tpl_dir), nil)
+		_write_file(t, bad_tpl_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+		_write_file(t, bad_tpl_dir, {"mimir.toml"}, tpl_base, alloc)
+
+		bad_tpl_src, cat_err := strings.concatenate({tpl_base, "\n\n[lint.rules]\n\"bogus/does-not-exist\" = \"error\"\n"}, alloc)
+		testing.expect_value(t, cat_err, mem.Allocator_Error.None)
+		defer delete(bad_tpl_src, alloc)
+		_write_file(t, bad_tpl_dir, {"bad_tpl.toml"}, bad_tpl_src, alloc)
+
+		c_rst := _run_capture({"config", "sync", "--reset", "--template", "bad_tpl.toml"}, bad_tpl_dir, alloc)
+		defer _capture_destroy(&c_rst)
+		testing.expect_value(t, c_rst.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_rst.stderr, "invalid lint rule"))
+
+		cfg_p, _ := os.join_path({bad_tpl_dir, "mimir.toml"}, alloc)
+		defer delete(cfg_p, alloc)
+		still, _ := os.read_entire_file(cfg_p, alloc)
+		defer delete(still, alloc)
+		testing.expect_value(t, string(still), tpl_base)
+	}
+
+	// 6. Symlinked mimir.toml is preserved as a symlink on `sync --merge` and updates the real target!
+	{
+		sym_dir, _ := os.join_path({tmp_root, "sym_proj"}, alloc)
+		defer delete(sym_dir, alloc)
+		real_dir, _ := os.join_path({tmp_root, "sym_target_dir"}, alloc)
+		defer delete(real_dir, alloc)
+		testing.expect_value(t, os.make_directory(sym_dir), nil)
+		testing.expect_value(t, os.make_directory(real_dir), nil)
+		_write_file(t, sym_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+
+		real_cfg, _ := os.join_path({real_dir, "shared-mimir.toml"}, alloc)
+		defer delete(real_cfg, alloc)
+		testing.expect_value(t, os.write_entire_file(real_cfg, "[workspace]\ninclude = [\"src/**\"]\nignore = [\".git/**\"]\nrespect_gitignore = true\n"), nil)
+
+		link_cfg, _ := os.join_path({sym_dir, "mimir.toml"}, alloc)
+		defer delete(link_cfg, alloc)
+		sym_err := os.symlink(real_cfg, link_cfg)
+		testing.expect_value(t, sym_err, nil)
+
+		c_sym := _run_capture({"config", "sync", "--merge", "--required-only", "--template", tpl_path}, sym_dir, alloc)
+		defer _capture_destroy(&c_sym)
+		testing.expectf(t, c_sym.code == .Ok, "symlink sync failed: err=%s", c_sym.stderr)
+
+		// Verify symlink is STILL a symlink (NOT replaced by a regular file)!
+		lfi, lst_err := os.stat_do_not_follow_links(link_cfg, alloc)
+		testing.expect_value(t, lst_err, nil)
+		defer os.file_info_delete(lfi, alloc)
+		testing.expect_value(t, lfi.type, os.File_Type.Symlink)
+
+		// Verify the real target received the merged `threads = 0`.
+		target_bytes, r_err := os.read_entire_file(real_cfg, alloc)
+		testing.expect_value(t, r_err, nil)
+		defer delete(target_bytes, alloc)
+		testing.expect(t, strings.contains(string(target_bytes), "threads = 0"))
+	}
+
+	// 7. Missing required key + unknown key combined -> `sync --merge` refuses to touch disk (exit 1).
+	{
+		combo_dir, _ := os.join_path({tmp_root, "combo_bad"}, alloc)
+		defer delete(combo_dir, alloc)
+		testing.expect_value(t, os.make_directory(combo_dir), nil)
+		_write_file(t, combo_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+		combo_src := "[workspace]\ninclude = [\"src/**\"]\nignore = [\".git/**\"]\nrespect_gitignore = true\nobsolete_key = 1\n"
+		_write_file(t, combo_dir, {"mimir.toml"}, combo_src, alloc)
+
+		c_bad := _run_capture({"config", "sync", "--merge", "--required-only", "--template", tpl_path}, combo_dir, alloc)
+		defer _capture_destroy(&c_bad)
+		testing.expect_value(t, c_bad.code, Exit_Code.Diag_Error)
+
+		cfg_p, _ := os.join_path({combo_dir, "mimir.toml"}, alloc)
+		defer delete(cfg_p, alloc)
+		disk, _ := os.read_entire_file(cfg_p, alloc)
+		defer delete(disk, alloc)
+		testing.expect_value(t, string(disk), combo_src)
+	}
+
+	// 8. Adversarial JSONL escaping (quotes, backslashes, tabs, newlines, control chars in paths/values/diffs).
+	{
+		adv_dir, _ := os.join_path({tmp_root, `dir"with\tab` + "\t" + `quotes`}, alloc)
+		defer delete(adv_dir, alloc)
+		testing.expect_value(t, os.make_directory(adv_dir), nil)
+		_write_file(t, adv_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+		adv_cfg := "[workspace]\ninclude = [\"src/**\"]\nignore = [\".git/**\"]\nrespect_gitignore = true\n\n[lint]\ntype_aware = true\ntypos = true\nunused = true\nentry_points = []\nignore_words = [\"say\\\"hi\\\"\\t\\\\end\\u0007\"]\nplugins = []\nwarnings_as_errors = false\n"
+		_write_file(t, adv_dir, {"mimir.toml"}, adv_cfg, alloc)
+
+		c_st := _run_capture({"config", "status", "--json", "--template", tpl_path}, adv_dir, alloc)
+		defer _capture_destroy(&c_st)
+		_expect_valid_jsonl(t, c_st.stdout, 1)
+
+		c_diff := _run_capture({"config", "diff", "--json", "--template", tpl_path}, adv_dir, alloc)
+		defer _capture_destroy(&c_diff)
+		_expect_valid_jsonl(t, c_diff.stdout, 3)
+
+		c_dry := _run_capture({"config", "sync", "--merge", "--dry-run", "--json", "--template", tpl_path}, adv_dir, alloc)
+		defer _capture_destroy(&c_dry)
+		testing.expect_value(t, c_dry.code, Exit_Code.Ok)
+		_expect_valid_jsonl(t, c_dry.stdout, 1)
+	}
+
+	// 9. CLI E2E: Template `[lint.rules]` round-trip (`diff` exit 1 -> `sync --merge` exit 0 -> `diff` exit 0 + idempotent)
+	//    AND non-overridable keys in `[[overrides]]` reported as `unknown_or_deprecated`.
+	{
+		rt_dir, _ := os.join_path({tmp_root, "rules_rt"}, alloc)
+		defer delete(rt_dir, alloc)
+		testing.expect_value(t, os.make_directory(rt_dir), nil)
+		_write_file(t, rt_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+
+		tpl_rules_src, cat_err := strings.concatenate({tpl_base, "\n\n[lint.rules]\n\"no-explicit-any\" = \"warn\"\n\"no-var\" = \"error\"\n"}, alloc)
+		testing.expect_value(t, cat_err, mem.Allocator_Error.None)
+		defer delete(tpl_rules_src, alloc)
+		tpl_rules_path, _ := os.join_path({tmp_root, "tpl_rules.toml"}, alloc)
+		defer delete(tpl_rules_path, alloc)
+		testing.expect_value(t, os.write_entire_file(tpl_rules_path, tpl_rules_src), nil)
+
+		_write_file(t, rt_dir, {"mimir.toml"}, tpl_base, alloc)
+
+		c_d1 := _run_capture({"config", "diff", "--template", tpl_rules_path}, rt_dir, alloc)
+		defer _capture_destroy(&c_d1)
+		testing.expect_value(t, c_d1.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_d1.stdout, "lint.rules.no-explicit-any"))
+
+		c_m1 := _run_capture({"config", "sync", "--merge", "--template", tpl_rules_path}, rt_dir, alloc)
+		defer _capture_destroy(&c_m1)
+		testing.expect_value(t, c_m1.code, Exit_Code.Ok)
+
+		c_d2 := _run_capture({"config", "diff", "--template", tpl_rules_path}, rt_dir, alloc)
+		defer _capture_destroy(&c_d2)
+		testing.expect_value(t, c_d2.code, Exit_Code.Ok)
+
+		c_m2 := _run_capture({"config", "sync", "--merge", "--template", tpl_rules_path}, rt_dir, alloc)
+		defer _capture_destroy(&c_m2)
+		testing.expect_value(t, c_m2.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_m2.stdout, "no missing keys or sections"))
+
+		// Non-overridable keys inside [[overrides]] -> `unknown_or_deprecated` + exit 1.
+		ov_bad, ov_err := strings.concatenate({tpl_base, "\n\n[[overrides]]\nfiles = [\"src/**\"]\n[overrides.check]\ntsconfig = \"other.json\"\n[overrides.lint]\nunused = false\n"}, alloc)
+		testing.expect_value(t, ov_err, mem.Allocator_Error.None)
+		defer delete(ov_bad, alloc)
+		_write_file(t, rt_dir, {"mimir.toml"}, ov_bad, alloc)
+
+		c_ov := _run_capture({"config", "diff", "--template", tpl_path}, rt_dir, alloc)
+		defer _capture_destroy(&c_ov)
+		testing.expect_value(t, c_ov.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_ov.stdout, "unknown_or_deprecated:"))
+		testing.expect(t, strings.contains(c_ov.stdout, "overrides.check.tsconfig"))
+		testing.expect(t, strings.contains(c_ov.stdout, "overrides.lint.unused"))
+	}
 }
