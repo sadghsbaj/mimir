@@ -1044,11 +1044,9 @@ _classify_non_serializable_expr :: proc "contextless" (
 	case ^js_ast.New_Expr:
 		if v != nil {
 			if id, is_id := _unwrap_js_expr(v.callee).(^js_ast.Ident_Ref); is_id && id != nil {
+				// Note: Astro's `serializeProps` natively serializes Map, Set, Date, RegExp, BigInt, URL,
+				// and Uint8Array across the server/client boundary; only non-serializable types are flagged.
 				switch id.name {
-				case "Map":
-					return "new Map()", true
-				case "Set":
-					return "new Set()", true
 				case "WeakMap":
 					return "new WeakMap()", true
 				case "WeakSet":

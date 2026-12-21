@@ -889,6 +889,16 @@ _type_from_type_reference :: proc(
 		return ct.TYPE_ERROR
 	}
 
+	// Reject imported / namespace-qualified value-only symbols used in type position (TS2749).
+	// Unresolved `.Alias` symbols (e.g. missing modules) are skipped so we don't emit cascading errors.
+	if (.Alias not_in sym.flags) &&
+	   (sym.flags & binder.SYMBOL_TYPE_MASK) == {} &&
+	   (sym.flags & binder.SYMBOL_VALUE_MASK) != {} {
+		name_str := ref.ident.name if ref.qualified == nil else (ref.qualified.right.name if ref.qualified.right != nil else "")
+		emit_diag(c, file_id, ref.span, diag.DIAG_T_VALUE_ONLY_TYPE, "value_used_as_type", "type", name_str)
+		return ct.TYPE_ERROR
+	}
+
 	// Intercept intrinsic type aliases (`Uppercase`, `Lowercase`, `Capitalize`, `Uncapitalize`, `NoInfer`).
 	if .Type_Alias in sym.flags && _is_intrinsic_type_alias(c, sym) {
 		return _eval_intrinsic_type_alias(c, file_id, sym, ref)

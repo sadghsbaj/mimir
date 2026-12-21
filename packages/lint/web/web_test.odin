@@ -544,16 +544,16 @@ const props = { alt: "x" };
 <!-- Static Astro component (no client:*): functions & Maps ARE allowed! -->
 <Widget onClick={() => console.log("ok")} data={new Map()} sym={Symbol("ok")} />
 
-<!-- Hydrated client:* islands: non-serializable props MUST be flagged! -->
+<!-- Hydrated client:* islands: non-serializable props MUST be flagged; Map/Set are Astro-serializable! -->
 <Island
   client:load
   title="ok"
   count={42}
+  cache={new Map()}
+  tags={new Set()}
   onClick={() => {}}
   handler={function() {}}
   sym={Symbol("id")}
-  cache={new Map()}
-  tags={new Set()}
   wm={new WeakMap()}
   ws={new WeakSet()}
   wr={new WeakRef({})}
@@ -571,7 +571,7 @@ const props = { alt: "x" };
 
 	lint_astro_source(src, nil, {}, &bag, nil, alloc)
 
-	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 9)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 7)
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_SET_HTML_DIRECTIVE), 1)
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_INNER_HTML), 0)
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_REQUIRE_IMG_ALT), 1)
@@ -692,10 +692,10 @@ const cssCommentOnly = "red";
 ---
 <div id={` + "`item-${usedShort}`" + `}></div>
 <div id={` + "`item-${usedShort}`" + `}></div>
-<Island client:idle ok={new Date()} cfg={{ cb: () => {} }} />
+<Island client:idle ok={new Date()} okMap={new Map()} okSet={new Set()} cfg={{ cb: () => {} }} />
 <Island client:visible fn={() => 1} />
 <Island client:media="(max-width: 600px)" s={Symbol("a")} />
-<Island client:only="react" m={new Map()} />
+<Island client:only="react" m={new WeakMap()} />
 
 <script define:vars={{ usedShort, onlyComment, onlyMember }}>
   // onlyComment
@@ -1066,7 +1066,9 @@ import StaticCard from "./StaticCard.astro";
 
 function handleEvent() {}
 const fn = () => {};
-const lookup = new Map();
+const lookup = new WeakMap();
+const serializableMap = new Map();
+const serializableSet = new Set(["a"]);
 class Helper {}
 let reassigned = () => {};
 reassigned = "now-serializable" as unknown as () => void;
@@ -1075,13 +1077,13 @@ const count = 42;
 const label = "ok";
 const arr = [1, 2];
 ---
-<!-- Flagged on client:* islands (7): fn decl, arrow const, Map const, class decl, shorthand, nested obj, nested arr -->
+<!-- Flagged on client:* islands (7): fn decl, arrow const, WeakMap const, class decl, shorthand, nested obj, nested arr -->
 <Island client:load onEvent={handleEvent} />
 <Island client:visible cb={fn} data={lookup} cls={Helper} {fn} />
 <Island client:idle opts={{ handler: handleEvent }} items={[lookup]} />
 
-<!-- Allowed (FP guards): reassigned let, serializable frontmatter values, and server-only component -->
-<Island client:load safe={reassigned} count={count} label={label} arr={arr} />
+<!-- Allowed (FP guards): Map/Set (Astro-serializable), reassigned let, serializable frontmatter values, and server-only component -->
+<Island client:load safe={reassigned} count={count} label={label} arr={arr} map={serializableMap} set={serializableSet} />
 <StaticCard onEvent={handleEvent} data={lookup} cls={Helper} />`
 		lint_astro_source(fm_src, nil, {}, &bag, nil, alloc)
 		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 7)

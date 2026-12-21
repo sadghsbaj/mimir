@@ -2002,3 +2002,75 @@ test_builtin_prelude_zero_node_modules_web_app_smoke :: proc(t: ^testing.T) {
 		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 5)
 	}
 }
+
+@(test)
+test_imported_and_qualified_value_only_type_ts2749 :: proc(t: ^testing.T) {
+	mod_ts := `
+		export const answer = 42;
+		export function makeLabel(n: number): string { return String(n); }
+		export class Box { value = 1; }
+		export enum Color { Red, Blue }
+		export interface Dual { x: number }
+		export const Dual = { x: 1 };
+	`
+
+	// 1. Positive: imported dual value+type symbols (class, enum, merged interface+const) work in type position.
+	{
+		main_ts := `
+			import { Box, Color, Dual } from "./mod";
+			import * as ns from "./mod";
+			const a: Box = new Box();
+			const b: Color = Color.Red;
+			const c: Dual = Dual;
+			const d: ns.Box = new ns.Box();
+			const e: ns.Dual = ns.Dual;
+			void [a, b, c, d, e];
+		`
+		files := [?]program.Memory_File{
+			{path = "/ts2749/mod.ts", content = mod_ts},
+			{path = "/ts2749/main.ts", content = main_ts},
+		}
+		roots := [1]string{"/ts2749/main.ts"}
+		res := check_memory_files(files[:], roots[:], program.default_load_config(), context.allocator)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Negative: imported const, imported function, aliased import, and namespace-qualified value-only export
+	//    used in type position MUST emit DIAG_T_VALUE_ONLY_TYPE (TS2749).
+	{
+		main_ts := `
+			import { answer, makeLabel, makeLabel as lblFn } from "./mod";
+			import * as ns from "./mod";
+			const x: answer = 42;
+			const y: makeLabel = "hi";
+			const z: lblFn = "hi";
+			const w: ns.makeLabel = "hi";
+			void [x, y, z, w];
+		`
+		files := [?]program.Memory_File{
+			{path = "/ts2749/mod.ts", content = mod_ts},
+			{path = "/ts2749/bad.ts", content = main_ts},
+		}
+		roots := [1]string{"/ts2749/bad.ts"}
+		res := check_memory_files(files[:], roots[:], program.default_load_config(), context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_VALUE_ONLY_TYPE), 4)
+	}
+
+	// 3. Unresolved import from missing module must NOT emit a spurious cascading TS2749.
+	{
+		main_ts := `
+			import { Ghost } from "./does-not-exist";
+			const g: Ghost = 1;
+			void g;
+		`
+		files := [1]program.Memory_File{{path = "/ts2749/missing.ts", content = main_ts}}
+		roots := [1]string{"/ts2749/missing.ts"}
+		res := check_memory_files(files[:], roots[:], program.default_load_config(), context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_VALUE_ONLY_TYPE), 0)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_CANNOT_FIND_MODULE), 1)
+	}
+}

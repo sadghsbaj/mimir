@@ -2377,7 +2377,7 @@ const Box = "fm-box";
 		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "Box<number> = new Box(\"str\") must fail")
 	}
 
-	// 3c: Colliding namespace type mismatch + colliding value-only function call typecheck.
+	// 3c: Colliding namespace type mismatch + colliding value-only function call typecheck + TS2749 in type position.
 	ns_and_fn_bad := `---
 const ns = "fm-ns";
 const makeLabel = "fm-fn";
@@ -2388,8 +2388,10 @@ const makeLabel = "fm-fn";
 	import { makeLabel } from "./box";
 	const badNs: ns.Foo = { count: "wrong" };
 	const badCall: string = makeLabel("wrong");
+	const badType: makeLabel = 123;
 	void badNs;
 	void badCall;
+	void badType;
 </script>
 `
 	{
@@ -2400,10 +2402,15 @@ const makeLabel = "fm-fn";
 		roots := [1]string{"/rt2/NsFnBad.astro"}
 		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
 		defer astro_check_result_destroy(&res)
-		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "mismatched ns.Foo and makeLabel(\"wrong\") must fail")
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "mismatched ns.Foo, makeLabel(\"wrong\"), and TS2749 must fail")
 		saw_ns_err := false
 		saw_fn_err := false
+		saw_ts2749 := false
 		for d in res.diags.items {
+			if d.code == diag.DIAG_T_VALUE_ONLY_TYPE {
+				saw_ts2749 = true
+				continue
+			}
 			_, orig, ok := astro_original_source(res.prog, d.source_id)
 			if !ok {
 				continue
@@ -2417,7 +2424,7 @@ const makeLabel = "fm-fn";
 				}
 			}
 		}
-		testing.expect(t, saw_ns_err && saw_fn_err, "both ns.Foo mismatch and makeLabel(\"wrong\") arg mismatch must be reported")
+		testing.expect(t, saw_ns_err && saw_fn_err && saw_ts2749, "ns.Foo mismatch, makeLabel(\"wrong\"), and TS2749 must all be reported")
 	}
 
 	// 4. `const document = ...` in BOTH frontmatter AND client `<script>` -> 0 TS2451 redeclaration errors!
