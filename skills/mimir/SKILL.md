@@ -35,7 +35,7 @@ description: >-
 | `mimir fmt [paths...] [--check\|--write\|--diff] [--stdin <file>] [--config <path>] [--threads <N>] [--json]` | Format 19 dialects (JS/TS/JSX/TSX/Svelte/Astro/CSS/HTML/JSON/JSONC/TOML/YAML/XML/MD) with recursive embedded formatting and explicit CSS/import sorting. |
 | `mimir fmt order <diff\|sync> [flags]` | Inspect missing CSS properties (`diff [--json]`) or upgrade/merge/reset managed `.mimir/fmt/*.toml` templates (`sync [--dry-run] [--merge] [--reset] [--yes]`). |
 | `mimir lint [paths...] [--fix\|--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--list-rules] [--config <path>] [--threads <N>] [--json]` | Strict-by-default multi-language linter (67 built-in rules, type-aware `ts/*`, Knip `unused/*`, `typos`, native Odin plugins). |
-| `mimir skill [sync] [--dir <path>]` | Install or update this embedded skill in `<dir>/mimir` (default `<dir>`: `.agents/skills`). Never touches sibling skills or untracked user files. |
+| `mimir skill [sync] [--dir <path>] [--no-odin]` | Install or update this embedded skill in `<dir>/mimir` (default `<dir>`: `.agents/skills`); also provisions `odin-modern` when no user Odin skill exists (disable with `--no-odin`). Never touches sibling skills or untracked user files. |
 | `mimir version` / `-V` / `--version` | Print `mimir <version> (<os>/<arch>)`. |
 | `mimir help [command]` / `-h` / `--help` | Print top-level or per-command usage and flags. |
 
@@ -95,7 +95,8 @@ mimir lint --json                     # Machine-readable RFC 8259 JSONL on stdou
 
 ### Updating Skill After Upgrading `mimir`
 ```bash
-mimir skill sync                      # Syncs into .agents/skills/mimir (idempotent)
+mimir skill sync                      # Syncs mimir (and odin-modern if absent) into .agents/skills/
+mimir skill sync --no-odin            # Syncs only mimir (skips odin-modern)
 mimir skill sync --dir .claude/skills # Syncs into custom skills directory
 ```
 
@@ -105,4 +106,4 @@ mimir skill sync --dir .claude/skills # Syncs into custom skills directory
 - [Typechecker & Diagnostics Reference](./references/check.md): `mimir check` target-resolution modes, TS stdlib lookup order, Svelte/Astro/JSX multi-host checking & overrides, exact compact and JSONL diagnostic formats, code domain prefixes.
 - [Formatter Reference](./references/fmt.md): `mimir fmt` modes/flags (`--write`, `--check`, `--diff`, `--stdin`), all 19 dialects, recursive embedded formatting, HTML whitespace modes, `mimir-fmt-ignore`, syntax-error safety, `F6001..F6006` diagnostics.
 - [Linter Reference](./references/lint.md): `mimir lint` flags/exit codes, strict-by-default zero-preset model, format coverage matrix, all 67 built-in rules (`X10001..X17008`, `X12998..X12999`), Knip/typos/type-aware contracts, and inline suppression syntax.
-- [Native Odin Plugins Reference](./references/plugins.md): `.mimir/plugins/*.odin` registration & confinement (`X17101..X17106`), automatic shared-library build cache, exact C-ABI v1 structs/constants, concurrency rules, and runnable example plugin.
+- [Native Odin Plugins Reference](./references/plugins.md): `.mimir/plugins/*.odin` registration & confinement (`X17101..X17106`), automatic shared-library build cache, exact C-ABI v1 structs/constants, concurrency rules, runnable example plugin, and `*_test.odin` unit-testing contract.

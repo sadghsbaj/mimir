@@ -132,10 +132,11 @@ REGISTERED_COMMANDS := [9]Command_Meta{
 	{
 		id      = .Skill,
 		name    = "skill",
-		summary = "Install or update the Mimir agent skill in .agents/skills/mimir",
-		usage   = "mimir skill [sync] [--dir <path>]",
+		summary = "Install or update the Mimir agent skill (and odin-modern if absent)",
+		usage   = "mimir skill [sync] [--dir <path>] [--no-odin]",
 		details = "flags:\n" +
 			"  --dir <path>  Override base skills directory (default: .agents/skills)\n" +
+			"  --no-odin     Skip installing/updating the embedded odin-modern skill\n" +
 			"  -h, --help    Show help\n",
 	},
 	{

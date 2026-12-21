@@ -8,7 +8,7 @@
   [lint]
   plugins = [".mimir/plugins/no_todo_comment.odin"]
   ```
-  Any unlisted `.odin` file present in `.mimir/plugins/` triggers fail-fast error `X17101` (exit `2`) so dormant or shadow plugins can never accumulate silently.
+  Any unlisted `.odin` file present in `.mimir/plugins/` triggers fail-fast error `X17101` (exit `2`) so dormant or shadow plugins can never accumulate silently. Standard Odin unit test files ending in `*_test.odin` are automatically exempted from `X17101` so tests can live directly alongside `<rule>.odin`.
 - **Path confinement:** Every entry in `[lint].plugins` must be a project-relative `.odin` path — no absolute paths, no drive prefixes (`C:`), no `..` traversal segments (`X9114` during config validation), and no symlink escaping the project root (`X17102` at runtime).
 - **Automatic build & cache:** On first run (or when source, Odin compiler version, or ABI changes), Mimir compiles each plugin automatically via:
   ```bash
@@ -354,3 +354,129 @@ warnings_as_errors = false
 ```
 
 Run `mimir lint` (or `mimir lint --only plugins`) to compile, cache, and execute the plugin; run `mimir lint --fix` to apply its `.Safe` fix.
+
+## 5. Testing Plugins (`*_test.odin` — Required Practice)
+
+- **Automatic `X17101` exemption:** Any file under `.mimir/plugins/` ending in `_test.odin` (e.g., `.mimir/plugins/no_todo_comment_test.odin` or `.mimir/plugins/no_todo_comment/no_todo_comment_test.odin`) is automatically ignored by the unregistered-plugin guard (`X17101`), so unit tests stay version-controlled right beside their plugin without registering them in `[lint].plugins`.
+- **Package layout for `odin test`:** `odin test <dir>` compiles all `.odin` and `*_test.odin` files in `<dir>` as one package. Place each plugin + its `*_test.odin` in its own subdirectory (e.g., `.mimir/plugins/no_todo_comment/`) or share a single package name across `.mimir/plugins/` when running `odin test`.
+- **Mandatory test checklist (before marking a plugin complete):**
+  1. **Positive cases:** Assert exact 0-based byte spans (`start`, `end`), `code`, `severity`, `rule_name`, and `message`.
+  2. **Negative / false-positive guards:** Test string literals, comments, embedded `<script>`/`<style>` blocks, nested expressions, and non-matching dialects to prove zero false positives.
+  3. **Auto-fix verification:** Assert `fix_kind`, `edit.start <= edit.end <= u32(len(src))`, exact replacement text, and that applying the edit yields the expected output.
+  4. **E2E host verification:** Run `mimir validate && mimir lint --only plugins --json` against a real fixture to verify compilation, C-ABI layout, dialect filtering, and suppression behavior.
+
+### Minimal `<rule>_test.odin` Template (In-Memory C-ABI Harness)
+
+```odin
+package mimir_plugin_no_todo
+
+import "base:runtime"
+import "core:strings"
+import "core:testing"
+
+@(private = "file")
+Captured_Diag :: struct {
+	code:      u16,
+	severity:  u8,
+	fix_kind:  u8,
+	start:     u32,
+	end:       u32,
+	rule_name: string,
+	message:   string,
+	edit_cnt:  u32,
+	edit_s:    u32,
+	edit_e:    u32,
+	edit_repl: string,
+}
+
+@(private = "file")
+Capture_Ctx :: struct {
+	alloc: runtime.Allocator,
+	items: [dynamic]Captured_Diag,
+}
+
+@(private = "file")
+capture_emit :: proc "c" (raw_ctx: rawptr, d: ^Mimir_Plugin_Diag) {
+	if raw_ctx == nil || d == nil {
+		return
+	}
+	context = runtime.default_context()
+	c := (^Capture_Ctx)(raw_ctx)
+	clone_mstr :: proc(ms: Mimir_Str, a: runtime.Allocator) -> string {
+		if ms.ptr == nil || ms.len == 0 {
+			return ""
+		}
+		s, _ := strings.clone(string(ms.ptr[:ms.len]), a)
+		return s
+	}
+	rec := Captured_Diag{
+		code      = d.code,
+		severity  = d.severity,
+		fix_kind  = d.fix_kind,
+		start     = d.span.start,
+		end       = d.span.end,
+		rule_name = clone_mstr(d.rule_name, c.alloc),
+		message   = clone_mstr(d.message, c.alloc),
+		edit_cnt  = d.edit_count,
+	}
+	if d.edits != nil && d.edit_count > 0 {
+		rec.edit_s = d.edits[0].start
+		rec.edit_e = d.edits[0].end
+		rec.edit_repl = clone_mstr(d.edits[0].replacement, c.alloc)
+	}
+	_, _ = append(&c.items, rec)
+}
+
+@(test)
+test_no_todo_comment :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	info := mimir_plugin_info()
+	testing.expect_value(t, info.abi_version, MIMIR_PLUGIN_ABI_VERSION)
+
+	run_case :: proc(src: string, dialect: u8, a: runtime.Allocator) -> Capture_Ctx {
+		ctx := Capture_Ctx{alloc = a, items = make([dynamic]Captured_Diag, 0, 4, a)}
+		path := "fixture.ts"
+		view := Mimir_Plugin_File_View{
+			path    = Mimir_Str{ptr = raw_data(path), len = u32(len(path))},
+			src     = Mimir_Str{ptr = raw_data(src), len = u32(len(src))},
+			dialect = dialect,
+		}
+		mimir_plugin_lint(&view, capture_emit, &ctx)
+		return ctx
+	}
+	destroy_ctx :: proc(ctx: ^Capture_Ctx) {
+		for item in ctx.items {
+			delete(item.rule_name, ctx.alloc)
+			delete(item.message, ctx.alloc)
+			delete(item.edit_repl, ctx.alloc)
+		}
+		delete(ctx.items)
+	}
+
+	// Positive case: flags TODO comment with exact byte span and safe removal edit.
+	pos := run_case("const a = 1;\n// TODO: fix me\n", 2, alloc)
+	defer destroy_ctx(&pos)
+	testing.expect_value(t, len(pos.items), 1)
+	if len(pos.items) == 1 {
+		testing.expect_value(t, pos.items[0].code, u16(18001))
+		testing.expect_value(t, pos.items[0].severity, MIMIR_SEVERITY_WARN)
+		testing.expect_value(t, pos.items[0].start, u32(13))
+		testing.expect_value(t, pos.items[0].end, u32(28))
+		testing.expect_value(t, pos.items[0].edit_cnt, u32(1))
+		testing.expect_value(t, pos.items[0].edit_s, u32(13))
+		testing.expect_value(t, pos.items[0].edit_e, u32(28))
+		testing.expect_value(t, pos.items[0].edit_repl, "")
+	}
+
+	// Negative / false-positive guard: string literal containing "// TODO" must not trigger.
+	neg := run_case("const s = \"// TODO: not a comment\";\n", 2, alloc)
+	defer destroy_ctx(&neg)
+	testing.expect_value(t, len(neg.items), 0)
+}
+```
+
+Run unit tests and E2E validation:
+```bash
+odin test .mimir/plugins/ -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
+mimir validate && mimir lint --only plugins --json
+```
