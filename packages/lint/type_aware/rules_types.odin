@@ -13,7 +13,7 @@ import ct "mimir_check:types"
 // =============================================================================
 
 @(private = "package")
-_check_unnecessary_cond_expr :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, is_loop_test: bool) {
+_check_unnecessary_cond_expr :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, is_loop_test: bool, is_logical_lhs: bool = false) {
 	if cond == nil || !ctx.chk.opts.strict_null_checks {
 		return
 	}
@@ -28,6 +28,13 @@ _check_unnecessary_cond_expr :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, is_loop_te
 		if bl, is_bool := inner.(^ast.Boolean_Literal); is_bool && bl != nil && bl.value {
 			return
 		}
+	}
+
+	// DEDUP GUARD: Avoid emitting duplicate W[X15004] alongside E[X10003] (`no-constant-condition`)
+	// on trivial constant literals (`if (true)`, `if (false)`, `if (!true)`, `if (0)`, `if ("a")`,
+	// `if (null)`, `if (undefined)`) when `no-constant-condition` is active.
+	if !is_logical_lhs && ctx.en_no_constant_cond && _is_trivial_constant_literal_cond(inner) {
+		return
 	}
 
 	// FP GUARD: Avoid cascading duplicate diagnostics on `if (a && b)` / `a || b || c` when
@@ -179,6 +186,36 @@ _check_unnecessary_optional_chain :: proc(ctx: ^_Lint_Ctx, base: ast.Expr, chain
 			"optional chaining '?.' is unnecessary because the receiver is never null or undefined",
 		)
 	}
+}
+
+@(private = "file", require_results)
+_is_trivial_constant_literal_cond :: proc "contextless" (raw_expr: ast.Expr, depth: int = 0) -> bool {
+	if depth >= 8 {
+		return false
+	}
+	inner := ast.expr_without_parens(raw_expr)
+	if inner == nil {
+		return false
+	}
+	#partial switch e in inner {
+	case ^ast.Boolean_Literal, ^ast.Null_Literal, ^ast.Numeric_Literal, ^ast.BigInt_Literal, ^ast.String_Literal:
+		return e != nil
+	case ^ast.Ident_Ref:
+		return e != nil && e.name == "undefined"
+	case ^ast.Unary_Expr:
+		if e == nil {
+			return false
+		}
+		if e.op == .Logical_Not {
+			return _is_trivial_constant_literal_cond(e.argument, depth + 1)
+		}
+		if e.op == .Unary_Negation || e.op == .Unary_Plus {
+			if num, is_num := ast.expr_without_parens(e.argument).(^ast.Numeric_Literal); is_num && num != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)

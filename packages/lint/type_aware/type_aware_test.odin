@@ -1001,3 +1001,35 @@ test_redteam_type_aware_registry_fixable_metadata :: proc(t: ^testing.T) {
 	testing.expect_value(t, lint_core.ALL_RULES[.Ts_Switch_Exhaustiveness].fixable, lint_core.Fix_Capability.None)
 	testing.expect_value(t, lint_core.ALL_RULES[.Ts_No_Base_To_String].fixable, lint_core.Fix_Capability.None)
 }
+
+@(test)
+test_unnecessary_condition_dedup_with_no_constant_condition :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	src := `
+function testLiteralsAndTyped(obj: { a: number }) {
+	if (true) {}
+	if (false) {}
+	if (!true) {}
+	if (0) {}
+	if ("hi") {}
+	if (null) {}
+	if (undefined) {}
+	if (obj) {}
+}
+`
+
+	// 1. When `no-constant-condition` is enabled (default), trivial literals skip duplicate X15004,
+	//    while typed non-literal `if (obj)` STILL emits X15004!
+	both_rules := lint_core.default_rule_config()
+	bag_both := _lint_ts(src, &both_rules, alloc)
+	defer diag.bag_destroy(&bag_both)
+	testing.expect_value(t, _count_code(&bag_both, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
+
+	// 2. When `no-constant-condition` is disabled (.Off), `ts/no-unnecessary-condition` fires on
+	//    `true`, `false`, `0`, `"hi"`, `null`, `undefined`, and `obj` (7 diagnostics; `!true` types as `boolean`).
+	only_unnecessary := _only_rule(.Ts_No_Unnecessary_Condition)
+	bag_only := _lint_ts(src, &only_unnecessary, alloc)
+	defer diag.bag_destroy(&bag_only)
+	testing.expect_value(t, _count_code(&bag_only, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 7)
+}

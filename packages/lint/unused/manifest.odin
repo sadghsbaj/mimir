@@ -442,7 +442,23 @@ _collect_pnpm_workspace_globs :: proc(
 	}
 }
 
-// Load `tsconfig.json` via `mimir_check:tsconfig` and also capture raw `extends` specifiers.
+@(private = "file")
+_Tsconfig_Accum :: struct {
+	out_arena:          ^arena.Arena,
+	scratch:            ^arena.Arena,
+	pkg:                ^Workspace_Pkg,
+	visited:            map[string]struct{},
+	seen_extends:       map[string]struct{},
+	seen_types:         map[string]struct{},
+	seen_path_patterns: map[string]struct{},
+	extends_list:       [dynamic]string,
+	types_list:         [dynamic]string,
+	paths_list:         [dynamic]resolver.Path_Rule,
+}
+
+// Load `tsconfig.json` and recursively follow project `references` and local `extends` chains
+// (supporting JSONC comments/trailing commas, string & array `extends`, `compilerOptions.types`,
+// `paths`, `baseUrl`, and `jsxImportSource`).
 @(private = "file")
 _load_workspace_tsconfig :: proc(
 	out_arena: ^arena.Arena,
@@ -453,77 +469,231 @@ _load_workspace_tsconfig :: proc(
 	tmp := arena.temp_begin(scratch)
 	defer arena.temp_end(tmp)
 
-	// Parse raw `extends` from JSONC so extended npm config packages are marked used.
-	if raw_bytes, rerr := os.read_entire_file(tsconfig_path, arena.allocator(scratch)); rerr == nil && len(raw_bytes) > 0 {
-		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, tsconfig_path, string(raw_bytes), {})
+	scratch_alloc := arena.allocator(scratch)
+	out_alloc := arena.allocator(out_arena)
+
+	acc := _Tsconfig_Accum{
+		out_arena          = out_arena,
+		scratch            = scratch,
+		pkg                = pkg,
+		visited            = make(map[string]struct{}, 8, scratch_alloc),
+		seen_extends       = make(map[string]struct{}, 8, scratch_alloc),
+		seen_types         = make(map[string]struct{}, 8, scratch_alloc),
+		seen_path_patterns = make(map[string]struct{}, 8, scratch_alloc),
+		extends_list       = make([dynamic]string, 0, 4, out_alloc),
+		types_list         = make([dynamic]string, 0, 4, out_alloc),
+		paths_list         = make([dynamic]resolver.Path_Rule, 0, 4, out_alloc),
+	}
+
+	_visit_tsconfig(&acc, tsconfig_path, 0)
+
+	if !pkg.has_tsconfig_base_url || len(pkg.tsconfig_base_dir) == 0 {
+		pkg.tsconfig_base_dir = pkg.dir
+	}
+	pkg.tsconfig_extends = acc.extends_list[:]
+	pkg.tsconfig_types = acc.types_list[:]
+	pkg.tsconfig_paths = acc.paths_list[:]
+}
+
+@(private = "file", require_results)
+_resolve_tsconfig_file_path :: proc(scratch: ^arena.Arena, raw_path: string) -> (string, bool) {
+	if len(raw_path) == 0 {
+		return "", false
+	}
+	norm := resolver.normalize_path(scratch, raw_path)
+	if os.is_directory(norm) {
+		cand := resolver.join_path(scratch, norm, "tsconfig.json")
+		if os.exists(cand) && !os.is_directory(cand) {
+			return cand, true
+		}
+		return "", false
+	}
+	if os.exists(norm) {
+		return norm, true
+	}
+	if !str_has_suffix(norm, ".json") {
+		if with_json, err := arena.alloc_concat(scratch, norm, ".json"); err == nil && os.exists(with_json) && !os.is_directory(with_json) {
+			return with_json, true
+		}
+	}
+	return "", false
+}
+
+@(private = "file")
+_accum_add_extend :: proc(acc: ^_Tsconfig_Accum, val: string) {
+	if len(val) == 0 || val in acc.seen_extends {
+		return
+	}
+	if cloned, cerr := arena.alloc_string(acc.out_arena, val); cerr == nil {
+		acc.seen_extends[cloned] = {}
+		_, _ = append(&acc.extends_list, cloned)
+	}
+}
+
+@(private = "file")
+_accum_add_type :: proc(acc: ^_Tsconfig_Accum, val: string) {
+	if len(val) == 0 || val in acc.seen_types {
+		return
+	}
+	if cloned, cerr := arena.alloc_string(acc.out_arena, val); cerr == nil {
+		acc.seen_types[cloned] = {}
+		_, _ = append(&acc.types_list, cloned)
+	}
+}
+
+@(private = "file")
+_visit_tsconfig :: proc(acc: ^_Tsconfig_Accum, raw_path: string, depth: int) {
+	if depth > 32 || len(raw_path) == 0 {
+		return
+	}
+
+	resolved_path, found := _resolve_tsconfig_file_path(acc.scratch, raw_path)
+	if !found || resolved_path in acc.visited {
+		return
+	}
+	acc.visited[resolved_path] = {}
+
+	cfg_dir := resolver.dirname(resolved_path)
+	scratch_alloc := arena.allocator(acc.scratch)
+
+	local_extends, _ := make([dynamic]string, 0, 2, scratch_alloc)
+	ref_paths, _ := make([dynamic]string, 0, 4, scratch_alloc)
+
+	// 1. Parse raw JSONC to capture `extends` (string or string[]), `references[].path`,
+	// and `compilerOptions.types` directly (even if an extended npm package isn't installed locally).
+	if raw_bytes, rerr := os.read_entire_file(resolved_path, scratch_alloc); rerr == nil && len(raw_bytes) > 0 {
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, resolved_path, string(raw_bytes), {})
 		if sf_err == nil {
-			jres := json.parse(scratch, &sf, nil, json.JSON_OPTIONS_JSONC)
+			jres := json.parse(acc.scratch, &sf, nil, json.JSON_OPTIONS_JSONC)
 			if jres.doc != nil && jres.doc.has_root {
 				if obj, ok := json.value_object(&jres.doc.root); ok && obj != nil {
 					if ext_m, has_ext := json.object_get(obj, "extends"); has_ext && ext_m != nil {
-						exts, _ := make([dynamic]string, 0, 2, arena.allocator(out_arena))
-						_collect_json_string_leaves(out_arena, &ext_m.value, &exts, 0)
-						pkg.tsconfig_extends = exts[:]
+						raw_exts, _ := make([dynamic]string, 0, 2, scratch_alloc)
+						_collect_json_string_leaves(acc.scratch, &ext_m.value, &raw_exts, 0)
+						for ext in raw_exts {
+							_accum_add_extend(acc, ext)
+							resolved_ext := _expand_config_dir_var(acc.scratch, ext, cfg_dir)
+							if is_relative_specifier(resolved_ext) {
+								next_ext := resolved_ext if str_has_prefix(resolved_ext, "/") else resolver.join_path(acc.scratch, cfg_dir, resolved_ext)
+								_, _ = append(&local_extends, next_ext)
+							}
+						}
+					}
+
+					if co_obj, has_co := json.object_get_object(obj, "compilerOptions"); has_co && co_obj != nil {
+						if types_arr, has_t := json.object_get_array(co_obj, "types"); has_t {
+							for &item in types_arr {
+								if s, is_s := json.value_string(&item); is_s {
+									_accum_add_type(acc, s)
+								}
+							}
+						}
+						if jsx_src, has_jsx := json.object_get_string(co_obj, "jsxImportSource"); has_jsx && len(jsx_src) > 0 && len(acc.pkg.tsconfig_jsx_import_src) == 0 {
+							if cloned, cerr := arena.alloc_string(acc.out_arena, jsx_src); cerr == nil {
+								acc.pkg.tsconfig_jsx_import_src = cloned
+							}
+						}
+					}
+
+					if refs_arr, has_refs := json.object_get_array(obj, "references"); has_refs {
+						for &item in refs_arr {
+							if ref_obj, is_obj := json.value_object(&item); is_obj && ref_obj != nil {
+								if rp, has_rp := json.object_get_string(ref_obj, "path"); has_rp && len(rp) > 0 {
+									resolved_ref := _expand_config_dir_var(acc.scratch, rp, cfg_dir)
+									full_ref := resolved_ref if str_has_prefix(resolved_ref, "/") else resolver.join_path(acc.scratch, cfg_dir, resolved_ref)
+									_, _ = append(&ref_paths, full_ref)
+								}
+							}
+						}
 					}
 				}
 			}
 		}
 	}
 
-	res := tsconfig.load_tsconfig(scratch, tsconfig_path)
+	// 2. Load via `mimir_check:tsconfig` for full `extends` inheritance (including installed node_modules),
+	// `${configDir}` substitution, `baseUrl`, `paths`, `types`, and `jsxImportSource`.
+	res := tsconfig.load_tsconfig(acc.scratch, resolved_path)
 	cfg := &res.config
-	out_alloc := arena.allocator(out_arena)
 
+	layer_base_dir := cfg_dir
 	if len(cfg.options.base_url) > 0 {
-		pkg.has_tsconfig_base_url = true
 		if str_has_prefix(cfg.options.base_url, "/") {
-			if cloned, cerr := arena.alloc_string(out_arena, cfg.options.base_url); cerr == nil {
-				pkg.tsconfig_base_dir = cloned
-			}
+			layer_base_dir = cfg.options.base_url
 		} else {
-			pkg.tsconfig_base_dir = resolver.join_path(out_arena, pkg.dir, cfg.options.base_url)
+			layer_base_dir = resolver.join_path(acc.scratch, cfg_dir, cfg.options.base_url)
 		}
-	} else {
-		pkg.tsconfig_base_dir = pkg.dir
+		if !acc.pkg.has_tsconfig_base_url {
+			acc.pkg.has_tsconfig_base_url = true
+			if cloned, cerr := arena.alloc_string(acc.out_arena, layer_base_dir); cerr == nil {
+				acc.pkg.tsconfig_base_dir = cloned
+			}
+		}
 	}
 
 	if len(cfg.options.paths) > 0 {
-		rules, r_err := arena.alloc_slice(out_arena, resolver.Path_Rule, len(cfg.options.paths))
-		if r_err == nil {
-			for p, idx in cfg.options.paths {
-				pat, _ := arena.alloc_string(out_arena, p.pattern)
-				targets, t_err := arena.alloc_slice(out_arena, string, len(p.targets))
-				if t_err == nil {
-					for tgt, ti in p.targets {
-						targets[ti], _ = arena.alloc_string(out_arena, tgt)
-					}
-				}
-				rules[idx] = resolver.Path_Rule{
-					pattern = pat,
-					targets = targets,
+		pkg_effective_base := acc.pkg.tsconfig_base_dir if (acc.pkg.has_tsconfig_base_url && len(acc.pkg.tsconfig_base_dir) > 0) else acc.pkg.dir
+		need_rebase := len(layer_base_dir) > 0 && layer_base_dir != pkg_effective_base
+		for p in cfg.options.paths {
+			if len(p.pattern) == 0 || p.pattern in acc.seen_path_patterns {
+				continue
+			}
+			pat, p_err := arena.alloc_string(acc.out_arena, p.pattern)
+			if p_err != nil {
+				continue
+			}
+			targets, t_err := arena.alloc_slice(acc.out_arena, string, len(p.targets))
+			if t_err != nil {
+				continue
+			}
+			for tgt, ti in p.targets {
+				if need_rebase && !str_has_prefix(tgt, "/") {
+					targets[ti] = resolver.join_path(acc.out_arena, layer_base_dir, tgt)
+				} else {
+					targets[ti], _ = arena.alloc_string(acc.out_arena, tgt)
 				}
 			}
-			pkg.tsconfig_paths = rules
+			acc.seen_path_patterns[pat] = {}
+			_, _ = append(&acc.paths_list, resolver.Path_Rule{
+				pattern = pat,
+				targets = targets,
+			})
 		}
 	}
 
-	if len(cfg.options.types) > 0 {
-		types_list, t_err := make([dynamic]string, 0, len(cfg.options.types), out_alloc)
-		if t_err == nil {
-			for t in cfg.options.types {
-				if cloned, cerr := arena.alloc_string(out_arena, t); cerr == nil {
-					_, _ = append(&types_list, cloned)
-				}
-			}
-			pkg.tsconfig_types = types_list[:]
+	for t in cfg.options.types {
+		_accum_add_type(acc, t)
+	}
+
+	if len(cfg.options.jsx_import_source) > 0 && len(acc.pkg.tsconfig_jsx_import_src) == 0 {
+		if cloned, cerr := arena.alloc_string(acc.out_arena, cfg.options.jsx_import_source); cerr == nil {
+			acc.pkg.tsconfig_jsx_import_src = cloned
 		}
 	}
 
-	if len(cfg.options.jsx_import_source) > 0 {
-		if cloned, cerr := arena.alloc_string(out_arena, cfg.options.jsx_import_source); cerr == nil {
-			pkg.tsconfig_jsx_import_src = cloned
-		}
+	// 3. Recurse into local `extends` configs and project `references`.
+	for next_ext in local_extends {
+		_visit_tsconfig(acc, next_ext, depth + 1)
 	}
+	for next_ref in ref_paths {
+		_visit_tsconfig(acc, next_ref, depth + 1)
+	}
+}
+
+@(private = "file", require_results)
+_expand_config_dir_var :: proc(scratch: ^arena.Arena, raw: string, cfg_dir: string) -> string {
+	PREFIX :: "${configDir}"
+	if !str_has_prefix(raw, PREFIX) {
+		return raw
+	}
+	rest := raw[len(PREFIX):]
+	if len(rest) == 0 {
+		return cfg_dir
+	}
+	if rest[0] == '/' || rest[0] == '\\' {
+		rest = rest[1:]
+	}
+	return resolver.join_path(scratch, cfg_dir, rest)
 }
 
 // Read `bin` binary names from `node_modules/<pkg>/package.json` if installed on disk.
