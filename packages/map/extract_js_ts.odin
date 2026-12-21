@@ -65,6 +65,10 @@ _JS_Prog_Ctx :: struct {
 	handled_idents:        map[rawptr]struct{},
 	// AST node pointer -> extracted symbol index (for anonymous default exports & classes).
 	node_to_sym_idx:       map[rawptr]u32,
+	// Per-class member lookup (`class_sym_idx -> (member_name -> member_sym_idx)`) for exact `this.<member>` / `this.#private` refs.
+	class_member_map:      map[u32]map[string]u32,
+	// Enclosing class stack for `this` binding during Pass 3 (`INDEX_NONE` = non-arrow function barrier).
+	this_class_stack:      [dynamic]u32,
 }
 
 // =============================================================================
@@ -302,6 +306,8 @@ _js_extract_program_into :: proc(
 		parent_name_stack     = make([dynamic]string, 0, 16, scratch_alloc),
 		handled_idents        = make(map[rawptr]struct{}, 64, scratch_alloc),
 		node_to_sym_idx       = make(map[rawptr]u32, 16, scratch_alloc),
+		class_member_map      = make(map[u32]map[string]u32, 8, scratch_alloc),
+		this_class_stack      = make([dynamic]u32, 0, 8, scratch_alloc),
 	}
 	_, _ = append(&pctx.enclosing_stack, owner_idx)
 
@@ -972,7 +978,8 @@ _extract_class_symbol :: proc(
 			if m == nil {
 				continue
 			}
-			mname := _property_key_name(m.key)
+			raw_mname := _property_key_name(ctx.st.scratch, m.key)
+			mname := raw_mname
 			if len(mname) == 0 {
 				mname = "constructor" if m.kind == .Constructor else "<computed>"
 			}
@@ -1015,6 +1022,9 @@ _extract_class_symbol :: proc(
 				signature  = msig,
 				doc        = mdoc,
 			})
+			if len(raw_mname) > 0 {
+				_register_class_member(ctx, cls_idx, raw_mname, m_idx)
+			}
 
 			if m.value != nil && m.value.body != nil {
 				_push_enclosing(ctx, m_idx, mname)
@@ -1030,7 +1040,7 @@ _extract_class_symbol :: proc(
 			if m == nil {
 				continue
 			}
-			pname := _property_key_name(m.key)
+			pname := _property_key_name(ctx.st.scratch, m.key)
 			if len(pname) == 0 {
 				continue
 			}
@@ -1055,20 +1065,21 @@ _extract_class_symbol :: proc(
 				signature  = psig,
 				doc        = pdoc,
 			})
+			_register_class_member(ctx, cls_idx, pname, p_idx)
 			_extract_callable_init_body(ctx, p_idx, pname, m.value)
 
 		case ^ast.Accessor_Property:
 			if m == nil {
 				continue
 			}
-			pname := _property_key_name(m.key)
+			pname := _property_key_name(ctx.st.scratch, m.key)
 			if len(pname) == 0 {
 				continue
 			}
 			pqual := _make_qualname(ctx, pname)
 			psl, psc, pel, pec := _span_to_1based(ctx.st.sf, m.span)
 			psig := _extract_signature(ctx.st.scratch, ctx.st.sf, m.span, false)
-			_ = _emit_symbol(ctx.st, ctx.region, "prop", cls_chain, pname, pqual, Extracted_Symbol{
+			a_idx := _emit_symbol(ctx.st, ctx.region, "prop", cls_chain, pname, pqual, Extracted_Symbol{
 				name       = pname,
 				qualname   = pqual,
 				kind       = .Property,
@@ -1083,6 +1094,7 @@ _extract_class_symbol :: proc(
 				byte_end   = m.span.end,
 				signature  = psig,
 			})
+			_register_class_member(ctx, cls_idx, pname, a_idx)
 		}
 	}
 
@@ -2012,6 +2024,10 @@ _walk_function_refs :: proc(ctx: ^_JS_Prog_Ctx, fn: ^ast.Function_Node) {
 		_pop_enclosing_only(ctx)
 	}
 
+	// Non-arrow `function` declarations/expressions and object methods rebind `this`.
+	_push_this_class(ctx, INDEX_NONE)
+	defer _pop_this_class(ctx)
+
 	_walk_ts_type_params_refs(ctx, fn.type_parameters)
 	_walk_formal_params_refs(ctx, fn.params)
 	_walk_ts_type_refs(ctx, fn.return_type)
@@ -2077,6 +2093,7 @@ _walk_class_refs :: proc(ctx: ^_JS_Prog_Ctx, cls: ^ast.Class_Node) {
 			if m_idx != INDEX_NONE {
 				_push_enclosing_only(ctx, m_idx)
 			}
+			_push_this_class(ctx, cls_idx)
 			if m.value != nil {
 				_walk_ts_type_params_refs(ctx, m.value.type_parameters)
 				_walk_formal_params_refs(ctx, m.value.params)
@@ -2087,6 +2104,7 @@ _walk_class_refs :: proc(ctx: ^_JS_Prog_Ctx, cls: ^ast.Class_Node) {
 					}
 				}
 			}
+			_pop_this_class(ctx)
 			if m_idx != INDEX_NONE {
 				_pop_enclosing_only(ctx)
 			}
@@ -2101,6 +2119,7 @@ _walk_class_refs :: proc(ctx: ^_JS_Prog_Ctx, cls: ^ast.Class_Node) {
 			}
 			_walk_ts_type_refs(ctx, m.type_annotation)
 			if m.value != nil {
+				_push_this_class(ctx, cls_idx)
 				p_idx := _find_child_sym_by_span(ctx.st, cls_idx, m.span)
 				if p_idx != INDEX_NONE && _expr_is_callable(m.value) {
 					_push_enclosing_only(ctx, p_idx)
@@ -2109,6 +2128,7 @@ _walk_class_refs :: proc(ctx: ^_JS_Prog_Ctx, cls: ^ast.Class_Node) {
 				} else {
 					_walk_expr_refs(ctx, m.value)
 				}
+				_pop_this_class(ctx)
 			}
 		case ^ast.Accessor_Property:
 			if m != nil {
@@ -2118,13 +2138,19 @@ _walk_class_refs :: proc(ctx: ^_JS_Prog_Ctx, cls: ^ast.Class_Node) {
 					}
 				}
 				_walk_ts_type_refs(ctx, m.type_annotation)
-				_walk_expr_refs(ctx, m.value)
+				if m.value != nil {
+					_push_this_class(ctx, cls_idx)
+					_walk_expr_refs(ctx, m.value)
+					_pop_this_class(ctx)
+				}
 			}
 		case ^ast.Static_Block:
 			if m != nil {
+				_push_this_class(ctx, cls_idx)
 				for child in m.body {
 					_walk_stmt_refs(ctx, child)
 				}
+				_pop_this_class(ctx)
 			}
 		}
 	}
@@ -2152,6 +2178,9 @@ _walk_callable_expr_body_refs :: proc(ctx: ^_JS_Prog_Ctx, expr: ast.Expr) {
 		}
 	case ^ast.Function_Node:
 		if e != nil {
+			// Non-arrow function expression rebinds `this`.
+			_push_this_class(ctx, INDEX_NONE)
+			defer _pop_this_class(ctx)
 			_walk_ts_type_params_refs(ctx, e.type_parameters)
 			_walk_formal_params_refs(ctx, e.params)
 			_walk_ts_type_refs(ctx, e.return_type)
@@ -2228,7 +2257,7 @@ _walk_expr_refs :: proc(ctx: ^_JS_Prog_Ctx, expr: ast.Expr) {
 
 	case ^ast.Private_Field_Expr:
 		if e != nil {
-			_walk_expr_refs(ctx, e.object)
+			_walk_private_field_expr_refs(ctx, e, .Read)
 		}
 
 	case ^ast.Import_Expr:
@@ -2480,6 +2509,10 @@ _walk_callee_refs :: proc(ctx: ^_JS_Prog_Ctx, callee: ast.Expr, kind: Ref_Kind) 
 		if c != nil {
 			_walk_member_expr_refs(ctx, c, kind)
 		}
+	case ^ast.Private_Field_Expr:
+		if c != nil {
+			_walk_private_field_expr_refs(ctx, c, kind)
+		}
 	case:
 		_walk_expr_refs(ctx, callee)
 	}
@@ -2510,8 +2543,29 @@ _walk_member_expr_refs :: proc(ctx: ^_JS_Prog_Ctx, mem: ^ast.Static_Member_Expr,
 		}
 	}
 
-	// Regular object member access: visit object normally and emit a `heuristic` ref for `.property`.
-	_walk_expr_refs(ctx, mem.object)
+	// Resolve `this.<member>` inside an enclosing class when `<member>` is declared on that class.
+	if _, is_this := _unwrap_ts_expr(mem.object).(^ast.This_Expr); is_this && len(mem.property.name) > 0 {
+		_walk_expr_refs(ctx, mem.object)
+		if member_idx, found := _lookup_this_class_member(ctx, mem.property.name); found {
+			sl, sc, _, _ := _span_to_1based(ctx.st.sf, mem.property.span)
+			_, _ = append(&ctx.st.refs, Extracted_Ref{
+				src_sym_idx       = _current_enclosing_sym_idx(ctx),
+				local_dst_sym_idx = member_idx,
+				import_edge_idx   = INDEX_NONE,
+				target_name       = mem.property.name,
+				target_ns         = .Value,
+				kind              = kind,
+				confidence        = .Exact,
+				line              = sl,
+				col               = sc,
+			})
+			return
+		}
+	} else {
+		// Regular object member access: visit object normally before emitting heuristic ref.
+		_walk_expr_refs(ctx, mem.object)
+	}
+
 	if len(mem.property.name) > 0 {
 		sl, sc, _, _ := _span_to_1based(ctx.st.sf, mem.property.span)
 		_, _ = append(&ctx.st.refs, Extracted_Ref{
@@ -2526,6 +2580,49 @@ _walk_member_expr_refs :: proc(ctx: ^_JS_Prog_Ctx, mem: ^ast.Static_Member_Expr,
 			col               = sc,
 		})
 	}
+}
+
+@(private = "file")
+_walk_private_field_expr_refs :: proc(ctx: ^_JS_Prog_Ctx, pfe: ^ast.Private_Field_Expr, kind: Ref_Kind) {
+	if pfe == nil {
+		return
+	}
+	_walk_expr_refs(ctx, pfe.object)
+	if pfe.field == nil || len(pfe.field.name) == 0 {
+		return
+	}
+	priv_name := pfe.field.name
+	if s, err := arena.alloc_concat(ctx.st.scratch, "#", pfe.field.name); err == nil {
+		priv_name = s
+	}
+	sl, sc, _, _ := _span_to_1based(ctx.st.sf, pfe.field.span)
+	if _, is_this := _unwrap_ts_expr(pfe.object).(^ast.This_Expr); is_this {
+		if member_idx, found := _lookup_this_class_member(ctx, priv_name); found {
+			_, _ = append(&ctx.st.refs, Extracted_Ref{
+				src_sym_idx       = _current_enclosing_sym_idx(ctx),
+				local_dst_sym_idx = member_idx,
+				import_edge_idx   = INDEX_NONE,
+				target_name       = priv_name,
+				target_ns         = .Value,
+				kind              = kind,
+				confidence        = .Exact,
+				line              = sl,
+				col               = sc,
+			})
+			return
+		}
+	}
+	_, _ = append(&ctx.st.refs, Extracted_Ref{
+		src_sym_idx       = _current_enclosing_sym_idx(ctx),
+		local_dst_sym_idx = INDEX_NONE,
+		import_edge_idx   = INDEX_NONE,
+		target_name       = priv_name,
+		target_ns         = .Value,
+		kind              = kind,
+		confidence        = .Heuristic,
+		line              = sl,
+		col               = sc,
+	})
 }
 
 @(private = "file")
@@ -2657,6 +2754,8 @@ _walk_assign_target_refs :: proc(ctx: ^_JS_Prog_Ctx, t: ast.Assign_Target) {
 		}
 	case ^ast.Static_Member_Expr:
 		_walk_member_expr_refs(ctx, n, .Write)
+	case ^ast.Private_Field_Expr:
+		_walk_private_field_expr_refs(ctx, n, .Write)
 	case ^ast.Computed_Member_Expr:
 		if n != nil {
 			_walk_expr_refs(ctx, n.object)
@@ -2715,6 +2814,8 @@ _walk_simple_assign_target_refs :: proc(ctx: ^_JS_Prog_Ctx, t: ast.Simple_Assign
 		}
 	case ^ast.Static_Member_Expr:
 		_walk_member_expr_refs(ctx, n, .Write)
+	case ^ast.Private_Field_Expr:
+		_walk_private_field_expr_refs(ctx, n, .Write)
 	case ^ast.Computed_Member_Expr:
 		if n != nil {
 			_walk_expr_refs(ctx, n.object)
@@ -3310,6 +3411,56 @@ _lookup_binding_sym_idx :: proc(ctx: ^_JS_Prog_Ctx, bi: ^ast.Binding_Ident) -> (
 }
 
 @(private = "file")
+_register_class_member :: proc(ctx: ^_JS_Prog_Ctx, cls_idx: u32, member_name: string, member_sym_idx: u32) {
+	if cls_idx == INDEX_NONE || len(member_name) == 0 {
+		return
+	}
+	_, members_ptr, inserted, _ := map_entry(&ctx.class_member_map, cls_idx)
+	if members_ptr == nil {
+		return
+	}
+	if inserted {
+		members_ptr^ = make(map[string]u32, 8, arena.allocator(ctx.st.scratch))
+	}
+	if existing_idx, exists := members_ptr^[member_name]; !exists {
+		members_ptr^[member_name] = member_sym_idx
+	} else if int(existing_idx) < len(ctx.st.symbols) && int(member_sym_idx) < len(ctx.st.symbols) {
+		if ctx.st.symbols[existing_idx].kind == .Setter && ctx.st.symbols[member_sym_idx].kind == .Getter {
+			members_ptr^[member_name] = member_sym_idx
+		}
+	}
+}
+
+@(private = "file")
+_push_this_class :: proc(ctx: ^_JS_Prog_Ctx, cls_idx: u32) {
+	_, _ = append(&ctx.this_class_stack, cls_idx)
+}
+
+@(private = "file")
+_pop_this_class :: proc(ctx: ^_JS_Prog_Ctx) {
+	if len(ctx.this_class_stack) > 0 {
+		_ = pop(&ctx.this_class_stack)
+	}
+}
+
+@(private = "file", require_results)
+_lookup_this_class_member :: proc(ctx: ^_JS_Prog_Ctx, member_name: string) -> (u32, bool) {
+	if len(ctx.this_class_stack) == 0 || len(member_name) == 0 {
+		return INDEX_NONE, false
+	}
+	cls_idx := ctx.this_class_stack[len(ctx.this_class_stack) - 1]
+	if cls_idx == INDEX_NONE {
+		return INDEX_NONE, false
+	}
+	if members, has_cls := ctx.class_member_map[cls_idx]; has_cls {
+		if sym_idx, found := members[member_name]; found {
+			return sym_idx, true
+		}
+	}
+	return INDEX_NONE, false
+}
+
+@(private = "file")
 _push_enclosing :: proc(ctx: ^_JS_Prog_Ctx, sym_idx: u32, name: string) {
 	_, _ = append(&ctx.enclosing_stack, sym_idx)
 	_, _ = append(&ctx.parent_name_stack, name)
@@ -3523,7 +3674,7 @@ _module_export_name :: proc "contextless" (name: ast.Module_Export_Name) -> stri
 }
 
 @(private = "file", require_results)
-_property_key_name :: proc "contextless" (key: ast.Property_Key) -> string {
+_property_key_name :: proc(a: ^arena.Arena, key: ast.Property_Key) -> string {
 	#partial switch k in key {
 	case ^ast.Ident_Name:
 		if k != nil {
@@ -3534,7 +3685,10 @@ _property_key_name :: proc "contextless" (key: ast.Property_Key) -> string {
 			return k.name
 		}
 	case ^ast.Private_Ident:
-		if k != nil {
+		if k != nil && len(k.name) > 0 {
+			if s, err := arena.alloc_concat(a, "#", k.name); err == nil {
+				return s
+			}
 			return k.name
 		}
 	case ^ast.String_Literal:

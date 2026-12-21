@@ -4054,3 +4054,55 @@ test_cli_map_fresh_status_and_no_sync :: proc(t: ^testing.T) {
 	testing.expect_value(t, c_st2.code, Exit_Code.Ok)
 	testing.expect(t, strings.contains(c_st2.stdout, `"generation":1`), "find in racy window must not churn generation")
 }
+
+@(test)
+test_cli_map_truncation_and_status_symbol_parity :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	proj, tmp_err := os.make_directory_temp("", "mimir-cli-map-trunc-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(proj)
+		delete(proj, alloc)
+	}
+
+	_write_file(t, proj, {"mimir.toml"}, "[workspace]\ninclude = [\"src/**/*\"]\nignore = [\".git/**\", \"node_modules/**\"]\nrespect_gitignore = true\nthreads = 1\n", alloc)
+	_write_file(t, proj, {"src", "funcs.ts"},
+		"export function f1(): number { return 1; }\n" +
+		"export function f2(): number { return 2; }\n" +
+		"export function f3(): number { return 3; }\n" +
+		"export function f4(): number { return 4; }\n",
+		alloc,
+	)
+
+	// 1. Compact `mimir map outline src/funcs.ts --limit 2` MUST emit `truncated:`.
+	c_out := _run_capture({"map", "outline", "src/funcs.ts", "--limit", "2"}, proj, alloc)
+	defer _capture_destroy(&c_out)
+	testing.expectf(t, c_out.code == .Ok, "outline failed: stderr=%s", c_out.stderr)
+	testing.expectf(t, strings.contains(c_out.stdout, "truncated: limit=2"), "expected compact truncated indicator, got:\n%s", c_out.stdout)
+
+	// 2. JSONL `mimir map outline src/funcs.ts --limit 2 --json` MUST emit `{"type":"truncated","limit":2}`.
+	c_out_j := _run_capture({"map", "outline", "src/funcs.ts", "--limit", "2", "--json"}, proj, alloc)
+	defer _capture_destroy(&c_out_j)
+	testing.expect_value(t, c_out_j.code, Exit_Code.Ok)
+	_expect_strict_jsonl(t, c_out_j.stdout, 3)
+	testing.expectf(t, strings.contains(c_out_j.stdout, `{"type":"truncated","limit":2}`), "expected JSONL truncated record, got:\n%s", c_out_j.stdout)
+
+	// 3. Non-truncated `mimir map outline src/funcs.ts --limit 4` MUST NOT emit `truncated:`.
+	c_out_ok := _run_capture({"map", "outline", "src/funcs.ts", "--limit", "4"}, proj, alloc)
+	defer _capture_destroy(&c_out_ok)
+	testing.expect_value(t, c_out_ok.code, Exit_Code.Ok)
+	testing.expectf(t, !strings.contains(c_out_ok.stdout, "truncated:"), "non-truncated outline must not emit truncated:, got:\n%s", c_out_ok.stdout)
+
+	// 4. `mimir map status --json` `symbols` count MUST match `mimir map --json` summary `symbols` count (4, excluding `<module>`)!
+	c_ov := _run_capture({"map", "--json"}, proj, alloc)
+	defer _capture_destroy(&c_ov)
+	testing.expect_value(t, c_ov.code, Exit_Code.Ok)
+	_expect_strict_jsonl(t, c_ov.stdout, 1)
+	testing.expectf(t, strings.contains(c_ov.stdout, `"symbols":4`), "expected overview symbols=4, got:\n%s", c_ov.stdout)
+
+	c_st := _run_capture({"map", "status", "--json"}, proj, alloc)
+	defer _capture_destroy(&c_st)
+	testing.expect_value(t, c_st.code, Exit_Code.Ok)
+	_expect_strict_jsonl(t, c_st.stdout, 1)
+	testing.expectf(t, strings.contains(c_st.stdout, `"symbols":4`), "expected status symbols=4 (matching overview), got:\n%s", c_st.stdout)
+}

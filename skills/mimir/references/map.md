@@ -79,8 +79,13 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 - For `impact`, a file path (`src/core.ts` or `cwd`-relative `core.ts`) is matched first; otherwise it falls back to symbol target resolution and computes impact from that symbol's defining file.
 
 ### Confidence (`exact` vs `heuristic`)
-- **`exact`**: Statically resolved via AST scopes, named/default/aliased/namespace imports, destructured namespace imports, `export *` / named barrel re-export chains (with cycle detection & ambiguity tracking), TypeScript dual-namespace declaration merging (`value` vs `type`), `tsconfig.json` `paths`/`extends`, Svelte 5 `<script module>` + `<Component />` tags, Astro frontmatter + component tags, and CSS `var(--token)` definitions.
+- **`exact`**: Statically resolved via AST scopes, `this.<member>` / `this.#private` inside enclosing classes, named/default/aliased/namespace imports, destructured namespace imports, `export *` / named barrel re-export chains (with cycle detection & ambiguity tracking), TypeScript dual-namespace declaration merging (`value` vs `type`), `tsconfig.json` `paths`/`extends`, Svelte 5 `<script module>` + `<Component />` tags, Astro frontmatter + component tags, and same-file CSS `var(--token)` definitions (cross-file CSS custom properties are `heuristic`).
 - **`heuristic`**: Unresolved member-call or bare-name references matched by `target_name` (e.g. dynamic receiver `obj.foo()` without full type inference). Always visually and structurally separated from `exact`.
+
+### Truncation Indicator
+When `outline`, `find`, `refs`, `callers`, `impact`, or `sql` caps results at `--limit <N>` (or default limit) and more matching rows exist, an explicit trailing indicator is emitted:
+- Compact: `truncated: limit=<N> (...)`
+- JSONL (`--json`): `{"type":"truncated","limit":<N>}`
 
 ### Caveats
 Every `overview`, `refs`, `callers`, `impact`, `status`, and `rebuild` output reports precision caveats when non-zero (always emitted as `{"type":"caveats",...}` in `--json` mode):

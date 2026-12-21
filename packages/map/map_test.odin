@@ -1,5 +1,6 @@
 package mimir_map
 
+import "core:fmt"
 import "core:io"
 import "core:log"
 import "core:mem"
@@ -2303,6 +2304,576 @@ export const fixed = helper();
 		cav := _read_caveats(&rw_db, false)
 		testing.expect_value(t, cav.unresolved_edges, i64(2))
 		_ = sqlite.close(&rw_db)
+	}
+}
+
+// =============================================================================
+// Test 23: `callers --direction out` Reports Callee Definition Line (Not Call-Site Line)
+// =============================================================================
+
+@(test)
+test_callers_out_reports_callee_definition_line :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-callers-out-line-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	// 5-line callee file: `Task` is on line 2, `formatTask` is on line 3.
+	_write_project_file(t, root, "src/types.ts",
+		"// tiny 5-line file\n" +
+		"export interface Task { id: string; }\n" +
+		"export function formatTask(t: Task): string {\n" +
+		"  return t.id;\n" +
+		"}\n",
+	)
+
+	// Caller file where the calls happen at lines 41-42 (well beyond the 5-line callee file!).
+	cb: strings.Builder
+	strings.builder_init(&cb, context.allocator)
+	defer strings.builder_destroy(&cb)
+	strings.write_string(&cb, "import { formatTask, type Task } from \"./types\";\n")
+	for _ in 0 ..< 37 {
+		strings.write_string(&cb, "// padding line\n")
+	}
+	// Line 39: function declaration
+	// Line 40: type annotation usage of Task
+	// Line 41: call to formatTask
+	strings.write_string(&cb, "export function processTask(input: unknown): string {\n")
+	strings.write_string(&cb, "  const item: Task = input as Task;\n")
+	strings.write_string(&cb, "  return formatTask(item);\n")
+	strings.write_string(&cb, "}\n")
+	_write_project_file(t, root, "src/caller.ts", strings.to_string(cb))
+
+	opts := Map_Options{project_root = root}
+
+	// 1. `callers processTask --direction out` (Compact): MUST report `src/types.ts:2` & `src/types.ts:3`, NOT `:40`/`:41`!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_callers(strings.to_writer(&b), opts, Callers_Options{
+			target    = "processTask",
+			direction = .Out,
+			depth     = 1,
+			format    = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "src/types.ts:2 Task (iface)"), "expected callee line 2, got:\n%s", out)
+		testing.expectf(t, strings.contains(out, "src/types.ts:3 formatTask (fn)"), "expected callee line 3, got:\n%s", out)
+		testing.expectf(t, !strings.contains(out, "src/types.ts:40"), "must NOT mix caller line 40 into types.ts, got:\n%s", out)
+		testing.expectf(t, !strings.contains(out, "src/types.ts:41"), "must NOT mix caller line 41 into types.ts, got:\n%s", out)
+	}
+
+	// 2. `callers processTask --direction out --json`: verify JSON `line` matches callee `start_line`.
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_callers(strings.to_writer(&b), opts, Callers_Options{
+			target    = "processTask",
+			direction = .Out,
+			depth     = 1,
+			format    = .Json,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, `"path":"src/types.ts","qualname":"Task","kind":"iface","ref_kind":"type","confidence":"exact","line":2,"depth":1`), "got:\n%s", out)
+		testing.expectf(t, strings.contains(out, `"path":"src/types.ts","qualname":"formatTask","kind":"fn","ref_kind":"call","confidence":"exact","line":3,"depth":1`), "got:\n%s", out)
+	}
+
+	// 3. `callers formatTask --direction in`: MUST STILL report caller's exact call-site line (line 41 in `src/caller.ts`)!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_callers(strings.to_writer(&b), opts, Callers_Options{
+			target    = "formatTask",
+			direction = .In,
+			depth     = 1,
+			format    = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "src/caller.ts:41 processTask (fn)"), "direction=in must preserve caller call-site line 41, got:\n%s", out)
+	}
+}
+
+// =============================================================================
+// Test 24: `this.<member>` & `this.#private` Exact Resolution Inside Enclosing Class
+// =============================================================================
+
+@(test)
+test_class_this_member_and_private_exact_resolution :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-this-exact-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/store.ts", `
+export class BaseStore {
+	inherited(): void {}
+}
+
+export class TaskStore extends BaseStore {
+	tasks: string[] = [];
+	#secret = 0;
+
+	constructor() {
+		super();
+		this.tasks = [];
+		this.persist();
+		this.#bumpSecret();
+	}
+
+	get count(): number {
+		return this.tasks.length + this.#secret;
+	}
+
+	#bumpSecret(): void {
+		this.#secret = this.#secret + 1;
+	}
+
+	persist(): void {
+		this.#bumpSecret();
+	}
+
+	add(item: string): void {
+		const runArrow = () => {
+			this.tasks.push(item);
+			this.persist();
+			this.#bumpSecret();
+		};
+		runArrow();
+	}
+
+	save = () => {
+		this.persist();
+	};
+
+	withReboundThis(): void {
+		function detached() {
+			(this as any).persist();
+			(this as any).#bumpSecret();
+		}
+		const detachedExpr = function () {
+			(this as any).persist();
+		};
+		const obj = {
+			method() {
+				(this as any).persist();
+			},
+		};
+		detached();
+		detachedExpr();
+		obj.method();
+	}
+
+	callsUnknownAndInherited(): void {
+		this.inherited();
+		(this as any).unknownMethod();
+	}
+}
+`)
+
+	opts := Map_Options{project_root = root}
+	_, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+
+	// 1. `callers TaskStore.persist --direction in` (exact-only default) MUST find constructor, arrow fn, and arrow property!
+	//    And MUST NOT include rebound `function detached()` / `detachedExpr` / `withReboundThis`!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_callers(strings.to_writer(&b), opts, Callers_Options{
+			target            = "TaskStore.persist",
+			direction         = .In,
+			depth             = 2,
+			include_heuristic = false,
+			format            = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "TaskStore.constructor"), "expected constructor caller, got:\n%s", out)
+		testing.expectf(t, strings.contains(out, "TaskStore.add.runArrow"), "expected arrow caller, got:\n%s", out)
+		testing.expectf(t, strings.contains(out, "TaskStore.add (method)"), "expected depth-2 add caller, got:\n%s", out)
+		testing.expectf(t, strings.contains(out, "TaskStore.save"), "expected arrow property caller, got:\n%s", out)
+		testing.expectf(t, !strings.contains(out, "detached"), "rebound function() must NOT be exact caller, got:\n%s", out)
+		testing.expectf(t, !strings.contains(out, "withReboundThis"), "object method must NOT be exact caller, got:\n%s", out)
+	}
+
+	// 2. `callers TaskStore.#bumpSecret --direction in` (exact-only) resolves bare private member target AND finds exact callers!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_callers(strings.to_writer(&b), opts, Callers_Options{
+			target            = "TaskStore.#bumpSecret",
+			direction         = .In,
+			depth             = 1,
+			include_heuristic = false,
+			format            = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "TaskStore.constructor"), "expected constructor caller of #bumpSecret, got:\n%s", out)
+		testing.expectf(t, strings.contains(out, "TaskStore.persist"), "expected persist caller of #bumpSecret, got:\n%s", out)
+		testing.expectf(t, strings.contains(out, "TaskStore.add.runArrow"), "expected arrow caller of #bumpSecret, got:\n%s", out)
+		testing.expectf(t, !strings.contains(out, "detached"), "rebound function() must NOT resolve #bumpSecret as exact, got:\n%s", out)
+	}
+
+	// 3. `refs TaskStore.tasks` & `refs TaskStore.#secret` (exact-only) find reads & writes!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_refs(strings.to_writer(&b), opts, Refs_Options{
+			target            = "TaskStore.tasks",
+			include_heuristic = false,
+			format            = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "[write] in TaskStore.constructor"), "expected write in constructor, got:\n%s", out)
+		testing.expectf(t, strings.contains(out, "[read] in TaskStore.count"), "expected read in getter, got:\n%s", out)
+		testing.expectf(t, strings.contains(out, "[read] in TaskStore.add.runArrow"), "expected read in arrow, got:\n%s", out)
+	}
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_refs(strings.to_writer(&b), opts, Refs_Options{
+			target            = "TaskStore.#secret",
+			include_heuristic = false,
+			format            = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "[read] in TaskStore.count"), "expected private read in getter, got:\n%s", out)
+		testing.expectf(t, strings.contains(out, "[write] in TaskStore.#bumpSecret"), "expected private write in #bumpSecret, got:\n%s", out)
+	}
+
+	// 4. Verify in DB: rebound `this`, inherited `this.inherited()`, and `this.unknownMethod()` remain `heuristic`!
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+
+		heur_persist, _ := _query_single_i64(t, &db, `
+			SELECT COUNT(*) FROM refs
+			WHERE target_name = 'persist' AND confidence = 'heuristic' AND dst_symbol_id IS NULL;
+		`)
+		testing.expect_value(t, heur_persist, i64(3))
+
+		heur_priv, _ := _query_single_i64(t, &db, `
+			SELECT COUNT(*) FROM refs
+			WHERE target_name = '#bumpSecret' AND confidence = 'heuristic' AND dst_symbol_id IS NULL;
+		`)
+		testing.expect_value(t, heur_priv, i64(1))
+
+		heur_inherited, _ := _query_single_i64(t, &db, `
+			SELECT COUNT(*) FROM refs
+			WHERE target_name = 'inherited' AND confidence = 'heuristic' AND dst_symbol_id IS NULL;
+		`)
+		testing.expect_value(t, heur_inherited, i64(1))
+
+		heur_unknown, _ := _query_single_i64(t, &db, `
+			SELECT COUNT(*) FROM refs
+			WHERE target_name = 'unknownMethod' AND confidence = 'heuristic' AND dst_symbol_id IS NULL;
+		`)
+		testing.expect_value(t, heur_unknown, i64(1))
+	}
+}
+
+// =============================================================================
+// Test 25: `status_workspace` Symbol Count Aligns With `run_overview` (Excludes `module`)
+// =============================================================================
+
+@(test)
+test_status_symbols_matches_overview_excluding_modules :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-status-sym-parity-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/a.ts", `export function alpha() { return 1; }`)
+	_write_project_file(t, root, "src/b.ts", `import { alpha } from "./a"; export const beta = alpha();`)
+	_write_project_file(t, root, "src/s.css", `:root { --accent: red; } .btn { color: var(--accent); }`)
+
+	opts := Map_Options{project_root = root}
+	_, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+
+	st, st_err := status_workspace(opts, context.allocator)
+	testing.expect_value(t, st_err, Map_Error.None)
+
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		non_mod, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM symbols WHERE kind != 'module';")
+		all_syms, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM symbols;")
+		testing.expect(t, all_syms > non_mod, "test project must contain synthetic module rows")
+		testing.expect_value(t, st.indexed_symbols, non_mod)
+	}
+
+	b: strings.Builder
+	strings.builder_init(&b, context.allocator)
+	defer strings.builder_destroy(&b)
+	oerr := run_overview(strings.to_writer(&b), opts, Overview_Options{format = .Json}, context.allocator)
+	testing.expect_value(t, oerr, Map_Error.None)
+	frag_buf: [64]u8 = ---
+	expected_frag := fmt.bprintf(frag_buf[:], `"symbols":%d`, st.indexed_symbols)
+	testing.expectf(t, strings.contains(strings.to_string(b), expected_frag), "overview summary must match status symbols (%s), got:\n%s", expected_frag, strings.to_string(b))
+}
+
+// =============================================================================
+// Test 26: Explicit `truncated` Indicator Across All 6 Query Commands (Compact & JSONL)
+// =============================================================================
+
+@(test)
+test_query_limit_truncation_indicators :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-truncated-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/base.ts", `
+export function itemOne(): number { const loc1 = 1; return loc1; }
+export function itemTwo(): number { const loc2 = 2; return loc2; }
+export function itemThree(): number { const loc3 = 3; return loc3; }
+export function itemFour(): number { return 4; }
+`)
+	_write_project_file(t, root, "src/u1.ts", `import { itemOne } from "./base"; export function c1() { return itemOne(); }`)
+	_write_project_file(t, root, "src/u2.ts", `import { itemOne } from "./base"; export function c2() { return itemOne(); }`)
+	_write_project_file(t, root, "src/u3.ts", `import { itemOne } from "./base"; export function c3() { return itemOne(); }`)
+	_write_project_file(t, root, "src/u4.ts", `import { c1 } from "./u1"; export function c4() { return c1(); }`)
+
+	opts := Map_Options{project_root = root}
+	_, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+
+	// 1. `outline` (standard SQL, depth SQL, AND `--locals` in-memory):
+	for use_depth in ([?]int{0, 1}) {
+		for use_locals in ([?]bool{false, true}) {
+			b_c: strings.Builder
+			strings.builder_init(&b_c, context.allocator)
+			defer strings.builder_destroy(&b_c)
+			testing.expect_value(t, run_outline(strings.to_writer(&b_c), opts, Outline_Options{
+				target = "src/base.ts", depth = use_depth, include_locals = use_locals, limit = 2, format = .Compact,
+			}, context.allocator), Map_Error.None)
+			testing.expectf(t, strings.contains(strings.to_string(b_c), "truncated: limit=2 (narrow path or pass --exported / --depth / --kind / --limit)"),
+				"outline compact (depth=%d, locals=%v) missing truncated:\n%s", use_depth, use_locals, strings.to_string(b_c))
+
+			b_j: strings.Builder
+			strings.builder_init(&b_j, context.allocator)
+			defer strings.builder_destroy(&b_j)
+			testing.expect_value(t, run_outline(strings.to_writer(&b_j), opts, Outline_Options{
+				target = "src/base.ts", depth = use_depth, include_locals = use_locals, limit = 2, format = .Json,
+			}, context.allocator), Map_Error.None)
+			testing.expectf(t, strings.contains(strings.to_string(b_j), `{"type":"truncated","limit":2}`),
+				"outline json (depth=%d, locals=%v) missing truncated:\n%s", use_depth, use_locals, strings.to_string(b_j))
+
+			// Non-truncated boundary (limit=20 covers all symbols) -> MUST NOT emit `truncated`!
+			b_ok: strings.Builder
+			strings.builder_init(&b_ok, context.allocator)
+			defer strings.builder_destroy(&b_ok)
+			testing.expect_value(t, run_outline(strings.to_writer(&b_ok), opts, Outline_Options{
+				target = "src/base.ts", depth = use_depth, include_locals = use_locals, limit = 20, format = .Compact,
+			}, context.allocator), Map_Error.None)
+			testing.expectf(t, !strings.contains(strings.to_string(b_ok), "truncated"),
+				"outline non-truncated (depth=%d, locals=%v) must NOT emit truncated:\n%s", use_depth, use_locals, strings.to_string(b_ok))
+		}
+	}
+
+	// 2. `find`:
+	{
+		b_c: strings.Builder
+		strings.builder_init(&b_c, context.allocator)
+		defer strings.builder_destroy(&b_c)
+		testing.expect_value(t, run_find(strings.to_writer(&b_c), opts, Find_Options{query = "item", limit = 2, format = .Compact}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b_c), "truncated: limit=2 (pass --limit or narrow query)"))
+
+		b_j: strings.Builder
+		strings.builder_init(&b_j, context.allocator)
+		defer strings.builder_destroy(&b_j)
+		testing.expect_value(t, run_find(strings.to_writer(&b_j), opts, Find_Options{query = "item", limit = 2, format = .Json}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b_j), `{"type":"truncated","limit":2}`))
+
+		b_ok: strings.Builder
+		strings.builder_init(&b_ok, context.allocator)
+		defer strings.builder_destroy(&b_ok)
+		testing.expect_value(t, run_find(strings.to_writer(&b_ok), opts, Find_Options{query = "item", limit = 4, format = .Compact}, context.allocator), Map_Error.None)
+		testing.expect(t, !strings.contains(strings.to_string(b_ok), "truncated"), "exact count == limit must NOT emit truncated")
+	}
+
+	// 3. `refs`:
+	{
+		b_c: strings.Builder
+		strings.builder_init(&b_c, context.allocator)
+		defer strings.builder_destroy(&b_c)
+		testing.expect_value(t, run_refs(strings.to_writer(&b_c), opts, Refs_Options{target = "itemOne", limit = 2, format = .Compact}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b_c), "truncated: limit=2 (pass --limit or narrow query)"))
+
+		b_j: strings.Builder
+		strings.builder_init(&b_j, context.allocator)
+		defer strings.builder_destroy(&b_j)
+		testing.expect_value(t, run_refs(strings.to_writer(&b_j), opts, Refs_Options{target = "itemOne", limit = 2, format = .Json}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b_j), `{"type":"truncated","limit":2}`))
+
+		b_ok: strings.Builder
+		strings.builder_init(&b_ok, context.allocator)
+		defer strings.builder_destroy(&b_ok)
+		testing.expect_value(t, run_refs(strings.to_writer(&b_ok), opts, Refs_Options{target = "itemOne", limit = 3, format = .Compact}, context.allocator), Map_Error.None)
+		testing.expect(t, !strings.contains(strings.to_string(b_ok), "truncated"))
+	}
+
+	// 4. `callers`:
+	{
+		b_c: strings.Builder
+		strings.builder_init(&b_c, context.allocator)
+		defer strings.builder_destroy(&b_c)
+		testing.expect_value(t, run_callers(strings.to_writer(&b_c), opts, Callers_Options{target = "itemOne", direction = .In, depth = 2, limit = 2, format = .Compact}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b_c), "truncated: limit=2 (pass --limit or narrow query)"))
+
+		b_j: strings.Builder
+		strings.builder_init(&b_j, context.allocator)
+		defer strings.builder_destroy(&b_j)
+		testing.expect_value(t, run_callers(strings.to_writer(&b_j), opts, Callers_Options{target = "itemOne", direction = .In, depth = 2, limit = 2, format = .Json}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b_j), `{"type":"truncated","limit":2}`))
+
+		// Depth 1 has 3 callers (`c1`, `c2`, `c3`); with `depth = 2, limit = 3`, `c4` at depth 2 MUST trigger `truncated`!
+		b_d2: strings.Builder
+		strings.builder_init(&b_d2, context.allocator)
+		defer strings.builder_destroy(&b_d2)
+		testing.expect_value(t, run_callers(strings.to_writer(&b_d2), opts, Callers_Options{target = "itemOne", direction = .In, depth = 2, limit = 3, format = .Compact}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b_d2), "truncated: limit=3"))
+
+		b_ok: strings.Builder
+		strings.builder_init(&b_ok, context.allocator)
+		defer strings.builder_destroy(&b_ok)
+		testing.expect_value(t, run_callers(strings.to_writer(&b_ok), opts, Callers_Options{target = "itemOne", direction = .In, depth = 2, limit = 4, format = .Compact}, context.allocator), Map_Error.None)
+		testing.expect(t, !strings.contains(strings.to_string(b_ok), "truncated"))
+	}
+
+	// 5. `impact`:
+	{
+		b_c: strings.Builder
+		strings.builder_init(&b_c, context.allocator)
+		defer strings.builder_destroy(&b_c)
+		testing.expect_value(t, run_impact(strings.to_writer(&b_c), opts, Impact_Options{target = "src/base.ts", limit = 2, format = .Compact}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b_c), "truncated: limit=2 (pass --limit or narrow query)"))
+
+		b_j: strings.Builder
+		strings.builder_init(&b_j, context.allocator)
+		defer strings.builder_destroy(&b_j)
+		testing.expect_value(t, run_impact(strings.to_writer(&b_j), opts, Impact_Options{target = "src/base.ts", limit = 2, format = .Json}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b_j), `{"type":"truncated","limit":2}`))
+
+		b_ok: strings.Builder
+		strings.builder_init(&b_ok, context.allocator)
+		defer strings.builder_destroy(&b_ok)
+		testing.expect_value(t, run_impact(strings.to_writer(&b_ok), opts, Impact_Options{target = "src/base.ts", limit = 4, format = .Compact}, context.allocator), Map_Error.None)
+		testing.expect(t, !strings.contains(strings.to_string(b_ok), "truncated"))
+	}
+
+	// 6. `sql`:
+	{
+		b_c: strings.Builder
+		strings.builder_init(&b_c, context.allocator)
+		defer strings.builder_destroy(&b_c)
+		testing.expect_value(t, run_sql(strings.to_writer(&b_c), opts, Sql_Options{
+			query = "SELECT rel_path FROM files ORDER BY rel_path", limit = 2, format = .Compact,
+		}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b_c), "truncated: limit=2 (pass --limit or narrow query)"))
+
+		b_j: strings.Builder
+		strings.builder_init(&b_j, context.allocator)
+		defer strings.builder_destroy(&b_j)
+		testing.expect_value(t, run_sql(strings.to_writer(&b_j), opts, Sql_Options{
+			query = "SELECT rel_path FROM files ORDER BY rel_path", limit = 2, format = .Json,
+		}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b_j), `{"type":"truncated","limit":2}`))
+
+		b_ok: strings.Builder
+		strings.builder_init(&b_ok, context.allocator)
+		defer strings.builder_destroy(&b_ok)
+		testing.expect_value(t, run_sql(strings.to_writer(&b_ok), opts, Sql_Options{
+			query = "SELECT rel_path FROM files ORDER BY rel_path LIMIT 2", limit = 2, format = .Compact,
+		}, context.allocator), Map_Error.None)
+		testing.expect(t, !strings.contains(strings.to_string(b_ok), "truncated"))
+	}
+}
+
+// =============================================================================
+// Test 27: CSS Selector Deduplication Per Stylesheet (`.filter-btn`, `#toolbar`)
+// =============================================================================
+
+@(test)
+test_css_selector_deduplication_per_stylesheet :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-css-dedup-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/buttons.css",
+		".filter-btn { color: black; }\n" +
+		".filter-btn:hover { color: blue; }\n" +
+		".filter-btn.selected { font-weight: bold; }\n" +
+		"#toolbar { display: flex; }\n" +
+		"@media (min-width: 600px) {\n" +
+		"  #toolbar .filter-btn { gap: 8px; }\n" +
+		"  .selected:focus { outline: 2px solid; }\n" +
+		"}\n" +
+		"a[href=\"https://example.com\"] { color: green; }\n",
+	)
+
+	_write_project_file(t, root, "src/Filter.svelte", `<script lang="ts">
+export const label = "ok";
+</script>
+<button class="filter-btn">{label}</button>
+<style>
+.filter-btn { color: black; }
+.filter-btn:hover { color: blue; }
+.filter-btn.selected { font-weight: bold; }
+</style>
+`)
+
+	opts := Map_Options{project_root = root}
+	res, err := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err, Map_Error.None)
+	testing.expect_value(t, res.caveats.parse_errors, i64(0))
+
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+
+		// Per-file deduplication in `src/buttons.css`: each unique selector emitted ONCE at its first occurrence!
+		btn_cnt, _ := _query_single_i64(t, &db, `SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.rel_path = 'src/buttons.css' AND s.kind = 'selector' AND s.name = '.filter-btn';`)
+		testing.expect_value(t, btn_cnt, i64(1))
+		btn_line, _ := _query_single_i64(t, &db, `SELECT s.start_line FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.rel_path = 'src/buttons.css' AND s.kind = 'selector' AND s.name = '.filter-btn';`)
+		testing.expect_value(t, btn_line, i64(1))
+
+		sel_cnt, _ := _query_single_i64(t, &db, `SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.rel_path = 'src/buttons.css' AND s.kind = 'selector' AND s.name = '.selected';`)
+		testing.expect_value(t, sel_cnt, i64(1))
+		sel_line, _ := _query_single_i64(t, &db, `SELECT s.start_line FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.rel_path = 'src/buttons.css' AND s.kind = 'selector' AND s.name = '.selected';`)
+		testing.expect_value(t, sel_line, i64(3))
+
+		tb_cnt, _ := _query_single_i64(t, &db, `SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.rel_path = 'src/buttons.css' AND s.kind = 'selector' AND s.name = '#toolbar';`)
+		testing.expect_value(t, tb_cnt, i64(1))
+
+		com_cnt, _ := _query_single_i64(t, &db, `SELECT COUNT(*) FROM symbols WHERE kind = 'selector' AND name = '.com';`)
+		testing.expect_value(t, com_cnt, i64(0))
+
+		// Embedded `<style>` in `src/Filter.svelte` ALSO deduplicates `.filter-btn` & `.selected` independently!
+		sv_btn, _ := _query_single_i64(t, &db, `SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.rel_path = 'src/Filter.svelte' AND s.kind = 'selector' AND s.name = '.filter-btn';`)
+		testing.expect_value(t, sv_btn, i64(1))
+		sv_sel, _ := _query_single_i64(t, &db, `SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.rel_path = 'src/Filter.svelte' AND s.kind = 'selector' AND s.name = '.selected';`)
+		testing.expect_value(t, sv_sel, i64(1))
 	}
 }
 

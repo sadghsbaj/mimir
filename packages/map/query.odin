@@ -342,7 +342,7 @@ run_outline :: proc(
 		_ = sqlite.bind_int64(&stmt, 6, 1 if out_opts.exported_only else 0)
 		_ = sqlite.bind_text(&stmt, 7, out_opts.kind)
 		_ = sqlite.bind_text(&stmt, 8, out_opts.kind)
-		_ = sqlite.bind_int64(&stmt, 9, i64(limit))
+		_ = sqlite.bind_int64(&stmt, 9, i64(limit + 1))
 	} else {
 		sql := `SELECT f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
 			FROM symbols s JOIN files f ON f.id = s.file_id
@@ -361,7 +361,7 @@ run_outline :: proc(
 		_ = sqlite.bind_int64(&stmt, 4, 1 if out_opts.exported_only else 0)
 		_ = sqlite.bind_text(&stmt, 5, out_opts.kind)
 		_ = sqlite.bind_text(&stmt, 6, out_opts.kind)
-		_ = sqlite.bind_int64(&stmt, 7, i64(limit))
+		_ = sqlite.bind_int64(&stmt, 7, i64(limit + 1))
 	}
 	defer _ = sqlite.finalize(&stmt)
 
@@ -372,7 +372,12 @@ run_outline :: proc(
 	}
 
 	count := 0
+	truncated := false
 	for sqlite.step(&stmt) == .ROW {
+		if count >= limit {
+			truncated = true
+			break
+		}
 		rp := sqlite.column_text(&stmt, 0)
 		qn := sqlite.column_text(&stmt, 1)
 		k := sqlite.column_text(&stmt, 2)
@@ -390,6 +395,9 @@ run_outline :: proc(
 		if _count_filtered_files(db, true, norm_target, like_pat, "") == 0 {
 			return .Not_Found
 		}
+	}
+	if truncated {
+		_write_truncated(w, out_opts.format, limit, true)
 	}
 	return .None
 }
@@ -501,8 +509,9 @@ _run_outline_with_locals_in_memory :: proc(
 	}
 
 	emitted := 0
+	truncated := false
 	for rel in rel_paths {
-		if emitted >= limit {
+		if truncated {
 			break
 		}
 		arena.reset(&file_out)
@@ -574,9 +583,6 @@ _run_outline_with_locals_in_memory :: proc(
 		}
 
 		for ord in order {
-			if emitted >= limit {
-				break
-			}
 			sym := &ef.symbols[ord.idx]
 			if out_opts.depth > 0 && depths[ord.idx] > out_opts.depth {
 				continue
@@ -587,6 +593,10 @@ _run_outline_with_locals_in_memory :: proc(
 			k_name := symbol_kind_name(sym.kind)
 			if len(out_opts.kind) > 0 && k_name != out_opts.kind {
 				continue
+			}
+			if emitted >= limit {
+				truncated = true
+				break
 			}
 			_write_outline_row(
 				w,
@@ -607,6 +617,9 @@ _run_outline_with_locals_in_memory :: proc(
 		}
 	}
 
+	if truncated {
+		_write_truncated(w, out_opts.format, limit, true)
+	}
 	return .None
 }
 
@@ -666,12 +679,13 @@ run_find :: proc(
 	defer arena.destroy(&work)
 	walloc := arena.allocator(&work)
 
-	seen := make(map[i64]struct{}, limit + 16, walloc)
-	hits := make([dynamic]_Find_Hit, 0, min(limit, 64), walloc)
+	probe_limit := limit + 1
+	seen := make(map[i64]struct{}, probe_limit + 16, walloc)
+	hits := make([dynamic]_Find_Hit, 0, min(probe_limit, 64), walloc)
 
 	// Tier 1: Exact name or qualname match.
 	_collect_find_tier(
-		db, &work, &seen, &hits, limit, "exact",
+		db, &work, &seen, &hits, probe_limit, "exact",
 		`SELECT s.id, f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
 		FROM symbols s JOIN files f ON f.id = s.file_id
 		WHERE s.kind != 'module' AND (s.name = ? OR s.qualname = ?)
@@ -682,10 +696,10 @@ run_find :: proc(
 		fopts.query, fopts.query, fopts.kind, fopts.exported_only, in_norm, in_like,
 	)
 
-	if !fopts.exact && len(hits) < limit {
+	if !fopts.exact && len(hits) < probe_limit {
 		// Tier 2: Case-insensitive exact match.
 		_collect_find_tier(
-			db, &work, &seen, &hits, limit, "nocase",
+			db, &work, &seen, &hits, probe_limit, "nocase",
 			`SELECT s.id, f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
 			FROM symbols s JOIN files f ON f.id = s.file_id
 			WHERE s.kind != 'module' AND s.name = ? COLLATE NOCASE
@@ -697,12 +711,12 @@ run_find :: proc(
 		)
 	}
 
-	if !fopts.exact && len(hits) < limit {
+	if !fopts.exact && len(hits) < probe_limit {
 		// Tier 3: Prefix match (`name COLLATE NOCASE LIKE 'escaped%' ESCAPE '\'`).
 		esc_q := _escape_like_literal_arena(&work, fopts.query)
 		prefix_pat, _ := arena.alloc_concat(&work, esc_q, "%")
 		_collect_find_tier(
-			db, &work, &seen, &hits, limit, "prefix",
+			db, &work, &seen, &hits, probe_limit, "prefix",
 			`SELECT s.id, f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
 			FROM symbols s JOIN files f ON f.id = s.file_id
 			WHERE s.kind != 'module' AND s.name COLLATE NOCASE LIKE ? ESCAPE '\'
@@ -714,7 +728,7 @@ run_find :: proc(
 		)
 	}
 
-	if !fopts.exact && len(hits) < limit {
+	if !fopts.exact && len(hits) < probe_limit {
 		// Tier 4: Safe FTS5 BM25 via `compile_fts5_query` (Red-Team B8!), falling back to escaped `LIKE`.
 		fts_q, fts_ok := compile_fts5_query(fopts.query, alloc)
 		defer if len(fts_q) > 0 {
@@ -722,7 +736,7 @@ run_find :: proc(
 		}
 		if fts_ok {
 			_collect_find_tier(
-				db, &work, &seen, &hits, limit, "fts",
+				db, &work, &seen, &hits, probe_limit, "fts",
 				`SELECT s.id, f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
 				FROM fts_symbols fts
 				JOIN symbols s ON s.id = fts.rowid
@@ -738,7 +752,7 @@ run_find :: proc(
 			esc_q := _escape_like_literal_arena(&work, fopts.query)
 			like_q, _ := arena.alloc_concat(&work, "%", esc_q, "%")
 			_collect_find_tier(
-				db, &work, &seen, &hits, limit, "like",
+				db, &work, &seen, &hits, probe_limit, "like",
 				`SELECT s.id, f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
 				FROM symbols s JOIN files f ON f.id = s.file_id
 				WHERE s.kind != 'module' AND s.name COLLATE NOCASE LIKE ? ESCAPE '\'
@@ -751,7 +765,10 @@ run_find :: proc(
 		}
 	}
 
-	for &h in hits {
+	truncated := len(hits) > limit
+	emit_count := min(len(hits), limit)
+	for i in 0 ..< emit_count {
+		h := &hits[i]
 		if fopts.format == .Json {
 			_, _ = io.write_string(w, `{"type":"match","tier":`)
 			_ = _write_json_string(w, h.tier)
@@ -775,6 +792,9 @@ run_find :: proc(
 			}
 			_ = io.write_byte(w, '\n')
 		}
+	}
+	if truncated {
+		_write_truncated(w, fopts.format, limit, false)
 	}
 
 	return .None
@@ -816,7 +836,7 @@ _collect_find_tier :: proc(
 	_ = sqlite.bind_text(&stmt, idx, in_norm); idx += 1
 	_ = sqlite.bind_text(&stmt, idx, in_norm); idx += 1
 	_ = sqlite.bind_text(&stmt, idx, in_like); idx += 1
-	_ = sqlite.bind_int64(&stmt, idx, i64(limit))
+	_ = sqlite.bind_int64(&stmt, idx, i64(limit + len(seen^)))
 
 	for len(hits^) < limit && sqlite.step(&stmt) == .ROW {
 		sid := sqlite.column_int64(&stmt, 0)
@@ -867,8 +887,8 @@ _resolve_symbol_target :: proc(
 	}
 	walloc := arena.allocator(work)
 
-	// Form 1: `file#qualname`
-	if hash_idx := strings.index_byte(raw_target, '#'); hash_idx > 0 && hash_idx + 1 < len(raw_target) {
+	// Form 1: `file#qualname` (skip JS private field targets like `Class.#secret` where `#` follows `.`)
+	if hash_idx := strings.index_byte(raw_target, '#'); hash_idx > 0 && raw_target[hash_idx - 1] != '.' && hash_idx + 1 < len(raw_target) {
 		f_raw := raw_target[:hash_idx]
 		q_raw := raw_target[hash_idx + 1:]
 		f_norm, ok := _normalize_rel_path(f_raw, alloc)
@@ -1180,6 +1200,7 @@ run_refs :: proc(
 	}
 
 	// Exact references (filtered by kind & path BEFORE `LIMIT ?`).
+	truncated := false
 	{
 		sql := `SELECT f.rel_path, COALESCE(src.qualname, '<module>'), r.kind, r.line, r.col
 			FROM refs r
@@ -1200,14 +1221,20 @@ run_refs :: proc(
 		_ = sqlite.bind_text(&stmt, 4, in_norm)
 		_ = sqlite.bind_text(&stmt, 5, in_norm)
 		_ = sqlite.bind_text(&stmt, 6, in_like)
-		_ = sqlite.bind_int64(&stmt, 7, i64(limit))
+		_ = sqlite.bind_int64(&stmt, 7, i64(limit + 1))
 		printed_hdr := false
+		emitted := 0
 		for sqlite.step(&stmt) == .ROW {
+			if emitted >= limit {
+				truncated = true
+				break
+			}
 			rp := sqlite.column_text(&stmt, 0)
 			src_q := sqlite.column_text(&stmt, 1)
 			rk := sqlite.column_text(&stmt, 2)
 			ln := sqlite.column_int64(&stmt, 3)
 			col := sqlite.column_int64(&stmt, 4)
+			emitted += 1
 			if ropts.format == .Json {
 				_, _ = io.write_string(w, `{"type":"ref","confidence":"exact","path":`)
 				_ = _write_json_string(w, rp)
@@ -1247,14 +1274,20 @@ run_refs :: proc(
 		_ = sqlite.bind_text(&stmt, 4, in_norm)
 		_ = sqlite.bind_text(&stmt, 5, in_norm)
 		_ = sqlite.bind_text(&stmt, 6, in_like)
-		_ = sqlite.bind_int64(&stmt, 7, i64(limit))
+		_ = sqlite.bind_int64(&stmt, 7, i64(limit + 1))
 		printed_hdr := false
+		emitted := 0
 		for sqlite.step(&stmt) == .ROW {
+			if emitted >= limit {
+				truncated = true
+				break
+			}
 			rp := sqlite.column_text(&stmt, 0)
 			src_q := sqlite.column_text(&stmt, 1)
 			rk := sqlite.column_text(&stmt, 2)
 			ln := sqlite.column_int64(&stmt, 3)
 			col := sqlite.column_int64(&stmt, 4)
+			emitted += 1
 			if ropts.format == .Json {
 				_, _ = io.write_string(w, `{"type":"ref","confidence":"heuristic","path":`)
 				_ = _write_json_string(w, rp)
@@ -1273,6 +1306,9 @@ run_refs :: proc(
 		}
 	}
 
+	if truncated {
+		_write_truncated(w, ropts.format, limit, false)
+	}
 	if ropts.format == .Json {
 		_write_caveats_jsonl(w, sess.sync_res.caveats)
 	} else {
@@ -1369,12 +1405,12 @@ run_callers :: proc(
 		WHERE r.confidence = 'heuristic' AND r.target_name = ?
 		ORDER BY f.rel_path ASC, r.line ASC;`
 
-	sql_out_exact := `SELECT DISTINCT s.id, s.name, s.qualname, f.rel_path, s.kind, r.kind, r.confidence, r.line
+	sql_out_exact := `SELECT DISTINCT s.id, s.name, s.qualname, f.rel_path, s.kind, r.kind, r.confidence, s.start_line
 		FROM refs r
 		JOIN symbols s ON s.id = r.dst_symbol_id
 		JOIN files f ON f.id = s.file_id
 		WHERE r.src_symbol_id = ? AND r.dst_symbol_id IS NOT NULL AND r.confidence = 'exact'
-		ORDER BY f.rel_path ASC, r.line ASC;`
+		ORDER BY f.rel_path ASC, s.start_line ASC;`
 
 	stmt_primary, _, prc := sqlite.prepare(db, sql_in_exact if copts.direction == .In else sql_out_exact)
 	if prc != .OK {
@@ -1394,8 +1430,9 @@ run_callers :: proc(
 	}
 
 	emitted := 0
+	truncated := false
 	head := 0
-	for head < len(queue) && emitted < limit {
+	for head < len(queue) && !truncated {
 		cur := queue[head]
 		head += 1
 		if cur.depth >= max_depth {
@@ -1404,10 +1441,14 @@ run_callers :: proc(
 
 		_ = sqlite.reset(&stmt_primary)
 		_ = sqlite.bind_int64(&stmt_primary, 1, cur.sym_id)
-		for emitted < limit && sqlite.step(&stmt_primary) == .ROW {
+		for sqlite.step(&stmt_primary) == .ROW {
 			nid := sqlite.column_int64(&stmt_primary, 0)
 			if nid in visited {
 				continue
+			}
+			if emitted >= limit {
+				truncated = true
+				break
 			}
 			visited[nid] = {}
 			node := BFS_Node{
@@ -1426,13 +1467,21 @@ run_callers :: proc(
 			emitted += 1
 		}
 
-		if has_heur_stmt && emitted < limit {
+		if truncated {
+			break
+		}
+
+		if has_heur_stmt {
 			_ = sqlite.reset(&stmt_heur)
 			_ = sqlite.bind_text(&stmt_heur, 1, cur.name)
-			for emitted < limit && sqlite.step(&stmt_heur) == .ROW {
+			for sqlite.step(&stmt_heur) == .ROW {
 				nid := sqlite.column_int64(&stmt_heur, 0)
 				if nid in visited {
 					continue
+				}
+				if emitted >= limit {
+					truncated = true
+					break
 				}
 				visited[nid] = {}
 				node := BFS_Node{
@@ -1453,6 +1502,9 @@ run_callers :: proc(
 		}
 	}
 
+	if truncated {
+		_write_truncated(w, copts.format, limit, false)
+	}
 	if copts.format == .Json {
 		_write_caveats_jsonl(w, sess.sync_res.caveats)
 	} else {
@@ -1692,6 +1744,7 @@ run_impact :: proc(
 	slice.sort(entries[:])
 	slice.sort(tests[:])
 
+	truncated := len(direct) + len(transitive) > limit
 	if iopts.format == .Json {
 		_, _ = io.write_string(w, `{"type":"impact_target","kind":`)
 		_ = _write_json_string(w, seed_kind)
@@ -1723,6 +1776,9 @@ run_impact :: proc(
 			_, _ = io.write_string(w, `{"type":"affected_test","path":`)
 			_ = _write_json_string(w, tp)
 			_, _ = io.write_string(w, "}\n")
+		}
+		if truncated {
+			_write_truncated(w, iopts.format, limit, false)
 		}
 		_write_caveats_jsonl(w, sess.sync_res.caveats)
 	} else {
@@ -1760,6 +1816,9 @@ run_impact :: proc(
 			for tp in tests {
 				_ = fmt.wprintf(w, "  %s\n", tp)
 			}
+		}
+		if truncated {
+			_write_truncated(w, iopts.format, limit, false)
 		}
 		_write_caveats_compact(w, sess.sync_res.caveats)
 	}
@@ -1916,10 +1975,11 @@ run_sql :: proc(
 	}
 
 	rows := 0
-	for rows < limit {
+	truncated := false
+	for {
 		s_rc := sqlite.step(&stmt)
 		if s_rc == .DONE {
-			return .None
+			break
 		}
 		if s_rc != .ROW {
 			if deadline_ctx.timed_out || sqlite.primary_result_code(s_rc) == .INTERRUPT {
@@ -1929,6 +1989,10 @@ run_sql :: proc(
 				return .SQL_Denied
 			}
 			return .SQL_Error
+		}
+		if rows >= limit {
+			truncated = true
+			break
 		}
 		rows += 1
 
@@ -1976,6 +2040,9 @@ run_sql :: proc(
 		}
 	}
 
+	if truncated {
+		_write_truncated(w, sopts.format, limit, false)
+	}
 	return .None
 }
 
@@ -2073,6 +2140,17 @@ run_rebuild :: proc(
 // =============================================================================
 // Query Internal Helpers
 // =============================================================================
+
+@(private = "file")
+_write_truncated :: proc(w: io.Writer, format: Output_Format, limit: int, is_outline: bool) {
+	if format == .Json {
+		_ = fmt.wprintf(w, `{{"type":"truncated","limit":%d}}` + "\n", limit)
+	} else if is_outline {
+		_ = fmt.wprintf(w, "truncated: limit=%d (narrow path or pass --exported / --depth / --kind / --limit)\n", limit)
+	} else {
+		_ = fmt.wprintf(w, "truncated: limit=%d (pass --limit or narrow query)\n", limit)
+	}
+}
 
 // Escapes `\`, `_`, and `%` for SQL `LIKE ... ESCAPE '\'` patterns (Red-Team M10).
 @(private = "file", require_results)

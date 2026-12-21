@@ -328,7 +328,7 @@ status_workspace :: proc(opts: Map_Options, alloc: mem.Allocator) -> (Status_Res
 	res.generation, _ = _read_meta_i64(&db, "generation")
 
 	res.indexed_files = _query_count(&db, "SELECT COUNT(*) FROM files;")
-	res.indexed_symbols = _query_count(&db, "SELECT COUNT(*) FROM symbols;")
+	res.indexed_symbols = _query_count(&db, "SELECT COUNT(*) FROM symbols WHERE kind != 'module';")
 	res.indexed_edges = _query_count(&db, "SELECT COUNT(*) FROM edges;")
 	res.indexed_refs = _query_count(&db, "SELECT COUNT(*) FROM refs;")
 	res.caveats = _read_caveats(&db, false)
