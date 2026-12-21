@@ -439,7 +439,7 @@ test_merge_anchor_neg1_same_line_first_elem :: proc(t: ^testing.T) {
 	// as `[` (e.g. `properties = ["margin-top",\n  "margin-bottom",\n]`), prepended shorthands
 	// (`margin`) MUST be inserted BEFORE `elems[0]` (breaking `elems[0]` onto its own line) so
 	// shorthands strictly precede longhands and the merged TOML re-parses with 0 errors.
-	cases := [2]string{
+	cases := [4]string{
 		`unspecified = "bottom"
 
 [[group]]
@@ -456,9 +456,25 @@ properties = [ "margin-top",
   "margin-bottom",
 ]
 `,
+		`unspecified = "bottom"
+
+[[group]]
+name = "box"
+properties = ["margin-top"
+]
+`,
+		`unspecified = "bottom"
+
+[[group]]
+name = "box"
+properties = [ # keep header comment
+  "margin-top",
+  "margin-bottom",
+]
+`,
 	}
 
-	for src in cases {
+	for src, ci in cases {
 		cfg, bag, sf, ok := parse_css_order("same-line-first.toml", src, context.allocator)
 		defer css_order_destroy(&cfg)
 		defer diag.bag_destroy(&bag)
@@ -477,6 +493,11 @@ properties = [ "margin-top",
 		idx_margin_top := strings.index(merged, `"margin-top"`)
 		testing.expect(t, idx_margin >= 0 && idx_margin_top >= 0 && idx_margin < idx_margin_top,
 			"shorthand `margin` must strictly precede `margin-top`")
+		if ci == 3 {
+			idx_comment := strings.index(merged, "# keep header comment")
+			testing.expect(t, idx_comment >= 0 && idx_comment < idx_margin,
+				"same-line header comment on '[' line must be preserved before prepended properties")
+		}
 
 		m_cfg, m_bag, m_sf, m_ok := parse_css_order("same-line-first.toml", merged, context.allocator)
 		defer css_order_destroy(&m_cfg)

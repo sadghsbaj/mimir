@@ -669,19 +669,20 @@ Js_Step_Kind :: enum u8 {
 }
 
 Js_Lex_State :: struct {
-	tpl_brace_depth:  [32]u32,
-	paren_ctrl_mask:  u64, // bit `d` == 1 iff paren at depth `d` opened a control-flow header
-	tpl_depth:        int,
-	paren_depth:      int,
-	quote:            u8,
-	in_block_comment: bool,
-	in_line_comment:  bool,
-	in_regex:         bool,
-	in_regex_class:   bool,
-	in_tpl_text:      bool,
-	can_start_regex:  bool,
-	after_dot:        bool,
-	pending_ctrl:     Js_Ctrl_Kind,
+	tpl_brace_depth:       [32]u32,
+	paren_ctrl_mask:       u64, // bit `d` == 1 iff paren at depth `d` opened a control-flow header
+	tpl_depth:             int,
+	paren_depth:           int,
+	quote:                 u8,
+	in_block_comment:      bool,
+	in_line_comment:       bool,
+	in_regex:              bool,
+	in_regex_class:        bool,
+	in_tpl_text:           bool,
+	can_start_regex:       bool,
+	after_dot:             bool,
+	saw_newline_since_tok: bool,
+	pending_ctrl:          Js_Ctrl_Kind,
 }
 
 @(require_results)
@@ -712,6 +713,7 @@ js_lex_next :: proc "contextless" (
 		if st.in_line_comment {
 			if c == '\n' {
 				st.in_line_comment = false
+				st.saw_newline_since_tok = true
 			}
 			i += 1
 			continue
@@ -722,6 +724,9 @@ js_lex_next :: proc "contextless" (
 				st.in_block_comment = false
 				i += 2
 			} else {
+				if c == '\n' || c == '\r' {
+					st.saw_newline_since_tok = true
+				}
 				i += 1
 			}
 			continue
@@ -744,6 +749,7 @@ js_lex_next :: proc "contextless" (
 					st.can_start_regex = false
 					st.pending_ctrl = .None
 					st.after_dot = false
+					st.saw_newline_since_tok = false
 					return .Token, start, i + 1
 				}
 				if qc == '\n' || qc == '\r' {
@@ -751,6 +757,7 @@ js_lex_next :: proc "contextless" (
 					st.can_start_regex = false
 					st.pending_ctrl = .None
 					st.after_dot = false
+					st.saw_newline_since_tok = true
 					return .Token, start, i + 1
 				}
 				i += 1
@@ -763,7 +770,11 @@ js_lex_next :: proc "contextless" (
 			for i < n {
 				rc := s[i]
 				if rc == '\\' {
-					i += 2
+					if i + 1 < n && s[i + 1] != '\n' && s[i + 1] != '\r' {
+						i += 2
+					} else {
+						i += 1
+					}
 					continue
 				}
 				if rc == '\n' || rc == '\r' {
@@ -772,6 +783,7 @@ js_lex_next :: proc "contextless" (
 					st.can_start_regex = false
 					st.pending_ctrl = .None
 					st.after_dot = false
+					st.saw_newline_since_tok = true
 					return .Token, start, i + 1
 				}
 				if st.in_regex_class {
@@ -786,6 +798,7 @@ js_lex_next :: proc "contextless" (
 					st.can_start_regex = false
 					st.pending_ctrl = .None
 					st.after_dot = false
+					st.saw_newline_since_tok = false
 					i += 1
 					for i < n && _is_js_ident_part(s[i]) {
 						i += 1
@@ -813,6 +826,7 @@ js_lex_next :: proc "contextless" (
 					st.can_start_regex = false
 					st.pending_ctrl = .None
 					st.after_dot = false
+					st.saw_newline_since_tok = false
 					return .Token, start, i + 1
 				}
 				if tc == '$' && i + 1 < n && s[i + 1] == '{' {
@@ -823,6 +837,7 @@ js_lex_next :: proc "contextless" (
 					st.can_start_regex = true
 					st.pending_ctrl = .None
 					st.after_dot = false
+					st.saw_newline_since_tok = false
 					return .Token, start, i + 2
 				}
 				i += 1
@@ -832,6 +847,9 @@ js_lex_next :: proc "contextless" (
 
 		// Normal code state: skip whitespace without perturbing `can_start_regex` / `pending_ctrl` / `after_dot`.
 		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			if c == '\n' || c == '\r' {
+				st.saw_newline_since_tok = true
+			}
 			i += 1
 			continue
 		}
@@ -853,6 +871,7 @@ js_lex_next :: proc "contextless" (
 
 		if c == '"' || c == '\'' {
 			st.quote = c
+			st.saw_newline_since_tok = false
 			i += 1
 			continue
 		}
@@ -863,6 +882,7 @@ js_lex_next :: proc "contextless" (
 			}
 			st.tpl_depth += 1
 			st.in_tpl_text = true
+			st.saw_newline_since_tok = false
 			i += 1
 			continue
 		}
@@ -870,8 +890,23 @@ js_lex_next :: proc "contextless" (
 		if c == '/' && st.can_start_regex {
 			st.in_regex = true
 			st.in_regex_class = false
+			st.saw_newline_since_tok = false
 			i += 1
 			continue
+		}
+
+		if c == '#' && i + 1 < n && _is_js_ident_start(s[i + 1]) {
+			// ES2022 private identifier (`this.#if(x) / 2`, `this.#return / 2`).
+			start := i
+			i += 2
+			for i < n && _is_js_ident_part(s[i]) {
+				i += 1
+			}
+			st.after_dot = false
+			st.pending_ctrl = .None
+			st.can_start_regex = false
+			st.saw_newline_since_tok = false
+			return .Token, start, i
 		}
 
 		if _is_js_ident_start(c) {
@@ -905,6 +940,7 @@ js_lex_next :: proc "contextless" (
 					st.can_start_regex = _is_js_regex_prefix_keyword(word)
 				}
 			}
+			st.saw_newline_since_tok = false
 			return .Token, start, i
 		}
 
@@ -917,14 +953,34 @@ js_lex_next :: proc "contextless" (
 			st.after_dot = false
 			st.pending_ctrl = .None
 			st.can_start_regex = false
+			st.saw_newline_since_tok = false
 			return .Token, start, i
 		}
 
 		if (c == '+' && i + 1 < n && s[i + 1] == '+') || (c == '-' && i + 1 < n && s[i + 1] == '-') {
-			// Postfix `++`/`--` keeps `can_start_regex == false`; prefix keeps `true`.
+			// Postfix `++`/`--` (same line, `!can_start_regex`) keeps `false`;
+			// prefix `++`/`--` (or after a LineTerminator per ASI) sets/keeps `true`.
+			if st.saw_newline_since_tok {
+				st.can_start_regex = true
+			}
 			st.after_dot = false
 			st.pending_ctrl = .None
+			st.saw_newline_since_tok = false
 			return .Token, i, i + 2
+		}
+
+		if c == '!' {
+			if i + 1 < n && s[i + 1] == '=' {
+				st.can_start_regex = true
+			} else if st.saw_newline_since_tok {
+				// TS forbids LineTerminator before postfix `!`, so `!` after newline is always prefix.
+				st.can_start_regex = true
+			}
+			// Otherwise preserve `can_start_regex`: postfix `x! / 2` stays `false`; prefix `!/re/` stays `true`.
+			st.after_dot = false
+			st.pending_ctrl = .None
+			st.saw_newline_since_tok = false
+			return .Punct, i, i + 1
 		}
 
 		if c == '.' {
@@ -932,11 +988,13 @@ js_lex_next :: proc "contextless" (
 				st.after_dot = false
 				st.pending_ctrl = .None
 				st.can_start_regex = true
+				st.saw_newline_since_tok = false
 				return .Token, i, i + 3
 			}
 			st.after_dot = true
 			st.pending_ctrl = .None
 			st.can_start_regex = false
+			st.saw_newline_since_tok = false
 			return .Punct, i, i + 1
 		}
 
@@ -954,6 +1012,7 @@ js_lex_next :: proc "contextless" (
 			st.after_dot = false
 			st.pending_ctrl = .None
 			st.can_start_regex = true
+			st.saw_newline_since_tok = false
 			return .Punct, i, i + 1
 		}
 
@@ -968,6 +1027,7 @@ js_lex_next :: proc "contextless" (
 			st.after_dot = false
 			st.pending_ctrl = .None
 			st.can_start_regex = is_ctrl
+			st.saw_newline_since_tok = false
 			return .Punct, i, i + 1
 		}
 
@@ -978,6 +1038,7 @@ js_lex_next :: proc "contextless" (
 			st.after_dot = false
 			st.pending_ctrl = .None
 			st.can_start_regex = true
+			st.saw_newline_since_tok = false
 			return .Punct, i, i + 1
 		}
 
@@ -986,6 +1047,7 @@ js_lex_next :: proc "contextless" (
 				st.tpl_brace_depth[st.tpl_depth - 1] -= 1
 				if st.tpl_brace_depth[st.tpl_depth - 1] == 0 {
 					st.in_tpl_text = true
+					st.saw_newline_since_tok = false
 					i += 1
 					continue
 				}
@@ -993,11 +1055,13 @@ js_lex_next :: proc "contextless" (
 			st.after_dot = false
 			st.pending_ctrl = .None
 			st.can_start_regex = true
+			st.saw_newline_since_tok = false
 			return .Punct, i, i + 1
 		}
 
 		st.after_dot = false
 		st.pending_ctrl = .None
+		st.saw_newline_since_tok = false
 		if c == ']' {
 			st.can_start_regex = false
 		} else {
@@ -1014,6 +1078,7 @@ js_lex_end_of_line :: proc "contextless" (st: ^Js_Lex_State, line: string) #no_b
 	st.in_line_comment = false
 	st.in_regex = false
 	st.in_regex_class = false
+	st.saw_newline_since_tok = true
 	if st.quote != 0 {
 		bs_count := 0
 		j := len(line)

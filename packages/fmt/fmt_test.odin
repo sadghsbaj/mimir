@@ -876,6 +876,8 @@ test_md_js_batch_vs_standalone_asi_differential :: proc(t: ^testing.T) {
 		"```tsx\n(a+b).toString()\n```\n\n" +
 		"```ts\n\"use strict\";\nconst a=1\n```\n\n" +
 		"```ts\n'use client';\nconst b=2\n```\n\n" +
+		"```ts\n// directive after comment\n\"use strict\";\nconst d=4\n```\n\n" +
+		"```ts\n{ __mimir_bsep_0__; }\nconst sentinel=true\n```\n\n" +
 		"```ts\nconst c=3\n```\n\n" +
 		"```ts\n[4,5].map((n)=>n*2)\n```\n"
 
@@ -946,12 +948,13 @@ test_e2e_embedded_js_regex_and_svelte_regex_idempotency :: proc(t: ^testing.T) {
 	defer delete(html_out, alloc)
 	testing.expect(t, strings.contains(html_out, "    const s = `line1\nline2`;\n"), "HTML embedded script template preserved")
 
-	svelte_src := "<script>\n  if (ok) /`/.test(x);\n  while (ok) /[/*]/.test(x);\n  const s = `line1\nline2`;\n</script>\n\n<p>{/[//]/.test(s)}</p>\n<p>{/foo\"/.test(s) ? 'a' : 'b'}</p>\n"
+	svelte_src := "<script lang=\"ts\">\n  if (ok) /`/.test(x);\n  while (ok) /[/*]/.test(x);\n  const r = x! / 2;\n  const s = `line1\nline2`;\n</script>\n\n<p>{/[//]/.test(s)}</p>\n<p>{/foo\"/.test(s) ? 'a' : 'b'}</p>\n<p>{x! / 2 // keep\n}</p>\n<p>{(x! / 2)}</p>\n"
 	svelte_out := _expect_idempotent(t, svelte_src, "Comp.svelte", ir.DEFAULT_FORMAT_OPTIONS, alloc)
 	defer delete(svelte_out, alloc)
 	testing.expect(t, strings.contains(svelte_out, "  const s = `line1\nline2`;\n"), "Svelte embedded script template preserved")
 	testing.expect(t, strings.contains(svelte_out, "<p>{ /[//]/.test(s) }</p>\n"), "Svelte regex [//] formatted cleanly")
 	testing.expect(t, strings.contains(svelte_out, "<p>{ /foo\"/.test(s) ? \"a\" : \"b\" }</p>\n"), "Svelte regex quote formatted cleanly")
+	testing.expect(t, strings.contains(svelte_out, "x! / 2 // keep\n"), "Svelte TS postfix ! division with trailing line comment formatted cleanly")
 
 	astro_src := "<main>\n  <script>\n    if (ok) /`/.test(x);\n    const s = `line1\nline2`;\n    if (ok) /`/.test(y);\n  </script>\n</main>\n"
 	astro_out := _expect_idempotent(t, astro_src, "Page.astro", ir.DEFAULT_FORMAT_OPTIONS, alloc)

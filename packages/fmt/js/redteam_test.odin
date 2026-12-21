@@ -407,7 +407,11 @@ test_redteam_lhs_parens_assign_update_and_for_let :: proc(t: ^testing.T) {
 		{"for_of_let_computed", "for ((let)[0] of arr) {}\n", js_script},
 		{"for_await_of_let_member", "async function g() {\n  for await ((let).a of arr) {}\n}\n", js_script},
 		{"for_in_let_computed", "for ((let)[0] in obj) {}\n", js_script},
+		{"for_in_let_ident", "for ((let) in obj) {}\n", js_script},
 		{"for_in_let_computed_member", "for ((let)[0].a in obj) {}\n", js_script},
+		{"for_of_object_destructure", "for ({ a } of arr) {}\n", js_mod},
+		{"for_of_async_ident", "for ((async) of arr) {}\n", js_mod},
+		{"for_of_async_member", "for (async.a of arr) {}\n", js_mod},
 		{"for_init_let_computed_assign", "for ((let)[0] = 1; ; ) {}\n", js_script},
 		{"for_init_let_computed_update", "for ((let)[0]++; ; ) {}\n", js_script},
 	}
@@ -439,6 +443,9 @@ test_redteam_member_call_chain_comment_matrix :: proc(t: ^testing.T) {
 		{"deep_chain_mid_prop_comment", "a.b().c()./* keep */d().e();\n"},
 		{"deep_chain_mid_call_comment", "a.b().c().d()/* keep */.e().f();\n"},
 		{"multi_comments_in_chain", "a./* c1 */b()/* c2 */./* c3 */c/* c4 */();\n"},
+		{"line_comment_before_head_prop", "a.b()\n  // keep\n  .c();\n"},
+		{"line_comment_before_mid_prop", "a\n  // keep\n  .b()\n  .c();\n"},
+		{"line_comment_after_head_prop", "a.b().c // keep\n  ();\n"},
 	}
 
 	for c in cases {
@@ -457,6 +464,7 @@ test_redteam_member_call_chain_comment_matrix :: proc(t: ^testing.T) {
 		out_a, out_n := _rt_check_both_semi_modes(t, c.src, js, c.label)
 		defer delete(out_a, alloc)
 		defer delete(out_n, alloc)
-		testing.expectf(t, strings.contains(out_a, "/* "), "[%s] comment must remain in output: %s", c.label, out_a)
+		testing.expectf(t, strings.contains(out_a, "/* ") || strings.contains(out_a, "// "),
+			"[%s] comment must remain in output: %s", c.label, out_a)
 	}
 }

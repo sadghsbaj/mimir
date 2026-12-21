@@ -452,22 +452,81 @@ test_redteam_svelte_lint_disable_directives_preserve_line_breaks :: proc(t: ^tes
 		testing.expect(t, strings.contains(out3, "<img src=\"/0.png\" />\n  <img src=\"/1.png\" /> <!-- mimir-lint-disable-line html/require-img-alt -->\n  <img src=\"/2.png\" />\n"),
 			"Svelte disable-line must keep line boundaries intact")
 	}
+
+	// Regression [BLOCKER 2 & 3]: multi-token long `.Disable_Line` row (>80 cols),
+	// trailing comment on same line as `disable-next-line`, leading `disable-line`, and inline `<p>`.
+	src_long_dl := `<div>
+  <!-- mimir-lint-disable-line html/require-img-alt --> hello <img src="/very/long/path/to/some/image/that/exceeds/eighty/columns.png" />
+  <img src="/b.png" />
+</div>
+`
+	src_note_nl := `<div>
+  <!-- mimir-lint-disable-next-line html/require-img-alt --> <!-- note -->
+  <img src="/a.png" />
+  <img src="/b.png" />
+</div>
+`
+	src_lead_dl := `<div>
+  <!-- mimir-lint-disable-line html/require-img-alt --> <img src="/a.png" />
+  <img src="/b.png" />
+</div>
+`
+	src_p_nl := `<p>text
+<!-- mimir-lint-disable-next-line html/require-img-alt -->
+<img src="/a.png" />
+<img src="/b.png" /></p>
+`
+
+	for mode in ([3]ir.Html_Whitespace_Mode{.Css, .Strict, .Ignore}) {
+		opts := ir.DEFAULT_FORMAT_OPTIONS
+		opts.html_whitespace = mode
+
+		o_long := _rt_expect_valid_idempotent(t, src_long_dl, opts, {}, alloc)
+		defer delete(o_long, alloc)
+		testing.expect(t, strings.contains(o_long, "<!-- mimir-lint-disable-line html/require-img-alt --> hello <img"),
+			"Svelte long multi-token disable-line row must keep <img starting on the same line as directive")
+		testing.expect(t, strings.contains(o_long, "/>\n  <img src=\"/b.png\" />\n"),
+			"Svelte next-line sibling after long disable-line must stay separate")
+
+		o_note := _rt_expect_valid_idempotent(t, src_note_nl, opts, {}, alloc)
+		defer delete(o_note, alloc)
+		testing.expect(t, strings.contains(o_note, "<!-- mimir-lint-disable-next-line html/require-img-alt --> <!-- note -->\n  <img src=\"/a.png\" />\n  <img src=\"/b.png\" />\n"),
+			"Svelte trailing comment on disable-next-line row must not steal target")
+
+		o_lead := _rt_expect_valid_idempotent(t, src_lead_dl, opts, {}, alloc)
+		defer delete(o_lead, alloc)
+		testing.expect(t, strings.contains(o_lead, "<!-- mimir-lint-disable-line html/require-img-alt --> <img src=\"/a.png\" />\n  <img src=\"/b.png\" />\n"),
+			"Svelte leading disable-line must keep target on same line")
+
+		o_p := _rt_expect_valid_idempotent(t, src_p_nl, opts, {}, alloc)
+		defer delete(o_p, alloc)
+		testing.expect(t, strings.contains(o_p, "<!-- mimir-lint-disable-next-line html/require-img-alt -->\n  <img src=\"/a.png\" />\n  <img src=\"/b.png\" />"),
+			"Svelte inline <p> disable-next-line must preserve all line breaks")
+	}
 }
 
 @(test)
 test_redteam_svelte_regex_aware_mini_scanners :: proc(t: ^testing.T) {
 	alloc := context.allocator
 
-	// Regression [Fmt #9]: mini-scanners (`ends_with_js_line_comment`, `has_matching_outer_parens`,
-	// `has_balanced_js_delims`, `strip_trailing_stmt_semi_arena`) must understand JS regex literals
-	// including `[//]`, quotes inside regex (`/foo"/`), and parens/semicolons inside regex.
+	// Regression [Fmt #9 + BLOCKER 1 + MINOR 1]: mini-scanners (`ends_with_js_line_comment`,
+	// `has_matching_outer_parens`, `has_balanced_js_delims`, `strip_trailing_stmt_semi_arena`)
+	// must handle regex literals, TS postfix `!` division (`x! / 2`), private fields, and templates.
 	testing.expect(t, !ends_with_js_line_comment("/[//]/.test(s)"), "`//` inside regex class is not a line comment")
 	testing.expect(t, ends_with_js_line_comment("/foo\"/.test(s) // real comment"), "real trailing // after regex with quote")
+	testing.expect(t, ends_with_js_line_comment("x! / 2 // comment"), "TS postfix ! division before trailing // comment")
+	testing.expect(t, !ends_with_js_line_comment("x! / 2"), "TS postfix ! division without comment")
+	testing.expect(t, !ends_with_js_line_comment("this.#if(x) / 2"), "private field #if division")
 	testing.expect(t, has_matching_outer_parens("(/[//]/.test(s))"), "outer parens with regex class containing //")
 	testing.expect(t, has_matching_outer_parens("(/foo\"/.test(s) ? 'a' : 'b')"), "outer parens with regex containing quote")
+	testing.expect(t, has_matching_outer_parens("(x! / 2)"), "outer parens with TS postfix ! division")
+	testing.expect(t, has_matching_outer_parens("(this.#if(x) / 2)"), "outer parens with private field #if division")
+	testing.expect(t, has_matching_outer_parens("(`a ${/b`/} c`)"), "outer parens with template containing regex backtick")
 	testing.expect(t, has_balanced_js_delims("/[//]/.test(s)"), "balanced delims with regex class //")
 	testing.expect(t, has_balanced_js_delims("/foo\"/.test(s) ? 'a' : 'b'"), "balanced delims with regex quote")
 	testing.expect(t, has_balanced_js_delims("/[(]/.test(s)"), "balanced delims with regex paren inside class")
+	testing.expect(t, has_balanced_js_delims("x! / 2 // comment"), "balanced delims with TS postfix ! division and comment")
+	testing.expect(t, has_balanced_js_delims("`a ${/b`/} c`"), "balanced delims with template-nested regex backtick")
 
 	a: arena.Arena
 	testing.expect_value(t, arena.init(&a, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
