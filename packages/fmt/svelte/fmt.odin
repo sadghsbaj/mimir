@@ -697,7 +697,7 @@ emit_fragment_nodes :: proc(f: ^Formatter, nodes: []svelte.Node, leading_hardlin
 		return
 	}
 
-	switch classify_children_layout(nodes, .Html, f.opts.html_whitespace) {
+	switch classify_children_layout(f.src, nodes, .Block, f.opts.html_whitespace) {
 	case .Ws_Only:
 		return
 	case .Pure_Block:
@@ -716,6 +716,9 @@ emit_fragment_nodes :: proc(f: ^Formatter, nodes: []svelte.Node, leading_hardlin
 	}
 	if len(tokens) == 0 {
 		return
+	}
+	if f.opts.html_whitespace != .Strict {
+		mark_component_breaks(tokens)
 	}
 	if leading_hardline {
 		ir.doc_hardline(f.b)
@@ -960,6 +963,8 @@ emit_element :: proc(f: ^Formatter, elem: ^svelte.Element) {
 
 	mode := f.opts.html_whitespace
 	e_sensitive := element_is_inner_ws_sensitive(elem, mode)
+	is_block := element_is_outer_block(elem, mode)
+	container: Container_Kind = .Block if is_block else .Inline
 	parent_tag := elem.lower_tag_name if elem.namespace == .Html else ("span" if e_sensitive else "div")
 
 	emit_container_tag(
@@ -968,7 +973,7 @@ emit_element :: proc(f: ^Formatter, elem: ^svelte.Element) {
 		parent_tag,
 		elem.attrs,
 		elem.children,
-		elem.namespace,
+		container,
 		e_sensitive,
 		elem.header.span,
 		elem.body_span,
@@ -993,14 +998,16 @@ emit_component :: proc(f: ^Formatter, comp: ^svelte.Component) {
 	}
 
 	mode := f.opts.html_whitespace
-	e_sensitive := fhtml.is_whitespace_sensitive_tag(comp.name, mode)
+	e_sensitive := (mode != .Ignore)
+	parent_tag := "div" if mode == .Ignore else "span"
+	container: Container_Kind = .Block if mode == .Ignore else .Component
 	emit_container_tag(
 		f,
 		comp.name,
-		comp.name,
+		parent_tag,
 		comp.attrs,
 		comp.children,
-		.Html,
+		container,
 		e_sensitive,
 		comp.header.span,
 		sp.SPAN_NONE,
@@ -1028,12 +1035,19 @@ emit_svelte_element :: proc(f: ^Formatter, se: ^svelte.Svelte_Element) {
 	is_struct_block := is_structural_svelte_element(se.element_kind)
 	e_sensitive: bool
 	parent_tag: string
+	container: Container_Kind
 	if is_struct_block {
 		e_sensitive = (mode == .Strict)
 		parent_tag = "div"
+		container = .Inline if mode == .Strict else .Block
+	} else if se.element_kind == .Component || se.element_kind == .Self || se.element_kind == .Fragment {
+		e_sensitive = (mode != .Ignore)
+		parent_tag = "div" if mode == .Ignore else "span"
+		container = .Block if mode == .Ignore else .Component
 	} else {
 		e_sensitive = fhtml.is_whitespace_sensitive_tag("span", mode)
 		parent_tag = "span"
+		container = .Block if mode == .Ignore else .Inline
 	}
 
 	emit_container_tag(
@@ -1042,7 +1056,7 @@ emit_svelte_element :: proc(f: ^Formatter, se: ^svelte.Svelte_Element) {
 		parent_tag,
 		se.attrs,
 		se.children,
-		.Html,
+		container,
 		e_sensitive,
 		se.header.span,
 		sp.SPAN_NONE,
@@ -1067,14 +1081,16 @@ emit_slot_element :: proc(f: ^Formatter, sl: ^svelte.Slot_Element) {
 	}
 
 	mode := f.opts.html_whitespace
-	e_sensitive := fhtml.is_whitespace_sensitive_tag("slot", mode)
+	e_sensitive := (mode != .Ignore)
+	parent_tag := "div" if mode == .Ignore else "span"
+	container: Container_Kind = .Block if mode == .Ignore else .Component
 	emit_container_tag(
 		f,
 		"slot",
-		"slot",
+		parent_tag,
 		sl.attrs,
 		sl.children,
-		.Html,
+		container,
 		e_sensitive,
 		sl.header.span,
 		sp.SPAN_NONE,
@@ -1088,7 +1104,7 @@ emit_container_tag :: proc(
 	parent_tag: string,
 	attrs: []svelte.Attr_Item,
 	children: []svelte.Node,
-	ns: svelte.Namespace,
+	container: Container_Kind,
 	e_sensitive: bool,
 	elem_span: sp.Span,
 	body_span: sp.Span,
@@ -1119,7 +1135,7 @@ emit_container_tag :: proc(
 	}
 
 	// 2. Single-pass classification: whitespace-only vs pure block vs inline/mixed.
-	layout := classify_children_layout(children, ns, mode)
+	layout := classify_children_layout(f.src, children, container, mode)
 	if layout == .Ws_Only {
 		emit_open_tag_items(f, tag_out, attrs, self_closing = false, line_start = line_start, elem_span = elem_span, body_span = body_span)
 		if e_sensitive {
@@ -1129,8 +1145,8 @@ emit_container_tag :: proc(
 		return
 	}
 
-	// 3. Regime 1: Pure block / structural children inside a non-ws-sensitive container.
-	if !e_sensitive && layout == .Pure_Block {
+	// 3. Regime 1: Pure block / structural children.
+	if layout == .Pure_Block {
 		emit_open_tag_items(f, tag_out, attrs, self_closing = false, line_start = line_start, elem_span = elem_span, body_span = body_span)
 		ind := ir.doc_indent_begin(f.b)
 		f.indent_level += 1
@@ -1198,6 +1214,10 @@ emit_container_tag :: proc(
 	hug_open := open_sep == .Hug
 	hug_close := close_sep == .Hug
 	child_parent_in_prose := e_sensitive && !my_standalone
+
+	if mode != .Strict && (container == .Block || (container == .Component && !hug_open && !hug_close && lead_nl && trail_nl)) {
+		mark_component_breaks(tokens)
+	}
 
 	eg: ir.Doc_Group
 	if (has_block_child || (has_lint_dir && (lead_nl || trail_nl))) && !hug_open && !hug_close {
@@ -1924,7 +1944,7 @@ collect_inline_tokens :: proc(
 			}
 			is_blk := (mode == .Ignore)
 			if !_tok_scratch_push(s, a, Inline_Token{
-				tag_name        = n.name,
+				tag_name        = "div" if is_blk else "span",
 				node            = n,
 				span            = n.header.span,
 				kind            = .Component,
@@ -2346,6 +2366,68 @@ mark_lint_directive_breaks :: proc "contextless" (tokens: []Inline_Token) {
 			}
 			pending_range_after = true
 		}
+	}
+}
+
+@(private = "file", require_results)
+is_component_tok :: #force_inline proc "contextless" (tok: ^Inline_Token) -> bool {
+	if tok.kind == .Component {
+		return true
+	}
+	if tok.kind == .Svelte_Element {
+		if se, ok := tok.node.(^svelte.Svelte_Element); ok && se != nil {
+			return se.element_kind == .Component || se.element_kind == .Self
+		}
+	}
+	return false
+}
+
+// Marks sibling line breaks around components in non-prose inline segments of block containers:
+// - Adjacent components separated by any HTML whitespace (`<A /> <B />` or `<A />\n<B />`) ALWAYS break.
+// - A component separated by a newline from a non-prose sibling preserves the line break.
+// Never invents whitespace (`ws_before == false`), never breaks prose runs containing `Word` tokens,
+// and respects lint-directive `keep_with_prev_on_line` rows.
+@(private = "file")
+mark_component_breaks :: proc "contextless" (tokens: []Inline_Token) {
+	n := len(tokens)
+	i := 0
+	for i < n {
+		if tokens[i].is_outer_block {
+			i += 1
+			continue
+		}
+
+		seg_start := i
+		seg_end := i + 1
+		has_word := tokens[i].kind == .Word
+		for seg_end < n && !tokens[seg_end].is_outer_block {
+			if tokens[seg_end].blank_before && tokens[seg_end].kind != .Word && tokens[seg_end - 1].kind != .Word {
+				break
+			}
+			if tokens[seg_end].kind == .Word {
+				has_word = true
+			}
+			seg_end += 1
+		}
+
+		if !has_word && seg_end - seg_start >= 2 {
+			for k in seg_start + 1 ..< seg_end {
+				cur := &tokens[k]
+				prev := &tokens[k - 1]
+				if cur.keep_with_prev_on_line || !cur.ws_before {
+					continue
+				}
+				prev_comp := is_component_tok(prev)
+				cur_comp := is_component_tok(cur)
+				if prev_comp && cur_comp {
+					cur.force_break_before = true
+				} else if (prev_comp || cur_comp) && cur.newline_before {
+					cur.force_break_before = true
+				}
+			}
+		}
+
+		i = seg_end
 	}
 }
 
@@ -3702,6 +3784,13 @@ branch_is_tight_inline :: proc "contextless" (nodes: []svelte.Node) -> bool {
 }
 
 @(private = "file")
+Container_Kind :: enum u8 {
+	Block = 0,
+	Component,
+	Inline,
+}
+
+@(private = "file")
 Children_Layout :: enum u8 {
 	Ws_Only = 0,
 	Pure_Block,
@@ -3709,73 +3798,180 @@ Children_Layout :: enum u8 {
 }
 
 @(private = "file", require_results)
+has_html_ws_between :: proc "contextless" (src: string, start_off: u32, end_off: u32) -> bool #no_bounds_check {
+	if start_off >= end_off || int(end_off) > len(src) {
+		return false
+	}
+	for i in int(start_off) ..< int(end_off) {
+		if fhtml.is_html_ws_byte(src[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 classify_children_layout :: proc "contextless" (
+	src: string,
 	children: []svelte.Node,
-	parent_ns: svelte.Namespace,
+	container: Container_Kind,
 	mode: ir.Html_Whitespace_Mode,
 ) -> Children_Layout {
-	_ = parent_ns
-	has_non_ws := false
-	all_block := (mode != .Strict)
-
-	for child in children {
-		#partial switch n in child {
-		case ^svelte.Text:
-			if n != nil && !fhtml.is_all_html_ws(n.raw) {
+	first_non_ws_idx := -1
+	last_non_ws_idx := -1
+	for child, i in children {
+		if t, is_t := child.(^svelte.Text); is_t {
+			if t != nil && !fhtml.is_all_html_ws(t.raw) {
 				return .Inline_Mixed
 			}
+			continue
+		}
+		if svelte.node_header(child) == nil {
+			continue
+		}
+		if first_non_ws_idx < 0 {
+			first_non_ws_idx = i
+		}
+		last_non_ws_idx = i
+	}
+	if first_non_ws_idx < 0 {
+		return .Ws_Only
+	}
+	if mode == .Strict {
+		return .Inline_Mixed
+	}
+
+	lead_ws := false
+	if first_non_ws_idx > 0 {
+		if t, is_t := children[0].(^svelte.Text); is_t && t != nil && len(t.raw) > 0 {
+			lead_ws = true
+		}
+	}
+	trail_ws := false
+	if last_non_ws_idx + 1 < len(children) {
+		if t, is_t := children[len(children) - 1].(^svelte.Text); is_t && t != nil && len(t.raw) > 0 {
+			trail_ws = true
+		}
+	}
+
+	has_non_ws := false
+	prev_non_ws_is_block := true
+	prev_is_comment := false
+	prev_span := sp.SPAN_NONE
+
+	for child, i in children {
+		if is_ws_only_text(child) {
+			continue
+		}
+
+		cur_is_block := false
+		cur_is_structural := false
+		cur_is_comment := false
+		#partial switch n in child {
 		case ^svelte.Element:
 			if n == nil {
 				continue
 			}
-			has_non_ws = true
-			if all_block && !element_is_outer_block(n, mode) {
-				all_block = false
-			}
+			cur_is_block = element_is_outer_block(n, mode)
+			cur_is_structural = cur_is_block
 		case ^svelte.Svelte_Element:
 			if n == nil {
 				continue
 			}
-			has_non_ws = true
-			if all_block && !is_structural_svelte_element(n.element_kind) && mode != .Ignore {
-				all_block = false
+			if is_structural_svelte_element(n.element_kind) {
+				cur_is_block = true
+				cur_is_structural = true
+			} else if n.element_kind == .Component || n.element_kind == .Self || n.element_kind == .Fragment {
+				cur_is_block = (mode == .Ignore)
+				cur_is_structural = true
+			} else {
+				cur_is_block = (mode == .Ignore)
+				cur_is_structural = (mode == .Ignore)
 			}
 		case ^svelte.Component, ^svelte.Slot_Element:
-			has_non_ws = true
-			if mode != .Ignore {
-				all_block = false
+			if svelte.node_header(child) == nil {
+				continue
 			}
-		case ^svelte.Comment, ^svelte.Const_Tag, ^svelte.Let_Tag, ^svelte.Debug_Tag,
+			cur_is_block = (mode == .Ignore)
+			cur_is_structural = true
+		case ^svelte.Comment:
+			if n == nil {
+				continue
+			}
+			cur_is_comment = true
+			cur_is_block = prev_non_ws_is_block
+			cur_is_structural = true
+		case ^svelte.Const_Tag, ^svelte.Let_Tag, ^svelte.Debug_Tag,
 		     ^svelte.Await_Block, ^svelte.Key_Block, ^svelte.Snippet_Block,
 		     ^svelte.Script_Block, ^svelte.Style_Block:
-			has_non_ws = true
+			if svelte.node_header(child) == nil {
+				continue
+			}
+			cur_is_block = true
+			cur_is_structural = true
 		case ^svelte.If_Block:
 			if n == nil {
 				continue
 			}
-			has_non_ws = true
-			if all_block && can_emit_inline_if_block(n) {
-				all_block = false
+			if can_emit_inline_if_block(n) {
+				return .Inline_Mixed
 			}
+			cur_is_block = true
+			cur_is_structural = true
 		case ^svelte.Each_Block:
 			if n == nil {
 				continue
 			}
-			has_non_ws = true
-			if all_block && can_emit_inline_each_block(n) {
-				all_block = false
+			if can_emit_inline_each_block(n) {
+				return .Inline_Mixed
 			}
-		case ^svelte.Expression_Tag, ^svelte.Html_Tag, ^svelte.Render_Tag, ^svelte.Bogus:
+			cur_is_block = true
+			cur_is_structural = true
+		case:
 			return .Inline_Mixed
 		}
-		if has_non_ws && !all_block {
+
+		if !cur_is_structural {
 			return .Inline_Mixed
 		}
+
+		// Inline / inline-block HTML elements (`<span>`, `<button>`, etc.) never stack components
+		// as pure block children in `.Css` mode.
+		if mode == .Css && container == .Inline && !cur_is_block {
+			return .Inline_Mixed
+		}
+
+		// Component / slot containers in `.Css` mode avoid introducing edge whitespace next to
+		// non-block children where none existed in source.
+		if mode == .Css && container == .Component && !cur_is_block {
+			if i == first_non_ws_idx && !lead_ws {
+				return .Inline_Mixed
+			}
+			if i == last_non_ws_idx && !trail_ws {
+				return .Inline_Mixed
+			}
+		}
+
+		cur_span := svelte.node_span(child)
+
+		// Between two adjacent non-block structural nodes (or comments adjacent to them) in `.Css` mode,
+		// require existing HTML whitespace in source so `<A /><B />` or `<A /><!-- c --><B />` never
+		// gains browser-visible whitespace, while `<A /> <B />` and `<A />\n<B />` stack cleanly.
+		if has_non_ws && mode == .Css && ((!prev_non_ws_is_block && (!cur_is_block || cur_is_comment)) || (prev_is_comment && !cur_is_block)) {
+			if !has_html_ws_between(src, prev_span.end, cur_span.start) {
+				return .Inline_Mixed
+			}
+		}
+
+		has_non_ws = true
+		if !cur_is_comment {
+			prev_non_ws_is_block = cur_is_block
+		}
+		prev_is_comment = cur_is_comment
+		prev_span = cur_span
 	}
-	if !has_non_ws {
-		return .Ws_Only
-	}
-	return .Pure_Block if all_block else .Inline_Mixed
+
+	return .Pure_Block if has_non_ws else .Ws_Only
 }
 
 @(private = "file", require_results)

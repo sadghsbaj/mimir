@@ -1010,3 +1010,94 @@ test_uniform_self_closing_void_elements_svelte :: proc(t: ^testing.T) {
 	testing.expect_value(t, out_multi, expected_multi)
 	testing.expect(t, !strings.contains(out_multi, "//>"))
 }
+
+// =============================================================================
+// 10. Sibling Component Stacking vs Inline Prose Preservation
+// =============================================================================
+
+@(test)
+test_sibling_components_stack_vertically_in_blocks_svelte :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Exact production repro: sibling components inside `{#if}` MUST stay stacked vertically.
+	repro_src :: `{#if showLabs}
+  <ModernShowcase tasks={taskStore.visibleTasks} />
+  <AiTraps label="demo" />
+{/if}`
+	out_repro := assert_idempotent(t, repro_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_repro, alloc)
+	testing.expect_value(t, out_repro, repro_src + "\n")
+
+	// 2. Single-line space-separated sibling components in `{#if}` and `<div>` stack vertically.
+	if_spaced :: "{#if showLabs}\n  <A /> <B />\n{/if}"
+	out_if_spaced := assert_idempotent(t, if_spaced, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_if_spaced, alloc)
+	testing.expect_value(t, out_if_spaced, "{#if showLabs}\n  <A />\n  <B />\n{/if}\n")
+
+	div_spaced :: `<div><A /> <B /></div>`
+	out_div_spaced := assert_idempotent(t, div_spaced, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_div_spaced, alloc)
+	testing.expect_value(t, out_div_spaced, "<div>\n  <A />\n  <B />\n</div>\n")
+
+	// 3. Component with children + self-closing sibling stays stacked vertically.
+	card_footer :: "<Card>hi</Card>\n<Footer />"
+	out_cf := assert_idempotent(t, card_footer, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_cf, alloc)
+	testing.expect_value(t, out_cf, "<Card>hi</Card>\n<Footer />\n")
+
+	// 4. `<svelte:component>` and nested component containers stack siblings cleanly.
+	dyn_comp :: "<div>\n  <svelte:component this={Current} />\n  <AiTraps label=\"demo\" />\n</div>"
+	out_dyn := assert_idempotent(t, dyn_comp, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_dyn, alloc)
+	testing.expect_value(t, out_dyn, dyn_comp + "\n")
+
+	nested_comp :: "<Layout>\n  <Header /> <Hero />\n</Layout>"
+	out_nested := assert_idempotent(t, nested_comp, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_nested, alloc)
+	testing.expect_value(t, out_nested, "<Layout>\n  <Header />\n  <Hero />\n</Layout>\n")
+
+	// 5. Mixed block container: sibling components + inline element separated by newline preserve breaks.
+	mixed_block :: "<div>\n  <CompA />\n  <CompB />\n  <span class=\"meta\">Note</span>\n</div>"
+	out_mixed := assert_idempotent(t, mixed_block, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_mixed, alloc)
+	testing.expect_value(t, out_mixed, mixed_block + "\n")
+
+	// 6. Genuine inline component usage in prose / phrasing contexts stays inline.
+	inline_cases := [?]string{
+		"<p>Hello <Badge /> world</p>\n",
+		"<button><Icon /> Save</button>\n",
+		"<button><IconA /> <IconB /></button>\n",
+		"<span><IconA /> <IconB /></span>\n",
+		"Click <Link>here</Link> now\n",
+		"<p>See <Link>here</Link>.</p>\n",
+		"<p>Hello <BadgeA /> <BadgeB /> world</p>\n",
+	}
+	for src in inline_cases {
+		out := assert_idempotent(t, src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+		testing.expect_value(t, out, src)
+		delete(out, alloc)
+	}
+
+	// 7. Zero-whitespace `<A /><B />` under `.Css` and `.Strict` MUST NOT invent whitespace!
+	zero_ws_cases := [?]string{
+		`<A /><B />`,
+		`<div><A /><B /></div>`,
+		"{#if ok}\n  <A /><B />\n{/if}",
+	}
+	for ws in ([2]ir.Html_Whitespace_Mode{.Css, .Strict}) {
+		opts := ir.DEFAULT_FORMAT_OPTIONS
+		opts.html_whitespace = ws
+		for src in zero_ws_cases {
+			out := assert_idempotent(t, src, opts, {}, alloc)
+			testing.expect(t, strings.contains(out, "<A /><B />"))
+			delete(out, alloc)
+		}
+	}
+
+	// 8. `html_whitespace = .Strict` respects strict whitespace sensitivity (no invented edge whitespace).
+	opts_strict := ir.DEFAULT_FORMAT_OPTIONS
+	opts_strict.html_whitespace = .Strict
+	out_strict_div := assert_idempotent(t, `<div><A /> <B /></div>`, opts_strict, {}, alloc)
+	defer delete(out_strict_div, alloc)
+	testing.expect_value(t, out_strict_div, "<div><A /> <B /></div>\n")
+}

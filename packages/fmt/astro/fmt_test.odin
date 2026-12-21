@@ -1002,3 +1002,78 @@ test_consistent_sibling_blank_lines_and_void_self_closing_astro :: proc(t: ^test
 	testing.expect(t, rm2.ok && !rm2.changed)
 	testing.expect_value(t, rm2.output, rm1.output)
 }
+
+@(test)
+test_sibling_components_stack_vertically_in_blocks_astro :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+	parse_a := make_test_arena(t)
+	defer arena.destroy(&parse_a)
+
+	expect_fmt := proc(
+		t: ^testing.T,
+		a: ^arena.Arena,
+		parse_a: ^arena.Arena,
+		src: string,
+		expected: string,
+		opts: ir.Format_Options = ir.DEFAULT_FORMAT_OPTIONS,
+	) {
+		arena.reset(a)
+		arena.reset(parse_a)
+		r1 := format_astro(src, opts, out_arena = a, alloc = context.allocator)
+		testing.expect(t, r1.ok)
+		testing.expect_value(t, r1.output, expected)
+		_ = expect_reparse_clean(t, parse_a, r1.output)
+
+		r2 := format_astro(r1.output, opts, out_arena = a, alloc = context.allocator)
+		testing.expect(t, r2.ok && !r2.changed)
+		testing.expect_value(t, r2.output, r1.output)
+	}
+
+	// 1. Root-level sibling components stay stacked vertically.
+	expect_fmt(t, &a, &parse_a, "<Header />\n<Hero />", "<Header />\n<Hero />\n")
+	expect_fmt(t, &a, &parse_a, "<Header /> <Hero />", "<Header />\n<Hero />\n")
+	expect_fmt(t, &a, &parse_a, "<Card>hi</Card>\n<Footer />", "<Card>hi</Card>\n<Footer />\n")
+
+	// 2. Sibling components inside block HTML elements stay stacked (both newline and space separated).
+	expect_fmt(t, &a, &parse_a, "<div>\n  <CompA />\n  <CompB />\n</div>", "<div>\n  <CompA />\n  <CompB />\n</div>\n")
+	expect_fmt(t, &a, &parse_a, "<main><A /> <B /></main>", "<main>\n  <A />\n  <B />\n</main>\n")
+	expect_fmt(t, &a, &parse_a, "<Layout>\n  <Header /> <Hero />\n</Layout>", "<Layout>\n  <Header />\n  <Hero />\n</Layout>\n")
+
+	// 3. Mixed block container: expressions / inline elements + sibling components preserve breaks.
+	expect_fmt(
+		t,
+		&a,
+		&parse_a,
+		"<div>\n  {banner}\n  <CompA />\n  <CompB />\n</div>",
+		"<div>\n  {banner}\n  <CompA />\n  <CompB />\n</div>\n",
+	)
+	expect_fmt(
+		t,
+		&a,
+		&parse_a,
+		"<div>\n  <CompA />\n  <CompB />\n  <span class=\"meta\">Note</span>\n</div>",
+		"<div>\n  <CompA />\n  <CompB />\n  <span class=\"meta\">Note</span>\n</div>\n",
+	)
+
+	// 4. Inline prose / phrasing component usage stays inline.
+	expect_fmt(t, &a, &parse_a, "<p>Read <Badge /> now</p>", "<p>Read <Badge /> now</p>\n")
+	expect_fmt(t, &a, &parse_a, "<button><Icon /> Save</button>", "<button><Icon /> Save</button>\n")
+	expect_fmt(t, &a, &parse_a, "<button><IconA /> <IconB /></button>", "<button><IconA /> <IconB /></button>\n")
+	expect_fmt(t, &a, &parse_a, "<span><IconA /> <IconB /></span>", "<span><IconA /> <IconB /></span>\n")
+	expect_fmt(t, &a, &parse_a, "Click <Link>here</Link> now", "Click <Link>here</Link> now\n")
+	expect_fmt(t, &a, &parse_a, "<p>Hello <BadgeA /> <BadgeB /> world</p>", "<p>Hello <BadgeA /> <BadgeB /> world</p>\n")
+
+	// 5. Zero-whitespace `<A /><B />` under `.Css` and `.Strict` MUST NOT introduce whitespace.
+	for ws in ([2]ir.Html_Whitespace_Mode{.Css, .Strict}) {
+		opts := ir.DEFAULT_FORMAT_OPTIONS
+		opts.html_whitespace = ws
+		expect_fmt(t, &a, &parse_a, "<A /><B />", "<A /><B />\n", opts)
+		expect_fmt(t, &a, &parse_a, "<div><A /><B /></div>", "<div><A /><B /></div>\n", opts)
+	}
+
+	// 6. `html_whitespace = .Strict` respects strict whitespace sensitivity.
+	opts_strict := ir.DEFAULT_FORMAT_OPTIONS
+	opts_strict.html_whitespace = .Strict
+	expect_fmt(t, &a, &parse_a, "<main><A /> <B /></main>", "<main><A /> <B /></main>\n", opts_strict)
+}

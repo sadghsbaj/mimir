@@ -281,7 +281,7 @@ emit_template_root_children :: proc(f: ^Formatter, children: []astro.Node) {
 	if len(children) == 0 || !has_non_ws_child(children) {
 		return
 	}
-	if can_use_pure_block_children(f.src, children, parent_is_block = true, is_doc_root = true, mode = f.opts.html_whitespace) {
+	if can_use_pure_block_children(f.src, children, container = .Block, is_doc_root = true, mode = f.opts.html_whitespace) {
 		_ = emit_block_children(f, children, leading_hardline = false)
 		return
 	}
@@ -293,6 +293,9 @@ emit_template_root_children :: proc(f: ^Formatter, children: []astro.Node) {
 	}
 	if len(tokens) == 0 {
 		return
+	}
+	if f.opts.html_whitespace != .Strict {
+		mark_component_breaks(tokens)
 	}
 	emit_inline_tokens(f, tokens, parent_in_prose = false)
 }
@@ -607,11 +610,14 @@ emit_element :: proc(f: ^Formatter, elem: ^astro.Element) {
 		return
 	}
 
+	mode := f.opts.html_whitespace
 	parent_tag := elem.name_lower if elem.ns == .HTML else "div"
-	e_sensitive := element_is_inner_ws_sensitive(elem, f.opts.html_whitespace)
+	e_sensitive := element_is_inner_ws_sensitive(elem, mode)
 	if elem.ns != .HTML && e_sensitive {
 		parent_tag = "span"
 	}
+	is_block := element_is_outer_block(elem, mode)
+	container: Container_Kind = .Block if is_block else .Inline
 
 	emit_container_with_children(
 		f,
@@ -620,7 +626,7 @@ emit_element :: proc(f: ^Formatter, elem: ^astro.Element) {
 		elem.children,
 		parent_tag = parent_tag,
 		e_sensitive = e_sensitive,
-		parent_is_block = !e_sensitive,
+		container = container,
 	)
 }
 
@@ -658,6 +664,7 @@ emit_component :: proc(f: ^Formatter, comp: ^astro.Component) {
 
 	mode := f.opts.html_whitespace
 	e_sensitive := mode != .Ignore
+	container: Container_Kind = .Block if mode == .Ignore else .Component
 	emit_container_with_children(
 		f,
 		comp.name,
@@ -665,7 +672,7 @@ emit_component :: proc(f: ^Formatter, comp: ^astro.Component) {
 		comp.children,
 		parent_tag = "span",
 		e_sensitive = e_sensitive,
-		parent_is_block = mode == .Ignore,
+		container = container,
 	)
 }
 
@@ -688,6 +695,7 @@ emit_slot :: proc(f: ^Formatter, sl: ^astro.Slot) {
 
 	mode := f.opts.html_whitespace
 	e_sensitive := mode != .Ignore
+	container: Container_Kind = .Block if mode == .Ignore else .Component
 	emit_container_with_children(
 		f,
 		"slot",
@@ -695,7 +703,7 @@ emit_slot :: proc(f: ^Formatter, sl: ^astro.Slot) {
 		sl.children,
 		parent_tag = "span",
 		e_sensitive = e_sensitive,
-		parent_is_block = mode == .Ignore,
+		container = container,
 	)
 }
 
@@ -721,6 +729,7 @@ emit_fragment :: proc(f: ^Formatter, frag: ^astro.Fragment) {
 
 	mode := f.opts.html_whitespace
 	e_sensitive := mode != .Ignore
+	container: Container_Kind = .Block if mode == .Ignore else .Component
 
 	if all_children_are_html_ws(frag.children) {
 		ir.doc_text(f.b, "<>")
@@ -731,7 +740,7 @@ emit_fragment :: proc(f: ^Formatter, frag: ^astro.Fragment) {
 		return
 	}
 
-	if can_use_pure_block_children(f.src, frag.children, parent_is_block = (mode == .Ignore), is_doc_root = false, mode = mode) {
+	if can_use_pure_block_children(f.src, frag.children, container = container, is_doc_root = false, mode = mode) {
 		ir.doc_text(f.b, "<>")
 		ind := ir.doc_indent_begin(f.b)
 		f.indent_level += 1
@@ -796,6 +805,10 @@ emit_fragment :: proc(f: ^Formatter, frag: ^astro.Fragment) {
 	hug_close := close_sep == .Hug
 	child_parent_in_prose := e_sensitive && !my_standalone
 
+	if mode != .Strict && (container == .Block || (container == .Component && !hug_open && !hug_close && lead_nl && trail_nl)) {
+		mark_component_breaks(tokens)
+	}
+
 	eg: ir.Doc_Group
 	if (has_block_child || (has_lint_dir && (lead_nl || trail_nl))) && !hug_open && !hug_close {
 		eg = ir.doc_hard_group_begin(f.b)
@@ -829,7 +842,7 @@ emit_container_with_children :: proc(
 	children: []astro.Node,
 	parent_tag: string,
 	e_sensitive: bool,
-	parent_is_block: bool,
+	container: Container_Kind,
 ) {
 	my_standalone := f.standalone_inline
 	defer f.standalone_inline = my_standalone
@@ -854,7 +867,7 @@ emit_container_with_children :: proc(
 	mode := f.opts.html_whitespace
 
 	// 3. Regime 1: Pure block / structural children.
-	if can_use_pure_block_children(f.src, children, parent_is_block = parent_is_block, is_doc_root = false, mode = mode) {
+	if can_use_pure_block_children(f.src, children, container = container, is_doc_root = false, mode = mode) {
 		emit_open_tag(f, tag_out, attrs, self_closing = false)
 		ind := ir.doc_indent_begin(f.b)
 		f.indent_level += 1
@@ -919,6 +932,10 @@ emit_container_with_children :: proc(
 	hug_open := open_sep == .Hug
 	hug_close := close_sep == .Hug
 	child_parent_in_prose := e_sensitive && !my_standalone
+
+	if mode != .Strict && (container == .Block || (container == .Component && !hug_open && !hug_close && lead_nl && trail_nl)) {
+		mark_component_breaks(tokens)
+	}
 
 	eg: ir.Doc_Group
 	if (has_block_child && !e_sensitive) || (has_lint_dir && (lead_nl || trail_nl) && !hug_open && !hug_close) {
@@ -1634,6 +1651,55 @@ mark_lint_directive_breaks :: proc "contextless" (tokens: []Inline_Token) {
 	}
 }
 
+// Marks sibling line breaks around components in non-prose inline segments of block containers:
+// - Adjacent components separated by any HTML whitespace (`<A /> <B />` or `<A />\n<B />`) ALWAYS break.
+// - A component separated by a newline from a non-prose sibling preserves the line break.
+// Never invents whitespace (`ws_before == false`), never breaks prose runs containing `Word` tokens,
+// and respects lint-directive `keep_with_prev_on_line` rows.
+@(private = "file")
+mark_component_breaks :: proc "contextless" (tokens: []Inline_Token) {
+	n := len(tokens)
+	i := 0
+	for i < n {
+		if tokens[i].is_outer_block {
+			i += 1
+			continue
+		}
+
+		seg_start := i
+		seg_end := i + 1
+		has_word := tokens[i].kind == .Word
+		for seg_end < n && !tokens[seg_end].is_outer_block {
+			if tokens[seg_end].blank_before && tokens[seg_end].kind != .Word && tokens[seg_end - 1].kind != .Word {
+				break
+			}
+			if tokens[seg_end].kind == .Word {
+				has_word = true
+			}
+			seg_end += 1
+		}
+
+		if !has_word && seg_end - seg_start >= 2 {
+			for k in seg_start + 1 ..< seg_end {
+				cur := &tokens[k]
+				prev := &tokens[k - 1]
+				if cur.keep_with_prev_on_line || !cur.ws_before {
+					continue
+				}
+				prev_comp := prev.kind == .Component
+				cur_comp := cur.kind == .Component
+				if prev_comp && cur_comp {
+					cur.force_break_before = true
+				} else if (prev_comp || cur_comp) && cur.newline_before {
+					cur.force_break_before = true
+				}
+			}
+		}
+
+		i = seg_end
+	}
+}
+
 @(private = "file", require_results)
 is_inline_prose_tok :: #force_inline proc "contextless" (kind: Inline_Tok_Kind) -> bool {
 	switch kind {
@@ -2191,11 +2257,31 @@ element_is_outer_block :: proc "contextless" (elem: ^astro.Element, mode: ir.Htm
 	return fhtml.is_outer_block_tag(elem.name_lower, mode)
 }
 
+@(private = "file")
+Container_Kind :: enum u8 {
+	Block = 0,
+	Component,
+	Inline,
+}
+
+@(private = "file", require_results)
+has_html_ws_between :: proc "contextless" (src: string, start_off: u32, end_off: u32) -> bool #no_bounds_check {
+	if start_off >= end_off || int(end_off) > len(src) {
+		return false
+	}
+	for i in int(start_off) ..< int(end_off) {
+		if fhtml.is_html_ws_byte(src[i]) {
+			return true
+		}
+	}
+	return false
+}
+
 @(private = "file", require_results)
 can_use_pure_block_children :: proc "contextless" (
 	src: string,
 	children: []astro.Node,
-	parent_is_block: bool,
+	container: Container_Kind,
 	is_doc_root: bool,
 	mode: ir.Html_Whitespace_Mode,
 ) -> bool {
@@ -2294,11 +2380,15 @@ can_use_pure_block_children :: proc "contextless" (
 			return false
 		}
 
-		cur_span := astro.node_span(child)
+		// Inline / inline-block HTML elements (`<span>`, `<button>`, etc.) never stack components
+		// as pure block children in `.Css` mode.
+		if mode == .Css && container == .Inline && !cur_is_block {
+			return false
+		}
 
-		// If the parent is NOT a block container (e.g. `<Layout>`, `<>`, `<slot>`) in `.Css` mode,
+		// If the parent is a component/fragment/slot (e.g. `<Layout>`, `<>`, `<slot>`) in `.Css` mode,
 		// avoid introducing edge whitespace next to non-block children where none existed in source.
-		if mode == .Css && !parent_is_block && !cur_is_block {
+		if mode == .Css && container == .Component && !cur_is_block {
 			if i == first_non_ws_idx && !lead_ws {
 				return false
 			}
@@ -2307,11 +2397,14 @@ can_use_pure_block_children :: proc "contextless" (
 			}
 		}
 
+		cur_span := astro.node_span(child)
+
 		// Between two adjacent non-block structural nodes (or comments adjacent to them) in `.Css` mode,
-		// require an existing newline in source so `<Card /><Card />` or `<Card /><!-- c --><Card />`
-		// never gains browser-visible whitespace.
+		// require existing HTML whitespace in source so `<Card /><Card />` or `<Card /><!-- c --><Card />`
+		// never gains browser-visible whitespace, while `<Card /> <Card />` and `<Card />\n<Card />`
+		// stack cleanly on separate lines.
 		if has_non_ws && mode == .Css && ((!prev_non_ws_is_block && (!cur_is_block || cur_is_comment)) || (prev_is_comment && !cur_is_block)) {
-			if ir.count_newlines_between(src, prev_span.end, cur_span.start) == 0 {
+			if !has_html_ws_between(src, prev_span.end, cur_span.start) {
 				return false
 			}
 		}
