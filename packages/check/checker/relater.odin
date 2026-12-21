@@ -1189,6 +1189,39 @@ _relate_signatures :: proc(
 	s := ssig^
 	t := tsig^
 
+	// Alpha-rename matching generic signature type parameters (`<K1>(x: K1)` vs `<K2>(x: K2)`).
+	if len(s.type_params) > 0 && len(s.type_params) == len(t.type_params) {
+		same_tps := true
+		for i in 0 ..< len(s.type_params) {
+			if s.type_params[i] != t.type_params[i] {
+				same_tps = false
+				break
+			}
+		}
+		if !same_tps {
+			s_tp_stack: [8]ct.Type_Id = ---
+			t_tp_stack: [8]ct.Type_Id = ---
+			s_tps, s_heap := _stack_or_heap_copy(s.type_params, s_tp_stack[:], c.heap_alloc)
+			t_tps, t_heap := _stack_or_heap_copy(t.type_params, t_tp_stack[:], c.heap_alloc)
+			defer {
+				if s_heap {
+					delete(s_tps, c.heap_alloc)
+				}
+				if t_heap {
+					delete(t_tps, c.heap_alloc)
+				}
+			}
+			if len(s_tps) == len(t_tps) {
+				if mapper, m_err := ct.make_array_mapper(&c.store, s_tps, t_tps); m_err == nil && mapper != ct.MAPPER_ID_NONE {
+					inst_s_id := instantiate_signature(c, src_sig_id, mapper, true)
+					if inst_s := ct.store_signature(&c.store, inst_s_id); inst_s != nil {
+						s = inst_s^
+					}
+				}
+			}
+		}
+	}
+
 	// Abstract constructor cannot be assigned to non-abstract constructor target.
 	if s.is_abstract && !t.is_abstract && kind != .Comparable {
 		return .False
@@ -1874,17 +1907,42 @@ _relate_type_level :: proc(
 		}
 	}
 
-	// 4. Mapped types: resolve mapped object/tuple/array if concrete.
+	// 4. Mapped types: resolve mapped object/tuple/array if concrete, or relate deferred homomorphic mapped types.
+	if sk == .Mapped && tk == .Mapped {
+		s_res := resolve_mapped_type(c, source)
+		t_res := resolve_mapped_type(c, target)
+		if s_res != source || t_res != target {
+			return _relate_types(c, s_res, t_res, kind, false)
+		}
+		if r, handled := _relate_deferred_homomorphic_mapped(c, source, target, kind); handled {
+			return r
+		}
+	}
 	if sk == .Mapped {
 		resolved := resolve_mapped_type(c, source)
 		if resolved != source && resolved != ct.TYPE_NONE {
 			return _relate_types(c, resolved, target, kind, false)
+		}
+		// Base constraint of a deferred homomorphic mapped type (e.g. `Partial<Props>` where
+		// `Props extends Record<string, any>` has base constraint `Partial<Record<string, any>>` = `{ [key: string]: any }`).
+		if base_mapped := _eval_homomorphic_mapped_base_constraint(c, source); base_mapped != ct.TYPE_NONE && base_mapped != source {
+			return _relate_types(c, base_mapped, target, kind, false)
 		}
 	}
 	if tk == .Mapped {
 		resolved := resolve_mapped_type(c, target)
 		if resolved != target && resolved != ct.TYPE_NONE {
 			return _relate_types(c, source, resolved, kind, false)
+		}
+		// Empty object `{}` is assignable to weak optional mapped types (e.g. `Partial<T>`).
+		if kind == .Assignable && sk == .Object {
+			if tmd := ct.store_mapped(&c.store, target); tmd != nil && tmd.optional_mod == .Add {
+				ensure_object_members_resolved(c, source)
+				if sobj := ct.store_object(&c.store, source); sobj != nil &&
+					len(sobj.props) == 0 && len(sobj.call_sigs) == 0 && len(sobj.construct_sigs) == 0 && len(sobj.index_infos) == 0 {
+					return .True
+				}
+			}
 		}
 	}
 
@@ -2869,4 +2927,104 @@ _fmt_mismatch_path :: proc(c: ^Checker, m: ^Mismatch_Info) -> string {
 		strings.write_string(&b, atom_str(c, m.prop_path[i]))
 	}
 	return strings.to_string(b)
+}
+
+// =============================================================================
+// Deferred Homomorphic Mapped Type Helpers (`Partial<T>`, `Readonly<T>`, `Required<T>`)
+// =============================================================================
+
+@(private = "file", require_results)
+_get_homomorphic_mapped_source :: proc(
+	c: ^Checker,
+	mapped_id: ct.Type_Id,
+) -> (src: ct.Type_Id, orig_target: ct.Type_Id, ok: bool) {
+	md := ct.store_mapped(&c.store, mapped_id)
+	if md == nil || md.name_type != ct.TYPE_NONE {
+		return ct.TYPE_NONE, ct.TYPE_NONE, false
+	}
+	if idx_t := ct.store_index_type(&c.store, md.constraint_type); idx_t != nil {
+		orig := idx_t.target
+		inst := instantiate_type(c, orig, md.mapper)
+		return inst, orig, true
+	}
+	return ct.TYPE_NONE, ct.TYPE_NONE, false
+}
+
+@(private = "file", require_results)
+_is_identity_homomorphic_template :: proc(
+	c: ^Checker,
+	md: ^ct.Mapped_Data,
+	src: ct.Type_Id,
+	orig_target: ct.Type_Id,
+) -> bool {
+	if md == nil || md.template_type == ct.TYPE_NONE {
+		return false
+	}
+	if ct.store_kind(&c.store, md.template_type) != .Indexed_Access {
+		return false
+	}
+	ia := ct.store_indexed_access(&c.store, md.template_type)
+	if ia == nil || ia.index_type != md.type_param {
+		return false
+	}
+	if ia.object_type == orig_target {
+		return true
+	}
+	if md.mapper != ct.MAPPER_ID_NONE {
+		return instantiate_type(c, ia.object_type, md.mapper) == src
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_relate_deferred_homomorphic_mapped :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	kind: Relation_Kind,
+) -> (ct.Ternary, bool) {
+	s_src, s_orig, s_ok := _get_homomorphic_mapped_source(c, source)
+	t_src, t_orig, t_ok := _get_homomorphic_mapped_source(c, target)
+	if !s_ok || !t_ok {
+		return .False, false
+	}
+	smd := ct.store_mapped(&c.store, source)
+	tmd := ct.store_mapped(&c.store, target)
+	if smd == nil || tmd == nil {
+		return .False, false
+	}
+	s_opt := smd.optional_mod
+	s_ro := smd.readonly_mod
+	t_opt := tmd.optional_mod
+	t_ro := tmd.readonly_mod
+	if !_is_identity_homomorphic_template(c, smd, s_src, s_orig) || !_is_identity_homomorphic_template(c, tmd, t_src, t_orig) {
+		return .False, false
+	}
+	if kind == .Identity {
+		if s_opt != t_opt || s_ro != t_ro {
+			return .False, true
+		}
+		return _relate_types(c, s_src, t_src, .Identity, false), true
+	}
+	// Check optionality modifier monotonicity: target `-?` requires source `-?`; target unchanged rejects source `+?`.
+	if t_opt == .Remove && s_opt != .Remove {
+		return .False, true
+	}
+	if t_opt == .None && s_opt == .Add {
+		return .False, true
+	}
+	return _relate_types(c, s_src, t_src, kind, false), true
+}
+
+@(private = "file", require_results)
+_eval_homomorphic_mapped_base_constraint :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Type_Id {
+	s_src, _, ok := _get_homomorphic_mapped_source(c, mapped_id)
+	if !ok || ct.store_kind(&c.store, s_src) != .Type_Parameter {
+		return ct.TYPE_NONE
+	}
+	base_src := get_base_constraint_type(c, s_src)
+	if base_src == s_src || base_src == ct.TYPE_NONE || base_src == ct.TYPE_ERROR {
+		return ct.TYPE_NONE
+	}
+	sm, _ := ct.make_simple_mapper(&c.store, s_src, base_src)
+	return instantiate_type(c, mapped_id, sm)
 }

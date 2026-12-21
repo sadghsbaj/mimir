@@ -854,3 +854,124 @@ test_strictness_compiler_options :: proc(t: ^testing.T) {
 		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
 	}
 }
+
+// =============================================================================
+// 17. `skipLibCheck` for `node_modules/**/*.d.ts` & Generic Constraint / Merge Regressions
+// =============================================================================
+
+@(test)
+test_skip_lib_check_suppresses_node_modules_dts_diagnostics :: proc(t: ^testing.T) {
+	pkg_json := `{"name":"broken-lib","types":"./index.d.ts"}`
+	// Deliberately contains a type-arg constraint error (T3144) and arg-count error (T3143)
+	// inside an exported function signature lazily resolved when user code calls `run()`.
+	lib_dts := `
+export interface NeedStr<T extends string> { val: T; }
+export interface Pair<A> { a: A; }
+export function run(x: number, bad1?: NeedStr<number>, bad2?: Pair<string, number>): string;
+`
+	user_ok := `
+import { run } from "broken-lib";
+const out: string = run(42);
+void out;
+`
+	user_bad := `
+import { run } from "broken-lib";
+const out: string = run("not-a-number");
+void out;
+`
+	files_ok := [?]program.Memory_File{
+		{path = "/ws/node_modules/.pnpm/broken-lib@1.0.0/node_modules/broken-lib/package.json", content = pkg_json},
+		{path = "/ws/node_modules/.pnpm/broken-lib@1.0.0/node_modules/broken-lib/index.d.ts", content = lib_dts},
+		{path = "/ws/node_modules/broken-lib/package.json", content = pkg_json},
+		{path = "/ws/node_modules/broken-lib/index.d.ts", content = lib_dts},
+		{path = "/ws/src/main.ts", content = user_ok},
+	}
+	roots := [1]string{"/ws/src/main.ts"}
+
+	// 1. skip_lib_check = true suppresses all diagnostics in node_modules/.../*.d.ts.
+	{
+		cfg := program.default_load_config()
+		cfg.base_dir = "/ws"
+		cfg.options.skip_lib_check = true
+		cfg.options.present += {.Skip_Lib_Check}
+		res := check_memory_files(files_ok[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. skip_lib_check = true STILL catches type errors in user code against the `.d.ts` types!
+	{
+		files_bad := files_ok
+		files_bad[len(files_bad) - 1].content = user_bad
+		cfg := program.default_load_config()
+		cfg.base_dir = "/ws"
+		cfg.options.skip_lib_check = true
+		cfg.options.present += {.Skip_Lib_Check}
+		res := check_memory_files(files_bad[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_ARG_NOT_ASSIGNABLE), 1)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_ARG_CONSTRAINT), 0)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_ARG_COUNT), 0)
+	}
+
+	// 3. skip_lib_check = false reports the T3144 and T3143 diagnostics inside the `.d.ts` file.
+	{
+		cfg := program.default_load_config()
+		cfg.base_dir = "/ws"
+		cfg.options.skip_lib_check = false
+		cfg.options.present += {.Skip_Lib_Check}
+		res := check_memory_files(files_ok[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect(t, _count_code(&res, diag.DIAG_T_TYPE_ARG_CONSTRAINT) >= 1)
+		testing.expect(t, _count_code(&res, diag.DIAG_T_TYPE_ARG_COUNT) >= 1)
+	}
+}
+
+@(test)
+test_generic_class_constraint_and_merged_interface_defaults :: proc(t: ^testing.T) {
+	res := _check_single(`
+		class Comp<
+			Props extends Record<string, any> = Record<string, any>,
+			Events extends Record<string, any> = any,
+			Slots extends Record<string, any> = any,
+		> {
+			[prop: string]: any;
+			$set(props: Partial<Props>): void { void props; }
+			$on<K extends Extract<keyof Events, string>>(type: K, cb: (e: Events[K]) => void): void {
+				void type;
+				void cb;
+			}
+			$$prop_def!: Props;
+			$$events_def!: Events;
+			$$slot_def!: Slots;
+		}
+		type CompType<C extends Comp = Comp> = new (opts: { props?: C extends Comp<infer P> ? P : never }) => C;
+
+		interface Opts<Props extends Record<string, any> = Record<string, any>> {
+			target: string;
+			props?: Props;
+		}
+		interface Opts<Props extends Record<string, any> = Record<string, any>, Renderer = undefined> {
+			renderer?: Renderer;
+		}
+
+		declare function mount<
+			Props extends Record<string, any>,
+			Exports extends Record<string, any>,
+			Renderer = undefined,
+		>(
+			component: CompType<Comp<Props>>,
+			options: Opts<Props, Renderer>,
+		): Exports;
+
+		const o1: Opts<{ a: number }> = { target: "#app" };
+		const o2: Opts<{ a: number }, string> = { target: "#app", renderer: "dom" };
+		void o1;
+		void o2;
+		void mount;
+	`)
+	defer check_memory_result_destroy(&res)
+	_expect_no_errors(t, &res)
+}

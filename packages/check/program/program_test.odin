@@ -1457,3 +1457,62 @@ test_walk_tsconfig_dir_symlink_parity_and_depth_cap :: proc(t: ^testing.T) {
 	_walk_tsconfig_dir_portable(&ts_arena, &ts_res.config, tmp_dir, "", nil, &hits_capped, context.allocator, MAX_WALK_DEPTH)
 	testing.expect_value(t, len(hits_capped), 0)
 }
+
+@(test)
+test_solution_tsconfig_multi_project_discovery_and_load :: proc(t: ^testing.T) {
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-prog-sol-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer delete(tmp_dir, context.allocator)
+	defer _ = os.remove_all(tmp_dir)
+
+	src_dir := fmt.tprintf("%s/src", tmp_dir)
+	testing.expect_value(t, os.make_directory_all(src_dir), nil)
+
+	root_tc := fmt.tprintf("%s/tsconfig.json", tmp_dir)
+	app_tc := fmt.tprintf("%s/tsconfig.app.json", tmp_dir)
+	node_tc := fmt.tprintf("%s/tsconfig.node.json", tmp_dir)
+
+	testing.expect_value(t, os.write_entire_file(root_tc, `{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.app.json" },
+    { "path": "./tsconfig.node.json" }
+  ]
+}`), nil)
+	testing.expect_value(t, os.write_entire_file(app_tc, `{
+  "compilerOptions": { "strict": true },
+  "include": ["src/**/*"]
+}`), nil)
+	testing.expect_value(t, os.write_entire_file(node_tc, `{
+  "compilerOptions": { "strict": true },
+  "include": ["vite.config.ts"]
+}`), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/main.ts", src_dir), "export const appVal: number = 42;\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/util.ts", src_dir), "export const utilVal: string = 'ok';\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/vite.config.ts", tmp_dir), "export default { port: 5173 };\n"), nil)
+
+	disc_arena: arena.Arena
+	testing.expect_value(t, arena.init(&disc_arena), nil)
+	defer arena.destroy(&disc_arena)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	projects, has_err := program_discover_tsconfig_projects(&disc_arena, root_tc, {}, &bag, context.allocator)
+	testing.expect(t, !has_err)
+	testing.expect_value(t, len(bag.items), 0)
+	testing.expect_value(t, len(projects), 2)
+	testing.expect(t, strings.has_suffix(projects[0], "tsconfig.app.json"))
+	testing.expect(t, strings.has_suffix(projects[1], "tsconfig.node.json"))
+
+	// Each referenced project loads cleanly with its own root files (total 3 user files, never 0!).
+	total_roots := 0
+	for sub_tc in projects {
+		prog, ok := program_load_from_tsconfig(sub_tc, default_load_config(), context.allocator)
+		defer program_destroy(prog)
+		testing.expect(t, prog != nil && ok)
+		total_roots += len(program_root_files(prog))
+	}
+	testing.expect_value(t, total_roots, 3)
+}
