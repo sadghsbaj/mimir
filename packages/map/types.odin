@@ -55,6 +55,7 @@ Map_Error :: enum u8 {
 	SQL_Error,
 	Not_Found,
 	Ambiguous_Target,
+	IO_Error,
 	Write_Error,
 	OOM,
 }
@@ -430,6 +431,14 @@ Impact_Options :: struct {
 	runtime_only: bool,
 	depth:        int,
 	limit:        int,
+	format:       Output_Format,
+}
+
+Show_Options :: struct {
+	target:       string,
+	with_types:   bool, // include exact definitions of referenced types/interfaces/enums/classes + direct callee signatures
+	with_callers: bool, // optional: also include compact list of direct exact callers (file:line qualname)
+	budget:       int,  // optional approximate token budget (0 = unlimited; est tokens = (bytes + 3) / 4)
 	format:       Output_Format,
 }
 

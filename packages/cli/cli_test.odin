@@ -4825,3 +4825,183 @@ respect_gitignore = true
 		testing.expect(t, strings.contains(c_ov.stdout, "overrides.lint.unused"))
 	}
 }
+
+@(test)
+test_cli_map_show_e2e_flags_budget_security_and_subdir :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-map-show-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "proj"}, alloc)
+	defer delete(proj, alloc)
+	outside_file, _ := os.join_path({tmp_root, "outside.ts"}, alloc)
+	defer delete(outside_file, alloc)
+	testing.expect_value(t, os.write_entire_file(outside_file, "export function secret(): number { return 7; }\n"), nil)
+
+	_write_file(t, proj, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+	_write_file(t, proj, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 1
+`, alloc)
+	_write_file(t, proj, {"src", "lib", "types.ts"},
+		"export type TaskPriority = \"low\" | \"medium\" | \"high\";\n" +
+		"export interface TaskMeta {\n" +
+		"  owner: string;\n" +
+		"  priority: TaskPriority;\n" +
+		"}\n",
+		alloc,
+	)
+	_write_file(t, proj, {"src", "lib", "fmt.ts"},
+		"export function capitalize(s: string): string {\n" +
+		"  return s.slice(0, 1).toUpperCase() + s.slice(1);\n" +
+		"}\n",
+		alloc,
+	)
+	_write_file(t, proj, {"src", "lib", "tasks.ts"},
+		"import { TaskPriority, TaskMeta } from \"./types\";\n" +
+		"import { capitalize } from \"./fmt\";\n" +
+		"\n" +
+		"export function formatPriority(p: TaskPriority, m: TaskMeta): string {\n" +
+		"  return capitalize(p) + \"@\" + m.owner;\n" +
+		"}\n",
+		alloc,
+	)
+	_write_file(t, proj, {"src", "app.ts"},
+		"import { formatPriority } from \"./lib/tasks\";\n" +
+		"export function renderBanner(): string {\n" +
+		"  return formatPriority(\"high\", { owner: \"ops\", priority: \"high\" });\n" +
+		"}\n",
+		alloc,
+	)
+	_write_file(t, proj, {"src", "dup1.ts"}, "export function dupFn(): number { return 1; }\n", alloc)
+	_write_file(t, proj, {"src", "dup2.ts"}, "export function dupFn(): number { return 2; }\n", alloc)
+
+	// Create symlink inside `src/` escaping outside `project_root`.
+	sym_escape, _ := os.join_path({proj, "src", "escape.ts"}, alloc)
+	defer delete(sym_escape, alloc)
+	testing.expect_value(t, os.symlink(outside_file, sym_escape), nil)
+
+	// 1. Per-subcommand `--help` and `help map` mention `show`.
+	{
+		c_sh := _run_capture({"map", "show", "--help"}, proj, alloc)
+		defer _capture_destroy(&c_sh)
+		testing.expect_value(t, c_sh.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_sh.stdout, "usage: mimir map show <target>"))
+		testing.expect(t, strings.contains(c_sh.stdout, "--with-types"))
+		testing.expect(t, strings.contains(c_sh.stdout, "--with-callers"))
+		testing.expect(t, strings.contains(c_sh.stdout, "--budget"))
+
+		c_hm := _run_capture({"help", "map"}, proj, alloc)
+		defer _capture_destroy(&c_hm)
+		testing.expect_value(t, c_hm.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_hm.stdout, "show <target>"))
+	}
+
+	// 2. `--no-sync` before index exists -> exit 1.
+	{
+		c_ns := _run_capture({"map", "show", "src/lib/tasks.ts#formatPriority", "--no-sync"}, proj, alloc)
+		defer _capture_destroy(&c_ns)
+		testing.expect_value(t, c_ns.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_ns.stderr, "index not found"))
+	}
+
+	// 3. Full E2E `show <file#sym> --with-types --with-callers --json` -> strict RFC 8259 JSONL!
+	{
+		c_j := _run_capture({
+			"map", "show", "src/lib/tasks.ts#formatPriority",
+			"--with-types", "--with-callers", "--json",
+		}, proj, alloc)
+		defer _capture_destroy(&c_j)
+		testing.expectf(t, c_j.code == .Ok, "show --json failed: stderr=%s", c_j.stderr)
+		_expect_strict_jsonl(t, c_j.stdout, 6)
+		testing.expect(t, strings.contains(c_j.stdout, `"type":"target","path":"src/lib/tasks.ts","qualname":"formatPriority"`))
+		testing.expect(t, strings.contains(c_j.stdout, `"type":"context_type","path":"src/lib/types.ts","qualname":"TaskPriority"`))
+		testing.expect(t, strings.contains(c_j.stdout, `"type":"context_type","path":"src/lib/types.ts","qualname":"TaskMeta"`))
+		testing.expect(t, strings.contains(c_j.stdout, `"type":"context_callee","path":"src/lib/fmt.ts","qualname":"capitalize"`))
+		testing.expect(t, strings.contains(c_j.stdout, `"type":"context_caller","path":"src/app.ts","qualname":"renderBanner"`))
+		testing.expect(t, strings.contains(c_j.stdout, `"type":"caveats"`))
+	}
+
+	// 4. `--budget` enforcement in compact & `--json`.
+	{
+		c_bc := _run_capture({
+			"map", "show", "src/lib/tasks.ts#formatPriority",
+			"--with-types", "--with-callers", "--budget", "45",
+		}, proj, alloc)
+		defer _capture_destroy(&c_bc)
+		testing.expect_value(t, c_bc.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_bc.stdout, "=== src/lib/tasks.ts:4-6 [exported fn] formatPriority ==="))
+		testing.expect(t, strings.contains(c_bc.stdout, "truncated: budget=45 tokens"))
+
+		c_bj := _run_capture({
+			"map", "show", "src/lib/tasks.ts#formatPriority",
+			"--with-types", "--with-callers", "--budget=45", "--json",
+		}, proj, alloc)
+		defer _capture_destroy(&c_bj)
+		testing.expect_value(t, c_bj.code, Exit_Code.Ok)
+		_expect_strict_jsonl(t, c_bj.stdout, 3)
+		testing.expect(t, strings.contains(c_bj.stdout, `"type":"truncated","budget":45,`))
+	}
+
+	// 5. Invalid `--budget` values, unknown flags, and missing target -> exit 2 (`.Usage_Or_Config`).
+	{
+		bad_budgets := [?][]string{
+			{"map", "show", "formatPriority", "--budget", "0"},
+			{"map", "show", "formatPriority", "--budget", "-5"},
+			{"map", "show", "formatPriority", "--budget", "abc"},
+			{"map", "show", "formatPriority", "--budget", "1000001"},
+			{"map", "show", "formatPriority", "--budget", "999999999999999999999"},
+			{"map", "show", "formatPriority", "--budget"},
+			{"map", "show", "formatPriority", "--budget="},
+			{"map", "show", "formatPriority", "--limit", "10"},
+			{"map", "show"},
+		}
+		for argv in bad_budgets {
+			c := _run_capture(argv, proj, alloc)
+			defer _capture_destroy(&c)
+			testing.expectf(t, c.code == .Usage_Or_Config, "expected exit 2 for %v, got %v (stderr=%s)", argv, c.code, c.stderr)
+		}
+	}
+
+	// 6. Symlink escape & `..` traversal -> exit 2 (`.Usage_Or_Config`).
+	{
+		c_sym := _run_capture({"map", "show", "src/escape.ts#secret"}, proj, alloc)
+		defer _capture_destroy(&c_sym)
+		testing.expect_value(t, c_sym.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_sym.stderr, "escapes project root"))
+
+		c_dot := _run_capture({"map", "show", "../outside.ts#secret"}, proj, alloc)
+		defer _capture_destroy(&c_dot)
+		testing.expect_value(t, c_dot.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_dot.stderr, "escapes project root"))
+	}
+
+	// 7. Subdirectory `cwd` resolves `tasks.ts#formatPriority` cleanly + `--no-sync` succeeds on existing index.
+	{
+		sub_cwd, _ := os.join_path({proj, "src", "lib"}, alloc)
+		defer delete(sub_cwd, alloc)
+
+		c_sub := _run_capture({"map", "show", "tasks.ts#formatPriority", "--with-types", "--no-sync"}, sub_cwd, alloc)
+		defer _capture_destroy(&c_sub)
+		testing.expectf(t, c_sub.code == .Ok, "subdir cwd show failed: stderr=%s", c_sub.stderr)
+		testing.expect(t, strings.contains(c_sub.stdout, "=== src/lib/tasks.ts:4-6 [exported fn] formatPriority ==="))
+		testing.expect(t, strings.contains(c_sub.stdout, "TaskPriority"))
+	}
+
+	// 8. Ambiguous bare target -> exit 1 + strict JSONL disambiguation on stderr.
+	{
+		c_amb := _run_capture({"map", "show", "dupFn", "--json"}, proj, alloc)
+		defer _capture_destroy(&c_amb)
+		testing.expect_value(t, c_amb.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, len(c_amb.stdout), 0)
+		_expect_strict_jsonl(t, c_amb.stderr, 2)
+		testing.expect(t, strings.contains(c_amb.stderr, `"type":"disambiguate","target":"src/dup1.ts#dupFn"`))
+		testing.expect(t, strings.contains(c_amb.stderr, `"type":"disambiguate","target":"src/dup2.ts#dupFn"`))
+	}
+}

@@ -875,7 +875,7 @@ _Resolved_Symbol :: struct {
 	start_line:          i64,
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _resolve_symbol_target :: proc(
 	db: ^sqlite.DB,
 	work: ^arena.Arena,

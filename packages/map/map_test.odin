@@ -2877,6 +2877,521 @@ export const label = "ok";
 	}
 }
 
+// =============================================================================
+// Test 28: `run_show` Target Extraction (TS Function, Method, Svelte, CSS Var, Shrunk/Missing File)
+// =============================================================================
+
+@(test)
+test_show_target_extraction_multi_dialect :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-show-dialects-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/tasks.ts",
+		"export type Priority = \"low\" | \"high\";\n" +
+		"\n" +
+		"// Line 3 comment\n" +
+		"export function formatPriority(p: Priority): string {\n" +
+		"  if (p === \"high\") {\n" +
+		"    return \"HIGH\";\n" +
+		"  }\n" +
+		"  return \"low\";\n" +
+		"}\n" +
+		"\n" +
+		"export class TaskBox {\n" +
+		"  label(p: Priority): string {\n" +
+		"    return formatPriority(p);\n" +
+		"  }\n" +
+		"}\n",
+	)
+
+	_write_project_file(t, root, "src/Card.svelte",
+		"<script lang=\"ts\">\n" +
+		"export let title = \"demo\";\n" +
+		"</script>\n" +
+		"{#snippet badge(text: string)}\n" +
+		"  <span class=\"badge\">{text}</span>\n" +
+		"{/snippet}\n" +
+		"<section>{@render badge(title)}</section>\n",
+	)
+
+	_write_project_file(t, root, "src/theme.css",
+		":root {\n" +
+		"  --brand-accent: #3b82f6;\n" +
+		"  --brand-muted: #64748b;\n" +
+		"}\n",
+	)
+
+	opts := Map_Options{project_root = root}
+
+	// 1. TS exported function (lines 4-9) in compact & strict JSONL.
+	{
+		b_c: strings.Builder
+		strings.builder_init(&b_c, context.allocator)
+		defer strings.builder_destroy(&b_c)
+		testing.expect_value(t, run_show(strings.to_writer(&b_c), opts, Show_Options{
+			target = "src/tasks.ts#formatPriority",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b_c)
+		testing.expect(t, strings.contains(out, "=== src/tasks.ts:4-9 [exported fn] formatPriority ==="), "expected exact header with lines 4-9")
+		testing.expect(t, strings.contains(out, "4 | export function formatPriority(p: Priority): string {"), "expected line 4")
+		testing.expect(t, strings.contains(out, "9 | }"), "expected closing brace on line 9")
+		testing.expect(t, !strings.contains(out, "TaskBox"), "must not leak unrelated class below target")
+
+		b_j: strings.Builder
+		strings.builder_init(&b_j, context.allocator)
+		defer strings.builder_destroy(&b_j)
+		testing.expect_value(t, run_show(strings.to_writer(&b_j), opts, Show_Options{
+			target = "src/tasks.ts:5",
+			format = .Json,
+		}, context.allocator), Map_Error.None)
+		jout := strings.to_string(b_j)
+		_assert_valid_jsonl(t, jout)
+		testing.expect(t, strings.contains(jout, `"type":"target"`))
+		testing.expect(t, strings.contains(jout, `"qualname":"formatPriority"`))
+		testing.expect(t, strings.contains(jout, `"start_line":4,"end_line":9`))
+		testing.expect(t, strings.contains(jout, `"est_tokens":`))
+		testing.expect(t, strings.contains(jout, `"type":"caveats"`))
+	}
+
+	// 2. Class method via `file#Class.method` (lines 12-14).
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_show(strings.to_writer(&b), opts, Show_Options{
+			target = "src/tasks.ts#TaskBox.label",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "=== src/tasks.ts:12-14 [internal method] TaskBox.label ==="))
+		testing.expect(t, strings.contains(out, "12 |   label(p: Priority): string {"))
+		testing.expect(t, strings.contains(out, "14 |   }"))
+	}
+
+	// 3. Svelte component AND Svelte `{#snippet}` symbol.
+	{
+		b_comp: strings.Builder
+		strings.builder_init(&b_comp, context.allocator)
+		defer strings.builder_destroy(&b_comp)
+		testing.expect_value(t, run_show(strings.to_writer(&b_comp), opts, Show_Options{
+			target = "src/Card.svelte#Card",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out_comp := strings.to_string(b_comp)
+		testing.expect(t, strings.contains(out_comp, "=== src/Card.svelte:1-7 [default component] Card ==="))
+		testing.expect(t, strings.contains(out_comp, "1 | <script lang=\"ts\">"))
+		testing.expect(t, strings.contains(out_comp, "7 | <section>{@render badge(title)}</section>"))
+
+		b_snip: strings.Builder
+		strings.builder_init(&b_snip, context.allocator)
+		defer strings.builder_destroy(&b_snip)
+		testing.expect_value(t, run_show(strings.to_writer(&b_snip), opts, Show_Options{
+			target = "src/Card.svelte#badge",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out_snip := strings.to_string(b_snip)
+		testing.expect(t, strings.contains(out_snip, "=== src/Card.svelte:4-6 [internal snippet] badge ==="))
+		testing.expect(t, strings.contains(out_snip, "4 | {#snippet badge(text: string)}"))
+		testing.expect(t, strings.contains(out_snip, "6 | {/snippet}"))
+	}
+
+	// 4. CSS custom property (`--brand-accent`).
+	{
+		b_css: strings.Builder
+		strings.builder_init(&b_css, context.allocator)
+		defer strings.builder_destroy(&b_css)
+		testing.expect_value(t, run_show(strings.to_writer(&b_css), opts, Show_Options{
+			target = "src/theme.css#--brand-accent",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out_css := strings.to_string(b_css)
+		testing.expect(t, strings.contains(out_css, "=== src/theme.css:2-2 [exported cssvar] --brand-accent ==="))
+		testing.expect(t, strings.contains(out_css, "2 |   --brand-accent: #3b82f6;"))
+	}
+
+	// 5. Shrunk & deleted files under `--no-sync` must NEVER panic (graceful clamp / `.Not_Found`).
+	{
+		no_sync_opts := Map_Options{project_root = root, no_sync = true}
+
+		// Shrink `src/tasks.ts` below `TaskBox.label`'s indexed byte offsets.
+		_write_project_file(t, root, "src/tasks.ts", "export const tiny = 1;\n")
+		b_shrunk: strings.Builder
+		strings.builder_init(&b_shrunk, context.allocator)
+		defer strings.builder_destroy(&b_shrunk)
+		testing.expect_value(t, run_show(strings.to_writer(&b_shrunk), no_sync_opts, Show_Options{
+			target = "src/tasks.ts#TaskBox.label",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+
+		// Delete `src/theme.css` on disk while querying with `--no-sync` -> `.Not_Found`.
+		css_abs, _ := _join_path_alloc(root, "src/theme.css", context.allocator)
+		defer delete(css_abs, context.allocator)
+		_ = os.remove(css_abs)
+		b_gone: strings.Builder
+		strings.builder_init(&b_gone, context.allocator)
+		defer strings.builder_destroy(&b_gone)
+		testing.expect_value(t, run_show(strings.to_writer(&b_gone), no_sync_opts, Show_Options{
+			target = "src/theme.css#--brand-accent",
+			format = .Compact,
+		}, context.allocator), Map_Error.Not_Found)
+	}
+}
+
+// =============================================================================
+// Test 29: `run_show` `--with-types` (Barrel Re-Exports + Callees + Large Class Outline) & `--with-callers` (`this.<member>`)
+// =============================================================================
+
+@(test)
+test_show_with_types_barrels_callees_and_callers :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-show-ctx-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/lib/types.ts",
+		"export type TaskPriority = \"low\" | \"medium\" | \"high\";\n" +
+		"\n" +
+		"export interface TaskItem {\n" +
+		"  id: string;\n" +
+		"  priority: TaskPriority;\n" +
+		"}\n" +
+		"\n" +
+		"export enum TaskState {\n" +
+		"  Open = \"open\",\n" +
+		"  Done = \"done\",\n" +
+		"}\n",
+	)
+
+	// Barrel re-exporting all types from `./types`.
+	_write_project_file(t, root, "src/lib/index.ts",
+		"export { TaskPriority, TaskItem, TaskState } from \"./types\";\n",
+	)
+
+	_write_project_file(t, root, "src/lib/fmt.ts",
+		"export function capitalize(s: string): string {\n" +
+		"  return s.slice(0, 1).toUpperCase() + s.slice(1);\n" +
+		"}\n",
+	)
+
+	_write_project_file(t, root, "src/lib/tasks.ts",
+		"import { TaskPriority, TaskItem, TaskState } from \"./index\";\n" +
+		"import { capitalize } from \"./fmt\";\n" +
+		"\n" +
+		"export function formatTask(item: TaskItem, state: TaskState): string {\n" +
+		"  const p: TaskPriority = item.priority;\n" +
+		"  return capitalize(p) + \":\" + state;\n" +
+		"}\n",
+	)
+
+	_write_project_file(t, root, "src/lib/store.ts",
+		"import { TaskItem, TaskState } from \"./index\";\n" +
+		"import { formatTask } from \"./tasks\";\n" +
+		"\n" +
+		"export class TaskStore {\n" +
+		"  render(item: TaskItem): string {\n" +
+		"    return this.formatEntry(item);\n" +
+		"  }\n" +
+		"  formatEntry(item: TaskItem): string {\n" +
+		"    return formatTask(item, TaskState.Open);\n" +
+		"  }\n" +
+		"}\n",
+	)
+
+	// Build a large class (> 85 lines) to verify automatic member outline degradation.
+	big_sb: strings.Builder
+	strings.builder_init(&big_sb, context.allocator)
+	defer strings.builder_destroy(&big_sb)
+	strings.write_string(&big_sb, "export class BigClient {\n")
+	strings.write_string(&big_sb, "  connect(): void {\n    return;\n  }\n")
+	for i in 0 ..< 85 {
+		_ = fmt.sbprintf(&big_sb, "  // padding line %d\n", i)
+	}
+	strings.write_string(&big_sb, "  disconnect(): void {\n    return;\n  }\n}\n")
+	_write_project_file(t, root, "src/lib/big_client.ts", strings.to_string(big_sb))
+
+	_write_project_file(t, root, "src/lib/use_big.ts",
+		"import { BigClient } from \"./big_client\";\n" +
+		"export function runClient(c: BigClient): void {\n" +
+		"  c.connect();\n" +
+		"}\n",
+	)
+
+	opts := Map_Options{project_root = root}
+
+	// 1. `--with-types` + `--with-callers` on `formatTask` (compact + strict JSONL).
+	{
+		b_c: strings.Builder
+		strings.builder_init(&b_c, context.allocator)
+		defer strings.builder_destroy(&b_c)
+		testing.expect_value(t, run_show(strings.to_writer(&b_c), opts, Show_Options{
+			target       = "src/lib/tasks.ts#formatTask",
+			with_types   = true,
+			with_callers = true,
+			format       = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b_c)
+		testing.expect(t, strings.contains(out, "=== src/lib/tasks.ts:4-7 [exported fn] formatTask ==="))
+		testing.expect(t, strings.contains(out, "--- types (3) ---"), "expected all 3 barrel-resolved types")
+		testing.expect(t, strings.contains(out, "=== src/lib/types.ts:1-1 [exported type] TaskPriority ==="))
+		testing.expect(t, strings.contains(out, "=== src/lib/types.ts:3-6 [exported iface] TaskItem ==="))
+		testing.expect(t, strings.contains(out, "=== src/lib/types.ts:8-11 [exported enum] TaskState ==="))
+		testing.expect(t, strings.contains(out, "--- callees (1) ---"))
+		testing.expect(t, strings.contains(out, "src/lib/fmt.ts:1 [fn] capitalize ::"))
+		testing.expect(t, strings.contains(out, "--- callers (1) ---"))
+		testing.expect(t, strings.contains(out, "src/lib/store.ts:9 TaskStore.formatEntry (method)"))
+
+		b_j: strings.Builder
+		strings.builder_init(&b_j, context.allocator)
+		defer strings.builder_destroy(&b_j)
+		testing.expect_value(t, run_show(strings.to_writer(&b_j), opts, Show_Options{
+			target       = "src/lib/tasks.ts#formatTask",
+			with_types   = true,
+			with_callers = true,
+			format       = .Json,
+		}, context.allocator), Map_Error.None)
+		jout := strings.to_string(b_j)
+		_assert_valid_jsonl(t, jout)
+		testing.expect(t, strings.contains(jout, `"type":"target"`))
+		testing.expect(t, strings.contains(jout, `"type":"context_type","path":"src/lib/types.ts","qualname":"TaskPriority"`))
+		testing.expect(t, strings.contains(jout, `"type":"context_type","path":"src/lib/types.ts","qualname":"TaskItem"`))
+		testing.expect(t, strings.contains(jout, `"type":"context_type","path":"src/lib/types.ts","qualname":"TaskState"`))
+		testing.expect(t, strings.contains(jout, `"type":"context_callee","path":"src/lib/fmt.ts","qualname":"capitalize"`))
+		testing.expect(t, strings.contains(jout, `"type":"context_caller","path":"src/lib/store.ts","qualname":"TaskStore.formatEntry"`))
+		testing.expect(t, strings.contains(jout, `"type":"caveats"`))
+	}
+
+	// 2. Direct exact caller via `this.<member>` (`TaskStore.render` -> `this.formatEntry`).
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_show(strings.to_writer(&b), opts, Show_Options{
+			target       = "src/lib/store.ts#TaskStore.formatEntry",
+			with_callers = true,
+			format       = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "--- callers (1) ---"))
+		testing.expect(t, strings.contains(out, "src/lib/store.ts:6 TaskStore.render (method)"))
+	}
+
+	// 3. Large referenced class degrades cleanly to member outline instead of dumping 90+ lines.
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_show(strings.to_writer(&b), opts, Show_Options{
+			target     = "src/lib/use_big.ts#runClient",
+			with_types = true,
+			format     = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "=== src/lib/big_client.ts:"))
+		testing.expect(t, strings.contains(out, "member outline"))
+		testing.expect(t, strings.contains(out, "connect"))
+		testing.expect(t, strings.contains(out, "disconnect"))
+		testing.expect(t, !strings.contains(out, "padding line 42"), "huge class body should be summarized as outline")
+	}
+}
+
+// =============================================================================
+// Test 30: `run_show` `--budget` Priority, Target Line Truncation, Ambiguous Target, `--no-sync` & 0555
+// =============================================================================
+
+@(test)
+test_show_budget_ambiguous_and_readonly_0555 :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-show-budget-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/types.ts",
+		"export interface AlphaCfg {\n" +
+		"  endpoint: string;\n" +
+		"  timeoutMs: number;\n" +
+		"  retries: number;\n" +
+		"}\n" +
+		"export interface BetaCfg {\n" +
+		"  region: string;\n" +
+		"  bucket: string;\n" +
+		"  prefix: string;\n" +
+		"}\n",
+	)
+	_write_project_file(t, root, "src/helper.ts",
+		"export function logMetric(name: string, value: number): void {\n" +
+		"  void name;\n" +
+		"  void value;\n" +
+		"}\n",
+	)
+	_write_project_file(t, root, "src/main.ts",
+		"import { AlphaCfg, BetaCfg } from \"./types\";\n" +
+		"import { logMetric } from \"./helper\";\n" +
+		"\n" +
+		"export function syncAll(a: AlphaCfg, b: BetaCfg): string {\n" +
+		"  logMetric(\"sync\", a.retries);\n" +
+		"  const url = a.endpoint + \"/\" + b.bucket;\n" +
+		"  const tag = b.region + \":\" + b.prefix;\n" +
+		"  return url + \"#\" + tag;\n" +
+		"}\n",
+	)
+	_write_project_file(t, root, "src/caller.ts",
+		"import { syncAll } from \"./main\";\n" +
+		"export function boot(): string {\n" +
+		"  return syncAll({ endpoint: \"a\", timeoutMs: 1, retries: 2 }, { region: \"eu\", bucket: \"b\", prefix: \"p\" });\n" +
+		"}\n",
+	)
+	_write_project_file(t, root, "src/dup1.ts", "export function handle(): number { return 1; }\n")
+	_write_project_file(t, root, "src/dup2.ts", "export function handle(): number { return 2; }\n")
+
+	// 1. `--no-sync` on missing index -> `.Index_Missing`.
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_show(strings.to_writer(&b), Map_Options{
+			project_root = root,
+			no_sync      = true,
+		}, Show_Options{target = "syncAll", format = .Compact}, context.allocator), Map_Error.Index_Missing)
+	}
+
+	opts := Map_Options{project_root = root}
+
+	// 2. Medium budget: keeps full target + first type (`AlphaCfg`), omits later context items deterministically.
+	//    `syncAll` code is ~218 bytes (~55 tokens); `AlphaCfg` is ~92 bytes (~23 tokens) -> total ~78 tokens.
+	//    Budget = 85 fits target + AlphaCfg, omits BetaCfg + callee + caller!
+	{
+		b_c: strings.Builder
+		strings.builder_init(&b_c, context.allocator)
+		defer strings.builder_destroy(&b_c)
+		testing.expect_value(t, run_show(strings.to_writer(&b_c), opts, Show_Options{
+			target       = "src/main.ts#syncAll",
+			with_types   = true,
+			with_callers = true,
+			budget       = 85,
+			format       = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b_c)
+		testing.expect(t, strings.contains(out, "=== src/main.ts:4-9 [exported fn] syncAll ==="))
+		testing.expect(t, strings.contains(out, "9 | }"), "target must remain complete under budget=85")
+		testing.expect(t, strings.contains(out, "AlphaCfg"), "priority 2 first type must fit under budget=85")
+		testing.expect(t, !strings.contains(out, "=== src/types.ts:6-10"), "second type must be omitted under budget=85")
+		testing.expect(t, strings.contains(out, "truncated: budget=85 tokens (omitted "))
+
+		b_j: strings.Builder
+		strings.builder_init(&b_j, context.allocator)
+		defer strings.builder_destroy(&b_j)
+		testing.expect_value(t, run_show(strings.to_writer(&b_j), opts, Show_Options{
+			target       = "src/main.ts#syncAll",
+			with_types   = true,
+			with_callers = true,
+			budget       = 85,
+			format       = .Json,
+		}, context.allocator), Map_Error.None)
+		jout := strings.to_string(b_j)
+		_assert_valid_jsonl(t, jout)
+		testing.expect(t, strings.contains(jout, `"type":"target"`))
+		testing.expect(t, strings.contains(jout, `"type":"context_type","path":"src/types.ts","qualname":"AlphaCfg"`))
+		testing.expect(t, strings.contains(jout, `"type":"truncated","budget":85,"est_tokens":`))
+	}
+
+	// 3. Tiny budget (budget=25 -> 100 bytes): truncates target cleanly on line boundary and omits all context items.
+	{
+		b_c: strings.Builder
+		strings.builder_init(&b_c, context.allocator)
+		defer strings.builder_destroy(&b_c)
+		testing.expect_value(t, run_show(strings.to_writer(&b_c), opts, Show_Options{
+			target       = "src/main.ts#syncAll",
+			with_types   = true,
+			with_callers = true,
+			budget       = 25,
+			format       = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b_c)
+		testing.expect(t, strings.contains(out, "4 | export function syncAll(a: AlphaCfg, b: BetaCfg): string {"))
+		testing.expect(t, strings.contains(out, "5 |   logMetric(\"sync\", a.retries);"))
+		testing.expect(t, !strings.contains(out, "9 | }"), "target must be truncated before final line")
+		testing.expect(t, !strings.contains(out, "--- types"), "no context types emitted when target is truncated")
+		testing.expect(t, strings.contains(out, "truncated: budget=25 tokens (target truncated at line 5; omitted 4 context items:"))
+
+		b_j: strings.Builder
+		strings.builder_init(&b_j, context.allocator)
+		defer strings.builder_destroy(&b_j)
+		testing.expect_value(t, run_show(strings.to_writer(&b_j), opts, Show_Options{
+			target       = "src/main.ts#syncAll",
+			with_types   = true,
+			with_callers = true,
+			budget       = 25,
+			format       = .Json,
+		}, context.allocator), Map_Error.None)
+		jout := strings.to_string(b_j)
+		_assert_valid_jsonl(t, jout)
+		testing.expect(t, strings.contains(jout, `"type":"truncated","budget":25,`))
+		testing.expect(t, strings.contains(jout, `"omitted":4}`))
+	}
+
+	// 4. Ambiguous bare target -> `.Ambiguous_Target` + escaped JSONL disambiguation.
+	{
+		b_c: strings.Builder
+		strings.builder_init(&b_c, context.allocator)
+		defer strings.builder_destroy(&b_c)
+		testing.expect_value(t, run_show(strings.to_writer(&b_c), opts, Show_Options{
+			target = "handle",
+			format = .Compact,
+		}, context.allocator), Map_Error.Ambiguous_Target)
+		testing.expect(t, strings.contains(strings.to_string(b_c), "src/dup1.ts#handle"))
+		testing.expect(t, strings.contains(strings.to_string(b_c), "src/dup2.ts#handle"))
+
+		b_j: strings.Builder
+		strings.builder_init(&b_j, context.allocator)
+		defer strings.builder_destroy(&b_j)
+		testing.expect_value(t, run_show(strings.to_writer(&b_j), opts, Show_Options{
+			target = "handle",
+			format = .Json,
+		}, context.allocator), Map_Error.Ambiguous_Target)
+		jout := strings.to_string(b_j)
+		_assert_valid_jsonl(t, jout)
+		testing.expect(t, strings.contains(jout, `"type":"disambiguate","target":"src/dup1.ts#handle"`))
+		testing.expect(t, strings.contains(jout, `"type":"disambiguate","target":"src/dup2.ts#handle"`))
+	}
+
+	// 5. Read-only `chmod 0555` cache directory compatibility (both auto-sync & `--no-sync`).
+	{
+		cache_dir, _ := _join_path_alloc(root, ".mimir/cache", context.allocator)
+		defer delete(cache_dir, context.allocator)
+		_ = os.change_mode(cache_dir, os.perm(0o555))
+		defer _ = os.change_mode(cache_dir, os.perm(0o755))
+
+		b_ro: strings.Builder
+		strings.builder_init(&b_ro, context.allocator)
+		defer strings.builder_destroy(&b_ro)
+		testing.expect_value(t, run_show(strings.to_writer(&b_ro), opts, Show_Options{
+			target     = "src/main.ts#syncAll",
+			with_types = true,
+			format     = .Compact,
+		}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b_ro), "=== src/main.ts:4-9 [exported fn] syncAll ==="))
+
+		b_ns: strings.Builder
+		strings.builder_init(&b_ns, context.allocator)
+		defer strings.builder_destroy(&b_ns)
+		testing.expect_value(t, run_show(strings.to_writer(&b_ns), Map_Options{
+			project_root = root,
+			no_sync      = true,
+		}, Show_Options{
+			target       = "src/main.ts#syncAll",
+			with_callers = true,
+			format       = .Json,
+		}, context.allocator), Map_Error.None)
+		_assert_valid_jsonl(t, strings.to_string(b_ns))
+	}
+}
+
 // Keep `io` referenced cleanly.
 @(private = "file")
 _unused_io_check :: proc(w: io.Writer) {

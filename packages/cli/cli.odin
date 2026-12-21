@@ -107,7 +107,7 @@ REGISTERED_COMMANDS := [11]Command_Meta{
 		id      = .Map,
 		name    = "map",
 		summary = "Query auto-synced codebase symbol, call, and dependency map",
-		usage   = "mimir map [path|outline|find|refs|callers|impact|sql|status|rebuild] [args] [flags]",
+		usage   = "mimir map [path|outline|find|refs|callers|impact|show|sql|status|rebuild] [args] [flags]",
 		details = "subcommands:\n" +
 			"  [path]              Overview: counts, dirs, entries, hubs, top exports (--depth, --limit, --lang)\n" +
 			"  outline <file|dir>  File/dir symbol outline (--exported, --locals, --kind, --depth, --limit)\n" +
@@ -115,6 +115,7 @@ REGISTERED_COMMANDS := [11]Command_Meta{
 			"  refs <target>       Exact + heuristic refs (--kind, --exact-only, --all, --in, --limit)\n" +
 			"  callers <target>    Cycle-safe call graph (--direction in|out, --depth, --include-heuristic, --limit)\n" +
 			"  impact <file|sym>   Reverse dependency blast radius (--depth, --runtime-only, --limit)\n" +
+			"  show <target>       Exact symbol source + optional context (--with-types, --with-callers, --budget)\n" +
 			"  sql \"<SELECT ...>\"  Sandboxed read-only SQL/FTS5 query (--format compact|tsv|json, --limit, --timeout-ms)\n" +
 			"  status              Non-mutating index health & staleness check\n" +
 			"  rebuild             Force atomic full cold rebuild of index\n" +

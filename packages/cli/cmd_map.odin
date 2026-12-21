@@ -22,6 +22,7 @@ _Map_Subcmd :: enum u8 {
 	Refs,
 	Callers,
 	Impact,
+	Show,
 	Sql,
 	Status,
 	Rebuild,
@@ -41,6 +42,9 @@ _MAP_DEPTH_MAX_IMPACT :: 32
 
 @(private = "file")
 _MAP_SQL_TIMEOUT_MAX_MS :: 60_000
+
+@(private = "file")
+_MAP_SHOW_BUDGET_MAX :: 1_000_000
 
 @(private = "file")
 _MAX_SYMLINK_HOPS :: 40
@@ -121,6 +125,17 @@ _MAP_SUBCMD_HELP := [_Map_Subcmd]string{
 		"  --json           Output strict RFC 8259 JSONL\n" +
 		"  --no-sync        Query existing index without syncing; exit 1 if missing\n" +
 		"  -h, --help       Show help\n",
+	.Show = "usage: mimir map show <target> [--with-types] [--with-callers] [--budget <tokens>] [--config <path>] [--threads <N>] [--json] [--no-sync]\n" +
+		"Show exact source block for <target> (`file:line[:col]`, `file#qualname`, or bare `symbol`) with optional context.\n" +
+		"flags:\n" +
+		"  --with-types       Include referenced type/interface/enum/class definitions and direct callee signatures\n" +
+		"  --with-callers     Include compact list of direct exact callers\n" +
+		"  --budget <tokens>  Approximate token budget (1..1000000; omit for unlimited)\n" +
+		"  --config <path>    Explicit path to mimir.toml\n" +
+		"  --threads <N>      Worker threads (0..256; 0 = auto)\n" +
+		"  --json             Output strict RFC 8259 JSONL\n" +
+		"  --no-sync          Query existing index without syncing; exit 1 if missing\n" +
+		"  -h, --help         Show help\n",
 	.Sql = "usage: mimir map sql \"<SELECT ...>\" [--format compact|tsv|json] [--limit <N>] [--timeout-ms <N>] [--config <path>] [--threads <N>] [--json] [--no-sync]\n" +
 		"Run a single sandboxed read-only SQL/FTS5 query against the map index.\n" +
 		"flags:\n" +
@@ -179,6 +194,10 @@ _Map_Args :: struct {
 	direction:            mimir_map.Callers_Direction,
 	include_heuristic:    bool,
 	runtime_only:         bool,
+	with_types:           bool,
+	with_callers:         bool,
+	budget:               int,
+	has_budget:           bool,
 	sql_format:           mimir_map.Output_Format,
 	has_sql_format:       bool,
 	timeout_ms:           i32,
@@ -228,6 +247,9 @@ _cmd_map :: proc(
 			sub_args = args[1:]
 		case "impact":
 			subcmd = .Impact
+			sub_args = args[1:]
+		case "show":
+			subcmd = .Show
 			sub_args = args[1:]
 		case "sql":
 			subcmd = .Sql
@@ -337,7 +359,7 @@ _cmd_map :: proc(
 			norm_pos = rel
 			norm_pos_owned = len(rel) > 0
 		}
-	case .Refs, .Callers:
+	case .Refs, .Callers, .Show:
 		if parsed.has_positional {
 			nt, owned, t_status, ok := _normalize_target_within_root(parsed.positional, start_dir, cfg.project_root, false, allocator)
 			if !ok {
@@ -445,6 +467,14 @@ _cmd_map :: proc(
 			limit        = parsed.limit,
 			format       = out_fmt,
 		}, allocator)
+	case .Show:
+		map_err = mimir_map.run_show(buf_w, map_opts, mimir_map.Show_Options{
+			target       = norm_pos,
+			with_types   = parsed.with_types,
+			with_callers = parsed.with_callers,
+			budget       = parsed.budget,
+			format       = out_fmt,
+		}, allocator)
 	case .Sql:
 		sql_fmt := mimir_map.Output_Format.Compact
 		if parsed.has_sql_format {
@@ -549,7 +579,7 @@ _parse_map_args :: proc(
 			}
 
 			// Subcommand-specific flags.
-			if subcmd != .Status && subcmd != .Rebuild {
+			if subcmd != .Status && subcmd != .Rebuild && subcmd != .Show {
 				if val, matched, ok := _parse_flag_value(args, &i, "--limit"); matched {
 					if !ok {
 						_write_err_line(io_ctx.stderr, "error: '--limit' requires an integer in 1..10000")
@@ -760,6 +790,29 @@ _parse_map_args :: proc(
 					out.has_depth = true
 					continue
 				}
+			case .Show:
+				if arg == "--with-types" {
+					out.with_types = true
+					continue
+				}
+				if arg == "--with-callers" {
+					out.with_callers = true
+					continue
+				}
+				if val, matched, ok := _parse_flag_value(args, &i, "--budget"); matched {
+					if !ok {
+						_write_err_line(io_ctx.stderr, "error: '--budget' requires an integer in 1..1000000")
+						return {}, false, .Usage_Or_Config
+					}
+					n, p_ok := _parse_pos_int_suffix(val)
+					if !p_ok || n < 1 || n > _MAP_SHOW_BUDGET_MAX {
+						_write_err_line(io_ctx.stderr, "error: invalid '--budget' value '", val, "' (expected integer 1..1000000)")
+						return {}, false, .Usage_Or_Config
+					}
+					out.budget = int(n)
+					out.has_budget = true
+					continue
+				}
 			case .Sql:
 				if val, matched, ok := _parse_flag_value(args, &i, "--format"); matched {
 					if !ok {
@@ -852,6 +905,11 @@ _parse_map_args :: proc(
 			_write_err_line(io_ctx.stderr, "error: 'map impact' requires <file|symbol>; run 'mimir map impact --help'")
 			return {}, false, .Usage_Or_Config
 		}
+	case .Show:
+		if !out.has_positional || len(out.positional) == 0 {
+			_write_err_line(io_ctx.stderr, "error: 'map show' requires <target>; run 'mimir map show --help'")
+			return {}, false, .Usage_Or_Config
+		}
 	case .Sql:
 		if !out.has_positional || len(out.positional) == 0 {
 			_write_err_line(io_ctx.stderr, "error: 'map sql' requires \"<SELECT ...>\"; run 'mimir map sql --help'")
@@ -878,6 +936,8 @@ _map_subcmd_label :: proc "contextless" (s: _Map_Subcmd) -> string {
 		return "map callers"
 	case .Impact:
 		return "map impact"
+	case .Show:
+		return "map show"
 	case .Sql:
 		return "map sql"
 	case .Status:
@@ -994,6 +1054,9 @@ _report_map_error :: proc(
 		return .IO_Error
 	case .DB_Error:
 		_write_err_line(io_ctx.stderr, "error: map index database error")
+		return .IO_Error
+	case .IO_Error:
+		_write_err_line(io_ctx.stderr, "error: failed to read source file")
 		return .IO_Error
 	case .Write_Error:
 		_write_err_line(io_ctx.stderr, "error: failed to write output")

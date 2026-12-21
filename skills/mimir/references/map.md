@@ -12,6 +12,7 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 | Find all usages across aliased imports, barrels, Svelte/Astro tags, CSS vars | `mimir map refs src/auth.ts#verifyToken` | Text `grep` (misses aliases, hits strings/comments) |
 | Trace multi-hop callers or callees (including nested local helpers) | `mimir map callers verifyToken --direction in --depth 3` | Manual recursive `grep` |
 | Compute refactor blast radius, affected entry points, and affected tests | `mimir map impact src/core.ts` | Guessing which tests/entries break |
+| Read a symbol's exact implementation with referenced types, callee signatures, and callers | `mimir map show src/auth.ts#verifyToken --with-types --budget 600` | Reading multiple entire files just to inspect one function |
 | Run ad-hoc architectural, graph, or FTS5 analytics | `mimir map sql "SELECT ..."` | Writing throwaway scripts |
 
 ## 2. Auto-Sync-On-Read & Cache Contract
@@ -52,6 +53,7 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 | `mimir map refs <target>` | `--kind <ref_kind>`, `--exact-only`, `--all`, `--in <path>`, `--limit <N>` (`1..10000`, def `100`) | Incoming references to `<target>`, clearly separated into `exact:` and `heuristic:`. `--kind` and `--in` filter in SQL before `LIMIT`. `--exact-only` hides heuristic matches; `--all` includes both (cannot combine `--exact-only` + `--all`). |
 | `mimir map callers <target>` | `--direction in\|out` (def `in`), `--depth <N>` (`1..10`, def `2`), `--include-heuristic`, `--limit <N>` (`1..10000`, def `100`) | Cycle-safe BFS call/reference graph (`in` = callers of `<target>`, `out` = callees of `<target>`). Exact-only by default. |
 | `mimir map impact <file\|symbol>` | `--depth <N>` (`1..32`, def `10`), `--runtime-only`, `--limit <N>` (`1..10000`, def `200`) | Reverse dependency BFS listing direct dependents, transitive dependents, affected entry points, and affected tests. `--runtime-only` excludes `import type` (`is_type_only = 1`) edges. |
+| `mimir map show <target>` | `--with-types`, `--with-callers`, `--budget <tokens>` (`1..1000000`) | Extract exact line-numbered source block for `<target>`. `--with-types` appends exact definitions of referenced types/interfaces/enums/classes (degrading large classes to member outlines) and direct callee signatures; `--with-callers` appends direct exact callers. `--budget` enforces deterministic priority (1: target, 2: types, 3: callees, 4: callers; `est_tokens = (bytes + 3) / 4`) with explicit `truncated` marker when items are omitted or target is truncated at a line boundary. |
 | `mimir map sql "<SELECT ...>"` | `--format compact\|tsv\|json` (def `compact`), `--limit <N>` (`1..10000`, def `200`), `--timeout-ms <N>` (`1..60000`, def `3000`) | Execute a single read-only SQL/FTS5 query in a hardened SQLite sandbox (`--json` is equivalent to `--format json`). |
 | `mimir map status` | shared flags | Non-mutating health/staleness report: text shows `state` (`missing`/`clean`/`stale`), generation, counts, `delta=+added/~mod/-del`, DB size, caveats; `--json` emits `exists`, `schema_ok`, `stale`, `config_changed`, `manifests_changed`, `generation`, `files`, `symbols`, `edges`, `refs`, `added`, `modified`, `deleted`, `db_size_bytes` (plus `caveats`). |
 | `mimir map rebuild` | shared flags (except `--no-sync`) | Atomic full cold rebuild of `<cache_dir>/index.v1.sqlite` (replaces DB atomically under exclusive lock). |
@@ -66,7 +68,7 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 
 ## 4. Target Syntax, Precision & Caveats
 
-### Target Forms (`refs`, `callers`, `impact`)
+### Target Forms (`refs`, `callers`, `impact`, `show`)
 1. **`file:line` or `file:line:col`** (e.g. `src/math.ts:12` or `src/math.ts:12:17`): Resolves to the narrowest enclosing non-module symbol at that 1-based location (follows barrel re-exports to canonical symbol).
 2. **`file#qualname`** (e.g. `src/auth.ts#AuthService.verify`): Resolves by exact project-relative (or `cwd`-relative) file path and `qualname`/`name`.
 3. **Bare `symbol`** (e.g. `parseUserConfig` or `AuthService.verify`): Resolves uniquely if unambiguous. If multiple definitions share the name, exits `1` and writes a deterministic copy-pasteable disambiguation list to `stderr`:
@@ -87,8 +89,12 @@ When `outline`, `find`, `refs`, `callers`, `impact`, or `sql` caps results at `-
 - Compact: `truncated: limit=<N> (...)`
 - JSONL (`--json`): `{"type":"truncated","limit":<N>}`
 
+When `show` omits context items or truncates the target on a line boundary due to `--budget <N>`:
+- Compact: `truncated: budget=<N> tokens (...)`
+- JSONL (`--json`): `{"type":"truncated","budget":<N>,"est_tokens":<M>,"omitted":<K>}`
+
 ### Caveats
-Every `overview`, `refs`, `callers`, `impact`, `status`, and `rebuild` output reports precision caveats when non-zero (always emitted as `{"type":"caveats",...}` in `--json` mode):
+Every `overview`, `refs`, `callers`, `impact`, `show`, `status`, and `rebuild` output reports precision caveats when non-zero (always emitted as `{"type":"caveats",...}` in `--json` mode):
 - `parse_errors`: Total syntax errors encountered across indexed files (partial AST symbols/edges are still extracted).
 - `unresolved_edges`: Workspace-relative/alias edges that could not resolve to a workspace file (`node:*` builtins and npm packages are classified as `node_builtin`/`external_pkg`, NOT unresolved).
 - `dynamic_imports`: Files containing computed `import(expr)` or dynamic `require(expr)`.
