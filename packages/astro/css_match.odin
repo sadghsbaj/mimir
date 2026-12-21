@@ -753,10 +753,34 @@ _Class_Vec :: struct {
 }
 
 @(private = "file")
+_Class_Mark :: struct {
+	static_len: int,
+	cond_len:   int,
+}
+
+@(private = "file")
 _Class_Collector :: struct {
 	idx:        ^_Template_Index,
 	static_cls: _Class_Vec,
 	cond_cls:   _Class_Vec,
+}
+
+@(private = "file", require_results)
+_class_collector_mark :: #force_inline proc "contextless" (c: ^_Class_Collector) -> _Class_Mark {
+	return _Class_Mark{
+		static_len = c.static_cls.n,
+		cond_len   = c.cond_cls.n,
+	}
+}
+
+@(private = "file")
+_class_collector_rollback :: #force_inline proc "contextless" (c: ^_Class_Collector, m: _Class_Mark) {
+	if m.static_len < c.static_cls.n {
+		c.static_cls.n = m.static_len
+	}
+	if m.cond_len < c.cond_cls.n {
+		c.cond_cls.n = m.cond_len
+	}
 }
 
 @(private = "file")
@@ -779,9 +803,21 @@ _class_vec_push :: proc(idx: ^_Template_Index, v: ^_Class_Vec, s: string) {
 		v.dyn = d
 		v.use_dyn = true
 	}
+	if v.n < len(v.dyn) {
+		v.dyn[v.n] = s
+		v.n += 1
+		return
+	}
 	if _, err := append(&v.dyn, s); err != nil {
 		idx.oom_hit = true
+		return
 	}
+	v.n += 1
+}
+
+@(private = "file", require_results)
+_is_canonical_decimal_numeric :: #force_inline proc "contextless" (lit: ^js_ast.Numeric_Literal) -> bool {
+	return lit != nil && lit.base == .Decimal && lit.flags == {} && len(lit.raw) > 0 && len(lit.raw) <= 15
 }
 
 @(private = "file")
@@ -1033,6 +1069,59 @@ _analyze_class_expr :: proc(
 		if !allow_clsx {
 			return true
 		}
+		// Only allow unconditional (`static_classes`) promotion when the object literal has
+		// no spreads, no computed keys, no methods/accessors, and no duplicate canonical keys.
+		can_uncond := !conditional && len(e.properties) <= _CLASS_INLINE_CAP
+		seen_keys: [_CLASS_INLINE_CAP]string = ---
+		seen_n := 0
+		if can_uncond {
+			for prop_kind in e.properties {
+				pk, is_prop := prop_kind.(^js_ast.Object_Property)
+				if !is_prop || pk == nil || pk.kind != .Init || (.Computed in pk.flags) {
+					can_uncond = false
+					break
+				}
+				key := js_ast.object_property_key(pk)
+				canon := ""
+				#partial switch k in key {
+				case ^js_ast.Ident_Name:
+					if k == nil {
+						can_uncond = false
+						break
+					}
+					canon = k.name
+				case ^js_ast.String_Literal:
+					if k == nil {
+						can_uncond = false
+						break
+					}
+					canon = string(k.value)
+				case ^js_ast.Numeric_Literal:
+					if !_is_canonical_decimal_numeric(k) {
+						can_uncond = false
+						break
+					}
+					canon = k.raw
+				case:
+					can_uncond = false
+				}
+				if !can_uncond {
+					break
+				}
+				for j in 0 ..< seen_n {
+					if seen_keys[j] == canon {
+						can_uncond = false
+						break
+					}
+				}
+				if !can_uncond {
+					break
+				}
+				seen_keys[seen_n] = canon
+				seen_n += 1
+			}
+		}
+
 		for prop_kind in e.properties {
 			if c.idx.oom_hit {
 				return true
@@ -1047,7 +1136,7 @@ _analyze_class_expr :: proc(
 					return true
 				}
 				if _, is_obj := sp_cur.(^js_ast.Object_Expr); is_obj {
-					if _analyze_class_expr(c, sp_cur, true, conditional, sp_d) {
+					if _analyze_class_expr(c, sp_cur, true, true, sp_d) {
 						return true
 					}
 					continue
@@ -1061,12 +1150,23 @@ _analyze_class_expr :: proc(
 				if pk == nil || pk.kind != .Init {
 					return true
 				}
-				truth := _classify_static_truthiness(pk.value, d + 1)
-				if truth == .Static_False {
-					continue
-				}
-				key_cond := conditional || truth != .Static_True
 				key := js_ast.object_property_key(pk)
+				// Annex B `__proto__` prototype mutation adds inherited enumerable keys -> opaque.
+				if !(.Computed in pk.flags) && !(.Shorthand in pk.flags) {
+					#partial switch k in key {
+					case ^js_ast.Ident_Name:
+						if k != nil && k.name == "__proto__" {
+							return true
+						}
+					case ^js_ast.String_Literal:
+						if k != nil && string(k.value) == "__proto__" {
+							return true
+						}
+					}
+				}
+				truth := _classify_static_truthiness(pk.value, d + 1)
+				val_uncond := can_uncond && truth == .Static_True
+				key_cond := !val_uncond
 				if .Computed in pk.flags {
 					key_expr, key_ok := js_ast.property_key_as_expr(key)
 					if !key_ok || _analyze_class_expr(c, key_expr, false, key_cond, d + 1) {
@@ -1085,7 +1185,7 @@ _analyze_class_expr :: proc(
 						}
 						_split_ws_classes(c, string(k.value), key_cond)
 					case ^js_ast.Numeric_Literal:
-						if k == nil {
+						if !_is_canonical_decimal_numeric(k) {
 							return true
 						}
 						_class_collector_push(c, k.raw, key_cond)
@@ -1144,6 +1244,14 @@ _analyze_class_expr :: proc(
 	case ^js_ast.Logical_Expr:
 		switch e.op {
 		case .And:
+			if !allow_clsx {
+				// In `To_String` mode, a falsy LHS stringifies rather than being ignored by clsx.
+				_class_collector_push(c, "false", true)
+				_class_collector_push(c, "0", true)
+				_class_collector_push(c, "NaN", true)
+				_class_collector_push(c, "null", true)
+				_class_collector_push(c, "undefined", true)
+			}
 			return _analyze_class_expr(c, e.right, allow_clsx, true, d + 1)
 		case .Or, .Coalesce:
 			if _analyze_class_expr(c, e.left, allow_clsx, true, d + 1) {
@@ -1153,22 +1261,43 @@ _analyze_class_expr :: proc(
 		}
 		return true
 
-	case ^js_ast.Null_Literal, ^js_ast.Boolean_Literal:
+	case ^js_ast.Null_Literal:
+		if !allow_clsx {
+			_class_collector_push(c, "null", conditional)
+		}
+		return false
+
+	case ^js_ast.Boolean_Literal:
+		if !allow_clsx {
+			_class_collector_push(c, "true" if e.value else "false", conditional)
+		}
 		return false
 
 	case ^js_ast.Numeric_Literal:
-		if e.value == 0 || e.value != e.value {
+		if !_is_canonical_decimal_numeric(e) {
+			return true
+		}
+		if allow_clsx && (e.value == 0 || e.value != e.value) {
 			return false
 		}
 		_class_collector_push(c, e.raw, conditional)
 		return false
 
 	case ^js_ast.Ident_Ref:
-		return e.name != "undefined"
+		if e.name != "undefined" {
+			return true
+		}
+		if !allow_clsx {
+			_class_collector_push(c, "undefined", conditional)
+		}
+		return false
 
 	case ^js_ast.Unary_Expr:
 		#partial switch e.op {
 		case .Void:
+			if !allow_clsx {
+				_class_collector_push(c, "undefined", conditional)
+			}
 			return false
 		case .Logical_Not:
 			return !allow_clsx
@@ -1256,7 +1385,7 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, at
 			push_attr(idx, Match_Attr{name_lower = name_lower, is_dynamic = true}, &attr_buf, &attr_n, &attr_dyn, &attr_use_dyn)
 
 		case ^Directive:
-			if it == nil {
+			if it == nil || it.is_duplicate {
 				continue
 			}
 			#partial switch it.prefix {
@@ -1265,7 +1394,9 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, at
 					_split_ws_classes(&cls_col, it.decoded_value, false)
 					mnode.has_expr_class = true
 				} else if it.value_kind == .Expression || it.value_kind == .Template_Literal {
+					mark := _class_collector_mark(&cls_col)
 					if _analyze_class_expr(&cls_col, it.expr, true, false, 0) {
+						_class_collector_rollback(&cls_col, mark)
 						mnode.has_dynamic_class = true
 					} else {
 						mnode.has_expr_class = true
@@ -1283,7 +1414,9 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, at
 			val := it.decoded_value if !is_dyn else ""
 			if it.name_lower == "class" {
 				if is_dyn {
+					mark := _class_collector_mark(&cls_col)
 					if _analyze_class_expr(&cls_col, it.expr, false, false, 0) {
+						_class_collector_rollback(&cls_col, mark)
 						mnode.has_dynamic_class = true
 					} else {
 						mnode.has_expr_class = true
@@ -1311,26 +1444,30 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, at
 		return
 	}
 
-	if cls_col.static_cls.use_dyn {
-		mnode.static_classes = cls_col.static_cls.dyn[:]
-	} else if cls_col.static_cls.n > 0 {
-		sl, err := arena.alloc_slice_clone_fast(idx.a, static_cls_buf[:cls_col.static_cls.n])
-		if err != nil {
-			idx.oom_hit = true
-			return
+	if cls_col.static_cls.n > 0 {
+		if cls_col.static_cls.use_dyn {
+			mnode.static_classes = cls_col.static_cls.dyn[:cls_col.static_cls.n]
+		} else {
+			sl, err := arena.alloc_slice_clone_fast(idx.a, static_cls_buf[:cls_col.static_cls.n])
+			if err != nil {
+				idx.oom_hit = true
+				return
+			}
+			mnode.static_classes = sl
 		}
-		mnode.static_classes = sl
 	}
 
-	if cls_col.cond_cls.use_dyn {
-		mnode.directive_classes = cls_col.cond_cls.dyn[:]
-	} else if cls_col.cond_cls.n > 0 {
-		sl, err := arena.alloc_slice_clone_fast(idx.a, cond_cls_buf[:cls_col.cond_cls.n])
-		if err != nil {
-			idx.oom_hit = true
-			return
+	if cls_col.cond_cls.n > 0 {
+		if cls_col.cond_cls.use_dyn {
+			mnode.directive_classes = cls_col.cond_cls.dyn[:cls_col.cond_cls.n]
+		} else {
+			sl, err := arena.alloc_slice_clone_fast(idx.a, cond_cls_buf[:cls_col.cond_cls.n])
+			if err != nil {
+				idx.oom_hit = true
+				return
+			}
+			mnode.directive_classes = sl
 		}
-		mnode.directive_classes = sl
 	}
 
 	if attr_use_dyn {

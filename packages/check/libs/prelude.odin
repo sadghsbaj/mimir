@@ -905,7 +905,7 @@ interface Element extends Node {
 	hasAttribute(qualifiedName: string): boolean;
 	toggleAttribute(qualifiedName: string, force?: boolean): boolean;
 	matches(selectors: string): boolean;
-	closest(selector: string): Element | null;
+	closest<E extends Element = Element>(selectors: string): E | null;
 	remove(): void;
 	querySelector(selectors: string): Element | null;
 	querySelectorAll(selectors: string): NodeList;
@@ -997,6 +997,10 @@ interface MediaQueryList extends EventTarget {
 	readonly matches: boolean;
 	readonly media: string;
 }
+declare var MediaQueryList: {
+	prototype: MediaQueryList;
+	new (): MediaQueryList;
+};
 
 interface Document extends Node {
 	readonly activeElement: Element | null;
@@ -1004,7 +1008,8 @@ interface Document extends Node {
 	cookie: string;
 	readonly documentElement: HTMLElement;
 	readonly head: HTMLElement;
-	readonly location: Location;
+	get location(): Location;
+	set location(href: string);
 	readonly readyState: "loading" | "interactive" | "complete";
 	readonly visibilityState: "hidden" | "visible";
 	title: string;
@@ -1021,13 +1026,15 @@ declare var Document: {
 
 declare function requestAnimationFrame(callback: (time: number) => void): number;
 declare function cancelAnimationFrame(handle: number): void;
+declare function matchMedia(query: string): MediaQueryList;
 
 interface Window extends EventTarget {
 	readonly document: Document;
 	readonly window: Window;
 	readonly self: Window;
 	readonly console: Console;
-	readonly location: Location;
+	get location(): Location;
+	set location(href: string);
 	readonly history: History;
 	readonly navigator: Navigator;
 	readonly localStorage: Storage;
@@ -1044,7 +1051,7 @@ interface Window extends EventTarget {
 	fetch: typeof fetch;
 	requestAnimationFrame: typeof requestAnimationFrame;
 	cancelAnimationFrame: typeof cancelAnimationFrame;
-	matchMedia(query: string): MediaQueryList;
+	matchMedia: typeof matchMedia;
 }
 declare var Window: {
 	prototype: Window;

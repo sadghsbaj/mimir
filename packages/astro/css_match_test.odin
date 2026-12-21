@@ -337,9 +337,13 @@ const flag = true;
 	defer arena.destroy(&ar)
 
 	testing.expect_value(t, res.oom_hit, false)
-	// `.off` (static `false`) and `.never-used` are both unused!
-	testing.expect_value(t, len(res.unused), 2)
-	testing.expect_value(t, _bag_count_code(&bag, DIAG_H_ASTRO_CSS_UNUSED_SELECTOR), 2)
+	// `.off` (static `false` -> emitted into `cond_cls` for feature-toggle safety) matches;
+	// only `.never-used` is unused!
+	testing.expect_value(t, len(res.unused), 1)
+	testing.expect_value(t, _bag_count_code(&bag, DIAG_H_ASTRO_CSS_UNUSED_SELECTOR), 1)
+	if len(res.unused) == 1 {
+		testing.expect_value(t, res.unused[0].canonical, ".never-used")
+	}
 }
 
 @(test)
@@ -503,4 +507,179 @@ test_css_match_class_list_depth_guard_spill_and_panic_alloc :: proc(t: ^testing.
 	testing.expect_value(t, spill_mres.oom_hit, false)
 	testing.expect_value(t, spill_mres.matched_count, u32(4))
 	testing.expect_value(t, len(spill_mres.unused), 1)
+}
+
+@(test)
+test_css_match_redteam_object_overrides_rollback_and_modes :: proc(t: ^testing.T) {
+	// 1. Object_Expr overrides & opaque rollback MUST never pollute `static_classes` and falsely flag `div:not(.a)`.
+	no_false_not_cases := [?]string{
+		`<div class:list={[{ a: true, a: false }]}></div>`,
+		`<div class:list={[{ a: true, a: cond }]}></div>`,
+		`<div class:list={[{ a: true, [dynKey]: false }]}></div>`,
+		`<div class:list={[{ a: true, ...dynObj }]}></div>`,
+		`<div class:list={[{ a: true, ...{ a: false } }]}></div>`,
+		`<div class:list={[{ a: true, ...{ b: true, ...dynObj } }]}></div>`,
+		`<div class:list={[{ a: true, __proto__: dynObj }]}></div>`,
+		`<div class:list={[{ a: false }]}></div>`,
+	}
+	for el_markup in no_false_not_cases {
+		src := strings.concatenate({
+			el_markup,
+			`<style>div:not(.a) { opacity: 0.5; }</style>`,
+		}, context.allocator)
+		defer delete(src, context.allocator)
+
+		ar: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &ar, &bag, src)
+		defer arena.destroy(&ar)
+
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expectf(t, len(res.unused) == 0, "redteam case %s must NOT flag div:not(.a) unused", el_markup)
+	}
+
+	// 2. `{ __proto__: dynObj }` must be opaque (zero FPs on inherited prototype keys).
+	{
+		src := `<div class:list={[{ a: true, __proto__: dynObj }]}></div><style>.inherited-key { color: red; }</style>`
+		ar: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &ar, &bag, src)
+		defer arena.destroy(&ar)
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expect_value(t, len(res.unused), 0)
+	}
+
+	// 3. Static `class:list="a b"` (string without `{}`), `:not([class])`, `:not([class~="card"])`.
+	{
+		src := `<div class:list="a b"></div>
+<style>
+	.a.b { display: block; }
+	div:not(.a) { display: none; }
+	div:not([class]) { margin: 0; }
+	div:not([class~="a"]) { padding: 0; }
+	.unused-str-list { color: red; }
+</style>`
+		ar: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &ar, &bag, src)
+		defer arena.destroy(&ar)
+		testing.expect_value(t, res.oom_hit, false)
+		// `div:not(.a)` and `.unused-str-list` are unused; `:not([class])` and `:not([class~="a"])` stay conservative (0 FPs).
+		testing.expect_value(t, res.matched_count, u32(3))
+		testing.expect_value(t, len(res.unused), 2)
+	}
+
+	// 4. `class:list={new Set("abc")}`, `class={[...]}`, `class={{...}}`, `class={new Set([...])}`,
+	//    and non-canonical numeric literals (`0x10`, `1_000`, `1.0`, `1e2`) MUST stay opaque (0 FPs).
+	extra_opaque_cases := [?]string{
+		`<div class:list={new Set("abc")}></div>`,
+		`<div class={["a", "b"]}></div>`,
+		`<div class={{ a: true }}></div>`,
+		`<div class={new Set(["a"])}></div>`,
+		`<div class:list={[0x10]}></div>`,
+		`<div class:list={[1_000]}></div>`,
+		`<div class:list={[1.0]}></div>`,
+		`<div class:list={[1e2]}></div>`,
+		`<div class:list={[{ 0x10: true }]}></div>`,
+	}
+	for el_markup in extra_opaque_cases {
+		src := strings.concatenate({
+			el_markup,
+			`<style>.arbitrary-opaque { color: teal; }</style>`,
+		}, context.allocator)
+		defer delete(src, context.allocator)
+
+		ar: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &ar, &bag, src)
+		defer arena.destroy(&ar)
+
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expectf(t, len(res.unused) == 0, "opaque case %s must not flag unused", el_markup)
+	}
+
+	// 5. `allow_clsx == false` (`To_String` mode): `0`/`false`/`null`/`undefined`/`.And` stringify instead of dropping.
+	{
+		src := `---
+const cond = false;
+---
+<div class={cond && "on"}></div>
+<span class={0}></span>
+<p class={null}></p>
+<b class={void 0}></b>
+<style>
+	div.false { color: red; }
+	div.on { color: green; }
+	span.\30 { color: blue; }
+	p.null { color: orange; }
+	b.undefined { color: gray; }
+	.never-stringified { display: none; }
+</style>`
+		ar: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &ar, &bag, src)
+		defer arena.destroy(&ar)
+
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expect_value(t, res.matched_count, u32(5))
+		testing.expect_value(t, len(res.unused), 1)
+		if len(res.unused) == 1 {
+			testing.expect_value(t, res.unused[0].canonical, ".never-stringified")
+		}
+	}
+
+	// 6. Tight `.Static_VM` OOM sweep during `_class_vec_push` spill under `runtime.panic_allocator()`:
+	//    must degrade cleanly with `oom_hit = true` and zero panics/leaks.
+	{
+		parse_ar: arena.Arena
+		testing.expect_value(t, arena.init(&parse_ar, arena.Arena_Options{mode = .Growing_VM, reserve_size = 4 * mem.Megabyte}), nil)
+		defer arena.destroy(&parse_ar)
+
+		b: strings.Builder
+		strings.builder_init_len_cap(&b, 0, 2048, arena.allocator(&parse_ar))
+		strings.write_string(&b, `<div class:list={[`)
+		for i in 0 ..< 48 {
+			if i > 0 {
+				strings.write_string(&b, ", ")
+			}
+			strings.write_string(&b, `"tok`)
+			strings.write_int(&b, i)
+			strings.write_byte(&b, '"')
+		}
+		strings.write_string(&b, `]}></div><style>.tok0 { color: red; } .unused { color: blue; }</style>`)
+		src := strings.to_string(b)
+
+		desc, _ := source.descriptor_from_path("oom.astro")
+		sf := source.Source_File{id = sp.Source_Id(0), path = "oom.astro", text = src, desc = desc}
+		pres := parse(&parse_ar, &sf, nil, ASTRO_OPTIONS_DEFAULT)
+		testing.expect(t, pres.doc != nil && !pres.oom_hit)
+		cres := css_semantic.analyze(&parse_ar, pres.doc.styles[0].stylesheet, &sf, nil)
+		testing.expect(t, cres.sem != nil && !cres.oom_hit)
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		defer context.allocator = prev_alloc
+
+		// Sweep exact remaining-byte budgets in a `.Static_VM` arena so OOM hits inside
+		// `_template_index_build` and `_class_vec_push` spill cleanly under `runtime.panic_allocator()`.
+		hit_oom := false
+		hit_ok := false
+		for rem in ([?]uint{64, 256, 512, 1024, 1536, 2048, 3072, 4096, 16384}) {
+			tight: arena.Arena
+			testing.expect_value(t, arena.init(&tight, arena.Arena_Options{mode = .Static_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+			avail := tight.curr_block.reserved - uint(tight.cur - uintptr(tight.curr_block.base))
+			if avail > rem {
+				_, _ = arena.alloc_bytes_raw(&tight, avail - rem, 1)
+			}
+			mres := match_scoped_css(&tight, pres.doc, pres.doc.styles[0], cres.sem, nil)
+			if mres.oom_hit {
+				hit_oom = true
+			} else {
+				hit_ok = true
+			}
+			arena.destroy(&tight)
+		}
+		testing.expect(t, hit_oom, "tight Static_VM sweep must trigger OOM gracefully without panic")
+		testing.expect(t, hit_ok, "sufficient Static_VM budget must succeed cleanly")
+	}
 }
