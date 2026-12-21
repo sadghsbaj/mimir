@@ -1,7 +1,9 @@
 #+vet explicit-allocators
 package mimir_config
 
+import "base:runtime"
 import "core:io"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -91,6 +93,8 @@ test_template_mimir_toml_valid :: proc(t: ^testing.T) {
 	testing.expect_value(t, cfg.fmt.semicolons, Fmt_Semicolon_Style.Always)
 	testing.expect_value(t, cfg.fmt.trailing_commas, Fmt_Trailing_Comma_Style.All)
 	testing.expect_value(t, cfg.fmt.html_whitespace, Fmt_Html_Whitespace.Css)
+	testing.expect_value(t, cfg.fmt.import_order, ".mimir/fmt/import-order.toml")
+	testing.expect_value(t, cfg.fmt.css_order, ".mimir/fmt/css-order.toml")
 
 	testing.expect_value(t, cfg.lint.type_aware, true)
 	testing.expect_value(t, cfg.lint.typos, true)
@@ -783,7 +787,7 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(all_text, "[[overrides]]"))
 	testing.expect(t, strings.contains(all_text, "fmt: table (optional) - override fields from [fmt]"))
 	testing.expect(t, strings.contains(all_text, "lint: table (optional) - override fields from [lint]"))
-	testing.expect(t, len(all_text) < 2800, "full schema must remain compact (< 700 tokens)")
+	testing.expect(t, len(all_text) < 3000, "full schema must remain compact (< 750 tokens)")
 
 	// Single section "workspace".
 	sb_ws: strings.Builder
@@ -827,6 +831,8 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(fmt_text, `semicolons: "always"|"as_needed" (required, override) - JS/TS statement semicolon policy`))
 	testing.expect(t, strings.contains(fmt_text, `trailing_commas: "all"|"none" (required, override) - multi-line trailing comma policy`))
 	testing.expect(t, strings.contains(fmt_text, `html_whitespace: "css"|"strict"|"ignore" (required, override) - HTML/Svelte/Astro whitespace sensitivity mode`))
+	testing.expect(t, strings.contains(fmt_text, `import_order: string (required, override) - relative .toml path or "" to disable`))
+	testing.expect(t, strings.contains(fmt_text, `css_order: string (required, override) - relative .toml path or "" to disable`))
 	testing.expect(t, !strings.contains(fmt_text, "[workspace]"))
 	testing.expect(t, !strings.contains(fmt_text, "[check]"))
 	testing.expect(t, !strings.contains(fmt_text, "[lint]"))
@@ -879,7 +885,7 @@ test_write_schema :: proc(t: ^testing.T) {
 test_fmt_opt_in_with_and_without_check :: proc(t: ^testing.T) {
 	alloc := context.allocator
 
-	// 1. [workspace] + [fmt] without [check] (min boundaries + alternate enum variants).
+	// 1. [workspace] + [fmt] without [check] (min boundaries + alternate enum variants + disabled order configs).
 	src_no_check := `[workspace]
 include = ["src/**"]
 ignore = [".git/**"]
@@ -894,6 +900,8 @@ quotes = "single"
 semicolons = "as_needed"
 trailing_commas = "none"
 html_whitespace = "strict"
+import_order = ""
+css_order = ""
 `
 	cfg1, st1 := parse_and_validate_bytes("mimir.toml", transmute([]u8)src_no_check, alloc)
 	defer config_destroy(&cfg1)
@@ -909,8 +917,10 @@ html_whitespace = "strict"
 	testing.expect_value(t, cfg1.fmt.semicolons, Fmt_Semicolon_Style.As_Needed)
 	testing.expect_value(t, cfg1.fmt.trailing_commas, Fmt_Trailing_Comma_Style.None)
 	testing.expect_value(t, cfg1.fmt.html_whitespace, Fmt_Html_Whitespace.Strict)
+	testing.expect_value(t, cfg1.fmt.import_order, "")
+	testing.expect_value(t, cfg1.fmt.css_order, "")
 
-	// 2. [workspace] + [check] + [fmt] (max boundaries + html_whitespace = "ignore").
+	// 2. [workspace] + [check] + [fmt] (max boundaries + html_whitespace = "ignore" + relative .toml order configs).
 	src_with_check := `[workspace]
 include = ["src/**"]
 ignore = []
@@ -933,6 +943,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "ignore"
+import_order = ".mimir/fmt/import-order.toml"
+css_order = ".mimir/fmt/css-order.toml"
 `
 	cfg2, st2 := parse_and_validate_bytes("mimir.toml", transmute([]u8)src_with_check, alloc)
 	defer config_destroy(&cfg2)
@@ -948,21 +960,23 @@ html_whitespace = "ignore"
 	testing.expect_value(t, cfg2.fmt.semicolons, Fmt_Semicolon_Style.Always)
 	testing.expect_value(t, cfg2.fmt.trailing_commas, Fmt_Trailing_Comma_Style.All)
 	testing.expect_value(t, cfg2.fmt.html_whitespace, Fmt_Html_Whitespace.Ignore)
+	testing.expect_value(t, cfg2.fmt.import_order, ".mimir/fmt/import-order.toml")
+	testing.expect_value(t, cfg2.fmt.css_order, ".mimir/fmt/css-order.toml")
 }
 
 @(test)
 test_fmt_missing_keys_and_type_mismatches :: proc(t: ^testing.T) {
 	alloc := context.allocator
 
-	// 1. Empty [fmt] must report all 7 required keys missing.
+	// 1. Empty [fmt] must report all 9 required keys missing.
 	empty_fmt := VALID_WORKSPACE_ONLY + "\n[fmt]\n"
 	cfg_missing, st_missing := parse_and_validate_bytes("mimir.toml", transmute([]u8)empty_fmt, alloc)
 	defer config_destroy(&cfg_missing)
 	testing.expect_value(t, st_missing, Load_Status.Invalid)
 	testing.expect(t, !cfg_missing.valid)
-	testing.expect_value(t, cfg_missing.diags.error_count, u32(7))
+	testing.expect_value(t, cfg_missing.diags.error_count, u32(9))
 
-	expected_keys := [7]string{
+	expected_keys := [9]string{
 		"line_width",
 		"indent_style",
 		"indent_width",
@@ -970,8 +984,10 @@ test_fmt_missing_keys_and_type_mismatches :: proc(t: ^testing.T) {
 		"semicolons",
 		"trailing_commas",
 		"html_whitespace",
+		"import_order",
+		"css_order",
 	}
-	seen_missing := [7]bool{}
+	seen_missing := [9]bool{}
 	for d in cfg_missing.diags.items {
 		testing.expect_value(t, d.code, DIAG_X_CFG_MISSING_KEY)
 		for key, idx in expected_keys {
@@ -994,7 +1010,7 @@ test_fmt_missing_keys_and_type_mismatches :: proc(t: ^testing.T) {
 		testing.expect_value(t, cfg_nt.diags.items[0].code, DIAG_X_CFG_TYPE_MISMATCH)
 	}
 
-	// 3. Wrong types on all 7 [fmt] keys -> 7 DIAG_X_CFG_TYPE_MISMATCH.
+	// 3. Wrong types on all 9 [fmt] keys -> 9 DIAG_X_CFG_TYPE_MISMATCH.
 	bad_types := VALID_WORKSPACE_ONLY + `
 [fmt]
 line_width = "100"
@@ -1004,11 +1020,13 @@ quotes = 1
 semicolons = false
 trailing_commas = []
 html_whitespace = 0
+import_order = 123
+css_order = false
 `
 	cfg_bt, st_bt := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_types, alloc)
 	defer config_destroy(&cfg_bt)
 	testing.expect_value(t, st_bt, Load_Status.Invalid)
-	testing.expect_value(t, cfg_bt.diags.error_count, u32(7))
+	testing.expect_value(t, cfg_bt.diags.error_count, u32(9))
 	for d in cfg_bt.diags.items {
 		testing.expect_value(t, d.code, DIAG_X_CFG_TYPE_MISMATCH)
 	}
@@ -1028,6 +1046,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ""
+css_order = ""
 `
 	cfg_low, st_low := parse_and_validate_bytes("mimir.toml", transmute([]u8)low_src, alloc)
 	defer config_destroy(&cfg_low)
@@ -1046,6 +1066,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ""
+css_order = ""
 `
 	cfg_hi, st_hi := parse_and_validate_bytes("mimir.toml", transmute([]u8)hi_src, alloc)
 	defer config_destroy(&cfg_hi)
@@ -1070,6 +1092,8 @@ quotes = "singel"
 semicolons = "alwayz"
 trailing_commas = "non"
 html_whitespace = "stric"
+import_order = ""
+css_order = ""
 `
 	cfg_typo, st_typo := parse_and_validate_bytes("mimir.toml", transmute([]u8)typo_src, alloc)
 	defer config_destroy(&cfg_typo)
@@ -1172,6 +1196,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ""
+css_order = ""
 `
 	cfg_far, st_far := parse_and_validate_bytes("mimir.toml", transmute([]u8)far_src, alloc)
 	defer config_destroy(&cfg_far)
@@ -1843,4 +1869,349 @@ preset = "recommended"
 	testing.expect(t, saw_typso_fix)
 	testing.expect(t, saw_preset_nofix)
 	testing.expect(t, saw_err_fix)
+}
+
+@(test)
+test_fmt_order_paths_and_overrides_validation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Diagnostic code constant check.
+	testing.expect_value(t, DIAG_X_FMT_CSS_ORDER_OUTDATED, diag.Diag_Code(9201))
+
+	// 1. Direct path validator edge cases.
+	valid_paths := [?]string{
+		"",
+		"order.toml",
+		".mimir/fmt/import-order.toml",
+		".mimir/fmt/css-order.toml",
+		"./local/foo..bar.toml",
+	}
+	for p in valid_paths {
+		ok, reason := _validate_toml_order_path(p)
+		testing.expectf(t, ok, "expected order path %q to be valid, got: %s", p, reason)
+	}
+
+	invalid_paths := [?]string{
+		"../escape.toml",
+		".mimir/../../escape.toml",
+		`a\..\escape.toml`,
+		"a/b/..",
+		"/abs/order.toml",
+		`\abs\order.toml`,
+		`C:\order.toml`,
+		"c:order.toml",
+		"foo.json",
+		"foo.TOML",
+		".toml",
+		"dir/.toml",
+		`dir\.toml`,
+		"a\x00b.toml",
+	}
+	for p in invalid_paths {
+		ok, _ := _validate_toml_order_path(p)
+		testing.expectf(t, !ok, "expected order path %q to be rejected", p)
+	}
+
+	// 2. Missing import_order & css_order fails fast (zero silent defaults).
+	missing_src := VALID_WORKSPACE_ONLY + `
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+`
+	cfg_miss, st_miss := parse_and_validate_bytes("mimir.toml", transmute([]u8)missing_src, alloc)
+	defer config_destroy(&cfg_miss)
+	testing.expect_value(t, st_miss, Load_Status.Invalid)
+	testing.expect_value(t, cfg_miss.diags.error_count, u32(2))
+	saw_miss_imp := false
+	saw_miss_css := false
+	for d in cfg_miss.diags.items {
+		testing.expect_value(t, d.code, DIAG_X_CFG_MISSING_KEY)
+		if d.expected == "import_order" {
+			saw_miss_imp = true
+		} else if d.expected == "css_order" {
+			saw_miss_css = true
+		}
+	}
+	testing.expect(t, saw_miss_imp)
+	testing.expect(t, saw_miss_css)
+
+	// 3. Valid relative .toml paths and "" (disabled) in [fmt] and [overrides.fmt].
+	valid_src := VALID_WORKSPACE_ONLY + `
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+import_order = ".mimir/fmt/import-order.toml"
+css_order = ".mimir/fmt/css-order.toml"
+
+[[overrides]]
+files = ["src/legacy/**"]
+[overrides.fmt]
+import_order = ""
+css_order = ""
+
+[[overrides]]
+files = ["src/custom/**"]
+[overrides.fmt]
+import_order = ".mimir/fmt/custom-imports.toml"
+css_order = ".mimir/fmt/custom-css.toml"
+`
+	cfg_ok, st_ok := parse_and_validate_bytes("mimir.toml", transmute([]u8)valid_src, alloc)
+	defer config_destroy(&cfg_ok)
+	testing.expect_value(t, st_ok, Load_Status.Ok)
+	testing.expect(t, cfg_ok.valid)
+	testing.expect_value(t, cfg_ok.fmt.import_order, ".mimir/fmt/import-order.toml")
+	testing.expect_value(t, cfg_ok.fmt.css_order, ".mimir/fmt/css-order.toml")
+	testing.expect_value(t, len(cfg_ok.overrides), 2)
+	if len(cfg_ok.overrides) == 2 {
+		r0 := cfg_ok.overrides[0]
+		testing.expect(t, r0.has_fmt)
+		testing.expect(t, r0.fmt.has_import_order)
+		testing.expect_value(t, r0.fmt.import_order, "")
+		testing.expect(t, r0.fmt.has_css_order)
+		testing.expect_value(t, r0.fmt.css_order, "")
+
+		r1 := cfg_ok.overrides[1]
+		testing.expect(t, r1.has_fmt)
+		testing.expect(t, r1.fmt.has_import_order)
+		testing.expect_value(t, r1.fmt.import_order, ".mimir/fmt/custom-imports.toml")
+		testing.expect(t, r1.fmt.has_css_order)
+		testing.expect_value(t, r1.fmt.css_order, ".mimir/fmt/custom-css.toml")
+	}
+
+	// 4. Invalid paths in [fmt] and [overrides.fmt] rejected with DIAG_X_CFG_INVALID_PATH (X9114).
+	bad_paths_src := VALID_WORKSPACE_ONLY + `
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+import_order = "../escape.toml"
+css_order = "/abs/order.toml"
+
+[[overrides]]
+files = ["src/a/**"]
+[overrides.fmt]
+import_order = 'C:\order.toml'
+css_order = "foo.json"
+
+[[overrides]]
+files = ["src/b/**"]
+[overrides.fmt]
+import_order = ".toml"
+css_order = "dir/.toml"
+`
+	cfg_bad, st_bad := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_paths_src, alloc)
+	defer config_destroy(&cfg_bad)
+	testing.expect_value(t, st_bad, Load_Status.Invalid)
+	testing.expect_value(t, cfg_bad.diags.error_count, u32(6))
+	for d in cfg_bad.diags.items {
+		testing.expect_value(t, d.code, DIAG_X_CFG_INVALID_PATH)
+	}
+
+	// 5. Key typos for import_order / css_order emit Levenshtein Fix_Edits.
+	typo_src := VALID_WORKSPACE_ONLY + `
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+import_ordr = ""
+css_ordr = ""
+import_order = ""
+css_order = ""
+`
+	cfg_typo, st_typo := parse_and_validate_bytes("mimir.toml", transmute([]u8)typo_src, alloc)
+	defer config_destroy(&cfg_typo)
+	testing.expect_value(t, st_typo, Load_Status.Invalid)
+	testing.expect_value(t, cfg_typo.diags.error_count, u32(2))
+	saw_imp_fix := false
+	saw_css_fix := false
+	for &d in cfg_typo.diags.items {
+		testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_KEY)
+		if d.found == "import_ordr" {
+			saw_imp_fix = true
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "import_order")
+		} else if d.found == "css_ordr" {
+			saw_css_fix = true
+			testing.expect_value(t, diag.diag_fix_count(&d), 1)
+			testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "css_order")
+		}
+	}
+	testing.expect(t, saw_imp_fix)
+	testing.expect(t, saw_css_fix)
+}
+
+@(test)
+test_managed_template_sha256_helpers :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Known SHA-256 vectors + CRLF normalization invariance + zero-allocation proof.
+	{
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		defer context.allocator = prev_alloc
+
+		buf_empty: [64]u8 = ---
+		testing.expect_value(
+			t,
+			compute_template_body_sha256("", &buf_empty),
+			"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		)
+
+		buf_abc: [64]u8 = ---
+		testing.expect_value(
+			t,
+			compute_template_body_sha256("abc", &buf_abc),
+			"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+		)
+
+		buf_lf: [64]u8 = ---
+		buf_crlf: [64]u8 = ---
+		h_lf := compute_template_body_sha256("line1\nline2\n\nline4\n", &buf_lf)
+		h_crlf := compute_template_body_sha256("line1\r\nline2\r\n\r\nline4\r\n", &buf_crlf)
+		testing.expect_value(t, h_crlf, h_lf)
+
+		// Standalone '\r' (not part of "\r\n") is preserved and hashes differently.
+		buf_cr: [64]u8 = ---
+		h_cr := compute_template_body_sha256("line1\rline2\n", &buf_cr)
+		testing.expect(t, h_cr != h_lf)
+	}
+
+	// 2. strip_managed_template_header edge cases (LF, CRLF, empty body, malformed headers).
+	{
+		VALID_HEX :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+		rec_lf, body_lf, ok_lf := strip_managed_template_header(
+			MANAGED_TEMPLATE_HASH_PREFIX + VALID_HEX + "\nbody = 1\n",
+		)
+		testing.expect(t, ok_lf)
+		testing.expect_value(t, rec_lf, VALID_HEX)
+		testing.expect_value(t, body_lf, "body = 1\n")
+
+		rec_crlf, body_crlf, ok_crlf := strip_managed_template_header(
+			MANAGED_TEMPLATE_HASH_PREFIX + VALID_HEX + "\r\nbody = 1\r\n",
+		)
+		testing.expect(t, ok_crlf)
+		testing.expect_value(t, rec_crlf, VALID_HEX)
+		testing.expect_value(t, body_crlf, "body = 1\r\n")
+
+		rec_empty, body_empty, ok_empty := strip_managed_template_header(
+			MANAGED_TEMPLATE_HASH_PREFIX + VALID_HEX + "\n",
+		)
+		testing.expect(t, ok_empty)
+		testing.expect_value(t, rec_empty, VALID_HEX)
+		testing.expect_value(t, body_empty, "")
+
+		// Uppercase hex, missing trailing newline, short hex, trailing space -> all rejected.
+		bad_headers := [?]string{
+			MANAGED_TEMPLATE_HASH_PREFIX + "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\nbody\n",
+			MANAGED_TEMPLATE_HASH_PREFIX + VALID_HEX,
+			MANAGED_TEMPLATE_HASH_PREFIX + "0123456789abcdef\nbody\n",
+			MANAGED_TEMPLATE_HASH_PREFIX + VALID_HEX + " \nbody\n",
+			"# some other comment\nbody = 1\n",
+			"",
+		}
+		for sample in bad_headers {
+			rec, body, ok := strip_managed_template_header(sample)
+			testing.expectf(t, !ok, "expected header %q to be rejected", sample)
+			testing.expect_value(t, rec, "")
+			testing.expect_value(t, body, sample)
+		}
+	}
+
+	// 3. stamp_managed_template idempotency + inspect_managed_template covering all 4 states.
+	TPL_V1 :: "version = 1\ngroups = [\"layout\", \"box\"]\n"
+	TPL_V2 :: "version = 2\ngroups = [\"layout\", \"box\", \"typography\"]\n"
+	TPL_V2_CRLF :: "version = 2\r\ngroups = [\"layout\", \"box\", \"typography\"]\r\n"
+
+	stamped_v1, err1 := stamp_managed_template(TPL_V1, alloc)
+	testing.expect_value(t, err1, mem.Allocator_Error.None)
+	defer delete(stamped_v1, alloc)
+
+	stamped_v2, err2 := stamp_managed_template(TPL_V2, alloc)
+	testing.expect_value(t, err2, mem.Allocator_Error.None)
+	defer delete(stamped_v2, alloc)
+
+	// Double-stamping is strictly idempotent.
+	double_stamped_v2, err2b := stamp_managed_template(stamped_v2, alloc)
+	testing.expect_value(t, err2b, mem.Allocator_Error.None)
+	defer delete(double_stamped_v2, alloc)
+	testing.expect_value(t, double_stamped_v2, stamped_v2)
+
+	// Re-stamping a file with a stale header replaces the header cleanly.
+	stale_header_v2 := MANAGED_TEMPLATE_HASH_PREFIX +
+		"0000000000000000000000000000000000000000000000000000000000000000\n" + TPL_V2
+	restamped_v2, err2c := stamp_managed_template(stale_header_v2, alloc)
+	testing.expect_value(t, err2c, mem.Allocator_Error.None)
+	defer delete(restamped_v2, alloc)
+	testing.expect_value(t, restamped_v2, stamped_v2)
+
+	// Build CRLF-stamped v1 and user-modified variants.
+	stamped_v1_crlf, alloc_crlf := strings.replace_all(stamped_v1, "\n", "\r\n", alloc)
+	testing.expect(t, alloc_crlf)
+	defer if alloc_crlf {
+		delete(stamped_v1_crlf, alloc)
+	}
+
+	stamped_v2_crlf, alloc_crlf2 := strings.replace_all(stamped_v2, "\n", "\r\n", alloc)
+	testing.expect(t, alloc_crlf2)
+	defer if alloc_crlf2 {
+		delete(stamped_v2_crlf, alloc)
+	}
+
+	modified_v1, err_mod1 := strings.concatenate({stamped_v1, "# user tweak\n"}, alloc)
+	testing.expect_value(t, err_mod1, mem.Allocator_Error.None)
+	defer delete(modified_v1, alloc)
+
+	modified_v2, err_mod2 := strings.concatenate({stamped_v2, "# user tweak\n"}, alloc)
+	testing.expect_value(t, err_mod2, mem.Allocator_Error.None)
+	defer delete(modified_v2, alloc)
+
+	// Prove inspect_managed_template allocates ZERO heap memory across all 4 states!
+	{
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		defer context.allocator = prev_alloc
+
+		// .Up_To_Date: stamped matches raw latest, stamped matches stamped latest, CRLF invariant, headerless exact match.
+		testing.expect_value(t, inspect_managed_template(stamped_v2, TPL_V2), Managed_Template_Status.Up_To_Date)
+		testing.expect_value(t, inspect_managed_template(stamped_v2, stamped_v2), Managed_Template_Status.Up_To_Date)
+		testing.expect_value(t, inspect_managed_template(stamped_v2_crlf, TPL_V2), Managed_Template_Status.Up_To_Date)
+		testing.expect_value(t, inspect_managed_template(TPL_V2_CRLF, stamped_v2), Managed_Template_Status.Up_To_Date)
+		testing.expect_value(t, inspect_managed_template(TPL_V2, TPL_V2), Managed_Template_Status.Up_To_Date)
+
+		// .Clean_Outdated: unmodified older v1 template (LF and CRLF) compared against v2 (raw or stamped).
+		testing.expect_value(t, inspect_managed_template(stamped_v1, TPL_V2), Managed_Template_Status.Clean_Outdated)
+		testing.expect_value(t, inspect_managed_template(stamped_v1, stamped_v2), Managed_Template_Status.Clean_Outdated)
+		testing.expect_value(t, inspect_managed_template(stamped_v1_crlf, TPL_V2), Managed_Template_Status.Clean_Outdated)
+
+		// .Modified_By_User: stamped template whose body was edited by user (whether based on v1 or v2).
+		testing.expect_value(t, inspect_managed_template(modified_v1, TPL_V2), Managed_Template_Status.Modified_By_User)
+		testing.expect_value(t, inspect_managed_template(modified_v2, TPL_V2), Managed_Template_Status.Modified_By_User)
+
+		// .Unmanaged: user-authored file with no valid header and content != latest.
+		testing.expect_value(t, inspect_managed_template(TPL_V1, TPL_V2), Managed_Template_Status.Unmanaged)
+		testing.expect_value(
+			t,
+			inspect_managed_template("# custom user config\nversion = 99\n", TPL_V2),
+			Managed_Template_Status.Unmanaged,
+		)
+	}
 }

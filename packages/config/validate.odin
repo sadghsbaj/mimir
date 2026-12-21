@@ -50,7 +50,7 @@ CHECK_OVERRIDE_KEYS := [5]string{
 
 @(private = "file")
 @(rodata)
-FMT_KEYS := [7]string{
+FMT_KEYS := [9]string{
 	"line_width",
 	"indent_style",
 	"indent_width",
@@ -58,6 +58,8 @@ FMT_KEYS := [7]string{
 	"semicolons",
 	"trailing_commas",
 	"html_whitespace",
+	"import_order",
+	"css_order",
 }
 
 @(private = "file")
@@ -516,6 +518,8 @@ _validate_fmt :: proc(cfg: ^Config, tbl: ^toml.Table) {
 	seen_semicolons := false
 	seen_trailing_commas := false
 	seen_html_whitespace := false
+	seen_import_order := false
+	seen_css_order := false
 
 	for &entry in tbl.entries {
 		switch entry.key {
@@ -609,13 +613,25 @@ _validate_fmt :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				cfg.fmt.html_whitespace = Fmt_Html_Whitespace(idx)
 			}
 
+		case "import_order":
+			seen_import_order = true
+			if p, ok := _expect_optional_toml_path(cfg, &entry.value, "fmt.import_order"); ok {
+				cfg.fmt.import_order = p
+			}
+
+		case "css_order":
+			seen_css_order = true
+			if p, ok := _expect_optional_toml_path(cfg, &entry.value, "fmt.css_order"); ok {
+				cfg.fmt.css_order = p
+			}
+
 		case:
 			_emit_unknown_key(
 				cfg,
 				DIAG_X_CFG_UNKNOWN_KEY,
 				entry.key_span,
 				"config.unknown_key",
-				"line_width | indent_style | indent_width | quotes | semicolons | trailing_commas | html_whitespace",
+				"line_width | indent_style | indent_width | quotes | semicolons | trailing_commas | html_whitespace | import_order | css_order",
 				entry.key,
 				FMT_KEYS[:],
 			)
@@ -643,6 +659,12 @@ _validate_fmt :: proc(cfg: ^Config, tbl: ^toml.Table) {
 	}
 	if !seen_html_whitespace {
 		_emit_missing_key(cfg, section_span, "html_whitespace", "fmt")
+	}
+	if !seen_import_order {
+		_emit_missing_key(cfg, section_span, "import_order", "fmt")
+	}
+	if !seen_css_order {
+		_emit_missing_key(cfg, section_span, "css_order", "fmt")
 	}
 }
 
@@ -1015,13 +1037,25 @@ _validate_fmt_override :: proc(cfg: ^Config, tbl: ^toml.Table, dst: ^Fmt_Overrid
 				dst.html_whitespace = Fmt_Html_Whitespace(idx)
 			}
 
+		case "import_order":
+			if p, ok := _expect_optional_toml_path(cfg, &entry.value, "overrides.fmt.import_order"); ok {
+				dst.has_import_order = true
+				dst.import_order = p
+			}
+
+		case "css_order":
+			if p, ok := _expect_optional_toml_path(cfg, &entry.value, "overrides.fmt.css_order"); ok {
+				dst.has_css_order = true
+				dst.css_order = p
+			}
+
 		case:
 			_emit_unknown_key(
 				cfg,
 				DIAG_X_CFG_UNKNOWN_KEY,
 				entry.key_span,
 				"config.unknown_key",
-				"line_width | indent_style | indent_width | quotes | semicolons | trailing_commas | html_whitespace",
+				"line_width | indent_style | indent_width | quotes | semicolons | trailing_commas | html_whitespace | import_order | css_order",
 				entry.key,
 				FMT_KEYS[:],
 			)
@@ -1334,22 +1368,29 @@ _has_nul_byte :: proc "contextless" (s: string) -> bool {
 	return false
 }
 
-// Validate a relative .odin custom lint plugin path.
-// Rejects: empty paths, NUL bytes, absolute paths (/, \, C:), '..' traversal segments, and non-.odin extensions.
-@(private, require_results)
-_validate_plugin_path :: proc "contextless" (path: string) -> (ok: bool, reason: string) {
+// Validate a relative path confined to the project root with an exact required suffix (e.g. ".odin", ".toml").
+// Rejects: empty paths, NUL bytes, absolute paths (/, \, C:), '..' traversal segments,
+// missing/mismatched suffix, and bare suffix filenames (".ext" or "dir/.ext").
+@(private = "file", require_results)
+_validate_confined_relative_path :: proc "contextless" (
+	path: string,
+	suffix: string,
+) -> (
+	ok: bool,
+	reason: string,
+) {
 	n := len(path)
 	if n == 0 {
-		return false, "empty plugin path"
+		return false, "empty path"
 	}
 	if _has_nul_byte(path) {
-		return false, "NUL byte in plugin path"
+		return false, "NUL byte in path"
 	}
 	if path[0] == '/' || path[0] == '\\' {
-		return false, "plugin path must be relative, not absolute"
+		return false, "path must be relative, not absolute"
 	}
 	if n >= 2 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':' {
-		return false, "plugin path must be relative, not drive-qualified"
+		return false, "path must be relative, not drive-qualified"
 	}
 
 	// Reject any '..' path traversal segment across both '/' and '\\' separators.
@@ -1358,21 +1399,97 @@ _validate_plugin_path :: proc "contextless" (path: string) -> (ok: bool, reason:
 		if i == n || path[i] == '/' || path[i] == '\\' {
 			seg_len := i - seg_start
 			if seg_len == 2 && path[seg_start] == '.' && path[seg_start + 1] == '.' {
-				return false, "plugin path must not contain '..' traversal segment"
+				return false, "path must not contain '..' traversal segment"
 			}
 			seg_start = i + 1
 		}
 	}
 
-	SUFFIX :: ".odin"
-	if n < len(SUFFIX) || path[n - len(SUFFIX):] != SUFFIX {
-		return false, "plugin path must end with '.odin'"
+	if n < len(suffix) || path[n - len(suffix):] != suffix {
+		return false, "path has invalid extension"
 	}
-	if n == len(SUFFIX) || path[n - len(SUFFIX) - 1] == '/' || path[n - len(SUFFIX) - 1] == '\\' {
-		return false, "plugin path must include a filename before '.odin'"
+	if n == len(suffix) || path[n - len(suffix) - 1] == '/' || path[n - len(suffix) - 1] == '\\' {
+		return false, "path must include a filename before extension"
 	}
 
 	return true, ""
+}
+
+// Validate a relative .odin custom lint plugin path.
+// Rejects: empty paths, NUL bytes, absolute paths (/, \, C:), '..' traversal segments, and non-.odin extensions.
+@(private, require_results)
+_validate_plugin_path :: proc "contextless" (path: string) -> (ok: bool, reason: string) {
+	if len(path) == 0 {
+		return false, "empty plugin path"
+	}
+	ok, reason = _validate_confined_relative_path(path, ".odin")
+	if !ok {
+		if reason == "path has invalid extension" {
+			return false, "plugin path must end with '.odin'"
+		}
+		if reason == "path must include a filename before extension" {
+			return false, "plugin path must include a filename before '.odin'"
+		}
+		return false, reason
+	}
+	return true, ""
+}
+
+// Validate an optional relative .toml path (used by fmt.import_order and fmt.css_order).
+// Allows "" (disabled); otherwise requires a confined relative .toml path with a non-empty stem.
+@(private, require_results)
+_validate_toml_order_path :: proc "contextless" (path: string) -> (ok: bool, reason: string) {
+	if len(path) == 0 {
+		return true, ""
+	}
+	ok, reason = _validate_confined_relative_path(path, ".toml")
+	if !ok {
+		if reason == "path has invalid extension" {
+			return false, "order config path must end with '.toml'"
+		}
+		if reason == "path must include a filename before extension" {
+			return false, "order config path must include a filename before '.toml'"
+		}
+		return false, reason
+	}
+	return true, ""
+}
+
+@(private = "file", require_results)
+_expect_optional_toml_path :: proc(
+	cfg: ^Config,
+	val: ^toml.Value,
+	field_label: string,
+) -> (
+	string,
+	bool,
+) {
+	if val.kind != .String {
+		hint, _ := arena.alloc_concat(&cfg.arena, field_label, ` must be a relative .toml path or "" to disable`)
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			`string (relative .toml path or "")`,
+			_toml_kind_name(val.kind),
+			hint,
+		)
+		return "", false
+	}
+	if path_ok, reason := _validate_toml_order_path(val.str_val); !path_ok {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_INVALID_PATH,
+			val.span,
+			"config.invalid_path",
+			`relative .toml path or ""`,
+			val.str_val,
+			reason,
+		)
+		return "", false
+	}
+	return val.str_val, true
 }
 
 // --- Value & Glob Helpers ---
