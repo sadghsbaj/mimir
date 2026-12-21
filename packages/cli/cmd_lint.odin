@@ -16,6 +16,15 @@ import config "../config"
 import mimir_lint "../lint"
 import workspace "../workspace"
 
+@(private = "package")
+_Lint_Run_Stats :: struct {
+	files_linted:   int,
+	files_fixed:    int,
+	edits_applied:  int,
+	total_errors:   int,
+	total_warnings: int,
+}
+
 // Handle `mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware]
 // [--no-typos] [--no-unused] [--list-rules] [--config <path>] [--threads <N>] [--json]`.
 @(private = "package", require_results)
@@ -194,6 +203,51 @@ _cmd_lint :: proc(
 		return .Usage_Or_Config
 	}
 
+	// Compute effective CLI domain mask.
+	cli_parts := only_parts if has_only else lint_core.LINT_PARTS_ALL
+	if no_type_aware {
+		cli_parts -= {.Type_Aware}
+	}
+	if no_typos {
+		cli_parts -= {.Typos}
+	}
+	if no_unused {
+		cli_parts -= {.Unused}
+	}
+
+	return _run_lint_with_config(
+		&cfg,
+		pos_paths[:],
+		fix_mode,
+		cli_parts,
+		json_mode,
+		has_threads_override,
+		threads_override,
+		emit_notices = true,
+		suppress_output = false,
+		collector = nil,
+		stats_out = nil,
+		io_ctx = io_ctx,
+		allocator = allocator,
+	)
+}
+
+@(private = "package", require_results)
+_run_lint_with_config :: proc(
+	cfg: ^config.Config,
+	pos_paths: []string,
+	fix_mode: lint_core.Fix_Mode,
+	cli_parts: lint_core.Lint_Domain_Mask,
+	json_mode: bool,
+	has_threads_override: bool,
+	threads_override: int,
+	emit_notices: bool,
+	suppress_output: bool,
+	collector: ^_Verify_Diag_Collector,
+	stats_out: ^_Lint_Run_Stats,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
 	// 2. Strictly validate all rule names in [lint.rules] and every [overrides.lint.rules].
 	rule_bag: diag.Diag_Bag
 	if diag.bag_init(&rule_bag, diag.Bag_Options{unlimited = true}, allocator) != .None {
@@ -202,7 +256,7 @@ _cmd_lint :: proc(
 	}
 	defer diag.bag_destroy(&rule_bag)
 
-	if !mimir_lint.validate_config_rules(&cfg, &rule_bag) {
+	if !mimir_lint.validate_config_rules(cfg, &rule_bag) {
 		fmt_err := diag.format_bag_jsonl(io_ctx.stdout, &rule_bag, &cfg.sf) if json_mode else diag.format_bag_compact(io_ctx.stdout, &rule_bag, &cfg.sf)
 		if fmt_err != .None {
 			return .IO_Error
@@ -229,19 +283,7 @@ _cmd_lint :: proc(
 		return .Usage_Or_Config
 	}
 
-	// 4. Compute effective CLI domain mask and base rule config.
-	cli_parts := only_parts if has_only else lint_core.LINT_PARTS_ALL
-	if no_type_aware {
-		cli_parts -= {.Type_Aware}
-	}
-	if no_typos {
-		cli_parts -= {.Typos}
-	}
-	if no_unused {
-		cli_parts -= {.Unused}
-	}
-
-	base_rules := mimir_lint.base_rule_config_from_config(&cfg)
+	base_rules := mimir_lint.base_rule_config_from_config(cfg)
 	effective_threads := threads_override if has_threads_override else cfg.workspace.threads
 
 	norm_root, norm_root_owned := _lint_normalize_dir_slashes(cfg.project_root, allocator)
@@ -261,8 +303,8 @@ _cmd_lint :: proc(
 	defer arena.destroy(&targets_arena)
 
 	targets, collect_code := _collect_lint_targets(
-		pos_paths[:],
-		&cfg,
+		pos_paths,
+		cfg,
 		&base_rules,
 		cli_parts,
 		norm_root,
@@ -292,6 +334,9 @@ _cmd_lint :: proc(
 	ws_parts &= cli_parts
 
 	if len(targets) == 0 && (.Unused not_in ws_parts || len(pos_paths) > 0) {
+		if suppress_output || collector != nil {
+			return .Ok
+		}
 		return _emit_lint_ok_summary(io_ctx.stdout, 0, 0, 0, json_mode)
 	}
 
@@ -360,6 +405,14 @@ _cmd_lint :: proc(
 		}
 	}
 
+	if stats_out != nil {
+		stats_out.files_linted = ws_res.files_linted
+		stats_out.files_fixed = ws_res.files_fixed
+		stats_out.edits_applied = ws_res.edits_applied
+		stats_out.total_errors = ws_res.total_errors
+		stats_out.total_warnings = ws_res.total_warnings
+	}
+
 	// 8. Render diagnostics in deterministic file order (compact AI-agent-first format or JSONL).
 	total_diags := 0
 	for &f in ws_res.files {
@@ -369,7 +422,7 @@ _cmd_lint :: proc(
 		total_diags += len(ef.diags.items)
 	}
 
-	if total_diags > 0 {
+	if total_diags > 0 && (!suppress_output || collector != nil) {
 		combined: diag.Diag_Bag
 		if diag.bag_init(&combined, diag.Bag_Options{unlimited = true, initial_cap = u32(total_diags)}, allocator) != .None {
 			_write_err_line(io_ctx.stderr, "error: out of memory")
@@ -407,18 +460,25 @@ _cmd_lint :: proc(
 			}
 		}
 
-		fmt_err := diag.format_bag_jsonl_multi(io_ctx.stdout, &combined, sources[:]) if json_mode else diag.format_bag_compact_multi(io_ctx.stdout, &combined, sources[:])
-		if fmt_err != .None {
-			return .IO_Error
+		if collector != nil {
+			if !_verify_collector_push_bag_multi(collector, .Lint, &combined, sources[:], allocator) {
+				_write_err_line(io_ctx.stderr, "error: out of memory")
+				return .IO_Error
+			}
+		} else {
+			fmt_err := diag.format_bag_jsonl_multi(io_ctx.stdout, &combined, sources[:]) if json_mode else diag.format_bag_compact_multi(io_ctx.stdout, &combined, sources[:])
+			if fmt_err != .None {
+				return .IO_Error
+			}
 		}
-	} else if ws_res.io_errors == 0 {
+	} else if ws_res.io_errors == 0 && !suppress_output && collector == nil {
 		if _emit_lint_ok_summary(io_ctx.stdout, ws_res.files_linted, ws_res.files_fixed, ws_res.edits_applied, json_mode) != .Ok {
 			return .IO_Error
 		}
 	}
 
-	if !json_mode {
-		_maybe_emit_css_order_notice(&cfg, io_ctx, allocator)
+	if emit_notices && !json_mode && !suppress_output && collector == nil {
+		_maybe_emit_css_order_notice(cfg, io_ctx, allocator)
 	}
 
 	if ws_res.io_errors > 0 {

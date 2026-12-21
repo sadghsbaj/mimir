@@ -32,6 +32,7 @@ Command_Id :: enum u8 {
 	Check,
 	Fmt,
 	Lint,
+	Verify,
 	Map,
 	Config,
 	Validate,
@@ -53,7 +54,7 @@ Command_Meta :: struct {
 
 // Single source of truth for registered CLI commands (read-only, zero mutable globals).
 @(rodata)
-REGISTERED_COMMANDS := [11]Command_Meta{
+REGISTERED_COMMANDS := [12]Command_Meta{
 	{
 		id      = .Check,
 		name    = "check",
@@ -101,6 +102,24 @@ REGISTERED_COMMANDS := [11]Command_Meta{
 			"  --config <path>  Explicit path to mimir.toml\n" +
 			"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
 			"  --json           Output diagnostics as mimir:diag JSONL\n" +
+			"  -h, --help       Show help\n",
+	},
+	{
+		id      = .Verify,
+		name    = "verify",
+		summary = "Run unified fmt + check + lint pipeline (with optional --fix and --changed blast-radius)",
+		usage   = "mimir verify [paths...] [--fix] [--fix-unsafe] [--changed] [--base <ref>] [--no-fmt] [--no-check] [--no-lint] [--config <path>] [--threads <N>] [--json]",
+		details = "flags:\n" +
+			"  --fix            Apply safe lint auto-fixes, then format, then re-verify\n" +
+			"  --fix-unsafe     Apply safe and suggestion lint auto-fixes, then format, then re-verify\n" +
+			"  --changed        Scope to git-changed files plus reverse dependents via mimir map\n" +
+			"  --base <ref>     Include files changed in <ref>...HEAD (requires --changed)\n" +
+			"  --no-fmt         Skip formatting phase\n" +
+			"  --no-check       Skip type-checking phase\n" +
+			"  --no-lint        Skip linting phase\n" +
+			"  --config <path>  Explicit path to mimir.toml\n" +
+			"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
+			"  --json           Output deduplicated mimir:diag JSONL + verify_summary JSONL\n" +
 			"  -h, --help       Show help\n",
 	},
 	{
@@ -322,6 +341,8 @@ _dispatch_command :: proc(
 		return _cmd_fmt(args, io_ctx, allocator)
 	case .Lint:
 		return _cmd_lint(args, io_ctx, allocator)
+	case .Verify:
+		return _cmd_verify(args, io_ctx, allocator)
 	case .Map:
 		return _cmd_map(args, io_ctx, allocator)
 	case .Config:

@@ -158,6 +158,7 @@ test_version_help_and_unknown_args :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(c.stdout, "check"))
 		testing.expect(t, strings.contains(c.stdout, "fmt"))
 		testing.expect(t, strings.contains(c.stdout, "lint"))
+		testing.expect(t, strings.contains(c.stdout, "verify"))
 		testing.expect(t, strings.contains(c.stdout, "map"))
 		testing.expect(t, strings.contains(c.stdout, "validate"))
 		testing.expect(t, strings.contains(c.stdout, "init"))
@@ -168,7 +169,7 @@ test_version_help_and_unknown_args :: proc(t: ^testing.T) {
 	}
 
 	// Per-command help
-	for cmd in ([?]string{"check", "fmt", "lint", "map", "validate", "init", "schema", "skill", "version"}) {
+	for cmd in ([?]string{"check", "fmt", "lint", "verify", "map", "validate", "init", "schema", "skill", "version"}) {
 		c1 := _run_capture({"help", cmd}, ".", alloc)
 		defer _capture_destroy(&c1)
 		testing.expect_value(t, c1.code, Exit_Code.Ok)
@@ -4823,5 +4824,609 @@ respect_gitignore = true
 		testing.expect(t, strings.contains(c_ov.stdout, "unknown_or_deprecated:"))
 		testing.expect(t, strings.contains(c_ov.stdout, "overrides.check.tsconfig"))
 		testing.expect(t, strings.contains(c_ov.stdout, "overrides.lint.unused"))
+	}
+}
+
+// =============================================================================
+// `mimir verify` E2E Tests
+// =============================================================================
+
+@(private = "file")
+_verify_test_mimir_toml :: proc(include_unused: bool) -> string {
+	if include_unused {
+		return `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = false
+astro = false
+jsx = false
+skip_lib_check = true
+warnings_as_errors = false
+
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+import_order = ""
+css_order = ""
+
+[lint]
+type_aware = false
+typos = false
+unused = true
+entry_points = ["src/app.ts", "src/index.ts", "src/unrelated.ts"]
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[map]
+cache_dir = ".mimir/cache"
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = ["src/app.ts"]
+`
+	}
+	return `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = false
+astro = false
+jsx = false
+skip_lib_check = true
+warnings_as_errors = false
+
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+import_order = ""
+css_order = ""
+
+[lint]
+type_aware = false
+typos = false
+unused = false
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+`
+}
+
+@(private = "file")
+_run_git_cmd :: proc(t: ^testing.T, dir: string, argv: []string, alloc: mem.Allocator) {
+	state, out, err_b, err := os.process_exec(os.Process_Desc{
+		working_dir = dir,
+		command     = argv,
+	}, alloc)
+	defer delete(out, alloc)
+	defer delete(err_b, alloc)
+	testing.expectf(t, err == nil, "git exec failed: %v", err)
+	testing.expectf(t, state.exited && state.exit_code == 0, "git %v exited %d: %s %s", argv, state.exit_code, string(out), string(err_b))
+}
+
+@(private = "file", require_results)
+_count_lines_containing :: proc(s: string, needle: string) -> int {
+	count := 0
+	start := 0
+	for i := 0; i <= len(s); i += 1 {
+		if i < len(s) && s[i] != '\n' {
+			continue
+		}
+		line := s[start:i]
+		start = i + 1
+		if len(line) > 0 && strings.contains(line, needle) {
+			count += 1
+		}
+	}
+	return count
+}
+
+@(private = "file", require_results)
+_last_non_empty_line :: proc(s: string) -> string {
+	last := ""
+	start := 0
+	for i := 0; i <= len(s); i += 1 {
+		if i < len(s) && s[i] != '\n' {
+			continue
+		}
+		line := s[start:i]
+		start = i + 1
+		if len(line) > 0 && line[len(line) - 1] == '\r' {
+			line = line[:len(line) - 1]
+		}
+		if len(line) > 0 {
+			last = line
+		}
+	}
+	return last
+}
+
+@(test)
+test_verify_flags_and_config_validation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_root, mk_err := os.make_directory_temp("", "mimir-verify-flags-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj_dir, _ := os.join_path({tmp_root, "proj"}, alloc)
+	defer delete(proj_dir, alloc)
+	testing.expect_value(t, os.make_directory(proj_dir), nil)
+
+	_write_file(t, proj_dir, {"mimir.toml"}, _verify_test_mimir_toml(false), alloc)
+	_write_file(t, proj_dir, {"tsconfig.json"}, `{"compilerOptions":{"strict":true}}` + "\n", alloc)
+	_write_file(t, proj_dir, {"src", "a.ts"}, "export const a: number = 1;\n", alloc)
+	_write_file(t, tmp_root, {"outside.ts"}, "export const out: number = 1;\n", alloc)
+
+	// 1. Help on stdout -> exit 0.
+	{
+		c := _run_capture({"verify", "--help"}, proj_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "usage: mimir verify"))
+		testing.expect_value(t, len(c.stderr), 0)
+	}
+
+	// 2. --base without --changed -> exit 2.
+	{
+		c := _run_capture({"verify", "--base", "main"}, proj_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "'--base' requires '--changed'"))
+	}
+
+	// 3. --base starting with '-' (git flag injection guard) -> exit 2.
+	for bad_base in ([?]string{"--evil", "-n", "--exec=id"}) {
+		c := _run_capture({"verify", "--changed", "--base", bad_base}, proj_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "must not start with '-'"))
+	}
+	{
+		c := _run_capture({"verify", "--changed", "--base=--evil"}, proj_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "must not start with '-'"))
+	}
+
+	// 4. --changed combined with positional path -> exit 2.
+	{
+		c := _run_capture({"verify", "--changed", "src/a.ts"}, proj_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "cannot be combined with positional paths"))
+	}
+
+	// 5. All three --no-fmt --no-check --no-lint -> exit 2.
+	{
+		c := _run_capture({"verify", "--no-fmt", "--no-check", "--no-lint"}, proj_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "nothing to verify"))
+	}
+
+	// 6. --fix and --fix-unsafe mutually exclusive -> exit 2.
+	{
+		c := _run_capture({"verify", "--fix", "--fix-unsafe"}, proj_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "cannot be combined"))
+	}
+
+	// 7. Unknown flag & NUL byte rejection -> exit 2.
+	{
+		c := _run_capture({"verify", "--bogus"}, proj_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "unknown flag"))
+	}
+	{
+		nul_arg := "src/a.ts\x00evil"
+		c := _run_capture({"verify", nul_arg}, proj_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "NUL"))
+	}
+
+	// 8. Path escape (both `..` and symlink pointing outside project_root) -> exit 2.
+	{
+		c := _run_capture({"verify", "../outside.ts"}, proj_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "escapes project root"))
+	}
+	{
+		outside_abs, _ := os.join_path({tmp_root, "outside.ts"}, alloc)
+		defer delete(outside_abs, alloc)
+		escape_link, _ := os.join_path({proj_dir, "src", "escape_link.ts"}, alloc)
+		defer delete(escape_link, alloc)
+		testing.expect_value(t, os.symlink(outside_abs, escape_link), nil)
+
+		c := _run_capture({"verify", "src/escape_link.ts"}, proj_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "escapes project root"))
+		_ = os.remove(escape_link)
+	}
+
+	// 9. Config with none of [fmt]/[check]/[lint] -> exit 2.
+	{
+		empty_cfg_dir, _ := os.join_path({tmp_root, "no_tools"}, alloc)
+		defer delete(empty_cfg_dir, alloc)
+		testing.expect_value(t, os.make_directory(empty_cfg_dir), nil)
+		_write_file(t, empty_cfg_dir, {"mimir.toml"}, "[workspace]\ninclude = [\"src/**\"]\nignore = []\nrespect_gitignore = true\nthreads = 1\n", alloc)
+
+		c := _run_capture({"verify"}, empty_cfg_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "none of [fmt], [check], or [lint]"))
+	}
+
+	// 10. --changed outside a git repository -> exit 2.
+	{
+		c := _run_capture({"verify", "--changed"}, proj_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "git repository"))
+	}
+}
+
+@(test)
+test_verify_clean_and_multi_phase_dedup :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, mk_err := os.make_directory_temp("", "mimir-verify-dedup-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_write_file(t, tmp_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+	_write_file(t, tmp_dir, {"mimir.toml"}, _verify_test_mimir_toml(false), alloc)
+	_write_file(t, tmp_dir, {"tsconfig.json"}, `{"compilerOptions":{"strict":true}}` + "\n", alloc)
+	_write_file(t, tmp_dir, {"src", "clean.ts"}, "export function add(a: number, b: number): number {\n  return a + b;\n}\n", alloc)
+
+	// 1. Clean project -> exit 0 in both compact and strict JSONL mode.
+	{
+		c := _run_capture({"verify"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "expected clean verify ok, got %v out=%s err=%s", c.code, c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, "ok: verify passed (scope=full, fmt=0, check=0, lint=0)"))
+		testing.expect_value(t, len(c.stderr), 0)
+	}
+	{
+		c := _run_capture({"verify", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		_expect_valid_jsonl(t, c.stdout, 1)
+
+		var_arena: arena.Arena
+		testing.expect_value(t, arena.init(&var_arena, {mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&var_arena)
+		line := _last_non_empty_line(c.stdout)
+		sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "summary.jsonl", line, {})
+		parsed := json.parse(&var_arena, &sf)
+		testing.expect(t, !parsed.has_errors && parsed.doc != nil && parsed.doc.has_root)
+		obj, ok_obj := json.value_object(&parsed.doc.root)
+		testing.expect(t, ok_obj)
+		typ, _ := json.object_get_string(obj, "type")
+		ok_val, _ := json.object_get_bool(obj, "ok")
+		scope_val, _ := json.object_get_string(obj, "scope")
+		esc_val, _ := json.object_get_bool(obj, "escalated")
+		testing.expect_value(t, typ, "verify_summary")
+		testing.expect_value(t, ok_val, true)
+		testing.expect_value(t, scope_val, "full")
+		testing.expect_value(t, esc_val, false)
+	}
+
+	// 2. Introduce unformatted file + type error + lint error/warning + syntax error (seen by all 3 phases!).
+	_write_file(t, tmp_dir, {"src", "unfmt.ts"}, "export const u:number=1\n", alloc)
+	_write_file(t, tmp_dir, {"src", "type_err.ts"}, "export const bad: number = \"oops\";\n", alloc)
+	_write_file(t, tmp_dir, {"src", "lint_err.ts"}, "export function f(flag: boolean): number {\n  if (flag) {\n    throw Error(\"boom\");\n  }\n  let v = 1;\n  return v;\n}\n", alloc)
+	_write_file(t, tmp_dir, {"src", "syntax_err.ts"}, "export const broken = ;\n", alloc)
+
+	// Compact mode: reports all 3 phases, exits 1, and reports syntax_err.ts ONLY ONCE!
+	{
+		c := _run_capture({"verify"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "src/unfmt.ts"))
+		testing.expect(t, strings.contains(c.stdout, "F6006"))
+		testing.expect(t, strings.contains(c.stdout, "src/type_err.ts"))
+		testing.expect(t, strings.contains(c.stdout, "T3131"))
+		testing.expect(t, strings.contains(c.stdout, "src/lint_err.ts"))
+		testing.expect(t, strings.contains(c.stdout, "throw-new-error"))
+		testing.expect(t, strings.contains(c.stdout, "prefer-const"))
+		testing.expect(t, strings.contains(c.stdout, "verify failed (scope=full"))
+
+		syntax_lines := _count_lines_containing(c.stdout, "src/syntax_err.ts")
+		testing.expectf(t, syntax_lines == 1, "expected src/syntax_err.ts to be deduplicated to 1 line, got %d:\n%s", syntax_lines, c.stdout)
+	}
+
+	// JSON mode: strict RFC 8259 JSONL, deduplicated syntax_err.ts, and accurate verify_summary.
+	{
+		c := _run_capture({"verify", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c.stdout, 6)
+
+		syntax_lines := _count_lines_containing(c.stdout, "src/syntax_err.ts")
+		testing.expectf(t, syntax_lines == 1, "expected src/syntax_err.ts JSONL dedup == 1, got %d:\n%s", syntax_lines, c.stdout)
+
+		var_arena: arena.Arena
+		testing.expect_value(t, arena.init(&var_arena, {mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&var_arena)
+		line := _last_non_empty_line(c.stdout)
+		sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "summary.jsonl", line, {})
+		parsed := json.parse(&var_arena, &sf)
+		testing.expect(t, !parsed.has_errors && parsed.doc != nil && parsed.doc.has_root)
+		obj, ok_obj := json.value_object(&parsed.doc.root)
+		testing.expect(t, ok_obj)
+		ok_val, _ := json.object_get_bool(obj, "ok")
+		fmt_u, _ := json.object_get_int(obj, "fmt_unformatted")
+		chk_e, _ := json.object_get_int(obj, "check_errors")
+		lnt_e, _ := json.object_get_int(obj, "lint_errors")
+		lnt_w, _ := json.object_get_int(obj, "lint_warnings")
+		testing.expect_value(t, ok_val, false)
+		testing.expect_value(t, fmt_u, i64(1))
+		testing.expectf(t, chk_e >= 2, "expected check_errors >= 2 (type_err + deduped syntax_err), got %d", chk_e)
+		testing.expectf(t, lnt_e >= 1, "expected lint_errors >= 1, got %d", lnt_e)
+		testing.expectf(t, lnt_w >= 1, "expected lint_warnings >= 1, got %d", lnt_w)
+	}
+
+	// Selective --no-fmt --no-check skips fmt & check cleanly (only lint runs on src/lint_err.ts).
+	{
+		c := _run_capture({"verify", "--no-fmt", "--no-check", "src/lint_err.ts"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "throw-new-error"))
+		testing.expect(t, !strings.contains(c.stdout, "F6006"))
+		testing.expect(t, !strings.contains(c.stdout, "T3131"))
+	}
+}
+
+@(test)
+test_verify_fix_phase_ordering :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, mk_err := os.make_directory_temp("", "mimir-verify-fix-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_write_file(t, tmp_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+	_write_file(t, tmp_dir, {"mimir.toml"}, _verify_test_mimir_toml(false), alloc)
+	_write_file(t, tmp_dir, {"tsconfig.json"}, `{"compilerOptions":{"strict":true}}` + "\n", alloc)
+	// Both safe-fixable lint issue (`prefer-const`) AND formatting issues (spacing/semicolon/linebreaks).
+	_write_file(t, tmp_dir, {"src", "app.ts"}, "export function compute():number{let answer=42;return answer}\n", alloc)
+
+	// 1. Without --fix -> fails on both fmt and lint.
+	{
+		c := _run_capture({"verify"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "F6006"))
+		testing.expect(t, strings.contains(c.stdout, "prefer-const"))
+	}
+
+	// 2. With --fix -> runs lint --fix FIRST, then fmt --write, then re-verifies cleanly -> exit 0!
+	{
+		c := _run_capture({"verify", "--fix", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "expected verify --fix ok, got %v out=%s err=%s", c.code, c.stdout, c.stderr)
+		_expect_valid_jsonl(t, c.stdout, 1)
+
+		var_arena: arena.Arena
+		testing.expect_value(t, arena.init(&var_arena, {mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&var_arena)
+		line := _last_non_empty_line(c.stdout)
+		sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "summary.jsonl", line, {})
+		parsed := json.parse(&var_arena, &sf)
+		testing.expect(t, !parsed.has_errors && parsed.doc != nil && parsed.doc.has_root)
+		obj, ok_obj := json.value_object(&parsed.doc.root)
+		testing.expect(t, ok_obj)
+		ok_val, _ := json.object_get_bool(obj, "ok")
+		fixed_lint, _ := json.object_get_int(obj, "fixed_lint")
+		fixed_fmt, _ := json.object_get_int(obj, "fixed_fmt")
+		fmt_u, _ := json.object_get_int(obj, "fmt_unformatted")
+		chk_e, _ := json.object_get_int(obj, "check_errors")
+		lnt_e, _ := json.object_get_int(obj, "lint_errors")
+		testing.expect_value(t, ok_val, true)
+		testing.expect_value(t, fixed_lint, i64(1))
+		testing.expect_value(t, fixed_fmt, i64(1))
+		testing.expect_value(t, fmt_u, i64(0))
+		testing.expect_value(t, chk_e, i64(0))
+		testing.expect_value(t, lnt_e, i64(0))
+	}
+
+	// Verify final on-disk content is both lint-fixed (`const`) and formatted cleanly!
+	{
+		app_path, _ := os.join_path({tmp_dir, "src", "app.ts"}, alloc)
+		defer delete(app_path, alloc)
+		disk, r_err := os.read_entire_file(app_path, alloc)
+		testing.expect_value(t, r_err, nil)
+		defer delete(disk, alloc)
+		testing.expect(t, strings.contains(string(disk), "const answer = 42;"))
+		testing.expect(t, !strings.contains(string(disk), "let answer"))
+	}
+
+	// 3. Subsequent `mimir verify` passes with 0 errors and 0 fixes needed!
+	{
+		c := _run_capture({"verify"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "ok: verify passed (scope=full, fmt=0, check=0, lint=0)"))
+	}
+}
+
+@(test)
+test_verify_changed_git_blast_radius_and_escalation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, mk_err := os.make_directory_temp("", "mimir-verify-git-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// Initialize real temp git repository.
+	_run_git_cmd(t, tmp_dir, {"git", "init", "-q"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.email", "test@mimir.dev"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.name", "Mimir Test"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "commit.gpgsign", "false"}, alloc)
+
+	_write_file(t, tmp_dir, {"mimir.toml"}, _verify_test_mimir_toml(true), alloc)
+	_write_file(t, tmp_dir, {"tsconfig.json"}, `{"compilerOptions":{"strict":true}}` + "\n", alloc)
+	_write_file(t, tmp_dir, {"src", "lib", "math.ts"}, "export function add(a: number, b: number): number {\n  return a + b;\n}\n", alloc)
+	_write_file(t, tmp_dir, {"src", "app.ts"}, "import { add } from \"./lib/math\";\n\nexport const total: number = add(1, 2);\n", alloc)
+	// Pre-existing unrelated broken file — must NOT be scanned by `--changed` unless escalated!
+	_write_file(t, tmp_dir, {"src", "unrelated.ts"}, "export const brokenUnrelated: number = \"bad\";\n", alloc)
+
+	_run_git_cmd(t, tmp_dir, {"git", "add", "."}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "initial"}, alloc)
+
+	// 1. Clean working tree -> 0 files verified, exit 0!
+	{
+		c := _run_capture({"verify", "--changed"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "expected clean --changed ok, got %v out=%s err=%s", c.code, c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, "ok: verify passed (scope=changed, 0 files)"))
+	}
+	{
+		c := _run_capture({"verify", "--changed", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		_expect_valid_jsonl(t, c.stdout, 1)
+		testing.expect(t, strings.contains(c.stdout, `"scope":"changed"`))
+		testing.expect(t, strings.contains(c.stdout, `"changed_files":0`))
+	}
+
+	// 2. Edit src/lib/math.ts (breaking return type -> string):
+	//    `--changed` expands blast radius via `mimir map` to catch broken caller in `src/app.ts`
+	//    WITHOUT scanning `src/unrelated.ts`!
+	_write_file(t, tmp_dir, {"src", "lib", "math.ts"}, "export function add(a: number, b: number): string {\n  return String(a + b);\n}\n", alloc)
+
+	{
+		c := _run_capture({"verify", "--changed"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "src/app.ts"))
+		testing.expect(t, strings.contains(c.stdout, "T3131"))
+		testing.expect(t, !strings.contains(c.stdout, "src/unrelated.ts"))
+		testing.expect(t, strings.contains(c.stdout, "scope=changed (1 changed + 1 impacted)"))
+		testing.expect(t, strings.contains(c.stdout, "unused=skipped"))
+	}
+	{
+		c := _run_capture({"verify", "--changed", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c.stdout, 2)
+		testing.expect(t, !strings.contains(c.stdout, "src/unrelated.ts"))
+
+		var_arena: arena.Arena
+		testing.expect_value(t, arena.init(&var_arena, {mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&var_arena)
+		line := _last_non_empty_line(c.stdout)
+		sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "summary.jsonl", line, {})
+		parsed := json.parse(&var_arena, &sf)
+		testing.expect(t, !parsed.has_errors && parsed.doc != nil && parsed.doc.has_root)
+		obj, ok_obj := json.value_object(&parsed.doc.root)
+		testing.expect(t, ok_obj)
+		ok_val, _ := json.object_get_bool(obj, "ok")
+		scope_val, _ := json.object_get_string(obj, "scope")
+		esc_val, _ := json.object_get_bool(obj, "escalated")
+		chg_n, _ := json.object_get_int(obj, "changed_files")
+		imp_n, _ := json.object_get_int(obj, "impacted_files")
+		chk_e, _ := json.object_get_int(obj, "check_errors")
+		un_skip, _ := json.object_get_bool(obj, "unused_skipped")
+		testing.expect_value(t, ok_val, false)
+		testing.expect_value(t, scope_val, "changed")
+		testing.expect_value(t, esc_val, false)
+		testing.expect_value(t, chg_n, i64(1))
+		testing.expect_value(t, imp_n, i64(1))
+		testing.expect_value(t, chk_e, i64(1))
+		testing.expect_value(t, un_skip, true)
+	}
+
+	// 3. Commit the change, verify `--changed --base HEAD~1` picks up committed diff + blast radius!
+	_run_git_cmd(t, tmp_dir, {"git", "add", "src/lib/math.ts"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "break math"}, alloc)
+
+	{
+		c_clean := _run_capture({"verify", "--changed"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_clean)
+		testing.expect_value(t, c_clean.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_clean.stdout, "0 files"))
+
+		c_base := _run_capture({"verify", "--changed", "--base", "HEAD~1", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_base)
+		testing.expect_value(t, c_base.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_base.stdout, "src/app.ts"))
+		testing.expect(t, !strings.contains(c_base.stdout, "src/unrelated.ts"))
+	}
+
+	// 4. Edit `tsconfig.json` -> automatically escalates to `scope=full` (`"escalated":true`)
+	//    and catches `src/unrelated.ts`!
+	_write_file(t, tmp_dir, {"src", "lib", "math.ts"}, "export function add(a: number, b: number): number {\n  return a + b;\n}\n", alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "add", "src/lib/math.ts"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "restore math"}, alloc)
+	_write_file(t, tmp_dir, {"tsconfig.json"}, `{"compilerOptions":{"strict":true,"noEmit":true}}` + "\n", alloc)
+
+	{
+		c_cmp := _run_capture({"verify", "--changed"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_cmp)
+		testing.expect_value(t, c_cmp.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_cmp.stdout, "escalated=true (reason: config/manifest changed)"))
+		testing.expect(t, strings.contains(c_cmp.stdout, "src/unrelated.ts"))
+	}
+	{
+		c_js := _run_capture({"verify", "--changed", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_js)
+		testing.expect_value(t, c_js.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c_js.stdout, 2)
+		testing.expect(t, strings.contains(c_js.stdout, "src/unrelated.ts"))
+
+		var_arena: arena.Arena
+		testing.expect_value(t, arena.init(&var_arena, {mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&var_arena)
+		line := _last_non_empty_line(c_js.stdout)
+		sf, _ := source.from_string(sp.SOURCE_ID_FIRST, "summary.jsonl", line, {})
+		parsed := json.parse(&var_arena, &sf)
+		testing.expect(t, !parsed.has_errors && parsed.doc != nil && parsed.doc.has_root)
+		obj, ok_obj := json.value_object(&parsed.doc.root)
+		testing.expect(t, ok_obj)
+		scope_val, _ := json.object_get_string(obj, "scope")
+		esc_val, _ := json.object_get_bool(obj, "escalated")
+		un_skip, _ := json.object_get_bool(obj, "unused_skipped")
+		testing.expect_value(t, scope_val, "full")
+		testing.expect_value(t, esc_val, true)
+		testing.expect_value(t, un_skip, false)
 	}
 }

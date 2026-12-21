@@ -21,11 +21,19 @@ import config "../config"
 import mimir_fmt "../fmt"
 import workspace "../workspace"
 
-@(private = "file")
+@(private = "package")
 _Fmt_Mode :: enum u8 {
 	Write = 0,
 	Check = 1,
 	Diff  = 2,
+}
+
+@(private = "package")
+_Fmt_Run_Stats :: struct {
+	files_checked:    int,
+	changed_count:    int,
+	unchanged_count:  int,
+	syntax_err_count: int,
 }
 
 @(private = "file")
@@ -263,8 +271,43 @@ _cmd_fmt :: proc(
 		return .Usage_Or_Config
 	}
 
+	return _run_fmt_with_config(
+		&cfg,
+		pos_paths[:],
+		mode,
+		json_mode,
+		has_threads_override,
+		threads_override,
+		has_stdin,
+		stdin_filename,
+		emit_notices = true,
+		suppress_output = false,
+		collector = nil,
+		stats_out = nil,
+		io_ctx = io_ctx,
+		allocator = allocator,
+	)
+}
+
+@(private = "package", require_results)
+_run_fmt_with_config :: proc(
+	cfg: ^config.Config,
+	pos_paths: []string,
+	mode: _Fmt_Mode,
+	json_mode: bool,
+	has_threads_override: bool,
+	threads_override: int,
+	has_stdin: bool,
+	stdin_filename: string,
+	emit_notices: bool,
+	suppress_output: bool,
+	collector: ^_Verify_Diag_Collector,
+	stats_out: ^_Fmt_Run_Stats,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
 	// Load & strictly validate all linked css_order / import_order files ONCE before formatting.
-	order_reg, order_code := _load_and_validate_fmt_orders(&cfg, io_ctx, json_mode, emit_notices = true, allocator = allocator)
+	order_reg, order_code := _load_and_validate_fmt_orders(cfg, io_ctx, json_mode, emit_notices = emit_notices, allocator = allocator)
 	defer _fmt_order_registry_destroy(&order_reg)
 	if order_code != .Ok {
 		return order_code
@@ -306,8 +349,8 @@ _cmd_fmt :: proc(
 	defer arena.destroy(&targets_arena)
 
 	targets, collect_code := _collect_fmt_targets(
-		pos_paths[:],
-		&cfg,
+		pos_paths,
+		cfg,
 		norm_root,
 		io_ctx,
 		&targets_arena,
@@ -319,6 +362,9 @@ _cmd_fmt :: proc(
 	defer delete(targets)
 
 	if len(targets) == 0 {
+		if suppress_output || collector != nil {
+			return .Ok
+		}
 		return _emit_fmt_zero_ok(io_ctx.stdout, mode, json_mode)
 	}
 
@@ -409,22 +455,38 @@ _cmd_fmt :: proc(
 			case .Check:
 				sf, _ := source.from_string(sid, target.rel_path, "", {})
 				d := _make_not_formatted_diag(sid)
-				emit_err := diag.format_jsonl(io_ctx.stdout, &d, &sf) if json_mode else diag.format_compact(io_ctx.stdout, &d, &sf)
-				if emit_err != .None {
-					return .IO_Error
+				if collector != nil {
+					if !_verify_collector_push_diag(collector, .Fmt, &d, &sf, nil, allocator) {
+						_write_err_line(io_ctx.stderr, "error: out of memory")
+						return .IO_Error
+					}
+				} else if !suppress_output {
+					emit_err := diag.format_jsonl(io_ctx.stdout, &d, &sf) if json_mode else diag.format_compact(io_ctx.stdout, &d, &sf)
+					if emit_err != .None {
+						return .IO_Error
+					}
 				}
 			case .Diff:
-				if diff_err := ir.write_unified_diff(io_ctx.stdout, target.rel_path, slot.old_src, slot.new_out, allocator); diff_err != .None {
-					return .IO_Error
+				if !suppress_output {
+					if diff_err := ir.write_unified_diff(io_ctx.stdout, target.rel_path, slot.old_src, slot.new_out, allocator); diff_err != .None {
+						return .IO_Error
+					}
 				}
 			}
 
 		case .Syntax_Error:
 			syntax_err_count += 1
 			sf, _ := source.from_string(sid, target.rel_path, slot.old_src, {})
-			emit_err := diag.format_bag_jsonl(io_ctx.stdout, &slot.diags, &sf) if json_mode else diag.format_bag_compact(io_ctx.stdout, &slot.diags, &sf)
-			if emit_err != .None {
-				return .IO_Error
+			if collector != nil {
+				if !_verify_collector_push_bag(collector, .Fmt, &slot.diags, &sf, allocator) {
+					_write_err_line(io_ctx.stderr, "error: out of memory")
+					return .IO_Error
+				}
+			} else if !suppress_output {
+				emit_err := diag.format_bag_jsonl(io_ctx.stdout, &slot.diags, &sf) if json_mode else diag.format_bag_compact(io_ctx.stdout, &slot.diags, &sf)
+				if emit_err != .None {
+					return .IO_Error
+				}
 			}
 
 		case .Read_Error:
@@ -439,11 +501,22 @@ _cmd_fmt :: proc(
 			io_err_count += 1
 			if len(slot.diags.items) > 0 {
 				sf, _ := source.from_string(sid, target.rel_path, slot.old_src, {})
-				_ = diag.format_bag_jsonl(io_ctx.stdout, &slot.diags, &sf) if json_mode else diag.format_bag_compact(io_ctx.stdout, &slot.diags, &sf)
+				if collector != nil {
+					_ = _verify_collector_push_bag(collector, .Fmt, &slot.diags, &sf, allocator)
+				} else if !suppress_output {
+					_ = diag.format_bag_jsonl(io_ctx.stdout, &slot.diags, &sf) if json_mode else diag.format_bag_compact(io_ctx.stdout, &slot.diags, &sf)
+				}
 			} else {
 				_write_err_line(io_ctx.stderr, "error: internal formatter error on '", target.rel_path, "'")
 			}
 		}
+	}
+
+	if stats_out != nil {
+		stats_out.files_checked = len(targets)
+		stats_out.changed_count = changed_count
+		stats_out.unchanged_count = unchanged_count
+		stats_out.syntax_err_count = syntax_err_count
 	}
 
 	if io_err_count > 0 {
@@ -455,7 +528,7 @@ _cmd_fmt :: proc(
 		if syntax_err_count > 0 {
 			return .Diag_Error
 		}
-		if !json_mode {
+		if !json_mode && !suppress_output && collector == nil {
 			if _write_fmt_write_summary(io_ctx.stdout, len(targets), changed_count, unchanged_count) != .None {
 				return .IO_Error
 			}
@@ -466,7 +539,7 @@ _cmd_fmt :: proc(
 		if changed_count > 0 || syntax_err_count > 0 {
 			return .Diag_Error
 		}
-		if !json_mode {
+		if !json_mode && !suppress_output && collector == nil {
 			if _write_fmt_check_ok_summary(io_ctx.stdout, len(targets)) != .None {
 				return .IO_Error
 			}
