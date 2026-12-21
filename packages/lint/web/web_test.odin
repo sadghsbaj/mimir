@@ -565,7 +565,8 @@ const props = { alt: "x" };
 	lint_astro_source(src, nil, {}, &bag, nil, alloc)
 
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 9)
-	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_INNER_HTML), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_SET_HTML_DIRECTIVE), 1)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_INNER_HTML), 0)
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_REQUIRE_IMG_ALT), 1)
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_UNSAFE_HREF), 1)
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_TARGET_BLANK), 1)
@@ -928,4 +929,154 @@ test_svelte5_deprecation_and_template_decl_rules :: proc(t: ^testing.T) {
 	diag.bag_reset(&bag)
 	lint_svelte_source(clean_src, nil, {}, &bag, nil, alloc)
 	testing.expect_value(t, len(bag.items), 0)
+}
+
+@(test)
+test_astro_set_html_conflict_view_transitions_and_fm_client_props :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	// 1. astro/no-set-html-directive (X14607) across Element, Component, Fragment, Slot, Script, Style
+	//    and NEVER emitting Security_No_Inner_Html (X11004).
+	{
+		src := `---
+const html = "<b>hi</b>";
+---
+<div set:html={html} />
+<Card set:html={html} />
+<Fragment set:html={html} />
+<slot set:html={html} />
+<script set:html={html}></script>
+<style set:html={html}></style>`
+		lint_astro_source(src, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_SET_HTML_DIRECTIVE), 6)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_INNER_HTML), 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_CONFLICT_SET_DIRECTIVES), 0)
+	}
+
+	// 2. astro/no-conflict-set-directives (X14608): set:html + set:text pair & meaningful children vs FP guards.
+	{
+		diag.bag_reset(&bag)
+		src := `---
+const x = "hi";
+---
+<!-- Pair conflict (1) -->
+<div set:html={x} set:text={x} />
+<!-- Children conflicts (6): text, element, expr, Fragment, script body, style body -->
+<div set:html={x}>text child</div>
+<div set:text={x}><span>child</span></div>
+<div set:text={x}>{x}</div>
+<Fragment set:html={x}><p>lost</p></Fragment>
+<script set:html={x}>console.log(1);</script>
+<style set:text={x}>.a { color: red; }</style>
+<!-- FP GUARDS (MUST produce 0 conflict diagnostics): self-closing, empty, whitespace+comment, empty script/style -->
+<div set:text={x} />
+<div set:text={x}></div>
+<div set:text={x}>
+  <!-- ok comment -->
+</div>
+<script set:text={x}>   
+  </script>
+<style set:text={x}></style>`
+		lint_astro_source(src, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_CONFLICT_SET_DIRECTIVES), 7)
+
+		// Verify the set:html + set:text conflict diagnostic carries prev_span pointing to set:html.
+		found_pair_label := false
+		for d in bag.items {
+			if d.code == lint_core.DIAG_X_LINT_ASTRO_NO_CONFLICT_SET_DIRECTIVES && len(d.labels) == 1 {
+				lbl := d.labels[0]
+				if sp.is_valid(lbl.span) && src[lbl.span.start:lbl.span.end] == "set:html={x}" {
+					found_pair_label = true
+				}
+			}
+		}
+		testing.expect(t, found_pair_label, "expected prev_span label pointing to first set:* directive")
+	}
+
+	// 3. astro/no-deprecated-view-transitions (X14604): atomic frontmatter + template .Safe Fix_Multi,
+	//    aliased import, and naming/reference conflict guards!
+	{
+		// 3a. Unaliased import + self-closing AND paired tags -> .Safe Fix_Multi renames all atomically!
+		vt_src := "---\nimport { ViewTransitions } from \"astro:transitions\";\n---\n<html>\n  <head>\n    <ViewTransitions />\n    <ViewTransitions fallback=\"swap\"></ViewTransitions>\n  </head>\n</html>\n"
+		diag.bag_reset(&bag)
+		lint_astro_source(vt_src, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS), 1)
+		d_vt, ok_vt := _find_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS)
+		testing.expect(t, ok_vt)
+		safety, has_fix := diag.diag_fix_safety(d_vt)
+		testing.expect(t, has_fix && safety == .Safe)
+		edits := lint_core.collect_applicable_edits(bag.items[:], .Safe_Only, alloc, u32(len(vt_src)))
+		defer if edits != nil { delete(edits, alloc) }
+		testing.expect_value(t, len(edits), 4) // import + <ViewTransitions /> + <ViewTransitions + </ViewTransitions>
+		fixed, ferr := source.apply_edits(vt_src, edits, alloc)
+		testing.expect_value(t, ferr, nil)
+		defer delete(fixed, alloc)
+		testing.expect_value(
+			t,
+			fixed,
+			"---\nimport { ClientRouter } from \"astro:transitions\";\n---\n<html>\n  <head>\n    <ClientRouter />\n    <ClientRouter fallback=\"swap\"></ClientRouter>\n  </head>\n</html>\n",
+		)
+
+		// 3b. Aliased import -> .Safe single edit preserving local alias VT.
+		alias_src := "---\nimport { ViewTransitions as VT } from \"astro:transitions\";\n---\n<VT />\n"
+		diag.bag_reset(&bag)
+		lint_astro_source(alias_src, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS), 1)
+		edits_al := lint_core.collect_applicable_edits(bag.items[:], .Safe_Only, alloc, u32(len(alias_src)))
+		defer if edits_al != nil { delete(edits_al, alloc) }
+		testing.expect_value(t, len(edits_al), 1)
+		fixed_al, ferr_al := source.apply_edits(alias_src, edits_al, alloc)
+		testing.expect_value(t, ferr_al, nil)
+		defer delete(fixed_al, alloc)
+		testing.expect_value(t, fixed_al, "---\nimport { ClientRouter as VT } from \"astro:transitions\";\n---\n<VT />\n")
+
+		// 3c. Naming conflict: ClientRouter already imported -> diagnostic WITHOUT fix!
+		conflict_src := "---\nimport { ViewTransitions } from \"astro:transitions\";\nimport ClientRouter from \"./ClientRouter.astro\";\n---\n<ViewTransitions />\n<ClientRouter />\n"
+		diag.bag_reset(&bag)
+		lint_astro_source(conflict_src, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS), 1)
+		d_c, _ := _find_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS)
+		testing.expect_value(t, diag.diag_fix_count(d_c), 0)
+
+		// 3d. Frontmatter JS reference to ViewTransitions -> diagnostic WITHOUT fix!
+		ref_src := "---\nimport { ViewTransitions } from \"astro:transitions\";\nconst ref = ViewTransitions;\n---\n<ViewTransitions />\n"
+		diag.bag_reset(&bag)
+		lint_astro_source(ref_src, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS), 1)
+		d_r, _ := _find_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS)
+		testing.expect_value(t, diag.diag_fix_count(d_r), 0)
+	}
+
+	// 4. Extended astro/no-non-serializable-client-prop (X14602): frontmatter bindings (direct, shorthand, nested) + FP guards!
+	{
+		diag.bag_reset(&bag)
+		fm_src := `---
+import Island from "./Island.tsx";
+import StaticCard from "./StaticCard.astro";
+
+function handleEvent() {}
+const fn = () => {};
+const lookup = new Map();
+class Helper {}
+let reassigned = () => {};
+reassigned = "now-serializable" as unknown as () => void;
+
+const count = 42;
+const label = "ok";
+const arr = [1, 2];
+---
+<!-- Flagged on client:* islands (7): fn decl, arrow const, Map const, class decl, shorthand, nested obj, nested arr -->
+<Island client:load onEvent={handleEvent} />
+<Island client:visible cb={fn} data={lookup} cls={Helper} {fn} />
+<Island client:idle opts={{ handler: handleEvent }} items={[lookup]} />
+
+<!-- Allowed (FP guards): reassigned let, serializable frontmatter values, and server-only component -->
+<Island client:load safe={reassigned} count={count} label={label} arr={arr} />
+<StaticCard onEvent={handleEvent} data={lookup} cls={Helper} />`
+		lint_astro_source(fm_src, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 7)
+	}
 }

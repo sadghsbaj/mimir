@@ -997,3 +997,147 @@ test_svelte5_full_pipeline_rules_and_fp_guards :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(bag.items), 0)
 	}
 }
+
+@(test)
+test_astro_6_new_rules_and_autofix_e2e :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	scratch: arena.Arena
+	testing.expect_value(t, arena.init(&scratch, {mode = .Growing_VM}), nil)
+	defer arena.destroy(&scratch)
+
+	opts := default_file_lint_options()
+	opts.parts = {.Rules}
+
+	// 1. E2E .astro file hitting all 6 new rules + frontmatter X14602 with ZERO duplicates!
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+
+		astro_src :=
+			"---\n" +
+			"import { ViewTransitions } from \"astro:transitions\";\n" +
+			"import { defineCollection, z } from \"astro:content\";\n" +
+			"import Island from \"./Island.tsx\";\n" +
+			"function onSave() {}\n" +
+			"const legacyPosts = await Astro.glob(\"./posts/*.md\");\n" +
+			"const { Content } = await legacyPosts[0].render();\n" +
+			"const raw = \"<b>hi</b>\";\n" +
+			"void defineCollection; void z; void Content;\n" +
+			"---\n" +
+			"<head><ViewTransitions /></head>\n" +
+			"<Island client:load onSave={onSave} />\n" +
+			"<div set:html={raw}>child</div>\n"
+
+		se := lint_file_source(astro_src, "src/pages/index.astro", .Astro, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_ASTRO_GLOB), 1)
+		// Exact count 1 (MUST NOT duplicate between lint_web and lint_js!).
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_ZOD_IMPORT), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_ENTRY_RENDER), 1)
+		// Exact count 1 under astro/no-set-html-directive and 0 under security/no-inner-html!
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_SET_HTML_DIRECTIVE), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_INNER_HTML), 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_CONFLICT_SET_DIRECTIVES), 1)
+	}
+
+	// 2. E2E .Safe auto-fix convergence on .astro (ViewTransitions Fix_Multi + mixed zod Fix_Multi together!).
+	{
+		src :=
+			"---\n" +
+			"import { ViewTransitions } from \"astro:transitions\";\n" +
+			"import { defineCollection, z } from \"astro:content\";\n" +
+			"const schema = z.object({ title: z.string() });\n" +
+			"void defineCollection; void schema;\n" +
+			"---\n" +
+			"<html>\n" +
+			"  <head>\n" +
+			"    <ViewTransitions />\n" +
+			"    <ViewTransitions></ViewTransitions>\n" +
+			"  </head>\n" +
+			"</html>\n"
+
+		fix_res := lint_and_fix_file(src, "src/layouts/Base.astro", .Astro, opts, .Safe_Only, nil, &scratch, alloc)
+		defer if fix_res.changed { delete(fix_res.output, alloc) }
+
+		testing.expect(t, fix_res.changed)
+		testing.expect(t, !fix_res.stopped_on_cycle)
+		testing.expect(t, !fix_res.stopped_on_syntax_regression)
+
+		expected :=
+			"---\n" +
+			"import { ClientRouter } from \"astro:transitions\";\n" +
+			"import { defineCollection } from \"astro:content\";\n" +
+			"import { z } from \"astro/zod\";\n" +
+			"const schema = z.object({ title: z.string() });\n" +
+			"void defineCollection; void schema;\n" +
+			"---\n" +
+			"<html>\n" +
+			"  <head>\n" +
+			"    <ClientRouter />\n" +
+			"    <ClientRouter></ClientRouter>\n" +
+			"  </head>\n" +
+			"</html>\n"
+		testing.expect_value(t, fix_res.output, expected)
+
+		// Re-lint fixed .astro: 0 syntax errors and 0 remaining ViewTransitions / zod diagnostics!
+		bag_after: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag_after, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag_after)
+		se := lint_file_source(fix_res.output, "src/layouts/Base.astro", .Astro, opts, nil, &bag_after, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag_after, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS), 0)
+		testing.expect_value(t, _count_code(&bag_after, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_ZOD_IMPORT), 0)
+	}
+
+	// 3. E2E .Safe auto-fix on standalone src/content.config.ts (mixed zod import).
+	{
+		ts_src :=
+			"import { defineCollection, z } from \"astro:content\";\n" +
+			"export const blog = defineCollection({ schema: z.object({ title: z.string() }) });\n"
+		fix_res := lint_and_fix_file(ts_src, "src/content.config.ts", .TS, opts, .Safe_Only, nil, &scratch, alloc)
+		defer if fix_res.changed { delete(fix_res.output, alloc) }
+
+		testing.expect(t, fix_res.changed)
+		testing.expect(t, !fix_res.stopped_on_syntax_regression)
+		testing.expect_value(
+			t,
+			fix_res.output,
+			"import { defineCollection } from \"astro:content\";\n" +
+			"import { z } from \"astro/zod\";\n" +
+			"export const blog = defineCollection({ schema: z.object({ title: z.string() }) });\n",
+		)
+	}
+
+	// 4. Clean modern Astro 5 component produces ZERO diagnostics!
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+
+		modern :=
+			"---\n" +
+			"import { ClientRouter } from \"astro:transitions\";\n" +
+			"import { getCollection, render } from \"astro:content\";\n" +
+			"import { z } from \"astro/zod\";\n" +
+			"import Island from \"./Island.tsx\";\n" +
+			"const posts = await getCollection(\"blog\");\n" +
+			"const { Content } = await render(posts[0]);\n" +
+			"const label = z.string().parse(\"hello\");\n" +
+			"---\n" +
+			"<html>\n" +
+			"  <head><ClientRouter /></head>\n" +
+			"  <body>\n" +
+			"    <Island client:load label={label} />\n" +
+			"    <Content />\n" +
+			"    <div set:text={label} />\n" +
+			"  </body>\n" +
+			"</html>\n"
+		se := lint_file_source(modern, "src/pages/clean.astro", .Astro, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, len(bag.items), 0)
+	}
+}

@@ -3,7 +3,7 @@ name: mimir
 description: >-
   High-signal reference for operating the Mimir CLI (`mimir`), `mimir.toml`,
   Mimir's TypeScript/JavaScript/JSX/TSX/Svelte/Astro typechecker, Mimir's
-  19-dialect code formatter, Mimir's strict-by-default linter (67 built-in rules,
+  19-dialect code formatter, Mimir's strict-by-default linter (95 built-in rules,
   type-aware `ts/*`, Knip `unused/*`, `typos`), and native Odin lint plugins
   (`.mimir/plugins/*.odin`). Use whenever initializing, configuring, validating,
   checking, formatting, linting, or writing plugins for `mimir`, `mimir.toml`,
@@ -34,7 +34,7 @@ description: >-
 | `mimir check [paths...] [--config <path>] [--threads <N>] [--json]` | Type-check JS/TS/JSX/TSX/Svelte/Astro (`--threads`: `0..=256`, `0 = auto`; use `--` before paths starting with `-`). |
 | `mimir fmt [paths...] [--check\|--write\|--diff] [--stdin <file>] [--config <path>] [--threads <N>] [--json]` | Format 19 dialects (JS/TS/JSX/TSX/Svelte/Astro/CSS/HTML/JSON/JSONC/TOML/YAML/XML/MD) with recursive embedded formatting and explicit CSS/import sorting. |
 | `mimir fmt order <diff\|sync> [flags]` | Inspect missing CSS properties (`diff [--json]`) or upgrade/merge/reset managed `.mimir/fmt/*.toml` templates (`sync [--dry-run] [--merge] [--reset] [--yes]`). |
-| `mimir lint [paths...] [--fix\|--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--list-rules] [--config <path>] [--threads <N>] [--json]` | Strict-by-default multi-language linter (67 built-in rules, type-aware `ts/*`, Knip `unused/*`, `typos`, native Odin plugins). |
+| `mimir lint [paths...] [--fix\|--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--list-rules] [--config <path>] [--threads <N>] [--json]` | Strict-by-default multi-language linter (95 built-in rules, type-aware `ts/*`, Knip `unused/*`, `typos`, native Odin plugins). |
 | `mimir skill [sync] [--dir <path>] [--no-odin]` | Install or update this embedded skill in `<dir>/mimir` (default `<dir>`: `.agents/skills`); also provisions `odin-modern` when no user Odin skill exists (disable with `--no-odin`). Never touches sibling skills or untracked user files. |
 | `mimir version` / `-V` / `--version` | Print `mimir <version> (<os>/<arch>)`. |
 | `mimir help [command]` / `-h` / `--help` | Print top-level or per-command usage and flags. |
@@ -89,7 +89,7 @@ mimir lint                            # Strict-by-default lint across workspace
 mimir lint --fix                      # Apply .Safe fixes (multi-pass, cycle/syntax guarded)
 mimir lint --fix-unsafe src/          # Apply .Safe + .Suggestion fixes on src/
 mimir lint --only rules,type-aware    # Run subset of subsystems (rules|type-aware|typos|unused|plugins)
-mimir lint --list-rules               # Print compact table of all 67 built-in rules
+mimir lint --list-rules               # Print compact table of all 95 built-in rules
 mimir lint --json                     # Machine-readable RFC 8259 JSONL on stdout
 ```
 
@@ -105,5 +105,5 @@ mimir skill sync --dir .claude/skills # Syncs into custom skills directory
 - [Configuration & Schema Reference](./references/config.md): `mimir.toml` discovery, complete field schema (`[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[lint.rules]`, `[[overrides]]`), glob and `.gitignore` rules, working examples, `mimir init` template contract, `X9101..X9114` config diagnostics.
 - [Typechecker & Diagnostics Reference](./references/check.md): `mimir check` target-resolution modes, TS stdlib lookup order, Svelte/Astro/JSX multi-host checking & overrides, exact compact and JSONL diagnostic formats, code domain prefixes.
 - [Formatter Reference](./references/fmt.md): `mimir fmt` modes/flags (`--write`, `--check`, `--diff`, `--stdin`), all 19 dialects, recursive embedded formatting, HTML whitespace modes, `mimir-fmt-ignore`, syntax-error safety, `F6001..F6006` diagnostics.
-- [Linter Reference](./references/lint.md): `mimir lint` flags/exit codes, strict-by-default zero-preset model, format coverage matrix, all 67 built-in rules (`X10001..X17008`, `X12998..X12999`), Knip/typos/type-aware contracts, and inline suppression syntax.
+- [Linter Reference](./references/lint.md): `mimir lint` flags/exit codes, strict-by-default zero-preset model, format coverage matrix, all 95 built-in rules (`X10001..X17008`, `X12998..X12999`), Knip/typos/type-aware contracts, and inline suppression syntax.
 - [Native Odin Plugins Reference](./references/plugins.md): `.mimir/plugins/*.odin` registration & confinement (`X17101..X17106`), automatic shared-library build cache, exact C-ABI v1 structs/constants, concurrency rules, runnable example plugin, and `*_test.odin` unit-testing contract.

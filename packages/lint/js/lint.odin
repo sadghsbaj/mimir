@@ -15,14 +15,15 @@ import lint_core "mimir_lint:core"
 
 // Configuration for JS/TS/JSX/TSX linting.
 JS_Lint_Options :: struct {
-	rules:               ^lint_core.Rule_Config, // nil -> strict defaults from lint_core.ALL_RULES
-	extra_globals:       []string,               // e.g., Astro, Svelte runes, define:vars names
-	template_used_names: []string,               // top-level bindings referenced by host templates
-	base_offset:         u32,                    // added to emitted spans/fixes for embedded scripts
-	is_embedded:         bool,                   // skips top-level no-unused-vars and Svelte `$:` label
-	is_svelte_component: bool,                   // enables .svelte-only script rules (no-document-query, $$slots)
-	is_ts:               bool,
-	is_jsx:              bool,
+	rules:                ^lint_core.Rule_Config, // nil -> strict defaults from lint_core.ALL_RULES
+	extra_globals:        []string,               // e.g., Astro, Svelte runes, define:vars names
+	template_used_names:  []string,               // top-level bindings referenced by host templates
+	base_offset:          u32,                    // added to emitted spans/fixes for embedded scripts
+	is_embedded:          bool,                   // skips top-level no-unused-vars and Svelte `$:` label
+	is_svelte_component:  bool,                   // enables .svelte-only script rules (no-document-query, $$slots)
+	is_astro_frontmatter: bool,                   // Astro frontmatter: enables await entry.render() & delegates ViewTransitions to lint_web
+	is_ts:                bool,
+	is_jsx:               bool,
 }
 
 // Lint a pre-parsed JS/TS/JSX/TSX Program using a single-pass AST visitor plus semantic checks.
@@ -88,6 +89,7 @@ lint_program :: proc(
 		(.Prefer_Const in enabled_mask) ||
 		(.No_Console in enabled_mask) ||
 		(.Throw_New_Error in enabled_mask) ||
+		(.Astro_No_Deprecated_Astro_Glob in enabled_mask) ||
 		(opts.is_svelte_component && ((.Svelte_No_Document_Query in enabled_mask) || (.Svelte_No_Legacy_Slots in enabled_mask)))
 	active_sem := sem
 	local_sem: semantic.Semantic
@@ -323,6 +325,11 @@ _JS_Rule :: enum u8 {
 	Svelte_No_Legacy_Context,
 	Svelte_No_Document_Query,
 	Svelte_No_Legacy_Slots,
+	// Astro-in-JS (4)
+	Astro_No_Deprecated_Astro_Glob,
+	Astro_No_Deprecated_View_Transitions,
+	Astro_No_Deprecated_Zod_Import,
+	Astro_No_Deprecated_Entry_Render,
 }
 
 #assert(len(_JS_Rule) <= 64)
@@ -378,9 +385,13 @@ _JS_RULE_TO_CORE := [_JS_Rule]lint_core.Rule_Id{
 	.Perf_No_Regex_In_Loop             = .Perf_No_Regex_In_Loop,
 	.Perf_No_Delete                    = .Perf_No_Delete,
 	.Perf_No_Sync_Fs_In_Async          = .Perf_No_Sync_Fs_In_Async,
-	.Svelte_No_Legacy_Context          = .Svelte_No_Legacy_Context,
-	.Svelte_No_Document_Query          = .Svelte_No_Document_Query,
-	.Svelte_No_Legacy_Slots            = .Svelte_No_Legacy_Slots,
+	.Svelte_No_Legacy_Context             = .Svelte_No_Legacy_Context,
+	.Svelte_No_Document_Query             = .Svelte_No_Document_Query,
+	.Svelte_No_Legacy_Slots               = .Svelte_No_Legacy_Slots,
+	.Astro_No_Deprecated_Astro_Glob       = .Astro_No_Deprecated_Astro_Glob,
+	.Astro_No_Deprecated_View_Transitions = .Astro_No_Deprecated_View_Transitions,
+	.Astro_No_Deprecated_Zod_Import       = .Astro_No_Deprecated_Zod_Import,
+	.Astro_No_Deprecated_Entry_Render     = .Astro_No_Deprecated_Entry_Render,
 }
 
 @(private = "file", require_results)
@@ -472,6 +483,13 @@ _Linter :: struct {
 	cp_spawn_ids:     [dynamic]string, // direct spawn/spawnSync imports from child_process
 	cp_ns_ids:        [dynamic]string, // namespace/default child_process imports
 	non_cp_local_ids: [dynamic]string, // top-level non-child_process exec/execSync/spawn/spawnSync bindings
+
+	// Astro JS/TS rule tracking (zero alloc).
+	astro_await_render_call:  ^ast.Call_Expr,
+	astro_promise_depth:      u16,
+	has_astro_content_import: bool,
+	has_astro_zod_import:     bool,
+	emitted_astro_zod_insert: bool,
 }
 
 // =============================================================================
@@ -759,6 +777,66 @@ _emit_diag :: #force_no_inline proc(
 	_push_diag(l, d)
 }
 
+// Emit a lint diagnostic with a multi-edit fix (shifted by emit_base) on the cold path.
+@(private = "package", cold)
+_emit_diag_multi_fix :: #force_no_inline proc(
+	l: ^_Linter,
+	rule_id: lint_core.Rule_Id,
+	node_span: sp.Span,
+	edits: []diag.Fix_Edit,
+	expected: string = "",
+	found: string = "",
+	hint: string = "",
+	fix_safety: diag.Fix_Safety = .Safe,
+) {
+	if l.stopped || !sp.is_valid(node_span) {
+		return
+	}
+	sev, ok := lint_core.to_diag_severity(lint_core.rule_severity(l.opts.rules, rule_id))
+	if !ok {
+		return
+	}
+	shifted, shift_ok := sp.shift(node_span, l.emit_base)
+	if !shift_ok {
+		return
+	}
+
+	meta := lint_core.ALL_RULES[rule_id]
+	d := diag.Diagnostic{
+		span      = shifted,
+		source_id = l.source_id,
+		code      = diag.Diag_Code(meta.code),
+		severity  = sev,
+		tag       = meta.name,
+		expected  = expected,
+		found     = found,
+		hint      = hint,
+	}
+
+	if len(edits) > 0 && len(edits) <= 8 {
+		buf: [8]diag.Fix_Edit = ---
+		valid := true
+		for ed, i in edits {
+			if !sp.is_valid(ed.span) {
+				valid = false
+				break
+			}
+			sh, ok_sh := sp.shift(ed.span, l.emit_base)
+			if !ok_sh {
+				valid = false
+				break
+			}
+			buf[i] = diag.Fix_Edit{span = sh, replacement = ed.replacement}
+		}
+		if valid {
+			// Safe: _push_diag always synchronously deep-clones fixes into an owns_cloned_strings bag.
+			diag.diag_set_fixes(&d, ([^]diag.Fix_Edit)(rawptr(&buf[0]))[:len(edits)], fix_safety)
+		}
+	}
+
+	_push_diag(l, d)
+}
+
 @(private = "package", cold)
 _push_diag :: #force_no_inline proc(l: ^_Linter, d: diag.Diagnostic) {
 	if l.stopped {
@@ -838,13 +916,16 @@ _slice_contains_str :: proc "contextless" (items: []string, target: string) -> b
 	return false
 }
 
-// Scan top-level statements for `declare global { ... }` declarations and `child_process` imports.
+// Scan top-level statements for `declare global { ... }`, `child_process`, and Astro imports.
 @(private = "file")
 _prescan_program :: proc(l: ^_Linter, prog: ^ast.Program) {
 	need_global := (.No_Undef in l.enabled) && (.Ts_Module_Declaration in prog.present_kinds)
 	need_cp := .Security_No_Shell_Injection in l.enabled
+	need_astro_imports :=
+		(.Astro_No_Deprecated_Zod_Import in l.enabled) ||
+		(.Astro_No_Deprecated_Entry_Render in l.enabled)
 
-	if !need_global && !need_cp {
+	if !need_global && !need_cp && !need_astro_imports {
 		return
 	}
 
@@ -855,44 +936,53 @@ _prescan_program :: proc(l: ^_Linter, prog: ^ast.Program) {
 				_collect_declare_global_names(l, s)
 			}
 		case ^ast.Import_Declaration:
-			if need_cp && s != nil && s.source != nil {
+			if (need_cp || need_astro_imports) && s != nil && s.source != nil {
 				if mod, ok := _string_lit_value(s.source); ok {
-					if _is_child_process_module(mod) {
-						for spec in s.specifiers {
-							switch sp_item in spec {
-							case ^ast.Import_Default_Specifier:
-								if sp_item != nil && sp_item.local != nil {
-									_, _ = append(&l.cp_ns_ids, sp_item.local.name)
-								}
-							case ^ast.Import_Namespace_Specifier:
-								if sp_item != nil && sp_item.local != nil {
-									_, _ = append(&l.cp_ns_ids, sp_item.local.name)
-								}
-							case ^ast.Import_Specifier:
-								if sp_item != nil && sp_item.local != nil {
-									imp_name := _module_export_name_str(sp_item.imported)
-									if imp_name == "exec" || imp_name == "execSync" {
-										_, _ = append(&l.cp_exec_ids, sp_item.local.name)
-									} else if imp_name == "spawn" || imp_name == "spawnSync" {
-										_, _ = append(&l.cp_spawn_ids, sp_item.local.name)
+					if need_astro_imports {
+						if mod == "astro:content" {
+							l.has_astro_content_import = true
+						} else if mod == "astro/zod" {
+							l.has_astro_zod_import = true
+						}
+					}
+					if need_cp {
+						if _is_child_process_module(mod) {
+							for spec in s.specifiers {
+								switch sp_item in spec {
+								case ^ast.Import_Default_Specifier:
+									if sp_item != nil && sp_item.local != nil {
+										_, _ = append(&l.cp_ns_ids, sp_item.local.name)
+									}
+								case ^ast.Import_Namespace_Specifier:
+									if sp_item != nil && sp_item.local != nil {
+										_, _ = append(&l.cp_ns_ids, sp_item.local.name)
+									}
+								case ^ast.Import_Specifier:
+									if sp_item != nil && sp_item.local != nil {
+										imp_name := _module_export_name_str(sp_item.imported)
+										if imp_name == "exec" || imp_name == "execSync" {
+											_, _ = append(&l.cp_exec_ids, sp_item.local.name)
+										} else if imp_name == "spawn" || imp_name == "spawnSync" {
+											_, _ = append(&l.cp_spawn_ids, sp_item.local.name)
+										}
 									}
 								}
 							}
-						}
-					} else {
-						for spec in s.specifiers {
-							switch sp_item in spec {
-							case ^ast.Import_Default_Specifier:
-								if sp_item != nil && sp_item.local != nil && _is_shell_fn_name(sp_item.local.name) {
-									_, _ = append(&l.non_cp_local_ids, sp_item.local.name)
-								}
-							case ^ast.Import_Namespace_Specifier:
-								if sp_item != nil && sp_item.local != nil && _is_shell_fn_name(sp_item.local.name) {
-									_, _ = append(&l.non_cp_local_ids, sp_item.local.name)
-								}
-							case ^ast.Import_Specifier:
-								if sp_item != nil && sp_item.local != nil && _is_shell_fn_name(sp_item.local.name) {
-									_, _ = append(&l.non_cp_local_ids, sp_item.local.name)
+						} else {
+							for spec in s.specifiers {
+								switch sp_item in spec {
+								case ^ast.Import_Default_Specifier:
+									if sp_item != nil && sp_item.local != nil && _is_shell_fn_name(sp_item.local.name) {
+										_, _ = append(&l.non_cp_local_ids, sp_item.local.name)
+									}
+								case ^ast.Import_Namespace_Specifier:
+									if sp_item != nil && sp_item.local != nil && _is_shell_fn_name(sp_item.local.name) {
+										_, _ = append(&l.non_cp_local_ids, sp_item.local.name)
+									}
+								case ^ast.Import_Specifier:
+									if sp_item != nil && sp_item.local != nil && _is_shell_fn_name(sp_item.local.name) {
+										_, _ = append(&l.non_cp_local_ids, sp_item.local.name)
+									}
 								}
 							}
 						}

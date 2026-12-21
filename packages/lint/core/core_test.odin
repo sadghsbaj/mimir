@@ -52,7 +52,7 @@ test_registry_invariants_and_roundtrips :: proc(t: ^testing.T) {
 		testing.expect(t, is_valid_rule_pattern(meta.name), "exact rule name must be valid pattern")
 	}
 
-	testing.expect_value(t, count, 89)
+	testing.expect_value(t, count, 95)
 
 	// Negative lookups & boundary checks.
 	_, bad_name := find_rule_by_name("no-such-rule")
@@ -117,6 +117,18 @@ test_default_severities_and_config_helpers :: proc(t: ^testing.T) {
 	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Svelte_Self), Rule_Severity.Warning)
 	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Legacy_Options), Rule_Severity.Warning)
 	testing.expect_value(t, rule_severity(&cfg, .Astro_No_Non_Serializable_Client_Prop), Rule_Severity.Error)
+	testing.expect_value(t, rule_severity(&cfg, .Astro_No_Deprecated_Astro_Glob), Rule_Severity.Warning)
+	testing.expect_value(t, ALL_RULES[.Astro_No_Deprecated_Astro_Glob].fixable, Fix_Capability.None)
+	testing.expect_value(t, rule_severity(&cfg, .Astro_No_Deprecated_View_Transitions), Rule_Severity.Warning)
+	testing.expect_value(t, ALL_RULES[.Astro_No_Deprecated_View_Transitions].fixable, Fix_Capability.Safe)
+	testing.expect_value(t, rule_severity(&cfg, .Astro_No_Deprecated_Zod_Import), Rule_Severity.Warning)
+	testing.expect_value(t, ALL_RULES[.Astro_No_Deprecated_Zod_Import].fixable, Fix_Capability.Safe)
+	testing.expect_value(t, rule_severity(&cfg, .Astro_No_Deprecated_Entry_Render), Rule_Severity.Warning)
+	testing.expect_value(t, ALL_RULES[.Astro_No_Deprecated_Entry_Render].fixable, Fix_Capability.None)
+	testing.expect_value(t, rule_severity(&cfg, .Astro_No_Set_Html_Directive), Rule_Severity.Error)
+	testing.expect_value(t, ALL_RULES[.Astro_No_Set_Html_Directive].fixable, Fix_Capability.None)
+	testing.expect_value(t, rule_severity(&cfg, .Astro_No_Conflict_Set_Directives), Rule_Severity.Error)
+	testing.expect_value(t, ALL_RULES[.Astro_No_Conflict_Set_Directives].fixable, Fix_Capability.None)
 	testing.expect_value(t, rule_severity(&cfg, .Ts_No_Floating_Promises), Rule_Severity.Error)
 	testing.expect_value(t, rule_severity(&cfg, .Ts_Return_Await), Rule_Severity.Warning)
 	testing.expect_value(t, rule_severity(&cfg, .Typos_No_Misspelling), Rule_Severity.Warning)
@@ -246,11 +258,17 @@ test_write_rule_list :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(out, "X14410 | svelte/require-rune-in-template-let | web | error | none |"))
 	testing.expect(t, strings.contains(out, "X14413 | svelte/no-script-context-module | web | warn | safe |"))
 	testing.expect(t, strings.contains(out, "X14417 | svelte/no-legacy-options | web | warn | none |"))
+	testing.expect(t, strings.contains(out, "X14603 | astro/no-deprecated-astro-glob | web | warn | none |"))
+	testing.expect(t, strings.contains(out, "X14604 | astro/no-deprecated-view-transitions | web | warn | safe |"))
+	testing.expect(t, strings.contains(out, "X14605 | astro/no-deprecated-zod-import | web | warn | safe |"))
+	testing.expect(t, strings.contains(out, "X14606 | astro/no-deprecated-entry-render | web | warn | none |"))
+	testing.expect(t, strings.contains(out, "X14607 | astro/no-set-html-directive | web | error | none |"))
+	testing.expect(t, strings.contains(out, "X14608 | astro/no-conflict-set-directives | web | error | none |"))
 	testing.expect(t, strings.contains(out, "X17008 | unused/unresolved-imports | unused | error | none |"))
 
-	// Header + 89 rule lines = 90 lines.
+	// Header + 95 rule lines = 96 lines.
 	lines := strings.count(out, "\n")
-	testing.expect_value(t, lines, 90)
+	testing.expect_value(t, lines, 96)
 }
 
 // ============================================================================

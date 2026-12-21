@@ -66,7 +66,7 @@ DIAG_X_LINT_PERF_NO_REGEX_IN_LOOP       :: diag.Diag_Code(13003)
 DIAG_X_LINT_PERF_NO_DELETE              :: diag.Diag_Code(13004)
 DIAG_X_LINT_PERF_NO_SYNC_FS_IN_ASYNC    :: diag.Diag_Code(13005)
 
-// Web (14001..=14602).
+// Web (14001..=14608).
 DIAG_X_LINT_HTML_REQUIRE_IMG_ALT                  :: diag.Diag_Code(14001)
 DIAG_X_LINT_HTML_NO_DUPLICATE_ID                  :: diag.Diag_Code(14002)
 DIAG_X_LINT_CSS_NO_DUPLICATE_DECLARATIONS         :: diag.Diag_Code(14201)
@@ -91,6 +91,12 @@ DIAG_X_LINT_SVELTE_NO_SVELTE_SELF                 :: diag.Diag_Code(14416)
 DIAG_X_LINT_SVELTE_NO_LEGACY_OPTIONS              :: diag.Diag_Code(14417)
 DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS           :: diag.Diag_Code(14601)
 DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP :: diag.Diag_Code(14602)
+DIAG_X_LINT_ASTRO_NO_DEPRECATED_ASTRO_GLOB        :: diag.Diag_Code(14603)
+DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS  :: diag.Diag_Code(14604)
+DIAG_X_LINT_ASTRO_NO_DEPRECATED_ZOD_IMPORT        :: diag.Diag_Code(14605)
+DIAG_X_LINT_ASTRO_NO_DEPRECATED_ENTRY_RENDER      :: diag.Diag_Code(14606)
+DIAG_X_LINT_ASTRO_NO_SET_HTML_DIRECTIVE           :: diag.Diag_Code(14607)
+DIAG_X_LINT_ASTRO_NO_CONFLICT_SET_DIRECTIVES      :: diag.Diag_Code(14608)
 
 // Type-Aware (15001..=15008).
 DIAG_X_LINT_TS_NO_FLOATING_PROMISES          :: diag.Diag_Code(15001)
@@ -198,7 +204,13 @@ DIAG_X_LINT_PLUGIN_MAX          :: diag.Diag_Code(18999)
 #assert(u16(DIAG_X_LINT_SVELTE_NO_SVELTE_SELF) < u16(DIAG_X_LINT_SVELTE_NO_LEGACY_OPTIONS))
 #assert(u16(DIAG_X_LINT_SVELTE_NO_LEGACY_OPTIONS) < u16(DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS))
 #assert(u16(DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS) < u16(DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP))
-#assert(u16(DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP) < u16(DIAG_X_LINT_TS_NO_FLOATING_PROMISES))
+#assert(u16(DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP) < u16(DIAG_X_LINT_ASTRO_NO_DEPRECATED_ASTRO_GLOB))
+#assert(u16(DIAG_X_LINT_ASTRO_NO_DEPRECATED_ASTRO_GLOB) < u16(DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS))
+#assert(u16(DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS) < u16(DIAG_X_LINT_ASTRO_NO_DEPRECATED_ZOD_IMPORT))
+#assert(u16(DIAG_X_LINT_ASTRO_NO_DEPRECATED_ZOD_IMPORT) < u16(DIAG_X_LINT_ASTRO_NO_DEPRECATED_ENTRY_RENDER))
+#assert(u16(DIAG_X_LINT_ASTRO_NO_DEPRECATED_ENTRY_RENDER) < u16(DIAG_X_LINT_ASTRO_NO_SET_HTML_DIRECTIVE))
+#assert(u16(DIAG_X_LINT_ASTRO_NO_SET_HTML_DIRECTIVE) < u16(DIAG_X_LINT_ASTRO_NO_CONFLICT_SET_DIRECTIVES))
+#assert(u16(DIAG_X_LINT_ASTRO_NO_CONFLICT_SET_DIRECTIVES) < u16(DIAG_X_LINT_TS_NO_FLOATING_PROMISES))
 #assert(u16(DIAG_X_LINT_TS_NO_FLOATING_PROMISES) < u16(DIAG_X_LINT_TS_NO_MISUSED_PROMISES))
 #assert(u16(DIAG_X_LINT_TS_NO_MISUSED_PROMISES) < u16(DIAG_X_LINT_TS_AWAIT_THENABLE))
 #assert(u16(DIAG_X_LINT_TS_AWAIT_THENABLE) < u16(DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION))
@@ -226,7 +238,7 @@ DIAG_X_LINT_PLUGIN_MAX          :: diag.Diag_Code(18999)
 #assert(u16(DIAG_X_LINT_PLUGIN_DEFAULT) < u16(DIAG_X_LINT_PLUGIN_MAX))
 #assert(u16(DIAG_X_LINT_PLUGIN_MAX) == LINT_CODE_MAX)
 
-// Dense identifier for all 89 configurable built-in lint rules (87 domain rules + 2 suppression meta rules).
+// Dense identifier for all 95 configurable built-in lint rules (93 domain rules + 2 suppression meta rules).
 Rule_Id :: enum u16 {
 	// JS/TS Correctness (18).
 	No_Undef,
@@ -286,7 +298,7 @@ Rule_Id :: enum u16 {
 	Perf_No_Delete,
 	Perf_No_Sync_Fs_In_Async,
 
-	// Web (24).
+	// Web (30).
 	Html_Require_Img_Alt,
 	Html_No_Duplicate_Id,
 	Css_No_Duplicate_Declarations,
@@ -311,6 +323,12 @@ Rule_Id :: enum u16 {
 	Svelte_No_Legacy_Options,
 	Astro_No_Unused_Define_Vars,
 	Astro_No_Non_Serializable_Client_Prop,
+	Astro_No_Deprecated_Astro_Glob,
+	Astro_No_Deprecated_View_Transitions,
+	Astro_No_Deprecated_Zod_Import,
+	Astro_No_Deprecated_Entry_Render,
+	Astro_No_Set_Html_Directive,
+	Astro_No_Conflict_Set_Directives,
 
 	// Type-Aware (8).
 	Ts_No_Floating_Promises,
@@ -336,7 +354,7 @@ Rule_Id :: enum u16 {
 	Unused_Unresolved_Imports,
 }
 
-#assert(len(Rule_Id) == 89)
+#assert(len(Rule_Id) == 95)
 
 Rule_Domain :: enum u8 {
 	JS,

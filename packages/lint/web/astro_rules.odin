@@ -1,8 +1,13 @@
 #+vet explicit-allocators
 package lint_web
 
+import "core:mem"
+import "core:slice"
+import "core:strings"
 import js_ast "mimir:ast"
+import "mimir:diag"
 import sp "mimir:span"
+import "mimir:str"
 import css_ast "mimir_css:ast"
 import lint_core "mimir_lint:core"
 import astro "../../astro"
@@ -10,12 +15,27 @@ import astro "../../astro"
 // =============================================================================
 // Astro Rules:
 // - astro/no-unused-define-vars           (X14601) — unused vars in <script>/<style define:vars={{ ... }}>
-// - astro/no-non-serializable-client-prop (X14602) — non-serializable props on client:* islands
-// Plus shared HTML5 & security rules on template elements/set:html, and CSS rules on <style>.
+// - astro/no-non-serializable-client-prop (X14602) — non-serializable props on client:* islands (inline + frontmatter bindings)
+// - astro/no-deprecated-view-transitions  (X14604) — ViewTransitions import from astro:transitions (atomic frontmatter+template safe fix)
+// - astro/no-set-html-directive           (X14607) — set:html XSS sink directive in Astro templates
+// - astro/no-conflict-set-directives      (X14608) — set:html + set:text conflict or set:* with meaningful children
+// Plus shared HTML5 & security rules on template elements, and CSS rules on <style>.
 // =============================================================================
 
 @(private = "file")
 MAX_ASTRO_WALK_DEPTH :: 512
+
+@(private = "file")
+_Fm_Non_Serializable_Entry :: struct {
+	name: string,
+	desc: string,
+}
+
+@(private = "file")
+_Fm_Non_Serializable_Cache :: struct {
+	items:   [dynamic]_Fm_Non_Serializable_Entry,
+	scanned: bool,
+}
 
 @(private = "package")
 _lint_astro_doc :: proc(ctx: ^Web_Ctx, doc: ^astro.Document) {
@@ -23,10 +43,12 @@ _lint_astro_doc :: proc(ctx: ^Web_Ctx, doc: ^astro.Document) {
 		return
 	}
 
-	// 1. Template walk (Astro client:* props + HTML5 rules + markup security rules).
+	// 1. Template walk (Astro client:* props, set:html / set:* conflicts, HTML5 & markup security rules).
 	ids: Id_Tracker
 	defer id_tracker_destroy(&ids)
-	_walk_astro_nodes(ctx, doc.children, &ids, 0)
+	fm_ns: _Fm_Non_Serializable_Cache
+	defer delete(fm_ns.items)
+	_walk_astro_nodes(ctx, doc, doc.children, &ids, &fm_ns, 0)
 
 	// 2. astro/no-unused-define-vars on <script> and <style> blocks.
 	if lint_core.rule_enabled(ctx.rules, .Astro_No_Unused_Define_Vars) && !ctx.stopped {
@@ -41,6 +63,14 @@ _lint_astro_doc :: proc(ctx: ^Web_Ctx, doc: ^astro.Document) {
 			}
 		}
 	}
+
+	// 3. astro/no-deprecated-view-transitions (atomic frontmatter + template safe multi-fix).
+	if lint_core.rule_enabled(ctx.rules, .Astro_No_Deprecated_View_Transitions) &&
+		!ctx.stopped &&
+		doc.frontmatter != nil &&
+		doc.frontmatter.program != nil {
+		_check_astro_view_transitions(ctx, doc)
+	}
 }
 
 // =============================================================================
@@ -50,8 +80,10 @@ _lint_astro_doc :: proc(ctx: ^Web_Ctx, doc: ^astro.Document) {
 @(private = "file")
 _walk_astro_nodes :: proc(
 	ctx: ^Web_Ctx,
+	doc: ^astro.Document,
 	nodes: []astro.Node,
 	ids: ^Id_Tracker,
+	fm_ns: ^_Fm_Non_Serializable_Cache,
 	depth: int,
 ) {
 	if ctx.stopped || depth > MAX_ASTRO_WALK_DEPTH {
@@ -62,76 +94,231 @@ _walk_astro_nodes :: proc(
 		if ctx.stopped {
 			return
 		}
-		#partial switch n in node {
-		case ^astro.Element:
-			if n == nil {
-				continue
-			}
-			_lint_astro_element(ctx, n, ids)
+		_walk_astro_single_node(ctx, doc, node, ids, fm_ns, depth)
+	}
+}
+
+@(private = "file")
+_walk_astro_single_node :: proc(
+	ctx: ^Web_Ctx,
+	doc: ^astro.Document,
+	node: astro.Node,
+	ids: ^Id_Tracker,
+	fm_ns: ^_Fm_Non_Serializable_Cache,
+	depth: int,
+) {
+	if ctx.stopped || depth > MAX_ASTRO_WALK_DEPTH {
+		return
+	}
+	#partial switch n in node {
+	case ^astro.Element:
+		if n == nil {
+			return
+		}
+		_lint_astro_element(ctx, n, ids)
+		if len(n.children) > 0 {
+			_walk_astro_nodes(ctx, doc, n.children, ids, fm_ns, depth + 1)
+		}
+
+	case ^astro.Component:
+		if n == nil {
+			return
+		}
+		_lint_astro_component(ctx, doc, n, fm_ns)
+		if len(n.children) > 0 {
+			_walk_astro_nodes(ctx, doc, n.children, ids, fm_ns, depth + 1)
+		}
+
+	case ^astro.Fragment:
+		if n != nil && len(n.children) > 0 {
+			_walk_astro_nodes(ctx, doc, n.children, ids, fm_ns, depth + 1)
+		}
+
+	case ^astro.Slot:
+		if n != nil {
+			_check_astro_set_directives(ctx, n.attrs, _has_meaningful_astro_children(n.children))
 			if len(n.children) > 0 {
-				_walk_astro_nodes(ctx, n.children, ids, depth + 1)
+				_walk_astro_nodes(ctx, doc, n.children, ids, fm_ns, depth + 1)
 			}
+		}
 
-		case ^astro.Component:
-			if n == nil {
-				continue
-			}
-			_lint_astro_component(ctx, n)
-			if len(n.children) > 0 {
-				_walk_astro_nodes(ctx, n.children, ids, depth + 1)
-			}
+	case ^astro.Script_Block:
+		if n != nil {
+			_check_astro_set_directives(ctx, n.attrs, len(ascii_trim_space(n.raw)) > 0)
+		}
 
-		case ^astro.Fragment:
-			if n != nil && len(n.children) > 0 {
-				_walk_astro_nodes(ctx, n.children, ids, depth + 1)
-			}
+	case ^astro.Style_Block:
+		if n != nil {
+			_check_astro_set_directives(ctx, n.attrs, len(ascii_trim_space(n.raw)) > 0)
+		}
 
-		case ^astro.Slot:
-			if n != nil {
-				_check_astro_set_html_attrs(ctx, n.attrs)
-				if len(n.children) > 0 {
-					_walk_astro_nodes(ctx, n.children, ids, depth + 1)
-				}
+	case ^astro.Expression:
+		if n != nil {
+			if len(n.implicit_children) > 0 {
+				_walk_astro_nodes(ctx, doc, n.implicit_children, ids, fm_ns, depth + 1)
 			}
-
-		case ^astro.Script_Block:
-			if n != nil {
-				_check_astro_set_html_attrs(ctx, n.attrs)
-			}
-
-		case ^astro.Style_Block:
-			if n != nil {
-				_check_astro_set_html_attrs(ctx, n.attrs)
-			}
-
-		case ^astro.Expression:
-			if n != nil && len(n.implicit_children) > 0 {
-				_walk_astro_nodes(ctx, n.implicit_children, ids, depth + 1)
+			if n.expr != nil {
+				_walk_astro_expr_host_nodes(ctx, doc, n.expr, ids, fm_ns, depth + 1)
 			}
 		}
 	}
 }
 
 @(private = "file")
-_check_astro_set_html_attrs :: proc(ctx: ^Web_Ctx, attrs: []astro.Attr_Item) {
-	if !lint_core.rule_enabled(ctx.rules, .Security_No_Inner_Html) || ctx.stopped {
+_walk_astro_expr_host_nodes :: proc(
+	ctx: ^Web_Ctx,
+	doc: ^astro.Document,
+	expr: js_ast.Expr,
+	ids: ^Id_Tracker,
+	fm_ns: ^_Fm_Non_Serializable_Cache,
+	depth: int,
+) {
+	if expr == nil || ctx.stopped || depth > MAX_ASTRO_WALK_DEPTH {
 		return
 	}
+	if he, is_host := expr.(^js_ast.Host_Expr); is_host {
+		if child, ok := astro.host_expr_to_node(he); ok {
+			_walk_astro_single_node(ctx, doc, child, ids, fm_ns, depth)
+		}
+		return
+	}
+	// Fast path: leaf literals/identifiers cannot contain Host_Expr.
+	#partial switch _ in expr {
+	case ^js_ast.Ident_Ref, ^js_ast.Boolean_Literal, ^js_ast.Null_Literal,
+	     ^js_ast.Numeric_Literal, ^js_ast.String_Literal, ^js_ast.This_Expr:
+		return
+	}
+
+	Bridge :: struct {
+		ctx:   ^Web_Ctx,
+		doc:   ^astro.Document,
+		ids:   ^Id_Tracker,
+		fm_ns: ^_Fm_Non_Serializable_Cache,
+		depth: int,
+	}
+	b := Bridge{ctx = ctx, doc = doc, ids = ids, fm_ns = fm_ns, depth = depth}
+	wctx: js_ast.Walk_Ctx
+	wctx.user_data = &b
+	js_v := js_ast.Visitor{
+		kind_filter = {.Host_Expr},
+		enter_node = proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
+			br := (^Bridge)(wctx.user_data)
+			if br.ctx.stopped {
+				return .Stop
+			}
+			if he, ok := node.(^js_ast.Host_Expr); ok {
+				if child, has_child := astro.host_expr_to_node(he); has_child {
+					_walk_astro_single_node(br.ctx, br.doc, child, br.ids, br.fm_ns, br.depth)
+				}
+			}
+			return .Continue
+		},
+	}
+	js_ast.walk_expr(expr, &js_v, &wctx)
+}
+
+// =============================================================================
+// Rules:
+// - astro/no-set-html-directive      (X14607)
+// - astro/no-conflict-set-directives (X14608)
+// =============================================================================
+
+@(private = "file")
+_check_astro_set_directives :: proc(
+	ctx: ^Web_Ctx,
+	attrs: []astro.Attr_Item,
+	has_meaningful_children: bool,
+) {
+	if ctx.stopped || len(attrs) == 0 {
+		return
+	}
+	check_html := lint_core.rule_enabled(ctx.rules, .Astro_No_Set_Html_Directive)
+	check_conflict := lint_core.rule_enabled(ctx.rules, .Astro_No_Conflict_Set_Directives)
+	if !check_html && !check_conflict {
+		return
+	}
+
+	first_set: ^astro.Directive = nil
+	reported_pair_conflict := false
+
 	for item in attrs {
-		if dir, is_dir := item.(^astro.Directive); is_dir && dir != nil && dir.prefix == .Set_Html {
+		dir, is_dir := item.(^astro.Directive)
+		if !is_dir || dir == nil {
+			continue
+		}
+		if dir.prefix != .Set_Html && dir.prefix != .Set_Text {
+			continue
+		}
+
+		if dir.prefix == .Set_Html && check_html {
 			emit_rule(
 				ctx,
-				.Security_No_Inner_Html,
+				.Astro_No_Set_Html_Directive,
 				dir.span,
 				found = "set:html",
 				hint  = "avoid set:html with untrusted input; sanitize HTML before injecting into the DOM",
 			)
 		}
+
+		if check_conflict {
+			if first_set == nil {
+				first_set = dir
+			} else if !reported_pair_conflict && dir.prefix != first_set.prefix {
+				reported_pair_conflict = true
+				emit_rule(
+					ctx,
+					.Astro_No_Conflict_Set_Directives,
+					dir.span,
+					found           = dir.full_name,
+					expected        = "at most one of set:html or set:text",
+					hint            = "cannot use both set:html and set:text on the same element",
+					prev_span       = first_set.span,
+					prev_label_text = "first set:* directive here",
+				)
+			}
+		}
 	}
+
+	if check_conflict && first_set != nil && has_meaningful_children {
+		emit_rule(
+			ctx,
+			.Astro_No_Conflict_Set_Directives,
+			first_set.span,
+			found    = first_set.full_name,
+			expected = "empty or self-closing tag",
+			hint     = "elements with set:html or set:text cannot have children; child content is overwritten by Astro",
+		)
+	}
+}
+
+// FP GUARD: Ignore pure-whitespace Text nodes, Comment nodes, and empty/comment-only Expression nodes.
+@(private = "file", require_results)
+_has_meaningful_astro_children :: proc "contextless" (children: []astro.Node) -> bool {
+	for ch in children {
+		#partial switch c in ch {
+		case ^astro.Text:
+			if c != nil && len(ascii_trim_space(c.raw)) > 0 {
+				return true
+			}
+		case ^astro.Comment:
+			continue
+		case ^astro.Expression:
+			if c != nil && !c.is_empty && !c.is_comment_only {
+				return true
+			}
+		case:
+			if ch != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file")
 _lint_astro_element :: proc(ctx: ^Web_Ctx, elem: ^astro.Element, ids: ^Id_Tracker) {
+	_check_astro_set_directives(ctx, elem.attrs, _has_meaningful_astro_children(elem.children))
+
 	is_img := elem.ns == .HTML && elem.name_lower == "img"
 	is_link := elem.ns == .HTML && (elem.name_lower == "a" || elem.name_lower == "area")
 
@@ -156,19 +343,6 @@ _lint_astro_element :: proc(ctx: ^Web_Ctx, elem: ^astro.Element, ids: ^Id_Tracke
 			if is_link && it != nil && ascii_ieq(it.name, "rel") {
 				has_rel = true
 				rel_safe = true
-			}
-
-		case ^astro.Directive:
-			if it != nil && it.prefix == .Set_Html {
-				if lint_core.rule_enabled(ctx.rules, .Security_No_Inner_Html) {
-					emit_rule(
-						ctx,
-						.Security_No_Inner_Html,
-						it.span,
-						found = "set:html",
-						hint  = "avoid set:html with untrusted input; sanitize HTML before injecting into the DOM",
-					)
-				}
 			}
 
 		case ^astro.Attribute:
@@ -240,21 +414,19 @@ _lint_astro_element :: proc(ctx: ^Web_Ctx, elem: ^astro.Element, ids: ^Id_Tracke
 // =============================================================================
 
 @(private = "file")
-_lint_astro_component :: proc(ctx: ^Web_Ctx, comp: ^astro.Component) {
+_lint_astro_component :: proc(
+	ctx: ^Web_Ctx,
+	doc: ^astro.Document,
+	comp: ^astro.Component,
+	fm_ns: ^_Fm_Non_Serializable_Cache,
+) {
+	_check_astro_set_directives(ctx, comp.attrs, _has_meaningful_astro_children(comp.children))
+
 	has_client_directive := false
 	for item in comp.attrs {
-		if dir, is_dir := item.(^astro.Directive); is_dir && dir != nil {
-			if dir.prefix == .Client {
-				has_client_directive = true
-			} else if dir.prefix == .Set_Html && lint_core.rule_enabled(ctx.rules, .Security_No_Inner_Html) {
-				emit_rule(
-					ctx,
-					.Security_No_Inner_Html,
-					dir.span,
-					found = "set:html",
-					hint  = "avoid set:html with untrusted input; sanitize HTML before injecting into the DOM",
-				)
-			}
+		if dir, is_dir := item.(^astro.Directive); is_dir && dir != nil && dir.prefix == .Client {
+			has_client_directive = true
+			break
 		}
 	}
 
@@ -263,26 +435,242 @@ _lint_astro_component :: proc(ctx: ^Web_Ctx, comp: ^astro.Component) {
 		return
 	}
 
-	for item in comp.attrs {
-		attr, is_attr := item.(^astro.Attribute)
-		if !is_attr || attr == nil || attr.value_kind != .Expression || attr.expr == nil {
-			continue
-		}
-		if kind_desc, bad := _classify_non_serializable_expr(attr.expr, 0); bad {
-			emit_rule(
-				ctx,
-				.Astro_No_Non_Serializable_Client_Prop,
-				attr.span,
-				found = kind_desc,
-				hint  = "props passed to Astro client:* island components must be serializable across the server/client boundary",
-			)
+	// Lazily scan frontmatter top-level non-serializable bindings once per document with client:* islands.
+	if !fm_ns.scanned {
+		fm_ns.scanned = true
+		if doc != nil && doc.frontmatter != nil && doc.frontmatter.program != nil {
+			_scan_fm_non_serializable(fm_ns, doc.frontmatter.program, ctx.tmp_alloc)
 		}
 	}
+
+	fm_entries := fm_ns.items[:]
+	for item in comp.attrs {
+		#partial switch it in item {
+		case ^astro.Attribute:
+			if it == nil || it.value_kind != .Expression || it.expr == nil {
+				continue
+			}
+			if kind_desc, bad := _classify_non_serializable_expr(it.expr, fm_entries, 0); bad {
+				emit_rule(
+					ctx,
+					.Astro_No_Non_Serializable_Client_Prop,
+					it.span,
+					found = kind_desc,
+					hint  = "props passed to Astro client:* island components must be serializable across the server/client boundary",
+				)
+			}
+		case ^astro.Shorthand_Attribute:
+			if it == nil || it.expr == nil {
+				continue
+			}
+			if kind_desc, bad := _classify_non_serializable_expr(it.expr, fm_entries, 0); bad {
+				emit_rule(
+					ctx,
+					.Astro_No_Non_Serializable_Client_Prop,
+					it.span,
+					found = kind_desc,
+					hint  = "props passed to Astro client:* island components must be serializable across the server/client boundary",
+				)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_scan_fm_non_serializable :: proc(
+	cache: ^_Fm_Non_Serializable_Cache,
+	prog: ^js_ast.Program,
+	alloc: mem.Allocator,
+) {
+	if prog == nil || len(prog.body) == 0 {
+		return
+	}
+	for stmt in prog.body {
+		#partial switch s in stmt {
+		case ^js_ast.Function_Node:
+			if s != nil && !(.Declare in s.flags) && s.body != nil && s.name != nil {
+				_fm_ns_record(cache, s.name.name, "function", alloc)
+			}
+		case ^js_ast.Class_Node:
+			if s != nil && !(.Declare in s.flags) && s.name != nil {
+				_fm_ns_record(cache, s.name.name, "class", alloc)
+			}
+		case ^js_ast.Variable_Declaration:
+			_scan_fm_var_decl_non_serializable(cache, prog, s, alloc)
+		case ^js_ast.Export_Declaration:
+			if s == nil {
+				continue
+			}
+			#partial switch d in s.declaration {
+			case ^js_ast.Function_Node:
+				if d != nil && !(.Declare in d.flags) && d.body != nil && d.name != nil {
+					_fm_ns_record(cache, d.name.name, "function", alloc)
+				}
+			case ^js_ast.Class_Node:
+				if d != nil && !(.Declare in d.flags) && d.name != nil {
+					_fm_ns_record(cache, d.name.name, "class", alloc)
+				}
+			case ^js_ast.Variable_Declaration:
+				_scan_fm_var_decl_non_serializable(cache, prog, d, alloc)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_scan_fm_var_decl_non_serializable :: proc(
+	cache: ^_Fm_Non_Serializable_Cache,
+	prog: ^js_ast.Program,
+	decl: ^js_ast.Variable_Declaration,
+	alloc: mem.Allocator,
+) {
+	if decl == nil || decl.declare {
+		return
+	}
+	for &vd in decl.declarations {
+		if vd.init == nil {
+			continue
+		}
+		id, is_id := vd.binding.(^js_ast.Binding_Ident)
+		if !is_id || id == nil || len(id.name) == 0 {
+			continue
+		}
+		desc, bad := _classify_non_serializable_expr(vd.init, cache.items[:], 0)
+		if !bad {
+			continue
+		}
+		// FP GUARD: Only trust `const`, or `let`/`var` bindings never reassigned in frontmatter.
+		if decl.kind != .Const {
+			if _ident_reassigned_in_program(prog, id.name) {
+				continue
+			}
+		}
+		_fm_ns_record(cache, id.name, desc, alloc)
+	}
+}
+
+@(private = "file")
+_fm_ns_record :: proc(
+	cache: ^_Fm_Non_Serializable_Cache,
+	name: string,
+	desc: string,
+	alloc: mem.Allocator,
+) {
+	if len(name) == 0 {
+		return
+	}
+	for &it in cache.items {
+		if it.name == name {
+			it.desc = desc
+			return
+		}
+	}
+	if cap(cache.items) == 0 {
+		items, err := make([dynamic]_Fm_Non_Serializable_Entry, 0, 8, alloc)
+		if err != .None {
+			return
+		}
+		cache.items = items
+	}
+	_, _ = append(&cache.items, _Fm_Non_Serializable_Entry{name = name, desc = desc})
+}
+
+@(private = "file", require_results)
+_ident_reassigned_in_program :: proc(prog: ^js_ast.Program, name: string) -> bool {
+	if prog == nil || len(name) == 0 {
+		return false
+	}
+	State :: struct {
+		target:     string,
+		reassigned: bool,
+	}
+	st := State{target = name}
+	wctx: js_ast.Walk_Ctx
+	wctx.user_data = &st
+
+	v := js_ast.Visitor{
+		enter_node = proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
+			s := (^State)(wctx.user_data)
+			#partial switch n in node {
+			case ^js_ast.Assignment_Expr:
+				if n != nil && _assign_target_mentions_ident(n.left, s.target) {
+					s.reassigned = true
+					return .Stop
+				}
+			case ^js_ast.Update_Expr:
+				if n != nil {
+					if id, ok := n.argument.(^js_ast.Ident_Ref); ok && id != nil && id.name == s.target {
+						s.reassigned = true
+						return .Stop
+					}
+				}
+			}
+			return .Continue
+		},
+	}
+	js_ast.walk_program(prog, &v, &wctx)
+	return st.reassigned
+}
+
+@(private = "file", require_results)
+_assign_target_mentions_ident :: proc "contextless" (target: js_ast.Assign_Target, name: string) -> bool {
+	#partial switch t in target {
+	case ^js_ast.Ident_Ref:
+		return t != nil && t.name == name
+	case ^js_ast.Array_Assign_Target:
+		if t != nil {
+			for elem in t.elements {
+				switch el in elem {
+				case ^js_ast.Elision:
+				case ^js_ast.Assign_Target_With_Default:
+					if el != nil && _assign_target_mentions_ident(el.binding, name) {
+						return true
+					}
+				case js_ast.Assign_Target:
+					if _assign_target_mentions_ident(el, name) {
+						return true
+					}
+				}
+			}
+			if t.rest != nil && _assign_target_mentions_ident(t.rest.target, name) {
+				return true
+			}
+		}
+	case ^js_ast.Object_Assign_Target:
+		if t != nil {
+			for prop in t.properties {
+				switch p in prop {
+				case ^js_ast.Assign_Target_Property_Ident:
+					if p != nil && p.binding != nil && p.binding.name == name {
+						return true
+					}
+				case ^js_ast.Assign_Target_Property_Property:
+					if p != nil {
+						switch b in p.binding {
+						case ^js_ast.Assign_Target_With_Default:
+							if b != nil && _assign_target_mentions_ident(b.binding, name) {
+								return true
+							}
+						case js_ast.Assign_Target:
+							if _assign_target_mentions_ident(b, name) {
+								return true
+							}
+						}
+					}
+				}
+			}
+			if t.rest != nil && _assign_target_mentions_ident(t.rest.target, name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)
 _classify_non_serializable_expr :: proc "contextless" (
 	expr: js_ast.Expr,
+	fm_entries: []_Fm_Non_Serializable_Entry,
 	depth: int,
 ) -> (desc: string, bad: bool) {
 	if expr == nil || depth > 8 {
@@ -290,6 +678,15 @@ _classify_non_serializable_expr :: proc "contextless" (
 	}
 	e := _unwrap_js_expr(expr)
 	#partial switch v in e {
+	case ^js_ast.Ident_Ref:
+		if v != nil {
+			for entry in fm_entries {
+				if entry.name == v.name {
+					return entry.desc, true
+				}
+			}
+		}
+
 	case ^js_ast.Arrow_Function_Expr:
 		return "arrow function", true
 
@@ -332,7 +729,7 @@ _classify_non_serializable_expr :: proc "contextless" (
 				switch p in prop {
 				case ^js_ast.Object_Property:
 					if p != nil {
-						if d, ok := _classify_non_serializable_expr(p.value, depth + 1); ok {
+						if d, ok := _classify_non_serializable_expr(p.value, fm_entries, depth + 1); ok {
 							return d, true
 						}
 					}
@@ -350,7 +747,7 @@ _classify_non_serializable_expr :: proc "contextless" (
 		if v != nil {
 			for elem in v.elements {
 				if ee, ee_ok := js_ast.array_elem_as_expr(elem); ee_ok && ee != nil {
-					if d, ok := _classify_non_serializable_expr(ee, depth + 1); ok {
+					if d, ok := _classify_non_serializable_expr(ee, fm_entries, depth + 1); ok {
 						return d, true
 					}
 				}
@@ -358,6 +755,486 @@ _classify_non_serializable_expr :: proc "contextless" (
 		}
 	}
 	return "", false
+}
+
+// =============================================================================
+// Rule: astro/no-deprecated-view-transitions (X14604) — .astro Atomic Handler
+// =============================================================================
+
+@(private = "file")
+_check_astro_view_transitions :: proc(ctx: ^Web_Ctx, doc: ^astro.Document) {
+	prog := doc.frontmatter.program
+	for stmt in prog.body {
+		if ctx.stopped {
+			return
+		}
+		imp, is_imp := stmt.(^js_ast.Import_Declaration)
+		if !is_imp || imp == nil || imp.source == nil {
+			continue
+		}
+		mod_spec, ok := _js_string_lit_utf8(imp.source)
+		if !ok || mod_spec != "astro:transitions" {
+			continue
+		}
+
+		for spec in imp.specifiers {
+			sp_item, is_named := spec.(^js_ast.Import_Specifier)
+			if !is_named || sp_item == nil {
+				continue
+			}
+			imp_name, imp_span, is_str_lit := _js_module_export_name_info(sp_item.imported)
+			if imp_name != "ViewTransitions" {
+				continue
+			}
+
+			is_aliased := sp_item.local != nil && (sp_item.local.name != "ViewTransitions" || imp_span != sp_item.local.span)
+
+			// Case A (aliased import): local binding unchanged -> 100% safe single inline edit!
+			if is_aliased {
+				has_fix := false
+				fix_edit: diag.Fix_Edit
+				if sp.is_valid(imp_span) {
+					if raw, r_ok := slice_span(ctx, imp_span); r_ok {
+						if !is_str_lit && raw == "ViewTransitions" {
+							has_fix = true
+							fix_edit = diag.Fix_Edit{span = imp_span, replacement = "ClientRouter"}
+						} else if is_str_lit && len(raw) >= 2 && (raw[0] == '"' || raw[0] == '\'') && raw[len(raw) - 1] == raw[0] {
+							has_fix = true
+							fix_edit = diag.Fix_Edit{
+								span        = imp_span,
+								replacement = "\"ClientRouter\"" if raw[0] == '"' else "'ClientRouter'",
+							}
+						}
+					}
+				}
+				emit_rule(
+					ctx,
+					.Astro_No_Deprecated_View_Transitions,
+					sp_item.span,
+					found      = "ViewTransitions",
+					expected   = "ClientRouter",
+					hint       = "ViewTransitions was renamed to ClientRouter in Astro 5; import { ClientRouter } from \"astro:transitions\" instead",
+					fix_edit   = fix_edit,
+					has_fix    = has_fix,
+					fix_safety = .Safe,
+				)
+				continue
+			}
+
+			// Case B (unaliased import in .astro): atomic Fix_Multi renaming import + template tags
+			// ONLY when ClientRouter is unbound and ViewTransitions is not referenced in JS expressions.
+			can_fix := !is_str_lit && sp.is_valid(imp_span)
+			if can_fix {
+				if raw, r_ok := slice_span(ctx, imp_span); !r_ok || raw != "ViewTransitions" {
+					can_fix = false
+				}
+			}
+			if can_fix {
+				can_fix = _astro_vt_frontmatter_safe_to_rename(prog, sp_item)
+			}
+
+			edits: [dynamic]diag.Fix_Edit
+			defer delete(edits)
+
+			if can_fix {
+				if ed_buf, alloc_err := make([dynamic]diag.Fix_Edit, 0, 8, ctx.tmp_alloc); alloc_err == .None {
+					edits = ed_buf
+					_, _ = append(&edits, diag.Fix_Edit{span = imp_span, replacement = "ClientRouter"})
+					can_fix = _astro_vt_collect_template_edits(ctx, doc, &edits)
+				} else {
+					can_fix = false
+				}
+			}
+
+			if can_fix && len(edits) > 0 {
+				slice.sort_by(edits[:], _fix_edit_less)
+				for i in 1 ..< len(edits) {
+					if edits[i - 1].span.end > edits[i].span.start {
+						can_fix = false
+						break
+					}
+				}
+			}
+
+			if can_fix && len(edits) > 0 {
+				emit_rule_multi_fix(
+					ctx,
+					.Astro_No_Deprecated_View_Transitions,
+					sp_item.span,
+					edits[:],
+					found      = "ViewTransitions",
+					expected   = "ClientRouter",
+					hint       = "ViewTransitions was renamed to ClientRouter in Astro 5; import { ClientRouter } from \"astro:transitions\" instead",
+					fix_safety = .Safe,
+				)
+			} else {
+				emit_rule(
+					ctx,
+					.Astro_No_Deprecated_View_Transitions,
+					sp_item.span,
+					found    = "ViewTransitions",
+					expected = "ClientRouter",
+					hint     = "ViewTransitions was renamed to ClientRouter in Astro 5; import { ClientRouter } from \"astro:transitions\" instead",
+				)
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_astro_vt_frontmatter_safe_to_rename :: proc(
+	prog: ^js_ast.Program,
+	target_spec: ^js_ast.Import_Specifier,
+) -> bool {
+	if prog == nil || target_spec == nil {
+		return false
+	}
+
+	target_imp_ref, _ := target_spec.imported.(^js_ast.Ident_Ref)
+	State :: struct {
+		target_local:   ^js_ast.Binding_Ident,
+		target_imp_ref: ^js_ast.Ident_Ref,
+		unsafe:         bool,
+	}
+	st := State{
+		target_local   = target_spec.local,
+		target_imp_ref = target_imp_ref,
+	}
+
+	wctx: js_ast.Walk_Ctx
+	wctx.user_data = &st
+	v := js_ast.Visitor{
+		enter_node = proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
+			s := (^State)(wctx.user_data)
+			#partial switch n in node {
+			case ^js_ast.Binding_Ident:
+				if n == nil || n == s.target_local {
+					return .Continue
+				}
+				if n.name == "ClientRouter" || n.name == "ViewTransitions" {
+					s.unsafe = true
+					return .Stop
+				}
+			case ^js_ast.Ident_Ref:
+				if n == nil || n == s.target_imp_ref {
+					return .Continue
+				}
+				if n.name == "ClientRouter" || n.name == "ViewTransitions" {
+					s.unsafe = true
+					return .Stop
+				}
+			case ^js_ast.Ts_Type_Reference:
+				if n != nil && (n.ident.name == "ClientRouter" || n.ident.name == "ViewTransitions") {
+					s.unsafe = true
+					return .Stop
+				}
+			}
+			return .Continue
+		},
+	}
+	js_ast.walk_program(prog, &v, &wctx)
+	if st.unsafe {
+		return false
+	}
+
+	// Extra guard: explicitly inspect top-level Export_Named_Declaration specifiers.
+	for stmt in prog.body {
+		if exp, is_exp := stmt.(^js_ast.Export_Named_Declaration); is_exp && exp != nil {
+			for sp_it in exp.specifiers {
+				if sp_it == nil {
+					continue
+				}
+				name, _, _ := _js_module_export_name_info(sp_it.local)
+				if name == "ViewTransitions" || name == "ClientRouter" {
+					return false
+				}
+			}
+		}
+	}
+
+	return true
+}
+
+@(private = "file", require_results)
+_astro_vt_collect_template_edits :: proc(
+	ctx: ^Web_Ctx,
+	doc: ^astro.Document,
+	edits: ^[dynamic]diag.Fix_Edit,
+) -> bool {
+	// Guard: ensure no <script> block references ViewTransitions or ClientRouter.
+	for sc in doc.scripts {
+		if sc == nil {
+			continue
+		}
+		if sc.program != nil {
+			if _js_program_mentions_vt_or_cr(sc.program) {
+				return false
+			}
+		} else if len(sc.raw) > 0 {
+			if strings.contains(sc.raw, "ViewTransitions") || strings.contains(sc.raw, "ClientRouter") {
+				return false
+			}
+		}
+	}
+
+	Collect_Ctx :: struct {
+		ctx:    ^Web_Ctx,
+		edits:  ^[dynamic]diag.Fix_Edit,
+		unsafe: bool,
+	}
+	cctx := Collect_Ctx{ctx = ctx, edits = edits}
+
+	v := astro.Visitor{
+		user_data = &cctx,
+		enter = proc(v: ^astro.Visitor, node: astro.Node, depth: u32) -> astro.Walk_Action {
+			_ = depth
+			c := (^Collect_Ctx)(v.user_data)
+			if c.unsafe {
+				return .Stop
+			}
+			#partial switch n in node {
+			case ^astro.Component:
+				if n == nil {
+					return .Continue
+				}
+				if n.name == "ClientRouter" {
+					c.unsafe = true
+					return .Stop
+				}
+				if n.is_member_expr && strings.has_prefix(n.name, "ViewTransitions.") {
+					c.unsafe = true
+					return .Stop
+				}
+				if n.name == "ViewTransitions" && !n.is_member_expr {
+					if !sp.is_valid(n.name_span) {
+						c.unsafe = true
+						return .Stop
+					}
+					if raw, r_ok := slice_span(c.ctx, n.name_span); !r_ok || raw != "ViewTransitions" {
+						c.unsafe = true
+						return .Stop
+					}
+					if _, a_err := append(c.edits, diag.Fix_Edit{span = n.name_span, replacement = "ClientRouter"}); a_err != .None {
+						c.unsafe = true
+						return .Stop
+					}
+					if !n.is_self_closing {
+						close_name_span, ok_cl := _find_close_tag_name_span(c.ctx, n.close_span, "ViewTransitions")
+						if !ok_cl {
+							c.unsafe = true
+							return .Stop
+						}
+						if _, a_err := append(c.edits, diag.Fix_Edit{span = close_name_span, replacement = "ClientRouter"}); a_err != .None {
+							c.unsafe = true
+							return .Stop
+						}
+					}
+				}
+				if _astro_attrs_mention_vt_or_cr(n.attrs) {
+					c.unsafe = true
+					return .Stop
+				}
+			case ^astro.Element:
+				if n != nil && _astro_attrs_mention_vt_or_cr(n.attrs) {
+					c.unsafe = true
+					return .Stop
+				}
+			case ^astro.Slot:
+				if n != nil && _astro_attrs_mention_vt_or_cr(n.attrs) {
+					c.unsafe = true
+					return .Stop
+				}
+			case ^astro.Script_Block:
+				if n != nil && _astro_attrs_mention_vt_or_cr(n.attrs) {
+					c.unsafe = true
+					return .Stop
+				}
+			case ^astro.Style_Block:
+				if n != nil && _astro_attrs_mention_vt_or_cr(n.attrs) {
+					c.unsafe = true
+					return .Stop
+				}
+			case ^astro.Expression:
+				if n != nil && n.expr != nil && _js_expr_mentions_vt_or_cr(n.expr) {
+					c.unsafe = true
+					return .Stop
+				}
+			}
+			return .Continue
+		},
+	}
+
+	astro.walk_document(doc, &v)
+	return !cctx.unsafe
+}
+
+@(private = "file", require_results)
+_find_close_tag_name_span :: proc "contextless" (
+	ctx: ^Web_Ctx,
+	close_span: sp.Span,
+	expected_name: string,
+) -> (sp.Span, bool) {
+	raw, ok := slice_span(ctx, close_span)
+	if !ok || len(raw) < len(expected_name) + 3 {
+		return sp.SPAN_NONE, false
+	}
+	if raw[0] != '<' || raw[1] != '/' {
+		return sp.SPAN_NONE, false
+	}
+	i := 2
+	for i < len(raw) && is_ascii_ws(raw[i]) {
+		i += 1
+	}
+	end := i + len(expected_name)
+	if end >= len(raw) || raw[i:end] != expected_name {
+		return sp.SPAN_NONE, false
+	}
+	next_ch := raw[end]
+	if next_ch != '>' && !is_ascii_ws(next_ch) {
+		return sp.SPAN_NONE, false
+	}
+	return sp.from_bounds(close_span.start + u32(i), close_span.start + u32(end)), true
+}
+
+@(private = "file", require_results)
+_astro_attrs_mention_vt_or_cr :: proc(attrs: []astro.Attr_Item) -> bool {
+	for item in attrs {
+		switch it in item {
+		case ^astro.Attribute:
+			if it != nil && it.expr != nil && _js_expr_mentions_vt_or_cr(it.expr) {
+				return true
+			}
+		case ^astro.Directive:
+			if it != nil && it.expr != nil && _js_expr_mentions_vt_or_cr(it.expr) {
+				return true
+			}
+		case ^astro.Spread_Attribute:
+			if it != nil && it.expr != nil && _js_expr_mentions_vt_or_cr(it.expr) {
+				return true
+			}
+		case ^astro.Shorthand_Attribute:
+			if it != nil {
+				if it.name == "ViewTransitions" || it.name == "ClientRouter" {
+					return true
+				}
+				if it.expr != nil && _js_expr_mentions_vt_or_cr(it.expr) {
+					return true
+				}
+			}
+		case ^astro.Tag_Comment:
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_js_expr_mentions_vt_or_cr :: proc(expr: js_ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	State :: struct {
+		found: bool,
+	}
+	st: State
+	wctx: js_ast.Walk_Ctx
+	wctx.user_data = &st
+	v := js_ast.Visitor{
+		enter_node = proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
+			s := (^State)(wctx.user_data)
+			#partial switch n in node {
+			case ^js_ast.Ident_Ref:
+				if n != nil && (n.name == "ViewTransitions" || n.name == "ClientRouter") {
+					s.found = true
+					return .Stop
+				}
+			case ^js_ast.Binding_Ident:
+				if n != nil && (n.name == "ViewTransitions" || n.name == "ClientRouter") {
+					s.found = true
+					return .Stop
+				}
+			case ^js_ast.Ts_Type_Reference:
+				if n != nil && (n.ident.name == "ViewTransitions" || n.ident.name == "ClientRouter") {
+					s.found = true
+					return .Stop
+				}
+			}
+			return .Continue
+		},
+	}
+	js_ast.walk_expr(expr, &v, &wctx)
+	return st.found
+}
+
+@(private = "file", require_results)
+_js_program_mentions_vt_or_cr :: proc(prog: ^js_ast.Program) -> bool {
+	if prog == nil {
+		return false
+	}
+	State :: struct {
+		found: bool,
+	}
+	st: State
+	wctx: js_ast.Walk_Ctx
+	wctx.user_data = &st
+	v := js_ast.Visitor{
+		enter_node = proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
+			s := (^State)(wctx.user_data)
+			#partial switch n in node {
+			case ^js_ast.Ident_Ref:
+				if n != nil && (n.name == "ViewTransitions" || n.name == "ClientRouter") {
+					s.found = true
+					return .Stop
+				}
+			case ^js_ast.Binding_Ident:
+				if n != nil && (n.name == "ViewTransitions" || n.name == "ClientRouter") {
+					s.found = true
+					return .Stop
+				}
+			}
+			return .Continue
+		},
+	}
+	js_ast.walk_program(prog, &v, &wctx)
+	return st.found
+}
+
+@(private = "file", require_results)
+_js_string_lit_utf8 :: #force_inline proc "contextless" (lit: ^js_ast.String_Literal) -> (string, bool) {
+	if lit == nil || .Has_Lone_Surrogate in lit.flags {
+		return "", false
+	}
+	return str.js_str_as_utf8(lit.value)
+}
+
+@(private = "file", require_results)
+_js_module_export_name_info :: proc "contextless" (
+	n: js_ast.Module_Export_Name,
+) -> (name: string, span: sp.Span, is_str_lit: bool) {
+	switch v in n {
+	case ^js_ast.Ident_Name:
+		if v != nil {
+			return v.name, v.span, false
+		}
+	case ^js_ast.Ident_Ref:
+		if v != nil {
+			return v.name, v.span, false
+		}
+	case ^js_ast.String_Literal:
+		if v != nil {
+			if s, ok := _js_string_lit_utf8(v); ok {
+				return s, v.span, true
+			}
+		}
+	}
+	return "", sp.SPAN_NONE, false
+}
+
+@(private = "file")
+_fix_edit_less :: proc(a, b: diag.Fix_Edit) -> bool {
+	if a.span.start != b.span.start {
+		return a.span.start < b.span.start
+	}
+	return a.span.end < b.span.end
 }
 
 // =============================================================================

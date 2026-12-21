@@ -12,7 +12,7 @@ import html "../../html"
 // - html/no-duplicate-id     (X14002) — skip empty & dynamic id; secondary label to first declaration
 // - security/no-unsafe-href  (X11005) — javascript:, vbscript:, data:text/html on href/src/action/formaction/xlink:href
 // - security/no-target-blank (X11008) — target="_blank" without rel containing noopener/noreferrer + .Safe fix
-// - security/no-inner-html   (X11004) — emitted by Svelte {@html} and Astro set:html
+// - security/no-inner-html   (X11004) — emitted by Svelte {@html}
 // =============================================================================
 
 @(private = "file")

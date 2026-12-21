@@ -53,7 +53,7 @@ Required only when running `mimir fmt`.
 
 ### `[lint]` (optional, opt-in; overridable)
 
-Required only when running `mimir lint` (except `--list-rules`). Strict-by-default with zero presets: all 67 built-in rules are active unless overridden under `[lint.rules]`.
+Required only when running `mimir lint` (except `--list-rules`). Strict-by-default with zero presets: all 95 built-in rules are active unless overridden under `[lint.rules]`.
 
 | Key | Type | Required | Overridable | Description |
 |---|---|---|---|---|

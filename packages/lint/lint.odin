@@ -167,7 +167,7 @@ _LINT_AUTO_MAX_WORKERS :: 8
 @(private = "file")
 _LINT_FALLBACK_CORES :: 4
 
-// Return strict default File_Lint_Options (all 67 built-in rules at default severity, all parts active).
+// Return strict default File_Lint_Options (all 95 built-in rules at default severity, all parts active).
 @(require_results)
 default_file_lint_options :: proc "contextless" () -> File_Lint_Options {
 	return File_Lint_Options{
@@ -647,11 +647,12 @@ _lint_file_source_with_arena :: proc(
 					fm.raw,
 					&sf,
 					lint_js.JS_Lint_Options{
-						rules         = &rules_local,
-						extra_globals = ASTRO_FRONTMATTER_GLOBALS[:],
-						base_offset   = 0,
-						is_embedded   = true,
-						is_ts         = true,
+						rules                = &rules_local,
+						extra_globals        = ASTRO_FRONTMATTER_GLOBALS[:],
+						base_offset          = 0,
+						is_embedded          = true,
+						is_astro_frontmatter = true,
+						is_ts                = true,
 					},
 					&work_bag,
 					work_arena,
