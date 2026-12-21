@@ -640,12 +640,45 @@ scan_frontmatter_body :: proc "contextless" (src: string, start, end: int) -> Fr
 				i += 1
 			}
 			if i - dash_start == 3 {
-				return Frontmatter_Scan_Result{
-					content_start = start,
-					content_end   = dash_start,
-					close_start   = dash_start,
-					close_end     = i,
-					has_close     = true,
+				// Closing `---` fence must occupy its own line:
+				// (1) all bytes from start-of-line to `dash_start` are horizontal whitespace (' ' / '\t')
+				// (2) all bytes from `dash_start + 3` to `\n`/`\r`/EOF are horizontal whitespace (' ' / '\t')
+				bol_ok := true
+				k := dash_start - 1
+				for k >= 0 {
+					c := raw[k]
+					if c == '\n' || c == '\r' {
+						break
+					}
+					if c != ' ' && c != '\t' {
+						bol_ok = false
+						break
+					}
+					k -= 1
+				}
+				if bol_ok {
+					eol_ok := true
+					j := i
+					for j < end {
+						c := raw[j]
+						if c == '\n' || c == '\r' {
+							break
+						}
+						if c != ' ' && c != '\t' {
+							eol_ok = false
+							break
+						}
+						j += 1
+					}
+					if eol_ok {
+						return Frontmatter_Scan_Result{
+							content_start = start,
+							content_end   = dash_start,
+							close_start   = dash_start,
+							close_end     = i,
+							has_close     = true,
+						}
+					}
 				}
 			}
 			continue

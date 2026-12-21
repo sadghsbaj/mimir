@@ -568,3 +568,61 @@ test_lower_official_astro_compiler_rs_corpus_sweep :: proc(t: ^testing.T) {
 	testing.expect(t, valid_lowered >= 350, "expected >= 350 valid official Astro fixtures lowered")
 	testing.expect_value(t, ts_parse_failures, 0)
 }
+
+@(test)
+test_lower_dependent_generics_browser_globals_and_aliased_script_types :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// 1. Dependent generic `Props<T extends Record<string, unknown>, K extends keyof T = keyof T>`
+	//    must emit `any` for `K` in `AstroGlobal<Props<...>>` instead of raw `keyof T`.
+	src_dep := `---
+interface Props<T extends Record<string, unknown>, K extends keyof T = keyof T> {
+	data: T;
+	key: K;
+}
+const { data, key } = Astro.props;
+---
+<p>{String(data[key])}</p>
+`
+	low_dep := _lower_and_verify(t, &a, src_dep, "DepGeneric.astro")
+	testing.expect(t, strings.contains(low_dep.ts_text, "AstroGlobal<Props<Record<string, unknown>, any>, typeof DepGeneric>"), "dependent K must fall back to any in AstroGlobal")
+	testing.expect(t, !strings.contains(low_dep.ts_text, "AstroGlobal<Props<Record<string, unknown>, keyof T>"), "must not emit unbound keyof T at module top level")
+
+	// 2. Frontmatter locals named after standard browser globals (`document`, `history`, `location`)
+	//    must NOT be shadowed with `let <name>: never;` inside client `<script>`, while non-global `secret` MUST be.
+	src_glob := `---
+const document = { id: "doc-1" };
+const history = ["a"];
+const location = "/docs";
+const secret = "server-only";
+---
+<p>{document.id} {history.length} {location} {secret}</p>
+<script>
+	const el = document.querySelector(".x");
+	history.back();
+	console.log(location.href, el);
+</script>
+`
+	low_glob := _lower_and_verify(t, &a, src_glob, "Globals.astro")
+	testing.expect(t, !strings.contains(low_glob.ts_text, "let document: never;"), "must not shadow browser document")
+	testing.expect(t, !strings.contains(low_glob.ts_text, "let history: never;"), "must not shadow browser history")
+	testing.expect(t, !strings.contains(low_glob.ts_text, "let location: never;"), "must not shadow browser location")
+	testing.expect(t, strings.contains(low_glob.ts_text, "let secret: never;"), "server-only frontmatter local must still be shadowed")
+
+	// 3. Colliding hoisted `<script>` value import must emit BOTH `const` and `type` re-bindings.
+	src_alias := `---
+const Chart = "server-chart";
+---
+<div>{Chart}</div>
+<script>
+	import { Chart } from "./chart";
+	const c: Chart = new Chart();
+	void c;
+</script>
+`
+	low_alias := _lower_and_verify(t, &a, src_alias, "ChartCard.astro")
+	testing.expect(t, strings.contains(low_alias.ts_text, "const Chart = __mimir_si0_"), "value binding re-emitted")
+	testing.expect(t, strings.contains(low_alias.ts_text, "type Chart = __mimir_si0_"), "companion type binding re-emitted")
+}

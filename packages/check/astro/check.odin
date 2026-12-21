@@ -406,13 +406,15 @@ _astro_preprocess_file :: proc(
 		return program.Preprocess_File_Result{desc = astro_desc, handled = true, failed = true}
 	}
 
-	// Bail out on fatal `.astro` structural parse errors to avoid cascading synthetic TS noise
+	// Bail out ONLY on fatal `.astro` structural parse errors to avoid cascading synthetic TS noise
 	// (such as JS parser errors emitted while scanning unclosed frontmatter past markup).
+	// Embedded JS/TS syntax errors inside properly closed frontmatter/scripts carry `.Fatal` from
+	// Fail_Fast mode and MUST NOT trigger this bailout (they must be preserved alongside template errors).
 	if diags != nil {
 		fatal_idx := -1
 		for idx := diag_before; idx < len(diags.items); idx += 1 {
 			d := diags.items[idx]
-			if .Fatal in d.flags || _is_fatal_astro_parse_code(d.code) {
+			if _is_fatal_astro_parse_code(d.code) || (astro.is_astro_diag_code(d.code) && .Fatal in d.flags) {
 				fatal_idx = idx
 				break
 			}
@@ -557,8 +559,9 @@ _remap_single_astro_diag :: proc "contextless" (
 	remapped: diag.Diagnostic,
 	keep: bool,
 ) {
-	// Native Astro parse/semantic/CSS diagnostics (H5600..H5899) already use `.astro` offsets.
-	if astro.is_astro_diag_code(d.code) {
+	// Native Astro parse/semantic/CSS diagnostics (H5600..H5899) and embedded JS/TS/CSS
+	// parse diagnostics emitted during `astro.parse` (`.Host_Span_Adjusted`) already use `.astro` offsets.
+	if astro.is_astro_diag_code(d.code) || .Host_Span_Adjusted in d.flags {
 		return d, true
 	}
 

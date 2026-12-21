@@ -1015,8 +1015,70 @@ _emit_generic_param_names :: proc(e: ^_Emitter, params: []js_ast.Ts_Type_Paramet
 	}
 }
 
+@(private = "file", require_results)
+_ts_qualified_root_ident :: proc "contextless" (q: ^js_ast.Ts_Qualified_Name) -> string {
+	cur := q
+	for cur != nil {
+		#partial switch l in cur.left {
+		case ^js_ast.Ident_Ref:
+			return l.name if l != nil else ""
+		case ^js_ast.Ts_Qualified_Name:
+			cur = l
+		case:
+			return ""
+		}
+	}
+	return ""
+}
+
+// Return true iff `ty` contains any type reference to a type parameter declared in `params`.
+@(private = "file", require_results)
+_ts_type_references_any_param :: proc(
+	ty: js_ast.Ts_Type,
+	params: []js_ast.Ts_Type_Parameter,
+	alloc: mem.Allocator,
+) -> bool {
+	if ty == nil || len(params) == 0 {
+		return false
+	}
+	Scan :: struct {
+		params: []js_ast.Ts_Type_Parameter,
+		found:  bool,
+	}
+	scan := Scan{params = params}
+	wctx: js_ast.Walk_Ctx
+	wctx.user_data = &scan
+	wctx.allocator = alloc
+
+	v := js_ast.Visitor{
+		kind_filter = {.Ts_Type_Reference},
+		enter_node = proc(ctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
+			s := (^Scan)(ctx.user_data)
+			tref, ok := node.(^js_ast.Ts_Type_Reference)
+			if !ok || tref == nil {
+				return .Continue
+			}
+			rname := _ts_qualified_root_ident(tref.qualified) if tref.qualified != nil else tref.ident.name
+			if len(rname) == 0 {
+				return .Continue
+			}
+			for &tp in s.params {
+				if tp.name != nil && tp.name.name == rname {
+					s.found = true
+					return .Stop
+				}
+			}
+			return .Continue
+		},
+	}
+	js_ast.walk_ts_type(ty, &v, &wctx)
+	return scan.found
+}
+
 // Emit concrete fallback type arguments for `Astro.props` inside a generic `Props<T>` component:
-// prefers each parameter's default type, then its `extends` constraint, then `any`.
+// prefers each parameter's default type, then its `extends` constraint, then `any` —
+// falling back past any default/constraint that references a type parameter from `params`
+// (such as `K extends keyof T = keyof T`) so module-level `AstroGlobal<Props<...>>` never emits TS2304.
 @(private = "file")
 _emit_generic_props_internal_args :: proc(e: ^_Emitter, params: []js_ast.Ts_Type_Parameter) {
 	first := true
@@ -1028,14 +1090,14 @@ _emit_generic_props_internal_args :: proc(e: ^_Emitter, params: []js_ast.Ts_Type
 			_emit_str(e, ", ")
 		}
 		first = false
-		if pr.default_type != nil {
+		if pr.default_type != nil && !_ts_type_references_any_param(pr.default_type, params, e.scratch_alloc) {
 			dspan := js_ast.ts_type_span(pr.default_type)
 			if !sp.is_empty(dspan) {
 				_emit_verbatim_span(e, dspan)
 				continue
 			}
 		}
-		if pr.constraint != nil {
+		if pr.constraint != nil && !_ts_type_references_any_param(pr.constraint, params, e.scratch_alloc) {
 			cspan := js_ast.ts_type_span(pr.constraint)
 			if !sp.is_empty(cspan) {
 				_emit_verbatim_span(e, cspan)
@@ -2087,6 +2149,8 @@ _lower_script_block_stmt :: proc(e: ^_Emitter, sb: ^astro.Script_Block, depth: u
 	//     scripts CANNOT access frontmatter locals (triggers `DIAG_T_DEFINITE_ASSIGNMENT` on any
 	//     read of a frontmatter variable in client `<script>`!), unless explicitly passed via
 	//     `define:vars` or redeclared locally inside the script.
+	//     For standard browser/JS globals (e.g. `const document = await getEntry(...)` in frontmatter),
+	//     re-bind from `globalThis` instead of shadowing with `never` or leaking the frontmatter local.
 	if len(e.fm_value_names) > 0 {
 		ig := _begin_ignore(e)
 		for name in e.fm_value_names {
@@ -2097,6 +2161,26 @@ _lower_script_block_stmt :: proc(e: ^_Emitter, sb: ^astro.Script_Block, depth: u
 				if _, in_local := plan.local_names[name]; in_local {
 					continue
 				}
+			}
+			if gtype, is_glob := _standard_browser_or_js_global_type(name); is_glob {
+				if name == "globalThis" {
+					_emit_str(e, "const globalThis: any = undefined;\n")
+				} else if len(gtype) > 0 {
+					_emit_str(e, "const ")
+					_emit_str(e, name)
+					_emit_str(e, ": ")
+					_emit_str(e, gtype)
+					_emit_str(e, " = (globalThis as any).")
+					_emit_str(e, name)
+					_emit_str(e, ";\n")
+				} else {
+					_emit_str(e, "const ")
+					_emit_str(e, name)
+					_emit_str(e, " = (globalThis as any).")
+					_emit_str(e, name)
+					_emit_str(e, ";\n")
+				}
+				continue
 			}
 			_emit_str(e, "let ")
 			_emit_str(e, name)
@@ -2120,7 +2204,8 @@ _lower_script_block_stmt :: proc(e: ^_Emitter, sb: ^astro.Script_Block, depth: u
 		_end_ignore(e, ig)
 	}
 
-	// 3c. Re-bind any aliased hoisted script imports.
+	// 3c. Re-bind any aliased hoisted script imports (preserving BOTH value and type-side bindings
+	//     for dual value+type imports such as classes, enums, and value-syntax type imports).
 	if plan != nil && len(plan.aliases) > 0 {
 		ig := _begin_ignore(e)
 		for al in plan.aliases {
@@ -2132,6 +2217,11 @@ _lower_script_block_stmt :: proc(e: ^_Emitter, sb: ^astro.Script_Block, depth: u
 				_emit_str(e, ";\n")
 			} else {
 				_emit_str(e, "const ")
+				_emit_str(e, al.local_name)
+				_emit_str(e, " = ")
+				_emit_script_alias_ident(e, al.sidx, al.alias_id)
+				_emit_str(e, ";\n")
+				_emit_str(e, "type ")
 				_emit_str(e, al.local_name)
 				_emit_str(e, " = ")
 				_emit_script_alias_ident(e, al.sidx, al.alias_id)
@@ -2172,6 +2262,74 @@ _lower_script_block_stmt :: proc(e: ^_Emitter, sb: ^astro.Script_Block, depth: u
 	}
 
 	_emit_str(e, "})();\n")
+}
+
+@(private = "file", require_results)
+_standard_browser_or_js_global_type :: proc "contextless" (name: string) -> (type_name: string, is_global: bool) {
+	switch name {
+	case "document":
+		return "Document", true
+	case "window", "self":
+		return "Window", true
+	case "location":
+		return "Location", true
+	case "history":
+		return "History", true
+	case "navigator":
+		return "Navigator", true
+	case "localStorage", "sessionStorage":
+		return "Storage", true
+	case "console":
+		return "Console", true
+	case "globalThis":
+		return "any", true
+	// Remaining Browser / DOM / Web Platform globals
+	case "screen", "frames", "parent", "top", "opener", "origin",
+	     "indexedDB", "caches", "cookieStore",
+	     "fetch", "alert", "confirm", "prompt", "open", "close", "print",
+	     "postMessage", "atob", "btoa", "structuredClone", "queueMicrotask", "reportError",
+	     "setTimeout", "clearTimeout", "setInterval", "clearInterval",
+	     "requestAnimationFrame", "cancelAnimationFrame", "requestIdleCallback", "cancelIdleCallback",
+	     "matchMedia", "getComputedStyle", "getSelection", "scrollTo", "scrollBy", "scroll",
+	     "focus", "blur", "resizeTo", "resizeBy",
+	     "customElements", "performance", "crypto", "visualViewport", "speechSynthesis",
+	     "devicePixelRatio", "innerWidth", "innerHeight", "outerWidth", "outerHeight",
+	     "scrollX", "scrollY", "pageXOffset", "pageYOffset", "isSecureContext",
+	     "URL", "URLSearchParams", "Request", "Response", "Headers", "AbortController", "AbortSignal",
+	     "Event", "CustomEvent", "EventTarget", "MessageEvent", "MouseEvent", "KeyboardEvent",
+	     "PointerEvent", "TouchEvent", "FocusEvent", "InputEvent", "SubmitEvent", "DragEvent",
+	     "ClipboardEvent", "WheelEvent", "AnimationEvent", "TransitionEvent", "ErrorEvent",
+	     "PromiseRejectionEvent", "StorageEvent", "PopStateEvent", "HashChangeEvent",
+	     "PageTransitionEvent", "MediaQueryList",
+	     "FormData", "Blob", "File", "FileReader", "FileList", "TextEncoder", "TextDecoder",
+	     "ReadableStream", "WritableStream", "TransformStream", "WebSocket", "EventSource",
+	     "BroadcastChannel", "MessageChannel", "Worker", "SharedWorker", "ServiceWorker",
+	     "XMLHttpRequest", "DOMParser", "XMLSerializer", "Image", "Audio", "Option", "Notification",
+	     "MutationObserver", "IntersectionObserver", "ResizeObserver", "PerformanceObserver",
+	     "Node", "NodeList", "Element", "HTMLElement", "HTMLAnchorElement", "HTMLButtonElement",
+	     "HTMLCanvasElement", "HTMLDialogElement", "HTMLDivElement", "HTMLFormElement",
+	     "HTMLImageElement", "HTMLInputElement", "HTMLLabelElement", "HTMLMediaElement",
+	     "HTMLOptionElement", "HTMLSelectElement", "HTMLSpanElement", "HTMLTableElement",
+	     "HTMLTemplateElement", "HTMLTextAreaElement", "HTMLVideoElement", "HTMLAudioElement",
+	     "HTMLIFrameElement", "HTMLScriptElement", "HTMLStyleElement", "HTMLHeadElement",
+	     "HTMLBodyElement", "HTMLDocument", "Document", "DocumentFragment", "ShadowRoot",
+	     "SVGElement", "SVGSVGElement", "MathMLElement", "Window", "CSSStyleDeclaration",
+	     "DOMTokenList", "DOMRect", "Range", "Selection", "CanvasRenderingContext2D",
+	     "WebGLRenderingContext",
+	     // Standard ECMAScript built-in globals
+	     "Intl", "JSON", "Math", "Reflect", "Atomics", "WebAssembly",
+	     "Object", "Function", "Boolean", "Symbol", "Error", "EvalError", "RangeError",
+	     "ReferenceError", "SyntaxError", "TypeError", "URIError", "AggregateError",
+	     "Number", "BigInt", "Date", "String", "RegExp",
+	     "Array", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
+	     "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array",
+	     "BigUint64Array", "ArrayBuffer", "SharedArrayBuffer", "DataView",
+	     "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "Promise", "Proxy",
+	     "NaN", "Infinity", "undefined", "isNaN", "isFinite", "parseFloat", "parseInt",
+	     "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent":
+		return "", true
+	}
+	return "", false
 }
 
 @(private = "file")

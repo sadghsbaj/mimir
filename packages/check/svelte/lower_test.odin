@@ -308,7 +308,7 @@ let { items, meta, onselect }: Props = $props();
 	testing.expect(t, strings.contains(low.ts_text, "function __mimir_render<T extends { id: number }, U = string>()"), "generic render fn")
 	testing.expect(t, strings.contains(low.ts_text, "interface __MimirGenericProps<T extends { id: number }, U = string>"), "generic props interface hoisted")
 	testing.expect(t, strings.contains(low.ts_text, "__MimirGenericProps<T, U>"), "generic component export preserves type params")
-	testing.expect(t, strings.contains(low.ts_text, "__checkBinding?: (name: ReturnType<typeof __mimir_render>[\"bindings\"]) => void"), "generic bindings check emitted")
+	testing.expect(t, strings.contains(low.ts_text, "__checkBinding?: (name: never) => void"), "generic bindings check emitted")
 
 	_expect_roundtrip(t, &low, src, "T extends { id: number }, U = string", "T extends { id: number }, U = string")
 	_expect_roundtrip(t, &low, src, "onselect?.(item)", "onselect?.(item)")
@@ -747,4 +747,61 @@ let count = $state(0);
 	low := lower_svelte_to_ts(&a, pres.doc, src, nil, arena.allocator(&a))
 	testing.expect(t, !low.oom_hit)
 	testing.expect(t, len(low.ts_text) > 0)
+}
+
+@(test)
+test_lower_generic_bindable_exported_props_helpers_and_svelte_self :: proc(t: ^testing.T) {
+	a: arena.Arena
+	err := arena.init(&a)
+	testing.expect_value(t, err, nil)
+	defer arena.destroy(&a)
+
+	// 1. Generic component with `export interface Props`, local helper types (both self-contained and T-dependent),
+	//    and multiple `$bindable()` props.
+	src_gen := `<script lang="ts" generics="T extends { id: string }">
+	export type SortDir = "asc" | "desc";
+	interface Column<U> { key: keyof U; label: string; }
+	type SelectHandler = (item: T) => void;
+	export interface Props {
+		items: T[];
+		columns?: Column<T>[];
+		dir?: SortDir;
+		onSelect?: SelectHandler;
+		selectedId?: string;
+		open?: boolean;
+	}
+	let { items, columns, dir, onSelect, selectedId = $bindable(""), open = $bindable(false) }: Props = $props();
+</script>
+{#each items as item}
+	<button onclick={() => onSelect?.(item)}>{item.id} {selectedId} {dir} {open} {columns?.length}</button>
+{/each}`
+
+	low_gen := _lower_and_verify(t, &a, src_gen, "GenericGrid.svelte")
+	testing.expect(t, low_gen.has_generics)
+	testing.expect(t, strings.contains(low_gen.ts_text, "interface __MimirGenericProps<T extends { id: string }>"), "export interface Props hoisted")
+	testing.expect(t, strings.contains(low_gen.ts_text, "type SortDir = \"asc\" | \"desc\";"), "local helper type alias hoisted")
+	testing.expect(t, strings.contains(low_gen.ts_text, "interface Column<U>"), "local generic helper interface hoisted")
+	testing.expect(t, strings.contains(low_gen.ts_text, "type __MimirGenericHelper0<T extends { id: string }> = (item: T) => void;"), "T-dependent helper parameterized")
+	testing.expect(t, strings.contains(low_gen.ts_text, "__checkBinding?: (name: \"selectedId\" | \"open\") => void"), "generic __checkBinding emits direct bindable union")
+	_expect_roundtrip(t, &low_gen, src_gen, "onSelect?.(item)", "onSelect?.(item)")
+
+	// 2. `<svelte:self>` lowers attributes, shorthands, spreads, and directives.
+	src_self := `<script lang="ts">
+	export let count: number;
+	let label = "next";
+	let extra = { depth: 1 };
+	let val = "";
+	function onDone() {}
+</script>
+{#if count > 0}
+	<svelte:self count={count - 1} {label} {...extra} on:done={onDone} bind:value={val} />
+{/if}`
+
+	low_self := _lower_and_verify(t, &a, src_self, "Tree.svelte")
+	testing.expect(t, strings.contains(low_self.ts_text, "void (count - 1);"), "<svelte:self> attr expr lowered")
+	testing.expect(t, strings.contains(low_self.ts_text, "void (label);"), "<svelte:self> shorthand attr lowered")
+	testing.expect(t, strings.contains(low_self.ts_text, "void (extra);"), "<svelte:self> spread attr lowered")
+	testing.expect(t, strings.contains(low_self.ts_text, "void (onDone);"), "<svelte:self> on: directive lowered")
+	testing.expect(t, strings.contains(low_self.ts_text, "void (val);"), "<svelte:self> bind: directive lowered")
+	_expect_roundtrip(t, &low_self, src_self, "count - 1", "count - 1")
 }
