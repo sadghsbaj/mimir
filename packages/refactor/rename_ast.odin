@@ -1,0 +1,2925 @@
+#+vet explicit-allocators
+package mimir_refactor
+
+import "core:mem"
+import "core:slice"
+import "core:strings"
+import "mimir:arena"
+import "mimir:ast"
+import "mimir:diag"
+import "mimir:parser"
+import "mimir:semantic"
+import "mimir:source"
+import sp "mimir:span"
+import "mimir:str"
+import "mimir:syntax"
+import css_ast "mimir_css:ast"
+import css_parser "mimir_css:parser"
+import css_semantic "mimir_css:semantic"
+import astro "../astro"
+import svelte "../svelte"
+import workspace "../workspace"
+
+// =============================================================================
+// Internal Planning Data Structures (Package-Private, `_Rename_*` Prefixed)
+// =============================================================================
+
+@(private = "package")
+_Rename_Canonical_Sym :: struct {
+	id:          i64,
+	file_id:     i64,
+	rel_path:    string,
+	name:        string,
+	qualname:    string,
+	kind:        string,
+	export_name: string,
+	parent_id:   i64,
+	parent_name: string,
+	parent_kind: string,
+	start_line:  i64,
+	start_col:   i64,
+	end_line:    i64,
+	end_col:     i64,
+	byte_start:  u32,
+	byte_end:    u32,
+	is_default:  bool,
+}
+
+@(private = "package")
+_Rename_Import_Site :: struct {
+	specifier:     string,
+	imported_name: string,
+	line:          u32,
+	is_namespace:  bool,
+}
+
+@(private = "package")
+_Rename_Reexport_Site :: struct {
+	specifier:     string,
+	imported_name: string,
+	exported_name: string,
+	line:          u32,
+}
+
+@(private = "package")
+_Rename_File_Task :: struct {
+	file_id:        i64,
+	rel_path:       string,
+	abs_path:       string,
+	file_kind:      workspace.File_Kind,
+	is_def_file:    bool,
+	import_sites:   [dynamic]_Rename_Import_Site,
+	reexport_sites: [dynamic]_Rename_Reexport_Site,
+}
+
+@(private = "package")
+_Rename_Raw_Edit :: struct {
+	byte_start: u32,
+	byte_end:   u32,
+	new_text:   string,
+}
+
+@(private = "package")
+_Rename_File_Plan_Outcome :: struct {
+	edits:          []_Rename_Raw_Edit,
+	collisions:     []Rename_Collision,
+	old_parse_errs: u32,
+}
+
+@(private = "file")
+_Rename_NS_Target :: struct {
+	sym_id:      syntax.Symbol_Id,
+	member_name: string,
+}
+
+@(private = "file")
+_Rename_JS_Walk_Ctx :: struct {
+	out_arena:   ^arena.Arena,
+	scratch:     ^arena.Arena,
+	sf:          ^source.Source_File,
+	sem:         ^semantic.Semantic,
+	old_name:    string,
+	new_name:    string,
+	target_syms: map[syntax.Symbol_Id]struct{},
+	ns_targets:  []_Rename_NS_Target,
+	edits:       ^[dynamic]_Rename_Raw_Edit,
+}
+
+// =============================================================================
+// Source Descriptor Mapping & Verification Parsing
+// =============================================================================
+
+@(private = "package", require_results)
+_rename_source_descriptor_for_kind :: proc "contextless" (kind: workspace.File_Kind) -> source.Source_Descriptor {
+	#partial switch kind {
+	case .JS:
+		return source.descriptor_js(.Module)
+	case .MJS:
+		desc := source.descriptor_js(.Module)
+		desc.extension = .MJS
+		return desc
+	case .CJS:
+		desc := source.descriptor_js(.Script)
+		desc.extension = .CJS
+		return desc
+	case .JSX:
+		return source.descriptor_jsx(.Module)
+	case .TS:
+		return source.descriptor_ts(.Module)
+	case .MTS:
+		desc := source.descriptor_ts(.Module)
+		desc.extension = .MTS
+		return desc
+	case .CTS:
+		desc := source.descriptor_ts(.Module)
+		desc.extension = .CTS
+		return desc
+	case .TSX:
+		return source.descriptor_tsx(.Module)
+	case .D_TS:
+		return source.descriptor_dts()
+	}
+	return source.descriptor_ts(.Module)
+}
+
+@(private = "package", require_results)
+_rename_is_js_ts_kind :: proc "contextless" (kind: workspace.File_Kind) -> bool {
+	#partial switch kind {
+	case .JS, .MJS, .CJS, .JSX, .TS, .MTS, .CTS, .TSX, .D_TS:
+		return true
+	}
+	return false
+}
+
+// Count syntax errors when parsing `text` with Mimir's real parser for `kind`.
+// Used both before and after edits to guarantee ZERO new syntax errors before writing to disk.
+@(private = "package", require_results)
+_rename_count_parse_errors :: proc(
+	scratch: ^arena.Arena,
+	abs_path: string,
+	text: string,
+	kind: workspace.File_Kind,
+) -> u32 {
+	tmp := arena.temp_begin(scratch)
+	defer arena.temp_end(tmp)
+	salloc := arena.allocator(scratch)
+
+	if _rename_is_js_ts_kind(kind) {
+		desc := _rename_source_descriptor_for_kind(kind)
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, abs_path, text, desc)
+		if sf_err != nil {
+			return 1
+		}
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+		pres := parser.parse(scratch, &sf, &bag, parser.Parse_Options{
+			recovery_mode      = .Sync_Statements,
+			skip_module_record = true,
+		})
+		if !pres.has_errors {
+			return 0
+		}
+		cnt := u32(0)
+		for d in bag.items {
+			if d.severity == .Error {
+				cnt += 1
+			}
+		}
+		return max(cnt, 1)
+	}
+
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, abs_path, text, {})
+	if sf_err != nil {
+		return 1
+	}
+
+	#partial switch kind {
+	case .Svelte:
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+		sres := svelte.parse(scratch, &sf, &bag, svelte.SVELTE_OPTIONS_DEFAULT)
+		cnt := u32(0)
+		for d in bag.items {
+			if d.severity == .Error {
+				cnt += 1
+			}
+		}
+		if sres.has_errors {
+			cnt = max(cnt, 1)
+		}
+		if sres.doc != nil {
+			if sres.doc.module_script != nil && sres.doc.module_script.parse.has_errors {
+				cnt = max(cnt, 1)
+			}
+			if sres.doc.instance_script != nil && sres.doc.instance_script.parse.has_errors {
+				cnt = max(cnt, 1)
+			}
+			if sres.doc.style != nil && sres.doc.style.parse.has_errors {
+				cnt = max(cnt, 1)
+			}
+		}
+		return cnt
+
+	case .Astro:
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+		ares := astro.parse(scratch, &sf, &bag, astro.ASTRO_OPTIONS_DEFAULT)
+		cnt := u32(0)
+		for d in bag.items {
+			if d.severity == .Error {
+				cnt += 1
+			}
+		}
+		if ares.has_errors {
+			cnt = max(cnt, 1)
+		}
+		return cnt
+
+	case .CSS:
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+		cres := css_parser.parse(scratch, &sf, &bag, {})
+		cnt := u32(0)
+		for d in bag.items {
+			if d.severity == .Error {
+				cnt += 1
+			}
+		}
+		if cres.has_errors {
+			cnt = max(cnt, 1)
+		}
+		return cnt
+	}
+
+	return 0
+}
+
+// =============================================================================
+// Top-Level Per-File AST Edit Planner
+// =============================================================================
+
+@(private = "package", require_results)
+_rename_plan_file_edits :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	task: ^_Rename_File_Task,
+	canonical: ^_Rename_Canonical_Sym,
+	new_name: string,
+	src_text: string,
+) -> _Rename_File_Plan_Outcome {
+	tmp := arena.temp_begin(scratch)
+	defer arena.temp_end(tmp)
+
+	out_alloc := arena.allocator(out_arena)
+	salloc := arena.allocator(scratch)
+
+	edits := make([dynamic]_Rename_Raw_Edit, 0, 16, out_alloc)
+	collisions := make([dynamic]Rename_Collision, 0, 4, out_alloc)
+	old_errs := u32(0)
+
+	// Mode 1: CSS custom property (`--var`).
+	if canonical.kind == "cssvar" {
+		if task.is_def_file {
+			old_errs = _rename_plan_css_var_file(out_arena, scratch, task, canonical, new_name, src_text, &edits, &collisions)
+		}
+		return _Rename_File_Plan_Outcome{
+			edits          = edits[:],
+			collisions     = collisions[:],
+			old_parse_errs = old_errs,
+		}
+	}
+
+	// Mode 2: Class member (`method`, `get`, `set`, `prop` whose parent is a `class`).
+	is_class_member := (canonical.kind == "method" || canonical.kind == "get" || canonical.kind == "set" || canonical.kind == "prop") &&
+		canonical.parent_kind == "class"
+	if is_class_member {
+		if task.is_def_file {
+			old_errs = _rename_plan_class_member_file(out_arena, scratch, task, canonical, new_name, src_text, &edits, &collisions)
+		}
+		return _Rename_File_Plan_Outcome{
+			edits          = edits[:],
+			collisions     = collisions[:],
+			old_parse_errs = old_errs,
+		}
+	}
+
+	// Mode 3: TypeScript Enum member (`enummem`).
+	if canonical.kind == "enummem" {
+		old_errs = _rename_plan_enum_member_file(out_arena, scratch, task, canonical, new_name, src_text, &edits, &collisions)
+		return _Rename_File_Plan_Outcome{
+			edits          = edits[:],
+			collisions     = collisions[:],
+			old_parse_errs = old_errs,
+		}
+	}
+
+	// Mode 4: Standard lexical / exported / Svelte snippet / Svelte prop / component symbols.
+	if _rename_is_js_ts_kind(task.file_kind) {
+		old_errs = _rename_plan_js_ts_file(out_arena, scratch, task, canonical, new_name, src_text, &edits, &collisions)
+	} else if task.file_kind == .Svelte {
+		old_errs = _rename_plan_svelte_file(out_arena, scratch, task, canonical, new_name, src_text, &edits, &collisions)
+	} else if task.file_kind == .Astro {
+		old_errs = _rename_plan_astro_file(out_arena, scratch, task, canonical, new_name, src_text, &edits, &collisions)
+	}
+	_ = salloc
+
+	return _Rename_File_Plan_Outcome{
+		edits          = edits[:],
+		collisions     = collisions[:],
+		old_parse_errs = old_errs,
+	}
+}
+
+// =============================================================================
+// Mode 1: CSS Custom Property (`--old` -> `--new`)
+// =============================================================================
+
+@(private = "file", require_results)
+_rename_plan_css_var_file :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	task: ^_Rename_File_Task,
+	canonical: ^_Rename_Canonical_Sym,
+	new_name: string,
+	src_text: string,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	collisions: ^[dynamic]Rename_Collision,
+) -> u32 {
+	salloc := arena.allocator(scratch)
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, task.abs_path, src_text, {})
+	if sf_err != nil {
+		return 1
+	}
+	_ = source.line_index_ensure(&sf, salloc)
+
+	#partial switch task.file_kind {
+	case .CSS:
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+		cres := css_parser.parse(scratch, &sf, &bag, {})
+		old_errs := _count_bag_errors(&bag, cres.has_errors)
+		if cres.sheet != nil {
+			_rename_plan_css_var_in_sheet(out_arena, scratch, &sf, task.rel_path, cres.sheet, canonical.name, new_name, edits, collisions)
+		}
+		return old_errs
+
+	case .Svelte:
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+		sres := svelte.parse(scratch, &sf, &bag, svelte.SVELTE_OPTIONS_DEFAULT)
+		old_errs := _count_bag_errors(&bag, sres.has_errors)
+		if sres.doc != nil {
+			if sres.doc.style != nil && sres.doc.style.parse.sheet != nil {
+				_rename_plan_css_var_in_sheet(out_arena, scratch, &sf, task.rel_path, sres.doc.style.parse.sheet, canonical.name, new_name, edits, collisions)
+			}
+			for st in sres.doc.extra_styles {
+				if st != nil && st.parse.sheet != nil {
+					_rename_plan_css_var_in_sheet(out_arena, scratch, &sf, task.rel_path, st.parse.sheet, canonical.name, new_name, edits, collisions)
+				}
+			}
+		}
+		return old_errs
+
+	case .Astro:
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+		ares := astro.parse(scratch, &sf, &bag, astro.ASTRO_OPTIONS_DEFAULT)
+		old_errs := _count_bag_errors(&bag, ares.has_errors)
+		if ares.doc != nil {
+			for st in ares.doc.styles {
+				if st != nil && st.stylesheet != nil {
+					_rename_plan_css_var_in_sheet(out_arena, scratch, &sf, task.rel_path, st.stylesheet, canonical.name, new_name, edits, collisions)
+				}
+			}
+		}
+		return old_errs
+	}
+	return 0
+}
+
+@(private = "file")
+_rename_plan_css_var_in_sheet :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	sf: ^source.Source_File,
+	rel_path: string,
+	sheet: ^css_ast.Stylesheet,
+	old_name: string,
+	new_name: string,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	collisions: ^[dynamic]Rename_Collision,
+) {
+	sres := css_semantic.analyze(scratch, sheet, sf, nil, {})
+	if sres.sem == nil {
+		return
+	}
+	sem := sres.sem
+
+	// Collision check: refuse if `new_name` is already declared in this stylesheet.
+	for i in 0 ..< len(sem.custom_props) {
+		name := css_semantic.atom_str(sem, sem.custom_props.atom[i])
+		if name == new_name {
+			cspan := sp.Span{
+				start = sem.custom_props.span.start[i],
+				end   = sem.custom_props.span.end[i],
+			}
+			ln, col := _span_start_line_col(sf, cspan)
+			_, _ = append(collisions, Rename_Collision{
+				rel_path = rel_path,
+				line     = ln,
+				col      = col,
+				reason   = "CSS custom property already declared in stylesheet",
+			})
+			return
+		}
+	}
+	for &ap in sem.at_properties {
+		if ap.name == new_name {
+			ln, col := _span_start_line_col(sf, ap.span)
+			_, _ = append(collisions, Rename_Collision{
+				rel_path = rel_path,
+				line     = ln,
+				col      = col,
+				reason   = "CSS @property already registered in stylesheet",
+			})
+			return
+		}
+	}
+
+	// 1. All custom property declarations `--old: ...`
+	for i in 0 ..< len(sem.custom_props) {
+		name := css_semantic.atom_str(sem, sem.custom_props.atom[i])
+		if name != old_name {
+			continue
+		}
+		pspan := sp.Span{
+			start = sem.custom_props.span.start[i],
+			end   = sem.custom_props.span.end[i],
+		}
+		_emit_span_edit(edits, sf, pspan, new_name)
+	}
+
+	// 2. All `@property --old { ... }` registrations
+	_walk_css_at_properties_for_rename(sf, sheet.items, old_name, new_name, edits, 0)
+
+	// 3. All `var(--old)` references in this stylesheet
+	for i in 0 ..< len(sem.var_refs) {
+		name := css_semantic.atom_str(sem, sem.var_refs.atom[i])
+		if name != old_name {
+			continue
+		}
+		vspan := sp.Span{
+			start = sem.var_refs.span.start[i],
+			end   = sem.var_refs.span.end[i],
+		}
+		_emit_span_edit(edits, sf, vspan, new_name)
+	}
+	_ = out_arena
+}
+
+@(private = "file")
+_walk_css_at_properties_for_rename :: proc(
+	sf: ^source.Source_File,
+	items: []css_ast.Block_Item,
+	old_name: string,
+	new_name: string,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	depth: int,
+) {
+	if depth > 64 {
+		return
+	}
+	for item in items {
+		#partial switch n in item {
+		case ^css_ast.Property_Rule:
+			if n != nil && n.name == old_name {
+				_emit_span_edit(edits, sf, n.name_span, new_name)
+			}
+		case ^css_ast.Layer_Block_Rule:
+			if n != nil {
+				_walk_css_at_properties_for_rename(sf, n.items, old_name, new_name, edits, depth + 1)
+			}
+		case ^css_ast.Media_Rule:
+			if n != nil {
+				_walk_css_at_properties_for_rename(sf, n.items, old_name, new_name, edits, depth + 1)
+			}
+		case ^css_ast.Supports_Rule:
+			if n != nil {
+				_walk_css_at_properties_for_rename(sf, n.items, old_name, new_name, edits, depth + 1)
+			}
+		case ^css_ast.Container_Rule:
+			if n != nil {
+				_walk_css_at_properties_for_rename(sf, n.items, old_name, new_name, edits, depth + 1)
+			}
+		case ^css_ast.Scope_Rule:
+			if n != nil {
+				_walk_css_at_properties_for_rename(sf, n.items, old_name, new_name, edits, depth + 1)
+			}
+		}
+	}
+}
+
+// =============================================================================
+// Mode 2: Class Member (`this.oldMember` / `this.#oldPriv`)
+// =============================================================================
+
+@(private = "file", require_results)
+_rename_plan_class_member_file :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	task: ^_Rename_File_Task,
+	canonical: ^_Rename_Canonical_Sym,
+	new_name: string,
+	src_text: string,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	collisions: ^[dynamic]Rename_Collision,
+) -> u32 {
+	salloc := arena.allocator(scratch)
+	progs := make([dynamic]^ast.Program, 0, 2, salloc)
+	sf: source.Source_File
+	old_errs := _parse_js_programs_for_file(scratch, task, src_text, &sf, &progs)
+	if len(progs) == 0 {
+		return old_errs
+	}
+
+	target_cls: ^ast.Class_Node
+	best_size := max(u32)
+	for prog in progs {
+		_find_enclosing_class(prog, canonical.byte_start, canonical.byte_end, &target_cls, &best_size, salloc)
+	}
+	if target_cls == nil || target_cls.body == nil {
+		return old_errs
+	}
+
+	old_name := canonical.name
+	is_private := len(old_name) > 0 && old_name[0] == '#'
+	bare_old := old_name[1:] if is_private else old_name
+	bare_new := new_name[1:] if (is_private && len(new_name) > 0 && new_name[0] == '#') else new_name
+
+	// 1. Check collision against existing members in the same class body.
+	for elem in target_cls.body.body {
+		k_name, k_span, is_priv_key, ok := _class_member_key_info(elem)
+		if !ok {
+			continue
+		}
+		if is_private {
+			if is_priv_key && k_name == bare_new {
+				ln, col := _span_start_line_col(&sf, k_span)
+				_, _ = append(collisions, Rename_Collision{
+					rel_path = task.rel_path,
+					line     = ln,
+					col      = col,
+					reason   = "private class member already declared in class",
+				})
+				return old_errs
+			}
+		} else {
+			if !is_priv_key && k_name == new_name {
+				ln, col := _span_start_line_col(&sf, k_span)
+				_, _ = append(collisions, Rename_Collision{
+					rel_path = task.rel_path,
+					line     = ln,
+					col      = col,
+					reason   = "class member already declared in class",
+				})
+				return old_errs
+			}
+		}
+	}
+
+	// 2. Rename matching non-computed member declaration(s) in `target_cls.body.body`.
+	for elem in target_cls.body.body {
+		k_name, k_span, is_priv_key, ok := _class_member_key_info(elem)
+		if !ok {
+			continue
+		}
+		if is_private {
+			if is_priv_key && k_name == bare_old {
+				_emit_private_span_edit(edits, &sf, k_span, new_name, bare_new)
+			}
+		} else {
+			if !is_priv_key && k_name == old_name {
+				_emit_span_edit(edits, &sf, k_span, new_name)
+			}
+		}
+	}
+
+	// 3. Walk `target_cls.body` for exact `this.member` / `#private` references.
+	for elem in target_cls.body.body {
+		switch m in elem {
+		case ^ast.Method_Definition:
+			if m != nil && m.value != nil {
+				// Method's direct function body has `this` bound to `target_cls`.
+				if m.value.params != nil {
+					_walk_class_member_uses_node(m.value.params, &sf, old_name, new_name, bare_old, bare_new, is_private, true, edits, salloc)
+				}
+				if m.value.body != nil {
+					_walk_class_member_uses_node(m.value.body, &sf, old_name, new_name, bare_old, bare_new, is_private, true, edits, salloc)
+				}
+			}
+		case ^ast.Property_Definition:
+			if m != nil && m.value != nil {
+				_walk_class_member_uses_expr(m.value, &sf, old_name, new_name, bare_old, bare_new, is_private, true, edits, salloc)
+			}
+		case ^ast.Accessor_Property:
+			if m != nil && m.value != nil {
+				_walk_class_member_uses_expr(m.value, &sf, old_name, new_name, bare_old, bare_new, is_private, true, edits, salloc)
+			}
+		case ^ast.Static_Block:
+			if m != nil {
+				for st in m.body {
+					_walk_class_member_uses_stmt(st, &sf, old_name, new_name, bare_old, bare_new, is_private, true, edits, salloc)
+				}
+			}
+		case ^ast.Ts_Index_Signature:
+		}
+	}
+
+	_ = out_arena
+	return old_errs
+}
+
+@(private = "file")
+_find_enclosing_class :: proc(
+	prog: ^ast.Program,
+	target_start: u32,
+	target_end: u32,
+	best_cls: ^^ast.Class_Node,
+	best_size: ^u32,
+	alloc: mem.Allocator,
+) {
+	Find_Ctx :: struct {
+		target_start: u32,
+		target_end:   u32,
+		best_cls:     ^^ast.Class_Node,
+		best_size:    ^u32,
+	}
+	fctx := Find_Ctx{
+		target_start = target_start,
+		target_end   = target_end,
+		best_cls     = best_cls,
+		best_size    = best_size,
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, alloc, &fctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := ast.Visitor{
+		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			fc := (^Find_Ctx)(ctx.user_data)
+			if cls, ok := node.(^ast.Class_Node); ok && cls != nil {
+				if cls.span.start <= fc.target_start && fc.target_end <= cls.span.end {
+					sz := cls.span.end - cls.span.start
+					if sz < fc.best_size^ {
+						fc.best_size^ = sz
+						fc.best_cls^ = cls
+					}
+				}
+			}
+			return .Continue
+		},
+	}
+	ast.walk_program(prog, &v, &wctx)
+}
+
+@(private = "file", require_results)
+_class_member_key_info :: proc "contextless" (
+	elem: ast.Class_Element,
+) -> (
+	name: string,
+	span: sp.Span,
+	is_private: bool,
+	ok: bool,
+) {
+	key: ast.Property_Key
+	computed := false
+	switch m in elem {
+	case ^ast.Method_Definition:
+		if m == nil || m.kind == .Constructor {
+			return "", sp.SPAN_NONE, false, false
+		}
+		computed = .Computed in m.flags
+		key = m.key
+	case ^ast.Property_Definition:
+		if m == nil {
+			return "", sp.SPAN_NONE, false, false
+		}
+		computed = .Computed in m.flags
+		key = m.key
+	case ^ast.Accessor_Property:
+		if m == nil {
+			return "", sp.SPAN_NONE, false, false
+		}
+		computed = .Computed in m.flags
+		key = m.key
+	case ^ast.Static_Block, ^ast.Ts_Index_Signature:
+		return "", sp.SPAN_NONE, false, false
+	}
+	if computed {
+		return "", sp.SPAN_NONE, false, false
+	}
+	#partial switch k in key {
+	case ^ast.Ident_Name:
+		if k != nil {
+			return k.name, k.span, false, true
+		}
+	case ^ast.Private_Ident:
+		if k != nil {
+			return k.name, k.span, true, true
+		}
+	}
+	return "", sp.SPAN_NONE, false, false
+}
+
+@(private = "file")
+_Class_Use_Ctx :: struct {
+	sf:             ^source.Source_File,
+	old_name:       string,
+	new_name:       string,
+	bare_old:       string,
+	bare_new:       string,
+	is_private:     bool,
+	this_valid:     bool,
+	rebound_depth:  int, // > 0 when inside nested non-arrow Function_Node or nested Class_Node
+	priv_shadow:    int, // > 0 when inside nested Class_Node that redeclares `#bare_old`
+	edits:          ^[dynamic]_Rename_Raw_Edit,
+}
+
+@(private = "file")
+_class_declares_private :: proc "contextless" (cls: ^ast.Class_Node, bare_name: string) -> bool {
+	if cls == nil || cls.body == nil {
+		return false
+	}
+	for elem in cls.body.body {
+		k_name, _, is_priv, ok := _class_member_key_info(elem)
+		if ok && is_priv && k_name == bare_name {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_walk_class_member_uses_node :: proc(
+	root: ast.Ast_Node,
+	sf: ^source.Source_File,
+	old_name, new_name, bare_old, bare_new: string,
+	is_private: bool,
+	this_valid: bool,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	alloc: mem.Allocator,
+) {
+	uctx := _Class_Use_Ctx{
+		sf         = sf,
+		old_name   = old_name,
+		new_name   = new_name,
+		bare_old   = bare_old,
+		bare_new   = bare_new,
+		is_private = is_private,
+		this_valid = this_valid,
+		edits      = edits,
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, alloc, &uctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := _make_class_use_visitor()
+	ast.walk_node(root, &v, &wctx)
+}
+
+@(private = "file")
+_walk_class_member_uses_expr :: proc(
+	expr: ast.Expr,
+	sf: ^source.Source_File,
+	old_name, new_name, bare_old, bare_new: string,
+	is_private: bool,
+	this_valid: bool,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	alloc: mem.Allocator,
+) {
+	uctx := _Class_Use_Ctx{
+		sf         = sf,
+		old_name   = old_name,
+		new_name   = new_name,
+		bare_old   = bare_old,
+		bare_new   = bare_new,
+		is_private = is_private,
+		this_valid = this_valid,
+		edits      = edits,
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, alloc, &uctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := _make_class_use_visitor()
+	ast.walk_expr(expr, &v, &wctx)
+}
+
+@(private = "file")
+_walk_class_member_uses_stmt :: proc(
+	stmt: ast.Stmt,
+	sf: ^source.Source_File,
+	old_name, new_name, bare_old, bare_new: string,
+	is_private: bool,
+	this_valid: bool,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	alloc: mem.Allocator,
+) {
+	uctx := _Class_Use_Ctx{
+		sf         = sf,
+		old_name   = old_name,
+		new_name   = new_name,
+		bare_old   = bare_old,
+		bare_new   = bare_new,
+		is_private = is_private,
+		this_valid = this_valid,
+		edits      = edits,
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, alloc, &uctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := _make_class_use_visitor()
+	ast.walk_stmt(stmt, &v, &wctx)
+}
+
+@(private = "file", require_results)
+_make_class_use_visitor :: proc "contextless" () -> ast.Visitor {
+	return ast.Visitor{
+		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			uc := (^_Class_Use_Ctx)(ctx.user_data)
+			#partial switch n in node {
+			case ^ast.Function_Node:
+				// Nested non-arrow function rebinds `this` (arrow functions preserve `this`!).
+				uc.rebound_depth += 1
+			case ^ast.Class_Node:
+				uc.rebound_depth += 1
+				if uc.is_private && _class_declares_private(n, uc.bare_old) {
+					uc.priv_shadow += 1
+				}
+			case ^ast.Static_Member_Expr:
+				if !uc.is_private && uc.this_valid && uc.rebound_depth == 0 && n != nil {
+					if _expr_is_this(n.object) && n.property.name == uc.old_name {
+						_emit_span_edit(uc.edits, uc.sf, n.property.span, uc.new_name)
+					}
+				}
+			case ^ast.Private_Field_Expr:
+				if uc.is_private && uc.priv_shadow == 0 && n != nil && n.field != nil {
+					if n.field.name == uc.bare_old {
+						_emit_private_span_edit(uc.edits, uc.sf, n.field.span, uc.new_name, uc.bare_new)
+					}
+				}
+			case ^ast.Private_In_Expr:
+				if uc.is_private && uc.priv_shadow == 0 && n != nil && n.left != nil {
+					if n.left.name == uc.bare_old {
+						_emit_private_span_edit(uc.edits, uc.sf, n.left.span, uc.new_name, uc.bare_new)
+					}
+				}
+			}
+			return .Continue
+		},
+		leave_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) {
+			uc := (^_Class_Use_Ctx)(ctx.user_data)
+			#partial switch n in node {
+			case ^ast.Function_Node:
+				if uc.rebound_depth > 0 {
+					uc.rebound_depth -= 1
+				}
+			case ^ast.Class_Node:
+				if uc.rebound_depth > 0 {
+					uc.rebound_depth -= 1
+				}
+				if uc.is_private && _class_declares_private(n, uc.bare_old) && uc.priv_shadow > 0 {
+					uc.priv_shadow -= 1
+				}
+			}
+		},
+	}
+}
+
+@(private = "file", require_results)
+_expr_is_this :: proc "contextless" (expr: ast.Expr) -> bool {
+	cur := expr
+	for _ in 0 ..< 16 {
+		#partial switch e in cur {
+		case ^ast.This_Expr:
+			return e != nil
+		case ^ast.Paren_Expr:
+			if e == nil {
+				return false
+			}
+			cur = e.expression
+		case ^ast.Ts_Non_Null_Expr:
+			if e == nil {
+				return false
+			}
+			cur = e.expression
+		case ^ast.Ts_As_Expr:
+			if e == nil {
+				return false
+			}
+			cur = e.expression
+		case ^ast.Ts_Satisfies_Expr:
+			if e == nil {
+				return false
+			}
+			cur = e.expression
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+// =============================================================================
+// Mode 3: TypeScript Enum Member (`EnumName.OldMember` -> `EnumName.NewMember`)
+// =============================================================================
+
+@(private = "file", require_results)
+_rename_plan_enum_member_file :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	task: ^_Rename_File_Task,
+	canonical: ^_Rename_Canonical_Sym,
+	new_name: string,
+	src_text: string,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	collisions: ^[dynamic]Rename_Collision,
+) -> u32 {
+	salloc := arena.allocator(scratch)
+	progs := make([dynamic]^ast.Program, 0, 2, salloc)
+	sf: source.Source_File
+	old_errs := _parse_js_programs_for_file(scratch, task, src_text, &sf, &progs)
+	if len(progs) == 0 {
+		return old_errs
+	}
+
+	for prog in progs {
+		sem_res := semantic.analyze(scratch, prog, nil, semantic.Semantic_Options{skip_syntax_checks = true})
+		sem := &sem_res.semantic
+
+		enum_syms := make(map[syntax.Symbol_Id]struct{}, 4, salloc)
+
+		if task.is_def_file {
+			target_enum: ^ast.Ts_Enum_Declaration
+			_find_enclosing_enum(prog, canonical.byte_start, canonical.byte_end, &target_enum, salloc)
+			if target_enum != nil && target_enum.body != nil {
+				// Collision check among enum members.
+				for m in target_enum.body.members {
+					if m == nil {
+						continue
+					}
+					if id, ok := m.name.(^ast.Ident_Name); ok && id != nil && id.name == new_name {
+						ln, col := _span_start_line_col(&sf, id.span)
+						_, _ = append(collisions, Rename_Collision{
+							rel_path = task.rel_path,
+							line     = ln,
+							col      = col,
+							reason   = "enum member already declared in enum",
+						})
+						return old_errs
+					}
+				}
+				for m in target_enum.body.members {
+					if m == nil {
+						continue
+					}
+					if id, ok := m.name.(^ast.Ident_Name); ok && id != nil && id.name == canonical.name {
+						_emit_span_edit(edits, &sf, id.span, new_name)
+					}
+				}
+				if target_enum.name != nil && !syntax.symbol_id_is_none(target_enum.name.symbol_id) {
+					enum_syms[target_enum.name.symbol_id] = {}
+				}
+			}
+		} else {
+			// In importer files, locate local bindings importing the parent enum.
+			for stmt in prog.body {
+				imp, is_imp := stmt.(^ast.Import_Declaration)
+				if !is_imp || imp == nil || imp.source == nil {
+					continue
+				}
+				for site in task.import_sites {
+					src_spec, s_ok := str.js_str_as_utf8(imp.source.value)
+					if !s_ok || site.specifier != src_spec {
+						continue
+					}
+					for spec_item in imp.specifiers {
+						if spc, ok := spec_item.(^ast.Import_Specifier); ok && spc != nil && spc.local != nil {
+							if _module_export_name_str(spc.imported) == canonical.parent_name && !syntax.symbol_id_is_none(spc.local.symbol_id) {
+								enum_syms[spc.local.symbol_id] = {}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if len(enum_syms) > 0 {
+			ns_list := make([dynamic]_Rename_NS_Target, 0, len(enum_syms), salloc)
+			for sid in enum_syms {
+				_, _ = append(&ns_list, _Rename_NS_Target{sym_id = sid, member_name = canonical.name})
+			}
+			jctx := _Rename_JS_Walk_Ctx{
+				out_arena  = out_arena,
+				scratch    = scratch,
+				sf         = &sf,
+				sem        = sem,
+				old_name   = canonical.name,
+				new_name   = new_name,
+				ns_targets = ns_list[:],
+				edits      = edits,
+			}
+			_rename_walk_js_program(&jctx, prog)
+		}
+	}
+
+	return old_errs
+}
+
+@(private = "file")
+_find_enclosing_enum :: proc(
+	prog: ^ast.Program,
+	target_start: u32,
+	target_end: u32,
+	out_enum: ^^ast.Ts_Enum_Declaration,
+	alloc: mem.Allocator,
+) {
+	ECtx :: struct {
+		target_start: u32,
+		target_end:   u32,
+		out_enum:     ^^ast.Ts_Enum_Declaration,
+	}
+	ec := ECtx{target_start = target_start, target_end = target_end, out_enum = out_enum}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, alloc, &ec)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := ast.Visitor{
+		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			c := (^ECtx)(ctx.user_data)
+			if en, ok := node.(^ast.Ts_Enum_Declaration); ok && en != nil {
+				if en.span.start <= c.target_start && c.target_end <= en.span.end {
+					c.out_enum^ = en
+				}
+			}
+			return .Continue
+		},
+	}
+	ast.walk_program(prog, &v, &wctx)
+}
+
+// =============================================================================
+// Mode 4A: Standalone JS/TS/JSX/TSX File Planning
+// =============================================================================
+
+@(private = "file", require_results)
+_rename_plan_js_ts_file :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	task: ^_Rename_File_Task,
+	canonical: ^_Rename_Canonical_Sym,
+	new_name: string,
+	src_text: string,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	collisions: ^[dynamic]Rename_Collision,
+) -> u32 {
+	salloc := arena.allocator(scratch)
+	desc := _rename_source_descriptor_for_kind(task.file_kind)
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, task.abs_path, src_text, desc)
+	if sf_err != nil {
+		return 1
+	}
+	_ = source.line_index_ensure(&sf, salloc)
+
+	bag: diag.Diag_Bag
+	_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+	pres := parser.parse(scratch, &sf, &bag, parser.Parse_Options{
+		recovery_mode      = .Sync_Statements,
+		skip_module_record = true,
+	})
+	old_errs := _count_bag_errors(&bag, pres.has_errors)
+	if pres.program == nil {
+		return old_errs
+	}
+
+	sem_res := semantic.analyze(scratch, pres.program, nil, semantic.Semantic_Options{
+		skip_syntax_checks = true,
+	})
+	sem := &sem_res.semantic
+
+	target_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
+	ns_targets := make([dynamic]_Rename_NS_Target, 0, 4, salloc)
+
+	// 1. Definition site symbol lookup.
+	if task.is_def_file {
+		if sid, ok := _find_canonical_semantic_symbol(sem, canonical); ok {
+			target_syms[sid] = {}
+		}
+	}
+
+	// 2. Import & barrel re-export specifier processing.
+	if !_process_module_imports_and_reexports(
+		&sf,
+		task,
+		pres.program,
+		canonical,
+		new_name,
+		&target_syms,
+		&ns_targets,
+		edits,
+		collisions,
+	) {
+		return old_errs
+	}
+
+	// 3. Full 3-part scope collision & shadowing check!
+	if !_check_scope_collisions(sem, &sf, task.rel_path, &target_syms, new_name, collisions) {
+		return old_errs
+	}
+
+	// 4. AST-exact edit walk (shorthand expansion, declarations, refs, JSX, exports, ns.member).
+	if len(target_syms) > 0 || len(ns_targets) > 0 {
+		jctx := _Rename_JS_Walk_Ctx{
+			out_arena   = out_arena,
+			scratch     = scratch,
+			sf          = &sf,
+			sem         = sem,
+			old_name    = canonical.name,
+			new_name    = new_name,
+			target_syms = target_syms,
+			ns_targets  = ns_targets[:],
+			edits       = edits,
+		}
+		_rename_walk_js_program(&jctx, pres.program)
+	}
+
+	return old_errs
+}
+
+// =============================================================================
+// Mode 4B: Svelte 5 File Planning (`<script module>`, `<script>`, Template)
+// =============================================================================
+
+@(private = "file", require_results)
+_rename_plan_svelte_file :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	task: ^_Rename_File_Task,
+	canonical: ^_Rename_Canonical_Sym,
+	new_name: string,
+	src_text: string,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	collisions: ^[dynamic]Rename_Collision,
+) -> u32 {
+	salloc := arena.allocator(scratch)
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, task.abs_path, src_text, {})
+	if sf_err != nil {
+		return 1
+	}
+	_ = source.line_index_ensure(&sf, salloc)
+
+	bag: diag.Diag_Bag
+	_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+	sres := svelte.parse(scratch, &sf, &bag, svelte.SVELTE_OPTIONS_DEFAULT)
+	old_errs := _count_bag_errors(&bag, sres.has_errors)
+	if sres.doc == nil {
+		return old_errs
+	}
+	doc := sres.doc
+
+	sem_res := svelte.analyze(scratch, doc, &sf, nil, svelte.Semantic_Options{
+		check_runes      = false,
+		check_unused_css = false,
+	})
+	if sem_res.model == nil || sem_res.model.js == nil {
+		return old_errs
+	}
+	sem := sem_res.model.js
+
+	target_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
+	ns_targets := make([dynamic]_Rename_NS_Target, 0, 4, salloc)
+
+	// 1. Definition site symbol lookup (handles `<script module>`, `<script>`, `$props()`, `{#snippet}`).
+	if task.is_def_file {
+		if sid, ok := _find_canonical_semantic_symbol(sem, canonical); ok {
+			target_syms[sid] = {}
+		} else if canonical.kind == "snippet" {
+			// Snippet binding is declared in template/instance scope by `svelte.analyze`.
+			if s_sid, s_ok := _find_symbol_by_name_in_scopes(sem, canonical.name, {sem_res.model.template_scope, sem_res.model.instance_scope, sem_res.model.module_scope}); s_ok {
+				target_syms[s_sid] = {}
+			}
+		}
+	}
+
+	// 2. Process imports & re-exports across `<script module>` and `<script>`.
+	if doc.module_script != nil && doc.module_script.parse.program != nil {
+		if !_process_module_imports_and_reexports(&sf, task, doc.module_script.parse.program, canonical, new_name, &target_syms, &ns_targets, edits, collisions) {
+			return old_errs
+		}
+	}
+	if doc.instance_script != nil && doc.instance_script.parse.program != nil {
+		if !_process_module_imports_and_reexports(&sf, task, doc.instance_script.parse.program, canonical, new_name, &target_syms, &ns_targets, edits, collisions) {
+			return old_errs
+		}
+	}
+
+	// 3. Full 3-part scope collision check across unified Svelte scoping tree!
+	if !_check_scope_collisions(sem, &sf, task.rel_path, &target_syms, new_name, collisions) {
+		return old_errs
+	}
+
+	if len(target_syms) == 0 && len(ns_targets) == 0 {
+		return old_errs
+	}
+
+	jctx := _Rename_JS_Walk_Ctx{
+		out_arena   = out_arena,
+		scratch     = scratch,
+		sf          = &sf,
+		sem         = sem,
+		old_name    = canonical.name,
+		new_name    = new_name,
+		target_syms = target_syms,
+		ns_targets  = ns_targets[:],
+		edits       = edits,
+	}
+
+	// 4. Walk script ASTs.
+	if doc.module_script != nil && doc.module_script.parse.program != nil {
+		_rename_walk_js_program(&jctx, doc.module_script.parse.program)
+	}
+	if doc.instance_script != nil && doc.instance_script.parse.program != nil {
+		_rename_walk_js_program(&jctx, doc.instance_script.parse.program)
+	}
+	for es in doc.extra_scripts {
+		if es != nil && es.parse.program != nil {
+			_rename_walk_js_program(&jctx, es.parse.program)
+		}
+	}
+
+	// 5. Walk Svelte template AST (shorthand `<Child {foo} />`, `{foo()}`, `{#snippet}`, `{@render}`, `<Comp />`, directives).
+	Svelte_Walk_State :: struct {
+		jctx:           ^_Rename_JS_Walk_Ctx,
+		canonical:      ^_Rename_Canonical_Sym,
+		template_scope: syntax.Scope_Id,
+	}
+	sws := Svelte_Walk_State{
+		jctx           = &jctx,
+		canonical      = canonical,
+		template_scope = sem_res.model.template_scope,
+	}
+
+	sv := svelte.Visitor{
+		user_data = &sws,
+		enter = proc(v: ^svelte.Visitor, node: svelte.Node, depth: u32) -> svelte.Walk_Action {
+			_ = depth
+			st := (^Svelte_Walk_State)(v.user_data)
+			jctx := st.jctx
+
+			#partial switch n in node {
+			case ^svelte.Snippet_Block:
+				if n != nil {
+					if n.name == jctx.old_name && _span_overlaps_target_sym(jctx, n.name_span, st.canonical) {
+						_emit_span_edit(jctx.edits, jctx.sf, n.name_span, jctx.new_name)
+					}
+					if n.type_params != nil {
+						_rename_walk_js_node(jctx, n.type_params)
+					}
+					if n.params != nil {
+						_rename_walk_js_node(jctx, n.params)
+					}
+				}
+
+			case ^svelte.Component:
+				if n != nil {
+					if !n.is_member_expr && n.name == jctx.old_name {
+						if _name_resolves_to_target_in_scope(jctx, st.template_scope, n.name) {
+							_emit_span_edit(jctx.edits, jctx.sf, n.open_name_span, jctx.new_name)
+							if sp.is_valid(n.close_name_span) {
+								_emit_span_edit(jctx.edits, jctx.sf, n.close_name_span, jctx.new_name)
+							}
+						}
+					} else if n.is_member_expr && len(n.name_parts) >= 2 {
+						_try_rename_member_tag(jctx, st.template_scope, n.name_parts[0], n.name_parts[1], n.open_name_span, n.close_name_span)
+					}
+					_rename_walk_svelte_attrs(jctx, st.template_scope, n.attrs)
+				}
+
+			case ^svelte.Element:
+				if n != nil {
+					_rename_walk_svelte_attrs(jctx, st.template_scope, n.attrs)
+				}
+
+			case ^svelte.Svelte_Element:
+				if n != nil {
+					_rename_walk_svelte_attrs(jctx, st.template_scope, n.attrs)
+					if n.tag_expr != nil {
+						_rename_walk_js_expr(jctx, n.tag_expr)
+					}
+				}
+
+			case ^svelte.Slot_Element:
+				if n != nil {
+					_rename_walk_svelte_attrs(jctx, st.template_scope, n.attrs)
+				}
+
+			case ^svelte.Expression_Tag:
+				if n != nil && n.expr != nil {
+					_rename_walk_js_expr(jctx, n.expr)
+				}
+
+			case ^svelte.Html_Tag:
+				if n != nil && n.expr != nil {
+					_rename_walk_js_expr(jctx, n.expr)
+				}
+
+			case ^svelte.Render_Tag:
+				if n != nil && n.expr != nil {
+					_rename_walk_js_expr(jctx, n.expr)
+				}
+
+			case ^svelte.Attach_Tag:
+				if n != nil && n.expr != nil {
+					_rename_walk_js_expr(jctx, n.expr)
+				}
+
+			case ^svelte.Const_Tag:
+				if n != nil && n.decl != nil {
+					_rename_walk_js_stmt(jctx, n.decl)
+				}
+
+			case ^svelte.Let_Tag:
+				if n != nil && n.decl != nil {
+					_rename_walk_js_stmt(jctx, n.decl)
+				}
+
+			case ^svelte.If_Block:
+				if n != nil && n.test != nil {
+					_rename_walk_js_expr(jctx, n.test)
+				}
+
+			case ^svelte.Each_Block:
+				if n != nil {
+					if n.expr != nil {
+						_rename_walk_js_expr(jctx, n.expr)
+					}
+					if n.binding != nil {
+						_rename_walk_js_binding(jctx, n.binding)
+					}
+					if n.binding_type != nil {
+						_rename_walk_js_ts_type(jctx, n.binding_type)
+					}
+					if n.key_expr != nil {
+						_rename_walk_js_expr(jctx, n.key_expr)
+					}
+				}
+
+			case ^svelte.Await_Block:
+				if n != nil {
+					if n.expr != nil {
+						_rename_walk_js_expr(jctx, n.expr)
+					}
+					if n.value_pattern != nil {
+						_rename_walk_js_binding(jctx, n.value_pattern)
+					}
+					if n.value_type != nil {
+						_rename_walk_js_ts_type(jctx, n.value_type)
+					}
+					if n.error_pattern != nil {
+						_rename_walk_js_binding(jctx, n.error_pattern)
+					}
+					if n.error_type != nil {
+						_rename_walk_js_ts_type(jctx, n.error_type)
+					}
+				}
+
+			case ^svelte.Key_Block:
+				if n != nil && n.expr != nil {
+					_rename_walk_js_expr(jctx, n.expr)
+				}
+
+			case ^svelte.Debug_Tag:
+				if n != nil {
+					for id in n.identifiers {
+						if id.name == jctx.old_name && _name_resolves_to_target_in_scope(jctx, st.template_scope, id.name) {
+							_emit_span_edit(jctx.edits, jctx.sf, id.span, jctx.new_name)
+						}
+					}
+				}
+			}
+			return .Continue
+		},
+	}
+	svelte.walk_document(doc, &sv)
+
+	return old_errs
+}
+
+@(private = "file")
+_rename_walk_svelte_attrs :: proc(
+	jctx: ^_Rename_JS_Walk_Ctx,
+	tpl_scope: syntax.Scope_Id,
+	attrs: []svelte.Attr_Item,
+) {
+	for item in attrs {
+		switch a in item {
+		case ^svelte.Attribute:
+			if a == nil {
+				continue
+			}
+			if a.is_shorthand {
+				// `<Child {foo} />` -> `<Child foo={newName} />`
+				matched := false
+				if len(a.parts) == 1 {
+					if et, ok := a.parts[0].(^svelte.Expression_Tag); ok && et != nil {
+						if id, is_id := et.expr.(^ast.Ident_Ref); is_id && id != nil && _ident_ref_matches_target(jctx, id) {
+							matched = true
+						}
+					}
+				} else if a.name == jctx.old_name && _name_resolves_to_target_in_scope(jctx, tpl_scope, a.name) {
+					matched = true
+				}
+				if matched {
+					expanded, err := _alloc_attr_shorthand_expand(jctx.out_arena, a.name, jctx.new_name)
+					if err == nil {
+						_emit_span_edit(jctx.edits, jctx.sf, a.span, expanded)
+					}
+					continue
+				}
+			}
+			for part in a.parts {
+				if et, ok := part.(^svelte.Expression_Tag); ok && et != nil && et.expr != nil {
+					_rename_walk_js_expr(jctx, et.expr)
+				}
+			}
+
+		case ^svelte.Directive:
+			if a == nil {
+				continue
+			}
+			if a.is_shorthand {
+				if a.name == jctx.old_name && _name_resolves_to_target_in_scope(jctx, tpl_scope, a.name) {
+					#partial switch a.kind {
+					case .Bind, .Class, .Style:
+						expanded, err := _alloc_attr_shorthand_expand(jctx.out_arena, a.name, jctx.new_name)
+						if err == nil {
+							_emit_span_edit(jctx.edits, jctx.sf, a.name_span, expanded)
+						}
+					case .Use, .Transition, .In, .Out, .Animate:
+						_emit_span_edit(jctx.edits, jctx.sf, a.name_span, jctx.new_name)
+					}
+				}
+			} else {
+				if a.expr != nil {
+					_rename_walk_js_expr(jctx, a.expr)
+				}
+				for part in a.parts {
+					if et, ok := part.(^svelte.Expression_Tag); ok && et != nil && et.expr != nil {
+						_rename_walk_js_expr(jctx, et.expr)
+					}
+				}
+			}
+
+		case ^svelte.Spread_Attr:
+			if a != nil && a.expr != nil {
+				_rename_walk_js_expr(jctx, a.expr)
+			}
+
+		case ^svelte.Attach_Tag:
+			if a != nil && a.expr != nil {
+				_rename_walk_js_expr(jctx, a.expr)
+			}
+		}
+	}
+}
+
+// =============================================================================
+// Mode 4C: Astro File Planning (Frontmatter + Template + `<script>`)
+// =============================================================================
+
+@(private = "file", require_results)
+_rename_plan_astro_file :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	task: ^_Rename_File_Task,
+	canonical: ^_Rename_Canonical_Sym,
+	new_name: string,
+	src_text: string,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	collisions: ^[dynamic]Rename_Collision,
+) -> u32 {
+	salloc := arena.allocator(scratch)
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, task.abs_path, src_text, {})
+	if sf_err != nil {
+		return 1
+	}
+	_ = source.line_index_ensure(&sf, salloc)
+
+	bag: diag.Diag_Bag
+	_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+	ares := astro.parse(scratch, &sf, &bag, astro.ASTRO_OPTIONS_DEFAULT)
+	old_errs := _count_bag_errors(&bag, ares.has_errors)
+	if ares.doc == nil {
+		return old_errs
+	}
+	doc := ares.doc
+
+	sem_res := astro.analyze(scratch, doc, &sf, nil, astro.Semantic_Options{
+		check_directives = false,
+		check_unused_css = false,
+	})
+	if sem_res.model == nil {
+		return old_errs
+	}
+
+	// Process frontmatter + template expressions via `frontmatter_sem`.
+	if sem_res.model.frontmatter_has_sem && sem_res.model.frontmatter_sem != nil {
+		sem := sem_res.model.frontmatter_sem
+		target_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
+		ns_targets := make([dynamic]_Rename_NS_Target, 0, 4, salloc)
+
+		if task.is_def_file {
+			if sid, ok := _find_canonical_semantic_symbol(sem, canonical); ok {
+				target_syms[sid] = {}
+			}
+		}
+		if doc.frontmatter != nil && doc.frontmatter.program != nil {
+			if !_process_module_imports_and_reexports(&sf, task, doc.frontmatter.program, canonical, new_name, &target_syms, &ns_targets, edits, collisions) {
+				return old_errs
+			}
+		}
+		if !_check_scope_collisions(sem, &sf, task.rel_path, &target_syms, new_name, collisions) {
+			return old_errs
+		}
+
+		if len(target_syms) > 0 || len(ns_targets) > 0 {
+			jctx := _Rename_JS_Walk_Ctx{
+				out_arena   = out_arena,
+				scratch     = scratch,
+				sf          = &sf,
+				sem         = sem,
+				old_name    = canonical.name,
+				new_name    = new_name,
+				target_syms = target_syms,
+				ns_targets  = ns_targets[:],
+				edits       = edits,
+			}
+
+			if doc.frontmatter != nil && doc.frontmatter.program != nil {
+				_rename_walk_js_program(&jctx, doc.frontmatter.program)
+			}
+
+			Astro_Walk_State :: struct {
+				jctx:           ^_Rename_JS_Walk_Ctx,
+				template_scope: syntax.Scope_Id,
+			}
+			aws := Astro_Walk_State{
+				jctx           = &jctx,
+				template_scope = sem_res.model.template_scope,
+			}
+
+			av := astro.Visitor{
+				user_data = &aws,
+				enter = proc(v: ^astro.Visitor, node: astro.Node, depth: u32) -> astro.Walk_Action {
+					_ = depth
+					st := (^Astro_Walk_State)(v.user_data)
+					jctx := st.jctx
+
+					#partial switch n in node {
+					case ^astro.Component:
+						if n != nil {
+							if !n.is_member_expr && n.name == jctx.old_name {
+								if _name_resolves_to_target_in_scope(jctx, st.template_scope, n.name) {
+									_emit_span_edit(jctx.edits, jctx.sf, n.name_span, jctx.new_name)
+									if !n.is_self_closing && sp.is_valid(n.close_span) {
+										if cspan, ok := _astro_close_tag_name_span(jctx.sf, n.close_span, n.name); ok {
+											_emit_span_edit(jctx.edits, jctx.sf, cspan, jctx.new_name)
+										}
+									}
+								}
+							}
+							_rename_walk_astro_attrs(jctx, st.template_scope, n.attrs)
+						}
+
+					case ^astro.Element:
+						if n != nil {
+							_rename_walk_astro_attrs(jctx, st.template_scope, n.attrs)
+						}
+
+					case ^astro.Slot:
+						if n != nil {
+							_rename_walk_astro_attrs(jctx, st.template_scope, n.attrs)
+						}
+
+					case ^astro.Expression:
+						if n != nil && n.expr != nil {
+							_rename_walk_js_expr(jctx, n.expr)
+						}
+					}
+					return .Continue
+				},
+			}
+			astro.walk_document(doc, &av)
+		}
+	}
+
+	// Also handle embedded client `<script>` blocks if they import or define the target!
+	for sb, idx in doc.scripts {
+		if sb == nil || sb.program == nil {
+			continue
+		}
+		var_sem: ^semantic.Semantic
+		if idx < len(sem_res.model.script_sems) && sem_res.model.script_sems[idx] != nil {
+			var_sem = sem_res.model.script_sems[idx]
+		} else {
+			sr := semantic.analyze(scratch, sb.program, nil, semantic.Semantic_Options{skip_syntax_checks = true})
+			sp_ptr, perr := arena.alloc_clone(scratch, sr.semantic)
+			if perr != nil {
+				continue
+			}
+			var_sem = sp_ptr
+		}
+
+		target_syms := make(map[syntax.Symbol_Id]struct{}, 4, salloc)
+		ns_targets := make([dynamic]_Rename_NS_Target, 0, 2, salloc)
+		if task.is_def_file {
+			if sid, ok := _find_canonical_semantic_symbol(var_sem, canonical); ok {
+				target_syms[sid] = {}
+			}
+		}
+		if !_process_module_imports_and_reexports(&sf, task, sb.program, canonical, new_name, &target_syms, &ns_targets, edits, collisions) {
+			return old_errs
+		}
+		if !_check_scope_collisions(var_sem, &sf, task.rel_path, &target_syms, new_name, collisions) {
+			return old_errs
+		}
+		if len(target_syms) > 0 || len(ns_targets) > 0 {
+			jctx := _Rename_JS_Walk_Ctx{
+				out_arena   = out_arena,
+				scratch     = scratch,
+				sf          = &sf,
+				sem         = var_sem,
+				old_name    = canonical.name,
+				new_name    = new_name,
+				target_syms = target_syms,
+				ns_targets  = ns_targets[:],
+				edits       = edits,
+			}
+			_rename_walk_js_program(&jctx, sb.program)
+		}
+	}
+
+	return old_errs
+}
+
+@(private = "file")
+_rename_walk_astro_attrs :: proc(
+	jctx: ^_Rename_JS_Walk_Ctx,
+	tpl_scope: syntax.Scope_Id,
+	attrs: []astro.Attr_Item,
+) {
+	for item in attrs {
+		switch a in item {
+		case ^astro.Attribute:
+			if a != nil && a.expr != nil {
+				_rename_walk_js_expr(jctx, a.expr)
+			}
+		case ^astro.Directive:
+			if a != nil && a.expr != nil {
+				_rename_walk_js_expr(jctx, a.expr)
+			}
+		case ^astro.Spread_Attribute:
+			if a != nil && a.expr != nil {
+				_rename_walk_js_expr(jctx, a.expr)
+			}
+		case ^astro.Shorthand_Attribute:
+			if a == nil {
+				continue
+			}
+			matched := false
+			if a.expr != nil {
+				if id, is_id := a.expr.(^ast.Ident_Ref); is_id && id != nil && _ident_ref_matches_target(jctx, id) {
+					matched = true
+				}
+			} else if a.name == jctx.old_name && _name_resolves_to_target_in_scope(jctx, tpl_scope, a.name) {
+				matched = true
+			}
+			if matched {
+				expanded, err := _alloc_attr_shorthand_expand(jctx.out_arena, a.name, jctx.new_name)
+				if err == nil {
+					_emit_span_edit(jctx.edits, jctx.sf, a.span, expanded)
+				}
+			}
+		case ^astro.Tag_Comment:
+		}
+	}
+}
+
+@(private = "file", require_results)
+_astro_close_tag_name_span :: proc "contextless" (
+	sf: ^source.Source_File,
+	close_span: sp.Span,
+	name: string,
+) -> (sp.Span, bool) {
+	if sf == nil || !sp.is_valid(close_span) || len(name) == 0 {
+		return sp.SPAN_NONE, false
+	}
+	raw, ok := sp.slice(close_span, sf.text)
+	if !ok {
+		return sp.SPAN_NONE, false
+	}
+	idx := strings.index(raw, name)
+	if idx < 0 {
+		return sp.SPAN_NONE, false
+	}
+	start := close_span.start + u32(idx)
+	end := start + u32(len(name))
+	return sp.from_bounds(start, end), true
+}
+
+// =============================================================================
+// Core JS/TS AST Walker & Shorthand Expansion Engine
+// =============================================================================
+
+@(private = "file")
+_rename_walk_js_program :: proc(jctx: ^_Rename_JS_Walk_Ctx, prog: ^ast.Program) {
+	if prog == nil {
+		return
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, arena.allocator(jctx.scratch), jctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := _make_js_rename_visitor()
+	ast.walk_program(prog, &v, &wctx)
+}
+
+@(private = "file")
+_rename_walk_js_expr :: proc(jctx: ^_Rename_JS_Walk_Ctx, expr: ast.Expr) {
+	if expr == nil {
+		return
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, arena.allocator(jctx.scratch), jctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := _make_js_rename_visitor()
+	ast.walk_expr(expr, &v, &wctx)
+}
+
+@(private = "file")
+_rename_walk_js_stmt :: proc(jctx: ^_Rename_JS_Walk_Ctx, stmt: ast.Stmt) {
+	if stmt == nil {
+		return
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, arena.allocator(jctx.scratch), jctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := _make_js_rename_visitor()
+	ast.walk_stmt(stmt, &v, &wctx)
+}
+
+@(private = "file")
+_rename_walk_js_node :: proc(jctx: ^_Rename_JS_Walk_Ctx, node: ast.Ast_Node) {
+	if ast.node_rawptr(node) == nil {
+		return
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, arena.allocator(jctx.scratch), jctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := _make_js_rename_visitor()
+	ast.walk_node(node, &v, &wctx)
+}
+
+@(private = "file")
+_rename_walk_js_binding :: proc(jctx: ^_Rename_JS_Walk_Ctx, pat: ast.Binding_Pattern) {
+	if pat == nil {
+		return
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, arena.allocator(jctx.scratch), jctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := _make_js_rename_visitor()
+	ast.walk_binding_pattern(pat, &v, &wctx)
+}
+
+@(private = "file")
+_rename_walk_js_ts_type :: proc(jctx: ^_Rename_JS_Walk_Ctx, t: ast.Ts_Type) {
+	if t == nil {
+		return
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, arena.allocator(jctx.scratch), jctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := _make_js_rename_visitor()
+	ast.walk_ts_type(t, &v, &wctx)
+}
+
+@(private = "file", require_results)
+_make_js_rename_visitor :: proc "contextless" () -> ast.Visitor {
+	return ast.Visitor{
+		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			jctx := (^_Rename_JS_Walk_Ctx)(ctx.user_data)
+
+			#partial switch n in node {
+			// Imports & `export ... from` are handled explicitly by `_process_module_imports_and_reexports`.
+			case ^ast.Import_Declaration, ^ast.Export_From_Declaration:
+				return .Skip_Children
+
+			// Local named export: `export { foo }` -> `export { newName }`
+			// or `export { foo as ext }` -> `export { newName as ext }`.
+			case ^ast.Export_Named_Declaration:
+				if n != nil {
+					for spec in n.specifiers {
+						if spec == nil {
+							continue
+						}
+						if id, ok := spec.local.(^ast.Ident_Ref); ok && id != nil && _ident_ref_matches_target(jctx, id) {
+							_emit_span_edit(jctx.edits, jctx.sf, id.span, jctx.new_name)
+						}
+					}
+				}
+				return .Skip_Children
+
+			// Object literal shorthand: `{ foo }` -> `{ foo: newName }`!
+			case ^ast.Object_Property:
+				if n != nil && (.Shorthand in n.flags) {
+					if id, ok := n.value.(^ast.Ident_Ref); ok && id != nil && _ident_ref_matches_target(jctx, id) {
+						expanded, err := _alloc_colon_shorthand_expand(jctx.out_arena, id.name, jctx.new_name)
+						if err == nil {
+							_emit_span_edit(jctx.edits, jctx.sf, id.span, expanded)
+						}
+						return .Skip_Children
+					}
+				}
+
+			// Destructuring pattern shorthand:
+			// `const { foo } = obj` -> `const { foo: newName } = obj`
+			// `const { foo = 1 } = obj` -> `const { foo: newName = 1 } = obj`
+			// `let { foo } = $props()` -> `let { foo: newName } = $props()`
+			case ^ast.Binding_Property:
+				if n != nil && n.shorthand {
+					if bi, ok := n.value.(^ast.Binding_Ident); ok && bi != nil && _sym_in_targets(jctx, bi.symbol_id) {
+						expanded, err := _alloc_colon_shorthand_expand(jctx.out_arena, bi.name, jctx.new_name)
+						if err == nil {
+							_emit_span_edit(jctx.edits, jctx.sf, bi.span, expanded)
+						}
+						return .Skip_Children
+					}
+					if ap, ok := n.value.(^ast.Assignment_Pattern); ok && ap != nil {
+						if bi, is_bi := ap.left.(^ast.Binding_Ident); is_bi && bi != nil && _sym_in_targets(jctx, bi.symbol_id) {
+							expanded, err := _alloc_colon_shorthand_expand(jctx.out_arena, bi.name, jctx.new_name)
+							if err == nil {
+								_emit_span_edit(jctx.edits, jctx.sf, bi.span, expanded)
+							}
+							if ap.right != nil {
+								_rename_walk_js_expr(jctx, ap.right)
+							}
+							return .Skip_Children
+						}
+					}
+				}
+
+			// Destructuring assignment shorthand: `({ foo } = obj)` -> `({ foo: newName } = obj)`.
+			case ^ast.Assign_Target_Property_Ident:
+				if n != nil && n.binding != nil && _ident_ref_matches_target(jctx, n.binding) {
+					expanded, err := _alloc_colon_shorthand_expand(jctx.out_arena, n.binding.name, jctx.new_name)
+					if err == nil {
+						_emit_span_edit(jctx.edits, jctx.sf, n.binding.span, expanded)
+					}
+					if n.init != nil {
+						_rename_walk_js_expr(jctx, n.init)
+					}
+					return .Skip_Children
+				}
+
+			// Namespace member access: `ns.oldName` -> `ns.newName`.
+			case ^ast.Static_Member_Expr:
+				if n != nil && len(jctx.ns_targets) > 0 {
+					if obj_id, ok := n.object.(^ast.Ident_Ref); ok && obj_id != nil {
+						if _matches_ns_target(jctx, obj_id, n.property.name) {
+							_emit_span_edit(jctx.edits, jctx.sf, n.property.span, jctx.new_name)
+						}
+					}
+				}
+
+			// TypeScript namespace qualified type: `ns.OldType` -> `ns.NewType`.
+			case ^ast.Ts_Qualified_Name:
+				if n != nil && len(jctx.ns_targets) > 0 {
+					if left_id, ok := n.left.(^ast.Ident_Ref); ok && left_id != nil {
+						if _matches_ns_target(jctx, left_id, n.right.name) {
+							_emit_span_edit(jctx.edits, jctx.sf, n.right.span, jctx.new_name)
+						}
+					}
+				}
+
+			// JSX element: handle matching closing tag `</OldComp>` alongside opening `<OldComp>`.
+			case ^ast.Jsx_Element:
+				if n != nil && n.has_closing {
+					#partial switch open_name in n.opening_element.name {
+					case ^ast.Ident_Ref:
+						if open_name != nil && _ident_ref_matches_target(jctx, open_name) {
+							if close_span, ok := _jsx_element_name_span(n.closing_element.name); ok {
+								_emit_span_edit(jctx.edits, jctx.sf, close_span, jctx.new_name)
+							}
+						}
+					case ^ast.Jsx_Member_Expression:
+						if open_name != nil && len(jctx.ns_targets) > 0 {
+							if obj_id, ok := open_name.object.(^ast.Ident_Ref); ok && obj_id != nil {
+								if _matches_ns_target(jctx, obj_id, open_name.property.name) {
+									_emit_span_edit(jctx.edits, jctx.sf, open_name.property.span, jctx.new_name)
+									if cm, is_cm := n.closing_element.name.(^ast.Jsx_Member_Expression); is_cm && cm != nil {
+										_emit_span_edit(jctx.edits, jctx.sf, cm.property.span, jctx.new_name)
+									}
+								}
+							}
+						}
+					}
+				} else if n != nil && len(jctx.ns_targets) > 0 {
+					if open_m, ok := n.opening_element.name.(^ast.Jsx_Member_Expression); ok && open_m != nil {
+						if obj_id, is_id := open_m.object.(^ast.Ident_Ref); is_id && obj_id != nil {
+							if _matches_ns_target(jctx, obj_id, open_m.property.name) {
+								_emit_span_edit(jctx.edits, jctx.sf, open_m.property.span, jctx.new_name)
+							}
+						}
+					}
+				}
+
+			// Standard declaration binding site (`function foo`, `class foo`, `const foo`, `type foo`, `interface foo`, `enum foo`, `namespace foo`, etc.).
+			case ^ast.Binding_Ident:
+				if n != nil && _sym_in_targets(jctx, n.symbol_id) {
+					_emit_span_edit(jctx.edits, jctx.sf, n.span, jctx.new_name)
+				}
+
+			// Standard resolved identifier reference (call, read, write, `new`, `extends`, `implements`, `export default foo`, `Ts_Type_Reference`, JSX opening tag, etc.).
+			case ^ast.Ident_Ref:
+				if n != nil && _ident_ref_matches_target(jctx, n) {
+					_emit_span_edit(jctx.edits, jctx.sf, n.span, jctx.new_name)
+				}
+			}
+
+			return .Continue
+		},
+	}
+}
+
+// =============================================================================
+// Module Imports & Barrel Re-Exports Processor
+// =============================================================================
+
+@(private = "file", require_results)
+_process_module_imports_and_reexports :: proc(
+	sf: ^source.Source_File,
+	task: ^_Rename_File_Task,
+	prog: ^ast.Program,
+	canonical: ^_Rename_Canonical_Sym,
+	new_name: string,
+	target_syms: ^map[syntax.Symbol_Id]struct{},
+	ns_targets: ^[dynamic]_Rename_NS_Target,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	collisions: ^[dynamic]Rename_Collision,
+) -> bool {
+	if prog == nil {
+		return true
+	}
+
+	// Collect existing exported names in this file for barrel collision checks.
+	for stmt in prog.body {
+		#partial switch s in stmt {
+		case ^ast.Import_Declaration:
+			if s == nil || s.source == nil {
+				continue
+			}
+			imp_src_str, imp_src_ok := str.js_str_as_utf8(s.source.value)
+			if !imp_src_ok {
+				continue
+			}
+			for site in task.import_sites {
+				if site.specifier != imp_src_str {
+					continue
+				}
+				for spec_item in s.specifiers {
+					switch spc in spec_item {
+					case ^ast.Import_Specifier:
+						if spc == nil || spc.local == nil || site.is_namespace {
+							continue
+						}
+						imp_name := _module_export_name_str(spc.imported)
+						if imp_name != site.imported_name {
+							continue
+						}
+						imp_span := _module_export_name_span(spc.imported)
+						loc_span := spc.local.span
+						if imp_span == loc_span {
+							// Shorthand `import { oldName } from "./mod"` -> rename specifier AND local binding!
+							_emit_span_edit(edits, sf, loc_span, new_name)
+							if !syntax.symbol_id_is_none(spc.local.symbol_id) {
+								target_syms[spc.local.symbol_id] = {}
+							}
+						} else {
+							// Aliased `import { oldName as localAlias } from "./mod"` -> rename ONLY imported name!
+							_emit_module_export_name_edit(edits, sf, spc.imported, new_name)
+						}
+
+					case ^ast.Import_Namespace_Specifier:
+						if spc == nil || spc.local == nil || !site.is_namespace {
+							continue
+						}
+						if !syntax.symbol_id_is_none(spc.local.symbol_id) {
+							_, _ = append(ns_targets, _Rename_NS_Target{
+								sym_id      = spc.local.symbol_id,
+								member_name = canonical.export_name if len(canonical.export_name) > 0 else canonical.name,
+							})
+						}
+
+					case ^ast.Import_Default_Specifier:
+						// Default import (`import myFn from "./mod"`): NEVER rename arbitrary local name!
+					}
+				}
+			}
+
+		case ^ast.Export_From_Declaration:
+			if s == nil || s.source == nil {
+				continue
+			}
+			exp_src_str, exp_src_ok := str.js_str_as_utf8(s.source.value)
+			if !exp_src_ok {
+				continue
+			}
+			for site in task.reexport_sites {
+				if site.specifier != exp_src_str {
+					continue
+				}
+				for spec in s.specifiers {
+					if spec == nil {
+						continue
+					}
+					loc_name := _module_export_name_str(spec.local)
+					if loc_name != site.imported_name {
+						continue
+					}
+					loc_span := _module_export_name_span(spec.local)
+					exp_span := _module_export_name_span(spec.exported)
+
+					// If unaliased (`export { oldName } from "./a"`), the barrel's exported name changes to `new_name` —
+					// verify no duplicate export named `new_name` already exists in this barrel!
+					if loc_span == exp_span {
+						if dup_span, has_dup := _find_existing_export_name_in_program(prog, new_name, spec); has_dup {
+							ln, col := _span_start_line_col(sf, dup_span)
+							_, _ = append(collisions, Rename_Collision{
+								rel_path = task.rel_path,
+								line     = ln,
+								col      = col,
+								reason   = "exported symbol already exists in module",
+							})
+							return false
+						}
+					}
+
+					// Replace `spec.local`:
+					// - `export { foo } from "./a"` -> `export { newName } from "./a"`
+					// - `export { foo as alias } from "./a"` -> `export { newName as alias } from "./a"`
+					_emit_module_export_name_edit(edits, sf, spec.local, new_name)
+				}
+			}
+		}
+	}
+
+	return true
+}
+
+@(private = "file", require_results)
+_find_existing_export_name_in_program :: proc "contextless" (
+	prog: ^ast.Program,
+	target_export_name: string,
+	skip_spec: ^ast.Export_Specifier,
+) -> (sp.Span, bool) {
+	if prog == nil {
+		return sp.SPAN_NONE, false
+	}
+	for stmt in prog.body {
+		#partial switch s in stmt {
+		case ^ast.Export_Named_Declaration:
+			if s == nil {
+				continue
+			}
+			for spc in s.specifiers {
+				if spc == nil || spc == skip_spec {
+					continue
+				}
+				if _module_export_name_str(spc.exported) == target_export_name {
+					return _module_export_name_span(spc.exported), true
+				}
+			}
+		case ^ast.Export_From_Declaration:
+			if s == nil {
+				continue
+			}
+			for spc in s.specifiers {
+				if spc == nil || spc == skip_spec {
+					continue
+				}
+				if _module_export_name_str(spc.exported) == target_export_name {
+					return _module_export_name_span(spc.exported), true
+				}
+			}
+		case ^ast.Export_Declaration:
+			if s == nil {
+				continue
+			}
+			#partial switch d in s.declaration {
+			case ^ast.Function_Node:
+				if d != nil && d.name != nil && d.name.name == target_export_name {
+					return d.name.span, true
+				}
+			case ^ast.Class_Node:
+				if d != nil && d.name != nil && d.name.name == target_export_name {
+					return d.name.span, true
+				}
+			case ^ast.Ts_Interface_Declaration:
+				if d != nil && d.name != nil && d.name.name == target_export_name {
+					return d.name.span, true
+				}
+			case ^ast.Ts_Type_Alias_Declaration:
+				if d != nil && d.name != nil && d.name.name == target_export_name {
+					return d.name.span, true
+				}
+			case ^ast.Ts_Enum_Declaration:
+				if d != nil && d.name != nil && d.name.name == target_export_name {
+					return d.name.span, true
+				}
+			case ^ast.Variable_Declaration:
+				if d != nil {
+					for &decl in d.declarations {
+						if bi, ok := decl.binding.(^ast.Binding_Ident); ok && bi != nil && bi.name == target_export_name {
+							return bi.span, true
+						}
+					}
+				}
+			}
+		}
+	}
+	return sp.SPAN_NONE, false
+}
+
+// =============================================================================
+// 3-Part Lexical Scope Collision & Shadowing Detector (Capture-Avoiding Rename)
+// =============================================================================
+
+@(private = "file", require_results)
+_check_scope_collisions :: proc(
+	sem: ^semantic.Semantic,
+	sf: ^source.Source_File,
+	rel_path: string,
+	target_syms: ^map[syntax.Symbol_Id]struct{},
+	new_name: string,
+	collisions: ^[dynamic]Rename_Collision,
+) -> bool {
+	if sem == nil || len(target_syms) == 0 {
+		return true
+	}
+	sc := &sem.scoping
+
+	for sym_id in target_syms {
+		if syntax.symbol_id_is_none(sym_id) {
+			continue
+		}
+		decl_scope := semantic.scoping_symbol_scope(sc, sym_id)
+		if syntax.scope_id_is_none(decl_scope) {
+			continue
+		}
+
+		// Check 1: Same-scope redeclaration — `new_name` is already bound in `decl_scope`.
+		if existing, found := semantic.find_binding_str(sc, decl_scope, new_name); found && existing != sym_id {
+			espan := semantic.scoping_symbol_span(sc, existing)
+			ln, col := _span_start_line_col(sf, espan)
+			_, _ = append(collisions, Rename_Collision{
+				rel_path = rel_path,
+				line     = ln,
+				col      = col,
+				reason   = "identifier already declared in the same scope",
+			})
+			return false
+		}
+
+		// Check 2: Inner-scope capture — a reference to `sym_id` sits in a descendant scope
+		// that has an intervening binding named `new_name`, which would capture the renamed reference.
+		refs := semantic.scoping_symbol_resolved_references(sc, sym_id)
+		for ref_id in refs {
+			ref_scope := semantic.scoping_reference_scope(sc, ref_id)
+			cur := ref_scope
+			for !syntax.scope_id_is_none(cur) && cur != decl_scope {
+				if blocker, found := semantic.find_binding_str(sc, cur, new_name); found && blocker != sym_id {
+					bspan := semantic.scoping_symbol_span(sc, blocker)
+					ln, col := _span_start_line_col(sf, bspan)
+					_, _ = append(collisions, Rename_Collision{
+						rel_path = rel_path,
+						line     = ln,
+						col      = col,
+						reason   = "renamed reference would be shadowed by an existing inner declaration",
+					})
+					return false
+				}
+				cur = semantic.scoping_scope_parent(sc, cur)
+			}
+		}
+
+		// Check 3: Outer-reference capture — renaming `sym_id` in `decl_scope` to `new_name`
+		// would capture an existing reference inside `decl_scope` (or a child scope) that currently
+		// resolves to an OUTER symbol (or global/unresolved) named `new_name`!
+		// 3a. Check all existing resolved symbols named `new_name` declared in an ancestor scope of `decl_scope`.
+		sym_count := semantic.scoping_symbol_count(sc)
+		for other_idx in u32(0) ..< sym_count {
+			other_id := syntax.Symbol_Id(other_idx)
+			if other_id == sym_id {
+				continue
+			}
+			if semantic.scoping_symbol_name(sc, other_id) != new_name {
+				continue
+			}
+			other_scope := semantic.scoping_symbol_scope(sc, other_id)
+			if !_scope_is_strict_ancestor(sc, other_scope, decl_scope) {
+				continue
+			}
+			other_refs := semantic.scoping_symbol_resolved_references(sc, other_id)
+			for oref_id in other_refs {
+				oref_scope := semantic.scoping_reference_scope(sc, oref_id)
+				if _scope_hits_target_before_stop(sc, oref_scope, decl_scope, other_scope, new_name) {
+					ospan := semantic.scoping_symbol_span(sc, other_id)
+					ln, col := _span_start_line_col(sf, ospan)
+					_, _ = append(collisions, Rename_Collision{
+						rel_path = rel_path,
+						line     = ln,
+						col      = col,
+						reason   = "renaming would shadow an outer declaration referenced in this scope",
+					})
+					return false
+				}
+			}
+		}
+
+		// 3b. Check unresolved (global) references to `new_name` (e.g. `console`, `Error`, `fetch`).
+		unres_refs := semantic.scoping_root_unresolved_str(sc, new_name)
+		for uref_id in unres_refs {
+			uref_scope := semantic.scoping_reference_scope(sc, uref_id)
+			if _scope_hits_target_before_stop(sc, uref_scope, decl_scope, syntax.SCOPE_ID_NONE, new_name) {
+				dspan := semantic.scoping_symbol_span(sc, sym_id)
+				ln, col := _span_start_line_col(sf, dspan)
+				_, _ = append(collisions, Rename_Collision{
+					rel_path = rel_path,
+					line     = ln,
+					col      = col,
+					reason   = "renaming would shadow a global/outer reference to the new name in this scope",
+				})
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+@(private = "file", require_results)
+_scope_is_strict_ancestor :: proc "contextless" (
+	sc: ^semantic.Scoping,
+	candidate_ancestor: syntax.Scope_Id,
+	descendant: syntax.Scope_Id,
+) -> bool {
+	if syntax.scope_id_is_none(candidate_ancestor) || syntax.scope_id_is_none(descendant) {
+		return false
+	}
+	cur := semantic.scoping_scope_parent(sc, descendant)
+	for !syntax.scope_id_is_none(cur) {
+		if cur == candidate_ancestor {
+			return true
+		}
+		cur = semantic.scoping_scope_parent(sc, cur)
+	}
+	return false
+}
+
+// Return true iff walking up from `start_scope` reaches `target_scope` before hitting `stop_scope`
+// (and without encountering an intervening binding for `name`).
+@(private = "file", require_results)
+_scope_hits_target_before_stop :: proc(
+	sc: ^semantic.Scoping,
+	start_scope: syntax.Scope_Id,
+	target_scope: syntax.Scope_Id,
+	stop_scope: syntax.Scope_Id,
+	name: string,
+) -> bool {
+	cur := start_scope
+	for !syntax.scope_id_is_none(cur) && cur != stop_scope {
+		if cur == target_scope {
+			return true
+		}
+		if _, has_inner := semantic.find_binding_str(sc, cur, name); has_inner {
+			return false
+		}
+		cur = semantic.scoping_scope_parent(sc, cur)
+	}
+	return false
+}
+
+// =============================================================================
+// Semantic Lookup & Utility Helpers
+// =============================================================================
+
+@(private = "file", require_results)
+_find_canonical_semantic_symbol :: proc(
+	sem: ^semantic.Semantic,
+	canonical: ^_Rename_Canonical_Sym,
+) -> (syntax.Symbol_Id, bool) {
+	if sem == nil {
+		return syntax.SYMBOL_ID_NONE, false
+	}
+	sc := &sem.scoping
+	count := semantic.scoping_symbol_count(sc)
+	best_id := syntax.SYMBOL_ID_NONE
+	best_dist := max(u64)
+
+	for i in u32(0) ..< count {
+		sid := syntax.Symbol_Id(i)
+		if semantic.scoping_symbol_name(sc, sid) != canonical.name {
+			continue
+		}
+		sspan := semantic.scoping_symbol_span(sc, sid)
+		if _span_within_range(sspan, canonical.byte_start, canonical.byte_end) {
+			dist := u64(sspan.start - canonical.byte_start)
+			if dist < best_dist {
+				best_dist = dist
+				best_id = sid
+			}
+			continue
+		}
+		// Check redeclarations chain (merged TS declarations / overloads).
+		rid := semantic.scoping_symbol_redecl_head(sc, sid)
+		for !syntax.redeclaration_id_is_none(rid) {
+			redecl, ok := semantic.scoping_redeclaration(sc, rid)
+			if !ok {
+				break
+			}
+			if _span_within_range(redecl.span, canonical.byte_start, canonical.byte_end) {
+				dist := u64(redecl.span.start - canonical.byte_start)
+				if dist < best_dist {
+					best_dist = dist
+					best_id = sid
+				}
+				break
+			}
+			rid = redecl.next
+		}
+	}
+
+	if !syntax.symbol_id_is_none(best_id) {
+		return best_id, true
+	}
+
+	// Fallback: unique symbol with exact matching name in root scope.
+	if count > 0 {
+		root_scope := syntax.Scope_Id(0)
+		if sid, ok := semantic.find_binding_str(sc, root_scope, canonical.name); ok {
+			return sid, true
+		}
+	}
+
+	return syntax.SYMBOL_ID_NONE, false
+}
+
+@(private = "file", require_results)
+_find_symbol_by_name_in_scopes :: proc(
+	sem: ^semantic.Semantic,
+	name: string,
+	scopes: []syntax.Scope_Id,
+) -> (syntax.Symbol_Id, bool) {
+	if sem == nil {
+		return syntax.SYMBOL_ID_NONE, false
+	}
+	for sc_id in scopes {
+		if syntax.scope_id_is_none(sc_id) {
+			continue
+		}
+		if sid, ok := semantic.find_binding_str(&sem.scoping, sc_id, name); ok {
+			return sid, true
+		}
+	}
+	return syntax.SYMBOL_ID_NONE, false
+}
+
+@(private = "file", require_results)
+_span_within_range :: proc "contextless" (s: sp.Span, start: u32, end: u32) -> bool {
+	return sp.is_valid(s) && s.start >= start && s.end <= end
+}
+
+@(private = "file", require_results)
+_sym_in_targets :: proc(jctx: ^_Rename_JS_Walk_Ctx, sid: syntax.Symbol_Id) -> bool {
+	if syntax.symbol_id_is_none(sid) {
+		return false
+	}
+	_, ok := jctx.target_syms[sid]
+	return ok
+}
+
+@(private = "file", require_results)
+_ident_ref_matches_target :: proc(jctx: ^_Rename_JS_Walk_Ctx, id: ^ast.Ident_Ref) -> bool {
+	if id == nil || jctx.sem == nil || syntax.reference_id_is_none(id.reference_id) {
+		return false
+	}
+	sid := semantic.scoping_reference_symbol(&jctx.sem.scoping, id.reference_id)
+	return _sym_in_targets(jctx, sid)
+}
+
+@(private = "file", require_results)
+_matches_ns_target :: proc(jctx: ^_Rename_JS_Walk_Ctx, obj_id: ^ast.Ident_Ref, member_name: string) -> bool {
+	if obj_id == nil || jctx.sem == nil || syntax.reference_id_is_none(obj_id.reference_id) {
+		return false
+	}
+	sid := semantic.scoping_reference_symbol(&jctx.sem.scoping, obj_id.reference_id)
+	if syntax.symbol_id_is_none(sid) {
+		return false
+	}
+	for nt in jctx.ns_targets {
+		if nt.sym_id == sid && nt.member_name == member_name {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_name_resolves_to_target_in_scope :: proc(
+	jctx: ^_Rename_JS_Walk_Ctx,
+	start_scope: syntax.Scope_Id,
+	name: string,
+) -> bool {
+	if jctx.sem == nil || len(name) == 0 {
+		return false
+	}
+	sc := &jctx.sem.scoping
+	cur := start_scope
+	if syntax.scope_id_is_none(cur) && semantic.scoping_scope_count(sc) > 0 {
+		cur = syntax.Scope_Id(0)
+	}
+	for !syntax.scope_id_is_none(cur) {
+		if sid, found := semantic.find_binding_str(sc, cur, name); found {
+			return _sym_in_targets(jctx, sid)
+		}
+		cur = semantic.scoping_scope_parent(sc, cur)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_span_overlaps_target_sym :: proc(
+	jctx: ^_Rename_JS_Walk_Ctx,
+	span: sp.Span,
+	canonical: ^_Rename_Canonical_Sym,
+) -> bool {
+	if !sp.is_valid(span) {
+		return false
+	}
+	if canonical != nil && span.start >= canonical.byte_start && span.end <= canonical.byte_end {
+		return true
+	}
+	if jctx.sem != nil {
+		for sid in jctx.target_syms {
+			ss := semantic.scoping_symbol_span(&jctx.sem.scoping, sid)
+			if ss == span {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_try_rename_member_tag :: proc(
+	jctx: ^_Rename_JS_Walk_Ctx,
+	tpl_scope: syntax.Scope_Id,
+	ns_name: string,
+	member_name: string,
+	open_span: sp.Span,
+	close_span: sp.Span,
+) {
+	if jctx.sem == nil || len(jctx.ns_targets) == 0 {
+		return
+	}
+	sc := &jctx.sem.scoping
+	cur := tpl_scope
+	ns_sid := syntax.SYMBOL_ID_NONE
+	for !syntax.scope_id_is_none(cur) {
+		if sid, found := semantic.find_binding_str(sc, cur, ns_name); found {
+			ns_sid = sid
+			break
+		}
+		cur = semantic.scoping_scope_parent(sc, cur)
+	}
+	if syntax.symbol_id_is_none(ns_sid) {
+		return
+	}
+	matched := false
+	for nt in jctx.ns_targets {
+		if nt.sym_id == ns_sid && nt.member_name == member_name {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return
+	}
+	if mspan, ok := _member_tail_span(jctx.sf, open_span, member_name); ok {
+		_emit_span_edit(jctx.edits, jctx.sf, mspan, jctx.new_name)
+	}
+	if sp.is_valid(close_span) {
+		if mspan, ok := _member_tail_span(jctx.sf, close_span, member_name); ok {
+			_emit_span_edit(jctx.edits, jctx.sf, mspan, jctx.new_name)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_member_tail_span :: proc "contextless" (sf: ^source.Source_File, full_span: sp.Span, member: string) -> (sp.Span, bool) {
+	raw, ok := sp.slice(full_span, sf.text)
+	if !ok {
+		return sp.SPAN_NONE, false
+	}
+	dot := strings.index_byte(raw, '.')
+	if dot < 0 || dot + 1 + len(member) > len(raw) {
+		return sp.SPAN_NONE, false
+	}
+	sub := raw[dot + 1:]
+	if len(sub) < len(member) || sub[:len(member)] != member {
+		return sp.SPAN_NONE, false
+	}
+	start := full_span.start + u32(dot + 1)
+	return sp.from_bounds(start, start + u32(len(member))), true
+}
+
+@(private = "file", require_results)
+_jsx_element_name_span :: proc "contextless" (name: ast.Jsx_Element_Name) -> (sp.Span, bool) {
+	#partial switch n in name {
+	case ast.Jsx_Identifier:
+		return n.span, sp.is_valid(n.span)
+	case ^ast.Ident_Ref:
+		if n != nil {
+			return n.span, sp.is_valid(n.span)
+		}
+	}
+	return sp.SPAN_NONE, false
+}
+
+@(private = "file", require_results)
+_module_export_name_str :: proc "contextless" (m: ast.Module_Export_Name) -> string {
+	switch n in m {
+	case ^ast.Ident_Name:
+		return n.name if n != nil else ""
+	case ^ast.Ident_Ref:
+		return n.name if n != nil else ""
+	case ^ast.String_Literal:
+		if n != nil {
+			if s, ok := str.js_str_as_utf8(n.value); ok {
+				return s
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
+@(private = "file", require_results)
+_module_export_name_span :: proc "contextless" (m: ast.Module_Export_Name) -> sp.Span {
+	switch n in m {
+	case ^ast.Ident_Name:
+		return n.span if n != nil else sp.SPAN_NONE
+	case ^ast.Ident_Ref:
+		return n.span if n != nil else sp.SPAN_NONE
+	case ^ast.String_Literal:
+		return n.span if n != nil else sp.SPAN_NONE
+	}
+	return sp.SPAN_NONE
+}
+
+@(private = "file")
+_emit_module_export_name_edit :: proc(
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	sf: ^source.Source_File,
+	m: ast.Module_Export_Name,
+	new_name: string,
+) {
+	switch n in m {
+	case ^ast.Ident_Name:
+		if n != nil {
+			_emit_span_edit(edits, sf, n.span, new_name)
+		}
+	case ^ast.Ident_Ref:
+		if n != nil {
+			_emit_span_edit(edits, sf, n.span, new_name)
+		}
+	case ^ast.String_Literal:
+		if n != nil && sp.is_valid(n.span) && n.span.end >= n.span.start + 2 {
+			// Preserve surrounding quotes in string module export names (`"old"` -> `"new"`).
+			inner := sp.from_bounds(n.span.start + 1, n.span.end - 1)
+			_emit_span_edit(edits, sf, inner, new_name)
+		}
+	}
+}
+
+@(private = "file")
+_emit_span_edit :: proc(
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	sf: ^source.Source_File,
+	span: sp.Span,
+	new_text: string,
+) {
+	if sf == nil || !sp.is_valid(span) {
+		return
+	}
+	if int(span.end) > len(sf.text) {
+		return
+	}
+	_, _ = append(edits, _Rename_Raw_Edit{
+		byte_start = span.start,
+		byte_end   = span.end,
+		new_text   = new_text,
+	})
+}
+
+@(private = "file")
+_emit_private_span_edit :: proc(
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	sf: ^source.Source_File,
+	span: sp.Span,
+	full_new_name: string,
+	bare_new_name: string,
+) {
+	if sf == nil || !sp.is_valid(span) || int(span.end) > len(sf.text) {
+		return
+	}
+	if span.start < span.end && sf.text[span.start] == '#' {
+		_emit_span_edit(edits, sf, span, full_new_name)
+	} else {
+		_emit_span_edit(edits, sf, span, bare_new_name)
+	}
+}
+
+@(private = "file", require_results)
+_alloc_colon_shorthand_expand :: proc(
+	a: ^arena.Arena,
+	prop_key: string,
+	new_ident: string,
+) -> (string, mem.Allocator_Error) {
+	total := len(prop_key) + 2 + len(new_ident)
+	buf, err := make([]u8, total, arena.allocator(a))
+	if err != nil {
+		return "", err
+	}
+	copy(buf[:len(prop_key)], prop_key)
+	buf[len(prop_key)] = ':'
+	buf[len(prop_key) + 1] = ' '
+	copy(buf[len(prop_key) + 2:], new_ident)
+	return string(buf), nil
+}
+
+@(private = "file", require_results)
+_alloc_attr_shorthand_expand :: proc(
+	a: ^arena.Arena,
+	attr_name: string,
+	new_ident: string,
+) -> (string, mem.Allocator_Error) {
+	total := len(attr_name) + 2 + len(new_ident) + 1
+	buf, err := make([]u8, total, arena.allocator(a))
+	if err != nil {
+		return "", err
+	}
+	off := 0
+	copy(buf[off:off + len(attr_name)], attr_name)
+	off += len(attr_name)
+	buf[off] = '='
+	buf[off + 1] = '{'
+	off += 2
+	copy(buf[off:off + len(new_ident)], new_ident)
+	off += len(new_ident)
+	buf[off] = '}'
+	return string(buf), nil
+}
+
+@(private = "file", require_results)
+_parse_js_programs_for_file :: proc(
+	scratch: ^arena.Arena,
+	task: ^_Rename_File_Task,
+	src_text: string,
+	sf_out: ^source.Source_File,
+	progs: ^[dynamic]^ast.Program,
+) -> u32 {
+	salloc := arena.allocator(scratch)
+	if _rename_is_js_ts_kind(task.file_kind) {
+		desc := _rename_source_descriptor_for_kind(task.file_kind)
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, task.abs_path, src_text, desc)
+		if sf_err != nil {
+			return 1
+		}
+		_ = source.line_index_ensure(&sf, salloc)
+		sf_out^ = sf
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+		pres := parser.parse(scratch, sf_out, &bag, parser.Parse_Options{
+			recovery_mode      = .Sync_Statements,
+			skip_module_record = true,
+		})
+		if pres.program != nil {
+			_, _ = append(progs, pres.program)
+		}
+		return _count_bag_errors(&bag, pres.has_errors)
+	}
+
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, task.abs_path, src_text, {})
+	if sf_err != nil {
+		return 1
+	}
+	_ = source.line_index_ensure(&sf, salloc)
+	sf_out^ = sf
+
+	if task.file_kind == .Svelte {
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+		sres := svelte.parse(scratch, sf_out, &bag, svelte.SVELTE_OPTIONS_DEFAULT)
+		if sres.doc != nil {
+			if sres.doc.module_script != nil && sres.doc.module_script.parse.program != nil {
+				_, _ = append(progs, sres.doc.module_script.parse.program)
+			}
+			if sres.doc.instance_script != nil && sres.doc.instance_script.parse.program != nil {
+				_, _ = append(progs, sres.doc.instance_script.parse.program)
+			}
+		}
+		return _count_bag_errors(&bag, sres.has_errors)
+	}
+
+	if task.file_kind == .Astro {
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{}, salloc)
+		ares := astro.parse(scratch, sf_out, &bag, astro.ASTRO_OPTIONS_DEFAULT)
+		if ares.doc != nil {
+			if ares.doc.frontmatter != nil && ares.doc.frontmatter.program != nil {
+				_, _ = append(progs, ares.doc.frontmatter.program)
+			}
+			for sb in ares.doc.scripts {
+				if sb != nil && sb.program != nil {
+					_, _ = append(progs, sb.program)
+				}
+			}
+		}
+		return _count_bag_errors(&bag, ares.has_errors)
+	}
+
+	return 0
+}
+
+@(private = "file", require_results)
+_count_bag_errors :: proc "contextless" (bag: ^diag.Diag_Bag, has_errors: bool) -> u32 {
+	if !has_errors {
+		return 0
+	}
+	cnt := u32(0)
+	if bag != nil {
+		for d in bag.items {
+			if d.severity == .Error {
+				cnt += 1
+			}
+		}
+	}
+	return max(cnt, 1)
+}
+
+@(private = "package", require_results)
+_span_start_line_col :: proc(sf: ^source.Source_File, span: sp.Span) -> (line: u32, col: u32) {
+	if sf == nil || !sp.is_valid(span) {
+		return 1, 1
+	}
+	loc := source.offset_to_line_col(sf, span.start)
+	return loc.line + 1, loc.col_utf8 + 1
+}
+
+// =============================================================================
+// In-Memory Non-Overlapping Edit Application (Single O(N) Pass)
+// =============================================================================
+
+// Deduplicate, sort, validate non-overlap & bounds, compute 1-based line/col, and apply edits in memory.
+@(private = "package", require_results)
+_rename_apply_edits_in_memory :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	abs_path: string,
+	old_source: string,
+	raw_edits: []_Rename_Raw_Edit,
+) -> (
+	new_source: string,
+	final_edits: []Rename_Edit,
+	ok: bool,
+) {
+	if len(raw_edits) == 0 {
+		return old_source, nil, true
+	}
+
+	salloc := arena.allocator(scratch)
+	out_alloc := arena.allocator(out_arena)
+
+	sorted, serr := make([]_Rename_Raw_Edit, len(raw_edits), salloc)
+	if serr != .None {
+		return "", nil, false
+	}
+	copy(sorted, raw_edits)
+	slice.sort_by(sorted, proc(a, b: _Rename_Raw_Edit) -> bool {
+		if a.byte_start != b.byte_start {
+			return a.byte_start < b.byte_start
+		}
+		if a.byte_end != b.byte_end {
+			return a.byte_end < b.byte_end
+		}
+		return a.new_text < b.new_text
+	})
+
+	// Deduplicate identical edits & reject any overlapping or out-of-bounds spans!
+	dedup := make([dynamic]_Rename_Raw_Edit, 0, len(sorted), salloc)
+	src_len := u32(len(old_source))
+	for e in sorted {
+		if e.byte_start > e.byte_end || e.byte_end > src_len {
+			return "", nil, false
+		}
+		if len(dedup) > 0 {
+			prev := dedup[len(dedup) - 1]
+			if prev.byte_start == e.byte_start && prev.byte_end == e.byte_end && prev.new_text == e.new_text {
+				continue
+			}
+			if e.byte_start < prev.byte_end {
+				return "", nil, false
+			}
+		}
+		// Skip no-op edits where old slice already equals new_text.
+		if old_source[e.byte_start:e.byte_end] == e.new_text {
+			continue
+		}
+		_, _ = append(&dedup, e)
+	}
+
+	if len(dedup) == 0 {
+		return old_source, nil, true
+	}
+
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, abs_path, old_source, {})
+	if sf_err == nil {
+		_ = source.line_index_ensure(&sf, salloc)
+	}
+
+	// Calculate exact output byte length and build `Rename_Edit` metadata.
+	total_len := len(old_source)
+	fe_slice, ferr := make([]Rename_Edit, len(dedup), out_alloc)
+	if ferr != .None {
+		return "", nil, false
+	}
+	for e, idx in dedup {
+		old_len := int(e.byte_end - e.byte_start)
+		total_len = total_len - old_len + len(e.new_text)
+		ln, col := _span_start_line_col(&sf, sp.from_bounds(e.byte_start, e.byte_end))
+		fe_slice[idx] = Rename_Edit{
+			byte_start = e.byte_start,
+			byte_end   = e.byte_end,
+			line       = ln,
+			col        = col,
+			old_text   = old_source[e.byte_start:e.byte_end],
+			new_text   = e.new_text,
+		}
+	}
+
+	buf, berr := make([]u8, total_len, out_alloc)
+	if berr != .None {
+		return "", nil, false
+	}
+
+	// Apply edits in one O(N) forward pass (equivalent to descending byte order on non-overlapping spans).
+	w := 0
+	cursor := u32(0)
+	for e in dedup {
+		if e.byte_start > cursor {
+			chunk := old_source[cursor:e.byte_start]
+			copy(buf[w:w + len(chunk)], chunk)
+			w += len(chunk)
+		}
+		if len(e.new_text) > 0 {
+			copy(buf[w:w + len(e.new_text)], e.new_text)
+			w += len(e.new_text)
+		}
+		cursor = e.byte_end
+	}
+	if cursor < src_len {
+		tail := old_source[cursor:]
+		copy(buf[w:w + len(tail)], tail)
+		w += len(tail)
+	}
+
+	return string(buf[:w]), fe_slice, true
+}

@@ -1,0 +1,1087 @@
+#+vet explicit-allocators
+package mimir_refactor
+
+import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:slice"
+import "core:strings"
+import "mimir:arena"
+import mimir_map "mimir_map:."
+import sqlite "mimir_sqlite:."
+import config "../config"
+import workspace "../workspace"
+
+// =============================================================================
+// Public Entrypoint: Compiler-Grade Multi-File Symbol Rename
+// =============================================================================
+
+@(require_results)
+run_rename :: proc(
+	opts: Rename_Options,
+	alloc: mem.Allocator,
+) -> (
+	res: Rename_Result,
+	err: Rename_Error,
+) {
+	if len(opts.target) == 0 {
+		return {}, .Invalid_Options
+	}
+
+	// 1. Early syntactic validation of `<newName>` BEFORE syncing/opening index or touching disk.
+	if pre_ok, pre_reason := _rename_precheck_new_name(opts.new_name); !pre_ok {
+		if !_rename_init_result_arena(&res) {
+			return {}, .OOM
+		}
+		res.new_name = _rename_arena_clone(&res.arena_mem, opts.new_name)
+		res.error_detail = _rename_arena_clone(&res.arena_mem, pre_reason)
+		return res, .Invalid_New_Name
+	}
+
+	raw_root := opts.project_root
+	if len(raw_root) == 0 && opts.cfg != nil {
+		raw_root = opts.cfg.project_root
+	}
+	if len(raw_root) == 0 {
+		return {}, .Invalid_Options
+	}
+
+	if !_rename_init_result_arena(&res) {
+		return {}, .OOM
+	}
+
+	res.dry_run = opts.dry_run
+	res.new_name = _rename_arena_clone(&res.arena_mem, opts.new_name)
+
+	scratch: arena.Arena
+	if aerr := arena.init(&scratch, {mode = .Growing_VM, reserve_size = 4 * mem.Megabyte}); aerr != nil {
+		rename_result_destroy(&res)
+		return {}, .OOM
+	}
+	defer arena.destroy(&scratch)
+
+	// 2. Resolve absolute project root and SQLite map DB path.
+	abs_root, abs_ok := _rename_abs_root(raw_root, alloc)
+	if !abs_ok {
+		res.error_detail = _rename_arena_clone(&res.arena_mem, "failed to resolve project root path")
+		return res, .Invalid_Options
+	}
+	defer delete(abs_root, alloc)
+
+	db_path, db_ok := _rename_resolve_map_db_path(abs_root, opts, alloc)
+	if !db_ok {
+		res.error_detail = _rename_arena_clone(&res.arena_mem, "failed to resolve map index database path")
+		return res, .Invalid_Options
+	}
+	defer delete(db_path, alloc)
+
+	// 3. Ensure `mimir_map` SQLite index is freshly synced.
+	map_opts := mimir_map.Map_Options{
+		project_root = abs_root,
+		cfg          = opts.cfg,
+		cache_dir    = opts.cache_dir,
+		threads      = opts.threads,
+	}
+	if _, sync_err := mimir_map.sync_workspace(map_opts, alloc); sync_err != .None {
+		res.error_detail = _rename_arena_clone(&res.arena_mem, "failed to synchronize codebase map index")
+		return res, .Index_Error
+	}
+
+	// 4. Open map SQLite DB read-only for symbol resolution & reference/re-export graph queries.
+	db, open_rc := sqlite.open(db_path, {.Read_Only, .No_Mutex}, alloc)
+	if open_rc != .OK {
+		res.error_detail = _rename_arena_clone(&res.arena_mem, "failed to open codebase map index")
+		return res, .Index_Error
+	}
+	db_open := true
+	defer if db_open {
+		_ = sqlite.close(&db)
+	}
+
+	// 5. Resolve `<target>` (`file#qualname`, `file:line[:col]`, or bare `symbol`) + follow `canonical_symbol_id`.
+	canonical, cands, resolve_err := _rename_resolve_target(&db, &res.arena_mem, &scratch, opts.target, alloc)
+	if resolve_err == .Ambiguous_Target {
+		res.candidates = cands
+		res.error_detail = _rename_arena_clone(&res.arena_mem, "ambiguous symbol target")
+		return res, .Ambiguous_Target
+	}
+	if resolve_err != .None {
+		res.error_detail = _rename_arena_clone(&res.arena_mem, "symbol target not found in workspace map")
+		return res, resolve_err
+	}
+
+	res.target_path = canonical.rel_path
+	res.target_qualname = canonical.qualname
+	res.target_kind = canonical.kind
+	res.target_line = canonical.start_line
+	res.old_name = canonical.name
+
+	// 6. Reject unsupported symbol kinds with clear actionable explanation.
+	if !is_supported_rename_kind(canonical.kind) {
+		res.error_detail = _rename_arena_fmt(
+			&res.arena_mem,
+			"renaming symbol kind '%s' is not supported; supported kinds: %s",
+			canonical.kind,
+			RENAME_SUPPORTED_KINDS_HELP,
+		)
+		return res, .Unsupported_Kind
+	}
+
+	// 7. Kind-aware strict validation of `<newName>` against resolved target symbol.
+	if v_ok, v_reason := validate_rename_identifier(canonical.kind, canonical.name, opts.new_name); !v_ok {
+		res.error_detail = _rename_arena_clone(&res.arena_mem, v_reason)
+		return res, .Invalid_New_Name
+	}
+
+	// 8. Clean no-op when `<newName> == oldName`.
+	if opts.new_name == canonical.name {
+		res.no_op = true
+		return res, .None
+	}
+
+	// 9. Collect ALL affected files (def file + exact ref files + transitive barrel re-export/import graph)
+	//    and ALL unverified heuristic refs (reported transparently, NEVER blindly modified).
+	tasks, tasks_ok := _rename_collect_affected_files(&db, &res.arena_mem, &scratch, abs_root, &canonical)
+	if !tasks_ok {
+		res.error_detail = _rename_arena_clone(&res.arena_mem, "failed to query affected files from codebase map")
+		return res, .Index_Error
+	}
+
+	heuristics := _rename_collect_heuristic_refs(&db, &res.arena_mem, &canonical)
+	res.skipped_heuristic = heuristics
+
+	// Done with SQLite DB — close before disk reads & writes.
+	_ = sqlite.close(&db)
+	db_open = false
+
+	// 10. Plan AST-exact edits + scope collision checks + in-memory edit application + pre-write parse verification.
+	out_alloc := arena.allocator(&res.arena_mem)
+	planned_files := make([dynamic]Rename_File_Plan, 0, len(tasks), out_alloc)
+
+	for &task in tasks {
+		arena.reset(&scratch)
+
+		file_bytes, r_err := os.read_entire_file(task.abs_path, alloc)
+		if r_err != nil {
+			res.error_detail = _rename_arena_fmt(&res.arena_mem, "failed to read '%s'", task.rel_path)
+			return res, .IO_Error
+		}
+		old_src := _rename_arena_clone(&res.arena_mem, string(file_bytes))
+		delete(file_bytes, alloc)
+
+		outcome := _rename_plan_file_edits(&res.arena_mem, &scratch, &task, &canonical, opts.new_name, old_src)
+		if len(outcome.collisions) > 0 {
+			res.collisions = outcome.collisions
+			first := outcome.collisions[0]
+			res.error_detail = _rename_arena_fmt(
+				&res.arena_mem,
+				"scope collision at %s:%d:%d: '%s' %s",
+				first.rel_path,
+				first.line,
+				first.col,
+				opts.new_name,
+				first.reason,
+			)
+			return res, .Scope_Collision
+		}
+
+		if len(outcome.edits) == 0 {
+			continue
+		}
+
+		new_src, final_edits, apply_ok := _rename_apply_edits_in_memory(
+			&res.arena_mem,
+			&scratch,
+			task.abs_path,
+			old_src,
+			outcome.edits,
+		)
+		if !apply_ok {
+			res.error_detail = _rename_arena_fmt(&res.arena_mem, "overlapping or out-of-bounds edit conflict in '%s'", task.rel_path)
+			return res, .Edit_Conflict
+		}
+		if len(final_edits) == 0 {
+			continue
+		}
+
+		// Mandatory in-memory pre-write verification (unless `--no-verify`):
+		// Re-parse modified file buffer with Mimir's real parser and assert ZERO new syntax errors!
+		if !opts.no_verify {
+			new_errs := _rename_count_parse_errors(&scratch, task.abs_path, new_src, task.file_kind)
+			if new_errs > outcome.old_parse_errs {
+				res.error_detail = _rename_arena_fmt(
+					&res.arena_mem,
+					"pre-write verification failed for '%s': rename introduced %d syntax error(s); aborted with 0 bytes written",
+					task.rel_path,
+					new_errs - outcome.old_parse_errs,
+				)
+				return res, .Verification_Failed
+			}
+		}
+
+		_, _ = append(&planned_files, Rename_File_Plan{
+			rel_path   = task.rel_path,
+			abs_path   = task.abs_path,
+			file_kind  = task.file_kind,
+			old_source = old_src,
+			new_source = new_src,
+			edits      = final_edits,
+		})
+	}
+
+	res.files = planned_files[:]
+	res.verified = !opts.no_verify
+
+	// 11. Dry-run returns full plan + unified-diff inputs with 0 bytes written to disk!
+	if opts.dry_run || len(res.files) == 0 {
+		return res, .None
+	}
+
+	// 12. Atomic multi-file commit with full in-memory backup rollback on any write error.
+	if commit_err := _rename_commit_files_atomic(res.files, &res.arena_mem, &res.error_detail, alloc); commit_err != .None {
+		return res, commit_err
+	}
+
+	return res, .None
+}
+
+// =============================================================================
+// SQLite Symbol Target Resolution (Matching `mimir_map` Canonical Rules)
+// =============================================================================
+
+@(private = "file")
+_Rename_DB_Sym_Row :: struct {
+	id:                  i64,
+	canonical_symbol_id: i64,
+	file_id:             i64,
+	rel_path:            string,
+	name:                string,
+	qualname:            string,
+	kind:                string,
+	start_line:          i64,
+}
+
+@(private = "file", require_results)
+_rename_resolve_target :: proc(
+	db: ^sqlite.DB,
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	raw_target: string,
+	alloc: mem.Allocator,
+) -> (
+	canonical: _Rename_Canonical_Sym,
+	candidates: []Rename_Candidate,
+	err: Rename_Error,
+) {
+	salloc := arena.allocator(scratch)
+
+	// Form 1: `file#qualname` (guard against JS private member syntax like `Class.#secret`).
+	if hash_idx := strings.index_byte(raw_target, '#'); hash_idx > 0 && raw_target[hash_idx - 1] != '.' && hash_idx + 1 < len(raw_target) {
+		f_raw := raw_target[:hash_idx]
+		q_raw := raw_target[hash_idx + 1:]
+		f_norm, ok := _rename_norm_rel_path(f_raw, alloc)
+		if !ok {
+			return {}, nil, .OOM
+		}
+		defer if len(f_norm) > 0 {
+			delete(f_norm, alloc)
+		}
+
+		stmt, _, rc := sqlite.prepare(
+			db,
+			`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.start_line
+			FROM symbols s JOIN files f ON f.id = s.file_id
+			WHERE f.rel_path = ? AND (s.qualname = ? OR s.name = ?)
+			ORDER BY (s.qualname = ?) DESC, s.start_line ASC;`,
+		)
+		if rc != .OK {
+			return {}, nil, .Index_Error
+		}
+		defer _ = sqlite.finalize(&stmt)
+		_ = sqlite.bind_text(&stmt, 1, f_norm)
+		_ = sqlite.bind_text(&stmt, 2, q_raw)
+		_ = sqlite.bind_text(&stmt, 3, q_raw)
+		_ = sqlite.bind_text(&stmt, 4, q_raw)
+
+		rows := _rename_read_sym_rows(&stmt, scratch, salloc)
+		if len(rows) == 0 {
+			return {}, nil, .Not_Found
+		}
+		return _rename_load_canonical_sym(db, out_arena, rows[0].id, rows[0].canonical_symbol_id)
+	}
+
+	// Form 2: `file:line` or `file:line:col`.
+	if file_part, line_num, col_num, has_loc := _rename_parse_file_line_col(raw_target); has_loc {
+		f_norm, ok := _rename_norm_rel_path(file_part, alloc)
+		if !ok {
+			return {}, nil, .OOM
+		}
+		defer if len(f_norm) > 0 {
+			delete(f_norm, alloc)
+		}
+
+		stmt, _, rc := sqlite.prepare(
+			db,
+			`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.start_line
+			FROM symbols s JOIN files f ON f.id = s.file_id
+			WHERE f.rel_path = ? AND s.kind != 'module'
+			  AND s.start_line <= ? AND s.end_line >= ?
+			  AND (? = 0 OR s.start_line < ? OR s.start_col <= ?)
+			  AND (? = 0 OR s.end_line > ? OR (s.end_line = ? AND s.end_col >= ?))
+			ORDER BY (s.end_line - s.start_line) ASC, (s.byte_end - s.byte_start) ASC LIMIT 1;`,
+		)
+		if rc != .OK {
+			return {}, nil, .Index_Error
+		}
+		defer _ = sqlite.finalize(&stmt)
+		_ = sqlite.bind_text(&stmt, 1, f_norm)
+		_ = sqlite.bind_int64(&stmt, 2, line_num)
+		_ = sqlite.bind_int64(&stmt, 3, line_num)
+		_ = sqlite.bind_int64(&stmt, 4, col_num)
+		_ = sqlite.bind_int64(&stmt, 5, line_num)
+		_ = sqlite.bind_int64(&stmt, 6, col_num)
+		_ = sqlite.bind_int64(&stmt, 7, col_num)
+		_ = sqlite.bind_int64(&stmt, 8, line_num)
+		_ = sqlite.bind_int64(&stmt, 9, line_num)
+		_ = sqlite.bind_int64(&stmt, 10, col_num)
+
+		rows := _rename_read_sym_rows(&stmt, scratch, salloc)
+		if len(rows) == 0 {
+			return {}, nil, .Not_Found
+		}
+		return _rename_load_canonical_sym(db, out_arena, rows[0].id, rows[0].canonical_symbol_id)
+	}
+
+	// Form 3: Bare `symbol` (prefer non-module/non-reexport/non-alias; disambiguate cleanly if > 1).
+	stmt, _, rc := sqlite.prepare(
+		db,
+		`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.start_line
+		FROM symbols s JOIN files f ON f.id = s.file_id
+		WHERE s.kind NOT IN ('module', 'reexport', 'export_alias') AND (s.qualname = ? OR s.name = ?)
+		ORDER BY (s.qualname = ?) DESC, (s.export_name IS NOT NULL) DESC, f.rel_path ASC, s.start_line ASC LIMIT 16;`,
+	)
+	if rc != .OK {
+		return {}, nil, .Index_Error
+	}
+	defer _ = sqlite.finalize(&stmt)
+	_ = sqlite.bind_text(&stmt, 1, raw_target)
+	_ = sqlite.bind_text(&stmt, 2, raw_target)
+	_ = sqlite.bind_text(&stmt, 3, raw_target)
+
+	rows := _rename_read_sym_rows(&stmt, scratch, salloc)
+	if len(rows) == 0 {
+		// Fallback: resolve `export_alias` or `reexport` name to its canonical symbol.
+		astmt, _, arc := sqlite.prepare(
+			db,
+			`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.start_line
+			FROM symbols s JOIN files f ON f.id = s.file_id
+			WHERE s.kind IN ('export_alias', 'reexport') AND (s.qualname = ? OR s.name = ?)
+			ORDER BY (s.kind = 'export_alias') DESC, f.rel_path ASC, s.start_line ASC LIMIT 16;`,
+		)
+		if arc != .OK {
+			return {}, nil, .Index_Error
+		}
+		defer _ = sqlite.finalize(&astmt)
+		_ = sqlite.bind_text(&astmt, 1, raw_target)
+		_ = sqlite.bind_text(&astmt, 2, raw_target)
+
+		arows := _rename_read_sym_rows(&astmt, scratch, salloc)
+		if len(arows) == 0 {
+			return {}, nil, .Not_Found
+		}
+		if len(arows) == 1 {
+			return _rename_load_canonical_sym(db, out_arena, arows[0].id, arows[0].canonical_symbol_id)
+		}
+		return {}, _rename_rows_to_candidates(out_arena, arows), .Ambiguous_Target
+	}
+
+	if len(rows) == 1 {
+		return _rename_load_canonical_sym(db, out_arena, rows[0].id, rows[0].canonical_symbol_id)
+	}
+
+	exact_qual_cnt := 0
+	exact_qual_idx := 0
+	for r, i in rows {
+		if r.qualname == raw_target {
+			exact_qual_cnt += 1
+			exact_qual_idx = i
+		}
+	}
+	if exact_qual_cnt == 1 {
+		return _rename_load_canonical_sym(db, out_arena, rows[exact_qual_idx].id, rows[exact_qual_idx].canonical_symbol_id)
+	}
+
+	return {}, _rename_rows_to_candidates(out_arena, rows), .Ambiguous_Target
+}
+
+@(private = "file", require_results)
+_rename_load_canonical_sym :: proc(
+	db: ^sqlite.DB,
+	out_arena: ^arena.Arena,
+	start_id: i64,
+	initial_canonical_id: i64,
+) -> (
+	canonical: _Rename_Canonical_Sym,
+	candidates: []Rename_Candidate,
+	err: Rename_Error,
+) {
+	// Iteratively follow `canonical_symbol_id` (bounded at 32 hops to prevent cycles).
+	cur_id := initial_canonical_id if initial_canonical_id > 0 else start_id
+	for _ in 0 ..< 32 {
+		stmt, _, rc := sqlite.prepare(
+			db,
+			`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path,
+			        s.name, s.qualname, s.kind, COALESCE(s.export_name, ''),
+			        COALESCE(s.parent_id, 0), COALESCE(p.name, ''), COALESCE(p.kind, ''),
+			        s.start_line, s.start_col, s.end_line, s.end_col,
+			        s.byte_start, s.byte_end, s.is_default
+			FROM symbols s
+			JOIN files f ON f.id = s.file_id
+			LEFT JOIN symbols p ON p.id = s.parent_id
+			WHERE s.id = ?;`,
+		)
+		if rc != .OK {
+			return {}, nil, .Index_Error
+		}
+		_ = sqlite.bind_int64(&stmt, 1, cur_id)
+		step_rc := sqlite.step(&stmt)
+		if step_rc != .ROW {
+			_ = sqlite.finalize(&stmt)
+			return {}, nil, .Not_Found
+		}
+
+		next_cid := sqlite.column_int64(&stmt, 1)
+		if next_cid > 0 && next_cid != cur_id {
+			_ = sqlite.finalize(&stmt)
+			cur_id = next_cid
+			continue
+		}
+
+		canonical = _Rename_Canonical_Sym{
+			id          = sqlite.column_int64(&stmt, 0),
+			file_id     = sqlite.column_int64(&stmt, 2),
+			rel_path    = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 3)),
+			name        = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 4)),
+			qualname    = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 5)),
+			kind        = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 6)),
+			export_name = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 7)),
+			parent_id   = sqlite.column_int64(&stmt, 8),
+			parent_name = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 9)),
+			parent_kind = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 10)),
+			start_line  = sqlite.column_int64(&stmt, 11),
+			start_col   = sqlite.column_int64(&stmt, 12),
+			end_line    = sqlite.column_int64(&stmt, 13),
+			end_col     = sqlite.column_int64(&stmt, 14),
+			byte_start  = u32(max(sqlite.column_int64(&stmt, 15), 0)),
+			byte_end    = u32(max(sqlite.column_int64(&stmt, 16), 0)),
+			is_default  = sqlite.column_int64(&stmt, 17) != 0,
+		}
+		_ = sqlite.finalize(&stmt)
+		return canonical, nil, .None
+	}
+
+	return {}, nil, .Index_Error
+}
+
+@(private = "file", require_results)
+_rename_read_sym_rows :: proc(
+	stmt: ^sqlite.Stmt,
+	scratch: ^arena.Arena,
+	salloc: mem.Allocator,
+) -> []_Rename_DB_Sym_Row {
+	out := make([dynamic]_Rename_DB_Sym_Row, 0, 8, salloc)
+	for sqlite.step(stmt) == .ROW {
+		_, _ = append(&out, _Rename_DB_Sym_Row{
+			id                  = sqlite.column_int64(stmt, 0),
+			canonical_symbol_id = sqlite.column_int64(stmt, 1),
+			file_id             = sqlite.column_int64(stmt, 2),
+			rel_path            = _rename_arena_clone(scratch, sqlite.column_text(stmt, 3)),
+			name                = _rename_arena_clone(scratch, sqlite.column_text(stmt, 4)),
+			qualname            = _rename_arena_clone(scratch, sqlite.column_text(stmt, 5)),
+			kind                = _rename_arena_clone(scratch, sqlite.column_text(stmt, 6)),
+			start_line          = sqlite.column_int64(stmt, 7),
+		})
+	}
+	return out[:]
+}
+
+@(private = "file", require_results)
+_rename_rows_to_candidates :: proc(
+	out_arena: ^arena.Arena,
+	rows: []_Rename_DB_Sym_Row,
+) -> []Rename_Candidate {
+	out_alloc := arena.allocator(out_arena)
+	cands, err := make([]Rename_Candidate, len(rows), out_alloc)
+	if err != .None {
+		return nil
+	}
+	for r, i in rows {
+		cands[i] = Rename_Candidate{
+			rel_path = _rename_arena_clone(out_arena, r.rel_path),
+			qualname = _rename_arena_clone(out_arena, r.qualname),
+			kind     = _rename_arena_clone(out_arena, r.kind),
+			line     = r.start_line,
+		}
+	}
+	return cands
+}
+
+// =============================================================================
+// Affected File Graph Discovery (Def + Exact Refs + Transitive Barrel Re-Exports)
+// =============================================================================
+
+@(private = "file", require_results)
+_rename_collect_affected_files :: proc(
+	db: ^sqlite.DB,
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	abs_root: string,
+	canonical: ^_Rename_Canonical_Sym,
+) -> (
+	tasks: []_Rename_File_Task,
+	ok: bool,
+) {
+	out_alloc := arena.allocator(out_arena)
+	salloc := arena.allocator(scratch)
+
+	task_idx_by_fid := make(map[i64]int, 32, salloc)
+	task_list := make([dynamic]_Rename_File_Task, 0, 16, out_alloc)
+
+	ensure_task :: proc(
+		db: ^sqlite.DB,
+		out_arena: ^arena.Arena,
+		abs_root: string,
+		fid: i64,
+		is_def: bool,
+		idx_map: ^map[i64]int,
+		list: ^[dynamic]_Rename_File_Task,
+	) -> (int, bool) {
+		if idx, found := idx_map[fid]; found {
+			if is_def {
+				list[idx].is_def_file = true
+			}
+			return idx, true
+		}
+		rel, r_ok := _rename_lookup_file_rel_path(db, out_arena, fid)
+		if !r_ok || len(rel) == 0 {
+			return -1, false
+		}
+		abs_p, a_ok := _rename_join_arena_path(out_arena, abs_root, rel)
+		if !a_ok {
+			return -1, false
+		}
+		fkind := workspace.classify_path(rel)
+		out_alloc := arena.allocator(out_arena)
+		new_idx := len(list)
+		_, _ = append(list, _Rename_File_Task{
+			file_id        = fid,
+			rel_path       = rel,
+			abs_path       = abs_p,
+			file_kind      = fkind,
+			is_def_file    = is_def,
+			import_sites   = make([dynamic]_Rename_Import_Site, 0, 4, out_alloc),
+			reexport_sites = make([dynamic]_Rename_Reexport_Site, 0, 4, out_alloc),
+		})
+		idx_map[fid] = new_idx
+		return new_idx, true
+	}
+
+	// 1. Definition file is always included.
+	if _, def_ok := ensure_task(db, out_arena, abs_root, canonical.file_id, true, &task_idx_by_fid, &task_list); !def_ok {
+		return nil, false
+	}
+
+	// 2. Exact ref files (`refs.dst_symbol_id == canonical.id AND refs.confidence == 'exact'`).
+	{
+		stmt, _, rc := sqlite.prepare(
+			db,
+			"SELECT DISTINCT src_file_id FROM refs WHERE dst_symbol_id = ? AND confidence = 'exact';",
+		)
+		if rc != .OK {
+			return nil, false
+		}
+		defer _ = sqlite.finalize(&stmt)
+		_ = sqlite.bind_int64(&stmt, 1, canonical.id)
+		for sqlite.step(&stmt) == .ROW {
+			fid := sqlite.column_int64(&stmt, 0)
+			_, _ = ensure_task(db, out_arena, abs_root, fid, fid == canonical.file_id, &task_idx_by_fid, &task_list)
+		}
+	}
+
+	// 3. Transitive barrel re-export & import graph BFS!
+	// Only propagate named exports (default exports use arbitrary local importer names;
+	// class members & CSS vars do not use ES named import/re-export specifiers).
+	is_class_member := (canonical.kind == "method" || canonical.kind == "get" || canonical.kind == "set" || canonical.kind == "prop") &&
+		canonical.parent_kind == "class"
+
+	BFS_Item :: struct {
+		file_id:     i64,
+		export_name: string,
+	}
+	queue := make([dynamic]BFS_Item, 0, 16, salloc)
+	visited := make(map[string]struct{}, 32, salloc)
+
+	if canonical.kind == "enummem" && len(canonical.parent_name) > 0 {
+		// For enum members, discover files importing the parent enum so `Enum.OldMember` gets renamed!
+		_, _ = append(&queue, BFS_Item{file_id = canonical.file_id, export_name = canonical.parent_name})
+	} else if !is_class_member && canonical.kind != "cssvar" && !canonical.is_default {
+		// Only propagate unaliased named exports (`export_name == canonical.name`).
+		// When aliased in the defining file (`export { localB as pubB }`), the external export name
+		// `pubB` is preserved by `export { newName as pubB }` so importers of `pubB` stay intact!
+		if len(canonical.export_name) > 0 && canonical.export_name == canonical.name && canonical.export_name != "default" {
+			_, _ = append(&queue, BFS_Item{file_id = canonical.file_id, export_name = canonical.export_name})
+		} else {
+			// Check if `export { foo }` in the same file created an `export_alias` with `export_name == canonical.name`.
+			astmt, _, arc := sqlite.prepare(
+				db,
+				`SELECT export_name FROM symbols
+				WHERE file_id = ? AND canonical_symbol_id = ? AND export_name = ?;`,
+			)
+			if arc == .OK {
+				defer _ = sqlite.finalize(&astmt)
+				_ = sqlite.bind_int64(&astmt, 1, canonical.file_id)
+				_ = sqlite.bind_int64(&astmt, 2, canonical.id)
+				_ = sqlite.bind_text(&astmt, 3, canonical.name)
+				if sqlite.step(&astmt) == .ROW {
+					_, _ = append(&queue, BFS_Item{file_id = canonical.file_id, export_name = canonical.name})
+				}
+			}
+		}
+	}
+
+	// Prepare edge lookup query once.
+	if len(queue) > 0 {
+		estmt, _, erc := sqlite.prepare(
+			db,
+			`SELECT src_file_id, kind, specifier, imported_name, exported_name, line
+			FROM edges
+			WHERE dst_file_id = ? AND kind IN ('import', 'import_type', 'reexport_named', 'reexport_all');`,
+		)
+		if erc != .OK {
+			return nil, false
+		}
+		defer _ = sqlite.finalize(&estmt)
+
+		head := 0
+		for head < len(queue) && head < 4096 {
+			cur := queue[head]
+			head += 1
+
+			vkey := _rename_arena_fmt(scratch, "%d:%s", cur.file_id, cur.export_name)
+			if _, seen := visited[vkey]; seen {
+				continue
+			}
+			visited[vkey] = {}
+
+			_ = sqlite.reset(&estmt)
+			_ = sqlite.clear_bindings(&estmt)
+			_ = sqlite.bind_int64(&estmt, 1, cur.file_id)
+
+			for sqlite.step(&estmt) == .ROW {
+				src_fid := sqlite.column_int64(&estmt, 0)
+				ekind := sqlite.column_text(&estmt, 1)
+				spec := _rename_arena_clone(out_arena, sqlite.column_text(&estmt, 2))
+				iname := _rename_arena_clone(out_arena, sqlite.column_text(&estmt, 3))
+				ename := _rename_arena_clone(out_arena, sqlite.column_text(&estmt, 4))
+				eline := u32(max(sqlite.column_int64(&estmt, 5), 1))
+
+				switch ekind {
+				case "import", "import_type":
+					if iname == cur.export_name || iname == "*" {
+						tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list)
+						if tok {
+							_append_unique_import_site(&task_list[tidx].import_sites, _Rename_Import_Site{
+								specifier     = spec,
+								imported_name = iname,
+								line          = eline,
+								is_namespace  = iname == "*",
+							})
+						}
+					}
+
+				case "reexport_named":
+					if iname == cur.export_name {
+						tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list)
+						if tok {
+							_append_unique_reexport_site(&task_list[tidx].reexport_sites, _Rename_Reexport_Site{
+								specifier     = spec,
+								imported_name = iname,
+								exported_name = ename,
+								line          = eline,
+							})
+						}
+						// Propagate downstream ONLY if not aliased to a different external name!
+						// (`export { foo } from "./a"` propagates; `export { foo as alias } from "./a"` keeps `alias` stable!)
+						if ename == cur.export_name {
+							_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = ename})
+						}
+					}
+
+				case "reexport_all":
+					// `export * from "./a"` needs no textual edit itself, but transparently re-exports `cur.export_name`!
+					_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = cur.export_name})
+				}
+			}
+		}
+	}
+
+	// Sort deterministically by rel_path so output, diffs, and verification order are 100% reproducible.
+	slice.sort_by(task_list[:], proc(a, b: _Rename_File_Task) -> bool {
+		return a.rel_path < b.rel_path
+	})
+
+	return task_list[:], true
+}
+
+@(private = "file")
+_append_unique_import_site :: proc(list: ^[dynamic]_Rename_Import_Site, site: _Rename_Import_Site) {
+	for ex in list {
+		if ex.specifier == site.specifier && ex.imported_name == site.imported_name && ex.is_namespace == site.is_namespace {
+			return
+		}
+	}
+	_, _ = append(list, site)
+}
+
+@(private = "file")
+_append_unique_reexport_site :: proc(list: ^[dynamic]_Rename_Reexport_Site, site: _Rename_Reexport_Site) {
+	for ex in list {
+		if ex.specifier == site.specifier && ex.imported_name == site.imported_name && ex.exported_name == site.exported_name {
+			return
+		}
+	}
+	_, _ = append(list, site)
+}
+
+@(private = "file", require_results)
+_rename_collect_heuristic_refs :: proc(
+	db: ^sqlite.DB,
+	out_arena: ^arena.Arena,
+	canonical: ^_Rename_Canonical_Sym,
+) -> []Rename_Skipped_Heuristic {
+	out_alloc := arena.allocator(out_arena)
+	out := make([dynamic]Rename_Skipped_Heuristic, 0, 8, out_alloc)
+
+	stmt, _, rc := sqlite.prepare(
+		db,
+		`SELECT f.rel_path, COALESCE(src.qualname, '<module>'), r.kind, r.line, r.col
+		FROM refs r
+		JOIN files f ON f.id = r.src_file_id
+		LEFT JOIN symbols src ON src.id = r.src_symbol_id
+		WHERE r.confidence = 'heuristic' AND r.target_name = ?
+		ORDER BY f.rel_path ASC, r.line ASC, r.col ASC;`,
+	)
+	if rc != .OK {
+		return nil
+	}
+	defer _ = sqlite.finalize(&stmt)
+	_ = sqlite.bind_text(&stmt, 1, canonical.name)
+
+	for sqlite.step(&stmt) == .ROW {
+		_, _ = append(&out, Rename_Skipped_Heuristic{
+			rel_path = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 0)),
+			from     = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 1)),
+			kind     = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 2)),
+			line     = sqlite.column_int64(&stmt, 3),
+			col      = sqlite.column_int64(&stmt, 4),
+		})
+	}
+	return out[:]
+}
+
+@(private = "file", require_results)
+_rename_lookup_file_rel_path :: proc(
+	db: ^sqlite.DB,
+	out_arena: ^arena.Arena,
+	file_id: i64,
+) -> (string, bool) {
+	stmt, _, rc := sqlite.prepare(db, "SELECT rel_path FROM files WHERE id = ?;")
+	if rc != .OK {
+		return "", false
+	}
+	defer _ = sqlite.finalize(&stmt)
+	_ = sqlite.bind_int64(&stmt, 1, file_id)
+	if sqlite.step(&stmt) != .ROW {
+		return "", false
+	}
+	return _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 0)), true
+}
+
+// =============================================================================
+// Atomic Multi-File Commit + Symlink Safety + Rollback
+// =============================================================================
+
+@(private = "file", require_results)
+_rename_commit_files_atomic :: proc(
+	files: []Rename_File_Plan,
+	out_arena: ^arena.Arena,
+	err_detail: ^string,
+	alloc: mem.Allocator,
+) -> Rename_Error {
+	// Pre-flight symlink & permission check for every file BEFORE writing a single byte.
+	perms, p_err := make([]os.Permissions, len(files), alloc)
+	if p_err != .None {
+		return .OOM
+	}
+	defer delete(perms, alloc)
+
+	for f, i in files {
+		fi, s_err := os.stat_do_not_follow_links(f.abs_path, alloc)
+		if s_err != nil {
+			err_detail^ = _rename_arena_fmt(out_arena, "failed to stat '%s' before commit", f.rel_path)
+			return .Write_Error
+		}
+		is_sym := fi.type == .Symlink
+		mode := fi.mode
+		os.file_info_delete(fi, alloc)
+		if is_sym {
+			err_detail^ = _rename_arena_fmt(out_arena, "refusing to overwrite symlink '%s'", f.rel_path)
+			return .Write_Error
+		}
+		perms[i] = mode
+	}
+
+	pid := os.get_pid()
+	committed := 0
+
+	for f, i in files {
+		if !_rename_atomic_replace_one(f.abs_path, f.new_source, perms[i], pid, i, alloc) {
+			// Roll back all previously committed files from in-memory backups!
+			for j := committed - 1; j >= 0; j -= 1 {
+				_ = _rename_atomic_replace_one(files[j].abs_path, files[j].old_source, perms[j], pid, 100_000 + j, alloc)
+			}
+			err_detail^ = _rename_arena_fmt(out_arena, "failed atomic write for '%s'; rolled back %d file(s)", f.rel_path, committed)
+			return .Write_Error
+		}
+		committed += 1
+	}
+
+	return .None
+}
+
+@(private = "file", require_results)
+_rename_atomic_replace_one :: proc(
+	abs_path: string,
+	content: string,
+	perm: os.Permissions,
+	pid: int,
+	seq: int,
+	alloc: mem.Allocator,
+) -> bool {
+	tmp_path := fmt.aprintf("%s.mimir-rename.%d.%d.tmp", abs_path, pid, seq, allocator = alloc)
+	defer delete(tmp_path, alloc)
+
+	eff_perm := perm if perm != {} else (os.Permissions_Read_All + {.Write_User})
+	if w_err := os.write_entire_file(tmp_path, content, eff_perm); w_err != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	if r_err := os.rename(tmp_path, abs_path); r_err != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return true
+}
+
+// =============================================================================
+// Path, Arena & Parsing Helpers (Self-Contained, `_rename_*` Prefixed)
+// =============================================================================
+
+@(private = "file", require_results)
+_rename_init_result_arena :: proc(res: ^Rename_Result) -> bool {
+	if aerr := arena.init(&res.arena_mem, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}); aerr != nil {
+		return false
+	}
+	res.has_arena = true
+	return true
+}
+
+@(private = "file", require_results)
+_rename_arena_clone :: proc(a: ^arena.Arena, s: string) -> string {
+	if len(s) == 0 {
+		return ""
+	}
+	out, err := arena.alloc_string(a, s)
+	if err != nil {
+		return ""
+	}
+	return out
+}
+
+@(private = "file", require_results)
+_rename_arena_fmt :: proc(a: ^arena.Arena, format: string, args: ..any) -> string {
+	return fmt.aprintf(format, ..args, allocator = arena.allocator(a))
+}
+
+@(private = "file", require_results)
+_rename_abs_root :: proc(raw_root: string, alloc: mem.Allocator) -> (string, bool) {
+	abs_root, err := os.get_absolute_path(raw_root, alloc)
+	if err != nil {
+		return "", false
+	}
+	end := len(abs_root)
+	for end > 1 && abs_root[end - 1] == '/' {
+		end -= 1
+	}
+	if end == len(abs_root) {
+		return abs_root, true
+	}
+	trimmed, terr := strings.clone(abs_root[:end], alloc)
+	delete(abs_root, alloc)
+	if terr != .None {
+		return "", false
+	}
+	return trimmed, true
+}
+
+@(private = "file", require_results)
+_rename_resolve_map_db_path :: proc(
+	abs_root: string,
+	opts: Rename_Options,
+	alloc: mem.Allocator,
+) -> (string, bool) {
+	def_map := config.default_map_config()
+	raw_cache := opts.cache_dir
+	if len(raw_cache) == 0 && opts.cfg != nil && len(opts.cfg.map_cfg.cache_dir) > 0 {
+		raw_cache = opts.cfg.map_cfg.cache_dir
+	}
+	if len(raw_cache) == 0 {
+		raw_cache = def_map.cache_dir
+	}
+	norm_cache, nc_ok := _rename_norm_rel_path(raw_cache, alloc)
+	if !nc_ok || len(norm_cache) == 0 {
+		return "", false
+	}
+	defer delete(norm_cache, alloc)
+
+	joined, j_err := os.join_path({abs_root, norm_cache, mimir_map.MAP_DB_FILENAME}, alloc)
+	if j_err != nil {
+		return "", false
+	}
+	return joined, true
+}
+
+@(private = "file", require_results)
+_rename_join_arena_path :: proc(a: ^arena.Arena, base: string, rel: string) -> (string, bool) {
+	if len(base) == 0 {
+		return _rename_arena_clone(a, rel), true
+	}
+	if len(rel) == 0 {
+		return _rename_arena_clone(a, base), true
+	}
+	base_slash := base[len(base) - 1] == '/'
+	rel_part := rel[1:] if rel[0] == '/' else rel
+	need_sep := !base_slash
+	total := len(base) + len(rel_part) + (1 if need_sep else 0)
+	buf, err := make([]u8, total, arena.allocator(a))
+	if err != .None {
+		return "", false
+	}
+	copy(buf[:len(base)], base)
+	off := len(base)
+	if need_sep {
+		buf[off] = '/'
+		off += 1
+	}
+	copy(buf[off:], rel_part)
+	return string(buf), true
+}
+
+@(private = "file", require_results)
+_rename_norm_rel_path :: proc(raw: string, alloc: mem.Allocator) -> (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	buf, err := make([]u8, len(raw), alloc)
+	if err != .None {
+		return "", false
+	}
+	w := 0
+	prev_slash := false
+	for i in 0 ..< len(raw) {
+		ch := '/' if raw[i] == '\\' else raw[i]
+		if ch == '/' {
+			if prev_slash {
+				continue
+			}
+			prev_slash = true
+		} else {
+			prev_slash = false
+		}
+		buf[w] = ch
+		w += 1
+	}
+	s := string(buf[:w])
+	for len(s) >= 2 && s[0] == '.' && s[1] == '/' {
+		s = s[2:]
+	}
+	for len(s) > 0 && s[0] == '/' {
+		s = s[1:]
+	}
+	for len(s) > 1 && s[len(s) - 1] == '/' {
+		s = s[:len(s) - 1]
+	}
+	if s == "." {
+		delete(buf, alloc)
+		return "", true
+	}
+	if raw_data(s) == raw_data(buf) && len(s) == len(buf) {
+		return s, true
+	}
+	out, cerr := make([]u8, len(s), alloc)
+	if cerr != .None {
+		delete(buf, alloc)
+		return "", false
+	}
+	copy(out, s)
+	delete(buf, alloc)
+	return string(out), true
+}
+
+@(private = "file", require_results)
+_rename_parse_file_line_col :: proc "contextless" (raw: string) -> (file_part: string, line: i64, col: i64, ok: bool) {
+	last_colon := -1
+	prev_colon := -1
+	for i := len(raw) - 1; i >= 0; i -= 1 {
+		if raw[i] == ':' {
+			if last_colon < 0 {
+				last_colon = i
+			} else {
+				prev_colon = i
+				break
+			}
+		}
+	}
+	if last_colon <= 0 || last_colon + 1 >= len(raw) {
+		return "", 0, 0, false
+	}
+	v1, ok1 := _rename_parse_pos_i64(raw[last_colon + 1:])
+	if !ok1 {
+		return "", 0, 0, false
+	}
+	if prev_colon > 0 && prev_colon + 1 < last_colon {
+		if v0, ok0 := _rename_parse_pos_i64(raw[prev_colon + 1:last_colon]); ok0 {
+			return raw[:prev_colon], v0, v1, true
+		}
+	}
+	return raw[:last_colon], v1, 0, true
+}
+
+@(private = "file", require_results)
+_rename_parse_pos_i64 :: proc "contextless" (s: string) -> (i64, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	val := i64(0)
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		val = val * 10 + i64(ch - '0')
+		if val > 1_000_000_000 {
+			return 0, false
+		}
+	}
+	return val, val > 0
+}
