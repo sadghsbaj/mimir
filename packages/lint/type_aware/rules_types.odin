@@ -30,6 +30,22 @@ _check_unnecessary_cond_expr :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, is_loop_te
 		}
 	}
 
+	// FP GUARD: Avoid cascading duplicate diagnostics on `if (a && b)` / `a || b || c` when
+	// `left` itself already triggers `_check_unnecessary_cond_expr` inside the `Logical_Expr` visit.
+	if log_e, is_log := inner.(^ast.Logical_Expr); is_log && log_e != nil {
+		if log_e.op == .And || log_e.op == .Or {
+			left_t := unwrap_query_type(ctx.chk, query_expr_type(ctx.chk, ctx.file_id, log_e.left))
+			if !is_opaque_or_unresolved(&ctx.chk.store, left_t) {
+				if log_e.op == .And && is_always_falsy(&ctx.chk.store, left_t) {
+					return
+				}
+				if log_e.op == .Or && is_always_truthy(&ctx.chk.store, ctx.chk, left_t) {
+					return
+				}
+			}
+		}
+	}
+
 	// FP GUARD: Without `noUncheckedIndexedAccess`, TS types `arr[i]` / `record[k]` as `T` even
 	// though runtime lookup may yield `undefined`.
 	if !ctx.chk.opts.no_unchecked_indexed_access && _is_indexed_access_expr(inner) {
@@ -42,6 +58,13 @@ _check_unnecessary_cond_expr :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, is_loop_te
 
 	// CRITICAL FP GUARDS: never flag `any`, `unknown`, `error`, generic/opaque types.
 	if is_opaque_or_unresolved(ta, cur) {
+		return
+	}
+
+	// FP GUARD: Mutable `let`/`var` variables mutated inside nested closures/callbacks (e.g.,
+	// `let found = false; items.forEach(() => { found = true; }); if (found)`, or `let mask = 0;`,
+	// or `let item: T | undefined = undefined;`) have unsound intraprocedural CFA narrowings.
+	if id, is_id := inner.(^ast.Ident_Ref); is_id && _is_closure_mutated_ident(ctx, id) {
 		return
 	}
 
@@ -85,6 +108,9 @@ _check_unnecessary_nullish_coalesce :: proc(ctx: ^_Lint_Ctx, expr: ^ast.Logical_
 		return
 	}
 	if !ctx.chk.opts.no_unchecked_indexed_access && _is_indexed_access_expr(inner) {
+		return
+	}
+	if id, is_id := inner.(^ast.Ident_Ref); is_id && _is_closure_mutated_ident(ctx, id) {
 		return
 	}
 
@@ -132,6 +158,9 @@ _check_unnecessary_optional_chain :: proc(ctx: ^_Lint_Ctx, base: ast.Expr, chain
 	if !ctx.chk.opts.no_unchecked_indexed_access && _is_indexed_access_expr(inner) {
 		return
 	}
+	if id, is_id := inner.(^ast.Ident_Ref); is_id && _is_closure_mutated_ident(ctx, id) {
+		return
+	}
 
 	tid := query_expr_type(ctx.chk, ctx.file_id, base)
 	ta := &ctx.chk.store
@@ -153,7 +182,10 @@ _check_unnecessary_optional_chain :: proc(ctx: ^_Lint_Ctx, base: ast.Expr, chain
 }
 
 @(private = "file", require_results)
-_is_indexed_access_expr :: proc "contextless" (raw_expr: ast.Expr) -> bool {
+_is_indexed_access_expr :: proc "contextless" (raw_expr: ast.Expr, depth: int = 0) -> bool {
+	if depth >= 16 {
+		return false
+	}
 	inner := ast.expr_without_parens(raw_expr)
 	if inner == nil {
 		return false
@@ -165,6 +197,20 @@ _is_indexed_access_expr :: proc "contextless" (raw_expr: ast.Expr) -> bool {
 		if e != nil {
 			_, is_comp := e.expression.(^ast.Computed_Member_Expr)
 			return is_comp
+		}
+	case ^ast.Logical_Expr:
+		if e != nil {
+			if e.op == .Coalesce || e.op == .Or {
+				// Chained indexed fallbacks like `match[1] ?? match[2] ?? match[3]` can still yield undefined.
+				return _is_indexed_access_expr(e.left, depth + 1) && _is_indexed_access_expr(e.right, depth + 1)
+			}
+			if e.op == .And {
+				return _is_indexed_access_expr(e.right, depth + 1)
+			}
+		}
+	case ^ast.Conditional_Expr:
+		if e != nil {
+			return _is_indexed_access_expr(e.consequent, depth + 1) || _is_indexed_access_expr(e.alternate, depth + 1)
 		}
 	}
 	return false
@@ -404,6 +450,10 @@ _check_unnecessary_non_null :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_Non_Null_Expr) {
 	if e == nil || e.expression == nil || !ctx.chk.opts.strict_null_checks {
 		return
 	}
+	// FP GUARD: Without `noUncheckedIndexedAccess`, `arr[i]!` asserts the lookup is defined at runtime.
+	if !ctx.chk.opts.no_unchecked_indexed_access && _is_indexed_access_expr(e.expression) {
+		return
+	}
 	inner_t := query_expr_type(ctx.chk, ctx.file_id, e.expression)
 	ta := &ctx.chk.store
 	cur := unwrap_query_type(ctx.chk, inner_t)
@@ -417,7 +467,8 @@ _check_unnecessary_non_null :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_Non_Null_Expr) {
 	}
 
 	inner_span := ast.expr_span(e.expression)
-	has_fix := sp.is_valid(e.span) && sp.is_valid(inner_span) && inner_span.end < e.span.end
+	_, is_num_lit := ast.expr_without_parens(e.expression).(^ast.Numeric_Literal)
+	has_fix := !is_num_lit && sp.is_valid(e.span) && sp.is_valid(inner_span) && inner_span.end < e.span.end
 	fix_edit := diag.Fix_Edit{
 		span        = sp.from_bounds(inner_span.end, e.span.end),
 		replacement = "",
@@ -476,9 +527,16 @@ _check_unnecessary_type_assertion :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_Type_Asser
 
 	inner_span := ast.expr_span(e.expression)
 	has_fix := sp.is_valid(e.span) && sp.is_valid(inner_span) && e.span.start < inner_span.start
+	repl := ""
+	// Prevent token pasting on `return<number>n` -> `return n` (not `returnn`).
+	if has_fix && ctx.sf != nil && e.span.start > 0 && int(inner_span.start) < len(ctx.sf.text) {
+		if _is_word_byte(ctx.sf.text[e.span.start - 1]) && _is_word_byte(ctx.sf.text[inner_span.start]) {
+			repl = " "
+		}
+	}
 	fix_edit := diag.Fix_Edit{
 		span        = sp.from_bounds(e.span.start, inner_span.start),
-		replacement = "",
+		replacement = repl,
 	}
 	_emit_rule_diag(
 		ctx,
@@ -528,11 +586,45 @@ _is_redundant_assertion_types :: proc(
 	expr_reg := ct.get_regular_type(ta, expr_t)
 	target_reg := ct.get_regular_type(ta, target_t)
 
+	// FP GUARD: Never treat types containing `any` or `error` (e.g., `any[] as Unresolved[]` -> `any[]` vs `error[]`)
+	// as redundant assertions.
+	if contains_any_or_error(ta, expr_reg) || contains_any_or_error(ta, target_reg) {
+		return false
+	}
+
+	// FP GUARD: Structural mutual assignability (`is_type_identical_to`) considers `{}` and
+	// `Record<string, unknown>` (`{ [key: string]: unknown }`) mutually assignable, yet removing
+	// `as Record<string, unknown>` breaks element indexing `[k]`! Require index-signature parity
+	// and never equate `TYPE_EMPTY_OBJECT` (`{}`) with a non-empty object/index-signature target.
+	if expr_reg != target_reg {
+		eh := ct.store_header(ta, expr_reg)
+		th := ct.store_header(ta, target_reg)
+		if eh != nil && th != nil && eh.kind == .Object && th.kind == .Object {
+			checker.ensure_object_members_resolved(ctx.chk, expr_reg)
+			checker.ensure_object_members_resolved(ctx.chk, target_reg)
+			eobj := ct.store_object(ta, expr_reg)
+			tobj := ct.store_object(ta, target_reg)
+			if eobj != nil && tobj != nil {
+				if (len(eobj.index_infos) == 0) != (len(tobj.index_infos) == 0) {
+					return false
+				}
+				if expr_reg == ct.TYPE_EMPTY_OBJECT && (len(tobj.props) > 0 || len(tobj.index_infos) > 0 || len(tobj.call_sigs) > 0) {
+					return false
+				}
+			}
+		}
+	}
+
 	save_diags := ctx.chk.diags
 	ctx.chk.diags = nil
 	defer ctx.chk.diags = save_diags
 
 	return checker.is_type_identical_to(ctx.chk, expr_reg, target_reg)
+}
+
+@(private = "file", require_results)
+_is_word_byte :: #force_inline proc "contextless" (b: u8) -> bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
 }
 
 @(private = "file", require_results)

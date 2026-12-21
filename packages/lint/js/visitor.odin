@@ -21,8 +21,10 @@ _visit_program :: proc(l: ^_Linter, prog: ^ast.Program) {
 		if l.stopped {
 			return
 		}
+		l.in_stmt_list = true
 		_visit_stmt(l, stmt)
 	}
+	l.in_stmt_list = false
 }
 
 @(private = "file")
@@ -32,8 +34,10 @@ _visit_stmt_list :: proc(l: ^_Linter, stmts: []ast.Stmt) {
 		if l.stopped {
 			return
 		}
+		l.in_stmt_list = true
 		_visit_stmt(l, stmt)
 	}
+	l.in_stmt_list = false
 }
 
 @(private = "file")
@@ -41,6 +45,8 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 	if l.stopped {
 		return
 	}
+	is_in_list := l.in_stmt_list
+	l.in_stmt_list = false
 	switch s in stmt {
 	case ^ast.Invalid_Stmt, ^ast.Empty_Stmt:
 		return
@@ -234,7 +240,7 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 			_pop_ctrl(l, pushed)
 		}
 	case ^ast.Debugger_Stmt:
-		_check_no_debugger(l, s)
+		_check_no_debugger(l, s, is_in_list)
 	case ^ast.Variable_Declaration:
 		_visit_var_decl(l, s)
 	case ^ast.Function_Node:

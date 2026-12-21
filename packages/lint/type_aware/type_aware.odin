@@ -196,6 +196,9 @@ _Lint_Ctx :: struct {
 	fn_overflow: [dynamic]_Fn_Frame,
 	has_overflow: bool,
 
+	// Symbols mutated inside a nested closure/function (FP guard for CFA-narrowed `let` booleans).
+	closure_mutated_syms: [dynamic]binder.Symbol_Id,
+
 	// Precomputed rule enablement flags for O(1) hot-path checks.
 	en_floating_promises:  bool,
 	en_misused_promises:   bool,
@@ -290,6 +293,13 @@ _lint_single_file :: proc(
 	}
 	defer if ctx.has_overflow {
 		delete(ctx.fn_overflow)
+	}
+	defer if len(ctx.closure_mutated_syms) > 0 || cap(ctx.closure_mutated_syms) > 0 {
+		delete(ctx.closure_mutated_syms)
+	}
+
+	if ctx.en_unnecessary_cond {
+		_collect_closure_mutated_syms(&ctx, meta.prog, wctx)
 	}
 
 	if meta.user_data != nil {
@@ -692,6 +702,229 @@ _emit_rule_diag :: #force_no_inline proc(
 		diag.diag_set_fix(&d, out_fix, fix_safety)
 	}
 	diag.bag_push(ctx.bag, d)
+}
+
+// =============================================================================
+// Closure-Mutated Symbol Pre-Scan (FP guard for `ts/no-unnecessary-condition`)
+// =============================================================================
+
+@(private = "file")
+_Closure_Scan_Ctx :: struct {
+	chk:          ^checker.Checker,
+	file_id:      binder.File_Id,
+	fn_id_stack:  [dynamic; 64]u32,
+	next_fn_id:   u32,
+	decl_fn_map:  map[binder.Symbol_Id]u32,
+	mutated_syms: ^[dynamic]binder.Symbol_Id,
+}
+
+@(private = "file")
+_collect_closure_mutated_syms :: proc(ctx: ^_Lint_Ctx, prog: ^ast.Program, wctx: ^ast.Walk_Ctx) {
+	if prog == nil || ctx.chk == nil || ctx.chk.pb == nil {
+		return
+	}
+	decl_map, merr := make(map[binder.Symbol_Id]u32, 32, ctx.work_alloc)
+	if merr != .None {
+		return
+	}
+	defer delete(decl_map)
+
+	scan := _Closure_Scan_Ctx{
+		chk          = ctx.chk,
+		file_id      = ctx.file_id,
+		next_fn_id   = 1,
+		decl_fn_map  = decl_map,
+		mutated_syms = &ctx.closure_mutated_syms,
+	}
+	append(&scan.fn_id_stack, u32(0)) // top-level module scope = 0
+
+	wctx.user_data = &scan
+	visitor := ast.Visitor{
+		enter_node = _closure_scan_enter,
+		leave_node = _closure_scan_leave,
+	}
+	ast.walk_program(prog, &visitor, wctx)
+}
+
+@(private = "file", require_results)
+_closure_scan_cur_fn :: #force_inline proc "contextless" (s: ^_Closure_Scan_Ctx) -> u32 {
+	if len(s.fn_id_stack) == 0 {
+		return 0
+	}
+	return s.fn_id_stack[len(s.fn_id_stack) - 1]
+}
+
+@(private = "file")
+_closure_scan_record_pattern :: proc(s: ^_Closure_Scan_Ctx, pat: ast.Binding_Pattern, fn_id: u32) {
+	if pat == nil {
+		return
+	}
+	switch p in pat {
+	case ^ast.Binding_Ident:
+		if p != nil && len(p.name) > 0 {
+			if atom, ok := _lookup_atom(s.chk, p.name); ok {
+				sym_id := binder.resolve_name(s.chk.pb, s.file_id, p.id, atom, binder.SYMBOL_VALUE_MASK)
+				if sym_id != binder.SYMBOL_ID_NONE {
+					s.decl_fn_map[binder.get_canonical_symbol(s.chk.pb, sym_id)] = fn_id
+				}
+			}
+		}
+	case ^ast.Object_Pattern:
+		if p != nil {
+			for &prop in p.properties {
+				_closure_scan_record_pattern(s, prop.value, fn_id)
+			}
+			if p.rest != nil {
+				_closure_scan_record_pattern(s, p.rest.argument, fn_id)
+			}
+		}
+	case ^ast.Array_Pattern:
+		if p != nil {
+			for elem in p.elements {
+				if bp, ok := elem.(ast.Binding_Pattern); ok {
+					_closure_scan_record_pattern(s, bp, fn_id)
+				}
+			}
+			if p.rest != nil {
+				_closure_scan_record_pattern(s, p.rest.argument, fn_id)
+			}
+		}
+	case ^ast.Assignment_Pattern:
+		if p != nil {
+			_closure_scan_record_pattern(s, p.left, fn_id)
+		}
+	case ^ast.Invalid_Binding:
+	}
+}
+
+@(private = "file")
+_closure_scan_mark_write :: proc(s: ^_Closure_Scan_Ctx, id: ^ast.Ident_Ref) {
+	if id == nil || len(id.name) == 0 {
+		return
+	}
+	cur_fn := _closure_scan_cur_fn(s)
+	if cur_fn == 0 {
+		return
+	}
+	atom, ok := _lookup_atom(s.chk, id.name)
+	if !ok {
+		return
+	}
+	sym_id := binder.resolve_name(s.chk.pb, s.file_id, id.id, atom, binder.SYMBOL_VALUE_MASK)
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return
+	}
+	canon := binder.get_canonical_symbol(s.chk.pb, sym_id)
+	if decl_fn, has_decl := s.decl_fn_map[canon]; has_decl && decl_fn != cur_fn {
+		for existing in s.mutated_syms^ {
+			if existing == canon {
+				return
+			}
+		}
+		_, _ = append(s.mutated_syms, canon)
+	}
+}
+
+@(private = "file")
+_closure_scan_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+	s := (^_Closure_Scan_Ctx)(wctx.user_data)
+	if s == nil {
+		return .Stop
+	}
+	#partial switch n in node {
+	case ^ast.Ts_Interface_Declaration, ^ast.Ts_Type_Alias_Declaration:
+		return .Skip_Children
+	case ^ast.Function_Node:
+		if n == nil || (.Declare in n.flags) || n.body == nil {
+			return .Skip_Children
+		}
+		if len(s.fn_id_stack) < cap(s.fn_id_stack) {
+			fid := s.next_fn_id
+			s.next_fn_id += 1
+			append(&s.fn_id_stack, fid)
+		}
+		if n.params != nil {
+			fid := _closure_scan_cur_fn(s)
+			for &item in n.params.items {
+				_closure_scan_record_pattern(s, item.pattern, fid)
+			}
+		}
+	case ^ast.Arrow_Function_Expr:
+		if n == nil {
+			return .Skip_Children
+		}
+		if len(s.fn_id_stack) < cap(s.fn_id_stack) {
+			fid := s.next_fn_id
+			s.next_fn_id += 1
+			append(&s.fn_id_stack, fid)
+		}
+		if n.params != nil {
+			fid := _closure_scan_cur_fn(s)
+			for &item in n.params.items {
+				_closure_scan_record_pattern(s, item.pattern, fid)
+			}
+		}
+	case ^ast.Variable_Declaration:
+		if n != nil && !n.declare && n.kind != .Const {
+			fid := _closure_scan_cur_fn(s)
+			for &vd in n.declarations {
+				_closure_scan_record_pattern(s, vd.binding, fid)
+			}
+		}
+	case ^ast.Assignment_Expr:
+		if n != nil {
+			if id, ok := n.left.(^ast.Ident_Ref); ok {
+				_closure_scan_mark_write(s, id)
+			}
+		}
+	case ^ast.Update_Expr:
+		if n != nil {
+			if id, ok := n.argument.(^ast.Ident_Ref); ok {
+				_closure_scan_mark_write(s, id)
+			}
+		}
+	}
+	return .Continue
+}
+
+@(private = "file")
+_closure_scan_leave :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) {
+	s := (^_Closure_Scan_Ctx)(wctx.user_data)
+	if s == nil {
+		return
+	}
+	#partial switch n in node {
+	case ^ast.Function_Node:
+		if n != nil && (.Declare not_in n.flags) && n.body != nil && len(s.fn_id_stack) > 1 {
+			pop(&s.fn_id_stack)
+		}
+	case ^ast.Arrow_Function_Expr:
+		if n != nil && len(s.fn_id_stack) > 1 {
+			pop(&s.fn_id_stack)
+		}
+	}
+}
+
+@(private = "package", require_results)
+_is_closure_mutated_ident :: proc(ctx: ^_Lint_Ctx, id: ^ast.Ident_Ref) -> bool {
+	if ctx == nil || id == nil || len(ctx.closure_mutated_syms) == 0 || ctx.chk == nil || ctx.chk.pb == nil {
+		return false
+	}
+	atom, ok := _lookup_atom(ctx.chk, id.name)
+	if !ok {
+		return false
+	}
+	sym_id := binder.resolve_name(ctx.chk.pb, ctx.file_id, id.id, atom, binder.SYMBOL_VALUE_MASK)
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	canon := binder.get_canonical_symbol(ctx.chk.pb, sym_id)
+	for m in ctx.closure_mutated_syms {
+		if m == canon {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)

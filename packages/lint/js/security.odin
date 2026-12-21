@@ -258,7 +258,7 @@ _check_no_redos :: proc(
 		return
 	}
 
-	if _disjunction_has_redos(&res.pattern.body, false, 0) {
+	if _disjunction_has_redos(&res.pattern.body, false, false, false, {}, 0) {
 		_emit_diag(
 			l,
 			.Security_No_Redos,
@@ -276,26 +276,24 @@ _is_unbounded_quant :: #force_inline proc "contextless" (q: ^regex.Quantifier) -
 }
 
 @(private = "file", require_results)
-_disjunction_has_redos :: proc "contextless" (d: ^regex.Disjunction, in_quant: bool, depth: int) -> bool {
+_disjunction_has_redos :: proc "contextless" (
+	d: ^regex.Disjunction,
+	in_quant_nested: bool,
+	in_quant_alt: bool,
+	has_prefix_guard: bool,
+	prefix_cs: _Char_Set,
+	depth: int,
+) -> bool {
 	if d == nil || depth > 64 {
 		return false
 	}
 
-	// Check overlapping alternation inside an unbounded quantifier: `(a|a)+`, `(\w|\d)+`, `(.*|a)+`.
-	if in_quant && len(d.body) >= 2 {
-		// Compute first-char set for up to 32 alternatives (stack-only, 0 alloc).
+	// Check overlapping alternation inside an unbounded quantifier: `(a|a)+`, `(\w|\d)+`, `(.*|a)+`, `(?:x(a|a))+`.
+	if in_quant_alt && len(d.body) >= 2 {
 		max_alts := min(len(d.body), 32)
-		first_sets: [32]_Char_Set = ---
-		can_empty: [32]bool = ---
-		for i in 0 ..< max_alts {
-			first_sets[i], can_empty[i] = _alt_first_chars(&d.body[i], 0)
-		}
 		for i in 0 ..< max_alts {
 			for j in i + 1 ..< max_alts {
-				if _cs_overlaps(first_sets[i], first_sets[j]) {
-					return true
-				}
-				if can_empty[i] && can_empty[j] {
+				if _alts_can_ambiguate(&d.body[i], &d.body[j], has_prefix_guard, prefix_cs) {
 					return true
 				}
 			}
@@ -303,7 +301,168 @@ _disjunction_has_redos :: proc "contextless" (d: ^regex.Disjunction, in_quant: b
 	}
 
 	for i in 0 ..< len(d.body) {
-		if _alt_has_redos(&d.body[i], in_quant, depth + 1) {
+		if _alt_has_redos(&d.body[i], in_quant_nested, in_quant_alt, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
+// Return true iff two alternatives in the same quantified disjunction can match ambiguously.
+// Compares leading mandatory single-character terms position-by-position so disjoint multi-char
+// keywords like `(declare|abstract|async)` or `(//...|/*...)` do not false-positive.
+@(private = "file", require_results)
+_alts_can_ambiguate :: proc "contextless" (
+	a, b: ^regex.Alternative,
+	has_prefix_guard: bool,
+	prefix_cs: _Char_Set,
+) -> bool {
+	// Check if either alternative is a pure boundary/anchor (e.g., `$` in `(?:\r\n|[\s\S]|$)`).
+	// A pure anchor never consumes characters and cannot overlap with a mandatory char-consuming branch.
+	a_empty := _alt_is_zero_width(a)
+	b_empty := _alt_is_zero_width(b)
+	if a_empty && b_empty {
+		return true
+	}
+	if a_empty != b_empty {
+		// Only ambiguous if the non-empty branch can also match empty.
+		other := b if a_empty else a
+		_, other_nullable := _alt_first_chars(other, 0)
+		return other_nullable
+	}
+
+	// When preceded by a mandatory prefix guard (e.g., `\\(?:\r\n|[\s\S]|$)` inside a quantified loop),
+	// two fixed-length branches of DIFFERENT lengths (e.g., `\r\n` len 2 vs `[\s\S]` len 1) cannot
+	// cause exponential backtracking if the longer branch's extra suffix character is disjoint from the prefix!
+	if has_prefix_guard {
+		la, fa_ok := _alt_fixed_char_len(a)
+		lb, fb_ok := _alt_fixed_char_len(b)
+		if fa_ok && fb_ok && la != lb {
+			longer := a if la > lb else b
+			short_len := min(la, lb)
+			if extra_cs, has_extra := _alt_nth_char_set(longer, short_len); has_extra && !_cs_overlaps(extra_cs, prefix_cs) {
+				return false
+			}
+		}
+	}
+
+	// Compare leading mandatory single-char terms in lockstep.
+	ai := 0
+	bi := 0
+	for {
+		for ai < len(a.body) && _is_assertion_term(a.body[ai]) {
+			ai += 1
+		}
+		for bi < len(b.body) && _is_assertion_term(b.body[bi]) {
+			bi += 1
+		}
+		if ai >= len(a.body) || bi >= len(b.body) {
+			// One alternative is a prefix of the other (e.g., `a` vs `aa` or `a` vs `a`).
+			return true
+		}
+		ta := a.body[ai]
+		tb := b.body[bi]
+		if _is_single_char_term(ta) && _is_single_char_term(tb) {
+			if !_cs_overlaps(_term_char_set(ta, 0), _term_char_set(tb, 0)) {
+				return false
+			}
+			ai += 1
+			bi += 1
+			continue
+		}
+		// Fallback to first-char overlap from remaining tails.
+		fa, na := _alt_first_chars_from(a, ai, 0)
+		fb, nb := _alt_first_chars_from(b, bi, 0)
+		if _cs_overlaps(fa, fb) || (na && nb) {
+			return true
+		}
+		return false
+	}
+}
+
+@(private = "file", require_results)
+_is_assertion_term :: #force_inline proc "contextless" (term: regex.Term) -> bool {
+	#partial switch _ in term {
+	case ^regex.Boundary_Assertion, ^regex.Look_Around_Assertion:
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_single_char_term :: #force_inline proc "contextless" (term: regex.Term) -> bool {
+	#partial switch t in term {
+	case ^regex.Character, ^regex.Dot, ^regex.Character_Class_Escape, ^regex.Unicode_Property_Escape, ^regex.Character_Class:
+		return t != nil
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_alt_is_zero_width :: proc "contextless" (alt: ^regex.Alternative) -> bool {
+	if alt == nil {
+		return true
+	}
+	for term in alt.body {
+		if !_is_assertion_term(term) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_alt_fixed_char_len :: proc "contextless" (alt: ^regex.Alternative) -> (int, bool) {
+	if alt == nil {
+		return 0, false
+	}
+	count := 0
+	for term in alt.body {
+		if _is_assertion_term(term) {
+			continue
+		}
+		if _is_single_char_term(term) {
+			count += 1
+			continue
+		}
+		return 0, false
+	}
+	return count, true
+}
+
+@(private = "file", require_results)
+_alt_nth_char_set :: proc "contextless" (alt: ^regex.Alternative, n: int) -> (_Char_Set, bool) {
+	if alt == nil || n < 0 {
+		return {}, false
+	}
+	idx := 0
+	for term in alt.body {
+		if _is_assertion_term(term) {
+			continue
+		}
+		if _is_single_char_term(term) {
+			if idx == n {
+				return _term_char_set(term, 0), true
+			}
+			idx += 1
+		} else {
+			return {}, false
+		}
+	}
+	return {}, false
+}
+
+@(private = "file", require_results)
+_alt_has_disjoint_mandatory_sibling :: proc "contextless" (alt: ^regex.Alternative, target_idx: int, target_cs: _Char_Set) -> bool {
+	for sib, sidx in alt.body {
+		if sidx == target_idx {
+			continue
+		}
+		if !_term_is_mandatory(sib, 0) {
+			continue
+		}
+		sib_cs := _term_char_set(sib, 0)
+		if !_cs_overlaps(target_cs, sib_cs) {
 			return true
 		}
 	}
@@ -311,12 +470,12 @@ _disjunction_has_redos :: proc "contextless" (d: ^regex.Disjunction, in_quant: b
 }
 
 @(private = "file", require_results)
-_alt_has_redos :: proc "contextless" (alt: ^regex.Alternative, in_quant: bool, depth: int) -> bool {
+_alt_has_redos :: proc "contextless" (alt: ^regex.Alternative, in_quant_nested: bool, in_quant_alt: bool, depth: int) -> bool {
 	if alt == nil || depth > 64 {
 		return false
 	}
 
-	if in_quant {
+	if in_quant_nested {
 		// Check if any term in this alternative contains an inner unbounded quantifier
 		// without a mandatory disjoint separator sibling in the same alternative.
 		for term, idx in alt.body {
@@ -324,48 +483,56 @@ _alt_has_redos :: proc "contextless" (alt: ^regex.Alternative, in_quant: bool, d
 			if !has_inner {
 				continue
 			}
-			// Check whether all sibling terms are optional or overlap with inner_cs.
-			has_disjoint_mandatory := false
-			for sib, sidx in alt.body {
-				if sidx == idx {
-					continue
-				}
-				if !_term_is_mandatory(sib, 0) {
-					continue
-				}
-				sib_cs := _term_char_set(sib, 0)
-				if !_cs_overlaps(inner_cs, sib_cs) {
-					has_disjoint_mandatory = true
-					break
-				}
-			}
-			if !has_disjoint_mandatory {
+			if !_alt_has_disjoint_mandatory_sibling(alt, idx, inner_cs) {
 				return true
 			}
 		}
 	}
 
-	// Recurse into sub-terms.
-	for term in alt.body {
+	// Recurse into sub-terms. If a term has a mandatory disjoint separator sibling in this
+	// alternative (e.g., `\.` in `(?:\.(?:0|[1-9]\d*|[a-z-][a-z0-9-]*))*`), the outer quantifier
+	// cannot backtrack across iterations into an inner quantifier (`child_nested = false`), while
+	// overlapping alternations like `(?:x(a|a))+` still remain checked via `in_quant_alt`.
+	for term, idx in alt.body {
+		child_nested := in_quant_nested
+		has_prefix := false
+		prefix_cs: _Char_Set
+		if in_quant_nested {
+			t_cs := _term_char_set(term, 0)
+			if _alt_has_disjoint_mandatory_sibling(alt, idx, t_cs) {
+				child_nested = false
+			}
+		}
+		if in_quant_alt && idx > 0 {
+			// Record leading mandatory prefix charset if one precedes this term (e.g., `\\` before `(?:\r\n|[\s\S]|$)`).
+			for prev_i in 0 ..< idx {
+				if _term_is_mandatory(alt.body[prev_i], 0) {
+					has_prefix = true
+					prefix_cs = _term_char_set(alt.body[prev_i], 0)
+					break
+				}
+			}
+		}
+
 		#partial switch t in term {
 		case ^regex.Quantifier:
 			if t == nil {
 				continue
 			}
 			unbounded := _is_unbounded_quant(t)
-			if _term_has_redos(t.body, in_quant || unbounded, depth + 1) {
+			if _term_has_redos(t.body, child_nested || unbounded, in_quant_alt || unbounded, depth + 1) {
 				return true
 			}
 		case ^regex.Capturing_Group:
-			if t != nil && _disjunction_has_redos(&t.body, in_quant, depth + 1) {
+			if t != nil && _disjunction_has_redos(&t.body, child_nested, in_quant_alt, has_prefix, prefix_cs, depth + 1) {
 				return true
 			}
 		case ^regex.Ignore_Group:
-			if t != nil && _disjunction_has_redos(&t.body, in_quant, depth + 1) {
+			if t != nil && _disjunction_has_redos(&t.body, child_nested, in_quant_alt, has_prefix, prefix_cs, depth + 1) {
 				return true
 			}
 		case ^regex.Look_Around_Assertion:
-			if t != nil && _disjunction_has_redos(&t.body, false, depth + 1) {
+			if t != nil && _disjunction_has_redos(&t.body, false, false, false, {}, depth + 1) {
 				return true
 			}
 		}
@@ -374,7 +541,7 @@ _alt_has_redos :: proc "contextless" (alt: ^regex.Alternative, in_quant: bool, d
 }
 
 @(private = "file", require_results)
-_term_has_redos :: proc "contextless" (term: regex.Term, in_quant: bool, depth: int) -> bool {
+_term_has_redos :: proc "contextless" (term: regex.Term, in_quant_nested: bool, in_quant_alt: bool, depth: int) -> bool {
 	if depth > 64 {
 		return false
 	}
@@ -383,16 +550,17 @@ _term_has_redos :: proc "contextless" (term: regex.Term, in_quant: bool, depth: 
 		if t == nil {
 			return false
 		}
-		if in_quant && _is_unbounded_quant(t) {
+		if in_quant_nested && _is_unbounded_quant(t) {
 			return true
 		}
-		return _term_has_redos(t.body, in_quant || _is_unbounded_quant(t), depth + 1)
+		unbounded := _is_unbounded_quant(t)
+		return _term_has_redos(t.body, in_quant_nested || unbounded, in_quant_alt || unbounded, depth + 1)
 	case ^regex.Capturing_Group:
-		return t != nil && _disjunction_has_redos(&t.body, in_quant, depth + 1)
+		return t != nil && _disjunction_has_redos(&t.body, in_quant_nested, in_quant_alt, false, {}, depth + 1)
 	case ^regex.Ignore_Group:
-		return t != nil && _disjunction_has_redos(&t.body, in_quant, depth + 1)
+		return t != nil && _disjunction_has_redos(&t.body, in_quant_nested, in_quant_alt, false, {}, depth + 1)
 	case ^regex.Look_Around_Assertion:
-		return t != nil && _disjunction_has_redos(&t.body, false, depth + 1)
+		return t != nil && _disjunction_has_redos(&t.body, false, false, false, {}, depth + 1)
 	}
 	return false
 }
@@ -479,12 +647,18 @@ _disj_is_mandatory :: proc "contextless" (d: ^regex.Disjunction, depth: int) -> 
 
 @(private = "file", require_results)
 _alt_first_chars :: proc "contextless" (alt: ^regex.Alternative, depth: int) -> (cs: _Char_Set, nullable: bool) {
+	return _alt_first_chars_from(alt, 0, depth)
+}
+
+@(private = "file", require_results)
+_alt_first_chars_from :: proc "contextless" (alt: ^regex.Alternative, start: int, depth: int) -> (cs: _Char_Set, nullable: bool) {
 	if alt == nil || depth > 32 {
 		return {}, true
 	}
 	nullable = true
-	for term in alt.body {
-		#partial switch t in term {
+	for i := start; i < len(alt.body); i += 1 {
+		term := alt.body[i]
+		#partial switch _ in term {
 		case ^regex.Boundary_Assertion, ^regex.Look_Around_Assertion:
 			continue
 		}
@@ -551,7 +725,7 @@ _term_char_set :: proc "contextless" (term: regex.Term, depth: int) -> _Char_Set
 		}
 		return _class_escape_charset(t.kind)
 	case ^regex.Unicode_Property_Escape:
-		return _CS_ALL
+		return _unicode_property_charset(t)
 	case ^regex.Character_Class:
 		if t == nil {
 			return {}
@@ -579,7 +753,7 @@ _term_char_set :: proc "contextless" (term: regex.Term, depth: int) -> _Char_Set
 					res = _cs_union(res, _class_escape_charset(c.kind))
 				}
 			case ^regex.Unicode_Property_Escape:
-				res = _CS_ALL
+				res = _cs_union(res, _unicode_property_charset(c))
 			case ^regex.Character_Class:
 				res = _CS_ALL
 			case ^regex.Class_String_Disjunction:
@@ -623,6 +797,70 @@ _disj_char_set :: proc "contextless" (d: ^regex.Disjunction, depth: int) -> _Cha
 		}
 	}
 	return res
+}
+
+@(private = "file", require_results)
+_unicode_property_charset :: proc "contextless" (p: ^regex.Unicode_Property_Escape) -> _Char_Set {
+	if p == nil {
+		return _CS_ALL
+	}
+	prop := p.value if p.has_value else p.name
+	res: _Char_Set
+	switch prop {
+	case "ID_Start", "IDS", "L", "Letter":
+		for b in u32('A') ..= u32('Z') {
+			_cs_add_byte(&res, b)
+		}
+		for b in u32('a') ..= u32('z') {
+			_cs_add_byte(&res, b)
+		}
+		res.non_asc = true
+	case "ID_Continue", "IDC":
+		for b in u32('0') ..= u32('9') {
+			_cs_add_byte(&res, b)
+		}
+		for b in u32('A') ..= u32('Z') {
+			_cs_add_byte(&res, b)
+		}
+		for b in u32('a') ..= u32('z') {
+			_cs_add_byte(&res, b)
+		}
+		_cs_add_byte(&res, '_')
+		res.non_asc = true
+	case "Lu", "Uppercase_Letter":
+		for b in u32('A') ..= u32('Z') {
+			_cs_add_byte(&res, b)
+		}
+		res.non_asc = true
+	case "Ll", "Lowercase_Letter":
+		for b in u32('a') ..= u32('z') {
+			_cs_add_byte(&res, b)
+		}
+		res.non_asc = true
+	case "N", "Nd", "Number", "Decimal_Number":
+		for b in u32('0') ..= u32('9') {
+			_cs_add_byte(&res, b)
+		}
+		res.non_asc = true
+	case "White_Space", "WSpace":
+		return _cs_invert(_class_escape_charset(.S)) if p.negative else _class_escape_charset(.S)
+	case "ASCII":
+		res = _Char_Set{lo = max(u64), hi = max(u64), non_asc = false}
+	case "ASCII_Hex_Digit", "AHex", "Hex_Digit", "Hex":
+		for b in u32('0') ..= u32('9') {
+			_cs_add_byte(&res, b)
+		}
+		for b in u32('A') ..= u32('F') {
+			_cs_add_byte(&res, b)
+		}
+		for b in u32('a') ..= u32('f') {
+			_cs_add_byte(&res, b)
+		}
+		res.non_asc = prop == "Hex_Digit" || prop == "Hex"
+	case:
+		return _CS_ALL
+	}
+	return _cs_invert(res) if p.negative else res
 }
 
 @(private = "file", require_results)
@@ -1518,20 +1756,22 @@ _check_shell_injection :: proc(l: ^_Linter, call: ^ast.Call_Expr) {
 		if c == nil {
 			return
 		}
-		switch c.name {
-		case "execSync":
+		if _slice_contains_str(l.cp_exec_ids[:], c.name) {
 			fn_kind = 1
-			fn_name = "execSync"
-		case "exec":
-			// Direct `exec(...)` (imported from child_process or direct call).
-			fn_kind = 1
-			fn_name = "exec"
-		case "spawn", "spawnSync":
+			fn_name = c.name
+		} else if _slice_contains_str(l.cp_spawn_ids[:], c.name) {
 			fn_kind = 2
 			fn_name = c.name
-		default:
-			if _slice_contains_str(l.child_proc_ids[:], c.name) {
+		} else if !_slice_contains_str(l.non_cp_local_ids[:], c.name) {
+			switch c.name {
+			case "execSync":
 				fn_kind = 1
+				fn_name = "execSync"
+			case "exec":
+				fn_kind = 1
+				fn_name = "exec"
+			case "spawn", "spawnSync":
+				fn_kind = 2
 				fn_name = c.name
 			}
 		}
@@ -1567,6 +1807,12 @@ _check_shell_injection :: proc(l: ^_Linter, call: ^ast.Call_Expr) {
 	// FP GUARD: Static literal commands like `execSync("git status")` are safe.
 	if _, is_static := _static_string_expr(arg0); is_static {
 		return
+	}
+	// FP GUARD: `exec([...])` passing an array literal is a custom helper, not Node's `child_process.exec(cmdStr)`.
+	if fn_kind == 1 {
+		if _, is_arr := ast.expr_without_parens(arg0).(^ast.Array_Expr); is_arr {
+			return
+		}
 	}
 
 	if fn_kind == 2 {

@@ -58,7 +58,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		domain           = .JS,
 		category         = .Correctness,
 		default_severity = .Error,
-		fixable          = .None,
+		fixable          = .Safe,
 		summary          = "require Number.isNaN() instead of comparing with NaN",
 	},
 	.Valid_Typeof = {
@@ -78,7 +78,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		domain           = .JS,
 		category         = .Correctness,
 		default_severity = .Error,
-		fixable          = .Suggestion,
+		fixable          = .None,
 		summary          = "disallow assignments where both sides are identical",
 	},
 	.No_Self_Compare = {
@@ -282,7 +282,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		domain           = .JS,
 		category         = .Suspicious,
 		default_severity = .Warning,
-		fixable          = .Suggestion,
+		fixable          = .Safe,
 		summary          = "require === and !== instead of == and !=",
 	},
 	.No_Var = {
@@ -312,7 +312,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		domain           = .JS,
 		category         = .Suspicious,
 		default_severity = .Warning,
-		fixable          = .None,
+		fixable          = .Suggestion,
 		summary          = "disallow explicit any type annotations",
 	},
 	.No_Unused_Labels = {
@@ -530,7 +530,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		domain           = .Type_Aware,
 		category         = .Type_Aware,
 		default_severity = .Error,
-		fixable          = .None,
+		fixable          = .Suggestion,
 		summary          = "require Promise-like statements to be awaited, returned, or handled",
 	},
 	.Ts_No_Misused_Promises = {
@@ -550,7 +550,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		domain           = .Type_Aware,
 		category         = .Type_Aware,
 		default_severity = .Error,
-		fixable          = .None,
+		fixable          = .Suggestion,
 		summary          = "disallow awaiting a value that is not a Thenable",
 	},
 	.Ts_No_Unnecessary_Condition = {
@@ -600,7 +600,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		domain           = .Type_Aware,
 		category         = .Type_Aware,
 		default_severity = .Warning,
-		fixable          = .Suggestion,
+		fixable          = .Safe,
 		summary          = "disallow type assertions that do not change the expression type",
 	},
 

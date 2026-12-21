@@ -1151,3 +1151,151 @@ test_lint_program_with_prebuilt_semantic :: proc(t: ^testing.T) {
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNDEF), 1)
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 1)
 }
+
+// =============================================================================
+// Red-Team Corpus Regression Tests
+// =============================================================================
+
+@(test)
+test_redteam_redos_linear_regex_fp_guards :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.Security_No_Redos)
+
+	// Real-world linear-time regexes from TypeScript, Svelte, and Knip that must NOT false-positive:
+	// 1. Semver prerelease with mandatory disjoint dot separator `\.` before inner quantified group.
+	// 2. Unicode `\p{ID_Continue}` separated by disjoint `\.`.
+	// 3. Disjoint multi-character keyword alternation `(?:declare|abstract|async)` inside quantifier.
+	// 4. Escaped string literal lexer with mandatory `\\` prefix before different-length alternation.
+	clean := `
+const semver = /^(?:0|[1-9]\d*|[a-z-][a-z0-9-]*)(?:\.(?:0|[1-9]\d*|[a-z-][a-z0-9-]*))*$/i;
+const compName = /^(?:\p{Lu}[$\u200c\u200d\p{ID_Continue}.]*|\p{ID_Start}[$\u200c\u200d\p{ID_Continue}]*(?:\.[$\u200c\u200d\p{ID_Continue}]+)+)$/u;
+const modifiers = /^(?:(?:declare|abstract|async)[ \t]+)*function\b/;
+const dblQuote = /"(?:\\(?:\r\n|[\s\S]|$)|[^"\\\r\n\f])*(?:"|[\r\n\f]|$)/;
+`
+	bag := _run_lint(t, clean, source.descriptor_js(), {rules = &cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_REDOS), 0)
+
+	// True positives must still fire.
+	bad := `
+const bad1 = /(a|aa)+/;
+const bad2 = /(?:x(a|a))+/;
+const bad3 = /(?:a(a|aa))+/;
+`
+	bag_bad := _run_lint(t, bad, source.descriptor_js(), {rules = &cfg})
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_SECURITY_NO_REDOS), 3)
+}
+
+@(test)
+test_redteam_shell_injection_local_and_aliased_spawn :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.Security_No_Shell_Injection)
+
+	// Non-child_process `exec` helper import, local `exec` function, and aliased `spawn` without shell: true.
+	clean := `
+import { exec } from "../helpers/exec.ts";
+import { spawn as runProc } from "node:child_process";
+exec(` + "`knip --config ${cfg}`" + `);
+exec(["--flag", arg]);
+runProc(cmd, [arg]);
+`
+	bag := _run_lint(t, clean, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_SHELL_INJECTION), 0)
+
+	// Aliased `exec` from child_process and aliased `spawn` WITH `{ shell: true }` must still fire.
+	bad := `
+import { exec as runShell, spawn as runSpawn } from "node:child_process";
+runShell(userCmd);
+runSpawn(userCmd, [], { shell: true });
+`
+	bag_bad := _run_lint(t, bad, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_SECURITY_NO_SHELL_INJECTION), 2)
+}
+
+@(test)
+test_redteam_duplicate_imports_namespace_and_named :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.No_Duplicate_Imports)
+
+	// `import * as ts` + `import { Foo }` cannot be merged in JS/TS syntax and must NOT be flagged.
+	clean := `
+import * as ts from "./_namespaces/ts.js";
+import { Node, Symbol } from "./_namespaces/ts.js";
+export { ts, Node, Symbol };
+`
+	bag := _run_lint(t, clean, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_DUPLICATE_IMPORTS), 0)
+
+	// Two named imports or two namespace imports from the same module still fire.
+	bad := `
+import { a } from "./m.js";
+import { b } from "./m.js";
+import * as n1 from "./n.js";
+import * as n2 from "./n.js";
+`
+	bag_bad := _run_lint(t, bad, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_NO_DUPLICATE_IMPORTS), 2)
+}
+
+@(test)
+test_redteam_no_debugger_single_stmt_fix_safety :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.No_Debugger)
+
+	// `if (debug) debugger; run();` MUST report no-debugger, but MUST NOT emit a deletion fix
+	// that would silently swallow `run()` into the `if` body or cause `if (debug) else ...` syntax error!
+	src := "if (debug) debugger;\nrun();\n"
+	bag := _run_lint(t, src, source.descriptor_js(), {rules = &cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_DEBUGGER), 1)
+	_, has_fix := diag.diag_fix_safety(&bag.items[0])
+	testing.expect(t, !has_fix)
+
+	// Inside a block statement list, deletion fix remains safe.
+	blk_src := "if (debug) { debugger; }\nrun();\n"
+	bag2 := _run_lint(t, blk_src, source.descriptor_js(), {rules = &cfg})
+	defer diag.bag_destroy(&bag2)
+	testing.expect_value(t, _count_code(&bag2, lint_core.DIAG_X_LINT_NO_DEBUGGER), 1)
+	safety2, has_fix2 := diag.diag_fix_safety(&bag2.items[0])
+	testing.expect(t, has_fix2 && safety2 == .Safe)
+}
+
+@(test)
+test_redteam_fallthrough_block_comment_and_const_binary :: proc(t: ^testing.T) {
+	// 1. Fallthrough comment inside block-wrapped switch case must be recognized.
+	ft_cfg := _only_rule_cfg(.No_Fallthrough)
+	ft_src := `
+switch (x) {
+	case 1: {
+		doA();
+		// falls through
+	}
+	case 2:
+		doB();
+		break;
+}
+`
+	bag := _run_lint(t, ft_src, source.descriptor_js(), {rules = &ft_cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_FALLTHROUGH), 0)
+
+	// 2. `while (1 === 0) { break; }` must NOT be treated as `while (true)` and `if (1 === 2)` must be always-falsy.
+	cc_cfg := _only_rule_cfg(.No_Constant_Condition)
+	cc_src := "if (1 === 2) {}\nwhile (1 === 0) { break; }\n"
+	bag2 := _run_lint(t, cc_src, source.descriptor_js(), {rules = &cc_cfg})
+	defer diag.bag_destroy(&bag2)
+	testing.expect_value(t, _count_code(&bag2, lint_core.DIAG_X_LINT_NO_CONSTANT_CONDITION), 2)
+	testing.expect_value(t, bag2.items[0].found, "always-falsy constant")
+	testing.expect_value(t, bag2.items[1].found, "always-falsy constant")
+}
+
+@(test)
+test_redteam_js_registry_fixable_metadata :: proc(t: ^testing.T) {
+	testing.expect_value(t, lint_core.ALL_RULES[.Use_Isnan].fixable, lint_core.Fix_Capability.Safe)
+	testing.expect_value(t, lint_core.ALL_RULES[.No_Self_Assign].fixable, lint_core.Fix_Capability.None)
+	testing.expect_value(t, lint_core.ALL_RULES[.Eqeqeq].fixable, lint_core.Fix_Capability.Safe)
+	testing.expect_value(t, lint_core.ALL_RULES[.No_Explicit_Any].fixable, lint_core.Fix_Capability.Suggestion)
+	testing.expect_value(t, lint_core.ALL_RULES[.No_Debugger].fixable, lint_core.Fix_Capability.Safe)
+	testing.expect_value(t, lint_core.ALL_RULES[.Security_No_Target_Blank].fixable, lint_core.Fix_Capability.Safe)
+}

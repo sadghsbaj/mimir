@@ -77,7 +77,7 @@ _check_unused_vars :: proc(l: ^_Linter) {
 // =============================================================================
 
 @(private = "package")
-_check_no_debugger :: proc(l: ^_Linter, stmt: ^ast.Debugger_Stmt) {
+_check_no_debugger :: proc(l: ^_Linter, stmt: ^ast.Debugger_Stmt, safe_to_remove: bool) {
 	if !(.No_Debugger in l.enabled) || stmt == nil {
 		return
 	}
@@ -87,7 +87,7 @@ _check_no_debugger :: proc(l: ^_Linter, stmt: ^ast.Debugger_Stmt) {
 		stmt.span,
 		found           = "debugger",
 		hint            = "remove debugger statement before committing",
-		has_fix         = true,
+		has_fix         = safe_to_remove,
 		fix_span        = stmt.span,
 		fix_replacement = "",
 		fix_safety      = .Safe,
@@ -451,9 +451,32 @@ _check_shadow_restricted_params :: proc(l: ^_Linter, params: ^ast.Formal_Paramet
 
 @(private = "file")
 _Seen_Import :: struct {
-	specifier:  string,
-	seen_value: bool,
-	seen_type:  bool,
+	specifier:        string,
+	seen_val_ns:      bool,
+	seen_val_named:   bool,
+	seen_val_default: bool,
+	seen_val_side:    bool,
+	seen_type_ns:     bool,
+	seen_type_named:  bool,
+	seen_type_default: bool,
+}
+
+@(private = "file", require_results)
+_classify_import_shape :: proc "contextless" (imp: ^ast.Import_Declaration) -> (has_def, has_ns, has_named, is_side: bool) {
+	if len(imp.specifiers) == 0 {
+		return false, false, false, true
+	}
+	for spec in imp.specifiers {
+		switch _ in spec {
+		case ^ast.Import_Default_Specifier:
+			has_def = true
+		case ^ast.Import_Namespace_Specifier:
+			has_ns = true
+		case ^ast.Import_Specifier:
+			has_named = true
+		}
+	}
+	return
 }
 
 @(private = "package")
@@ -476,6 +499,7 @@ _check_duplicate_imports_in_stmts :: proc(l: ^_Linter, stmts: []ast.Stmt) {
 			continue
 		}
 		is_type := imp.import_kind == .Type
+		has_def, has_ns, has_named, is_side := _classify_import_shape(imp)
 
 		seen_slice := overflow_seen[:] if use_overflow else inline_seen[:]
 		found_idx := -1
@@ -488,7 +512,35 @@ _check_duplicate_imports_in_stmts :: proc(l: ^_Linter, stmts: []ast.Stmt) {
 
 		if found_idx >= 0 {
 			entry := &overflow_seen[found_idx] if use_overflow else &inline_seen[found_idx]
-			is_dupe := (is_type && entry.seen_type) || (!is_type && entry.seen_value)
+			// FP GUARDS:
+			// 1. Allow one `import type` + one value `import` from the same module.
+			// 2. Allow `import * as ns from "m"` + `import { a } from "m"` (cannot be merged in JS/TS syntax!).
+			is_dupe := false
+			if is_type {
+				// Pure namespace vs pure named cannot be combined in TS syntax (`import type * as ns, { A }`).
+				if has_ns && entry.seen_type_named && !entry.seen_type_ns && !has_def && !entry.seen_type_default {
+					is_dupe = false
+				} else if has_named && entry.seen_type_ns && !entry.seen_type_named && !has_def && !entry.seen_type_default {
+					is_dupe = false
+				} else if entry.seen_type_ns || entry.seen_type_named || entry.seen_type_default {
+					is_dupe = true
+				}
+				entry.seen_type_ns = entry.seen_type_ns || has_ns
+				entry.seen_type_named = entry.seen_type_named || has_named
+				entry.seen_type_default = entry.seen_type_default || has_def
+			} else {
+				if has_ns && !has_def && entry.seen_val_named && !entry.seen_val_ns && !entry.seen_val_side {
+					is_dupe = false
+				} else if has_named && !has_def && entry.seen_val_ns && !entry.seen_val_named && !entry.seen_val_side {
+					is_dupe = false
+				} else if entry.seen_val_ns || entry.seen_val_named || entry.seen_val_default || entry.seen_val_side {
+					is_dupe = true
+				}
+				entry.seen_val_ns = entry.seen_val_ns || has_ns
+				entry.seen_val_named = entry.seen_val_named || has_named
+				entry.seen_val_default = entry.seen_val_default || has_def
+				entry.seen_val_side = entry.seen_val_side || is_side
+			}
 			if is_dupe {
 				_emit_diag(
 					l,
@@ -498,19 +550,17 @@ _check_duplicate_imports_in_stmts :: proc(l: ^_Linter, stmts: []ast.Stmt) {
 					found    = mod_spec,
 					hint     = "module is already imported in this file",
 				)
-			} else {
-				// FP GUARD: Allow one `import type` + one value `import` from the same module.
-				if is_type {
-					entry.seen_type = true
-				} else {
-					entry.seen_value = true
-				}
 			}
 		} else {
 			new_entry := _Seen_Import{
-				specifier  = mod_spec,
-				seen_value = !is_type,
-				seen_type  = is_type,
+				specifier         = mod_spec,
+				seen_val_ns       = !is_type && has_ns,
+				seen_val_named    = !is_type && has_named,
+				seen_val_default  = !is_type && has_def,
+				seen_val_side     = !is_type && is_side,
+				seen_type_ns      = is_type && has_ns,
+				seen_type_named   = is_type && has_named,
+				seen_type_default = is_type && has_def,
 			}
 			if !use_overflow {
 				if len(inline_seen) < cap(inline_seen) {

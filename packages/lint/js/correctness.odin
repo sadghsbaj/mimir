@@ -94,8 +94,14 @@ _check_unreachable_stmt_list :: proc(l: ^_Linter, stmts: []ast.Stmt) {
 @(private = "file", require_results)
 _is_hoisted_or_type_only_stmt :: proc "contextless" (stmt: ast.Stmt) -> bool {
 	#partial switch s in stmt {
-	case ^ast.Empty_Stmt:
+	case ^ast.Invalid_Stmt, ^ast.Empty_Stmt:
 		return true
+	case ^ast.Expr_Stmt:
+		if s == nil {
+			return true
+		}
+		_, is_inv := s.expression.(^ast.Invalid_Expr)
+		return is_inv
 	case ^ast.Function_Node:
 		return true
 	case ^ast.Variable_Declaration:
@@ -345,11 +351,10 @@ _eval_constant_truthiness :: proc "contextless" (expr: ast.Expr) -> (truthy: boo
 		if v == nil {
 			return false, false
 		}
-		_, l_const := _eval_constant_truthiness(v.left)
-		_, r_const := _eval_constant_truthiness(v.right)
-		if l_const && r_const {
-			return true, true
+		if res, ok := _eval_const_binary_truthiness(v); ok {
+			return res, true
 		}
+		return false, false
 	case ^ast.Logical_Expr:
 		if v == nil {
 			return false, false
@@ -379,6 +384,69 @@ _eval_constant_truthiness :: proc "contextless" (expr: ast.Expr) -> (truthy: boo
 	case ^ast.Sequence_Expr:
 		if v != nil && len(v.expressions) > 0 {
 			return _eval_constant_truthiness(v.expressions[len(v.expressions) - 1])
+		}
+	}
+	return false, false
+}
+
+@(private = "file", require_results)
+_eval_const_binary_truthiness :: proc "contextless" (v: ^ast.Binary_Expr) -> (truthy: bool, is_const: bool) {
+	// Evaluate numeric comparisons & arithmetic cleanly so `1 === 2` is falsy (not falsely truthy!).
+	if ln, l_ok := _eval_const_number(v.left); l_ok {
+		if rn, r_ok := _eval_const_number(v.right); r_ok {
+			#partial switch v.op {
+			case .Strict_Equality, .Equality:
+				return ln == rn, true
+			case .Strict_Inequality, .Inequality:
+				return ln != rn, true
+			case .Less_Than:
+				return ln < rn, true
+			case .Less_Equal_Than:
+				return ln <= rn, true
+			case .Greater_Than:
+				return ln > rn, true
+			case .Greater_Equal_Than:
+				return ln >= rn, true
+			case .Addition:
+				sum := ln + rn
+				return sum != 0 && !math.is_nan(sum), true
+			case .Subtraction:
+				diff := ln - rn
+				return diff != 0 && !math.is_nan(diff), true
+			case .Multiplication:
+				prod := ln * rn
+				return prod != 0 && !math.is_nan(prod), true
+			case .Division:
+				if rn == 0 {
+					return ln != 0, true
+				}
+				q := ln / rn
+				return q != 0 && !math.is_nan(q), true
+			}
+		}
+	}
+	// Evaluate static string comparisons and concatenation.
+	if ls, l_ok := _static_string_expr(v.left); l_ok {
+		if rs, r_ok := _static_string_expr(v.right); r_ok {
+			#partial switch v.op {
+			case .Strict_Equality, .Equality:
+				return ls == rs, true
+			case .Strict_Inequality, .Inequality:
+				return ls != rs, true
+			case .Addition:
+				return len(ls) + len(rs) > 0, true
+			}
+		}
+	}
+	// Evaluate boolean literal equality.
+	if lb, l_ok := ast.expr_without_parens(v.left).(^ast.Boolean_Literal); l_ok && lb != nil {
+		if rb, r_ok := ast.expr_without_parens(v.right).(^ast.Boolean_Literal); r_ok && rb != nil {
+			#partial switch v.op {
+			case .Strict_Equality, .Equality:
+				return lb.value == rb.value, true
+			case .Strict_Inequality, .Inequality:
+				return lb.value != rb.value, true
+			}
 		}
 	}
 	return false, false
@@ -1200,8 +1268,13 @@ _check_switch_correctness :: proc(l: ^_Linter, sw: ^ast.Switch_Stmt) {
 				continue
 			}
 			// Check for intentional fallthrough comment between last statement and next case.
+			// If the case body is a Block_Stmt (`case 1: { doA(); // falls through }`), scan
+			// starting from the last inner statement so comments inside the block are recognized.
 			last_stmt := cur.consequent[len(cur.consequent) - 1]
 			last_end := ast.stmt_span(last_stmt).end
+			if blk, is_blk := last_stmt.(^ast.Block_Stmt); is_blk && blk != nil && len(blk.body) > 0 {
+				last_end = ast.stmt_span(blk.body[len(blk.body) - 1]).end
+			}
 			if _has_fallthrough_comment(l, last_end, next.span.start) {
 				continue
 			}

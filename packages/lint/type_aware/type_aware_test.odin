@@ -875,3 +875,129 @@ function go(s: string) {
 	lint_single_ts_source(src, "/off.ts", Type_Aware_Options{rules = &off_rules}, &off_bag, &scratch, alloc)
 	testing.expect_value(t, len(off_bag.items), 0)
 }
+
+// =============================================================================
+// Red-Team Corpus Regression Tests
+// =============================================================================
+
+@(test)
+test_redteam_base_to_string_narrowed_unknown :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Base_To_String)
+
+	// Narrowed `unknown` (`{}` / TYPE_EMPTY_OBJECT) can hold primitives (string/number/boolean)
+	// and must NOT be flagged as `[object Object]`.
+	clean := `
+function normalizeSpecs(specs: unknown): string[] | undefined {
+	if (specs === undefined || specs === null) {
+		return undefined;
+	}
+	return [String(specs)];
+}
+`
+	bag := _lint_ts(clean, &rules, alloc)
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_BASE_TO_STRING), 0)
+}
+
+@(test)
+test_redteam_unnecessary_assertion_record_and_unresolved_and_indexed :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Type_Assertion)
+
+	// 1. Narrowed `{}` cast to `Record<string, unknown>` is required for element indexing.
+	// 2. `any[] as Unresolved[]` (where Unresolved resolves to error) must NOT be flagged.
+	// 3. `arr[0]!` without `noUncheckedIndexedAccess` must NOT be flagged.
+	clean := `
+import type { ExternalPlugin } from "./nonexistent";
+
+function safe(imports: unknown, plugins: unknown, arr: string[]) {
+	if (!imports || typeof imports !== "object") {
+		return undefined;
+	}
+	const target: unknown = (imports as Record<string, unknown>)["#lib"];
+	const list = Array.isArray(plugins) ? (plugins as ExternalPlugin[]) : [];
+	const first = arr[0]!;
+	return [target, list, first];
+}
+`
+	bag := _lint_ts(clean, &rules, alloc)
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 0)
+
+	// Token-pasting guard on `return<number>n;` -> `return n;` (never `returnn;`).
+	paste_src := "function f(n: number) { return<number>n; }\n"
+	pbag := _lint_ts(paste_src, &rules, alloc)
+	defer diag.bag_destroy(&pbag)
+	testing.expect_value(t, _count_code(&pbag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 1)
+	fixed, changed := _apply_fixes(paste_src, &pbag, .Safe_Only, alloc)
+	defer if changed {
+		delete(fixed, alloc)
+	}
+	testing.expect(t, changed)
+	testing.expect_value(t, fixed, "function f(n: number) { return n; }\n")
+}
+
+@(test)
+test_redteam_unnecessary_condition_closures_chained_index_and_dedup :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Condition)
+
+	// 1. Closure-mutated `let` boolean, numeric bitmask, and nullable object must NOT false-positive.
+	// 2. Chained indexed accesses `m[1] ?? m[2] ?? m[3] ?? ""` must NOT false-positive without noUncheckedIndexedAccess.
+	clean := `
+function run(items: number[], m: string[]) {
+	let hasProblem = false;
+	let mask = 0;
+	let found: { id: number } | undefined = undefined;
+	items.forEach((n) => {
+		if (n > 0) {
+			hasProblem = true;
+			mask |= 1;
+			found = { id: n };
+		}
+	});
+	if (hasProblem) {
+		void mask;
+	}
+	if (mask) {
+		void found?.id;
+	}
+	if (found) {
+		void (found ?? { id: 0 });
+	}
+	const lang = (m[1] ?? m[2] ?? m[3] ?? "").toLowerCase();
+	return lang;
+}
+`
+	bag := _lint_ts(clean, &rules, alloc)
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 0)
+
+	// 3. `if (alwaysFalse && cond)` must emit ONLY 1 diagnostic (not 2 cascading duplicates!).
+	//    Unmutated `let neverChanged = false; if (neverChanged)` must STILL be flagged!
+	dedup_src := `
+function dedup(cond: boolean) {
+	let neverChanged = false;
+	if (neverChanged && cond) {
+		return 1;
+	}
+	return 0;
+}
+`
+	dbag := _lint_ts(dedup_src, &rules, alloc)
+	defer diag.bag_destroy(&dbag)
+	testing.expect_value(t, _count_code(&dbag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
+}
+
+@(test)
+test_redteam_type_aware_registry_fixable_metadata :: proc(t: ^testing.T) {
+	testing.expect_value(t, lint_core.ALL_RULES[.Ts_No_Floating_Promises].fixable, lint_core.Fix_Capability.Suggestion)
+	testing.expect_value(t, lint_core.ALL_RULES[.Ts_Await_Thenable].fixable, lint_core.Fix_Capability.Suggestion)
+	testing.expect_value(t, lint_core.ALL_RULES[.Ts_Return_Await].fixable, lint_core.Fix_Capability.Safe)
+	testing.expect_value(t, lint_core.ALL_RULES[.Ts_No_Unnecessary_Type_Assertion].fixable, lint_core.Fix_Capability.Safe)
+	testing.expect_value(t, lint_core.ALL_RULES[.Ts_No_Misused_Promises].fixable, lint_core.Fix_Capability.None)
+	testing.expect_value(t, lint_core.ALL_RULES[.Ts_No_Unnecessary_Condition].fixable, lint_core.Fix_Capability.None)
+	testing.expect_value(t, lint_core.ALL_RULES[.Ts_Switch_Exhaustiveness].fixable, lint_core.Fix_Capability.None)
+	testing.expect_value(t, lint_core.ALL_RULES[.Ts_No_Base_To_String].fixable, lint_core.Fix_Capability.None)
+}

@@ -112,6 +112,70 @@ is_any_or_unknown_or_error :: proc "contextless" (ta: ^ct.Type_Store, tid: ct.Ty
 	return (h.flags & ct.Type_Flags{.Any, .Unknown, .Error_Flag}) != {}
 }
 
+// Return true iff `tid` is `any`, `error`, `TYPE_NONE`, `TYPE_AUTO`, `TYPE_WILDCARD`, or
+// recursively contains `any` or `error` inside unions, intersections, tuples, or generic type args.
+// Used by `ts/no-unnecessary-type-assertion` so `any[] as UnresolvedType[]` (`any[]` vs `error[]`)
+// is never misclassified as redundant.
+@(require_results)
+contains_any_or_error :: proc "contextless" (ta: ^ct.Type_Store, tid: ct.Type_Id, depth: int = 0) -> bool {
+	if ta == nil || depth >= MAX_TYPE_WALK_DEPTH {
+		return true
+	}
+	if tid == ct.TYPE_NONE || tid == ct.TYPE_ERROR || tid == ct.TYPE_ANY || tid == ct.TYPE_AUTO || tid == ct.TYPE_WILDCARD {
+		return true
+	}
+	h := ct.store_header(ta, tid)
+	if h == nil {
+		return true
+	}
+	if (h.flags & ct.Type_Flags{.Any, .Error_Flag}) != {} {
+		return true
+	}
+	#partial switch h.kind {
+	case .Union:
+		u := ct.store_union(ta, tid)
+		if u == nil {
+			return false
+		}
+		for m in u.types {
+			if contains_any_or_error(ta, m, depth + 1) {
+				return true
+			}
+		}
+	case .Intersection:
+		inter := ct.store_intersection(ta, tid)
+		if inter == nil {
+			return false
+		}
+		for m in inter.types {
+			if contains_any_or_error(ta, m, depth + 1) {
+				return true
+			}
+		}
+	case .Tuple:
+		tup := ct.store_tuple(ta, tid)
+		if tup == nil {
+			return false
+		}
+		for m in tup.elem_types {
+			if contains_any_or_error(ta, m, depth + 1) {
+				return true
+			}
+		}
+	case .Object:
+		obj := ct.store_object(ta, tid)
+		if obj == nil {
+			return false
+		}
+		for arg in obj.type_args {
+			if contains_any_or_error(ta, arg, depth + 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Return true iff `tid` (or any union/intersection constituent) is `any`, `unknown`, `error`,
 // or an unresolved/instantiable generic type (`Type_Parameter`, `Indexed_Access`, `Conditional`,
 // `Index`, `Mapped`, `Substitution`).
@@ -852,8 +916,11 @@ has_custom_to_string :: proc(
 		return false
 
 	case .Object:
+		// FP GUARD: `TYPE_EMPTY_OBJECT` (`{}` from narrowing `unknown != null` or `{}` annotation)
+		// represents ANY non-nullish value in TypeScript (including string/number/boolean), NOT
+		// strictly a plain object. Actual object literals `{}` have `.Object_Literal` and a distinct Type_Id.
 		if cur == ct.TYPE_EMPTY_OBJECT {
-			return false
+			return true
 		}
 		if c.global_object_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_object_sym {
 			return false

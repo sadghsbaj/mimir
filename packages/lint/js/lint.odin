@@ -124,9 +124,11 @@ lint_program :: proc(
 		is_dts         = is_dts,
 		is_jsx         = is_jsx,
 		direct_push    = bag.owns_cloned_strings,
-		declared_globs = make([dynamic]string, 0, 0, work_alloc),
-		child_proc_ids = make([dynamic]string, 0, 0, work_alloc),
-		cp_ns_ids      = make([dynamic]string, 0, 0, work_alloc),
+		declared_globs   = make([dynamic]string, 0, 0, work_alloc),
+		cp_exec_ids      = make([dynamic]string, 0, 0, work_alloc),
+		cp_spawn_ids     = make([dynamic]string, 0, 0, work_alloc),
+		cp_ns_ids        = make([dynamic]string, 0, 0, work_alloc),
+		non_cp_local_ids = make([dynamic]string, 0, 0, work_alloc),
 	}
 
 	if active_sem != nil && (.No_Unused_Vars in enabled_mask) {
@@ -406,6 +408,7 @@ _Linter :: struct {
 	type_ctx_depth: int,
 	fn_depth:       int,
 	in_expr_stmt:   bool,
+	in_stmt_list:   bool,
 
 	// Inline stacks (zero heap alloc for typical nesting depths).
 	ctrl_stack:     [dynamic; 128]_Control_Frame,
@@ -417,9 +420,11 @@ _Linter :: struct {
 	// Names declared inside top-level `declare global { ... }` blocks (for `no-undef`).
 	declared_globs: [dynamic]string,
 
-	// Local identifiers imported from `child_process` / `node:child_process`.
-	child_proc_ids: [dynamic]string, // direct exec/execSync/spawn/spawnSync imports
-	cp_ns_ids:      [dynamic]string, // namespace/default child_process imports
+	// Local identifiers imported from `child_process` / `node:child_process` (and shadowed non-cp locals).
+	cp_exec_ids:      [dynamic]string, // direct exec/execSync imports from child_process
+	cp_spawn_ids:     [dynamic]string, // direct spawn/spawnSync imports from child_process
+	cp_ns_ids:        [dynamic]string, // namespace/default child_process imports
+	non_cp_local_ids: [dynamic]string, // top-level non-child_process exec/execSync/spawn/spawnSync bindings
 }
 
 // =============================================================================
@@ -775,31 +780,69 @@ _prescan_program :: proc(l: ^_Linter, prog: ^ast.Program) {
 			}
 		case ^ast.Import_Declaration:
 			if need_cp && s != nil && s.source != nil {
-				if mod, ok := _string_lit_value(s.source); ok && _is_child_process_module(mod) {
-					for spec in s.specifiers {
-						switch sp_item in spec {
-						case ^ast.Import_Default_Specifier:
-							if sp_item != nil && sp_item.local != nil {
-								_, _ = append(&l.cp_ns_ids, sp_item.local.name)
+				if mod, ok := _string_lit_value(s.source); ok {
+					if _is_child_process_module(mod) {
+						for spec in s.specifiers {
+							switch sp_item in spec {
+							case ^ast.Import_Default_Specifier:
+								if sp_item != nil && sp_item.local != nil {
+									_, _ = append(&l.cp_ns_ids, sp_item.local.name)
+								}
+							case ^ast.Import_Namespace_Specifier:
+								if sp_item != nil && sp_item.local != nil {
+									_, _ = append(&l.cp_ns_ids, sp_item.local.name)
+								}
+							case ^ast.Import_Specifier:
+								if sp_item != nil && sp_item.local != nil {
+									imp_name := _module_export_name_str(sp_item.imported)
+									if imp_name == "exec" || imp_name == "execSync" {
+										_, _ = append(&l.cp_exec_ids, sp_item.local.name)
+									} else if imp_name == "spawn" || imp_name == "spawnSync" {
+										_, _ = append(&l.cp_spawn_ids, sp_item.local.name)
+									}
+								}
 							}
-						case ^ast.Import_Namespace_Specifier:
-							if sp_item != nil && sp_item.local != nil {
-								_, _ = append(&l.cp_ns_ids, sp_item.local.name)
-							}
-						case ^ast.Import_Specifier:
-							if sp_item != nil && sp_item.local != nil {
-								imp_name := _module_export_name_str(sp_item.imported)
-								if imp_name == "exec" || imp_name == "execSync" || imp_name == "spawn" || imp_name == "spawnSync" {
-									_, _ = append(&l.child_proc_ids, sp_item.local.name)
+						}
+					} else {
+						for spec in s.specifiers {
+							switch sp_item in spec {
+							case ^ast.Import_Default_Specifier:
+								if sp_item != nil && sp_item.local != nil && _is_shell_fn_name(sp_item.local.name) {
+									_, _ = append(&l.non_cp_local_ids, sp_item.local.name)
+								}
+							case ^ast.Import_Namespace_Specifier:
+								if sp_item != nil && sp_item.local != nil && _is_shell_fn_name(sp_item.local.name) {
+									_, _ = append(&l.non_cp_local_ids, sp_item.local.name)
+								}
+							case ^ast.Import_Specifier:
+								if sp_item != nil && sp_item.local != nil && _is_shell_fn_name(sp_item.local.name) {
+									_, _ = append(&l.non_cp_local_ids, sp_item.local.name)
 								}
 							}
 						}
 					}
 				}
 			}
+		case ^ast.Function_Node:
+			if need_cp && s != nil && s.name != nil && _is_shell_fn_name(s.name.name) {
+				_, _ = append(&l.non_cp_local_ids, s.name.name)
+			}
 		case ^ast.Variable_Declaration:
 			if need_cp && s != nil {
 				_prescan_require_child_process(l, s)
+			}
+		case ^ast.Export_Declaration:
+			if need_cp && s != nil {
+				#partial switch d in s.declaration {
+				case ^ast.Function_Node:
+					if d != nil && d.name != nil && _is_shell_fn_name(d.name.name) {
+						_, _ = append(&l.non_cp_local_ids, d.name.name)
+					}
+				case ^ast.Variable_Declaration:
+					if d != nil {
+						_prescan_require_child_process(l, d)
+					}
+				}
 			}
 		}
 	}
@@ -882,10 +925,11 @@ _collect_pattern_names :: proc(l: ^_Linter, pat: ast.Binding_Pattern) {
 @(private = "file")
 _prescan_require_child_process :: proc(l: ^_Linter, decl: ^ast.Variable_Declaration) {
 	for &vd in decl.declarations {
-		if vd.init == nil {
-			continue
-		}
-		if !_is_require_child_process(vd.init) {
+		if vd.init == nil || !_is_require_child_process(vd.init) {
+			// Record locally declared `const exec = ...` / `let spawn = ...` that do NOT come from child_process.
+			if id, is_id := vd.binding.(^ast.Binding_Ident); is_id && id != nil && _is_shell_fn_name(id.name) {
+				_, _ = append(&l.non_cp_local_ids, id.name)
+			}
 			continue
 		}
 		#partial switch b in vd.binding {
@@ -903,14 +947,21 @@ _prescan_require_child_process :: proc(l: ^_Linter, decl: ^ast.Variable_Declarat
 								key_name = kn.name
 							}
 						}
-						if key_name == "exec" || key_name == "execSync" || key_name == "spawn" || key_name == "spawnSync" {
-							_, _ = append(&l.child_proc_ids, id.name)
+						if key_name == "exec" || key_name == "execSync" {
+							_, _ = append(&l.cp_exec_ids, id.name)
+						} else if key_name == "spawn" || key_name == "spawnSync" {
+							_, _ = append(&l.cp_spawn_ids, id.name)
 						}
 					}
 				}
 			}
 		}
 	}
+}
+
+@(private = "file", require_results)
+_is_shell_fn_name :: #force_inline proc "contextless" (name: string) -> bool {
+	return name == "exec" || name == "execSync" || name == "spawn" || name == "spawnSync"
 }
 
 @(private = "package", require_results)
