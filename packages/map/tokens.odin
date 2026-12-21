@@ -170,6 +170,10 @@ build_search_tokens :: proc(
 		_append_split_tokens(&b, rel_path, false)
 	}
 
+	if strings.builder_len(b) == 0 {
+		strings.builder_destroy(&b)
+		return ""
+	}
 	return strings.to_string(b)
 }
 

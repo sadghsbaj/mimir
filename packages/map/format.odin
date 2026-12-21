@@ -5,16 +5,32 @@ import "core:fmt"
 import "core:io"
 import "core:math"
 import "core:strings"
+import "core:unicode/utf8"
 
-// Writes a strict RFC 8259 JSON-escaped quoted string directly to `w`.
-// Escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, and all control bytes `< 0x20` as `\u00XX`.
+// Writes RFC 8259 JSON-escaped string content (without surrounding quotes) directly to `w`.
+// Escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, all control bytes `< 0x20` as `\u00XX`,
+// and replaces any invalid UTF-8 byte sequence with `\uFFFD` so output is always valid UTF-8 JSON.
 @(private = "package")
-_write_json_string :: proc(w: io.Writer, s: string) -> io.Error {
+_write_json_string_content :: proc(w: io.Writer, s: string) -> io.Error {
 	hex := "0123456789abcdef"
-	io.write_byte(w, '"') or_return
 	seg_start := 0
-	for i := 0; i < len(s); i += 1 {
+	i := 0
+	for i < len(s) {
 		b := s[i]
+		if b >= 0x80 {
+			r, size := utf8.decode_rune_in_string(s[i:])
+			if r == utf8.RUNE_ERROR && size == 1 {
+				if i > seg_start {
+					_, _ = io.write_string(w, s[seg_start:i])
+				}
+				_, _ = io.write_string(w, `\uFFFD`)
+				i += 1
+				seg_start = i
+				continue
+			}
+			i += size
+			continue
+		}
 		esc := ""
 		switch b {
 		case '"':
@@ -38,21 +54,61 @@ _write_json_string :: proc(w: io.Writer, s: string) -> io.Error {
 				}
 				buf := [6]u8{'\\', 'u', '0', '0', hex[(b >> 4) & 0xf], hex[b & 0xf]}
 				_, _ = io.write(w, buf[:])
-				seg_start = i + 1
+				i += 1
+				seg_start = i
 				continue
 			}
+			i += 1
 			continue
 		}
 		if i > seg_start {
 			_, _ = io.write_string(w, s[seg_start:i])
 		}
 		_, _ = io.write_string(w, esc)
-		seg_start = i + 1
+		i += 1
+		seg_start = i
 	}
 	if seg_start < len(s) {
-		_, _ = io.write_string(w, s[seg_start:])
+		_, err := io.write_string(w, s[seg_start:])
+		return err
 	}
+	return .None
+}
+
+// Writes a strict RFC 8259 JSON-escaped quoted string directly to `w`.
+@(private = "package")
+_write_json_string :: proc(w: io.Writer, s: string) -> io.Error {
+	io.write_byte(w, '"') or_return
+	_write_json_string_content(w, s) or_return
 	return io.write_byte(w, '"')
+}
+
+// Writes raw SQLite BLOB bytes as a valid ASCII JSON string `"X'<hex>'"`.
+@(private = "package")
+_write_json_blob_hex :: proc(w: io.Writer, data: []u8) -> io.Error {
+	hex := "0123456789abcdef"
+	_, err := io.write_string(w, `"X'`)
+	if err != .None {
+		return err
+	}
+	for b in data {
+		pair := [2]u8{hex[(b >> 4) & 0xf], hex[b & 0xf]}
+		_, _ = io.write(w, pair[:])
+	}
+	_, err = io.write_string(w, `'"`)
+	return err
+}
+
+// Writes raw SQLite BLOB bytes as `X'<hex>'` for TSV/compact output.
+@(private = "package")
+_write_tsv_blob_hex :: proc(w: io.Writer, data: []u8) {
+	hex := "0123456789abcdef"
+	_, _ = io.write_string(w, "X'")
+	for b in data {
+		pair := [2]u8{hex[(b >> 4) & 0xf], hex[b & 0xf]}
+		_, _ = io.write(w, pair[:])
+	}
+	_ = io.write_byte(w, '\'')
 }
 
 @(private = "package")

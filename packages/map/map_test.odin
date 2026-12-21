@@ -13,6 +13,7 @@ import "mimir:source"
 import sp "mimir:span"
 import sqlite "mimir_sqlite:."
 import json "../json"
+import workspace "../workspace"
 
 // =============================================================================
 // Test Fixture Helpers
@@ -958,6 +959,960 @@ test_schema_smoke :: proc(t: ^testing.T) {
 		log.errorf("init_schema failed: rc=%v msg=%s", src, sqlite.errmsg(&db))
 	}
 	testing.expect_value(t, src, sqlite.Result_Code.OK)
+}
+
+// =============================================================================
+// Test 9: B4 Indirect Barrel Re-exports & B5 Default + Multi-Export Resolution
+// =============================================================================
+
+@(test)
+test_b4_b5_indirect_barrels_default_and_multi_export :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-b4b5-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	// B4: Indirect barrel `import { targetFn as localFn } from "./a"; export { localFn as bar };`
+	_write_project_file(t, root, "src/a.ts", `
+export function targetFn(x: number): number {
+	return x + 1;
+}
+`)
+	_write_project_file(t, root, "src/indirect_barrel.ts", `
+import { targetFn as localFn } from "./a";
+export { localFn as bar };
+`)
+	_write_project_file(t, root, "src/use_indirect.ts", `
+import { bar } from "./indirect_barrel";
+export function callViaIndirect(): number {
+	return bar(10);
+}
+`)
+
+	// B5-1: `function defaultOnly() {} export default defaultOnly;`
+	_write_project_file(t, root, "src/default_local.ts", `
+function defaultOnly(): number {
+	return 7;
+}
+export default defaultOnly;
+`)
+	_write_project_file(t, root, "src/call_default_local.ts", `
+import myDefaultOnly from "./default_local";
+export function invokeDefaultLocal(): number {
+	return myDefaultOnly();
+}
+`)
+
+	// B5-2: `import { X } from "./x"; export default X;` barrel chain
+	_write_project_file(t, root, "src/x.ts", `
+export function origX(): number {
+	return 9;
+}
+`)
+	_write_project_file(t, root, "src/x_default_barrel.ts", `
+import { origX } from "./x";
+export default origX;
+`)
+	_write_project_file(t, root, "src/call_x_default.ts", `
+import importedX from "./x_default_barrel";
+export function invokeReexportedDefault(): number {
+	return importedX();
+}
+`)
+
+	// B5-3: Multi-export local symbol: named + aliased + default!
+	_write_project_file(t, root, "src/multi.ts", `
+export function multiFn(): number {
+	return 42;
+}
+export { multiFn as multiAlias, multiFn as default };
+`)
+	_write_project_file(t, root, "src/call_multi_named.ts", `
+import { multiFn } from "./multi";
+export function callerNamed(): number { return multiFn(); }
+`)
+	_write_project_file(t, root, "src/call_multi_alias.ts", `
+import { multiAlias } from "./multi";
+export function callerAlias(): number { return multiAlias(); }
+`)
+	_write_project_file(t, root, "src/call_multi_default.ts", `
+import defMulti from "./multi";
+export function callerDefault(): number { return defMulti(); }
+`)
+
+	opts := Map_Options{project_root = root}
+	_, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+
+	// B4: `refs`, `callers`, and `impact` on `targetFn` reach `use_indirect.ts#callViaIndirect`!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_refs(strings.to_writer(&b), opts, Refs_Options{target = "targetFn", format = .Compact}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b), "src/use_indirect.ts"), "indirect barrel ref must resolve to targetFn")
+	}
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_callers(strings.to_writer(&b), opts, Callers_Options{target = "targetFn", direction = .In, depth = 2, format = .Compact}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b), "callViaIndirect"), "indirect barrel caller must resolve to targetFn")
+	}
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_impact(strings.to_writer(&b), opts, Impact_Options{target = "targetFn", depth = 4, format = .Compact}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b), "src/use_indirect.ts"), "impact must transitively reach use_indirect.ts")
+	}
+
+	// B5-1: `refs defaultOnly` & `callers defaultOnly` resolve UNAMBIGUOUSLY (not Ambiguous_Target!)
+	// and include `call_default_local.ts#invokeDefaultLocal`!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_refs(strings.to_writer(&b), opts, Refs_Options{target = "defaultOnly", format = .Compact}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b), "src/call_default_local.ts"), "default-export local ident must capture cross-file default ref")
+	}
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_callers(strings.to_writer(&b), opts, Callers_Options{target = "defaultOnly", direction = .In, depth = 2, format = .Compact}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b), "invokeDefaultLocal"), "default-export local ident must capture cross-file default caller")
+	}
+
+	// B5-2: `import { origX } from "./x"; export default origX;` resolves callers to `origX` cleanly!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_callers(strings.to_writer(&b), opts, Callers_Options{target = "origX", direction = .In, depth = 2, format = .Compact}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b), "invokeReexportedDefault"), "default barrel re-export must reach origX")
+	}
+
+	// B5-3: `refs multiFn` & `callers multiFn` resolve unambiguously and capture ALL 3 callers (named, aliased, default)!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_refs(strings.to_writer(&b), opts, Refs_Options{target = "multiFn", format = .Compact}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "src/call_multi_named.ts"), "multiFn refs must include named importer")
+		testing.expect(t, strings.contains(out, "src/call_multi_alias.ts"), "multiFn refs must include aliased importer")
+		testing.expect(t, strings.contains(out, "src/call_multi_default.ts"), "multiFn refs must include default importer")
+	}
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_callers(strings.to_writer(&b), opts, Callers_Options{target = "multiFn", direction = .In, depth = 2, format = .Compact}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "callerNamed"), "multiFn callers must include callerNamed")
+		testing.expect(t, strings.contains(out, "callerAlias"), "multiFn callers must include callerAlias")
+		testing.expect(t, strings.contains(out, "callerDefault"), "multiFn callers must include callerDefault")
+	}
+}
+
+// =============================================================================
+// Test 10: M8 Anonymous `export default` Enclosing Attribution
+// =============================================================================
+
+@(test)
+test_m8_anonymous_export_default_enclosing :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-m8-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/helper.ts", `
+export function helperA(): number { return 1; }
+export function helperB(): number { return 2; }
+export function helperC(): number { return 3; }
+`)
+	_write_project_file(t, root, "src/def_arrow.ts", `
+import { helperA } from "./helper";
+export default () => helperA();
+`)
+	_write_project_file(t, root, "src/def_fn.ts", `
+import { helperB } from "./helper";
+export default function() { return helperB(); }
+`)
+	_write_project_file(t, root, "src/def_class.ts", `
+import { helperC } from "./helper";
+export default class {
+	m() { return helperC(); }
+}
+`)
+
+	opts := Map_Options{project_root = root}
+	_, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+
+	// None of these calls should be attributed to `<module>`!
+	for tc in ([?]struct{ target, expected: string }{
+		{"helperA", "default"},
+		{"helperB", "default"},
+		{"helperC", "default.m"},
+	}) {
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_refs(strings.to_writer(&b), opts, Refs_Options{target = tc.target, format = .Compact}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, !strings.contains(out, "in <module>"), "anonymous default export call must NOT be attributed to <module>")
+		testing.expect(t, strings.contains(out, tc.expected), "anonymous default export call must be attributed to default export symbol")
+	}
+}
+
+// =============================================================================
+// Test 11: B2 Incremental `import.meta.glob` Add/Delete & B3 Stem-Shadowing
+// =============================================================================
+
+@(test)
+test_b2_glob_import_and_b3_stem_shadowing_incremental :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-b2b3-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	// B2 setup: glob with positive + negative pattern!
+	_write_project_file(t, root, "src/loader.ts", `
+export const plugins = import.meta.glob(["./plugins/*.ts", "!./plugins/skip.ts"]);
+`)
+	_write_project_file(t, root, "src/plugins/one.ts", `export const p = 1;`)
+	_write_project_file(t, root, "src/plugins/skip.ts", `export const p = 0;`)
+
+	// B3 setup: `src/app.ts` imports `./utils/foo` -> initially resolves to `src/utils/foo/index.ts`.
+	_write_project_file(t, root, "src/utils/foo/index.ts", `export function fromIndex(): number { return 1; }`)
+	_write_project_file(t, root, "src/app.ts", `
+import { fromIndex } from "./utils/foo";
+export function run(): number { return fromIndex(); }
+`)
+
+	opts := Map_Options{project_root = root}
+	res1, err1 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err1, Map_Error.None)
+	testing.expect_value(t, res1.caveats.unresolved_edges, i64(0))
+
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		// Initially only `one.ts` matches glob (`skip.ts` excluded).
+		glob_cnt, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM edges WHERE kind = 'glob_import' AND dst_file_id IS NOT NULL;")
+		testing.expect_value(t, glob_cnt, i64(1))
+
+		// Initially `./utils/foo` points to `src/utils/foo/index.ts`.
+		idx_edge, _ := _query_single_i64(
+			t, &db,
+			"SELECT COUNT(*) FROM edges e JOIN files d ON d.id = e.dst_file_id WHERE e.specifier = './utils/foo' AND d.rel_path = 'src/utils/foo/index.ts';",
+		)
+		testing.expect_value(t, idx_edge, i64(1))
+	}
+
+	// Incremental ADD: add `src/plugins/two.ts` AND add shadowing file `src/utils/foo.ts`!
+	_write_project_file(t, root, "src/plugins/two.ts", `export const p = 2;`, 5)
+	_write_project_file(t, root, "src/utils/foo.ts", `export function fromFile(): number { return 2; }`, 5)
+
+	res2, err2 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err2, Map_Error.None)
+	testing.expect(t, !res2.rebuilt)
+	testing.expect_value(t, res2.caveats.unresolved_edges, i64(0))
+
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		// B2: `glob_import` now matches BOTH `one.ts` and `two.ts` (still excluding `skip.ts`)!
+		glob_cnt, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM edges WHERE kind = 'glob_import' AND target_kind = 'workspace_file' AND dst_file_id IS NOT NULL;")
+		testing.expect_value(t, glob_cnt, i64(2))
+
+		// B3: `./utils/foo` from `src/app.ts` re-resolved to `src/utils/foo.ts` (stem shadowed `src/utils/foo/index.ts`)!
+		shadow_edge, _ := _query_single_i64(
+			t, &db,
+			"SELECT COUNT(*) FROM edges e JOIN files d ON d.id = e.dst_file_id WHERE e.specifier = './utils/foo' AND d.rel_path = 'src/utils/foo.ts';",
+		)
+		testing.expect_value(t, shadow_edge, i64(1))
+	}
+
+	// Incremental DELETE: delete `src/plugins/two.ts` -> edge removed cleanly WITHOUT becoming `unresolved`!
+	_remove_project_file(t, root, "src/plugins/two.ts")
+	res3, err3 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err3, Map_Error.None)
+	testing.expect_value(t, res3.caveats.unresolved_edges, i64(0))
+
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		glob_cnt, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM edges WHERE kind = 'glob_import' AND dst_file_id IS NOT NULL;")
+		testing.expect_value(t, glob_cnt, i64(1))
+		unres_glob, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM edges WHERE kind = 'glob_import' AND target_kind = 'unresolved';")
+		testing.expect_value(t, unres_glob, i64(0))
+	}
+}
+
+// =============================================================================
+// Test 12: M9 Catch-All `tsconfig.paths`, M10 LIKE Escaping, M11 `file:line:col`, M13 Manifests
+// =============================================================================
+
+@(test)
+test_m9_m10_m11_m13_paths_like_col_and_manifests :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-m9m13-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	// M9: Catch-all `"*": ["types/*"]` in tsconfig.json
+	_write_project_file(t, root, "tsconfig.base.json", `{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "*": ["types/*"]
+    }
+  }
+}`)
+	_write_project_file(t, root, "tsconfig.json", `{"extends": "./tsconfig.base.json"}`)
+	_write_project_file(t, root, "package.json", `{"name": "root-ws", "workspaces": ["packages/*"]}`)
+	_write_project_file(t, root, "packages/sub/package.json", `{"name": "@ws/sub"}`)
+	_write_project_file(t, root, "packages/sub/tsconfig.json", `{"extends": "../../tsconfig.base.json"}`)
+	_write_project_file(t, root, "types/localmod.d.ts", `export declare function localTyped(): void;`)
+	_write_project_file(t, root, "src/my_pkg/a.ts", `
+import { localTyped } from "localmod";
+import React from "react";
+export const firstDecl = 1; export const secondDecl = 2;
+export function _under_helper() { void localTyped; void React; return firstDecl + secondDecl; }
+`)
+	_write_project_file(t, root, "src/myXpkg/b.ts", `
+export function shouldNotMatchMyPkg() { return 0; }
+export function XunderXhelper() { return 1; }
+`)
+
+	opts := Map_Options{project_root = root}
+	res, err := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err, Map_Error.None)
+	testing.expect_value(t, res.caveats.unresolved_edges, i64(0))
+
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+
+		// M9: `localmod` resolves internally to `types/localmod.d.ts`, while `react` is `.External_Pkg`!
+		loc_cnt, _ := _query_single_i64(
+			t, &db,
+			"SELECT COUNT(*) FROM edges e JOIN files d ON d.id = e.dst_file_id WHERE e.specifier = 'localmod' AND d.rel_path = 'types/localmod.d.ts' AND e.target_kind = 'workspace_file';",
+		)
+		react_cnt, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM edges WHERE specifier = 'react' AND target_kind = 'external_pkg';")
+		testing.expect_value(t, loc_cnt, i64(1))
+		testing.expect_value(t, react_cnt, i64(1))
+
+		// M13: No duplicate manifests with absolute paths!
+		abs_man, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM manifests WHERE rel_path LIKE '/%';")
+		testing.expect_value(t, abs_man, i64(0))
+		sub_pj, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM manifests WHERE rel_path = 'packages/sub/package.json';")
+		testing.expect_value(t, sub_pj, i64(1))
+	}
+
+	// M10: `outline src/my_pkg` MUST NOT match `src/myXpkg/b.ts` (`_` escaped literally)!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		oerr := run_outline(strings.to_writer(&b), opts, Outline_Options{target = "src/my_pkg", format = .Compact}, context.allocator)
+		testing.expect_value(t, oerr, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "src/my_pkg/a.ts"))
+		testing.expect(t, !strings.contains(out, "src/myXpkg/b.ts"), "LIKE must escape '_' so src/my_pkg does not match src/myXpkg")
+	}
+
+	// M10: `find _under` prefix MUST NOT match `XunderXhelper`!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		ferr := run_find(strings.to_writer(&b), opts, Find_Options{query = "_under", format = .Compact}, context.allocator)
+		testing.expect_value(t, ferr, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "_under_helper"))
+		testing.expect(t, !strings.contains(out, "XunderXhelper"), "LIKE prefix must escape '_'")
+	}
+
+	// M11: Single-line multi-declaration `file:line:col` picks the exact declaration at that column!
+	// Line 4: `export const firstDecl = 1; export const secondDecl = 2;`
+	// `firstDecl` is around col 14..26; `secondDecl` is around col 42..55.
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		rerr := run_refs(strings.to_writer(&b), opts, Refs_Options{target = "src/my_pkg/a.ts:4:45", format = .Compact}, context.allocator)
+		testing.expect_value(t, rerr, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "secondDecl"), "file:line:col must resolve secondDecl at col 45, not firstDecl")
+		testing.expect(t, !strings.contains(out, "target: src/my_pkg/a.ts:4 [const] firstDecl"))
+	}
+}
+
+// =============================================================================
+// Test 13: B6 JSON Escaping (BLOB, Invalid UTF-8, Ambiguous Candidates) & M7 Token Leak
+// =============================================================================
+
+@(test)
+test_b6_json_blob_utf8_ambiguous_and_m7_zero_tokens :: proc(t: ^testing.T) {
+	// M7: 0-token `build_search_tokens` must NOT leak under `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`!
+	toks := build_search_tokens("!!!", "---", "...", "///", context.allocator)
+	testing.expect_value(t, toks, "")
+
+	// B6: `_write_json_string` replaces invalid UTF-8 with `\uFFFD` and parses strictly as RFC 8259 JSON!
+	{
+		raw_bad := [?]u8{'o', 'k', 0xff, 0xfe, '"', '\\', '\n', 'z'}
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		_ = _write_json_string(strings.to_writer(&b), string(raw_bad[:]))
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, `\uFFFD`))
+		_assert_valid_jsonl(t, out)
+	}
+
+	// B6: `_write_ambiguous_candidates` properly escapes quotes & backslashes in paths/qualnames!
+	{
+		cands := [?] _Resolved_Symbol{
+			{rel_path = `src/a"b\c.ts`, qualname = `foo"bar`, kind = "fn", start_line = 3},
+			{rel_path = `src/other.ts`, qualname = `foo"bar`, kind = "fn", start_line = 9},
+		}
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		_write_ambiguous_candidates(strings.to_writer(&b), cands[:], .Json)
+		_assert_valid_jsonl(t, strings.to_string(b))
+	}
+
+	// B6: `run_sql` with `SELECT X'fffe'` produces valid JSON (no raw invalid UTF-8 bytes)!
+	root := _make_temp_project(t, "mimir-map-b6sql-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+	_write_project_file(t, root, "src/a.ts", `export const x = 1;`)
+	opts := Map_Options{project_root = root}
+
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_sql(strings.to_writer(&b), opts, Sql_Options{
+			query  = "SELECT X'fffe' AS bin_val",
+			format = .Json,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "X'fffe'"))
+		_assert_valid_jsonl(t, out)
+	}
+}
+
+// =============================================================================
+// Test 14: B1 `meta.generation` Conflict Retry, M12 `ambiguous_reexports` Clear,
+//          M14 Computed Keys / Generic Constraints / Vanished File Cleanup
+// =============================================================================
+
+@(test)
+test_b1_retry_m12_ambig_clear_and_m14_refs_vanish :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-b1m12m14-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	// M14: Computed object key + generic constraint/default refs!
+	_write_project_file(t, root, "src/defs.ts", `
+export const MY_KEY = "k";
+export interface BaseItem { id: string; }
+export interface DefaultItem extends BaseItem { tag: string; }
+`)
+	_write_project_file(t, root, "src/usage.ts", `
+import { MY_KEY, BaseItem, DefaultItem } from "./defs";
+export function makeBox<T extends BaseItem = DefaultItem>(val: T) {
+	return { [MY_KEY]: val };
+}
+`)
+
+	// M12: Ambiguous multi-star re-export that we will later resolve via edit!
+	_write_project_file(t, root, "src/d1.ts", `export const dupSym = 1;`)
+	_write_project_file(t, root, "src/d2.ts", `export const dupSym = 2;`)
+	_write_project_file(t, root, "src/bar.ts", `export * from "./d1"; export * from "./d2";`)
+	_write_project_file(t, root, "src/use_bar.ts", `import { dupSym } from "./bar"; export const v = dupSym;`)
+
+	// Extra file for B1 retry & M14 vanished file tests.
+	_write_project_file(t, root, "src/keep.ts", `export const keepVal = 10;`)
+	_write_project_file(t, root, "src/vanish.ts", `export const vanishVal = 20;`)
+
+	opts := Map_Options{project_root = root}
+	res1, err1 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err1, Map_Error.None)
+	testing.expect(t, res1.caveats.ambiguous_reexports > 0, "initial ambiguous collision must be > 0")
+
+	// Verify M14: refs exist for `MY_KEY`, `BaseItem`, and `DefaultItem`!
+	for target_name in ([?]string{"MY_KEY", "BaseItem", "DefaultItem"}) {
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		rerr := run_refs(strings.to_writer(&b), opts, Refs_Options{target = target_name, format = .Compact}, context.allocator)
+		testing.expect_value(t, rerr, Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b), "src/usage.ts"), "computed key & generic constraint/default must emit refs")
+	}
+
+	// M12: Resolve ambiguity by editing `src/d2.ts` (update, NOT delete!) -> `ambiguous_reexports` MUST clear to 0!
+	_write_project_file(t, root, "src/d2.ts", `export const uniqueSym = 2;`, 5)
+	res2, err2 := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err2, Map_Error.None)
+	testing.expect_value(t, res2.caveats.ambiguous_reexports, i64(0))
+
+	// B1 + M14: Simulate `meta.generation` conflict retry directly (with stale `initial_gen`,
+	// a `stat_only` job whose DB hash was altered by a competing writer, a deleted file in DB,
+	// AND a previously-indexed file that vanished between walk and read)!
+	{
+		eo, eo_err := _resolve_effective_opts(opts, context.allocator)
+		testing.expect_value(t, eo_err, Map_Error.None)
+		defer _effective_opts_destroy(&eo, context.allocator)
+
+		// Touch `src/keep.ts` (same content, newer mtime -> initially `stat_only = true`!),
+		// and walk BEFORE removing `src/vanish.ts` so `vanish.ts` hits `job.skipped_vanish`!
+		_write_project_file(t, root, "src/keep.ts", `export const keepVal = 10;`, 1)
+		_write_project_file(t, root, "src/vanish.ts", `export const vanishVal = 21;`, 1)
+
+		skip_dirs := [1]string{eo.cache_dir_rel}
+		walk_res, werr := workspace.walk_workspace(workspace.Walk_Options{
+			root_dir          = eo.project_root,
+			project_root      = eo.project_root,
+			skip_rel_dirs     = skip_dirs[:],
+			respect_gitignore = true,
+			collect_stat      = true,
+		}, context.allocator)
+		testing.expect_value(t, werr, workspace.Walk_Error.None)
+		defer workspace.walk_result_destroy(&walk_res)
+
+		// Now delete `src/vanish.ts` AFTER walk so `_extract_one_job` sees `.Not_Found` -> `skipped_vanish = true`!
+		_remove_project_file(t, root, "src/vanish.ts")
+
+		work_a: arena.Arena
+		testing.expect_value(t, arena.init(&work_a, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}), nil)
+		defer arena.destroy(&work_a)
+		scr_a: arena.Arena
+		testing.expect_value(t, arena.init(&scr_a, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}), nil)
+		defer arena.destroy(&scr_a)
+
+		env := _discover_workspace_env(&work_a, &scr_a, eo.project_root, walk_res.entries, context.allocator)
+
+		// Load initial DB snapshot before competing writer mutates DB!
+		ro_db := _open_test_db_ro(t, root)
+		initial_db_files := _load_db_file_stats(&ro_db, &work_a)
+		initial_gen, ok_g := _read_meta_i64(&ro_db, "generation")
+		testing.expect(t, ok_g)
+		_ = sqlite.close(&ro_db)
+
+		initial_diff := _compute_file_diff(&work_a, walk_res.entries, initial_db_files, time.now()._nsec)
+
+		// Simulate competing writer: bump `meta.generation`, delete `src/keep.ts` from DB
+		// (so initial `stat_only` job MUST be re-extracted on retry!), and insert a ghost file
+		// row that must be deleted via `live_diff.deleted` (testing UAF fix on `deleted_ids`)!
+		{
+			rw_db, rwc := sqlite.open(eo.db_path, sqlite.Open_Flags{.Read_Write, .No_Follow, .Ex_Res_Code}, context.allocator)
+			testing.expect_value(t, rwc, sqlite.Result_Code.OK)
+			testing.expect_value(t, _configure_rw_connection(&rw_db, context.allocator), sqlite.Result_Code.OK)
+			testing.expect_value(t, sqlite.exec(&rw_db, "DELETE FROM files WHERE rel_path = 'src/keep.ts';", context.allocator), sqlite.Result_Code.OK)
+			testing.expect_value(t, sqlite.exec(&rw_db, `INSERT INTO files (rel_path, dir_path, language, size_bytes, mtime_ns, ctime_ns, dev, ino, content_hash) VALUES ('src/ghost.ts', 'src', 'ts', 1, 1, 1, 0, 0, 123);`, context.allocator), sqlite.Result_Code.OK)
+			testing.expect(t, _write_meta_i64(&rw_db, "generation", initial_gen + 1))
+			testing.expect_value(t, sqlite.close(&rw_db), sqlite.Result_Code.OK)
+		}
+
+		// Execute `_incremental_sync_tx` with stale `initial_gen` -> triggers retry loop!
+		inc_res, inc_err := _incremental_sync_tx(
+			&eo,
+			&env,
+			walk_res.entries,
+			initial_db_files,
+			&initial_diff,
+			false,
+			initial_gen,
+			context.allocator,
+		)
+		testing.expect_value(t, inc_err, Map_Error.None)
+		testing.expect_value(t, inc_res.generation, initial_gen + 2)
+
+		// Verify:
+		// 1. `src/keep.ts` was re-extracted and restored (not skipped as `stat_only`!)
+		// 2. `src/ghost.ts` was deleted cleanly via `live_diff.deleted` (zero UAF!)
+		// 3. `src/vanish.ts` was removed from DB via `job.skipped_vanish` (M14!)
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		keep_sym, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM symbols WHERE name = 'keepVal';")
+		testing.expect_value(t, keep_sym, i64(1))
+		ghost_cnt, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM files WHERE rel_path = 'src/ghost.ts';")
+		testing.expect_value(t, ghost_cnt, i64(0))
+		vanish_cnt, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM files WHERE rel_path = 'src/vanish.ts';")
+		testing.expect_value(t, vanish_cnt, i64(0))
+	}
+}
+
+// =============================================================================
+// Test 15: True Non-Mutating `Map_Options.no_sync`
+// =============================================================================
+
+@(test)
+test_no_sync_strict_non_mutating :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-nosync-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/a.ts", `export function beforeEdit(): number { return 1; }`)
+
+	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", context.allocator)
+	defer delete(cache_dir, context.allocator)
+	db_path, _ := _join_path_alloc(root, ".mimir/cache/index.v1.sqlite", context.allocator)
+	defer delete(db_path, context.allocator)
+	lock_path, _ := _join_path_alloc(root, ".mimir/cache/index.v1.lock", context.allocator)
+	defer delete(lock_path, context.allocator)
+
+	// 1. When DB is missing: `no_sync = true` MUST return `.Index_Missing` and NEVER create cache dir/DB/lockfile!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_overview(
+			strings.to_writer(&b),
+			Map_Options{project_root = root, no_sync = true},
+			Overview_Options{format = .Compact},
+			context.allocator,
+		)
+		testing.expect_value(t, err, Map_Error.Index_Missing)
+		testing.expect(t, !os.exists(cache_dir), "no_sync must not create cache dir")
+		testing.expect(t, !os.exists(db_path), "no_sync must not create DB")
+		testing.expect(t, !os.exists(lock_path), "no_sync must not create lockfile")
+	}
+
+	// 2. Build index normally, then edit file on disk + change config (`include_locals = true`).
+	res1, serr1 := sync_workspace(Map_Options{project_root = root}, context.allocator)
+	testing.expect_value(t, serr1, Map_Error.None)
+	gen_before := res1.generation
+
+	_write_project_file(t, root, "src/a.ts", `export function afterEdit(): number { return 2; }`, 1)
+
+	// 3. `no_sync = true` must succeed without bumping `meta.generation` or indexing `afterEdit`!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_outline(
+			strings.to_writer(&b),
+			Map_Options{project_root = root, no_sync = true, include_locals = true, has_include_locals = true},
+			Outline_Options{target = "src/a.ts", format = .Compact},
+			context.allocator,
+		)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "beforeEdit"), "no_sync must read existing DB snapshot")
+		testing.expect(t, !strings.contains(out, "afterEdit"), "no_sync must not sync modified disk file")
+	}
+
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		gen_after, ok_g := _read_meta_i64(&db, "generation")
+		testing.expect(t, ok_g)
+		testing.expect_value(t, gen_after, gen_before)
+	}
+}
+
+// =============================================================================
+// Test 16: Native SQL Filters BEFORE `LIMIT ?` (overview, outline, refs)
+// =============================================================================
+
+@(test)
+test_native_sql_filters_before_limit :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-sqlfilt-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/top.ts", `
+export class BigClass {
+	m1() { return 1; }
+	m2() { return 2; }
+	m3() { return 3; }
+	m4() { return 4; }
+}
+export function nextTopFn(): number { return 9; }
+`)
+	_write_project_file(t, root, "src/deep/nested/sub.ts", `export const deepVal = 1;`)
+	_write_project_file(t, root, "src/styles/app.css", `
+.hero {
+	color: red;
+}
+`)
+	// Refs target & callers: alphabetically earlier file has a `.Read` ref; later file in `src/z_dir` has a `.Call` ref!
+	_write_project_file(t, root, "src/a_first.ts", `
+import { nextTopFn } from "./top";
+export const refOnly = nextTopFn;
+`)
+	_write_project_file(t, root, "src/z_dir/caller.ts", `
+import { nextTopFn } from "../top";
+export function runCall(): number {
+	return nextTopFn();
+}
+`)
+
+	opts := Map_Options{project_root = root}
+	_, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+
+	// 1. `overview --lang css`: summary + dirs reflect ONLY CSS files!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_overview(strings.to_writer(&b), opts, Overview_Options{lang = "css", format = .Json}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, `"files":1`), "overview --lang css must count only 1 css file")
+		testing.expect(t, strings.contains(out, "src/styles"))
+		testing.expect(t, !strings.contains(out, "src/deep/nested"))
+		_assert_valid_jsonl(t, out)
+	}
+
+	// 2. `overview --depth 1`: `dirs` includes `"src"` (depth 1), excludes `"src/deep/nested"` (depth 3) and `"src/styles"` (depth 2)!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_overview(strings.to_writer(&b), opts, Overview_Options{depth = 1, format = .Json}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, `{"type":"dir","path":"src"`))
+		testing.expect(t, !strings.contains(out, `{"type":"dir","path":"src/styles"`), "depth=1 must exclude depth-2 dir")
+		testing.expect(t, !strings.contains(out, `{"type":"dir","path":"src/deep/nested"`), "depth=1 must exclude depth-3 dir")
+		_assert_valid_jsonl(t, out)
+	}
+
+	// 3. `outline --depth 1 --limit 2` on `src/top.ts`: `BigClass` has 4 methods (depth 2),
+	//    yet depth=1 MUST filter BEFORE LIMIT 2 so BOTH `BigClass` and `nextTopFn` appear!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_outline(strings.to_writer(&b), opts, Outline_Options{
+			target = "src/top.ts",
+			depth  = 1,
+			limit  = 2,
+			format = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "BigClass"))
+		testing.expect(t, strings.contains(out, "nextTopFn"), "depth=1 must filter before LIMIT 2 so nextTopFn is not crowded out by BigClass methods")
+		testing.expect(t, !strings.contains(out, "BigClass.m1"), "depth=1 must exclude depth-2 class methods")
+	}
+
+	// 4. `outline --depth 1` on CSS: `.hero` selector is depth 1 and MUST be included!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_outline(strings.to_writer(&b), opts, Outline_Options{
+			target = "src/styles/app.css",
+			depth  = 1,
+			format = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b), ".hero"), "CSS .hero must be depth 1")
+	}
+
+	// 5. `refs --kind call --in src/z_dir --limit 1` when `src/a_first.ts` (`read`) sorts earlier!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_refs(strings.to_writer(&b), opts, Refs_Options{
+			target  = "nextTopFn",
+			kind    = "call",
+			in_path = "src/z_dir",
+			limit   = 1,
+			format  = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "src/z_dir/caller.ts"), "kind/in_path filters must apply BEFORE LIMIT 1")
+		testing.expect(t, !strings.contains(out, "src/a_first.ts"))
+	}
+}
+
+// =============================================================================
+// Test 17: `Impact_Options.runtime_only`, Shared Compact Limit, & Read-Only 0555 Cache Dir
+// =============================================================================
+
+@(test)
+test_impact_runtime_only_shared_limit_and_readonly_0555 :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-imprt-*")
+	defer {
+		// Ensure permissions are restored before cleanup.
+		if cd, ok := _join_path_alloc(root, ".mimir/cache", context.allocator); ok {
+			_ = os.change_mode(cd, os.perm(0o755))
+			delete(cd, context.allocator)
+		}
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	// 4-file chain: A <-(runtime)- B <-(import type)- C <-(runtime)- D
+	_write_project_file(t, root, "src/a.ts", `export function fnA(): number { return 1; }`)
+	_write_project_file(t, root, "src/b.ts", `
+import { fnA } from "./a";
+export interface TypeB { val: number; }
+export function fnB(): number { return fnA(); }
+`)
+	_write_project_file(t, root, "src/c.ts", `
+import type { TypeB } from "./b";
+export function fnC(x: TypeB): number { return x.val; }
+`)
+	_write_project_file(t, root, "src/d.ts", `
+import { fnC } from "./c";
+export function fnD(): number { return fnC({ val: 1 }); }
+`)
+
+	opts := Map_Options{project_root = root}
+	_, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+
+	// 1. Default impact (runtime + type-only): includes B, C, and D!
+	//    AND with `limit = 1` in compact mode, total listed items across direct+transitive MUST be 1 (NOT 2)!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_impact(strings.to_writer(&b), opts, Impact_Options{
+			target = "src/a.ts",
+			limit  = 1,
+			format = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "direct=1 transitive=2"), "full graph reaches B (direct) + C,D (transitive)")
+		testing.expect(t, strings.contains(out, "src/b.ts"))
+		testing.expect(t, !strings.contains(out, "transitive:\n"), "shared limit=1 must not emit transitive section after 1 direct item")
+	}
+
+	// 2. Make `.mimir/cache` read-only (`chmod 0555`) and run `impact --runtime-only`!
+	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", context.allocator)
+	defer delete(cache_dir, context.allocator)
+	_ = os.change_mode(cache_dir, os.perm(0o555))
+	defer _ = os.change_mode(cache_dir, os.perm(0o755))
+
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_impact(strings.to_writer(&b), opts, Impact_Options{
+			target       = "src/a.ts",
+			runtime_only = true,
+			format       = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "src/b.ts"), "runtime-only impact must include B")
+		testing.expect(t, !strings.contains(out, "src/c.ts"), "runtime-only impact must exclude type-only importer C")
+		testing.expect(t, !strings.contains(out, "src/d.ts"), "runtime-only impact must transitively exclude D behind type-only edge")
+	}
+}
+
+// =============================================================================
+// Test 18: Non-Rebuilding `Outline_Options.include_locals = true`
+// =============================================================================
+
+@(test)
+test_outline_include_locals_without_rebuild :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-locals-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/work.ts", `
+export function compute(x: number): number {
+	const localTemp = x * 2;
+	let localAcc = localTemp + 1;
+	return localAcc;
+}
+`)
+
+	// Sync with `include_locals = false` (default).
+	opts := Map_Options{project_root = root, include_locals = false, has_include_locals = true}
+	res1, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+	gen_before := res1.generation
+
+	// Outline without `include_locals`: local variables are NOT included.
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_outline(strings.to_writer(&b), opts, Outline_Options{
+			target = "src/work.ts",
+			format = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "compute"))
+		testing.expect(t, !strings.contains(out, "localTemp"))
+	}
+
+	// Outline WITH `Outline_Options.include_locals = true` (Compact + JSONL):
+	// MUST include `localTemp` & `localAcc` AND MUST NOT bump `meta.generation` or rebuild DB!
+	for fmt_mode in ([?]Output_Format{.Compact, .Json}) {
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_outline(strings.to_writer(&b), opts, Outline_Options{
+			target         = "src/work.ts",
+			include_locals = true,
+			format         = fmt_mode,
+		}, context.allocator)
+		testing.expect_value(t, err, Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "compute"))
+		testing.expect(t, strings.contains(out, "localTemp"), "on-the-fly include_locals must include localTemp")
+		testing.expect(t, strings.contains(out, "localAcc"), "on-the-fly include_locals must include localAcc")
+		if fmt_mode == .Json {
+			_assert_valid_jsonl(t, out)
+		}
+	}
+
+	// Verify DB generation was NOT bumped and DB still has `include_locals = 0`!
+	{
+		db := _open_test_db_ro(t, root)
+		defer _ = sqlite.close(&db)
+		gen_after, ok_g := _read_meta_i64(&db, "generation")
+		testing.expect(t, ok_g)
+		testing.expect_value(t, gen_after, gen_before)
+		inc_loc, ok_l := _read_meta_i64(&db, "include_locals")
+		testing.expect(t, ok_l)
+		testing.expect_value(t, inc_loc, i64(0))
+	}
 }
 
 // Keep `io` referenced cleanly.

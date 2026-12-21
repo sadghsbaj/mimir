@@ -48,6 +48,8 @@ Map_Error :: enum u8 {
 	Walk_Error,
 	Lock_Error,
 	DB_Error,
+	Index_Missing,
+	Schema_Invalid,
 	SQL_Denied,
 	SQL_Timeout,
 	SQL_Error,
@@ -85,6 +87,7 @@ Symbol_Kind :: enum u8 {
 	Key,
 	Section,
 	Reexport,
+	Export_Alias,
 }
 
 Visibility :: enum u8 {
@@ -185,9 +188,10 @@ SYMBOL_KIND_NAMES := [Symbol_Kind]string{
 	.Selector    = "selector",
 	.Heading     = "heading",
 	.Element_Id  = "element_id",
-	.Key         = "key",
-	.Section     = "section",
-	.Reexport    = "reexport",
+	.Key          = "key",
+	.Section      = "section",
+	.Reexport     = "reexport",
+	.Export_Alias = "export_alias",
 }
 
 @(rodata)
@@ -323,6 +327,7 @@ Map_Options :: struct {
 	has_include_locals:    bool,
 	respect_gitignore:     bool,
 	has_respect_gitignore: bool,
+	no_sync:               bool,
 }
 
 // Precision/completeness caveats reported alongside every map result.
@@ -376,16 +381,20 @@ Status_Result :: struct {
 
 Overview_Options :: struct {
 	path:   string,
+	lang:   string,
+	depth:  int,
 	limit:  int,
 	format: Output_Format,
 }
 
 Outline_Options :: struct {
-	target:        string,
-	kind:          string,
-	exported_only: bool,
-	limit:         int,
-	format:        Output_Format,
+	target:         string,
+	kind:           string,
+	exported_only:  bool,
+	include_locals: bool,
+	depth:          int,
+	limit:          int,
+	format:         Output_Format,
 }
 
 Find_Options :: struct {
@@ -400,6 +409,8 @@ Find_Options :: struct {
 
 Refs_Options :: struct {
 	target:            string,
+	kind:              string,
+	in_path:           string,
 	include_heuristic: bool,
 	limit:             int,
 	format:            Output_Format,
@@ -415,10 +426,11 @@ Callers_Options :: struct {
 }
 
 Impact_Options :: struct {
-	target: string,
-	depth:  int,
-	limit:  int,
-	format: Output_Format,
+	target:       string,
+	runtime_only: bool,
+	depth:        int,
+	limit:        int,
+	format:       Output_Format,
 }
 
 Sql_Options :: struct {
@@ -450,6 +462,7 @@ Extracted_Symbol :: struct {
 	reexport_target_name: string,
 	parent_idx:           u32,
 	reexport_edge_idx:    u32,
+	local_canonical_idx:  u32,
 	start_line:           u32,
 	start_col:            u32,
 	end_line:             u32,
@@ -460,6 +473,7 @@ Extracted_Symbol :: struct {
 	visibility:           Visibility,
 	ns:                   Target_Namespace,
 	has_export:           bool,
+	has_local_canonical:  bool,
 	is_async:             bool,
 	is_default:           bool,
 }

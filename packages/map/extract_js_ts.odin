@@ -63,6 +63,8 @@ _JS_Prog_Ctx :: struct {
 	func_depth:            int,
 	// Node pointers whose refs were already emitted as part of a specialized parent (e.g. `ns.foo`, `new Foo`, `Call_Expr`).
 	handled_idents:        map[rawptr]struct{},
+	// AST node pointer -> extracted symbol index (for anonymous default exports & classes).
+	node_to_sym_idx:       map[rawptr]u32,
 }
 
 // =============================================================================
@@ -299,6 +301,7 @@ _js_extract_program_into :: proc(
 		enclosing_stack       = make([dynamic]u32, 0, 16, scratch_alloc),
 		parent_name_stack     = make([dynamic]string, 0, 16, scratch_alloc),
 		handled_idents        = make(map[rawptr]struct{}, 64, scratch_alloc),
+		node_to_sym_idx       = make(map[rawptr]u32, 16, scratch_alloc),
 	}
 	_, _ = append(&pctx.enclosing_stack, owner_idx)
 
@@ -307,10 +310,17 @@ _js_extract_program_into :: proc(
 		_extract_stmt_symbols(&pctx, stmt, false, false, false, nil)
 	}
 
-	// Pass 2: Handle `export { a, b as c }` after local symbols are registered.
+	// Pass 2: Handle `export { a, b as c }` and `export default ident` after all local symbols are registered.
 	for stmt in prog.body {
-		if en, ok := stmt.(^ast.Export_Named_Declaration); ok && en != nil {
-			_extract_export_named_symbols(&pctx, en)
+		#partial switch s in stmt {
+		case ^ast.Export_Named_Declaration:
+			if s != nil {
+				_extract_export_named_symbols(&pctx, s)
+			}
+		case ^ast.Export_Default_Declaration:
+			if s != nil {
+				_extract_export_default_ident(&pctx, s)
+			}
 		}
 	}
 
@@ -770,13 +780,15 @@ _extract_export_default_symbol :: proc(ctx: ^_JS_Prog_Ctx, decl: ^ast.Export_Def
 	case ^ast.Ts_Interface_Declaration:
 		_extract_interface_symbol(ctx, d, true, true, rawptr(decl))
 	case ast.Expr:
+		// `export default ident;` is deferred to Pass 2 so it links to imported bindings or local symbols
+		// (including hoisted functions) without creating a disconnected duplicate symbol!
+		if id, is_id := d.(^ast.Ident_Ref); is_id && id != nil && len(id.name) > 0 {
+			return
+		}
 		sl, sc, el, ec := _span_to_1based(ctx.st.sf, decl.span)
 		doc := _extract_leading_doc(ctx, rawptr(decl), decl.span.start)
 		sig := _extract_signature(ctx.st.scratch, ctx.st.sf, decl.span, false)
 		name := "default"
-		if id, ok := d.(^ast.Ident_Ref); ok && id != nil && len(id.name) > 0 {
-			name = id.name
-		}
 		sym_idx := _emit_default_symbol(ctx.st, ctx.region, Extracted_Symbol{
 			name        = name,
 			qualname    = name,
@@ -796,18 +808,9 @@ _extract_export_default_symbol :: proc(ctx: ^_JS_Prog_Ctx, decl: ^ast.Export_Def
 			signature   = sig,
 			doc         = doc,
 		})
+		ctx.node_to_sym_idx[rawptr(decl)] = sym_idx
 		// If `export default () => { ... }` or `export default function() {}`, descend into body for nested callables.
-		if af, is_af := d.(^ast.Arrow_Function_Expr); is_af && af != nil {
-			_push_enclosing(ctx, sym_idx, name)
-			ctx.func_depth += 1
-			if fb, is_fb := af.body.(^ast.Function_Body); is_fb && fb != nil {
-				for child in fb.statements {
-					_extract_stmt_symbols(ctx, child, false, false, false, nil)
-				}
-			}
-			ctx.func_depth -= 1
-			_pop_enclosing(ctx)
-		}
+		_extract_callable_init_body(ctx, sym_idx, name, d)
 	}
 }
 
@@ -872,6 +875,7 @@ _extract_function_symbol :: proc(
 	} else {
 		idx = _emit_symbol(ctx.st, ctx.region, "fn", parent_chain, name, qual, sym)
 	}
+	ctx.node_to_sym_idx[rawptr(fn)] = idx
 
 	if fn.name != nil {
 		_register_local_sym(ctx, fn.name, idx, false)
@@ -948,6 +952,7 @@ _extract_class_symbol :: proc(
 	} else {
 		cls_idx = _emit_symbol(ctx.st, ctx.region, "class", parent_chain, name, qual, sym)
 	}
+	ctx.node_to_sym_idx[rawptr(cls)] = cls_idx
 
 	if cls.name != nil {
 		_register_local_sym(ctx, cls.name, cls_idx, false)
@@ -1556,20 +1561,31 @@ _extract_export_named_symbols :: proc(ctx: ^_JS_Prog_Ctx, decl: ^ast.Export_Name
 		sl, sc, el, ec := _span_to_1based(ctx.st.sf, spec.span)
 
 		// If exporting a local declaration directly without alias, mark it exported;
-		// if aliased or re-exporting an imported binding, emit a `.Reexport`/alias symbol or `.Export_Ref`.
-		if imp_info, is_imp := ctx.st.imports_by_name[loc_name]; is_imp {
-			// Re-exporting an imported binding: emit `.Reexport` symbol pointing at `imp_info.edge_idx`.
+		// if aliased or re-exporting an imported binding, emit a `.Reexport` edge+symbol or `.Export_Alias`.
+		if imp_info, is_imp := ctx.st.imports_by_name[loc_name]; is_imp && int(imp_info.edge_idx) < len(ctx.st.edges) {
+			src_edge := ctx.st.edges[imp_info.edge_idx]
+			reexp_type := is_t || imp_info.is_type_only
+			new_edge_idx := u32(len(ctx.st.edges))
+			_, _ = append(&ctx.st.edges, Extracted_Edge{
+				kind          = .Reexport_Ns if imp_info.is_namespace else .Reexport_Named,
+				specifier     = src_edge.specifier,
+				imported_name = imp_info.imported_name,
+				exported_name = exp_name,
+				line          = sl,
+				col           = sc,
+				is_type_only  = reexp_type,
+			})
 			_ = _emit_symbol(ctx.st, ctx.region, "reexport", "", exp_name, exp_name, Extracted_Symbol{
 				name                 = exp_name,
 				qualname             = exp_name,
 				kind                 = .Reexport,
 				visibility           = .Reexport,
-				ns                   = .Type if (is_t || imp_info.is_type_only) else .Any,
+				ns                   = .Type if reexp_type else .Any,
 				export_name          = exp_name,
 				has_export           = true,
 				is_default           = exp_name == "default",
 				parent_idx           = INDEX_NONE,
-				reexport_edge_idx    = imp_info.edge_idx,
+				reexport_edge_idx    = new_edge_idx,
 				reexport_target_name = imp_info.imported_name,
 				start_line           = sl,
 				start_col            = sc,
@@ -1586,12 +1602,116 @@ _extract_export_named_symbols :: proc(ctx: ^_JS_Prog_Ctx, decl: ^ast.Export_Name
 		typ_idx, has_typ := ctx.local_typ_sym_by_name[loc_name]
 
 		if has_val && !is_t {
-			_apply_named_export_to_local(ctx, val_idx, exp_name, sl, sc)
+			_apply_named_export_to_local(ctx, val_idx, exp_name, sl, sc, el, ec, spec.span)
 		}
 		if has_typ && (is_t || !has_val || typ_idx != val_idx) {
-			_apply_named_export_to_local(ctx, typ_idx, exp_name, sl, sc)
+			_apply_named_export_to_local(ctx, typ_idx, exp_name, sl, sc, el, ec, spec.span)
 		}
 	}
+}
+
+@(private = "file")
+_extract_export_default_ident :: proc(ctx: ^_JS_Prog_Ctx, decl: ^ast.Export_Default_Declaration) {
+	if decl == nil || ctx.is_svelte_instance {
+		return
+	}
+	expr, is_expr := decl.declaration.(ast.Expr)
+	if !is_expr {
+		return
+	}
+	id, is_id := expr.(^ast.Ident_Ref)
+	if !is_id || id == nil || len(id.name) == 0 {
+		return
+	}
+	sl, sc, el, ec := _span_to_1based(ctx.st.sf, decl.span)
+
+	// 1. Re-exporting an imported binding: `import X from "./x"; export default X;`
+	if imp_info, is_imp := _resolve_ident_to_import(ctx, id); is_imp && int(imp_info.edge_idx) < len(ctx.st.edges) {
+		src_edge := ctx.st.edges[imp_info.edge_idx]
+		new_edge_idx := u32(len(ctx.st.edges))
+		_, _ = append(&ctx.st.edges, Extracted_Edge{
+			kind          = .Reexport_Ns if imp_info.is_namespace else .Reexport_Named,
+			specifier     = src_edge.specifier,
+			imported_name = imp_info.imported_name,
+			exported_name = "default",
+			line          = sl,
+			col           = sc,
+			is_type_only  = imp_info.is_type_only,
+		})
+		_ = _emit_symbol(ctx.st, ctx.region, "reexport", "", "default", "default", Extracted_Symbol{
+			name                 = "default",
+			qualname             = "default",
+			kind                 = .Reexport,
+			visibility           = .Reexport,
+			ns                   = .Type if imp_info.is_type_only else .Any,
+			export_name          = "default",
+			has_export           = true,
+			is_default           = true,
+			parent_idx           = INDEX_NONE,
+			reexport_edge_idx    = new_edge_idx,
+			reexport_target_name = imp_info.imported_name,
+			start_line           = sl,
+			start_col            = sc,
+			end_line             = el,
+			end_col              = ec,
+			byte_start           = decl.span.start,
+			byte_end             = decl.span.end,
+		})
+		// Emit explicit Export_Ref to the imported target and avoid duplicate Read in Pass 3.
+		if !imp_info.is_namespace {
+			ctx.handled_idents[rawptr(id)] = {}
+			_, _ = append(&ctx.st.refs, Extracted_Ref{
+				src_sym_idx       = ctx.module_sym_idx,
+				local_dst_sym_idx = INDEX_NONE,
+				import_edge_idx   = imp_info.edge_idx,
+				target_name       = imp_info.imported_name,
+				target_ns         = .Type if imp_info.is_type_only else .Any,
+				kind              = .Export_Ref,
+				confidence        = .Exact,
+				line              = sl,
+				col               = sc,
+			})
+		}
+		return
+	}
+
+	// 2. Default-exporting a local declared symbol: `function foo() {} export default foo;`
+	val_idx, has_val := ctx.local_val_sym_by_name[id.name]
+	typ_idx, has_typ := ctx.local_typ_sym_by_name[id.name]
+	if has_val || has_typ {
+		ctx.handled_idents[rawptr(id)] = {}
+		if has_val {
+			_apply_named_export_to_local(ctx, val_idx, "default", sl, sc, el, ec, decl.span)
+		}
+		if has_typ && (!has_val || typ_idx != val_idx) {
+			_apply_named_export_to_local(ctx, typ_idx, "default", sl, sc, el, ec, decl.span)
+		}
+		return
+	}
+
+	// 3. Fallback: exporting an undeclared/global identifier (`export default globalThis`).
+	doc := _extract_leading_doc(ctx, rawptr(decl), decl.span.start)
+	sig := _extract_signature(ctx.st.scratch, ctx.st.sf, decl.span, false)
+	sym_idx := _emit_default_symbol(ctx.st, ctx.region, Extracted_Symbol{
+		name        = "default",
+		qualname    = "default",
+		kind        = .Const,
+		visibility  = .Default_Export,
+		ns          = .Value,
+		export_name = "default",
+		has_export  = true,
+		is_default  = true,
+		parent_idx  = INDEX_NONE,
+		start_line  = sl,
+		start_col   = sc,
+		end_line    = el,
+		end_col     = ec,
+		byte_start  = decl.span.start,
+		byte_end    = decl.span.end,
+		signature   = sig,
+		doc         = doc,
+	})
+	ctx.node_to_sym_idx[rawptr(decl)] = sym_idx
 }
 
 @(private = "file")
@@ -1599,28 +1719,52 @@ _apply_named_export_to_local :: proc(
 	ctx: ^_JS_Prog_Ctx,
 	sym_idx: u32,
 	exp_name: string,
-	line, col: u32,
+	sl, sc, el, ec: u32,
+	span: sp.Span,
 ) {
 	if int(sym_idx) >= len(ctx.st.symbols) {
 		return
 	}
-	sym := &ctx.st.symbols[sym_idx]
-	if !sym.has_export {
-		sym.has_export = true
-		sym.export_name = exp_name
-		sym.visibility = .Default_Export if exp_name == "default" else .Exported
-		sym.is_default = exp_name == "default"
+	sym_name := ctx.st.symbols[sym_idx].name
+	sym_ns := ctx.st.symbols[sym_idx].ns
+	if !ctx.st.symbols[sym_idx].has_export {
+		ctx.st.symbols[sym_idx].has_export = true
+		ctx.st.symbols[sym_idx].export_name = exp_name
+		ctx.st.symbols[sym_idx].visibility = .Default_Export if exp_name == "default" else .Exported
+		ctx.st.symbols[sym_idx].is_default = exp_name == "default"
+	} else if ctx.st.symbols[sym_idx].export_name != exp_name {
+		// Symbol already has an export name: emit a linked `.Export_Alias` symbol so BOTH
+		// export names resolve to `canonical_symbol_id = sym_idx` without losing either name!
+		_ = _emit_symbol(ctx.st, ctx.region, "export_alias", "", exp_name, exp_name, Extracted_Symbol{
+			name                = exp_name,
+			qualname            = exp_name,
+			kind                = .Export_Alias,
+			visibility          = .Default_Export if exp_name == "default" else .Exported,
+			ns                  = sym_ns,
+			export_name         = exp_name,
+			has_export          = true,
+			has_local_canonical = true,
+			local_canonical_idx = sym_idx,
+			is_default          = exp_name == "default",
+			parent_idx          = INDEX_NONE,
+			start_line          = sl,
+			start_col           = sc,
+			end_line            = el,
+			end_col             = ec,
+			byte_start          = span.start,
+			byte_end            = span.end,
+		})
 	}
 	_, _ = append(&ctx.st.refs, Extracted_Ref{
 		src_sym_idx       = ctx.module_sym_idx,
 		local_dst_sym_idx = sym_idx,
 		import_edge_idx   = INDEX_NONE,
-		target_name       = sym.name,
-		target_ns         = sym.ns,
+		target_name       = sym_name,
+		target_ns         = sym_ns,
 		kind              = .Export_Ref,
 		confidence        = .Exact,
-		line              = line,
-		col               = col,
+		line              = sl,
+		col               = sc,
 	})
 }
 
@@ -1685,11 +1829,22 @@ _walk_stmt_refs :: proc(ctx: ^_JS_Prog_Ctx, stmt: ast.Stmt) {
 			case ^ast.Ts_Interface_Declaration:
 				_walk_stmt_refs(ctx, d)
 			case ast.Expr:
-				_walk_expr_refs(ctx, d)
+				if def_idx, has_def := ctx.node_to_sym_idx[rawptr(s)]; has_def {
+					_push_enclosing_only(ctx, def_idx)
+					if _expr_is_callable(d) {
+						_walk_callable_expr_body_refs(ctx, d)
+					} else {
+						_walk_expr_refs(ctx, d)
+					}
+					_pop_enclosing_only(ctx)
+				} else {
+					_walk_expr_refs(ctx, d)
+				}
 			}
 		}
 	case ^ast.Ts_Interface_Declaration:
 		if s != nil {
+			_walk_ts_type_params_refs(ctx, s.type_parameters)
 			for h in s.extends {
 				if h != nil {
 					_walk_heritage_expr(ctx, h.expression, .Extends, .Type)
@@ -1704,6 +1859,7 @@ _walk_stmt_refs :: proc(ctx: ^_JS_Prog_Ctx, stmt: ast.Stmt) {
 		}
 	case ^ast.Ts_Type_Alias_Declaration:
 		if s != nil {
+			_walk_ts_type_params_refs(ctx, s.type_parameters)
 			_walk_ts_type_refs(ctx, s.type_annotation)
 		}
 	case ^ast.Ts_Enum_Declaration:
@@ -1843,9 +1999,12 @@ _walk_function_refs :: proc(ctx: ^_JS_Prog_Ctx, fn: ^ast.Function_Node) {
 		return
 	}
 	pushed := false
-	if fn.name != nil {
-		if sym_idx, ok := _lookup_binding_sym_idx(ctx, fn.name); ok {
-			_push_enclosing_only(ctx, sym_idx)
+	if sym_idx, ok := ctx.node_to_sym_idx[rawptr(fn)]; ok {
+		_push_enclosing_only(ctx, sym_idx)
+		pushed = true
+	} else if fn.name != nil {
+		if sym_idx2, ok2 := _lookup_binding_sym_idx(ctx, fn.name); ok2 {
+			_push_enclosing_only(ctx, sym_idx2)
 			pushed = true
 		}
 	}
@@ -1853,6 +2012,7 @@ _walk_function_refs :: proc(ctx: ^_JS_Prog_Ctx, fn: ^ast.Function_Node) {
 		_pop_enclosing_only(ctx)
 	}
 
+	_walk_ts_type_params_refs(ctx, fn.type_parameters)
 	_walk_formal_params_refs(ctx, fn.params)
 	_walk_ts_type_refs(ctx, fn.return_type)
 	if fn.body != nil {
@@ -1868,9 +2028,11 @@ _walk_class_refs :: proc(ctx: ^_JS_Prog_Ctx, cls: ^ast.Class_Node) {
 		return
 	}
 	cls_idx := INDEX_NONE
-	if cls.name != nil {
-		if idx, ok := _lookup_binding_sym_idx(ctx, cls.name); ok {
-			cls_idx = idx
+	if idx, ok := ctx.node_to_sym_idx[rawptr(cls)]; ok {
+		cls_idx = idx
+	} else if cls.name != nil {
+		if idx2, ok2 := _lookup_binding_sym_idx(ctx, cls.name); ok2 {
+			cls_idx = idx2
 		}
 	}
 	if cls_idx != INDEX_NONE {
@@ -1880,6 +2042,7 @@ _walk_class_refs :: proc(ctx: ^_JS_Prog_Ctx, cls: ^ast.Class_Node) {
 		_pop_enclosing_only(ctx)
 	}
 
+	_walk_ts_type_params_refs(ctx, cls.type_parameters)
 	if cls.super_class != nil {
 		_walk_heritage_expr(ctx, cls.super_class, .Extends, .Value)
 	}
@@ -1905,11 +2068,17 @@ _walk_class_refs :: proc(ctx: ^_JS_Prog_Ctx, cls: ^ast.Class_Node) {
 			if m == nil {
 				continue
 			}
+			if .Computed in m.flags {
+				if key_expr, ok := ast.property_key_as_expr(m.key); ok {
+					_walk_expr_refs(ctx, key_expr)
+				}
+			}
 			m_idx := _find_child_sym_by_span(ctx.st, cls_idx, m.span)
 			if m_idx != INDEX_NONE {
 				_push_enclosing_only(ctx, m_idx)
 			}
 			if m.value != nil {
+				_walk_ts_type_params_refs(ctx, m.value.type_parameters)
 				_walk_formal_params_refs(ctx, m.value.params)
 				_walk_ts_type_refs(ctx, m.value.return_type)
 				if m.value.body != nil {
@@ -1925,6 +2094,11 @@ _walk_class_refs :: proc(ctx: ^_JS_Prog_Ctx, cls: ^ast.Class_Node) {
 			if m == nil {
 				continue
 			}
+			if .Computed in m.flags {
+				if key_expr, ok := ast.property_key_as_expr(m.key); ok {
+					_walk_expr_refs(ctx, key_expr)
+				}
+			}
 			_walk_ts_type_refs(ctx, m.type_annotation)
 			if m.value != nil {
 				p_idx := _find_child_sym_by_span(ctx.st, cls_idx, m.span)
@@ -1938,6 +2112,11 @@ _walk_class_refs :: proc(ctx: ^_JS_Prog_Ctx, cls: ^ast.Class_Node) {
 			}
 		case ^ast.Accessor_Property:
 			if m != nil {
+				if .Computed in m.flags {
+					if key_expr, ok := ast.property_key_as_expr(m.key); ok {
+						_walk_expr_refs(ctx, key_expr)
+					}
+				}
 				_walk_ts_type_refs(ctx, m.type_annotation)
 				_walk_expr_refs(ctx, m.value)
 			}
@@ -1957,6 +2136,7 @@ _walk_callable_expr_body_refs :: proc(ctx: ^_JS_Prog_Ctx, expr: ast.Expr) {
 	#partial switch e in unwrapped {
 	case ^ast.Arrow_Function_Expr:
 		if e != nil {
+			_walk_ts_type_params_refs(ctx, e.type_parameters)
 			_walk_formal_params_refs(ctx, e.params)
 			_walk_ts_type_refs(ctx, e.return_type)
 			switch b in e.body {
@@ -1972,6 +2152,7 @@ _walk_callable_expr_body_refs :: proc(ctx: ^_JS_Prog_Ctx, expr: ast.Expr) {
 		}
 	case ^ast.Function_Node:
 		if e != nil {
+			_walk_ts_type_params_refs(ctx, e.type_parameters)
 			_walk_formal_params_refs(ctx, e.params)
 			_walk_ts_type_refs(ctx, e.return_type)
 			if e.body != nil {
@@ -2193,11 +2374,23 @@ _walk_expr_refs :: proc(ctx: ^_JS_Prog_Ctx, expr: ast.Expr) {
 				switch pk in prop {
 				case ^ast.Object_Property:
 					if pk != nil {
+						if .Computed in pk.flags {
+							if key_expr, ok := ast.property_key_as_expr(pk.key); ok {
+								_walk_expr_refs(ctx, key_expr)
+							}
+						}
 						_walk_expr_refs(ctx, pk.value)
 					}
 				case ^ast.Object_Method_Property:
-					if pk != nil && pk.value != nil {
-						_walk_function_refs(ctx, pk.value)
+					if pk != nil {
+						if .Computed in pk.flags {
+							if key_expr, ok := ast.property_key_as_expr(pk.key); ok {
+								_walk_expr_refs(ctx, key_expr)
+							}
+						}
+						if pk.value != nil {
+							_walk_function_refs(ctx, pk.value)
+						}
 					}
 				case ^ast.Spread_Element:
 					if pk != nil {
@@ -2209,6 +2402,7 @@ _walk_expr_refs :: proc(ctx: ^_JS_Prog_Ctx, expr: ast.Expr) {
 
 	case ^ast.Arrow_Function_Expr:
 		if e != nil {
+			_walk_ts_type_params_refs(ctx, e.type_parameters)
 			_walk_formal_params_refs(ctx, e.params)
 			_walk_ts_type_refs(ctx, e.return_type)
 			switch b in e.body {
@@ -2617,11 +2811,13 @@ _walk_ts_type_refs :: proc(ctx: ^_JS_Prog_Ctx, t: ast.Ts_Type) {
 		}
 	case ^ast.Ts_Function_Type:
 		if n != nil {
+			_walk_ts_type_params_refs(ctx, n.type_parameters)
 			_walk_formal_params_refs(ctx, n.params)
 			_walk_ts_type_refs(ctx, n.return_type)
 		}
 	case ^ast.Ts_Constructor_Type:
 		if n != nil {
+			_walk_ts_type_params_refs(ctx, n.type_parameters)
 			_walk_formal_params_refs(ctx, n.params)
 			_walk_ts_type_refs(ctx, n.return_type)
 		}
@@ -2634,6 +2830,10 @@ _walk_ts_type_refs :: proc(ctx: ^_JS_Prog_Ctx, t: ast.Ts_Type) {
 		}
 	case ^ast.Ts_Mapped_Type:
 		if n != nil {
+			if n.type_parameter != nil {
+				_walk_ts_type_refs(ctx, n.type_parameter.constraint)
+				_walk_ts_type_refs(ctx, n.type_parameter.default_type)
+			}
 			_walk_ts_type_refs(ctx, n.name_type)
 			_walk_ts_type_refs(ctx, n.type_annotation)
 		}
@@ -2649,6 +2849,17 @@ _walk_ts_type_refs :: proc(ctx: ^_JS_Prog_Ctx, t: ast.Ts_Type) {
 }
 
 @(private = "file")
+_walk_ts_type_params_refs :: proc(ctx: ^_JS_Prog_Ctx, tp: ^ast.Ts_Type_Parameter_Declaration) {
+	if tp == nil {
+		return
+	}
+	for &p in tp.params {
+		_walk_ts_type_refs(ctx, p.constraint)
+		_walk_ts_type_refs(ctx, p.default_type)
+	}
+}
+
+@(private = "file")
 _walk_ts_sig_refs :: proc(ctx: ^_JS_Prog_Ctx, sig: ast.Ts_Signature) {
 	switch s in sig {
 	case ^ast.Ts_Property_Signature:
@@ -2657,16 +2868,19 @@ _walk_ts_sig_refs :: proc(ctx: ^_JS_Prog_Ctx, sig: ast.Ts_Signature) {
 		}
 	case ^ast.Ts_Method_Signature:
 		if s != nil {
+			_walk_ts_type_params_refs(ctx, s.type_parameters)
 			_walk_formal_params_refs(ctx, s.params)
 			_walk_ts_type_refs(ctx, s.return_type)
 		}
 	case ^ast.Ts_Call_Signature_Declaration:
 		if s != nil {
+			_walk_ts_type_params_refs(ctx, s.type_parameters)
 			_walk_formal_params_refs(ctx, s.params)
 			_walk_ts_type_refs(ctx, s.return_type)
 		}
 	case ^ast.Ts_Construct_Signature_Declaration:
 		if s != nil {
+			_walk_ts_type_params_refs(ctx, s.type_parameters)
 			_walk_formal_params_refs(ctx, s.params)
 			_walk_ts_type_refs(ctx, s.return_type)
 		}

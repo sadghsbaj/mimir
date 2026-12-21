@@ -176,7 +176,7 @@ HARDENED_LIMIT_COLUMN              :: i32(64)
 HARDENED_LIMIT_EXPR_DEPTH          :: i32(100)
 HARDENED_LIMIT_COMPOUND_SELECT     :: i32(16)
 HARDENED_LIMIT_VDBE_OP             :: i32(25_000)
-HARDENED_LIMIT_LIKE_PATTERN_LENGTH :: i32(256)
+HARDENED_LIMIT_LIKE_PATTERN_LENGTH :: i32(50)
 HARDENED_LIMIT_ATTACHED            :: i32(0)
 
 @(private = "file", rodata)
@@ -391,6 +391,22 @@ column_text :: proc(stmt: ^Stmt, col: int) -> string {
 		return ""
 	}
 	return strings.string_from_ptr(ptr, int(n))
+}
+
+// Returns a borrowed byte slice valid until the next `step`, `reset`, or `finalize`.
+column_blob :: proc(stmt: ^Stmt, col: int) -> []u8 {
+	if stmt == nil || stmt.raw == nil {
+		return nil
+	}
+	ptr := sqlite3_column_blob(stmt.raw, c.int(col))
+	if ptr == nil {
+		return nil
+	}
+	n := sqlite3_column_bytes(stmt.raw, c.int(col))
+	if n <= 0 {
+		return nil
+	}
+	return ptr[:int(n)]
 }
 
 column_bytes :: proc(stmt: ^Stmt, col: int) -> int {
@@ -617,6 +633,24 @@ harden_readonly_sql_connection :: proc(
 		return cfg_rc
 	}
 	if cfg_rc := set_db_config_bool(db, .Enable_View, false); cfg_rc != .OK {
+		return cfg_rc
+	}
+	if cfg_rc := set_db_config_bool(db, .Enable_Load_Extension, false); cfg_rc != .OK {
+		return cfg_rc
+	}
+	if cfg_rc := set_db_config_bool(db, .Enable_Attach_Create, false); cfg_rc != .OK {
+		return cfg_rc
+	}
+	if cfg_rc := set_db_config_bool(db, .Enable_Attach_Write, false); cfg_rc != .OK {
+		return cfg_rc
+	}
+	if cfg_rc := set_db_config_bool(db, .Writable_Schema, false); cfg_rc != .OK {
+		return cfg_rc
+	}
+	if cfg_rc := set_db_config_bool(db, .DQS_DML, false); cfg_rc != .OK {
+		return cfg_rc
+	}
+	if cfg_rc := set_db_config_bool(db, .DQS_DDL, false); cfg_rc != .OK {
 		return cfg_rc
 	}
 

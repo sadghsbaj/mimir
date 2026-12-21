@@ -10,6 +10,7 @@ import "core:strings"
 import "core:time"
 import "mimir:arena"
 import sqlite "mimir_sqlite:."
+import workspace "../workspace"
 
 // =============================================================================
 // 1. Overview (`mimir map [path]`)
@@ -45,13 +46,15 @@ run_overview :: proc(
 	defer if len(like_pat) > 0 {
 		delete(like_pat, alloc)
 	}
-	has_filter := len(path_prefix) > 0
+	has_filter := len(path_prefix) > 0 || len(ov.lang) > 0
+	lang_filter := ov.lang
+	depth_limit := ov.depth
 
-	// Summary counts.
-	total_files := _count_filtered(db, "SELECT COUNT(*) FROM files", has_filter, path_prefix, like_pat, "rel_path")
-	total_symbols := _count_filtered_join(db, "SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.kind != 'module'", has_filter, path_prefix, like_pat)
-	total_edges := _count_filtered_join(db, "SELECT COUNT(*) FROM edges e JOIN files f ON f.id = e.src_file_id WHERE 1=1", has_filter, path_prefix, like_pat)
-	total_refs := _count_filtered_join(db, "SELECT COUNT(*) FROM refs r JOIN files f ON f.id = r.src_file_id WHERE 1=1", has_filter, path_prefix, like_pat)
+	// Summary counts (filtered by path prefix AND language).
+	total_files := _count_filtered_files(db, has_filter, path_prefix, like_pat, lang_filter)
+	total_symbols := _count_filtered_join(db, "SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.kind != 'module'", has_filter, path_prefix, like_pat, lang_filter)
+	total_edges := _count_filtered_join(db, "SELECT COUNT(*) FROM edges e JOIN files f ON f.id = e.src_file_id WHERE 1=1", has_filter, path_prefix, like_pat, lang_filter)
+	total_refs := _count_filtered_join(db, "SELECT COUNT(*) FROM refs r JOIN files f ON f.id = r.src_file_id WHERE 1=1", has_filter, path_prefix, like_pat, lang_filter)
 
 	if ov.format == .Json {
 		_ = fmt.wprintf(
@@ -65,10 +68,13 @@ run_overview :: proc(
 			total_files, total_symbols, total_edges, total_refs, sess.sync_res.generation)
 	}
 
-	// Directories summary.
+	// Directories summary (filtered by path, language, and depth BEFORE `LIMIT ?`).
 	{
 		sql := `SELECT dir_path, COUNT(*) AS cnt, COALESCE(SUM(line_count), 0) AS lines
-			FROM files WHERE (? = '' OR rel_path = ? OR rel_path LIKE ?)
+			FROM files
+			WHERE (? = '' OR rel_path = ? OR rel_path LIKE ? ESCAPE '\')
+			  AND (? = '' OR language = ?)
+			  AND (? <= 0 OR (CASE WHEN dir_path IN ('', '.') THEN 1 ELSE (LENGTH(dir_path) - LENGTH(REPLACE(dir_path, '/', '')) + 1) END) <= ?)
 			GROUP BY dir_path ORDER BY cnt DESC, dir_path ASC LIMIT ?;`
 		stmt, _, rc := sqlite.prepare(db, sql)
 		if rc == .OK {
@@ -76,7 +82,11 @@ run_overview :: proc(
 			_ = sqlite.bind_text(&stmt, 1, path_prefix)
 			_ = sqlite.bind_text(&stmt, 2, path_prefix)
 			_ = sqlite.bind_text(&stmt, 3, like_pat)
-			_ = sqlite.bind_int64(&stmt, 4, i64(limit))
+			_ = sqlite.bind_text(&stmt, 4, lang_filter)
+			_ = sqlite.bind_text(&stmt, 5, lang_filter)
+			_ = sqlite.bind_int64(&stmt, 6, i64(depth_limit))
+			_ = sqlite.bind_int64(&stmt, 7, i64(depth_limit))
+			_ = sqlite.bind_int64(&stmt, 8, i64(limit))
 			printed_hdr := false
 			for sqlite.step(&stmt) == .ROW {
 				d := sqlite.column_text(&stmt, 0)
@@ -100,7 +110,9 @@ run_overview :: proc(
 	// Entry points.
 	{
 		sql := `SELECT rel_path, language, is_test FROM files
-			WHERE is_entry = 1 AND (? = '' OR rel_path = ? OR rel_path LIKE ?)
+			WHERE is_entry = 1
+			  AND (? = '' OR rel_path = ? OR rel_path LIKE ? ESCAPE '\')
+			  AND (? = '' OR language = ?)
 			ORDER BY is_test ASC, rel_path ASC LIMIT ?;`
 		stmt, _, rc := sqlite.prepare(db, sql)
 		if rc == .OK {
@@ -108,7 +120,9 @@ run_overview :: proc(
 			_ = sqlite.bind_text(&stmt, 1, path_prefix)
 			_ = sqlite.bind_text(&stmt, 2, path_prefix)
 			_ = sqlite.bind_text(&stmt, 3, like_pat)
-			_ = sqlite.bind_int64(&stmt, 4, i64(limit))
+			_ = sqlite.bind_text(&stmt, 4, lang_filter)
+			_ = sqlite.bind_text(&stmt, 5, lang_filter)
+			_ = sqlite.bind_int64(&stmt, 6, i64(limit))
 			printed_hdr := false
 			for sqlite.step(&stmt) == .ROW {
 				rp := sqlite.column_text(&stmt, 0)
@@ -132,13 +146,26 @@ run_overview :: proc(
 		}
 	}
 
-	// Architectural hubs (in-degree / out-degree).
+	// Architectural hubs (in-degree / out-degree via GROUP BY aggregates, M15).
 	{
-		sql := `SELECT f.rel_path,
-				(SELECT COUNT(DISTINCT e1.src_file_id) FROM edges e1 WHERE e1.dst_file_id = f.id) AS in_deg,
-				(SELECT COUNT(DISTINCT e2.dst_file_id) FROM edges e2 WHERE e2.src_file_id = f.id AND e2.dst_file_id IS NOT NULL) AS out_deg
+		sql := `WITH
+				in_deg_t AS (
+					SELECT dst_file_id AS fid, COUNT(DISTINCT src_file_id) AS cnt
+					FROM edges WHERE dst_file_id IS NOT NULL
+					GROUP BY dst_file_id
+				),
+				out_deg_t AS (
+					SELECT src_file_id AS fid, COUNT(DISTINCT dst_file_id) AS cnt
+					FROM edges WHERE dst_file_id IS NOT NULL
+					GROUP BY src_file_id
+				)
+			SELECT f.rel_path, COALESCE(i.cnt, 0) AS in_deg, COALESCE(o.cnt, 0) AS out_deg
 			FROM files f
-			WHERE (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+			LEFT JOIN in_deg_t i ON i.fid = f.id
+			LEFT JOIN out_deg_t o ON o.fid = f.id
+			WHERE (i.cnt IS NOT NULL OR o.cnt IS NOT NULL)
+			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
+			  AND (? = '' OR f.language = ?)
 			ORDER BY in_deg DESC, out_deg DESC, f.rel_path ASC LIMIT ?;`
 		stmt, _, rc := sqlite.prepare(db, sql)
 		if rc == .OK {
@@ -146,7 +173,9 @@ run_overview :: proc(
 			_ = sqlite.bind_text(&stmt, 1, path_prefix)
 			_ = sqlite.bind_text(&stmt, 2, path_prefix)
 			_ = sqlite.bind_text(&stmt, 3, like_pat)
-			_ = sqlite.bind_int64(&stmt, 4, i64(limit))
+			_ = sqlite.bind_text(&stmt, 4, lang_filter)
+			_ = sqlite.bind_text(&stmt, 5, lang_filter)
+			_ = sqlite.bind_int64(&stmt, 6, i64(limit))
 			printed_hdr := false
 			for sqlite.step(&stmt) == .ROW {
 				rp := sqlite.column_text(&stmt, 0)
@@ -170,13 +199,21 @@ run_overview :: proc(
 		}
 	}
 
-	// Top exported symbols (ranked by incoming exact ref count).
+	// Top exported symbols (ranked by incoming exact ref count via GROUP BY aggregate, M15).
 	{
-		sql := `SELECT f.rel_path, s.qualname, s.kind, s.start_line,
-				(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact') AS ref_cnt
-			FROM symbols s JOIN files f ON f.id = s.file_id
-			WHERE s.export_name IS NOT NULL AND s.kind != 'reexport'
-			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+		sql := `WITH ref_counts AS (
+				SELECT dst_symbol_id AS sid, COUNT(*) AS cnt
+				FROM refs
+				WHERE dst_symbol_id IS NOT NULL AND confidence = 'exact'
+				GROUP BY dst_symbol_id
+			)
+			SELECT f.rel_path, s.qualname, s.kind, s.start_line, COALESCE(rc.cnt, 0) AS ref_cnt
+			FROM symbols s
+			JOIN files f ON f.id = s.file_id
+			LEFT JOIN ref_counts rc ON rc.sid = s.id
+			WHERE s.export_name IS NOT NULL AND s.kind NOT IN ('reexport', 'export_alias')
+			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
+			  AND (? = '' OR f.language = ?)
 			ORDER BY ref_cnt DESC, f.rel_path ASC, s.start_line ASC LIMIT ?;`
 		stmt, _, rc := sqlite.prepare(db, sql)
 		if rc == .OK {
@@ -184,7 +221,9 @@ run_overview :: proc(
 			_ = sqlite.bind_text(&stmt, 1, path_prefix)
 			_ = sqlite.bind_text(&stmt, 2, path_prefix)
 			_ = sqlite.bind_text(&stmt, 3, like_pat)
-			_ = sqlite.bind_int64(&stmt, 4, i64(limit))
+			_ = sqlite.bind_text(&stmt, 4, lang_filter)
+			_ = sqlite.bind_text(&stmt, 5, lang_filter)
+			_ = sqlite.bind_int64(&stmt, 6, i64(limit))
 			printed_hdr := false
 			for sqlite.step(&stmt) == .ROW {
 				rp := sqlite.column_text(&stmt, 0)
@@ -254,27 +293,77 @@ run_outline :: proc(
 		delete(like_pat, alloc)
 	}
 
-	sql := `SELECT f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
-		FROM symbols s JOIN files f ON f.id = s.file_id
-		WHERE s.kind != 'module'
-		  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
-		  AND (? = 0 OR s.export_name IS NOT NULL)
-		  AND (? = '' OR s.kind = ?)
-		ORDER BY f.rel_path ASC, s.start_line ASC, s.start_col ASC LIMIT ?;`
+	// Non-rebuilding `include_locals = true` path: when DB was indexed without locals,
+	// extract matched files on-the-fly in memory with zero DB mutation or rebuild!
+	if out_opts.include_locals {
+		db_locals_val, _ := _read_meta_i64(db, "include_locals")
+		db_has_locals := db_locals_val != 0 || sess.opts.include_locals
+		if !db_has_locals {
+			return _run_outline_with_locals_in_memory(w, db, &sess.opts, out_opts, norm_target, like_pat, limit, alloc)
+		}
+	}
 
-	stmt, _, rc := sqlite.prepare(db, sql)
-	if rc != .OK {
-		return .DB_Error
+	stmt: sqlite.Stmt
+	rc: sqlite.Result_Code
+	if out_opts.depth > 0 {
+		// True nesting depth via recursive CTE on `symbols.parent_id` BEFORE `LIMIT ?`
+		// so CSS `.hero`, Markdown `1.2.3`, and top-level decls are all depth 1!
+		sql := `WITH RECURSIVE sym_tree(id, depth) AS (
+				SELECT s.id, 1
+				FROM symbols s
+				JOIN files f ON f.id = s.file_id
+				WHERE s.kind != 'module'
+				  AND (s.parent_id IS NULL OR EXISTS (SELECT 1 FROM symbols p WHERE p.id = s.parent_id AND p.kind = 'module'))
+				  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
+				UNION ALL
+				SELECT c.id, t.depth + 1
+				FROM symbols c
+				JOIN sym_tree t ON c.parent_id = t.id
+				WHERE t.depth < ?
+			)
+			SELECT f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
+			FROM sym_tree t
+			JOIN symbols s ON s.id = t.id
+			JOIN files f ON f.id = s.file_id
+			WHERE s.kind != 'module'
+			  AND t.depth <= ?
+			  AND (? = 0 OR s.export_name IS NOT NULL)
+			  AND (? = '' OR s.kind = ?)
+			ORDER BY f.rel_path ASC, s.start_line ASC, s.start_col ASC LIMIT ?;`
+		stmt, _, rc = sqlite.prepare(db, sql)
+		if rc != .OK {
+			return .DB_Error
+		}
+		_ = sqlite.bind_text(&stmt, 1, norm_target)
+		_ = sqlite.bind_text(&stmt, 2, norm_target)
+		_ = sqlite.bind_text(&stmt, 3, like_pat)
+		_ = sqlite.bind_int64(&stmt, 4, i64(out_opts.depth))
+		_ = sqlite.bind_int64(&stmt, 5, i64(out_opts.depth))
+		_ = sqlite.bind_int64(&stmt, 6, 1 if out_opts.exported_only else 0)
+		_ = sqlite.bind_text(&stmt, 7, out_opts.kind)
+		_ = sqlite.bind_text(&stmt, 8, out_opts.kind)
+		_ = sqlite.bind_int64(&stmt, 9, i64(limit))
+	} else {
+		sql := `SELECT f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
+			FROM symbols s JOIN files f ON f.id = s.file_id
+			WHERE s.kind != 'module'
+			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
+			  AND (? = 0 OR s.export_name IS NOT NULL)
+			  AND (? = '' OR s.kind = ?)
+			ORDER BY f.rel_path ASC, s.start_line ASC, s.start_col ASC LIMIT ?;`
+		stmt, _, rc = sqlite.prepare(db, sql)
+		if rc != .OK {
+			return .DB_Error
+		}
+		_ = sqlite.bind_text(&stmt, 1, norm_target)
+		_ = sqlite.bind_text(&stmt, 2, norm_target)
+		_ = sqlite.bind_text(&stmt, 3, like_pat)
+		_ = sqlite.bind_int64(&stmt, 4, 1 if out_opts.exported_only else 0)
+		_ = sqlite.bind_text(&stmt, 5, out_opts.kind)
+		_ = sqlite.bind_text(&stmt, 6, out_opts.kind)
+		_ = sqlite.bind_int64(&stmt, 7, i64(limit))
 	}
 	defer _ = sqlite.finalize(&stmt)
-
-	_ = sqlite.bind_text(&stmt, 1, norm_target)
-	_ = sqlite.bind_text(&stmt, 2, norm_target)
-	_ = sqlite.bind_text(&stmt, 3, like_pat)
-	_ = sqlite.bind_int64(&stmt, 4, 1 if out_opts.exported_only else 0)
-	_ = sqlite.bind_text(&stmt, 5, out_opts.kind)
-	_ = sqlite.bind_text(&stmt, 6, out_opts.kind)
-	_ = sqlite.bind_int64(&stmt, 7, i64(limit))
 
 	cur_file := ""
 	owned_cur_file := ""
@@ -293,47 +382,231 @@ run_outline :: proc(
 		sig := sqlite.column_text(&stmt, 6)
 		doc := sqlite.column_text(&stmt, 7)
 		count += 1
-
-		if out_opts.format == .Json {
-			_, _ = io.write_string(w, `{"type":"symbol","path":`)
-			_ = _write_json_string(w, rp)
-			_, _ = io.write_string(w, `,"qualname":`)
-			_ = _write_json_string(w, qn)
-			_, _ = io.write_string(w, `,"kind":`)
-			_ = _write_json_string(w, k)
-			_, _ = io.write_string(w, `,"visibility":`)
-			_ = _write_json_string(w, vis)
-			_ = fmt.wprintf(w, `,"start_line":%d,"end_line":%d,"signature":`, sl, el)
-			_ = _write_json_string(w, sig)
-			_, _ = io.write_string(w, `,"doc":`)
-			_ = _write_json_string(w, doc)
-			_, _ = io.write_string(w, "}\n")
-		} else {
-			if rp != cur_file {
-				if len(owned_cur_file) > 0 {
-					delete(owned_cur_file, alloc)
-				}
-				owned_cur_file, _ = strings.clone(rp, alloc)
-				cur_file = owned_cur_file
-				_ = fmt.wprintf(w, "%s:\n", rp)
-			}
-			_ = fmt.wprintf(w, "  L%d-L%d [%s %s] %s", sl, el, vis, k, qn)
-			if len(sig) > 0 {
-				_ = fmt.wprintf(w, " :: %s", sig)
-			}
-			if len(doc) > 0 {
-				_ = fmt.wprintf(w, " // %s", doc)
-			}
-			_ = io.write_byte(w, '\n')
-		}
+		_write_outline_row(w, out_opts.format, rp, qn, k, vis, sl, el, sig, doc, &cur_file, &owned_cur_file, alloc)
 	}
 
 	if count == 0 && len(norm_target) > 0 {
 		// Verify whether target exists at all.
-		if _count_filtered(db, "SELECT COUNT(*) FROM files", true, norm_target, like_pat, "rel_path") == 0 {
+		if _count_filtered_files(db, true, norm_target, like_pat, "") == 0 {
 			return .Not_Found
 		}
 	}
+	return .None
+}
+
+@(private = "file")
+_write_outline_row :: proc(
+	w: io.Writer,
+	format: Output_Format,
+	rp, qn, k, vis: string,
+	sl, el: i64,
+	sig, doc: string,
+	cur_file: ^string,
+	owned_cur_file: ^string,
+	alloc: mem.Allocator,
+) {
+	if format == .Json {
+		_, _ = io.write_string(w, `{"type":"symbol","path":`)
+		_ = _write_json_string(w, rp)
+		_, _ = io.write_string(w, `,"qualname":`)
+		_ = _write_json_string(w, qn)
+		_, _ = io.write_string(w, `,"kind":`)
+		_ = _write_json_string(w, k)
+		_, _ = io.write_string(w, `,"visibility":`)
+		_ = _write_json_string(w, vis)
+		_ = fmt.wprintf(w, `,"start_line":%d,"end_line":%d,"signature":`, sl, el)
+		_ = _write_json_string(w, sig)
+		_, _ = io.write_string(w, `,"doc":`)
+		_ = _write_json_string(w, doc)
+		_, _ = io.write_string(w, "}\n")
+	} else {
+		if rp != cur_file^ {
+			if len(owned_cur_file^) > 0 {
+				delete(owned_cur_file^, alloc)
+			}
+			owned_cur_file^, _ = strings.clone(rp, alloc)
+			cur_file^ = owned_cur_file^
+			_ = fmt.wprintf(w, "%s:\n", rp)
+		}
+		_ = fmt.wprintf(w, "  L%d-L%d [%s %s] %s", sl, el, vis, k, qn)
+		if len(sig) > 0 {
+			_ = fmt.wprintf(w, " :: %s", sig)
+		}
+		if len(doc) > 0 {
+			_ = fmt.wprintf(w, " // %s", doc)
+		}
+		_ = io.write_byte(w, '\n')
+	}
+}
+
+@(private = "file", require_results)
+_run_outline_with_locals_in_memory :: proc(
+	w: io.Writer,
+	db: ^sqlite.DB,
+	eo: ^_Effective_Opts,
+	out_opts: Outline_Options,
+	norm_target: string,
+	like_pat: string,
+	limit: int,
+	alloc: mem.Allocator,
+) -> Map_Error {
+	work: arena.Arena
+	if aerr := arena.init(&work, {mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte}); aerr != nil {
+		return .OOM
+	}
+	defer arena.destroy(&work)
+	walloc := arena.allocator(&work)
+
+	rel_paths := make([dynamic]string, 0, 16, walloc)
+	{
+		stmt, _, rc := sqlite.prepare(
+			db,
+			`SELECT rel_path FROM files WHERE (? = '' OR rel_path = ? OR rel_path LIKE ? ESCAPE '\') ORDER BY rel_path ASC;`,
+		)
+		if rc != .OK {
+			return .DB_Error
+		}
+		defer _ = sqlite.finalize(&stmt)
+		_ = sqlite.bind_text(&stmt, 1, norm_target)
+		_ = sqlite.bind_text(&stmt, 2, norm_target)
+		_ = sqlite.bind_text(&stmt, 3, like_pat)
+		for sqlite.step(&stmt) == .ROW {
+			_, _ = append(&rel_paths, _clone_arena_str(&work, sqlite.column_text(&stmt, 0)))
+		}
+	}
+
+	if len(rel_paths) == 0 {
+		if len(norm_target) > 0 {
+			return .Not_Found
+		}
+		return .None
+	}
+
+	file_out: arena.Arena
+	if aerr := arena.init(&file_out, {mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte}); aerr != nil {
+		return .OOM
+	}
+	defer arena.destroy(&file_out)
+
+	file_scratch: arena.Arena
+	if serr := arena.init(&file_scratch, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}); serr != nil {
+		return .OOM
+	}
+	defer arena.destroy(&file_scratch)
+
+	cur_file := ""
+	owned_cur_file := ""
+	defer if len(owned_cur_file) > 0 {
+		delete(owned_cur_file, alloc)
+	}
+
+	emitted := 0
+	for rel in rel_paths {
+		if emitted >= limit {
+			break
+		}
+		arena.reset(&file_out)
+		arena.reset(&file_scratch)
+
+		abs_path, perr := arena.alloc_concat(&file_scratch, eo.project_root, "/", rel)
+		if perr != nil {
+			continue
+		}
+		data, _, _, skip := _read_file_verified(abs_path, eo.max_file_size, alloc)
+		if skip != .None {
+			continue
+		}
+		fkind := workspace.classify_path(rel)
+		idxr, has_idxr := find_indexer(fkind)
+		if !has_idxr {
+			delete(data, alloc)
+			continue
+		}
+		ef := idxr.extract(&file_out, &file_scratch, abs_path, rel, string(data), fkind, true)
+		delete(data, alloc)
+
+		if len(ef.symbols) == 0 {
+			continue
+		}
+
+		// Compute 1-based parent_idx nesting depth matching the SQL recursive CTE.
+		fs_alloc := arena.allocator(&file_scratch)
+		depths := make([]int, len(ef.symbols), fs_alloc)
+		for _, si in ef.symbols {
+			d := 1
+			cur := ef.symbols[si].parent_idx
+			for cur != INDEX_NONE && int(cur) < len(ef.symbols) && d < 64 {
+				if ef.symbols[cur].kind == .Module {
+					break
+				}
+				d += 1
+				cur = ef.symbols[cur].parent_idx
+			}
+			depths[si] = d
+		}
+
+		Sym_Order :: struct {
+			idx:        int,
+			start_line: u32,
+			start_col:  u32,
+		}
+		order := make([dynamic]Sym_Order, 0, len(ef.symbols), fs_alloc)
+		for &sym, si in ef.symbols {
+			if sym.kind == .Module {
+				continue
+			}
+			_, _ = append(&order, Sym_Order{
+				idx        = si,
+				start_line = sym.start_line,
+				start_col  = sym.start_col,
+			})
+		}
+		if len(order) > 1 {
+			slice.sort_by(order[:], proc(a, b: Sym_Order) -> bool {
+				if a.start_line != b.start_line {
+					return a.start_line < b.start_line
+				}
+				if a.start_col != b.start_col {
+					return a.start_col < b.start_col
+				}
+				return a.idx < b.idx
+			})
+		}
+
+		for ord in order {
+			if emitted >= limit {
+				break
+			}
+			sym := &ef.symbols[ord.idx]
+			if out_opts.depth > 0 && depths[ord.idx] > out_opts.depth {
+				continue
+			}
+			if out_opts.exported_only && !(sym.has_export && len(sym.export_name) > 0) {
+				continue
+			}
+			k_name := symbol_kind_name(sym.kind)
+			if len(out_opts.kind) > 0 && k_name != out_opts.kind {
+				continue
+			}
+			_write_outline_row(
+				w,
+				out_opts.format,
+				rel,
+				sym.qualname,
+				k_name,
+				visibility_name(sym.visibility),
+				i64(sym.start_line),
+				i64(sym.end_line),
+				sym.signature,
+				sym.doc,
+				&cur_file,
+				&owned_cur_file,
+				alloc,
+			)
+			emitted += 1
+		}
+	}
+
 	return .None
 }
 
@@ -404,7 +677,7 @@ run_find :: proc(
 		WHERE s.kind != 'module' AND (s.name = ? OR s.qualname = ?)
 		  AND (? = '' OR s.kind = ?)
 		  AND (? = 0 OR s.export_name IS NOT NULL)
-		  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+		  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 		ORDER BY f.rel_path ASC, s.start_line ASC LIMIT ?;`,
 		fopts.query, fopts.query, fopts.kind, fopts.exported_only, in_norm, in_like,
 	)
@@ -418,30 +691,31 @@ run_find :: proc(
 			WHERE s.kind != 'module' AND s.name = ? COLLATE NOCASE
 			  AND (? = '' OR s.kind = ?)
 			  AND (? = 0 OR s.export_name IS NOT NULL)
-			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 			ORDER BY f.rel_path ASC, s.start_line ASC LIMIT ?;`,
 			fopts.query, "", fopts.kind, fopts.exported_only, in_norm, in_like,
 		)
 	}
 
 	if !fopts.exact && len(hits) < limit {
-		// Tier 3: Prefix match (`name LIKE 'query%' COLLATE NOCASE`).
-		prefix_pat, _ := arena.alloc_concat(&work, fopts.query, "%")
+		// Tier 3: Prefix match (`name COLLATE NOCASE LIKE 'escaped%' ESCAPE '\'`).
+		esc_q := _escape_like_literal_arena(&work, fopts.query)
+		prefix_pat, _ := arena.alloc_concat(&work, esc_q, "%")
 		_collect_find_tier(
 			db, &work, &seen, &hits, limit, "prefix",
 			`SELECT s.id, f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
 			FROM symbols s JOIN files f ON f.id = s.file_id
-			WHERE s.kind != 'module' AND s.name LIKE ? COLLATE NOCASE
+			WHERE s.kind != 'module' AND s.name COLLATE NOCASE LIKE ? ESCAPE '\'
 			  AND (? = '' OR s.kind = ?)
 			  AND (? = 0 OR s.export_name IS NOT NULL)
-			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 			ORDER BY LENGTH(s.name) ASC, f.rel_path ASC, s.start_line ASC LIMIT ?;`,
 			prefix_pat, "", fopts.kind, fopts.exported_only, in_norm, in_like,
 		)
 	}
 
 	if !fopts.exact && len(hits) < limit {
-		// Tier 4: Safe FTS5 BM25 via `compile_fts5_query` (Red-Team B8!), falling back to `LIKE`.
+		// Tier 4: Safe FTS5 BM25 via `compile_fts5_query` (Red-Team B8!), falling back to escaped `LIKE`.
 		fts_q, fts_ok := compile_fts5_query(fopts.query, alloc)
 		defer if len(fts_q) > 0 {
 			delete(fts_q, alloc)
@@ -456,20 +730,21 @@ run_find :: proc(
 				WHERE fts.search_tokens MATCH ? AND s.kind != 'module'
 				  AND (? = '' OR s.kind = ?)
 				  AND (? = 0 OR s.export_name IS NOT NULL)
-				  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+				  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 				ORDER BY bm25(fts_symbols) ASC, f.rel_path ASC, s.start_line ASC LIMIT ?;`,
 				fts_q, "", fopts.kind, fopts.exported_only, in_norm, in_like,
 			)
 		} else if len(fopts.query) > 0 {
-			like_q, _ := arena.alloc_concat(&work, "%", fopts.query, "%")
+			esc_q := _escape_like_literal_arena(&work, fopts.query)
+			like_q, _ := arena.alloc_concat(&work, "%", esc_q, "%")
 			_collect_find_tier(
 				db, &work, &seen, &hits, limit, "like",
 				`SELECT s.id, f.rel_path, s.qualname, s.kind, s.visibility, s.start_line, s.end_line, s.signature, s.doc
 				FROM symbols s JOIN files f ON f.id = s.file_id
-				WHERE s.kind != 'module' AND s.name LIKE ? COLLATE NOCASE
+				WHERE s.kind != 'module' AND s.name COLLATE NOCASE LIKE ? ESCAPE '\'
 				  AND (? = '' OR s.kind = ?)
 				  AND (? = 0 OR s.export_name IS NOT NULL)
-				  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ?)
+				  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 				ORDER BY f.rel_path ASC, s.start_line ASC LIMIT ?;`,
 				like_q, "", fopts.kind, fopts.exported_only, in_norm, in_like,
 			)
@@ -568,7 +843,7 @@ _collect_find_tier :: proc(
 // Target Resolution (`file:line[:col]`, `file#qualname`, bare `symbol` + disambiguation)
 // =============================================================================
 
-@(private = "file")
+@(private = "package")
 _Resolved_Symbol :: struct {
 	id:                  i64,
 	canonical_symbol_id: i64,
@@ -641,6 +916,7 @@ _resolve_symbol_target :: proc(
 			WHERE f.rel_path = ? AND s.kind != 'module'
 			  AND s.start_line <= ? AND s.end_line >= ?
 			  AND (? = 0 OR s.start_line < ? OR s.start_col <= ?)
+			  AND (? = 0 OR s.end_line > ? OR (s.end_line = ? AND s.end_col >= ?))
 			ORDER BY (s.end_line - s.start_line) ASC, (s.byte_end - s.byte_start) ASC LIMIT 1;`,
 		)
 		if rc != .OK {
@@ -653,6 +929,10 @@ _resolve_symbol_target :: proc(
 		_ = sqlite.bind_int64(&stmt, 4, col_num)
 		_ = sqlite.bind_int64(&stmt, 5, line_num)
 		_ = sqlite.bind_int64(&stmt, 6, col_num)
+		_ = sqlite.bind_int64(&stmt, 7, col_num)
+		_ = sqlite.bind_int64(&stmt, 8, line_num)
+		_ = sqlite.bind_int64(&stmt, 9, line_num)
+		_ = sqlite.bind_int64(&stmt, 10, col_num)
 		cands := _read_resolved_symbols(&stmt, work, walloc)
 		if len(cands) == 0 {
 			return {}, nil, .Not_Found
@@ -660,12 +940,12 @@ _resolve_symbol_target :: proc(
 		return _follow_canonical_symbol(db, work, cands[0]), nil, .None
 	}
 
-	// Form 3: Bare `symbol` (prefer non-reexport exact qualname/name match; disambiguate if >1!).
+	// Form 3: Bare `symbol` (prefer non-reexport/non-alias exact qualname/name match; disambiguate if >1!).
 	stmt, _, rc := sqlite.prepare(
 		db,
 		`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.start_line
 		FROM symbols s JOIN files f ON f.id = s.file_id
-		WHERE s.kind != 'module' AND s.kind != 'reexport' AND (s.qualname = ? OR s.name = ?)
+		WHERE s.kind NOT IN ('module', 'reexport', 'export_alias') AND (s.qualname = ? OR s.name = ?)
 		ORDER BY (s.qualname = ?) DESC, (s.export_name IS NOT NULL) DESC, f.rel_path ASC, s.start_line ASC LIMIT 16;`,
 	)
 	if rc != .OK {
@@ -678,7 +958,28 @@ _resolve_symbol_target :: proc(
 
 	cands := _read_resolved_symbols(&stmt, work, walloc)
 	if len(cands) == 0 {
-		return {}, nil, .Not_Found
+		// Fallback: allow resolving an `export_alias` or `reexport` name to its canonical target.
+		astmt, _, arc := sqlite.prepare(
+			db,
+			`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.start_line
+			FROM symbols s JOIN files f ON f.id = s.file_id
+			WHERE s.kind IN ('export_alias', 'reexport') AND (s.qualname = ? OR s.name = ?)
+			ORDER BY (s.kind = 'export_alias') DESC, f.rel_path ASC, s.start_line ASC LIMIT 16;`,
+		)
+		if arc != .OK {
+			return {}, nil, .DB_Error
+		}
+		defer _ = sqlite.finalize(&astmt)
+		_ = sqlite.bind_text(&astmt, 1, raw_target)
+		_ = sqlite.bind_text(&astmt, 2, raw_target)
+		acands := _read_resolved_symbols(&astmt, work, walloc)
+		if len(acands) == 0 {
+			return {}, nil, .Not_Found
+		}
+		if len(acands) == 1 {
+			return _follow_canonical_symbol(db, work, acands[0]), nil, .None
+		}
+		return {}, acands, .Ambiguous_Target
 	}
 	if len(cands) == 1 {
 		return cands[0], nil, .None
@@ -794,16 +1095,16 @@ _parse_pos_i64 :: proc "contextless" (s: string) -> (i64, bool) {
 	return val, val > 0
 }
 
-@(private = "file")
+@(private = "package")
 _write_ambiguous_candidates :: proc(w: io.Writer, cands: []_Resolved_Symbol, format: Output_Format) {
 	if format == .Json {
 		for c in cands {
 			_, _ = io.write_string(w, `{"type":"disambiguate","target":`)
-			// Emit `path#qualname` for copy-pasteable disambiguation.
+			// Emit JSON-escaped `path#qualname` for copy-pasteable disambiguation (Red-Team B6!).
 			_ = io.write_byte(w, '"')
-			_, _ = io.write_string(w, c.rel_path)
+			_ = _write_json_string_content(w, c.rel_path)
 			_ = io.write_byte(w, '#')
-			_, _ = io.write_string(w, c.qualname)
+			_ = _write_json_string_content(w, c.qualname)
 			_, _ = io.write_string(w, `","kind":`)
 			_ = _write_json_string(w, c.kind)
 			_ = fmt.wprintf(w, `,"line":%d}` + "\n", c.start_line)
@@ -836,6 +1137,21 @@ run_refs :: proc(
 	db := &sess.db
 	limit := ropts.limit if ropts.limit > 0 else DEFAULT_REFS_LIMIT
 
+	in_norm, in_ok := _normalize_rel_path(ropts.in_path, alloc)
+	if !in_ok {
+		return .OOM
+	}
+	defer if len(in_norm) > 0 {
+		delete(in_norm, alloc)
+	}
+	in_like, il_ok := _make_path_prefix_like(in_norm, alloc)
+	if !il_ok {
+		return .OOM
+	}
+	defer if len(in_like) > 0 {
+		delete(in_like, alloc)
+	}
+
 	work: arena.Arena
 	if aerr := arena.init(&work, {mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte}); aerr != nil {
 		return .OOM
@@ -863,80 +1179,96 @@ run_refs :: proc(
 		_ = fmt.wprintf(w, "target: %s:%d [%s] %s\n", target_sym.rel_path, target_sym.start_line, target_sym.kind, target_sym.qualname)
 	}
 
-	// Exact references.
+	// Exact references (filtered by kind & path BEFORE `LIMIT ?`).
 	{
 		sql := `SELECT f.rel_path, COALESCE(src.qualname, '<module>'), r.kind, r.line, r.col
 			FROM refs r
 			JOIN files f ON f.id = r.src_file_id
 			LEFT JOIN symbols src ON src.id = r.src_symbol_id
 			WHERE r.dst_symbol_id = ? AND r.confidence = 'exact'
+			  AND (? = '' OR r.kind = ?)
+			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 			ORDER BY f.rel_path ASC, r.line ASC, r.col ASC LIMIT ?;`
 		stmt, _, rc := sqlite.prepare(db, sql)
-		if rc == .OK {
-			defer _ = sqlite.finalize(&stmt)
-			_ = sqlite.bind_int64(&stmt, 1, target_sym.id)
-			_ = sqlite.bind_int64(&stmt, 2, i64(limit))
-			printed_hdr := false
-			for sqlite.step(&stmt) == .ROW {
-				rp := sqlite.column_text(&stmt, 0)
-				src_q := sqlite.column_text(&stmt, 1)
-				rk := sqlite.column_text(&stmt, 2)
-				ln := sqlite.column_int64(&stmt, 3)
-				col := sqlite.column_int64(&stmt, 4)
-				if ropts.format == .Json {
-					_, _ = io.write_string(w, `{"type":"ref","confidence":"exact","path":`)
-					_ = _write_json_string(w, rp)
-					_, _ = io.write_string(w, `,"from":`)
-					_ = _write_json_string(w, src_q)
-					_, _ = io.write_string(w, `,"kind":`)
-					_ = _write_json_string(w, rk)
-					_ = fmt.wprintf(w, `,"line":%d,"col":%d}` + "\n", ln, col)
-				} else {
-					if !printed_hdr {
-						_, _ = io.write_string(w, "exact:\n")
-						printed_hdr = true
-					}
-					_ = fmt.wprintf(w, "  %s:%d:%d [%s] in %s\n", rp, ln, col, rk, src_q)
+		if rc != .OK {
+			return .DB_Error
+		}
+		defer _ = sqlite.finalize(&stmt)
+		_ = sqlite.bind_int64(&stmt, 1, target_sym.id)
+		_ = sqlite.bind_text(&stmt, 2, ropts.kind)
+		_ = sqlite.bind_text(&stmt, 3, ropts.kind)
+		_ = sqlite.bind_text(&stmt, 4, in_norm)
+		_ = sqlite.bind_text(&stmt, 5, in_norm)
+		_ = sqlite.bind_text(&stmt, 6, in_like)
+		_ = sqlite.bind_int64(&stmt, 7, i64(limit))
+		printed_hdr := false
+		for sqlite.step(&stmt) == .ROW {
+			rp := sqlite.column_text(&stmt, 0)
+			src_q := sqlite.column_text(&stmt, 1)
+			rk := sqlite.column_text(&stmt, 2)
+			ln := sqlite.column_int64(&stmt, 3)
+			col := sqlite.column_int64(&stmt, 4)
+			if ropts.format == .Json {
+				_, _ = io.write_string(w, `{"type":"ref","confidence":"exact","path":`)
+				_ = _write_json_string(w, rp)
+				_, _ = io.write_string(w, `,"from":`)
+				_ = _write_json_string(w, src_q)
+				_, _ = io.write_string(w, `,"kind":`)
+				_ = _write_json_string(w, rk)
+				_ = fmt.wprintf(w, `,"line":%d,"col":%d}` + "\n", ln, col)
+			} else {
+				if !printed_hdr {
+					_, _ = io.write_string(w, "exact:\n")
+					printed_hdr = true
 				}
+				_ = fmt.wprintf(w, "  %s:%d:%d [%s] in %s\n", rp, ln, col, rk, src_q)
 			}
 		}
 	}
 
-	// Heuristic references (separated clearly from exact!).
+	// Heuristic references (separated clearly from exact, filtered by kind & path BEFORE `LIMIT ?`).
 	if ropts.include_heuristic {
 		sql := `SELECT f.rel_path, COALESCE(src.qualname, '<module>'), r.kind, r.line, r.col
 			FROM refs r
 			JOIN files f ON f.id = r.src_file_id
 			LEFT JOIN symbols src ON src.id = r.src_symbol_id
 			WHERE r.confidence = 'heuristic' AND r.target_name = ?
+			  AND (? = '' OR r.kind = ?)
+			  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
 			ORDER BY f.rel_path ASC, r.line ASC, r.col ASC LIMIT ?;`
 		stmt, _, rc := sqlite.prepare(db, sql)
-		if rc == .OK {
-			defer _ = sqlite.finalize(&stmt)
-			_ = sqlite.bind_text(&stmt, 1, target_sym.name)
-			_ = sqlite.bind_int64(&stmt, 2, i64(limit))
-			printed_hdr := false
-			for sqlite.step(&stmt) == .ROW {
-				rp := sqlite.column_text(&stmt, 0)
-				src_q := sqlite.column_text(&stmt, 1)
-				rk := sqlite.column_text(&stmt, 2)
-				ln := sqlite.column_int64(&stmt, 3)
-				col := sqlite.column_int64(&stmt, 4)
-				if ropts.format == .Json {
-					_, _ = io.write_string(w, `{"type":"ref","confidence":"heuristic","path":`)
-					_ = _write_json_string(w, rp)
-					_, _ = io.write_string(w, `,"from":`)
-					_ = _write_json_string(w, src_q)
-					_, _ = io.write_string(w, `,"kind":`)
-					_ = _write_json_string(w, rk)
-					_ = fmt.wprintf(w, `,"line":%d,"col":%d}` + "\n", ln, col)
-				} else {
-					if !printed_hdr {
-						_, _ = io.write_string(w, "heuristic:\n")
-						printed_hdr = true
-					}
-					_ = fmt.wprintf(w, "  %s:%d:%d [%s] in %s\n", rp, ln, col, rk, src_q)
+		if rc != .OK {
+			return .DB_Error
+		}
+		defer _ = sqlite.finalize(&stmt)
+		_ = sqlite.bind_text(&stmt, 1, target_sym.name)
+		_ = sqlite.bind_text(&stmt, 2, ropts.kind)
+		_ = sqlite.bind_text(&stmt, 3, ropts.kind)
+		_ = sqlite.bind_text(&stmt, 4, in_norm)
+		_ = sqlite.bind_text(&stmt, 5, in_norm)
+		_ = sqlite.bind_text(&stmt, 6, in_like)
+		_ = sqlite.bind_int64(&stmt, 7, i64(limit))
+		printed_hdr := false
+		for sqlite.step(&stmt) == .ROW {
+			rp := sqlite.column_text(&stmt, 0)
+			src_q := sqlite.column_text(&stmt, 1)
+			rk := sqlite.column_text(&stmt, 2)
+			ln := sqlite.column_int64(&stmt, 3)
+			col := sqlite.column_int64(&stmt, 4)
+			if ropts.format == .Json {
+				_, _ = io.write_string(w, `{"type":"ref","confidence":"heuristic","path":`)
+				_ = _write_json_string(w, rp)
+				_, _ = io.write_string(w, `,"from":`)
+				_ = _write_json_string(w, src_q)
+				_, _ = io.write_string(w, `,"kind":`)
+				_ = _write_json_string(w, rk)
+				_ = fmt.wprintf(w, `,"line":%d,"col":%d}` + "\n", ln, col)
+			} else {
+				if !printed_hdr {
+					_, _ = io.write_string(w, "heuristic:\n")
+					printed_hdr = true
 				}
+				_ = fmt.wprintf(w, "  %s:%d:%d [%s] in %s\n", rp, ln, col, rk, src_q)
 			}
 		}
 	}
@@ -1192,14 +1524,19 @@ run_impact :: proc(
 
 	if len(norm_file) > 0 {
 		fstmt, _, frc := sqlite.prepare(db, "SELECT id, rel_path FROM files WHERE rel_path = ?;")
-		if frc == .OK {
-			_ = sqlite.bind_text(&fstmt, 1, norm_file)
-			if sqlite.step(&fstmt) == .ROW {
-				seed_file_id = sqlite.column_int64(&fstmt, 0)
-				seed_label = _clone_arena_str(&work, sqlite.column_text(&fstmt, 1))
-			}
-			_ = sqlite.finalize(&fstmt)
+		if frc != .OK {
+			return .DB_Error
 		}
+		_ = sqlite.bind_text(&fstmt, 1, norm_file)
+		step_rc := sqlite.step(&fstmt)
+		if step_rc == .ROW {
+			seed_file_id = sqlite.column_int64(&fstmt, 0)
+			seed_label = _clone_arena_str(&work, sqlite.column_text(&fstmt, 1))
+		} else if step_rc != .DONE {
+			_ = sqlite.finalize(&fstmt)
+			return .DB_Error
+		}
+		_ = sqlite.finalize(&fstmt)
 	}
 
 	if seed_file_id == 0 {
@@ -1230,7 +1567,14 @@ run_impact :: proc(
 			return .DB_Error
 		}
 		defer _ = sqlite.finalize(&stmt)
-		for sqlite.step(&stmt) == .ROW {
+		for {
+			s_rc := sqlite.step(&stmt)
+			if s_rc == .DONE {
+				break
+			}
+			if s_rc != .ROW {
+				return .DB_Error
+			}
 			fid := sqlite.column_int64(&stmt, 0)
 			meta_by_id[fid] = File_Meta{
 				id       = fid,
@@ -1243,12 +1587,23 @@ run_impact :: proc(
 
 	rev_adj := make(map[i64][dynamic]i64, 64, walloc)
 	{
-		stmt, _, rc := sqlite.prepare(db, "SELECT DISTINCT src_file_id, dst_file_id FROM edges WHERE dst_file_id IS NOT NULL;")
+		edge_sql := "SELECT DISTINCT src_file_id, dst_file_id FROM edges WHERE dst_file_id IS NOT NULL;"
+		if iopts.runtime_only {
+			edge_sql = "SELECT DISTINCT src_file_id, dst_file_id FROM edges WHERE dst_file_id IS NOT NULL AND is_type_only = 0 AND kind != 'import_type';"
+		}
+		stmt, _, rc := sqlite.prepare(db, edge_sql)
 		if rc != .OK {
 			return .DB_Error
 		}
 		defer _ = sqlite.finalize(&stmt)
-		for sqlite.step(&stmt) == .ROW {
+		for {
+			s_rc := sqlite.step(&stmt)
+			if s_rc == .DONE {
+				break
+			}
+			if s_rc != .ROW {
+				return .DB_Error
+			}
 			sfid := sqlite.column_int64(&stmt, 0)
 			dfid := sqlite.column_int64(&stmt, 1)
 			_, list_ptr, ins, _ := map_entry(&rev_adj, dfid)
@@ -1373,22 +1728,25 @@ run_impact :: proc(
 	} else {
 		_ = fmt.wprintf(w, "impact (%s): %s (direct=%d transitive=%d entries=%d tests=%d)\n",
 			seed_kind, seed_label, len(direct), len(transitive), len(entries), len(tests))
-		if len(direct) > 0 {
+		shown := 0
+		if len(direct) > 0 && shown < limit {
 			_, _ = io.write_string(w, "direct:\n")
-			for it, i in direct {
-				if i >= limit {
+			for &it in direct {
+				if shown >= limit {
 					break
 				}
 				_ = fmt.wprintf(w, "  %s\n", it.rel_path)
+				shown += 1
 			}
 		}
-		if len(transitive) > 0 {
+		if len(transitive) > 0 && shown < limit {
 			_, _ = io.write_string(w, "transitive:\n")
-			for it, i in transitive {
-				if i >= limit {
+			for &it in transitive {
+				if shown >= limit {
 					break
 				}
 				_ = fmt.wprintf(w, "  [d=%d] %s\n", it.depth, it.rel_path)
+				shown += 1
 			}
 		}
 		if len(entries) > 0 {
@@ -1589,8 +1947,10 @@ run_sql :: proc(
 					_ = fmt.wprintf(w, "%d", sqlite.column_int64(&stmt, ci))
 				case .Float:
 					_ = _write_json_f64(w, sqlite.column_double(&stmt, ci))
-				case .Text, .Blob:
+				case .Text:
 					_ = _write_json_string(w, sqlite.column_text(&stmt, ci))
+				case .Blob:
+					_ = _write_json_blob_hex(w, sqlite.column_blob(&stmt, ci))
 				}
 			}
 			_, _ = io.write_string(w, "}\n")
@@ -1606,8 +1966,10 @@ run_sql :: proc(
 					_ = fmt.wprintf(w, "%d", sqlite.column_int64(&stmt, ci))
 				case .Float:
 					_ = fmt.wprintf(w, "%g", sqlite.column_double(&stmt, ci))
-				case .Text, .Blob:
+				case .Text:
 					_write_tsv_cell(w, sqlite.column_text(&stmt, ci))
+				case .Blob:
+					_write_tsv_blob_hex(w, sqlite.column_blob(&stmt, ci))
 				}
 			}
 			_ = io.write_byte(w, '\n')
@@ -1704,41 +2066,79 @@ run_rebuild :: proc(
 // Query Internal Helpers
 // =============================================================================
 
+// Escapes `\`, `_`, and `%` for SQL `LIKE ... ESCAPE '\'` patterns (Red-Team M10).
+@(private = "file", require_results)
+_escape_like_literal_arena :: proc(a: ^arena.Arena, s: string) -> string {
+	if len(s) == 0 {
+		return ""
+	}
+	b: strings.Builder
+	strings.builder_init_len_cap(&b, 0, len(s) + 8, arena.allocator(a))
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		if ch == '\\' || ch == '%' || ch == '_' {
+			_ = strings.write_byte(&b, '\\')
+		}
+		_ = strings.write_byte(&b, ch)
+	}
+	return strings.to_string(b)
+}
+
 @(private = "file", require_results)
 _make_path_prefix_like :: proc(norm_prefix: string, alloc: mem.Allocator) -> (string, bool) {
 	if len(norm_prefix) == 0 {
 		return "", true
 	}
-	buf, err := make([]u8, len(norm_prefix) + 2, alloc)
+	extra := 0
+	for i in 0 ..< len(norm_prefix) {
+		ch := norm_prefix[i]
+		if ch == '\\' || ch == '%' || ch == '_' {
+			extra += 1
+		}
+	}
+	buf, err := make([]u8, len(norm_prefix) + extra + 2, alloc)
 	if err != .None {
 		return "", false
 	}
-	copy(buf[:len(norm_prefix)], norm_prefix)
-	buf[len(norm_prefix)] = '/'
-	buf[len(norm_prefix) + 1] = '%'
+	w := 0
+	for i in 0 ..< len(norm_prefix) {
+		ch := norm_prefix[i]
+		if ch == '\\' || ch == '%' || ch == '_' {
+			buf[w] = '\\'
+			w += 1
+		}
+		buf[w] = ch
+		w += 1
+	}
+	buf[w] = '/'
+	buf[w + 1] = '%'
 	return string(buf), true
 }
 
 @(private = "file", require_results)
-_count_filtered :: proc(
+_count_filtered_files :: proc(
 	db: ^sqlite.DB,
-	base_sql: string,
 	has_filter: bool,
 	prefix: string,
 	like_pat: string,
-	col_name: string,
+	lang_filter: string,
 ) -> i64 {
 	if !has_filter {
-		return _query_count(db, base_sql)
+		return _query_count(db, "SELECT COUNT(*) FROM files;")
 	}
-	_ = col_name
-	stmt, _, rc := sqlite.prepare(db, "SELECT COUNT(*) FROM files WHERE rel_path = ? OR rel_path LIKE ?;")
+	stmt, _, rc := sqlite.prepare(
+		db,
+		`SELECT COUNT(*) FROM files WHERE (? = '' OR rel_path = ? OR rel_path LIKE ? ESCAPE '\') AND (? = '' OR language = ?);`,
+	)
 	if rc != .OK {
 		return 0
 	}
 	defer _ = sqlite.finalize(&stmt)
 	_ = sqlite.bind_text(&stmt, 1, prefix)
-	_ = sqlite.bind_text(&stmt, 2, like_pat)
+	_ = sqlite.bind_text(&stmt, 2, prefix)
+	_ = sqlite.bind_text(&stmt, 3, like_pat)
+	_ = sqlite.bind_text(&stmt, 4, lang_filter)
+	_ = sqlite.bind_text(&stmt, 5, lang_filter)
 	if sqlite.step(&stmt) != .ROW {
 		return 0
 	}
@@ -1752,19 +2152,27 @@ _count_filtered_join :: proc(
 	has_filter: bool,
 	prefix: string,
 	like_pat: string,
+	lang_filter: string,
 ) -> i64 {
 	if !has_filter {
 		return _query_count(db, base_sql)
 	}
-	buf: [256]u8 = ---
-	full := fmt.bprintf(buf[:], "%s AND (f.rel_path = ? OR f.rel_path LIKE ?);", base_sql)
+	buf: [384]u8 = ---
+	full := fmt.bprintf(
+		buf[:],
+		`%s AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\') AND (? = '' OR f.language = ?);`,
+		base_sql,
+	)
 	stmt, _, rc := sqlite.prepare(db, full)
 	if rc != .OK {
 		return 0
 	}
 	defer _ = sqlite.finalize(&stmt)
 	_ = sqlite.bind_text(&stmt, 1, prefix)
-	_ = sqlite.bind_text(&stmt, 2, like_pat)
+	_ = sqlite.bind_text(&stmt, 2, prefix)
+	_ = sqlite.bind_text(&stmt, 3, like_pat)
+	_ = sqlite.bind_text(&stmt, 4, lang_filter)
+	_ = sqlite.bind_text(&stmt, 5, lang_filter)
 	if sqlite.step(&stmt) != .ROW {
 		return 0
 	}
