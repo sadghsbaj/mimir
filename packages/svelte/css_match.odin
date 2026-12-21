@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package mimir_svelte
 
+import "base:runtime"
 import "core:mem"
 import "mimir:arena"
 import js_ast "mimir:ast"
@@ -667,6 +668,19 @@ _append_match_node :: proc(
 }
 
 @(private = "file")
+_Class_Expr_Mode :: enum u8 {
+	Clsx,        // Unquoted `class={expr}`: Svelte 5 clsx semantics
+	Quoted_Attr, // Quoted/mixed `class="a {expr}"`: Svelte template interpolation (`expr ?? ''`)
+	To_String,   // JS template literal `${expr}` & computed object key `{ [expr]: v }`: JS `String(expr)`
+}
+
+@(private = "file")
+_Class_Mark :: struct {
+	static_len: int,
+	dir_len:    int,
+}
+
+@(private = "file")
 _Class_Collector :: struct {
 	idx:             ^_Template_Index,
 	static_buf:      [16]string,
@@ -677,6 +691,34 @@ _Class_Collector :: struct {
 	dir_len:         int,
 	static_use_heap: bool,
 	dir_use_heap:    bool,
+}
+
+@(private = "file", require_results)
+_class_collector_mark :: #force_inline proc "contextless" (c: ^_Class_Collector) -> _Class_Mark {
+	return _Class_Mark{
+		static_len = len(c.static_heap) if c.static_use_heap else c.static_len,
+		dir_len    = len(c.dir_heap) if c.dir_use_heap else c.dir_len,
+	}
+}
+
+@(private = "file")
+_class_collector_rollback :: proc "contextless" (c: ^_Class_Collector, m: _Class_Mark) {
+	if c.static_use_heap {
+		if m.static_len <= len(c.static_heap) {
+			raw := (^runtime.Raw_Dynamic_Array)(&c.static_heap)
+			raw.len = m.static_len
+		}
+	} else if m.static_len <= c.static_len {
+		c.static_len = m.static_len
+	}
+	if c.dir_use_heap {
+		if m.dir_len <= len(c.dir_heap) {
+			raw := (^runtime.Raw_Dynamic_Array)(&c.dir_heap)
+			raw.len = m.dir_len
+		}
+	} else if m.dir_len <= c.dir_len {
+		c.dir_len = m.dir_len
+	}
 }
 
 @(private = "file")
@@ -820,6 +862,82 @@ _expr_is_static_true :: proc "contextless" (expr: js_ast.Expr) -> bool {
 }
 
 @(private = "file", require_results)
+_numeric_literal_is_canonical_raw :: #force_inline proc "contextless" (lit: ^js_ast.Numeric_Literal) -> bool {
+	return lit != nil && lit.base == .Decimal && lit.flags == {} && len(lit.raw) > 0 && len(lit.raw) <= 15
+}
+
+@(private = "file", require_results)
+_prop_key_is_proto :: proc "contextless" (key: js_ast.Property_Key) -> bool {
+	#partial switch k in key {
+	case ^js_ast.Ident_Name:
+		return k != nil && k.name == "__proto__"
+	case ^js_ast.String_Literal:
+		return k != nil && string(k.value) == "__proto__"
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_static_prop_key_canonical_str :: proc "contextless" (key: js_ast.Property_Key) -> (string, bool) {
+	#partial switch k in key {
+	case ^js_ast.Ident_Name:
+		if k != nil {
+			return k.name, true
+		}
+	case ^js_ast.String_Literal:
+		if k != nil {
+			return string(k.value), true
+		}
+	case ^js_ast.Numeric_Literal:
+		if k != nil {
+			if k.value == 0 {
+				return "0", true
+			}
+			if _numeric_literal_is_canonical_raw(k) {
+				return k.raw, true
+			}
+		}
+	case ^js_ast.BigInt_Literal:
+		if k != nil {
+			return k.value, true
+		}
+	}
+	return "", false
+}
+
+// Return true iff `Object_Expr` has no spreads, no computed keys, no methods/accessors,
+// and no duplicate canonical keys — the exact condition under which a `prop: true` entry
+// is provably unconditional at runtime and safe to place in `static_classes`.
+@(private = "file", require_results)
+_object_expr_allows_unconditional :: proc "contextless" (e: ^js_ast.Object_Expr) -> bool {
+	n := len(e.properties)
+	if n == 0 {
+		return true
+	}
+	if n > 32 {
+		return false
+	}
+	seen: [32]string = ---
+	for prop, i in e.properties {
+		p, is_prop := prop.(^js_ast.Object_Property)
+		if !is_prop || p == nil || (.Computed in p.flags) {
+			return false
+		}
+		k_str, ok := _static_prop_key_canonical_str(js_ast.object_property_key(p))
+		if !ok {
+			return false
+		}
+		for j in 0 ..< i {
+			if seen[j] == k_str {
+				return false
+			}
+		}
+		seen[i] = k_str
+	}
+	return true
+}
+
+@(private = "file", require_results)
 _extract_object_key :: proc(
 	c: ^_Class_Collector,
 	key: js_ast.Property_Key,
@@ -837,7 +955,7 @@ _extract_object_key :: proc(
 		if !ok {
 			return true
 		}
-		return _extract_class_expr(c, k_expr, false, unconditional, depth + 1)
+		return _extract_class_expr(c, k_expr, .To_String, unconditional, depth + 1)
 	}
 	#partial switch k in key {
 	case ^js_ast.Ident_Name:
@@ -856,6 +974,13 @@ _extract_object_key :: proc(
 		if k == nil {
 			return true
 		}
+		if k.value == 0 {
+			_class_collector_push_token(c, "0", unconditional)
+			return false
+		}
+		if !_numeric_literal_is_canonical_raw(k) {
+			return true
+		}
 		_class_collector_push_token(c, k.raw, unconditional)
 		return false
 	case ^js_ast.BigInt_Literal:
@@ -868,14 +993,15 @@ _extract_object_key :: proc(
 	return true
 }
 
-// Statically analyze a Svelte `class` JS/TS expression (including Svelte 5 clsx arrays & objects).
+// Statically analyze a Svelte `class` JS/TS expression (Svelte 5 clsx, quoted interpolation,
+// or JS `ToString` coercion for template literals and computed object keys).
 // Pushes unconditional tokens into `static_classes` and conditional tokens into `directive_classes`.
 // Returns `opaque = true` when the expression can produce unknown runtime class names.
 @(private = "file", require_results)
 _extract_class_expr :: proc(
 	c: ^_Class_Collector,
 	expr: js_ast.Expr,
-	allow_clsx: bool,
+	mode: _Class_Expr_Mode,
 	unconditional: bool,
 	depth: int,
 ) -> (
@@ -951,7 +1077,7 @@ _extract_class_expr :: proc(
 			}
 		}
 		for sub in e.expressions {
-			if _extract_class_expr(c, sub, false, false, depth + 1) {
+			if _extract_class_expr(c, sub, .To_String, false, depth + 1) {
 				return true
 			}
 			if c.idx.oom_hit {
@@ -960,20 +1086,52 @@ _extract_class_expr :: proc(
 		}
 		return false
 
-	case ^js_ast.Null_Literal, ^js_ast.Boolean_Literal:
+	case ^js_ast.Null_Literal:
+		if mode == .To_String {
+			_class_collector_push_token(c, "null", unconditional)
+		}
+		return false
+
+	case ^js_ast.Boolean_Literal:
+		if e == nil {
+			return true
+		}
+		if mode != .Clsx {
+			_class_collector_push_token(c, "true" if e.value else "false", unconditional)
+		}
 		return false
 
 	case ^js_ast.Numeric_Literal:
 		if e == nil {
 			return true
 		}
-		if e.value != 0 {
-			_class_collector_push_token(c, e.raw, unconditional)
+		if e.value == 0 {
+			if mode != .Clsx {
+				_class_collector_push_token(c, "0", unconditional)
+			}
+			return false
+		}
+		if !_numeric_literal_is_canonical_raw(e) {
+			return true
+		}
+		_class_collector_push_token(c, e.raw, unconditional)
+		return false
+
+	case ^js_ast.BigInt_Literal:
+		if e == nil {
+			return true
+		}
+		// `clsx` ignores all BigInt values; string interpolation / ToString emits canonical decimal digits.
+		if mode != .Clsx {
+			_class_collector_push_token(c, e.value, unconditional)
 		}
 		return false
 
 	case ^js_ast.Ident_Ref:
 		if e != nil && e.name == "undefined" {
+			if mode == .To_String {
+				_class_collector_push_token(c, "undefined", unconditional)
+			}
 			return false
 		}
 		return true
@@ -983,9 +1141,16 @@ _extract_class_expr :: proc(
 			return true
 		}
 		if e.op == .Void {
+			if mode == .To_String {
+				_class_collector_push_token(c, "undefined", unconditional)
+			}
 			return false
 		}
-		if e.op == .Logical_Not && allow_clsx {
+		if e.op == .Logical_Not {
+			if mode != .Clsx {
+				_class_collector_push_dir(c, "true")
+				_class_collector_push_dir(c, "false")
+			}
 			return false
 		}
 		return true
@@ -994,13 +1159,13 @@ _extract_class_expr :: proc(
 		if e == nil {
 			return true
 		}
-		if _extract_class_expr(c, e.consequent, allow_clsx, false, depth + 1) {
+		if _extract_class_expr(c, e.consequent, mode, false, depth + 1) {
 			return true
 		}
 		if c.idx.oom_hit {
 			return false
 		}
-		return _extract_class_expr(c, e.alternate, allow_clsx, false, depth + 1)
+		return _extract_class_expr(c, e.alternate, mode, false, depth + 1)
 
 	case ^js_ast.Logical_Expr:
 		if e == nil {
@@ -1008,20 +1173,35 @@ _extract_class_expr :: proc(
 		}
 		switch e.op {
 		case .And:
-			return _extract_class_expr(c, e.right, allow_clsx, false, depth + 1)
+			// In non-clsx contexts, a falsy LHS short-circuits and stringifies directly.
+			if mode == .Quoted_Attr {
+				_class_collector_push_dir(c, "false")
+				_class_collector_push_dir(c, "0")
+				_class_collector_push_dir(c, "NaN")
+			} else if mode == .To_String {
+				_class_collector_push_dir(c, "false")
+				_class_collector_push_dir(c, "0")
+				_class_collector_push_dir(c, "NaN")
+				_class_collector_push_dir(c, "null")
+				_class_collector_push_dir(c, "undefined")
+			}
+			if c.idx.oom_hit {
+				return false
+			}
+			return _extract_class_expr(c, e.right, mode, false, depth + 1)
 		case .Or, .Coalesce:
-			if _extract_class_expr(c, e.left, allow_clsx, false, depth + 1) {
+			if _extract_class_expr(c, e.left, mode, false, depth + 1) {
 				return true
 			}
 			if c.idx.oom_hit {
 				return false
 			}
-			return _extract_class_expr(c, e.right, allow_clsx, false, depth + 1)
+			return _extract_class_expr(c, e.right, mode, false, depth + 1)
 		}
 		return true
 
 	case ^js_ast.Array_Expr:
-		if !allow_clsx || e == nil {
+		if mode != .Clsx || e == nil {
 			return true
 		}
 		for elem in e.elements {
@@ -1043,7 +1223,7 @@ _extract_class_expr :: proc(
 				if !is_arr || arr == nil {
 					return true
 				}
-				if _extract_class_expr(c, arr, true, unconditional, depth + 1) {
+				if _extract_class_expr(c, arr, .Clsx, unconditional, depth + 1) {
 					return true
 				}
 				continue
@@ -1052,42 +1232,35 @@ _extract_class_expr :: proc(
 			if !is_expr {
 				return true
 			}
-			if _extract_class_expr(c, elem_expr, true, unconditional, depth + 1) {
+			if _extract_class_expr(c, elem_expr, .Clsx, unconditional, depth + 1) {
 				return true
 			}
 		}
 		return false
 
 	case ^js_ast.Object_Expr:
-		if !allow_clsx || e == nil {
+		if mode != .Clsx || e == nil {
 			return true
 		}
-		// Pre-check spreads: a non-literal spread can add or override any key (e.g. `{ a: true, ...obj }`).
-		for prop in e.properties {
-			if spread, is_spread := prop.(^js_ast.Spread_Element); is_spread {
-				if spread == nil {
-					return true
-				}
-				unwrapped, u_ok := _unwrap_class_expr(spread.argument)
-				if !u_ok {
-					return true
-				}
-				if obj, is_obj := unwrapped.(^js_ast.Object_Expr); !is_obj || obj == nil {
-					return true
-				}
-			}
-		}
+		can_uncond := unconditional && _object_expr_allows_unconditional(e)
 		for prop in e.properties {
 			if c.idx.oom_hit {
 				return false
 			}
 			switch p in prop {
 			case ^js_ast.Spread_Element:
+				if p == nil {
+					return true
+				}
 				unwrapped, u_ok := _unwrap_class_expr(p.argument)
 				if !u_ok {
 					return true
 				}
-				if _extract_class_expr(c, unwrapped, true, unconditional, depth + 1) {
+				obj, is_obj := unwrapped.(^js_ast.Object_Expr)
+				if !is_obj || obj == nil {
+					return true
+				}
+				if _extract_class_expr(c, obj, .Clsx, false, depth + 1) {
 					return true
 				}
 			case ^js_ast.Object_Method_Property:
@@ -1101,8 +1274,14 @@ _extract_class_expr :: proc(
 				if p == nil {
 					return true
 				}
-				val_uncond := unconditional && _expr_is_static_true(p.value)
-				if _extract_object_key(c, js_ast.object_property_key(p), .Computed in p.flags, val_uncond, depth) {
+				key := js_ast.object_property_key(p)
+				// Non-computed, non-shorthand `__proto__: x` mutates [[Prototype]], which `clsx`'s
+				// `for..in` enumerates at runtime -> conservatively opaque.
+				if !(.Computed in p.flags) && !(.Shorthand in p.flags) && _prop_key_is_proto(key) {
+					return true
+				}
+				val_uncond := can_uncond && _expr_is_static_true(p.value)
+				if _extract_object_key(c, key, .Computed in p.flags, val_uncond, depth) {
 					return true
 				}
 			}
@@ -1142,14 +1321,16 @@ _analyze_class_attr :: proc(
 	// Single unquoted expression: `class={expr}` (supports Svelte 5 clsx arrays & objects).
 	if len(attr.parts) == 1 && attr.quote == .None {
 		if et, is_expr := attr.parts[0].(^Expression_Tag); is_expr {
+			mark := _class_collector_mark(cls)
 			opaque := true
 			if et != nil && et.expr != nil {
-				opaque = _extract_class_expr(cls, et.expr, true, true, 0)
+				opaque = _extract_class_expr(cls, et.expr, .Clsx, true, 0)
 			}
 			if idx.oom_hit {
 				return "", false, false
 			}
 			if opaque {
+				_class_collector_rollback(cls, mark)
 				mnode.has_dynamic_class = true
 				return "", true, true
 			}
@@ -1210,9 +1391,11 @@ _analyze_class_attr :: proc(
 				_class_collector_push_whitespace_split(cls, p.value, true)
 			}
 		case ^Expression_Tag:
+			expr_mark := _class_collector_mark(cls)
 			if p == nil || p.expr == nil {
 				any_opaque = true
-			} else if _extract_class_expr(cls, p.expr, false, false, 0) {
+			} else if _extract_class_expr(cls, p.expr, .Quoted_Attr, false, 0) {
+				_class_collector_rollback(cls, expr_mark)
 				any_opaque = true
 			}
 		}
@@ -1351,7 +1534,9 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, it
 	}
 
 	if cls.static_use_heap {
-		mnode.static_classes = cls.static_heap[:]
+		if len(cls.static_heap) > 0 {
+			mnode.static_classes = cls.static_heap[:]
+		}
 	} else if cls.static_len > 0 {
 		sl, err := arena.alloc_slice_clone_fast(idx.a, cls.static_buf[:cls.static_len])
 		if err != nil {
@@ -1362,7 +1547,9 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, it
 	}
 
 	if cls.dir_use_heap {
-		mnode.directive_classes = cls.dir_heap[:]
+		if len(cls.dir_heap) > 0 {
+			mnode.directive_classes = cls.dir_heap[:]
+		}
 	} else if cls.dir_len > 0 {
 		sl, err := arena.alloc_slice_clone_fast(idx.a, cls.dir_buf[:cls.dir_len])
 		if err != nil {
