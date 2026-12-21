@@ -26,10 +26,11 @@ Run_IO :: struct {
 	has_stdin_data: bool,
 }
 
-// Registered top-level CLI commands (add future lint, build, test commands here).
+// Registered top-level CLI commands (add future build, test commands here).
 Command_Id :: enum u8 {
 	Check,
 	Fmt,
+	Lint,
 	Validate,
 	Init,
 	Schema,
@@ -49,7 +50,7 @@ Command_Meta :: struct {
 
 // Single source of truth for registered CLI commands (read-only, zero mutable globals).
 @(rodata)
-REGISTERED_COMMANDS := [8]Command_Meta{
+REGISTERED_COMMANDS := [9]Command_Meta{
 	{
 		id      = .Check,
 		name    = "check",
@@ -77,6 +78,24 @@ REGISTERED_COMMANDS := [8]Command_Meta{
 			"  -h, --help          Show help\n",
 	},
 	{
+		id      = .Lint,
+		name    = "lint",
+		summary = "Lint JS/TS/Svelte/Astro/HTML/CSS/data files (rules, type-aware, typos, unused, plugins)",
+		usage   = "mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--list-rules] [--config <path>] [--threads <N>] [--json]",
+		details = "flags:\n" +
+			"  --fix            Apply safe auto-fixes in place\n" +
+			"  --fix-unsafe     Apply safe and suggestion auto-fixes in place\n" +
+			"  --only <parts>   Run subset of: rules,type-aware,typos,unused,plugins\n" +
+			"  --no-type-aware  Disable type-aware ts/* rules\n" +
+			"  --no-typos       Disable typos/no-misspelling\n" +
+			"  --no-unused      Disable project-wide unused/* (Knip) analysis\n" +
+			"  --list-rules     Print all 67 built-in rules and exit 0\n" +
+			"  --config <path>  Explicit path to mimir.toml\n" +
+			"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
+			"  --json           Output diagnostics as mimir:diag JSONL\n" +
+			"  -h, --help       Show help\n",
+	},
+	{
 		id      = .Validate,
 		name    = "validate",
 		summary = "Validate mimir.toml against strict schema",
@@ -101,7 +120,7 @@ REGISTERED_COMMANDS := [8]Command_Meta{
 		name    = "schema",
 		summary = "Print strict mimir.toml schema [section]",
 		usage   = "mimir schema [section]",
-		details = "sections: workspace, check, fmt, overrides (omit for all)\n" +
+		details = "sections: workspace, check, fmt, lint, overrides (omit for all)\n" +
 			"flags:\n" +
 			"  -h, --help  Show help\n",
 	},
@@ -254,6 +273,8 @@ _dispatch_command :: proc(
 		return _cmd_check(args, io_ctx, allocator)
 	case .Fmt:
 		return _cmd_fmt(args, io_ctx, allocator)
+	case .Lint:
+		return _cmd_lint(args, io_ctx, allocator)
 	case .Validate:
 		return _cmd_validate(args, io_ctx, allocator)
 	case .Init:
