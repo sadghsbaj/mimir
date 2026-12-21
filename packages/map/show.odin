@@ -4,6 +4,7 @@ package mimir_map
 import "core:fmt"
 import "core:io"
 import "core:mem"
+import "core:os"
 import "core:strings"
 import "mimir:arena"
 import sqlite "mimir_sqlite:."
@@ -20,6 +21,10 @@ _SHOW_TYPE_FULL_MAX_LINES :: 120
 
 @(private = "file")
 _SHOW_TYPE_FULL_MAX_BYTES :: 4800
+
+// Max members emitted in a synthesized class outline before emitting an overflow marker.
+@(private = "file")
+_SHOW_CLASS_OUTLINE_MAX_MEMBERS :: 48
 
 // Cap printed omitted names in compact truncation notices so the notice itself stays compact.
 @(private = "file")
@@ -76,6 +81,15 @@ _Show_Caller_Item :: struct {
 _Show_File_Entry :: struct {
 	text: string,
 	skip: Skip_Reason,
+}
+
+@(private = "file")
+_Omitted_Tracker :: struct {
+	count:           int,
+	unique_overflow: int,
+	names:           [dynamic]string,
+	seen_names:      map[string]struct{},
+	seen_ids:        map[i64]struct{},
 }
 
 // =============================================================================
@@ -171,9 +185,11 @@ run_show :: proc(
 	target_tokens := _est_tokens(len(target_code))
 	used_tokens += target_tokens
 
-	omitted_count := 0
-	omitted_names := make([dynamic]string, 0, 8, walloc)
-	omitted_ids := make(map[i64]struct{}, 16, walloc)
+	omitted := _Omitted_Tracker{
+		names      = make([dynamic]string, 0, 8, walloc),
+		seen_names = make(map[string]struct{}, 16, walloc),
+		seen_ids   = make(map[i64]struct{}, 16, walloc),
+	}
 
 	emitted_type_ids := make(map[i64]struct{}, 16, walloc)
 	emitted_types := make([dynamic]_Show_Type_Item, 0, 8, walloc)
@@ -188,7 +204,7 @@ run_show :: proc(
 		}
 		for &ct in type_cands {
 			if target_truncated || (budget > 0 && used_tokens >= budget) {
-				_record_omitted(&omitted_count, &omitted_names, &omitted_ids, ct.id, ct.qualname)
+				_record_omitted_sym(&omitted, ct.id, ct.qualname)
 				continue
 			}
 
@@ -226,7 +242,7 @@ run_show :: proc(
 					outline := _build_class_outline(db, &work, &ct, ct_code, ct_lines)
 					outline_tokens := _est_tokens(len(outline))
 					if budget > 0 && used_tokens + outline_tokens > budget {
-						_record_omitted(&omitted_count, &omitted_names, &omitted_ids, ct.id, ct.qualname)
+						_record_omitted_sym(&omitted, ct.id, ct.qualname)
 						continue
 					}
 					code_to_emit = outline
@@ -235,17 +251,21 @@ run_show :: proc(
 			} else if !is_outline {
 				full_tokens := _est_tokens(len(ct_code))
 				if budget > 0 && used_tokens + full_tokens > budget {
-					_record_omitted(&omitted_count, &omitted_names, &omitted_ids, ct.id, ct.qualname)
+					_record_omitted_sym(&omitted, ct.id, ct.qualname)
 					continue
 				}
 				if budget == 0 && (ct_lines > _SHOW_TYPE_FULL_MAX_LINES || len(ct_code) > _SHOW_TYPE_FULL_MAX_BYTES) {
-					trimmed, _, _ := _truncate_code_to_budget(ct_code, _SHOW_TYPE_FULL_MAX_BYTES, _SHOW_TYPE_FULL_MAX_LINES)
-					code_to_emit = trimmed
+					trimmed, _, was_trunc := _truncate_code_to_budget(ct_code, _SHOW_TYPE_FULL_MAX_BYTES, _SHOW_TYPE_FULL_MAX_LINES)
+					if was_trunc {
+						code_to_emit = _append_unlimited_trunc_marker(&work, trimmed, ct_lines)
+					} else {
+						code_to_emit = trimmed
+					}
 				}
 			} else {
 				sig_tokens := _est_tokens(len(code_to_emit))
 				if budget > 0 && used_tokens + sig_tokens > budget {
-					_record_omitted(&omitted_count, &omitted_names, &omitted_ids, ct.id, ct.qualname)
+					_record_omitted_sym(&omitted, ct.id, ct.qualname)
 					continue
 				}
 			}
@@ -265,19 +285,20 @@ run_show :: proc(
 			})
 		}
 
-		// Priority 3: Direct callee signatures (skip any symbol already emitted as a full type definition).
+		// Priority 3: Direct callee signatures.
+		// Skip any symbol already emitted OR omitted in Priority 2 (strict Priority 2 > Priority 3 ordering).
 		callee_cands, cc_ok := _query_direct_callees(db, &work, target.id)
 		if !cc_ok {
 			return .DB_Error
 		}
 		for &cc in callee_cands {
-			if cc.id in emitted_type_ids {
+			if cc.id in emitted_type_ids || cc.id in omitted.seen_ids {
 				continue
 			}
 			line_bytes := _estimate_callee_line_bytes(&cc)
 			item_tokens := _est_tokens(line_bytes)
 			if target_truncated || (budget > 0 && used_tokens + item_tokens > budget) {
-				_record_omitted(&omitted_count, &omitted_names, &omitted_ids, cc.id, cc.qualname)
+				_record_omitted_sym(&omitted, cc.id, cc.qualname)
 				continue
 			}
 			used_tokens += item_tokens
@@ -295,10 +316,7 @@ run_show :: proc(
 			line_bytes := _estimate_caller_line_bytes(&cr)
 			item_tokens := _est_tokens(line_bytes)
 			if target_truncated || (budget > 0 && used_tokens + item_tokens > budget) {
-				omitted_count += 1
-				if len(omitted_names) < _SHOW_OMITTED_NAMES_CAP {
-					_, _ = append(&omitted_names, cr.qualname)
-				}
+				_record_omitted_caller(&omitted, cr.qualname)
 				continue
 			}
 			used_tokens += item_tokens
@@ -321,7 +339,7 @@ run_show :: proc(
 			budget,
 			used_tokens,
 			target_truncated,
-			omitted_count,
+			omitted.count,
 			sess.sync_res.caveats,
 		)
 	} else {
@@ -337,8 +355,7 @@ run_show :: proc(
 			budget,
 			target_truncated,
 			target_trunc_end_line,
-			omitted_count,
-			omitted_names[:],
+			&omitted,
 			sess.sync_res.caveats,
 		)
 	}
@@ -521,9 +538,11 @@ _query_direct_callers :: proc(
 			r.line
 		FROM refs r
 		JOIN files f ON f.id = r.src_file_id
+		JOIN symbols raw_dst ON raw_dst.id = r.dst_symbol_id
 		LEFT JOIN symbols src ON src.id = r.src_symbol_id
-		WHERE r.dst_symbol_id = ?
+		WHERE COALESCE(raw_dst.canonical_symbol_id, raw_dst.id) = ?
 		  AND r.confidence = 'exact'
+		  AND r.kind IN ('call', 'new', 'component_tag', 'jsx_tag')
 		  AND (src.id IS NULL OR src.id != ?)
 		ORDER BY f.rel_path ASC, r.line ASC, COALESCE(src.qualname, '<module>') ASC;`
 
@@ -555,8 +574,77 @@ _query_direct_callers :: proc(
 }
 
 // =============================================================================
-// Internal Helpers: File Caching, Bounded Slicing & Class Outline Synthesis
+// Internal Helpers: File Caching, Symlink/Containment Guard, Bounded Slicing & Outline
 // =============================================================================
+
+// Rejects absolute paths, backslashes, NUL bytes, and any `..` traversal segment.
+@(private = "file", require_results)
+_is_safe_rel_path :: proc "contextless" (rel_path: string) -> bool {
+	if len(rel_path) == 0 {
+		return false
+	}
+	if rel_path[0] == '/' || rel_path[0] == '\\' {
+		return false
+	}
+	seg_start := 0
+	for i := 0; i <= len(rel_path); i += 1 {
+		if i < len(rel_path) {
+			ch := rel_path[i]
+			if ch == 0 || ch == '\\' {
+				return false
+			}
+			if ch != '/' {
+				continue
+			}
+		}
+		seg := rel_path[seg_start:i]
+		if seg == ".." {
+			return false
+		}
+		seg_start = i + 1
+	}
+	return true
+}
+
+// Verifies no path component of `rel_path` beneath `project_root` is a symlink.
+// Protects against symlink swaps under `--no-sync` (including bare symbol targets).
+@(private = "file", require_results)
+_has_symlink_component_under_root :: proc(
+	project_root: string,
+	rel_path: string,
+	alloc: mem.Allocator,
+) -> (is_symlink: bool, io_err: bool) {
+	pos := 0
+	n := len(rel_path)
+	for pos < n {
+		for pos < n && rel_path[pos] == '/' {
+			pos += 1
+		}
+		if pos >= n {
+			break
+		}
+		end := pos
+		for end < n && rel_path[end] != '/' {
+			end += 1
+		}
+		prefix := rel_path[:end]
+		cand, j_ok := _join_path_alloc(project_root, prefix, alloc)
+		if !j_ok {
+			return false, true
+		}
+		fi, st_err := os.stat_do_not_follow_links(cand, alloc)
+		delete(cand, alloc)
+		if st_err == nil {
+			sym := fi.type == .Symlink
+			os.file_info_delete(fi, alloc)
+			if sym {
+				return true, false
+			}
+		}
+		pos = end + 1
+	}
+	return false, false
+}
 
 @(private = "file", require_results)
 _show_read_file_cached :: proc(
@@ -568,6 +656,19 @@ _show_read_file_cached :: proc(
 	if entry, found := cache^[rel_path]; found {
 		return entry.text, entry.skip
 	}
+	if !_is_safe_rel_path(rel_path) {
+		return "", .IO_Error
+	}
+
+	is_sym, sym_io_err := _has_symlink_component_under_root(eo.project_root, rel_path, alloc)
+	if sym_io_err || is_sym {
+		_, ep, _, me_err := map_entry(cache, rel_path)
+		if me_err == .None && ep != nil {
+			ep^ = _Show_File_Entry{text = "", skip = .IO_Error}
+		}
+		return "", .IO_Error
+	}
+
 	abs_path, ok := _join_path_alloc(eo.project_root, rel_path, alloc)
 	if !ok {
 		return "", .IO_Error
@@ -579,7 +680,15 @@ _show_read_file_cached :: proc(
 	if skip != .None && len(data) > 0 {
 		delete(data, alloc)
 	}
-	cache^[rel_path] = _Show_File_Entry{
+
+	_, entry_ptr, _, me_err := map_entry(cache, rel_path)
+	if me_err != .None || entry_ptr == nil {
+		if len(text) > 0 {
+			delete(text, alloc)
+		}
+		return "", .IO_Error
+	}
+	entry_ptr^ = _Show_File_Entry{
 		text = text,
 		skip = skip,
 	}
@@ -701,8 +810,9 @@ _est_tokens :: #force_inline proc "contextless" (byte_len: int) -> int {
 	return (byte_len + 3) / 4
 }
 
-// Truncates `code` cleanly at a line boundary without splitting mid-line.
-// Always preserves at least the first line so a target signature is never empty.
+// Truncates `code` cleanly at a line boundary without splitting mid-line, except when
+// line 1 itself exceeds `max_bytes`, in which case line 1 is truncated at a valid UTF-8
+// codepoint boundary `<= max_bytes` and `was_truncated` is unconditionally set to `true`.
 @(private = "file", require_results)
 _truncate_code_to_budget :: proc "contextless" (
 	code: string,
@@ -734,9 +844,19 @@ _truncate_code_to_budget :: proc "contextless" (
 		over_bytes := max_bytes > 0 && content_end > max_bytes
 
 		if line_num == 1 {
+			if over_bytes {
+				end := min(max_bytes, content_end)
+				for end > line_start && (code[end] & 0xC0) == 0x80 {
+					end -= 1
+				}
+				last_good_end = end
+				kept_lines = 1
+				was_truncated = true
+				break
+			}
 			last_good_end = content_end
 			kept_lines = 1
-			if over_bytes || (max_lines > 0 && line_num >= max_lines) {
+			if max_lines > 0 && line_num >= max_lines {
 				if line_end < n {
 					was_truncated = true
 				}
@@ -757,6 +877,15 @@ _truncate_code_to_budget :: proc "contextless" (
 	}
 
 	return code[:last_good_end], kept_lines, was_truncated
+}
+
+@(private = "file", require_results)
+_append_unlimited_trunc_marker :: proc(work: ^arena.Arena, trimmed: string, total_lines: int) -> string {
+	b: strings.Builder
+	strings.builder_init_len_cap(&b, 0, len(trimmed) + 48, arena.allocator(work))
+	_ = strings.write_string(&b, trimmed)
+	_ = fmt.sbprintf(&b, "\n// ... truncated (%d lines total)", total_lines)
+	return strings.to_string(b)
 }
 
 // Synthesizes a compact header + member outline for large class definitions.
@@ -793,12 +922,17 @@ _build_class_outline :: proc(
 		FROM symbols
 		WHERE parent_id = ?
 		ORDER BY start_line ASC, start_col ASC
-		LIMIT 48;`,
+		LIMIT 49;`,
 	)
 	if rc == .OK {
 		defer _ = sqlite.finalize(&stmt)
 		_ = sqlite.bind_int64(&stmt, 1, cls.id)
+		member_cnt := 0
 		for sqlite.step(&stmt) == .ROW {
+			if member_cnt >= _SHOW_CLASS_OUTLINE_MAX_MEMBERS {
+				_ = strings.write_string(&b, "  // ... (more members omitted)\n")
+				break
+			}
 			mk := sqlite.column_text(&stmt, 0)
 			mn := sqlite.column_text(&stmt, 1)
 			ml := sqlite.column_int64(&stmt, 2)
@@ -808,6 +942,7 @@ _build_class_outline :: proc(
 			} else {
 				_ = fmt.sbprintf(&b, "  L%d [%s] %s\n", ml, mk, mn)
 			}
+			member_cnt += 1
 		}
 	}
 	_ = strings.write_byte(&b, '}')
@@ -815,21 +950,32 @@ _build_class_outline :: proc(
 }
 
 @(private = "file")
-_record_omitted :: proc(
-	omitted_count: ^int,
-	omitted_names: ^[dynamic]string,
-	omitted_ids: ^map[i64]struct{},
-	sym_id: i64,
-	qualname: string,
-) {
-	if sym_id in omitted_ids^ {
+_record_omitted_name :: proc(tr: ^_Omitted_Tracker, qualname: string) {
+	if qualname in tr.seen_names {
 		return
 	}
-	omitted_ids^[sym_id] = {}
-	omitted_count^ += 1
-	if len(omitted_names^) < _SHOW_OMITTED_NAMES_CAP {
-		_, _ = append(omitted_names, qualname)
+	tr.seen_names[qualname] = {}
+	if len(tr.names) < _SHOW_OMITTED_NAMES_CAP {
+		_, _ = append(&tr.names, qualname)
+	} else {
+		tr.unique_overflow += 1
 	}
+}
+
+@(private = "file")
+_record_omitted_sym :: proc(tr: ^_Omitted_Tracker, sym_id: i64, qualname: string) {
+	if sym_id in tr.seen_ids {
+		return
+	}
+	tr.seen_ids[sym_id] = {}
+	tr.count += 1
+	_record_omitted_name(tr, qualname)
+}
+
+@(private = "file")
+_record_omitted_caller :: proc(tr: ^_Omitted_Tracker, qualname: string) {
+	tr.count += 1
+	_record_omitted_name(tr, qualname)
 }
 
 @(private = "file", require_results)
@@ -906,8 +1052,7 @@ _write_show_compact :: proc(
 	budget: int,
 	target_truncated: bool,
 	target_trunc_end_line: i64,
-	omitted_count: int,
-	omitted_names: []string,
+	omitted: ^_Omitted_Tracker,
 	caveats: Caveats,
 ) {
 	_ = fmt.wprintf(
@@ -954,26 +1099,26 @@ _write_show_compact :: proc(
 		}
 	}
 
-	if target_truncated || omitted_count > 0 {
+	if target_truncated || omitted.count > 0 {
 		_ = fmt.wprintf(w, "truncated: budget=%d tokens (", budget)
 		if target_truncated {
 			_ = fmt.wprintf(w, "target truncated at line %d", target_trunc_end_line)
-			if omitted_count > 0 {
+			if omitted.count > 0 {
 				_, _ = io.write_string(w, "; ")
 			}
 		}
-		if omitted_count > 0 {
-			_ = fmt.wprintf(w, "omitted %d context items", omitted_count)
-			if len(omitted_names) > 0 {
+		if omitted.count > 0 {
+			_ = fmt.wprintf(w, "omitted %d context items", omitted.count)
+			if len(omitted.names) > 0 {
 				_, _ = io.write_string(w, ": ")
-				for name, idx in omitted_names {
+				for name, idx in omitted.names {
 					if idx > 0 {
 						_, _ = io.write_string(w, ", ")
 					}
 					_, _ = io.write_string(w, name)
 				}
-				if omitted_count > len(omitted_names) {
-					_ = fmt.wprintf(w, ", +%d more", omitted_count - len(omitted_names))
+				if omitted.unique_overflow > 0 {
+					_ = fmt.wprintf(w, ", +%d more", omitted.unique_overflow)
 				}
 			}
 		}
@@ -1021,6 +1166,9 @@ _write_show_jsonl :: proc(
 		_ = _write_json_string(w, ty.kind)
 		_ = fmt.wprintf(w, `,"start_line":%d,"end_line":%d,"code":`, ty.start_line, ty.end_line)
 		_ = _write_json_string(w, ty.code)
+		if ty.is_outline {
+			_, _ = io.write_string(w, `,"is_outline":true`)
+		}
 		_, _ = io.write_string(w, "}\n")
 	}
 
@@ -1049,8 +1197,8 @@ _write_show_jsonl :: proc(
 	if target_truncated || omitted_count > 0 {
 		_ = fmt.wprintf(
 			w,
-			`{{"type":"truncated","budget":%d,"est_tokens":%d,"omitted":%d}}` + "\n",
-			budget, used_tokens, omitted_count,
+			`{{"type":"truncated","budget":%d,"est_tokens":%d,"omitted":%d,"target_truncated":%s}}` + "\n",
+			budget, used_tokens, omitted_count, "true" if target_truncated else "false",
 		)
 	}
 

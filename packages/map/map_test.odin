@@ -3332,7 +3332,7 @@ test_show_budget_ambiguous_and_readonly_0555 :: proc(t: ^testing.T) {
 		jout := strings.to_string(b_j)
 		_assert_valid_jsonl(t, jout)
 		testing.expect(t, strings.contains(jout, `"type":"truncated","budget":25,`))
-		testing.expect(t, strings.contains(jout, `"omitted":4}`))
+		testing.expect(t, strings.contains(jout, `"omitted":4,"target_truncated":true}`))
 	}
 
 	// 4. Ambiguous bare target -> `.Ambiguous_Target` + escaped JSONL disambiguation.
@@ -3389,6 +3389,407 @@ test_show_budget_ambiguous_and_readonly_0555 :: proc(t: ^testing.T) {
 			format       = .Json,
 		}, context.allocator), Map_Error.None)
 		_assert_valid_jsonl(t, strings.to_string(b_ns))
+	}
+}
+
+// =============================================================================
+// Test 31: `run_show` Red-Team Edge Cases (B1/B2/M1-M5 & All 7 Test Gaps)
+// =============================================================================
+
+@(test)
+test_show_redteam_utf8_crlf_callers_barrels_outline_and_symlink_nosync :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-show-rt-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	// Outside file used for symlink-swap attack under `--no-sync`.
+	outside_root := _make_temp_project(t, "mimir-map-show-outside-*")
+	defer {
+		_ = os.remove_all(outside_root)
+		delete(outside_root, context.allocator)
+	}
+	_write_project_file(t, outside_root, "secret.txt", "TOP_SECRET_OUTSIDE_CONTENT\n")
+	outside_secret, _ := _join_path_alloc(outside_root, "secret.txt", context.allocator)
+	defer delete(outside_secret, context.allocator)
+
+	// Gap 1: Multi-byte UTF-8 (emoji, CJK, German umlauts) single-line & multi-line targets
+	//        (including a target whose byte 4 falls directly inside a 4-byte emoji / 3-byte CJK rune!).
+	_write_project_file(t, root, "src/utf8.ts",
+		"export const gruss = \"🚀日本語über\";\n" +
+		"export function greetUtf8(): string {\n" +
+		"  return \"🚀日本語über\";\n" +
+		"}\n" +
+		"const x = \"🚀日本語\";\n",
+	)
+
+	// Gap 2: CRLF file without trailing newline (targets on line 1 and last line).
+	_write_project_file(t, root, "src/crlf.ts",
+		"export function firstCrlf(): number {\r\n" +
+		"  return 1;\r\n" +
+		"}\r\n" +
+		"export const lastCrlf = 42;",
+	)
+
+	// Gap 3 & 4: Class target (nested methods' types/callees, self-type param NOT caller,
+	//            `export default fn` & `export { fn }` NOT `<module>` callers, barrel alias!).
+	_write_project_file(t, root, "src/model.ts",
+		"export type UserRole = \"admin\" | \"user\";\n" +
+		"export function auditLog(msg: string): void {\n" +
+		"  void msg;\n" +
+		"}\n",
+	)
+	_write_project_file(t, root, "src/service.ts",
+		"import { UserRole, auditLog } from \"./model\";\n" +
+		"\n" +
+		"export class AuthService {\n" +
+		"  check(role: UserRole, other: AuthService): boolean {\n" +
+		"    auditLog(role);\n" +
+		"    return other === this;\n" +
+		"  }\n" +
+		"}\n" +
+		"\n" +
+		"function baseAction(): number {\n" +
+		"  return 99;\n" +
+		"}\n" +
+		"export { baseAction as aliasedAction };\n" +
+		"export default function defaultAction(): number {\n" +
+		"  return baseAction();\n" +
+		"}\n",
+	)
+	_write_project_file(t, root, "src/barrel.ts",
+		"export { AuthService, aliasedAction as barrelAction } from \"./service\";\n",
+	)
+	_write_project_file(t, root, "src/consumer.ts",
+		"import { AuthService, barrelAction } from \"./barrel\";\n" +
+		"import defaultAction from \"./service\";\n" +
+		"\n" +
+		"export function runConsumer(): number {\n" +
+		"  const svc = new AuthService();\n" +
+		"  void svc;\n" +
+		"  return barrelAction() + defaultAction();\n" +
+		"}\n",
+	)
+
+	// Gap 6: Mid-line declaration (`export const a = 1, b = 2;`) + file later emptied / symlink-swapped.
+	_write_project_file(t, root, "src/midline.ts",
+		"export const alphaVal = 1, betaVal = 2;\n",
+	)
+	_write_project_file(t, root, "src/swapme.ts",
+		"export function swapTarget(): string {\n" +
+		"  return \"inside\";\n" +
+		"}\n",
+	)
+
+	// Gap 7: Huge class (> 48 members + > 80 lines) + `new MegaBox()` + duplicate caller lines.
+	mega_sb: strings.Builder
+	strings.builder_init(&mega_sb, context.allocator)
+	defer strings.builder_destroy(&mega_sb)
+	strings.write_string(&mega_sb, "export class MegaBox {\n")
+	for i in 0 ..< 52 {
+		_ = fmt.sbprintf(&mega_sb, "  m%d(): number {{ return %d; }}\n", i, i)
+	}
+	strings.write_string(&mega_sb, "  // extra padding\n")
+	for i in 0 ..< 35 {
+		_ = fmt.sbprintf(&mega_sb, "  // pad %d\n", i)
+	}
+	strings.write_string(&mega_sb, "}\n")
+	_write_project_file(t, root, "src/mega.ts", strings.to_string(mega_sb))
+
+	// Huge non-class interface (> 120 lines) to verify unlimited-budget truncation marker (M2).
+	huge_if_sb: strings.Builder
+	strings.builder_init(&huge_if_sb, context.allocator)
+	defer strings.builder_destroy(&huge_if_sb)
+	strings.write_string(&huge_if_sb, "export interface HugeSchema {\n")
+	for i in 0 ..< 130 {
+		_ = fmt.sbprintf(&huge_if_sb, "  field%d: string;\n", i)
+	}
+	strings.write_string(&huge_if_sb, "}\n")
+	_write_project_file(t, root, "src/huge_schema.ts", strings.to_string(huge_if_sb))
+
+	// Moderate class whose full body exceeds `--budget 65` while its member outline fits cleanly,
+	// and whose outline exceeds `--budget 25` (testing Priority 2 -> Priority 3 consistency on `new`).
+	_write_project_file(t, root, "src/med.ts",
+		"export class MedBox {\n" +
+		"  a(): number {\n" +
+		"    const step1 = 100 + 200;\n" +
+		"    const step2 = step1 * 2;\n" +
+		"    return step2;\n" +
+		"  }\n" +
+		"  b(): number {\n" +
+		"    const step1 = 300 + 400;\n" +
+		"    const step2 = step1 * 3;\n" +
+		"    return step2;\n" +
+		"  }\n" +
+		"  c(): number {\n" +
+		"    const step1 = 500 + 600;\n" +
+		"    const step2 = step1 * 4;\n" +
+		"    return step2;\n" +
+		"  }\n" +
+		"}\n",
+	)
+	_write_project_file(t, root, "src/use_boxes.ts",
+		"import { MegaBox } from \"./mega\";\n" +
+		"import { MedBox } from \"./med\";\n" +
+		"import { HugeSchema } from \"./huge_schema\";\n" +
+		"export function makeMega(): MegaBox {\n" +
+		"  return new MegaBox();\n" +
+		"}\n" +
+		"export function makeMed(): MedBox {\n" +
+		"  return new MedBox();\n" +
+		"}\n" +
+		"export function readHuge(s: HugeSchema): string {\n" +
+		"  return s.field0;\n" +
+		"}\n" +
+		"export function multiCaller(): void {\n" +
+		"  makeMed();\n" +
+		"  makeMed();\n" +
+		"}\n",
+	)
+
+	opts := Map_Options{project_root = root}
+
+	// --- Verify Gap 1: `--budget 1` & mid-rune `--budget 3` on single-line AND multi-line UTF-8 targets ---
+	{
+		for tgt in ([?]string{"src/utf8.ts#gruss", "src/utf8.ts#greetUtf8"}) {
+			b_c: strings.Builder
+			strings.builder_init(&b_c, context.allocator)
+			defer strings.builder_destroy(&b_c)
+			testing.expect_value(t, run_show(strings.to_writer(&b_c), opts, Show_Options{
+				target = tgt,
+				budget = 1,
+				format = .Compact,
+			}, context.allocator), Map_Error.None)
+			out := strings.to_string(b_c)
+			testing.expect(t, strings.contains(out, "truncated: budget=1 tokens (target truncated at line"))
+
+			b_j: strings.Builder
+			strings.builder_init(&b_j, context.allocator)
+			defer strings.builder_destroy(&b_j)
+			testing.expect_value(t, run_show(strings.to_writer(&b_j), opts, Show_Options{
+				target = tgt,
+				budget = 1,
+				format = .Json,
+			}, context.allocator), Map_Error.None)
+			jout := strings.to_string(b_j)
+			_assert_valid_jsonl(t, jout)
+			testing.expect(t, strings.contains(jout, `"type":"truncated","budget":1,`))
+			testing.expect(t, strings.contains(jout, `"target_truncated":true}`))
+			testing.expect(t, strings.contains(jout, `"est_tokens":1}`), "budget=1 single/multi-line target must cap est_tokens <= 1")
+		}
+
+		// `const x = "🚀日本語";` -> byte 12 falls mid-emoji (`🚀` is bytes 11..14) -> budget=3 (12 bytes) MUST roll back to valid UTF-8!
+		b_mid_utf8: strings.Builder
+		strings.builder_init(&b_mid_utf8, context.allocator)
+		defer strings.builder_destroy(&b_mid_utf8)
+		testing.expect_value(t, run_show(strings.to_writer(&b_mid_utf8), opts, Show_Options{
+			target = "src/utf8.ts#x",
+			budget = 3,
+			format = .Json,
+		}, context.allocator), Map_Error.None)
+		j_utf8 := strings.to_string(b_mid_utf8)
+		_assert_valid_jsonl(t, j_utf8)
+		testing.expect(t, !strings.contains(j_utf8, `\uFFFD`), "UTF-8 rollback must not produce invalid bytes / U+FFFD")
+		testing.expect(t, strings.contains(j_utf8, `"target_truncated":true}`))
+	}
+
+	// --- Verify Gap 2: CRLF file without trailing newline (line 1 and last line) ---
+	{
+		b1: strings.Builder
+		strings.builder_init(&b1, context.allocator)
+		defer strings.builder_destroy(&b1)
+		testing.expect_value(t, run_show(strings.to_writer(&b1), opts, Show_Options{
+			target = "src/crlf.ts#firstCrlf",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out1 := strings.to_string(b1)
+		testing.expect(t, strings.contains(out1, "=== src/crlf.ts:1-3 [exported fn] firstCrlf ==="))
+		testing.expect(t, strings.contains(out1, "1 | export function firstCrlf(): number {"))
+		testing.expect(t, strings.contains(out1, "3 | }"))
+		testing.expect(t, !strings.contains(out1, "\r"), "compact CRLF output must strip raw CR")
+
+		b2: strings.Builder
+		strings.builder_init(&b2, context.allocator)
+		defer strings.builder_destroy(&b2)
+		testing.expect_value(t, run_show(strings.to_writer(&b2), opts, Show_Options{
+			target = "src/crlf.ts#lastCrlf",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out2 := strings.to_string(b2)
+		testing.expect(t, strings.contains(out2, "=== src/crlf.ts:4-4 [exported const] lastCrlf ==="))
+		testing.expect(t, strings.contains(out2, "4 | export const lastCrlf = 42;"))
+		testing.expect(t, !strings.contains(out2, "\r"))
+	}
+
+	// --- Verify Gap 3 & B1: Class target nested types/callees + non-call refs excluded from callers ---
+	{
+		b_cls: strings.Builder
+		strings.builder_init(&b_cls, context.allocator)
+		defer strings.builder_destroy(&b_cls)
+		testing.expect_value(t, run_show(strings.to_writer(&b_cls), opts, Show_Options{
+			target       = "src/service.ts#AuthService",
+			with_types   = true,
+			with_callers = true,
+			format       = .Compact,
+		}, context.allocator), Map_Error.None)
+		out_cls := strings.to_string(b_cls)
+		testing.expect(t, strings.contains(out_cls, "--- types (1) ---"))
+		testing.expect(t, strings.contains(out_cls, "=== src/model.ts:1-1 [exported type] UserRole ==="))
+		testing.expect(t, strings.contains(out_cls, "--- callees (1) ---"))
+		testing.expect(t, strings.contains(out_cls, "src/model.ts:2 [fn] auditLog ::"))
+		testing.expect(t, strings.contains(out_cls, "--- callers (1) ---"))
+		testing.expect(t, strings.contains(out_cls, "src/consumer.ts:5 runConsumer (fn)"))
+		testing.expect(t, !strings.contains(out_cls, "AuthService.check (method)"), "type ref `other: AuthService` must NOT be reported as caller")
+
+		// `export default function defaultAction` must NOT report `<module>` as caller!
+		b_def: strings.Builder
+		strings.builder_init(&b_def, context.allocator)
+		defer strings.builder_destroy(&b_def)
+		testing.expect_value(t, run_show(strings.to_writer(&b_def), opts, Show_Options{
+			target       = "src/service.ts#defaultAction",
+			with_callers = true,
+			format       = .Compact,
+		}, context.allocator), Map_Error.None)
+		out_def := strings.to_string(b_def)
+		testing.expect(t, strings.contains(out_def, "--- callers (1) ---"))
+		testing.expect(t, strings.contains(out_def, "src/consumer.ts:7 runConsumer (fn)"))
+		testing.expect(t, !strings.contains(out_def, "<module>"), "export default must NOT report <module> as caller")
+	}
+
+	// --- Verify Gap 4: Canonical resolution on barrel re-export & export_alias ---
+	{
+		b_bar: strings.Builder
+		strings.builder_init(&b_bar, context.allocator)
+		defer strings.builder_destroy(&b_bar)
+		testing.expect_value(t, run_show(strings.to_writer(&b_bar), opts, Show_Options{
+			target       = "src/barrel.ts#barrelAction",
+			with_callers = true,
+			format       = .Compact,
+		}, context.allocator), Map_Error.None)
+		out_bar := strings.to_string(b_bar)
+		testing.expect(t, strings.contains(out_bar, "=== src/service.ts:10-12 [exported fn] baseAction ==="), "barrel alias must follow canonical target")
+		testing.expect(t, strings.contains(out_bar, "src/service.ts:15 defaultAction (fn)"))
+		testing.expect(t, strings.contains(out_bar, "src/consumer.ts:7 runConsumer (fn)"))
+		testing.expect(t, !strings.contains(out_bar, "<module>"), "export { baseAction as aliasedAction } must NOT report <module> as caller")
+	}
+
+	// --- Verify Gap 6: Mid-line decl (`export const alphaVal = 1, betaVal = 2;`) ---
+	{
+		b_mid: strings.Builder
+		strings.builder_init(&b_mid, context.allocator)
+		defer strings.builder_destroy(&b_mid)
+		testing.expect_value(t, run_show(strings.to_writer(&b_mid), opts, Show_Options{
+			target = "src/midline.ts#betaVal",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out_mid := strings.to_string(b_mid)
+		testing.expect(t, strings.contains(out_mid, "1 | export const alphaVal = 1, betaVal = 2;"))
+	}
+
+	// --- Verify Gap 7, M2, M3, M4: Large class outline (>48 members), `is_outline:true`, `new` omit consistency, duplicate caller dedup ---
+	{
+		// MegaBox (> 48 members & > 80 lines) degrades to outline with `// ... (more members omitted)` and `"is_outline":true`.
+		b_mc: strings.Builder
+		strings.builder_init(&b_mc, context.allocator)
+		defer strings.builder_destroy(&b_mc)
+		testing.expect_value(t, run_show(strings.to_writer(&b_mc), opts, Show_Options{
+			target     = "src/use_boxes.ts#makeMega",
+			with_types = true,
+			format     = .Compact,
+		}, context.allocator), Map_Error.None)
+		out_mc := strings.to_string(b_mc)
+		testing.expectf(t, strings.contains(out_mc, "member outline"), "expected member outline in:\n%s", out_mc)
+		testing.expectf(t, strings.contains(out_mc, "// ... (more members omitted)"), "expected more members omitted in:\n%s", out_mc)
+
+		b_mj: strings.Builder
+		strings.builder_init(&b_mj, context.allocator)
+		defer strings.builder_destroy(&b_mj)
+		testing.expect_value(t, run_show(strings.to_writer(&b_mj), opts, Show_Options{
+			target     = "src/use_boxes.ts#makeMega",
+			with_types = true,
+			format     = .Json,
+		}, context.allocator), Map_Error.None)
+		jout_mc := strings.to_string(b_mj)
+		_assert_valid_jsonl(t, jout_mc)
+		testing.expect(t, strings.contains(jout_mc, `"type":"context_type","path":"src/mega.ts","qualname":"MegaBox"`))
+		testing.expectf(t, strings.contains(jout_mc, `"is_outline":true}`), "expected is_outline in:\n%s", jout_mc)
+
+		// Huge non-class interface (> 120 lines) under unlimited budget emits explicit truncation marker (M2).
+		b_huge: strings.Builder
+		strings.builder_init(&b_huge, context.allocator)
+		defer strings.builder_destroy(&b_huge)
+		testing.expect_value(t, run_show(strings.to_writer(&b_huge), opts, Show_Options{
+			target     = "src/use_boxes.ts#readHuge",
+			with_types = true,
+			format     = .Compact,
+		}, context.allocator), Map_Error.None)
+		out_huge := strings.to_string(b_huge)
+		testing.expect(t, strings.contains(out_huge, "// ... truncated (132 lines total)"))
+
+		// MedBox: full body exceeds `budget = 65` while its member outline fits cleanly (`is_outline: true`)!
+		b_deg: strings.Builder
+		strings.builder_init(&b_deg, context.allocator)
+		defer strings.builder_destroy(&b_deg)
+		testing.expect_value(t, run_show(strings.to_writer(&b_deg), opts, Show_Options{
+			target     = "src/use_boxes.ts#makeMed",
+			with_types = true,
+			budget     = 65,
+			format     = .Json,
+		}, context.allocator), Map_Error.None)
+		j_deg := strings.to_string(b_deg)
+		_assert_valid_jsonl(t, j_deg)
+		testing.expectf(t, strings.contains(j_deg, `"type":"context_type","path":"src/med.ts","qualname":"MedBox"`), "expected MedBox outline in:\n%s", j_deg)
+		testing.expectf(t, strings.contains(j_deg, `"is_outline":true}`), "expected is_outline in:\n%s", j_deg)
+
+		// 2) Under `budget = 25`: target fits (15 tokens), MedBox exceeds budget AND outline exceeds budget -> omitted in Priority 2,
+		// MUST NOT be emitted in Priority 3 (`new MedBox()`), and duplicate `multiCaller` (2 call lines) is deduplicated in `omitted_names`!
+		b_omit: strings.Builder
+		strings.builder_init(&b_omit, context.allocator)
+		defer strings.builder_destroy(&b_omit)
+		testing.expect_value(t, run_show(strings.to_writer(&b_omit), opts, Show_Options{
+			target       = "src/use_boxes.ts#makeMed",
+			with_types   = true,
+			with_callers = true,
+			budget       = 25,
+			format       = .Compact,
+		}, context.allocator), Map_Error.None)
+		out_omit := strings.to_string(b_omit)
+		testing.expect(t, !strings.contains(out_omit, "--- types"), "MedBox should be omitted under budget=25")
+		testing.expect(t, !strings.contains(out_omit, "--- callees"), "MedBox omitted in Priority 2 must NOT be emitted in Priority 3")
+		testing.expect(t, strings.contains(out_omit, "truncated: budget=25 tokens (omitted 3 context items: MedBox, multiCaller)\n"),
+			"omitted_names must deduplicate repeated multiCaller without spurious +N more")
+	}
+
+	// --- Verify Gap 6 & M1: 0-byte emptied file & symlink-swap escape under `--no-sync` ---
+	{
+		no_sync_opts := Map_Options{project_root = root, no_sync = true}
+
+		// Empty `src/midline.ts` to 0 bytes -> graceful empty code, zero panic.
+		_write_project_file(t, root, "src/midline.ts", "")
+		b_empty: strings.Builder
+		strings.builder_init(&b_empty, context.allocator)
+		defer strings.builder_destroy(&b_empty)
+		testing.expect_value(t, run_show(strings.to_writer(&b_empty), no_sync_opts, Show_Options{
+			target = "src/midline.ts#alphaVal",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+
+		// Replace `src/swapme.ts` with a symlink pointing outside `project_root` -> bare symbol lookup MUST refuse!
+		swap_abs, _ := _join_path_alloc(root, "src/swapme.ts", context.allocator)
+		defer delete(swap_abs, context.allocator)
+		_ = os.remove(swap_abs)
+		testing.expect_value(t, os.symlink(outside_secret, swap_abs), nil)
+
+		b_sym: strings.Builder
+		strings.builder_init(&b_sym, context.allocator)
+		defer strings.builder_destroy(&b_sym)
+		sym_err := run_show(strings.to_writer(&b_sym), no_sync_opts, Show_Options{
+			target = "swapTarget",
+			format = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, sym_err, Map_Error.IO_Error)
+		testing.expect(t, !strings.contains(strings.to_string(b_sym), "TOP_SECRET_OUTSIDE_CONTENT"))
 	}
 }
 

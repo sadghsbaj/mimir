@@ -5004,4 +5004,53 @@ threads = 1
 		testing.expect(t, strings.contains(c_amb.stderr, `"type":"disambiguate","target":"src/dup1.ts#dupFn"`))
 		testing.expect(t, strings.contains(c_amb.stderr, `"type":"disambiguate","target":"src/dup2.ts#dupFn"`))
 	}
+
+	// 9. CLI Gap 5: `mimir map -- show` (directory named `show`), `mimir map show -- -weird`, and NUL-byte rejection.
+	{
+		_write_file(t, proj, {"src", "show", "mod.ts"}, "export const inShowDir = 1;\n", alloc)
+
+		// `mimir map -- src/show` routes to Overview (NOT `show` subcommand!).
+		c_dir := _run_capture({"map", "--", "src/show"}, proj, alloc)
+		defer _capture_destroy(&c_dir)
+		testing.expectf(t, c_dir.code == .Ok, "map -- src/show failed: stderr=%s", c_dir.stderr)
+		testing.expect(t, strings.contains(c_dir.stdout, "summary:"))
+
+		// Also test exact literal `mimir map -- show` with a root-level `show/` dir.
+		_write_file(t, proj, {"show", "entry.ts"}, "export const rootShowDir = 2;\n", alloc)
+		c_root_show := _run_capture({"map", "--", "show"}, proj, alloc)
+		defer _capture_destroy(&c_root_show)
+		testing.expectf(t, c_root_show.code == .Ok, "map -- show failed: stderr=%s", c_root_show.stderr)
+		testing.expect(t, strings.contains(c_root_show.stdout, "summary:"))
+
+		// `mimir map show -- -weird` parses `-weird` as positional target (exit 1 Not_Found, NOT exit 2 unknown flag!).
+		c_dash := _run_capture({"map", "show", "--", "-weird"}, proj, alloc)
+		defer _capture_destroy(&c_dash)
+		testing.expect_value(t, c_dash.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_dash.stderr, "target not found"))
+
+		// NUL byte in target or flag rejected upfront with exit 2.
+		nul_target := "src/app.ts\x00#renderBanner"
+		c_nul := _run_capture({"map", "show", nul_target}, proj, alloc)
+		defer _capture_destroy(&c_nul)
+		testing.expect_value(t, c_nul.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_nul.stderr, "NUL"))
+	}
+
+	// 10. CLI Gap 6: Symlink swap under `--no-sync` with bare symbol target refuses to read outside file (exit 3).
+	{
+		_write_file(t, proj, {"src", "swap_cli.ts"}, "export function cliSwapFn(): string { return \"safe\"; }\n", alloc)
+		c_sync := _run_capture({"map", "show", "cliSwapFn"}, proj, alloc)
+		defer _capture_destroy(&c_sync)
+		testing.expect_value(t, c_sync.code, Exit_Code.Ok)
+
+		swap_abs, _ := os.join_path({proj, "src", "swap_cli.ts"}, alloc)
+		defer delete(swap_abs, alloc)
+		_ = os.remove(swap_abs)
+		testing.expect_value(t, os.symlink(outside_file, swap_abs), nil)
+
+		c_atk := _run_capture({"map", "show", "cliSwapFn", "--no-sync"}, proj, alloc)
+		defer _capture_destroy(&c_atk)
+		testing.expect_value(t, c_atk.code, Exit_Code.IO_Error)
+		testing.expect(t, !strings.contains(c_atk.stdout, "secret"))
+	}
 }

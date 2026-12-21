@@ -89,9 +89,9 @@ When `outline`, `find`, `refs`, `callers`, `impact`, or `sql` caps results at `-
 - Compact: `truncated: limit=<N> (...)`
 - JSONL (`--json`): `{"type":"truncated","limit":<N>}`
 
-When `show` omits context items or truncates the target on a line boundary due to `--budget <N>`:
+When `show` omits context items or truncates the target due to `--budget <N>`:
 - Compact: `truncated: budget=<N> tokens (...)`
-- JSONL (`--json`): `{"type":"truncated","budget":<N>,"est_tokens":<M>,"omitted":<K>}`
+- JSONL (`--json`): `{"type":"truncated","budget":<N>,"est_tokens":<M>,"omitted":<K>,"target_truncated":<bool>}` (outlined `context_type` records also carry `"is_outline":true`).
 
 ### Caveats
 Every `overview`, `refs`, `callers`, `impact`, `show`, `status`, and `rebuild` output reports precision caveats when non-zero (always emitted as `{"type":"caveats",...}` in `--json` mode):
