@@ -3,6 +3,7 @@ package mimir_svelte
 
 import "core:mem"
 import "mimir:arena"
+import js_ast "mimir:ast"
 import "mimir:diag"
 import sp "mimir:span"
 import css_ast "mimir_css:ast"
@@ -262,6 +263,9 @@ MAX_FRONTIER_SIZE :: 64
 MAX_SELECTOR_MATCH_STEPS :: 16384
 
 @(private = "file")
+MAX_CLASS_EXPR_DEPTH :: 32
+
+@(private = "file")
 Match_Attr :: struct {
 	name_lower: string,
 	value:      string,
@@ -270,19 +274,20 @@ Match_Attr :: struct {
 
 @(private = "file")
 Match_Node :: struct {
-	node_id:           Node_Id,
-	parent_idx:        i32,
-	snippet_host_idx:  i32,
-	prev_single:       i32, // >= 0 (or < -1 each sentinel) when exactly 1 prev sibling and prev_siblings == nil; -1 when none or using prev_siblings slice
-	branch_group_id:   u32,
 	prev_siblings:     []i32,
 	tag_lower:         string,
 	static_classes:    []string,
 	directive_classes: []string,
 	static_id:         string,
 	attrs:             []Match_Attr,
+	node_id:           Node_Id,
+	parent_idx:        i32,
+	snippet_host_idx:  i32,
+	prev_single:       i32, // >= 0 (or < -1 each sentinel) when exactly 1 prev sibling and prev_siblings == nil; -1 when none or using prev_siblings slice
+	branch_group_id:   u32,
 	is_dynamic_tag:    bool,
 	has_dynamic_class: bool,
+	has_expr_class:    bool,
 	has_static_id:     bool,
 	has_dynamic_id:    bool,
 	has_spread:        bool,
@@ -290,6 +295,8 @@ Match_Node :: struct {
 	in_snippet:        bool,
 	any_prev_sibling:  bool,
 }
+
+#assert(size_of(Match_Node) == 128)
 
 @(private = "file")
 _FRONTIER_INLINE_CAP :: 8
@@ -660,68 +667,585 @@ _append_match_node :: proc(
 }
 
 @(private = "file")
+_Class_Collector :: struct {
+	idx:             ^_Template_Index,
+	static_buf:      [16]string,
+	dir_buf:         [8]string,
+	static_heap:     [dynamic]string,
+	dir_heap:        [dynamic]string,
+	static_len:      int,
+	dir_len:         int,
+	static_use_heap: bool,
+	dir_use_heap:    bool,
+}
+
+@(private = "file")
+_class_collector_push_static :: proc(c: ^_Class_Collector, s: string) {
+	if len(s) == 0 || c.idx.oom_hit {
+		return
+	}
+	if !c.static_use_heap {
+		if c.static_len < len(c.static_buf) {
+			c.static_buf[c.static_len] = s
+			c.static_len += 1
+			return
+		}
+		h, err := make([dynamic]string, c.static_len, len(c.static_buf) * 2, c.idx.alloc)
+		if err != nil {
+			c.idx.oom_hit = true
+			return
+		}
+		copy(h[:], c.static_buf[:c.static_len])
+		c.static_heap = h
+		c.static_use_heap = true
+	}
+	if _, err := append(&c.static_heap, s); err != nil {
+		c.idx.oom_hit = true
+	}
+}
+
+@(private = "file")
+_class_collector_push_dir :: proc(c: ^_Class_Collector, s: string) {
+	if len(s) == 0 || c.idx.oom_hit {
+		return
+	}
+	if !c.dir_use_heap {
+		if c.dir_len < len(c.dir_buf) {
+			c.dir_buf[c.dir_len] = s
+			c.dir_len += 1
+			return
+		}
+		h, err := make([dynamic]string, c.dir_len, len(c.dir_buf) * 2, c.idx.alloc)
+		if err != nil {
+			c.idx.oom_hit = true
+			return
+		}
+		copy(h[:], c.dir_buf[:c.dir_len])
+		c.dir_heap = h
+		c.dir_use_heap = true
+	}
+	if _, err := append(&c.dir_heap, s); err != nil {
+		c.idx.oom_hit = true
+	}
+}
+
+@(private = "file")
+_class_collector_push_token :: #force_inline proc(c: ^_Class_Collector, tok: string, unconditional: bool) {
+	if unconditional {
+		_class_collector_push_static(c, tok)
+	} else {
+		_class_collector_push_dir(c, tok)
+	}
+}
+
+@(private = "file")
+_class_collector_push_whitespace_split :: proc(c: ^_Class_Collector, s: string, unconditional: bool) {
+	i := 0
+	n := len(s)
+	for i < n && !c.idx.oom_hit {
+		for i < n && html.is_html_whitespace(s[i]) {
+			i += 1
+		}
+		start := i
+		for i < n && !html.is_html_whitespace(s[i]) {
+			i += 1
+		}
+		if i > start {
+			_class_collector_push_token(c, s[start:i], unconditional)
+		}
+	}
+}
+
+// Iteratively unwrap transparent expression wrappers up to `MAX_CLASS_EXPR_DEPTH`.
+@(private = "file", require_results)
+_unwrap_class_expr :: proc "contextless" (expr: js_ast.Expr) -> (out: js_ast.Expr, ok: bool) {
+	cur := expr
+	for steps := 0; steps < MAX_CLASS_EXPR_DEPTH; steps += 1 {
+		if cur == nil {
+			return nil, false
+		}
+		#partial switch e in cur {
+		case ^js_ast.Paren_Expr:
+			if e == nil {
+				return nil, false
+			}
+			cur = e.expression
+			continue
+		case ^js_ast.Ts_As_Expr:
+			if e == nil {
+				return nil, false
+			}
+			cur = e.expression
+			continue
+		case ^js_ast.Ts_Satisfies_Expr:
+			if e == nil {
+				return nil, false
+			}
+			cur = e.expression
+			continue
+		case ^js_ast.Ts_Non_Null_Expr:
+			if e == nil {
+				return nil, false
+			}
+			cur = e.expression
+			continue
+		case ^js_ast.Ts_Type_Assertion:
+			if e == nil {
+				return nil, false
+			}
+			cur = e.expression
+			continue
+		case ^js_ast.Sequence_Expr:
+			if e == nil || len(e.expressions) == 0 {
+				return nil, false
+			}
+			cur = e.expressions[len(e.expressions) - 1]
+			continue
+		}
+		return cur, true
+	}
+	return nil, false
+}
+
+@(private = "file", require_results)
+_expr_is_static_true :: proc "contextless" (expr: js_ast.Expr) -> bool {
+	unwrapped, ok := _unwrap_class_expr(expr)
+	if !ok {
+		return false
+	}
+	if b, is_bool := unwrapped.(^js_ast.Boolean_Literal); is_bool && b != nil {
+		return b.value
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_extract_object_key :: proc(
+	c: ^_Class_Collector,
+	key: js_ast.Property_Key,
+	computed: bool,
+	unconditional: bool,
+	depth: int,
+) -> (
+	opaque: bool,
+) {
+	if key == nil {
+		return true
+	}
+	if computed {
+		k_expr, ok := js_ast.property_key_as_expr(key)
+		if !ok {
+			return true
+		}
+		return _extract_class_expr(c, k_expr, false, unconditional, depth + 1)
+	}
+	#partial switch k in key {
+	case ^js_ast.Ident_Name:
+		if k == nil {
+			return true
+		}
+		_class_collector_push_token(c, k.name, unconditional)
+		return false
+	case ^js_ast.String_Literal:
+		if k == nil {
+			return true
+		}
+		_class_collector_push_whitespace_split(c, string(k.value), unconditional)
+		return false
+	case ^js_ast.Numeric_Literal:
+		if k == nil {
+			return true
+		}
+		_class_collector_push_token(c, k.raw, unconditional)
+		return false
+	case ^js_ast.BigInt_Literal:
+		if k == nil {
+			return true
+		}
+		_class_collector_push_token(c, k.value, unconditional)
+		return false
+	}
+	return true
+}
+
+// Statically analyze a Svelte `class` JS/TS expression (including Svelte 5 clsx arrays & objects).
+// Pushes unconditional tokens into `static_classes` and conditional tokens into `directive_classes`.
+// Returns `opaque = true` when the expression can produce unknown runtime class names.
+@(private = "file", require_results)
+_extract_class_expr :: proc(
+	c: ^_Class_Collector,
+	expr: js_ast.Expr,
+	allow_clsx: bool,
+	unconditional: bool,
+	depth: int,
+) -> (
+	opaque: bool,
+) {
+	if c.idx.oom_hit {
+		return false
+	}
+	if expr == nil || depth >= MAX_CLASS_EXPR_DEPTH {
+		return true
+	}
+
+	cur, ok := _unwrap_class_expr(expr)
+	if !ok {
+		return true
+	}
+
+	#partial switch e in cur {
+	case ^js_ast.String_Literal:
+		if e == nil {
+			return true
+		}
+		_class_collector_push_whitespace_split(c, string(e.value), unconditional)
+		return false
+
+	case ^js_ast.Template_Literal:
+		if e == nil {
+			return true
+		}
+		if len(e.expressions) == 0 {
+			if len(e.quasis) == 0 {
+				return false
+			}
+			q := e.quasis[0]
+			if .Cooked_Invalid in q.flags {
+				return true
+			}
+			_class_collector_push_whitespace_split(c, string(q.cooked), unconditional)
+			return false
+		}
+		if len(e.quasis) != len(e.expressions) + 1 {
+			return true
+		}
+		for q in e.quasis {
+			if .Cooked_Invalid in q.flags {
+				return true
+			}
+		}
+		// Every `${expr}` must be whitespace-isolated from adjacent tokens so partial glued
+		// class names like `` `btn-${size}` `` or `` `${a}${b}` `` stay conservatively opaque.
+		for i in 0 ..< len(e.expressions) {
+			left := string(e.quasis[i].cooked)
+			if len(left) == 0 {
+				if i > 0 {
+					return true
+				}
+			} else if !html.is_html_whitespace(left[len(left) - 1]) {
+				return true
+			}
+			right := string(e.quasis[i + 1].cooked)
+			if len(right) == 0 {
+				if i + 1 < len(e.quasis) - 1 {
+					return true
+				}
+			} else if !html.is_html_whitespace(right[0]) {
+				return true
+			}
+		}
+		for q in e.quasis {
+			_class_collector_push_whitespace_split(c, string(q.cooked), unconditional)
+			if c.idx.oom_hit {
+				return false
+			}
+		}
+		for sub in e.expressions {
+			if _extract_class_expr(c, sub, false, false, depth + 1) {
+				return true
+			}
+			if c.idx.oom_hit {
+				return false
+			}
+		}
+		return false
+
+	case ^js_ast.Null_Literal, ^js_ast.Boolean_Literal:
+		return false
+
+	case ^js_ast.Numeric_Literal:
+		if e == nil {
+			return true
+		}
+		if e.value != 0 {
+			_class_collector_push_token(c, e.raw, unconditional)
+		}
+		return false
+
+	case ^js_ast.Ident_Ref:
+		if e != nil && e.name == "undefined" {
+			return false
+		}
+		return true
+
+	case ^js_ast.Unary_Expr:
+		if e == nil {
+			return true
+		}
+		if e.op == .Void {
+			return false
+		}
+		if e.op == .Logical_Not && allow_clsx {
+			return false
+		}
+		return true
+
+	case ^js_ast.Conditional_Expr:
+		if e == nil {
+			return true
+		}
+		if _extract_class_expr(c, e.consequent, allow_clsx, false, depth + 1) {
+			return true
+		}
+		if c.idx.oom_hit {
+			return false
+		}
+		return _extract_class_expr(c, e.alternate, allow_clsx, false, depth + 1)
+
+	case ^js_ast.Logical_Expr:
+		if e == nil {
+			return true
+		}
+		switch e.op {
+		case .And:
+			return _extract_class_expr(c, e.right, allow_clsx, false, depth + 1)
+		case .Or, .Coalesce:
+			if _extract_class_expr(c, e.left, allow_clsx, false, depth + 1) {
+				return true
+			}
+			if c.idx.oom_hit {
+				return false
+			}
+			return _extract_class_expr(c, e.right, allow_clsx, false, depth + 1)
+		}
+		return true
+
+	case ^js_ast.Array_Expr:
+		if !allow_clsx || e == nil {
+			return true
+		}
+		for elem in e.elements {
+			if c.idx.oom_hit {
+				return false
+			}
+			if _, is_elision := elem.(^js_ast.Elision); is_elision {
+				continue
+			}
+			if spread, is_spread := elem.(^js_ast.Spread_Element); is_spread {
+				if spread == nil {
+					return true
+				}
+				unwrapped, u_ok := _unwrap_class_expr(spread.argument)
+				if !u_ok {
+					return true
+				}
+				arr, is_arr := unwrapped.(^js_ast.Array_Expr)
+				if !is_arr || arr == nil {
+					return true
+				}
+				if _extract_class_expr(c, arr, true, unconditional, depth + 1) {
+					return true
+				}
+				continue
+			}
+			elem_expr, is_expr := js_ast.array_elem_as_expr(elem)
+			if !is_expr {
+				return true
+			}
+			if _extract_class_expr(c, elem_expr, true, unconditional, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^js_ast.Object_Expr:
+		if !allow_clsx || e == nil {
+			return true
+		}
+		// Pre-check spreads: a non-literal spread can add or override any key (e.g. `{ a: true, ...obj }`).
+		for prop in e.properties {
+			if spread, is_spread := prop.(^js_ast.Spread_Element); is_spread {
+				if spread == nil {
+					return true
+				}
+				unwrapped, u_ok := _unwrap_class_expr(spread.argument)
+				if !u_ok {
+					return true
+				}
+				if obj, is_obj := unwrapped.(^js_ast.Object_Expr); !is_obj || obj == nil {
+					return true
+				}
+			}
+		}
+		for prop in e.properties {
+			if c.idx.oom_hit {
+				return false
+			}
+			switch p in prop {
+			case ^js_ast.Spread_Element:
+				unwrapped, u_ok := _unwrap_class_expr(p.argument)
+				if !u_ok {
+					return true
+				}
+				if _extract_class_expr(c, unwrapped, true, unconditional, depth + 1) {
+					return true
+				}
+			case ^js_ast.Object_Method_Property:
+				if p == nil {
+					return true
+				}
+				if _extract_object_key(c, p.key, .Computed in p.flags, false, depth) {
+					return true
+				}
+			case ^js_ast.Object_Property:
+				if p == nil {
+					return true
+				}
+				val_uncond := unconditional && _expr_is_static_true(p.value)
+				if _extract_object_key(c, js_ast.object_property_key(p), .Computed in p.flags, val_uncond, depth) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	return true
+}
+
+@(private = "file", require_results)
+_analyze_class_attr :: proc(
+	idx: ^_Template_Index,
+	mnode: ^Match_Node,
+	cls: ^_Class_Collector,
+	attr: ^Attribute,
+) -> (
+	attr_val: string,
+	attr_is_dyn: bool,
+	should_push_attr: bool,
+) {
+	if attr.is_shorthand {
+		mnode.has_dynamic_class = true
+		return "", true, true
+	}
+	if !attr.has_value {
+		return "", false, true
+	}
+	if len(attr.parts) == 0 {
+		if attr.needs_clsx {
+			mnode.has_dynamic_class = true
+			return "", true, true
+		}
+		return "", false, true
+	}
+
+	// Single unquoted expression: `class={expr}` (supports Svelte 5 clsx arrays & objects).
+	if len(attr.parts) == 1 && attr.quote == .None {
+		if et, is_expr := attr.parts[0].(^Expression_Tag); is_expr {
+			opaque := true
+			if et != nil && et.expr != nil {
+				opaque = _extract_class_expr(cls, et.expr, true, true, 0)
+			}
+			if idx.oom_hit {
+				return "", false, false
+			}
+			if opaque {
+				mnode.has_dynamic_class = true
+				return "", true, true
+			}
+			mnode.has_expr_class = true
+			return "", false, false
+		}
+	}
+
+	has_expr_part := false
+	for part in attr.parts {
+		if _, is_et := part.(^Expression_Tag); is_et {
+			has_expr_part = true
+			break
+		}
+	}
+
+	// Fast path: plain static `class="a b"` with zero expression interpolations.
+	if !has_expr_part {
+		val, _ := _extract_attr_value(idx, attr)
+		if idx.oom_hit {
+			return "", false, false
+		}
+		_class_collector_push_whitespace_split(cls, val, true)
+		return val, false, true
+	}
+
+	// Mixed `^Text` + `^Expression_Tag` (e.g. `class="footer {cond ? 'opacity-75' : ''}"`) or quoted `class="{...}"`.
+	// Require every `^Expression_Tag` to be whitespace-isolated on both sides; otherwise opaque
+	// (e.g. `class="btn-{size}"` or `class="{a}{b}"`) without polluting `static_classes` with glued fragments.
+	for part, pi in attr.parts {
+		if _, is_et := part.(^Expression_Tag); !is_et {
+			continue
+		}
+		if pi > 0 {
+			prev_txt, prev_ok := attr.parts[pi - 1].(^Text)
+			if !prev_ok || prev_txt == nil || len(prev_txt.value) == 0 || !html.is_html_whitespace(prev_txt.value[len(prev_txt.value) - 1]) {
+				mnode.has_dynamic_class = true
+				return "", true, true
+			}
+		}
+		if pi + 1 < len(attr.parts) {
+			next_txt, next_ok := attr.parts[pi + 1].(^Text)
+			if !next_ok || next_txt == nil || len(next_txt.value) == 0 || !html.is_html_whitespace(next_txt.value[0]) {
+				mnode.has_dynamic_class = true
+				return "", true, true
+			}
+		}
+	}
+
+	any_opaque := false
+	for part in attr.parts {
+		if idx.oom_hit {
+			return "", false, false
+		}
+		switch p in part {
+		case ^Text:
+			if p != nil && len(p.value) > 0 {
+				_class_collector_push_whitespace_split(cls, p.value, true)
+			}
+		case ^Expression_Tag:
+			if p == nil || p.expr == nil {
+				any_opaque = true
+			} else if _extract_class_expr(cls, p.expr, false, false, 0) {
+				any_opaque = true
+			}
+		}
+	}
+	if idx.oom_hit {
+		return "", false, false
+	}
+	if any_opaque {
+		mnode.has_dynamic_class = true
+		return "", true, true
+	}
+	mnode.has_expr_class = true
+	return "", false, false
+}
+
+@(private = "file")
 _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, items: []Attr_Item) {
 	if len(items) == 0 {
 		return
 	}
 
 	// Stack-backed fast paths avoid 3 per-element arena [dynamic] allocations (~576 B/elem wasted!).
-	static_buf: [16]string = ---
-	static_len := 0
-	static_heap: [dynamic]string
-	static_use_heap := false
-
-	dir_buf: [8]string = ---
-	dir_len := 0
-	dir_heap: [dynamic]string
-	dir_use_heap := false
+	cls: _Class_Collector = ---
+	cls.idx = idx
+	cls.static_len = 0
+	cls.dir_len = 0
+	cls.static_use_heap = false
+	cls.dir_use_heap = false
 
 	attr_buf: [16]Match_Attr = ---
 	attr_len := 0
 	attr_heap: [dynamic]Match_Attr
 	attr_use_heap := false
-
-	push_static_class :: proc(idx: ^_Template_Index, buf: ^[16]string, cur_len: ^int, heap: ^[dynamic]string, use_heap: ^bool, s: string) {
-		if !use_heap^ {
-			if cur_len^ < len(buf) {
-				buf[cur_len^] = s
-				cur_len^ += 1
-				return
-			}
-			h, err := make([dynamic]string, cur_len^, len(buf) * 2, idx.alloc)
-			if err != nil {
-				idx.oom_hit = true
-				return
-			}
-			copy(h[:], buf[:cur_len^])
-			heap^ = h
-			use_heap^ = true
-		}
-		if _, err := append(heap, s); err != nil {
-			idx.oom_hit = true
-		}
-	}
-
-	push_dir_class :: proc(idx: ^_Template_Index, buf: ^[8]string, cur_len: ^int, heap: ^[dynamic]string, use_heap: ^bool, s: string) {
-		if !use_heap^ {
-			if cur_len^ < len(buf) {
-				buf[cur_len^] = s
-				cur_len^ += 1
-				return
-			}
-			h, err := make([dynamic]string, cur_len^, len(buf) * 2, idx.alloc)
-			if err != nil {
-				idx.oom_hit = true
-				return
-			}
-			copy(h[:], buf[:cur_len^])
-			heap^ = h
-			use_heap^ = true
-		}
-		if _, err := append(heap, s); err != nil {
-			idx.oom_hit = true
-		}
-	}
 
 	push_attr :: proc(idx: ^_Template_Index, buf: ^[16]Match_Attr, cur_len: ^int, heap: ^[dynamic]Match_Attr, use_heap: ^bool, ma: Match_Attr) {
 		if !use_heap^ {
@@ -759,7 +1283,7 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, it
 				continue
 			}
 			if it.kind == .Class && len(it.name) > 0 {
-				push_dir_class(idx, &dir_buf, &dir_len, &dir_heap, &dir_use_heap, it.name)
+				_class_collector_push_dir(&cls, it.name)
 			} else if it.kind == .Style {
 				push_attr(idx, &attr_buf, &attr_len, &attr_heap, &attr_use_heap, Match_Attr{
 					name_lower = "style",
@@ -776,6 +1300,22 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, it
 			if it == nil || len(it.lower_name) == 0 {
 				continue
 			}
+
+			if it.lower_name == "class" {
+				val, is_dyn, should_push := _analyze_class_attr(idx, mnode, &cls, it)
+				if idx.oom_hit {
+					return
+				}
+				if should_push {
+					push_attr(idx, &attr_buf, &attr_len, &attr_heap, &attr_use_heap, Match_Attr{
+						name_lower = "class",
+						value      = val,
+						is_dynamic = is_dyn,
+					})
+				}
+				continue
+			}
+
 			val, is_dyn := _extract_attr_value(idx, it)
 			if idx.oom_hit {
 				return
@@ -793,26 +1333,7 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, it
 				return
 			}
 
-			if it.lower_name == "class" {
-				if is_dyn {
-					mnode.has_dynamic_class = true
-				} else {
-					i := 0
-					n := len(val)
-					for i < n && !idx.oom_hit {
-						for i < n && html.is_html_whitespace(val[i]) {
-							i += 1
-						}
-						start := i
-						for i < n && !html.is_html_whitespace(val[i]) {
-							i += 1
-						}
-						if i > start {
-							push_static_class(idx, &static_buf, &static_len, &static_heap, &static_use_heap, val[start:i])
-						}
-					}
-				}
-			} else if it.lower_name == "id" {
+			if it.lower_name == "id" {
 				if is_dyn {
 					mnode.has_dynamic_id = true
 				} else {
@@ -829,10 +1350,10 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, it
 		return
 	}
 
-	if static_use_heap {
-		mnode.static_classes = static_heap[:]
-	} else if static_len > 0 {
-		sl, err := arena.alloc_slice_clone_fast(idx.a, static_buf[:static_len])
+	if cls.static_use_heap {
+		mnode.static_classes = cls.static_heap[:]
+	} else if cls.static_len > 0 {
+		sl, err := arena.alloc_slice_clone_fast(idx.a, cls.static_buf[:cls.static_len])
 		if err != nil {
 			idx.oom_hit = true
 			return
@@ -840,10 +1361,10 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, it
 		mnode.static_classes = sl
 	}
 
-	if dir_use_heap {
-		mnode.directive_classes = dir_heap[:]
-	} else if dir_len > 0 {
-		sl, err := arena.alloc_slice_clone_fast(idx.a, dir_buf[:dir_len])
+	if cls.dir_use_heap {
+		mnode.directive_classes = cls.dir_heap[:]
+	} else if cls.dir_len > 0 {
+		sl, err := arena.alloc_slice_clone_fast(idx.a, cls.dir_buf[:cls.dir_len])
 		if err != nil {
 			idx.oom_hit = true
 			return
@@ -2357,16 +2878,22 @@ _match_attr_selector :: proc "contextless" (node: ^Match_Node, sel: ^css_ast.Att
 		}
 	}
 
-	// Check dynamic class/id and `class:foo={cond}` directives even when a static `class`/`id` attribute is also present.
+	// Check dynamic class/id, statically resolved `class={...}` expressions, and `class:foo={cond}` directives
+	// even when a static `class`/`id` attribute is also present.
 	if css_syntax.ascii_ieq(sel.name, "class") {
 		if node.has_dynamic_class {
 			return true
 		}
-		if len(node.directive_classes) > 0 {
+		if len(node.directive_classes) > 0 || node.has_expr_class {
 			if sel.matcher == .None {
 				return true
 			}
 			if sel.matcher == .Includes {
+				for sc in node.static_classes {
+					if _match_attr_value(sc, sel.value, .Includes, sel.modifier, "class") {
+						return true
+					}
+				}
 				for dc in node.directive_classes {
 					if _match_attr_value(dc, sel.value, .Includes, sel.modifier, "class") {
 						return true
@@ -2374,7 +2901,7 @@ _match_attr_selector :: proc "contextless" (node: ^Match_Node, sel: ^css_ast.Att
 				}
 				return false
 			}
-			// For `=`, `^=`, `$=`, `*=`, `|=`, static + directive classes may concatenate at runtime.
+			// For `=`, `^=`, `$=`, `*=`, `|=`, static + expression/directive classes may concatenate at runtime.
 			return true
 		}
 	}
@@ -2677,6 +3204,9 @@ _definitely_matches_static :: proc "contextless" (node: ^Match_Node, sel: css_as
 		case ^css_ast.Attr_Selector:
 			if s == nil {
 				continue
+			}
+			if css_syntax.ascii_ieq(s.name, "class") && s.matcher != .None && (node.has_dynamic_class || node.has_expr_class || len(node.directive_classes) > 0) {
+				return false
 			}
 			matched_static := false
 			for attr in node.attrs {

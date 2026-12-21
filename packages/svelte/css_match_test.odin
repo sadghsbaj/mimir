@@ -855,3 +855,307 @@ test_css_match_adversarial_dos_bounds_and_frontier_cap :: proc(t: ^testing.T) {
 		testing.expect_value(t, res.matched_count, u32(2))
 	}
 }
+
+// =============================================================================
+// Static `class` Expression & Svelte 5 `clsx` Analysis Tests (Bug 2)
+// =============================================================================
+
+@(test)
+test_css_match_bug2_clsx_does_not_silence_unused_tagless_selectors :: proc(t: ^testing.T) {
+	src := `<script lang="ts">
+	let cond = true;
+</script>
+<footer class={["footer mt-3", { "opacity-75": cond }]}>
+	<span>Copyright</span>
+</footer>
+<style>
+	.footer { display: flex; }
+	.mt-3 { margin-top: 1rem; }
+	.opacity-75 { opacity: 0.75; }
+	footer:not(.opacity-75) { opacity: 1; }
+	footer:not(.footer) { color: red; }
+	footer:not([class=""]) { padding: 4px; }
+	[class] { box-sizing: border-box; }
+	[class~="footer"] { font-size: 0.9rem; }
+	[class~="opacity-75"] { transition: opacity 0.2s; }
+	[class^="footer"] { border-top: 1px solid; }
+	[class~="orphan"] { color: purple; }
+	.orphan-unused-selector { color: orange; }
+</style>`
+
+	a: arena.Arena
+	bag: diag.Diag_Bag
+	res := _run_css_match(t, &a, &bag, src)
+	defer arena.destroy(&a)
+
+	testing.expect_value(t, len(res.unused), 3)
+	testing.expect_value(t, _count_unused_diags(&bag), 3)
+	testing.expect_value(t, _slice_span(src, res.unused[0].span), "footer:not(.footer)")
+	testing.expect_value(t, _slice_span(src, res.unused[1].span), `[class~="orphan"]`)
+	testing.expect_value(t, _slice_span(src, res.unused[2].span), ".orphan-unused-selector")
+}
+
+@(test)
+test_css_match_clsx_all_static_expression_forms :: proc(t: ^testing.T) {
+	src := `<script lang="ts">
+	let cond = true;
+	let active = false;
+	let other = true;
+	function side() { return 0; }
+</script>
+<div class={['arr-a arr-b', ['nested-a', ['nested-b']], ...['sp-a', 'sp-b'], , undefined, null, false, true, 0, void 0, !cond, 42]}></div>
+<section class={{
+	'str-a str-b': true,
+	ident_always: (true as const),
+	ident_cond: cond,
+	active,
+	123: true,
+	456n: cond,
+	['comp-a comp-b']: true,
+	[cond ? 'comp-c' : 'comp-d']: cond,
+	...{ 'sp-obj-a': true, 'sp-obj-b': cond },
+	meth() {},
+	get getter() { return true; },
+	['comp-meth']() {},
+}}></section>
+<article class={[
+	cond && 'and-cls',
+	'or-a' || 'or-b',
+	(cond ? 'null-a' : null) ?? 'null-b',
+	cond ? 'tern-a' : 'tern-b',
+	` + "`tpl-only`" + `,
+	` + "`tpl-static ${cond ? 'tpl-dyn' : ''}`" + `,
+	` + "`${other ? 'tpl-lead' : ''} tpl-trail`" + `,
+	((['ts-as'] as const) satisfies readonly string[])!,
+	(side(), 'seq-cls'),
+]}></article>
+<p class="quoted-static {cond ? 'quoted-dyn' : ''} {other && 'quoted-and'}"></p>
+<aside class="{cond ? 'quoted-only-a' : 'quoted-only-b'}"></aside>
+<style>
+	/* All statically extracted tokens must match */
+	.arr-a, .arr-b, .nested-a, .nested-b, .sp-a, .sp-b, .\34 2 { color: red; }
+	.str-a, .str-b, .ident_always, .ident_cond, .active { color: blue; }
+	.comp-a, .comp-b, .comp-c, .comp-d, .sp-obj-a, .sp-obj-b { color: green; }
+	.meth, .getter, .comp-meth { color: teal; }
+	.and-cls, .or-a, .or-b, .null-a, .null-b, .tern-a, .tern-b { color: navy; }
+	.tpl-only, .tpl-static, .tpl-dyn, .tpl-lead, .tpl-trail { color: olive; }
+	.ts-as, .seq-cls { color: maroon; }
+	.quoted-static, .quoted-dyn, .quoted-and { color: coral; }
+	.quoted-only-a, .quoted-only-b { color: indigo; }
+	/* Unconditional vs conditional :not(...) precision */
+	section:not(.ident_cond) { opacity: 1; }
+	section:not(.active) { opacity: 0.9; }
+	section:not(.ident_always) { opacity: 0; }
+	div:not(.arr-a) { display: none; }
+	p:not(.quoted-dyn) { margin: 0; }
+	p:not(.quoted-static) { margin: 1px; }
+	/* Truly unused selector must NOT be silenced by any of the above */
+	.never-matched-anywhere { display: none; }
+</style>`
+
+	a: arena.Arena
+	bag: diag.Diag_Bag
+	res := _run_css_match(t, &a, &bag, src)
+	defer arena.destroy(&a)
+
+	// Note: CSS escapes like `.\34 2` decode to `"42"` in css_ast, matching numeric literal `42`.
+	// Check exact unused list: only the 3 impossible `:not(...)` and `.never-matched-anywhere`.
+	testing.expect_value(t, len(res.unused), 4)
+	testing.expect_value(t, _count_unused_diags(&bag), 4)
+	testing.expect_value(t, _slice_span(src, res.unused[0].span), "section:not(.ident_always)")
+	testing.expect_value(t, _slice_span(src, res.unused[1].span), "div:not(.arr-a)")
+	testing.expect_value(t, _slice_span(src, res.unused[2].span), "p:not(.quoted-static)")
+	testing.expect_value(t, _slice_span(src, res.unused[3].span), ".never-matched-anywhere")
+}
+
+@(test)
+test_css_match_clsx_opaque_escape_hatches :: proc(t: ^testing.T) {
+	// Every opaque expression form must remain conservatively dynamic (zero false positives).
+	cases := [?]struct {
+		label: string,
+		src:   string,
+	}{
+		{
+			label = "array_ident",
+			src   = `<div class={[dyn]}></div><style>div.anything { color: red; }</style>`,
+		},
+		{
+			label = "array_spread_ident",
+			src   = `<div class={[...arr]}></div><style>div.anything { color: red; }</style>`,
+		},
+		{
+			label = "object_spread_ident_and_not_safety",
+			src   = `<div class={{ always: true, ...obj }}></div><style>div.anything { color: red; } div:not(.always) { color: blue; }</style>`,
+		},
+		{
+			label = "object_computed_ident",
+			src   = `<div class={{ [dyn]: true }}></div><style>div.anything { color: red; }</style>`,
+		},
+		{
+			label = "logical_or_dyn",
+			src   = `<div class={dyn || 'a'}></div><style>div.anything { color: red; }</style>`,
+		},
+		{
+			label = "logical_coalesce_dyn",
+			src   = `<div class={dyn ?? 'a'}></div><style>div.anything { color: red; }</style>`,
+		},
+		{
+			label = "call_expr",
+			src   = `<div class={getCls()}></div><style>div.anything { color: red; }</style>`,
+		},
+		{
+			label = "member_expr",
+			src   = `<div class={styles.btn}></div><style>div.anything { color: red; }</style>`,
+		},
+		{
+			label = "binary_concat",
+			src   = `<div class={'a' + 'b'}></div><style>div.anything { color: red; }</style>`,
+		},
+		{
+			label = "shorthand_class",
+			src   = `<div {class}></div><style>div.anything { color: red; }</style>`,
+		},
+		{
+			label = "glued_quoted_prefix_and_not_safety",
+			src   = `<div class="btn-{size}"></div><style>div.btn-lg { color: red; } div:not(.btn-) { color: blue; }</style>`,
+		},
+		{
+			label = "glued_quoted_adjacent_exprs",
+			src   = `<div class="{a}{b}"></div><style>div.ab { color: red; }</style>`,
+		},
+		{
+			label = "glued_template_literal",
+			src   = "<div class={`btn-${size}`}></div><style>div.btn-lg { color: red; }</style>",
+		},
+		{
+			label = "glued_template_adjacent_exprs",
+			src   = "<div class={`${a}${b}`}></div><style>div.ab { color: red; }</style>",
+		},
+		{
+			label = "quoted_array_not_clsx",
+			src   = `<div class="{['a']}"></div><style>div.anything { color: red; }</style>`,
+		},
+	}
+
+	for tc in cases {
+		a: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &a, &bag, tc.src)
+		testing.expectf(t, len(res.unused) == 0, "%s: expected 0 unused selectors, got %d", tc.label, len(res.unused))
+		arena.destroy(&a)
+	}
+}
+
+@(test)
+test_css_match_multiple_class_attrs_accumulation :: proc(t: ^testing.T) {
+	// 1. Static + statically-resolved clsx accumulate cleanly without turning opaque.
+	{
+		src := `<span class="base" class={['extra', { toggled: cond }]}></span>
+<style>
+	span.base { color: red; }
+	span.extra { color: blue; }
+	span.toggled { color: green; }
+	span[class~="base"] { padding: 1px; }
+	span[class~="extra"] { padding: 2px; }
+	span[class~="toggled"] { padding: 3px; }
+	span:not([class="base"]) { margin: 1px; }
+	span[class~="orphan"] { color: gray; }
+	.orphan-class { color: orange; }
+</style>`
+
+		a: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &a, &bag, src)
+		defer arena.destroy(&a)
+
+		testing.expect_value(t, len(res.unused), 2)
+		testing.expect_value(t, _slice_span(src, res.unused[0].span), `span[class~="orphan"]`)
+		testing.expect_value(t, _slice_span(src, res.unused[1].span), ".orphan-class")
+	}
+
+	// 2. Resolved clsx + opaque dynamic class in either order stays opaque.
+	for src in ([2]string{
+		`<span class={['extra']} class={dyn}></span><style>span.anything { color: red; }</style>`,
+		`<span class={dyn} class={['extra']}></span><style>span.anything { color: red; }</style>`,
+	}) {
+		a: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &a, &bag, src)
+		testing.expect_value(t, len(res.unused), 0)
+		arena.destroy(&a)
+	}
+}
+
+@(test)
+test_css_match_clsx_depth_guard_and_panic_allocator_overflow :: proc(t: ^testing.T) {
+	// 1. Adversarial > 32-level array nesting and > 32-level paren nesting hit depth guard -> opaque.
+	{
+		sb: strings.Builder
+		strings.builder_init(&sb, context.allocator)
+		defer strings.builder_destroy(&sb)
+
+		strings.write_string(&sb, "<div class={")
+		for _ in 0 ..< 40 {
+			strings.write_string(&sb, "[")
+		}
+		strings.write_string(&sb, "'deep'")
+		for _ in 0 ..< 40 {
+			strings.write_string(&sb, "]")
+		}
+		strings.write_string(&sb, "}></div><span class={")
+		for _ in 0 ..< 40 {
+			strings.write_string(&sb, "(")
+		}
+		strings.write_string(&sb, "'deep-p'")
+		for _ in 0 ..< 40 {
+			strings.write_string(&sb, ")")
+		}
+		strings.write_string(&sb, "}></span><style>div.any-a { color: red; } span.any-b { color: blue; }</style>")
+
+		a: arena.Arena
+		bag: diag.Diag_Bag
+		res := _run_css_match(t, &a, &bag, strings.to_string(sb))
+		defer arena.destroy(&a)
+
+		testing.expect_value(t, len(res.unused), 0)
+	}
+
+	// 2. Zero implicit allocations under `runtime.panic_allocator()` including cold arena overflow (>16 static, >8 dir).
+	{
+		src := `<footer class={[
+			"s01 s02 s03 s04 s05 s06 s07 s08 s09 s10 s11 s12 s13 s14 s15 s16 s17 s18",
+			{
+				d01: c, d02: c, d03: c, d04: c, d05: c, d06: c, d07: c, d08: c, d09: c, d10: c,
+			},
+		]}></footer>
+<style>
+	.s01, .s18, .d01, .d10 { color: green; }
+	.orphan-overflow { color: red; }
+</style>`
+
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a), mem.Allocator_Error.None)
+		defer arena.destroy(&a)
+
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		defer context.allocator = prev_alloc
+
+		bag: diag.Diag_Bag
+		b_err := diag.bag_init(&bag, {}, arena.allocator(&a))
+		sf := source.Source_File{
+			id   = sp.Source_Id(1),
+			text = src,
+		}
+		pres := parse(&a, &sf, &bag, SVELTE_OPTIONS_DEFAULT)
+		sres := css_semantic.analyze(&a, pres.doc.style.parse.sheet, &sf, &bag)
+		mres := match_scoped_css(&a, pres.doc, sres.sem, &bag)
+
+		context.allocator = prev_alloc
+
+		testing.expect(t, b_err == .None && !pres.oom_hit && !sres.oom_hit && !mres.oom_hit)
+		testing.expect_value(t, len(mres.unused), 1)
+		testing.expect_value(t, _slice_span(src, mres.unused[0].span), ".orphan-overflow")
+		testing.expect_value(t, _count_unused_diags(&bag), 1)
+	}
+}

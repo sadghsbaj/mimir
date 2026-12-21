@@ -1474,3 +1474,46 @@ export default app;
 		testing.expectf(t, res.ok && !res.has_errors, "real lib.dom.d.ts EventMap hierarchy with mount() and use:autofocus must pass (skip_lib_check=%v)", skip)
 	}
 }
+
+@(test)
+test_e2e_bug2_clsx_class_reports_unused_css_selector :: proc(t: ^testing.T) {
+	src := `<script lang="ts">
+	let cond = $state(true);
+</script>
+<footer class={["footer mt-3", { "opacity-75": cond }]}>
+	<span>Footer</span>
+</footer>
+<style>
+	.footer { display: flex; }
+	.mt-3 { margin-top: 1rem; }
+	.opacity-75 { opacity: 0.75; }
+	footer:not(.opacity-75) { opacity: 1; }
+	.orphan-unused-selector { color: red; }
+</style>
+`
+	files := [1]program.Memory_File{
+		{path = "/app/Footer.svelte", content = src},
+	}
+	roots := [1]string{"/app/Footer.svelte"}
+
+	res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+	defer svelte_check_result_destroy(&res)
+
+	testing.expect(t, res.ok && !res.has_errors, "component with clsx class and unused CSS warning must have 0 errors")
+	testing.expect(t, !_has_any_ts_error(&res.diags), "must not produce TS errors")
+
+	unused_count := 0
+	saw_orphan := false
+	for d in res.diags.items {
+		if d.code == svelte.DIAG_H_SVELTE_CSS_UNUSED_SELECTOR {
+			unused_count += 1
+			_, orig, ok := svelte_original_source(res.prog, d.source_id)
+			testing.expect(t, ok)
+			if _diag_slice(orig, d.span) == ".orphan-unused-selector" {
+				saw_orphan = true
+			}
+		}
+	}
+	testing.expect_value(t, unused_count, 1)
+	testing.expect(t, saw_orphan, "H5250 svelte.css_unused_selector must fire specifically on .orphan-unused-selector")
+}
