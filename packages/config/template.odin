@@ -1,12 +1,24 @@
 #+vet explicit-allocators
 package mimir_config
 
+import "core:crypto/hash"
 import "core:mem"
 import "core:os"
 import "core:strings"
 import "mimir:arena"
 import "mimir:diag"
 import sp "mimir:span"
+
+// Line-1 header prefix for self-verifying Mimir-managed templates (e.g., .mimir/fmt/*.toml).
+MANAGED_TEMPLATE_HASH_PREFIX :: "# mimir-template-sha256: "
+
+// Sync status of a project-local Mimir-managed template compared against the latest repo template.
+Managed_Template_Status :: enum u8 {
+	Up_To_Date       = 0,
+	Clean_Outdated   = 1,
+	Modified_By_User = 2,
+	Unmanaged        = 3,
+}
 
 // Outcome of initializing a project via init_project.
 Init_Status :: enum u8 {
@@ -307,4 +319,142 @@ init_project :: proc(
 
 	res.status = .Ok
 	return res
+}
+
+// --- Self-Verifying Managed Template SHA-256 Helpers ---
+
+// Compute lowercase 64-char SHA-256 hex of body with CRLF ("\r\n") normalized to LF ("\n").
+// Streaming and zero-allocation; writes into out_hex and returns string(out_hex[:]).
+@(require_results)
+compute_template_body_sha256 :: proc(body: string, out_hex: ^[64]u8) -> string {
+	if out_hex == nil {
+		return ""
+	}
+
+	ctx: hash.Context
+	hash.init(&ctx, .SHA256)
+
+	bytes := transmute([]u8)body
+	n := len(bytes)
+	seg_start := 0
+	for i := 0; i < n; i += 1 {
+		if bytes[i] == '\r' && i + 1 < n && bytes[i + 1] == '\n' {
+			if i > seg_start {
+				hash.update(&ctx, bytes[seg_start:i])
+			}
+			// Skip '\r'; the next segment starts at '\n' (i + 1).
+			seg_start = i + 1
+		}
+	}
+	if seg_start < n {
+		hash.update(&ctx, bytes[seg_start:])
+	}
+
+	digest: [32]u8 = ---
+	hash.final(&ctx, digest[:])
+
+	hex_lower := "0123456789abcdef"
+	for b, idx in digest {
+		out_hex[idx * 2] = hex_lower[b >> 4]
+		out_hex[idx * 2 + 1] = hex_lower[b & 0x0F]
+	}
+	return string(out_hex[:])
+}
+
+// Parse and strip a valid line-1 managed template SHA-256 header:
+//   "# mimir-template-sha256: <64 lowercase hex digits>\n" (or "\r\n").
+// Returns ("", content, false) if absent or malformed.
+@(require_results)
+strip_managed_template_header :: proc "contextless" (
+	content: string,
+) -> (
+	recorded_hex: string,
+	body: string,
+	has_header: bool,
+) {
+	PREFIX_LEN :: len(MANAGED_TEMPLATE_HASH_PREFIX)
+	HEX_LEN :: 64
+	HEADER_END :: PREFIX_LEN + HEX_LEN
+
+	if len(content) < HEADER_END + 1 {
+		return "", content, false
+	}
+	if content[:PREFIX_LEN] != MANAGED_TEMPLATE_HASH_PREFIX {
+		return "", content, false
+	}
+
+	for i in PREFIX_LEN ..< HEADER_END {
+		c := content[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", content, false
+		}
+	}
+
+	if content[HEADER_END] == '\n' {
+		return content[PREFIX_LEN:HEADER_END], content[HEADER_END + 1:], true
+	}
+	if content[HEADER_END] == '\r' && HEADER_END + 1 < len(content) && content[HEADER_END + 1] == '\n' {
+		return content[PREFIX_LEN:HEADER_END], content[HEADER_END + 2:], true
+	}
+
+	return "", content, false
+}
+
+// Stamp body with "# mimir-template-sha256: <64-hex>\n<body>".
+// Idempotent: if body already starts with a valid managed header, strips it first.
+// Caller owns returned string on allocator when err == .None.
+@(require_results)
+stamp_managed_template :: proc(
+	body: string,
+	allocator := context.allocator,
+) -> (
+	string,
+	mem.Allocator_Error,
+) {
+	_, clean_body, _ := strip_managed_template_header(body)
+
+	hex_buf: [64]u8 = ---
+	hex := compute_template_body_sha256(clean_body, &hex_buf)
+
+	PREFIX_LEN :: len(MANAGED_TEMPLATE_HASH_PREFIX)
+	total_len := PREFIX_LEN + 64 + 1 + len(clean_body)
+	out, alloc_err := make([]u8, total_len, allocator)
+	if alloc_err != .None {
+		return "", alloc_err
+	}
+
+	copy(out[:PREFIX_LEN], MANAGED_TEMPLATE_HASH_PREFIX)
+	copy(out[PREFIX_LEN:PREFIX_LEN + 64], hex)
+	out[PREFIX_LEN + 64] = '\n'
+	copy(out[PREFIX_LEN + 65:], clean_body)
+	return string(out), .None
+}
+
+// Inspect a project-local managed template against the latest canonical template body.
+// Accepts either raw or already-stamped latest_template_body; zero heap allocations.
+@(require_results)
+inspect_managed_template :: proc(
+	project_content: string,
+	latest_template_body: string,
+) -> Managed_Template_Status {
+	_, latest_body, _ := strip_managed_template_header(latest_template_body)
+
+	latest_hex_buf: [64]u8 = ---
+	latest_hex := compute_template_body_sha256(latest_body, &latest_hex_buf)
+
+	recorded_hex, proj_body, has_header := strip_managed_template_header(project_content)
+
+	actual_hex_buf: [64]u8 = ---
+	actual_hex := compute_template_body_sha256(proj_body, &actual_hex_buf)
+
+	if actual_hex == latest_hex {
+		return .Up_To_Date
+	}
+	if !has_header {
+		return .Unmanaged
+	}
+	if actual_hex == recorded_hex {
+		return .Clean_Outdated
+	}
+	return .Modified_By_User
 }

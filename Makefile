@@ -27,11 +27,33 @@ install: build ## Install mimir binary to $(PREFIX)/bin and default template to 
 		install -m 644 templates/mimir.toml "$(CONFIG_DIR)/mimir.toml"; \
 		echo "[install] template -> $(CONFIG_DIR)/mimir.toml"; \
 	fi
+	@for tpl in fmt/css-order.toml fmt/import-order.toml; do \
+		if [ -f "templates/$$tpl" ]; then \
+			install -d "$(CONFIG_DIR)/fmt"; \
+			if [ -e "$(CONFIG_DIR)/$$tpl" ]; then \
+				if cmp -s "templates/$$tpl" "$(CONFIG_DIR)/$$tpl"; then \
+					echo "[install] template up to date at $(CONFIG_DIR)/$$tpl"; \
+				else \
+					echo "[install] template preserved at $(CONFIG_DIR)/$$tpl (differs from templates/$$tpl; run 'make install-template' to overwrite)"; \
+				fi; \
+			else \
+				install -m 644 "templates/$$tpl" "$(CONFIG_DIR)/$$tpl"; \
+				echo "[install] template -> $(CONFIG_DIR)/$$tpl"; \
+			fi; \
+		fi; \
+	done
 
-install-template: ## Overwrite $(CONFIG_DIR)/mimir.toml with repo templates/mimir.toml
+install-template: ## Overwrite $(CONFIG_DIR)/mimir.toml and fmt templates with repo templates/
 	@install -d "$(CONFIG_DIR)"
 	@install -m 644 templates/mimir.toml "$(CONFIG_DIR)/mimir.toml"
 	@echo "[install-template] template -> $(CONFIG_DIR)/mimir.toml"
+	@for tpl in fmt/css-order.toml fmt/import-order.toml; do \
+		if [ -f "templates/$$tpl" ]; then \
+			install -d "$(CONFIG_DIR)/fmt"; \
+			install -m 644 "templates/$$tpl" "$(CONFIG_DIR)/$$tpl"; \
+			echo "[install-template] template -> $(CONFIG_DIR)/$$tpl"; \
+		fi; \
+	done
 
 check: ## Strict odin check across packages/* (or PKG=<name>)
 	@PKG="$(PKG)" ./scripts/check.sh

@@ -1145,6 +1145,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ""
+css_order = ""
 `
 
 @(test)
@@ -1377,6 +1379,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ""
+css_order = ""
 
 [[overrides]]
 files = ["src/legacy/**"]
@@ -1482,6 +1486,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ""
+css_order = ""
 `, alloc)
 
 	Template :: struct {
@@ -1640,6 +1646,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ""
+css_order = ""
 
 [[overrides]]
 files = ["src/nested/deep/**/*.json"]

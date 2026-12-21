@@ -59,6 +59,13 @@ DIAG_X_CFG_INVALID_PATH       :: diag.Diag_Code(9114)
 #assert(DIAG_X_CFG_ALREADY_EXISTS     >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_ALREADY_EXISTS     <= CONFIG_DIAG_CODE_MAX)
 #assert(DIAG_X_CFG_INVALID_PATH       >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_INVALID_PATH       <= CONFIG_DIAG_CODE_MAX)
 
+// Formatter order template diagnostic codes partitioned in mimir:diag bucket X9200..=X9299.
+FMT_ORDER_DIAG_CODE_MIN       :: diag.Diag_Code(9200)
+FMT_ORDER_DIAG_CODE_MAX       :: diag.Diag_Code(9299)
+DIAG_X_FMT_CSS_ORDER_OUTDATED :: diag.Diag_Code(9201)
+
+#assert(DIAG_X_FMT_CSS_ORDER_OUTDATED >= FMT_ORDER_DIAG_CODE_MIN && DIAG_X_FMT_CSS_ORDER_OUTDATED <= FMT_ORDER_DIAG_CODE_MAX)
+
 // Required [workspace] configuration section.
 Workspace_Config :: struct {
 	include:           []string,
@@ -125,6 +132,8 @@ Fmt_Html_Whitespace :: enum u8 {
 
 // Optional [fmt] configuration section (opt-in per project).
 Fmt_Config :: struct {
+	import_order:    string,
+	css_order:       string,
 	line_width:      int,
 	indent_width:    int,
 	indent_style:    Fmt_Indent_Style,
@@ -136,6 +145,8 @@ Fmt_Config :: struct {
 
 // Per-file partial overrides for [fmt] fields inside [[overrides]].
 Fmt_Override :: struct {
+	import_order:        string,
+	css_order:           string,
 	line_width:          int,
 	indent_width:        int,
 	indent_style:        Fmt_Indent_Style,
@@ -150,6 +161,8 @@ Fmt_Override :: struct {
 	has_semicolons:      bool,
 	has_trailing_commas: bool,
 	has_html_whitespace: bool,
+	has_import_order:    bool,
+	has_css_order:       bool,
 }
 
 // Linter per-rule severity override.
