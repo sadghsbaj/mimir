@@ -17,7 +17,7 @@ _Linux_Walk_Scratch :: struct {
 }
 
 @(private = "package")
-_walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string) {
+_walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: string) {
 	scratch, sc_err := new(_Linux_Walk_Scratch, ctx.scratch_alloc)
 	if sc_err != .None || scratch == nil {
 		ctx.oom = true
@@ -41,7 +41,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string) {
 
 	if _, app_err := append(&work, _Walk_Frame{
 		abs_dir = root_abs,
-		rel_dir = "",
+		rel_dir = initial_rel_dir,
 		depth   = 0,
 	}); app_err != .None {
 		ctx.oom = true

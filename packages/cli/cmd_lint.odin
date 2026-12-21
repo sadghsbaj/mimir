@@ -156,7 +156,7 @@ _cmd_lint :: proc(
 		fix_mode = .Safe_Only
 	}
 
-	// 1. Discover and strictly validate mimir.toml (fail-fast exit 2 if missing or invalid).
+	// 1. Discover and strictly validate mimir.toml (fail-fast if missing or invalid).
 	resolved_cfg, cfg_owned, cfg_res_ok := _resolve_path_from_dir(io_ctx.cwd, explicit_cfg, allocator)
 	if !cfg_res_ok {
 		_write_err_line(io_ctx.stderr, "error: failed to resolve config path")
@@ -185,7 +185,7 @@ _cmd_lint :: proc(
 		if fmt_err != .None {
 			return .IO_Error
 		}
-		return .Usage_Or_Config
+		return .Diag_Error
 	case .Ok:
 	}
 
@@ -619,6 +619,7 @@ _collect_lint_targets :: proc(
 			if os.is_directory(resolved) {
 				wres, werr := workspace.walk_workspace(workspace.Walk_Options{
 					root_dir          = resolved,
+					project_root      = cfg.project_root,
 					ignore            = cfg.workspace.ignore,
 					respect_gitignore = cfg.workspace.respect_gitignore,
 				}, allocator)

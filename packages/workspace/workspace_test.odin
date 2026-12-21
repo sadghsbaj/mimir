@@ -690,4 +690,172 @@ test_walk_workspace_fail_fast_errors :: proc(t: ^testing.T) {
 	r6, e6 := walk_workspace(Walk_Options{root_dir = tmp, ignore = []string{"{a,b"}}, context.allocator)
 	testing.expect_value(t, e6, Walk_Error.Invalid_Glob)
 	walk_result_destroy(&r6)
+
+	// NUL byte in project_root -> `.Invalid_Root`.
+	r7, e7 := walk_workspace(Walk_Options{root_dir = tmp, project_root = "/tmp/\x00bad"}, context.allocator)
+	testing.expect_value(t, e7, Walk_Error.Invalid_Root)
+	walk_result_destroy(&r7)
+}
+
+@(test)
+test_walk_workspace_project_root_subdirectory_equivalence :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp := _make_temp_workspace(t, "mimir-ws-projroot-")
+	defer {
+		_ = os.remove_all(tmp)
+		delete(tmp, alloc)
+	}
+
+	// Hierarchical `.gitignore` files across root -> `src/` -> `src/sub/`.
+	_write_temp_file(t, tmp, ".gitignore", "*.log\nsrc/gen/\n/src/sub/root_anchored.ts\nsrc/sub/deep/**\n!src/sub/deep/keep.ts\nignored_branch/\n")
+	_write_temp_file(t, tmp, "src/.gitignore", "!sub/override.log\nsub/*.secret.ts\n")
+	_write_temp_file(t, tmp, "src/sub/.gitignore", "!local.secret.ts\nsub_ignored.ts\n")
+
+	// Files under `src/sub/`.
+	_write_temp_file(t, tmp, "src/sub/good.ts", "export const ok = 1;\n")
+	_write_temp_file(t, tmp, "src/sub/app.log", "ignored by root gitignore\n")
+	_write_temp_file(t, tmp, "src/sub/override.log", "re-included by src/.gitignore\n")
+	_write_temp_file(t, tmp, "src/sub/root_anchored.ts", "ignored by root-anchored gitignore\n")
+	_write_temp_file(t, tmp, "src/sub/hidden.secret.ts", "ignored by src/.gitignore\n")
+	_write_temp_file(t, tmp, "src/sub/local.secret.ts", "re-included by src/sub/.gitignore\n")
+	_write_temp_file(t, tmp, "src/sub/sub_ignored.ts", "ignored by src/sub/.gitignore\n")
+	_write_temp_file(t, tmp, "src/sub/deep/drop.ts", "ignored by root src/sub/deep/**\n")
+	_write_temp_file(t, tmp, "src/sub/deep/keep.ts", "re-included by root !src/sub/deep/keep.ts\n")
+	_write_temp_file(t, tmp, "src/sub/cfg_gen/auto.ts", "ignored by root-anchored opts.ignore\n")
+
+	// Files outside `src/sub/`.
+	_write_temp_file(t, tmp, "src/top.ts", "export const top = 1;\n")
+	_write_temp_file(t, tmp, "src/gen/skip.ts", "ignored dir-only by root .gitignore\n")
+	_write_temp_file(t, tmp, "ignored_branch/nested/x.ts", "ignored ancestor dir\n")
+	_write_temp_file(t, tmp, "root.ts", "export const r = 1;\n")
+
+	ignore_pats := []string{"src/sub/cfg_gen/**", ".gitignore", "**/.gitignore"}
+
+	// Baseline: full walk from project root.
+	full_res, full_err := walk_workspace(Walk_Options{
+		root_dir          = tmp,
+		ignore            = ignore_pats,
+		respect_gitignore = true,
+	}, alloc)
+	testing.expect_value(t, full_err, Walk_Error.None)
+	defer walk_result_destroy(&full_res)
+
+	// 1. Subdirectory walk on `src/sub` with `project_root = tmp` must match full walk filtered to `src/sub/`.
+	sub_dir, _ := strings.concatenate([]string{tmp, "/src/sub"}, alloc)
+	defer delete(sub_dir, alloc)
+	sub_res, sub_err := walk_workspace(Walk_Options{
+		root_dir          = sub_dir,
+		project_root      = tmp,
+		ignore            = ignore_pats,
+		respect_gitignore = true,
+	}, alloc)
+	testing.expect_value(t, sub_err, Walk_Error.None)
+	defer walk_result_destroy(&sub_res)
+
+	expected_sub := []string{
+		"src/sub/deep/keep.ts",
+		"src/sub/good.ts",
+		"src/sub/local.secret.ts",
+		"src/sub/override.log",
+	}
+	testing.expect_value(t, len(sub_res.entries), len(expected_sub))
+	if len(sub_res.entries) == len(expected_sub) {
+		for i in 0 ..< len(expected_sub) {
+			testing.expect_value(t, sub_res.entries[i].rel_path, expected_sub[i])
+		}
+	}
+
+	// Verify exact parity with full walk's `src/sub/` subset.
+	full_sub_count := 0
+	for e in full_res.entries {
+		if strings.has_prefix(e.rel_path, "src/sub/") {
+			testing.expect(t, full_sub_count < len(sub_res.entries))
+			if full_sub_count < len(sub_res.entries) {
+				testing.expect_value(t, sub_res.entries[full_sub_count].rel_path, e.rel_path)
+			}
+			full_sub_count += 1
+		}
+	}
+	testing.expect_value(t, full_sub_count, len(sub_res.entries))
+
+	// 2. Intermediate walk on `src` with `project_root = tmp` matches full walk's `src/` subset.
+	src_dir, _ := strings.concatenate([]string{tmp, "/src"}, alloc)
+	defer delete(src_dir, alloc)
+	src_res, src_err := walk_workspace(Walk_Options{
+		root_dir          = src_dir,
+		project_root      = tmp,
+		ignore            = ignore_pats,
+		respect_gitignore = true,
+	}, alloc)
+	testing.expect_value(t, src_err, Walk_Error.None)
+	defer walk_result_destroy(&src_res)
+
+	full_src_count := 0
+	for e in full_res.entries {
+		if strings.has_prefix(e.rel_path, "src/") {
+			testing.expect(t, full_src_count < len(src_res.entries))
+			if full_src_count < len(src_res.entries) {
+				testing.expect_value(t, src_res.entries[full_src_count].rel_path, e.rel_path)
+			}
+			full_src_count += 1
+		}
+	}
+	testing.expect_value(t, full_src_count, len(src_res.entries))
+
+	// 3. Walking directly into an ignored directory (`src/gen`, `ignored_branch/nested`, `src/sub/cfg_gen`) prunes to 0 entries.
+	for ignored_rel in ([?]string{"/src/gen", "/ignored_branch/nested", "/src/sub/cfg_gen"}) {
+		ign_dir, _ := strings.concatenate([]string{tmp, ignored_rel}, alloc)
+		defer delete(ign_dir, alloc)
+		ign_res, ign_err := walk_workspace(Walk_Options{
+			root_dir          = ign_dir,
+			project_root      = tmp,
+			ignore            = ignore_pats,
+			respect_gitignore = true,
+		}, alloc)
+		testing.expect_value(t, ign_err, Walk_Error.None)
+		testing.expect_value(t, len(ign_res.entries), 0)
+		walk_result_destroy(&ign_res)
+	}
+
+	// 4. `include` globs also match against `project_root`-relative paths.
+	inc_res, inc_err := walk_workspace(Walk_Options{
+		root_dir          = sub_dir,
+		project_root      = tmp,
+		include           = []string{"src/sub/**/*.ts"},
+		ignore            = ignore_pats,
+		respect_gitignore = true,
+	}, alloc)
+	testing.expect_value(t, inc_err, Walk_Error.None)
+	defer walk_result_destroy(&inc_res)
+	expected_inc := []string{
+		"src/sub/deep/keep.ts",
+		"src/sub/good.ts",
+		"src/sub/local.secret.ts",
+	}
+	testing.expect_value(t, len(inc_res.entries), len(expected_inc))
+	if len(inc_res.entries) == len(expected_inc) {
+		for i in 0 ..< len(expected_inc) {
+			testing.expect_value(t, inc_res.entries[i].rel_path, expected_inc[i])
+		}
+	}
+
+	// 5. External sibling directory whose path shares string prefix (`<tmp>_sib`) MUST NOT match `project_root`.
+	sib_dir, _ := strings.concatenate([]string{tmp, "_sib"}, alloc)
+	defer {
+		_ = os.remove_all(sib_dir)
+		delete(sib_dir, alloc)
+	}
+	_write_temp_file(t, sib_dir, "file.ts", "export const s = 1;\n")
+	sib_res, sib_err := walk_workspace(Walk_Options{
+		root_dir          = sib_dir,
+		project_root      = tmp,
+		ignore            = ignore_pats,
+		respect_gitignore = true,
+	}, alloc)
+	testing.expect_value(t, sib_err, Walk_Error.None)
+	defer walk_result_destroy(&sib_res)
+	testing.expect_value(t, len(sib_res.entries), 1)
+	if len(sib_res.entries) == 1 {
+		testing.expect_value(t, sib_res.entries[0].rel_path, "file.ts")
+	}
 }
