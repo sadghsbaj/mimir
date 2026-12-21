@@ -81,9 +81,9 @@ typos = false
 | `X10002` | `no-unreachable` | `error` | `none` | Disallow unreachable statements after terminating control flow. |
 | `X10003` | `no-constant-condition` | `error` | `none` | Disallow constant expressions in conditions. |
 | `X10004` | `no-compare-neg-zero` | `error` | `suggestion` | Disallow comparing against `-0`. |
-| `X10005` | `use-isnan` | `error` | `none` | Require `Number.isNaN()` instead of comparing with `NaN`. |
+| `X10005` | `use-isnan` | `error` | `safe` | Require `Number.isNaN()` instead of comparing with `NaN`. |
 | `X10006` | `valid-typeof` | `error` | `none` | Enforce comparing `typeof` expressions against valid strings. |
-| `X10007` | `no-self-assign` | `error` | `suggestion` | Disallow assignments where both sides are identical. |
+| `X10007` | `no-self-assign` | `error` | `none` | Disallow assignments where both sides are identical. |
 | `X10008` | `no-self-compare` | `error` | `none` | Disallow comparisons where both sides are identical. |
 | `X10009` | `no-dupe-keys` | `error` | `none` | Disallow duplicate keys in object literals. |
 | `X10010` | `no-dupe-case` | `error` | `none` | Disallow duplicate case labels in switch statements. |
@@ -113,10 +113,10 @@ typos = false
 |---|---|---|---|---|
 | `X12001` | `no-unused-vars` | `warn` | `none` | Disallow unused variables, parameters, and imports. |
 | `X12002` | `no-debugger` | `warn` | `safe` | Disallow `debugger` statements. |
-| `X12003` | `eqeqeq` | `warn` | `suggestion` | Require `===` and `!==` instead of `==` and `!=`. |
+| `X12003` | `eqeqeq` | `warn` | `safe` | Require `===` and `!==` instead of `==` and `!=`. |
 | `X12004` | `no-var` | `warn` | `suggestion` | Require `let` or `const` instead of `var`. |
 | `X12005` | `no-empty` | `warn` | `none` | Disallow empty block statements. |
-| `X12006` | `no-explicit-any` | `warn` | `none` | Disallow explicit `any` type annotations. |
+| `X12006` | `no-explicit-any` | `warn` | `suggestion` | Disallow explicit `any` type annotations. |
 | `X12007` | `no-unused-labels` | `warn` | `none` | Disallow unused statement labels. |
 | `X12008` | `no-shadow-restricted-names` | `error` | `none` | Disallow shadowing restricted global names. |
 | `X12009` | `no-duplicate-imports` | `warn` | `none` | Disallow duplicate module imports. |
@@ -152,14 +152,14 @@ typos = false
 
 | Code | Rule | Default | Fix | Summary |
 |---|---|---|---|---|
-| `X15001` | `ts/no-floating-promises` | `error` | `none` | Require Promise-like statements to be awaited, returned, or handled. |
+| `X15001` | `ts/no-floating-promises` | `error` | `suggestion` | Require Promise-like statements to be awaited, returned, or handled. |
 | `X15002` | `ts/no-misused-promises` | `error` | `none` | Disallow Promises in conditional checks or void-returning callbacks. |
-| `X15003` | `ts/await-thenable` | `error` | `none` | Disallow awaiting a value that is not a Thenable. |
+| `X15003` | `ts/await-thenable` | `error` | `suggestion` | Disallow awaiting a value that is not a Thenable. |
 | `X15004` | `ts/no-unnecessary-condition` | `warn` | `none` | Disallow conditionals where types are always truthy or always falsy. |
 | `X15005` | `ts/switch-exhaustiveness` | `error` | `none` | Require `switch` statements over union types to be exhaustive. |
 | `X15006` | `ts/no-base-to-string` | `error` | `none` | Disallow stringifying objects that evaluate to `[object Object]`. |
 | `X15007` | `ts/return-await` | `warn` | `safe` | Enforce consistent returning of awaited Promises in `try`/`catch`. |
-| `X15008` | `ts/no-unnecessary-type-assertion` | `warn` | `suggestion` | Disallow type assertions that do not change the expression type. |
+| `X15008` | `ts/no-unnecessary-type-assertion` | `warn` | `safe` | Disallow type assertions that do not change the expression type. |
 
 ### Typos (`X16001`)
 
