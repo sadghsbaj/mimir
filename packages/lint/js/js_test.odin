@@ -2337,6 +2337,9 @@ test_redteam_autofix_asi_fusion_comments_and_delete :: proc(t: ^testing.T) {
 			expected: string,
 		}{
 			{"const x = getFn\ndebugger;\n(run)()\n", "const x = getFn\n;\n(run)()\n"},
+			{"const x = getFn // comment;\ndebugger;\n(run)()\n", "const x = getFn // comment;\n;\n(run)()\n"},
+			{"const r = /a*/\ndebugger;\n(run)()\n", "const r = /a*/\n;\n(run)()\n"},
+			{"if (c) foo()\ndebugger;\n(run)()\n", "if (c) foo()\n;\n(run)()\n"},
 			{"const x = arr\ndebugger;\n[0].forEach(fn)\n", "const x = arr\n;\n[0].forEach(fn)\n"},
 			{"const x = tag\ndebugger;\n`tpl`\n", "const x = tag\n;\n`tpl`\n"},
 			{"const x = a\ndebugger;\n+b\n", "const x = a\n;\n+b\n"},
@@ -2399,7 +2402,8 @@ test_redteam_autofix_asi_fusion_comments_and_delete :: proc(t: ^testing.T) {
 		testing.expect_value(t, fixed_tne, "function h() { throw new (Error)(\"boom\"); }\n")
 	}
 
-	// 3. `perf/no-delete` `.Suggestion` only attaches when unwrapped argument is a non-optional member expr!
+	// 3. `perf/no-delete` `.Suggestion` only attaches when unwrapped argument is a non-optional member expr,
+	//    does not start with Object_Expr/Function_Node/Class_Node, and contains no comments!
 	{
 		cfg := _only_rule_cfg(.Perf_No_Delete)
 		src :=
@@ -2408,16 +2412,20 @@ test_redteam_autofix_asi_fusion_comments_and_delete :: proc(t: ^testing.T) {
 			"delete obj?.a;\n" +
 			"delete obj?.a.b;\n" +
 			"delete fn();\n" +
-			"delete x;\n"
+			"delete x;\n" +
+			"delete { a: 1 }.a;\n" +
+			"delete /* c */ obj.a;\n"
 		bag := _run_lint(t, src, source.descriptor_js(), {rules = &cfg})
 		defer diag.bag_destroy(&bag)
-		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_PERF_NO_DELETE), 6)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_PERF_NO_DELETE), 8)
 		testing.expect_value(t, diag.diag_fix_count(&bag.items[0]), 1)
 		testing.expect_value(t, diag.diag_fix_count(&bag.items[1]), 1)
 		testing.expect_value(t, diag.diag_fix_count(&bag.items[2]), 0)
 		testing.expect_value(t, diag.diag_fix_count(&bag.items[3]), 0)
 		testing.expect_value(t, diag.diag_fix_count(&bag.items[4]), 0)
 		testing.expect_value(t, diag.diag_fix_count(&bag.items[5]), 0)
+		testing.expect_value(t, diag.diag_fix_count(&bag.items[6]), 0)
+		testing.expect_value(t, diag.diag_fix_count(&bag.items[7]), 0)
 
 		fixed := _apply_fixes(t, src, &bag, .Include_Suggestions)
 		defer delete(fixed, alloc)
@@ -2429,7 +2437,9 @@ test_redteam_autofix_asi_fusion_comments_and_delete :: proc(t: ^testing.T) {
 			"delete obj?.a;\n" +
 			"delete obj?.a.b;\n" +
 			"delete fn();\n" +
-			"delete x;\n",
+			"delete x;\n" +
+			"delete { a: 1 }.a;\n" +
+			"delete /* c */ obj.a;\n",
 		)
 	}
 }

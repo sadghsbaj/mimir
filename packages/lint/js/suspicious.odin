@@ -93,7 +93,12 @@ _check_unused_vars :: proc(l: ^_Linter) {
 // =============================================================================
 
 @(private = "package")
-_check_no_debugger :: proc(l: ^_Linter, stmt: ^ast.Debugger_Stmt, safe_to_remove: bool) {
+_check_no_debugger :: proc(
+	l: ^_Linter,
+	stmt: ^ast.Debugger_Stmt,
+	safe_to_remove: bool,
+	prev_stmt: ast.Stmt,
+) {
 	if !(.No_Debugger in l.enabled) || stmt == nil {
 		return
 	}
@@ -103,13 +108,10 @@ _check_no_debugger :: proc(l: ^_Linter, stmt: ^ast.Debugger_Stmt, safe_to_remove
 		local, ok := sp.unshift(stmt.span, l.prog_base)
 		if !ok || !sp.is_valid(local) || uint(local.end) > uint(len(l.src)) {
 			has_fix = false
-		} else {
-			prev_b, has_prev := _prev_non_trivia_byte(l.src, int(local.start))
-			if has_prev && prev_b != ';' && prev_b != '{' {
-				next_b, has_next := _next_non_trivia_byte(l.src, int(local.end))
-				if has_next && _is_asi_continuation_byte(next_b) {
-					repl = ";"
-				}
+		} else if _prev_stmt_needs_asi_guard(l, prev_stmt) {
+			next_b, has_next := _next_non_trivia_byte(l.src, int(local.end))
+			if has_next && _is_asi_continuation_byte(next_b) {
+				repl = ";"
 			}
 		}
 	}
@@ -126,6 +128,55 @@ _check_no_debugger :: proc(l: ^_Linter, stmt: ^ast.Debugger_Stmt, safe_to_remove
 	)
 }
 
+// Return true iff `prev_stmt` ended without an explicit semicolon and could ASI-fuse with a
+// following `(`, `[`, `` ` ``, `+`, `-`, or `/` if an intervening `debugger` statement is removed.
+@(private = "file", require_results)
+_prev_stmt_needs_asi_guard :: proc "contextless" (l: ^_Linter, stmt: ast.Stmt) -> bool {
+	if stmt == nil {
+		return false
+	}
+	if raw, ok := _src_slice(l, ast.stmt_span(stmt)); ok && len(raw) > 0 && raw[len(raw) - 1] == ';' {
+		return false
+	}
+	#partial switch s in stmt {
+	case ^ast.Empty_Stmt, ^ast.Block_Stmt, ^ast.Function_Node, ^ast.Class_Node,
+	     ^ast.Switch_Stmt, ^ast.Try_Stmt, ^ast.Ts_Interface_Declaration,
+	     ^ast.Ts_Enum_Declaration, ^ast.Ts_Module_Declaration:
+		return false
+	case ^ast.If_Stmt:
+		if s == nil {
+			return false
+		}
+		if s.alternate != nil {
+			return _prev_stmt_needs_asi_guard(l, s.alternate)
+		}
+		return _prev_stmt_needs_asi_guard(l, s.consequent)
+	case ^ast.While_Stmt:
+		return s != nil && _prev_stmt_needs_asi_guard(l, s.body)
+	case ^ast.For_Stmt:
+		return s != nil && _prev_stmt_needs_asi_guard(l, s.body)
+	case ^ast.For_In_Stmt:
+		return s != nil && _prev_stmt_needs_asi_guard(l, s.body)
+	case ^ast.For_Of_Stmt:
+		return s != nil && _prev_stmt_needs_asi_guard(l, s.body)
+	case ^ast.With_Stmt:
+		return s != nil && _prev_stmt_needs_asi_guard(l, s.body)
+	case ^ast.Labeled_Stmt:
+		return s != nil && _prev_stmt_needs_asi_guard(l, s.body)
+	case ^ast.Export_Declaration:
+		if s == nil {
+			return false
+		}
+		#partial switch d in s.declaration {
+		case ^ast.Function_Node, ^ast.Class_Node, ^ast.Ts_Interface_Declaration,
+		     ^ast.Ts_Enum_Declaration, ^ast.Ts_Module_Declaration:
+			return false
+		}
+		return true
+	}
+	return true
+}
+
 @(private = "file", require_results)
 _is_asi_continuation_byte :: #force_inline proc "contextless" (b: u8) -> bool {
 	switch b {
@@ -138,36 +189,6 @@ _is_asi_continuation_byte :: #force_inline proc "contextless" (b: u8) -> bool {
 @(private = "file", require_results)
 _is_js_ascii_ws :: #force_inline proc "contextless" (b: u8) -> bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\v' || b == '\f'
-}
-
-@(private = "file", require_results)
-_prev_non_trivia_byte :: proc "contextless" (src: string, pos: int) -> (u8, bool) {
-	i := min(pos, len(src))
-	for i > 0 {
-		for i > 0 && _is_js_ascii_ws(src[i - 1]) {
-			i -= 1
-		}
-		if i >= 2 && src[i - 2] == '*' && src[i - 1] == '/' {
-			j := i - 2
-			found_open := false
-			for j >= 2 {
-				if src[j - 2] == '/' && src[j - 1] == '*' {
-					i = j - 2
-					found_open = true
-					break
-				}
-				j -= 1
-			}
-			if found_open {
-				continue
-			}
-		}
-		break
-	}
-	if i <= 0 {
-		return 0, false
-	}
-	return src[i - 1], true
 }
 
 @(private = "file", require_results)

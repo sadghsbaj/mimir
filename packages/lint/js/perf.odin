@@ -218,7 +218,7 @@ _check_no_delete :: proc(l: ^_Linter, u: ^ast.Unary_Expr, is_stmt_expr: bool) {
 	}
 	has_fix := false
 	repl := ""
-	if is_stmt_expr && _is_safe_delete_assign_target(u.argument) {
+	if is_stmt_expr && _is_safe_delete_assign_target(u.argument) && !_delete_span_has_comment(l, u.span) {
 		if arg_src, ok := _src_slice(l, ast.expr_span(u.argument)); ok && len(arg_src) > 0 {
 			if built, b_ok := _scratch_concat3(l, arg_src, " = undefined", ""); b_ok {
 				has_fix = true
@@ -241,7 +241,19 @@ _check_no_delete :: proc(l: ^_Linter, u: ^ast.Unary_Expr, is_stmt_expr: bool) {
 }
 
 @(private = "file", require_results)
+_delete_span_has_comment :: proc "contextless" (l: ^_Linter, s: sp.Span) -> bool {
+	local, ok := sp.unshift(s, l.prog_base)
+	if !ok || !sp.is_valid(local) {
+		return false
+	}
+	return _has_comment_in_range(l.src, local.start, local.end)
+}
+
+@(private = "file", require_results)
 _is_safe_delete_assign_target :: proc "contextless" (expr: ast.Expr) -> bool {
+	if _starts_with_unsafe_stmt_expr(expr) {
+		return false
+	}
 	u := ast.expr_without_parens(expr)
 	#partial switch m in u {
 	case ^ast.Static_Member_Expr:
@@ -254,6 +266,34 @@ _is_safe_delete_assign_target :: proc "contextless" (expr: ast.Expr) -> bool {
 			return false
 		}
 		return !_expr_chain_has_optional(m.object)
+	}
+	return false
+}
+
+// Reject unparenthesized Object_Expr / Function_Node / Class_Node at statement start
+// (`delete { a: 1 }.a;` -> `{ a: 1 }.a = undefined;` is invalid JS syntax!).
+@(private = "file", require_results)
+_starts_with_unsafe_stmt_expr :: proc "contextless" (expr: ast.Expr) -> bool {
+	cur := expr
+	for depth := 0; cur != nil && depth < 64; depth += 1 {
+		#partial switch v in cur {
+		case ^ast.Object_Expr, ^ast.Function_Node, ^ast.Class_Node:
+			return true
+		case ^ast.Static_Member_Expr:
+			cur = v.object if v != nil else nil
+		case ^ast.Computed_Member_Expr:
+			cur = v.object if v != nil else nil
+		case ^ast.Call_Expr:
+			cur = v.callee if v != nil else nil
+		case ^ast.Ts_As_Expr:
+			cur = v.expression if v != nil else nil
+		case ^ast.Ts_Satisfies_Expr:
+			cur = v.expression if v != nil else nil
+		case ^ast.Ts_Non_Null_Expr:
+			cur = v.expression if v != nil else nil
+		case:
+			return false
+		}
 	}
 	return false
 }

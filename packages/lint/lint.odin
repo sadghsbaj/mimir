@@ -2149,6 +2149,30 @@ _collect_assign_target_mutated_names :: proc(ctx: ^_Svelte_Mutated_Ctx, target: 
 		if t != nil {
 			_record_mutated_name(ctx, t.name)
 		}
+	case ^ast.Ts_As_Expr:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Ts_Type_Assertion:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
 	case ^ast.Array_Assign_Target:
 		if t != nil {
 			for elem in t.elements {
@@ -2213,9 +2237,7 @@ _collect_js_expr_mutated_names :: proc(ctx: ^_Svelte_Mutated_Ctx, expr: ast.Expr
 				}
 			case ^ast.Update_Expr:
 				if n != nil {
-					if id, ok := n.argument.(^ast.Ident_Ref); ok && id != nil {
-						_record_mutated_name(c, id.name)
-					}
+					_collect_simple_assign_target_mutated_name(c, n.argument)
 				}
 			case ^ast.For_In_Stmt:
 				if n != nil {
@@ -2234,6 +2256,40 @@ _collect_js_expr_mutated_names :: proc(ctx: ^_Svelte_Mutated_Ctx, expr: ast.Expr
 		},
 	}
 	ast.walk_expr(expr, &v, &wctx)
+}
+
+@(private = "file")
+_collect_simple_assign_target_mutated_name :: proc(ctx: ^_Svelte_Mutated_Ctx, target: ast.Simple_Assign_Target) {
+	#partial switch t in target {
+	case ^ast.Ident_Ref:
+		if t != nil {
+			_record_mutated_name(ctx, t.name)
+		}
+	case ^ast.Ts_As_Expr:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Ts_Type_Assertion:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	}
 }
 
 @(private = "file", require_results)
@@ -2297,9 +2353,7 @@ _collect_svelte_attrs_mutated_names :: proc(ctx: ^_Svelte_Mutated_Ctx, attrs: []
 				_collect_js_expr_mutated_names(ctx, it.expr)
 			}
 		case ^svelte.Attach_Tag:
-			if it != nil && it.expr != nil {
-				_collect_js_expr_mutated_names(ctx, it.expr)
-			}
+			// Walked once via `svelte.walk_node` -> `case ^svelte.Attach_Tag:` below (avoid double-walk).
 		}
 	}
 }
@@ -2313,12 +2367,8 @@ _collect_svelte_template_mutated_names :: proc(
 		return nil
 	}
 	work_alloc := arena.allocator(work_arena)
-	names, err := make([dynamic]string, 0, 8, work_alloc)
-	if err != .None {
-		return nil
-	}
 	mctx := _Svelte_Mutated_Ctx{
-		names      = names,
+		names      = make([dynamic]string, 0, 0, work_alloc),
 		work_alloc = work_alloc,
 	}
 

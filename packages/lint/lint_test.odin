@@ -1908,6 +1908,66 @@ test_svelte_template_mutations_and_store_autosubscriptions :: proc(t: ^testing.T
 			testing.expect(t, found_nonexistent, "expected no-undef on $nonExistent")
 		}
 	}
+
+	// 3. Svelte `prefer-const` precision:
+	//    - `bind:this={obj.el}` & `bind:value={state.name}` MUST STILL flag `obj` & `state` (member mutation != rebinding!)
+	//    - Svelte 5 function binding `bind:value={() => fnVal, (v) => (fnVal = v)}`, destructuring
+	//      `onclick={() => ({ da, db } = next())}`, and TS-wrapped `(tsCount as number)++` MUST skip `prefer-const`!
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+
+		src :=
+			"<script lang=\"ts\">\n" +
+			"  let obj: { el: HTMLDivElement | null } = { el: null };\n" +
+			"  let state = { name: \"\" };\n" +
+			"  let fnVal = \"\";\n" +
+			"  let da = 0;\n" +
+			"  let db = 0;\n" +
+			"  let tsCount: unknown = 0;\n" +
+			"  function next(): { da: number; db: number } { return { da: 1, db: 2 }; }\n" +
+			"</script>\n" +
+			"<div bind:this={obj.el}>\n" +
+			"  <input bind:value={state.name} />\n" +
+			"  <input bind:value={() => fnVal, (v) => (fnVal = v)} />\n" +
+			"  <button onclick={() => { ({ da, db } = next()); (tsCount as number)++; }}>Go</button>\n" +
+			"  <p>{da} {db} {tsCount}</p>\n" +
+			"</div>\n"
+
+		se := lint_file_source(src, "Precision.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		// Exactly 2 `prefer-const` diagnostics: `obj` and `state` ONLY!
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_PREFER_CONST), 2)
+	}
+
+	// 4. Svelte `$store` negative tests: type alias, interface, and inner-function `const localStore`
+	//    MUST STILL trigger `no-undef` on `$foo`, `$bar`, `$localStore`!
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+
+		src :=
+			"<script lang=\"ts\">\n" +
+			"  import { writable } from \"svelte/store\";\n" +
+			"  type foo = number;\n" +
+			"  interface bar { x: number }\n" +
+			"  function inner(): void {\n" +
+			"    const localStore = writable(0);\n" +
+			"    void localStore;\n" +
+			"    void $localStore;\n" +
+			"  }\n" +
+			"  const a: foo = 1;\n" +
+			"  const b: bar = { x: a };\n" +
+			"  void b; void inner;\n" +
+			"  void $foo; void $bar;\n" +
+			"</script>\n"
+
+		se := lint_file_source(src, "StoreNegatives.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNDEF), 3)
+	}
 }
 
 @(test)

@@ -492,6 +492,7 @@ _Linter :: struct {
 	fn_depth:       int,
 	in_expr_stmt:   bool,
 	in_stmt_list:   bool,
+	prev_list_stmt: ast.Stmt,
 	in_async_fn:    bool,
 	loop_depth:     u16,
 	finally_depth:  u16,

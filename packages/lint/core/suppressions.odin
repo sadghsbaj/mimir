@@ -38,9 +38,8 @@ Directive_Kind :: enum u8 {
 
 @(private = "file")
 _Container_Mode :: enum u8 {
-	None,             // Never expand enclosing { ... } (plain JS/TS/CSS/HTML comments)
-	JSX_Heuristic,    // Expand enclosing {/* ... */} unless preceded by a JS block/object starter
-	Markup_Container, // Always expand enclosing {/* ... */} (Astro template expression container)
+	None,          // Never expand enclosing { ... } (all JS/TS blocks, objects, imports, classes, CSS, HTML)
+	JSX_Container, // Genuine JSX-children or depth-0 Astro template `{/* ... */}` expression container
 }
 
 @(private = "file")
@@ -358,9 +357,9 @@ scan_directives :: proc(
 	n := len(src)
 	switch mode {
 	case .Auto, .JS_TS:
-		_scan_js_range(&st, 0, n, false)
+		_ = _scan_js_range(&st, 0, n, false, false, 0)
 	case .JSX:
-		_scan_js_range(&st, 0, n, true)
+		_ = _scan_js_range(&st, 0, n, true, false, 0)
 	case .CSS:
 		_scan_css_range(&st, 0, n)
 	case .Markup:
@@ -407,23 +406,116 @@ _scan_astro :: proc(st: ^_Scan_State, start, end: int) {
 	if i + 3 <= end && src[i] == 0xEF && src[i + 1] == 0xBB && src[i + 2] == 0xBF {
 		i += 3
 	}
-	fm_start := i
-	for fm_start < end && (src[fm_start] == ' ' || src[fm_start] == '\t' || src[fm_start] == '\r' || src[fm_start] == '\n') {
-		fm_start += 1
+
+	// Skip leading whitespace and any leading HTML `<!-- ... -->` comments before opening `---`.
+	for i < end {
+		c := src[i]
+		if c == '\n' {
+			i += 1
+			_record_line(st, i)
+			continue
+		}
+		if c == '\r' {
+			if i + 1 < end && src[i + 1] == '\n' {
+				i += 2
+			} else {
+				i += 1
+			}
+			_record_line(st, i)
+			continue
+		}
+		if c == ' ' || c == '\t' {
+			i += 1
+			continue
+		}
+		if c == '<' && i + 3 < end && src[i + 1] == '!' && src[i + 2] == '-' && src[i + 3] == '-' {
+			i = _scan_html_comment(st, i, end)
+			continue
+		}
+		break
 	}
-	if _is_astro_fence_line(src, fm_start, end) {
-		body_start := _after_line_pos(src, fm_start, end)
-		_advance_newlines(st, start, body_start)
+
+	if _is_astro_fence_line(src, i, end) {
+		body_start := _after_line_pos(src, i, end)
+		_advance_newlines(st, i, body_start)
 		if close_pos, close_end, found := _find_astro_frontmatter_end(src, body_start, end); found {
-			_scan_js_range(st, body_start, close_pos, false)
+			_ = _scan_js_range(st, body_start, close_pos, false, false, 0)
 			_advance_newlines(st, close_pos, close_end)
 			_scan_markup_range(st, close_end, end, true, true)
 			return
 		}
-		_scan_js_range(st, body_start, end, false)
+		_ = _scan_js_range(st, body_start, end, false, false, 0)
 		return
 	}
-	_scan_markup_range(st, start, end, true, true)
+	_scan_markup_range(st, i, end, true, true)
+}
+
+@(private = "file")
+_scan_html_comment :: proc(st: ^_Scan_State, start, end: int) -> int {
+	src := st.src
+	comment_start := start
+	start_line := st.cur_line
+	start_line_start := st.line_start
+	body_start := start + 4
+	i := start + 4
+	body_end := end
+	for i < end {
+		if src[i] == '-' && i + 2 < end && src[i + 1] == '-' && src[i + 2] == '>' {
+			body_end = i
+			i += 3
+			break
+		}
+		if src[i] == '\n' {
+			i += 1
+			_record_line(st, i)
+		} else if src[i] == '\r' {
+			if i + 1 < end && src[i + 1] == '\n' {
+				i += 2
+			} else {
+				i += 1
+			}
+			_record_line(st, i)
+		} else {
+			i += 1
+		}
+	}
+	comment_end := i
+	maybe_parse_comment(
+		st,
+		comment_start,
+		comment_end,
+		body_start,
+		body_end,
+		start_line,
+		st.cur_line,
+		start_line_start,
+		.None,
+	)
+	return comment_end
+}
+
+@(private = "file")
+_scan_astro_brace_expr :: proc(st: ^_Scan_State, open_brace, end: int, depth: int) -> int {
+	src := st.src
+	if c_start, c_end, b_start, b_end, close_brace, ok := _try_match_brace_only_block_comment(src, open_brace, end); ok {
+		start_line := st.cur_line
+		start_line_start := st.line_start
+		_advance_newlines(st, open_brace, c_end)
+		end_line := st.cur_line
+		maybe_parse_comment(
+			st,
+			c_start,
+			c_end,
+			b_start,
+			b_end,
+			start_line,
+			end_line,
+			start_line_start,
+			.JSX_Container,
+		)
+		return close_brace + 1
+	}
+	return _scan_js_range(st, open_brace + 1, end, true, true, depth + 1)
 }
 
 @(private = "file")
@@ -454,105 +546,35 @@ _scan_markup_range :: proc(
 
 		// HTML / Svelte / Astro comment: <!-- ... -->
 		if c == '<' && i + 3 < end && src[i + 1] == '!' && src[i + 2] == '-' && src[i + 3] == '-' {
-			comment_start := i
-			start_line := st.cur_line
-			start_line_start := st.line_start
-			body_start := i + 4
-			i += 4
-			body_end := end
-			for i < end {
-				if src[i] == '-' && i + 2 < end && src[i + 1] == '-' && src[i + 2] == '>' {
-					body_end = i
-					i += 3
-					break
-				}
-				if src[i] == '\n' {
-					i += 1
-					_record_line(st, i)
-				} else if src[i] == '\r' {
-					if i + 1 < end && src[i + 1] == '\n' {
-						i += 2
-					} else {
-						i += 1
-					}
-					_record_line(st, i)
-				} else {
-					i += 1
-				}
-			}
-			comment_end := i
-			maybe_parse_comment(
-				st,
-				comment_start,
-				comment_end,
-				body_start,
-				body_end,
-				start_line,
-				st.cur_line,
-				start_line_start,
-				.None,
-			)
+			i = _scan_html_comment(st, i, end)
 			continue
 		}
 
-		// Astro template expression container block comment: {/* ... */}
-		if allow_astro_expr && c == '/' && i + 1 < end && src[i + 1] == '*' {
-			comment_start := i
-			start_line := st.cur_line
-			start_line_start := st.line_start
-			body_start := i + 2
-			i += 2
-			body_end := end
-			for i < end {
-				if src[i] == '*' && i + 1 < end && src[i + 1] == '/' {
-					body_end = i
-					i += 2
-					break
-				}
-				if src[i] == '\n' {
-					i += 1
-					_record_line(st, i)
-				} else if src[i] == '\r' {
-					if i + 1 < end && src[i + 1] == '\n' {
-						i += 2
-					} else {
-						i += 1
-					}
-					_record_line(st, i)
-				} else {
-					i += 1
-				}
-			}
-			comment_end := i
-			maybe_parse_comment(
-				st,
-				comment_start,
-				comment_end,
-				body_start,
-				body_end,
-				start_line,
-				st.cur_line,
-				start_line_start,
-				.Markup_Container,
-			)
+		// Astro template `{ ... }` expression container:
+		// - Raw `/* ... */` in HTML prose is NOT scanned.
+		// - `{/* ... */}` at depth-0 template container -> `.JSX_Container` safe-delete.
+		// - `{ expr }` -> balanced JS/JSX scan so strings (`{"/* ... */"}`) are ignored and
+		//   nested JS braces (`{items.map(() => { /* ... */ })}`) keep their braces!
+		if allow_astro_expr && c == '{' {
+			i = _scan_astro_brace_expr(st, i, end, 0)
 			continue
 		}
 
 		// Embedded <script> (JS/TS) and <style> (CSS) blocks in HTML/Svelte/Astro.
 		if scan_embedded && c == '<' {
 			if tag_after, is_sc := _match_open_raw_tag(src, i, end, "script"); is_sc {
-				tag_end, self_closing := _skip_open_tag_end(st, tag_after, end)
+				tag_end, self_closing := _skip_open_tag_end(st, tag_after, end, allow_astro_expr)
 				i = tag_end
 				if !self_closing && i < end {
 					close_start, close_end := _find_close_raw_tag(src, i, end, "script")
-					_scan_js_range(st, i, close_start, false)
+					_ = _scan_js_range(st, i, close_start, false, false, 0)
 					_advance_newlines(st, close_start, close_end)
 					i = close_end
 				}
 				continue
 			}
 			if tag_after, is_st := _match_open_raw_tag(src, i, end, "style"); is_st {
-				tag_end, self_closing := _skip_open_tag_end(st, tag_after, end)
+				tag_end, self_closing := _skip_open_tag_end(st, tag_after, end, allow_astro_expr)
 				i = tag_end
 				if !self_closing && i < end {
 					close_start, close_end := _find_close_raw_tag(src, i, end, "style")
@@ -560,6 +582,13 @@ _scan_markup_range :: proc(
 					_advance_newlines(st, close_start, close_end)
 					i = close_end
 				}
+				continue
+			}
+			// In Astro templates, scan regular opening tags `<tag ...>` so quoted attributes
+			// like `title="{ /* ... */ }"` don't enter JS scanning, while `attr={expr}` does.
+			if allow_astro_expr && i + 1 < end && _is_ident_start_byte(src[i + 1]) {
+				tag_end, _ := _skip_open_tag_end(st, i + 1, end, true)
+				i = tag_end
 				continue
 			}
 		}
@@ -666,18 +695,136 @@ _scan_css_range :: proc(st: ^_Scan_State, start, end: int) {
 }
 
 @(private = "file")
-_scan_js_range :: proc(st: ^_Scan_State, start, end: int, is_jsx: bool) {
+_Lex_Kind :: enum u8 {
+	JS_Brace,
+	Template_Expr,
+	JSX_Elem,
+	JSX_Expr,
+}
+
+@(private = "file")
+_MAX_SCAN_DEPTH :: 64
+
+@(private = "file")
+_scan_js_range :: proc(
+	st: ^_Scan_State,
+	start, end: int,
+	is_jsx: bool,
+	stop_at_brace_zero: bool,
+	depth: int,
+) -> int {
+	if depth > _MAX_SCAN_DEPTH {
+		_advance_newlines(st, start, end)
+		return end
+	}
 	src := st.src
 
-	// Template-literal expression nesting stack (supports nested `a ${`b ${c}`}`).
-	tmpl_depth := 0
-	tmpl_braces: [32]u32 = ---
+	stack: [64]_Lex_Kind = ---
+	sp_top := 0
 	regex_allowed := true
-	block_container_mode: _Container_Mode = .JSX_Heuristic if is_jsx else .None
 
 	i := start
 	for i < end {
 		c := src[i]
+
+		// --- Mode A: Inside JSX Element Children (`<Tag> ... </Tag>` or `<> ... </>`) ---
+		// Text here (including apostrophes `Don't`, backticks `` Press ` ``, raw `/* ... */`)
+		// is JSX text — NEVER JS strings, template literals, regexes, or raw comments!
+		if is_jsx && sp_top > 0 && stack[sp_top - 1] == .JSX_Elem {
+			if c == '\n' {
+				i += 1
+				_record_line(st, i)
+				continue
+			}
+			if c == '\r' {
+				if i + 1 < end && src[i + 1] == '\n' {
+					i += 2
+				} else {
+					i += 1
+				}
+				_record_line(st, i)
+				continue
+			}
+			if c == '{' {
+				if c_start, c_end, b_start, b_end, close_brace, ok := _try_match_brace_only_block_comment(src, i, end); ok {
+					start_line := st.cur_line
+					start_line_start := st.line_start
+					_advance_newlines(st, i, c_end)
+					end_line := st.cur_line
+					maybe_parse_comment(
+						st,
+						c_start,
+						c_end,
+						b_start,
+						b_end,
+						start_line,
+						end_line,
+						start_line_start,
+						.JSX_Container,
+					)
+					i = close_brace + 1
+					continue
+				}
+				if sp_top < len(stack) {
+					stack[sp_top] = .JSX_Expr
+					sp_top += 1
+				}
+				i += 1
+				regex_allowed = true
+				continue
+			}
+			if c == '<' {
+				if i + 1 < end && src[i + 1] == '/' {
+					// JSX closing tag `</Tag>` or `</>`.
+					i += 2
+					for i < end && src[i] != '>' {
+						if src[i] == '\n' {
+							i += 1
+							_record_line(st, i)
+						} else if src[i] == '\r' {
+							if i + 1 < end && src[i + 1] == '\n' {
+								i += 2
+							} else {
+								i += 1
+							}
+							_record_line(st, i)
+						} else {
+							i += 1
+						}
+					}
+					if i < end && src[i] == '>' {
+						i += 1
+					}
+					sp_top -= 1
+					if sp_top == 0 || stack[sp_top - 1] != .JSX_Elem {
+						regex_allowed = false
+					}
+					continue
+				}
+				if i + 1 < end && src[i + 1] == '>' {
+					// Nested JSX fragment `<>`.
+					if sp_top < len(stack) {
+						stack[sp_top] = .JSX_Elem
+						sp_top += 1
+					}
+					i += 2
+					continue
+				}
+				if i + 1 < end && _is_ident_start_byte(src[i + 1]) {
+					next_i, self_closing := _scan_jsx_open_tag(st, i, end, depth)
+					i = next_i
+					if !self_closing && sp_top < len(stack) {
+						stack[sp_top] = .JSX_Elem
+						sp_top += 1
+					}
+					continue
+				}
+			}
+			i += 1
+			continue
+		}
+
+		// --- Mode B: JS / TS Expression & Statement Mode ---
 
 		// Line terminators preserve regex_allowed.
 		if c == '\n' {
@@ -701,40 +848,75 @@ _scan_js_range :: proc(st: ^_Scan_State, start, end: int, is_jsx: bool) {
 			continue
 		}
 
-		// Track braces inside template interpolation ${...}.
-		if tmpl_depth > 0 {
-			if c == '{' {
-				tmpl_braces[tmpl_depth - 1] += 1
+		// Braces: track JS_Brace vs Template_Expr vs JSX_Expr cleanly.
+		if c == '{' {
+			if sp_top < len(stack) {
+				stack[sp_top] = .JS_Brace
+				sp_top += 1
+			}
+			i += 1
+			regex_allowed = true
+			continue
+		}
+		if c == '}' {
+			if sp_top == 0 {
+				if stop_at_brace_zero {
+					return i + 1
+				}
 				i += 1
 				regex_allowed = true
 				continue
 			}
-			if c == '}' {
-				if tmpl_braces[tmpl_depth - 1] > 0 {
-					tmpl_braces[tmpl_depth - 1] -= 1
-					i += 1
-					regex_allowed = true
-					continue
-				}
-				// Re-enter enclosing template literal body.
+			top := stack[sp_top - 1]
+			sp_top -= 1
+			switch top {
+			case .Template_Expr:
 				entered_expr: bool
-				i, entered_expr = scan_template_body(st, i + 1, end, &tmpl_depth)
+				i, entered_expr = scan_template_body(st, i + 1, end)
+				if entered_expr && sp_top < len(stack) {
+					stack[sp_top] = .Template_Expr
+					sp_top += 1
+				}
 				regex_allowed = entered_expr
-				continue
+			case .JSX_Expr:
+				i += 1
+			case .JS_Brace:
+				i += 1
+				regex_allowed = true
+			case .JSX_Elem:
+				i += 1
 			}
+			continue
 		}
 
-		// JSX closing tag `</tag>` — skip so `/` is never misparsed as a regex literal start.
-		if is_jsx && c == '<' && i + 1 < end && src[i + 1] == '/' {
+		// Defensive guard in JSX mode: `/>` is self-closing tag end, never a regex start.
+		if is_jsx && c == '/' && i + 1 < end && src[i + 1] == '>' {
 			i += 2
-			for i < end && src[i] != '>' && src[i] != '\n' && src[i] != '\r' {
-				i += 1
-			}
-			if i < end && src[i] == '>' {
-				i += 1
-			}
 			regex_allowed = false
 			continue
+		}
+
+		// JSX opening element `<Tag ...>` or fragment `<>` in JS expression position.
+		if is_jsx && regex_allowed && c == '<' {
+			if i + 1 < end && src[i + 1] == '>' {
+				if sp_top < len(stack) {
+					stack[sp_top] = .JSX_Elem
+					sp_top += 1
+				}
+				i += 2
+				continue
+			}
+			if i + 1 < end && _looks_like_jsx_open_tag(src, i, end) {
+				next_i, self_closing := _scan_jsx_open_tag(st, i, end, depth)
+				i = next_i
+				if !self_closing && sp_top < len(stack) {
+					stack[sp_top] = .JSX_Elem
+					sp_top += 1
+				} else {
+					regex_allowed = false
+				}
+				continue
+			}
 		}
 
 		// Double-quoted or single-quoted string literal (terminates on unescaped newline).
@@ -774,13 +956,12 @@ _scan_js_range :: proc(st: ^_Scan_State, start, end: int, is_jsx: bool) {
 
 		// Template literal opening backtick.
 		if c == '`' {
-			i += 1
-			if tmpl_depth < len(tmpl_braces) {
-				tmpl_braces[tmpl_depth] = 0
-				tmpl_depth += 1
-			}
 			entered_expr: bool
-			i, entered_expr = scan_template_body(st, i, end, &tmpl_depth)
+			i, entered_expr = scan_template_body(st, i + 1, end)
+			if entered_expr && sp_top < len(stack) {
+				stack[sp_top] = .Template_Expr
+				sp_top += 1
+			}
 			regex_allowed = entered_expr
 			continue
 		}
@@ -839,6 +1020,7 @@ _scan_js_range :: proc(st: ^_Scan_State, start, end: int, is_jsx: bool) {
 					}
 				}
 				comment_end := i
+				// In JS mode, block comments NEVER expand enclosing `{ ... }` braces!
 				maybe_parse_comment(
 					st,
 					comment_start,
@@ -848,7 +1030,7 @@ _scan_js_range :: proc(st: ^_Scan_State, start, end: int, is_jsx: bool) {
 					start_line,
 					st.cur_line,
 					start_line_start,
-					block_container_mode,
+					.None,
 				)
 				continue
 			}
@@ -868,44 +1050,7 @@ _scan_js_range :: proc(st: ^_Scan_State, start, end: int, is_jsx: bool) {
 
 		// HTML comment: <!-- ... -->
 		if c == '<' && i + 3 < end && src[i + 1] == '!' && src[i + 2] == '-' && src[i + 3] == '-' {
-			comment_start := i
-			start_line := st.cur_line
-			start_line_start := st.line_start
-			body_start := i + 4
-			i += 4
-			body_end := end
-			for i < end {
-				if src[i] == '-' && i + 2 < end && src[i + 1] == '-' && src[i + 2] == '>' {
-					body_end = i
-					i += 3
-					break
-				}
-				if src[i] == '\n' {
-					i += 1
-					_record_line(st, i)
-				} else if src[i] == '\r' {
-					if i + 1 < end && src[i + 1] == '\n' {
-						i += 2
-					} else {
-						i += 1
-					}
-					_record_line(st, i)
-				} else {
-					i += 1
-				}
-			}
-			comment_end := i
-			maybe_parse_comment(
-				st,
-				comment_start,
-				comment_end,
-				body_start,
-				body_end,
-				start_line,
-				st.cur_line,
-				start_line_start,
-				.None,
-			)
+			i = _scan_html_comment(st, i, end)
 			continue
 		}
 
@@ -934,18 +1079,18 @@ _scan_js_range :: proc(st: ^_Scan_State, start, end: int, is_jsx: bool) {
 		switch c {
 		case ')', ']', '.':
 			regex_allowed = false
-		case '(', '[', '{', '}', ',', ';', ':', '!', '?', '&', '|', '^', '~', '+', '-', '*', '%', '=', '<', '>':
+		case '(', '[', ',', ';', ':', '!', '?', '&', '|', '^', '~', '+', '-', '*', '%', '=', '<', '>':
 			regex_allowed = true
 		}
 		i += 1
 	}
+	return i
 }
 
 @(private = "file")
 scan_template_body :: proc(
 	st: ^_Scan_State,
 	pos, end: int,
-	tmpl_depth: ^int,
 ) -> (next_pos: int, entered_expr: bool) {
 	src := st.src
 	i := pos
@@ -968,11 +1113,7 @@ scan_template_body :: proc(
 			continue
 		}
 		if c == '`' {
-			i += 1
-			if tmpl_depth^ > 0 {
-				tmpl_depth^ -= 1
-			}
-			return i, false
+			return i + 1, false
 		}
 		if c == '$' && i + 1 < end && src[i + 1] == '{' {
 			// Suspend template body; main loop scans JS expression until matching '}'.
@@ -995,6 +1136,350 @@ scan_template_body :: proc(
 		i += 1
 	}
 	return i, false
+}
+
+// Match `{ <hws> /* ... */ <hws> }` strictly at `open_brace` without mutating scanner state.
+@(private = "file", require_results)
+_try_match_brace_only_block_comment :: proc "contextless" (
+	src: string,
+	open_brace, end: int,
+) -> (
+	comment_start, comment_end, body_start, body_end, close_brace: int,
+	ok: bool,
+) {
+	if open_brace >= end || src[open_brace] != '{' {
+		return 0, 0, 0, 0, 0, false
+	}
+	p := open_brace + 1
+	for p < end && (src[p] == ' ' || src[p] == '\t') {
+		p += 1
+	}
+	if p + 3 >= end || src[p] != '/' || src[p + 1] != '*' {
+		return 0, 0, 0, 0, 0, false
+	}
+	cs := p
+	bs := p + 2
+	q := bs
+	found_close := false
+	be := end
+	for q + 1 < end {
+		if src[q] == '*' && src[q + 1] == '/' {
+			be = q
+			q += 2
+			found_close = true
+			break
+		}
+		q += 1
+	}
+	if !found_close {
+		return 0, 0, 0, 0, 0, false
+	}
+	ce := q
+	r := ce
+	for r < end && (src[r] == ' ' || src[r] == '\t') {
+		r += 1
+	}
+	if r < end && src[r] == '}' {
+		return cs, ce, bs, be, r, true
+	}
+	return 0, 0, 0, 0, 0, false
+}
+
+// Read-only lookahead verifying `<Tag ...>` / `<Tag .../>` is a real JSX opening tag rather
+// than a TypeScript generic arrow (`<T,>`, `<T extends Foo>`, `<T = string>`).
+@(private = "file", require_results)
+_looks_like_jsx_open_tag :: proc "contextless" (src: string, lt_pos, end: int) -> bool {
+	p := lt_pos + 1
+	if p >= end || !_is_ident_start_byte(src[p]) {
+		return false
+	}
+	p += 1
+	for p < end && (_is_word_byte(src[p]) || src[p] == '-' || src[p] == '.' || src[p] == ':') {
+		p += 1
+	}
+	if p >= end {
+		return false
+	}
+	// Optional TSX generic type args on JSX component (`<List<Item> ...>`).
+	if src[p] == '<' {
+		after_gen, ok_gen := _skip_balanced_angles(src, p, end)
+		if !ok_gen {
+			return false
+		}
+		p = after_gen
+		if p >= end {
+			return false
+		}
+	}
+	if src[p] == '>' {
+		return true
+	}
+	if src[p] == '/' && p + 1 < end && src[p + 1] == '>' {
+		return true
+	}
+	if !is_ascii_ws(src[p]) {
+		// Reject `<T,>`, `<T=string>`, `<a+b>`, etc.
+		return false
+	}
+
+	// Scan attributes until `>` or `/>`; reject TS generic tokens (`,`, `extends` without `=`, etc.).
+	first_attr := true
+	for p < end {
+		for p < end && is_ascii_ws(src[p]) {
+			p += 1
+		}
+		if p >= end {
+			return false
+		}
+		c := src[p]
+		if c == '>' {
+			return true
+		}
+		if c == '/' && p + 1 < end && src[p + 1] == '>' {
+			return true
+		}
+		if c == '{' {
+			after_b, ok_b := _skip_balanced_js_braces(src, p, end)
+			if !ok_b {
+				return false
+			}
+			p = after_b
+			first_attr = false
+			continue
+		}
+		if _is_ident_start_byte(c) {
+			w_start := p
+			p += 1
+			for p < end && (_is_word_byte(src[p]) || src[p] == '-' || src[p] == ':') {
+				p += 1
+			}
+			word := src[w_start:p]
+			for p < end && is_ascii_ws(src[p]) {
+				p += 1
+			}
+			if p < end && src[p] == '=' {
+				p += 1
+				for p < end && is_ascii_ws(src[p]) {
+					p += 1
+				}
+				if p >= end {
+					return false
+				}
+				vc := src[p]
+				if vc == '"' || vc == '\'' {
+					p += 1
+					for p < end && src[p] != vc {
+						if src[p] == '\\' && p + 1 < end {
+							p += 2
+						} else {
+							p += 1
+						}
+					}
+					if p >= end {
+						return false
+					}
+					p += 1
+				} else if vc == '{' {
+					after_b, ok_b := _skip_balanced_js_braces(src, p, end)
+					if !ok_b {
+						return false
+					}
+					p = after_b
+				} else {
+					return false
+				}
+				first_attr = false
+				continue
+			}
+			// Reject TypeScript generic `<T extends Foo>` (not followed by `=`).
+			if first_attr && word == "extends" {
+				return false
+			}
+			first_attr = false
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_skip_balanced_angles :: proc "contextless" (src: string, open_pos, end: int) -> (int, bool) {
+	depth := 0
+	p := open_pos
+	for p < end {
+		c := src[p]
+		if c == '"' || c == '\'' {
+			q := c
+			p += 1
+			for p < end && src[p] != q && src[p] != '\n' {
+				if src[p] == '\\' && p + 1 < end {
+					p += 2
+				} else {
+					p += 1
+				}
+			}
+			if p < end && src[p] == q {
+				p += 1
+			}
+			continue
+		}
+		if c == '<' {
+			depth += 1
+		} else if c == '>' {
+			// Skip `=>` arrow inside type args.
+			if p > open_pos && src[p - 1] == '=' {
+				p += 1
+				continue
+			}
+			depth -= 1
+			if depth == 0 {
+				return p + 1, true
+			}
+		}
+		p += 1
+	}
+	return end, false
+}
+
+@(private = "file", require_results)
+_skip_balanced_js_braces :: proc "contextless" (src: string, open_pos, end: int) -> (int, bool) {
+	depth := 0
+	p := open_pos
+	for p < end {
+		c := src[p]
+		if c == '"' || c == '\'' {
+			q := c
+			p += 1
+			for p < end && src[p] != q && src[p] != '\n' {
+				if src[p] == '\\' && p + 1 < end {
+					p += 2
+				} else {
+					p += 1
+				}
+			}
+			if p < end && src[p] == q {
+				p += 1
+			}
+			continue
+		}
+		if c == '`' {
+			p += 1
+			for p < end && src[p] != '`' {
+				if src[p] == '\\' && p + 1 < end {
+					p += 2
+				} else if src[p] == '$' && p + 1 < end && src[p + 1] == '{' {
+					after_e, ok_e := _skip_balanced_js_braces(src, p + 1, end)
+					if !ok_e {
+						return end, false
+					}
+					p = after_e
+				} else {
+					p += 1
+				}
+			}
+			if p < end && src[p] == '`' {
+				p += 1
+			}
+			continue
+		}
+		if c == '/' && p + 1 < end {
+			if src[p + 1] == '/' {
+				p += 2
+				for p < end && src[p] != '\n' && src[p] != '\r' {
+					p += 1
+				}
+				continue
+			}
+			if src[p + 1] == '*' {
+				p += 2
+				for p + 1 < end && !(src[p] == '*' && src[p + 1] == '/') {
+					p += 1
+				}
+				p = min(p + 2, end)
+				continue
+			}
+		}
+		if c == '{' {
+			depth += 1
+		} else if c == '}' {
+			depth -= 1
+			if depth == 0 {
+				return p + 1, true
+			}
+		}
+		p += 1
+	}
+	return end, false
+}
+
+// Scan a JSX opening tag `<Tag ...>` or `<Tag .../>`, scanning any `{expr}` attribute values
+// via `_scan_js_range` and updating line tracking cleanly.
+@(private = "file")
+_scan_jsx_open_tag :: proc(st: ^_Scan_State, lt_pos, end, depth: int) -> (next_pos: int, self_closing: bool) {
+	src := st.src
+	i := lt_pos + 1
+	for i < end && (_is_word_byte(src[i]) || src[i] == '-' || src[i] == '.' || src[i] == ':') {
+		i += 1
+	}
+	if i < end && src[i] == '<' {
+		if after_gen, ok_gen := _skip_balanced_angles(src, i, end); ok_gen {
+			_advance_newlines(st, i, after_gen)
+			i = after_gen
+		}
+	}
+	for i < end {
+		c := src[i]
+		if c == '\n' {
+			i += 1
+			_record_line(st, i)
+			continue
+		}
+		if c == '\r' {
+			if i + 1 < end && src[i + 1] == '\n' {
+				i += 2
+			} else {
+				i += 1
+			}
+			_record_line(st, i)
+			continue
+		}
+		if c == '"' || c == '\'' {
+			q := c
+			i += 1
+			for i < end && src[i] != q {
+				if src[i] == '\n' {
+					i += 1
+					_record_line(st, i)
+				} else if src[i] == '\r' {
+					if i + 1 < end && src[i + 1] == '\n' {
+						i += 2
+					} else {
+						i += 1
+					}
+					_record_line(st, i)
+				} else {
+					i += 1
+				}
+			}
+			if i < end {
+				i += 1
+			}
+			continue
+		}
+		if c == '{' {
+			i = _scan_js_range(st, i + 1, end, true, true, depth + 1)
+			continue
+		}
+		if c == '/' && i + 1 < end && src[i + 1] == '>' {
+			return i + 2, true
+		}
+		if c == '>' {
+			return i + 1, false
+		}
+		i += 1
+	}
+	return end, false
 }
 
 @(private = "file", require_results)
@@ -1160,9 +1645,9 @@ compute_delete_span :: proc "contextless" (
 	target_end := comment_end
 
 	// JSX/TSX/Astro `{/* mimir-lint-disable-... */}` container expansion:
-	// when only horizontal whitespace separates `{` from `/*` and `*/` from `}`,
-	// remove the entire enclosing `{/* ... */}` so `--fix` never leaves illegal `{}`!
-	if container_mode != .None &&
+	// ONLY triggered when the lexical scanner confirmed genuine JSX-children or depth-0 Astro
+	// template container context (`container_mode == .JSX_Container`) — NEVER for JS/TS `{ ... }`!
+	if container_mode == .JSX_Container &&
 		comment_end - comment_start >= 4 &&
 		src[comment_start] == '/' &&
 		src[comment_start + 1] == '*' &&
@@ -1177,11 +1662,8 @@ compute_delete_span :: proc "contextless" (
 			right += 1
 		}
 		if left > start_line_start && src[left - 1] == '{' && right < n && src[right] == '}' {
-			brace_open := left - 1
-			if container_mode == .Markup_Container || _is_jsx_comment_container(src, brace_open) {
-				target_start = brace_open
-				target_end = right + 1
-			}
+			target_start = left - 1
+			target_end = right + 1
 		}
 	}
 
@@ -1241,38 +1723,6 @@ compute_delete_span :: proc "contextless" (
 		}
 	}
 	return sp.from_bounds(base_offset + u32(del_start), base_offset + u32(target_end)), repl
-}
-
-@(private = "file", require_results)
-_is_jsx_comment_container :: proc "contextless" (src: string, brace_open: int) -> bool {
-	p := brace_open - 1
-	for p >= 0 && is_ascii_ws(src[p]) {
-		p -= 1
-	}
-	if p < 0 {
-		return true
-	}
-	pb := src[p]
-	if pb == '>' {
-		// `=> { ... }` is an arrow function body; `<div> { ... }` is JSX!
-		return !(p > 0 && src[p - 1] == '=')
-	}
-	switch pb {
-	case ')', '=', ':', '(', '[', ',', '?', ';', '{':
-		return false
-	}
-	if _is_word_byte(pb) {
-		w_end := p + 1
-		w_start := p
-		for w_start > 0 && _is_word_byte(src[w_start - 1]) {
-			w_start -= 1
-		}
-		switch src[w_start:w_end] {
-		case "try", "else", "finally", "do", "return", "throw", "yield", "await", "export", "default":
-			return false
-		}
-	}
-	return true
 }
 
 @(private = "file", require_results)
@@ -1385,18 +1835,99 @@ _after_line_pos :: proc "contextless" (src: string, pos, end: int) -> int {
 	return end
 }
 
+// Lexically scan Astro frontmatter for its closing `---` fence line while skipping JS strings,
+// template literals (including nested `${...}`), line comments, and block comments so `\n---\n`
+// inside a template literal or block comment never prematurely ends frontmatter.
 @(private = "file", require_results)
 _find_astro_frontmatter_end :: proc "contextless" (src: string, body_start, end: int) -> (close_pos, close_end: int, found: bool) {
 	i := body_start
+	at_line_start := true
 	for i < end {
-		ls := i
-		for ls < end && (src[ls] == ' ' || src[ls] == '\t') {
-			ls += 1
+		if at_line_start {
+			ls := i
+			for ls < end && (src[ls] == ' ' || src[ls] == '\t') {
+				ls += 1
+			}
+			if _is_astro_fence_line(src, ls, end) {
+				return i, _after_line_pos(src, ls, end), true
+			}
+			at_line_start = false
 		}
-		if _is_astro_fence_line(src, ls, end) {
-			return i, _after_line_pos(src, ls, end), true
+		c := src[i]
+		if c == '\n' {
+			i += 1
+			at_line_start = true
+			continue
 		}
-		i = _after_line_pos(src, i, end)
+		if c == '\r' {
+			if i + 1 < end && src[i + 1] == '\n' {
+				i += 2
+			} else {
+				i += 1
+			}
+			at_line_start = true
+			continue
+		}
+		if c == '"' || c == '\'' {
+			q := c
+			i += 1
+			for i < end {
+				if src[i] == '\\' && i + 1 < end {
+					i += 2
+					continue
+				}
+				if src[i] == q {
+					i += 1
+					break
+				}
+				if src[i] == '\n' || src[i] == '\r' {
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		if c == '`' {
+			i += 1
+			for i < end {
+				if src[i] == '\\' && i + 1 < end {
+					i += 2
+					continue
+				}
+				if src[i] == '`' {
+					i += 1
+					break
+				}
+				if src[i] == '$' && i + 1 < end && src[i + 1] == '{' {
+					after_b, ok_b := _skip_balanced_js_braces(src, i + 1, end)
+					if !ok_b {
+						return end, end, false
+					}
+					i = after_b
+					continue
+				}
+				i += 1
+			}
+			continue
+		}
+		if c == '/' && i + 1 < end {
+			if src[i + 1] == '/' {
+				i += 2
+				for i < end && src[i] != '\n' && src[i] != '\r' {
+					i += 1
+				}
+				continue
+			}
+			if src[i + 1] == '*' {
+				i += 2
+				for i + 1 < end && !(src[i] == '*' && src[i + 1] == '/') {
+					i += 1
+				}
+				i = min(i + 2, end)
+				continue
+			}
+		}
+		i += 1
 	}
 	return end, end, false
 }
@@ -1421,7 +1952,7 @@ _match_open_raw_tag :: proc "contextless" (src: string, pos, end: int, lower_tag
 }
 
 @(private = "file")
-_skip_open_tag_end :: proc(st: ^_Scan_State, start, end: int) -> (tag_end: int, self_closing: bool) {
+_skip_open_tag_end :: proc(st: ^_Scan_State, start, end: int, allow_astro_expr: bool) -> (tag_end: int, self_closing: bool) {
 	src := st.src
 	i := start
 	for i < end {
@@ -1461,6 +1992,10 @@ _skip_open_tag_end :: proc(st: ^_Scan_State, start, end: int) -> (tag_end: int, 
 			if i < end {
 				i += 1
 			}
+			continue
+		}
+		if allow_astro_expr && c == '{' {
+			i = _scan_astro_brace_expr(st, i, end, 0)
 			continue
 		}
 		if c == '>' {
