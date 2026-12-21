@@ -19,6 +19,9 @@ _check_unused_vars :: proc(l: ^_Linter) {
 	sc := &l.sem.scoping
 	total_scopes := semantic.scoping_scope_count(sc)
 	scope_start := l.opts.scope_start
+	if syntax.scope_id_is_none(scope_start) {
+		scope_start = syntax.SCOPE_ID_ROOT
+	}
 	scope_end := l.opts.scope_end
 	if scope_end == syntax.Scope_Id(0) || syntax.scope_id_is_none(scope_end) {
 		scope_end = syntax.Scope_Id(total_scopes)

@@ -667,7 +667,7 @@ _lint_file_source_with_arena :: proc(
 					continue
 				}
 				dv_globals := _extract_astro_define_vars_names(work_arena, sc.attrs)
-				is_ts := sc.script_kind == .Processed_Module || sc.has_define_vars
+				is_ts := source.descriptor_is_ts(sc.program.source_desc)
 				is_classic_inline := sc.script_kind == .Inline_JS && !sc.has_define_vars
 				lint_js.lint_program(
 					sc.program,
@@ -2009,7 +2009,7 @@ _lint_svelte_scripts :: proc(
 		)
 		mod_prog.source_desc = saved_mod_desc
 
-		if !syntax.scope_id_is_none(hook_state.inst_scope) {
+		if !syntax.scope_id_is_none(hook_state.inst_scope) && hook_state.inst_scope > syntax.SCOPE_ID_ROOT {
 			total_scopes := syntax.Scope_Id(semantic.scoping_scope_count(&sem_res.semantic.scoping))
 			inst_globals := _svelte_instance_extra_globals(work_arena, mod_prog)
 			_lint_svelte_script_block(
@@ -2076,86 +2076,8 @@ _svelte_instance_extra_globals :: proc(
 		return SVELTE_EXTRA_GLOBALS[:]
 	}
 	_, _ = append(&names, ..SVELTE_EXTRA_GLOBALS[:])
-	for stmt in mod_prog.body {
-		if m, ok := stmt.(^ast.Ts_Module_Declaration); ok && m != nil && m.kind == .Global {
-			_collect_module_declare_global_names(&names, m)
-		}
-	}
+	lint_js.collect_declare_global_names(mod_prog, &names)
 	return names[:]
-}
-
-@(private = "file")
-_collect_module_declare_global_names :: proc(dst: ^[dynamic]string, mod: ^ast.Ts_Module_Declaration) {
-	if mod == nil {
-		return
-	}
-	blk, ok := mod.body.(^ast.Ts_Module_Block)
-	if !ok || blk == nil {
-		return
-	}
-	for stmt in blk.body {
-		#partial switch s in stmt {
-		case ^ast.Variable_Declaration:
-			if s != nil {
-				for &vd in s.declarations {
-					_collect_binding_pattern_names(dst, vd.binding)
-				}
-			}
-		case ^ast.Function_Node:
-			if s != nil && s.name != nil {
-				_, _ = append(dst, s.name.name)
-			}
-		case ^ast.Class_Node:
-			if s != nil && s.name != nil {
-				_, _ = append(dst, s.name.name)
-			}
-		case ^ast.Ts_Enum_Declaration:
-			if s != nil && s.name != nil {
-				_, _ = append(dst, s.name.name)
-			}
-		case ^ast.Ts_Module_Declaration:
-			if s != nil {
-				if id, is_id := s.name.(^ast.Binding_Ident); is_id && id != nil {
-					_, _ = append(dst, id.name)
-				}
-			}
-		}
-	}
-}
-
-@(private = "file")
-_collect_binding_pattern_names :: proc(dst: ^[dynamic]string, pat: ast.Binding_Pattern) {
-	switch p in pat {
-	case ^ast.Binding_Ident:
-		if p != nil {
-			_, _ = append(dst, p.name)
-		}
-	case ^ast.Object_Pattern:
-		if p != nil {
-			for &prop in p.properties {
-				_collect_binding_pattern_names(dst, prop.value)
-			}
-			if p.rest != nil {
-				_collect_binding_pattern_names(dst, p.rest.argument)
-			}
-		}
-	case ^ast.Array_Pattern:
-		if p != nil {
-			for elem in p.elements {
-				if bp, ok := elem.(ast.Binding_Pattern); ok {
-					_collect_binding_pattern_names(dst, bp)
-				}
-			}
-			if p.rest != nil {
-				_collect_binding_pattern_names(dst, p.rest.argument)
-			}
-		}
-	case ^ast.Assignment_Pattern:
-		if p != nil {
-			_collect_binding_pattern_names(dst, p.left)
-		}
-	case ^ast.Invalid_Binding:
-	}
 }
 
 @(private = "file")

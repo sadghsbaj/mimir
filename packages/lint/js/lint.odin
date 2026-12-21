@@ -36,6 +36,18 @@ needs_semantic :: proc "contextless" (
 	return _mask_needs_semantic(_compute_js_enabled_mask(cfg), is_svelte_component)
 }
 
+// Collect top-level binding names declared inside `declare global { ... }` blocks of `prog` into `out`.
+collect_declare_global_names :: proc(prog: ^ast.Program, out: ^[dynamic]string) {
+	if prog == nil || out == nil || (.Ts_Module_Declaration not_in prog.present_kinds) {
+		return
+	}
+	for stmt in prog.body {
+		if s, ok := stmt.(^ast.Ts_Module_Declaration); ok && s != nil && s.kind == .Global {
+			_collect_declare_global_names(out, s)
+		}
+	}
+}
+
 // Lint a pre-parsed JS/TS/JSX/TSX Program using a single-pass AST visitor plus semantic checks.
 // Supports reusable per-worker `scratch_arena` (P11) with aliasing guards and fast-skips disabled rules.
 lint_program :: proc(
@@ -870,7 +882,7 @@ _prescan_program :: proc(l: ^_Linter, prog: ^ast.Program) {
 		#partial switch s in stmt {
 		case ^ast.Ts_Module_Declaration:
 			if need_global && s != nil && s.kind == .Global {
-				_collect_declare_global_names(l, s)
+				_collect_declare_global_names(&l.declared_globs, s)
 			}
 		case ^ast.Import_Declaration:
 			if need_cp && s != nil && s.source != nil {
@@ -943,7 +955,7 @@ _prescan_program :: proc(l: ^_Linter, prog: ^ast.Program) {
 }
 
 @(private = "file")
-_collect_declare_global_names :: proc(l: ^_Linter, mod: ^ast.Ts_Module_Declaration) {
+_collect_declare_global_names :: proc(dst: ^[dynamic]string, mod: ^ast.Ts_Module_Declaration) {
 	if mod == nil {
 		return
 	}
@@ -956,25 +968,25 @@ _collect_declare_global_names :: proc(l: ^_Linter, mod: ^ast.Ts_Module_Declarati
 		case ^ast.Variable_Declaration:
 			if s != nil {
 				for &vd in s.declarations {
-					_collect_pattern_names(l, vd.binding)
+					_collect_pattern_names(dst, vd.binding)
 				}
 			}
 		case ^ast.Function_Node:
 			if s != nil && s.name != nil {
-				_, _ = append(&l.declared_globs, s.name.name)
+				_, _ = append(dst, s.name.name)
 			}
 		case ^ast.Class_Node:
 			if s != nil && s.name != nil {
-				_, _ = append(&l.declared_globs, s.name.name)
+				_, _ = append(dst, s.name.name)
 			}
 		case ^ast.Ts_Enum_Declaration:
 			if s != nil && s.name != nil {
-				_, _ = append(&l.declared_globs, s.name.name)
+				_, _ = append(dst, s.name.name)
 			}
 		case ^ast.Ts_Module_Declaration:
 			if s != nil {
 				if id, is_id := s.name.(^ast.Binding_Ident); is_id && id != nil {
-					_, _ = append(&l.declared_globs, id.name)
+					_, _ = append(dst, id.name)
 				}
 			}
 		}
@@ -982,35 +994,35 @@ _collect_declare_global_names :: proc(l: ^_Linter, mod: ^ast.Ts_Module_Declarati
 }
 
 @(private = "file")
-_collect_pattern_names :: proc(l: ^_Linter, pat: ast.Binding_Pattern) {
+_collect_pattern_names :: proc(dst: ^[dynamic]string, pat: ast.Binding_Pattern) {
 	switch p in pat {
 	case ^ast.Binding_Ident:
 		if p != nil {
-			_, _ = append(&l.declared_globs, p.name)
+			_, _ = append(dst, p.name)
 		}
 	case ^ast.Object_Pattern:
 		if p != nil {
 			for &prop in p.properties {
-				_collect_pattern_names(l, prop.value)
+				_collect_pattern_names(dst, prop.value)
 			}
 			if p.rest != nil {
-				_collect_pattern_names(l, p.rest.argument)
+				_collect_pattern_names(dst, p.rest.argument)
 			}
 		}
 	case ^ast.Array_Pattern:
 		if p != nil {
 			for elem in p.elements {
 				if bp, ok := elem.(ast.Binding_Pattern); ok {
-					_collect_pattern_names(l, bp)
+					_collect_pattern_names(dst, bp)
 				}
 			}
 			if p.rest != nil {
-				_collect_pattern_names(l, p.rest.argument)
+				_collect_pattern_names(dst, p.rest.argument)
 			}
 		}
 	case ^ast.Assignment_Pattern:
 		if p != nil {
-			_collect_pattern_names(l, p.left)
+			_collect_pattern_names(dst, p.left)
 		}
 	case ^ast.Invalid_Binding:
 	}

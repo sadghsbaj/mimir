@@ -9,6 +9,7 @@ import "mimir:parser"
 import "mimir:semantic"
 import "mimir:source"
 import sp "mimir:span"
+import "mimir:syntax"
 import lint_core "mimir_lint:core"
 
 // =============================================================================
@@ -1838,5 +1839,133 @@ export function boom(): never {
 		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_THROW_NEW_ERROR), 1)
 		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_DOCUMENT_QUERY), 1)
 		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_SLOTS), 1)
+	}
+}
+
+@(test)
+test_unused_vars_scope_range_and_normalization :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a, {mode = .Growing_VM}), nil)
+	defer arena.destroy(&a)
+
+	src := `
+const unusedRoot = 0;
+export function fnOne(): void {
+	const unusedInOne = 1;
+}
+export function fnTwo(): void {
+	const unusedInTwo = 2;
+}
+`
+	desc := source.descriptor_ts(.Module)
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "scopes.ts", src, desc)
+	testing.expect_value(t, sf_err, nil)
+
+	pr := parser.parse(&a, &sf, nil, {skip_module_record = true})
+	testing.expect(t, pr.program != nil)
+
+	sem_res := semantic.analyze(&a, pr.program, nil, {
+		skip_syntax_checks = true,
+		skip_class_table   = true,
+	})
+	sc := &sem_res.semantic.scoping
+	total_scopes := syntax.Scope_Id(semantic.scoping_scope_count(sc))
+	testing.expect(t, total_scopes >= syntax.Scope_Id(3))
+
+	// Find exact Scope_Id for `unusedInOne` and `unusedInTwo`.
+	scope_one := syntax.SCOPE_ID_NONE
+	scope_two := syntax.SCOPE_ID_NONE
+	for i in 0 ..< int(semantic.scoping_symbol_count(sc)) {
+		sid := syntax.Symbol_Id(i)
+		name := semantic.scoping_symbol_name(sc, sid)
+		if name == "unusedInOne" {
+			scope_one = semantic.scoping_symbol_scope(sc, sid)
+		} else if name == "unusedInTwo" {
+			scope_two = semantic.scoping_symbol_scope(sc, sid)
+		}
+	}
+	testing.expect(t, !syntax.scope_id_is_none(scope_one) && scope_one > syntax.SCOPE_ID_ROOT)
+	testing.expect(t, !syntax.scope_id_is_none(scope_two) && scope_two > scope_one)
+
+	cfg := _only_rule_cfg(.No_Unused_Vars)
+
+	// 1. Default (0, 0) -> checks all scopes (3 unused vars: unusedRoot, unusedInOne, unusedInTwo).
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+		lint_program(pr.program, &sem_res.semantic, src, &sf, {rules = &cfg}, &bag, &a, context.allocator)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 3)
+	}
+
+	// 2. Symmetric SCOPE_ID_NONE normalization -> behaves identically to (0, 0).
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+		lint_program(
+			pr.program,
+			&sem_res.semantic,
+			src,
+			&sf,
+			{rules = &cfg, scope_start = syntax.SCOPE_ID_NONE, scope_end = syntax.SCOPE_ID_NONE},
+			&bag,
+			&a,
+			context.allocator,
+		)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 3)
+	}
+
+	// 3. Sub-range [scope_one, scope_two) -> flags ONLY `unusedInOne`.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+		lint_program(
+			pr.program,
+			&sem_res.semantic,
+			src,
+			&sf,
+			{rules = &cfg, scope_start = scope_one, scope_end = scope_two},
+			&bag,
+			&a,
+			context.allocator,
+		)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 1)
+		testing.expect_value(t, bag.items[0].found, "unusedInOne")
+	}
+
+	// 4. Sub-range [scope_two, total_scopes) -> flags ONLY `unusedInTwo`, and with is_embedded=true skips it as top_scope.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+		lint_program(
+			pr.program,
+			&sem_res.semantic,
+			src,
+			&sf,
+			{rules = &cfg, scope_start = scope_two, scope_end = total_scopes},
+			&bag,
+			&a,
+			context.allocator,
+		)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 1)
+		testing.expect_value(t, bag.items[0].found, "unusedInTwo")
+
+		bag_emb: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag_emb, {unlimited = true}, context.allocator), .None)
+		defer diag.bag_destroy(&bag_emb)
+		lint_program(
+			pr.program,
+			&sem_res.semantic,
+			src,
+			&sf,
+			{rules = &cfg, scope_start = scope_two, scope_end = total_scopes, is_embedded = true},
+			&bag_emb,
+			&a,
+			context.allocator,
+		)
+		testing.expect_value(t, _count_code(&bag_emb, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 0)
 	}
 }

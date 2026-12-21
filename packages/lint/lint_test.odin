@@ -1466,4 +1466,222 @@ test_astro_client_script_no_unused_vars :: proc(t: ^testing.T) {
 		testing.expect_value(t, se, 0)
 		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 0)
 	}
+
+	// 6. Full Astro `Script_Kind` matrix:
+	//    - `<script type="module">` (`Module_JS`): isolated -> flags unused top-level var
+	//    - `<script is:inline type="module">` (`Module_JS`): isolated -> flags unused top-level var
+	//    - `<script type="text/javascript">` (`Inline_JS`, no define:vars): classic global -> 0 `no-unused-vars`
+	//    - `<script is:inline define:vars={{ msg }}>` (`Inline_JS` + define:vars): IIFE-wrapped -> flags unused local, not `msg`
+	//    - `<script is:inline type="module" define:vars={{ msg }}>` (`Module_JS` + define:vars): parsed as JS (not TS!), flags unused local
+	//    - `<script type="application/ld+json">` (`Json`) & `<script is:raw>` (`Raw`): skipped -> 0 `no-unused-vars`
+	//    - `<script>export const exported = 1;</script>`: exported binding MUST NOT emit `no-unused-vars`
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "<script type=\"module\">\n  const unusedMod = 1;\n</script>\n"
+		se := lint_file_source(src, "ModJs.astro", .Astro, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 1)
+	}
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "<script is:inline type=\"module\">\n  const unusedInlineMod = 1;\n</script>\n"
+		se := lint_file_source(src, "InlineModJs.astro", .Astro, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 1)
+	}
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "<script type=\"text/javascript\">\n  function classicGlobal() {}\n</script>\n"
+		se := lint_file_source(src, "ClassicJs.astro", .Astro, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 0)
+	}
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "---\nconst msg = \"ok\";\n---\n<script is:inline define:vars={{ msg }}>\n  const unusedDv = 1;\n  console.warn(msg);\n</script>\n"
+		se := lint_file_source(src, "InlineDefineVars.astro", .Astro, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNDEF), 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 1)
+	}
+	{
+		// `<script is:inline type="module" define:vars={{ msg }}>` is parsed as JS (`.Module_JS`) by astro.parse,
+		// so TS-only `explicit-function-return-type` must NOT fire on `jsFn`, while `unusedModDv` IS flagged.
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "---\nconst msg = \"ok\";\n---\n<script is:inline type=\"module\" define:vars={{ msg }}>\n  const unusedModDv = 1;\n  function jsFn(x) { return x; }\n  console.warn(jsFn(msg));\n</script>\n"
+		se := lint_file_source(src, "InlineModDefineVars.astro", .Astro, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNDEF), 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_EXPLICIT_FUNCTION_RETURN_TYPE), 0)
+	}
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "<script type=\"application/ld+json\">{\"@type\":\"WebPage\"}</script>\n<script is:raw>const untouched = 1;</script>\n"
+		se := lint_file_source(src, "JsonAndRaw.astro", .Astro, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 0)
+	}
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "<script>\n  export const exported = 1;\n</script>\n"
+		se := lint_file_source(src, "Exported.astro", .Astro, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 0)
+	}
+}
+
+@(test)
+test_svelte_module_instance_edge_cases_and_resilience :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	opts := default_file_lint_options()
+	opts.parts = {.Rules}
+
+	scratch: arena.Arena
+	testing.expect_value(t, arena.init(&scratch, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}), nil)
+	defer arena.destroy(&scratch)
+
+	// 1. Malformed / syntax-error resilience: syntax errors in `<script module>`, `<script>`, and `generics="T extends"`
+	//    must run panic-free with zero leaks.
+	{
+		cases := [3]string{
+			"<script module lang=\"ts\">\n  export const x = ;\n</script>\n<script lang=\"ts\">\n  void x;\n</script>\n",
+			"<script module lang=\"ts\">\n  export const ok = 1;\n</script>\n<script lang=\"ts\">\n  const broken = (;\n  void ok;\n</script>\n",
+			"<script module lang=\"ts\">\n  export const ok = 1;\n</script>\n<script lang=\"ts\" generics=\"T extends\">\n  void ok;\n</script>\n",
+		}
+		for src in cases {
+			bag: diag.Diag_Bag
+			testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+			_ = lint_file_source(src, "Malformed.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
+			diag.bag_destroy(&bag)
+		}
+	}
+
+	// 2. Svelte `extra_scripts`: duplicate `<script>` alongside `<script module>` + `<script>`
+	//    must be panic-free and not duplicate diagnostics across module/instance blocks.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src :=
+			"<script module lang=\"ts\">\n" +
+			"  export const SHARED = 1;\n" +
+			"  let modNeverChanged = 2;\n" +
+			"  void modNeverChanged;\n" +
+			"</script>\n" +
+			"<script lang=\"ts\">\n" +
+			"  void SHARED;\n" +
+			"</script>\n" +
+			"<script lang=\"ts\">\n" +
+			"  debugger;\n" +
+			"</script>\n"
+		_ = lint_file_source(src, "ExtraScript.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_PREFER_CONST), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_DEBUGGER), 1)
+	}
+
+	// 3. Negative `declare module` / `declare namespace` non-leakage:
+	//    bindings inside `declare module "pkg"` and `declare namespace Ns` in `<script module>`
+	//    MUST NOT leak into `<script>` as globals (while `Ns` itself resolves).
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src :=
+			"<script module lang=\"ts\">\n" +
+			"  declare module \"pkg\" {\n" +
+			"    var leaked: number;\n" +
+			"  }\n" +
+			"  declare namespace Ns {\n" +
+			"    var inner: number;\n" +
+			"  }\n" +
+			"</script>\n" +
+			"<script lang=\"ts\">\n" +
+			"  void Ns;\n" +
+			"  void leaked;\n" +
+			"  void inner;\n" +
+			"</script>\n"
+		se := lint_file_source(src, "AmbientNonLeak.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNDEF), 2)
+		found_leaked := false
+		found_inner := false
+		for &d in bag.items {
+			if d.code == lint_core.DIAG_X_LINT_NO_UNDEF {
+				if d.found == "leaked" {
+					found_leaked = true
+				} else if d.found == "inner" {
+					found_inner = true
+				}
+			}
+		}
+		testing.expect(t, found_leaked, "declare module inner binding must trigger no-undef")
+		testing.expect(t, found_inner, "declare namespace inner binding must trigger no-undef")
+	}
+
+	// 4. Cross-script destructured `prefer-const` and inline `import { type Foo, bar }`:
+	//    - Destructured `let { a, b } = obj` in `<script module>` where `a` is mutated in `<script>` -> 0 `prefer-const`.
+	//    - `import { type Foo, bar } from "./mod"` in `<script module>`:
+	//      `const x: Foo = bar` -> 0 `no-undef`; `void Foo; void bar;` -> 1 `no-undef` (for `Foo`).
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src :=
+			"<script module lang=\"ts\">\n" +
+			"  let { a, b } = { a: 1, b: 2 };\n" +
+			"</script>\n" +
+			"<script lang=\"ts\">\n" +
+			"  a = 3;\n" +
+			"  void a; void b;\n" +
+			"</script>\n"
+		se := lint_file_source(src, "DestructuredPreferConst.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_PREFER_CONST), 0)
+	}
+	{
+		bag_ok: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag_ok, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag_ok)
+		src_ok :=
+			"<script module lang=\"ts\">\n" +
+			"  import { type Foo, bar } from \"./mod\";\n" +
+			"</script>\n" +
+			"<script lang=\"ts\">\n" +
+			"  const x: Foo = bar;\n" +
+			"  void x;\n" +
+			"</script>\n"
+		se_ok := lint_file_source(src_ok, "InlineTypeImportOk.svelte", .Svelte, opts, nil, &bag_ok, &scratch, alloc)
+		testing.expect_value(t, se_ok, 0)
+		testing.expect_value(t, _count_code(&bag_ok, lint_core.DIAG_X_LINT_NO_UNDEF), 0)
+
+		bag_bad: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag_bad, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag_bad)
+		src_bad :=
+			"<script module lang=\"ts\">\n" +
+			"  import { type Foo, bar } from \"./mod\";\n" +
+			"</script>\n" +
+			"<script lang=\"ts\">\n" +
+			"  void Foo;\n" +
+			"  void bar;\n" +
+			"</script>\n"
+		se_bad := lint_file_source(src_bad, "InlineTypeImportBad.svelte", .Svelte, opts, nil, &bag_bad, &scratch, alloc)
+		testing.expect_value(t, se_bad, 0)
+		testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_NO_UNDEF), 1)
+	}
 }
