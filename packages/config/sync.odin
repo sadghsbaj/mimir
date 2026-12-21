@@ -385,6 +385,34 @@ merge_config_with_template :: proc(
 					}
 				}
 
+				// If this section is an inline table and template defines any fixed-schema nested subtables
+				// (e.g. [test.e2e]) absent in project, add `<sub_name> = { ... }` inside the inline table.
+				if !opts.required_only && has_tpl {
+					for &field in spec.fields {
+						if field.kind != .Table || len(field.sub_fields) == 0 {
+							continue
+						}
+						tpl_sub, has_tpl_sub := toml.table_get_table(tpl_tbl, field.name)
+						if !has_tpl_sub || len(tpl_sub.entries) == 0 {
+							continue
+						}
+						if toml.table_has_key(proj_tbl, field.name) {
+							continue
+						}
+						if added_here > 0 || has_existing {
+							strings.write_string(&sb, ", ")
+						} else {
+							strings.write_byte(&sb, ' ')
+						}
+						if !_append_inline_fixed_subtable_assignment(&sb, &field, tpl_sub, &additions, &res.added_sections) {
+							strings.builder_destroy(&sb)
+							res.status = .OOM
+							return res
+						}
+						added_here += 1
+					}
+				}
+
 				if added_here > 0 {
 					if !has_existing {
 						strings.write_byte(&sb, ' ')
@@ -485,6 +513,47 @@ merge_config_with_template :: proc(
 					allocator,
 				)
 				if !ok_rules {
+					res.status = .OOM
+					return res
+				}
+			}
+		}
+
+		// Sync missing fixed-schema nested subtables (e.g. [test.mutate], [test.fuzz], [test.e2e])
+		// whenever template defines them (handles .Standard, .Implicit_Super, .Implicit_Dotted, and .Inline).
+		if !opts.required_only && has_tpl {
+			for &field in spec.fields {
+				if field.kind != .Table || len(field.sub_fields) == 0 {
+					continue
+				}
+				tpl_sub, has_tpl_sub := toml.table_get_table(tpl_tbl, field.name)
+				if !has_tpl_sub || len(tpl_sub.entries) == 0 {
+					continue
+				}
+				// Missing subtables on an inline parent were already inserted above inside `{ ... }`.
+				if proj_tbl.kind == .Inline && !toml.table_has_key(proj_tbl, field.name) {
+					continue
+				}
+				ok_sub := _merge_missing_fixed_subtable(
+					project_content,
+					template_content,
+					proj_root,
+					tpl_root,
+					proj_tbl,
+					&field,
+					tpl_sub,
+					nl,
+					bom_end,
+					&inserts,
+					&missing_sections,
+					&additions,
+					&res.added_keys,
+					&res.added_sections,
+					&order_seq,
+					&eof_key_insert_ends_nl,
+					allocator,
+				)
+				if !ok_sub {
 					res.status = .OOM
 					return res
 				}
@@ -923,6 +992,291 @@ _append_inline_rules_assignment :: proc(
 }
 
 @(private = "file", require_results)
+_append_inline_fixed_subtable_assignment :: proc(
+	sb: ^strings.Builder,
+	field: ^Field_Spec,
+	tpl_sub: ^toml.Table,
+	additions: ^[dynamic]Config_Merge_Addition,
+	added_sections: ^int,
+) -> bool {
+	_write_toml_key(sb, field.name)
+	strings.write_string(sb, " = { ")
+	wrote := 0
+	for &sf in field.sub_fields {
+		if sf.kind == .Table {
+			continue
+		}
+		entry, found := toml.table_get(tpl_sub, sf.name)
+		if !found {
+			continue
+		}
+		if wrote > 0 {
+			strings.write_string(sb, ", ")
+		}
+		_write_toml_key(sb, sf.name)
+		strings.write_string(sb, " = ")
+		_write_toml_value(sb, &entry.value)
+		wrote += 1
+	}
+	strings.write_string(sb, " }")
+
+	if _, a_err := append(additions, Config_Merge_Addition{
+		section    = field.sub_section,
+		key        = "",
+		is_section = true,
+	}); a_err != .None {
+		return false
+	}
+	added_sections^ += 1
+	return true
+}
+
+@(private = "file", require_results)
+_build_missing_fixed_subtable_block :: proc(
+	tpl_src: string,
+	tpl_root: ^toml.Table,
+	tpl_sub: ^toml.Table,
+	field: ^Field_Spec,
+	nl: string,
+	allocator: mem.Allocator,
+) -> (
+	string,
+	bool,
+) {
+	sb: strings.Builder
+	if _, err := strings.builder_init_len_cap(&sb, 0, 128, allocator); err != .None {
+		return "", false
+	}
+
+	if tpl_sub != nil && tpl_sub.kind == .Standard {
+		if raw_blk, ok := _extract_template_section_block(tpl_src, tpl_root, tpl_sub); ok {
+			_write_normalized_newlines(&sb, raw_blk, nl)
+			return strings.to_string(sb), true
+		}
+	}
+
+	strings.write_byte(&sb, '[')
+	strings.write_string(&sb, field.sub_section)
+	strings.write_byte(&sb, ']')
+	for &sf in field.sub_fields {
+		if sf.kind == .Table {
+			continue
+		}
+		if tpl_sub != nil {
+			if entry, found := toml.table_get(tpl_sub, sf.name); found {
+				strings.write_string(&sb, nl)
+				_write_toml_key(&sb, sf.name)
+				strings.write_string(&sb, " = ")
+				_write_toml_value(&sb, &entry.value)
+			}
+		}
+	}
+	return strings.to_string(sb), true
+}
+
+@(private = "file", require_results)
+_merge_missing_fixed_subtable :: proc(
+	project_content: string,
+	template_content: string,
+	proj_root: ^toml.Table,
+	tpl_root: ^toml.Table,
+	proj_parent: ^toml.Table,
+	field: ^Field_Spec,
+	tpl_sub: ^toml.Table,
+	nl: string,
+	bom_end: int,
+	inserts: ^[dynamic]_Text_Insert,
+	missing_sections: ^[dynamic]string,
+	additions: ^[dynamic]Config_Merge_Addition,
+	added_keys: ^int,
+	added_sections: ^int,
+	order_seq: ^int,
+	eof_key_insert_ends_nl: ^bool,
+	allocator: mem.Allocator,
+) -> bool {
+	proj_sub, has_proj_sub := toml.table_get_table(proj_parent, field.name)
+	_, has_proj_sub_any := toml.table_get(proj_parent, field.name)
+	if has_proj_sub_any && !has_proj_sub {
+		// Non-table subtable value in project (type error); let strict validator report it.
+		return true
+	}
+
+	if !has_proj_sub {
+		blk, blk_ok := _build_missing_fixed_subtable_block(template_content, tpl_root, tpl_sub, field, nl, allocator)
+		if !blk_ok {
+			return false
+		}
+		if _, a_err := append(missing_sections, blk); a_err != .None {
+			delete(blk, allocator)
+			return false
+		}
+		if _, a_err := append(additions, Config_Merge_Addition{
+			section    = field.sub_section,
+			key        = "",
+			is_section = true,
+		}); a_err != .None {
+			return false
+		}
+		added_sections^ += 1
+		return true
+	}
+
+	// Collect schema subfields present in template but absent in project subtable.
+	missing_fields, mf_err := make([dynamic]int, 0, len(field.sub_fields), allocator)
+	if mf_err != .None {
+		return false
+	}
+	defer delete(missing_fields)
+
+	for &sf, i in field.sub_fields {
+		if sf.kind == .Table {
+			continue
+		}
+		if toml.table_has_key(proj_sub, sf.name) {
+			continue
+		}
+		if !toml.table_has_key(tpl_sub, sf.name) {
+			continue
+		}
+		if _, a_err := append(&missing_fields, i); a_err != .None {
+			return false
+		}
+	}
+	if len(missing_fields) == 0 {
+		return true
+	}
+
+	for fi in missing_fields {
+		sf := &field.sub_fields[fi]
+		if _, a_err := append(additions, Config_Merge_Addition{
+			section = field.sub_section,
+			key     = sf.name,
+		}); a_err != .None {
+			return false
+		}
+		added_keys^ += 1
+	}
+
+	switch proj_sub.kind {
+	case .Inline:
+		close_pos, has_close := _find_inline_table_insert_offset(project_content, proj_sub)
+		if !has_close {
+			return true
+		}
+		sb: strings.Builder
+		strings.builder_init(&sb, allocator)
+		has_existing := len(proj_sub.entries) > 0
+		for fi, i in missing_fields {
+			sf := &field.sub_fields[fi]
+			if i > 0 || has_existing {
+				strings.write_string(&sb, ", ")
+			} else {
+				strings.write_byte(&sb, ' ')
+			}
+			_append_inline_key_assignment(&sb, tpl_sub, field.sub_section, sf.name)
+		}
+		if !has_existing {
+			strings.write_byte(&sb, ' ')
+		}
+		if _, a_err := append(inserts, _Text_Insert{
+			offset = close_pos,
+			order  = order_seq^,
+			text   = strings.to_string(sb),
+		}); a_err != .None {
+			strings.builder_destroy(&sb)
+			return false
+		}
+		order_seq^ += 1
+		return true
+
+	case .Implicit_Dotted:
+		insert_pos := _find_dotted_table_insert_offset(project_content, proj_root, proj_sub)
+		needs_leading_nl := insert_pos == len(project_content) && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+
+		sb: strings.Builder
+		strings.builder_init(&sb, allocator)
+		if needs_leading_nl {
+			strings.write_string(&sb, nl)
+		}
+		for fi in missing_fields {
+			sf := &field.sub_fields[fi]
+			if proj_parent.kind == .Implicit_Dotted {
+				strings.write_string(&sb, field.sub_section)
+				strings.write_byte(&sb, '.')
+			} else {
+				strings.write_string(&sb, field.name)
+				strings.write_byte(&sb, '.')
+			}
+			_append_key_assignment_line(&sb, template_content, tpl_sub, field.sub_section, sf.name, nl)
+			strings.write_string(&sb, nl)
+		}
+		if insert_pos == len(project_content) {
+			eof_key_insert_ends_nl^ = true
+		}
+		if _, a_err := append(inserts, _Text_Insert{
+			offset = insert_pos,
+			order  = order_seq^,
+			text   = strings.to_string(sb),
+		}); a_err != .None {
+			strings.builder_destroy(&sb)
+			return false
+		}
+		order_seq^ += 1
+		return true
+
+	case .Implicit_Super:
+		sb: strings.Builder
+		strings.builder_init(&sb, allocator)
+		strings.write_byte(&sb, '[')
+		strings.write_string(&sb, field.sub_section)
+		strings.write_byte(&sb, ']')
+		for fi in missing_fields {
+			sf := &field.sub_fields[fi]
+			strings.write_string(&sb, nl)
+			_append_key_assignment_line(&sb, template_content, tpl_sub, field.sub_section, sf.name, nl)
+		}
+		if _, a_err := append(missing_sections, strings.to_string(sb)); a_err != .None {
+			strings.builder_destroy(&sb)
+			return false
+		}
+		return true
+
+	case .Standard, .Root, .Array_Element:
+		if sp.is_none(proj_sub.header_span) {
+			return true
+		}
+		insert_pos := _find_existing_section_insert_offset(project_content, proj_root, proj_sub)
+		needs_leading_nl := insert_pos == len(project_content) && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+
+		sb: strings.Builder
+		strings.builder_init(&sb, allocator)
+		if needs_leading_nl {
+			strings.write_string(&sb, nl)
+		}
+		for fi in missing_fields {
+			sf := &field.sub_fields[fi]
+			_append_key_assignment_line(&sb, template_content, tpl_sub, field.sub_section, sf.name, nl)
+			strings.write_string(&sb, nl)
+		}
+		if insert_pos == len(project_content) {
+			eof_key_insert_ends_nl^ = true
+		}
+		if _, a_err := append(inserts, _Text_Insert{
+			offset = insert_pos,
+			order  = order_seq^,
+			text   = strings.to_string(sb),
+		}); a_err != .None {
+			strings.builder_destroy(&sb)
+			return false
+		}
+		order_seq^ += 1
+		return true
+	}
+
+	return true
+}
+
+@(private = "file", require_results)
 _merge_missing_lint_rules :: proc(
 	project_content: string,
 	template_content: string,
@@ -1173,7 +1527,7 @@ _build_missing_section_block :: proc(
 					continue
 				}
 			}
-			if !f.required && spec.name != "map" {
+			if !f.required && spec.name != "map" && spec.name != "test" {
 				continue
 			}
 			if def, ok := _schema_default_toml(spec.name, f.name); ok {
@@ -1208,6 +1562,29 @@ _build_missing_section_block :: proc(
 				strings.write_string(&sb, nl)
 				_append_rule_entry_line(&sb, tpl_src, tpl_rules, re, nl)
 			}
+		}
+	}
+
+	// If inserting a top-level section whose template also defines fixed-schema subtables
+	// (e.g. [test.mutate], [test.fuzz], [test.e2e]), include them right below the section.
+	if include_optional_subtables && tpl_tbl != nil {
+		for &f in spec.fields {
+			if f.kind != .Table || len(f.sub_fields) == 0 {
+				continue
+			}
+			tpl_sub, has_sub := toml.table_get_table(tpl_tbl, f.name)
+			if !has_sub || len(tpl_sub.entries) == 0 {
+				continue
+			}
+			sub_blk, sub_ok := _build_missing_fixed_subtable_block(tpl_src, tpl_root, tpl_sub, &f, nl, allocator)
+			if !sub_ok {
+				strings.builder_destroy(&sb)
+				return "", false
+			}
+			strings.write_string(&sb, nl)
+			strings.write_string(&sb, nl)
+			strings.write_string(&sb, sub_blk)
+			delete(sub_blk, allocator)
 		}
 	}
 

@@ -206,7 +206,7 @@ REGISTERED_COMMANDS := [13]Command_Meta{
 		name    = "schema",
 		summary = "Print strict mimir.toml schema [section]",
 		usage   = "mimir schema [section]",
-		details = "sections: workspace, check, fmt, lint, map, overrides, boundaries (omit for all)\n" +
+		details = "sections: workspace, check, fmt, lint, map, test, test.mutate, test.fuzz, test.e2e, overrides, boundaries (omit for all)\n" +
 			"flags:\n" +
 			"  -h, --help  Show help\n",
 	},
@@ -289,8 +289,19 @@ run :: proc(
 	return _dispatch_command(meta.id, rest, io_ctx, allocator)
 }
 
+// Return true for long-running commands whose stdout/stderr should stream live instead of
+// buffering in memory until process exit.
+@(private = "package", require_results)
+_is_streaming_command :: proc "contextless" (args: []string) -> bool {
+	if len(args) == 0 {
+		return false
+	}
+	return args[0] == "test" || args[0] == "browser"
+}
+
 // Run the Mimir CLI against OS process stdout/stderr and current working directory.
-// Buffers output in memory and flushes once to os.stdout / os.stderr for minimal syscalls.
+// Streams live directly to os.stdout / os.stderr for long-running commands ("test", "browser"),
+// and buffers once in memory for fast batch commands to minimize syscalls.
 @(require_results)
 run_process :: proc(
 	args: []string,
@@ -303,6 +314,15 @@ run_process :: proc(
 	}
 	defer if cwd_owned {
 		delete(cwd, allocator)
+	}
+
+	if _is_streaming_command(args) {
+		io_ctx := Run_IO{
+			stdout = os.to_stream(os.stdout),
+			stderr = os.to_stream(os.stderr),
+			cwd    = cwd,
+		}
+		return run(args, io_ctx, allocator)
 	}
 
 	out_sb: strings.Builder

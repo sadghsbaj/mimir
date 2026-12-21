@@ -10,7 +10,7 @@
 
 ## 2. Strict Schema Reference
 
-Run `mimir schema [workspace|check|fmt|lint|map|overrides|boundaries]` anytime to inspect the active binary's exact schema.
+Run `mimir schema [workspace|check|fmt|lint|map|test|test.mutate|test.fuzz|test.e2e|overrides|boundaries]` anytime to inspect the active binary's exact schema.
 
 ### `[workspace]` (required)
 
@@ -77,6 +77,72 @@ Configuration for `mimir map`. Included explicitly with its canonical defaults i
 | `max_file_size` | `int[1024..67108864]` | no | `4194304` (4 MiB) | Maximum file size in bytes to index (larger files are skipped and counted in `caveats.skipped_large`). |
 | `test_patterns` | `glob[]` | no | `["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]` | Globs marking files with `is_test = 1` for `impact` and overview reporting. |
 | `entry_points` | `glob[]` | no | `[]` | Extra entry-point globs marked with `is_entry = 1` (combined with auto-detected entry files). |
+
+### `[test]` (optional in schema; base defaults in `templates/mimir.toml`; not overridable)
+
+Unified configuration for test execution, coverage, AST mutation testing (`[test.mutate]`), property/fuzz testing (`[test.fuzz]`), and native Chrome-CDP E2E testing (`[test.e2e]`). Every section and field is optional and falls back to canonical zero-allocation defaults (`[test.mutate]`, `[test.fuzz]`, and `[test.e2e]` are opt-in subtables omitted from `templates/mimir.toml`). Setting only a single nested key (e.g. `[test.e2e]\nurl = "http://127.0.0.1:4321"`) is valid with zero boilerplate.
+
+| Key | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `runner` | `"auto"\|"vitest"\|"node"\|"custom"` | no | `"auto"` | Test runner engine (`"custom"` requires non-empty `runner_cmd`, else `X9107`). |
+| `runner_cmd` | `string[]` | conditional | `[]` | Non-empty argv command elements for custom runner (required non-empty when `runner = "custom"`). |
+| `test_patterns` | `glob[]` | no | `["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]` | Test file globs. |
+| `timeout_ms` | `int[1000..3600000]` | no | `30000` | Default test execution timeout in milliseconds. |
+| `coverage_provider` | `"auto"\|"v8"\|"istanbul"\|"mimir-v8"` | no | `"auto"` | Coverage collection engine. |
+| `setup_files` | `string[]` | no | `[]` | Project-relative setup file paths (no absolute paths, no `..`, no NUL -> `X9114`). |
+
+#### `[test.mutate]` (optional subtable)
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `include` | `glob[]` | `["src/**"]` | Source globs to mutate. |
+| `exclude` | `glob[]` | `["**/*.test.*", "**/*.spec.*", "**/__tests__/**", "**/*.d.ts", "**/*.config.*"]` | Globs excluded from mutation. |
+| `mutators` | `string[]` (non-empty) | `["all"]` | Mutator groups: `all`, `arithmetic`, `comparison`, `logical`, `boolean`, `unary`, `update`, `conditional`, `nullish`, `block`, `return`, `array`, `string`, `method` (invalid -> `X9109` with typo hint). |
+| `budget` | `int[0..100000]` | `0` | Maximum mutants to test (`0` = unlimited). |
+| `timeout_ms` | `int[500..600000]` | `5000` | Base per-mutant timeout in milliseconds. |
+| `timeout_factor` | `int[1..20]` | `3` | Timeout multiplier applied to dry-run duration. |
+| `workers` | `int[0..64]` | `0` | Parallel mutation worker count (`0` = auto). |
+| `type_check` | `bool` | `true` | Skip type-invalid mutants using Mimir's typechecker. |
+| `cache` | `bool` | `true` | Reuse incremental mutation test cache. |
+| `dry_run_timeout_ms` | `int[5000..600000]` | `60000` | Baseline dry-run timeout in milliseconds. |
+
+#### `[test.fuzz]` (optional subtable)
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `patterns` | `glob[]` | `["**/*.fuzz.*", "**/*.prop.*"]` | Fuzz and property test file globs. |
+| `default_time_ms` | `int[100..3600000]` | `5000` | Default fuzzing time budget per target in milliseconds. |
+| `default_runs` | `int[0..10000000]` | `5000` | Default max iterations per target (`0` = time-bound only). |
+| `timeout_ms` | `int[50..60000]` | `250` | Per-input hang timeout in milliseconds. |
+| `allow_throws` | `string` (non-empty) | `"custom"` | `"custom"\|"none"\|"error"\|"all"` or comma-separated JS Error class identifiers. |
+| `loader` | `"auto"\|"native"\|"tsx"\|"esbuild"` | `"auto"` | Module loader for TypeScript/JS fuzz targets. |
+| `stub_assets` | `bool` | `false` | Stub CSS and static asset imports during fuzzing. |
+
+#### `[test.e2e]` (optional subtable — native Chrome-CDP)
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `dir` | `string` | `"tests/e2e"` | Project-relative E2E spec directory (no absolute path, no `..`, no NUL -> `X9114`). |
+| `pattern` | `glob[]` | `["**/*.e2e.toml", "**/*.e2e.json"]` | E2E spec file globs. |
+| `url` | `string` | `"http://127.0.0.1:5173"` | Base `http://` or `https://` application URL. |
+| `start_command` | `string[]` | `[]` | Argv command array to spawn the app server (non-empty elements). |
+| `ready_path` | `string` | `"/"` | Server readiness check path (must start with `/`). |
+| `ready_timeout_ms` | `int[500..300000]` | `30000` | Server readiness timeout in milliseconds. |
+| `reuse_existing_server` | `bool` | `true` | Reuse an already listening server at `url`. |
+| `browser` | `string` | `""` | Chrome/Chromium binary path (`""` = auto-detect). |
+| `headless` | `bool` | `true` | Launch browser in headless mode. |
+| `no_sandbox` | `"auto"\|"always"\|"never"` | `"auto"` | Chromium `--no-sandbox` policy. |
+| `viewport` | `string` | `"1280x720"` | Preset `"desktop"\|"laptop"\|"tablet"\|"mobile"` or `"<W>x<H>"` (`1..=16384`). |
+| `testid_attr` | `string` | `"data-testid"` | Non-empty HTML test-ID attribute name. |
+| `action_timeout_ms` | `int[100..120000]` | `5000` | Default CDP action timeout in milliseconds. |
+| `expect_timeout_ms` | `int[100..120000]` | `5000` | Assertion retry timeout in milliseconds. |
+| `navigation_timeout_ms` | `int[500..300000]` | `30000` | Page navigation timeout in milliseconds. |
+| `launch_timeout_ms` | `int[1000..120000]` | `15000` | Browser launch / CDP handshake timeout in milliseconds. |
+| `fail_on_console_error` | `bool` | `true` | Fail E2E run on `console.error` / uncaught page errors. |
+| `fail_on_network_error` | `bool` | `false` | Fail E2E run on failed network responses. |
+| `screenshot_on_failure` | `bool` | `true` | Capture failure screenshot artifact. |
+| `max_runs` | `int[1..500]` | `20` | Maximum retained E2E artifact run directories. |
+| `idle_timeout_s` | `int[30..86400]` | `900` | Persistent browser daemon idle shutdown timeout in seconds. |
 
 ### `[[overrides]]` (optional array of tables)
 
@@ -260,17 +326,17 @@ TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9
 | `X9101` | `config.not_found` | `mimir.toml` not found (discovery or explicit `--config`). |
 | `X9102` | `config.io_error` | Failed to stat, read, or write config/template/directory. |
 | `X9103` | `config.too_large` | File exceeds 1 MiB (`1048576` bytes) limit. |
-| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `fmt`, `lint`, `map`, `overrides`, `boundaries`). |
-| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[map]`, `[[overrides]]`, `[overrides.check]`, `[overrides.fmt]`, `[overrides.lint]`, or `[[boundaries]]`. |
+| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `fmt`, `lint`, `map`, `test`, `overrides`, `boundaries`). |
+| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[map]`, `[test]`, `[test.mutate]`, `[test.fuzz]`, `[test.e2e]`, `[[overrides]]`, `[overrides.check]`, `[overrides.fmt]`, `[overrides.lint]`, or `[[boundaries]]`. |
 | `X9106` | `config.missing_section` | Required `[workspace]` section missing. |
-| `X9107` | `config.missing_key` | Required key missing in a section, override entry, or boundary entry (`from`, or neither `deny` nor `allow`). |
+| `X9107` | `config.missing_key` | Required key missing in a section, override entry, boundary entry (`from`, or neither `deny` nor `allow`), or `[test]` (`runner = "custom"` requires non-empty `runner_cmd`). |
 | `X9108` | `config.type_mismatch` | Value has wrong TOML type (e.g. string instead of bool/int/table/array) or invalid enum value. |
-| `X9109` | `config.value_out_of_range` | Numeric value out of range (e.g. `workspace.threads` outside `0..=256`, `fmt.line_width` outside `40..=200`, `fmt.indent_width` outside `1..=8`, empty string in `ignore_words`/`rules`/`boundaries.name`). |
-| `X9110` | `config.invalid_glob` | Malformed glob pattern in `include`, `ignore`, `lint.entry_points`, `overrides.files`, or `boundaries.{from,deny,allow}`. |
-| `X9111` | `config.invalid_override` / `config.invalid_boundary` | Non-table override/boundary entry, empty `overrides.files` or `boundaries.{from,deny,allow}`, or non-overridable key (`tsconfig`, `lib_dir`, `unused`, `plugins`, `entry_points`, `ignore_words`, `map`, `boundaries`). |
+| `X9109` | `config.value_out_of_range` | Numeric value out of range, invalid enum/mutator/viewport/URL/ready_path/testid_attr/allow_throws, or empty string where non-empty is required. |
+| `X9110` | `config.invalid_glob` | Malformed glob pattern in `include`, `ignore`, `lint.entry_points`, `map.*`, `test.*`, `overrides.files`, or `boundaries.{from,deny,allow}`. |
+| `X9111` | `config.invalid_override` / `config.invalid_boundary` | Non-table override/boundary entry, empty `overrides.files` or `boundaries.{from,deny,allow}`, or non-overridable key (`tsconfig`, `lib_dir`, `unused`, `plugins`, `entry_points`, `ignore_words`, `map`, `test`, `boundaries`). |
 | `X9112` | `config.template_not_found` / `config.template_error` | Missing or invalid template path during `mimir init`. |
 | `X9113` | `config.already_exists` | `./mimir.toml` already exists without `--force`. |
-| `X9114` | `config.invalid_path` | Invalid project-relative path in `[lint].plugins` (must end in `.odin`), `[map].cache_dir` (must be relative inside `project_root`), or `[fmt]` / `[overrides.fmt]` `import_order`/`css_order` (must be `""` or relative `.toml` without `..`). |
+| `X9114` | `config.invalid_path` | Invalid project-relative path in `[lint].plugins` (must end in `.odin`), `[map].cache_dir`, `[test].setup_files`, `[test.e2e].dir`, `[test.e2e].browser` (NUL), or `[fmt]` / `[overrides.fmt]` `import_order`/`css_order`. |
 | `X9201` | `fmt.css_order_outdated` | Non-fatal `stderr` notice emitted by `mimir fmt` and `mimir validate` when configured `css_order` omits standard CSS properties (run `mimir fmt order diff` or `mimir fmt order sync`). |
 
 **Typo suggestions (`X9104` / `X9105`):** Unknown section or key names within case-insensitive Levenshtein distance `<= 2` of a valid key emit `hint="Did you mean \"<key>\"?"` plus a suggestion `Fix_Edit` (`fix?=start..end:"<key>"` in compact mode; `"fix":{"k":"sug","e":[[start,end,"<key>"]]}` in `--json`).

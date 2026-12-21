@@ -20,6 +20,8 @@ Field_Spec :: struct {
 	name:              string,
 	desc:              string,
 	allowed:           []string,
+	sub_fields:        []Field_Spec, // non-empty for fixed-schema nested tables (e.g. [test.mutate])
+	sub_section:       string,       // canonical dotted section path (e.g. "test.mutate")
 	min_val:           i64,
 	max_val:           i64,
 	kind:              Field_Type,
@@ -319,9 +321,412 @@ MAP_FIELDS := [5]Field_Spec{
 	},
 }
 
+@(private = "package")
+@(rodata)
+TEST_RUNNER_VALUES := [4]string{"auto", "vitest", "node", "custom"}
+
+@(private = "package")
+@(rodata)
+TEST_COVERAGE_PROVIDER_VALUES := [4]string{"auto", "v8", "istanbul", "mimir-v8"}
+
+@(private = "package")
+@(rodata)
+TEST_MUTATOR_GROUP_VALUES := [14]string{
+	"all",
+	"arithmetic",
+	"comparison",
+	"logical",
+	"boolean",
+	"unary",
+	"update",
+	"conditional",
+	"nullish",
+	"block",
+	"return",
+	"array",
+	"string",
+	"method",
+}
+
+@(private = "package")
+@(rodata)
+TEST_FUZZ_LOADER_VALUES := [4]string{"auto", "native", "tsx", "esbuild"}
+
+@(private = "package")
+@(rodata)
+TEST_E2E_NO_SANDBOX_VALUES := [3]string{"auto", "always", "never"}
+
+@(private = "package")
+@(rodata)
+TEST_E2E_VIEWPORT_PRESETS := [4]string{"desktop", "laptop", "tablet", "mobile"}
+
+@(private = "file")
+TEST_MUTATE_FIELDS := [10]Field_Spec{
+	{
+		name     = "include",
+		kind     = .Glob_Array,
+		required = false,
+		desc     = `source globs to mutate (default ["src/**"])`,
+	},
+	{
+		name     = "exclude",
+		kind     = .Glob_Array,
+		required = false,
+		desc     = "excluded globs (default tests/d.ts/config)",
+	},
+	{
+		name      = "mutators",
+		kind      = .String_Array,
+		required  = false,
+		non_empty = true,
+		allowed   = TEST_MUTATOR_GROUP_VALUES[:],
+		desc      = `mutator groups: all|arithmetic|comparison|logical|boolean|unary|update|conditional|nullish|block|return|array|string|method (default ["all"])`,
+	},
+	{
+		name      = "budget",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_MUTATE_BUDGET,
+		max_val   = MAX_TEST_MUTATE_BUDGET,
+		desc      = "max mutants to test (0 = unlimited)",
+	},
+	{
+		name      = "timeout_ms",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_MUTATE_TIMEOUT_MS,
+		max_val   = MAX_TEST_MUTATE_TIMEOUT_MS,
+		desc      = "per-mutant base timeout ms (default 5000)",
+	},
+	{
+		name      = "timeout_factor",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_MUTATE_TIMEOUT_FACTOR,
+		max_val   = MAX_TEST_MUTATE_TIMEOUT_FACTOR,
+		desc      = "timeout multiplier over dry run (default 3)",
+	},
+	{
+		name      = "workers",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_MUTATE_WORKERS,
+		max_val   = MAX_TEST_MUTATE_WORKERS,
+		desc      = "mutation worker count (0 = auto)",
+	},
+	{
+		name     = "type_check",
+		kind     = .Bool,
+		required = false,
+		desc     = "filter type-invalid mutants (default true)",
+	},
+	{
+		name     = "cache",
+		kind     = .Bool,
+		required = false,
+		desc     = "enable incremental mutation cache (default true)",
+	},
+	{
+		name      = "dry_run_timeout_ms",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_MUTATE_DRY_RUN_TIMEOUT_MS,
+		max_val   = MAX_TEST_MUTATE_DRY_RUN_TIMEOUT_MS,
+		desc      = "baseline dry-run timeout ms (default 60000)",
+	},
+}
+
+@(private = "file")
+TEST_FUZZ_FIELDS := [7]Field_Spec{
+	{
+		name     = "patterns",
+		kind     = .Glob_Array,
+		required = false,
+		desc     = `fuzz/prop file globs (default ["**/*.fuzz.*", "**/*.prop.*"])`,
+	},
+	{
+		name      = "default_time_ms",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_FUZZ_TIME_MS,
+		max_val   = MAX_TEST_FUZZ_TIME_MS,
+		desc      = "default fuzz duration ms (default 5000)",
+	},
+	{
+		name      = "default_runs",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_FUZZ_RUNS,
+		max_val   = MAX_TEST_FUZZ_RUNS,
+		desc      = "default max runs per target (default 5000)",
+	},
+	{
+		name      = "timeout_ms",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_FUZZ_TIMEOUT_MS,
+		max_val   = MAX_TEST_FUZZ_TIMEOUT_MS,
+		desc      = "per-input hang limit ms (default 250)",
+	},
+	{
+		name      = "allow_throws",
+		kind      = .String,
+		required  = false,
+		non_empty = true,
+		desc      = `"custom"|"none"|"error"|"all" or CSV error classes (default "custom")`,
+	},
+	{
+		name     = "loader",
+		kind     = .Enum,
+		required = false,
+		allowed  = TEST_FUZZ_LOADER_VALUES[:],
+		desc     = `TS/JS module loader (default "auto")`,
+	},
+	{
+		name     = "stub_assets",
+		kind     = .Bool,
+		required = false,
+		desc     = "stub CSS/asset imports during fuzzing (default false)",
+	},
+}
+
+@(private = "file")
+TEST_E2E_FIELDS := [21]Field_Spec{
+	{
+		name      = "dir",
+		kind      = .String,
+		required  = false,
+		non_empty = true,
+		desc      = `relative E2E spec dir (default "tests/e2e")`,
+	},
+	{
+		name     = "pattern",
+		kind     = .Glob_Array,
+		required = false,
+		desc     = `E2E spec globs (default ["**/*.e2e.toml", "**/*.e2e.json"])`,
+	},
+	{
+		name      = "url",
+		kind      = .String,
+		required  = false,
+		non_empty = true,
+		desc      = `base app URL (default "http://127.0.0.1:5173")`,
+	},
+	{
+		name     = "start_command",
+		kind     = .String_Array,
+		required = false,
+		desc     = "argv command to start app server (default [])",
+	},
+	{
+		name      = "ready_path",
+		kind      = .String,
+		required  = false,
+		non_empty = true,
+		desc      = `server readiness HTTP path (default "/")`,
+	},
+	{
+		name      = "ready_timeout_ms",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_E2E_READY_TIMEOUT_MS,
+		max_val   = MAX_TEST_E2E_READY_TIMEOUT_MS,
+		desc      = "server readiness wait ms (default 30000)",
+	},
+	{
+		name     = "reuse_existing_server",
+		kind     = .Bool,
+		required = false,
+		desc     = "reuse already-running server at url (default true)",
+	},
+	{
+		name     = "browser",
+		kind     = .String,
+		required = false,
+		desc     = `Chrome/Chromium binary path (default "" = auto)`,
+	},
+	{
+		name     = "headless",
+		kind     = .Bool,
+		required = false,
+		desc     = "run browser headless (default true)",
+	},
+	{
+		name     = "no_sandbox",
+		kind     = .Enum,
+		required = false,
+		allowed  = TEST_E2E_NO_SANDBOX_VALUES[:],
+		desc     = `Chrome sandbox policy (default "auto")`,
+	},
+	{
+		name      = "viewport",
+		kind      = .String,
+		required  = false,
+		non_empty = true,
+		desc      = `preset desktop|laptop|tablet|mobile or WxH (default "1280x720")`,
+	},
+	{
+		name      = "testid_attr",
+		kind      = .String,
+		required  = false,
+		non_empty = true,
+		desc      = `test ID HTML attribute (default "data-testid")`,
+	},
+	{
+		name      = "action_timeout_ms",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_E2E_ACTION_TIMEOUT_MS,
+		max_val   = MAX_TEST_E2E_ACTION_TIMEOUT_MS,
+		desc      = "CDP action timeout ms (default 5000)",
+	},
+	{
+		name      = "expect_timeout_ms",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_E2E_EXPECT_TIMEOUT_MS,
+		max_val   = MAX_TEST_E2E_EXPECT_TIMEOUT_MS,
+		desc      = "assertion retry timeout ms (default 5000)",
+	},
+	{
+		name      = "navigation_timeout_ms",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_E2E_NAVIGATION_TIMEOUT_MS,
+		max_val   = MAX_TEST_E2E_NAVIGATION_TIMEOUT_MS,
+		desc      = "page navigation timeout ms (default 30000)",
+	},
+	{
+		name      = "launch_timeout_ms",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_E2E_LAUNCH_TIMEOUT_MS,
+		max_val   = MAX_TEST_E2E_LAUNCH_TIMEOUT_MS,
+		desc      = "Chrome CDP launch timeout ms (default 15000)",
+	},
+	{
+		name     = "fail_on_console_error",
+		kind     = .Bool,
+		required = false,
+		desc     = "fail test on console.error/pageerror (default true)",
+	},
+	{
+		name     = "fail_on_network_error",
+		kind     = .Bool,
+		required = false,
+		desc     = "fail test on failed HTTP responses (default false)",
+	},
+	{
+		name     = "screenshot_on_failure",
+		kind     = .Bool,
+		required = false,
+		desc     = "capture screenshot on failure (default true)",
+	},
+	{
+		name      = "max_runs",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_E2E_MAX_RUNS,
+		max_val   = MAX_TEST_E2E_MAX_RUNS,
+		desc      = "retained E2E artifact run count (default 20)",
+	},
+	{
+		name      = "idle_timeout_s",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_E2E_IDLE_TIMEOUT_S,
+		max_val   = MAX_TEST_E2E_IDLE_TIMEOUT_S,
+		desc      = "daemon browser idle timeout s (default 900)",
+	},
+}
+
+@(private = "file")
+TEST_FIELDS := [9]Field_Spec{
+	{
+		name     = "runner",
+		kind     = .Enum,
+		required = false,
+		allowed  = TEST_RUNNER_VALUES[:],
+		desc     = `test runner (default "auto")`,
+	},
+	{
+		name     = "runner_cmd",
+		kind     = .String_Array,
+		required = false,
+		desc     = `custom runner argv (required non-empty if runner="custom")`,
+	},
+	{
+		name     = "test_patterns",
+		kind     = .Glob_Array,
+		required = false,
+		desc     = "test file globs (default test/spec/__tests__)",
+	},
+	{
+		name      = "timeout_ms",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_TIMEOUT_MS,
+		max_val   = MAX_TEST_TIMEOUT_MS,
+		desc      = "test execution timeout ms (default 30000)",
+	},
+	{
+		name     = "coverage_provider",
+		kind     = .Enum,
+		required = false,
+		allowed  = TEST_COVERAGE_PROVIDER_VALUES[:],
+		desc     = `coverage provider (default "auto")`,
+	},
+	{
+		name     = "setup_files",
+		kind     = .String_Array,
+		required = false,
+		desc     = "relative test setup file paths (default [])",
+	},
+	{
+		name        = "mutate",
+		kind        = .Table,
+		required    = false,
+		sub_fields  = TEST_MUTATE_FIELDS[:],
+		sub_section = "test.mutate",
+		desc        = "AST mutation testing",
+	},
+	{
+		name        = "fuzz",
+		kind        = .Table,
+		required    = false,
+		sub_fields  = TEST_FUZZ_FIELDS[:],
+		sub_section = "test.fuzz",
+		desc        = "Property and fuzz testing",
+	},
+	{
+		name        = "e2e",
+		kind        = .Table,
+		required    = false,
+		sub_fields  = TEST_E2E_FIELDS[:],
+		sub_section = "test.e2e",
+		desc        = "Native Chrome-CDP E2E testing",
+	},
+}
+
 // Single Source of Truth for registered mimir.toml sections.
-// Future tool sections (e.g. "build", "test") register here.
-REGISTERED_SECTIONS := [5]Section_Spec{
+// Future tool sections (e.g. "build") register here.
+REGISTERED_SECTIONS := [6]Section_Spec{
 	{
 		name              = "workspace",
 		required          = true,
@@ -357,6 +762,13 @@ REGISTERED_SECTIONS := [5]Section_Spec{
 		desc              = "Codebase symbol and dependency map index",
 		fields            = MAP_FIELDS[:],
 	},
+	{
+		name              = "test",
+		required          = false,
+		allow_in_override = false,
+		desc              = "Test runner, coverage, mutation, fuzzing, and native CDP E2E",
+		fields            = TEST_FIELDS[:],
+	},
 }
 
 // Look up a registered section specification by exact name.
@@ -365,6 +777,34 @@ find_section_spec :: proc "contextless" (name: string) -> (^Section_Spec, bool) 
 	for i in 0 ..< len(REGISTERED_SECTIONS) {
 		if REGISTERED_SECTIONS[i].name == name {
 			return &REGISTERED_SECTIONS[i], true
+		}
+	}
+	return nil, false
+}
+
+// Look up a fixed-schema nested subtable field by exact dotted section path (e.g. "test.e2e").
+@(require_results)
+find_subtable_spec :: proc "contextless" (dotted_name: string) -> (^Field_Spec, bool) {
+	for i in 0 ..< len(REGISTERED_SECTIONS) {
+		if found_field, ok := _find_subtable_in_fields(REGISTERED_SECTIONS[i].fields, dotted_name); ok {
+			return found_field, true
+		}
+	}
+	return nil, false
+}
+
+@(private = "file", require_results)
+_find_subtable_in_fields :: proc "contextless" (fields: []Field_Spec, dotted_name: string) -> (^Field_Spec, bool) {
+	for i in 0 ..< len(fields) {
+		f := &fields[i]
+		if f.kind != .Table || len(f.sub_fields) == 0 {
+			continue
+		}
+		if f.sub_section == dotted_name {
+			return f, true
+		}
+		if nested, ok := _find_subtable_in_fields(f.sub_fields, dotted_name); ok {
+			return nested, true
 		}
 	}
 	return nil, false
@@ -393,8 +833,8 @@ field_type_name :: proc "contextless" (kind: Field_Type) -> string {
 }
 
 // Write compact, deterministic AI-first mimir.toml schema to w.
-// If section_filter != "" and does not match a registered section, "overrides", or "boundaries",
-// writes nothing and returns (false, .None).
+// If section_filter != "" and does not match a registered section, fixed subtable (e.g. "test.e2e"),
+// "overrides", or "boundaries", writes nothing and returns (false, .None).
 @(require_results)
 write_schema :: proc(w: io.Writer, section_filter: string = "") -> (ok: bool, io_err: io.Error) {
 	if section_filter != "" {
@@ -406,12 +846,15 @@ write_schema :: proc(w: io.Writer, section_filter: string = "") -> (ok: bool, io
 			err := _write_boundaries_schema(w)
 			return true, err
 		}
-		spec, found := find_section_spec(section_filter)
-		if !found {
-			return false, .None
+		if spec, found := find_section_spec(section_filter); found {
+			err := _write_section_schema(w, spec)
+			return true, err
 		}
-		err := _write_section_schema(w, spec)
-		return true, err
+		if sub_spec, sub_found := find_subtable_spec(section_filter); sub_found {
+			err := _write_subtable_schema(w, sub_spec)
+			return true, err
+		}
+		return false, .None
 	}
 
 	if err := _write_str(w, "# mimir.toml schema (strict; no runtime defaults)\n"); err != .None {
@@ -460,6 +903,80 @@ _write_i64 :: proc(w: io.Writer, v: i64) -> io.Error {
 }
 
 @(private = "file", require_results)
+_write_field_schema :: proc(w: io.Writer, f: ^Field_Spec) -> io.Error {
+	_write_str(w, "  ") or_return
+	_write_str(w, f.name) or_return
+	_write_str(w, ": ") or_return
+	if f.kind == .Enum && len(f.allowed) > 0 {
+		for val, idx in f.allowed {
+			if idx > 0 {
+				_write_str(w, "|") or_return
+			}
+			_write_str(w, "\"") or_return
+			_write_str(w, val) or_return
+			_write_str(w, "\"") or_return
+		}
+	} else if f.kind == .Table && len(f.allowed) > 0 {
+		_write_str(w, "table<string, ") or_return
+		for val, idx in f.allowed {
+			if idx > 0 {
+				_write_str(w, "|") or_return
+			}
+			_write_str(w, "\"") or_return
+			_write_str(w, val) or_return
+			_write_str(w, "\"") or_return
+		}
+		_write_str(w, ">") or_return
+	} else {
+		_write_str(w, field_type_name(f.kind)) or_return
+		if f.has_range {
+			_write_str(w, "[") or_return
+			_write_i64(w, f.min_val) or_return
+			_write_str(w, "..") or_return
+			_write_i64(w, f.max_val) or_return
+			_write_str(w, "]") or_return
+		}
+	}
+	_write_str(w, " (") or_return
+	_write_str(w, "required" if f.required else "optional") or_return
+	if f.non_empty {
+		_write_str(w, ", non-empty") or_return
+	}
+	if f.allow_in_override {
+		_write_str(w, ", override") or_return
+	}
+	_write_str(w, ") - ") or_return
+	_write_str(w, f.desc) or_return
+	_write_str(w, "\n") or_return
+	return .None
+}
+
+@(private = "file", require_results)
+_write_subtable_schema :: proc(w: io.Writer, f: ^Field_Spec) -> io.Error {
+	_write_str(w, "[") or_return
+	_write_str(w, f.sub_section) or_return
+	_write_str(w, "] (") or_return
+	_write_str(w, "required" if f.required else "optional") or_return
+	_write_str(w, ") - ") or_return
+	_write_str(w, f.desc) or_return
+	_write_str(w, "\n") or_return
+
+	for &sf in f.sub_fields {
+		if sf.kind == .Table && len(sf.sub_fields) > 0 {
+			continue
+		}
+		_write_field_schema(w, &sf) or_return
+	}
+	for &sf in f.sub_fields {
+		if sf.kind == .Table && len(sf.sub_fields) > 0 {
+			_write_str(w, "\n") or_return
+			_write_subtable_schema(w, &sf) or_return
+		}
+	}
+	return .None
+}
+
+@(private = "file", require_results)
 _write_section_schema :: proc(w: io.Writer, spec: ^Section_Spec) -> io.Error {
 	_write_str(w, "[") or_return
 	_write_str(w, spec.name) or_return
@@ -473,50 +990,16 @@ _write_section_schema :: proc(w: io.Writer, spec: ^Section_Spec) -> io.Error {
 	_write_str(w, "\n") or_return
 
 	for &f in spec.fields {
-		_write_str(w, "  ") or_return
-		_write_str(w, f.name) or_return
-		_write_str(w, ": ") or_return
-		if f.kind == .Enum && len(f.allowed) > 0 {
-			for val, idx in f.allowed {
-				if idx > 0 {
-					_write_str(w, "|") or_return
-				}
-				_write_str(w, "\"") or_return
-				_write_str(w, val) or_return
-				_write_str(w, "\"") or_return
-			}
-		} else if f.kind == .Table && len(f.allowed) > 0 {
-			_write_str(w, "table<string, ") or_return
-			for val, idx in f.allowed {
-				if idx > 0 {
-					_write_str(w, "|") or_return
-				}
-				_write_str(w, "\"") or_return
-				_write_str(w, val) or_return
-				_write_str(w, "\"") or_return
-			}
-			_write_str(w, ">") or_return
-		} else {
-			_write_str(w, field_type_name(f.kind)) or_return
-			if f.has_range {
-				_write_str(w, "[") or_return
-				_write_i64(w, f.min_val) or_return
-				_write_str(w, "..") or_return
-				_write_i64(w, f.max_val) or_return
-				_write_str(w, "]") or_return
-			}
+		if f.kind == .Table && len(f.sub_fields) > 0 {
+			continue
 		}
-		_write_str(w, " (") or_return
-		_write_str(w, "required" if f.required else "optional") or_return
-		if f.non_empty {
-			_write_str(w, ", non-empty") or_return
+		_write_field_schema(w, &f) or_return
+	}
+	for &f in spec.fields {
+		if f.kind == .Table && len(f.sub_fields) > 0 {
+			_write_str(w, "\n") or_return
+			_write_subtable_schema(w, &f) or_return
 		}
-		if f.allow_in_override {
-			_write_str(w, ", override") or_return
-		}
-		_write_str(w, ") - ") or_return
-		_write_str(w, f.desc) or_return
-		_write_str(w, "\n") or_return
 	}
 	return .None
 }

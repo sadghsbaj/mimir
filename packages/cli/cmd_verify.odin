@@ -875,104 +875,48 @@ _resolve_changed_scope :: proc(
 	res: _Changed_Scope_Result,
 	code: Exit_Code,
 ) {
-	// 1. Verify git repo and obtain repository top-level directory.
-	top_state, top_stdout, top_stderr, top_err := os.process_exec(os.Process_Desc{
-		working_dir = cfg.project_root,
-		command     = []string{"git", "rev-parse", "--show-toplevel"},
-	}, allocator)
-	defer delete(top_stdout, allocator)
-	defer delete(top_stderr, allocator)
-
-	if top_err != nil {
-		_write_err_line(io_ctx.stderr, "error: failed to execute 'git': ", os.error_string(top_err))
-		return {}, .IO_Error
-	}
-	if !top_state.exited || top_state.exit_code != 0 {
-		_write_err_line(io_ctx.stderr, "error: '--changed' requires a git repository")
-		return {}, .Usage_Or_Config
-	}
-	git_root := _trim_trailing_newlines(string(top_stdout))
-	if len(git_root) == 0 {
-		_write_err_line(io_ctx.stderr, "error: failed to determine git repository root")
-		return {}, .IO_Error
-	}
-
-	raw_git_paths, rgp_err := make([dynamic]string, 0, 16, allocator)
-	if rgp_err != .None {
+	// 1. Collect git-changed files via shared git_changed resolver (with symlink-safe root confinement and safety escalation).
+	changed_rels, cr_err := make([dynamic]string, 0, 16, allocator)
+	if cr_err != .None {
 		_write_err_line(io_ctx.stderr, "error: out of memory")
 		return {}, .IO_Error
 	}
-	defer delete(raw_git_paths)
+	defer delete(changed_rels)
 
-	// 2. Collect staged, unstaged, and untracked files via `git status --porcelain=v1 -z -uall`.
-	st_state, st_stdout, st_stderr, st_err := os.process_exec(os.Process_Desc{
-		working_dir = cfg.project_root,
-		command     = []string{"git", "status", "--porcelain=v1", "-z", "-uall"},
-	}, allocator)
-	defer delete(st_stdout, allocator)
-	defer delete(st_stderr, allocator)
-
-	if st_err != nil {
-		_write_err_line(io_ctx.stderr, "error: failed to run 'git status': ", os.error_string(st_err))
-		return {}, .IO_Error
-	}
-	if !st_state.exited || st_state.exit_code != 0 {
-		err_msg := _trim_trailing_newlines(string(st_stderr))
-		if len(err_msg) > 0 {
-			_write_err_line(io_ctx.stderr, "error: 'git status' failed: ", err_msg)
-		} else {
-			_write_err_line(io_ctx.stderr, "error: 'git status' failed")
-		}
-		return {}, .IO_Error
-	}
-	if !_parse_git_status_porcelain_z(st_stdout, &raw_git_paths) {
-		_write_err_line(io_ctx.stderr, "error: out of memory")
-		return {}, .IO_Error
+	git_res, git_code := _collect_git_changed_files(
+		cfg,
+		_Git_Changed_Options{
+			has_base = has_base,
+			base_ref = base_ref,
+		},
+		scope_arena,
+		&changed_rels,
+		io_ctx,
+		allocator,
+	)
+	if git_code != .Ok {
+		return {}, git_code
 	}
 
-	// 3. Optionally collect committed changes in `<base>...HEAD` via `git diff`.
-	// Always pass `--no-relative` (immune to `git config diff.relative true` in monorepos)
-	// and `--no-renames` (always emits old paths of committed renames so deletions escalate cleanly).
-	diff_stdout: []u8
-	diff_stderr: []u8
-	defer delete(diff_stdout, allocator)
-	defer delete(diff_stderr, allocator)
-
-	if has_base {
-		diff_range, dr_err := strings.concatenate({base_ref, "...HEAD"}, allocator)
-		if dr_err != .None {
-			_write_err_line(io_ctx.stderr, "error: out of memory")
-			return {}, .IO_Error
+	res.changed_files = git_res.changed_files
+	if git_res.escalated {
+		res.escalated = true
+		switch git_res.escalation_reason {
+		case .Config_Or_Manifest:
+			res.escalation_reason = .Config_Or_Manifest
+		case .Deleted_Or_Renamed:
+			res.escalation_reason = .Deleted_Or_Renamed
+		case .None:
+			res.escalation_reason = .Config_Or_Manifest
 		}
-		defer delete(diff_range, allocator)
-
-		d_state, d_out, d_err_bytes, d_err := os.process_exec(os.Process_Desc{
-			working_dir = cfg.project_root,
-			command     = []string{"git", "diff", "--no-relative", "--no-renames", "--name-only", "-z", diff_range, "--"},
-		}, allocator)
-		diff_stdout = d_out
-		diff_stderr = d_err_bytes
-
-		if d_err != nil {
-			_write_err_line(io_ctx.stderr, "error: failed to run 'git diff': ", os.error_string(d_err))
-			return {}, .IO_Error
-		}
-		if !d_state.exited || d_state.exit_code != 0 {
-			err_msg := _trim_trailing_newlines(string(diff_stderr))
-			if len(err_msg) > 0 {
-				_write_err_line(io_ctx.stderr, "error: 'git diff' failed for base '", base_ref, "': ", err_msg)
-			} else {
-				_write_err_line(io_ctx.stderr, "error: 'git diff' failed for base '", base_ref, "'")
-			}
-			return {}, .Usage_Or_Config
-		}
-		if !_parse_nul_delimited_paths(diff_stdout, &raw_git_paths) {
-			_write_err_line(io_ctx.stderr, "error: out of memory")
-			return {}, .IO_Error
-		}
+		return res, .Ok
 	}
 
-	// 4. Normalize paths into project_root, check full-workspace safety escalation, and filter.
+	if len(changed_rels) == 0 {
+		return res, .Ok
+	}
+
+	// 2. Expand reverse dependents (blast radius) in ONE synced session via `mimir_map.collect_impacted_files`.
 	ignore_set, ign_ok := workspace.glob_set_init(cfg.workspace.ignore, allocator)
 	if !ign_ok {
 		_write_err_line(io_ctx.stderr, "error: invalid workspace ignore glob")
@@ -980,116 +924,16 @@ _resolve_changed_scope :: proc(
 	}
 	defer workspace.glob_set_destroy(&ignore_set)
 
-	include_set, inc_ok := workspace.glob_set_init(cfg.workspace.include, allocator)
-	if !inc_ok {
-		_write_err_line(io_ctx.stderr, "error: invalid workspace include glob")
-		return {}, .Usage_Or_Config
-	}
-	defer workspace.glob_set_destroy(&include_set)
-	has_include := len(cfg.workspace.include) > 0
-
-	seen_all, sa_err := make(map[string]struct{}, max(16, len(raw_git_paths) * 2), allocator)
-	if sa_err != .None {
-		_write_err_line(io_ctx.stderr, "error: out of memory")
-		return {}, .IO_Error
-	}
-	defer delete(seen_all)
-
-	changed_set, cs_err := make(map[string]struct{}, max(16, len(raw_git_paths) * 2), allocator)
+	changed_set, cs_err := make(map[string]struct{}, max(16, len(changed_rels) * 2), allocator)
 	if cs_err != .None {
 		_write_err_line(io_ctx.stderr, "error: out of memory")
 		return {}, .IO_Error
 	}
 	defer delete(changed_set)
-
-	changed_rels, cr_err := make([dynamic]string, 0, len(raw_git_paths), allocator)
-	if cr_err != .None {
-		_write_err_line(io_ctx.stderr, "error: out of memory")
-		return {}, .IO_Error
-	}
-	defer delete(changed_rels)
-
-	for gp in raw_git_paths {
-		if len(gp) == 0 {
-			continue
-		}
-		full_path, jp_err := os.join_path({git_root, gp}, allocator)
-		if jp_err != .None {
-			_write_err_line(io_ctx.stderr, "error: out of memory")
-			return {}, .IO_Error
-		}
-		defer delete(full_path, allocator)
-
-		rel, escaped, norm_ok := _normalize_path_within_root(full_path, cfg.project_root, cfg.project_root, allocator)
-		if !norm_ok {
-			_write_err_line(io_ctx.stderr, "error: failed to resolve changed path '", gp, "'")
-			return {}, .IO_Error
-		}
-		defer if len(rel) > 0 {
-			delete(rel, allocator)
-		}
-		if escaped || len(rel) == 0 {
-			continue
-		}
-
-		if _, dup := seen_all[rel]; dup {
-			continue
-		}
-		owned_rel, o_err := arena.alloc_string(scope_arena, rel)
-		if o_err != nil {
-			_write_err_line(io_ctx.stderr, "error: out of memory")
-			return {}, .IO_Error
-		}
-		seen_all[owned_rel] = {}
-
-		// Safety escalation checked BEFORE include/ignore filters so config/manifest/plugin edits always escalate.
-		if _is_escalation_file(cfg, owned_rel) {
-			res.escalated = true
-			res.escalation_reason = .Config_Or_Manifest
-		}
-
-		if workspace.glob_set_matches(&ignore_set, owned_rel, false) {
-			continue
-		}
-		if has_include && !workspace.glob_set_matches(&include_set, owned_rel, false) {
-			continue
-		}
-
-		abs_candidate, ac_err := os.join_path({cfg.project_root, owned_rel}, allocator)
-		if ac_err != .None {
-			_write_err_line(io_ctx.stderr, "error: out of memory")
-			return {}, .IO_Error
-		}
-		is_existing_file := os.is_file(abs_candidate)
-		delete(abs_candidate, allocator)
-		if !is_existing_file {
-			// A workspace-included file was deleted or renamed away: escalate to full workspace
-			// so broken importers are ALWAYS caught even on a cold `.mimir/cache`.
-			res.escalated = true
-			if res.escalation_reason == .None {
-				res.escalation_reason = .Deleted_Or_Renamed
-			}
-			continue
-		}
-
-		changed_set[owned_rel] = {}
-		if _, a_err := append(&changed_rels, owned_rel); a_err != .None {
-			_write_err_line(io_ctx.stderr, "error: out of memory")
-			return {}, .IO_Error
-		}
+	for r in changed_rels {
+		changed_set[r] = {}
 	}
 
-	if res.escalated {
-		res.changed_files = len(seen_all)
-		return res, .Ok
-	}
-
-	res.changed_files = len(changed_rels)
-	if len(changed_rels) == 0 {
-		return res, .Ok
-	}
-
-	// 5. Expand reverse dependents (blast radius) in ONE synced session via `mimir_map.collect_impacted_files`.
 	map_opts := mimir_map.Map_Options{
 		project_root = cfg.project_root,
 		cfg          = cfg,
@@ -1187,7 +1031,7 @@ _resolve_changed_scope :: proc(
 
 	res.impacted_files = len(impacted_rels)
 
-	// 6. Combine changed + impacted files into deterministic sorted absolute paths.
+	// 3. Combine changed + impacted files into deterministic sorted absolute paths.
 	all_rels, ar_err := make([dynamic]string, 0, len(changed_rels) + len(impacted_rels), allocator)
 	if ar_err != .None {
 		_write_err_line(io_ctx.stderr, "error: out of memory")
@@ -1230,162 +1074,6 @@ _resolve_changed_scope :: proc(
 	}
 
 	return res, .Ok
-}
-
-// Parse `git status --porcelain=v1 -z` output into raw git-root-relative path slices.
-// Handles rename/copy (`R`/`C`) two-path NUL entries cleanly.
-@(private = "file", require_results)
-_parse_git_status_porcelain_z :: proc(
-	data: []u8,
-	out: ^[dynamic]string,
-) -> bool {
-	n := len(data)
-	i := 0
-	for i < n {
-		end := i
-		for end < n && data[end] != 0 {
-			end += 1
-		}
-		entry := data[i:end]
-		i = end + 1
-
-		if len(entry) < 4 {
-			continue
-		}
-		x := entry[0]
-		y := entry[1]
-		path_str := string(entry[3:])
-		if len(path_str) > 0 {
-			if _, a_err := append(out, path_str); a_err != .None {
-				return false
-			}
-		}
-
-		// For rename ('R') or copy ('C'), git emits a second NUL-terminated original path.
-		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
-			if i < n {
-				orig_end := i
-				for orig_end < n && data[orig_end] != 0 {
-					orig_end += 1
-				}
-				orig_path := string(data[i:orig_end])
-				i = orig_end + 1
-				if len(orig_path) > 0 {
-					if _, a_err := append(out, orig_path); a_err != .None {
-						return false
-					}
-				}
-			}
-		}
-	}
-	return true
-}
-
-@(private = "file", require_results)
-_parse_nul_delimited_paths :: proc(
-	data: []u8,
-	out: ^[dynamic]string,
-) -> bool {
-	n := len(data)
-	i := 0
-	for i < n {
-		end := i
-		for end < n && data[end] != 0 {
-			end += 1
-		}
-		if end > i {
-			if _, a_err := append(out, string(data[i:end])); a_err != .None {
-				return false
-			}
-		}
-		i = end + 1
-	}
-	return true
-}
-
-@(private = "file", require_results)
-_cfg_rel_path_matches :: proc "contextless" (cfg_path: string, rel_path: string) -> bool {
-	if len(cfg_path) == 0 || len(rel_path) == 0 {
-		return false
-	}
-	start := 0
-	for start + 1 < len(cfg_path) && cfg_path[start] == '.' && (cfg_path[start + 1] == '/' || cfg_path[start + 1] == '\\') {
-		start += 2
-	}
-	trimmed := cfg_path[start:]
-	if len(trimmed) != len(rel_path) {
-		return false
-	}
-	for i in 0 ..< len(trimmed) {
-		c := '/' if trimmed[i] == '\\' else trimmed[i]
-		if c != rel_path[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// Returns true when changing `rel_path` requires full-workspace verification safety escalation.
-@(private = "file", require_results)
-_is_escalation_file :: proc(cfg: ^config.Config, rel_path: string) -> bool {
-	if len(rel_path) == 0 {
-		return false
-	}
-	if strings.has_prefix(rel_path, ".mimir/fmt/") && strings.has_suffix(rel_path, ".toml") {
-		return true
-	}
-	if strings.has_prefix(rel_path, ".mimir/plugins/") && strings.has_suffix(rel_path, ".odin") {
-		return true
-	}
-
-	if cfg != nil {
-		if cfg.has_check && _cfg_rel_path_matches(cfg.check.tsconfig, rel_path) {
-			return true
-		}
-		if cfg.has_fmt {
-			if _cfg_rel_path_matches(cfg.fmt.css_order, rel_path) ||
-			   _cfg_rel_path_matches(cfg.fmt.import_order, rel_path) {
-				return true
-			}
-		}
-		if cfg.has_lint {
-			for p in cfg.lint.plugins {
-				if _cfg_rel_path_matches(p, rel_path) {
-					return true
-				}
-			}
-		}
-		for ov in cfg.overrides {
-			if !ov.has_fmt {
-				continue
-			}
-			if ov.fmt.has_css_order && _cfg_rel_path_matches(ov.fmt.css_order, rel_path) {
-				return true
-			}
-			if ov.fmt.has_import_order && _cfg_rel_path_matches(ov.fmt.import_order, rel_path) {
-				return true
-			}
-		}
-	}
-
-	base := rel_path
-	for i := len(rel_path) - 1; i >= 0; i -= 1 {
-		if rel_path[i] == '/' {
-			base = rel_path[i + 1:]
-			break
-		}
-	}
-
-	if base == "mimir.toml" || base == "package.json" {
-		return true
-	}
-	if strings.has_prefix(base, "tsconfig") && strings.has_suffix(base, ".json") {
-		return true
-	}
-	if strings.has_prefix(base, "jsconfig") && strings.has_suffix(base, ".json") {
-		return true
-	}
-	return false
 }
 
 // =============================================================================
@@ -1684,15 +1372,6 @@ _write_verify_summary :: proc(
 // =============================================================================
 // Small Local Path & String Helpers
 // =============================================================================
-
-@(private = "file", require_results)
-_trim_trailing_newlines :: proc "contextless" (s: string) -> string {
-	end := len(s)
-	for end > 0 && (s[end - 1] == '\n' || s[end - 1] == '\r') {
-		end -= 1
-	}
-	return s[:end]
-}
 
 @(private = "file", require_results)
 _verify_normalize_dir_slashes :: proc(dir: string, allocator: mem.Allocator) -> (norm: string, owned: bool) {

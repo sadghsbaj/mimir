@@ -258,6 +258,10 @@ test_schema_command :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(c.stdout, "[check]"))
 		testing.expect(t, strings.contains(c.stdout, "[fmt]"))
 		testing.expect(t, strings.contains(c.stdout, "[map]"))
+		testing.expect(t, strings.contains(c.stdout, "[test]"))
+		testing.expect(t, strings.contains(c.stdout, "[test.mutate]"))
+		testing.expect(t, strings.contains(c.stdout, "[test.fuzz]"))
+		testing.expect(t, strings.contains(c.stdout, "[test.e2e]"))
 		testing.expect(t, strings.contains(c.stdout, "[[overrides]]"))
 		testing.expect_value(t, len(c.stderr), 0)
 	}
@@ -298,6 +302,30 @@ test_schema_command :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(c.stdout, "[map]"))
 		testing.expect(t, strings.contains(c.stdout, "cache_dir"))
 		testing.expect(t, strings.contains(c.stdout, "include_locals"))
+		testing.expect(t, !strings.contains(c.stdout, "[workspace]"))
+	}
+
+	// Single section: test + nested subtables test.mutate, test.fuzz, test.e2e
+	{
+		c := _run_capture({"schema", "test"}, ".", alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "[test]"))
+		testing.expect(t, strings.contains(c.stdout, "[test.mutate]"))
+		testing.expect(t, strings.contains(c.stdout, "[test.fuzz]"))
+		testing.expect(t, strings.contains(c.stdout, "[test.e2e]"))
+		testing.expect(t, !strings.contains(c.stdout, "[workspace]"))
+	}
+	for sub in ([?]struct{ arg, want, reject: string }{
+		{"test.mutate", "[test.mutate]", "[test.e2e]"},
+		{"test.fuzz", "[test.fuzz]", "[test.mutate]"},
+		{"test.e2e", "[test.e2e]", "[test.fuzz]"},
+	}) {
+		c := _run_capture({"schema", sub.arg}, ".", alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, sub.want))
+		testing.expect(t, !strings.contains(c.stdout, sub.reject))
 		testing.expect(t, !strings.contains(c.stdout, "[workspace]"))
 	}
 
@@ -4318,13 +4346,14 @@ test_cli_config_status_diff_and_sync_e2e :: proc(t: ^testing.T) {
 		defer _capture_destroy(&c_st)
 		testing.expect_value(t, c_st.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c_st.stdout, "status=clean_outdated"))
-		testing.expect(t, strings.contains(c_st.stdout, "missing_optional=1"))
+		testing.expect(t, strings.contains(c_st.stdout, "missing_optional=2"))
 
 		c_dry := _run_capture({"config", "sync", "--dry-run", "--template", tpl_v2_path}, proj, alloc)
 		defer _capture_destroy(&c_dry)
 		testing.expect_value(t, c_dry.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c_dry.stdout, "--- a/mimir.toml"))
 		testing.expect(t, strings.contains(c_dry.stdout, "+[map]"))
+		testing.expect(t, strings.contains(c_dry.stdout, "+[test]"))
 
 		after_dry, ad_err := os.read_entire_file(cfg_file, alloc)
 		testing.expect_value(t, ad_err, nil)
@@ -4477,19 +4506,21 @@ test_cli_config_status_diff_and_sync_e2e :: proc(t: ^testing.T) {
 		testing.expectf(t, c_val.code == .Ok, "mimir validate failed after --merge --required-only: out=%s err=%s", c_val.stdout, c_val.stderr)
 	}
 
-	// 3e. Full `--merge` now adds `[map]` before `[[overrides]]`, passes `mimir validate`, and second `--merge` is a no-op!
+	// 3e. Full `--merge` now adds `[map]` and `[test]` before `[[overrides]]`, passes `mimir validate`, and second `--merge` is a no-op!
 	{
 		c_full := _run_capture({"config", "sync", "--merge", "--template", tpl_v2_path}, proj, alloc)
 		defer _capture_destroy(&c_full)
 		testing.expect_value(t, c_full.code, Exit_Code.Ok)
-		testing.expect(t, strings.contains(c_full.stdout, "0 key(s) and 1 section(s)"))
+		testing.expect(t, strings.contains(c_full.stdout, "0 key(s) and 2 section(s)"))
 
 		after_full, r_err := os.read_entire_file(cfg_file, alloc)
 		testing.expect_value(t, r_err, nil)
 		defer delete(after_full, alloc)
 		txt := string(after_full)
 		testing.expect(t, strings.contains(txt, "[map]"))
-		testing.expect(t, strings.index(txt, "[map]") < strings.index(txt, "# Keep this override comment!"))
+		testing.expect(t, strings.contains(txt, "[test]"))
+		testing.expect(t, strings.index(txt, "[map]") < strings.index(txt, "[test]"))
+		testing.expect(t, strings.index(txt, "[test]") < strings.index(txt, "# Keep this override comment!"))
 
 		c_val := _run_capture({"validate"}, proj, alloc)
 		defer _capture_destroy(&c_val)
@@ -6345,4 +6376,209 @@ test_verify_prevalidation_no_disk_mutation_and_negative_dedup :: proc(t: ^testin
 		testing.expect_value(t, summary.total_errors, 7)
 		testing.expect_value(t, summary.total_warnings, 1)
 	}
+}
+
+@(test)
+test_git_changed_test_config_escalation_and_extra_files :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Pure predicate checks for `escalate_on_test_configs` + `extra_escalation_files` + `cfg.test.setup_files`.
+	cfg_src := `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 0
+
+[test]
+setup_files = ["tests/setup.ts", "./tests/globals.ts"]
+`
+	cfg, cfg_st := config.parse_and_validate_bytes("mimir.toml", transmute([]u8)cfg_src, alloc)
+	defer config.config_destroy(&cfg)
+	testing.expect_value(t, cfg_st, config.Load_Status.Ok)
+
+	test_cfg_files := [?]string{
+		"vitest.config.ts",
+		"packages/app/vite.config.mts",
+		"vitest.workspace.ts",
+		"svelte.config.js",
+		"astro.config.mjs",
+		"babel.config.cjs",
+		".babelrc",
+		".babelrc.json",
+		"jest.config.ts",
+		"package-lock.json",
+		"pnpm-lock.yaml",
+		"yarn.lock",
+		"bun.lock",
+		"bun.lockb",
+		"npm-shrinkwrap.json",
+		".env",
+		".env.test",
+		".env.local",
+		"tests/setup.ts",
+		"tests/globals.ts",
+	}
+
+	opts_test := _Git_Changed_Options{escalate_on_test_configs = true}
+	opts_verify := _Git_Changed_Options{escalate_on_test_configs = false}
+
+	for path in test_cfg_files {
+		testing.expectf(t, _is_git_changed_escalation_file(&cfg, path, opts_test),
+			"expected '%s' to escalate when escalate_on_test_configs=true", path)
+		testing.expectf(t, !_is_git_changed_escalation_file(&cfg, path, opts_verify),
+			"expected '%s' NOT to escalate when escalate_on_test_configs=false (verify)", path)
+	}
+
+	// Normal source files never escalate.
+	for normal in ([?]string{"src/math.ts", "src/utils/env.ts", "tests/math.test.ts"}) {
+		testing.expectf(t, !_is_git_changed_escalation_file(&cfg, normal, opts_test),
+			"expected normal file '%s' not to escalate", normal)
+	}
+
+	// Extra caller-supplied escalation files always escalate (even when escalate_on_test_configs=false).
+	extra_files := [1]string{"./fixtures/shared.json"}
+	opts_extra := _Git_Changed_Options{extra_escalation_files = extra_files[:]}
+	testing.expect(t, _is_git_changed_escalation_file(&cfg, "fixtures/shared.json", opts_extra))
+	testing.expect(t, !_is_git_changed_escalation_file(&cfg, "fixtures/other.json", opts_extra))
+
+	// 2. End-to-end real git repo test of `_collect_git_changed_files`.
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-git-changed-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_write_file(t, tmp_dir, {"mimir.toml"}, cfg_src, alloc)
+	_write_file(t, tmp_dir, {"src", "a.ts"}, "export const a = 1;\n", alloc)
+	_write_file(t, tmp_dir, {"tests", "setup.ts"}, "globalThis.ready = true;\n", alloc)
+	_write_file(t, tmp_dir, {"vitest.config.ts"}, "export default {};\n", alloc)
+	_write_file(t, tmp_dir, {"fixtures", "shared.json"}, "{}\n", alloc)
+
+	_run_git_cmd(t, tmp_dir, {"git", "init", "-q"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.email", "test@mimir.dev"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.name", "Mimir Test"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "commit.gpgsign", "false"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "add", "."}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "initial"}, alloc)
+
+	disk_cfg, disk_st := config.load_config_discover(tmp_dir, "", alloc)
+	defer config.config_destroy(&disk_cfg)
+	testing.expect_value(t, disk_st, config.Load_Status.Ok)
+
+	out_sb, err_sb: strings.Builder
+	strings.builder_init(&out_sb, alloc)
+	strings.builder_init(&err_sb, alloc)
+	defer strings.builder_destroy(&out_sb)
+	defer strings.builder_destroy(&err_sb)
+	io_ctx := Run_IO{
+		stdout = strings.to_writer(&out_sb),
+		stderr = strings.to_writer(&err_sb),
+		cwd    = tmp_dir,
+	}
+
+	// 2a. Editing src/a.ts -> NOT escalated, returns ["src/a.ts"].
+	_write_file(t, tmp_dir, {"src", "a.ts"}, "export const a = 2;\n", alloc)
+	{
+		sc_arena: arena.Arena
+		testing.expect_value(t, arena.init(&sc_arena, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&sc_arena)
+		rels, r_err := make([dynamic]string, 0, 8, alloc)
+		testing.expect_value(t, r_err, mem.Allocator_Error.None)
+		defer delete(rels)
+
+		gres, gcode := _collect_git_changed_files(&disk_cfg, opts_test, &sc_arena, &rels, io_ctx, alloc)
+		testing.expect_value(t, gcode, Exit_Code.Ok)
+		testing.expect(t, !gres.escalated)
+		testing.expect_value(t, gres.changed_files, 1)
+		testing.expect_value(t, len(rels), 1)
+		if len(rels) == 1 {
+			testing.expect_value(t, rels[0], "src/a.ts")
+		}
+	}
+
+	// 2b. Editing vitest.config.ts -> escalates for test configs, does NOT escalate for verify!
+	_write_file(t, tmp_dir, {"vitest.config.ts"}, "export default { test: {} };\n", alloc)
+	{
+		sc_arena: arena.Arena
+		testing.expect_value(t, arena.init(&sc_arena, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&sc_arena)
+		rels, _ := make([dynamic]string, 0, 8, alloc)
+		defer delete(rels)
+
+		gres_t, gcode_t := _collect_git_changed_files(&disk_cfg, opts_test, &sc_arena, &rels, io_ctx, alloc)
+		testing.expect_value(t, gcode_t, Exit_Code.Ok)
+		testing.expect(t, gres_t.escalated)
+		testing.expect_value(t, gres_t.escalation_reason, _Git_Changed_Escalation_Reason.Config_Or_Manifest)
+		testing.expect_value(t, len(rels), 0)
+
+		gres_v, gcode_v := _collect_git_changed_files(&disk_cfg, opts_verify, &sc_arena, &rels, io_ctx, alloc)
+		testing.expect_value(t, gcode_v, Exit_Code.Ok)
+		testing.expect(t, !gres_v.escalated)
+		testing.expect_value(t, len(rels), 1)
+	}
+
+	// 2c. Reset vitest.config.ts, edit setup_file tests/setup.ts -> escalates under escalate_on_test_configs!
+	_run_git_cmd(t, tmp_dir, {"git", "checkout", "--", "vitest.config.ts"}, alloc)
+	_write_file(t, tmp_dir, {"tests", "setup.ts"}, "globalThis.ready = false;\n", alloc)
+	{
+		sc_arena: arena.Arena
+		testing.expect_value(t, arena.init(&sc_arena, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&sc_arena)
+		rels, _ := make([dynamic]string, 0, 8, alloc)
+		defer delete(rels)
+
+		gres, gcode := _collect_git_changed_files(&disk_cfg, opts_test, &sc_arena, &rels, io_ctx, alloc)
+		testing.expect_value(t, gcode, Exit_Code.Ok)
+		testing.expect(t, gres.escalated)
+		testing.expect_value(t, gres.escalation_reason, _Git_Changed_Escalation_Reason.Config_Or_Manifest)
+	}
+
+	// 2d. Reset setup.ts, edit extra escalation file fixtures/shared.json -> escalates via extra_escalation_files!
+	_run_git_cmd(t, tmp_dir, {"git", "checkout", "--", "tests/setup.ts"}, alloc)
+	_write_file(t, tmp_dir, {"fixtures", "shared.json"}, `{"v":2}` + "\n", alloc)
+	{
+		sc_arena: arena.Arena
+		testing.expect_value(t, arena.init(&sc_arena, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&sc_arena)
+		rels, _ := make([dynamic]string, 0, 8, alloc)
+		defer delete(rels)
+
+		gres, gcode := _collect_git_changed_files(&disk_cfg, opts_extra, &sc_arena, &rels, io_ctx, alloc)
+		testing.expect_value(t, gcode, Exit_Code.Ok)
+		testing.expect(t, gres.escalated)
+		testing.expect_value(t, gres.escalation_reason, _Git_Changed_Escalation_Reason.Config_Or_Manifest)
+	}
+
+	// 2e. Reset fixtures/shared.json, delete src/a.ts -> escalates with Deleted_Or_Renamed!
+	_run_git_cmd(t, tmp_dir, {"git", "checkout", "--", "fixtures/shared.json"}, alloc)
+	a_path, _ := os.join_path({tmp_dir, "src", "a.ts"}, alloc)
+	defer delete(a_path, alloc)
+	testing.expect_value(t, os.remove(a_path), nil)
+	{
+		sc_arena: arena.Arena
+		testing.expect_value(t, arena.init(&sc_arena, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&sc_arena)
+		rels, _ := make([dynamic]string, 0, 8, alloc)
+		defer delete(rels)
+
+		gres, gcode := _collect_git_changed_files(&disk_cfg, opts_test, &sc_arena, &rels, io_ctx, alloc)
+		testing.expect_value(t, gcode, Exit_Code.Ok)
+		testing.expect(t, gres.escalated)
+		testing.expect_value(t, gres.escalation_reason, _Git_Changed_Escalation_Reason.Deleted_Or_Renamed)
+	}
+}
+
+@(test)
+test_run_process_streaming_command_predicate :: proc(t: ^testing.T) {
+	testing.expect(t, _is_streaming_command({"test"}))
+	testing.expect(t, _is_streaming_command({"test", "mutate", "--changed"}))
+	testing.expect(t, _is_streaming_command({"browser"}))
+	testing.expect(t, _is_streaming_command({"browser", "open", "http://127.0.0.1:5173"}))
+	testing.expect(t, !_is_streaming_command({}))
+	testing.expect(t, !_is_streaming_command({"check"}))
+	testing.expect(t, !_is_streaming_command({"fmt"}))
+	testing.expect(t, !_is_streaming_command({"lint"}))
+	testing.expect(t, !_is_streaming_command({"verify"}))
+	testing.expect(t, !_is_streaming_command({"schema"}))
 }
