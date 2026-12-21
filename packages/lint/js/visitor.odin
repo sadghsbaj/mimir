@@ -346,6 +346,7 @@ _visit_stmt :: proc(l: ^_Linter, stmt: ast.Stmt) {
 			return
 		}
 		_check_prefer_node_protocol_lit(l, s.source)
+		_check_svelte_legacy_context(l, s)
 		for spec in s.specifiers {
 			switch sp_item in spec {
 			case ^ast.Import_Specifier:
@@ -860,6 +861,7 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 		return
 	case ^ast.Ident_Ref:
 		_check_no_undef(l, e, is_typeof_operand)
+		_check_svelte_legacy_slots_ident(l, e)
 	case ^ast.String_Literal:
 		if e != nil {
 			if s, ok := _string_lit_value(e); ok {
@@ -980,6 +982,7 @@ _visit_expr :: proc(l: ^_Linter, expr: ast.Expr, is_typeof_operand: bool) {
 		_check_security_call(l, e)
 		_check_invalid_remove_event_listener(l, e)
 		_check_no_console(l, e)
+		_check_svelte_document_query(l, e)
 		_check_prefer_node_protocol_require(l, e)
 		if l.in_async_fn {
 			_check_sync_fs_in_async(l, e)
