@@ -119,8 +119,10 @@ apply_text_edits :: proc(
 // Mandatory In-Memory Pre-Write Syntax Verification
 // =============================================================================
 
-// Re-parse `old_text` and `new_text` with Mimir's real dialect parser and assert that
-// ZERO new syntax errors were introduced by the refactoring edits.
+// Re-parse `old_text` and `new_text` with Mimir's real dialect parser.
+// Refuses files with pre-existing syntax errors (preventing blind edits under Fail_Fast
+// embedded parsers unless `--no-verify` is explicitly passed) and asserts ZERO syntax
+// errors in the rewritten `new_text`.
 @(require_results)
 verify_buffer_syntax :: proc(
 	rel_path: string,
@@ -137,12 +139,31 @@ verify_buffer_syntax :: proc(
 	}
 
 	old_errs, old_first, old_ok := _count_syntax_errors(rel_path, old_text, kind, alloc)
-	if len(old_first) > 0 {
-		delete(old_first, alloc)
-	}
 	if !old_ok {
+		if len(old_first) > 0 {
+			delete(old_first, alloc)
+		}
 		msg, _ := strings.clone("internal OOM during pre-write syntax verification", alloc)
 		return false, msg
+	}
+
+	if old_errs > 0 {
+		sb: strings.Builder
+		strings.builder_init(&sb, alloc)
+		strings.write_string(&sb, "pre-write verification refused for '")
+		strings.write_string(&sb, rel_path)
+		strings.write_string(&sb, "': file already contains syntax error(s)")
+		if len(old_first) > 0 {
+			strings.write_string(&sb, " (")
+			strings.write_string(&sb, old_first)
+			strings.write_byte(&sb, ')')
+			delete(old_first, alloc)
+		}
+		strings.write_string(&sb, "; fix syntax or pass --no-verify")
+		return false, strings.to_string(sb)
+	}
+	if len(old_first) > 0 {
+		delete(old_first, alloc)
 	}
 
 	new_errs, new_first, new_ok := _count_syntax_errors(rel_path, new_text, kind, alloc)
@@ -154,7 +175,7 @@ verify_buffer_syntax :: proc(
 		return false, msg
 	}
 
-	if new_errs > old_errs {
+	if new_errs > 0 {
 		sb: strings.Builder
 		strings.builder_init(&sb, alloc)
 		strings.write_string(&sb, "pre-write verification failed for '")
@@ -249,6 +270,17 @@ _count_syntax_errors :: proc(
 		}
 		res := svelte.parse(&scratch, &sf, &bag, svelte.SVELTE_OPTIONS_DEFAULT)
 		has_err = res.has_errors
+		if !has_err && res.doc != nil {
+			if res.doc.module_script != nil && res.doc.module_script.parse.has_errors {
+				has_err = true
+			}
+			if res.doc.instance_script != nil && res.doc.instance_script.parse.has_errors {
+				has_err = true
+			}
+			if res.doc.style != nil && res.doc.style.parse.has_errors {
+				has_err = true
+			}
+		}
 
 	case .Astro:
 		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, rel_path, text, {})
@@ -356,6 +388,210 @@ write_refactor_moved_diff :: proc(
 }
 
 // =============================================================================
+// Symlink-Safe Path Canonicalization & Root Confinement Helpers
+// =============================================================================
+
+// Symlink-aware absolute path canonicalizer (handles non-existent leaf/subdirs cleanly).
+@(private = "package", require_results)
+_canonicalize_abs_path :: proc(abs_path: string, alloc: mem.Allocator) -> (string, bool) {
+	if len(abs_path) == 0 {
+		return "", false
+	}
+
+	drive := ""
+	rest := abs_path
+	if len(rest) >= 2 && rest[1] == ':' {
+		drive = rest[:2]
+		rest = rest[2:]
+	}
+	has_leading_slash := len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\')
+
+	pending, p_err := make([dynamic]string, 0, 16, alloc)
+	if p_err != .None {
+		return "", false
+	}
+	defer delete(pending)
+
+	if !_split_path_segments(rest, &pending) {
+		return "", false
+	}
+
+	resolved_segs, r_err := make([dynamic]string, 0, 16, alloc)
+	if r_err != .None {
+		return "", false
+	}
+	defer delete(resolved_segs)
+
+	owned_bufs, o_err := make([dynamic]string, 0, 4, alloc)
+	if o_err != .None {
+		return "", false
+	}
+	defer {
+		for s in owned_bufs {
+			delete(s, alloc)
+		}
+		delete(owned_bufs)
+	}
+
+	hops := 0
+	for len(pending) > 0 {
+		seg := pending[0]
+		ordered_remove(&pending, 0)
+		if len(seg) == 0 || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(resolved_segs) > 0 {
+				pop(&resolved_segs)
+			}
+			continue
+		}
+
+		if _, a_err := append(&resolved_segs, seg); a_err != .None {
+			return "", false
+		}
+
+		cand, j_ok := _join_canon_path(drive, has_leading_slash, resolved_segs[:], alloc)
+		if !j_ok {
+			return "", false
+		}
+		if fi, st_err := os.stat_do_not_follow_links(cand, alloc); st_err == nil {
+			is_link := fi.type == .Symlink
+			os.file_info_delete(fi, alloc)
+			if is_link {
+				hops += 1
+				if hops > MAX_SYMLINK_HOPS {
+					delete(cand, alloc)
+					return "", false
+				}
+				link_target, rl_err := os.read_link(cand, alloc)
+				delete(cand, alloc)
+				if rl_err != nil {
+					return "", false
+				}
+				if _, ob_err := append(&owned_bufs, link_target); ob_err != .None {
+					delete(link_target, alloc)
+					return "", false
+				}
+				pop(&resolved_segs)
+
+				link_rest := link_target
+				if os.is_absolute_path(link_target) {
+					clear(&resolved_segs)
+					if len(link_target) >= 2 && link_target[1] == ':' {
+						drive = link_target[:2]
+						link_rest = link_target[2:]
+					}
+					has_leading_slash = len(link_rest) > 0 && (link_rest[0] == '/' || link_rest[0] == '\\')
+				}
+
+				link_segs, ls_err := make([dynamic]string, 0, 8, alloc)
+				if ls_err != .None {
+					return "", false
+				}
+				defer delete(link_segs)
+				if !_split_path_segments(link_rest, &link_segs) {
+					return "", false
+				}
+				for idx := len(link_segs) - 1; idx >= 0; idx -= 1 {
+					if !inject_at(&pending, 0, link_segs[idx]) {
+						return "", false
+					}
+				}
+				continue
+			}
+		}
+		delete(cand, alloc)
+	}
+
+	return _join_canon_path(drive, has_leading_slash, resolved_segs[:], alloc)
+}
+
+@(private = "package", require_results)
+_split_path_segments :: proc(path: string, out: ^[dynamic]string) -> bool {
+	start := 0
+	for i := 0; i <= len(path); i += 1 {
+		if i == len(path) || path[i] == '/' || path[i] == '\\' {
+			if i > start {
+				if _, err := append(out, path[start:i]); err != .None {
+					return false
+				}
+			}
+			start = i + 1
+		}
+	}
+	return true
+}
+
+@(private = "package", require_results)
+_join_canon_path :: proc(drive: string, leading_slash: bool, segs: []string, alloc: mem.Allocator) -> (string, bool) {
+	sb: strings.Builder
+	strings.builder_init(&sb, alloc)
+	if len(drive) > 0 {
+		strings.write_string(&sb, drive)
+	}
+	if leading_slash {
+		strings.write_byte(&sb, '/')
+	}
+	for s, i in segs {
+		if i > 0 {
+			strings.write_byte(&sb, '/')
+		}
+		strings.write_string(&sb, s)
+	}
+	return strings.to_string(sb), true
+}
+
+@(private = "package", require_results)
+_rel_from_canon_root :: proc(
+	canon_cand: string,
+	canon_root: string,
+	alloc: mem.Allocator,
+) -> (
+	rel: string,
+	inside: bool,
+	ok: bool,
+) {
+	if canon_cand == canon_root {
+		return "", true, true
+	}
+	if len(canon_cand) > len(canon_root) && strings.has_prefix(canon_cand, canon_root) {
+		if canon_root == "/" {
+			cloned, c_err := strings.clone(canon_cand[1:], alloc)
+			if c_err != .None {
+				return "", false, false
+			}
+			return cloned, true, true
+		}
+		if canon_cand[len(canon_root)] == '/' {
+			cloned, c_err := strings.clone(canon_cand[len(canon_root) + 1:], alloc)
+			if c_err != .None {
+				return "", false, false
+			}
+			return cloned, true, true
+		}
+	}
+	return "", false, true
+}
+
+@(private = "file", require_results)
+_path_is_confined_to_root :: proc(path: string, canon_root: string, alloc: mem.Allocator) -> bool {
+	if len(canon_root) == 0 {
+		return true
+	}
+	canon, c_ok := _canonicalize_abs_path(path, alloc)
+	if !c_ok {
+		return false
+	}
+	defer delete(canon, alloc)
+	rel, inside, r_ok := _rel_from_canon_root(canon, canon_root, alloc)
+	if len(rel) > 0 {
+		delete(rel, alloc)
+	}
+	return r_ok && inside && len(rel) > 0
+}
+
+// =============================================================================
 // Atomic Symlink-Safe File Write & Multi-File Commit with Rollback
 // =============================================================================
 
@@ -444,7 +680,8 @@ _resolve_symlink_target :: proc(
 }
 
 // Atomically write `content` to `dst_path` via sibling temp file + `os.rename`.
-// Symlink-safe: resolves existing symlink chains so symlinks remain intact.
+// Symlink-safe: resolves existing symlink chains so symlinks remain intact, and when
+// `canon_root` is non-empty verifies the canonical target remains strictly inside `canon_root`.
 // Preserves file permissions and removes temp files on any failure.
 @(require_results)
 atomic_write_file :: proc(
@@ -452,6 +689,7 @@ atomic_write_file :: proc(
 	content: string,
 	alloc: mem.Allocator,
 	default_perm: os.Permissions = os.Permissions_Read_All + {.Write_User},
+	canon_root: string = "",
 ) -> os.Error {
 	real_dst, dst_owned, link_err := _resolve_symlink_target(dst_path, alloc)
 	if link_err != nil {
@@ -459,6 +697,10 @@ atomic_write_file :: proc(
 	}
 	defer if dst_owned {
 		delete(real_dst, alloc)
+	}
+
+	if len(canon_root) > 0 && !_path_is_confined_to_root(real_dst, canon_root, alloc) {
+		return .Permission_Denied
 	}
 
 	perm := default_perm
@@ -502,9 +744,59 @@ atomic_write_file :: proc(
 	return nil
 }
 
+// Collect directories from `dst_parent` upward that do NOT yet exist so rollback
+// can remove newly created empty directories bottom-up without touching pre-existing dirs.
+@(private = "file", require_results)
+_collect_missing_parent_dirs :: proc(dst_parent: string, alloc: mem.Allocator) -> ([dynamic]string, bool) {
+	dirs, err := make([dynamic]string, 0, 4, alloc)
+	if err != .None {
+		return dirs, false
+	}
+	cur := dst_parent
+	for len(cur) > 0 && cur != "/" && cur != "." {
+		if os.exists(cur) {
+			break
+		}
+		cloned, c_err := strings.clone(cur, alloc)
+		if c_err != .None {
+			for d in dirs {
+				delete(d, alloc)
+			}
+			delete(dirs)
+			return {}, false
+		}
+		if _, a_err := append(&dirs, cloned); a_err != .None {
+			delete(cloned, alloc)
+			for d in dirs {
+				delete(d, alloc)
+			}
+			delete(dirs)
+			return {}, false
+		}
+		parent := os.dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return dirs, true
+}
+
+@(private = "file")
+_remove_created_empty_dirs :: proc(created_dirs: []string) {
+	// `created_dirs` is ordered deepest-first (`dst_parent`, then parent, ...), so removing in
+	// forward order cleans newly created empty directories bottom-up!
+	for dir in created_dirs {
+		if rm_err := os.remove(dir); rm_err != nil {
+			break
+		}
+	}
+}
+
 // Atomically commit a file move (`src_abs` -> `dst_abs` with `moved_new_text`) and all
 // modified importer files (`importers`). On ANY I/O failure mid-commit, rolls back every
-// modified file from its in-memory `old_text` backup and removes any newly created `dst_abs`.
+// modified file from its in-memory `old_text` backup, removes any newly created `dst_abs`,
+// and cleans up newly created empty destination parent directories bottom-up.
 @(require_results)
 commit_move_atomic :: proc(
 	src_abs: string,
@@ -512,6 +804,7 @@ commit_move_atomic :: proc(
 	moved_new_text: string,
 	importers: []File_Edit_Plan,
 	alloc: mem.Allocator,
+	canon_root: string = "",
 ) -> (
 	err: Refactor_Error,
 	rollback_done: bool,
@@ -524,10 +817,22 @@ commit_move_atomic :: proc(
 		os.file_info_delete(fi, alloc)
 	}
 
-	// 1. Ensure destination parent directory exists.
+	// 1. Track missing ancestor dirs and create destination parent directory if needed.
 	dst_parent := os.dir(dst_abs)
+	created_dirs, cd_ok := _collect_missing_parent_dirs(dst_parent, alloc)
+	if !cd_ok {
+		return .OOM, false, ""
+	}
+	defer {
+		for d in created_dirs {
+			delete(d, alloc)
+		}
+		delete(created_dirs)
+	}
+
 	if len(dst_parent) > 0 && !os.is_directory(dst_parent) {
 		if mk_err := os.make_directory_all(dst_parent); mk_err != nil {
+			_remove_created_empty_dirs(created_dirs[:])
 			msg, _ := strings.concatenate({"failed to create destination directory: ", os.error_string(mk_err)}, alloc)
 			return .IO_Error, false, msg
 		}
@@ -536,14 +841,16 @@ commit_move_atomic :: proc(
 	// 2. Final non-overwrite guard right before creating destination.
 	if fi, st_err := os.stat_do_not_follow_links(dst_abs, alloc); st_err == nil {
 		os.file_info_delete(fi, alloc)
+		_remove_created_empty_dirs(created_dirs[:])
 		msg, _ := strings.clone("destination file appeared before commit; refusing to overwrite", alloc)
 		return .Dest_Exists, false, msg
 	}
 
 	// 3. Write destination file atomically.
-	if w_err := atomic_write_file(dst_abs, moved_new_text, alloc, src_perm); w_err != nil {
+	if w_err := atomic_write_file(dst_abs, moved_new_text, alloc, src_perm, canon_root); w_err != nil {
+		_remove_created_empty_dirs(created_dirs[:])
 		msg, _ := strings.concatenate({"failed to write destination file: ", os.error_string(w_err)}, alloc)
-		return .IO_Error, false, msg
+		return .IO_Error, len(created_dirs) > 0, msg
 	}
 
 	// 4. Write all modified importers atomically, tracking how many succeeded for rollback.
@@ -552,10 +859,11 @@ commit_move_atomic :: proc(
 		if plan.is_moved {
 			continue
 		}
-		if w_err := atomic_write_file(plan.abs_path, plan.new_text, alloc); w_err != nil {
-			// Roll back every importer written so far and remove newly created destination.
-			_rollback_importers(importers, written_count, alloc)
+		if w_err := atomic_write_file(plan.abs_path, plan.new_text, alloc, os.Permissions_Read_All + {.Write_User}, canon_root); w_err != nil {
+			// Roll back every importer written so far, remove dst, and remove newly created empty dirs.
+			_rollback_importers(importers, written_count, true, canon_root, alloc)
 			_ = os.remove(dst_abs)
+			_remove_created_empty_dirs(created_dirs[:])
 			msg, _ := strings.concatenate({"failed to update importer '", plan.rel_path, "': ", os.error_string(w_err), " (rolled back)"}, alloc)
 			return .IO_Error, true, msg
 		}
@@ -564,9 +872,10 @@ commit_move_atomic :: proc(
 
 	// 5. Remove original source file only AFTER destination and all importers are safely on disk.
 	if rm_err := os.remove(src_abs); rm_err != nil {
-		// Roll back all importers and remove destination while source remains intact.
-		_rollback_importers(importers, written_count, alloc)
+		// Roll back all importers, remove destination, and remove newly created empty dirs while source stays intact.
+		_rollback_importers(importers, written_count, true, canon_root, alloc)
 		_ = os.remove(dst_abs)
+		_remove_created_empty_dirs(created_dirs[:])
 		msg, _ := strings.concatenate({"failed to remove source file: ", os.error_string(rm_err), " (rolled back)"}, alloc)
 		return .IO_Error, true, msg
 	}
@@ -580,6 +889,7 @@ commit_move_atomic :: proc(
 commit_edits_atomic :: proc(
 	plans: []File_Edit_Plan,
 	alloc: mem.Allocator,
+	canon_root: string = "",
 ) -> (
 	err: Refactor_Error,
 	rollback_done: bool,
@@ -587,8 +897,8 @@ commit_edits_atomic :: proc(
 ) {
 	written_count := 0
 	for &plan in plans {
-		if w_err := atomic_write_file(plan.abs_path, plan.new_text, alloc); w_err != nil {
-			_rollback_importers(plans, written_count, alloc)
+		if w_err := atomic_write_file(plan.abs_path, plan.new_text, alloc, os.Permissions_Read_All + {.Write_User}, canon_root); w_err != nil {
+			_rollback_importers(plans, written_count, false, canon_root, alloc)
 			msg, _ := strings.concatenate({"failed to update file '", plan.rel_path, "': ", os.error_string(w_err), " (rolled back)"}, alloc)
 			return .IO_Error, true, msg
 		}
@@ -598,16 +908,22 @@ commit_edits_atomic :: proc(
 }
 
 @(private = "file")
-_rollback_importers :: proc(plans: []File_Edit_Plan, written_count: int, alloc: mem.Allocator) {
+_rollback_importers :: proc(
+	plans: []File_Edit_Plan,
+	written_count: int,
+	skip_moved: bool,
+	canon_root: string,
+	alloc: mem.Allocator,
+) {
 	restored := 0
 	for &plan in plans {
-		if plan.is_moved {
+		if skip_moved && plan.is_moved {
 			continue
 		}
 		if restored >= written_count {
 			break
 		}
-		_ = atomic_write_file(plan.abs_path, plan.old_text, alloc)
+		_ = atomic_write_file(plan.abs_path, plan.old_text, alloc, os.Permissions_Read_All + {.Write_User}, canon_root)
 		restored += 1
 	}
 }

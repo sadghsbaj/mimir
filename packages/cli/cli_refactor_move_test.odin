@@ -434,3 +434,116 @@ entry_points = ["src/lib/tasks.ts"]
 		testing.expect(t, strings.contains(c.stdout, `"type":"refactor_summary","operation":"move"`))
 	}
 }
+
+@(test)
+test_cli_refactor_move_no_verify_dash_files_syntax_refusal_rollback_and_json_escape :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	proj, tmp_err := os.make_directory_temp("", "mimir-cli-refactor-edge-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		locked_dir, _ := os.join_path({proj, "src", "locked"}, alloc)
+		if os.exists(locked_dir) {
+			_ = os.change_mode(locked_dir, os.Permissions_Default_Directory)
+		}
+		delete(locked_dir, alloc)
+		_ = os.remove_all(proj)
+		delete(proj, alloc)
+	}
+
+	_ref_write_file(
+		t,
+		proj,
+		{"mimir.toml"},
+		`[workspace]
+include = ["src/**/*"]
+ignore = ["node_modules/**", ".mimir/**"]
+threads = 1
+respect_gitignore = true
+`,
+		alloc,
+	)
+
+	// 1. `--` separator with dash-prefixed filenames (`src/-dash.ts` -> `src/-moved.ts`).
+	_ref_write_file(t, proj, {"src", "-dash.ts"}, "export const D = 1;\n", alloc)
+	_ref_write_file(t, proj, {"src", "use_dash.ts"}, "import { D } from './-dash';\nexport const u = D;\n", alloc)
+	{
+		src_cwd, _ := os.join_path({proj, "src"}, alloc)
+		defer delete(src_cwd, alloc)
+		c := _ref_run_capture({"refactor", "move", "--", "-dash.ts", "-moved.ts"}, src_cwd, alloc)
+		defer _ref_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "dash filename move failed: stderr=%s", c.stderr)
+
+		u_p, _ := os.join_path({proj, "src", "use_dash.ts"}, alloc)
+		defer delete(u_p, alloc)
+		u_b, _ := os.read_entire_file(u_p, alloc)
+		defer delete(u_b, alloc)
+		testing.expect(t, strings.contains(string(u_b), "from './-moved';"))
+	}
+
+	// 2. B7: Pre-existing syntax error in importer refuses move (exit 1, 0 bytes written) UNLESS `--no-verify` is passed!
+	_ref_write_file(t, proj, {"src", "mod.ts"}, "export const M = 1;\n", alloc)
+	_ref_write_file(t, proj, {"src", "broken.ts"}, "import { M } from './mod';\nexport const x = (;\n", alloc)
+	{
+		c_refuse := _ref_run_capture({"refactor", "move", "src/mod.ts", "src/mod2.ts"}, proj, alloc)
+		defer _ref_capture_destroy(&c_refuse)
+		testing.expect_value(t, c_refuse.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_refuse.stderr, "already contains syntax error"))
+
+		mod_p, _ := os.join_path({proj, "src", "mod.ts"}, alloc)
+		defer delete(mod_p, alloc)
+		mod2_p, _ := os.join_path({proj, "src", "mod2.ts"}, alloc)
+		defer delete(mod2_p, alloc)
+		testing.expect(t, os.exists(mod_p), "refused move must leave src intact")
+		testing.expect(t, !os.exists(mod2_p), "refused move must not create dst")
+
+		// With `--no-verify`: succeeds and marks `(unverified)`!
+		c_nv := _ref_run_capture({"refactor", "move", "src/mod.ts", "src/mod2.ts", "--no-verify"}, proj, alloc)
+		defer _ref_capture_destroy(&c_nv)
+		testing.expectf(t, c_nv.code == .Ok, "--no-verify move failed: stderr=%s", c_nv.stderr)
+		testing.expect(t, strings.contains(c_nv.stdout, "(unverified)"))
+	}
+
+	// 3. JSONL strict RFC 8259 escaping when destination filename contains quotes (`"` and `'`) — tests both M8 JS escaping and JSONL `\"` + `\\` escaping!
+	_ref_write_file(t, proj, {"src", "plain.ts"}, "export const P = 1;\n", alloc)
+	_ref_write_file(t, proj, {"src", "use_plain.ts"}, "import { P } from './plain';\nexport const p = P;\n", alloc)
+	{
+		c := _ref_run_capture({"refactor", "move", "src/plain.ts", `src/q'd"name.ts`, "--json"}, proj, alloc)
+		defer _ref_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "quoted dst move failed: stderr=%s", c.stderr)
+		lines := _expect_valid_jsonl(t, c.stdout)
+		testing.expect(t, lines >= 3, "JSONL must parse strictly with quotes and backslashes escaped")
+		testing.expect(t, strings.contains(c.stdout, `\"`))
+		testing.expect(t, strings.contains(c.stdout, `\\'`))
+	}
+
+	// 4. Mid-commit rollback via CLI returns exit 3 (`.IO_Error`) and restores earlier importers!
+	_ref_write_file(t, proj, {"src", "rb_src.ts"}, "export const R = 1;\n", alloc)
+	orig_a := "import { R } from './rb_src';\nexport const ra = R;\n"
+	_ref_write_file(t, proj, {"src", "a_rb.ts"}, orig_a, alloc)
+	_ref_write_file(t, proj, {"src", "locked", "z_rb.ts"}, "import { R } from '../rb_src';\nexport const rz = R;\n", alloc)
+	locked_dir, _ := os.join_path({proj, "src", "locked"}, alloc)
+	defer delete(locked_dir, alloc)
+	_ = os.change_mode(locked_dir, {.Read_User, .Execute_User, .Read_Group, .Execute_Group, .Read_Other, .Execute_Other})
+	defer _ = os.change_mode(locked_dir, os.Permissions_Default_Directory)
+
+	probe_ok := false
+	if probe, p_err := os.create_temp_file(locked_dir, ".probe-*"); p_err == nil {
+		p_name := os.name(probe)
+		_ = os.close(probe)
+		_ = os.remove(p_name)
+		probe_ok = true
+	}
+	if !probe_ok {
+		c_rb := _ref_run_capture({"refactor", "move", "src/rb_src.ts", "src/newdir/rb_dst.ts"}, proj, alloc)
+		defer _ref_capture_destroy(&c_rb)
+		testing.expect_value(t, c_rb.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c_rb.stderr, "rolled back"))
+
+		a_p, _ := os.join_path({proj, "src", "a_rb.ts"}, alloc)
+		defer delete(a_p, alloc)
+		a_b, _ := os.read_entire_file(a_p, alloc)
+		defer delete(a_b, alloc)
+		testing.expect_value(t, string(a_b), orig_a)
+	}
+}
+

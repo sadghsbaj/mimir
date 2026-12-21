@@ -18,7 +18,7 @@ description: >-
 
 ## 1. Core Contracts (Non-Negotiable)
 
-- **100% explicit, fail-fast, zero silent runtime defaults:** `mimir.toml` is strictly required for `validate`, `check`, `fmt`, `lint` (except `lint --list-rules`), `verify`, and `map`. Every required key in an enabled section must be specified; unknown sections or keys fail immediately.
+- **100% explicit, fail-fast, zero silent runtime defaults:** `mimir.toml` is strictly required for `validate`, `check`, `fmt`, `lint` (except `lint --list-rules`), `verify`, `map`, and `refactor`. Every required key in an enabled section must be specified; unknown sections or keys fail immediately.
 - **Modular opt-in sections:** `[workspace]` is always required. `[check]` (for `mimir check`), `[fmt]` (for `mimir fmt`), `[lint]` (for `mimir lint`), and `[map]` (optional overrides for `mimir map`, which works out-of-the-box with `[workspace]` alone) are optional.
 - **`.mimir/` is version-controlled:** Holds project assets and native Odin lint plugins (`.mimir/plugins/*.odin`, which must be explicitly listed in `[lint].plugins`; `mimir init` creates `.mimir/` with no `.gitignore` inside). **NEVER** add `.mimir/` to `.gitignore`. (`mimir map` auto-creates `.mimir/cache/.gitignore` with `*\n` to keep only the SQLite cache untracked.)
 - **AI-first deterministic output:**
@@ -49,9 +49,9 @@ description: >-
 | Exit Code | Meaning |
 |---|---|
 | `0` | Success (no errors; `mimir check`/`lint` may print warnings when `warnings_as_errors = false`; `mimir map find`/`refs`/`callers`/`impact` with 0 matches still exit `0`). |
-| `1` | Diagnostics or query/validation errors (type/syntax/framework/lint errors, warnings when `warnings_as_errors = true`, unformatted files under `fmt --check`/`--diff`, invalid/oversized `mimir.toml`, or `mimir map` target not found, ambiguous bare target, SQL rejected/timeout/error, or `--no-sync` with missing index). |
-| `2` | CLI usage error, missing `mimir.toml`, missing `[check]`/`[fmt]`/`[lint]` section, missing target path/`tsconfig`/`lib_dir`, path escaping `project_root` in `map`, unsupported `--stdin` dialect, plugin setup/registration failure (`X17101..X17106`), or missing/invalid/existing template during `init`. |
-| `3` | I/O or internal error (filesystem read/write failure, SQLite lock/DB error, OOM). |
+| `1` | Diagnostics or query/validation errors (type/syntax/framework/lint errors, warnings when `warnings_as_errors = true`, unformatted files under `fmt --check`/`--diff`, invalid/oversized `mimir.toml`, `mimir refactor` precondition/verification failure, or `mimir map` target not found, ambiguous bare target, SQL rejected/timeout/error, or `--no-sync` with missing index). |
+| `2` | CLI usage error, missing `mimir.toml`, missing `[check]`/`[fmt]`/`[lint]` section, missing target path/`tsconfig`/`lib_dir`, path escaping `project_root` in `map`/`refactor`, unsupported `--stdin` dialect, plugin setup/registration failure (`X17101..X17106`), or missing/invalid/existing template during `init`. |
+| `3` | I/O or internal error (filesystem read/write failure, atomic refactor rollback on mid-commit I/O error, SQLite lock/DB error, OOM). |
 
 ## 3. Standard Agent Recipes
 

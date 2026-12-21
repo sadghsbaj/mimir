@@ -608,3 +608,466 @@ test_move_dry_run_and_safety_refusals :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_rollback_move_and_edits_atomic_on_mid_commit_failure :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	proj, tmp_err := os.make_directory_temp("", "mimir-refactor-rb-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		// Restore writable perms before recursive cleanup.
+		locked_dir, _ := os.join_path({proj, "src", "locked"}, alloc)
+		if os.exists(locked_dir) {
+			_ = os.change_mode(locked_dir, os.Permissions_Default_Directory)
+		}
+		delete(locked_dir, alloc)
+		_ = os.remove_all(proj)
+		delete(proj, alloc)
+	}
+
+	cfg := _make_workspace_cfg(t, proj, _BASIC_MIMIR_TOML)
+	defer config.config_destroy(&cfg)
+
+	orig_src := "export const VAL = 7;\n"
+	orig_a := "import { VAL } from './target';\nexport const a = VAL;\n"
+	orig_b := "import { VAL } from '../target';\nexport const b = VAL;\n"
+
+	_write_test_file(t, proj, {"src", "target.ts"}, orig_src)
+	_write_test_file(t, proj, {"src", "a_imp.ts"}, orig_a)
+	_write_test_file(t, proj, {"src", "locked", "z_imp.ts"}, orig_b)
+
+	// Make `src/locked` read-only (0555) so updating `z_imp.ts` (2nd importer after `a_imp.ts`) fails mid-commit!
+	locked_dir, _ := os.join_path({proj, "src", "locked"}, alloc)
+	defer delete(locked_dir, alloc)
+	mode_err := os.change_mode(locked_dir, {.Read_User, .Execute_User, .Read_Group, .Execute_Group, .Read_Other, .Execute_Other})
+	testing.expect_value(t, mode_err, nil)
+	defer _ = os.change_mode(locked_dir, os.Permissions_Default_Directory)
+
+	// Skip rollback permission test only if running as root (uid 0 bypasses 0555 dir perms).
+	probe_ok := false
+	if probe, p_err := os.create_temp_file(locked_dir, ".probe-*"); p_err == nil {
+		p_name := os.name(probe)
+		_ = os.close(probe)
+		_ = os.remove(p_name)
+		probe_ok = true
+	}
+	if !probe_ok {
+		res, err := refactor_move(Move_Options{
+			project_root = proj,
+			cwd          = proj,
+			src          = "src/target.ts",
+			dst          = "src/brand/new/dir/target.ts",
+			cfg          = &cfg,
+			threads      = 1,
+		}, alloc)
+		defer move_result_destroy(&res)
+
+		testing.expect_value(t, err, Refactor_Error.IO_Error)
+		testing.expect(t, res.rollback_done, "mid-commit I/O error must report rollback_done=true")
+
+		// 1st importer MUST be restored verbatim!
+		got_a := _read_test_file(t, proj, {"src", "a_imp.ts"})
+		defer delete(got_a, alloc)
+		testing.expect_value(t, got_a, orig_a)
+
+		// Source MUST remain intact!
+		testing.expect(t, _path_exists_test(proj, {"src", "target.ts"}), "src must remain intact after rollback")
+
+		// Destination AND newly created empty ancestor directories (`src/brand/...`) MUST be removed!
+		testing.expect(t, !_path_exists_test(proj, {"src", "brand", "new", "dir", "target.ts"}), "dst must be removed on rollback")
+		testing.expect(t, !_path_exists_test(proj, {"src", "brand"}), "newly created empty parent dirs must be cleaned up on rollback")
+
+		// Direct test of `commit_edits_atomic` rollback (including `is_moved = true` plan item — M2!).
+		a_abs, _ := os.join_path({proj, "src", "a_imp.ts"}, alloc)
+		defer delete(a_abs, alloc)
+		z_abs, _ := os.join_path({proj, "src", "locked", "z_imp.ts"}, alloc)
+		defer delete(z_abs, alloc)
+
+		plans := [2]File_Edit_Plan{
+			{rel_path = "src/a_imp.ts", abs_path = a_abs, old_text = orig_a, new_text = "// mutated\n", is_moved = true},
+			{rel_path = "src/locked/z_imp.ts", abs_path = z_abs, old_text = orig_b, new_text = "// fail\n", is_moved = false},
+		}
+		ce_err, ce_rb, ce_detail := commit_edits_atomic(plans[:], alloc, proj)
+		if len(ce_detail) > 0 {
+			delete(ce_detail, alloc)
+		}
+		testing.expect_value(t, ce_err, Refactor_Error.IO_Error)
+		testing.expect(t, ce_rb, "commit_edits_atomic must roll back on mid-commit failure")
+
+		got_a2 := _read_test_file(t, proj, {"src", "a_imp.ts"})
+		defer delete(got_a2, alloc)
+		testing.expect_value(t, got_a2, orig_a)
+	}
+}
+
+@(test)
+test_move_all_specifier_forms_and_templates :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	proj, tmp_err := os.make_directory_temp("", "mimir-refactor-forms-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(proj)
+		delete(proj, alloc)
+	}
+
+	cfg := _make_workspace_cfg(t, proj, _BASIC_MIMIR_TOML)
+	defer config.config_destroy(&cfg)
+
+	_write_test_file(t, proj, {"src", "foo.ts"}, "export const a = 1;\nexport const b = 2;\n")
+	_write_test_file(t, proj, {"src", "defs.d.ts"}, "export interface D { id: string; }\n")
+	_write_test_file(t, proj, {"src", "a.css"}, ".x { color: red; }\n")
+	_write_test_file(
+		t,
+		proj,
+		{"src", "consumer.ts"},
+		"export { a } from './foo';\n" +
+		"export * as ns from './foo';\n" +
+		"import type { D } from './defs.js';\n" +
+		"const cjs = require('./foo');\n" +
+		"const cjsTpl = require(`./foo`);\n" +
+		"export async function loadAll(): Promise<D | undefined> {\n" +
+		"\tconst m1 = await import('./foo');\n" +
+		"\tconst m2 = await import(`./foo`);\n" +
+		"\tvoid cjs; void cjsTpl; void m1; void m2;\n" +
+		"\treturn undefined;\n" +
+		"}\n",
+	)
+	_write_test_file(
+		t,
+		proj,
+		{"src", "Lazy.svelte"},
+		"{#await import('./foo')}\n\t<p>loading</p>\n{:then mod}\n\t<p>{mod.a}</p>\n{/await}\n",
+	)
+	_write_test_file(
+		t,
+		proj,
+		{"src", "View.astro"},
+		"---\nconst x = 1;\n---\n<div>{x}</div>\n<script src=\"./foo.ts\"></script>\n<script>\nimport { b } from './foo';\nconsole.log(b);\n</script>\n",
+	)
+	_write_test_file(
+		t,
+		proj,
+		{"src", "sheet.css"},
+		"@import url(./a.css);\n@import \"a.css\";\nbody { margin: 0; }\n",
+	)
+
+	// 1. Move `src/foo.ts` -> `src/sub/bar.ts` (tests require, export {}, export * as, dynamic import, template literal, Svelte {#await}, Astro <script> & <script src>).
+	{
+		res, err := refactor_move(Move_Options{
+			project_root = proj,
+			cwd          = proj,
+			src          = "src/foo.ts",
+			dst          = "src/sub/bar.ts",
+			cfg          = &cfg,
+			threads      = 1,
+		}, alloc)
+		defer move_result_destroy(&res)
+		testing.expect_value(t, err, Refactor_Error.None)
+
+		cons := _read_test_file(t, proj, {"src", "consumer.ts"})
+		defer delete(cons, alloc)
+		testing.expect(t, strings.contains(cons, "export { a } from './sub/bar';"))
+		testing.expect(t, strings.contains(cons, "export * as ns from './sub/bar';"))
+		testing.expect(t, strings.contains(cons, "require('./sub/bar')"))
+		testing.expect(t, strings.contains(cons, "require(`./sub/bar`)"))
+		testing.expect(t, strings.contains(cons, "import('./sub/bar')"))
+		testing.expect(t, strings.contains(cons, "import(`./sub/bar`)"))
+
+		sv := _read_test_file(t, proj, {"src", "Lazy.svelte"})
+		defer delete(sv, alloc)
+		testing.expect(t, strings.contains(sv, "{#await import('./sub/bar')}"))
+
+		as := _read_test_file(t, proj, {"src", "View.astro"})
+		defer delete(as, alloc)
+		testing.expect(t, strings.contains(as, "<script src=\"./sub/bar.ts\"></script>"))
+		testing.expect(t, strings.contains(as, "import { b } from './sub/bar';"))
+	}
+
+	// 2. Move `.d.ts` imported with NodeNext `.js` extension (M7!).
+	{
+		res, err := refactor_move(Move_Options{
+			project_root = proj,
+			cwd          = proj,
+			src          = "src/defs.d.ts",
+			dst          = "src/types/defs.d.ts",
+			cfg          = &cfg,
+			threads      = 1,
+		}, alloc)
+		defer move_result_destroy(&res)
+		testing.expect_value(t, err, Refactor_Error.None)
+
+		cons := _read_test_file(t, proj, {"src", "consumer.ts"})
+		defer delete(cons, alloc)
+		testing.expect(t, strings.contains(cons, "import type { D } from './types/defs.js';"))
+	}
+
+	// 3. Move CSS into path with space -> unquoted `url(./a.css)` auto-quotes safely (M8!) and bare `@import "a.css"` rewrites!
+	{
+		res, err := refactor_move(Move_Options{
+			project_root = proj,
+			cwd          = proj,
+			src          = "src/a.css",
+			dst          = "src/my styles/a.css",
+			cfg          = &cfg,
+			threads      = 1,
+		}, alloc)
+		defer move_result_destroy(&res)
+		testing.expect_value(t, err, Refactor_Error.None)
+
+		sheet := _read_test_file(t, proj, {"src", "sheet.css"})
+		defer delete(sheet, alloc)
+		testing.expect(t, strings.contains(sheet, "@import url(\"./my styles/a.css\");"))
+		testing.expect(t, strings.contains(sheet, "@import \"my styles/a.css\";"))
+	}
+}
+
+@(test)
+test_move_path_topologies_unbarrel_components_and_self_imports :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	proj, tmp_err := os.make_directory_temp("", "mimir-refactor-topo-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(proj)
+		delete(proj, alloc)
+	}
+
+	cfg := _make_workspace_cfg(t, proj, _BASIC_MIMIR_TOML)
+	defer config.config_destroy(&cfg)
+
+	_write_test_file(
+		t,
+		proj,
+		{"tsconfig.json"},
+		"{\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"@lib/*\": [\"src/lib/*\"],\n      \"@domain/*\": [\"src/domain/*\"]\n    }\n  }\n}\n",
+	)
+
+	// 1. B1 regression: `src/utils/index.ts` -> `src/utils.ts` imported from `src/utils/helper.ts` (`'.'` -> `'../utils'`, NEVER `'.'`!).
+	_write_test_file(t, proj, {"src", "utils", "index.ts"}, "export const U = 1;\n")
+	_write_test_file(t, proj, {"src", "utils", "helper.ts"}, "import { U } from '.';\nexport const h = U;\n")
+	{
+		res, err := refactor_move(Move_Options{
+			project_root = proj,
+			cwd          = proj,
+			src          = "src/utils/index.ts",
+			dst          = "src/utils.ts",
+			cfg          = &cfg,
+			threads      = 1,
+		}, alloc)
+		defer move_result_destroy(&res)
+		testing.expect_value(t, err, Refactor_Error.None)
+
+		helper := _read_test_file(t, proj, {"src", "utils", "helper.ts"})
+		defer delete(helper, alloc)
+		testing.expect_value(t, helper, "import { U } from '../utils';\nexport const h = U;\n")
+	}
+
+	// 2. Sibling rename (`src/lib/tasks.ts` -> `src/lib/jobs.ts`) + self-import via `@lib/tasks` (B5!) + circular `a <-> b`.
+	_write_test_file(
+		t,
+		proj,
+		{"src", "lib", "tasks.ts"},
+		"import type { SelfT } from '@lib/tasks';\nimport { other } from './other';\nexport type SelfT = number;\nexport const t = other;\n",
+	)
+	_write_test_file(t, proj, {"src", "lib", "other.ts"}, "import type { SelfT } from './tasks';\nexport const other: SelfT = 1;\n")
+	{
+		res, err := refactor_move(Move_Options{
+			project_root = proj,
+			cwd          = proj,
+			src          = "src/lib/tasks.ts",
+			dst          = "src/lib/jobs.ts",
+			cfg          = &cfg,
+			threads      = 1,
+		}, alloc)
+		defer move_result_destroy(&res)
+		testing.expect_value(t, err, Refactor_Error.None)
+
+		jobs := _read_test_file(t, proj, {"src", "lib", "jobs.ts"})
+		defer delete(jobs, alloc)
+		testing.expect(t, strings.contains(jobs, "from '@lib/jobs';"))
+		testing.expect(t, strings.contains(jobs, "from './other';"))
+
+		other := _read_test_file(t, proj, {"src", "lib", "other.ts"})
+		defer delete(other, alloc)
+		testing.expect(t, strings.contains(other, "from './jobs';"))
+	}
+
+	// 3. Deep child <-> parent (`src/a/b/c.ts` -> `src/c.ts` -> `src/a/b/c.ts`).
+	_write_test_file(t, proj, {"src", "a", "b", "c.ts"}, "export const C = 3;\n")
+	_write_test_file(t, proj, {"src", "a", "b", "use_c.ts"}, "import { C } from './c';\nexport const v = C;\n")
+	{
+		r1, e1 := refactor_move(Move_Options{project_root = proj, cwd = proj, src = "src/a/b/c.ts", dst = "src/c.ts", cfg = &cfg, threads = 1}, alloc)
+		defer move_result_destroy(&r1)
+		testing.expect_value(t, e1, Refactor_Error.None)
+		u1 := _read_test_file(t, proj, {"src", "a", "b", "use_c.ts"})
+		defer delete(u1, alloc)
+		testing.expect_value(t, u1, "import { C } from '../../c';\nexport const v = C;\n")
+
+		r2, e2 := refactor_move(Move_Options{project_root = proj, cwd = proj, src = "src/c.ts", dst = "src/a/b/c.ts", cfg = &cfg, threads = 1}, alloc)
+		defer move_result_destroy(&r2)
+		testing.expect_value(t, e2, Refactor_Error.None)
+		u2 := _read_test_file(t, proj, {"src", "a", "b", "use_c.ts"})
+		defer delete(u2, alloc)
+		testing.expect_value(t, u2, "import { C } from './c';\nexport const v = C;\n")
+	}
+
+	// 4. Moving `.svelte` and `.astro` components preserves explicit extensions.
+	_write_test_file(t, proj, {"src", "ui", "Btn.svelte"}, "<button>go</button>\n")
+	_write_test_file(t, proj, {"src", "ui", "Card.astro"}, "---\n---\n<div>card</div>\n")
+	_write_test_file(t, proj, {"src", "App.svelte"}, "<script>\nimport Btn from './ui/Btn.svelte';\n</script>\n<Btn />\n")
+	_write_test_file(t, proj, {"src", "Page.astro"}, "---\nimport Card from './ui/Card.astro';\n---\n<Card />\n")
+	{
+		rs, es := refactor_move(Move_Options{project_root = proj, cwd = proj, src = "src/ui/Btn.svelte", dst = "src/components/Btn.svelte", cfg = &cfg, threads = 1}, alloc)
+		defer move_result_destroy(&rs)
+		testing.expect_value(t, es, Refactor_Error.None)
+		app := _read_test_file(t, proj, {"src", "App.svelte"})
+		defer delete(app, alloc)
+		testing.expect(t, strings.contains(app, "from './components/Btn.svelte';"))
+
+		ra, ea := refactor_move(Move_Options{project_root = proj, cwd = proj, src = "src/ui/Card.astro", dst = "src/components/Card.astro", cfg = &cfg, threads = 1}, alloc)
+		defer move_result_destroy(&ra)
+		testing.expect_value(t, ea, Refactor_Error.None)
+		page := _read_test_file(t, proj, {"src", "Page.astro"})
+		defer delete(page, alloc)
+		testing.expect(t, strings.contains(page, "from './components/Card.astro';"))
+	}
+}
+
+@(test)
+test_move_monorepo_readonly_cache_and_symlink_src_refusal :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	outer, tmp_err := os.make_directory_temp("", "mimir-refactor-mono-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		cache_dir, _ := os.join_path({outer, "proj", ".mimir", "cache"}, alloc)
+		if os.exists(cache_dir) {
+			_ = os.change_mode(cache_dir, os.Permissions_Default_Directory)
+		}
+		delete(cache_dir, alloc)
+		_ = os.remove_all(outer)
+		delete(outer, alloc)
+	}
+
+	proj, _ := os.join_path({outer, "proj"}, alloc)
+	defer delete(proj, alloc)
+	_write_test_file(t, outer, {"ext.ts"}, "export const EXT = 1;\n")
+
+	mono_toml := `[workspace]
+include = ["packages/**/*"]
+ignore = ["node_modules/**", ".mimir/**"]
+threads = 1
+respect_gitignore = true
+
+[check]
+tsconfig = "tsconfig.json"
+lib_dir = ""
+svelte = true
+astro = false
+jsx = false
+skip_lib_check = true
+warnings_as_errors = false
+`
+	cfg := _make_workspace_cfg(t, proj, mono_toml)
+	defer config.config_destroy(&cfg)
+
+	// Root tsconfig has NO `@web/*` alias, while `packages/web/tsconfig.json` defines `@web/*` and `@web-dom/*` (B4!).
+	_write_test_file(t, proj, {"tsconfig.json"}, "{\"compilerOptions\":{\"strict\":true}}\n")
+	_write_test_file(
+		t,
+		proj,
+		{"packages", "web", "tsconfig.json"},
+		"{\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"@web/*\": [\"src/lib/*\"],\n      \"@web-dom/*\": [\"src/domain/*\"]\n    }\n  }\n}\n",
+	)
+	_write_test_file(t, proj, {"packages", "web", "src", "lib", "api.ts"}, "export const API = 1;\n")
+	_write_test_file(
+		t,
+		proj,
+		{"packages", "web", "src", "app.ts"},
+		"import { API } from '@web/api';\nimport { API as API2 } from '$lib/api';\nexport const total = API + API2;\n",
+	)
+
+	// 1. B2: Symlink `<src>` inside project_root -> refused with `.Source_Not_Regular`, real target untouched!
+	real_api, _ := os.join_path({proj, "packages", "web", "src", "lib", "api.ts"}, alloc)
+	defer delete(real_api, alloc)
+	sym_in, _ := os.join_path({proj, "packages", "web", "src", "lib", "api_link.ts"}, alloc)
+	defer delete(sym_in, alloc)
+	if os.symlink(real_api, sym_in) == nil {
+		rs, es := refactor_move(Move_Options{
+			project_root = proj,
+			cwd          = proj,
+			src          = "packages/web/src/lib/api_link.ts",
+			dst          = "packages/web/src/lib/moved_link.ts",
+			cfg          = &cfg,
+			threads      = 1,
+		}, alloc)
+		defer move_result_destroy(&rs)
+		testing.expect_value(t, es, Refactor_Error.Source_Not_Regular)
+		testing.expect(t, os.exists(real_api), "symlink refusal must leave real target file intact")
+		_ = os.remove(sym_in)
+	}
+
+	// B2: Symlink `<src>` pointing outside project_root -> refused with `.Path_Escape`!
+	ext_abs, _ := os.join_path({outer, "ext.ts"}, alloc)
+	defer delete(ext_abs, alloc)
+	sym_out, _ := os.join_path({proj, "packages", "web", "src", "lib", "ext_link.ts"}, alloc)
+	defer delete(sym_out, alloc)
+	if os.symlink(ext_abs, sym_out) == nil {
+		rs, es := refactor_move(Move_Options{
+			project_root = proj,
+			cwd          = proj,
+			src          = "packages/web/src/lib/ext_link.ts",
+			dst          = "packages/web/src/lib/stolen.ts",
+			cfg          = &cfg,
+			threads      = 1,
+		}, alloc)
+		defer move_result_destroy(&rs)
+		testing.expect_value(t, es, Refactor_Error.Path_Escape)
+		testing.expect(t, os.exists(ext_abs), "outside target must remain intact")
+		_ = os.remove(sym_out)
+	}
+
+	// 2. B4 + M5: Move under monorepo subpackage `tsconfig.json` (`@web/api` -> `@web-dom/api`, `$lib/api` -> relative `./domain/api` when moved out of `src/lib`!).
+	{
+		res, err := refactor_move(Move_Options{
+			project_root = proj,
+			cwd          = proj,
+			src          = "packages/web/src/lib/api.ts",
+			dst          = "packages/web/src/domain/api.ts",
+			cfg          = &cfg,
+			threads      = 1,
+		}, alloc)
+		defer move_result_destroy(&res)
+		testing.expect_value(t, err, Refactor_Error.None)
+
+		app := _read_test_file(t, proj, {"packages", "web", "src", "app.ts"})
+		defer delete(app, alloc)
+		testing.expect(t, strings.contains(app, "from '@web-dom/api';"))
+		testing.expect(t, strings.contains(app, "from './domain/api';"))
+	}
+
+	// 3. B3: Read-only `.mimir/cache` (`0555`) with brand-new importer added right before move -> falls back to walk cleanly!
+	cache_dir, _ := os.join_path({proj, ".mimir", "cache"}, alloc)
+	defer delete(cache_dir, alloc)
+	testing.expect(t, os.is_directory(cache_dir), "map cache should exist after first move")
+	_ = os.change_mode(cache_dir, {.Read_User, .Execute_User, .Read_Group, .Execute_Group, .Read_Other, .Execute_Other})
+	defer _ = os.change_mode(cache_dir, os.Permissions_Default_Directory)
+
+	// Add brand-new importer AFTER cache became read-only!
+	_write_test_file(t, proj, {"packages", "web", "src", "fresh_imp.ts"}, "import { API } from './domain/api';\nexport const f = API;\n")
+	{
+		res, err := refactor_move(Move_Options{
+			project_root = proj,
+			cwd          = proj,
+			src          = "packages/web/src/domain/api.ts",
+			dst          = "packages/web/src/lib/api2.ts",
+			cfg          = &cfg,
+			threads      = 1,
+		}, alloc)
+		defer move_result_destroy(&res)
+		testing.expect_value(t, err, Refactor_Error.None)
+
+		fresh := _read_test_file(t, proj, {"packages", "web", "src", "fresh_imp.ts"})
+		defer delete(fresh, alloc)
+		testing.expect(t, strings.contains(fresh, "from './lib/api2';"))
+	}
+}
+
