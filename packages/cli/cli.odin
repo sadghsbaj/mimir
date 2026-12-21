@@ -32,6 +32,7 @@ Command_Id :: enum u8 {
 	Check,
 	Fmt,
 	Lint,
+	Map,
 	Validate,
 	Init,
 	Schema,
@@ -51,7 +52,7 @@ Command_Meta :: struct {
 
 // Single source of truth for registered CLI commands (read-only, zero mutable globals).
 @(rodata)
-REGISTERED_COMMANDS := [9]Command_Meta{
+REGISTERED_COMMANDS := [10]Command_Meta{
 	{
 		id      = .Check,
 		name    = "check",
@@ -102,6 +103,29 @@ REGISTERED_COMMANDS := [9]Command_Meta{
 			"  -h, --help       Show help\n",
 	},
 	{
+		id      = .Map,
+		name    = "map",
+		summary = "Query auto-synced codebase symbol, call, and dependency map",
+		usage   = "mimir map [path|outline|find|refs|callers|impact|sql|status|rebuild] [args] [flags]",
+		details = "subcommands:\n" +
+			"  [path]              Overview: counts, dirs, entries, hubs, top exports (--depth, --limit, --lang)\n" +
+			"  outline <file|dir>  File/dir symbol outline (--exported, --locals, --kind, --depth, --limit)\n" +
+			"  find <query>        Ranked symbol search (--kind, --exported, --in, --exact, --limit)\n" +
+			"  refs <target>       Exact + heuristic refs (--kind, --exact-only, --all, --in, --limit)\n" +
+			"  callers <target>    Cycle-safe call graph (--direction in|out, --depth, --include-heuristic, --limit)\n" +
+			"  impact <file|sym>   Reverse dependency blast radius (--depth, --runtime-only, --limit)\n" +
+			"  sql \"<SELECT ...>\"  Sandboxed read-only SQL/FTS5 query (--format compact|tsv|json, --limit, --timeout-ms)\n" +
+			"  status              Non-mutating index health & staleness check\n" +
+			"  rebuild             Force atomic full cold rebuild of index\n" +
+			"targets: file:line[:col], file#qualname, or bare symbol (run 'mimir map <subcommand> --help')\n" +
+			"shared flags:\n" +
+			"  --config <path>  Explicit path to mimir.toml\n" +
+			"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
+			"  --json           Output strict RFC 8259 JSONL\n" +
+			"  --no-sync        Require existing index; exit 1 if missing\n" +
+			"  -h, --help       Show help\n",
+	},
+	{
 		id      = .Validate,
 		name    = "validate",
 		summary = "Validate mimir.toml against strict schema",
@@ -126,7 +150,7 @@ REGISTERED_COMMANDS := [9]Command_Meta{
 		name    = "schema",
 		summary = "Print strict mimir.toml schema [section]",
 		usage   = "mimir schema [section]",
-		details = "sections: workspace, check, fmt, lint, overrides (omit for all)\n" +
+		details = "sections: workspace, check, fmt, lint, map, overrides (omit for all)\n" +
 			"flags:\n" +
 			"  -h, --help  Show help\n",
 	},
@@ -282,6 +306,8 @@ _dispatch_command :: proc(
 		return _cmd_fmt(args, io_ctx, allocator)
 	case .Lint:
 		return _cmd_lint(args, io_ctx, allocator)
+	case .Map:
+		return _cmd_map(args, io_ctx, allocator)
 	case .Validate:
 		return _cmd_validate(args, io_ctx, allocator)
 	case .Init:

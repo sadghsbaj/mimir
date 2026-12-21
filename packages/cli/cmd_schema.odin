@@ -30,7 +30,7 @@ _cmd_schema :: proc(args: []string, io_ctx: Run_IO) -> Exit_Code {
 			io_ctx.stderr,
 			"error: unknown schema section '",
 			section,
-			"'; valid sections: workspace, check, fmt, lint, overrides",
+			"'; valid sections: workspace, check, fmt, lint, map, overrides",
 		)
 		return .Usage_Or_Config
 	}

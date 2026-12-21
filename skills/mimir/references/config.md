@@ -10,7 +10,7 @@
 
 ## 2. Strict Schema Reference
 
-Run `mimir schema [workspace|check|fmt|lint|overrides]` anytime to inspect the active binary's exact schema.
+Run `mimir schema [workspace|check|fmt|lint|map|overrides]` anytime to inspect the active binary's exact schema.
 
 ### `[workspace]` (required)
 
@@ -65,6 +65,18 @@ Required only when running `mimir lint` (except `--list-rules`). Strict-by-defau
 | `plugins` | `string[]` | yes | no | Explicit project-relative `.odin` custom lint plugin paths (`[]` allowed; no absolute paths, no `..`, must end in `.odin`). |
 | `warnings_as_errors` | `bool` | yes | yes | Promote lint warnings to hard errors (exit `1`). |
 | `rules` | `table<string, "off"\|"warn"\|"error">` | **no** | yes | Optional `[lint.rules]` per-rule or domain-glob severity overrides (e.g. `"no-explicit-any" = "off"`, `"perf/*" = "error"`). |
+
+### `[map]` (optional; not overridable)
+
+Optional configuration for `mimir map`. Unlike `[check]`/`[fmt]`/`[lint]`, `mimir map` works out-of-the-box with `[workspace]` alone; every key inside `[map]` is also optional and falls back to its canonical default when omitted.
+
+| Key | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `cache_dir` | `string` | no | `".mimir/cache"` | Project-relative cache directory for `index.v1.sqlite`, `index.v1.lock`, and auto-generated `.gitignore` (`*\n`). Must stay inside `project_root` (no absolute path, no `..`). |
+| `include_locals` | `bool` | no | `false` | Index non-callable block-local variables (`const`/`let`/`var`). Callable/enclosing local helpers are always indexed for accurate `callers` chains. |
+| `max_file_size` | `int[1024..67108864]` | no | `4194304` (4 MiB) | Maximum file size in bytes to index (larger files are skipped and counted in `caveats.skipped_large`). |
+| `test_patterns` | `glob[]` | no | `["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]` | Globs marking files with `is_test = 1` for `impact` and overview reporting. |
+| `entry_points` | `glob[]` | no | `[]` | Extra entry-point globs marked with `is_entry = 1` (combined with auto-detected entry files). |
 
 ### `[[overrides]]` (optional array of tables)
 
@@ -205,8 +217,8 @@ TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9
 | `X9101` | `config.not_found` | `mimir.toml` not found (discovery or explicit `--config`). |
 | `X9102` | `config.io_error` | Failed to stat, read, or write config/template/directory. |
 | `X9103` | `config.too_large` | File exceeds 1 MiB (`1048576` bytes) limit. |
-| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `fmt`, `lint`, `overrides`). |
-| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[[overrides]]`, `[overrides.check]`, `[overrides.fmt]`, or `[overrides.lint]`. |
+| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `fmt`, `lint`, `map`, `overrides`). |
+| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[map]`, `[[overrides]]`, `[overrides.check]`, `[overrides.fmt]`, or `[overrides.lint]`. |
 | `X9106` | `config.missing_section` | Required `[workspace]` section missing. |
 | `X9107` | `config.missing_key` | Required key missing in a section or override entry. |
 | `X9108` | `config.type_mismatch` | Value has wrong TOML type (e.g. string instead of bool/int/table/array) or invalid enum value. |
@@ -215,7 +227,7 @@ TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9
 | `X9111` | `config.invalid_override` | Non-table override entry, empty `overrides.files`, or non-overridable key (`tsconfig`, `lib_dir`, `unused`, `plugins`, `entry_points`, `ignore_words`). |
 | `X9112` | `config.template_not_found` / `config.template_error` | Missing or invalid template path during `mimir init`. |
 | `X9113` | `config.already_exists` | `./mimir.toml` already exists without `--force`. |
-| `X9114` | `config.invalid_path` | Invalid project-relative path in `[lint].plugins` (must end in `.odin`) or `[fmt]` / `[overrides.fmt]` `import_order`/`css_order` (must be `""` or relative `.toml` without `..`). |
+| `X9114` | `config.invalid_path` | Invalid project-relative path in `[lint].plugins` (must end in `.odin`), `[map].cache_dir` (must be relative inside `project_root`), or `[fmt]` / `[overrides.fmt]` `import_order`/`css_order` (must be `""` or relative `.toml` without `..`). |
 | `X9201` | `fmt.css_order_outdated` | Non-fatal `stderr` notice emitted by `mimir fmt` and `mimir validate` when configured `css_order` omits standard CSS properties (run `mimir fmt order diff` or `mimir fmt order sync`). |
 
 **Typo suggestions (`X9104` / `X9105`):** Unknown section or key names within case-insensitive Levenshtein distance `<= 2` of a valid key emit `hint="Did you mean \"<key>\"?"` plus a suggestion `Fix_Edit` (`fix?=start..end:"<key>"` in compact mode; `"fix":{"k":"sug","e":[[start,end,"<key>"]]}` in `--json`).

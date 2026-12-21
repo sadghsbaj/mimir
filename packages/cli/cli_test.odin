@@ -132,6 +132,7 @@ test_version_help_and_unknown_args :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(c.stdout, "check"))
 		testing.expect(t, strings.contains(c.stdout, "fmt"))
 		testing.expect(t, strings.contains(c.stdout, "lint"))
+		testing.expect(t, strings.contains(c.stdout, "map"))
 		testing.expect(t, strings.contains(c.stdout, "validate"))
 		testing.expect(t, strings.contains(c.stdout, "init"))
 		testing.expect(t, strings.contains(c.stdout, "schema"))
@@ -141,7 +142,7 @@ test_version_help_and_unknown_args :: proc(t: ^testing.T) {
 	}
 
 	// Per-command help
-	for cmd in ([?]string{"check", "fmt", "lint", "validate", "init", "schema", "skill", "version"}) {
+	for cmd in ([?]string{"check", "fmt", "lint", "map", "validate", "init", "schema", "skill", "version"}) {
 		c1 := _run_capture({"help", cmd}, ".", alloc)
 		defer _capture_destroy(&c1)
 		testing.expect_value(t, c1.code, Exit_Code.Ok)
@@ -228,6 +229,7 @@ test_schema_command :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(c.stdout, "[workspace]"))
 		testing.expect(t, strings.contains(c.stdout, "[check]"))
 		testing.expect(t, strings.contains(c.stdout, "[fmt]"))
+		testing.expect(t, strings.contains(c.stdout, "[map]"))
 		testing.expect(t, strings.contains(c.stdout, "[[overrides]]"))
 		testing.expect_value(t, len(c.stderr), 0)
 	}
@@ -257,6 +259,17 @@ test_schema_command :: proc(t: ^testing.T) {
 		defer _capture_destroy(&c)
 		testing.expect_value(t, c.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c.stdout, "[check]"))
+		testing.expect(t, !strings.contains(c.stdout, "[workspace]"))
+	}
+
+	// Single section: map
+	{
+		c := _run_capture({"schema", "map"}, ".", alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "[map]"))
+		testing.expect(t, strings.contains(c.stdout, "cache_dir"))
+		testing.expect(t, strings.contains(c.stdout, "include_locals"))
 		testing.expect(t, !strings.contains(c.stdout, "[workspace]"))
 	}
 
@@ -904,7 +917,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (7 files: 7 written, 0 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 3 written, 0 unchanged, 0 removed)\n",
 		)
 
@@ -920,6 +933,8 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(lint_md_path, alloc)
 		plug_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "plugins.md"}, alloc)
 		defer delete(plug_md_path, alloc)
+		map_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "map.md"}, alloc)
+		defer delete(map_md_path, alloc)
 		manifest_path, _ := os.join_path({proj, ".agents", "skills", "mimir", ".mimir-skill-manifest"}, alloc)
 		defer delete(manifest_path, alloc)
 
@@ -953,13 +968,18 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(plug_bytes, alloc)
 		testing.expect_value(t, string(plug_bytes), EMBEDDED_SKILL_FILES[5].content)
 
+		map_bytes, r4d := os.read_entire_file(map_md_path, alloc)
+		testing.expect_value(t, r4d, nil)
+		defer delete(map_bytes, alloc)
+		testing.expect_value(t, string(map_bytes), EMBEDDED_SKILL_FILES[6].content)
+
 		mf_bytes, r5 := os.read_entire_file(manifest_path, alloc)
 		testing.expect_value(t, r5, nil)
 		defer delete(mf_bytes, alloc)
 		testing.expect_value(
 			t,
 			string(mf_bytes),
-			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\n",
+			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\n",
 		)
 
 		// Verify embedded `odin-modern` skill files and manifest were provisioned identically.
@@ -1006,7 +1026,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 0 written, 6 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (7 files: 0 written, 7 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 	}
@@ -1023,7 +1043,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		t,
 		proj,
 		{".agents", "skills", "mimir", ".mimir-skill-manifest"},
-		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
+		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
 		alloc,
 	)
 
@@ -1035,7 +1055,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 0 written, 6 unchanged, 1 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (7 files: 0 written, 7 unchanged, 1 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 
@@ -1069,11 +1089,11 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			string(mf_bytes),
-			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\n",
+			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\n",
 		)
 	}
 
-	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 5 unchanged, 0 removed).
+	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 6 unchanged, 0 removed).
 	_write_file(t, proj, {".agents", "skills", "mimir", "SKILL.md"}, "# outdated old skill\n", alloc)
 	{
 		c := _run_capture({"skill", "sync"}, proj, alloc)
@@ -1082,7 +1102,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 1 written, 5 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (7 files: 1 written, 6 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 
@@ -1103,7 +1123,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .claude/skills/mimir (7 files: 7 written, 0 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .claude/skills/odin-modern (3 files: 3 written, 0 unchanged, 0 removed)\n",
 		)
 
@@ -1127,6 +1147,10 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(claude_plug, alloc)
 		testing.expect(t, os.is_file(claude_plug))
 
+		claude_map, _ := os.join_path({proj, ".claude", "skills", "mimir", "references", "map.md"}, alloc)
+		defer delete(claude_map, alloc)
+		testing.expect(t, os.is_file(claude_map))
+
 		claude_odin, _ := os.join_path({proj, ".claude", "skills", "odin-modern", "SKILL.md"}, alloc)
 		defer delete(claude_odin, alloc)
 		testing.expect(t, os.is_file(claude_odin))
@@ -1138,7 +1162,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (6 files: 0 written, 6 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .claude/skills/mimir (7 files: 0 written, 7 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .claude/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 	}
@@ -1219,7 +1243,7 @@ test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (7 files: 7 written, 0 unchanged, 0 removed)\n" +
 				"ok: kept existing user Odin skill -> .agents/skills/odin\n",
 		)
 
@@ -1249,7 +1273,7 @@ test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (7 files: 7 written, 0 unchanged, 0 removed)\n" +
 				"ok: kept existing user Odin skill -> .agents/skills/odin-modern\n",
 		)
 
@@ -1277,7 +1301,7 @@ test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (7 files: 7 written, 0 unchanged, 0 removed)\n",
 		)
 
 		m_path, _ := os.join_path({proj_no_odin, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
@@ -2793,7 +2817,7 @@ respect_gitignore = true
 threads = 999
 `, alloc)
 
-	for cmd in ([?]string{"validate", "check", "fmt", "lint"}) {
+	for cmd in ([?]string{"validate", "check", "fmt", "lint", "map"}) {
 		c_txt := _run_capture({cmd}, invalid_dir, alloc)
 		defer _capture_destroy(&c_txt)
 		testing.expectf(t, c_txt.code == .Diag_Error, "%s on invalid mimir.toml must exit 1 (Diag_Error), got %v", cmd, c_txt.code)
@@ -2805,12 +2829,12 @@ threads = 999
 		testing.expectf(t, strings.contains(c_json.stdout, `"c":"X9109"`), "%s --json must emit X9109 JSONL", cmd)
 	}
 
-	// 2. Missing `mimir.toml` (bounded by `.git`) -> ALL 4 commands MUST return Exit_Code.Usage_Or_Config (2).
+	// 2. Missing `mimir.toml` (bounded by `.git`) -> ALL 5 commands MUST return Exit_Code.Usage_Or_Config (2).
 	missing_dir, _ := os.join_path({tmp_root, "missing"}, alloc)
 	defer delete(missing_dir, alloc)
 	_write_file(t, missing_dir, {".git"}, "gitdir: /tmp/none\n", alloc)
 
-	for cmd in ([?]string{"validate", "check", "fmt", "lint"}) {
+	for cmd in ([?]string{"validate", "check", "fmt", "lint", "map"}) {
 		c := _run_capture({cmd}, missing_dir, alloc)
 		defer _capture_destroy(&c)
 		testing.expectf(t, c.code == .Usage_Or_Config, "%s on missing mimir.toml must exit 2 (Usage_Or_Config), got %v", cmd, c.code)
@@ -3063,5 +3087,485 @@ warnings_as_errors = true
 		testing.expect(t, strings.contains(c_sub.stdout, "src/sub/legacy/Warn.svelte"))
 		testing.expect(t, strings.contains(c_sub.stdout, "E[H5250]"))
 		testing.expect_value(t, c_sub.stdout, c_root.stdout)
+	}
+}
+
+@(private = "file")
+_expect_strict_jsonl :: proc(t: ^testing.T, output: string, min_lines: int = 1) {
+	j_arena: arena.Arena
+	testing.expect_value(t, arena.init(&j_arena, {mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte}), nil)
+	defer arena.destroy(&j_arena)
+
+	count := 0
+	pos := 0
+	for pos < len(output) {
+		end := pos
+		for end < len(output) && output[end] != '\n' {
+			end += 1
+		}
+		line := strings.trim_space(output[pos:end])
+		pos = end + 1
+		if len(line) == 0 {
+			continue
+		}
+		count += 1
+		arena.reset(&j_arena)
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "map.jsonl", line, {})
+		testing.expect_value(t, sf_err, nil)
+		jres := json.parse(&j_arena, &sf, nil, json.JSON_OPTIONS_STRICT)
+		testing.expectf(t, !jres.has_errors && jres.doc != nil && jres.doc.has_root, "invalid RFC 8259 JSONL line: %s", line)
+	}
+	testing.expectf(t, count >= min_lines, "expected >= %d JSONL lines, got %d", min_lines, count)
+}
+
+@(test)
+test_cli_map_e2e_multihost_queries_jsonl_and_edge_cases :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-map-e2e-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "webapp"}, alloc)
+	defer delete(proj, alloc)
+
+	// Workspace-only `mimir.toml` (NO `[map]` section -> must work out of the box!).
+	_write_file(t, proj, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 1
+`, alloc)
+
+	// Realistic multi-host project: TS + barrel + type-only importer + ambiguous symbol + Svelte 5 + Astro + CSS + test file.
+	_write_file(t, proj, {"src", "core", "math.ts"}, `/** Computes sum of two numbers. */
+export function add(a: number, b: number): number {
+	const localTmp = a + b;
+	return localTmp;
+}
+
+export interface MathConfig {
+	precision: number;
+}
+
+export function dup(): number {
+	return 1;
+}
+`, alloc)
+
+	_write_file(t, proj, {"src", "core", "index.ts"}, `export { add as sumNums } from "./math";
+export * from "./math";
+`, alloc)
+
+	_write_file(t, proj, {"src", "core", "types_user.ts"}, `import type { MathConfig } from "./math";
+
+export function describeConfig(cfg: MathConfig): number {
+	return cfg.precision;
+}
+`, alloc)
+
+	_write_file(t, proj, {"src", "extra", "other.ts"}, `export function dup(): number {
+	return 2;
+}
+`, alloc)
+
+	_write_file(t, proj, {"src", "components", "Counter.svelte"}, `<script module lang="ts">
+	export function resetAll(): number {
+		return 0;
+	}
+</script>
+<script lang="ts">
+	import { sumNums } from "../core";
+	let { initial = 0 } = $props();
+	export function computeTotal(x: number): number {
+		return sumNums(initial, x);
+	}
+</script>
+{#snippet badge(v: number)}
+	<span>{v}</span>
+{/snippet}
+<button>{computeTotal(1)}</button>
+<style>
+	:root { --counter-bg: #fff; }
+	button { background: var(--counter-bg); }
+</style>
+`, alloc)
+
+	_write_file(t, proj, {"src", "pages", "index.astro"}, `---
+import Counter from "../components/Counter.svelte";
+export interface Props {
+	title: string;
+}
+---
+<main>
+	<Counter />
+</main>
+`, alloc)
+
+	_write_file(t, proj, {"src", "styles", "theme.css"}, `:root {
+	--brand-accent: #2563eb;
+}
+.hero {
+	color: var(--brand-accent);
+}
+@keyframes pulse {
+	from { opacity: 0.5; }
+	to { opacity: 1; }
+}
+`, alloc)
+
+	_write_file(t, proj, {"src", "core", "math.test.ts"}, `import { sumNums } from "./index";
+
+export function runMathTest(): number {
+	return sumNums(2, 3);
+}
+`, alloc)
+
+	db_path, _ := os.join_path({proj, ".mimir", "cache", "index.v1.sqlite"}, alloc)
+	defer delete(db_path, alloc)
+
+	// 1. Per-subcommand help (`mimir help map`, `mimir map --help`, `mimir map <subcmd> --help`).
+	{
+		c_help := _run_capture({"help", "map"}, proj, alloc)
+		defer _capture_destroy(&c_help)
+		testing.expect_value(t, c_help.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_help.stdout, "usage: mimir map"))
+		testing.expect(t, strings.contains(c_help.stdout, "outline"))
+		testing.expect(t, strings.contains(c_help.stdout, "rebuild"))
+
+		c_mh := _run_capture({"map", "--help"}, proj, alloc)
+		defer _capture_destroy(&c_mh)
+		testing.expect_value(t, c_mh.code, Exit_Code.Ok)
+		testing.expect_value(t, c_mh.stdout, c_help.stdout)
+
+		for sub in ([?]string{"outline", "find", "refs", "callers", "impact", "sql", "status", "rebuild"}) {
+			cs := _run_capture({"map", sub, "--help"}, proj, alloc)
+			defer _capture_destroy(&cs)
+			testing.expectf(t, cs.code == .Ok, "map %s --help must exit 0", sub)
+			testing.expectf(t, strings.contains(cs.stdout, "usage: mimir map "), "map %s --help must print usage", sub)
+			testing.expect_value(t, len(cs.stderr), 0)
+		}
+	}
+
+	// 2. `mimir map status` before index is strictly non-mutating (`missing`, exit 0, no DB created).
+	{
+		c := _run_capture({"map", "status"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "status: missing"))
+		testing.expect(t, !os.exists(db_path), "map status must not create DB")
+	}
+
+	// 3. `mimir map --no-sync` with missing index -> exit 1 and MUST NOT create DB!
+	{
+		c := _run_capture({"map", "--no-sync"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, len(c.stdout), 0)
+		testing.expect(t, strings.contains(c.stderr, "not found"))
+		testing.expect(t, !os.exists(db_path), "--no-sync must not create DB")
+	}
+
+	// 4. `mimir map` (overview) builds index automatically, creates `.mimir/cache/.gitignore`, and outputs valid JSONL!
+	{
+		c := _run_capture({"map"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "map overview failed: stderr=%s", c.stderr)
+		testing.expect(t, strings.contains(c.stdout, "summary:"))
+		testing.expect(t, strings.contains(c.stdout, "src/core"))
+		testing.expect(t, os.is_file(db_path))
+
+		gi_path, _ := os.join_path({proj, ".mimir", "cache", ".gitignore"}, alloc)
+		defer delete(gi_path, alloc)
+		gi_bytes, gi_err := os.read_entire_file(gi_path, alloc)
+		testing.expect_value(t, gi_err, nil)
+		defer delete(gi_bytes, alloc)
+		testing.expect_value(t, string(gi_bytes), "*\n")
+
+		cj := _run_capture({"map", "--json", "--depth", "2", "--lang", "astro"}, proj, alloc)
+		defer _capture_destroy(&cj)
+		testing.expect_value(t, cj.code, Exit_Code.Ok)
+		_expect_strict_jsonl(t, cj.stdout, 2)
+		testing.expect(t, strings.contains(cj.stdout, `"type":"summary"`))
+	}
+
+	// 5. `mimir map outline <file|dir>` (compact + --exported + --locals + --kind + --depth + --json).
+	{
+		c := _run_capture({"map", "outline", "src/core/math.ts", "--exported", "--kind", "fn"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "add"))
+		testing.expect(t, !strings.contains(c.stdout, "MathConfig"))
+
+		cj := _run_capture({"map", "outline", "src/components/Counter.svelte", "--json"}, proj, alloc)
+		defer _capture_destroy(&cj)
+		testing.expect_value(t, cj.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cj.stdout, "resetAll"))
+		testing.expect(t, strings.contains(cj.stdout, "badge"))
+		_expect_strict_jsonl(t, cj.stdout, 2)
+
+		cl := _run_capture({"map", "outline", "src/core/math.ts", "--locals"}, proj, alloc)
+		defer _capture_destroy(&cl)
+		testing.expect_value(t, cl.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cl.stdout, "localTmp"))
+
+		// Non-existent file -> exit 1
+		cm := _run_capture({"map", "outline", "src/does-not-exist.ts"}, proj, alloc)
+		defer _capture_destroy(&cm)
+		testing.expect_value(t, cm.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(cm.stderr, "not found"))
+	}
+
+	// 6. `mimir map find <query>` (ranked search, --in, --exported, --exact, --json, 0 matches -> exit 0).
+	{
+		c := _run_capture({"map", "find", "resetAll", "--exported", "--in", "src/components"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "Counter.svelte"))
+		testing.expect(t, strings.contains(c.stdout, "resetAll"))
+
+		c2 := _run_capture({"map", "find", "computeTotal", "--in", "src/components"}, proj, alloc)
+		defer _capture_destroy(&c2)
+		testing.expect_value(t, c2.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c2.stdout, "Counter.svelte"))
+		testing.expect(t, strings.contains(c2.stdout, "computeTotal"))
+
+		cj := _run_capture({"map", "find", "brand", "--json"}, proj, alloc)
+		defer _capture_destroy(&cj)
+		testing.expect_value(t, cj.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cj.stdout, "--brand-accent"))
+		_expect_strict_jsonl(t, cj.stdout, 1)
+
+		// 0 matches -> exit 0!
+		cz := _run_capture({"map", "find", "definitelyNoSuchSymbolXYZ", "--exact"}, proj, alloc)
+		defer _capture_destroy(&cz)
+		testing.expect_value(t, cz.code, Exit_Code.Ok)
+		testing.expect_value(t, len(cz.stdout), 0)
+	}
+
+	// 7. `mimir map refs <target>`:
+	//    - Ambiguous bare symbol `dup` -> exit 1 + deterministic disambiguation on stderr (compact AND JSONL)!
+	//    - Exact `file:line:col` and `file#qualname` -> exit 0, finds barrel-aliased calls across Svelte + tests!
+	{
+		ca := _run_capture({"map", "refs", "dup"}, proj, alloc)
+		defer _capture_destroy(&ca)
+		testing.expect_value(t, ca.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, len(ca.stdout), 0)
+		testing.expect(t, strings.contains(ca.stderr, "ambiguous target"))
+		testing.expect(t, strings.contains(ca.stderr, "src/core/math.ts#dup"))
+		testing.expect(t, strings.contains(ca.stderr, "src/extra/other.ts#dup"))
+
+		caj := _run_capture({"map", "refs", "dup", "--json"}, proj, alloc)
+		defer _capture_destroy(&caj)
+		testing.expect_value(t, caj.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, len(caj.stdout), 0)
+		_expect_strict_jsonl(t, caj.stderr, 2)
+		testing.expect(t, strings.contains(caj.stderr, `"type":"disambiguate"`))
+
+		// Exact `file:line:col` -> exit 0!
+		cloc := _run_capture({"map", "refs", "src/core/math.ts:2:17", "--exact-only"}, proj, alloc)
+		defer _capture_destroy(&cloc)
+		testing.expectf(t, cloc.code == .Ok, "refs by file:line:col failed: stderr=%s", cloc.stderr)
+		testing.expect(t, strings.contains(cloc.stdout, "src/components/Counter.svelte"))
+		testing.expect(t, strings.contains(cloc.stdout, "src/core/math.test.ts"))
+
+		// `--in` + `--kind` filter + `--json`
+		cf := _run_capture({"map", "refs", "src/core/math.ts#add", "--kind", "call", "--in", "src/components", "--json"}, proj, alloc)
+		defer _capture_destroy(&cf)
+		testing.expect_value(t, cf.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cf.stdout, "src/components/Counter.svelte"))
+		testing.expect(t, !strings.contains(cf.stdout, "src/core/math.test.ts"))
+		_expect_strict_jsonl(t, cf.stdout, 2)
+	}
+
+	// 8. `mimir map callers <target>` (in + out + --json).
+	{
+		cin := _run_capture({"map", "callers", "src/core/math.ts#add", "--direction", "in", "--depth", "3"}, proj, alloc)
+		defer _capture_destroy(&cin)
+		testing.expect_value(t, cin.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cin.stdout, "computeTotal"))
+		testing.expect(t, strings.contains(cin.stdout, "runMathTest"))
+
+		cout := _run_capture({"map", "callers", "runMathTest", "--direction", "out", "--depth", "2", "--json"}, proj, alloc)
+		defer _capture_destroy(&cout)
+		testing.expect_value(t, cout.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cout.stdout, `"qualname":"add"`))
+		_expect_strict_jsonl(t, cout.stdout, 2)
+	}
+
+	// 9. `mimir map impact <file|symbol>` (full vs `--runtime-only` + `--json`).
+	{
+		cfull := _run_capture({"map", "impact", "src/core/math.ts"}, proj, alloc)
+		defer _capture_destroy(&cfull)
+		testing.expect_value(t, cfull.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cfull.stdout, "src/core/types_user.ts"), "full impact includes import-type dependent")
+		testing.expect(t, strings.contains(cfull.stdout, "src/components/Counter.svelte"))
+		testing.expect(t, strings.contains(cfull.stdout, "src/pages/index.astro"))
+		testing.expect(t, strings.contains(cfull.stdout, "src/core/math.test.ts"))
+
+		crt := _run_capture({"map", "impact", "src/core/math.ts", "--runtime-only", "--json"}, proj, alloc)
+		defer _capture_destroy(&crt)
+		testing.expect_value(t, crt.code, Exit_Code.Ok)
+		testing.expect(t, !strings.contains(crt.stdout, "src/core/types_user.ts"), "--runtime-only must exclude import-type dependent")
+		testing.expect(t, strings.contains(crt.stdout, "src/components/Counter.svelte"))
+		testing.expect(t, strings.contains(crt.stdout, "src/pages/index.astro"))
+		testing.expect(t, strings.contains(crt.stdout, "src/core/math.test.ts"))
+		_expect_strict_jsonl(t, crt.stdout, 4)
+	}
+
+	// 10. `mimir map sql` (valid SELECT + JSON/TSV + blocked DROP/zeroblob/multi-stmt -> exit 1!).
+	{
+		cok := _run_capture({"map", "sql", "SELECT rel_path, language FROM files ORDER BY rel_path", "--format", "tsv"}, proj, alloc)
+		defer _capture_destroy(&cok)
+		testing.expect_value(t, cok.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cok.stdout, "rel_path\tlanguage"))
+		testing.expect(t, strings.contains(cok.stdout, "src/core/math.ts\tts"))
+
+		cjson := _run_capture({"map", "sql", "SELECT rel_path, language FROM files ORDER BY rel_path", "--json", "--limit", "5"}, proj, alloc)
+		defer _capture_destroy(&cjson)
+		testing.expect_value(t, cjson.code, Exit_Code.Ok)
+		_expect_strict_jsonl(t, cjson.stdout, 5)
+
+		cdrop := _run_capture({"map", "sql", "DROP TABLE files"}, proj, alloc)
+		defer _capture_destroy(&cdrop)
+		testing.expect_value(t, cdrop.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, len(cdrop.stdout), 0)
+		testing.expect(t, strings.contains(cdrop.stderr, "denied"))
+
+		cblob := _run_capture({"map", "sql", "SELECT zeroblob(1000000000)", "--timeout-ms", "500"}, proj, alloc)
+		defer _capture_destroy(&cblob)
+		testing.expect_value(t, cblob.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, len(cblob.stdout), 0)
+
+		cmulti := _run_capture({"map", "sql", "SELECT 1; DROP TABLE files"}, proj, alloc)
+		defer _capture_destroy(&cmulti)
+		testing.expect_value(t, cmulti.code, Exit_Code.Diag_Error)
+	}
+
+	// 11. `mimir map status` + `mimir map rebuild` (compact + strict JSONL).
+	{
+		cst := _run_capture({"map", "status", "--json"}, proj, alloc)
+		defer _capture_destroy(&cst)
+		testing.expect_value(t, cst.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cst.stdout, `"exists":true`))
+		_expect_strict_jsonl(t, cst.stdout, 2)
+
+		creb := _run_capture({"map", "rebuild", "--json"}, proj, alloc)
+		defer _capture_destroy(&creb)
+		testing.expect_value(t, creb.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(creb.stdout, `"type":"rebuild"`))
+		_expect_strict_jsonl(t, creb.stdout, 2)
+	}
+
+	// 12. Subdirectory `cwd` invocation, `--no-sync` with existing index, `--` separator, and path escape rejection (exit 2).
+	{
+		core_cwd, _ := os.join_path({proj, "src", "core"}, alloc)
+		defer delete(core_cwd, alloc)
+
+		c_sub_ov := _run_capture({"map", ".", "--no-sync"}, core_cwd, alloc)
+		defer _capture_destroy(&c_sub_ov)
+		testing.expectf(t, c_sub_ov.code == .Ok, "nested cwd map . --no-sync failed: stderr=%s", c_sub_ov.stderr)
+		testing.expect(t, strings.contains(c_sub_ov.stdout, "src/core"))
+		testing.expect(t, !strings.contains(c_sub_ov.stdout, "src/styles"))
+
+		c_sub_out := _run_capture({"map", "outline", "math.ts", "--no-sync"}, core_cwd, alloc)
+		defer _capture_destroy(&c_sub_out)
+		testing.expect_value(t, c_sub_out.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_sub_out.stdout, "add"))
+
+		c_sub_ref := _run_capture({"map", "refs", "math.ts:2:17", "--no-sync"}, core_cwd, alloc)
+		defer _capture_destroy(&c_sub_ref)
+		testing.expect_value(t, c_sub_ref.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_sub_ref.stdout, "src/components/Counter.svelte"))
+
+		c_sub_imp := _run_capture({"map", "impact", "math.ts", "--no-sync"}, core_cwd, alloc)
+		defer _capture_destroy(&c_sub_imp)
+		testing.expect_value(t, c_sub_imp.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_sub_imp.stdout, "src/pages/index.astro"))
+
+		// `--` separator before dash-prefixed arg
+		c_dash := _run_capture({"map", "find", "--", "-dash-query"}, core_cwd, alloc)
+		defer _capture_destroy(&c_dash)
+		testing.expect_value(t, c_dash.code, Exit_Code.Ok)
+
+		// Path escaping project_root -> exit 2!
+		c_esc1 := _run_capture({"map", "../../.."}, core_cwd, alloc)
+		defer _capture_destroy(&c_esc1)
+		testing.expect_value(t, c_esc1.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_esc1.stderr, "escapes project root"))
+
+		c_esc2 := _run_capture({"map", "outline", "../../../outside.ts"}, core_cwd, alloc)
+		defer _capture_destroy(&c_esc2)
+		testing.expect_value(t, c_esc2.code, Exit_Code.Usage_Or_Config)
+
+		c_esc3 := _run_capture({"map", "find", "add", "--in", "../../../outside"}, core_cwd, alloc)
+		defer _capture_destroy(&c_esc3)
+		testing.expect_value(t, c_esc3.code, Exit_Code.Usage_Or_Config)
+
+		c_esc4 := _run_capture({"map", "refs", "../../../outside.ts#add"}, core_cwd, alloc)
+		defer _capture_destroy(&c_esc4)
+		testing.expect_value(t, c_esc4.code, Exit_Code.Usage_Or_Config)
+	}
+
+	// 13. Strict CLI usage & flag validation -> exit 2.
+	{
+		bad_invocations := [?][]string{
+			{"map", "--unknown-flag"},
+			{"map", "outline"},
+			{"map", "find"},
+			{"map", "refs"},
+			{"map", "callers"},
+			{"map", "impact"},
+			{"map", "sql"},
+			{"map", "status", "extra"},
+			{"map", "rebuild", "--no-sync"},
+			{"map", "refs", "add", "--exact-only", "--all"},
+			{"map", "callers", "add", "--direction", "sideways"},
+			{"map", "callers", "add", "--depth", "99"},
+			{"map", "sql", "SELECT 1", "--format", "xml"},
+			{"map", "sql", "SELECT 1", "--json", "--format", "tsv"},
+			{"map", "sql", "SELECT 1", "--timeout-ms", "0"},
+			{"map", "--limit", "0"},
+		}
+		for inv in bad_invocations {
+			cb := _run_capture(inv, proj, alloc)
+			defer _capture_destroy(&cb)
+			testing.expectf(t, cb.code == .Usage_Or_Config, "expected exit 2 for %v, got %v (stderr=%s)", inv, cb.code, cb.stderr)
+		}
+	}
+
+	// 14. Explicit `[map]` section in `mimir.toml` is respected (custom `cache_dir` + `include_locals`).
+	{
+		proj_cfg, _ := os.join_path({tmp_root, "custom_map_cfg"}, alloc)
+		defer delete(proj_cfg, alloc)
+		_write_file(t, proj_cfg, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 1
+
+[map]
+cache_dir = ".mimir/custom-cache"
+include_locals = true
+max_file_size = 1048576
+test_patterns = ["**/*.spec.ts"]
+entry_points = ["src/entry.ts"]
+`, alloc)
+		_write_file(t, proj_cfg, {"src", "entry.ts"}, `export function boot(): number {
+	const innerVal = 7;
+	return innerVal;
+}
+`, alloc)
+
+		c := _run_capture({"map", "outline", "src/entry.ts"}, proj_cfg, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "custom [map] config failed: stderr=%s", c.stderr)
+		testing.expect(t, strings.contains(c.stdout, "innerVal"), "include_locals = true from [map] must be honored")
+
+		custom_db, _ := os.join_path({proj_cfg, ".mimir", "custom-cache", "index.v1.sqlite"}, alloc)
+		defer delete(custom_db, alloc)
+		testing.expect(t, os.is_file(custom_db), "custom [map].cache_dir must be honored")
 	}
 }
