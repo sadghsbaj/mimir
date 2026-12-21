@@ -349,7 +349,8 @@ _walk_astro_expr_host_nodes :: proc(
 	}
 	b := Bridge{ctx = ctx, doc = doc, ids = ids, fm_ns = fm_ns, shadowed = shadowed, depth = depth}
 	wctx: js_ast.Walk_Ctx
-	wctx.user_data = &b
+	js_ast.walk_ctx_init(&wctx, ctx.tmp_alloc, &b)
+	defer js_ast.walk_ctx_destroy(&wctx)
 	js_v := js_ast.Visitor{
 		kind_filter = {.Host_Expr, .Arrow_Function_Expr, .Function_Node, .Function_Body, .Block_Stmt},
 		enter_node = proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
@@ -735,13 +736,13 @@ _scan_fm_non_serializable :: proc(
 		#partial switch s in stmt {
 		case ^js_ast.Function_Node:
 			if s != nil && !(.Declare in s.flags) && s.body != nil && s.name != nil {
-				if !_ident_reassigned_in_program(prog, s.name.name, nil) {
+				if !_ident_reassigned_in_program(prog, s.name.name, nil, alloc) {
 					_fm_ns_record(cache, s.name.name, "function", alloc)
 				}
 			}
 		case ^js_ast.Class_Node:
 			if s != nil && !(.Declare in s.flags) && s.name != nil {
-				if !_ident_reassigned_in_program(prog, s.name.name, nil) {
+				if !_ident_reassigned_in_program(prog, s.name.name, nil, alloc) {
 					_fm_ns_record(cache, s.name.name, "class", alloc)
 				}
 			}
@@ -754,13 +755,13 @@ _scan_fm_non_serializable :: proc(
 			#partial switch d in s.declaration {
 			case ^js_ast.Function_Node:
 				if d != nil && !(.Declare in d.flags) && d.body != nil && d.name != nil {
-					if !_ident_reassigned_in_program(prog, d.name.name, nil) {
+					if !_ident_reassigned_in_program(prog, d.name.name, nil, alloc) {
 						_fm_ns_record(cache, d.name.name, "function", alloc)
 					}
 				}
 			case ^js_ast.Class_Node:
 				if d != nil && !(.Declare in d.flags) && d.name != nil {
-					if !_ident_reassigned_in_program(prog, d.name.name, nil) {
+					if !_ident_reassigned_in_program(prog, d.name.name, nil, alloc) {
 						_fm_ns_record(cache, d.name.name, "class", alloc)
 					}
 				}
@@ -797,7 +798,7 @@ _scan_fm_var_decl_non_serializable :: proc(
 		}
 		// FP GUARD: Only trust `const`, or `let`/`var` bindings never reassigned or redeclared in frontmatter.
 		if decl.kind != .Const {
-			if _ident_reassigned_in_program(prog, id.name, decl) {
+			if _ident_reassigned_in_program(prog, id.name, decl, alloc) {
 				_fm_ns_evict(cache, id.name)
 				continue
 			}
@@ -847,6 +848,7 @@ _ident_reassigned_in_program :: proc(
 	prog: ^js_ast.Program,
 	name: string,
 	decl_node: ^js_ast.Variable_Declaration,
+	alloc: mem.Allocator,
 ) -> bool {
 	if prog == nil || len(name) == 0 {
 		return false
@@ -858,7 +860,8 @@ _ident_reassigned_in_program :: proc(
 	}
 	st := State{target = name, decl_node = decl_node}
 	wctx: js_ast.Walk_Ctx
-	wctx.user_data = &st
+	js_ast.walk_ctx_init(&wctx, alloc, &st)
+	defer js_ast.walk_ctx_destroy(&wctx)
 
 	v := js_ast.Visitor{
 		enter_node = proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
@@ -1165,7 +1168,7 @@ _check_astro_view_transitions :: proc(ctx: ^Web_Ctx, doc: ^astro.Document) {
 				}
 			}
 			if can_fix {
-				can_fix = _astro_vt_frontmatter_safe_to_rename(prog, sp_item)
+				can_fix = _astro_vt_frontmatter_safe_to_rename(prog, sp_item, ctx.tmp_alloc)
 			}
 
 			edits: [dynamic]diag.Fix_Edit
@@ -1220,6 +1223,7 @@ _check_astro_view_transitions :: proc(ctx: ^Web_Ctx, doc: ^astro.Document) {
 _astro_vt_frontmatter_safe_to_rename :: proc(
 	prog: ^js_ast.Program,
 	target_spec: ^js_ast.Import_Specifier,
+	alloc: mem.Allocator,
 ) -> bool {
 	if prog == nil || target_spec == nil {
 		return false
@@ -1237,7 +1241,8 @@ _astro_vt_frontmatter_safe_to_rename :: proc(
 	}
 
 	wctx: js_ast.Walk_Ctx
-	wctx.user_data = &st
+	js_ast.walk_ctx_init(&wctx, alloc, &st)
+	defer js_ast.walk_ctx_destroy(&wctx)
 	v := js_ast.Visitor{
 		enter_node = proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
 			s := (^State)(wctx.user_data)
@@ -1302,7 +1307,7 @@ _astro_vt_collect_template_edits :: proc(
 			continue
 		}
 		if sc.program != nil {
-			if _js_program_mentions_vt_or_cr(sc.program) {
+			if _js_program_mentions_vt_or_cr(sc.program, ctx.tmp_alloc) {
 				return false
 			}
 		} else if len(sc.raw) > 0 {
@@ -1365,32 +1370,32 @@ _astro_vt_collect_template_edits :: proc(
 						}
 					}
 				}
-				if _astro_attrs_mention_vt_or_cr(n.attrs) {
+				if _astro_attrs_mention_vt_or_cr(n.attrs, c.ctx.tmp_alloc) {
 					c.unsafe = true
 					return .Stop
 				}
 			case ^astro.Element:
-				if n != nil && _astro_attrs_mention_vt_or_cr(n.attrs) {
+				if n != nil && _astro_attrs_mention_vt_or_cr(n.attrs, c.ctx.tmp_alloc) {
 					c.unsafe = true
 					return .Stop
 				}
 			case ^astro.Slot:
-				if n != nil && _astro_attrs_mention_vt_or_cr(n.attrs) {
+				if n != nil && _astro_attrs_mention_vt_or_cr(n.attrs, c.ctx.tmp_alloc) {
 					c.unsafe = true
 					return .Stop
 				}
 			case ^astro.Script_Block:
-				if n != nil && _astro_attrs_mention_vt_or_cr(n.attrs) {
+				if n != nil && _astro_attrs_mention_vt_or_cr(n.attrs, c.ctx.tmp_alloc) {
 					c.unsafe = true
 					return .Stop
 				}
 			case ^astro.Style_Block:
-				if n != nil && _astro_attrs_mention_vt_or_cr(n.attrs) {
+				if n != nil && _astro_attrs_mention_vt_or_cr(n.attrs, c.ctx.tmp_alloc) {
 					c.unsafe = true
 					return .Stop
 				}
 			case ^astro.Expression:
-				if n != nil && n.expr != nil && _js_expr_mentions_vt_or_cr(n.expr) {
+				if n != nil && n.expr != nil && _js_expr_mentions_vt_or_cr(n.expr, c.ctx.tmp_alloc) {
 					c.unsafe = true
 					return .Stop
 				}
@@ -1432,19 +1437,19 @@ _find_close_tag_name_span :: proc "contextless" (
 }
 
 @(private = "file", require_results)
-_astro_attrs_mention_vt_or_cr :: proc(attrs: []astro.Attr_Item) -> bool {
+_astro_attrs_mention_vt_or_cr :: proc(attrs: []astro.Attr_Item, alloc: mem.Allocator) -> bool {
 	for item in attrs {
 		switch it in item {
 		case ^astro.Attribute:
-			if it != nil && it.expr != nil && _js_expr_mentions_vt_or_cr(it.expr) {
+			if it != nil && it.expr != nil && _js_expr_mentions_vt_or_cr(it.expr, alloc) {
 				return true
 			}
 		case ^astro.Directive:
-			if it != nil && it.expr != nil && _js_expr_mentions_vt_or_cr(it.expr) {
+			if it != nil && it.expr != nil && _js_expr_mentions_vt_or_cr(it.expr, alloc) {
 				return true
 			}
 		case ^astro.Spread_Attribute:
-			if it != nil && it.expr != nil && _js_expr_mentions_vt_or_cr(it.expr) {
+			if it != nil && it.expr != nil && _js_expr_mentions_vt_or_cr(it.expr, alloc) {
 				return true
 			}
 		case ^astro.Shorthand_Attribute:
@@ -1452,7 +1457,7 @@ _astro_attrs_mention_vt_or_cr :: proc(attrs: []astro.Attr_Item) -> bool {
 				if it.name == "ViewTransitions" || it.name == "ClientRouter" {
 					return true
 				}
-				if it.expr != nil && _js_expr_mentions_vt_or_cr(it.expr) {
+				if it.expr != nil && _js_expr_mentions_vt_or_cr(it.expr, alloc) {
 					return true
 				}
 			}
@@ -1463,7 +1468,7 @@ _astro_attrs_mention_vt_or_cr :: proc(attrs: []astro.Attr_Item) -> bool {
 }
 
 @(private = "file", require_results)
-_js_expr_mentions_vt_or_cr :: proc(expr: js_ast.Expr) -> bool {
+_js_expr_mentions_vt_or_cr :: proc(expr: js_ast.Expr, alloc: mem.Allocator) -> bool {
 	if expr == nil {
 		return false
 	}
@@ -1472,7 +1477,8 @@ _js_expr_mentions_vt_or_cr :: proc(expr: js_ast.Expr) -> bool {
 	}
 	st: State
 	wctx: js_ast.Walk_Ctx
-	wctx.user_data = &st
+	js_ast.walk_ctx_init(&wctx, alloc, &st)
+	defer js_ast.walk_ctx_destroy(&wctx)
 	v := js_ast.Visitor{
 		enter_node = proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
 			s := (^State)(wctx.user_data)
@@ -1501,7 +1507,7 @@ _js_expr_mentions_vt_or_cr :: proc(expr: js_ast.Expr) -> bool {
 }
 
 @(private = "file", require_results)
-_js_program_mentions_vt_or_cr :: proc(prog: ^js_ast.Program) -> bool {
+_js_program_mentions_vt_or_cr :: proc(prog: ^js_ast.Program, alloc: mem.Allocator) -> bool {
 	if prog == nil {
 		return false
 	}
@@ -1510,7 +1516,8 @@ _js_program_mentions_vt_or_cr :: proc(prog: ^js_ast.Program) -> bool {
 	}
 	st: State
 	wctx: js_ast.Walk_Ctx
-	wctx.user_data = &st
+	js_ast.walk_ctx_init(&wctx, alloc, &st)
+	defer js_ast.walk_ctx_destroy(&wctx)
 	v := js_ast.Visitor{
 		enter_node = proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
 			s := (^State)(wctx.user_data)

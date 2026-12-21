@@ -904,3 +904,179 @@ test_redteam_suppressions_empty_malformed_utf8_crlf_and_leading_block :: proc(t:
 		testing.expect_value(t, del_res.output, "")
 	}
 }
+
+@(test)
+test_suppression_jsx_astro_containers_token_fusion_regex_and_markup :: proc(t: ^testing.T) {
+	cfg := default_rule_config()
+
+	// 1. TSX `{/* mimir-lint-disable-next-line ... */}` safe delete removes the entire container
+	//    (never leaves illegal `{}`), while JS `function f() { /* ... */ }` preserves `{}`!
+	{
+		tsx_src :=
+			"export function App() {\n" +
+			"  function noop() { /* mimir-lint-disable-line no-debugger */ }\n" +
+			"  return (\n" +
+			"    <div>\n" +
+			"      {/* mimir-lint-disable-next-line no-debugger */}\n" +
+			"      <span>hi</span>{/* mimir-lint-disable-line no-debugger */}\n" +
+			"    </div>\n" +
+			"  );\n" +
+			"}\n"
+		desc := source.descriptor_ts(.Module)
+		desc.host = .JSX
+		desc.features += {.JSX}
+		sf, _ := source.from_string(sp.Source_Id(1), "App.tsx", tsx_src, desc)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		res := apply_suppressions(tsx_src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.unused_count, 3)
+
+		edits := collect_applicable_edits(bag.items[:], .Safe_Only, context.allocator, u32(len(tsx_src)), 0, tsx_src)
+		defer delete(edits, context.allocator)
+		fixed, ferr := source.apply_edits(tsx_src, edits, context.allocator)
+		testing.expect_value(t, ferr, nil)
+		defer delete(fixed, context.allocator)
+		testing.expect_value(
+			t,
+			fixed,
+			"export function App() {\n" +
+			"  function noop() { }\n" +
+			"  return (\n" +
+			"    <div>\n" +
+			"      <span>hi</span>\n" +
+			"    </div>\n" +
+			"  );\n" +
+			"}\n",
+		)
+	}
+
+	// 2. Astro `{/* mimir-lint-disable-next-line ... */}` safe delete removes entire container cleanly.
+	{
+		astro_src :=
+			"---\n" +
+			"const x = 1;\n" +
+			"---\n" +
+			"<div>\n" +
+			"  {/* mimir-lint-disable-next-line html/require-img-alt */}\n" +
+			"  <p>{x}</p>\n" +
+			"</div>\n"
+		sf, _ := source.from_string(sp.Source_Id(2), "Page.astro", astro_src, {})
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		res := apply_suppressions(astro_src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.unused_count, 1)
+
+		edits := collect_applicable_edits(bag.items[:], .Safe_Only, context.allocator, u32(len(astro_src)), 0, astro_src)
+		defer delete(edits, context.allocator)
+		fixed, ferr := source.apply_edits(astro_src, edits, context.allocator)
+		testing.expect_value(t, ferr, nil)
+		defer delete(fixed, context.allocator)
+		testing.expect_value(
+			t,
+			fixed,
+			"---\n" +
+			"const x = 1;\n" +
+			"---\n" +
+			"<div>\n" +
+			"  <p>{x}</p>\n" +
+			"</div>\n",
+		)
+	}
+
+	// 3. Embedded `/* ... */` token-fusion guard: `return /* ... */value;` -> `return value;` and `a-/* ... */-b` -> `a- -b`.
+	{
+		src :=
+			"function f(value: number) {\n" +
+			"  return /* mimir-lint-disable-line no-debugger */value;\n" +
+			"}\n" +
+			"const y = a-/* mimir-lint-disable-line no-debugger */-b;\n"
+		sf := make_test_sf(src)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		res := apply_suppressions(src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.unused_count, 2)
+
+		edits := collect_applicable_edits(bag.items[:], .Safe_Only, context.allocator, u32(len(src)), 0, src)
+		defer delete(edits, context.allocator)
+		fixed, ferr := source.apply_edits(src, edits, context.allocator)
+		testing.expect_value(t, ferr, nil)
+		defer delete(fixed, context.allocator)
+		testing.expect_value(
+			t,
+			fixed,
+			"function f(value: number) {\n" +
+			"  return value;\n" +
+			"}\n" +
+			"const y = a- -b;\n",
+		)
+	}
+
+	// 4. JS regex literals `/\`/` and `/'/` MUST NOT enter template/string scanning and swallow suppressions!
+	{
+		src :=
+			"const r1 = /\\`/;\n" +
+			"// mimir-lint-disable-next-line no-debugger\n" +
+			"debugger;\n" +
+			"const r2 = /'/; // mimir-lint-disable-line no-debugger\n" +
+			"debugger;\n"
+		sf := make_test_sf(src)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		dbg1 := u32(strings.index(src, "debugger;"))
+		r2_line := u32(strings.index(src, "const r2"))
+		diag.bag_push(&bag, diag.Diagnostic{span = sp.from_bounds(dbg1, dbg1 + 9), code = DIAG_X_LINT_NO_DEBUGGER, severity = .Warning})
+		diag.bag_push(&bag, diag.Diagnostic{span = sp.from_bounds(r2_line, r2_line + 8), code = DIAG_X_LINT_NO_DEBUGGER, severity = .Warning})
+
+		res := apply_suppressions(src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.directives_parsed, 2)
+		testing.expect_value(t, res.suppressed_count, 2)
+		testing.expect_value(t, res.unused_count, 0)
+		testing.expect_value(t, len(bag.items), 0)
+	}
+
+	// 5. HTML/Markup prose apostrophes and backticks on the SAME line MUST NOT swallow `<!-- ... -->`!
+	{
+		html_src := "<p>Don't touch `code` <!-- mimir-lint-disable-line html/require-img-alt --><img src=\"x.png\"></p>\n"
+		sf, _ := source.from_string(sp.Source_Id(3), "index.html", html_src, {})
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		img_off := u32(strings.index(html_src, "<img"))
+		diag.bag_push(&bag, diag.Diagnostic{span = sp.from_bounds(img_off, img_off + 17), code = DIAG_X_LINT_HTML_REQUIRE_IMG_ALT, severity = .Warning})
+
+		res := apply_suppressions(html_src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.directives_parsed, 1)
+		testing.expect_value(t, res.suppressed_count, 1)
+		testing.expect_value(t, res.unused_count, 0)
+		testing.expect_value(t, len(bag.items), 0)
+	}
+
+	// 6. `collect_applicable_edits` with `src` rejects edits whose start/end lands on a UTF-8 continuation byte!
+	{
+		// "café" -> 'c'(0) 'a'(1) 'f'(2) 0xC3(3) 0xA9(4); offset 4 is a continuation byte!
+		utf8_src := "café"
+		d_bad_start := diag.Diagnostic{span = sp.from_bounds(0, 5), code = DIAG_X_LINT_NO_DEBUGGER, severity = .Warning}
+		diag.diag_set_fix(&d_bad_start, diag.Fix_Edit{span = sp.from_bounds(4, 5), replacement = "e"}, .Safe)
+		d_bad_end := diag.Diagnostic{span = sp.from_bounds(0, 5), code = DIAG_X_LINT_NO_DEBUGGER, severity = .Warning}
+		diag.diag_set_fix(&d_bad_end, diag.Fix_Edit{span = sp.from_bounds(3, 4), replacement = "e"}, .Safe)
+		d_good := diag.Diagnostic{span = sp.from_bounds(0, 5), code = DIAG_X_LINT_NO_DEBUGGER, severity = .Warning}
+		diag.diag_set_fix(&d_good, diag.Fix_Edit{span = sp.from_bounds(3, 5), replacement = "e"}, .Safe)
+
+		diags := [?]diag.Diagnostic{d_bad_start, d_bad_end, d_good}
+		edits := collect_applicable_edits(diags[:], .Safe_Only, context.allocator, u32(len(utf8_src)), 0, utf8_src)
+		defer delete(edits, context.allocator)
+		testing.expect_value(t, len(edits), 1)
+		if len(edits) == 1 {
+			testing.expect_value(t, edits[0].span, sp.from_bounds(3, 5))
+		}
+	}
+}

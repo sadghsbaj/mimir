@@ -1829,3 +1829,166 @@ test_astro_6_new_rules_and_autofix_e2e :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(bag.items), 0)
 	}
 }
+
+@(test)
+test_svelte_template_mutations_and_store_autosubscriptions :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	opts := default_file_lint_options()
+	opts.parts = {.Rules}
+
+	scratch: arena.Arena
+	testing.expect_value(t, arena.init(&scratch, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}), nil)
+	defer arena.destroy(&scratch)
+
+	// 1. `prefer-const` MUST skip Svelte bindings mutated via `bind:this={el}`, `bind:value={v}`,
+	//    `bind:open` shorthand, `onclick={() => count++}`, `oninput={() => (x = 1)}`, and
+	//    `<script module>` `let` mutated in template — while STILL flagging never-mutated `let`!
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+
+		src :=
+			"<script module lang=\"ts\">\n" +
+			"  let modCounter = 0;\n" +
+			"</script>\n" +
+			"<script lang=\"ts\">\n" +
+			"  let el: HTMLDivElement | null = null;\n" +
+			"  let val = \"\";\n" +
+			"  let open = false;\n" +
+			"  let count = 0;\n" +
+			"  let x = 0;\n" +
+			"  let neverMutated = 42;\n" +
+			"</script>\n" +
+			"<div bind:this={el}>\n" +
+			"  <input bind:value={val} oninput={() => (x = 1)} />\n" +
+			"  <details bind:open><summary>Toggle</summary></details>\n" +
+			"  <button onclick={() => { count++; modCounter += 1; }}>Inc</button>\n" +
+			"  <p>{neverMutated} {count} {x} {modCounter}</p>\n" +
+			"</div>\n"
+
+		se := lint_file_source(src, "Form.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		// ONLY `neverMutated` should trigger `prefer-const`!
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_PREFER_CONST), 1)
+	}
+
+	// 2. `no-undef` MUST allow Svelte `$store` auto-subscriptions for imported, local, and
+	//    `<script module>` stores, while STILL flagging undefined `$nonExistent`!
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+
+		src :=
+			"<script module lang=\"ts\">\n" +
+			"  import { writable } from \"svelte/store\";\n" +
+			"  const sharedStore = writable(0);\n" +
+			"</script>\n" +
+			"<script lang=\"ts\">\n" +
+			"  import { page } from \"$app/stores\";\n" +
+			"  const count = writable(0);\n" +
+			"  const a = $page;\n" +
+			"  const b = $count;\n" +
+			"  const c = $sharedStore;\n" +
+			"  const bad = $nonExistent;\n" +
+			"  void a; void b; void c; void bad;\n" +
+			"</script>\n"
+
+		se := lint_file_source(src, "Stores.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNDEF), 1)
+		if len(bag.items) > 0 {
+			found_nonexistent := false
+			for d in bag.items {
+				if d.code == lint_core.DIAG_X_LINT_NO_UNDEF && d.found == "$nonExistent" {
+					found_nonexistent = true
+				}
+			}
+			testing.expect(t, found_nonexistent, "expected no-undef on $nonExistent")
+		}
+	}
+}
+
+@(test)
+test_e2e_suppression_fixes_and_scratch_arena_reuse :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	opts := default_file_lint_options()
+	opts.parts = {.Rules}
+
+	scratch: arena.Arena
+	testing.expect_value(t, arena.init(&scratch, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}), nil)
+	defer arena.destroy(&scratch)
+
+	// 1. TSX `{/* mimir-lint-disable-next-line ... */}` `--fix` removes container cleanly (0 syntax errors!).
+	{
+		tsx_src :=
+			"export function Card(): unknown {\n" +
+			"  return (\n" +
+			"    <div>\n" +
+			"      {/* mimir-lint-disable-next-line no-debugger */}\n" +
+			"      <span>ok</span>\n" +
+			"    </div>\n" +
+			"  );\n" +
+			"}\n"
+		fix_res := lint_and_fix_file(tsx_src, "Card.tsx", .TSX, opts, .Safe_Only, nil, &scratch, alloc)
+		defer if fix_res.changed { delete(fix_res.output, alloc) }
+
+		testing.expect(t, fix_res.changed)
+		testing.expect(t, !fix_res.stopped_on_syntax_regression)
+		testing.expect_value(
+			t,
+			fix_res.output,
+			"export function Card(): unknown {\n" +
+			"  return (\n" +
+			"    <div>\n" +
+			"      <span>ok</span>\n" +
+			"    </div>\n" +
+			"  );\n" +
+			"}\n",
+		)
+		// Prove `lint_and_fix_file` actually borrowed `scratch` (committed pages > 0, zero aliasing fallback)
+		// and cleanly rewound via temp_end (live total_used == 0)!
+		testing.expect(t, scratch.curr_block != nil && scratch.curr_block.committed > 0, "lint_and_fix_file must reuse caller scratch_arena")
+		testing.expect_value(t, arena.total_used(&scratch), uint(0))
+	}
+
+	// 2. Astro `{/* mimir-lint-disable-next-line ... */}` `--fix` removes container cleanly (0 syntax errors!).
+	{
+		astro_src :=
+			"---\n" +
+			"const title = \"ok\";\n" +
+			"---\n" +
+			"<main>\n" +
+			"  {/* mimir-lint-disable-next-line html/require-img-alt */}\n" +
+			"  <h1>{title}</h1>\n" +
+			"</main>\n"
+		fix_res := lint_and_fix_file(astro_src, "Page.astro", .Astro, opts, .Safe_Only, nil, &scratch, alloc)
+		defer if fix_res.changed { delete(fix_res.output, alloc) }
+
+		testing.expect(t, fix_res.changed)
+		testing.expect(t, !fix_res.stopped_on_syntax_regression)
+		testing.expect_value(
+			t,
+			fix_res.output,
+			"---\n" +
+			"const title = \"ok\";\n" +
+			"---\n" +
+			"<main>\n" +
+			"  <h1>{title}</h1>\n" +
+			"</main>\n",
+		)
+	}
+
+	// 3. HTML prose apostrophe on same line as `<!-- mimir-lint-disable-line ... -->` suppresses cleanly E2E.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+
+		html_src := "<p>Don't touch <!-- mimir-lint-disable-line html/require-img-alt --><img src=\"a.png\"></p>\n"
+		se := lint_file_source(html_src, "page.html", .HTML, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, len(bag.items), 0)
+	}
+}

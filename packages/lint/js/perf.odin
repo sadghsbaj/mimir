@@ -218,7 +218,7 @@ _check_no_delete :: proc(l: ^_Linter, u: ^ast.Unary_Expr, is_stmt_expr: bool) {
 	}
 	has_fix := false
 	repl := ""
-	if is_stmt_expr {
+	if is_stmt_expr && _is_safe_delete_assign_target(u.argument) {
 		if arg_src, ok := _src_slice(l, ast.expr_span(u.argument)); ok && len(arg_src) > 0 {
 			if built, b_ok := _scratch_concat3(l, arg_src, " = undefined", ""); b_ok {
 				has_fix = true
@@ -238,6 +238,54 @@ _check_no_delete :: proc(l: ^_Linter, u: ^ast.Unary_Expr, is_stmt_expr: bool) {
 		fix_replacement = repl,
 		fix_safety      = .Suggestion,
 	)
+}
+
+@(private = "file", require_results)
+_is_safe_delete_assign_target :: proc "contextless" (expr: ast.Expr) -> bool {
+	u := ast.expr_without_parens(expr)
+	#partial switch m in u {
+	case ^ast.Static_Member_Expr:
+		if m == nil || m.optional {
+			return false
+		}
+		return !_expr_chain_has_optional(m.object)
+	case ^ast.Computed_Member_Expr:
+		if m == nil || m.optional {
+			return false
+		}
+		return !_expr_chain_has_optional(m.object)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_chain_has_optional :: proc "contextless" (expr: ast.Expr) -> bool {
+	cur := expr
+	for depth := 0; cur != nil && depth < 64; depth += 1 {
+		u := ast.expr_without_parens(cur)
+		#partial switch v in u {
+		case ^ast.Chain_Expr:
+			return true
+		case ^ast.Static_Member_Expr:
+			if v == nil || v.optional {
+				return true
+			}
+			cur = v.object
+		case ^ast.Computed_Member_Expr:
+			if v == nil || v.optional {
+				return true
+			}
+			cur = v.object
+		case ^ast.Call_Expr:
+			if v == nil || v.optional {
+				return true
+			}
+			cur = v.callee
+		case:
+			return false
+		}
+	}
+	return false
 }
 
 // =============================================================================

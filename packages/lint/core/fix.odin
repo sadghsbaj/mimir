@@ -52,6 +52,7 @@ collect_applicable_edits :: proc(
 	alloc := context.allocator,
 	src_len: u32 = sp.MAX_SOURCE_LEN,
 	base_offset: u32 = 0,
+	src: string = "",
 ) -> []source.Text_Edit {
 	if mode == .None || len(diags) == 0 {
 		return nil
@@ -78,7 +79,7 @@ collect_applicable_edits :: proc(
 		if len(edits) == 0 {
 			continue
 		}
-		min_s, min_e, valid := validate_fix_group(edits, src_len, base_offset)
+		min_s, min_e, valid := validate_fix_group(edits, src_len, base_offset, src)
 		if !valid {
 			continue
 		}
@@ -180,7 +181,7 @@ run_fix_loop :: proc(
 	}
 
 	for _ in 0 ..< MAX_FIX_PASSES {
-		edits := collect_applicable_edits(bag.items[:], mode, work_alloc, u32(len(current_src)))
+		edits := collect_applicable_edits(bag.items[:], mode, work_alloc, u32(len(current_src)), 0, current_src)
 		if len(edits) == 0 {
 			break
 		}
@@ -249,6 +250,7 @@ validate_fix_group :: proc "contextless" (
 	edits: []diag.Fix_Edit,
 	src_len: u32,
 	base_offset: u32,
+	src: string = "",
 ) -> (min_start: u32, min_end: u32, ok: bool) {
 	if len(edits) == 0 {
 		return 0, 0, false
@@ -263,6 +265,11 @@ validate_fix_group :: proc "contextless" (
 		if !unshift_ok || local.end > src_len {
 			return 0, 0, false
 		}
+		if len(src) > 0 {
+			if !_is_utf8_codepoint_boundary(src, local.start) || !_is_utf8_codepoint_boundary(src, local.end) {
+				return 0, 0, false
+			}
+		}
 		if ed.span.start < min_s || (ed.span.start == min_s && ed.span.end < min_e) {
 			min_s = ed.span.start
 			min_e = ed.span.end
@@ -275,6 +282,18 @@ validate_fix_group :: proc "contextless" (
 		}
 	}
 	return min_s, min_e, true
+}
+
+@(private = "file", require_results)
+_is_utf8_codepoint_boundary :: #force_inline proc "contextless" (src: string, off: u32) -> bool {
+	idx := int(off)
+	if idx < 0 || idx > len(src) {
+		return false
+	}
+	if idx == 0 || idx == len(src) {
+		return true
+	}
+	#no_bounds_check return (src[idx] & 0xC0) != 0x80
 }
 
 @(private = "file")

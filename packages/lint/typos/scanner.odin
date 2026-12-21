@@ -1348,7 +1348,7 @@ _scan_markup :: proc(s: ^_Scanner, dialect: Source_Dialect) {
 				}
 			}
 			if inner_start < inner_end {
-				_scan_js_ts(s, inner_start, inner_end, false)
+				_scan_js_ts(s, inner_start, inner_end, dialect == .Astro)
 			}
 			i = expr_end
 			text_start = i

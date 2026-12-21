@@ -97,17 +97,110 @@ _check_no_debugger :: proc(l: ^_Linter, stmt: ^ast.Debugger_Stmt, safe_to_remove
 	if !(.No_Debugger in l.enabled) || stmt == nil {
 		return
 	}
+	has_fix := safe_to_remove
+	repl := ""
+	if has_fix {
+		local, ok := sp.unshift(stmt.span, l.prog_base)
+		if !ok || !sp.is_valid(local) || uint(local.end) > uint(len(l.src)) {
+			has_fix = false
+		} else {
+			prev_b, has_prev := _prev_non_trivia_byte(l.src, int(local.start))
+			if has_prev && prev_b != ';' && prev_b != '{' {
+				next_b, has_next := _next_non_trivia_byte(l.src, int(local.end))
+				if has_next && _is_asi_continuation_byte(next_b) {
+					repl = ";"
+				}
+			}
+		}
+	}
 	_emit_diag(
 		l,
 		.No_Debugger,
 		stmt.span,
 		found           = "debugger",
 		hint            = "remove debugger statement before committing",
-		has_fix         = safe_to_remove,
+		has_fix         = has_fix,
 		fix_span        = stmt.span,
-		fix_replacement = "",
+		fix_replacement = repl,
 		fix_safety      = .Safe,
 	)
+}
+
+@(private = "file", require_results)
+_is_asi_continuation_byte :: #force_inline proc "contextless" (b: u8) -> bool {
+	switch b {
+	case '(', '[', '`', '+', '-', '/':
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_js_ascii_ws :: #force_inline proc "contextless" (b: u8) -> bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\v' || b == '\f'
+}
+
+@(private = "file", require_results)
+_prev_non_trivia_byte :: proc "contextless" (src: string, pos: int) -> (u8, bool) {
+	i := min(pos, len(src))
+	for i > 0 {
+		for i > 0 && _is_js_ascii_ws(src[i - 1]) {
+			i -= 1
+		}
+		if i >= 2 && src[i - 2] == '*' && src[i - 1] == '/' {
+			j := i - 2
+			found_open := false
+			for j >= 2 {
+				if src[j - 2] == '/' && src[j - 1] == '*' {
+					i = j - 2
+					found_open = true
+					break
+				}
+				j -= 1
+			}
+			if found_open {
+				continue
+			}
+		}
+		break
+	}
+	if i <= 0 {
+		return 0, false
+	}
+	return src[i - 1], true
+}
+
+@(private = "file", require_results)
+_next_non_trivia_byte :: proc "contextless" (src: string, pos: int) -> (u8, bool) {
+	n := len(src)
+	i := max(pos, 0)
+	for i < n {
+		for i < n && _is_js_ascii_ws(src[i]) {
+			i += 1
+		}
+		if i + 1 < n && src[i] == '/' {
+			if src[i + 1] == '/' {
+				i += 2
+				for i < n && src[i] != '\n' && src[i] != '\r' {
+					i += 1
+				}
+				continue
+			}
+			if src[i + 1] == '*' {
+				i += 2
+				for i + 1 < n && !(src[i] == '*' && src[i + 1] == '/') {
+					i += 1
+				}
+				i = min(i + 2, n)
+				continue
+			}
+		}
+		break
+	}
+	if i >= n {
+		return 0, false
+	}
+	return src[i], true
 }
 
 // =============================================================================
@@ -754,6 +847,17 @@ _pattern_all_bindings_never_reassigned :: proc "contextless" (
 		if !syntax.scope_id_is_none(scope_id) {
 			if .Direct_Eval in semantic.scoping_scope_flags(sc, scope_id) {
 				return 0, false
+			}
+			if len(l.opts.template_mutated_names) > 0 {
+				top_scope := l.opts.scope_start
+				if syntax.scope_id_is_none(top_scope) {
+					top_scope = syntax.SCOPE_ID_ROOT
+				}
+				if scope_id == top_scope || scope_id == syntax.SCOPE_ID_ROOT {
+					if _slice_contains_str(l.opts.template_mutated_names, p.name) {
+						return 0, false
+					}
+				}
 			}
 		}
 		refs := semantic.scoping_symbol_resolved_references(sc, p.symbol_id)

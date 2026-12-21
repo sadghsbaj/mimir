@@ -808,6 +808,20 @@ test_redteam_zero_fp_and_scanner_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, bag.items[0].found, "recieve")
 		testing.expect_value(t, bag.items[0].expected, "receive")
 	}
+
+	// 5. Astro `{expr}` interpolation with embedded JSX closing tags (`</div>`, `</span>`)
+	//    must NOT misparse closing tags as regex literals and swallow subsequent typos!
+	diag.bag_reset(&bag)
+	astro_src := "---\nconst show = true;\n---\n{show && <div><span>ok</span><span>recieve</span></div>}\n{show && <div>seperate</div>}\n"
+	sf_astro, _ := source.from_string(span.Source_Id(43), "Card.astro", astro_src, {})
+	lint_typos(astro_src, .Astro, &sf_astro, DEFAULT_TYPOS_OPTIONS, &bag, nil, context.allocator)
+	testing.expect_value(t, len(bag.items), 2)
+	if len(bag.items) == 2 {
+		testing.expect_value(t, bag.items[0].found, "recieve")
+		testing.expect_value(t, bag.items[0].expected, "receive")
+		testing.expect_value(t, bag.items[1].found, "seperate")
+		testing.expect_value(t, bag.items[1].expected, "separate")
+	}
 }
 
 @(test)

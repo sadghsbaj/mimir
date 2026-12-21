@@ -317,6 +317,7 @@ plugin_host_run_file :: proc(
 		odin_ctx         = context,
 		alloc            = alloc,
 		plugin_overrides = plugin_overrides,
+		src              = src,
 		source_id        = sf.id if sf != nil else sp.SOURCE_ID_NONE,
 		base_offset      = sf.desc.base_offset if sf != nil else u32(0),
 		src_len          = u32(min(uint(len(src)), uint(max(u32)))),
@@ -352,6 +353,7 @@ _Emit_Context :: struct {
 	alloc:            mem.Allocator,
 	plugin_overrides: []lint_core.Rule_Override,
 	plugin_name:      string,
+	src:              string,
 	source_id:       sp.Source_Id,
 	base_offset:     u32,
 	src_len:         u32,
@@ -512,6 +514,10 @@ _plugin_emit_trampoline :: proc "c" (host_ctx: rawptr, raw_diag: ^Mimir_Plugin_D
 				all_edits_valid = false
 				break
 			}
+			if !_is_utf8_codepoint_boundary(ctx.src, pe.start) || !_is_utf8_codepoint_boundary(ctx.src, pe.end) {
+				all_edits_valid = false
+				break
+			}
 			if pe.replacement.len > MAX_PLUGIN_EDIT_REPL_LEN || (pe.replacement.len > 0 && pe.replacement.ptr == nil) {
 				all_edits_valid = false
 				break
@@ -637,6 +643,18 @@ _write_sanitized_utf8 :: proc "contextless" (dst: []u8, src: []u8) -> int {
 		i += sz
 	}
 	return w
+}
+
+@(private = "file", require_results)
+_is_utf8_codepoint_boundary :: #force_inline proc "contextless" (src: string, off: u32) -> bool {
+	idx := int(off)
+	if idx < 0 || idx > len(src) {
+		return false
+	}
+	if idx == 0 || idx == len(src) {
+		return true
+	}
+	#no_bounds_check return (src[idx] & 0xC0) != 0x80
 }
 
 @(private = "file", require_results)

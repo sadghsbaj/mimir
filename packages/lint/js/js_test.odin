@@ -270,11 +270,14 @@ test_rule_05_use_isnan :: proc(t: ^testing.T) {
 	defer diag.bag_destroy(&bag)
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_USE_ISNAN), 4)
 
-	// Safe autofix for === NaN and !== NaN.
+	// Suggestion autofix (NOT .Safe!) for === NaN and !== NaN.
 	fix_src := "const a = x === NaN;\nconst b = y !== NaN;\n"
 	bag_fix := _run_lint(t, fix_src, source.descriptor_js(), {rules = &cfg})
 	defer diag.bag_destroy(&bag_fix)
-	fixed := _apply_fixes(t, fix_src, &bag_fix, .Safe_Only)
+	safe_only := _apply_fixes(t, fix_src, &bag_fix, .Safe_Only)
+	defer delete(safe_only, context.allocator)
+	testing.expect_value(t, safe_only, fix_src)
+	fixed := _apply_fixes(t, fix_src, &bag_fix, .Include_Suggestions)
 	defer delete(fixed, context.allocator)
 	testing.expect_value(t, fixed, "const a = Number.isNaN(x);\nconst b = !Number.isNaN(y);\n")
 
@@ -1318,7 +1321,7 @@ switch (x) {
 
 @(test)
 test_redteam_js_registry_fixable_metadata :: proc(t: ^testing.T) {
-	testing.expect_value(t, lint_core.ALL_RULES[.Use_Isnan].fixable, lint_core.Fix_Capability.Safe)
+	testing.expect_value(t, lint_core.ALL_RULES[.Use_Isnan].fixable, lint_core.Fix_Capability.Suggestion)
 	testing.expect_value(t, lint_core.ALL_RULES[.No_Self_Assign].fixable, lint_core.Fix_Capability.None)
 	testing.expect_value(t, lint_core.ALL_RULES[.No_Invalid_Remove_Event_Listener].fixable, lint_core.Fix_Capability.None)
 	testing.expect_value(t, lint_core.ALL_RULES[.Throw_New_Error].fixable, lint_core.Fix_Capability.Safe)
@@ -2318,5 +2321,115 @@ test_astro_js_redteam_edge_cases :: proc(t: ^testing.T) {
 				`import { defineCollection } from "astro:content";` + "\n" + `import { z } from "astro/zod";` + "\n",
 			)
 		}
+	}
+}
+
+@(test)
+test_redteam_autofix_asi_fusion_comments_and_delete :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. `no-debugger` ASI corruption guard: deleting `debugger;` between non-semicolon stmt and
+	//    ASI-continuation `(`, `[`, `` ` ``, `+`, `-`, `/` MUST emit `;` instead of fusing statements!
+	{
+		cfg := _only_rule_cfg(.No_Debugger)
+		asi_cases := [?]struct {
+			input:    string,
+			expected: string,
+		}{
+			{"const x = getFn\ndebugger;\n(run)()\n", "const x = getFn\n;\n(run)()\n"},
+			{"const x = arr\ndebugger;\n[0].forEach(fn)\n", "const x = arr\n;\n[0].forEach(fn)\n"},
+			{"const x = tag\ndebugger;\n`tpl`\n", "const x = tag\n;\n`tpl`\n"},
+			{"const x = a\ndebugger;\n+b\n", "const x = a\n;\n+b\n"},
+			{"const x = a\ndebugger;\n-b\n", "const x = a\n;\n-b\n"},
+			{"const x = a\ndebugger;\n/re/.test(s)\n", "const x = a\n;\n/re/.test(s)\n"},
+			// Preceded by `;`, `{`, or BOF -> clean empty deletion!
+			{"const x = getFn;\ndebugger;\n(run)()\n", "const x = getFn;\n\n(run)()\n"},
+			{"{ debugger;\n(run)() }\n", "{ \n(run)() }\n"},
+			{"debugger;\n(run)()\n", "\n(run)()\n"},
+		}
+		for tc in asi_cases {
+			bag := _run_lint(t, tc.input, source.descriptor_js(), {rules = &cfg})
+			defer diag.bag_destroy(&bag)
+			testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_DEBUGGER), 1)
+			fixed := _apply_fixes(t, tc.input, &bag, .Safe_Only)
+			defer delete(fixed, alloc)
+			testing.expect_value(t, fixed, tc.expected)
+		}
+	}
+
+	// 2. `use-isnan`, `no-compare-neg-zero`, `throw-new-error`:
+	//    - Token fusion guard (`return(x) === NaN`, `return(x) === -0`, `throw(Error)("boom")`)
+	//    - Skip fix when comment lies inside replaced range
+	//    - Skip fix when BOTH sides of `use-isnan` are `NaN` (`NaN === NaN` semantic flip!)
+	{
+		cfg_nan := _only_rule_cfg(.Use_Isnan)
+		src_nan := "function f(x) { return(x) === NaN; }\n"
+		bag_nan := _run_lint(t, src_nan, source.descriptor_js(), {rules = &cfg_nan})
+		defer diag.bag_destroy(&bag_nan)
+		fixed_nan := _apply_fixes(t, src_nan, &bag_nan, .Include_Suggestions)
+		defer delete(fixed_nan, alloc)
+		testing.expect_value(t, fixed_nan, "function f(x) { return Number.isNaN((x)); }\n")
+
+		// NaN === NaN and comment-containing comparisons MUST NOT emit a fix.
+		src_skip := "const a = NaN === NaN;\nconst b = x /* keep */ === NaN;\n"
+		bag_skip := _run_lint(t, src_skip, source.descriptor_js(), {rules = &cfg_nan})
+		defer diag.bag_destroy(&bag_skip)
+		testing.expect_value(t, _count_code(&bag_skip, lint_core.DIAG_X_LINT_USE_ISNAN), 2)
+		for &d in bag_skip.items {
+			testing.expect_value(t, diag.diag_fix_count(&d), 0)
+		}
+
+		cfg_nz := _only_rule_cfg(.No_Compare_Neg_Zero)
+		src_nz := "function g(x) { return(x) === -0; }\nconst c = x /* keep */ === -0;\n"
+		bag_nz := _run_lint(t, src_nz, source.descriptor_js(), {rules = &cfg_nz})
+		defer diag.bag_destroy(&bag_nz)
+		testing.expect_value(t, _count_code(&bag_nz, lint_core.DIAG_X_LINT_NO_COMPARE_NEG_ZERO), 2)
+		testing.expect_value(t, diag.diag_fix_count(&bag_nz.items[0]), 1)
+		testing.expect_value(t, diag.diag_fix_count(&bag_nz.items[1]), 0)
+		fixed_nz := _apply_fixes(t, src_nz, &bag_nz, .Include_Suggestions)
+		defer delete(fixed_nz, alloc)
+		testing.expect_value(t, fixed_nz, "function g(x) { return Object.is((x), -0); }\nconst c = x /* keep */ === -0;\n")
+
+		cfg_tne := _only_rule_cfg(.Throw_New_Error)
+		src_tne := "function h() { throw(Error)(\"boom\"); }\n"
+		bag_tne := _run_lint(t, src_tne, source.descriptor_js(), {rules = &cfg_tne})
+		defer diag.bag_destroy(&bag_tne)
+		fixed_tne := _apply_fixes(t, src_tne, &bag_tne, .Safe_Only)
+		defer delete(fixed_tne, alloc)
+		testing.expect_value(t, fixed_tne, "function h() { throw new (Error)(\"boom\"); }\n")
+	}
+
+	// 3. `perf/no-delete` `.Suggestion` only attaches when unwrapped argument is a non-optional member expr!
+	{
+		cfg := _only_rule_cfg(.Perf_No_Delete)
+		src :=
+			"delete obj.a;\n" +
+			"delete obj[\"k\"];\n" +
+			"delete obj?.a;\n" +
+			"delete obj?.a.b;\n" +
+			"delete fn();\n" +
+			"delete x;\n"
+		bag := _run_lint(t, src, source.descriptor_js(), {rules = &cfg})
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_PERF_NO_DELETE), 6)
+		testing.expect_value(t, diag.diag_fix_count(&bag.items[0]), 1)
+		testing.expect_value(t, diag.diag_fix_count(&bag.items[1]), 1)
+		testing.expect_value(t, diag.diag_fix_count(&bag.items[2]), 0)
+		testing.expect_value(t, diag.diag_fix_count(&bag.items[3]), 0)
+		testing.expect_value(t, diag.diag_fix_count(&bag.items[4]), 0)
+		testing.expect_value(t, diag.diag_fix_count(&bag.items[5]), 0)
+
+		fixed := _apply_fixes(t, src, &bag, .Include_Suggestions)
+		defer delete(fixed, alloc)
+		testing.expect_value(
+			t,
+			fixed,
+			"obj.a = undefined;\n" +
+			"obj[\"k\"] = undefined;\n" +
+			"delete obj?.a;\n" +
+			"delete obj?.a.b;\n" +
+			"delete fn();\n" +
+			"delete x;\n",
+		)
 	}
 }
