@@ -66,7 +66,7 @@ REGISTERED_COMMANDS := [9]Command_Meta{
 		id      = .Fmt,
 		name    = "fmt",
 		summary = "Format JS/TS/Svelte/Astro/CSS/HTML/JSON/TOML/YAML/XML/MD files",
-		usage   = "mimir fmt [paths...] [--check] [--write] [--diff] [--stdin <filename>] [--config <path>] [--threads <N>] [--json]",
+		usage   = "mimir fmt [paths...] [--check] [--write] [--diff] [--stdin <filename>] [--config <path>] [--threads <N>] [--json]\n       mimir fmt order <diff|sync> [flags]",
 		details = "flags:\n" +
 			"  --write             Format and overwrite changed files in place (default)\n" +
 			"  --check             Check formatting without modifying files (exit 1 if unformatted)\n" +
@@ -75,7 +75,12 @@ REGISTERED_COMMANDS := [9]Command_Meta{
 			"  --config <path>     Explicit path to mimir.toml\n" +
 			"  --threads <N>       Worker threads (0..256; 0 = auto)\n" +
 			"  --json              Output diagnostics as mimir:diag JSONL\n" +
-			"  -h, --help          Show help\n",
+			"  -h, --help          Show help\n" +
+			"subcommands:\n" +
+			"  order diff [--json] [--config <path>]\n" +
+			"                      Show missing standard CSS properties in css_order\n" +
+			"  order sync [--dry-run] [--merge] [--reset] [--yes] [--config <path>]\n" +
+			"                      Upgrade or semantically merge managed order templates\n",
 	},
 	{
 		id      = .Lint,

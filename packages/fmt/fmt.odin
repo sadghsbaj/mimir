@@ -13,6 +13,7 @@ import ir "mimir_fmt:ir"
 import fmt_js "mimir_fmt:js"
 import fmt_json "mimir_fmt:json"
 import fmt_md "mimir_fmt:md"
+import fmt_order "mimir_fmt:order"
 import fmt_svelte "mimir_fmt:svelte"
 import fmt_toml "mimir_fmt:toml"
 import fmt_xml "mimir_fmt:xml"
@@ -49,12 +50,14 @@ _FORMATTABLE_KINDS :: bit_set[workspace.File_Kind; u32]{
 
 @(private = "file")
 _Embedded_Ctx :: struct {
-	root:        ^_Embedded_Ctx,
-	out_arena:   ^arena.Arena,
-	depth:       int,
-	alloc:       mem.Allocator,
-	scratch:     arena.Arena,
-	has_scratch: bool,
+	root:         ^_Embedded_Ctx,
+	out_arena:    ^arena.Arena,
+	css_order:    ^fmt_order.Css_Order_Config,
+	import_order: ^fmt_js.Import_Order_Config,
+	depth:        int,
+	alloc:        mem.Allocator,
+	scratch:      arena.Arena,
+	has_scratch:  bool,
 }
 
 // Returns true iff `kind` is one of the 19 supported formatter dialects.
@@ -133,6 +136,51 @@ apply_config_overrides :: proc "contextless" (
 	return ir.normalize_format_options(out)
 }
 
+// Evaluates `overrides` in declaration order against `/`-normalized `rel_path`,
+// returning the effective `css_order` and `import_order` config paths (empty string disables sorting).
+@(require_results)
+resolve_order_paths :: proc "contextless" (
+	base: config.Fmt_Config,
+	rel_path: string,
+	overrides: []config.Override_Rule,
+) -> (
+	css_order_path: string,
+	import_order_path: string,
+) {
+	css_order_path = base.css_order
+	import_order_path = base.import_order
+	if len(overrides) == 0 || len(rel_path) == 0 {
+		return css_order_path, import_order_path
+	}
+
+	for rule in overrides {
+		if !rule.has_fmt {
+			continue
+		}
+		if !rule.fmt.has_css_order && !rule.fmt.has_import_order {
+			continue
+		}
+		matched := false
+		for pat in rule.files {
+			if workspace.glob_match(pat, rel_path) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if rule.fmt.has_css_order {
+			css_order_path = rule.fmt.css_order
+		}
+		if rule.fmt.has_import_order {
+			import_order_path = rule.fmt.import_order
+		}
+	}
+
+	return css_order_path, import_order_path
+}
+
 // Formats `src` according to `kind` and `opts`, wiring real depth-bounded embedded formatting
 // for HTML, Svelte, Astro, and Markdown.
 //
@@ -152,10 +200,14 @@ format_source :: proc(
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
 	scratch_arena: ^arena.Arena = nil,
+	css_order: ^fmt_order.Css_Order_Config = nil,
+	import_order: ^fmt_js.Import_Order_Config = nil,
 ) -> ir.Format_Result {
 	emb_ctx := _Embedded_Ctx{
-		depth = 0,
-		alloc = alloc,
+		css_order    = css_order,
+		import_order = import_order,
+		depth        = 0,
+		alloc        = alloc,
 	}
 	emb_ctx.root = &emb_ctx
 	defer if emb_ctx.has_scratch {
@@ -165,7 +217,7 @@ format_source :: proc(
 		proc_     = _embedded_dispatch,
 		user_data = &emb_ctx,
 	}
-	return _format_source_internal(src, kind, opts, hook, out_arena, diags, source_id, alloc, scratch_arena)
+	return _format_source_internal(src, kind, opts, hook, out_arena, diags, source_id, alloc, scratch_arena, css_order, import_order)
 }
 
 // Classifies `path` via `workspace.classify_path` and dispatches to `format_source`.
@@ -179,9 +231,11 @@ format_path :: proc(
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
 	scratch_arena: ^arena.Arena = nil,
+	css_order: ^fmt_order.Css_Order_Config = nil,
+	import_order: ^fmt_js.Import_Order_Config = nil,
 ) -> ir.Format_Result {
 	kind := workspace.classify_path(path)
-	return format_source(src, kind, opts, out_arena, diags, source_id, alloc, scratch_arena)
+	return format_source(src, kind, opts, out_arena, diags, source_id, alloc, scratch_arena, css_order, import_order)
 }
 
 // =============================================================================
@@ -199,25 +253,27 @@ _format_source_internal :: proc(
 	source_id: sp.Source_Id,
 	alloc: mem.Allocator,
 	scratch_arena: ^arena.Arena,
+	css_order: ^fmt_order.Css_Order_Config,
+	import_order: ^fmt_js.Import_Order_Config,
 ) -> ir.Format_Result {
 	norm_opts := ir.normalize_format_options(opts)
 
 	switch kind {
 	case .JS, .MJS, .CJS, .JSX, .TS, .MTS, .CTS, .TSX, .D_TS:
 		desc := _js_descriptor_for_kind(kind)
-		return fmt_js.format_js(src, desc, norm_opts, out_arena, diags, source_id, alloc, scratch_arena)
+		return fmt_js.format_js(src, desc, norm_opts, out_arena, diags, source_id, alloc, scratch_arena, import_order)
 
 	case .CSS:
-		return fmt_css.format_css(src, norm_opts, out_arena, diags, source_id, alloc, scratch_arena)
+		return fmt_css.format_css(src, norm_opts, out_arena, diags, source_id, alloc, scratch_arena, css_order)
 
 	case .HTML:
-		return fmt_html.format_html(src, norm_opts, hook, out_arena, diags, source_id, alloc, scratch_arena)
+		return fmt_html.format_html(src, norm_opts, hook, out_arena, diags, source_id, alloc, scratch_arena, css_order, import_order)
 
 	case .Svelte:
-		return fmt_svelte.format_svelte(src, norm_opts, hook, out_arena, diags, source_id, alloc, scratch_arena)
+		return fmt_svelte.format_svelte(src, norm_opts, hook, out_arena, diags, source_id, alloc, scratch_arena, css_order, import_order)
 
 	case .Astro:
-		return fmt_astro.format_astro(src, norm_opts, hook, out_arena, diags, source_id, alloc, scratch_arena)
+		return fmt_astro.format_astro(src, norm_opts, hook, out_arena, diags, source_id, alloc, scratch_arena, css_order, import_order)
 
 	case .JSON:
 		return fmt_json.format_json(
@@ -335,10 +391,12 @@ _embedded_dispatch :: proc(
 	}
 
 	child_ctx := _Embedded_Ctx{
-		root      = root_ctx,
-		out_arena = a,
-		depth     = parent_ctx.depth + 1,
-		alloc     = parent_ctx.alloc,
+		root         = root_ctx,
+		out_arena    = a,
+		css_order    = parent_ctx.css_order,
+		import_order = parent_ctx.import_order,
+		depth        = parent_ctx.depth + 1,
+		alloc        = parent_ctx.alloc,
 	}
 	child_hook := ir.Embedded_Hook{
 		proc_     = _embedded_dispatch,
@@ -356,6 +414,8 @@ _embedded_dispatch :: proc(
 		source_id     = sp.SOURCE_ID_NONE,
 		alloc         = parent_ctx.alloc,
 		scratch_arena = child_scratch,
+		css_order     = parent_ctx.css_order,
+		import_order  = parent_ctx.import_order,
 	)
 	if !res.ok {
 		return "", false

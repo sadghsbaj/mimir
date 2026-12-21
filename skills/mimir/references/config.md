@@ -48,6 +48,8 @@ Required only when running `mimir fmt`.
 | `semicolons` | `"always"\|"as_needed"` | yes | yes | JS/TS statement semicolon policy. |
 | `trailing_commas` | `"all"\|"none"` | yes | yes | Multi-line trailing comma policy (strict JSON never emits trailing commas). |
 | `html_whitespace` | `"css"\|"strict"\|"ignore"` | yes | yes | HTML/Svelte/Astro whitespace sensitivity mode. |
+| `import_order` | `string` | yes | yes | Project-relative `.toml` path to import-order config (e.g. `".mimir/fmt/import-order.toml"`) or `""` to disable import sorting. |
+| `css_order` | `string` | yes | yes | Project-relative `.toml` path to CSS property-order config (e.g. `".mimir/fmt/css-order.toml"`) or `""` to disable CSS property sorting. |
 
 ### `[lint]` (optional, opt-in; overridable)
 
@@ -72,7 +74,7 @@ Evaluated in declaration order against `/`-normalized project-root-relative path
 |---|---|---|---|
 | `files` | `glob[]` | yes (non-empty) | File globs this override applies to. |
 | `[overrides.check]` | table | no | Any subset of `svelte`, `astro`, `jsx`, `skip_lib_check`, `warnings_as_errors`. Setting `tsconfig` or `lib_dir` here fails with `X9111`. |
-| `[overrides.fmt]` | table | no | Any subset of `line_width`, `indent_style`, `indent_width`, `quotes`, `semicolons`, `trailing_commas`, `html_whitespace`. |
+| `[overrides.fmt]` | table | no | Any subset of `line_width`, `indent_style`, `indent_width`, `quotes`, `semicolons`, `trailing_commas`, `html_whitespace`, `import_order`, `css_order` (set `""` to disable sorting on matching files). |
 | `[overrides.lint]` | table | no | Any subset of `type_aware`, `typos`, `warnings_as_errors`, and `[overrides.lint.rules]`. Setting project-wide keys `unused`, `plugins`, `entry_points`, or `ignore_words` here fails with `X9111`. |
 
 ## 3. Glob & `.gitignore` Semantics
@@ -129,6 +131,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ".mimir/fmt/import-order.toml"
+css_order = ".mimir/fmt/css-order.toml"
 
 [lint]
 type_aware = true
@@ -184,10 +188,15 @@ warnings_as_errors = false
   2. `$XDG_CONFIG_HOME/mimir/mimir.toml` (if `XDG_CONFIG_HOME` is set and non-empty).
   3. `$HOME/.config/mimir/mimir.toml` (if `HOME` is set and non-empty).
 - **Pre-copy validation:** Template bytes are parsed and strictly validated **before** writing anything. An invalid template exits `2` with diagnostics on `stderr` and creates neither `mimir.toml` nor `.mimir/`.
-- **Overwrite guard:** Refuses to overwrite an existing `./mimir.toml` unless `--force` is passed (exit `2`).
-- **Artifacts created:** Copies template verbatim to `./mimir.toml` and creates `./.mimir/` with **no `.gitignore` inside** (keep `.mimir/` tracked in git).
+- **Overwrite guard:** Refuses to overwrite an existing `./mimir.toml` unless `--force` is passed (exit `2`). Existing `.mimir/fmt/*.toml` files are also preserved unless `--force` is passed.
+- **Artifacts created:**
+  - `./mimir.toml` (copied verbatim from central/explicit template)
+  - `./.mimir/` with **no `.gitignore` inside** (keep `.mimir/` tracked in git) and subdirectories:
+    - `.mimir/plugins/` — native Odin lint plugins
+    - `.mimir/fmt/` — `css-order.toml` and `import-order.toml` sourced from `$XDG_CONFIG_HOME/mimir/fmt/` (or `$HOME/.config/mimir/fmt/`) with fallback to embedded canonical templates, stamped with `# mimir-template-sha256: <hex>`
+    - `.mimir/lint/` — project lint assets
 
-## 6. Config Diagnostic Codes (`X9101..X9114`)
+## 6. Config Diagnostic Codes (`X9101..X9114`, `X9201`)
 
 TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9114`:
 
@@ -206,6 +215,7 @@ TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9
 | `X9111` | `config.invalid_override` | Non-table override entry, empty `overrides.files`, or non-overridable key (`tsconfig`, `lib_dir`, `unused`, `plugins`, `entry_points`, `ignore_words`). |
 | `X9112` | `config.template_not_found` / `config.template_error` | Missing or invalid template path during `mimir init`. |
 | `X9113` | `config.already_exists` | `./mimir.toml` already exists without `--force`. |
-| `X9114` | `config.invalid_path` | Invalid plugin path in `[lint].plugins` (empty, NUL byte, absolute/drive-qualified, `..` traversal, or missing `.odin` extension). |
+| `X9114` | `config.invalid_path` | Invalid project-relative path in `[lint].plugins` (must end in `.odin`) or `[fmt]` / `[overrides.fmt]` `import_order`/`css_order` (must be `""` or relative `.toml` without `..`). |
+| `X9201` | `fmt.css_order_outdated` | Non-fatal `stderr` notice emitted by `mimir fmt` and `mimir validate` when configured `css_order` omits standard CSS properties (run `mimir fmt order diff` or `mimir fmt order sync`). |
 
 **Typo suggestions (`X9104` / `X9105`):** Unknown section or key names within case-insensitive Levenshtein distance `<= 2` of a valid key emit `hint="Did you mean \"<key>\"?"` plus a suggestion `Fix_Edit` (`fix?=start..end:"<key>"` in compact mode; `"fix":{"k":"sug","e":[[start,end,"<key>"]]}` in `--json`).

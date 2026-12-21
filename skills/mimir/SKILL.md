@@ -28,11 +28,12 @@ description: >-
 
 | Command | Summary |
 |---|---|
-| `mimir init [--force] [--template <path>]` | Validate template, copy verbatim to `./mimir.toml`, create `.mimir/`. |
-| `mimir validate [--config <path>] [--json]` | Strictly validate `mimir.toml` (never walks workspace or loads TS libs). |
+| `mimir init [--force] [--template <path>]` | Validate template, copy verbatim to `./mimir.toml`, create `.mimir/{plugins,fmt,lint}/` + stamped `.mimir/fmt/{css,import}-order.toml`. |
+| `mimir validate [--config <path>] [--json]` | Strictly validate `mimir.toml` and linked order files (never walks workspace or loads TS libs). |
 | `mimir schema [section]` | Print strict `mimir.toml` schema (`workspace`, `check`, `fmt`, `lint`, `overrides`, or omit for all). |
 | `mimir check [paths...] [--config <path>] [--threads <N>] [--json]` | Type-check JS/TS/JSX/TSX/Svelte/Astro (`--threads`: `0..=256`, `0 = auto`; use `--` before paths starting with `-`). |
-| `mimir fmt [paths...] [--check\|--write\|--diff] [--stdin <file>] [--config <path>] [--threads <N>] [--json]` | Format 19 dialects (JS/TS/JSX/TSX/Svelte/Astro/CSS/HTML/JSON/JSONC/TOML/YAML/XML/MD) with recursive embedded formatting. |
+| `mimir fmt [paths...] [--check\|--write\|--diff] [--stdin <file>] [--config <path>] [--threads <N>] [--json]` | Format 19 dialects (JS/TS/JSX/TSX/Svelte/Astro/CSS/HTML/JSON/JSONC/TOML/YAML/XML/MD) with recursive embedded formatting and explicit CSS/import sorting. |
+| `mimir fmt order <diff\|sync> [flags]` | Inspect missing CSS properties (`diff [--json]`) or upgrade/merge/reset managed `.mimir/fmt/*.toml` templates (`sync [--dry-run] [--merge] [--reset] [--yes]`). |
 | `mimir lint [paths...] [--fix\|--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--list-rules] [--config <path>] [--threads <N>] [--json]` | Strict-by-default multi-language linter (67 built-in rules, type-aware `ts/*`, Knip `unused/*`, `typos`, native Odin plugins). |
 | `mimir skill [sync] [--dir <path>]` | Install or update this embedded skill in `<dir>/mimir` (default `<dir>`: `.agents/skills`). Never touches sibling skills or untracked user files. |
 | `mimir version` / `-V` / `--version` | Print `mimir <version> (<os>/<arch>)`. |
@@ -70,12 +71,16 @@ mimir check --json            # Machine-readable RFC 8259 JSONL on stdout
 mimir check --threads 4       # Override workspace.threads for this run
 ```
 
-### Formatting Code
+### Formatting Code & Managing Order Templates
 ```bash
-mimir fmt                     # Format workspace in place (skips unchanged files)
-mimir fmt --check             # CI check: exit 1 with F6006 diagnostics if unformatted
-mimir fmt --diff src/         # Preview unified diff without modifying files
-mimir fmt --stdin app.ts      # Format stdin using app.ts dialect and [[overrides]]
+mimir fmt                             # Format workspace in place (with CSS/import sorting if configured)
+mimir fmt --check                     # CI check: exit 1 with F6006 diagnostics if unformatted
+mimir fmt --diff src/                 # Preview unified diff without modifying files
+mimir fmt --stdin app.ts              # Format stdin using app.ts dialect and [[overrides]]
+mimir fmt order diff [--json]         # Inspect missing standard CSS properties & template status
+mimir fmt order sync [--dry-run]      # Clean 1:1 upgrade if unmodified (refuses customized files)
+mimir fmt order sync --merge          # Semantically insert missing CSS properties into custom file
+mimir fmt order sync --reset          # Reset managed order templates to canonical stamped defaults
 ```
 
 ### Linting & Auto-Fixing Code
