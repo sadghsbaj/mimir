@@ -8,6 +8,7 @@ import "mimir:source"
 import sp "mimir:span"
 import css_parser "mimir_css:parser"
 import lint_core "mimir_lint:core"
+import astro "../../astro"
 
 @(private = "file")
 _count_code :: proc(bag: ^diag.Diag_Bag, code: diag.Diag_Code) -> int {
@@ -1078,5 +1079,136 @@ const arr = [1, 2];
 <StaticCard onEvent={handleEvent} data={lookup} cls={Helper} />`
 		lint_astro_source(fm_src, nil, {}, &bag, nil, alloc)
 		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 7)
+	}
+}
+
+@(test)
+test_astro_web_redteam_edge_cases :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	// 1. X14604: multi-specifier import preserving `fade`, <ClientRouter.Sub /> conflict guard,
+	//    <script> reference guard, and non-zero base_offset / emit_shift on Fix_Multi.
+	{
+		// 1a. Multi-specifier import preserves sibling `fade`.
+		src_multi := "---\nimport { ViewTransitions, fade } from \"astro:transitions\";\n---\n<ViewTransitions />\n<div transition:animate={fade({ duration: '0.2s' })} />\n"
+		lint_astro_source(src_multi, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS), 1)
+		edits_m := lint_core.collect_applicable_edits(bag.items[:], .Safe_Only, alloc, u32(len(src_multi)))
+		defer if edits_m != nil { delete(edits_m, alloc) }
+		testing.expect_value(t, len(edits_m), 2)
+		fixed_m, ferr_m := source.apply_edits(src_multi, edits_m, alloc)
+		testing.expect_value(t, ferr_m, nil)
+		defer delete(fixed_m, alloc)
+		testing.expect_value(
+			t,
+			fixed_m,
+			"---\nimport { ClientRouter, fade } from \"astro:transitions\";\n---\n<ClientRouter />\n<div transition:animate={fade({ duration: '0.2s' })} />\n",
+		)
+
+		// 1b. <ClientRouter.Sub /> member component conflict -> diagnostic WITHOUT fix!
+		diag.bag_reset(&bag)
+		src_sub := "---\nimport { ViewTransitions } from \"astro:transitions\";\n---\n<ViewTransitions />\n<ClientRouter.Sub />\n"
+		lint_astro_source(src_sub, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS), 1)
+		d_sub, _ := _find_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS)
+		testing.expect_value(t, diag.diag_fix_count(d_sub), 0)
+
+		// 1c. <script> reference to ViewTransitions -> diagnostic WITHOUT fix!
+		diag.bag_reset(&bag)
+		src_sc := "---\nimport { ViewTransitions } from \"astro:transitions\";\n---\n<ViewTransitions />\n<script>\n  console.log(ViewTransitions);\n</script>\n"
+		lint_astro_source(src_sc, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS), 1)
+		d_sc, _ := _find_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS)
+		testing.expect_value(t, diag.diag_fix_count(d_sc), 0)
+
+		// 1d. Non-zero base_offset AND explicit emit_shift shift ALL Fix_Multi spans consistently!
+		diag.bag_reset(&bag)
+		base :: u32(50)
+		src_off := "---\nimport { ViewTransitions } from \"astro:transitions\";\n---\n<ViewTransitions />\n"
+		lint_astro_source(src_off, nil, Web_Lint_Options{base_offset = base}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS), 1)
+		edits_off := lint_core.collect_applicable_edits(bag.items[:], .Safe_Only, alloc, u32(len(src_off)), base)
+		defer if edits_off != nil { delete(edits_off, alloc) }
+		testing.expect_value(t, len(edits_off), 2)
+		testing.expect(t, edits_off[0].span.start >= base)
+		testing.expect(t, edits_off[1].span.start >= base)
+		fixed_off, ferr_off := source.apply_edits(src_off, edits_off, alloc, base)
+		testing.expect_value(t, ferr_off, nil)
+		defer delete(fixed_off, alloc)
+		testing.expect_value(t, fixed_off, "---\nimport { ClientRouter } from \"astro:transitions\";\n---\n<ClientRouter />\n")
+
+		// Also exercise emit_shift directly (doc parsed at 0, lint_astro called with base_offset = 50).
+		diag.bag_reset(&bag)
+		p_arena: arena.Arena
+		testing.expect_value(t, arena.init(&p_arena, {mode = .Growing_VM}), nil)
+		defer arena.destroy(&p_arena)
+		sf0 := source.Source_File{text = src_off, id = sp.SOURCE_ID_FIRST}
+		pres0 := astro.parse(&p_arena, &sf0, nil, astro.ASTRO_OPTIONS_DEFAULT)
+		testing.expect(t, pres0.doc != nil)
+		lint_astro(pres0.doc, src_off, &sf0, Web_Lint_Options{base_offset = base}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS), 1)
+		edits_sh := lint_core.collect_applicable_edits(bag.items[:], .Safe_Only, alloc, u32(len(src_off)), base)
+		defer if edits_sh != nil { delete(edits_sh, alloc) }
+		testing.expect_value(t, len(edits_sh), 2)
+		fixed_sh, ferr_sh := source.apply_edits(src_off, edits_sh, alloc, base)
+		testing.expect_value(t, ferr_sh, nil)
+		defer delete(fixed_sh, alloc)
+		testing.expect_value(t, fixed_sh, "---\nimport { ClientRouter } from \"astro:transitions\";\n---\n<ClientRouter />\n")
+	}
+
+	// 2. X14607 & X14608: Host_Expr inside .map() & attribute exprs, comment-only <script>/<style>,
+	//    and comment-only `{/* ... */}` expression children.
+	{
+		diag.bag_reset(&bag)
+		src := `---
+const items = ["<b>a</b>"];
+const raw = "<i>b</i>";
+const x = "ok";
+---
+{items.map((i) => <div set:html={i} />)}
+<Layout header={<div set:html={raw} />} />
+<script set:html={x}>
+  /* block comment */
+  // line comment
+</script>
+<style set:html={x}>
+  /* css comment only */
+</style>
+<div set:text={x}>{/* comment-only expression */}</div>`
+		lint_astro_source(src, nil, {}, &bag, nil, alloc)
+		// 4 set:html directives: inside .map(), inside header={...}, on <script>, on <style>.
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_SET_HTML_DIRECTIVE), 4)
+		// 0 conflict diagnostics: comment-only <script>/<style> and {/* ... */} child are NOT meaningful!
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_CONFLICT_SET_DIRECTIVES), 0)
+	}
+
+	// 3. X14602: nested-block let reassignment, for..of reassignment, var redeclaration,
+	//    template callback parameter shadowing, and literal spread vs Astro.props spread.
+	{
+		diag.bag_reset(&bag)
+		src := `---
+import Island from "./Island.tsx";
+const fn = () => {};
+const items = ["a", "b"];
+let nestedLet = () => {};
+if (items.length > 0) {
+  nestedLet = "safe" as unknown as () => void;
+}
+let loopLet = () => {};
+for (loopLet of items as unknown as (() => void)[]) {}
+var redeclVar = () => {};
+var redeclVar = "safe" as unknown as () => void;
+---
+<!-- Flagged (1): literal spread with arrow function -->
+<Island client:load {...{ onClick: () => {} }} />
+<!-- Allowed (0-FP guards): Astro.props spread, nested let reassignment, for..of reassignment,
+     var redeclaration, and template callback parameter shadowing fn -->
+<Island client:load {...Astro.props} a={nestedLet} b={loopLet} c={redeclVar} />
+{items.map((fn) => <Island client:load label={fn} />)}`
+		lint_astro_source(src, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 1)
 	}
 }

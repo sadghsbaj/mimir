@@ -1978,3 +1978,125 @@ await outer(syncThing.render());
 		testing.expect_value(t, _count_code(&bag_fm, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_ENTRY_RENDER), 4)
 	}
 }
+
+@(test)
+test_astro_js_redteam_edge_cases :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. X14603: non-null assertion `Astro!.glob(...)` is caught.
+	{
+		cfg := _only_rule_cfg(.Astro_No_Deprecated_Astro_Glob)
+		bag := _run_lint(t, "const p = await Astro!.glob('./posts/*.md');\n", source.descriptor_ts(.Module), {rules = &cfg})
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_ASTRO_GLOB), 1)
+	}
+
+	// 2. X14605: default+named no-space, trailing comma, leading `type z`, no-semi, CRLF,
+	//    comment guard, duplicate z, solo-with-existing-zod guard, and non-zero base_offset.
+	{
+		cfg := _only_rule_cfg(.Astro_No_Deprecated_Zod_Import)
+
+		Case :: struct {
+			input:    string,
+			expected: string,
+		}
+		cases := [?]Case{
+			{
+				`import def, { z }from "astro:content";` + "\n",
+				`import def from "astro:content";` + "\n" + `import { z } from "astro/zod";` + "\n",
+			},
+			{
+				`import def, { z, } from "astro:content";` + "\n",
+				`import def from "astro:content";` + "\n" + `import { z } from "astro/zod";` + "\n",
+			},
+			{
+				`import { type z, defineCollection } from "astro:content";` + "\n",
+				`import { defineCollection } from "astro:content";` + "\n" + `import type { z } from "astro/zod";` + "\n",
+			},
+			{
+				`import { defineCollection, z } from "astro:content"` + "\n" + `const x = 1` + "\n",
+				`import { defineCollection } from "astro:content"` + "\n" + `import { z } from "astro/zod";` + "\n" + `const x = 1` + "\n",
+			},
+			{
+				"import { defineCollection, z } from \"astro:content\";\r\nconst x = 1;\r\n",
+				"import { defineCollection } from \"astro:content\";\r\nimport { z } from \"astro/zod\";\r\nconst x = 1;\r\n",
+			},
+		}
+
+		for tc in cases {
+			bag := _run_lint(t, tc.input, source.descriptor_ts(.Module), {rules = &cfg})
+			defer diag.bag_destroy(&bag)
+			testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_ZOD_IMPORT), 1)
+			safety, has_fix := diag.diag_fix_safety(&bag.items[0])
+			testing.expect(t, has_fix && safety == .Safe)
+
+			edits := lint_core.collect_applicable_edits(bag.items[:], .Safe_Only, alloc, u32(len(tc.input)))
+			defer if edits != nil { delete(edits, alloc) }
+			fixed, ferr := source.apply_edits(tc.input, edits, alloc)
+			testing.expect_value(t, ferr, nil)
+			defer delete(fixed, alloc)
+			testing.expect_value(t, fixed, tc.expected)
+
+			// Re-parse verification: MUST have 0 syntax errors.
+			p_arena: arena.Arena
+			testing.expect_value(t, arena.init(&p_arena, {mode = .Growing_VM}), nil)
+			defer arena.destroy(&p_arena)
+			p_bag: diag.Diag_Bag
+			testing.expect_value(t, diag.bag_init(&p_bag, {}, alloc), nil)
+			defer diag.bag_destroy(&p_bag)
+			p_sf, _ := source.from_string(sp.Source_Id(1), "test.ts", fixed, source.descriptor_ts(.Module))
+			_ = parser.parse(&p_arena, &p_sf, &p_bag, {skip_module_record = true})
+			testing.expect_value(t, int(p_bag.error_count), 0)
+		}
+
+		// Comment between specifiers -> diagnostic WITHOUT fix (never eat comments!).
+		{
+			src_c := `import { defineCollection, /* keep */ z } from "astro:content";` + "\n"
+			bag_c := _run_lint(t, src_c, source.descriptor_ts(.Module), {rules = &cfg})
+			defer diag.bag_destroy(&bag_c)
+			testing.expect_value(t, _count_code(&bag_c, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_ZOD_IMPORT), 1)
+			testing.expect_value(t, diag.diag_fix_count(&bag_c.items[0]), 0)
+		}
+
+		// Duplicate `z` in same import -> diagnostics WITHOUT fix!
+		{
+			src_d := `import { z, z as z2 } from "astro:content";` + "\n"
+			bag_d := _run_lint(t, src_d, source.descriptor_ts(.Module), {rules = &cfg})
+			defer diag.bag_destroy(&bag_d)
+			testing.expect_value(t, _count_code(&bag_d, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_ZOD_IMPORT), 2)
+			testing.expect_value(t, diag.diag_fix_count(&bag_d.items[0]), 0)
+			testing.expect_value(t, diag.diag_fix_count(&bag_d.items[1]), 0)
+		}
+
+		// Solo import when "astro/zod" is ALREADY imported -> diagnostic WITHOUT fix!
+		{
+			src_s := "import { z as z0 } from \"astro/zod\";\nimport { z } from \"astro:content\";\n"
+			bag_s := _run_lint(t, src_s, source.descriptor_ts(.Module), {rules = &cfg})
+			defer diag.bag_destroy(&bag_s)
+			testing.expect_value(t, _count_code(&bag_s, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_ZOD_IMPORT), 1)
+			testing.expect_value(t, diag.diag_fix_count(&bag_s.items[0]), 0)
+		}
+
+		// Non-zero base_offset: Fix_Multi spans MUST shift by base_offset!
+		{
+			base :: u32(40)
+			src_b := `import { defineCollection, z } from "astro:content";` + "\n"
+			bag_b := _run_lint(t, src_b, source.descriptor_ts(.Module), {rules = &cfg, base_offset = base})
+			defer diag.bag_destroy(&bag_b)
+			testing.expect_value(t, _count_code(&bag_b, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_ZOD_IMPORT), 1)
+			edits_b := lint_core.collect_applicable_edits(bag_b.items[:], .Safe_Only, alloc, u32(len(src_b)), base)
+			defer if edits_b != nil { delete(edits_b, alloc) }
+			testing.expect_value(t, len(edits_b), 2)
+			testing.expect(t, edits_b[0].span.start >= base)
+			testing.expect(t, edits_b[1].span.start >= base)
+			fixed_b, ferr_b := source.apply_edits(src_b, edits_b, alloc, base)
+			testing.expect_value(t, ferr_b, nil)
+			defer delete(fixed_b, alloc)
+			testing.expect_value(
+				t,
+				fixed_b,
+				`import { defineCollection } from "astro:content";` + "\n" + `import { z } from "astro/zod";` + "\n",
+			)
+		}
+	}
+}

@@ -52,7 +52,7 @@ _check_astro_glob :: proc(l: ^_Linter, call: ^ast.Call_Expr) {
 		return
 	}
 
-	ident, is_id := ast.expr_without_parens(obj).(^ast.Ident_Ref)
+	ident, is_id := _unwrap_parens_and_chain(obj).(^ast.Ident_Ref)
 	if !is_id || ident == nil || ident.name != "Astro" {
 		return
 	}
@@ -197,9 +197,17 @@ _check_astro_zod_import :: proc(l: ^_Linter, imp: ^ast.Import_Declaration) {
 		}
 
 		// Case 1: Solo specifier (`len(imp.specifiers) == 1`, no default/namespace import).
-		// Replace the module specifier literal with `"astro/zod"` / `'astro/zod'` preserving quote style.
+		// Replace the module specifier literal with `"astro/zod"` / `'astro/zod'` preserving quote style,
+		// unless `"astro/zod"` is already imported or already scheduled to be introduced in this file.
 		if len(imp.specifiers) == 1 {
-			has_fix := source_valid && sp.is_valid(imp.source.span)
+			has_fix :=
+				source_valid &&
+				sp.is_valid(imp.source.span) &&
+				!l.has_astro_zod_import &&
+				!l.emitted_astro_zod_insert
+			if has_fix {
+				l.emitted_astro_zod_insert = true
+			}
 			repl := "\"astro/zod\"" if quote == '"' else "'astro/zod'"
 			_emit_diag(
 				l,
@@ -231,7 +239,7 @@ _check_astro_zod_import :: proc(l: ^_Linter, imp: ^ast.Import_Declaration) {
 			continue
 		}
 
-		del_span, del_ok := _compute_mixed_zod_removal_span(l, imp, idx, sp_item, named_count, def_spec)
+		del_span, del_repl, del_ok := _compute_mixed_zod_removal_span(l, imp, idx, sp_item, named_count, def_spec)
 		ins_text, ins_ok := _build_astro_zod_import_line(l, imp, sp_item, quote)
 		if !del_ok || !ins_ok || !sp.is_valid(imp.span) || del_span.end > imp.span.end {
 			_emit_diag(
@@ -246,7 +254,7 @@ _check_astro_zod_import :: proc(l: ^_Linter, imp: ^ast.Import_Declaration) {
 		}
 
 		edits := [2]diag.Fix_Edit{
-			{span = del_span, replacement = ""},
+			{span = del_span, replacement = del_repl},
 			{span = sp.empty_at(imp.span.end), replacement = ins_text},
 		}
 		l.emitted_astro_zod_insert = true
@@ -271,24 +279,26 @@ _compute_mixed_zod_removal_span :: proc "contextless" (
 	sp_item: ^ast.Import_Specifier,
 	named_count: int,
 	def_spec: ^ast.Import_Default_Specifier,
-) -> (sp.Span, bool) {
+) -> (del_span: sp.Span, del_repl: string, ok: bool) {
 	if !sp.is_valid(sp_item.span) || !sp.is_valid(imp.span) {
-		return sp.SPAN_NONE, false
+		return sp.SPAN_NONE, "", false
 	}
 	local_spec, ok_s := sp.unshift(sp_item.span, l.prog_base)
 	local_imp, ok_i := sp.unshift(imp.span, l.prog_base)
 	if !ok_s || !ok_i || local_imp.end > u32(len(l.src)) || local_spec.end > local_imp.end {
-		return sp.SPAN_NONE, false
+		return sp.SPAN_NONE, "", false
 	}
 
 	// Subcase A: `import def, { z } from "astro:content"` -> remove `, { z }` cleanly.
+	// If `}` is immediately followed by non-whitespace (`import def, { z }from ...`), emit `" "`
+	// so `def` and `from` never fuse into `deffrom`!
 	if named_count == 1 {
 		if def_spec == nil || !sp.is_valid(def_spec.span) {
-			return sp.SPAN_NONE, false
+			return sp.SPAN_NONE, "", false
 		}
 		local_def, ok_d := sp.unshift(def_spec.span, l.prog_base)
 		if !ok_d || local_def.end > local_spec.start {
-			return sp.SPAN_NONE, false
+			return sp.SPAN_NONE, "", false
 		}
 		// Find closing `}` after `z` inside `imp.span`.
 		pos := local_spec.end
@@ -302,25 +312,32 @@ _compute_mixed_zod_removal_span :: proc "contextless" (
 				break
 			}
 			if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != ',' {
-				return sp.SPAN_NONE, false
+				return sp.SPAN_NONE, "", false
 			}
 			pos += 1
 		}
 		if !found_rb {
-			return sp.SPAN_NONE, false
+			return sp.SPAN_NONE, "", false
 		}
 		del_start := local_def.end
 		del_end := rbrace + 1
 		if _has_comment_in_range(l.src, del_start, del_end) {
-			return sp.SPAN_NONE, false
+			return sp.SPAN_NONE, "", false
 		}
-		return sp.from_bounds(del_start + l.prog_base, del_end + l.prog_base), true
+		repl := ""
+		if del_end < local_imp.end {
+			nxt := l.src[del_end]
+			if nxt != ' ' && nxt != '\t' && nxt != '\n' && nxt != '\r' {
+				repl = " "
+			}
+		}
+		return sp.from_bounds(del_start + l.prog_base, del_end + l.prog_base), repl, true
 	}
 
 	// Subcase B: `named_count >= 2` -> find adjacent named specifier to remove specifier + comma cleanly.
 	next_named: ^ast.Import_Specifier = nil
 	for j := spec_idx + 1; j < len(imp.specifiers); j += 1 {
-		if ns, ok := imp.specifiers[j].(^ast.Import_Specifier); ok && ns != nil {
+		if ns, is_ns := imp.specifiers[j].(^ast.Import_Specifier); is_ns && ns != nil {
 			next_named = ns
 			break
 		}
@@ -328,39 +345,39 @@ _compute_mixed_zod_removal_span :: proc "contextless" (
 	if next_named != nil {
 		local_next, ok_n := sp.unshift(next_named.span, l.prog_base)
 		if !ok_n || local_next.start <= local_spec.end || local_next.start > local_imp.end {
-			return sp.SPAN_NONE, false
+			return sp.SPAN_NONE, "", false
 		}
 		if !_range_has_comma_only_ws(l.src, local_spec.end, local_next.start) {
-			return sp.SPAN_NONE, false
+			return sp.SPAN_NONE, "", false
 		}
 		if _has_comment_in_range(l.src, local_spec.start, local_next.start) {
-			return sp.SPAN_NONE, false
+			return sp.SPAN_NONE, "", false
 		}
-		return sp.from_bounds(local_spec.start + l.prog_base, local_next.start + l.prog_base), true
+		return sp.from_bounds(local_spec.start + l.prog_base, local_next.start + l.prog_base), "", true
 	}
 
 	// `z` is the last named specifier: find previous named specifier and delete `[prev.end, spec.end)`.
 	prev_named: ^ast.Import_Specifier = nil
 	for j := spec_idx - 1; j >= 0; j -= 1 {
-		if ps, ok := imp.specifiers[j].(^ast.Import_Specifier); ok && ps != nil {
+		if ps, is_ps := imp.specifiers[j].(^ast.Import_Specifier); is_ps && ps != nil {
 			prev_named = ps
 			break
 		}
 	}
 	if prev_named == nil {
-		return sp.SPAN_NONE, false
+		return sp.SPAN_NONE, "", false
 	}
 	local_prev, ok_p := sp.unshift(prev_named.span, l.prog_base)
 	if !ok_p || local_prev.end >= local_spec.start || local_spec.end > local_imp.end {
-		return sp.SPAN_NONE, false
+		return sp.SPAN_NONE, "", false
 	}
 	if !_range_has_comma_only_ws(l.src, local_prev.end, local_spec.start) {
-		return sp.SPAN_NONE, false
+		return sp.SPAN_NONE, "", false
 	}
 	if _has_comment_in_range(l.src, local_prev.end, local_spec.end) {
-		return sp.SPAN_NONE, false
+		return sp.SPAN_NONE, "", false
 	}
-	return sp.from_bounds(local_prev.end + l.prog_base, local_spec.end + l.prog_base), true
+	return sp.from_bounds(local_prev.end + l.prog_base, local_spec.end + l.prog_base), "", true
 }
 
 @(private = "file", require_results)
@@ -403,6 +420,7 @@ _build_astro_zod_import_line :: proc(
 	}
 	indent := l.src[line_start:indent_end] if indent_end == local_imp.start else ""
 
+	eol := _detect_astro_line_ending(l.src)
 	is_type := imp.import_kind == .Type || sp_item.import_kind == .Type
 	prefix := "import type { z" if is_type else "import { z"
 	has_alias := sp_item.local != nil && sp_item.local.name != "z"
@@ -410,14 +428,14 @@ _build_astro_zod_import_line :: proc(
 	alias_name := sp_item.local.name if has_alias else ""
 	suffix := " } from \"astro/zod\";" if quote == '"' else " } from 'astro/zod';"
 
-	total := 1 + len(indent) + len(prefix) + len(alias_mid) + len(alias_name) + len(suffix)
+	total := len(eol) + len(indent) + len(prefix) + len(alias_mid) + len(alias_name) + len(suffix)
 	buf, err := non_zero_make([]u8, total, l.work_alloc)
 	if err != nil {
 		return "", false
 	}
 	pos := 0
-	buf[pos] = '\n'
-	pos += 1
+	copy(buf[pos:], eol)
+	pos += len(eol)
 	if len(indent) > 0 {
 		copy(buf[pos:], indent)
 		pos += len(indent)
@@ -432,6 +450,19 @@ _build_astro_zod_import_line :: proc(
 	}
 	copy(buf[pos:], suffix)
 	return string(buf), true
+}
+
+@(private = "file", require_results)
+_detect_astro_line_ending :: proc "contextless" (src: string) -> string {
+	for i := 0; i < len(src); i += 1 {
+		if src[i] == '\n' {
+			if i > 0 && src[i - 1] == '\r' {
+				return "\r\n"
+			}
+			return "\n"
+		}
+	}
+	return "\n"
 }
 
 // -----------------------------------------------------------------------------

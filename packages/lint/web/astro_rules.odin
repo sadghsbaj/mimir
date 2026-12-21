@@ -37,6 +37,109 @@ _Fm_Non_Serializable_Cache :: struct {
 	scanned: bool,
 }
 
+@(private = "file")
+_Shadow_Stack :: struct {
+	names: [64]string,
+	len:   int,
+}
+
+@(private = "file")
+_shadow_push :: #force_inline proc "contextless" (s: ^_Shadow_Stack, name: string) {
+	if s != nil && len(name) > 0 && s.len < len(s.names) {
+		#no_bounds_check s.names[s.len] = name
+		s.len += 1
+	}
+}
+
+@(private = "file", require_results)
+_shadow_contains :: proc "contextless" (s: ^_Shadow_Stack, name: string) -> bool {
+	if s == nil || s.len == 0 || len(name) == 0 {
+		return false
+	}
+	for i in 0 ..< s.len {
+		#no_bounds_check if s.names[i] == name {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_shadow_push_pattern :: proc "contextless" (s: ^_Shadow_Stack, pat: js_ast.Binding_Pattern) {
+	if s == nil || pat == nil {
+		return
+	}
+	switch p in pat {
+	case ^js_ast.Binding_Ident:
+		if p != nil {
+			_shadow_push(s, p.name)
+		}
+	case ^js_ast.Object_Pattern:
+		if p != nil {
+			for &prop in p.properties {
+				_shadow_push_pattern(s, prop.value)
+			}
+			if p.rest != nil {
+				_shadow_push_pattern(s, p.rest.argument)
+			}
+		}
+	case ^js_ast.Array_Pattern:
+		if p != nil {
+			for elem in p.elements {
+				if bp, ok := elem.(js_ast.Binding_Pattern); ok {
+					_shadow_push_pattern(s, bp)
+				}
+			}
+			if p.rest != nil {
+				_shadow_push_pattern(s, p.rest.argument)
+			}
+		}
+	case ^js_ast.Assignment_Pattern:
+		if p != nil {
+			_shadow_push_pattern(s, p.left)
+		}
+	case ^js_ast.Invalid_Binding:
+	}
+}
+
+@(private = "file")
+_shadow_push_params :: proc "contextless" (s: ^_Shadow_Stack, params: ^js_ast.Formal_Parameters) {
+	if s == nil || params == nil {
+		return
+	}
+	for &item in params.items {
+		_shadow_push_pattern(s, item.pattern)
+	}
+	if params.rest != nil && params.rest.rest != nil {
+		_shadow_push_pattern(s, params.rest.rest.argument)
+	}
+}
+
+@(private = "file")
+_shadow_push_stmt_decls :: proc "contextless" (s: ^_Shadow_Stack, stmts: []js_ast.Stmt) {
+	if s == nil {
+		return
+	}
+	for stmt in stmts {
+		#partial switch st in stmt {
+		case ^js_ast.Variable_Declaration:
+			if st != nil {
+				for &vd in st.declarations {
+					_shadow_push_pattern(s, vd.binding)
+				}
+			}
+		case ^js_ast.Function_Node:
+			if st != nil && st.name != nil {
+				_shadow_push(s, st.name.name)
+			}
+		case ^js_ast.Class_Node:
+			if st != nil && st.name != nil {
+				_shadow_push(s, st.name.name)
+			}
+		}
+	}
+}
+
 @(private = "package")
 _lint_astro_doc :: proc(ctx: ^Web_Ctx, doc: ^astro.Document) {
 	if doc == nil || ctx.stopped {
@@ -48,7 +151,8 @@ _lint_astro_doc :: proc(ctx: ^Web_Ctx, doc: ^astro.Document) {
 	defer id_tracker_destroy(&ids)
 	fm_ns: _Fm_Non_Serializable_Cache
 	defer delete(fm_ns.items)
-	_walk_astro_nodes(ctx, doc, doc.children, &ids, &fm_ns, 0)
+	shadowed: _Shadow_Stack
+	_walk_astro_nodes(ctx, doc, doc.children, &ids, &fm_ns, &shadowed, 0)
 
 	// 2. astro/no-unused-define-vars on <script> and <style> blocks.
 	if lint_core.rule_enabled(ctx.rules, .Astro_No_Unused_Define_Vars) && !ctx.stopped {
@@ -84,6 +188,7 @@ _walk_astro_nodes :: proc(
 	nodes: []astro.Node,
 	ids: ^Id_Tracker,
 	fm_ns: ^_Fm_Non_Serializable_Cache,
+	shadowed: ^_Shadow_Stack,
 	depth: int,
 ) {
 	if ctx.stopped || depth > MAX_ASTRO_WALK_DEPTH {
@@ -94,7 +199,7 @@ _walk_astro_nodes :: proc(
 		if ctx.stopped {
 			return
 		}
-		_walk_astro_single_node(ctx, doc, node, ids, fm_ns, depth)
+		_walk_astro_single_node(ctx, doc, node, ids, fm_ns, shadowed, depth)
 	}
 }
 
@@ -105,6 +210,7 @@ _walk_astro_single_node :: proc(
 	node: astro.Node,
 	ids: ^Id_Tracker,
 	fm_ns: ^_Fm_Non_Serializable_Cache,
+	shadowed: ^_Shadow_Stack,
 	depth: int,
 ) {
 	if ctx.stopped || depth > MAX_ASTRO_WALK_DEPTH {
@@ -116,50 +222,91 @@ _walk_astro_single_node :: proc(
 			return
 		}
 		_lint_astro_element(ctx, n, ids)
+		_walk_astro_attrs_host_exprs(ctx, doc, n.attrs, ids, fm_ns, shadowed, depth + 1)
 		if len(n.children) > 0 {
-			_walk_astro_nodes(ctx, doc, n.children, ids, fm_ns, depth + 1)
+			_walk_astro_nodes(ctx, doc, n.children, ids, fm_ns, shadowed, depth + 1)
 		}
 
 	case ^astro.Component:
 		if n == nil {
 			return
 		}
-		_lint_astro_component(ctx, doc, n, fm_ns)
+		_lint_astro_component(ctx, doc, n, fm_ns, shadowed)
+		_walk_astro_attrs_host_exprs(ctx, doc, n.attrs, ids, fm_ns, shadowed, depth + 1)
 		if len(n.children) > 0 {
-			_walk_astro_nodes(ctx, doc, n.children, ids, fm_ns, depth + 1)
+			_walk_astro_nodes(ctx, doc, n.children, ids, fm_ns, shadowed, depth + 1)
 		}
 
 	case ^astro.Fragment:
 		if n != nil && len(n.children) > 0 {
-			_walk_astro_nodes(ctx, doc, n.children, ids, fm_ns, depth + 1)
+			_walk_astro_nodes(ctx, doc, n.children, ids, fm_ns, shadowed, depth + 1)
 		}
 
 	case ^astro.Slot:
 		if n != nil {
 			_check_astro_set_directives(ctx, n.attrs, _has_meaningful_astro_children(n.children))
+			_walk_astro_attrs_host_exprs(ctx, doc, n.attrs, ids, fm_ns, shadowed, depth + 1)
 			if len(n.children) > 0 {
-				_walk_astro_nodes(ctx, doc, n.children, ids, fm_ns, depth + 1)
+				_walk_astro_nodes(ctx, doc, n.children, ids, fm_ns, shadowed, depth + 1)
 			}
 		}
 
 	case ^astro.Script_Block:
 		if n != nil {
-			_check_astro_set_directives(ctx, n.attrs, len(ascii_trim_space(n.raw)) > 0)
+			_check_astro_set_directives(ctx, n.attrs, _has_meaningful_raw_code(n.raw, true))
+			_walk_astro_attrs_host_exprs(ctx, doc, n.attrs, ids, fm_ns, shadowed, depth + 1)
 		}
 
 	case ^astro.Style_Block:
 		if n != nil {
-			_check_astro_set_directives(ctx, n.attrs, len(ascii_trim_space(n.raw)) > 0)
+			_check_astro_set_directives(ctx, n.attrs, _has_meaningful_raw_code(n.raw, false))
+			_walk_astro_attrs_host_exprs(ctx, doc, n.attrs, ids, fm_ns, shadowed, depth + 1)
 		}
 
 	case ^astro.Expression:
 		if n != nil {
 			if len(n.implicit_children) > 0 {
-				_walk_astro_nodes(ctx, doc, n.implicit_children, ids, fm_ns, depth + 1)
+				_walk_astro_nodes(ctx, doc, n.implicit_children, ids, fm_ns, shadowed, depth + 1)
 			}
 			if n.expr != nil {
-				_walk_astro_expr_host_nodes(ctx, doc, n.expr, ids, fm_ns, depth + 1)
+				_walk_astro_expr_host_nodes(ctx, doc, n.expr, ids, fm_ns, shadowed, depth + 1)
 			}
+		}
+	}
+}
+
+@(private = "file")
+_walk_astro_attrs_host_exprs :: proc(
+	ctx: ^Web_Ctx,
+	doc: ^astro.Document,
+	attrs: []astro.Attr_Item,
+	ids: ^Id_Tracker,
+	fm_ns: ^_Fm_Non_Serializable_Cache,
+	shadowed: ^_Shadow_Stack,
+	depth: int,
+) {
+	if ctx.stopped || depth > MAX_ASTRO_WALK_DEPTH {
+		return
+	}
+	for item in attrs {
+		switch it in item {
+		case ^astro.Attribute:
+			if it != nil && it.expr != nil {
+				_walk_astro_expr_host_nodes(ctx, doc, it.expr, ids, fm_ns, shadowed, depth)
+			}
+		case ^astro.Directive:
+			if it != nil && it.expr != nil {
+				_walk_astro_expr_host_nodes(ctx, doc, it.expr, ids, fm_ns, shadowed, depth)
+			}
+		case ^astro.Spread_Attribute:
+			if it != nil && it.expr != nil {
+				_walk_astro_expr_host_nodes(ctx, doc, it.expr, ids, fm_ns, shadowed, depth)
+			}
+		case ^astro.Shorthand_Attribute:
+			if it != nil && it.expr != nil {
+				_walk_astro_expr_host_nodes(ctx, doc, it.expr, ids, fm_ns, shadowed, depth)
+			}
+		case ^astro.Tag_Comment:
 		}
 	}
 }
@@ -171,6 +318,7 @@ _walk_astro_expr_host_nodes :: proc(
 	expr: js_ast.Expr,
 	ids: ^Id_Tracker,
 	fm_ns: ^_Fm_Non_Serializable_Cache,
+	shadowed: ^_Shadow_Stack,
 	depth: int,
 ) {
 	if expr == nil || ctx.stopped || depth > MAX_ASTRO_WALK_DEPTH {
@@ -178,7 +326,7 @@ _walk_astro_expr_host_nodes :: proc(
 	}
 	if he, is_host := expr.(^js_ast.Host_Expr); is_host {
 		if child, ok := astro.host_expr_to_node(he); ok {
-			_walk_astro_single_node(ctx, doc, child, ids, fm_ns, depth)
+			_walk_astro_single_node(ctx, doc, child, ids, fm_ns, shadowed, depth)
 		}
 		return
 	}
@@ -190,28 +338,79 @@ _walk_astro_expr_host_nodes :: proc(
 	}
 
 	Bridge :: struct {
-		ctx:   ^Web_Ctx,
-		doc:   ^astro.Document,
-		ids:   ^Id_Tracker,
-		fm_ns: ^_Fm_Non_Serializable_Cache,
-		depth: int,
+		ctx:         ^Web_Ctx,
+		doc:         ^astro.Document,
+		ids:         ^Id_Tracker,
+		fm_ns:       ^_Fm_Non_Serializable_Cache,
+		shadowed:    ^_Shadow_Stack,
+		depth:       int,
+		saved_lens:  [32]int,
+		saved_depth: int,
 	}
-	b := Bridge{ctx = ctx, doc = doc, ids = ids, fm_ns = fm_ns, depth = depth}
+	b := Bridge{ctx = ctx, doc = doc, ids = ids, fm_ns = fm_ns, shadowed = shadowed, depth = depth}
 	wctx: js_ast.Walk_Ctx
 	wctx.user_data = &b
 	js_v := js_ast.Visitor{
-		kind_filter = {.Host_Expr},
+		kind_filter = {.Host_Expr, .Arrow_Function_Expr, .Function_Node, .Function_Body, .Block_Stmt},
 		enter_node = proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
 			br := (^Bridge)(wctx.user_data)
 			if br.ctx.stopped {
 				return .Stop
 			}
-			if he, ok := node.(^js_ast.Host_Expr); ok {
-				if child, has_child := astro.host_expr_to_node(he); has_child {
-					_walk_astro_single_node(br.ctx, br.doc, child, br.ids, br.fm_ns, br.depth)
+			#partial switch n in node {
+			case ^js_ast.Arrow_Function_Expr:
+				if br.saved_depth < len(br.saved_lens) {
+					#no_bounds_check br.saved_lens[br.saved_depth] = br.shadowed.len
+				}
+				br.saved_depth += 1
+				if n != nil {
+					_shadow_push_params(br.shadowed, n.params)
+				}
+			case ^js_ast.Function_Node:
+				if br.saved_depth < len(br.saved_lens) {
+					#no_bounds_check br.saved_lens[br.saved_depth] = br.shadowed.len
+				}
+				br.saved_depth += 1
+				if n != nil {
+					if n.name != nil {
+						_shadow_push(br.shadowed, n.name.name)
+					}
+					_shadow_push_params(br.shadowed, n.params)
+				}
+			case ^js_ast.Function_Body:
+				if br.saved_depth < len(br.saved_lens) {
+					#no_bounds_check br.saved_lens[br.saved_depth] = br.shadowed.len
+				}
+				br.saved_depth += 1
+				if n != nil {
+					_shadow_push_stmt_decls(br.shadowed, n.statements)
+				}
+			case ^js_ast.Block_Stmt:
+				if br.saved_depth < len(br.saved_lens) {
+					#no_bounds_check br.saved_lens[br.saved_depth] = br.shadowed.len
+				}
+				br.saved_depth += 1
+				if n != nil {
+					_shadow_push_stmt_decls(br.shadowed, n.body)
+				}
+			case ^js_ast.Host_Expr:
+				if child, has_child := astro.host_expr_to_node(n); has_child {
+					_walk_astro_single_node(br.ctx, br.doc, child, br.ids, br.fm_ns, br.shadowed, br.depth)
 				}
 			}
 			return .Continue
+		},
+		leave_node = proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) {
+			br := (^Bridge)(wctx.user_data)
+			#partial switch _ in node {
+			case ^js_ast.Arrow_Function_Expr, ^js_ast.Function_Node, ^js_ast.Function_Body, ^js_ast.Block_Stmt:
+				if br.saved_depth > 0 {
+					br.saved_depth -= 1
+					if br.saved_depth < len(br.saved_lens) {
+						#no_bounds_check br.shadowed.len = br.saved_lens[br.saved_depth]
+					}
+				}
+			}
 		},
 	}
 	js_ast.walk_expr(expr, &js_v, &wctx)
@@ -289,6 +488,39 @@ _check_astro_set_directives :: proc(
 			hint     = "elements with set:html or set:text cannot have children; child content is overwritten by Astro",
 		)
 	}
+}
+
+// FP GUARD: Ignore pure-whitespace and comment-only bodies on <script>/<style> blocks with set:*.
+@(private = "file", require_results)
+_has_meaningful_raw_code :: proc "contextless" (raw: string, allow_line_comments: bool) -> bool {
+	n := len(raw)
+	i := 0
+	for i < n {
+		c := raw[i]
+		if is_ascii_ws(c) {
+			i += 1
+			continue
+		}
+		if c == '/' && i + 1 < n {
+			if raw[i + 1] == '*' {
+				i += 2
+				for i + 1 < n && !(raw[i] == '*' && raw[i + 1] == '/') {
+					i += 1
+				}
+				i = min(i + 2, n)
+				continue
+			}
+			if allow_line_comments && raw[i + 1] == '/' {
+				i += 2
+				for i < n && raw[i] != '\n' {
+					i += 1
+				}
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // FP GUARD: Ignore pure-whitespace Text nodes, Comment nodes, and empty/comment-only Expression nodes.
@@ -419,6 +651,7 @@ _lint_astro_component :: proc(
 	doc: ^astro.Document,
 	comp: ^astro.Component,
 	fm_ns: ^_Fm_Non_Serializable_Cache,
+	shadowed: ^_Shadow_Stack,
 ) {
 	_check_astro_set_directives(ctx, comp.attrs, _has_meaningful_astro_children(comp.children))
 
@@ -450,7 +683,7 @@ _lint_astro_component :: proc(
 			if it == nil || it.value_kind != .Expression || it.expr == nil {
 				continue
 			}
-			if kind_desc, bad := _classify_non_serializable_expr(it.expr, fm_entries, 0); bad {
+			if kind_desc, bad := _classify_non_serializable_expr(it.expr, fm_entries, shadowed, 0); bad {
 				emit_rule(
 					ctx,
 					.Astro_No_Non_Serializable_Client_Prop,
@@ -463,7 +696,20 @@ _lint_astro_component :: proc(
 			if it == nil || it.expr == nil {
 				continue
 			}
-			if kind_desc, bad := _classify_non_serializable_expr(it.expr, fm_entries, 0); bad {
+			if kind_desc, bad := _classify_non_serializable_expr(it.expr, fm_entries, shadowed, 0); bad {
+				emit_rule(
+					ctx,
+					.Astro_No_Non_Serializable_Client_Prop,
+					it.span,
+					found = kind_desc,
+					hint  = "props passed to Astro client:* island components must be serializable across the server/client boundary",
+				)
+			}
+		case ^astro.Spread_Attribute:
+			if it == nil || it.expr == nil {
+				continue
+			}
+			if kind_desc, bad := _classify_non_serializable_expr(it.expr, fm_entries, shadowed, 0); bad {
 				emit_rule(
 					ctx,
 					.Astro_No_Non_Serializable_Client_Prop,
@@ -489,11 +735,15 @@ _scan_fm_non_serializable :: proc(
 		#partial switch s in stmt {
 		case ^js_ast.Function_Node:
 			if s != nil && !(.Declare in s.flags) && s.body != nil && s.name != nil {
-				_fm_ns_record(cache, s.name.name, "function", alloc)
+				if !_ident_reassigned_in_program(prog, s.name.name, nil) {
+					_fm_ns_record(cache, s.name.name, "function", alloc)
+				}
 			}
 		case ^js_ast.Class_Node:
 			if s != nil && !(.Declare in s.flags) && s.name != nil {
-				_fm_ns_record(cache, s.name.name, "class", alloc)
+				if !_ident_reassigned_in_program(prog, s.name.name, nil) {
+					_fm_ns_record(cache, s.name.name, "class", alloc)
+				}
 			}
 		case ^js_ast.Variable_Declaration:
 			_scan_fm_var_decl_non_serializable(cache, prog, s, alloc)
@@ -504,11 +754,15 @@ _scan_fm_non_serializable :: proc(
 			#partial switch d in s.declaration {
 			case ^js_ast.Function_Node:
 				if d != nil && !(.Declare in d.flags) && d.body != nil && d.name != nil {
-					_fm_ns_record(cache, d.name.name, "function", alloc)
+					if !_ident_reassigned_in_program(prog, d.name.name, nil) {
+						_fm_ns_record(cache, d.name.name, "function", alloc)
+					}
 				}
 			case ^js_ast.Class_Node:
 				if d != nil && !(.Declare in d.flags) && d.name != nil {
-					_fm_ns_record(cache, d.name.name, "class", alloc)
+					if !_ident_reassigned_in_program(prog, d.name.name, nil) {
+						_fm_ns_record(cache, d.name.name, "class", alloc)
+					}
 				}
 			case ^js_ast.Variable_Declaration:
 				_scan_fm_var_decl_non_serializable(cache, prog, d, alloc)
@@ -528,24 +782,37 @@ _scan_fm_var_decl_non_serializable :: proc(
 		return
 	}
 	for &vd in decl.declarations {
-		if vd.init == nil {
-			continue
-		}
 		id, is_id := vd.binding.(^js_ast.Binding_Ident)
 		if !is_id || id == nil || len(id.name) == 0 {
 			continue
 		}
-		desc, bad := _classify_non_serializable_expr(vd.init, cache.items[:], 0)
-		if !bad {
+		if vd.init == nil {
 			continue
 		}
-		// FP GUARD: Only trust `const`, or `let`/`var` bindings never reassigned in frontmatter.
+		desc, bad := _classify_non_serializable_expr(vd.init, cache.items[:], nil, 0)
+		if !bad {
+			// Evict any prior `var`/function record if redeclared with a serializable initializer.
+			_fm_ns_evict(cache, id.name)
+			continue
+		}
+		// FP GUARD: Only trust `const`, or `let`/`var` bindings never reassigned or redeclared in frontmatter.
 		if decl.kind != .Const {
-			if _ident_reassigned_in_program(prog, id.name) {
+			if _ident_reassigned_in_program(prog, id.name, decl) {
+				_fm_ns_evict(cache, id.name)
 				continue
 			}
 		}
 		_fm_ns_record(cache, id.name, desc, alloc)
+	}
+}
+
+@(private = "file")
+_fm_ns_evict :: proc(cache: ^_Fm_Non_Serializable_Cache, name: string) {
+	for i := 0; i < len(cache.items); i += 1 {
+		if cache.items[i].name == name {
+			unordered_remove(&cache.items, i)
+			return
+		}
 	}
 }
 
@@ -576,15 +843,20 @@ _fm_ns_record :: proc(
 }
 
 @(private = "file", require_results)
-_ident_reassigned_in_program :: proc(prog: ^js_ast.Program, name: string) -> bool {
+_ident_reassigned_in_program :: proc(
+	prog: ^js_ast.Program,
+	name: string,
+	decl_node: ^js_ast.Variable_Declaration,
+) -> bool {
 	if prog == nil || len(name) == 0 {
 		return false
 	}
 	State :: struct {
 		target:     string,
+		decl_node:  ^js_ast.Variable_Declaration,
 		reassigned: bool,
 	}
-	st := State{target = name}
+	st := State{target = name, decl_node = decl_node}
 	wctx: js_ast.Walk_Ctx
 	wctx.user_data = &st
 
@@ -604,12 +876,74 @@ _ident_reassigned_in_program :: proc(prog: ^js_ast.Program, name: string) -> boo
 						return .Stop
 					}
 				}
+			case ^js_ast.For_In_Stmt:
+				if n != nil {
+					if target, ok := n.left.(js_ast.Assign_Target); ok && _assign_target_mentions_ident(target, s.target) {
+						s.reassigned = true
+						return .Stop
+					}
+				}
+			case ^js_ast.For_Of_Stmt:
+				if n != nil {
+					if target, ok := n.left.(js_ast.Assign_Target); ok && _assign_target_mentions_ident(target, s.target) {
+						s.reassigned = true
+						return .Stop
+					}
+				}
+			case ^js_ast.Variable_Declaration:
+				if n != nil && n.kind == .Var && n != s.decl_node {
+					for &vd in n.declarations {
+						if _binding_pattern_mentions_ident(vd.binding, s.target) {
+							s.reassigned = true
+							return .Stop
+						}
+					}
+				}
 			}
 			return .Continue
 		},
 	}
 	js_ast.walk_program(prog, &v, &wctx)
 	return st.reassigned
+}
+
+@(private = "file", require_results)
+_binding_pattern_mentions_ident :: proc "contextless" (pat: js_ast.Binding_Pattern, name: string) -> bool {
+	if pat == nil {
+		return false
+	}
+	switch p in pat {
+	case ^js_ast.Binding_Ident:
+		return p != nil && p.name == name
+	case ^js_ast.Object_Pattern:
+		if p != nil {
+			for &prop in p.properties {
+				if _binding_pattern_mentions_ident(prop.value, name) {
+					return true
+				}
+			}
+			if p.rest != nil && _binding_pattern_mentions_ident(p.rest.argument, name) {
+				return true
+			}
+		}
+	case ^js_ast.Array_Pattern:
+		if p != nil {
+			for elem in p.elements {
+				if bp, ok := elem.(js_ast.Binding_Pattern); ok && _binding_pattern_mentions_ident(bp, name) {
+					return true
+				}
+			}
+			if p.rest != nil && _binding_pattern_mentions_ident(p.rest.argument, name) {
+				return true
+			}
+		}
+	case ^js_ast.Assignment_Pattern:
+		if p != nil {
+			return _binding_pattern_mentions_ident(p.left, name)
+		}
+	case ^js_ast.Invalid_Binding:
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -671,6 +1005,7 @@ _assign_target_mentions_ident :: proc "contextless" (target: js_ast.Assign_Targe
 _classify_non_serializable_expr :: proc "contextless" (
 	expr: js_ast.Expr,
 	fm_entries: []_Fm_Non_Serializable_Entry,
+	shadowed: ^_Shadow_Stack,
 	depth: int,
 ) -> (desc: string, bad: bool) {
 	if expr == nil || depth > 8 {
@@ -679,7 +1014,7 @@ _classify_non_serializable_expr :: proc "contextless" (
 	e := _unwrap_js_expr(expr)
 	#partial switch v in e {
 	case ^js_ast.Ident_Ref:
-		if v != nil {
+		if v != nil && !_shadow_contains(shadowed, v.name) {
 			for entry in fm_entries {
 				if entry.name == v.name {
 					return entry.desc, true
@@ -729,7 +1064,7 @@ _classify_non_serializable_expr :: proc "contextless" (
 				switch p in prop {
 				case ^js_ast.Object_Property:
 					if p != nil {
-						if d, ok := _classify_non_serializable_expr(p.value, fm_entries, depth + 1); ok {
+						if d, ok := _classify_non_serializable_expr(p.value, fm_entries, shadowed, depth + 1); ok {
 							return d, true
 						}
 					}
@@ -747,7 +1082,7 @@ _classify_non_serializable_expr :: proc "contextless" (
 		if v != nil {
 			for elem in v.elements {
 				if ee, ee_ok := js_ast.array_elem_as_expr(elem); ee_ok && ee != nil {
-					if d, ok := _classify_non_serializable_expr(ee, fm_entries, depth + 1); ok {
+					if d, ok := _classify_non_serializable_expr(ee, fm_entries, shadowed, depth + 1); ok {
 						return d, true
 					}
 				}
@@ -997,7 +1332,7 @@ _astro_vt_collect_template_edits :: proc(
 				if n == nil {
 					return .Continue
 				}
-				if n.name == "ClientRouter" {
+				if n.name == "ClientRouter" || (n.is_member_expr && strings.has_prefix(n.name, "ClientRouter.")) {
 					c.unsafe = true
 					return .Stop
 				}

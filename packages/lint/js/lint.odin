@@ -268,7 +268,7 @@ lint_source :: proc(
 // Internal Linter State & Rule Mask
 // =============================================================================
 
-// Dense bit_set covering all 49 JS/TS/JSX/TSX (+ Svelte-in-JS) rules for O(1) per-node dispatch.
+// Dense bit_set covering all 53 JS/TS/JSX/TSX (+ Svelte/Astro-in-JS) rules for O(1) per-node dispatch.
 @(private = "package")
 _JS_Rule :: enum u8 {
 	// Correctness (18)
