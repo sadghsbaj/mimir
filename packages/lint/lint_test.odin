@@ -320,7 +320,7 @@ test_cross_domain_type_aware_suppression_no_false_x12999 :: proc(t: ^testing.T) 
 
 	ts_src :=
 		"async function work(): Promise<void> {}\n" +
-		"export function main() {\n" +
+		"export function main(): void {\n" +
 		"  // mimir-lint-disable-next-line ts/no-floating-promises\n" +
 		"  work();\n" +
 		"}\n"
@@ -694,7 +694,7 @@ test_workspace_type_aware_autofix_safe_unsafe_and_suppressed :: proc(t: ^testing
 
 	initial_src :=
 		"async function fetchVal(): Promise<number> { return 1; }\n" +
-		"export async function demo(s: string) {\n" +
+		"export async function demo(s: string): Promise<number> {\n" +
 		"  const a = s!;\n" +
 		"  // mimir-lint-disable-next-line ts/no-unnecessary-type-assertion\n" +
 		"  const keptAssert = s as string;\n" +

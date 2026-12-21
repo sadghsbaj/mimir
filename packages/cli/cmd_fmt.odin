@@ -1249,6 +1249,43 @@ _emit_css_order_outdated_notice :: proc(
 	_ = _write_str(w, ") -> run 'mimir fmt order diff' or 'mimir fmt order sync'\n")
 }
 
+// Best-effort non-fatal notice[X9201] emitted by `mimir lint` when `[fmt].css_order` exists and is outdated.
+@(private = "package")
+_maybe_emit_css_order_notice :: proc(
+	cfg: ^config.Config,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) {
+	if cfg == nil || !cfg.has_fmt || len(cfg.fmt.css_order) == 0 {
+		return
+	}
+	abs_path, j_err := os.join_path({cfg.project_root, cfg.fmt.css_order}, allocator)
+	if j_err != .None {
+		return
+	}
+	defer delete(abs_path, allocator)
+	if !os.is_file(abs_path) {
+		return
+	}
+	raw, r_err := os.read_entire_file(abs_path, allocator)
+	if r_err != nil {
+		return
+	}
+	defer delete(raw, allocator)
+	order_cfg, bag, sf, ok := fmt_order.parse_css_order(cfg.fmt.css_order, string(raw), allocator)
+	defer fmt_order.css_order_destroy(&order_cfg)
+	defer diag.bag_destroy(&bag)
+	defer source.destroy(&sf)
+	if !ok {
+		return
+	}
+	diff := fmt_order.compute_css_order_diff(&order_cfg, allocator)
+	defer fmt_order.css_order_diff_destroy(&diff)
+	if len(diff.missing) > 0 {
+		_emit_css_order_outdated_notice(io_ctx.stderr, cfg.fmt.css_order, &diff)
+	}
+}
+
 // Load and strictly validate all configured `[fmt]` and `[overrides.fmt]` css_order & import_order files.
 // Fails fast with Exit_Code.Usage_Or_Config (2) if any linked order file is missing or invalid.
 @(private = "package", require_results)
