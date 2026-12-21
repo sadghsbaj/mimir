@@ -760,14 +760,20 @@ _Js_Import_State :: enum u8 {
 }
 
 @(private = "file")
+_Tpl_Frame :: struct {
+	depth:     int,
+	skip_text: bool,
+}
+
+@(private = "file")
 _scan_js_ts :: proc(s: ^_Scanner, start, end: int, is_jsx: bool) {
 	src := s.src
 	i := start
 	imp_state := _Js_Import_State.None
 	regex_allowed := true
 
-	// Stack of brace depths for nested `${ ... }` template interpolations.
-	tpl_stack: [32]int = ---
+	// Stack of brace depths & skip flags for nested `${ ... }` template interpolations.
+	tpl_stack: [32]_Tpl_Frame = ---
 	tpl_top := 0
 	brace_depth := 0
 
@@ -879,17 +885,32 @@ _scan_js_ts :: proc(s: ^_Scanner, start, end: int, is_jsx: bool) {
 
 		// Resume template literal after matching `}` of `${ ... }`
 		if b == '}' {
-			if tpl_top > 0 && tpl_stack[tpl_top - 1] == brace_depth {
+			if tpl_top > 0 && tpl_stack[tpl_top - 1].depth == brace_depth {
 				tpl_top -= 1
+				skip_tpl := tpl_stack[tpl_top].skip_text
 				imp_state = .None
 				regex_allowed = false
-				i = _scan_js_template_chunk(s, i + 1, end, &tpl_stack, &tpl_top, brace_depth, false)
+				i = _scan_js_template_chunk(s, i + 1, end, &tpl_stack, &tpl_top, brace_depth, skip_tpl)
 				continue
 			}
 			if brace_depth > 0 {
 				brace_depth -= 1
 			}
 			i += 1
+			imp_state = .None
+			regex_allowed = false
+			continue
+		}
+
+		// JSX closing tag `</tagName>` — skip so `/` is never misparsed as a regex literal start.
+		if is_jsx && b == '<' && i + 1 < end && src[i + 1] == '/' {
+			i += 2
+			for i < end && src[i] != '>' && src[i] != '\n' {
+				i += 1
+			}
+			if i < end && src[i] == '>' {
+				i += 1
+			}
 			imp_state = .None
 			regex_allowed = false
 			continue
@@ -1027,7 +1048,7 @@ _scan_js_ts :: proc(s: ^_Scanner, start, end: int, is_jsx: bool) {
 _scan_js_template_chunk :: proc(
 	s: ^_Scanner,
 	start, end: int,
-	tpl_stack: ^[32]int,
+	tpl_stack: ^[32]_Tpl_Frame,
 	tpl_top: ^int,
 	brace_depth: int,
 	skip_text: bool,
@@ -1051,7 +1072,7 @@ _scan_js_template_chunk :: proc(
 				_scan_text_range(s, start, i, .None, true, false)
 			}
 			if tpl_top^ < len(tpl_stack) {
-				tpl_stack[tpl_top^] = brace_depth
+				tpl_stack[tpl_top^] = _Tpl_Frame{depth = brace_depth, skip_text = skip_text}
 				tpl_top^ += 1
 			}
 			return i + 2
@@ -1731,6 +1752,12 @@ _scan_markdown :: proc(s: ^_Scanner) {
 		if b == '\n' {
 			i += 1
 			at_line_start = true
+			continue
+		}
+
+		// Markdown backslash-escaped punctuation (e.g. \` or \[ or \<) must not open code spans/links/tags.
+		if b == '\\' && i + 1 < n && src[i + 1] != '\n' {
+			i += 2
 			continue
 		}
 

@@ -132,37 +132,22 @@ _walk_svelte_nodes :: proc(
 					hint     = "provide a unique (key) expression in {#each} for stable DOM reconciliation",
 				)
 			}
-			if len(n.body) > 0 {
-				_walk_svelte_nodes(ctx, n.body, ids, depth + 1)
-			}
-			if len(n.fallback) > 0 {
-				_walk_svelte_nodes(ctx, n.fallback, ids, depth + 1)
-			}
+			branches := [2][]svelte.Node{n.body, n.fallback}
+			_walk_svelte_exclusive_branches(ctx, branches[:], ids, depth + 1)
 
 		case ^svelte.If_Block:
 			if n == nil {
 				continue
 			}
-			if len(n.consequent) > 0 {
-				_walk_svelte_nodes(ctx, n.consequent, ids, depth + 1)
-			}
-			if len(n.alternate) > 0 {
-				_walk_svelte_nodes(ctx, n.alternate, ids, depth + 1)
-			}
+			branches := [2][]svelte.Node{n.consequent, n.alternate}
+			_walk_svelte_exclusive_branches(ctx, branches[:], ids, depth + 1)
 
 		case ^svelte.Await_Block:
 			if n == nil {
 				continue
 			}
-			if len(n.pending) > 0 {
-				_walk_svelte_nodes(ctx, n.pending, ids, depth + 1)
-			}
-			if len(n.then_body) > 0 {
-				_walk_svelte_nodes(ctx, n.then_body, ids, depth + 1)
-			}
-			if len(n.catch_body) > 0 {
-				_walk_svelte_nodes(ctx, n.catch_body, ids, depth + 1)
-			}
+			branches := [3][]svelte.Node{n.pending, n.then_body, n.catch_body}
+			_walk_svelte_exclusive_branches(ctx, branches[:], ids, depth + 1)
 
 		case ^svelte.Key_Block:
 			if n != nil && len(n.body) > 0 {
@@ -173,6 +158,60 @@ _walk_svelte_nodes :: proc(
 			if n != nil && len(n.body) > 0 {
 				_walk_svelte_nodes(ctx, n.body, ids, depth + 1)
 			}
+		}
+	}
+}
+
+// Walk mutually exclusive Svelte template branches ({#if}/{:else}, {#await}/{:then}/{:catch}, {#each}/{:else})
+// so identical static `id="..."` attributes in sibling branches do not trigger html/no-duplicate-id,
+// while duplicates against outer siblings (before or after the block) or within the same branch are still caught.
+@(private = "file")
+_walk_svelte_exclusive_branches :: proc(
+	ctx: ^Web_Ctx,
+	branches: [][]svelte.Node,
+	ids: ^Id_Tracker,
+	depth: int,
+) {
+	non_empty := 0
+	only_idx := -1
+	for b, idx in branches {
+		if len(b) > 0 {
+			non_empty += 1
+			only_idx = idx
+		}
+	}
+	if non_empty == 0 {
+		return
+	}
+	if non_empty == 1 {
+		_walk_svelte_nodes(ctx, branches[only_idx], ids, depth)
+		return
+	}
+
+	base_len := id_tracker_len(ids)
+	union_ids: [dynamic]Id_Entry
+	union_inited := false
+	defer if union_inited {
+		delete(union_ids)
+	}
+
+	for b in branches {
+		if ctx.stopped {
+			return
+		}
+		if len(b) == 0 {
+			continue
+		}
+		_walk_svelte_nodes(ctx, b, ids, depth)
+		if id_tracker_len(ids) > base_len {
+			id_tracker_copy_from(ctx, ids, base_len, &union_ids, &union_inited)
+			id_tracker_rewind(ids, base_len)
+		}
+	}
+
+	if union_inited {
+		for entry in union_ids {
+			id_tracker_record_no_diag(ctx, ids, entry)
 		}
 	}
 }
@@ -809,12 +848,7 @@ _scan_derived_stmt :: proc(dw: ^_Derived_Walker, stmt: js_ast.Stmt, depth: int) 
 		}
 
 	case ^js_ast.Function_Node:
-		if s != nil && s.body != nil {
-			base := len(dw.locals)
-			_push_formal_params(dw, s.params)
-			_scan_derived_stmts(dw, s.body.statements, depth + 1)
-			resize(&dw.locals, base)
-		}
+		// Nested function declarations are deferred closures (not executed synchronously during derived evaluation).
 	}
 }
 
@@ -858,11 +892,25 @@ _scan_derived_expr :: proc(dw: ^_Derived_Walker, expr: js_ast.Expr, depth: int) 
 		if root_name, ok := _mutating_method_call_root(e); ok && _is_unshadowed_state(dw, root_name) {
 			_emit_derived_mutation(dw, root_name, e.span)
 		}
-		_scan_derived_expr(dw, e.callee, depth + 1)
+		// Immediately-invoked function expressions (IIFEs) execute synchronously during derived evaluation.
+		unwrapped_callee := _unwrap_js_expr(e.callee)
+		if _is_fn_expr(unwrapped_callee) {
+			_scan_derived_fn_expr(dw, unwrapped_callee, depth + 1)
+		} else {
+			_scan_derived_expr(dw, e.callee, depth + 1)
+		}
+		sync_cb := _is_sync_callback_call(e)
 		for arg in e.arguments {
 			if sp_elem, is_sp := arg.(^js_ast.Spread_Element); is_sp && sp_elem != nil {
 				_scan_derived_expr(dw, sp_elem.argument, depth + 1)
 			} else if ae, ae_ok := js_ast.argument_as_expr(arg); ae_ok && ae != nil {
+				if sync_cb {
+					unwrapped_arg := _unwrap_js_expr(ae)
+					if _is_fn_expr(unwrapped_arg) {
+						_scan_derived_fn_expr(dw, unwrapped_arg, depth + 1)
+						continue
+					}
+				}
 				_scan_derived_expr(dw, ae, depth + 1)
 			}
 		}
@@ -963,8 +1011,11 @@ _scan_derived_expr :: proc(dw: ^_Derived_Walker, expr: js_ast.Expr, depth: int) 
 						_scan_derived_expr(dw, p.value, depth + 1)
 					}
 				case ^js_ast.Object_Method_Property:
-					if p != nil && p.value != nil {
-						_scan_derived_expr(dw, p.value, depth + 1)
+					// Object methods are deferred closures; only computed property keys execute synchronously.
+					if p != nil && (.Computed in p.flags) {
+						if ke, ke_ok := js_ast.property_key_as_expr(p.key); ke_ok && ke != nil {
+							_scan_derived_expr(dw, ke, depth + 1)
+						}
 					}
 				case ^js_ast.Spread_Element:
 					if p != nil {
@@ -989,33 +1040,10 @@ _scan_derived_expr :: proc(dw: ^_Derived_Walker, expr: js_ast.Expr, depth: int) 
 			}
 		}
 
-	case ^js_ast.Arrow_Function_Expr:
-		if e != nil {
-			base := len(dw.locals)
-			_push_formal_params(dw, e.params)
-			switch body in e.body {
-			case ^js_ast.Function_Body:
-				if body != nil {
-					_scan_derived_stmts(dw, body.statements, depth + 1)
-				}
-			case js_ast.Expr:
-				_scan_derived_expr(dw, body, depth + 1)
-			}
-			resize(&dw.locals, base)
-		}
-
-	case ^js_ast.Function_Node:
-		if e != nil {
-			base := len(dw.locals)
-			if e.name != nil {
-				_, _ = append(&dw.locals, e.name.name)
-			}
-			_push_formal_params(dw, e.params)
-			if e.body != nil {
-				_scan_derived_stmts(dw, e.body.statements, depth + 1)
-			}
-			resize(&dw.locals, base)
-		}
+	case ^js_ast.Arrow_Function_Expr, ^js_ast.Function_Node:
+		// FP GUARD: Deferred closures / event handlers returned from or stored inside $derived
+		// are not invoked during derived evaluation (IIFEs and synchronous callbacks like .map()
+		// are explicitly scanned in Call_Expr above).
 
 	case ^js_ast.Ts_As_Expr:
 		if e != nil {
@@ -1037,6 +1065,97 @@ _scan_derived_expr :: proc(dw: ^_Derived_Walker, expr: js_ast.Expr, depth: int) 
 			_scan_derived_expr(dw, e.expression, depth + 1)
 		}
 	}
+}
+
+@(private = "file", require_results)
+_is_fn_expr :: proc "contextless" (expr: js_ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	#partial switch e in expr {
+	case ^js_ast.Arrow_Function_Expr:
+		return e != nil
+	case ^js_ast.Function_Node:
+		return e != nil
+	}
+	return false
+}
+
+@(private = "file")
+_scan_derived_fn_expr :: proc(dw: ^_Derived_Walker, expr: js_ast.Expr, depth: int) {
+	if dw.ctx.stopped || expr == nil || depth > MAX_JS_WALK_DEPTH {
+		return
+	}
+	#partial switch e in expr {
+	case ^js_ast.Arrow_Function_Expr:
+		if e != nil {
+			base := len(dw.locals)
+			_push_formal_params(dw, e.params)
+			switch body in e.body {
+			case ^js_ast.Function_Body:
+				if body != nil {
+					_scan_derived_stmts(dw, body.statements, depth + 1)
+				}
+			case js_ast.Expr:
+				_scan_derived_expr(dw, body, depth + 1)
+			}
+			resize(&dw.locals, base)
+		}
+	case ^js_ast.Function_Node:
+		if e != nil {
+			base := len(dw.locals)
+			if e.name != nil {
+				_, _ = append(&dw.locals, e.name.name)
+			}
+			_push_formal_params(dw, e.params)
+			if e.body != nil {
+				_scan_derived_stmts(dw, e.body.statements, depth + 1)
+			}
+			resize(&dw.locals, base)
+		}
+	}
+}
+
+// Return true iff `call` invokes a standard synchronous higher-order iteration/transform method
+// whose callback argument executes immediately during `$derived` evaluation.
+@(private = "file", require_results)
+_is_sync_callback_call :: proc "contextless" (call: ^js_ast.Call_Expr) -> bool {
+	if call == nil || call.callee == nil {
+		return false
+	}
+	callee := _unwrap_js_expr(call.callee)
+	method_name := ""
+	#partial switch c in callee {
+	case ^js_ast.Static_Member_Expr:
+		if c != nil {
+			method_name = c.property.name
+		}
+	case ^js_ast.Computed_Member_Expr:
+		if c != nil {
+			if sl, is_sl := _unwrap_js_expr(c.expression).(^js_ast.String_Literal); is_sl && sl != nil {
+				method_name = string(sl.value)
+			}
+		}
+	}
+	switch method_name {
+	case "map",
+	     "forEach",
+	     "filter",
+	     "reduce",
+	     "reduceRight",
+	     "find",
+	     "findIndex",
+	     "findLast",
+	     "findLastIndex",
+	     "some",
+	     "every",
+	     "flatMap",
+	     "sort",
+	     "toSorted",
+	     "from":
+		return true
+	}
+	return false
 }
 
 @(private = "file")

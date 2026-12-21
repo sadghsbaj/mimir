@@ -41,6 +41,87 @@ id_tracker_destroy :: proc(t: ^Id_Tracker) {
 	}
 }
 
+@(private = "package", require_results)
+id_tracker_len :: #force_inline proc "contextless" (t: ^Id_Tracker) -> int {
+	return t.inline_len + (len(t.overflow) if t.overflow_inited else 0)
+}
+
+@(private = "package")
+id_tracker_rewind :: proc(t: ^Id_Tracker, saved_len: int) {
+	if saved_len <= len(t.inline_entries) {
+		t.inline_len = saved_len
+		if t.overflow_inited {
+			clear(&t.overflow)
+		}
+		return
+	}
+	if t.overflow_inited {
+		target_overflow := saved_len - len(t.inline_entries)
+		if target_overflow < len(t.overflow) {
+			resize(&t.overflow, target_overflow)
+		}
+	}
+}
+
+@(private = "package")
+id_tracker_copy_from :: proc(
+	ctx: ^Web_Ctx,
+	t: ^Id_Tracker,
+	from_idx: int,
+	dst: ^[dynamic]Id_Entry,
+	dst_inited: ^bool,
+) {
+	total := id_tracker_len(t)
+	if from_idx >= total {
+		return
+	}
+	if !dst_inited^ {
+		buf, err := make([dynamic]Id_Entry, 0, total - from_idx, ctx.tmp_alloc)
+		if err != .None {
+			return
+		}
+		dst^ = buf
+		dst_inited^ = true
+	}
+	for idx in from_idx ..< total {
+		entry := t.inline_entries[idx] if idx < len(t.inline_entries) else t.overflow[idx - len(t.inline_entries)]
+		_, _ = append(dst, entry)
+	}
+}
+
+@(private = "package")
+id_tracker_record_no_diag :: proc(ctx: ^Web_Ctx, t: ^Id_Tracker, entry: Id_Entry) {
+	if len(entry.value) == 0 {
+		return
+	}
+	for i in 0 ..< t.inline_len {
+		if t.inline_entries[i].value == entry.value {
+			return
+		}
+	}
+	if t.overflow_inited {
+		for existing in t.overflow {
+			if existing.value == entry.value {
+				return
+			}
+		}
+	}
+	if t.inline_len < len(t.inline_entries) {
+		t.inline_entries[t.inline_len] = entry
+		t.inline_len += 1
+		return
+	}
+	if !t.overflow_inited {
+		buf, err := make([dynamic]Id_Entry, 0, 32, ctx.tmp_alloc)
+		if err != .None {
+			return
+		}
+		t.overflow = buf
+		t.overflow_inited = true
+	}
+	_, _ = append(&t.overflow, entry)
+}
+
 // Record a static non-empty id attribute value and emit html/no-duplicate-id on duplicates.
 @(private = "package")
 id_tracker_check :: proc(ctx: ^Web_Ctx, t: ^Id_Tracker, id_value: string, attr_span: sp.Span) {

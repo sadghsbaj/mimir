@@ -756,3 +756,56 @@ test_malformed_unterminated_inputs_and_plain_jsx :: proc(t: ^testing.T) {
 	stsx, oktsx := diag.diag_fix_safety(&bag.items[1])
 	testing.expect(t, oktsx && stsx == .Suggestion, "TSX identifier fix must be .Suggestion")
 }
+
+@(test)
+test_redteam_zero_fp_and_scanner_regressions :: proc(t: ^testing.T) {
+	// 1. Removed programming & European-language words must never trigger false positives.
+	removed_fps := []string{
+		"ubound", "moduls", "explicite", "implicite", "correspondant", "correspondance",
+		"langage", "instanciation", "substitue", "existant", "varient", "clases",
+		"accesible", "inaccesible", "posible", "procede", "asume", "oficial",
+		"construtor", "colateral", "excede", "compatibile", "parametr", "proces",
+		"debuger", "standart",
+	}
+	for word in removed_fps {
+		_, found := lookup_typo(word)
+		testing.expectf(t, !found, "removed FP word %q must not be in dictionary", word)
+	}
+
+	bag: diag.Diag_Bag
+	_ = diag.bag_init(&bag, {}, context.allocator)
+	defer diag.bag_destroy(&bag)
+
+	// 2. JSX/TSX closing tags (`</span><span>recieve</span>`) must not be misparsed as regex literals.
+	jsx_src := "export const View = () => <div><span>ok</span><span>recieve</span></div>;\n"
+	sf_jsx, _ := source.from_string(span.Source_Id(40), "View.tsx", jsx_src, {})
+	lint_typos(jsx_src, .TSX, &sf_jsx, DEFAULT_TYPOS_OPTIONS, &bag, nil, context.allocator)
+	testing.expect_value(t, len(bag.items), 1)
+	if len(bag.items) == 1 {
+		testing.expect_value(t, bag.items[0].found, "recieve")
+		testing.expect_value(t, bag.items[0].expected, "receive")
+	}
+
+	// 3. Dynamic import template literals must skip specifier text both before and after `${...}`,
+	//    while still checking identifiers inside `${...}`.
+	diag.bag_reset(&bag)
+	dyn_src := "const mod = import(`./recieve/${getLenght}/seperate.js`);\n"
+	sf_dyn, _ := source.from_string(span.Source_Id(41), "dyn.ts", dyn_src, {})
+	lint_typos(dyn_src, .TS, &sf_dyn, DEFAULT_TYPOS_OPTIONS, &bag, nil, context.allocator)
+	testing.expect_value(t, len(bag.items), 1)
+	if len(bag.items) == 1 {
+		testing.expect_value(t, bag.items[0].found, "Lenght")
+		testing.expect_value(t, bag.items[0].expected, "Length")
+	}
+
+	// 4. Markdown backslash-escaped backticks must not swallow subsequent prose as an inline code span.
+	diag.bag_reset(&bag)
+	md_src := "Use \\`foo\\` to recieve \\`bar\\` safely.\n"
+	sf_md, _ := source.from_string(span.Source_Id(42), "doc.md", md_src, {})
+	lint_typos(md_src, .Markdown, &sf_md, DEFAULT_TYPOS_OPTIONS, &bag, nil, context.allocator)
+	testing.expect_value(t, len(bag.items), 1)
+	if len(bag.items) == 1 {
+		testing.expect_value(t, bag.items[0].found, "recieve")
+		testing.expect_value(t, bag.items[0].expected, "receive")
+	}
+}

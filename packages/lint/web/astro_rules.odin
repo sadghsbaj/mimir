@@ -37,7 +37,7 @@ _lint_astro_doc :: proc(ctx: ^Web_Ctx, doc: ^astro.Document) {
 		}
 		for st in doc.styles {
 			if st != nil && st.has_define_vars {
-				_check_astro_style_define_vars(ctx, st)
+				_check_astro_style_define_vars(ctx, doc, st)
 			}
 		}
 	}
@@ -554,7 +554,13 @@ _is_js_ident_continue :: #force_inline proc "contextless" (b: u8) -> bool {
 }
 
 @(private = "file")
-_check_astro_style_define_vars :: proc(ctx: ^Web_Ctx, st: ^astro.Style_Block) {
+_check_astro_style_define_vars :: proc(ctx: ^Web_Ctx, doc: ^astro.Document, st: ^astro.Style_Block) {
+	// FP GUARD: `<style is:global define:vars={{ ... }}>` intentionally exports CSS custom
+	// properties to child components and global styles outside this block.
+	if st.is_global {
+		return
+	}
+
 	entries, err := make([dynamic]_Define_Var_Entry, 0, 8, ctx.tmp_alloc)
 	if err != .None {
 		return
@@ -565,10 +571,22 @@ _check_astro_style_define_vars :: proc(ctx: ^Web_Ctx, st: ^astro.Style_Block) {
 		return
 	}
 
-	if st.stylesheet != nil {
-		_mark_used_css_define_vars_ast(ctx, st.stylesheet, entries[:])
-	} else if len(st.raw) > 0 {
-		_mark_used_css_define_vars_lexical(st.raw, entries[:])
+	// Astro attaches `define:vars` custom properties to the component's root elements,
+	// so any `<style>` block in the component (or inline `style="..."` attribute in its template)
+	// can reference `var(--<name>)`.
+	for style_blk in doc.styles {
+		if style_blk == nil {
+			continue
+		}
+		if style_blk.stylesheet != nil {
+			_mark_used_css_define_vars_ast(ctx, style_blk.stylesheet, entries[:])
+		} else if len(style_blk.raw) > 0 {
+			_mark_used_css_define_vars_lexical(style_blk.raw, entries[:])
+		}
+	}
+
+	if !_all_define_vars_used(entries[:]) {
+		_mark_used_css_define_vars_in_template(doc.children, entries[:], 0)
 	}
 
 	for &entry in entries {
@@ -580,6 +598,63 @@ _check_astro_style_define_vars :: proc(ctx: ^Web_Ctx, st: ^astro.Style_Block) {
 				found = entry.name,
 				hint  = "variable passed via define:vars is never referenced as var(--<name>) in this <style> block",
 			)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_all_define_vars_used :: proc "contextless" (entries: []_Define_Var_Entry) -> bool {
+	for e in entries {
+		if !e.used {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+_mark_used_css_define_vars_in_template :: proc "contextless" (
+	nodes: []astro.Node,
+	entries: []_Define_Var_Entry,
+	depth: int,
+) {
+	if depth > MAX_ASTRO_WALK_DEPTH {
+		return
+	}
+	for node in nodes {
+		#partial switch n in node {
+		case ^astro.Element:
+			if n == nil {
+				continue
+			}
+			for item in n.attrs {
+				if attr, is_attr := item.(^astro.Attribute); is_attr && attr != nil && attr.name_lower == "style" {
+					if len(attr.decoded_value) > 0 {
+						_mark_used_css_define_vars_lexical(attr.decoded_value, entries)
+					} else if len(attr.raw_value) > 0 {
+						_mark_used_css_define_vars_lexical(attr.raw_value, entries)
+					}
+				}
+			}
+			if len(n.children) > 0 {
+				_mark_used_css_define_vars_in_template(n.children, entries, depth + 1)
+			}
+		case ^astro.Component:
+			if n != nil && len(n.children) > 0 {
+				_mark_used_css_define_vars_in_template(n.children, entries, depth + 1)
+			}
+		case ^astro.Fragment:
+			if n != nil && len(n.children) > 0 {
+				_mark_used_css_define_vars_in_template(n.children, entries, depth + 1)
+			}
+		case ^astro.Slot:
+			if n != nil && len(n.children) > 0 {
+				_mark_used_css_define_vars_in_template(n.children, entries, depth + 1)
+			}
+		case ^astro.Expression:
+			if n != nil && len(n.implicit_children) > 0 {
+				_mark_used_css_define_vars_in_template(n.implicit_children, entries, depth + 1)
+			}
 		}
 	}
 }
