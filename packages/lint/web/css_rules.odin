@@ -148,9 +148,8 @@ _lint_css_block_items :: proc(
 			if n == nil {
 				continue
 			}
-			if .Has_Block in n.flags && _is_block_items_empty(n.items) {
-				_check_empty_block(ctx, n.span, n.block_span, "@layer")
-			} else {
+			// FP GUARD: Empty `@layer foo {}` declarations establish CSS cascade layer order and MUST NOT be flagged or removed.
+			if !_is_block_items_empty(n.items) {
 				_lint_css_block_items(ctx, n.items, .Normal_Style, depth + 1)
 			}
 
@@ -172,9 +171,8 @@ _lint_css_block_items :: proc(
 				_check_empty_block(ctx, n.span, n.block_span, "@keyframes")
 			} else {
 				for &kb in n.blocks {
-					if len(kb.declarations) == 0 {
-						_check_empty_block(ctx, kb.span, kb.block_span, "keyframe block")
-					} else {
+					// FP GUARD: Empty keyframe stops (`0%, 50% {}`) hold animation state and MUST NOT be flagged or deleted.
+					if len(kb.declarations) > 0 {
 						_lint_css_decl_slice(ctx, kb.declarations, .Normal_Style)
 					}
 				}

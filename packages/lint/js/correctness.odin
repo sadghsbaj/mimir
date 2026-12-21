@@ -50,6 +50,12 @@ _check_no_undef :: proc(l: ^_Linter, ident: ^ast.Ident_Ref, is_typeof_operand: b
 	if _slice_contains_str(l.declared_globs[:], name) {
 		return
 	}
+	// FP GUARD: Svelte `$store` auto-subscription when `store` is bound in root/module/instance scope.
+	if l.opts.is_svelte_component && len(name) > 1 && name[0] == '$' && name[1] != '$' {
+		if _is_svelte_store_bound(l, name[1:]) {
+			return
+		}
+	}
 
 	_emit_diag(
 		l,
@@ -59,6 +65,30 @@ _check_no_undef :: proc(l: ^_Linter, ident: ^ast.Ident_Ref, is_typeof_operand: b
 		found    = name,
 		hint     = "identifier is not defined in scope",
 	)
+}
+
+@(private = "file", require_results)
+_is_svelte_store_bound :: proc(l: ^_Linter, store_name: string) -> bool {
+	sc := &l.sem.scoping
+	top_scope := l.opts.scope_start
+	if syntax.scope_id_is_none(top_scope) {
+		top_scope = syntax.SCOPE_ID_ROOT
+	}
+	if sym_id, ok := semantic.find_binding_str(sc, top_scope, store_name); ok {
+		flags := semantic.scoping_symbol_flags(sc, sym_id)
+		if (flags & (syntax.SYMBOL_FLAGS_VALUE | {.Import})) != {} {
+			return true
+		}
+	}
+	if top_scope != syntax.SCOPE_ID_ROOT {
+		if sym_id, ok := semantic.find_binding_str(sc, syntax.SCOPE_ID_ROOT, store_name); ok {
+			flags := semantic.scoping_symbol_flags(sc, sym_id)
+			if (flags & (syntax.SYMBOL_FLAGS_VALUE | {.Import})) != {} {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // =============================================================================
@@ -668,9 +698,10 @@ _check_binary_correctness :: proc(l: ^_Linter, bin: ^ast.Binary_Expr) {
 				other := bin.right if left_neg0 else bin.left
 				has_fix := false
 				repl := ""
-				if op == .Strict_Equality || op == .Strict_Inequality {
+				if (op == .Strict_Equality || op == .Strict_Inequality) && !_has_comment_in_span(l, bin.span) {
 					if other_src, ok := _src_slice(l, ast.expr_span(other)); ok && len(other_src) > 0 {
-						prefix := "Object.is(" if op == .Strict_Equality else "!Object.is("
+						need_sp := _needs_leading_space_before(l, bin.span)
+						prefix := (" Object.is(" if need_sp else "Object.is(") if op == .Strict_Equality else (" !Object.is(" if need_sp else "!Object.is(")
 						if built, b_ok := _scratch_concat3(l, prefix, other_src, ", -0)"); b_ok {
 							has_fix = true
 							repl = built
@@ -700,9 +731,14 @@ _check_binary_correctness :: proc(l: ^_Linter, bin: ^ast.Binary_Expr) {
 				other := bin.right if left_nan else bin.left
 				has_fix := false
 				repl := ""
-				if op == .Strict_Equality || op == .Strict_Inequality {
+				// Skip autofix when BOTH sides are NaN (`NaN === NaN` is false while `Number.isNaN(NaN)` is true!)
+				// or when a comment lies inside the replaced expression.
+				if (op == .Strict_Equality || op == .Strict_Inequality) &&
+					!(left_nan && right_nan) &&
+					!_has_comment_in_span(l, bin.span) {
 					if other_src, ok := _src_slice(l, ast.expr_span(other)); ok && len(other_src) > 0 {
-						prefix := "Number.isNaN(" if op == .Strict_Equality else "!Number.isNaN("
+						need_sp := _needs_leading_space_before(l, bin.span)
+						prefix := (" Number.isNaN(" if need_sp else "Number.isNaN(") if op == .Strict_Equality else (" !Number.isNaN(" if need_sp else "!Number.isNaN(")
 						if built, b_ok := _scratch_concat3(l, prefix, other_src, ")"); b_ok {
 							has_fix = true
 							repl = built
@@ -719,7 +755,7 @@ _check_binary_correctness :: proc(l: ^_Linter, bin: ^ast.Binary_Expr) {
 					has_fix         = has_fix,
 					fix_span        = bin.span,
 					fix_replacement = repl,
-					fix_safety      = .Safe,
+					fix_safety      = .Suggestion,
 				)
 			}
 		}
@@ -1682,6 +1718,7 @@ _check_throw_new_error :: proc(l: ^_Linter, stmt: ^ast.Throw_Stmt) {
 	callee_span := ast.expr_span(call.callee)
 	has_fix := sp.is_valid(callee_span)
 	fix_span := sp.empty_at(callee_span.start) if has_fix else sp.SPAN_NONE
+	fix_repl := " new " if (has_fix && _needs_leading_space_before(l, callee_span)) else "new "
 
 	_emit_diag(
 		l,
@@ -1692,7 +1729,26 @@ _check_throw_new_error :: proc(l: ^_Linter, stmt: ^ast.Throw_Stmt) {
 		hint            = "use the new operator when throwing a built-in Error constructor",
 		has_fix         = has_fix,
 		fix_span        = fix_span,
-		fix_replacement = "new ",
+		fix_replacement = fix_repl,
 		fix_safety      = .Safe,
 	)
+}
+
+@(private = "file", require_results)
+_needs_leading_space_before :: proc "contextless" (l: ^_Linter, s: sp.Span) -> bool {
+	local, ok := sp.unshift(s, l.prog_base)
+	if !ok || local.start == 0 || uint(local.start) > uint(len(l.src)) {
+		return false
+	}
+	b := l.src[local.start - 1]
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 0x80
+}
+
+@(private = "file", require_results)
+_has_comment_in_span :: proc "contextless" (l: ^_Linter, s: sp.Span) -> bool {
+	local, ok := sp.unshift(s, l.prog_base)
+	if !ok || !sp.is_valid(local) {
+		return false
+	}
+	return _has_comment_in_range(l.src, local.start, local.end)
 }

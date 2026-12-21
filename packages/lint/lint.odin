@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package lint
 
+import "core:hash/xxhash"
 import "core:mem"
 import "core:os"
 import "core:slice"
@@ -781,7 +782,16 @@ _lint_file_source_with_arena :: proc(
 
 	// Apply inline suppressions unless deferred by `lint_workspace` until after Step B/C merge.
 	if !opts.defer_suppressions {
-		_ = lint_core.apply_suppressions(src, &sf, &work_bag, opts.parts, &rules_local, work_arena, alloc)
+		_ = lint_core.apply_suppressions(
+			src,
+			&sf,
+			&work_bag,
+			opts.parts,
+			&rules_local,
+			work_arena,
+			alloc,
+			_dialect_to_suppression_mode(dialect),
+		)
 	}
 
 	// Deep-clone all surviving diagnostics into caller's bag before unwinding `work_arena`.
@@ -857,7 +867,10 @@ lint_and_fix_file :: proc(
 		alloc         = alloc,
 	}
 
-	return lint_core.run_fix_loop(src, fix_mode, _fix_loop_cb, &cb_ctx, alloc, scratch_arena)
+	// Pass `nil` as `run_fix_loop`'s scratch_arena so its internal `bag` allocates on `alloc`
+	// instead of aliasing `cb_ctx.scratch_arena` — letting `lint_file_source` reuse `scratch_arena`
+	// via P11 temp_begin/temp_end on every fix iteration without per-pass mmap/munmap.
+	return lint_core.run_fix_loop(src, fix_mode, _fix_loop_cb, &cb_ctx, alloc, nil)
 }
 
 // =============================================================================
@@ -1078,6 +1091,7 @@ lint_workspace :: proc(
 				&rules_local,
 				scratch_ptr,
 				alloc,
+				_dialect_to_suppression_mode(t.dialect),
 			)
 		}
 
@@ -1106,6 +1120,7 @@ lint_workspace :: proc(
 					&rules_local,
 					scratch_ptr,
 					alloc,
+					_dialect_to_suppression_mode(detect_dialect(ef.rel_path)),
 				)
 			}
 		}
@@ -1565,6 +1580,34 @@ _run_type_aware_pass :: proc(
 
 	max_passes := _MAX_TS_FIX_PASSES if opts.fix_mode != .None else 1
 
+	// Per-file cycle detection and single-flush tracking across multi-pass `ts/*` fixes.
+	_TA_File_Fix_State :: struct {
+		seen_hashes: [_MAX_TS_FIX_PASSES + 1]u64,
+		seen_count:  int,
+		dirty:       bool,
+	}
+	fix_states: []_TA_File_Fix_State
+	if opts.fix_mode != .None && len(files) > 0 {
+		if fs, fs_err := make([]_TA_File_Fix_State, len(files), alloc); fs_err == .None {
+			fix_states = fs
+		}
+	}
+	defer if fix_states != nil {
+		delete(fix_states, alloc)
+	}
+	// Flush every modified file to disk ONCE after multi-pass convergence (on all exit paths).
+	defer if opts.write_fixes && fix_states != nil {
+		for &st, tidx in fix_states {
+			if !st.dirty || files[tidx].has_io_error {
+				continue
+			}
+			if w_err := os.write_entire_file(opts.targets[tidx].abs_path, files[tidx].source_text); w_err != nil {
+				files[tidx].has_io_error = true
+				files[tidx].write_err, _ = strings.clone(os.error_string(w_err), alloc)
+			}
+		}
+	}
+
 	for pass in 0 ..< max_passes {
 		prog, _ := program.program_load_files(root_files[:], load_cfg, alloc)
 		if prog == nil {
@@ -1706,6 +1749,7 @@ _run_type_aware_pass :: proc(
 							&sup_rules,
 							scratch,
 							alloc,
+							_dialect_to_suppression_mode(target.dialect),
 						)
 					}
 
@@ -1714,6 +1758,8 @@ _run_type_aware_pass :: proc(
 						opts.fix_mode,
 						alloc,
 						u32(len(slot.source_text)),
+						0,
+						slot.source_text,
 					)
 					if len(edits) > 0 {
 						edit_count := len(edits)
@@ -1721,47 +1767,56 @@ _run_type_aware_pass :: proc(
 						delete(edits, alloc)
 
 						if edit_err == nil && next_src != slot.source_text {
-							recheck_bag: diag.Diag_Bag
-							if diag.bag_init(&recheck_bag, diag.Bag_Options{unlimited = true}, alloc) == .None {
-								recheck_bag.owns_cloned_strings = true
-
-								file_opts := target.opts
-								file_opts.defer_suppressions = true
-								if scratch != nil {
-									arena.reset(scratch)
+							is_cycle := false
+							next_hash: u64 = 0
+							if fix_states != nil {
+								st := &fix_states[tidx]
+								if st.seen_count == 0 {
+									st.seen_hashes[0] = _hash_src_ta(slot.source_text)
+									st.seen_count = 1
 								}
-								new_syntax_errors := lint_file_source(
-									next_src,
-									target.rel_path,
-									target.dialect,
-									file_opts,
-									opts.plugin_host,
-									&recheck_bag,
-									scratch,
-									alloc,
-									slot.source_id,
-								)
+								next_hash = _hash_src_ta(next_src)
+								for h in st.seen_hashes[:st.seen_count] {
+									if h == next_hash {
+										is_cycle = true
+										break
+									}
+								}
+							}
 
-								if new_syntax_errors > slot.syntax_errors {
-									// Rollback on syntax regression.
-									diag.bag_destroy(&recheck_bag)
-									if len(next_src) > 0 {
-										delete(next_src, alloc)
+							if is_cycle {
+								if len(next_src) > 0 {
+									delete(next_src, alloc)
+								}
+							} else {
+								recheck_bag: diag.Diag_Bag
+								if diag.bag_init(&recheck_bag, diag.Bag_Options{unlimited = true}, alloc) == .None {
+									recheck_bag.owns_cloned_strings = true
+
+									file_opts := target.opts
+									file_opts.defer_suppressions = true
+									if scratch != nil {
+										arena.reset(scratch)
 									}
-								} else {
-									write_ok := true
-									if opts.write_fixes {
-										if w_err := os.write_entire_file(target.abs_path, next_src); w_err != nil {
-											write_ok = false
-											diag.bag_destroy(&recheck_bag)
-											if len(next_src) > 0 {
-												delete(next_src, alloc)
-											}
-											slot.has_io_error = true
-											slot.write_err, _ = strings.clone(os.error_string(w_err), alloc)
+									new_syntax_errors := lint_file_source(
+										next_src,
+										target.rel_path,
+										target.dialect,
+										file_opts,
+										opts.plugin_host,
+										&recheck_bag,
+										scratch,
+										alloc,
+										slot.source_id,
+									)
+
+									if new_syntax_errors > slot.syntax_errors {
+										// Rollback on syntax regression.
+										diag.bag_destroy(&recheck_bag)
+										if len(next_src) > 0 {
+											delete(next_src, alloc)
 										}
-									}
-									if write_ok {
+									} else {
 										if len(slot.source_text) > 0 {
 											delete(slot.source_text, alloc)
 										}
@@ -1771,11 +1826,19 @@ _run_type_aware_pass :: proc(
 										slot.syntax_errors = new_syntax_errors
 										slot.fixed = true
 										slot.edits_applied += edit_count
+										if fix_states != nil {
+											st := &fix_states[tidx]
+											if st.seen_count < len(st.seen_hashes) {
+												st.seen_hashes[st.seen_count] = next_hash
+												st.seen_count += 1
+											}
+											st.dirty = true
+										}
 										any_fixed = true
 									}
+								} else if len(next_src) > 0 {
+									delete(next_src, alloc)
 								}
-							} else if len(next_src) > 0 {
-								delete(next_src, alloc)
 							}
 						} else if edit_err == nil && len(next_src) > 0 {
 							delete(next_src, alloc)
@@ -1976,6 +2039,11 @@ _lint_svelte_scripts :: proc(
 	has_mod := mod_blk != nil && mod_blk.parsed && mod_blk.parse.program != nil
 	has_inst := inst_blk != nil && inst_blk.parsed && inst_blk.parse.program != nil
 
+	mutated_names: []string
+	if len(doc.children) > 0 && lint_core.rule_enabled(rules, .Prefer_Const) {
+		mutated_names = _collect_svelte_template_mutated_names(doc, work_arena)
+	}
+
 	if has_mod && has_inst && lint_js.needs_semantic(rules, true) {
 		mod_prog := mod_blk.parse.program
 		inst_prog := inst_blk.parse.program
@@ -2021,10 +2089,11 @@ _lint_svelte_scripts :: proc(
 				bag,
 				work_arena,
 				alloc,
-				sem           = &sem_res.semantic,
-				extra_globals = inst_globals,
-				scope_start   = hook_state.inst_scope,
-				scope_end     = total_scopes,
+				sem                    = &sem_res.semantic,
+				extra_globals          = inst_globals,
+				template_mutated_names = mutated_names,
+				scope_start            = hook_state.inst_scope,
+				scope_end              = total_scopes,
 			)
 			_lint_svelte_script_block(
 				mod_blk,
@@ -2034,23 +2103,362 @@ _lint_svelte_scripts :: proc(
 				bag,
 				work_arena,
 				alloc,
-				sem           = &sem_res.semantic,
-				extra_globals = SVELTE_EXTRA_GLOBALS[:],
-				scope_start   = syntax.SCOPE_ID_ROOT,
-				scope_end     = hook_state.inst_scope,
+				sem                    = &sem_res.semantic,
+				extra_globals          = SVELTE_EXTRA_GLOBALS[:],
+				template_mutated_names = mutated_names,
+				scope_start            = syntax.SCOPE_ID_ROOT,
+				scope_end              = hook_state.inst_scope,
 			)
 		} else {
-			_lint_svelte_script_block(inst_blk, host_src, sf, rules, bag, work_arena, alloc)
-			_lint_svelte_script_block(mod_blk, host_src, sf, rules, bag, work_arena, alloc)
+			_lint_svelte_script_block(inst_blk, host_src, sf, rules, bag, work_arena, alloc, template_mutated_names = mutated_names)
+			_lint_svelte_script_block(mod_blk, host_src, sf, rules, bag, work_arena, alloc, template_mutated_names = mutated_names)
 		}
 	} else {
-		_lint_svelte_script_block(inst_blk, host_src, sf, rules, bag, work_arena, alloc)
-		_lint_svelte_script_block(mod_blk, host_src, sf, rules, bag, work_arena, alloc)
+		_lint_svelte_script_block(inst_blk, host_src, sf, rules, bag, work_arena, alloc, template_mutated_names = mutated_names)
+		_lint_svelte_script_block(mod_blk, host_src, sf, rules, bag, work_arena, alloc, template_mutated_names = mutated_names)
 	}
 
 	for extra in doc.extra_scripts {
-		_lint_svelte_script_block(extra, host_src, sf, rules, bag, work_arena, alloc)
+		_lint_svelte_script_block(extra, host_src, sf, rules, bag, work_arena, alloc, template_mutated_names = mutated_names)
 	}
+}
+
+@(private = "file")
+_Svelte_Mutated_Ctx :: struct {
+	names:      [dynamic]string,
+	work_alloc: mem.Allocator,
+}
+
+@(private = "file")
+_record_mutated_name :: proc(ctx: ^_Svelte_Mutated_Ctx, name: string) {
+	if len(name) == 0 {
+		return
+	}
+	for existing in ctx.names {
+		if existing == name {
+			return
+		}
+	}
+	_, _ = append(&ctx.names, name)
+}
+
+@(private = "file")
+_collect_assign_target_mutated_names :: proc(ctx: ^_Svelte_Mutated_Ctx, target: ast.Assign_Target) {
+	#partial switch t in target {
+	case ^ast.Ident_Ref:
+		if t != nil {
+			_record_mutated_name(ctx, t.name)
+		}
+	case ^ast.Ts_As_Expr:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Ts_Type_Assertion:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Array_Assign_Target:
+		if t != nil {
+			for elem in t.elements {
+				switch el in elem {
+				case ^ast.Elision:
+				case ^ast.Assign_Target_With_Default:
+					if el != nil {
+						_collect_assign_target_mutated_names(ctx, el.binding)
+					}
+				case ast.Assign_Target:
+					_collect_assign_target_mutated_names(ctx, el)
+				}
+			}
+			if t.rest != nil {
+				_collect_assign_target_mutated_names(ctx, t.rest.target)
+			}
+		}
+	case ^ast.Object_Assign_Target:
+		if t != nil {
+			for prop in t.properties {
+				switch p in prop {
+				case ^ast.Assign_Target_Property_Ident:
+					if p != nil && p.binding != nil {
+						_record_mutated_name(ctx, p.binding.name)
+					}
+				case ^ast.Assign_Target_Property_Property:
+					if p != nil {
+						switch b in p.binding {
+						case ^ast.Assign_Target_With_Default:
+							if b != nil {
+								_collect_assign_target_mutated_names(ctx, b.binding)
+							}
+						case ast.Assign_Target:
+							_collect_assign_target_mutated_names(ctx, b)
+						}
+					}
+				}
+			}
+			if t.rest != nil {
+				_collect_assign_target_mutated_names(ctx, t.rest.target)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_collect_js_expr_mutated_names :: proc(ctx: ^_Svelte_Mutated_Ctx, expr: ast.Expr) {
+	if expr == nil {
+		return
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, ctx.work_alloc, ctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := ast.Visitor{
+		enter_node = proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			c := (^_Svelte_Mutated_Ctx)(wctx.user_data)
+			#partial switch n in node {
+			case ^ast.Assignment_Expr:
+				if n != nil {
+					_collect_assign_target_mutated_names(c, n.left)
+				}
+			case ^ast.Update_Expr:
+				if n != nil {
+					_collect_simple_assign_target_mutated_name(c, n.argument)
+				}
+			case ^ast.For_In_Stmt:
+				if n != nil {
+					if target, ok := n.left.(ast.Assign_Target); ok {
+						_collect_assign_target_mutated_names(c, target)
+					}
+				}
+			case ^ast.For_Of_Stmt:
+				if n != nil {
+					if target, ok := n.left.(ast.Assign_Target); ok {
+						_collect_assign_target_mutated_names(c, target)
+					}
+				}
+			}
+			return .Continue
+		},
+	}
+	ast.walk_expr(expr, &v, &wctx)
+}
+
+@(private = "file")
+_collect_simple_assign_target_mutated_name :: proc(ctx: ^_Svelte_Mutated_Ctx, target: ast.Simple_Assign_Target) {
+	#partial switch t in target {
+	case ^ast.Ident_Ref:
+		if t != nil {
+			_record_mutated_name(ctx, t.name)
+		}
+	case ^ast.Ts_As_Expr:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	case ^ast.Ts_Type_Assertion:
+		if t != nil {
+			if id, ok := _unwrap_svelte_bind_expr(t.expression).(^ast.Ident_Ref); ok && id != nil {
+				_record_mutated_name(ctx, id.name)
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_unwrap_svelte_bind_expr :: proc "contextless" (expr: ast.Expr) -> ast.Expr {
+	e := expr
+	for e != nil {
+		#partial switch v in e {
+		case ^ast.Paren_Expr:
+			e = v.expression if v != nil else nil
+		case ^ast.Ts_As_Expr:
+			e = v.expression if v != nil else nil
+		case ^ast.Ts_Satisfies_Expr:
+			e = v.expression if v != nil else nil
+		case ^ast.Ts_Type_Assertion:
+			e = v.expression if v != nil else nil
+		case ^ast.Ts_Non_Null_Expr:
+			e = v.expression if v != nil else nil
+		case:
+			return e
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+_collect_svelte_attrs_mutated_names :: proc(ctx: ^_Svelte_Mutated_Ctx, attrs: []svelte.Attr_Item) {
+	for item in attrs {
+		switch it in item {
+		case ^svelte.Directive:
+			if it == nil {
+				continue
+			}
+			if it.kind == .Bind {
+				if it.is_shorthand || !it.has_value {
+					_record_mutated_name(ctx, it.name)
+				} else if it.expr != nil {
+					if id, ok := _unwrap_svelte_bind_expr(it.expr).(^ast.Ident_Ref); ok && id != nil {
+						_record_mutated_name(ctx, id.name)
+					}
+					_collect_js_expr_mutated_names(ctx, it.expr)
+				}
+			} else if it.expr != nil {
+				_collect_js_expr_mutated_names(ctx, it.expr)
+			}
+			for part in it.parts {
+				if et, ok := part.(^svelte.Expression_Tag); ok && et != nil && et.expr != nil {
+					_collect_js_expr_mutated_names(ctx, et.expr)
+				}
+			}
+		case ^svelte.Attribute:
+			if it == nil {
+				continue
+			}
+			for part in it.parts {
+				if et, ok := part.(^svelte.Expression_Tag); ok && et != nil && et.expr != nil {
+					_collect_js_expr_mutated_names(ctx, et.expr)
+				}
+			}
+		case ^svelte.Spread_Attr:
+			if it != nil && it.expr != nil {
+				_collect_js_expr_mutated_names(ctx, it.expr)
+			}
+		case ^svelte.Attach_Tag:
+			// Walked once via `svelte.walk_node` -> `case ^svelte.Attach_Tag:` below (avoid double-walk).
+		}
+	}
+}
+
+@(private = "file", require_results)
+_collect_svelte_template_mutated_names :: proc(
+	doc: ^svelte.Document,
+	work_arena: ^arena.Arena,
+) -> []string {
+	if doc == nil || len(doc.children) == 0 {
+		return nil
+	}
+	work_alloc := arena.allocator(work_arena)
+	mctx := _Svelte_Mutated_Ctx{
+		names      = make([dynamic]string, 0, 0, work_alloc),
+		work_alloc = work_alloc,
+	}
+
+	v := svelte.Visitor{
+		user_data = &mctx,
+		enter = proc(v: ^svelte.Visitor, node: svelte.Node, depth: u32) -> svelte.Walk_Action {
+			_ = depth
+			c := (^_Svelte_Mutated_Ctx)(v.user_data)
+			#partial switch n in node {
+			case ^svelte.Element:
+				if n != nil {
+					_collect_svelte_attrs_mutated_names(c, n.attrs)
+				}
+			case ^svelte.Component:
+				if n != nil {
+					_collect_svelte_attrs_mutated_names(c, n.attrs)
+				}
+			case ^svelte.Svelte_Element:
+				if n != nil {
+					_collect_svelte_attrs_mutated_names(c, n.attrs)
+					if n.tag_expr != nil {
+						_collect_js_expr_mutated_names(c, n.tag_expr)
+					}
+				}
+			case ^svelte.Slot_Element:
+				if n != nil {
+					_collect_svelte_attrs_mutated_names(c, n.attrs)
+				}
+			case ^svelte.Expression_Tag:
+				if n != nil && n.expr != nil {
+					_collect_js_expr_mutated_names(c, n.expr)
+				}
+			case ^svelte.Html_Tag:
+				if n != nil && n.expr != nil {
+					_collect_js_expr_mutated_names(c, n.expr)
+				}
+			case ^svelte.Render_Tag:
+				if n != nil && n.expr != nil {
+					_collect_js_expr_mutated_names(c, n.expr)
+				}
+			case ^svelte.Attach_Tag:
+				if n != nil && n.expr != nil {
+					_collect_js_expr_mutated_names(c, n.expr)
+				}
+			case ^svelte.If_Block:
+				if n != nil && n.test != nil {
+					_collect_js_expr_mutated_names(c, n.test)
+				}
+			case ^svelte.Each_Block:
+				if n != nil {
+					if n.expr != nil {
+						_collect_js_expr_mutated_names(c, n.expr)
+					}
+					if n.key_expr != nil {
+						_collect_js_expr_mutated_names(c, n.key_expr)
+					}
+				}
+			case ^svelte.Await_Block:
+				if n != nil && n.expr != nil {
+					_collect_js_expr_mutated_names(c, n.expr)
+				}
+			case ^svelte.Key_Block:
+				if n != nil && n.expr != nil {
+					_collect_js_expr_mutated_names(c, n.expr)
+				}
+			case ^svelte.Const_Tag:
+				if n != nil && n.decl != nil {
+					for &vd in n.decl.declarations {
+						if vd.init != nil {
+							_collect_js_expr_mutated_names(c, vd.init)
+						}
+					}
+				}
+			case ^svelte.Let_Tag:
+				if n != nil && n.decl != nil {
+					for &vd in n.decl.declarations {
+						if vd.init != nil {
+							_collect_js_expr_mutated_names(c, vd.init)
+						}
+					}
+				}
+			}
+			return .Continue
+		},
+	}
+
+	for child in doc.children {
+		_ = svelte.walk_node(child, &v, 0)
+	}
+	return mctx.names[:]
 }
 
 @(private = "file", require_results)
@@ -2092,6 +2500,7 @@ _lint_svelte_script_block :: proc(
 	alloc: mem.Allocator,
 	sem: ^semantic.Semantic = nil,
 	extra_globals: []string = nil,
+	template_mutated_names: []string = nil,
 	scope_start: syntax.Scope_Id = syntax.SCOPE_ID_ROOT,
 	scope_end: syntax.Scope_Id = syntax.Scope_Id(0),
 ) {
@@ -2106,19 +2515,50 @@ _lint_svelte_script_block :: proc(
 		body_src,
 		sf,
 		lint_js.JS_Lint_Options{
-			rules               = rules,
-			extra_globals       = eff_globals,
-			base_offset         = 0,
-			scope_start         = scope_start,
-			scope_end           = scope_end,
-			is_embedded         = true,
-			is_svelte_component = true,
-			is_ts               = blk.is_ts,
+			rules                  = rules,
+			extra_globals          = eff_globals,
+			template_mutated_names = template_mutated_names,
+			base_offset            = 0,
+			scope_start            = scope_start,
+			scope_end              = scope_end,
+			is_embedded            = true,
+			is_svelte_component    = true,
+			is_ts                  = blk.is_ts,
 		},
 		bag,
 		work_arena,
 		alloc,
 	)
+}
+
+@(private = "file", require_results)
+_dialect_to_suppression_mode :: proc "contextless" (d: File_Dialect) -> lint_core.Suppression_Scan_Mode {
+	switch d {
+	case .JS, .TS, .D_TS, .JSON, .JSONC:
+		return .JS_TS
+	case .JSX, .TSX:
+		return .JSX
+	case .CSS:
+		return .CSS
+	case .HTML, .TOML, .YAML, .XML, .Markdown:
+		return .Markup
+	case .Svelte:
+		return .Svelte
+	case .Astro:
+		return .Astro
+	case .Unknown:
+		return .Auto
+	}
+	return .Auto
+}
+
+@(private = "file", require_results)
+_hash_src_ta :: #force_inline proc(s: string) -> u64 {
+	if len(s) == 0 {
+		empty: [1]u8
+		return xxhash.XXH3_64(empty[:0])
+	}
+	return xxhash.XXH3_64(transmute([]u8)s)
 }
 
 @(private = "file", require_results)

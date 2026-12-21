@@ -81,7 +81,7 @@ typos = false
 | `X10002` | `no-unreachable` | `error` | `none` | Disallow unreachable statements after terminating control flow. |
 | `X10003` | `no-constant-condition` | `error` | `none` | Disallow constant expressions in conditions. |
 | `X10004` | `no-compare-neg-zero` | `error` | `suggestion` | Disallow comparing against `-0`. |
-| `X10005` | `use-isnan` | `error` | `safe` | Require `Number.isNaN()` instead of comparing with `NaN`. |
+| `X10005` | `use-isnan` | `error` | `suggestion` | Require `Number.isNaN()` instead of comparing with `NaN`. |
 | `X10006` | `valid-typeof` | `error` | `none` | Enforce comparing `typeof` expressions against valid strings. |
 | `X10007` | `no-self-assign` | `error` | `none` | Disallow assignments where both sides are identical. |
 | `X10008` | `no-self-compare` | `error` | `none` | Disallow comparisons where both sides are identical. |

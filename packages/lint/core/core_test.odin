@@ -904,3 +904,322 @@ test_redteam_suppressions_empty_malformed_utf8_crlf_and_leading_block :: proc(t:
 		testing.expect_value(t, del_res.output, "")
 	}
 }
+
+@(test)
+test_suppression_jsx_astro_containers_token_fusion_regex_and_markup :: proc(t: ^testing.T) {
+	cfg := default_rule_config()
+
+	// 1. TSX `{/* mimir-lint-disable-next-line ... */}` safe delete removes the entire container
+	//    (never leaves illegal `{}`), while JS `function f() { /* ... */ }` preserves `{}`!
+	{
+		tsx_src :=
+			"export function App() {\n" +
+			"  function noop() { /* mimir-lint-disable-line no-debugger */ }\n" +
+			"  return (\n" +
+			"    <div>\n" +
+			"      {/* mimir-lint-disable-next-line no-debugger */}\n" +
+			"      <span>hi</span>{/* mimir-lint-disable-line no-debugger */}\n" +
+			"    </div>\n" +
+			"  );\n" +
+			"}\n"
+		desc := source.descriptor_ts(.Module)
+		desc.host = .JSX
+		desc.features += {.JSX}
+		sf, _ := source.from_string(sp.Source_Id(1), "App.tsx", tsx_src, desc)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		res := apply_suppressions(tsx_src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.unused_count, 3)
+
+		edits := collect_applicable_edits(bag.items[:], .Safe_Only, context.allocator, u32(len(tsx_src)), 0, tsx_src)
+		defer delete(edits, context.allocator)
+		fixed, ferr := source.apply_edits(tsx_src, edits, context.allocator)
+		testing.expect_value(t, ferr, nil)
+		defer delete(fixed, context.allocator)
+		testing.expect_value(
+			t,
+			fixed,
+			"export function App() {\n" +
+			"  function noop() { }\n" +
+			"  return (\n" +
+			"    <div>\n" +
+			"      <span>hi</span>\n" +
+			"    </div>\n" +
+			"  );\n" +
+			"}\n",
+		)
+	}
+
+	// 2. Astro `{/* mimir-lint-disable-next-line ... */}` safe delete removes entire container cleanly.
+	{
+		astro_src :=
+			"---\n" +
+			"const x = 1;\n" +
+			"---\n" +
+			"<div>\n" +
+			"  {/* mimir-lint-disable-next-line html/require-img-alt */}\n" +
+			"  <p>{x}</p>\n" +
+			"</div>\n"
+		sf, _ := source.from_string(sp.Source_Id(2), "Page.astro", astro_src, {})
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		res := apply_suppressions(astro_src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.unused_count, 1)
+
+		edits := collect_applicable_edits(bag.items[:], .Safe_Only, context.allocator, u32(len(astro_src)), 0, astro_src)
+		defer delete(edits, context.allocator)
+		fixed, ferr := source.apply_edits(astro_src, edits, context.allocator)
+		testing.expect_value(t, ferr, nil)
+		defer delete(fixed, context.allocator)
+		testing.expect_value(
+			t,
+			fixed,
+			"---\n" +
+			"const x = 1;\n" +
+			"---\n" +
+			"<div>\n" +
+			"  <p>{x}</p>\n" +
+			"</div>\n",
+		)
+	}
+
+	// 3. Embedded `/* ... */` token-fusion guard: `return /* ... */value;` -> `return value;` and `a-/* ... */-b` -> `a- -b`.
+	{
+		src :=
+			"function f(value: number) {\n" +
+			"  return /* mimir-lint-disable-line no-debugger */value;\n" +
+			"}\n" +
+			"const y = a-/* mimir-lint-disable-line no-debugger */-b;\n"
+		sf := make_test_sf(src)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		res := apply_suppressions(src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.unused_count, 2)
+
+		edits := collect_applicable_edits(bag.items[:], .Safe_Only, context.allocator, u32(len(src)), 0, src)
+		defer delete(edits, context.allocator)
+		fixed, ferr := source.apply_edits(src, edits, context.allocator)
+		testing.expect_value(t, ferr, nil)
+		defer delete(fixed, context.allocator)
+		testing.expect_value(
+			t,
+			fixed,
+			"function f(value: number) {\n" +
+			"  return value;\n" +
+			"}\n" +
+			"const y = a- -b;\n",
+		)
+	}
+
+	// 4. JS regex literals `/\`/` and `/'/` MUST NOT enter template/string scanning and swallow suppressions!
+	{
+		src :=
+			"const r1 = /\\`/;\n" +
+			"// mimir-lint-disable-next-line no-debugger\n" +
+			"debugger;\n" +
+			"const r2 = /'/; // mimir-lint-disable-line no-debugger\n" +
+			"debugger;\n"
+		sf := make_test_sf(src)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		dbg1 := u32(strings.index(src, "debugger;"))
+		r2_line := u32(strings.index(src, "const r2"))
+		diag.bag_push(&bag, diag.Diagnostic{span = sp.from_bounds(dbg1, dbg1 + 9), code = DIAG_X_LINT_NO_DEBUGGER, severity = .Warning})
+		diag.bag_push(&bag, diag.Diagnostic{span = sp.from_bounds(r2_line, r2_line + 8), code = DIAG_X_LINT_NO_DEBUGGER, severity = .Warning})
+
+		res := apply_suppressions(src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.directives_parsed, 2)
+		testing.expect_value(t, res.suppressed_count, 2)
+		testing.expect_value(t, res.unused_count, 0)
+		testing.expect_value(t, len(bag.items), 0)
+	}
+
+	// 5. HTML/Markup prose apostrophes and backticks on the SAME line MUST NOT swallow `<!-- ... -->`!
+	{
+		html_src := "<p>Don't touch `code` <!-- mimir-lint-disable-line html/require-img-alt --><img src=\"x.png\"></p>\n"
+		sf, _ := source.from_string(sp.Source_Id(3), "index.html", html_src, {})
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		img_off := u32(strings.index(html_src, "<img"))
+		diag.bag_push(&bag, diag.Diagnostic{span = sp.from_bounds(img_off, img_off + 17), code = DIAG_X_LINT_HTML_REQUIRE_IMG_ALT, severity = .Warning})
+
+		res := apply_suppressions(html_src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.directives_parsed, 1)
+		testing.expect_value(t, res.suppressed_count, 1)
+		testing.expect_value(t, res.unused_count, 0)
+		testing.expect_value(t, len(bag.items), 0)
+	}
+
+	// 6. `collect_applicable_edits` with `src` rejects edits whose start/end lands on a UTF-8 continuation byte!
+	{
+		// "café" -> 'c'(0) 'a'(1) 'f'(2) 0xC3(3) 0xA9(4); offset 4 is a continuation byte!
+		utf8_src := "café"
+		d_bad_start := diag.Diagnostic{span = sp.from_bounds(0, 5), code = DIAG_X_LINT_NO_DEBUGGER, severity = .Warning}
+		diag.diag_set_fix(&d_bad_start, diag.Fix_Edit{span = sp.from_bounds(4, 5), replacement = "e"}, .Safe)
+		d_bad_end := diag.Diagnostic{span = sp.from_bounds(0, 5), code = DIAG_X_LINT_NO_DEBUGGER, severity = .Warning}
+		diag.diag_set_fix(&d_bad_end, diag.Fix_Edit{span = sp.from_bounds(3, 4), replacement = "e"}, .Safe)
+		d_good := diag.Diagnostic{span = sp.from_bounds(0, 5), code = DIAG_X_LINT_NO_DEBUGGER, severity = .Warning}
+		diag.diag_set_fix(&d_good, diag.Fix_Edit{span = sp.from_bounds(3, 5), replacement = "e"}, .Safe)
+
+		diags := [?]diag.Diagnostic{d_bad_start, d_bad_end, d_good}
+		edits := collect_applicable_edits(diags[:], .Safe_Only, context.allocator, u32(len(utf8_src)), 0, utf8_src)
+		defer delete(edits, context.allocator)
+		testing.expect_value(t, len(edits), 1)
+		if len(edits) == 1 {
+			testing.expect_value(t, edits[0].span, sp.from_bounds(3, 5))
+		}
+	}
+}
+
+@(test)
+test_redteam_suppression_tsx_and_astro_structural_invariants :: proc(t: ^testing.T) {
+	cfg := default_rule_config()
+
+	tsx_desc := source.descriptor_ts(.Module)
+	tsx_desc.host = .JSX
+	tsx_desc.features += {.JSX}
+
+	// 1. BLOCKER 1: Real JS/TS `{ ... }` braces in `.tsx` MUST NEVER be deleted!
+	{
+		tsx_src :=
+			"import { /* mimir-lint-disable-line no-debugger */ } from \"react\";\n" +
+			"const { /* mimir-lint-disable-line no-debugger */ } = obj;\n" +
+			"function noop1(): void { /* mimir-lint-disable-line no-debugger */ }\n" +
+			"function noop2(): Array<string> { /* mimir-lint-disable-line no-debugger */ }\n" +
+			"class Foo {\n" +
+			"  static { /* mimir-lint-disable-line no-debugger */ }\n" +
+			"}\n" +
+			"class Empty { /* mimir-lint-disable-line no-debugger */ }\n" +
+			"interface Props { /* mimir-lint-disable-line no-debugger */ }\n" +
+			"try { run(); } catch { /* mimir-lint-disable-line no-debugger */ }\n" +
+			"declare module \"foo\" { /* mimir-lint-disable-line no-debugger */ }\n"
+		sf, _ := source.from_string(sp.Source_Id(10), "Guards.tsx", tsx_src, tsx_desc)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {unlimited = true}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		res := apply_suppressions(tsx_src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.unused_count, 9)
+
+		edits := collect_applicable_edits(bag.items[:], .Safe_Only, context.allocator, u32(len(tsx_src)), 0, tsx_src)
+		defer delete(edits, context.allocator)
+		fixed, ferr := source.apply_edits(tsx_src, edits, context.allocator)
+		testing.expect_value(t, ferr, nil)
+		defer delete(fixed, context.allocator)
+		testing.expect_value(
+			t,
+			fixed,
+			"import { } from \"react\";\n" +
+			"const { } = obj;\n" +
+			"function noop1(): void { }\n" +
+			"function noop2(): Array<string> { }\n" +
+			"class Foo {\n" +
+			"  static { }\n" +
+			"}\n" +
+			"class Empty { }\n" +
+			"interface Props { }\n" +
+			"try { run(); } catch { }\n" +
+			"declare module \"foo\" { }\n",
+		)
+	}
+
+	// 2. BLOCKER 3: `<Input value={x}/>{/* ... */}`, JSX text backticks (`Press \` to open`),
+	//    and JSX text apostrophes (`Don't {/* ... */}`) MUST work cleanly!
+	{
+		tsx_src :=
+			"export const View = () => (\n" +
+			"  <div>\n" +
+			"    <Input value={x}/>{/* mimir-lint-disable-line no-debugger */}\n" +
+			"    <p>Press ` to open</p>\n" +
+			"    <p>Don't {/* mimir-lint-disable-line no-debugger */}</p>\n" +
+			"  </div>\n" +
+			");\n"
+		sf, _ := source.from_string(sp.Source_Id(11), "View.tsx", tsx_src, tsx_desc)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {unlimited = true}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		res := apply_suppressions(tsx_src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.directives_parsed, 2)
+		testing.expect_value(t, res.unused_count, 2)
+
+		edits := collect_applicable_edits(bag.items[:], .Safe_Only, context.allocator, u32(len(tsx_src)), 0, tsx_src)
+		defer delete(edits, context.allocator)
+		fixed, ferr := source.apply_edits(tsx_src, edits, context.allocator)
+		testing.expect_value(t, ferr, nil)
+		defer delete(fixed, context.allocator)
+		testing.expect_value(
+			t,
+			fixed,
+			"export const View = () => (\n" +
+			"  <div>\n" +
+			"    <Input value={x}/>\n" +
+			"    <p>Press ` to open</p>\n" +
+			"    <p>Don't</p>\n" +
+			"  </div>\n" +
+			");\n",
+		)
+	}
+
+	// 3. BLOCKER 2 & MINOR 1: Astro template `{items.map(() => { /* ... */ })}` preserves inner JS braces,
+	//    `<div>{"/* ... */"}</div>` and `<p>Use /* ... */ in CSS</p>` are ignored, AND frontmatter
+	//    template literal containing `\n---\n` + leading `<!-- ... -->` before `---` do NOT break frontmatter!
+	{
+		astro_src :=
+			"<!-- header comment -->\n" +
+			"---\n" +
+			"const md = `\n---\n`;\n" +
+			"// mimir-lint-disable-next-line no-debugger\n" +
+			"debugger;\n" +
+			"---\n" +
+			"<div>{\"/* mimir-lint-disable-line no-debugger */\"}</div>\n" +
+			"<p>Use /* mimir-lint-disable-next-line no-debugger */ in CSS</p>\n" +
+			"{items.map(() => { /* mimir-lint-disable-line no-debugger */ })}\n" +
+			"{/* mimir-lint-disable-next-line no-debugger */}\n" +
+			"<span>ok</span>\n"
+		sf, _ := source.from_string(sp.Source_Id(12), "Complex.astro", astro_src, {})
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {unlimited = true}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		dbg_off := u32(strings.index(astro_src, "debugger;"))
+		diag.bag_push(&bag, diag.Diagnostic{span = sp.from_bounds(dbg_off, dbg_off + 9), code = DIAG_X_LINT_NO_DEBUGGER, severity = .Warning})
+
+		res := apply_suppressions(astro_src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		// 3 real directives: frontmatter `// ...` (used), map inner `/* ... */` (unused), template `{/* ... */}` (unused).
+		// String `{"/* ... */"}` and prose `<p>Use /* ... */ in CSS</p>` MUST be ignored!
+		testing.expect_value(t, res.directives_parsed, 3)
+		testing.expect_value(t, res.suppressed_count, 1)
+		testing.expect_value(t, res.unused_count, 2)
+
+		edits := collect_applicable_edits(bag.items[:], .Safe_Only, context.allocator, u32(len(astro_src)), 0, astro_src)
+		defer delete(edits, context.allocator)
+		fixed, ferr := source.apply_edits(astro_src, edits, context.allocator)
+		testing.expect_value(t, ferr, nil)
+		defer delete(fixed, context.allocator)
+		testing.expect_value(
+			t,
+			fixed,
+			"<!-- header comment -->\n" +
+			"---\n" +
+			"const md = `\n---\n`;\n" +
+			"// mimir-lint-disable-next-line no-debugger\n" +
+			"debugger;\n" +
+			"---\n" +
+			"<div>{\"/* mimir-lint-disable-line no-debugger */\"}</div>\n" +
+			"<p>Use /* mimir-lint-disable-next-line no-debugger */ in CSS</p>\n" +
+			"{items.map(() => { })}\n" +
+			"<span>ok</span>\n",
+		)
+	}
+}

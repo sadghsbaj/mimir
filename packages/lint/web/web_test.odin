@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package lint_web
 
+import "core:strings"
 import "core:testing"
 import "mimir:arena"
 import "mimir:diag"
@@ -282,12 +283,17 @@ test_css_no_empty_block :: proc(t: ^testing.T) {
 @supports (display: grid) {}
 @layer reset;
 @layer utilities {}
+@keyframes hold {
+  0%, 50% {}
+  100% { opacity: 0; }
+}
 .nonempty { color: red; }`
 	lint_css_source(src, nil, {}, &bag, nil, alloc)
 
-	// .empty, @media, @supports, @layer utilities -> 4 empty blocks.
-	// .commented (comment FP guard) and @layer reset; (statement, not block) -> allowed!
-	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_EMPTY_BLOCK), 4)
+	// .empty, @media, @supports -> 3 empty blocks.
+	// .commented (comment FP guard), @layer reset; / @layer utilities {} (layer order!),
+	// and @keyframes 0%, 50% {} stops (hold animation state!) -> ALL allowed!
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_EMPTY_BLOCK), 3)
 	d, ok := _find_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_EMPTY_BLOCK)
 	testing.expect(t, ok, "expected css/no-empty-block diag")
 	if ok {
@@ -1209,6 +1215,43 @@ var redeclVar = "safe" as unknown as () => void;
 <Island client:load {...Astro.props} a={nestedLet} b={loopLet} c={redeclVar} />
 {items.map((fn) => <Island client:load label={fn} />)}`
 		lint_astro_source(src, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 1)
+	}
+
+	// 4. Deeply nested (>64-level) Astro JS expressions MUST NOT leak Walk_Ctx overflow buffers!
+	{
+		diag.bag_reset(&bag)
+		sb := strings.builder_make(alloc)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "---\nimport { ViewTransitions } from \"astro:transitions\";\nimport Island from \"./Island.tsx\";\nlet deepFn = () => {};\nconst deepVal = ")
+		for _ in 0 ..< 72 {
+			strings.write_byte(&sb, '(')
+		}
+		strings.write_string(&sb, "1")
+		for _ in 0 ..< 72 {
+			strings.write_byte(&sb, ')')
+		}
+		strings.write_string(&sb, ";\nvoid deepVal;\n---\n<ViewTransitions />\n<Island client:load cb={deepFn} />\n<div>{")
+		for _ in 0 ..< 72 {
+			strings.write_byte(&sb, '(')
+		}
+		strings.write_string(&sb, "deepVal")
+		for _ in 0 ..< 72 {
+			strings.write_byte(&sb, ')')
+		}
+		strings.write_string(&sb, "}</div>\n<script>\nconst s = ")
+		for _ in 0 ..< 72 {
+			strings.write_byte(&sb, '(')
+		}
+		strings.write_string(&sb, "42")
+		for _ in 0 ..< 72 {
+			strings.write_byte(&sb, ')')
+		}
+		strings.write_string(&sb, ";\nvoid s;\n</script>\n")
+
+		deep_src := strings.to_string(sb)
+		lint_astro_source(deep_src, nil, {}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_DEPRECATED_VIEW_TRANSITIONS), 1)
 		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 1)
 	}
 }

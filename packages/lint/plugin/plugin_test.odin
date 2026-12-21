@@ -1259,3 +1259,157 @@ test_all_13_dialect_ids_match_abi_and_skill_docs :: proc(t: ^testing.T) {
 	}
 }
 
+@(private = "file")
+_UTF8_BOUNDARY_PLUGIN_SRC :: `package plugin_utf8_boundary
+
+Mimir_Str :: struct {
+	ptr:  [^]u8,
+	len:  u32,
+	_pad: u32,
+}
+
+Mimir_Span :: struct {
+	start: u32,
+	end:   u32,
+}
+
+Mimir_Plugin_Token :: struct {
+	kind:  u16,
+	_pad:  u16,
+	start: u32,
+	end:   u32,
+}
+
+Mimir_Plugin_Fix_Edit :: struct {
+	start:       u32,
+	end:         u32,
+	replacement: Mimir_Str,
+}
+
+Mimir_Plugin_Diag :: struct {
+	code:       u16,
+	severity:   u8,
+	fix_kind:   u8,
+	_pad0:      u32,
+	span:       Mimir_Span,
+	rule_name:  Mimir_Str,
+	message:    Mimir_Str,
+	fix_desc:   Mimir_Str,
+	edits:      [^]Mimir_Plugin_Fix_Edit,
+	edit_count: u32,
+	_pad1:      u32,
+}
+
+Mimir_Plugin_File_View :: struct {
+	path:        Mimir_Str,
+	src:         Mimir_Str,
+	dialect:     u8,
+	_pad0:       [3]u8,
+	line_count:  u32,
+	tokens:      [^]Mimir_Plugin_Token,
+	token_count: u32,
+	_pad1:       u32,
+}
+
+Mimir_Plugin_Info :: struct {
+	abi_version:  u32,
+	dialect_mask: u32,
+	name:         Mimir_Str,
+	version:      Mimir_Str,
+}
+
+Mimir_Plugin_Emit_Fn :: #type proc "c" (host_ctx: rawptr, diag: ^Mimir_Plugin_Diag)
+
+@(private = "file")
+_str :: #force_inline proc "contextless" (s: string) -> Mimir_Str {
+	if len(s) == 0 {
+		return {}
+	}
+	return Mimir_Str{ptr = raw_data(s), len = u32(len(s))}
+}
+
+@(export)
+mimir_plugin_info :: proc "c" () -> Mimir_Plugin_Info {
+	return Mimir_Plugin_Info{
+		abi_version  = 1,
+		dialect_mask = 0xFFFF_FFFF,
+		name         = _str("utf8-boundary"),
+		version      = _str("1.0.0"),
+	}
+}
+
+@(export)
+mimir_plugin_lint :: proc "c" (file: ^Mimir_Plugin_File_View, emit: Mimir_Plugin_Emit_Fn, ctx: rawptr) {
+	// Target source: const s = "café"; -> 'é' is 2 bytes at [14, 16), byte 15 is continuation 0xA9!
+	if file == nil || emit == nil || file.src.len < 16 { return }
+
+	e1 := Mimir_Plugin_Fix_Edit{start = 15, end = 16, replacement = _str("e")}
+	d1 := Mimir_Plugin_Diag{
+		code = 18050, severity = 1, fix_kind = 1,
+		span = {14, 16}, rule_name = _str("bad-start"),
+		message = _str("utf8 test"), edits = &e1, edit_count = 1,
+	}
+	emit(ctx, &d1)
+
+	e2 := Mimir_Plugin_Fix_Edit{start = 14, end = 15, replacement = _str("e")}
+	d2 := Mimir_Plugin_Diag{
+		code = 18051, severity = 1, fix_kind = 1,
+		span = {14, 16}, rule_name = _str("bad-end"),
+		message = _str("utf8 test"), edits = &e2, edit_count = 1,
+	}
+	emit(ctx, &d2)
+
+	e3 := Mimir_Plugin_Fix_Edit{start = 14, end = 16, replacement = _str("e")}
+	d3 := Mimir_Plugin_Diag{
+		code = 18052, severity = 1, fix_kind = 1,
+		span = {14, 16}, rule_name = _str("good-boundary"),
+		message = _str("utf8 test"), edits = &e3, edit_count = 1,
+	}
+	emit(ctx, &d3)
+}
+`
+
+@(test)
+test_plugin_utf8_codepoint_boundary_edit_rejection :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, cache_dir := _make_temp_workspace(t)
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+		delete(cache_dir, alloc)
+	}
+
+	plugins_dir, _ := os.join_path({root, ".mimir", "plugins"}, alloc)
+	defer delete(plugins_dir, alloc)
+	testing.expect(t, os.make_directory_all(plugins_dir) == nil, "create plugins dir")
+
+	plug_file, _ := os.join_path({plugins_dir, "utf8_boundary.odin"}, alloc)
+	defer delete(plug_file, alloc)
+	testing.expect(t, os.write_entire_file(plug_file, _UTF8_BOUNDARY_PLUGIN_SRC) == nil, "write utf8_boundary.odin")
+
+	reg := [?]string{".mimir/plugins/utf8_boundary.odin"}
+	errors := make([dynamic]Plugin_Load_Error, 0, 4, alloc)
+	defer plugin_load_errors_destroy(&errors, alloc)
+
+	opts := default_plugin_host_options(root, reg[:])
+	opts.cache_dir = cache_dir
+
+	host, ok := plugin_host_load(opts, &errors, alloc)
+	defer plugin_host_destroy(&host)
+	testing.expect(t, ok, "utf8_boundary plugin should load cleanly")
+
+	src := "const s = \"café\";"
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, alloc) == .None, "bag_init")
+	defer diag.bag_destroy(&bag)
+
+	plugin_host_run_file(&host, "test.js", src, MIMIR_DIALECT_JS, nil, nil, nil, &bag, alloc)
+	testing.expect_value(t, len(bag.items), 3)
+	if len(bag.items) == 3 {
+		testing.expect_value(t, diag.diag_fix_count(&bag.items[0]), 0)
+		testing.expect_value(t, diag.diag_fix_count(&bag.items[1]), 0)
+		testing.expect_value(t, diag.diag_fix_count(&bag.items[2]), 1)
+	}
+}
+
+

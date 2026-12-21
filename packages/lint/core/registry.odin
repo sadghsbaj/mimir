@@ -58,7 +58,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		domain           = .JS,
 		category         = .Correctness,
 		default_severity = .Error,
-		fixable          = .Safe,
+		fixable          = .Suggestion,
 		summary          = "require Number.isNaN() instead of comparing with NaN",
 	},
 	.Valid_Typeof = {

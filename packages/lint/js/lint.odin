@@ -15,10 +15,11 @@ import lint_core "mimir_lint:core"
 
 // Configuration for JS/TS/JSX/TSX linting.
 JS_Lint_Options :: struct {
-	rules:                ^lint_core.Rule_Config, // nil -> strict defaults from lint_core.ALL_RULES
-	extra_globals:        []string,               // e.g., Astro, Svelte runes, define:vars names
-	template_used_names:  []string,               // top-level bindings referenced by host templates
-	base_offset:          u32,                    // added to emitted spans/fixes for embedded scripts
+	rules:                  ^lint_core.Rule_Config, // nil -> strict defaults from lint_core.ALL_RULES
+	extra_globals:          []string,               // e.g., Astro, Svelte runes, define:vars names
+	template_used_names:    []string,               // top-level bindings referenced by host templates
+	template_mutated_names: []string,               // top-level/module bindings mutated by host templates (e.g. Svelte bind:*, event handlers)
+	base_offset:            u32,                    // added to emitted spans/fixes for embedded scripts
 	scope_start:          syntax.Scope_Id,        // inclusive lower bound for scope-scoped checks (0 -> root)
 	scope_end:            syntax.Scope_Id,        // exclusive upper bound for scope-scoped checks (0 -> all scopes)
 	is_embedded:          bool,                   // skips top-level no-unused-vars and Svelte `$:` label
@@ -491,6 +492,7 @@ _Linter :: struct {
 	fn_depth:       int,
 	in_expr_stmt:   bool,
 	in_stmt_list:   bool,
+	prev_list_stmt: ast.Stmt,
 	in_async_fn:    bool,
 	loop_depth:     u16,
 	finally_depth:  u16,
