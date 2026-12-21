@@ -281,9 +281,47 @@ LINT_FIELDS := [8]Field_Spec{
 	},
 }
 
+@(private = "file")
+@(rodata)
+MAP_FIELDS := [5]Field_Spec{
+	{
+		name     = "cache_dir",
+		kind     = .String,
+		required = false,
+		desc     = `relative cache dir (default ".mimir/cache")`,
+	},
+	{
+		name     = "include_locals",
+		kind     = .Bool,
+		required = false,
+		desc     = "index block-local vars (default false)",
+	},
+	{
+		name      = "max_file_size",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_MAP_MAX_FILE_SIZE,
+		max_val   = MAX_MAP_MAX_FILE_SIZE,
+		desc      = "max file bytes (default 4194304)",
+	},
+	{
+		name     = "test_patterns",
+		kind     = .Glob_Array,
+		required = false,
+		desc     = "test file globs (default test/spec/__tests__)",
+	},
+	{
+		name     = "entry_points",
+		kind     = .Glob_Array,
+		required = false,
+		desc     = "entry-point globs (default [])",
+	},
+}
+
 // Single Source of Truth for registered mimir.toml sections.
 // Future tool sections (e.g. "build", "test") register here.
-REGISTERED_SECTIONS := [4]Section_Spec{
+REGISTERED_SECTIONS := [5]Section_Spec{
 	{
 		name              = "workspace",
 		required          = true,
@@ -311,6 +349,13 @@ REGISTERED_SECTIONS := [4]Section_Spec{
 		allow_in_override = true,
 		desc              = "Strict-by-default multi-language linter",
 		fields            = LINT_FIELDS[:],
+	},
+	{
+		name              = "map",
+		required          = false,
+		allow_in_override = false,
+		desc              = "Codebase symbol and dependency map index",
+		fields            = MAP_FIELDS[:],
 	},
 }
 
