@@ -1160,3 +1160,102 @@ test_plugin_rule_severity_overrides :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+test_unregistered_plugin_exempts_test_odin :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, cache_dir := _make_temp_workspace(t)
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+		delete(cache_dir, alloc)
+	}
+
+	nested_dir, _ := os.join_path({root, ".mimir", "plugins", "nested"}, alloc)
+	defer delete(nested_dir, alloc)
+	testing.expect(t, os.make_directory_all(nested_dir) == nil, "create nested plugins dir")
+
+	// Registered plugin + unregistered `*_test.odin` unit test files (top-level & nested).
+	reg_file, _ := os.join_path({root, ".mimir", "plugins", "no_foo.odin"}, alloc)
+	defer delete(reg_file, alloc)
+	testing.expect(t, os.write_entire_file(reg_file, _NO_FOO_PLUGIN_SRC) == nil, "write no_foo.odin")
+
+	test_file, _ := os.join_path({root, ".mimir", "plugins", "no_foo_test.odin"}, alloc)
+	defer delete(test_file, alloc)
+	testing.expect(t, os.write_entire_file(test_file, "package plugin_no_foo\n") == nil, "write no_foo_test.odin")
+
+	nested_test, _ := os.join_path({nested_dir, "helper_test.odin"}, alloc)
+	defer delete(nested_test, alloc)
+	testing.expect(t, os.write_entire_file(nested_test, "package plugin_nested\n") == nil, "write helper_test.odin")
+
+	registered := [1]string{".mimir/plugins/no_foo.odin"}
+
+	// 1. `*_test.odin` files MUST NOT trigger X17101.
+	{
+		errors := make([dynamic]Plugin_Load_Error, 0, 4, alloc)
+		defer plugin_load_errors_destroy(&errors, alloc)
+		ok := check_unregistered_plugins(root, registered[:], &errors, alloc)
+		testing.expect(t, ok, "*_test.odin files in .mimir/plugins/ must be exempted from X17101")
+		testing.expect_value(t, len(errors), 0)
+	}
+
+	// 2. Adding a regular unregistered `.odin` file (`rogue.odin`) MUST still fail fast with X17101.
+	rogue_file, _ := os.join_path({root, ".mimir", "plugins", "rogue.odin"}, alloc)
+	defer delete(rogue_file, alloc)
+	testing.expect(t, os.write_entire_file(rogue_file, "package rogue\n") == nil, "write rogue.odin")
+
+	{
+		errors := make([dynamic]Plugin_Load_Error, 0, 4, alloc)
+		defer plugin_load_errors_destroy(&errors, alloc)
+		ok := check_unregistered_plugins(root, registered[:], &errors, alloc)
+		testing.expect(t, !ok, "regular unregistered rogue.odin must still fail with X17101")
+		testing.expect_value(t, len(errors), 1)
+		if len(errors) == 1 {
+			testing.expect_value(t, errors[0].code, lint_core.DIAG_X_LINT_UNREGISTERED_PLUGIN)
+			testing.expect_value(t, errors[0].plugin_path, ".mimir/plugins/rogue.odin")
+		}
+	}
+}
+
+@(test)
+test_all_13_dialect_ids_match_abi_and_skill_docs :: proc(t: ^testing.T) {
+	PLUGIN_DOCS :: #load("../../../skills/mimir/references/plugins.md", string)
+
+	Dialect_Spec :: struct {
+		id:           u8,
+		mask:         u32,
+		expected_row: string,
+	}
+
+	specs := [13]Dialect_Spec{
+		{MIMIR_DIALECT_JS, MIMIR_DIALECT_MASK_JS, "| `1` | `u32(1) << 0` (`0x0001`) | JS "},
+		{MIMIR_DIALECT_TS, MIMIR_DIALECT_MASK_TS, "| `2` | `u32(1) << 1` (`0x0002`) | TS "},
+		{MIMIR_DIALECT_JSX, MIMIR_DIALECT_MASK_JSX, "| `3` | `u32(1) << 2` (`0x0004`) | JSX "},
+		{MIMIR_DIALECT_TSX, MIMIR_DIALECT_MASK_TSX, "| `4` | `u32(1) << 3` (`0x0008`) | TSX "},
+		{MIMIR_DIALECT_HTML, MIMIR_DIALECT_MASK_HTML, "| `5` | `u32(1) << 4` (`0x0010`) | HTML "},
+		{MIMIR_DIALECT_CSS, MIMIR_DIALECT_MASK_CSS, "| `6` | `u32(1) << 5` (`0x0020`) | CSS "},
+		{MIMIR_DIALECT_SVELTE, MIMIR_DIALECT_MASK_SVELTE, "| `7` | `u32(1) << 6` (`0x0040`) | Svelte "},
+		{MIMIR_DIALECT_ASTRO, MIMIR_DIALECT_MASK_ASTRO, "| `8` | `u32(1) << 7` (`0x0080`) | Astro "},
+		{MIMIR_DIALECT_JSON, MIMIR_DIALECT_MASK_JSON, "| `9` | `u32(1) << 8` (`0x0100`) | JSON "},
+		{MIMIR_DIALECT_TOML, MIMIR_DIALECT_MASK_TOML, "| `10` | `u32(1) << 9` (`0x0200`) | TOML "},
+		{MIMIR_DIALECT_YAML, MIMIR_DIALECT_MASK_YAML, "| `11` | `u32(1) << 10` (`0x0400`) | YAML "},
+		{MIMIR_DIALECT_XML, MIMIR_DIALECT_MASK_XML, "| `12` | `u32(1) << 11` (`0x0800`) | XML "},
+		{MIMIR_DIALECT_MARKDOWN, MIMIR_DIALECT_MASK_MARKDOWN, "| `13` | `u32(1) << 12` (`0x1000`) | Markdown "},
+	}
+
+	testing.expect_value(t, dialect_to_mask(0), u32(0))
+	testing.expect_value(t, dialect_to_mask(14), u32(0))
+
+	for spec, idx in specs {
+		testing.expect_value(t, spec.id, u8(idx + 1))
+		expected_mask := u32(1) << u32(spec.id - 1)
+		testing.expect_value(t, spec.mask, expected_mask)
+		testing.expect_value(t, dialect_to_mask(spec.id), expected_mask)
+		testing.expectf(
+			t,
+			strings.contains(PLUGIN_DOCS, spec.expected_row),
+			"skills/mimir/references/plugins.md must contain exact dialect row: %s",
+			spec.expected_row,
+		)
+	}
+}
+
