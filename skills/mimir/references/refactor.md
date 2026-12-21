@@ -44,7 +44,24 @@ mimir refactor move <src> <dst> [--dry-run] [--no-verify] [--config <path>] [--t
 - Compatible same-dialect moves: `.ts`/`.mts`/`.cts` <-> `.ts`/`.mts`/`.cts`; `.js`/`.mjs`/`.cjs` <-> `.js`/`.mjs`/`.cjs`; `.tsx` -> `.tsx`; `.jsx` -> `.jsx`; `.d.ts` -> `.d.ts`; `.svelte` -> `.svelte`; `.astro` -> `.astro`; `.css` -> `.css`.
 - Cross-dialect switches (e.g. `.ts` -> `.css`, `.svelte` -> `.ts`, `.tsx` -> `.ts`) are rejected with exit `1`.
 
-## 3. Output Formats & Exit Codes
+## 3. Subcommand: `mimir refactor rename`
+
+```bash
+mimir refactor rename <target> <newName> [--dry-run] [--no-verify] [--config <path>] [--threads <N>] [--json]
+```
+
+### Target Forms & Supported Kinds
+- **Target forms:** `file:line[:col]`, `file#qualname`, or bare `symbol` (follows `canonical_symbol_id` through barrels; emits deterministic `disambiguate` candidates on `stderr` with exit `1` when ambiguous).
+- **Supported kinds:** JS/TS functions, classes, methods, properties/fields (`this.<member>`, `this.#private`, static vs instance separated), variables, consts, types, interfaces, enums & enum members, TS namespaces & namespace members, Svelte components / `{#snippet}` / `$store` auto-subscriptions / `$props()` local bindings, Astro components, and CSS `--custom-props` (pass `--` before leading-dash bare targets like `mimir refactor rename -- --brand --accent`).
+- **Safely refused:** Invalid identifiers / JS keywords, Svelte 4 `export let` public props, unsupported structural kinds (`.Module`, `.Heading`, `.Key`, `.Section`, `.Selector`, `.Keyframe`, `.Layer`), read-only/stale `.mimir/cache`, and files with pre-existing syntax errors (unless `--no-verify`).
+
+### Shorthand, Scope Collision & Heuristic Guarantees
+- **Shorthand expansion (never silently changes external keys/props):** `{ foo }` -> `{ foo: newName }`, `const { foo = d } = obj` -> `const { foo: newName = d } = obj`, Svelte `<Child {foo} />` -> `<Child foo={newName} />`, `style:color|important` -> `style:color|important={newName}`, Astro `<Card {label} />` -> `<Card label={newName} />`, `import { old as alias }` -> `import { newName as alias }`, `export { old as ext }` -> `export { newName as ext }`.
+- **3-way capture-avoiding scope collision detection:** Refuses with exit `1` (0 bytes written, exact `file:line` collision reported) on same-scope redeclarations, inner-scope reference capture, outer/global shadowing, `catch` parameter / hoisted `var` collisions, duplicate export names, nested `#private` shadowing, and CSS external `var(--new)` hijacking.
+- **Zero blind heuristic edits:** Unverified `heuristic` refs (e.g. untyped `obj.member` or cross-file CSS `var(--token)`) are NEVER modified silently; every one is reported explicitly under `skipped_heuristic` (`{"type":"skipped_heuristic",...}` in `--json`).
+- **Pre-write verification:** Re-parses AND semantically validates (`skip_module_record = false`, `semantic.analyze`, `svelte.analyze`, `astro.analyze`) every modified buffer in memory before atomic commit + rollback.
+
+## 4. Output Formats & Exit Codes
 
 ### Compact Output (`stdout`)
 ```text

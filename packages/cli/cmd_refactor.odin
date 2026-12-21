@@ -34,7 +34,7 @@ _cmd_refactor :: proc(
 	}
 
 	if len(args) == 0 {
-		_write_err_line(io_ctx.stderr, "error: missing subcommand for 'refactor'; usage: mimir refactor move <src> <dst> [flags]")
+		_write_err_line(io_ctx.stderr, "error: missing subcommand for 'refactor'; usage: mimir refactor <move|rename> [args] [flags]")
 		return .Usage_Or_Config
 	}
 
@@ -50,6 +50,8 @@ _cmd_refactor :: proc(
 	switch args[0] {
 	case "move":
 		return _cmd_refactor_move(args[1:], io_ctx, allocator)
+	case "rename":
+		return _cmd_refactor_rename(args[1:], io_ctx, allocator)
 	}
 
 	_write_err_line(io_ctx.stderr, "error: unknown subcommand '", args[0], "' for 'refactor'; run 'mimir help refactor'")

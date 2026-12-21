@@ -152,17 +152,19 @@ REGISTERED_COMMANDS := [13]Command_Meta{
 		id      = .Refactor,
 		name    = "refactor",
 		summary = "AST-exact, syntax-verified atomic multi-file refactorings",
-		usage   = "mimir refactor <move> [args] [flags]",
+		usage   = "mimir refactor <move|rename> [args] [flags]",
 		details = "subcommands:\n" +
 			"  move <src> <dst> [--dry-run] [--no-verify] [--config <path>] [--threads <N>] [--json]\n" +
 			"                      Move file and rewrite outgoing & incoming imports atomically\n" +
+			"  rename <target> <newName> [--dry-run] [--no-verify] [--config <path>] [--threads <N>] [--json]\n" +
+			"                      AST-exact symbol rename across files, barrels, shorthands, and dialects\n" +
 			"flags:\n" +
 			"  --dry-run           Preview changes and unified diffs without writing to disk\n" +
-			"  --no-verify         Skip in-memory pre-write re-parse verification\n" +
+			"  --no-verify         Skip in-memory pre-write parse/semantic verification\n" +
 			"  --config <path>     Explicit path to mimir.toml\n" +
 			"  --threads <N>       Worker threads (0..256; 0 = auto)\n" +
 			"  --json              Output strict RFC 8259 JSONL\n" +
-			"  -h, --help          Show help\n",
+			"  -h, --help          Show help (also 'mimir refactor <subcommand> --help')\n",
 	},
 	{
 		id      = .Config,
