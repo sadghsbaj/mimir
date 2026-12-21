@@ -16,6 +16,9 @@ _MAX_GITIGNORE_FILE_BYTES :: 4 * 1024 * 1024
 
 Walk_Options :: struct {
 	root_dir:          string,
+	// Optional ancestor project root; when set and an ancestor of `root_dir`,
+	// emitted `rel_path`, `include`/`ignore` globs, and ancestor `.gitignore`
+	// files are anchored to `project_root` (falls back to `root_dir` if unrelated).
 	project_root:      string,
 	include:           []string,
 	ignore:            []string,
@@ -379,6 +382,9 @@ _load_gitignore_portable :: proc(ctx: ^_Walk_Context, abs_dir: string, rel_dir: 
 
 	fi, st_err := os.stat(gi_path, ctx.scratch_alloc)
 	if st_err != nil {
+		if _, is_oom := st_err.(runtime.Allocator_Error); is_oom {
+			ctx.oom = true
+		}
 		return false
 	}
 	is_reg := fi.type == .Regular
@@ -390,6 +396,9 @@ _load_gitignore_portable :: proc(ctx: ^_Walk_Context, abs_dir: string, rel_dir: 
 
 	data, read_err := os.read_entire_file(gi_path, ctx.scratch_alloc)
 	if read_err != nil {
+		if _, is_oom := read_err.(runtime.Allocator_Error); is_oom {
+			ctx.oom = true
+		}
 		return false
 	}
 	defer delete(data, ctx.scratch_alloc)
@@ -417,6 +426,31 @@ _join_temp_path :: proc(dir: string, name: string, alloc: mem.Allocator) -> (res
 }
 
 @(private = "file", require_results)
+_paths_equal_platform :: #force_inline proc "contextless" (a: string, b: string) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	when ODIN_OS == .Windows {
+		for i in 0 ..< len(a) {
+			ca := a[i]
+			cb := b[i]
+			if ca >= 'A' && ca <= 'Z' {
+				ca += 'a' - 'A'
+			}
+			if cb >= 'A' && cb <= 'Z' {
+				cb += 'a' - 'A'
+			}
+			if ca != cb {
+				return false
+			}
+		}
+		return true
+	} else {
+		return a == b
+	}
+}
+
+@(private = "file", require_results)
 _compute_ancestor_rel_prefix :: proc "contextless" (
 	proj_abs: string,
 	root_abs: string,
@@ -427,7 +461,7 @@ _compute_ancestor_rel_prefix :: proc "contextless" (
 	if len(proj_abs) == 0 || len(root_abs) == 0 {
 		return "", false
 	}
-	if proj_abs == root_abs {
+	if _paths_equal_platform(proj_abs, root_abs) {
 		return "", true
 	}
 	if proj_abs == "/" {
@@ -436,8 +470,16 @@ _compute_ancestor_rel_prefix :: proc "contextless" (
 		}
 		return "", false
 	}
+	when ODIN_OS == .Windows {
+		if len(proj_abs) == 3 && proj_abs[1] == ':' && proj_abs[2] == '/' {
+			if len(root_abs) > 3 && _paths_equal_platform(root_abs[:3], proj_abs) {
+				return root_abs[3:], true
+			}
+			return "", false
+		}
+	}
 	if len(root_abs) > len(proj_abs) + 1 &&
-		root_abs[:len(proj_abs)] == proj_abs &&
+		_paths_equal_platform(root_abs[:len(proj_abs)], proj_abs) &&
 		root_abs[len(proj_abs)] == '/' {
 		return root_abs[len(proj_abs) + 1:], true
 	}
@@ -520,6 +562,11 @@ _normalize_root_abs :: proc(a: ^arena.Arena, raw: string) -> (string, bool) {
 	}
 	end := len(buf)
 	for end > 1 && buf[end - 1] == '/' {
+		when ODIN_OS == .Windows {
+			if end == 3 && buf[1] == ':' {
+				break
+			}
+		}
 		end -= 1
 	}
 	return string(buf[:end]), true

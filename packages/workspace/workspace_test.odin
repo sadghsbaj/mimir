@@ -859,3 +859,130 @@ test_walk_workspace_project_root_subdirectory_equivalence :: proc(t: ^testing.T)
 		testing.expect_value(t, sib_res.entries[0].rel_path, "file.ts")
 	}
 }
+
+@(test)
+test_walk_workspace_project_root_edge_cases :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp := _make_temp_workspace(t, "mimir-ws-projroot-edge-")
+	defer {
+		_ = os.remove_all(tmp)
+		delete(tmp, alloc)
+	}
+
+	// Root `.gitignore` ignores all `*.ts` and `dist/**` except `!dist/keep.ts`.
+	// Intermediate `src/.gitignore` re-includes `!keep.ts`.
+	_write_temp_file(t, tmp, ".gitignore", "*.ts\ndist/**\n!dist/keep.ts\n")
+	_write_temp_file(t, tmp, "src/.gitignore", "!keep.ts\n")
+
+	_write_temp_file(t, tmp, "src/sub/keep.ts", "export const k = 1;\n")
+	_write_temp_file(t, tmp, "src/sub/drop.ts", "export const d = 2;\n")
+	_write_temp_file(t, tmp, "src/sub/child/keep.ts", "export const ck = 3;\n")
+	_write_temp_file(t, tmp, "src/sub/child/grand/keep.ts", "export const gk = 4;\n")
+	_write_temp_file(t, tmp, "dist/drop.ts", "export const dd = 5;\n")
+	_write_temp_file(t, tmp, "dist/keep.ts", "export const dk = 6;\n")
+
+	ignore_gi := []string{".gitignore", "**/.gitignore"}
+
+	// 1. Trailing slash (`src/sub/`) AND `.` / `./src/sub` normalization + root `*.ts` + `src/.gitignore` `!keep.ts`.
+	sub_trailing, _ := strings.concatenate([]string{tmp, "/src/sub/"}, alloc)
+	defer delete(sub_trailing, alloc)
+	sub_dot, _ := strings.concatenate([]string{tmp, "/./src/./sub"}, alloc)
+	defer delete(sub_dot, alloc)
+
+	expected_sub := []string{
+		"src/sub/child/grand/keep.ts",
+		"src/sub/child/keep.ts",
+		"src/sub/keep.ts",
+	}
+	for variant in ([?]string{sub_trailing, sub_dot}) {
+		res, err := walk_workspace(Walk_Options{
+			root_dir          = variant,
+			project_root      = tmp,
+			ignore            = ignore_gi,
+			respect_gitignore = true,
+		}, alloc)
+		testing.expect_value(t, err, Walk_Error.None)
+		testing.expect_value(t, len(res.entries), len(expected_sub))
+		if len(res.entries) == len(expected_sub) {
+			for i in 0 ..< len(expected_sub) {
+				testing.expect_value(t, res.entries[i].rel_path, expected_sub[i])
+			}
+		}
+		walk_result_destroy(&res)
+	}
+
+	// 2. `root_dir == project_root` behaves identically to unset `project_root`.
+	eq_res, eq_err := walk_workspace(Walk_Options{
+		root_dir          = tmp,
+		project_root      = tmp,
+		ignore            = ignore_gi,
+		respect_gitignore = true,
+	}, alloc)
+	testing.expect_value(t, eq_err, Walk_Error.None)
+	defer walk_result_destroy(&eq_res)
+	expected_eq := []string{
+		"dist/keep.ts",
+		"src/sub/child/grand/keep.ts",
+		"src/sub/child/keep.ts",
+		"src/sub/keep.ts",
+	}
+	testing.expect_value(t, len(eq_res.entries), len(expected_eq))
+	if len(eq_res.entries) == len(expected_eq) {
+		for i in 0 ..< len(expected_eq) {
+			testing.expect_value(t, eq_res.entries[i].rel_path, expected_eq[i])
+		}
+	}
+
+	// 3. Direct walk on `dist` when root `.gitignore` has `dist/**` + `!dist/keep.ts` MUST NOT prune `dist`!
+	dist_dir, _ := strings.concatenate([]string{tmp, "/dist"}, alloc)
+	defer delete(dist_dir, alloc)
+	dist_res, dist_err := walk_workspace(Walk_Options{
+		root_dir          = dist_dir,
+		project_root      = tmp,
+		ignore            = ignore_gi,
+		respect_gitignore = true,
+	}, alloc)
+	testing.expect_value(t, dist_err, Walk_Error.None)
+	defer walk_result_destroy(&dist_res)
+	testing.expect_value(t, len(dist_res.entries), 1)
+	if len(dist_res.entries) == 1 {
+		testing.expect_value(t, dist_res.entries[0].rel_path, "dist/keep.ts")
+	}
+
+	// 4. `max_depth` is measured relative to `root_dir` (not `project_root`).
+	depth_res, depth_err := walk_workspace(Walk_Options{
+		root_dir          = sub_trailing,
+		project_root      = tmp,
+		ignore            = ignore_gi,
+		respect_gitignore = true,
+		max_depth         = 1,
+	}, alloc)
+	testing.expect_value(t, depth_err, Walk_Error.None)
+	defer walk_result_destroy(&depth_res)
+	testing.expect_value(t, depth_res.skipped_depth_limit, u32(1))
+	expected_depth := []string{
+		"src/sub/child/keep.ts",
+		"src/sub/keep.ts",
+	}
+	testing.expect_value(t, len(depth_res.entries), len(expected_depth))
+	if len(depth_res.entries) == len(expected_depth) {
+		for i in 0 ..< len(expected_depth) {
+			testing.expect_value(t, depth_res.entries[i].rel_path, expected_depth[i])
+		}
+	}
+
+	// 5. Non-existent `project_root` gracefully falls back to `root_dir`-relative paths.
+	fb_res, fb_err := walk_workspace(Walk_Options{
+		root_dir          = dist_dir,
+		project_root      = "/tmp/mimir-nonexistent-project-root-999999",
+		ignore            = ignore_gi,
+		respect_gitignore = true,
+	}, alloc)
+	testing.expect_value(t, fb_err, Walk_Error.None)
+	defer walk_result_destroy(&fb_res)
+	testing.expect_value(t, len(fb_res.entries), 2)
+	if len(fb_res.entries) == 2 {
+		testing.expect_value(t, fb_res.entries[0].rel_path, "drop.ts")
+		testing.expect_value(t, fb_res.entries[1].rel_path, "keep.ts")
+	}
+}

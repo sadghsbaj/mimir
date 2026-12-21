@@ -2726,6 +2726,10 @@ test_write_json_string_invalid_utf8_escaping :: proc(t: ^testing.T) {
 	invalid_ff_bytes := [?]u8{'a', '/', 0xFF, '/', 'b', 0xFE, '.', 't', 's'}
 	trunc_2_bytes := [?]u8{'p', 0xC3}
 	trunc_3_bytes := [?]u8{'p', 0xE2, 0x82, 'x'}
+	trunc_4_bytes := [?]u8{0xF0, 0x9F, 0x9A}
+	overlong_bytes := [?]u8{0xC0, 0xAF}
+	over_max_bytes := [?]u8{0xF4, 0x90, 0x80, 0x80}
+	adj_ctrl_bytes := [?]u8{'"', 0xFF, '\n', 0xC0, '"'}
 	surrogate_bytes := [?]u8{0xED, 0xA0, 0x80}
 	valid_fffd_bytes := [?]u8{0xEF, 0xBF, 0xBD}
 	valid_fffd_quoted := [?]u8{'"', 0xEF, 0xBF, 0xBD, '"'}
@@ -2739,6 +2743,10 @@ test_write_json_string_invalid_utf8_escaping :: proc(t: ^testing.T) {
 		{string(invalid_ff_bytes[:]), `"a/\uFFFD/b\uFFFD.ts"`},
 		{string(trunc_2_bytes[:]), `"p\uFFFD"`},
 		{string(trunc_3_bytes[:]), `"p\uFFFD\uFFFDx"`},
+		{string(trunc_4_bytes[:]), `"\uFFFD\uFFFD\uFFFD"`},
+		{string(overlong_bytes[:]), `"\uFFFD\uFFFD"`},
+		{string(over_max_bytes[:]), `"\uFFFD\uFFFD\uFFFD\uFFFD"`},
+		{string(adj_ctrl_bytes[:]), `"\"\uFFFD\n\uFFFD\""`},
 		{string(surrogate_bytes[:]), `"\uFFFD\uFFFD\uFFFD"`},
 	}
 
@@ -2893,10 +2901,12 @@ warnings_as_errors = true
 
 	src_cwd, _ := os.join_path({proj, "src"}, alloc)
 	defer delete(src_cwd, alloc)
+	sub_cwd, _ := os.join_path({proj, "src", "sub"}, alloc)
+	defer delete(sub_cwd, alloc)
 
-	// 1. `fmt --check` MUST pass identically on root, `src`, `src/sub`, and `cwd=src` with `sub`.
+	// 1. `fmt --check` MUST pass identically on root, `src`, `src/`, `src/sub`, `cwd=src` with `sub`, and `cwd=src/sub` with `.`.
 	//    (Proves root `.gitignore`, `src/.gitignore`, root-anchored `ignore = ["src/sub/gen/**"]`,
-	//    AND `[[overrides]]` `files = ["src/sub/legacy/**"]` `semi = false` all work identically!)
+	//    AND `[[overrides]]` `files = ["src/sub/legacy/**"]` `semicolons = "as_needed"` all work identically!)
 	{
 		c_root := _run_capture({"fmt", "--check"}, proj, alloc)
 		defer _capture_destroy(&c_root)
@@ -2908,6 +2918,11 @@ warnings_as_errors = true
 		testing.expect_value(t, c_src.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c_src.stdout, "ok: checked 2 files"))
 
+		c_src_slash := _run_capture({"fmt", "--check", "src/"}, proj, alloc)
+		defer _capture_destroy(&c_src_slash)
+		testing.expect_value(t, c_src_slash.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_src_slash.stdout, "ok: checked 2 files"))
+
 		c_sub := _run_capture({"fmt", "--check", "src/sub"}, proj, alloc)
 		defer _capture_destroy(&c_sub)
 		testing.expect_value(t, c_sub.code, Exit_Code.Ok)
@@ -2917,9 +2932,14 @@ warnings_as_errors = true
 		defer _capture_destroy(&c_nested)
 		testing.expect_value(t, c_nested.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c_nested.stdout, "ok: checked 2 files"))
+
+		c_dot := _run_capture({"fmt", "--check", "."}, sub_cwd, alloc)
+		defer _capture_destroy(&c_dot)
+		testing.expect_value(t, c_dot.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_dot.stdout, "ok: checked 2 files"))
 	}
 
-	// 2. `lint --only rules` MUST pass identically on root, `src`, `src/sub`, and `cwd=src` with `sub`.
+	// 2. `lint --only rules` MUST pass identically on root, `src`, `src/`, `src/sub`, `cwd=src` with `sub`, and `cwd=src/sub` with `.`.
 	//    (Ignored files with `debugger;` are skipped; `src/sub/legacy/old.ts` override disables `no-explicit-any`.)
 	{
 		c_root := _run_capture({"lint", "--only", "rules"}, proj, alloc)
@@ -2932,6 +2952,11 @@ warnings_as_errors = true
 		testing.expect_value(t, c_src.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c_src.stdout, "ok: linted 2 files"))
 
+		c_src_slash := _run_capture({"lint", "--only", "rules", "src/"}, proj, alloc)
+		defer _capture_destroy(&c_src_slash)
+		testing.expect_value(t, c_src_slash.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_src_slash.stdout, "ok: linted 2 files"))
+
 		c_sub := _run_capture({"lint", "--only", "rules", "src/sub"}, proj, alloc)
 		defer _capture_destroy(&c_sub)
 		testing.expect_value(t, c_sub.code, Exit_Code.Ok)
@@ -2941,9 +2966,14 @@ warnings_as_errors = true
 		defer _capture_destroy(&c_nested)
 		testing.expect_value(t, c_nested.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c_nested.stdout, "ok: linted 2 files"))
+
+		c_dot := _run_capture({"lint", "--only", "rules", "."}, sub_cwd, alloc)
+		defer _capture_destroy(&c_dot)
+		testing.expect_value(t, c_dot.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_dot.stdout, "ok: linted 2 files"))
 	}
 
-	// 3. `check` MUST pass identically on root, `src`, `src/sub`, and `cwd=src` with `sub` (skipping all 4 ignored broken files).
+	// 3. `check` MUST pass identically on root, `src`, `src/`, `src/sub`, `cwd=src` with `sub`, and `cwd=src/sub` with `.`.
 	{
 		c_root := _run_capture({"check"}, proj, alloc)
 		defer _capture_destroy(&c_root)
@@ -2955,6 +2985,11 @@ warnings_as_errors = true
 		testing.expect_value(t, c_src.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c_src.stdout, "ok: checked 2 files"))
 
+		c_src_slash := _run_capture({"check", "src/"}, proj, alloc)
+		defer _capture_destroy(&c_src_slash)
+		testing.expect_value(t, c_src_slash.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_src_slash.stdout, "ok: checked 2 files"))
+
 		c_sub := _run_capture({"check", "src/sub"}, proj, alloc)
 		defer _capture_destroy(&c_sub)
 		testing.expect_value(t, c_sub.code, Exit_Code.Ok)
@@ -2964,9 +2999,55 @@ warnings_as_errors = true
 		defer _capture_destroy(&c_nested)
 		testing.expect_value(t, c_nested.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c_nested.stdout, "ok: checked 2 files"))
+
+		c_dot := _run_capture({"check", "."}, sub_cwd, alloc)
+		defer _capture_destroy(&c_dot)
+		testing.expect_value(t, c_dot.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_dot.stdout, "ok: checked 2 files"))
 	}
 
-	// 4. Add a Svelte file with unused-CSS warning inside `src/sub/legacy/` to verify `[overrides.check] warnings_as_errors = true`
+	// 4. Directly targeting an ignored directory (`src/sub/gen`) prunes to 0 files across `fmt`, `lint`, and `check`.
+	{
+		c_fmt := _run_capture({"fmt", "--check", "src/sub/gen"}, proj, alloc)
+		defer _capture_destroy(&c_fmt)
+		testing.expect_value(t, c_fmt.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_fmt.stdout, "ok: checked 0 files"))
+
+		c_lint := _run_capture({"lint", "--only", "rules", "src/sub/gen"}, proj, alloc)
+		defer _capture_destroy(&c_lint)
+		testing.expect_value(t, c_lint.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_lint.stdout, "ok: linted 0 files"))
+
+		c_chk := _run_capture({"check", "src/sub/gen"}, proj, alloc)
+		defer _capture_destroy(&c_chk)
+		testing.expect_value(t, c_chk.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_chk.stdout, "ok: checked 0 files"))
+	}
+
+	// 5. External target directory outside `project_root` (with explicit `--config`) walks cleanly without false ancestor matching.
+	ext_dir, _ := os.join_path({tmp_root, "external_pkg"}, alloc)
+	defer delete(ext_dir, alloc)
+	_write_file(t, ext_dir, {"ext.ts"}, "export const ext: number = 42;\n", alloc)
+	cfg_abs, _ := os.join_path({proj, "mimir.toml"}, alloc)
+	defer delete(cfg_abs, alloc)
+	{
+		c_fmt := _run_capture({"fmt", "--check", "--config", cfg_abs, ext_dir}, proj, alloc)
+		defer _capture_destroy(&c_fmt)
+		testing.expect_value(t, c_fmt.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_fmt.stdout, "ok: checked 1 files"))
+
+		c_lint := _run_capture({"lint", "--only", "rules", "--config", cfg_abs, ext_dir}, proj, alloc)
+		defer _capture_destroy(&c_lint)
+		testing.expect_value(t, c_lint.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_lint.stdout, "ok: linted 1 files"))
+
+		c_chk := _run_capture({"check", "--config", cfg_abs, ext_dir}, proj, alloc)
+		defer _capture_destroy(&c_chk)
+		testing.expect_value(t, c_chk.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_chk.stdout, "ok: checked 1 files"))
+	}
+
+	// 6. Add a Svelte file with unused-CSS warning inside `src/sub/legacy/` to verify `[overrides.check] warnings_as_errors = true`
 	//    triggers identically on root, `src`, AND `src/sub`.
 	_write_file(t, proj, {"src", "sub", "legacy", "Warn.svelte"}, "<p>hi</p>\n<style>.never-used { color: red; }</style>\n", alloc)
 	{
