@@ -56,6 +56,39 @@ unused_result_destroy :: proc(res: ^Unused_Result) {
 	res^ = {}
 }
 
+// Compact resolved workspace-internal import edge in `Project_Graph`.
+Graph_Edge :: struct {
+	target_file:  int,     // index into `Project_Graph.files`
+	specifier:    string,  // raw import specifier (e.g. "./b", "$lib/db")
+	span:         sp.Span, // exact host-file byte span of the specifier
+	is_type_only: bool,    // true iff every binding on this edge is type-only
+}
+
+// Compact resolved source file node in `Project_Graph`.
+Graph_File :: struct {
+	abs_path: string,
+	rel_path: string, // '/'-normalized path relative to `Project_Graph.root_dir`
+	edges:    []Graph_Edge,
+}
+
+// Reusable whole-project resolved module graph snapshot shared by `unused` and `arch`.
+// Release with `project_graph_destroy`.
+Project_Graph :: struct {
+	root_dir: string,
+	files:    []Graph_File,
+	oom_hit:  bool,
+	_arena:   arena.Arena,
+}
+
+// Release all arena-backed memory owned by `g` and zero `g^`.
+project_graph_destroy :: proc(g: ^Project_Graph) {
+	if g == nil {
+		return
+	}
+	arena.destroy(&g._arena)
+	g^ = {}
+}
+
 // =============================================================================
 // Internal Workspace & Module Graph Structures
 // =============================================================================

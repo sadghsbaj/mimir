@@ -121,15 +121,17 @@ DIAG_X_LINT_UNUSED_BINARIES              :: diag.Diag_Code(17006)
 DIAG_X_LINT_UNUSED_DUPLICATE_EXPORTS     :: diag.Diag_Code(17007)
 DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS    :: diag.Diag_Code(17008)
 
-// Plugin Infrastructure (17101..=17106) and Plugin User Emits (18001..=18999).
-DIAG_X_LINT_UNREGISTERED_PLUGIN :: diag.Diag_Code(17101)
-DIAG_X_LINT_PLUGIN_PATH_ESCAPE  :: diag.Diag_Code(17102)
-DIAG_X_LINT_PLUGIN_NOT_FOUND    :: diag.Diag_Code(17103)
-DIAG_X_LINT_PLUGIN_BUILD_FAILED :: diag.Diag_Code(17104)
-DIAG_X_LINT_PLUGIN_LOAD_FAILED  :: diag.Diag_Code(17105)
-DIAG_X_LINT_PLUGIN_ABI_MISMATCH :: diag.Diag_Code(17106)
-DIAG_X_LINT_PLUGIN_DEFAULT      :: diag.Diag_Code(18001)
-DIAG_X_LINT_PLUGIN_MAX          :: diag.Diag_Code(18999)
+// Plugin Infrastructure (17101..=17106), Architecture Guardrails (17501..=17502), and Plugin User Emits (18001..=18999).
+DIAG_X_LINT_UNREGISTERED_PLUGIN        :: diag.Diag_Code(17101)
+DIAG_X_LINT_PLUGIN_PATH_ESCAPE         :: diag.Diag_Code(17102)
+DIAG_X_LINT_PLUGIN_NOT_FOUND           :: diag.Diag_Code(17103)
+DIAG_X_LINT_PLUGIN_BUILD_FAILED        :: diag.Diag_Code(17104)
+DIAG_X_LINT_PLUGIN_LOAD_FAILED         :: diag.Diag_Code(17105)
+DIAG_X_LINT_PLUGIN_ABI_MISMATCH        :: diag.Diag_Code(17106)
+DIAG_X_LINT_ARCH_NO_CYCLES             :: diag.Diag_Code(17501)
+DIAG_X_LINT_ARCH_NO_BOUNDARY_VIOLATION :: diag.Diag_Code(17502)
+DIAG_X_LINT_PLUGIN_DEFAULT             :: diag.Diag_Code(18001)
+DIAG_X_LINT_PLUGIN_MAX                 :: diag.Diag_Code(18999)
 
 // Compile-time monotonicity & range proof: guarantees every constant lies in 10001..=18999 with zero collisions.
 #assert(u16(DIAG_X_LINT_NO_UNDEF) == LINT_CODE_MIN)
@@ -233,12 +235,14 @@ DIAG_X_LINT_PLUGIN_MAX          :: diag.Diag_Code(18999)
 #assert(u16(DIAG_X_LINT_PLUGIN_NOT_FOUND) < u16(DIAG_X_LINT_PLUGIN_BUILD_FAILED))
 #assert(u16(DIAG_X_LINT_PLUGIN_BUILD_FAILED) < u16(DIAG_X_LINT_PLUGIN_LOAD_FAILED))
 #assert(u16(DIAG_X_LINT_PLUGIN_LOAD_FAILED) < u16(DIAG_X_LINT_PLUGIN_ABI_MISMATCH))
-#assert(u16(DIAG_X_LINT_PLUGIN_ABI_MISMATCH) < u16(DIAG_X_LINT_PLUGIN_DEFAULT))
+#assert(u16(DIAG_X_LINT_PLUGIN_ABI_MISMATCH) < u16(DIAG_X_LINT_ARCH_NO_CYCLES))
+#assert(u16(DIAG_X_LINT_ARCH_NO_CYCLES) < u16(DIAG_X_LINT_ARCH_NO_BOUNDARY_VIOLATION))
+#assert(u16(DIAG_X_LINT_ARCH_NO_BOUNDARY_VIOLATION) < u16(DIAG_X_LINT_PLUGIN_DEFAULT))
 #assert(u16(DIAG_X_LINT_PLUGIN_DEFAULT) == PLUGIN_CODE_MIN)
 #assert(u16(DIAG_X_LINT_PLUGIN_DEFAULT) < u16(DIAG_X_LINT_PLUGIN_MAX))
 #assert(u16(DIAG_X_LINT_PLUGIN_MAX) == LINT_CODE_MAX)
 
-// Dense identifier for all 95 configurable built-in lint rules (93 domain rules + 2 suppression meta rules).
+// Dense identifier for all 97 configurable built-in lint rules (95 domain rules + 2 suppression meta rules).
 Rule_Id :: enum u16 {
 	// JS/TS Correctness (18).
 	No_Undef,
@@ -352,9 +356,13 @@ Rule_Id :: enum u16 {
 	Unused_Binaries,
 	Unused_Duplicate_Exports,
 	Unused_Unresolved_Imports,
+
+	// Architecture Guardrails (2).
+	Arch_No_Cycles,
+	Arch_No_Boundary_Violation,
 }
 
-#assert(len(Rule_Id) == 95)
+#assert(len(Rule_Id) == 97)
 
 Rule_Domain :: enum u8 {
 	JS,
@@ -362,6 +370,7 @@ Rule_Domain :: enum u8 {
 	Type_Aware,
 	Typos,
 	Unused,
+	Arch,
 	Meta,
 }
 
@@ -374,6 +383,7 @@ Rule_Category :: enum u8 {
 	Type_Aware,
 	Typos,
 	Unused,
+	Arch,
 	Meta,
 }
 
@@ -421,12 +431,13 @@ Lint_Part :: enum u8 {
 	Type_Aware,
 	Typos,
 	Unused,
+	Arch,
 	Plugins,
 }
 
 Lint_Domain_Mask :: bit_set[Lint_Part; u8]
 
-LINT_PARTS_ALL :: Lint_Domain_Mask{.Rules, .Type_Aware, .Typos, .Unused, .Plugins}
+LINT_PARTS_ALL :: Lint_Domain_Mask{.Rules, .Type_Aware, .Typos, .Unused, .Arch, .Plugins}
 
 // Unified lint configuration passed across lint engine passes.
 Lint_Options :: struct {
@@ -512,6 +523,8 @@ rule_domain_part :: #force_inline proc "contextless" (domain: Rule_Domain) -> Li
 		return .Typos
 	case .Unused:
 		return .Unused
+	case .Arch:
+		return .Arch
 	}
 	return .Rules
 }

@@ -2052,3 +2052,233 @@ test_e2e_suppression_fixes_and_scratch_arena_reuse :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(bag.items), 0)
 	}
 }
+
+@(test)
+test_workspace_arch_cycles_boundaries_suppressions_and_unused_off :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-lint-arch-ws-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// Build a project with:
+	// - Runtime cycle: src/a.ts <-> src/b.ts
+	// - Boundary violation: src/ui/Card.svelte -> src/db/client.ts
+	// - Type-only import across boundary (allowed when ignore_type_only = true)
+	// - Suppressed cycle edge in src/sup_a.ts <-> src/sup_b.ts
+	a_abs := _write_file(t, tmp_root, {"src", "a.ts"}, "import { b } from \"./b\";\nexport const a: number = b + 1;\n", alloc)
+	defer delete(a_abs, alloc)
+	b_abs := _write_file(t, tmp_root, {"src", "b.ts"}, "import { a } from \"./a\";\nexport const b: number = a + 1;\n", alloc)
+	defer delete(b_abs, alloc)
+	ui_abs := _write_file(t, tmp_root, {"src", "ui", "Card.svelte"}, "<script lang=\"ts\">\n  import { dbQuery } from \"../db/client\";\n  const res = dbQuery();\n</script>\n<p>{res}</p>\n", alloc)
+	defer delete(ui_abs, alloc)
+	db_abs := _write_file(t, tmp_root, {"src", "db", "client.ts"}, "export function dbQuery(): number { return 1; }\n", alloc)
+	defer delete(db_abs, alloc)
+	sa_abs := _write_file(t, tmp_root, {"src", "sup_a.ts"}, "// mimir-lint-disable-next-line arch/no-cycles\nimport { sb } from \"./sup_b\";\nexport const sa: number = sb;\n", alloc)
+	defer delete(sa_abs, alloc)
+	sb_abs := _write_file(t, tmp_root, {"src", "sup_b.ts"}, "import { sa } from \"./sup_a\";\nexport const sb: number = sa;\n", alloc)
+	defer delete(sb_abs, alloc)
+
+	from_ui := [1]string{"src/ui/**"}
+	deny_db := [1]string{"src/db/**"}
+	boundaries := [1]config.Boundary_Rule{
+		{name = "ui-no-db", from = from_ui[:], deny = deny_db[:], ignore_type_only = true},
+	}
+
+	// 1. Run with `unused` DISABLED (`.Arch` ONLY) -> proves arch runs even when `lint.unused = false`!
+	//    Also verifies inline `// mimir-lint-disable-next-line arch/no-cycles` suppresses src/sup_a.ts
+	//    with ZERO false X12999 unused-suppression warnings!
+	{
+		rules := lint_core.default_rule_config()
+		fopts := File_Lint_Options{
+			rules = rules,
+			parts = {.Arch},
+		}
+		targets := [6]Workspace_Target{
+			{abs_path = a_abs, rel_path = "src/a.ts", dialect = .TS, opts = fopts},
+			{abs_path = b_abs, rel_path = "src/b.ts", dialect = .TS, opts = fopts},
+			{abs_path = ui_abs, rel_path = "src/ui/Card.svelte", dialect = .Svelte, opts = fopts},
+			{abs_path = db_abs, rel_path = "src/db/client.ts", dialect = .TS, opts = fopts},
+			{abs_path = sa_abs, rel_path = "src/sup_a.ts", dialect = .TS, opts = fopts},
+			{abs_path = sb_abs, rel_path = "src/sup_b.ts", dialect = .TS, opts = fopts},
+		}
+
+		ws_res := lint_workspace(Workspace_Lint_Options{
+			targets      = targets[:],
+			project_root = tmp_root,
+			boundaries   = boundaries[:],
+			base_rules   = rules,
+			parts        = {.Arch},
+			threads      = 1,
+		}, alloc)
+		defer workspace_lint_result_destroy(&ws_res)
+
+		// src/a.ts: 1 cycle error (`src/a.ts -> src/b.ts -> src/a.ts`).
+		testing.expect_value(t, len(ws_res.files[0].diags.items), 1)
+		testing.expect_value(t, ws_res.files[0].diags.items[0].code, lint_core.DIAG_X_LINT_ARCH_NO_CYCLES)
+		testing.expect_value(t, ws_res.files[0].diags.items[0].found, "src/a.ts -> src/b.ts -> src/a.ts")
+
+		// src/ui/Card.svelte: 1 boundary error (`src/ui/Card.svelte -> src/db/client.ts`).
+		testing.expect_value(t, len(ws_res.files[2].diags.items), 1)
+		testing.expect_value(t, ws_res.files[2].diags.items[0].code, lint_core.DIAG_X_LINT_ARCH_NO_BOUNDARY_VIOLATION)
+		testing.expect_value(t, ws_res.files[2].diags.items[0].found, "src/ui/Card.svelte -> src/db/client.ts")
+
+		// src/sup_a.ts: suppressed via inline comment -> 0 diagnostics (no cycle AND no X12999!).
+		testing.expect_value(t, len(ws_res.files[4].diags.items), 0)
+		testing.expect_value(t, ws_res.total_errors, 2)
+		testing.expect_value(t, ws_res.total_warnings, 0)
+	}
+
+	// 2. `[lint.rules]` `"arch/no-cycles" = "off"` + `"arch/no-boundary-violation" = "warn"` via config overrides.
+	{
+		rules := lint_core.default_rule_config()
+		rules.severities[.Arch_No_Cycles] = .Off
+		rules.severities[.Arch_No_Boundary_Violation] = .Warning
+		fopts := File_Lint_Options{
+			rules = rules,
+			parts = {.Arch},
+		}
+		targets := [2]Workspace_Target{
+			{abs_path = a_abs, rel_path = "src/a.ts", dialect = .TS, opts = fopts},
+			{abs_path = ui_abs, rel_path = "src/ui/Card.svelte", dialect = .Svelte, opts = fopts},
+		}
+		ws_res := lint_workspace(Workspace_Lint_Options{
+			targets                  = targets[:],
+			project_root             = tmp_root,
+			boundaries               = boundaries[:],
+			base_rules               = rules,
+			parts                    = {.Arch},
+			filter_unused_to_targets = true,
+			threads                  = 1,
+		}, alloc)
+		defer workspace_lint_result_destroy(&ws_res)
+
+		testing.expect_value(t, ws_res.total_errors, 0)
+		testing.expect_value(t, ws_res.total_warnings, 1)
+		testing.expect_value(t, len(ws_res.files[0].diags.items), 0)
+		testing.expect_value(t, len(ws_res.files[1].diags.items), 1)
+		testing.expect_value(t, ws_res.files[1].diags.items[0].severity, diag.Severity.Warning)
+	}
+
+	// 3. `lint_and_fix_file` (`--fix`) MUST NOT strip valid `// mimir-lint-disable-next-line arch/no-cycles`!
+	{
+		src := "// mimir-lint-disable-next-line arch/no-cycles\nimport { sb } from \"./sup_b\";\nexport const sa: number = sb;\n"
+		fopts := default_file_lint_options()
+		fix_res := lint_and_fix_file(src, "src/sup_a.ts", .TS, fopts, .Safe_Only, nil, nil, alloc)
+		defer if fix_res.changed { delete(fix_res.output, alloc) }
+		testing.expect(t, !fix_res.changed, "autofix must preserve arch/* suppression comments")
+	}
+
+	// 4. Per-file `[overrides.lint.rules]` (`"arch/no-cycles" = "warn"` on `src/a.ts`),
+	//    inline `// mimir-lint-disable-next-line arch/no-boundary-violation` in BOTH `.ts` AND `.svelte` `<script>`,
+	//    combined `.Unused + .Arch` shared graph run, `package.json` + `tsconfig.json` (B1),
+	//    AND `extra_files` non-arch inline suppression must NOT emit false X12999 (M1)!
+	{
+		pkg_abs := _write_file(t, tmp_root, {"package.json"}, `{"name":"ws-arch","main":"src/a.ts"}` + "\n", alloc)
+		defer delete(pkg_abs, alloc)
+		tsc_abs := _write_file(t, tmp_root, {"tsconfig.json"}, `{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"]}}}` + "\n", alloc)
+		defer delete(tsc_abs, alloc)
+
+		// Suppressed boundary violations in `.ts` and `.svelte`.
+		sup_ts_abs := _write_file(t, tmp_root, {"src", "ui", "Sup.ts"},
+			"// mimir-lint-disable-next-line arch/no-boundary-violation\nimport { dbQuery } from \"@/db/client\";\nexport const supTs: number = dbQuery();\n",
+			alloc,
+		)
+		defer delete(sup_ts_abs, alloc)
+		sup_sv_abs := _write_file(t, tmp_root, {"src", "ui", "Sup.svelte"},
+			"<script lang=\"ts\">\n  // mimir-lint-disable-next-line arch/no-boundary-violation\n  import { dbQuery } from \"@/db/client\";\n  const x = dbQuery();\n</script>\n<p>{x}</p>\n",
+			alloc,
+		)
+		defer delete(sup_sv_abs, alloc)
+
+		// Extra file outside `targets` with a `no-console` suppression comment + boundary violation:
+		// Step D MUST pass `opts.parts & {.Unused, .Arch}` so `no-console` suppression does NOT emit false X12999 (M1)!
+		extra_ui_abs := _write_file(t, tmp_root, {"src", "ui", "Extra.ts"},
+			"// mimir-lint-disable-next-line no-console\nconsole.log(\"ok\");\nimport { dbQuery } from \"@/db/client\";\nexport const ex: number = dbQuery();\n",
+			alloc,
+		)
+		defer delete(extra_ui_abs, alloc)
+
+		base_rules := lint_core.default_rule_config()
+		a_override_rules := base_rules
+		a_override_rules.severities[.Arch_No_Cycles] = .Warning
+
+		fopts_default := File_Lint_Options{rules = base_rules, parts = {.Rules, .Unused, .Arch}}
+		fopts_a_warn := File_Lint_Options{rules = a_override_rules, parts = {.Rules, .Unused, .Arch}}
+
+		targets := [6]Workspace_Target{
+			{abs_path = a_abs, rel_path = "src/a.ts", dialect = .TS, opts = fopts_a_warn},
+			{abs_path = b_abs, rel_path = "src/b.ts", dialect = .TS, opts = fopts_default},
+			{abs_path = ui_abs, rel_path = "src/ui/Card.svelte", dialect = .Svelte, opts = fopts_default},
+			{abs_path = db_abs, rel_path = "src/db/client.ts", dialect = .TS, opts = fopts_default},
+			{abs_path = sup_ts_abs, rel_path = "src/ui/Sup.ts", dialect = .TS, opts = fopts_default},
+			{abs_path = sup_sv_abs, rel_path = "src/ui/Sup.svelte", dialect = .Svelte, opts = fopts_default},
+		}
+
+		ws_res := lint_workspace(Workspace_Lint_Options{
+			targets      = targets[:],
+			project_root = tmp_root,
+			boundaries   = boundaries[:],
+			base_rules   = base_rules,
+			parts        = {.Rules, .Unused, .Arch},
+			threads      = 1,
+		}, alloc)
+		defer workspace_lint_result_destroy(&ws_res)
+
+		// src/a.ts cycle downgraded to Warning by per-file override!
+		saw_a_warn_cycle := false
+		for d in ws_res.files[0].diags.items {
+			if d.code == lint_core.DIAG_X_LINT_ARCH_NO_CYCLES {
+				testing.expect_value(t, d.severity, diag.Severity.Warning)
+				saw_a_warn_cycle = true
+			}
+		}
+		testing.expect(t, saw_a_warn_cycle, "per-file override must downgrade arch/no-cycles to warning")
+
+		// Sup.ts and Sup.svelte: boundary violation suppressed with ZERO X17502 and ZERO X12999!
+		for d in ws_res.files[4].diags.items {
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_ARCH_NO_BOUNDARY_VIOLATION)
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION)
+		}
+		for d in ws_res.files[5].diags.items {
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_ARCH_NO_BOUNDARY_VIOLATION)
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION)
+		}
+
+		// Extra.ts (in extra_files): boundary violation reported, and NO false X12999 on `no-console` suppression (M1)!
+		saw_extra_boundary := false
+		for &ef in ws_res.extra_files {
+			if ef.rel_path == "src/ui/Extra.ts" {
+				for d in ef.diags.items {
+					if d.code == lint_core.DIAG_X_LINT_ARCH_NO_BOUNDARY_VIOLATION {
+						saw_extra_boundary = true
+					}
+					testing.expect(t, d.code != lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION, "extra_files must not emit false X12999 for non-graph rules (M1)")
+				}
+			}
+		}
+		testing.expect(t, saw_extra_boundary, "expected boundary violation in extra_files")
+	}
+
+	// 5. Zero-work skip when both `.Unused` and `.Arch` are disabled (even with invalid/unreferenced root).
+	{
+		rules := lint_core.default_rule_config()
+		fopts := File_Lint_Options{rules = rules, parts = {.Rules}}
+		targets := [1]Workspace_Target{
+			{abs_path = db_abs, rel_path = "src/db/client.ts", dialect = .TS, opts = fopts},
+		}
+		ws_res := lint_workspace(Workspace_Lint_Options{
+			targets      = targets[:],
+			project_root = tmp_root,
+			boundaries   = boundaries[:],
+			base_rules   = rules,
+			parts        = {.Rules},
+			threads      = 1,
+		}, alloc)
+		defer workspace_lint_result_destroy(&ws_res)
+		testing.expect_value(t, len(ws_res.extra_files), 0)
+		testing.expect_value(t, ws_res.total_errors, 0)
+	}
+}

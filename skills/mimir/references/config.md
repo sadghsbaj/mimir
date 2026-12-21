@@ -10,7 +10,7 @@
 
 ## 2. Strict Schema Reference
 
-Run `mimir schema [workspace|check|fmt|lint|map|overrides]` anytime to inspect the active binary's exact schema.
+Run `mimir schema [workspace|check|fmt|lint|map|overrides|boundaries]` anytime to inspect the active binary's exact schema.
 
 ### `[workspace]` (required)
 
@@ -53,7 +53,7 @@ Required only when running `mimir fmt`.
 
 ### `[lint]` (optional, opt-in; overridable)
 
-Required only when running `mimir lint` (except `--list-rules`). Strict-by-default with zero presets: all 95 built-in rules are active unless overridden under `[lint.rules]`.
+Required only when running `mimir lint` (except `--list-rules`). Strict-by-default with zero presets: all 97 built-in rules are active unless overridden under `[lint.rules]`.
 
 | Key | Type | Required | Overridable | Description |
 |---|---|---|---|---|
@@ -88,6 +88,31 @@ Evaluated in declaration order against `/`-normalized project-root-relative path
 | `[overrides.check]` | table | no | Any subset of `svelte`, `astro`, `jsx`, `skip_lib_check`, `warnings_as_errors`. Setting `tsconfig` or `lib_dir` here fails with `X9111`. |
 | `[overrides.fmt]` | table | no | Any subset of `line_width`, `indent_style`, `indent_width`, `quotes`, `semicolons`, `trailing_commas`, `html_whitespace`, `import_order`, `css_order` (set `""` to disable sorting on matching files). |
 | `[overrides.lint]` | table | no | Any subset of `type_aware`, `typos`, `warnings_as_errors`, and `[overrides.lint.rules]`. Setting project-wide keys `unused`, `plugins`, `entry_points`, or `ignore_words` here fails with `X9111`. |
+
+### `[[boundaries]]` (optional array of tables; not overridable)
+
+Declarative architecture layer boundaries enforced by `arch/no-boundary-violation` (`X17502`) during `mimir lint`. Evaluated in declaration order against resolved workspace-internal import edges (`src_rel -> dst_rel`, `src_rel != dst_rel`). Preserved verbatim by `mimir config sync --merge`.
+
+| Key | Type | Required | Description |
+|---|---|---|---|
+| `name` | `string` | no (non-empty) | Optional label displayed in diagnostics (defaults to `boundaries[i]`). |
+| `from` | `glob[]` | yes (non-empty) | Source workspace file globs to which this boundary applies. |
+| `deny` | `glob[]` | conditional (non-empty) | Forbidden target workspace file globs (at least one of `deny` or `allow` is required; `deny` takes precedence over `allow` and same-layer `from`). |
+| `allow` | `glob[]` | conditional (non-empty) | Allowed target workspace file globs. Resolved workspace-internal imports from `from` must match `allow` OR `from` itself (same-layer imports matching `from` are implicitly allowed unless explicitly listed in `deny`; note that a broad wildcard such as `from = ["src/features/*/**"]` treats all matched feature directories as one layer — declare one rule per feature when isolating sibling features). External packages and Node built-ins are outside workspace-internal edges. |
+| `ignore_type_only` | `bool` | no (default `true`) | When `true`, `import type` / `export type` / `import("./x").T` edges are exempt; set `false` to enforce boundaries on type-only imports too. |
+
+```toml
+[[boundaries]]
+name = "ui-no-db"
+from = ["src/ui/**"]
+deny = ["src/db/**"]
+
+[[boundaries]]
+name = "domain-isolated"
+from = ["src/domain/**"]
+allow = ["src/shared/**"]
+ignore_type_only = false
+```
 
 ## 3. Glob & `.gitignore` Semantics
 
@@ -216,12 +241,12 @@ Template resolution order for `mimir config`: explicit `--template <path>` -> `$
   - Reports managed template state (`up_to_date`, `clean_outdated`, `modified_by_user`, `unmanaged`), strict validity (`valid`), and counts (`missing_required`, `missing_optional`, `unknown`, `customized`).
   - Exits `0` when valid with `missing_required == 0 && unknown == 0`; exits `1` otherwise; exits `2` on usage/missing file.
 - **`mimir config diff [--config <path>] [--template <path>] [--json]`:**
-  - Semantically diffs `mimir.toml` against the canonical template + `schema.odin` into 4 deterministic categories: `missing_required`, `missing_optional`, `unknown_or_deprecated`, and `customized` (informational, including `[[overrides]]`).
+  - Semantically diffs `mimir.toml` against the canonical template + `schema.odin` into 4 deterministic categories: `missing_required`, `missing_optional`, `unknown_or_deprecated`, and `customized` (informational, including `[[overrides]]` and `[[boundaries]]`).
   - `--json` emits strict RFC 8259 JSONL (`type:"status"` followed by `type:"diff"` records).
   - Exits `0` when `missing_required == 0 && missing_optional == 0 && unknown == 0`; exits `1` when actionable differences exist; exits `2` on usage/missing file.
 - **`mimir config sync [--merge] [--required-only] [--dry-run] [--reset] [--config <path>] [--template <path>] [--json]`:**
   - Default (no `--merge`, no `--reset`): `up_to_date` exits `0`; `clean_outdated` performs a clean 1:1 stamped upgrade; `modified_by_user`/`unmanaged` refuses to overwrite (exit `1`).
-  - `--merge`: strictly additive, comment-preserving targeted insertion using parsed TOML byte spans. Never modifies, reorders, or deletes existing values, comments, blank lines, or `[[overrides]]` (inserts missing sections before the first `[[overrides]]`). Runs strict in-memory validation before touching disk; refuses to write on validation errors (exit `1`).
+  - `--merge`: strictly additive, comment-preserving targeted insertion using parsed TOML byte spans. Never modifies, reorders, or deletes existing values, comments, blank lines, `[[overrides]]`, or `[[boundaries]]` (inserts missing sections before the first `[[overrides]]` or `[[boundaries]]`). Runs strict in-memory validation before touching disk; refuses to write on validation errors (exit `1`).
   - `--required-only` (requires `--merge`): inserts only `missing_required` keys (and `[workspace]` if missing); skips optional sections/keys.
   - `--dry-run`: prints unified diff preview (or JSONL with `"diff"`) without writing to disk.
   - `--reset` (mutually exclusive with `--merge`/`--required-only`): explicitly overwrites `mimir.toml` with the latest stamped canonical template.
@@ -235,14 +260,14 @@ TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9
 | `X9101` | `config.not_found` | `mimir.toml` not found (discovery or explicit `--config`). |
 | `X9102` | `config.io_error` | Failed to stat, read, or write config/template/directory. |
 | `X9103` | `config.too_large` | File exceeds 1 MiB (`1048576` bytes) limit. |
-| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `fmt`, `lint`, `map`, `overrides`). |
-| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[map]`, `[[overrides]]`, `[overrides.check]`, `[overrides.fmt]`, or `[overrides.lint]`. |
+| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `fmt`, `lint`, `map`, `overrides`, `boundaries`). |
+| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[map]`, `[[overrides]]`, `[overrides.check]`, `[overrides.fmt]`, `[overrides.lint]`, or `[[boundaries]]`. |
 | `X9106` | `config.missing_section` | Required `[workspace]` section missing. |
-| `X9107` | `config.missing_key` | Required key missing in a section or override entry. |
+| `X9107` | `config.missing_key` | Required key missing in a section, override entry, or boundary entry (`from`, or neither `deny` nor `allow`). |
 | `X9108` | `config.type_mismatch` | Value has wrong TOML type (e.g. string instead of bool/int/table/array) or invalid enum value. |
-| `X9109` | `config.value_out_of_range` | Numeric value out of range (e.g. `workspace.threads` outside `0..=256`, `fmt.line_width` outside `40..=200`, `fmt.indent_width` outside `1..=8`, empty string in `ignore_words`/`rules`). |
-| `X9110` | `config.invalid_glob` | Malformed glob pattern in `include`, `ignore`, `lint.entry_points`, or `overrides.files`. |
-| `X9111` | `config.invalid_override` | Non-table override entry, empty `overrides.files`, or non-overridable key (`tsconfig`, `lib_dir`, `unused`, `plugins`, `entry_points`, `ignore_words`). |
+| `X9109` | `config.value_out_of_range` | Numeric value out of range (e.g. `workspace.threads` outside `0..=256`, `fmt.line_width` outside `40..=200`, `fmt.indent_width` outside `1..=8`, empty string in `ignore_words`/`rules`/`boundaries.name`). |
+| `X9110` | `config.invalid_glob` | Malformed glob pattern in `include`, `ignore`, `lint.entry_points`, `overrides.files`, or `boundaries.{from,deny,allow}`. |
+| `X9111` | `config.invalid_override` / `config.invalid_boundary` | Non-table override/boundary entry, empty `overrides.files` or `boundaries.{from,deny,allow}`, or non-overridable key (`tsconfig`, `lib_dir`, `unused`, `plugins`, `entry_points`, `ignore_words`, `map`, `boundaries`). |
 | `X9112` | `config.template_not_found` / `config.template_error` | Missing or invalid template path during `mimir init`. |
 | `X9113` | `config.already_exists` | `./mimir.toml` already exists without `--force`. |
 | `X9114` | `config.invalid_path` | Invalid project-relative path in `[lint].plugins` (must end in `.odin`), `[map].cache_dir` (must be relative inside `project_root`), or `[fmt]` / `[overrides.fmt]` `import_order`/`css_order` (must be `""` or relative `.toml` without `..`). |

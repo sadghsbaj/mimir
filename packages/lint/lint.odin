@@ -24,6 +24,7 @@ import resolver "mimir_check:resolver"
 import svelte_check "mimir_check:svelte"
 import tsconfig "mimir_check:tsconfig"
 import css_parser "mimir_css:parser"
+import lint_arch "mimir_lint:arch"
 import lint_core "mimir_lint:core"
 import lint_js "mimir_lint:js"
 import lint_plugin "mimir_lint:plugin"
@@ -101,6 +102,7 @@ Workspace_Lint_Options :: struct {
 	lib_dir:            string,
 	entry_points:       []string,
 	ignore:             []string,
+	boundaries:         []config.Boundary_Rule,
 	base_rules:         lint_core.Rule_Config,
 	parts:              lint_core.Lint_Domain_Mask,
 	fix_mode:           lint_core.Fix_Mode,
@@ -170,7 +172,7 @@ _LINT_AUTO_MAX_WORKERS :: 8
 @(private = "file")
 _LINT_FALLBACK_CORES :: 4
 
-// Return strict default File_Lint_Options (all 95 built-in rules at default severity, all parts active).
+// Return strict default File_Lint_Options (all 97 built-in rules at default severity, all parts active).
 @(require_results)
 default_file_lint_options :: proc "contextless" () -> File_Lint_Options {
 	return File_Lint_Options{
@@ -428,7 +430,7 @@ resolve_file_options :: proc(
 	rules := base_rules^ if base_rules != nil else lint_core.default_rule_config()
 	plugin_rules: Plugin_Rule_Overrides
 
-	parts := lint_core.Lint_Domain_Mask{.Rules, .Plugins}
+	parts := lint_core.Lint_Domain_Mask{.Rules, .Arch, .Plugins}
 	if cfg == nil || !cfg.has_lint {
 		parts = lint_core.LINT_PARTS_ALL
 	} else {
@@ -856,7 +858,7 @@ lint_and_fix_file :: proc(
 
 	fix_opts := opts
 	fix_opts.defer_suppressions = false
-	fix_opts.parts -= {.Type_Aware, .Unused}
+	fix_opts.parts -= {.Type_Aware, .Unused, .Arch}
 
 	cb_ctx := _Fix_Cb_Ctx{
 		file_path     = file_path,
@@ -1041,11 +1043,11 @@ lint_workspace :: proc(
 		_run_type_aware_pass(&opts_local, res.files, abs_to_target, scratch_ptr, alloc)
 	}
 
-	// --- Step C: Whole-Project Knip Unused Pass (`unused/*`) ---
+	// --- Step C: Whole-Project Graph Passes (`unused/*` + `arch/*`, single shared parse) ---
 	extra_list, ex_err := make([dynamic]Workspace_File_Result, 0, 4, alloc)
 	if ex_err == .None {
-		if .Unused in opts_local.parts && len(opts_local.project_root) > 0 {
-			_run_unused_pass(&opts_local, res.files, abs_to_target, &extra_list, scratch_ptr, alloc)
+		if len(opts_local.project_root) > 0 && ((.Unused in opts_local.parts) || (.Arch in opts_local.parts)) {
+			_run_graph_passes(&opts_local, res.files, abs_to_target, &extra_list, scratch_ptr, alloc)
 		}
 		if len(extra_list) > 1 {
 			slice.sort_by(extra_list[:], proc(a, b: Workspace_File_Result) -> bool {
@@ -1116,7 +1118,7 @@ lint_workspace :: proc(
 					ef.source_text,
 					&sf,
 					&ef.diags,
-					opts.parts,
+					opts.parts & {.Unused, .Arch},
 					&rules_local,
 					scratch_ptr,
 					alloc,
@@ -1868,8 +1870,155 @@ _run_type_aware_pass :: proc(
 	}
 }
 
+@(private = "file", require_results)
+_any_unused_rule_active :: proc "contextless" (opts: ^Workspace_Lint_Options) -> bool {
+	if _has_unused_rule_enabled(&opts.base_rules) {
+		return true
+	}
+	for &t in opts.targets {
+		if (.Unused in t.opts.parts) && _has_unused_rule_enabled(&t.opts.rules) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_has_unused_rule_enabled :: proc "contextless" (rules: ^lint_core.Rule_Config) -> bool {
+	return lint_core.rule_enabled(rules, .Unused_Files) ||
+		lint_core.rule_enabled(rules, .Unused_Exports) ||
+		lint_core.rule_enabled(rules, .Unused_Types) ||
+		lint_core.rule_enabled(rules, .Unused_Dependencies) ||
+		lint_core.rule_enabled(rules, .Unused_Unlisted_Dependencies) ||
+		lint_core.rule_enabled(rules, .Unused_Binaries) ||
+		lint_core.rule_enabled(rules, .Unused_Duplicate_Exports) ||
+		lint_core.rule_enabled(rules, .Unused_Unresolved_Imports)
+}
+
+@(private = "file", require_results)
+_build_arch_union_rules :: proc "contextless" (opts: ^Workspace_Lint_Options) -> (rules: lint_core.Rule_Config, active: bool) {
+	has_boundaries := len(opts.boundaries) > 0
+	if lint_core.rule_enabled(&opts.base_rules, .Arch_No_Cycles) {
+		rules.severities[.Arch_No_Cycles] = opts.base_rules.severities[.Arch_No_Cycles]
+		active = true
+	}
+	if has_boundaries && lint_core.rule_enabled(&opts.base_rules, .Arch_No_Boundary_Violation) {
+		rules.severities[.Arch_No_Boundary_Violation] = opts.base_rules.severities[.Arch_No_Boundary_Violation]
+		active = true
+	}
+	for &t in opts.targets {
+		if .Arch not_in t.opts.parts {
+			continue
+		}
+		if lint_core.rule_enabled(&t.opts.rules, .Arch_No_Cycles) {
+			if rules.severities[.Arch_No_Cycles] == .Off {
+				rules.severities[.Arch_No_Cycles] = t.opts.rules.severities[.Arch_No_Cycles]
+			}
+			active = true
+		}
+		if has_boundaries && lint_core.rule_enabled(&t.opts.rules, .Arch_No_Boundary_Violation) {
+			if rules.severities[.Arch_No_Boundary_Violation] == .Off {
+				rules.severities[.Arch_No_Boundary_Violation] = t.opts.rules.severities[.Arch_No_Boundary_Violation]
+			}
+			active = true
+		}
+	}
+	return rules, active
+}
+
 @(private = "file")
-_run_unused_pass :: proc(
+_route_project_diag :: proc(
+	file_path: string,
+	d: diag.Diagnostic,
+	required_part: lint_core.Lint_Part,
+	opts: ^Workspace_Lint_Options,
+	files: []Workspace_File_Result,
+	abs_to_target: map[string]int,
+	extra_list: ^[dynamic]Workspace_File_Result,
+	extra_by_abs: ^map[string]int,
+	norm_root: string,
+	scratch: ^arena.Arena,
+	alloc: mem.Allocator,
+) {
+	norm_p := _normalize_path_slashes_alloc(file_path, scratch, alloc)
+	defer if len(norm_p) > 0 {
+		delete(norm_p, alloc)
+	}
+
+	if tidx, found := abs_to_target[norm_p]; found {
+		target := &opts.targets[tidx]
+		if required_part not_in target.opts.parts || files[tidx].has_io_error {
+			return
+		}
+		cur := d
+		if rule_id, ok := lint_core.find_rule_by_code(u16(cur.code)); ok {
+			sev, enabled := lint_core.to_diag_severity(lint_core.rule_severity(&target.opts.rules, rule_id))
+			if !enabled {
+				return
+			}
+			cur.severity = sev
+		}
+		cur.source_id = files[tidx].source_id
+		diag.bag_push(&files[tidx].diags, cur)
+		return
+	}
+
+	// When the caller passed explicit file/dir filters, keep whole-project graph accuracy
+	// but report diagnostics ONLY for files inside `opts.targets`.
+	if opts.filter_unused_to_targets {
+		return
+	}
+
+	// For extra files outside `opts.targets`, still honor base rule severity.
+	cur := d
+	if rule_id, ok := lint_core.find_rule_by_code(u16(cur.code)); ok {
+		sev, enabled := lint_core.to_diag_severity(lint_core.rule_severity(&opts.base_rules, rule_id))
+		if !enabled {
+			return
+		}
+		cur.severity = sev
+	}
+
+	eidx, has_extra := extra_by_abs^[norm_p]
+	if !has_extra {
+		owned_abs, _ := strings.clone(norm_p, alloc)
+		rel := _rel_or_orig_path(norm_root, owned_abs)
+		owned_rel, _ := strings.clone(rel, alloc)
+
+		src_text := ""
+		if raw, r_err := os.read_entire_file(owned_abs, alloc); r_err == nil {
+			if utf8.valid_string(string(raw)) {
+				src_text = string(raw)
+			} else {
+				delete(raw, alloc)
+			}
+		}
+
+		ef := Workspace_File_Result{
+			abs_path    = owned_abs,
+			rel_path    = owned_rel,
+			source_text = src_text,
+			_owns_paths = true,
+		}
+		if diag.bag_init(&ef.diags, diag.Bag_Options{unlimited = true}, alloc) != .None {
+			_destroy_file_result(&ef, alloc)
+			return
+		}
+		ef.diags.owns_cloned_strings = true
+
+		eidx = len(extra_list^)
+		if _, a_err := append(extra_list, ef); a_err != .None {
+			_destroy_file_result(&ef, alloc)
+			return
+		}
+		extra_by_abs^[owned_abs] = eidx
+	}
+
+	diag.bag_push(&extra_list[eidx].diags, cur)
+}
+
+@(private = "file")
+_run_graph_passes :: proc(
 	opts: ^Workspace_Lint_Options,
 	files: []Workspace_File_Result,
 	abs_to_target: map[string]int,
@@ -1877,20 +2026,67 @@ _run_unused_pass :: proc(
 	scratch: ^arena.Arena,
 	alloc: mem.Allocator,
 ) {
+	run_unused := (.Unused in opts.parts) && _any_unused_rule_active(opts)
+	arch_union_rules, arch_rules_active := _build_arch_union_rules(opts)
+	run_arch := (.Arch in opts.parts) && arch_rules_active
+
+	if !run_unused && !run_arch {
+		return
+	}
+
+	// Pass already-read source buffers from Step A so graph extraction skips re-reading target files.
+	preparsed, pp_err := make([dynamic]lint_unused.Preparsed_File, 0, len(files), alloc)
+	if pp_err == .None {
+		for &f in files {
+			if f.has_io_error || len(f.source_text) == 0 {
+				continue
+			}
+			_, _ = append(&preparsed, lint_unused.Preparsed_File{
+				path = f.abs_path,
+				text = f.source_text,
+			})
+		}
+	}
+	defer delete(preparsed)
+
 	rules_local := opts.base_rules
-	ures := lint_unused.analyze_unused(
-		lint_unused.Unused_Options{
-			root_dir          = opts.project_root,
-			rules             = &rules_local,
-			entry_points      = opts.entry_points,
-			ignore            = opts.ignore,
-			respect_gitignore = opts.respect_gitignore,
-		},
-		scratch,
-	)
+	uopts := lint_unused.Unused_Options{
+		root_dir          = opts.project_root,
+		rules             = &rules_local,
+		entry_points      = opts.entry_points,
+		ignore            = opts.ignore,
+		preparsed_files   = preparsed[:],
+		respect_gitignore = opts.respect_gitignore,
+	}
+
+	proj_graph: lint_unused.Project_Graph
+	defer lint_unused.project_graph_destroy(&proj_graph)
+
+	ures: lint_unused.Unused_Result
 	defer lint_unused.unused_result_destroy(&ures)
 
-	if len(ures.diagnostics) == 0 {
+	if run_unused {
+		graph_ptr := &proj_graph if run_arch else nil
+		ures = lint_unused.analyze_unused(uopts, scratch, graph_ptr)
+	} else if run_arch {
+		proj_graph = lint_unused.build_project_graph(uopts, scratch)
+	}
+
+	ares: lint_arch.Arch_Result
+	defer lint_arch.arch_result_destroy(&ares)
+
+	if run_arch && len(proj_graph.files) > 0 {
+		ares = lint_arch.analyze_arch(
+			&proj_graph,
+			lint_arch.Arch_Options{
+				rules      = &arch_union_rules,
+				boundaries = opts.boundaries,
+			},
+			scratch,
+		)
+	}
+
+	if len(ures.diagnostics) == 0 && len(ares.diagnostics) == 0 {
 		return
 	}
 
@@ -1906,72 +2102,35 @@ _run_unused_pass :: proc(
 	defer delete(extra_by_abs)
 
 	for ud in ures.diagnostics {
-		norm_p := _normalize_path_slashes_alloc(ud.file_path, scratch, alloc)
-		defer if len(norm_p) > 0 {
-			delete(norm_p, alloc)
-		}
+		_route_project_diag(
+			ud.file_path,
+			ud.diag,
+			.Unused,
+			opts,
+			files,
+			abs_to_target,
+			extra_list,
+			&extra_by_abs,
+			norm_root,
+			scratch,
+			alloc,
+		)
+	}
 
-		if tidx, found := abs_to_target[norm_p]; found {
-			target := &opts.targets[tidx]
-			if .Unused not_in target.opts.parts || files[tidx].has_io_error {
-				continue
-			}
-			cur := ud.diag
-			if rule_id, ok := lint_core.find_rule_by_code(u16(cur.code)); ok {
-				sev, enabled := lint_core.to_diag_severity(lint_core.rule_severity(&target.opts.rules, rule_id))
-				if !enabled {
-					continue
-				}
-				cur.severity = sev
-			}
-			cur.source_id = files[tidx].source_id
-			diag.bag_push(&files[tidx].diags, cur)
-			continue
-		}
-
-		// When the caller passed explicit file/dir filters, keep whole-project graph accuracy
-		// but report unused diagnostics ONLY for files inside `opts.targets`.
-		if opts.filter_unused_to_targets {
-			continue
-		}
-
-		// File not in `opts.targets` (e.g. `package.json` for unused dependencies/binaries).
-		eidx, has_extra := extra_by_abs[norm_p]
-		if !has_extra {
-			owned_abs, _ := strings.clone(norm_p, alloc)
-			rel := _rel_or_orig_path(norm_root, owned_abs)
-			owned_rel, _ := strings.clone(rel, alloc)
-
-			src_text := ""
-			if raw, r_err := os.read_entire_file(owned_abs, alloc); r_err == nil {
-				if utf8.valid_string(string(raw)) {
-					src_text = string(raw)
-				} else {
-					delete(raw, alloc)
-				}
-			}
-
-			ef := Workspace_File_Result{
-				abs_path    = owned_abs,
-				rel_path    = owned_rel,
-				source_text = src_text,
-				_owns_paths = true,
-			}
-			if diag.bag_init(&ef.diags, diag.Bag_Options{unlimited = true}, alloc) != .None {
-				_destroy_file_result(&ef, alloc)
-				continue
-			}
-			ef.diags.owns_cloned_strings = true
-
-			eidx = len(extra_list^)
-			if _, a_err := append(extra_list, ef); a_err != .None {
-				_destroy_file_result(&ef, alloc)
-				continue
-			}
-			extra_by_abs[owned_abs] = eidx
-		}
-
-		diag.bag_push(&extra_list[eidx].diags, ud.diag)
+	for ad in ares.diagnostics {
+		_route_project_diag(
+			ad.file_path,
+			ad.diag,
+			.Arch,
+			opts,
+			files,
+			abs_to_target,
+			extra_list,
+			&extra_by_abs,
+			norm_root,
+			scratch,
+			alloc,
+		)
 	}
 }
 

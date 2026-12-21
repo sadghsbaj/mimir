@@ -32,12 +32,14 @@ Graph_Output :: struct {
 
 // Resolve all import/re-export/CSS/script edges across all workspaces, run reachability BFS
 // from entry points, and propagate demand-driven export usage through re-export barrels.
+// When `resolve_only` is true, stops after Pass 1 (resolving `imp.target_file` on every file).
 @(private = "package")
 build_and_propagate_graph :: proc(
 	scratch: ^arena.Arena,
 	pkgs: []Workspace_Pkg,
 	files: []File_Module_Info,
 	file_index_by_abs: map[string]int,
+	resolve_only: bool = false,
 ) -> Graph_Output {
 	alloc := arena.allocator(scratch)
 
@@ -87,8 +89,10 @@ build_and_propagate_graph :: proc(
 		res_inst := &resolvers[pi]
 
 		// Vite `import.meta.glob(...)` calls (grouped positive + negated patterns per call).
-		for &gc in f.glob_calls {
-			_expand_glob_call(scratch, fi, f.abs_path, pkg.dir, &gc, files, &out.glob_edges)
+		if !resolve_only {
+			for &gc in f.glob_calls {
+				_expand_glob_call(scratch, fi, f.abs_path, pkg.dir, &gc, files, &out.glob_edges)
+			}
 		}
 
 		for &imp in f.imports {
@@ -206,6 +210,10 @@ build_and_propagate_graph :: proc(
 				})
 			}
 		}
+	}
+
+	if resolve_only {
+		return out
 	}
 
 	// Pass 2: Reachability BFS starting from all entry-point files.

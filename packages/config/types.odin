@@ -248,6 +248,15 @@ Override_Rule :: struct {
 	has_lint:  bool,
 }
 
+// Single [[boundaries]] architecture rule enforcing declarative module import constraints.
+Boundary_Rule :: struct {
+	name:             string,
+	from:             []string,
+	deny:             []string,
+	allow:            []string,
+	ignore_type_only: bool,
+}
+
 // Outcome of loading and validating a mimir.toml configuration.
 Load_Status :: enum u8 {
 	Ok        = 0,
@@ -272,6 +281,7 @@ Config :: struct {
 	map_cfg:       Map_Config,
 	has_map:       bool,
 	overrides:     []Override_Rule,
+	boundaries:    []Boundary_Rule,
 	sf:            source.Source_File,
 	diags:         diag.Diag_Bag,
 	arena:         arena.Arena,
