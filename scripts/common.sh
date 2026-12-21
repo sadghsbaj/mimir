@@ -37,7 +37,7 @@ ensure_sqlite_for_dirs() {
 	local dir
 	for dir in "$@"; do
 		case "$dir" in
-			packages/sqlite|packages/sqlite/*|packages/map|packages/map/*|packages/cli|packages/cli/*|cmd|cmd/*)
+			packages/sqlite|packages/sqlite/*|packages/map|packages/map/*|packages/refactor|packages/refactor/*|packages/cli|packages/cli/*|cmd|cmd/*)
 				"$REPO_ROOT/scripts/ensure-sqlite.sh"
 				return 0
 				;;
