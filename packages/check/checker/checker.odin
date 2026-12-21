@@ -31,6 +31,18 @@ Resolution_Entry :: struct {
 	kind: Resolution_Kind,
 }
 
+Pending_Heritage_Merge :: struct {
+	dst:  ct.Type_Id,
+	base: ct.Type_Id,
+}
+
+Pending_Constraint_Check :: struct {
+	file_id:    binder.File_Id,
+	span:       sp.Span,
+	arg:        ct.Type_Id,
+	constraint: ct.Type_Id,
+}
+
 // Per-program / per-worker TypeScript type checker owning its private arena,
 // canonical Type_Store, relation caches, and flat Node_Id / Symbol_Id type caches.
 // Treats `prog` and `pb` as strictly read-only.
@@ -61,8 +73,11 @@ Checker :: struct {
 	symbol_types:       []ct.Type_Id,   // value-side type per Symbol_Id
 	declared_types:     []ct.Type_Id,   // type-side declared type per Symbol_Id
 	resolving_value:    []bool,
-	resolving_declared: []bool,
-	resolution_stack:   [dynamic]Resolution_Entry,
+	resolving_declared:        []bool,
+	resolution_stack:          [dynamic]Resolution_Entry,
+	members_resolving_depth:   int,
+	pending_heritage_merges:   [dynamic]Pending_Heritage_Merge,
+	pending_constraint_checks: [dynamic]Pending_Constraint_Check,
 
 	// Lazily resolved well-known global symbols (from pb.globals).
 	globals_cached:            bool,
@@ -269,6 +284,8 @@ checker_init :: proc(
 		return rs_err
 	}
 	c.resolution_stack = res_stack
+	c.pending_heritage_merges, _ = make([dynamic]Pending_Heritage_Merge, 0, 8, allocator)
+	c.pending_constraint_checks, _ = make([dynamic]Pending_Constraint_Check, 0, 8, allocator)
 
 	// Pre-intern well-known atoms on checker interner.
 	c.atom_length = intern_str(c, "length")
@@ -328,6 +345,8 @@ checker_destroy :: proc(c: ^Checker) {
 	_flow_state_destroy(&c.flow_state)
 	_relater_state_destroy(&c.relater)
 	delete(c.resolution_stack)
+	delete(c.pending_heritage_merges)
+	delete(c.pending_constraint_checks)
 	// c.interner lives inside c.arena, reclaimed in O(1) by arena.destroy.
 	c.interner = {}
 	arena.destroy(&c.arena)

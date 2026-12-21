@@ -1054,3 +1054,102 @@ test_indexed_access_subtyping_dom_event_map_and_record_any :: proc(t: ^testing.T
 		testing.expect(t, !res.ok)
 	}
 }
+
+@(test)
+test_mutually_recursive_interface_heritage_and_constraints :: proc(t: ^testing.T) {
+	// Mirrors real `lib.dom.d.ts`: `Element` references `HTMLCollectionOf<HTMLElement>` mid-body
+	// BEFORE `Element` finishes its remaining properties and `extends Node` heritage.
+	// Previously, eager constraint checking triggered `ensure_object_members_resolved(HTMLElement)`
+	// mid-`Element`, permanently truncating `HTMLElement` & `HTMLInputElement` and breaking
+	// `HTMLElement <: Element` and `HTMLInputElement <: Element`.
+	{
+		res := _check_single(`
+			interface NodeBase {
+				readonly parent: SubEl | null;
+				readonly nodeType: number;
+			}
+			interface Col<T extends ElBase> {
+				readonly length: number;
+				item(i: number): T | null;
+			}
+			interface ElBase extends NodeBase {
+				id: string;
+				getList(): Col<SubEl>;
+				matches(sel: string): boolean;
+				textContent: string;
+			}
+			interface SubEl extends ElBase {
+				focus(): void;
+			}
+			interface LeafEl extends SubEl {
+				value: string;
+			}
+
+			declare const sub: SubEl;
+			declare const leaf: LeafEl;
+			const e1: ElBase = sub;
+			const e2: ElBase = leaf;
+			const s1: SubEl = leaf;
+			const m1: boolean = sub.matches("div");
+			const m2: boolean = leaf.matches("input");
+			const nt1: number = sub.nodeType;
+			const nt2: number = leaf.nodeType;
+			const tc: string = leaf.textContent;
+			void [e1, e2, s1, m1, m2, nt1, nt2, tc];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Deferred constraint checks inside interface bodies must STILL report actual violations!
+	{
+		res := _check_single(`
+			interface ElBase { id: string; }
+			interface Col<T extends ElBase> { item(i: number): T | null; }
+			interface Bad { items: Col<string>; }
+			declare const b: Bad;
+			void b;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect(t, _count_code(&res, diag.DIAG_T_TYPE_ARG_CONSTRAINT) >= 1)
+	}
+}
+
+@(test)
+test_reentrant_heritage_merge_transitive_propagation :: proc(t: ^testing.T) {
+	// Even when `Base` forces `Derived` and `Leaf` to resolve via `keyof` mid-`Base`,
+	// pending heritage merges replay transitively once `Base` finishes so `Derived` and `Leaf`
+	// both inherit `Base`'s later properties and `Base`'s own base interface `Root`.
+	res := _check_single(`
+		interface Root {
+			rootFlag: boolean;
+		}
+		interface DerivedMap {
+			d: Derived;
+			l: Leaf;
+		}
+		interface Base extends Root {
+			lookup<K extends keyof DerivedMap>(k: K): DerivedMap[K];
+			laterProp: number;
+		}
+		interface Derived extends Base {
+			own: string;
+		}
+		interface Leaf extends Derived {
+			leafVal: boolean;
+		}
+
+		declare const d: Derived;
+		declare const l: Leaf;
+		const b1: Base = d;
+		const b2: Base = l;
+		const n1: number = d.laterProp;
+		const n2: number = l.laterProp;
+		const r1: boolean = d.rootFlag;
+		const r2: boolean = l.rootFlag;
+		void [b1, b2, n1, n2, r1, r2];
+	`)
+	defer check_memory_result_destroy(&res)
+	_expect_no_errors(t, &res)
+}

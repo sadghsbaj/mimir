@@ -199,6 +199,7 @@ Object_Flag :: enum u32 {
 	Is_Class_Instance                = 21,
 	Is_Constructor_Type              = 22,
 	Jsx_Attributes                   = 23,
+	Members_Resolving                = 24,
 }
 
 Object_Flags :: bit_set[Object_Flag; u32]

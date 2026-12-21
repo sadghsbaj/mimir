@@ -1016,9 +1016,18 @@ _resolve_and_check_type_args_buf :: proc(
 					}
 				}
 			}
-			if !is_type_assignable_to(c, args[i], inst_constraint) {
+			if c.diags != nil {
 				arg_span := ast.ts_type_span(ta_node.params[i])
-				emit_assign_error(c, file_id, arg_span, diag.DIAG_T_TYPE_ARG_CONSTRAINT, args[i], inst_constraint, "type_arg_constraint")
+				if c.members_resolving_depth > 0 {
+					_, _ = append(&c.pending_constraint_checks, Pending_Constraint_Check{
+						file_id    = file_id,
+						span       = arg_span,
+						arg        = args[i],
+						constraint = inst_constraint,
+					})
+				} else if !is_type_assignable_to(c, args[i], inst_constraint) {
+					emit_assign_error(c, file_id, arg_span, diag.DIAG_T_TYPE_ARG_CONSTRAINT, args[i], inst_constraint, "type_arg_constraint")
+				}
 			}
 		}
 	}

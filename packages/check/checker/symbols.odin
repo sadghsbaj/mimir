@@ -748,14 +748,127 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 	if h == nil || h.kind != .Object {
 		return
 	}
-	if .Members_Resolved in h.object_flags {
+	if (.Members_Resolved in h.object_flags) || (.Members_Resolving in h.object_flags) {
 		return
 	}
-	// Mark resolved up-front to break recursive cycles (e.g. `interface A extends B`, `interface Node { next: Node }`).
-	h.object_flags += {.Members_Resolved}
+	// Mark resolving (NOT yet resolved) up-front so recursive cycles do not loop infinitely
+	// while re-entrant heritage merges detect that `type_id` is still incomplete!
+	h.object_flags += {.Members_Resolving}
+	c.members_resolving_depth += 1
 
+	_resolve_object_members_body(c, type_id)
+
+	if h_done := ct.store_header(&c.store, type_id); h_done != nil {
+		h_done.object_flags -= {.Members_Resolving}
+		h_done.object_flags += {.Members_Resolved}
+	}
+	c.members_resolving_depth -= 1
+
+	// Replay any heritage merges that ran while `type_id` was still mid-resolution.
+	if len(c.pending_heritage_merges) > 0 {
+		_drain_pending_heritage_merges(c, type_id)
+	}
+
+	// Once all active object member resolutions have unwound, run deferred type-arg constraint checks
+	// so mutually recursive interfaces (`interface Base { f(): Box<Sub>; x: number }`) are 100% complete!
+	if c.members_resolving_depth == 0 && len(c.pending_constraint_checks) > 0 {
+		_drain_pending_constraint_checks(c)
+	}
+}
+
+@(private = "file", require_results)
+_has_pending_heritage_dst :: proc "contextless" (c: ^Checker, dst_id: ct.Type_Id) -> bool {
+	for entry in c.pending_heritage_merges {
+		if entry.dst == dst_id {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) {
+	// Propagate transitively: if `B` waited on `A`, and `C` waited on `B`, replay `B <- A` then `C <- B`.
+	worklist, w_err := make([dynamic]ct.Type_Id, 0, 8, c.heap_alloc)
+	if w_err != nil {
+		return
+	}
+	defer delete(worklist)
+	_, _ = append(&worklist, completed_base)
+
+	dsts, d_err := make([dynamic]ct.Type_Id, 0, 8, c.heap_alloc)
+	if d_err != nil {
+		return
+	}
+	defer delete(dsts)
+
+	for work_idx := 0; work_idx < len(worklist) && len(c.pending_heritage_merges) > 0; work_idx += 1 {
+		cur_base := worklist[work_idx]
+		clear(&dsts)
+
+		write_i := 0
+		for i in 0 ..< len(c.pending_heritage_merges) {
+			entry := c.pending_heritage_merges[i]
+			if entry.base == cur_base {
+				_, _ = append(&dsts, entry.dst)
+			} else {
+				c.pending_heritage_merges[write_i] = entry
+				write_i += 1
+			}
+		}
+		resize(&c.pending_heritage_merges, write_i)
+
+		for dst in dsts {
+			_merge_base_type_into_object(c, dst, cur_base)
+			already_queued := false
+			for w in worklist {
+				if w == dst {
+					already_queued = true
+					break
+				}
+			}
+			if !already_queued {
+				_, _ = append(&worklist, dst)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_drain_pending_constraint_checks :: proc(c: ^Checker) {
+	for len(c.pending_constraint_checks) > 0 {
+		batch, err := make([]Pending_Constraint_Check, len(c.pending_constraint_checks), c.heap_alloc)
+		if err != nil {
+			clear(&c.pending_constraint_checks)
+			return
+		}
+		copy(batch, c.pending_constraint_checks[:])
+		clear(&c.pending_constraint_checks)
+		for chk in batch {
+			if c.diags == nil {
+				continue
+			}
+			if !is_type_assignable_to(c, chk.arg, chk.constraint) {
+				emit_assign_error(
+					c,
+					chk.file_id,
+					chk.span,
+					diag.DIAG_T_TYPE_ARG_CONSTRAINT,
+					chk.arg,
+					chk.constraint,
+					"type_arg_constraint",
+				)
+			}
+		}
+		delete(batch, c.heap_alloc)
+	}
+}
+
+@(private = "file")
+_resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
+	h := ct.store_header(&c.store, type_id)
 	obj := ct.store_object(&c.store, type_id)
-	if obj == nil {
+	if h == nil || obj == nil {
 		return
 	}
 
@@ -1052,11 +1165,38 @@ _merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id) {
 	}
 	ensure_object_members_resolved(c, base_id)
 
-	dst := ct.store_object(&c.store, dst_id)
-	if cap(dst.base_types) == 0 {
-		dst.base_types = make([dynamic]ct.Type_Id, 0, 2, c.store.alloc)
+	// If `base_id` is still mid-resolution on the active stack (or itself awaits a pending base merge),
+	// defer a follow-up merge once `base_id` completes so no properties/inherited bases are ever lost!
+	bh_check := ct.store_header(&c.store, base_id)
+	base_incomplete := (bh_check != nil && (.Members_Resolving in bh_check.object_flags)) ||
+		(len(c.pending_heritage_merges) > 0 && _has_pending_heritage_dst(c, base_id))
+	if base_incomplete {
+		dup := false
+		for entry in c.pending_heritage_merges {
+			if entry.dst == dst_id && entry.base == base_id {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			_, _ = append(&c.pending_heritage_merges, Pending_Heritage_Merge{dst = dst_id, base = base_id})
+		}
 	}
-	_, _ = append(&dst.base_types, base_id)
+
+	dst := ct.store_object(&c.store, dst_id)
+	has_base := false
+	for existing_base in dst.base_types {
+		if existing_base == base_id {
+			has_base = true
+			break
+		}
+	}
+	if !has_base {
+		if cap(dst.base_types) == 0 {
+			dst.base_types = make([dynamic]ct.Type_Id, 0, 2, c.store.alloc)
+		}
+		_, _ = append(&dst.base_types, base_id)
+	}
 
 	// If `base_id` is a generic Type_Reference (e.g. `class Sub extends Box<number>`) and `dst`
 	// has a polymorphic `this_type`, instantiate directly from `base.target` mapping
@@ -1159,18 +1299,36 @@ _merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id) {
 	for sid in calls_snap {
 		ns := instantiate_signature(c, sid, inherit_mapper) if inherit_mapper != ct.MAPPER_ID_NONE else sid
 		dst = ct.store_object(&c.store, dst_id)
-		if cap(dst.call_sigs) == 0 {
-			dst.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
+		dup_sig := false
+		for existing in dst.call_sigs {
+			if existing == ns {
+				dup_sig = true
+				break
+			}
 		}
-		_, _ = append(&dst.call_sigs, ns)
+		if !dup_sig {
+			if cap(dst.call_sigs) == 0 {
+				dst.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
+			}
+			_, _ = append(&dst.call_sigs, ns)
+		}
 	}
 	for sid in ctors_snap {
 		ns := instantiate_signature(c, sid, inherit_mapper) if inherit_mapper != ct.MAPPER_ID_NONE else sid
 		dst = ct.store_object(&c.store, dst_id)
-		if cap(dst.construct_sigs) == 0 {
-			dst.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
+		dup_sig := false
+		for existing in dst.construct_sigs {
+			if existing == ns {
+				dup_sig = true
+				break
+			}
 		}
-		_, _ = append(&dst.construct_sigs, ns)
+		if !dup_sig {
+			if cap(dst.construct_sigs) == 0 {
+				dst.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
+			}
+			_, _ = append(&dst.construct_sigs, ns)
+		}
 	}
 	for ii in idx_snap {
 		nii := ii

@@ -948,13 +948,16 @@ _relate_objects :: proc(
 		result = ct.ternary_and(result, rev)
 	}
 
-	// Record / promote in 8-byte bit-packed relation cache.
+	// Record / promote in 8-byte bit-packed relation cache (never cache while any object
+	// is mid-resolution, as partial members could otherwise poison the cache).
 	if result == .Maybe {
 		if is_root {
 			// Depth-0 promotion: all coinductive assumptions held!
-			_ = ct.relation_cache_put(cache, source, target, u8(ct.Relation_Result.Succeeded), state)
-			for mk in c.relater.maybe_keys {
-				_ = ct.relation_cache_put(cache, mk.source, mk.target, u8(ct.Relation_Result.Succeeded), mk.state)
+			if c.members_resolving_depth == 0 {
+				_ = ct.relation_cache_put(cache, source, target, u8(ct.Relation_Result.Succeeded), state)
+				for mk in c.relater.maybe_keys {
+					_ = ct.relation_cache_put(cache, mk.source, mk.target, u8(ct.Relation_Result.Succeeded), mk.state)
+				}
 			}
 			clear(&c.relater.maybe_keys)
 			return .True
@@ -966,8 +969,10 @@ _relate_objects :: proc(
 	if is_root {
 		clear(&c.relater.maybe_keys)
 	}
-	res_flag := u8(ct.Relation_Result.Succeeded) if result == .True else u8(ct.Relation_Result.Failed)
-	_ = ct.relation_cache_put(cache, source, target, res_flag, state)
+	if c.members_resolving_depth == 0 {
+		res_flag := u8(ct.Relation_Result.Succeeded) if result == .True else u8(ct.Relation_Result.Failed)
+		_ = ct.relation_cache_put(cache, source, target, res_flag, state)
+	}
 	return result
 }
 
