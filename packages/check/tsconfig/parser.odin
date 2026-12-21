@@ -545,10 +545,15 @@ probe_extends_target :: proc(
 ) {
 	if is_relative_spec(spec) || is_abs_path(spec) {
 		base := spec if is_abs_path(spec) else join_and_norm_arena(ctx.a, layer_dir, spec)
+		if p, t, hit, blocked := try_read_package_json_extends(ctx, base, "", exports_only = true); hit {
+			return p, t, true
+		} else if blocked {
+			return "", "", false
+		}
 		if p, t, hit := try_read_config_candidates(ctx, base); hit {
 			return p, t, true
 		}
-		if p, t, hit := try_read_package_json_extends(ctx, base, ""); hit {
+		if p, t, hit, _ := try_read_package_json_extends(ctx, base, "", exports_only = false); hit {
 			return p, t, true
 		}
 		return "", "", false
@@ -557,16 +562,26 @@ probe_extends_target :: proc(
 	pkg_name, subpath := split_package_specifier(spec)
 
 	// Bare package specifier: walk ancestor directories searching `<dir>/node_modules/<spec>`.
+	// Per Node/TS ESM resolution, `<pkg>/package.json` `"exports"` takes precedence over
+	// `<pkg>/tsconfig.json` and blocks fallback to `"main"` or direct file probes when declared.
 	cur_dir := layer_dir
 	for {
 		nm_base := join_and_norm_arena(ctx.a, cur_dir, "node_modules")
+		if len(pkg_name) > 0 {
+			pkg_dir := join_and_norm_arena(ctx.a, nm_base, pkg_name)
+			if p, t, hit, blocked := try_read_package_json_extends(ctx, pkg_dir, subpath, exports_only = true); hit {
+				return p, t, true
+			} else if blocked {
+				return "", "", false
+			}
+		}
 		cand := join_and_norm_arena(ctx.a, nm_base, spec)
 		if p, t, hit := try_read_config_candidates(ctx, cand); hit {
 			return p, t, true
 		}
 		if len(pkg_name) > 0 {
 			pkg_dir := join_and_norm_arena(ctx.a, nm_base, pkg_name)
-			if p, t, hit := try_read_package_json_extends(ctx, pkg_dir, subpath); hit {
+			if p, t, hit, _ := try_read_package_json_extends(ctx, pkg_dir, subpath, exports_only = false); hit {
 				return p, t, true
 			}
 		}
@@ -618,34 +633,38 @@ split_package_specifier :: proc "contextless" (spec: string) -> (pkg_name: strin
 }
 
 // Probe `<pkg_dir>/package.json` `"exports"` and `"main"` fields to resolve a tsconfig `extends` target.
+// If `"exports"` is declared on `package.json` and does not resolve `subpath`, returns `blocked_by_exports = true`
+// so callers do NOT fall back to `"main"` or direct `<pkg_dir>/tsconfig.json` per Node/TS ESM rules.
 @(private = "file", require_results)
 try_read_package_json_extends :: proc(
 	ctx: ^Loader_Ctx,
 	pkg_dir: string,
 	subpath: string,
+	exports_only: bool,
 ) -> (
 	resolved_path: string,
 	text: string,
 	ok: bool,
+	blocked_by_exports: bool,
 ) {
 	pkg_json_path := join_and_norm_arena(ctx.a, pkg_dir, "package.json")
 	alloc := arena.allocator(ctx.a)
 	pkg_data, hit := ctx.reader(pkg_json_path, alloc, ctx.user_data)
 	if !hit || len(pkg_data) == 0 {
-		return "", "", false
+		return "", "", false, false
 	}
 
 	sf, sf_err := source.from_string(sp.SOURCE_ID_NONE, pkg_json_path, pkg_data, {})
 	if sf_err != nil {
-		return "", "", false
+		return "", "", false, false
 	}
 	res := json.parse(ctx.a, &sf, nil, json.JSON_OPTIONS_JSONC)
 	if res.has_errors || res.doc == nil || !res.doc.has_root {
-		return "", "", false
+		return "", "", false, false
 	}
 	root_obj, is_obj := json.value_object(&res.doc.root)
 	if !is_obj {
-		return "", "", false
+		return "", "", false, false
 	}
 
 	// 1. Check `"exports"` (supports string, condition object, subpath map, and `*` wildcard patterns).
@@ -653,24 +672,30 @@ try_read_package_json_extends :: proc(
 		if target, ok_exp := resolve_pkg_exports_target(ctx.a, &exp_m.value, subpath); ok_exp && len(target) > 0 {
 			target_abs := target if is_abs_path(target) else join_and_norm_arena(ctx.a, pkg_dir, target)
 			if p, t, r_hit := try_read_config_candidates(ctx, target_abs); r_hit {
-				return p, t, true
+				return p, t, true, false
 			}
 		}
+		// `"exports"` is authoritative: never fall through to `"main"` or direct file probes.
+		return "", "", false, true
 	}
 
-	// 2. Fallback to `"main"` when extending the package root (`subpath == ""`).
+	if exports_only {
+		return "", "", false, false
+	}
+
+	// 2. Fallback to `"main"` only when `"exports"` is absent and extending the package root (`subpath == ""`).
 	if len(subpath) == 0 {
 		if main_m, has_main := json.object_get(root_obj, "main"); has_main {
 			if main_s, is_s := json.value_string(&main_m.value); is_s && len(main_s) > 0 {
 				target_abs := main_s if is_abs_path(main_s) else join_and_norm_arena(ctx.a, pkg_dir, main_s)
 				if p, t, r_hit := try_read_config_candidates(ctx, target_abs); r_hit {
-					return p, t, true
+					return p, t, true, false
 				}
 			}
 		}
 	}
 
-	return "", "", false
+	return "", "", false, false
 }
 
 @(private = "file", require_results)

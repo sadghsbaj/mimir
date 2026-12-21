@@ -1350,7 +1350,7 @@ _relate_signatures :: proc(
 	return ct.ternary_and(result, ret_r)
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _sig_effective_arity :: proc(c: ^Checker, sig: ^ct.Signature) -> (min_args: int, max_fixed: int, unbounded: bool) {
 	fixed := len(sig.params) - (1 if sig.has_rest else 0)
 	min_args = int(sig.min_arg_count)

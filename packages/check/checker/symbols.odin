@@ -2184,6 +2184,10 @@ _build_namespace_value_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 _populate_exports_into_object :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: binder.Symbol_Table_Id) {
 	entries := binder.symbol_table_pool_entries(&c.pb.tables, tbl_id)
 	for e in entries {
+		// Never expose synthetic CJS `"export="` symbol as a namespace property on `import * as X`.
+		if str.interner_str(&c.pb.interner, e.key) == "export=" {
+			continue
+		}
 		esym_id := binder.get_canonical_symbol(c.pb, e.sym)
 		if resolved, ok := _resolve_alias(c, esym_id); ok {
 			esym_id = resolved

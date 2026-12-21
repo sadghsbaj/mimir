@@ -2384,9 +2384,9 @@ instantiate_generic_sig_for_target :: proc(
 		_infer_types_entry(c, infos, t.this_param, s.this_param, u16(Inference_Priority.Direct), false)
 	}
 
-	s_fixed := len(s.params) - (1 if s.has_rest else 0)
-	t_fixed := len(t.params) - (1 if t.has_rest else 0)
-	param_n := t_fixed if s.has_rest else min(s_fixed, t_fixed)
+	_, s_fixed_total, s_unbounded := _sig_effective_arity(c, &s)
+	_, t_fixed_total, t_unbounded := _sig_effective_arity(c, &t)
+	param_n := t_fixed_total if s_unbounded else min(s_fixed_total, t_fixed_total)
 	for i in 0 ..< param_n {
 		sp_t, s_ok := _sig_param_type_at(c, &s, i)
 		tp_t, t_ok := _sig_param_type_at(c, &t, i)
@@ -2394,7 +2394,7 @@ instantiate_generic_sig_for_target :: proc(
 			_infer_types_entry(c, infos, tp_t, sp_t, u16(Inference_Priority.Direct), false)
 		}
 	}
-	if s.has_rest && t.has_rest && len(s.params) > 0 && len(t.params) > 0 {
+	if s_unbounded && t_unbounded && len(s.params) > 0 && len(t.params) > 0 {
 		s_rest := _rest_param_elem_type(c, s.params[len(s.params) - 1].type_id)
 		t_rest := _rest_param_elem_type(c, t.params[len(t.params) - 1].type_id)
 		_infer_types_entry(c, infos, t_rest, s_rest, u16(Inference_Priority.Direct), false)

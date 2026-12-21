@@ -1330,7 +1330,7 @@ test_import_type_and_typeof_import_multi_file :: proc(t: ^testing.T) {
 		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 3)
 	}
 
-	// Missing module target emits module-not-found error.
+	// Missing module target emits exact 1 T3102 module-not-found error.
 	{
 		files := []program.Memory_File{
 			{
@@ -1341,7 +1341,56 @@ test_import_type_and_typeof_import_multi_file :: proc(t: ^testing.T) {
 		res := check_memory_files(files, []string{"/proj/main.ts"}, program.default_load_config(), context.allocator)
 		defer check_memory_result_destroy(&res)
 		testing.expect(t, !res.ok)
-		testing.expect(t, _count_code(&res, diag.DIAG_T_CANNOT_FIND_MODULE) >= 1)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_CANNOT_FIND_MODULE), 1)
+	}
+
+	// Missing export on existing module (`import("./user").DoesNotExist`) emits `DIAG_T_MODULE_NO_EXPORT`.
+	{
+		files := []program.Memory_File{
+			{
+				path    = "/proj/user.ts",
+				content = `export interface User { id: number; }`,
+			},
+			{
+				path    = "/proj/main.ts",
+				content = `type Ghost = import("./user").DoesNotExist; const g: Ghost | null = null; void g;`,
+			},
+		}
+		res := check_memory_files(files, []string{"/proj/main.ts"}, program.default_load_config(), context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_MODULE_NO_EXPORT), 1)
+	}
+
+	// Multi-segment `typeof import("./mod").ns.fn` & malformed `import(123)` no-crash.
+	{
+		files := []program.Memory_File{
+			{
+				path    = "/proj/mod.ts",
+				content = `
+					export namespace ns {
+						export function fn(x: number): string { return String(x); }
+					}
+				`,
+			},
+			{
+				path    = "/proj/main.ts",
+				content = `
+					type Fn = typeof import("./mod").ns.fn;
+					const f: Fn = (n: number) => String(n);
+					const ok: string = f(42);
+					void ok;
+				`,
+			},
+		}
+		res := check_memory_files(files, []string{"/proj/main.ts"}, program.default_load_config(), context.allocator)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+	{
+		res := _check_single(`type Malformed = import(123);`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, res.checker != nil)
 	}
 }
 
@@ -1356,10 +1405,43 @@ test_generic_fn_assigned_to_concrete_signature :: proc(t: ^testing.T) {
 			const fn: (x: number) => number = identity;
 			const mapped: number[] = [1, 2, 3].map(identity);
 			const okStr: (x: "a") => "a" = strId;
-			void [fn, mapped, okStr];
+
+			// Differing generic arity: <T, U>(a: T, b: U) => T assigned to <A>(a: A, b: number) => A.
+			function first<T, U>(a: T, b: U): T { void b; return a; }
+			const monoFirst: <A>(a: A, b: number) => A = first;
+
+			// Generic function assigned to rest-tuple signature (...args: [number, (x: number) => void]) => void.
+			function runWith<T>(a: T, cb: (x: T) => void): void { cb(a); }
+			const tupleTarget: (...args: [number, (x: number) => void]) => void = runWith;
+			void [fn, mapped, okStr, monoFirst, tupleTarget];
 		`)
 		defer check_memory_result_destroy(&res)
 		_expect_no_errors(t, &res)
+	}
+
+	// `.Identity` rejects differing generic type-parameter counts!
+	{
+		res := _check_single(`
+			declare const gen1: <T>(x: T) => T;
+			declare const conc1: (x: number) => number;
+			declare const gen2: <T, U>(a: T, b: U) => T;
+			declare const gen1b: <A>(a: A, b: number) => A;
+			void [gen1, conc1, gen2, gen1b];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+
+		fid := res.prog.root_file_ids[0]
+		sym_gen1 := binder.resolve_name(&res.prog.pb, fid, res.prog.files[fid].prog.id, intern_str(res.checker, "gen1"), binder.SYMBOL_VALUE_MASK)
+		sym_conc1 := binder.resolve_name(&res.prog.pb, fid, res.prog.files[fid].prog.id, intern_str(res.checker, "conc1"), binder.SYMBOL_VALUE_MASK)
+		sym_gen2 := binder.resolve_name(&res.prog.pb, fid, res.prog.files[fid].prog.id, intern_str(res.checker, "gen2"), binder.SYMBOL_VALUE_MASK)
+		sym_gen1b := binder.resolve_name(&res.prog.pb, fid, res.prog.files[fid].prog.id, intern_str(res.checker, "gen1b"), binder.SYMBOL_VALUE_MASK)
+		t_gen1 := get_type_of_symbol(res.checker, sym_gen1)
+		t_conc1 := get_type_of_symbol(res.checker, sym_conc1)
+		t_gen2 := get_type_of_symbol(res.checker, sym_gen2)
+		t_gen1b := get_type_of_symbol(res.checker, sym_gen1b)
+		testing.expect(t, !is_type_related_to(res.checker, t_gen1, t_conc1, .Identity))
+		testing.expect(t, !is_type_related_to(res.checker, t_gen2, t_gen1b, .Identity))
 	}
 
 	// Negative: constraint violation and return-type mismatch MUST fail!
@@ -1480,33 +1562,93 @@ test_default_import_export_equals_es_module_interop :: proc(t: ^testing.T) {
 		testing.expect(t, !res_no.ok)
 		testing.expect_value(t, _count_code(&res_no, diag.DIAG_T_MODULE_NO_EXPORT), 2)
 	}
+
+	// 3. Ambient `typeof import("amb-cjs")` resolves `export =`, `import * as ns` never exposes `"export="`,
+	//    and cyclic `export =` alias terminates cleanly without crashing.
+	{
+		extra_files := []program.Memory_File{
+			files[1],
+			{
+				path    = "/proj/ns_and_typeof.ts",
+				content = `
+					import * as ambNs from "amb-cjs";
+					type GreetFn = typeof import("amb-cjs");
+					const g: GreetFn = (s: string) => s;
+					const ok: string = g("hi");
+					const bogus = ambNs["export="];
+					void [ok, bogus];
+				`,
+			},
+		}
+		cfg := program.default_load_config()
+		cfg.options.es_module_interop = true
+		res := check_memory_files(extra_files, []string{"/proj/ns_and_typeof.ts", "/proj/ambient.d.ts"}, cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_INVALID_INDEX), 1)
+		testing.expect_value(t, len(res.diags.items), 1)
+	}
+	{
+		cyc_files := []program.Memory_File{
+			{
+				path    = "/proj/a.d.ts",
+				content = `import b from "./b"; export = b;`,
+			},
+			{
+				path    = "/proj/b.d.ts",
+				content = `import a from "./a"; export = a;`,
+			},
+			{
+				path    = "/proj/main.ts",
+				content = `import a from "./a"; void a;`,
+			},
+		}
+		cfg := program.default_load_config()
+		cfg.options.es_module_interop = true
+		res := check_memory_files(cyc_files, []string{"/proj/main.ts"}, cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, res.checker != nil)
+	}
 }
 
 @(test)
 test_tuple_spread_arguments_inference_and_arity :: proc(t: ^testing.T) {
-	// Positive: tuple spread advancing `param_idx`, generic inference through tuple spread, rest array spread.
+	// Positive: tuple spread advancing `param_idx`, generic inference through tuple spread,
+	// rest-tuple param exact match, variadic tuple into rest param, optional tuple element, rest array spread.
 	{
 		res := _check_single(`
 			function pair(a: string, b: number): [string, number] { return [a, b]; }
 			function makePair<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 			function sum(...xs: number[]): number { return xs.length; }
+			declare function restTuple(...args: [string, number]): void;
+			declare function withRest(a: string, ...xs: number[]): void;
+			declare function optSecond(a: string, b?: number): void;
 
 			const head: [string] = ["hi"];
 			const p1: [string, number] = pair(...head, 42);
 			const p2: [string, number] = makePair(...head, 42);
 			const nums: number[] = [1, 2, 3];
 			const total: number = sum(...nums);
+			const exact: [string, number] = ["a", 1];
+			restTuple(...exact);
+			const varTup: [string, ...number[]] = ["a", 1, 2];
+			withRest(...varTup);
+			const optTup: [string, number?] = ["a"];
+			optSecond(...optTup);
 			void [p1, p2, total];
 		`)
 		defer check_memory_result_destroy(&res)
 		_expect_no_errors(t, &res)
 	}
 
-	// Negative: bad element type in tuple spread, too few args, too many args, bad generic assignment.
+	// Negative: bad element type, too few/many args, rest-tuple arity under/over, variadic spread into non-rest,
+	// optional tuple element into required param, bad generic assignment.
 	{
 		res := _check_single(`
 			function pair(a: string, b: number): [string, number] { return [a, b]; }
 			function makePair<A, B>(a: A, b: B): [A, B] { return [a, b]; }
+			declare function restTuple(...args: [string, number]): void;
+			declare function triple(a: string, b: number, c: boolean): void;
 
 			const badTuple: [number] = [1];
 			pair(...badTuple, 42);
@@ -1517,15 +1659,25 @@ test_tuple_spread_arguments_inference_and_arity :: proc(t: ^testing.T) {
 			const tooMany: [string, number, boolean] = ["hi", 1, true];
 			pair(...tooMany);
 
+			restTuple(...([] as []));
+			restTuple(...(["a"] as [string]));
+			restTuple(...(["a", 1] as [string, number]), "EXTRA");
+
+			declare const varTup: [string, ...number[]];
+			triple(...varTup);
+
+			declare const optTup: [string, number?];
+			pair(...optTup);
+
 			const head: [string] = ["hi"];
 			const wrongPair: [number, string] = makePair(...head, 42);
 			void wrongPair;
 		`)
 		defer check_memory_result_destroy(&res)
 		testing.expect(t, !res.ok)
-		testing.expect(t, _count_code(&res, diag.DIAG_T_ARG_NOT_ASSIGNABLE) >= 1)
-		testing.expect(t, _count_code(&res, diag.DIAG_T_ARG_COUNT_MISMATCH) >= 2)
-		testing.expect(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE) >= 1)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_ARG_NOT_ASSIGNABLE), 2)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_ARG_COUNT_MISMATCH), 6)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
 	}
 }
 
@@ -1635,7 +1787,8 @@ test_relater_identity_arrays_and_index_signatures :: proc(t: ^testing.T) {
 
 @(test)
 test_tuple_destructure_rest_and_stale_pointer_safety :: proc(t: ^testing.T) {
-	// Positive: `[first, ...rest]` preserves tuple element types & readonly, and handles nested destructuring safely.
+	// Positive: `[first, ...rest]` preserves tuple element types, yields mutable rest tuple even from readonly source,
+	// handles trailing rest, and handles nested destructuring safely.
 	{
 		res := _check_single(`
 			declare const tup: [string, number, boolean];
@@ -1644,8 +1797,10 @@ test_tuple_destructure_rest_and_stale_pointer_safety :: proc(t: ^testing.T) {
 			const r0: number = rest[0];
 			const r1: boolean = rest[1];
 
+			// Destructured rest creates a fresh mutable tuple even from a readonly tuple!
 			declare const roTup: readonly [string, number, boolean];
 			const [, ...roRest] = roTup;
+			const okMut: [number, boolean] = roRest;
 			const rr0: number = roRest[0];
 
 			declare const variadicTup: [string, ...number[]];
@@ -1655,27 +1810,28 @@ test_tuple_destructure_rest_and_stale_pointer_safety :: proc(t: ^testing.T) {
 			// Nested tuples force tuple-store allocations mid-destructure loop (exercises stale-pointer fix under ASan).
 			declare const nested: [[number, string], [boolean, number], [string, boolean], [number, number]];
 			const [[a0, a1], [b0, b1], [c0, c1], ...lastRest] = nested;
-			void [f, r0, r1, rr0, head, tailNums, a0, a1, b0, b1, c0, c1, lastRest];
+			void [f, r0, r1, okMut, rr0, head, tailNums, a0, a1, b0, b1, c0, c1, lastRest];
 		`)
 		defer check_memory_result_destroy(&res)
 		_expect_no_errors(t, &res)
 	}
 
-	// Negative: wrong element type on sliced rest tuple & mutating readonly rest tuple MUST fail!
+	// Negative: wrong element type on sliced rest tuple & out-of-bounds destructure with `...rest` -> `[]`.
 	{
 		res := _check_single(`
 			declare const tup: [string, number, boolean];
 			const [, ...rest] = tup;
 			const wrong: string = rest[0];
 
-			declare const roTup: readonly [string, number, boolean];
-			const [, ...roRest] = roTup;
-			const badMut: [number, boolean] = roRest;
-			void [wrong, badMut];
+			declare const shortTup: [string, number];
+			const [x0, x1, x2, ...emptyRest] = shortTup;
+			const emptyCheck: [] = emptyRest;
+			void [wrong, x0, x1, x2, emptyCheck];
 		`)
 		defer check_memory_result_destroy(&res)
 		testing.expect(t, !res.ok)
-		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 2)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_INVALID_INDEX), 1)
 	}
 }
 
@@ -1795,19 +1951,38 @@ test_builtin_prelude_zero_node_modules_web_app_smoke :: proc(t: ^testing.T) {
 			const b64: string = btoa("hello");
 			const raw: string = atob(b64);
 
-			// Array.prototype.flat & reduceRight
+			// Array.prototype.flat (default, depth 0, depth 2, Infinity, recursive interface array) & reduceRight
+			const flat0: number[][] = [[1, 2], [3, 4]].flat(0);
 			const flat1: number[] = [[1, 2], [3, 4]].flat();
 			const flat2: number[] = [[[1]]].flat(2);
+			const flatInf = [[[1]]].flat(Infinity);
+			interface NestedArr extends Array<number | NestedArr> {}
+			declare const nestedArr: NestedArr;
+			const flatNested1 = nestedArr.flat();
+			const flatNestedInf = nestedArr.flat(Infinity);
 			const revSum: number = [1, 2, 3].reduceRight((acc, x) => acc + x, 0);
 			const revStr: string = ["a", "b"].reduceRight((acc, x) => acc + x);
 
 			// String.prototype.replaceAll with replacer callback
 			const replaced: string = "foo bar foo".replaceAll("foo", (m) => m.toUpperCase());
 
-			void [fragEl, fragList, got, reqPromise, count, tagged, dec1, dec2, raw, flat1, flat2, revSum, revStr, replaced];
+			void [fragEl, fragList, got, reqPromise, count, tagged, dec1, dec2, raw, flat0, flat1, flat2, flatInf, flatNested1, flatNestedInf, revSum, revStr, replaced];
 		`)
 		defer check_memory_result_destroy(&res)
 		_expect_no_errors(t, &res)
+	}
+
+	// Recursive type alias `type Nested = number | Nested[]` with `.flat()` / `.flat(Infinity)` must terminate cleanly.
+	{
+		res := _check_single(`
+			type Nested = number | Nested[];
+			declare const n: Nested[];
+			const f1 = n.flat();
+			const fInf = n.flat(Infinity);
+			void [f1, fInf];
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, res.checker != nil)
 	}
 
 	// Negative: strict typing catches mismatches on new prelude declarations (NOT `any`!).

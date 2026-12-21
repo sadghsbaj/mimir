@@ -1106,4 +1106,136 @@ test_config_dir_inherited_extends_matching_and_pkg_extends :: proc(t: ^testing.T
 		testing.expect(t, res.config.options.exact_optional_property_types)
 		testing.expect(t, res.config.options.allow_js)
 	}
+
+	// 4. Granular `tsconfig_is_dir_excluded` edge cases: `"dist/sub/**"`, `"**/gen/*.ts"`, `"**/gen/*"`.
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/edge/tsconfig.json",
+					body = `{
+						"exclude": ["dist/sub/**", "**/gen/*.ts", "**/gen/*"]
+					}`,
+				},
+			},
+		}
+		res := load_tsconfig(&a, "/edge/tsconfig.json", nil, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, !tsconfig_is_dir_excluded(&res.config, "dist"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "dist/sub"))
+		testing.expect(t, !tsconfig_is_dir_excluded(&res.config, "gen"))
+		testing.expect(t, !tsconfig_is_dir_excluded(&res.config, "src/gen"))
+	}
+
+	// 5. `"exports"` takes precedence over root `tsconfig.json`, and blocks `"main"` / root fallback when unmatched.
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/prec/node_modules/@acme/both/package.json",
+					body = `{
+						"name": "@acme/both",
+						"exports": { ".": "./configs/from-exports.json" }
+					}`,
+				},
+				{
+					path = "/prec/node_modules/@acme/both/tsconfig.json",
+					body = `{ "compilerOptions": { "allowJs": true } }`,
+				},
+				{
+					path = "/prec/node_modules/@acme/both/configs/from-exports.json",
+					body = `{ "compilerOptions": { "noImplicitOverride": true } }`,
+				},
+				{
+					path = "/prec/tsconfig.json",
+					body = `{ "extends": "@acme/both" }`,
+				},
+			},
+		}
+		res := load_tsconfig(&a, "/prec/tsconfig.json", nil, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, res.config.options.no_implicit_override)
+		testing.expect(t, !res.config.options.allow_js)
+	}
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/blocked/node_modules/strict-pkg/package.json",
+					body = `{
+						"name": "strict-pkg",
+						"exports": { "./only-sub": "./sub.json" },
+						"main": "./main.json"
+					}`,
+				},
+				{
+					path = "/blocked/node_modules/strict-pkg/main.json",
+					body = `{ "compilerOptions": { "allowJs": true } }`,
+				},
+				{
+					path = "/blocked/node_modules/strict-pkg/tsconfig.json",
+					body = `{ "compilerOptions": { "allowJs": true } }`,
+				},
+				{
+					path = "/blocked/tsconfig.json",
+					body = `{ "extends": "strict-pkg" }`,
+				},
+			},
+		}
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		res := load_tsconfig(&a, "/blocked/tsconfig.json", &bag, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, res.has_errors)
+		testing.expect(t, !res.config.options.allow_js)
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.extends_not_found"))
+	}
+
+	// 6. Cyclic `extends` through `package.json` `"exports"` terminates with `tsconfig.extends_cycle`.
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/cyc/node_modules/pkg-a/package.json",
+					body = `{ "name": "pkg-a", "exports": { ".": "./a.json" } }`,
+				},
+				{
+					path = "/cyc/node_modules/pkg-a/a.json",
+					body = `{ "extends": "pkg-b" }`,
+				},
+				{
+					path = "/cyc/node_modules/pkg-b/package.json",
+					body = `{ "name": "pkg-b", "exports": { ".": "./b.json" } }`,
+				},
+				{
+					path = "/cyc/node_modules/pkg-b/b.json",
+					body = `{ "extends": "pkg-a" }`,
+				},
+				{
+					path = "/cyc/tsconfig.json",
+					body = `{ "extends": "pkg-a" }`,
+				},
+			},
+		}
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		res := load_tsconfig(&a, "/cyc/tsconfig.json", &bag, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, res.has_errors)
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.extends_cycle"))
+	}
 }

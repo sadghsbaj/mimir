@@ -221,9 +221,9 @@ _check_signature_call :: proc(
 		}
 	}
 	arg_count := len(args)
-	max_args := len(sig.params)
+	eff_min, eff_max, eff_unbounded := _sig_effective_arity(c, &sig)
 	if !has_spread {
-		if arg_count < int(sig.min_arg_count) || (!sig.has_rest && arg_count > max_args) {
+		if arg_count < eff_min || (!eff_unbounded && arg_count > eff_max) {
 			if report {
 				for arg in args {
 					_check_argument_expr(c, file_id, arg, ct.TYPE_NONE)
@@ -312,6 +312,20 @@ _check_signature_call :: proc(
 		return sig.return_type, false
 	}
 
+	// Recompute effective arity after generic instantiation (e.g. `(...args: T)` -> `(...args: [string, number])`).
+	eff_min, eff_max, eff_unbounded = _sig_effective_arity(c, &sig)
+	if !has_spread {
+		if arg_count < eff_min || (!eff_unbounded && arg_count > eff_max) {
+			if report {
+				for arg in args {
+					_check_argument_expr(c, file_id, arg, ct.TYPE_NONE)
+				}
+				emit_diag(c, file_id, call_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
+			}
+			return sig.return_type, false
+		}
+	}
+
 	// 3. When probing overload candidates (`!report`), check non-context-sensitive arguments FIRST
 	// so literal mismatches (e.g. `"click"` vs `"keydown"`) fail fast without probing callbacks!
 	if !report {
@@ -322,7 +336,7 @@ _check_signature_call :: proc(
 				if a != nil {
 					st := check_expr(c, file_id, a.argument)
 					sp_ok, sp_unbounded := _check_spread_arg(
-						c, file_id, call_span, a.span, st, &sig, &param_idx, rel_kind, false, nil,
+						c, file_id, call_span, a.span, st, &sig, eff_min, eff_unbounded, &param_idx, rel_kind, false, nil,
 					)
 					if sp_unbounded {
 						has_unbounded_spread = true
@@ -334,7 +348,7 @@ _check_signature_call :: proc(
 			} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 				param_t, has_param := _sig_param_type_at(c, &sig, param_idx)
 				if !has_param {
-					if !has_unbounded_spread && !sig.has_rest {
+					if !eff_unbounded {
 						return sig.return_type, false
 					}
 					param_t = ct.TYPE_NONE
@@ -355,7 +369,7 @@ _check_signature_call :: proc(
 			}
 		}
 		if has_spread && !has_unbounded_spread {
-			if param_idx < int(sig.min_arg_count) || (!sig.has_rest && param_idx > len(sig.params)) {
+			if param_idx < eff_min || (!eff_unbounded && param_idx > eff_max) {
 				return sig.return_type, false
 			}
 		}
@@ -371,7 +385,7 @@ _check_signature_call :: proc(
 			if a != nil {
 				st := check_expr(c, file_id, a.argument)
 				sp_ok, sp_unbounded := _check_spread_arg(
-					c, file_id, call_span, a.span, st, &sig, &param_idx, rel_kind, report, &emitted_arity_err,
+					c, file_id, call_span, a.span, st, &sig, eff_min, eff_unbounded, &param_idx, rel_kind, report, &emitted_arity_err,
 				)
 				if sp_unbounded {
 					has_unbounded_spread = true
@@ -405,7 +419,7 @@ _check_signature_call :: proc(
 				} else if !_arg_matches_param(c, at, param_t, rel_kind) {
 					all_ok = false
 				}
-			} else if has_spread && !has_unbounded_spread && !sig.has_rest {
+			} else if !eff_unbounded {
 				all_ok = false
 				if report && !emitted_arity_err {
 					emit_diag(c, file_id, call_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
@@ -417,7 +431,7 @@ _check_signature_call :: proc(
 	}
 
 	if has_spread && !has_unbounded_spread {
-		if param_idx < int(sig.min_arg_count) || (!sig.has_rest && param_idx > len(sig.params)) {
+		if param_idx < eff_min || (!eff_unbounded && param_idx > eff_max) {
 			all_ok = false
 			if report && !emitted_arity_err {
 				emit_diag(c, file_id, call_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
@@ -455,6 +469,8 @@ _check_spread_arg :: proc(
 	spread_span: sp.Span,
 	spread_type: ct.Type_Id,
 	sig: ^ct.Signature,
+	eff_min: int,
+	eff_unbounded: bool,
 	param_idx: ^int,
 	rel_kind: Relation_Kind,
 	report: bool,
@@ -482,27 +498,35 @@ _check_spread_arg :: proc(
 		for te, ti in te_snap {
 			tf := tf_snap[ti] if ti < len(tf_snap) else ct.Tuple_Elem_Flags{.Required}
 			param_t, has_param := _sig_param_type_at(c, sig, param_idx^)
-			if .Rest in tf {
+			if (.Rest in tf) || (.Variadic in tf) {
 				is_unbounded = true
-				if has_param {
-					if report {
-						if !check_type_assignable_to(c, te, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
-							ok = false
-						}
-					} else if !_arg_matches_param(c, te, param_t, rel_kind) {
+				// TS2556: An unbounded spread segment (e.g. `...number[]`) is only sound if the
+				// callee accepts an unbounded rest parameter and all required fixed params are already satisfied.
+				if !eff_unbounded || param_idx^ < eff_min {
+					ok = false
+					if !report {
 						return false, true
 					}
+					if emitted_arity_err != nil && !emitted_arity_err^ {
+						emit_diag(c, file_id, spread_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "spread_not_tuple_or_rest")
+						emitted_arity_err^ = true
+					}
+					continue
 				}
-				continue
-			}
-			if .Variadic in tf {
-				is_unbounded = true
-				if arr_el, _, is_arr := get_array_element_type(c, te); is_arr && has_param {
+				elem_t := te
+				if .Variadic in tf {
+					if arr_el, _, is_arr := get_array_element_type(c, te); is_arr {
+						elem_t = arr_el
+					} else {
+						continue
+					}
+				}
+				if has_param {
 					if report {
-						if !check_type_assignable_to(c, arr_el, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
+						if !check_type_assignable_to(c, elem_t, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
 							ok = false
 						}
-					} else if !_arg_matches_param(c, arr_el, param_t, rel_kind) {
+					} else if !_arg_matches_param(c, elem_t, param_t, rel_kind) {
 						return false, true
 					}
 				}
@@ -538,8 +562,22 @@ _check_spread_arg :: proc(
 		return ok, is_unbounded
 	}
 
-	// Non-tuple spread (array or iterable): unbounded element stream against current/rest param.
+	// Non-tuple spread (array or iterable): unbounded element stream.
 	is_unbounded = true
+	if spread_type == ct.TYPE_ANY || spread_type == ct.TYPE_ERROR {
+		return true, true
+	}
+	if !eff_unbounded || param_idx^ < eff_min {
+		if !report {
+			return false, true
+		}
+		if emitted_arity_err != nil && !emitted_arity_err^ {
+			emit_diag(c, file_id, spread_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "spread_not_tuple_or_rest")
+			emitted_arity_err^ = true
+		}
+		return false, true
+	}
+
 	param_t, has_param := _sig_param_type_at(c, sig, param_idx^)
 	if !has_param {
 		return true, true
@@ -552,15 +590,13 @@ _check_spread_arg :: proc(
 		} else if !_arg_matches_param(c, arr_el, param_t, rel_kind) {
 			return false, true
 		}
-	} else if spread_type != ct.TYPE_ANY && spread_type != ct.TYPE_ERROR {
-		if iter_el, is_iter := get_iterable_element_type(c, spread_type); is_iter {
-			if report {
-				if !check_type_assignable_to(c, iter_el, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
-					ok = false
-				}
-			} else if !_arg_matches_param(c, iter_el, param_t, rel_kind) {
-				return false, true
+	} else if iter_el, is_iter := get_iterable_element_type(c, spread_type); is_iter {
+		if report {
+			if !check_type_assignable_to(c, iter_el, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
+				ok = false
 			}
+		} else if !_arg_matches_param(c, iter_el, param_t, rel_kind) {
+			return false, true
 		}
 	}
 	return ok, true

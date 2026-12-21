@@ -432,7 +432,7 @@ _build_tuple_or_array_rest_type :: proc(
 	if tup == nil {
 		return make_array_type(c, iter_elem, false)
 	}
-	is_ro := tup.is_readonly
+	// In JS/TS, destructuring rest (`const [a, ...rest] = roTup`) always allocates a fresh mutable tuple/array.
 	n := len(tup.elem_types)
 
 	// Check whether any `.Rest` or `.Variadic` element appears before `start_idx`.
@@ -440,17 +440,17 @@ _build_tuple_or_array_rest_type :: proc(
 		ef := tup.elem_flags[i] if i < len(tup.elem_flags) else ct.Tuple_Elem_Flags{.Required}
 		if .Rest in ef {
 			if i == n - 1 {
-				return make_array_type(c, tup.elem_types[i], is_ro)
+				return make_array_type(c, tup.elem_types[i], false)
 			}
-			return make_array_type(c, iter_elem, is_ro)
+			return make_array_type(c, iter_elem, false)
 		}
 		if .Variadic in ef {
-			return make_array_type(c, iter_elem, is_ro)
+			return make_array_type(c, iter_elem, false)
 		}
 	}
 
 	if start_idx >= n {
-		return eval_tuple_type(c, nil, nil, nil, is_ro)
+		return eval_tuple_type(c, nil, nil, nil, false)
 	}
 
 	// Copy tail elements/flags/names out of `c.store.tuples` before `eval_tuple_type` mutates store.
@@ -485,9 +485,9 @@ _build_tuple_or_array_rest_type :: proc(
 	}
 
 	if len(tail_elems) != tail_len {
-		return make_array_type(c, iter_elem, is_ro)
+		return make_array_type(c, iter_elem, false)
 	}
-	return eval_tuple_type(c, tail_elems, tail_flags, tail_names, is_ro)
+	return eval_tuple_type(c, tail_elems, tail_flags, tail_names, false)
 }
 
 @(private = "file", require_results)

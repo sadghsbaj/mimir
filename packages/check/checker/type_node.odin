@@ -1509,6 +1509,13 @@ _type_from_import_type :: proc(
 			}
 		}
 		if amb_mod != binder.SYMBOL_ID_NONE {
+			if eq_atom, eq_ok := lookup_pb_atom(c, "export="); eq_ok {
+				if mod := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, amb_mod)); mod != nil && mod.exports != binder.SYMBOL_TABLE_ID_NONE {
+					if eq_sym, found := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, eq_atom); found {
+						return get_type_of_symbol(c, eq_sym)
+					}
+				}
+			}
 			return get_type_of_symbol(c, amb_mod)
 		}
 		return ct.TYPE_ANY
@@ -1527,6 +1534,8 @@ _type_from_import_type :: proc(
 				return val_t
 			}
 		}
+		q_name := _import_type_qualifier_leaf_name(n.qualifier)
+		emit_diag(c, file_id, n.span, diag.DIAG_T_MODULE_NO_EXPORT, "module_no_export", spec, q_name)
 		return ct.TYPE_ERROR
 	}
 	if resolved, ok := _resolve_alias(c, q_sym); ok {
@@ -1662,6 +1671,17 @@ _resolve_import_type_qualifier :: proc(
 		}
 	}
 	return binder.SYMBOL_ID_NONE
+}
+
+@(private = "file", require_results)
+_import_type_qualifier_leaf_name :: proc "contextless" (q: ast.Ts_Import_Type_Qualifier) -> string {
+	switch v in q {
+	case ^ast.Ident_Name:
+		return v.name if v != nil else ""
+	case ^ast.Ts_Import_Type_Qualified_Name:
+		return v.right.name if (v != nil && v.right != nil) else ""
+	}
+	return ""
 }
 
 // Value-side property fallback for `typeof import("./mod").obj.prop` where `obj` is an exported
