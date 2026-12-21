@@ -108,4 +108,4 @@ Example:
 | `F6xxx` | `6000..6999` | Formatter (`F6001..F6006`) |
 | `M7xxx` | `7001..7999` | Markup/data formats — TOML (`M7001..M7299`), JSON/JSONC (`M7300..M7499`), Markdown (`M7500..M7649`), XML (`M7650..M7699`), HTML5 (`M7700..M7849`), YAML (`M7850..M7999`) |
 | `C8xxx` | `8001..8999` | Modern CSS |
-| `X9xxx` | `9000..65535` | Config (`X9101..X9113`), engine (`X9001`), custom/downstream rules (`X9000+`) |
+| `X9xxx` | `9000..65535` | Config (`X9101..X9114`), engine (`X9001`), lint (`X10001..X18999`), custom/downstream rules (`X9000+`) |

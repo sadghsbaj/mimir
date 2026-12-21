@@ -124,16 +124,33 @@ mimir_plugin_lint :: proc "c" (
 | `2` | `u32(1) << 1` (`0x0002`) | TS (`.ts`, `.mts`, `.cts`, `.d.ts`) |
 | `3` | `u32(1) << 2` (`0x0004`) | JSX (`.jsx`) |
 | `4` | `u32(1) << 3` (`0x0008`) | TSX (`.tsx`) |
-| `5` | `u32(1) << 4` (`0x0010`) | Svelte (`.svelte`) |
-| `6` | `u32(1) << 5` (`0x0020`) | Astro (`.astro`) |
-| `7` | `u32(1) << 6` (`0x0040`) | HTML (`.html`, `.htm`) |
-| `8` | `u32(1) << 7` (`0x0080`) | CSS (`.css`) |
+| `5` | `u32(1) << 4` (`0x0010`) | HTML (`.html`, `.htm`) |
+| `6` | `u32(1) << 5` (`0x0020`) | CSS (`.css`) |
+| `7` | `u32(1) << 6` (`0x0040`) | Svelte (`.svelte`) |
+| `8` | `u32(1) << 7` (`0x0080`) | Astro (`.astro`) |
 | `9` | `u32(1) << 8` (`0x0100`) | JSON / JSONC (`.json`, `.jsonc`) |
 | `10` | `u32(1) << 9` (`0x0200`) | TOML (`.toml`) |
 | `11` | `u32(1) << 10` (`0x0400`) | YAML (`.yaml`, `.yml`) |
-| `12` | `u32(1) << 11` (`0x0800`) | XML (`.xml`) |
+| `12` | `u32(1) << 11` (`0x0800`) | XML (`.xml`, `.svg`) |
 | `13` | `u32(1) << 12` (`0x1000`) | Markdown (`.md`, `.markdown`) |
 | — | `u32(0xFFFF_FFFF)` | All dialects |
+
+### `Mimir_Plugin_File_View.tokens` Availability & `Token_Kind` Ranges
+
+- **Populated dialects:** `tokens` is populated for **JS, TS, JSX, and TSX** (`dialect` `1..=4`, lazily retained only when a matching plugin is loaded). For all other dialects (`HTML`, `CSS`, `Svelte`, `Astro`, `JSON`, `TOML`, `YAML`, `XML`, `Markdown`), `tokens == nil` and `token_count == 0` — scan `file.src` directly.
+- **`Mimir_Plugin_Token.kind` values (JS/TS/JSX/TSX `mimir:lexer.Token_Kind`):**
+  - `0` = `Eof`, `3` = `Hashbang`, `4` = `Private_Ident`, `5` = `Ident`
+  - `6..=43` = JS reserved keywords (`Await`..`Null`), `44..=51` = strict keywords (`Let`..`Static`), `52..=61` = JS contextual keywords (`Accessor`..`Target`), `62..=92` = TS contextual keywords (`Abstract`..`Using`)
+  - `93..=150` = punctuators (`L_Paren`..`Question2_Eq`)
+  - `151..=161` = numeric literals (`Decimal`..`Hex_BigInt`)
+  - `162` = `Str`, `163` = `RegExp`, `164` = `No_Sub_Template`, `165` = `Template_Head`, `166` = `Template_Middle`, `167` = `Template_Tail`, `168` = `JSX_Text`
+  - Comments are skipped by the JS/TS lexer; scan `file.src` bytes directly for comment-based rules.
+
+### Rule Naming, Multi-Rule Plugins & `[lint.rules]` Overrides
+
+- **Canonical tag normalization:** The host normalizes `diag.rule_name` to `plugin/<name>` (accepting either `"my-rule"` or `"plugin/my-rule"`). If `diag.rule_name` is empty, the host falls back to `plugin/<info.name>` (or `plugin/custom`).
+- **Multi-rule plugins & shared codes:** A single plugin may emit multiple distinct `rule_name`s. Multiple plugins or rules may share code `18001` (or pick distinct codes in `18001..=18999`); inline suppressions and `[lint.rules]` match by canonical `plugin/<name>` tag, not by numeric code alone.
+- **Config overrides:** `[lint.rules]` and `[overrides.lint.rules]` support `"plugin/<name>"`, `"plugin/*"`, and `"*"` with `"off" | "warn" | "error"` (last matching entry wins, so per-glob `[overrides.lint.rules]` cleanly overrides `[lint.rules]`).
 
 ## 3. ABI Safety & Concurrency Rules
 
