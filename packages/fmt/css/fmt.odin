@@ -10,6 +10,7 @@ import css_ast "mimir_css:ast"
 import css_parser "mimir_css:parser"
 import css_syntax "mimir_css:syntax"
 import ir "mimir_fmt:ir"
+import fmt_order "mimir_fmt:order"
 
 // Default CSS dialects enabled by `format_css` so modern CSS, CSS Modules, Tailwind v4,
 // and embedded `<style>` blocks (Svelte/Vue/Astro) format cleanly without false errors.
@@ -19,6 +20,20 @@ DEFAULT_CSS_DIALECTS :: css_syntax.Css_Dialect_Flags{
 	.Svelte_Compat,
 	.Tailwind_V4,
 	.Custom_Media,
+}
+
+// Extended CSS formatter configuration bundling shared Doc-IR options, CSS dialects,
+// and optional cascade-safe property ordering (`css_order == nil` disables sorting with zero overhead).
+Css_Format_Options :: struct {
+	base:      ir.Format_Options,
+	dialects:  css_syntax.Css_Dialect_Flags,
+	css_order: ^fmt_order.Css_Order_Config,
+}
+
+DEFAULT_CSS_FORMAT_OPTIONS :: Css_Format_Options{
+	base      = ir.DEFAULT_FORMAT_OPTIONS,
+	dialects  = DEFAULT_CSS_DIALECTS,
+	css_order = nil,
 }
 
 // Formats CSS source using `mimir_css:parser` and the shared Wadler-Lindig Doc-IR (`mimir_fmt:ir`).
@@ -37,8 +52,24 @@ format_css :: proc(
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
 	scratch_arena: ^arena.Arena = nil,
+	css_order: ^fmt_order.Css_Order_Config = nil,
 ) -> ir.Format_Result {
-	return format_css_with_dialects(src, opts, DEFAULT_CSS_DIALECTS, out_arena, diags, source_id, alloc, scratch_arena)
+	return format_css_with_dialects(src, opts, DEFAULT_CSS_DIALECTS, out_arena, diags, source_id, alloc, scratch_arena, css_order)
+}
+
+// Formats CSS source using a `Css_Format_Options` struct (zero `dialects` defaults to `DEFAULT_CSS_DIALECTS`).
+@(require_results)
+format_css_with_options :: proc(
+	src: string,
+	opts: Css_Format_Options = DEFAULT_CSS_FORMAT_OPTIONS,
+	out_arena: ^arena.Arena = nil,
+	diags: ^diag.Diag_Bag = nil,
+	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
+	alloc: mem.Allocator = context.allocator,
+	scratch_arena: ^arena.Arena = nil,
+) -> ir.Format_Result {
+	dialects := opts.dialects if opts.dialects != {} else DEFAULT_CSS_DIALECTS
+	return format_css_with_dialects(src, opts.base, dialects, out_arena, diags, source_id, alloc, scratch_arena, opts.css_order)
 }
 
 // Formats CSS source with explicit `dialects` (e.g., adding `.Allow_Line_Comments` for `.pcss`).
@@ -52,6 +83,7 @@ format_css_with_dialects :: proc(
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
 	scratch_arena: ^arena.Arena = nil,
+	css_order: ^fmt_order.Css_Order_Config = nil,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		_emit_fmt_error(
@@ -172,10 +204,11 @@ format_css_with_dialects :: proc(
 	comments_in := u32(len(sheet.comments))
 
 	f := Formatter{
-		src      = src,
-		opts     = norm_opts,
-		comments = sheet.comments,
-		a        = active_scratch,
+		src       = src,
+		opts      = norm_opts,
+		comments  = sheet.comments,
+		css_order = css_order,
+		a         = active_scratch,
 	}
 
 	est_cap := max(ir.DOC_DEFAULT_CAP, u32(min(len(src) / 2 + 64, 65536)))
@@ -265,6 +298,7 @@ Formatter :: struct {
 	opts:        ir.Format_Options,
 	comments:    []css_ast.Comment,
 	comment_idx: int,
+	css_order:   ^fmt_order.Css_Order_Config,
 	a:           ^arena.Arena,
 	b:           ir.Doc_Builder,
 }
@@ -355,7 +389,12 @@ _is_compact_statement_item :: proc "contextless" (item: css_ast.Block_Item) -> b
 
 // Emits a block `{ ... }` containing `Block_Item`s (flattening `Nested_Declarations`).
 @(private = "package")
-emit_item_block :: proc(f: ^Formatter, block_span: sp.Span, items: []css_ast.Block_Item) {
+emit_item_block :: proc(
+	f: ^Formatter,
+	block_span: sp.Span,
+	items: []css_ast.Block_Item,
+	sort_decls: bool = false,
+) {
 	if !sp.is_valid(block_span) {
 		ir.doc_text(&f.b, " {}")
 		return
@@ -443,28 +482,32 @@ emit_item_block :: proc(f: ^Formatter, block_span: sp.Span, items: []css_ast.Blo
 	has_emitted := false
 	prev_end := block_span.start + 1
 
-	for item in items {
-		if f.b.oom_hit {
-			break
-		}
-		if nd, is_nd := item.(^css_ast.Nested_Declarations); is_nd {
-			if nd == nil {
-				continue
+	if f.css_order == nil || !sort_decls {
+		for item in items {
+			if f.b.oom_hit {
+				break
 			}
-			for decl in nd.declarations {
-				if decl == nil {
+			if nd, is_nd := item.(^css_ast.Nested_Declarations); is_nd {
+				if nd == nil {
 					continue
 				}
-				_emit_block_entry(f, decl, decl.span, close_pos, &has_emitted, &prev_end)
-			}
-			continue
-		}
-		if es, is_empty := item.(^css_ast.Empty_Stmt); is_empty {
-			if es == nil || !_has_pending_ignore_before(f, es.span.start) {
+				for decl in nd.declarations {
+					if decl == nil {
+						continue
+					}
+					_emit_block_entry(f, decl, decl.span, close_pos, &has_emitted, &prev_end)
+				}
 				continue
 			}
+			if es, is_empty := item.(^css_ast.Empty_Stmt); is_empty {
+				if es == nil || !_has_pending_ignore_before(f, es.span.start) {
+					continue
+				}
+			}
+			_emit_block_entry(f, item, css_ast.block_item_span(item), close_pos, &has_emitted, &prev_end)
 		}
-		_emit_block_entry(f, item, css_ast.block_item_span(item), close_pos, &has_emitted, &prev_end)
+	} else {
+		_emit_sorted_block_items(f, items, close_pos, &has_emitted, &prev_end)
 	}
 
 	_emit_block_trailing_comments(f, prev_end, close_pos)
@@ -475,7 +518,12 @@ emit_item_block :: proc(f: ^Formatter, block_span: sp.Span, items: []css_ast.Blo
 
 // Emits a declaration-only block `{ decl; ... }` (used by `@property`, `@font-face`, `@keyframes` stops, etc.).
 @(private = "package")
-emit_decl_block :: proc(f: ^Formatter, block_span: sp.Span, decls: []^css_ast.Declaration) {
+emit_decl_block :: proc(
+	f: ^Formatter,
+	block_span: sp.Span,
+	decls: []^css_ast.Declaration,
+	sort_decls: bool = false,
+) {
 	if !sp.is_valid(block_span) {
 		ir.doc_text(&f.b, " {}")
 		return
@@ -509,20 +557,149 @@ emit_decl_block :: proc(f: ^Formatter, block_span: sp.Span, decls: []^css_ast.De
 	has_emitted := false
 	prev_end := block_span.start + 1
 
-	for decl in decls {
-		if f.b.oom_hit {
-			break
+	if f.css_order == nil || !sort_decls {
+		for decl in decls {
+			if f.b.oom_hit {
+				break
+			}
+			if decl == nil {
+				continue
+			}
+			_emit_block_entry(f, decl, decl.span, close_pos, &has_emitted, &prev_end)
 		}
-		if decl == nil {
-			continue
+	} else {
+		// Filter out nil pointers (fast zero-alloc path when all declarations are non-nil).
+		has_nil := false
+		for d in decls {
+			if d == nil {
+				has_nil = true
+				break
+			}
 		}
-		_emit_block_entry(f, decl, decl.span, close_pos, &has_emitted, &prev_end)
+		if !has_nil {
+			emit_sorted_decl_run(f, decls, close_pos, close_pos, &has_emitted, &prev_end)
+		} else {
+			compact, err := arena.alloc_slice(f.a, ^css_ast.Declaration, len(decls))
+			if err != nil {
+				f.b.oom_hit = true
+			} else {
+				w := 0
+				for d in decls {
+					if d != nil {
+						compact[w] = d
+						w += 1
+					}
+				}
+				emit_sorted_decl_run(f, compact[:w], close_pos, close_pos, &has_emitted, &prev_end)
+			}
+		}
 	}
 
 	_emit_block_trailing_comments(f, prev_end, close_pos)
 	ir.doc_indent_end(&f.b, ind)
 	ir.doc_hardline(&f.b)
 	ir.doc_text(&f.b, "}")
+}
+
+@(private = "file")
+_emit_sorted_block_items :: proc(
+	f: ^Formatter,
+	items: []css_ast.Block_Item,
+	close_pos: u32,
+	has_emitted: ^bool,
+	prev_end: ^u32,
+) {
+	run_stack: [64]^css_ast.Declaration = ---
+	run_data: [^]^css_ast.Declaration = &run_stack[0]
+	run_len := 0
+	run_cap := len(run_stack)
+
+	push_decl :: proc(
+		f: ^Formatter,
+		run_data: ^[^]^css_ast.Declaration,
+		run_len: ^int,
+		run_cap: ^int,
+		d: ^css_ast.Declaration,
+	) -> bool {
+		if run_len^ >= run_cap^ {
+			new_cap := max(run_cap^ * 2, 128)
+			grown, err := arena.alloc_slice(f.a, ^css_ast.Declaration, new_cap)
+			if err != nil {
+				f.b.oom_hit = true
+				return false
+			}
+			copy(grown[:run_len^], run_data^[:run_len^])
+			run_data^ = raw_data(grown)
+			run_cap^ = new_cap
+		}
+		run_data^[run_len^] = d
+		run_len^ += 1
+		return true
+	}
+
+	for item in items {
+		if f.b.oom_hit {
+			break
+		}
+		if d, is_decl := item.(^css_ast.Declaration); is_decl {
+			if d != nil {
+				if !push_decl(f, &run_data, &run_len, &run_cap, d) {
+					return
+				}
+			}
+			continue
+		}
+		if nd, is_nd := item.(^css_ast.Nested_Declarations); is_nd {
+			if nd != nil {
+				for d in nd.declarations {
+					if d != nil {
+						if !push_decl(f, &run_data, &run_len, &run_cap, d) {
+							return
+						}
+					}
+				}
+			}
+			continue
+		}
+		if es, is_empty := item.(^css_ast.Empty_Stmt); is_empty {
+			if es == nil {
+				continue
+			}
+			after_pos := run_data[run_len - 1].span.end if run_len > 0 else prev_end^
+			if !_has_ignore_in_range(f, after_pos, es.span.start) {
+				continue
+			}
+		}
+
+		// Non-declaration barrier (nested rule, @media, @apply, ignored `;`, etc.): flush pending run.
+		item_span := css_ast.block_item_span(item)
+		if run_len > 0 {
+			emit_sorted_decl_run(f, run_data[:run_len], close_pos, item_span.start, has_emitted, prev_end)
+			run_len = 0
+		}
+		_emit_block_entry(f, item, item_span, close_pos, has_emitted, prev_end)
+	}
+
+	if run_len > 0 && !f.b.oom_hit {
+		emit_sorted_decl_run(f, run_data[:run_len], close_pos, close_pos, has_emitted, prev_end)
+	}
+}
+
+@(private = "file", require_results)
+_has_ignore_in_range :: proc "contextless" (f: ^Formatter, after_pos: u32, limit: u32) -> bool {
+	for i := f.comment_idx; i < len(f.comments); i += 1 {
+		c := f.comments[i]
+		if c.span.end > limit {
+			break
+		}
+		if c.span.start < after_pos {
+			continue
+		}
+		if ir.has_ignore_directive(slice_span(f.src, c.span)) {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file")
@@ -662,7 +839,7 @@ _emit_block_item :: proc(f: ^Formatter, item: css_ast.Block_Item) {
 	case ^css_ast.Starting_Style_Rule:
 		if n != nil {
 			ir.doc_text(&f.b, "@starting-style")
-			emit_item_block(f, n.block_span, n.items)
+			emit_item_block(f, n.block_span, n.items, sort_decls = true)
 		}
 
 	case ^css_ast.Layer_Block_Rule:
@@ -720,7 +897,7 @@ _emit_block_item :: proc(f: ^Formatter, item: css_ast.Block_Item) {
 			_, _ = emit_inline_comments_before(f, n.name_span.start, space_before = true, space_after = false)
 			ir.doc_space(&f.b)
 			ir.doc_text(&f.b, slice_span(f.src, n.name_span))
-			emit_decl_block(f, n.block_span, n.declarations)
+			emit_decl_block(f, n.block_span, n.declarations, sort_decls = true)
 		}
 
 	case ^css_ast.View_Transition_Rule:
@@ -858,7 +1035,7 @@ _emit_style_rule :: proc(f: ^Formatter, r: ^css_ast.Style_Rule) {
 	} else if sp.is_valid(r.prelude_span) {
 		ir.doc_text(&f.b, trim_ascii_ws(slice_span(f.src, r.prelude_span)))
 	}
-	emit_item_block(f, r.block_span, r.items)
+	emit_item_block(f, r.block_span, r.items, sort_decls = true)
 }
 
 @(private = "file")
@@ -872,7 +1049,7 @@ _emit_media_rule :: proc(f: ^Formatter, r: ^css_ast.Media_Rule) {
 		ir.doc_indent_end(&f.b, ind)
 	}
 	ir.doc_group_end(&f.b, g)
-	emit_item_block(f, r.block_span, r.items)
+	emit_item_block(f, r.block_span, r.items, sort_decls = true)
 }
 
 @(private = "file")
@@ -891,7 +1068,7 @@ _emit_supports_rule :: proc(f: ^Formatter, r: ^css_ast.Supports_Rule) {
 		ir.doc_indent_end(&f.b, ind)
 	}
 	ir.doc_group_end(&f.b, g)
-	emit_item_block(f, r.block_span, r.items)
+	emit_item_block(f, r.block_span, r.items, sort_decls = true)
 }
 
 @(private = "file")
@@ -917,7 +1094,7 @@ _emit_container_rule :: proc(f: ^Formatter, r: ^css_ast.Container_Rule) {
 		ir.doc_indent_end(&f.b, ind)
 	}
 	ir.doc_group_end(&f.b, g)
-	emit_item_block(f, r.block_span, r.items)
+	emit_item_block(f, r.block_span, r.items, sort_decls = true)
 }
 
 @(private = "file")
@@ -968,7 +1145,7 @@ _emit_scope_rule :: proc(f: ^Formatter, r: ^css_ast.Scope_Rule) {
 			ir.doc_text(&f.b, ")")
 		}
 	}
-	emit_item_block(f, r.block_span, r.items)
+	emit_item_block(f, r.block_span, r.items, sort_decls = true)
 }
 
 @(private = "file")
@@ -981,7 +1158,7 @@ _emit_layer_block_rule :: proc(f: ^Formatter, r: ^css_ast.Layer_Block_Rule) {
 		}
 		ir.doc_text(&f.b, slice_span(f.src, r.name.span))
 	}
-	emit_item_block(f, r.block_span, r.items)
+	emit_item_block(f, r.block_span, r.items, sort_decls = true)
 }
 
 @(private = "file")
@@ -1028,7 +1205,7 @@ _emit_document_rule :: proc(f: ^Formatter, r: ^css_ast.Document_Rule) {
 		ir.doc_indent_end(&f.b, ind)
 	}
 	ir.doc_group_end(&f.b, g)
-	emit_item_block(f, r.block_span, r.items)
+	emit_item_block(f, r.block_span, r.items, sort_decls = true)
 }
 
 @(private = "file")
@@ -1226,7 +1403,7 @@ _emit_keyframes_rule :: proc(f: ^Formatter, r: ^css_ast.Keyframes_Rule) {
 			_emit_ignored_span(f, kb.span)
 		} else {
 			emit_keyframe_selector_list(f, kb.selectors, kb.block_span.start)
-			emit_decl_block(f, kb.block_span, kb.declarations)
+			emit_decl_block(f, kb.block_span, kb.declarations, sort_decls = true)
 		}
 		prev_end = _emit_same_line_trailing_comments(f, kb.span.end, close_pos)
 	}
@@ -1310,7 +1487,7 @@ _emit_tailwind_at_rule :: proc(f: ^Formatter, r: ^css_ast.Tailwind_At_Rule) {
 	}
 
 	if r.has_block {
-		emit_item_block(f, r.block_span, r.items)
+		emit_item_block(f, r.block_span, r.items, sort_decls = true)
 	} else {
 		_, _ = emit_inline_comments_before(f, r.span.end, space_before = true, space_after = false)
 		ir.doc_text(&f.b, ";")
@@ -1463,7 +1640,7 @@ _has_pending_ignore_before :: proc "contextless" (f: ^Formatter, limit: u32) -> 
 	return false
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _emit_leading_comments :: proc(f: ^Formatter, item_start: u32, is_first: bool) -> (ignore_item: bool) {
 	first := true
 	prev_end: u32 = 0
@@ -1544,7 +1721,7 @@ _emit_open_brace_trailing_comments :: proc(
 	return had_comment, prev_end
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _emit_same_line_trailing_comments :: proc(
 	f: ^Formatter,
 	item_end: u32,
@@ -1685,7 +1862,7 @@ emit_inline_comments_before :: proc(
 	return emitted, ended_with_hardline
 }
 
-@(private = "file")
+@(private = "package")
 _emit_ignored_span :: proc(f: ^Formatter, span: sp.Span) {
 	emit_verbatim_normalized(f, slice_span(f.src, span))
 	for f.comment_idx < len(f.comments) && f.comments[f.comment_idx].span.end <= span.end {
@@ -1942,7 +2119,7 @@ _only_horiz_ws_until_eol_or_limit :: proc "contextless" (src: string, start_off,
 	return true
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _next_target_start :: #force_inline proc "contextless" (f: ^Formatter, fallback_start: u32) -> u32 {
 	if f.comment_idx < len(f.comments) && f.comments[f.comment_idx].span.end <= fallback_start {
 		return f.comments[f.comment_idx].span.start
