@@ -56,6 +56,21 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 # TOML
 toml = "1.2"
 
+# Linters (JS / TS / JSX / TSX / CSS / Typos)
+biome_analyze = "0.7.3"
+biome_css_analyze = "0.7.3"
+biome_css_syntax = "0.7.3"
+biome_analyze_05 = { package = "biome_analyze", version = "0.5.7" }
+biome_js_analyze = "0.5.7"
+biome_js_parser_05 = { package = "biome_js_parser", version = "0.5.7" }
+biome_js_syntax_05 = { package = "biome_js_syntax", version = "0.5.7" }
+oxc_linter = { git = "https://github.com/oxc-project/oxc.git", rev = "7ec9766be44880e1ba2eb15ea70d03e15d98479e" }
+oxlint_semantic = { package = "oxc_semantic", git = "https://github.com/oxc-project/oxc.git", rev = "7ec9766be44880e1ba2eb15ea70d03e15d98479e", features = ["cfg", "linter"] }
+rustc-hash = "2"
+typos = "0.10.45"
+typos-dict = "0.14.6"
+unicase = "2"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

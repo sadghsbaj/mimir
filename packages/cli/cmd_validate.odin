@@ -3,7 +3,9 @@ package mimir_cli
 
 import "core:mem"
 import "mimir:diag"
+import lint_plugin "mimir_lint:plugin"
 import config "../config"
+import mimir_lint "../lint"
 
 // Handle `mimir validate [--config <path>] [--json]`.
 // Never walks the workspace or loads TypeScript libs.
@@ -75,6 +77,40 @@ _cmd_validate :: proc(
 		return .Diag_Error
 
 	case .Ok:
+		// Validate [lint.rules] & [overrides.lint.rules] names against the built-in rule registry.
+		if cfg.has_lint || len(cfg.overrides) > 0 {
+			rule_bag: diag.Diag_Bag
+			if diag.bag_init(&rule_bag, diag.Bag_Options{unlimited = true}, allocator) != .None {
+				_write_err_line(io_ctx.stderr, "error: out of memory")
+				return .IO_Error
+			}
+			defer diag.bag_destroy(&rule_bag)
+
+			if !mimir_lint.validate_config_rules(&cfg, &rule_bag) {
+				fmt_err := diag.format_bag_jsonl(io_ctx.stdout, &rule_bag, &cfg.sf) if json_mode else diag.format_bag_compact(io_ctx.stdout, &rule_bag, &cfg.sf)
+				if fmt_err != .None {
+					return .IO_Error
+				}
+				return .Usage_Or_Config
+			}
+		}
+
+		// Fail-fast if any unregistered `.mimir/plugins/*.odin` file exists in the project.
+		plug_errs, pe_err := make([dynamic]lint_plugin.Plugin_Load_Error, 0, 4, allocator)
+		if pe_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		defer lint_plugin.plugin_load_errors_destroy(&plug_errs, allocator)
+
+		registered := cfg.lint.plugins if cfg.has_lint else nil
+		if !lint_plugin.check_unregistered_plugins(cfg.project_root, registered, &plug_errs, allocator) {
+			if _render_plugin_load_errors(plug_errs[:], io_ctx, json_mode) != .None {
+				return .IO_Error
+			}
+			return .Usage_Or_Config
+		}
+
 		if json_mode {
 			if _write_str(io_ctx.stdout, `{"ok":true,"config":`) != .None ||
 				_write_json_string(io_ctx.stdout, cfg.config_path) != .None ||

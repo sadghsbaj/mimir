@@ -6,6 +6,10 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
+import "mimir:arena"
+import "mimir:source"
+import sp "mimir:span"
+import json "../json"
 
 @(private = "file")
 _Run_Capture :: struct {
@@ -126,6 +130,7 @@ test_version_help_and_unknown_args :: proc(t: ^testing.T) {
 		testing.expect_value(t, c.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c.stdout, "check"))
 		testing.expect(t, strings.contains(c.stdout, "fmt"))
+		testing.expect(t, strings.contains(c.stdout, "lint"))
 		testing.expect(t, strings.contains(c.stdout, "validate"))
 		testing.expect(t, strings.contains(c.stdout, "init"))
 		testing.expect(t, strings.contains(c.stdout, "schema"))
@@ -135,7 +140,7 @@ test_version_help_and_unknown_args :: proc(t: ^testing.T) {
 	}
 
 	// Per-command help
-	for cmd in ([?]string{"check", "fmt", "validate", "init", "schema", "skill", "version"}) {
+	for cmd in ([?]string{"check", "fmt", "lint", "validate", "init", "schema", "skill", "version"}) {
 		c1 := _run_capture({"help", cmd}, ".", alloc)
 		defer _capture_destroy(&c1)
 		testing.expect_value(t, c1.code, Exit_Code.Ok)
@@ -897,7 +902,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (4 files: 4 written, 0 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n",
 		)
 
 		skill_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
@@ -908,6 +913,10 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(chk_md_path, alloc)
 		fmt_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "fmt.md"}, alloc)
 		defer delete(fmt_md_path, alloc)
+		lint_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "lint.md"}, alloc)
+		defer delete(lint_md_path, alloc)
+		plug_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "plugins.md"}, alloc)
+		defer delete(plug_md_path, alloc)
 		manifest_path, _ := os.join_path({proj, ".agents", "skills", "mimir", ".mimir-skill-manifest"}, alloc)
 		defer delete(manifest_path, alloc)
 
@@ -931,13 +940,27 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(fmt_bytes, alloc)
 		testing.expect_value(t, string(fmt_bytes), EMBEDDED_SKILL_FILES[3].content)
 
+		lint_bytes, r4b := os.read_entire_file(lint_md_path, alloc)
+		testing.expect_value(t, r4b, nil)
+		defer delete(lint_bytes, alloc)
+		testing.expect_value(t, string(lint_bytes), EMBEDDED_SKILL_FILES[4].content)
+
+		plug_bytes, r4c := os.read_entire_file(plug_md_path, alloc)
+		testing.expect_value(t, r4c, nil)
+		defer delete(plug_bytes, alloc)
+		testing.expect_value(t, string(plug_bytes), EMBEDDED_SKILL_FILES[5].content)
+
 		mf_bytes, r5 := os.read_entire_file(manifest_path, alloc)
 		testing.expect_value(t, r5, nil)
 		defer delete(mf_bytes, alloc)
-		testing.expect_value(t, string(mf_bytes), "SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\n")
+		testing.expect_value(
+			t,
+			string(mf_bytes),
+			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\n",
+		)
 	}
 
-	// 2. Second run (`mimir skill sync`) is idempotent: 0 written, 4 unchanged, 0 removed.
+	// 2. Second run (`mimir skill sync`) is idempotent: 0 written, 6 unchanged, 0 removed.
 	{
 		c := _run_capture({"skill", "sync"}, proj, alloc)
 		defer _capture_destroy(&c)
@@ -946,7 +969,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (4 files: 0 written, 4 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 0 written, 6 unchanged, 0 removed)\n",
 		)
 	}
 
@@ -962,7 +985,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		t,
 		proj,
 		{".agents", "skills", "mimir", ".mimir-skill-manifest"},
-		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
+		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
 		alloc,
 	)
 
@@ -974,7 +997,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (4 files: 0 written, 4 unchanged, 1 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 0 written, 6 unchanged, 1 removed)\n",
 		)
 
 		// Stale managed file MUST be removed.
@@ -1004,10 +1027,14 @@ test_skill_command :: proc(t: ^testing.T) {
 		mf_bytes, mf_err := os.read_entire_file(mf_path, alloc)
 		testing.expect_value(t, mf_err, nil)
 		defer delete(mf_bytes, alloc)
-		testing.expect_value(t, string(mf_bytes), "SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\n")
+		testing.expect_value(
+			t,
+			string(mf_bytes),
+			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\n",
+		)
 	}
 
-	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 3 unchanged, 0 removed).
+	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 5 unchanged, 0 removed).
 	_write_file(t, proj, {".agents", "skills", "mimir", "SKILL.md"}, "# outdated old skill\n", alloc)
 	{
 		c := _run_capture({"skill", "sync"}, proj, alloc)
@@ -1016,7 +1043,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (4 files: 1 written, 3 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 1 written, 5 unchanged, 0 removed)\n",
 		)
 
 		skill_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
@@ -1036,7 +1063,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (4 files: 4 written, 0 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .claude/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n",
 		)
 
 		claude_skill, _ := os.join_path({proj, ".claude", "skills", "mimir", "SKILL.md"}, alloc)
@@ -1050,6 +1077,14 @@ test_skill_command :: proc(t: ^testing.T) {
 		claude_fmt, _ := os.join_path({proj, ".claude", "skills", "mimir", "references", "fmt.md"}, alloc)
 		defer delete(claude_fmt, alloc)
 		testing.expect(t, os.is_file(claude_fmt))
+
+		claude_lint, _ := os.join_path({proj, ".claude", "skills", "mimir", "references", "lint.md"}, alloc)
+		defer delete(claude_lint, alloc)
+		testing.expect(t, os.is_file(claude_lint))
+
+		claude_plug, _ := os.join_path({proj, ".claude", "skills", "mimir", "references", "plugins.md"}, alloc)
+		defer delete(claude_plug, alloc)
+		testing.expect(t, os.is_file(claude_plug))
 	}
 	{
 		c := _run_capture({"skill", "sync", "--dir=.claude/skills/"}, proj, alloc)
@@ -1058,7 +1093,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (4 files: 0 written, 4 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .claude/skills/mimir (6 files: 0 written, 6 unchanged, 0 removed)\n",
 		)
 	}
 
@@ -1776,5 +1811,550 @@ semicolons = "as_needed"
 				delete(r_test, alloc)
 			}
 		}
+	}
+}
+
+// =============================================================================
+// `mimir lint` & `mimir validate` (Lint Rules + Native Plugins) E2E Tests
+// =============================================================================
+
+@(private = "file")
+_TEST_LINT_CONFIG :: `[workspace]
+include = ["**/*"]
+ignore = ["node_modules/**", "dist/**", ".mimir/**"]
+respect_gitignore = false
+threads = 0
+
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = ["mimir"]
+plugins = []
+warnings_as_errors = false
+`
+
+@(private = "file")
+_TEST_CUSTOM_PLUGIN_SRC :: `package mimir_custom_plugin
+
+MIMIR_PLUGIN_ABI_VERSION :: u32(1)
+MIMIR_DIALECT_MASK_ALL   :: u32(0xFFFF_FFFF)
+MIMIR_SEV_ERROR          :: u8(2)
+MIMIR_FIX_NONE           :: u8(0)
+
+Mimir_Str :: struct {
+	ptr:  [^]u8,
+	len:  u32,
+	_pad: u32,
+}
+
+Mimir_Span :: struct {
+	start: u32,
+	end:   u32,
+}
+
+Mimir_Plugin_Token :: struct {
+	kind:  u16,
+	_pad:  u16,
+	start: u32,
+	end:   u32,
+}
+
+Mimir_Plugin_Fix_Edit :: struct {
+	start:       u32,
+	end:         u32,
+	replacement: Mimir_Str,
+}
+
+Mimir_Plugin_Diag :: struct {
+	code:       u16,
+	severity:   u8,
+	fix_kind:   u8,
+	_pad0:      u32,
+	span:       Mimir_Span,
+	rule_name:  Mimir_Str,
+	message:    Mimir_Str,
+	fix_desc:   Mimir_Str,
+	edits:      [^]Mimir_Plugin_Fix_Edit,
+	edit_count: u32,
+	_pad1:      u32,
+}
+
+Mimir_Plugin_File_View :: struct {
+	path:        Mimir_Str,
+	src:         Mimir_Str,
+	dialect:     u8,
+	_pad0:       [3]u8,
+	line_count:  u32,
+	tokens:      [^]Mimir_Plugin_Token,
+	token_count: u32,
+	_pad1:       u32,
+}
+
+Mimir_Plugin_Info :: struct {
+	abi_version:  u32,
+	dialect_mask: u32,
+	name:         Mimir_Str,
+	version:      Mimir_Str,
+}
+
+Mimir_Plugin_Emit_Fn :: #type proc "c" (ctx: rawptr, d: ^Mimir_Plugin_Diag)
+
+@(private = "file")
+_mstr :: #force_inline proc "c" (s: string) -> Mimir_Str {
+	return Mimir_Str{ptr = raw_data(s), len = u32(len(s))}
+}
+
+@(export)
+mimir_plugin_info :: proc "c" () -> Mimir_Plugin_Info {
+	return Mimir_Plugin_Info{
+		abi_version  = MIMIR_PLUGIN_ABI_VERSION,
+		dialect_mask = MIMIR_DIALECT_MASK_ALL,
+		name         = _mstr("no-forbidden-marker"),
+		version      = _mstr("1.0.0"),
+	}
+}
+
+@(export)
+mimir_plugin_lint :: proc "c" (
+	file: ^Mimir_Plugin_File_View,
+	emit: Mimir_Plugin_Emit_Fn,
+	ctx:  rawptr,
+) {
+	if file == nil || emit == nil || file.src.ptr == nil || file.src.len < 9 {
+		return
+	}
+	src := file.src.ptr[:file.src.len]
+	needle := "FORBIDDEN"
+	n := len(src)
+	m := len(needle)
+	for i := 0; i + m <= n; i += 1 {
+		matched := true
+		for j := 0; j < m; j += 1 {
+			if src[i + j] != needle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			d := Mimir_Plugin_Diag{
+				code      = 18001,
+				severity  = MIMIR_SEV_ERROR,
+				fix_kind  = MIMIR_FIX_NONE,
+				span      = Mimir_Span{start = u32(i), end = u32(i + m)},
+				rule_name = _mstr("no-forbidden-marker"),
+				message   = _mstr("FORBIDDEN marker is disallowed"),
+			}
+			emit(ctx, &d)
+			i += m - 1
+		}
+	}
+}
+`
+
+@(test)
+test_lint_list_rules_standalone :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-lint-list-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// Works in an empty directory WITHOUT mimir.toml and prints all 67 built-in rules.
+	c := _run_capture({"lint", "--list-rules"}, tmp_root, alloc)
+	defer _capture_destroy(&c)
+	testing.expect_value(t, c.code, Exit_Code.Ok)
+	testing.expect_value(t, len(c.stderr), 0)
+	testing.expect(t, strings.has_prefix(c.stdout, "code | rule | domain | default | fix | summary\n"))
+	testing.expect(t, strings.contains(c.stdout, "X10001 | no-undef"))
+	testing.expect(t, strings.contains(c.stdout, "X15001 | ts/no-floating-promises"))
+	testing.expect(t, strings.contains(c.stdout, "X16001 | typos/no-misspelling"))
+	testing.expect(t, strings.contains(c.stdout, "X17008 | unused/unresolved-imports"))
+
+	// 1 header line + 67 rule lines = 68 lines total.
+	lines := strings.split(strings.trim_right(c.stdout, "\n"), "\n", alloc)
+	defer delete(lines, alloc)
+	testing.expect_value(t, len(lines), 68)
+}
+
+@(test)
+test_lint_e2e_workspace_flags_fixes_and_overrides :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-lint-e2e-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. Missing [lint] section fails fast with exit 2.
+	no_lint_dir, _ := os.join_path({tmp_root, "no_lint"}, alloc)
+	defer delete(no_lint_dir, alloc)
+	_write_file(
+		t,
+		no_lint_dir,
+		{"mimir.toml"},
+		"[workspace]\ninclude = [\"src/**\"]\nignore = []\nrespect_gitignore = false\nthreads = 0\n",
+		alloc,
+	)
+	{
+		c := _run_capture({"lint"}, no_lint_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "[lint]"))
+	}
+
+	// 2. Unknown `--only` part fails fast with exit 2.
+	proj, _ := os.join_path({tmp_root, "proj"}, alloc)
+	defer delete(proj, alloc)
+	_write_file(
+		t,
+		proj,
+		{"mimir.toml"},
+		_TEST_LINT_CONFIG +
+			"\n[[overrides]]\nfiles = [\"src/relaxed.ts\"]\n[overrides.lint]\ntypos = false\n[overrides.lint.rules]\n\"no-explicit-any\" = \"off\"\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"package.json"},
+		`{"name":"demo","main":"src/index.ts","dependencies":{"unused-pkg":"^1.0.0"}}` + "\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "index.ts"},
+		"import { helper } from \"./relaxed\";\nasync function job(): Promise<void> {}\n// recieve items\nexport function run() {\n  job();\n  debugger;\n  return helper(1);\n}\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "relaxed.ts"},
+		"// recieve suppressed by override\nexport function helper(x: any) { return x; }\nexport const deadExport = 42;\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "App.svelte"},
+		"<script lang=\"ts\">\n  let count = $state(0);\n</script>\n{@debug count}\n<p>{count}</p>\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "Page.astro"},
+		"---\nconst u = Astro.url;\n---\n<img src=\"/hero.png\" />\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "styles.css"},
+		".empty {}\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "secrets.json"},
+		`{"api_key": "q9X7mK2pL8vR4wN6bT3yJ5cH1zF0dG"}` + "\n",
+		alloc,
+	)
+
+	{
+		c := _run_capture({"lint", "--only", "bogus"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "unknown '--only' part"))
+	}
+
+	// 3. Full run detects rules, type-aware (X15001), typos (X16001), web/svelte/astro/css, secret (X11003),
+	//    and unused/Knip (X17002/X17004), while respecting [[overrides]] on src/relaxed.ts!
+	{
+		c := _run_capture({"lint", "--threads", "2"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, "X15001"), "must report ts/no-floating-promises")
+		testing.expect(t, strings.contains(c.stdout, "X16001"), "must report typos/no-misspelling")
+		testing.expect(t, strings.contains(c.stdout, "X12002"), "must report no-debugger")
+		testing.expect(t, strings.contains(c.stdout, "X14403"), "must report svelte/no-debug-tag")
+		testing.expect(t, strings.contains(c.stdout, "X14001"), "must report html/require-img-alt in Astro")
+		testing.expect(t, strings.contains(c.stdout, "X14202"), "must report css/no-empty-block")
+		testing.expect(t, strings.contains(c.stdout, "X11003"), "must report security/no-hardcoded-secret in JSON")
+		testing.expect(t, strings.contains(c.stdout, "X17004"), "must report unused/dependencies on package.json")
+		// Override on src/relaxed.ts disabled `no-explicit-any` (X12006) and `typos`!
+		testing.expect(t, !strings.contains(c.stdout, "X12006"), "override must disable no-explicit-any in src/relaxed.ts")
+	}
+
+	// 4. `--no-type-aware`, `--no-typos`, `--no-unused`, and `--only` filter cleanly.
+	{
+		c := _run_capture({"lint", "--no-type-aware", "--no-typos", "--no-unused"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, !strings.contains(c.stdout, "X15001"), "--no-type-aware must skip X15001")
+		testing.expect(t, !strings.contains(c.stdout, "X16001"), "--no-typos must skip X16001")
+		testing.expect(t, !strings.contains(c.stdout, "X17004"), "--no-unused must skip X17004")
+		testing.expect(t, strings.contains(c.stdout, "X12002"), "rules still run")
+	}
+	{
+		c := _run_capture({"lint", "--only", "typos", "--json"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, `"c":"X16001"`))
+		testing.expect(t, !strings.contains(c.stdout, `"c":"X15001"`))
+		testing.expect(t, !strings.contains(c.stdout, `"c":"X12002"`))
+	}
+
+	// 5. `--fix` removes `.Safe` fixes (`debugger;`, `{@debug count}`, `.empty {}`) in place.
+	{
+		c := _run_capture({"lint", "--fix", "--no-type-aware", "--no-typos", "--no-unused"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect(t, !strings.contains(c.stdout, "X12002"), "debugger should be fixed")
+		testing.expect(t, !strings.contains(c.stdout, "X14403"), "{@debug} should be fixed")
+		testing.expect(t, !strings.contains(c.stdout, "X14202"), "empty CSS block should be fixed")
+
+		idx_p, _ := os.join_path({proj, "src", "index.ts"}, alloc)
+		defer delete(idx_p, alloc)
+		idx_raw, _ := os.read_entire_file(idx_p, alloc)
+		defer delete(idx_raw, alloc)
+		testing.expect(t, !strings.contains(string(idx_raw), "debugger"))
+	}
+}
+
+@(test)
+test_lint_and_validate_unknown_rule_and_plugins :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-lint-plug-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. Unknown rule name in [lint.rules] -> exit 2 with Levenshtein suggestion in BOTH `lint` and `validate`.
+	bad_rule_dir, _ := os.join_path({tmp_root, "bad_rule"}, alloc)
+	defer delete(bad_rule_dir, alloc)
+	_write_file(
+		t,
+		bad_rule_dir,
+		{"mimir.toml"},
+		_TEST_LINT_CONFIG + "\n[lint.rules]\n\"no-explicid-any\" = \"off\"\n",
+		alloc,
+	)
+	{
+		c_lint := _run_capture({"lint"}, bad_rule_dir, alloc)
+		defer _capture_destroy(&c_lint)
+		testing.expect_value(t, c_lint.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_lint.stdout, "lint/unknown-rule"))
+		testing.expect(t, strings.contains(c_lint.stdout, "no-explicit-any"))
+
+		c_val := _run_capture({"validate"}, bad_rule_dir, alloc)
+		defer _capture_destroy(&c_val)
+		testing.expect_value(t, c_val.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_val.stdout, "lint/unknown-rule"))
+		testing.expect(t, strings.contains(c_val.stdout, "no-explicit-any"))
+	}
+
+	// 2. Unregistered `.mimir/plugins/rogue.odin` -> exit 2 with X17101 in BOTH `lint` and `validate`.
+	rogue_dir, _ := os.join_path({tmp_root, "rogue_plugin"}, alloc)
+	defer delete(rogue_dir, alloc)
+	_write_file(t, rogue_dir, {"mimir.toml"}, _TEST_LINT_CONFIG, alloc)
+	_write_file(t, rogue_dir, {".mimir", "plugins", "rogue.odin"}, "package rogue\n", alloc)
+	_write_file(t, rogue_dir, {"src", "ok.ts"}, "export const x = 1;\n", alloc)
+	{
+		c_lint := _run_capture({"lint"}, rogue_dir, alloc)
+		defer _capture_destroy(&c_lint)
+		testing.expect_value(t, c_lint.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_lint.stderr, "X17101"))
+		testing.expect(t, strings.contains(c_lint.stderr, "rogue.odin"))
+
+		c_val := _run_capture({"validate"}, rogue_dir, alloc)
+		defer _capture_destroy(&c_val)
+		testing.expect_value(t, c_val.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_val.stderr, "X17101"))
+		testing.expect(t, strings.contains(c_val.stderr, "rogue.odin"))
+	}
+
+	// 3. Registered real `.mimir/plugins/custom.odin` -> compiles, loads, runs, emits X18001 with exit 1!
+	plug_dir, _ := os.join_path({tmp_root, "real_plugin"}, alloc)
+	defer delete(plug_dir, alloc)
+	_write_file(
+		t,
+		plug_dir,
+		{"mimir.toml"},
+		"[workspace]\ninclude = [\"src/**\"]\nignore = []\nrespect_gitignore = false\nthreads = 0\n\n" +
+			"[lint]\ntype_aware = false\ntypos = false\nunused = false\nentry_points = []\nignore_words = []\n" +
+			"plugins = [\".mimir/plugins/custom.odin\"]\nwarnings_as_errors = false\n",
+		alloc,
+	)
+	_write_file(t, plug_dir, {".mimir", "plugins", "custom.odin"}, _TEST_CUSTOM_PLUGIN_SRC, alloc)
+	_write_file(t, plug_dir, {"src", "app.ts"}, "export const msg = \"FORBIDDEN\";\n", alloc)
+
+	{
+		c_val := _run_capture({"validate"}, plug_dir, alloc)
+		defer _capture_destroy(&c_val)
+		testing.expect_value(t, c_val.code, Exit_Code.Ok)
+
+		c_lint := _run_capture({"lint"}, plug_dir, alloc)
+		defer _capture_destroy(&c_lint)
+		testing.expect_value(t, c_lint.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_lint.stdout, "X18001"), "must emit X18001 from native plugin")
+		testing.expect(t, strings.contains(c_lint.stdout, "plugin/no-forbidden-marker"))
+		testing.expect(t, strings.contains(c_lint.stdout, "FORBIDDEN marker is disallowed"))
+	}
+}
+
+@(test)
+test_redteam_lint_cli_edge_cases_and_json_determinism :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-lint-rt-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "proj"}, alloc)
+	defer delete(proj, alloc)
+
+	_write_file(t, proj, {"mimir.toml"}, _TEST_LINT_CONFIG, alloc)
+	_write_file(
+		t,
+		proj,
+		{"package.json"},
+		`{"name":"rt-cli","main":"src/index.ts","dependencies":{"unused-dep":"^1.0.0"}}` + "\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "index.ts"},
+		"import { usedVal } from \"./used\";\nimport { ok } from \"./sub/clean\";\nexport const out = usedVal + ok;\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "used.ts"},
+		"export const usedVal = 1;\nexport const unusedVal = 2;\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "sub", "clean.ts"},
+		"export const ok = 42;\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "orphan.ts"},
+		"export const orphanVal = 99;\n",
+		alloc,
+	)
+	// File with quotes & backslashes in unknown-suppression token to stress strict RFC 8259 JSON escaping!
+	_write_file(
+		t,
+		proj,
+		{"src", "sub", "special_json.ts"},
+		"// mimir-lint-disable-next-line bad\"rule\\name\nexport const s = 1;\n",
+		alloc,
+	)
+
+	// 1. Nonexistent explicit path argument MUST exit 2 (`Usage_Or_Config`).
+	{
+		c := _run_capture({"lint", "src/does-not-exist.ts"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "path not found"))
+	}
+
+	// 2. Invalid `--only` values fail with exit 2; duplicate `--only rules,rules` succeeds cleanly.
+	for bad_only in ([?]string{"bogus", "rules,", ",rules"}) {
+		c := _run_capture({"lint", "--only", bad_only}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	}
+	{
+		c := _run_capture({"lint", "--only", "rules,rules", "src/sub/clean.ts"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+
+	// 3. Explicit single-file arg (`mimir lint src/sub/clean.ts`):
+	//    Must run whole-workspace unused graph (so `clean.ts` is NOT falsely marked unused!)
+	//    AND must NOT emit unrelated errors for `src/orphan.ts`, `src/used.ts`, or `package.json`!
+	{
+		c := _run_capture({"lint", "src/sub/clean.ts"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, !strings.contains(c.stdout, "orphan.ts"))
+		testing.expect(t, !strings.contains(c.stdout, "unused-dep"))
+	}
+
+	// 4. Explicit file arg `src/used.ts`: emits `unusedVal` (X17002) ONLY, zero noise from `orphan.ts` / `package.json`!
+	{
+		c := _run_capture({"lint", "src/used.ts"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect(t, strings.contains(c.stdout, "X17002"))
+		testing.expect(t, strings.contains(c.stdout, "unusedVal"))
+		testing.expect(t, !strings.contains(c.stdout, "orphan.ts"))
+		testing.expect(t, !strings.contains(c.stdout, "unused-dep"))
+	}
+
+	// 5. Explicit directory arg `src/sub` + `--json`: every line MUST parse strictly as valid RFC 8259 JSON!
+	{
+		c := _run_capture({"lint", "--json", "src/sub"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect(t, len(c.stdout) > 0)
+		testing.expect(t, strings.contains(c.stdout, "X12998"))
+		testing.expect(t, !strings.contains(c.stdout, "orphan.ts"))
+
+		j_arena: arena.Arena
+		testing.expect_value(t, arena.init(&j_arena, {mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte}), nil)
+		defer arena.destroy(&j_arena)
+
+		lines := strings.split(strings.trim_right(c.stdout, "\n"), "\n", alloc)
+		defer delete(lines, alloc)
+		testing.expect(t, len(lines) >= 1)
+		for line in lines {
+			arena.reset(&j_arena)
+			sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "out.jsonl", line, {})
+			testing.expect_value(t, sf_err, nil)
+			jres := json.parse(&j_arena, &sf, nil, json.JSON_OPTIONS_STRICT)
+			testing.expect(t, jres.doc != nil && jres.doc.has_root, "every --json line must be valid RFC 8259 JSON")
+		}
+	}
+
+	// 6. `--threads 0` vs `--threads 1` vs `--threads 4` MUST be byte-for-byte identical (compact AND JSONL)!
+	{
+		t0 := _run_capture({"lint", "--threads", "0"}, proj, alloc)
+		defer _capture_destroy(&t0)
+		t1 := _run_capture({"lint", "--threads", "1"}, proj, alloc)
+		defer _capture_destroy(&t1)
+		t4 := _run_capture({"lint", "--threads", "4"}, proj, alloc)
+		defer _capture_destroy(&t4)
+		testing.expect_value(t, t0.code, t1.code)
+		testing.expect_value(t, t4.code, t1.code)
+		testing.expect_value(t, t0.stdout, t1.stdout)
+		testing.expect_value(t, t4.stdout, t1.stdout)
+		testing.expect_value(t, t0.stderr, t1.stderr)
+		testing.expect_value(t, t4.stderr, t1.stderr)
+
+		j1 := _run_capture({"lint", "--json", "--threads", "1"}, proj, alloc)
+		defer _capture_destroy(&j1)
+		j4 := _run_capture({"lint", "--json", "--threads", "4"}, proj, alloc)
+		defer _capture_destroy(&j4)
+		testing.expect_value(t, j4.code, j1.code)
+		testing.expect_value(t, j4.stdout, j1.stdout)
+		testing.expect_value(t, j4.stderr, j1.stderr)
 	}
 }

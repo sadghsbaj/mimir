@@ -6,11 +6,11 @@
 - **Git boundary:** Stops **after** inspecting the directory containing a `.git` entry (directory or worktree/submodule file) or the filesystem root. Never walks above a `.git` boundary.
 - **Explicit override:** `--config <path>` skips discovery and loads `<path>` directly (resolved relative to `cwd` if relative).
 - **Size cap:** `mimir.toml` (and `init` templates) must be `<= 1048576` bytes (1 MiB); larger files fail with `X9103`.
-- **Fail-fast:** Missing `mimir.toml` exits `2`; syntax or schema errors exit `1` (`mimir validate` / `mimir check` / `mimir fmt`) or `2` (invalid template in `mimir init`).
+- **Fail-fast:** Missing `mimir.toml` exits `2`; syntax or schema errors exit `1` (`mimir validate` / `mimir check` / `mimir fmt` / `mimir lint`) or `2` (invalid template in `mimir init`).
 
 ## 2. Strict Schema Reference
 
-Run `mimir schema [workspace|check|fmt|overrides]` anytime to inspect the active binary's exact schema.
+Run `mimir schema [workspace|check|fmt|lint|overrides]` anytime to inspect the active binary's exact schema.
 
 ### `[workspace]` (required)
 
@@ -49,6 +49,21 @@ Required only when running `mimir fmt`.
 | `trailing_commas` | `"all"\|"none"` | yes | yes | Multi-line trailing comma policy (strict JSON never emits trailing commas). |
 | `html_whitespace` | `"css"\|"strict"\|"ignore"` | yes | yes | HTML/Svelte/Astro whitespace sensitivity mode. |
 
+### `[lint]` (optional, opt-in; overridable)
+
+Required only when running `mimir lint` (except `--list-rules`). Strict-by-default with zero presets: all 67 built-in rules are active unless overridden under `[lint.rules]`.
+
+| Key | Type | Required | Overridable | Description |
+|---|---|---|---|---|
+| `type_aware` | `bool` | yes | yes | Enable type-aware lint rules (`ts/*`). |
+| `typos` | `bool` | yes | yes | Enable identifier/string/comment typo checking (`typos/no-misspelling`). |
+| `unused` | `bool` | yes | no | Enable project-wide Knip unused file/export/dependency analysis (`unused/*`). |
+| `entry_points` | `glob[]` | yes | no | Entry-point globs exempt from `unused/*` analysis (`[]` uses automatic detection). |
+| `ignore_words` | `string[]` | yes | no | Non-empty words excluded from typo checking (`[]` allowed). |
+| `plugins` | `string[]` | yes | no | Explicit project-relative `.odin` custom lint plugin paths (`[]` allowed; no absolute paths, no `..`, must end in `.odin`). |
+| `warnings_as_errors` | `bool` | yes | yes | Promote lint warnings to hard errors (exit `1`). |
+| `rules` | `table<string, "off"\|"warn"\|"error">` | **no** | yes | Optional `[lint.rules]` per-rule or domain-glob severity overrides (e.g. `"no-explicit-any" = "off"`, `"perf/*" = "error"`). |
+
 ### `[[overrides]]` (optional array of tables)
 
 Evaluated in declaration order against `/`-normalized project-root-relative paths; later matching rules win per overridden field.
@@ -58,6 +73,7 @@ Evaluated in declaration order against `/`-normalized project-root-relative path
 | `files` | `glob[]` | yes (non-empty) | File globs this override applies to. |
 | `[overrides.check]` | table | no | Any subset of `svelte`, `astro`, `jsx`, `skip_lib_check`, `warnings_as_errors`. Setting `tsconfig` or `lib_dir` here fails with `X9111`. |
 | `[overrides.fmt]` | table | no | Any subset of `line_width`, `indent_style`, `indent_width`, `quotes`, `semicolons`, `trailing_commas`, `html_whitespace`. |
+| `[overrides.lint]` | table | no | Any subset of `type_aware`, `typos`, `warnings_as_errors`, and `[overrides.lint.rules]`. Setting project-wide keys `unused`, `plugins`, `entry_points`, or `ignore_words` here fails with `X9111`. |
 
 ## 3. Glob & `.gitignore` Semantics
 
@@ -114,10 +130,29 @@ semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
 
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[lint.rules]
+"no-explicit-any" = "warn"
+
 [[overrides]]
 files = ["src/core/**"]
 [overrides.check]
 warnings_as_errors = true
+[overrides.lint]
+warnings_as_errors = true
+
+[[overrides]]
+files = ["**/*.test.ts"]
+[overrides.lint.rules]
+"no-unused-vars" = "off"
 
 [[overrides]]
 files = ["**/*.md"]
@@ -152,24 +187,25 @@ warnings_as_errors = false
 - **Overwrite guard:** Refuses to overwrite an existing `./mimir.toml` unless `--force` is passed (exit `2`).
 - **Artifacts created:** Copies template verbatim to `./mimir.toml` and creates `./.mimir/` with **no `.gitignore` inside** (keep `.mimir/` tracked in git).
 
-## 6. Config Diagnostic Codes (`X9101..X9113`)
+## 6. Config Diagnostic Codes (`X9101..X9114`)
 
-TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9113`:
+TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9114`:
 
 | Code | Tag | Meaning |
 |---|---|---|
 | `X9101` | `config.not_found` | `mimir.toml` not found (discovery or explicit `--config`). |
 | `X9102` | `config.io_error` | Failed to stat, read, or write config/template/directory. |
 | `X9103` | `config.too_large` | File exceeds 1 MiB (`1048576` bytes) limit. |
-| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `fmt`, `overrides`). |
-| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[[overrides]]`, `[overrides.check]`, or `[overrides.fmt]`. |
+| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `fmt`, `lint`, `overrides`). |
+| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[[overrides]]`, `[overrides.check]`, `[overrides.fmt]`, or `[overrides.lint]`. |
 | `X9106` | `config.missing_section` | Required `[workspace]` section missing. |
 | `X9107` | `config.missing_key` | Required key missing in a section or override entry. |
 | `X9108` | `config.type_mismatch` | Value has wrong TOML type (e.g. string instead of bool/int/table/array) or invalid enum value. |
-| `X9109` | `config.value_out_of_range` | Numeric value out of range (e.g. `workspace.threads` outside `0..=256`, `fmt.line_width` outside `40..=200`, `fmt.indent_width` outside `1..=8`). |
-| `X9110` | `config.invalid_glob` | Malformed glob pattern in `include`, `ignore`, or `overrides.files`. |
-| `X9111` | `config.invalid_override` | Non-table override entry, empty `overrides.files`, or non-overridable key (`tsconfig`, `lib_dir`). |
+| `X9109` | `config.value_out_of_range` | Numeric value out of range (e.g. `workspace.threads` outside `0..=256`, `fmt.line_width` outside `40..=200`, `fmt.indent_width` outside `1..=8`, empty string in `ignore_words`/`rules`). |
+| `X9110` | `config.invalid_glob` | Malformed glob pattern in `include`, `ignore`, `lint.entry_points`, or `overrides.files`. |
+| `X9111` | `config.invalid_override` | Non-table override entry, empty `overrides.files`, or non-overridable key (`tsconfig`, `lib_dir`, `unused`, `plugins`, `entry_points`, `ignore_words`). |
 | `X9112` | `config.template_not_found` / `config.template_error` | Missing or invalid template path during `mimir init`. |
 | `X9113` | `config.already_exists` | `./mimir.toml` already exists without `--force`. |
+| `X9114` | `config.invalid_path` | Invalid plugin path in `[lint].plugins` (empty, NUL byte, absolute/drive-qualified, `..` traversal, or missing `.odin` extension). |
 
 **Typo suggestions (`X9104` / `X9105`):** Unknown section or key names within case-insensitive Levenshtein distance `<= 2` of a valid key emit `hint="Did you mean \"<key>\"?"` plus a suggestion `Fix_Edit` (`fix?=start..end:"<key>"` in compact mode; `"fix":{"k":"sug","e":[[start,end,"<key>"]]}` in `--json`).

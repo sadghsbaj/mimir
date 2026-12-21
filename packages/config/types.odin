@@ -41,6 +41,7 @@ DIAG_X_CFG_INVALID_GLOB       :: diag.Diag_Code(9110)
 DIAG_X_CFG_INVALID_OVERRIDE   :: diag.Diag_Code(9111)
 DIAG_X_CFG_TEMPLATE_ERROR     :: diag.Diag_Code(9112)
 DIAG_X_CFG_ALREADY_EXISTS     :: diag.Diag_Code(9113)
+DIAG_X_CFG_INVALID_PATH       :: diag.Diag_Code(9114)
 
 // Compile-time guarantee that every config diagnostic code stays strictly inside X9100..=X9199.
 #assert(DIAG_X_CFG_NOT_FOUND          >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_NOT_FOUND          <= CONFIG_DIAG_CODE_MAX)
@@ -56,6 +57,7 @@ DIAG_X_CFG_ALREADY_EXISTS     :: diag.Diag_Code(9113)
 #assert(DIAG_X_CFG_INVALID_OVERRIDE   >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_INVALID_OVERRIDE   <= CONFIG_DIAG_CODE_MAX)
 #assert(DIAG_X_CFG_TEMPLATE_ERROR     >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_TEMPLATE_ERROR     <= CONFIG_DIAG_CODE_MAX)
 #assert(DIAG_X_CFG_ALREADY_EXISTS     >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_ALREADY_EXISTS     <= CONFIG_DIAG_CODE_MAX)
+#assert(DIAG_X_CFG_INVALID_PATH       >= CONFIG_DIAG_CODE_MIN && DIAG_X_CFG_INVALID_PATH       <= CONFIG_DIAG_CODE_MAX)
 
 // Required [workspace] configuration section.
 Workspace_Config :: struct {
@@ -150,6 +152,44 @@ Fmt_Override :: struct {
 	has_html_whitespace: bool,
 }
 
+// Linter per-rule severity override.
+Lint_Rule_Severity :: enum u8 {
+	Off   = 0,
+	Warn  = 1,
+	Error = 2,
+}
+
+// Single rule severity override inside [lint.rules] or [overrides.lint.rules].
+Lint_Rule_Override :: struct {
+	name:       string,
+	name_span:  sp.Span,
+	value_span: sp.Span,
+	severity:   Lint_Rule_Severity,
+}
+
+// Optional [lint] configuration section (opt-in per project).
+Lint_Config :: struct {
+	entry_points:       []string,
+	ignore_words:       []string,
+	plugins:            []string,
+	rules:              []Lint_Rule_Override,
+	type_aware:         bool,
+	typos:              bool,
+	unused:             bool,
+	warnings_as_errors: bool,
+}
+
+// Per-file partial overrides for [lint] fields inside [[overrides]].
+Lint_Override :: struct {
+	rules:                  []Lint_Rule_Override,
+	has_type_aware:         bool,
+	type_aware:             bool,
+	has_typos:              bool,
+	typos:                  bool,
+	has_warnings_as_errors: bool,
+	warnings_as_errors:     bool,
+}
+
 // Single [[overrides]] rule matching file globs with optional tool override tables.
 Override_Rule :: struct {
 	files:     []string,
@@ -157,6 +197,8 @@ Override_Rule :: struct {
 	has_check: bool,
 	fmt:       Fmt_Override,
 	has_fmt:   bool,
+	lint:      Lint_Override,
+	has_lint:  bool,
 }
 
 // Outcome of loading and validating a mimir.toml configuration.
@@ -178,6 +220,8 @@ Config :: struct {
 	has_check:     bool,
 	fmt:           Fmt_Config,
 	has_fmt:       bool,
+	lint:          Lint_Config,
+	has_lint:      bool,
 	overrides:     []Override_Rule,
 	sf:            source.Source_File,
 	diags:         diag.Diag_Bag,

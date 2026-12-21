@@ -1,0 +1,620 @@
+#+vet explicit-allocators
+package lint
+
+import "core:mem"
+import "core:os"
+import "core:strings"
+import "core:testing"
+import "mimir:arena"
+import "mimir:diag"
+import "mimir:source"
+import lint_core "mimir_lint:core"
+
+// =============================================================================
+// Test Helpers
+// =============================================================================
+
+@(private = "file")
+_count_code :: proc(bag: ^diag.Diag_Bag, code: diag.Diag_Code) -> int {
+	n := 0
+	for &d in bag.items {
+		if d.code == code {
+			n += 1
+		}
+	}
+	return n
+}
+
+@(private = "file")
+_write_file :: proc(t: ^testing.T, root: string, parts: []string, content: string, alloc: mem.Allocator) -> string {
+	full_parts, _ := make([]string, len(parts) + 1, alloc)
+	defer delete(full_parts, alloc)
+	full_parts[0] = root
+	for p, i in parts {
+		full_parts[i + 1] = p
+	}
+	path, j_err := os.join_path(full_parts, alloc)
+	testing.expect_value(t, j_err, nil)
+	dir := os.dir(path)
+	if len(dir) > 0 && !os.exists(dir) {
+		testing.expect_value(t, os.make_directory_all(dir), nil)
+	}
+	testing.expect_value(t, os.write_entire_file(path, content), nil)
+	return path
+}
+
+@(private = "file")
+_render_workspace_diags :: proc(res: ^Workspace_Lint_Result, alloc: mem.Allocator) -> string {
+	sb: strings.Builder
+	strings.builder_init(&sb, alloc)
+	w := strings.to_writer(&sb)
+
+	for &f in res.files {
+		if len(f.diags.items) == 0 {
+			continue
+		}
+		sf, _ := source.from_string(f.source_id, f.rel_path, f.source_text, {})
+		_ = diag.format_bag_compact(w, &f.diags, &sf)
+	}
+	for &ef in res.extra_files {
+		if len(ef.diags.items) == 0 {
+			continue
+		}
+		sf, _ := source.from_string(ef.source_id, ef.rel_path, ef.source_text, {})
+		_ = diag.format_bag_compact(w, &ef.diags, &sf)
+	}
+	return strings.to_string(sb)
+}
+
+// =============================================================================
+// 1. Dialect Detection Tests
+// =============================================================================
+
+@(test)
+test_detect_dialect_matrix :: proc(t: ^testing.T) {
+	testing.expect_value(t, detect_dialect("app.js"), File_Dialect.JS)
+	testing.expect_value(t, detect_dialect("mod.mjs"), File_Dialect.JS)
+	testing.expect_value(t, detect_dialect("lib.cjs"), File_Dialect.JS)
+	testing.expect_value(t, detect_dialect("main.ts"), File_Dialect.TS)
+	testing.expect_value(t, detect_dialect("main.mts"), File_Dialect.TS)
+	testing.expect_value(t, detect_dialect("main.cts"), File_Dialect.TS)
+	testing.expect_value(t, detect_dialect("types.d.ts"), File_Dialect.D_TS)
+	testing.expect_value(t, detect_dialect("types.d.mts"), File_Dialect.D_TS)
+	testing.expect_value(t, detect_dialect("types.d.cts"), File_Dialect.D_TS)
+	testing.expect_value(t, detect_dialect("Button.jsx"), File_Dialect.JSX)
+	testing.expect_value(t, detect_dialect("App.tsx"), File_Dialect.TSX)
+	testing.expect_value(t, detect_dialect("index.html"), File_Dialect.HTML)
+	testing.expect_value(t, detect_dialect("index.htm"), File_Dialect.HTML)
+	testing.expect_value(t, detect_dialect("styles.css"), File_Dialect.CSS)
+	testing.expect_value(t, detect_dialect("Counter.svelte"), File_Dialect.Svelte)
+	testing.expect_value(t, detect_dialect("Page.astro"), File_Dialect.Astro)
+	testing.expect_value(t, detect_dialect("package.json"), File_Dialect.JSON)
+	testing.expect_value(t, detect_dialect("tsconfig.jsonc"), File_Dialect.JSONC)
+	testing.expect_value(t, detect_dialect("mimir.toml"), File_Dialect.TOML)
+	testing.expect_value(t, detect_dialect("ci.yaml"), File_Dialect.YAML)
+	testing.expect_value(t, detect_dialect("ci.yml"), File_Dialect.YAML)
+	testing.expect_value(t, detect_dialect("feed.xml"), File_Dialect.XML)
+	testing.expect_value(t, detect_dialect("logo.svg"), File_Dialect.XML)
+	testing.expect_value(t, detect_dialect("README.md"), File_Dialect.Markdown)
+	testing.expect_value(t, detect_dialect("GUIDE.markdown"), File_Dialect.Markdown)
+	testing.expect_value(t, detect_dialect(".svg"), File_Dialect.Unknown)
+	testing.expect_value(t, detect_dialect("README.txt"), File_Dialect.Unknown)
+}
+
+// =============================================================================
+// 2. Multi-Dialect Single-File Lint Tests (All 13+ Dialects, P11 Scratch Reuse)
+// =============================================================================
+
+@(test)
+test_single_file_all_dialects :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	opts := default_file_lint_options()
+	// Single-file test: exclude Type_Aware and Unused so suppressions don't interact unexpectedly.
+	opts.parts = {.Rules, .Typos, .Plugins}
+
+	scratch: arena.Arena
+	testing.expect_value(t, arena.init(&scratch, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}), nil)
+	defer arena.destroy(&scratch)
+
+	// JS: debugger + typo in comment
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "// calulate lenght\ndebugger;\n"
+		se := lint_file_source(src, "a.js", .JS, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_DEBUGGER), 1)
+		testing.expect(t, _count_code(&bag, lint_core.DIAG_X_LINT_TYPOS_NO_MISSPELLING) >= 1)
+	}
+
+	// TS: explicit any + eval
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "export function run(x: any) { return eval(x); }\n"
+		se := lint_file_source(src, "a.ts", .TS, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_EXPLICIT_ANY), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_EVAL), 1)
+	}
+
+	// JSX & TSX: target="_blank" without rel
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := `export function Link() { return <a href="https://example.com" target="_blank">hi</a>; }` + "\n"
+		se := lint_file_source(src, "Link.jsx", .JSX, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_TARGET_BLANK), 1)
+	}
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := `export function Link(x: any) { return <a href={x} target="_blank">hi</a>; }` + "\n"
+		se := lint_file_source(src, "Link.tsx", .TSX, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_EXPLICIT_ANY), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_TARGET_BLANK), 1)
+	}
+
+	// .d.ts: skips JS rules (no false no-explicit-any), still catches typos in comments
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "// recieve payload\nexport declare function foo(x: any): void;\n"
+		se := lint_file_source(src, "types.d.ts", .D_TS, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_EXPLICIT_ANY), 0)
+		testing.expect(t, _count_code(&bag, lint_core.DIAG_X_LINT_TYPOS_NO_MISSPELLING) >= 1)
+	}
+
+	// Svelte 5: runes ($state/$derived) do NOT trigger no-undef; embedded <script> debugger has exact host span;
+	// template {@debug} + {#each} without key + <style> empty block all fire in a single parse!
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "<script lang=\"ts\">\n  let count = $state(0);\n  let doubled = $derived(count * 2);\n  debugger;\n</script>\n{@debug count}\n{#each [1, 2] as n}<p>{n}</p>{/each}\n<style>\n  .empty {}\n</style>\n"
+		se := lint_file_source(src, "Counter.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNDEF), 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_DEBUGGER), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_DEBUG_TAG), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_REQUIRE_EACH_KEY), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_EMPTY_BLOCK), 1)
+
+		// Verify exact host-file span of embedded `debugger;` (no double-shifting!).
+		expected_dbg_off := u32(strings.index(src, "debugger;"))
+		for &d in bag.items {
+			if d.code == lint_core.DIAG_X_LINT_NO_DEBUGGER {
+				testing.expect_value(t, d.span.start, expected_dbg_off)
+			}
+		}
+	}
+
+	// Astro: Astro global in frontmatter + define:vars in <script> do NOT trigger no-undef;
+	// embedded frontmatter debugger + <style> empty block + <img without alt> all fire!
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "---\nconst url = Astro.url;\nconst title = \"Hello\";\ndebugger;\n---\n<img src=\"/a.png\" />\n<script define:vars={{ title }}>\n  console.log(title);\n</script>\n<style>\n  .unused {}\n</style>\n"
+		se := lint_file_source(src, "Page.astro", .Astro, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNDEF), 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_DEBUGGER), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_REQUIRE_IMG_ALT), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_EMPTY_BLOCK), 1)
+
+		expected_dbg_off := u32(strings.index(src, "debugger;"))
+		for &d in bag.items {
+			if d.code == lint_core.DIAG_X_LINT_NO_DEBUGGER {
+				testing.expect_value(t, d.span.start, expected_dbg_off)
+			}
+		}
+	}
+
+	// HTML: duplicate id + missing img alt
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := `<div id="dup"></div><span id="dup"></span><img src="/logo.png">` + "\n"
+		se := lint_file_source(src, "index.html", .HTML, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_NO_DUPLICATE_ID), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_HTML_REQUIRE_IMG_ALT), 1)
+	}
+
+	// CSS: duplicate declaration + empty block + unknown property
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := ".a { color: red; color: blue; colr: green; }\n.b {}\n"
+		se := lint_file_source(src, "app.css", .CSS, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_DUPLICATE_DECLARATIONS), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_EMPTY_BLOCK), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_CSS_NO_UNKNOWN_PROPERTY), 1)
+	}
+
+	// JSON: duplicate key error + hardcoded secret
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "{\"a\": 1, \"a\": 2, \"api_key\": \"q9X7mK2pL8vR4wN6bT3yJ5cH1zF0dG\"}\n"
+		se := lint_file_source(src, "config.json", .JSON, opts, nil, &bag, &scratch, alloc)
+		testing.expect(t, se >= 1, "duplicate JSON key must report parse error")
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_HARDCODED_SECRET), 1)
+	}
+
+	// TOML: hardcoded secret + typo in comment
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "# recieve config\nclient_secret = \"xox" + "b-123456789012-abcdefghij\"\n"
+		se := lint_file_source(src, "app.toml", .TOML, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_HARDCODED_SECRET), 1)
+		testing.expect(t, _count_code(&bag, lint_core.DIAG_X_LINT_TYPOS_NO_MISSPELLING) >= 1)
+	}
+
+	// YAML: hardcoded secret + typo in comment
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "# seperate keys\nauth_token: q9X7mK2pL8vR4wN6bT3yJ5cH1zF0dG\n"
+		se := lint_file_source(src, "ci.yaml", .YAML, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_HARDCODED_SECRET), 1)
+		testing.expect(t, _count_code(&bag, lint_core.DIAG_X_LINT_TYPOS_NO_MISSPELLING) >= 1)
+	}
+
+	// XML: syntax error + typo in text
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "<root><item>seperate</item></wrong>\n"
+		se := lint_file_source(src, "feed.xml", .XML, opts, nil, &bag, &scratch, alloc)
+		testing.expect(t, se >= 1, "mismatched XML tag must report parse error")
+		testing.expect(t, _count_code(&bag, lint_core.DIAG_X_LINT_TYPOS_NO_MISSPELLING) >= 1)
+	}
+
+	// Markdown: hardcoded secret + typo in prose
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		src := "# Documentation\n\nPlease recieve the token: api_key = \"q9X7mK2pL8vR4wN6bT3yJ5cH1zF0dG\"\n"
+		se := lint_file_source(src, "README.md", .Markdown, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SECURITY_NO_HARDCODED_SECRET), 1)
+		testing.expect(t, _count_code(&bag, lint_core.DIAG_X_LINT_TYPOS_NO_MISSPELLING) >= 1)
+	}
+}
+
+// =============================================================================
+// 3. Cross-Domain Suppression Test (ts/no-floating-promises without false X12999!)
+// =============================================================================
+
+@(test)
+test_cross_domain_type_aware_suppression_no_false_x12999 :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-lint-xdomain-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	ts_src :=
+		"async function work(): Promise<void> {}\n" +
+		"export function main() {\n" +
+		"  // mimir-lint-disable-next-line ts/no-floating-promises\n" +
+		"  work();\n" +
+		"}\n"
+
+	ts_abs := _write_file(t, tmp_root, {"src", "index.ts"}, ts_src, alloc)
+	defer delete(ts_abs, alloc)
+
+	file_opts := default_file_lint_options()
+	file_opts.parts = {.Rules, .Type_Aware, .Typos}
+
+	targets := [1]Workspace_Target{
+		{
+			abs_path = ts_abs,
+			rel_path = "src/index.ts",
+			dialect  = .TS,
+			opts     = file_opts,
+		},
+	}
+
+	res := lint_workspace(
+		Workspace_Lint_Options{
+			targets      = targets[:],
+			project_root = tmp_root,
+			base_rules   = file_opts.rules,
+			parts        = file_opts.parts,
+			threads      = 1,
+		},
+		alloc,
+	)
+	defer workspace_lint_result_destroy(&res)
+
+	testing.expect_value(t, res.io_errors, 0)
+	testing.expect_value(t, len(res.files), 1)
+	// X15001 (ts/no-floating-promises) MUST be suppressed, AND X12999 (unused suppression) MUST NOT fire!
+	testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_FLOATING_PROMISES), 0)
+	testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION), 0)
+	testing.expect_value(t, res.total_errors, 0)
+	testing.expect_value(t, res.total_warnings, 0)
+
+	// Sanity check: without the suppression comment, X15001 MUST fire!
+	unsuppressed_src :=
+		"async function work(): Promise<void> {}\n" +
+		"export function main() {\n" +
+		"  work();\n" +
+		"}\n"
+	testing.expect_value(t, os.write_entire_file(ts_abs, unsuppressed_src), nil)
+
+	res2 := lint_workspace(
+		Workspace_Lint_Options{
+			targets      = targets[:],
+			project_root = tmp_root,
+			base_rules   = file_opts.rules,
+			parts        = file_opts.parts,
+			threads      = 1,
+		},
+		alloc,
+	)
+	defer workspace_lint_result_destroy(&res2)
+
+	testing.expect_value(t, _count_code(&res2.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_FLOATING_PROMISES), 1)
+}
+
+// =============================================================================
+// 4. Multi-Pass Auto-Fix Tests (--fix Safe_Only vs --fix-unsafe Include_Suggestions)
+// =============================================================================
+
+@(test)
+test_multipass_autofix_safe_and_unsafe :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	opts := default_file_lint_options()
+	opts.parts = {.Rules, .Typos}
+
+	scratch: arena.Arena
+	testing.expect_value(t, arena.init(&scratch, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}), nil)
+	defer arena.destroy(&scratch)
+
+	// Contains:
+	// - Safe fix: `debugger;` (no-debugger)
+	// - Safe fix: unused suppression comment `// mimir-lint-disable-next-line no-eval`
+	// - Suggestion fix: `var` -> `let` (no-var) and `==` -> `===` (eqeqeq)
+	src :=
+		"// mimir-lint-disable-next-line security/no-eval\n" +
+		"var x = 1;\n" +
+		"if (x == 1) {\n" +
+		"  debugger;\n" +
+		"}\n"
+
+	// 1. Safe_Only (--fix): removes unused suppression and `debugger;`, leaves `var` and `==`.
+	safe_res := lint_and_fix_file(src, "fix.js", .JS, opts, .Safe_Only, nil, &scratch, alloc)
+	defer if safe_res.changed && len(safe_res.output) > 0 {
+		delete(safe_res.output, alloc)
+	}
+	testing.expect(t, safe_res.changed)
+	testing.expect(t, !strings.contains(safe_res.output, "debugger"))
+	testing.expect(t, !strings.contains(safe_res.output, "mimir-lint-disable-next-line"))
+	testing.expect(t, strings.contains(safe_res.output, "var x = 1;"))
+	testing.expect(t, strings.contains(safe_res.output, "x == 1"))
+
+	// 2. Include_Suggestions (--fix-unsafe): also fixes `var` -> `let` and `==` -> `===`!
+	unsafe_res := lint_and_fix_file(src, "fix.js", .JS, opts, .Include_Suggestions, nil, &scratch, alloc)
+	defer if unsafe_res.changed && len(unsafe_res.output) > 0 {
+		delete(unsafe_res.output, alloc)
+	}
+	testing.expect(t, unsafe_res.changed)
+	testing.expect(t, !strings.contains(unsafe_res.output, "debugger"))
+	testing.expect(t, !strings.contains(unsafe_res.output, "mimir-lint-disable-next-line"))
+	testing.expect(t, !strings.contains(unsafe_res.output, "var x"))
+	testing.expect(t, strings.contains(unsafe_res.output, "==="))
+
+	// 3. Svelte embedded fix: verifies exact host-file byte edit for `debugger;` and `{@debug}`!
+	svelte_src := "<script lang=\"ts\">\n  let count = $state(0);\n  debugger;\n</script>\n{@debug count}\n<p>{count}</p>\n"
+	sv_res := lint_and_fix_file(svelte_src, "App.svelte", .Svelte, opts, .Safe_Only, nil, &scratch, alloc)
+	defer if sv_res.changed && len(sv_res.output) > 0 {
+		delete(sv_res.output, alloc)
+	}
+	testing.expect(t, sv_res.changed)
+	testing.expect(t, !strings.contains(sv_res.output, "debugger"))
+	testing.expect(t, !strings.contains(sv_res.output, "{@debug"))
+	testing.expect(t, strings.contains(sv_res.output, "<p>{count}</p>"))
+}
+
+// =============================================================================
+// 5. 1-Thread vs 4-Thread Workspace Byte-for-Byte Determinism Test
+// =============================================================================
+
+@(test)
+test_workspace_1t_vs_4t_determinism :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-lint-det-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	File_Spec :: struct {
+		rel:     string,
+		dialect: File_Dialect,
+		content: string,
+	}
+
+	specs := [?]File_Spec{
+		{"src/a.ts", .TS, "export function a(x: any) { debugger; return eval(x); }\n"},
+		{"src/b.ts", .TS, "async function p(): Promise<void> {}\nexport function b() { p(); }\n"},
+		{"src/c.js", .JS, "// recieve data\nvar n = 1;\nif (n == 1) { debugger; }\n"},
+		{"src/d.css", .CSS, ".box { color: red; color: blue; }\n.empty {}\n"},
+		{"src/e.html", .HTML, `<img src="/a.png"><div id="x"></div><div id="x"></div>` + "\n"},
+		{"src/f.svelte", .Svelte, "<script lang=\"ts\">\n  let x = $state(0);\n  debugger;\n</script>\n{@debug x}\n"},
+		{"src/g.astro", .Astro, "---\nconst u = Astro.url;\ndebugger;\n---\n<img src=\"/hero.jpg\" />\n"},
+		{"src/h.json", .JSON, "{\"api_key\": \"q9X7mK2pL8vR4wN6bT3yJ5cH1zF0dG\"}\n"},
+	}
+
+	opts := default_file_lint_options()
+	opts.parts = {.Rules, .Type_Aware, .Typos}
+
+	targets, _ := make([]Workspace_Target, len(specs), alloc)
+	defer {
+		for tgt in targets {
+			delete(tgt.abs_path, alloc)
+		}
+		delete(targets, alloc)
+	}
+
+	for sp_item, i in specs {
+		parts := strings.split(sp_item.rel, "/", alloc)
+		abs := _write_file(t, tmp_root, parts, sp_item.content, alloc)
+		delete(parts, alloc)
+		targets[i] = Workspace_Target{
+			abs_path = abs,
+			rel_path = sp_item.rel,
+			dialect  = sp_item.dialect,
+			opts     = opts,
+		}
+	}
+
+	res_1t := lint_workspace(
+		Workspace_Lint_Options{
+			targets      = targets,
+			project_root = tmp_root,
+			base_rules   = opts.rules,
+			parts        = opts.parts,
+			threads      = 1,
+		},
+		alloc,
+	)
+	defer workspace_lint_result_destroy(&res_1t)
+
+	res_4t := lint_workspace(
+		Workspace_Lint_Options{
+			targets      = targets,
+			project_root = tmp_root,
+			base_rules   = opts.rules,
+			parts        = opts.parts,
+			threads      = 4,
+		},
+		alloc,
+	)
+	defer workspace_lint_result_destroy(&res_4t)
+
+	out_1t := _render_workspace_diags(&res_1t, alloc)
+	defer delete(out_1t, alloc)
+	out_4t := _render_workspace_diags(&res_4t, alloc)
+	defer delete(out_4t, alloc)
+
+	testing.expect(t, len(out_1t) > 0, "expected diagnostics across multi-dialect workspace")
+	testing.expect_value(t, res_4t.total_errors, res_1t.total_errors)
+	testing.expect_value(t, res_4t.total_warnings, res_1t.total_warnings)
+	testing.expect_value(t, out_4t, out_1t)
+}
+
+// =============================================================================
+// 6. Red-Team: CRLF Auto-Fix + Cross-Domain Suppressions, Empty/Bad-UTF8 & Filtered Unused
+// =============================================================================
+
+@(test)
+test_redteam_crlf_autofix_empty_invalid_utf8_and_filtered_unused :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-lint-rt-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. CRLF file with cross-domain `ts/no-floating-promises` suppression + safe & unsafe fixes:
+	//    `--fix-unsafe` MUST NOT delete the cross-domain suppression comment, MUST preserve CRLF!
+	crlf_src :=
+		"async function task(): Promise<void> {}\r\n" +
+		"export function run() {\r\n" +
+		"  // mimir-lint-disable-next-line ts/no-floating-promises\r\n" +
+		"  task();\r\n" +
+		"  var n = 1;\r\n" +
+		"  if (n == 1) {\r\n" +
+		"    debugger;\r\n" +
+		"  }\r\n" +
+		"}\r\n"
+	crlf_abs := _write_file(t, tmp_root, {"src", "crlf.ts"}, crlf_src, alloc)
+	defer delete(crlf_abs, alloc)
+
+	// 2. Empty 0-byte TS file + invalid UTF-8 file (must report IO error & remain untouched on disk!).
+	empty_abs := _write_file(t, tmp_root, {"src", "empty.ts"}, "", alloc)
+	defer delete(empty_abs, alloc)
+
+	bad_bytes := "const x = \"\xff\xfe\x00\";\n"
+	bad_abs := _write_file(t, tmp_root, {"src", "bad_utf8.ts"}, bad_bytes, alloc)
+	defer delete(bad_abs, alloc)
+
+	// 3. Unrelated dead file + unused package.json dep outside `targets` when `filter_unused_to_targets = true`.
+	pkg_abs := _write_file(t, tmp_root, {"package.json"}, `{"name":"rt","main":"src/crlf.ts","dependencies":{"unused-dep":"^1.0.0"}}` + "\n", alloc)
+	defer delete(pkg_abs, alloc)
+	orphan_abs := _write_file(t, tmp_root, {"src", "orphan.ts"}, "export const dead = 1;\n", alloc)
+	defer delete(orphan_abs, alloc)
+
+	opts := default_file_lint_options()
+	opts.parts = lint_core.LINT_PARTS_ALL
+
+	targets := [3]Workspace_Target{
+		{abs_path = crlf_abs, rel_path = "src/crlf.ts", dialect = .TS, opts = opts},
+		{abs_path = empty_abs, rel_path = "src/empty.ts", dialect = .TS, opts = opts},
+		{abs_path = bad_abs, rel_path = "src/bad_utf8.ts", dialect = .TS, opts = opts},
+	}
+
+	res := lint_workspace(
+		Workspace_Lint_Options{
+			targets                  = targets[:],
+			project_root             = tmp_root,
+			base_rules               = opts.rules,
+			parts                    = opts.parts,
+			fix_mode                 = .Include_Suggestions,
+			threads                  = 2,
+			write_fixes              = true,
+			filter_unused_to_targets = true,
+		},
+		alloc,
+	)
+	defer workspace_lint_result_destroy(&res)
+
+	// `bad_utf8.ts` failed read safely and was NEVER overwritten on disk.
+	testing.expect_value(t, res.io_errors, 1)
+	testing.expect(t, res.files[2].has_io_error)
+	raw_bad, b_err := os.read_entire_file(bad_abs, alloc)
+	testing.expect_value(t, b_err, nil)
+	defer delete(raw_bad, alloc)
+	testing.expect_value(t, string(raw_bad), bad_bytes)
+
+	// `crlf.ts` fixed `debugger;`, `var`, `==`, preserved CRLF & cross-domain suppression, zero false X12999/X15001!
+	testing.expect(t, res.files[0].fixed)
+	testing.expect(t, strings.contains(res.files[0].source_text, "mimir-lint-disable-next-line ts/no-floating-promises"))
+	testing.expect(t, strings.contains(res.files[0].source_text, "\r\n"))
+	testing.expect(t, !strings.contains(res.files[0].source_text, "debugger"))
+	testing.expect(t, !strings.contains(res.files[0].source_text, "var n"))
+	testing.expect(t, strings.contains(res.files[0].source_text, "==="))
+	testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_FLOATING_PROMISES), 0)
+	testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION), 0)
+
+	// `filter_unused_to_targets = true` must NOT leak `package.json` or `src/orphan.ts` into `extra_files`!
+	testing.expect_value(t, len(res.extra_files), 0)
+}

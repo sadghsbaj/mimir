@@ -12,6 +12,7 @@ Field_Type :: enum u8 {
 	String_Array = 3,
 	Glob_Array   = 4,
 	Enum         = 5,
+	Table        = 6,
 }
 
 // Declarative schema specification for a single field inside a mimir.toml section.
@@ -205,9 +206,70 @@ FMT_FIELDS := [7]Field_Spec{
 	},
 }
 
+@(private = "package")
+@(rodata)
+LINT_RULE_SEVERITY_VALUES := [3]string{"off", "warn", "error"}
+
+@(private = "file")
+LINT_FIELDS := [8]Field_Spec{
+	{
+		name              = "type_aware",
+		kind              = .Bool,
+		required          = true,
+		allow_in_override = true,
+		desc              = "enable type-aware lint rules",
+	},
+	{
+		name              = "typos",
+		kind              = .Bool,
+		required          = true,
+		allow_in_override = true,
+		desc              = "enable identifier/comment typo checking",
+	},
+	{
+		name     = "unused",
+		kind     = .Bool,
+		required = true,
+		desc     = "enable project-wide unused export/file analysis",
+	},
+	{
+		name     = "entry_points",
+		kind     = .Glob_Array,
+		required = true,
+		desc     = "entry-point globs exempt from unused analysis",
+	},
+	{
+		name     = "ignore_words",
+		kind     = .String_Array,
+		required = true,
+		desc     = "words excluded from typo checking",
+	},
+	{
+		name     = "plugins",
+		kind     = .String_Array,
+		required = true,
+		desc     = "relative .odin custom lint plugin paths",
+	},
+	{
+		name              = "warnings_as_errors",
+		kind              = .Bool,
+		required          = true,
+		allow_in_override = true,
+		desc              = "treat lint warnings as hard errors",
+	},
+	{
+		name              = "rules",
+		kind              = .Table,
+		required          = false,
+		allow_in_override = true,
+		allowed           = LINT_RULE_SEVERITY_VALUES[:],
+		desc              = "per-rule severity overrides ([lint.rules])",
+	},
+}
+
 // Single Source of Truth for registered mimir.toml sections.
-// Future tool sections (e.g. "lint", "build", "test") register here.
-REGISTERED_SECTIONS := [3]Section_Spec{
+// Future tool sections (e.g. "build", "test") register here.
+REGISTERED_SECTIONS := [4]Section_Spec{
 	{
 		name              = "workspace",
 		required          = true,
@@ -228,6 +290,13 @@ REGISTERED_SECTIONS := [3]Section_Spec{
 		allow_in_override = true,
 		desc              = "Multi-language code formatter",
 		fields            = FMT_FIELDS[:],
+	},
+	{
+		name              = "lint",
+		required          = false,
+		allow_in_override = true,
+		desc              = "Strict-by-default multi-language linter",
+		fields            = LINT_FIELDS[:],
 	},
 }
 
@@ -258,6 +327,8 @@ field_type_name :: proc "contextless" (kind: Field_Type) -> string {
 		return "glob[]"
 	case .Enum:
 		return "enum"
+	case .Table:
+		return "table"
 	}
 	return "unknown"
 }
@@ -344,6 +415,17 @@ _write_section_schema :: proc(w: io.Writer, spec: ^Section_Spec) -> io.Error {
 				_write_str(w, val) or_return
 				_write_str(w, "\"") or_return
 			}
+		} else if f.kind == .Table && len(f.allowed) > 0 {
+			_write_str(w, "table<string, ") or_return
+			for val, idx in f.allowed {
+				if idx > 0 {
+					_write_str(w, "|") or_return
+				}
+				_write_str(w, "\"") or_return
+				_write_str(w, val) or_return
+				_write_str(w, "\"") or_return
+			}
+			_write_str(w, ">") or_return
 		} else {
 			_write_str(w, field_type_name(f.kind)) or_return
 			if f.has_range {
