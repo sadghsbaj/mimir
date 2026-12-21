@@ -12,6 +12,87 @@ import sp "mimir:span"
 // Line-1 header prefix for self-verifying Mimir-managed templates (e.g., .mimir/fmt/*.toml).
 MANAGED_TEMPLATE_HASH_PREFIX :: "# mimir-template-sha256: "
 
+@(private = "file")
+_DEFAULT_CSS_ORDER_TEMPLATE :: #load("../../templates/fmt/css-order.toml", string)
+
+@(private = "file")
+_DEFAULT_IMPORT_ORDER_TEMPLATE :: #load("../../templates/fmt/import-order.toml", string)
+
+// Return the compile-time embedded canonical CSS property order template (`templates/fmt/css-order.toml`).
+@(require_results)
+default_css_order_template :: proc "contextless" () -> string {
+	return _DEFAULT_CSS_ORDER_TEMPLATE
+}
+
+// Return the compile-time embedded canonical JS/TS import order template (`templates/fmt/import-order.toml`).
+@(require_results)
+default_import_order_template :: proc "contextless" () -> string {
+	return _DEFAULT_IMPORT_ORDER_TEMPLATE
+}
+
+// Load a central template from `$XDG_CONFIG_HOME/mimir/<rel_subpath>` (or `$HOME/.config/mimir/<rel_subpath>`),
+// falling back cleanly to `embedded_fallback` (`owned == false`) if missing, unreadable, directory, or oversized.
+// Caller must `delete(content, allocator)` when `owned == true`.
+@(require_results)
+load_central_template :: proc(
+	rel_subpath: string,
+	embedded_fallback: string,
+	allocator: mem.Allocator = context.allocator,
+) -> (
+	content: string,
+	owned: bool,
+) {
+	if len(rel_subpath) == 0 {
+		return embedded_fallback, false
+	}
+
+	central_path := ""
+	has_path := false
+
+	if xdg, xdg_found := os.lookup_env("XDG_CONFIG_HOME", allocator); xdg_found {
+		defer delete(xdg, allocator)
+		if len(xdg) > 0 {
+			if joined, err := os.join_path({xdg, "mimir", rel_subpath}, allocator); err == .None {
+				central_path = joined
+				has_path = true
+			}
+		}
+	}
+
+	if !has_path {
+		if home, home_found := os.lookup_env("HOME", allocator); home_found {
+			defer delete(home, allocator)
+			if len(home) > 0 {
+				if joined, err := os.join_path({home, ".config", "mimir", rel_subpath}, allocator); err == .None {
+					central_path = joined
+					has_path = true
+				}
+			}
+		}
+	}
+
+	if !has_path {
+		return embedded_fallback, false
+	}
+	defer delete(central_path, allocator)
+
+	fi, stat_err := os.stat(central_path, allocator)
+	if stat_err != nil {
+		return embedded_fallback, false
+	}
+	defer os.file_info_delete(fi, allocator)
+
+	if fi.type == .Directory || fi.size > MAX_CONFIG_FILE_BYTES {
+		return embedded_fallback, false
+	}
+
+	raw, read_err := os.read_entire_file(central_path, allocator)
+	if read_err != nil {
+		return embedded_fallback, false
+	}
+	return string(raw), true
+}
+
 // Sync status of a project-local Mimir-managed template compared against the latest repo template.
 Managed_Template_Status :: enum u8 {
 	Up_To_Date       = 0,

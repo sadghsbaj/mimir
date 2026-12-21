@@ -13,7 +13,10 @@ import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
+import css_props "mimir_css:props"
 import ir "mimir_fmt:ir"
+import fmt_js "mimir_fmt:js"
+import fmt_order "mimir_fmt:order"
 import config "../config"
 import mimir_fmt "../fmt"
 import workspace "../workspace"
@@ -51,11 +54,31 @@ _Fmt_File_Result :: struct {
 	status:  _Fmt_File_Status,
 }
 
+@(private = "package")
+_Loaded_Css_Order :: struct {
+	rel_path: string,
+	cfg:      fmt_order.Css_Order_Config,
+}
+
+@(private = "package")
+_Loaded_Import_Order :: struct {
+	rel_path: string,
+	cfg:      fmt_js.Import_Order_Config,
+}
+
+@(private = "package")
+_Fmt_Order_Registry :: struct {
+	css_orders:    [dynamic]_Loaded_Css_Order,
+	import_orders: [dynamic]_Loaded_Import_Order,
+}
+
 @(private = "file")
 _Fmt_Pool_Shared :: struct {
 	targets:   []_Fmt_Target,
 	results:   []_Fmt_File_Result,
 	overrides: []config.Override_Rule,
+	order_reg: ^_Fmt_Order_Registry,
+	fmt_cfg:   config.Fmt_Config,
 	base_opts: ir.Format_Options,
 	mode:      _Fmt_Mode,
 	next_idx:  int, // atomic cursor across all workers
@@ -77,13 +100,18 @@ _FMT_AUTO_MAX_WORKERS :: 8
 @(private = "file")
 _FMT_FALLBACK_CORES :: 4
 
-// Handle `mimir fmt [paths...] [--check] [--write] [--diff] [--stdin <filename>] [--config <path>] [--threads <N>] [--json]`.
+// Handle `mimir fmt [paths...] [--check] [--write] [--diff] [--stdin <filename>] [--config <path>] [--threads <N>] [--json]`
+// and `mimir fmt order <diff|sync> [flags]`.
 @(private = "package", require_results)
 _cmd_fmt :: proc(
 	args: []string,
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
+	if len(args) > 0 && args[0] == "order" {
+		return _cmd_fmt_order(args[1:], io_ctx, allocator)
+	}
+
 	explicit_cfg := ""
 	stdin_filename := ""
 	has_stdin := false
@@ -235,6 +263,13 @@ _cmd_fmt :: proc(
 		return .Usage_Or_Config
 	}
 
+	// Load & strictly validate all linked css_order / import_order files ONCE before formatting.
+	order_reg, order_code := _load_and_validate_fmt_orders(&cfg, io_ctx, json_mode, emit_notices = true, allocator = allocator)
+	defer _fmt_order_registry_destroy(&order_reg)
+	if order_code != .Ok {
+		return order_code
+	}
+
 	base_opts := mimir_fmt.options_from_config(cfg.fmt)
 	effective_threads := threads_override if has_threads_override else cfg.workspace.threads
 
@@ -250,6 +285,8 @@ _cmd_fmt :: proc(
 			mode,
 			json_mode,
 			base_opts,
+			cfg.fmt,
+			&order_reg,
 			norm_root,
 			cfg.overrides,
 			io_ctx,
@@ -312,6 +349,8 @@ _cmd_fmt :: proc(
 		targets   = targets[:],
 		results   = results,
 		overrides = cfg.overrides,
+		order_reg = &order_reg,
+		fmt_cfg   = cfg.fmt,
 		base_opts = base_opts,
 		mode      = mode,
 	}
@@ -454,6 +493,8 @@ _run_fmt_stdin :: proc(
 	mode: _Fmt_Mode,
 	json_mode: bool,
 	base_opts: ir.Format_Options,
+	fmt_cfg: config.Fmt_Config,
+	order_reg: ^_Fmt_Order_Registry,
 	norm_root: string,
 	overrides: []config.Override_Rule,
 	io_ctx: Run_IO,
@@ -495,6 +536,9 @@ _run_fmt_stdin :: proc(
 	}
 	rel_stdin := _fmt_strip_dot_slash(_fmt_rel_or_orig_path(norm_root, norm_name))
 	opts := mimir_fmt.apply_config_overrides(base_opts, rel_stdin, overrides)
+	css_ord_path, imp_ord_path := mimir_fmt.resolve_order_paths(fmt_cfg, rel_stdin, overrides)
+	css_ord := _fmt_order_registry_find_css(order_reg, css_ord_path)
+	imp_ord := _fmt_order_registry_find_import(order_reg, imp_ord_path)
 
 	if !utf8.valid_string(src) {
 		sf_bad, _ := source.from_string(sp.SOURCE_ID_FIRST, stdin_filename, "", {})
@@ -523,7 +567,7 @@ _run_fmt_stdin :: proc(
 	}
 	defer diag.bag_destroy(&diags)
 
-	res := mimir_fmt.format_source(src, kind, opts, &out_arena, &diags, sp.SOURCE_ID_FIRST, allocator)
+	res := mimir_fmt.format_source(src, kind, opts, &out_arena, &diags, sp.SOURCE_ID_FIRST, allocator, nil, css_ord, imp_ord)
 	sf, _ := source.from_string(sp.SOURCE_ID_FIRST, stdin_filename, src, {})
 
 	if !res.ok {
@@ -862,11 +906,25 @@ _fmt_worker_entry :: proc(data: rawptr) {
 		}
 
 		file_opts := mimir_fmt.apply_config_overrides(shared.base_opts, target.rel_path, shared.overrides)
+		css_ord_path, imp_ord_path := mimir_fmt.resolve_order_paths(shared.fmt_cfg, target.rel_path, shared.overrides)
+		css_ord := _fmt_order_registry_find_css(shared.order_reg, css_ord_path)
+		imp_ord := _fmt_order_registry_find_import(shared.order_reg, imp_ord_path)
 
 		local_diags: diag.Diag_Bag
 		_ = diag.bag_init(&local_diags, diag.Bag_Options{unlimited = true}, scratch_alloc)
 
-		res := mimir_fmt.format_source(src, target.kind, file_opts, &scratch, &local_diags, sid, scratch_alloc, &fmt_scratch)
+		res := mimir_fmt.format_source(
+			src,
+			target.kind,
+			file_opts,
+			&scratch,
+			&local_diags,
+			sid,
+			scratch_alloc,
+			&fmt_scratch,
+			css_ord,
+			imp_ord,
+		)
 		if !res.ok {
 			if _worker_ensure_persist(w) {
 				p_alloc := arena.allocator(&w.persist_arena)
@@ -1098,4 +1156,1117 @@ _fmt_strip_dot_slash :: proc "contextless" (path: string) -> string {
 		p = p[2:]
 	}
 	return p
+}
+
+// =============================================================================
+// Order File Preloading, Validation & X9201 Notice
+// =============================================================================
+
+@(private = "package")
+_fmt_order_registry_destroy :: proc(reg: ^_Fmt_Order_Registry) {
+	if reg == nil {
+		return
+	}
+	for &entry in reg.css_orders {
+		fmt_order.css_order_destroy(&entry.cfg)
+	}
+	delete(reg.css_orders)
+	for &entry in reg.import_orders {
+		fmt_js.import_order_destroy(&entry.cfg)
+	}
+	delete(reg.import_orders)
+	reg^ = {}
+}
+
+@(private = "file", require_results)
+_fmt_order_registry_find_css :: proc "contextless" (
+	reg: ^_Fmt_Order_Registry,
+	rel_path: string,
+) -> ^fmt_order.Css_Order_Config {
+	if reg == nil || len(rel_path) == 0 {
+		return nil
+	}
+	for i in 0 ..< len(reg.css_orders) {
+		if reg.css_orders[i].rel_path == rel_path {
+			return &reg.css_orders[i].cfg
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+_fmt_order_registry_find_import :: proc "contextless" (
+	reg: ^_Fmt_Order_Registry,
+	rel_path: string,
+) -> ^fmt_js.Import_Order_Config {
+	if reg == nil || len(rel_path) == 0 {
+		return nil
+	}
+	for i in 0 ..< len(reg.import_orders) {
+		if reg.import_orders[i].rel_path == rel_path {
+			return &reg.import_orders[i].cfg
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+_str_list_contains :: proc "contextless" (items: []string, target: string) -> bool {
+	for s in items {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+// Emit ONE compact AI-first notice[X9201] to stderr when css_order omits standard CSS properties.
+@(private = "file")
+_emit_css_order_outdated_notice :: proc(
+	w: io.Writer,
+	rel_path: string,
+	diff: ^fmt_order.Css_Order_Diff,
+) {
+	if diff == nil || len(diff.missing) == 0 {
+		return
+	}
+	n_buf: [24]u8 = ---
+	_ = _write_str(w, "notice[X9201] ")
+	_ = _write_str(w, rel_path)
+	_ = _write_str(w, ": ")
+	_ = _write_str(w, strconv.write_int(n_buf[:], i64(len(diff.missing)), 10))
+	_ = _write_str(w, " new CSS properties missing (")
+	sample_n := min(len(diff.missing), 3)
+	for i in 0 ..< sample_n {
+		if i > 0 {
+			_ = _write_str(w, ", ")
+		}
+		_ = _write_str(w, diff.missing[i].prop_name)
+	}
+	if len(diff.missing) > 3 {
+		_ = _write_str(w, ", ...")
+	}
+	_ = _write_str(w, ") -> run 'mimir fmt order diff' or 'mimir fmt order sync'\n")
+}
+
+// Load and strictly validate all configured `[fmt]` and `[overrides.fmt]` css_order & import_order files.
+// Fails fast with Exit_Code.Usage_Or_Config (2) if any linked order file is missing or invalid.
+@(private = "package", require_results)
+_load_and_validate_fmt_orders :: proc(
+	cfg: ^config.Config,
+	io_ctx: Run_IO,
+	json_mode: bool,
+	emit_notices: bool,
+	allocator: mem.Allocator,
+) -> (
+	reg: _Fmt_Order_Registry,
+	code: Exit_Code,
+) {
+	if cfg == nil || !cfg.has_fmt {
+		return reg, .Ok
+	}
+
+	css_paths, cp_err := make([dynamic]string, 0, 2, allocator)
+	if cp_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return reg, .IO_Error
+	}
+	defer delete(css_paths)
+
+	imp_paths, ip_err := make([dynamic]string, 0, 2, allocator)
+	if ip_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return reg, .IO_Error
+	}
+	defer delete(imp_paths)
+
+	if len(cfg.fmt.css_order) > 0 {
+		if _, err := append(&css_paths, cfg.fmt.css_order); err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return reg, .IO_Error
+		}
+	}
+	if len(cfg.fmt.import_order) > 0 {
+		if _, err := append(&imp_paths, cfg.fmt.import_order); err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return reg, .IO_Error
+		}
+	}
+
+	for rule in cfg.overrides {
+		if !rule.has_fmt {
+			continue
+		}
+		if rule.fmt.has_css_order && len(rule.fmt.css_order) > 0 && !_str_list_contains(css_paths[:], rule.fmt.css_order) {
+			if _, err := append(&css_paths, rule.fmt.css_order); err != .None {
+				_write_err_line(io_ctx.stderr, "error: out of memory")
+				return reg, .IO_Error
+			}
+		}
+		if rule.fmt.has_import_order && len(rule.fmt.import_order) > 0 && !_str_list_contains(imp_paths[:], rule.fmt.import_order) {
+			if _, err := append(&imp_paths, rule.fmt.import_order); err != .None {
+				_write_err_line(io_ctx.stderr, "error: out of memory")
+				return reg, .IO_Error
+			}
+		}
+	}
+
+	if len(css_paths) == 0 && len(imp_paths) == 0 {
+		return reg, .Ok
+	}
+
+	if len(css_paths) > 0 {
+		c_list, err := make([dynamic]_Loaded_Css_Order, 0, len(css_paths), allocator)
+		if err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return reg, .IO_Error
+		}
+		reg.css_orders = c_list
+	}
+	if len(imp_paths) > 0 {
+		i_list, err := make([dynamic]_Loaded_Import_Order, 0, len(imp_paths), allocator)
+		if err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return reg, .IO_Error
+		}
+		reg.import_orders = i_list
+	}
+
+	// Reusable scratch arena across all order-file TOML parses.
+	order_scratch: arena.Arena
+	if a_err := arena.init(&order_scratch, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 512 * mem.Kilobyte,
+		commit_size  = 64 * mem.Kilobyte,
+	}); a_err != nil {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return reg, .IO_Error
+	}
+	defer arena.destroy(&order_scratch)
+
+	for rel in css_paths {
+		abs_path, abs_owned, abs_ok := _resolve_path_from_dir(cfg.project_root, rel, allocator)
+		if !abs_ok {
+			_write_err_line(io_ctx.stderr, "error: failed to resolve css_order path '", rel, "'")
+			return reg, .IO_Error
+		}
+		defer if abs_owned {
+			delete(abs_path, allocator)
+		}
+
+		if !os.exists(abs_path) || os.is_directory(abs_path) {
+			_write_err_line(
+				io_ctx.stderr,
+				"error: css_order file not found: '",
+				rel,
+				"'; run 'mimir init' or 'mimir fmt order sync --reset'",
+			)
+			return reg, .Usage_Or_Config
+		}
+
+		raw, r_err := os.read_entire_file(abs_path, allocator)
+		if r_err != nil {
+			_write_err_line(io_ctx.stderr, "error: failed to read css_order file '", rel, "': ", os.error_string(r_err))
+			return reg, .IO_Error
+		}
+		defer delete(raw, allocator)
+
+		arena.reset(&order_scratch)
+		css_cfg, bag, sf, ok := fmt_order.parse_css_order(rel, string(raw), allocator, &order_scratch)
+		defer diag.bag_destroy(&bag)
+		defer source.destroy(&sf)
+		if !ok {
+			fmt_order.css_order_destroy(&css_cfg)
+			if len(bag.items) > 0 {
+				if json_mode {
+					_ = diag.format_bag_jsonl(io_ctx.stdout, &bag, &sf)
+				} else {
+					_ = diag.format_bag_compact(io_ctx.stderr, &bag, &sf)
+				}
+			} else {
+				_write_err_line(io_ctx.stderr, "error: invalid css_order file '", rel, "'")
+			}
+			return reg, .Usage_Or_Config
+		}
+
+		if emit_notices {
+			diff := fmt_order.compute_css_order_diff(&css_cfg, allocator)
+			if len(diff.missing) > 0 {
+				_emit_css_order_outdated_notice(io_ctx.stderr, rel, &diff)
+			}
+			fmt_order.css_order_diff_destroy(&diff)
+		}
+
+		if _, a_err := append(&reg.css_orders, _Loaded_Css_Order{
+			rel_path = rel,
+			cfg      = css_cfg,
+		}); a_err != .None {
+			fmt_order.css_order_destroy(&css_cfg)
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return reg, .IO_Error
+		}
+	}
+
+	for rel in imp_paths {
+		abs_path, abs_owned, abs_ok := _resolve_path_from_dir(cfg.project_root, rel, allocator)
+		if !abs_ok {
+			_write_err_line(io_ctx.stderr, "error: failed to resolve import_order path '", rel, "'")
+			return reg, .IO_Error
+		}
+		defer if abs_owned {
+			delete(abs_path, allocator)
+		}
+
+		if !os.exists(abs_path) || os.is_directory(abs_path) {
+			_write_err_line(
+				io_ctx.stderr,
+				"error: import_order file not found: '",
+				rel,
+				"'; run 'mimir init' or 'mimir fmt order sync --reset'",
+			)
+			return reg, .Usage_Or_Config
+		}
+
+		raw, r_err := os.read_entire_file(abs_path, allocator)
+		if r_err != nil {
+			_write_err_line(io_ctx.stderr, "error: failed to read import_order file '", rel, "': ", os.error_string(r_err))
+			return reg, .IO_Error
+		}
+		defer delete(raw, allocator)
+
+		imp_cfg, bag, sf, ok := fmt_js.parse_import_order(rel, string(raw), allocator)
+		defer diag.bag_destroy(&bag)
+		defer source.destroy(&sf)
+		if !ok {
+			fmt_js.import_order_destroy(&imp_cfg)
+			if len(bag.items) > 0 {
+				if json_mode {
+					_ = diag.format_bag_jsonl(io_ctx.stdout, &bag, &sf)
+				} else {
+					_ = diag.format_bag_compact(io_ctx.stderr, &bag, &sf)
+				}
+			} else {
+				_write_err_line(io_ctx.stderr, "error: invalid import_order file '", rel, "'")
+			}
+			return reg, .Usage_Or_Config
+		}
+
+		if _, a_err := append(&reg.import_orders, _Loaded_Import_Order{
+			rel_path = rel,
+			cfg      = imp_cfg,
+		}); a_err != .None {
+			fmt_js.import_order_destroy(&imp_cfg)
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return reg, .IO_Error
+		}
+	}
+
+	return reg, .Ok
+}
+
+// =============================================================================
+// Subcommands: `mimir fmt order diff` & `mimir fmt order sync`
+// =============================================================================
+
+@(private = "file", require_results)
+_managed_status_str :: proc "contextless" (s: config.Managed_Template_Status) -> string {
+	switch s {
+	case .Up_To_Date:
+		return "up-to-date"
+	case .Clean_Outdated:
+		return "clean-outdated"
+	case .Modified_By_User:
+		return "modified"
+	case .Unmanaged:
+		return "unmanaged"
+	}
+	return "unmanaged"
+}
+
+@(private = "file", require_results)
+_write_fmt_order_help :: proc(w: io.Writer) -> io.Error {
+	_write_str(w, "usage: mimir fmt order <diff|sync> [flags]\n") or_return
+	_write_str(w, "Inspect or synchronize managed CSS/import order templates.\n") or_return
+	_write_str(w, "subcommands:\n") or_return
+	_write_str(w, "  diff [--json] [--config <path>]\n") or_return
+	_write_str(w, "       List missing standard CSS properties and template status\n") or_return
+	_write_str(w, "  sync [--dry-run] [--merge] [--reset] [--yes] [--config <path>]\n") or_return
+	_write_str(w, "       Upgrade unmodified templates 1:1, semantically --merge missing CSS props, or --reset\n") or_return
+	return .None
+}
+
+@(private = "file", require_results)
+_cmd_fmt_order :: proc(
+	args: []string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	if len(args) == 0 {
+		_write_err_line(io_ctx.stderr, "error: expected 'diff' or 'sync' after 'mimir fmt order'; usage: mimir fmt order <diff|sync> [flags]")
+		return .Usage_Or_Config
+	}
+	sub := args[0]
+	if sub == "-h" || sub == "--help" {
+		return .IO_Error if _write_fmt_order_help(io_ctx.stdout) != .None else .Ok
+	}
+	if sub == "diff" {
+		return _cmd_fmt_order_diff(args[1:], io_ctx, allocator)
+	}
+	if sub == "sync" {
+		return _cmd_fmt_order_sync(args[1:], io_ctx, allocator)
+	}
+	_write_err_line(io_ctx.stderr, "error: unknown subcommand '", sub, "' for 'mimir fmt order'; expected 'diff' or 'sync'")
+	return .Usage_Or_Config
+}
+
+@(private = "file", require_results)
+_load_fmt_order_project_config :: proc(
+	explicit_cfg: string,
+	json_mode: bool,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> (
+	cfg: config.Config,
+	code: Exit_Code,
+) {
+	resolved_cfg, cfg_owned, cfg_res_ok := _resolve_path_from_dir(io_ctx.cwd, explicit_cfg, allocator)
+	if !cfg_res_ok {
+		_write_err_line(io_ctx.stderr, "error: failed to resolve config path")
+		return cfg, .IO_Error
+	}
+	defer if cfg_owned {
+		delete(resolved_cfg, allocator)
+	}
+
+	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
+	loaded, cfg_status := config.load_config_discover(start_dir, resolved_cfg, allocator)
+	cfg = loaded
+
+	switch cfg_status {
+	case .Not_Found:
+		_write_err_line(io_ctx.stderr, "error: mimir.toml not found; run 'mimir init' or pass '--config <path>'")
+		return cfg, .Usage_Or_Config
+	case .IO_Error:
+		_write_err_line(io_ctx.stderr, "error: failed to read configuration file")
+		if len(cfg.diags.items) > 0 {
+			_ = diag.format_bag_compact(io_ctx.stderr, &cfg.diags, &cfg.sf)
+		}
+		return cfg, .IO_Error
+	case .Too_Large, .Invalid:
+		fmt_err := diag.format_bag_jsonl(io_ctx.stdout, &cfg.diags, &cfg.sf) if json_mode else diag.format_bag_compact(io_ctx.stdout, &cfg.diags, &cfg.sf)
+		if fmt_err != .None {
+			return cfg, .IO_Error
+		}
+		return cfg, .Diag_Error
+	case .Ok:
+	}
+
+	if !cfg.has_fmt {
+		_write_err_line(io_ctx.stderr, "error: [fmt] section not configured in mimir.toml")
+		return cfg, .Usage_Or_Config
+	}
+
+	return cfg, .Ok
+}
+
+// Handle `mimir fmt order diff [--json] [--config <path>]`.
+@(private = "file", require_results)
+_cmd_fmt_order_diff :: proc(
+	args: []string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	json_mode := false
+	explicit_cfg := ""
+
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			return .IO_Error if _write_fmt_order_help(io_ctx.stdout) != .None else .Ok
+		}
+		if arg == "--json" {
+			json_mode = true
+			continue
+		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
+			if !ok {
+				_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty file path")
+				return .Usage_Or_Config
+			}
+			explicit_cfg = val
+			continue
+		}
+		if len(arg) > 0 && arg[0] == '-' {
+			_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "' for 'mimir fmt order diff'")
+		} else {
+			_write_err_line(io_ctx.stderr, "error: unexpected argument '", arg, "' for 'mimir fmt order diff'")
+		}
+		return .Usage_Or_Config
+	}
+
+	cfg, cfg_code := _load_fmt_order_project_config(explicit_cfg, json_mode, io_ctx, allocator)
+	defer config.config_destroy(&cfg)
+	if cfg_code != .Ok {
+		return cfg_code
+	}
+
+	rel_path := cfg.fmt.css_order
+	if len(rel_path) == 0 {
+		_write_err_line(io_ctx.stderr, `error: [fmt].css_order is disabled ("") in mimir.toml`)
+		return .Usage_Or_Config
+	}
+
+	abs_path, abs_owned, abs_ok := _resolve_path_from_dir(cfg.project_root, rel_path, allocator)
+	if !abs_ok {
+		_write_err_line(io_ctx.stderr, "error: failed to resolve css_order path '", rel_path, "'")
+		return .IO_Error
+	}
+	defer if abs_owned {
+		delete(abs_path, allocator)
+	}
+
+	if !os.exists(abs_path) || os.is_directory(abs_path) {
+		_write_err_line(io_ctx.stderr, "error: css_order file not found: '", rel_path, "'")
+		return .Usage_Or_Config
+	}
+
+	raw, r_err := os.read_entire_file(abs_path, allocator)
+	if r_err != nil {
+		_write_err_line(io_ctx.stderr, "error: failed to read css_order file '", rel_path, "': ", os.error_string(r_err))
+		return .IO_Error
+	}
+	defer delete(raw, allocator)
+	raw_str := string(raw)
+
+	css_cfg, bag, sf, ok := fmt_order.parse_css_order(rel_path, raw_str, allocator)
+	defer fmt_order.css_order_destroy(&css_cfg)
+	defer diag.bag_destroy(&bag)
+	defer source.destroy(&sf)
+	if !ok {
+		if len(bag.items) > 0 {
+			if json_mode {
+				_ = diag.format_bag_jsonl(io_ctx.stdout, &bag, &sf)
+			} else {
+				_ = diag.format_bag_compact(io_ctx.stderr, &bag, &sf)
+			}
+		} else {
+			_write_err_line(io_ctx.stderr, "error: invalid css_order file '", rel_path, "'")
+		}
+		return .Usage_Or_Config
+	}
+
+	diff := fmt_order.compute_css_order_diff(&css_cfg, allocator)
+	defer fmt_order.css_order_diff_destroy(&diff)
+
+	latest_tpl, latest_owned := config.load_central_template(
+		"fmt/css-order.toml",
+		config.default_css_order_template(),
+		allocator,
+	)
+	defer if latest_owned {
+		delete(latest_tpl, allocator)
+	}
+	tpl_status := config.inspect_managed_template(raw_str, latest_tpl)
+	status_str := _managed_status_str(tpl_status)
+
+	if json_mode {
+		if _write_order_diff_json(io_ctx.stdout, rel_path, status_str, &diff) != .None {
+			return .IO_Error
+		}
+		return .Ok
+	}
+
+	if _write_order_diff_compact(io_ctx.stdout, rel_path, tpl_status, status_str, &diff) != .None {
+		return .IO_Error
+	}
+	return .Ok
+}
+
+@(private = "file", require_results)
+_write_order_diff_compact :: proc(
+	w: io.Writer,
+	rel_path: string,
+	tpl_status: config.Managed_Template_Status,
+	status_str: string,
+	diff: ^fmt_order.Css_Order_Diff,
+) -> io.Error {
+	m_buf: [24]u8 = ---
+	t_buf: [24]u8 = ---
+	_write_str(w, "css_order: ") or_return
+	_write_str(w, rel_path) or_return
+	_write_str(w, " (status=") or_return
+	_write_str(w, status_str) or_return
+	_write_str(w, ", missing=") or_return
+	_write_str(w, strconv.write_int(m_buf[:], i64(len(diff.missing)), 10)) or_return
+	_write_str(w, ", total=") or_return
+	_write_str(w, strconv.write_int(t_buf[:], i64(css_props.CSS_PROP_COUNT), 10)) or_return
+	_write_str(w, ")\n") or_return
+
+	if len(diff.missing) == 0 {
+		_write_str(w, "ok: all standard CSS properties are present\n") or_return
+		return .None
+	}
+
+	for m in diff.missing {
+		_write_str(w, "  + ") or_return
+		_write_str(w, m.prop_name) or_return
+		_write_str(w, " (") or_return
+		_write_str(w, css_props.group_name(m.group)) or_return
+		_write_str(w, "/") or_return
+		_write_str(w, css_props.subgroup_name(m.subgroup)) or_return
+		_write_str(w, " -> ") or_return
+		if m.target_group_idx >= 0 {
+			_write_str(w, m.target_group_name) or_return
+			if len(m.insert_after_prop) > 0 {
+				_write_str(w, " after ") or_return
+				_write_str(w, m.insert_after_prop) or_return
+			} else {
+				_write_str(w, " at start") or_return
+			}
+		} else {
+			_write_str(w, "new group ") or_return
+			_write_str(w, m.target_group_name) or_return
+		}
+		_write_str(w, ")\n") or_return
+	}
+
+	if tpl_status == .Clean_Outdated {
+		_write_str(w, "hint: run 'mimir fmt order sync' for a clean 1:1 template upgrade\n") or_return
+	} else {
+		_write_str(w, "hint: run 'mimir fmt order sync --merge' to insert missing properties or 'mimir fmt order sync --reset' to reset\n") or_return
+	}
+	return .None
+}
+
+@(private = "file", require_results)
+_write_order_diff_json :: proc(
+	w: io.Writer,
+	rel_path: string,
+	status_str: string,
+	diff: ^fmt_order.Css_Order_Diff,
+) -> io.Error {
+	n_buf: [24]u8 = ---
+	t_buf: [24]u8 = ---
+	_write_str(w, `{"file":`) or_return
+	_write_json_string(w, rel_path) or_return
+	_write_str(w, `,"status":`) or_return
+	_write_json_string(w, status_str) or_return
+	_write_str(w, `,"total":`) or_return
+	_write_str(w, strconv.write_int(t_buf[:], i64(css_props.CSS_PROP_COUNT), 10)) or_return
+	_write_str(w, `,"missing_count":`) or_return
+	_write_str(w, strconv.write_int(n_buf[:], i64(len(diff.missing)), 10)) or_return
+	_write_str(w, `,"missing":[`) or_return
+
+	for m, i in diff.missing {
+		if i > 0 {
+			_write_str(w, ",") or_return
+		}
+		_write_str(w, `{"property":`) or_return
+		_write_json_string(w, m.prop_name) or_return
+		_write_str(w, `,"group":`) or_return
+		_write_json_string(w, css_props.group_name(m.group)) or_return
+		_write_str(w, `,"subgroup":`) or_return
+		_write_json_string(w, css_props.subgroup_name(m.subgroup)) or_return
+		_write_str(w, `,"target_group":`) or_return
+		_write_json_string(w, m.target_group_name) or_return
+		_write_str(w, `,"insert_after":`) or_return
+		_write_json_string(w, m.insert_after_prop) or_return
+		_write_str(w, `,"reason":`) or_return
+		_write_json_string(w, m.reason) or_return
+		_write_str(w, "}") or_return
+	}
+
+	_write_str(w, "]}\n") or_return
+	return .None
+}
+
+// Handle `mimir fmt order sync [--dry-run] [--merge] [--reset] [--yes] [--config <path>]`.
+@(private = "file", require_results)
+_cmd_fmt_order_sync :: proc(
+	args: []string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	dry_run := false
+	do_merge := false
+	do_reset := false
+	explicit_cfg := ""
+
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			return .IO_Error if _write_fmt_order_help(io_ctx.stdout) != .None else .Ok
+		}
+		if arg == "--dry-run" {
+			dry_run = true
+			continue
+		}
+		if arg == "--merge" {
+			do_merge = true
+			continue
+		}
+		if arg == "--reset" {
+			do_reset = true
+			continue
+		}
+		if arg == "--yes" {
+			// Accepted for non-interactive scripting/agent ergonomics.
+			continue
+		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
+			if !ok {
+				_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty file path")
+				return .Usage_Or_Config
+			}
+			explicit_cfg = val
+			continue
+		}
+		if len(arg) > 0 && arg[0] == '-' {
+			_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "' for 'mimir fmt order sync'")
+		} else {
+			_write_err_line(io_ctx.stderr, "error: unexpected argument '", arg, "' for 'mimir fmt order sync'")
+		}
+		return .Usage_Or_Config
+	}
+
+	if do_merge && do_reset {
+		_write_err_line(io_ctx.stderr, "error: '--merge' and '--reset' cannot be combined")
+		return .Usage_Or_Config
+	}
+
+	cfg, cfg_code := _load_fmt_order_project_config(explicit_cfg, false, io_ctx, allocator)
+	defer config.config_destroy(&cfg)
+	if cfg_code != .Ok {
+		return cfg_code
+	}
+
+	has_css := len(cfg.fmt.css_order) > 0
+	has_imp := len(cfg.fmt.import_order) > 0
+	if !has_css && !has_imp {
+		_write_err_line(io_ctx.stderr, `error: neither [fmt].css_order nor [fmt].import_order is configured in mimir.toml`)
+		return .Usage_Or_Config
+	}
+
+	// Case 1: --reset -> unconditionally write stamped latest template(s).
+	if do_reset {
+		if has_css {
+			code := _reset_single_order_template(
+				cfg.project_root,
+				cfg.fmt.css_order,
+				"fmt/css-order.toml",
+				config.default_css_order_template(),
+				dry_run,
+				io_ctx,
+				allocator,
+			)
+			if code != .Ok {
+				return code
+			}
+		}
+		if has_imp {
+			code := _reset_single_order_template(
+				cfg.project_root,
+				cfg.fmt.import_order,
+				"fmt/import-order.toml",
+				config.default_import_order_template(),
+				dry_run,
+				io_ctx,
+				allocator,
+			)
+			if code != .Ok {
+				return code
+			}
+		}
+		return .Ok
+	}
+
+	// Case 2: --merge -> semantic insertion of missing CSS properties only.
+	if do_merge {
+		if !has_css {
+			_write_err_line(io_ctx.stderr, `error: [fmt].css_order is disabled ("") in mimir.toml; nothing to merge`)
+			return .Usage_Or_Config
+		}
+		return _merge_css_order_file(cfg.project_root, cfg.fmt.css_order, dry_run, io_ctx, allocator)
+	}
+
+	// Case 3: Default sync -> inspect configured order files via SHA-256 managed template header.
+	// Inspect all configured files before writing so customized files are never partially overwritten.
+	_Sync_Item :: struct {
+		rel_path:   string,
+		abs_path:   string,
+		abs_owned:  bool,
+		latest_tpl: string,
+		tpl_owned:  bool,
+		proj_raw:   []u8,
+		status:     config.Managed_Template_Status,
+		is_css:     bool,
+	}
+
+	items: [2]_Sync_Item
+	item_count := 0
+	defer for i in 0 ..< item_count {
+		if items[i].abs_owned {
+			delete(items[i].abs_path, allocator)
+		}
+		if items[i].tpl_owned {
+			delete(items[i].latest_tpl, allocator)
+		}
+		if items[i].proj_raw != nil {
+			delete(items[i].proj_raw, allocator)
+		}
+	}
+
+	Target_Spec :: struct {
+		rel_path:    string,
+		rel_subpath: string,
+		embedded:    string,
+		is_css:      bool,
+	}
+	specs: [2]Target_Spec
+	spec_count := 0
+	if has_css {
+		specs[spec_count] = Target_Spec{
+			rel_path    = cfg.fmt.css_order,
+			rel_subpath = "fmt/css-order.toml",
+			embedded    = config.default_css_order_template(),
+			is_css      = true,
+		}
+		spec_count += 1
+	}
+	if has_imp {
+		specs[spec_count] = Target_Spec{
+			rel_path    = cfg.fmt.import_order,
+			rel_subpath = "fmt/import-order.toml",
+			embedded    = config.default_import_order_template(),
+			is_css      = false,
+		}
+		spec_count += 1
+	}
+
+	refused := false
+	for si in 0 ..< spec_count {
+		spec := specs[si]
+		abs_path, abs_owned, abs_ok := _resolve_path_from_dir(cfg.project_root, spec.rel_path, allocator)
+		if !abs_ok {
+			_write_err_line(io_ctx.stderr, "error: failed to resolve path '", spec.rel_path, "'")
+			return .IO_Error
+		}
+
+		if !os.exists(abs_path) || os.is_directory(abs_path) {
+			if abs_owned {
+				delete(abs_path, allocator)
+			}
+			_write_err_line(
+				io_ctx.stderr,
+				"error: order file not found: '",
+				spec.rel_path,
+				"'; run 'mimir init' or 'mimir fmt order sync --reset'",
+			)
+			return .Usage_Or_Config
+		}
+
+		proj_raw, r_err := os.read_entire_file(abs_path, allocator)
+		if r_err != nil {
+			if abs_owned {
+				delete(abs_path, allocator)
+			}
+			_write_err_line(io_ctx.stderr, "error: failed to read '", spec.rel_path, "': ", os.error_string(r_err))
+			return .IO_Error
+		}
+
+		latest_tpl, tpl_owned := config.load_central_template(spec.rel_subpath, spec.embedded, allocator)
+		status := config.inspect_managed_template(string(proj_raw), latest_tpl)
+
+		items[item_count] = _Sync_Item{
+			rel_path   = spec.rel_path,
+			abs_path   = abs_path,
+			abs_owned  = abs_owned,
+			latest_tpl = latest_tpl,
+			tpl_owned  = tpl_owned,
+			proj_raw   = proj_raw,
+			status     = status,
+			is_css     = spec.is_css,
+		}
+		item_count += 1
+
+		if status == .Modified_By_User || status == .Unmanaged {
+			refused = true
+		}
+	}
+
+	if refused {
+		for i in 0 ..< item_count {
+			it := &items[i]
+			if it.status != .Modified_By_User && it.status != .Unmanaged {
+				continue
+			}
+			status_str := _managed_status_str(it.status)
+			if it.is_css {
+				css_cfg, bag, sf, ok := fmt_order.parse_css_order(it.rel_path, string(it.proj_raw), allocator)
+				defer fmt_order.css_order_destroy(&css_cfg)
+				defer diag.bag_destroy(&bag)
+				defer source.destroy(&sf)
+				if ok {
+					diff := fmt_order.compute_css_order_diff(&css_cfg, allocator)
+					defer fmt_order.css_order_diff_destroy(&diff)
+					n_buf: [24]u8 = ---
+					n_str := strconv.write_int(n_buf[:], i64(len(diff.missing)), 10)
+					_write_err_line(
+						io_ctx.stderr,
+						"error: ",
+						it.rel_path,
+						" was customized (",
+						status_str,
+						", ",
+						n_str,
+						" missing CSS properties); refusing to overwrite",
+					)
+				} else {
+					_write_err_line(
+						io_ctx.stderr,
+						"error: ",
+						it.rel_path,
+						" was customized (",
+						status_str,
+						"); refusing to overwrite",
+					)
+				}
+				_write_err_line(
+					io_ctx.stderr,
+					"hint: run 'mimir fmt order diff', 'mimir fmt order sync --merge', or 'mimir fmt order sync --reset'",
+				)
+			} else {
+				_write_err_line(
+					io_ctx.stderr,
+					"error: ",
+					it.rel_path,
+					" was customized (",
+					status_str,
+					"); refusing to overwrite",
+				)
+				_write_err_line(
+					io_ctx.stderr,
+					"hint: run 'mimir fmt order sync --reset' to reset to the canonical template",
+				)
+			}
+		}
+		return .Usage_Or_Config
+	}
+
+	// All configured files are either Up_To_Date or Clean_Outdated -> perform safe 1:1 upgrades.
+	for i in 0 ..< item_count {
+		it := &items[i]
+		switch it.status {
+		case .Up_To_Date:
+			if _write_str(io_ctx.stdout, "ok: ") != .None ||
+				_write_str(io_ctx.stdout, it.rel_path) != .None ||
+				_write_str(io_ctx.stdout, " is up to date\n") != .None {
+				return .IO_Error
+			}
+
+		case .Clean_Outdated:
+			stamped, s_err := config.stamp_managed_template(it.latest_tpl, allocator)
+			if s_err != .None {
+				_write_err_line(io_ctx.stderr, "error: out of memory")
+				return .IO_Error
+			}
+			defer delete(stamped, allocator)
+
+			if dry_run {
+				if _write_str(io_ctx.stdout, "dry-run: would update ") != .None ||
+					_write_str(io_ctx.stdout, it.rel_path) != .None ||
+					_write_str(io_ctx.stdout, " (1:1 template upgrade)\n") != .None {
+					return .IO_Error
+				}
+			} else {
+				if w_err := os.write_entire_file(it.abs_path, stamped); w_err != nil {
+					_write_err_line(io_ctx.stderr, "error: failed to write '", it.rel_path, "': ", os.error_string(w_err))
+					return .IO_Error
+				}
+				if _write_str(io_ctx.stdout, "updated ") != .None ||
+					_write_str(io_ctx.stdout, it.rel_path) != .None ||
+					_write_str(io_ctx.stdout, " (1:1 template upgrade)\n") != .None {
+					return .IO_Error
+				}
+			}
+
+		case .Modified_By_User, .Unmanaged:
+			// Already handled above.
+		}
+	}
+
+	return .Ok
+}
+
+@(private = "file", require_results)
+_reset_single_order_template :: proc(
+	project_root: string,
+	rel_path: string,
+	rel_subpath: string,
+	embedded_fallback: string,
+	dry_run: bool,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	abs_path, abs_owned, abs_ok := _resolve_path_from_dir(project_root, rel_path, allocator)
+	if !abs_ok {
+		_write_err_line(io_ctx.stderr, "error: failed to resolve path '", rel_path, "'")
+		return .IO_Error
+	}
+	defer if abs_owned {
+		delete(abs_path, allocator)
+	}
+
+	latest_tpl, tpl_owned := config.load_central_template(rel_subpath, embedded_fallback, allocator)
+	defer if tpl_owned {
+		delete(latest_tpl, allocator)
+	}
+
+	stamped, s_err := config.stamp_managed_template(latest_tpl, allocator)
+	if s_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(stamped, allocator)
+
+	if dry_run {
+		if _write_str(io_ctx.stdout, "dry-run: would reset ") != .None ||
+			_write_str(io_ctx.stdout, rel_path) != .None ||
+			_write_str(io_ctx.stdout, "\n") != .None {
+			return .IO_Error
+		}
+		return .Ok
+	}
+
+	parent := os.dir(abs_path)
+	if len(parent) > 0 && !os.is_directory(parent) {
+		if mk_err := os.make_directory_all(parent); mk_err != nil {
+			_write_err_line(io_ctx.stderr, "error: failed to create directory for '", rel_path, "': ", os.error_string(mk_err))
+			return .IO_Error
+		}
+	}
+
+	if w_err := os.write_entire_file(abs_path, stamped); w_err != nil {
+		_write_err_line(io_ctx.stderr, "error: failed to write '", rel_path, "': ", os.error_string(w_err))
+		return .IO_Error
+	}
+
+	if _write_str(io_ctx.stdout, "reset ") != .None ||
+		_write_str(io_ctx.stdout, rel_path) != .None ||
+		_write_str(io_ctx.stdout, "\n") != .None {
+		return .IO_Error
+	}
+	return .Ok
+}
+
+@(private = "file", require_results)
+_merge_css_order_file :: proc(
+	project_root: string,
+	rel_path: string,
+	dry_run: bool,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	abs_path, abs_owned, abs_ok := _resolve_path_from_dir(project_root, rel_path, allocator)
+	if !abs_ok {
+		_write_err_line(io_ctx.stderr, "error: failed to resolve path '", rel_path, "'")
+		return .IO_Error
+	}
+	defer if abs_owned {
+		delete(abs_path, allocator)
+	}
+
+	if !os.exists(abs_path) || os.is_directory(abs_path) {
+		_write_err_line(io_ctx.stderr, "error: css_order file not found: '", rel_path, "'; run 'mimir fmt order sync --reset'")
+		return .Usage_Or_Config
+	}
+
+	raw, r_err := os.read_entire_file(abs_path, allocator)
+	if r_err != nil {
+		_write_err_line(io_ctx.stderr, "error: failed to read '", rel_path, "': ", os.error_string(r_err))
+		return .IO_Error
+	}
+	defer delete(raw, allocator)
+	raw_str := string(raw)
+
+	css_cfg, bag, sf, ok := fmt_order.parse_css_order(rel_path, raw_str, allocator)
+	defer fmt_order.css_order_destroy(&css_cfg)
+	defer diag.bag_destroy(&bag)
+	defer source.destroy(&sf)
+	if !ok {
+		if len(bag.items) > 0 {
+			_ = diag.format_bag_compact(io_ctx.stderr, &bag, &sf)
+		} else {
+			_write_err_line(io_ctx.stderr, "error: invalid css_order file '", rel_path, "'")
+		}
+		return .Usage_Or_Config
+	}
+
+	diff := fmt_order.compute_css_order_diff(&css_cfg, allocator)
+	defer fmt_order.css_order_diff_destroy(&diff)
+
+	if len(diff.missing) == 0 {
+		if _write_str(io_ctx.stdout, "ok: ") != .None ||
+			_write_str(io_ctx.stdout, rel_path) != .None ||
+			_write_str(io_ctx.stdout, " is already complete (0 missing CSS properties)\n") != .None {
+			return .IO_Error
+		}
+		return .Ok
+	}
+
+	merged, added, m_ok := fmt_order.merge_missing_css_props(raw_str, &css_cfg, &diff, allocator)
+	if !m_ok {
+		_write_err_line(io_ctx.stderr, "error: failed to semantically merge missing CSS properties into '", rel_path, "'")
+		return .IO_Error
+	}
+	defer delete(merged, allocator)
+
+	// Verify merged output parses strictly cleanly before touching disk.
+	v_cfg, v_bag, v_sf, v_ok := fmt_order.parse_css_order(rel_path, merged, allocator)
+	fmt_order.css_order_destroy(&v_cfg)
+	diag.bag_destroy(&v_bag)
+	source.destroy(&v_sf)
+	if !v_ok {
+		_write_err_line(io_ctx.stderr, "error: merged css_order failed validation; file left untouched")
+		return .IO_Error
+	}
+
+	if !dry_run {
+		if w_err := os.write_entire_file(abs_path, merged); w_err != nil {
+			_write_err_line(io_ctx.stderr, "error: failed to write '", rel_path, "': ", os.error_string(w_err))
+			return .IO_Error
+		}
+	}
+
+	n_buf: [24]u8 = ---
+	prefix := "dry-run: would merge " if dry_run else "merged "
+	if _write_str(io_ctx.stdout, prefix) != .None ||
+		_write_str(io_ctx.stdout, strconv.write_int(n_buf[:], i64(added), 10)) != .None ||
+		_write_str(io_ctx.stdout, " missing CSS properties into ") != .None ||
+		_write_str(io_ctx.stdout, rel_path) != .None ||
+		_write_str(io_ctx.stdout, "\n") != .None {
+		return .IO_Error
+	}
+
+	show_n := min(len(diff.missing), 20)
+	for i in 0 ..< show_n {
+		m := diff.missing[i]
+		if _write_str(io_ctx.stdout, "  + ") != .None ||
+			_write_str(io_ctx.stdout, m.prop_name) != .None ||
+			_write_str(io_ctx.stdout, " -> ") != .None ||
+			_write_str(io_ctx.stdout, m.target_group_name) != .None ||
+			_write_str(io_ctx.stdout, "\n") != .None {
+			return .IO_Error
+		}
+	}
+	if len(diff.missing) > show_n {
+		rem_buf: [24]u8 = ---
+		if _write_str(io_ctx.stdout, "  ... (+") != .None ||
+			_write_str(io_ctx.stdout, strconv.write_int(rem_buf[:], i64(len(diff.missing) - show_n), 10)) != .None ||
+			_write_str(io_ctx.stdout, " more)\n") != .None {
+			return .IO_Error
+		}
+	}
+
+	return .Ok
 }

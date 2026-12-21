@@ -8,8 +8,12 @@ import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
+import fmt_astro "mimir_fmt:astro"
+import fmt_html "mimir_fmt:html"
 import ir "mimir_fmt:ir"
 import fmt_js "mimir_fmt:js"
+import fmt_order "mimir_fmt:order"
+import fmt_svelte "mimir_fmt:svelte"
 import config "../config"
 import workspace "../workspace"
 
@@ -654,4 +658,204 @@ test_scratch_arena_aliasing_guards_and_heap_output :: proc(t: ^testing.T) {
 		testing.expect_value(t, e2, "items.filter(/* keep */ (x) => x.ok)")
 		testing.expect_value(t, arena.total_used(&shared), uint(0))
 	}
+}
+
+@(test)
+test_e2e_css_property_sorting_across_css_html_svelte_astro :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	css_cfg, css_bag, css_sf, css_ok := fmt_order.parse_css_order(
+		"css-order.toml",
+		config.default_css_order_template(),
+		alloc,
+	)
+	defer fmt_order.css_order_destroy(&css_cfg)
+	defer diag.bag_destroy(&css_bag)
+	defer source.destroy(&css_sf)
+	testing.expect(t, css_ok, "canonical embedded css-order.toml must parse cleanly")
+
+	Case :: struct {
+		path: string,
+		src:  string,
+	}
+
+	cases := [4]Case{
+		{
+			path = "styles.css",
+			src  = ".card {\n  color: red;\n  padding: 8px;\n  display: flex;\n  position: relative;\n  --gap: 4px;\n}\n",
+		},
+		{
+			path = "index.html",
+			src  = "<!doctype html>\n<html>\n  <head>\n    <style>\n      .card {\n        color: red;\n        padding: 8px;\n        display: flex;\n        position: relative;\n        --gap: 4px;\n      }\n    </style>\n  </head>\n  <body><div class=\"card\">Hi</div></body>\n</html>\n",
+		},
+		{
+			path = "Card.svelte",
+			src  = "<div class=\"card\">Hi</div>\n\n<style>\n  .card {\n    color: red;\n    padding: 8px;\n    display: flex;\n    position: relative;\n    --gap: 4px;\n  }\n</style>\n",
+		},
+		{
+			path = "Card.astro",
+			src  = "---\nconst title = \"Hi\";\n---\n\n<div class=\"card\">{title}</div>\n\n<style>\n  .card {\n    color: red;\n    padding: 8px;\n    display: flex;\n    position: relative;\n    --gap: 4px;\n  }\n</style>\n",
+		},
+	}
+
+	for c in cases {
+		r1 := format_path(c.src, c.path, ir.DEFAULT_FORMAT_OPTIONS, alloc = alloc, css_order = &css_cfg)
+		testing.expectf(t, r1.ok, "%s: pass 1 must succeed", c.path)
+		defer if len(r1.output) > 0 {
+			delete(r1.output, alloc)
+		}
+
+		// Canonical outside-in logical order: --gap < position < display < padding < color.
+		i_custom := strings.index(r1.output, "--gap: 4px;")
+		i_pos := strings.index(r1.output, "position: relative;")
+		i_disp := strings.index(r1.output, "display: flex;")
+		i_pad := strings.index(r1.output, "padding: 8px;")
+		i_col := strings.index(r1.output, "color: red;")
+
+		testing.expectf(t, i_custom >= 0 && i_pos > i_custom && i_disp > i_pos && i_pad > i_disp && i_col > i_pad,
+			"%s: CSS properties must be sorted in logical outside-in order, got:\n%s", c.path, r1.output)
+
+		// Strict 2nd-pass idempotency.
+		r2 := format_path(r1.output, c.path, ir.DEFAULT_FORMAT_OPTIONS, alloc = alloc, css_order = &css_cfg)
+		defer if len(r2.output) > 0 {
+			delete(r2.output, alloc)
+		}
+		testing.expectf(t, r2.ok, "%s: pass 2 must succeed", c.path)
+		testing.expect_value(t, r2.output, r1.output)
+		testing.expectf(t, !r2.changed, "%s: pass 2 must report changed == false", c.path)
+	}
+
+	// Also prove standalone embedded formatters sort CSS when called directly with css_order (no hook).
+	{
+		r_html := fmt_html.format_html("<style>.a{color:red;position:relative;display:flex;}</style>\n", alloc = alloc, css_order = &css_cfg)
+		defer if len(r_html.output) > 0 {
+			delete(r_html.output, alloc)
+		}
+		testing.expect(t, r_html.ok)
+		testing.expect(t, strings.index(r_html.output, "position: relative;") < strings.index(r_html.output, "display: flex;"))
+		testing.expect(t, strings.index(r_html.output, "display: flex;") < strings.index(r_html.output, "color: red;"))
+
+		r_sv := fmt_svelte.format_svelte("<p>hi</p><style>p{color:red;display:block;position:absolute;}</style>\n", alloc = alloc, css_order = &css_cfg)
+		defer if len(r_sv.output) > 0 {
+			delete(r_sv.output, alloc)
+		}
+		testing.expect(t, r_sv.ok)
+		testing.expect(t, strings.index(r_sv.output, "position: absolute;") < strings.index(r_sv.output, "display: block;"))
+		testing.expect(t, strings.index(r_sv.output, "display: block;") < strings.index(r_sv.output, "color: red;"))
+
+		r_as := fmt_astro.format_astro("<p>hi</p><style>p{color:red;display:block;position:absolute;}</style>\n", alloc = alloc, css_order = &css_cfg)
+		defer if len(r_as.output) > 0 {
+			delete(r_as.output, alloc)
+		}
+		testing.expect(t, r_as.ok)
+		testing.expect(t, strings.index(r_as.output, "position: absolute;") < strings.index(r_as.output, "display: block;"))
+		testing.expect(t, strings.index(r_as.output, "display: block;") < strings.index(r_as.output, "color: red;"))
+	}
+}
+
+@(test)
+test_e2e_import_sorting_across_ts_svelte_astro_and_html :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	imp_cfg, imp_bag, imp_sf, imp_ok := fmt_js.parse_import_order(
+		"import-order.toml",
+		config.default_import_order_template(),
+		alloc,
+	)
+	defer fmt_js.import_order_destroy(&imp_cfg)
+	defer diag.bag_destroy(&imp_bag)
+	defer source.destroy(&imp_sf)
+	testing.expect(t, imp_ok, "canonical embedded import-order.toml must parse cleanly")
+
+	Case :: struct {
+		path: string,
+		src:  string,
+	}
+
+	cases := [4]Case{
+		{
+			path = "app.ts",
+			src  = "import { z, a } from \"./local\";\nimport { foo } from \"@/utils\";\nimport lodash from \"lodash\";\nimport fs from \"node:fs\";\n\nexport const v = [z, a, foo, lodash, fs];\n",
+		},
+		{
+			path = "App.svelte",
+			src  = "<script module lang=\"ts\">\n  import { b, a } from \"./mod\";\n  import path from \"node:path\";\n  export const M = [a, b, path];\n</script>\n\n<script lang=\"ts\">\n  import { z, a } from \"./local\";\n  import { foo } from \"$lib/utils\";\n  import lodash from \"lodash\";\n  import fs from \"node:fs\";\n\n  const v = [z, a, foo, lodash, fs];\n</script>\n\n<p>{v.length}</p>\n",
+		},
+		{
+			path = "Page.astro",
+			src  = "---\nimport { z, a } from \"./local\";\nimport { foo } from \"@/utils\";\nimport lodash from \"lodash\";\nimport fs from \"node:fs\";\n\nconst v = [z, a, foo, lodash, fs];\n---\n\n<p>{v.length}</p>\n",
+		},
+		{
+			path = "index.html",
+			src  = "<!doctype html>\n<html>\n  <body>\n    <script type=\"module\">\n      import { z, a } from \"./local\";\n      import { foo } from \"@/utils\";\n      import lodash from \"lodash\";\n      import fs from \"node:fs\";\n      console.log(z, a, foo, lodash, fs);\n    </script>\n  </body>\n</html>\n",
+		},
+	}
+
+	for c in cases {
+		r1 := format_path(c.src, c.path, ir.DEFAULT_FORMAT_OPTIONS, alloc = alloc, import_order = &imp_cfg)
+		testing.expectf(t, r1.ok, "%s: pass 1 must succeed", c.path)
+		defer if len(r1.output) > 0 {
+			delete(r1.output, alloc)
+		}
+
+		// Canonical order: builtins ("node:fs") < external ("lodash") < framework/alias < sibling ("./local").
+		i_node := strings.index(r1.output, `"node:fs"`)
+		i_ext := strings.index(r1.output, `"lodash"`)
+		i_local := strings.index(r1.output, `"./local"`)
+		testing.expectf(t, i_node >= 0 && i_ext > i_node && i_local > i_ext,
+			"%s: imports must be sorted by group order, got:\n%s", c.path, r1.output)
+		testing.expectf(t, strings.contains(r1.output, "{ a, z }"),
+			"%s: named import specifiers must be sorted, got:\n%s", c.path, r1.output)
+
+		// Strict 2nd-pass idempotency.
+		r2 := format_path(r1.output, c.path, ir.DEFAULT_FORMAT_OPTIONS, alloc = alloc, import_order = &imp_cfg)
+		defer if len(r2.output) > 0 {
+			delete(r2.output, alloc)
+		}
+		testing.expectf(t, r2.ok, "%s: pass 2 must succeed", c.path)
+		testing.expect_value(t, r2.output, r1.output)
+		testing.expectf(t, !r2.changed, "%s: pass 2 must report changed == false", c.path)
+	}
+}
+
+@(test)
+test_resolve_order_paths_overrides :: proc(t: ^testing.T) {
+	base := config.Fmt_Config{
+		css_order    = ".mimir/fmt/css-order.toml",
+		import_order = ".mimir/fmt/import-order.toml",
+	}
+	legacy_files := [1]string{"src/legacy/**"}
+	custom_files := [1]string{"src/custom/**"}
+	overrides := [2]config.Override_Rule{
+		{
+			files   = legacy_files[:],
+			has_fmt = true,
+			fmt     = config.Fmt_Override{
+				has_css_order    = true,
+				css_order        = "",
+				has_import_order = true,
+				import_order     = "",
+			},
+		},
+		{
+			files   = custom_files[:],
+			has_fmt = true,
+			fmt     = config.Fmt_Override{
+				has_css_order = true,
+				css_order     = ".mimir/fmt/custom-css.toml",
+			},
+		},
+	}
+
+	c1, i1 := resolve_order_paths(base, "src/app.ts", overrides[:])
+	testing.expect_value(t, c1, ".mimir/fmt/css-order.toml")
+	testing.expect_value(t, i1, ".mimir/fmt/import-order.toml")
+
+	c2, i2 := resolve_order_paths(base, "src/legacy/old.css", overrides[:])
+	testing.expect_value(t, c2, "")
+	testing.expect_value(t, i2, "")
+
+	c3, i3 := resolve_order_paths(base, "src/custom/theme.css", overrides[:])
+	testing.expect_value(t, c3, ".mimir/fmt/custom-css.toml")
+	testing.expect_value(t, i3, ".mimir/fmt/import-order.toml")
 }
