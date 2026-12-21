@@ -397,6 +397,9 @@ MAX_FRONTIER_SIZE :: 64
 MAX_SELECTOR_MATCH_STEPS :: 16384
 
 @(private = "file")
+MAX_CLASS_EXPR_DEPTH :: 32
+
+@(private = "file")
 Match_Attr :: struct {
 	name_lower: string,
 	value:      string,
@@ -411,9 +414,11 @@ Match_Node :: struct {
 	prev_siblings:     []i32,
 	tag_lower:         string,
 	static_classes:    []string,
+	directive_classes: []string,
 	static_id:         string,
 	attrs:             []Match_Attr,
 	has_dynamic_class: bool,
+	has_expr_class:    bool,
 	has_static_id:     bool,
 	has_dynamic_id:    bool,
 	has_spread:        bool,
@@ -737,51 +742,590 @@ _append_match_node :: proc(
 }
 
 @(private = "file")
+_CLASS_INLINE_CAP :: 16
+
+@(private = "file")
+_Class_Vec :: struct {
+	inline_buf: ^[_CLASS_INLINE_CAP]string,
+	n:          int,
+	dyn:        [dynamic]string,
+	use_dyn:    bool,
+}
+
+@(private = "file")
+_Class_Mark :: struct {
+	static_len: int,
+	cond_len:   int,
+}
+
+@(private = "file")
+_Class_Collector :: struct {
+	idx:        ^_Template_Index,
+	static_cls: _Class_Vec,
+	cond_cls:   _Class_Vec,
+}
+
+@(private = "file", require_results)
+_class_collector_mark :: #force_inline proc "contextless" (c: ^_Class_Collector) -> _Class_Mark {
+	return _Class_Mark{
+		static_len = c.static_cls.n,
+		cond_len   = c.cond_cls.n,
+	}
+}
+
+@(private = "file")
+_class_collector_rollback :: #force_inline proc "contextless" (c: ^_Class_Collector, m: _Class_Mark) {
+	if m.static_len < c.static_cls.n {
+		c.static_cls.n = m.static_len
+	}
+	if m.cond_len < c.cond_cls.n {
+		c.cond_cls.n = m.cond_len
+	}
+}
+
+@(private = "file")
+_class_vec_push :: proc(idx: ^_Template_Index, v: ^_Class_Vec, s: string) {
+	if len(s) == 0 || idx.oom_hit {
+		return
+	}
+	if !v.use_dyn {
+		if v.n < len(v.inline_buf) {
+			v.inline_buf[v.n] = s
+			v.n += 1
+			return
+		}
+		d, err := make([dynamic]string, v.n, _CLASS_INLINE_CAP * 2, idx.alloc)
+		if err != nil {
+			idx.oom_hit = true
+			return
+		}
+		copy(d[:], v.inline_buf[:v.n])
+		v.dyn = d
+		v.use_dyn = true
+	}
+	if v.n < len(v.dyn) {
+		v.dyn[v.n] = s
+		v.n += 1
+		return
+	}
+	if _, err := append(&v.dyn, s); err != nil {
+		idx.oom_hit = true
+		return
+	}
+	v.n += 1
+}
+
+@(private = "file", require_results)
+_is_canonical_decimal_numeric :: #force_inline proc "contextless" (lit: ^js_ast.Numeric_Literal) -> bool {
+	return lit != nil && lit.base == .Decimal && lit.flags == {} && len(lit.raw) > 0 && len(lit.raw) <= 15
+}
+
+@(private = "file")
+_class_collector_push :: #force_inline proc(c: ^_Class_Collector, s: string, conditional: bool) {
+	if conditional {
+		_class_vec_push(c.idx, &c.cond_cls, s)
+	} else {
+		_class_vec_push(c.idx, &c.static_cls, s)
+	}
+}
+
+@(private = "file")
+_split_ws_classes :: proc(c: ^_Class_Collector, s: string, conditional: bool) {
+	i := 0
+	for i < len(s) {
+		for i < len(s) && _is_html_ws(s[i]) {
+			i += 1
+		}
+		start := i
+		for i < len(s) && !_is_html_ws(s[i]) {
+			i += 1
+		}
+		if i > start {
+			_class_collector_push(c, s[start:i], conditional)
+			if c.idx.oom_hit {
+				return
+			}
+		}
+	}
+}
+
+@(private = "file")
+_Static_Truth :: enum u8 {
+	Dynamic,
+	Static_True,
+	Static_False,
+}
+
+// Iteratively unwrap transparent expression wrappers (parens, TS assertions, sequence tail)
+// while counting wrapper depth against `MAX_CLASS_EXPR_DEPTH`.
+@(private = "file", require_results)
+_unwrap_class_expr :: proc "contextless" (expr: js_ast.Expr, depth: int) -> (js_ast.Expr, int, bool) {
+	cur := expr
+	d := depth
+	for cur != nil {
+		if d >= MAX_CLASS_EXPR_DEPTH {
+			return nil, d, false
+		}
+		#partial switch w in cur {
+		case ^js_ast.Paren_Expr:
+			cur = w.expression
+			d += 1
+			continue
+		case ^js_ast.Ts_As_Expr:
+			cur = w.expression
+			d += 1
+			continue
+		case ^js_ast.Ts_Satisfies_Expr:
+			cur = w.expression
+			d += 1
+			continue
+		case ^js_ast.Ts_Non_Null_Expr:
+			cur = w.expression
+			d += 1
+			continue
+		case ^js_ast.Ts_Type_Assertion:
+			cur = w.expression
+			d += 1
+			continue
+		case ^js_ast.Sequence_Expr:
+			if len(w.expressions) == 0 {
+				return nil, d, false
+			}
+			cur = w.expressions[len(w.expressions) - 1]
+			d += 1
+			continue
+		}
+		return cur, d, true
+	}
+	return nil, d, false
+}
+
+@(private = "file", require_results)
+_classify_static_truthiness :: proc "contextless" (expr: js_ast.Expr, depth: int) -> _Static_Truth {
+	cur, d, ok := _unwrap_class_expr(expr, depth)
+	if !ok || cur == nil {
+		return .Dynamic
+	}
+	#partial switch v in cur {
+	case ^js_ast.Boolean_Literal:
+		return .Static_True if v.value else .Static_False
+	case ^js_ast.Null_Literal:
+		return .Static_False
+	case ^js_ast.Ident_Ref:
+		if v.name == "undefined" {
+			return .Static_False
+		}
+		return .Dynamic
+	case ^js_ast.Numeric_Literal:
+		if v.value == 0 || v.value != v.value {
+			return .Static_False
+		}
+		return .Static_True
+	case ^js_ast.String_Literal:
+		return .Static_False if len(string(v.value)) == 0 else .Static_True
+	case ^js_ast.Unary_Expr:
+		#partial switch v.op {
+		case .Void:
+			return .Static_False
+		case .Logical_Not:
+			inner := _classify_static_truthiness(v.argument, d + 1)
+			if inner == .Static_True {
+				return .Static_False
+			}
+			if inner == .Static_False {
+				return .Static_True
+			}
+			return .Dynamic
+		}
+	}
+	return .Dynamic
+}
+
+// Analyze a spread argument `[...arg]` inside a `class:list` array literal.
+// Returns `opaque = true` if the spread iterable cannot be statically decomposed.
+@(private = "file", require_results)
+_analyze_class_spread_array :: proc(
+	c: ^_Class_Collector,
+	expr: js_ast.Expr,
+	conditional: bool,
+	depth: int,
+) -> (opaque: bool) {
+	cur, d, ok := _unwrap_class_expr(expr, depth)
+	if !ok || cur == nil {
+		return true
+	}
+	#partial switch e in cur {
+	case ^js_ast.Array_Expr:
+		return _analyze_class_expr(c, cur, true, conditional, d)
+	case ^js_ast.New_Expr:
+		return _analyze_class_expr(c, cur, true, conditional, d)
+	case ^js_ast.Conditional_Expr:
+		if _analyze_class_spread_array(c, e.consequent, true, d + 1) {
+			return true
+		}
+		return _analyze_class_spread_array(c, e.alternate, true, d + 1)
+	}
+	return true
+}
+
+// Statically analyze an Astro `class:list={expr}` (`allow_clsx = true`) or `class={expr}` /
+// template-literal `` class=`...` `` (`allow_clsx = false`) expression.
+// Unconditional class tokens go into `c.static_cls`, conditional tokens into `c.cond_cls`.
+// Returns `opaque = true` whenever the expression may yield unknown runtime class names.
+@(private = "file", require_results)
+_analyze_class_expr :: proc(
+	c: ^_Class_Collector,
+	expr: js_ast.Expr,
+	allow_clsx: bool,
+	conditional: bool,
+	depth: int,
+) -> (opaque: bool) {
+	if c.idx.oom_hit {
+		return true
+	}
+	cur, d, ok := _unwrap_class_expr(expr, depth)
+	if !ok || cur == nil {
+		return true
+	}
+
+	#partial switch e in cur {
+	case ^js_ast.String_Literal:
+		_split_ws_classes(c, string(e.value), conditional)
+		return false
+
+	case ^js_ast.Template_Literal:
+		n_exprs := len(e.expressions)
+		if n_exprs == 0 {
+			if len(e.quasis) == 1 {
+				if .Cooked_Invalid in e.quasis[0].flags {
+					return true
+				}
+				_split_ws_classes(c, string(e.quasis[0].cooked), conditional)
+			}
+			return false
+		}
+		if len(e.quasis) != n_exprs + 1 {
+			return true
+		}
+		// Verify every quasi is valid and every `${expr}` is whitespace-isolated
+		// (rejects partial token concatenation such as `` `btn-${size}` `` or `` `${a}${b}` ``).
+		for q, qi in e.quasis {
+			if .Cooked_Invalid in q.flags {
+				return true
+			}
+			qs := string(q.cooked)
+			if qi == 0 {
+				if len(qs) > 0 && !_is_html_ws(qs[len(qs) - 1]) {
+					return true
+				}
+			} else if qi == n_exprs {
+				if len(qs) > 0 && !_is_html_ws(qs[0]) {
+					return true
+				}
+			} else {
+				if len(qs) == 0 || !_is_html_ws(qs[0]) || !_is_html_ws(qs[len(qs) - 1]) {
+					return true
+				}
+			}
+		}
+		for q in e.quasis {
+			_split_ws_classes(c, string(q.cooked), conditional)
+			if c.idx.oom_hit {
+				return true
+			}
+		}
+		for sub in e.expressions {
+			if _analyze_class_expr(c, sub, false, conditional, d + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^js_ast.Array_Expr:
+		if !allow_clsx {
+			return true
+		}
+		for elem in e.elements {
+			if c.idx.oom_hit {
+				return true
+			}
+			if _, is_elision := elem.(^js_ast.Elision); is_elision {
+				continue
+			}
+			if sp_el, is_spread := elem.(^js_ast.Spread_Element); is_spread {
+				if sp_el == nil || _analyze_class_spread_array(c, sp_el.argument, conditional, d + 1) {
+					return true
+				}
+				continue
+			}
+			sub_expr, is_expr := js_ast.array_elem_as_expr(elem)
+			if !is_expr || _analyze_class_expr(c, sub_expr, true, conditional, d + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^js_ast.Object_Expr:
+		if !allow_clsx {
+			return true
+		}
+		// Only allow unconditional (`static_classes`) promotion when the object literal has
+		// no spreads, no computed keys, no methods/accessors, and no duplicate canonical keys.
+		can_uncond := !conditional && len(e.properties) <= _CLASS_INLINE_CAP
+		seen_keys: [_CLASS_INLINE_CAP]string = ---
+		seen_n := 0
+		if can_uncond {
+			for prop_kind in e.properties {
+				pk, is_prop := prop_kind.(^js_ast.Object_Property)
+				if !is_prop || pk == nil || pk.kind != .Init || (.Computed in pk.flags) {
+					can_uncond = false
+					break
+				}
+				key := js_ast.object_property_key(pk)
+				canon := ""
+				#partial switch k in key {
+				case ^js_ast.Ident_Name:
+					if k == nil {
+						can_uncond = false
+						break
+					}
+					canon = k.name
+				case ^js_ast.String_Literal:
+					if k == nil {
+						can_uncond = false
+						break
+					}
+					canon = string(k.value)
+				case ^js_ast.Numeric_Literal:
+					if !_is_canonical_decimal_numeric(k) {
+						can_uncond = false
+						break
+					}
+					canon = k.raw
+				case:
+					can_uncond = false
+				}
+				if !can_uncond {
+					break
+				}
+				for j in 0 ..< seen_n {
+					if seen_keys[j] == canon {
+						can_uncond = false
+						break
+					}
+				}
+				if !can_uncond {
+					break
+				}
+				seen_keys[seen_n] = canon
+				seen_n += 1
+			}
+		}
+
+		for prop_kind in e.properties {
+			if c.idx.oom_hit {
+				return true
+			}
+			switch pk in prop_kind {
+			case ^js_ast.Spread_Element:
+				if pk == nil {
+					return true
+				}
+				sp_cur, sp_d, sp_ok := _unwrap_class_expr(pk.argument, d + 1)
+				if !sp_ok {
+					return true
+				}
+				if _, is_obj := sp_cur.(^js_ast.Object_Expr); is_obj {
+					if _analyze_class_expr(c, sp_cur, true, true, sp_d) {
+						return true
+					}
+					continue
+				}
+				return true
+
+			case ^js_ast.Object_Method_Property:
+				return true
+
+			case ^js_ast.Object_Property:
+				if pk == nil || pk.kind != .Init {
+					return true
+				}
+				key := js_ast.object_property_key(pk)
+				// Annex B `__proto__` prototype mutation adds inherited enumerable keys -> opaque.
+				if !(.Computed in pk.flags) && !(.Shorthand in pk.flags) {
+					#partial switch k in key {
+					case ^js_ast.Ident_Name:
+						if k != nil && k.name == "__proto__" {
+							return true
+						}
+					case ^js_ast.String_Literal:
+						if k != nil && string(k.value) == "__proto__" {
+							return true
+						}
+					}
+				}
+				truth := _classify_static_truthiness(pk.value, d + 1)
+				val_uncond := can_uncond && truth == .Static_True
+				key_cond := !val_uncond
+				if .Computed in pk.flags {
+					key_expr, key_ok := js_ast.property_key_as_expr(key)
+					if !key_ok || _analyze_class_expr(c, key_expr, false, key_cond, d + 1) {
+						return true
+					}
+				} else {
+					#partial switch k in key {
+					case ^js_ast.Ident_Name:
+						if k == nil {
+							return true
+						}
+						_class_collector_push(c, k.name, key_cond)
+					case ^js_ast.String_Literal:
+						if k == nil {
+							return true
+						}
+						_split_ws_classes(c, string(k.value), key_cond)
+					case ^js_ast.Numeric_Literal:
+						if !_is_canonical_decimal_numeric(k) {
+							return true
+						}
+						_class_collector_push(c, k.raw, key_cond)
+					case:
+						return true
+					}
+				}
+			}
+		}
+		return false
+
+	case ^js_ast.New_Expr:
+		if !allow_clsx {
+			return true
+		}
+		callee_cur, _, callee_ok := _unwrap_class_expr(e.callee, d + 1)
+		if !callee_ok {
+			return true
+		}
+		id_ref, is_id := callee_cur.(^js_ast.Ident_Ref)
+		if !is_id || id_ref == nil || id_ref.name != "Set" {
+			return true
+		}
+		if len(e.arguments) == 0 {
+			return false
+		}
+		if len(e.arguments) != 1 {
+			return true
+		}
+		arg_expr, arg_ok := js_ast.argument_as_expr(e.arguments[0])
+		if !arg_ok {
+			return true
+		}
+		arg_cur, arg_d, unwrap_ok := _unwrap_class_expr(arg_expr, d + 1)
+		if !unwrap_ok || arg_cur == nil {
+			return true
+		}
+		#partial switch a in arg_cur {
+		case ^js_ast.Array_Expr:
+			return _analyze_class_expr(c, arg_cur, true, conditional, arg_d)
+		case ^js_ast.New_Expr:
+			return _analyze_class_expr(c, arg_cur, true, conditional, arg_d)
+		case ^js_ast.Null_Literal:
+			return false
+		case ^js_ast.Ident_Ref:
+			return a.name != "undefined"
+		}
+		return true
+
+	case ^js_ast.Conditional_Expr:
+		if _analyze_class_expr(c, e.consequent, allow_clsx, true, d + 1) {
+			return true
+		}
+		return _analyze_class_expr(c, e.alternate, allow_clsx, true, d + 1)
+
+	case ^js_ast.Logical_Expr:
+		switch e.op {
+		case .And:
+			if !allow_clsx {
+				// In `To_String` mode, a falsy LHS stringifies rather than being ignored by clsx.
+				_class_collector_push(c, "false", true)
+				_class_collector_push(c, "0", true)
+				_class_collector_push(c, "NaN", true)
+				_class_collector_push(c, "null", true)
+				_class_collector_push(c, "undefined", true)
+			}
+			return _analyze_class_expr(c, e.right, allow_clsx, true, d + 1)
+		case .Or, .Coalesce:
+			if _analyze_class_expr(c, e.left, allow_clsx, true, d + 1) {
+				return true
+			}
+			return _analyze_class_expr(c, e.right, allow_clsx, true, d + 1)
+		}
+		return true
+
+	case ^js_ast.Null_Literal:
+		if !allow_clsx {
+			_class_collector_push(c, "null", conditional)
+		}
+		return false
+
+	case ^js_ast.Boolean_Literal:
+		if !allow_clsx {
+			_class_collector_push(c, "true" if e.value else "false", conditional)
+		}
+		return false
+
+	case ^js_ast.Numeric_Literal:
+		if !_is_canonical_decimal_numeric(e) {
+			return true
+		}
+		if allow_clsx && (e.value == 0 || e.value != e.value) {
+			return false
+		}
+		_class_collector_push(c, e.raw, conditional)
+		return false
+
+	case ^js_ast.Ident_Ref:
+		if e.name != "undefined" {
+			return true
+		}
+		if !allow_clsx {
+			_class_collector_push(c, "undefined", conditional)
+		}
+		return false
+
+	case ^js_ast.Unary_Expr:
+		#partial switch e.op {
+		case .Void:
+			if !allow_clsx {
+				_class_collector_push(c, "undefined", conditional)
+			}
+			return false
+		case .Logical_Not:
+			return !allow_clsx
+		}
+		return true
+	}
+
+	return true
+}
+
+@(private = "file")
 _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, attrs: []Attr_Item) {
 	if len(attrs) == 0 {
 		return
 	}
 
-	static_cls_buf: [16]string = ---
-	static_cls_n := 0
-	static_cls_dyn: [dynamic]string
-	static_cls_use_dyn := false
+	static_cls_buf: [_CLASS_INLINE_CAP]string = ---
+	cond_cls_buf: [_CLASS_INLINE_CAP]string = ---
+	cls_col := _Class_Collector{
+		idx        = idx,
+		static_cls = _Class_Vec{inline_buf = &static_cls_buf},
+		cond_cls   = _Class_Vec{inline_buf = &cond_cls_buf},
+	}
 
 	attr_buf: [16]Match_Attr = ---
 	attr_n := 0
 	attr_dyn: [dynamic]Match_Attr
 	attr_use_dyn := false
-
-	push_cls :: proc(
-		idx: ^_Template_Index,
-		s: string,
-		buf: ^[16]string,
-		n: ^int,
-		dyn: ^[dynamic]string,
-		use_dyn: ^bool,
-	) {
-		if len(s) == 0 || idx.oom_hit {
-			return
-		}
-		if !use_dyn^ {
-			if n^ < len(buf) {
-				buf[n^] = s
-				n^ += 1
-				return
-			}
-			d, err := make([dynamic]string, n^, 32, idx.alloc)
-			if err != nil {
-				idx.oom_hit = true
-				return
-			}
-			copy(d[:], buf[:n^])
-			dyn^ = d
-			use_dyn^ = true
-		}
-		if _, err := append(dyn, s); err != nil {
-			idx.oom_hit = true
-		}
-	}
 
 	push_attr :: proc(
 		idx: ^_Template_Index,
@@ -841,16 +1385,23 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, at
 			push_attr(idx, Match_Attr{name_lower = name_lower, is_dynamic = true}, &attr_buf, &attr_n, &attr_dyn, &attr_use_dyn)
 
 		case ^Directive:
-			if it == nil {
+			if it == nil || it.is_duplicate {
 				continue
 			}
 			#partial switch it.prefix {
 			case .Class_List:
-				mnode.has_dynamic_class = true
 				if it.value_kind == .Quoted || it.value_kind == .Unquoted {
-					_split_ws_classes(idx, it.decoded_value, &static_cls_buf, &static_cls_n, &static_cls_dyn, &static_cls_use_dyn, push_cls)
+					_split_ws_classes(&cls_col, it.decoded_value, false)
+					mnode.has_expr_class = true
+				} else if it.value_kind == .Expression || it.value_kind == .Template_Literal {
+					mark := _class_collector_mark(&cls_col)
+					if _analyze_class_expr(&cls_col, it.expr, true, false, 0) {
+						_class_collector_rollback(&cls_col, mark)
+						mnode.has_dynamic_class = true
+					} else {
+						mnode.has_expr_class = true
+					}
 				}
-				push_attr(idx, Match_Attr{name_lower = "class", is_dynamic = true}, &attr_buf, &attr_n, &attr_dyn, &attr_use_dyn)
 			case .Set_Html:
 				mnode.has_set_html = true
 			}
@@ -863,10 +1414,18 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, at
 			val := it.decoded_value if !is_dyn else ""
 			if it.name_lower == "class" {
 				if is_dyn {
-					mnode.has_dynamic_class = true
+					mark := _class_collector_mark(&cls_col)
+					if _analyze_class_expr(&cls_col, it.expr, false, false, 0) {
+						_class_collector_rollback(&cls_col, mark)
+						mnode.has_dynamic_class = true
+					} else {
+						mnode.has_expr_class = true
+					}
 				} else {
-					_split_ws_classes(idx, val, &static_cls_buf, &static_cls_n, &static_cls_dyn, &static_cls_use_dyn, push_cls)
+					_split_ws_classes(&cls_col, val, false)
+					push_attr(idx, Match_Attr{name_lower = it.name_lower, value = val, is_dynamic = false}, &attr_buf, &attr_n, &attr_dyn, &attr_use_dyn)
 				}
+				continue
 			} else if it.name_lower == "id" {
 				if is_dyn {
 					mnode.has_dynamic_id = true
@@ -885,15 +1444,30 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, at
 		return
 	}
 
-	if static_cls_use_dyn {
-		mnode.static_classes = static_cls_dyn[:]
-	} else if static_cls_n > 0 {
-		sl, err := arena.alloc_slice_clone_fast(idx.a, static_cls_buf[:static_cls_n])
-		if err != nil {
-			idx.oom_hit = true
-			return
+	if cls_col.static_cls.n > 0 {
+		if cls_col.static_cls.use_dyn {
+			mnode.static_classes = cls_col.static_cls.dyn[:cls_col.static_cls.n]
+		} else {
+			sl, err := arena.alloc_slice_clone_fast(idx.a, static_cls_buf[:cls_col.static_cls.n])
+			if err != nil {
+				idx.oom_hit = true
+				return
+			}
+			mnode.static_classes = sl
 		}
-		mnode.static_classes = sl
+	}
+
+	if cls_col.cond_cls.n > 0 {
+		if cls_col.cond_cls.use_dyn {
+			mnode.directive_classes = cls_col.cond_cls.dyn[:cls_col.cond_cls.n]
+		} else {
+			sl, err := arena.alloc_slice_clone_fast(idx.a, cond_cls_buf[:cls_col.cond_cls.n])
+			if err != nil {
+				idx.oom_hit = true
+				return
+			}
+			mnode.directive_classes = sl
+		}
 	}
 
 	if attr_use_dyn {
@@ -905,34 +1479,6 @@ _populate_match_node_attrs :: proc(idx: ^_Template_Index, mnode: ^Match_Node, at
 			return
 		}
 		mnode.attrs = sl
-	}
-}
-
-@(private = "file")
-_split_ws_classes :: proc(
-	idx: ^_Template_Index,
-	s: string,
-	buf: ^[16]string,
-	n: ^int,
-	dyn: ^[dynamic]string,
-	use_dyn: ^bool,
-	push: proc(idx: ^_Template_Index, s: string, buf: ^[16]string, n: ^int, dyn: ^[dynamic]string, use_dyn: ^bool),
-) {
-	i := 0
-	for i < len(s) {
-		for i < len(s) && _is_html_ws(s[i]) {
-			i += 1
-		}
-		start := i
-		for i < len(s) && !_is_html_ws(s[i]) {
-			i += 1
-		}
-		if i > start {
-			push(idx, s[start:i], buf, n, dyn, use_dyn)
-			if idx.oom_hit {
-				return
-			}
-		}
 	}
 }
 
@@ -1468,7 +2014,7 @@ _match_selector_in_template :: proc(
 		if has_req_id && !n.has_dynamic_id && !n.has_spread && (!n.has_static_id || n.static_id != req_id) {
 			continue
 		}
-		if has_req_cls && !n.has_dynamic_class && !n.has_spread && !_slice_contains(n.static_classes, req_cls) {
+		if has_req_cls && !_match_class_selector(n, req_cls) {
 			continue
 		}
 		if _match_chain_at(ctx, trimmed, len(trimmed) - 1, i32(i), parent_expanded, 0) {
@@ -1817,7 +2363,7 @@ _match_compound :: proc(
 			if s == nil || (.Escaped in s.flags) {
 				continue
 			}
-			if !n.has_dynamic_class && !n.has_spread && !_slice_contains(n.static_classes, s.name) {
+			if !_match_class_selector(n, s.name) {
 				return false
 			}
 
@@ -2141,12 +2687,45 @@ _match_has_chain :: proc(
 // =============================================================================
 
 @(private = "file", require_results)
+_match_class_selector :: #force_inline proc "contextless" (n: ^Match_Node, cls: string) -> bool {
+	return n.has_dynamic_class || n.has_spread ||
+	       _slice_contains(n.static_classes, cls) ||
+	       _slice_contains(n.directive_classes, cls)
+}
+
+@(private = "file", require_results)
 _match_attr_selector :: proc "contextless" (n: ^Match_Node, sel: ^css_ast.Attr_Selector) -> bool {
 	if n.has_spread || (.Escaped in sel.flags) {
 		return true
 	}
-	if html.ascii_eq_ignore_case(sel.name, "class") && n.has_dynamic_class {
-		return true
+	if html.ascii_eq_ignore_case(sel.name, "class") {
+		if n.has_dynamic_class {
+			return true
+		}
+		if n.has_expr_class || len(n.directive_classes) > 0 {
+			if sel.matcher == .None {
+				return true
+			}
+			if sel.matcher == .Includes {
+				if len(sel.value) == 0 {
+					return false
+				}
+				ci := sel.modifier == .I
+				for c in n.static_classes {
+					if _str_eq(c, sel.value, ci) {
+						return true
+					}
+				}
+				for c in n.directive_classes {
+					if _str_eq(c, sel.value, ci) {
+						return true
+					}
+				}
+				return false
+			}
+			// For `=`, `^=`, `$=`, `*=`, `|=`, static + dynamic/list classes concatenate at runtime.
+			return true
+		}
 	}
 	if html.ascii_eq_ignore_case(sel.name, "id") && n.has_dynamic_id {
 		return true

@@ -861,15 +861,52 @@ declare var ShadowRoot: {
 	new (): ShadowRoot;
 };
 
+interface DOMStringMap {
+	[name: string]: string | undefined;
+}
+declare var DOMStringMap: {
+	prototype: DOMStringMap;
+	new (): DOMStringMap;
+};
+
+interface DOMTokenList {
+	readonly length: number;
+	value: string;
+	readonly [index: number]: string;
+	add(...tokens: string[]): void;
+	contains(token: string): boolean;
+	item(index: number): string | null;
+	remove(...tokens: string[]): void;
+	replace(token: string, newToken: string): boolean;
+	toggle(token: string, force?: boolean): boolean;
+	forEach(callbackfn: (value: string, key: number, parent: DOMTokenList) => void, thisArg?: any): void;
+	[Symbol.iterator](): IterableIterator<string>;
+}
+declare var DOMTokenList: {
+	prototype: DOMTokenList;
+	new (): DOMTokenList;
+};
+
 interface Element extends Node {
 	id: string;
 	className: string;
+	readonly classList: DOMTokenList;
 	innerHTML: string;
+	outerHTML: string;
+	readonly localName: string;
 	readonly tagName: string;
+	readonly firstElementChild: Element | null;
+	readonly lastElementChild: Element | null;
+	readonly nextElementSibling: Element | null;
+	readonly previousElementSibling: Element | null;
 	getAttribute(qualifiedName: string): string | null;
 	setAttribute(qualifiedName: string, value: string): void;
 	removeAttribute(qualifiedName: string): void;
 	hasAttribute(qualifiedName: string): boolean;
+	toggleAttribute(qualifiedName: string, force?: boolean): boolean;
+	matches(selectors: string): boolean;
+	closest<E extends Element = Element>(selectors: string): E | null;
+	remove(): void;
 	querySelector(selectors: string): Element | null;
 	querySelectorAll(selectors: string): NodeList;
 }
@@ -879,8 +916,12 @@ declare var Element: {
 };
 
 interface HTMLElement extends Element {
+	readonly dataset: DOMStringMap;
+	dir: string;
 	hidden: boolean;
 	innerText: string;
+	lang: string;
+	tabIndex: number;
 	title: string;
 	click(): void;
 	focus(): void;
@@ -891,11 +932,89 @@ declare var HTMLElement: {
 	new (): HTMLElement;
 };
 
+interface Storage {
+	readonly length: number;
+	clear(): void;
+	getItem(key: string): string | null;
+	key(index: number): string | null;
+	removeItem(key: string): void;
+	setItem(key: string, value: string): void;
+	[name: string]: any;
+}
+declare var Storage: {
+	prototype: Storage;
+	new (): Storage;
+};
+
+interface Location {
+	hash: string;
+	host: string;
+	hostname: string;
+	href: string;
+	readonly origin: string;
+	pathname: string;
+	port: string;
+	protocol: string;
+	search: string;
+	assign(url: string | URL): void;
+	reload(): void;
+	replace(url: string | URL): void;
+	toString(): string;
+}
+declare var Location: {
+	prototype: Location;
+	new (): Location;
+};
+
+interface History {
+	readonly length: number;
+	readonly state: any;
+	back(): void;
+	forward(): void;
+	go(delta?: number): void;
+	pushState(data: any, unused: string, url?: string | URL | null): void;
+	replaceState(data: any, unused: string, url?: string | URL | null): void;
+}
+declare var History: {
+	prototype: History;
+	new (): History;
+};
+
+interface Navigator {
+	readonly hardwareConcurrency: number;
+	readonly language: string;
+	readonly languages: readonly string[];
+	readonly maxTouchPoints: number;
+	readonly onLine: boolean;
+	readonly userAgent: string;
+}
+declare var Navigator: {
+	prototype: Navigator;
+	new (): Navigator;
+};
+
+interface MediaQueryList extends EventTarget {
+	readonly matches: boolean;
+	readonly media: string;
+}
+declare var MediaQueryList: {
+	prototype: MediaQueryList;
+	new (): MediaQueryList;
+};
+
 interface Document extends Node {
+	readonly activeElement: Element | null;
 	readonly body: HTMLElement;
+	cookie: string;
 	readonly documentElement: HTMLElement;
+	readonly head: HTMLElement;
+	get location(): Location;
+	set location(href: string);
+	readonly readyState: "loading" | "interactive" | "complete";
+	readonly visibilityState: "hidden" | "visible";
 	title: string;
 	createElement(tagName: string): HTMLElement;
+	createTextNode(data: string): Node;
 	getElementById(elementId: string): HTMLElement | null;
 	querySelector(selectors: string): Element | null;
 	querySelectorAll(selectors: string): NodeList;
@@ -905,14 +1024,34 @@ declare var Document: {
 	new (): Document;
 };
 
+declare function requestAnimationFrame(callback: (time: number) => void): number;
+declare function cancelAnimationFrame(handle: number): void;
+declare function matchMedia(query: string): MediaQueryList;
+
 interface Window extends EventTarget {
 	readonly document: Document;
 	readonly window: Window;
 	readonly self: Window;
 	readonly console: Console;
+	get location(): Location;
+	set location(href: string);
+	readonly history: History;
+	readonly navigator: Navigator;
+	readonly localStorage: Storage;
+	readonly sessionStorage: Storage;
+	readonly innerWidth: number;
+	readonly innerHeight: number;
+	readonly devicePixelRatio: number;
+	readonly scrollX: number;
+	readonly scrollY: number;
 	setTimeout: typeof setTimeout;
 	clearTimeout: typeof clearTimeout;
+	setInterval: typeof setInterval;
+	clearInterval: typeof clearInterval;
 	fetch: typeof fetch;
+	requestAnimationFrame: typeof requestAnimationFrame;
+	cancelAnimationFrame: typeof cancelAnimationFrame;
+	matchMedia: typeof matchMedia;
 }
 declare var Window: {
 	prototype: Window;
@@ -921,5 +1060,10 @@ declare var Window: {
 
 declare var document: Document;
 declare var window: Window;
+declare var location: Location;
+declare var history: History;
+declare var navigator: Navigator;
+declare var localStorage: Storage;
+declare var sessionStorage: Storage;
 declare var globalThis: typeof globalThis;
 `

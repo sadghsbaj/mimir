@@ -1153,3 +1153,111 @@ test_reentrant_heritage_merge_transitive_propagation :: proc(t: ^testing.T) {
 	defer check_memory_result_destroy(&res)
 	_expect_no_errors(t, &res)
 }
+
+@(test)
+test_builtin_dom_prelude_storage_dataset_and_window :: proc(t: ^testing.T) {
+	// Positive: built-in DOM fallback prelude covers Storage (sessionStorage / localStorage),
+	// HTMLElement.dataset (DOMStringMap), classList (DOMTokenList), Location, History, Navigator.
+	{
+		res := _check_single(`
+			const s1: string | null = window.sessionStorage.getItem("k");
+			sessionStorage.setItem("k", "v");
+			sessionStorage.removeItem("k");
+			const sk: string | null = sessionStorage.key(0);
+			const slen: number = sessionStorage.length;
+			sessionStorage.clear();
+
+			const l1: string | null = window.localStorage.getItem("k");
+			localStorage.setItem("k", "v");
+
+			declare const el: HTMLElement;
+			const st: string | undefined = el.dataset.state;
+			const foo: string | undefined = el.dataset["foo"];
+			el.dataset.theme = "dark";
+			const rootTheme: string | undefined = document.documentElement.dataset.theme;
+			const cl = document.body.classList;
+			cl.add("dark", "compact");
+			cl.remove("compact");
+			const hasDark: boolean = cl.contains("dark");
+			const replaced: boolean = cl.replace("dark", "light");
+			const toggled: boolean = cl.toggle("dark", true);
+			const firstCls: string | null = cl.item(0);
+			const clsCount: number = cl.length;
+
+			const card: Element | null = el.closest(".card");
+			const htmlCard: HTMLElement | null = el.closest<HTMLElement>(".card");
+			const isMatch: boolean = el.matches(".active");
+			const toggledAttr: boolean = el.toggleAttribute("data-open", true);
+			const outer: string = el.outerHTML;
+			const local: string = el.localName;
+			const firstChildEl: Element | null = el.firstElementChild;
+			const nextSibEl: Element | null = el.nextElementSibling;
+			el.remove();
+
+			const headEl: HTMLElement = document.head;
+			const activeEl: Element | null = document.activeElement;
+			const ready: "loading" | "interactive" | "complete" = document.readyState;
+			const vis: "hidden" | "visible" = document.visibilityState;
+			const txtNode: Node = document.createTextNode("hi");
+			document.location = "/home";
+			const docHref: string = document.location.href;
+
+			const href: string = window.location.href;
+			window.location = "/next";
+			const path: string = location.pathname;
+			window.history.pushState(null, "", "/next");
+			history.back();
+
+			const ua: string = window.navigator.userAgent;
+			const online: boolean = navigator.onLine;
+			const lang: string = navigator.language;
+			const langs: readonly string[] = navigator.languages;
+			const cores: number = navigator.hardwareConcurrency;
+			const touches: number = navigator.maxTouchPoints;
+
+			const vw: number = window.innerWidth;
+			const vh: number = window.innerHeight;
+			const dpr: number = window.devicePixelRatio;
+			const sx: number = window.scrollX;
+			const sy: number = window.scrollY;
+
+			const rafId: number = requestAnimationFrame((ts) => { void ts; });
+			cancelAnimationFrame(rafId);
+			const winRaf: number = window.requestAnimationFrame((ts) => { void ts; });
+			window.cancelAnimationFrame(winRaf);
+			const ivId: number = window.setInterval(() => {}, 100);
+			window.clearInterval(ivId);
+
+			const mql1: MediaQueryList = window.matchMedia("(prefers-color-scheme: dark)");
+			const mql2: MediaQueryList = matchMedia("(min-width: 640px)");
+			const prefersDark: boolean = mql1.matches && mql2.media.length > 0;
+
+			void [
+				s1, sk, slen, l1, st, foo, rootTheme, hasDark, replaced, toggled, firstCls, clsCount,
+				card, htmlCard, isMatch, toggledAttr, outer, local, firstChildEl, nextSibEl,
+				headEl, activeEl, ready, vis, txtNode, docHref, href, path, ua, online,
+				lang, langs, cores, touches, vw, vh, dpr, sx, sy, prefersDark,
+			];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Negative: signatures are strictly typed (not `any`), catching nullability, arg types, and readonly.
+	{
+		res := _check_single(`
+			const mustBeStr: string = window.sessionStorage.getItem("k");
+			sessionStorage.setItem(123, "v");
+			declare const el: HTMLElement;
+			const dsMustBeStr: string = el.dataset.state;
+			el.dataset = {};
+			window.location = 42;
+			void [mustBeStr, dsMustBeStr];
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 3)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_ARG_NOT_ASSIGNABLE), 1)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_READONLY_ASSIGN), 1)
+		testing.expect_value(t, len(res.diags.items), 5)
+	}
+}
