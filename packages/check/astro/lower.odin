@@ -1919,7 +1919,28 @@ _lower_component_stmt :: proc(e: ^_Emitter, n: ^astro.Component, depth: u32) {
 }
 
 @(private = "file", require_results)
-_has_semantic_children :: proc "contextless" (children: []astro.Node) -> bool {
+_attrs_have_named_slot :: proc "contextless" (attrs: []astro.Attr_Item) -> bool {
+	for item in attrs {
+		switch a in item {
+		case ^astro.Attribute:
+			if a != nil && a.name == "slot" {
+				return true
+			}
+		case ^astro.Shorthand_Attribute:
+			if a != nil && a.name == "slot" {
+				return true
+			}
+		case ^astro.Spread_Attribute, ^astro.Directive, ^astro.Tag_Comment:
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_has_semantic_children :: proc "contextless" (children: []astro.Node, depth: u32 = 0) -> bool {
+	if depth > 64 {
+		return false
+	}
 	for ch in children {
 		if ch == nil {
 			continue
@@ -1938,7 +1959,26 @@ _has_semantic_children :: proc "contextless" (children: []astro.Node) -> bool {
 			if n != nil && !n.is_empty && (!n.is_comment_only || len(n.implicit_children) > 0) {
 				return true
 			}
-		case ^astro.Element, ^astro.Component, ^astro.Fragment, ^astro.Slot:
+		case ^astro.Element:
+			if n != nil && !_attrs_have_named_slot(n.attrs) {
+				return true
+			}
+		case ^astro.Component:
+			if n == nil || _attrs_have_named_slot(n.attrs) {
+				continue
+			}
+			if n.is_fragment_named || n.name == "Fragment" {
+				if _has_semantic_children(n.children, depth + 1) {
+					return true
+				}
+			} else {
+				return true
+			}
+		case ^astro.Fragment:
+			if n != nil && _has_semantic_children(n.children, depth + 1) {
+				return true
+			}
+		case ^astro.Slot:
 			return true
 		}
 	}

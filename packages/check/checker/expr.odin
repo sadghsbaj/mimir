@@ -1231,7 +1231,8 @@ _check_call_expr :: proc(
 
 	// Special case: Astro lowered component invocation `__mimir_astro_comp(Comp, { ... }, hasChildren?)`.
 	if ident, is_ident := e.callee.(^ast.Ident_Ref); is_ident && ident != nil &&
-		ident.name == "__mimir_astro_comp" && (len(e.arguments) == 2 || len(e.arguments) == 3) {
+		ident.name == "__mimir_astro_comp" && (len(e.arguments) == 2 || len(e.arguments) == 3) &&
+		_is_ambient_astro_comp_call(c, file_id, ident) {
 		return _check_astro_component_call(c, file_id, e)
 	}
 
