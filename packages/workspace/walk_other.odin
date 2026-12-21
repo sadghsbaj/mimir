@@ -120,6 +120,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 
 			is_dir := false
 			is_reg := false
+			is_followed_symlink := false
 			child_dev_ino: _Dev_Ino
 
 			#partial switch fi.type {
@@ -144,6 +145,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 							child_dev_ino = _Dev_Ino{dev = target_fi.device, ino = target_fi.inode}
 						case .Regular:
 							is_reg = true
+							is_followed_symlink = true
 						}
 						os.file_info_delete(target_fi, ctx.scratch_alloc)
 					}
@@ -193,7 +195,14 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 					ctx.oom = true
 					break
 				}
-				_record_file(ctx, child_abs, child_rel)
+				file_stat: _File_Stat
+				if ctx.collect_stat {
+					file_stat = _collect_file_stat_other(ctx, child_abs, is_followed_symlink)
+					if ctx.oom {
+						break
+					}
+				}
+				_record_file(ctx, child_abs, child_rel, file_stat)
 			}
 		}
 
