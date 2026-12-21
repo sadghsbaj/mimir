@@ -66,6 +66,12 @@ test_template_mimir_toml_valid :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.has_check, "template must include [check]")
 	testing.expect(t, cfg.has_fmt, "template must include [fmt]")
 	testing.expect(t, cfg.has_lint, "template must include [lint]")
+	testing.expect(t, !cfg.has_map, "template omits optional [map] and stays valid")
+	testing.expect_value(t, cfg.map_cfg.cache_dir, DEFAULT_MAP_CACHE_DIR)
+	testing.expect_value(t, cfg.map_cfg.include_locals, false)
+	testing.expect_value(t, cfg.map_cfg.max_file_size, DEFAULT_MAP_MAX_FILE_SIZE)
+	testing.expect_value(t, len(cfg.map_cfg.test_patterns), 3)
+	testing.expect_value(t, len(cfg.map_cfg.entry_points), 0)
 
 	testing.expect_value(t, len(cfg.workspace.include), 1)
 	if len(cfg.workspace.include) == 1 {
@@ -119,6 +125,12 @@ test_valid_workspace_only_opt_in :: proc(t: ^testing.T) {
 	testing.expect(t, !cfg.has_check, "[check] must be optional opt-in")
 	testing.expect(t, !cfg.has_fmt, "[fmt] must be optional opt-in")
 	testing.expect(t, !cfg.has_lint, "[lint] must be optional opt-in")
+	testing.expect(t, !cfg.has_map, "[map] must be optional opt-in")
+	testing.expect_value(t, cfg.map_cfg.cache_dir, DEFAULT_MAP_CACHE_DIR)
+	testing.expect_value(t, cfg.map_cfg.include_locals, false)
+	testing.expect_value(t, cfg.map_cfg.max_file_size, DEFAULT_MAP_MAX_FILE_SIZE)
+	testing.expect_value(t, len(cfg.map_cfg.test_patterns), 3)
+	testing.expect_value(t, len(cfg.map_cfg.entry_points), 0)
 	testing.expect_value(t, len(cfg.overrides), 0)
 	testing.expect_value(t, cfg.workspace.threads, 0)
 	testing.expect_value(t, cfg.workspace.respect_gitignore, true)
@@ -766,6 +778,8 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, fmt_found && fmt_spec != nil && !fmt_spec.required && fmt_spec.allow_in_override)
 	lint_spec, lint_found := find_section_spec("lint")
 	testing.expect(t, lint_found && lint_spec != nil && !lint_spec.required && lint_spec.allow_in_override)
+	map_spec, map_found := find_section_spec("map")
+	testing.expect(t, map_found && map_spec != nil && !map_spec.required && !map_spec.allow_in_override)
 	_, missing_found := find_section_spec("nonexistent")
 	testing.expect(t, !missing_found)
 	testing.expect(t, is_config_diag_code(DIAG_X_CFG_NOT_FOUND))
@@ -784,10 +798,12 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(all_text, "[check]"))
 	testing.expect(t, strings.contains(all_text, "[fmt]"))
 	testing.expect(t, strings.contains(all_text, "[lint]"))
+	testing.expect(t, strings.contains(all_text, "[map]"))
 	testing.expect(t, strings.contains(all_text, "[[overrides]]"))
 	testing.expect(t, strings.contains(all_text, "fmt: table (optional) - override fields from [fmt]"))
 	testing.expect(t, strings.contains(all_text, "lint: table (optional) - override fields from [lint]"))
-	testing.expect(t, len(all_text) < 3000, "full schema must remain compact (< 750 tokens)")
+	testing.expect(t, !strings.contains(all_text, "map: table (optional) - override fields from [map]"))
+	testing.expect(t, len(all_text) < 3500, "full schema must remain compact (< 900 tokens)")
 
 	// Single section "workspace".
 	sb_ws: strings.Builder
@@ -857,6 +873,25 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(lint_text, "[workspace]"))
 	testing.expect(t, !strings.contains(lint_text, "[check]"))
 	testing.expect(t, !strings.contains(lint_text, "[fmt]"))
+	testing.expect(t, !strings.contains(lint_text, "[map]"))
+
+	// Single section "map".
+	sb_map: strings.Builder
+	strings.builder_init(&sb_map, alloc)
+	defer strings.builder_destroy(&sb_map)
+	ok_map, err_map := write_schema(strings.to_writer(&sb_map), "map")
+	testing.expect(t, ok_map)
+	testing.expect(t, err_map == .None)
+	map_text := strings.to_string(sb_map)
+	testing.expect(t, strings.contains(map_text, "[map] (optional) - Codebase symbol and dependency map index"))
+	testing.expect(t, !strings.contains(map_text, "overridable"))
+	testing.expect(t, strings.contains(map_text, "cache_dir: string (optional)"))
+	testing.expect(t, strings.contains(map_text, "include_locals: bool (optional)"))
+	testing.expect(t, strings.contains(map_text, "max_file_size: int[1024..67108864] (optional)"))
+	testing.expect(t, strings.contains(map_text, "test_patterns: glob[] (optional)"))
+	testing.expect(t, strings.contains(map_text, "entry_points: glob[] (optional)"))
+	testing.expect(t, !strings.contains(map_text, "[workspace]"))
+	testing.expect(t, !strings.contains(map_text, "[lint]"))
 
 	// Single section "overrides".
 	sb_ovr: strings.Builder
@@ -870,6 +905,7 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(ovr_text, "check: table (optional) - override fields from [check]"))
 	testing.expect(t, strings.contains(ovr_text, "fmt: table (optional) - override fields from [fmt]"))
 	testing.expect(t, strings.contains(ovr_text, "lint: table (optional) - override fields from [lint]"))
+	testing.expect(t, !strings.contains(ovr_text, "map: table"))
 
 	// Unknown section returns ok = false and writes nothing.
 	sb_unk: strings.Builder
@@ -2213,5 +2249,340 @@ test_managed_template_sha256_helpers :: proc(t: ^testing.T) {
 			inspect_managed_template("# custom user config\nversion = 99\n", TPL_V2),
 			Managed_Template_Status.Unmanaged,
 		)
+	}
+}
+
+@(test)
+test_map_defaults_empty_and_partial :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. default_map_config() is strictly zero-allocation and returns exact canonical defaults.
+	{
+		prev_alloc := context.allocator
+		context.allocator = runtime.panic_allocator()
+		defer context.allocator = prev_alloc
+
+		def := default_map_config()
+		testing.expect_value(t, def.cache_dir, ".mimir/cache")
+		testing.expect_value(t, def.include_locals, false)
+		testing.expect_value(t, def.max_file_size, i64(4 * 1024 * 1024))
+		testing.expect_value(t, len(def.test_patterns), 3)
+		testing.expect_value(t, def.test_patterns[0], "**/*.test.*")
+		testing.expect_value(t, def.test_patterns[1], "**/*.spec.*")
+		testing.expect_value(t, def.test_patterns[2], "**/__tests__/**")
+		testing.expect_value(t, len(def.entry_points), 0)
+	}
+
+	// 2. Config without [map] stays valid with has_map == false and canonical defaults.
+	{
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)string(VALID_WORKSPACE_ONLY), alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, !cfg.has_map)
+		testing.expect_value(t, cfg.map_cfg.cache_dir, DEFAULT_MAP_CACHE_DIR)
+		testing.expect_value(t, cfg.map_cfg.include_locals, false)
+		testing.expect_value(t, cfg.map_cfg.max_file_size, DEFAULT_MAP_MAX_FILE_SIZE)
+		testing.expect_value(t, len(cfg.map_cfg.test_patterns), 3)
+		testing.expect_value(t, cfg.map_cfg.test_patterns[0], "**/*.test.*")
+		testing.expect_value(t, cfg.map_cfg.test_patterns[1], "**/*.spec.*")
+		testing.expect_value(t, cfg.map_cfg.test_patterns[2], "**/__tests__/**")
+		testing.expect_value(t, len(cfg.map_cfg.entry_points), 0)
+	}
+
+	// 3. Empty [map] table is valid and populates every field with canonical defaults.
+	{
+		empty_map := VALID_WORKSPACE_ONLY + "\n[map]\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)empty_map, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, cfg.has_map)
+		testing.expect_value(t, cfg.map_cfg.cache_dir, DEFAULT_MAP_CACHE_DIR)
+		testing.expect_value(t, cfg.map_cfg.include_locals, false)
+		testing.expect_value(t, cfg.map_cfg.max_file_size, DEFAULT_MAP_MAX_FILE_SIZE)
+		testing.expect_value(t, len(cfg.map_cfg.test_patterns), 3)
+		testing.expect_value(t, len(cfg.map_cfg.entry_points), 0)
+	}
+
+	// 4. Partial [map] overrides only provided keys while omitted keys retain defaults.
+	{
+		partial_map := VALID_WORKSPACE_ONLY + `
+[map]
+max_file_size = 1048576
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)partial_map, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, cfg.has_map)
+		testing.expect_value(t, cfg.map_cfg.cache_dir, DEFAULT_MAP_CACHE_DIR)
+		testing.expect_value(t, cfg.map_cfg.include_locals, false)
+		testing.expect_value(t, cfg.map_cfg.max_file_size, i64(1048576))
+		testing.expect_value(t, len(cfg.map_cfg.test_patterns), 3)
+		testing.expect_value(t, len(cfg.map_cfg.entry_points), 0)
+	}
+
+	// 5. Explicitly setting test_patterns = [] clears the default test patterns.
+	{
+		clear_tests := VALID_WORKSPACE_ONLY + `
+[map]
+test_patterns = []
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)clear_tests, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, cfg.has_map)
+		testing.expect_value(t, len(cfg.map_cfg.test_patterns), 0)
+	}
+}
+
+@(test)
+test_map_full_config_normalization_and_bounds :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Full [map] with all 5 keys, min boundary max_file_size = 1024, and cache_dir normalization.
+	{
+		src := VALID_WORKSPACE_ONLY + `
+[map]
+cache_dir = "./.mimir/map-cache/"
+include_locals = true
+max_file_size = 1024
+test_patterns = ["tests/**", "**/*.unit.ts"]
+entry_points = ["src/main.ts", "src/routes/**/+page.svelte"]
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, cfg.has_map)
+		testing.expect_value(t, cfg.map_cfg.cache_dir, ".mimir/map-cache")
+		testing.expect_value(t, cfg.map_cfg.include_locals, true)
+		testing.expect_value(t, cfg.map_cfg.max_file_size, MIN_MAP_MAX_FILE_SIZE)
+		testing.expect_value(t, len(cfg.map_cfg.test_patterns), 2)
+		if len(cfg.map_cfg.test_patterns) == 2 {
+			testing.expect_value(t, cfg.map_cfg.test_patterns[0], "tests/**")
+			testing.expect_value(t, cfg.map_cfg.test_patterns[1], "**/*.unit.ts")
+		}
+		testing.expect_value(t, len(cfg.map_cfg.entry_points), 2)
+		if len(cfg.map_cfg.entry_points) == 2 {
+			testing.expect_value(t, cfg.map_cfg.entry_points[0], "src/main.ts")
+			testing.expect_value(t, cfg.map_cfg.entry_points[1], "src/routes/**/+page.svelte")
+		}
+	}
+
+	// 2. Max boundary max_file_size = 64 MiB and nested/backslash/redundant-slash cache_dir normalization.
+	{
+		src := VALID_WORKSPACE_ONLY + `
+[map]
+cache_dir = '././.cache//sub/./idx\\v1///'
+max_file_size = 67108864
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect_value(t, cfg.map_cfg.cache_dir, ".cache/sub/idx/v1")
+		testing.expect_value(t, cfg.map_cfg.max_file_size, MAX_MAP_MAX_FILE_SIZE)
+	}
+
+	// 3. Valid names containing ".git" as prefix (not ".git" itself) or ".." inside segment are allowed.
+	{
+		src := VALID_WORKSPACE_ONLY + `
+[map]
+cache_dir = ".github/foo..bar/cache"
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect_value(t, cfg.map_cfg.cache_dir, ".github/foo..bar/cache")
+	}
+}
+
+@(test)
+test_map_negative_validation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Non-table top-level map -> X9108.
+	{
+		src := "map = true\n\n" + VALID_WORKSPACE_ONLY
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.error_count, u32(1))
+		if len(cfg.diags.items) == 1 {
+			testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_TYPE_MISMATCH)
+		}
+	}
+
+	// 2. Unknown section typo [mpa] (X9104) and unknown keys inside [map] (X9105, with Levenshtein fix).
+	{
+		src := VALID_WORKSPACE_ONLY + `
+[mpa]
+include_locals = true
+
+[map]
+cach_dir = ".mimir/cache"
+completely_unknown_opt = 1
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.error_count, u32(3))
+
+		saw_mpa := false
+		saw_cach_dir := false
+		saw_unknown := false
+		for &d in cfg.diags.items {
+			switch d.found {
+			case "mpa":
+				saw_mpa = true
+				testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_SECTION)
+				testing.expect_value(t, diag.diag_fix_count(&d), 1)
+				testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "map")
+			case "cach_dir":
+				saw_cach_dir = true
+				testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_KEY)
+				testing.expect_value(t, diag.diag_fix_count(&d), 1)
+				testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "cache_dir")
+			case "completely_unknown_opt":
+				saw_unknown = true
+				testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_KEY)
+				testing.expect_value(t, diag.diag_fix_count(&d), 0)
+			}
+		}
+		testing.expect(t, saw_mpa)
+		testing.expect(t, saw_cach_dir)
+		testing.expect(t, saw_unknown)
+	}
+
+	// 3. Wrong types on all 5 [map] keys -> 5 DIAG_X_CFG_TYPE_MISMATCH (X9108).
+	{
+		src := VALID_WORKSPACE_ONLY + `
+[map]
+cache_dir = 123
+include_locals = "yes"
+max_file_size = "4096"
+test_patterns = "**/*.test.*"
+entry_points = "src/index.ts"
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.error_count, u32(5))
+		for d in cfg.diags.items {
+			testing.expect_value(t, d.code, DIAG_X_CFG_TYPE_MISMATCH)
+		}
+	}
+
+	// 4. Out-of-range max_file_size (100, 1023, -1, 67108865, 999999999) -> X9109.
+	oob_sizes := [?]string{"100", "1023", "-1", "67108865", "999999999"}
+	for sz in oob_sizes {
+		src, err := strings.concatenate({VALID_WORKSPACE_ONLY, "\n[map]\nmax_file_size = ", sz, "\n"}, alloc)
+		testing.expect_value(t, err, mem.Allocator_Error.None)
+		defer delete(src, alloc)
+
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.error_count, u32(1))
+		if len(cfg.diags.items) == 1 {
+			testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+			testing.expect_value(t, cfg.diags.items[0].found, sz)
+		}
+	}
+
+	// 5. Invalid globs in test_patterns and entry_points -> X9110.
+	{
+		src := VALID_WORKSPACE_ONLY + `
+[map]
+test_patterns = ["[unclosed", ""]
+entry_points = ["{a,b", "[z-a]"]
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.error_count, u32(4))
+		for d in cfg.diags.items {
+			testing.expect_value(t, d.code, DIAG_X_CFG_INVALID_GLOB)
+		}
+	}
+
+	// 6. Forbidden cache_dir values -> direct validator + end-to-end X9114.
+	forbidden_dirs := [?]string{
+		"",
+		".",
+		"./",
+		"./.",
+		"././.",
+		`.\`,
+		"..",
+		"../escape",
+		"/abs",
+		"/abs/cache",
+		`\abs\cache`,
+		`C:\cache`,
+		"c:cache",
+		".git",
+		".git/",
+		".git/cache",
+		"./.git",
+		"./.git/cache",
+		".GIT/cache",
+		`\.git`,
+		"a/../b",
+		"a/b/..",
+		`a\..\b`,
+		"a\x00b",
+	}
+	for bad in forbidden_dirs {
+		_, _, ok, _ := _validate_cache_dir(bad)
+		testing.expectf(t, !ok, "expected cache_dir %q to be rejected", bad)
+	}
+
+	toml_forbidden_dirs := [?]string{
+		`""`,
+		`"."`,
+		`"./"`,
+		`"../escape"`,
+		`"/abs"`,
+		`".git"`,
+		`".git/cache"`,
+		`"./.git/cache"`,
+		`"a/../b"`,
+		`'C:\cache'`,
+	}
+	for lit in toml_forbidden_dirs {
+		src, err := strings.concatenate({VALID_WORKSPACE_ONLY, "\n[map]\ncache_dir = ", lit, "\n"}, alloc)
+		testing.expect_value(t, err, mem.Allocator_Error.None)
+		defer delete(src, alloc)
+
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.error_count, u32(1))
+		if len(cfg.diags.items) == 1 {
+			testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_INVALID_PATH)
+		}
+	}
+
+	// 7. [map] inside [[overrides]] is strictly rejected with DIAG_X_CFG_INVALID_OVERRIDE (X9111).
+	{
+		src := VALID_WORKSPACE_ONLY + `
+[[overrides]]
+files = ["src/**"]
+[overrides.map]
+include_locals = true
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.error_count, u32(1))
+		if len(cfg.diags.items) == 1 {
+			testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_INVALID_OVERRIDE)
+			testing.expect_value(t, cfg.diags.items[0].found, "map")
+		}
 	}
 }

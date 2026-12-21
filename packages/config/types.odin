@@ -24,6 +24,19 @@ FMT_LINE_WIDTH_MAX   :: 200
 FMT_INDENT_WIDTH_MIN :: 1
 FMT_INDENT_WIDTH_MAX :: 8
 
+// Map index configuration defaults and numeric bounds.
+DEFAULT_MAP_CACHE_DIR     :: ".mimir/cache"
+DEFAULT_MAP_MAX_FILE_SIZE :: i64(4 * 1024 * 1024) // 4 MiB
+MIN_MAP_MAX_FILE_SIZE     :: i64(1024)
+MAX_MAP_MAX_FILE_SIZE     :: i64(64 * 1024 * 1024) // 64 MiB
+
+@(rodata)
+DEFAULT_MAP_TEST_PATTERNS := [3]string{
+	"**/*.test.*",
+	"**/*.spec.*",
+	"**/__tests__/**",
+}
+
 // Configuration diagnostic codes partitioned in mimir:diag bucket X9100..=X9199.
 CONFIG_DIAG_CODE_MIN :: diag.Diag_Code(9100)
 CONFIG_DIAG_CODE_MAX :: diag.Diag_Code(9199)
@@ -203,6 +216,27 @@ Lint_Override :: struct {
 	warnings_as_errors:     bool,
 }
 
+// Optional [map] configuration section (opt-in per project; falls back to canonical defaults when omitted).
+Map_Config :: struct {
+	cache_dir:      string,   // default ".mimir/cache", strictly relative inside project_root
+	include_locals: bool,     // default false (controls non-callable block-local vars; callable/enclosing symbols always indexed)
+	max_file_size:  i64,      // default 4 MiB, range [1024..67108864]
+	test_patterns:  []string, // default ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]
+	entry_points:   []string, // default []
+}
+
+// Return canonical default values for [map] without heap allocations (uses @(rodata) test_patterns slice).
+@(require_results)
+default_map_config :: proc "contextless" () -> Map_Config {
+	return Map_Config{
+		cache_dir      = DEFAULT_MAP_CACHE_DIR,
+		include_locals = false,
+		max_file_size  = DEFAULT_MAP_MAX_FILE_SIZE,
+		test_patterns  = DEFAULT_MAP_TEST_PATTERNS[:],
+		entry_points   = nil,
+	}
+}
+
 // Single [[overrides]] rule matching file globs with optional tool override tables.
 Override_Rule :: struct {
 	files:     []string,
@@ -235,6 +269,8 @@ Config :: struct {
 	has_fmt:       bool,
 	lint:          Lint_Config,
 	has_lint:      bool,
+	map_cfg:       Map_Config,
+	has_map:       bool,
 	overrides:     []Override_Rule,
 	sf:            source.Source_File,
 	diags:         diag.Diag_Bag,

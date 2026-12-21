@@ -20,7 +20,7 @@ MAX_SUGGESTION_KEY_LEN :: 64
 
 @(private = "file")
 @(rodata)
-TOP_LEVEL_KEYS := [5]string{"workspace", "check", "fmt", "lint", "overrides"}
+TOP_LEVEL_KEYS := [6]string{"workspace", "check", "fmt", "lint", "map", "overrides"}
 
 @(private = "file")
 @(rodata)
@@ -86,6 +86,16 @@ LINT_OVERRIDE_KEYS := [4]string{
 
 @(private = "file")
 @(rodata)
+MAP_KEYS := [5]string{
+	"cache_dir",
+	"include_locals",
+	"max_file_size",
+	"test_patterns",
+	"entry_points",
+}
+
+@(private = "file")
+@(rodata)
 OVERRIDE_ENTRY_KEYS := [4]string{"files", "check", "fmt", "lint"}
 
 // Compile-time guarantee that enum ordinals match FMT_*_VALUES and LINT_*_VALUES array indices.
@@ -109,6 +119,7 @@ parse_and_validate_bytes :: proc(
 ) {
 	cfg: Config
 	cfg.allocator = allocator
+	cfg.map_cfg = default_map_config()
 
 	if bag_err := diag.bag_init(&cfg.diags, {}, allocator); bag_err != .None {
 		return cfg, .IO_Error
@@ -267,6 +278,22 @@ _validate_root :: proc(cfg: ^Config, root: ^toml.Table) {
 			cfg.has_lint = true
 			_validate_lint(cfg, entry.value.table)
 
+		case "map":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [map]",
+					_toml_kind_name(entry.value.kind),
+					"[map] must be a TOML table",
+				)
+				continue
+			}
+			cfg.has_map = true
+			_validate_map(cfg, entry.value.table)
+
 		case "overrides":
 			if entry.value.kind != .Array {
 				_emit_error(
@@ -288,7 +315,7 @@ _validate_root :: proc(cfg: ^Config, root: ^toml.Table) {
 				DIAG_X_CFG_UNKNOWN_SECTION,
 				entry.key_span,
 				"config.unknown_section",
-				"workspace | check | fmt | lint | overrides",
+				"workspace | check | fmt | lint | map | overrides",
 				entry.key,
 				TOP_LEVEL_KEYS[:],
 			)
@@ -777,6 +804,58 @@ _validate_lint :: proc(cfg: ^Config, tbl: ^toml.Table) {
 }
 
 @(private = "file")
+_validate_map :: proc(cfg: ^Config, tbl: ^toml.Table) {
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "cache_dir":
+			if dir, ok := _expect_cache_dir(cfg, &entry.value); ok {
+				cfg.map_cfg.cache_dir = dir
+			}
+
+		case "include_locals":
+			if v, ok := _expect_bool(cfg, &entry.value, "map.include_locals"); ok {
+				cfg.map_cfg.include_locals = v
+			}
+
+		case "max_file_size":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_MAP_MAX_FILE_SIZE,
+				MAX_MAP_MAX_FILE_SIZE,
+				"map.max_file_size",
+				"int[1024..67108864]",
+				"1024..=67108864",
+				"map.max_file_size must be between 1024 and 67108864 bytes",
+			); ok {
+				cfg.map_cfg.max_file_size = i64(v)
+			}
+
+		case "test_patterns":
+			if globs, ok := _validate_glob_array(cfg, &entry.value, non_empty = false); ok {
+				cfg.map_cfg.test_patterns = globs
+			}
+
+		case "entry_points":
+			if globs, ok := _validate_glob_array(cfg, &entry.value, non_empty = false); ok {
+				cfg.map_cfg.entry_points = globs
+			}
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"cache_dir | include_locals | max_file_size | test_patterns | entry_points",
+				entry.key,
+				MAP_KEYS[:],
+			)
+		}
+	}
+}
+
+@(private = "file")
 _validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 	items := root_entry.value.array
 	if len(items) == 0 {
@@ -862,6 +941,17 @@ _validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 				}
 				rule.has_lint = true
 				_validate_lint_override(cfg, sub.value.table, &rule.lint)
+
+			case "map":
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_INVALID_OVERRIDE,
+					sub.key_span,
+					"config.invalid_override",
+					"files | check | fmt | lint",
+					sub.key,
+					"section [map] is project-wide and cannot be overridden per file",
+				)
 
 			case:
 				_emit_unknown_key(
@@ -1490,6 +1580,149 @@ _expect_optional_toml_path :: proc(
 		return "", false
 	}
 	return val.str_val, true
+}
+
+// Validate a relative cache directory confined inside the project root.
+// Rejects: empty paths, NUL bytes, absolute paths (/, \, C:), '..' traversal segments,
+// project root ('.' / './'), and '.git' or '.git/...' (case-insensitive).
+// Returns normalized POSIX byte length and whether rewriting is required.
+@(private, require_results)
+_validate_cache_dir :: proc "contextless" (
+	raw: string,
+) -> (
+	out_len: int,
+	needs_rewrite: bool,
+	ok: bool,
+	reason: string,
+) {
+	n := len(raw)
+	if n == 0 {
+		return 0, false, false, "cache_dir must not be empty"
+	}
+	if _has_nul_byte(raw) {
+		return 0, false, false, "NUL byte in cache_dir"
+	}
+	if raw[0] == '/' || raw[0] == '\\' {
+		return 0, false, false, "cache_dir must be relative, not absolute"
+	}
+	if n >= 2 && ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) && raw[1] == ':' {
+		return 0, false, false, "cache_dir must be relative, not drive-qualified"
+	}
+
+	seg_count := 0
+	seg_start := 0
+	for i := 0; i <= n; i += 1 {
+		if i < n && raw[i] == '\\' {
+			needs_rewrite = true
+		}
+		if i == n || raw[i] == '/' || raw[i] == '\\' {
+			seg := raw[seg_start:i]
+			seg_start = i + 1
+			if len(seg) == 0 {
+				needs_rewrite = true
+				continue
+			}
+			if seg == "." {
+				needs_rewrite = true
+				continue
+			}
+			if seg == ".." {
+				return 0, false, false, "cache_dir must not contain '..' traversal segment"
+			}
+			if seg_count == 0 && _eq_ascii_ci(seg, ".git") {
+				return 0, false, false, "cache_dir must not point into '.git'"
+			}
+			if seg_count > 0 {
+				out_len += 1
+			}
+			out_len += len(seg)
+			seg_count += 1
+		}
+	}
+
+	if seg_count == 0 {
+		return 0, false, false, "cache_dir must not be project root '.'"
+	}
+	if out_len != n {
+		needs_rewrite = true
+	}
+	return out_len, needs_rewrite, true, ""
+}
+
+@(private = "file", require_results)
+_eq_ascii_ci :: proc "contextless" (a, b: string) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		if _ascii_lower(a[i]) != _ascii_lower(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_expect_cache_dir :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
+	if val.kind != .String {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"string (relative directory path)",
+			_toml_kind_name(val.kind),
+			"map.cache_dir must be a relative directory path inside project root",
+		)
+		return "", false
+	}
+
+	raw := val.str_val
+	out_len, needs_rewrite, valid, reason := _validate_cache_dir(raw)
+	if !valid {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_INVALID_PATH,
+			val.span,
+			"config.invalid_path",
+			"relative directory path inside project root",
+			raw,
+			reason,
+		)
+		return "", false
+	}
+	if !needs_rewrite {
+		return raw, true
+	}
+
+	buf, alloc_err := arena.alloc_slice(&cfg.arena, u8, out_len)
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return "", false
+	}
+
+	pos := 0
+	seg_count := 0
+	seg_start := 0
+	n := len(raw)
+	for i := 0; i <= n; i += 1 {
+		if i == n || raw[i] == '/' || raw[i] == '\\' {
+			seg := raw[seg_start:i]
+			seg_start = i + 1
+			if len(seg) == 0 || seg == "." {
+				continue
+			}
+			if seg_count > 0 {
+				buf[pos] = '/'
+				pos += 1
+			}
+			copy(buf[pos:], seg)
+			pos += len(seg)
+			seg_count += 1
+		}
+	}
+
+	return string(buf[:pos]), true
 }
 
 // --- Value & Glob Helpers ---
