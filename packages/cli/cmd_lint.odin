@@ -291,7 +291,7 @@ _cmd_lint :: proc(
 	}
 	ws_parts &= cli_parts
 
-	if len(targets) == 0 && (.Unused not_in ws_parts) {
+	if len(targets) == 0 && (.Unused not_in ws_parts || len(pos_paths) > 0) {
 		return _emit_lint_ok_summary(io_ctx.stdout, 0, 0, 0, json_mode)
 	}
 
@@ -335,10 +335,11 @@ _cmd_lint :: proc(
 			fix_mode           = fix_mode,
 			threads            = effective_threads,
 			plugin_host        = &plugin_host,
-			respect_gitignore  = cfg.workspace.respect_gitignore,
-			write_fixes        = fix_mode != .None,
-			warnings_as_errors = cfg.lint.warnings_as_errors,
-			use_svelte         = cfg.check.svelte if cfg.has_check else false,
+			respect_gitignore        = cfg.workspace.respect_gitignore,
+			write_fixes              = fix_mode != .None,
+			warnings_as_errors       = cfg.lint.warnings_as_errors,
+			filter_unused_to_targets = len(pos_paths) > 0,
+			use_svelte               = cfg.check.svelte if cfg.has_check else false,
 			use_astro          = cfg.check.astro if cfg.has_check else false,
 			use_jsx            = cfg.check.jsx if cfg.has_check else false,
 			skip_lib_check     = cfg.check.skip_lib_check if cfg.has_check else true,

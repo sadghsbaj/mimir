@@ -93,10 +93,11 @@ Workspace_Lint_Options :: struct {
 	fix_mode:           lint_core.Fix_Mode,
 	threads:            int,
 	plugin_host:        ^lint_plugin.Plugin_Host,
-	respect_gitignore:  bool,
-	write_fixes:        bool,
-	warnings_as_errors: bool,
-	use_svelte:         bool,
+	respect_gitignore:        bool,
+	write_fixes:              bool,
+	warnings_as_errors:       bool,
+	filter_unused_to_targets: bool,
+	use_svelte:               bool,
 	use_astro:          bool,
 	use_jsx:            bool,
 	skip_lib_check:     bool,
@@ -1504,6 +1505,12 @@ _run_unused_pass :: proc(
 			}
 			cur.source_id = files[tidx].source_id
 			diag.bag_push(&files[tidx].diags, cur)
+			continue
+		}
+
+		// When the caller passed explicit file/dir filters, keep whole-project graph accuracy
+		// but report unused diagnostics ONLY for files inside `opts.targets`.
+		if opts.filter_unused_to_targets {
 			continue
 		}
 

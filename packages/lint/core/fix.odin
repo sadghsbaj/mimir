@@ -142,7 +142,7 @@ run_fix_loop :: proc(
 	alloc := context.allocator,
 	scratch_arena: ^arena.Arena = nil,
 ) -> Fix_Pass_Result {
-	if mode == .None || lint_cb == nil {
+	if mode == .None || lint_cb == nil || uint(len(initial_src)) > uint(sp.MAX_SOURCE_LEN) {
 		return Fix_Pass_Result{output = initial_src}
 	}
 
@@ -168,7 +168,7 @@ run_fix_loop :: proc(
 	}
 
 	seen_hashes: [MAX_FIX_PASSES + 1]u64 = ---
-	seen_hashes[0] = xxhash.XXH3_64(transmute([]u8)initial_src)
+	seen_hashes[0] = _hash_src(initial_src)
 	seen_count := 1
 
 	current_src := initial_src
@@ -199,7 +199,7 @@ run_fix_loop :: proc(
 			break
 		}
 
-		next_hash := xxhash.XXH3_64(transmute([]u8)next_src)
+		next_hash := _hash_src(next_src)
 		is_cycle := false
 		for h in seen_hashes[:seen_count] {
 			if h == next_hash {
@@ -220,6 +220,9 @@ run_fix_loop :: proc(
 			free_owned_string(next_src, alloc)
 			res.stopped_on_syntax_regression = true
 			break
+		}
+		if next_syntax_errors < baseline_syntax_errors {
+			baseline_syntax_errors = next_syntax_errors
 		}
 
 		if current_owned {
@@ -315,6 +318,15 @@ text_edit_less :: proc(a, b: source.Text_Edit) -> bool {
 		return a.span.start < b.span.start
 	}
 	return a.span.end < b.span.end
+}
+
+@(private = "file")
+_hash_src :: #force_inline proc(s: string) -> u64 {
+	if len(s) == 0 {
+		empty: [1]u8
+		return xxhash.XXH3_64(empty[:0])
+	}
+	return xxhash.XXH3_64(transmute([]u8)s)
 }
 
 @(private = "file")

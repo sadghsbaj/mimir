@@ -92,6 +92,12 @@ Subpath_Import :: struct {
 }
 
 @(private = "package")
+Export_Map_Entry :: struct {
+	subpath: string,
+	targets: []string,
+}
+
+@(private = "package")
 Workspace_Pkg :: struct {
 	dir:                      string,
 	rel_dir:                  string,
@@ -100,6 +106,7 @@ Workspace_Pkg :: struct {
 	deps:                     []Dep_Entry,
 	scripts:                  []Script_Entry,
 	entry_specs:              []string,
+	export_entries:           []Export_Map_Entry,
 	subpath_imports:          []Subpath_Import,
 	workspace_globs:          []string,
 	tsconfig_paths:           []resolver.Path_Rule,
@@ -110,6 +117,7 @@ Workspace_Pkg :: struct {
 	is_root:                  bool,
 	has_pkg_json:             bool,
 	has_tsconfig:             bool,
+	has_tsconfig_base_url:    bool,
 	has_svelte_dep:           bool,
 	has_sveltekit_dep:        bool,
 	has_astro_dep:            bool,
@@ -134,16 +142,17 @@ Import_Ref_Kind :: enum u8 {
 
 @(private = "package")
 Import_Ref :: struct {
-	specifier:     string,
-	imported_name: string,
-	local_name:    string,
-	ns_members:    []string,
-	span:          sp.Span,
-	target_file:   int, // -1 if external / unresolved / non-source asset
-	kind:          Import_Ref_Kind,
-	is_type:       bool,
-	ns_escaped:    bool,
-	is_glob:       bool,
+	specifier:            string,
+	imported_name:        string,
+	local_name:           string,
+	ns_members:           []string,
+	span:                 sp.Span,
+	target_file:          int, // -1 if external / unresolved / non-source asset
+	kind:                 Import_Ref_Kind,
+	is_type:              bool,
+	ns_escaped:           bool,
+	is_glob:              bool,
+	resolved_via_baseurl: bool,
 }
 
 @(private = "package")

@@ -25,7 +25,9 @@ _Extract_Ctx :: struct {
 	// Local binding -> first export info (for X17007 duplicate-export detection).
 	seen_local_exps:  map[string]_First_Export,
 	// Local type-only declaration names (`type Foo`, `interface Foo`, `enum Foo`) in current program.
-	local_type_decls: map[string]struct{},
+	local_type_decls:  map[string]struct{},
+	// Local runtime value declaration names (`const`/`let`/`var`/`function`/`class`/value imports).
+	local_value_decls: map[string]struct{},
 	// Namespace import local name -> index into `imports`.
 	ns_import_map:    map[string]int,
 	// Per-namespace accessed member sets (parallel to `imports` via index map).
@@ -76,9 +78,10 @@ extract_file_module_info :: proc(
 		imports          = make([dynamic]Import_Ref, 0, 8, scratch_alloc),
 		exports          = make([dynamic]Export_Decl, 0, 8, scratch_alloc),
 		dups             = make([dynamic]Duplicate_Export_Info, 0, 2, scratch_alloc),
-		seen_local_exps  = make(map[string]_First_Export, 8, scratch_alloc),
-		local_type_decls = make(map[string]struct{}, 8, scratch_alloc),
-		ns_import_map    = make(map[string]int, 4, scratch_alloc),
+		seen_local_exps   = make(map[string]_First_Export, 8, scratch_alloc),
+		local_type_decls  = make(map[string]struct{}, 8, scratch_alloc),
+		local_value_decls = make(map[string]struct{}, 8, scratch_alloc),
+		ns_import_map     = make(map[string]int, 4, scratch_alloc),
 		ns_members_map   = make(map[int][dynamic]string, 4, scratch_alloc),
 		is_astro_file    = info.kind == .Astro,
 	}
@@ -199,7 +202,8 @@ _extract_from_js_program :: proc(ctx: ^_Extract_Ctx, prog: ^ast.Program) {
 		return
 	}
 
-	// Pass 1: record local type/interface/enum declarations so `export { MyType }` is classified as type-only.
+	// Pass 1: record local type and value declarations so `export { MyType }` is classified
+	// accurately (including TS value+type declaration merging like `type Foo = ...; const Foo = ...;`).
 	for stmt in prog.body {
 		#partial switch s in stmt {
 		case ^ast.Ts_Type_Alias_Declaration:
@@ -213,6 +217,39 @@ _extract_from_js_program :: proc(ctx: ^_Extract_Ctx, prog: ^ast.Program) {
 		case ^ast.Ts_Enum_Declaration:
 			if s != nil && s.name != nil {
 				ctx.local_type_decls[s.name.name] = {}
+			}
+		case ^ast.Variable_Declaration:
+			if s != nil && !s.declare {
+				for &vd in s.declarations {
+					_record_local_value_pattern(ctx, vd.binding)
+				}
+			}
+		case ^ast.Function_Node:
+			if s != nil && s.name != nil && (.Declare not_in s.flags) && s.kind != .TS_Declare_Function {
+				ctx.local_value_decls[s.name.name] = {}
+			}
+		case ^ast.Class_Node:
+			if s != nil && s.name != nil && (.Declare not_in s.flags) {
+				ctx.local_value_decls[s.name.name] = {}
+			}
+		case ^ast.Import_Declaration:
+			if s != nil && s.import_kind != .Type {
+				for spec in s.specifiers {
+					switch sp_item in spec {
+					case ^ast.Import_Specifier:
+						if sp_item != nil && sp_item.local != nil && sp_item.import_kind != .Type {
+							ctx.local_value_decls[sp_item.local.name] = {}
+						}
+					case ^ast.Import_Default_Specifier:
+						if sp_item != nil && sp_item.local != nil {
+							ctx.local_value_decls[sp_item.local.name] = {}
+						}
+					case ^ast.Import_Namespace_Specifier:
+						if sp_item != nil && sp_item.local != nil {
+							ctx.local_value_decls[sp_item.local.name] = {}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -318,7 +355,8 @@ _extract_export_decl :: proc(ctx: ^_Extract_Ctx, decl: ^ast.Export_Declaration) 
 	if ctx.is_svelte_instance {
 		return
 	}
-	is_pub := _has_public_jsdoc(ctx.text, decl.span.start)
+	is_pub := _has_jsdoc_tag(ctx.text, decl.span.start, "@public")
+	is_alias := _has_jsdoc_tag(ctx.text, decl.span.start, "@alias")
 	decl_is_type := decl.export_kind == .Type
 
 	#partial switch d in decl.declaration {
@@ -328,42 +366,76 @@ _extract_export_decl :: proc(ctx: ^_Extract_Ctx, decl: ^ast.Export_Declaration) 
 		}
 		is_t := decl_is_type || d.declare
 		for &vd in d.declarations {
-			_collect_exported_binding_pattern(ctx, vd.binding, is_t, is_pub)
+			_collect_exported_binding_pattern(ctx, vd.binding, is_t, is_pub, is_alias)
 		}
 	case ^ast.Function_Node:
 		if d != nil && d.name != nil {
 			is_t := decl_is_type || .Declare in d.flags || d.kind == .TS_Declare_Function
-			_record_local_export(ctx, d.name.name, d.name.name, d.name.span, is_t, is_pub, false)
+			_record_local_export(ctx, d.name.name, d.name.name, d.name.span, is_t, is_pub, is_alias, false)
 		}
 	case ^ast.Class_Node:
 		if d != nil && d.name != nil {
 			is_t := decl_is_type || .Declare in d.flags
-			_record_local_export(ctx, d.name.name, d.name.name, d.name.span, is_t, is_pub, false)
+			_record_local_export(ctx, d.name.name, d.name.name, d.name.span, is_t, is_pub, is_alias, false)
 		}
 	case ^ast.Ts_Type_Alias_Declaration:
 		if d != nil && d.name != nil {
 			if ctx.is_astro_file && d.name.name == "Props" {
 				return
 			}
-			_record_local_export(ctx, d.name.name, d.name.name, d.name.span, true, is_pub, false)
+			_record_local_export(ctx, d.name.name, d.name.name, d.name.span, true, is_pub, is_alias, false)
 		}
 	case ^ast.Ts_Interface_Declaration:
 		if d != nil && d.name != nil {
 			if ctx.is_astro_file && d.name.name == "Props" {
 				return
 			}
-			_record_local_export(ctx, d.name.name, d.name.name, d.name.span, true, is_pub, false)
+			_record_local_export(ctx, d.name.name, d.name.name, d.name.span, true, is_pub, is_alias, false)
 		}
 	case ^ast.Ts_Enum_Declaration:
 		if d != nil && d.name != nil {
 			// Knip classifies `export enum` under `unused/types` (X17003).
-			_record_local_export(ctx, d.name.name, d.name.name, d.name.span, true, is_pub, false)
+			_record_local_export(ctx, d.name.name, d.name.name, d.name.span, true, is_pub, is_alias, false)
 		}
 	case ^ast.Ts_Module_Declaration:
 		if d != nil {
 			if bi, ok := d.name.(^ast.Binding_Ident); ok && bi != nil {
-				_record_local_export(ctx, bi.name, bi.name, bi.span, decl_is_type || d.declare, is_pub, false)
+				_record_local_export(ctx, bi.name, bi.name, bi.span, decl_is_type || d.declare, is_pub, is_alias, false)
 			}
+		}
+	}
+}
+
+@(private = "file")
+_record_local_value_pattern :: proc(ctx: ^_Extract_Ctx, pat: ast.Binding_Pattern) {
+	#partial switch p in pat {
+	case ^ast.Binding_Ident:
+		if p != nil {
+			ctx.local_value_decls[p.name] = {}
+		}
+	case ^ast.Object_Pattern:
+		if p != nil {
+			for &prop in p.properties {
+				_record_local_value_pattern(ctx, prop.value)
+			}
+			if p.rest != nil {
+				_record_local_value_pattern(ctx, p.rest.argument)
+			}
+		}
+	case ^ast.Array_Pattern:
+		if p != nil {
+			for elem in p.elements {
+				if bp, ok := elem.(ast.Binding_Pattern); ok {
+					_record_local_value_pattern(ctx, bp)
+				}
+			}
+			if p.rest != nil {
+				_record_local_value_pattern(ctx, p.rest.argument)
+			}
+		}
+	case ^ast.Assignment_Pattern:
+		if p != nil {
+			_record_local_value_pattern(ctx, p.left)
 		}
 	}
 }
@@ -374,35 +446,36 @@ _collect_exported_binding_pattern :: proc(
 	pat: ast.Binding_Pattern,
 	is_type: bool,
 	is_public: bool,
+	is_alias: bool,
 ) {
 	#partial switch p in pat {
 	case ^ast.Binding_Ident:
 		if p != nil {
-			_record_local_export(ctx, p.name, p.name, p.span, is_type, is_public, false)
+			_record_local_export(ctx, p.name, p.name, p.span, is_type, is_public, is_alias, false)
 		}
 	case ^ast.Object_Pattern:
 		if p != nil {
 			for &prop in p.properties {
-				_collect_exported_binding_pattern(ctx, prop.value, is_type, is_public)
+				_collect_exported_binding_pattern(ctx, prop.value, is_type, is_public, is_alias)
 			}
 			if p.rest != nil {
-				_collect_exported_binding_pattern(ctx, p.rest.argument, is_type, is_public)
+				_collect_exported_binding_pattern(ctx, p.rest.argument, is_type, is_public, is_alias)
 			}
 		}
 	case ^ast.Array_Pattern:
 		if p != nil {
 			for elem in p.elements {
 				if bp, ok := elem.(ast.Binding_Pattern); ok {
-					_collect_exported_binding_pattern(ctx, bp, is_type, is_public)
+					_collect_exported_binding_pattern(ctx, bp, is_type, is_public, is_alias)
 				}
 			}
 			if p.rest != nil {
-				_collect_exported_binding_pattern(ctx, p.rest.argument, is_type, is_public)
+				_collect_exported_binding_pattern(ctx, p.rest.argument, is_type, is_public, is_alias)
 			}
 		}
 	case ^ast.Assignment_Pattern:
 		if p != nil {
-			_collect_exported_binding_pattern(ctx, p.left, is_type, is_public)
+			_collect_exported_binding_pattern(ctx, p.left, is_type, is_public, is_alias)
 		}
 	}
 }
@@ -416,7 +489,8 @@ _extract_export_named_decl :: proc(ctx: ^_Extract_Ctx, decl: ^ast.Export_Named_D
 	if ctx.is_svelte_instance {
 		return
 	}
-	is_pub := _has_public_jsdoc(ctx.text, decl.span.start)
+	is_pub := _has_jsdoc_tag(ctx.text, decl.span.start, "@public")
+	is_alias := _has_jsdoc_tag(ctx.text, decl.span.start, "@alias")
 	for spec in decl.specifiers {
 		if spec == nil {
 			continue
@@ -426,7 +500,9 @@ _extract_export_named_decl :: proc(ctx: ^_Extract_Ctx, decl: ^ast.Export_Named_D
 		if exp_span == sp.SPAN_NONE {
 			exp_span = spec.span
 		}
-		is_t := decl.export_kind == .Type || spec.export_kind == .Type || (loc_name in ctx.local_type_decls)
+		is_t := decl.export_kind == .Type ||
+			spec.export_kind == .Type ||
+			((loc_name in ctx.local_type_decls) && !(loc_name in ctx.local_value_decls))
 		if ctx.is_astro_file && exp_name == "Props" && is_t {
 			continue
 		}
@@ -434,7 +510,7 @@ _extract_export_named_decl :: proc(ctx: ^_Extract_Ctx, decl: ^ast.Export_Named_D
 		if ns_idx, is_ns := ctx.ns_import_map[loc_name]; is_ns {
 			ctx.imports[ns_idx].ns_escaped = true
 		}
-		_record_local_export(ctx, exp_name, loc_name, exp_span, is_t, is_pub, true)
+		_record_local_export(ctx, exp_name, loc_name, exp_span, is_t, is_pub, is_alias, true)
 	}
 }
 
@@ -485,7 +561,8 @@ _extract_export_default_decl :: proc(ctx: ^_Extract_Ctx, decl: ^ast.Export_Defau
 	if ctx.is_svelte_instance {
 		return
 	}
-	is_pub := _has_public_jsdoc(ctx.text, decl.span.start)
+	is_pub := _has_jsdoc_tag(ctx.text, decl.span.start, "@public")
+	is_alias := _has_jsdoc_tag(ctx.text, decl.span.start, "@alias")
 	local_name := ""
 	exp_span := decl.span
 	is_t := false
@@ -517,13 +594,13 @@ _extract_export_default_decl :: proc(ctx: ^_Extract_Ctx, decl: ^ast.Export_Defau
 			if ns_idx, is_ns := ctx.ns_import_map[local_name]; is_ns {
 				ctx.imports[ns_idx].ns_escaped = true
 			}
-			if local_name in ctx.local_type_decls {
+			if (local_name in ctx.local_type_decls) && !(local_name in ctx.local_value_decls) {
 				is_t = true
 			}
 		}
 	}
 
-	_record_local_export(ctx, "default", local_name, exp_span, is_t, is_pub, true)
+	_record_local_export(ctx, "default", local_name, exp_span, is_t, is_pub, is_alias, true)
 }
 
 @(private = "file")
@@ -586,25 +663,22 @@ _record_local_export :: proc(
 	span: sp.Span,
 	is_type: bool,
 	is_public: bool,
+	is_alias: bool,
 	from_spec: bool,
 ) {
 	// Duplicate export detection (X17007):
 	// Same local identifier exported multiple times from the same module (e.g.
 	// `export const foo = 1; export default foo;` or `export { foo, foo as bar };`),
-	// while permitting TypeScript declaration merging / function overloads (same export_name from declarations).
+	// while permitting:
+	// - TypeScript value+type declaration merging (`export type Foo = ...; export const Foo = ...;`
+	//   and `export type { Foo }; export { Foo };`),
+	// - TypeScript function overloads / interface / namespace merging,
+	// - Explicit `/** @alias */` JSDoc annotation.
 	if len(local_name) > 0 {
 		if prev, exists := ctx.seen_local_exps[local_name]; exists {
-			is_dup := prev.export_name != export_name || (from_spec && prev.from_spec)
-			if is_dup {
-				_, _ = append(&ctx.dups, Duplicate_Export_Info{
-					local_name        = local_name,
-					first_export_name = prev.export_name,
-					dup_export_name   = export_name,
-					first_span        = prev.span,
-					dup_span          = span,
-				})
-			} else if !is_type && prev.is_type {
-				// Value + type declaration merge (`export type Foo = ...; export const Foo = ...`) -> keep non-type entry.
+			is_value_type_merge := prev.export_name == export_name && prev.is_type != is_type
+			if is_value_type_merge {
+				// Value + type declaration merge -> keep single non-type export entry.
 				for &e in ctx.exports {
 					if e.export_name == export_name {
 						e.is_type = false
@@ -613,6 +687,19 @@ _record_local_export :: proc(
 						}
 						return
 					}
+				}
+				return
+			}
+			is_dup := prev.export_name != export_name || (from_spec && prev.from_spec)
+			if is_dup {
+				if !is_alias {
+					_, _ = append(&ctx.dups, Duplicate_Export_Info{
+						local_name        = local_name,
+						first_export_name = prev.export_name,
+						dup_export_name   = export_name,
+						first_span        = prev.span,
+						dup_span          = span,
+					})
 				}
 			} else {
 				// Same-name overload / interface merge: don't append duplicate export entry.
@@ -702,11 +789,11 @@ _js_ref_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Contr
 	#partial switch n in node {
 	case ^ast.Import_Expr:
 		if n != nil {
-			if lit, ok := n.source.(^ast.String_Literal); ok && lit != nil {
+			if spec_val, spec_span, ok := _static_string_expr(n.source); ok {
 				_, _ = append(&ctx.imports, Import_Ref{
-					specifier     = string(lit.value),
+					specifier     = spec_val,
 					imported_name = "*",
-					span          = lit.span,
+					span          = spec_span,
 					kind          = .Dynamic,
 				})
 			}
@@ -756,13 +843,13 @@ _check_special_call :: proc(ctx: ^_Extract_Ctx, call: ^ast.Call_Expr) {
 		return
 	}
 
-	// `require("...")`
+	// `require("...")` / ``require(`...`)``
 	if id, is_id := call.callee.(^ast.Ident_Ref); is_id && id != nil && id.name == "require" {
-		if lit, is_str := call.arguments[0].(^ast.String_Literal); is_str && lit != nil {
+		if spec_val, spec_span, ok := _static_string_expr(call.arguments[0]); ok {
 			_, _ = append(&ctx.imports, Import_Ref{
-				specifier     = string(lit.value),
+				specifier     = spec_val,
 				imported_name = "*",
-				span          = lit.span,
+				span          = spec_span,
 				kind          = .Dynamic,
 			})
 		}
@@ -772,11 +859,11 @@ _check_special_call :: proc(ctx: ^_Extract_Ctx, call: ^ast.Call_Expr) {
 	// `require.resolve("...")` or `import.meta.glob("..." | ["..."])`
 	if mem, is_mem := call.callee.(^ast.Static_Member_Expr); is_mem && mem != nil {
 		if id, is_id := mem.object.(^ast.Ident_Ref); is_id && id != nil && id.name == "require" && mem.property.name == "resolve" {
-			if lit, is_str := call.arguments[0].(^ast.String_Literal); is_str && lit != nil {
+			if spec_val, spec_span, ok := _static_string_expr(call.arguments[0]); ok {
 				_, _ = append(&ctx.imports, Import_Ref{
-					specifier     = string(lit.value),
+					specifier     = spec_val,
 					imported_name = "*",
-					span          = lit.span,
+					span          = spec_span,
 					kind          = .Side_Effect,
 				})
 			}
@@ -784,19 +871,19 @@ _check_special_call :: proc(ctx: ^_Extract_Ctx, call: ^ast.Call_Expr) {
 		}
 		if _, is_meta := mem.object.(^ast.Import_Meta); is_meta && (mem.property.name == "glob" || mem.property.name == "globEager") {
 			arg0 := call.arguments[0]
-			if lit, is_str := arg0.(^ast.String_Literal); is_str && lit != nil {
+			if spec_val, spec_span, ok := _static_string_expr(arg0); ok {
 				_, _ = append(&ctx.imports, Import_Ref{
-					specifier = string(lit.value),
-					span      = lit.span,
+					specifier = spec_val,
+					span      = spec_span,
 					kind      = .Side_Effect,
 					is_glob   = true,
 				})
 			} else if arr, is_arr := arg0.(^ast.Array_Expr); is_arr && arr != nil {
 				for elem in arr.elements {
-					if lit2, is_str2 := elem.(^ast.String_Literal); is_str2 && lit2 != nil {
+					if spec_val2, spec_span2, ok2 := _static_string_expr(elem); ok2 {
 						_, _ = append(&ctx.imports, Import_Ref{
-							specifier = string(lit2.value),
-							span      = lit2.span,
+							specifier = spec_val2,
+							span      = spec_span2,
 							kind      = .Side_Effect,
 							is_glob   = true,
 						})
@@ -805,6 +892,19 @@ _check_special_call :: proc(ctx: ^_Extract_Ctx, call: ^ast.Call_Expr) {
 			}
 		}
 	}
+}
+
+@(private = "file", require_results)
+_static_string_expr :: proc "contextless" (node: $T) -> (string, sp.Span, bool) {
+	if lit, is_str := node.(^ast.String_Literal); is_str && lit != nil {
+		return string(lit.value), lit.span, true
+	}
+	if tl, is_tl := node.(^ast.Template_Literal); is_tl && tl != nil {
+		if len(tl.expressions) == 0 && len(tl.quasis) == 1 && (.Cooked_Invalid not_in tl.quasis[0].flags) {
+			return string(tl.quasis[0].cooked), tl.span, true
+		}
+	}
+	return "", sp.SPAN_NONE, false
 }
 
 @(private = "file")
@@ -1185,9 +1285,9 @@ _extract_from_css_sheet :: proc(ctx: ^_Extract_Ctx, sheet: ^css_ast.Stylesheet) 
 // Small Utility Helpers
 // =============================================================================
 
-// Check whether a `/** ... @public ... */` JSDoc comment immediately precedes byte offset `pos`.
+// Check whether a `/** ... <tag> ... */` JSDoc comment immediately precedes byte offset `pos`.
 @(private = "file", require_results)
-_has_public_jsdoc :: proc "contextless" (text: string, pos: u32) -> bool {
+_has_jsdoc_tag :: proc "contextless" (text: string, pos: u32, tag: string) -> bool {
 	if int(pos) <= 0 || int(pos) > len(text) {
 		return false
 	}
@@ -1216,7 +1316,7 @@ _has_public_jsdoc :: proc "contextless" (text: string, pos: u32) -> bool {
 				return false
 			}
 			body := text[start + 2:end]
-			if _contains_jsdoc_tag(body, "@public") {
+			if _contains_jsdoc_tag(body, tag) {
 				return true
 			}
 			cur = start

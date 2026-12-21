@@ -43,10 +43,12 @@ resolve_entry_points :: proc(
 		}
 	}
 
-	// 1. Resolve explicit `package.json` entry specifiers and `scripts` local file refs.
+	// 1. Resolve explicit `package.json` entry specifiers (exact and wildcard patterns) and `scripts` local file refs.
 	for &pkg, pi in pkgs {
 		for spec in pkg.entry_specs {
-			if idx, ok := _resolve_pkg_entry_file(scratch, pkg.dir, spec, file_index_by_abs); ok {
+			if _spec_has_star(spec) {
+				_mark_wildcard_pkg_entries(pi, spec, files)
+			} else if idx, ok := _resolve_pkg_entry_file(scratch, pkg.dir, spec, file_index_by_abs); ok {
 				files[idx].is_entry = true
 			}
 		}
@@ -148,6 +150,36 @@ _resolve_pkg_entry_file :: proc(
 		return idx, true
 	}
 
+	// TS ESM `.js` -> `.ts`/`.tsx`/`.d.ts`/`.jsx`, `.mjs` -> `.mts`/`.d.mts`, `.cjs` -> `.cts`/`.d.cts` mapping.
+	if str_has_suffix(joined, ".js") {
+		stem := joined[:len(joined) - 3]
+		for ext in ([?]string{".ts", ".tsx", ".d.ts", ".jsx"}) {
+			if cand, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+				if idx, ok := file_index_by_abs[cand]; ok {
+					return idx, true
+				}
+			}
+		}
+	} else if str_has_suffix(joined, ".mjs") {
+		stem := joined[:len(joined) - 4]
+		for ext in ([?]string{".mts", ".d.mts"}) {
+			if cand, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+				if idx, ok := file_index_by_abs[cand]; ok {
+					return idx, true
+				}
+			}
+		}
+	} else if str_has_suffix(joined, ".cjs") {
+		stem := joined[:len(joined) - 4]
+		for ext in ([?]string{".cts", ".d.cts"}) {
+			if cand, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+				if idx, ok := file_index_by_abs[cand]; ok {
+					return idx, true
+				}
+			}
+		}
+	}
+
 	// Extension probing for extensionless package entry specs (`"main": "src/index"`).
 	EXTS :: [?]string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".svelte", ".astro"}
 	for ext in EXTS {
@@ -165,6 +197,101 @@ _resolve_pkg_entry_file :: proc(
 		}
 	}
 	return -1, false
+}
+
+@(private = "file", require_results)
+_spec_has_star :: proc "contextless" (s: string) -> bool {
+	for i in 0 ..< len(s) {
+		if s[i] == '*' {
+			return true
+		}
+	}
+	return false
+}
+
+// Match `package.json` wildcard `exports` targets (e.g. `./src/*.ts`, `./lib/*.js`, `./src/public/*/index.ts`)
+// against files belonging to workspace `pkg_idx`. In Node.js exports patterns, `*` matches arbitrary subpath segments.
+@(private = "file")
+_mark_wildcard_pkg_entries :: proc "contextless" (pkg_idx: int, raw_spec: string, files: []File_Module_Info) {
+	spec := strip_specifier_query(raw_spec)
+	if str_has_prefix(spec, "./") {
+		spec = spec[2:]
+	}
+	if len(spec) == 0 {
+		return
+	}
+	star := -1
+	for i in 0 ..< len(spec) {
+		if spec[i] == '*' {
+			star = i
+			break
+		}
+	}
+	if star < 0 {
+		return
+	}
+	prefix := spec[:star]
+	suffix := spec[star + 1:]
+
+	for &f in files {
+		if f.pkg_idx != pkg_idx || f.is_entry {
+			continue
+		}
+		rel := f.pkg_rel_path
+		if len(rel) == 0 {
+			rel = f.rel_path
+		}
+		if _match_export_wildcard_path(prefix, suffix, rel) {
+			f.is_entry = true
+		}
+	}
+}
+
+@(private = "file", require_results)
+_match_export_wildcard_path :: proc "contextless" (prefix, suffix, rel: string) -> bool {
+	if !str_has_prefix(rel, prefix) {
+		return false
+	}
+	rest := rel[len(prefix):]
+	if len(suffix) == 0 {
+		return len(rest) > 0
+	}
+	if len(rest) > len(suffix) && str_has_suffix(rest, suffix) {
+		return true
+	}
+	// Handle ESM TS `.js` -> `.ts`/`.tsx`/`.jsx`/`.d.ts`, `.mjs` -> `.mts`/`.d.mts`, `.cjs` -> `.cts`/`.d.cts`.
+	if str_has_suffix(suffix, ".js") {
+		base_suf := suffix[:len(suffix) - 3]
+		for ext in ([?]string{".ts", ".tsx", ".jsx", ".d.ts"}) {
+			if len(rest) > len(base_suf) + len(ext) && str_has_suffix(rest, ext) {
+				before_ext := rest[:len(rest) - len(ext)]
+				if str_has_suffix(before_ext, base_suf) {
+					return true
+				}
+			}
+		}
+	} else if str_has_suffix(suffix, ".mjs") {
+		base_suf := suffix[:len(suffix) - 4]
+		for ext in ([?]string{".mts", ".d.mts"}) {
+			if len(rest) > len(base_suf) + len(ext) && str_has_suffix(rest, ext) {
+				before_ext := rest[:len(rest) - len(ext)]
+				if str_has_suffix(before_ext, base_suf) {
+					return true
+				}
+			}
+		}
+	} else if str_has_suffix(suffix, ".cjs") {
+		base_suf := suffix[:len(suffix) - 4]
+		for ext in ([?]string{".cts", ".d.cts"}) {
+			if len(rest) > len(base_suf) + len(ext) && str_has_suffix(rest, ext) {
+				before_ext := rest[:len(rest) - len(ext)]
+				if str_has_suffix(before_ext, base_suf) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -199,14 +326,29 @@ _is_sveltekit_entry :: proc "contextless" (pkg_rel: string) -> bool {
 	}
 	return workspace.glob_match("src/hooks.{js,mjs,ts,mts}", pkg_rel) ||
 		workspace.glob_match("src/hooks.{client,server,universal}.{js,mjs,ts,mts}", pkg_rel) ||
+		workspace.glob_match("src/instrumentation.server.{js,mjs,ts,mts}", pkg_rel) ||
 		workspace.glob_match("src/params/*.{js,mjs,ts,mts}", pkg_rel) ||
 		workspace.glob_match("src/service-worker.{js,mjs,ts,mts}", pkg_rel)
 }
 
 @(private = "file", require_results)
 _is_astro_page_path :: proc "contextless" (pkg_rel: string) -> bool {
-	return workspace.glob_match("src/pages/**/*.{astro,ts,js,mjs,mts,md,mdx}", pkg_rel) ||
-		workspace.glob_match("src/pages/*.{astro,ts,js,mjs,mts,md,mdx}", pkg_rel)
+	if !(workspace.glob_match("src/pages/**/*.{astro,ts,js,mjs,mts,md,mdx}", pkg_rel) ||
+		workspace.glob_match("src/pages/*.{astro,ts,js,mjs,mts,md,mdx}", pkg_rel)) {
+		return false
+	}
+	// Astro ignores files and directories inside `src/pages/` whose segment starts with `_`.
+	sub := pkg_rel[len("src/pages/"):]
+	seg_start := 0
+	for i := 0; i <= len(sub); i += 1 {
+		if i == len(sub) || sub[i] == '/' {
+			if i > seg_start && sub[seg_start] == '_' {
+				return false
+			}
+			seg_start = i + 1
+		}
+	}
+	return true
 }
 
 @(private = "file", require_results)

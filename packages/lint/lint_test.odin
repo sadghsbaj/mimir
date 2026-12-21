@@ -529,3 +529,92 @@ test_workspace_1t_vs_4t_determinism :: proc(t: ^testing.T) {
 	testing.expect_value(t, res_4t.total_warnings, res_1t.total_warnings)
 	testing.expect_value(t, out_4t, out_1t)
 }
+
+// =============================================================================
+// 6. Red-Team: CRLF Auto-Fix + Cross-Domain Suppressions, Empty/Bad-UTF8 & Filtered Unused
+// =============================================================================
+
+@(test)
+test_redteam_crlf_autofix_empty_invalid_utf8_and_filtered_unused :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-lint-rt-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. CRLF file with cross-domain `ts/no-floating-promises` suppression + safe & unsafe fixes:
+	//    `--fix-unsafe` MUST NOT delete the cross-domain suppression comment, MUST preserve CRLF!
+	crlf_src :=
+		"async function task(): Promise<void> {}\r\n" +
+		"export function run() {\r\n" +
+		"  // mimir-lint-disable-next-line ts/no-floating-promises\r\n" +
+		"  task();\r\n" +
+		"  var n = 1;\r\n" +
+		"  if (n == 1) {\r\n" +
+		"    debugger;\r\n" +
+		"  }\r\n" +
+		"}\r\n"
+	crlf_abs := _write_file(t, tmp_root, {"src", "crlf.ts"}, crlf_src, alloc)
+	defer delete(crlf_abs, alloc)
+
+	// 2. Empty 0-byte TS file + invalid UTF-8 file (must report IO error & remain untouched on disk!).
+	empty_abs := _write_file(t, tmp_root, {"src", "empty.ts"}, "", alloc)
+	defer delete(empty_abs, alloc)
+
+	bad_bytes := "const x = \"\xff\xfe\x00\";\n"
+	bad_abs := _write_file(t, tmp_root, {"src", "bad_utf8.ts"}, bad_bytes, alloc)
+	defer delete(bad_abs, alloc)
+
+	// 3. Unrelated dead file + unused package.json dep outside `targets` when `filter_unused_to_targets = true`.
+	pkg_abs := _write_file(t, tmp_root, {"package.json"}, `{"name":"rt","main":"src/crlf.ts","dependencies":{"unused-dep":"^1.0.0"}}` + "\n", alloc)
+	defer delete(pkg_abs, alloc)
+	orphan_abs := _write_file(t, tmp_root, {"src", "orphan.ts"}, "export const dead = 1;\n", alloc)
+	defer delete(orphan_abs, alloc)
+
+	opts := default_file_lint_options()
+	opts.parts = lint_core.LINT_PARTS_ALL
+
+	targets := [3]Workspace_Target{
+		{abs_path = crlf_abs, rel_path = "src/crlf.ts", dialect = .TS, opts = opts},
+		{abs_path = empty_abs, rel_path = "src/empty.ts", dialect = .TS, opts = opts},
+		{abs_path = bad_abs, rel_path = "src/bad_utf8.ts", dialect = .TS, opts = opts},
+	}
+
+	res := lint_workspace(
+		Workspace_Lint_Options{
+			targets                  = targets[:],
+			project_root             = tmp_root,
+			base_rules               = opts.rules,
+			parts                    = opts.parts,
+			fix_mode                 = .Include_Suggestions,
+			threads                  = 2,
+			write_fixes              = true,
+			filter_unused_to_targets = true,
+		},
+		alloc,
+	)
+	defer workspace_lint_result_destroy(&res)
+
+	// `bad_utf8.ts` failed read safely and was NEVER overwritten on disk.
+	testing.expect_value(t, res.io_errors, 1)
+	testing.expect(t, res.files[2].has_io_error)
+	raw_bad, b_err := os.read_entire_file(bad_abs, alloc)
+	testing.expect_value(t, b_err, nil)
+	defer delete(raw_bad, alloc)
+	testing.expect_value(t, string(raw_bad), bad_bytes)
+
+	// `crlf.ts` fixed `debugger;`, `var`, `==`, preserved CRLF & cross-domain suppression, zero false X12999/X15001!
+	testing.expect(t, res.files[0].fixed)
+	testing.expect(t, strings.contains(res.files[0].source_text, "mimir-lint-disable-next-line ts/no-floating-promises"))
+	testing.expect(t, strings.contains(res.files[0].source_text, "\r\n"))
+	testing.expect(t, !strings.contains(res.files[0].source_text, "debugger"))
+	testing.expect(t, !strings.contains(res.files[0].source_text, "var n"))
+	testing.expect(t, strings.contains(res.files[0].source_text, "==="))
+	testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_FLOATING_PROMISES), 0)
+	testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION), 0)
+
+	// `filter_unused_to_targets = true` must NOT leak `package.json` or `src/orphan.ts` into `extra_files`!
+	testing.expect_value(t, len(res.extra_files), 0)
+}

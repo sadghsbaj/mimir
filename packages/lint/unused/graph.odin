@@ -161,6 +161,20 @@ build_and_propagate_graph :: proc(
 				continue
 			}
 
+			// `tsconfig.json` `baseUrl` implicit relative resolution (e.g. `baseUrl: "src"` -> `import "hello/world"`).
+			if pkg.has_tsconfig_base_url && len(pkg.tsconfig_base_dir) > 0 {
+				bu_cand := resolver.join_path(scratch, pkg.tsconfig_base_dir, clean_spec)
+				if tgt, found := _probe_file_with_exts(scratch, bu_cand, file_index_by_abs); found {
+					imp.target_file = tgt
+					imp.resolved_via_baseurl = true
+					continue
+				}
+				if os.exists(bu_cand) && !os.is_directory(bu_cand) {
+					imp.resolved_via_baseurl = true
+					continue
+				}
+			}
+
 			// Bare package specifier (`lodash`, `@scope/pkg/subpath`, or monorepo workspace pkg).
 			bare_pkg, is_bare := extract_bare_package_name(clean_spec)
 			if !is_bare {
@@ -238,7 +252,7 @@ build_and_propagate_graph :: proc(
 		}
 		pkg := &pkgs[pi]
 		for &imp in f.imports {
-			if imp.is_glob || len(imp.specifier) == 0 {
+			if imp.is_glob || imp.resolved_via_baseurl || len(imp.specifier) == 0 {
 				continue
 			}
 			if is_node_builtin(imp.specifier) {
@@ -613,7 +627,47 @@ _resolve_workspace_pkg_import :: proc(
 	bare_pkg: string,
 	file_index_by_abs: map[string]int,
 ) -> (int, bool) {
-	// Subpath import into workspace package (e.g. `@repo/ui/Button`).
+	// 1. Match `target_ws.export_entries` (exact subpath first, then wildcard patterns like `"./*": "./src/*.ts"`).
+	subpath_key := "."
+	if len(spec) > len(bare_pkg) + 1 && spec[len(bare_pkg)] == '/' {
+		if sk, sk_err := arena.alloc_concat(scratch, "./", spec[len(bare_pkg) + 1:]); sk_err == nil {
+			subpath_key = sk
+		}
+	}
+	if len(target_ws.export_entries) > 0 {
+		// Exact subpath match first.
+		for exp_ent in target_ws.export_entries {
+			if exp_ent.subpath == subpath_key {
+				for tgt in exp_ent.targets {
+					clean := strip_specifier_query(tgt)
+					if str_has_prefix(clean, "./") {
+						clean = clean[2:]
+					}
+					cand := resolver.join_path(scratch, target_ws.dir, clean)
+					if idx, ok := _probe_file_with_exts(scratch, cand, file_index_by_abs); ok {
+						return idx, true
+					}
+				}
+			}
+		}
+		// Wildcard subpath pattern match (e.g. `"./components/*": "./src/ui/*.ts"`).
+		for exp_ent in target_ws.export_entries {
+			if matched_star, ok := _match_star_pattern(scratch, exp_ent.subpath, subpath_key); ok {
+				for tgt in exp_ent.targets {
+					mapped := _subst_star(scratch, strip_specifier_query(tgt), matched_star)
+					if str_has_prefix(mapped, "./") {
+						mapped = mapped[2:]
+					}
+					cand := resolver.join_path(scratch, target_ws.dir, mapped)
+					if idx, found := _probe_file_with_exts(scratch, cand, file_index_by_abs); found {
+						return idx, true
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Fallback: direct subpath import into workspace package (e.g. `@repo/ui/Button`).
 	if len(spec) > len(bare_pkg) + 1 && spec[len(bare_pkg)] == '/' {
 		sub := spec[len(bare_pkg) + 1:]
 		cand := resolver.join_path(scratch, target_ws.dir, sub)
@@ -628,7 +682,7 @@ _resolve_workspace_pkg_import :: proc(
 		}
 	}
 
-	// Root import of workspace package -> resolve via its `package.json` entry specs or `src/index.*`.
+	// 3. Root import of workspace package -> resolve via its `package.json` entry specs or `src/index.*`.
 	for espec in target_ws.entry_specs {
 		clean := strip_specifier_query(espec)
 		if str_has_prefix(clean, "./") {
@@ -677,16 +731,20 @@ _probe_file_with_exts :: proc(
 		}
 	} else if str_has_suffix(cand, ".mjs") {
 		stem := cand[:len(cand) - 4]
-		if p, err := arena.alloc_concat(scratch, stem, ".mts"); err == nil {
-			if idx, ok := file_index_by_abs[p]; ok {
-				return idx, true
+		for ext in ([?]string{".mts", ".d.mts"}) {
+			if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+				if idx, ok := file_index_by_abs[p]; ok {
+					return idx, true
+				}
 			}
 		}
 	} else if str_has_suffix(cand, ".cjs") {
 		stem := cand[:len(cand) - 4]
-		if p, err := arena.alloc_concat(scratch, stem, ".cts"); err == nil {
-			if idx, ok := file_index_by_abs[p]; ok {
-				return idx, true
+		for ext in ([?]string{".cts", ".d.cts"}) {
+			if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+				if idx, ok := file_index_by_abs[p]; ok {
+					return idx, true
+				}
 			}
 		}
 	}

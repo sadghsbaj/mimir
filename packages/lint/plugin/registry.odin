@@ -384,38 +384,27 @@ _normalize_rel_path :: proc(path: string, alloc: mem.Allocator) -> string {
 	b: strings.Builder
 	strings.builder_init_len_cap(&b, 0, len(path), alloc)
 
-	prev_slash := false
-	for i in 0 ..< len(path) {
-		c := path[i]
-		if c == '\\' {
-			c = '/'
+	// Normalize separators (`\` -> `/`), collapse duplicate slashes, and drop `.` segments
+	// (both leading `./` and interior `/./`) so `.mimir/./plugins/a.odin` matches `.mimir/plugins/a.odin`.
+	first := true
+	seg_start := 0
+	for i := 0; i <= len(path); i += 1 {
+		if i < len(path) && path[i] != '/' && path[i] != '\\' {
+			continue
 		}
-		if c == '/' {
-			if prev_slash {
-				continue
-			}
-			prev_slash = true
-		} else {
-			prev_slash = false
+		seg := path[seg_start:i]
+		seg_start = i + 1
+		if len(seg) == 0 || seg == "." {
+			continue
 		}
-		strings.write_byte(&b, c)
+		if !first {
+			strings.write_byte(&b, '/')
+		}
+		strings.write_string(&b, seg)
+		first = false
 	}
 
-	raw := strings.to_string(b)
-	s := raw
-	for strings.has_prefix(s, "./") {
-		s = s[2:]
-	}
-	for len(s) > 1 && s[len(s) - 1] == '/' {
-		s = s[:len(s) - 1]
-	}
-
-	if len(s) == len(raw) {
-		return raw
-	}
-	res, _ := strings.clone(s, alloc)
-	strings.builder_destroy(&b)
-	return res
+	return strings.to_string(b)
 }
 
 @(private = "file", require_results)

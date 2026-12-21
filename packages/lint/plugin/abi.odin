@@ -4,6 +4,14 @@ package lint_plugin
 // Current C-ABI contract version shared between host and native Odin plugins.
 MIMIR_PLUGIN_ABI_VERSION :: u32(1)
 
+// Host-enforced safety ceilings against buggy or malicious plugins.
+MAX_PLUGIN_EDITS_PER_DIAG :: u32(64)
+MAX_PLUGIN_RULE_NAME_LEN  :: u32(128)
+MAX_PLUGIN_MESSAGE_LEN    :: u32(4096)
+MAX_PLUGIN_FIX_DESC_LEN   :: u32(512)
+MAX_PLUGIN_EDIT_REPL_LEN  :: u32(65536)
+MAX_PLUGIN_META_STR_LEN   :: u32(128)
+
 // Dialect IDs (u8) passed in Mimir_Plugin_File_View.dialect.
 MIMIR_DIALECT_JS       :: u8(1)
 MIMIR_DIALECT_TS       :: u8(2)

@@ -6,7 +6,12 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import lint_core "mimir_lint:core"
+
+// Process-wide monotonic nonce to guarantee collision-free temp build artifacts across concurrent threads.
+@(private = "file")
+_tmp_build_seq: u64
 
 // Resolve default plugin build cache directory:
 // `$XDG_CACHE_HOME/mimir/plugins` -> `$HOME/.cache/mimir/plugins` -> temp dir fallback.
@@ -178,7 +183,8 @@ ensure_plugin_built :: proc(
 
 	pid := os.get_pid()
 	tid := os.get_current_thread_id()
-	tmp_name := fmt.aprintf(".tmp_%s_%d_%d%s", key, pid, tid, ext, allocator = alloc)
+	seq := sync.atomic_add(&_tmp_build_seq, 1)
+	tmp_name := fmt.aprintf(".tmp_%s_%d_%d_%d%s", key, pid, tid, seq, ext, allocator = alloc)
 	defer delete(tmp_name, alloc)
 
 	tmp_path, tmp_join_err := os.join_path({eff_cache_dir, tmp_name}, alloc)

@@ -211,6 +211,9 @@ _parse_package_json :: proc(
 	}
 	if exp_member, has_exp := json.object_get(root_obj, "exports"); has_exp && exp_member != nil {
 		_collect_json_string_leaves(out_arena, &exp_member.value, &entries, 0)
+		exp_entries, _ := make([dynamic]Export_Map_Entry, 0, 8, out_alloc)
+		_collect_export_map_entries(out_arena, &exp_member.value, &exp_entries)
+		pkg.export_entries = exp_entries[:]
 	}
 	pkg.entry_specs = entries[:]
 
@@ -307,6 +310,63 @@ _collect_string_field :: proc(
 	if val, ok := json.object_get_string(root_obj, field); ok && len(val) > 0 {
 		if cloned, cerr := arena.alloc_string(out_arena, val); cerr == nil {
 			_, _ = append(out, cloned)
+		}
+	}
+}
+
+@(private = "file")
+_collect_export_map_entries :: proc(
+	out_arena: ^arena.Arena,
+	v: ^json.Value,
+	out: ^[dynamic]Export_Map_Entry,
+) {
+	if v == nil {
+		return
+	}
+	out_alloc := arena.allocator(out_arena)
+	if obj, is_obj := json.value_object(v); is_obj && obj != nil {
+		// Detect subpath map (`"."`, `"./utils"`, `"./*"`) vs root condition map (`"import"`, `"default"`).
+		has_subpath_keys := false
+		for &m in obj.members {
+			if m.key == "." || str_has_prefix(m.key, "./") {
+				has_subpath_keys = true
+				break
+			}
+		}
+		if has_subpath_keys {
+			for &m in obj.members {
+				if m.key != "." && !str_has_prefix(m.key, "./") {
+					continue
+				}
+				if m.value.kind == .Null {
+					continue
+				}
+				sub, s_err := arena.alloc_string(out_arena, m.key)
+				if s_err != nil {
+					continue
+				}
+				targets, _ := make([dynamic]string, 0, 4, out_alloc)
+				_collect_json_string_leaves(out_arena, &m.value, &targets, 0)
+				if len(targets) > 0 {
+					_, _ = append(out, Export_Map_Entry{
+						subpath = sub,
+						targets = targets[:],
+					})
+				}
+			}
+			return
+		}
+	}
+
+	// Shorthand root export (string, array, or conditional object without subpath keys).
+	targets, _ := make([dynamic]string, 0, 4, out_alloc)
+	_collect_json_string_leaves(out_arena, v, &targets, 0)
+	if len(targets) > 0 {
+		if root_sub, r_err := arena.alloc_string(out_arena, "."); r_err == nil {
+			_, _ = append(out, Export_Map_Entry{
+				subpath = root_sub,
+				targets = targets[:],
+			})
 		}
 	}
 }
@@ -415,6 +475,7 @@ _load_workspace_tsconfig :: proc(
 	out_alloc := arena.allocator(out_arena)
 
 	if len(cfg.options.base_url) > 0 {
+		pkg.has_tsconfig_base_url = true
 		if str_has_prefix(cfg.options.base_url, "/") {
 			if cloned, cerr := arena.alloc_string(out_arena, cfg.options.base_url); cerr == nil {
 				pkg.tsconfig_base_dir = cloned

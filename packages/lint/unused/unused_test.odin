@@ -808,3 +808,297 @@ test_user_entry_points_and_svelte_module_exports :: proc(t: ^testing.T) {
 	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "usedModuleHelper"), "usedModuleHelper must NOT be flagged")
 	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "propFromSvelte4"), "Svelte instance prop must NOT be flagged")
 }
+
+// =============================================================================
+// 14. Red-Team: Conditional/Wildcard `exports`, ESM `.js`->`.ts`, `baseUrl` & `tsconfig` `extends`
+// =============================================================================
+
+@(test)
+test_redteam_exports_map_wildcards_esm_js_and_baseurl :: proc(t: ^testing.T) {
+	dir := _make_temp_project(t, "redteam_exports_baseurl")
+	defer _cleanup_temp_project(dir)
+
+	_write_project_file(t, dir, "package.json", `{
+		"name": "modern-esm-pkg",
+		"exports": {
+			".": {
+				"import": {
+					"types": "./src/entry.d.ts",
+					"default": "./src/entry.js"
+				}
+			},
+			"./public/*": "./src/public/*.ts",
+			"./lib/*": "./src/lib/*.js"
+		}
+	}`)
+
+	_write_project_file(t, dir, "tsconfig.base.json", `{
+		"compilerOptions": {
+			"baseUrl": "./src",
+			"paths": {
+				"@alias/*": ["./aliased/*"]
+			}
+		}
+	}`)
+
+	_write_project_file(t, dir, "tsconfig.json", `{
+		"extends": "./tsconfig.base"
+	}`)
+
+	_write_project_file(t, dir, "src/entry.ts", `
+		import { esmVal } from "./esm_mod.js";
+		import { mtsVal } from "./esm_mts.mjs";
+		import { ctsVal } from "./esm_cts.cjs";
+		import { aliasVal } from "@alias/helper";
+		import { baseVal } from "base_mod/util";
+		import "assets/logo.svg";
+
+		export const api = [esmVal, mtsVal, ctsVal, aliasVal, baseVal];
+	`)
+
+	_write_project_file(t, dir, "src/esm_mod.ts", `export const esmVal = 1;`)
+	_write_project_file(t, dir, "src/esm_mts.mts", `export const mtsVal = 2;`)
+	_write_project_file(t, dir, "src/esm_cts.cts", `export const ctsVal = 3;`)
+	_write_project_file(t, dir, "src/aliased/helper.ts", `export const aliasVal = 4;`)
+	_write_project_file(t, dir, "src/base_mod/util.ts", `export const baseVal = 5;`)
+	_write_project_file(t, dir, "src/assets/logo.svg", `<svg></svg>`)
+
+	// Files matched by wildcard `package.json` `exports` patterns MUST be entry points (NOT X17001 / X17002).
+	_write_project_file(t, dir, "src/public/alpha.ts", `export const publicAlpha = 10;`)
+	_write_project_file(t, dir, "src/lib/beta.ts", `export const libBeta = 20;`)
+
+	// Genuine dead file outside all export patterns MUST still be flagged as X17001.
+	_write_project_file(t, dir, "src/internal/dead.ts", `export const dead = 99;`)
+
+	res := analyze_unused(Unused_Options{root_dir = dir})
+	defer unused_result_destroy(&res)
+
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNLISTED_DEPENDENCIES), 0)
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS), 0)
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 1)
+	testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "src/internal/dead.ts", "dead.ts"), "expected only src/internal/dead.ts to be unused")
+}
+
+// =============================================================================
+// 15. Red-Team: Monorepo Exports, Svelte 5 / Astro Real-World & Duplicate-Export FP Guards
+// =============================================================================
+
+@(test)
+test_redteam_monorepo_exports_svelte5_astro_and_duplicate_fp_guards :: proc(t: ^testing.T) {
+	dir := _make_temp_project(t, "redteam_mono_fw_dups")
+	defer _cleanup_temp_project(dir)
+
+	_write_project_file(t, dir, "package.json", `{
+		"name": "mono-root",
+		"private": true,
+		"workspaces": ["packages/*", "apps/*"]
+	}`)
+
+	// Workspace 1: `@repo/ui` with conditional & wildcard exports.
+	_write_project_file(t, dir, "packages/ui/package.json", `{
+		"name": "@repo/ui",
+		"exports": {
+			".": { "import": "./src/index.ts" },
+			"./components/*": "./src/ui/*.ts"
+		}
+	}`)
+	_write_project_file(t, dir, "packages/ui/src/index.ts", `
+		export { RootBtn } from "./root_btn";
+	`)
+	_write_project_file(t, dir, "packages/ui/src/root_btn.ts", `
+		export const RootBtn = "btn";
+		export const UnusedRootBtn = "unused";
+	`)
+	_write_project_file(t, dir, "packages/ui/src/ui/badge.ts", `
+		export const Badge = "badge";
+	`)
+
+	// Workspace 2: `apps/web` importing `@repo/ui` and `@repo/ui/components/badge`, plus Svelte 5, Astro, and TS merging.
+	_write_project_file(t, dir, "apps/web/package.json", `{
+		"name": "@repo/web",
+		"main": "./src/index.ts",
+		"dependencies": {
+			"@repo/ui": "workspace:*",
+			"svelte": "^5.0.0",
+			"astro": "^5.0.0"
+		}
+	}`)
+	_write_project_file(t, dir, "apps/web/src/index.ts", `
+		import { RootBtn } from "@repo/ui";
+		import { Badge } from "@repo/ui/components/badge";
+		import App from "./App.svelte";
+		import { MergedDecl, MergedSpec, aliasedVal, realDup } from "./merges";
+		console.log(RootBtn, Badge, App, MergedDecl, MergedSpec, aliasedVal, realDup);
+	`)
+	_write_project_file(t, dir, "apps/web/src/App.svelte", `
+		<script lang="ts">
+			import Card from "./Card.svelte";
+			const loadLazy = () => import(` + "`./Lazy.svelte`" + `);
+			console.log(loadLazy);
+		</script>
+		<Card />
+	`)
+	_write_project_file(t, dir, "apps/web/src/Card.svelte", `<div>card</div>`)
+	_write_project_file(t, dir, "apps/web/src/Lazy.svelte", `<div>lazy</div>`)
+
+	// Astro pages: `src/pages/index.astro` is an auto-entry; `src/pages/_helper.ts` is NOT an Astro route!
+	_write_project_file(t, dir, "apps/web/src/pages/index.astro", `---
+import AstroCard from "../components/AstroCard.astro";
+---
+<AstroCard />
+`)
+	_write_project_file(t, dir, "apps/web/src/components/AstroCard.astro", `---
+export interface Props { title?: string }
+---
+<section><slot /></section>
+`)
+	_write_project_file(t, dir, "apps/web/src/pages/_helper.ts", `export const notARoute = 1;`)
+
+	// TypeScript value+type declaration merging & @alias MUST NOT trigger false X17007!
+	_write_project_file(t, dir, "apps/web/src/merges.ts", `
+		export type MergedDecl = { id: number };
+		export const MergedDecl = { id: 1 };
+
+		type MergedSpec = { ok: boolean };
+		const MergedSpec = { ok: true };
+		export type { MergedSpec };
+		export { MergedSpec };
+
+		export const aliasedVal = 42;
+		/** @alias */
+		export default aliasedVal;
+
+		export const realDup = 7;
+		export { realDup as realDupAlias };
+	`)
+
+	res := analyze_unused(Unused_Options{root_dir = dir})
+	defer unused_result_destroy(&res)
+
+	// `@repo/ui` dependency MUST be marked used; zero unlisted deps or unresolved imports.
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@repo/ui"), "@repo/ui must be marked used")
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNLISTED_DEPENDENCIES), 0)
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+
+	// Svelte 5 template dynamic template-literal import & Astro component MUST be reachable.
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "Card.svelte"), "Card.svelte must be reachable")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "Lazy.svelte"), "Lazy.svelte via template import() must be reachable")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "AstroCard.astro"), "AstroCard.astro must be reachable")
+	testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "pages/_helper.ts"), "Astro src/pages/_helper.ts must NOT be auto-entry")
+
+	// Value+type merges & @alias MUST NOT emit X17007; realDupAlias MUST emit X17007!
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DUPLICATE_EXPORTS, "MergedDecl"), "value+type declaration merge is NOT duplicate")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DUPLICATE_EXPORTS, "MergedSpec"), "value+type specifier merge is NOT duplicate")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DUPLICATE_EXPORTS, "default"), "@alias default export is NOT duplicate")
+	testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DUPLICATE_EXPORTS, "realDupAlias", "merges.ts"), "genuine duplicate export must still be caught")
+}
+
+// =============================================================================
+// 16. Red-Team: Direct Validation Against Real Knip Reference Fixtures (When Present)
+// =============================================================================
+
+@(test)
+test_redteam_real_knip_fixtures :: proc(t: ^testing.T) {
+	knip_fixtures := "/home/Schaefer/lab/fast-lint/references/knip/packages/knip/fixtures"
+	if !os.is_directory(knip_fixtures) {
+		return
+	}
+
+	scratch: arena.Arena
+	testing.expect_value(t, arena.init(&scratch, {mode = .Growing_VM, reserve_size = 4 * mem.Megabyte}), nil)
+	defer arena.destroy(&scratch)
+
+	// 1. `exports/basic`: `.js` -> `.ts` ESM imports resolve with zero X17008; catches unused exports & types.
+	{
+		dir := fmt.aprintf("%s/exports/basic", knip_fixtures, allocator = context.allocator)
+		defer delete(dir, context.allocator)
+		res := analyze_unused(Unused_Options{root_dir = dir}, &scratch)
+		defer unused_result_destroy(&res)
+		testing.expect(t, !res.oom_hit)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "unusedInMix", "my-mix.ts"))
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_TYPES, "MyEnum", "types.ts"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "exportedResult"))
+	}
+
+	// 2. `re-exports/aliased-ns`: zero unused files, zero unresolved imports.
+	{
+		dir := fmt.aprintf("%s/re-exports/aliased-ns", knip_fixtures, allocator = context.allocator)
+		defer delete(dir, context.allocator)
+		res := analyze_unused(Unused_Options{root_dir = dir}, &scratch)
+		defer unused_result_destroy(&res)
+		testing.expect(t, !res.oom_hit)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+	}
+
+	// 3. `resolution/module-resolution-baseurl-implicit-relative`: baseUrl="src" resolves cleanly with zero FPs!
+	{
+		dir := fmt.aprintf("%s/resolution/module-resolution-baseurl-implicit-relative", knip_fixtures, allocator = context.allocator)
+		defer delete(dir, context.allocator)
+		res := analyze_unused(Unused_Options{root_dir = dir}, &scratch)
+		defer unused_result_destroy(&res)
+		testing.expect(t, !res.oom_hit)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNLISTED_DEPENDENCIES), 0)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+	}
+
+	// 4. `resolution/subpath-patterns`: `#internals/*` and `#conditional/*` resolve, `unused.ts` caught!
+	{
+		dir := fmt.aprintf("%s/resolution/subpath-patterns", knip_fixtures, allocator = context.allocator)
+		defer delete(dir, context.allocator)
+		entries := [1]string{"src/entry.ts"}
+		res := analyze_unused(Unused_Options{root_dir = dir, entry_points = entries[:]}, &scratch)
+		defer unused_result_destroy(&res)
+		testing.expect(t, !res.oom_hit)
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "/unused.ts"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "/used.ts"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "/conditional.ts"))
+	}
+
+	// 5. `resolution/tsconfig-paths-extends`: inherited paths from `./tsconfig.base` resolve cleanly!
+	{
+		dir := fmt.aprintf("%s/resolution/tsconfig-paths-extends", knip_fixtures, allocator = context.allocator)
+		defer delete(dir, context.allocator)
+		entries := [1]string{"src/cli.ts"}
+		res := analyze_unused(Unused_Options{root_dir = dir, entry_points = entries[:]}, &scratch)
+		defer unused_result_destroy(&res)
+		testing.expect(t, !res.oom_hit)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+	}
+
+	// 6. `plugins/svelte-template-import`: template dynamic imports resolve, `Removed.svelte` caught!
+	{
+		dir := fmt.aprintf("%s/plugins/svelte-template-import", knip_fixtures, allocator = context.allocator)
+		defer delete(dir, context.allocator)
+		res := analyze_unused(Unused_Options{root_dir = dir}, &scratch)
+		defer unused_result_destroy(&res)
+		testing.expect(t, !res.oom_hit)
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "Removed.svelte"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "Widget.svelte"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "AwaitTemplate.svelte"))
+	}
+
+	// 7. `plugins/astro`: catches `src/pages/_top-level-file-unused.ts`, zero crashes/leaks!
+	{
+		dir := fmt.aprintf("%s/plugins/astro", knip_fixtures, allocator = context.allocator)
+		defer delete(dir, context.allocator)
+		res := analyze_unused(Unused_Options{root_dir = dir}, &scratch)
+		defer unused_result_destroy(&res)
+		testing.expect(t, !res.oom_hit)
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "", "_top-level-file-unused.ts"))
+	}
+
+	// 8. `workspaces/basic`: discovers multiple workspaces cleanly without crashing or leaking!
+	{
+		dir := fmt.aprintf("%s/workspaces/basic", knip_fixtures, allocator = context.allocator)
+		defer delete(dir, context.allocator)
+		res := analyze_unused(Unused_Options{root_dir = dir}, &scratch)
+		defer unused_result_destroy(&res)
+		testing.expect(t, !res.oom_hit)
+		testing.expect(t, res.workspaces_found >= 4)
+	}
+}

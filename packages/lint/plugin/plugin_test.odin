@@ -5,6 +5,7 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:thread"
+import "core:unicode/utf8"
 import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
@@ -811,6 +812,288 @@ test_concurrent_run_and_partial_load_cleanup :: proc(t: ^testing.T) {
 			thread.destroy(threads[i])
 			testing.expect_value(t, args[i].count, 32)
 		}
+	}
+}
+
+@(private = "file")
+_FUZZ_HOSTILE_PLUGIN_SRC :: `package plugin_fuzz_hostile
+
+Mimir_Str :: struct {
+	ptr:  [^]u8,
+	len:  u32,
+	_pad: u32,
+}
+
+Mimir_Span :: struct {
+	start: u32,
+	end:   u32,
+}
+
+Mimir_Plugin_Fix_Edit :: struct {
+	start:       u32,
+	end:         u32,
+	replacement: Mimir_Str,
+}
+
+Mimir_Plugin_Diag :: struct {
+	code:       u16,
+	severity:   u8,
+	fix_kind:   u8,
+	_pad0:      u32,
+	span:       Mimir_Span,
+	rule_name:  Mimir_Str,
+	message:    Mimir_Str,
+	fix_desc:   Mimir_Str,
+	edits:      [^]Mimir_Plugin_Fix_Edit,
+	edit_count: u32,
+	_pad1:      u32,
+}
+
+Mimir_Plugin_Info :: struct {
+	abi_version:  u32,
+	dialect_mask: u32,
+	name:         Mimir_Str,
+	version:      Mimir_Str,
+}
+
+Mimir_Plugin_Emit_Fn :: #type proc "c" (host_ctx: rawptr, diag: ^Mimir_Plugin_Diag)
+
+@(private = "file")
+_bad_meta_name := [?]u8{'f', 'u', 'z', 0xFF, 0x00, 'z'}
+
+@(export)
+mimir_plugin_info :: proc "c" () -> Mimir_Plugin_Info {
+	ver := "1.0"
+	return Mimir_Plugin_Info{
+		abi_version  = 1,
+		dialect_mask = 0xFFFF_FFFF,
+		name         = Mimir_Str{ptr = &_bad_meta_name[0], len = u32(len(_bad_meta_name))},
+		version      = Mimir_Str{ptr = raw_data(ver), len = u32(len(ver))},
+	}
+}
+
+@(export)
+mimir_plugin_lint :: proc "c" (file: rawptr, emit: Mimir_Plugin_Emit_Fn, host_ctx: rawptr) {
+	_ = file
+	if emit == nil {
+		return
+	}
+
+	// 1. nil pointers with absurd non-zero lengths + edit_count > 0 with nil edits pointer.
+	d1 := Mimir_Plugin_Diag{
+		code       = 18010,
+		severity   = 2,
+		fix_kind   = 1,
+		span       = Mimir_Span{start = 0, end = 4},
+		rule_name  = Mimir_Str{ptr = nil, len = 0xFFFF_FFFF},
+		message    = Mimir_Str{ptr = nil, len = 12345},
+		fix_desc   = Mimir_Str{ptr = nil, len = 999},
+		edits      = nil,
+		edit_count = 0xFFFF_FFFF,
+	}
+	emit(host_ctx, &d1)
+
+	// 2. Huge edit_count (0xFFFF_FFFF) with non-nil edits pointer -> must NOT OOM, drops fix atomically.
+	ok_repl := "ok"
+	e_ok := Mimir_Plugin_Fix_Edit{
+		start       = 0,
+		end         = 2,
+		replacement = Mimir_Str{ptr = raw_data(ok_repl), len = u32(len(ok_repl))},
+	}
+	r2 := "huge-edits"
+	d2 := Mimir_Plugin_Diag{
+		code       = 18011,
+		severity   = 1,
+		fix_kind   = 1,
+		span       = Mimir_Span{start = 0, end = 2},
+		rule_name  = Mimir_Str{ptr = raw_data(r2), len = u32(len(r2))},
+		edits      = &e_ok,
+		edit_count = 0xFFFF_FFFF,
+	}
+	emit(host_ctx, &d2)
+
+	// 3. Inverted edit span (start > end) & OOB edit -> drops corrupted fix atomically.
+	e_bad := [2]Mimir_Plugin_Fix_Edit{
+		{start = 8, end = 2, replacement = Mimir_Str{ptr = raw_data(ok_repl), len = 2}},
+		{start = 0, end = 9999, replacement = Mimir_Str{ptr = raw_data(ok_repl), len = 2}},
+	}
+	r3 := "bad-edit-span"
+	d3 := Mimir_Plugin_Diag{
+		code       = 18012,
+		severity   = 1,
+		fix_kind   = 1,
+		span       = Mimir_Span{start = 0, end = 2},
+		rule_name  = Mimir_Str{ptr = raw_data(r3), len = u32(len(r3))},
+		edits      = raw_data(e_bad[:]),
+		edit_count = 2,
+	}
+	emit(host_ctx, &d3)
+
+	// 4. Giant rule_name (400 bytes) + invalid UTF-8 + embedded NUL in message + unknown fix_kind = 99.
+	giant_rule: [400]u8
+	for i in 0 ..< len(giant_rule) {
+		giant_rule[i] = 'x'
+	}
+	bad_msg := [?]u8{'b', 'a', 'd', 0xFF, 0xFE, 0x00, 'm', 's', 'g'}
+	d4 := Mimir_Plugin_Diag{
+		code       = 18013,
+		severity   = 2,
+		fix_kind   = 99,
+		span       = Mimir_Span{start = 1, end = 5},
+		rule_name  = Mimir_Str{ptr = raw_data(giant_rule[:]), len = u32(len(giant_rule))},
+		message    = Mimir_Str{ptr = raw_data(bad_msg[:]), len = u32(len(bad_msg))},
+		edits      = &e_ok,
+		edit_count = 1,
+	}
+	emit(host_ctx, &d4)
+}
+`
+
+@(test)
+test_redteam_abi_fuzzing_caps_and_utf8_sanitization :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, cache_dir := _make_temp_workspace(t)
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+		delete(cache_dir, alloc)
+	}
+
+	plugins_dir, _ := os.join_path({root, ".mimir", "plugins"}, alloc)
+	defer delete(plugins_dir, alloc)
+	testing.expect(t, os.make_directory_all(plugins_dir) == nil)
+
+	fuzz_file, _ := os.join_path({plugins_dir, "fuzz.odin"}, alloc)
+	defer delete(fuzz_file, alloc)
+	testing.expect(t, os.write_entire_file(fuzz_file, _FUZZ_HOSTILE_PLUGIN_SRC) == nil)
+
+	reg := [?]string{".mimir/plugins/fuzz.odin"}
+	errors := make([dynamic]Plugin_Load_Error, 0, 4, alloc)
+	defer plugin_load_errors_destroy(&errors, alloc)
+
+	opts := default_plugin_host_options(root, reg[:])
+	opts.cache_dir = cache_dir
+
+	host, ok := plugin_host_load(opts, &errors, alloc)
+	defer plugin_host_destroy(&host)
+	err_msg := errors[0].message if len(errors) > 0 else ""
+	testing.expectf(t, ok, "hostile fuzz plugin should load safely with sanitized metadata (err=%s)", err_msg)
+	testing.expect_value(t, len(host.plugins), 1)
+	if len(host.plugins) == 1 {
+		testing.expect(t, utf8.valid_string(host.plugins[0].name), "plugin name must be sanitized to valid UTF-8")
+		testing.expect(t, !strings.contains(host.plugins[0].name, "\x00"), "plugin name must not contain NUL")
+	}
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {unlimited = true}, alloc) == .None)
+	defer diag.bag_destroy(&bag)
+
+	plugin_host_run_file(&host, "fuzz.js", "const a = 1;", MIMIR_DIALECT_JS, nil, nil, nil, &bag, alloc)
+	testing.expect_value(t, len(bag.items), 4)
+	if len(bag.items) == 4 {
+		// All 4 diagnostics must have valid UTF-8 strings, zero NUL bytes, and ZERO corrupted fixes!
+		for &d in bag.items {
+			testing.expect(t, utf8.valid_string(d.tag), "tag must be valid UTF-8")
+			testing.expect(t, utf8.valid_string(d.hint), "hint must be valid UTF-8")
+			testing.expect(t, !strings.contains(d.tag, "\x00"), "tag must not contain NUL")
+			testing.expect(t, !strings.contains(d.hint, "\x00"), "hint must not contain NUL")
+			testing.expect_value(t, diag.diag_fix_count(&d), 0)
+		}
+		// Giant 400-byte rule_name must be capped to `len("plugin/") + MAX_PLUGIN_RULE_NAME_LEN`.
+		testing.expect(t, len(bag.items[3].tag) <= len("plugin/") + int(MAX_PLUGIN_RULE_NAME_LEN))
+	}
+}
+
+@(test)
+test_redteam_duplicate_registration_nested_paths_and_concurrent_build :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, cache_dir := _make_temp_workspace(t)
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+		delete(cache_dir, alloc)
+	}
+
+	sub_dir, _ := os.join_path({root, ".mimir", "plugins", "sub"}, alloc)
+	defer delete(sub_dir, alloc)
+	testing.expect(t, os.make_directory_all(sub_dir) == nil)
+
+	rule_file, _ := os.join_path({sub_dir, "rule.odin"}, alloc)
+	defer delete(rule_file, alloc)
+	testing.expect(t, os.write_entire_file(rule_file, _NO_FOO_PLUGIN_SRC) == nil)
+
+	// 1. Duplicate + mixed POSIX/Windows/dot-segment entries must normalize, pass registry check,
+	//    and load ONCE without duplicating diagnostics!
+	reg := [?]string{
+		".mimir/plugins/sub/rule.odin",
+		"./.mimir/plugins/sub/rule.odin",
+		".mimir/./plugins/sub/./rule.odin",
+		".mimir\\plugins\\sub\\rule.odin",
+	}
+	errors := make([dynamic]Plugin_Load_Error, 0, 4, alloc)
+	defer plugin_load_errors_destroy(&errors, alloc)
+
+	opts := default_plugin_host_options(root, reg[:])
+	opts.cache_dir = cache_dir
+	host, ok := plugin_host_load(opts, &errors, alloc)
+	defer plugin_host_destroy(&host)
+	testing.expect(t, ok, "duplicate normalized entries should load cleanly")
+	testing.expect_value(t, len(errors), 0)
+	testing.expect_value(t, len(host.plugins), 1)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, alloc) == .None)
+	defer diag.bag_destroy(&bag)
+	plugin_host_run_file(&host, "app.js", "const x = FORBIDDEN_TOKEN;\n", MIMIR_DIALECT_JS, nil, nil, nil, &bag, alloc)
+	testing.expect_value(t, len(bag.items), 1)
+
+	// 2. Windows drive-letter & backslash traversal must be rejected with X17102.
+	for bad in ([?]string{"C:\\evil.odin", "\\\\server\\share\\evil.odin", ".mimir\\plugins\\..\\..\\evil.odin"}) {
+		perrs := make([dynamic]Plugin_Load_Error, 0, 2, alloc)
+		defer plugin_load_errors_destroy(&perrs, alloc)
+		res_p, res_ok := resolve_plugin_path(root, bad, &perrs, alloc)
+		defer if len(res_p) > 0 { delete(res_p, alloc) }
+		testing.expect(t, !res_ok)
+		testing.expect_value(t, len(perrs), 1)
+		if len(perrs) == 1 {
+			testing.expect_value(t, perrs[0].code, lint_core.DIAG_X_LINT_PLUGIN_PATH_ESCAPE)
+		}
+	}
+
+	// 3. Concurrent cold cache compilation across 4 threads into a fresh cache dir must all succeed cleanly!
+	fresh_cache, _ := os.join_path({root, "concurrent_cache"}, alloc)
+	defer delete(fresh_cache, alloc)
+
+	Build_Arg :: struct {
+		abs_plugin: string,
+		cache_dir:  string,
+		ok:         bool,
+	}
+
+	build_worker :: proc(th: ^thread.Thread) {
+		arg := (^Build_Arg)(th.data)
+		errs := make([dynamic]Plugin_Load_Error, 0, 2, context.allocator)
+		defer plugin_load_errors_destroy(&errs, context.allocator)
+		so_p, _, built := ensure_plugin_built(arg.abs_plugin, arg.cache_dir, "", &errs, context.allocator)
+		if len(so_p) > 0 {
+			delete(so_p, context.allocator)
+		}
+		arg.ok = built && len(errs) == 0
+	}
+
+	BUILD_WORKERS :: 4
+	b_args: [BUILD_WORKERS]Build_Arg
+	b_threads: [BUILD_WORKERS]^thread.Thread
+	for i in 0 ..< BUILD_WORKERS {
+		b_args[i] = Build_Arg{abs_plugin = rule_file, cache_dir = fresh_cache}
+		b_threads[i] = thread.create(build_worker)
+		b_threads[i].data = &b_args[i]
+		thread.start(b_threads[i])
+	}
+	for i in 0 ..< BUILD_WORKERS {
+		thread.join(b_threads[i])
+		thread.destroy(b_threads[i])
+		testing.expect(t, b_args[i].ok, "concurrent cache build must succeed atomically")
 	}
 }
 

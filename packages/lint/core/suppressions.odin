@@ -710,6 +710,16 @@ compute_delete_span :: proc "contextless" (
 		return sp.from_bounds(base_offset + u32(start_line_start), base_offset + u32(del_end))
 	}
 
+	// Leading-on-line block comment followed by code (`    /* mimir-lint-disable-line ... */ code;`):
+	// preserve the line's leading indentation and strip horizontal whitespace right after the comment.
+	if leading_only_ws {
+		del_end := comment_end
+		for del_end < n && (src[del_end] == ' ' || src[del_end] == '\t') {
+			del_end += 1
+		}
+		return sp.from_bounds(base_offset + u32(comment_start), base_offset + u32(del_end))
+	}
+
 	// Inline trailing/embedded comment: trim immediately preceding spaces/tabs before the comment.
 	del_start := comment_start
 	for del_start > start_line_start && (src[del_start - 1] == ' ' || src[del_start - 1] == '\t') {
