@@ -468,11 +468,12 @@ Formatter :: struct {
 	emitted_comments:   []bool,
 	scratch:            ^arena.Arena,
 	b:                  ir.Doc_Builder,
-	comment_emit_limit: u32,
-	is_ts:              bool,
-	is_jsx:             bool,
-	in_for_init:        bool,
-	saw_invalid_node:   bool,
+	comment_emit_limit:     u32,
+	is_ts:                  bool,
+	is_jsx:                 bool,
+	in_for_init:            bool,
+	saw_invalid_node:       bool,
+	suppress_binary_indent: bool,
 }
 
 @(private = "package")
@@ -1276,6 +1277,24 @@ _has_line_comment_in_range :: proc "contextless" (f: ^Formatter, start_off: u32,
 			break
 		}
 		if c.span.end <= end_off && c.kind == .Line {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "package", require_results)
+_has_unemitted_line_comment_in_range :: proc "contextless" (f: ^Formatter, start_off: u32, end_off: u32) -> bool {
+	if len(f.comments) == 0 || start_off >= end_off {
+		return false
+	}
+	idx := _lower_bound_comment(f.comments, start_off)
+	for i := idx; i < len(f.comments); i += 1 {
+		c := f.comments[i]
+		if c.span.start >= end_off {
+			break
+		}
+		if c.span.end <= end_off && !f.emitted_comments[i] && c.kind == .Line {
 			return true
 		}
 	}

@@ -156,6 +156,198 @@ svg|a[xlink|href^="https://"] {
 }
 
 @(test)
+test_selector_list_policy_and_rule_multiline :: proc(t: ^testing.T) {
+	// 1. Short selector lists fitting within line_width stay on a single line;
+	//    1-property non-empty rules ALWAYS format multi-line; empty rules stay compact unless commented.
+	_expect_fmt(
+		t,
+		`*, *::before, *::after { box-sizing: border-box; }
+button, input, select { font: inherit; }
+.task-input, .priority-select { border-radius: 6px; }
+button { cursor: pointer; }
+a { color: inherit }
+.empty {   }
+.empty-comment { /* keep */ }
+`,
+		`*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+button, input, select {
+  font: inherit;
+}
+
+.task-input, .priority-select {
+  border-radius: 6px;
+}
+
+button {
+  cursor: pointer;
+}
+
+a {
+  color: inherit;
+}
+
+.empty {}
+
+.empty-comment {
+  /* keep */
+}
+`,
+	)
+
+	// 2. Long selector list exceeding default line_width (80) breaks symmetrically 1 selector per line.
+	_expect_fmt(
+		t,
+		".task-list > .task-item:hover, .task-list > .task-item:focus-within, .task-list > .task-item.is-editing { background: var(--surface); }\n",
+		".task-list > .task-item:hover,\n.task-list > .task-item:focus-within,\n.task-list > .task-item.is-editing {\n  background: var(--surface);\n}\n",
+	)
+
+	// 3. Anti-greedy check: 4 short selectors exceeding line_width MUST break 1 per line (never 2 + 2).
+	opts40 := ir.DEFAULT_FORMAT_OPTIONS
+	opts40.line_width = 40
+	_expect_fmt(
+		t,
+		".alpha-item, .beta-item, .gamma-item, .delta-item { color: red; }\n",
+		".alpha-item,\n.beta-item,\n.gamma-item,\n.delta-item {\n  color: red;\n}\n",
+		opts = opts40,
+	)
+
+	// Exact line_width boundary including ` {`: 40 chars fits on 1 line, 41 chars breaks symmetrically.
+	// len(".selector-aaa, .selector-bbb, .sel-ccc {") == 40
+	_expect_fmt(
+		t,
+		".selector-aaa, .selector-bbb, .sel-ccc { color: red; }\n",
+		".selector-aaa, .selector-bbb, .sel-ccc {\n  color: red;\n}\n",
+		opts = opts40,
+	)
+	// len(".selector-aaa, .selector-bbb, .sel-cccd {") == 41
+	_expect_fmt(
+		t,
+		".selector-aaa, .selector-bbb, .sel-cccd { color: red; }\n",
+		".selector-aaa,\n.selector-bbb,\n.sel-cccd {\n  color: red;\n}\n",
+		opts = opts40,
+	)
+
+	// 4. Nested CSS rules & functional pseudo-class selector arguments (:is, :where, :not, :has).
+	_expect_fmt(
+		t,
+		`.panel {
+  .btn, .link { color: inherit; }
+  .alpha-item, .beta-item, .gamma-item, .delta-item { opacity: 1; }
+  &:is(.a, .b):where(.c, .d) { display: flex; }
+  &:not(.first-long-state, .second-long-state, .third-long-state) { display: none; }
+  &:has(> .child-one, > .child-two, > .child-three) { gap: 8px; }
+}
+`,
+		`.panel {
+  .btn, .link {
+    color: inherit;
+  }
+  .alpha-item,
+  .beta-item,
+  .gamma-item,
+  .delta-item {
+    opacity: 1;
+  }
+  &:is(.a, .b):where(.c, .d) {
+    display: flex;
+  }
+  &:not(
+    .first-long-state,
+    .second-long-state,
+    .third-long-state
+  ) {
+    display: none;
+  }
+  &:has(
+    > .child-one,
+    > .child-two,
+    > .child-three
+  ) {
+    gap: 8px;
+  }
+}
+`,
+		opts = opts40,
+	)
+
+	// 5. Comments between selectors in a selector list:
+	//    - Inline comment stays attached after `,` (flat when fitting, broken after comment when overflowing).
+	//    - Own-line comment above a selector stays on its own line above that selector and expands the list symmetrically.
+	_expect_fmt(
+		t,
+		`.a, /* inline */ .b { color: red; }
+.a /* before comma */, .b { color: blue; }
+.alpha,
+/* note for beta */
+.beta, .gamma { color: green; }
+.task-list > .task-item:hover,
+/* focus state */
+.task-list > .task-item:focus-within,
+/* editing state */
+.task-list > .task-item.is-editing { background: var(--surface); }
+`,
+		`.a, /* inline */ .b {
+  color: red;
+}
+
+.a /* before comma */, .b {
+  color: blue;
+}
+
+.alpha,
+/* note for beta */
+.beta,
+.gamma {
+  color: green;
+}
+
+.task-list > .task-item:hover,
+/* focus state */
+.task-list > .task-item:focus-within,
+/* editing state */
+.task-list > .task-item.is-editing {
+  background: var(--surface);
+}
+`,
+	)
+
+	_expect_fmt(
+		t,
+		".alpha-item, /* c1 */ .beta-item, .gamma-item { color: red; }\n",
+		".alpha-item, /* c1 */\n.beta-item,\n.gamma-item {\n  color: red;\n}\n",
+		opts = opts40,
+	)
+
+	// Line comments between selectors under `.Allow_Line_Comments`: trailing vs own-line both preserved & idempotent.
+	line_sel_src := ".alpha, // after alpha\n// before beta\n.beta,\n.gamma {\n  color: red;\n}\n"
+	res1 := format_css_with_dialects(
+		line_sel_src,
+		ir.DEFAULT_FORMAT_OPTIONS,
+		DEFAULT_CSS_DIALECTS + {.Allow_Line_Comments},
+		alloc = context.allocator,
+	)
+	defer delete(res1.output, context.allocator)
+	testing.expect(t, res1.ok, "expected ok for line comments in selector list")
+	testing.expect_value(t, res1.comments_in, u32(2))
+	testing.expect_value(t, res1.comments_out, u32(2))
+	testing.expect_value(t, res1.output, line_sel_src)
+
+	res2 := format_css_with_dialects(
+		res1.output,
+		ir.DEFAULT_FORMAT_OPTIONS,
+		DEFAULT_CSS_DIALECTS + {.Allow_Line_Comments},
+		alloc = context.allocator,
+	)
+	defer delete(res2.output, context.allocator)
+	testing.expect(t, res2.ok, "expected idempotent second pass for line comments in selector list")
+	testing.expect_value(t, res2.output, res1.output)
+	testing.expect(t, !res2.changed, "expected changed = false on second pass")
+}
+
+@(test)
 test_custom_properties_and_values :: proc(t: ^testing.T) {
 	// Custom properties: `--empty: ;` space toggle MUST be preserved, token gluing preserved.
 	input := `:root {

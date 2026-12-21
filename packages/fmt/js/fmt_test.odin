@@ -1654,3 +1654,420 @@ test_jsx_edge_cases_and_multiline_text :: proc(t: ^testing.T) {
 `
 	_assert_matrix(t, src, desc_tsx, "jsx_edges")
 }
+
+@(test)
+test_symmetrical_logical_and_binary_chains :: proc(t: ^testing.T) {
+	desc := source.descriptor_ts(.Module)
+	alloc := context.allocator
+
+	// Exact storage.ts 6-operand return chain: symmetrical break + return (...) parens,
+	// plus short 2-operand flat return without parens.
+	{
+		src := `function isValidTask(candidate: Record<string, unknown>): boolean {
+  return typeof candidate.id === "string" && typeof candidate.title === "string" && typeof candidate.completed === "boolean" && isPriority(candidate.priority) && typeof candidate.createdAt === "number" && Number.isFinite(candidate.createdAt);
+}
+
+function isShort(a: boolean, b: boolean): boolean {
+  return a && b;
+}
+`
+		expected := `function isValidTask(candidate: Record<string, unknown>): boolean {
+  return (
+    typeof candidate.id === "string" &&
+    typeof candidate.title === "string" &&
+    typeof candidate.completed === "boolean" &&
+    isPriority(candidate.priority) &&
+    typeof candidate.createdAt === "number" &&
+    Number.isFinite(candidate.createdAt)
+  );
+}
+
+function isShort(a: boolean, b: boolean): boolean {
+  return a && b;
+}
+`
+		out := _assert_invariants(t, src, desc, ir.DEFAULT_FORMAT_OPTIONS, "storage_ts_return_chain")
+		defer delete(out, alloc)
+		testing.expect_value(t, out, expected)
+		_assert_matrix(t, src, desc, "storage_ts_return_chain_matrix")
+	}
+
+	// ||, ??, +, |, & chains and mixed precedence (a || b) && c.
+	{
+		src := `const fallback = primaryDisplayTitle || secondaryDisplayTitle || tertiaryDisplayTitle || defaultDisplayTitle;
+const coalesced = firstOptionalSetting ?? secondOptionalSetting ?? thirdOptionalSetting ?? fallbackSetting;
+const sum = firstLongSegmentValue + secondLongSegmentValue + thirdLongSegmentValue + fourthLongSegmentValue;
+const flags = FLAG_READ_PERMISSION | FLAG_WRITE_PERMISSION | FLAG_EXECUTE_PERMISSION | FLAG_ADMIN_OVERRIDE;
+const mask = MASK_LOWER_BYTE_BITS & MASK_MIDDLE_BYTE_BITS & MASK_UPPER_BYTE_BITS & MASK_RESERVED_BITS;
+const mixed = (firstConditionFlag || secondConditionFlag) && thirdConditionFlag && fourthConditionFlag;
+const rightNested = firstLongOperand && (secondLongOperand && thirdLongOperand && fourthLongOperand);
+if (typeof candidate.id === "string" && typeof candidate.title === "string" && typeof candidate.completed === "boolean") {
+  accept(candidate);
+}
+`
+		expected := `const fallback = primaryDisplayTitle ||
+  secondaryDisplayTitle ||
+  tertiaryDisplayTitle ||
+  defaultDisplayTitle;
+const coalesced = firstOptionalSetting ??
+  secondOptionalSetting ??
+  thirdOptionalSetting ??
+  fallbackSetting;
+const sum = firstLongSegmentValue +
+  secondLongSegmentValue +
+  thirdLongSegmentValue +
+  fourthLongSegmentValue;
+const flags = FLAG_READ_PERMISSION |
+  FLAG_WRITE_PERMISSION |
+  FLAG_EXECUTE_PERMISSION |
+  FLAG_ADMIN_OVERRIDE;
+const mask = MASK_LOWER_BYTE_BITS &
+  MASK_MIDDLE_BYTE_BITS &
+  MASK_UPPER_BYTE_BITS &
+  MASK_RESERVED_BITS;
+const mixed = (firstConditionFlag || secondConditionFlag) &&
+  thirdConditionFlag &&
+  fourthConditionFlag;
+const rightNested = firstLongOperand &&
+  (secondLongOperand && thirdLongOperand && fourthLongOperand);
+if (
+  typeof candidate.id === "string" &&
+  typeof candidate.title === "string" &&
+  typeof candidate.completed === "boolean"
+) {
+  accept(candidate);
+}
+`
+		out := _assert_invariants(t, src, desc, ir.DEFAULT_FORMAT_OPTIONS, "symmetrical_chains")
+		defer delete(out, alloc)
+		testing.expect_value(t, out, expected)
+		_assert_matrix(t, src, desc, "symmetrical_chains_matrix")
+	}
+
+	// Chains with comments attached to inner operands and around operators.
+	{
+		src := `const withComments =
+  /* lead a */ firstConditionValue &&
+  // before b
+  secondConditionValue &&
+  thirdConditionValue // trailing on third
+  && fourthConditionValue;
+
+const parenComment =
+  firstAlphaValue &&
+  (secondBetaValue || thirdGammaValue // inside paren
+  ) &&
+  fourthDeltaValue;
+`
+		out := _assert_invariants(t, src, desc, ir.DEFAULT_FORMAT_OPTIONS, "chains_with_comments")
+		defer delete(out, alloc)
+		testing.expect(t, strings.contains(out, "/* lead a */"))
+		testing.expect(t, strings.contains(out, "// before b"))
+		testing.expect(t, strings.contains(out, "// trailing on third"))
+		testing.expect(t, strings.contains(out, "// inside paren"))
+		_assert_matrix(t, src, desc, "chains_with_comments_matrix")
+	}
+}
+
+@(test)
+test_return_and_throw_multiline_parens :: proc(t: ^testing.T) {
+	desc_tsx := source.descriptor_tsx(.Module)
+	alloc := context.allocator
+
+	// Conditional, binary, sequence, JSX returns, explicit double parens unwrapped,
+	// and ASI-safe throw.
+	{
+		src := `function pickLabel(isCompleted: boolean, isHighPriority: boolean): string {
+  return isCompleted && isHighPriority ? "Completed high priority task item" : "Standard remaining task item";
+}
+
+function shortTernary(flag: boolean): number {
+  return flag ? 1 : -1;
+}
+
+function doubleWrapped(a: boolean, b: boolean, c: boolean): boolean {
+  return ((firstExtremelyLongConditionName && secondExtremelyLongConditionName && thirdExtremelyLongConditionName));
+}
+
+function seqReturn() {
+  return firstLongSideEffectInvocation(), secondLongSideEffectInvocation(), thirdLongSideEffectInvocation();
+}
+
+function shortSeq() {
+  return a(), b();
+}
+
+function renderShort() {
+  return <Badge label="ok" />;
+}
+
+function renderLong() {
+  return <StatusBadge data-testid="task-status-badge" label="Completed task item" variant="success" size="large" />;
+}
+
+function failCond(isFatal: boolean) {
+  throw isFatal ? new FatalApplicationError("Unrecoverable state failure") : new RecoverableError("Retry later");
+}
+
+function returnTrailingLineComment(a: boolean, b: boolean) {
+  return (
+    a && b // keep inside parens
+  );
+}
+`
+		expected := `function pickLabel(isCompleted: boolean, isHighPriority: boolean): string {
+  return (
+    isCompleted && isHighPriority
+      ? "Completed high priority task item"
+      : "Standard remaining task item"
+  );
+}
+
+function shortTernary(flag: boolean): number {
+  return flag ? 1 : -1;
+}
+
+function doubleWrapped(a: boolean, b: boolean, c: boolean): boolean {
+  return (
+    firstExtremelyLongConditionName &&
+    secondExtremelyLongConditionName &&
+    thirdExtremelyLongConditionName
+  );
+}
+
+function seqReturn() {
+  return (
+    firstLongSideEffectInvocation(),
+    secondLongSideEffectInvocation(),
+    thirdLongSideEffectInvocation()
+  );
+}
+
+function shortSeq() {
+  return a(), b();
+}
+
+function renderShort() {
+  return <Badge label="ok" />;
+}
+
+function renderLong() {
+  return (
+    <StatusBadge
+      data-testid="task-status-badge"
+      label="Completed task item"
+      variant="success"
+      size="large"
+    />
+  );
+}
+
+function failCond(isFatal: boolean) {
+  throw (
+    isFatal
+      ? new FatalApplicationError("Unrecoverable state failure")
+      : new RecoverableError("Retry later")
+  );
+}
+
+function returnTrailingLineComment(a: boolean, b: boolean) {
+  return (
+    a && b // keep inside parens
+  );
+}
+`
+		out := _assert_invariants(t, src, desc_tsx, ir.DEFAULT_FORMAT_OPTIONS, "return_throw_parens")
+		defer delete(out, alloc)
+		testing.expect_value(t, out, expected)
+		_assert_matrix(t, src, desc_tsx, "return_throw_parens_matrix")
+	}
+}
+
+@(test)
+test_call_argument_hugging :: proc(t: ^testing.T) {
+	desc := source.descriptor_ts(.Module)
+	alloc := context.allocator
+
+	// Exact tasks.ts single-arg block arrow hug, plus function expr, object literal,
+	// array literal, and `new Promise(...)` single-arg hugs.
+	{
+		src := `function sortTasks(tasks: Task[]) {
+  return [...tasks].sort(
+    (a, b) => {
+      if (a.completed !== b.completed) {
+        return a.completed ? 1 : -1;
+      }
+      return a.title.localeCompare(b.title);
+    },
+  );
+}
+
+runTask(function(a: number, b: number) {
+  return a + b;
+});
+
+doSomething({
+  alpha: 1,
+  beta: 2,
+});
+
+doSomething([
+  "alpha-long-item-one",
+  "beta-long-item-two",
+  "gamma-long-item-three",
+  "delta-long-item-four",
+]);
+
+const p = new Promise((resolve, reject) => {
+  resolve(42);
+});
+`
+		expected := `function sortTasks(tasks: Task[]) {
+  return [...tasks].sort((a, b) => {
+    if (a.completed !== b.completed) {
+      return a.completed ? 1 : -1;
+    }
+    return a.title.localeCompare(b.title);
+  });
+}
+
+runTask(function(a: number, b: number) {
+  return a + b;
+});
+
+doSomething({
+  alpha: 1,
+  beta: 2,
+});
+
+doSomething([
+  "alpha-long-item-one",
+  "beta-long-item-two",
+  "gamma-long-item-three",
+  "delta-long-item-four",
+]);
+
+const p = new Promise((resolve, reject) => {
+  resolve(42);
+});
+`
+		out := _assert_invariants(t, src, desc, ir.DEFAULT_FORMAT_OPTIONS, "single_arg_hug")
+		defer delete(out, alloc)
+		testing.expect_value(t, out, expected)
+		_assert_matrix(t, src, desc, "single_arg_hug_matrix")
+	}
+
+	// Case B: 2+ arg trailing callback hug (addEventListener, it, router.post)
+	// + fallbacks when comments exist or preceding args are complex/long.
+	{
+		src := `el.addEventListener("click", (e) => {
+  e.preventDefault();
+  handleClick(e);
+});
+
+it("parses input", () => {
+  expect(parse("1")).toBe(1);
+});
+
+router.post("/api/tasks", authGuard, (req, res) => {
+  res.json({ ok: true });
+});
+
+// Fallback: comment attached to single arg -> do NOT hug.
+fn(
+  // keep separate
+  {
+    alpha: 1,
+    beta: 2,
+  },
+);
+
+// Fallback: comment between args -> do NOT hug.
+el.addEventListener("click", /* handler */ (e) => {
+  handleClick(e);
+});
+
+// Fallback: non-simple preceding arg (object literal) -> do NOT hug.
+register({ event: "click", once: true }, (e) => {
+  handleClick(e);
+});
+
+// Fallback: preceding arg exceeds prefix width budget -> do NOT hug.
+it("handles an extraordinarily long test description that definitely exceeds the inline prefix budget", () => {
+  expect(true).toBe(true);
+});
+`
+		expected := `el.addEventListener("click", (e) => {
+  e.preventDefault();
+  handleClick(e);
+});
+
+it("parses input", () => {
+  expect(parse("1")).toBe(1);
+});
+
+router.post("/api/tasks", authGuard, (req, res) => {
+  res.json({ ok: true });
+});
+
+// Fallback: comment attached to single arg -> do NOT hug.
+fn(
+  // keep separate
+  {
+    alpha: 1,
+    beta: 2,
+  },
+);
+
+// Fallback: comment between args -> do NOT hug.
+el.addEventListener(
+  "click",
+  /* handler */ (e) => {
+    handleClick(e);
+  },
+);
+
+// Fallback: non-simple preceding arg (object literal) -> do NOT hug.
+register(
+  { event: "click", once: true },
+  (e) => {
+    handleClick(e);
+  },
+);
+
+// Fallback: preceding arg exceeds prefix width budget -> do NOT hug.
+it(
+  "handles an extraordinarily long test description that definitely exceeds the inline prefix budget",
+  () => {
+    expect(true).toBe(true);
+  },
+);
+`
+		out := _assert_invariants(t, src, desc, ir.DEFAULT_FORMAT_OPTIONS, "trailing_callback_hug")
+		defer delete(out, alloc)
+		testing.expect_value(t, out, expected)
+		_assert_matrix(t, src, desc, "trailing_callback_hug_matrix")
+	}
+
+	// Single-arg expression-body arrow exceeding line_width (tasks.ts toggle pattern).
+	{
+		src := `class TaskStore {
+  toggle(id: string) {
+    this.tasks = this.tasks.map((task) => task.id === id ? { ...task, completed: !task.completed } : task);
+  }
+}
+`
+		expected := `class TaskStore {
+  toggle(id: string) {
+    this.tasks = this.tasks.map(
+      (task) => task.id === id ? { ...task, completed: !task.completed } : task,
+    );
+  }
+}
+`
+		out := _assert_invariants(t, src, desc, ir.DEFAULT_FORMAT_OPTIONS, "expr_arrow_single_arg")
+		defer delete(out, alloc)
+		testing.expect_value(t, out, expected)
+		_assert_matrix(t, src, desc, "expr_arrow_single_arg_matrix")
+	}
+}

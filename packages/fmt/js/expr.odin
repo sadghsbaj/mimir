@@ -518,7 +518,10 @@ _emit_arrow_function :: proc "contextless" (f: ^Formatter, fn: ^ast.Arrow_Functi
 			g := ir.doc_group_begin(&f.b)
 			ind := ir.doc_indent_begin(&f.b)
 			ir.doc_line(&f.b)
+			prev_suppress := f.suppress_binary_indent
+			f.suppress_binary_indent = !needs_paren && _is_binary_or_logical(inner)
 			_emit_child_expr(f, body, wrap_parens = needs_paren)
+			f.suppress_binary_indent = prev_suppress
 			ir.doc_indent_end(&f.b, ind)
 			ir.doc_group_end(&f.b, g)
 		}
@@ -808,6 +811,33 @@ _emit_arguments :: proc "contextless" (f: ^Formatter, args: []ast.Argument, pare
 		return
 	}
 
+	close_pos := paren_span.end - 1 if paren_span.end > paren_span.start else paren_span.end
+
+	// Case A: Single-argument hug for block-body arrow, function expr, object literal, or array literal.
+	if len(args) == 1 && _can_hug_single_arg(f, args[0], paren_span.start + 1, close_pos) {
+		ex, _ := ast.argument_as_expr(args[0])
+		ir.doc_text(&f.b, "(")
+		_emit_expr_allow_assign(f, ex)
+		ir.doc_text(&f.b, ")")
+		return
+	}
+
+	// Case B: Trailing-callback hug for 2..4 args where all preceding args are simple/short
+	// and the last arg is a block-body arrow or function expression.
+	if len(args) >= 2 && _can_hug_trailing_callback_args(f, args, paren_span.start + 1, close_pos) {
+		ir.doc_text(&f.b, "(")
+		for arg, i in args {
+			if i > 0 {
+				ir.doc_text(&f.b, ", ")
+			}
+			if ex, ok := ast.argument_as_expr(arg); ok {
+				_emit_expr_allow_assign(f, ex)
+			}
+		}
+		ir.doc_text(&f.b, ")")
+		return
+	}
+
 	g := ir.doc_group_begin(&f.b)
 	ir.doc_text(&f.b, "(")
 	ind := ir.doc_indent_begin(&f.b)
@@ -834,7 +864,6 @@ _emit_arguments :: proc "contextless" (f: ^Formatter, args: []ast.Argument, pare
 
 	_emit_trailing_comma(f, g.id)
 
-	close_pos := paren_span.end - 1 if paren_span.end > paren_span.start else paren_span.end
 	if _has_unemitted_comment_in_range(f, prev_end, close_pos) {
 		ir.doc_hardline(&f.b)
 		_emit_dangling_comment_lines(f, prev_end, close_pos)
@@ -844,6 +873,236 @@ _emit_arguments :: proc "contextless" (f: ^Formatter, args: []ast.Argument, pare
 	ir.doc_softline(&f.b)
 	ir.doc_text(&f.b, ")")
 	ir.doc_group_end(&f.b, g)
+}
+
+@(private = "file", require_results)
+_is_block_callback_expr :: proc "contextless" (expr: ast.Expr) -> bool {
+	#partial switch e in expr {
+	case ^ast.Arrow_Function_Expr:
+		if e == nil {
+			return false
+		}
+		_, is_block := e.body.(^ast.Function_Body)
+		return is_block
+	case ^ast.Function_Node:
+		return e != nil && e.body != nil
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_single_arg_huggable_expr :: proc "contextless" (expr: ast.Expr) -> bool {
+	if _is_block_callback_expr(expr) {
+		return true
+	}
+	#partial switch e in expr {
+	case ^ast.Object_Expr:
+		return e != nil
+	case ^ast.Array_Expr:
+		return e != nil
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_has_outer_unemitted_comments :: proc "contextless" (f: ^Formatter, expr: ast.Expr) -> bool {
+	if expr == nil || f.comment_table == nil || len(f.comments) == 0 {
+		return false
+	}
+	cur := expr
+	for cur != nil {
+		ptr := ast.expr_rawptr(cur)
+		for pl in ([2]ast.Comment_Placement{.Leading, .Trailing}) {
+			indices := ast.node_comments(f.comment_table, ptr, pl)
+			for ci in indices {
+				if int(ci) < len(f.emitted_comments) && !f.emitted_comments[ci] {
+					return true
+				}
+			}
+		}
+		p, is_p := cur.(^ast.Paren_Expr)
+		if !is_p || p == nil {
+			break
+		}
+		inner_span := ast.expr_span(p.expression)
+		if _has_unemitted_comment_in_range(f, p.span.start + 1, inner_span.start) ||
+			(p.span.end > 0 && _has_unemitted_comment_in_range(f, inner_span.end, p.span.end - 1)) {
+			return true
+		}
+		cur = p.expression
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_can_hug_single_arg :: proc "contextless" (
+	f: ^Formatter,
+	arg: ast.Argument,
+	open_after: u32,
+	close_pos: u32,
+) -> bool {
+	ex, ok := ast.argument_as_expr(arg)
+	if !ok || ex == nil {
+		return false
+	}
+	inner := _unwrap_parens_peek(ex)
+	if !_is_single_arg_huggable_expr(inner) {
+		return false
+	}
+	arg_span := ast.expr_span(ex)
+	if _has_unemitted_comment_in_range(f, open_after, arg_span.start) ||
+		_has_unemitted_comment_in_range(f, arg_span.end, close_pos) ||
+		_expr_has_outer_unemitted_comments(f, ex) {
+		return false
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_can_hug_trailing_callback_args :: proc "contextless" (
+	f: ^Formatter,
+	args: []ast.Argument,
+	open_after: u32,
+	close_pos: u32,
+) -> bool {
+	n := len(args)
+	if n < 2 || n > 4 {
+		return false
+	}
+	last_ex, last_ok := ast.argument_as_expr(args[n - 1])
+	if !last_ok || last_ex == nil {
+		return false
+	}
+	last_inner := _unwrap_parens_peek(last_ex)
+	if !_is_block_callback_expr(last_inner) {
+		return false
+	}
+
+	// Ensure no comments appear around or between arguments, or inside prefix arguments.
+	prev_end := open_after
+	for arg, i in args {
+		ex, ok := ast.argument_as_expr(arg)
+		if !ok || ex == nil {
+			return false
+		}
+		arg_span := ast.expr_span(ex)
+		if _has_unemitted_comment_in_range(f, prev_end, arg_span.start) ||
+			_expr_has_outer_unemitted_comments(f, ex) {
+			return false
+		}
+		if i < n - 1 && _has_unemitted_comment_in_range(f, arg_span.start, arg_span.end) {
+			return false
+		}
+		prev_end = arg_span.end
+	}
+	if _has_unemitted_comment_in_range(f, prev_end, close_pos) {
+		return false
+	}
+
+	// All preceding arguments must be simple, single-line expressions fitting within a safe width budget.
+	max_prefix_width := u32(max(int(f.opts.line_width) - 20, 16))
+	total_width: u32 = 0
+	for i in 0 ..< n - 1 {
+		ex, _ := ast.argument_as_expr(args[i])
+		w, simple := _simple_arg_flat_width(f, ex, depth = 0)
+		if !simple {
+			return false
+		}
+		if i > 0 {
+			total_width += 2 // ", "
+		}
+		total_width += w
+		if total_width > max_prefix_width {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_simple_arg_flat_width :: proc "contextless" (
+	f: ^Formatter,
+	expr: ast.Expr,
+	depth: int,
+) -> (
+	width: u32,
+	ok: bool,
+) {
+	if expr == nil || depth > 8 {
+		return 0, false
+	}
+	#partial switch e in expr {
+	case ^ast.Paren_Expr:
+		return _simple_arg_flat_width(f, e.expression, depth + 1)
+	case ^ast.Ident_Ref:
+		return ir.doc_width_utf8(_ident_text(f, e.span, e.name)), true
+	case ^ast.Boolean_Literal:
+		return 4 if e.value else 5, true
+	case ^ast.Null_Literal:
+		return 4, true
+	case ^ast.This_Expr:
+		return 4, true
+	case ^ast.Super_Expr:
+		return 5, true
+	case ^ast.Numeric_Literal:
+		raw := e.raw if len(e.raw) > 0 else _slice(f, e.span)
+		return ir.doc_width_utf8(raw), true
+	case ^ast.BigInt_Literal:
+		raw := e.raw if len(e.raw) > 0 else _slice(f, e.span)
+		return ir.doc_width_utf8(raw), true
+	case ^ast.String_Literal:
+		raw := e.raw if len(e.raw) > 0 else _slice(f, e.span)
+		if _has_newline_or_cr(raw) {
+			return 0, false
+		}
+		// Use quote-invariant semantic string width so Pass 1 and Pass 2 always agree.
+		return ir.doc_width_utf8(string(e.value)) + 2, true
+	case ^ast.RegExp_Literal:
+		raw := e.raw if len(e.raw) > 0 else _slice(f, e.span)
+		return ir.doc_width_utf8(raw), true
+	case ^ast.Template_Literal:
+		if len(e.expressions) > 0 || len(e.quasis) != 1 || _has_newline_or_cr(e.quasis[0].raw) {
+			return 0, false
+		}
+		return ir.doc_width_utf8(e.quasis[0].raw) + 2, true
+	case ^ast.Static_Member_Expr:
+		obj_w, obj_ok := _simple_arg_flat_width(f, e.object, depth + 1)
+		if !obj_ok {
+			return 0, false
+		}
+		dot_w := u32(2) if e.optional else u32(1)
+		prop_w := ir.doc_width_utf8(_ident_text(f, e.property.span, e.property.name))
+		return obj_w + dot_w + prop_w, true
+	case ^ast.Private_Field_Expr:
+		obj_w, obj_ok := _simple_arg_flat_width(f, e.object, depth + 1)
+		if !obj_ok || e.field == nil {
+			return 0, false
+		}
+		sep_w := u32(3) if e.optional else u32(2)
+		return obj_w + sep_w + ir.doc_width_utf8(e.field.name), true
+	case ^ast.Computed_Member_Expr:
+		obj_w, obj_ok := _simple_arg_flat_width(f, e.object, depth + 1)
+		if !obj_ok {
+			return 0, false
+		}
+		idx_w, idx_ok := _simple_arg_flat_width(f, e.expression, depth + 1)
+		if !idx_ok {
+			return 0, false
+		}
+		bracket_w := u32(4) if e.optional else u32(2)
+		return obj_w + bracket_w + idx_w, true
+	case ^ast.Unary_Expr:
+		arg_w, arg_ok := _simple_arg_flat_width(f, e.argument, depth + 1)
+		if !arg_ok {
+			return 0, false
+		}
+		op_w := u32(len(syntax.unary_op_as_str(e.op)))
+		if syntax.unary_op_is_keyword(e.op) {
+			op_w += 1
+		}
+		return op_w + arg_w, true
+	}
+	return 0, false
 }
 
 @(private = "file")
@@ -950,34 +1209,107 @@ _emit_yield_expr :: proc "contextless" (f: ^Formatter, y: ^ast.Yield_Expr) {
 	}
 }
 
+@(private = "package", require_results)
+_is_binary_or_logical :: proc "contextless" (expr: ast.Expr) -> bool {
+	#partial switch _ in expr {
+	case ^ast.Binary_Expr, ^ast.Logical_Expr:
+		return true
+	}
+	return false
+}
+
 @(private = "file")
 _emit_binary_expr :: proc "contextless" (f: ^Formatter, b: ^ast.Binary_Expr) {
+	suppress_indent := f.suppress_binary_indent
+	f.suppress_binary_indent = false
 	prec := syntax.binary_op_precedence(b.op)
+
+	g := ir.doc_group_begin(&f.b)
+	ind, has_ind := _emit_binary_chain(f, b, prec, suppress_indent)
+	if has_ind {
+		ir.doc_indent_end(&f.b, ind)
+	}
+	ir.doc_group_end(&f.b, g)
+}
+
+@(private = "file")
+_emit_binary_chain :: proc "contextless" (
+	f: ^Formatter,
+	b: ^ast.Binary_Expr,
+	prec: syntax.Precedence,
+	suppress_indent: bool,
+) -> (
+	ind: ir.Doc_Mark,
+	has_ind: bool,
+) {
 	inner_l := _unwrap_parens_peek(b.left)
 	inner_r := _unwrap_parens_peek(b.right)
 
 	l_paren := _binary_left_needs_parens(inner_l, b.op, prec)
 	r_paren := _binary_right_needs_parens(inner_r, b.op, prec)
-	lhs_has_line_comment := _expr_has_trailing_line_comment(f, b.left)
+	lhs_has_line_comment := _expr_has_trailing_line_comment(f, b.left) if l_paren else _expr_ends_with_trailing_line_comment(f, b.left)
 
-	g := ir.doc_group_begin(&f.b)
-	_emit_child_expr(f, b.left, wrap_parens = l_paren)
+	can_flatten_left := false
+	if b.op != .Exponential && !l_paren {
+		if child_bin, is_bin := inner_l.(^ast.Binary_Expr); is_bin && child_bin != nil && child_bin.op != .Exponential {
+			if syntax.binary_op_precedence(child_bin.op) == prec {
+				can_flatten_left = true
+			}
+		}
+	}
+
+	if can_flatten_left {
+		ind, has_ind = _emit_binary_chain_left(f, b.left, prec, suppress_indent)
+	} else {
+		_emit_child_expr(f, b.left, wrap_parens = l_paren)
+	}
+
 	if lhs_has_line_comment {
-		ind := ir.doc_indent_begin(&f.b)
+		if !has_ind && !suppress_indent {
+			ind = ir.doc_indent_begin(&f.b)
+			has_ind = true
+		}
 		ir.doc_hardline(&f.b)
 		ir.doc_text(&f.b, syntax.binary_op_as_str(b.op))
 		ir.doc_space(&f.b)
 		_emit_child_expr(f, b.right, wrap_parens = r_paren)
-		ir.doc_indent_end(&f.b, ind)
 	} else {
 		ir.doc_space(&f.b)
 		ir.doc_text(&f.b, syntax.binary_op_as_str(b.op))
-		ind := ir.doc_indent_begin(&f.b)
+		if !has_ind && !suppress_indent {
+			ind = ir.doc_indent_begin(&f.b)
+			has_ind = true
+		}
 		ir.doc_line(&f.b)
 		_emit_child_expr(f, b.right, wrap_parens = r_paren)
-		ir.doc_indent_end(&f.b, ind)
 	}
-	ir.doc_group_end(&f.b, g)
+	return ind, has_ind
+}
+
+@(private = "file")
+_emit_binary_chain_left :: proc "contextless" (
+	f: ^Formatter,
+	expr: ast.Expr,
+	prec: syntax.Precedence,
+	suppress_indent: bool,
+) -> (
+	ind: ir.Doc_Mark,
+	has_ind: bool,
+) {
+	if p, is_p := expr.(^ast.Paren_Expr); is_p && p != nil {
+		_ = _emit_leading_comments(f, rawptr(p), p.span.start)
+		inner_span := ast.expr_span(p.expression)
+		_, _, _ = _emit_comments_in_range(f, p.span.start + 1, inner_span.start, .Leading)
+		ind, has_ind = _emit_binary_chain_left(f, p.expression, prec, suppress_indent)
+		_, _, _ = _emit_comments_in_range(f, inner_span.end, p.span.end - 1, .Trailing)
+		_ = _emit_trailing_comments(f, rawptr(p))
+		return ind, has_ind
+	}
+	b := expr.(^ast.Binary_Expr)
+	_ = _emit_leading_comments(f, rawptr(b), b.span.start)
+	ind, has_ind = _emit_binary_chain(f, b, prec, suppress_indent)
+	_ = _emit_trailing_comments(f, rawptr(b))
+	return ind, has_ind
 }
 
 @(private = "file")
@@ -994,32 +1326,96 @@ _emit_private_in_expr :: proc "contextless" (f: ^Formatter, p: ^ast.Private_In_E
 
 @(private = "file")
 _emit_logical_expr :: proc "contextless" (f: ^Formatter, l: ^ast.Logical_Expr) {
+	suppress_indent := f.suppress_binary_indent
+	f.suppress_binary_indent = false
 	prec := syntax.logical_op_precedence(l.op)
-	inner_l := _unwrap_parens_peek(l.left)
-	inner_r := _unwrap_parens_peek(l.right)
-
-	l_paren := _logical_child_needs_parens(inner_l, l.op, prec, is_right = false)
-	r_paren := _logical_child_needs_parens(inner_r, l.op, prec, is_right = true)
-	lhs_has_line_comment := _expr_has_trailing_line_comment(f, l.left)
 
 	g := ir.doc_group_begin(&f.b)
-	_emit_child_expr(f, l.left, wrap_parens = l_paren)
-	if lhs_has_line_comment {
-		ind := ir.doc_indent_begin(&f.b)
-		ir.doc_hardline(&f.b)
-		ir.doc_text(&f.b, syntax.logical_op_as_str(l.op))
-		ir.doc_space(&f.b)
-		_emit_child_expr(f, l.right, wrap_parens = r_paren)
-		ir.doc_indent_end(&f.b, ind)
-	} else {
-		ir.doc_space(&f.b)
-		ir.doc_text(&f.b, syntax.logical_op_as_str(l.op))
-		ind := ir.doc_indent_begin(&f.b)
-		ir.doc_line(&f.b)
-		_emit_child_expr(f, l.right, wrap_parens = r_paren)
+	ind, has_ind := _emit_logical_chain(f, l, l.op, prec, suppress_indent)
+	if has_ind {
 		ir.doc_indent_end(&f.b, ind)
 	}
 	ir.doc_group_end(&f.b, g)
+}
+
+@(private = "file")
+_emit_logical_chain :: proc "contextless" (
+	f: ^Formatter,
+	l: ^ast.Logical_Expr,
+	op: syntax.Logical_Op,
+	prec: syntax.Precedence,
+	suppress_indent: bool,
+) -> (
+	ind: ir.Doc_Mark,
+	has_ind: bool,
+) {
+	inner_l := _unwrap_parens_peek(l.left)
+	inner_r := _unwrap_parens_peek(l.right)
+
+	l_paren := _logical_child_needs_parens(inner_l, op, prec, is_right = false)
+	r_paren := _logical_child_needs_parens(inner_r, op, prec, is_right = true)
+	lhs_has_line_comment := _expr_has_trailing_line_comment(f, l.left) if l_paren else _expr_ends_with_trailing_line_comment(f, l.left)
+
+	can_flatten_left := false
+	if !l_paren {
+		if child_log, is_log := inner_l.(^ast.Logical_Expr); is_log && child_log != nil && child_log.op == op {
+			can_flatten_left = true
+		}
+	}
+
+	if can_flatten_left {
+		ind, has_ind = _emit_logical_chain_left(f, l.left, op, prec, suppress_indent)
+	} else {
+		_emit_child_expr(f, l.left, wrap_parens = l_paren)
+	}
+
+	if lhs_has_line_comment {
+		if !has_ind && !suppress_indent {
+			ind = ir.doc_indent_begin(&f.b)
+			has_ind = true
+		}
+		ir.doc_hardline(&f.b)
+		ir.doc_text(&f.b, syntax.logical_op_as_str(op))
+		ir.doc_space(&f.b)
+		_emit_child_expr(f, l.right, wrap_parens = r_paren)
+	} else {
+		ir.doc_space(&f.b)
+		ir.doc_text(&f.b, syntax.logical_op_as_str(op))
+		if !has_ind && !suppress_indent {
+			ind = ir.doc_indent_begin(&f.b)
+			has_ind = true
+		}
+		ir.doc_line(&f.b)
+		_emit_child_expr(f, l.right, wrap_parens = r_paren)
+	}
+	return ind, has_ind
+}
+
+@(private = "file")
+_emit_logical_chain_left :: proc "contextless" (
+	f: ^Formatter,
+	expr: ast.Expr,
+	op: syntax.Logical_Op,
+	prec: syntax.Precedence,
+	suppress_indent: bool,
+) -> (
+	ind: ir.Doc_Mark,
+	has_ind: bool,
+) {
+	if p, is_p := expr.(^ast.Paren_Expr); is_p && p != nil {
+		_ = _emit_leading_comments(f, rawptr(p), p.span.start)
+		inner_span := ast.expr_span(p.expression)
+		_, _, _ = _emit_comments_in_range(f, p.span.start + 1, inner_span.start, .Leading)
+		ind, has_ind = _emit_logical_chain_left(f, p.expression, op, prec, suppress_indent)
+		_, _, _ = _emit_comments_in_range(f, inner_span.end, p.span.end - 1, .Trailing)
+		_ = _emit_trailing_comments(f, rawptr(p))
+		return ind, has_ind
+	}
+	l := expr.(^ast.Logical_Expr)
+	_ = _emit_leading_comments(f, rawptr(l), l.span.start)
+	ind, has_ind = _emit_logical_chain(f, l, op, prec, suppress_indent)
+	_ = _emit_trailing_comments(f, rawptr(l))
+	return ind, has_ind
 }
 
 @(private = "file", require_results)
@@ -1032,6 +1428,41 @@ _expr_has_trailing_line_comment :: proc "contextless" (f: ^Formatter, expr: ast.
 	for ci in indices {
 		if int(ci) < len(f.emitted_comments) && !f.emitted_comments[ci] && f.comments[ci].kind == .Line {
 			return true
+		}
+	}
+	return false
+}
+
+// Checks whether emitting `expr` (with outer redundant parens unwrapped) ends with an unemitted `//` line comment.
+@(private = "file", require_results)
+_expr_ends_with_trailing_line_comment :: proc "contextless" (f: ^Formatter, expr: ast.Expr) -> bool {
+	if expr == nil || f.comment_table == nil || len(f.comments) == 0 {
+		return false
+	}
+	cur := expr
+	for cur != nil {
+		if _expr_has_trailing_line_comment(f, cur) {
+			return true
+		}
+		#partial switch e in cur {
+		case ^ast.Paren_Expr:
+			inner_span := ast.expr_span(e.expression)
+			if e.span.end > 0 && _has_unemitted_line_comment_in_range(f, inner_span.end, e.span.end - 1) {
+				return true
+			}
+			cur = e.expression
+		case ^ast.Logical_Expr:
+			if _logical_child_needs_parens(_unwrap_parens_peek(e.right), e.op, syntax.logical_op_precedence(e.op), is_right = true) {
+				return _expr_has_trailing_line_comment(f, e.right)
+			}
+			cur = e.right
+		case ^ast.Binary_Expr:
+			if _binary_right_needs_parens(_unwrap_parens_peek(e.right), e.op, syntax.binary_op_precedence(e.op)) {
+				return _expr_has_trailing_line_comment(f, e.right)
+			}
+			cur = e.right
+		case:
+			return false
 		}
 	}
 	return false

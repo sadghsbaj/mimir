@@ -776,3 +776,237 @@ test_arena_output_zero_implicit_context_alloc :: proc(t: ^testing.T) {
 	testing.expect(t, len(res.output) > 0)
 	testing.expect_value(t, res.comments_in, res.comments_out)
 }
+
+// =============================================================================
+// 9. Boundary Whitespace Ergonomics, Consistent Blank Lines & Self-Closing Voids
+// =============================================================================
+
+@(test)
+test_boundary_ws_ui_and_standalone_inline_svelte :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Collapsed UI `<button>` trims boundary newline whitespace in `.Css`.
+	btn_src := `<button class="submit-btn" type="submit" disabled={!canSubmit}>
+  Add
+</button>`
+	out_btn := assert_idempotent(t, btn_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_btn, alloc)
+	testing.expect_value(t, out_btn, "<button class=\"submit-btn\" type=\"submit\" disabled={!canSubmit}>Add</button>\n")
+
+	// 2. Standalone inline `<span>` with multiline indentation trims boundary newline whitespace.
+	span_src := `<span class="remaining">
+  {stats.active} {stats.active === 1 ? "task" : "tasks"} left
+</span>`
+	out_span := assert_idempotent(t, span_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_span, alloc)
+	testing.expect_value(
+		t,
+		out_span,
+		"<span class=\"remaining\">{stats.active} {stats.active === 1 ? \"task\" : \"tasks\"} left</span>\n",
+	)
+
+	// 3. Standalone inline `<span>` inside flex/footer alongside `<button>` separated by blank line.
+	footer_src := `<footer class="footer">
+  <span class="remaining">
+    {stats.active} {stats.active === 1 ? "task" : "tasks"} left
+  </span>
+
+  <button class="clear-btn" onclick={onClear}>
+    Clear completed
+  </button>
+</footer>`
+	out_footer := assert_idempotent(t, footer_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_footer, alloc)
+	expected_footer := `<footer class="footer">
+  <span class="remaining">{stats.active} {stats.active === 1 ? "task" : "tasks"} left</span>
+
+  <button class="clear-btn" onclick={onClear}>Clear completed</button>
+</footer>
+`
+	testing.expect_value(t, out_footer, expected_footer)
+
+	// 4. Explicit horizontal space inside standalone `<span>` is preserved & idempotent across widths.
+	horiz_src := `<span class="twenty-one-char-name"> x </span>`
+	for w in u16(38) ..= u16(50) {
+		opts_w := ir.DEFAULT_FORMAT_OPTIONS
+		opts_w.line_width = w
+		out_h := assert_idempotent(t, horiz_src, opts_w, {}, alloc)
+		testing.expect(t, strings.contains(out_h, "> x <"))
+		delete(out_h, alloc)
+	}
+
+	// 5. Running prose preserves inline whitespace boundaries.
+	prose1 := `<p>Hello <a href="/">world</a>!</p>`
+	out_p1 := assert_idempotent(t, prose1, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_p1, alloc)
+	testing.expect_value(t, out_p1, "<p>Hello <a href=\"/\">world</a>!</p>\n")
+
+	prose2 := "<p>Click <a href=\"/\">\n  here\n</a> now</p>"
+	out_p2 := assert_idempotent(t, prose2, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_p2, alloc)
+	testing.expect_value(t, out_p2, "<p>Click <a href=\"/\"> here </a> now</p>\n")
+
+	prose3 := "<p>a<span>\n  b\n</span>c</p>"
+	out_p3 := assert_idempotent(t, prose3, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_p3, alloc)
+	testing.expect_value(t, out_p3, "<p>a<span> b </span>c</p>\n")
+
+	glued_spans := "<div><span>a</span><span>\n  b\n</span></div>"
+	out_glued := assert_idempotent(t, glued_spans, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_glued, alloc)
+	testing.expect_value(t, out_glued, "<div><span>a</span><span> b </span></div>\n")
+
+	// 6. `html_whitespace = .Strict` preserves boundary whitespace strictly.
+	opts_strict := ir.DEFAULT_FORMAT_OPTIONS
+	opts_strict.html_whitespace = .Strict
+	out_btn_strict := assert_idempotent(t, btn_src, opts_strict, {}, alloc)
+	defer delete(out_btn_strict, alloc)
+	testing.expect_value(t, out_btn_strict, "<button class=\"submit-btn\" type=\"submit\" disabled={!canSubmit}> Add </button>\n")
+
+	out_span_strict := assert_idempotent(t, span_src, opts_strict, {}, alloc)
+	defer delete(out_span_strict, alloc)
+	testing.expect_value(
+		t,
+		out_span_strict,
+		"<span class=\"remaining\"> {stats.active} {stats.active === 1 ? \"task\" : \"tasks\"} left </span>\n",
+	)
+}
+
+@(test)
+test_consistent_sibling_blank_lines_svelte :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Blank line between `<TaskForm />` and `<FilterBar />`, and between `<FilterBar />` and `{#if}`.
+	app_src :: `<main>
+  <TaskForm onAdd={addTask} />
+
+  <FilterBar {filter} {stats} onFilter={setFilter} />
+
+  {#if filteredTasks.length === 0}
+    <p>No tasks yet</p>
+  {/if}
+</main>`
+	out_app := assert_idempotent(t, app_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_app, alloc)
+	testing.expect_value(t, out_app, app_src + "\n")
+
+	// 2. Blank lines between `<input />`, `{#if}`, `<span>`, and `<button class="delete-btn">`.
+	item_src := `<li class="task-item">
+  <input type="checkbox" checked={task.done} />
+
+  {#if editing}
+    <input class="edit-input" type="text" bind:value={editText} />
+  {:else}
+    <span class="title">
+      {task.title}
+    </span>
+  {/if}
+
+  <span class="meta">
+    {task.createdAt}
+  </span>
+
+
+
+  <button class="delete-btn" onclick={onDelete}>
+    Delete
+  </button>
+</li>`
+	out_item := assert_idempotent(t, item_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_item, alloc)
+	expected_item := `<li class="task-item">
+  <input type="checkbox" checked={task.done} />
+
+  {#if editing}
+    <input class="edit-input" type="text" bind:value={editText} />
+  {:else}
+    <span class="title">{task.title}</span>
+  {/if}
+
+  <span class="meta">{task.createdAt}</span>
+
+  <button class="delete-btn" onclick={onDelete}>Delete</button>
+</li>
+`
+	testing.expect_value(t, out_item, expected_item)
+
+	// 3. 0 blank lines stays 0 blank lines; 3+ blank lines collapse to 1 across Svelte blocks/tags.
+	mixed_src := `<div>
+  <p>One</p>
+  <p>Two</p>
+  {#if show}
+    <p>Shown</p>
+  {/if}
+
+
+
+  <!-- comment -->
+
+
+
+  {@render badge()}
+
+
+
+  {@html raw}
+</div>`
+	out_mixed := assert_idempotent(t, mixed_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_mixed, alloc)
+	expected_mixed := `<div>
+  <p>One</p>
+  <p>Two</p>
+  {#if show}
+    <p>Shown</p>
+  {/if}
+
+  <!-- comment -->
+
+  {@render badge()}
+
+  {@html raw}
+</div>
+`
+	testing.expect_value(t, out_mixed, expected_mixed)
+}
+
+@(test)
+test_uniform_self_closing_void_elements_svelte :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Single-line void elements (with or without `/` in input) uniformly emit ` />`.
+	src := `<div>
+  <input class="edit-input" type="text">
+  <input class="other-input" type="text" />
+  <br>
+  <br/>
+  <hr>
+  <img src="/logo.png" alt="Logo">
+</div>`
+	out := assert_idempotent(t, src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out, alloc)
+	testing.expect(t, strings.contains(out, `<input class="edit-input" type="text" />`))
+	testing.expect(t, strings.contains(out, `<input class="other-input" type="text" />`))
+	testing.expect(t, strings.contains(out, "<br />"))
+	testing.expect(t, strings.contains(out, "<hr />"))
+	testing.expect(t, strings.contains(out, `<img src="/logo.png" alt="Logo" />`))
+	testing.expect(t, !strings.contains(out, "//>"))
+	testing.expect(t, !strings.contains(out, "<br/>"))
+	assert_svelte_structure_equal(t, src, out, alloc)
+
+	// Multi-line attributes on void `<input>` align closing `/>` cleanly like components.
+	narrow := ir.DEFAULT_FORMAT_OPTIONS
+	narrow.line_width = 40
+	multi_src := `<input class="edit-input" type="text" bind:value={editText} placeholder="Edit task" required />`
+	out_multi := assert_idempotent(t, multi_src, narrow, {}, alloc)
+	defer delete(out_multi, alloc)
+	expected_multi := `<input
+  class="edit-input"
+  type="text"
+  bind:value={editText}
+  placeholder="Edit task"
+  required
+/>
+`
+	testing.expect_value(t, out_multi, expected_multi)
+	testing.expect(t, !strings.contains(out_multi, "//>"))
+}

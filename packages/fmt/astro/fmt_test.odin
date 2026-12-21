@@ -855,3 +855,150 @@ test_heap_alloc_and_zero_implicit_allocator :: proc(t: ^testing.T) {
 	testing.expect(t, res_arena.ok)
 	testing.expect(t, len(res_arena.output) > 0)
 }
+
+@(test)
+test_boundary_ws_ui_and_standalone_inline_astro :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+	parse_a := make_test_arena(t)
+	defer arena.destroy(&parse_a)
+
+	// 1. Collapsed UI `<button>` trims boundary newline whitespace in `.Css`.
+	btn_src := `<button class="submit-btn" type="submit" disabled={!canSubmit}>
+  Add
+</button>`
+	r_btn := format_astro(btn_src, ir.DEFAULT_FORMAT_OPTIONS, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, r_btn.ok)
+	testing.expect_value(t, r_btn.output, "<button class=\"submit-btn\" type=\"submit\" disabled={!canSubmit}>Add</button>\n")
+	r_btn2 := format_astro(r_btn.output, ir.DEFAULT_FORMAT_OPTIONS, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, r_btn2.ok && !r_btn2.changed)
+	testing.expect_value(t, r_btn2.output, r_btn.output)
+
+	// 2. Standalone inline `<span>` with multiline indentation trims boundary newline whitespace.
+	span_src := `<span class="remaining">
+  {stats.active} left
+</span>`
+	r_span := format_astro(span_src, ir.DEFAULT_FORMAT_OPTIONS, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, r_span.ok)
+	testing.expect_value(t, r_span.output, "<span class=\"remaining\">{stats.active} left</span>\n")
+	r_span2 := format_astro(r_span.output, ir.DEFAULT_FORMAT_OPTIONS, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, r_span2.ok && !r_span2.changed)
+	testing.expect_value(t, r_span2.output, r_span.output)
+
+	// 3. Running prose preserves inline whitespace boundaries.
+	prose_src := "<p>Click <a href=\"/\">\n  here\n</a> now</p>"
+	r_prose := format_astro(prose_src, ir.DEFAULT_FORMAT_OPTIONS, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, r_prose.ok)
+	testing.expect_value(t, r_prose.output, "<p>Click <a href=\"/\"> here </a> now</p>\n")
+	r_prose2 := format_astro(r_prose.output, ir.DEFAULT_FORMAT_OPTIONS, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, r_prose2.ok && !r_prose2.changed)
+
+	// 4. Explicit horizontal whitespace in standalone `<span>` stays preserved & idempotent.
+	horiz_src := `<span class="twenty-one-char-name"> x </span>`
+	for w in u16(38) ..= u16(50) {
+		opts_w := ir.DEFAULT_FORMAT_OPTIONS
+		opts_w.line_width = w
+		rh1 := format_astro(horiz_src, opts_w, out_arena = &a, alloc = context.allocator)
+		testing.expect(t, rh1.ok)
+		testing.expect(t, strings.contains(rh1.output, "> x <"))
+		rh2 := format_astro(rh1.output, opts_w, out_arena = &a, alloc = context.allocator)
+		testing.expect(t, rh2.ok && !rh2.changed)
+		testing.expect_value(t, rh2.output, rh1.output)
+	}
+
+	// 5. `html_whitespace = .Strict` preserves boundary whitespace strictly.
+	opts_strict := ir.DEFAULT_FORMAT_OPTIONS
+	opts_strict.html_whitespace = .Strict
+	r_bs := format_astro(btn_src, opts_strict, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, r_bs.ok)
+	testing.expect_value(t, r_bs.output, "<button class=\"submit-btn\" type=\"submit\" disabled={!canSubmit}> Add </button>\n")
+	r_ss := format_astro(span_src, opts_strict, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, r_ss.ok)
+	testing.expect_value(t, r_ss.output, "<span class=\"remaining\"> {stats.active} left </span>\n")
+
+	_ = expect_reparse_clean(t, &parse_a, r_btn.output)
+	_ = expect_reparse_clean(t, &parse_a, r_span.output)
+}
+
+@(test)
+test_consistent_sibling_blank_lines_and_void_self_closing_astro :: proc(t: ^testing.T) {
+	a := make_test_arena(t)
+	defer arena.destroy(&a)
+	parse_a := make_test_arena(t)
+	defer arena.destroy(&parse_a)
+
+	// 1. Consistent blank lines between Astro components & inline UI siblings, 3+ -> 1.
+	src := `<main>
+  <TaskForm />
+
+  <FilterBar />
+
+
+
+  <span class="meta">
+    {count} items
+  </span>
+
+  <button class="clear-btn">
+    Clear
+  </button>
+</main>`
+	r1 := format_astro(src, ir.DEFAULT_FORMAT_OPTIONS, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, r1.ok)
+	expected := `<main>
+  <TaskForm />
+
+  <FilterBar />
+
+  <span class="meta">{count} items</span>
+
+  <button class="clear-btn">Clear</button>
+</main>
+`
+	testing.expect_value(t, r1.output, expected)
+	r2 := format_astro(r1.output, ir.DEFAULT_FORMAT_OPTIONS, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, r2.ok && !r2.changed)
+	testing.expect_value(t, r2.output, r1.output)
+
+	// 2. Uniform self-closing void elements (`<input ... />`, `<br />`, `<img ... />`, `<hr />`).
+	void_src := `<div>
+  <input class="edit-input" type="text">
+  <br>
+  <hr>
+  <img src="/a.png" alt="A">
+</div>`
+	rv1 := format_astro(void_src, ir.DEFAULT_FORMAT_OPTIONS, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, rv1.ok)
+	testing.expect(t, strings.contains(rv1.output, `<input class="edit-input" type="text" />`))
+	testing.expect(t, strings.contains(rv1.output, "<br />"))
+	testing.expect(t, strings.contains(rv1.output, "<hr />"))
+	testing.expect(t, strings.contains(rv1.output, `<img src="/a.png" alt="A" />`))
+	testing.expect(t, !strings.contains(rv1.output, "//>"))
+	_ = expect_reparse_clean(t, &parse_a, rv1.output)
+
+	rv2 := format_astro(rv1.output, ir.DEFAULT_FORMAT_OPTIONS, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, rv2.ok && !rv2.changed)
+	testing.expect_value(t, rv2.output, rv1.output)
+
+	// Multi-line void `<input>` attributes align `/>` cleanly.
+	narrow := ir.DEFAULT_FORMAT_OPTIONS
+	narrow.line_width = 40
+	multi_void := `<input class="edit-input" type="text" placeholder="Enter value" required disabled>`
+	rm1 := format_astro(multi_void, narrow, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, rm1.ok)
+	expected_rm := `<input
+  class="edit-input"
+  type="text"
+  placeholder="Enter value"
+  required
+  disabled
+/>
+`
+	testing.expect_value(t, rm1.output, expected_rm)
+	testing.expect(t, !strings.contains(rm1.output, "//>"))
+	_ = expect_reparse_clean(t, &parse_a, rm1.output)
+
+	rm2 := format_astro(rm1.output, narrow, out_arena = &a, alloc = context.allocator)
+	testing.expect(t, rm2.ok && !rm2.changed)
+	testing.expect_value(t, rm2.output, rm1.output)
+}

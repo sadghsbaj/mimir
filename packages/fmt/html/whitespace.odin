@@ -206,6 +206,10 @@ classify_html_tag :: proc "contextless" (tag_name: string) -> Tag_Display #no_bo
 			if lower == "frame" {
 				return .Block
 			}
+		case 'l':
+			if lower == "label" {
+				return .Inline_Block
+			}
 		case 'm':
 			if lower == "meter" {
 				return .Inline_Block
@@ -247,8 +251,11 @@ classify_html_tag :: proc "contextless" (tag_name: string) -> Tag_Display #no_bo
 			if lower == "option" {
 				return .Block
 			}
-			if lower == "output" || lower == "object" {
+			if lower == "object" {
 				return .Inline_Block
+			}
+			if lower == "output" {
+				return .Inline
 			}
 		case 'l':
 			if lower == "legend" {
@@ -364,12 +371,15 @@ is_html_raw_embedded_tag :: #force_inline proc "contextless" (tag_name: string) 
 	return classify_html_tag(tag_name) == .Raw_Embedded
 }
 
-// Returns true iff `tag_name` is whitespace-sensitive under `mode`.
+// Returns true iff `tag_name`'s inner boundary is whitespace-sensitive under `mode`.
 // - Root document (`tag_name == ""`) -> false.
 // - Preformatted / Raw_Embedded (`pre`, `textarea`, `script`, `style`) -> always true.
 // - `.Strict` -> true for all elements.
 // - `.Ignore` -> false for non-preformatted elements.
-// - `.Css` -> true for `Inline` / `Inline_Block` / `Void_Inline`, false for `Block` / `Void_Block`.
+// - `.Css` -> true for `Inline` / `Void_Inline`, false for `Block` / `Void_Block` / `Inline_Block`
+//   (CSS `inline-block` UI elements such as `button`, `label`, `meter`, `progress`, `object` establish
+//   an inner formatting context whose leading/trailing boundary whitespace is never visually significant,
+//   while remaining outer-inline via `is_outer_block_tag`).
 @(require_results)
 is_whitespace_sensitive_tag :: proc "contextless" (tag_name: string, mode: ir.Html_Whitespace_Mode) -> bool {
 	if len(tag_name) == 0 {
@@ -385,7 +395,7 @@ is_whitespace_sensitive_tag :: proc "contextless" (tag_name: string, mode: ir.Ht
 	case .Ignore:
 		return false
 	case .Css:
-		return d == .Inline || d == .Inline_Block || d == .Void_Inline
+		return d == .Inline || d == .Void_Inline
 	}
 	return true
 }
@@ -593,6 +603,53 @@ is_parent_edge_ws_sensitive :: proc "contextless" (
 		return (len(child_tag) == 0) || !is_outer_block_tag(child_tag, .Css)
 	}
 	return true
+}
+
+// Inner boundary separator strategy for an element's opening/closing edge.
+Inner_Edge_Sep :: enum u8 {
+	Hug        = 0, // Bracket-hug `>` or `</tag\n>` to avoid inserting visible whitespace.
+	Softline   = 1, // Trim boundary whitespace when flat; indent on break (`doc_softline`).
+	Line       = 2, // Preserve collapsible boundary whitespace (`doc_line`).
+	Hard_Space = 3, // Preserve explicit horizontal space without converting to newline (`doc_space`).
+}
+
+// Computes the inner boundary separator strategy for one edge (opening or closing) of a
+// non-preformatted container element with children.
+//
+// In `.Css` mode:
+// - Block and `inline-block` UI elements (`e_sensitive == false`) always trim boundary whitespace (`.Softline`).
+// - True inline elements standing alone (`standalone_inline == true`) trim newline-bearing boundary
+//   whitespace (author multiline indentation -> `.Softline`) while preserving explicit horizontal
+//   whitespace (`<span> hi </span>` -> `.Hard_Space`, preventing pass-1/pass-2 wrap flip).
+// - True inline elements adjacent to running prose (`standalone_inline == false`) preserve boundary
+//   whitespace (`.Line`) or bracket-hug (`.Hug`) when no whitespace existed.
+@(require_results)
+classify_inner_edge_sep :: proc "contextless" (
+	parent_tag: string,
+	e_sensitive: bool,
+	child_tag: string,
+	child_is_outer_block: bool,
+	has_ws: bool,
+	has_nl: bool,
+	standalone_inline: bool,
+	mode: ir.Html_Whitespace_Mode,
+) -> Inner_Edge_Sep {
+	if is_parent_edge_ws_sensitive(parent_tag, child_tag, has_ws, mode) {
+		return .Hug
+	}
+	if !e_sensitive || !has_ws {
+		return .Softline
+	}
+	if len(child_tag) > 0 && child_is_outer_block {
+		return .Softline
+	}
+	if mode == .Css && standalone_inline {
+		if has_nl {
+			return .Softline
+		}
+		return .Hard_Space
+	}
+	return .Line
 }
 
 // =============================================================================

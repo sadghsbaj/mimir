@@ -234,8 +234,10 @@ test_whitespace_engine_classification :: proc(t: ^testing.T) {
 	testing.expect_value(t, classify_html_tag("MyComponent"), Tag_Display.Inline)
 
 	testing.expect_value(t, classify_html_tag("button"), Tag_Display.Inline_Block)
+	testing.expect_value(t, classify_html_tag("label"), Tag_Display.Inline_Block)
 	testing.expect_value(t, classify_html_tag("progress"), Tag_Display.Inline_Block)
 	testing.expect_value(t, classify_html_tag("meter"), Tag_Display.Inline_Block)
+	testing.expect_value(t, classify_html_tag("output"), Tag_Display.Inline)
 
 	testing.expect_value(t, classify_html_tag("pre"), Tag_Display.Preformatted)
 	testing.expect_value(t, classify_html_tag("Pre"), Tag_Display.Preformatted)
@@ -280,7 +282,11 @@ test_whitespace_engine_classification :: proc(t: ^testing.T) {
 	testing.expect(t, !is_whitespace_sensitive_tag("meta", .Css))
 	testing.expect(t, is_whitespace_sensitive_tag("span", .Css))
 	testing.expect(t, is_whitespace_sensitive_tag("a", .Css))
-	testing.expect(t, is_whitespace_sensitive_tag("button", .Css))
+	testing.expect(t, !is_whitespace_sensitive_tag("button", .Css))
+	testing.expect(t, !is_whitespace_sensitive_tag("label", .Css))
+	testing.expect(t, !is_outer_block_tag("button", .Css))
+	testing.expect(t, !is_outer_block_tag("label", .Css))
+	testing.expect(t, is_whitespace_sensitive_tag("button", .Strict))
 	testing.expect(t, is_whitespace_sensitive_tag("img", .Css))
 	testing.expect(t, is_whitespace_sensitive_tag("my-badge", .Css))
 
@@ -713,15 +719,16 @@ test_attributes_void_doctype_and_ignore :: proc(t: ^testing.T) {
 	defer delete(out, alloc)
 
 	testing.expect(t, strings.has_prefix(out, "<!DOCTYPE html>\n"))
-	testing.expect(t, strings.contains(out, `<meta charset="utf-8">`))
+	testing.expect(t, strings.contains(out, `<meta charset="utf-8" />`))
 	testing.expect(t, strings.contains(out, `href="/a.ico?x=1&amp;y=2"`))
 	testing.expect(t, strings.contains(out, `title='Say "hi"'`))
 	testing.expect(t, strings.contains(out, `data-raw="AT&amp;T &quot;ok&quot;"`))
-	testing.expect(t, strings.contains(out, `required disabled>`))
-	testing.expect(t, strings.contains(out, "<br>"))
-	testing.expect(t, strings.contains(out, "<hr>"))
-	testing.expect(t, strings.contains(out, `<img src="/logo.png" alt="Logo">`))
+	testing.expect(t, strings.contains(out, `required disabled />`))
+	testing.expect(t, strings.contains(out, "<br />"))
+	testing.expect(t, strings.contains(out, "<hr />"))
+	testing.expect(t, strings.contains(out, `<img src="/logo.png" alt="Logo" />`))
 	testing.expect(t, !strings.contains(out, "<br/>"))
+	testing.expect(t, !strings.contains(out, "//>"))
 	testing.expect(t, !strings.contains(out, "</br>"))
 	assert_dom_structure_equal(t, src, out, alloc)
 
@@ -848,4 +855,150 @@ test_syntax_error_safety_and_arena_output :: proc(t: ^testing.T) {
 	testing.expect(t, arena_res.ok)
 	testing.expect(t, len(arena_res.output) > 0)
 	testing.expect_value(t, arena_res.comments_in, arena_res.comments_out)
+}
+
+// =============================================================================
+// 7. Boundary Whitespace Ergonomics, Sibling Blank Lines & Self-Closing Voids
+// =============================================================================
+
+@(test)
+test_boundary_ws_ui_and_standalone_inline_elements :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Inline-block UI elements (`<button>`, `<label>`) always trim inner boundary whitespace in `.Css`.
+	btn_src := `<button class="submit-btn" type="submit" disabled>
+  Add
+</button>`
+	out_btn := assert_idempotent(t, btn_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_btn, alloc)
+	testing.expect_value(t, out_btn, "<button class=\"submit-btn\" type=\"submit\" disabled>Add</button>\n")
+
+	lbl_src := "<label for=\"email\">\n  Email address\n</label>"
+	out_lbl := assert_idempotent(t, lbl_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_lbl, alloc)
+	testing.expect_value(t, out_lbl, "<label for=\"email\">Email address</label>\n")
+
+	// Adjacent buttons stay glued (outer-inline preserved).
+	adj_btn := "<button>Save</button><button>Cancel</button>"
+	out_adj_btn := assert_idempotent(t, adj_btn, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_adj_btn, alloc)
+	testing.expect_value(t, out_adj_btn, "<button>Save</button><button>Cancel</button>\n")
+
+	// 2. Standalone inline element with multiline indentation trims inner boundary whitespace.
+	span_src := `<span class="remaining">
+  3 tasks left
+</span>`
+	out_span := assert_idempotent(t, span_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_span, alloc)
+	testing.expect_value(t, out_span, "<span class=\"remaining\">3 tasks left</span>\n")
+
+	// Standalone inline element inside flex/container alongside `<button>` separated by blank line.
+	footer_src := `<footer class="footer">
+  <span class="remaining">
+    3 tasks left
+  </span>
+
+  <button class="clear-btn">
+    Clear
+  </button>
+</footer>`
+	out_footer := assert_idempotent(t, footer_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_footer, alloc)
+	expected_footer := `<footer class="footer">
+  <span class="remaining">3 tasks left</span>
+
+  <button class="clear-btn">Clear</button>
+</footer>
+`
+	testing.expect_value(t, out_footer, expected_footer)
+
+	// 3. Explicit horizontal whitespace (no newline) inside standalone inline element is preserved
+	//    and remains strictly idempotent across narrow line-width boundaries.
+	horiz_src := `<span class="twenty-one-char-name"> x </span>`
+	for w in u16(38) ..= u16(50) {
+		opts_w := ir.DEFAULT_FORMAT_OPTIONS
+		opts_w.line_width = w
+		out_h := assert_idempotent(t, horiz_src, opts_w, {}, alloc)
+		testing.expect(t, strings.contains(out_h, "> x <"))
+		delete(out_h, alloc)
+	}
+
+	// 4. Running prose preserves inner boundary whitespace on inline elements.
+	prose1 := "<p>Hello <a href=\"/\">world</a>!</p>"
+	out_p1 := assert_idempotent(t, prose1, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_p1, alloc)
+	testing.expect_value(t, out_p1, "<p>Hello <a href=\"/\">world</a>!</p>\n")
+
+	prose2 := "<p>Click <a href=\"/\">\n  here\n</a> now</p>"
+	out_p2 := assert_idempotent(t, prose2, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_p2, alloc)
+	testing.expect_value(t, out_p2, "<p>Click <a href=\"/\"> here </a> now</p>\n")
+
+	prose3 := "<p>a<span>\n  b\n</span>c</p>"
+	out_p3 := assert_idempotent(t, prose3, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_p3, alloc)
+	testing.expect_value(t, out_p3, "<p>a<span> b </span>c</p>\n")
+
+	// 5. `html_whitespace = .Strict` still preserves boundary whitespace strictly.
+	opts_strict := ir.DEFAULT_FORMAT_OPTIONS
+	opts_strict.html_whitespace = .Strict
+	out_btn_strict := assert_idempotent(t, btn_src, opts_strict, {}, alloc)
+	defer delete(out_btn_strict, alloc)
+	testing.expect_value(t, out_btn_strict, "<button class=\"submit-btn\" type=\"submit\" disabled> Add </button>\n")
+
+	out_span_strict := assert_idempotent(t, span_src, opts_strict, {}, alloc)
+	defer delete(out_span_strict, alloc)
+	testing.expect_value(t, out_span_strict, "<span class=\"remaining\"> 3 tasks left </span>\n")
+}
+
+@(test)
+test_consistent_sibling_blank_lines_and_void_self_closing :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Consistent blank-line preservation between inline/container siblings, 3+ -> 1, 0 -> 0.
+	bl_src := `<li>
+  <input type="checkbox">
+
+  <span>Task title</span>
+
+
+
+  <button class="delete-btn">Delete</button>
+</li>`
+	out_bl := assert_idempotent(t, bl_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_bl, alloc)
+	expected_bl := `<li>
+  <input type="checkbox" />
+
+  <span>Task title</span>
+
+  <button class="delete-btn">Delete</button>
+</li>
+`
+	testing.expect_value(t, out_bl, expected_bl)
+
+	no_bl_src := `<div>
+  <p>First</p>
+  <p>Second</p>
+</div>`
+	out_no_bl := assert_idempotent(t, no_bl_src, ir.DEFAULT_FORMAT_OPTIONS, {}, alloc)
+	defer delete(out_no_bl, alloc)
+	testing.expect_value(t, out_no_bl, "<div>\n  <p>First</p>\n  <p>Second</p>\n</div>\n")
+
+	// 2. Multi-line attributes on self-closing void elements align `/>` cleanly with zero `//>`.
+	narrow := ir.DEFAULT_FORMAT_OPTIONS
+	narrow.line_width = 40
+	void_multi := `<input class="edit-input" type="text" placeholder="Enter task title" required disabled>`
+	out_vm := assert_idempotent(t, void_multi, narrow, {}, alloc)
+	defer delete(out_vm, alloc)
+	expected_vm := `<input
+  class="edit-input"
+  type="text"
+  placeholder="Enter task title"
+  required
+  disabled
+/>
+`
+	testing.expect_value(t, out_vm, expected_vm)
+	testing.expect(t, !strings.contains(out_vm, "//>"))
 }

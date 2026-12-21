@@ -363,6 +363,15 @@ _emit_expr_stmt :: proc "contextless" (f: ^Formatter, s: ^ast.Expr_Stmt) {
 	_emit_semi(f)
 }
 
+@(private = "file", require_results)
+_should_wrap_return_parens :: proc "contextless" (inner: ast.Expr) -> bool {
+	#partial switch _ in inner {
+	case ^ast.Binary_Expr, ^ast.Logical_Expr, ^ast.Conditional_Expr, ^ast.Sequence_Expr, ^ast.Jsx_Element, ^ast.Jsx_Fragment:
+		return true
+	}
+	return false
+}
+
 @(private = "file")
 _emit_return_or_throw_stmt :: proc "contextless" (
 	f: ^Formatter,
@@ -370,54 +379,76 @@ _emit_return_or_throw_stmt :: proc "contextless" (
 	arg: ast.Expr,
 	stmt_span: sp.Span,
 ) {
+	_ = stmt_span
 	ir.doc_text(&f.b, kw)
 	if arg == nil {
 		_emit_semi(f)
 		return
 	}
 	ir.doc_space(&f.b)
+
 	arg_ptr := ast.expr_rawptr(arg)
 	arg_span := ast.expr_span(arg)
+	inner := _unwrap_parens_peek(arg)
+	inner_span := ast.expr_span(inner)
+
 	has_leading_nl := _node_has_multiline_leading_comment(f, arg_ptr, arg_span.start)
-	// Also check if `arg` is a Paren_Expr wrapping a leading comment or multiline JSX.
-	is_multiline_jsx := false
-	inner := arg
-	if p, is_p := arg.(^ast.Paren_Expr); is_p && p != nil {
-		inner = p.expression
-		if _has_unemitted_comment_in_range(f, p.span.start + 1, ast.expr_span(p.expression).start) {
+	has_trailing_line_c := false
+	outer_paren, is_outer_paren := arg.(^ast.Paren_Expr)
+	if is_outer_paren && outer_paren != nil {
+		if _has_unemitted_comment_in_range(f, outer_paren.span.start + 1, inner_span.start) ||
+			_node_has_multiline_leading_comment(f, ast.expr_rawptr(inner), inner_span.start) {
 			has_leading_nl = true
 		}
-	}
-	#partial switch e in inner {
-	case ^ast.Jsx_Element, ^ast.Jsx_Fragment:
-		if _has_newline_between(f.src, f.base_offset, ast.expr_span(inner).start, ast.expr_span(inner).end) {
-			is_multiline_jsx = true
+		if outer_paren.span.end > 0 && _has_unemitted_line_comment_in_range(f, inner_span.end, outer_paren.span.end - 1) {
+			has_trailing_line_c = true
 		}
 	}
 
-	if has_leading_nl || is_multiline_jsx {
-		// Wrap in parens so `return` / `throw` is NEVER followed by a bare line break (ASI safety!).
-		g := ir.doc_group_begin(&f.b)
-		ir.doc_text(&f.b, "(")
+	use_hard_parens := has_leading_nl || has_trailing_line_c
+	use_cond_parens := !use_hard_parens && _should_wrap_return_parens(inner)
+
+	if use_hard_parens || use_cond_parens {
+		if is_outer_paren && outer_paren != nil {
+			_ = _emit_leading_comments(f, rawptr(outer_paren), outer_paren.span.start)
+		}
+
+		// Wrap in parens (unconditionally for ASI-sensitive comments, or conditionally on break
+		// for binary/logical/conditional/sequence/JSX expressions).
+		g := ir.doc_hard_group_begin(&f.b) if has_trailing_line_c else ir.doc_group_begin(&f.b)
+		if use_hard_parens {
+			ir.doc_text(&f.b, "(")
+		} else {
+			ir.doc_if_break_text(&f.b, "(", "", g.id)
+		}
 		ind := ir.doc_indent_begin(&f.b)
 		ir.doc_softline(&f.b)
-		if p, is_p := arg.(^ast.Paren_Expr); is_p && p != nil {
-			_ = _emit_leading_comments(f, rawptr(p), p.span.start)
-			_, _, _ = _emit_comments_in_range(f, p.span.start + 1, ast.expr_span(p.expression).start, .Leading)
-			_emit_expr(f, p.expression)
-			_, _, _ = _emit_comments_in_range(f, ast.expr_span(p.expression).end, p.span.end - 1, .Trailing)
+
+		prev_suppress := f.suppress_binary_indent
+		f.suppress_binary_indent = _is_binary_or_logical(inner)
+		if is_outer_paren && outer_paren != nil {
+			child_span := ast.expr_span(outer_paren.expression)
+			_, _, _ = _emit_comments_in_range(f, outer_paren.span.start + 1, child_span.start, .Leading)
+			_emit_child_expr(f, outer_paren.expression, wrap_parens = false)
+			_, _, _ = _emit_comments_in_range(f, child_span.end, outer_paren.span.end - 1, .Trailing)
 		} else {
 			_emit_expr(f, arg)
 		}
+		f.suppress_binary_indent = prev_suppress
+
 		ir.doc_indent_end(&f.b, ind)
 		ir.doc_softline(&f.b)
-		ir.doc_text(&f.b, ")")
+		if use_hard_parens {
+			ir.doc_text(&f.b, ")")
+		} else {
+			ir.doc_if_break_text(&f.b, ")", "", g.id)
+		}
 		ir.doc_group_end(&f.b, g)
-		if p, is_p := arg.(^ast.Paren_Expr); is_p && p != nil {
-			_ = _emit_trailing_comments(f, rawptr(p))
+
+		if is_outer_paren && outer_paren != nil {
+			_ = _emit_trailing_comments(f, rawptr(outer_paren))
 		}
 	} else {
-		_ = stmt_span
 		_emit_expr(f, arg)
 	}
 	_emit_semi(f)
@@ -433,7 +464,10 @@ _emit_paren_condition :: proc "contextless" (f: ^Formatter, cond: ast.Expr) {
 	ir.doc_text(&f.b, "(")
 	ind := ir.doc_indent_begin(&f.b)
 	ir.doc_softline(&f.b)
+	prev_suppress := f.suppress_binary_indent
+	f.suppress_binary_indent = _is_binary_or_logical(_unwrap_parens_peek(cond))
 	_emit_expr(f, cond)
+	f.suppress_binary_indent = prev_suppress
 	ir.doc_indent_end(&f.b, ind)
 	ir.doc_softline(&f.b)
 	ir.doc_text(&f.b, ")")

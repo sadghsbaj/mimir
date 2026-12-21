@@ -34,10 +34,8 @@ emit_selector_list :: proc(
 			comma_pos := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], prev_end, sel.span.start, ',')
 			_, _ = emit_inline_comments_before(f, comma_pos, space_before = true, space_after = false)
 			ir.doc_text(&f.b, ",")
-			_, ended_nl := emit_inline_comments_before(f, sel.span.start, space_before = true, space_after = false)
-			if !ended_nl {
-				ir.doc_line(&f.b)
-			}
+			comma_end := min(comma_pos + 1, sel.span.start)
+			_emit_after_comma_comments_and_sep(f, comma_end, sel.span.start)
 		} else {
 			_, _ = emit_inline_comments_before(f, sel.span.start, space_before = false, space_after = true)
 		}
@@ -51,6 +49,52 @@ emit_selector_list :: proc(
 		ir.doc_softline(&f.b)
 	}
 	ir.doc_group_end(&f.b, g)
+}
+
+// Emits comments between `,` and the next selector, followed by the inter-selector break/space.
+// - Comments on the same line as `,` stay attached after `,` (`.a, /* c */ .b` or `.a, /* c */\n.b`).
+// - Comments starting on a new line after `,` remain on their own line above the next selector
+//   and expand the enclosing selector-list group so all selectors break symmetrically.
+@(private = "file")
+_emit_after_comma_comments_and_sep :: proc(f: ^Formatter, comma_end: u32, next_start: u32) {
+	if f.comment_idx >= len(f.comments) || f.comments[f.comment_idx].span.end > next_start {
+		ir.doc_line(&f.b)
+		return
+	}
+
+	prev_end := comma_end
+	had_line_break := false
+	last_was_line := false
+	last_was_multiline := false
+
+	for f.comment_idx < len(f.comments) && f.comments[f.comment_idx].span.end <= next_start {
+		c := f.comments[f.comment_idx]
+		f.comment_idx += 1
+
+		if last_was_line || last_was_multiline || has_newline_between(f.src, prev_end, c.span.start) {
+			ir.doc_hardline(&f.b)
+			had_line_break = true
+		} else {
+			ir.doc_space(&f.b)
+		}
+
+		emit_comment(f, c)
+		prev_end = c.span.end
+		last_was_line = (c.kind == .Line)
+		last_was_multiline = is_multiline_comment(f.src, c)
+	}
+
+	if last_was_line {
+		ir.doc_hardline(&f.b)
+	} else if had_line_break {
+		if last_was_multiline || has_newline_between(f.src, prev_end, next_start) {
+			ir.doc_hardline(&f.b)
+		} else {
+			ir.doc_space(&f.b)
+		}
+	} else {
+		ir.doc_line(&f.b)
+	}
 }
 
 @(private = "package")
@@ -480,10 +524,8 @@ emit_keyframe_selector_list :: proc(f: ^Formatter, sels: []css_ast.Keyframe_Sele
 			comma_pos := find_byte_outside_comments(f.src, f.comments[f.comment_idx:], sels[i - 1].span.end, ks.span.start, ',')
 			_, _ = emit_inline_comments_before(f, comma_pos, space_before = true, space_after = false)
 			ir.doc_text(&f.b, ",")
-			_, ended_nl := emit_inline_comments_before(f, ks.span.start, space_before = true, space_after = false)
-			if !ended_nl {
-				ir.doc_line(&f.b)
-			}
+			comma_end := min(comma_pos + 1, ks.span.start)
+			_emit_after_comma_comments_and_sep(f, comma_end, ks.span.start)
 		} else {
 			_, _ = emit_inline_comments_before(f, ks.span.start, space_before = false, space_after = true)
 		}

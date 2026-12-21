@@ -17,16 +17,17 @@ MAX_FMT_DEPTH :: u32(512)
 
 @(private = "file")
 Formatter :: struct {
-	b:               ^ir.Doc_Builder,
-	scratch:         ^arena.Arena,
-	css_order:       ^fmt_order.Css_Order_Config,
-	import_order:    ^fmt_js.Import_Order_Config,
-	src:             string,
-	opts:            ir.Format_Options,
-	embedded:        ir.Embedded_Hook,
-	depth:           u32,
-	indent_level:    u32,
-	depth_limit_hit: bool,
+	b:                 ^ir.Doc_Builder,
+	scratch:           ^arena.Arena,
+	css_order:         ^fmt_order.Css_Order_Config,
+	import_order:      ^fmt_js.Import_Order_Config,
+	src:               string,
+	opts:              ir.Format_Options,
+	embedded:          ir.Embedded_Hook,
+	depth:             u32,
+	indent_level:      u32,
+	standalone_inline: bool,
+	depth_limit_hit:   bool,
 }
 
 @(private = "file")
@@ -228,7 +229,7 @@ emit_document :: proc(f: ^Formatter, doc: ^html.Document) {
 		return
 	}
 
-	tokens, _, _, ok := collect_inline_tokens(f, doc.children)
+	tokens, _, _, _, _, ok := collect_inline_tokens(f, doc.children)
 	if !ok {
 		f.b.oom_hit = true
 		return
@@ -236,7 +237,7 @@ emit_document :: proc(f: ^Formatter, doc: ^html.Document) {
 	if len(tokens) == 0 {
 		return
 	}
-	emit_inline_tokens(f, tokens)
+	emit_inline_tokens(f, tokens, parent_in_prose = false)
 }
 
 @(private = "file")
@@ -287,6 +288,7 @@ emit_block_children :: proc(f: ^Formatter, children: []html.Node, leading_hardli
 					emit_verbatim_element(f, n)
 					ignore_next = false
 				} else {
+					f.standalone_inline = true
 					emit_element(f, n)
 				}
 				has_emitted = true
@@ -347,11 +349,14 @@ emit_element :: proc(f: ^Formatter, elem: ^html.Element) {
 	f.depth += 1
 	defer f.depth -= 1
 
+	my_standalone := f.standalone_inline
+	defer f.standalone_inline = my_standalone
+
 	tag_out := element_tag_out(elem)
 
-	// 1. HTML5 void elements (`<br>`, `<img>`, `<meta>`, ...) -> canonical HTML5 without `/>` or closing tag.
+	// 1. HTML5 void elements (`<br />`, `<img ... />`, `<input ... />`, `<meta ... />`, ...).
 	if elem.namespace == .Html && (elem.tag_kind == .Void || is_html_void_tag(elem.lower_tag_name)) {
-		emit_open_tag(f, elem, tag_out, self_closing = false)
+		emit_open_tag(f, elem, tag_out, self_closing = true)
 		return
 	}
 
@@ -418,7 +423,7 @@ emit_element :: proc(f: ^Formatter, elem: ^html.Element) {
 	}
 
 	// 8. Regime 2: Inline / mixed / whitespace-sensitive content with `doc_fill` & Bracket-Hugging.
-	tokens, lead_ws, trail_ws, ok := collect_inline_tokens(f, elem.children)
+	tokens, lead_ws, lead_nl, trail_ws, trail_nl, ok := collect_inline_tokens(f, elem.children)
 	if !ok {
 		f.b.oom_hit = true
 		return
@@ -448,11 +453,30 @@ emit_element :: proc(f: ^Formatter, elem: ^html.Element) {
 		parent_tag = "span"
 	}
 
-	hug_open := is_parent_edge_ws_sensitive(parent_tag, first_tok.tag_name, lead_ws, mode)
-	hug_close := is_parent_edge_ws_sensitive(parent_tag, last_tok.tag_name, trail_ws, mode)
+	open_sep := classify_inner_edge_sep(
+		parent_tag,
+		e_sensitive,
+		first_tok.tag_name,
+		first_tok.is_outer_block,
+		lead_ws,
+		lead_nl,
+		my_standalone,
+		mode,
+	)
+	close_sep := classify_inner_edge_sep(
+		parent_tag,
+		e_sensitive,
+		last_tok.tag_name,
+		last_tok.is_outer_block,
+		trail_ws,
+		trail_nl,
+		my_standalone,
+		mode,
+	)
 
-	open_sep_is_space := e_sensitive && lead_ws && (len(first_tok.tag_name) == 0 || !first_tok.is_outer_block)
-	close_sep_is_space := e_sensitive && trail_ws && (len(last_tok.tag_name) == 0 || !last_tok.is_outer_block)
+	hug_open := open_sep == .Hug
+	hug_close := close_sep == .Hug
+	child_parent_in_prose := e_sensitive && !my_standalone
 
 	eg: ir.Doc_Group
 	if has_block_child && !e_sensitive {
@@ -477,7 +501,7 @@ emit_element :: proc(f: ^Formatter, elem: ^html.Element) {
 		ir.doc_softline(f.b)
 		ir.doc_text(f.b, ">")
 
-		emit_inline_tokens(f, tokens)
+		emit_inline_tokens(f, tokens, child_parent_in_prose)
 
 		if hug_close {
 			ir.doc_text(f.b, "</")
@@ -489,24 +513,16 @@ emit_element :: proc(f: ^Formatter, elem: ^html.Element) {
 		} else {
 			f.indent_level -= 1
 			ir.doc_indent_end(f.b, ind)
-			if close_sep_is_space {
-				ir.doc_line(f.b)
-			} else {
-				ir.doc_softline(f.b)
-			}
+			emit_edge_sep_cmd(f.b, close_sep)
 			emit_close_tag(f.b, tag_out)
 		}
 	} else {
 		emit_open_tag(f, elem, tag_out, self_closing = false)
 		ind := ir.doc_indent_begin(f.b)
 		f.indent_level += 1
-		if open_sep_is_space {
-			ir.doc_line(f.b)
-		} else {
-			ir.doc_softline(f.b)
-		}
+		emit_edge_sep_cmd(f.b, open_sep)
 
-		emit_inline_tokens(f, tokens)
+		emit_inline_tokens(f, tokens, child_parent_in_prose)
 
 		if hug_close {
 			ir.doc_text(f.b, "</")
@@ -518,16 +534,24 @@ emit_element :: proc(f: ^Formatter, elem: ^html.Element) {
 		} else {
 			f.indent_level -= 1
 			ir.doc_indent_end(f.b, ind)
-			if close_sep_is_space {
-				ir.doc_line(f.b)
-			} else {
-				ir.doc_softline(f.b)
-			}
+			emit_edge_sep_cmd(f.b, close_sep)
 			emit_close_tag(f.b, tag_out)
 		}
 	}
 
 	ir.doc_group_end(f.b, eg)
+}
+
+@(private = "file")
+emit_edge_sep_cmd :: #force_inline proc "contextless" (b: ^ir.Doc_Builder, sep: Inner_Edge_Sep) {
+	switch sep {
+	case .Hug, .Softline:
+		ir.doc_softline(b)
+	case .Line:
+		ir.doc_line(b)
+	case .Hard_Space:
+		ir.doc_space(b)
+	}
 }
 
 // =============================================================================
@@ -695,7 +719,9 @@ collect_inline_tokens :: proc(
 ) -> (
 	tokens: []Inline_Token,
 	lead_ws: bool,
+	lead_nl: bool,
 	trail_ws: bool,
+	trail_nl: bool,
 	ok: bool,
 ) {
 	mode := f.opts.html_whitespace
@@ -726,24 +752,28 @@ collect_inline_tokens :: proc(
 	}
 
 	if tok_count == 0 {
+		saw_ws := false
+		saw_nl := false
 		for child in children {
 			if t, is_t := child.(^html.Text); is_t && t != nil && len(t.raw) > 0 {
-				return nil, true, true, true
+				saw_ws = true
+				if count_newlines_in_str(t.raw) >= 1 {
+					saw_nl = true
+				}
 			}
 		}
-		return nil, false, false, true
+		return nil, saw_ws, saw_nl, saw_ws, saw_nl, true
 	}
 
 	out, alloc_err := arena.alloc_slice(f.scratch, Inline_Token, tok_count)
 	if alloc_err != nil {
-		return nil, false, false, false
+		return nil, false, false, false, false, false
 	}
 
 	// Pass 2: populate normalized tokens and whitespace boundary metadata.
 	idx := 0
 	pending_ws := false
-	pending_blank := false
-	pending_nl := false
+	pending_nl_count: u32 = 0
 	ignore_next := false
 
 	for child in children {
@@ -753,36 +783,32 @@ collect_inline_tokens :: proc(
 				continue
 			}
 			if is_all_html_ws(n.raw) {
+				nl := count_newlines_in_str(n.raw)
 				if idx == 0 {
 					lead_ws = true
+					if nl >= 1 {
+						lead_nl = true
+					}
 				}
 				pending_ws = true
-				nl := count_newlines_in_str(n.raw)
-				if nl >= 1 {
-					pending_nl = true
-				}
-				if nl >= 2 {
-					pending_blank = true
-				}
+				pending_nl_count += nl
 				continue
 			}
 
 			if has_leading_html_ws(n.raw) {
-				if idx == 0 {
-					lead_ws = true
-				}
-				pending_ws = true
 				lead_end := 0
 				for lead_end < len(n.raw) && is_html_ws_byte(n.raw[lead_end]) {
 					lead_end += 1
 				}
 				nl := count_newlines_in_str(n.raw[:lead_end])
-				if nl >= 1 {
-					pending_nl = true
+				if idx == 0 {
+					lead_ws = true
+					if nl >= 1 {
+						lead_nl = true
+					}
 				}
-				if nl >= 2 {
-					pending_blank = true
-				}
+				pending_ws = true
+				pending_nl_count += nl
 			}
 
 			pos := 0
@@ -793,8 +819,8 @@ collect_inline_tokens :: proc(
 					break
 				}
 				ws_b := pending_ws if word_in_text == 0 else true
-				nl_b := pending_nl if word_in_text == 0 else false
-				bl_b := pending_blank if word_in_text == 0 else false
+				nl_b := (pending_nl_count >= 1) if word_in_text == 0 else false
+				bl_b := (pending_nl_count >= 2) if word_in_text == 0 else false
 				out[idx] = Inline_Token{
 					word           = w,
 					tag_name       = "",
@@ -811,8 +837,7 @@ collect_inline_tokens :: proc(
 
 			ignore_next = false
 			pending_ws = false
-			pending_nl = false
-			pending_blank = false
+			pending_nl_count = 0
 
 			if has_trailing_html_ws(n.raw) {
 				pending_ws = true
@@ -820,13 +845,7 @@ collect_inline_tokens :: proc(
 				for trail_start > 0 && is_html_ws_byte(n.raw[trail_start - 1]) {
 					trail_start -= 1
 				}
-				nl := count_newlines_in_str(n.raw[trail_start:])
-				if nl >= 1 {
-					pending_nl = true
-				}
-				if nl >= 2 {
-					pending_blank = true
-				}
+				pending_nl_count = count_newlines_in_str(n.raw[trail_start:])
 			}
 
 		case ^html.Element:
@@ -841,16 +860,15 @@ collect_inline_tokens :: proc(
 				span            = n.header.span,
 				kind            = .Element,
 				ws_before       = pending_ws,
-				newline_before  = pending_nl,
-				blank_before    = pending_blank,
+				newline_before  = pending_nl_count >= 1,
+				blank_before    = pending_nl_count >= 2,
 				is_outer_block  = is_blk,
 				ignore_verbatim = ignore_next,
 			}
 			idx += 1
 			ignore_next = false
 			pending_ws = false
-			pending_nl = false
-			pending_blank = false
+			pending_nl_count = 0
 
 		case ^html.Comment:
 			if n == nil {
@@ -862,16 +880,15 @@ collect_inline_tokens :: proc(
 				span           = n.header.span,
 				kind           = .Comment,
 				ws_before      = pending_ws,
-				newline_before = pending_nl,
-				blank_before   = pending_blank,
+				newline_before = pending_nl_count >= 1,
+				blank_before   = pending_nl_count >= 2,
 			}
 			idx += 1
 			if ir.has_ignore_directive(n.data) {
 				ignore_next = true
 			}
 			pending_ws = false
-			pending_nl = false
-			pending_blank = false
+			pending_nl_count = 0
 
 		case ^html.Doctype:
 			if n == nil {
@@ -883,15 +900,14 @@ collect_inline_tokens :: proc(
 				span           = n.header.span,
 				kind           = .Doctype,
 				ws_before      = pending_ws,
-				newline_before = pending_nl,
-				blank_before   = pending_blank,
+				newline_before = pending_nl_count >= 1,
+				blank_before   = pending_nl_count >= 2,
 				is_outer_block = mode != .Strict,
 			}
 			idx += 1
 			ignore_next = false
 			pending_ws = false
-			pending_nl = false
-			pending_blank = false
+			pending_nl_count = 0
 
 		case ^html.Cdata:
 			if n == nil {
@@ -903,14 +919,13 @@ collect_inline_tokens :: proc(
 				span           = n.header.span,
 				kind           = .Cdata,
 				ws_before      = pending_ws,
-				newline_before = pending_nl,
-				blank_before   = pending_blank,
+				newline_before = pending_nl_count >= 1,
+				blank_before   = pending_nl_count >= 2,
 			}
 			idx += 1
 			ignore_next = false
 			pending_ws = false
-			pending_nl = false
-			pending_blank = false
+			pending_nl_count = 0
 
 		case ^html.Processing_Instruction:
 			if n == nil {
@@ -922,14 +937,13 @@ collect_inline_tokens :: proc(
 				span           = n.header.span,
 				kind           = .PI,
 				ws_before      = pending_ws,
-				newline_before = pending_nl,
-				blank_before   = pending_blank,
+				newline_before = pending_nl_count >= 1,
+				blank_before   = pending_nl_count >= 2,
 			}
 			idx += 1
 			ignore_next = false
 			pending_ws = false
-			pending_nl = false
-			pending_blank = false
+			pending_nl_count = 0
 
 		case ^html.Bogus:
 			if n == nil {
@@ -941,14 +955,13 @@ collect_inline_tokens :: proc(
 				span           = n.header.span,
 				kind           = .Bogus,
 				ws_before      = pending_ws,
-				newline_before = pending_nl,
-				blank_before   = pending_blank,
+				newline_before = pending_nl_count >= 1,
+				blank_before   = pending_nl_count >= 2,
 			}
 			idx += 1
 			ignore_next = false
 			pending_ws = false
-			pending_nl = false
-			pending_blank = false
+			pending_nl_count = 0
 
 		case ^html.Interpolation:
 			if n == nil {
@@ -960,23 +973,55 @@ collect_inline_tokens :: proc(
 				span           = n.header.span,
 				kind           = .Interpolation,
 				ws_before      = pending_ws,
-				newline_before = pending_nl,
-				blank_before   = pending_blank,
+				newline_before = pending_nl_count >= 1,
+				blank_before   = pending_nl_count >= 2,
 			}
 			idx += 1
 			ignore_next = false
 			pending_ws = false
-			pending_nl = false
-			pending_blank = false
+			pending_nl_count = 0
 		}
 	}
 
 	trail_ws = pending_ws
-	return out[:idx], lead_ws, trail_ws, true
+	trail_nl = pending_nl_count >= 1
+	return out[:idx], lead_ws, lead_nl, trail_ws, trail_nl, true
+}
+
+@(private = "file", require_results)
+is_inline_prose_tok :: #force_inline proc "contextless" (kind: Inline_Tok_Kind) -> bool {
+	switch kind {
+	case .Word, .Cdata, .Bogus, .Interpolation:
+		return true
+	case .Element, .Comment, .Doctype, .PI:
+		return false
+	}
+	return false
+}
+
+@(private = "file", require_results)
+token_is_standalone_inline :: proc "contextless" (tokens: []Inline_Token, idx: int) -> bool {
+	if idx > 0 {
+		left := &tokens[idx - 1]
+		if !left.is_outer_block {
+			if is_inline_prose_tok(left.kind) || !tokens[idx].newline_before {
+				return false
+			}
+		}
+	}
+	if idx + 1 < len(tokens) {
+		right := &tokens[idx + 1]
+		if !right.is_outer_block {
+			if is_inline_prose_tok(right.kind) || !right.newline_before {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 @(private = "file")
-emit_inline_tokens :: proc(f: ^Formatter, tokens: []Inline_Token) {
+emit_inline_tokens :: proc(f: ^Formatter, tokens: []Inline_Token, parent_in_prose: bool) {
 	n := len(tokens)
 	i := 0
 	for i < n {
@@ -992,16 +1037,21 @@ emit_inline_tokens :: proc(f: ^Formatter, tokens: []Inline_Token) {
 					ir.doc_hardline(f.b)
 				}
 			}
+			f.standalone_inline = true
 			emit_inline_token(f, &tokens[i])
 			i += 1
 			continue
 		}
 
-		// Find contiguous inline run up to next outer block token (or ignore-comment newline break).
+		// Find contiguous inline run up to next outer block token, blank-line sibling break,
+		// or ignore-comment newline break.
 		run_start := i
 		run_end := i + 1
 		for run_end < n && !tokens[run_end].is_outer_block {
 			if tokens[run_end].ignore_verbatim && tokens[run_end].ws_before && tokens[run_end].newline_before {
+				break
+			}
+			if tokens[run_end].blank_before && tokens[run_end].kind != .Word && tokens[run_end - 1].kind != .Word {
 				break
 			}
 			run_end += 1
@@ -1015,13 +1065,20 @@ emit_inline_tokens :: proc(f: ^Formatter, tokens: []Inline_Token) {
 			}
 		}
 
-		emit_inline_run_fill(f, tokens[run_start:run_end])
+		emit_inline_run_fill(f, tokens, run_start, run_end, parent_in_prose)
 		i = run_end
 	}
 }
 
 @(private = "file")
-emit_inline_run_fill :: proc(f: ^Formatter, run: []Inline_Token) {
+emit_inline_run_fill :: proc(
+	f: ^Formatter,
+	tokens: []Inline_Token,
+	run_start: int,
+	run_end: int,
+	parent_in_prose: bool,
+) {
+	run := tokens[run_start:run_end]
 	m := len(run)
 	if m == 0 {
 		return
@@ -1030,6 +1087,7 @@ emit_inline_run_fill :: proc(f: ^Formatter, run: []Inline_Token) {
 
 	// Single token fast path (no fill wrapper overhead needed).
 	if m == 1 {
+		f.standalone_inline = !parent_in_prose && token_is_standalone_inline(tokens, run_start)
 		emit_inline_token(f, &run[0])
 		return
 	}
@@ -1066,6 +1124,7 @@ emit_inline_run_fill :: proc(f: ^Formatter, run: []Inline_Token) {
 
 		ci := ir.doc_fill_item_begin(f.b)
 		for t_idx in j ..< k {
+			f.standalone_inline = !parent_in_prose && token_is_standalone_inline(tokens, run_start + t_idx)
 			emit_inline_token(f, &run[t_idx])
 		}
 		ir.doc_fill_item_end(f.b, ci)
