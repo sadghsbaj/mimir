@@ -22,15 +22,29 @@ Walk_Options :: struct {
 	project_root:      string,
 	include:           []string,
 	ignore:            []string,
+	// POSIX relative directory paths (e.g. ".mimir/cache") that are always
+	// hard-skipped in `_should_prune_dir` BEFORE `include`/`ignore`/`.gitignore`
+	// checks. Leading `./` and trailing `/` are normalized automatically.
+	skip_rel_dirs:     []string,
 	respect_gitignore: bool,
 	max_depth:         int,
 	follow_symlinks:   bool,
+	// When true, populate stat metadata (`size_bytes`, `mtime_ns`, `ctime_ns`,
+	// `dev`, `ino`, `has_stat`) on every emitted `Walk_Entry`. Defaults to
+	// `false` so existing callers incur zero extra stat syscalls.
+	collect_stat:      bool,
 }
 
 Walk_Entry :: struct {
-	abs_path: string,
-	rel_path: string,
-	kind:     File_Kind,
+	abs_path:   string,
+	rel_path:   string,
+	kind:       File_Kind,
+	size_bytes: i64,
+	mtime_ns:   i64,
+	ctime_ns:   i64,
+	dev:        u64,
+	ino:        u64,
+	has_stat:   bool,
 }
 
 Walk_Error :: enum u8 {
@@ -158,6 +172,15 @@ walk_workspace :: proc(
 		}
 	}
 
+	skip_dirs, skip_backing, skip_ok := _normalize_skip_rel_dirs(opts.skip_rel_dirs, allocator)
+	if !skip_ok {
+		return {}, .OOM
+	}
+	defer {
+		delete(skip_dirs)
+		delete(skip_backing, allocator)
+	}
+
 	gi_matcher: Gitignore_Matcher
 	if opts.respect_gitignore {
 		gi_ok: bool
@@ -184,9 +207,11 @@ walk_workspace :: proc(
 		arena             = &res._arena,
 		include_set       = include_set,
 		ignore_set        = ignore_set,
+		skip_rel_dirs     = skip_dirs[:],
 		has_include       = len(opts.include) > 0,
 		respect_gitignore = opts.respect_gitignore,
 		follow_symlinks   = opts.follow_symlinks,
+		collect_stat      = opts.collect_stat,
 		max_depth         = effective_max_depth,
 		gitignore         = gi_matcher,
 		ancestors         = ancestors,
@@ -270,13 +295,25 @@ _Walk_Subdir :: struct {
 }
 
 @(private = "package")
+_File_Stat :: struct {
+	size_bytes: i64,
+	mtime_ns:   i64,
+	ctime_ns:   i64,
+	dev:        u64,
+	ino:        u64,
+	has_stat:   bool,
+}
+
+@(private = "package")
 _Walk_Context :: struct {
 	arena:                  ^arena.Arena,
 	include_set:            Glob_Set,
 	ignore_set:             Glob_Set,
+	skip_rel_dirs:          []string,
 	has_include:            bool,
 	respect_gitignore:      bool,
 	follow_symlinks:        bool,
+	collect_stat:           bool,
 	max_depth:              int,
 	gitignore:              Gitignore_Matcher,
 	ancestors:              [dynamic]_Dev_Ino,
@@ -303,6 +340,16 @@ _ancestors_contains :: proc "contextless" (ancestors: []_Dev_Ino, id: _Dev_Ino) 
 
 @(private = "package", require_results)
 _should_prune_dir :: proc "contextless" (ctx: ^_Walk_Context, rel_dir: string) -> bool {
+	for skip in ctx.skip_rel_dirs {
+		if _paths_equal_platform(rel_dir, skip) {
+			return true
+		}
+		if len(rel_dir) > len(skip) &&
+			_paths_equal_platform(rel_dir[:len(skip)], skip) &&
+			rel_dir[len(skip)] == '/' {
+			return true
+		}
+	}
 	if glob_set_can_prune_dir(&ctx.ignore_set, rel_dir) {
 		return true
 	}
@@ -327,7 +374,7 @@ _should_include_file :: proc "contextless" (ctx: ^_Walk_Context, rel_path: strin
 }
 
 @(private = "package")
-_record_file :: proc(ctx: ^_Walk_Context, abs_path: string, rel_path: string) {
+_record_file :: proc(ctx: ^_Walk_Context, abs_path: string, rel_path: string, stat: _File_Stat = {}) {
 	owned_abs, abs_err := arena.alloc_string(ctx.arena, abs_path)
 	if abs_err != nil {
 		ctx.oom = true
@@ -339,9 +386,15 @@ _record_file :: proc(ctx: ^_Walk_Context, abs_path: string, rel_path: string) {
 		return
 	}
 	if _, app_err := append(&ctx.entries, Walk_Entry{
-		abs_path = owned_abs,
-		rel_path = owned_rel,
-		kind     = classify_path(owned_rel),
+		abs_path   = owned_abs,
+		rel_path   = owned_rel,
+		kind       = classify_path(owned_rel),
+		size_bytes = stat.size_bytes,
+		mtime_ns   = stat.mtime_ns,
+		ctime_ns   = stat.ctime_ns,
+		dev        = stat.dev,
+		ino        = stat.ino,
+		has_stat   = stat.has_stat,
 	}); app_err != nil {
 		ctx.oom = true
 	}
@@ -536,6 +589,92 @@ _seed_ancestor_context :: proc(
 	}
 
 	return false
+}
+
+@(private = "file", require_results)
+_normalize_skip_rel_dirs :: proc(
+	raw_dirs: []string,
+	alloc: mem.Allocator,
+) -> (
+	dirs: [dynamic]string,
+	backing: []u8,
+	ok: bool,
+) {
+	if len(raw_dirs) == 0 {
+		return nil, nil, true
+	}
+
+	total_bytes := 0
+	for raw in raw_dirs {
+		total_bytes += len(raw)
+	}
+	if total_bytes == 0 {
+		return nil, nil, true
+	}
+
+	buf, buf_err := make([]u8, total_bytes, alloc)
+	if buf_err != .None {
+		return nil, nil, false
+	}
+
+	out, out_err := make([dynamic]string, 0, len(raw_dirs), alloc)
+	if out_err != .None {
+		delete(buf, alloc)
+		return nil, nil, false
+	}
+
+	write_off := 0
+	for raw in raw_dirs {
+		if len(raw) == 0 || _string_has_nul(raw) {
+			continue
+		}
+
+		start := write_off
+		prev_slash := false
+		for i in 0 ..< len(raw) {
+			ch := '/' if raw[i] == '\\' else raw[i]
+			if ch == '/' {
+				if prev_slash {
+					continue
+				}
+				prev_slash = true
+			} else {
+				prev_slash = false
+			}
+			buf[write_off] = ch
+			write_off += 1
+		}
+
+		norm := string(buf[start:write_off])
+		for {
+			if len(norm) >= 2 && norm[0] == '.' && norm[1] == '/' {
+				norm = norm[2:]
+			} else if len(norm) > 0 && norm[0] == '/' {
+				norm = norm[1:]
+			} else {
+				break
+			}
+		}
+		for {
+			if len(norm) > 0 && norm[len(norm) - 1] == '/' {
+				norm = norm[:len(norm) - 1]
+			} else if len(norm) >= 2 && norm[len(norm) - 2] == '/' && norm[len(norm) - 1] == '.' {
+				norm = norm[:len(norm) - 2]
+			} else {
+				break
+			}
+		}
+		if len(norm) == 0 || norm == "." {
+			continue
+		}
+		if _, app_err := append(&out, norm); app_err != .None {
+			delete(out)
+			delete(buf, alloc)
+			return nil, nil, false
+		}
+	}
+
+	return out, buf, true
 }
 
 @(private = "file", require_results)

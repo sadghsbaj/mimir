@@ -986,3 +986,234 @@ test_walk_workspace_project_root_edge_cases :: proc(t: ^testing.T) {
 		testing.expect_value(t, fb_res.entries[1].rel_path, "keep.ts")
 	}
 }
+
+@(test)
+test_walk_workspace_skip_rel_dirs :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp := _make_temp_workspace(t, "mimir-ws-skipdirs-")
+	defer {
+		_ = os.remove_all(tmp)
+		delete(tmp, alloc)
+	}
+
+	// Include a `.gitignore` that explicitly tries to un-ignore `.mimir/cache/**`
+	// to verify `skip_rel_dirs` ALWAYS hard-prunes before gitignore/include/ignore.
+	_write_temp_file(t, tmp, ".gitignore", "!.mimir/cache/**\n")
+	_write_temp_file(t, tmp, ".mimir/cache/index.db", "sqlite-bytes\n")
+	_write_temp_file(t, tmp, ".mimir/cache/nested/shard.ts", "export const skipped = 1;\n")
+	_write_temp_file(t, tmp, ".mimir/plugins/foo.odin", "package plugin\n")
+	_write_temp_file(t, tmp, ".mimir/cache_other/a.ts", "export const keep = 1;\n")
+	_write_temp_file(t, tmp, "a/b/cache/data.ts", "export const skipped2 = 2;\n")
+	_write_temp_file(t, tmp, "a/b/cache_keep/keep.ts", "export const keep2 = 2;\n")
+	_write_temp_file(t, tmp, "a/b/ok.ts", "export const ok = 3;\n")
+	_write_temp_file(t, tmp, "src/app.ts", "export const app = 4;\n")
+
+	// Place a symlink cycle inside `.mimir/cache/` to prove hard-pruning skips it
+	// without ever descending into `.mimir/cache/` even with `follow_symlinks = true`.
+	cache_loop, _ := strings.concatenate([]string{tmp, "/.mimir/cache/loop"}, alloc)
+	defer delete(cache_loop, alloc)
+	testing.expect(t, os.symlink(tmp, cache_loop) == nil)
+
+	expected := []string{
+		".gitignore",
+		".mimir/cache_other/a.ts",
+		".mimir/plugins/foo.odin",
+		"a/b/cache_keep/keep.ts",
+		"a/b/ok.ts",
+		"src/app.ts",
+	}
+
+	// 1. Even with `respect_gitignore = false` AND `include = ["**"]`, both `.mimir/cache`
+	//    and `a/b/cache` are hard-skipped, while siblings are preserved.
+	res1, err1 := walk_workspace(Walk_Options{
+		root_dir          = tmp,
+		include           = []string{"**"},
+		skip_rel_dirs     = []string{"./.mimir/cache/", "a/b/cache/", "", ".", "./"},
+		respect_gitignore = false,
+		follow_symlinks   = true,
+	}, alloc)
+	testing.expect_value(t, err1, Walk_Error.None)
+	defer walk_result_destroy(&res1)
+	testing.expect_value(t, res1.skipped_symlink_cycles, u32(0))
+	testing.expect_value(t, len(res1.entries), len(expected))
+	if len(res1.entries) == len(expected) {
+		for i in 0 ..< len(expected) {
+			testing.expect_value(t, res1.entries[i].rel_path, expected[i])
+		}
+	}
+
+	// 2. Normalization variants (`././.mimir//cache///`, backslashes) + `respect_gitignore = true`.
+	res2, err2 := walk_workspace(Walk_Options{
+		root_dir          = tmp,
+		include           = []string{"**"},
+		skip_rel_dirs     = []string{"././.mimir//cache///", "a\\b\\cache\\"},
+		respect_gitignore = true,
+		follow_symlinks   = true,
+	}, alloc)
+	testing.expect_value(t, err2, Walk_Error.None)
+	defer walk_result_destroy(&res2)
+	testing.expect_value(t, res2.skipped_symlink_cycles, u32(0))
+	testing.expect_value(t, len(res2.entries), len(expected))
+	if len(res2.entries) == len(expected) {
+		for i in 0 ..< len(expected) {
+			testing.expect_value(t, res2.entries[i].rel_path, expected[i])
+		}
+	}
+
+	// 3. Direct subdirectory walk into `.mimir/cache` with `project_root = tmp` prunes to 0 entries.
+	cache_dir, _ := strings.concatenate([]string{tmp, "/.mimir/cache"}, alloc)
+	defer delete(cache_dir, alloc)
+	res3, err3 := walk_workspace(Walk_Options{
+		root_dir          = cache_dir,
+		project_root      = tmp,
+		include           = []string{"**"},
+		skip_rel_dirs     = []string{".mimir/cache"},
+		respect_gitignore = false,
+	}, alloc)
+	testing.expect_value(t, err3, Walk_Error.None)
+	defer walk_result_destroy(&res3)
+	testing.expect_value(t, len(res3.entries), 0)
+}
+
+@(test)
+test_walk_workspace_collect_stat :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp := _make_temp_workspace(t, "mimir-ws-stat-")
+	defer {
+		_ = os.remove_all(tmp)
+		delete(tmp, alloc)
+	}
+
+	initial_content := "export const alpha = 1;\n"
+	_write_temp_file(t, tmp, "src/alpha.ts", initial_content)
+	_write_temp_file(t, tmp, "src/empty.ts", "")
+
+	alpha_abs, _ := strings.concatenate([]string{tmp, "/src/alpha.ts"}, alloc)
+	defer delete(alpha_abs, alloc)
+	link_abs, _ := strings.concatenate([]string{tmp, "/src/link.ts"}, alloc)
+	defer delete(link_abs, alloc)
+	testing.expect(t, os.symlink(alpha_abs, link_abs) == nil)
+
+	// 1. Default (`collect_stat = false`) leaves all stat fields zero and `has_stat == false`.
+	res_nostat, err0 := walk_workspace(Walk_Options{
+		root_dir        = tmp,
+		follow_symlinks = true,
+	}, alloc)
+	testing.expect_value(t, err0, Walk_Error.None)
+	defer walk_result_destroy(&res_nostat)
+	testing.expect_value(t, len(res_nostat.entries), 3)
+	for e in res_nostat.entries {
+		testing.expect(t, !e.has_stat, "expected has_stat == false when collect_stat is false")
+		testing.expect_value(t, e.size_bytes, i64(0))
+		testing.expect_value(t, e.mtime_ns, i64(0))
+		testing.expect_value(t, e.ctime_ns, i64(0))
+		testing.expect_value(t, e.dev, u64(0))
+		testing.expect_value(t, e.ino, u64(0))
+	}
+
+	// 2. `collect_stat = true` populates accurate metadata for regular files and followed symlinks.
+	res1, err1 := walk_workspace(Walk_Options{
+		root_dir        = tmp,
+		follow_symlinks = true,
+		collect_stat    = true,
+	}, alloc)
+	testing.expect_value(t, err1, Walk_Error.None)
+	defer walk_result_destroy(&res1)
+	testing.expect_value(t, len(res1.entries), 3)
+	if len(res1.entries) != 3 {
+		return
+	}
+
+	// Entries are sorted by rel_path: src/alpha.ts, src/empty.ts, src/link.ts.
+	alpha1 := res1.entries[0]
+	empty1 := res1.entries[1]
+	link1 := res1.entries[2]
+
+	testing.expect_value(t, alpha1.rel_path, "src/alpha.ts")
+	testing.expect(t, alpha1.has_stat, "expected alpha.ts has_stat == true")
+	testing.expect_value(t, alpha1.size_bytes, i64(len(initial_content)))
+	testing.expect(t, alpha1.mtime_ns > 0, "expected non-zero mtime_ns")
+	testing.expect(t, alpha1.ctime_ns > 0, "expected non-zero ctime_ns")
+	testing.expect(t, alpha1.ino != 0, "expected non-zero ino")
+	testing.expect(t, alpha1.dev != 0, "expected non-zero dev")
+
+	testing.expect_value(t, empty1.rel_path, "src/empty.ts")
+	testing.expect(t, empty1.has_stat, "expected empty.ts has_stat == true")
+	testing.expect_value(t, empty1.size_bytes, i64(0))
+	testing.expect(t, empty1.mtime_ns > 0, "expected non-zero mtime_ns on empty file")
+	testing.expect(t, empty1.ctime_ns > 0, "expected non-zero ctime_ns on empty file")
+	testing.expect(t, empty1.ino != 0 && empty1.ino != alpha1.ino, "expected distinct ino for empty.ts")
+
+	// Followed symlink reuses target statx and reports target metadata.
+	testing.expect_value(t, link1.rel_path, "src/link.ts")
+	testing.expect(t, link1.has_stat, "expected followed symlink has_stat == true")
+	testing.expect_value(t, link1.size_bytes, alpha1.size_bytes)
+	testing.expect_value(t, link1.mtime_ns, alpha1.mtime_ns)
+	testing.expect_value(t, link1.ctime_ns, alpha1.ctime_ns)
+	testing.expect_value(t, link1.dev, alpha1.dev)
+	testing.expect_value(t, link1.ino, alpha1.ino)
+
+	// 3. Editing the file updates `size_bytes` and `mtime_ns` (and `ctime_ns`).
+	time.sleep(20 * time.Millisecond)
+	updated_content := "export const alpha = 1234567890;\nexport const beta = true;\n"
+	_write_temp_file(t, tmp, "src/alpha.ts", updated_content)
+
+	res2, err2 := walk_workspace(Walk_Options{
+		root_dir     = tmp,
+		collect_stat = true,
+	}, alloc)
+	testing.expect_value(t, err2, Walk_Error.None)
+	defer walk_result_destroy(&res2)
+	testing.expect_value(t, len(res2.entries), 2)
+	if len(res2.entries) != 2 {
+		return
+	}
+	alpha2 := res2.entries[0]
+	testing.expect_value(t, alpha2.rel_path, "src/alpha.ts")
+	testing.expect(t, alpha2.has_stat)
+	testing.expect_value(t, alpha2.size_bytes, i64(len(updated_content)))
+	testing.expectf(
+		t,
+		alpha2.mtime_ns > alpha1.mtime_ns,
+		"expected mtime_ns to advance on edit: before=%d after=%d",
+		alpha1.mtime_ns,
+		alpha2.mtime_ns,
+	)
+	testing.expectf(
+		t,
+		alpha2.ctime_ns >= alpha1.ctime_ns,
+		"expected ctime_ns >= previous on edit: before=%d after=%d",
+		alpha1.ctime_ns,
+		alpha2.ctime_ns,
+	)
+
+	// 4. `chmod` updates `ctime_ns` without changing `mtime_ns` or `size_bytes`.
+	when ODIN_OS != .Windows {
+		time.sleep(20 * time.Millisecond)
+		chmod_err := os.chmod(alpha_abs, {.Read_User, .Write_User, .Execute_User})
+		testing.expectf(t, chmod_err == nil, "os.chmod failed: %v", chmod_err)
+
+		res3, err3 := walk_workspace(Walk_Options{
+			root_dir     = tmp,
+			collect_stat = true,
+		}, alloc)
+		testing.expect_value(t, err3, Walk_Error.None)
+		defer walk_result_destroy(&res3)
+		testing.expect_value(t, len(res3.entries), 2)
+		if len(res3.entries) != 2 {
+			return
+		}
+		alpha3 := res3.entries[0]
+		testing.expect_value(t, alpha3.rel_path, "src/alpha.ts")
+		testing.expect(t, alpha3.has_stat)
+		testing.expect_value(t, alpha3.size_bytes, alpha2.size_bytes)
+		testing.expect_value(t, alpha3.mtime_ns, alpha2.mtime_ns)
+		testing.expectf(
+			t,
+			alpha3.ctime_ns > alpha2.ctime_ns,
+			"expected ctime_ns to advance on chmod: before=%d after=%d",
+			alpha2.ctime_ns,
+			alpha3.ctime_ns,
+		)
+	}
+}

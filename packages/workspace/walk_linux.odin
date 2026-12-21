@@ -144,6 +144,9 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 			}
 
 			offset := 0
+			file_statx_mask :: linux.Statx_Mask{.TYPE, .SIZE, .MTIME, .CTIME, .INO}
+			probe_statx_mask := file_statx_mask if ctx.collect_stat else linux.Statx_Mask{.TYPE, .INO}
+
 			for d in linux.dirent_iterate_buf(scratch.dent_buf[:written], &offset) {
 				if ctx.oom {
 					break
@@ -156,6 +159,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 				is_dir := false
 				is_reg := false
 				child_dev_ino: _Dev_Ino
+				file_stat: _File_Stat
 
 				#partial switch d.type {
 				case .DIR:
@@ -166,13 +170,16 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 					if ctx.follow_symlinks {
 						if name_cstr, ok := _copy_cstr(scratch.name_cstr_buf[:], name); ok {
 							st: linux.Statx = ---
-							if linux.statx(fd, name_cstr, {}, {.TYPE, .INO}, &st) == .NONE {
+							if _statx_linux(fd, name_cstr, {}, probe_statx_mask, &st) == .NONE {
 								switch st.mode & linux.S_IFMT {
 								case linux.S_IFDIR:
 									is_dir = true
 									child_dev_ino = _statx_dev_ino(&st)
 								case linux.S_IFREG:
 									is_reg = true
+									if ctx.collect_stat {
+										file_stat = _statx_to_file_stat(&st)
+									}
 								}
 							}
 						}
@@ -180,23 +187,29 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 				case .UNKNOWN:
 					if name_cstr, ok := _copy_cstr(scratch.name_cstr_buf[:], name); ok {
 						st: linux.Statx = ---
-						if linux.statx(fd, name_cstr, {.SYMLINK_NOFOLLOW}, {.TYPE, .INO}, &st) == .NONE {
+						if _statx_linux(fd, name_cstr, {.SYMLINK_NOFOLLOW}, probe_statx_mask, &st) == .NONE {
 							switch st.mode & linux.S_IFMT {
 							case linux.S_IFDIR:
 								is_dir = true
 								child_dev_ino = _statx_dev_ino(&st)
 							case linux.S_IFREG:
 								is_reg = true
+								if ctx.collect_stat {
+									file_stat = _statx_to_file_stat(&st)
+								}
 							case linux.S_IFLNK:
 								if ctx.follow_symlinks {
 									target_st: linux.Statx = ---
-									if linux.statx(fd, name_cstr, {}, {.TYPE, .INO}, &target_st) == .NONE {
+									if _statx_linux(fd, name_cstr, {}, probe_statx_mask, &target_st) == .NONE {
 										switch target_st.mode & linux.S_IFMT {
 										case linux.S_IFDIR:
 											is_dir = true
 											child_dev_ino = _statx_dev_ino(&target_st)
 										case linux.S_IFREG:
 											is_reg = true
+											if ctx.collect_stat {
+												file_stat = _statx_to_file_stat(&target_st)
+											}
 										}
 									}
 								}
@@ -247,6 +260,14 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 					if !_should_include_file(ctx, child_rel) {
 						continue
 					}
+					if ctx.collect_stat && !file_stat.has_stat {
+						if name_cstr, ok := _copy_cstr(scratch.name_cstr_buf[:], name); ok {
+							st: linux.Statx = ---
+							if _statx_linux(fd, name_cstr, {.SYMLINK_NOFOLLOW}, file_statx_mask, &st) == .NONE {
+								file_stat = _statx_to_file_stat(&st)
+							}
+						}
+					}
 					child_abs, abs_in_buf := _join_entry_buf(scratch.abs_buf[:], frame.abs_dir, name)
 					if !abs_in_buf {
 						ok: bool
@@ -256,7 +277,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 							break
 						}
 					}
-					_record_file(ctx, child_abs, child_rel)
+					_record_file(ctx, child_abs, child_rel, file_stat)
 				}
 			}
 		}
@@ -303,6 +324,35 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 // =============================================================================
 // Linux Syscall & Buffer Helpers
 // =============================================================================
+
+@(private = "file", require_results)
+_statx_linux :: proc "contextless" (
+	dir_fd: linux.Fd,
+	name: cstring,
+	flags: linux.FD_Flags,
+	mask: linux.Statx_Mask,
+	out: ^linux.Statx,
+) -> linux.Errno {
+	for {
+		err := linux.statx(dir_fd, name, flags, mask, out)
+		if err == .EINTR {
+			continue
+		}
+		return err
+	}
+}
+
+@(private = "file", require_results)
+_statx_to_file_stat :: #force_inline proc "contextless" (st: ^linux.Statx) -> _File_Stat {
+	return _File_Stat{
+		size_bytes = i64(st.size),
+		mtime_ns   = st.mtime.sec * 1_000_000_000 + i64(st.mtime.nsec),
+		ctime_ns   = st.ctime.sec * 1_000_000_000 + i64(st.ctime.nsec),
+		dev        = (u64(st.dev_major) << 32) | u64(st.dev_minor),
+		ino        = u64(st.ino),
+		has_stat   = true,
+	}
+}
 
 @(private = "file", require_results)
 _statx_dev_ino :: #force_inline proc "contextless" (st: ^linux.Statx) -> _Dev_Ino {
