@@ -52,7 +52,7 @@ test_registry_invariants_and_roundtrips :: proc(t: ^testing.T) {
 		testing.expect(t, is_valid_rule_pattern(meta.name), "exact rule name must be valid pattern")
 	}
 
-	testing.expect_value(t, count, 67)
+	testing.expect_value(t, count, 75)
 
 	// Negative lookups & boundary checks.
 	_, bad_name := find_rule_by_name("no-such-rule")
@@ -80,6 +80,17 @@ test_default_severities_and_config_helpers :: proc(t: ^testing.T) {
 
 	// Spot-check required defaults across every domain.
 	testing.expect_value(t, rule_severity(&cfg, .No_Undef), Rule_Severity.Error)
+	testing.expect_value(t, rule_severity(&cfg, .No_Invalid_Remove_Event_Listener), Rule_Severity.Error)
+	testing.expect_value(t, rule_severity(&cfg, .Throw_New_Error), Rule_Severity.Error)
+	testing.expect_value(t, ALL_RULES[.Throw_New_Error].fixable, Fix_Capability.Safe)
+	testing.expect_value(t, rule_severity(&cfg, .No_Non_Null_Assertion), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Prefer_Const), Rule_Severity.Warning)
+	testing.expect_value(t, ALL_RULES[.Prefer_Const].fixable, Fix_Capability.Safe)
+	testing.expect_value(t, rule_severity(&cfg, .No_Console), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Explicit_Function_Return_Type), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Prefer_Node_Protocol), Rule_Severity.Warning)
+	testing.expect_value(t, ALL_RULES[.Prefer_Node_Protocol].fixable, Fix_Capability.Safe)
+	testing.expect_value(t, rule_severity(&cfg, .No_Useless_Promise_Resolve_Reject), Rule_Severity.Warning)
 	testing.expect_value(t, rule_severity(&cfg, .Security_No_Eval), Rule_Severity.Error)
 	testing.expect_value(t, rule_severity(&cfg, .No_Shadow_Restricted_Names), Rule_Severity.Error)
 	testing.expect_value(t, rule_severity(&cfg, .No_Unused_Vars), Rule_Severity.Warning)
@@ -209,13 +220,17 @@ test_write_rule_list :: proc(t: ^testing.T) {
 	out := strings.to_string(sb)
 	testing.expect(t, strings.has_prefix(out, "code | rule | domain | default | fix | summary\n"))
 	testing.expect(t, strings.contains(out, "X10001 | no-undef | js | error | none |"))
+	testing.expect(t, strings.contains(out, "X10018 | throw-new-error | js | error | safe |"))
+	testing.expect(t, strings.contains(out, "X12011 | prefer-const | js | warn | safe |"))
+	testing.expect(t, strings.contains(out, "X12014 | prefer-node-protocol | js | warn | safe |"))
+	testing.expect(t, strings.contains(out, "X12015 | no-useless-promise-resolve-reject | js | warn | none |"))
 	testing.expect(t, strings.contains(out, "X12999 | lint/unused-suppression | meta | warn | safe |"))
 	testing.expect(t, strings.contains(out, "X14403 | svelte/no-debug-tag | web | warn | safe |"))
 	testing.expect(t, strings.contains(out, "X17008 | unused/unresolved-imports | unused | error | none |"))
 
-	// Header + 67 rule lines = 68 lines.
+	// Header + 75 rule lines = 76 lines.
 	lines := strings.count(out, "\n")
-	testing.expect_value(t, lines, 68)
+	testing.expect_value(t, lines, 76)
 }
 
 // ============================================================================

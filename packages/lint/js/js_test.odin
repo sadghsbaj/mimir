@@ -104,11 +104,35 @@ test_sorted_tables :: proc(t: ^testing.T) {
 			SYNC_FS_METHODS[i],
 		)
 	}
+	for i in 1 ..< len(NODE_BUILTIN_MODULES) {
+		testing.expectf(
+			t,
+			NODE_BUILTIN_MODULES[i - 1] < NODE_BUILTIN_MODULES[i],
+			"NODE_BUILTIN_MODULES not strictly sorted at %d: %q >= %q",
+			i,
+			NODE_BUILTIN_MODULES[i - 1],
+			NODE_BUILTIN_MODULES[i],
+		)
+	}
 	testing.expect(t, is_builtin_global("globalThis"))
 	testing.expect(t, is_builtin_global("fetch"))
 	testing.expect(t, is_builtin_global("$state"))
 	testing.expect(t, is_builtin_global("Astro"))
 	testing.expect(t, !is_builtin_global("totallyUnknownIdentifier"))
+
+	testing.expect(t, is_bare_node_builtin("fs"))
+	testing.expect(t, is_bare_node_builtin("fs/promises"))
+	testing.expect(t, is_bare_node_builtin("path/posix"))
+	testing.expect(t, is_bare_node_builtin("util/types"))
+	testing.expect(t, !is_bare_node_builtin("node:fs"))
+	testing.expect(t, !is_bare_node_builtin("test"))
+	testing.expect(t, !is_bare_node_builtin("sqlite"))
+	testing.expect(t, !is_bare_node_builtin("punycode"))
+	testing.expect(t, !is_bare_node_builtin("lodash"))
+
+	testing.expect(t, is_builtin_error_ctor("Error"))
+	testing.expect(t, is_builtin_error_ctor("AggregateError"))
+	testing.expect(t, !is_builtin_error_ctor("AppError"))
 }
 
 // =============================================================================
@@ -1294,8 +1318,355 @@ switch (x) {
 test_redteam_js_registry_fixable_metadata :: proc(t: ^testing.T) {
 	testing.expect_value(t, lint_core.ALL_RULES[.Use_Isnan].fixable, lint_core.Fix_Capability.Safe)
 	testing.expect_value(t, lint_core.ALL_RULES[.No_Self_Assign].fixable, lint_core.Fix_Capability.None)
+	testing.expect_value(t, lint_core.ALL_RULES[.No_Invalid_Remove_Event_Listener].fixable, lint_core.Fix_Capability.None)
+	testing.expect_value(t, lint_core.ALL_RULES[.Throw_New_Error].fixable, lint_core.Fix_Capability.Safe)
 	testing.expect_value(t, lint_core.ALL_RULES[.Eqeqeq].fixable, lint_core.Fix_Capability.Safe)
 	testing.expect_value(t, lint_core.ALL_RULES[.No_Explicit_Any].fixable, lint_core.Fix_Capability.Suggestion)
 	testing.expect_value(t, lint_core.ALL_RULES[.No_Debugger].fixable, lint_core.Fix_Capability.Safe)
+	testing.expect_value(t, lint_core.ALL_RULES[.No_Non_Null_Assertion].fixable, lint_core.Fix_Capability.None)
+	testing.expect_value(t, lint_core.ALL_RULES[.Prefer_Const].fixable, lint_core.Fix_Capability.Safe)
+	testing.expect_value(t, lint_core.ALL_RULES[.No_Console].fixable, lint_core.Fix_Capability.None)
+	testing.expect_value(t, lint_core.ALL_RULES[.Explicit_Function_Return_Type].fixable, lint_core.Fix_Capability.None)
+	testing.expect_value(t, lint_core.ALL_RULES[.Prefer_Node_Protocol].fixable, lint_core.Fix_Capability.Safe)
+	testing.expect_value(t, lint_core.ALL_RULES[.No_Useless_Promise_Resolve_Reject].fixable, lint_core.Fix_Capability.None)
 	testing.expect_value(t, lint_core.ALL_RULES[.Security_No_Target_Blank].fixable, lint_core.Fix_Capability.Safe)
+}
+
+// =============================================================================
+// E. New Built-In JS/TS Rules (X10017..=X10018, X12010..=X12015)
+// =============================================================================
+
+@(test)
+test_rule_39_no_invalid_remove_event_listener :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.No_Invalid_Remove_Event_Listener)
+
+	bad := `
+el.removeEventListener("click", () => handle());
+el.removeEventListener("click", function() { handle(); });
+el.removeEventListener("click", onClick.bind(this));
+window["removeEventListener"]("resize", () => {});
+removeEventListener("scroll", onScroll.bind(null));
+`
+	bag := _run_lint(t, bad, source.descriptor_js(), {rules = &cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_INVALID_REMOVE_EVENT_LISTENER), 5)
+
+	// Negative / FP guards: stored function reference, addEventListener with inline arrow.
+	clean := `
+const onClick = () => handle();
+el.addEventListener("click", () => handle());
+el.removeEventListener("click", onClick);
+el.removeEventListener("click", this.onClick);
+`
+	bag2 := _run_lint(t, clean, source.descriptor_js(), {rules = &cfg})
+	defer diag.bag_destroy(&bag2)
+	testing.expect_value(t, _count_code(&bag2, lint_core.DIAG_X_LINT_NO_INVALID_REMOVE_EVENT_LISTENER), 0)
+}
+
+@(test)
+test_rule_40_throw_new_error :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.Throw_New_Error)
+
+	bad := `
+function f(k: number) {
+	if (k === 0) throw Error("e");
+	if (k === 1) throw TypeError("t");
+	if (k === 2) throw RangeError("r");
+	if (k === 3) throw SyntaxError("s");
+	if (k === 4) throw ReferenceError("ref");
+	if (k === 5) throw URIError("u");
+	if (k === 6) throw EvalError("ev");
+	if (k === 7) throw AggregateError([], "a");
+	throw globalThis.TypeError("gt");
+}
+`
+	bag := _run_lint(t, bad, source.descriptor_ts(), {rules = &cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_THROW_NEW_ERROR), 9)
+
+	// Safe autofix inserts "new " before callee span.
+	fix_src := "throw Error(\"boom\");\nthrow globalThis.TypeError(\"bad\");\n"
+	bag_fix := _run_lint(t, fix_src, source.descriptor_js(), {rules = &cfg})
+	defer diag.bag_destroy(&bag_fix)
+	fixed := _apply_fixes(t, fix_src, &bag_fix, .Safe_Only)
+	defer delete(fixed, context.allocator)
+	testing.expect_value(t, fixed, "throw new Error(\"boom\");\nthrow new globalThis.TypeError(\"bad\");\n")
+
+	// Negative / FP guards: already uses `new`, custom error factories, custom classes, locally shadowed Error.
+	clean := `
+throw new Error("ok");
+throw new TypeError("ok");
+throw createError("factory");
+throw AppError("custom");
+throw factory.Error("member");
+function localScope() {
+	function Error(msg: string) { return { msg }; }
+	throw Error("shadowed");
+}
+`
+	bag2 := _run_lint(t, clean, source.descriptor_ts(), {rules = &cfg})
+	defer diag.bag_destroy(&bag2)
+	testing.expect_value(t, _count_code(&bag2, lint_core.DIAG_X_LINT_THROW_NEW_ERROR), 0)
+}
+
+@(test)
+test_rule_41_no_non_null_assertion :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.No_Non_Null_Assertion)
+
+	bad := `
+const a = value!;
+const b = obj.prop!.name;
+const c = a?.b!;
+arr[0]! = 1;
+counter!++;
+`
+	bag := _run_lint(t, bad, source.descriptor_ts(), {rules = &cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_NON_NULL_ASSERTION), 5)
+
+	clean := `
+const ok = !flag;
+const safe = obj?.prop?.name;
+if (value != null) { console.warn(value); }
+`
+	bag2 := _run_lint(t, clean, source.descriptor_ts(), {rules = &cfg})
+	defer diag.bag_destroy(&bag2)
+	testing.expect_value(t, _count_code(&bag2, lint_core.DIAG_X_LINT_NO_NON_NULL_ASSERTION), 0)
+}
+
+@(test)
+test_rule_42_prefer_const :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.Prefer_Const)
+
+	// Positive: never-reassigned let, destructuring, object mutation, for-of, for-in, exported TS let.
+	bad := `
+let x = 1;
+let { a, b } = obj;
+let mutObj = { k: 1 };
+mutObj.k = 2;
+for (let item of items) { use(item); }
+for (let key in obj) { use(key); }
+export let exportedVal = 42;
+use(x, a, b, mutObj);
+`
+	bag := _run_lint(t, bad, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_PREFER_CONST), 6)
+
+	// Safe autofix replaces "let" -> "const".
+	fix_src := "let x = 1;\nfor (let item of items) { use(item); }\n"
+	bag_fix := _run_lint(t, fix_src, source.descriptor_js(), {rules = &cfg})
+	defer diag.bag_destroy(&bag_fix)
+	fixed := _apply_fixes(t, fix_src, &bag_fix, .Safe_Only)
+	defer delete(fixed, context.allocator)
+	testing.expect_value(t, fixed, "const x = 1;\nfor (const item of items) { use(item); }\n")
+
+	// Negative / FP guards: uninitialized let, reassigned, partial destructuring reassignment,
+	// Svelte 5 runes ($state, $state.raw, $props, $bindable, $derived, $derived.by),
+	// for loop counter, reassigned for-of/for-in, ambient declare let.
+	clean := `
+let uninit;
+uninit = 1;
+let uninitSecond = 1, missingInit;
+let reassigned = 1;
+reassigned = 2;
+let { p, q } = obj;
+p = 10;
+let m = 1, n = 2;
+n += 1;
+for (let i = 0; i < 10; i++) { use(i); }
+for (let item of items) { item = next(item); }
+for (let k in obj) { k = String(k); }
+declare let ambientVar: number;
+let count = $state(0);
+let rawList = $state.raw<number[]>([]);
+let { title, active = false } = $props();
+let boundVal = $bindable("");
+let doubled = $derived(count * 2);
+let computed = $derived.by(() => count + 1);
+use(uninit, uninitSecond, missingInit, reassigned, p, q, m, n, count, rawList, title, active, boundVal, doubled, computed);
+`
+	bag2 := _run_lint(t, clean, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag2)
+	testing.expect_value(t, _count_code(&bag2, lint_core.DIAG_X_LINT_PREFER_CONST), 0)
+
+	// Embedded Svelte 4 `export let prop = 1;` must NOT be flagged.
+	bag_emb := _run_lint(t, "export let count = 0;\n", source.descriptor_ts(.Module), {rules = &cfg, is_embedded = true})
+	defer diag.bag_destroy(&bag_emb)
+	testing.expect_value(t, _count_code(&bag_emb, lint_core.DIAG_X_LINT_PREFER_CONST), 0)
+}
+
+@(test)
+test_rule_43_no_console :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.No_Console)
+
+	bad := `
+console.log("a");
+console.debug("b");
+console.info("c");
+console.trace("d");
+console.dir(obj);
+console.table(rows);
+console.time("t");
+console.timeEnd("t");
+console["log"]("computed");
+globalThis.console.log("global");
+`
+	bag := _run_lint(t, bad, source.descriptor_js(), {rules = &cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_CONSOLE), 10)
+
+	// Negative / FP guards: console.warn and console.error allowed, locally shadowed console allowed.
+	clean := `
+console.warn("warning is ok");
+console.error("error is ok");
+function custom() {
+	const console = myLogger;
+	console.log("shadowed logger is ok");
+}
+myObj.log("not console");
+`
+	bag2 := _run_lint(t, clean, source.descriptor_js(), {rules = &cfg})
+	defer diag.bag_destroy(&bag2)
+	testing.expect_value(t, _count_code(&bag2, lint_core.DIAG_X_LINT_NO_CONSOLE), 0)
+}
+
+@(test)
+test_rule_44_explicit_function_return_type :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.Explicit_Function_Return_Type)
+
+	// Positive in TypeScript: named Function_Decl, class method/getter, untyped top-level/exported arrow & function expr.
+	bad_ts := `
+function add(a: number, b: number) { return a + b; }
+export function greet(name: string) { return "hi " + name; }
+class Calc {
+	double(x: number) { return x * 2; }
+	get version() { return 1; }
+}
+const sub = (a: number, b: number) => a - b;
+export const mul = function(a: number, b: number) { return a * b; };
+`
+	bag := _run_lint(t, bad_ts, source.descriptor_ts(.Module), {rules = &cfg, is_ts = true})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_EXPLICIT_FUNCTION_RETURN_TYPE), 6)
+
+	// Negative / FP guard 1: completely inactive in JS/JSX (`is_ts == false`).
+	bag_js := _run_lint(t, "function add(a, b) { return a + b; }\nconst f = (x) => x + 1;\n", source.descriptor_js(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag_js)
+	testing.expect_value(t, _count_code(&bag_js, lint_core.DIAG_X_LINT_EXPLICIT_FUNCTION_RETURN_TYPE), 0)
+
+	// Negative / FP guard 2: all pragmatic typescript-eslint exemptions in TSX.
+	clean_tsx := `
+type MyFn = (x: number) => number;
+function explicit(x: number): number {
+	const localHelper = (y: number) => y + 1;
+	return localHelper(x);
+}
+class Service {
+	constructor(private readonly id: string) {}
+	set label(v: string) { this.id = v; }
+	get label(): string { return this.id; }
+	run(): void {}
+	abstract execute(): void;
+}
+declare function ambientFn(x: number): void;
+const typedVar: MyFn = (x) => x + 1;
+const hof = (x: number) => (y: number): number => x + y;
+function hofDecl(x: number) {
+	return (y: number): number => x + y;
+}
+const asConstArrow = () => ({ a: 1, b: 2 } as const);
+function asConstDecl() {
+	return [1, 2] as const;
+}
+const satisfiedFn = ((x: number) => x + 1) satisfies MyFn;
+const mapped = [1, 2, 3].map((x) => x * 2);
+addEventListener("click", () => {});
+const objCallbacks = { onClick: () => {}, handle() { return 1; } };
+const iifeVal = (() => { return 42; })();
+const btn = <button onClick={() => console.warn("clicked")}>Go</button>;
+`
+	bag_clean := _run_lint(t, clean_tsx, source.descriptor_tsx(.Module), {rules = &cfg, is_ts = true, is_jsx = true})
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_EXPLICIT_FUNCTION_RETURN_TYPE), 0)
+}
+
+@(test)
+test_rule_45_prefer_node_protocol :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.Prefer_Node_Protocol)
+
+	bad := `
+import fs from "fs";
+import { readFile } from 'fs/promises';
+export { join } from "path";
+export * from "crypto";
+const osMod = await import("os");
+const types = require("util/types");
+import cp = require("child_process");
+`
+	bag := _run_lint(t, bad, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_PREFER_NODE_PROTOCOL), 7)
+
+	// Safe autofix inserts "node:" right after opening quote.
+	fix_src := "import fs from \"fs\";\nimport { join } from 'path/posix';\nconst u = require(\"url\");\nexport * from \"zlib\";\n"
+	bag_fix := _run_lint(t, fix_src, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag_fix)
+	fixed := _apply_fixes(t, fix_src, &bag_fix, .Safe_Only)
+	defer delete(fixed, context.allocator)
+	testing.expect_value(
+		t,
+		fixed,
+		"import fs from \"node:fs\";\nimport { join } from 'node:path/posix';\nconst u = require(\"node:url\");\nexport * from \"node:zlib\";\n",
+	)
+
+	// Negative / FP guards: already prefixed node:*, excluded bare "test"/"sqlite"/"punycode", npm & relative paths.
+	clean := `
+import fs from "node:fs";
+import { readFile } from "node:fs/promises";
+import test from "test";
+import sqlite from "sqlite";
+import punycode from "punycode";
+import lodash from "lodash";
+import localFs from "./fs";
+`
+	bag2 := _run_lint(t, clean, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag2)
+	testing.expect_value(t, _count_code(&bag2, lint_core.DIAG_X_LINT_PREFER_NODE_PROTOCOL), 0)
+}
+
+@(test)
+test_rule_46_no_useless_promise_resolve_reject :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.No_Useless_Promise_Resolve_Reject)
+
+	bad := `
+async function f() { return Promise.resolve(1); }
+async function g() { return Promise.reject(new Error("fail")); }
+const a = async () => Promise.resolve(42);
+const b = async () => Promise.reject(err);
+class Repo {
+	async load() { return Promise.resolve("ok"); }
+}
+`
+	bag := _run_lint(t, bad, source.descriptor_ts(), {rules = &cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_USELESS_PROMISE_RESOLVE_REJECT), 5)
+
+	// Negative / FP guards: non-async functions MUST be allowed; nested non-async function inside async MUST be allowed!
+	clean := `
+function syncResolve() { return Promise.resolve(1); }
+function syncReject() { return Promise.reject(new Error("fail")); }
+const syncArrow = () => Promise.resolve(42);
+async function nestedSync() {
+	const helper = () => Promise.resolve(1);
+	function inner() { return Promise.reject(new Error("x")); }
+	return await helper();
+}
+async function normalAsync() {
+	return 1;
+}
+`
+	bag2 := _run_lint(t, clean, source.descriptor_ts(), {rules = &cfg})
+	defer diag.bag_destroy(&bag2)
+	testing.expect_value(t, _count_code(&bag2, lint_core.DIAG_X_LINT_NO_USELESS_PROMISE_RESOLVE_REJECT), 0)
 }

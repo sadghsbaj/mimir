@@ -7,10 +7,10 @@ import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
 
-// Canonical read-only metadata table for all 67 built-in rules.
+// Canonical read-only metadata table for all 75 built-in rules.
 @(rodata)
 ALL_RULES := [Rule_Id]Rule_Meta {
-	// JS/TS Correctness (10001..=10016): all Error.
+	// JS/TS Correctness (10001..=10018): all Error.
 	.No_Undef = {
 		id               = .No_Undef,
 		name             = "no-undef",
@@ -171,6 +171,26 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		fixable          = .None,
 		summary          = "disallow empty character classes in regular expressions",
 	},
+	.No_Invalid_Remove_Event_Listener = {
+		id               = .No_Invalid_Remove_Event_Listener,
+		name             = "no-invalid-remove-event-listener",
+		code             = u16(DIAG_X_LINT_NO_INVALID_REMOVE_EVENT_LISTENER),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow inline functions or .bind() calls in removeEventListener()",
+	},
+	.Throw_New_Error = {
+		id               = .Throw_New_Error,
+		name             = "throw-new-error",
+		code             = u16(DIAG_X_LINT_THROW_NEW_ERROR),
+		domain           = .JS,
+		category         = .Correctness,
+		default_severity = .Error,
+		fixable          = .Safe,
+		summary          = "require new when throwing built-in Error constructors",
+	},
 
 	// Security (11001..=11008): all Error.
 	.Security_No_Eval = {
@@ -254,7 +274,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		summary          = "require rel=\"noopener noreferrer\" on target=\"_blank\" links",
 	},
 
-	// JS/TS Suspicious (12001..=12009).
+	// JS/TS Suspicious (12001..=12015).
 	.No_Unused_Vars = {
 		id               = .No_Unused_Vars,
 		name             = "no-unused-vars",
@@ -344,6 +364,66 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		default_severity = .Warning,
 		fixable          = .None,
 		summary          = "disallow duplicate module imports",
+	},
+	.No_Non_Null_Assertion = {
+		id               = .No_Non_Null_Assertion,
+		name             = "no-non-null-assertion",
+		code             = u16(DIAG_X_LINT_NO_NON_NULL_ASSERTION),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow non-null assertions (!) in TypeScript",
+	},
+	.Prefer_Const = {
+		id               = .Prefer_Const,
+		name             = "prefer-const",
+		code             = u16(DIAG_X_LINT_PREFER_CONST),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .Safe,
+		summary          = "require const for variables that are never reassigned",
+	},
+	.No_Console = {
+		id               = .No_Console,
+		name             = "no-console",
+		code             = u16(DIAG_X_LINT_NO_CONSOLE),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow console debug/logging calls (allows console.warn and console.error)",
+	},
+	.Explicit_Function_Return_Type = {
+		id               = .Explicit_Function_Return_Type,
+		name             = "explicit-function-return-type",
+		code             = u16(DIAG_X_LINT_EXPLICIT_FUNCTION_RETURN_TYPE),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "require explicit return types on named functions, methods, and exported arrows in TypeScript",
+	},
+	.Prefer_Node_Protocol = {
+		id               = .Prefer_Node_Protocol,
+		name             = "prefer-node-protocol",
+		code             = u16(DIAG_X_LINT_PREFER_NODE_PROTOCOL),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .Safe,
+		summary          = "require the node: protocol prefix for Node.js built-in module imports",
+	},
+	.No_Useless_Promise_Resolve_Reject = {
+		id               = .No_Useless_Promise_Resolve_Reject,
+		name             = "no-useless-promise-resolve-reject",
+		code             = u16(DIAG_X_LINT_NO_USELESS_PROMISE_RESOLVE_REJECT),
+		domain           = .JS,
+		category         = .Suspicious,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow returning Promise.resolve() or Promise.reject() inside async functions",
 	},
 
 	// Suppression Meta (12998..=12999).
