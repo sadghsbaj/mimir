@@ -417,6 +417,10 @@ _cmd_lint :: proc(
 		}
 	}
 
+	if !json_mode {
+		_maybe_emit_css_order_notice(&cfg, io_ctx, allocator)
+	}
+
 	if ws_res.io_errors > 0 {
 		return .IO_Error
 	}

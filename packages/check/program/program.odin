@@ -412,6 +412,35 @@ program_load_from_tsconfig :: proc(
 	return prog, !diag.bag_has_errors(&prog.diags)
 }
 
+// Recursively discover all runnable project tsconfig paths reachable from `tsconfig_path`
+// (expanding solution-style `"files": []` + `"references": [...]` tsconfigs with cycle detection).
+// Returned paths slice is allocated in `a`.
+@(require_results)
+program_discover_tsconfig_projects :: proc(
+	a: ^arena.Arena,
+	tsconfig_path: string,
+	fs: resolver.FS_Hooks = {},
+	bag: ^diag.Diag_Bag = nil,
+	allocator: mem.Allocator = context.allocator,
+) -> (
+	configs: []string,
+	has_errors: bool,
+) {
+	if a == nil || len(tsconfig_path) == 0 {
+		return nil, true
+	}
+	ts_load_opts: tsconfig.Load_Options
+	fs_adapter := _Fs_Reader_Adapter{
+		fs = fs,
+		a  = a,
+	}
+	if fs.read_file != nil {
+		ts_load_opts.reader = _fs_hooks_as_file_reader
+		ts_load_opts.user_data = &fs_adapter
+	}
+	return tsconfig.collect_project_tsconfigs(a, tsconfig_path, bag, ts_load_opts, allocator)
+}
+
 // Release all arenas, binder tables, diagnostics, owned lib cache, and heap structures of `p`.
 // Safe no-op on `nil`.
 program_destroy :: proc(p: ^Program) {
@@ -1773,7 +1802,7 @@ _load_files_internal :: proc(
 
 	if cfg.emit_unresolved_module_diags {
 		for &pf in pending_files {
-			if p.options.skip_lib_check && pf.is_declaration_file && (pf.is_external_lib || pf.kind != .Root) {
+			if p.options.skip_lib_check && (pf.is_declaration_file || pf.is_external_lib) {
 				continue
 			}
 			for u in pf.unresolved {
@@ -1826,7 +1855,7 @@ _filter_skip_lib_check_diags :: proc(p: ^Program, allocator: mem.Allocator) {
 	defer delete(skip_sids)
 
 	for meta in p.files {
-		if meta.sf != nil && meta.is_declaration_file && (meta.kind == .Lib || meta.is_external_lib || meta.kind != .Root) {
+		if meta.sf != nil && (meta.kind == .Lib || meta.is_declaration_file || meta.is_external_lib) {
 			skip_sids[meta.sf.id] = {}
 		}
 	}

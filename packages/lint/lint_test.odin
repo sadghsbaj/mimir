@@ -320,7 +320,7 @@ test_cross_domain_type_aware_suppression_no_false_x12999 :: proc(t: ^testing.T) 
 
 	ts_src :=
 		"async function work(): Promise<void> {}\n" +
-		"export function main() {\n" +
+		"export function main(): void {\n" +
 		"  // mimir-lint-disable-next-line ts/no-floating-promises\n" +
 		"  work();\n" +
 		"}\n"
@@ -660,4 +660,215 @@ files = ["src/legacy/**"]
 	testing.expect_value(t, int(legacy_opts.plugin_rules.count), 2)
 	testing.expect_value(t, legacy_opts.plugin_rules.items[1].pattern, "plugin/no-todo")
 	testing.expect_value(t, legacy_opts.plugin_rules.items[1].severity, lint_core.Rule_Severity.Off)
+}
+
+// =============================================================================
+// 7. E2E Type-Aware Auto-Fix (`--fix` & `--fix-unsafe`) + Suppression Guard + Solution Tsconfig
+// =============================================================================
+
+@(test)
+test_workspace_type_aware_autofix_safe_unsafe_and_suppressed :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-lint-ta-fix-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// Solution-style create-vite tsconfig.json with references.
+	ts_root := _write_file(t, tmp_root, {"tsconfig.json"}, `{
+		"files": [],
+		"references": [
+			{ "path": "./tsconfig.app.json" }
+		]
+	}`, alloc)
+	defer delete(ts_root, alloc)
+	ts_app := _write_file(t, tmp_root, {"tsconfig.app.json"}, `{
+		// strict app options
+		"compilerOptions": {
+			"strict": true,
+		}
+	}`, alloc)
+	defer delete(ts_app, alloc)
+
+	initial_src :=
+		"async function fetchVal(): Promise<number> { return 1; }\n" +
+		"export async function demo(s: string): Promise<number> {\n" +
+		"  const a = s!;\n" +
+		"  // mimir-lint-disable-next-line ts/no-unnecessary-type-assertion\n" +
+		"  const keptAssert = s as string;\n" +
+		"  // mimir-lint-disable-next-line ts/no-floating-promises\n" +
+		"  fetchVal();\n" +
+		"  fetchVal();\n" +
+		"  const lit = await 42;\n" +
+		"  try {\n" +
+		"    if (lit > 100) {\n" +
+		"      return fetchVal();\n" +
+		"    }\n" +
+		"  } catch {\n" +
+		"    return 0;\n" +
+		"  }\n" +
+		"  void a;\n" +
+		"  void keptAssert;\n" +
+		"  return await fetchVal();\n" +
+		"}\n"
+
+	ts_abs := _write_file(t, tmp_root, {"src", "demo.ts"}, initial_src, alloc)
+	defer delete(ts_abs, alloc)
+
+	file_opts := default_file_lint_options()
+	file_opts.parts = {.Rules, .Type_Aware}
+
+	targets := [1]Workspace_Target{
+		{
+			abs_path = ts_abs,
+			rel_path = "src/demo.ts",
+			dialect  = .TS,
+			opts     = file_opts,
+		},
+	}
+
+	// 1. `--fix` (.Safe_Only): applies `ts/no-unnecessary-type-assertion` (`s!` -> `s`) AND
+	//    redundant `ts/return-await` (`return await fetchVal();` -> `return fetchVal();`),
+	//    leaves suggestion fixes (`ts/no-floating-promises`, `ts/await-thenable`, try `return fetchVal()`)
+	//    and suppressed `keptAssert = s as string` untouched!
+	res_safe := lint_workspace(
+		Workspace_Lint_Options{
+			targets      = targets[:],
+			project_root = tmp_root,
+			base_rules   = file_opts.rules,
+			parts        = file_opts.parts,
+			fix_mode     = .Safe_Only,
+			write_fixes  = true,
+			threads      = 1,
+		},
+		alloc,
+	)
+	defer workspace_lint_result_destroy(&res_safe)
+
+	testing.expect_value(t, res_safe.io_errors, 0)
+	testing.expect_value(t, res_safe.files_fixed, 1)
+	testing.expect(t, res_safe.edits_applied >= 2, "expected at least 2 safe ts/* edits applied")
+
+	disk_after_safe, r1_err := os.read_entire_file(ts_abs, alloc)
+	testing.expect_value(t, r1_err, nil)
+	defer delete(disk_after_safe, alloc)
+	safe_text := string(disk_after_safe)
+
+	testing.expect(t, strings.contains(safe_text, "const a = s;"), "expected s! fixed to s")
+	testing.expect(t, strings.contains(safe_text, "const keptAssert = s as string;"), "suppressed assertion must NOT be auto-fixed")
+	testing.expect(t, strings.contains(safe_text, "const lit = await 42;"), "suggestion ts/await-thenable must NOT apply under --fix")
+	testing.expect(t, !strings.contains(safe_text, "return await fetchVal();"), "redundant return await outside try must be fixed under --fix")
+	testing.expect_value(t, _count_code(&res_safe.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 0)
+	testing.expect_value(t, _count_code(&res_safe.files[0].diags, lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION), 0)
+	// Suggestion-only ts/* diagnostics must still be reported after --fix!
+	testing.expect_value(t, _count_code(&res_safe.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_FLOATING_PROMISES), 1)
+	testing.expect_value(t, _count_code(&res_safe.files[0].diags, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 1)
+	testing.expect_value(t, _count_code(&res_safe.files[0].diags, lint_core.DIAG_X_LINT_TS_RETURN_AWAIT), 1)
+
+	// 2. `--fix-unsafe` (.Include_Suggestions): resets file and applies ALL safe + suggestion ts/* fixes
+	//    while STILL respecting both inline suppressions with zero false X12999!
+	testing.expect_value(t, os.write_entire_file(ts_abs, initial_src), nil)
+
+	res_unsafe := lint_workspace(
+		Workspace_Lint_Options{
+			targets      = targets[:],
+			project_root = tmp_root,
+			base_rules   = file_opts.rules,
+			parts        = file_opts.parts,
+			fix_mode     = .Include_Suggestions,
+			write_fixes  = true,
+			threads      = 1,
+		},
+		alloc,
+	)
+	defer workspace_lint_result_destroy(&res_unsafe)
+
+	testing.expect_value(t, res_unsafe.io_errors, 0)
+	testing.expect_value(t, res_unsafe.files_fixed, 1)
+	testing.expect(t, res_unsafe.edits_applied >= 5, "expected all 5 unsuppressed ts/* edits applied")
+
+	disk_after_unsafe, r2_err := os.read_entire_file(ts_abs, alloc)
+	testing.expect_value(t, r2_err, nil)
+	defer delete(disk_after_unsafe, alloc)
+	unsafe_text := string(disk_after_unsafe)
+
+	testing.expect(t, strings.contains(unsafe_text, "const a = s;"), "ts/no-unnecessary-type-assertion must be fixed")
+	testing.expect(t, strings.contains(unsafe_text, "const keptAssert = s as string;"), "suppressed assertion must stay untouched")
+	testing.expect(t, strings.contains(unsafe_text, "  // mimir-lint-disable-next-line ts/no-floating-promises\n  fetchVal();\n"), "suppressed floating promise must stay untouched")
+	testing.expect(t, strings.contains(unsafe_text, "  await fetchVal();\n"), "unsuppressed floating promise must be fixed to await fetchVal()")
+	testing.expect(t, strings.contains(unsafe_text, "const lit = 42;"), "ts/await-thenable must be fixed")
+	testing.expect(t, strings.contains(unsafe_text, "      return await fetchVal();\n"), "ts/return-await inside try must add await")
+	testing.expect(t, strings.contains(unsafe_text, "  void keptAssert;\n  return fetchVal();\n"), "ts/return-await outside try must remove await")
+
+	// Zero remaining ts/* or X12999 diagnostics after --fix-unsafe!
+	testing.expect_value(t, _count_code(&res_unsafe.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_FLOATING_PROMISES), 0)
+	testing.expect_value(t, _count_code(&res_unsafe.files[0].diags, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 0)
+	testing.expect_value(t, _count_code(&res_unsafe.files[0].diags, lint_core.DIAG_X_LINT_TS_RETURN_AWAIT), 0)
+	testing.expect_value(t, _count_code(&res_unsafe.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 0)
+	testing.expect_value(t, _count_code(&res_unsafe.files[0].diags, lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION), 0)
+	testing.expect_value(t, res_unsafe.total_errors, 0)
+	testing.expect_value(t, res_unsafe.total_warnings, 0)
+}
+
+@(test)
+test_workspace_constant_condition_dedup :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-lint-cond-dedup-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	src :=
+		"export function check(obj: { a: number }) {\n" +
+		"  if (true) { void obj; }\n" +
+		"  if (false) { void obj; }\n" +
+		"  if (obj) { void obj; }\n" +
+		"}\n"
+	ts_abs := _write_file(t, tmp_root, {"src", "cond.ts"}, src, alloc)
+	defer delete(ts_abs, alloc)
+
+	// 1. Default config (both `no-constant-condition` and `ts/no-unnecessary-condition` enabled):
+	//    `if (true)` & `if (false)` -> X10003 ONLY (2), `if (obj)` -> X15004 ONLY (1).
+	opts_both := default_file_lint_options()
+	opts_both.parts = {.Rules, .Type_Aware}
+	targets_both := [1]Workspace_Target{{abs_path = ts_abs, rel_path = "src/cond.ts", dialect = .TS, opts = opts_both}}
+
+	res_both := lint_workspace(
+		Workspace_Lint_Options{
+			targets      = targets_both[:],
+			project_root = tmp_root,
+			base_rules   = opts_both.rules,
+			parts        = opts_both.parts,
+			threads      = 1,
+		},
+		alloc,
+	)
+	defer workspace_lint_result_destroy(&res_both)
+
+	testing.expect_value(t, _count_code(&res_both.files[0].diags, lint_core.DIAG_X_LINT_NO_CONSTANT_CONDITION), 2)
+	testing.expect_value(t, _count_code(&res_both.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
+
+	// 2. With `no-constant-condition` disabled: X15004 fires on all 3 conditions!
+	opts_off := opts_both
+	opts_off.rules.severities[.No_Constant_Condition] = .Off
+	targets_off := [1]Workspace_Target{{abs_path = ts_abs, rel_path = "src/cond.ts", dialect = .TS, opts = opts_off}}
+
+	res_off := lint_workspace(
+		Workspace_Lint_Options{
+			targets      = targets_off[:],
+			project_root = tmp_root,
+			base_rules   = opts_off.rules,
+			parts        = opts_off.parts,
+			threads      = 1,
+		},
+		alloc,
+	)
+	defer workspace_lint_result_destroy(&res_off)
+
+	testing.expect_value(t, _count_code(&res_off.files[0].diags, lint_core.DIAG_X_LINT_NO_CONSTANT_CONDITION), 0)
+	testing.expect_value(t, _count_code(&res_off.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 3)
 }

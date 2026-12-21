@@ -2,6 +2,7 @@
 package mimir_cli
 
 import "core:mem"
+import "core:os"
 import "mimir:diag"
 import config "../config"
 
@@ -73,6 +74,9 @@ _cmd_init :: proc(
 
 	switch res.status {
 	case .Ok:
+		if !_init_mimir_subdirs_and_order_templates(res.mimir_dir, force, io_ctx, allocator) {
+			return .IO_Error
+		}
 		if _write_str(io_ctx.stdout, "ok: initialized mimir.toml and .mimir/\n") != .None {
 			return .IO_Error
 		}
@@ -112,4 +116,94 @@ _cmd_init :: proc(
 	}
 
 	return .IO_Error
+}
+
+@(private = "file", require_results)
+_init_mimir_subdirs_and_order_templates :: proc(
+	mimir_dir: string,
+	force: bool,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> bool {
+	subdirs := [3]string{"plugins", "fmt", "lint"}
+	fmt_dir := ""
+	defer if len(fmt_dir) > 0 {
+		delete(fmt_dir, allocator)
+	}
+
+	for sub in subdirs {
+		sub_path, j_err := os.join_path({mimir_dir, sub}, allocator)
+		if j_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return false
+		}
+		if sub == "fmt" {
+			fmt_dir = sub_path
+		}
+		defer if sub != "fmt" {
+			delete(sub_path, allocator)
+		}
+
+		if !os.exists(sub_path) {
+			if mk_err := os.make_directory(sub_path); mk_err != nil && mk_err != .Exist {
+				_write_err_line(io_ctx.stderr, "error: failed to create directory '", sub_path, "': ", os.error_string(mk_err))
+				return false
+			}
+		} else if !os.is_directory(sub_path) {
+			_write_err_line(io_ctx.stderr, "error: '", sub_path, "' exists and is not a directory")
+			return false
+		}
+	}
+
+	Order_Template_Spec :: struct {
+		filename:    string,
+		rel_subpath: string,
+		embedded:    string,
+	}
+
+	specs := [2]Order_Template_Spec{
+		{
+			filename    = "css-order.toml",
+			rel_subpath = "fmt/css-order.toml",
+			embedded    = config.default_css_order_template(),
+		},
+		{
+			filename    = "import-order.toml",
+			rel_subpath = "fmt/import-order.toml",
+			embedded    = config.default_import_order_template(),
+		},
+	}
+
+	for spec in specs {
+		dst_path, j_err := os.join_path({fmt_dir, spec.filename}, allocator)
+		if j_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return false
+		}
+		defer delete(dst_path, allocator)
+
+		// Never overwrite existing .mimir/fmt/*.toml unless --force is passed.
+		if os.exists(dst_path) && !force {
+			continue
+		}
+
+		tpl_raw, tpl_owned := config.load_central_template(spec.rel_subpath, spec.embedded, allocator)
+		defer if tpl_owned {
+			delete(tpl_raw, allocator)
+		}
+
+		stamped, stamp_err := config.stamp_managed_template(tpl_raw, allocator)
+		if stamp_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return false
+		}
+		defer delete(stamped, allocator)
+
+		if w_err := os.write_entire_file(dst_path, stamped); w_err != nil {
+			_write_err_line(io_ctx.stderr, "error: failed to write '", dst_path, "': ", os.error_string(w_err))
+			return false
+		}
+	}
+
+	return true
 }

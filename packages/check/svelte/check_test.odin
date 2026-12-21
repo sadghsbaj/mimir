@@ -798,3 +798,184 @@ export function fmtItem(it: Item): string { return it.name; }
 		}
 	}
 }
+
+@(test)
+test_e2e_svelte_562_mount_real_world :: proc(t: ^testing.T) {
+	pkg_json := `{
+  "name": "svelte",
+  "version": "5.62.0",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": { "types": "./types/index.d.ts" }
+  }
+}`
+	svelte_dts := `declare module 'svelte' {
+	export interface ComponentInternals {
+		[key: string]: any;
+	}
+	export interface ComponentConstructorOptions<Props extends Record<string, any> = Record<string, any>> {
+		target: Element | Document | ShadowRoot;
+		anchor?: Element;
+		props?: Props;
+		context?: Map<any, any>;
+		hydrate?: boolean;
+		intro?: boolean;
+		$$inline?: boolean;
+	}
+	export class SvelteComponent<
+		Props extends Record<string, any> = Record<string, any>,
+		Events extends Record<string, any> = any,
+		Slots extends Record<string, any> = any
+	> {
+		[prop: string]: any;
+		constructor(options: ComponentConstructorOptions<Props>);
+		$destroy(): void;
+		$on<K extends Extract<keyof Events, string>>(
+			type: K,
+			callback: ((e: Events[K]) => void) | null | undefined
+		): () => void;
+		$set(props: Partial<Props>): void;
+		$$prop_def: Props;
+		$$events_def: Events;
+		$$slot_def: Slots;
+	}
+	export type ComponentType<Component extends SvelteComponent = SvelteComponent> = new (
+		options: ComponentConstructorOptions<
+			Component extends SvelteComponent<infer Props> ? Props : never
+		>
+	) => Component;
+	export interface Component<
+		Props extends Record<string, any> = {},
+		Exports extends Record<string, any> = {},
+		Bindings extends keyof Props | '' = string
+	> {
+		(this: void, internals: ComponentInternals, props: Props): Exports;
+		element?: typeof HTMLElement;
+		z_$$bindings?: Bindings;
+	}
+	export interface MountOptions<
+		Props extends Record<string, any> = Record<string, any>,
+		Renderer = undefined
+	> {
+		target: Document | Element | ShadowRoot;
+		anchor?: Node;
+		props?: Props;
+		events?: Record<string, (e: any) => any>;
+		context?: Map<any, any>;
+		intro?: boolean;
+		transformError?: (error: unknown) => unknown;
+		renderer?: Renderer;
+	}
+	export function mount<
+		Props extends Record<string, any>,
+		Exports extends Record<string, any>,
+		Renderer = undefined
+	>(
+		component: ComponentType<SvelteComponent<Props>> | Component<Props, Exports, any>,
+		options: MountOptions<Props, Renderer>
+	): Exports;
+}
+`
+	app_svelte := `<script lang="ts">
+	let count = $state(0);
+</script>
+<button onclick={() => (count += 1)}>{count}</button>
+`
+	main_ts := `import { mount } from "svelte";
+import App from "./App.svelte";
+
+const app = mount(App, {
+	target: document.getElementById("app")!,
+});
+export default app;
+`
+	files := [?]program.Memory_File{
+		{path = "/ws/node_modules/svelte/package.json", content = pkg_json},
+		{path = "/ws/node_modules/svelte/types/index.d.ts", content = svelte_dts},
+		{path = "/ws/src/App.svelte", content = app_svelte},
+		{path = "/ws/src/main.ts", content = main_ts},
+	}
+	roots := [2]string{"/ws/src/main.ts", "/ws/src/App.svelte"}
+
+	// Test both skip_lib_check = false AND skip_lib_check = true (zero T3136/T3143/T3144 errors)!
+	for skip in ([2]bool{false, true}) {
+		opts := default_svelte_check_options()
+		opts.load.options.skip_lib_check = skip
+		res := check_svelte_memory(files[:], roots[:], opts, context.allocator)
+		defer svelte_check_result_destroy(&res)
+
+		if !res.ok {
+			for d in res.diags.items {
+				path, _, _ := svelte_original_source(res.prog, d.source_id)
+				testing.expect(t, false, fmt.tprintf("skip_lib_check=%v diag: file=%s code=%v tag=%s expected=%q found=%q hint=%q", skip, path, d.code, d.tag, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expectf(t, res.ok && !res.has_errors, "Svelte 5.62 mount(App, target) failed with skip_lib_check=%v", skip)
+	}
+
+	// Also verify type-alias MountOptions<Props, Renderer = undefined> (exact Svelte 5.62 .d.ts shape) with skip_lib_check = true.
+	svelte_type_alias_dts := strings.concatenate({
+		`declare module 'svelte' {
+	export interface ComponentInternals { [key: string]: any; }
+	export interface ComponentConstructorOptions<Props extends Record<string, any> = Record<string, any>> {
+		target: Element | Document | ShadowRoot;
+		props?: Props;
+	}
+	export class SvelteComponent<
+		Props extends Record<string, any> = Record<string, any>,
+		Events extends Record<string, any> = any,
+		Slots extends Record<string, any> = any
+	> {
+		[prop: string]: any;
+		constructor(options: ComponentConstructorOptions<Props>);
+		$set(props: Partial<Props>): void;
+		$$prop_def: Props;
+		$$events_def: Events;
+		$$slot_def: Slots;
+	}
+	export type ComponentType<Component extends SvelteComponent = SvelteComponent> = new (
+		options: ComponentConstructorOptions<Component extends SvelteComponent<infer Props> ? Props : never>
+	) => Component;
+	export interface Component<
+		Props extends Record<string, any> = {},
+		Exports extends Record<string, any> = {},
+		Bindings extends keyof Props | '' = string
+	> {
+		(this: void, internals: ComponentInternals, props: Props): Exports;
+	}
+	export type MountOptions<
+		Props extends Record<string, any> = Record<string, any>,
+		Renderer = undefined
+	> = {
+		target: Document | Element | ShadowRoot;
+		anchor?: Node;
+		intro?: boolean;
+		renderer?: Renderer;
+	} & (Record<string, never> extends Props ? { props?: Props } : { props: Props });
+	export function mount<
+		Props extends Record<string, any>,
+		Exports extends Record<string, any>,
+		Renderer = undefined
+	>(
+		component: ComponentType<SvelteComponent<Props>> | Component<Props, Exports, any>,
+		options: MountOptions<Props, Renderer>
+	): Exports;
+}
+`,
+	}, context.allocator)
+	defer delete(svelte_type_alias_dts, context.allocator)
+
+	files_alias := files
+	files_alias[1].content = svelte_type_alias_dts
+	opts_alias := default_svelte_check_options()
+	opts_alias.load.options.skip_lib_check = true
+	res_alias := check_svelte_memory(files_alias[:], roots[:], opts_alias, context.allocator)
+	defer svelte_check_result_destroy(&res_alias)
+	if !res_alias.ok {
+		for d in res_alias.diags.items {
+			path, _, _ := svelte_original_source(res_alias.prog, d.source_id)
+			testing.expect(t, false, fmt.tprintf("type-alias MountOptions diag: file=%s code=%v tag=%s expected=%q found=%q", path, d.code, d.tag, d.expected, d.found))
+		}
+	}
+	testing.expect(t, res_alias.ok && !res_alias.has_errors, "Svelte 5.62 type-alias MountOptions with skip_lib_check=true must pass cleanly")
+}

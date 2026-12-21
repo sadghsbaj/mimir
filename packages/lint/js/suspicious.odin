@@ -580,3 +580,579 @@ _check_duplicate_imports_in_stmts :: proc(l: ^_Linter, stmts: []ast.Stmt) {
 		}
 	}
 }
+
+// =============================================================================
+// Rule 34: `no-non-null-assertion` (X12010)
+// =============================================================================
+
+@(private = "package")
+_check_no_non_null_assertion :: proc(l: ^_Linter, expr: ^ast.Ts_Non_Null_Expr) {
+	if !(.No_Non_Null_Assertion in l.enabled) || expr == nil {
+		return
+	}
+	_emit_diag(
+		l,
+		.No_Non_Null_Assertion,
+		expr.span,
+		expected = "explicit null narrowing or optional chaining",
+		found    = "!",
+		hint     = "avoid non-null assertion (!); narrow the value explicitly",
+	)
+}
+
+// =============================================================================
+// Rule 35: `prefer-const` (X12011)
+// =============================================================================
+
+@(private = "package")
+_check_prefer_const :: proc(
+	l: ^_Linter,
+	decl: ^ast.Variable_Declaration,
+	is_for_in_or_of: bool,
+	is_exported: bool,
+) {
+	if !(.Prefer_Const in l.enabled) || decl == nil || decl.kind != .Let || l.sem == nil {
+		return
+	}
+	// FP GUARD: Never flag ambient `declare let` or `.d.ts` declarations.
+	if decl.declare || l.ambient_depth > 0 || l.is_dts {
+		return
+	}
+	// FP GUARD: Svelte 4 `export let prop` in embedded component scripts MUST stay `let`.
+	if is_exported && l.opts.is_embedded {
+		return
+	}
+	if len(decl.declarations) == 0 {
+		return
+	}
+
+	binding_count := 0
+	for &vd in decl.declarations {
+		// FP GUARD: Uninitialized `let x;` (outside for-in/for-of) cannot be `const`.
+		if !is_for_in_or_of && vd.init == nil {
+			return
+		}
+		// FP GUARD: Svelte 5 reactive rune declarations ($state, $props, $bindable, $derived) require `let`.
+		if vd.init != nil && _is_svelte_rune_init(vd.init) {
+			return
+		}
+		count, all_const_safe := _pattern_all_bindings_never_reassigned(l, vd.binding)
+		if !all_const_safe {
+			return
+		}
+		binding_count += count
+	}
+
+	if binding_count == 0 {
+		return
+	}
+
+	kw_span := sp.from_bounds(decl.span.start, decl.span.start + 3)
+	has_fix := false
+	if kw_text, ok := _src_slice(l, kw_span); ok && kw_text == "let" {
+		has_fix = true
+	}
+
+	_emit_diag(
+		l,
+		.Prefer_Const,
+		kw_span if has_fix else decl.span,
+		expected        = "const",
+		found           = "let",
+		hint            = "variable is never reassigned; use const instead of let",
+		has_fix         = has_fix,
+		fix_span        = kw_span,
+		fix_replacement = "const",
+		fix_safety      = .Safe,
+	)
+}
+
+@(private = "file", require_results)
+_is_svelte_rune_init :: proc "contextless" (expr: ast.Expr) -> bool {
+	e := expr
+	for e != nil {
+		#partial switch v in e {
+		case ^ast.Paren_Expr:
+			e = v.expression if v != nil else nil
+		case ^ast.Ts_As_Expr:
+			e = v.expression if v != nil else nil
+		case ^ast.Ts_Satisfies_Expr:
+			e = v.expression if v != nil else nil
+		case ^ast.Ts_Type_Assertion:
+			e = v.expression if v != nil else nil
+		case ^ast.Ts_Non_Null_Expr:
+			e = v.expression if v != nil else nil
+		case:
+			call, is_call := e.(^ast.Call_Expr)
+			if !is_call || call == nil {
+				return false
+			}
+			callee := ast.expr_without_parens(call.callee)
+			#partial switch c in callee {
+			case ^ast.Ident_Ref:
+				return c != nil && _is_svelte_rune_name(c.name)
+			case ^ast.Static_Member_Expr:
+				if c != nil {
+					if obj, ok := ast.expr_without_parens(c.object).(^ast.Ident_Ref); ok && obj != nil {
+						return _is_svelte_rune_name(obj.name)
+					}
+				}
+			}
+			return false
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_svelte_rune_name :: #force_inline proc "contextless" (name: string) -> bool {
+	switch name {
+	case "$state", "$props", "$bindable", "$derived":
+		return true
+	}
+	return false
+}
+
+// Return (binding_count, true) iff every Binding_Ident in `pat` has a valid symbol with 0 `.Write` references
+// and no direct `eval` in its declaring scope.
+@(private = "file", require_results)
+_pattern_all_bindings_never_reassigned :: proc "contextless" (
+	l: ^_Linter,
+	pat: ast.Binding_Pattern,
+) -> (
+	count: int,
+	safe: bool,
+) {
+	if pat == nil {
+		return 0, true
+	}
+	switch p in pat {
+	case ^ast.Invalid_Binding:
+		return 0, false
+	case ^ast.Binding_Ident:
+		if p == nil || syntax.symbol_id_is_none(p.symbol_id) {
+			return 0, false
+		}
+		sc := &l.sem.scoping
+		scope_id := semantic.scoping_symbol_scope(sc, p.symbol_id)
+		if !syntax.scope_id_is_none(scope_id) {
+			if .Direct_Eval in semantic.scoping_scope_flags(sc, scope_id) {
+				return 0, false
+			}
+		}
+		refs := semantic.scoping_symbol_resolved_references(sc, p.symbol_id)
+		for ref_id in refs {
+			if .Write in semantic.scoping_reference_flags(sc, ref_id) {
+				return 0, false
+			}
+		}
+		return 1, true
+	case ^ast.Object_Pattern:
+		if p == nil {
+			return 0, false
+		}
+		total := 0
+		for &prop in p.properties {
+			c, ok := _pattern_all_bindings_never_reassigned(l, prop.value)
+			if !ok {
+				return 0, false
+			}
+			total += c
+		}
+		if p.rest != nil {
+			c, ok := _pattern_all_bindings_never_reassigned(l, p.rest.argument)
+			if !ok {
+				return 0, false
+			}
+			total += c
+		}
+		return total, true
+	case ^ast.Array_Pattern:
+		if p == nil {
+			return 0, false
+		}
+		total := 0
+		for elem in p.elements {
+			if bp, ok := elem.(ast.Binding_Pattern); ok {
+				c, b_ok := _pattern_all_bindings_never_reassigned(l, bp)
+				if !b_ok {
+					return 0, false
+				}
+				total += c
+			}
+		}
+		if p.rest != nil {
+			c, ok := _pattern_all_bindings_never_reassigned(l, p.rest.argument)
+			if !ok {
+				return 0, false
+			}
+			total += c
+		}
+		return total, true
+	case ^ast.Assignment_Pattern:
+		if p == nil {
+			return 0, false
+		}
+		return _pattern_all_bindings_never_reassigned(l, p.left)
+	}
+	return 0, false
+}
+
+// =============================================================================
+// Rule 36: `no-console` (X12012)
+// =============================================================================
+
+@(private = "package")
+_check_no_console :: proc(l: ^_Linter, call: ^ast.Call_Expr) {
+	if !(.No_Console in l.enabled) || call == nil {
+		return
+	}
+	callee := ast.expr_without_parens(call.callee)
+	obj: ast.Expr = nil
+	method := ""
+	#partial switch c in callee {
+	case ^ast.Static_Member_Expr:
+		if c == nil {
+			return
+		}
+		obj = c.object
+		method = c.property.name
+	case ^ast.Computed_Member_Expr:
+		if c == nil {
+			return
+		}
+		m, ok := _static_string_expr(c.expression)
+		if !ok {
+			return
+		}
+		obj = c.object
+		method = m
+	case:
+		return
+	}
+
+	// FP GUARD: Allow `console.warn` and `console.error` by default.
+	if !_is_disallowed_console_method(method) {
+		return
+	}
+
+	obj_u := ast.expr_without_parens(obj)
+	#partial switch o in obj_u {
+	case ^ast.Ident_Ref:
+		if o == nil || o.name != "console" {
+			return
+		}
+		// FP GUARD: Skip locally shadowed `console` variable.
+		if l.sem != nil && !syntax.reference_id_is_none(o.reference_id) {
+			if !syntax.symbol_id_is_none(semantic.scoping_reference_symbol(&l.sem.scoping, o.reference_id)) {
+				return
+			}
+		}
+	case ^ast.Static_Member_Expr:
+		if o == nil || o.property.name != "console" {
+			return
+		}
+		base_id, is_id := ast.expr_without_parens(o.object).(^ast.Ident_Ref)
+		if !is_id || base_id == nil || base_id.name != "globalThis" {
+			return
+		}
+	case:
+		return
+	}
+
+	_emit_diag(
+		l,
+		.No_Console,
+		call.span,
+		expected = "structured logger or console.warn/console.error",
+		found    = method,
+		hint     = "avoid debug console calls in production code (console.warn and console.error are allowed)",
+	)
+}
+
+@(private = "file", require_results)
+_is_disallowed_console_method :: #force_inline proc "contextless" (name: string) -> bool {
+	switch name {
+	case "log", "debug", "info", "trace", "dir", "table", "time", "timeEnd":
+		return true
+	}
+	return false
+}
+
+// =============================================================================
+// Rule 37: `explicit-function-return-type` (X12013)
+// =============================================================================
+
+@(private = "package")
+_check_explicit_fn_decl_return_type :: proc(l: ^_Linter, fn: ^ast.Function_Node) {
+	if !l.is_ts || !(.Explicit_Function_Return_Type in l.enabled) || fn == nil {
+		return
+	}
+	if fn.kind != .Declaration || fn.name == nil || fn.return_type != nil {
+		return
+	}
+	if l.is_dts || l.ambient_depth > 0 || (.Declare in fn.flags) || fn.body == nil {
+		return
+	}
+	if _fn_body_is_exempt_return(fn.body) {
+		return
+	}
+	_emit_diag(
+		l,
+		.Explicit_Function_Return_Type,
+		fn.name.span,
+		expected = "explicit return type annotation",
+		found    = fn.name.name,
+		hint     = "missing explicit return type on function declaration",
+	)
+}
+
+@(private = "package")
+_check_explicit_method_return_type :: proc(l: ^_Linter, method: ^ast.Method_Definition) {
+	if !l.is_ts || !(.Explicit_Function_Return_Type in l.enabled) || method == nil || method.value == nil {
+		return
+	}
+	// FP GUARD: `constructor` and `set` accessors cannot have return type annotations in TypeScript.
+	if method.kind == .Constructor || method.kind == .Set {
+		return
+	}
+	if l.is_dts || l.ambient_depth > 0 || (.Declare in method.flags) || (.Abstract in method.flags) {
+		return
+	}
+	fn := method.value
+	if fn.return_type != nil || fn.body == nil {
+		return
+	}
+	if _fn_body_is_exempt_return(fn.body) {
+		return
+	}
+	_emit_diag(
+		l,
+		.Explicit_Function_Return_Type,
+		ast.property_key_span(method.key),
+		expected = "explicit return type annotation",
+		hint     = "missing explicit return type on class method",
+	)
+}
+
+@(private = "package")
+_check_explicit_var_fn_return_type :: proc(l: ^_Linter, decl: ^ast.Variable_Declaration, is_for_in_or_of: bool) {
+	if !l.is_ts || !(.Explicit_Function_Return_Type in l.enabled) || decl == nil || is_for_in_or_of {
+		return
+	}
+	// Only enforce on top-level / exported variable function declarations (never inline local helpers/callbacks).
+	if l.fn_depth > 0 || l.is_dts || l.ambient_depth > 0 || decl.declare {
+		return
+	}
+	for &vd in decl.declarations {
+		// FP GUARD: Variable already has explicit type annotation (`const f: MyFn = (x) => x + 1`).
+		if vd.type_annotation != nil || vd.init == nil {
+			continue
+		}
+		id, is_id := vd.binding.(^ast.Binding_Ident)
+		if !is_id || id == nil {
+			continue
+		}
+		// FP GUARD: Unwrap ONLY Parens (NOT `satisfies` / `as` / IIFE `Call_Expr`).
+		init_u := ast.expr_without_parens(vd.init)
+		#partial switch fn in init_u {
+		case ^ast.Arrow_Function_Expr:
+			if fn == nil || fn.return_type != nil {
+				continue
+			}
+			if _arrow_body_is_exempt_return(fn.body) {
+				continue
+			}
+			_emit_diag(
+				l,
+				.Explicit_Function_Return_Type,
+				id.span,
+				expected = "explicit return type annotation",
+				found    = id.name,
+				hint     = "missing explicit return type on arrow function",
+			)
+		case ^ast.Function_Node:
+			if fn == nil || fn.return_type != nil || fn.body == nil {
+				continue
+			}
+			if _fn_body_is_exempt_return(fn.body) {
+				continue
+			}
+			_emit_diag(
+				l,
+				.Explicit_Function_Return_Type,
+				id.span,
+				expected = "explicit return type annotation",
+				found    = id.name,
+				hint     = "missing explicit return type on function expression",
+			)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_arrow_body_is_exempt_return :: proc "contextless" (body: ast.Arrow_Function_Body) -> bool {
+	switch b in body {
+	case ^ast.Function_Body:
+		return _fn_body_is_exempt_return(b)
+	case ast.Expr:
+		return _expr_is_exempt_return(b)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_fn_body_is_exempt_return :: proc "contextless" (body: ^ast.Function_Body) -> bool {
+	if body == nil || len(body.statements) != 1 {
+		return false
+	}
+	ret, ok := body.statements[0].(^ast.Return_Stmt)
+	if !ok || ret == nil || ret.argument == nil {
+		return false
+	}
+	return _expr_is_exempt_return(ret.argument)
+}
+
+@(private = "file", require_results)
+_expr_is_exempt_return :: proc "contextless" (expr: ast.Expr) -> bool {
+	u := ast.expr_without_parens(expr)
+	// FP GUARD: Higher-order function returning an arrow or function expression directly.
+	#partial switch v in u {
+	case ^ast.Arrow_Function_Expr, ^ast.Function_Node:
+		return v != nil
+	case ^ast.Ts_As_Expr:
+		// FP GUARD: Direct `as const` expression return (`() => ({ a: 1 } as const)`).
+		if v != nil {
+			if ref, is_ref := v.type_annotation.(^ast.Ts_Type_Reference); is_ref && ref != nil {
+				return ref.qualified == nil && ref.type_arguments == nil && ref.ident.name == "const"
+			}
+		}
+	}
+	return false
+}
+
+// =============================================================================
+// Rule 38: `prefer-node-protocol` (X12014)
+// =============================================================================
+
+@(private = "package")
+_check_prefer_node_protocol_lit :: proc(l: ^_Linter, lit: ^ast.String_Literal) {
+	if !(.Prefer_Node_Protocol in l.enabled) || lit == nil {
+		return
+	}
+	spec, ok := _string_lit_value(lit)
+	if !ok || !is_bare_node_builtin(spec) {
+		return
+	}
+	_emit_prefer_node_protocol(l, spec, lit.span)
+}
+
+@(private = "package")
+_check_prefer_node_protocol_expr :: proc(l: ^_Linter, expr: ast.Expr) {
+	if !(.Prefer_Node_Protocol in l.enabled) || expr == nil {
+		return
+	}
+	u := ast.expr_without_parens(expr)
+	#partial switch v in u {
+	case ^ast.String_Literal:
+		_check_prefer_node_protocol_lit(l, v)
+	case ^ast.Template_Literal:
+		if v != nil && len(v.expressions) == 0 && len(v.quasis) == 1 {
+			if spec, ok := _static_string_expr(u); ok && is_bare_node_builtin(spec) {
+				_emit_prefer_node_protocol(l, spec, v.span)
+			}
+		}
+	}
+}
+
+@(private = "package")
+_check_prefer_node_protocol_require :: proc(l: ^_Linter, call: ^ast.Call_Expr) {
+	if !(.Prefer_Node_Protocol in l.enabled) || call == nil || len(call.arguments) != 1 {
+		return
+	}
+	callee, is_id := ast.expr_without_parens(call.callee).(^ast.Ident_Ref)
+	if !is_id || callee == nil || callee.name != "require" {
+		return
+	}
+	arg0, is_expr := ast.argument_as_expr(call.arguments[0])
+	if !is_expr {
+		return
+	}
+	_check_prefer_node_protocol_expr(l, arg0)
+}
+
+@(private = "file")
+_emit_prefer_node_protocol :: proc(l: ^_Linter, spec: string, lit_span: sp.Span) {
+	has_fix := false
+	fix_span := sp.SPAN_NONE
+	if sp.is_valid(lit_span) && lit_span.end >= lit_span.start + 2 {
+		if raw, ok := _src_slice(l, lit_span); ok && len(raw) >= 2 {
+			q := raw[0]
+			if q == '"' || q == '\'' || q == '`' {
+				has_fix = true
+				fix_span = sp.empty_at(lit_span.start + 1)
+			}
+		}
+	}
+
+	expected_str := "node:<builtin>"
+	if built, b_ok := _scratch_concat3(l, "node:", spec, ""); b_ok {
+		expected_str = built
+	}
+
+	_emit_diag(
+		l,
+		.Prefer_Node_Protocol,
+		lit_span,
+		expected        = expected_str,
+		found           = spec,
+		hint            = "use the node: protocol prefix when importing Node.js built-in modules",
+		has_fix         = has_fix,
+		fix_span        = fix_span,
+		fix_replacement = "node:",
+		fix_safety      = .Safe,
+	)
+}
+
+// =============================================================================
+// Rule 39: `no-useless-promise-resolve-reject` (X12015)
+// =============================================================================
+
+@(private = "package")
+_check_useless_promise_resolve_reject :: proc(l: ^_Linter, expr: ast.Expr) {
+	if !(.No_Useless_Promise_Resolve_Reject in l.enabled) || !l.in_async_fn || expr == nil {
+		return
+	}
+	call, ok := ast.expr_without_parens(expr).(^ast.Call_Expr)
+	if !ok || call == nil || call.optional {
+		return
+	}
+	sm, is_sm := ast.expr_without_parens(call.callee).(^ast.Static_Member_Expr)
+	if !is_sm || sm == nil || sm.optional {
+		return
+	}
+	obj, is_id := ast.expr_without_parens(sm.object).(^ast.Ident_Ref)
+	if !is_id || obj == nil || obj.name != "Promise" {
+		return
+	}
+
+	if sm.property.name == "resolve" {
+		_emit_diag(
+			l,
+			.No_Useless_Promise_Resolve_Reject,
+			call.span,
+			expected = "direct return value",
+			found    = "Promise.resolve()",
+			hint     = "async functions wrap return values in a Promise automatically; return the value directly",
+		)
+	} else if sm.property.name == "reject" {
+		_emit_diag(
+			l,
+			.No_Useless_Promise_Resolve_Reject,
+			call.span,
+			expected = "throw expression",
+			found    = "Promise.reject()",
+			hint     = "async functions reject automatically when throwing; throw the error directly",
+		)
+	}
+}

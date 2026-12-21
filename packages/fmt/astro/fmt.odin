@@ -6,8 +6,11 @@ import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
+import fmt_css "mimir_fmt:css"
 import fhtml "mimir_fmt:html"
 import ir "mimir_fmt:ir"
+import fmt_js "mimir_fmt:js"
+import fmt_order "mimir_fmt:order"
 import astro "../../astro"
 
 @(private = "file")
@@ -17,6 +20,8 @@ MAX_FMT_DEPTH :: u32(512)
 Formatter :: struct {
 	b:               ^ir.Doc_Builder,
 	scratch:         ^arena.Arena,
+	css_order:       ^fmt_order.Css_Order_Config,
+	import_order:    ^fmt_js.Import_Order_Config,
 	src:             string,
 	opts:            ir.Format_Options,
 	embedded:        ir.Embedded_Hook,
@@ -70,6 +75,8 @@ format_astro :: proc(
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
 	scratch_arena: ^arena.Arena = nil,
+	css_order: ^fmt_order.Css_Order_Config = nil,
+	import_order: ^fmt_js.Import_Order_Config = nil,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		return ir.Format_Result{ok = false}
@@ -162,11 +169,13 @@ format_astro :: proc(
 	}
 
 	f := Formatter{
-		b        = &b,
-		scratch  = active_scratch,
-		src      = src,
-		opts     = eff_opts,
-		embedded = embedded,
+		b            = &b,
+		scratch      = active_scratch,
+		css_order    = css_order,
+		import_order = import_order,
+		src          = src,
+		opts         = eff_opts,
+		embedded     = embedded,
 	}
 	emit_document(&f, doc)
 
@@ -294,8 +303,29 @@ emit_frontmatter :: proc(f: ^Formatter, fm: ^astro.Frontmatter) {
 		return
 	}
 
-	if f.embedded.proc_ != nil {
-		formatted, ok := f.embedded.proc_(f.embedded.user_data, .TSX, fm.raw, f.opts, f.scratch)
+	if f.embedded.proc_ != nil || f.import_order != nil {
+		formatted: string
+		ok: bool
+		if f.embedded.proc_ != nil {
+			formatted, ok = f.embedded.proc_(f.embedded.user_data, .TSX, fm.raw, f.opts, f.scratch)
+		} else {
+			tsx_desc := source.Source_Descriptor{
+				language    = .TypeScript,
+				module_kind = .Module,
+				host        = .JSX,
+				extension   = .TSX,
+				features    = {.TypeScript, .JSX},
+			}
+			res := fmt_js.format_js(
+				fm.raw,
+				tsx_desc,
+				f.opts,
+				out_arena    = f.scratch,
+				alloc        = arena.allocator(f.scratch),
+				import_order = f.import_order,
+			)
+			formatted, ok = res.output, res.ok
+		}
 		if ok {
 			trimmed := trim_edge_blank_lines(formatted)
 			ir.doc_text(b, "---")
@@ -882,7 +912,7 @@ emit_script_block :: proc(f: ^Formatter, blk: ^astro.Script_Block) {
 	}
 
 	lang, should_format := detect_script_lang(blk)
-	if should_format && f.embedded.proc_ != nil {
+	if should_format && _can_format_embedded(f, lang) {
 		if emit_embedded_body(f, lang, blk.raw, "script") {
 			return
 		}
@@ -908,7 +938,7 @@ emit_style_block :: proc(f: ^Formatter, blk: ^astro.Style_Block) {
 		return
 	}
 
-	if should_format_style_block(blk) && f.embedded.proc_ != nil {
+	if should_format_style_block(blk) && _can_format_embedded(f, .CSS) {
 		if emit_embedded_body(f, .CSS, blk.raw, "style") {
 			return
 		}
@@ -916,6 +946,20 @@ emit_style_block :: proc(f: ^Formatter, blk: ^astro.Style_Block) {
 
 	emit_verbatim_raw(f.b, blk.raw)
 	emit_close_tag(f.b, "style")
+}
+
+@(private = "file", require_results)
+_can_format_embedded :: proc "contextless" (f: ^Formatter, lang: ir.Embedded_Lang) -> bool {
+	if f.embedded.proc_ != nil {
+		return true
+	}
+	if lang == .CSS && f.css_order != nil {
+		return true
+	}
+	if (lang == .JS || lang == .TS) && f.import_order != nil {
+		return true
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -931,7 +975,36 @@ emit_embedded_body :: proc(
 	sub_opts := f.opts
 	sub_opts.line_width = u16(max(avail, i32(ir.MIN_LINE_WIDTH)))
 
-	formatted, ok := f.embedded.proc_(f.embedded.user_data, lang, raw_body, sub_opts, f.scratch)
+	formatted: string
+	ok: bool
+	if f.embedded.proc_ != nil {
+		formatted, ok = f.embedded.proc_(f.embedded.user_data, lang, raw_body, sub_opts, f.scratch)
+	} else if lang == .CSS && f.css_order != nil {
+		res := fmt_css.format_css(
+			raw_body,
+			sub_opts,
+			out_arena = f.scratch,
+			alloc     = arena.allocator(f.scratch),
+			css_order = f.css_order,
+		)
+		formatted, ok = res.output, res.ok
+	} else if (lang == .JS || lang == .TS) && f.import_order != nil {
+		desc := source.Source_Descriptor{
+			language    = .TypeScript if lang == .TS else .JavaScript,
+			module_kind = .Module,
+			extension   = .TS if lang == .TS else .JS,
+			features    = {.TypeScript} if lang == .TS else {},
+		}
+		res := fmt_js.format_js(
+			raw_body,
+			desc,
+			sub_opts,
+			out_arena    = f.scratch,
+			alloc        = arena.allocator(f.scratch),
+			import_order = f.import_order,
+		)
+		formatted, ok = res.output, res.ok
+	}
 	if !ok {
 		return false
 	}

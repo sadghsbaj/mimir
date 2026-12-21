@@ -143,7 +143,7 @@ FMT_TRAILING_COMMAS_VALUES := [2]string{"all", "none"}
 FMT_HTML_WHITESPACE_VALUES := [3]string{"css", "strict", "ignore"}
 
 @(private = "file")
-FMT_FIELDS := [7]Field_Spec{
+FMT_FIELDS := [9]Field_Spec{
 	{
 		name              = "line_width",
 		kind              = .Int,
@@ -203,6 +203,20 @@ FMT_FIELDS := [7]Field_Spec{
 		allow_in_override = true,
 		allowed           = FMT_HTML_WHITESPACE_VALUES[:],
 		desc              = "HTML/Svelte/Astro whitespace sensitivity mode",
+	},
+	{
+		name              = "import_order",
+		kind              = .String,
+		required          = true,
+		allow_in_override = true,
+		desc              = `relative .toml path or "" to disable`,
+	},
+	{
+		name              = "css_order",
+		kind              = .String,
+		required          = true,
+		allow_in_override = true,
+		desc              = `relative .toml path or "" to disable`,
 	},
 }
 

@@ -6,7 +6,10 @@ import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
+import fmt_css "mimir_fmt:css"
 import ir "mimir_fmt:ir"
+import fmt_js "mimir_fmt:js"
+import fmt_order "mimir_fmt:order"
 import html "../../html"
 
 @(private = "file")
@@ -16,6 +19,8 @@ MAX_FMT_DEPTH :: u32(512)
 Formatter :: struct {
 	b:               ^ir.Doc_Builder,
 	scratch:         ^arena.Arena,
+	css_order:       ^fmt_order.Css_Order_Config,
+	import_order:    ^fmt_js.Import_Order_Config,
 	src:             string,
 	opts:            ir.Format_Options,
 	embedded:        ir.Embedded_Hook,
@@ -66,6 +71,8 @@ format_html :: proc(
 	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 	alloc: mem.Allocator = context.allocator,
 	scratch_arena: ^arena.Arena = nil,
+	css_order: ^fmt_order.Css_Order_Config = nil,
+	import_order: ^fmt_js.Import_Order_Config = nil,
 ) -> ir.Format_Result {
 	if out_arena == nil && alloc.procedure == nil {
 		return ir.Format_Result{ok = false}
@@ -151,11 +158,13 @@ format_html :: proc(
 	}
 
 	f := Formatter{
-		b        = &b,
-		scratch  = active_scratch,
-		src      = src,
-		opts     = eff_opts,
-		embedded = embedded,
+		b            = &b,
+		scratch      = active_scratch,
+		css_order    = css_order,
+		import_order = import_order,
+		src          = src,
+		opts         = eff_opts,
+		embedded     = embedded,
 	}
 	emit_document(&f, doc)
 
@@ -538,14 +547,14 @@ emit_embedded_element :: proc(f: ^Formatter, elem: ^html.Element, tag_out: strin
 	}
 
 	lang, should_format := detect_embedded_lang(elem)
-	if should_format && f.embedded.proc_ != nil {
+	if should_format && _can_format_embedded(f, lang) {
 		body_indent := f.indent_level + 1
 		indent_cols := body_indent * u32(f.opts.indent_width)
 		avail := i32(f.opts.line_width) - i32(indent_cols)
 		sub_opts := f.opts
 		sub_opts.line_width = u16(max(avail, i32(ir.MIN_LINE_WIDTH)))
 
-		formatted, ok := f.embedded.proc_(f.embedded.user_data, lang, raw_body, sub_opts, f.scratch)
+		formatted, ok := _invoke_embedded(f, lang, raw_body, sub_opts)
 		if ok {
 			trimmed := trim_trailing_newlines(formatted)
 			if is_all_html_ws(trimmed) {
@@ -569,6 +578,70 @@ emit_embedded_element :: proc(f: ^Formatter, elem: ^html.Element, tag_out: strin
 	emit_verbatim_raw(f.b, raw_body)
 	mark_subtree_comments(f.b, elem.children)
 	emit_close_tag(f.b, tag_out)
+}
+
+@(private = "file", require_results)
+_can_format_embedded :: proc "contextless" (f: ^Formatter, lang: ir.Embedded_Lang) -> bool {
+	if f.embedded.proc_ != nil {
+		return true
+	}
+	if lang == .CSS && f.css_order != nil {
+		return true
+	}
+	if (lang == .JS || lang == .TS || lang == .JSX || lang == .TSX) && f.import_order != nil {
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_invoke_embedded :: proc(
+	f: ^Formatter,
+	lang: ir.Embedded_Lang,
+	raw_body: string,
+	sub_opts: ir.Format_Options,
+) -> (
+	formatted: string,
+	ok: bool,
+) {
+	if f.embedded.proc_ != nil {
+		return f.embedded.proc_(f.embedded.user_data, lang, raw_body, sub_opts, f.scratch)
+	}
+	if lang == .CSS && f.css_order != nil {
+		res := fmt_css.format_css(
+			raw_body,
+			sub_opts,
+			out_arena = f.scratch,
+			alloc     = arena.allocator(f.scratch),
+			css_order = f.css_order,
+		)
+		return res.output, res.ok
+	}
+	if f.import_order != nil {
+		desc: source.Source_Descriptor
+		#partial switch lang {
+		case .JS:
+			desc = source.Source_Descriptor{language = .JavaScript, module_kind = .Module, extension = .JS}
+		case .TS:
+			desc = source.Source_Descriptor{language = .TypeScript, module_kind = .Module, extension = .TS, features = {.TypeScript}}
+		case .JSX:
+			desc = source.Source_Descriptor{language = .JavaScript, module_kind = .Module, host = .JSX, extension = .JSX, features = {.JSX}}
+		case .TSX:
+			desc = source.Source_Descriptor{language = .TypeScript, module_kind = .Module, host = .JSX, extension = .TSX, features = {.TypeScript, .JSX}}
+		case:
+			return "", false
+		}
+		res := fmt_js.format_js(
+			raw_body,
+			desc,
+			sub_opts,
+			out_arena    = f.scratch,
+			alloc        = arena.allocator(f.scratch),
+			import_order = f.import_order,
+		)
+		return res.output, res.ok
+	}
+	return "", false
 }
 
 @(private = "file", require_results)

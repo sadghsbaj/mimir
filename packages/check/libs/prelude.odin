@@ -842,6 +842,25 @@ declare var Node: {
 	new (): Node;
 };
 
+interface DocumentFragment extends Node {
+	querySelector(selectors: string): Element | null;
+	querySelectorAll(selectors: string): NodeList;
+}
+declare var DocumentFragment: {
+	prototype: DocumentFragment;
+	new (): DocumentFragment;
+};
+
+interface ShadowRoot extends DocumentFragment {
+	readonly host: Element;
+	readonly mode: "open" | "closed";
+	innerHTML: string;
+}
+declare var ShadowRoot: {
+	prototype: ShadowRoot;
+	new (): ShadowRoot;
+};
+
 interface Element extends Node {
 	id: string;
 	className: string;

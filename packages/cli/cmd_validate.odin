@@ -95,6 +95,16 @@ _cmd_validate :: proc(
 			}
 		}
 
+		// Validate linked [fmt] / [overrides.fmt] css_order & import_order files (fail fast exit 2;
+		// emit non-fatal notice[X9201] to stderr when css_order omits standard CSS properties).
+		if cfg.has_fmt {
+			order_reg, order_code := _load_and_validate_fmt_orders(&cfg, io_ctx, json_mode, emit_notices = true, allocator = allocator)
+			_fmt_order_registry_destroy(&order_reg)
+			if order_code != .Ok {
+				return order_code
+			}
+		}
+
 		// Fail-fast if any unregistered `.mimir/plugins/*.odin` file exists in the project.
 		plug_errs, pe_err := make([dynamic]lint_plugin.Plugin_Load_Error, 0, 4, allocator)
 		if pe_err != .None {

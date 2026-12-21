@@ -81,7 +81,12 @@ lint_program :: proc(
 	work_alloc := arena.allocator(active_arena)
 
 	// Build semantic model lazily ONLY when sem == nil and a semantic-dependent rule is enabled.
-	need_sem := (.No_Undef in enabled_mask) || (.No_Unused_Vars in enabled_mask)
+	need_sem :=
+		(.No_Undef in enabled_mask) ||
+		(.No_Unused_Vars in enabled_mask) ||
+		(.Prefer_Const in enabled_mask) ||
+		(.No_Console in enabled_mask) ||
+		(.Throw_New_Error in enabled_mask)
 	active_sem := sem
 	local_sem: semantic.Semantic
 	if active_sem == nil && need_sem {
@@ -259,10 +264,10 @@ lint_source :: proc(
 // Internal Linter State & Rule Mask
 // =============================================================================
 
-// Dense bit_set covering all 38 JS/TS/JSX/TSX rules for O(1) per-node dispatch.
+// Dense bit_set covering all 46 JS/TS/JSX/TSX rules for O(1) per-node dispatch.
 @(private = "package")
 _JS_Rule :: enum u8 {
-	// Correctness (16)
+	// Correctness (18)
 	No_Undef,
 	No_Unreachable,
 	No_Constant_Condition,
@@ -279,6 +284,8 @@ _JS_Rule :: enum u8 {
 	No_Async_Promise_Executor,
 	No_Cond_Assign,
 	No_Empty_Character_Class,
+	No_Invalid_Remove_Event_Listener,
+	Throw_New_Error,
 	// Security (8)
 	Security_No_Eval,
 	Security_No_Redos,
@@ -288,7 +295,7 @@ _JS_Rule :: enum u8 {
 	Security_No_Proto_Pollution,
 	Security_No_Shell_Injection,
 	Security_No_Target_Blank,
-	// Suspicious (9)
+	// Suspicious (15)
 	No_Unused_Vars,
 	No_Debugger,
 	Eqeqeq,
@@ -298,6 +305,12 @@ _JS_Rule :: enum u8 {
 	No_Unused_Labels,
 	No_Shadow_Restricted_Names,
 	No_Duplicate_Imports,
+	No_Non_Null_Assertion,
+	Prefer_Const,
+	No_Console,
+	Explicit_Function_Return_Type,
+	Prefer_Node_Protocol,
+	No_Useless_Promise_Resolve_Reject,
 	// Perf (5)
 	Perf_No_Await_In_Loop,
 	Perf_No_Accumulating_Spread,
@@ -306,49 +319,59 @@ _JS_Rule :: enum u8 {
 	Perf_No_Sync_Fs_In_Async,
 }
 
+#assert(len(_JS_Rule) <= 64)
+
 @(private = "package")
 _JS_Rule_Mask :: bit_set[_JS_Rule; u64]
 
 @(private = "package")
 _JS_RULE_TO_CORE := [_JS_Rule]lint_core.Rule_Id{
-	.No_Undef                     = .No_Undef,
-	.No_Unreachable               = .No_Unreachable,
-	.No_Constant_Condition        = .No_Constant_Condition,
-	.No_Compare_Neg_Zero          = .No_Compare_Neg_Zero,
-	.Use_Isnan                    = .Use_Isnan,
-	.Valid_Typeof                 = .Valid_Typeof,
-	.No_Self_Assign               = .No_Self_Assign,
-	.No_Self_Compare              = .No_Self_Compare,
-	.No_Dupe_Keys                 = .No_Dupe_Keys,
-	.No_Dupe_Case                 = .No_Dupe_Case,
-	.No_Fallthrough               = .No_Fallthrough,
-	.No_Unsafe_Finally            = .No_Unsafe_Finally,
-	.No_Unsafe_Negation           = .No_Unsafe_Negation,
-	.No_Async_Promise_Executor    = .No_Async_Promise_Executor,
-	.No_Cond_Assign               = .No_Cond_Assign,
-	.No_Empty_Character_Class     = .No_Empty_Character_Class,
-	.Security_No_Eval             = .Security_No_Eval,
-	.Security_No_Redos            = .Security_No_Redos,
-	.Security_No_Hardcoded_Secret = .Security_No_Hardcoded_Secret,
-	.Security_No_Inner_Html       = .Security_No_Inner_Html,
-	.Security_No_Unsafe_Href      = .Security_No_Unsafe_Href,
-	.Security_No_Proto_Pollution  = .Security_No_Proto_Pollution,
-	.Security_No_Shell_Injection  = .Security_No_Shell_Injection,
-	.Security_No_Target_Blank     = .Security_No_Target_Blank,
-	.No_Unused_Vars               = .No_Unused_Vars,
-	.No_Debugger                  = .No_Debugger,
-	.Eqeqeq                       = .Eqeqeq,
-	.No_Var                       = .No_Var,
-	.No_Empty                     = .No_Empty,
-	.No_Explicit_Any              = .No_Explicit_Any,
-	.No_Unused_Labels             = .No_Unused_Labels,
-	.No_Shadow_Restricted_Names   = .No_Shadow_Restricted_Names,
-	.No_Duplicate_Imports         = .No_Duplicate_Imports,
-	.Perf_No_Await_In_Loop        = .Perf_No_Await_In_Loop,
-	.Perf_No_Accumulating_Spread  = .Perf_No_Accumulating_Spread,
-	.Perf_No_Regex_In_Loop        = .Perf_No_Regex_In_Loop,
-	.Perf_No_Delete               = .Perf_No_Delete,
-	.Perf_No_Sync_Fs_In_Async     = .Perf_No_Sync_Fs_In_Async,
+	.No_Undef                          = .No_Undef,
+	.No_Unreachable                    = .No_Unreachable,
+	.No_Constant_Condition             = .No_Constant_Condition,
+	.No_Compare_Neg_Zero               = .No_Compare_Neg_Zero,
+	.Use_Isnan                         = .Use_Isnan,
+	.Valid_Typeof                      = .Valid_Typeof,
+	.No_Self_Assign                    = .No_Self_Assign,
+	.No_Self_Compare                   = .No_Self_Compare,
+	.No_Dupe_Keys                      = .No_Dupe_Keys,
+	.No_Dupe_Case                      = .No_Dupe_Case,
+	.No_Fallthrough                    = .No_Fallthrough,
+	.No_Unsafe_Finally                 = .No_Unsafe_Finally,
+	.No_Unsafe_Negation                = .No_Unsafe_Negation,
+	.No_Async_Promise_Executor         = .No_Async_Promise_Executor,
+	.No_Cond_Assign                    = .No_Cond_Assign,
+	.No_Empty_Character_Class          = .No_Empty_Character_Class,
+	.No_Invalid_Remove_Event_Listener  = .No_Invalid_Remove_Event_Listener,
+	.Throw_New_Error                   = .Throw_New_Error,
+	.Security_No_Eval                  = .Security_No_Eval,
+	.Security_No_Redos                 = .Security_No_Redos,
+	.Security_No_Hardcoded_Secret      = .Security_No_Hardcoded_Secret,
+	.Security_No_Inner_Html            = .Security_No_Inner_Html,
+	.Security_No_Unsafe_Href           = .Security_No_Unsafe_Href,
+	.Security_No_Proto_Pollution       = .Security_No_Proto_Pollution,
+	.Security_No_Shell_Injection       = .Security_No_Shell_Injection,
+	.Security_No_Target_Blank          = .Security_No_Target_Blank,
+	.No_Unused_Vars                    = .No_Unused_Vars,
+	.No_Debugger                       = .No_Debugger,
+	.Eqeqeq                            = .Eqeqeq,
+	.No_Var                            = .No_Var,
+	.No_Empty                          = .No_Empty,
+	.No_Explicit_Any                   = .No_Explicit_Any,
+	.No_Unused_Labels                  = .No_Unused_Labels,
+	.No_Shadow_Restricted_Names        = .No_Shadow_Restricted_Names,
+	.No_Duplicate_Imports              = .No_Duplicate_Imports,
+	.No_Non_Null_Assertion             = .No_Non_Null_Assertion,
+	.Prefer_Const                      = .Prefer_Const,
+	.No_Console                        = .No_Console,
+	.Explicit_Function_Return_Type     = .Explicit_Function_Return_Type,
+	.Prefer_Node_Protocol              = .Prefer_Node_Protocol,
+	.No_Useless_Promise_Resolve_Reject = .No_Useless_Promise_Resolve_Reject,
+	.Perf_No_Await_In_Loop             = .Perf_No_Await_In_Loop,
+	.Perf_No_Accumulating_Spread       = .Perf_No_Accumulating_Spread,
+	.Perf_No_Regex_In_Loop             = .Perf_No_Regex_In_Loop,
+	.Perf_No_Delete                    = .Perf_No_Delete,
+	.Perf_No_Sync_Fs_In_Async          = .Perf_No_Sync_Fs_In_Async,
 }
 
 @(private = "file", require_results)

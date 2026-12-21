@@ -1145,6 +1145,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ""
+css_order = ""
 `
 
 @(test)
@@ -1377,6 +1379,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ""
+css_order = ""
 
 [[overrides]]
 files = ["src/legacy/**"]
@@ -1482,6 +1486,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ""
+css_order = ""
 `, alloc)
 
 	Template :: struct {
@@ -1640,6 +1646,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ""
+css_order = ""
 
 [[overrides]]
 files = ["src/nested/deep/**/*.json"]
@@ -1963,21 +1971,23 @@ test_lint_list_rules_standalone :: proc(t: ^testing.T) {
 		delete(tmp_root, alloc)
 	}
 
-	// Works in an empty directory WITHOUT mimir.toml and prints all 67 built-in rules.
+	// Works in an empty directory WITHOUT mimir.toml and prints all 75 built-in rules.
 	c := _run_capture({"lint", "--list-rules"}, tmp_root, alloc)
 	defer _capture_destroy(&c)
 	testing.expect_value(t, c.code, Exit_Code.Ok)
 	testing.expect_value(t, len(c.stderr), 0)
 	testing.expect(t, strings.has_prefix(c.stdout, "code | rule | domain | default | fix | summary\n"))
 	testing.expect(t, strings.contains(c.stdout, "X10001 | no-undef"))
+	testing.expect(t, strings.contains(c.stdout, "X12011 | prefer-const"))
+	testing.expect(t, strings.contains(c.stdout, "X12014 | prefer-node-protocol"))
 	testing.expect(t, strings.contains(c.stdout, "X15001 | ts/no-floating-promises"))
 	testing.expect(t, strings.contains(c.stdout, "X16001 | typos/no-misspelling"))
 	testing.expect(t, strings.contains(c.stdout, "X17008 | unused/unresolved-imports"))
 
-	// 1 header line + 67 rule lines = 68 lines total.
+	// 1 header line + 75 rule lines = 76 lines total.
 	lines := strings.split(strings.trim_right(c.stdout, "\n"), "\n", alloc)
 	defer delete(lines, alloc)
-	testing.expect_value(t, len(lines), 68)
+	testing.expect_value(t, len(lines), 76)
 }
 
 @(test)
@@ -2357,4 +2367,180 @@ test_redteam_lint_cli_edge_cases_and_json_determinism :: proc(t: ^testing.T) {
 		testing.expect_value(t, j4.stdout, j1.stdout)
 		testing.expect_value(t, j4.stderr, j1.stderr)
 	}
+}
+
+@(test)
+test_cli_init_fmt_sorting_and_order_diff_sync :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-fmt-order-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "app"}, alloc)
+	defer delete(proj, alloc)
+	testing.expect_value(t, os.make_directory_all(proj), nil)
+
+	// 1. `mimir init --template` creates mimir.toml, .mimir/{plugins,fmt,lint}/, and SHA-256 stamped order TOMLs.
+	tpl_path, _ := os.get_absolute_path("templates/mimir.toml", alloc)
+	defer delete(tpl_path, alloc)
+	{
+		c := _run_capture({"init", "--template", tpl_path}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+
+		for rel in ([?]string{
+			"mimir.toml",
+			".mimir/fmt/css-order.toml",
+			".mimir/fmt/import-order.toml",
+		}) {
+			p, _ := os.join_path({proj, rel}, alloc)
+			defer delete(p, alloc)
+			testing.expect(t, os.is_file(p), rel)
+		}
+		for dir_rel in ([?]string{".mimir/plugins", ".mimir/fmt", ".mimir/lint"}) {
+			p, _ := os.join_path({proj, dir_rel}, alloc)
+			defer delete(p, alloc)
+			testing.expect(t, os.is_directory(p), dir_rel)
+		}
+	}
+
+	// 2. `mimir fmt` sorts both CSS (outside-in) and TS imports (grouped + specifiers) idempotently.
+	_write_file(t, proj, {"src", "app.css"}, ".card {\n  color: red;\n  display: flex;\n  position: relative;\n}\n", alloc)
+	_write_file(t, proj, {"src", "main.ts"}, "import { b, a } from \"./local\";\nimport fs from \"node:fs\";\nexport const x = [fs, a, b];\n", alloc)
+	css_path, _ := os.join_path({proj, "src", "app.css"}, alloc)
+	defer delete(css_path, alloc)
+	ts_path, _ := os.join_path({proj, "src", "main.ts"}, alloc)
+	defer delete(ts_path, alloc)
+
+	{
+		c := _run_capture({"fmt"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+
+		css_bytes, c_err := os.read_entire_file(css_path, alloc)
+		testing.expect_value(t, c_err, nil)
+		defer delete(css_bytes, alloc)
+		css_out := string(css_bytes)
+		pos_idx := strings.index(css_out, "position:")
+		disp_idx := strings.index(css_out, "display:")
+		col_idx := strings.index(css_out, "color:")
+		testing.expect(t, pos_idx >= 0 && disp_idx > pos_idx && col_idx > disp_idx, "CSS properties must be sorted logically")
+
+		ts_bytes, t_err := os.read_entire_file(ts_path, alloc)
+		testing.expect_value(t, t_err, nil)
+		defer delete(ts_bytes, alloc)
+		ts_out := string(ts_bytes)
+		node_idx := strings.index(ts_out, "node:fs")
+		local_idx := strings.index(ts_out, "./local")
+		testing.expect(t, node_idx >= 0 && local_idx > node_idx, "node:* imports must precede sibling imports")
+		testing.expect(t, strings.contains(ts_out, "{ a, b }"), "named import specifiers must be sorted")
+	}
+
+	// 3. `mimir fmt order sync` protects customized files, `lint` emits notice[X9201], and `--merge` merges cleanly.
+	order_path, _ := os.join_path({proj, ".mimir", "fmt", "css-order.toml"}, alloc)
+	defer delete(order_path, alloc)
+	custom_order := "# user custom order\nunspecified = \"bottom\"\n\n[[group]]\nname = \"my-pos\"\nproperties = [\n  \"position\",\n  \"z-index\",\n]\n"
+	testing.expect_value(t, os.write_entire_file(order_path, custom_order), nil)
+
+	// `mimir lint` emits non-fatal notice[X9201] to stderr when css_order is outdated.
+	{
+		c := _run_capture({"lint", "--only", "rules", "src/app.css"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect(t, strings.contains(c.stderr, "notice[X9201]"))
+	}
+
+	// Default sync refuses overwrite on customized file (exit 2).
+	{
+		c := _run_capture({"fmt", "order", "sync"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	}
+
+	// `fmt order diff` reports missing properties cleanly (exit 0).
+	{
+		c := _run_capture({"fmt", "order", "diff"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "missing"))
+	}
+
+	// `fmt order sync --merge` merges missing properties while preserving `# user custom order`!
+	{
+		c := _run_capture({"fmt", "order", "sync", "--merge", "--yes"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+
+		merged_bytes, m_err := os.read_entire_file(order_path, alloc)
+		testing.expect_value(t, m_err, nil)
+		defer delete(merged_bytes, alloc)
+		testing.expect(t, strings.contains(string(merged_bytes), "# user custom order"))
+		testing.expect(t, strings.contains(string(merged_bytes), "\"my-pos\""))
+	}
+
+	// After merge, `fmt order diff` reports 0 missing!
+	{
+		c := _run_capture({"fmt", "order", "diff"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "missing=0"))
+		testing.expect(t, strings.contains(c.stdout, "ok: all standard CSS properties are present"))
+	}
+}
+
+@(test)
+test_cli_check_solution_tsconfig_references :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-sol-ts-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "vite-app"}, alloc)
+	defer delete(proj, alloc)
+
+	_write_file(t, proj, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = false
+astro = false
+jsx = false
+skip_lib_check = true
+warnings_as_errors = false
+`, alloc)
+	_write_file(t, proj, {"tsconfig.json"}, `{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.app.json" },
+    { "path": "./tsconfig.node.json" }
+  ]
+}
+`, alloc)
+	_write_file(t, proj, {"tsconfig.app.json"}, `{
+  "compilerOptions": { "strict": true, "noEmit": true },
+  "include": ["src/**/*.ts"]
+}
+`, alloc)
+	_write_file(t, proj, {"tsconfig.node.json"}, `{
+  "compilerOptions": { "strict": true, "noEmit": true },
+  "include": ["vite.config.ts"]
+}
+`, alloc)
+	_write_file(t, proj, {"src", "app.ts"}, "export const ok: number = 42;\n", alloc)
+	_write_file(t, proj, {"vite.config.ts"}, "export const port: number = \"bad\";\n", alloc)
+
+	c := _run_capture({"check"}, proj, alloc)
+	defer _capture_destroy(&c)
+	testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+	testing.expect(t, strings.contains(c.stdout, "vite.config.ts:1:"))
+	testing.expect(t, strings.contains(c.stdout, "T3131"))
 }

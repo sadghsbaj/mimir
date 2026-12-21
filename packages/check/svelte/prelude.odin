@@ -282,7 +282,7 @@ declare interface __MimirSvelteComponent<
 	readonly __props?: Props;
 	readonly __exports?: Exports;
 	readonly __bindings?: Bindings;
-	readonly __checkBinding?: (name: Bindings) => void;
+	__checkBinding?(name: Bindings): void;
 }
 
 declare const __mimir_svelte_internals: unknown;
@@ -780,7 +780,7 @@ declare module "svelte" {
 		readonly __props?: Props;
 		readonly __exports?: Exports;
 		readonly __bindings?: Bindings;
-		readonly __checkBinding?: (name: Bindings) => void;
+		__checkBinding?(name: Bindings): void;
 	}
 
 	export type ComponentProps<Comp extends Component<any, any, any>> =
@@ -789,23 +789,36 @@ declare module "svelte" {
 	export type ComponentExports<Comp extends Component<any, any, any>> =
 		Comp extends Component<any, infer Exports, any> ? Exports : never;
 
-	export interface MountOptions<Props extends Record<string, any> = Record<string, any>> {
-		target: Document | Element;
+	export interface MountOptions<
+		Props extends Record<string, any> = Record<string, any>,
+		Renderer = undefined,
+	> {
+		target: Document | Element | ShadowRoot;
 		anchor?: Node;
 		props?: Props;
 		events?: Record<string, (e: any) => any>;
 		context?: Map<any, any>;
 		intro?: boolean;
+		transformError?: (error: unknown) => unknown;
+		renderer?: Renderer;
 	}
 
-	export function mount<Props extends Record<string, any>, Exports extends Record<string, any>>(
+	export function mount<
+		Props extends Record<string, any>,
+		Exports extends Record<string, any>,
+		Renderer = undefined,
+	>(
 		component: Component<Props, Exports, any>,
-		options: MountOptions<Props>,
+		options: MountOptions<Props, Renderer>,
 	): Exports;
 	export function unmount(component: Record<string, any>, options?: { outro?: boolean }): Promise<void>;
-	export function hydrate<Props extends Record<string, any>, Exports extends Record<string, any>>(
+	export function hydrate<
+		Props extends Record<string, any>,
+		Exports extends Record<string, any>,
+		Renderer = undefined,
+	>(
 		component: Component<Props, Exports, any>,
-		options: MountOptions<Props>,
+		options: MountOptions<Props, Renderer>,
 	): Exports;
 	export function onMount(fn: () => void | (() => void) | Promise<void>): void;
 	export function onDestroy(fn: () => void): void;

@@ -312,6 +312,64 @@ SYNC_FS_METHODS := [?]string{
 	"writeFileSync",
 }
 
+// Sorted read-only table of bare Node.js core module specifiers that should use the `node:` protocol.
+// Intentionally excludes `test`, `sqlite` (node:-only built-ins where bare names may be npm/local packages)
+// and `punycode` (widely used npm userland package).
+// INVARIANT: Strictly sorted in ascending lexicographical byte order (verified in tests).
+@(rodata)
+NODE_BUILTIN_MODULES := [?]string{
+	"assert",
+	"assert/strict",
+	"async_hooks",
+	"buffer",
+	"child_process",
+	"cluster",
+	"console",
+	"crypto",
+	"dgram",
+	"diagnostics_channel",
+	"dns",
+	"dns/promises",
+	"events",
+	"fs",
+	"fs/promises",
+	"http",
+	"http2",
+	"https",
+	"inspector",
+	"inspector/promises",
+	"module",
+	"net",
+	"os",
+	"path",
+	"path/posix",
+	"path/win32",
+	"perf_hooks",
+	"process",
+	"querystring",
+	"readline",
+	"readline/promises",
+	"repl",
+	"stream",
+	"stream/consumers",
+	"stream/promises",
+	"stream/web",
+	"string_decoder",
+	"timers",
+	"timers/promises",
+	"tls",
+	"trace_events",
+	"tty",
+	"url",
+	"util",
+	"util/types",
+	"v8",
+	"vm",
+	"wasi",
+	"worker_threads",
+	"zlib",
+}
+
 @(private = "file")
 _Global_Range :: struct {
 	start: u16,
@@ -408,6 +466,36 @@ is_valid_typeof_str :: proc "contextless" (s: string) -> bool {
 		return true
 	}
 	return false
+}
+
+// Return true iff name is one of the 8 built-in ECMAScript Error constructors (`throw-new-error`).
+@(require_results)
+is_builtin_error_ctor :: proc "contextless" (name: string) -> bool {
+	switch name {
+	case "Error",
+	     "TypeError",
+	     "RangeError",
+	     "SyntaxError",
+	     "ReferenceError",
+	     "URIError",
+	     "EvalError",
+	     "AggregateError":
+		return true
+	}
+	return false
+}
+
+// Return true iff spec is a bare Node.js core module specifier without `node:` prefix (`prefer-node-protocol`).
+@(require_results)
+is_bare_node_builtin :: proc "contextless" (spec: string) -> bool {
+	if len(spec) < 2 || len(spec) > 19 {
+		return false
+	}
+	#no_bounds_check c0 := spec[0]
+	if c0 < 'a' || c0 > 'z' {
+		return false
+	}
+	return _binary_search_sorted_range(NODE_BUILTIN_MODULES[:], 0, len(NODE_BUILTIN_MODULES), spec)
 }
 
 @(private = "file", require_results)

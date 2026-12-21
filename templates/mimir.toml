@@ -20,6 +20,8 @@ quotes = "double"
 semicolons = "always"
 trailing_commas = "all"
 html_whitespace = "css"
+import_order = ".mimir/fmt/import-order.toml"
+css_order = ".mimir/fmt/css-order.toml"
 
 [lint]
 type_aware = true
