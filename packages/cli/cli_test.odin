@@ -6,6 +6,10 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
+import "mimir:arena"
+import "mimir:source"
+import sp "mimir:span"
+import json "../json"
 
 @(private = "file")
 _Run_Capture :: struct {
@@ -2204,5 +2208,153 @@ test_lint_and_validate_unknown_rule_and_plugins :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(c_lint.stdout, "X18001"), "must emit X18001 from native plugin")
 		testing.expect(t, strings.contains(c_lint.stdout, "plugin/no-forbidden-marker"))
 		testing.expect(t, strings.contains(c_lint.stdout, "FORBIDDEN marker is disallowed"))
+	}
+}
+
+@(test)
+test_redteam_lint_cli_edge_cases_and_json_determinism :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-lint-rt-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "proj"}, alloc)
+	defer delete(proj, alloc)
+
+	_write_file(t, proj, {"mimir.toml"}, _TEST_LINT_CONFIG, alloc)
+	_write_file(
+		t,
+		proj,
+		{"package.json"},
+		`{"name":"rt-cli","main":"src/index.ts","dependencies":{"unused-dep":"^1.0.0"}}` + "\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "index.ts"},
+		"import { usedVal } from \"./used\";\nimport { ok } from \"./sub/clean\";\nexport const out = usedVal + ok;\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "used.ts"},
+		"export const usedVal = 1;\nexport const unusedVal = 2;\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "sub", "clean.ts"},
+		"export const ok = 42;\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		proj,
+		{"src", "orphan.ts"},
+		"export const orphanVal = 99;\n",
+		alloc,
+	)
+	// File with quotes & backslashes in unknown-suppression token to stress strict RFC 8259 JSON escaping!
+	_write_file(
+		t,
+		proj,
+		{"src", "sub", "special_json.ts"},
+		"// mimir-lint-disable-next-line bad\"rule\\name\nexport const s = 1;\n",
+		alloc,
+	)
+
+	// 1. Nonexistent explicit path argument MUST exit 2 (`Usage_Or_Config`).
+	{
+		c := _run_capture({"lint", "src/does-not-exist.ts"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "path not found"))
+	}
+
+	// 2. Invalid `--only` values fail with exit 2; duplicate `--only rules,rules` succeeds cleanly.
+	for bad_only in ([?]string{"bogus", "rules,", ",rules"}) {
+		c := _run_capture({"lint", "--only", bad_only}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	}
+	{
+		c := _run_capture({"lint", "--only", "rules,rules", "src/sub/clean.ts"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+
+	// 3. Explicit single-file arg (`mimir lint src/sub/clean.ts`):
+	//    Must run whole-workspace unused graph (so `clean.ts` is NOT falsely marked unused!)
+	//    AND must NOT emit unrelated errors for `src/orphan.ts`, `src/used.ts`, or `package.json`!
+	{
+		c := _run_capture({"lint", "src/sub/clean.ts"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, !strings.contains(c.stdout, "orphan.ts"))
+		testing.expect(t, !strings.contains(c.stdout, "unused-dep"))
+	}
+
+	// 4. Explicit file arg `src/used.ts`: emits `unusedVal` (X17002) ONLY, zero noise from `orphan.ts` / `package.json`!
+	{
+		c := _run_capture({"lint", "src/used.ts"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect(t, strings.contains(c.stdout, "X17002"))
+		testing.expect(t, strings.contains(c.stdout, "unusedVal"))
+		testing.expect(t, !strings.contains(c.stdout, "orphan.ts"))
+		testing.expect(t, !strings.contains(c.stdout, "unused-dep"))
+	}
+
+	// 5. Explicit directory arg `src/sub` + `--json`: every line MUST parse strictly as valid RFC 8259 JSON!
+	{
+		c := _run_capture({"lint", "--json", "src/sub"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect(t, len(c.stdout) > 0)
+		testing.expect(t, strings.contains(c.stdout, "X12998"))
+		testing.expect(t, !strings.contains(c.stdout, "orphan.ts"))
+
+		j_arena: arena.Arena
+		testing.expect_value(t, arena.init(&j_arena, {mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte}), nil)
+		defer arena.destroy(&j_arena)
+
+		lines := strings.split(strings.trim_right(c.stdout, "\n"), "\n", alloc)
+		defer delete(lines, alloc)
+		testing.expect(t, len(lines) >= 1)
+		for line in lines {
+			arena.reset(&j_arena)
+			sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "out.jsonl", line, {})
+			testing.expect_value(t, sf_err, nil)
+			jres := json.parse(&j_arena, &sf, nil, json.JSON_OPTIONS_STRICT)
+			testing.expect(t, jres.doc != nil && jres.doc.has_root, "every --json line must be valid RFC 8259 JSON")
+		}
+	}
+
+	// 6. `--threads 0` vs `--threads 1` vs `--threads 4` MUST be byte-for-byte identical (compact AND JSONL)!
+	{
+		t0 := _run_capture({"lint", "--threads", "0"}, proj, alloc)
+		defer _capture_destroy(&t0)
+		t1 := _run_capture({"lint", "--threads", "1"}, proj, alloc)
+		defer _capture_destroy(&t1)
+		t4 := _run_capture({"lint", "--threads", "4"}, proj, alloc)
+		defer _capture_destroy(&t4)
+		testing.expect_value(t, t0.code, t1.code)
+		testing.expect_value(t, t4.code, t1.code)
+		testing.expect_value(t, t0.stdout, t1.stdout)
+		testing.expect_value(t, t4.stdout, t1.stdout)
+		testing.expect_value(t, t0.stderr, t1.stderr)
+		testing.expect_value(t, t4.stderr, t1.stderr)
+
+		j1 := _run_capture({"lint", "--json", "--threads", "1"}, proj, alloc)
+		defer _capture_destroy(&j1)
+		j4 := _run_capture({"lint", "--json", "--threads", "4"}, proj, alloc)
+		defer _capture_destroy(&j4)
+		testing.expect_value(t, j4.code, j1.code)
+		testing.expect_value(t, j4.stdout, j1.stdout)
+		testing.expect_value(t, j4.stderr, j1.stderr)
 	}
 }

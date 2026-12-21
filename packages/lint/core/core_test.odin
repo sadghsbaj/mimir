@@ -761,3 +761,93 @@ test_fix_oob_zero_width_conflicts_and_scratch_aliasing :: proc(t: ^testing.T) {
 	testing.expect(t, res.changed)
 	testing.expect_value(t, res.output, "const ok = 1;")
 }
+
+@(test)
+test_redteam_suppressions_empty_malformed_utf8_crlf_and_leading_block :: proc(t: ^testing.T) {
+	cfg := default_rule_config()
+
+	// 1. Empty 0-byte file: fast path returns empty result without panic or leak.
+	{
+		sf := make_test_sf("")
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+		res := apply_suppressions("", &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.directives_parsed, 0)
+		testing.expect_value(t, len(bag.items), 0)
+	}
+
+	// 2. Malformed UTF-8 bytes before directive + CRLF line endings: must NOT panic and must suppress cleanly.
+	{
+		bad_utf8 := "\xff\xfe// mimir-lint-disable-next-line no-debugger\r\ndebugger;\r\n"
+		sf := make_test_sf(bad_utf8)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+		dbg_off := u32(strings.index(bad_utf8, "debugger;"))
+		diag.bag_push(&bag, diag.Diagnostic{
+			span      = sp.from_bounds(dbg_off, dbg_off + 9),
+			source_id = sf.id,
+			code      = DIAG_X_LINT_NO_DEBUGGER,
+			severity  = .Error,
+			tag       = "no-debugger",
+		})
+		res := apply_suppressions(bad_utf8, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.suppressed_count, 1)
+		testing.expect_value(t, res.unused_count, 0)
+		testing.expect_value(t, len(bag.items), 0)
+	}
+
+	// 3. CRLF X12999 deletion: standalone line deletes cleanly WITH `\r\n`,
+	//    and leading-on-line block comment preserves indentation!
+	{
+		src :=
+			"// mimir-lint-disable-next-line no-debugger\r\n" +
+			"const a = 1;\r\n" +
+			"    /* mimir-lint-disable-line no-debugger */ const b = 2;\r\n"
+		sf := make_test_sf(src)
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, {}, context.allocator)
+		defer diag.bag_destroy(&bag)
+
+		res := apply_suppressions(src, &sf, &bag, LINT_PARTS_ALL, &cfg, nil, context.allocator)
+		testing.expect_value(t, res.unused_count, 2)
+		testing.expect_value(t, len(bag.items), 2)
+
+		edits := collect_applicable_edits(bag.items[:], .Safe_Only, context.allocator, u32(len(src)))
+		defer delete(edits, context.allocator)
+		testing.expect_value(t, len(edits), 2)
+
+		fixed, ferr := source.apply_edits(src, edits, context.allocator)
+		testing.expect_value(t, ferr, nil)
+		defer delete(fixed, context.allocator)
+		testing.expect_value(t, fixed, "const a = 1;\r\n    const b = 2;\r\n")
+	}
+
+	// 4. `run_fix_loop` on 0-byte empty file AND fix that empties entire file must NOT crash `XXH3_64`!
+	{
+		noop_cb :: proc(src: string, _: rawptr, bag: ^diag.Diag_Bag) -> int {
+			_ = src
+			_ = bag
+			return 0
+		}
+		empty_res := run_fix_loop("", .Safe_Only, noop_cb, nil, context.allocator)
+		testing.expect(t, !empty_res.changed)
+		testing.expect_value(t, empty_res.output, "")
+
+		delete_all_cb :: proc(src: string, _: rawptr, bag: ^diag.Diag_Bag) -> int {
+			if src == "debugger;" {
+				d := diag.Diagnostic{span = sp.from_bounds(0, 9), code = DIAG_X_LINT_NO_DEBUGGER, severity = .Error}
+				diag.diag_set_fix(&d, diag.Fix_Edit{span = d.span, replacement = ""}, .Safe)
+				diag.bag_push(bag, d)
+			}
+			return 0
+		}
+		del_res := run_fix_loop("debugger;", .Safe_Only, delete_all_cb, nil, context.allocator)
+		defer if del_res.changed && len(del_res.output) > 0 {
+			delete(del_res.output, context.allocator)
+		}
+		testing.expect(t, del_res.changed)
+		testing.expect_value(t, del_res.output, "")
+	}
+}

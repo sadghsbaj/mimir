@@ -6,6 +6,7 @@ import "core:dynlib"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
+import "core:unicode/utf8"
 import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
@@ -80,10 +81,23 @@ plugin_host_load :: proc(
 		}
 	}
 
+	seen_abs, seen_err := make(map[string]struct{}, max(4, len(opts.registered_plugins)), alloc)
+	if seen_err != .None {
+		plugin_host_destroy(&host)
+		return {}, false
+	}
+	defer delete(seen_abs)
+
 	for rel_path in opts.registered_plugins {
 		abs_path, res_ok := resolve_plugin_path(opts.project_root, rel_path, errors, alloc)
 		if !res_ok {
 			all_ok = false
+			continue
+		}
+
+		// Deduplicate duplicate entries in `[lint].plugins` (e.g. `.mimir/plugins/a.odin` and `./.mimir/plugins/a.odin`).
+		if abs_path in seen_abs {
+			delete(abs_path, alloc)
 			continue
 		}
 
@@ -167,15 +181,22 @@ plugin_host_load :: proc(
 		}
 
 		cloned_rel, _ := strings.clone(rel_path, alloc)
-		raw_name := from_mimir_str(info.name)
+		meta_buf: [MAX_PLUGIN_META_STR_LEN * 3]u8 = ---
+		raw_name, raw_name_owned := _sanitize_plugin_str(info.name, MAX_PLUGIN_META_STR_LEN, meta_buf[:], alloc)
 		cloned_name := ""
 		if len(raw_name) > 0 {
 			cloned_name, _ = strings.clone(raw_name, alloc)
 		}
-		raw_ver := from_mimir_str(info.version)
+		if raw_name_owned {
+			delete(raw_name, alloc)
+		}
+		raw_ver, raw_ver_owned := _sanitize_plugin_str(info.version, MAX_PLUGIN_META_STR_LEN, meta_buf[:], alloc)
 		cloned_ver := ""
 		if len(raw_ver) > 0 {
 			cloned_ver, _ = strings.clone(raw_ver, alloc)
+		}
+		if raw_ver_owned {
+			delete(raw_ver, alloc)
 		}
 
 		_, app_err := append(
@@ -206,6 +227,8 @@ plugin_host_load :: proc(
 			all_ok = false
 			continue
 		}
+		// Record canonical abs_path only after host.plugins takes ownership (avoids dangling map key on failure).
+		seen_abs[abs_path] = {}
 	}
 
 	if !all_ok {
@@ -321,9 +344,6 @@ plugin_host_run_file :: proc(
 // --- Internal C-ABI emit trampoline & helpers ---
 
 @(private = "file")
-_MAX_PLUGIN_FIX_EDITS :: u32(1024)
-
-@(private = "file")
 _Emit_Context :: struct {
 	odin_ctx:        runtime.Context,
 	tmp_bag:         diag.Diag_Bag,
@@ -336,7 +356,11 @@ _Emit_Context :: struct {
 	unlimited:       bool,
 	tmp_bag_inited:  bool,
 	tag_buf:         [256]u8,
-	edits_buf:       [16]diag.Fix_Edit,
+	rule_san_buf:    [512]u8,
+	msg_san_buf:     [512]u8,
+	fix_san_buf:     [512]u8,
+	edits_buf:       [MAX_PLUGIN_EDITS_PER_DIAG]diag.Fix_Edit,
+	edit_repl_owned: [MAX_PLUGIN_EDITS_PER_DIAG]string,
 }
 
 @(private = "file")
@@ -381,8 +405,11 @@ _plugin_emit_trampoline :: proc "c" (host_ctx: rawptr, raw_diag: ^Mimir_Plugin_D
 	}
 	clamped_span := sp.from_bounds(ctx.base_offset + s, ctx.base_offset + e)
 
-	// Format canonical `plugin/<rule_name>` tag so inline suppressions match natively.
-	raw_rule := from_mimir_str(raw_diag.rule_name)
+	// Format canonical `plugin/<rule_name>` tag (length-capped and UTF-8 sanitized).
+	raw_rule, rule_owned := _sanitize_plugin_str(raw_diag.rule_name, MAX_PLUGIN_RULE_NAME_LEN, ctx.rule_san_buf[:], ctx.alloc)
+	defer if rule_owned {
+		delete(raw_rule, ctx.alloc)
+	}
 	if len(raw_rule) == 0 {
 		raw_rule = ctx.plugin_name
 	}
@@ -415,8 +442,14 @@ _plugin_emit_trampoline :: proc "c" (host_ctx: rawptr, raw_diag: ^Mimir_Plugin_D
 		}
 	}
 
-	msg := from_mimir_str(raw_diag.message)
-	fix_desc := from_mimir_str(raw_diag.fix_desc)
+	msg, msg_owned := _sanitize_plugin_str(raw_diag.message, MAX_PLUGIN_MESSAGE_LEN, ctx.msg_san_buf[:], ctx.alloc)
+	defer if msg_owned {
+		delete(msg, ctx.alloc)
+	}
+	fix_desc, fix_desc_owned := _sanitize_plugin_str(raw_diag.fix_desc, MAX_PLUGIN_FIX_DESC_LEN, ctx.fix_san_buf[:], ctx.alloc)
+	defer if fix_desc_owned {
+		delete(fix_desc, ctx.alloc)
+	}
 
 	d := diag.Diagnostic{
 		span      = clamped_span,
@@ -428,45 +461,158 @@ _plugin_emit_trampoline :: proc "c" (host_ctx: rawptr, raw_diag: ^Mimir_Plugin_D
 		expected  = fix_desc if len(msg) > 0 && len(fix_desc) > 0 else "",
 	}
 
-	// Copy and clamp optional fix edits; bag_push clones all replacement strings immediately.
-	edits_heap: []diag.Fix_Edit
-	defer if edits_heap != nil {
-		delete(edits_heap, ctx.alloc)
+	// Strictly validate optional fix edits atomically so a broken plugin can never OOM or corrupt user files.
+	owned_repl_count := 0
+	defer {
+		for i in 0 ..< owned_repl_count {
+			if len(ctx.edit_repl_owned[i]) > 0 {
+				delete(ctx.edit_repl_owned[i], ctx.alloc)
+				ctx.edit_repl_owned[i] = ""
+			}
+		}
 	}
 
-	if raw_diag.fix_kind != MIMIR_FIX_NONE && raw_diag.edit_count > 0 && raw_diag.edits != nil {
+	valid_fix_kind := raw_diag.fix_kind == MIMIR_FIX_SAFE || raw_diag.fix_kind == MIMIR_FIX_SUGGESTION
+	if valid_fix_kind &&
+	   raw_diag.edit_count > 0 &&
+	   raw_diag.edit_count <= MAX_PLUGIN_EDITS_PER_DIAG &&
+	   raw_diag.edits != nil {
 		safety := diag.Fix_Safety.Safe if raw_diag.fix_kind == MIMIR_FIX_SAFE else diag.Fix_Safety.Suggestion
-		count := int(min(raw_diag.edit_count, _MAX_PLUGIN_FIX_EDITS))
-		dst_edits: []diag.Fix_Edit
-		if count <= len(ctx.edits_buf) {
-			dst_edits = ctx.edits_buf[:count]
-		} else {
-			buf, err := make([]diag.Fix_Edit, count, ctx.alloc)
-			if err == .None {
-				edits_heap = buf
-				dst_edits = buf
+		count := int(raw_diag.edit_count)
+		dst_edits := ctx.edits_buf[:count]
+		all_edits_valid := true
+
+		for i in 0 ..< count {
+			pe := raw_diag.edits[i]
+			if pe.start > pe.end || pe.end > ctx.src_len {
+				all_edits_valid = false
+				break
+			}
+			if pe.replacement.len > MAX_PLUGIN_EDIT_REPL_LEN || (pe.replacement.len > 0 && pe.replacement.ptr == nil) {
+				all_edits_valid = false
+				break
+			}
+			repl, repl_owned := _sanitize_plugin_str(pe.replacement, MAX_PLUGIN_EDIT_REPL_LEN, nil, ctx.alloc)
+			if repl_owned {
+				ctx.edit_repl_owned[owned_repl_count] = repl
+				owned_repl_count += 1
+			}
+			dst_edits[i] = diag.Fix_Edit{
+				span        = sp.from_bounds(ctx.base_offset + pe.start, ctx.base_offset + pe.end),
+				replacement = repl,
 			}
 		}
 
-		if len(dst_edits) == count {
-			for i in 0 ..< count {
-				pe := raw_diag.edits[i]
-				es := min(pe.start, ctx.src_len)
-				ee := min(pe.end, ctx.src_len)
-				if ee < es {
-					ee = es
-				}
-				dst_edits[i] = diag.Fix_Edit{
-					span        = sp.from_bounds(ctx.base_offset + es, ctx.base_offset + ee),
-					replacement = from_mimir_str(pe.replacement),
-				}
-			}
+		if all_edits_valid {
 			diag.diag_set_fixes(&d, dst_edits, safety)
 		}
 	}
 
 	// tmp_bag.owns_cloned_strings == true guarantees every string and fix slice is cloned before return.
 	diag.bag_push(&ctx.tmp_bag, d)
+}
+
+// Safely convert a plugin-provided Mimir_Str with strict length cap, NUL-byte rejection,
+// and UTF-8 sanitization (zero allocations on the common valid UTF-8 fast path).
+@(private = "file", require_results)
+_sanitize_plugin_str :: proc(
+	ms: Mimir_Str,
+	max_len: u32,
+	scratch_buf: []u8,
+	alloc: mem.Allocator,
+) -> (
+	res: string,
+	owned: bool,
+) {
+	if ms.ptr == nil || ms.len == 0 || max_len == 0 {
+		return "", false
+	}
+	capped := int(min(ms.len, max_len))
+	raw_bytes := ms.ptr[:capped]
+
+	// Trim any trailing incomplete multi-byte UTF-8 sequence when truncated at max_len.
+	if ms.len > max_len {
+		for len(raw_bytes) > 0 && (raw_bytes[len(raw_bytes) - 1] & 0xC0) == 0x80 {
+			raw_bytes = raw_bytes[:len(raw_bytes) - 1]
+		}
+		if len(raw_bytes) > 0 {
+			r, sz := utf8.decode_last_rune(raw_bytes)
+			if r == utf8.RUNE_ERROR && sz == 1 {
+				raw_bytes = raw_bytes[:len(raw_bytes) - 1]
+			}
+		}
+	}
+
+	raw := string(raw_bytes)
+	has_nul := false
+	for b in raw_bytes {
+		if b == 0 {
+			has_nul = true
+			break
+		}
+	}
+	if !has_nul && utf8.valid_string(raw) {
+		return raw, false
+	}
+
+	// Slow path: invalid UTF-8 or embedded NUL -> replace invalid bytes/NULs with U+FFFD.
+	// Worst-case expansion is 3 bytes per byte (0xEF 0xBF 0xBD).
+	worst_len := len(raw_bytes) * 3
+	if worst_len <= len(scratch_buf) {
+		w := _write_sanitized_utf8(scratch_buf, raw_bytes)
+		return string(scratch_buf[:w]), false
+	}
+	heap_buf, err := make([]u8, worst_len, alloc)
+	if err != .None {
+		return "", false
+	}
+	w := _write_sanitized_utf8(heap_buf, raw_bytes)
+	if w == len(heap_buf) {
+		return string(heap_buf), true
+	}
+	shrunk, s_err := strings.clone(string(heap_buf[:w]), alloc)
+	delete(heap_buf, alloc)
+	if s_err != .None {
+		return "", false
+	}
+	return shrunk, true
+}
+
+@(private = "file", require_results)
+_write_sanitized_utf8 :: proc "contextless" (dst: []u8, src: []u8) -> int {
+	w := 0
+	i := 0
+	n := len(src)
+	for i < n {
+		b := src[i]
+		if b == 0 {
+			dst[w] = 0xEF
+			dst[w + 1] = 0xBF
+			dst[w + 2] = 0xBD
+			w += 3
+			i += 1
+			continue
+		}
+		if b < 0x80 {
+			dst[w] = b
+			w += 1
+			i += 1
+			continue
+		}
+		r, sz := utf8.decode_rune(src[i:])
+		if r == utf8.RUNE_ERROR && sz <= 1 {
+			dst[w] = 0xEF
+			dst[w + 1] = 0xBF
+			dst[w + 2] = 0xBD
+			w += 3
+			i += 1
+			continue
+		}
+		copy(dst[w:w + sz], src[i:i + sz])
+		w += sz
+		i += sz
+	}
+	return w
 }
 
 @(private = "file", require_results)
