@@ -43,7 +43,8 @@ plugin_load_errors_destroy :: proc(errors: ^[dynamic]Plugin_Load_Error, alloc :=
 }
 
 // Walk `<project_root>/.mimir/plugins` recursively and verify every discovered `*.odin` file
-// is explicitly listed in `registered_plugins`. Appends X17101 errors for any unregistered plugin.
+// (excluding standard Odin unit test files ending in `*_test.odin`) is explicitly listed in
+// `registered_plugins`. Appends X17101 errors for any unregistered plugin.
 @(require_results)
 check_unregistered_plugins :: proc(
 	project_root: string,
@@ -132,7 +133,7 @@ check_unregistered_plugins :: proc(
 					} else {
 						delete(child_rel, alloc)
 					}
-				} else if strings.has_suffix(fi.name, ".odin") {
+				} else if strings.has_suffix(fi.name, ".odin") && !strings.has_suffix(fi.name, "_test.odin") {
 					_, _ = append(&discovered, child_rel)
 				} else {
 					delete(child_rel, alloc)

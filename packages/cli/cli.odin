@@ -94,7 +94,7 @@ REGISTERED_COMMANDS := [9]Command_Meta{
 			"  --no-type-aware  Disable type-aware ts/* rules\n" +
 			"  --no-typos       Disable typos/no-misspelling\n" +
 			"  --no-unused      Disable project-wide unused/* (Knip) analysis\n" +
-			"  --list-rules     Print all 75 built-in rules and exit 0\n" +
+			"  --list-rules     Print all 89 built-in rules and exit 0\n" +
 			"  --config <path>  Explicit path to mimir.toml\n" +
 			"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
 			"  --json           Output diagnostics as mimir:diag JSONL\n" +
@@ -132,10 +132,11 @@ REGISTERED_COMMANDS := [9]Command_Meta{
 	{
 		id      = .Skill,
 		name    = "skill",
-		summary = "Install or update the Mimir agent skill in .agents/skills/mimir",
-		usage   = "mimir skill [sync] [--dir <path>]",
+		summary = "Install or update the Mimir agent skill (and odin-modern if absent)",
+		usage   = "mimir skill [sync] [--dir <path>] [--no-odin]",
 		details = "flags:\n" +
 			"  --dir <path>  Override base skills directory (default: .agents/skills)\n" +
+			"  --no-odin     Skip installing/updating the embedded odin-modern skill\n" +
 			"  -h, --help    Show help\n",
 	},
 	{

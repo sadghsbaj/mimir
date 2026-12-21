@@ -2012,6 +2012,9 @@ instantiate_type :: proc(
 		is_ni := sub.is_no_infer
 		ib := instantiate_type(c, sub.base_type, mapper_id)
 		ic := instantiate_type(c, sub.constraint, mapper_id)
+		if is_ni && !could_contain_type_variables(c, ib) {
+			return ib
+		}
 		if ib == sub.base_type && ic == sub.constraint {
 			return type_id
 		}

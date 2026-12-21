@@ -75,6 +75,20 @@ DIAG_X_LINT_CSS_NO_UNKNOWN_PROPERTY               :: diag.Diag_Code(14203)
 DIAG_X_LINT_SVELTE_REQUIRE_EACH_KEY               :: diag.Diag_Code(14401)
 DIAG_X_LINT_SVELTE_NO_STATE_MUTATED_IN_DERIVED    :: diag.Diag_Code(14402)
 DIAG_X_LINT_SVELTE_NO_DEBUG_TAG                   :: diag.Diag_Code(14403)
+DIAG_X_LINT_SVELTE_NO_CLASS_DIRECTIVE             :: diag.Diag_Code(14404)
+DIAG_X_LINT_SVELTE_NO_USE_ACTION                  :: diag.Diag_Code(14405)
+DIAG_X_LINT_SVELTE_NO_LEGACY_CONTEXT              :: diag.Diag_Code(14406)
+DIAG_X_LINT_SVELTE_NO_DOCUMENT_QUERY              :: diag.Diag_Code(14407)
+DIAG_X_LINT_SVELTE_NO_CONST_TAG                   :: diag.Diag_Code(14408)
+DIAG_X_LINT_SVELTE_NO_REACTIVE_TEMPLATE_CONST     :: diag.Diag_Code(14409)
+DIAG_X_LINT_SVELTE_REQUIRE_RUNE_IN_TEMPLATE_LET   :: diag.Diag_Code(14410)
+DIAG_X_LINT_SVELTE_NO_EVENT_DIRECTIVE             :: diag.Diag_Code(14411)
+DIAG_X_LINT_SVELTE_NO_LET_DIRECTIVE               :: diag.Diag_Code(14412)
+DIAG_X_LINT_SVELTE_NO_SCRIPT_CONTEXT_MODULE       :: diag.Diag_Code(14413)
+DIAG_X_LINT_SVELTE_NO_LEGACY_SLOTS                :: diag.Diag_Code(14414)
+DIAG_X_LINT_SVELTE_NO_SVELTE_COMPONENT            :: diag.Diag_Code(14415)
+DIAG_X_LINT_SVELTE_NO_SVELTE_SELF                 :: diag.Diag_Code(14416)
+DIAG_X_LINT_SVELTE_NO_LEGACY_OPTIONS              :: diag.Diag_Code(14417)
 DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS           :: diag.Diag_Code(14601)
 DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP :: diag.Diag_Code(14602)
 
@@ -168,7 +182,21 @@ DIAG_X_LINT_PLUGIN_MAX          :: diag.Diag_Code(18999)
 #assert(u16(DIAG_X_LINT_CSS_NO_UNKNOWN_PROPERTY) < u16(DIAG_X_LINT_SVELTE_REQUIRE_EACH_KEY))
 #assert(u16(DIAG_X_LINT_SVELTE_REQUIRE_EACH_KEY) < u16(DIAG_X_LINT_SVELTE_NO_STATE_MUTATED_IN_DERIVED))
 #assert(u16(DIAG_X_LINT_SVELTE_NO_STATE_MUTATED_IN_DERIVED) < u16(DIAG_X_LINT_SVELTE_NO_DEBUG_TAG))
-#assert(u16(DIAG_X_LINT_SVELTE_NO_DEBUG_TAG) < u16(DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_DEBUG_TAG) < u16(DIAG_X_LINT_SVELTE_NO_CLASS_DIRECTIVE))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_CLASS_DIRECTIVE) < u16(DIAG_X_LINT_SVELTE_NO_USE_ACTION))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_USE_ACTION) < u16(DIAG_X_LINT_SVELTE_NO_LEGACY_CONTEXT))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_LEGACY_CONTEXT) < u16(DIAG_X_LINT_SVELTE_NO_DOCUMENT_QUERY))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_DOCUMENT_QUERY) < u16(DIAG_X_LINT_SVELTE_NO_CONST_TAG))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_CONST_TAG) < u16(DIAG_X_LINT_SVELTE_NO_REACTIVE_TEMPLATE_CONST))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_REACTIVE_TEMPLATE_CONST) < u16(DIAG_X_LINT_SVELTE_REQUIRE_RUNE_IN_TEMPLATE_LET))
+#assert(u16(DIAG_X_LINT_SVELTE_REQUIRE_RUNE_IN_TEMPLATE_LET) < u16(DIAG_X_LINT_SVELTE_NO_EVENT_DIRECTIVE))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_EVENT_DIRECTIVE) < u16(DIAG_X_LINT_SVELTE_NO_LET_DIRECTIVE))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_LET_DIRECTIVE) < u16(DIAG_X_LINT_SVELTE_NO_SCRIPT_CONTEXT_MODULE))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_SCRIPT_CONTEXT_MODULE) < u16(DIAG_X_LINT_SVELTE_NO_LEGACY_SLOTS))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_LEGACY_SLOTS) < u16(DIAG_X_LINT_SVELTE_NO_SVELTE_COMPONENT))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_SVELTE_COMPONENT) < u16(DIAG_X_LINT_SVELTE_NO_SVELTE_SELF))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_SVELTE_SELF) < u16(DIAG_X_LINT_SVELTE_NO_LEGACY_OPTIONS))
+#assert(u16(DIAG_X_LINT_SVELTE_NO_LEGACY_OPTIONS) < u16(DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS))
 #assert(u16(DIAG_X_LINT_ASTRO_NO_UNUSED_DEFINE_VARS) < u16(DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP))
 #assert(u16(DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP) < u16(DIAG_X_LINT_TS_NO_FLOATING_PROMISES))
 #assert(u16(DIAG_X_LINT_TS_NO_FLOATING_PROMISES) < u16(DIAG_X_LINT_TS_NO_MISUSED_PROMISES))
@@ -198,7 +226,7 @@ DIAG_X_LINT_PLUGIN_MAX          :: diag.Diag_Code(18999)
 #assert(u16(DIAG_X_LINT_PLUGIN_DEFAULT) < u16(DIAG_X_LINT_PLUGIN_MAX))
 #assert(u16(DIAG_X_LINT_PLUGIN_MAX) == LINT_CODE_MAX)
 
-// Dense identifier for all 75 configurable built-in lint rules (73 domain rules + 2 suppression meta rules).
+// Dense identifier for all 89 configurable built-in lint rules (87 domain rules + 2 suppression meta rules).
 Rule_Id :: enum u16 {
 	// JS/TS Correctness (18).
 	No_Undef,
@@ -258,7 +286,7 @@ Rule_Id :: enum u16 {
 	Perf_No_Delete,
 	Perf_No_Sync_Fs_In_Async,
 
-	// Web (10).
+	// Web (24).
 	Html_Require_Img_Alt,
 	Html_No_Duplicate_Id,
 	Css_No_Duplicate_Declarations,
@@ -267,6 +295,20 @@ Rule_Id :: enum u16 {
 	Svelte_Require_Each_Key,
 	Svelte_No_State_Mutated_In_Derived,
 	Svelte_No_Debug_Tag,
+	Svelte_No_Class_Directive,
+	Svelte_No_Use_Action,
+	Svelte_No_Legacy_Context,
+	Svelte_No_Document_Query,
+	Svelte_No_Const_Tag,
+	Svelte_No_Reactive_Template_Const,
+	Svelte_Require_Rune_In_Template_Let,
+	Svelte_No_Event_Directive,
+	Svelte_No_Let_Directive,
+	Svelte_No_Script_Context_Module,
+	Svelte_No_Legacy_Slots,
+	Svelte_No_Svelte_Component,
+	Svelte_No_Svelte_Self,
+	Svelte_No_Legacy_Options,
 	Astro_No_Unused_Define_Vars,
 	Astro_No_Non_Serializable_Client_Prop,
 
@@ -294,7 +336,7 @@ Rule_Id :: enum u16 {
 	Unused_Unresolved_Imports,
 }
 
-#assert(len(Rule_Id) == 75)
+#assert(len(Rule_Id) == 89)
 
 Rule_Domain :: enum u8 {
 	JS,

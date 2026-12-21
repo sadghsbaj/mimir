@@ -893,7 +893,8 @@ test_skill_command :: proc(t: ^testing.T) {
 	defer delete(proj, alloc)
 	testing.expect_value(t, os.make_directory(proj), nil)
 
-	// 1. Fresh `mimir skill` creates `.agents/skills/mimir/` from scratch even when `.agents/` does not exist.
+	// 1. Fresh `mimir skill` creates `.agents/skills/mimir/` and `.agents/skills/odin-modern/`
+	//    from scratch even when `.agents/` does not exist.
 	{
 		c := _run_capture({"skill"}, proj, alloc)
 		defer _capture_destroy(&c)
@@ -902,7 +903,8 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n" +
+				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 3 written, 0 unchanged, 0 removed)\n",
 		)
 
 		skill_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
@@ -958,9 +960,43 @@ test_skill_command :: proc(t: ^testing.T) {
 			string(mf_bytes),
 			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\n",
 		)
+
+		// Verify embedded `odin-modern` skill files and manifest were provisioned identically.
+		odin_skill_path, _ := os.join_path({proj, ".agents", "skills", "odin-modern", "SKILL.md"}, alloc)
+		defer delete(odin_skill_path, alloc)
+		odin_dev_path, _ := os.join_path({proj, ".agents", "skills", "odin-modern", "references", "dev-2026-12.md"}, alloc)
+		defer delete(odin_dev_path, alloc)
+		odin_perf_path, _ := os.join_path({proj, ".agents", "skills", "odin-modern", "references", "perf-patterns.md"}, alloc)
+		defer delete(odin_perf_path, alloc)
+		odin_mf_path, _ := os.join_path({proj, ".agents", "skills", "odin-modern", ".mimir-skill-manifest"}, alloc)
+		defer delete(odin_mf_path, alloc)
+
+		odin_s_bytes, or1 := os.read_entire_file(odin_skill_path, alloc)
+		testing.expect_value(t, or1, nil)
+		defer delete(odin_s_bytes, alloc)
+		testing.expect_value(t, string(odin_s_bytes), EMBEDDED_ODIN_SKILL_FILES[0].content)
+
+		odin_d_bytes, or2 := os.read_entire_file(odin_dev_path, alloc)
+		testing.expect_value(t, or2, nil)
+		defer delete(odin_d_bytes, alloc)
+		testing.expect_value(t, string(odin_d_bytes), EMBEDDED_ODIN_SKILL_FILES[1].content)
+
+		odin_p_bytes, or3 := os.read_entire_file(odin_perf_path, alloc)
+		testing.expect_value(t, or3, nil)
+		defer delete(odin_p_bytes, alloc)
+		testing.expect_value(t, string(odin_p_bytes), EMBEDDED_ODIN_SKILL_FILES[2].content)
+
+		odin_mf_bytes, or4 := os.read_entire_file(odin_mf_path, alloc)
+		testing.expect_value(t, or4, nil)
+		defer delete(odin_mf_bytes, alloc)
+		testing.expect_value(
+			t,
+			string(odin_mf_bytes),
+			"SKILL.md\nreferences/dev-2026-12.md\nreferences/perf-patterns.md\n",
+		)
 	}
 
-	// 2. Second run (`mimir skill sync`) is idempotent: 0 written, 6 unchanged, 0 removed.
+	// 2. Second run (`mimir skill sync`) is idempotent for both mimir and managed odin-modern.
 	{
 		c := _run_capture({"skill", "sync"}, proj, alloc)
 		defer _capture_destroy(&c)
@@ -969,7 +1005,8 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 0 written, 6 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 0 written, 6 unchanged, 0 removed)\n" +
+				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 	}
 
@@ -997,7 +1034,8 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 0 written, 6 unchanged, 1 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 0 written, 6 unchanged, 1 removed)\n" +
+				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 
 		// Stale managed file MUST be removed.
@@ -1043,7 +1081,8 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 1 written, 5 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 1 written, 5 unchanged, 0 removed)\n" +
+				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 
 		skill_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
@@ -1054,7 +1093,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(skill_bytes), EMBEDDED_SKILL_FILES[0].content)
 	}
 
-	// 5. Custom base directory via `--dir .claude/skills` writes cleanly to `.claude/skills/mimir/`.
+	// 5. Custom base directory via `--dir .claude/skills` writes cleanly to `.claude/skills/{mimir,odin-modern}/`.
 	{
 		c := _run_capture({"skill", "--dir", ".claude/skills"}, proj, alloc)
 		defer _capture_destroy(&c)
@@ -1063,7 +1102,8 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .claude/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n" +
+				"ok: synced odin-modern skill -> .claude/skills/odin-modern (3 files: 3 written, 0 unchanged, 0 removed)\n",
 		)
 
 		claude_skill, _ := os.join_path({proj, ".claude", "skills", "mimir", "SKILL.md"}, alloc)
@@ -1085,6 +1125,10 @@ test_skill_command :: proc(t: ^testing.T) {
 		claude_plug, _ := os.join_path({proj, ".claude", "skills", "mimir", "references", "plugins.md"}, alloc)
 		defer delete(claude_plug, alloc)
 		testing.expect(t, os.is_file(claude_plug))
+
+		claude_odin, _ := os.join_path({proj, ".claude", "skills", "odin-modern", "SKILL.md"}, alloc)
+		defer delete(claude_odin, alloc)
+		testing.expect(t, os.is_file(claude_odin))
 	}
 	{
 		c := _run_capture({"skill", "sync", "--dir=.claude/skills/"}, proj, alloc)
@@ -1093,7 +1137,8 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (6 files: 0 written, 6 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .claude/skills/mimir (6 files: 0 written, 6 unchanged, 0 removed)\n" +
+				"ok: synced odin-modern skill -> .claude/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 	}
 
@@ -1127,6 +1172,120 @@ test_skill_command :: proc(t: ^testing.T) {
 		c7 := _run_capture({"skill", "--unknown"}, proj, alloc)
 		defer _capture_destroy(&c7)
 		testing.expect_value(t, c7.code, Exit_Code.Usage_Or_Config)
+	}
+}
+
+@(test)
+test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Unit-check Odin skill directory name matcher.
+	testing.expect(t, _is_odin_skill_dir_name("odin"))
+	testing.expect(t, _is_odin_skill_dir_name("Odin"))
+	testing.expect(t, _is_odin_skill_dir_name("odin-modern"))
+	testing.expect(t, _is_odin_skill_dir_name("ODIN-custom"))
+	testing.expect(t, _is_odin_skill_dir_name("odin_rules"))
+	testing.expect(t, !_is_odin_skill_dir_name(""))
+	testing.expect(t, !_is_odin_skill_dir_name("odi"))
+	testing.expect(t, !_is_odin_skill_dir_name("odinlang"))
+	testing.expect(t, !_is_odin_skill_dir_name("mimir"))
+
+	// Help text must document `--no-odin`.
+	{
+		ch := _run_capture({"help", "skill"}, ".", alloc)
+		defer _capture_destroy(&ch)
+		testing.expect_value(t, ch.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(ch.stdout, "--no-odin"))
+	}
+
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-skill-odin-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. Existing user-authored `.agents/skills/odin/` is preserved completely untouched.
+	proj_user_odin, _ := os.join_path({tmp_root, "user_odin"}, alloc)
+	defer delete(proj_user_odin, alloc)
+	user_odin_content := "---\nname: odin\n---\n# User custom Odin skill\n"
+	_write_file(t, proj_user_odin, {".agents", "skills", "odin", "SKILL.md"}, user_odin_content, alloc)
+	{
+		c := _run_capture({"skill"}, proj_user_odin, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect_value(
+			t,
+			c.stdout,
+			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n" +
+				"ok: kept existing user Odin skill -> .agents/skills/odin\n",
+		)
+
+		// User `odin/SKILL.md` MUST remain untouched and `odin-modern/` MUST NOT be created.
+		u_path, _ := os.join_path({proj_user_odin, ".agents", "skills", "odin", "SKILL.md"}, alloc)
+		defer delete(u_path, alloc)
+		u_bytes, u_err := os.read_entire_file(u_path, alloc)
+		testing.expect_value(t, u_err, nil)
+		defer delete(u_bytes, alloc)
+		testing.expect_value(t, string(u_bytes), user_odin_content)
+
+		om_dir, _ := os.join_path({proj_user_odin, ".agents", "skills", "odin-modern"}, alloc)
+		defer delete(om_dir, alloc)
+		testing.expect(t, !os.exists(om_dir), "odin-modern must not be created when user odin/ exists")
+	}
+
+	// 2. Existing unmanaged `.agents/skills/odin-modern/` (without `.mimir-skill-manifest`) is preserved untouched.
+	proj_unmanaged, _ := os.join_path({tmp_root, "unmanaged_odin_modern"}, alloc)
+	defer delete(proj_unmanaged, alloc)
+	unmanaged_content := "---\nname: odin-modern\n---\n# Hand-crafted unmanaged Odin skill\n"
+	_write_file(t, proj_unmanaged, {".agents", "skills", "odin-modern", "SKILL.md"}, unmanaged_content, alloc)
+	{
+		c := _run_capture({"skill", "sync"}, proj_unmanaged, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect_value(
+			t,
+			c.stdout,
+			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n" +
+				"ok: kept existing user Odin skill -> .agents/skills/odin-modern\n",
+		)
+
+		u_path, _ := os.join_path({proj_unmanaged, ".agents", "skills", "odin-modern", "SKILL.md"}, alloc)
+		defer delete(u_path, alloc)
+		u_bytes, u_err := os.read_entire_file(u_path, alloc)
+		testing.expect_value(t, u_err, nil)
+		defer delete(u_bytes, alloc)
+		testing.expect_value(t, string(u_bytes), unmanaged_content)
+
+		mf_path, _ := os.join_path({proj_unmanaged, ".agents", "skills", "odin-modern", ".mimir-skill-manifest"}, alloc)
+		defer delete(mf_path, alloc)
+		testing.expect(t, !os.exists(mf_path), "unmanaged odin-modern must not gain a manifest")
+	}
+
+	// 3. `mimir skill --no-odin` installs ONLY `mimir/` and skips `odin-modern/`.
+	proj_no_odin, _ := os.join_path({tmp_root, "no_odin"}, alloc)
+	defer delete(proj_no_odin, alloc)
+	testing.expect_value(t, os.make_directory(proj_no_odin), nil)
+	{
+		c := _run_capture({"skill", "--no-odin"}, proj_no_odin, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect_value(
+			t,
+			c.stdout,
+			"ok: synced mimir skill -> .agents/skills/mimir (6 files: 6 written, 0 unchanged, 0 removed)\n",
+		)
+
+		m_path, _ := os.join_path({proj_no_odin, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
+		defer delete(m_path, alloc)
+		testing.expect(t, os.is_file(m_path), "mimir skill must still be installed with --no-odin")
+
+		om_dir, _ := os.join_path({proj_no_odin, ".agents", "skills", "odin-modern"}, alloc)
+		defer delete(om_dir, alloc)
+		testing.expect(t, !os.exists(om_dir), "odin-modern must be skipped when --no-odin is passed")
 	}
 }
 
@@ -1971,7 +2130,7 @@ test_lint_list_rules_standalone :: proc(t: ^testing.T) {
 		delete(tmp_root, alloc)
 	}
 
-	// Works in an empty directory WITHOUT mimir.toml and prints all 75 built-in rules.
+	// Works in an empty directory WITHOUT mimir.toml and prints all 89 built-in rules.
 	c := _run_capture({"lint", "--list-rules"}, tmp_root, alloc)
 	defer _capture_destroy(&c)
 	testing.expect_value(t, c.code, Exit_Code.Ok)
@@ -1980,14 +2139,17 @@ test_lint_list_rules_standalone :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(c.stdout, "X10001 | no-undef"))
 	testing.expect(t, strings.contains(c.stdout, "X12011 | prefer-const"))
 	testing.expect(t, strings.contains(c.stdout, "X12014 | prefer-node-protocol"))
+	testing.expect(t, strings.contains(c.stdout, "X14404 | svelte/no-class-directive"))
+	testing.expect(t, strings.contains(c.stdout, "X14405 | svelte/no-use-action"))
+	testing.expect(t, strings.contains(c.stdout, "X14417 | svelte/no-legacy-options"))
 	testing.expect(t, strings.contains(c.stdout, "X15001 | ts/no-floating-promises"))
 	testing.expect(t, strings.contains(c.stdout, "X16001 | typos/no-misspelling"))
 	testing.expect(t, strings.contains(c.stdout, "X17008 | unused/unresolved-imports"))
 
-	// 1 header line + 75 rule lines = 76 lines total.
+	// 1 header line + 89 rule lines = 90 lines total.
 	lines := strings.split(strings.trim_right(c.stdout, "\n"), "\n", alloc)
 	defer delete(lines, alloc)
-	testing.expect_value(t, len(lines), 76)
+	testing.expect_value(t, len(lines), 90)
 }
 
 @(test)

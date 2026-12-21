@@ -1442,7 +1442,7 @@ declare function __mimir_astro_el(
 ): __MimirAstroElement;
 declare function __mimir_astro_el(
 	tag: string,
-	attrs?: astroHTML.JSX.HTMLAttributes & { [key: string]: any },
+	attrs?: astroHTML.JSX.HTMLAttributes,
 ): __MimirAstroElement;
 
 declare function __mimir_astro_directive_client_load(val: boolean): void;

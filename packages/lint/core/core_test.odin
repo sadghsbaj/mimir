@@ -52,7 +52,7 @@ test_registry_invariants_and_roundtrips :: proc(t: ^testing.T) {
 		testing.expect(t, is_valid_rule_pattern(meta.name), "exact rule name must be valid pattern")
 	}
 
-	testing.expect_value(t, count, 75)
+	testing.expect_value(t, count, 89)
 
 	// Negative lookups & boundary checks.
 	_, bad_name := find_rule_by_name("no-such-rule")
@@ -101,6 +101,21 @@ test_default_severities_and_config_helpers :: proc(t: ^testing.T) {
 	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_State_Mutated_In_Derived), Rule_Severity.Error)
 	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Debug_Tag), Rule_Severity.Warning)
 	testing.expect_value(t, ALL_RULES[.Svelte_No_Debug_Tag].fixable, Fix_Capability.Safe)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Class_Directive), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Use_Action), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Legacy_Context), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Document_Query), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Const_Tag), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Reactive_Template_Const), Rule_Severity.Error)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_Require_Rune_In_Template_Let), Rule_Severity.Error)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Event_Directive), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Let_Directive), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Script_Context_Module), Rule_Severity.Warning)
+	testing.expect_value(t, ALL_RULES[.Svelte_No_Script_Context_Module].fixable, Fix_Capability.Safe)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Legacy_Slots), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Svelte_Component), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Svelte_Self), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .Svelte_No_Legacy_Options), Rule_Severity.Warning)
 	testing.expect_value(t, rule_severity(&cfg, .Astro_No_Non_Serializable_Client_Prop), Rule_Severity.Error)
 	testing.expect_value(t, rule_severity(&cfg, .Ts_No_Floating_Promises), Rule_Severity.Error)
 	testing.expect_value(t, rule_severity(&cfg, .Ts_Return_Await), Rule_Severity.Warning)
@@ -226,11 +241,16 @@ test_write_rule_list :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(out, "X12015 | no-useless-promise-resolve-reject | js | warn | none |"))
 	testing.expect(t, strings.contains(out, "X12999 | lint/unused-suppression | meta | warn | safe |"))
 	testing.expect(t, strings.contains(out, "X14403 | svelte/no-debug-tag | web | warn | safe |"))
+	testing.expect(t, strings.contains(out, "X14404 | svelte/no-class-directive | web | warn | none |"))
+	testing.expect(t, strings.contains(out, "X14409 | svelte/no-reactive-template-const | web | error | none |"))
+	testing.expect(t, strings.contains(out, "X14410 | svelte/require-rune-in-template-let | web | error | none |"))
+	testing.expect(t, strings.contains(out, "X14413 | svelte/no-script-context-module | web | warn | safe |"))
+	testing.expect(t, strings.contains(out, "X14417 | svelte/no-legacy-options | web | warn | none |"))
 	testing.expect(t, strings.contains(out, "X17008 | unused/unresolved-imports | unused | error | none |"))
 
-	// Header + 75 rule lines = 76 lines.
+	// Header + 89 rule lines = 90 lines.
 	lines := strings.count(out, "\n")
-	testing.expect_value(t, lines, 76)
+	testing.expect_value(t, lines, 90)
 }
 
 // ============================================================================

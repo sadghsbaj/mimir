@@ -42,6 +42,23 @@ EMBEDDED_SKILL_FILES := [6]Embedded_Skill_File{
 	},
 }
 
+// Single source of truth for the embedded Odin `dev-2026-12` agent skill files.
+@(rodata)
+EMBEDDED_ODIN_SKILL_FILES := [3]Embedded_Skill_File{
+	{
+		rel_path = "SKILL.md",
+		content  = #load("../../.agents/skills/odin-modern/SKILL.md", string),
+	},
+	{
+		rel_path = "references/dev-2026-12.md",
+		content  = #load("../../.agents/skills/odin-modern/references/dev-2026-12.md", string),
+	},
+	{
+		rel_path = "references/perf-patterns.md",
+		content  = #load("../../.agents/skills/odin-modern/references/perf-patterns.md", string),
+	},
+}
+
 @(private = "file")
 DEFAULT_SKILLS_BASE_DIR :: ".agents/skills"
 
@@ -49,12 +66,15 @@ DEFAULT_SKILLS_BASE_DIR :: ".agents/skills"
 SKILL_DIR_NAME :: "mimir"
 
 @(private = "file")
+ODIN_SKILL_DIR_NAME :: "odin-modern"
+
+@(private = "file")
 SKILL_MANIFEST_FILENAME :: ".mimir-skill-manifest"
 
 @(private = "file")
 MAX_SKILL_MANIFEST_BYTES :: 64 * 1024 // 64 KiB guard
 
-// Handle `mimir skill [sync] [--dir <path>]`.
+// Handle `mimir skill [sync] [--dir <path>] [--no-odin]`.
 @(private = "package", require_results)
 _cmd_skill :: proc(
 	args: []string,
@@ -63,12 +83,17 @@ _cmd_skill :: proc(
 ) -> Exit_Code {
 	explicit_dir := ""
 	seen_subcmd := false
+	no_odin := false
 
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if arg == "-h" || arg == "--help" {
 			_, err := write_command_help(io_ctx.stdout, "skill")
 			return .IO_Error if err != .None else .Ok
+		}
+		if arg == "--no-odin" {
+			no_odin = true
+			continue
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--dir"); matched {
 			if !ok {
@@ -87,11 +112,11 @@ _cmd_skill :: proc(
 			return .Usage_Or_Config
 		}
 		if seen_subcmd {
-			_write_err_line(io_ctx.stderr, "error: unexpected argument '", arg, "' for 'skill'; usage: mimir skill [sync] [--dir <path>]")
+			_write_err_line(io_ctx.stderr, "error: unexpected argument '", arg, "' for 'skill'; usage: mimir skill [sync] [--dir <path>] [--no-odin]")
 			return .Usage_Or_Config
 		}
 		if arg != "sync" {
-			_write_err_line(io_ctx.stderr, "error: unknown subcommand '", arg, "' for 'skill'; usage: mimir skill [sync] [--dir <path>]")
+			_write_err_line(io_ctx.stderr, "error: unknown subcommand '", arg, "' for 'skill'; usage: mimir skill [sync] [--dir <path>] [--no-odin]")
 			return .Usage_Or_Config
 		}
 		seen_subcmd = true
@@ -109,21 +134,98 @@ _cmd_skill :: proc(
 		delete(resolved_base, allocator)
 	}
 
-	fs_target_dir, join_err := os.join_path({resolved_base, SKILL_DIR_NAME}, allocator)
+	// 1. Always sync `<base_dir>/mimir`.
+	mimir_files := EMBEDDED_SKILL_FILES
+	if code := _sync_embedded_skill_dir(resolved_base, base_arg, SKILL_DIR_NAME, mimir_files[:], io_ctx, allocator); code != .Ok {
+		return code
+	}
+
+	// 2. Unless `--no-odin` is passed, provision or update `<base_dir>/odin-modern` without
+	//    touching any existing user-authored Odin skill directory.
+	if !no_odin {
+		return _sync_odin_skill_if_needed(resolved_base, base_arg, io_ctx, allocator)
+	}
+
+	return .Ok
+}
+
+// --- Internal Skill Sync Helpers ---
+
+@(private = "file", require_results)
+_sync_odin_skill_if_needed :: proc(
+	resolved_base: string,
+	base_arg: string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	odin_files := EMBEDDED_ODIN_SKILL_FILES
+
+	// If `<base_dir>/odin-modern/.mimir-skill-manifest` exists as a regular file, it is
+	// Mimir-managed -> sync/update it cleanly.
+	odin_mf_path, mf_join_err := os.join_path({resolved_base, ODIN_SKILL_DIR_NAME, SKILL_MANIFEST_FILENAME}, allocator)
+	if mf_join_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(odin_mf_path, allocator)
+
+	odin_managed := false
+	if om_fi, om_st_err := os.stat_do_not_follow_links(odin_mf_path, allocator); om_st_err == nil {
+		odin_managed = om_fi.type == .Regular
+		os.file_info_delete(om_fi, allocator)
+	}
+	if odin_managed {
+		return _sync_embedded_skill_dir(resolved_base, base_arg, ODIN_SKILL_DIR_NAME, odin_files[:], io_ctx, allocator)
+	}
+
+	// Otherwise, check if the user already has any Odin skill directory (`odin`, `odin-*`, `odin_*`).
+	existing_name, has_existing, scan_ok := _find_existing_user_odin_skill(resolved_base, allocator)
+	if !scan_ok {
+		_write_err_line(io_ctx.stderr, "error: failed to inspect skills directory for existing Odin skills")
+		return .IO_Error
+	}
+	if has_existing {
+		defer delete(existing_name, allocator)
+		display_existing, disp_ok := _format_display_target(base_arg, existing_name, allocator)
+		if !disp_ok {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		defer delete(display_existing, allocator)
+		if _write_kept_odin_summary(io_ctx.stdout, display_existing) != .None {
+			return .IO_Error
+		}
+		return .Ok
+	}
+
+	// No Odin skill exists yet -> install and manifest-track `odin-modern`.
+	return _sync_embedded_skill_dir(resolved_base, base_arg, ODIN_SKILL_DIR_NAME, odin_files[:], io_ctx, allocator)
+}
+
+@(private = "file", require_results)
+_sync_embedded_skill_dir :: proc(
+	resolved_base: string,
+	base_arg: string,
+	skill_dir_name: string,
+	files: []Embedded_Skill_File,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	fs_target_dir, join_err := os.join_path({resolved_base, skill_dir_name}, allocator)
 	if join_err != .None {
 		_write_err_line(io_ctx.stderr, "error: out of memory")
 		return .IO_Error
 	}
 	defer delete(fs_target_dir, allocator)
 
-	display_target, disp_ok := _format_display_target(base_arg, allocator)
+	display_target, disp_ok := _format_display_target(base_arg, skill_dir_name, allocator)
 	if !disp_ok {
 		_write_err_line(io_ctx.stderr, "error: out of memory")
 		return .IO_Error
 	}
 	defer delete(display_target, allocator)
 
-	// 1. Ensure <base_dir>/mimir exists and is a directory.
+	// 1. Ensure <base_dir>/<skill_dir_name> exists and is a directory.
 	if os.exists(fs_target_dir) {
 		if !os.is_directory(fs_target_dir) {
 			_write_err_line(io_ctx.stderr, "error: skill target exists and is not a directory: '", fs_target_dir, "'")
@@ -180,8 +282,8 @@ _cmd_skill :: proc(
 	unchanged := 0
 	removed := 0
 
-	for i in 0 ..< len(EMBEDDED_SKILL_FILES) {
-		ef := EMBEDDED_SKILL_FILES[i]
+	for i in 0 ..< len(files) {
+		ef := files[i]
 		if !_is_safe_skill_rel_path(ef.rel_path) {
 			_write_err_line(io_ctx.stderr, "error: internal invalid embedded skill path: '", ef.rel_path, "'")
 			return .IO_Error
@@ -276,7 +378,7 @@ _cmd_skill :: proc(
 			if !_is_safe_skill_rel_path(entry) {
 				continue
 			}
-			if _is_embedded_skill_file(entry) {
+			if _is_embedded_skill_file(entry, files) {
 				continue
 			}
 
@@ -313,8 +415,8 @@ _cmd_skill :: proc(
 	mf_sb: strings.Builder
 	strings.builder_init(&mf_sb, allocator)
 	defer strings.builder_destroy(&mf_sb)
-	for i in 0 ..< len(EMBEDDED_SKILL_FILES) {
-		strings.write_string(&mf_sb, EMBEDDED_SKILL_FILES[i].rel_path)
+	for i in 0 ..< len(files) {
+		strings.write_string(&mf_sb, files[i].rel_path)
 		strings.write_byte(&mf_sb, '\n')
 	}
 	new_manifest := strings.to_string(mf_sb)
@@ -327,13 +429,86 @@ _cmd_skill :: proc(
 	}
 
 	// 6. Emit compact summary line on stdout.
-	if _write_skill_summary(io_ctx.stdout, display_target, len(EMBEDDED_SKILL_FILES), written, unchanged, removed) != .None {
+	if _write_skill_summary(io_ctx.stdout, skill_dir_name, display_target, len(files), written, unchanged, removed) != .None {
 		return .IO_Error
 	}
 	return .Ok
 }
 
-// --- Internal Skill Sync Helpers ---
+// Match lowercase directory names equal to "odin" or starting with "odin-" / "odin_".
+@(private = "package", require_results)
+_is_odin_skill_dir_name :: proc "contextless" (name: string) -> bool {
+	if len(name) < 4 {
+		return false
+	}
+	to_lower :: #force_inline proc "contextless" (b: u8) -> u8 {
+		if b >= 'A' && b <= 'Z' {
+			return b + ('a' - 'A')
+		}
+		return b
+	}
+	if to_lower(name[0]) != 'o' ||
+	   to_lower(name[1]) != 'd' ||
+	   to_lower(name[2]) != 'i' ||
+	   to_lower(name[3]) != 'n' {
+		return false
+	}
+	if len(name) == 4 {
+		return true
+	}
+	return name[4] == '-' || name[4] == '_'
+}
+
+// Inspect `resolved_base` for any existing subdirectory whose lowercase name is "odin"
+// or starts with "odin-" / "odin_". Returns the lexicographically first match (owned) if found.
+@(private = "file", require_results)
+_find_existing_user_odin_skill :: proc(
+	resolved_base: string,
+	allocator: mem.Allocator,
+) -> (
+	name: string,
+	found: bool,
+	ok: bool,
+) {
+	entries, rd_err := os.read_all_directory_by_path(resolved_base, allocator)
+	if rd_err != nil {
+		return "", false, false
+	}
+	defer os.file_info_slice_delete(entries, allocator)
+
+	best := ""
+	for fi in entries {
+		if len(fi.name) == 0 || fi.name == "." || fi.name == ".." {
+			continue
+		}
+		if !_is_odin_skill_dir_name(fi.name) {
+			continue
+		}
+		is_dir := fi.type == .Directory
+		if !is_dir && fi.type == .Symlink {
+			child_path, join_err := os.join_path({resolved_base, fi.name}, allocator)
+			if join_err == .None {
+				is_dir = os.is_directory(child_path)
+				delete(child_path, allocator)
+			}
+		}
+		if !is_dir {
+			continue
+		}
+		if len(best) == 0 || fi.name < best {
+			best = fi.name
+		}
+	}
+
+	if len(best) == 0 {
+		return "", false, true
+	}
+	cloned, c_err := strings.clone(best, allocator)
+	if c_err != .None {
+		return "", false, false
+	}
+	return cloned, true, true
+}
 
 @(private = "file", require_results)
 _string_has_nul :: proc "contextless" (s: string) -> bool {
@@ -345,7 +520,7 @@ _string_has_nul :: proc "contextless" (s: string) -> bool {
 	return false
 }
 
-// Validate that `rel` is a strictly safe relative POSIX path within `<base_dir>/mimir`.
+// Validate that `rel` is a strictly safe relative POSIX path within `<base_dir>/<skill_dir>`.
 // Rejects empty paths, leading `/`, any `\`, any NUL byte, empty segments (`//` or trailing `/`),
 // `.` or `..` segments, Windows drive prefixes (`C:...`), and the manifest file itself.
 @(private = "package", require_results)
@@ -382,9 +557,9 @@ _is_safe_skill_rel_path :: proc "contextless" (rel: string) -> bool {
 }
 
 @(private = "file", require_results)
-_is_embedded_skill_file :: proc "contextless" (rel: string) -> bool {
-	for i in 0 ..< len(EMBEDDED_SKILL_FILES) {
-		if EMBEDDED_SKILL_FILES[i].rel_path == rel {
+_is_embedded_skill_file :: proc "contextless" (rel: string, files: []Embedded_Skill_File) -> bool {
+	for i in 0 ..< len(files) {
+		if files[i].rel_path == rel {
 			return true
 		}
 	}
@@ -434,7 +609,7 @@ _join_skill_rel_path :: proc(
 }
 
 @(private = "file", require_results)
-_format_display_target :: proc(base_arg: string, allocator: mem.Allocator) -> (string, bool) {
+_format_display_target :: proc(base_arg: string, skill_dir_name: string, allocator: mem.Allocator) -> (string, bool) {
 	end := len(base_arg)
 	for end > 1 && (base_arg[end - 1] == '/' || base_arg[end - 1] == '\\') {
 		end -= 1
@@ -445,11 +620,11 @@ _format_display_target :: proc(base_arg: string, allocator: mem.Allocator) -> (s
 	strings.builder_init(&sb, allocator)
 	if trimmed == "/" || trimmed == "\\" {
 		strings.write_string(&sb, trimmed)
-		strings.write_string(&sb, SKILL_DIR_NAME)
+		strings.write_string(&sb, skill_dir_name)
 	} else {
 		strings.write_string(&sb, trimmed)
 		strings.write_byte(&sb, '/')
-		strings.write_string(&sb, SKILL_DIR_NAME)
+		strings.write_string(&sb, skill_dir_name)
 	}
 	return strings.to_string(sb), true
 }
@@ -457,6 +632,7 @@ _format_display_target :: proc(base_arg: string, allocator: mem.Allocator) -> (s
 @(private = "file", require_results)
 _write_skill_summary :: proc(
 	w: io.Writer,
+	skill_name: string,
 	target_dir: string,
 	total: int,
 	written: int,
@@ -468,7 +644,9 @@ _write_skill_summary :: proc(
 	u_buf: [24]u8 = ---
 	r_buf: [24]u8 = ---
 
-	_write_str(w, "ok: synced mimir skill -> ") or_return
+	_write_str(w, "ok: synced ") or_return
+	_write_str(w, skill_name) or_return
+	_write_str(w, " skill -> ") or_return
 	_write_str(w, target_dir) or_return
 	_write_str(w, " (") or_return
 	_write_str(w, strconv.write_int(t_buf[:], i64(total), 10)) or_return
@@ -479,5 +657,13 @@ _write_skill_summary :: proc(
 	_write_str(w, " unchanged, ") or_return
 	_write_str(w, strconv.write_int(r_buf[:], i64(removed), 10)) or_return
 	_write_str(w, " removed)\n") or_return
+	return .None
+}
+
+@(private = "file", require_results)
+_write_kept_odin_summary :: proc(w: io.Writer, target_dir: string) -> io.Error {
+	_write_str(w, "ok: kept existing user Odin skill -> ") or_return
+	_write_str(w, target_dir) or_return
+	_write_str(w, "\n") or_return
 	return .None
 }

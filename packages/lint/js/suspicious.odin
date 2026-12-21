@@ -1156,3 +1156,170 @@ _check_useless_promise_resolve_reject :: proc(l: ^_Linter, expr: ast.Expr) {
 		)
 	}
 }
+
+// =============================================================================
+// Svelte 5 JS/TS Rules:
+// - `svelte/no-legacy-context` (X14406) — getContext/setContext/hasContext from "svelte"
+// - `svelte/no-document-query` (X14407) — document.querySelector*/getElement(s)By* in .svelte components
+// - `svelte/no-legacy-slots`   (X14414) — $$slots reference in .svelte component scripts
+// =============================================================================
+
+@(private = "package")
+_check_svelte_legacy_context :: proc(l: ^_Linter, imp: ^ast.Import_Declaration) {
+	if !(.Svelte_No_Legacy_Context in l.enabled) || imp == nil || imp.source == nil {
+		return
+	}
+	if imp.import_kind == .Type {
+		return
+	}
+	mod_spec, ok := _string_lit_value(imp.source)
+	if !ok || mod_spec != "svelte" {
+		return
+	}
+	for spec in imp.specifiers {
+		sp_item, is_named := spec.(^ast.Import_Specifier)
+		if !is_named || sp_item == nil || sp_item.import_kind == .Type {
+			continue
+		}
+		imported_name := ""
+		switch im in sp_item.imported {
+		case ^ast.Ident_Name:
+			if im != nil {
+				imported_name = im.name
+			}
+		case ^ast.Ident_Ref:
+			if im != nil {
+				imported_name = im.name
+			}
+		case ^ast.String_Literal:
+			if s, s_ok := _string_lit_value(im); s_ok {
+				imported_name = s
+			}
+		}
+		switch imported_name {
+		case "getContext", "setContext", "hasContext":
+			_emit_diag(
+				l,
+				.Svelte_No_Legacy_Context,
+				sp_item.span,
+				expected = "createContext",
+				found    = imported_name,
+				hint     = "use type-safe createContext() from 'svelte' instead of legacy getContext/setContext/hasContext",
+			)
+		}
+	}
+}
+
+@(private = "package")
+_check_svelte_document_query :: proc(l: ^_Linter, call: ^ast.Call_Expr) {
+	if !l.opts.is_svelte_component || !(.Svelte_No_Document_Query in l.enabled) || call == nil {
+		return
+	}
+	callee := ast.expr_without_parens(call.callee)
+	obj: ast.Expr = nil
+	method := ""
+	#partial switch c in callee {
+	case ^ast.Static_Member_Expr:
+		if c == nil {
+			return
+		}
+		obj = c.object
+		method = c.property.name
+	case ^ast.Computed_Member_Expr:
+		if c == nil {
+			return
+		}
+		m, ok := _static_string_expr(c.expression)
+		if !ok {
+			return
+		}
+		obj = c.object
+		method = m
+	case:
+		return
+	}
+
+	found_label, is_dom_query := _svelte_document_query_label(method)
+	if !is_dom_query {
+		return
+	}
+
+	obj_u := ast.expr_without_parens(obj)
+	#partial switch o in obj_u {
+	case ^ast.Ident_Ref:
+		if o == nil || o.name != "document" {
+			return
+		}
+		if _is_locally_bound_ident(l, o) {
+			return
+		}
+	case ^ast.Static_Member_Expr:
+		if o == nil || o.property.name != "document" {
+			return
+		}
+		base_id, is_id := ast.expr_without_parens(o.object).(^ast.Ident_Ref)
+		if !is_id || base_id == nil || (base_id.name != "window" && base_id.name != "globalThis") {
+			return
+		}
+		if _is_locally_bound_ident(l, base_id) {
+			return
+		}
+	case:
+		return
+	}
+
+	_emit_diag(
+		l,
+		.Svelte_No_Document_Query,
+		call.span,
+		expected = "bind:this or {@attach ...}",
+		found    = found_label,
+		hint     = "avoid direct document DOM queries in Svelte components; use bind:this, {@attach ...}, or element parameters",
+	)
+}
+
+@(private = "package")
+_check_svelte_legacy_slots_ident :: proc(l: ^_Linter, ident: ^ast.Ident_Ref) {
+	if !l.opts.is_svelte_component || !(.Svelte_No_Legacy_Slots in l.enabled) || ident == nil {
+		return
+	}
+	if ident.name != "$$slots" {
+		return
+	}
+	if _is_locally_bound_ident(l, ident) {
+		return
+	}
+	_emit_diag(
+		l,
+		.Svelte_No_Legacy_Slots,
+		ident.span,
+		expected = "snippet props via $props()",
+		found    = "$$slots",
+		hint     = "replace legacy $$slots with optional snippet props from $props()",
+	)
+}
+
+@(private = "file", require_results)
+_is_locally_bound_ident :: #force_inline proc "contextless" (l: ^_Linter, ident: ^ast.Ident_Ref) -> bool {
+	if l.sem == nil || ident == nil || syntax.reference_id_is_none(ident.reference_id) {
+		return false
+	}
+	return !syntax.symbol_id_is_none(semantic.scoping_reference_symbol(&l.sem.scoping, ident.reference_id))
+}
+
+@(private = "file", require_results)
+_svelte_document_query_label :: #force_inline proc "contextless" (method: string) -> (string, bool) {
+	switch method {
+	case "querySelector":
+		return "document.querySelector", true
+	case "querySelectorAll":
+		return "document.querySelectorAll", true
+	case "getElementById":
+		return "document.getElementById", true
+	case "getElementsByClassName":
+		return "document.getElementsByClassName", true
+	case "getElementsByTagName":
+		return "document.getElementsByTagName", true
+	}
+	return "", false
+}

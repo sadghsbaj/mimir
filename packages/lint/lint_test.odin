@@ -872,3 +872,128 @@ test_workspace_constant_condition_dedup :: proc(t: ^testing.T) {
 	testing.expect_value(t, _count_code(&res_off.files[0].diags, lint_core.DIAG_X_LINT_NO_CONSTANT_CONDITION), 0)
 	testing.expect_value(t, _count_code(&res_off.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 3)
 }
+
+@(test)
+test_svelte5_full_pipeline_rules_and_fp_guards :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	scratch: arena.Arena
+	testing.expect_value(t, arena.init(&scratch, {mode = .Growing_VM}), nil)
+	defer arena.destroy(&scratch)
+
+	opts := default_file_lint_options()
+	opts.parts = {.Rules}
+
+	// 1. FP GUARD: `document.getElementById("app")` in `src/main.ts` MUST NOT trigger svelte/no-document-query!
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		main_src := "import { mount } from \"svelte\";\nimport App from \"./App.svelte\";\nmount(App, { target: document.getElementById(\"app\") as HTMLElement });\n"
+		se := lint_file_source(main_src, "src/main.ts", .TS, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_DOCUMENT_QUERY), 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_CONTEXT), 0)
+	}
+
+	// 2. `.svelte.ts` module: svelte/no-legacy-context fires on getContext/setContext/hasContext, NOT on createContext;
+	//    and svelte/no-document-query does NOT fire in standalone `.svelte.ts`!
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		mod_src := "import { getContext, setContext, hasContext, createContext } from \"svelte\";\nexport const ctx = createContext<number>();\nexport const root = document.getElementById(\"root\");\nvoid getContext; void setContext; void hasContext;\n"
+		se := lint_file_source(mod_src, "src/ctx.svelte.ts", .TS, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_CONTEXT), 3)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_DOCUMENT_QUERY), 0)
+	}
+
+	// 3. Full `.svelte` component exercising ALL 14 new Svelte 5 rules with ZERO duplicate diagnostics
+	//    between lint_web and lint_js!
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		sv_src :=
+			"<script lang=\"ts\" context=\"module\">\n" +
+			"  export const TAG = \"v1\";\n" +
+			"</script>\n" +
+			"<script lang=\"ts\">\n" +
+			"  import { getContext } from \"svelte\";\n" +
+			"  const ctx = getContext(\"k\");\n" +
+			"  const el = document.querySelector(\".box\");\n" +
+			"  const hasSlot = Boolean($$slots.default);\n" +
+			"  let n = $state(1);\n" +
+			"  void ctx; void el; void hasSlot;\n" +
+			"</script>\n" +
+			"<svelte:options runes={false} />\n" +
+			"<div class:on={n > 0} use:act on:click={() => document.getElementById(\"x\")}>\n" +
+			"  <Card let:row><span slot=\"hdr\">{row}</span></Card>\n" +
+			"  <slot />\n" +
+			"  <svelte:component this={Comp} />\n" +
+			"  <svelte:self />\n" +
+			"  {#if n > 0}\n" +
+			"    {@const a = 1}\n" +
+			"    {const b = $derived(n * 2)}\n" +
+			"    {let c = 1}\n" +
+			"    <p>{a}{b}{c}</p>\n" +
+			"  {/if}\n" +
+			"</div>\n"
+
+		se := lint_file_source(sv_src, "src/Legacy.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_CLASS_DIRECTIVE), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_USE_ACTION), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_CONTEXT), 1)
+		// 1 in <script> + 1 in template onclick = 2 (zero duplication!).
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_DOCUMENT_QUERY), 2)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_CONST_TAG), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_REACTIVE_TEMPLATE_CONST), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_REQUIRE_RUNE_IN_TEMPLATE_LET), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_EVENT_DIRECTIVE), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_LET_DIRECTIVE), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_SCRIPT_CONTEXT_MODULE), 1)
+		// $$slots in <script> (1) + slot="hdr" (1) + <slot /> (1) = 3 (zero duplication!).
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_SLOTS), 3)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_SVELTE_COMPONENT), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_SVELTE_SELF), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_SVELTE_NO_LEGACY_OPTIONS), 1)
+	}
+
+	// 4. End-to-end .Safe auto-fix for `<script lang="ts" context="module">` -> `<script lang="ts" module>`.
+	{
+		src := "<script lang=\"ts\" context=\"module\">\n  export const X = 1;\n</script>\n<p>ok</p>\n"
+		fix_res := lint_and_fix_file(src, "src/Mod.svelte", .Svelte, opts, .Safe_Only, nil, &scratch, alloc)
+		defer if fix_res.changed { delete(fix_res.output, alloc) }
+		testing.expect(t, fix_res.changed)
+		testing.expect_value(t, fix_res.output, "<script lang=\"ts\" module>\n  export const X = 1;\n</script>\n<p>ok</p>\n")
+	}
+
+	// 5. Modern Svelte 5.56+ component produces ZERO Svelte lint diagnostics.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		modern_src :=
+			"<script lang=\"ts\" module>\n" +
+			"  export const X = 1;\n" +
+			"</script>\n" +
+			"<script lang=\"ts\">\n" +
+			"  import { createContext } from \"svelte\";\n" +
+			"  const [getVal, setVal] = createContext<number>();\n" +
+			"  let count = $state(0);\n" +
+			"  void getVal; void setVal;\n" +
+			"</script>\n" +
+			"<svelte:options runes={true} />\n" +
+			"<div class={{ active: count > 0 }} onclick={() => { count += 1; }}>\n" +
+			"  {#if count >= 0}\n" +
+			"    {const base = 1}\n" +
+			"    {let doubled = $derived(count * 2)}\n" +
+			"    <p>{base}{doubled}</p>\n" +
+			"  {/if}\n" +
+			"</div>\n"
+		se := lint_file_source(modern_src, "src/Modern.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, len(bag.items), 0)
+	}
+}

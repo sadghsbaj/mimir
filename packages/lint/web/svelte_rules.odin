@@ -9,9 +9,22 @@ import svelte "../../svelte"
 
 // =============================================================================
 // Svelte 5 Rules:
-// - svelte/require-each-key             (X14401) — {#each} without (key)
-// - svelte/no-state-mutated-in-derived  (X14402) — mutating $state/$state.raw inside $derived/$derived.by
-// - svelte/no-debug-tag                 (X14403) — {@debug} with .Safe deletion fix
+// - svelte/require-each-key               (X14401) — {#each} without (key)
+// - svelte/no-state-mutated-in-derived    (X14402) — mutating $state/$state.raw inside $derived/$derived.by
+// - svelte/no-debug-tag                   (X14403) — {@debug} with .Safe deletion fix
+// - svelte/no-class-directive             (X14404) — deprecated class: directive
+// - svelte/no-use-action                  (X14405) — deprecated use:action directive
+// - svelte/no-document-query              (X14407) — document.querySelector*/getElement(s)By* in templates
+// - svelte/no-const-tag                   (X14408) — legacy {@const} tag
+// - svelte/no-reactive-template-const     (X14409) — {const x = $derived/$state(...)}
+// - svelte/require-rune-in-template-let   (X14410) — {let x = non-rune}
+// - svelte/no-event-directive             (X14411) — deprecated on: event directive
+// - svelte/no-let-directive               (X14412) — deprecated let: slot directive
+// - svelte/no-script-context-module       (X14413) — <script context="module"> with .Safe fix
+// - svelte/no-legacy-slots                (X14414) — <slot>, slot="...", <svelte:fragment>, $$slots
+// - svelte/no-svelte-component            (X14415) — deprecated <svelte:component>
+// - svelte/no-svelte-self                 (X14416) — deprecated <svelte:self>
+// - svelte/no-legacy-options              (X14417) — deprecated accessors/immutable/runes={false}
 // Plus shared HTML5 & security rules on template elements/{@html}, and CSS rules on <style>.
 // =============================================================================
 
@@ -27,10 +40,27 @@ _lint_svelte_doc :: proc(ctx: ^Web_Ctx, doc: ^svelte.Document) {
 		return
 	}
 
+	// 0. Check deprecated `<script context="module">` on top-level script blocks.
+	if lint_core.rule_enabled(ctx.rules, .Svelte_No_Script_Context_Module) && !ctx.stopped {
+		_check_svelte_script_context_module(ctx, doc.module_script)
+		_check_svelte_script_context_module(ctx, doc.instance_script)
+		for extra in doc.extra_scripts {
+			_check_svelte_script_context_module(ctx, extra)
+		}
+	}
+
 	// 1. Template walk (Svelte rules + HTML5 rules + markup security rules).
 	ids: Id_Tracker
 	defer id_tracker_destroy(&ids)
-	_walk_svelte_nodes(ctx, doc.children, &ids, 0)
+
+	escan := _Template_Expr_Scanner{
+		ctx                = ctx,
+		check_doc_query    = lint_core.rule_enabled(ctx.rules, .Svelte_No_Document_Query),
+		check_legacy_slots = lint_core.rule_enabled(ctx.rules, .Svelte_No_Legacy_Slots),
+	}
+	defer _template_expr_scanner_destroy(&escan)
+
+	_walk_svelte_nodes(ctx, doc.children, &ids, &escan, false, 0)
 
 	// 2. Runes check on <script> blocks: svelte/no-state-mutated-in-derived.
 	if lint_core.rule_enabled(ctx.rules, .Svelte_No_State_Mutated_In_Derived) && !ctx.stopped {
@@ -57,6 +87,8 @@ _walk_svelte_nodes :: proc(
 	ctx: ^Web_Ctx,
 	nodes: []svelte.Node,
 	ids: ^Id_Tracker,
+	escan: ^_Template_Expr_Scanner,
+	parent_is_custom_el: bool,
 	depth: int,
 ) {
 	if ctx.stopped || depth > MAX_SVELTE_WALK_DEPTH {
@@ -72,35 +104,104 @@ _walk_svelte_nodes :: proc(
 			if n == nil {
 				continue
 			}
-			_lint_svelte_element(ctx, n, ids)
+			_lint_svelte_element(ctx, n, ids, escan, parent_is_custom_el)
 			if len(n.children) > 0 {
-				_walk_svelte_nodes(ctx, n.children, ids, depth + 1)
+				is_custom := n.namespace == .Html && _tag_has_hyphen(n.lower_tag_name)
+				_walk_svelte_nodes(ctx, n.children, ids, escan, is_custom, depth + 1)
 			}
 
 		case ^svelte.Component:
-			if n != nil && len(n.children) > 0 {
-				_walk_svelte_nodes(ctx, n.children, ids, depth + 1)
+			if n == nil {
+				continue
+			}
+			_lint_svelte_common_attrs(ctx, n.attrs, escan, check_slot_attr = !parent_is_custom_el)
+			if len(n.children) > 0 {
+				_walk_svelte_nodes(ctx, n.children, ids, escan, false, depth + 1)
 			}
 
 		case ^svelte.Svelte_Element:
-			if n != nil && len(n.children) > 0 {
-				_walk_svelte_nodes(ctx, n.children, ids, depth + 1)
+			if n == nil {
+				continue
+			}
+			_lint_svelte_meta_element(ctx, n, escan, parent_is_custom_el)
+			if len(n.children) > 0 {
+				_walk_svelte_nodes(ctx, n.children, ids, escan, false, depth + 1)
 			}
 
 		case ^svelte.Slot_Element:
-			if n != nil && len(n.children) > 0 {
-				_walk_svelte_nodes(ctx, n.children, ids, depth + 1)
+			if n == nil {
+				continue
+			}
+			if lint_core.rule_enabled(ctx.rules, .Svelte_No_Legacy_Slots) {
+				slot_span := n.open_span if sp.is_valid(n.open_span) else n.span
+				emit_rule(
+					ctx,
+					.Svelte_No_Legacy_Slots,
+					slot_span,
+					found    = "<slot>",
+					expected = "{@render children?.()}",
+					hint     = "replace legacy <slot> with Svelte 5 {@render ...} and snippet props",
+				)
+			}
+			_lint_svelte_common_attrs(ctx, n.attrs, escan, check_slot_attr = false)
+			if len(n.children) > 0 {
+				_walk_svelte_nodes(ctx, n.children, ids, escan, false, depth + 1)
+			}
+
+		case ^svelte.Expression_Tag:
+			if n != nil {
+				_scan_template_js_expr(escan, n.expr)
 			}
 
 		case ^svelte.Html_Tag:
-			if n != nil && lint_core.rule_enabled(ctx.rules, .Security_No_Inner_Html) {
-				emit_rule(
-					ctx,
-					.Security_No_Inner_Html,
-					n.span,
-					found = "{@html ...}",
-					hint  = "avoid {@html} with untrusted input; sanitize HTML before injecting into the DOM",
-				)
+			if n != nil {
+				if lint_core.rule_enabled(ctx.rules, .Security_No_Inner_Html) {
+					emit_rule(
+						ctx,
+						.Security_No_Inner_Html,
+						n.span,
+						found = "{@html ...}",
+						hint  = "avoid {@html} with untrusted input; sanitize HTML before injecting into the DOM",
+					)
+				}
+				_scan_template_js_expr(escan, n.expr)
+			}
+
+		case ^svelte.Render_Tag:
+			if n != nil {
+				_scan_template_js_expr(escan, n.expr)
+			}
+
+		case ^svelte.Attach_Tag:
+			if n != nil {
+				_scan_template_js_expr(escan, n.expr)
+			}
+
+		case ^svelte.Const_Tag:
+			if n != nil {
+				if n.is_legacy_at_const {
+					if lint_core.rule_enabled(ctx.rules, .Svelte_No_Const_Tag) {
+						emit_rule(
+							ctx,
+							.Svelte_No_Const_Tag,
+							n.span,
+							found    = "{@const ...}",
+							expected = "{let x = $derived(...)} or {const x = ...}",
+							hint     = "replace legacy {@const} tag with {let x = $derived(...)} for reactive values or {const x = ...} for static one-time values",
+						)
+					}
+				} else if lint_core.rule_enabled(ctx.rules, .Svelte_No_Reactive_Template_Const) {
+					_check_reactive_template_const(ctx, n)
+				}
+				_scan_template_var_decl(escan, n.decl)
+			}
+
+		case ^svelte.Let_Tag:
+			if n != nil {
+				if lint_core.rule_enabled(ctx.rules, .Svelte_Require_Rune_In_Template_Let) {
+					_check_require_rune_in_template_let(ctx, n)
+				}
+				_scan_template_var_decl(escan, n.decl)
 			}
 
 		case ^svelte.Debug_Tag:
@@ -132,31 +233,38 @@ _walk_svelte_nodes :: proc(
 					hint     = "provide a unique (key) expression in {#each} for stable DOM reconciliation",
 				)
 			}
+			_scan_template_js_expr(escan, n.expr)
+			_scan_template_js_expr(escan, n.key_expr)
 			branches := [2][]svelte.Node{n.body, n.fallback}
-			_walk_svelte_exclusive_branches(ctx, branches[:], ids, depth + 1)
+			_walk_svelte_exclusive_branches(ctx, branches[:], ids, escan, parent_is_custom_el, depth + 1)
 
 		case ^svelte.If_Block:
 			if n == nil {
 				continue
 			}
+			_scan_template_js_expr(escan, n.test)
 			branches := [2][]svelte.Node{n.consequent, n.alternate}
-			_walk_svelte_exclusive_branches(ctx, branches[:], ids, depth + 1)
+			_walk_svelte_exclusive_branches(ctx, branches[:], ids, escan, parent_is_custom_el, depth + 1)
 
 		case ^svelte.Await_Block:
 			if n == nil {
 				continue
 			}
+			_scan_template_js_expr(escan, n.expr)
 			branches := [3][]svelte.Node{n.pending, n.then_body, n.catch_body}
-			_walk_svelte_exclusive_branches(ctx, branches[:], ids, depth + 1)
+			_walk_svelte_exclusive_branches(ctx, branches[:], ids, escan, parent_is_custom_el, depth + 1)
 
 		case ^svelte.Key_Block:
-			if n != nil && len(n.body) > 0 {
-				_walk_svelte_nodes(ctx, n.body, ids, depth + 1)
+			if n != nil {
+				_scan_template_js_expr(escan, n.expr)
+				if len(n.body) > 0 {
+					_walk_svelte_nodes(ctx, n.body, ids, escan, parent_is_custom_el, depth + 1)
+				}
 			}
 
 		case ^svelte.Snippet_Block:
 			if n != nil && len(n.body) > 0 {
-				_walk_svelte_nodes(ctx, n.body, ids, depth + 1)
+				_walk_svelte_nodes(ctx, n.body, ids, escan, false, depth + 1)
 			}
 		}
 	}
@@ -170,6 +278,8 @@ _walk_svelte_exclusive_branches :: proc(
 	ctx: ^Web_Ctx,
 	branches: [][]svelte.Node,
 	ids: ^Id_Tracker,
+	escan: ^_Template_Expr_Scanner,
+	parent_is_custom_el: bool,
 	depth: int,
 ) {
 	non_empty := 0
@@ -184,7 +294,7 @@ _walk_svelte_exclusive_branches :: proc(
 		return
 	}
 	if non_empty == 1 {
-		_walk_svelte_nodes(ctx, branches[only_idx], ids, depth)
+		_walk_svelte_nodes(ctx, branches[only_idx], ids, escan, parent_is_custom_el, depth)
 		return
 	}
 
@@ -202,7 +312,7 @@ _walk_svelte_exclusive_branches :: proc(
 		if len(b) == 0 {
 			continue
 		}
-		_walk_svelte_nodes(ctx, b, ids, depth)
+		_walk_svelte_nodes(ctx, b, ids, escan, parent_is_custom_el, depth)
 		if id_tracker_len(ids) > base_len {
 			id_tracker_copy_from(ctx, ids, base_len, &union_ids, &union_inited)
 			id_tracker_rewind(ids, base_len)
@@ -266,7 +376,13 @@ _svelte_attr_url_prefix :: proc "contextless" (attr: ^svelte.Attribute) -> (stri
 }
 
 @(private = "file")
-_lint_svelte_element :: proc(ctx: ^Web_Ctx, elem: ^svelte.Element, ids: ^Id_Tracker) {
+_lint_svelte_element :: proc(
+	ctx: ^Web_Ctx,
+	elem: ^svelte.Element,
+	ids: ^Id_Tracker,
+	escan: ^_Template_Expr_Scanner,
+	parent_is_custom_el: bool,
+) {
 	is_img := elem.namespace == .Html && elem.lower_tag_name == "img"
 	is_link := elem.namespace == .Html && (elem.lower_tag_name == "a" || elem.lower_tag_name == "area")
 
@@ -280,15 +396,45 @@ _lint_svelte_element :: proc(ctx: ^Web_Ctx, elem: ^svelte.Element, ids: ^Id_Trac
 	rel_safe := false
 
 	for item in elem.attrs {
-		#partial switch it in item {
+		switch it in item {
 		case ^svelte.Spread_Attr:
 			has_spread = true
+			if it != nil {
+				_scan_template_js_expr(escan, it.expr)
+			}
+
+		case ^svelte.Directive:
+			if it == nil {
+				continue
+			}
+			_check_svelte_directive(ctx, it)
+			_scan_svelte_directive_exprs(escan, it)
+
+		case ^svelte.Attach_Tag:
+			if it != nil {
+				_scan_template_js_expr(escan, it.expr)
+			}
 
 		case ^svelte.Attribute:
 			if it == nil {
 				continue
 			}
 			name := it.lower_name
+
+			// 0. svelte/no-legacy-slots (`slot="..."` attribute, skipping native custom-element children).
+			if name == "slot" && !parent_is_custom_el && lint_core.rule_enabled(ctx.rules, .Svelte_No_Legacy_Slots) {
+				emit_rule(
+					ctx,
+					.Svelte_No_Legacy_Slots,
+					it.span,
+					found    = "slot",
+					expected = "{#snippet name()}",
+					hint     = "replace legacy slot=\"...\" attribute with Svelte 5 {#snippet ...}",
+				)
+			}
+
+			// Scan any dynamic `{expr}` parts inside the attribute value.
+			_scan_svelte_attr_parts(escan, it.parts)
 
 			// 1. html/no-duplicate-id (static non-empty id only).
 			if name == "id" {
@@ -350,6 +496,624 @@ _lint_svelte_element :: proc(ctx: ^Web_Ctx, elem: ^svelte.Element, ids: ^Id_Trac
 	if is_link && has_target_blank && !rel_safe && !has_spread {
 		emit_target_blank_diag(ctx, target_span, has_rel)
 	}
+}
+
+@(private = "file")
+_lint_svelte_common_attrs :: proc(
+	ctx: ^Web_Ctx,
+	attrs: []svelte.Attr_Item,
+	escan: ^_Template_Expr_Scanner,
+	check_slot_attr: bool,
+) {
+	for item in attrs {
+		if ctx.stopped {
+			return
+		}
+		switch it in item {
+		case ^svelte.Attribute:
+			if it == nil {
+				continue
+			}
+			if check_slot_attr && it.lower_name == "slot" && lint_core.rule_enabled(ctx.rules, .Svelte_No_Legacy_Slots) {
+				emit_rule(
+					ctx,
+					.Svelte_No_Legacy_Slots,
+					it.span,
+					found    = "slot",
+					expected = "{#snippet name()}",
+					hint     = "replace legacy slot=\"...\" attribute with Svelte 5 {#snippet ...}",
+				)
+			}
+			_scan_svelte_attr_parts(escan, it.parts)
+
+		case ^svelte.Directive:
+			if it == nil {
+				continue
+			}
+			_check_svelte_directive(ctx, it)
+			_scan_svelte_directive_exprs(escan, it)
+
+		case ^svelte.Spread_Attr:
+			if it != nil {
+				_scan_template_js_expr(escan, it.expr)
+			}
+
+		case ^svelte.Attach_Tag:
+			if it != nil {
+				_scan_template_js_expr(escan, it.expr)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_lint_svelte_meta_element :: proc(
+	ctx: ^Web_Ctx,
+	elem: ^svelte.Svelte_Element,
+	escan: ^_Template_Expr_Scanner,
+	parent_is_custom_el: bool,
+) {
+	diag_span := elem.open_span if sp.is_valid(elem.open_span) else elem.span
+	#partial switch elem.element_kind {
+	case .Fragment:
+		if lint_core.rule_enabled(ctx.rules, .Svelte_No_Legacy_Slots) {
+			emit_rule(
+				ctx,
+				.Svelte_No_Legacy_Slots,
+				diag_span,
+				found    = "<svelte:fragment>",
+				expected = "{#snippet name()}",
+				hint     = "replace legacy <svelte:fragment> with Svelte 5 {#snippet ...}",
+			)
+		}
+	case .Component:
+		if lint_core.rule_enabled(ctx.rules, .Svelte_No_Svelte_Component) {
+			emit_rule(
+				ctx,
+				.Svelte_No_Svelte_Component,
+				diag_span,
+				found    = "<svelte:component>",
+				expected = "<Component />",
+				hint     = "replace deprecated <svelte:component this={Comp} /> with dynamic component tag <Comp />",
+			)
+		}
+	case .Self:
+		if lint_core.rule_enabled(ctx.rules, .Svelte_No_Svelte_Self) {
+			emit_rule(
+				ctx,
+				.Svelte_No_Svelte_Self,
+				diag_span,
+				found    = "<svelte:self>",
+				expected = "import Self from './Self.svelte'",
+				hint     = "replace deprecated <svelte:self /> by importing the component directly",
+			)
+		}
+	case .Options:
+		_check_svelte_legacy_options(ctx, elem)
+	}
+
+	// Avoid double-reporting slot="..." on <svelte:fragment>; still check directives & expressions.
+	_lint_svelte_common_attrs(ctx, elem.attrs, escan, check_slot_attr = !parent_is_custom_el && elem.element_kind != .Fragment)
+}
+
+@(private = "file")
+_check_svelte_directive :: proc(ctx: ^Web_Ctx, dir: ^svelte.Directive) {
+	if dir == nil || ctx.stopped {
+		return
+	}
+	#partial switch dir.kind {
+	case .Class:
+		if lint_core.rule_enabled(ctx.rules, .Svelte_No_Class_Directive) {
+			emit_rule(
+				ctx,
+				.Svelte_No_Class_Directive,
+				dir.span,
+				found    = dir.name if len(dir.name) > 0 else "class:",
+				expected = "class={{ ... }} or class={[...]}",
+				hint     = "replace deprecated class: directive with class object or array syntax",
+			)
+		}
+	case .Use:
+		if lint_core.rule_enabled(ctx.rules, .Svelte_No_Use_Action) {
+			emit_rule(
+				ctx,
+				.Svelte_No_Use_Action,
+				dir.span,
+				found    = dir.name if len(dir.name) > 0 else "use:",
+				expected = "{@attach ...}",
+				hint     = "replace deprecated use:action directive with Svelte 5 {@attach ...} attachment",
+			)
+		}
+	case .On:
+		if lint_core.rule_enabled(ctx.rules, .Svelte_No_Event_Directive) {
+			emit_rule(
+				ctx,
+				.Svelte_No_Event_Directive,
+				dir.span,
+				found    = dir.name if len(dir.name) > 0 else "on:",
+				expected = "on<event>={...}",
+				hint     = "replace deprecated on: event directive with event attribute (e.g. onclick={...}), callback prop, or on() from 'svelte/events'",
+			)
+		}
+	case .Let:
+		if lint_core.rule_enabled(ctx.rules, .Svelte_No_Let_Directive) {
+			emit_rule(
+				ctx,
+				.Svelte_No_Let_Directive,
+				dir.span,
+				found    = dir.name if len(dir.name) > 0 else "let:",
+				expected = "{#snippet name(param)}",
+				hint     = "replace deprecated let: directive with {#snippet ...} parameters",
+			)
+		}
+	}
+}
+
+// =============================================================================
+// Rule: svelte/no-script-context-module (X14413, .Safe fix)
+// =============================================================================
+
+@(private = "file")
+_check_svelte_script_context_module :: proc(ctx: ^Web_Ctx, blk: ^svelte.Script_Block) {
+	if blk == nil || ctx.stopped || len(blk.attrs) == 0 {
+		return
+	}
+	has_module_attr := false
+	for item in blk.attrs {
+		if attr, ok := item.(^svelte.Attribute); ok && attr != nil && attr.lower_name == "module" {
+			has_module_attr = true
+			break
+		}
+	}
+	for item in blk.attrs {
+		attr, ok := item.(^svelte.Attribute)
+		if !ok || attr == nil || attr.lower_name != "context" {
+			continue
+		}
+		if val, has_val := _svelte_attr_static_value(attr); has_val && val == "module" {
+			emit_rule(
+				ctx,
+				.Svelte_No_Script_Context_Module,
+				attr.span,
+				found      = "context=\"module\"",
+				expected   = "module",
+				hint       = "use <script module> instead of deprecated <script context=\"module\">",
+				fix_edit   = diag.Fix_Edit{span = attr.span, replacement = "module"},
+				has_fix    = sp.is_valid(attr.span) && !has_module_attr,
+				fix_safety = .Safe,
+			)
+		}
+	}
+}
+
+// =============================================================================
+// Rules: svelte/no-reactive-template-const (X14409) & svelte/require-rune-in-template-let (X14410)
+// =============================================================================
+
+@(private = "file", require_results)
+_classify_template_reactive_rune :: proc "contextless" (init: js_ast.Expr) -> (svelte.Rune_Kind, bool) {
+	if init == nil {
+		return .None, false
+	}
+	expr := _unwrap_js_expr(init)
+	call, is_call := expr.(^js_ast.Call_Expr)
+	if !is_call || call == nil {
+		return .None, false
+	}
+	kind := svelte.classify_rune_call(call)
+	#partial switch kind {
+	case .Derived, .Derived_By, .State, .State_Raw:
+		return kind, true
+	}
+	return .None, false
+}
+
+@(private = "file")
+_check_reactive_template_const :: proc(ctx: ^Web_Ctx, tag: ^svelte.Const_Tag) {
+	if tag == nil || tag.is_legacy_at_const || tag.decl == nil {
+		return
+	}
+	multi := len(tag.decl.declarations) > 1
+	for &vd in tag.decl.declarations {
+		if kind, is_reactive := _classify_template_reactive_rune(vd.init); is_reactive {
+			diag_span := vd.span if (multi && sp.is_valid(vd.span)) else tag.span
+			emit_rule(
+				ctx,
+				.Svelte_No_Reactive_Template_Const,
+				diag_span,
+				found    = svelte.rune_kind_name(kind),
+				expected = "{let ...}",
+				hint     = "reactive runes ($derived/$state) must use {let ...} instead of {const ...}; reactive updates break in {const}",
+			)
+		}
+	}
+}
+
+@(private = "file")
+_check_require_rune_in_template_let :: proc(ctx: ^Web_Ctx, tag: ^svelte.Let_Tag) {
+	if tag == nil || tag.decl == nil {
+		return
+	}
+	multi := len(tag.decl.declarations) > 1
+	for &vd in tag.decl.declarations {
+		if _, is_reactive := _classify_template_reactive_rune(vd.init); !is_reactive {
+			diag_span := vd.span if (multi && sp.is_valid(vd.span)) else tag.span
+			emit_rule(
+				ctx,
+				.Svelte_Require_Rune_In_Template_Let,
+				diag_span,
+				found    = "{let ...}",
+				expected = "{let x = $derived(...)} or {const x = ...}",
+				hint     = "template {let} without $derived/$state evaluates only once at mount; wrap in $derived(...)/$state(...) or use {const ...}",
+			)
+		}
+	}
+}
+
+// =============================================================================
+// Rule: svelte/no-legacy-options (X14417)
+// =============================================================================
+
+@(private = "file")
+_check_svelte_legacy_options :: proc(ctx: ^Web_Ctx, elem: ^svelte.Svelte_Element) {
+	if elem == nil || !lint_core.rule_enabled(ctx.rules, .Svelte_No_Legacy_Options) {
+		return
+	}
+	for item in elem.attrs {
+		attr, ok := item.(^svelte.Attribute)
+		if !ok || attr == nil || attr.is_duplicate {
+			continue
+		}
+		switch attr.lower_name {
+		case "accessors":
+			emit_rule(
+				ctx,
+				.Svelte_No_Legacy_Options,
+				attr.span,
+				found = "accessors",
+				hint  = "accessors option is deprecated in Svelte 5 runes mode",
+			)
+		case "immutable":
+			emit_rule(
+				ctx,
+				.Svelte_No_Legacy_Options,
+				attr.span,
+				found = "immutable",
+				hint  = "immutable option is deprecated in Svelte 5; $state provides fine-grained reactivity",
+			)
+		case "runes":
+			if _svelte_attr_is_static_false(attr) {
+				emit_rule(
+					ctx,
+					.Svelte_No_Legacy_Options,
+					attr.span,
+					found    = "runes={false}",
+					expected = "runes={true} or omit runes option",
+					hint     = "runes={false} legacy mode is deprecated; migrate component to Svelte 5 runes",
+				)
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_svelte_attr_is_static_false :: proc "contextless" (attr: ^svelte.Attribute) -> bool {
+	if attr == nil || !attr.has_value || len(attr.parts) != 1 {
+		return false
+	}
+	switch p in attr.parts[0] {
+	case ^svelte.Expression_Tag:
+		if p != nil && p.expr != nil {
+			if bl, is_bl := _unwrap_js_expr(p.expr).(^js_ast.Boolean_Literal); is_bl && bl != nil {
+				return !bl.value
+			}
+		}
+	case ^svelte.Text:
+		if p != nil {
+			return ascii_ieq(ascii_trim_space(p.value), "false")
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_tag_has_hyphen :: #force_inline proc "contextless" (s: string) -> bool {
+	for i in 0 ..< len(s) {
+		if s[i] == '-' {
+			return true
+		}
+	}
+	return false
+}
+
+// =============================================================================
+// Template JS Expression Scanner:
+// - svelte/no-document-query (X14407) in template expressions
+// - svelte/no-legacy-slots   (X14414) `$$slots` identifier in template expressions
+// =============================================================================
+
+@(private = "file")
+_Template_Expr_Scanner :: struct {
+	ctx:                ^Web_Ctx,
+	wctx:               js_ast.Walk_Ctx,
+	wctx_inited:        bool,
+	check_doc_query:    bool,
+	check_legacy_slots: bool,
+}
+
+@(private = "file")
+_template_expr_scanner_destroy :: proc(escan: ^_Template_Expr_Scanner) {
+	if escan.wctx_inited {
+		js_ast.walk_ctx_destroy(&escan.wctx)
+		escan.wctx_inited = false
+	}
+}
+
+@(private = "file")
+_scan_svelte_attr_parts :: proc(escan: ^_Template_Expr_Scanner, parts: []svelte.Attribute_Part) {
+	if (!escan.check_doc_query && !escan.check_legacy_slots) || escan.ctx.stopped {
+		return
+	}
+	for p in parts {
+		if et, ok := p.(^svelte.Expression_Tag); ok && et != nil {
+			_scan_template_js_expr(escan, et.expr)
+		}
+	}
+}
+
+@(private = "file")
+_scan_svelte_directive_exprs :: proc(escan: ^_Template_Expr_Scanner, dir: ^svelte.Directive) {
+	if dir == nil || (!escan.check_doc_query && !escan.check_legacy_slots) || escan.ctx.stopped {
+		return
+	}
+	if dir.expr != nil {
+		_scan_template_js_expr(escan, dir.expr)
+	} else if len(dir.parts) > 0 {
+		_scan_svelte_attr_parts(escan, dir.parts)
+	}
+}
+
+@(private = "file")
+_scan_template_var_decl :: proc(escan: ^_Template_Expr_Scanner, decl: ^js_ast.Variable_Declaration) {
+	if decl == nil || (!escan.check_doc_query && !escan.check_legacy_slots) || escan.ctx.stopped {
+		return
+	}
+	for &vd in decl.declarations {
+		if vd.init != nil {
+			_scan_template_js_expr(escan, vd.init)
+		}
+	}
+}
+
+@(private = "file")
+_scan_template_js_expr :: proc(escan: ^_Template_Expr_Scanner, expr: js_ast.Expr) {
+	if expr == nil || (!escan.check_doc_query && !escan.check_legacy_slots) || escan.ctx.stopped {
+		return
+	}
+	if !escan.wctx_inited {
+		js_ast.walk_ctx_init(&escan.wctx, escan.ctx.tmp_alloc, escan)
+		escan.wctx_inited = true
+	}
+	v := js_ast.Visitor{
+		enter_node = _template_js_expr_enter,
+	}
+	js_ast.walk_expr(expr, &v, &escan.wctx)
+}
+
+@(private = "file")
+_template_js_expr_enter :: proc(wctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
+	escan := (^_Template_Expr_Scanner)(wctx.user_data)
+	if escan == nil || escan.ctx.stopped {
+		return .Stop
+	}
+
+	#partial switch n in node {
+	case ^js_ast.Call_Expr:
+		if escan.check_doc_query && n != nil {
+			if found_label, ok := _match_document_query_call(n, wctx); ok {
+				emit_rule(
+					escan.ctx,
+					.Svelte_No_Document_Query,
+					n.span,
+					found    = found_label,
+					expected = "bind:this or {@attach ...}",
+					hint     = "avoid direct document DOM queries in Svelte components; use bind:this, {@attach ...}, or element parameters",
+				)
+			}
+		}
+
+	case ^js_ast.Ident_Ref:
+		if escan.check_legacy_slots && n != nil && n.name == "$$slots" {
+			if !_is_ident_shadowed_in_walk_ctx(wctx, "$$slots") {
+				emit_rule(
+					escan.ctx,
+					.Svelte_No_Legacy_Slots,
+					n.span,
+					found    = "$$slots",
+					expected = "snippet props via $props()",
+					hint     = "replace legacy $$slots with optional snippet props from $props()",
+				)
+			}
+		}
+	}
+
+	return .Continue
+}
+
+@(private = "file", require_results)
+_match_document_query_call :: proc "contextless" (
+	call: ^js_ast.Call_Expr,
+	wctx: ^js_ast.Walk_Ctx,
+) -> (string, bool) {
+	if call == nil || call.callee == nil {
+		return "", false
+	}
+	callee := _unwrap_js_expr(call.callee)
+	obj: js_ast.Expr = nil
+	method := ""
+
+	#partial switch c in callee {
+	case ^js_ast.Static_Member_Expr:
+		if c == nil {
+			return "", false
+		}
+		obj = c.object
+		method = c.property.name
+	case ^js_ast.Computed_Member_Expr:
+		if c == nil {
+			return "", false
+		}
+		if sl, is_sl := _unwrap_js_expr(c.expression).(^js_ast.String_Literal); is_sl && sl != nil {
+			obj = c.object
+			method = string(sl.value)
+		} else {
+			return "", false
+		}
+	case:
+		return "", false
+	}
+
+	found_label := ""
+	switch method {
+	case "querySelector":
+		found_label = "document.querySelector"
+	case "querySelectorAll":
+		found_label = "document.querySelectorAll"
+	case "getElementById":
+		found_label = "document.getElementById"
+	case "getElementsByClassName":
+		found_label = "document.getElementsByClassName"
+	case "getElementsByTagName":
+		found_label = "document.getElementsByTagName"
+	case:
+		return "", false
+	}
+
+	obj_u := _unwrap_js_expr(obj)
+	#partial switch o in obj_u {
+	case ^js_ast.Ident_Ref:
+		if o != nil && o.name == "document" && !_is_ident_shadowed_in_walk_ctx(wctx, "document") {
+			return found_label, true
+		}
+	case ^js_ast.Static_Member_Expr:
+		if o != nil && o.property.name == "document" {
+			if base_id, is_id := _unwrap_js_expr(o.object).(^js_ast.Ident_Ref); is_id && base_id != nil {
+				if (base_id.name == "window" || base_id.name == "globalThis") &&
+				   !_is_ident_shadowed_in_walk_ctx(wctx, base_id.name) {
+					return found_label, true
+				}
+			}
+		}
+	}
+
+	return "", false
+}
+
+// Cold-path shadowing check for template JS expressions (e.g. `(document) => document.getElementById('x')`).
+@(private = "file", require_results)
+_is_ident_shadowed_in_walk_ctx :: proc "contextless" (wctx: ^js_ast.Walk_Ctx, name: string) -> bool {
+	if wctx == nil {
+		return false
+	}
+	for lvl := 0; ; lvl += 1 {
+		anc, ok := js_ast.walk_ctx_ancestor(wctx, lvl)
+		if !ok {
+			return false
+		}
+		#partial switch a in anc {
+		case ^js_ast.Arrow_Function_Expr:
+			if a != nil && _formal_params_bind_name(a.params, name) {
+				return true
+			}
+		case ^js_ast.Function_Node:
+			if a != nil {
+				if (a.name != nil && a.name.name == name) || _formal_params_bind_name(a.params, name) {
+					return true
+				}
+			}
+		case ^js_ast.Block_Stmt:
+			if a != nil && _stmts_bind_name(a.body, name) {
+				return true
+			}
+		case ^js_ast.Function_Body:
+			if a != nil && _stmts_bind_name(a.statements, name) {
+				return true
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_formal_params_bind_name :: proc "contextless" (params: ^js_ast.Formal_Parameters, name: string) -> bool {
+	if params == nil {
+		return false
+	}
+	for &item in params.items {
+		if _pattern_binds_name(item.pattern, name, 0) {
+			return true
+		}
+	}
+	if params.rest != nil && params.rest.rest != nil {
+		return _pattern_binds_name(params.rest.rest.argument, name, 0)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_stmts_bind_name :: proc "contextless" (stmts: []js_ast.Stmt, name: string) -> bool {
+	for stmt in stmts {
+		#partial switch s in stmt {
+		case ^js_ast.Variable_Declaration:
+			if s != nil {
+				for &vd in s.declarations {
+					if _pattern_binds_name(vd.binding, name, 0) {
+						return true
+					}
+				}
+			}
+		case ^js_ast.Function_Node:
+			if s != nil && s.name != nil && s.name.name == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_pattern_binds_name :: proc "contextless" (pat: js_ast.Binding_Pattern, name: string, depth: int) -> bool {
+	if pat == nil || depth > 32 {
+		return false
+	}
+	#partial switch p in pat {
+	case ^js_ast.Binding_Ident:
+		return p != nil && p.name == name
+	case ^js_ast.Assignment_Pattern:
+		return p != nil && _pattern_binds_name(p.left, name, depth + 1)
+	case ^js_ast.Object_Pattern:
+		if p != nil {
+			for &prop in p.properties {
+				if _pattern_binds_name(prop.value, name, depth + 1) {
+					return true
+				}
+			}
+			if p.rest != nil {
+				return _pattern_binds_name(p.rest.argument, name, depth + 1)
+			}
+		}
+	case ^js_ast.Array_Pattern:
+		if p != nil {
+			for elem in p.elements {
+				if bp, ok := elem.(js_ast.Binding_Pattern); ok && _pattern_binds_name(bp, name, depth + 1) {
+					return true
+				}
+			}
+			if p.rest != nil {
+				return _pattern_binds_name(p.rest.argument, name, depth + 1)
+			}
+		}
+	}
+	return false
 }
 
 // =============================================================================

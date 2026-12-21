@@ -105,6 +105,10 @@ interface HTMLInputElement extends HTMLElement {
 	multiple: boolean;
 	indeterminate: boolean;
 	files: FileList | null;
+	select(): void;
+	setSelectionRange(start: number | null, end: number | null, direction?: "forward" | "backward" | "none"): void;
+	checkValidity(): boolean;
+	reportValidity(): boolean;
 }
 
 interface HTMLTextAreaElement extends HTMLElement {
@@ -116,6 +120,10 @@ interface HTMLTextAreaElement extends HTMLElement {
 	required: boolean;
 	rows: number;
 	cols: number;
+	select(): void;
+	setSelectionRange(start: number | null, end: number | null, direction?: "forward" | "backward" | "none"): void;
+	checkValidity(): boolean;
+	reportValidity(): boolean;
 }
 
 interface HTMLSelectElement extends HTMLElement {
@@ -326,14 +334,18 @@ declare function __mimir_svelte_comp<
 	B extends string,
 >(comp: __MimirSvelteComponent<P, E, B>, props: P): { exports: E; bindings: B };
 declare function __mimir_svelte_check_binding<B extends string>(comp: { bindings: B }, name: B): void;
-declare function __mimir_svelte_attach<El extends Element = Element>(
-	fn: (el: El) => void | (() => void),
+declare function __mimir_svelte_attach<El extends Element>(
 	el: El,
+	fn: (el: NoInfer<El>) => void | (() => void),
 ): void;
-declare function __mimir_svelte_action<El extends Element = Element, P = undefined>(
-	action: (node: El, param?: P) => any,
+declare function __mimir_svelte_action<El extends Element>(
 	node: El,
-	param?: P,
+	action: (node: NoInfer<El>) => any,
+): void;
+declare function __mimir_svelte_action_param<El extends Element, P>(
+	node: El,
+	action: (node: NoInfer<El>, param: P) => any,
+	param: P,
 ): void;
 declare function __mimir_svelte_style_val(val: string | number | null | undefined): void;
 
@@ -789,19 +801,35 @@ declare module "svelte" {
 	export type ComponentExports<Comp extends Component<any, any, any>> =
 		Comp extends Component<any, infer Exports, any> ? Exports : never;
 
-	export interface MountOptions<
-		Props extends Record<string, any> = Record<string, any>,
-		Renderer = undefined,
-	> {
+	export interface MountDOMOptions {
 		target: Document | Element | ShadowRoot;
 		anchor?: Node;
-		props?: Props;
+	}
+
+	export interface MountRenderer<TNode = any> {
+		createElement(type: string): TNode;
+	}
+
+	export type MountRendererTarget<R> = R extends MountRenderer<infer T> ? T : never;
+	export type MountRendererAnchor<R> = R extends MountRenderer<infer T> ? T : never;
+
+	export type MountOptions<
+		Props extends Record<string, any> = Record<string, any>,
+		Renderer = undefined,
+	> = (Renderer extends undefined
+		? MountDOMOptions
+		: Renderer extends MountRenderer
+			? {
+				renderer: Renderer;
+				target: MountRendererTarget<Renderer>;
+				anchor?: MountRendererAnchor<Renderer>;
+			}
+			: MountDOMOptions) & {
 		events?: Record<string, (e: any) => any>;
 		context?: Map<any, any>;
 		intro?: boolean;
-		transformError?: (error: unknown) => unknown;
-		renderer?: Renderer;
-	}
+		transformError?: (error: unknown) => unknown | Promise<unknown>;
+	} & ({} extends Props ? { props?: Props } : { props: Props });
 
 	export function mount<
 		Props extends Record<string, any>,
