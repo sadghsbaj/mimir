@@ -88,14 +88,114 @@ describe_object_backend_id :: proc(s: ^Session, object_id: string, allocator: me
 	return 0
 }
 
+// Check whether `backend_node_id` describes a CSS pseudo-element (`::before`, `::after`, etc.).
+@(private = "file")
+describe_backend_node_is_pseudo :: proc(
+	s: ^Session,
+	backend_node_id: i64,
+	allocator: mem.Allocator,
+) -> bool {
+	if backend_node_id <= 0 {
+		return false
+	}
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 96, allocator) != .None {
+		return false
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_int(&w, "backendNodeId", backend_node_id)
+	cdp.jw_end_object(&w)
+
+	res, err := cdp.call(s.cdp, s.session_id, "DOM.describeNode", cdp.jw_string(&w), 3000, allocator)
+	defer cdp.call_result_destroy(&res)
+	if err != .None || !res.ok {
+		return false
+	}
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) != nil {
+		return false
+	}
+	defer arena.destroy(&a)
+	obj, ok := cdp.parse_result_object(&a, res.raw_frame)
+	if !ok {
+		return false
+	}
+	node, nok := json.object_get_object(obj, "node")
+	if !nok {
+		return false
+	}
+	node_type, _ := json.object_get_int(node, "nodeType")
+	if pt, has_pt := json.object_get_string(node, "pseudoType"); has_pt && len(pt) > 0 && node_type == 1 {
+		return true
+	}
+	if nn, has_nn := json.object_get_string(node, "nodeName"); has_nn && strings.has_prefix(nn, "::") {
+		return true
+	}
+	return false
+}
+
+// Verify hit-test via JS `elementFromPoint(viewport_x, viewport_y)` piercing open shadow roots &
+// same-origin iframes (resolves `::before`/`::after` pseudo-elements to their originating host).
+@(private = "file")
+verify_hit_test_js_element_from_point :: proc(
+	s: ^Session,
+	target_object_id: string,
+	viewport_x, viewport_y: f64,
+	allocator: mem.Allocator,
+) -> bool {
+	cw: cdp.JSON_Writer
+	if cdp.jw_init(&cw, len(JS_ELEMENT_FROM_POINT_MATCHES_FN) + 192, allocator) != .None {
+		return false
+	}
+	defer cdp.jw_destroy(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_string(&cw, "objectId", target_object_id)
+	cdp.jw_kv_string(&cw, "functionDeclaration", JS_ELEMENT_FROM_POINT_MATCHES_FN)
+	cdp.jw_key(&cw, "arguments")
+	cdp.jw_begin_array(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_float(&cw, "value", viewport_x)
+	cdp.jw_end_object(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_float(&cw, "value", viewport_y)
+	cdp.jw_end_object(&cw)
+	cdp.jw_end_array(&cw)
+	cdp.jw_kv_bool(&cw, "returnByValue", true)
+	cdp.jw_end_object(&cw)
+
+	res, err := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&cw), 3000, allocator)
+	defer cdp.call_result_destroy(&res)
+	if err != .None || !res.ok {
+		return false
+	}
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) != nil {
+		return false
+	}
+	defer arena.destroy(&a)
+	obj, ok := cdp.parse_result_object(&a, res.raw_frame)
+	if !ok {
+		return false
+	}
+	ro, rok := json.object_get_object(obj, "result")
+	if !rok {
+		return false
+	}
+	matched, _ := json.object_get_bool(ro, "value")
+	return matched
+}
+
 // B-P0-2: Verify hit-test at top-document coordinates `(doc_x, doc_y)` using
 // `DOM.getNodeForLocation({x, y, includeUserAgentShadowDOM: true})`.
-// Handles scrolled pages, open/closed Shadow DOM (Concept B7), wrapping <label>, and same-origin iframes!
+// Handles scrolled pages, open/closed Shadow DOM (Concept B7), wrapping <label>,
+// same-origin iframes, and CSS ::before/::after pseudo-elements!
 @(private = "file")
 verify_hit_test :: proc(
 	s: ^Session,
 	target_object_id: string,
 	target_backend_id: i64,
+	viewport_x, viewport_y: f64,
 	doc_x, doc_y: f64,
 	allocator: mem.Allocator,
 ) -> (hit_ok: bool, retryable: bool) {
@@ -166,6 +266,11 @@ verify_hit_test :: proc(
 	res_node, rerr := cdp.call(s.cdp, s.session_id, "DOM.resolveNode", cdp.jw_string(&rw), 3000, allocator)
 	defer cdp.call_result_destroy(&res_node)
 	if rerr != .None || !res_node.ok {
+		// CSS ::before/::after pseudo-elements cannot be resolved as JS Elements via DOM.resolveNode;
+		// check JS elementFromPoint (piercing open shadow roots & same-origin iframes) before failing!
+		if verify_hit_test_js_element_from_point(s, target_object_id, viewport_x, viewport_y, allocator) {
+			return true, false
+		}
 		return false, is_transient_nav_race(res_node.remote_error_msg)
 	}
 
@@ -176,10 +281,17 @@ verify_hit_test :: proc(
 	}
 	obj_wrap, ow_ok := json.object_get_object(rn_obj, "object")
 	if !ow_ok {
+		if verify_hit_test_js_element_from_point(s, target_object_id, viewport_x, viewport_y, allocator) {
+			return true, false
+		}
 		return false, true
 	}
 	hit_oid, has_hit_oid := json.object_get_string(obj_wrap, "objectId")
 	if !has_hit_oid || len(hit_oid) == 0 {
+		// Pseudo-elements may resolve to `{type: "undefined"}` without an `objectId`.
+		if verify_hit_test_js_element_from_point(s, target_object_id, viewport_x, viewport_y, allocator) {
+			return true, false
+		}
 		return false, true
 	}
 
@@ -212,12 +324,16 @@ verify_hit_test :: proc(
 	defer cdp.call_result_destroy(&cmp_res)
 	if cerr != .None || !cmp_res.ok {
 		// Cross-world fallback (e.g. same-origin iframe target vs hit node resolved in child frame context):
-		// Compare backendNodeId directly via DOM.describeNode!
+		// Compare backendNodeId directly via DOM.describeNode, then check JS elementFromPoint if pseudo!
 		t_bid := target_backend_id
 		if t_bid == 0 {
 			t_bid = describe_object_backend_id(s, target_object_id, allocator)
 		}
 		if t_bid > 0 && t_bid == hit_backend_id {
+			return true, false
+		}
+		if describe_backend_node_is_pseudo(s, hit_backend_id, allocator) &&
+		   verify_hit_test_js_element_from_point(s, target_object_id, viewport_x, viewport_y, allocator) {
 			return true, false
 		}
 		return false, is_transient_nav_race(cmp_res.remote_error_msg)
@@ -233,7 +349,15 @@ verify_hit_test :: proc(
 		return false, false
 	}
 	matched, _ := json.object_get_bool(ro, "value")
-	return matched, false
+	if matched {
+		return true, false
+	}
+	// If Chrome resolved a pseudo-element node that didn't match `target` directly, inspect
+	// `DOM.describeNode` and fall back to JS `elementFromPoint` (which strictly rejects real overlays).
+	if describe_backend_node_is_pseudo(s, hit_backend_id, allocator) {
+		return verify_hit_test_js_element_from_point(s, target_object_id, viewport_x, viewport_y, allocator), false
+	}
+	return false, false
 }
 
 // 6-step Auto-Waiting Actionability Engine:
@@ -390,7 +514,7 @@ wait_actionable :: proc(
 		}
 
 		if fail_err == .None && req.need_hit_test {
-			hit_ok, _ := verify_hit_test(s, oid, bid, doc_x, doc_y, alloc)
+			hit_ok, _ := verify_hit_test(s, oid, bid, cx, cy, doc_x, doc_y, alloc)
 			if !hit_ok {
 				fail_err = .Obscured
 				force_center = true // Recenter on next retry to clear sticky/fixed headers!

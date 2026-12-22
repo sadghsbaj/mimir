@@ -504,11 +504,16 @@ out = "final.png"
 	testing.expect_value(t, rerr_hid, Runner_Error.Step_Failed)
 	testing.expect(t, !res_hid.passed)
 	testing.expect_value(t, res_hid.steps[1].error_code, driver.DIAG_X_AMBIGUOUS_LOCATOR)
+	testing.expect(t, strings.contains(res_hid.steps[1].error_msg, "top matches:"))
 
-	// 4. B-P0-12: `fail_on_console_error` fails an otherwise-passing scenario with X9475!
+	// 4. B-P0-12 & H2-2: `fail_on_console_error` fails an otherwise-passing scenario with X9475
+	//    AND captures failure PNG, A11y snapshot, and active recording!
 	con_toml := `
 name = "console-fail-gate"
 fail_on_console_error = true
+
+[[steps]]
+action = "record_start"
 
 [[steps]]
 action = "goto"
@@ -535,8 +540,37 @@ text = "Hello,"
 	testing.expect_value(t, rerr_con, Runner_Error.Step_Failed)
 	testing.expect(t, !res_con.passed)
 	testing.expect_value(t, res_con.error_code, DIAG_X_CONSOLE_ERROR)
+	testing.expect(t, os.is_file(res_con.failure_screenshot))
+	testing.expect(t, len(res_con.failure_snapshot) > 0)
+	con_snap_file, _ := filepath.join({res_con.run_dir, "failure-console.snapshot.txt"}, context.allocator)
+	testing.expect(t, os.is_file(con_snap_file))
+	delete(con_snap_file, context.allocator)
+	testing.expect(t, len(res_con.failure_recording) > 0 && os.is_file(res_con.failure_recording))
+	con_jsonl := format_report_jsonl(&res_con, context.allocator)
+	testing.expect(t, strings.contains(con_jsonl, `"failure_screenshot":`))
+	testing.expect(t, strings.contains(con_jsonl, `"failure_snapshot":`))
+	testing.expect(t, strings.contains(con_jsonl, `"failure_recording":`))
+	delete(con_jsonl, context.allocator)
 
-	// 5. B-P0-12: `fail_on_network_error` fails an otherwise-passing scenario on HTTP 500 with X9476!
+	// 4b. With `disable_screenshot_on_failure = true`, post-step X9475 skips PNG but STILL captures A11y snapshot!
+	res_con_noshot, rerr_con_noshot := run_scenario(
+		&sc_con,
+		Run_Options{
+			artifacts_root_override       = art_root,
+			base_url_override             = base_url,
+			existing_browser              = br,
+			disable_screenshot_on_failure = true,
+		},
+		context.allocator,
+	)
+	defer run_result_destroy(&res_con_noshot)
+	testing.expect_value(t, rerr_con_noshot, Runner_Error.Step_Failed)
+	testing.expect_value(t, res_con_noshot.error_code, DIAG_X_CONSOLE_ERROR)
+	testing.expect_value(t, res_con_noshot.failure_screenshot, "")
+	testing.expect(t, len(res_con_noshot.failure_snapshot) > 0)
+
+	// 5. B-P0-12 & H2-2: `fail_on_network_error` fails an otherwise-passing scenario on HTTP 500 with X9476
+	//    AND captures failure PNG + A11y snapshot!
 	net_toml := `
 name = "network-fail-gate"
 fail_on_network_error = true
@@ -566,6 +600,27 @@ text = "fetched-500"
 	testing.expect_value(t, rerr_net, Runner_Error.Step_Failed)
 	testing.expect(t, !res_net.passed)
 	testing.expect_value(t, res_net.error_code, DIAG_X_NETWORK_ERROR)
+	testing.expect(t, os.is_file(res_net.failure_screenshot))
+	testing.expect(t, len(res_net.failure_snapshot) > 0)
+	net_snap_file, _ := filepath.join({res_net.run_dir, "failure-network.snapshot.txt"}, context.allocator)
+	testing.expect(t, os.is_file(net_snap_file))
+	delete(net_snap_file, context.allocator)
+
+	// 5b. Study 2 P2-4: Escaping screenshot path in runner emits X9465 with crisp error message!
+	esc_shot_json := `[{"action":"goto","url":"/"},{"action":"screenshot","out":"../../escape.png"}]`
+	sc_esc, msg_esc, err_esc := parse_scenario_json(esc_shot_json, context.allocator)
+	defer scenario_destroy(&sc_esc)
+	defer delete(msg_esc, context.allocator)
+	testing.expect_value(t, err_esc, Runner_Error.None)
+	res_esc, rerr_esc := run_scenario(
+		&sc_esc,
+		Run_Options{artifacts_root_override = art_root, base_url_override = base_url, existing_browser = br},
+		context.allocator,
+	)
+	defer run_result_destroy(&res_esc)
+	testing.expect_value(t, rerr_esc, Runner_Error.Step_Failed)
+	testing.expect_value(t, res_esc.steps[1].error_code, driver.DIAG_X_PATH_ESCAPE)
+	testing.expect(t, strings.contains(res_esc.steps[1].error_msg, "escapes workspace root"))
 
 	// 6. Failing step emits X9474 + failure screenshot + A11y snapshot + console tail + strict JSONL!
 	fail_json := `[

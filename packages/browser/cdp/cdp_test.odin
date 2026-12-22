@@ -445,3 +445,182 @@ test_cdp_concurrent_rpcs_lone_surrogates_and_async_handlers :: proc(t: ^testing.
 		testing.expect(t, sync.atomic_load_explicit(&ctxs[i].ok, .Acquire))
 	}
 }
+
+@(test)
+test_session_telemetry_monotonic_seq_and_ring_wraparound :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	c := Client{
+		allocator        = alloc,
+		sessions         = make(map[string]^Session_Telemetry, 4, alloc),
+		removed_sessions = make(map[string]struct{}, 4, alloc),
+	}
+	defer {
+		for k, tel in c.sessions {
+			delete(k, alloc)
+			session_telemetry_destroy(tel)
+		}
+		delete(c.sessions)
+		for k in c.removed_sessions {
+			delete(k, alloc)
+		}
+		delete(c.removed_sessions)
+	}
+
+	sid := "wrap-sess"
+	session_telemetry_register(&c, sid)
+
+	// 1. Empty session starts at (0, 0, 0) and yields empty deltas.
+	cs0, es0, ns0 := session_telemetry_seqs(&c, sid)
+	testing.expect_value(t, cs0, u64(0))
+	testing.expect_value(t, es0, u64(0))
+	testing.expect_value(t, ns0, u64(0))
+	empty_c := session_telemetry_console_since(&c, sid, 0, alloc)
+	testing.expect_value(t, len(empty_c), 0)
+	console_snapshot_destroy(empty_c, alloc)
+
+	a: arena.Arena
+	testing.expect(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) == nil)
+	defer arena.destroy(&a)
+
+	emit_event :: proc(c: ^Client, sid, method, params_json: string, a: ^arena.Arena) {
+		arena.reset(a)
+		sf := source.Source_File{text = params_json}
+		pr := json.parse(a, &sf, nil, CDP_JSON_PARSE_OPTIONS)
+		if !pr.has_errors && pr.doc != nil && pr.doc.has_root {
+			if obj, ok := json.value_object(&pr.doc.root); ok {
+				handle_cdp_event(c, sid, method, obj)
+			}
+		}
+	}
+
+	// 2. Console ring wrap-around (push CONSOLE_RING_CAP + 40 = 296 entries).
+	for i in 1 ..= (CONSOLE_RING_CAP - 10) {
+		p := fmt.aprintf(
+			`{{"type":"log","timestamp":%d,"args":[{{"type":"string","value":"msg-%d"}}]}}`,
+			i,
+			i,
+			allocator = alloc,
+		)
+		emit_event(&c, sid, "Runtime.consoleAPICalled", p, &a)
+		delete(p, alloc)
+	}
+	cs_before, _, _ := session_telemetry_seqs(&c, sid)
+	testing.expect_value(t, cs_before, u64(CONSOLE_RING_CAP - 10))
+
+	// Push 50 more entries crossing the ring wrap boundary (total 296, ring keeps 41..296).
+	for i in (CONSOLE_RING_CAP - 9) ..= (CONSOLE_RING_CAP + 40) {
+		lvl := "error" if i == CONSOLE_RING_CAP + 39 else "log"
+		p := fmt.aprintf(
+			`{{"type":"%s","timestamp":%d,"args":[{{"type":"string","value":"msg-%d"}}]}}`,
+			lvl,
+			i,
+			i,
+			allocator = alloc,
+		)
+		emit_event(&c, sid, "Runtime.consoleAPICalled", p, &a)
+		delete(p, alloc)
+	}
+
+	cs_after, _, _ := session_telemetry_seqs(&c, sid)
+	testing.expect_value(t, cs_after, u64(CONSOLE_RING_CAP + 40))
+
+	// Delta since cs_before must contain EXACTLY 50 entries with sequential seqs!
+	delta_c := session_telemetry_console_since(&c, sid, cs_before, alloc)
+	defer console_snapshot_destroy(delta_c, alloc)
+	testing.expect_value(t, len(delta_c), 50)
+	testing.expect_value(t, delta_c[0].seq, cs_before + 1)
+	testing.expect_value(t, delta_c[0].text, fmt.tprintf("msg-%d", CONSOLE_RING_CAP - 9))
+	testing.expect_value(t, delta_c[48].level, "error")
+	testing.expect_value(t, delta_c[49].seq, cs_after)
+
+	// Delta from a sequence older than ring capacity returns full retained ring (CONSOLE_RING_CAP).
+	full_c := session_telemetry_console_since(&c, sid, 5, alloc)
+	defer console_snapshot_destroy(full_c, alloc)
+	testing.expect_value(t, len(full_c), CONSOLE_RING_CAP)
+	testing.expect_value(t, full_c[0].seq, u64(41))
+	testing.expect_value(t, full_c[CONSOLE_RING_CAP - 1].seq, cs_after)
+
+	// Delta from current seq returns empty.
+	none_c := session_telemetry_console_since(&c, sid, cs_after, alloc)
+	testing.expect_value(t, len(none_c), 0)
+	console_snapshot_destroy(none_c, alloc)
+
+	// 3. Exception ring wrap-around (push EXCEPTION_RING_CAP + 15 entries).
+	for i in 1 ..= (EXCEPTION_RING_CAP - 5) {
+		p := fmt.aprintf(
+			`{{"exceptionDetails":{{"text":"exc-%d","url":"app.js","lineNumber":%d,"columnNumber":1}}}}`,
+			i,
+			i,
+			allocator = alloc,
+		)
+		emit_event(&c, sid, "Runtime.exceptionThrown", p, &a)
+		delete(p, alloc)
+	}
+	_, es_before, _ := session_telemetry_seqs(&c, sid)
+	testing.expect_value(t, es_before, u64(EXCEPTION_RING_CAP - 5))
+
+	for i in (EXCEPTION_RING_CAP - 4) ..= (EXCEPTION_RING_CAP + 15) {
+		p := fmt.aprintf(
+			`{{"exceptionDetails":{{"text":"exc-%d","url":"app.js","lineNumber":%d,"columnNumber":2}}}}`,
+			i,
+			i,
+			allocator = alloc,
+		)
+		emit_event(&c, sid, "Runtime.exceptionThrown", p, &a)
+		delete(p, alloc)
+	}
+
+	delta_e := session_telemetry_exceptions_since(&c, sid, es_before, alloc)
+	defer exception_snapshot_destroy(delta_e, alloc)
+	testing.expect_value(t, len(delta_e), 20)
+	testing.expect_value(t, delta_e[0].seq, es_before + 1)
+	testing.expect_value(t, delta_e[19].seq, u64(EXCEPTION_RING_CAP + 15))
+
+	// 4. Network ring wrap-around + mutable status update on pre-existing request!
+	for i in 1 ..= (NETWORK_RING_CAP - 2) {
+		p := fmt.aprintf(
+			`{{"requestId":"r-%d","type":"Fetch","request":{{"url":"http://127.0.0.1/p/%d","method":"GET"}}}}`,
+			i,
+			i,
+			allocator = alloc,
+		)
+		emit_event(&c, sid, "Network.requestWillBeSent", p, &a)
+		delete(p, alloc)
+	}
+	_, _, ns_before := session_telemetry_seqs(&c, sid)
+	testing.expect_value(t, ns_before, u64(NETWORK_RING_CAP - 2))
+
+	// Mutate status on an already-recorded pre-baseline request (must NOT corrupt delta slicing!).
+	mut_p := fmt.aprintf(
+		`{{"requestId":"r-%d","response":{{"status":200}}}}`,
+		NETWORK_RING_CAP - 2,
+		allocator = alloc,
+	)
+	emit_event(&c, sid, "Network.responseReceived", mut_p, &a)
+	delete(mut_p, alloc)
+
+	// Push 12 new requests wrapping past NETWORK_RING_CAP, with one 500 error!
+	for i in (NETWORK_RING_CAP - 1) ..= (NETWORK_RING_CAP + 10) {
+		p := fmt.aprintf(
+			`{{"requestId":"r-%d","type":"Fetch","request":{{"url":"http://127.0.0.1/p/%d","method":"GET"}}}}`,
+			i,
+			i,
+			allocator = alloc,
+		)
+		emit_event(&c, sid, "Network.requestWillBeSent", p, &a)
+		delete(p, alloc)
+		if i == NETWORK_RING_CAP + 5 {
+			rp := fmt.aprintf(`{{"requestId":"r-%d","response":{{"status":500}}}}`, i, allocator = alloc)
+			emit_event(&c, sid, "Network.responseReceived", rp, &a)
+			delete(rp, alloc)
+		}
+	}
+
+	delta_n := session_telemetry_network_since(&c, sid, ns_before, alloc)
+	defer network_snapshot_destroy(delta_n, alloc)
+	testing.expect_value(t, len(delta_n), 12)
+	testing.expect_value(t, delta_n[0].seq, ns_before + 1)
+	testing.expect_value(t, delta_n[6].status, i64(500))
+	testing.expect_value(t, delta_n[11].seq, u64(NETWORK_RING_CAP + 10))
+}

@@ -374,6 +374,25 @@ LIVE_TEST_HTML :: `<!doctype html>
   #overlay.hidden { display: none; }
   button { padding: 8px 14px; margin: 4px; }
   #tall-spacer { height: 1900px; background: linear-gradient(#f4f6f9, #dbe4f0); }
+  #css-cb {
+    appearance: none; -webkit-appearance: none;
+    position: relative; width: 22px; height: 22px;
+    border: 2px solid #334; border-radius: 4px; vertical-align: middle; cursor: pointer;
+  }
+  #css-cb:checked::after {
+    content: "✓"; position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: #2563eb; color: #fff; font-size: 16px;
+  }
+  #pseudo-btn { position: relative; min-width: 110px; min-height: 36px; }
+  #pseudo-btn::after {
+    content: "X"; position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(37, 99, 235, 0.2);
+  }
+  #perm-wrap { position: relative; display: inline-block; }
+  #perm-blocker { position: absolute; inset: 0; background: rgba(200, 0, 0, 0.5); z-index: 10; }
+  #perm-blocker::after { content: "BLOCKED"; position: absolute; inset: 0; }
 </style>
 </head>
 <body>
@@ -386,10 +405,21 @@ LIVE_TEST_HTML :: `<!doctype html>
     <select id="priority" aria-label="Priority">
       <option value="low">Low</option>
       <option value="high">High</option>
+      <option value="vip" disabled>VIP</option>
     </select>
     <label><input id="agree" type="checkbox" /> Accept Terms</label>
     <button id="add-btn" type="submit">Add Task</button>
   </form>
+
+  <div>
+    <input id="css-cb" type="checkbox" />
+    <button id="pseudo-btn" type="button" onclick="document.getElementById('pseudo-out').textContent='pseudo-clicked'">Pseudo Action</button>
+    <span id="pseudo-out" data-testid="pseudo-out">idle</span>
+    <span id="perm-wrap">
+      <button id="blocked-btn" type="button">Blocked Button</button>
+      <div id="perm-blocker"></div>
+    </span>
+  </div>
 
   <ul id="tasks"></ul>
 
@@ -614,9 +644,45 @@ test_live_chrome_e2e_full_matrix :: proc(t: ^testing.T) {
 		// 3. Auto-wait over blocking overlay (350ms): fill + select + check + click!
 		testing.expect_value(t, fill(sess, `label="Task Name"`, "Ship CDP Engine"), Driver_Error.None)
 		testing.expect_value(t, select_option(sess, `#priority`, "high"), Driver_Error.None)
+		// Study 2 P2-4: Disabled <option> MUST fail with .Not_Enabled (X9459) and crisp message!
+		testing.expect_value(t, select_option(sess, `#priority`, "vip"), Driver_Error.Not_Enabled)
+		testing.expect(t, strings.contains(sess.last_error_detail, "is disabled"))
 		testing.expect_value(t, check(sess, `#agree`), Driver_Error.None)
 		testing.expect_value(t, click(sess, `role=button[name="Add Task"]`), Driver_Error.None)
 		testing.expect_value(t, wait_for_text(sess, "Ship CDP Engine [high]"), Driver_Error.None)
+
+		// 3b. Hardening H2-1: CSS ::after pseudo-elements on custom checkbox (check -> uncheck)
+		//     and full-cover button::after MUST NOT trigger false X9461 (Obscured), while a real
+		//     occluding overlay (even one with ::after) MUST STILL reject with .Obscured!
+		testing.expect_value(t, check(sess, `#css-cb`), Driver_Error.None)
+		cb_st1, cb_e1 := read_element_state(sess, `#css-cb`, "", context.allocator)
+		testing.expect_value(t, cb_e1, Driver_Error.None)
+		testing.expect(t, cb_st1.checked)
+		element_state_destroy(&cb_st1)
+
+		testing.expect_value(t, uncheck(sess, `#css-cb`), Driver_Error.None)
+		cb_st2, cb_e2 := read_element_state(sess, `#css-cb`, "", context.allocator)
+		testing.expect_value(t, cb_e2, Driver_Error.None)
+		testing.expect(t, !cb_st2.checked)
+		element_state_destroy(&cb_st2)
+
+		testing.expect_value(t, click(sess, `#pseudo-btn`), Driver_Error.None)
+		ps_st, ps_e := read_element_state(sess, `testid=pseudo-out`, "", context.allocator)
+		testing.expect_value(t, ps_e, Driver_Error.None)
+		testing.expect_value(t, ps_st.text, "pseudo-clicked")
+		element_state_destroy(&ps_st)
+
+		testing.expect_value(t, click(sess, `#blocked-btn`, 200), Driver_Error.Obscured)
+
+		// Study 2 P2-4: Escaping mock body_file and screenshot paths MUST set crisp session errors!
+		testing.expect_value(
+			t,
+			mock_add(sess, Mock_Rule{url_pattern = "*/esc*", body_file = "../../etc/passwd"}),
+			Driver_Error.Path_Escape,
+		)
+		testing.expect(t, strings.contains(sess.last_error_detail, "escapes workspace root"))
+		testing.expect_value(t, screenshot(sess, "../../escape-shot.png"), Driver_Error.Path_Escape)
+		testing.expect(t, strings.contains(sess.last_error_detail, "escapes workspace root"))
 
 		// 4. B-P0-3: German umlauts + emoji `type_text` (must NOT break UTF-8 / WS 1007!).
 		unicode_sample := "Größe 🚀 äöüß"

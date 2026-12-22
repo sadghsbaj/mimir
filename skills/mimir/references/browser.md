@@ -41,7 +41,7 @@ mimir test e2e [files/dirs...] [flags]
 
 ## 3. Interactive Browser Daemon: `mimir browser`
 
-Maintains a live persistent tab/session (cookies, DOM, SPA state, `@eN` snapshot refs, mocks) across commands.
+Maintains a live persistent tab/session (cookies, DOM, SPA state, `@eN` snapshot refs, mocks) across commands. With `--json`, all commands emit strict RFC 8259 JSONL on `stdout` — including structured error objects (`{"type":"browser_error","ok":false,"code":"...","error":"..."}`) on validation, daemon, or IPC failures. If Chrome exits unexpectedly while the daemon is still alive, re-running `mimir browser start` automatically recycles the stale daemon and launches a fresh Chrome session.
 
 | Command | Flags / Usage | Purpose |
 |---|---|---|
@@ -57,7 +57,7 @@ Maintains a live persistent tab/session (cookies, DOM, SPA state, `@eN` snapshot
 
 ## 4. Locator Grammar
 
-Locators support strict single-match enforcement (multiple matches fail with `X9455`) and `>>` chaining across shadow/descendant boundaries:
+Locators support strict single-match enforcement (multiple matches fail with `X9455` with top-5 candidate disambiguation) and `>>` chaining across descendant, open Shadow DOM, and same-origin `<iframe>` boundaries:
 
 | Syntax | Meaning | Example |
 |---|---|---|
@@ -67,7 +67,7 @@ Locators support strict single-match enforcement (multiple matches fail with `X9
 | `label=<s>` / `label==<s>` | Form control by associated `<label>` / `aria-label` | `label=Email` |
 | `placeholder=<s>` / `placeholder==<s>` | Input by `placeholder` attribute | `placeholder="Search..."` |
 | `testid=<id>` | Element by `[<testid_attr>="<id>"]` (default `data-testid`; configurable via `[test.e2e].testid_attr`) | `testid=submit-btn` |
-| `css=<sel>` or bare `<sel>` | CSS selector | `#email`, `form.login >> input[type=email]` |
+| `css=<sel>` or bare `<sel>` | CSS selector (pierces open shadow roots & same-origin `<iframe>` via `>>`) | `#email`, `form.login >> input[type=email]`, `iframe#checkout >> role=button[name="Pay"]` |
 | `first` / `last` / `nth=<N>` | Chain narrowing combinators | `role=listitem >> nth=0` |
 
 ## 5. All 27 E2E Step Kinds & 18 Expect Assertions
@@ -80,8 +80,8 @@ Locators support strict single-match enforcement (multiple matches fail with `X9
 | Pointer & Form | `click` (`selector`), `dblclick` (`selector`), `hover` (`selector`), `fill` (`selector`, `value`), `type` (`selector`, `text`, `delay_ms`), `press` (`key`, optional `selector`), `select` (`selector`, `value`), `check` (`selector`), `uncheck` (`selector`), `upload` (`selector`, `files` or `file`), `scroll` (`dx`, `dy`, optional `selector`) |
 | Dialogs & Waits | `dialog` (`accept` bool, `prompt_text`), `wait` (`ms` \| `selector` + `state`: `visible\|attached\|hidden\|detached` \| `url` + `exact` \| `text` \| `state="networkidle"`) |
 | Assertions | `expect` (`assert`, `selector`, `text`, `value`, `attr`, `count`, `url`, `expr`, `exact`, `negate`/`not`, `timeout_ms`) |
-| Network Mocks | `mock` (`url` pattern, `method`, `status`, `content_type`, `body` \| `body_json` \| `body_file`, `headers`, `delay_ms`, `times`, `fail_reason`), `unmock` (optional `url`) |
-| Inspection & Media | `eval` (`expr`), `snapshot` (`scope`, `interactive_only`, `max_depth`, `max_bytes`), `screenshot` (`out`, `mode`: `viewport\|full_page\|selector`, `selector`, `format`: `png\|jpeg`, `quality`), `record_start` (`out`, `quality`), `record_stop` (`out`) |
+| Network Mocks | `mock` (`url` pattern, `method`, `status`, `content_type`, `body` \| `body_json` \| `body_file`, `headers`, `delay_ms`, `times`, `fail_reason`), `unmock` (optional `url`). Note: `body_json` is a JSON string in `.e2e.toml` (`body_json = '{"ok":true}'`), while JSON `--steps`/`.e2e.json` accepts either a JSON string or an inline JSON object/array (`"body_json":{"ok":true}`). |
+| Inspection & Media | `eval` (`expr`), `snapshot` (`scope`, `interactive_only`, `max_depth`, `max_bytes`), `screenshot` (`out`, `mode`: `viewport\|full_page\|selector`, `selector`, `format`: `png\|jpeg`, `quality`), `record_start` (`out`, `quality`), `record_stop` (`out`). Note: `screenshot.out` relative paths resolve against `run_dir` in `mimir test e2e` (absolute paths rejected with `X9465`), against `cwd` in `mimir browser screenshot` / shorthand `browser run screenshot`, and against `project_root` in batch `browser run --steps`/`--file` (all confined to `project_root`). |
 
 ### All 18 `expect` Assert Kinds
 `visible`, `hidden`, `text`, `text_contains`, `value`, `checked`, `unchecked`, `enabled`, `disabled`, `count`, `attr` (`attribute`), `url`, `url_contains`, `title`, `title_contains`, `eval` (`truthy`), `console_clean`, `network_ok`. (Auto-retries up to `timeout_ms`; supports `negate = true`; hard locator/CDP errors never invert to pass.)
@@ -97,22 +97,19 @@ Locators support strict single-match enforcement (multiple matches fail with `X9
 
 | Code | Meaning | Code | Meaning |
 |---|---|---|---|
-| `X9450` | CDP protocol/transport failure | `X9462` | Action / wait / navigation timeout |
-| `X9451` | Chrome/Chromium binary not found | `X9463` | JS `eval` exception |
-| `X9452` | Chrome process launch failure | `X9464` | Invalid driver argument |
-| `X9453` | Invalid locator syntax | `X9465` | Path escapes workspace/run_dir |
-| `X9454` | Element not found | `X9466` | Artifact/file I/O error |
-| `X9455` | Ambiguous locator (>1 match) | `X9467` | Memory allocation failure |
-| `X9456` | Stale `@eN` snapshot ref | `X9470` | DSL TOML/JSON syntax error |
-| `X9457` | Element not actionable | `X9471` | Unknown DSL key |
-| `X9458` | Element not visible | `X9472` | DSL field type mismatch |
-| `X9459` | Element not enabled | `X9473` | DSL step validation error |
-| `X9460` | Element not editable | `X9474` | `expect` assertion failed |
-| `X9461` | Element obscured by another node | `X9475` | `console.error` / uncaught `pageerror` |
-| `X9462` | Action / wait / navigation timeout | `X9476` | Failed or 4xx/5xx HTTP response |
-| `X9463` | JS `eval` exception | | |
-| `X9464` | Invalid driver argument | | |
-| `X9465` | Path escapes workspace/run_dir | | |
+| `X9450` | CDP protocol/transport failure | `X9463` | JS `eval` exception |
+| `X9451` | Chrome/Chromium binary not found | `X9464` | Invalid driver argument |
+| `X9452` | Chrome process launch failure | `X9465` | Path escapes workspace/run_dir |
+| `X9453` | Invalid locator syntax | `X9466` | Artifact/file I/O error |
+| `X9454` | Element not found | `X9467` | Memory allocation failure |
+| `X9455` | Ambiguous locator (>1 match) | `X9470` | DSL TOML/JSON syntax error |
+| `X9456` | Stale `@eN` snapshot ref | `X9471` | Unknown DSL key |
+| `X9457` | Element not actionable | `X9472` | DSL field type mismatch |
+| `X9458` | Element not visible | `X9473` | DSL step validation error |
+| `X9459` | Element not enabled | `X9474` | `expect` assertion failed |
+| `X9460` | Element not editable | `X9475` | `console.error` / uncaught `pageerror` |
+| `X9461` | Element obscured by another node | `X9476` | Failed or 4xx/5xx HTTP response |
+| `X9462` | Action / wait / navigation timeout | | |
 
 ## 7. Copy-Pasteable Examples
 

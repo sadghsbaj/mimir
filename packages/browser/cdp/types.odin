@@ -76,6 +76,7 @@ Console_Entry :: struct {
 	level:        string,
 	text:         string,
 	timestamp_ms: f64,
+	seq:          u64,
 }
 
 Exception_Entry :: struct {
@@ -83,6 +84,7 @@ Exception_Entry :: struct {
 	url:    string,
 	line:   i64,
 	column: i64,
+	seq:    u64,
 }
 
 Network_Entry :: struct {
@@ -93,6 +95,7 @@ Network_Entry :: struct {
 	error_text:    string,
 	status:        i64,
 	failed:        bool,
+	seq:           u64,
 }
 
 Dialog_Entry :: struct {
@@ -117,14 +120,17 @@ Session_Telemetry :: struct {
 	console_ring:           [CONSOLE_RING_CAP]Console_Entry,
 	console_head:           int,
 	console_count:          int,
+	console_seq:            u64,
 
 	exception_ring:         [EXCEPTION_RING_CAP]Exception_Entry,
 	exception_head:         int,
 	exception_count:        int,
+	exception_seq:          u64,
 
 	network_ring:           [NETWORK_RING_CAP]Network_Entry,
 	network_head:           int,
 	network_count:          int,
+	network_seq:            u64,
 
 	dialog_ring:            [DIALOG_RING_CAP]Dialog_Entry,
 	dialog_head:            int,

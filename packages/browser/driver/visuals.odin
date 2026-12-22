@@ -126,7 +126,9 @@ screenshot :: proc(
 
 	safe_path, perr := confine_driver_output(s, out_path, s.allocator)
 	if perr != .None {
-		set_session_error(s, "screenshot path escapes artifacts/workspace root")
+		msg := fmt.aprintf("screenshot path %q escapes workspace root", out_path, allocator = s.allocator)
+		set_session_error(s, msg)
+		delete(msg, s.allocator)
 		return perr
 	}
 	defer delete(safe_path, s.allocator)

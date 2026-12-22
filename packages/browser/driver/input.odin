@@ -812,13 +812,29 @@ select_option :: proc(
 		return .Alloc_Failed
 	}
 	defer arena.destroy(&a)
+	status := ""
 	if obj, ok := cdp.parse_result_object(&a, res.raw_frame); ok {
 		if ro, rok := json.object_get_object(obj, "result"); rok {
-			if matched, mok := json.object_get_bool(ro, "value"); mok && matched {
-				return .None
-			}
+			status, _ = json.object_get_string(ro, "value")
 		}
 	}
+	switch status {
+	case "ok":
+		return .None
+	case "disabled":
+		msg := fmt.aprintf("option %q on %q is disabled", value, locator_str, allocator = s.allocator)
+		set_session_error(s, msg)
+		delete(msg, s.allocator)
+		return .Not_Enabled
+	case "not_select":
+		msg := fmt.aprintf("element %q is not a <select>", locator_str, allocator = s.allocator)
+		set_session_error(s, msg)
+		delete(msg, s.allocator)
+		return .Invalid_Argument
+	}
+	msg := fmt.aprintf("option %q not found on %q", value, locator_str, allocator = s.allocator)
+	set_session_error(s, msg)
+	delete(msg, s.allocator)
 	return .Element_Not_Found
 }
 
