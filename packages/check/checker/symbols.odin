@@ -134,16 +134,27 @@ get_declared_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 	}
 	c.resolving_declared[sym_id] = true
 	_, _ = append(&c.resolution_stack, Resolution_Entry{sym = sym_id, kind = .Symbol_Declared})
-	defer {
-		c.resolving_declared[sym_id] = false
-		_ = pop(&c.resolution_stack)
+	is_type_alias := .Type_Alias in sym.flags
+	if is_type_alias {
+		c.resolving_type_alias_depth += 1
 	}
 
 	result := _compute_declared_type_of_symbol(c, sym)
+
+	if is_type_alias {
+		c.resolving_type_alias_depth -= 1
+	}
+	c.resolving_declared[sym_id] = false
+	_ = pop(&c.resolution_stack)
+
 	if result == ct.TYPE_NONE {
 		result = ct.TYPE_ERROR
 	}
 	c.declared_types[sym_id] = result
+
+	if is_type_alias && c.resolving_type_alias_depth == 0 && len(c.pending_deferred_types) > 0 {
+		_drain_pending_deferred_types(c)
+	}
 	return result
 }
 
@@ -957,7 +968,68 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		return
 	}
 
-	// Case 2: Interface or Class instance object backed by `h.symbol`.
+	// Case 2: Deferred anonymous object / function / constructor type literal backed by `obj.decl`.
+	if h.symbol == binder.SYMBOL_ID_NONE && obj.decl != binder.NODE_REF_NONE {
+		f := binder.get_file(c.pb, obj.decl.file)
+		if f == nil || int(obj.decl.node) >= len(f.nodes) {
+			return
+		}
+		save_this := c.cur_this_type
+		if obj.this_type != ct.TYPE_NONE {
+			c.cur_this_type = obj.this_type
+		}
+		defer c.cur_this_type = save_this
+
+		save_diags := c.diags
+		if _should_suppress_diags_for_file(c, obj.decl.file) {
+			c.diags = nil
+		}
+		defer c.diags = save_diags
+
+		#partial switch d in f.nodes[obj.decl.node] {
+		case ^ast.Ts_Type_Literal:
+			if d != nil {
+				_populate_ts_signatures(c, obj.decl.file, type_id, d.members)
+			}
+		case ^ast.Ts_Function_Type:
+			if d != nil {
+				sig_id := _build_signature_from_parts(
+					c,
+					obj.decl.file,
+					d.id,
+					d.type_parameters,
+					d.this_param,
+					d.params,
+					d.return_type,
+					false,
+					false,
+				)
+				o := ct.store_object(&c.store, type_id)
+				o.call_sigs = make([dynamic]ct.Sig_Id, 0, 1, c.store.alloc)
+				_, _ = append(&o.call_sigs, sig_id)
+			}
+		case ^ast.Ts_Constructor_Type:
+			if d != nil {
+				sig_id := _build_signature_from_parts(
+					c,
+					obj.decl.file,
+					d.id,
+					d.type_parameters,
+					nil,
+					d.params,
+					d.return_type,
+					false,
+					d.is_abstract,
+				)
+				o := ct.store_object(&c.store, type_id)
+				o.construct_sigs = make([dynamic]ct.Sig_Id, 0, 1, c.store.alloc)
+				_, _ = append(&o.construct_sigs, sig_id)
+			}
+		}
+		return
+	}
+
+	// Case 3: Interface or Class instance object backed by `h.symbol`.
 	sym_id := h.symbol
 	if sym_id == binder.SYMBOL_ID_NONE {
 		return
@@ -2293,7 +2365,7 @@ make_array_type :: proc(c: ^Checker, elem: ct.Type_Id, is_readonly: bool) -> ct.
 	return ref
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _get_or_create_fallback_array_target :: proc(c: ^Checker, is_readonly: bool) -> ct.Type_Id {
 	if is_readonly && c.fallback_readonly_array_target != ct.TYPE_NONE {
 		return c.fallback_readonly_array_target

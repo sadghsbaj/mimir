@@ -2074,3 +2074,344 @@ test_imported_and_qualified_value_only_type_ts2749 :: proc(t: ^testing.T) {
 		testing.expect_value(t, _count_code(&res, diag.DIAG_T_CANNOT_FIND_MODULE), 1)
 	}
 }
+
+// =============================================================================
+// Readonly Property Assignment in Class Constructor (T3139)
+// =============================================================================
+
+@(test)
+test_readonly_property_assign_in_constructor :: proc(t: ^testing.T) {
+	// 1. Positive: own `readonly` fields (public, private, #private, subclass extending Error)
+	//    assigned via `this.<prop>` directly inside the declaring class `constructor` succeed with 0 errors.
+	{
+		res := _check_single(`
+			export class QueryParseError extends Error {
+				readonly pos: number;
+				private readonly tokens: string[];
+				readonly #secret: boolean;
+
+				constructor(message: string, pos: number, tokens: string[]) {
+					super(message);
+					this.pos = pos;
+					this.tokens = tokens;
+					this.#secret = true;
+				}
+
+				inspect(): string {
+					return this.tokens.join(",") + String(this.#secret);
+				}
+			}
+
+			const Anon = class {
+				readonly id: number;
+				constructor(id: number) {
+					this.id = id;
+				}
+			};
+			void Anon;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Negative: assigning to `readonly` property on ANOTHER instance (`other.pos = 1`)
+	//    inside the constructor STILL emits DIAG_T_READONLY_ASSIGN.
+	{
+		res := _check_single(`
+			class Box {
+				readonly pos: number;
+				constructor(pos: number, other?: Box) {
+					this.pos = pos;
+					if (other) {
+						other.pos = 1;
+					}
+				}
+			}
+			void Box;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_READONLY_ASSIGN), 1)
+	}
+
+	// 3. Negative: assigning inside a regular method, inside an arrow callback in the constructor,
+	//    or inside a nested function expression in the constructor STILL emits DIAG_T_READONLY_ASSIGN.
+	{
+		res := _check_single(`
+			class Parser {
+				readonly pos: number;
+				readonly #flag: boolean;
+				constructor(pos: number) {
+					this.pos = pos;
+					this.#flag = false;
+					const cb = () => {
+						this.pos = 2;
+					};
+					const fn = function (this: Parser) {
+						this.pos = 3;
+					};
+					void cb;
+					void fn;
+				}
+				mutate() {
+					this.pos = 4;
+					this.#flag = true;
+				}
+			}
+			void Parser;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_READONLY_ASSIGN), 4)
+	}
+
+	// 4. Negative: assigning to an INHERITED readonly property or a getter-only property
+	//    inside a constructor STILL emits DIAG_T_READONLY_ASSIGN (TS2540).
+	{
+		res := _check_single(`
+			class Base {
+				readonly baseId: number;
+				constructor(id: number) {
+					this.baseId = id;
+				}
+			}
+			class Derived extends Base {
+				readonly ownId: number;
+				get computed(): number {
+					return this.ownId;
+				}
+				constructor(id: number) {
+					super(id);
+					this.ownId = id;
+					this.baseId = 99;
+					this.computed = 100;
+				}
+			}
+			void Derived;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_READONLY_ASSIGN), 2)
+	}
+}
+
+// =============================================================================
+// Recursive Type Aliases & Circular Type Detection (T3157)
+// =============================================================================
+
+@(test)
+test_recursive_type_aliases_and_circular_detection :: proc(t: ^testing.T) {
+	// 1. Positive: recursive discriminated union with inline object members, JSON type,
+	//    Record<string, Json>, recursive tuples, recursive function types, mutual recursion,
+	//    and generic recursive aliases all compile with 0 errors and preserve full type checking.
+	{
+		res := _check_single(`
+			export type QueryNode =
+				| { kind: "literal"; value: number }
+				| { kind: "binary"; op: "+" | "-"; left: QueryNode; right: QueryNode };
+
+			function evalNode(n: QueryNode): number {
+				if (n.kind === "literal") {
+					return n.value;
+				}
+				return evalNode(n.left) + evalNode(n.right);
+			}
+
+			const q: QueryNode = {
+				kind: "binary",
+				op: "+",
+				left: { kind: "literal", value: 1 },
+				right: { kind: "literal", value: 2 },
+			};
+			const ans: number = evalNode(q);
+
+			type Json = string | number | boolean | null | Json[] | { [k: string]: Json };
+			const j: Json = { a: [1, "ok", true, null, { b: [2, 3] }] };
+
+			type JsonRec = string | number | boolean | null | JsonRec[] | Record<string, JsonRec>;
+			const jr: JsonRec = { nested: { list: [1, "x"] } };
+
+			type NestedTuple = number | [NestedTuple, NestedTuple];
+			const nt: NestedTuple = [1, [2, 3]];
+
+			type RecFn = (x: RecFn) => RecFn;
+			const rf: RecFn = (x) => x;
+
+			type MutA = { b: MutB };
+			type MutB = { a: MutA | null };
+			const ma: MutA = { b: { a: null } };
+
+			type Tree<T> = { value: T; children: Tree<T>[] };
+			const tree: Tree<string> = { value: "root", children: [{ value: "leaf", children: [] }] };
+
+			// Distinct structurally equivalent recursive array & tuple aliases must relate cleanly without looping.
+			type JsonArrA = string | JsonArrA[];
+			type JsonArrB = string | JsonArrB[];
+			declare const ja: JsonArrA;
+			const jb: JsonArrB = ja;
+
+			type TupA = number | [TupA, TupA];
+			type TupB = number | [TupB, TupB];
+			declare const ta: TupA;
+			const tb: TupB = ta;
+
+			void [ans, j, jr, nt, rf, ma, tree, jb, tb];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Type errors inside recursive discriminated unions are still accurately caught.
+	{
+		res := _check_single(`
+			type QueryNode =
+				| { kind: "literal"; value: number }
+				| { kind: "binary"; left: QueryNode; right: QueryNode };
+
+			const bad: QueryNode = {
+				kind: "binary",
+				left: { kind: "literal", value: "not-a-number" },
+				right: { kind: "literal", value: 2 },
+			};
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_CIRCULAR_TYPE), 0)
+		testing.expect(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE) >= 1)
+	}
+
+	// 3. Direct circular aliases STILL emit DIAG_T_CIRCULAR_TYPE (T3157) without infinite looping.
+	{
+		res := _check_single(`
+			type Direct = Direct;
+			declare const a: Direct;
+			void a;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_CIRCULAR_TYPE)
+	}
+	{
+		res := _check_single(`
+			type MutualA = MutualB;
+			type MutualB = MutualA;
+			declare const a: MutualA;
+			void a;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_CIRCULAR_TYPE)
+	}
+	{
+		res := _check_single(`
+			type UnionLoop = UnionLoop | string;
+			declare const a: UnionLoop;
+			void a;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_CIRCULAR_TYPE)
+	}
+	{
+		res := _check_single(`
+			type Id<T> = T;
+			type GenLoop = Id<GenLoop>;
+			declare const a: GenLoop;
+			void a;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_CIRCULAR_TYPE)
+	}
+}
+
+// =============================================================================
+// DOM HTMLElementTagNameMap & Tag-Narrowed querySelector / createElement
+// =============================================================================
+
+@(test)
+test_dom_query_selector_tag_name_map :: proc(t: ^testing.T) {
+	res := _check_single(`
+		const heading: HTMLHeadingElement | null = document.querySelector("h1");
+		const dataVal: string | undefined = document.querySelector("h1")?.dataset.role;
+		const inputEl: HTMLInputElement | null = document.querySelector("input");
+		const val: string | undefined = inputEl?.value;
+		const buttons: NodeListOf<HTMLButtonElement> = document.querySelectorAll("button");
+		const created: HTMLInputElement = document.createElement("input");
+		const checked: boolean = created.checked;
+		const formEl: HTMLFormElement | null = created.closest("form");
+		formEl?.submit();
+
+		// Fallback selector & explicit generic override continue to work cleanly.
+		const genericEl: Element | null = document.querySelector(".card");
+		const typedEl: HTMLElement | null = document.querySelector<HTMLElement>("#app");
+		declare const dynSelector: string;
+		const dynEl: Element | null = document.querySelector(dynSelector);
+		void [heading, dataVal, val, buttons, checked, genericEl, typedEl, dynEl];
+	`)
+	defer check_memory_result_destroy(&res)
+	_expect_no_errors(t, &res)
+}
+
+// =============================================================================
+// Scoped Single-File Typecheck with Project Ambient .d.ts (env.d.ts / global.d.ts)
+// =============================================================================
+
+@(test)
+test_scoped_check_resolves_ambient_env_dts :: proc(t: ^testing.T) {
+	files := [?]program.Memory_File{
+		{
+			path = "/proj/src/env.d.ts",
+			content = `
+				export {};
+				declare global {
+					type AppMode = "dev" | "prod";
+					const __APP_MODE__: AppMode;
+				}
+				declare module "virtual:config" {
+					export const apiBase: string;
+				}
+				declare module "*.svg" {
+					const url: string;
+					export default url;
+				}
+			`,
+		},
+		{
+			path = "/proj/src/foo.ts",
+			content = `
+				import { apiBase } from "virtual:config";
+				import logoUrl from "./logo.svg";
+
+				export function describeApp(mode: AppMode = __APP_MODE__): string {
+					return mode + ":" + apiBase + ":" + logoUrl;
+				}
+			`,
+		},
+		{
+			path = "/proj/src/bad.ts",
+			content = `
+				import { apiBase } from "virtual:config";
+				export const wrong: number = apiBase;
+			`,
+		},
+	}
+
+	// 1. Positive: checking ONLY `src/foo.ts` with `discover_ambient_dts = true` resolves
+	//    ambient globals + ambient modules from `src/env.d.ts` with 0 errors (zero T3102 / T3116).
+	{
+		cfg := program.default_load_config()
+		cfg.base_dir = "/proj"
+		cfg.discover_ambient_dts = true
+		roots := [1]string{"/proj/src/foo.ts"}
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Negative: real type mismatch against ambient module export is still caught accurately.
+	{
+		cfg := program.default_load_config()
+		cfg.base_dir = "/proj"
+		cfg.discover_ambient_dts = true
+		roots := [1]string{"/proj/src/bad.ts"}
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_CANNOT_FIND_MODULE), 0)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+	}
+}

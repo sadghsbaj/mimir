@@ -530,10 +530,14 @@ _check_function_declaration :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	fn: ^ast.Function_Node,
+	ctor_class_sym: binder.Symbol_Id = binder.SYMBOL_ID_NONE,
 ) {
 	if fn == nil {
 		return
 	}
+	save_ctor := c.in_constructor_of_class
+	c.in_constructor_of_class = ctor_class_sym
+	defer c.in_constructor_of_class = save_ctor
 	// Resolve parameter and return type annotations (also validates overload signatures).
 	if fn.type_parameters != nil {
 		tps := _resolve_type_param_list(c, file_id, fn.type_parameters)
@@ -587,7 +591,7 @@ _check_function_declaration :: proc(
 	if fn.body == nil {
 		return
 	}
-	_check_function_body(c, file_id, fn, explicit_ret)
+	_check_function_body(c, file_id, fn, explicit_ret, ctor_class_sym)
 }
 
 @(private = "package")
@@ -596,6 +600,7 @@ _check_function_body :: proc(
 	file_id: binder.File_Id,
 	fn: ^ast.Function_Node,
 	explicit_ret: ct.Type_Id,
+	ctor_class_sym: binder.Symbol_Id = binder.SYMBOL_ID_NONE,
 ) {
 	if fn == nil || fn.body == nil {
 		return
@@ -608,11 +613,13 @@ _check_function_body :: proc(
 	save_async := c.in_async
 	save_gen := c.in_generator
 	save_this := c.cur_this_type
+	save_ctor := c.in_constructor_of_class
 
 	c.cur_return_type = explicit_ret
 	c.cur_inferred_returns = nil
 	c.in_async = is_async
 	c.in_generator = is_gen
+	c.in_constructor_of_class = ctor_class_sym
 	if fn.this_param != nil && fn.this_param.type_annotation != nil {
 		c.cur_this_type = get_type_from_type_annotation(c, file_id, fn.this_param.type_annotation)
 	}
@@ -626,6 +633,7 @@ _check_function_body :: proc(
 	c.in_async = save_async
 	c.in_generator = save_gen
 	c.cur_this_type = save_this
+	c.in_constructor_of_class = save_ctor
 
 	if explicit_ret != ct.TYPE_NONE {
 		_check_missing_return(c, file_id, fn.span, fn.body.statements, explicit_ret, is_async)
@@ -853,11 +861,14 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 	// 3. Check all class body elements with active class context (polymorphic `this` for instance members)!
 	save_cls := c.cur_class_sym
 	save_this := c.cur_this_type
+	save_ctor := c.in_constructor_of_class
 	c.cur_class_sym = cls_sym
 	c.cur_this_type = inst_this_t
+	c.in_constructor_of_class = binder.SYMBOL_ID_NONE
 	defer {
 		c.cur_class_sym = save_cls
 		c.cur_this_type = save_this
+		c.in_constructor_of_class = save_ctor
 	}
 
 	if cls.body == nil {
@@ -926,7 +937,8 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 				_check_override_flag(c, file_id, el.span, el.key, .Computed in el.flags, .Override in el.flags, .Static in el.flags, base_t)
 			}
 			c.cur_this_type = ctor_t if (.Static in el.flags) else inst_this_t
-			_check_function_declaration(c, file_id, el.value)
+			ctor_cls := cls_sym if el.kind == .Constructor else binder.SYMBOL_ID_NONE
+			_check_function_declaration(c, file_id, el.value, ctor_cls)
 			c.cur_this_type = inst_this_t
 		}
 	}

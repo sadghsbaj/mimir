@@ -1652,3 +1652,137 @@ test_ts_import_type_discovery_and_missing_module :: proc(t: ^testing.T) {
 		testing.expect(t, found_unres, "missing import() type target must emit module-not-found diagnostic")
 	}
 }
+
+@(test)
+test_scoped_program_discovers_project_ambient_dts :: proc(t: ^testing.T) {
+	// 1. On-disk tsconfig workspace: checking ONLY `src/foo.ts` with ambient `.d.ts` discovery
+	//    resolves `declare global`, exact `declare module`, and wildcard `declare module "*.svg"`
+	//    with zero T3102 errors while keeping `root_file_ids` scoped to `src/foo.ts`.
+	tmp_dir, mk_err := os.make_directory_temp("", "mimir-prog-ambient-*", context.allocator)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, context.allocator)
+	}
+
+	src_dir := fmt.tprintf("%s/src", tmp_dir)
+	nm_dir := fmt.tprintf("%s/node_modules/fake-pkg", tmp_dir)
+	testing.expect_value(t, os.make_directory_all(src_dir), nil)
+	testing.expect_value(t, os.make_directory_all(nm_dir), nil)
+
+	tc_path := fmt.tprintf("%s/tsconfig.json", tmp_dir)
+	env_dts := fmt.tprintf("%s/env.d.ts", src_dir)
+	global_dts := fmt.tprintf("%s/global.d.ts", src_dir)
+	extra_dmts := fmt.tprintf("%s/extra.d.mts", src_dir)
+	nm_dts := fmt.tprintf("%s/index.d.ts", nm_dir)
+	foo_ts := fmt.tprintf("%s/foo.ts", src_dir)
+
+	testing.expect_value(t, os.write_entire_file(tc_path, `{
+  "compilerOptions": { "strict": true },
+  "include": ["src"]
+}`), nil)
+	testing.expect_value(t, os.write_entire_file(env_dts, `
+export {};
+declare global {
+	interface GlobalAppConfig {
+		readonly env: "dev" | "prod";
+	}
+}
+declare module "virtual:routes" {
+	export const routes: readonly string[];
+}
+declare module "*.svg" {
+	const src: string;
+	export default src;
+}
+`), nil)
+	testing.expect_value(t, os.write_entire_file(global_dts, `
+declare const __SCRIPT_GLOBAL__: string;
+`), nil)
+	testing.expect_value(t, os.write_entire_file(extra_dmts, `
+export {};
+declare global {
+	const __EXTRA_FLAG__: boolean;
+}
+`), nil)
+	testing.expect_value(t, os.write_entire_file(nm_dts, `
+declare const __SHOULD_NOT_BE_AUTO_INCLUDED__: string;
+`), nil)
+	testing.expect_value(t, os.write_entire_file(foo_ts, `
+import { routes } from "virtual:routes";
+import logo from "./logo.svg";
+export function init(cfg: GlobalAppConfig): string {
+	return cfg.env + routes[0] + logo + __SCRIPT_GLOBAL__ + String(__EXTRA_FLAG__);
+}
+`), nil)
+
+	// Verify `program_discover_ambient_dts_from_tsconfig` finds `src/env.d.ts`, `src/global.d.ts`,
+	// and `src/extra.d.mts` while excluding `node_modules/fake-pkg/index.d.ts`.
+	ts_arena: arena.Arena
+	testing.expect_value(t, arena.init(&ts_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 128 * 1024,
+	}), nil)
+	defer arena.destroy(&ts_arena)
+
+	ambients := program_discover_ambient_dts_from_tsconfig(&ts_arena, tc_path, {}, context.allocator)
+	testing.expect_value(t, len(ambients), 3)
+
+	cfg := default_load_config()
+	cfg.base_dir = tmp_dir
+	cfg.extra_ambient_paths = ambients
+
+	prog, ok := program_load_files([]string{foo_ts}, cfg, context.allocator)
+	defer program_destroy(prog)
+	testing.expect(t, prog != nil && ok, "scoped single-file load with discovered ambient .d.ts must succeed with 0 errors")
+	testing.expect_value(t, len(prog.diags.items), 0)
+	testing.expect_value(t, len(program_root_files(prog)), 1)
+
+	_, has_global := lookup_global(prog, "GlobalAppConfig")
+	testing.expect(t, has_global, "declare global type from env.d.ts must be linked into globals")
+	_, has_script_global := lookup_global(prog, "__SCRIPT_GLOBAL__")
+	testing.expect(t, has_script_global, "script-mode ambient global from global.d.ts must be linked into globals")
+	_, has_extra := lookup_global(prog, "__EXTRA_FLAG__")
+	testing.expect(t, has_extra, "declare global from .d.mts must be linked into globals")
+	_, has_nm := lookup_global(prog, "__SHOULD_NOT_BE_AUTO_INCLUDED__")
+	testing.expect(t, !has_nm, "node_modules .d.ts must NOT be auto-discovered as project ambient")
+
+	// Also verify `discover_ambient_dts = true` works without a tsconfig on disk.
+	cfg_auto := default_load_config()
+	cfg_auto.base_dir = tmp_dir
+	cfg_auto.discover_ambient_dts = true
+
+	prog2, ok2 := program_load_files([]string{foo_ts}, cfg_auto, context.allocator)
+	defer program_destroy(prog2)
+	testing.expect(t, prog2 != nil && ok2, "discover_ambient_dts=true on disk must resolve env.d.ts with 0 errors")
+	testing.expect_value(t, len(prog2.diags.items), 0)
+
+	// 2. In-memory VFS: `discover_ambient_dts = true` loads `src/env.d.ts` when only `src/foo.ts` is root.
+	{
+		mem_files := []Memory_File{
+			{
+				path    = "/ws/src/env.d.ts",
+				content = `
+					export {};
+					declare global { type WorkspaceId = string; }
+					declare module "virtual:meta" { export const version: string; }
+				`,
+			},
+			{
+				path    = "/ws/src/foo.ts",
+				content = `
+					import { version } from "virtual:meta";
+					export const id: WorkspaceId = version;
+				`,
+			},
+		}
+		mcfg := default_load_config()
+		mcfg.base_dir = "/ws"
+		mcfg.discover_ambient_dts = true
+		mp, mok := program_load_memory(mem_files, []string{"/ws/src/foo.ts"}, mcfg, context.allocator)
+		defer program_destroy(mp)
+		testing.expect(t, mp != nil && mok, "in-memory scoped load with discover_ambient_dts must resolve env.d.ts cleanly")
+		testing.expect_value(t, len(mp.diags.items), 0)
+		testing.expect_value(t, len(program_root_files(mp)), 1)
+	}
+}

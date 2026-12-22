@@ -1243,6 +1243,171 @@ make_tuple_type :: proc(
 	return id, nil
 }
 
+// Allocate a non-interned Type_Reference shell whose `type_args` are populated after
+// an enclosing recursive type alias finishes resolving.
+@(require_results)
+make_deferred_type_reference :: proc(
+	s: ^Type_Store,
+	target: Type_Id,
+	arity: int,
+) -> (Type_Id, mem.Allocator_Error) {
+	args_buf: []Type_Id
+	if arity > 0 {
+		ab, err := make([]Type_Id, arity, s.alloc)
+		if err != nil {
+			return TYPE_NONE, err
+		}
+		args_buf = ab
+	}
+
+	target_sym := binder.SYMBOL_ID_NONE
+	target_name := str.ATOM_NONE
+	if th := store_header(s, target); th != nil {
+		target_sym = th.symbol
+		if th.kind == .Object {
+			target_name = s.objects[th.payload_idx].name
+		}
+	}
+
+	obj_flags := Object_Flags{.Reference}
+	if arity > 0 {
+		obj_flags |= {.Instantiated}
+	}
+
+	payload_idx := u32(len(s.objects))
+	id := Type_Id(len(s.headers))
+	_, o_err := append(&s.objects, Object_Type_Data{
+		name      = target_name,
+		target    = target,
+		type_args = args_buf,
+	})
+	if o_err != nil {
+		if args_buf != nil {
+			delete(args_buf, s.alloc)
+		}
+		return TYPE_NONE, o_err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags        = {.Object},
+		object_flags = obj_flags,
+		payload_idx  = payload_idx,
+		symbol       = target_sym,
+		kind         = .Object,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	return id, nil
+}
+
+// Allocate a non-interned Tuple shell whose element types are populated after
+// an enclosing recursive type alias finishes resolving.
+@(require_results)
+make_deferred_tuple_shell :: proc(
+	s: ^Type_Store,
+	is_readonly: bool = false,
+) -> (Type_Id, mem.Allocator_Error) {
+	obj_flags := Object_Flags{.Reference, .Tuple}
+	if is_readonly {
+		obj_flags |= {.Readonly_Tuple}
+	}
+	payload_idx := u32(len(s.tuples))
+	id := Type_Id(len(s.headers))
+	_, tup_err := append(&s.tuples, Tuple_Data{
+		is_readonly = is_readonly,
+	})
+	if tup_err != nil {
+		return TYPE_NONE, tup_err
+	}
+	_, h_err := append(&s.headers, Type_Header{
+		flags        = {.Object},
+		object_flags = obj_flags,
+		payload_idx  = payload_idx,
+		kind         = .Tuple,
+	})
+	if h_err != nil {
+		return TYPE_NONE, h_err
+	}
+	return id, nil
+}
+
+// Populate a deferred tuple shell previously created by `make_deferred_tuple_shell`.
+populate_deferred_tuple_shell :: proc(
+	s: ^Type_Store,
+	id: Type_Id,
+	elem_types: []Type_Id,
+	elem_flags: []Tuple_Elem_Flags = nil,
+	elem_names: []str.Atom = nil,
+) -> mem.Allocator_Error {
+	tup := store_tuple(s, id)
+	if tup == nil {
+		return nil
+	}
+	n := len(elem_types)
+	types_copy: []Type_Id
+	flags_copy: []Tuple_Elem_Flags
+	names_copy: []str.Atom
+
+	if n > 0 {
+		tc, t_err := _clone_type_slice(s.alloc, elem_types)
+		if t_err != nil {
+			return t_err
+		}
+		types_copy = tc
+
+		fc, f_err := non_zero_make([]Tuple_Elem_Flags, n, s.alloc)
+		if f_err != nil {
+			delete(types_copy, s.alloc)
+			return f_err
+		}
+		for i in 0 ..< n {
+			if i < len(elem_flags) && elem_flags[i] != {} {
+				fc[i] = elem_flags[i]
+			} else {
+				fc[i] = {.Required}
+			}
+		}
+		flags_copy = fc
+
+		if len(elem_names) > 0 {
+			nc, n_err := non_zero_make([]str.Atom, n, s.alloc)
+			if n_err != nil {
+				delete(types_copy, s.alloc)
+				delete(flags_copy, s.alloc)
+				return n_err
+			}
+			for i in 0 ..< n {
+				nc[i] = elem_names[i] if i < len(elem_names) else str.ATOM_NONE
+			}
+			names_copy = nc
+		}
+	}
+
+	min_len: u32 = 0
+	fixed_len: u32 = 0
+	seen_variadic_or_rest := false
+	combined: Tuple_Elem_Flags
+	for f in flags_copy {
+		combined |= f
+		if .Required in f {
+			min_len += 1
+		}
+		if (.Rest in f) || (.Variadic in f) {
+			seen_variadic_or_rest = true
+		} else if !seen_variadic_or_rest {
+			fixed_len += 1
+		}
+	}
+
+	tup.elem_types = types_copy
+	tup.elem_flags = flags_copy
+	tup.elem_names = names_copy
+	tup.min_length = min_len
+	tup.fixed_length = fixed_len
+	tup.combined_flags = combined
+	return nil
+}
+
 @(require_results)
 make_type_param :: proc(
 	s: ^Type_Store,

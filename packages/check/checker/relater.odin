@@ -834,7 +834,23 @@ _relate_objects :: proc(
 		if s_arr_ro && !t_arr_ro && kind != .Comparable {
 			return .False
 		}
-		return _relate_types(c, s_arr_elem, t_arr_elem, kind, false)
+		// Coinductive cycle guard for recursive array aliases (e.g. `type A = string | A[]`).
+		for i in 0 ..< len(c.relater.source_stack) {
+			if c.relater.source_stack[i] == source && c.relater.target_stack[i] == target {
+				return .Maybe
+			}
+		}
+		is_root := len(c.relater.source_stack) == 0
+		_, _ = append(&c.relater.source_stack, source)
+		_, _ = append(&c.relater.target_stack, target)
+		arr_res := _relate_types(c, s_arr_elem, t_arr_elem, kind, false)
+		_ = pop(&c.relater.source_stack)
+		_ = pop(&c.relater.target_stack)
+		if arr_res == .Maybe && is_root {
+			clear(&c.relater.maybe_keys)
+			return .True
+		}
+		return arr_res
 	}
 
 	// Cache lookup (do not consult cache when checking fresh-literal excess properties on top-level
@@ -1449,6 +1465,39 @@ _relate_tuples :: proc(
 		return .False
 	}
 	if kind == .Identity && st.is_readonly != tt.is_readonly {
+		return .False
+	}
+
+	// Coinductive cycle guard for recursive tuple aliases (e.g. `type T = number | [T, T]`).
+	for i in 0 ..< len(c.relater.source_stack) {
+		if c.relater.source_stack[i] == source && c.relater.target_stack[i] == target {
+			return .Maybe
+		}
+	}
+	is_root := len(c.relater.source_stack) == 0
+	_, _ = append(&c.relater.source_stack, source)
+	_, _ = append(&c.relater.target_stack, target)
+	defer {
+		_ = pop(&c.relater.source_stack)
+		_ = pop(&c.relater.target_stack)
+	}
+	res := _relate_tuples_body(c, source, target, kind)
+	if res == .Maybe && is_root {
+		clear(&c.relater.maybe_keys)
+		return .True
+	}
+	return res
+}
+
+@(private = "file", require_results)
+_relate_tuples_body :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	kind: Relation_Kind,
+) -> ct.Ternary {
+	st := ct.store_tuple(&c.store, source)
+	tt := ct.store_tuple(&c.store, target)
+	if st == nil || tt == nil {
 		return .False
 	}
 

@@ -43,6 +43,31 @@ Pending_Constraint_Check :: struct {
 	constraint: ct.Type_Id,
 }
 
+Deferred_Alias_Node_Kind :: enum u8 {
+	Type_Literal      = 0,
+	Function_Type     = 1,
+	Constructor_Type  = 2,
+	Array_Type        = 3,
+	Tuple_Type        = 4,
+	Type_Ref_Args     = 5,
+	Generic_Alias_Obj = 6,
+}
+
+Pending_Deferred_Type :: struct {
+	type_id:   ct.Type_Id,
+	file_id:   binder.File_Id,
+	node:      syntax.Node_Id,
+	kind:      Deferred_Alias_Node_Kind,
+	readonly:  bool,
+	this_type: ct.Type_Id,
+}
+
+Instantiating_Object_Entry :: struct {
+	src:    ct.Type_Id,
+	mapper: ct.Mapper_Id,
+	dst:    ct.Type_Id,
+}
+
 // Per-program / per-worker TypeScript type checker owning its private arena,
 // canonical Type_Store, relation caches, and flat Node_Id / Symbol_Id type caches.
 // Treats `prog` and `pb` as strictly read-only.
@@ -74,10 +99,13 @@ Checker :: struct {
 	declared_types:     []ct.Type_Id,   // type-side declared type per Symbol_Id
 	resolving_value:    []bool,
 	resolving_declared:        []bool,
-	resolution_stack:          [dynamic]Resolution_Entry,
-	members_resolving_depth:   int,
-	pending_heritage_merges:   [dynamic]Pending_Heritage_Merge,
-	pending_constraint_checks: [dynamic]Pending_Constraint_Check,
+	resolution_stack:           [dynamic]Resolution_Entry,
+	members_resolving_depth:    int,
+	resolving_type_alias_depth: int,
+	pending_heritage_merges:    [dynamic]Pending_Heritage_Merge,
+	pending_constraint_checks:  [dynamic]Pending_Constraint_Check,
+	pending_deferred_types:     [dynamic]Pending_Deferred_Type,
+	instantiating_objects:      [dynamic]Instantiating_Object_Entry,
 
 	// Lazily resolved well-known global symbols (from pb.globals).
 	globals_cached:            bool,
@@ -148,11 +176,12 @@ Checker :: struct {
 	atom_props:                        str.Atom,
 
 	// Active checking context.
-	cur_file:             binder.File_Id,
-	cur_return_type:      ct.Type_Id,
-	cur_inferred_returns: ^[dynamic]ct.Type_Id,
-	cur_class_sym:        binder.Symbol_Id,
-	cur_this_type:        ct.Type_Id,
+	cur_file:                binder.File_Id,
+	cur_return_type:         ct.Type_Id,
+	cur_inferred_returns:    ^[dynamic]ct.Type_Id,
+	cur_class_sym:           binder.Symbol_Id,
+	in_constructor_of_class: binder.Symbol_Id,
+	cur_this_type:           ct.Type_Id,
 	in_async:             bool,
 	in_generator:         bool,
 	in_const_context:     bool,
@@ -286,6 +315,8 @@ checker_init :: proc(
 	c.resolution_stack = res_stack
 	c.pending_heritage_merges, _ = make([dynamic]Pending_Heritage_Merge, 0, 8, allocator)
 	c.pending_constraint_checks, _ = make([dynamic]Pending_Constraint_Check, 0, 8, allocator)
+	c.pending_deferred_types, _ = make([dynamic]Pending_Deferred_Type, 0, 8, allocator)
+	c.instantiating_objects, _ = make([dynamic]Instantiating_Object_Entry, 0, 8, allocator)
 
 	// Pre-intern well-known atoms on checker interner.
 	c.atom_length = intern_str(c, "length")
@@ -347,6 +378,8 @@ checker_destroy :: proc(c: ^Checker) {
 	delete(c.resolution_stack)
 	delete(c.pending_heritage_merges)
 	delete(c.pending_constraint_checks)
+	delete(c.pending_deferred_types)
+	delete(c.instantiating_objects)
 	// c.interner lives inside c.arena, reclaimed in O(1) by arena.destroy.
 	c.interner = {}
 	arena.destroy(&c.arena)
