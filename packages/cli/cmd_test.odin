@@ -194,12 +194,12 @@ _resolve_cli_coverage_provider :: proc(
 		if !test_core.is_coverage_provider_installed(project_root, .Vitest_V8, allocator) {
 			return .Mimir_V8, .Vitest_V8
 		}
-		return test_core.select_coverage_provider(project_root, .Vitest_V8, allocator), .None
+		return .Vitest_V8, .None
 	case .Istanbul:
 		if !test_core.is_coverage_provider_installed(project_root, .Vitest_Istanbul, allocator) {
 			return .Mimir_V8, .Vitest_Istanbul
 		}
-		return test_core.select_coverage_provider(project_root, .Vitest_Istanbul, allocator), .None
+		return .Vitest_Istanbul, .None
 	}
 	return .Mimir_V8, .None
 }
@@ -506,6 +506,9 @@ _cmd_test_unit :: proc(
 		delete(cache_dir, allocator)
 	}
 
+	runner_kind := _map_config_runner_kind(eff_runner)
+	is_non_vitest := runner_kind == .Node || (runner_kind == .Custom && !_cmd_looks_like_vitest(cfg.test.runner_cmd))
+
 	// Coverage setup (dual-path: Path A Vitest v8/istanbul vs Path B zero-dep mimir-v8).
 	cov_provider := test_core.Coverage_Provider_Kind.None
 	cov_sb: test_core.Run_Sandbox
@@ -521,32 +524,51 @@ _cmd_test_unit :: proc(
 
 	if flag_coverage {
 		pref_cfg := cli_cov_provider if has_cov_provider else cfg.test.coverage_provider
-		selected, fell_back_from := _resolve_cli_coverage_provider(cfg.project_root, pref_cfg, allocator)
-		if fell_back_from != .None {
+		if runner_kind == .Node {
+			if pref_cfg == .V8 || pref_cfg == .Istanbul {
+				req_name := "v8" if pref_cfg == .V8 else "istanbul"
+				_write_err_line(
+					io_ctx.stderr,
+					"warning: X9405: coverage provider '",
+					req_name,
+					"' is not supported with '--runner node'; using native NODE_V8_COVERAGE (mimir-v8)",
+				)
+			}
+			cov_provider = .Mimir_V8
+		} else if is_non_vitest {
 			_write_err_line(
 				io_ctx.stderr,
-				"warning: X9405: requested coverage provider '",
-				test_core.coverage_provider_name(fell_back_from),
-				"' is not installed in node_modules; falling back to mimir-v8",
+				"warning: X9405: coverage is not supported with non-Vitest custom runners; continuing without coverage",
 			)
-		}
-		cov_provider = selected
-
-		sb, sb_ok := test_core.create_run_sandbox(cache_dir, cfg.project_root, allocator)
-		if sb_ok {
-			cov_sb = sb
-			has_cov_sb = true
 		} else {
-			_write_err_line(io_ctx.stderr, "warning: X9405: failed to create coverage sandbox; continuing without coverage")
-			cov_provider = .None
+			selected, fell_back_from := _resolve_cli_coverage_provider(cfg.project_root, pref_cfg, allocator)
+			if fell_back_from != .None {
+				_write_err_line(
+					io_ctx.stderr,
+					"warning: X9405: requested coverage provider '",
+					test_core.coverage_provider_name(fell_back_from),
+					"' is not installed in node_modules; falling back to mimir-v8",
+				)
+			}
+			cov_provider = selected
+		}
+
+		if cov_provider != .None {
+			sb, sb_ok := test_core.create_run_sandbox(cache_dir, cfg.project_root, allocator)
+			if sb_ok {
+				cov_sb = sb
+				has_cov_sb = true
+			} else {
+				_write_err_line(io_ctx.stderr, "warning: X9405: failed to create coverage sandbox; continuing without coverage")
+				cov_provider = .None
+			}
 		}
 	}
 
-	runner_kind := _map_config_runner_kind(eff_runner)
 	out_fmt := test_core.Output_Format.Jsonl if json_mode else test_core.Output_Format.Compact
 
 	// Native `node --test` or non-Vitest custom command execution.
-	if runner_kind == .Node || (runner_kind == .Custom && !_cmd_looks_like_vitest(cfg.test.runner_cmd)) {
+	if is_non_vitest {
 		return _run_non_vitest_runner(
 			&cfg,
 			cache_dir,

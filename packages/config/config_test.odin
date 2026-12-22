@@ -2963,6 +2963,10 @@ foo = "bar"
 		}
 		if it.category == .Missing_Optional && it.section == "test" && it.is_section {
 			saw_missing_test = true
+			testing.expect(t, strings.contains(it.default_val, "[test]"))
+			testing.expect(t, strings.contains(it.default_val, "[test.mutate]"))
+			testing.expect(t, strings.contains(it.default_val, "[test.fuzz]"))
+			testing.expect(t, strings.contains(it.default_val, "[test.e2e]"))
 		}
 		if it.category == .Unknown_Or_Deprecated && it.section == "fmt" && it.key == "old_removed_opt" {
 			saw_unknown_fmt = true
@@ -4032,6 +4036,8 @@ idle_timeout_s = 30
 		`["!arrow"]`,
 		`["!unary"]`,
 		`["!bitwise"]`,
+		`["!bitwise", "!bitwise"]`,
+		`["!bitwise", "bitwise"]`,
 		`["all", "!block", "!string", "!arrow", "!unary", "!bitwise"]`,
 		`["arithmetic", "equality", "!equality"]`,
 		`["optional_chain", "method_expr", "assignment", "object", "regex", "arrow", "unary", "bitwise"]`,
@@ -4072,6 +4078,8 @@ test_test_negative_validation :: proc(t: ^testing.T) {
 		{"[test.mutate]\nmutators = [\"!unry\"]\n", `"!unary"`},
 		{"[test.mutate]\nmutators = [\"bitwis\"]\n", `"bitwise"`},
 		{"[test.mutate]\nmutators = [\"!bitwse\"]\n", `"!bitwise"`},
+		{"[test.mutate]\nmutators = [\"Bitwise\"]\n", `"bitwise"`},
+		{"[test.mutate]\nmutators = [\"!Bitwise\"]\n", `"!bitwise"`},
 		{"[test.fuzz]\nloader = \"tsxx\"\n", `"tsx"`},
 		{"[test.e2e]\nno_sandbox = \"alway\"\n", `"always"`},
 		{"[test.e2e]\nviewport = \"desktp\"\n", `"desktop"`},
@@ -4131,6 +4139,8 @@ test_test_negative_validation :: proc(t: ^testing.T) {
 		"[test.mutate]\nmutators = [\"arrow\", \"!arrow\"]\n",
 		"[test.mutate]\nmutators = [\"unary\", \"!unary\"]\n",
 		"[test.mutate]\nmutators = [\"bitwise\", \"!bitwise\"]\n",
+		"[test.mutate]\nmutators = [\"bitwise\", \"!bitwise\", \"!bitwise\"]\n",
+		"[test.mutate]\nmutators = [\"!ALL\"]\n",
 		"[test.mutate]\nmutators = [\"all\", \"!arithmetic\", \"!equality\", \"!logical\", \"!conditional\", \"!boolean\", \"!block\", \"!string\", \"!array\", \"!object\", \"!optional_chain\", \"!method_expr\", \"!assignment\", \"!update\", \"!regex\", \"!arrow\", \"!unary\", \"!bitwise\"]\n",
 		"[test.mutate]\nbudget = -1\n",
 		"[test.mutate]\nbudget = 100001\n",
@@ -4306,6 +4316,74 @@ test_test_subtables_diff_and_sync_roundtrip :: proc(t: ^testing.T) {
 		defer config_diff_destroy(&d_after)
 		testing.expect(t, !config_diff_has_actionable(&d_after))
 		testing.expect_value(t, d_after.customized_count, 1)
+
+		m2 := merge_config_with_template("mimir.toml", m1.merged, emb, {}, alloc)
+		defer config_merge_result_destroy(&m2)
+		testing.expect_value(t, m2.status, Config_Merge_Status.No_Changes)
+	}
+
+	// 0b. Missing `[test]` diff `default_val` matches the exact `[test]` + `[test.*]` block inserted by `sync --merge`!
+	{
+		d_no_test := compute_config_diff(VALID_WORKSPACE_ONLY, emb, {}, alloc)
+		defer config_diff_destroy(&d_no_test)
+		m_no_test := merge_config_with_template("mimir.toml", VALID_WORKSPACE_ONLY, emb, {}, alloc)
+		defer config_merge_result_destroy(&m_no_test)
+		testing.expect_value(t, m_no_test.status, Config_Merge_Status.Ok)
+
+		test_def_val := ""
+		for it in d_no_test.items {
+			if it.category == .Missing_Optional && it.section == "test" && it.is_section {
+				test_def_val = it.default_val
+				break
+			}
+		}
+		testing.expect(t, len(test_def_val) > 0, "diff must report Missing_Optional [test]")
+		testing.expect(t, strings.contains(test_def_val, "[test.mutate]"))
+		testing.expect(t, strings.contains(test_def_val, "[test.fuzz]"))
+		testing.expect(t, strings.contains(test_def_val, "[test.e2e]"))
+		testing.expect(t, strings.contains(m_no_test.merged, test_def_val), "diff default_val must match sync --merge inserted [test]+[test.*] block verbatim")
+	}
+
+	// 0c. Legacy `[test]` (`coverage_provider = "auto"`, missing `[test.mutate]`/`[test.fuzz]`/`[test.e2e]`)
+	//     followed by `[[boundaries]]` AND `[[overrides]]` (with attached comments) under `sync --merge`:
+	//     inserts `[test.mutate]`, `[test.fuzz]`, `[test.e2e]` strictly BEFORE `[[boundaries]]` and `[[overrides]]`,
+	//     preserves `coverage_provider = "auto"` and all comments/rules verbatim, and is 100% idempotent!
+	{
+		legacy_base, was_alloc := strings.replace_all(emb_base_test, `coverage_provider = "mimir-v8"`, `coverage_provider = "auto"`, alloc)
+		testing.expect(t, was_alloc)
+		defer if was_alloc {
+			delete(legacy_base, alloc)
+		}
+
+		legacy_with_tail, t_err := strings.concatenate({
+			legacy_base,
+			"\n\n# Keep boundary comment!\n[[boundaries]]\nname = \"ui-no-db\"\nfrom = [\"src/ui/**\"]\ndeny = [\"src/db/**\"]\n\n# Keep override comment!\n[[overrides]]\nfiles = [\"**/*.test.ts\"]\n[overrides.fmt]\nline_width = 80\n",
+		}, alloc)
+		testing.expect_value(t, t_err, mem.Allocator_Error.None)
+		defer delete(legacy_with_tail, alloc)
+
+		m1 := merge_config_with_template("mimir.toml", legacy_with_tail, emb, {}, alloc)
+		defer config_merge_result_destroy(&m1)
+		testing.expect_value(t, m1.status, Config_Merge_Status.Ok)
+		testing.expect_value(t, m1.added_sections, 3)
+		testing.expect(t, m1.validated_cfg.valid)
+		testing.expect_value(t, m1.validated_cfg.test.coverage_provider, Test_Coverage_Provider.Auto)
+		testing.expect(t, m1.validated_cfg.test.has_mutate && m1.validated_cfg.test.has_fuzz && m1.validated_cfg.test.has_e2e)
+		testing.expect_value(t, len(m1.validated_cfg.boundaries), 1)
+		testing.expect_value(t, len(m1.validated_cfg.overrides), 1)
+		testing.expect(t, strings.contains(m1.merged, "# Keep boundary comment!\n[[boundaries]]"))
+		testing.expect(t, strings.contains(m1.merged, "# Keep override comment!\n[[overrides]]"))
+
+		idx_mut := strings.index(m1.merged, "[test.mutate]")
+		idx_fuzz := strings.index(m1.merged, "[test.fuzz]")
+		idx_e2e := strings.index(m1.merged, "[test.e2e]")
+		idx_bd := strings.index(m1.merged, "# Keep boundary comment!")
+		idx_ov := strings.index(m1.merged, "# Keep override comment!")
+		testing.expect(t, idx_mut > 0 && idx_fuzz > idx_mut && idx_e2e > idx_fuzz && idx_bd > idx_e2e && idx_ov > idx_bd)
+
+		d_after := compute_config_diff(m1.merged, emb, {}, alloc)
+		defer config_diff_destroy(&d_after)
+		testing.expect(t, !config_diff_has_actionable(&d_after))
 
 		m2 := merge_config_with_template("mimir.toml", m1.merged, emb, {}, alloc)
 		defer config_merge_result_destroy(&m2)

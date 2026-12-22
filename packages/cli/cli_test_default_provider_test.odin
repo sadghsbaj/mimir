@@ -332,18 +332,191 @@ threads = 1
 		testing.expect(t, !strings.contains(args_s, "vitest.cov.mjs"))
 	}
 
-	// 6. Remove `@vitest/coverage-v8` & `@vitest/coverage-istanbul`: explicit `v8` / `istanbul`
-	//    must emit `X9405` warning on stderr and fall back cleanly to `mimir-v8`!
+	// 5b. Config `coverage_provider = "v8"` / `"istanbul"` with CLI flag omitted -> Path A when installed,
+	//     and CLI `--coverage-provider mimir-v8|auto` overrides config `v8|istanbul` back to `mimir-v8`!
+	for cfg_case in ([?]struct{ cfg_val, want_prov, want_flag: string }{
+		{"v8", `"provider":"vitest-v8"`, "--coverage.provider=v8"},
+		{"istanbul", `"provider":"vitest-istanbul"`, "--coverage.provider=istanbul"},
+	}) {
+		cfg_src, c_err := strings.concatenate({WS_ONLY, "\n[test]\ncoverage_provider = \"", cfg_case.cfg_val, "\"\n"}, alloc)
+		testing.expect_value(t, c_err, mem.Allocator_Error.None)
+		defer delete(cfg_src, alloc)
+		_cov_prov_write_file(t, tmp_dir, {"mimir.toml"}, cfg_src, alloc)
+
+		// CLI flag omitted -> honors mimir.toml Path A provider.
+		{
+			c := _cov_prov_run_capture({"test", "--coverage", "--json"}, tmp_dir, alloc)
+			defer _cov_prov_capture_destroy(&c)
+			testing.expectf(t, c.code == .Ok, "config %s coverage run failed: out=%s err=%s", cfg_case.cfg_val, c.stdout, c.stderr)
+			testing.expect(t, strings.contains(c.stdout, cfg_case.want_prov))
+			testing.expect(t, !strings.contains(c.stderr, "X9405"))
+
+			raw_args, r_err := os.read_entire_file(args_log_path, alloc)
+			testing.expect_value(t, r_err, nil)
+			defer delete(raw_args, alloc)
+			args_s := string(raw_args)
+			testing.expect(t, strings.contains(args_s, cfg_case.want_flag))
+			testing.expect(t, !strings.contains(args_s, "vitest.cov.mjs"))
+		}
+
+		// CLI `--coverage-provider mimir-v8` and `--coverage-provider auto` override config Path A!
+		for cli_ov in ([?]string{"mimir-v8", "auto"}) {
+			c := _cov_prov_run_capture({"test", "--coverage", "--coverage-provider", cli_ov, "--json"}, tmp_dir, alloc)
+			defer _cov_prov_capture_destroy(&c)
+			testing.expectf(t, c.code == .Ok, "override %s over config %s failed: out=%s err=%s", cli_ov, cfg_case.cfg_val, c.stdout, c.stderr)
+			testing.expect(t, strings.contains(c.stdout, `"provider":"mimir-v8"`))
+			testing.expect(t, !strings.contains(c.stderr, "X9405"))
+
+			raw_args, r_err := os.read_entire_file(args_log_path, alloc)
+			testing.expect_value(t, r_err, nil)
+			defer delete(raw_args, alloc)
+			args_s := string(raw_args)
+			testing.expect(t, strings.contains(args_s, "vitest.cov.mjs"))
+			testing.expect(t, !strings.contains(args_s, "--coverage.provider="))
+		}
+	}
+
+	// 6. Remove `@vitest/coverage-v8` & `@vitest/coverage-istanbul`:
+	//    - explicit CLI `--coverage-provider v8|istanbul` emits `X9405` and falls back to `mimir-v8`
+	//    - `mimir.toml` `coverage_provider = "v8"|"istanbul"` (CLI flag omitted) ALSO emits `X9405` and falls back to `mimir-v8`!
 	vitest_scope_dir, jv_err := os.join_path({tmp_dir, "node_modules", "@vitest"}, alloc)
 	testing.expect_value(t, jv_err, mem.Allocator_Error.None)
 	defer delete(vitest_scope_dir, alloc)
 	testing.expect_value(t, os.remove_all(vitest_scope_dir), nil)
 
+	_cov_prov_write_file(t, tmp_dir, {"mimir.toml"}, WS_ONLY, alloc)
 	for prov in ([?]string{"v8", "istanbul"}) {
 		c := _cov_prov_run_capture({"test", "--coverage", "--coverage-provider", prov, "--json"}, tmp_dir, alloc)
 		defer _cov_prov_capture_destroy(&c)
-		testing.expectf(t, c.code == .Ok, "fallback for %s failed: out=%s err=%s", prov, c.stdout, c.stderr)
-		testing.expect(t, strings.contains(c.stderr, "X9405"), "uninstalled explicit provider must warn X9405")
-		testing.expect(t, strings.contains(c.stdout, `"provider":"mimir-v8"`), "uninstalled explicit provider must fall back to mimir-v8")
+		testing.expectf(t, c.code == .Ok, "fallback for CLI %s failed: out=%s err=%s", prov, c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stderr, "X9405"), "uninstalled explicit CLI provider must warn X9405")
+		testing.expect(t, strings.contains(c.stdout, `"provider":"mimir-v8"`), "uninstalled explicit CLI provider must fall back to mimir-v8")
+
+		cfg_src, c_err := strings.concatenate({WS_ONLY, "\n[test]\ncoverage_provider = \"", prov, "\"\n"}, alloc)
+		testing.expect_value(t, c_err, mem.Allocator_Error.None)
+		defer delete(cfg_src, alloc)
+		_cov_prov_write_file(t, tmp_dir, {"mimir.toml"}, cfg_src, alloc)
+
+		c_cfg := _cov_prov_run_capture({"test", "--coverage", "--json"}, tmp_dir, alloc)
+		defer _cov_prov_capture_destroy(&c_cfg)
+		testing.expectf(t, c_cfg.code == .Ok, "fallback for config %s failed: out=%s err=%s", prov, c_cfg.stdout, c_cfg.stderr)
+		testing.expect(t, strings.contains(c_cfg.stderr, "X9405"), "uninstalled config provider must warn X9405")
+		testing.expect(t, strings.contains(c_cfg.stdout, `"provider":"mimir-v8"`), "uninstalled config provider must fall back to mimir-v8")
+	}
+
+	// 7. Absent `mimir.toml` fallback: even with `@vitest/coverage-v8` installed in `node_modules`,
+	//    `mimir test --coverage --json` uses `default_test_config().coverage_provider` (`mimir-v8`)!
+	{
+		no_cfg_dir, nc_err := os.make_directory_temp("", "mimir-cli-cov-nocfg-*", alloc)
+		testing.expect_value(t, nc_err, nil)
+		defer {
+			_ = os.remove_all(no_cfg_dir)
+			delete(no_cfg_dir, alloc)
+		}
+		_cov_prov_write_file(t, no_cfg_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+		_cov_prov_write_file(t, no_cfg_dir, {"src", "math.ts"}, "export function add(a: number, b: number) {\n  return a + b;\n}\n", alloc)
+		_cov_prov_write_file(t, no_cfg_dir, {"node_modules", "@vitest", "coverage-v8", "package.json"}, `{"name":"@vitest/coverage-v8","version":"2.0.0"}`, alloc)
+		_cov_prov_write_file(t, no_cfg_dir, {"node_modules", ".bin", "vitest"}, vitest_shim, alloc)
+		nc_vbin, ncj_err := os.join_path({no_cfg_dir, "node_modules", ".bin", "vitest"}, alloc)
+		testing.expect_value(t, ncj_err, mem.Allocator_Error.None)
+		defer delete(nc_vbin, alloc)
+		testing.expect_value(t, os.chmod(nc_vbin, os.perm(0o755)), nil)
+
+		c := _cov_prov_run_capture({"test", "--coverage", "--json"}, no_cfg_dir, alloc)
+		defer _cov_prov_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "no-config fallback run failed: out=%s err=%s", c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, `"provider":"mimir-v8"`), "absent mimir.toml must default to mimir-v8")
+		testing.expect(t, !strings.contains(c.stderr, "X9405"))
+	}
+}
+
+@(test)
+test_cli_test_node_and_non_vitest_custom_runner_coverage_warnings :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-cov-nonvitest-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_cov_prov_write_file(t, tmp_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+	_cov_prov_write_file(t, tmp_dir, {"src", "math.mjs"}, "export function add(a, b) { return a + b; }\n", alloc)
+	_cov_prov_write_file(
+		t,
+		tmp_dir,
+		{"src", "math.test.mjs"},
+		"import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './math.mjs';\ntest('adds', () => { assert.equal(add(1, 2), 3); });\n",
+		alloc,
+	)
+
+	NODE_BASE_CFG :: `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", ".mimir/**"]
+respect_gitignore = true
+threads = 1
+`
+	_cov_prov_write_file(t, tmp_dir, {"mimir.toml"}, NODE_BASE_CFG, alloc)
+
+	// 1. `--runner node --coverage` with `v8` / `istanbul` emits the exact `--runner node` X9405 warning
+	//    BOTH when `@vitest/coverage-*` is uninstalled AND when it IS installed in `node_modules`!
+	for installed in ([?]bool{false, true}) {
+		if installed {
+			_cov_prov_write_file(t, tmp_dir, {"node_modules", "@vitest", "coverage-v8", "package.json"}, `{"name":"@vitest/coverage-v8","version":"2.0.0"}`, alloc)
+			_cov_prov_write_file(t, tmp_dir, {"node_modules", "@vitest", "coverage-istanbul", "package.json"}, `{"name":"@vitest/coverage-istanbul","version":"2.0.0"}`, alloc)
+		}
+
+		for prov in ([?]string{"v8", "istanbul"}) {
+			c := _cov_prov_run_capture({"test", "--runner", "node", "--coverage", "--coverage-provider", prov, "--json", "src/math.test.mjs"}, tmp_dir, alloc)
+			defer _cov_prov_capture_destroy(&c)
+			testing.expectf(t, c.code == .Ok, "node --coverage (%s, installed=%v) failed: out=%s err=%s", prov, installed, c.stdout, c.stderr)
+			testing.expect(t, strings.contains(c.stderr, "X9405: coverage provider '"), "node runner must emit X9405 warning for v8/istanbul")
+			testing.expect(t, strings.contains(c.stderr, "not supported with '--runner node'"))
+			testing.expect(t, !strings.contains(c.stderr, "not installed in node_modules"), "node runner warning must not depend on node_modules")
+			testing.expect(t, strings.contains(c.stdout, `"type":"coverage_summary"`))
+			testing.expect(t, strings.contains(c.stdout, `"provider":"mimir-v8"`))
+		}
+
+		// With default / `mimir-v8` / `auto`, `--runner node --coverage` emits ZERO X9405 warnings!
+		c_ok := _cov_prov_run_capture({"test", "--runner", "node", "--coverage", "--json", "src/math.test.mjs"}, tmp_dir, alloc)
+		defer _cov_prov_capture_destroy(&c_ok)
+		testing.expectf(t, c_ok.code == .Ok, "node default --coverage failed: out=%s err=%s", c_ok.stdout, c_ok.stderr)
+		testing.expect(t, !strings.contains(c_ok.stderr, "X9405"))
+		testing.expect(t, strings.contains(c_ok.stdout, `"provider":"mimir-v8"`))
+	}
+
+	// 2. Non-Vitest custom runner + `--coverage`: emits X9405 unsupported warning, skips creating cov_sb,
+	//    does NOT set NODE_V8_COVERAGE, and exits 0 cleanly!
+	_cov_prov_write_file(
+		t,
+		tmp_dir,
+		{"custom-runner.mjs"},
+		"import fs from 'node:fs';\nimport path from 'node:path';\nfs.writeFileSync(path.join(process.cwd(), 'custom-env.json'), JSON.stringify({ hasNodeV8Cov: Boolean(process.env.NODE_V8_COVERAGE) }));\nprocess.exit(0);\n",
+		alloc,
+	)
+	CUSTOM_CFG :: NODE_BASE_CFG + `
+[test]
+runner = "custom"
+runner_cmd = ["node", "custom-runner.mjs"]
+coverage_provider = "v8"
+`
+	_cov_prov_write_file(t, tmp_dir, {"mimir.toml"}, CUSTOM_CFG, alloc)
+
+	{
+		c := _cov_prov_run_capture({"test", "--coverage", "--json"}, tmp_dir, alloc)
+		defer _cov_prov_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "non-vitest custom runner --coverage failed: out=%s err=%s", c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stderr, "X9405: coverage is not supported with non-Vitest custom runners; continuing without coverage"))
+		testing.expect(t, !strings.contains(c.stderr, "not installed in node_modules"))
+		testing.expect(t, !strings.contains(c.stdout, `"type":"coverage_summary"`))
+
+		env_path, je_err := os.join_path({tmp_dir, "custom-env.json"}, alloc)
+		testing.expect_value(t, je_err, mem.Allocator_Error.None)
+		defer delete(env_path, alloc)
+		raw_env, re_err := os.read_entire_file(env_path, alloc)
+		testing.expect_value(t, re_err, nil)
+		defer delete(raw_env, alloc)
+		testing.expect(t, strings.contains(string(raw_env), `"hasNodeV8Cov":false`))
 	}
 }
