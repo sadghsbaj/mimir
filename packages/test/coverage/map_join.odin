@@ -77,6 +77,7 @@ join_uncovered_exports :: proc(
 
 	for &fc in rep.files {
 		if fc.lines_total > 0 && fc.lines_hit >= fc.lines_total &&
+		   (fc.stmts_total == 0 || fc.stmts_hit >= fc.stmts_total) &&
 		   len(fc.uncovered_lines) == 0 && len(fc.uncovered_funcs) == 0 {
 			continue
 		}

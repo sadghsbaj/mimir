@@ -25,12 +25,13 @@ Source_Map_Line :: struct {
 
 // Pure-Odin arena-allocated SourceMap v3 table.
 Source_Map :: struct {
-	sources:     []string,
-	source_root: string,
-	names:       []string,
-	lines:       []Source_Map_Line,
-	segments:    []Source_Map_Segment,
-	valid:       bool,
+	sources:         []string,
+	sources_content: []string,
+	source_root:     string,
+	names:           []string,
+	lines:           []Source_Map_Line,
+	segments:        []Source_Map_Segment,
+	valid:           bool,
 }
 
 // Resolved 1-based original line and 0-based original column.
@@ -123,6 +124,7 @@ parse_sourcemap_mappings :: proc(
 	source_root: string,
 	names: []string,
 	scratch_alloc: mem.Allocator,
+	sources_content: []string = nil,
 ) -> (
 	sm: Source_Map,
 	ok: bool,
@@ -144,6 +146,22 @@ parse_sourcemap_mappings :: proc(
 			dst_src[i] = cs
 		}
 		sm.sources = dst_src
+	}
+	if len(sources_content) > 0 {
+		dst_sc, scerr := arena.alloc_slice(a, string, len(sources_content))
+		if scerr != nil {
+			return {}, false
+		}
+		for s, i in sources_content {
+			if len(s) > 0 {
+				cs, cerr := arena.alloc_string(a, s)
+				if cerr != nil {
+					return {}, false
+				}
+				dst_sc[i] = cs
+			}
+		}
+		sm.sources_content = dst_sc
 	}
 	if len(source_root) > 0 {
 		sr, serr := arena.alloc_string(a, source_root)
@@ -366,7 +384,23 @@ parse_sourcemap_object :: proc(
 		}
 	}
 
-	return parse_sourcemap_mappings(a, mappings, sources_dyn[:], source_root, names_dyn[:], scratch_alloc)
+	sources_content_dyn, sc_err := make([dynamic]string, 0, 4, scratch_alloc)
+	if sc_err != .None {
+		return {}, false
+	}
+	defer delete(sources_content_dyn)
+
+	if sc_arr, has_sc := json.object_get_array(obj, "sourcesContent"); has_sc {
+		for &v in sc_arr {
+			if s, sok := json.value_string(&v); sok {
+				_, _ = append(&sources_content_dyn, s)
+			} else {
+				_, _ = append(&sources_content_dyn, "")
+			}
+		}
+	}
+
+	return parse_sourcemap_mappings(a, mappings, sources_dyn[:], source_root, names_dyn[:], scratch_alloc, sources_content_dyn[:])
 }
 
 // Parses a raw SourceMap v3 JSON text string into arena `a`.

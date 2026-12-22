@@ -118,6 +118,66 @@ utf16_offset_to_line_col :: proc "contextless" (
 	return u32(idx + 1), off - tbl.line_u16_starts[idx]
 }
 
+// Converts a 0-based UTF-16 code-unit offset into a 0-based UTF-8 byte offset in `code`.
+// Runs in O(log L) + O(1) for pure-ASCII lines and exact UTF-16 rune decoding for non-ASCII lines.
+@(require_results)
+utf16_offset_to_byte_offset :: proc "contextless" (
+	code: string,
+	tbl: ^Utf16_Line_Table,
+	u16_off: u32,
+) -> u32 {
+	if tbl == nil || len(tbl.line_u16_starts) == 0 {
+		return 0
+	}
+	off := min(u16_off, tbl.total_u16_len)
+	if off >= tbl.total_u16_len {
+		return tbl.total_byte_len
+	}
+	lo := 0
+	hi := len(tbl.line_u16_starts)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if tbl.line_u16_starts[mid] <= off {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	idx := max(lo - 1, 0)
+	line_u16 := tbl.line_u16_starts[idx]
+	line_byte := tbl.line_byte_starts[idx]
+	next_u16 := tbl.line_u16_starts[idx + 1] if idx + 1 < len(tbl.line_u16_starts) else tbl.total_u16_len
+	next_byte := tbl.line_byte_starts[idx + 1] if idx + 1 < len(tbl.line_byte_starts) else tbl.total_byte_len
+	rem_u16 := off - line_u16
+	if (next_u16 - line_u16) == (next_byte - line_byte) {
+		return min(line_byte + rem_u16, next_byte)
+	}
+
+	u16_col: u32 = 0
+	pos := int(line_byte)
+	limit := int(next_byte)
+	for pos < limit {
+		if u16_col >= rem_u16 {
+			return u32(pos)
+		}
+		b := code[pos]
+		if b < 0x80 {
+			u16_col += 1
+			pos += 1
+			continue
+		}
+		r, sz := utf8.decode_rune_in_string(code[pos:limit])
+		if sz <= 0 {
+			pos += 1
+			u16_col += 1
+			continue
+		}
+		u16_col += 2 if r > 0xffff else 1
+		pos += sz
+	}
+	return next_byte
+}
+
 // Parses `<run_dir>/sourcemaps*.ndjson` lines into arena-allocated `V8_Transform_Record`s.
 @(require_results)
 parse_sourcemaps_ndjson :: proc(
@@ -480,7 +540,38 @@ parse_v8_coverage :: proc(
 	}
 
 	// Stage 2: Merge each script's snapshots via true V8 range-tree merging (P0-4) and
-	// map to original lines/functions/branches into `file_accs`.
+	// attribute to native Odin AST sites (`ast_accs`, primary path) or legacy line-based
+	// accumulators (`file_accs`, graceful fallback when original source is unavailable/unparseable).
+	ast_arena: arena.Arena
+	if aerr := arena.init(&ast_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 4 * mem.Megabyte,
+		commit_size  = 128 * mem.Kilobyte,
+	}); aerr != nil {
+		coverage_report_destroy(&rep)
+		return {}, .OOM
+	}
+	defer arena.destroy(&ast_arena)
+
+	ast_cache, ac_err := make(map[string]_Ast_Cache_Entry, 32, alloc)
+	if ac_err != .None {
+		coverage_report_destroy(&rep)
+		return {}, .OOM
+	}
+	defer delete(ast_cache)
+
+	ast_accs, aa_err := make(map[string]^_Ast_File_Acc, 32, alloc)
+	if aa_err != .None {
+		coverage_report_destroy(&rep)
+		return {}, .OOM
+	}
+	defer {
+		for _, acc in ast_accs {
+			_ast_file_acc_destroy(acc, alloc)
+		}
+		delete(ast_accs)
+	}
+
 	file_accs, fa_err := make(map[string]^_File_Acc, 32, alloc)
 	if fa_err != .None {
 		coverage_report_destroy(&rep)
@@ -501,21 +592,31 @@ parse_v8_coverage :: proc(
 			canon_root,
 			opts.include_tests,
 			&sm_arena,
+			&ast_arena,
 			rep._arena,
+			&ast_cache,
+			&ast_accs,
 			&file_accs,
 			alloc,
 		)
 	}
 
 	// Stage 3: Materialize sorted `File_Coverage` slice into `rep._arena`.
-	files_dyn, fd_err := make([dynamic]File_Coverage, 0, len(file_accs), alloc)
+	files_dyn, fd_err := make([dynamic]File_Coverage, 0, len(ast_accs) + len(file_accs), alloc)
 	if fd_err != .None {
 		coverage_report_destroy(&rep)
 		return {}, .OOM
 	}
 	defer delete(files_dyn)
 
+	for rel_path, acc in ast_accs {
+		fc := _finalize_ast_file_acc(rep._arena, rel_path, acc, alloc)
+		_, _ = append(&files_dyn, fc)
+	}
 	for rel_path, acc in file_accs {
+		if _, has_ast := ast_accs[rel_path]; has_ast {
+			continue
+		}
 		fc := _finalize_file_acc(rep._arena, rel_path, acc, alloc)
 		_, _ = append(&files_dyn, fc)
 	}
@@ -629,6 +730,104 @@ _Branch_Key :: struct {
 	start_u16: u32,
 	end_u16:   u32,
 	tag:       u8, // 0 = explicit child range, 1 = implicit taken sibling arm
+}
+
+@(private = "file")
+_Ast_Cache_Entry :: struct {
+	sites:     ^Ast_Cov_Sites,
+	attempted: bool,
+}
+
+@(private = "file")
+_Ast_Branch_Acc :: struct {
+	parent_hits: u64,
+	arm_hits:    []u64,
+}
+
+@(private = "file")
+_Ast_File_Acc :: struct {
+	sites:       ^Ast_Cov_Sites,
+	stmt_hits:   []u64,
+	func_hits:   []u64,
+	branch_accs: []_Ast_Branch_Acc,
+}
+
+@(private = "file")
+_ast_file_acc_destroy :: proc(acc: ^_Ast_File_Acc, alloc: mem.Allocator) {
+	if acc == nil {
+		return
+	}
+	if acc.stmt_hits != nil {
+		delete(acc.stmt_hits, alloc)
+	}
+	if acc.func_hits != nil {
+		delete(acc.func_hits, alloc)
+	}
+	if acc.branch_accs != nil {
+		for ba in acc.branch_accs {
+			if ba.arm_hits != nil {
+				delete(ba.arm_hits, alloc)
+			}
+		}
+		delete(acc.branch_accs, alloc)
+	}
+	free(acc, alloc)
+}
+
+@(private = "file", require_results)
+_get_or_create_ast_file_acc :: proc(
+	accs: ^map[string]^_Ast_File_Acc,
+	rel_path: string,
+	sites: ^Ast_Cov_Sites,
+	alloc: mem.Allocator,
+) -> ^_Ast_File_Acc {
+	if len(rel_path) == 0 || sites == nil || !sites.valid {
+		return nil
+	}
+	if existing, ok := accs^[rel_path]; ok {
+		return existing
+	}
+	acc, err := new(_Ast_File_Acc, alloc)
+	if err != .None {
+		return nil
+	}
+	acc.sites = sites
+	if len(sites.stmts) > 0 {
+		sh, serr := make([]u64, len(sites.stmts), alloc)
+		if serr != .None {
+			_ast_file_acc_destroy(acc, alloc)
+			return nil
+		}
+		acc.stmt_hits = sh
+	}
+	if len(sites.funcs) > 0 {
+		fh, ferr := make([]u64, len(sites.funcs), alloc)
+		if ferr != .None {
+			_ast_file_acc_destroy(acc, alloc)
+			return nil
+		}
+		acc.func_hits = fh
+	}
+	if len(sites.branches) > 0 {
+		ba, berr := make([]_Ast_Branch_Acc, len(sites.branches), alloc)
+		if berr != .None {
+			_ast_file_acc_destroy(acc, alloc)
+			return nil
+		}
+		acc.branch_accs = ba
+		for br, bi in sites.branches {
+			if len(br.arms) > 0 {
+				ah, aerr := make([]u64, len(br.arms), alloc)
+				if aerr != .None {
+					_ast_file_acc_destroy(acc, alloc)
+					return nil
+				}
+				acc.branch_accs[bi].arm_hits = ah
+			}
+		}
+	}
+	accs^[rel_path] = acc
+	return acc
 }
 
 @(private = "file")
@@ -912,7 +1111,10 @@ _merge_and_process_script_group :: proc(
 	canon_root: string,
 	include_tests: bool,
 	sm_arena: ^arena.Arena,
+	ast_arena: ^arena.Arena,
 	out_arena: ^arena.Arena,
+	ast_cache: ^map[string]_Ast_Cache_Entry,
+	ast_accs: ^map[string]^_Ast_File_Acc,
 	file_accs: ^map[string]^_File_Acc,
 	alloc: mem.Allocator,
 ) {
@@ -1201,7 +1403,83 @@ _merge_and_process_script_group :: proc(
 		}
 	}
 
-	// Emit merged line coverage from the O(R log R) swept elementary intervals.
+	// Primary AST-aware attribution path (O((Sites + Ranges) log Ranges)):
+	// - Untransformed JS (no sourcemap): zero-overhead direct UTF-16 -> UTF-8 byte attribution.
+	// - Sourcemapped TS/TSX/JSX/Svelte/Astro: segment-projected Orig_Cov_Range -> AST sites.
+	// Falls back seamlessly per-file to legacy line-based V8 attribution when source is missing/unparseable.
+	has_sm := sm_ptr != nil && sm_ptr.valid && len(sm_ptr.segments) > 0
+	if !has_sm {
+		if !include_tests && _is_test_file_path(default_rel) {
+			return
+		}
+		disk_orig := _strip_url_scheme_and_query(raw_file)
+		sites := _get_or_parse_ast_sites(
+			ast_arena,
+			ast_cache,
+			default_rel,
+			disk_orig,
+			project_root,
+			canon_root,
+			code,
+			alloc,
+		)
+		if sites != nil && sites.valid {
+			raw_ranges, rr_err := make([dynamic]Orig_Cov_Range, 0, n_segs, alloc)
+			if rr_err == .None {
+				defer delete(raw_ranges)
+				for seg_i in 0 ..< n_segs {
+					if !merged_seg_seen[seg_i] {
+						continue
+					}
+					seg_s := u_pts[seg_i]
+					seg_e := u_pts[seg_i + 1]
+					if seg_e <= seg_s {
+						continue
+					}
+					bs := utf16_offset_to_byte_offset(code, &tbl, seg_s)
+					be := utf16_offset_to_byte_offset(code, &tbl, seg_e)
+					if be <= bs {
+						continue
+					}
+					cnt := merged_seg_counts[seg_i]
+					if len(raw_ranges) > 0 && raw_ranges[len(raw_ranges) - 1].end == bs && raw_ranges[len(raw_ranges) - 1].count == cnt {
+						raw_ranges[len(raw_ranges) - 1].end = be
+					} else {
+						_, _ = append(&raw_ranges, Orig_Cov_Range{start = bs, end = be, count = cnt})
+					}
+				}
+				if acc := _get_or_create_ast_file_acc(ast_accs, default_rel, sites, alloc); acc != nil {
+					_attribute_ranges_to_ast_acc(acc, raw_ranges[:])
+				}
+				return
+			}
+		}
+	} else {
+		all_ast_handled := _project_sourcemap_and_attribute_ast(
+			sm_ptr,
+			anchor_line_shift,
+			&tbl,
+			u_pts,
+			merged_seg_counts,
+			merged_seg_seen,
+			default_rel,
+			map_dir,
+			project_root,
+			canon_root,
+			include_tests,
+			sm_arena,
+			ast_arena,
+			out_arena,
+			ast_cache,
+			ast_accs,
+			alloc,
+		)
+		if all_ast_handled {
+			return
+		}
+	}
+
+	// Graceful fallback: line-based V8 range attribution for files unavailable or unparseable on disk.
 	for seg_i in 0 ..< n_segs {
 		if !merged_seg_seen[seg_i] {
 			continue
@@ -1238,6 +1516,9 @@ _merge_and_process_script_group :: proc(
 				continue
 			}
 			if !include_tests && _is_test_file_path(orig_rel) {
+				continue
+			}
+			if _, has_ast := ast_accs^[orig_rel]; has_ast {
 				continue
 			}
 			if acc := _get_or_create_file_acc(file_accs, orig_rel, alloc); acc != nil {
@@ -1602,6 +1883,433 @@ _finalize_file_acc :: proc(
 		}
 	}
 
+	fc.stmt_pct = compute_pct(fc.stmts_hit, fc.stmts_total)
+	fc.line_pct = compute_pct(fc.lines_hit, fc.lines_total)
+	fc.branch_pct = compute_pct(fc.branches_hit, fc.branches_total)
+	fc.func_pct = compute_pct(fc.funcs_hit, fc.funcs_total)
+	return fc
+}
+
+// =============================================================================
+// Native Odin AST-Aware V8 Attribution & Sourcemap Range Projection
+// =============================================================================
+
+@(private = "file", require_results)
+_get_or_parse_ast_sites :: proc(
+	ast_arena: ^arena.Arena,
+	cache: ^map[string]_Ast_Cache_Entry,
+	rel_path: string,
+	raw_orig_path: string,
+	project_root: string,
+	canon_root: string,
+	inline_source: string,
+	alloc: mem.Allocator,
+) -> ^Ast_Cov_Sites {
+	if len(rel_path) == 0 || ast_arena == nil {
+		return nil
+	}
+	if entry, exists := cache^[rel_path]; exists {
+		return entry.sites
+	}
+
+	// Mark attempted immediately so failed/missing files are never retried redundantly.
+	cache^[rel_path] = _Ast_Cache_Entry{sites = nil, attempted = true}
+
+	disk_bytes: []u8 = nil
+	defer if disk_bytes != nil {
+		delete(disk_bytes, alloc)
+	}
+	orig_text := ""
+
+	// 1. Prefer reading exact workspace source file from disk.
+	clean_raw := _strip_url_scheme_and_query(raw_orig_path)
+	if len(clean_raw) > 0 && os.is_file(clean_raw) {
+		if data, rerr := os.read_entire_file(clean_raw, alloc); rerr == nil {
+			disk_bytes = data
+			orig_text = string(data)
+		}
+	}
+	if len(orig_text) == 0 && len(project_root) > 0 {
+		if joined, jok := _join_path_alloc(project_root, rel_path, alloc); jok {
+			if os.is_file(joined) {
+				if data, rerr := os.read_entire_file(joined, alloc); rerr == nil {
+					disk_bytes = data
+					orig_text = string(data)
+				}
+			}
+			delete(joined, alloc)
+		}
+	}
+	if len(orig_text) == 0 && len(canon_root) > 0 && canon_root != project_root {
+		if joined, jok := _join_path_alloc(canon_root, rel_path, alloc); jok {
+			if os.is_file(joined) {
+				if data, rerr := os.read_entire_file(joined, alloc); rerr == nil {
+					disk_bytes = data
+					orig_text = string(data)
+				}
+			}
+			delete(joined, alloc)
+		}
+	}
+
+	// 2. Fallback to inline source (`sourcesContent` or untransformed `code`).
+	if len(orig_text) == 0 && len(inline_source) > 0 {
+		orig_text = inline_source
+	}
+	if len(orig_text) == 0 {
+		return nil
+	}
+
+	extracted, ok := extract_ast_cov_sites(ast_arena, orig_text, rel_path, alloc)
+	if !ok || !extracted.valid {
+		return nil
+	}
+	sites_ptr, aerr := arena.alloc_clone(ast_arena, extracted)
+	if aerr != nil {
+		return nil
+	}
+	cache^[rel_path] = _Ast_Cache_Entry{sites = sites_ptr, attempted = true}
+	return sites_ptr
+}
+
+@(private = "file")
+_Sm_Source_Target :: struct {
+	rel_path: string,
+	sites:    ^Ast_Cov_Sites,
+	skip:     bool,
+	ranges:   [dynamic]Orig_Cov_Range,
+}
+
+// Projects merged generated-JS V8 elementary intervals through `sm` into per-original-file
+// `Orig_Cov_Range` slices and attributes them into `ast_accs`.
+// Returns `true` iff EVERY non-skipped mapped source had valid `Ast_Cov_Sites` (so legacy
+// line-based fallback can be skipped completely).
+@(private = "file", require_results)
+_project_sourcemap_and_attribute_ast :: proc(
+	sm: ^Source_Map,
+	anchor_line_shift: u32,
+	tbl: ^Utf16_Line_Table,
+	u_pts: []u32,
+	merged_seg_counts: []u64,
+	merged_seg_seen: []bool,
+	default_rel: string,
+	map_dir: string,
+	project_root: string,
+	canon_root: string,
+	include_tests: bool,
+	sm_arena: ^arena.Arena,
+	ast_arena: ^arena.Arena,
+	out_arena: ^arena.Arena,
+	ast_cache: ^map[string]_Ast_Cache_Entry,
+	ast_accs: ^map[string]^_Ast_File_Acc,
+	alloc: mem.Allocator,
+) -> bool {
+	n_sources := max(len(sm.sources), 1)
+	targets, t_err := make([]_Sm_Source_Target, n_sources, alloc)
+	if t_err != .None {
+		return false
+	}
+	defer {
+		for &tgt in targets {
+			delete(tgt.ranges)
+		}
+		delete(targets, alloc)
+	}
+
+	any_ast := false
+	any_fallback := false
+
+	for s_idx in 0 ..< n_sources {
+		raw_src := sm.sources[s_idx] if s_idx < len(sm.sources) else ""
+		orig_abs := ""
+		rel := default_rel
+		if len(raw_src) > 0 {
+			orig_abs = resolve_sourcemap_source_path(sm_arena, sm.source_root, raw_src, map_dir, alloc)
+			rel = relativize_coverage_path(out_arena, orig_abs, project_root, canon_root)
+		}
+		if len(rel) == 0 || _should_skip_v8_url(rel) || (!include_tests && _is_test_file_path(rel)) {
+			targets[s_idx].skip = true
+			continue
+		}
+		sc_inline := sm.sources_content[s_idx] if s_idx < len(sm.sources_content) else ""
+		sites := _get_or_parse_ast_sites(
+			ast_arena,
+			ast_cache,
+			rel,
+			orig_abs,
+			project_root,
+			canon_root,
+			sc_inline,
+			alloc,
+		)
+		targets[s_idx].rel_path = rel
+		targets[s_idx].sites = sites
+		if sites != nil && sites.valid {
+			any_ast = true
+			targets[s_idx].ranges = make([dynamic]Orig_Cov_Range, 0, 64, alloc)
+		} else {
+			any_fallback = true
+		}
+	}
+
+	if !any_ast {
+		return false
+	}
+
+	n_segs := len(u_pts) - 1
+	gen_line_count := u32(len(tbl.line_u16_starts))
+
+	for gen_line := u32(1); gen_line <= gen_line_count; gen_line += 1 {
+		sm_line_idx := int(gen_line + anchor_line_shift) - 1
+		if sm_line_idx < 0 || sm_line_idx >= len(sm.lines) {
+			continue
+		}
+		sm_l := sm.lines[sm_line_idx]
+		if sm_l.count == 0 {
+			continue
+		}
+		line_u16_start := tbl.line_u16_starts[gen_line - 1]
+		line_u16_end := tbl.line_u16_starts[gen_line] if int(gen_line) < len(tbl.line_u16_starts) else tbl.total_u16_len
+		segs := sm.segments[sm_l.start : sm_l.start + sm_l.count]
+
+		for k in 0 ..< len(segs) {
+			seg := segs[k]
+			if seg.source_idx < 0 || int(seg.source_idx) >= len(targets) {
+				continue
+			}
+			tgt := &targets[seg.source_idx]
+			if tgt.skip || tgt.sites == nil || !tgt.sites.valid {
+				continue
+			}
+
+			g_start := min(line_u16_start + seg.gen_col, line_u16_end)
+			g_end := min(line_u16_start + segs[k + 1].gen_col, line_u16_end) if k + 1 < len(segs) else line_u16_end
+			if g_end <= g_start {
+				continue
+			}
+
+			orig_start_b := orig_line_col_to_byte(tgt.sites, seg.orig_line, seg.orig_col)
+			orig_line_end_b := orig_line_end_byte(tgt.sites, seg.orig_line)
+			orig_end_b := orig_line_end_b
+			if k + 1 < len(segs) {
+				nxt := segs[k + 1]
+				if nxt.source_idx == seg.source_idx && nxt.orig_line == seg.orig_line && nxt.orig_col > seg.orig_col {
+					orig_end_b = orig_line_col_to_byte(tgt.sites, nxt.orig_line, nxt.orig_col)
+				}
+			}
+			text_len := u32(len(tgt.sites.source_text))
+			if orig_end_b <= orig_start_b {
+				orig_end_b = min(orig_start_b + 1, text_len)
+			}
+			if orig_end_b <= orig_start_b {
+				continue
+			}
+
+			// Binary search for first V8 elementary interval with `u_pts[vi + 1] > g_start`.
+			lo := 0
+			hi := n_segs
+			for lo < hi {
+				mid := lo + (hi - lo) / 2
+				if u_pts[mid + 1] <= g_start {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+
+			for vi := lo; vi < n_segs && u_pts[vi] < g_end; vi += 1 {
+				if !merged_seg_seen[vi] {
+					continue
+				}
+				ov_s := max(u_pts[vi], g_start)
+				ov_e := min(u_pts[vi + 1], g_end)
+				if ov_e <= ov_s {
+					continue
+				}
+
+				os_b: u32
+				oe_b: u32
+				if ov_s == g_start && ov_e == g_end {
+					os_b = orig_start_b
+					oe_b = orig_end_b
+				} else {
+					os_b = min(orig_start_b + (ov_s - g_start), orig_end_b)
+					oe_b = orig_end_b if ov_e == g_end else min(orig_start_b + (ov_e - g_start), orig_end_b)
+					if oe_b <= os_b {
+						oe_b = min(os_b + 1, orig_end_b)
+					}
+				}
+				if oe_b > os_b {
+					_, _ = append(&tgt.ranges, Orig_Cov_Range{
+						start = os_b,
+						end   = oe_b,
+						count = merged_seg_counts[vi],
+					})
+				}
+			}
+		}
+	}
+
+	for &tgt in targets {
+		if tgt.skip || tgt.sites == nil || !tgt.sites.valid || len(tgt.ranges) == 0 {
+			continue
+		}
+		flat, f_ok := normalize_orig_cov_ranges(tgt.ranges[:], alloc)
+		if !f_ok {
+			continue
+		}
+		defer delete(flat, alloc)
+		if acc := _get_or_create_ast_file_acc(ast_accs, tgt.rel_path, tgt.sites, alloc); acc != nil {
+			_attribute_ranges_to_ast_acc(acc, flat)
+		}
+	}
+
+	return !any_fallback
+}
+
+// Attributes normalized original-file V8 ranges into every statement, function, and branch site in O((S+B+F) log R).
+@(private = "file")
+_attribute_ranges_to_ast_acc :: proc "contextless" (acc: ^_Ast_File_Acc, ranges: []Orig_Cov_Range) {
+	if acc == nil || acc.sites == nil || len(ranges) == 0 {
+		return
+	}
+	sites := acc.sites
+
+	for st, i in sites.stmts {
+		if cnt, ok := lookup_site_count(ranges, st.span, st.probe_byte); ok {
+			acc.stmt_hits[i] += cnt
+		}
+	}
+
+	for fn, i in sites.funcs {
+		if cnt, ok := lookup_site_count(ranges, fn.probe_span, fn.probe_byte); ok {
+			acc.func_hits[i] += cnt
+		}
+	}
+
+	for br, bi in sites.branches {
+		b_acc := &acc.branch_accs[bi]
+		if p_cnt, p_ok := lookup_site_count(ranges, br.span, br.parent_probe); p_ok {
+			b_acc.parent_hits += p_cnt
+		}
+		for arm, ai in br.arms {
+			if arm.ignored || arm.is_implicit {
+				continue
+			}
+			if cnt, ok := lookup_site_count(ranges, arm.span, arm.probe_byte); ok {
+				b_acc.arm_hits[ai] += cnt
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_finalize_ast_file_acc :: proc(
+	out_arena: ^arena.Arena,
+	rel_path: string,
+	acc: ^_Ast_File_Acc,
+	alloc: mem.Allocator,
+) -> File_Coverage {
+	fc := File_Coverage{
+		rel_path = rel_path,
+	}
+	if acc == nil || acc.sites == nil {
+		fc.stmt_pct = 100.0
+		fc.line_pct = 100.0
+		fc.branch_pct = 100.0
+		fc.func_pct = 100.0
+		return fc
+	}
+	sites := acc.sites
+
+	// 1. Statements & Executable Lines (standard Istanbul/V8 semantics: a line is covered iff
+	//    at least one executable statement starting on that line had > 0 hits).
+	line_hits, lh_err := make(map[u32]u64, len(sites.stmts) + 8, alloc)
+	if lh_err == .None {
+		defer delete(line_hits)
+		for st, i in sites.stmts {
+			hits := acc.stmt_hits[i]
+			fc.stmts_total += 1
+			if hits > 0 {
+				fc.stmts_hit += 1
+			}
+			if st.line > 0 {
+				prev, exists := line_hits[st.line]
+				if !exists || hits > prev {
+					line_hits[st.line] = hits
+				}
+			}
+		}
+
+		cov_lines, _ := make([dynamic]u32, 0, len(line_hits), alloc)
+		defer delete(cov_lines)
+		uncov_lines, _ := make([dynamic]u32, 0, len(line_hits), alloc)
+		defer delete(uncov_lines)
+
+		for ln, hits in line_hits {
+			fc.lines_total += 1
+			if hits > 0 {
+				fc.lines_hit += 1
+				_, _ = append(&cov_lines, ln)
+			} else {
+				_, _ = append(&uncov_lines, ln)
+			}
+		}
+		fc.covered_lines = coalesce_line_ranges(cov_lines[:], out_arena)
+		fc.uncovered_lines = coalesce_line_ranges(uncov_lines[:], out_arena)
+	}
+
+	// 2. Branches (including uncalled functions' 0/N arms AND implicit `else` = parent > then!).
+	for br, bi in sites.branches {
+		b_acc := &acc.branch_accs[bi]
+		then_hits: u64 = b_acc.arm_hits[0] if len(b_acc.arm_hits) > 0 else 0
+		for arm, ai in br.arms {
+			if arm.ignored {
+				continue
+			}
+			fc.branches_total += 1
+			if arm.is_implicit {
+				if b_acc.parent_hits > then_hits {
+					fc.branches_hit += 1
+				}
+			} else {
+				if b_acc.arm_hits[ai] > 0 {
+					fc.branches_hit += 1
+				}
+			}
+		}
+	}
+
+	// 3. Functions.
+	uncov_fns, _ := make([dynamic]Uncovered_Function, 0, len(sites.funcs), alloc)
+	defer delete(uncov_fns)
+
+	for fn, i in sites.funcs {
+		fc.funcs_total += 1
+		if acc.func_hits[i] > 0 {
+			fc.funcs_hit += 1
+		} else {
+			name_a, _ := arena.alloc_string(out_arena, fn.name)
+			_, _ = append(&uncov_fns, Uncovered_Function{
+				name     = name_a,
+				line     = fn.line,
+				end_line = fn.end_line,
+			})
+		}
+	}
+	if len(uncov_fns) > 0 {
+		slice.sort_by(uncov_fns[:], proc(a, b: Uncovered_Function) -> bool {
+			if a.line != b.line {
+				return a.line < b.line
+			}
+			return a.name < b.name
+		})
+		if cloned, cerr := arena.alloc_slice_clone(out_arena, uncov_fns[:]); cerr == nil {
+			fc.uncovered_funcs = cloned
+		}
+	}
+
+	fc.stmt_pct = compute_pct(fc.stmts_hit, fc.stmts_total)
 	fc.line_pct = compute_pct(fc.lines_hit, fc.lines_total)
 	fc.branch_pct = compute_pct(fc.branches_hit, fc.branches_total)
 	fc.func_pct = compute_pct(fc.funcs_hit, fc.funcs_total)

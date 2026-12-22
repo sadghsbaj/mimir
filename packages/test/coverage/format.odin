@@ -34,8 +34,11 @@ format_coverage_compact :: proc(w: io.Writer, rep: ^Coverage_Report, show_all: b
 	t := rep.totals
 	_ = fmt.wprintf(
 		w,
-		"coverage (%s): lines=%d/%d (%.1f%%) branches=%d/%d (%.1f%%) funcs=%d/%d (%.1f%%) files=%d\n",
+		"coverage (%s): stmts=%d/%d (%.1f%%) lines=%d/%d (%.1f%%) branches=%d/%d (%.1f%%) funcs=%d/%d (%.1f%%) files=%d\n",
 		provider_kind_name(rep.provider),
+		t.stmts_hit,
+		t.stmts_total,
+		_clean_pct(t.stmt_pct),
 		t.lines_hit,
 		t.lines_total,
 		_clean_pct(t.line_pct),
@@ -56,8 +59,11 @@ format_coverage_compact :: proc(w: io.Writer, rep: ^Coverage_Report, show_all: b
 		}
 		_ = fmt.wprintf(
 			w,
-			"%s  L:%.1f%% (%d/%d)  B:%.1f%% (%d/%d)  F:%.1f%% (%d/%d)\n",
+			"%s  S:%.1f%% (%d/%d)  L:%.1f%% (%d/%d)  B:%.1f%% (%d/%d)  F:%.1f%% (%d/%d)\n",
 			f.rel_path,
+			_clean_pct(f.stmt_pct),
+			f.stmts_hit,
+			f.stmts_total,
 			_clean_pct(f.line_pct),
 			f.lines_hit,
 			f.lines_total,
@@ -137,7 +143,13 @@ format_coverage_jsonl :: proc(w: io.Writer, rep: ^Coverage_Report) {
 		_ = test_core.write_json_string(w, f.rel_path)
 		_ = fmt.wprintf(
 			w,
-			`,"lines":{{"hit":%d,"total":%d,"pct":%.2f}},"branches":{{"hit":%d,"total":%d,"pct":%.2f}},"functions":{{"hit":%d,"total":%d,"pct":%.2f}},"uncovered_lines":[`,
+			`,"stmts_hit":%d,"stmts_total":%d,"stmts_pct":%.2f,"statements":{{"hit":%d,"total":%d,"pct":%.2f}},"lines":{{"hit":%d,"total":%d,"pct":%.2f}},"branches":{{"hit":%d,"total":%d,"pct":%.2f}},"functions":{{"hit":%d,"total":%d,"pct":%.2f}},"uncovered_lines":[`,
+			f.stmts_hit,
+			f.stmts_total,
+			_clean_pct(f.stmt_pct),
+			f.stmts_hit,
+			f.stmts_total,
+			_clean_pct(f.stmt_pct),
 			f.lines_hit,
 			f.lines_total,
 			_clean_pct(f.line_pct),
@@ -184,10 +196,16 @@ format_coverage_jsonl :: proc(w: io.Writer, rep: ^Coverage_Report) {
 	_ = test_core.write_json_string(w, provider_kind_name(rep.provider))
 	_ = fmt.wprintf(
 		w,
-		`,"files_total":%d,"files_at_100":%d,"map_joined":%s,"lines":{{"hit":%d,"total":%d,"pct":%.2f}},"branches":{{"hit":%d,"total":%d,"pct":%.2f}},"functions":{{"hit":%d,"total":%d,"pct":%.2f}}}}` + "\n",
+		`,"files_total":%d,"files_at_100":%d,"map_joined":%s,"stmts_hit":%d,"stmts_total":%d,"stmts_pct":%.2f,"statements":{{"hit":%d,"total":%d,"pct":%.2f}},"lines":{{"hit":%d,"total":%d,"pct":%.2f}},"branches":{{"hit":%d,"total":%d,"pct":%.2f}},"functions":{{"hit":%d,"total":%d,"pct":%.2f}}}}` + "\n",
 		t.files_total,
 		t.files_full_100,
 		"true" if rep.map_joined else "false",
+		t.stmts_hit,
+		t.stmts_total,
+		_clean_pct(t.stmt_pct),
+		t.stmts_hit,
+		t.stmts_total,
+		_clean_pct(t.stmt_pct),
 		t.lines_hit,
 		t.lines_total,
 		_clean_pct(t.line_pct),
