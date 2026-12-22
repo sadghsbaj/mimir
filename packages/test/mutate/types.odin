@@ -97,6 +97,7 @@ Schemata_Kind :: enum u8 {
 	Statement_Block,
 	Method_Property,
 	Optional_Chain,
+	Switch_Case_Body,
 }
 
 // =============================================================================

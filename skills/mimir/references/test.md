@@ -19,7 +19,7 @@ Unified, AI-agent-first testing engine: unit test execution (Vitest / `node --te
 | `--changed` | bool | Collect git-changed files (`escalate_on_test_configs = true`, `skip_workspace_include = true`) + `mimir map` reverse-dependent blast radius, filtered by `[test].test_patterns` (or `[map].test_patterns`). Escalates to full suite on config/manifest/lockfile/`.env*`/setup-file edits, deletions/renames, or unavailable map cache (`escalated=true`, preserving `changed=N`). Exits `0` with `test: pass (0 affected test files)` when 0 tests are affected. |
 | `--base <ref>` | git ref | Include committed changes in `<ref>...HEAD` (requires `--changed`; must not start with `-`). |
 | `--coverage` | bool | Emit informative coverage report immediately after test summary (never alters exit code). |
-| `--coverage-provider <p>` | `auto\|v8\|istanbul\|mimir-v8` | Coverage engine override (`auto`: `@vitest/coverage-v8` -> `@vitest/coverage-istanbul` -> zero-dep `mimir-v8`). Uninstalled explicit `v8`/`istanbul` warns `X9405` and falls back to `mimir-v8` without failing tests. |
+| `--coverage-provider <p>` | `mimir-v8\|auto\|v8\|istanbul` | Coverage engine override (default `mimir-v8` for both omitted and `auto`: Mimir's zero-dep native Odin AST-aware V8 engine; `v8`/`istanbul` opt into `@vitest/coverage-v8` / `@vitest/coverage-istanbul`, warning `X9405` and falling back to `mimir-v8` if uninstalled). |
 | `--filter`, `-t <pat>` | string | Forward test name filter (`-t` for Vitest, `--test-name-pattern` for `node --test`). |
 | `--bail` | bool | Stop on first failure (`--bail=1` for Vitest). |
 | `--timeout-ms <N>` | `1..3600000` (def `30000`) | Hard wall-clock timeout per test run. |
@@ -29,13 +29,17 @@ Unified, AI-agent-first testing engine: unit test execution (Vitest / `node --te
 | `-h`, `--help` | bool | Print usage and exit `0`. |
 
 ### Dual-Path `--coverage` Contract
-1. **Path A (`vitest-v8` / `vitest-istanbul`):** Used automatically when `@vitest/coverage-v8` or `@vitest/coverage-istanbul` is installed in `node_modules`. Runs Vitest with `--coverage.enabled=true --coverage.reporter=json --coverage.clean=true --coverage.reportOnFailure=true --coverage.thresholds.100=false --coverage.thresholds.*=0` and parses `coverage-final.json`.
-2. **Path B (`mimir-v8`, zero-dep):** Used automatically when neither Vitest coverage plugin is installed (or explicitly via `--coverage-provider mimir-v8`). Generates ephemeral `<cache>/test/run-*/vitest.cov.mjs` + `setup-cov.mjs` capturing V8 `Profiler.takePreciseCoverage` + `Debugger.getScriptSource` post-transform source maps, then remaps UTF-16 offsets back to original TS/Svelte/Astro lines natively in Odin.
+1. **Default Path (`mimir-v8`, zero-dep native Odin AST-aware engine):** Used automatically when `--coverage-provider` / `[test].coverage_provider` is omitted, `mimir-v8`, or `auto`. Generates ephemeral `<cache>/test/run-*/vitest.cov.mjs` + `setup-cov.mjs` capturing V8 `Profiler.takePreciseCoverage` + `Debugger.getScriptSource` post-transform source maps, then remaps UTF-16 offsets back to original JS/TS/JSX/TSX/Svelte/Astro lines, branches, and functions natively in Odin.
+2. **Opt-In Vitest Plugin Path (`v8` / `istanbul`):** Selected explicitly via `--coverage-provider v8|istanbul` (or `[test].coverage_provider = "v8"|"istanbul"`). Runs Vitest with `--coverage.enabled=true --coverage.reporter=json --coverage.clean=true --coverage.reportOnFailure=true --coverage.thresholds.100=false --coverage.thresholds.*=0` and parses `coverage-final.json` (warns `X9405` and falls back to `mimir-v8` when the plugin is not installed).
 3. **Read-only Map Export Join:** Both paths open `<cache_dir>/index.v1.sqlite` strictly read-only (silently degrading if absent/stale) to attach `uncovered_export` entries (`qualname@L<line>`) for 0-hit exported value symbols and class methods.
 4. **Output sorting:** Files sorted lowest `line_pct` first; files at 100% across lines, branches, and functions are folded into `(+N files at 100%)` in compact mode.
 
 ### AST Mutation Testing: `mimir test mutate [paths...] [flags]`
-Native AST mutant schemata (JS/TS/JSX/TSX/Svelte/Astro, zero disk pollution via Vite `enforce: 'pre'` hook), `Overlay_FS` TypeScript type-check pre-filter, dry-run per-test coverage pruning, SQLite incremental cache, and warm multi-worker PGID Vitest pool with adaptive timeouts.
+Native 17-family StrykerJS v8+ & beyond AST mutant schemata (JS/TS/JSX/TSX/Svelte/Astro, zero disk pollution via Vite `enforce: 'pre'` hook), `Overlay_FS` TypeScript type-check pre-filter, dry-run per-test coverage pruning, SQLite incremental cache, and warm multi-worker PGID Vitest pool with adaptive timeouts.
+
+**17 Canonical Mutator Families (default `all`):**
+- `arithmetic` (`+`↔`-`, `*`↔`/`, `%`→`*`, `**`→`*`), `equality` (`===`↔`!==`, `==`↔`!=`, `<`/`>`/`<=`/`>=`), `logical` (`&&`↔`||`, `??`→`&&`), `conditional` (`if`/ternary/loop tests, `switch` case bodies, standalone `&&`/`||` conditions), `boolean` (`true`↔`false`), `block` (non-empty `{ ... }`→`{}`), `string` (`"..."`↔`""`, untagged template literals `` `...` ``↔`` `` ``, guarding tagged templates/imports/`typeof`/directives), `array` (`[a,b]`→`[]`, `[]`→`["__mimir_mut__"]`, `new Array(...)`↔`new Array()`/`new Array("__mimir_mut__")`), `object` (`{...}`→`{}`), `optional_chain` (remove `?.` per link), `method_expr` (10 inverse pairs incl. `toLocaleUpperCase`↔`toLocaleLowerCase`, 14 receiver-passthroughs `filter`/`slice`/`sort`/`toSorted`/`reverse`/`toReversed`/`trim*`/`substring`/`substr`/`flat`, plus `charAt`→`""`), `assignment` (`+=`↔`-=`, `*=`↔`/=`, `%=`→`*=`, `**=`→`*=`, `&=`↔`|=`, `<<=`↔`>>=`, `>>>=`→`>>=`, `^=`→`&=`, `&&=`↔`||=`, `??=`→`=`), `update` (`++`↔`--`), `regex` (native `mimir:regex` AST: `\d`/`\w`/`\s`/`\b` flips, `^`/`$` strip, quantifier removal & `{n,m}` narrowing, greedy↔lazy, `[...]`↔`[^...]`, lookaround flip, `i`/`m`/`s` flag strip; capped at 16/literal), `arrow` (concise `(x) => expr`→`undefined`), `unary` (`+x`→`-x`, `-x`→`+x`, `~x`→`x`, `!x`→`x`), `bitwise` (`&`↔`|`, `<<`↔`>>`, `>>>`→`>>`, `^`→`&`).
+- Case-insensitive with aliases (`optional-chain`, `method-expr`, `arrow-function`/`arrow_function`, `unary-operator`/`unary_operator`, `bitwise-operator`/`bitwise_operator`) and `!` exclusion prefix.
 
 | Flag | Values / Default | Meaning |
 |---|---|---|
@@ -43,7 +47,7 @@ Native AST mutant schemata (JS/TS/JSX/TSX/Svelte/Astro, zero disk pollution via 
 | `--changed` | bool | Scope mutation targets to git-changed workspace source files (exits `0` with 0 mutants when no mutable files changed). |
 | `--base <ref>` | git ref | Include committed changes in `<ref>...HEAD` (requires `--changed`; must not start with `-`). |
 | `--budget <N>` | `0..100000` (def `0`) | Maximum mutants to execute (`0` = unlimited). |
-| `--mutators <csv>` | CSV / repeatable (def `all`) | Mutator families: `all`, `arithmetic`, `equality`, `logical`, `conditional`, `boolean`, `block`, `string`, `array`, `object`, `optional_chain`, `method_expr`, `assignment`, `update`, `regex` (prefix `!` to exclude). |
+| `--mutators <csv>` | CSV / repeatable (def `all`) | Mutator families: `all`, `arithmetic`, `equality`, `logical`, `conditional`, `boolean`, `block`, `string`, `array`, `object`, `optional_chain`, `method_expr`, `assignment`, `update`, `regex`, `arrow`, `unary`, `bitwise` (aliases + prefix `!` to exclude). |
 | `--workers <N>` | `0..64` (def `0` = auto) | Parallel warm Vitest worker processes. |
 | `--timeout-ms <N>` | `500..600000` (def `5000`) | Base per-mutant timeout in ms. |
 | `--timeout-factor <N>` | `1..20` (def `3`) | Adaptive timeout multiplier applied to covering test duration. |
@@ -142,7 +146,7 @@ mimir test fuzz --regression                    # Replay all saved crash files
 runner = "auto"                         # auto|vitest|node|custom
 test_patterns = ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]
 timeout_ms = 30000
-coverage_provider = "auto"              # auto|v8|istanbul|mimir-v8
+coverage_provider = "mimir-v8"          # mimir-v8|auto|v8|istanbul (default & auto use mimir-v8)
 setup_files = ["tests/setup.ts"]
 
 [test.mutate]

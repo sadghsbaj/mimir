@@ -270,6 +270,31 @@ _emit_span_range :: proc(
 			_ = strings.write_string(ctx.b, "}}")
 			cursor = node.end
 
+		case .Switch_Case_Body:
+			if node.start > cursor {
+				_ = strings.write_string(ctx.b, ctx.source_text[cursor:node.start])
+			}
+			colon_end := m0.schemata_aux_offset
+			if colon_end <= node.start || colon_end >= node.end {
+				_ = strings.write_string(ctx.b, ctx.source_text[node.start:node.end])
+				cursor = node.end
+				continue
+			}
+			// Emit `case <test>:` / `default:` (preserving any nested mutants inside `<test>`).
+			_emit_span_range(ctx, node.start, colon_end, node.first_child, false)
+			_ = strings.write_string(ctx.b, " if (")
+			for k in node.mutants_start ..< node.mutants_end {
+				if k > node.mutants_start {
+					_ = strings.write_string(ctx.b, " || ")
+				}
+				m := ctx.mutants[ctx.entries[k].idx]
+				fmt.sbprintf(ctx.b, "globalThis.__mm(%d)", m.id)
+			}
+			_ = strings.write_string(ctx.b, ") {} else {")
+			_emit_span_range(ctx, colon_end, node.end, node.first_child, false)
+			_ = strings.write_string(ctx.b, "}")
+			cursor = node.end
+
 		case .Expr, .Optional_Chain:
 			if node.start > cursor {
 				_ = strings.write_string(ctx.b, ctx.source_text[cursor:node.start])
