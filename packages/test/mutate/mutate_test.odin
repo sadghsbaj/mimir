@@ -2570,7 +2570,7 @@ export class Sub extends Base {
 	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "nested.flat()", "nested"), "flat passthrough")
 	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "s.charAt(0)", `""`), "charAt -> empty string")
 	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "opt?.arr?.filter((x) => x > 0)", "opt?.arr"), "optional chain filter passthrough")
-	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "opt?.arr?.filter((x) => x > 0).length", "opt?.arr.length"), "mid-chain filter passthrough anchored at chain")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "opt?.arr?.filter((x) => x > 0).length", "opt?.arr?.length"), "P0-3 mid-chain optional filter preserves ?.")
 	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "opt?.s?.trimStart()", "opt?.s"), "optional chain trimStart passthrough")
 	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "opt?.s?.charAt(0)", `""`), "optional chain charAt -> empty string")
 	for m in mutants {
@@ -3024,4 +3024,245 @@ activeId = %d; assert.equal(m.matchQuant('aaa'), false);
 		timeout_ms = 5000,
 	}, alloc)
 	testing.expectf(t, pr.err == .None && pr.exit_code == 0, "live Node v22 U3 execution failed: err=%v exit=%d", pr.err, pr.exit_code)
+}
+
+// =============================================================================
+// 23. Upgrade Track U3 Red-Team Regressions (P0-2, P0-3, P1-1/2/3, P2-1/2/3)
+// =============================================================================
+
+@(test)
+test_u3_redteam_p0_p1_p2_regressions :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	out_arena: arena.Arena
+	testing.expect(t, arena.init(&out_arena, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}) == nil, "arena init")
+	defer arena.destroy(&out_arena)
+
+	find_line :: proc(text: string, needle: string) -> u32 {
+		ln: u32 = 1
+		s := text
+		for line in strings.split_lines_iterator(&s) {
+			if strings.contains(line, needle) {
+				return ln
+			}
+			ln += 1
+		}
+		return 0
+	}
+
+	// 1. P0-2: Loop-test expression ancestor traversal + negation parity (`while (!(a && b))`)!
+	loop_src := `export async function loops(a: boolean, b: boolean, c: boolean, arr: number[], check: (v: boolean) => boolean) {
+	let x = false;
+	while (check(a && b)) { break; }
+	for (; c ? (a && b) : false;) { break; }
+	while ((x = a && b)) { break; }
+	while (await (a && b)) { break; }
+	while ((a && b) as boolean) { break; }
+	while (!(a && b)) { break; }
+	while (!!(a && b)) { break; }
+	while (arr.some((z) => a && b)) { break; }
+	return x;
+}
+`
+	loop_muts := make([dynamic]Mutant, 0, 64, alloc)
+	defer delete(loop_muts)
+	nid: u32 = 1
+	testing.expect(t, collect_mutants_for_source(&out_arena, "loops.ts", "/tmp/loops.ts", loop_src, .TS, {.Conditional}, &nid, &loop_muts, alloc), "collect loops.ts")
+
+	l_call := find_line(loop_src, "while (check(a && b))")
+	l_for_tern := find_line(loop_src, "for (; c ? (a && b) : false;)")
+	l_assign := find_line(loop_src, "while ((x = a && b))")
+	l_await := find_line(loop_src, "while (await (a && b))")
+	l_ts_as := find_line(loop_src, "while ((a && b) as boolean)")
+	l_neg := find_line(loop_src, "while (!(a && b))")
+	l_dbl_neg := find_line(loop_src, "while (!!(a && b))")
+	l_arrow := find_line(loop_src, "while (arr.some((z) => a && b))")
+
+	has_cond_on_line :: proc(muts: []Mutant, ln: u32, orig, repl: string) -> bool {
+		for m in muts {
+			if m.mutator == "conditional" && m.line == ln && m.original == orig && m.replacement == repl {
+				return true
+			}
+		}
+		return false
+	}
+
+	for ln in ([?]u32{l_call, l_for_tern, l_assign, l_await, l_ts_as, l_dbl_neg}) {
+		testing.expectf(t, !has_cond_on_line(loop_muts[:], ln, "a && b", "true"), "P0-2 line %d must suppress true", ln)
+		testing.expectf(t, has_cond_on_line(loop_muts[:], ln, "a && b", "false"), "P0-2 line %d must allow false", ln)
+	}
+	// Odd negation parity: `while (!(a && b))` suppresses `false` (would become `!false` = `true`), allows `true`!
+	testing.expect(t, has_cond_on_line(loop_muts[:], l_neg, "a && b", "true"), "P0-2 while(!(a && b)) allows true")
+	testing.expect(t, !has_cond_on_line(loop_muts[:], l_neg, "a && b", "false"), "P0-2 while(!(a && b)) suppresses false")
+	// Arrow boundary stops loop-test climb: BOTH `true` and `false` emitted!
+	testing.expect(t, has_cond_on_line(loop_muts[:], l_arrow, "a && b", "true"), "P0-2 arrow boundary allows true")
+	testing.expect(t, has_cond_on_line(loop_muts[:], l_arrow, "a && b", "false"), "P0-2 arrow boundary allows false")
+
+	// 2. P0-3 & P1-1: Optional-chain `method_expr` preserves `?.` (`opt?.arr?.length`, `arr?.[0]`, `1?.length`)
+	//    AND `type_filter` preserves both `opt?.arr?.filter(...).length` AND `var`-hoisted `Switch_Case_Body`!
+	tmp_dir := _make_temp_test_dir(t, "u3_rt_tf", alloc)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	tf_path, _ := _join_path_alloc(tmp_dir, "rt_u3.ts", alloc)
+	defer delete(tf_path, alloc)
+	tf_src := `export function optLen(opt?: { arr?: number[] }): number | undefined {
+	return opt?.arr?.filter((x) => x > 0).length;
+}
+export function optIdx(arr?: number[]): number | undefined {
+	return arr?.filter((x) => x > 0)[0];
+}
+export function optAlready(opt?: { arr?: number[] }): number | undefined {
+	return opt?.arr?.filter((x) => x > 0)?.length;
+}
+export function numOpt(): number | undefined {
+	return (1 as any)?.trim().length;
+}
+export function varHoistSwitch(k: number): number {
+	switch (k) {
+		case 1:
+			var hoisted = 10;
+			break;
+		case 2:
+			hoisted = 20;
+			break;
+		default:
+			hoisted = 30;
+	}
+	return hoisted;
+}
+`
+	testing.expect(t, os.write_entire_file(tf_path, tf_src) == nil, "write rt_u3.ts")
+
+	tf_muts := make([dynamic]Mutant, 0, 32, alloc)
+	defer delete(tf_muts)
+	testing.expect(t, collect_mutants_for_source(&out_arena, "rt_u3.ts", tf_path, tf_src, .TS, {.Method_Expr, .Conditional}, &nid, &tf_muts, alloc), "collect rt_u3.ts")
+
+	testing.expect(t, _has_exact_mutant(tf_muts[:], "method_expr", "opt?.arr?.filter((x) => x > 0).length", "opt?.arr?.length"), "P0-3 dot -> ?.")
+	testing.expect(t, _has_exact_mutant(tf_muts[:], "method_expr", "arr?.filter((x) => x > 0)[0]", "arr?.[0]"), "P0-3 bracket -> ?.[")
+	testing.expect(t, _has_exact_mutant(tf_muts[:], "method_expr", "opt?.arr?.filter((x) => x > 0)?.length", "opt?.arr?.length"), "P0-3 already optional stays ?.")
+	testing.expect(t, _has_exact_mutant(tf_muts[:], "method_expr", "(1 as any)?.trim().length", "(1 as any)?.length"), "P0-3 num optional preserves ?.")
+
+	tf_ctx: Type_Filter_Context
+	testing.expect(t, type_filter_init(&tf_ctx, tmp_dir, alloc), "type_filter_init")
+	defer type_filter_destroy(&tf_ctx)
+	_ = type_filter_file_mutants(&tf_ctx, tf_path, tf_src, .TS, tf_muts[:], alloc)
+
+	found_opt_len := false
+	found_var_case1 := false
+	for m in tf_muts {
+		if m.mutator == "method_expr" && m.replacement == "opt?.arr?.length" {
+			found_opt_len = true
+			testing.expect_value(t, m.status, Mutant_Status.Pending)
+		}
+		if m.schemata_kind == .Switch_Case_Body && strings.contains(m.original, "var hoisted = 10;") {
+			found_var_case1 = true
+			testing.expect_value(t, m.status, Mutant_Status.Pending)
+		}
+	}
+	testing.expect(t, found_opt_len, "P0-3 opt?.arr?.length checked and stayed Pending (no false TS18048)")
+	testing.expect(t, found_var_case1, "P1-1 var-hoisted switch case checked and stayed Pending (no false TS2304)")
+
+	// Verify bare `1?.trim().length` + `arr?.filter(fn)(1)` parse cleanly in JS schemata!
+	js_opt_src := "export const a = 1?.trim().length;\nexport const b = arr?.filter((x) => x > 0)(1);\n"
+	js_opt_muts := make([dynamic]Mutant, 0, 16, alloc)
+	defer delete(js_opt_muts)
+	testing.expect(t, collect_mutants_for_source(&out_arena, "opt.js", "/tmp/opt.js", js_opt_src, .JS, {.Method_Expr}, &nid, &js_opt_muts, alloc), "collect opt.js")
+	testing.expect(t, _has_exact_mutant(js_opt_muts[:], "method_expr", "1?.trim().length", "1?.length"), "P0-3 1?.trim().length -> 1?.length (never 1.length)")
+	testing.expect(t, _has_exact_mutant(js_opt_muts[:], "method_expr", "arr?.filter((x) => x > 0)(1)", "arr?.(1)"), "P0-3 paren call -> ?.(")
+	js_opt_sch, _, js_opt_ok := generate_schemata(js_opt_src, js_opt_muts[:], alloc)
+	defer delete(js_opt_sch, alloc)
+	testing.expect(t, js_opt_ok && validate_schemata_syntax("opt.js", js_opt_sch, .JS, alloc), "P0-3 JS schemata parses cleanly")
+
+	// 3. P1-2, P1-3 & P2-1: Regex negated caret escaping, `{1,m}`/`{1,}` dedup, and lazy `{2,5}?` -> `{0,5}?`!
+	has_re :: proc(cands: []string, expected: string) -> bool {
+		for s in cands {
+			if s == expected {
+				return true
+			}
+		}
+		return false
+	}
+	{
+		lit1 := ast.RegExp_Literal{raw = `/[^^]/`}
+		c1 := generate_regex_mutations(&lit1, alloc)
+		defer { for s in c1 { delete(s, alloc) }; delete(c1) }
+		testing.expect(t, has_re(c1[:], `/[\^]/`), "P1-2 /[^^]/ -> /[\\^]/")
+		testing.expect(t, !has_re(c1[:], `/[^]/`), "P1-2 /[^^]/ must NOT emit /[^]/")
+
+		lit2 := ast.RegExp_Literal{raw = `/[^^a]/`}
+		c2 := generate_regex_mutations(&lit2, alloc)
+		defer { for s in c2 { delete(s, alloc) }; delete(c2) }
+		testing.expect(t, has_re(c2[:], `/[\^a]/`), "P1-2 /[^^a]/ -> /[\\^a]/")
+		testing.expect(t, !has_re(c2[:], `/[^a]/`), "P1-2 /[^^a]/ must NOT emit /[^a]/")
+
+		lit3 := ast.RegExp_Literal{raw = `/\d{1,4}/`}
+		c3 := generate_regex_mutations(&lit3, alloc)
+		defer { for s in c3 { delete(s, alloc) }; delete(c3) }
+		testing.expect(t, has_re(c3[:], `/\d/`), "P1-3 \\d{1,4} -> \\d")
+		testing.expect(t, has_re(c3[:], `/\d{0,4}/`), "P1-3 \\d{1,4} -> \\d{0,4}")
+		testing.expect(t, !has_re(c3[:], `/\d{1}/`), "P1-3 \\d{1,4} must NOT emit duplicate \\d{1}")
+
+		lit4 := ast.RegExp_Literal{raw = `/\d{1,}/`}
+		c4 := generate_regex_mutations(&lit4, alloc)
+		defer { for s in c4 { delete(s, alloc) }; delete(c4) }
+		testing.expect(t, has_re(c4[:], `/\d/`), "P1-3 \\d{1,} -> \\d")
+		testing.expect(t, !has_re(c4[:], `/\d{1}/`), "P1-3 \\d{1,} must NOT emit duplicate \\d{1}")
+
+		lit5 := ast.RegExp_Literal{raw = `/x{2,5}?/`}
+		c5 := generate_regex_mutations(&lit5, alloc)
+		defer { for s in c5 { delete(s, alloc) }; delete(c5) }
+		testing.expect(t, has_re(c5[:], `/x{0,5}?/`), "P2-1 lazy x{2,5}? preserves lazy ? -> x{0,5}?")
+		testing.expect(t, !has_re(c5[:], `/x{0,5}/`), "P2-1 lazy x{2,5}? does not drop ? in {0,5}")
+	}
+
+	// 4. P2-2 & P2-3: `void (0)`, nested-paren `typeof`, and trailing switch case with empty following cases!
+	p2_src := `export const v1 = () => void (0);
+export const v2 = () => (void ((0)));
+export function guards(x: any, k: number) {
+	const t1 = typeof x === ((("string")));
+	const t2 = typeof x === (((` + "`number`" + `)));
+	switch (k) {
+		case 1:
+			break;
+		case 2:
+		default:
+	}
+	let r = 0;
+	switch (k) {
+		case 1:
+			break;
+		case 2:
+		case 3:
+			r = 3;
+			break;
+	}
+	return [t1, t2, r];
+}
+`
+	p2_muts := make([dynamic]Mutant, 0, 32, alloc)
+	defer delete(p2_muts)
+	testing.expect(t, collect_mutants_for_source(&out_arena, "p2.ts", "/tmp/p2.ts", p2_src, .TS, {.Arrow, .String, .Conditional}, &nid, &p2_muts, alloc), "collect p2.ts")
+
+	for m in p2_muts {
+		testing.expect(t, m.mutator != "arrow", "P2-2 void (0) and (void ((0))) skipped by arrow")
+		testing.expect(t, m.mutator != "string", "P2-2 nested-paren typeof string & template literal skipped")
+	}
+	// First switch `case 1: break; case 2: default:` is trailing -> skipped;
+	// Second switch `case 1: break; case 2: case 3: r = 3; break;` is non-trailing -> mutated!
+	l_sw1_c1 := find_line(p2_src, "case 1:")
+	sw1_c1_hit := false
+	sw2_c1_hit := false
+	for m in p2_muts {
+		if m.schemata_kind == .Switch_Case_Body && m.replacement == "case 1:" {
+			if m.line == l_sw1_c1 {
+				sw1_c1_hit = true
+			} else {
+				sw2_c1_hit = true
+			}
+		}
+	}
+	testing.expect(t, !sw1_c1_hit, "P2-3 case 1: break followed only by empty cases skipped")
+	testing.expect(t, sw2_c1_hit, "P2-3 case 1: break followed by non-empty case 3 kept")
 }

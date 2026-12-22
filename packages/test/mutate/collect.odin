@@ -777,14 +777,18 @@ _collect_logical_expr :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast.
 
 	// Conditional short-circuit on standalone/nested boolean logical expressions (`a && b`, `a || b`).
 	// Skip direct `if`/`ternary`/`while`/`do-while`/`for` test expressions to avoid duplicates,
-	// and never emit `true` inside any enclosing loop condition to avoid infinite loops.
+	// and respect enclosing loop test negation parity (`while (check(a && b))` suppresses `true`;
+	// `while (!(a && b))` suppresses `false` so `!false` never creates an infinite loop).
 	if .Conditional in cctx.enabled &&
 	   (n.op == .And || n.op == .Or) &&
 	   !_is_direct_conditional_test(wctx, rawptr(n)) {
-		if !_is_inside_loop_test(wctx, rawptr(n)) {
+		loop_info := _loop_test_info(wctx, rawptr(n))
+		if !loop_info.in_loop_test || loop_info.negated {
 			_emit_mutant(cctx, .Conditional, n.span, "true", false, .Expr, 0, false, needs_semi)
 		}
-		_emit_mutant(cctx, .Conditional, n.span, "false", false, .Expr, 0, false, needs_semi)
+		if !loop_info.in_loop_test || !loop_info.negated {
+			_emit_mutant(cctx, .Conditional, n.span, "false", false, .Expr, 0, false, needs_semi)
+		}
 	}
 }
 
@@ -958,8 +962,9 @@ _collect_switch_case :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast.S
 		if _, is_blk := n.consequent[0].(^ast.Block_Stmt); is_blk && (.Block in cctx.enabled) {
 			return
 		}
-		// Removing a lone unlabeled `break;` on the final case of a `switch` is an equivalent mutant.
-		if brk, is_brk := n.consequent[0].(^ast.Break_Stmt); is_brk && brk.label == nil && _is_last_switch_case(wctx, n) {
+		// Removing a lone unlabeled `break;` on a trailing case (last case, or followed only by empty cases)
+		// is an equivalent mutant.
+		if brk, is_brk := n.consequent[0].(^ast.Break_Stmt); is_brk && brk.label == nil && _is_trailing_switch_case(wctx, n) {
 			return
 		}
 	}
@@ -1382,7 +1387,15 @@ _collect_call_expr :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast.Cal
 			if obj_src, ok := sp.slice(obj_span, cctx.sf.text); ok && len(obj_src) > 0 {
 				if chain, in_chain := _enclosing_chain_spine(wctx, rawptr(n)); in_chain {
 					if !_is_inside_delete_operand(wctx, rawptr(chain)) && sp.length(chain.span) <= MAX_EXPR_MUTANT_BYTES {
-						if repl, rok := _replace_subspan_arena(cctx.out_arena, cctx.sf.text, chain.span, n.span, obj_src); rok {
+						preserve_opt := mem_expr.optional || n.optional
+						if repl, rok := _replace_chain_call_passthrough_arena(
+							cctx.out_arena,
+							cctx.sf.text,
+							chain.span,
+							n.span,
+							obj_src,
+							preserve_opt,
+						); rok {
 							needs_semi := _expr_needs_stmt_semi(wctx, chain.span)
 							_emit_mutant(cctx, .Method_Expr, chain.span, repl, false, .Expr, 0, false, needs_semi)
 						}
@@ -1527,7 +1540,15 @@ _expr_is_undefined :: proc "contextless" (e: ast.Expr) -> bool {
 			return x.name == "undefined"
 		case ^ast.Unary_Expr:
 			if x.op == .Void {
-				if num, is_num := x.argument.(^ast.Numeric_Literal); is_num && num.value == 0 {
+				arg := x.argument
+				for {
+					if p, is_p := arg.(^ast.Paren_Expr); is_p {
+						arg = p.expression
+						continue
+					}
+					break
+				}
+				if num, is_num := arg.(^ast.Numeric_Literal); is_num && num.value == 0 {
 					return true
 				}
 			}
@@ -1538,36 +1559,59 @@ _expr_is_undefined :: proc "contextless" (e: ast.Expr) -> bool {
 	}
 }
 
+@(private = "file")
+_Loop_Test_Info :: struct {
+	in_loop_test: bool,
+	negated:      bool,
+}
+
+// Walks upward through ALL enclosing expression ancestors (stopping at function/class/statement
+// boundaries) to determine whether `node_ptr` lies inside a `while`/`do-while`/`for` `.test`
+// expression, tracking `Unary_Expr(.Logical_Not)` negation parity along the path.
 @(private = "file", require_results)
-_is_inside_loop_test :: proc "contextless" (wctx: ^ast.Walk_Ctx, node_ptr: rawptr) -> bool {
+_loop_test_info :: proc "contextless" (wctx: ^ast.Walk_Ctx, node_ptr: rawptr) -> _Loop_Test_Info {
 	child_ptr := node_ptr
+	negated := false
 	for lvl := 0; ; lvl += 1 {
 		anc, ok := ast.walk_ctx_ancestor(wctx, lvl)
 		if !ok {
-			return false
+			return {}
 		}
 		#partial switch a in anc {
-		case ^ast.Paren_Expr:
-			child_ptr = rawptr(a)
-			continue
-		case ^ast.Logical_Expr:
-			child_ptr = rawptr(a)
-			continue
-		case ^ast.Unary_Expr:
-			child_ptr = rawptr(a)
-			continue
-		case ^ast.Binary_Expr:
-			child_ptr = rawptr(a)
-			continue
 		case ^ast.While_Stmt:
-			return ast.expr_rawptr(a.test) == child_ptr
+			if ast.expr_rawptr(a.test) == child_ptr {
+				return _Loop_Test_Info{in_loop_test = true, negated = negated}
+			}
+			return {}
 		case ^ast.Do_While_Stmt:
-			return ast.expr_rawptr(a.test) == child_ptr
+			if ast.expr_rawptr(a.test) == child_ptr {
+				return _Loop_Test_Info{in_loop_test = true, negated = negated}
+			}
+			return {}
 		case ^ast.For_Stmt:
-			return ast.expr_rawptr(a.test) == child_ptr
-		case:
-			return false
+			if ast.expr_rawptr(a.test) == child_ptr {
+				return _Loop_Test_Info{in_loop_test = true, negated = negated}
+			}
+			return {}
+		case ^ast.Unary_Expr:
+			if a.op == .Logical_Not {
+				negated = !negated
+			}
+			child_ptr = rawptr(a)
+			continue
+		case ^ast.Arrow_Function_Expr, ^ast.Function_Node, ^ast.Class_Node:
+			return {}
 		}
+
+		k := u8(ast.node_kind(anc))
+		is_expr_anc := (k >= u8(ast.Ast_Kind.This_Expr) && k <= u8(ast.Ast_Kind.Assign_Target_Property_Property)) ||
+			(k >= u8(ast.Ast_Kind.Ts_As_Expr) && k <= u8(ast.Ast_Kind.Ts_Instantiation_Expr)) ||
+			(k >= u8(ast.Ast_Kind.Jsx_Element) && k <= u8(ast.Ast_Kind.Jsx_Spread_Child)) ||
+			k == u8(ast.Ast_Kind.Host_Expr)
+		if !is_expr_anc {
+			return {}
+		}
+		child_ptr = ast.node_rawptr(anc)
 	}
 }
 
@@ -1599,8 +1643,10 @@ _switch_consequent_has_lexical_decl :: proc "contextless" (stmts: []ast.Stmt) ->
 	return false
 }
 
+// Returns true iff `sc` is the final case in its enclosing `Switch_Stmt`, or every subsequent
+// case in that `Switch_Stmt` has an empty (or type-only) consequent.
 @(private = "file", require_results)
-_is_last_switch_case :: proc "contextless" (wctx: ^ast.Walk_Ctx, sc: ^ast.Switch_Case) -> bool {
+_is_trailing_switch_case :: proc "contextless" (wctx: ^ast.Walk_Ctx, sc: ^ast.Switch_Case) -> bool {
 	parent, has_parent := ast.walk_ctx_parent(wctx)
 	if !has_parent {
 		return false
@@ -1609,7 +1655,59 @@ _is_last_switch_case :: proc "contextless" (wctx: ^ast.Walk_Ctx, sc: ^ast.Switch
 	if !is_sw || len(sw.cases) == 0 {
 		return false
 	}
-	return sw.cases[len(sw.cases) - 1] == sc
+	idx := -1
+	for c, i in sw.cases {
+		if c == sc {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	for j := idx + 1; j < len(sw.cases); j += 1 {
+		next := sw.cases[j]
+		if next != nil && len(next.consequent) > 0 && !_stmts_are_type_only(next.consequent) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_is_guarded_paren_string_context :: proc "contextless" (wctx: ^ast.Walk_Ctx, node_ptr: rawptr) -> bool {
+	child_ptr := node_ptr
+	for lvl := 0; ; lvl += 1 {
+		anc, ok := ast.walk_ctx_ancestor(wctx, lvl)
+		if !ok {
+			return false
+		}
+		#partial switch a in anc {
+		case ^ast.Paren_Expr:
+			child_ptr = rawptr(a)
+			continue
+		case ^ast.Binary_Expr:
+			if !syntax.binary_op_is_equality(a.op) {
+				return false
+			}
+			if ast.expr_rawptr(a.left) == child_ptr && _expr_is_typeof(a.right) {
+				return true
+			}
+			if ast.expr_rawptr(a.right) == child_ptr && _expr_is_typeof(a.left) {
+				return true
+			}
+			return false
+		case ^ast.Call_Expr:
+			if id, is_id := a.callee.(^ast.Ident_Ref); is_id && id.name == "require" {
+				return true
+			}
+			return false
+		case ^ast.Import_Expr:
+			return true
+		case:
+			return false
+		}
+	}
 }
 
 @(private = "file", require_results)
@@ -1641,13 +1739,7 @@ _should_skip_template_literal :: proc "contextless" (wctx: ^ast.Walk_Ctx, n: ^as
 		}
 
 	case ^ast.Paren_Expr:
-		if gp, has_gp := ast.walk_ctx_ancestor(wctx, 1); has_gp {
-			if bin, is_bin := gp.(^ast.Binary_Expr); is_bin && syntax.binary_op_is_equality(bin.op) {
-				if _expr_is_typeof(bin.left) || _expr_is_typeof(bin.right) {
-					return true
-				}
-			}
-		}
+		return _is_guarded_paren_string_context(wctx, n_ptr)
 	}
 	return false
 }
@@ -1754,14 +1846,8 @@ _should_skip_string_literal :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n:
 		}
 
 	case ^ast.Paren_Expr:
-		// Handle `typeof x === ("string")`.
-		if gp, has_gp := ast.walk_ctx_ancestor(wctx, 1); has_gp {
-			if bin, is_bin := gp.(^ast.Binary_Expr); is_bin && syntax.binary_op_is_equality(bin.op) {
-				if _expr_is_typeof(bin.left) || _expr_is_typeof(bin.right) {
-					return true
-				}
-			}
-		}
+		// Handle nested parens such as `typeof x === (("string"))` or `require((("./x")))`.
+		return _is_guarded_paren_string_context(wctx, n_ptr)
 	}
 
 	return false
@@ -2171,6 +2257,99 @@ _find_operator_between :: proc "contextless" (
 		i += 1
 	}
 	return sp.SPAN_NONE, false
+}
+
+@(private = "file", require_results)
+_first_non_trivia_offset :: proc "contextless" (text: string, start: u32, end: u32) -> (u32, bool) {
+	if start >= end || int(end) > len(text) {
+		return 0, false
+	}
+	i := int(start)
+	limit := int(end)
+	for i < limit {
+		ch := text[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			i += 1
+			continue
+		}
+		if ch == '/' && i + 1 < limit {
+			next := text[i + 1]
+			if next == '/' {
+				i += 2
+				for i < limit && text[i] != '\n' && text[i] != '\r' {
+					i += 1
+				}
+				continue
+			}
+			if next == '*' {
+				i += 2
+				for i + 1 < limit && !(text[i] == '*' && text[i + 1] == '/') {
+					i += 1
+				}
+				if i + 1 < limit {
+					i += 2
+				}
+				continue
+			}
+		}
+		return u32(i), true
+	}
+	return 0, false
+}
+
+// Replaces `call_span` inside `chain_span` with `obj_src`, preserving optional short-circuiting
+// when removing an optional method call (`opt?.arr?.filter(fn).length` -> `opt?.arr?.length`,
+// `1?.trim().length` -> `1?.length`, `arr?.filter(fn)[0]` -> `arr?.[0]`).
+@(private = "file", require_results)
+_replace_chain_call_passthrough_arena :: proc(
+	a: ^arena.Arena,
+	text: string,
+	chain_span: sp.Span,
+	call_span: sp.Span,
+	obj_src: string,
+	preserve_optional: bool,
+) -> (
+	string,
+	bool,
+) {
+	if !sp.contains(chain_span, call_span) || int(chain_span.end) > len(text) {
+		return "", false
+	}
+	if !preserve_optional || call_span.end >= chain_span.end {
+		return _replace_subspan_arena(a, text, chain_span, call_span, obj_src)
+	}
+	pos, has_pos := _first_non_trivia_offset(text, call_span.end, chain_span.end)
+	if !has_pos {
+		return _replace_subspan_arena(a, text, chain_span, call_span, obj_src)
+	}
+	ins := ""
+	switch text[pos] {
+	case '.':
+		ins = "?"
+	case '[', '(':
+		ins = "?."
+	}
+	if len(ins) == 0 {
+		return _replace_subspan_arena(a, text, chain_span, call_span, obj_src)
+	}
+	p0 := text[chain_span.start:call_span.start]
+	mid := text[call_span.end:pos]
+	tail := text[pos:chain_span.end]
+	buf, err := arena.alloc_slice(a, u8, len(p0) + len(obj_src) + len(mid) + len(ins) + len(tail))
+	if err != nil {
+		return "", false
+	}
+	off := 0
+	copy(buf[off:], p0)
+	off += len(p0)
+	copy(buf[off:], obj_src)
+	off += len(obj_src)
+	copy(buf[off:], mid)
+	off += len(mid)
+	copy(buf[off:], ins)
+	off += len(ins)
+	copy(buf[off:], tail)
+	return string(buf), true
 }
 
 @(private = "file", require_results)

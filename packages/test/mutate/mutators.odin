@@ -619,7 +619,13 @@ _regex_walk_enter :: proc(v: ^regex.Visitor, node: regex.Node) -> regex.Walk_Con
 		   ctx.pattern[n.span.end - 1] == ']' {
 			if n.negative {
 				if n.span.start + 1 < n.span.end && ctx.pattern[n.span.start + 1] == '^' {
-					_regex_emit_replace(ctx, sp.from_bounds(n.span.start + 1, n.span.start + 2), "")
+					// P1-2: `/[^^]/` & `/[^^a]/` must escape the leading literal `^` (`[\^]`, `[\^a]`)
+					// so stripping the negation caret does not keep the class negated!
+					if n.span.start + 2 < n.span.end && ctx.pattern[n.span.start + 2] == '^' {
+						_regex_emit_replace(ctx, sp.from_bounds(n.span.start + 1, n.span.start + 3), `\^`)
+					} else {
+						_regex_emit_replace(ctx, sp.from_bounds(n.span.start + 1, n.span.start + 2), "")
+					}
 				}
 			} else if !n.strings {
 				_regex_emit_insert(ctx, n.span.start + 1, "^")
@@ -662,19 +668,23 @@ _regex_walk_enter :: proc(v: ^regex.Visitor, node: regex.Node) -> regex.Walk_Con
 			_regex_emit_replace(ctx, q_span, "")
 		}
 
-		// 2. Braced range quantifiers: `x{n,m}` -> `x{n}` & `x{0,m}`, `x{n,}` -> `x{n}`.
+		// 2. Braced range quantifiers: `x{n,m}` -> `x{n}` (when n!=1) & `x{0,m}`/`x{0,m}?` (when n>0), `x{n,}` -> `x{n}` (when n!=1).
 		if len(q_suffix) >= 3 && q_suffix[0] == '{' {
 			if n.max == regex.QUANTIFIER_UNBOUNDED {
-				buf: [32]u8 = ---
-				exact_q := fmt.bprintf(buf[:], "{{%d}}", n.min)
-				_regex_emit_replace(ctx, q_span, exact_q)
+				if n.min != 1 {
+					buf: [32]u8 = ---
+					exact_q := fmt.bprintf(buf[:], "{{%d}}", n.min)
+					_regex_emit_replace(ctx, q_span, exact_q)
+				}
 			} else if n.min != n.max {
-				buf1: [32]u8 = ---
-				min_q := fmt.bprintf(buf1[:], "{{%d}}", n.min)
-				_regex_emit_replace(ctx, q_span, min_q)
+				if n.min != 1 {
+					buf1: [32]u8 = ---
+					min_q := fmt.bprintf(buf1[:], "{{%d}}", n.min)
+					_regex_emit_replace(ctx, q_span, min_q)
+				}
 				if n.min > 0 {
 					buf2: [48]u8 = ---
-					zero_max_q := fmt.bprintf(buf2[:], "{{0,%d}}", n.max)
+					zero_max_q := fmt.bprintf(buf2[:], "{{0,%d}}?" if !n.greedy else "{{0,%d}}", n.max)
 					_regex_emit_replace(ctx, q_span, zero_max_q)
 				}
 			}
