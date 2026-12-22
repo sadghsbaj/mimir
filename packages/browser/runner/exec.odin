@@ -545,6 +545,65 @@ check_expect_once :: proc(
 			return true, .None, ""
 		}
 		return false, .None, fmt.aprintf("network errors: %d failed/4xx+ request(s), first=%s (status=%d)", bad_cnt, first_url, first_status, allocator = allocator)
+
+	case .Style:
+		val, err := driver.read_computed_style_prop(s, st.selector, st.prop, 5000, allocator)
+		defer delete(val, allocator)
+		if err != .None {
+			if is_hard_expect_error(err) {
+				msg := clone_opt(s.last_error_detail, allocator)
+				if len(msg) == 0 {
+					msg = fmt.aprintf("locator %q failed: %s", st.selector, driver.driver_error_code(err), allocator = allocator)
+				}
+				return false, err, msg
+			}
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
+		}
+		ok := true
+		if len(st.value) > 0 && val != st.value {
+			ok = false
+		}
+		if len(st.contains) > 0 && !strings.contains(val, st.contains) {
+			ok = false
+		}
+		if ok {
+			return true, .None, ""
+		}
+		if len(st.value) > 0 && len(st.contains) > 0 {
+			return false, .None, fmt.aprintf(
+				"expected %q style %s=%q (contains %q), got %q",
+				st.selector,
+				st.prop,
+				st.value,
+				st.contains,
+				val,
+				allocator = allocator,
+			)
+		}
+		if len(st.value) > 0 {
+			return false, .None, fmt.aprintf("expected %q style %s=%q, got %q", st.selector, st.prop, st.value, val, allocator = allocator)
+		}
+		return false, .None, fmt.aprintf("expected %q style %s to contain %q, got %q", st.selector, st.prop, st.contains, val, allocator = allocator)
+
+	case .No_Overflow:
+		axis := st.axis if len(st.axis) > 0 else "x"
+		ok, ov_detail, err := driver.check_no_overflow(s, st.selector, axis, 5000, allocator)
+		if err != .None {
+			delete(ov_detail, allocator)
+			if is_hard_expect_error(err) {
+				msg := clone_opt(s.last_error_detail, allocator)
+				if len(msg) == 0 {
+					msg = fmt.aprintf("locator %q failed: %s", st.selector, driver.driver_error_code(err), allocator = allocator)
+				}
+				return false, err, msg
+			}
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
+		}
+		if ok {
+			delete(ov_detail, allocator)
+			return true, .None, ""
+		}
+		return false, .None, ov_detail
 	}
 	return false, .None, ""
 }

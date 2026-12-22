@@ -1,13 +1,17 @@
 package browser_daemon
 
 import "core:c"
+import "core:fmt"
+import "core:net"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import driver "mimir_browser:driver"
 import bproc "mimir_browser:proc"
 
 @(test)
@@ -325,4 +329,182 @@ test_idle_timeout_auto_shutdown :: proc(t: ^testing.T) {
 	server_run(srv)
 	elapsed_ms := int(time.tick_since(t0) / time.Millisecond)
 	testing.expect(t, elapsed_ms >= 100 && elapsed_ms < 2000)
+}
+
+@(private = "file")
+Daemon_HTTP_Server :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	stop:     bool,
+}
+
+@(private = "file")
+daemon_http_server_proc :: proc(t: ^thread.Thread) {
+	srv := (^Daemon_HTTP_Server)(t.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+		_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
+		buf: [1024]u8
+		n, rerr := net.recv_tcp(sock, buf[:])
+		if rerr == nil && n > 0 {
+			body := `<!doctype html><html><head><meta charset="utf-8"><style>
+				:root { --d-brand: #0ea5e9; }
+				body { margin: 0; background: #fff; color: #111; }
+				#d-card { display: flex; gap: 8px; padding: 10px 14px; color: rgb(15, 23, 42); }
+				#d-low { color: #aaaaaa; background: #ffffff; font-size: 14px; }
+			</style></head><body>
+				<div id="d-card">Daemon Inspect Card</div>
+				<p id="d-low">Low contrast daemon sample</p>
+			</body></html>`
+			hdr := fmt.aprintf(
+				"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+				len(body),
+				allocator = context.allocator,
+			)
+			_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+			_, _ = net.send_tcp(sock, transmute([]u8)body)
+			delete(hdr, context.allocator)
+		}
+		net.close(sock)
+	}
+}
+
+@(test)
+test_live_daemon_inspect_and_audit_rpc :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	ep, _ := net.bound_endpoint(listener)
+	hsrv := Daemon_HTTP_Server{listener = listener, port = ep.port}
+	hth := thread.create(daemon_http_server_proc)
+	hth.data = &hsrv
+	thread.start(hth)
+	defer {
+		sync.atomic_store_explicit(&hsrv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = hsrv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(hth)
+		thread.destroy(hth)
+	}
+
+	tmp, _ := os.temp_directory(alloc)
+	defer delete(tmp, alloc)
+	ws, _ := filepath.join({tmp, "mimir-d-inspect-rpc"}, alloc)
+	defer {
+		_ = os.remove_all(ws)
+		delete(ws, alloc)
+	}
+	_ = os.remove_all(ws)
+
+	srv, serr := server_init(
+		Server_Config{
+			workspace_root = ws,
+			session_name   = "insp",
+			idle_timeout_s = 60,
+			ready_pipe_fd  = -1,
+			lazy_browser   = true,
+			browser_opts   = bproc.Chrome_Options{
+				browser_path       = disc.path,
+				sandbox            = .Auto,
+				startup_timeout_ms = 15_000,
+			},
+		},
+		alloc,
+	)
+	testing.expect_value(t, serr, Daemon_Error.None)
+	defer server_destroy(srv)
+
+	// Boot session and navigate to our local test page BEFORE starting IPC loop.
+	br, detail, berr := driver.browser_launch(srv.browser_opts, alloc)
+	delete(detail, alloc)
+	testing.expect_value(t, berr, driver.Driver_Error.None)
+	if berr != .None {
+		return
+	}
+	sess, sess_err := driver.session_create(br.cdp, driver.Session_Options{workspace_root = ws}, alloc)
+	testing.expect_value(t, sess_err, driver.Driver_Error.None)
+	if sess_err != .None {
+		driver.browser_close(br)
+		return
+	}
+	srv.browser = br
+	srv.session = sess
+
+	page_url := fmt.aprintf("http://127.0.0.1:%d/", hsrv.port, allocator = alloc)
+	defer delete(page_url, alloc)
+	testing.expect_value(t, driver.goto(srv.session, page_url, .Load, 10_000), driver.Driver_Error.None)
+
+	th := thread.create(server_thread_proc)
+	th.data = srv
+	thread.start(th)
+	defer {
+		server_request_stop(srv)
+		thread.join(th)
+		thread.destroy(th)
+	}
+
+	// 1. daemon_inspect (text + matched + vars)
+	r1, e1 := daemon_inspect(
+		srv.sock_path,
+		srv.token,
+		Inspect_Request{
+			selector = "#d-card",
+			props    = "display,gap,--d-brand",
+			matched  = true,
+			vars     = true,
+			format   = "text",
+		},
+		10_000,
+		alloc,
+	)
+	defer delete(r1, alloc)
+	testing.expect_value(t, e1, Daemon_Error.None)
+	testing.expect(t, strings.contains(r1, `"ok":true`))
+	testing.expect(t, strings.contains(r1, `display: flex`))
+	testing.expect(t, strings.contains(r1, `--d-brand: #0ea5e9`))
+
+	// 2. daemon_inspect (json)
+	r2, e2 := daemon_inspect(
+		srv.sock_path,
+		srv.token,
+		Inspect_Request{
+			selector = "#d-card",
+			matched  = true,
+			vars     = true,
+			format   = "json",
+		},
+		10_000,
+		alloc,
+	)
+	defer delete(r2, alloc)
+	testing.expect_value(t, e2, Daemon_Error.None)
+	testing.expect(t, strings.contains(r2, `"format":"json"`))
+	testing.expect(t, strings.contains(r2, `"id":"d-card"`))
+
+	// 3. daemon_audit (text + json) catches low contrast `#d-low`!
+	r3, e3 := daemon_audit(
+		srv.sock_path,
+		srv.token,
+		Audit_Request{checks = "contrast", format = "json"},
+		10_000,
+		alloc,
+	)
+	defer delete(r3, alloc)
+	testing.expect_value(t, e3, Daemon_Error.None)
+	testing.expect(t, strings.contains(r3, `"ok":true`))
+	testing.expect(t, strings.contains(r3, `"p#d-low"`))
 }

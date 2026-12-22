@@ -194,12 +194,14 @@ REGISTERED_COMMANDS := [15]Command_Meta{
 		id      = .Browser,
 		name    = "browser",
 		summary = "Control a persistent interactive Chrome-CDP daemon session for AI agents",
-		usage   = "mimir browser <start|run|snapshot|screenshot|status|stop> [args] [flags]",
+		usage   = "mimir browser <start|run|snapshot|screenshot|inspect|audit|status|stop> [args] [flags]",
 		details = "subcommands:\n" +
 			"  start [--session <name>] [--url <url>] [--browser <path>] [--headed|--headless] [--viewport <v>] [--idle-timeout <s>] [--no-sandbox <m>] [--json]\n" +
 			"  run [--session <name>] [--timeout-ms <N>] (--steps <json> | --file <path> | <action> [args...]) [--json]\n" +
-			"  snapshot [--session <name>] [--scope <sel>] [-i|--interactive-only] [--max-depth <N>] [--max-bytes <N>] [--json]\n" +
+			"  snapshot [--session <name>] [--scope <sel>] [-i|--interactive-only] [--diff] [--max-depth <N>] [--max-bytes <N>] [--json]\n" +
 			"  screenshot [--session <name>] [--out <path>] [--selector <sel>] [--full-page] [--format png|jpeg] [--quality <1..100>] [--json]\n" +
+			"  inspect <selector> [--props <preset|csv>] [--matched] [--vars] [--include-ua] [--session <name>] [--timeout-ms <N>] [--json]\n" +
+			"  audit [--selector <sel>] [--checks <csv>] [--session <name>] [--timeout-ms <N>] [--json]\n" +
 			"  status [--session <name>] [--json]\n" +
 			"  stop [--session <name>] [--json]\n" +
 			"flags:\n" +
