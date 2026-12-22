@@ -1,17 +1,23 @@
 #+vet explicit-allocators
 package mimir_cli
 
+import "core:fmt"
 import "core:mem"
+import "core:net"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import "core:unicode/utf8"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
+import bproc "mimir_browser:proc"
+import runner "mimir_browser:runner"
 import config "../config"
 import json "../json"
 
@@ -979,7 +985,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (8 files: 8 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 10 written, 0 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 3 written, 0 unchanged, 0 removed)\n",
 		)
 
@@ -999,6 +1005,10 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(map_md_path, alloc)
 		ref_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "refactor.md"}, alloc)
 		defer delete(ref_md_path, alloc)
+		test_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "test.md"}, alloc)
+		defer delete(test_md_path, alloc)
+		browser_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "browser.md"}, alloc)
+		defer delete(browser_md_path, alloc)
 		manifest_path, _ := os.join_path({proj, ".agents", "skills", "mimir", ".mimir-skill-manifest"}, alloc)
 		defer delete(manifest_path, alloc)
 
@@ -1042,13 +1052,23 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(ref_bytes, alloc)
 		testing.expect_value(t, string(ref_bytes), EMBEDDED_SKILL_FILES[7].content)
 
+		test_bytes, r4f := os.read_entire_file(test_md_path, alloc)
+		testing.expect_value(t, r4f, nil)
+		defer delete(test_bytes, alloc)
+		testing.expect_value(t, string(test_bytes), EMBEDDED_SKILL_FILES[8].content)
+
+		browser_bytes, r4g := os.read_entire_file(browser_md_path, alloc)
+		testing.expect_value(t, r4g, nil)
+		defer delete(browser_bytes, alloc)
+		testing.expect_value(t, string(browser_bytes), EMBEDDED_SKILL_FILES[9].content)
+
 		mf_bytes, r5 := os.read_entire_file(manifest_path, alloc)
 		testing.expect_value(t, r5, nil)
 		defer delete(mf_bytes, alloc)
 		testing.expect_value(
 			t,
 			string(mf_bytes),
-			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\n",
+			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\n",
 		)
 
 		// Verify embedded `odin-modern` skill files and manifest were provisioned identically.
@@ -1095,7 +1115,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (8 files: 0 written, 8 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 0 written, 10 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 	}
@@ -1112,7 +1132,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		t,
 		proj,
 		{".agents", "skills", "mimir", ".mimir-skill-manifest"},
-		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
+		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
 		alloc,
 	)
 
@@ -1124,7 +1144,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (8 files: 0 written, 8 unchanged, 1 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 0 written, 10 unchanged, 1 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 
@@ -1158,11 +1178,11 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			string(mf_bytes),
-			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\n",
+			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\n",
 		)
 	}
 
-	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 7 unchanged, 0 removed).
+	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 9 unchanged, 0 removed).
 	_write_file(t, proj, {".agents", "skills", "mimir", "SKILL.md"}, "# outdated old skill\n", alloc)
 	{
 		c := _run_capture({"skill", "sync"}, proj, alloc)
@@ -1171,7 +1191,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (8 files: 1 written, 7 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 1 written, 9 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 
@@ -1192,7 +1212,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (8 files: 8 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .claude/skills/mimir (10 files: 10 written, 0 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .claude/skills/odin-modern (3 files: 3 written, 0 unchanged, 0 removed)\n",
 		)
 
@@ -1231,7 +1251,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (8 files: 0 written, 8 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .claude/skills/mimir (10 files: 0 written, 10 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .claude/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 	}
@@ -1312,7 +1332,7 @@ test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (8 files: 8 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 10 written, 0 unchanged, 0 removed)\n" +
 				"ok: kept existing user Odin skill -> .agents/skills/odin\n",
 		)
 
@@ -1342,7 +1362,7 @@ test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (8 files: 8 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 10 written, 0 unchanged, 0 removed)\n" +
 				"ok: kept existing user Odin skill -> .agents/skills/odin-modern\n",
 		)
 
@@ -1370,7 +1390,7 @@ test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (8 files: 8 written, 0 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 10 written, 0 unchanged, 0 removed)\n",
 		)
 
 		m_path, _ := os.join_path({proj_no_odin, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
@@ -6639,4 +6659,613 @@ test_run_process_streaming_command_predicate :: proc(t: ^testing.T) {
 	testing.expect(t, !_is_streaming_command({"lint"}))
 	testing.expect(t, !_is_streaming_command({"verify"}))
 	testing.expect(t, !_is_streaming_command({"schema"}))
+}
+
+// =============================================================================
+// Track T6: `mimir test`, `mimir test e2e`, and `mimir browser` CLI Tests
+// =============================================================================
+
+@(test)
+test_test_and_browser_help_and_flag_validation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Global help lists both `test` and `browser`.
+	{
+		c := _run_capture({"--help"}, ".", alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "  test "))
+		testing.expect(t, strings.contains(c.stdout, "  browser "))
+	}
+
+	// 2. Per-command and per-subcommand `--help` invocations all succeed with exit 0.
+	help_cases := [?][]string{
+		{"test", "--help"},
+		{"help", "test"},
+		{"test", "e2e", "--help"},
+		{"test", "mutate", "--help"},
+		{"test", "fuzz", "--help"},
+		{"browser", "--help"},
+		{"help", "browser"},
+		{"browser", "start", "--help"},
+		{"browser", "run", "--help"},
+		{"browser", "snapshot", "--help"},
+		{"browser", "screenshot", "--help"},
+		{"browser", "status", "--help"},
+		{"browser", "stop", "--help"},
+	}
+	for hc in help_cases {
+		c := _run_capture(hc, ".", alloc)
+		testing.expectf(t, c.code == .Ok, "help %v expected exit 0, got %v (stderr=%q)", hc, c.code, c.stderr)
+		testing.expectf(t, len(c.stdout) > 20, "help %v expected non-empty stdout", hc)
+		_capture_destroy(&c)
+	}
+
+	// 3. Mutate & fuzz routing placeholders return Usage_Or_Config with crisp notice.
+	for sub in ([?]string{"mutate", "fuzz"}) {
+		c := _run_capture({"test", sub}, ".", alloc)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, sub))
+		_capture_destroy(&c)
+	}
+
+	// 4. Unit test flag validation rejects invalid flags & conflicting combinations with exit 2.
+	bad_test_cases := [?][]string{
+		{"test", "--base", "main"},
+		{"test", "--changed", "--base", "-inject"},
+		{"test", "--changed", "src/a.test.ts"},
+		{"test", "--coverage-provider", "bogus"},
+		{"test", "--runner", "bogus"},
+		{"test", "--timeout-ms", "0"},
+		{"test", "--timeout-ms", "abc"},
+		{"test", "--filter"},
+		{"test", "-t"},
+		{"test", "--unknown-flag"},
+		{"test", "--config", "/nonexistent/mimir.toml"},
+	}
+	for bc in bad_test_cases {
+		c := _run_capture(bc, ".", alloc)
+		testing.expectf(t, c.code == .Usage_Or_Config, "%v expected exit 2, got %v", bc, c.code)
+		testing.expectf(t, len(c.stderr) > 0, "%v expected error on stderr", bc)
+		_capture_destroy(&c)
+	}
+
+	// 5. E2E & browser flag validation + X9451 missing-browser fast fail -> exit 2.
+	bad_e2e_browser_cases := [?][]string{
+		{"test", "e2e", "--headed", "--headless"},
+		{"test", "e2e", "--steps", "[]", "a.e2e.toml"},
+		{"test", "e2e", "--viewport", "not-a-viewport"},
+		{"test", "e2e", "--no-sandbox", "invalid"},
+		{"test", "e2e", "--timeout-ms", "0"},
+		{"test", "e2e", "--steps", `{"unknown_key":1}`},
+		{"test", "e2e", "--browser", "/nonexistent/mimir-fake-chrome", "--steps", `[{"action":"goto","url":"about:blank"}]`},
+		{"browser"},
+		{"browser", "unknown-subcmd"},
+		{"browser", "start", "--headed", "--headless"},
+		{"browser", "start", "--idle-timeout", "5"},
+		{"browser", "start", "--no-sandbox", "bogus"},
+		{"browser", "start", "--browser", "/nonexistent/mimir-fake-chrome"},
+		{"browser", "run"},
+		{"browser", "run", "--steps", `[{"action":"reload"}]`, "reload"},
+		{"browser", "run", "unknown_action"},
+		{"browser", "screenshot", "--full-page", "--selector", "#a"},
+		{"browser", "screenshot", "--format", "gif"},
+		{"browser", "screenshot", "--quality", "200"},
+	}
+	for bc in bad_e2e_browser_cases {
+		c := _run_capture(bc, ".", alloc)
+		testing.expectf(t, c.code == .Usage_Or_Config, "%v expected exit 2, got %v (stderr=%q)", bc, c.code, c.stderr)
+		testing.expectf(t, len(c.stderr) > 0, "%v expected error on stderr", bc)
+		_capture_destroy(&c)
+	}
+
+	// Verify X9451 diagnostic code is surfaced on missing browser.
+	{
+		c := _run_capture({"test", "e2e", "--browser", "/nonexistent/mimir-fake-chrome", "--steps", `[{"action":"goto","url":"about:blank"}]`}, ".", alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "X9451"), "missing browser must emit X9451")
+	}
+
+	// 6. Verify `--no-sandbox` policy mapping to `browser_proc.Sandbox_Mode` (no inverted polarity!).
+	testing.expect_value(t, _map_no_sandbox_to_proc_mode(.Auto), bproc.Sandbox_Mode.Auto)
+	testing.expect_value(t, _map_no_sandbox_to_proc_mode(.Always), bproc.Sandbox_Mode.Never)
+	testing.expect_value(t, _map_no_sandbox_to_proc_mode(.Never), bproc.Sandbox_Mode.Always)
+
+	// 7. Verify browser shorthand builder produces valid strict DSL JSON for representative actions.
+	shorthand_cases := [?][]string{
+		{"goto", "http://127.0.0.1:5173/login"},
+		{"reload"},
+		{"back"},
+		{"forward"},
+		{"click", "role=button[name=\"Save\"]"},
+		{"fill", "#email", "a@b.com"},
+		{"type", "#search", "hello"},
+		{"press", "Enter", "#search"},
+		{"select", "#role", "admin"},
+		{"check", "#tos"},
+		{"uncheck", "#tos"},
+		{"wait", "50"},
+		{"wait", "#ready"},
+		{"eval", "document.title"},
+		{"viewport", "mobile"},
+		{"viewport", "1024x768"},
+		{"expect", "visible", "#banner"},
+		{"expect", "text_contains", "#msg", "ok"},
+		{"expect", "count", "li", "3"},
+		{"expect", "console_clean"},
+	}
+	for sc_args in shorthand_cases {
+		js, emsg, ok := _build_shorthand_step_json(sc_args, alloc)
+		testing.expectf(t, ok, "shorthand %v failed: %s", sc_args, emsg)
+		delete(emsg, alloc)
+		if ok {
+			parsed, pmsg, perr := runner.parse_scenario_json(js, alloc)
+			testing.expectf(t, perr == .None, "shorthand %v produced invalid DSL %q: %s", sc_args, js, pmsg)
+			delete(pmsg, alloc)
+			runner.scenario_destroy(&parsed)
+			delete(js, alloc)
+		}
+	}
+}
+
+@(test)
+test_unit_test_changed_scoping_and_escalation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-test-changed-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_write_file(
+		t,
+		tmp_dir,
+		{"mimir.toml"},
+		"[workspace]\n" +
+		"include = [\"src/**\"]\n" +
+		"ignore = [\".git/**\", \"node_modules/**\", \".mimir/**\"]\n" +
+		"respect_gitignore = true\n" +
+		"threads = 1\n" +
+		"\n" +
+		"[test]\n" +
+		"runner = \"node\"\n" +
+		"test_patterns = [\"**/*.test.*\"]\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		tmp_dir,
+		{"src", "math.mjs"},
+		"export function add(a, b) { return a + b; }\nexport function neverCalled(x) { return x * 2; }\n",
+		alloc,
+	)
+	_write_file(
+		t,
+		tmp_dir,
+		{"src", "math.test.mjs"},
+		"import test from 'node:test';\n" +
+		"import assert from 'node:assert/strict';\n" +
+		"import { add } from './math.mjs';\n" +
+		"test('adds', () => { assert.equal(add(2, 3), 5); });\n",
+		alloc,
+	)
+	_write_file(t, tmp_dir, {"src", "other.mjs"}, "export const x = 1;\n", alloc)
+	// Deliberate failure in unrelated test proves `--changed` genuinely skips unrelated tests
+	// AND proves escalation on `vitest.config.ts` genuinely triggers the full suite!
+	_write_file(
+		t,
+		tmp_dir,
+		{"src", "other.test.mjs"},
+		"import test from 'node:test';\n" +
+		"import assert from 'node:assert/strict';\n" +
+		"import { x } from './other.mjs';\n" +
+		"test('other fails on full suite', () => { assert.equal(x, 999); });\n",
+		alloc,
+	)
+	_write_file(t, tmp_dir, {"docs", "readme.md"}, "# Notes\n", alloc)
+
+	_run_git_cmd(t, tmp_dir, {"git", "init", "-q"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.email", "test@example.com"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.name", "Test"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "commit.gpgsign", "false"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "add", "."}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "init"}, alloc)
+
+	// 1. Clean working tree -> 0 affected test files -> exit 0.
+	{
+		c := _run_capture({"test", "--changed"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "test: pass (0 affected test files)"), "clean repo must report 0 affected test files")
+	}
+
+	// 2. Edit unrelated docs file -> 0 affected test files -> exit 0 (JSONL check).
+	_write_file(t, tmp_dir, {"docs", "readme.md"}, "# Updated Notes\n", alloc)
+	{
+		c := _run_capture({"test", "--changed", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, `"type":"test_summary"`))
+		testing.expect(t, strings.contains(c.stdout, `"status":"pass"`))
+		testing.expect(t, strings.contains(c.stdout, `"impacted_tests":[]`))
+	}
+
+	// 3. Edit `src/math.mjs` -> mimir map blast radius discovers ONLY `src/math.test.mjs`, runs it, passes (exit 0)!
+	//    Also enable `--coverage` to verify informative-only coverage + read-only map uncovered-export join (never fails exit 0!).
+	_write_file(
+		t,
+		tmp_dir,
+		{"src", "math.mjs"},
+		"export function add(a, b) { return Number(a) + Number(b); }\nexport function neverCalled(x) { return x * 2; }\n",
+		alloc,
+	)
+	{
+		c := _run_capture({"test", "--changed", "--coverage", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, `"status":"pass"`))
+		testing.expect(t, strings.contains(c.stdout, `"src/math.test.mjs"`), "blast radius must include src/math.test.mjs")
+		testing.expect(t, !strings.contains(c.stdout, `"src/other.test.mjs"`), "blast radius must exclude unrelated src/other.test.mjs")
+		testing.expect(t, strings.contains(c.stdout, `"type":"coverage_summary"`), "--coverage must emit coverage_summary JSONL")
+		testing.expect(t, strings.contains(c.stdout, `"map_joined":true`), "coverage must join read-only against index.v1.sqlite")
+		testing.expect(t, strings.contains(c.stdout, `"neverCalled"`), "coverage must report 0-hit exported symbol neverCalled")
+	}
+
+	// 4. Touch `vitest.config.ts` -> MUST escalate to full suite (`escalated:true`), hitting failing `other.test.mjs` -> exit 1!
+	_write_file(t, tmp_dir, {"vitest.config.ts"}, "export default {};\n", alloc)
+	{
+		c := _run_capture({"test", "--changed", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, `"escalated":true`), "vitest.config.ts edit must escalate to full suite")
+		testing.expect(t, strings.contains(c.stdout, `"config_or_manifest"`))
+	}
+}
+
+@(private = "file")
+_CLI_E2E_TEST_HTML :: `<!doctype html>
+<html>
+<head><title>Mimir CLI E2E Fixture</title></head>
+<body>
+  <h1>Mimir Interactive App</h1>
+  <label for="email">Email</label>
+  <input id="email" type="text" placeholder="Enter email" />
+  <button id="submit" type="button">Submit</button>
+  <p id="msg">idle</p>
+  <script>
+    document.getElementById('submit').addEventListener('click', () => {
+      const v = document.getElementById('email').value;
+      document.getElementById('msg').textContent = 'Hello ' + v;
+    });
+  </script>
+</body>
+</html>`
+
+@(private = "file")
+_CLI_Live_HTTP_Server :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	stop:     bool,
+}
+
+@(private = "file")
+_cli_live_http_server_proc :: proc(t: ^thread.Thread) {
+	srv := (^_CLI_Live_HTTP_Server)(t.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		req_buf: [2048]u8
+		n, rerr := net.recv_tcp(sock, req_buf[:])
+		if rerr == nil && n > 0 {
+			body := _CLI_E2E_TEST_HTML
+			hdr := fmt.aprintf(
+				"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+				len(body),
+				allocator = context.allocator,
+			)
+			_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+			_, _ = net.send_tcp(sock, transmute([]u8)body)
+			delete(hdr, context.allocator)
+		}
+		net.close(sock)
+	}
+}
+
+@(private = "file")
+_cli_daemon_thread_proc :: proc(t: ^thread.Thread) {
+	d := (^_Browser_Daemon)(t.data)
+	_browser_daemon_run(d, false)
+}
+
+@(test)
+test_live_test_e2e_cli_chrome_jsonl_and_no_leaks :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil, "listen loopback TCP")
+	if lerr != nil {
+		return
+	}
+	ep, eperr := net.bound_endpoint(listener)
+	testing.expect(t, eperr == nil)
+
+	http_srv := _CLI_Live_HTTP_Server{listener = listener, port = ep.port}
+	srv_th := thread.create(_cli_live_http_server_proc)
+	srv_th.data = &http_srv
+	thread.start(srv_th)
+	defer {
+		sync.atomic_store_explicit(&http_srv.stop, true, .Release)
+		_ = net.shutdown(http_srv.listener, .Both)
+		if wake_s, werr := net.dial_tcp_from_endpoint(
+			net.Endpoint{address = net.IP4_Loopback, port = http_srv.port},
+		); werr == nil {
+			net.close(wake_s)
+		}
+		net.close(http_srv.listener)
+		thread.join(srv_th)
+		thread.destroy(srv_th)
+	}
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-e2e-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	base_url := fmt.aprintf("http://127.0.0.1:%d", ep.port, allocator = alloc)
+	defer delete(base_url, alloc)
+
+	steps := `[` +
+		`{"action":"goto","url":"/"},` +
+		`{"action":"fill","selector":"#email","value":"alice@example.com"},` +
+		`{"action":"click","selector":"#submit"},` +
+		`{"action":"expect","assert":"text","selector":"#msg","text":"Hello alice@example.com"},` +
+		`{"action":"snapshot","interactive_only":true},` +
+		`{"action":"screenshot","out":"final.png"}` +
+		`]`
+
+	{
+		c := _run_capture({"test", "e2e", "--url", base_url, "--steps", steps, "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "expected exit 0, got %v (stderr=%q, stdout=%q)", c.code, c.stderr, c.stdout)
+
+		// Validate every JSONL line is strict RFC 8259 JSON and inspect summary & PNG artifact.
+		lines := strings.split(strings.trim_space(c.stdout), "\n", alloc)
+		defer delete(lines, alloc)
+		testing.expect(t, len(lines) >= 7, "expected 6 step lines + 1 summary line")
+
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte}), nil)
+		defer arena.destroy(&a)
+
+		saw_summary := false
+		run_dir_str := ""
+		for ln in lines {
+			arena.reset(&a)
+			sf := source.Source_File{text = ln}
+			pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
+			testing.expectf(t, !pr.has_errors && pr.doc != nil && pr.doc.has_root, "invalid JSONL line: %q", ln)
+			if obj, ok := json.value_object(&pr.doc.root); ok {
+				if typ, tok := json.object_get_string(obj, "type"); tok && typ == "summary" {
+					saw_summary = true
+					passed, _ := json.object_get_bool(obj, "passed")
+					psteps, _ := json.object_get_int(obj, "passed_steps")
+					tsteps, _ := json.object_get_int(obj, "total_steps")
+					rd, _ := json.object_get_string(obj, "run_dir")
+					testing.expect(t, passed)
+					testing.expect_value(t, psteps, i64(6))
+					testing.expect_value(t, tsteps, i64(6))
+					if len(rd) > 0 {
+						run_dir_str, _ = strings.clone(rd, alloc)
+					}
+				}
+			}
+		}
+		defer delete(run_dir_str, alloc)
+		testing.expect(t, saw_summary, "JSONL output must contain summary line")
+		testing.expect(t, len(run_dir_str) > 0 && os.is_directory(run_dir_str))
+
+		png_path, _ := os.join_path({run_dir_str, "final.png"}, alloc)
+		defer delete(png_path, alloc)
+		png_bytes, perr := os.read_entire_file(png_path, alloc)
+		testing.expect_value(t, perr, nil)
+		defer delete(png_bytes, alloc)
+		testing.expect(t, len(png_bytes) > 8 && png_bytes[0] == 0x89 && png_bytes[1] == 'P' && png_bytes[2] == 'N' && png_bytes[3] == 'G', "final.png must have valid PNG magic header")
+	}
+
+	// Failing scenario with `--no-screenshot-on-failure` -> exit 1 and NO failure png artifact!
+	{
+		fail_steps := `[{"action":"goto","url":"/"},{"action":"expect","assert":"text","selector":"#msg","text":"NOPE","timeout_ms":200}]`
+		c := _run_capture({"test", "e2e", "--url", base_url, "--steps", fail_steps, "--no-screenshot-on-failure", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, `"passed":false`))
+		testing.expect(t, !strings.contains(c.stdout, `"failure_screenshot"`), "--no-screenshot-on-failure must suppress failure screenshot")
+	}
+}
+
+@(test)
+test_live_browser_daemon_cli_workflow_and_teardown :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil, "listen loopback TCP")
+	if lerr != nil {
+		return
+	}
+	ep, eperr := net.bound_endpoint(listener)
+	testing.expect(t, eperr == nil)
+
+	http_srv := _CLI_Live_HTTP_Server{listener = listener, port = ep.port}
+	srv_th := thread.create(_cli_live_http_server_proc)
+	srv_th.data = &http_srv
+	thread.start(srv_th)
+	defer {
+		sync.atomic_store_explicit(&http_srv.stop, true, .Release)
+		_ = net.shutdown(http_srv.listener, .Both)
+		if wake_s, werr := net.dial_tcp_from_endpoint(
+			net.Endpoint{address = net.IP4_Loopback, port = http_srv.port},
+		); werr == nil {
+			net.close(wake_s)
+		}
+		net.close(http_srv.listener)
+		thread.join(srv_th)
+		thread.destroy(srv_th)
+	}
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-brw-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// 1. Before daemon starts, `mimir browser status` reports stopped (exit 0).
+	{
+		c := _run_capture({"browser", "status", "--session", "live-s1", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, `"running":false`))
+	}
+
+	// 2. Launch the real CLI daemon server on main thread (so Linux PR_SET_PDEATHSIG stays valid)
+	//    and run its IPC accept loop on a worker thread.
+	d, init_err := _browser_daemon_init(
+		_Browser_Daemon_Config{
+			workspace_root = tmp_dir,
+			session_name   = "live-s1",
+			viewport       = "1280x720",
+			idle_timeout_s = 60,
+			ready_pipe_fd  = -1,
+			browser_opts   = bproc.Chrome_Options{
+				browser_path = disc.path,
+				sandbox      = .Auto,
+				headed       = false,
+			},
+		},
+		alloc,
+	)
+	testing.expect(t, init_err == .None && d != nil, "browser daemon init must succeed")
+	if init_err != .None || d == nil {
+		return
+	}
+
+	chrome_pid := d.browser.chrome.child.pid
+	chrome_pgid := d.browser.chrome.child.pgid
+	sock_copy, _ := strings.clone(d.sock_path, alloc)
+	defer delete(sock_copy, alloc)
+	state_copy, _ := strings.clone(d.state_path, alloc)
+	defer delete(state_copy, alloc)
+
+	d_th := thread.create(_cli_daemon_thread_proc)
+	d_th.data = d
+	thread.start(d_th)
+
+	// 3. `mimir browser status` reports running + chrome up.
+	{
+		c := _run_capture({"browser", "status", "--session", "live-s1", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, `"running":true`))
+		testing.expect(t, strings.contains(c.stdout, `"browser_running":true`))
+	}
+
+	// 4. Stateful interactive sequence across separate `mimir browser run` calls:
+	//    goto -> fill -> click -> expect text (proves persistent BrowserContext!).
+	page_url := fmt.aprintf("http://127.0.0.1:%d/", ep.port, allocator = alloc)
+	defer delete(page_url, alloc)
+
+	{
+		c := _run_capture({"browser", "run", "--session", "live-s1", "goto", page_url}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "goto failed: stderr=%q stdout=%q", c.stderr, c.stdout)
+		testing.expect(t, strings.contains(c.stdout, "PASS"))
+	}
+	{
+		c := _run_capture({"browser", "run", "--session", "live-s1", "fill", "#email", "bob@mimir.dev"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "fill failed: stderr=%q stdout=%q", c.stderr, c.stdout)
+	}
+	{
+		c := _run_capture({"browser", "run", "--session", "live-s1", "click", "#submit"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "click failed: stderr=%q stdout=%q", c.stderr, c.stdout)
+	}
+	{
+		c := _run_capture({"browser", "run", "--session", "live-s1", "expect", "text", "#msg", "Hello bob@mimir.dev"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "expect failed: stderr=%q stdout=%q", c.stderr, c.stdout)
+	}
+
+	// 5. `mimir browser snapshot -i --json` returns compact A11y tree with `@e` refs.
+	{
+		c := _run_capture({"browser", "snapshot", "--session", "live-s1", "-i", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "snapshot failed: stderr=%q", c.stderr)
+		testing.expect(t, strings.contains(c.stdout, `"type":"snapshot"`))
+		testing.expect(t, strings.contains(c.stdout, "@e"), "snapshot must assign @eN interactive refs")
+		testing.expect(t, strings.contains(c.stdout, "Submit"))
+	}
+
+	// 6. `mimir browser screenshot --out page.png --json` saves a real PNG confined to workspace.
+	{
+		c := _run_capture({"browser", "screenshot", "--session", "live-s1", "--out", "page.png", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "screenshot failed: stderr=%q", c.stderr)
+		testing.expect(t, strings.contains(c.stdout, `"type":"screenshot"`))
+
+		shot_path, _ := os.join_path({tmp_dir, "page.png"}, alloc)
+		defer delete(shot_path, alloc)
+		png_bytes, perr := os.read_entire_file(shot_path, alloc)
+		testing.expect_value(t, perr, nil)
+		defer delete(png_bytes, alloc)
+		testing.expect(t, len(png_bytes) > 8 && png_bytes[0] == 0x89 && png_bytes[1] == 'P' && png_bytes[2] == 'N' && png_bytes[3] == 'G', "page.png must have valid PNG magic bytes")
+	}
+
+	// 7. `mimir browser stop` shuts down daemon IPC cleanly; join + destroy cleans Chrome & files!
+	{
+		c := _run_capture({"browser", "stop", "--session", "live-s1", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, `"stopped":true`))
+		testing.expect(t, strings.contains(c.stdout, `"was_running":true`))
+	}
+
+	thread.join(d_th)
+	thread.destroy(d_th)
+	_browser_daemon_destroy(d)
+
+	// 8. Verify ZERO lingering Chrome processes and ZERO lingering socket/state files!
+	testing.expect(t, !bproc.is_pid_alive(chrome_pid), "Chrome leader PID must be dead after stop")
+	if chrome_pgid > 1 {
+		testing.expect(t, !bproc.has_live_process_in_pgid(chrome_pgid, alloc), "zero lingering Chrome helper processes in PGID")
+	}
+	testing.expect(t, !os.exists(sock_copy), "daemon socket must be removed")
+	testing.expect(t, !os.exists(state_copy), "daemon state must be removed")
+
+	// 9. `mimir browser status` now cleanly reports stopped again.
+	{
+		c := _run_capture({"browser", "status", "--session", "live-s1"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "stopped"))
+	}
 }

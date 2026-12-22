@@ -1,0 +1,754 @@
+#+vet explicit-allocators
+package mimir_cli
+
+import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:slice"
+import "core:strconv"
+import "core:strings"
+import driver "mimir_browser:driver"
+import bproc "mimir_browser:proc"
+import runner "mimir_browser:runner"
+import config "../config"
+import workspace "../workspace"
+
+// =============================================================================
+// Shared Browser Config Mapping Helpers (reused by `cmd_browser.odin`)
+// =============================================================================
+
+@(private = "package", require_results)
+_parse_no_sandbox_flag :: proc "contextless" (val: string) -> (config.Test_E2E_No_Sandbox, bool) {
+	switch val {
+	case "auto":
+		return .Auto, true
+	case "always":
+		return .Always, true
+	case "never":
+		return .Never, true
+	}
+	return .Auto, false
+}
+
+// Map `[test.e2e].no_sandbox` / `--no-sandbox` policy to `browser_proc.Sandbox_Mode`:
+//   - .Auto   -> .Auto   (auto-detect container/root)
+//   - .Always -> .Never  (always pass --no-sandbox => Chrome sandbox disabled)
+//   - .Never  -> .Always (never pass --no-sandbox => Chrome sandbox enabled)
+@(private = "package", require_results)
+_map_no_sandbox_to_proc_mode :: proc "contextless" (m: config.Test_E2E_No_Sandbox) -> bproc.Sandbox_Mode {
+	switch m {
+	case .Auto:
+		return .Auto
+	case .Always:
+		return .Never
+	case .Never:
+		return .Always
+	}
+	return .Auto
+}
+
+@(private = "package", require_results)
+_no_sandbox_flag_name :: proc "contextless" (m: config.Test_E2E_No_Sandbox) -> string {
+	switch m {
+	case .Auto:
+		return "auto"
+	case .Always:
+		return "always"
+	case .Never:
+		return "never"
+	}
+	return "auto"
+}
+
+// =============================================================================
+// Command Entry: `mimir test e2e [files/dirs...] [flags]`
+// =============================================================================
+
+@(private = "package", require_results)
+_cmd_test_e2e :: proc(
+	args: []string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	explicit_cfg := ""
+	cli_url := ""
+	has_url := false
+	cli_steps := ""
+	has_steps := false
+	cli_browser := ""
+	flag_headed := false
+	flag_headless := false
+	cli_viewport := ""
+	has_viewport := false
+	flag_video := false
+	has_timeout := false
+	cli_timeout_ms := 0
+	flag_fail_console := false
+	flag_fail_network := false
+	flag_no_screenshot := false
+	has_no_sandbox := false
+	cli_no_sandbox := config.Test_E2E_No_Sandbox.Auto
+	json_mode := false
+	end_of_flags := false
+
+	pos_paths, pp_err := make([dynamic]string, 0, 8, allocator)
+	if pp_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(pos_paths)
+
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if !end_of_flags {
+			if arg == "--" {
+				end_of_flags = true
+				continue
+			}
+			if arg == "-h" || arg == "--help" {
+				return _write_test_e2e_help(io_ctx)
+			}
+			if arg == "--headed" {
+				flag_headed = true
+				continue
+			}
+			if arg == "--headless" {
+				flag_headless = true
+				continue
+			}
+			if arg == "--video" {
+				flag_video = true
+				continue
+			}
+			if arg == "--fail-on-console-error" {
+				flag_fail_console = true
+				continue
+			}
+			if arg == "--fail-on-network-error" {
+				flag_fail_network = true
+				continue
+			}
+			if arg == "--no-screenshot-on-failure" {
+				flag_no_screenshot = true
+				continue
+			}
+			if arg == "--json" {
+				json_mode = true
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--url"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--url' requires a non-empty URL")
+					return .Usage_Or_Config
+				}
+				cli_url = val
+				has_url = true
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--steps"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--steps' requires a non-empty JSON string")
+					return .Usage_Or_Config
+				}
+				cli_steps = val
+				has_steps = true
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--browser"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--browser' requires a non-empty executable path")
+					return .Usage_Or_Config
+				}
+				cli_browser = val
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--viewport"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--viewport' requires a preset (desktop|laptop|tablet|mobile) or WxH")
+					return .Usage_Or_Config
+				}
+				if _, _, _, _, vok := driver.parse_viewport_preset(val); !vok {
+					_write_err_line(io_ctx.stderr, "error: invalid '--viewport' value '", val, "' (expected desktop|laptop|tablet|mobile or WxH)")
+					return .Usage_Or_Config
+				}
+				cli_viewport = val
+				has_viewport = true
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--timeout-ms"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--timeout-ms' requires a positive integer")
+					return .Usage_Or_Config
+				}
+				parsed_ms, parse_ok := strconv.parse_int(val, 10)
+				if !parse_ok || parsed_ms <= 0 || parsed_ms > config.MAX_TEST_E2E_NAVIGATION_TIMEOUT_MS {
+					_write_err_line(io_ctx.stderr, "error: invalid '--timeout-ms' value '", val, "' (expected 1..300000)")
+					return .Usage_Or_Config
+				}
+				has_timeout = true
+				cli_timeout_ms = parsed_ms
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--no-sandbox"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--no-sandbox' requires one of: auto, always, never")
+					return .Usage_Or_Config
+				}
+				ns, nok := _parse_no_sandbox_flag(val)
+				if !nok {
+					_write_err_line(io_ctx.stderr, "error: invalid '--no-sandbox' value '", val, "' (expected: auto, always, never)")
+					return .Usage_Or_Config
+				}
+				has_no_sandbox = true
+				cli_no_sandbox = ns
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty file path")
+					return .Usage_Or_Config
+				}
+				explicit_cfg = val
+				continue
+			}
+			if len(arg) > 0 && arg[0] == '-' {
+				_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "' for 'test e2e'; run 'mimir test e2e --help'")
+				return .Usage_Or_Config
+			}
+		}
+
+		if _, app_err := append(&pos_paths, arg); app_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+	}
+
+	if flag_headed && flag_headless {
+		_write_err_line(io_ctx.stderr, "error: '--headed' and '--headless' cannot be combined")
+		return .Usage_Or_Config
+	}
+	if has_steps && len(pos_paths) > 0 {
+		_write_err_line(io_ctx.stderr, "error: '--steps' cannot be combined with positional scenario files/dirs")
+		return .Usage_Or_Config
+	}
+
+	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
+	cfg, has_disk_cfg, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	if cfg_code != .Ok {
+		return cfg_code
+	}
+	defer if has_disk_cfg {
+		config.config_destroy(&cfg)
+	}
+
+	e2e_cfg := cfg.test.e2e
+
+	// 1. Load and validate all scenarios BEFORE launching dev server or Chrome (fail-fast).
+	scenarios, sc_err := make([dynamic]runner.Scenario, 0, 8, allocator)
+	if sc_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer {
+		for &sc in scenarios {
+			runner.scenario_destroy(&sc)
+		}
+		delete(scenarios)
+	}
+
+	if has_steps {
+		sc, msg, perr := runner.parse_scenario_json(cli_steps, allocator)
+		if perr != .None {
+			if len(msg) > 0 {
+				_write_err_line(io_ctx.stderr, msg)
+				delete(msg, allocator)
+			} else {
+				_write_err_line(io_ctx.stderr, "error: invalid '--steps' JSON")
+			}
+			return .Usage_Or_Config
+		}
+		delete(msg, allocator)
+		if _, a_err := append(&scenarios, sc); a_err != .None {
+			runner.scenario_destroy(&sc)
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+	} else {
+		scenario_files, sf_err := make([dynamic]string, 0, 16, allocator)
+		if sf_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		defer {
+			for f in scenario_files {
+				delete(f, allocator)
+			}
+			delete(scenario_files)
+		}
+
+		if len(pos_paths) > 0 {
+			if code := _collect_e2e_explicit_paths(pos_paths[:], start_dir, &scenario_files, io_ctx, allocator); code != .Ok {
+				return code
+			}
+		} else {
+			if code := _discover_e2e_dir_scenarios(cfg.project_root, e2e_cfg.dir, e2e_cfg.pattern, &scenario_files, io_ctx, allocator); code != .Ok {
+				return code
+			}
+		}
+
+		if len(scenario_files) == 0 {
+			_write_err_line(io_ctx.stderr, "error: no E2E scenario files (*.e2e.toml / *.e2e.json) found")
+			return .Usage_Or_Config
+		}
+
+		for path in scenario_files {
+			sc, msg, lerr := runner.load_scenario_file(path, allocator)
+			if lerr != .None {
+				if len(msg) > 0 {
+					_write_err_line(io_ctx.stderr, path, ": ", msg)
+					delete(msg, allocator)
+				} else {
+					_write_err_line(io_ctx.stderr, "error: failed to load scenario '", path, "'")
+				}
+				return .Usage_Or_Config
+			}
+			delete(msg, allocator)
+			if len(sc.name) == 0 {
+				sc.name, _ = strings.clone(os.base(path), allocator)
+			}
+			if _, a_err := append(&scenarios, sc); a_err != .None {
+				runner.scenario_destroy(&sc)
+				_write_err_line(io_ctx.stderr, "error: out of memory")
+				return .IO_Error
+			}
+		}
+	}
+
+	// Apply effective viewport & optional --video wrapping to every scenario.
+	eff_viewport := cli_viewport if has_viewport else e2e_cfg.viewport
+	vw, vh := 1280, 720
+	if len(eff_viewport) > 0 {
+		if pw, ph, _, _, pok := driver.parse_viewport_preset(eff_viewport); pok {
+			vw = pw
+			vh = ph
+		}
+	}
+
+	for &sc in scenarios {
+		if has_viewport || len(sc.viewport) == 0 {
+			delete(sc.viewport, sc.allocator)
+			sc.viewport, _ = strings.clone(eff_viewport, sc.allocator)
+		}
+		if flag_video {
+			if !_wrap_scenario_with_video(&sc) {
+				_write_err_line(io_ctx.stderr, "error: out of memory")
+				return .IO_Error
+			}
+		}
+	}
+
+	// 2. Pre-discover Chrome/Chromium BEFORE starting any dev server so X9451 exits 2 immediately.
+	disc, derr := bproc.discover_browser(
+		bproc.Discover_Options{
+			cli_browser    = cli_browser,
+			config_browser = e2e_cfg.browser,
+		},
+		allocator,
+	)
+	if derr != .None {
+		if len(disc.error_msg) > 0 {
+			_write_err_line(io_ctx.stderr, disc.error_msg)
+		} else {
+			_write_err_line(io_ctx.stderr, "E[X9451] browser_not_found hint=\"install Chromium/Chrome or set --browser / MIMIR_BROWSER\"")
+		}
+		bproc.discover_result_destroy(&disc)
+		return .Usage_Or_Config
+	}
+	browser_bin, bb_err := strings.clone(disc.path, allocator)
+	bproc.discover_result_destroy(&disc)
+	if bb_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(browser_bin, allocator)
+
+	// 3. Managed dev-server lifecycle (when configured and not overridden to a different external URL).
+	eff_url := cli_url if has_url else e2e_cfg.url
+	dev_srv: ^bproc.Dev_Server
+	if len(e2e_cfg.start_command) > 0 && (!has_url || cli_url == e2e_cfg.url) {
+		ds, detail, ds_err := bproc.dev_server_start(
+			bproc.Dev_Server_Options{
+				url                = eff_url,
+				ready_path         = e2e_cfg.ready_path,
+				start_command      = e2e_cfg.start_command,
+				cwd                = cfg.project_root,
+				startup_timeout_ms = e2e_cfg.ready_timeout_ms,
+				reuse_existing     = e2e_cfg.reuse_existing_server,
+			},
+			allocator,
+		)
+		if ds_err != .None {
+			_write_err_line(io_ctx.stderr, "error: dev server failed to start for '", eff_url, "'")
+			if len(detail) > 0 {
+				_write_err_line(io_ctx.stderr, detail)
+				delete(detail, allocator)
+			}
+			return .Usage_Or_Config
+		}
+		delete(detail, allocator)
+		dev_srv = ds
+	}
+	defer if dev_srv != nil {
+		bproc.dev_server_stop(dev_srv)
+	}
+
+	// 4. Launch ONE shared Chrome process on the supervising main thread (each scenario runs in an isolated BrowserContext).
+	eff_headed := flag_headed if (flag_headed || flag_headless) else !e2e_cfg.headless
+	eff_no_sandbox := cli_no_sandbox if has_no_sandbox else e2e_cfg.no_sandbox
+
+	chrome_opts := bproc.Chrome_Options{
+		browser_path       = browser_bin,
+		sandbox            = _map_no_sandbox_to_proc_mode(eff_no_sandbox),
+		startup_timeout_ms = e2e_cfg.launch_timeout_ms,
+		viewport_width     = vw,
+		viewport_height    = vh,
+		headed             = eff_headed,
+	}
+
+	br, launch_detail, b_err := driver.browser_launch(chrome_opts, allocator)
+	if b_err != .None {
+		_write_err_line(io_ctx.stderr, "E[", driver.driver_error_code(b_err), "] failed to launch Chrome: ", launch_detail)
+		delete(launch_detail, allocator)
+		return .Usage_Or_Config
+	}
+	delete(launch_detail, allocator)
+	defer driver.browser_close(br)
+
+	// 5. Execute scenarios sequentially against shared Chrome (each in its own isolated BrowserContext).
+	eff_timeout := cli_timeout_ms if has_timeout else e2e_cfg.action_timeout_ms
+	eff_fail_console := flag_fail_console || e2e_cfg.fail_on_console_error
+	eff_fail_network := flag_fail_network || e2e_cfg.fail_on_network_error
+	eff_screenshot_on_failure := !flag_no_screenshot && e2e_cfg.screenshot_on_failure
+
+	passed_count := 0
+	failed_count := 0
+
+	for &sc in scenarios {
+		rr, rerr := runner.run_scenario(
+			&sc,
+			runner.Run_Options{
+				workspace_root        = cfg.project_root,
+				base_url_override     = eff_url,
+				existing_browser      = br,
+				default_timeout_ms    = eff_timeout,
+				max_runs              = e2e_cfg.max_runs,
+				fail_on_console_error = eff_fail_console,
+				fail_on_network_error = eff_fail_network,
+			},
+			allocator,
+		)
+		defer runner.run_result_destroy(&rr)
+
+		if !eff_screenshot_on_failure {
+			for &st in rr.steps {
+				if len(st.failure_screenshot) > 0 {
+					_ = os.remove(st.failure_screenshot)
+					delete(st.failure_screenshot, rr.allocator)
+					st.failure_screenshot = ""
+				}
+			}
+		}
+
+		if rerr == .None && rr.passed {
+			passed_count += 1
+		} else {
+			failed_count += 1
+		}
+
+		report := runner.format_report_jsonl(&rr, allocator) if json_mode else runner.format_report_text(&rr, allocator)
+		write_err := _write_str(io_ctx.stdout, report)
+		delete(report, allocator)
+		if write_err != .None {
+			return .IO_Error
+		}
+	}
+
+	if len(scenarios) > 1 {
+		if json_mode {
+			line := fmt.aprintf(
+				`{{"type":"e2e_summary","passed":%s,"scenarios_passed":%d,"scenarios_failed":%d,"scenarios_total":%d}}` + "\n",
+				"true" if failed_count == 0 else "false",
+				passed_count,
+				failed_count,
+				len(scenarios),
+				allocator = allocator,
+			)
+			defer delete(line, allocator)
+			if _write_str(io_ctx.stdout, line) != .None {
+				return .IO_Error
+			}
+		} else {
+			status_str := "pass" if failed_count == 0 else "fail"
+			line := fmt.aprintf(
+				"e2e: %s scenarios=%d/%d\n",
+				status_str,
+				passed_count,
+				len(scenarios),
+				allocator = allocator,
+			)
+			defer delete(line, allocator)
+			if _write_str(io_ctx.stdout, line) != .None {
+				return .IO_Error
+			}
+		}
+	}
+
+	return .Ok if failed_count == 0 else .Diag_Error
+}
+
+// =============================================================================
+// Scenario Discovery & Helpers
+// =============================================================================
+
+@(private = "file", require_results)
+_write_test_e2e_help :: proc(io_ctx: Run_IO) -> Exit_Code {
+	err := _write_str(
+		io_ctx.stdout,
+		"usage: mimir test e2e [files/dirs...] [flags]\n" +
+		"Run declarative TOML/JSON E2E scenarios via native Chrome-CDP.\n" +
+		"flags:\n" +
+		"  --url <url>                  Override base URL\n" +
+		"  --steps <json>               Run inline JSON step array or scenario object\n" +
+		"  --browser <path>             Explicit Chrome/Chromium binary path\n" +
+		"  --headed                     Run Chrome with visible window\n" +
+		"  --headless                   Run Chrome headless (default)\n" +
+		"  --viewport <preset|WxH>      desktop|laptop|tablet|mobile or WxH (default: 1280x720)\n" +
+		"  --video                      Record screencast (MP4 via ffmpeg or JPEG frames)\n" +
+		"  --timeout-ms <N>             Default step/action timeout in ms\n" +
+		"  --fail-on-console-error      Fail scenario on console.error or uncaught pageerror\n" +
+		"  --fail-on-network-error      Fail scenario on failed or 4xx/5xx HTTP responses\n" +
+		"  --no-screenshot-on-failure   Disable failure screenshot artifact capture\n" +
+		"  --no-sandbox <mode>          Chrome sandbox policy: auto|always|never\n" +
+		"  --config <path>              Explicit path to mimir.toml\n" +
+		"  --json                       Output strict RFC 8259 JSONL\n" +
+		"  -h, --help                   Show help\n",
+	)
+	return .IO_Error if err != .None else .Ok
+}
+
+@(private = "file", require_results)
+_is_e2e_scenario_filename :: proc(name: string) -> bool {
+	return strings.has_suffix(name, ".e2e.toml") || strings.has_suffix(name, ".e2e.json")
+}
+
+@(private = "file", require_results)
+_collect_e2e_explicit_paths :: proc(
+	raw_paths: []string,
+	start_dir: string,
+	out_files: ^[dynamic]string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	seen, s_err := make(map[string]struct{}, 16, allocator)
+	if s_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(seen)
+
+	for raw in raw_paths {
+		resolved, owned, ok := _resolve_path_from_dir(start_dir, raw, allocator)
+		if !ok {
+			_write_err_line(io_ctx.stderr, "error: failed to resolve path '", raw, "'")
+			return .IO_Error
+		}
+		defer if owned {
+			delete(resolved, allocator)
+		}
+		if !os.exists(resolved) {
+			_write_err_line(io_ctx.stderr, "error: E2E path not found: '", raw, "'")
+			return .Usage_Or_Config
+		}
+		if os.is_directory(resolved) {
+			if !_walk_e2e_dir(resolved, resolved, nil, &seen, out_files, allocator) {
+				_write_err_line(io_ctx.stderr, "error: failed to scan E2E directory '", raw, "'")
+				return .IO_Error
+			}
+		} else {
+			if _, dup := seen[resolved]; !dup {
+				cloned, cerr := strings.clone(resolved, allocator)
+				if cerr != .None {
+					_write_err_line(io_ctx.stderr, "error: out of memory")
+					return .IO_Error
+				}
+				seen[cloned] = {}
+				if _, a_err := append(out_files, cloned); a_err != .None {
+					delete(cloned, allocator)
+					_write_err_line(io_ctx.stderr, "error: out of memory")
+					return .IO_Error
+				}
+			}
+		}
+	}
+
+	if len(out_files^) > 1 {
+		slice.sort(out_files^[:])
+	}
+	return .Ok
+}
+
+@(private = "file", require_results)
+_discover_e2e_dir_scenarios :: proc(
+	project_root: string,
+	rel_dir: string,
+	patterns: []string,
+	out_files: ^[dynamic]string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	dir_path, owned, ok := _resolve_path_from_dir(project_root, rel_dir, allocator)
+	if !ok {
+		_write_err_line(io_ctx.stderr, "error: failed to resolve E2E directory '", rel_dir, "'")
+		return .IO_Error
+	}
+	defer if owned {
+		delete(dir_path, allocator)
+	}
+
+	if !os.is_directory(dir_path) {
+		_write_err_line(io_ctx.stderr, "error: E2E scenario directory not found: '", rel_dir, "' (pass scenario paths or '--steps <json>')")
+		return .Usage_Or_Config
+	}
+
+	glob_set, g_ok := workspace.glob_set_init(patterns, allocator)
+	if !g_ok {
+		_write_err_line(io_ctx.stderr, "error: invalid [test.e2e].pattern glob")
+		return .Usage_Or_Config
+	}
+	defer workspace.glob_set_destroy(&glob_set)
+
+	seen, s_err := make(map[string]struct{}, 16, allocator)
+	if s_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(seen)
+
+	if !_walk_e2e_dir(dir_path, dir_path, &glob_set, &seen, out_files, allocator) {
+		_write_err_line(io_ctx.stderr, "error: failed to scan E2E directory '", rel_dir, "'")
+		return .IO_Error
+	}
+	if len(out_files^) > 1 {
+		slice.sort(out_files^[:])
+	}
+	return .Ok
+}
+
+@(private = "file", require_results)
+_walk_e2e_dir :: proc(
+	base_dir: string,
+	cur_dir: string,
+	glob_set: ^workspace.Glob_Set,
+	seen: ^map[string]struct{},
+	out_files: ^[dynamic]string,
+	allocator: mem.Allocator,
+) -> bool {
+	entries, err := os.read_all_directory_by_path(cur_dir, allocator)
+	if err != nil {
+		return false
+	}
+	defer os.file_info_slice_delete(entries, allocator)
+
+	for fi in entries {
+		if len(fi.name) == 0 || fi.name == "." || fi.name == ".." {
+			continue
+		}
+		if fi.type == .Directory {
+			if fi.name == "node_modules" || fi.name == ".git" || fi.name == ".mimir" {
+				continue
+			}
+			child, jerr := os.join_path({cur_dir, fi.name}, allocator)
+			if jerr != .None {
+				return false
+			}
+			ok := _walk_e2e_dir(base_dir, child, glob_set, seen, out_files, allocator)
+			delete(child, allocator)
+			if !ok {
+				return false
+			}
+			continue
+		}
+		if fi.type != .Regular {
+			continue
+		}
+		full, jerr := os.join_path({cur_dir, fi.name}, allocator)
+		if jerr != .None {
+			return false
+		}
+		matched := false
+		if glob_set != nil {
+			rel := full
+			if len(base_dir) > 0 && strings.has_prefix(full, base_dir) {
+				rest := full[len(base_dir):]
+				for len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
+					rest = rest[1:]
+				}
+				rel = rest
+			}
+			matched = workspace.glob_set_matches(glob_set, rel, false)
+		} else {
+			matched = _is_e2e_scenario_filename(fi.name)
+		}
+		if !matched {
+			delete(full, allocator)
+			continue
+		}
+		if _, dup := seen[full]; dup {
+			delete(full, allocator)
+			continue
+		}
+		seen[full] = {}
+		if _, a_err := append(out_files, full); a_err != .None {
+			delete(full, allocator)
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_wrap_scenario_with_video :: proc(sc: ^runner.Scenario) -> bool {
+	if sc == nil || sc.allocator.procedure == nil {
+		return false
+	}
+	a := sc.allocator
+	new_steps, err := make([]runner.Step, len(sc.steps) + 2, a)
+	if err != .None {
+		return false
+	}
+	start_raw, e1 := strings.clone("record_start", a)
+	stop_raw, e2 := strings.clone("record_stop", a)
+	if e1 != .None || e2 != .None {
+		delete(start_raw, a)
+		delete(stop_raw, a)
+		delete(new_steps, a)
+		return false
+	}
+	new_steps[0] = runner.Step{
+		kind       = .Record_Start,
+		index      = 0,
+		action_raw = start_raw,
+	}
+	for i in 0 ..< len(sc.steps) {
+		new_steps[i + 1] = sc.steps[i]
+		new_steps[i + 1].index = i + 1
+	}
+	new_steps[len(sc.steps) + 1] = runner.Step{
+		kind       = .Record_Stop,
+		index      = len(sc.steps) + 1,
+		action_raw = stop_raw,
+	}
+	delete(sc.steps, a)
+	sc.steps = new_steps
+	return true
+}
