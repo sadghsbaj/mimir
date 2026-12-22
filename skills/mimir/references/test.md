@@ -83,6 +83,15 @@ Two target modes: **Mode A** (`file#exportName` — auto-lowers TS/JSDoc paramet
 | `--json` | bool | Emit strict RFC 8259 JSONL (`fuzz_summary`, `fuzz_target`, `fuzz_finding`, plus `mimir:diag`). |
 | `-h`, `--help` | bool | Print usage and exit `0`. |
 
+```ts
+// roundtrip.prop.ts — Mode B: zero library imports; exported fuzz*/prop* functions auto-lower TS types
+export function fuzzRoundtrip(s: string, n: number) {
+  if (JSON.parse(JSON.stringify(s)) !== s || (Number.isFinite(n) && n - n !== 0)) throw new Error("invariant");
+}
+export const propBounded = { params: [{ kind: "int", min: 0, max: 100 }, { kind: "string", maxLen: 32 }],
+  run(n: number, s: string) { if (n < 0 || n > 100 || s.length > 32) throw new Error("out of bounds"); } };
+```
+
 ### Declarative E2E Testing: `mimir test e2e`
 See [browser.md](./browser.md) for all `mimir test e2e` and `mimir browser` flags, 27 step kinds, 18 `expect` assertions, and locator grammar.
 
@@ -108,7 +117,7 @@ src/math.ts  L:80.0% (8/10)  B:50.0% (2/4)  F:66.7% (2/3)
 - **Unit test:** `test_failure`, `test_diagnostic`, `test_summary` (`status`, `runner`, `exit_code`, `timed_out`, `duration_ms`, `passed`, `failed`, `skipped`, `total`, `suites_*`, `report_valid`, optional `scope`).
 - **Coverage (`--coverage`):** `coverage_file` (lowest `line_pct` first: `file`, `lines`, `branches`, `functions`, `uncovered_lines`, `uncovered_functions`, `uncovered_exports`), `coverage_summary` (`provider`, `files_total`, `files_at_100`, `map_joined`, `lines`, `branches`, `functions`).
 - **Mutation (`test mutate`):** `mutate_mutant` (`id`, `hash`, `file`, `line`, `col`, `end_line`, `end_col`, `mutator`, `status`, `original`, `replacement`, `killing_test`, `duration_ms`, `tests`, `static_hit`, `from_cache`), `mutate_diagnostic`, `mutate_summary` (`ok`, `score`, `total`, `killed`, `timeout`, `survived`, `no_coverage`, `compile_error`, `runtime_error`, `ignored`, `pending`, `cache_hits`, `files`, `budget_truncated`, `dry_run_ms`, `duration_ms`).
-- **Fuzz (`test fuzz`):** `fuzz_summary` (`passed`, `seed`, `runs`, `edges`, `elapsed_ms`, `findings`), `fuzz_target`, `fuzz_finding` (`code`, `oracle`, `target`, `file`, `export`, `seed`, `args`, `error_name`, `error_message`, `stack`, `polluted_target`, `polluted_key`, `shrink_steps`, `crash_file`), plus `mimir:diag` records on engine/target errors.
+- **Fuzz (`test fuzz`):** `fuzz_summary` (`passed`, `seed`, `runs`, `edges`, `elapsed_ms`, `findings`), `fuzz_target`, `fuzz_finding` (`code`, `oracle`, `target`, `file`, `export`, `line`, `col`, `seed`, `args`, `error_name`, `error_message`, `stack`, `polluted_target`, `polluted_key`, `shrink_steps`, `crash_file`), plus `mimir:diag` records with exact export `at`/`loc` spans on findings and engine/target errors.
 
 ## 4. Exit Codes & Diagnostic Code Partitions
 

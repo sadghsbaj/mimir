@@ -12,6 +12,8 @@ import "core:strings"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
+import "mimir:source"
+import sp "mimir:span"
 import "mimir:str"
 import "mimir:syntax"
 import binder "mimir_check:binder"
@@ -525,6 +527,92 @@ interface Buffer extends Uint8Array {}
 }
 
 @(private = "file", require_results)
+_decl_node_span :: proc "contextless" (node: ast.Ast_Node) -> sp.Span {
+	#partial switch n in node {
+	case ^ast.Function_Node:
+		if n != nil {
+			if n.name != nil && sp.is_valid(n.name.span) {
+				return n.name.span
+			}
+			return n.span
+		}
+	case ^ast.Variable_Declarator:
+		if n != nil {
+			if bi, ok := n.binding.(^ast.Binding_Ident); ok && bi != nil && sp.is_valid(bi.span) {
+				return bi.span
+			}
+			return n.span
+		}
+	case ^ast.Class_Node:
+		if n != nil {
+			if n.name != nil && sp.is_valid(n.name.span) {
+				return n.name.span
+			}
+			return n.span
+		}
+	case ^ast.Export_Default_Declaration:
+		if n != nil {
+			#partial switch d in n.declaration {
+			case ^ast.Function_Node:
+				if d != nil {
+					if d.name != nil && sp.is_valid(d.name.span) {
+						return d.name.span
+					}
+					return d.span
+				}
+			case ^ast.Class_Node:
+				if d != nil {
+					if d.name != nil && sp.is_valid(d.name.span) {
+						return d.name.span
+					}
+					return d.span
+				}
+			}
+			return n.span
+		}
+	case ^ast.Export_Specifier:
+		if n != nil {
+			return n.span
+		}
+	}
+	return ast.node_span(node)
+}
+
+@(private = "file", require_results)
+_extract_symbol_location :: proc(
+	prog: ^program.Program,
+	sym: ^binder.Check_Symbol,
+) -> (
+	file_path: string,
+	decl_span: sp.Span,
+	line: u32,
+	col: u32,
+	ok: bool,
+) {
+	if prog == nil || sym == nil {
+		return "", sp.SPAN_NONE, 0, 0, false
+	}
+	decl_ref := sym.value_declaration
+	if decl_ref == binder.NODE_REF_NONE && len(sym.declarations) > 0 {
+		decl_ref = sym.declarations[0]
+	}
+	if decl_ref == binder.NODE_REF_NONE || decl_ref.file == binder.FILE_ID_NONE || int(decl_ref.file) >= len(prog.files) {
+		return "", sp.SPAN_NONE, 0, 0, false
+	}
+	meta := prog.files[decl_ref.file]
+	f := binder.get_file(&prog.pb, decl_ref.file)
+	if meta.sf == nil || f == nil || decl_ref.node == syntax.NODE_ID_NONE || int(decl_ref.node) >= len(f.nodes) {
+		return "", sp.SPAN_NONE, 0, 0, false
+	}
+	s := _decl_node_span(f.nodes[decl_ref.node])
+	if !sp.is_valid(s) {
+		return "", sp.SPAN_NONE, 0, 0, false
+	}
+	lc := source.offset_to_line_col(meta.sf, s.start)
+	return meta.path, s, lc.line + 1, lc.col_utf16 + 1, true
+}
+
+@(private = "file", require_results)
 _build_single_export_spec :: proc(
 	prog: ^program.Program,
 	chk: ^checker.Checker,
@@ -554,6 +642,7 @@ _build_single_export_spec :: proc(
 		return {}, false
 	}
 
+	orig_sym_id := sym_id
 	if resolved_alias, aok := binder.resolve_alias(&prog.pb, sym_id, true); aok && resolved_alias != binder.SYMBOL_ID_NONE {
 		sym_id = resolved_alias
 	}
@@ -565,9 +654,19 @@ _build_single_export_spec :: proc(
 		return {}, false
 	}
 
+	decl_file, decl_span, decl_line, decl_col, loc_ok := _extract_symbol_location(prog, sym)
+	if !loc_ok && orig_sym_id != sym_id {
+		orig_sym := binder.get_symbol(&prog.pb, binder.get_canonical_symbol(&prog.pb, orig_sym_id))
+		decl_file, decl_span, decl_line, decl_col, loc_ok = _extract_symbol_location(prog, orig_sym)
+	}
+	diag_span_same_file := decl_span if (loc_ok && decl_file == target_meta.path) else sp.Span{}
+
 	spec := Fuzz_Target_Spec{
-		allocator = allocator,
-		mode      = mode,
+		allocator   = allocator,
+		mode        = mode,
+		export_span = decl_span if loc_ok else sp.SPAN_NONE,
+		export_line = decl_line if loc_ok else 0,
+		export_col  = decl_col if loc_ok else 0,
 	}
 	if aerr := arena.init(&spec.arena, arena.Arena_Options{
 		mode         = .Growing_VM,
@@ -587,6 +686,11 @@ _build_single_export_spec :: proc(
 
 	a_alloc := arena.allocator(&spec.arena)
 	spec.file_path, _ = arena.alloc_string(&spec.arena, target_meta.path)
+	if loc_ok && len(decl_file) > 0 {
+		spec.decl_file_path, _ = arena.alloc_string(&spec.arena, decl_file)
+	} else {
+		spec.decl_file_path = spec.file_path
+	}
 	spec.export_name, _ = arena.alloc_string(&spec.arena, export_name)
 
 	rel_file := target_meta.path
@@ -624,7 +728,7 @@ _build_single_export_spec :: proc(
 			if emit_non_callable_err {
 				msg := fmt.aprintf("export '%s' in '%s' is not callable", export_name, target_meta.path, allocator = allocator)
 				defer delete(msg, allocator)
-				push_fuzz_diag(diags, DIAG_X_FUZZ_UNSUPPORTED_SIG, .Error, msg)
+				push_fuzz_diag(diags, DIAG_X_FUZZ_UNSUPPORTED_SIG, .Error, msg, span = diag_span_same_file)
 			}
 			return {}, false
 		}
@@ -651,7 +755,7 @@ _build_single_export_spec :: proc(
 						allocator = allocator,
 					)
 					defer delete(msg, allocator)
-					push_fuzz_diag(diags, DIAG_X_FUZZ_UNSUPPORTED_SIG, .Error, msg)
+					push_fuzz_diag(diags, DIAG_X_FUZZ_UNSUPPORTED_SIG, .Error, msg, span = diag_span_same_file)
 					return {}, false
 				}
 			}

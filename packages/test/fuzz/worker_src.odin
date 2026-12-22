@@ -22,6 +22,7 @@ const ObjHasOwn = Object.hasOwn;
 const ObjGetPrototypeOf = Object.getPrototypeOf;
 const ObjProtoIsPrototypeOf = Object.prototype.isPrototypeOf;
 const FnCall = Function.prototype.call;
+const StrCharCodeAt = String.prototype.charCodeAt;
 const ArrIsArray = Array.isArray;
 const ArrSlice = Array.prototype.slice;
 const MapCtor = Map;
@@ -101,6 +102,45 @@ function keyToSafeString(k) {
 	} catch {
 		return "<unprintable>";
 	}
+}
+
+function isAsciiJsIdent(s) {
+	if (typeof s !== "string" || s.length === 0) return false;
+	const c0 = FnCall.call(StrCharCodeAt, s, 0);
+	const ok0 =
+		(c0 >= 65 && c0 <= 90) ||
+		(c0 >= 97 && c0 <= 122) ||
+		c0 === 95 ||
+		c0 === 36;
+	if (!ok0) return false;
+	for (let i = 1; i < s.length; i++) {
+		const c = FnCall.call(StrCharCodeAt, s, i);
+		const ok =
+			(c >= 65 && c <= 90) ||
+			(c >= 97 && c <= 122) ||
+			(c >= 48 && c <= 57) ||
+			c === 95 ||
+			c === 36;
+		if (!ok) return false;
+	}
+	return true;
+}
+
+function formatProtoProp(protoName, key) {
+	if (isAsciiJsIdent(key)) {
+		return protoName + "." + key;
+	}
+	const safeKey = typeof key === "string" ? key : keyToSafeString(key);
+	let quoted;
+	try {
+		quoted = JsonStringify(safeKey);
+	} catch {
+		quoted = '""';
+	}
+	if (typeof quoted !== "string") {
+		quoted = '""';
+	}
+	return protoName + "[" + quoted + "]";
 }
 
 function readExact(fd, len) {
@@ -1153,7 +1193,7 @@ async function main() {
 					pollution = pol;
 					errInfo = {
 						name: "PrototypePollutionError",
-						message: "Mutated " + pol.target + "." + pol.key,
+						message: "Mutated " + formatProtoProp(pol.target, pol.key),
 						stack: "",
 					};
 					executed = i;

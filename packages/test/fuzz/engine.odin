@@ -1111,6 +1111,9 @@ _finalize_finding :: proc(
 		target_id        = strings.clone(spec.target_id, allocator) or_else "",
 		file_path        = strings.clone(spec.file_path, allocator) or_else "",
 		export_name      = strings.clone(spec.export_name, allocator) or_else "",
+		line             = spec.export_line,
+		col              = spec.export_col,
+		span             = spec.export_span,
 		oracle           = oracle,
 		diag_code        = dcode,
 		error_name       = strings.clone(final_err_name, allocator) or_else "",
@@ -1128,9 +1131,10 @@ _finalize_finding :: proc(
 
 	finding.crash_file = persist_crash_finding(eff.cache_dir, target_key, &finding, allocator)
 
+	diag_file := spec.decl_file_path if len(spec.decl_file_path) > 0 else spec.file_path
 	diag_msg := fmt.aprintf("%s triggered %s on %s", spec.target_id, oracle_name(oracle), finding.args_js, allocator = allocator)
-	sid := register_fuzz_diag_source(report, spec.file_path)
-	push_fuzz_diag(&report.diags, dcode, .Error, diag_msg, source_id = sid)
+	sid := register_fuzz_diag_source(report, diag_file)
+	push_fuzz_diag(&report.diags, dcode, .Error, diag_msg, source_id = sid, span = spec.export_span)
 	delete(diag_msg, allocator)
 
 	idx := len(report.findings)
@@ -1734,6 +1738,9 @@ _replay_crash_on_worker :: proc(
 		target_id       = strings.clone(spec.target_id, allocator) or_else "",
 		file_path       = strings.clone(spec.file_path, allocator) or_else "",
 		export_name     = strings.clone(spec.export_name, allocator) or_else "",
+		line            = spec.export_line,
+		col             = spec.export_col,
+		span            = spec.export_span,
 		oracle          = oracle,
 		diag_code       = dcode,
 		error_name      = strings.clone(err_name, allocator) or_else "",
@@ -1750,9 +1757,10 @@ _replay_crash_on_worker :: proc(
 	f_idx := len(report.findings)
 	_, _ = append(&report.findings, finding)
 
+	diag_file := spec.decl_file_path if len(spec.decl_file_path) > 0 else spec.file_path
 	msg := fmt.aprintf("repro still fails (%s) for %s on %s", oracle_name(oracle), spec.target_id, finding.args_js, allocator = allocator)
-	sid := register_fuzz_diag_source(report, spec.file_path)
-	push_fuzz_diag(&report.diags, dcode, .Error, msg, source_id = sid)
+	sid := register_fuzz_diag_source(report, diag_file)
+	push_fuzz_diag(&report.diags, dcode, .Error, msg, source_id = sid, span = spec.export_span)
 	delete(msg, allocator)
 
 	report.passed = false

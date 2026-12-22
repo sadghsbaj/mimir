@@ -104,6 +104,44 @@ _write_diag_code :: proc(w: io.Writer, code: diag.Diag_Code) -> io.Error {
 	return _write_u64(w, u64(code))
 }
 
+@(private = "file", require_results)
+_is_ascii_js_ident :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_' || c0 == '$') {
+		return false
+	}
+	for i := 1; i < len(s); i += 1 {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$') {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_write_proto_prop :: proc(w: io.Writer, proto_name, key: string) -> io.Error {
+	if err := _write_str(w, proto_name); err != .None {
+		return err
+	}
+	if _is_ascii_js_ident(key) {
+		if err := _write_str(w, "."); err != .None {
+			return err
+		}
+		return _write_str(w, key)
+	}
+	if err := _write_str(w, "["); err != .None {
+		return err
+	}
+	if err := _write_json_string(w, key); err != .None {
+		return err
+	}
+	return _write_str(w, "]")
+}
+
 // Write a compact, token-efficient, AI-agent-first text summary of a Fuzz_Report.
 @(require_results)
 format_fuzz_report :: proc(w: io.Writer, report: ^Fuzz_Report) -> io.Error {
@@ -247,13 +285,7 @@ format_fuzz_report :: proc(w: io.Writer, report: ^Fuzz_Report) -> io.Error {
 			if err := _write_str(w, "  polluted: "); err != .None {
 				return err
 			}
-			if err := _write_str(w, f.polluted_target); err != .None {
-				return err
-			}
-			if err := _write_str(w, "."); err != .None {
-				return err
-			}
-			if err := _write_str(w, f.polluted_key); err != .None {
+			if err := _write_proto_prop(w, f.polluted_target, f.polluted_key); err != .None {
 				return err
 			}
 			if err := _write_str(w, "\n"); err != .None {
@@ -444,6 +476,22 @@ format_fuzz_report_jsonl :: proc(w: io.Writer, report: ^Fuzz_Report) -> io.Error
 		}
 		if err := _write_json_string(w, f.export_name); err != .None {
 			return err
+		}
+		if f.line > 0 {
+			if err := _write_str(w, `,"line":`); err != .None {
+				return err
+			}
+			if err := _write_u64(w, u64(f.line)); err != .None {
+				return err
+			}
+			if f.col > 0 {
+				if err := _write_str(w, `,"col":`); err != .None {
+					return err
+				}
+				if err := _write_u64(w, u64(f.col)); err != .None {
+					return err
+				}
+			}
 		}
 		if err := _write_str(w, `,"seed":`); err != .None {
 			return err
