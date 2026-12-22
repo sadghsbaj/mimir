@@ -5,6 +5,7 @@ import "core:mem"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
+import sp "mimir:span"
 import config "../../config"
 
 // Diagnostic code partition for Mimir's native coverage-guided fuzzer (X19100..=X19199).
@@ -85,6 +86,9 @@ Fuzz_Finding :: struct {
 	target_id:        string,
 	file_path:        string,
 	export_name:      string,
+	line:             u32, // 1-based start line of exported target (0 if unavailable)
+	col:              u32, // 1-based UTF-16 start column of exported target (0 if unavailable)
+	span:             sp.Span,
 	oracle:           Fuzz_Oracle_Kind,
 	diag_code:        diag.Diag_Code,
 	error_name:       string,
@@ -206,7 +210,11 @@ Fuzz_Target_Spec :: struct {
 	allocator:             mem.Allocator,
 	target_id:             string,
 	file_path:             string,
+	decl_file_path:        string,
 	export_name:           string,
+	export_span:           sp.Span,
+	export_line:           u32, // 1-based start line (0 if unavailable)
+	export_col:            u32, // 1-based UTF-16 start column (0 if unavailable)
 	mode:                  Fuzz_Target_Mode,
 	is_descriptor_obj:     bool,
 	needs_runtime_schema:  bool,
@@ -287,9 +295,14 @@ fuzz_report_destroy :: proc(report: ^Fuzz_Report) {
 		for &f in report.findings {
 			fuzz_finding_destroy(&f, alloc)
 		}
-		for sf in report.diag_sources {
-			if len(sf.path) > 0 {
-				delete(sf.path, alloc)
+		for &sf in report.diag_sources {
+			if sf.allocator.procedure != nil {
+				source.destroy(&sf)
+			} else {
+				source.line_index_destroy(&sf.line_index)
+				if len(sf.path) > 0 {
+					delete(sf.path, alloc)
+				}
 			}
 		}
 	}

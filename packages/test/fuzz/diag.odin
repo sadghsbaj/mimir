@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package fuzz
 
+import "core:os"
 import "core:strings"
 import "mimir:diag"
 import "mimir:source"
@@ -70,7 +71,9 @@ oracle_from_name :: proc "contextless" (name: string) -> Fuzz_Oracle_Kind {
 	return .None
 }
 
-// Register a path-only Source_File on `report` so formatted diagnostics populate `"f":"<file_path>"`.
+// Register a Source_File on `report` so formatted diagnostics populate `"f":"<file_path>"`
+// and resolve real 1-based line:col locations from byte spans (falling back cleanly to a
+// path-only entry when the file does not exist or is not readable).
 @(require_results)
 register_fuzz_diag_source :: proc(report: ^Fuzz_Report, file_path: string) -> sp.Source_Id {
 	if report == nil || len(file_path) == 0 || report.allocator.procedure == nil {
@@ -88,13 +91,29 @@ register_fuzz_diag_source :: proc(report: ^Fuzz_Report, file_path: string) -> sp
 		}
 		report.diag_sources = srcs
 	}
+	id := sp.Source_Id(len(report.diag_sources))
+	if os.is_file(file_path) {
+		if sf, lerr := source.load_file(id, file_path, report.allocator); lerr == nil {
+			_ = source.line_index_ensure(&sf, report.allocator)
+			if _, aerr := append(&report.diag_sources, sf); aerr != .None {
+				source.destroy(&sf)
+				return sp.SOURCE_ID_NONE
+			}
+			return id
+		}
+	}
 	cloned, cerr := strings.clone(file_path, report.allocator)
 	if cerr != .None {
 		return sp.SOURCE_ID_NONE
 	}
-	id := sp.Source_Id(len(report.diag_sources))
-	if _, aerr := append(&report.diag_sources, source.Source_File{id = id, path = cloned}); aerr != .None {
-		delete(cloned, report.allocator)
+	fallback := source.Source_File{
+		id        = id,
+		path      = cloned,
+		allocator = report.allocator,
+		owns_path = true,
+	}
+	if _, aerr := append(&report.diag_sources, fallback); aerr != .None {
+		source.destroy(&fallback)
 		return sp.SOURCE_ID_NONE
 	}
 	return id
