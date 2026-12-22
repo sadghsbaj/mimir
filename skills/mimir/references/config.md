@@ -97,7 +97,7 @@ Unified configuration for test execution, coverage, AST mutation testing (`[test
 |---|---|---|---|
 | `include` | `glob[]` | `["src/**"]` | Source globs to mutate. |
 | `exclude` | `glob[]` | `["**/*.test.*", "**/*.spec.*", "**/__tests__/**", "**/*.d.ts", "**/*.config.*"]` | Globs excluded from mutation. |
-| `mutators` | `string[]` (non-empty) | `["all"]` | Mutator groups: `all`, `arithmetic`, `comparison`, `logical`, `boolean`, `unary`, `update`, `conditional`, `nullish`, `block`, `return`, `array`, `string`, `method` (invalid -> `X9109` with typo hint). |
+| `mutators` | `string[]` (non-empty) | `["all"]` | Mutator groups: `all`, `arithmetic`, `equality`, `logical`, `conditional`, `boolean`, `block`, `string`, `array`, `object`, `optional_chain`, `method_expr`, `assignment`, `update`, `regex`; optional leading `!` excludes a family (e.g. `"!block"`, `"!string"`); bare `"!"`, `"!all"`, unknown names, or sets resolving to empty fail with `X9109` (with typo hint). |
 | `budget` | `int[0..100000]` | `0` | Maximum mutants to test (`0` = unlimited). |
 | `timeout_ms` | `int[500..600000]` | `5000` | Base per-mutant timeout in milliseconds. |
 | `timeout_factor` | `int[1..20]` | `3` | Timeout multiplier applied to dry-run duration. |

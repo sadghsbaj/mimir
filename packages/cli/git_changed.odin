@@ -25,7 +25,7 @@ _Git_Changed_Options :: struct {
 	extra_escalation_files:         []string, // caller-supplied project-relative paths forcing full-run escalation
 	escalate_on_test_configs:       bool,     // also escalate on test/bundler configs, lockfiles, .env*, and test.setup_files
 	skip_workspace_include:         bool,     // when true, skip cfg.workspace.include filtering (still honors workspace.ignore)
-	preserve_changed_on_escalation: bool,     // when true, populate out_changed_rels with all seen in-root changed paths on escalation
+	preserve_changed_on_escalation: bool,     // when true, keep filtered (non-ignored, existing) changed paths in out_changed_rels on escalation
 }
 
 // Outcome of `_collect_git_changed_files`.
@@ -250,17 +250,10 @@ _collect_git_changed_files :: proc(
 
 	if res.escalated {
 		res.changed_files = len(seen_all)
-		clear(out_changed_rels)
-		if opts.preserve_changed_on_escalation {
-			for k in seen_all {
-				if _, a_err := append(out_changed_rels, k); a_err != .None {
-					_write_err_line(io_ctx.stderr, "error: out of memory")
-					return {}, .IO_Error
-				}
-			}
-			if len(out_changed_rels^) > 1 {
-				slice.sort(out_changed_rels^[:])
-			}
+		if !opts.preserve_changed_on_escalation {
+			clear(out_changed_rels)
+		} else if len(out_changed_rels^) > 1 {
+			slice.sort(out_changed_rels^[:])
 		}
 		return res, .Ok
 	}

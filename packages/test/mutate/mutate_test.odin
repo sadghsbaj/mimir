@@ -1,6 +1,7 @@
 package test_mutate
 
 import "core:fmt"
+import "core:io"
 import "core:mem"
 import "core:os"
 import "core:strings"
@@ -1143,12 +1144,15 @@ process.exit(0);
 	testing.expect(t, warm_worker_write_line(&w, req_kill), "send kill task")
 	rep_kill, st_kill := warm_worker_read_proto_line(&w, 5000, alloc)
 	testing.expect_value(t, st_kill, Warm_Read_Status.Ok)
-	mst_k, kt_k, _, ok_k := _parse_worker_mutant_reply(rep_kill, alloc)
+	mst_k, kt_k, em_k, _, ok_k := _parse_worker_mutant_reply(rep_kill, alloc)
 	delete(rep_kill, alloc)
 	testing.expect(t, ok_k, "parsed kill reply")
 	testing.expect_value(t, mst_k, Mutant_Status.Killed)
 	testing.expect_value(t, kt_k, "sut_assert")
 	delete(kt_k, alloc)
+	if len(em_k) > 0 {
+		delete(em_k, alloc)
+	}
 
 	// (b) Survive mutant (`n > 0` -> `n >= 0`) on the SAME warm worker!
 	req_surv := fmt.aprintf("%s%d%s", `{"id":`, id_survive, "}\n", allocator = alloc)
@@ -1156,12 +1160,15 @@ process.exit(0);
 	testing.expect(t, warm_worker_write_line(&w, req_surv), "send survive task")
 	rep_surv, st_surv := warm_worker_read_proto_line(&w, 5000, alloc)
 	testing.expect_value(t, st_surv, Warm_Read_Status.Ok)
-	mst_s, kt_s, _, ok_s := _parse_worker_mutant_reply(rep_surv, alloc)
+	mst_s, kt_s, em_s, _, ok_s := _parse_worker_mutant_reply(rep_surv, alloc)
 	delete(rep_surv, alloc)
 	testing.expect(t, ok_s, "parsed survive reply")
 	testing.expect_value(t, mst_s, Mutant_Status.Survived)
 	if len(kt_s) > 0 {
 		delete(kt_s, alloc)
+	}
+	if len(em_s) > 0 {
+		delete(em_s, alloc)
 	}
 
 	// (c) Infinite-loop mutant (`i++` -> `i--`) + orphan grandchild -> Timeout -> PGID kill -> ZERO zombies!
@@ -1192,10 +1199,13 @@ process.exit(0);
 	testing.expect(t, warm_worker_write_line(&w2, req_kill), "send task to respawned worker")
 	rep_k2, st_k2 := warm_worker_read_proto_line(&w2, 5000, alloc)
 	testing.expect_value(t, st_k2, Warm_Read_Status.Ok)
-	mst_k2, kt_k2, _, ok_k2 := _parse_worker_mutant_reply(rep_k2, alloc)
+	mst_k2, kt_k2, em_k2, _, ok_k2 := _parse_worker_mutant_reply(rep_k2, alloc)
 	delete(rep_k2, alloc)
 	testing.expect(t, ok_k2 && mst_k2 == .Killed, "respawned worker killed mutant")
 	delete(kt_k2, alloc)
+	if len(em_k2) > 0 {
+		delete(em_k2, alloc)
+	}
 
 	_ = warm_worker_write_line(&w2, `{"quit":true}` + "\n")
 	warm_worker_close(&w2)
@@ -1740,10 +1750,13 @@ process.exit(0);
 	testing.expect(t, warm_worker_write_line(&w, `{"id":7}` + "\n"), "write task")
 	rep, st := warm_worker_read_proto_line(&w, 5000, alloc)
 	testing.expect_value(t, st, Warm_Read_Status.Ok)
-	mst, kt, _, ok_rep := _parse_worker_mutant_reply(rep, alloc)
+	mst, kt, em, _, ok_rep := _parse_worker_mutant_reply(rep, alloc)
 	delete(rep, alloc)
 	testing.expect(t, ok_rep && mst == .Killed && kt == "dot_test", "P0-9 reply parsed cleanly after '.' write")
 	delete(kt, alloc)
+	if len(em) > 0 {
+		delete(em, alloc)
+	}
 
 	_ = warm_worker_write_line(&w, `{"quit":true}` + "\n")
 	// P0-7: Double close must be completely idempotent and leave host FD 0 intact!
@@ -1899,7 +1912,12 @@ test_redteam_generated_mjs_contracts_and_live_setup :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(cfg_s, "searchForWorkspaceRoot"), "P1-1 seeds server.fs.allow")
 	testing.expect(t, strings.contains(cfg_s, "fsModuleCache = false"), "disables fsModuleCache")
 
-	// P0-1, P0-3, P0-9, P1-2 in mutate-worker.mjs
+	// P0-1, P0-3, P0-9, P1-2, H1 Vitest 3.2.7 warm init in mutate-worker.mjs
+	testing.expect(t, strings.contains(wrk_s, "reporters: [{}]"), "H1 silent no-op inline reporter avoids DefaultReporter injection")
+	testing.expect(t, strings.contains(wrk_s, "await vitest.init()"), "H1 vitest.init() initializes reporters and specs cache")
+	testing.expect(t, strings.contains(wrk_s, "cache: false"), "H1 disables per-mutant results cache disk writes")
+	testing.expect(t, strings.contains(wrk_s, "error_message:"), "H1 emits error_message on runtime_error")
+	testing.expect(t, strings.contains(wrk_s, "process.exitCode = 0"), "H1 resets process.exitCode after failed runs")
 	testing.expect(t, strings.contains(wrk_s, "filesMap.clear()"), "P0-1 clears filesMap")
 	testing.expect(t, strings.contains(wrk_s, "idMap.clear()"), "P0-1 clears idMap")
 	testing.expect(t, strings.contains(wrk_s, "errorsSet.clear()"), "P0-1 clears errorsSet")
@@ -1965,4 +1983,146 @@ st.flush();
 	_, has_101 := cov.static_hits[101]
 	_, has_202 := cov.static_hits[202]
 	testing.expect(t, has_101 && has_202, "P0-2 BOTH file 1 (101) and file 2 (202) staticHits captured!")
+}
+
+// =============================================================================
+// 17. Hardening Track H1 Regressions: T7 P1-9 Negation Bug, Runtime_Error
+//     Formatting & io.Error Propagation, and `--changed` 0-Target Clean Pass
+// =============================================================================
+
+@(private = "file")
+_fail_writer_proc :: proc(
+	stream_data: rawptr,
+	mode: io.Stream_Mode,
+	p: []byte,
+	offset: i64,
+	whence: io.Seek_From,
+) -> (
+	n: i64,
+	err: io.Error,
+) {
+	_ = stream_data
+	_ = p
+	_ = offset
+	_ = whence
+	#partial switch mode {
+	case .Write:
+		return 0, .Short_Write
+	case .Query:
+		return io.query_utility({.Write})
+	}
+	return 0, .Empty
+}
+
+@(test)
+test_h1_mutator_negation_runtime_error_format_and_changed_zero_targets :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. T7 P1-9: Negating all explicitly selected families MUST NOT resurrect unselected families!
+	{
+		seq1 := [3]string{"arithmetic", "!arithmetic", "!equality"}
+		s1, b1, ok1 := resolve_mutator_set(seq1[:])
+		testing.expect(t, !ok1 && s1 == {} && b1 == "", "arithmetic,!arithmetic,!equality must fail with empty set")
+
+		seq2 := [2]string{"arithmetic", "!arithmetic"}
+		s2, b2, ok2 := resolve_mutator_set(seq2[:])
+		testing.expect(t, !ok2 && s2 == {} && b2 == "", "arithmetic,!arithmetic must fail with empty set")
+
+		seq3 := [1]string{"!block"}
+		s3, b3, ok3 := resolve_mutator_set(seq3[:])
+		testing.expect(t, ok3 && b3 == "" && s3 == (ALL_MUTATORS - {.Block}), "!block starts from ALL_MUTATORS")
+
+		seq4 := [3]string{"all", "!block", "!string"}
+		s4, b4, ok4 := resolve_mutator_set(seq4[:])
+		testing.expect(t, ok4 && b4 == "" && s4 == (ALL_MUTATORS - {.Block, .String}), "all,!block,!string excludes both")
+
+		seq5 := [1]string{"!all"}
+		_, b5, ok5 := resolve_mutator_set(seq5[:])
+		testing.expect(t, !ok5 && b5 == "!all", "!all rejected")
+
+		seq6 := [1]string{"!"}
+		_, b6, ok6 := resolve_mutator_set(seq6[:])
+		testing.expect(t, !ok6 && b6 == "!", "bare ! rejected")
+	}
+
+	// 2. `_parse_worker_mutant_reply` extracts `error_message` (and supports legacy `killing_test` fallback).
+	{
+		st, kt, em, dur, ok := _parse_worker_mutant_reply(
+			`{"id":1,"status":"runtime_error","killing_test":"","error_message":"worker boom","duration_ms":42}`,
+			alloc,
+		)
+		testing.expect(t, ok && st == .Runtime_Error && kt == "" && em == "worker boom" && dur == 42, "explicit error_message parsed")
+		delete(em, alloc)
+
+		st2, kt2, em2, _, ok2 := _parse_worker_mutant_reply(
+			`{"id":2,"status":"runtime_error","killing_test":"legacy err","duration_ms":10}`,
+			alloc,
+		)
+		testing.expect(t, ok2 && st2 == .Runtime_Error && kt2 == "" && em2 == "legacy err", "legacy fallback error_message parsed")
+		delete(em2, alloc)
+	}
+
+	// 3. `format_mutate_result` surfaces `runtime_error=<N>` + `RUNTIME_ERROR` lines + JSONL `error_message`,
+	//    and propagates `io.Error` when the underlying writer fails!
+	{
+		res: Mutate_Result
+		testing.expect(t, _mutate_result_init_arena(&res, alloc), "init res arena")
+		defer mutate_result_destroy(&res)
+
+		muts := [2]Mutant{
+			{id = 1, hash = 0x11, file_rel = "src/a.ts", line = 3, col = 5, mutator = "arithmetic", original = "a + b", replacement = "a - b", status = .Killed, killing_test = "adds"},
+			{id = 2, hash = 0x22, file_rel = "src/a.ts", line = 8, col = 9, mutator = "equality", original = "x < y", replacement = "x <= y", status = .Runtime_Error, error_message = "TypeError: boom\nstack"},
+		}
+		res.mutants = muts[:]
+		res.summary = compute_mutate_summary(res.mutants, files_analyzed = 1, duration_ms = 55)
+		res.ok = false
+
+		b_c, _ := strings.builder_make(0, 512, alloc)
+		defer strings.builder_destroy(&b_c)
+		err_c := format_mutate_result(strings.to_writer(&b_c), &res, false)
+		testing.expect_value(t, err_c, io.Error.None)
+		cs := strings.to_string(b_c)
+		testing.expect(t, strings.contains(cs, "runtime_error=1"), "compact summary surfaces runtime_error=1")
+		testing.expect(t, strings.contains(cs, "RUNTIME_ERROR src/a.ts:8:9 [equality] x < y -> x <= y (error=TypeError: boom stack)"), "compact lists RUNTIME_ERROR with single-line error_message")
+
+		b_j, _ := strings.builder_make(0, 512, alloc)
+		defer strings.builder_destroy(&b_j)
+		err_j := format_mutate_result(strings.to_writer(&b_j), &res, true)
+		testing.expect_value(t, err_j, io.Error.None)
+		js := strings.to_string(b_j)
+		testing.expect(t, strings.contains(js, `"error_message":"TypeError: boom\nstack"`), "JSONL includes error_message")
+		testing.expect(t, strings.contains(js, `"ok":false`), "JSONL summary emits ok:false")
+		testing.expect(t, strings.contains(js, `"runtime_error":1`), "JSONL summary emits runtime_error:1")
+
+		fail_w := io.Writer{procedure = _fail_writer_proc}
+		testing.expect_value(t, format_mutate_result(fail_w, &res, false), io.Error.Short_Write)
+		testing.expect_value(t, format_mutate_result(fail_w, &res, true), io.Error.Short_Write)
+	}
+
+	// 4. T7 P0-3: `changed_only = true` with 0 matching mutable targets returns clean ok=true summary (no X9421!).
+	{
+		tmp_dir := _make_temp_test_dir(t, "changed_zero", alloc)
+		defer {
+			_ = os.remove_all(tmp_dir)
+			delete(tmp_dir, alloc)
+		}
+		src_dir, _ := _join_path_alloc(tmp_dir, "src", alloc)
+		defer delete(src_dir, alloc)
+		testing.expect(t, os.make_directory_all(src_dir) == nil, "mkdir src")
+		a_path, _ := _join_path_alloc(tmp_dir, "src/a.ts", alloc)
+		defer delete(a_path, alloc)
+		testing.expect(t, os.write_entire_file(a_path, "export const v = 1 + 2;\n") == nil, "write a.ts")
+
+		opts := default_mutate_options()
+		opts.project_root = tmp_dir
+		opts.changed_only = true
+		docs_only := [1]string{"README.md"}
+		opts.changed_files = docs_only[:]
+		res := run_mutate(opts, alloc)
+		defer mutate_result_destroy(&res)
+		testing.expect(t, res.ok, "changed_only with 0 mutable targets must return ok=true")
+		testing.expect_value(t, len(res.diagnostics), 0)
+		testing.expect_value(t, res.summary.total, 0)
+		testing.expect_value(t, res.summary.files_analyzed, 0)
+	}
 }

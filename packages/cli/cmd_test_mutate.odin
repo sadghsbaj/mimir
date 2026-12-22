@@ -278,16 +278,24 @@ _cmd_test_mutate :: proc(
 		_write_err_line(io_ctx.stderr, "error: '--cache' and '--no-cache' cannot be combined")
 		return .Usage_Or_Config
 	}
+	if flag_dry_run && has_min_score {
+		_write_err_line(io_ctx.stderr, "error: '--dry-run' and '--min-score' cannot be combined")
+		return .Usage_Or_Config
+	}
 
 	// Validate mutators & globs fail-fast before config/sandbox work.
 	if len(mutators_list) > 0 {
 		if _, bad, mok := test_mutate.resolve_mutator_set(mutators_list[:]); !mok {
-			_write_err_line(
-				io_ctx.stderr,
-				"error: unknown mutator family '",
-				bad,
-				"' (valid: all, arithmetic, equality, logical, conditional, boolean, block, string, array, object, optional_chain, method_expr, assignment, update, regex)",
-			)
+			if len(bad) == 0 {
+				_write_err_line(io_ctx.stderr, "error: '--mutators' resolved to an empty mutator set")
+			} else {
+				_write_err_line(
+					io_ctx.stderr,
+					"error: unknown mutator family '",
+					bad,
+					"' (valid: all, arithmetic, equality, logical, conditional, boolean, block, string, array, object, optional_chain, method_expr, assignment, update, regex)",
+				)
+			}
 			return .Usage_Or_Config
 		}
 	}
@@ -391,16 +399,17 @@ _cmd_test_mutate :: proc(
 				return .Usage_Or_Config
 			}
 
-			if len(rel) > 0 {
-				owned_rel, o_err := arena.alloc_string(&scope_arena, rel)
-				if o_err != nil {
-					_write_err_line(io_ctx.stderr, "error: out of memory")
-					return .IO_Error
-				}
-				if _, a_err := append(&target_rels, owned_rel); a_err != .None {
-					_write_err_line(io_ctx.stderr, "error: out of memory")
-					return .IO_Error
-				}
+			// T7 P1-11: When `.` normalizes to `rel == ""`, pass `"."` explicitly so
+			// `discover_target_files` walks `norm_root` directly instead of falling back to `src/**`.
+			eff_rel := rel if len(rel) > 0 else "."
+			owned_rel, o_err := arena.alloc_string(&scope_arena, eff_rel)
+			if o_err != nil {
+				_write_err_line(io_ctx.stderr, "error: out of memory")
+				return .IO_Error
+			}
+			if _, a_err := append(&target_rels, owned_rel); a_err != .None {
+				_write_err_line(io_ctx.stderr, "error: out of memory")
+				return .IO_Error
 			}
 		}
 	}
@@ -452,15 +461,26 @@ _cmd_test_mutate :: proc(
 	res := test_mutate.run_mutate(opts, allocator)
 	defer test_mutate.mutate_result_destroy(&res)
 
-	test_mutate.format_mutate_result(io_ctx.stdout, &res, json_mode)
-
-	if !res.ok {
-		return _exit_code_for_mutate_result(&res)
+	// Never treat mutant execution crashes (`runtime_error > 0`) as ok.
+	if res.summary.runtime_error > 0 {
+		res.ok = false
 	}
 
-	if has_min_score && res.summary.has_score && res.summary.score < cli_min_score {
+	// T7 P1-6: Evaluate `--min-score` BEFORE formatting so JSONL `mutate_summary` emits
+	// `"ok":false` consistently with exit 1!
+	min_score_breached := res.ok && has_min_score && res.summary.has_score && res.summary.score < cli_min_score
+	if min_score_breached {
+		res.ok = false
+	}
+
+	if fmt_err := test_mutate.format_mutate_result(io_ctx.stdout, &res, json_mode); fmt_err != .None {
+		_write_err_line(io_ctx.stderr, "error: failed to write mutation testing output")
+		return .IO_Error
+	}
+
+	if min_score_breached {
 		msg := fmt.aprintf(
-			"error: mutation score %.1f%% is below --min-score %.1f%%",
+			"error: mutation score %.2f%% is below --min-score %.2f%%",
 			res.summary.score,
 			cli_min_score,
 			allocator = allocator,
@@ -468,6 +488,10 @@ _cmd_test_mutate :: proc(
 		_write_err_line(io_ctx.stderr, msg)
 		delete(msg, allocator)
 		return .Diag_Error
+	}
+
+	if !res.ok {
+		return _exit_code_for_mutate_result(&res)
 	}
 
 	return .Ok
@@ -484,6 +508,9 @@ _exit_code_for_mutate_result :: proc "contextless" (res: ^test_mutate.Mutate_Res
 	}
 	if res.ok {
 		return .Ok
+	}
+	if res.summary.runtime_error > 0 {
+		return .Diag_Error
 	}
 	if len(res.diagnostics) == 0 {
 		return .IO_Error

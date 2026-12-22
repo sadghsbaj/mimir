@@ -123,6 +123,7 @@ Mutant :: struct {
 	needs_stmt_semi:     bool,
 	status:              Mutant_Status,
 	killing_test:        string,
+	error_message:       string,
 	duration_ms:         i64,
 	covering_tests:      []string,
 	is_static_hit:       bool,

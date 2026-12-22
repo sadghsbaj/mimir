@@ -614,7 +614,7 @@ run_mutate :: proc(opts: Mutate_Options, alloc: mem.Allocator) -> Mutate_Result 
 
 	eff, bad_mut, eff_ok := _resolve_effective_options(opts)
 	if !eff_ok {
-		msg := fmt.aprintf("unknown mutator family '%s'", bad_mut, allocator = alloc)
+		msg := fmt.aprintf("unknown mutator family '%s'", bad_mut, allocator = alloc) if len(bad_mut) > 0 else strings.clone("mutator filter resolved to an empty mutator set", allocator = alloc)
 		defer delete(msg, alloc)
 		_append_mutate_diag(
 			&res,
@@ -656,7 +656,30 @@ run_mutate :: proc(opts: Mutate_Options, alloc: mem.Allocator) -> Mutate_Result 
 		alloc,
 	)
 	defer destroy_target_files(&targets, alloc)
-	if !tgt_ok || len(targets) == 0 {
+	if !tgt_ok {
+		_append_mutate_diag(
+			&res,
+			DIAG_X_MUTATE_NO_TARGETS,
+			"failed to discover mutable source targets",
+			"check [test.mutate] include/exclude globs or project_root permissions",
+			norm_root,
+		)
+		return res
+	}
+	if len(targets) == 0 {
+		// T7 P0-3: `--changed` matching 0 mutable targets (clean tree or only docs/configs/tests edited)
+		// is a clean passing 0-mutant run, not a usage/config error!
+		if opts.changed_only {
+			res.ok = true
+			res.summary = compute_mutate_summary(
+				nil,
+				0,
+				false,
+				i64(time.duration_milliseconds(time.tick_since(total_start))),
+				0,
+			)
+			return res
+		}
 		_append_mutate_diag(
 			&res,
 			DIAG_X_MUTATE_NO_TARGETS,
@@ -1035,7 +1058,6 @@ run_mutate :: proc(opts: Mutate_Options, alloc: mem.Allocator) -> Mutate_Result 
 		)
 	}
 
-	res.ok = true
 	res.summary = compute_mutate_summary(
 		res.mutants,
 		len(file_spans),
@@ -1043,6 +1065,22 @@ run_mutate :: proc(opts: Mutate_Options, alloc: mem.Allocator) -> Mutate_Result 
 		i64(time.duration_milliseconds(time.tick_since(total_start))),
 		dry_run_ms,
 	)
+	res.ok = res.summary.runtime_error == 0
+	if res.summary.runtime_error > 0 {
+		msg := fmt.aprintf(
+			"%d mutant(s) failed with runtime_error during worker execution",
+			res.summary.runtime_error,
+			allocator = alloc,
+		)
+		defer delete(msg, alloc)
+		_append_mutate_diag(
+			&res,
+			DIAG_X_MUTATE_WORKER_ERROR,
+			msg,
+			"inspect RUNTIME_ERROR mutants above for worker or test runner exceptions",
+			norm_root,
+		)
+	}
 	return res
 }
 
@@ -1380,7 +1418,7 @@ _run_mutant_on_warm_worker :: proc(
 
 	case .Ok:
 		defer delete(payload, alloc)
-		st, kt, dur, parsed_ok := _parse_worker_mutant_reply(payload, alloc)
+		st, kt, err_msg, dur, parsed_ok := _parse_worker_mutant_reply(payload, alloc)
 		if !parsed_ok {
 			warm_worker_kill_pgid(warm)
 			warm_worker_close(warm)
@@ -1389,10 +1427,16 @@ _run_mutant_on_warm_worker :: proc(
 		defer if len(kt) > 0 {
 			delete(kt, alloc)
 		}
+		defer if len(err_msg) > 0 {
+			delete(err_msg, alloc)
+		}
 		m.status = st
 		m.duration_ms = dur if dur > 0 else elapsed_ms
 		if len(kt) > 0 {
 			m.killing_test = _arena_clone_str_locked(&sh.arena_mu, sh.res._arena, kt)
+		}
+		if len(err_msg) > 0 {
+			m.error_message = _arena_clone_str_locked(&sh.arena_mu, sh.res._arena, err_msg)
 		}
 		return true
 
@@ -1461,6 +1505,15 @@ _run_mutant_fallback_vitest :: proc(
 		m.status = .No_Coverage
 	case .Runner_Error:
 		m.status = .Runtime_Error
+		err_src := "runner_error"
+		if len(res.diagnostics) > 0 && len(res.diagnostics[0].message) > 0 {
+			err_src = res.diagnostics[0].message
+		} else if len(res.stderr_tail) > 0 {
+			err_src = res.stderr_tail
+		} else if len(res.stdout_tail) > 0 {
+			err_src = res.stdout_tail
+		}
+		m.error_message = _arena_clone_str_locked(&sh.arena_mu, sh.res._arena, err_src)
 	}
 }
 
@@ -1502,6 +1555,7 @@ _parse_worker_mutant_reply :: proc(
 ) -> (
 	status: Mutant_Status,
 	killing_test: string,
+	error_message: string,
 	duration_ms: i64,
 	ok: bool,
 ) {
@@ -1511,7 +1565,7 @@ _parse_worker_mutant_reply :: proc(
 		reserve_size = 64 * mem.Kilobyte,
 		commit_size  = 16 * mem.Kilobyte,
 	}) != nil {
-		return .Runtime_Error, "", 0, false
+		return .Runtime_Error, "", "", 0, false
 	}
 	defer arena.destroy(&a)
 
@@ -1520,20 +1574,20 @@ _parse_worker_mutant_reply :: proc(
 		max_depth             = 32,
 	})
 	if parsed.has_errors || parsed.doc == nil || !parsed.doc.has_root {
-		return .Runtime_Error, "", 0, false
+		return .Runtime_Error, "", "", 0, false
 	}
 	obj, is_obj := json.value_object(&parsed.doc.root)
 	if !is_obj {
-		return .Runtime_Error, "", 0, false
+		return .Runtime_Error, "", "", 0, false
 	}
 
 	st_str, has_st := json.object_get_string(obj, "status")
 	if !has_st {
-		return .Runtime_Error, "", 0, false
+		return .Runtime_Error, "", "", 0, false
 	}
 	st, st_ok := mutant_status_from_string(st_str)
 	if !st_ok {
-		return .Runtime_Error, "", 0, false
+		return .Runtime_Error, "", "", 0, false
 	}
 
 	kt := ""
@@ -1543,6 +1597,17 @@ _parse_worker_mutant_reply :: proc(
 		}
 	}
 
+	em := ""
+	if em_raw, has_em := json.object_get_string(obj, "error_message"); has_em && len(em_raw) > 0 {
+		if cloned, cerr := strings.clone(em_raw, alloc); cerr == .None {
+			em = cloned
+		}
+	} else if st == .Runtime_Error && len(kt) > 0 {
+		// Backwards-compatibility if a custom/older worker placed runtime error text in `killing_test`.
+		em = kt
+		kt = ""
+	}
+
 	dur: i64 = 0
 	if d_i, ok_i := json.object_get_int(obj, "duration_ms"); ok_i {
 		dur = d_i
@@ -1550,7 +1615,7 @@ _parse_worker_mutant_reply :: proc(
 		dur = i64(d_f)
 	}
 
-	return st, kt, dur, true
+	return st, kt, em, dur, true
 }
 
 @(private = "file", require_results)
@@ -2153,6 +2218,8 @@ if (!createVitest) {
 let vitest = null;
 try {
 	// P0-3: Force isolate=true on warm worker too so static module state never leaks across mutants.
+	// Pass a silent no-op inline reporter [{}] (Vitest treats empty reporters: [] as unset and
+	// injects DefaultReporter!) and disable test-result disk cache writes on every mutant.
 	vitest = await createVitest('test', {
 		config: mutateConfigPath,
 		watch: false,
@@ -2161,8 +2228,14 @@ try {
 		maxWorkers: 1,
 		fileParallelism: false,
 		bail: 1,
-		reporters: [],
+		cache: false,
+		reporters: [{}],
 	});
+	// Initialize Vitest internal state, specifications cache, and reporter onInit(ctx) hooks
+	// (without init(), reporters have this.ctx === undefined and throw on this.ctx.logger!).
+	if (typeof vitest.init === 'function') {
+		await vitest.init();
+	}
 } catch (err) {
 	emitProto({ ready: false, reason: 'create_vitest_failed', error: String(err && err.message || err) });
 	process.exit(0);
@@ -2313,14 +2386,19 @@ for await (const rawLine of rl) {
 		emitProto({
 			id: mutantId,
 			status: 'runtime_error',
-			killing_test: String(err && err.message || err).slice(0, 160),
+			killing_test: '',
+			error_message: String(err && err.message || err).slice(0, 240),
 			duration_ms: Math.max(1, Math.round(performance.now() - startMs)),
 		});
+	} finally {
+		// Vitest sets process.exitCode = 1 on failed test runs; reset so clean shutdown exits 0.
+		process.exitCode = 0;
 	}
 }
 
 try {
 	await vitest.close();
 } catch {}
+process.exitCode = 0;
 process.exit(0);
 `

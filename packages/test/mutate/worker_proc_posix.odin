@@ -44,6 +44,28 @@ _child_err_exit :: proc "contextless" (err_fd: posix.FD, errno: posix.Errno) -> 
 }
 
 @(private = "file")
+_reap_pgid_children :: proc "contextless" (pgid: i64) {
+	if pgid <= 1 {
+		return
+	}
+	neg_pgid := posix.pid_t(-pgid)
+	status: c.int
+	for _ in 0 ..< 20 {
+		wpid := posix.waitpid(neg_pgid, &status, {.NOHANG})
+		if wpid < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			return
+		}
+		if wpid > 0 {
+			continue
+		}
+		_sleep_ms(5)
+	}
+}
+
+@(private = "file")
 _sleep_ms :: proc "contextless" (ms: c.int) {
 	if ms <= 0 {
 		return
@@ -539,7 +561,7 @@ _warm_worker_kill_platform :: proc(w: ^Warm_Worker_Proc, grace_ms: i64) {
 
 	if has_pgid {
 		_ = posix.kill(neg_pgid, .SIGKILL)
-		for _ in 0 ..< 20 {
+		for _ in 0 ..< 40 {
 			if !test_core.pgid_is_alive(w.pgid) {
 				break
 			}
@@ -558,6 +580,9 @@ _warm_worker_kill_platform :: proc(w: ^Warm_Worker_Proc, grace_ms: i64) {
 		}
 		break
 	}
+	if has_pgid {
+		_reap_pgid_children(w.pgid)
+	}
 	w.alive = false
 	w.pid = 0
 	w.pgid = 0
@@ -574,7 +599,7 @@ _warm_worker_close_platform :: proc(w: ^Warm_Worker_Proc) {
 	if w.alive && w.pid > 1 {
 		pid := posix.pid_t(w.pid)
 		deadline := time.tick_now()
-		grace := 300 * time.Millisecond
+		grace := 500 * time.Millisecond
 		exited := false
 		for {
 			sig_info: posix.siginfo_t
@@ -597,7 +622,15 @@ _warm_worker_close_platform :: proc(w: ^Warm_Worker_Proc) {
 		}
 		if exited {
 			if w.pgid > 1 {
-				_ = posix.kill(posix.pid_t(-w.pgid), .SIGKILL)
+				neg_pgid := posix.pid_t(-w.pgid)
+				_ = posix.kill(neg_pgid, .SIGKILL)
+				for _ in 0 ..< 40 {
+					if !test_core.pgid_is_alive(w.pgid) {
+						break
+					}
+					_ = posix.kill(neg_pgid, .SIGKILL)
+					_sleep_ms(5)
+				}
 			}
 			status: c.int
 			for {
@@ -606,6 +639,9 @@ _warm_worker_close_platform :: proc(w: ^Warm_Worker_Proc) {
 					continue
 				}
 				break
+			}
+			if w.pgid > 1 {
+				_reap_pgid_children(w.pgid)
 			}
 			_close_worker_pipes(w)
 			w.alive = false
