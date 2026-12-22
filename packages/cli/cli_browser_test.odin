@@ -1791,3 +1791,196 @@ ready_contains = "WRONG_APP_SHOULD_NOT_MATCH"
 		testing.expect(t, strings.contains(c.stderr, "ready_contains"))
 	}
 }
+
+@(test)
+test_cli_browser_inspect_audit_custom_cache_dir_and_max_issues :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-custom-cache-insp-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// 1. CLI help & validation checks (work even without Chrome!).
+	{
+		c_run_h := _hb_run_capture({"browser", "run", "--help"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c_run_h)
+		testing.expect_value(t, c_run_h.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_run_h.stdout, "|style|no_overflow"))
+
+		c_aud_h := _hb_run_capture({"browser", "audit", "--help"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c_aud_h)
+		testing.expect_value(t, c_aud_h.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_aud_h.stdout, "--max-issues"))
+
+		c_bad0 := _hb_run_capture({"browser", "audit", "--max-issues", "0", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c_bad0)
+		testing.expect_value(t, c_bad0.code, Exit_Code.Usage_Or_Config)
+		_hb_expect_browser_error_jsonl(t, c_bad0.stdout, "USAGE_ERROR", "1..500", alloc)
+
+		c_bad501 := _hb_run_capture({"browser", "audit", "--max-issues", "501", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c_bad501)
+		testing.expect_value(t, c_bad501.code, Exit_Code.Usage_Or_Config)
+		_hb_expect_browser_error_jsonl(t, c_bad501.stdout, "USAGE_ERROR", "1..500", alloc)
+	}
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	// Write mimir.toml with custom `[workspace].cache_dir = ".custom-cache"`!
+	cfg_path, _ := os.join_path({tmp_dir, "mimir.toml"}, alloc)
+	defer delete(cfg_path, alloc)
+	cfg_toml := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = false
+threads = 1
+cache_dir = ".custom-cache"
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_toml), nil)
+
+	Custom_Cache_HTTP :: struct {
+		listener: net.TCP_Socket,
+		port:     int,
+		stop:     bool,
+	}
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	ep, _ := net.bound_endpoint(listener)
+	hsrv := Custom_Cache_HTTP{listener = listener, port = ep.port}
+	hth := thread.create(proc(th: ^thread.Thread) {
+		s := (^Custom_Cache_HTTP)(th.data)
+		for !sync.atomic_load_explicit(&s.stop, .Acquire) {
+			sock, _, err := net.accept_tcp(s.listener)
+			if err != nil {
+				break
+			}
+			_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+			_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
+			buf: [1024]u8
+			n, rerr := net.recv_tcp(sock, buf[:])
+			if rerr == nil && n > 0 {
+				body := `<!doctype html><html><head><meta charset="utf-8"><style>
+					body { margin: 0; background: #fff; color: #111; font-family: sans-serif; }
+					#hero { display: flex; gap: 8px; }
+					#m1 { color: #bbbbbb; font-size: 14px; }
+					#m2 { color: #cccccc; font-size: 14px; }
+					#z1 { width: 0; height: 0; padding: 0; border: 0; overflow: hidden; }
+				</style></head><body>
+					<div id="hero">Custom Cache Hero</div>
+					<p id="m1">Low contrast one</p>
+					<p id="m2">Low contrast two</p>
+					<button id="z1" type="button"></button>
+				</body></html>`
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(body),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)body)
+				delete(hdr, context.allocator)
+			}
+			net.close(sock)
+		}
+	})
+	hth.data = &hsrv
+	thread.start(hth)
+	defer {
+		sync.atomic_store_explicit(&hsrv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = hsrv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(hth)
+		thread.destroy(hth)
+	}
+
+	d, init_detail, init_err := _browser_daemon_init(
+		_Browser_Daemon_Config{
+			workspace_root        = tmp_dir,
+			cache_dir             = ".custom-cache",
+			session_name          = "ccache",
+			viewport              = "1280x720",
+			idle_timeout_s        = 60,
+			action_timeout_ms     = 5000,
+			navigation_timeout_ms = 10_000,
+			expect_timeout_ms     = 3000,
+			ready_pipe_fd         = -1,
+			browser_opts          = bproc.Chrome_Options{
+				browser_path = disc.path,
+				sandbox      = .Auto,
+				headed       = false,
+			},
+		},
+		alloc,
+	)
+	delete(init_detail, alloc)
+	testing.expect(t, init_err == .None && d != nil)
+	if init_err != .None || d == nil {
+		return
+	}
+	d_th := thread.create(_hb_daemon_thread_proc)
+	d_th.data = d
+	thread.start(d_th)
+	defer {
+		_browser_daemon_request_stop(d)
+		thread.join(d_th)
+		thread.destroy(d_th)
+		_browser_daemon_destroy(d)
+	}
+
+	url := fmt.aprintf("http://127.0.0.1:%d/", hsrv.port, allocator = alloc)
+	defer delete(url, alloc)
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "ccache", "goto", url}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+
+	// 2. `mimir browser inspect` resolves daemon under `.custom-cache` seamlessly!
+	{
+		c := _hb_run_capture({"browser", "inspect", "#hero", "--session", "ccache"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "browser inspect with custom cache_dir failed: stdout=%s stderr=%s", c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, "target: <div#hero>"))
+		testing.expect(t, strings.contains(c.stdout, "display: flex"))
+	}
+
+	// 3. `mimir browser audit --max-issues 1` resolves daemon under `.custom-cache` AND honors `--max-issues 1`!
+	{
+		c := _hb_run_capture({"browser", "audit", "--max-issues", "1", "--session", "ccache", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "browser audit with custom cache_dir failed: stdout=%s stderr=%s", c.stdout, c.stderr)
+
+		a: arena.Arena
+		testing.expect(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) == nil)
+		defer arena.destroy(&a)
+		trimmed := strings.trim_space(c.stdout)
+		sf := source.Source_File{text = trimmed}
+		pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
+		testing.expect(t, !pr.has_errors && pr.doc != nil && pr.doc.has_root)
+		root_obj, rok := json.value_object(&pr.doc.root)
+		testing.expect(t, rok)
+		res_obj, res_ok := json.object_get_object(root_obj, "result")
+		testing.expect(t, res_ok)
+		tot, _ := json.object_get_int(res_obj, "total_issues")
+		trunc, _ := json.object_get_bool(res_obj, "truncated")
+		iss_arr, iok := json.object_get_array(res_obj, "issues")
+		testing.expect(t, iok)
+		testing.expect(t, tot >= 3)
+		testing.expect(t, trunc)
+		testing.expect_value(t, len(iss_arr), 1)
+	}
+
+	// 4. `.mimir` directory MUST NOT be created when `cache_dir = ".custom-cache"`!
+	mimir_dir, _ := os.join_path({tmp_dir, ".mimir"}, alloc)
+	defer delete(mimir_dir, alloc)
+	testing.expect(t, !os.exists(mimir_dir))
+}

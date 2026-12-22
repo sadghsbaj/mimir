@@ -270,10 +270,10 @@ check_expect_once :: proc(
 	allocator: mem.Allocator,
 	ignore_console_errors: []string = nil,
 	ignore_network_urls: []string = nil,
-) -> (passed: bool, hard_err: driver.Driver_Error, detail: string) {
+) -> (passed: bool, hard_err: driver.Driver_Error, detail: string, invertible: bool) {
 	switch st.expect_kind {
 	case .None:
-		return false, .Invalid_Argument, fmt.aprintf("invalid expect kind", allocator = allocator)
+		return false, .Invalid_Argument, fmt.aprintf("invalid expect kind", allocator = allocator), false
 
 	case .Visible:
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
@@ -284,12 +284,12 @@ check_expect_once :: proc(
 			if len(msg) == 0 {
 				msg = fmt.aprintf("locator %q failed: %s", st.selector, driver.driver_error_code(err), allocator = allocator)
 			}
-			return false, err, msg
+			return false, err, msg, false
 		}
 		if vis {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("expected %q to be visible", st.selector, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q to be visible", st.selector, allocator = allocator), true
 
 	case .Hidden:
 		cnt, cerr := driver.locator_count(s, st.selector, allocator)
@@ -299,20 +299,20 @@ check_expect_once :: proc(
 			if len(msg) == 0 {
 				msg = fmt.aprintf("locator %q failed: %s", st.selector, driver.driver_error_code(cerr), allocator = allocator)
 			}
-			return false, cerr, msg
+			return false, cerr, msg, false
 		}
 		if cerr == .None && cnt.count == 0 {
-			return true, .None, ""
+			return true, .None, "", true
 		}
 		if cerr == .None && cnt.count > 1 {
 			if len(cnt.disambiguation) > 0 {
 				driver.set_session_error(s, cnt.disambiguation)
-				return false, .Ambiguous_Locator, clone_opt(cnt.disambiguation, allocator)
+				return false, .Ambiguous_Locator, clone_opt(cnt.disambiguation, allocator), false
 			}
 			if len(s.last_error_detail) > 0 {
-				return false, .Ambiguous_Locator, clone_opt(s.last_error_detail, allocator)
+				return false, .Ambiguous_Locator, clone_opt(s.last_error_detail, allocator), false
 			}
-			return false, .Ambiguous_Locator, fmt.aprintf("ambiguous locator %q matched %d elements", st.selector, cnt.count, allocator = allocator)
+			return false, .Ambiguous_Locator, fmt.aprintf("ambiguous locator %q matched %d elements", st.selector, cnt.count, allocator = allocator), false
 		}
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
 		vis := err == .None && es.connected && es.visible
@@ -322,12 +322,12 @@ check_expect_once :: proc(
 			if len(msg) == 0 {
 				msg = fmt.aprintf("locator %q failed: %s", st.selector, driver.driver_error_code(err), allocator = allocator)
 			}
-			return false, err, msg
+			return false, err, msg, false
 		}
 		if !vis {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("expected %q to be hidden", st.selector, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q to be hidden", st.selector, allocator = allocator), true
 
 	case .Text, .Text_Contains:
 		if len(st.selector) == 0 {
@@ -338,16 +338,16 @@ check_expect_once :: proc(
 			)
 			if err != .None {
 				if is_hard_expect_error(err) {
-					return false, err, fmt.aprintf("failed to read body text: %s", driver.driver_error_code(err), allocator = allocator)
+					return false, err, fmt.aprintf("failed to read body text: %s", driver.driver_error_code(err), allocator = allocator), false
 				}
-				return false, .None, fmt.aprintf("failed to read body text", allocator = allocator)
+				return false, .None, fmt.aprintf("failed to read body text", allocator = allocator), false
 			}
 			defer delete(body, allocator)
 			ok := (body == st.text) if st.expect_kind == .Text else strings.contains(body, st.text)
 			if ok {
-				return true, .None, ""
+				return true, .None, "", true
 			}
-			return false, .None, fmt.aprintf("expected body text %q", st.text, allocator = allocator)
+			return false, .None, fmt.aprintf("expected body text %q", st.text, allocator = allocator), true
 		}
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
 		defer driver.element_state_destroy(&es)
@@ -357,59 +357,59 @@ check_expect_once :: proc(
 				if len(msg) == 0 {
 					msg = fmt.aprintf("locator %q failed: %s", st.selector, driver.driver_error_code(err), allocator = allocator)
 				}
-				return false, err, msg
+				return false, err, msg, false
 			}
-			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator), false
 		}
 		ok := (es.text == st.text) if st.expect_kind == .Text else strings.contains(es.text, st.text)
 		if ok {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("expected %q text %q, got %q", st.selector, st.text, es.text, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q text %q, got %q", st.selector, st.text, es.text, allocator = allocator), true
 
 	case .Value:
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
 		defer driver.element_state_destroy(&es)
 		if err != .None {
 			if is_hard_expect_error(err) {
-				return false, err, clone_opt(s.last_error_detail, allocator)
+				return false, err, clone_opt(s.last_error_detail, allocator), false
 			}
-			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator), false
 		}
 		if es.value == st.value {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("expected %q value %q, got %q", st.selector, st.value, es.value, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q value %q, got %q", st.selector, st.value, es.value, allocator = allocator), true
 
 	case .Checked, .Unchecked:
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
 		defer driver.element_state_destroy(&es)
 		if err != .None {
 			if is_hard_expect_error(err) {
-				return false, err, clone_opt(s.last_error_detail, allocator)
+				return false, err, clone_opt(s.last_error_detail, allocator), false
 			}
-			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator), false
 		}
 		want := st.expect_kind == .Checked
 		if es.checked == want {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("expected %q checked=%v, got %v", st.selector, want, es.checked, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q checked=%v, got %v", st.selector, want, es.checked, allocator = allocator), true
 
 	case .Enabled, .Disabled:
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
 		defer driver.element_state_destroy(&es)
 		if err != .None {
 			if is_hard_expect_error(err) {
-				return false, err, clone_opt(s.last_error_detail, allocator)
+				return false, err, clone_opt(s.last_error_detail, allocator), false
 			}
-			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator), false
 		}
 		want := st.expect_kind == .Enabled
 		if es.enabled == want {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("expected %q enabled=%v, got %v", st.selector, want, es.enabled, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q enabled=%v, got %v", st.selector, want, es.enabled, allocator = allocator), true
 
 	case .Count:
 		cnt, cerr := driver.locator_count(s, st.selector, allocator)
@@ -417,59 +417,59 @@ check_expect_once :: proc(
 		driver.locator_count_result_destroy(&cnt)
 		if cerr != .None {
 			if is_hard_expect_error(cerr) {
-				return false, cerr, clone_opt(s.last_error_detail, allocator)
+				return false, cerr, clone_opt(s.last_error_detail, allocator), false
 			}
-			return false, .None, fmt.aprintf("locator %q count failed", st.selector, allocator = allocator)
+			return false, .None, fmt.aprintf("locator %q count failed", st.selector, allocator = allocator), true
 		}
 		if c == st.count {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("expected %q count=%d, got %d", st.selector, st.count, c, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q count=%d, got %d", st.selector, st.count, c, allocator = allocator), true
 
 	case .Attr:
 		es, err := driver.read_element_state(s, st.selector, st.attr, allocator)
 		defer driver.element_state_destroy(&es)
 		if err != .None {
 			if is_hard_expect_error(err) {
-				return false, err, clone_opt(s.last_error_detail, allocator)
+				return false, err, clone_opt(s.last_error_detail, allocator), false
 			}
-			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator), false
 		}
 		if es.has_attr && (len(st.value) == 0 || es.attr == st.value) {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("expected %q attr %s=%q, got %q (present=%v)", st.selector, st.attr, st.value, es.attr, es.has_attr, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q attr %s=%q, got %q (present=%v)", st.selector, st.attr, st.value, es.attr, es.has_attr, allocator = allocator), true
 
 	case .URL, .URL_Contains:
 		u, err := driver.current_url(s, allocator)
 		if err != .None {
 			if is_hard_expect_error(err) {
-				return false, err, fmt.aprintf("failed to read URL: %s", driver.driver_error_code(err), allocator = allocator)
+				return false, err, fmt.aprintf("failed to read URL: %s", driver.driver_error_code(err), allocator = allocator), false
 			}
-			return false, .None, fmt.aprintf("failed to read URL", allocator = allocator)
+			return false, .None, fmt.aprintf("failed to read URL", allocator = allocator), false
 		}
 		defer delete(u, allocator)
 		ok := (u == st.url) if st.expect_kind == .URL else strings.contains(u, st.url)
 		if ok {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("expected URL %q, got %q", st.url, u, allocator = allocator)
+		return false, .None, fmt.aprintf("expected URL %q, got %q", st.url, u, allocator = allocator), true
 
 	case .Title, .Title_Contains:
 		title, err := driver.page_title(s, allocator)
 		if err != .None {
 			if is_hard_expect_error(err) {
-				return false, err, fmt.aprintf("failed to read title: %s", driver.driver_error_code(err), allocator = allocator)
+				return false, err, fmt.aprintf("failed to read title: %s", driver.driver_error_code(err), allocator = allocator), false
 			}
-			return false, .None, fmt.aprintf("failed to read title", allocator = allocator)
+			return false, .None, fmt.aprintf("failed to read title", allocator = allocator), false
 		}
 		defer delete(title, allocator)
 		want := st.text if len(st.text) > 0 else st.value
 		ok := (title == want) if st.expect_kind == .Title else strings.contains(title, want)
 		if ok {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("expected title %q, got %q", want, title, allocator = allocator)
+		return false, .None, fmt.aprintf("expected title %q, got %q", want, title, allocator = allocator), true
 
 	case .Eval_Truthy:
 		// B-P0-5: Free wrapped expression string on EVERY poll iteration (zero heap leak!).
@@ -482,15 +482,15 @@ check_expect_once :: proc(
 				if len(msg) == 0 {
 					msg = fmt.aprintf("eval(%s) failed: %s", st.expr, driver.driver_error_code(err), allocator = allocator)
 				}
-				return false, err, msg
+				return false, err, msg, false
 			}
-			return false, .None, fmt.aprintf("eval(%s) failed", st.expr, allocator = allocator)
+			return false, .None, fmt.aprintf("eval(%s) failed", st.expr, allocator = allocator), false
 		}
 		defer delete(val, allocator)
 		if val == "true" {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("expected eval(%s) to be truthy, got %q", st.expr, val, allocator = allocator)
+		return false, .None, fmt.aprintf("expected eval(%s) to be truthy, got %q", st.expr, val, allocator = allocator), true
 
 	case .Console_Clean:
 		con, exs, nets := driver.collect_session_telemetry_since(s, nil, allocator)
@@ -520,9 +520,9 @@ check_expect_once :: proc(
 			}
 		}
 		if err_cnt == 0 {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("console not clean: %d error(s), first=%q", err_cnt, first_msg, allocator = allocator)
+		return false, .None, fmt.aprintf("console not clean: %d error(s), first=%q", err_cnt, first_msg, allocator = allocator), true
 
 	case .Network_Ok:
 		con, exs, net_errs := driver.collect_session_telemetry_since(s, nil, allocator)
@@ -543,9 +543,9 @@ check_expect_once :: proc(
 			}
 		}
 		if bad_cnt == 0 {
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, fmt.aprintf("network errors: %d failed/4xx+ request(s), first=%s (status=%d)", bad_cnt, first_url, first_status, allocator = allocator)
+		return false, .None, fmt.aprintf("network errors: %d failed/4xx+ request(s), first=%s (status=%d)", bad_cnt, first_url, first_status, allocator = allocator), true
 
 	case .Style:
 		val, err := driver.read_computed_style_prop(s, st.selector, st.prop, 5000, allocator)
@@ -556,9 +556,9 @@ check_expect_once :: proc(
 				if len(msg) == 0 {
 					msg = fmt.aprintf("locator %q failed: %s", st.selector, driver.driver_error_code(err), allocator = allocator)
 				}
-				return false, err, msg
+				return false, err, msg, false
 			}
-			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator), false
 		}
 		ok := true
 		if len(st.value) > 0 && val != st.value {
@@ -568,7 +568,7 @@ check_expect_once :: proc(
 			ok = false
 		}
 		if ok {
-			return true, .None, ""
+			return true, .None, "", true
 		}
 		if len(st.value) > 0 && len(st.contains) > 0 {
 			return false, .None, fmt.aprintf(
@@ -579,12 +579,12 @@ check_expect_once :: proc(
 				st.contains,
 				val,
 				allocator = allocator,
-			)
+			), true
 		}
 		if len(st.value) > 0 {
-			return false, .None, fmt.aprintf("expected %q style %s=%q, got %q", st.selector, st.prop, st.value, val, allocator = allocator)
+			return false, .None, fmt.aprintf("expected %q style %s=%q, got %q", st.selector, st.prop, st.value, val, allocator = allocator), true
 		}
-		return false, .None, fmt.aprintf("expected %q style %s to contain %q, got %q", st.selector, st.prop, st.contains, val, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q style %s to contain %q, got %q", st.selector, st.prop, st.contains, val, allocator = allocator), true
 
 	case .No_Overflow:
 		axis := st.axis if len(st.axis) > 0 else "x"
@@ -596,17 +596,17 @@ check_expect_once :: proc(
 				if len(msg) == 0 {
 					msg = fmt.aprintf("locator %q failed: %s", st.selector, driver.driver_error_code(err), allocator = allocator)
 				}
-				return false, err, msg
+				return false, err, msg, false
 			}
-			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator), false
 		}
 		if ok {
 			delete(ov_detail, allocator)
-			return true, .None, ""
+			return true, .None, "", true
 		}
-		return false, .None, ov_detail
+		return false, .None, ov_detail, true
 	}
-	return false, .None, ""
+	return false, .None, "", true
 }
 
 exec_expect_auto_retry :: proc(
@@ -626,7 +626,7 @@ exec_expect_auto_retry :: proc(
 	}
 	last_detail := ""
 	for {
-		matched, hard_err, msg := check_expect_once(s, st, allocator, ignore_console_errors, ignore_network_urls)
+		matched, hard_err, msg, invertible := check_expect_once(s, st, allocator, ignore_console_errors, ignore_network_urls)
 		// B-P0-7: NEVER flip a hard error to `true` on `negate = true`!
 		if hard_err != .None {
 			delete(last_detail, allocator)
@@ -635,7 +635,8 @@ exec_expect_auto_retry :: proc(
 			}
 			return false, driver.driver_error_code(hard_err), msg
 		}
-		if st.negate {
+		// RT-3 P0-1: Only invert when the assertion evaluated a present target (never flip missing-element errors to PASS!).
+		if st.negate && invertible {
 			matched = !matched
 		}
 		if matched {

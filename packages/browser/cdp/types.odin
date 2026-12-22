@@ -123,6 +123,7 @@ Style_Sheet_Meta :: struct {
 	start_line:     i64,
 	start_column:   i64,
 	is_inline:      bool,
+	has_source_url: bool,
 }
 
 style_sheet_meta_destroy :: proc(m: ^Style_Sheet_Meta, allocator: mem.Allocator) {
@@ -134,6 +135,12 @@ style_sheet_meta_destroy :: proc(m: ^Style_Sheet_Meta, allocator: mem.Allocator)
 	delete(m.origin, allocator)
 	delete(m.title, allocator)
 	m^ = {}
+}
+
+Inflight_Request :: struct {
+	slot:        int,
+	frame_id:    string,
+	is_document: bool,
 }
 
 Session_Telemetry :: struct {
@@ -161,12 +168,13 @@ Session_Telemetry :: struct {
 	dialog_head:            int,
 	dialog_count:           int,
 
-	inflight_requests:      map[string]int, // requestId -> ring slot
+	inflight_requests:      map[string]Inflight_Request, // requestId -> ring slot + frame metadata
 	inflight_count:         i64,
 	last_network_ns:        i64,
 
 	style_sheets:           map[string]Style_Sheet_Meta, // styleSheetId -> header metadata (bounded at STYLESHEET_MAP_CAP)
 
+	main_frame_id:          string,
 	frame_navigated_seq:    u64,
 	load_event_fired:       bool,
 	dom_content_loaded:     bool,

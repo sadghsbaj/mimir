@@ -630,30 +630,35 @@ session_create :: proc(
 			}
 		}
 	} else if len(ws_root) > 0 {
-		cache_root := ""
-		if len(opts.cache_dir) > 0 {
-			if filepath.is_abs(opts.cache_dir) {
-				cache_root, _ = filepath.clean(opts.cache_dir, allocator)
-			} else if joined_c, cjerr := filepath.join({ws_root, opts.cache_dir}, allocator); cjerr == .None {
-				cache_root = joined_c
+		cache_rel := opts.cache_dir if len(opts.cache_dir) > 0 else ".mimir/cache"
+		cache_root, cerr := confine_path_to_workspace(ws_root, cache_rel, allocator)
+		if cerr != .None {
+			for &tab in tabs {
+				tab_info_destroy(&tab, allocator)
 			}
-		} else {
-			if joined_c, cjerr := filepath.join({ws_root, ".mimir", "cache"}, allocator); cjerr == .None {
-				cache_root = joined_c
+			delete(tabs)
+			delete(ref_tbl)
+			delete(ws_root, allocator)
+			delete(art_dir, allocator)
+			delete(testid_attr, allocator)
+			free(s, allocator)
+			close_target_raw(cdp_client, target_id, allocator)
+			dispose_browser_context_raw(cdp_client, browser_ctx_id, allocator)
+			delete(session_id, allocator)
+			delete(target_id, allocator)
+			delete(browser_ctx_id, allocator)
+			return nil, cerr
+		}
+		ensure_artifacts_gitignore(cache_root, allocator)
+		if joined, jerr := filepath.join({cache_root, "e2e", "downloads"}, allocator); jerr == .None {
+			if abs_d, aerr := os.get_absolute_path(joined, allocator); aerr == nil {
+				delete(joined, allocator)
+				downloads_dir = abs_d
+			} else {
+				downloads_dir = joined
 			}
 		}
-		if len(cache_root) > 0 {
-			ensure_artifacts_gitignore(cache_root, allocator)
-			if joined, jerr := filepath.join({cache_root, "e2e", "downloads"}, allocator); jerr == .None {
-				if abs_d, aerr := os.get_absolute_path(joined, allocator); aerr == nil {
-					delete(joined, allocator)
-					downloads_dir = abs_d
-				} else {
-					downloads_dir = joined
-				}
-			}
-			delete(cache_root, allocator)
-		}
+		delete(cache_root, allocator)
 	}
 
 	// P1-2: Track consumed download GUIDs in a set (seeded with pre-existing GUIDs) so out-of-order
@@ -946,7 +951,7 @@ session_close :: proc(s: ^Session) {
 	free(s, alloc)
 }
 
-// P1-6: Ensure synchronous idempotent `DOM.enable` has completed on an attached OOPIF child session
+// P1-6 + RT-3 P2-14: Ensure synchronous idempotent `DOM.enable` has completed on an attached OOPIF child session
 // before issuing the first `DOM.*` RPC (prevents race with async `Child_Frame_Attach`).
 @(private)
 ensure_child_dom_enabled :: proc(s: ^Session, target_session_id: string) {
@@ -957,10 +962,49 @@ ensure_child_dom_enabled :: proc(s: ^Session, target_session_id: string) {
 		return
 	}
 	res, err := cdp.call(s.cdp, target_session_id, "DOM.enable", "{}", 3000, s.allocator)
-	cdp.call_result_destroy(&res)
+	defer cdp.call_result_destroy(&res)
 	if err == .None && res.ok {
 		if k, kerr := strings.clone(target_session_id, s.allocator); kerr == .None {
 			s.enabled_child_dom_sessions[k] = {}
+		}
+	}
+}
+
+@(private = "file")
+remove_cached_session_id :: proc(m: ^map[string]struct{}, sid: string, allocator: mem.Allocator) {
+	if m == nil || len(sid) == 0 {
+		return
+	}
+	found_k := ""
+	found := false
+	for k in m {
+		if k == sid {
+			found_k = k
+			found = true
+			break
+		}
+	}
+	if found {
+		delete_key(m, found_k)
+		delete(found_k, allocator)
+	}
+}
+
+// RT-3 P2-14: Prune closed tab and attached OOPIF child session IDs from per-session domain enable caches.
+// Must be called BEFORE `cdp.child_frames_remove_for_parent(s.cdp, parent_session_id)`.
+@(private = "file")
+prune_session_domain_caches :: proc(s: ^Session, parent_session_id: string) {
+	if s == nil || len(parent_session_id) == 0 {
+		return
+	}
+	remove_cached_session_id(&s.enabled_css_sessions, parent_session_id, s.allocator)
+	remove_cached_session_id(&s.enabled_child_dom_sessions, parent_session_id, s.allocator)
+	if s.cdp != nil {
+		children := cdp.child_frames_for_parent(s.cdp, parent_session_id, s.allocator)
+		defer cdp.child_frame_sessions_destroy(children, s.allocator)
+		for cf in children {
+			remove_cached_session_id(&s.enabled_css_sessions, cf.session_id, s.allocator)
+			remove_cached_session_id(&s.enabled_child_dom_sessions, cf.session_id, s.allocator)
 		}
 	}
 }
@@ -2079,6 +2123,7 @@ sync_tabs_from_cdp :: proc(s: ^Session) {
 					mock_state_destroy(s)
 				}
 				archive_tab_telemetry(s, closing_sid)
+				prune_session_domain_caches(s, closing_sid)
 				cdp.child_frames_remove_for_parent(s.cdp, closing_sid)
 				cdp.session_telemetry_remove(s.cdp, closing_sid)
 			}
@@ -2410,6 +2455,7 @@ close_tab :: proc(s: ^Session) -> Driver_Error {
 	}
 	close_target_raw(s.cdp, closing.target_id, s.allocator)
 	if closing.attached && len(closing.session_id) > 0 {
+		prune_session_domain_caches(s, closing.session_id)
 		cdp.child_frames_remove_for_parent(s.cdp, closing.session_id)
 		cdp.session_telemetry_remove(s.cdp, closing.session_id)
 	}
@@ -2516,10 +2562,10 @@ wait_for_load_state :: proc(
 	if wait_until == .Network_Idle {
 		for {
 			nav_seq, load_fired, dcl_fired, life_idle := cdp.session_nav_state(s.cdp, s.session_id)
-			if life_idle {
+			if life_idle && nav_seq > prev_nav_seq && (dcl_fired || load_fired) && cdp.session_is_network_idle(s.cdp, s.session_id, 0) {
 				return .None
 			}
-			if dcl_fired || load_fired {
+			if nav_seq > prev_nav_seq && (dcl_fired || load_fired) {
 				break
 			}
 			if nav_seq > prev_nav_seq {
