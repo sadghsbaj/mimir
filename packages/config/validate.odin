@@ -2738,8 +2738,10 @@ _validate_mutators_array :: proc(cfg: ^Config, val: ^toml.Value) -> ([]string, b
 		return nil, false
 	}
 
-	MUTATOR_EXPECTED :: `"all"|"arithmetic"|"equality"|"logical"|"conditional"|"boolean"|"block"|"string"|"array"|"object"|"optional_chain"|"method_expr"|"assignment"|"update"|"regex"`
-	ALL_MUTATOR_BITS :: u32((1 << 14) - 1)
+	#assert(len(TEST_MUTATOR_GROUP_VALUES) == 18)
+	MUTATOR_FAMILY_COUNT :: len(TEST_MUTATOR_GROUP_VALUES) - 1
+	MUTATOR_EXPECTED :: `"all"|"arithmetic"|"equality"|"logical"|"conditional"|"boolean"|"block"|"string"|"array"|"object"|"optional_chain"|"method_expr"|"assignment"|"update"|"regex"|"arrow"|"unary"|"bitwise"`
+	ALL_MUTATOR_BITS :: u32((u32(1) << u32(MUTATOR_FAMILY_COUNT)) - 1)
 	all_ok := true
 	valid_n := 0
 	selected_bits: u32 = 0
@@ -2815,7 +2817,7 @@ _validate_mutators_array :: proc(cfg: ^Config, val: ^toml.Value) -> ([]string, b
 						replacement = quoted,
 					}, .Suggestion)
 				} else {
-					d.hint = "negated mutator must reference one of the 14 mutator families (e.g. '!block')"
+					d.hint = "negated mutator must reference one of the 17 mutator families (e.g. '!block')"
 				}
 				diag.bag_push(&cfg.diags, d)
 				all_ok = false

@@ -1055,7 +1055,7 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 		case "timeout_ms":
 			return "30000", true
 		case "coverage_provider":
-			return `"auto"`, true
+			return `"mimir-v8"`, true
 		case "setup_files":
 			return "[]", true
 		}

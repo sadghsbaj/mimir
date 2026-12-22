@@ -173,6 +173,37 @@ _map_config_runner_kind :: proc "contextless" (r: config.Test_Runner) -> test_co
 	return .Auto
 }
 
+// Resolve effective coverage provider for `mimir test --coverage`:
+// - `.Mimir_V8` and `.Auto` both prefer Mimir's native zero-dep Odin AST-aware `mimir-v8` engine first.
+// - Explicit `.V8` / `.Istanbul` select Path A (`@vitest/coverage-v8` / `@vitest/coverage-istanbul`)
+//   when installed in `node_modules`, falling back cleanly to `.Mimir_V8` with `fell_back_from` set
+//   so the caller emits an `X9405` warning.
+@(private = "package", require_results)
+_resolve_cli_coverage_provider :: proc(
+	project_root: string,
+	pref_cfg: config.Test_Coverage_Provider,
+	allocator: mem.Allocator,
+) -> (
+	provider: test_core.Coverage_Provider_Kind,
+	fell_back_from: test_core.Coverage_Provider_Kind,
+) {
+	switch pref_cfg {
+	case .Mimir_V8, .Auto:
+		return .Mimir_V8, .None
+	case .V8:
+		if !test_core.is_coverage_provider_installed(project_root, .Vitest_V8, allocator) {
+			return .Mimir_V8, .Vitest_V8
+		}
+		return test_core.select_coverage_provider(project_root, .Vitest_V8, allocator), .None
+	case .Istanbul:
+		if !test_core.is_coverage_provider_installed(project_root, .Vitest_Istanbul, allocator) {
+			return .Mimir_V8, .Vitest_Istanbul
+		}
+		return test_core.select_coverage_provider(project_root, .Vitest_Istanbul, allocator), .None
+	}
+	return .Mimir_V8, .None
+}
+
 @(private = "file", require_results)
 _cmd_test_unit :: proc(
 	args: []string,
@@ -185,7 +216,7 @@ _cmd_test_unit :: proc(
 	base_ref := ""
 	flag_coverage := false
 	has_cov_provider := false
-	cli_cov_provider := config.Test_Coverage_Provider.Auto
+	cli_cov_provider := config.Test_Coverage_Provider.Mimir_V8
 	filter_pattern := ""
 	flag_bail := false
 	has_timeout := false
@@ -490,29 +521,16 @@ _cmd_test_unit :: proc(
 
 	if flag_coverage {
 		pref_cfg := cli_cov_provider if has_cov_provider else cfg.test.coverage_provider
-		pref_core := test_core.Coverage_Provider_Kind.None
-		switch pref_cfg {
-		case .Auto:
-			pref_core = .None
-		case .V8:
-			pref_core = .Vitest_V8
-		case .Istanbul:
-			pref_core = .Vitest_Istanbul
-		case .Mimir_V8:
-			pref_core = .Mimir_V8
-		}
-		if (pref_core == .Vitest_V8 || pref_core == .Vitest_Istanbul) &&
-		   !test_core.is_coverage_provider_installed(cfg.project_root, pref_core, allocator) {
+		selected, fell_back_from := _resolve_cli_coverage_provider(cfg.project_root, pref_cfg, allocator)
+		if fell_back_from != .None {
 			_write_err_line(
 				io_ctx.stderr,
 				"warning: X9405: requested coverage provider '",
-				test_core.coverage_provider_name(pref_core),
+				test_core.coverage_provider_name(fell_back_from),
 				"' is not installed in node_modules; falling back to mimir-v8",
 			)
-			cov_provider = .Mimir_V8
-		} else {
-			cov_provider = test_core.select_coverage_provider(cfg.project_root, pref_core, allocator)
 		}
+		cov_provider = selected
 
 		sb, sb_ok := test_core.create_run_sandbox(cache_dir, cfg.project_root, allocator)
 		if sb_ok {

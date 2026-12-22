@@ -498,7 +498,7 @@ default_test_config :: proc "contextless" () -> Test_Config {
 		runner_cmd        = nil,
 		test_patterns     = DEFAULT_TEST_PATTERNS[:],
 		timeout_ms        = DEFAULT_TEST_TIMEOUT_MS,
-		coverage_provider = .Auto,
+		coverage_provider = .Mimir_V8,
 		setup_files       = nil,
 		mutate            = default_test_mutate_config(),
 		has_mutate        = false,
