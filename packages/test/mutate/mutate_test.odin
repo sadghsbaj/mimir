@@ -184,7 +184,7 @@ class Derived extends Base {
 	testing.expect(t, _has_exact_mutant(mutants[:], "arithmetic", "a / b", "a * b"), "arithmetic / -> *")
 	testing.expect(t, _has_exact_mutant(mutants[:], "arithmetic", "a % b", "a * b"), "arithmetic % -> *")
 	testing.expect(t, _has_exact_mutant(mutants[:], "arithmetic", "a ** b", "a * b"), "arithmetic ** -> *")
-	testing.expect(t, _has_exact_mutant(mutants[:], "arithmetic", "-a", "+a"), "arithmetic unary -a -> +a")
+	testing.expect(t, _has_exact_mutant(mutants[:], "unary", "-a", "+a"), "unary -a -> +a")
 
 	testing.expect(t, _has_exact_mutant(mutants[:], "equality", "a === b", "a !== b"), "equality === -> !==")
 	testing.expect(t, _has_exact_mutant(mutants[:], "equality", "a !== b", "a === b"), "equality !== -> ===")
@@ -202,7 +202,7 @@ class Derived extends Base {
 	testing.expect(t, _has_exact_mutant(mutants[:], "logical", "t1 && t2", "t1 || t2"), "logical && -> ||")
 	testing.expect(t, _has_exact_mutant(mutants[:], "logical", "t1 || t2", "t1 && t2"), "logical || -> &&")
 	testing.expect(t, _has_exact_mutant(mutants[:], "logical", `s ?? "fallback"`, `s && "fallback"`), "logical ?? -> &&")
-	testing.expect(t, _has_exact_mutant(mutants[:], "logical", "!t1", "t1"), "logical !x -> x")
+	testing.expect(t, _has_exact_mutant(mutants[:], "unary", "!t1", "t1"), "unary !x -> x")
 
 	testing.expect(t, _has_exact_mutant(mutants[:], "conditional", "cmp2", "true"), "conditional if -> true")
 	testing.expect(t, _has_exact_mutant(mutants[:], "conditional", "cmp2", "false"), "conditional if -> false")
@@ -241,7 +241,8 @@ class Derived extends Base {
 	testing.expect(t, !_has_mutant(mutants[:], "string", `"number"`, ""), "never mutate 'number' !== typeof")
 
 	testing.expect(t, _has_exact_mutant(mutants[:], "array", "[1, 2, 3]", "[]"), "array non-empty -> []")
-	testing.expect(t, !_has_exact_mutant(mutants[:], "array", "[]", "[]"), "empty array skipped")
+	testing.expect(t, _has_exact_mutant(mutants[:], "array", "[]", `["__mimir_mut__"]`), "array empty -> sentinel")
+	testing.expect(t, !_has_exact_mutant(mutants[:], "array", "[]", "[]"), "empty array not mutated to self")
 
 	testing.expect(t, _has_exact_mutant(mutants[:], "object", `{ "keyStr": 42, a: 1 }`, "{}"), "object non-empty -> {}")
 	testing.expect(t, !_has_exact_mutant(mutants[:], "object", "{}", "{}"), "empty object skipped")
@@ -1372,6 +1373,7 @@ class Child extends Parent {
 			if m.original == "a*/*c*/b" {
 				testing.expect(t, !strings.contains(m.replacement, "//"), "P0-5 a*/*c*/b must not merge to //")
 			}
+		} else if m.mutator == "unary" {
 			if m.original == "-+a" {
 				testing.expect(t, !strings.contains(m.replacement, "++"), "P0-5 -+a must not merge to ++")
 			}
@@ -1585,7 +1587,7 @@ export const preExistingErr: number = "still_broken";
 	ts_muts := make([dynamic]Mutant, 0, 16, alloc)
 	defer delete(ts_muts)
 	nid: u32 = 1
-	testing.expect(t, collect_mutants_for_source(&out_arena, "multiline.ts", ts_path, ts_src, .TS, {.Object, .Logical, .Arithmetic}, &nid, &ts_muts, alloc), "collect multiline.ts")
+	testing.expect(t, collect_mutants_for_source(&out_arena, "multiline.ts", ts_path, ts_src, .TS, {.Object, .Unary, .Arithmetic}, &nid, &ts_muts, alloc), "collect multiline.ts")
 
 	filtered := type_filter_file_mutants(&tf_ctx, ts_path, ts_src, .TS, ts_muts[:], alloc)
 	testing.expect_value(t, filtered, 1)
@@ -1597,7 +1599,7 @@ export const preExistingErr: number = "still_broken";
 		if m.mutator == "object" {
 			found_obj = true
 			testing.expect_value(t, m.status, Mutant_Status.Pending)
-		} else if m.mutator == "logical" && m.original == "!flag" {
+		} else if m.mutator == "unary" && m.original == "!flag" {
 			found_inv = true
 			testing.expect_value(t, m.status, Mutant_Status.Pending)
 		} else if m.mutator == "arithmetic" && m.original == "a + b" {
@@ -2125,4 +2127,901 @@ test_h1_mutator_negation_runtime_error_format_and_changed_zero_targets :: proc(t
 		testing.expect_value(t, res.summary.total, 0)
 		testing.expect_value(t, res.summary.files_analyzed, 0)
 	}
+}
+
+// =============================================================================
+// 18. Upgrade Track U3: 17 Mutator Families, Aliases, Resolution & Unary Split
+// =============================================================================
+
+@(test)
+test_u3_17_mutator_families_aliases_and_unary_split :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Verify exact count of 17 canonical mutator families.
+	testing.expect_value(t, len(Mutator_Family), 17)
+	testing.expect_value(t, card(ALL_MUTATORS), 17)
+
+	// Verify canonical names and Stryker aliases (case-insensitive).
+	alias_cases := [?][2]string{
+		{"arrow", "arrow"},
+		{"ARROW", "arrow"},
+		{"arrow-function", "arrow"},
+		{"arrow_function", "arrow"},
+		{"Arrow_Function", "arrow"},
+		{"unary", "unary"},
+		{"unary-operator", "unary"},
+		{"unary_operator", "unary"},
+		{"bitwise", "bitwise"},
+		{"bitwise-operator", "bitwise"},
+		{"bitwise_operator", "bitwise"},
+		{"optional-chain", "optional_chain"},
+		{"optional_chaining", "optional_chain"},
+		{"optional-chaining", "optional_chain"},
+		{"method-expr", "method_expr"},
+		{"method_expression", "method_expr"},
+		{"method-expression", "method_expr"},
+	}
+	for tc in alias_cases {
+		fam, ok := mutator_family_from_name(tc[0])
+		testing.expectf(t, ok && mutator_family_name(fam) == tc[1], "alias %q -> %q", tc[0], tc[1])
+	}
+
+	// Verify negation with new families and aliases.
+	{
+		seq := [3]string{"!arrow-function", "!unary_operator", "!bitwise-operator"}
+		s, bad, ok := resolve_mutator_set(seq[:])
+		testing.expect(t, ok && bad == "" && s == (ALL_MUTATORS - {.Arrow, .Unary, .Bitwise}), "negating new aliases works")
+	}
+
+	// Verify `-x` and `!x` moved cleanly out of `arithmetic`/`logical` into `unary`.
+	out_arena: arena.Arena
+	testing.expect(t, arena.init(&out_arena, {mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte}) == nil, "arena init")
+	defer arena.destroy(&out_arena)
+
+	src := "export const f = (a: number, b: boolean) => [-a, +a, ~a, !b];\n"
+	{
+		m_arith := make([dynamic]Mutant, 0, 8, alloc)
+		defer delete(m_arith)
+		nid: u32 = 1
+		testing.expect(t, collect_mutants_for_source(&out_arena, "u.ts", "/tmp/u.ts", src, .TS, {.Arithmetic, .Logical}, &nid, &m_arith, alloc), "collect arith+logical")
+		testing.expect_value(t, len(m_arith), 0)
+	}
+	{
+		m_unary := make([dynamic]Mutant, 0, 8, alloc)
+		defer delete(m_unary)
+		nid: u32 = 1
+		testing.expect(t, collect_mutants_for_source(&out_arena, "u.ts", "/tmp/u.ts", src, .TS, {.Unary}, &nid, &m_unary, alloc), "collect unary")
+		testing.expect_value(t, len(m_unary), 4)
+		testing.expect(t, _has_exact_mutant(m_unary[:], "unary", "-a", "+a"), "unary -a -> +a")
+		testing.expect(t, _has_exact_mutant(m_unary[:], "unary", "+a", "-a"), "unary +a -> -a")
+		testing.expect(t, _has_exact_mutant(m_unary[:], "unary", "~a", "a"), "unary ~a -> a")
+		testing.expect(t, _has_exact_mutant(m_unary[:], "unary", "!b", "b"), "unary !b -> b")
+	}
+}
+
+// =============================================================================
+// 19. Upgrade Track U3: Arrow, Template Literals, Array/new Array, Switch Case
+//     & Standalone Logical Conditional + Multi-Dialect Schemata Validation
+// =============================================================================
+
+@(test)
+test_u3_arrow_template_array_switch_and_logical_conditional :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	out_arena: arena.Arena
+	testing.expect(t, arena.init(&out_arena, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}) == nil, "arena init")
+	defer arena.destroy(&out_arena)
+
+	src := `
+type EventName = ` + "`on${string}`" + `;
+function sql(s: TemplateStringsArray, ...v: any[]) { return s.join("") + v.join(""); }
+function css(s: TemplateStringsArray) { return s.join(""); }
+function html(s: TemplateStringsArray, ...v: any[]) { return s.join("") + v.join(""); }
+
+export const inc = (x: number) => x + 1;
+export const asyncInc = async (x: number) => await Promise.resolve(x + 1);
+export const makePair = (x: number) => ({ k: x + 1 });
+export const curried = (x: number) => (y: number) => x + y;
+export const alreadyUndef = () => undefined;
+export const alreadyParenUndef = () => (undefined);
+export const alreadyVoid0 = () => void 0;
+export const blockArrow = (x: number) => { return x + 1; };
+
+export function templatesAndArrays(name: string, a: number, b: number) {
+	const t1 = ` + "`hello ${name}`" + `;
+	const t2 = ` + "`plain`" + `;
+	const t3 = ` + "``" + `;
+	const tagged1 = sql` + "`SELECT * FROM t WHERE id = ${a + b}`" + `;
+	const tagged2 = css` + "`color: red;`" + `;
+	const tagged3 = html` + "`<div>${name}</div>`" + `;
+	const ev: EventName = "onClick";
+	const emptyArr = [];
+	const nonEmptyArr = [1, 2];
+	const na1 = new Array(a, b);
+	const na2 = new Array();
+	const na3 = new Array<string>("a", "b");
+	const na4 = new Array<string>();
+	const otherNew = new Map();
+	return { t1, t2, t3, tagged1, tagged2, tagged3, ev, emptyArr, nonEmptyArr, na1, na2, na3, na4, otherNew };
+}
+
+export function switchesAndLogical(x: number, a: boolean, b: boolean, c: boolean) {
+	let res = 0;
+	switch (x) {
+		case 0:
+		case 1:
+			res = 10;
+			break;
+		case 2:
+			break;
+		case a ? 3 : 4:
+			res = 30 + 1;
+			break;
+		case 5:
+			var hoisted = 50;
+			res = hoisted;
+			break;
+		case 6:
+			const lexConst = 60;
+			res = lexConst;
+			break;
+		case 7:
+			let lexLet = 70;
+			res = lexLet;
+			break;
+		case 8:
+			class LocalCls {}
+			res = new LocalCls() ? 8 : 0;
+			break;
+		case 9:
+			function localFn() { return 9; }
+			res = localFn();
+			break;
+		case 10: {
+			res = 100;
+			break;
+		}
+		default:
+			res = -1;
+	}
+	switch (x) {
+		case 1:
+			res += 1;
+			break;
+		default:
+			break;
+	}
+	const standAnd = a && b;
+	const standOr = a || b;
+	const standCoal = (a as any) ?? b;
+	if (a && b) {
+		res += 1;
+	}
+	if ((a && b) || c) {
+		res += 2;
+	}
+	while (a && b) {
+		res += 1;
+		break;
+	}
+	while ((a && b) || c) {
+		res += 1;
+		break;
+	}
+	return res + (standAnd || standOr || standCoal ? 1 : 0);
+}
+`
+
+	mutants := make([dynamic]Mutant, 0, 256, alloc)
+	defer delete(mutants)
+	nid: u32 = 1
+	ok := collect_mutants_for_source(&out_arena, "src/u3_core.ts", "/tmp/src/u3_core.ts", src, .TS, ALL_MUTATORS, &nid, &mutants, alloc)
+	testing.expect(t, ok, "collect u3_core.ts")
+
+	// 1. Arrow concise bodies mutated; undefined / void 0 / block arrows skipped!
+	testing.expect(t, _has_exact_mutant(mutants[:], "arrow", "x + 1", "undefined"), "arrow concise sync")
+	testing.expect(t, _has_exact_mutant(mutants[:], "arrow", "await Promise.resolve(x + 1)", "undefined"), "arrow concise async")
+	testing.expect(t, _has_exact_mutant(mutants[:], "arrow", "({ k: x + 1 })", "undefined"), "arrow object body")
+	testing.expect(t, _has_exact_mutant(mutants[:], "arrow", "(y: number) => x + y", "undefined"), "arrow curried outer")
+	testing.expect(t, _has_exact_mutant(mutants[:], "arrow", "x + y", "undefined"), "arrow curried inner")
+	for m in mutants {
+		if m.mutator == "arrow" {
+			testing.expect(t, m.original != "undefined" && m.original != "(undefined)" && m.original != "void 0", "never mutate already-undefined/void 0 arrow")
+			testing.expect(t, !strings.has_prefix(m.original, "{"), "never mutate block-body arrow as arrow family")
+		}
+	}
+
+	// 2. Template literals mutated; tagged templates & TS template literal types protected!
+	testing.expect(t, _has_exact_mutant(mutants[:], "string", "`hello ${name}`", "``"), "template non-empty -> empty")
+	testing.expect(t, _has_exact_mutant(mutants[:], "string", "`plain`", "``"), "template plain -> empty")
+	testing.expect(t, _has_exact_mutant(mutants[:], "string", "``", "`__mimir_mut__`"), "template empty -> sentinel")
+	testing.expect(t, _has_exact_mutant(mutants[:], "arithmetic", "a + b", "a - b"), "interpolation inside tagged template still mutated")
+	for m in mutants {
+		if m.mutator == "string" {
+			testing.expect(t, !strings.contains(m.original, "SELECT"), "NEVER mutate sql tagged template")
+			testing.expect(t, !strings.contains(m.original, "color: red"), "NEVER mutate css tagged template")
+			testing.expect(t, !strings.contains(m.original, "<div>"), "NEVER mutate html tagged template")
+			testing.expect(t, !strings.contains(m.original, "on${string}"), "NEVER mutate TS template literal type")
+		}
+	}
+
+	// 3. Array & `new Array(...)` mutations!
+	testing.expect(t, _has_exact_mutant(mutants[:], "array", "[]", `["__mimir_mut__"]`), "empty array -> sentinel")
+	testing.expect(t, _has_exact_mutant(mutants[:], "array", "[1, 2]", "[]"), "non-empty array -> []")
+	testing.expect(t, _has_exact_mutant(mutants[:], "array", "new Array(a, b)", "new Array()"), "new Array(a,b) -> new Array()")
+	testing.expect(t, _has_exact_mutant(mutants[:], "array", "new Array()", `new Array("__mimir_mut__")`), "new Array() -> sentinel")
+	testing.expect(t, _has_exact_mutant(mutants[:], "array", `new Array<string>("a", "b")`, "new Array<string>()"), "new Array<T>(args) preserves type args")
+	testing.expect(t, _has_exact_mutant(mutants[:], "array", "new Array<string>()", `new Array<string>("__mimir_mut__")`), "new Array<T>() preserves type args")
+	for m in mutants {
+		if m.mutator == "array" {
+			testing.expect(t, !strings.contains(m.original, "Map"), "never mutate new Map()")
+		}
+	}
+
+	// 4. Switch_Case mutations & lexical guards!
+	testing.expect(t, _has_mutant(mutants[:], "conditional", "case 1:", "case 1:"), "switch case 1 mutated")
+	testing.expect(t, _has_mutant(mutants[:], "conditional", "case 2:", "case 2:"), "non-last pure break case mutated (fallthrough)")
+	testing.expect(t, _has_mutant(mutants[:], "conditional", "case a ? 3 : 4:", "case a ? 3 : 4:"), "ternary test switch case mutated")
+	testing.expect(t, _has_mutant(mutants[:], "conditional", "case 5:", "case 5:"), "var-hoisted switch case mutated")
+	testing.expect(t, _has_mutant(mutants[:], "conditional", "default:\n\t\t\tres = -1;", "default:"), "non-empty default case mutated")
+	// Lexical cases (6, 7, 8, 9), empty fallthrough (0), block-duplicate (10), and last pure `default: break;` MUST NOT emit Switch_Case_Body!
+	for m in mutants {
+		if m.schemata_kind == .Switch_Case_Body {
+			testing.expect(t, !strings.has_prefix(m.original, "case 0:"), "empty fallthrough case skipped")
+			testing.expect(t, !strings.has_prefix(m.original, "case 6:"), "const lexical case skipped")
+			testing.expect(t, !strings.has_prefix(m.original, "case 7:"), "let lexical case skipped")
+			testing.expect(t, !strings.has_prefix(m.original, "case 8:"), "class lexical case skipped")
+			testing.expect(t, !strings.has_prefix(m.original, "case 9:"), "function lexical case skipped")
+			testing.expect(t, !strings.has_prefix(m.original, "case 10:"), "block-body case skipped when .Block enabled")
+			testing.expect(t, !strings.contains(m.original, "default:\n\t\t\tbreak;"), "final pure break default skipped")
+		}
+	}
+
+	// 5. Standalone logical conditional short-circuit + no-duplicate/no-loop-true guards!
+	find_line :: proc(text: string, needle: string) -> u32 {
+		ln: u32 = 1
+		s := text
+		for line in strings.split_lines_iterator(&s) {
+			if strings.contains(line, needle) {
+				return ln
+			}
+			ln += 1
+		}
+		return 0
+	}
+	l_stand_and := find_line(src, "const standAnd = a && b;")
+	l_stand_or := find_line(src, "const standOr = a || b;")
+	l_stand_coal := find_line(src, "const standCoal = (a as any) ?? b;")
+	l_if_and := find_line(src, "if (a && b)")
+	l_while_and := find_line(src, "while (a && b)")
+	l_while_nested := find_line(src, "while ((a && b) || c)")
+
+	if_and_cond_count := 0
+	stand_and_true := false
+	stand_and_false := false
+	stand_or_true := false
+	stand_or_false := false
+	for m in mutants {
+		if m.mutator == "conditional" {
+			if m.line == l_stand_and && m.original == "a && b" {
+				if m.replacement == "true" { stand_and_true = true }
+				if m.replacement == "false" { stand_and_false = true }
+			}
+			if m.line == l_stand_or && m.original == "a || b" {
+				if m.replacement == "true" { stand_or_true = true }
+				if m.replacement == "false" { stand_or_false = true }
+			}
+			if m.line == l_stand_coal {
+				testing.expect(t, false, "?? must NOT emit conditional true/false")
+			}
+			if m.line == l_if_and && m.original == "a && b" {
+				if_and_cond_count += 1
+			}
+			if m.line == l_while_and || m.line == l_while_nested {
+				testing.expect(t, m.replacement != "true", "NEVER emit conditional true inside any while test")
+			}
+		}
+	}
+	testing.expect(t, stand_and_true && stand_and_false, "standalone a && b emits true and false")
+	testing.expect(t, stand_or_true && stand_or_false, "standalone a || b emits true and false")
+	testing.expect_value(t, if_and_cond_count, 2) // exactly 1 true + 1 false (zero duplicates!)
+
+	// 6. Schemata generation + arrow concise body format + 0-error parser verification!
+	schemata, active_cnt, sch_ok := generate_schemata(src, mutants[:], alloc)
+	defer delete(schemata, alloc)
+	testing.expect(t, sch_ok && active_cnt == len(mutants), "schemata generated")
+	testing.expect(t, strings.contains(schemata, "=> (globalThis.__mm("), "concise arrow body wrapped cleanly in schemata")
+	testing.expect(t, validate_schemata_syntax("src/u3_core.ts", schemata, .TS, alloc), "TS u3_core schemata parses with 0 errors")
+
+	// Also validate Svelte 5 & Astro with arrow, template literal, switch, array, unary, bitwise!
+	sv_src := `<script lang="ts">
+let items = $state<string[]>([]);
+const double = (n: number) => n << 1;
+const msg = $derived(` + "`count=${items.length}`" + `);
+function pick(k: number) {
+	switch (k) {
+		case 1: return ~k;
+		default: return +k;
+	}
+}
+</script>
+<p>{msg}:{double(2)}:{pick(1)}</p>
+`
+	m_sv := make([dynamic]Mutant, 0, 32, alloc)
+	defer delete(m_sv)
+	testing.expect(t, collect_mutants_for_source(&out_arena, "src/U3.svelte", "/tmp/src/U3.svelte", sv_src, .Svelte, ALL_MUTATORS, &nid, &m_sv, alloc), "svelte collect")
+	sch_sv, _, ok_sv := generate_schemata(sv_src, m_sv[:], alloc)
+	defer delete(sch_sv, alloc)
+	testing.expect(t, ok_sv && validate_schemata_syntax("src/U3.svelte", sch_sv, .Svelte, alloc), "Svelte 5 U3 schemata parses with 0 errors")
+
+	as_src := `---
+export const prerender = true;
+const fmtItem = (s: string) => ` + "`[${s.trim()}]`" + `;
+const mask = (1 << 2) & 7;
+---
+<div>{fmtItem(" ok ")}:{mask}</div>
+`
+	m_as := make([dynamic]Mutant, 0, 32, alloc)
+	defer delete(m_as)
+	testing.expect(t, collect_mutants_for_source(&out_arena, "src/U3.astro", "/tmp/src/U3.astro", as_src, .Astro, ALL_MUTATORS, &nid, &m_as, alloc), "astro collect")
+	sch_as, _, ok_as := generate_schemata(as_src, m_as[:], alloc)
+	defer delete(sch_as, alloc)
+	testing.expect(t, ok_as && validate_schemata_syntax("src/U3.astro", sch_as, .Astro, alloc), "Astro U3 schemata parses with 0 errors")
+}
+
+// =============================================================================
+// 20. Upgrade Track U3: Full Method_Expr Catalog, Unary, Bitwise & Compound Assignments
+// =============================================================================
+
+@(test)
+test_u3_method_expr_unary_bitwise_and_compound_assignments :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	out_arena: arena.Arena
+	testing.expect(t, arena.init(&out_arena, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}) == nil, "arena init")
+	defer arena.destroy(&out_arena)
+
+	src := `
+class Base {
+	filter(fn: (x: number) => boolean) { return [fn(1) ? 1 : 0]; }
+}
+export class Sub extends Base {
+	run(a: number, b: number, s: string, arr: number[], nested: number[][], opt?: { arr?: number[]; s?: string }) {
+		const supKeep = super.filter((x) => x > 0);
+		// Method_Expr inverse pairs + 14 passthroughs + charAt + optional chain combos
+		const m1 = s.toLocaleUpperCase();
+		const m2 = s.toLocaleLowerCase();
+		const m3 = s.indexOf("a");
+		const m4 = s.padStart(4, "0");
+		const m5 = arr.filter((x) => x > 0);
+		const m6 = arr.slice(1);
+		const m7 = arr.sort();
+		const m8 = arr.toSorted();
+		const m9 = arr.reverse();
+		const m10 = arr.toReversed();
+		const m11 = s.trim();
+		const m12 = s.trimStart();
+		const m13 = s.trimEnd();
+		const m14 = s.trimLeft();
+		const m15 = s.trimRight();
+		const m16 = s.substring(1, 3);
+		const m17 = s.substr(1, 2);
+		const m18 = nested.flat();
+		const m19 = s.charAt(0);
+		const m20 = opt?.arr?.filter((x) => x > 0);
+		const m21 = opt?.arr?.filter((x) => x > 0).length;
+		const m22 = opt?.s?.trimStart();
+		const m23 = opt?.s?.charAt(0);
+		// Unary operators + token merge guards
+		const u1 = +a;
+		const u2 = -a;
+		const u3 = ~a;
+		const u4 = !a;
+		const u5 = +-a;
+		const u6 = a-+b;
+		const u7 = ~~a;
+		// Bitwise operators
+		const bw1 = a & b;
+		const bw2 = a | b;
+		const bw3 = a << b;
+		const bw4 = a >> b;
+		const bw5 = a >>> b;
+		const bw6 = a ^ b;
+		// Expanded compound assignments
+		let v = a;
+		v %= b;
+		v **= 2;
+		v &= b;
+		v |= b;
+		v <<= 1;
+		v >>= 1;
+		v >>>= 1;
+		v ^= b;
+		return [supKeep, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, u1, u2, u3, u4, u5, u6, u7, bw1, bw2, bw3, bw4, bw5, bw6, v];
+	}
+	retUnaries(a: number, b: boolean) {
+		if (b) return~a;
+		return!b;
+	}
+}
+`
+	mutants := make([dynamic]Mutant, 0, 256, alloc)
+	defer delete(mutants)
+	nid: u32 = 1
+	testing.expect(t, collect_mutants_for_source(&out_arena, "src/u3_ops.ts", "/tmp/src/u3_ops.ts", src, .TS, ALL_MUTATORS, &nid, &mutants, alloc), "collect u3_ops.ts")
+
+	// Method_Expr inverses + all 14 passthroughs + charAt + optional chains + super guard.
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "toLocaleUpperCase", "toLocaleLowerCase"), "toLocaleUpperCase -> toLocaleLowerCase")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "toLocaleLowerCase", "toLocaleUpperCase"), "toLocaleLowerCase -> toLocaleUpperCase")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "indexOf", "lastIndexOf"), "indexOf -> lastIndexOf")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "padStart", "padEnd"), "padStart -> padEnd")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "arr.filter((x) => x > 0)", "arr"), "filter passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "arr.slice(1)", "arr"), "slice passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "arr.sort()", "arr"), "sort passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "arr.toSorted()", "arr"), "toSorted passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "arr.reverse()", "arr"), "reverse passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "arr.toReversed()", "arr"), "toReversed passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "s.trim()", "s"), "trim passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "s.trimStart()", "s"), "trimStart passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "trimStart", "trimEnd"), "trimStart inverse")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "s.trimEnd()", "s"), "trimEnd passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "s.trimLeft()", "s"), "trimLeft passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "s.trimRight()", "s"), "trimRight passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "s.substring(1, 3)", "s"), "substring passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "s.substr(1, 2)", "s"), "substr passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "nested.flat()", "nested"), "flat passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "s.charAt(0)", `""`), "charAt -> empty string")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "opt?.arr?.filter((x) => x > 0)", "opt?.arr"), "optional chain filter passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "opt?.arr?.filter((x) => x > 0).length", "opt?.arr.length"), "mid-chain filter passthrough anchored at chain")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "opt?.s?.trimStart()", "opt?.s"), "optional chain trimStart passthrough")
+	testing.expect(t, _has_exact_mutant(mutants[:], "method_expr", "opt?.s?.charAt(0)", `""`), "optional chain charAt -> empty string")
+	for m in mutants {
+		if m.mutator == "method_expr" {
+			testing.expect(t, !strings.contains(m.original, "super.filter"), "super.filter() must NOT produce (super)")
+		}
+	}
+
+	// Unary + token merge guards.
+	testing.expect(t, _has_exact_mutant(mutants[:], "unary", "+a", "-a"), "unary +a -> -a")
+	testing.expect(t, _has_exact_mutant(mutants[:], "unary", "-a", "+a"), "unary -a -> +a")
+	testing.expect(t, _has_exact_mutant(mutants[:], "unary", "~a", "a"), "unary ~a -> a")
+	testing.expect(t, _has_exact_mutant(mutants[:], "unary", "!a", "a"), "unary !a -> a")
+	testing.expect(t, _has_exact_mutant(mutants[:], "unary", "~~a", "~a"), "unary ~~a -> ~a")
+	for m in mutants {
+		if m.mutator == "unary" && m.original == "+-a" {
+			testing.expect(t, !strings.contains(m.replacement, "--"), "+-a must not merge to --a")
+		}
+	}
+
+	// Bitwise operators.
+	testing.expect(t, _has_exact_mutant(mutants[:], "bitwise", "a & b", "a | b"), "bitwise & -> |")
+	testing.expect(t, _has_exact_mutant(mutants[:], "bitwise", "a | b", "a & b"), "bitwise | -> &")
+	testing.expect(t, _has_exact_mutant(mutants[:], "bitwise", "a << b", "a >> b"), "bitwise << -> >>")
+	testing.expect(t, _has_exact_mutant(mutants[:], "bitwise", "a >> b", "a << b"), "bitwise >> -> <<")
+	testing.expect(t, _has_exact_mutant(mutants[:], "bitwise", "a >>> b", "a >> b"), "bitwise >>> -> >>")
+	testing.expect(t, _has_exact_mutant(mutants[:], "bitwise", "a ^ b", "a & b"), "bitwise ^ -> &")
+
+	// Compound assignments.
+	testing.expect(t, _has_exact_mutant(mutants[:], "assignment", "v %= b", "v *= b"), "assignment %= -> *=")
+	testing.expect(t, _has_exact_mutant(mutants[:], "assignment", "v **= 2", "v *= 2"), "assignment **= -> *=")
+	testing.expect(t, _has_exact_mutant(mutants[:], "assignment", "v &= b", "v |= b"), "assignment &= -> |=")
+	testing.expect(t, _has_exact_mutant(mutants[:], "assignment", "v |= b", "v &= b"), "assignment |= -> &=")
+	testing.expect(t, _has_exact_mutant(mutants[:], "assignment", "v <<= 1", "v >>= 1"), "assignment <<= -> >>=")
+	testing.expect(t, _has_exact_mutant(mutants[:], "assignment", "v >>= 1", "v <<= 1"), "assignment >>= -> <<=")
+	testing.expect(t, _has_exact_mutant(mutants[:], "assignment", "v >>>= 1", "v >>= 1"), "assignment >>>= -> >>=")
+	testing.expect(t, _has_exact_mutant(mutants[:], "assignment", "v ^= b", "v &= b"), "assignment ^= -> &=")
+
+	// Full schemata re-parse verification!
+	schemata, active_cnt, sch_ok := generate_schemata(src, mutants[:], alloc)
+	defer delete(schemata, alloc)
+	testing.expect(t, sch_ok && active_cnt == len(mutants), "u3_ops schemata generated")
+	testing.expect(t, validate_schemata_syntax("src/u3_ops.ts", schemata, .TS, alloc), "u3_ops schemata parses with 0 errors")
+}
+
+// =============================================================================
+// 21. Upgrade Track U3: Deep Native `mimir:regex` AST Mutators (All 7 Categories + Cap)
+// =============================================================================
+
+@(test)
+test_u3_deep_regex_ast_mutators :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	has_re :: proc(cands: []string, expected: string) -> bool {
+		for s in cands {
+			if s == expected {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Escapes `\d`<->`\D`, `\w`<->`\W`, `\s`<->`\S`, `\b`<->`\B` + guard `[\b]` and `\\d`!
+	{
+		lit := ast.RegExp_Literal{raw = `/\b\d\W\s\B/`}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, has_re(cands[:], `/\B\d\W\s\B/`), "\\b -> \\B")
+		testing.expect(t, has_re(cands[:], `/\b\D\W\s\B/`), "\\d -> \\D")
+		testing.expect(t, has_re(cands[:], `/\b\d\w\s\B/`), "\\W -> \\w")
+		testing.expect(t, has_re(cands[:], `/\b\d\W\S\B/`), "\\s -> \\S")
+		testing.expect(t, has_re(cands[:], `/\b\d\W\s\b/`), "\\B -> \\b")
+	}
+	{
+		// `[\b]` is backspace inside char class (NOT word boundary); `\\d` is escaped backslash + 'd'!
+		lit := ast.RegExp_Literal{raw = `/[\b]\\d/`}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, !has_re(cands[:], `/[\B]\\d/`), "[\\b] backspace must NOT flip to [\\B]")
+		testing.expect(t, !has_re(cands[:], `/[\b]\\D/`), "\\\\d literal must NOT flip to \\\\D")
+		testing.expect(t, has_re(cands[:], `/[^\b]\\d/`), "char class negation still fires")
+	}
+
+	// 2. Anchors `^` and `$` at ANY assertion position (including inside alternations) + empty guard!
+	{
+		lit := ast.RegExp_Literal{raw = `/foo|^bar$|baz/`}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, has_re(cands[:], `/foo|bar$|baz/`), "mid-pattern ^ stripped")
+		testing.expect(t, has_re(cands[:], `/foo|^bar|baz/`), "mid-pattern $ stripped")
+	}
+	{
+		lit := ast.RegExp_Literal{raw = `/^/`}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, has_re(cands[:], `/(?:)/`), "empty after ^ strip becomes /(?:)/, NEVER //")
+		testing.expect(t, !has_re(cands[:], `//`), "NEVER emit // comment")
+	}
+
+	// 3. Quantifiers (`+`, `*`, `?`, `{n,m}`, `{n,}`, `{n}`) & 4. Greedy <-> Lazy!
+	{
+		lit := ast.RegExp_Literal{raw = `/a+b*c?/`}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, has_re(cands[:], `/ab*c?/`), "a+ -> a")
+		testing.expect(t, has_re(cands[:], `/a+?b*c?/`), "a+ -> a+?")
+		testing.expect(t, has_re(cands[:], `/a+bc?/`), "b* -> b")
+		testing.expect(t, has_re(cands[:], `/a+b*?c?/`), "b* -> b*?")
+		testing.expect(t, has_re(cands[:], `/a+b*c/`), "c? -> c")
+		testing.expect(t, has_re(cands[:], `/a+b*c??/`), "c? -> c??")
+	}
+	{
+		lit := ast.RegExp_Literal{raw = `/a+?b*?c??/`}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, has_re(cands[:], `/a+b*?c??/`), "a+? -> a+")
+		testing.expect(t, has_re(cands[:], `/a+?b*c??/`), "b*? -> b*")
+		testing.expect(t, has_re(cands[:], `/a+?b*?c?/`), "c?? -> c?")
+	}
+	{
+		lit := ast.RegExp_Literal{raw = `/x{2,5}/`}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, has_re(cands[:], `/x/`), "x{2,5} -> x")
+		testing.expect(t, has_re(cands[:], `/x{2}/`), "x{2,5} -> x{2}")
+		testing.expect(t, has_re(cands[:], `/x{0,5}/`), "x{2,5} -> x{0,5}")
+		testing.expect(t, has_re(cands[:], `/x{2,5}?/`), "x{2,5} -> x{2,5}?")
+	}
+	{
+		lit := ast.RegExp_Literal{raw = `/x{2,5}?/`}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, has_re(cands[:], `/x{2,5}/`), "x{2,5}? -> x{2,5}")
+		testing.expect(t, has_re(cands[:], `/x/`), "x{2,5}? -> x")
+	}
+	{
+		lit := ast.RegExp_Literal{raw = `/y{3,}/`}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, has_re(cands[:], `/y/`), "y{3,} -> y")
+		testing.expect(t, has_re(cands[:], `/y{3}/`), "y{3,} -> y{3}")
+		testing.expect(t, has_re(cands[:], `/y{3,}?/`), "y{3,} -> y{3,}?")
+	}
+
+	// 5. Character class negation `[a-z]` <-> `[^a-z]`!
+	{
+		lit := ast.RegExp_Literal{raw = `/[a-z][^0-9]/`}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, has_re(cands[:], `/[^a-z][^0-9]/`), "[a-z] -> [^a-z]")
+		testing.expect(t, has_re(cands[:], `/[a-z][0-9]/`), "[^0-9] -> [0-9]")
+	}
+
+	// 6. Lookarounds `(?=...)`<->`(?!...)` and `(?<=...)`<->`(?<!...)`!
+	{
+		lit := ast.RegExp_Literal{raw = `/(?=a)(?!b)(?<=c)(?<!d)/`}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, has_re(cands[:], `/(?!a)(?!b)(?<=c)(?<!d)/`), "(?=a) -> (?!a)")
+		testing.expect(t, has_re(cands[:], `/(?=a)(?=b)(?<=c)(?<!d)/`), "(?!b) -> (?=b)")
+		testing.expect(t, has_re(cands[:], `/(?=a)(?!b)(?<!c)(?<!d)/`), "(?<=c) -> (?<!c)")
+		testing.expect(t, has_re(cands[:], `/(?=a)(?!b)(?<=c)(?<=d)/`), "(?<!d) -> (?<=d)")
+	}
+
+	// 7. Flags: strip individual `i`, `m`, `s`; NEVER strip `g`, `u`, `y`, `d`!
+	{
+		lit := ast.RegExp_Literal{raw = `/[a-z]/gimsu`}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, has_re(cands[:], `/[a-z]/gmsu`), "strip i flag")
+		testing.expect(t, has_re(cands[:], `/[a-z]/gisu`), "strip m flag")
+		testing.expect(t, has_re(cands[:], `/[a-z]/gimu`), "strip s flag")
+		testing.expect(t, !has_re(cands[:], `/[a-z]/imsu`), "NEVER strip g flag")
+		testing.expect(t, !has_re(cands[:], `/[a-z]/gims`), "NEVER strip u flag")
+	}
+
+	// 8. Cap per regex literal (`<= 16`) + flag mutations never starved!
+	{
+		long_re := `/^\d+\w+\s+[a-z]+\d{2,5}\w{3,}(?=a)(?!b)\d+\w+\s+[0-9]+\bfoo\b$/gi`
+		lit := ast.RegExp_Literal{raw = long_re}
+		cands := generate_regex_mutations(&lit, alloc)
+		defer {
+			for s in cands { delete(s, alloc) }
+			delete(cands)
+		}
+		testing.expect(t, len(cands) <= MAX_REGEX_MUTANTS_PER_LITERAL, "regex mutant count strictly capped at 16")
+		testing.expect(t, len(cands) == MAX_REGEX_MUTANTS_PER_LITERAL, "complex regex hits cap of 16")
+		expected_flag_strip := `/^\d+\w+\s+[a-z]+\d{2,5}\w{3,}(?=a)(?!b)\d+\w+\s+[0-9]+\bfoo\b$/g`
+		testing.expect(t, has_re(cands[:], expected_flag_strip), "flag strip not starved even on capped regex")
+	}
+}
+
+// =============================================================================
+// 22. Upgrade Track U3: Type-Filter Integration & Live Node v22 Execution
+// =============================================================================
+
+@(test)
+test_u3_type_filter_and_live_node_execution :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_dir := _make_temp_test_dir(t, "u3_tf_node", alloc)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// 1. Type-filter auto-eliminates Compile_Error on typed `number[]` empty array,
+	//    `new Array<number>()`, and explicitly typed `: number` arrow, while keeping valid mutants Pending!
+	ts_path, _ := _join_path_alloc(tmp_dir, "typed_u3.ts", alloc)
+	defer delete(ts_path, alloc)
+	ts_src := `export const nums: number[] = [];
+export const strs: string[] = [];
+export const newNums = new Array<number>();
+export const newStrs = new Array<string>();
+export const strictArrow = (x: number): number => x;
+export const inferredArrow = (x: number) => x;
+`
+	testing.expect(t, os.write_entire_file(ts_path, ts_src) == nil, "write typed_u3.ts")
+
+	out_arena: arena.Arena
+	testing.expect(t, arena.init(&out_arena, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}) == nil, "arena init")
+	defer arena.destroy(&out_arena)
+
+	ts_muts := make([dynamic]Mutant, 0, 16, alloc)
+	defer delete(ts_muts)
+	nid: u32 = 1
+	testing.expect(t, collect_mutants_for_source(&out_arena, "typed_u3.ts", ts_path, ts_src, .TS, {.Array, .Arrow}, &nid, &ts_muts, alloc), "collect typed_u3.ts")
+	testing.expect_value(t, len(ts_muts), 6)
+
+	tf_ctx: Type_Filter_Context
+	testing.expect(t, type_filter_init(&tf_ctx, tmp_dir, alloc), "type_filter_init")
+	defer type_filter_destroy(&tf_ctx)
+
+	filtered := type_filter_file_mutants(&tf_ctx, ts_path, ts_src, .TS, ts_muts[:], alloc)
+	testing.expect_value(t, filtered, 3)
+
+	for m in ts_muts {
+		switch m.line {
+		case 1: // `number[] = []` -> Compile_Error
+			testing.expect_value(t, m.status, Mutant_Status.Compile_Error)
+		case 2: // `string[] = []` -> Pending
+			testing.expect_value(t, m.status, Mutant_Status.Pending)
+		case 3: // `new Array<number>()` -> Compile_Error
+			testing.expect_value(t, m.status, Mutant_Status.Compile_Error)
+		case 4: // `new Array<string>()` -> Pending
+			testing.expect_value(t, m.status, Mutant_Status.Pending)
+		case 5: // `(x: number): number => x` -> Compile_Error
+			testing.expect_value(t, m.status, Mutant_Status.Compile_Error)
+		case 6: // `(x: number) => x` -> Pending
+			testing.expect_value(t, m.status, Mutant_Status.Pending)
+		}
+	}
+
+	// 2. Live Node v22 execution verifying EVERY new mutator family changes runtime behavior cleanly
+	//    and dry-run executes with exact baseline semantics!
+	node_bin, has_node := _resolve_node_executable("", alloc)
+	if !has_node {
+		return
+	}
+	defer delete(node_bin, alloc)
+
+	sut_src := `export const arrowSync = (x) => x * 2;
+export const arrowAsync = async (x) => x + 1;
+export function greet(name) { return ` + "`hi ${name}`" + `; }
+export function emptyTpl() { return ` + "``" + `; }
+export function makeEmptyArr() { return []; }
+export function makeNewArr(a, b) { return new Array(a, b); }
+export function pickSwitch(k) {
+	let out = 0;
+	switch (k) {
+		case 1:
+			out = 10;
+			break;
+		case 2:
+			out = 20;
+			break;
+		default:
+			out = 99;
+	}
+	return out;
+}
+export function filterPos(arr) { return arr.filter((x) => x > 0); }
+export function optFilter(obj) { return obj?.arr?.filter((x) => x > 0).length; }
+export function firstChar(s) { return s.charAt(0); }
+export function trimLeftStr(s) { return s.trimStart(); }
+export function unaryPlus(x) { return +x; }
+export function bitwiseNot(x) { return ~x; }
+export function bitAnd(a, b) { return a & b; }
+export function shiftLeft(a, b) { return a << b; }
+export function remAssign(a, b) { let v = a; v %= b; return v; }
+export function matchWord(s) { return /\bfoo\b/i.test(s); }
+export function matchQuant(s) { return /^a{2,4}$/.test(s); }
+`
+	sut_muts := make([dynamic]Mutant, 0, 128, alloc)
+	defer delete(sut_muts)
+	sut_nid: u32 = 1
+	testing.expect(t, collect_mutants_for_source(&out_arena, "u3_sut.mjs", "/tmp/u3_sut.mjs", sut_src, .MJS, ALL_MUTATORS, &sut_nid, &sut_muts, alloc), "collect u3_sut.mjs")
+
+	schemata, active_cnt, sch_ok := generate_schemata(sut_src, sut_muts[:], alloc)
+	defer delete(schemata, alloc)
+	testing.expect(t, sch_ok && active_cnt == len(sut_muts), "u3_sut schemata generated")
+	testing.expect(t, validate_schemata_syntax("u3_sut.mjs", schemata, .MJS, alloc), "u3_sut schemata parses with 0 errors")
+
+	sut_path, _ := _join_path_alloc(tmp_dir, "u3_sut.mjs", alloc)
+	defer delete(sut_path, alloc)
+	testing.expect(t, os.write_entire_file(sut_path, schemata) == nil, "write u3_sut.mjs")
+
+	find_id :: proc(muts: []Mutant, mutator, orig, repl: string) -> u32 {
+		for m in muts {
+			if m.mutator == mutator && m.original == orig && m.replacement == repl {
+				return m.id
+			}
+		}
+		return 0
+	}
+	find_id_contains :: proc(muts: []Mutant, mutator, orig_sub, repl: string) -> u32 {
+		for m in muts {
+			if m.mutator == mutator && strings.contains(m.original, orig_sub) && m.replacement == repl {
+				return m.id
+			}
+		}
+		return 0
+	}
+
+	id_arrow_sync := find_id(sut_muts[:], "arrow", "x * 2", "undefined")
+	id_arrow_async := find_id(sut_muts[:], "arrow", "x + 1", "undefined")
+	id_tpl_nonempty := find_id(sut_muts[:], "string", "`hi ${name}`", "``")
+	id_tpl_empty := find_id(sut_muts[:], "string", "``", "`__mimir_mut__`")
+	id_arr_empty := find_id(sut_muts[:], "array", "[]", `["__mimir_mut__"]`)
+	id_new_arr := find_id(sut_muts[:], "array", "new Array(a, b)", "new Array()")
+	id_switch_c1 := find_id_contains(sut_muts[:], "conditional", "out = 10;", "case 1:")
+	id_filter := find_id(sut_muts[:], "method_expr", "arr.filter((x) => x > 0)", "arr")
+	id_char_at := find_id(sut_muts[:], "method_expr", "s.charAt(0)", `""`)
+	id_trim_pass := find_id(sut_muts[:], "method_expr", "s.trimStart()", "s")
+	id_trim_inv := find_id(sut_muts[:], "method_expr", "trimStart", "trimEnd")
+	id_uplus := find_id(sut_muts[:], "unary", "+x", "-x")
+	id_bnot := find_id(sut_muts[:], "unary", "~x", "x")
+	id_band := find_id(sut_muts[:], "bitwise", "a & b", "a | b")
+	id_shl := find_id(sut_muts[:], "bitwise", "a << b", "a >> b")
+	id_rem_eq := find_id(sut_muts[:], "assignment", "v %= b", "v *= b")
+	id_re_flag := find_id(sut_muts[:], "regex", `/\bfoo\b/i`, `/\bfoo\b/`)
+	id_re_quant := find_id(sut_muts[:], "regex", `/^a{2,4}$/`, `/^a{2}$/`)
+
+	testing.expect(
+		t,
+		id_arrow_sync > 0 && id_arrow_async > 0 && id_tpl_nonempty > 0 && id_tpl_empty > 0 &&
+		id_arr_empty > 0 && id_new_arr > 0 && id_switch_c1 > 0 && id_filter > 0 &&
+		id_char_at > 0 && id_trim_pass > 0 && id_trim_inv > 0 && id_uplus > 0 &&
+		id_bnot > 0 && id_band > 0 && id_shl > 0 && id_rem_eq > 0 &&
+		id_re_flag > 0 && id_re_quant > 0,
+		"located all 18 live-execution target mutants",
+	)
+
+	drv_path, _ := _join_path_alloc(tmp_dir, "u3_driver.mjs", alloc)
+	defer delete(drv_path, alloc)
+	db, _ := strings.builder_make(0, 2048, alloc)
+	defer strings.builder_destroy(&db)
+	dw := strings.to_writer(&db)
+	_, _ = strings.write_string(&db, "import assert from 'node:assert/strict';\nlet activeId = 0;\nglobalThis.__mm = (id) => id === activeId;\nconst m = await import(")
+	_ = test_core.write_json_string(dw, sut_path)
+	_, _ = strings.write_string(&db, ");\n")
+	_, _ = strings.write_string(&db, `
+// Baseline dry-run (activeId === 0)
+assert.equal(m.arrowSync(3), 6);
+assert.equal(await m.arrowAsync(3), 4);
+assert.equal(m.greet('Bob'), 'hi Bob');
+assert.equal(m.emptyTpl(), '');
+assert.deepEqual(m.makeEmptyArr(), []);
+assert.deepEqual(m.makeNewArr(1, 2), [1, 2]);
+assert.equal(m.pickSwitch(1), 10);
+assert.deepEqual(m.filterPos([-1, 2, -3, 4]), [2, 4]);
+assert.equal(m.optFilter(null), undefined);
+assert.equal(m.optFilter({ arr: [-1, 5] }), 1);
+assert.equal(m.firstChar('abc'), 'a');
+assert.equal(m.trimLeftStr('  hi  '), 'hi  ');
+assert.equal(m.unaryPlus('7'), 7);
+assert.equal(m.bitwiseNot(0), -1);
+assert.equal(m.bitAnd(6, 3), 2);
+assert.equal(m.shiftLeft(4, 1), 8);
+assert.equal(m.remAssign(7, 4), 3);
+assert.equal(m.matchWord('FOO'), true);
+assert.equal(m.matchQuant('aaa'), true);
+`)
+	fmt.sbprintf(&db, `
+// Active mutant verifications
+activeId = %d; assert.equal(m.arrowSync(3), undefined);
+activeId = %d; assert.equal(await m.arrowAsync(3), undefined);
+activeId = %d; assert.equal(m.greet('Bob'), '');
+activeId = %d; assert.equal(m.emptyTpl(), '__mimir_mut__');
+activeId = %d; assert.deepEqual(m.makeEmptyArr(), ['__mimir_mut__']);
+activeId = %d; assert.deepEqual(m.makeNewArr(1, 2), []);
+activeId = %d; assert.equal(m.pickSwitch(1), 20); // case 1 emptied -> falls through to case 2!
+activeId = %d; assert.deepEqual(m.filterPos([-1, 2]), [-1, 2]);
+activeId = %d; assert.equal(m.firstChar('abc'), '');
+activeId = %d; assert.equal(m.trimLeftStr('  hi  '), '  hi  ');
+activeId = %d; assert.equal(m.trimLeftStr('  hi  '), '  hi');
+activeId = %d; assert.equal(m.unaryPlus('7'), -7);
+activeId = %d; assert.equal(m.bitwiseNot(0), 0);
+activeId = %d; assert.equal(m.bitAnd(6, 3), 7);
+activeId = %d; assert.equal(m.shiftLeft(4, 1), 2);
+activeId = %d; assert.equal(m.remAssign(7, 4), 28);
+activeId = %d; assert.equal(m.matchWord('FOO'), false);
+activeId = %d; assert.equal(m.matchQuant('aaa'), false);
+`,
+		id_arrow_sync, id_arrow_async, id_tpl_nonempty, id_tpl_empty,
+		id_arr_empty, id_new_arr, id_switch_c1, id_filter,
+		id_char_at, id_trim_pass, id_trim_inv, id_uplus,
+		id_bnot, id_band, id_shl, id_rem_eq,
+		id_re_flag, id_re_quant,
+	)
+	testing.expect(t, os.write_entire_file(drv_path, strings.to_string(db)) == nil, "write u3_driver.mjs")
+
+	argv := [2]string{node_bin, drv_path}
+	pr := test_core.run_command_with_pgid_timeout(test_core.Proc_Options{
+		argv       = argv[:],
+		timeout_ms = 5000,
+	}, alloc)
+	testing.expectf(t, pr.err == .None && pr.exit_code == 0, "live Node v22 U3 execution failed: err=%v exit=%d", pr.err, pr.exit_code)
 }

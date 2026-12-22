@@ -620,7 +620,7 @@ run_mutate :: proc(opts: Mutate_Options, alloc: mem.Allocator) -> Mutate_Result 
 			&res,
 			DIAG_X_MUTATE_INVALID_OPTS,
 			msg,
-			"valid mutators: all, arithmetic, equality, logical, conditional, boolean, block, string, array, object, optional_chain, method_expr, assignment, update, regex",
+			"valid mutators: all, arithmetic, equality, logical, conditional, boolean, block, string, array, object, optional_chain, method_expr, assignment, update, regex, arrow, unary, bitwise",
 			"",
 		)
 		return res

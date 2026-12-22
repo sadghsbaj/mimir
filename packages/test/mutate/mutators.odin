@@ -1,15 +1,17 @@
 #+vet explicit-allocators
 package test_mutate
 
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:regex"
+import sp "mimir:span"
 import "mimir:syntax"
 
 // =============================================================================
-// StrykerJS v8+ Inspired Mutator Family Catalog (14 Families)
+// StrykerJS v8+ & Beyond Mutator Family Catalog (17 Canonical Families)
 // =============================================================================
 
 Mutator_Family :: enum u8 {
@@ -27,6 +29,9 @@ Mutator_Family :: enum u8 {
 	Assignment,
 	Update,
 	Regex,
+	Arrow,
+	Unary,
+	Bitwise,
 }
 
 Mutator_Set :: bit_set[Mutator_Family; u32]
@@ -46,6 +51,9 @@ ALL_MUTATORS :: Mutator_Set{
 	.Assignment,
 	.Update,
 	.Regex,
+	.Arrow,
+	.Unary,
+	.Bitwise,
 }
 
 @(rodata)
@@ -64,6 +72,9 @@ MUTATOR_FAMILY_NAMES := [Mutator_Family]string{
 	.Assignment     = "assignment",
 	.Update         = "update",
 	.Regex          = "regex",
+	.Arrow          = "arrow",
+	.Unary          = "unary",
+	.Bitwise        = "bitwise",
 }
 
 @(require_results)
@@ -71,7 +82,7 @@ mutator_family_name :: #force_inline proc "contextless" (f: Mutator_Family) -> s
 	return MUTATOR_FAMILY_NAMES[f]
 }
 
-// Parses a single mutator family name (ASCII case-insensitive, supports hyphens or underscores).
+// Parses a single mutator family name (ASCII case-insensitive, supports hyphens, underscores, and Stryker aliases).
 @(require_results)
 mutator_family_from_name :: proc "contextless" (raw: string) -> (Mutator_Family, bool) {
 	if len(raw) == 0 || len(raw) > 32 {
@@ -105,9 +116,9 @@ mutator_family_from_name :: proc "contextless" (raw: string) -> (Mutator_Family,
 		return .Array, true
 	case "object":
 		return .Object, true
-	case "optional_chain", "optional-chain", "optional_chaining":
+	case "optional_chain", "optional-chain", "optional_chaining", "optional-chaining":
 		return .Optional_Chain, true
-	case "method_expr", "method-expr", "method_expression":
+	case "method_expr", "method-expr", "method_expression", "method-expression":
 		return .Method_Expr, true
 	case "assignment":
 		return .Assignment, true
@@ -115,6 +126,12 @@ mutator_family_from_name :: proc "contextless" (raw: string) -> (Mutator_Family,
 		return .Update, true
 	case "regex":
 		return .Regex, true
+	case "arrow", "arrow-function", "arrow_function":
+		return .Arrow, true
+	case "unary", "unary-operator", "unary_operator":
+		return .Unary, true
+	case "bitwise", "bitwise-operator", "bitwise_operator":
+		return .Bitwise, true
 	}
 	return .Arithmetic, false
 }
@@ -195,6 +212,26 @@ arithmetic_binary_mutations :: proc "contextless" (op: syntax.Binary_Op) -> Op_R
 	return {}
 }
 
+// Bitwise binary operator mutations: `&`<->`|`, `<<`<->`>>`, `>>>`->`>>`, `^`->`&`.
+@(require_results)
+bitwise_binary_mutations :: proc "contextless" (op: syntax.Binary_Op) -> Op_Replacements {
+	#partial switch op {
+	case .Bitwise_And:
+		return Op_Replacements{ops = {"|", ""}, count = 1}
+	case .Bitwise_Or:
+		return Op_Replacements{ops = {"&", ""}, count = 1}
+	case .Shift_Left:
+		return Op_Replacements{ops = {">>", ""}, count = 1}
+	case .Shift_Right:
+		return Op_Replacements{ops = {"<<", ""}, count = 1}
+	case .Shift_Right_Zero_Fill:
+		return Op_Replacements{ops = {">>", ""}, count = 1}
+	case .Bitwise_Xor:
+		return Op_Replacements{ops = {"&", ""}, count = 1}
+	}
+	return {}
+}
+
 // Equality & relational operator mutations (StrykerJS v8 spec).
 @(require_results)
 equality_binary_mutations :: proc "contextless" (op: syntax.Binary_Op) -> Op_Replacements {
@@ -233,7 +270,10 @@ logical_op_mutations :: proc "contextless" (op: syntax.Logical_Op) -> Op_Replace
 	return {}
 }
 
-// Compound assignment mutations: `+=`<->`-=`, `*=`<->`/=`, `&&=`<->`||=`, `??=`->`=`.
+// Compound assignment mutations:
+// `+=`<->`-=`, `*=`<->`/=`, `%=`->`*=`, `**=`->`*=`,
+// `&=`<->`|=`, `<<=`<->`>>=`, `>>>=`->`>>=`, `^=`->`&=`,
+// `&&=`<->`||=`, `??=`->`=`.
 @(require_results)
 assignment_op_mutations :: proc "contextless" (op: syntax.Assignment_Op) -> Op_Replacements {
 	#partial switch op {
@@ -245,6 +285,22 @@ assignment_op_mutations :: proc "contextless" (op: syntax.Assignment_Op) -> Op_R
 		return Op_Replacements{ops = {"/=", ""}, count = 1}
 	case .Division:
 		return Op_Replacements{ops = {"*=", ""}, count = 1}
+	case .Remainder:
+		return Op_Replacements{ops = {"*=", ""}, count = 1}
+	case .Exponential:
+		return Op_Replacements{ops = {"*=", ""}, count = 1}
+	case .Bitwise_And:
+		return Op_Replacements{ops = {"|=", ""}, count = 1}
+	case .Bitwise_Or:
+		return Op_Replacements{ops = {"&=", ""}, count = 1}
+	case .Bitwise_Xor:
+		return Op_Replacements{ops = {"&=", ""}, count = 1}
+	case .Shift_Left:
+		return Op_Replacements{ops = {">>=", ""}, count = 1}
+	case .Shift_Right:
+		return Op_Replacements{ops = {"<<=", ""}, count = 1}
+	case .Shift_Right_Zero_Fill:
+		return Op_Replacements{ops = {">>=", ""}, count = 1}
 	case .Logical_And:
 		return Op_Replacements{ops = {"||=", ""}, count = 1}
 	case .Logical_Or:
@@ -267,7 +323,7 @@ update_op_inverse :: proc "contextless" (op: syntax.Update_Op) -> string {
 	return ""
 }
 
-// Safe known inverse method name pairs for `method_expr`.
+// Safe known inverse method name pairs for `method_expr` (10 bidirectional pairs = 20 entries).
 @(require_results)
 method_expr_inverse :: proc "contextless" (name: string) -> (replacement: string, ok: bool) {
 	switch name {
@@ -279,6 +335,10 @@ method_expr_inverse :: proc "contextless" (name: string) -> (replacement: string
 		return "toLowerCase", true
 	case "toLowerCase":
 		return "toUpperCase", true
+	case "toLocaleUpperCase":
+		return "toLocaleLowerCase", true
+	case "toLocaleLowerCase":
+		return "toLocaleUpperCase", true
 	case "some":
 		return "every", true
 	case "every":
@@ -309,6 +369,29 @@ method_expr_inverse :: proc "contextless" (name: string) -> (replacement: string
 		return "padStart", true
 	}
 	return "", false
+}
+
+// Returns true iff `obj.<name>(...)` should also be mutated to `obj` (StrykerJS v8+ passthrough catalog).
+@(require_results)
+method_expr_is_receiver_passthrough :: proc "contextless" (name: string) -> bool {
+	switch name {
+	case "filter",
+	     "slice",
+	     "sort",
+	     "toSorted",
+	     "reverse",
+	     "toReversed",
+	     "trim",
+	     "trimStart",
+	     "trimEnd",
+	     "trimLeft",
+	     "trimRight",
+	     "substring",
+	     "substr",
+	     "flat":
+		return true
+	}
+	return false
 }
 
 // =============================================================================
@@ -389,15 +472,238 @@ is_protected_directive_string :: proc "contextless" (s: string) -> bool {
 }
 
 // =============================================================================
-// RegExp Mutation & Validation (`mimir:regex`)
+// Deep Native `mimir:regex` AST RegExp Mutator & Validator
 // =============================================================================
 
-// Generates validated mutated regex literal strings (including `/.../flags`) from `lit`.
-// Rules:
-// - Flip `\d`<->`\D`, `\w`<->`\W`, `\s`<->`\S` (respecting escaped `\\`)
-// - Strip leading `^` anchor
-// - Strip trailing unescaped `$` anchor
-// Every candidate is validated via `mimir:regex.validate_pattern`; invalid patterns are dropped.
+// Cap mutants generated per single regex literal so pathological 500-char regexes stay bounded.
+MAX_REGEX_MUTANTS_PER_LITERAL :: 16
+
+@(private = "file")
+_Regex_Mutate_Ctx :: struct {
+	pattern:      string,
+	flags_str:    string,
+	parsed_flags: regex.Flags,
+	orig_raw:     string,
+	val_arena:    ^arena.Arena,
+	out:          ^[dynamic]string,
+	alloc:        mem.Allocator,
+	max_ast_muts: int,
+}
+
+@(private = "file")
+_regex_try_push :: proc(
+	dst: ^[dynamic]string,
+	val_arena: ^arena.Arena,
+	cand_pattern: string,
+	flags_str: string,
+	parsed_flags: regex.Flags,
+	orig_raw: string,
+	max_total: int,
+	alloc: mem.Allocator,
+) {
+	if len(dst^) >= max_total {
+		return
+	}
+	eff_pat := cand_pattern if len(cand_pattern) > 0 else "(?:)"
+	// Never allow leading `*` (e.g. stripping `^` from `/^*a/` -> `/*a/` block comment opener!).
+	if len(eff_pat) > 0 && eff_pat[0] == '*' {
+		return
+	}
+	arena.reset(val_arena)
+	if !regex.validate_pattern(val_arena, eff_pat, parsed_flags) {
+		return
+	}
+	b, berr := strings.builder_make(0, len(eff_pat) + len(flags_str) + 2, alloc)
+	if berr != .None {
+		return
+	}
+	_ = strings.write_byte(&b, '/')
+	_ = strings.write_string(&b, eff_pat)
+	_ = strings.write_byte(&b, '/')
+	_ = strings.write_string(&b, flags_str)
+	full := strings.to_string(b)
+	if full == orig_raw {
+		delete(full, alloc)
+		return
+	}
+	for existing in dst^ {
+		if existing == full {
+			delete(full, alloc)
+			return
+		}
+	}
+	if _, aerr := append(dst, full); aerr != .None {
+		delete(full, alloc)
+	}
+}
+
+@(private = "file")
+_regex_emit_replace :: proc(ctx: ^_Regex_Mutate_Ctx, span: sp.Span, repl: string) {
+	if len(ctx.out^) >= ctx.max_ast_muts {
+		return
+	}
+	if !sp.is_valid(span) || int(span.end) > len(ctx.pattern) {
+		return
+	}
+	prefix := ctx.pattern[:span.start]
+	suffix := ctx.pattern[span.end:]
+	buf, err := make([]u8, len(prefix) + len(repl) + len(suffix), ctx.alloc)
+	if err != .None {
+		return
+	}
+	defer delete(buf, ctx.alloc)
+	copy(buf[:len(prefix)], prefix)
+	off := len(prefix)
+	copy(buf[off:off + len(repl)], repl)
+	off += len(repl)
+	copy(buf[off:], suffix)
+	_regex_try_push(ctx.out, ctx.val_arena, string(buf), ctx.flags_str, ctx.parsed_flags, ctx.orig_raw, ctx.max_ast_muts, ctx.alloc)
+}
+
+@(private = "file")
+_regex_emit_insert :: proc(ctx: ^_Regex_Mutate_Ctx, offset: u32, ins: string) {
+	_regex_emit_replace(ctx, sp.empty_at(offset), ins)
+}
+
+@(private = "file")
+_regex_walk_enter :: proc(v: ^regex.Visitor, node: regex.Node) -> regex.Walk_Control {
+	ctx := (^_Regex_Mutate_Ctx)(v.user_data)
+	if len(ctx.out^) >= ctx.max_ast_muts {
+		return .Stop
+	}
+
+	#partial switch n in node {
+	case ^regex.Boundary_Assertion:
+		switch n.kind {
+		case .Start, .End:
+			// Strip `^` and `$` anchors at any assertion position (guarding empty & `/*`).
+			_regex_emit_replace(ctx, n.span, "")
+		case .Boundary:
+			// `\b` -> `\B`
+			if sp.length(n.span) == 2 && int(n.span.end) <= len(ctx.pattern) && ctx.pattern[n.span.start] == '\\' {
+				_regex_emit_replace(ctx, n.span, `\B`)
+			}
+		case .Negative_Boundary:
+			// `\B` -> `\b`
+			if sp.length(n.span) == 2 && int(n.span.end) <= len(ctx.pattern) && ctx.pattern[n.span.start] == '\\' {
+				_regex_emit_replace(ctx, n.span, `\b`)
+			}
+		case .Start_Buffer, .End_Buffer, .End_Buffer_Optional_Newline:
+			// Strip buffer boundary anchors (`\A`, `\z`, `\Z`).
+			_regex_emit_replace(ctx, n.span, "")
+		}
+
+	case ^regex.Character_Class_Escape:
+		if sp.length(n.span) == 2 && int(n.span.end) <= len(ctx.pattern) && ctx.pattern[n.span.start] == '\\' {
+			switch n.kind {
+			case .D:
+				_regex_emit_replace(ctx, n.span, `\D`)
+			case .Negative_D:
+				_regex_emit_replace(ctx, n.span, `\d`)
+			case .W:
+				_regex_emit_replace(ctx, n.span, `\W`)
+			case .Negative_W:
+				_regex_emit_replace(ctx, n.span, `\w`)
+			case .S:
+				_regex_emit_replace(ctx, n.span, `\S`)
+			case .Negative_S:
+				_regex_emit_replace(ctx, n.span, `\s`)
+			}
+		}
+
+	case ^regex.Character_Class:
+		// Negate character class: `[a-z]` <-> `[^a-z]` (skip v-mode classes containing multi-char strings).
+		if sp.length(n.span) >= 2 &&
+		   int(n.span.end) <= len(ctx.pattern) &&
+		   ctx.pattern[n.span.start] == '[' &&
+		   ctx.pattern[n.span.end - 1] == ']' {
+			if n.negative {
+				if n.span.start + 1 < n.span.end && ctx.pattern[n.span.start + 1] == '^' {
+					_regex_emit_replace(ctx, sp.from_bounds(n.span.start + 1, n.span.start + 2), "")
+				}
+			} else if !n.strings {
+				_regex_emit_insert(ctx, n.span.start + 1, "^")
+			}
+		}
+
+	case ^regex.Look_Around_Assertion:
+		// Flip positive <-> negative lookahead and lookbehind: `(?=...)`<->`(?!...)`, `(?<=...)`<->`(?<!...)`.
+		if int(n.span.end) <= len(ctx.pattern) {
+			switch n.kind {
+			case .Lookahead:
+				if n.span.start + 3 <= n.span.end && ctx.pattern[n.span.start:n.span.start + 3] == "(?=" {
+					_regex_emit_replace(ctx, sp.from_bounds(n.span.start + 2, n.span.start + 3), "!")
+				}
+			case .Negative_Lookahead:
+				if n.span.start + 3 <= n.span.end && ctx.pattern[n.span.start:n.span.start + 3] == "(?!" {
+					_regex_emit_replace(ctx, sp.from_bounds(n.span.start + 2, n.span.start + 3), "=")
+				}
+			case .Lookbehind:
+				if n.span.start + 4 <= n.span.end && ctx.pattern[n.span.start:n.span.start + 4] == "(?<=" {
+					_regex_emit_replace(ctx, sp.from_bounds(n.span.start + 3, n.span.start + 4), "!")
+				}
+			case .Negative_Lookbehind:
+				if n.span.start + 4 <= n.span.end && ctx.pattern[n.span.start:n.span.start + 4] == "(?<!" {
+					_regex_emit_replace(ctx, sp.from_bounds(n.span.start + 3, n.span.start + 4), "=")
+				}
+			}
+		}
+
+	case ^regex.Quantifier:
+		body_span := regex.term_span(n.body)
+		if !sp.is_valid(body_span) || !sp.contains(n.span, body_span) || body_span.end >= n.span.end || int(n.span.end) > len(ctx.pattern) {
+			return .Continue
+		}
+		q_span := sp.from_bounds(body_span.end, n.span.end)
+		q_suffix := ctx.pattern[q_span.start:q_span.end]
+
+		// 1. Remove quantifier (`x+`->`x`, `x*`->`x`, `x?`->`x`, `x{n,m}`->`x`, `x{n,}`->`x`, `x{n}`->`x` for n!=1).
+		if !(n.min == 1 && n.max == 1) {
+			_regex_emit_replace(ctx, q_span, "")
+		}
+
+		// 2. Braced range quantifiers: `x{n,m}` -> `x{n}` & `x{0,m}`, `x{n,}` -> `x{n}`.
+		if len(q_suffix) >= 3 && q_suffix[0] == '{' {
+			if n.max == regex.QUANTIFIER_UNBOUNDED {
+				buf: [32]u8 = ---
+				exact_q := fmt.bprintf(buf[:], "{{%d}}", n.min)
+				_regex_emit_replace(ctx, q_span, exact_q)
+			} else if n.min != n.max {
+				buf1: [32]u8 = ---
+				min_q := fmt.bprintf(buf1[:], "{{%d}}", n.min)
+				_regex_emit_replace(ctx, q_span, min_q)
+				if n.min > 0 {
+					buf2: [48]u8 = ---
+					zero_max_q := fmt.bprintf(buf2[:], "{{0,%d}}", n.max)
+					_regex_emit_replace(ctx, q_span, zero_max_q)
+				}
+			}
+		}
+
+		// 3. Greedy <-> Lazy toggle (`+`<->`+?`, `*`<->`*?`, `?`<->`??`, `{n,m}`<->`{n,m}?`, `{n,}`<->`{n,}?`).
+		// Skip fixed exact `{n}` (`min == max`) because `{n}` and `{n}?` are semantically identical.
+		if n.min != n.max {
+			if n.greedy {
+				_regex_emit_insert(ctx, n.span.end, "?")
+			} else if n.span.end > body_span.end && ctx.pattern[n.span.end - 1] == '?' {
+				_regex_emit_replace(ctx, sp.from_bounds(n.span.end - 1, n.span.end), "")
+			}
+		}
+	}
+
+	return .Stop if len(ctx.out^) >= ctx.max_ast_muts else .Continue
+}
+
+// Generates validated mutated regex literal strings (including `/.../flags`) from `lit` using
+// Mimir's native `mimir:regex` AST parser & validator:
+// 1. Character class escapes & word boundaries: `\d`<->`\D`, `\w`<->`\W`, `\s`<->`\S`, `\b`<->`\B`
+// 2. Anchors: strip `^` and `$` at any assertion span (guarding empty `//` and `/*` comments)
+// 3. Quantifiers: `x+`->`x`, `x*`->`x`, `x?`->`x`, `x{n,m}`->`x{n}`/`x{0,m}`/`x`, `x{n,}`->`x{n}`/`x`, `x{n}`->`x`
+// 4. Greedy <-> Lazy quantifiers: `+?`<->`+`, `*?`<->`*`, `??`<->`?`, `{n,m}?`<->`{n,m}`, `{n,}?`<->`{n,}`
+// 5. Character class negation: `[a-z]` <-> `[^a-z]`
+// 6. Lookarounds: `(?=...)` <-> `(?!...)`, `(?<=...)` <-> `(?<!...)`
+// 7. Flags: strip individual `i`, `m`, `s` flags (`/[a-z]/gi` -> `/[a-z]/g`)
+// Capped at `MAX_REGEX_MUTANTS_PER_LITERAL` (16) per regex literal.
 @(require_results)
 generate_regex_mutations :: proc(
 	lit: ^ast.RegExp_Literal,
@@ -405,7 +711,7 @@ generate_regex_mutations :: proc(
 ) -> (
 	out: [dynamic]string,
 ) {
-	out = make([dynamic]string, 0, 4, alloc)
+	out = make([dynamic]string, 0, 8, alloc)
 	if lit == nil || len(lit.raw) < 2 || lit.raw[0] != '/' {
 		return out
 	}
@@ -429,6 +735,16 @@ generate_regex_mutations :: proc(
 		return out
 	}
 
+	parse_arena: arena.Arena
+	if arena.init(&parse_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 256 * mem.Kilobyte,
+		commit_size  = 16 * mem.Kilobyte,
+	}) != nil {
+		return out
+	}
+	defer arena.destroy(&parse_arena)
+
 	val_arena: arena.Arena
 	if arena.init(&val_arena, arena.Arena_Options{
 		mode         = .Growing_VM,
@@ -439,102 +755,62 @@ generate_regex_mutations :: proc(
 	}
 	defer arena.destroy(&val_arena)
 
-	try_push_pattern :: proc(
-		dst: ^[dynamic]string,
-		val_arena: ^arena.Arena,
-		cand_pattern: string,
-		flags_str: string,
-		parsed_flags: regex.Flags,
-		orig_raw: string,
-		alloc: mem.Allocator,
-	) {
-		eff_pat := cand_pattern if len(cand_pattern) > 0 else "(?:)"
-		// P2-1: Never allow leading `*` (e.g. stripping `^` from Annex-B `/^*a/` -> `/*a/` block comment opener!).
-		if len(eff_pat) > 0 && eff_pat[0] == '*' {
-			return
+	// Reserve slots for removable `i`/`m`/`s` flags so flag mutations are never starved by the cap.
+	removable_flags := 0
+	for i in 0 ..< len(flags_str) {
+		ch := flags_str[i]
+		if ch == 'i' || ch == 'm' || ch == 's' {
+			removable_flags += 1
 		}
-		// Never produce an unescaped `/` that terminates the regex literal prematurely.
-		arena.reset(val_arena)
-		if !regex.validate_pattern(val_arena, eff_pat, parsed_flags) {
-			return
-		}
-		b, berr := strings.builder_make(0, len(eff_pat) + len(flags_str) + 2, alloc)
-		if berr != .None {
-			return
-		}
-		_ = strings.write_byte(&b, '/')
-		_ = strings.write_string(&b, eff_pat)
-		_ = strings.write_byte(&b, '/')
-		_ = strings.write_string(&b, flags_str)
-		full := strings.to_string(b)
-		if full == orig_raw {
-			delete(full, alloc)
-			return
-		}
-		for existing in dst^ {
-			if existing == full {
-				delete(full, alloc)
-				return
+	}
+	max_ast_muts := max(0, MAX_REGEX_MUTANTS_PER_LITERAL - removable_flags)
+
+	if len(pattern) > 0 && max_ast_muts > 0 {
+		parse_res := regex.parse_pattern(&parse_arena, pattern, parsed_flags)
+		if !parse_res.has_errors && parse_res.pattern != nil {
+			mctx := _Regex_Mutate_Ctx{
+				pattern      = pattern,
+				flags_str    = flags_str,
+				parsed_flags = parsed_flags,
+				orig_raw     = lit.raw,
+				val_arena    = &val_arena,
+				out          = &out,
+				alloc        = alloc,
+				max_ast_muts = max_ast_muts,
 			}
-		}
-		if _, aerr := append(dst, full); aerr != .None {
-			delete(full, alloc)
-		}
-	}
-
-	// 1. Strip leading `^` anchor.
-	if len(pattern) > 0 && pattern[0] == '^' {
-		try_push_pattern(&out, &val_arena, pattern[1:], flags_str, parsed_flags, lit.raw, alloc)
-	}
-
-	// 2. Strip trailing unescaped `$` anchor.
-	if len(pattern) > 0 && pattern[len(pattern) - 1] == '$' {
-		// Count preceding consecutive backslashes; even count means `$` is unescaped.
-		bs := 0
-		for j := len(pattern) - 2; j >= 0 && pattern[j] == '\\'; j -= 1 {
-			bs += 1
-		}
-		if bs % 2 == 0 {
-			try_push_pattern(&out, &val_arena, pattern[:len(pattern) - 1], flags_str, parsed_flags, lit.raw, alloc)
-		}
-	}
-
-	// 3. Flip `\d`<->`\D`, `\w`<->`\W`, `\s`<->`\S` outside escaped backslashes.
-	MAX_SHORTHAND_MUTANTS :: 8
-	shorthand_count := 0
-	i := 0
-	for i + 1 < len(pattern) && shorthand_count < MAX_SHORTHAND_MUTANTS {
-		if pattern[i] != '\\' {
-			i += 1
-			continue
-		}
-		next := pattern[i + 1]
-		flipped: u8 = 0
-		switch next {
-		case 'd':
-			flipped = 'D'
-		case 'D':
-			flipped = 'd'
-		case 'w':
-			flipped = 'W'
-		case 'W':
-			flipped = 'w'
-		case 's':
-			flipped = 'S'
-		case 'S':
-			flipped = 's'
-		}
-		if flipped != 0 {
-			buf, berr := make([]u8, len(pattern), alloc)
-			if berr == .None {
-				copy(buf, pattern)
-				buf[i + 1] = flipped
-				try_push_pattern(&out, &val_arena, string(buf), flags_str, parsed_flags, lit.raw, alloc)
-				delete(buf, alloc)
-				shorthand_count += 1
+			vis := regex.Visitor{
+				user_data  = &mctx,
+				enter_node = _regex_walk_enter,
 			}
+			regex.walk_pattern(parse_res.pattern, &vis)
 		}
-		i += 2
+	}
+
+	// Category 7: Strip individual `i`, `m`, `s` flags (never strip `g`/`y`/`u`/`v`/`d`).
+	if removable_flags > 0 && len(flags_str) <= 16 {
+		for i in 0 ..< len(flags_str) {
+			if len(out) >= MAX_REGEX_MUTANTS_PER_LITERAL {
+				break
+			}
+			ch := flags_str[i]
+			if ch != 'i' && ch != 'm' && ch != 's' {
+				continue
+			}
+			fbuf: [16]u8 = ---
+			w := 0
+			for j in 0 ..< len(flags_str) {
+				if j != i {
+					fbuf[w] = flags_str[j]
+					w += 1
+				}
+			}
+			cand_flags_str := string(fbuf[:w])
+			cand_flags, cand_ok := regex.parse_flags(cand_flags_str)
+			if !cand_ok {
+				continue
+			}
+			_regex_try_push(&out, &val_arena, pattern, cand_flags_str, cand_flags, lit.raw, MAX_REGEX_MUTANTS_PER_LITERAL, alloc)
+		}
 	}
 
 	return out

@@ -35,7 +35,11 @@ Unified, AI-agent-first testing engine: unit test execution (Vitest / `node --te
 4. **Output sorting:** Files sorted lowest `line_pct` first; files at 100% across lines, branches, and functions are folded into `(+N files at 100%)` in compact mode.
 
 ### AST Mutation Testing: `mimir test mutate [paths...] [flags]`
-Native AST mutant schemata (JS/TS/JSX/TSX/Svelte/Astro, zero disk pollution via Vite `enforce: 'pre'` hook), `Overlay_FS` TypeScript type-check pre-filter, dry-run per-test coverage pruning, SQLite incremental cache, and warm multi-worker PGID Vitest pool with adaptive timeouts.
+Native 17-family StrykerJS v8+ & beyond AST mutant schemata (JS/TS/JSX/TSX/Svelte/Astro, zero disk pollution via Vite `enforce: 'pre'` hook), `Overlay_FS` TypeScript type-check pre-filter, dry-run per-test coverage pruning, SQLite incremental cache, and warm multi-worker PGID Vitest pool with adaptive timeouts.
+
+**17 Canonical Mutator Families (default `all`):**
+- `arithmetic` (`+`↔`-`, `*`↔`/`, `%`→`*`, `**`→`*`), `equality` (`===`↔`!==`, `==`↔`!=`, `<`/`>`/`<=`/`>=`), `logical` (`&&`↔`||`, `??`→`&&`), `conditional` (`if`/ternary/loop tests, `switch` case bodies, standalone `&&`/`||` conditions), `boolean` (`true`↔`false`), `block` (non-empty `{ ... }`→`{}`), `string` (`"..."`↔`""`, untagged template literals `` `...` ``↔`` `` ``, guarding tagged templates/imports/`typeof`/directives), `array` (`[a,b]`→`[]`, `[]`→`["__mimir_mut__"]`, `new Array(...)`↔`new Array()`/`new Array("__mimir_mut__")`), `object` (`{...}`→`{}`), `optional_chain` (remove `?.` per link), `method_expr` (10 inverse pairs incl. `toLocaleUpperCase`↔`toLocaleLowerCase`, 14 receiver-passthroughs `filter`/`slice`/`sort`/`toSorted`/`reverse`/`toReversed`/`trim*`/`substring`/`substr`/`flat`, plus `charAt`→`""`), `assignment` (`+=`↔`-=`, `*=`↔`/=`, `%=`→`*=`, `**=`→`*=`, `&=`↔`|=`, `<<=`↔`>>=`, `>>>=`→`>>=`, `^=`→`&=`, `&&=`↔`||=`, `??=`→`=`), `update` (`++`↔`--`), `regex` (native `mimir:regex` AST: `\d`/`\w`/`\s`/`\b` flips, `^`/`$` strip, quantifier removal & `{n,m}` narrowing, greedy↔lazy, `[...]`↔`[^...]`, lookaround flip, `i`/`m`/`s` flag strip; capped at 16/literal), `arrow` (concise `(x) => expr`→`undefined`), `unary` (`+x`→`-x`, `-x`→`+x`, `~x`→`x`, `!x`→`x`), `bitwise` (`&`↔`|`, `<<`↔`>>`, `>>>`→`>>`, `^`→`&`).
+- Case-insensitive with aliases (`optional-chain`, `method-expr`, `arrow-function`/`arrow_function`, `unary-operator`/`unary_operator`, `bitwise-operator`/`bitwise_operator`) and `!` exclusion prefix.
 
 | Flag | Values / Default | Meaning |
 |---|---|---|
@@ -43,7 +47,7 @@ Native AST mutant schemata (JS/TS/JSX/TSX/Svelte/Astro, zero disk pollution via 
 | `--changed` | bool | Scope mutation targets to git-changed workspace source files (exits `0` with 0 mutants when no mutable files changed). |
 | `--base <ref>` | git ref | Include committed changes in `<ref>...HEAD` (requires `--changed`; must not start with `-`). |
 | `--budget <N>` | `0..100000` (def `0`) | Maximum mutants to execute (`0` = unlimited). |
-| `--mutators <csv>` | CSV / repeatable (def `all`) | Mutator families: `all`, `arithmetic`, `equality`, `logical`, `conditional`, `boolean`, `block`, `string`, `array`, `object`, `optional_chain`, `method_expr`, `assignment`, `update`, `regex` (prefix `!` to exclude). |
+| `--mutators <csv>` | CSV / repeatable (def `all`) | Mutator families: `all`, `arithmetic`, `equality`, `logical`, `conditional`, `boolean`, `block`, `string`, `array`, `object`, `optional_chain`, `method_expr`, `assignment`, `update`, `regex`, `arrow`, `unary`, `bitwise` (aliases + prefix `!` to exclude). |
 | `--workers <N>` | `0..64` (def `0` = auto) | Parallel warm Vitest worker processes. |
 | `--timeout-ms <N>` | `500..600000` (def `5000`) | Base per-mutant timeout in ms. |
 | `--timeout-factor <N>` | `1..20` (def `3`) | Adaptive timeout multiplier applied to covering test duration. |
