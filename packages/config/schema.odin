@@ -47,13 +47,13 @@ WORKSPACE_FIELDS := [5]Field_Spec{
 		name     = "include",
 		kind     = .Glob_Array,
 		required = true,
-		desc     = "glob patterns of workspace files to include",
+		desc     = "workspace file globs",
 	},
 	{
 		name     = "ignore",
 		kind     = .Glob_Array,
 		required = true,
-		desc     = "glob patterns of paths to exclude",
+		desc     = "excluded path globs",
 	},
 	{
 		name     = "cache_dir",
@@ -65,7 +65,7 @@ WORKSPACE_FIELDS := [5]Field_Spec{
 		name     = "respect_gitignore",
 		kind     = .Bool,
 		required = true,
-		desc     = "honor .gitignore rules during discovery",
+		desc     = "honor .gitignore",
 	},
 	{
 		name      = "threads",
@@ -74,7 +74,7 @@ WORKSPACE_FIELDS := [5]Field_Spec{
 		has_range = true,
 		min_val   = 0,
 		max_val   = MAX_THREADS,
-		desc      = "worker threads (0 = auto)",
+		desc      = "workers (0=auto)",
 	},
 }
 
@@ -85,48 +85,48 @@ CHECK_FIELDS := [7]Field_Spec{
 		name     = "tsconfig",
 		kind     = .String,
 		required = true,
-		desc     = "path to tsconfig.json relative to project root",
+		desc     = "tsconfig.json path",
 	},
 	{
 		name     = "lib_dir",
 		kind     = .String,
 		required = false,
-		desc     = "optional custom TS lib.*.d.ts directory",
+		desc     = "custom TS lib.*.d.ts dir",
 	},
 	{
 		name              = "svelte",
 		kind              = .Bool,
 		required          = true,
 		allow_in_override = true,
-		desc              = "enable Svelte component checking",
+		desc              = "check Svelte",
 	},
 	{
 		name              = "astro",
 		kind              = .Bool,
 		required          = true,
 		allow_in_override = true,
-		desc              = "enable Astro component checking",
+		desc              = "check Astro",
 	},
 	{
 		name              = "jsx",
 		kind              = .Bool,
 		required          = true,
 		allow_in_override = true,
-		desc              = "enable JSX/TSX checking",
+		desc              = "check JSX/TSX",
 	},
 	{
 		name              = "skip_lib_check",
 		kind              = .Bool,
 		required          = true,
 		allow_in_override = true,
-		desc              = "skip type checking of .d.ts declaration files",
+		desc              = "skip .d.ts checks",
 	},
 	{
 		name              = "warnings_as_errors",
 		kind              = .Bool,
 		required          = true,
 		allow_in_override = true,
-		desc              = "treat warnings as hard errors",
+		desc              = "warnings as errors",
 	},
 }
 
@@ -233,51 +233,96 @@ FMT_FIELDS := [9]Field_Spec{
 LINT_RULE_SEVERITY_VALUES := [3]string{"off", "warn", "error"}
 
 @(private = "file")
-LINT_FIELDS := [8]Field_Spec{
+@(rodata)
+LINT_COMPLEXITY_FIELDS := [4]Field_Spec{
+	{
+		name              = "cognitive_warn",
+		kind              = .Int,
+		required          = false,
+		allow_in_override = true,
+		has_range         = true,
+		min_val           = MIN_LINT_COMPLEXITY_COGNITIVE,
+		max_val           = MAX_LINT_COMPLEXITY_COGNITIVE,
+		desc              = "cog warn (def 15)",
+	},
+	{
+		name              = "cognitive_error",
+		kind              = .Int,
+		required          = false,
+		allow_in_override = true,
+		has_range         = true,
+		min_val           = MIN_LINT_COMPLEXITY_COGNITIVE,
+		max_val           = MAX_LINT_COMPLEXITY_COGNITIVE,
+		desc              = "cog error (def 25)",
+	},
+	{
+		name              = "nesting_warn",
+		kind              = .Int,
+		required          = false,
+		allow_in_override = true,
+		has_range         = true,
+		min_val           = MIN_LINT_COMPLEXITY_NESTING,
+		max_val           = MAX_LINT_COMPLEXITY_NESTING,
+		desc              = "nest warn (def 4)",
+	},
+	{
+		name              = "nesting_error",
+		kind              = .Int,
+		required          = false,
+		allow_in_override = true,
+		has_range         = true,
+		min_val           = MIN_LINT_COMPLEXITY_NESTING,
+		max_val           = MAX_LINT_COMPLEXITY_NESTING,
+		desc              = "nest error (def 6)",
+	},
+}
+
+@(private = "file")
+LINT_FIELDS := [9]Field_Spec{
 	{
 		name              = "type_aware",
 		kind              = .Bool,
 		required          = true,
 		allow_in_override = true,
-		desc              = "enable type-aware lint rules",
+		desc              = "type-aware rules",
 	},
 	{
 		name              = "typos",
 		kind              = .Bool,
 		required          = true,
 		allow_in_override = true,
-		desc              = "enable identifier/comment typo checking",
+		desc              = "typo checks",
 	},
 	{
 		name     = "unused",
 		kind     = .Bool,
 		required = true,
-		desc     = "enable project-wide unused export/file analysis",
+		desc     = "unused export/file checks",
 	},
 	{
 		name     = "entry_points",
 		kind     = .Glob_Array,
 		required = true,
-		desc     = "entry-point globs exempt from unused analysis",
+		desc     = "unused-exempt globs",
 	},
 	{
 		name     = "ignore_words",
 		kind     = .String_Array,
 		required = true,
-		desc     = "words excluded from typo checking",
+		desc     = "ignored typo words",
 	},
 	{
 		name     = "plugins",
 		kind     = .String_Array,
 		required = true,
-		desc     = "relative .odin custom lint plugin paths",
+		desc     = "custom .odin plugins",
 	},
 	{
 		name              = "warnings_as_errors",
 		kind              = .Bool,
 		required          = true,
 		allow_in_override = true,
-		desc              = "treat lint warnings as hard errors",
+		desc              = "warnings as errors",
 	},
 	{
 		name              = "rules",
@@ -285,7 +330,16 @@ LINT_FIELDS := [8]Field_Spec{
 		required          = false,
 		allow_in_override = true,
 		allowed           = LINT_RULE_SEVERITY_VALUES[:],
-		desc              = "per-rule severity overrides ([lint.rules])",
+		desc              = "rule overrides",
+	},
+	{
+		name              = "complexity",
+		kind              = .Table,
+		required          = false,
+		allow_in_override = true,
+		sub_fields        = LINT_COMPLEXITY_FIELDS[:],
+		sub_section       = "lint.complexity",
+		desc              = "Complexity thresholds",
 	},
 }
 
@@ -296,7 +350,7 @@ MAP_FIELDS := [4]Field_Spec{
 		name     = "include_locals",
 		kind     = .Bool,
 		required = false,
-		desc     = "index block-local vars (default false)",
+		desc     = "block locals (def false)",
 	},
 	{
 		name      = "max_file_size",
@@ -305,19 +359,19 @@ MAP_FIELDS := [4]Field_Spec{
 		has_range = true,
 		min_val   = MIN_MAP_MAX_FILE_SIZE,
 		max_val   = MAX_MAP_MAX_FILE_SIZE,
-		desc      = "max file bytes (default 4194304)",
+		desc      = "max bytes (def 4194304)",
 	},
 	{
 		name     = "test_patterns",
 		kind     = .Glob_Array,
 		required = false,
-		desc     = "test file globs (default test/spec/__tests__)",
+		desc     = "test globs (def test/spec)",
 	},
 	{
 		name     = "entry_points",
 		kind     = .Glob_Array,
 		required = false,
-		desc     = "entry-point globs (default [])",
+		desc     = "entry globs (def [])",
 	},
 }
 
@@ -370,13 +424,13 @@ TEST_MUTATE_FIELDS := [10]Field_Spec{
 		name     = "include",
 		kind     = .Glob_Array,
 		required = false,
-		desc     = `source globs to mutate (default ["src/**"])`,
+		desc     = `mutate globs (def ["src/**"])`,
 	},
 	{
 		name     = "exclude",
 		kind     = .Glob_Array,
 		required = false,
-		desc     = "excluded globs (default tests/d.ts/config)",
+		desc     = "excluded globs (def tests/d.ts/config)",
 	},
 	{
 		name      = "mutators",
@@ -384,7 +438,7 @@ TEST_MUTATE_FIELDS := [10]Field_Spec{
 		required  = false,
 		non_empty = true,
 		allowed   = TEST_MUTATOR_GROUP_VALUES[:],
-		desc      = `mutator groups: all|arithmetic|equality|logical|conditional|boolean|block|string|array|object|optional_chain|method_expr|assignment|update|regex|arrow|unary|bitwise (prefix '!' to exclude; default ["all"])`,
+		desc      = `all|arithmetic|equality|logical|conditional|boolean|block|string|array|object|optional_chain|method_expr|assignment|update|regex|arrow|unary|bitwise (!excl; def ["all"])`,
 	},
 	{
 		name      = "budget",
@@ -393,7 +447,7 @@ TEST_MUTATE_FIELDS := [10]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_MUTATE_BUDGET,
 		max_val   = MAX_TEST_MUTATE_BUDGET,
-		desc      = "max mutants to test (0 = unlimited)",
+		desc      = "max mutants (0=unlim)",
 	},
 	{
 		name      = "timeout_ms",
@@ -402,7 +456,7 @@ TEST_MUTATE_FIELDS := [10]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_MUTATE_TIMEOUT_MS,
 		max_val   = MAX_TEST_MUTATE_TIMEOUT_MS,
-		desc      = "per-mutant base timeout ms (default 5000)",
+		desc      = "base timeout ms (def 5000)",
 	},
 	{
 		name      = "timeout_factor",
@@ -411,7 +465,7 @@ TEST_MUTATE_FIELDS := [10]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_MUTATE_TIMEOUT_FACTOR,
 		max_val   = MAX_TEST_MUTATE_TIMEOUT_FACTOR,
-		desc      = "timeout multiplier over dry run (default 3)",
+		desc      = "dry-run mult (def 3)",
 	},
 	{
 		name      = "workers",
@@ -420,19 +474,19 @@ TEST_MUTATE_FIELDS := [10]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_MUTATE_WORKERS,
 		max_val   = MAX_TEST_MUTATE_WORKERS,
-		desc      = "mutation worker count (0 = auto)",
+		desc      = "workers (0=auto)",
 	},
 	{
 		name     = "type_check",
 		kind     = .Bool,
 		required = false,
-		desc     = "filter type-invalid mutants (default true)",
+		desc     = "filter type-invalid (def true)",
 	},
 	{
 		name     = "cache",
 		kind     = .Bool,
 		required = false,
-		desc     = "enable incremental mutation cache (default true)",
+		desc     = "incremental cache (def true)",
 	},
 	{
 		name      = "dry_run_timeout_ms",
@@ -441,7 +495,7 @@ TEST_MUTATE_FIELDS := [10]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_MUTATE_DRY_RUN_TIMEOUT_MS,
 		max_val   = MAX_TEST_MUTATE_DRY_RUN_TIMEOUT_MS,
-		desc      = "baseline dry-run timeout ms (default 60000)",
+		desc      = "dry-run ms (def 60000)",
 	},
 }
 
@@ -451,7 +505,7 @@ TEST_FUZZ_FIELDS := [7]Field_Spec{
 		name     = "patterns",
 		kind     = .Glob_Array,
 		required = false,
-		desc     = `fuzz/prop file globs (default ["**/*.fuzz.*", "**/*.prop.*"])`,
+		desc     = `fuzz globs (def *.fuzz.*/.prop.*)`,
 	},
 	{
 		name      = "default_time_ms",
@@ -460,7 +514,7 @@ TEST_FUZZ_FIELDS := [7]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_FUZZ_TIME_MS,
 		max_val   = MAX_TEST_FUZZ_TIME_MS,
-		desc      = "default fuzz duration ms (default 5000)",
+		desc      = "duration ms (def 5000)",
 	},
 	{
 		name      = "default_runs",
@@ -469,7 +523,7 @@ TEST_FUZZ_FIELDS := [7]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_FUZZ_RUNS,
 		max_val   = MAX_TEST_FUZZ_RUNS,
-		desc      = "default max runs per target (default 5000)",
+		desc      = "max runs (def 5000)",
 	},
 	{
 		name      = "timeout_ms",
@@ -478,27 +532,27 @@ TEST_FUZZ_FIELDS := [7]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_FUZZ_TIMEOUT_MS,
 		max_val   = MAX_TEST_FUZZ_TIMEOUT_MS,
-		desc      = "per-input hang limit ms (default 250)",
+		desc      = "hang ms (def 250)",
 	},
 	{
 		name      = "allow_throws",
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `"custom"|"none"|"error"|"all" or CSV error classes (default "custom")`,
+		desc      = `"custom"|"none"|"error"|"all"|CSV (def "custom")`,
 	},
 	{
 		name     = "loader",
 		kind     = .Enum,
 		required = false,
 		allowed  = TEST_FUZZ_LOADER_VALUES[:],
-		desc     = `TS/JS module loader (default "auto")`,
+		desc     = `loader (def "auto")`,
 	},
 	{
 		name     = "stub_assets",
 		kind     = .Bool,
 		required = false,
-		desc     = "stub CSS/asset imports during fuzzing (default false)",
+		desc     = "stub assets (def false)",
 	},
 }
 
@@ -690,19 +744,19 @@ TEST_FIELDS := [9]Field_Spec{
 		kind     = .Enum,
 		required = false,
 		allowed  = TEST_RUNNER_VALUES[:],
-		desc     = `test runner (default "auto")`,
+		desc     = `runner (def "auto")`,
 	},
 	{
 		name     = "runner_cmd",
 		kind     = .String_Array,
 		required = false,
-		desc     = `custom runner argv (required non-empty if runner="custom")`,
+		desc     = `custom argv (if runner="custom")`,
 	},
 	{
 		name     = "test_patterns",
 		kind     = .Glob_Array,
 		required = false,
-		desc     = "test file globs (default test/spec/__tests__)",
+		desc     = "test globs (def test/spec)",
 	},
 	{
 		name      = "timeout_ms",
@@ -711,7 +765,7 @@ TEST_FIELDS := [9]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_TIMEOUT_MS,
 		max_val   = MAX_TEST_TIMEOUT_MS,
-		desc      = "test execution timeout ms (default 30000)",
+		desc      = "timeout ms (def 30000)",
 	},
 	{
 		name     = "coverage_provider",
@@ -724,7 +778,7 @@ TEST_FIELDS := [9]Field_Spec{
 		name     = "setup_files",
 		kind     = .String_Array,
 		required = false,
-		desc     = "relative test setup file paths (default [])",
+		desc     = "setup files (def [])",
 	},
 	{
 		name        = "mutate",
@@ -985,6 +1039,9 @@ _write_subtable_schema :: proc(w: io.Writer, f: ^Field_Spec) -> io.Error {
 	_write_str(w, f.sub_section) or_return
 	_write_str(w, "] (") or_return
 	_write_str(w, "required" if f.required else "optional") or_return
+	if f.allow_in_override {
+		_write_str(w, ", overridable") or_return
+	}
 	_write_str(w, ") - ") or_return
 	_write_str(w, f.desc) or_return
 	_write_str(w, "\n") or_return

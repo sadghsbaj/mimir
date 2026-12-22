@@ -66,6 +66,10 @@ DIAG_X_LINT_PERF_NO_REGEX_IN_LOOP       :: diag.Diag_Code(13003)
 DIAG_X_LINT_PERF_NO_DELETE              :: diag.Diag_Code(13004)
 DIAG_X_LINT_PERF_NO_SYNC_FS_IN_ASYNC    :: diag.Diag_Code(13005)
 
+// Complexity (13501..=13502).
+DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE    :: diag.Diag_Code(13501)
+DIAG_X_LINT_COMPLEXITY_MAX_NESTING      :: diag.Diag_Code(13502)
+
 // Web (14001..=14608).
 DIAG_X_LINT_HTML_REQUIRE_IMG_ALT                  :: diag.Diag_Code(14001)
 DIAG_X_LINT_HTML_NO_DUPLICATE_ID                  :: diag.Diag_Code(14002)
@@ -182,7 +186,9 @@ DIAG_X_LINT_PLUGIN_MAX                 :: diag.Diag_Code(18999)
 #assert(u16(DIAG_X_LINT_PERF_NO_ACCUMULATING_SPREAD) < u16(DIAG_X_LINT_PERF_NO_REGEX_IN_LOOP))
 #assert(u16(DIAG_X_LINT_PERF_NO_REGEX_IN_LOOP) < u16(DIAG_X_LINT_PERF_NO_DELETE))
 #assert(u16(DIAG_X_LINT_PERF_NO_DELETE) < u16(DIAG_X_LINT_PERF_NO_SYNC_FS_IN_ASYNC))
-#assert(u16(DIAG_X_LINT_PERF_NO_SYNC_FS_IN_ASYNC) < u16(DIAG_X_LINT_HTML_REQUIRE_IMG_ALT))
+#assert(u16(DIAG_X_LINT_PERF_NO_SYNC_FS_IN_ASYNC) < u16(DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE))
+#assert(u16(DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE) < u16(DIAG_X_LINT_COMPLEXITY_MAX_NESTING))
+#assert(u16(DIAG_X_LINT_COMPLEXITY_MAX_NESTING) < u16(DIAG_X_LINT_HTML_REQUIRE_IMG_ALT))
 #assert(u16(DIAG_X_LINT_HTML_REQUIRE_IMG_ALT) < u16(DIAG_X_LINT_HTML_NO_DUPLICATE_ID))
 #assert(u16(DIAG_X_LINT_HTML_NO_DUPLICATE_ID) < u16(DIAG_X_LINT_CSS_NO_DUPLICATE_DECLARATIONS))
 #assert(u16(DIAG_X_LINT_CSS_NO_DUPLICATE_DECLARATIONS) < u16(DIAG_X_LINT_CSS_NO_EMPTY_BLOCK))
@@ -242,7 +248,7 @@ DIAG_X_LINT_PLUGIN_MAX                 :: diag.Diag_Code(18999)
 #assert(u16(DIAG_X_LINT_PLUGIN_DEFAULT) < u16(DIAG_X_LINT_PLUGIN_MAX))
 #assert(u16(DIAG_X_LINT_PLUGIN_MAX) == LINT_CODE_MAX)
 
-// Dense identifier for all 97 configurable built-in lint rules (95 domain rules + 2 suppression meta rules).
+// Dense identifier for all 99 configurable built-in lint rules (97 domain rules + 2 suppression meta rules).
 Rule_Id :: enum u16 {
 	// JS/TS Correctness (18).
 	No_Undef,
@@ -301,6 +307,10 @@ Rule_Id :: enum u16 {
 	Perf_No_Regex_In_Loop,
 	Perf_No_Delete,
 	Perf_No_Sync_Fs_In_Async,
+
+	// Complexity (2).
+	Complexity_Max_Cognitive,
+	Complexity_Max_Nesting,
 
 	// Web (30).
 	Html_Require_Img_Alt,
@@ -362,7 +372,7 @@ Rule_Id :: enum u16 {
 	Arch_No_Boundary_Violation,
 }
 
-#assert(len(Rule_Id) == 97)
+#assert(len(Rule_Id) == 99)
 
 Rule_Domain :: enum u8 {
 	JS,
@@ -379,6 +389,7 @@ Rule_Category :: enum u8 {
 	Security,
 	Suspicious,
 	Perf,
+	Complexity,
 	Web,
 	Type_Aware,
 	Typos,
@@ -415,7 +426,8 @@ Rule_Meta :: struct {
 
 // Flat per-rule severity table indexed directly by Rule_Id.
 Rule_Config :: struct {
-	severities: [Rule_Id]Rule_Severity,
+	severities:         [Rule_Id]Rule_Severity,
+	explicit_overrides: [Rule_Id]bool,
 }
 
 // Config/CLI severity override record for a rule name or domain glob.
@@ -472,6 +484,15 @@ rule_severity :: #force_inline proc "contextless" (cfg: ^Rule_Config, id: Rule_I
 @(require_results)
 rule_enabled :: #force_inline proc "contextless" (cfg: ^Rule_Config, id: Rule_Id) -> bool {
 	return rule_severity(cfg, id) != .Off
+}
+
+// Return true iff id was explicitly overridden via config/CLI rule overrides.
+@(require_results)
+rule_has_explicit_override :: #force_inline proc "contextless" (cfg: ^Rule_Config, id: Rule_Id) -> bool {
+	if cfg == nil {
+		return false
+	}
+	return cfg.explicit_overrides[id]
 }
 
 // Convert Rule_Severity to diag.Severity; returns (.Error, false) when .Off.

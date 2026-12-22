@@ -5135,3 +5135,187 @@ entry_points = []
 		testing.expect_value(t, m.validated_cfg.workspace.cache_dir, ".ws-wins")
 	}
 }
+
+@(test)
+test_lint_complexity_config_overrides_schema_and_diff :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Default values when [lint.complexity] is omitted.
+	{
+		raw := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)raw, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, !cfg.lint.has_complexity)
+		testing.expect_value(t, cfg.lint.complexity.cognitive_warn, DEFAULT_LINT_COMPLEXITY_COGNITIVE_WARN)
+		testing.expect_value(t, cfg.lint.complexity.cognitive_error, DEFAULT_LINT_COMPLEXITY_COGNITIVE_ERROR)
+		testing.expect_value(t, cfg.lint.complexity.nesting_warn, DEFAULT_LINT_COMPLEXITY_NESTING_WARN)
+		testing.expect_value(t, cfg.lint.complexity.nesting_error, DEFAULT_LINT_COMPLEXITY_NESTING_ERROR)
+	}
+
+	// 2. Valid [lint.complexity] + valid partial [overrides.lint.complexity].
+	{
+		raw := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[lint.complexity]
+cognitive_warn = 10
+cognitive_error = 20
+nesting_warn = 3
+nesting_error = 5
+
+[[overrides]]
+files = ["src/legacy/**"]
+[overrides.lint.complexity]
+cognitive_warn = 18
+nesting_error = 8
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)raw, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.lint.has_complexity)
+		testing.expect_value(t, cfg.lint.complexity.cognitive_warn, 10)
+		testing.expect_value(t, cfg.lint.complexity.cognitive_error, 20)
+		testing.expect_value(t, cfg.lint.complexity.nesting_warn, 3)
+		testing.expect_value(t, cfg.lint.complexity.nesting_error, 5)
+		testing.expect_value(t, len(cfg.overrides), 1)
+		testing.expect(t, cfg.overrides[0].lint.has_complexity)
+		testing.expect(t, cfg.overrides[0].lint.complexity.has_cognitive_warn)
+		testing.expect_value(t, cfg.overrides[0].lint.complexity.cognitive_warn, 18)
+		testing.expect(t, !cfg.overrides[0].lint.complexity.has_cognitive_error)
+		testing.expect(t, cfg.overrides[0].lint.complexity.has_nesting_error)
+		testing.expect_value(t, cfg.overrides[0].lint.complexity.nesting_error, 8)
+	}
+
+	// 3. Reject warn > error in [lint.complexity] and partial [overrides.lint.complexity].
+	{
+		bad_base := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[lint.complexity]
+cognitive_warn = 30
+cognitive_error = 20
+nesting_warn = 7
+nesting_error = 5
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_base, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		range_errs := 0
+		for d in cfg.diags.items {
+			if d.code == DIAG_X_CFG_VALUE_OUT_OF_RANGE {
+				range_errs += 1
+			}
+		}
+		testing.expect_value(t, range_errs, 2)
+
+		bad_ov := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[[overrides]]
+files = ["src/a.ts"]
+[overrides.lint.complexity]
+cognitive_warn = 40
+`
+		cfg2, st2 := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_ov, alloc)
+		defer config_destroy(&cfg2)
+		testing.expect_value(t, st2, Load_Status.Invalid)
+		testing.expect(t, len(cfg2.diags.items) >= 1 && cfg2.diags.items[0].code == DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+	}
+
+	// 4. Schema output: full write_schema() stays < 7450 bytes, and lint.complexity section renders overridable header.
+	{
+		sb_all: strings.Builder
+		strings.builder_init(&sb_all, alloc)
+		defer strings.builder_destroy(&sb_all)
+		ok_all, err_all := write_schema(strings.to_writer(&sb_all))
+		testing.expect(t, ok_all && err_all == .None)
+		all_str := strings.to_string(sb_all)
+		testing.expectf(t, len(all_str) < 7450, "expected full schema < 7450 bytes, got %d", len(all_str))
+		testing.expect(t, strings.contains(all_str, "[lint.complexity] (optional, overridable)"))
+
+		sb_sub: strings.Builder
+		strings.builder_init(&sb_sub, alloc)
+		defer strings.builder_destroy(&sb_sub)
+		ok_sub, err_sub := write_schema(strings.to_writer(&sb_sub), "lint.complexity")
+		testing.expect(t, ok_sub && err_sub == .None)
+		sub_str := strings.to_string(sb_sub)
+		testing.expect(t, strings.contains(sub_str, "[lint.complexity] (optional, overridable)"))
+		testing.expect(t, strings.contains(sub_str, "cognitive_warn: int[1..1000] (optional, override)"))
+		testing.expect(t, strings.contains(sub_str, "nesting_error: int[1..100] (optional, override)"))
+	}
+
+	// 5. config_diff catches unknown keys inside [overrides.lint.complexity].
+	{
+		user_toml := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[[overrides]]
+files = ["src/**"]
+[overrides.lint.complexity]
+bogus_threshold = 99
+`
+		diff := compute_config_diff(user_toml, default_mimir_config_template(), {}, alloc)
+		defer config_diff_destroy(&diff)
+		found_unk := false
+		for item in diff.items {
+			if item.category == .Unknown_Or_Deprecated && item.section == "overrides.lint.complexity" && item.key == "bogus_threshold" {
+				found_unk = true
+			}
+		}
+		testing.expect(t, found_unk, "diff must report unknown keys under overrides.lint.complexity")
+	}
+}

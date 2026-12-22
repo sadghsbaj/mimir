@@ -24,7 +24,7 @@ MUTATE_CACHE_SCHEMA_VER   :: i64(1)
 MUTATE_CACHE_MAX_ENTRIES  :: i64(50_000)
 
 @(private = "file")
-_MAP_SCHEMA_VER :: i64(1)
+_MAP_SCHEMA_VER :: i64(2)
 
 @(private = "file")
 _MUTATE_CACHE_DDL :: `

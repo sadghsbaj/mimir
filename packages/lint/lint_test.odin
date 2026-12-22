@@ -2282,3 +2282,171 @@ test_workspace_arch_cycles_boundaries_suppressions_and_unused_off :: proc(t: ^te
 		testing.expect_value(t, ws_res.total_errors, 0)
 	}
 }
+
+@(test)
+test_complexity_end_to_end_overrides_suppression_svelte_and_astro :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Config `[lint.complexity]` + `[overrides.lint.complexity]` + `warnings_as_errors` resolution.
+	{
+		raw_cfg := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 1
+
+[lint]
+type_aware = false
+typos = false
+unused = false
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[lint.complexity]
+cognitive_warn = 3
+cognitive_error = 10
+nesting_warn = 2
+nesting_error = 5
+
+[[overrides]]
+files = ["src/strict.ts"]
+[overrides.lint]
+warnings_as_errors = true
+[overrides.lint.complexity]
+cognitive_warn = 2
+`
+		cfg, st := config.parse_and_validate_bytes("mimir.toml", transmute([]u8)raw_cfg, alloc)
+		defer config.config_destroy(&cfg)
+		testing.expect_value(t, st, config.Load_Status.Ok)
+
+		base_rules := base_rule_config_from_config(&cfg)
+		opts_normal := resolve_file_options(&cfg, &base_rules, "src/normal.ts", {.Rules})
+		opts_strict := resolve_file_options(&cfg, &base_rules, "src/strict.ts", {.Rules})
+		testing.expect_value(t, opts_normal.complexity.cognitive_warn, 3)
+		testing.expect_value(t, opts_strict.complexity.cognitive_warn, 2)
+		testing.expect_value(t, opts_strict.complexity.cognitive_error, 10)
+
+		src := "export function f(a: boolean, b: boolean): number {\n  if (a) {\n    if (b) { return 1; }\n  }\n  return 0;\n}\n"
+
+		// Normal file: Warning (cog=3 >= 3 < 10, nest=2 >= 2 < 5).
+		bag_n: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag_n, {}, alloc), mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag_n)
+		_ = lint_file_source(src, "src/normal.ts", .TS, opts_normal, nil, &bag_n, nil, alloc)
+		testing.expect_value(t, bag_n.error_count, u32(0))
+		testing.expect_value(t, bag_n.warning_count, u32(2))
+
+		// Strict override file via lint_workspace: warnings_as_errors promotes both warnings to Error!
+		tmp_dir, derr := os.make_directory_temp("", "mimir-lint-cx-wae-*", alloc)
+		testing.expect_value(t, derr, nil)
+		defer {
+			_ = os.remove_all(tmp_dir)
+			delete(tmp_dir, alloc)
+		}
+		src_dir, _ := os.join_path({tmp_dir, "src"}, alloc)
+		defer delete(src_dir, alloc)
+		testing.expect_value(t, os.make_directory_all(src_dir), nil)
+		strict_abs, _ := os.join_path({src_dir, "strict.ts"}, alloc)
+		defer delete(strict_abs, alloc)
+		testing.expect_value(t, os.write_entire_file(strict_abs, src), nil)
+
+		targets := [1]Workspace_Target{
+			{abs_path = strict_abs, rel_path = "src/strict.ts", dialect = .TS, opts = opts_strict},
+		}
+		ws_res := lint_workspace(Workspace_Lint_Options{
+			targets      = targets[:],
+			project_root = tmp_dir,
+			base_rules   = base_rules,
+			parts        = {.Rules},
+			threads      = 1,
+		}, alloc)
+		defer workspace_lint_result_destroy(&ws_res)
+		testing.expect_value(t, ws_res.total_errors, 2)
+		testing.expect_value(t, ws_res.total_warnings, 0)
+	}
+
+	// 2. Inline `// mimir-lint-disable-next-line complexity/... -- reason` directly above multiline typed arrow!
+	{
+		opts := default_file_lint_options()
+		opts.parts = {.Rules}
+		opts.complexity = {cognitive_warn = 3, cognitive_error = 10, nesting_warn = 2, nesting_error = 5}
+
+		src :=
+			"// mimir-lint-disable-next-line complexity/max-cognitive, complexity/max-nesting -- state machine\n" +
+			"export const handler: (\n" +
+			"  a: boolean,\n" +
+			"  b: boolean,\n" +
+			") => number = (a, b) => {\n" +
+			"  if (a) {\n" +
+			"    if (b) { return 1; }\n" +
+			"  }\n" +
+			"  return 0;\n" +
+			"};\n"
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, alloc), mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag)
+		_ = lint_file_source(src, "src/sup.ts", .TS, opts, nil, &bag, nil, alloc)
+		for d in bag.items {
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE, "suppression must silence X13501")
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING, "suppression must silence X13502")
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION, "suppression must NOT be marked unused")
+		}
+	}
+
+	// 3. Svelte <script lang="ts"> and Astro frontmatter forward complexity thresholds and emit diagnostics!
+	{
+		opts := default_file_lint_options()
+		opts.parts = {.Rules}
+		opts.complexity = {cognitive_warn = 3, cognitive_error = 10, nesting_warn = 2, nesting_error = 5}
+
+		svelte_src :=
+			"<script lang=\"ts\">\n" +
+			"  function calc(a: boolean, b: boolean): number {\n" +
+			"    if (a) { if (b) { return 1; } }\n" +
+			"    return 0;\n" +
+			"  }\n" +
+			"  const v = calc(true, false);\n" +
+			"</script>\n" +
+			"<p>{v}</p>\n"
+		bag_sv: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag_sv, {}, alloc), mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag_sv)
+		_ = lint_file_source(svelte_src, "src/Comp.svelte", .Svelte, opts, nil, &bag_sv, nil, alloc)
+		saw_sv_cog := false
+		saw_sv_nst := false
+		for d in bag_sv.items {
+			if d.code == lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE {
+				saw_sv_cog = true
+			}
+			if d.code == lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING {
+				saw_sv_nst = true
+			}
+		}
+		testing.expect(t, saw_sv_cog && saw_sv_nst, "Svelte <script> must emit complexity diagnostics")
+
+		astro_src :=
+			"---\n" +
+			"const ok = true;\n" +
+			"let label = 'a';\n" +
+			"if (ok) { if (label.length > 0) { label = 'b'; } }\n" +
+			"---\n" +
+			"<div>{label}</div>\n"
+		bag_as: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag_as, {}, alloc), mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag_as)
+		_ = lint_file_source(astro_src, "src/Page.astro", .Astro, opts, nil, &bag_as, nil, alloc)
+		saw_as_cog := false
+		saw_as_nst := false
+		for d in bag_as.items {
+			if d.code == lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE {
+				saw_as_cog = true
+			}
+			if d.code == lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING {
+				saw_as_nst = true
+			}
+		}
+		testing.expect(t, saw_as_cog && saw_as_nst, "Astro frontmatter top-level statements must emit complexity diagnostics")
+	}
+}

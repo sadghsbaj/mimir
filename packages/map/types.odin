@@ -11,7 +11,7 @@ import workspace "../workspace"
 INDEX_NONE :: max(u32)
 
 // SQLite index schema version stored in `PRAGMA user_version` and `meta`.
-SCHEMA_VERSION :: 1
+SCHEMA_VERSION :: 2
 
 // Subdirectory and fixed filenames inside `<cache_dir>/map/`.
 MAP_SUBDIR        :: "map"
@@ -36,6 +36,7 @@ DEFAULT_FIND_LIMIT     :: 50
 DEFAULT_REFS_LIMIT     :: 100
 DEFAULT_CALLERS_LIMIT  :: 100
 DEFAULT_IMPACT_LIMIT   :: 200
+DEFAULT_HOTSPOTS_LIMIT :: 20
 DEFAULT_SQL_LIMIT      :: 200
 DEFAULT_SQL_TIMEOUT_MS :: i32(3000)
 
@@ -162,6 +163,28 @@ Output_Format :: enum u8 {
 Callers_Direction :: enum u8 {
 	In = 0,
 	Out,
+}
+
+Hotspots_Sort :: enum u8 {
+	Risk = 0,
+	Cognitive,
+	Cyclomatic,
+	Nesting,
+	Lines,
+}
+
+@(rodata)
+HOTSPOTS_SORT_NAMES := [Hotspots_Sort]string{
+	.Risk       = "risk",
+	.Cognitive  = "cognitive",
+	.Cyclomatic = "cyclomatic",
+	.Nesting    = "nesting",
+	.Lines      = "lines",
+}
+
+@(require_results)
+hotspots_sort_name :: #force_inline proc "contextless" (s: Hotspots_Sort) -> string {
+	return HOTSPOTS_SORT_NAMES[s]
 }
 
 @(rodata)
@@ -443,6 +466,17 @@ Show_Options :: struct {
 	format:       Output_Format,
 }
 
+Hotspots_Options :: struct {
+	path:              string,
+	lang:              string,
+	sort:              Hotspots_Sort,
+	min_cognitive:     int,
+	has_min_cognitive: bool,
+	include_tests:     bool,
+	limit:             int,
+	format:            Output_Format,
+}
+
 Sql_Options :: struct {
 	query:      string,
 	timeout_ms: i32,
@@ -477,9 +511,13 @@ Extracted_Symbol :: struct {
 	start_col:            u32,
 	end_line:             u32,
 	end_col:              u32,
-	byte_start:           u32,
-	byte_end:             u32,
-	kind:                 Symbol_Kind,
+	byte_start:            u32,
+	byte_end:              u32,
+	cognitive_complexity:  u32,
+	cyclomatic_complexity: u32,
+	max_nesting:           u32,
+	param_count:           u32,
+	kind:                  Symbol_Kind,
 	visibility:           Visibility,
 	ns:                   Target_Namespace,
 	has_export:           bool,

@@ -8,7 +8,7 @@ import "mimir:arena"
 import sqlite "mimir_sqlite:."
 
 @(private = "file")
-_MAP_SCHEMA_VERSION :: i64(1)
+_MAP_SCHEMA_VERSION :: i64(2)
 
 // Joins `rep.files` with `<cache_dir>/map/index.v1.sqlite` (default `.mimir/cache/map/index.v1.sqlite`;
 // strictly read-only, never mutating or creating the DB) to attach `Uncovered_Export` entries for exported

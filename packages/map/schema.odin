@@ -11,13 +11,13 @@ import "core:strings"
 import "core:sys/posix"
 import sqlite "mimir_sqlite:."
 
-// Hardened SQLite DDL (schema_version = 1, Red-Team B8 & B10 compliant).
+// Hardened SQLite DDL (schema_version = 2, Red-Team B8 & B10 compliant).
 // - External-content FTS5 (`content='symbols', content_rowid='id'`) synced via
 //   AFTER INSERT / AFTER DELETE / AFTER UPDATE OF search_tokens triggers.
 // - All mandatory FK & query indexes created upfront.
 SCHEMA_DDL :: `
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 CREATE TABLE meta (
 	key   TEXT PRIMARY KEY,
@@ -74,8 +74,12 @@ CREATE TABLE symbols (
 	signature           TEXT NOT NULL DEFAULT '',
 	doc                 TEXT NOT NULL DEFAULT '',
 	search_tokens       TEXT NOT NULL DEFAULT '',
-	is_async            INTEGER NOT NULL DEFAULT 0,
-	is_default          INTEGER NOT NULL DEFAULT 0,
+	is_async              INTEGER NOT NULL DEFAULT 0,
+	is_default            INTEGER NOT NULL DEFAULT 0,
+	cognitive_complexity  INTEGER NOT NULL DEFAULT 0,
+	cyclomatic_complexity INTEGER NOT NULL DEFAULT 0,
+	max_nesting           INTEGER NOT NULL DEFAULT 0,
+	param_count           INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(file_id, symbol_key)
 );
 
@@ -138,6 +142,7 @@ CREATE INDEX idx_symbols_name_nocase ON symbols(name COLLATE NOCASE);
 CREATE INDEX idx_symbols_file_export ON symbols(file_id, export_name) WHERE export_name IS NOT NULL;
 CREATE INDEX idx_symbols_canonical ON symbols(canonical_symbol_id) WHERE canonical_symbol_id IS NOT NULL;
 CREATE INDEX idx_symbols_parent ON symbols(parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX idx_symbols_cognitive ON symbols(cognitive_complexity DESC, cyclomatic_complexity DESC) WHERE cyclomatic_complexity > 0;
 
 CREATE INDEX idx_edges_src_file ON edges(src_file_id);
 CREATE INDEX idx_edges_dst_file ON edges(dst_file_id) WHERE dst_file_id IS NOT NULL;

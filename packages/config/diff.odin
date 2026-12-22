@@ -716,9 +716,21 @@ _diff_overrides :: proc(
 								sec_label = "overrides.lint"
 							}
 							_collect_unknown_override_tool_keys(diff, items, sec_label, sub.value.table, spec.fields, allocator)
-							if sub.key == "lint" && opts.is_known_lint_rule != nil {
-								if rules_tbl, has_r := toml.table_get_table(sub.value.table, "rules"); has_r {
-									_collect_unknown_override_lint_rules(diff, items, rules_tbl, opts.is_known_lint_rule, allocator)
+							if sub.key == "lint" {
+								if opts.is_known_lint_rule != nil {
+									if rules_tbl, has_r := toml.table_get_table(sub.value.table, "rules"); has_r {
+										_collect_unknown_override_lint_rules(diff, items, rules_tbl, opts.is_known_lint_rule, allocator)
+									}
+								}
+								if comp_entry, has_c := toml.table_get(sub.value.table, "complexity"); has_c {
+									if comp_entry.value.kind != .Table || comp_entry.value.table == nil {
+										diff.has_schema_errors = true
+									} else if comp_spec, ok_cs := find_subtable_spec("lint.complexity"); ok_cs {
+										_collect_unknown_override_tool_keys(
+											diff, items, "overrides.lint.complexity",
+											comp_entry.value.table, comp_spec.sub_fields, allocator,
+										)
+									}
 								}
 							}
 						}
@@ -1032,6 +1044,17 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 			return "[]", true
 		case "warnings_as_errors":
 			return "false", true
+		}
+	case "lint.complexity":
+		switch key {
+		case "cognitive_warn":
+			return "15", true
+		case "cognitive_error":
+			return "25", true
+		case "nesting_warn":
+			return "4", true
+		case "nesting_error":
+			return "6", true
 		}
 	case "map":
 		switch key {

@@ -1968,28 +1968,33 @@ _write_file_symbols_edges_refs :: proc(
 	SYM_UPSERT_SQL :: `INSERT INTO symbols (
 		file_id, symbol_key, name, qualname, kind, visibility, ns, export_name,
 		parent_id, start_line, start_col, end_line, end_col, byte_start, byte_end,
-		signature, doc, search_tokens, is_async, is_default
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		signature, doc, search_tokens, is_async, is_default,
+		cognitive_complexity, cyclomatic_complexity, max_nesting, param_count
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(file_id, symbol_key) DO UPDATE SET
-		name                = excluded.name,
-		qualname            = excluded.qualname,
-		kind                = excluded.kind,
-		visibility          = excluded.visibility,
-		ns                  = excluded.ns,
-		export_name         = excluded.export_name,
-		parent_id           = NULL,
-		canonical_symbol_id = NULL,
-		start_line          = excluded.start_line,
-		start_col           = excluded.start_col,
-		end_line            = excluded.end_line,
-		end_col             = excluded.end_col,
-		byte_start          = excluded.byte_start,
-		byte_end            = excluded.byte_end,
-		signature           = excluded.signature,
-		doc                 = excluded.doc,
-		search_tokens       = excluded.search_tokens,
-		is_async            = excluded.is_async,
-		is_default          = excluded.is_default
+		name                  = excluded.name,
+		qualname              = excluded.qualname,
+		kind                  = excluded.kind,
+		visibility            = excluded.visibility,
+		ns                    = excluded.ns,
+		export_name           = excluded.export_name,
+		parent_id             = NULL,
+		canonical_symbol_id   = NULL,
+		start_line            = excluded.start_line,
+		start_col             = excluded.start_col,
+		end_line              = excluded.end_line,
+		end_col               = excluded.end_col,
+		byte_start            = excluded.byte_start,
+		byte_end              = excluded.byte_end,
+		signature             = excluded.signature,
+		doc                   = excluded.doc,
+		search_tokens         = excluded.search_tokens,
+		is_async              = excluded.is_async,
+		is_default            = excluded.is_default,
+		cognitive_complexity  = excluded.cognitive_complexity,
+		cyclomatic_complexity = excluded.cyclomatic_complexity,
+		max_nesting           = excluded.max_nesting,
+		param_count           = excluded.param_count
 	RETURNING id;`
 
 	sym_ids := make([]i64, len(ef.symbols), salloc)
@@ -2032,6 +2037,10 @@ _write_file_symbols_edges_refs :: proc(
 			_ = sqlite.bind_text(&ustmt, 17, toks)
 			_ = sqlite.bind_int64(&ustmt, 18, 1 if sym.is_async else 0)
 			_ = sqlite.bind_int64(&ustmt, 19, 1 if sym.is_default else 0)
+			_ = sqlite.bind_int64(&ustmt, 20, i64(sym.cognitive_complexity))
+			_ = sqlite.bind_int64(&ustmt, 21, i64(sym.cyclomatic_complexity))
+			_ = sqlite.bind_int64(&ustmt, 22, i64(sym.max_nesting))
+			_ = sqlite.bind_int64(&ustmt, 23, i64(sym.param_count))
 
 			if sqlite.step(&ustmt) != .ROW {
 				return false

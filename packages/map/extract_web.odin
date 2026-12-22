@@ -4,6 +4,7 @@ package mimir_map
 import "core:strings"
 import "mimir:arena"
 import "mimir:ast"
+import "mimir:complexity"
 import "mimir:source"
 import sp "mimir:span"
 import css_ast "mimir_css:ast"
@@ -357,6 +358,13 @@ _extract_astro_into :: proc(st: ^_JS_Extract_State, sf: ^source.Source_File, rel
 
 	// 1. Frontmatter TypeScript (`region = "fm"`, `export interface/type Props` as `'type'` export!).
 	if doc.frontmatter != nil && doc.frontmatter.program != nil {
+		fm_metrics := complexity.compute_program_top_level_metrics(doc.frontmatter.program)
+		if fm_metrics.cognitive > 0 || fm_metrics.cyclomatic > 1 {
+			st.symbols[comp_idx].cognitive_complexity = fm_metrics.cognitive
+			st.symbols[comp_idx].cyclomatic_complexity = fm_metrics.cyclomatic
+			st.symbols[comp_idx].max_nesting = fm_metrics.max_nesting
+			st.symbols[comp_idx].param_count = fm_metrics.param_count
+		}
 		_js_extract_program_into(st, sf, doc.frontmatter.program, "fm", false, true, comp_idx)
 	}
 
