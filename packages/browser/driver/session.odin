@@ -990,23 +990,86 @@ remove_cached_session_id :: proc(m: ^map[string]struct{}, sid: string, allocator
 	}
 }
 
-// RT-3 P2-14: Prune closed tab and attached OOPIF child session IDs from per-session domain enable caches.
-// Must be called BEFORE `cdp.child_frames_remove_for_parent(s.cdp, parent_session_id)`.
+// RT-3 P2-14: Prune closed tab, attached OOPIF children, and any already-detached child session IDs
+// from per-session domain enable caches (immune to `Target.detachedFromTarget` arriving before close completes).
 @(private = "file")
 prune_session_domain_caches :: proc(s: ^Session, parent_session_id: string) {
-	if s == nil || len(parent_session_id) == 0 {
+	if s == nil {
 		return
 	}
-	remove_cached_session_id(&s.enabled_css_sessions, parent_session_id, s.allocator)
-	remove_cached_session_id(&s.enabled_child_dom_sessions, parent_session_id, s.allocator)
-	if s.cdp != nil {
-		children := cdp.child_frames_for_parent(s.cdp, parent_session_id, s.allocator)
-		defer cdp.child_frame_sessions_destroy(children, s.allocator)
-		for cf in children {
-			remove_cached_session_id(&s.enabled_css_sessions, cf.session_id, s.allocator)
-			remove_cached_session_id(&s.enabled_child_dom_sessions, cf.session_id, s.allocator)
+	if len(parent_session_id) > 0 {
+		remove_cached_session_id(&s.enabled_css_sessions, parent_session_id, s.allocator)
+		remove_cached_session_id(&s.enabled_child_dom_sessions, parent_session_id, s.allocator)
+		if s.cdp != nil {
+			children := cdp.child_frames_for_parent(s.cdp, parent_session_id, s.allocator)
+			defer cdp.child_frame_sessions_destroy(children, s.allocator)
+			for cf in children {
+				remove_cached_session_id(&s.enabled_css_sessions, cf.session_id, s.allocator)
+				remove_cached_session_id(&s.enabled_child_dom_sessions, cf.session_id, s.allocator)
+			}
 		}
 	}
+
+	// Sweep any stale cached session IDs belonging to already-detached OOPIFs or closed tabs
+	// (e.g. when `Target.detachedFromTarget` removed the child from `cdp.child_frames` before prune ran).
+	if s.cdp == nil || (len(s.enabled_css_sessions) == 0 && len(s.enabled_child_dom_sessions) == 0) {
+		return
+	}
+	live, lerr := make(map[string]struct{}, len(s.tabs) + 8, s.allocator)
+	if lerr != .None {
+		return
+	}
+	defer {
+		for k in live {
+			delete(k, s.allocator)
+		}
+		delete(live)
+	}
+
+	add_live :: proc(live: ^map[string]struct{}, sid: string, alloc: mem.Allocator) {
+		if len(sid) == 0 {
+			return
+		}
+		if _, dup := live^[sid]; dup {
+			return
+		}
+		if kc, err := strings.clone(sid, alloc); err == .None {
+			live^[kc] = {}
+		}
+	}
+	for tab in s.tabs {
+		if !tab.attached || len(tab.session_id) == 0 || tab.session_id == parent_session_id {
+			continue
+		}
+		add_live(&live, tab.session_id, s.allocator)
+		cfs := cdp.child_frames_for_parent(s.cdp, tab.session_id, s.allocator)
+		for cf in cfs {
+			add_live(&live, cf.session_id, s.allocator)
+		}
+		cdp.child_frame_sessions_destroy(cfs, s.allocator)
+	}
+	if len(s.session_id) > 0 && s.session_id != parent_session_id {
+		add_live(&live, s.session_id, s.allocator)
+	}
+
+	sweep_map :: proc(m: ^map[string]struct{}, live: ^map[string]struct{}, alloc: mem.Allocator) {
+		stale, serr := make([dynamic]string, 0, len(m^), alloc)
+		if serr != .None {
+			return
+		}
+		defer delete(stale)
+		for k in m^ {
+			if _, ok := live^[k]; !ok {
+				_, _ = append(&stale, k)
+			}
+		}
+		for k in stale {
+			delete_key(m, k)
+			delete(k, alloc)
+		}
+	}
+	sweep_map(&s.enabled_css_sessions, &live, s.allocator)
+	sweep_map(&s.enabled_child_dom_sessions, &live, s.allocator)
 }
 
 // P1-4: Archive telemetry from a closing tab before `cdp.session_telemetry_remove` destroys its bucket.
@@ -2452,6 +2515,7 @@ close_tab :: proc(s: ^Session) -> Driver_Error {
 		}
 		// P1-4: Preserve console/exception/network errors from closing tab before removing its bucket!
 		archive_tab_telemetry(s, closing.session_id)
+		prune_session_domain_caches(s, closing.session_id)
 	}
 	close_target_raw(s.cdp, closing.target_id, s.allocator)
 	if closing.attached && len(closing.session_id) > 0 {
